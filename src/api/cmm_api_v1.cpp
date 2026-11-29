@@ -186,6 +186,12 @@ int SetItemPresentation(const char* mod, const char* tab, const char* item, uint
     if (!mod || !tab || !item) return 0;
     try { return cmm::ModRegistry::Instance().SetItemPresentation(mod, tab, item, flags); } catch (...) { return 0; }
 }
+// 轮盘条目标志在返回前复制键名；0 恢复默认，非法标志位返回 0。
+// Radial item flags copy the keys before returning; 0 restores the default and invalid bits return 0.
+int SetItemRadial(const char* mod, const char* tab, const char* item, uint32_t flags) {
+    if (!mod || !tab || !item) return 0;
+    try { return cmm::ModRegistry::Instance().SetItemRadial(mod, tab, item, flags) ? 1 : 0; } catch (...) { return 0; }
+}
 int SetItemIcon(const char* mod, const char* tab, const char* item, const CrimsonItemIcon* icon) {
     if (!mod || !tab || !item) return 0;
     try { return cmm::ModRegistry::Instance().SetItemIcon(mod, tab, item, icon); } catch (...) { return 0; }
@@ -346,6 +352,7 @@ const CrimsonModMenuApiV1 kApiV1 = {
     },
     &SetItemTooltip,
     &ShowKnowledgePopup,
+    &SetItemRadial,
 };
 }
 

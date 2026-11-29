@@ -10,7 +10,7 @@ The host, the public API headers, the C++ SDK, this Wiki and its usage examples 
 
 Browse registered mods, adjust settings, assign keyboard and gamepad bindings, edit text, choose files and fonts, and manage overlay visibility and order. Compatible mods can also provide confirmation dialogs, interactive custom pages, and custom settings rows, charts and Toast notifications.
 
-The default menu shortcut is F5. On an Xbox style controller, hold LB and press View. The menu supports keyboard, mouse, and gamepad navigation, with prompts that follow the active input device.
+The default menu shortcut is F5. On an Xbox style controller, hold LB and press View. The menu supports keyboard, mouse, and gamepad navigation, with prompts that follow the active input device. Hold F6, or RB + View, for the [radial quick menu](Radial-Menu.md), which changes common mod settings from a wheel without opening the full menu.
 
 ## Player guide
 
@@ -18,6 +18,7 @@ The default menu shortcut is F5. On an Xbox style controller, hold LB and press 
 | --- | --- |
 | [Installation](Installation.md) | Requirements, placement, first launch, updates, and removal |
 | [Usage](Usage.md) | Navigation, settings, saving, search, text entry, and overlays |
+| [Radial quick menu](Radial-Menu.md) | The hold-to-open wheel for quick mod settings, and how mods hide or pin entries |
 | [Configuration](Configuration.md) | Every host configuration option and its default |
 | [Enabling mods](Enabling-Mods.md) | Turning mods off and on from the mod list |
 | [Troubleshooting](Troubleshooting.md) | Practical checks for loading, input, persistence, and integration |

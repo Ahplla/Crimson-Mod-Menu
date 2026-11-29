@@ -55,6 +55,7 @@ The v1 table contains api_version, struct_size, and the following 48 operations.
 | update_toast | int | const char* mod_id, CrimsonToastHandle handle, const CrimsonToast* toast | [Toasts](Toasts.md) |
 | dismiss_toast | int | const char* mod_id, CrimsonToastHandle handle | [Toasts](Toasts.md) |
 | set_item_tooltip | int | const char* mod_id, const char* tab_key, const char* item_key, const char* utf8_text | [Tooltips](Tooltips.md) |
+| set_item_radial | int | const char* mod_id, const char* tab_key, const char* item_key, uint32_t flags | Hide or pin a setting in the [radial quick menu](Radial-Menu.md) |
 
 Use CRIMSON_API_HAS to check an operation against the returned table size before calling it. [Versions](Versions.md) explains shorter version 1 tables and ownership.
 

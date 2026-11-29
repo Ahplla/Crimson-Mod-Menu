@@ -23,7 +23,7 @@ Overlay& Overlay::Instance() {
 
 bool Overlay::BlocksModHotkeys() const {
     const auto& input = OverlayInput::Instance();
-    return IsOpen() || IsClosing() || m_openRequested.load(std::memory_order_acquire) ||
+    return IsOpen() || IsClosing() || m_openRequested.load(std::memory_order_acquire) || IsRadialVisible() ||
         input.IsMenuOpen() || input.IsTextEditing() || input.IsCapturingKeybind() || input.HasPendingMenuToggle() ||
         ModRegistry::Instance().GetActiveDialog() != nullptr || OverlayRenderer::Instance().Controller().HasDialogVisual();
 }
@@ -56,7 +56,7 @@ void Overlay::Close() {
 // Fade-out animation finished: clear closing flag
 void Overlay::FinishClose() {
     m_isClosing.store(false, std::memory_order_release);
-    OverlayInput::Instance().SetMenuOpen(IsOpen() || ModRegistry::Instance().GetActiveDialog() != nullptr || OverlayRenderer::Instance().Controller().HasDialogVisual());
+    OverlayInput::Instance().SetMenuOpen(IsOpen() || IsRadialVisible() || ModRegistry::Instance().GetActiveDialog() != nullptr || OverlayRenderer::Instance().Controller().HasDialogVisual());
     LogInfo("Present Mod Menu closed");
 }
 
@@ -70,13 +70,47 @@ void Overlay::ToggleOpen() {
     else Open();
 }
 
+bool Overlay::IsRadialVisible() const {
+    return OverlayRenderer::Instance().Controller().Radial().IsVisible();
+}
+
+// 轮盘复用菜单的输入隔离（窗口子类化、原始输入、XInput 与 IAT 屏蔽）；打开前已按住的键在关闭后照常交还游戏。
+// The radial reuses the menu's input isolation (window subclass, raw input, XInput and IAT suppression); keys held before opening are handed back on close as usual.
+void Overlay::OpenRadial() {
+    auto& input = OverlayInput::Instance();
+    auto& radial = OverlayRenderer::Instance().Controller().Radial();
+    input.SetRadialActive(true);
+    input.SetMenuOpen(true);
+    radial.Open(input.IsRadialTriggerHeld(), GetTickCount64());
+#ifndef CMM_UNIT_TESTS
+    // 光标居中，鼠标方向从轮盘中心起算；游戏的 SetCursorPos 在隔离期间已被屏蔽。
+    // Center the cursor so mouse direction starts at the wheel center; the game's SetCursorPos is suppressed meanwhile.
+    if (HWND hwnd = input.GetAttachedWindow(); hwnd && IsWindow(hwnd)) {
+        RECT rc{};
+        if (GetClientRect(hwnd, &rc)) {
+            POINT center{(rc.right - rc.left) / 2, (rc.bottom - rc.top) / 2};
+            if (ClientToScreen(hwnd, &center)) SetCursorPos(center.x, center.y);
+        }
+    }
+#endif
+    LogInfo("Radial quick menu opened");
+}
+
+void Overlay::FinishRadialClose() {
+    auto& input = OverlayInput::Instance();
+    input.SetRadialActive(false);
+    input.SetMenuOpen(IsOpen() || IsClosing() || ModRegistry::Instance().GetActiveDialog() != nullptr ||
+                      OverlayRenderer::Instance().Controller().HasDialogVisual());
+    LogInfo("Radial quick menu closed");
+}
+
 // 弹窗不改变菜单开关；复用现有钩子隔离及窗口线程光标恢复路径。
 // Dialogs do not toggle the menu; reuse hook isolation and window-thread cursor restoration.
 void Overlay::PrepareDialogs() {
     auto& registry = ModRegistry::Instance();
     registry.DispatchDialogResults();
     const bool active = registry.GetActiveDialog() != nullptr || OverlayRenderer::Instance().Controller().HasDialogVisual();
-    OverlayInput::Instance().SetMenuOpen(IsOpen() || IsClosing() || active);
+    OverlayInput::Instance().SetMenuOpen(IsOpen() || IsClosing() || active || IsRadialVisible());
     OverlayRenderer::Instance().Controller().SetDialogBlocking(active);
 }
 
@@ -160,7 +194,7 @@ bool Overlay::Start(HMODULE selfModule) {
         PrepareDialogs();
         OverlayInput::Instance().UpdateFrame();
         if (!IsOpen() && !IsClosing() && !ModRegistry::Instance().GetActiveDialog() &&
-            !OverlayRenderer::Instance().Controller().HasDialogVisual()) {
+            !OverlayRenderer::Instance().Controller().HasDialogVisual() && !IsRadialVisible()) {
             const auto acts = OverlayInput::Instance().ConsumePendingActions();
             const ULONGLONG now = GetTickCount64();
             for (OverlayAction a : acts) {
@@ -170,11 +204,17 @@ bool Overlay::Start(HMODULE selfModule) {
                     Open();
                     break;
                 }
+                // 轮盘只在完整菜单关闭、游戏窗口在前台时由触发键打开（前台已在输入采样中检查）。
+                // The radial opens from its trigger only while the full menu is closed and the game is foreground (checked during input sampling).
+                if (a == OverlayAction::RadialTrigger) {
+                    OpenRadial();
+                    break;
+                }
             }
         }
         // 只要菜单打开、正在播放关闭淡出动画，或有已启用的游戏叠加层，就需要进入渲染管线
         // Enter the render pipeline whenever the menu is open, fading out, or any game overlay layer is enabled
-        return IsOpen() || IsClosing() || ModRegistry::Instance().HasToastWork() || ModRegistry::Instance().HasEnabledOverlayLayers() || ModRegistry::Instance().HasDialogWork() || OverlayRenderer::Instance().Controller().HasDialogVisual();
+        return IsOpen() || IsClosing() || IsRadialVisible() || ModRegistry::Instance().HasToastWork() || ModRegistry::Instance().HasEnabledOverlayLayers() || ModRegistry::Instance().HasDialogWork() || OverlayRenderer::Instance().Controller().HasDialogVisual();
     };
 
     // 渲染回调：每帧先清屏为全透明（避免关闭菜单后叠加层仍激活时残留菜单旧帧），再绘制游戏叠加层与菜单 UI
@@ -213,6 +253,14 @@ bool Overlay::Start(HMODULE selfModule) {
             const bool keep = OverlayRenderer::Instance().RenderFrame(dc, width, height, lang);
             if (IsOpen() && (!keep || OverlayRenderer::Instance().IsClosing())) Close();
             else if (!keep && IsClosing()) FinishClose();
+        }
+        // 轮盘绘制在菜单之上、独立弹窗之下；淡出结束后交还输入。
+        // The radial draws above the menu and below standalone dialogs; input is handed back once its fade-out ends.
+        if (IsRadialVisible()) {
+            auto& controller = OverlayRenderer::Instance().Controller();
+            const bool keep = controller.RenderRadial(dc, width, height, lang);
+            if (controller.Radial().ConsumeMenuRequest() && !IsOpen()) Open();
+            if (!keep) FinishRadialClose();
         }
         // [GameHTML] alertsystemoverview.html:39 ToastMessage：不捕获输入，菜单关闭时也绘制。
         // [GameHTML] alertsystemoverview.html:39 ToastMessage: no input capture, also drawn with the menu closed.
@@ -270,6 +318,10 @@ bool Overlay::Stop() {
     MH_Uninitialize();
     ModRegistry::Instance().ClearDialogs();
     OverlayRenderer::Instance().Controller().SetDialogBlocking(false);
+    // 轮盘状态与输入标志随宿主停止一起清空，避免下次注入残留旧条目。
+    // Clear radial state and its input flag with the host so a later injection never inherits stale entries.
+    OverlayRenderer::Instance().Controller().Radial().Reset();
+    OverlayInput::Instance().SetRadialActive(false);
     OverlayRenderer::Instance().Release();
     FontLoader::Instance().Shutdown();
     audio::Shutdown();

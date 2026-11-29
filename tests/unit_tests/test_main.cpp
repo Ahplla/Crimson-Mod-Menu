@@ -3100,6 +3100,7 @@ int TestPresentBackendBackBufferLifetime();
 int TestSdkCompatibility();
 int TestSdkCompatibilityAnsi();
 int TestGameFontFallbacks();
+int TestRadialMenu();
 
 int RunPreparedTest(int (*test)()) {
     CMM_EXPECT(WaitForTestFonts());
@@ -3142,6 +3143,14 @@ int main() {
     if (RunPreparedTest(TestRestartRequired) != 0) return 1;
     if (RunPreparedTest(TestHostPersistence) != 0) return 1;
     if (RunPreparedTest(TestRebuildCost) != 0) return 1;
+    if (std::getenv("CMM_TEST_RADIAL_ONLY")) {
+        const int result = RunPreparedTest(TestRadialMenu);
+        cmm::Overlay::Instance().Stop();
+        cmm::OverlayAssets::Instance().ReleaseResources();
+        cmm::FontLoader::Instance().Shutdown();
+        return result;
+    }
+    if (RunPreparedTest(TestRadialMenu) != 0) return 1;
     if (std::getenv("CMM_TEST_FILE_BROWSER_ONLY")) return RunPreparedTest(TestNewControlsAndFileBrowser);
     if (std::getenv("CMM_TEST_CONTROLS_ONLY")) {
         if (RunPreparedTest(TestControlRefinements) != 0) return 1;

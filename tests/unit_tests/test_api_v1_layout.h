@@ -273,7 +273,7 @@ static_assert(CRIMSON_EDITOR_FOCUSED == 8);
 
 // 未发布 v1 的当前 Win64 布局；发布后通过新增版本演进。
 // Current Win64 layout of unreleased v1; evolve through new versions after release.
-static_assert(sizeof(CrimsonModMenuApiV1) == 400);
+static_assert(sizeof(CrimsonModMenuApiV1) == 408);
 static_assert(alignof(CrimsonModMenuApiV1) == 8);
 static_assert(offsetof(CrimsonModMenuApiV1, api_version) == 0);
 static_assert(offsetof(CrimsonModMenuApiV1, struct_size) == 4);
@@ -314,6 +314,9 @@ static_assert(offsetof(CrimsonModMenuApiV1, set_item_tooltip) == 384);
 // 知识弹窗表尾成员紧接行提示，保持同一张表的成员顺序。
 // The knowledge popup member follows row tooltips, keeping the table member order.
 static_assert(offsetof(CrimsonModMenuApiV1, show_knowledge_popup) == 392);
+// 轮盘条目标志位于知识弹窗之后，表尾顺序不变。
+// The radial item flags follow knowledge popups, keeping the table tail order.
+static_assert(offsetof(CrimsonModMenuApiV1, set_item_radial) == 400);
 static_assert(sizeof(CrimsonKnowledgePopupImage) == 32);
 static_assert(alignof(CrimsonKnowledgePopupImage) == 8);
 static_assert(offsetof(CrimsonKnowledgePopupImage, struct_size) == 0);

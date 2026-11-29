@@ -959,6 +959,16 @@ typedef int (*CrimsonModMenuSetItemTooltipFn)(const char*, const char*, const ch
 // 自主管理页签由模组负责保存和确认，宿主不把这些值加入未保存状态或配置快照。
 // Managed tabs own saving and confirmation; the host excludes their values from dirty state and config snapshots.
 typedef int (*CrimsonModMenuSetTabManagedFn)(const char*, const char*, int);
+// 轮盘快捷菜单标志：HIDE 不在轮盘中显示该条目，PIN 把条目排在其模组轮盘的最前面；0 恢复默认。
+// Radial quick menu flags: HIDE removes the item from the radial, PIN places it first in its mod's ring; 0 restores the default.
+// 宿主在返回前复制键名；可在条目首次加载前设置，并在内容刷新后保留；完整菜单不受影响。
+// The host copies the keys before returning; flags may be set before the item first loads and survive content refreshes; the full menu is unaffected.
+typedef enum CrimsonItemRadialFlags {
+    CRIMSON_RADIAL_DEFAULT = 0,
+    CRIMSON_RADIAL_HIDE = 1,
+    CRIMSON_RADIAL_PIN = 2
+} CrimsonItemRadialFlags;
+typedef int (*CrimsonModMenuSetItemRadialFn)(const char*, const char*, const char*, uint32_t);
 
 // 数据单元格使用从零开始的行列号；颜色透明度为零时保留主题正文颜色。
 // Data cells use zero-based row and column indices; zero alpha retains the theme text color.
@@ -1281,6 +1291,9 @@ typedef struct CrimsonModMenuApiV1 {
     // 知识弹窗同样追加在表尾，不改动既有成员布局。
     // Knowledge popups also append at the table tail without touching existing member layout.
     CrimsonModMenuShowKnowledgePopupFn show_knowledge_popup;
+    // 轮盘条目标志同样追加在表尾，旧版较短函数表按 struct_size 继续可用。
+    // Radial item flags also append at the table tail so older shorter tables stay usable through struct_size.
+    CrimsonModMenuSetItemRadialFn set_item_radial;
 } CrimsonModMenuApiV1;
 
 #define CRIMSON_MOD_MENU_API_V1_BASE_SIZE ((uint32_t)offsetof(CrimsonModMenuApiV1, set_tab_actions))
