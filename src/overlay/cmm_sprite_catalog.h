@@ -31,8 +31,6 @@ enum class AtlasId : std::uint8_t {
                            // noise_01 × #626262 (gauge background)
     DiagPremultBand,       // diagonal_03_1 × #3f3b36（滑条行右带）
                            // diagonal_03_1 × #3f3b36 (right band of slider rows)
-    InkRowPremult,         // cd_ink_bg_setting_list_mask × #252423 + 左渐隐（设置行背景，一次一张整行）
-                           // cd_ink_bg_setting_list_mask × #252423 + left fade (setting row background, one full row per draw)
     // 用户要求的原创功能图集；[GameCSS] settingsview.css:40-45 仅为箭头笔触与着色参考。
     // Original function atlas requested by the user; [GameCSS] settingsview.css:40-45 only references arrow strokes and tint.
     FunctionIcons,
@@ -54,6 +52,9 @@ enum class AtlasId : std::uint8_t {
     // [GameCSS] templatecommon.css:1893 .quickslot-item-list-bg-8：8 格轮盘 650px 环底暗盘（900x900 取整块）。
     // [GameCSS] templatecommon.css:1893 .quickslot-item-list-bg-8: 650px ring wash behind the 8-slot wheel (the whole 900x900 sheet).
     ItemQuickslotWash,
+    // [GameXML] cd_hud_itemquickslot_05.xml:2：空槽箭头所在图集，只取 catecory_img_arrow 一块。
+    // [GameXML] cd_hud_itemquickslot_05.xml:2: atlas holding the empty-slot arrow; only that one sprite is kept.
+    ItemQuickslot05,
     // 图集数量哨兵（不加载为真实图集）
     // Atlas count sentinel (not loaded as a real atlas)
     Count
@@ -259,7 +260,10 @@ enum class SpriteId : std::uint16_t {
     Common00_QuickslotCursorArrow,
     // [GameCSS] templatecommon.css:1893 轮盘环底暗盘：整张 650px 材质。
     // [GameCSS] templatecommon.css:1893 the ring wash of the wheel: one 650px material.
-    ItemQuickslot_Wash
+    ItemQuickslot_Wash,
+    // [GameXML] cd_hud_itemquickslot_05.xml:2 cd_hud_itemquickslot_catecory_img_arrow 210x210
+    // [GameXML] cd_hud_itemquickslot_05.xml:2 cd_hud_itemquickslot_catecory_img_arrow 210x210
+    ItemQuickslot_CategoryArrow
 };
 
 // 精灵信息：所属图集 + 图集内源矩形（虚拟 1080p 坐标）
@@ -568,6 +572,10 @@ inline SpriteInfo GetSpriteInfo(SpriteId id) {
         // [GameCSS] templatecommon.css:1893: the ring wash draws as one material whose size is the 650px wheel box.
         case SpriteId::ItemQuickslot_Wash:
             return { AtlasId::ItemQuickslotWash, { 0.0f, 0.0f, 650.0f, 650.0f } };
+        // [GameXML] cd_hud_itemquickslot_05.xml:2：图集只保留该精灵，源矩形覆盖整张。
+        // [GameXML] cd_hud_itemquickslot_05.xml:2: the atlas keeps only this sprite, so the source rect covers it whole.
+        case SpriteId::ItemQuickslot_CategoryArrow:
+            return { AtlasId::ItemQuickslot05, { 0.0f, 0.0f, 210.0f, 210.0f } };
 
         // 未知精灵：返回空矩形
         // Unknown sprite: return an empty rect

@@ -29,8 +29,6 @@
                                      // gauge background noise texture
 #define IDR_TEX_DIAG_BAND        112 // 对角条纹带
                                      // diagonal band texture
-#define IDR_TEX_INK_ROW          113 // 行内墨迹纹理
-                                     // ink row texture
 
 // [GameCSS] gamecommon.css:949-960；[GameMaterial] uimaterialparameters.xml:2：原生四向材质完整噪声纹理。
 // [GameCSS] gamecommon.css:949-960; [GameMaterial] uimaterialparameters.xml:2: complete native four-way material noise texture.
@@ -63,3 +61,8 @@
 // [GameCSS] templatecommon.css:1893 .quickslot-item-list-bg-8 cd_hud_itemquickslot_bg_00 900x900 铺满 650px 轮盘，并按 #333030 正片叠底烘焙。
 // [GameCSS] templatecommon.css:1893 .quickslot-item-list-bg-8 cd_hud_itemquickslot_bg_00 900x900 covering the 650px wheel, baked with the #333030 multiply.
 #define IDR_TEX_ITEMQUICKSLOT_WASH 122
+// [GameXML] cd_hud_itemquickslot_05.xml:2 cd_hud_itemquickslot_catecory_img_arrow GetRect 1,213,210,210；
+// [GameCSS] itemquickslotview2.css:112 .quickslot-item-image-changeablereserveslot 以 105px、0.3 透明度绘制空槽箭头。
+// [GameXML] cd_hud_itemquickslot_05.xml:2 cd_hud_itemquickslot_catecory_img_arrow GetRect 1,213,210,210;
+// [GameCSS] itemquickslotview2.css:112 .quickslot-item-image-changeablereserveslot draws the empty-slot arrow at 105px and 0.3 opacity.
+#define IDR_TEX_ITEMQUICKSLOT_05 123

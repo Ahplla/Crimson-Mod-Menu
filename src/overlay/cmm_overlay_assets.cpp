@@ -32,14 +32,14 @@ constexpr int kAtlasResourceIds[] = {
     IDR_TEX_NOISE_DARK,
     IDR_TEX_NOISE_GAUGEBACK,
     IDR_TEX_DIAG_BAND,
-    IDR_TEX_INK_ROW,
     IDR_TEX_FUNCTION_ICONS,
     IDR_TEX_ITEMQUICKSLOT_03,
     IDR_TEX_ABOUT_ICON,
     IDR_TEX_KNOWLEDGE_INK_MASK,
     IDR_TEX_KNOWLEDGE_CHARACTER_BG,
     IDR_TEX_TOOLTIP_DECOLINE,
-    IDR_TEX_ITEMQUICKSLOT_WASH
+    IDR_TEX_ITEMQUICKSLOT_WASH,
+    IDR_TEX_ITEMQUICKSLOT_05
 };
 constexpr std::size_t kAtlasResourceIdCount = sizeof(kAtlasResourceIds) / sizeof(kAtlasResourceIds[0]);
 
@@ -793,9 +793,10 @@ void OverlayAssets::DrawNativeGlow(ID2D1RenderTarget* dc, NativeGlow kind, const
             return out;
         };
         m_nativeGlowScratch.resize(std::size_t(uploadWidth)*uploadHeight*4);
-        // [GameCSS] templatecommon.css:2856,2962-2967：弹窗背景 100px、顶点线 250px，其余装饰线 200px 渐隐。
-        // [GameCSS] templatecommon.css:2856,2962-2967: modal edges fade over 100px, top dots over 250px and other rules over 200px.
-        const float fadeWidth = kind==NativeGlow::ModalBackground ? 100.0f : kind==NativeGlow::ModalDotsTop ? 250.0f :
+        // [GameCSS] templatecommon.css:2856,2962-2967：弹窗背景 100px、顶点线 250px，其余装饰线 200px 渐隐；itemquickslotview2.css:59 轮盘中心线为 100px。
+        // [GameCSS] templatecommon.css:2856,2962-2967: modal edges fade over 100px, top dots over 250px and other rules over 200px; itemquickslotview2.css:59 gives the wheel center rule 100px.
+        const float fadeWidth = kind==NativeGlow::ItemTooltipLine ? 100.0f :
+            kind==NativeGlow::ModalBackground ? 100.0f : kind==NativeGlow::ModalDotsTop ? 250.0f :
             kind>=NativeGlow::ModalLine ? 200.0f : kind==NativeGlow::TabLine ? 20.0f : kind==NativeGlow::TabFocusLine ? 30.0f : 60.0f;
         auto gradient = ui::shader::QuantizeMaskGradient(ui::shader::MaskGradientDirection::Vertical,
             float(width), float(height), 1.0f, fadeWidth);
@@ -882,6 +883,12 @@ void OverlayAssets::DrawNativeGlow(ID2D1RenderTarget* dc, NativeGlow kind, const
                 color[1]*=(diagonal ? 59.0f : focus ? 214.0f : 36.0f)/255;
                 color[2]*=(diagonal ? 63.0f : focus ? 238.0f : 37.0f)/255;
                 mask=(diagonal ? ink[3] : 1.0f)*(gradient ? ui::shader::SampleMaskGradient(*gradient,px/width,py/height) : 0);
+            } else if (kind == NativeGlow::ItemTooltipLine) {
+                // [GameCSS] cdcommon.css:46 .common-decoline-noise：noise_02_alpha 按 128px 平铺、background-color #f6f0f0 正片叠底。
+                // [GameCSS] cdcommon.css:46 .common-decoline-noise: noise_02_alpha tiled at 128px with the #f6f0f0 multiply.
+                color = sample(m_nativeGlowPixels[6], px/128.0f, py/128.0f, true);
+                color[0] *= 246.0f/255; color[1] *= 240.0f/255; color[2] *= 240.0f/255;
+                mask = gradient ? ui::shader::SampleMaskGradient(*gradient,px/width,py/height) : 0;
             } else if (kind>=NativeGlow::ModalBackground) {
                 // [GameCSS] cdcommon.css:46,54,116：噪声 256px、装饰噪声 128px、圆点 18×3px；保留 multiply。
                 // [GameCSS] cdcommon.css:46,54,116: 256px noise, 128px rule noise and 18x3px dots, preserving multiply.
