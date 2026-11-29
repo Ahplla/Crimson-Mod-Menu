@@ -58,13 +58,37 @@ public:
     // 每页最多 8 个扇区；第二层固定包含返回扇区（未保存时还有保存扇区），放不下时分页并加入“更多”扇区。
     // At most 8 slices per page; level 2 always has a Back slice (plus Save when unsaved) and pages the rest behind a "More" slice.
     static constexpr std::size_t kMaxSlices = kRingSlots;
-    // [GameCSS] quickslotitem.css:27 layout-radial-radius 224px：格中心半径（650px 轮盘）。
-    // [GameCSS] quickslotitem.css:27 layout-radial-radius 224px: slot center radius (650px wheel).
+    // [GameCSS] templatecommon.css:1899 .quickslot-item-list-8 layout-radial-radius 224px：格中心半径。
+    // [GameCSS] templatecommon.css:1899 .quickslot-item-list-8 layout-radial-radius 224px: slot center radius.
     static constexpr float kSlotRadius = 224.0f;
+    // [GameCSS] templatecommon.css:1884 #QuikSlotTabbarBodyWrap width/height 650px：轮盘盒与环底暗盘尺寸。
+    // [GameCSS] templatecommon.css:1884 #QuikSlotTabbarBodyWrap width/height 650px: wheel box and ring wash size.
+    static constexpr float kRingBox = 650.0f;
+    // [GameCSS] itemquickslotview2.css:474 .radial-cursor-line：9px 高指针线，脚本按 max-line-distance 100 拉伸。
+    // [GameCSS] itemquickslotview2.css:474 .radial-cursor-line: 9px tall pointer line stretched by the script up to max-line-distance 100.
+    static constexpr float kCursorLineHeight = 9.0f;
+    static constexpr float kCursorLineMaxLength = 100.0f;
+    // [GameCSS] itemquickslotview2.css:474 .radial-cursor-line background-size 270px 9px：平铺贴图一格的宽度，线只画首段。
+    // [GameCSS] itemquickslotview2.css:474 .radial-cursor-line background-size 270px 9px: the width of one tile; the line draws only its head.
+    static constexpr float kCursorLineTileWidth = 270.0f;
+    // [GameCSS] itemquickslotview2.css:475-477：中心点 12px、尖端与命中箭头 25px。
+    // [GameCSS] itemquickslotview2.css:475-477: 12px center dot, 25px tip and hit arrow.
+    static constexpr float kCursorPointSize = 12.0f;
+    static constexpr float kCursorTipSize = 25.0f;
+    // [GameCSS] itemquickslotview2.css:474-477 #c0a778 正片叠底：指针四件套的染色。
+    // [GameCSS] itemquickslotview2.css:474-477 #c0a778 multiply: the tint of the four pointer parts.
+    static constexpr float kCursorTintR = 192.0f / 255.0f;
+    static constexpr float kCursorTintG = 167.0f / 255.0f;
+    static constexpr float kCursorTintB = 120.0f / 255.0f;
+    // [GameCSS] itemquickslotview2.css:331-332 ani-select-left/right 0.12s OutQuad：聚焦扇区的缩放与淡入时长。
+    // [GameCSS] itemquickslotview2.css:331-332 ani-select-left/right 0.12s OutQuad: scale and fade duration of the focus segment.
+    static constexpr ULONGLONG kFocusMs = 120;
     static constexpr float kMouseDeadzone = 64.0f;
     static constexpr float kStickDeadzone = 0.5f;
-    static constexpr ULONGLONG kFadeInMs = 150;
-    static constexpr ULONGLONG kFadeOutMs = 110;
+    // [GameCSS] itemquickslotview2.css:3,4 .item-quickslot-body.cpp-show/.cpp-hide 走 sequencer，时长沿用弹窗的 166.7ms 与 150ms。
+    // [GameCSS] itemquickslotview2.css:3,4 .item-quickslot-body.cpp-show/.cpp-hide run sequencers; durations reuse the modal 166.7ms and 150ms.
+    static constexpr ULONGLONG kFadeInMs = 167;
+    static constexpr ULONGLONG kFadeOutMs = 150;
 
     RadialMenu() = default;
     ~RadialMenu() { ReleaseResources(); }

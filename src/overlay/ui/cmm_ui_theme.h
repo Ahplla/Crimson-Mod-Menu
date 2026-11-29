@@ -364,6 +364,9 @@ public:
     // 装饰线画刷（#f6f0f0 24%）
     // Deco line brush (#f6f0f0 @ 24%)
     ID2D1SolidColorBrush* DecoLine() const noexcept      { return m_decoLineBrush; }
+    // [GameCSS] itemquickslotview2.css:326 #ItemSignalText.cpp-select color #ffd9a8：轮盘聚焦扇区标签色。
+    // [GameCSS] itemquickslotview2.css:326 #ItemSignalText.cpp-select color #ffd9a8: the label colour of the focused wheel segment.
+    ID2D1SolidColorBrush* SliceFocus() const noexcept    { return m_sliceFocusBrush; }
     // 滚动条轨道画刷
     // Scrollbar track brush
     ID2D1SolidColorBrush* ScrollTrack() const noexcept   { return m_scrollTrackBrush; }
@@ -505,6 +508,7 @@ private:
     ID2D1SolidColorBrush* m_slotBgBrush = nullptr;
     ID2D1SolidColorBrush* m_trackBgBrush = nullptr;
     ID2D1SolidColorBrush* m_decoLineBrush = nullptr;
+    ID2D1SolidColorBrush* m_sliceFocusBrush = nullptr;
     ID2D1SolidColorBrush* m_scrollTrackBrush = nullptr;
     ID2D1SolidColorBrush* m_gaugeBorderBrush = nullptr;
     ID2D1SolidColorBrush* m_gaugeFillBrush = nullptr;

@@ -43,6 +43,9 @@ int TestEmbeddedTextureIntegrity() {
         {IDR_TEX_KNOWLEDGE_INK_MASK, 330, 330, 0xb613ae2fee8bed63ull, 0xaf80f73d2d210ed3ull},
         {IDR_TEX_KNOWLEDGE_CHARACTER_BG, 330, 330, 0x5154eb5c9cb824f9ull, 0x5432d4a9e1428371ull},
         {IDR_TEX_TOOLTIP_DECOLINE, 318, 318, 0x917db57e625053eaull, 0x14e69f2acd036f11ull},
+        // [GameCSS] templatecommon.css:1893：环底暗盘取自 cd_hud_itemquickslot_02.dds 的 900x900 材质，按 #333030 正片叠底烘焙后缩到 650px。
+        // [GameCSS] templatecommon.css:1893: the ring wash comes from the 900x900 material of cd_hud_itemquickslot_02.dds, baked with a #333030 multiply and scaled to 650px.
+        {IDR_TEX_ITEMQUICKSLOT_WASH, 650, 650, 0x9d129a6bc4173c7dull, 0xf3c85b28066e658dull},
     };
 #define TEXTURE_CHECK(condition) do { if (!(condition)) { \
     std::fprintf(stderr, "Texture integrity failed at line %d: %s\n", __LINE__, #condition); return 1; \
@@ -98,7 +101,7 @@ int TestEmbeddedTextureIntegrity() {
     // 图片负载上限为 6.5 MiB，为资源维护保留余量并防止体积回退。
     // Cap image payload at 6.5 MiB to allow asset maintenance while preventing size regressions.
     TEXTURE_CHECK(totalBytes < 13ull * 1024 * 1024 / 2);
-    std::printf("[PASS] TestEmbeddedTextureIntegrity (21 atlases, original dimensions & alpha & material green, %llu bytes)\n", totalBytes);
+    std::printf("[PASS] TestEmbeddedTextureIntegrity (22 atlases, original dimensions & alpha & material green, %llu bytes)\n", totalBytes);
 #undef TEXTURE_CHECK
     return 0;
 }

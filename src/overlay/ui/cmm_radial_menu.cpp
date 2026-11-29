@@ -32,9 +32,25 @@ std::string DisplayName(const RegisteredMod& mod) {
     return mod.mod_id;
 }
 
-float Smooth(float t) noexcept {
+// [GameCSS] itemquickslotview2.css:331-332 ani-select-left/right 的 OutQuad 缓动。
+// [GameCSS] itemquickslotview2.css:331-332 the OutQuad easing of ani-select-left/right.
+float OutQuad(float t) noexcept {
     t = std::clamp(t, 0.0f, 1.0f);
-    return t * t * (3.0f - 2.0f * t);
+    return 1.0f - (1.0f - t) * (1.0f - t);
+}
+
+// [GameCSS] itemquickslotview2.css:343-352 ani-select-left/right 关键帧：缩放 0.7 -> 1.13（70%）-> 1.0，透明度 0 -> 1（70%）。
+// [GameCSS] itemquickslotview2.css:343-352 ani-select-left/right keyframes: scale 0.7 -> 1.13 (70%) -> 1.0 and opacity 0 -> 1 (70%).
+float SelectKeyframeScale(float t) noexcept {
+    // [GameCSS] itemquickslotview2.css:331-332 animation-timing-function OutQuad 逐关键帧区间生效。
+    // [GameCSS] itemquickslotview2.css:331-332 the OutQuad timing function applies to each keyframe interval.
+    t = std::clamp(t, 0.0f, 1.0f);
+    if (t < 0.7f) return 0.7f + (1.13f - 0.7f) * OutQuad(t / 0.7f);
+    return 1.13f + (1.0f - 1.13f) * OutQuad((t - 0.7f) / 0.3f);
+}
+
+float SelectKeyframeAlpha(float t) noexcept {
+    return OutQuad(std::clamp(t, 0.0f, 1.0f) / 0.7f);
 }
 
 D2D1_POINT_2F Polar(float radius, float angle) noexcept {
@@ -143,9 +159,9 @@ void RadialMenu::Open(bool holdActive, ULONGLONG now) {
     m_openTick = now;
     m_cursorX = m_cursorY = 0.0f;
     m_dirty = true;
-    // [GameCSS] cdcommon.css:7 打开面板音效，与完整菜单一致。
-    // [GameCSS] cdcommon.css:7 panel-open sound, matching the full menu.
-    audio::Play(CRIMSON_SOUND_MENU_OPEN);
+    // [GameCSS] itemquickslotview2.css:3 .item-quickslot-body.cpp-show sound-event: ui__button__default。
+    // [GameCSS] itemquickslotview2.css:3 .item-quickslot-body.cpp-show sound-event: ui__button__default.
+    audio::Play(CRIMSON_SOUND_DEFAULT);
 }
 
 void RadialMenu::Close(ULONGLONG now) {
@@ -155,7 +171,9 @@ void RadialMenu::Close(ULONGLONG now) {
     m_closing = true;
     m_holdActive = false;
     m_closeTick = now;
-    audio::Play(CRIMSON_SOUND_MENU_CLOSE);
+    // [GameCSS] itemquickslotview2.css:4 .item-quickslot-body.cpp-hide 同样使用 ui__button__default。
+    // [GameCSS] itemquickslotview2.css:4 .item-quickslot-body.cpp-hide also uses ui__button__default.
+    audio::Play(CRIMSON_SOUND_DEFAULT);
 }
 
 void RadialMenu::Reset() noexcept {
@@ -167,13 +185,15 @@ void RadialMenu::Reset() noexcept {
 }
 
 float RadialMenu::Alpha(ULONGLONG now) const noexcept {
+    // [GameSeq] 与弹窗一致的纯透明度过渡（cmm_ui_native_motion.h 的 ModalOpacity）。
+    // [GameSeq] A pure opacity transition like the modals (ModalOpacity in cmm_ui_native_motion.h).
     if (m_closing) {
-        const float t = static_cast<float>(now - m_closeTick) / static_cast<float>(kFadeOutMs);
-        return std::max(0.0f, m_closeFrom * (1.0f - Smooth(t)));
+        const float t = std::clamp(static_cast<float>(now - m_closeTick) / static_cast<float>(kFadeOutMs), 0.0f, 1.0f);
+        return m_closeFrom * (1.0f - t);
     }
     if (!m_open) return 0.0f;
-    const float t = static_cast<float>(now - m_openTick) / static_cast<float>(kFadeInMs);
-    return m_openFrom + (1.0f - m_openFrom) * Smooth(t);
+    const float t = std::clamp(static_cast<float>(now - m_openTick) / static_cast<float>(kFadeInMs), 0.0f, 1.0f);
+    return m_openFrom + (1.0f - m_openFrom) * t;
 }
 
 std::string RadialMenu::SliceIdentity(int index) const {
@@ -338,7 +358,9 @@ void RadialMenu::SetHovered(int index, ULONGLONG now, bool sound) {
     m_hoverTick = now;
     // [GameHTML] settingsview.html：焦点切换沿用菜单的导航音效。
     // [GameHTML] settingsview.html: focus changes reuse the menu's navigate sound.
-    if (index >= 0 && sound) audio::Play(CRIMSON_SOUND_NAVIGATE);
+    // [GameHTML] itemquickslotview2.html:222 focus-sound: ui_button_click_control（进入格时）。
+    // [GameHTML] itemquickslotview2.html:222 focus-sound: ui_button_click_control when a slot is entered.
+    if (index >= 0 && sound) audio::Play(CRIMSON_SOUND_SCROLL);
 }
 
 void RadialMenu::Rotate(int delta, ULONGLONG now) {
@@ -355,9 +377,9 @@ void RadialMenu::ChangePage(int delta, ULONGLONG now) {
     Paginate();
     m_hovered = -1;
     m_hoverTick = now;
-    // [GameSeq] 子页签切换音效用于翻页。
-    // [GameSeq] The sub-tab switch sound is used for paging.
-    audio::Play(CRIMSON_SOUND_SUB_TAB);
+    // [GameHTML] itemquickslotview2.html:125,126 QuickSlotSelectPrev/NextKeyGuide trigger-sound: ui__button__click__tick。
+    // [GameHTML] itemquickslotview2.html:125,126 QuickSlotSelectPrev/NextKeyGuide trigger-sound: ui__button__click__tick.
+    audio::Play(CRIMSON_SOUND_TICK);
 }
 
 bool RadialMenu::SaveActiveMod() {
@@ -416,7 +438,9 @@ void RadialMenu::Activate(int index, int direction, const std::string& lang, ULO
     const RadialSlice slice = m_slices[static_cast<std::size_t>(index)];
     switch (slice.kind) {
         case RadialSliceKind::Mod:
-            audio::Play(CRIMSON_SOUND_DEFAULT);
+            // [GameHTML] quickslotitem.thtml:19,42 页签箭头 trigger-sound: ui__menu__tep（切换内容层级）。
+            // [GameHTML] quickslotitem.thtml:19,42 the tab arrow trigger-sound: ui__menu__tep when the content level changes.
+            audio::Play(CRIMSON_SOUND_TAB);
             EnterMod(slice.mod_id, lang);
             break;
         case RadialSliceKind::Back:
@@ -431,7 +455,9 @@ void RadialMenu::Activate(int index, int direction, const std::string& lang, ULO
             m_dirty = true;
             break;
         case RadialSliceKind::Item:
-            audio::Play(ApplyItem(slice, direction) ? CRIMSON_SOUND_DEFAULT : CRIMSON_SOUND_CANCEL);
+            // [GameHTML] itemquickslotview2.html:127,130 QuickSlotSelectKeyGuide trigger-sound: ui__button__click__a。
+            // [GameHTML] itemquickslotview2.html:127,130 QuickSlotSelectKeyGuide trigger-sound: ui__button__click__a.
+            audio::Play(ApplyItem(slice, direction) ? CRIMSON_SOUND_CONFIRM : CRIMSON_SOUND_CANCEL);
             m_dirty = true;
             break;
     }
@@ -506,7 +532,12 @@ bool RadialMenu::Update(const RadialInput& input, const std::string& lang, const
         // 右键在可步进的扇区上为反向操作，否则返回上一层或关闭。
         // Right-click reverses the action on a stepping slice, otherwise goes back a level or closes.
         if (index >= 0 && hoveredSteps()) Activate(index, -1, lang, now);
-        else if (m_level == 2) { audio::Play(CRIMSON_SOUND_CANCEL); GoBack(lang); }
+        else if (m_level == 2) {
+            // [GameHTML] itemquickslotview2.html:114 QuickSlotKeyguideDepthExitSet trigger-sound: ui__button__click__x。
+            // [GameHTML] itemquickslotview2.html:114 QuickSlotKeyguideDepthExitSet trigger-sound: ui__button__click__x.
+            audio::Play(CRIMSON_SOUND_CANCEL);
+            GoBack(lang);
+        }
         else Close(now);
     }
     if (m_open && input.mouse.wheelDelta != 0.0f) {
@@ -528,7 +559,12 @@ bool RadialMenu::Update(const RadialInput& input, const std::string& lang, const
             // 手柄 B 在第二层返回第一层；Esc（键盘）或第一层的 B 关闭轮盘。
             // Gamepad B goes from level 2 back to level 1; Esc (keyboard) or B on level 1 closes the radial.
             case OverlayAction::BackOrClose:
-                if (input.gamepad && m_level == 2) { audio::Play(CRIMSON_SOUND_CANCEL); GoBack(lang); }
+                if (input.gamepad && m_level == 2) {
+                    // [GameHTML] itemquickslotview2.html:114 退出层级音效。
+                    // [GameHTML] itemquickslotview2.html:114 exit-depth sound.
+                    audio::Play(CRIMSON_SOUND_CANCEL);
+                    GoBack(lang);
+                }
                 else Close(now);
                 break;
             case OverlayAction::Activate:
@@ -601,11 +637,11 @@ void RadialMenu::EnsureFormats(IDWriteFactory* dwrite, const std::string& lang) 
         out->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
         out->SetWordWrapping(wrap ? DWRITE_WORD_WRAPPING_WRAP : DWRITE_WORD_WRAPPING_NO_WRAP);
     };
-    // [GameCSS] cdcommon_font.css:26,34：扇区标签 19px，数值与说明 17px；中心标题沿用弹窗 24px。
-    // [GameCSS] cdcommon_font.css:26,34: slice labels at 19px, values and captions at 17px; the center title reuses the modal's 24px.
+    // [GameCSS] cdcommon_font.css:26,34：扇区标签 19px，数值与说明 17px；itemquickslotview2.css:58 中心提示名 28px。
+    // [GameCSS] cdcommon_font.css:26,34: slice labels at 19px, values and captions at 17px; itemquickslotview2.css:58 puts the center tooltip name at 28px.
     make(19.0f, false, m_fmtTitle);
     make(17.0f, false, m_fmtValue);
-    make(24.0f, true, m_fmtCenterTitle);
+    make(28.0f, true, m_fmtCenterTitle);
     make(17.0f, true, m_fmtCenterBody);
 }
 
@@ -649,7 +685,20 @@ void RadialMenu::Render(ID2D1RenderTarget* dc, const UiTheme& theme, IDWriteFact
     // [GameSeq] Fade in and out like the menu, scaling from 92% to 100% (shrinking back to 96% on close).
     const float scale = m_closing ? 0.96f + 0.04f * alpha : 0.92f + 0.08f * alpha;
     const bool layer = alpha < 0.999f;
+    const auto previousAntialias = dc->GetAntialiasMode();
     dc->SetTransform(base);
+    dc->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+    // [GameCSS] itemquickslotview2.css:6 .opacity-quickslot-bg mask-gradient-start-opacity 0.9；cdcommon.css:109 #MainMenuDimmed × #222325 multiply：
+    // 轮盘与弹窗共用同一层全屏暗化，本身只按 alpha 淡出，因此绘制在图层之外。
+    // [GameCSS] itemquickslotview2.css:6 .opacity-quickslot-bg mask-gradient-start-opacity 0.9; cdcommon.css:109 #MainMenuDimmed x #222325 multiply:
+    // the wheel shares the modal full-screen dim, which fades by alpha alone and is therefore drawn outside the layer.
+    {
+        RenderContext dim{};
+        dim.dc = dc;
+        dim.theme = &theme;
+        dim.viewport = vp;
+        Widgets::RenderModalBackdrop(dim, alpha);
+    }
     if (layer) {
         D2D1_LAYER_PARAMETERS lp{};
         lp.contentBounds = D2D1::InfiniteRect();
@@ -657,57 +706,69 @@ void RadialMenu::Render(ID2D1RenderTarget* dc, const UiTheme& theme, IDWriteFact
         lp.opacity = alpha;
         dc->PushLayer(lp, nullptr);
     }
-    const auto previousAntialias = dc->GetAntialiasMode();
-    dc->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-    // [GameCSS] cdcommon.css:28 .npc-menu-modal-dimmed 的暗色遮罩，轮盘使用较轻的透明度以保留游戏画面。
-    // [GameCSS] cdcommon.css:28 .npc-menu-modal-dimmed backdrop tint, lighter for the radial so the game stays visible.
-    const D2D1_RECT_F screen{-vp.originX / vp.scale, -vp.originY / vp.scale,
-                             (vp.screenW - vp.originX) / vp.scale, (vp.screenH - vp.originY) / vp.scale};
-    dc->FillRectangle(screen, theme.BrushByColor(D2D1::ColorF(25.0f / 255, 32.0f / 255, 33.0f / 255, 0.45f)));
-
     auto& assets = OverlayAssets::Instance();
     const auto wheel = D2D1::Matrix3x2F::Scale(scale, scale) * D2D1::Matrix3x2F::Translation(cx, cy) * base;
-    const float hoverT = Smooth(static_cast<float>(now - m_hoverTick) / 120.0f);
+    // [GameSeq] 聚焦扇区按 ani-select-left/right 的 0.12s 进度求值，其余格保持静止态。
+    // [GameSeq] The focused segment evaluates the 0.12s ani-select-left/right progress; every other slot stays at rest.
+    const float focusT = std::clamp(static_cast<float>(now - m_hoverTick) / static_cast<float>(kFocusMs), 0.0f, 1.0f);
+    const float focusScale = SelectKeyframeScale(focusT);
+    const float focusAlpha = SelectKeyframeAlpha(focusT);
     const std::size_t count = std::min(m_slices.size(), kRingSlots);
     const float step = kTwoPi / static_cast<float>(kRingSlots);
+    const float slotAngle = 360.0f / static_cast<float>(kRingSlots);
+    // [GameCSS] templatecommon.css:1893 .quickslot-bg background-image cd_hud_itemquickslot_bg_00 900x900 画进 650px 轮盘盒、background-color #333030 multiply。
+    // [GameCSS] templatecommon.css:1893 .quickslot-bg draws cd_hud_itemquickslot_bg_00 (900x900) into the 650px wheel box with background-color #333030 multiply.
+    dc->SetTransform(wheel);
+    assets.DrawSprite(dc, SpriteId::ItemQuickslot_Wash,
+        D2D1::RectF(-kRingBox * 0.5f, -kRingBox * 0.5f, kRingBox * 0.5f, kRingBox * 0.5f));
     // [GameCSS] itemquickslotview2.css:257-264 .quickslot-item-equipped-bg* 232x165 与 :245,248-255 .quickslot-item-focus-bg-8-* 232x152：
     // 精灵以格中心为中心（self-center）并按 rotate-z 旋转；游戏的第 i 格位于 (i+1)*45°（第 7 格为 0°），此处第 0 格位于 0°，八个位置相同。
     // [GameCSS] itemquickslotview2.css:257-264 .quickslot-item-equipped-bg* 232x165 and :245,248-255 .quickslot-item-focus-bg-8-* 232x152:
     // sprites are centered on the slot (self-center) and turned by rotate-z; the game's slot i sits at (i+1)*45deg (slot 7 at 0deg), here slot 0 is at 0deg, the same eight positions.
     const auto plate = D2D1::RectF(-116.0f, -kSlotRadius - 82.5f, 116.0f, -kSlotRadius + 82.5f);
     const auto focus = D2D1::RectF(-116.0f, -kSlotRadius - 76.0f, 116.0f, -kSlotRadius + 76.0f);
+    const auto slotPivot = D2D1::Point2F(0.0f, -kSlotRadius);
     for (std::size_t i = 0; i < kRingSlots; ++i) {
         const bool occupied = i < count;
         const bool hovered = occupied && static_cast<int>(i) == m_hovered;
-        // 悬停格沿径向外移，并由底板淡入为金边聚焦扇区。
-        // The hovered slot moves outward along its radius and fades from the plate to the gold-rimmed focus segment.
-        const float push = hovered ? 8.0f * hoverT : 0.0f;
-        dc->SetTransform(D2D1::Matrix3x2F::Translation(0.0f, -push) *
-                         D2D1::Matrix3x2F::Rotation(360.0f / static_cast<float>(kRingSlots) * static_cast<float>(i)) * wheel);
+        // [GameSeq] 聚焦格以格中心为原点按 ani-select 关键帧缩放，底板淡出、聚焦扇区淡入。
+        // [GameSeq] The focused slot scales about its own centre per the ani-select keyframes, the plate fading out as the focus segment fades in.
+        const float slotScale = hovered ? focusScale : 1.0f;
+        dc->SetTransform(D2D1::Matrix3x2F::Scale(slotScale, slotScale, slotPivot) *
+                         D2D1::Matrix3x2F::Rotation(slotAngle * static_cast<float>(i)) * wheel);
         // [GameCSS] itemquickslotview2.css:126 空槽以 0.3 透明度的类别图示意；这里空格以 40% 透明度的底板显示。
         // [GameCSS] itemquickslotview2.css:126 marks empty slots with a category image at 0.3 opacity; here an empty slot is the plate at 40%.
-        const float plateOpacity = !occupied ? 0.4f : hovered ? 1.0f - hoverT : 1.0f;
+        const float plateOpacity = !occupied ? 0.4f : hovered ? 1.0f - focusAlpha : 1.0f;
         if (plateOpacity > 0.0f) assets.DrawSprite(dc, SpriteId::Quickslot_Segment, plate, plateOpacity);
-        if (hovered) assets.DrawSprite(dc, SpriteId::Quickslot_SegmentFocus, focus, hoverT);
+        if (hovered && focusAlpha > 0.0f) assets.DrawSprite(dc, SpriteId::Quickslot_SegmentFocus, focus, focusAlpha);
     }
     dc->SetTransform(wheel);
     for (std::size_t i = 0; i < count; ++i) {
         const bool hovered = static_cast<int>(i) == m_hovered;
         const float mid = step * static_cast<float>(i);
         const auto& slice = m_slices[i];
-        const auto center = Polar(kSlotRadius + (hovered ? 8.0f * hoverT : 0.0f), mid);
+        const auto center = Polar(kSlotRadius, mid);
         const float chord = 2.0f * kSlotRadius * std::sin(step * 0.5f);
         const float width = std::clamp(chord - 18.0f, 70.0f, 170.0f);
+        // [GameCSS] cdcommon_font.css:26 扇区标签 19px #f6f0f0；itemquickslotview2.css:326 聚焦时切 #ffd9a8 并加 1px #18181866 描边。
+        // [GameCSS] cdcommon_font.css:26 slice labels are 19px #f6f0f0; itemquickslotview2.css:326 turns the focused label #ffd9a8 with a 1px #18181866 stroke.
         const bool fixed = slice.kind != RadialSliceKind::Mod && slice.kind != RadialSliceKind::Item;
-        ID2D1Brush* titleBrush = hovered ? static_cast<ID2D1Brush*>(theme.Gold()) :
+        ID2D1Brush* titleBrush = hovered ? static_cast<ID2D1Brush*>(theme.SliceFocus()) :
             fixed ? static_cast<ID2D1Brush*>(theme.WhiteSoft()) : static_cast<ID2D1Brush*>(theme.White());
         const float titleY = slice.value.empty() && slice.gauge < 0.0f ? center.y : center.y - 13.0f;
-        theme.DrawTextShadowed(dc, Ellipsize(theme, slice.title, m_fmtTitle.Get(), width), m_fmtTitle.Get(),
-            D2D1::RectF(center.x - width * 0.5f, titleY - 13.0f, center.x + width * 0.5f, titleY + 13.0f), titleBrush);
+        const auto titleRect = D2D1::RectF(center.x - width * 0.5f, titleY - 13.0f, center.x + width * 0.5f, titleY + 13.0f);
+        const auto title = Ellipsize(theme, slice.title, m_fmtTitle.Get(), width);
+        // [GameSeq] 标签随聚焦格一起缩放，与底板共用同一关键帧。
+        // [GameSeq] The label scales with the focused slot, sharing the plate's keyframes.
+        const float textScale = hovered ? focusScale : 1.0f;
+        dc->SetTransform(D2D1::Matrix3x2F::Scale(textScale, textScale, center) * wheel);
+        if (hovered) theme.DrawTextStroked(dc, title, m_fmtTitle.Get(), titleRect, titleBrush, false);
+        else theme.DrawTextShadowed(dc, title, m_fmtTitle.Get(), titleRect, titleBrush);
         if (!slice.value.empty()) {
-            ID2D1Brush* valueBrush = hovered ? static_cast<ID2D1Brush*>(theme.Beige()) : static_cast<ID2D1Brush*>(theme.TextDim());
+            // [GameCSS] cdcommon_font.css:34 数值 17px #f6f0f0，聚焦不改变颜色。
+            // [GameCSS] cdcommon_font.css:34 values are 17px #f6f0f0 and keep their colour when focused.
             theme.DrawTextShadowed(dc, Ellipsize(theme, slice.value, m_fmtValue.Get(), width), m_fmtValue.Get(),
-                D2D1::RectF(center.x - width * 0.5f, center.y + 1.0f, center.x + width * 0.5f, center.y + 25.0f), valueBrush);
+                D2D1::RectF(center.x - width * 0.5f, center.y + 1.0f, center.x + width * 0.5f, center.y + 25.0f), theme.White());
         }
         if (slice.gauge >= 0.0f) {
             // [GameCSS] gauge.css .common-gauge-bar-wrap：5px 高的数值条。
@@ -725,20 +786,28 @@ void RadialMenu::Render(ID2D1RenderTarget* dc, const UiTheme& theme, IDWriteFact
     const float cursorLength = std::sqrt(m_cursorX * m_cursorX + m_cursorY * m_cursorY);
     if (m_open && cursorLength >= 1.0f) {
         const float degrees = std::atan2(m_cursorY, m_cursorX) * 180.0f / std::numbers::pi_v<float>;
-        dc->SetTransform(D2D1::Matrix3x2F::Rotation(degrees) * wheel);
-        // [GameCSS] itemquickslotview2.css:571 .radial-cursor-line：4px 高的 cd_common_gauge_00 与 #c0a778 正片叠底（纹理灰度约 176）。
-        // [GameCSS] itemquickslotview2.css:571 .radial-cursor-line: a 4px cd_common_gauge_00 multiplied with #c0a778 (texture gray about 176).
-        constexpr float gray = 176.0f / 255.0f;
-        assets.DrawSpriteTinted(dc, SpriteId::Common00_Gauge00, D2D1::RectF(0.0f, -2.0f, cursorLength, 2.0f),
-            theme.BrushByColor(D2D1::ColorF(gray * 192.0f / 255, gray * 167.0f / 255, gray * 120.0f / 255, 1.0f)));
-        // [GameCSS] itemquickslotview2.css:573 .radial-cursor-tip.cpp-enter-slot：进入格时末端显示 cd_icon_option_button_L。
-        // [GameCSS] itemquickslotview2.css:573 .radial-cursor-tip.cpp-enter-slot: inside a slot the tip shows cd_icon_option_button_L.
-        if (m_hovered >= 0)
-            assets.DrawSprite(dc, SpriteId::OptionButton_Right, D2D1::RectF(cursorLength - 7.0f, -10.0f, cursorLength + 7.0f, 10.0f));
+        const auto ray = D2D1::Matrix3x2F::Rotation(degrees) * wheel;
+        // [GameCSS] itemquickslotview2.css:474 .radial-cursor-line max-line-distance 100：线长即指针距离，上限 100px。
+        // [GameCSS] itemquickslotview2.css:474 .radial-cursor-line max-line-distance 100: the line is the pointer distance, capped at 100px.
+        const float length = std::min(cursorLength, kCursorLineMaxLength);
+        dc->SetTransform(ray);
+        assets.DrawBitmapHead(dc, assets.RadialCursorLine(),
+            D2D1::RectF(0.0f, -kCursorLineHeight * 0.5f, length, kCursorLineHeight * 0.5f), kCursorLineTileWidth);
+        // [GameCSS] itemquickslotview2.css:476-477 .radial-cursor-tip left 97%、25px；.cpp-enter-slot 换用 cd_common_queickslot_cursor_arrow。
+        // [GameCSS] itemquickslotview2.css:476-477 .radial-cursor-tip sits at 97% with 25px; .cpp-enter-slot swaps in cd_common_queickslot_cursor_arrow.
+        const float tipX = length * 0.97f;
+        assets.DrawBitmapHead(dc, m_hovered >= 0 ? assets.RadialCursorArrow() : assets.RadialCursorTip(),
+            D2D1::RectF(tipX - kCursorTipSize * 0.5f, -kCursorTipSize * 0.5f,
+                       tipX + kCursorTipSize * 0.5f, kCursorTipSize * 0.5f));
         dc->SetTransform(wheel);
+        // [GameCSS] itemquickslotview2.css:475 .radial-cursor-center 12px，居中于轮盘中心。
+        // [GameCSS] itemquickslotview2.css:475 .radial-cursor-center is 12px, centred on the wheel.
+        assets.DrawBitmapHead(dc, assets.RadialCursorPoint(),
+            D2D1::RectF(-kCursorPointSize * 0.5f, -kCursorPointSize * 0.5f,
+                       kCursorPointSize * 0.5f, kCursorPointSize * 0.5f));
     }
-    // [GameCSS] itemquickslotview2.css:55,60,63 .quickslot-tooltip-wrap：中心提示（270px 宽）显示悬停项名称，名称与数值之间为 250px 噪点装饰线。
-    // [GameCSS] itemquickslotview2.css:55,60,63 .quickslot-tooltip-wrap: the center tooltip (270px wide) shows the hovered name, with a 250px noise rule between name and value.
+    // [GameCSS] itemquickslotview2.css:55,58,59 .quickslot-tooltip-wrap：中心提示（270px 宽）显示悬停项名称（28px），名称与数值之间为 250px 渐隐装饰线。
+    // [GameCSS] itemquickslotview2.css:55,58,59 .quickslot-tooltip-wrap: the center tooltip (270px wide) shows the hovered name at 28px with a 250px fading rule between name and value.
     std::string title, body, header;
     if (m_hovered >= 0 && static_cast<std::size_t>(m_hovered) < count) {
         const auto& slice = m_slices[static_cast<std::size_t>(m_hovered)];
@@ -760,14 +829,21 @@ void RadialMenu::Render(ID2D1RenderTarget* dc, const UiTheme& theme, IDWriteFact
         title = I18nManager::Instance().GetText("cmm_radial_title", "Quick Menu");
     }
     const float textW = 250.0f;
+    // [GameCSS] cdcommon_font.css:34 17px #acacac：上方模组上下文行。
+    // [GameCSS] cdcommon_font.css:34 17px #acacac: the mod context line above the name.
     if (!header.empty())
         theme.DrawTextShadowed(dc, Ellipsize(theme, header, m_fmtValue.Get(), textW), m_fmtValue.Get(),
             D2D1::RectF(-textW * 0.5f, -78.0f, textW * 0.5f, -54.0f), theme.TextDim());
+    // [GameCSS] itemquickslotview2.css:58 .quickslot-center-tooltip-name font-title-sub 28px #f6f0f0。
+    // [GameCSS] itemquickslotview2.css:58 .quickslot-center-tooltip-name uses font-title-sub at 28px #f6f0f0.
     if (!title.empty())
         theme.DrawTextShadowed(dc, Utf8ToWide(title), m_fmtCenterTitle.Get(),
-            D2D1::RectF(-textW * 0.5f, -52.0f, textW * 0.5f, body.empty() ? 30.0f : 8.0f), theme.Yellow());
+            D2D1::RectF(-textW * 0.5f, -52.0f, textW * 0.5f, body.empty() ? 30.0f : 8.0f), theme.White());
     if (!body.empty()) {
-        assets.DrawNativeGlow(dc, OverlayAssets::NativeGlow::ModalLine, D2D1::RectF(-textW * 0.5f, 9.0f, textW * 0.5f, 10.0f), 1.0f);
+        // [GameCSS] itemquickslotview2.css:59 #QuickItemTooltipCenterLine 250x1、mask-gradient-width 100px、上下 margin 各 7px；cdcommon.css:46 装饰线 #f6f0f0 24%。
+        // [GameCSS] itemquickslotview2.css:59 #QuickItemTooltipCenterLine is 250x1 with mask-gradient-width 100px and 7px margins; cdcommon.css:46 deco line #f6f0f0 at 24%.
+        theme.DrawHorizontalFadeLine(dc, -textW * 0.5f, 9.0f, textW, 1.0f,
+            D2D1::ColorF(246.0f / 255.0f, 240.0f / 255.0f, 240.0f / 255.0f, 0.24f));
         theme.DrawTextShadowed(dc, Utf8ToWide(body), m_fmtCenterBody.Get(),
             D2D1::RectF(-textW * 0.5f, 12.0f, textW * 0.5f, 58.0f), theme.White());
     }

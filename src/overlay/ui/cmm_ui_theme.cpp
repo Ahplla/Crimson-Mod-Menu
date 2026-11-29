@@ -292,6 +292,7 @@ void UiTheme::ReleaseBrushes() {
     SafeRelease(&m_slotBgBrush);
     SafeRelease(&m_trackBgBrush);
     SafeRelease(&m_decoLineBrush);
+    SafeRelease(&m_sliceFocusBrush);
     SafeRelease(&m_scrollTrackBrush);
     SafeRelease(&m_gaugeBorderBrush);
     SafeRelease(&m_gaugeFillBrush);
@@ -431,6 +432,9 @@ void UiTheme::CreateBrushes(ID2D1RenderTarget* dc) {
     // [GameCSS] cdcommon.css:46 #f6f0f0 装饰线画刷 24%
     // [GameCSS] cdcommon.css:46 #f6f0f0 deco line brush at 24% alpha
     dc->CreateSolidColorBrush(D2D1::ColorF(246.0f / 255.0f, 240.0f / 255.0f, 240.0f / 255.0f, 0.24f), &m_decoLineBrush);
+    // [GameCSS] itemquickslotview2.css:326 #ItemSignalText.cpp-select #ffd9a8 轮盘聚焦标签画刷
+    // [GameCSS] itemquickslotview2.css:326 #ItemSignalText.cpp-select #ffd9a8 brush for the focused wheel label
+    dc->CreateSolidColorBrush(D2D1::ColorF(1.0f, 217.0f / 255.0f, 168.0f / 255.0f, 1.0f), &m_sliceFocusBrush);
     // [GameCSS] cdcommon.css vscroll-track 滚动条轨道画刷
     // [GameCSS] cdcommon.css vscroll-track scrollbar track brush
     dc->CreateSolidColorBrush(D2D1::ColorF(229.0f / 255.0f, 210.0f / 255.0f, 201.0f / 255.0f, 0.20f), &m_scrollTrackBrush);

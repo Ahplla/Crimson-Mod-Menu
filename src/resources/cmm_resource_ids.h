@@ -60,3 +60,6 @@
 // [GameXML] texture/cd_tootip_decoline.xml:2 cd_tooltip_decoline_00 GetRect 1,1,664,664，缩放到运行时 318px 圆噪点。
 // [GameXML] texture/cd_tootip_decoline.xml:2 cd_tooltip_decoline_00 GetRect 1,1,664,664, scaled to the 318px noise circle.
 #define IDR_TEX_TOOLTIP_DECOLINE 121
+// [GameCSS] templatecommon.css:1893 .quickslot-item-list-bg-8 cd_hud_itemquickslot_bg_00 900x900 铺满 650px 轮盘，并按 #333030 正片叠底烘焙。
+// [GameCSS] templatecommon.css:1893 .quickslot-item-list-bg-8 cd_hud_itemquickslot_bg_00 900x900 covering the 650px wheel, baked with the #333030 multiply.
+#define IDR_TEX_ITEMQUICKSLOT_WASH 122

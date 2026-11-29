@@ -87,12 +87,16 @@ IDR_TEX_ABOUT_ICON RCDATA "textures/cmm_mod_menu.png"
 309 RCDATA "audio/880489046.wav"
 310 RCDATA "audio/929607284.wav"
 
-; [GameXML] cd_ink_bg_03.xml:2：Toast 墨迹标签，版权属于 Pearl Abyss。
+; [GameXML] cd_ink_bg_03.xml:2：Toast 墨迹标签
 ; [GameXML] cd_ink_bg_03.xml:2: Toast ink label, copyright Pearl Abyss.
 IDR_TEX_TOAST_INK_LABEL RCDATA "textures/tex_toast_ink_label.png"
 
-; [GameCSS] knowledgepanel2.css:163、170：知识弹窗图片背后的水墨底与圆噪点装饰，版权属于 Pearl Abyss。
+; [GameCSS] knowledgepanel2.css:163、170：知识弹窗图片背后的水墨底与圆噪点装饰
 ; [GameCSS] knowledgepanel2.css:163,170: the ink plate and noise circle behind the knowledge popup image, copyright Pearl Abyss.
 IDR_TEX_KNOWLEDGE_INK_MASK RCDATA "textures/cd_ink_tooltip_mask_04.png"
 IDR_TEX_KNOWLEDGE_CHARACTER_BG RCDATA "textures/cd_knowledgeimage_character_bg.png"
 IDR_TEX_TOOLTIP_DECOLINE RCDATA "textures/cd_tooltip_decoline_00.png"
+
+; [GameCSS] templatecommon.css:1893：轮盘环底暗盘
+; [GameCSS] templatecommon.css:1893: the ring wash behind the wheel, copyright Pearl Abyss.
+IDR_TEX_ITEMQUICKSLOT_WASH RCDATA "textures/cd_hud_itemquickslot_bg_00.png"
