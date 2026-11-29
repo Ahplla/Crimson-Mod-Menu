@@ -18,6 +18,9 @@
 namespace cmm::ui {
 struct DialogExitTestAccess {
     static void Finish(UiController& c) { c.m_dialogExitStarted=GetTickCount64()-151; }
+    // 审计出图前把入场动画推到结束，避免半透明帧。
+    // Push the entrance animation to completion before audit frames so nothing renders half transparent.
+    static void Entered(UiController& c) { c.m_dialogStarted=GetTickCount64()-151; }
     // 知识弹窗的分区几何只读暴露给测试，用于核对原生 CSS 的像素位置。
     // Read-only access to the knowledge popup geometry so tests can verify the native CSS pixel positions.
     static const KnowledgePanelLayout& Knowledge(const UiController& c) { return c.m_knowledgePanel; }
@@ -253,6 +256,8 @@ int TestModDialogs() {
                 if (FAILED(frame->WriteSource(bitmap.Get(), nullptr))) return;
                 frame->Commit(); encoder->Commit();
             };
+            ui::DialogExitTestAccess::Entered(controller);
+            DIALOG_CHECK(render());
             savePng(L"knowledge-popup-image.png");
             const float imagePanelHeight = geometry.panel.bottom - geometry.panel.top;
             DIALOG_CHECK(registry.CompleteDialog(knowledge, CRIMSON_DIALOG_NO));
@@ -269,23 +274,33 @@ int TestModDialogs() {
             DIALOG_CHECK(!textGeometry.hasImage);
             DIALOG_CHECK(textGeometry.image.right == textGeometry.image.left);
             DIALOG_CHECK(textGeometry.panel.bottom - textGeometry.panel.top < imagePanelHeight);
+            ui::DialogExitTestAccess::Entered(controller);
+            DIALOG_CHECK(render());
             savePng(L"knowledge-popup-no-image.png");
             DIALOG_CHECK(registry.CompleteDialog(textHandle, CRIMSON_DIALOG_NO));
             ui::DialogExitTestAccess::Finish(controller);
             DIALOG_CHECK(render());
+            // 审计模式两次弹窗都由程序关闭，结果在准备阶段分发两次。
+            // The audit path closes both popups programmatically, so two results dispatch during the prepare step.
+            overlay.PrepareDialogs();
+            DIALOG_CHECK(knowledgeResults.values.size() == 2);
+            DIALOG_CHECK(knowledgeResults.values[0] == CRIMSON_DIALOG_NO &&
+                knowledgeResults.values[1] == CRIMSON_DIALOG_NO);
+        } else {
+            // 用户关闭路径：Esc 只有关闭动作，结果报告 CRIMSON_DIALOG_NO。
+            // User dismissal: Esc only dismisses and reports CRIMSON_DIALOG_NO.
+            input.HandleWin32Message(nullptr, WM_KEYDOWN, VK_ESCAPE, 0);
+            DIALOG_CHECK(render() && !registry.GetActiveDialog());
+            // 结果在下一帧准备阶段分发，与消息弹窗一致。
+            // Results are dispatched during the next frame's prepare step, matching message dialogs.
+            DIALOG_CHECK(render());
+            DIALOG_CHECK(knowledgeResults.values.size() == 1 && knowledgeResults.values[0] == CRIMSON_DIALOG_NO);
+            input.HandleWin32Message(nullptr, WM_KEYUP, VK_ESCAPE, 0);
         }
-
-        input.HandleWin32Message(nullptr, WM_KEYDOWN, VK_ESCAPE, 0);
-        DIALOG_CHECK(render() && !registry.GetActiveDialog());
-        // 结果在下一帧准备阶段分发，与消息弹窗一致。
-        // Results are dispatched during the next frame's prepare step, matching message dialogs.
-        DIALOG_CHECK(render());
-        DIALOG_CHECK(knowledgeResults.values.size() == 1 && knowledgeResults.values[0] == CRIMSON_DIALOG_NO);
         ui::DialogExitTestAccess::Finish(controller);
         DIALOG_CHECK(render() && !controller.HasDialogVisual());
         overlay.PrepareDialogs();
         DIALOG_CHECK(!input.IsMenuOpen());
-        input.HandleWin32Message(nullptr, WM_KEYUP, VK_ESCAPE, 0);
     }
 
     // 第三层页面继续绘制，但弹窗期间不接收输入；完成后原页面恢复。
