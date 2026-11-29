@@ -101,6 +101,17 @@ namespace Widgets {
         const std::vector<std::string>& labels, bool savePrompt, bool preferSingleLine = false);
     void RenderMessageModal(const RenderContext& ctx, const ModalActionBar& actions, const D2D1_RECT_F& panel,
         const std::wstring& title, const std::wstring& message);
+    // [GameHTML] knowledgepanel2.html:386-424；[GameCSS] knowledgepanel2.css:158-196：知识弹窗面板与关闭按键组。
+    // [GameHTML] knowledgepanel2.html:386-424; [GameCSS] knowledgepanel2.css:158-196: knowledge popup panel and its dismissal keyguide.
+    void LayoutKnowledgePanel(UiTheme& theme, const ViewportMetrics& vp, InputDevice dev,
+        ModalActionBar& bar, KnowledgePanelLayout& layout, const std::string& title,
+        const std::string& message, const std::string& closeLabel, std::uint32_t imageWidth,
+        std::uint32_t imageHeight);
+    // [GameHTML] knowledgepanel2.html:397-424：绘制标题牌、分类、描述牌与图片，并复用弹窗按键组。
+    // [GameHTML] knowledgepanel2.html:397-424: draw the title plaque, category, description plaque and image, reusing the modal keyguides.
+    void RenderKnowledgePanel(const RenderContext& ctx, const ModalActionBar& bar,
+        const KnowledgePanelLayout& layout, ID2D1Bitmap* image, const std::wstring& category,
+        const std::wstring& title, const std::wstring& message);
     void RenderModalBackdrop(const RenderContext& ctx, float alpha);
     void RenderExternalTextEditor(const RenderContext& ctx, const ExternalTextEditor& editor);
     // 绘制全屏半透明背景遮罩

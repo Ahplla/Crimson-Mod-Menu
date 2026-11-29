@@ -3,6 +3,7 @@
 #pragma once
 
 #include "crimson_mod_menu_api.h"
+#include "crimson_mod_menu_enable_api.h"
 #include "cmm_hotkeys.h"
 #include "cmm_toasts.h"
 #include "../overlay/cmm_binding_filter.h"
@@ -26,15 +27,30 @@ namespace cmm {
 
 // 弹窗拥有提交文本；队列只共享不可变请求，结果在渲染线程分发。
 // Dialogs own submitted text; queues share immutable requests and dispatch results on the render thread.
+// 弹窗样式决定绘制路径：消息弹窗复用原生对话框，知识弹窗复用原生知识信息面板。
+// The dialog style selects the draw path: message dialogs reuse the native dialog and knowledge popups reuse the native knowledge information panel.
+enum class DialogStyle : std::uint8_t {
+    Message = 0,
+    Knowledge = 1
+};
+
 struct DialogRequest {
     CrimsonDialogHandle handle = 0;
     std::string mod_id, title, message, yes_text, no_text;
+    // 知识弹窗的分类小标题，消息弹窗为空。
+    // Category caption for knowledge popups, empty for message dialogs.
+    std::string category;
     std::uint32_t yes_hold_ms = 0, no_hold_ms = 0;
     CrimsonDialogResultFn on_result = nullptr;
     void* user_data = nullptr;
     // 宿主重启通知仅提供关闭操作，不调用模组结果回调。
     // Host restart notices offer only dismissal and never invoke mod result callbacks.
     bool restart_notice = false;
+    DialogStyle style = DialogStyle::Message;
+    // 已转换的预乘 BGRA8 像素，提交时复制，弹窗关闭后释放。
+    // Converted premultiplied BGRA8 pixels, copied on submission and released when the popup closes.
+    std::shared_ptr<const std::vector<std::uint8_t>> image_pixels;
+    std::uint32_t image_width = 0, image_height = 0;
 };
 
 struct TabAction {
@@ -399,6 +415,18 @@ struct RegisteredMod {
     // 按设置项键索引的激活回调
     // Activation callbacks indexed by item key
     std::unordered_map<std::string, ItemActivatedHandler> activated_handlers;
+
+    // 当前生效的启停状态（注册时取自保存的选择）；禁用时宿主不绘制叠加层、不派发热键、不打开页面。
+    // Effective enabled state (taken from the stored choice at registration); while disabled the host draws no overlays, dispatches no hotkeys and opens no pages.
+    bool                         enabled = true;
+    // 模组声明运行中无法启停，切换在重启后生效。
+    // The mod declared it cannot switch at runtime; toggling applies after a restart.
+    bool                         enable_requires_restart = false;
+    // 启停监听及其模块引用，重注册时保留。
+    // Enable listener and its module reference, preserved across re-registration.
+    CrimsonModEnabledChangedFn   on_enabled_changed = nullptr;
+    void*                        enabled_user_data = nullptr;
+    std::shared_ptr<void>        enabledCallbackModule;
 };
 
 // 当前激活的第三层自定义页面
@@ -713,6 +741,9 @@ public:
     // 弹窗使用先进先出队列，独立于菜单和第三层页面。
     // Dialogs use a FIFO queue independent of the menu and third-level pages.
     CrimsonDialogHandle ShowDialog(const std::string& mod_id, const CrimsonDialogOptions& options);
+    // 知识弹窗与消息弹窗共用队列、容量与结果分发，只在绘制与结果语义上不同。
+    // Knowledge popups share the queue, capacity and result dispatch with message dialogs and differ only in drawing and result semantics.
+    CrimsonDialogHandle ShowKnowledgePopup(const std::string& mod_id, const CrimsonKnowledgePopup& popup);
     bool CloseDialog(const std::string& mod_id, CrimsonDialogHandle handle);
     std::shared_ptr<const DialogRequest> GetActiveDialog() const;
     bool HasDialogWork() const;
@@ -727,7 +758,25 @@ public:
     bool HasHotkeyListeners() const;
     void DispatchHotkeys(const HotkeyInputSnapshot& input);
 
+    // 模组启停：已注册模组返回生效状态，否则返回保存的选择；宿主自身不可禁用。
+    // Mod enable state: registered mods report the effective state, others the stored choice; the host itself cannot be disabled.
+    static bool CanDisableMod(const std::string& mod_id);
+    bool IsModEnabled(const std::string& mod_id) const;
+    // 玩家切换：保存选择；可运行时切换的模组立即生效并在锁外通知一次，需要重启的模组排队重启提示。
+    // Player toggle: stores the choice; runtime-switchable mods apply it at once and are notified once outside locks, restart-only mods queue a restart notice.
+    bool SetModEnabled(const std::string& mod_id, bool enabled);
+    bool SetModEnabledListener(const std::string& mod_id, CrimsonModEnabledChangedFn fn, void* user_data, std::uint32_t flags);
+    // 配置加载后把保存的选择应用到更早注册的模组。
+    // Apply stored choices to mods that registered before the configuration was loaded.
+    void ApplyStoredModEnabledStates();
+
 private:
+    // 在持锁状态下查询模组是否被玩家禁用（未注册视为未禁用）。
+    // Query under the lock whether the player disabled a mod (unregistered counts as not disabled).
+    bool ModDisabledLocked(const std::string& mod_id) const;
+    // 应用一次生效状态变化；返回是否实际变化。
+    // Apply one effective-state change; returns whether it actually changed.
+    bool ApplyModEnabled(const std::string& mod_id, bool enabled, bool player_toggle);
     void ResolveHotkeyItem(HotkeyListenerState& listener, std::unique_lock<std::recursive_mutex>& serial);
     // 移除的监听移入 released，调用方解锁后再释放，避免在宿主锁内卸载模块。
     // Removed listeners move into released; callers drop it after unlocking so modules never unload under host locks.

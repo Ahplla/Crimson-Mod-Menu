@@ -3090,6 +3090,7 @@ int TestRestartRequired();
 int TestHostPersistence();
 int TestRebuildCost();
 int BenchmarkRebuildCost();
+int TestModEnabler();
 int TestCallbackWatchdog();
 int TestCallbackTimeoutConfig();
 int TestHotkeyListeners();
@@ -3160,6 +3161,7 @@ int main() {
     if (RunPreparedTest(TestGamepadApply) != 0) return 1;
     if (RunPreparedTest(TestSliderDragAutoSave) != 0) return 1;
     if (RunPreparedTest(TestModHomepage) != 0) return 1;
+    if (RunPreparedTest(TestModEnabler) != 0) return 1;
     if (RunPreparedTest(TestVisibleItemsLifetime) != 0) return 1;
     if (RunPreparedTest(TestBackgroundFontPreview) != 0) return 1;
     if (RunPreparedTest(TestNativeRowMaterial) != 0) return 1;

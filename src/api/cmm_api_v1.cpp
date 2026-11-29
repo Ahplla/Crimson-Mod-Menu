@@ -168,6 +168,12 @@ int CloseDialog(const char* mod_id, CrimsonDialogHandle dialog) {
     return cmm::api::Guarded("CloseDialog", 0, [&] { return (mod_id && cmm::ModRegistry::Instance().CloseDialog(mod_id, dialog)) ? 1 : 0; });
 }
 
+CrimsonDialogHandle ShowKnowledgePopup(const char* mod_id, const CrimsonKnowledgePopup* popup) {
+    return cmm::api::Guarded("ShowKnowledgePopup", CrimsonDialogHandle{}, [&] {
+        return mod_id && popup ? cmm::ModRegistry::Instance().ShowKnowledgePopup(mod_id, *popup) : 0;
+    });
+}
+
 int SetTabActions(const char* mod, const char* tab, const CrimsonTabAction* actions, uint32_t count) {
     if (!mod || !tab) return 0;
     try { return cmm::ModRegistry::Instance().SetTabActions(mod, tab, actions, count); } catch (...) { return 0; }
@@ -339,6 +345,7 @@ const CrimsonModMenuApiV1 kApiV1 = {
         return cmm::api::Guarded("DismissToast",0,[&] { return mod && cmm::ModRegistry::Instance().DismissToast(mod,handle) ? 1 : 0; });
     },
     &SetItemTooltip,
+    &ShowKnowledgePopup,
 };
 }
 

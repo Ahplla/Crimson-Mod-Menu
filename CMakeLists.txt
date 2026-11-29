@@ -75,6 +75,7 @@ set(CMM_CORE_SOURCES
     src/mod_discovery/cmm_hotkeys.cpp
     src/mod_discovery/cmm_charts.cpp
     src/mod_discovery/cmm_toasts.cpp
+    src/mod_discovery/cmm_mod_enabled.cpp
     src/bridge/cmm_i18n.cpp
     src/overlay/cmm_overlay_assets.cpp
     src/overlay/cmm_font_loader.cpp

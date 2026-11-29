@@ -65,6 +65,11 @@ The Toast operations accept CrimsonToastStyle values CRIMSON_TOAST_SHORT (0), CR
 | --- | --- | --- | --- |
 | CrimsonModMenu_GetApi | int | uint32_t api_version, void* out_api, uint32_t out_size | Acquire the single API table |
 | CrimsonModMenu_Shutdown | void | None | Stop the host through its lifecycle entry point |
+| CrimsonModMenu_CopyGameFont | int | wchar_t* family, uint32_t family_capacity, void** collection | Acquire the current game font with an owned collection reference |
+| CrimsonModMenu_GameFontRevision | uint64_t | None | Observe game font state changes |
+| CrimsonModMenu_OverlayState | int state | const char* mod_id, const char* layer_id | Query an absent, disabled, or enabled layer |
+| CrimsonModMenu_IsModEnabled | int state | const char* mod_id | Query whether the player [enabled](Enabling-Mods.md) a mod |
+| CrimsonModMenu_SetEnabledListener | int | const char* mod_id, CrimsonModEnabledChangedFn on_changed, void* user_data, uint32_t flags | Receive [enable](Enabling-Mods.md) changes or declare a restart requirement |
 
 Normal mod operations use the table. A mod ends its own integration with unregister_mod.
 

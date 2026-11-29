@@ -239,7 +239,9 @@ bool OverlayAssets::LoadResources(ID2D1RenderTarget* dc, HMODULE module) {
         SpriteId::Pattern_Diagonal02,
         SpriteId::Tile_Noise_Dark,
         SpriteId::Tile_Noise_GaugeBack,
-        SpriteId::Tile_Band_Diag
+        SpriteId::Tile_Band_Diag,
+        SpriteId::Pattern_Diagonal06,
+        SpriteId::Pattern_Noise02Alpha
     };
     // 严格对齐 CSS background-size：
     // Strictly match the CSS background-size values:
@@ -251,11 +253,15 @@ bool OverlayAssets::LoadResources(ID2D1RenderTarget* dc, HMODULE module) {
     // - Tile_Noise_Dark / GaugeBack (256px source): [GameCSS] CSS tile 128px (scale 0.5)
     // - Tile_Band_Diag (60px 源图): settingsview.css:77 background-size: 60px 60px (scale 1.0)
     // - Tile_Band_Diag (60px source): [GameCSS] settingsview.css:77 background-size: 60px 60px (scale 1.0)
+    // - Pattern_Diagonal06 (64px 源图): knowledgepanel2.css:174 background-size: 30px 30px (scale 30/64)
+    // - Pattern_Diagonal06 (64px source): [GameCSS] knowledgepanel2.css:174 background-size: 30px 30px (scale 30/64)
+    // - Pattern_Noise02Alpha (128px 源图): cdcommon.css:46 background-size: 128px 128px (scale 1.0)
+    // - Pattern_Noise02Alpha (128px source): [GameCSS] cdcommon.css:46 background-size: 128px 128px (scale 1.0)
     // 各平铺的缩放系数，与上方 CSS background-size 一一对应
     // Per-tile scale factors, one-to-one with the CSS background-size values above
     // [GameCSS] cdcommon.css:9 #MainMenuDimmed 未指定 background-size，cd_common_pattern_noise_01 以原始 256px (scale 1.0) 平铺
     // [GameCSS] cdcommon.css:9 #MainMenuDimmed omits background-size, so cd_common_pattern_noise_01 tiles at native 256px (scale 1.0)
-    const float tileScales[kTileSlotCount] = { 1.0f, 0.5f, 64.0f / 60.0f, 1.0f, 0.5f, 1.0f };
+    const float tileScales[kTileSlotCount] = { 1.0f, 0.5f, 64.0f / 60.0f, 1.0f, 0.5f, 1.0f, 30.0f / 64.0f, 1.0f };
     // 逐个生成平铺位图并创建对应的位图画刷
     // Generate each tile bitmap and create its bitmap brush
     for (std::size_t i = 0; i < kTileSlotCount; ++i) {
@@ -268,6 +274,16 @@ bool OverlayAssets::LoadResources(ID2D1RenderTarget* dc, HMODULE module) {
         } else if (tileIds[i] == SpriteId::Pattern_Diagonal02) {
             m_tiles[i] = CreateTintedTileBitmap(dc, info.atlas, info.rect,
                                                 D2D1::ColorF(249.0f / 255.0f, 213.0f / 255.0f, 152.0f / 255.0f, 1.0f)); // #f9d598
+        } else if (tileIds[i] == SpriteId::Pattern_Noise02Alpha) {
+            // [GameCSS] cdcommon.css:46 .common-decoline-noise：噪点乘 #f6f0f0，再由调用方按 5% 透明度铺放。
+            // [GameCSS] cdcommon.css:46 .common-decoline-noise: multiply the noise by #f6f0f0 and let callers draw it at 5% opacity.
+            m_tiles[i] = CreateTintedTileBitmap(dc, info.atlas, info.rect,
+                                                D2D1::ColorF(246.0f / 255.0f, 240.0f / 255.0f, 240.0f / 255.0f, 1.0f)); // #f6f0f0
+        } else if (tileIds[i] == SpriteId::Pattern_Diagonal06) {
+            // [GameCSS] knowledgepanel2.css:174 #KnowledgeInfoDiscriptionText：斜纹 multiply 到 #413e3d 底色，得到不透明牌面。
+            // [GameCSS] knowledgepanel2.css:174 #KnowledgeInfoDiscriptionText: multiply the diagonal into #413e3d for an opaque plaque.
+            m_tiles[i] = CreateBaseTileBitmap(dc, info.atlas, info.rect,
+                                              D2D1::ColorF(65.0f / 255.0f, 62.0f / 255.0f, 61.0f / 255.0f, 1.0f)); // #413e3d
         } else {
             // 其余平铺原样裁剪，不做染色
             // Other tiles are cropped as-is, without tinting
@@ -488,6 +504,22 @@ ID2D1Bitmap* OverlayAssets::CreateTintedTileBitmap(ID2D1RenderTarget* dc, AtlasI
     if (!ui::ReadUiTextureCrop(m_wicFactory, m_resourceModule, IDR_TEX_PATTERN_00, crop, source)) return nullptr;
     std::vector<std::uint8_t> pixels;
     ui::MultiplyUiTexture(source, tint, pixels);
+    ID2D1Bitmap* tile = nullptr;
+    const auto props = D2D1::BitmapProperties(D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
+    if (FAILED(dc->CreateBitmap(D2D1::SizeU(source.width, source.height), pixels.data(), source.width * 4, props, &tile))) return nullptr;
+    return tile;
+}
+
+// [GameCSS] knowledgepanel2.css:174 #KnowledgeInfoDiscriptionText：底图 multiply 到底色后整块不透明，可按整块平铺。
+// [GameCSS] knowledgepanel2.css:174 #KnowledgeInfoDiscriptionText: multiply the tile into the base color so the opaque block tiles as a whole.
+ID2D1Bitmap* OverlayAssets::CreateBaseTileBitmap(ID2D1RenderTarget* dc, AtlasId atlas, const D2D1_RECT_F& src, D2D1_COLOR_F base) {
+    if (!dc || atlas != AtlasId::Pattern00) return nullptr;
+    ui::UiTexturePixels source;
+    const WICRect crop{static_cast<INT>(src.left), static_cast<INT>(src.top),
+                       static_cast<INT>(src.right - src.left), static_cast<INT>(src.bottom - src.top)};
+    if (!ui::ReadUiTextureCrop(m_wicFactory, m_resourceModule, IDR_TEX_PATTERN_00, crop, source)) return nullptr;
+    std::vector<std::uint8_t> pixels;
+    ui::MultiplyUiTextureOverBase(source, base, pixels);
     ID2D1Bitmap* tile = nullptr;
     const auto props = D2D1::BitmapProperties(D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
     if (FAILED(dc->CreateBitmap(D2D1::SizeU(source.width, source.height), pixels.data(), source.width * 4, props, &tile))) return nullptr;
@@ -775,6 +807,10 @@ void OverlayAssets::DrawTiled(ID2D1RenderTarget* dc, SpriteId tile, const D2D1_R
         case SpriteId::Tile_Noise_Dark:         slot = 3; break;
         case SpriteId::Tile_Noise_GaugeBack:    slot = 4; break;
         case SpriteId::Tile_Band_Diag:          slot = 5; break;
+        // [GameCSS] knowledgepanel2.css:174 描述牌斜纹与 cdcommon.css:46 装饰线噪点各占一个槽位。
+        // [GameCSS] knowledgepanel2.css:174 description diagonal and cdcommon.css:46 deco-line noise each own a slot.
+        case SpriteId::Pattern_Diagonal06:      slot = 6; break;
+        case SpriteId::Pattern_Noise02Alpha:    slot = 7; break;
         default: return;
     }
     if (slot < 0 || static_cast<std::size_t>(slot) >= kTileSlotCount) return;
@@ -799,6 +835,8 @@ ID2D1BitmapBrush* OverlayAssets::GetTileBrush(SpriteId tile) const {
         case SpriteId::Tile_Noise_Dark:         slot = 3; break;
         case SpriteId::Tile_Noise_GaugeBack:    slot = 4; break;
         case SpriteId::Tile_Band_Diag:          slot = 5; break;
+        case SpriteId::Pattern_Diagonal06:      slot = 6; break;
+        case SpriteId::Pattern_Noise02Alpha:    slot = 7; break;
         default: return nullptr;
     }
     return (slot >= 0 && static_cast<std::size_t>(slot) < kTileSlotCount) ? m_tileBrushes[slot] : nullptr;

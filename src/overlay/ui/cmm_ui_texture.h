@@ -59,4 +59,23 @@ inline void MultiplyUiTexture(const UiTexturePixels& source, const D2D1_COLOR_F&
     }
 }
 
+// [GameCSS] knowledgepanel2.css:174 #KnowledgeInfoDiscriptionText：背景色与底图以 multiply 合成且结果不透明。
+// [GameCSS] knowledgepanel2.css:174 #KnowledgeInfoDiscriptionText: background color and image multiply into an opaque result.
+// 按 CSS 的分层覆盖计算：底图不透明处乘上底色，其余位置保留底色本身。
+// The layered CSS coverage keeps the base color where the image is transparent and multiplies it where the image is opaque.
+inline void MultiplyUiTextureOverBase(const UiTexturePixels& source, const D2D1_COLOR_F& base,
+                                       std::vector<std::uint8_t>& output) {
+    output.resize(source.bgra.size());
+    const float baseChannels[3] = {base.b, base.g, base.r};
+    for (std::size_t p = 0; p < source.bgra.size(); p += 4) {
+        const float a = source.bgra[p + 3] / 255.0f;
+        for (int c = 0; c < 3; ++c) {
+            const float baseValue = std::clamp(baseChannels[c], 0.0f, 1.0f);
+            const float blended = baseValue * (1.0f - a) + baseValue * (source.bgra[p + c] / 255.0f) * a;
+            output[p + c] = static_cast<std::uint8_t>(std::lround(255.0f * blended));
+        }
+        output[p + 3] = 255u;
+    }
+}
+
 }

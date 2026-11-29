@@ -447,6 +447,9 @@ public:
     IDWriteTextFormat* FormatChartCaption() const noexcept { return m_formatChartCaption; }
     IDWriteTextFormat* FormatSmall() const noexcept        { return m_formatSmall; }
     IDWriteTextFormat* FormatVersion() const noexcept      { return m_formatVersion; }
+    // [GameCSS] knowledgepanel2.css:174 #KnowledgeInfoDiscriptionText 的 15px 米色正文。
+    // [GameCSS] knowledgepanel2.css:174 15px beige body of #KnowledgeInfoDiscriptionText.
+    IDWriteTextFormat* FormatKnowledgeBody() const noexcept { return m_formatKnowledgeBody; }
     IDWriteTextFormat* FormatKeyguide() const noexcept     { return m_formatKeyguide; }
     IDWriteTextFormat* FormatModalTitle() const noexcept   { return m_formatModalTitle; }
     IDWriteTextFormat* FormatModalBody() const noexcept    { return m_formatModalBody; }
@@ -539,6 +542,7 @@ private:
     IDWriteTextFormat* m_formatChartCaption = nullptr;
     IDWriteTextFormat*    m_formatSmall = nullptr;
     IDWriteTextFormat*    m_formatVersion = nullptr;
+    IDWriteTextFormat*    m_formatKnowledgeBody = nullptr;
     IDWriteTextFormat*    m_formatKeyguide = nullptr;
     IDWriteTextFormat*    m_formatModalTitle = nullptr;
     IDWriteTextFormat*    m_formatModalBody = nullptr;

@@ -719,7 +719,7 @@ void RenderSettingRow(const RenderContext& ctx, std::size_t index, const Display
         titleRight, below ? row.bounds.top + 10.0f + row.presentation_title_height : row.bounds.bottom);
     // [GameCSS] cdcommon_font.css:26 .font-text-minor-white：进度条与状态标题使用正常白色，只读属性仍由输入逻辑处理。
     // [GameCSS] cdcommon_font.css:26 .font-text-minor-white: progress and status titles retain normal white; input handling still enforces read-only state.
-    ID2D1Brush* tfg = UsesDisabledAppearance(row)
+    ID2D1Brush* tfg = UsesDisabledAppearance(row) || row.mod_disabled
                           ? static_cast<ID2D1Brush*>(ctx.theme->Disabled())
                           : static_cast<ID2D1Brush*>(ctx.theme->White());
     ctx.theme->DrawTextShadowed(ctx.dc, title, (row.item.presentation || hasIcon) ? ctx.theme->FormatTable() : ctx.theme->FormatItem(), titleRect, tfg);
@@ -738,7 +738,29 @@ void RenderSettingRow(const RenderContext& ctx, std::size_t index, const Display
         case RowKind::ModHeader: {
             const std::wstring sub = Utf8ToWide(row.subtitle_utf8);
             const D2D1_RECT_F vr = D2D1::RectF(row.controlBounds.left + 16.0f, row.bounds.top, row.rightArrowBounds.left - 12.0f, row.bounds.bottom);
-            ctx.theme->DrawTextShadowed(ctx.dc, sub, ctx.theme->FormatValue(), vr, focused ? ctx.theme->Gold() : ctx.theme->TextDim());
+            ctx.theme->DrawTextShadowed(ctx.dc, sub, ctx.theme->FormatValue(), vr,
+                focused ? ctx.theme->Gold() : (row.mod_disabled ? ctx.theme->Disabled() : ctx.theme->TextDim()));
+            // [GameCSS] cdcommon_font.css:43-45 & selection.css:23：标题后沿用状态徽章的无框语义文字与带黑边圆点，标出禁用与待重启。
+            // [GameCSS] cdcommon_font.css:43-45 & selection.css:23: after the title, reuse the status badge's boxless text and black-rimmed dot for disabled and restart-pending states.
+            float badgeX = 0;
+            if (row.mod_disabled || row.mod_restart_pending) badgeX = titleRect.left + std::ceil(ctx.theme->MeasureTextWidth(title,
+                ctx.theme->FormatItem(), std::max(0.0f, titleRect.right - titleRect.left))) + 22.0f;
+            const auto drawBadge = [&](const char* key, const char* fallback, const D2D1_COLOR_F& tone) {
+                const std::wstring text = Utf8ToWide(I18nManager::Instance().GetText(key, fallback));
+                const float textW = std::min(320.0f, ctx.theme->MeasureTextWidth(text, ctx.theme->FormatValueLeft(), 320.0f));
+                if (badgeX + 16.0f + textW > titleRect.right) return;
+                const float cy = (row.bounds.top + row.bounds.bottom) * 0.5f;
+                const D2D1_POINT_2F dotPt = D2D1::Point2F(badgeX + 4.0f, cy);
+                if (ctx.theme->PureBlack()) ctx.dc->FillEllipse(D2D1::Ellipse(dotPt, 4.5f, 4.5f), ctx.theme->PureBlack());
+                ID2D1SolidColorBrush* dotB = ctx.theme->BrushByColor(tone);
+                if (dotB) ctx.dc->FillEllipse(D2D1::Ellipse(dotPt, 3.5f, 3.5f), dotB);
+                ctx.theme->DrawTextShadowed(ctx.dc, text, ctx.theme->FormatValueLeft(),
+                    D2D1::RectF(badgeX + 16.0f, row.bounds.top, badgeX + 16.0f + textW + 4.0f, row.bounds.bottom),
+                    dotB ? static_cast<ID2D1Brush*>(dotB) : static_cast<ID2D1Brush*>(ctx.theme->White()));
+                badgeX += 16.0f + textW + 22.0f;
+            };
+            if (row.mod_disabled) drawBadge("cmm_mod_badge_disabled", "Disabled", D2D1::ColorF(0xd1 / 255.0f, 0x4d / 255.0f, 0x45 / 255.0f, 1.0f));
+            if (row.mod_restart_pending) drawBadge("cmm_mod_badge_restart", "Takes effect after restart", D2D1::ColorF(0xff / 255.0f, 0xd2 / 255.0f, 0x92 / 255.0f, 1.0f));
             DrawArrow(ctx, SpriteId::OptionButton_Right, row.rightArrowBounds, focused,
                       PointInRect(ctx.mouseX, ctx.mouseY, row.rightArrowBounds), false);
             break;
@@ -1771,6 +1793,242 @@ void RenderMessageModal(const RenderContext& ctx, const ModalActionBar& actions,
     actionContext.mouseValid=false;
     for (std::size_t i=0;i<actions.keyguides.size();++i)
         RenderKeyguideButton(actionContext,actions.keyguides[i],highlighted==static_cast<int>(i));
+}
+
+// [GameHTML] knowledgepanel2.html:386-424；[GameCSS] knowledgepanel2.css:158-196：知识信息面板的固定几何。
+// [GameHTML] knowledgepanel2.html:386-424; [GameCSS] knowledgepanel2.css:158-196: fixed geometry of the knowledge information panel.
+// 游戏里该面板是知识界面内的独立信息栏，弹窗沿用同一套分区，只把它居中放在遮罩之上。
+// In game the panel is a standalone column inside the knowledge view; the popup reuses the same sections centered above the backdrop.
+namespace {
+// [GameCSS] knowledgepanel2.css:171 #KnowledgeInfoDescriptionTextWrap width: 480px。
+// [GameCSS] knowledgepanel2.css:171 #KnowledgeInfoDescriptionTextWrap width: 480px.
+constexpr float kKnowledgeColumnWidth = 480.0f;
+// [GameCSS] knowledgepanel2.css:174 #KnowledgeInfoDiscriptionText width: 94%，padding-left: 10px，padding-top/bottom: 4px。
+// [GameCSS] knowledgepanel2.css:174 #KnowledgeInfoDiscriptionText width: 94%, padding-left: 10px, padding-top/bottom: 4px.
+constexpr float kKnowledgePlaqueWidth = kKnowledgeColumnWidth * 0.94f;
+constexpr float kKnowledgePlaquePaddingLeft = 10.0f;
+constexpr float kKnowledgePlaquePaddingY = 4.0f;
+constexpr float kKnowledgePlaqueRadius = 4.0f;
+// [GameCSS] knowledgepanel2.css:174 #KnowledgeInfoDescriptionTextWrap left: -10px。
+// [GameCSS] knowledgepanel2.css:174 #KnowledgeInfoDescriptionTextWrap left: -10px.
+constexpr float kKnowledgePlaqueOffsetX = -10.0f;
+// [GameCSS] knowledgepanel2.css:169 #KnowledgeInfoDescriptionTextWrap max-height: 480px。
+// [GameCSS] knowledgepanel2.css:169 #KnowledgeInfoDescriptionTextWrap max-height: 480px.
+constexpr float kKnowledgeDescriptionMaxHeight = 480.0f;
+// [GameCSS] knowledgepanel2.css:163 .knowledge-info-image：330px 方框、margin-left: 50px。
+// [GameCSS] knowledgepanel2.css:163 .knowledge-info-image: 330px box with margin-left: 50px.
+constexpr float kKnowledgeImageBox = 330.0f;
+constexpr float kKnowledgeImageInset = 50.0f;
+// [GameCSS] knowledgepanel2.css:160 与 176：图片底 330 与标题牌 top: 350 之间的 20px 间距。
+// [GameCSS] knowledgepanel2.css:160 and 176: 20px between the image bottom at 330 and the title plaque at 350.
+constexpr float kKnowledgeImageGap = 20.0f;
+// [GameCSS] knowledgepanel2.css:175 #KnowledgeInfoTitleBg background-size: 480px 68px、repeat-y、left: -18px。
+// [GameCSS] knowledgepanel2.css:175 #KnowledgeInfoTitleBg background-size: 480px 68px, repeat-y, left: -18px.
+constexpr float kKnowledgeTitleBgWidth = 480.0f;
+constexpr float kKnowledgeTitleBgHeight = 68.0f;
+constexpr float kKnowledgeTitleBgOverhang = 18.0f;
+// [GameCSS] knowledgepanel2.css:176 #KnowledgeInfoTitleWrap width: 438px；:179 标题 margin-right: 20px。
+// [GameCSS] knowledgepanel2.css:176 #KnowledgeInfoTitleWrap width: 438px; :179 title margin-right: 20px.
+constexpr float kKnowledgeTitleWidth = 438.0f;
+constexpr float kKnowledgeTitleRightMargin = 20.0f;
+// [GameCSS] knowledgepanel2.css:181-182 标题上下装饰线 left: -45px、width: 115%。
+// [GameCSS] knowledgepanel2.css:181-182 title deco lines at left: -45px with width: 115%.
+constexpr float kKnowledgeDecoLineOverhang = 45.0f;
+constexpr float kKnowledgeDecoLineScale = 1.15f;
+// [GameCSS] knowledgepanel2.css:177 #KnowledgeInfoTitleGroup top: -32px。
+// [GameCSS] knowledgepanel2.css:177 #KnowledgeInfoTitleGroup top: -32px.
+constexpr float kKnowledgeCategoryBands = 32.0f;
+// [GameCSS] knowledgepanel2.css:183-184 装饰圆点 3px、left: -19px。
+// [GameCSS] knowledgepanel2.css:183-184 deco dots are 3px wide at left: -19px.
+constexpr float kKnowledgeDotSize = 3.0f;
+constexpr float kKnowledgeDotOverhang = 19.0f;
+// [GameCSS] cdcommon.css:46 .common-decoline-noise opacity: 0.05。
+// [GameCSS] cdcommon.css:46 .common-decoline-noise opacity: 0.05.
+constexpr float kKnowledgeDecoLineAlpha = 0.05f;
+// [GameCSS] knowledgepanel2.css:164 .knowledge-info-image 的 mask-gradient-width: 10px。
+// [GameCSS] knowledgepanel2.css:164 .knowledge-info-image mask-gradient-width: 10px.
+constexpr float kKnowledgeImageFade = 10.0f;
+// [GameCSS] templatecommon.css:2974 弹窗操作区 60px，知识弹窗沿用同一按键组结构。
+// [GameCSS] templatecommon.css:2974 the modal action strip is 60px and knowledge popups reuse it.
+constexpr float kKnowledgeActionBar = 60.0f;
+constexpr float kKnowledgePanelPaddingTop = 30.0f;
+constexpr float kKnowledgePanelPaddingBottom = 24.0f;
+constexpr float kKnowledgePanelPaddingLeft = 56.0f;
+constexpr float kKnowledgePanelPaddingRight = 24.0f;
+constexpr float kKnowledgePanelWidth =
+    kKnowledgePanelPaddingLeft + kKnowledgeColumnWidth + kKnowledgePanelPaddingRight;
+}
+
+void LayoutKnowledgePanel(UiTheme& theme, const ViewportMetrics& vp, InputDevice dev,
+    ModalActionBar& bar, KnowledgePanelLayout& layout, const std::string& title,
+    const std::string& message, const std::string& closeLabel, std::uint32_t imageWidth,
+    std::uint32_t imageHeight) {
+    layout = {};
+    layout.hasImage = imageWidth > 0 && imageHeight > 0;
+    const float textWidth = kKnowledgePlaqueWidth - kKnowledgePlaquePaddingLeft;
+    float descriptionHeight = 23.0f;
+    if (auto* textLayout = theme.AcquireTextLayout(Utf8ToWide(message), theme.FormatKnowledgeBody(),
+            textWidth, kKnowledgeDescriptionMaxHeight)) {
+        DWRITE_TEXT_METRICS metrics{};
+        if (SUCCEEDED(textLayout->GetMetrics(&metrics)))
+            descriptionHeight = std::max(23.0f, std::ceil(metrics.height));
+        textLayout->Release();
+    }
+    descriptionHeight = std::min(descriptionHeight, kKnowledgeDescriptionMaxHeight);
+    float titleHeight = 32.0f;
+    if (auto* textLayout = theme.AcquireTextLayout(Utf8ToWide(title), theme.FormatDescTitle(),
+            kKnowledgeTitleWidth - kKnowledgeTitleRightMargin, 320.0f)) {
+        DWRITE_TEXT_METRICS metrics{};
+        if (SUCCEEDED(textLayout->GetMetrics(&metrics))) titleHeight = std::max(32.0f, std::ceil(metrics.height));
+        textLayout->Release();
+    }
+    const float plaqueHeight = descriptionHeight + 2.0f * kKnowledgePlaquePaddingY;
+    // [GameCSS] knowledgepanel2.css:179 标题 margin-top: 3px、margin-bottom: 5px 合为 8px 行盒。
+    // [GameCSS] knowledgepanel2.css:179 title margins of 3px and 5px combine into an 8px line box.
+    const float titleBlock = titleHeight + 8.0f;
+    const float contentHeight = kKnowledgePanelPaddingTop +
+        (layout.hasImage ? kKnowledgeImageBox + kKnowledgeImageGap : 0.0f) +
+        kKnowledgeCategoryBands + titleBlock + plaqueHeight + kKnowledgePanelPaddingBottom;
+    const float panelHeight = contentHeight + kKnowledgeActionBar;
+    const float top = std::max(20.0f, std::floor((vp.ContentHeight() - panelHeight) * 0.5f));
+    const float left = std::floor((vp.viewW - kKnowledgePanelWidth) * 0.5f);
+    layout.panel = {left, top, left + kKnowledgePanelWidth, top + panelHeight};
+    const float contentLeft = left + kKnowledgePanelPaddingLeft;
+    float y = top + kKnowledgePanelPaddingTop;
+    if (layout.hasImage) {
+        // [GameCSS] knowledgepanel2.css:164 use-original-texture-size：图片按原始比例放进 330px 方框。
+        // [GameCSS] knowledgepanel2.css:164 use-original-texture-size: the image keeps its own aspect inside the 330px box.
+        const float scale = std::min(kKnowledgeImageBox / static_cast<float>(imageWidth),
+                                     kKnowledgeImageBox / static_cast<float>(imageHeight));
+        const float width = static_cast<float>(imageWidth) * scale;
+        const float height = static_cast<float>(imageHeight) * scale;
+        const float boxLeft = contentLeft + kKnowledgeImageInset;
+        layout.image = {std::floor(boxLeft + (kKnowledgeImageBox - width) * 0.5f),
+                        std::floor(y + (kKnowledgeImageBox - height) * 0.5f), 0.0f, 0.0f};
+        layout.image.right = layout.image.left + width;
+        layout.image.bottom = layout.image.top + height;
+        y += kKnowledgeImageBox + kKnowledgeImageGap;
+    }
+    layout.category = {contentLeft, y, contentLeft + kKnowledgeTitleWidth, y + kKnowledgeCategoryBands};
+    y += kKnowledgeCategoryBands;
+    layout.title = {contentLeft, y + 3.0f,
+                    contentLeft + kKnowledgeTitleWidth - kKnowledgeTitleRightMargin, y + titleHeight};
+    y = layout.title.bottom + 5.0f;
+    // [GameCSS] knowledgepanel2.css:173 描述牌与标题之间沿用 margin-top: 5px。
+    // [GameCSS] knowledgepanel2.css:173 the description plaque keeps its 5px margin-top below the title.
+    const float plaqueTop = y + 5.0f;
+    const float plaqueLeft = contentLeft + kKnowledgePlaqueOffsetX;
+    layout.description = {plaqueLeft, plaqueTop, plaqueLeft + kKnowledgePlaqueWidth, plaqueTop + plaqueHeight};
+    layout.descriptionText = {plaqueLeft + kKnowledgePlaquePaddingLeft, plaqueTop + kKnowledgePlaquePaddingY,
+                              plaqueLeft + kKnowledgePlaqueWidth - kKnowledgePlaquePaddingLeft,
+                              plaqueTop + plaqueHeight - kKnowledgePlaquePaddingY};
+    bar.keyguides.clear();
+    // [GameHTML] keyguide.thtml:40-63；[GameCSS] templatecommon.css:2974-2977：知识弹窗只有一个关闭按键组。
+    // [GameHTML] keyguide.thtml:40-63; [GameCSS] templatecommon.css:2974-2977: knowledge popups carry a single dismissal keyguide.
+    const bool pad = dev == InputDevice::Gamepad;
+    const auto icon = pad ? PadIconRectForBit(13) : KeyIconRectForVK(VK_ESCAPE);
+    KeyguideButton key;
+    key.iconAtlas = pad ? AtlasId::Keyguide00 : AtlasId::Keyguide01;
+    key.iconSrc = {icon.x, icon.y, icon.x + icon.w, icon.y + icon.h};
+    key.label = Utf8ToWide(closeLabel);
+    key.action = OverlayAction::BackOrClose;
+    key.holdMs = 0;
+    bar.keyguides.push_back(std::move(key));
+    LayoutModalKeyguides(theme, bar, layout.panel);
+}
+
+void RenderKnowledgePanel(const RenderContext& ctx, const ModalActionBar& bar,
+    const KnowledgePanelLayout& layout, ID2D1Bitmap* image, const std::wstring& category,
+    const std::wstring& title, const std::wstring& message) {
+    if (!ctx.dc || !ctx.theme) return;
+    auto& assets = OverlayAssets::Instance();
+    ID2D1RenderTarget* dc = ctx.dc;
+    // [GameCSS] knowledgepanel2.css:164 .knowledge-info-image：上下各 10px 线性渐隐，中间保持原样。
+    // [GameCSS] knowledgepanel2.css:164 .knowledge-info-image: 10px linear fade at the top and bottom while the middle stays intact.
+    if (layout.hasImage && image) {
+        const float height = layout.image.bottom - layout.image.top;
+        const float fade = std::min(kKnowledgeImageFade, height * 0.5f);
+        const float rows = std::max(1.0f, std::floor(fade));
+        const float rowHeight = fade / rows;
+        for (float row = 0.0f; row < rows; row += 1.0f) {
+            const float alpha = (row + 0.5f) / rows;
+            const float top = layout.image.top + row * rowHeight;
+            const float bottom = top + rowHeight;
+            const D2D1_RECT_F source{layout.image.left, top, layout.image.right, bottom};
+            dc->DrawBitmap(image, D2D1::RectF(source.left, top, source.right, bottom), alpha,
+                D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, &source);
+            const float mirroredTop = layout.image.bottom - (row + 1.0f) * rowHeight;
+            const float mirroredBottom = mirroredTop + rowHeight;
+            const D2D1_RECT_F mirrored{layout.image.left, mirroredTop, layout.image.right, mirroredBottom};
+            dc->DrawBitmap(image, D2D1::RectF(mirrored.left, mirroredTop, mirrored.right, mirroredBottom),
+                alpha, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, &mirrored);
+        }
+        const float solidTop = layout.image.top + fade;
+        const float solidBottom = layout.image.bottom - fade;
+        if (solidBottom > solidTop) {
+            const D2D1_RECT_F solid{layout.image.left, solidTop, layout.image.right, solidBottom};
+            dc->DrawBitmap(image, D2D1::RectF(solid.left, solidTop, solid.right, solidBottom), 1.0f,
+                D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, &solid);
+        }
+    }
+    // [GameCSS] knowledgepanel2.css:175 #KnowledgeInfoTitleBg：标题牌纹理 repeat-y，超出 68px 时纵向重复。
+    // [GameCSS] knowledgepanel2.css:175 #KnowledgeInfoTitleBg: the title plaque repeats vertically beyond 68px.
+    const SpriteInfo plaque = GetSpriteInfo(SpriteId::Common00_TooltipTitleBg08);
+    const float plaqueLeft = layout.title.left - kKnowledgeTitleBgOverhang;
+    const float plaqueTop = layout.title.top - 3.0f;
+    const float plaqueHeight = (layout.title.bottom - layout.title.top) + 8.0f;
+    for (float y = plaqueTop; y < plaqueTop + plaqueHeight; y += kKnowledgeTitleBgHeight) {
+        const float slice = std::min(kKnowledgeTitleBgHeight, plaqueTop + plaqueHeight - y);
+        const float sourceBottom = plaque.rect.top +
+            (plaque.rect.bottom - plaque.rect.top) * (slice / kKnowledgeTitleBgHeight);
+        assets.DrawAtlasRegion(dc, plaque.atlas, {plaque.rect.left, plaque.rect.top, plaque.rect.right, sourceBottom},
+            {plaqueLeft, y, plaqueLeft + kKnowledgeTitleBgWidth, y + slice});
+    }
+    // [GameCSS] knowledgepanel2.css:181-182；[GameCSS] cdcommon.css:46：标题上下 1px 噪点装饰线。
+    // [GameCSS] knowledgepanel2.css:181-182; [GameCSS] cdcommon.css:46: 1px noise deco lines above and below the title.
+    const float decoLeft = layout.title.left - kKnowledgeDecoLineOverhang;
+    const float decoWidth = kKnowledgeTitleWidth * kKnowledgeDecoLineScale;
+    assets.DrawTiled(dc, SpriteId::Pattern_Noise02Alpha,
+        {decoLeft, plaqueTop, decoLeft + decoWidth, plaqueTop + 1.0f}, kKnowledgeDecoLineAlpha);
+    assets.DrawTiled(dc, SpriteId::Pattern_Noise02Alpha,
+        {decoLeft, plaqueTop + plaqueHeight - 1.0f, decoLeft + decoWidth, plaqueTop + plaqueHeight},
+        kKnowledgeDecoLineAlpha);
+    // [GameCSS] knowledgepanel2.css:183-184：标题牌左端 3px 圆点，颜色 #cecece。
+    // [GameCSS] knowledgepanel2.css:183-184: 3px dots at the left end of the plaque in #cecece.
+    auto* dot = ctx.theme->BrushByColor(D2D1::ColorF(206.0f / 255.0f, 206.0f / 255.0f, 206.0f / 255.0f, 1.0f));
+    if (dot) {
+        const float dotX = layout.title.left - kKnowledgeDotOverhang;
+        dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(dotX, plaqueTop),
+            kKnowledgeDotSize * 0.5f, kKnowledgeDotSize * 0.5f), dot);
+        dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(dotX, plaqueTop + plaqueHeight),
+            kKnowledgeDotSize * 0.5f, kKnowledgeDotSize * 0.5f), dot);
+    }
+    // [GameHTML] knowledgepanel2.html:403 #KnowledgeInfoTitleGroup：17px 白色分类小标题。
+    // [GameHTML] knowledgepanel2.html:403 #KnowledgeInfoTitleGroup: 17px white category caption.
+    if (!category.empty())
+        ctx.theme->DrawTextShadowed(dc, category, ctx.theme->FormatDescBody(), layout.category, ctx.theme->White());
+    // [GameHTML] knowledgepanel2.html:408 #KnowledgeInfoTitle：24px 黄色主标题。
+    // [GameHTML] knowledgepanel2.html:408 #KnowledgeInfoTitle: 24px yellow main title.
+    ctx.theme->DrawTextShadowed(dc, title, ctx.theme->FormatDescTitle(), layout.title, ctx.theme->Yellow());
+    // [GameCSS] knowledgepanel2.css:174 #KnowledgeInfoDiscriptionText：4px 圆角的 #413e3d 斜纹牌面。
+    // [GameCSS] knowledgepanel2.css:174 #KnowledgeInfoDiscriptionText: 4px rounded #413e3d diagonal plaque.
+    if (auto* plaqueBrush = assets.GetTileBrush(SpriteId::Pattern_Diagonal06))
+        dc->FillRoundedRectangle(D2D1::RoundedRect(layout.description, kKnowledgePlaqueRadius, kKnowledgePlaqueRadius),
+            plaqueBrush);
+    // [GameCSS] cdcommon_font.css:41 .font-text-caption-minor-beige：15px 米色正文 #e0c9b1。
+    // [GameCSS] cdcommon_font.css:41 .font-text-caption-minor-beige: 15px beige body in #e0c9b1.
+    if (!message.empty())
+        ctx.theme->DrawTextShadowed(dc, message, ctx.theme->FormatKnowledgeBody(), layout.descriptionText,
+            ctx.theme->BrushByColor(D2D1::ColorF(224.0f / 255.0f, 201.0f / 255.0f, 177.0f / 255.0f, 1.0f)));
+    auto actionContext = ctx;
+    actionContext.keyguideHoverAlpha = ctx.modalBtnAlpha;
+    // [GameHTML] keyguide.thtml:50 .keyguide-hover：只绘制当前输入方式对应的一个目标。
+    // [GameHTML] keyguide.thtml:50 .keyguide-hover: draw one target for the current input mode only.
+    MouseState mouse{};mouse.valid = ctx.mouseValid;mouse.x = ctx.mouseX;mouse.y = ctx.mouseY;
+    const int highlighted = ModalKeyguideHighlightIndex(bar, mouse);
+    actionContext.mouseValid = false;
+    for (std::size_t i = 0; i < bar.keyguides.size(); ++i)
+        RenderKeyguideButton(actionContext, bar.keyguides[i], highlighted == static_cast<int>(i));
 }
 
 void RenderSavePromptModal(const RenderContext& ctx) {

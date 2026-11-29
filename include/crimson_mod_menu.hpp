@@ -1,5 +1,8 @@
 #pragma once
 #include "crimson_mod_menu_api.h"
+// 启停查询入口与主表分开导出，封装头统一引用。
+// Enable query entry points are exported separately from the main table and referenced by the wrapper.
+#include "crimson_mod_menu_enable_api.h"
 // v1 的纯数据构造与绑定辅助函数，不依赖宿主导出解析。
 // Pure v1 data builders and binding helpers, independent of host export resolution.
 #include <windows.h>
@@ -464,8 +467,7 @@ inline bool ParseRangeValue(std::string_view text, float& out_low, float& out_hi
 
 namespace crimson::v1 {
 namespace detail {
-inline HMODULE HostModule() {
-    const auto host = GetModuleHandleW(L"CrimsonModMenu.asi");
+inline HMODULE HostModule() {    const auto host = GetModuleHandleW(L"CrimsonModMenu.asi");
     return host ? host : GetModuleHandleW(nullptr);
 }
 }
@@ -588,9 +590,17 @@ inline bool GetStoredValue(const char* mod_id, const char* tab, const char* item
     return ReadStoredValue(api.get_stored_value,mod_id,tab,item,value,text);
 }
 
+// 启停入口由宿主导出；缺失时按旧版宿主处理，模组不启用该功能。
+// The host exports the enable entry points; when missing the host is older and the mod skips the feature.
+inline bool HasEnableSwitch(HMODULE host = detail::HostModule()) {
+    return host && GetProcAddress(host, "CrimsonModMenu_IsModEnabled") &&
+        GetProcAddress(host, "CrimsonModMenu_SetEnabledListener");
+}
+
 class Client {
 public:
     bool Connect(HMODULE host = detail::HostModule()) { return LoadApi(api_,host); }
+    bool HasEnableSwitch() const { return v1::HasEnableSwitch(); }
     explicit operator bool() const noexcept { return api_.register_mod != nullptr; }
     const CrimsonModMenuApiV1& Api() const noexcept { return api_; }
     bool HasHotkeys() const noexcept { return api_.set_hotkey_listener && api_.set_hotkey_enabled; }
@@ -718,6 +728,18 @@ public:
     }
     CrimsonDialogHandle ShowDialog(const CrimsonDialogOptions& options) const {
         return Api().show_dialog ? Api().show_dialog(id_.c_str(), &options) : 0;
+    }
+    // 知识弹窗复用弹窗句柄与结果回调，表尾成员缺失时返回零。
+    // Knowledge popups reuse dialog handles and result callbacks, returning zero when the tail member is absent.
+    CrimsonDialogHandle ShowKnowledgePopup(const CrimsonKnowledgePopup& popup) const {
+        return Api().show_knowledge_popup ? Api().show_knowledge_popup(id_.c_str(), &popup) : 0;
+    }
+    // 启停状态由宿主保存；旧版宿主或缺省返回行为按未禁用处理。
+    // The host stores the enable state; older hosts or failures report an enabled mod.
+    bool IsEnabled() const { return CrimsonModMenu_IsModEnabled(id_.c_str()) != 0; }
+    bool SetEnabledListener(CrimsonModEnabledChangedFn fn, void* user_data,
+                            uint32_t flags = CRIMSON_MOD_ENABLE_DEFAULT) const {
+        return CrimsonModMenu_SetEnabledListener(id_.c_str(), fn, user_data, flags) != 0;
     }
     bool CloseDialog(CrimsonDialogHandle dialog) const {
         return Api().close_dialog && Api().close_dialog(id_.c_str(), dialog);
