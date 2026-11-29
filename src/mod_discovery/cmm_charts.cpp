@@ -12,9 +12,6 @@
 namespace cmm {
 
 namespace {
-// 每个模组最多保留的图表数量，限制最坏内存（256 × 4 × 512 × 4 字节）。
-// Maximum charts retained per mod, bounding worst-case memory (256 x 4 x 512 x 4 bytes).
-constexpr std::size_t kMaxChartsPerMod = 256;
 constexpr std::size_t kMaxLabelBytes = 128;
 constexpr std::size_t kMaxFormatBytes = 64;
 }
@@ -188,7 +185,7 @@ bool ChartStore::Set(const std::string& mod_id, const std::string& tab, const st
         const auto prefix = mod_id + "\n";
         const auto owned = static_cast<std::size_t>(std::count_if(m_charts.begin(), m_charts.end(),
             [&](const auto& entry) { return entry.first.starts_with(prefix); }));
-        if (owned >= kMaxChartsPerMod) return false;
+        if (owned >= CRIMSON_CHART_MAX_PER_MOD) return false;
         found = m_charts.emplace(key, std::make_shared<ChartEntry>()).first;
         out_layout_changed = true;
     }

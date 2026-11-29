@@ -987,6 +987,9 @@ typedef int (*CrimsonModMenuGetStoredValueFn)(const char* mod_id, const char* ta
 #define CRIMSON_CHART_DEFAULT_POINTS 120u
 #define CRIMSON_CHART_MAX_HEIGHT_ROWS 8u
 #define CRIMSON_CHART_DEFAULT_HEIGHT_ROWS 3u
+// 每个模组最多保留的图表数量，限制最坏内存占用。
+// Maximum charts retained per mod, bounding worst-case memory.
+#define CRIMSON_CHART_MAX_PER_MOD 256u
 
 enum CrimsonChartKind {
     CRIMSON_CHART_LINE = 0,
