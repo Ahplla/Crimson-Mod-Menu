@@ -106,6 +106,29 @@ ID2D1Bitmap* OverlayAssets::LoadBitmapFromResource(ID2D1RenderTarget* dc, HMODUL
         return nullptr;
     }
 
+    // 内嵌素材为 WebP（WIC 不识该格式），直接由 libwebp 解成预乘 BGRA 后建位图。
+    // Embedded assets are WebP (WIC cannot read it): decode with libwebp into premultiplied BGRA, then build the bitmap.
+    if (ui::IsWebpImage(pData, size)) {
+        std::uint32_t width = 0;
+        std::uint32_t height = 0;
+        std::vector<std::uint8_t> pixels;
+        if (!ui::DecodeWebpBgra(pData, size, width, height, pixels) || !width || !height) {
+            LogWarn("WebP decode failed for resource %d", resourceId);
+            return nullptr;
+        }
+        ui::PremultiplyBgra(pixels);
+        const auto props = D2D1::BitmapProperties(
+            D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
+        ID2D1Bitmap* bitmap = nullptr;
+        const HRESULT webpResult = dc->CreateBitmap(D2D1::SizeU(width, height), pixels.data(), width * 4, props, &bitmap);
+        if (FAILED(webpResult) || !bitmap) {
+            LogWarn("CreateBitmap from WebP failed: 0x%08X", webpResult);
+            return nullptr;
+        }
+        LogInfo("Loaded atlas resource %d successfully (%ux%u, webp)", resourceId, width, height);
+        return bitmap;
+    }
+
     // 用 WIC 内存流包装资源字节
     // Wrap the resource bytes in a WIC memory stream
     IWICStream* stream = nullptr;
