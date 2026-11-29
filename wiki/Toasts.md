@@ -22,9 +22,9 @@ CrimsonToastDefaults initializes a short Toast with 3,000 milliseconds of visibl
 | --- | --- |
 | struct_size | sizeof(CrimsonToast), or CRIMSON_TOAST_BYTES_V1 for a descriptor that declares only the original fields |
 | style | CRIMSON_TOAST_SHORT, CRIMSON_TOAST_PANEL or CRIMSON_TOAST_EVENT |
-| title | Optional UTF 8 title, up to 256 bytes excluding the terminator; empty for SHORT; no tabs or line breaks |
-| subtitle | Optional UTF 8 subtitle, up to 256 bytes excluding the terminator; PANEL and EVENT only; no tabs or line breaks |
-| message | Required nonempty UTF 8 text, up to 1,024 bytes excluding the terminator; SHORT rejects tabs and line breaks |
+| title | Optional UTF 8 title, up to CRIMSON_TOAST_MAX_TITLE_BYTES (256) excluding the terminator; empty for SHORT; no tabs or line breaks |
+| subtitle | Optional UTF 8 subtitle, up to CRIMSON_TOAST_MAX_SUBTITLE_BYTES (256) excluding the terminator; PANEL and EVENT only; no tabs or line breaks |
+| message | Required nonempty UTF 8 text, up to CRIMSON_TOAST_MAX_TEXT_BYTES (1,024) excluding the terminator; SHORT rejects tabs and line breaks |
 | duration_ms | Hold duration from 1 through 60,000 milliseconds |
 | fade_in_ms | Entrance duration from 0 through 60,000 milliseconds |
 | fade_out_ms | Exit duration from 0 through 60,000 milliseconds |
@@ -43,7 +43,7 @@ Text must be null terminated, readable and unchanged throughout a call. The host
 | dismiss_toast | mod_id, handle | 1 requests removal of an owned notification, otherwise 0 |
 | cancel_toast | mod_id, handle | 1 removes an owned notification immediately, otherwise 0 |
 
-Register the mod before submitting notifications. Up to eight notifications per mod and 32 overall may be retained, including the currently visible notification. The host displays one at a time in submission order. A full queue, invalid options or an unregistered owner rejects a new submission; report the result through ordinary mod status or skip redundant feedback rather than retrying repeatedly during one frame.
+Register the mod before submitting notifications. Up to CRIMSON_TOAST_MAX_PER_MOD (eight) notifications per mod and CRIMSON_TOAST_MAX_TOTAL (32) overall may be retained, including the currently visible notification. The host displays one at a time in submission order. A full queue, invalid options or an unregistered owner rejects a new submission; report the result through ordinary mod status or skip redundant feedback rather than retrying repeatedly during one frame.
 
 update_toast replaces the message and options of a queued or active Toast and restarts its timing on the next rendered frame. A rejected update keeps the previous request. An update after dismissal has been requested is rejected. dismiss_toast immediately removes a queued Toast; for the active Toast it begins the configured exit from its current visual state on the next rendered frame. cancel_toast removes either kind immediately. Handles belong to their submitting mod; another mod cannot update, dismiss or cancel them. An expired or already removed handle returns 0.
 
