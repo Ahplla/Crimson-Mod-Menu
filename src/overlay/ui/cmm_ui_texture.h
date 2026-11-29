@@ -78,4 +78,48 @@ inline void MultiplyUiTextureOverBase(const UiTexturePixels& source, const D2D1_
     }
 }
 
+// [GameCSS] knowledgepanel2.css:163,188、templatecommon.css:588：源图按平铺铺放后，用遮罩 alpha、不透明度、multiply 底色与边缘渐隐合成预乘像素。
+// [GameCSS] knowledgepanel2.css:163,188, templatecommon.css:588: lay the source out (tiled or 1:1) and compose premultiplied pixels with mask alpha, opacity, a multiply tint and edge fades.
+inline bool ComposeMaskedLayer(const UiTexturePixels& source, bool tile,
+                               const UiTexturePixels* mask, float opacity, const D2D1_COLOR_F* tint,
+                               float fadeX, float fadeY, UINT width, UINT height, UiTexturePixels& output) {
+    output = {};
+    if (!source.width || !source.height || !width || !height) return false;
+    // 非平铺时源图必须与目标等大，合成保持 1:1 像素对应。
+    // A non-tiled source must match the target size so composition stays pixel for pixel.
+    if (!tile && (source.width != width || source.height != height)) return false;
+    if (mask && (mask->width != width || mask->height != height)) return false;
+    output.width = width; output.height = height;
+    output.bgra.assign(std::size_t(width) * height * 4, 0);
+    const float channels[3] = {
+        std::clamp(tint ? tint->b : 1.0f, 0.0f, 1.0f),
+        std::clamp(tint ? tint->g : 1.0f, 0.0f, 1.0f),
+        std::clamp(tint ? tint->r : 1.0f, 0.0f, 1.0f)};
+    for (UINT y = 0; y < height; ++y) {
+        for (UINT x = 0; x < width; ++x) {
+            const UINT sx = tile ? x % source.width : x;
+            const UINT sy = tile ? y % source.height : y;
+            const std::size_t si = (std::size_t(sy) * source.width + sx) * 4;
+            float alpha = opacity * (source.bgra[si + 3] / 255.0f);
+            if (mask) {
+                const std::size_t mi = (std::size_t(y) * mask->width + x) * 4;
+                alpha *= mask->bgra[mi + 3] / 255.0f;
+            }
+            // 渐隐带按到最近边缘的距离线性收边，等价于 CSS 的 mask-gradient-width。
+            // Each fade band ramps linearly from the nearest edge, matching CSS mask-gradient-width.
+            if (fadeX > 0.0f)
+                alpha *= std::min(1.0f, std::min(static_cast<float>(x), static_cast<float>(width - 1 - x)) / fadeX);
+            if (fadeY > 0.0f)
+                alpha *= std::min(1.0f, std::min(static_cast<float>(y), static_cast<float>(height - 1 - y)) / fadeY);
+            alpha = std::clamp(alpha, 0.0f, 1.0f);
+            const std::size_t di = (std::size_t(y) * width + x) * 4;
+            for (int c = 0; c < 3; ++c)
+                output.bgra[di + c] = static_cast<std::uint8_t>(
+                    std::lround(255.0f * (source.bgra[si + c] / 255.0f) * channels[c] * alpha));
+            output.bgra[di + 3] = static_cast<std::uint8_t>(std::lround(255.0f * alpha));
+        }
+    }
+    return true;
+}
+
 }

@@ -82,6 +82,18 @@ public:
     // 获取预创建平铺画刷（如 Pattern_Diagonal01Alpha 等）
     // Get pre-created tile brush (e.g. Pattern_Diagonal01Alpha)
     ID2D1BitmapBrush* GetTileBrush(SpriteId id) const;
+    // [GameCSS] knowledgepanel2.css:163 .knowledge-info-image-ink-bg：水墨底（底图 × #d4d4d4，alpha 取自水墨遮罩）。
+    // [GameCSS] knowledgepanel2.css:163 .knowledge-info-image-ink-bg: ink plate (base image x #d4d4d4 with the ink mask alpha).
+    ID2D1Bitmap* KnowledgeInkPlate() const { return m_knowledgeInkPlate; }
+    // [GameCSS] knowledgepanel2.css:188、templatecommon.css:588：圆噪点装饰（noise_02 × 遮罩，10% 不透明度）。
+    // [GameCSS] knowledgepanel2.css:188, templatecommon.css:588: noise circle (noise_02 x mask at 10% opacity).
+    ID2D1Bitmap* KnowledgeNoiseCircle() const { return m_knowledgeNoiseCircle; }
+    // [GameCSS] knowledgepanel2.css:191、templatecommon.css:587：横向装饰线（噪点 × #f6f0f0、5%，两端 100px 渐隐）。
+    // [GameCSS] knowledgepanel2.css:191, templatecommon.css:587: horizontal deco line (noise x #f6f0f0 at 5%, 100px fade at both ends).
+    ID2D1Bitmap* KnowledgeDecoLineHorizontal() const { return m_knowledgeDecoLineHorizontal; }
+    // [GameCSS] templatecommon.css:589：纵向装饰线（噪点 × #f6f0f0、5%，上下 50px 渐隐）。
+    // [GameCSS] templatecommon.css:589: vertical deco line (noise x #f6f0f0 at 5%, 50px fade at both ends).
+    ID2D1Bitmap* KnowledgeDecoLineVertical() const { return m_knowledgeDecoLineVertical; }
     enum class NativeGlow { Keyguide, TabHover, TabFocus, TabLight, TabLine, TabHoverLine, TabFocusLine, ModalBackground, ModalLine, ModalDotsTop, ModalDotsBottom, RowBase, RowDiagonal, RowFocus, ToastShort0, ToastShort1, ToastPanel, EventGradation, EventTextLine, EventLine1, EventLine2, EventLine3, EventLine4, EventLine5 };
     // [GameCSS] keyguide.css:319、tabbar.css:68,77,80：复用原始纹理合成和缓存，保留 RGB、mask 与 multiply。
     // [GameCSS] keyguide.css:319, tabbar.css:68,77,80: share original texture composition and caching, preserving RGB, masks and multiply.
@@ -107,6 +119,11 @@ private:
     // [GameCSS] knowledgepanel2.css:174：把底图按 multiply 合成到不透明底色，生成整块可平铺材质。
     // [GameCSS] knowledgepanel2.css:174: multiply the tile into an opaque base color and produce a fully tileable block.
     ID2D1Bitmap* CreateBaseTileBitmap(ID2D1RenderTarget* dc, AtlasId atlas, const D2D1_RECT_F& src, D2D1_COLOR_F base);
+    // [GameCSS] knowledgepanel2.css:163,188、templatecommon.css:587-589：按遮罩、不透明度、multiply 底色与边缘渐隐合成预乘材质。
+    // [GameCSS] knowledgepanel2.css:163,188, templatecommon.css:587-589: compose a premultiplied material from mask, opacity, multiply tint and edge fades.
+    ID2D1Bitmap* CreateMaskedMaterial(ID2D1RenderTarget* dc, const SpriteInfo& source, bool tile,
+                                      const SpriteInfo* mask, float opacity, const D2D1_COLOR_F* tint,
+                                      float fadeX, float fadeY, UINT width, UINT height);
 
     // 图集位图表（下标与 AtlasId 一一对应）
     // Atlas bitmap table (indexed 1:1 by AtlasId)
@@ -122,6 +139,12 @@ private:
     // 平铺画刷槽
     // Tile brush slots
     std::array<ID2D1BitmapBrush*, kTileSlotCount> m_tileBrushes{};
+    // [GameCSS] knowledgepanel2.css:163,188、templatecommon.css:587-589：知识弹窗的合成材质。
+    // [GameCSS] knowledgepanel2.css:163,188, templatecommon.css:587-589: composed knowledge popup materials.
+    ID2D1Bitmap* m_knowledgeInkPlate = nullptr;
+    ID2D1Bitmap* m_knowledgeNoiseCircle = nullptr;
+    ID2D1Bitmap* m_knowledgeDecoLineHorizontal = nullptr;
+    ID2D1Bitmap* m_knowledgeDecoLineVertical = nullptr;
     // 页签辉光平铺位图
     // Tab-glow tile bitmap
     ID2D1Bitmap* m_tabGlowTile = nullptr;

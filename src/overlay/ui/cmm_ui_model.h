@@ -414,6 +414,9 @@ struct ModalActionBar {
 struct KnowledgePanelLayout {
     D2D1_RECT_F panel{0, 0, 0, 0};
     D2D1_RECT_F image{0, 0, 0, 0};
+    // [GameCSS] knowledgepanel2.css:163 .knowledge-info-image-ink-bg left: 45px：水墨底的 330px 方框。
+    // [GameCSS] knowledgepanel2.css:163 .knowledge-info-image-ink-bg left: 45px: the 330px ink plate box.
+    D2D1_RECT_F imageBox{0, 0, 0, 0};
     D2D1_RECT_F category{0, 0, 0, 0};
     D2D1_RECT_F title{0, 0, 0, 0};
     D2D1_RECT_F description{0, 0, 0, 0};
