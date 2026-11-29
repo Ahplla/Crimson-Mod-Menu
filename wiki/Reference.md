@@ -56,7 +56,7 @@ The v1 table contains api_version, struct_size, and the following 47 operations.
 
 Use CRIMSON_API_HAS to check an operation against the returned table size before calling it. [Versions](Versions.md) explains shorter version 1 tables and ownership.
 
-The Toast operations accept CrimsonToastStyle values CRIMSON_TOAST_SHORT (0), CRIMSON_TOAST_PANEL (1) and CRIMSON_TOAST_EVENT (2). EVENT follows the game's live event notification, with a left icon, optional gold title and white body. All three styles share CrimsonToast, configurable display timing and the same function table. See [Toasts](Toasts.md) for placement, limits and lifecycle rules.
+The Toast operations accept CrimsonToastStyle values CRIMSON_TOAST_SHORT (0), CRIMSON_TOAST_PANEL (1) and CRIMSON_TOAST_EVENT (2). EVENT follows the game's live event notification, with an optional gold title, an optional subtitle and a white body; Toasts carry no icon. All three styles share CrimsonToast, configurable display timing and the same function table. See [Toasts](Toasts.md) for placement, limits and lifecycle rules.
 
 ## Entry points
 

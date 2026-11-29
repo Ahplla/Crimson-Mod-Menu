@@ -10,7 +10,7 @@ When the host supports charts, it draws the chart in place of the description. C
 
 ## Setting a chart
 
-set_item_chart(mod_id, tab_key, item_key, chart) copies the complete description and any initial values before returning. Pass a null chart to remove it. It returns 1 when accepted and 0 for invalid arguments, an unregistered mod or the limit of 256 charts per mod. A rejected call keeps the previous chart. A chart can be set before or after its tab content is loaded, survives content refreshes and language changes, and is removed when the mod unregisters or replaces its registration.
+set_item_chart(mod_id, tab_key, item_key, chart) copies the complete description and any initial values before returning. Pass a null chart to remove it. It returns 1 when accepted and 0 for invalid arguments, an unregistered mod or the CRIMSON_CHART_MAX_PER_MOD (256) charts per mod limit. A rejected call keeps the previous chart. A chart can be set before or after its tab content is loaded, survives content refreshes and language changes, and is removed when the mod unregisters or replaces its registration.
 
 | CrimsonChart field | Meaning |
 | --- | --- |
