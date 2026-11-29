@@ -254,12 +254,14 @@ int TestModDialogs() {
         DIALOG_CHECK(geometry.hasImage && modal.keyguides.size() == 1);
         DIALOG_CHECK(modal.keyguides[0].action == OverlayAction::BackOrClose && modal.keyguides[0].holdMs == 0);
         DIALOG_CHECK(modal.keyguides[0].label == L"Dismiss");
-        // [GameCSS] knowledgepanel2.css:163,171,176：330px 图片框、480px 文字列、438px 标题宽。
-        // [GameCSS] knowledgepanel2.css:163,171,176: 330px image box, 480px text column, 438px title width.
-        DIALOG_CHECK(closeEnough(geometry.image.right - geometry.image.left, 330.0f));
-        DIALOG_CHECK(closeEnough(geometry.image.bottom - geometry.image.top, 247.5f));
+        // [GameCSS] knowledgepanel2.css:163,171,174,176：330px 图片框、480px 文字列、438px 标题宽、94%+10px 描述牌。
+        // [GameCSS] knowledgepanel2.css:163,171,174,176: 330px image box, 480px text column, 438px title width, 94%+10px description plaque.
+        // [GameCSS] knowledgepanel2.css:164 use-original-texture-size：64x48 的插图保持自身像素，不放大到 330px 方框。
+        // [GameCSS] knowledgepanel2.css:164 use-original-texture-size: the 64x48 illustration keeps its own pixels instead of stretching to the 330px box.
+        DIALOG_CHECK(closeEnough(geometry.image.right - geometry.image.left, 64.0f));
+        DIALOG_CHECK(closeEnough(geometry.image.bottom - geometry.image.top, 48.0f));
         DIALOG_CHECK(closeEnough(geometry.title.right - geometry.title.left, 418.0f));
-        DIALOG_CHECK(closeEnough(geometry.description.right - geometry.description.left, 451.2f));
+        DIALOG_CHECK(closeEnough(geometry.description.right - geometry.description.left, 461.2f));
         DIALOG_CHECK(closeEnough(geometry.panel.right - geometry.panel.left, 560.0f));
         DIALOG_CHECK(geometry.panel.top >= 20.0f && geometry.panel.bottom <= 1080.0f);
         DIALOG_CHECK(geometry.image.left > geometry.panel.left && geometry.image.right < geometry.panel.right);
@@ -268,7 +270,10 @@ int TestModDialogs() {
         DIALOG_CHECK(closeEnough(geometry.imageBox.right - geometry.imageBox.left, 330.0f));
         DIALOG_CHECK(closeEnough(geometry.imageBox.bottom - geometry.imageBox.top, 330.0f));
         DIALOG_CHECK(closeEnough(geometry.image.left - geometry.imageBox.left, 5.0f));
-        DIALOG_CHECK(geometry.image.top > geometry.imageBox.top && geometry.image.bottom < geometry.imageBox.bottom);
+        // [GameCSS] knowledgepanel2.css:163,164：插图与水墨底同顶绘制，没有 330px 时也不再居中。
+        // [GameCSS] knowledgepanel2.css:163,164: the illustration shares the ink plate's top edge and no longer centers when it is smaller than 330px.
+        DIALOG_CHECK(closeEnough(geometry.image.top - geometry.imageBox.top, 0.0f));
+        DIALOG_CHECK(geometry.image.bottom <= geometry.imageBox.bottom);
         DIALOG_CHECK(geometry.category.bottom <= geometry.title.top);
         DIALOG_CHECK(geometry.title.bottom <= geometry.description.top);
         DIALOG_CHECK(geometry.description.bottom < geometry.panel.bottom);

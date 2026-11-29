@@ -1894,7 +1894,9 @@ void LayoutKnowledgePanel(UiTheme& theme, const ViewportMetrics& vp, InputDevice
     std::uint32_t imageHeight) {
     layout = {};
     layout.hasImage = imageWidth > 0 && imageHeight > 0;
-    const float textWidth = kKnowledgePlaqueWidth - kKnowledgePlaquePaddingLeft;
+    // [GameCSS] knowledgepanel2.css:174 #KnowledgeInfoDiscriptionText 是内容盒：94% 宽再加 padding-left: 10px，正文按 94% 换行。
+    // [GameCSS] knowledgepanel2.css:174 #KnowledgeInfoDiscriptionText is a content box: 94% wide plus padding-left: 10px, so the text wraps inside the 94%.
+    const float textWidth = kKnowledgePlaqueWidth;
     float descriptionHeight = 23.0f;
     if (auto* textLayout = theme.AcquireTextLayout(Utf8ToWide(message), theme.FormatKnowledgeBody(),
             textWidth, kKnowledgeDescriptionMaxHeight)) {
@@ -1929,10 +1931,10 @@ void LayoutKnowledgePanel(UiTheme& theme, const ViewportMetrics& vp, InputDevice
     const float contentLeft = left + kKnowledgePanelPaddingLeft;
     float y = top + kKnowledgePanelPaddingTop;
     if (layout.hasImage) {
-        // [GameCSS] knowledgepanel2.css:164 use-original-texture-size：图片按原始比例放进 330px 方框。
-        // [GameCSS] knowledgepanel2.css:164 use-original-texture-size: the image keeps its own aspect inside the 330px box.
-        const float scale = std::min(kKnowledgeImageBox / static_cast<float>(imageWidth),
-                                     kKnowledgeImageBox / static_cast<float>(imageHeight));
+        // [GameCSS] knowledgepanel2.css:164 use-original-texture-size：插图按自身像素绘制，小图保持 1:1 不被放大，大图才缩到 330px 方框。
+        // [GameCSS] knowledgepanel2.css:164 use-original-texture-size: the illustration draws at its own pixel size, staying 1:1 when smaller and shrinking into the 330px box only when larger.
+        const float scale = std::min({1.0f, kKnowledgeImageBox / static_cast<float>(imageWidth),
+                                     kKnowledgeImageBox / static_cast<float>(imageHeight)});
         const float width = static_cast<float>(imageWidth) * scale;
         const float height = static_cast<float>(imageHeight) * scale;
         const float boxLeft = contentLeft + kKnowledgeImageInset;
@@ -1940,10 +1942,9 @@ void LayoutKnowledgePanel(UiTheme& theme, const ViewportMetrics& vp, InputDevice
         // [GameCSS] knowledgepanel2.css:163 .knowledge-info-image-ink-bg: the ink plate reuses the 330px box, shifted 5px left.
         layout.imageBox = {contentLeft + kKnowledgeInkInset, y,
                            contentLeft + kKnowledgeInkInset + kKnowledgeImageBox, y + kKnowledgeImageBox};
-        layout.image = {std::floor(boxLeft + (kKnowledgeImageBox - width) * 0.5f),
-                        std::floor(y + (kKnowledgeImageBox - height) * 0.5f), 0.0f, 0.0f};
-        layout.image.right = layout.image.left + width;
-        layout.image.bottom = layout.image.top + height;
+        // [GameCSS] knowledgepanel2.css:163,164：插图从元素左上角开始绘制（background-position 默认 0 0），不居中。
+        // [GameCSS] knowledgepanel2.css:163,164: the illustration starts at the element's top-left corner (background-position defaults to 0 0) rather than centering.
+        layout.image = {boxLeft, y, boxLeft + width, y + height};
         y += kKnowledgeImageBox;
     }
     const float titleTop = y + titleOffset;
@@ -1959,12 +1960,14 @@ void LayoutKnowledgePanel(UiTheme& theme, const ViewportMetrics& vp, InputDevice
     // [GameCSS] knowledgepanel2.css:173 the description plaque keeps its 5px margin-top below the title wrap.
     const float plaqueTop = titleTop + titleBlock + kKnowledgeDescriptionOffset;
     const float plaqueLeft = contentLeft + kKnowledgePlaqueOffsetX;
-    layout.description = {plaqueLeft, plaqueTop, plaqueLeft + kKnowledgePlaqueWidth, plaqueTop + plaqueHeight};
+    // [GameCSS] knowledgepanel2.css:174 内容盒再加 padding-left: 10px，因此牌面总宽是 94% + 10px。
+    // [GameCSS] knowledgepanel2.css:174 the content box plus padding-left: 10px makes the plaque 94% + 10px wide.
+    const float plaqueRight = plaqueLeft + kKnowledgePlaqueWidth + kKnowledgePlaquePaddingLeft;
+    layout.description = {plaqueLeft, plaqueTop, plaqueRight, plaqueTop + plaqueHeight};
     // [GameCSS] knowledgepanel2.css:174 只有 padding-left: 10px，右缘直接贴牌面内边界。
     // [GameCSS] knowledgepanel2.css:174 only padding-left: 10px exists, so the right edge sits on the plaque edge.
     layout.descriptionText = {plaqueLeft + kKnowledgePlaquePaddingLeft, plaqueTop + kKnowledgePlaquePaddingY,
-                              plaqueLeft + kKnowledgePlaqueWidth,
-                              plaqueTop + plaqueHeight - kKnowledgePlaquePaddingY};
+                              plaqueRight, plaqueTop + plaqueHeight - kKnowledgePlaquePaddingY};
     bar.keyguides.clear();
     // [GameHTML] keyguide.thtml:40-63；[GameCSS] templatecommon.css:2974-2977：知识弹窗只有一个关闭按键组。
     // [GameHTML] keyguide.thtml:40-63; [GameCSS] templatecommon.css:2974-2977: knowledge popups carry a single dismissal keyguide.
