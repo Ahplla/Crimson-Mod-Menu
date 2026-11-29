@@ -40,6 +40,25 @@ float OutQuad(float t) noexcept {
     return 1.0f - (1.0f - t) * (1.0f - t);
 }
 
+// [GameSeq] cd_seq_ui_itemquickslot_all_appear.paseq 的 _interpolationMode 名称（cdkit dump --names）：4 OutSine、7 OutQuad、13 OutQuart。
+// [GameSeq] the _interpolationMode names of cd_seq_ui_itemquickslot_all_appear.paseq (cdkit dump --names): 4 OutSine, 7 OutQuad, 13 OutQuart.
+float OutSine(float t) noexcept {
+    return std::sin(std::clamp(t, 0.0f, 1.0f) * 1.5707963268f);
+}
+
+float OutQuart(float t) noexcept {
+    t = std::clamp(t, 0.0f, 1.0f);
+    const float inverse = 1.0f - t;
+    return 1.0f - inverse * inverse * inverse * inverse;
+}
+
+// 单段关键帧求值：段落起点为 0、终点 endMs，返回该段内按缓动映射的 0..1。
+// One keyframe interval: from 0 to endMs, mapped to 0..1 by the given easing.
+float Ramp(ULONGLONG elapsed, ULONGLONG endMs, float (*ease)(float)) noexcept {
+    if (endMs == 0) return 1.0f;
+    return ease(static_cast<float>(std::min(elapsed, endMs)) / static_cast<float>(endMs));
+}
+
 // [GameCSS] itemquickslotview2.css:343-352 ani-select-left/right 关键帧：缩放 0.7 -> 1.13（70%）-> 1.0，透明度 0 -> 1（70%）。
 // [GameCSS] itemquickslotview2.css:343-352 ani-select-left/right keyframes: scale 0.7 -> 1.13 (70%) -> 1.0 and opacity 0 -> 1 (70%).
 float SelectKeyframeScale(float t) noexcept {
@@ -146,7 +165,6 @@ bool RadialMenu::HasValueStep(CrimsonControlType type) noexcept {
 void RadialMenu::Open(bool holdActive, ULONGLONG now) {
     // 淡出途中重新打开时从当前透明度继续淡入，避免闪烁。
     // Reopening during the fade-out continues from the current opacity to avoid flicker.
-    m_openFrom = IsVisible() ? Alpha(now) : 0.0f;
     m_open = true;
     m_closing = false;
     m_visible.store(true, std::memory_order_release);
@@ -167,7 +185,6 @@ void RadialMenu::Open(bool holdActive, ULONGLONG now) {
 
 void RadialMenu::Close(ULONGLONG now) {
     if (!m_open) return;
-    m_closeFrom = Alpha(now);
     m_open = false;
     m_closing = true;
     m_holdActive = false;
@@ -186,15 +203,45 @@ void RadialMenu::Reset() noexcept {
 }
 
 float RadialMenu::Alpha(ULONGLONG now) const noexcept {
-    // [GameSeq] 与弹窗一致的纯透明度过渡（cmm_ui_native_motion.h 的 ModalOpacity）。
-    // [GameSeq] A pure opacity transition like the modals (ModalOpacity in cmm_ui_native_motion.h).
+    // [GameSeq] 轮盘本体取 QuikSlotTabbarBodyWrap 的 _opacity 与 _opacity-weight 合成（原生 alpha = encode(opacity) × weight）。
+    // [GameSeq] The wheel body composes QuikSlotTabbarBodyWrap's _opacity and _opacity-weight (native alpha = encode(opacity) x weight).
     if (m_closing) {
-        const float t = std::clamp(static_cast<float>(now - m_closeTick) / static_cast<float>(kFadeOutMs), 0.0f, 1.0f);
-        return m_closeFrom * (1.0f - t);
+        const ULONGLONG elapsed = now > m_closeTick ? now - m_closeTick : 0;
+        const float inverse = Ramp(elapsed, kDisappearBoxMs, OutQuart);
+        return shader::NativeTextureOpacity(1.0f - Ramp(elapsed, kDisappearBoxMs, [](float t) { return t; }), 1.0f - inverse);
     }
     if (!m_open) return 0.0f;
-    const float t = std::clamp(static_cast<float>(now - m_openTick) / static_cast<float>(kFadeInMs), 0.0f, 1.0f);
-    return m_openFrom + (1.0f - m_openFrom) * t;
+    const ULONGLONG elapsed = now > m_openTick ? now - m_openTick : 0;
+    return shader::NativeTextureOpacity(Ramp(elapsed, kAppearBoxOpacityMs, OutQuad),
+                                       Ramp(elapsed, kAppearBoxWeightMs, OutQuart));
+}
+
+float RadialMenu::DimAlpha(ULONGLONG now) const noexcept {
+    // [GameSeq] 全屏暗化挂在视图根 UI_UIViewMaxSize 上：淡入 0..60 piece（17ms，OutQuad × OutQuart），
+    // 淡出时 _opacity 保持 1 到 540 piece（150ms）再线性降到 0（600 piece）。
+    // [GameSeq] The full-screen dim belongs to the view root UI_UIViewMaxSize: the appear runs 0..60 pieces (17 ms, OutQuad x OutQuart),
+    // while the disappear holds _opacity at 1 until piece 540 (150 ms) and then falls linearly to 0 by piece 600.
+    if (m_closing) {
+        const ULONGLONG elapsed = now > m_closeTick ? now - m_closeTick : 0;
+        const ULONGLONG fall = elapsed > kDisappearViewHoldMs ? elapsed - kDisappearViewHoldMs : 0;
+        return shader::NativeTextureOpacity(1.0f - Ramp(fall, kDisappearBoxMs - kDisappearViewHoldMs, [](float t) { return t; }),
+                                           1.0f - Ramp(elapsed, kDisappearBoxMs, OutQuart));
+    }
+    if (!m_open) return 0.0f;
+    const ULONGLONG elapsed = now > m_openTick ? now - m_openTick : 0;
+    return shader::NativeTextureOpacity(Ramp(elapsed, kAppearBoxOpacityMs, OutQuad),
+                                       Ramp(elapsed, kAppearBoxOpacityMs, OutQuart));
+}
+
+float RadialMenu::BoxScale(ULONGLONG now) const noexcept {
+    // [GameSeq] QuikSlotTabbarBodyWrap 的 _scale-x/_scale-y：出现 0.85→1（0..960 piece，OutQuart），离开 1→0.9（0..600 piece，OutQuart）。
+    // [GameSeq] QuikSlotTabbarBodyWrap _scale-x/_scale-y: 0.85->1 on appear (pieces 0..960, OutQuart) and 1->0.9 on disappear (pieces 0..600, OutQuart).
+    if (m_closing) {
+        const ULONGLONG elapsed = now > m_closeTick ? now - m_closeTick : 0;
+        return 1.0f - (1.0f - kDisappearBoxScale) * Ramp(elapsed, kDisappearBoxMs, OutQuart);
+    }
+    const ULONGLONG elapsed = now > m_openTick ? now - m_openTick : 0;
+    return kAppearBoxScale + (1.0f - kAppearBoxScale) * Ramp(elapsed, kAppearBoxScaleMs, OutQuart);
 }
 
 std::string RadialMenu::SliceIdentity(int index) const {
@@ -449,6 +496,11 @@ void RadialMenu::Activate(int index, int direction, const std::string& lang, ULO
             GoBack(lang);
             break;
         case RadialSliceKind::More:
+            // [GameHTML] itemquickslotview2.html:125,126 QuickSlotSelectPrev/NextKeyGuide trigger-sound: ui__button__click__tick：
+            // 轮盘的上一页/下一页即这两支键位提示，翻页沿用同一声音。
+            // [GameHTML] itemquickslotview2.html:125,126 QuickSlotSelectPrev/NextKeyGuide trigger-sound: ui__button__click__tick:
+            // the wheel's previous/next page are those two keyguides, so paging reuses the same sound.
+            audio::Play(CRIMSON_SOUND_TICK);
             ChangePage(direction < 0 ? -1 : 1, now);
             break;
         case RadialSliceKind::Save:
@@ -467,7 +519,7 @@ void RadialMenu::Activate(int index, int direction, const std::string& lang, ULO
 bool RadialMenu::Update(const RadialInput& input, const std::string& lang, const ViewportMetrics& vp, ULONGLONG now) {
     if (!IsVisible()) return false;
     if (m_closing) {
-        if (now - m_closeTick >= kFadeOutMs) {
+        if (now - m_closeTick >= kDisappearMs) {
             m_closing = false;
             m_visible.store(false, std::memory_order_release);
             return false;
@@ -682,9 +734,9 @@ void RadialMenu::Render(ID2D1RenderTarget* dc, const UiTheme& theme, IDWriteFact
     const auto base = D2D1::Matrix3x2F::Scale(vp.scale, vp.scale) * D2D1::Matrix3x2F::Translation(vp.originX, vp.originY);
     const float cx = vp.viewW * 0.5f;
     const float cy = vp.viewH * 0.5f;
-    // [GameSeq] 与菜单一致的淡入淡出，同时从 92% 缩放到 100%（关闭时回缩到 96%）。
-    // [GameSeq] Fade in and out like the menu, scaling from 92% to 100% (shrinking back to 96% on close).
-    const float scale = m_closing ? 0.96f + 0.04f * alpha : 0.92f + 0.08f * alpha;
+    // [GameSeq] 缩放取 QuikSlotTabbarBodyWrap 的关键帧，与透明度各走各的轨道。
+    // [GameSeq] The scale follows QuikSlotTabbarBodyWrap's keyframes on its own track, independent of the alpha.
+    const float scale = BoxScale(now);
     const bool layer = alpha < 0.999f;
     const auto previousAntialias = dc->GetAntialiasMode();
     dc->SetTransform(base);
@@ -698,7 +750,7 @@ void RadialMenu::Render(ID2D1RenderTarget* dc, const UiTheme& theme, IDWriteFact
         dim.dc = dc;
         dim.theme = &theme;
         dim.viewport = vp;
-        Widgets::RenderModalBackdrop(dim, alpha);
+        Widgets::RenderModalBackdrop(dim, DimAlpha(now));
     }
     if (layer) {
         D2D1_LAYER_PARAMETERS lp{};
