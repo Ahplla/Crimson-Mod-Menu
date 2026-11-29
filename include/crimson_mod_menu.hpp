@@ -604,11 +604,15 @@ public:
     }
     bool RefreshMods() const { return api_.refresh && api_.refresh(nullptr, nullptr, CRIMSON_REFRESH_MOD_LIST); }
     bool IsMenuOpen() const { return api_.is_menu_open && api_.is_menu_open(); }
-    bool DrawOverlayText(void* target, const char* text, float x, float y, float w, float h, const CrimsonDrawTextParams* params = nullptr) const {
-        return api_.draw_text_utf8 && api_.draw_text_utf8(target, text, x, y, w, h, params);
+    // 坐标参数接受 int 与 float，调用点的整数不再隐式收窄而触发 C4244。
+    // The coordinate parameters accept int and float, so integer call sites no longer narrow implicitly and trigger C4244.
+    template<class X,class Y,class W,class H>
+    bool DrawOverlayText(void* target, const char* text, X x, Y y, W w, H h, const CrimsonDrawTextParams* params = nullptr) const {
+        return api_.draw_text_utf8 && api_.draw_text_utf8(target, text, static_cast<float>(x), static_cast<float>(y), static_cast<float>(w), static_cast<float>(h), params);
     }
-    bool DrawOverlayText(void* target, const wchar_t* text, float x, float y, float w, float h, const CrimsonDrawTextParams* params = nullptr) const {
-        return api_.draw_text_wide && api_.draw_text_wide(target, text, x, y, w, h, params);
+    template<class X,class Y,class W,class H>
+    bool DrawOverlayText(void* target, const wchar_t* text, X x, Y y, W w, H h, const CrimsonDrawTextParams* params = nullptr) const {
+        return api_.draw_text_wide && api_.draw_text_wide(target, text, static_cast<float>(x), static_cast<float>(y), static_cast<float>(w), static_cast<float>(h), params);
     }
     // 兼容旧名称以及 Windows 宏展开后的名称，新代码使用上面的无冲突方法。
     // Support legacy names and their Windows macro expansions; new code uses the collision-free methods above.

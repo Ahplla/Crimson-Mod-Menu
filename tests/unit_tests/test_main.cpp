@@ -2795,7 +2795,7 @@ int TestNewControlsAndFileBrowser() {
     // 重复点击和双击仅选择文件，不打开覆盖框或提交路径。
     // Repeated clicks and double-clicks select a file without opening overwrite or submitting a path.
     const auto fileIndex=std::find_if(model.fileBrowser.entries.begin(),model.fileBrowser.entries.end(),[](const auto& entry){return !entry.is_dir;})-model.fileBrowser.entries.begin();
-    CMM_EXPECT(fileIndex<model.fileBrowser.entries.size());
+    CMM_EXPECT(static_cast<std::size_t>(fileIndex)<model.fileBrowser.entries.size());
     CMM_EXPECT(click(model.fileBrowser.entries[fileIndex].bounds));
     CMM_EXPECT(click(model.fileBrowser.entries[fileIndex].bounds));
     {
