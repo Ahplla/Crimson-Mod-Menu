@@ -56,6 +56,7 @@ Construct Mod with a Client reference and a stable identity string. Each method 
 | ClosePage | None | Close this mod's page |
 | GetVisibleItems | items, capacity, total | Query visible settings |
 | ShowDialog | options | Return a dialog handle |
+| ShowKnowledgePopup | popup | Return a handle for a knowledge panel popup |
 | CloseDialog | dialog | Cancel an owned dialog |
 | ShowToast | toast | Submit a notification and return its handle |
 | CancelToast | handle | Remove an owned Toast immediately |

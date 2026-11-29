@@ -1826,6 +1826,9 @@ constexpr float kKnowledgeImageGap = 20.0f;
 // [GameCSS] knowledgepanel2.css:175 #KnowledgeInfoTitleBg background-size: 480px 68px, repeat-y, left: -18px.
 constexpr float kKnowledgeTitleBgWidth = 480.0f;
 constexpr float kKnowledgeTitleBgHeight = 68.0f;
+// [GameCSS] knowledgepanel2.css:175 #KnowledgeInfoTitleBg width: 430px：纹理按 480 宽绘制，横向裁剪到元素宽度。
+// [GameCSS] knowledgepanel2.css:175 #KnowledgeInfoTitleBg width: 430px: the texture draws 480 wide and clips to the element.
+constexpr float kKnowledgeTitlePlateWidth = 430.0f;
 constexpr float kKnowledgeTitleBgOverhang = 18.0f;
 // [GameCSS] knowledgepanel2.css:176 #KnowledgeInfoTitleWrap width: 438px；:179 标题 margin-right: 20px。
 // [GameCSS] knowledgepanel2.css:176 #KnowledgeInfoTitleWrap width: 438px; :179 title margin-right: 20px.
@@ -1835,9 +1838,10 @@ constexpr float kKnowledgeTitleRightMargin = 20.0f;
 // [GameCSS] knowledgepanel2.css:181-182 title deco lines at left: -45px with width: 115%.
 constexpr float kKnowledgeDecoLineOverhang = 45.0f;
 constexpr float kKnowledgeDecoLineScale = 1.15f;
-// [GameCSS] knowledgepanel2.css:177 #KnowledgeInfoTitleGroup top: -32px。
-// [GameCSS] knowledgepanel2.css:177 #KnowledgeInfoTitleGroup top: -32px.
+// [GameCSS] knowledgepanel2.css:177 #KnowledgeInfoTitleGroup top: -32px、left: 2px。
+// [GameCSS] knowledgepanel2.css:177 #KnowledgeInfoTitleGroup top: -32px, left: 2px.
 constexpr float kKnowledgeCategoryBands = 32.0f;
+constexpr float kKnowledgeCategoryOffsetX = 2.0f;
 // [GameCSS] knowledgepanel2.css:183-184 装饰圆点 3px、left: -19px。
 // [GameCSS] knowledgepanel2.css:183-184 deco dots are 3px wide at left: -19px.
 constexpr float kKnowledgeDotSize = 3.0f;
@@ -1909,7 +1913,8 @@ void LayoutKnowledgePanel(UiTheme& theme, const ViewportMetrics& vp, InputDevice
         layout.image.bottom = layout.image.top + height;
         y += kKnowledgeImageBox + kKnowledgeImageGap;
     }
-    layout.category = {contentLeft, y, contentLeft + kKnowledgeTitleWidth, y + kKnowledgeCategoryBands};
+    layout.category = {contentLeft + kKnowledgeCategoryOffsetX, y,
+                       contentLeft + kKnowledgeCategoryOffsetX + kKnowledgeTitleWidth, y + kKnowledgeCategoryBands};
     y += kKnowledgeCategoryBands;
     layout.title = {contentLeft, y + 3.0f,
                     contentLeft + kKnowledgeTitleWidth - kKnowledgeTitleRightMargin, y + titleHeight};
@@ -1919,8 +1924,10 @@ void LayoutKnowledgePanel(UiTheme& theme, const ViewportMetrics& vp, InputDevice
     const float plaqueTop = y + 5.0f;
     const float plaqueLeft = contentLeft + kKnowledgePlaqueOffsetX;
     layout.description = {plaqueLeft, plaqueTop, plaqueLeft + kKnowledgePlaqueWidth, plaqueTop + plaqueHeight};
+    // [GameCSS] knowledgepanel2.css:174 只有 padding-left: 10px，右缘直接贴牌面内边界。
+    // [GameCSS] knowledgepanel2.css:174 only padding-left: 10px exists, so the right edge sits on the plaque edge.
     layout.descriptionText = {plaqueLeft + kKnowledgePlaquePaddingLeft, plaqueTop + kKnowledgePlaquePaddingY,
-                              plaqueLeft + kKnowledgePlaqueWidth - kKnowledgePlaquePaddingLeft,
+                              plaqueLeft + kKnowledgePlaqueWidth,
                               plaqueTop + plaqueHeight - kKnowledgePlaquePaddingY};
     bar.keyguides.clear();
     // [GameHTML] keyguide.thtml:40-63；[GameCSS] templatecommon.css:2974-2977：知识弹窗只有一个关闭按键组。
@@ -1947,28 +1954,38 @@ void RenderKnowledgePanel(const RenderContext& ctx, const ModalActionBar& bar,
     // [GameCSS] knowledgepanel2.css:164 .knowledge-info-image: 10px linear fade at the top and bottom while the middle stays intact.
     if (layout.hasImage && image) {
         const float height = layout.image.bottom - layout.image.top;
+        const float width = layout.image.right - layout.image.left;
+        // 源矩形必须用位图像素坐标，否则会被裁剪到边界并采样到同一个角点像素。
+        // The source rectangle must be in bitmap pixel space, otherwise it is clamped and samples one corner pixel.
+        const D2D1_SIZE_U pixels = image->GetPixelSize();
+        const float pixelWidth = static_cast<float>(pixels.width);
+        const float pixelHeight = static_cast<float>(pixels.height);
         const float fade = std::min(kKnowledgeImageFade, height * 0.5f);
         const float rows = std::max(1.0f, std::floor(fade));
         const float rowHeight = fade / rows;
+        const auto drawBand = [&](float destinationTop, float destinationBottom,
+                                  float sourceTop, float sourceBottom, float alpha) {
+            const D2D1_RECT_F source{0.0f, sourceTop, pixelWidth, sourceBottom};
+            dc->DrawBitmap(image,
+                D2D1::RectF(layout.image.left, destinationTop, layout.image.left + width, destinationBottom),
+                alpha, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, &source);
+        };
         for (float row = 0.0f; row < rows; row += 1.0f) {
             const float alpha = (row + 0.5f) / rows;
+            // 上下两条渐隐带共用同一段位图行，只按行递增透明度。
+            // Both fade bands read the same bitmap rows and only ramp the opacity per row.
+            const float sourceTop = (row / rows) * pixelHeight;
+            const float sourceBottom = ((row + 1.0f) / rows) * pixelHeight;
             const float top = layout.image.top + row * rowHeight;
-            const float bottom = top + rowHeight;
-            const D2D1_RECT_F source{layout.image.left, top, layout.image.right, bottom};
-            dc->DrawBitmap(image, D2D1::RectF(source.left, top, source.right, bottom), alpha,
-                D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, &source);
+            drawBand(top, top + rowHeight, sourceTop, sourceBottom, alpha);
             const float mirroredTop = layout.image.bottom - (row + 1.0f) * rowHeight;
-            const float mirroredBottom = mirroredTop + rowHeight;
-            const D2D1_RECT_F mirrored{layout.image.left, mirroredTop, layout.image.right, mirroredBottom};
-            dc->DrawBitmap(image, D2D1::RectF(mirrored.left, mirroredTop, mirrored.right, mirroredBottom),
-                alpha, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, &mirrored);
+            drawBand(mirroredTop, mirroredTop + rowHeight, sourceTop, sourceBottom, alpha);
         }
         const float solidTop = layout.image.top + fade;
         const float solidBottom = layout.image.bottom - fade;
         if (solidBottom > solidTop) {
-            const D2D1_RECT_F solid{layout.image.left, solidTop, layout.image.right, solidBottom};
-            dc->DrawBitmap(image, D2D1::RectF(solid.left, solidTop, solid.right, solidBottom), 1.0f,
-                D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, &solid);
+            drawBand(solidTop, solidBottom, (fade / height) * pixelHeight,
+                ((height - fade) / height) * pixelHeight, 1.0f);
         }
     }
     // [GameCSS] knowledgepanel2.css:175 #KnowledgeInfoTitleBg：标题牌纹理 repeat-y，超出 68px 时纵向重复。
@@ -1977,12 +1994,16 @@ void RenderKnowledgePanel(const RenderContext& ctx, const ModalActionBar& bar,
     const float plaqueLeft = layout.title.left - kKnowledgeTitleBgOverhang;
     const float plaqueTop = layout.title.top - 3.0f;
     const float plaqueHeight = (layout.title.bottom - layout.title.top) + 8.0f;
+    // 纹理横向只取 430/480，与原生元素宽度裁剪一致。
+    // Take only 430/480 of the texture horizontally, matching the native element clip.
+    const float plaqueSourceRight = plaque.rect.left +
+        (plaque.rect.right - plaque.rect.left) * (kKnowledgeTitlePlateWidth / kKnowledgeTitleBgWidth);
     for (float y = plaqueTop; y < plaqueTop + plaqueHeight; y += kKnowledgeTitleBgHeight) {
         const float slice = std::min(kKnowledgeTitleBgHeight, plaqueTop + plaqueHeight - y);
         const float sourceBottom = plaque.rect.top +
             (plaque.rect.bottom - plaque.rect.top) * (slice / kKnowledgeTitleBgHeight);
-        assets.DrawAtlasRegion(dc, plaque.atlas, {plaque.rect.left, plaque.rect.top, plaque.rect.right, sourceBottom},
-            {plaqueLeft, y, plaqueLeft + kKnowledgeTitleBgWidth, y + slice});
+        assets.DrawAtlasRegion(dc, plaque.atlas, {plaque.rect.left, plaque.rect.top, plaqueSourceRight, sourceBottom},
+            {plaqueLeft, y, plaqueLeft + kKnowledgeTitlePlateWidth, y + slice});
     }
     // [GameCSS] knowledgepanel2.css:181-182；[GameCSS] cdcommon.css:46：标题上下 1px 噪点装饰线。
     // [GameCSS] knowledgepanel2.css:181-182; [GameCSS] cdcommon.css:46: 1px noise deco lines above and below the title.

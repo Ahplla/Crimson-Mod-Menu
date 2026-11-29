@@ -30,6 +30,7 @@ The v1 table contains api_version, struct_size, and the following 48 operations.
 | set_overlay_layer | int | const char* mod_id, const char* layer_id, const CrimsonOverlayLayer* layer | [Overlays](Overlays.md) |
 | show_dialog | CrimsonDialogHandle | const char* mod_id, const CrimsonDialogOptions* options | [Dialogs](Dialogs.md) |
 | close_dialog | int | const char* mod_id, CrimsonDialogHandle dialog | [Dialogs](Dialogs.md) |
+| show_knowledge_popup | CrimsonDialogHandle | const char* mod_id, const CrimsonKnowledgePopup* popup | [Dialogs](Dialogs.md) |
 | set_tab_actions | int | const char* mod_id, const char* tab_key, const CrimsonTabAction* actions, uint32_t count | [Actions and layout](Actions-and-Layout.md) |
 | set_tab_managed | int | const char* mod_id, const char* tab_key, int managed | [Actions and layout](Actions-and-Layout.md) |
 | set_item_presentation | int | const char* mod_id, const char* tab_key, const char* item_key, uint32_t presentation | [Actions and layout](Actions-and-Layout.md) |

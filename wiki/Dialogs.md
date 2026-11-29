@@ -45,8 +45,34 @@ close_dialog accepts mod_id and dialog. It returns 1 when an outstanding request
 
 Removing a mod also clears its dialog requests and queued results. Complete callback dependent cleanup while the owner remains registered.
 
+## show_knowledge_popup
+
+show_knowledge_popup presents a knowledge entry in the game's knowledge information panel: an optional large image, a small category caption, a yellow title and a beige body paragraph, closed by a single dismissal keyguide. It takes mod_id and a CrimsonKnowledgePopup pointer and returns a CrimsonDialogHandle with the same meaning as show_dialog.
+
+Knowledge popups share the dialog queue with show_dialog, so the two together hold up to 64 outstanding requests and pending results. They also share result delivery: the callback runs once on the render thread while the owner stays registered.
+
+| CrimsonKnowledgePopup field | Meaning |
+| --- | --- |
+| category | Optional caption above the title |
+| title | Required yellow title |
+| message | Required body text |
+| close_text | Optional label for the dismissal keyguide |
+| image | Optional image descriptor |
+| on_result | CrimsonDialogResultFn callback |
+| user_data | State passed to the result callback |
+
+Strings and image pixels are copied when the request is accepted, so the caller may release both immediately. Dismissal reports CRIMSON_DIALOG_NO, and close_dialog reports CRIMSON_DIALOG_CANCELLED.
+
+## Popup images
+
+A knowledge image is raw RGBA8, not a texture or a file path. CrimsonKnowledgePopupImage carries width, height, stride_bytes, pixels_rgba8 and byte_count, and requires struct_size equal to its own size. Width and height are 1 to CRIMSON_KNOWLEDGE_IMAGE_MAX_EDGE, which is 512. A rejected image rejects the whole request, so a mod that ships a malformed buffer should fall back to a popup without an image.
+
+The host fits the image inside the panel's 330 pixel slot while keeping its aspect ratio and fades the top and bottom ten pixels, which matches how the game presents its own knowledge art. A square image fills the slot; a wide or tall image leaves space above and below or left and right.
+
+An image only exists while its popup is open; the host releases it after the popup fades out. Rebuilding the same pixels for a repeated call is unnecessary work, so keep the buffer in mod state and pass it again while the entry can be reopened.
+
 ## Choosing a dialog API
 
-Use a BUTTON item's confirm_message for confirmation attached to a settings action. Use show_dialog for requests triggered elsewhere, such as a background operation finishing or a mod shortcut opening a choice.
+Use a BUTTON item's confirm_message for confirmation attached to a settings action. Use show_dialog for requests triggered elsewhere, such as a background operation finishing or a mod shortcut opening a choice. Use show_knowledge_popup for lore, codex entries and item descriptions that should read like the game's own knowledge panel rather than a yes or no prompt.
 
 See [Examples](Examples.md) for a dialog with hold confirmation and an owned result flag.
