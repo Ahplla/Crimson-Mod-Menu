@@ -32,6 +32,10 @@ struct RadialTestAccess {
     static void Settle(RadialMenu& r, ULONGLONG now) { r.m_openTick = now - 1000; r.m_hoverTick = now - 1000; }
     static bool Apply(RadialMenu& r, const RadialSlice& slice, int direction) { return r.ApplyItem(slice, direction); }
     static void Hover(RadialMenu& r, int index) { r.m_hovered = index; }
+    static void Rewind(RadialMenu& r, ULONGLONG now, ULONGLONG elapsed) { r.m_openTick = now - elapsed; r.m_hoverTick = now - 1000; }
+    static float AlphaAt(RadialMenu& r, ULONGLONG now) { return r.Alpha(now); }
+    static float DimAt(RadialMenu& r, ULONGLONG now) { return r.DimAlpha(now); }
+    static float BoxScale(RadialMenu& r, ULONGLONG now) { return r.BoxScale(now); }
 };
 }
 
@@ -426,7 +430,7 @@ int TestRadialMenu() {
     radial.Update(toggle, lang, vp, ++now);
     RADIAL_CHECK(!radial.IsOpen() && radial.IsVisible() && radial.ConsumeMenuRequest() && !radial.ConsumeMenuRequest());
     RADIAL_CHECK(radial.Update(released, lang, vp, now + 10));
-    RADIAL_CHECK(!radial.Update(released, lang, vp, now + RadialMenu::kFadeOutMs + 1) && !radial.IsVisible());
+    RADIAL_CHECK(!radial.Update(released, lang, vp, now + RadialMenu::kDisappearMs + 1) && !radial.IsVisible());
     // Esc（键盘）在第二层直接关闭；再次按下触发键关闭；第一层未选中时松开触发键关闭。
     // Esc (keyboard) closes from level 2; pressing the trigger again closes; releasing with nothing hovered on level 1 closes.
     now += 1000;
@@ -565,7 +569,7 @@ int TestRadialMenu() {
         live.Close(t);
         overlay.PrepareDialogs();
         RADIAL_CHECK(input.IsMenuOpen() && overlay.IsRadialVisible());
-        RADIAL_CHECK(!live.Update(released, lang, vp, t + RadialMenu::kFadeOutMs + 1));
+        RADIAL_CHECK(!live.Update(released, lang, vp, t + RadialMenu::kDisappearMs + 1));
         overlay.FinishRadialClose();
         RADIAL_CHECK(!input.IsMenuOpen() && !input.IsRadialActive() && !overlay.IsRadialVisible());
         overlay.PrepareDialogs();
@@ -628,6 +632,13 @@ int TestRadialMenu() {
         RadialTestAccess::Hover(preview, 1);
         RadialTestAccess::Settle(preview, GetTickCount64());
         RADIAL_CHECK(draw("radial-l1.png"));
+        // 出现中途帧：缩放轨道在 100ms 处（OutQuart 后约 97.7%），用于目检缩放与淡入的合成。
+        // Mid-appear frame: the scale track at 100 ms (about 97.7% after OutQuart), to inspect the composed scale and fade.
+        if (dump) {
+            RadialTestAccess::Rewind(preview, GetTickCount64(), 100);
+            RADIAL_CHECK(draw("radial-appear-100ms.png"));
+            RadialTestAccess::Settle(preview, GetTickCount64());
+        }
         RADIAL_CHECK(preview.IsOpen() && preview.Level() == 1 && preview.Slices().size() == 5);
         // 第二层：恢复完整内容，混合开关、下拉、滑块、按钮并分页。
         // Level 2: restore the full content mixing toggle, dropdown, slider and button with pages.
@@ -661,6 +672,37 @@ int TestRadialMenu() {
         preview.Reset();
         controller.Release();
         if (dump) FontLoader::Instance().Shutdown();
+    }
+
+    // 8. 出现/离开序列：核对两条 sequencer 轨道的端点、先后与合成值（时长见 cmm_radial_menu.h 的 [GameSeq] 注释）。
+    // 8. Appear/disappear sequences: check both sequencer tracks' endpoints, ordering and composed values (durations: the [GameSeq] notes in cmm_radial_menu.h).
+    {
+        RadialMenu seq;
+        const ULONGLONG open = 100000;
+        seq.Open(false, open);
+        RADIAL_CHECK(std::fabs(RadialTestAccess::BoxScale(seq, open) - RadialMenu::kAppearBoxScale) < 0.0001f);
+        RADIAL_CHECK(RadialTestAccess::AlphaAt(seq, open) <= 0.0001f);
+        // 视图根 17ms 内到全，轮盘本体的 weight 轨道仍要走完 317ms。
+        // The view root is complete within 17 ms while the body's weight track still runs to 317 ms.
+        RADIAL_CHECK(std::fabs(RadialTestAccess::DimAt(seq, open + RadialMenu::kAppearBoxOpacityMs) - 1.0f) < 0.0001f);
+        const float mid = RadialTestAccess::AlphaAt(seq, open + 100);
+        RADIAL_CHECK(mid > 0.3f && mid < 1.0f);
+        // 缩放轨道（267ms）先于透明度轨道结束。
+        // The scale track (267 ms) ends before the opacity track.
+        RADIAL_CHECK(RadialTestAccess::BoxScale(seq, open + RadialMenu::kAppearBoxScaleMs) > 0.999f);
+        RADIAL_CHECK(RadialTestAccess::AlphaAt(seq, open + RadialMenu::kAppearBoxScaleMs) < 1.0f);
+        RADIAL_CHECK(std::fabs(RadialTestAccess::AlphaAt(seq, open + RadialMenu::kAppearMs) - 1.0f) < 0.0001f);
+        RADIAL_CHECK(std::fabs(RadialTestAccess::BoxScale(seq, open + RadialMenu::kAppearMs) - 1.0f) < 0.0001f);
+        // 离开从自身轨道起点起算：1 → 0.9 与 1 → 0 都落在 167ms，183ms 才是序列总长。
+        // The disappear starts from its own track head: 1 -> 0.9 / 0 both inside 167 ms, 183 ms being the sequence end.
+        const ULONGLONG close = 200000;
+        seq.Close(close);
+        RADIAL_CHECK(std::fabs(RadialTestAccess::BoxScale(seq, close) - 1.0f) < 0.0001f);
+        RADIAL_CHECK(std::fabs(RadialTestAccess::DimAt(seq, close) - 1.0f) < 0.0001f);
+        RADIAL_CHECK(RadialTestAccess::AlphaAt(seq, close + RadialMenu::kDisappearBoxMs) <= 0.0001f);
+        RADIAL_CHECK(std::fabs(RadialTestAccess::BoxScale(seq, close + RadialMenu::kDisappearBoxMs) - RadialMenu::kDisappearBoxScale) < 0.0001f);
+        RADIAL_CHECK(RadialTestAccess::DimAt(seq, close + RadialMenu::kDisappearBoxMs) <= 0.0001f);
+        seq.Reset();
     }
 
     input.Reset();

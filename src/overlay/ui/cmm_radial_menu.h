@@ -85,10 +85,27 @@ public:
     static constexpr ULONGLONG kFocusMs = 120;
     static constexpr float kMouseDeadzone = 64.0f;
     static constexpr float kStickDeadzone = 0.5f;
-    // [GameCSS] itemquickslotview2.css:3,4 .item-quickslot-body.cpp-show/.cpp-hide 走 sequencer，时长沿用弹窗的 166.7ms 与 150ms。
-    // [GameCSS] itemquickslotview2.css:3,4 .item-quickslot-body.cpp-show/.cpp-hide run sequencers; durations reuse the modal 166.7ms and 150ms.
-    static constexpr ULONGLONG kFadeInMs = 167;
-    static constexpr ULONGLONG kFadeOutMs = 150;
+    // [GameSeq] itemquickslotview2.css:1-4 的 .cpp-show 与 .cpp-hide 分别指向 cd_seq_ui_itemquickslot_all_appear 与 all_disappear，
+    // 两者 _endTimePiece 为 1199 与 659，每秒 3600 time piece（与 cmm_ui_native_motion.h 的弹窗同单位）→ 333ms 与 183ms。
+    // [GameSeq] itemquickslotview2.css:1-4 points .cpp-show and .cpp-hide at cd_seq_ui_itemquickslot_all_appear and all_disappear,
+    // whose _endTimePiece is 1199 and 659 at 3600 time pieces per second (the modal unit in cmm_ui_native_motion.h) -> 333 ms and 183 ms.
+    static constexpr ULONGLONG kAppearMs = 333;
+    static constexpr ULONGLONG kDisappearMs = 183;
+    // [GameSeq] appear QuikSlotTabbarBodyWrap：_scale-x/_scale-y 0.85→1 至 960 piece（267ms，OutQuart），
+    // _opacity 0→1 至 60 piece（17ms，OutQuad），_opacity-weight 0→1 至 1140 piece（317ms，OutQuart）。
+    // [GameSeq] appear QuikSlotTabbarBodyWrap: _scale-x/_scale-y 0.85->1 by piece 960 (267 ms, OutQuart),
+    // _opacity 0->1 by piece 60 (17 ms, OutQuad), _opacity-weight 0->1 by piece 1140 (317 ms, OutQuart).
+    static constexpr float kAppearBoxScale = 0.85f;
+    static constexpr ULONGLONG kAppearBoxScaleMs = 267;
+    static constexpr ULONGLONG kAppearBoxOpacityMs = 17;
+    static constexpr ULONGLONG kAppearBoxWeightMs = 317;
+    // [GameSeq] disappear 同一节点：_scale-x/_scale-y 1→0.9 与 _opacity/_opacity-weight 1→0 都落在 0..600 piece（167ms，OutQuart）。
+    // [GameSeq] disappear on the same node: _scale-x/_scale-y 1->0.9 and _opacity/_opacity-weight 1->0 all run 0..600 pieces (167 ms, OutQuart).
+    static constexpr float kDisappearBoxScale = 0.9f;
+    static constexpr ULONGLONG kDisappearBoxMs = 167;
+    // [GameSeq] disappear UI_UIViewMaxSize._opacity 先保持 1 到 540 piece（150ms）再降到 0（600 piece，线性）。
+    // [GameSeq] disappear UI_UIViewMaxSize._opacity holds 1 until piece 540 (150 ms) before falling to 0 by piece 600 (linear).
+    static constexpr ULONGLONG kDisappearViewHoldMs = 150;
 
     RadialMenu() = default;
     ~RadialMenu() { ReleaseResources(); }
@@ -147,6 +164,8 @@ private:
     bool ApplyItem(const RadialSlice& slice, int direction);
     bool SaveActiveMod();
     float Alpha(ULONGLONG now) const noexcept;
+    float DimAlpha(ULONGLONG now) const noexcept;
+    float BoxScale(ULONGLONG now) const noexcept;
     std::string SliceIdentity(int index) const;
     void EnsureFormats(IDWriteFactory* dwrite, const std::string& lang);
     std::wstring Ellipsize(const UiTheme& theme, const std::string& text, IDWriteTextFormat* format, float maxWidth);
@@ -167,8 +186,6 @@ private:
     ULONGLONG m_hoverTick = 0;
     ULONGLONG m_openTick = 0;
     ULONGLONG m_closeTick = 0;
-    float m_openFrom = 0.0f;
-    float m_closeFrom = 1.0f;
     std::uint64_t m_revision = 0;
     std::string m_lang;
     bool m_dirty = true;
