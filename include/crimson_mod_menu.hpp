@@ -669,6 +669,11 @@ public:
     bool SetItemIcon(const char* tab, const char* item, const CrimsonItemIcon* icon) const {
         return Api().set_item_icon && Api().set_item_icon(id_.c_str(),tab,item,icon);
     }
+    // 空指针或空串清除该行的提示，宿主在返回前复制文本。
+    // A null pointer or empty string clears the row's tooltip, and the host copies the text before returning.
+    bool SetItemTooltip(const char* tab, const char* item, const char* text) const {
+        return Api().set_item_tooltip && Api().set_item_tooltip(id_.c_str(),tab,item,text);
+    }
     bool SetTableCellStyles(const char* tab, const char* item, const CrimsonTableCellStyle* styles, uint32_t count) const {
         return Api().set_table_cell_styles && Api().set_table_cell_styles(id_.c_str(),tab,item,styles,count);
     }

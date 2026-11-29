@@ -51,6 +51,94 @@ void SampleDialogResult(CrimsonDialogHandle handle, CrimsonDialogResult result, 
     g_mod.UpdateItem("tab_general", DialogResultItem(g_dialog_demo.chinese));
 }
 
+// 知识弹窗示例：程序化生成 320×320 的 RGBA8 图片，验证弹窗大图插槽与关闭回调。
+// Knowledge popup demo: a generated 320x320 RGBA8 image exercising the popup image slot and its dismissal callback.
+struct KnowledgeDemoState {
+    CrimsonDialogHandle handle = 0;
+    std::vector<std::uint8_t> image;
+    CrimsonKnowledgePopupImage image_descriptor{};
+    CrimsonDialogResult result = CRIMSON_DIALOG_CANCELLED;
+    int closed_count = 0;
+    bool chinese = false;
+};
+
+KnowledgeDemoState g_knowledge_demo;
+
+// 生成示例图片：暗底、暖色光晕与斜纹，仅用于演示图片插槽。
+// Generate the demo image: dark base, warm halo and diagonal stripes that only exercise the image slot.
+void BuildKnowledgeDemoImage() {
+    constexpr std::uint32_t size = 320;
+    g_knowledge_demo.image.assign(static_cast<std::size_t>(size) * size * 4u, 0);
+    const float center = (size - 1) * 0.5f;
+    for (std::uint32_t y = 0; y < size; ++y) {
+        for (std::uint32_t x = 0; x < size; ++x) {
+            const float dx = (x - center) / center;
+            const float dy = (y - center) / center;
+            const float distance = std::sqrt(dx * dx + dy * dy);
+            const float halo = std::max(0.0f, 1.0f - distance);
+            const float glow = halo * halo * 0.85f;
+            const float stripes = ((x + y) % 48u) < 4u ? 0.10f : 0.0f;
+            const float base[3] = {0.09f + 0.22f * y / size, 0.10f + 0.18f * y / size, 0.11f + 0.15f * y / size};
+            const float warm[3] = {0.98f, 0.72f, 0.45f};
+            auto* pixel = g_knowledge_demo.image.data() + (static_cast<std::size_t>(y) * size + x) * 4u;
+            for (int c = 0; c < 3; ++c) {
+                const float value = std::clamp(base[c] * (1.0f - glow) + warm[c] * glow + stripes, 0.0f, 1.0f);
+                pixel[c] = static_cast<std::uint8_t>(std::lround(value * 255.0f));
+            }
+            // 边缘 1px 外框，便于在审计图上确认图片实际边界。
+            // A 1px frame marks the real image bounds on audit renders.
+            if (!x || !y || x + 1 == size || y + 1 == size) {
+                pixel[0] = 0xf0; pixel[1] = 0xd8; pixel[2] = 0xb0;
+            }
+            pixel[3] = 255u;
+        }
+    }
+    g_knowledge_demo.image_descriptor = {};
+    g_knowledge_demo.image_descriptor.struct_size = sizeof(CrimsonKnowledgePopupImage);
+    g_knowledge_demo.image_descriptor.width = size;
+    g_knowledge_demo.image_descriptor.height = size;
+    g_knowledge_demo.image_descriptor.stride_bytes = size * 4u;
+    g_knowledge_demo.image_descriptor.pixels_rgba8 = g_knowledge_demo.image.data();
+    g_knowledge_demo.image_descriptor.byte_count = g_knowledge_demo.image.size();
+}
+
+CrimsonModSettingItem KnowledgeResultItem(bool chinese) {
+    const char* message = chinese ? "尚未关闭" : "Not dismissed yet";
+    if (g_knowledge_demo.closed_count)
+        message = g_knowledge_demo.result == CRIMSON_DIALOG_NO ? (chinese ? "已关闭" : "Dismissed")
+                                                             : (chinese ? "已取消" : "Cancelled");
+    return crimson::Item(CRIMSON_CONTROL_STATUS_BADGE, "General.KnowledgeResult",
+        chinese ? "知识弹窗状态" : "Knowledge Popup Status", crimson::Value(message));
+}
+
+void SampleKnowledgePopupResult(CrimsonDialogHandle handle, CrimsonDialogResult result, void*) {
+    if (g_knowledge_demo.handle != handle) return;
+    g_knowledge_demo.handle = 0;
+    g_knowledge_demo.result = result;
+    ++g_knowledge_demo.closed_count;
+    g_mod.UpdateItem("tab_general", KnowledgeResultItem(g_knowledge_demo.chinese));
+}
+
+void ShowKnowledgePopupDemo(bool withImage) {
+    if (g_knowledge_demo.handle) return;
+    const bool zh = g_knowledge_demo.chinese;
+    if (withImage && g_knowledge_demo.image.empty()) BuildKnowledgeDemoImage();
+    CrimsonKnowledgePopup popup{};
+    popup.struct_size = sizeof(CrimsonKnowledgePopup);
+    popup.category = zh ? "示例模组 · 知识" : "Sample Mod - Knowledge";
+    popup.title = withImage ? (zh ? "水墨羊皮卷的来历" : "Origin of the Ink Scroll")
+                            : (zh ? "没有配图的知识条目" : "Knowledge Entry Without Image");
+    popup.message = withImage
+        ? (zh ? "这条知识由示例模组提供，用于验证知识弹窗的大图插槽：图片按原始比例放在 330 像素方框内，上下各留 10 像素渐隐。关闭后结果会写回设置列表。"
+              : "This entry comes from the sample mod to verify the popup image slot: the image keeps its own aspect inside the 330 pixel box with a 10 pixel fade at the top and bottom. The dismissal result is written back to the settings list.")
+        : (zh ? "省略图片时弹窗只显示分类、标题与正文，布局高度按文字自动收缩。"
+              : "Without an image the popup shows only the category, title and body, and its height follows the text.");
+    popup.close_text = zh ? "关闭" : "Close";
+    popup.image = withImage ? &g_knowledge_demo.image_descriptor : nullptr;
+    popup.on_result = &SampleKnowledgePopupResult;
+    g_knowledge_demo.handle = g_mod.ShowKnowledgePopup(popup);
+}
+
 void ShowSampleDialog(bool hold) {
     if (g_dialog_demo.handle) return;
     const bool zh = g_dialog_demo.chinese;
@@ -545,6 +633,15 @@ int SampleGetTabContent(const char* tab_key, const char* lang_code, CrimsonModTa
             zh ? "打开" : "Open", zh ? "显示确认弹窗，并通过回调更新下方结果。" : "Show a confirmation dialog and update the result through its callback."));
         s_items.push_back(crimson::Button("General.ShowHoldDialog", zh ? "长按确认弹窗" : "Hold-to-Confirm Dialog",
             zh ? "打开" : "Open", zh ? "长按确认 1 秒，取消按钮可直接点击。" : "Hold Confirm for one second; Cancel responds to a click."));
+        g_knowledge_demo.chinese = zh;
+        s_items.push_back(crimson::Button("General.ShowKnowledge", zh ? "知识弹窗示例" : "Knowledge Popup",
+            zh ? "打开" : "Open",
+            zh ? "复用游戏原生知识信息面板样式，插入模组生成的 320×320 图片。"
+               : "Reuses the native knowledge information panel style and inserts a mod-generated 320x320 image."));
+        s_items.push_back(crimson::Button("General.ShowKnowledgeNoImage", zh ? "知识弹窗（无图片）" : "Knowledge Popup Without Image",
+            zh ? "打开" : "Open",
+            zh ? "同一知识弹窗省略图片，用于对比文字自适应高度。" : "The same popup without an image to compare automatic text height."));
+        s_items.push_back(KnowledgeResultItem(zh));
         s_items.push_back(DialogResultItem(zh));
         const uint32_t coreCount = static_cast<uint32_t>(s_items.size());
 
@@ -1574,6 +1671,10 @@ void SampleOnButtonClicked(const char*, const char* key, void*) {
         ShowSampleDialog(false);
     } else if (std::strcmp(key, "General.ShowHoldDialog") == 0) {
         ShowSampleDialog(true);
+    } else if (std::strcmp(key, "General.ShowKnowledge") == 0) {
+        ShowKnowledgePopupDemo(true);
+    } else if (std::strcmp(key, "General.ShowKnowledgeNoImage") == 0) {
+        ShowKnowledgePopupDemo(false);
     } else if (std::strcmp(key, "General.ResetAll") == 0) {
         ++g_reset_clicked_count;
     } else if (std::strcmp(key, "General.DynamicTitle") == 0) {

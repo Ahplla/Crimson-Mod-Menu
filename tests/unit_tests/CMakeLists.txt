@@ -38,6 +38,7 @@ add_executable(cmm_unit_tests
     test_control_refinements.cpp
     test_chart_control.cpp
     test_toasts.cpp
+    test_tooltips.cpp
     test_close_escape.cpp
     test_capture_lifecycle.cpp
     test_wndproc_subclass.cpp

@@ -184,6 +184,12 @@ int SetItemIcon(const char* mod, const char* tab, const char* item, const Crimso
     if (!mod || !tab || !item) return 0;
     try { return cmm::ModRegistry::Instance().SetItemIcon(mod, tab, item, icon); } catch (...) { return 0; }
 }
+// 提示文本在返回前复制；空指针或空串清除该行的提示。
+// Tooltip text is copied before returning; a null pointer or an empty string clears the row's tooltip.
+int SetItemTooltip(const char* mod, const char* tab, const char* item, const char* text) {
+    if (!mod || !tab || !item) return 0;
+    try { return cmm::ModRegistry::Instance().SetItemTooltip(mod, tab, item, text) ? 1 : 0; } catch (...) { return 0; }
+}
 
 int SetItemChart(const char* mod, const char* tab, const char* item, const CrimsonChart* chart) {
     if (!mod || !tab || !item) return 0;
@@ -332,6 +338,7 @@ const CrimsonModMenuApiV1 kApiV1 = {
     [](const char* mod, CrimsonToastHandle handle) {
         return cmm::api::Guarded("DismissToast",0,[&] { return mod && cmm::ModRegistry::Instance().DismissToast(mod,handle) ? 1 : 0; });
     },
+    &SetItemTooltip,
 };
 }
 

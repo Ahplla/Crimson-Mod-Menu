@@ -37,6 +37,7 @@ The default menu shortcut is F5. On an Xbox style controller, hold LB and press 
 | [Actions and layout](Actions-and-Layout.md) | Page shortcuts, leading row icons, wide action rows, and descriptions |
 | [Toasts](Toasts.md) | Mod initiated notifications, styles, timing and cleanup |
 | [Charts](Charts.md) | Line, area and bar charts on settings rows with streamed samples |
+| [Tooltips](Tooltips.md) | Short hover and focus hints on setting rows, limits, and languages |
 | [Bindings](Bindings.md) | Keyboard and gamepad values, capture, and filtering |
 | [Hotkey listeners](Hotkeys.md) | Automatic keyboard and controller callbacks, live rebinding, and cleanup |
 | [Updates](Updates.md) | Refresh scopes, content replacement, and visibility |

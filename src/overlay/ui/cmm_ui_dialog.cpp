@@ -47,6 +47,10 @@ void UiController::RenderDialog(ID2D1RenderTarget* dc, float width, float height
     }
     if (m_dialogExitStarted && ModalOpacity(now,m_dialogExitStarted,true)==0) {
         modal={}; m_dialogHandle=0; m_dialogExitStarted=0;
+        // 退场结束后释放模组图片，弹窗关闭后不再保留纹理。
+        // Release the mod image after the exit so no texture survives the popup.
+        if (m_dialogImage) { m_dialogImage->Release(); m_dialogImage=nullptr; }
+        m_knowledgePanel={}; m_dialogCategory.clear();
         return;
     }
     const bool newDialog = request && !m_dialogExitStarted && m_dialogHandle != request->handle;
@@ -59,8 +63,22 @@ void UiController::RenderDialog(ID2D1RenderTarget* dc, float width, float height
         modal.active = true;
         modal.title_utf8 = request->title;
         modal.message_utf8 = request->message;
-        modal.yes_text_utf8 = request->yes_text.empty() ? I18nManager::Instance().GetText("cmm_key_confirm", "Confirm") : request->yes_text;
+        // [GameHTML] knowledgepanel2.html:386-424：知识弹窗只有一个关闭按键组，标签可由模组指定。
+        // [GameHTML] knowledgepanel2.html:386-424: knowledge popups carry one dismissal keyguide with a mod-supplied label.
+        const bool knowledgeStyleRequest = request->style==cmm::DialogStyle::Knowledge;
+        modal.yes_text_utf8 = request->yes_text.empty() ?
+            I18nManager::Instance().GetText(knowledgeStyleRequest ? "cmm_key_close" : "cmm_key_confirm",
+                knowledgeStyleRequest ? "Close" : "Confirm") : request->yes_text;
         modal.no_text_utf8 = request->no_text.empty() ? I18nManager::Instance().GetText("cmm_key_cancel", "Cancel") : request->no_text;
+        m_dialogCategory = request->category;
+        if (m_dialogImage) { m_dialogImage->Release(); m_dialogImage=nullptr; }
+        // 模组图片在提交时已转换为预乘 BGRA，这里只在弹窗开始时上传一次。
+        // The mod image arrives as premultiplied BGRA and is uploaded once when the popup starts.
+        if (knowledgeStyleRequest && request->image_pixels && request->image_width && request->image_height) {
+            const auto props = D2D1::BitmapProperties(D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
+            if (FAILED(dc->CreateBitmap(D2D1::SizeU(request->image_width, request->image_height),
+                request->image_pixels->data(), request->image_width * 4u, props, &m_dialogImage))) m_dialogImage = nullptr;
+        }
     }
     auto actions = input.ConsumePendingActions();
     auto mouse = input.GetMouseStateAndClearEvents();
@@ -78,15 +96,23 @@ void UiController::RenderDialog(ID2D1RenderTarget* dc, float width, float height
     mouse.x = vp.ScreenToVirtualX(mouse.x); mouse.y = vp.ScreenToVirtualY(mouse.y);
     const auto config = HostConfigStore::Instance().GetSnapshot();
     const auto device = config.force_gamepad_ui ? InputDevice::Gamepad : input.GetActiveDevice();
-    // [GameHTML] modalmessage.thtml:34,57-60 #ModalMessageCancelKeyguideSet：通知只显示一个关闭按键组，沿用原生布局。
-    // [GameHTML] modalmessage.thtml:34,57-60 #ModalMessageCancelKeyguideSet: notices show one dismissal keyguide using the native layout.
-    if (!m_dialogExitStarted) Widgets::LayoutMessageModal(m_theme, vp, device, modal, modal.panelBounds, modal.message_utf8,
-        request && request->restart_notice ? std::vector<std::string>{modal.yes_text_utf8} :
-            std::vector<std::string>{modal.yes_text_utf8, modal.no_text_utf8}, false, request && request->restart_notice);
+    const bool knowledgeStyle = request && request->style==cmm::DialogStyle::Knowledge;
+    if (knowledgeStyle) {
+        // [GameHTML] knowledgepanel2.html:386-424：知识弹窗复用原生信息栏分区，并保留一个关闭按键组。
+        // [GameHTML] knowledgepanel2.html:386-424: knowledge popups reuse the native information column and keep one dismissal keyguide.
+        if (!m_dialogExitStarted) Widgets::LayoutKnowledgePanel(m_theme, vp, device, modal, m_knowledgePanel,
+            modal.title_utf8, modal.message_utf8, modal.yes_text_utf8, request->image_width, request->image_height);
+    } else if (!m_dialogExitStarted) {
+        // [GameHTML] modalmessage.thtml:34,57-60 #ModalMessageCancelKeyguideSet：通知只显示一个关闭按键组，沿用原生布局。
+        // [GameHTML] modalmessage.thtml:34,57-60 #ModalMessageCancelKeyguideSet: notices show one dismissal keyguide using the native layout.
+        Widgets::LayoutMessageModal(m_theme, vp, device, modal, modal.panelBounds, modal.message_utf8,
+            request && request->restart_notice ? std::vector<std::string>{modal.yes_text_utf8} :
+                std::vector<std::string>{modal.yes_text_utf8, modal.no_text_utf8}, false, request && request->restart_notice);
+    }
     const int buttonCount = static_cast<int>(modal.keyguides.size());
     // [GameHTML] modalmessage.thtml:126 progress-time：按调用方指定的毫秒数驱动原生进度组件。
     // [GameHTML] modalmessage.thtml:126 progress-time: drive the native progress component with caller-supplied milliseconds.
-    if (request && !m_dialogExitStarted) {
+    if (request && !m_dialogExitStarted && !knowledgeStyle) {
         modal.keyguides[0].holdMs = request->yes_hold_ms;
         if (buttonCount > 1) modal.keyguides[1].holdMs = request->no_hold_ms;
     }
@@ -129,8 +155,13 @@ void UiController::RenderDialog(ID2D1RenderTarget* dc, float width, float height
     Widgets::RenderModalBackdrop(ctx, alpha);
     // [GameSeq] cd_seq_ui_modalmessage_disappear.paseq:28-34 ModalMessageWrap _opacity：只在进出动画期间使用一个透明度层。
     // [GameSeq] cd_seq_ui_modalmessage_disappear.paseq:28-34 ModalMessageWrap _opacity: use one opacity layer only during entrance and exit.
-    if (alpha<1) dc->PushLayer(D2D1::LayerParameters(modal.panelBounds,nullptr,D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,D2D1::Matrix3x2F::Identity(),alpha),nullptr);
-    Widgets::RenderMessageModal(ctx, modal, modal.panelBounds, Utf8ToWide(modal.title_utf8), Utf8ToWide(modal.message_utf8));
+    const D2D1_RECT_F contentBounds = knowledgeStyle ? m_knowledgePanel.panel : modal.panelBounds;
+    if (alpha<1) dc->PushLayer(D2D1::LayerParameters(contentBounds,nullptr,D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,D2D1::Matrix3x2F::Identity(),alpha),nullptr);
+    if (knowledgeStyle)
+        Widgets::RenderKnowledgePanel(ctx, modal, m_knowledgePanel, m_dialogImage, Utf8ToWide(m_dialogCategory),
+            Utf8ToWide(modal.title_utf8), Utf8ToWide(modal.message_utf8));
+    else
+        Widgets::RenderMessageModal(ctx, modal, modal.panelBounds, Utf8ToWide(modal.title_utf8), Utf8ToWide(modal.message_utf8));
     if (alpha<1) dc->PopLayer();
     Widgets::RenderCursor(ctx);
     dc->SetTransform(previousTransform);
@@ -139,10 +170,15 @@ void UiController::RenderDialog(ID2D1RenderTarget* dc, float width, float height
         // [GameHTML] modalmessage.thtml:51,57,95: confirmation and cancellation sound; show and hide use silence.
         // [GameHTML] modalmessage.thtml:126：长按确认完成使用 tick。
         // [GameHTML] modalmessage.thtml:126: completed hold confirmation uses tick.
+        // [GameHTML] keyguide.thtml:49：知识弹窗只有关闭动作，因此关闭键组与点击都使用取消音。
+        // [GameHTML] keyguide.thtml:49: knowledge popups only dismiss, so both the keyguide and a click use the cancel sound.
         audio::Play(modal.keyguides[choice].holdMs ? CRIMSON_SOUND_TICK :
-            request->restart_notice || choice != 0 ? CRIMSON_SOUND_CANCEL : CRIMSON_SOUND_CONFIRM);
+            request->restart_notice || choice != 0 || knowledgeStyle ? CRIMSON_SOUND_CANCEL : CRIMSON_SOUND_CONFIRM);
         m_dialogExitStarted=now;m_dialogExitAlpha=alpha;
-        ModRegistry::Instance().CompleteDialog(request->handle, choice == 0 ? CRIMSON_DIALOG_YES : CRIMSON_DIALOG_NO);
+        // 知识弹窗没有肯定动作，用户关闭报告 CRIMSON_DIALOG_NO。
+        // Knowledge popups have no affirmative action, so user dismissal reports CRIMSON_DIALOG_NO.
+        ModRegistry::Instance().CompleteDialog(request->handle,
+            choice == 0 && !knowledgeStyle ? CRIMSON_DIALOG_YES : CRIMSON_DIALOG_NO);
     }
 }
 }

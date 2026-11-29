@@ -913,6 +913,13 @@ typedef struct CrimsonItemIcon {
     uint64_t byte_count;
 } CrimsonItemIcon;
 typedef int (*CrimsonModMenuSetItemIconFn)(const char*, const char*, const char*, const CrimsonItemIcon*);
+// 设置行悬停提示为不超过 CRIMSON_ITEM_TOOLTIP_MAX_BYTES 字节的 UTF-8 文本；宿主在返回前复制，空指针或空串清除。
+// Setting-row tooltips are UTF-8 text of at most CRIMSON_ITEM_TOOLTIP_MAX_BYTES bytes; the host copies it before returning, and null or empty clears it.
+// 每个模组最多保留 CRIMSON_ITEM_TOOLTIP_MAX_COUNT 个提示；提示在内容刷新和语言切换后保留，需由模组按新语言重新设置。
+// Each mod retains at most CRIMSON_ITEM_TOOLTIP_MAX_COUNT tooltips; they survive content refreshes and language changes, so the mod republishes them per language.
+#define CRIMSON_ITEM_TOOLTIP_MAX_BYTES 1024u
+#define CRIMSON_ITEM_TOOLTIP_MAX_COUNT 4096u
+typedef int (*CrimsonModMenuSetItemTooltipFn)(const char*, const char*, const char*, const char*);
 // 自主管理页签由模组负责保存和确认，宿主不把这些值加入未保存状态或配置快照。
 // Managed tabs own saving and confirmation; the host excludes their values from dirty state and config snapshots.
 typedef int (*CrimsonModMenuSetTabManagedFn)(const char*, const char*, int);
@@ -1232,6 +1239,9 @@ typedef struct CrimsonModMenuApiV1 {
     // Updating or requesting dismissal verifies mod ownership; text and options are copied before returning.
     int (*update_toast)(const char* mod_id, CrimsonToastHandle toast, const CrimsonToast* options);
     int (*dismiss_toast)(const char* mod_id, CrimsonToastHandle toast);
+    // 行提示追加在表尾，旧版较短函数表仍按 struct_size 保持可用。
+    // Row tooltips append at the table tail; older shorter tables remain usable through struct_size.
+    CrimsonModMenuSetItemTooltipFn set_item_tooltip;
 } CrimsonModMenuApiV1;
 
 #define CRIMSON_MOD_MENU_API_V1_BASE_SIZE ((uint32_t)offsetof(CrimsonModMenuApiV1, set_tab_actions))
