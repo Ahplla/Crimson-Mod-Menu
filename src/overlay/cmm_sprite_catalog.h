@@ -51,6 +51,9 @@ enum class AtlasId : std::uint8_t {
     // [GameXML] cd_tootip_decoline.xml:2：知识弹窗圆噪点装饰的遮罩。
     // [GameXML] cd_tootip_decoline.xml:2: mask of the knowledge popup noise circle.
     TooltipDecoline,
+    // [GameCSS] templatecommon.css:1893 .quickslot-item-list-bg-8：8 格轮盘 650px 环底暗盘（900x900 取整块）。
+    // [GameCSS] templatecommon.css:1893 .quickslot-item-list-bg-8: 650px ring wash behind the 8-slot wheel (the whole 900x900 sheet).
+    ItemQuickslotWash,
     // 图集数量哨兵（不加载为真实图集）
     // Atlas count sentinel (not loaded as a real atlas)
     Count
@@ -241,7 +244,22 @@ enum class SpriteId : std::uint16_t {
     Quickslot_SegmentFocus,
     // [GameXML] cd_common_00.xml:8 cd_common_gauge_00（轮盘指针线 546x8）
     // [GameXML] cd_common_00.xml:8 cd_common_gauge_00 (radial cursor line 546x8)
-    Common00_Gauge00
+    Common00_Gauge00,
+    // [GameCSS] itemquickslotview2.css:474 .radial-cursor-line：cd_common_queickslot_cursor_line（546x18 渐细指针线）
+    // [GameCSS] itemquickslotview2.css:474 .radial-cursor-line: cd_common_queickslot_cursor_line (546x18 tapered pointer line)
+    Common00_QuickslotCursorLine,
+    // [GameCSS] itemquickslotview2.css:475 .radial-cursor-center：cd_common_queickslot_cursor_point1（24x24 中心点）
+    // [GameCSS] itemquickslotview2.css:475 .radial-cursor-center: cd_common_queickslot_cursor_point1 (24x24 center dot)
+    Common00_QuickslotCursorPoint,
+    // [GameCSS] itemquickslotview2.css:476 .radial-cursor-tip：cd_common_queickslot_cursor_point2（40x40 指针尖端）
+    // [GameCSS] itemquickslotview2.css:476 .radial-cursor-tip: cd_common_queickslot_cursor_point2 (40x40 pointer tip)
+    Common00_QuickslotCursorTip,
+    // [GameCSS] itemquickslotview2.css:477 .radial-cursor-tip.cpp-enter-slot：cd_common_queickslot_cursor_arrow（50x50 命中格时的箭头）
+    // [GameCSS] itemquickslotview2.css:477 .radial-cursor-tip.cpp-enter-slot: cd_common_queickslot_cursor_arrow (50x50 arrow while a slot is hit)
+    Common00_QuickslotCursorArrow,
+    // [GameCSS] templatecommon.css:1893 轮盘环底暗盘：整张 650px 材质。
+    // [GameCSS] templatecommon.css:1893 the ring wash of the wheel: one 650px material.
+    ItemQuickslot_Wash
 };
 
 // 精灵信息：所属图集 + 图集内源矩形（虚拟 1080p 坐标）
@@ -530,6 +548,26 @@ inline SpriteInfo GetSpriteInfo(SpriteId id) {
         // [GameXML] cd_common_00.xml:8 GetRect="1,823,546,8": radial cursor line (a thin horizontally repeating line).
         case SpriteId::Common00_Gauge00:
             return { AtlasId::Common00, { 1.0f, 823.0f, 1.0f + 546.0f, 823.0f + 8.0f } };
+        // [GameXML] cd_common_00.xml:29 GetRect="1,799,546,18"：轮盘指针线的渐细光束。
+        // [GameXML] cd_common_00.xml:29 GetRect="1,799,546,18": the tapered beam of the radial pointer line.
+        case SpriteId::Common00_QuickslotCursorLine:
+            return { AtlasId::Common00, { 1.0f, 799.0f, 1.0f + 546.0f, 799.0f + 18.0f } };
+        // [GameXML] cd_common_00.xml:30 GetRect="927,376,24,24"：指针中心点。
+        // [GameXML] cd_common_00.xml:30 GetRect="927,376,24,24": the pointer center dot.
+        case SpriteId::Common00_QuickslotCursorPoint:
+            return { AtlasId::Common00, { 927.0f, 376.0f, 927.0f + 24.0f, 376.0f + 24.0f } };
+        // [GameXML] cd_common_00.xml:31 GetRect="794,340,40,40"：指针尖端。
+        // [GameXML] cd_common_00.xml:31 GetRect="794,340,40,40": the pointer tip.
+        case SpriteId::Common00_QuickslotCursorTip:
+            return { AtlasId::Common00, { 794.0f, 340.0f, 794.0f + 40.0f, 340.0f + 40.0f } };
+        // [GameXML] cd_common_00.xml:28 GetRect="803,196,50,50"：命中格时的箭头尖端。
+        // [GameXML] cd_common_00.xml:28 GetRect="803,196,50,50": the arrow tip shown while a slot is hit.
+        case SpriteId::Common00_QuickslotCursorArrow:
+            return { AtlasId::Common00, { 803.0f, 196.0f, 803.0f + 50.0f, 196.0f + 50.0f } };
+        // [GameCSS] templatecommon.css:1893：环底暗盘按整张材质绘制，材质宽高即 650px。
+        // [GameCSS] templatecommon.css:1893: the ring wash draws as one material whose size is the 650px wheel box.
+        case SpriteId::ItemQuickslot_Wash:
+            return { AtlasId::ItemQuickslotWash, { 0.0f, 0.0f, 650.0f, 650.0f } };
 
         // 未知精灵：返回空矩形
         // Unknown sprite: return an empty rect

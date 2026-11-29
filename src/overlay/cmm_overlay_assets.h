@@ -45,6 +45,13 @@ public:
     // Draw a sprite tinted with the given brush
     void DrawSpriteTinted(ID2D1RenderTarget* dc, SpriteId id, const D2D1_RECT_F& dest, ID2D1Brush* tint);
 
+    // [GameCSS] itemquickslotview2.css:474 .radial-cursor-line background-repeat repeat-x、background-size 270px 9px：
+    // 按自然宽度裁切位图首段，用于游戏里横向平铺的指针线；naturalWidth <= 0 时绘制整张位图。
+    // [GameCSS] itemquickslotview2.css:474 .radial-cursor-line repeats along x at 270px x 9px:
+    // draw the head of the bitmap cropped to the given natural width, used for the game's tiled pointer line; naturalWidth <= 0 draws it whole.
+    void DrawBitmapHead(ID2D1RenderTarget* dc, ID2D1Bitmap* bitmap, const D2D1_RECT_F& dest,
+                        float naturalWidth = 0.0f, float opacity = 1.0f);
+
     // 绘制进度仪表（填充/边框/背景三色画刷）
     // Draw a progress gauge (fill/border/back brushes)
     void DrawGauge(ID2D1RenderTarget* dc, const D2D1_RECT_F& dest, float progress,
@@ -97,6 +104,12 @@ public:
     // [GameCSS] knowledgepanel2.css:192：无图变体的左侧竖装饰线（同上，1×180px、上下 50px 渐隐）。
     // [GameCSS] knowledgepanel2.css:192: left vertical line of the image-less variant (same rules, 1x180px with a 50px fade at both ends).
     ID2D1Bitmap* KnowledgeDecoLineVerticalShort() const { return m_knowledgeDecoLineVerticalShort; }
+    // [GameCSS] itemquickslotview2.css:474-477：轮盘指针的线身、中心点、尖端与命中箭头，按 #c0a778 正片叠底预合成。
+    // [GameCSS] itemquickslotview2.css:474-477: radial pointer line, center dot, tip and hit arrow, precomposed with the #c0a778 multiply.
+    ID2D1Bitmap* RadialCursorLine() const { return m_radialCursorLine; }
+    ID2D1Bitmap* RadialCursorPoint() const { return m_radialCursorPoint; }
+    ID2D1Bitmap* RadialCursorTip() const { return m_radialCursorTip; }
+    ID2D1Bitmap* RadialCursorArrow() const { return m_radialCursorArrow; }
     enum class NativeGlow { Keyguide, TabHover, TabFocus, TabLight, TabLine, TabHoverLine, TabFocusLine, ModalBackground, ModalLine, ModalDotsTop, ModalDotsBottom, RowBase, RowDiagonal, RowFocus, ToastShort0, ToastShort1, ToastPanel, EventGradation, EventTextLine, EventLine1, EventLine2, EventLine3, EventLine4, EventLine5 };
     // [GameCSS] keyguide.css:319、tabbar.css:68,77,80：复用原始纹理合成和缓存，保留 RGB、mask 与 multiply。
     // [GameCSS] keyguide.css:319, tabbar.css:68,77,80: share original texture composition and caching, preserving RGB, masks and multiply.
@@ -124,6 +137,9 @@ private:
     ID2D1Bitmap* CreateBaseTileBitmap(ID2D1RenderTarget* dc, AtlasId atlas, const D2D1_RECT_F& src, D2D1_COLOR_F base);
     // [GameCSS] knowledgepanel2.css:163,188、templatecommon.css:587-589：按遮罩、不透明度、multiply 底色与边缘渐隐合成预乘材质。
     // [GameCSS] knowledgepanel2.css:163,188, templatecommon.css:587-589: compose a premultiplied material from mask, opacity, multiply tint and edge fades.
+    // [GameCSS] itemquickslotview2.css:474-477：任意图集精灵按 multiply 染色后生成独立位图（指针四件套使用）。
+    // [GameCSS] itemquickslotview2.css:474-477: build a standalone bitmap from any atlas sprite multiplied by a tint (used by the four pointer parts).
+    ID2D1Bitmap* CreateSpriteMultiplyBitmap(ID2D1RenderTarget* dc, SpriteId sprite, D2D1_COLOR_F tint);
     ID2D1Bitmap* CreateMaskedMaterial(ID2D1RenderTarget* dc, const SpriteInfo& source, bool tile,
                                       const SpriteInfo* mask, float opacity, const D2D1_COLOR_F* tint,
                                       float fadeX, float fadeY, UINT width, UINT height);
@@ -149,6 +165,10 @@ private:
     ID2D1Bitmap* m_knowledgeDecoLineHorizontal = nullptr;
     ID2D1Bitmap* m_knowledgeDecoLineVertical = nullptr;
     ID2D1Bitmap* m_knowledgeDecoLineVerticalShort = nullptr;
+    ID2D1Bitmap* m_radialCursorLine = nullptr;
+    ID2D1Bitmap* m_radialCursorPoint = nullptr;
+    ID2D1Bitmap* m_radialCursorTip = nullptr;
+    ID2D1Bitmap* m_radialCursorArrow = nullptr;
     // 页签辉光平铺位图
     // Tab-glow tile bitmap
     ID2D1Bitmap* m_tabGlowTile = nullptr;

@@ -38,7 +38,8 @@ constexpr int kAtlasResourceIds[] = {
     IDR_TEX_ABOUT_ICON,
     IDR_TEX_KNOWLEDGE_INK_MASK,
     IDR_TEX_KNOWLEDGE_CHARACTER_BG,
-    IDR_TEX_TOOLTIP_DECOLINE
+    IDR_TEX_TOOLTIP_DECOLINE,
+    IDR_TEX_ITEMQUICKSLOT_WASH
 };
 constexpr std::size_t kAtlasResourceIdCount = sizeof(kAtlasResourceIds) / sizeof(kAtlasResourceIds[0]);
 
@@ -348,6 +349,16 @@ bool OverlayAssets::LoadResources(ID2D1RenderTarget* dc, HMODULE module) {
                                                                 0.0f, 50.0f, 1u, 180u);
     }
 
+    // [GameCSS] itemquickslotview2.css:474-477 .radial-cursor-line/center/tip.cpp-enter-slot：#c0a778 正片叠底的指针四件套。
+    // [GameCSS] itemquickslotview2.css:474-477 .radial-cursor-line/center/tip.cpp-enter-slot: the four pointer parts multiplied by #c0a778.
+    {
+        const D2D1_COLOR_F cursorTint = D2D1::ColorF(192.0f / 255.0f, 167.0f / 255.0f, 120.0f / 255.0f, 1.0f);
+        m_radialCursorLine = CreateSpriteMultiplyBitmap(dc, SpriteId::Common00_QuickslotCursorLine, cursorTint);
+        m_radialCursorPoint = CreateSpriteMultiplyBitmap(dc, SpriteId::Common00_QuickslotCursorPoint, cursorTint);
+        m_radialCursorTip = CreateSpriteMultiplyBitmap(dc, SpriteId::Common00_QuickslotCursorTip, cursorTint);
+        m_radialCursorArrow = CreateSpriteMultiplyBitmap(dc, SpriteId::Common00_QuickslotCursorArrow, cursorTint);
+    }
+
     // 预生成页签激活半圆斜纹暖金平铺画刷（tabbar.css: diagonal_01_alpha × #ffe7c4, background-size 35px）
     // Pre-generate the warm-gold diagonal tiled brush for the active-tab half-circle glow ([GameCSS] tabbar.css: diagonal_01_alpha × #ffe7c4, background-size 35px)
     {
@@ -567,6 +578,27 @@ ID2D1Bitmap* OverlayAssets::CreateBaseTileBitmap(ID2D1RenderTarget* dc, AtlasId 
     return tile;
 }
 
+// [GameCSS] itemquickslotview2.css:474-477：把图集精灵按 multiply 染色写成独立预乘位图，保留原 alpha。
+// [GameCSS] itemquickslotview2.css:474-477: write an atlas sprite into a standalone premultiplied bitmap multiplied by the tint, keeping its alpha.
+ID2D1Bitmap* OverlayAssets::CreateSpriteMultiplyBitmap(ID2D1RenderTarget* dc, SpriteId sprite, D2D1_COLOR_F tint) {
+    if (!dc) return nullptr;
+    const SpriteInfo info = GetSpriteInfo(sprite);
+    const int resourceId = AtlasResourceId(info.atlas);
+    if (!resourceId) return nullptr;
+    ui::UiTexturePixels source;
+    const WICRect crop{static_cast<INT>(info.rect.left), static_cast<INT>(info.rect.top),
+                       static_cast<INT>(info.rect.right - info.rect.left),
+                       static_cast<INT>(info.rect.bottom - info.rect.top)};
+    if (!ui::ReadUiTextureCrop(m_wicFactory, m_resourceModule, resourceId, crop, source)) return nullptr;
+    std::vector<std::uint8_t> pixels;
+    ui::MultiplyUiTexture(source, tint, pixels);
+    ID2D1Bitmap* bitmap = nullptr;
+    const auto props = D2D1::BitmapProperties(D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
+    if (FAILED(dc->CreateBitmap(D2D1::SizeU(source.width, source.height), pixels.data(), source.width * 4, props, &bitmap)))
+        return nullptr;
+    return bitmap;
+}
+
 // [GameCSS] knowledgepanel2.css:163,188、templatecommon.css:587-589：按遮罩 alpha、不透明度、multiply 底色与边缘渐隐合成预乘材质位图。
 // [GameCSS] knowledgepanel2.css:163,188, templatecommon.css:587-589: compose a premultiplied material bitmap from mask alpha, opacity, a multiply tint and edge fades.
 ID2D1Bitmap* OverlayAssets::CreateMaskedMaterial(ID2D1RenderTarget* dc, const SpriteInfo& source, bool tile,
@@ -638,6 +670,10 @@ void OverlayAssets::ReleaseResources() {
     SafeRelease(&m_knowledgeDecoLineHorizontal);
     SafeRelease(&m_knowledgeDecoLineVertical);
     SafeRelease(&m_knowledgeDecoLineVerticalShort);
+    SafeRelease(&m_radialCursorLine);
+    SafeRelease(&m_radialCursorPoint);
+    SafeRelease(&m_radialCursorTip);
+    SafeRelease(&m_radialCursorArrow);
     // 先释放图集位图
     // Release the atlas bitmaps first
     for (ID2D1Bitmap*& bmp : m_atlases) {
@@ -945,6 +981,25 @@ void OverlayAssets::DrawSpriteTinted(ID2D1RenderTarget* dc, SpriteId id, const D
     dc->SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
     dc->FillOpacityMask(m_atlases[idx], tint, D2D1_OPACITY_MASK_CONTENT_GRAPHICS, &dest, &info.rect);
     dc->SetAntialiasMode(prev);
+}
+
+// [GameCSS] itemquickslotview2.css:474 .radial-cursor-line background-repeat repeat-x、background-size 270px 9px：
+// 按 naturalWidth 换算源裁切宽度，只画平铺贴图的首段，保持 2x 纹理的等比细线。
+// [GameCSS] itemquickslotview2.css:474 .radial-cursor-line repeats along x at 270px x 9px:
+// convert naturalWidth to a source crop width and draw only the head of the tile, keeping the 2x texture's aspect.
+void OverlayAssets::DrawBitmapHead(ID2D1RenderTarget* dc, ID2D1Bitmap* bitmap, const D2D1_RECT_F& dest,
+                                   float naturalWidth, float opacity) {
+    if (!dc || !bitmap) return;
+    const auto size = bitmap->GetPixelSize();
+    if (!size.width || !size.height) return;
+    const float destWidth = dest.right - dest.left;
+    if (destWidth <= 0.0f) return;
+    D2D1_RECT_F src{0.0f, 0.0f, static_cast<float>(size.width), static_cast<float>(size.height)};
+    if (naturalWidth > 0.0f) {
+        const float scale = static_cast<float>(size.width) / naturalWidth;
+        src.right = std::min(static_cast<float>(size.width), std::max(1.0f, destWidth * scale));
+    }
+    dc->DrawBitmap(bitmap, dest, opacity, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, &src);
 }
 
 // 绘制 5px 高的进度条：边框、噪点底、填充条与游标，严格对齐 gauge.css
