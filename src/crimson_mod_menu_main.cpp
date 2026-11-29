@@ -697,7 +697,7 @@ int SelfGetTabContent(const char* tab_key, const char* lang_code, CrimsonModTabC
         static thread_local CrimsonModSettingItem s_persist_items[2];
         static thread_local CrimsonModSettingItem s_test_items[3];
         static thread_local CrimsonModSettingItem s_toast_items[1];
-        static thread_local CrimsonModSection s_sections[5];
+        static thread_local CrimsonModSection s_sections[6];
 
         const auto& langs = cmm::I18nManager::GetSupportedLanguages();
         // 下拉框第 0 项为“自动”：优先跟随游戏语言，无法读取时使用系统语言
@@ -836,8 +836,11 @@ int SelfGetTabContent(const char* tab_key, const char* lang_code, CrimsonModTabC
             PickByLang(lang_code, kSelfForceKeyboardDesc, std::size(kSelfForceKeyboardDesc), kSelfForceKeyboardDesc[0].text));
         s_test_items[2].current_value = crimson::Value(cfg.force_virtual_keyboard);
 
-        // 组装 General 页的四个区块：本地化 / 快捷键 / 持久化 / 测试与辅助
-        // Assemble the General-page sections: localization / hotkeys / persistence / testing & accessibility
+        // 组装 General 页的六个区块：本地化 & 快捷键 & 轮盘 & 持久化 & 测试与辅助 & 通知
+        // Assemble the General-page sections: localization & hotkeys & radial & persistence & testing & toasts
+        // 每个区块使用独立下标，新增区块前先扩大数组并同步 section_count，避免互相覆盖导致开关消失
+        // Give every section its own index, and grow the array together with section_count before adding one,
+        // so sections cannot overwrite each other and hide their toggles
         s_sections[0] = {
             "sec_self_localization",
             PickByLang(lang_code, kSelfSecLocalization, std::size(kSelfSecLocalization), "Language & Localization"),
@@ -875,9 +878,9 @@ int SelfGetTabContent(const char* tab_key, const char* lang_code, CrimsonModTabC
             PickByLang(lang_code,kSelfToastsTitle,std::size(kSelfToastsTitle),kSelfToastsTitle[0].text),true,
             PickByLang(lang_code,kSelfToastsDesc,std::size(kSelfToastsDesc),kSelfToastsDesc[0].text));
         s_toast_items[0].current_value=crimson::Value(cfg.toasts_enabled);
-        s_sections[4]={"sec_self_toasts",PickByLang(lang_code,kSelfSecToasts,std::size(kSelfSecToasts),kSelfSecToasts[0].text),s_toast_items,1};
+        s_sections[5]={"sec_self_toasts",PickByLang(lang_code,kSelfSecToasts,std::size(kSelfSecToasts),kSelfSecToasts[0].text),s_toast_items,1};
         out_content->sections = s_sections;
-        out_content->section_count = 5;
+        out_content->section_count = 6;
         return 1;
     }
 
