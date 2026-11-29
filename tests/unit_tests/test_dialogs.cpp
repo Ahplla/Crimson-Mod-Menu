@@ -27,6 +27,33 @@ struct DialogExitTestAccess {
 };
 }
 
+namespace {
+// 审计插图解码：把 WIC 可解码的插图（PNG、DDS 等）读成 RGBA8 字节。
+// Audit illustration decode: read any WIC decodable illustration (PNG, DDS and so on) into RGBA8 bytes.
+bool LoadAuditImage(IWICImagingFactory* wic, const std::filesystem::path& path,
+    std::vector<std::uint8_t>* pixels, std::uint32_t* width, std::uint32_t* height) {
+    if (!wic || !pixels || !width || !height) return false;
+    Microsoft::WRL::ComPtr<IWICBitmapDecoder> decoder;
+    if (FAILED(wic->CreateDecoderFromFilename(path.c_str(), nullptr, GENERIC_READ,
+            WICDecodeMetadataCacheOnLoad, &decoder))) return false;
+    Microsoft::WRL::ComPtr<IWICBitmapFrameDecode> frame;
+    if (FAILED(decoder->GetFrame(0, &frame))) return false;
+    Microsoft::WRL::ComPtr<IWICFormatConverter> converter;
+    if (FAILED(wic->CreateFormatConverter(&converter))) return false;
+    if (FAILED(converter->Initialize(frame.Get(), GUID_WICPixelFormat32bppRGBA,
+            WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeCustom))) return false;
+    UINT w = 0, h = 0;
+    if (FAILED(converter->GetSize(&w, &h)) || w == 0 || h == 0) return false;
+    const UINT stride = w * 4u;
+    pixels->assign(static_cast<std::size_t>(stride) * h, 0u);
+    if (FAILED(converter->CopyPixels(nullptr, stride, static_cast<UINT>(pixels->size()), pixels->data())))
+        return false;
+    *width = w;
+    *height = h;
+    return true;
+}
+}
+
 int TestModDialogs() {
     using namespace cmm;
     using Microsoft::WRL::ComPtr;
@@ -286,12 +313,43 @@ int TestModDialogs() {
             DIALOG_CHECK(registry.CompleteDialog(textHandle, CRIMSON_DIALOG_NO));
             ui::DialogExitTestAccess::Finish(controller);
             DIALOG_CHECK(render());
-            // 审计模式两次弹窗都由程序关闭，结果在准备阶段分发两次。
-            // The audit path closes both popups programmatically, so two results dispatch during the prepare step.
+            // 真实插图审计帧：CMM_KNOWLEDGE_AUDIT_IMAGE 指向游戏原生知识插图时再出一帧，用真实画面核对观感。
+            // Real illustration audit frame: emit one more frame when CMM_KNOWLEDGE_AUDIT_IMAGE names a native knowledge illustration, so the look is judged on real artwork.
+            std::size_t auditResults = 2;
+            std::vector<std::uint8_t> artworkPixels;
+            std::uint32_t artworkWidth = 0, artworkHeight = 0;
+            const char* artworkPath = std::getenv("CMM_KNOWLEDGE_AUDIT_IMAGE");
+            if (artworkPath && LoadAuditImage(wic.Get(), std::filesystem::path(artworkPath),
+                    &artworkPixels, &artworkWidth, &artworkHeight) &&
+                artworkWidth <= CRIMSON_KNOWLEDGE_IMAGE_MAX_EDGE &&
+                artworkHeight <= CRIMSON_KNOWLEDGE_IMAGE_MAX_EDGE) {
+                CrimsonKnowledgePopupImage artwork{};
+                artwork.struct_size = sizeof(artwork);
+                artwork.width = artworkWidth;
+                artwork.height = artworkHeight;
+                artwork.stride_bytes = artworkWidth * 4u;
+                artwork.pixels_rgba8 = artworkPixels.data();
+                artwork.byte_count = artworkPixels.size();
+                auto artworkPopup = popup;
+                artworkPopup.image = &artwork;
+                const auto artworkHandle = mod.ShowKnowledgePopup(artworkPopup);
+                DIALOG_CHECK(artworkHandle);
+                // 先渲染一帧让弹窗模型接收新请求，再推进入场动画，避免导出透明帧。
+                // Render one frame so the dialog model accepts the new request, then finish the entrance animation so no transparent frame is exported.
+                DIALOG_CHECK(render());
+                ui::DialogExitTestAccess::Entered(controller);
+                DIALOG_CHECK(render());
+                savePng(L"knowledge-popup-image-native.png");
+                DIALOG_CHECK(registry.CompleteDialog(artworkHandle, CRIMSON_DIALOG_NO));
+                ui::DialogExitTestAccess::Finish(controller);
+                DIALOG_CHECK(render());
+                ++auditResults;
+            }
+            // 审计模式每个弹窗都由程序关闭，结果在准备阶段全部按关闭动作分发。
+            // The audit path closes every popup programmatically, so the prepare step dispatches all results as dismissals.
             overlay.PrepareDialogs();
-            DIALOG_CHECK(knowledgeResults.values.size() == 2);
-            DIALOG_CHECK(knowledgeResults.values[0] == CRIMSON_DIALOG_NO &&
-                knowledgeResults.values[1] == CRIMSON_DIALOG_NO);
+            DIALOG_CHECK(knowledgeResults.values.size() == auditResults);
+            for (const auto value : knowledgeResults.values) DIALOG_CHECK(value == CRIMSON_DIALOG_NO);
         } else {
             // 用户关闭路径：Esc 只有关闭动作，结果报告 CRIMSON_DIALOG_NO。
             // User dismissal: Esc only dismisses and reports CRIMSON_DIALOG_NO.
