@@ -110,7 +110,11 @@ public:
     ID2D1Bitmap* RadialCursorPoint() const { return m_radialCursorPoint; }
     ID2D1Bitmap* RadialCursorTip() const { return m_radialCursorTip; }
     ID2D1Bitmap* RadialCursorArrow() const { return m_radialCursorArrow; }
-    enum class NativeGlow { Keyguide, TabHover, TabFocus, TabLight, TabLine, TabHoverLine, TabFocusLine, ModalBackground, ModalLine, ModalDotsTop, ModalDotsBottom, RowBase, RowDiagonal, RowFocus, ToastShort0, ToastShort1, ToastPanel, EventGradation, EventTextLine, EventLine1, EventLine2, EventLine3, EventLine4, EventLine5 };
+    enum class NativeGlow { Keyguide, TabHover, TabFocus, TabLight, TabLine, TabHoverLine, TabFocusLine, ModalBackground, ModalLine, ModalDotsTop, ModalDotsBottom,
+        // [GameCSS] itemquickslotview2.css:59 轮盘中心线：250x1 噪点线、mask-gradient-width 100px（与弹窗装饰线的 200px 不同）。
+        // [GameCSS] itemquickslotview2.css:59 wheel center rule: a 250x1 noise line with mask-gradient-width 100px (unlike the modal rule's 200px).
+        ItemTooltipLine,
+        RowBase, RowDiagonal, RowFocus, ToastShort0, ToastShort1, ToastPanel, EventGradation, EventTextLine, EventLine1, EventLine2, EventLine3, EventLine4, EventLine5 };
     // [GameCSS] keyguide.css:319、tabbar.css:68,77,80：复用原始纹理合成和缓存，保留 RGB、mask 与 multiply。
     // [GameCSS] keyguide.css:319, tabbar.css:68,77,80: share original texture composition and caching, preserving RGB, masks and multiply.
     std::uint64_t NativeSurfaceBuildCount() const { return m_nativeSurfaceBuilds; }

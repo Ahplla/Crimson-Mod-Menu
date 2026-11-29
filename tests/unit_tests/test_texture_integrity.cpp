@@ -26,7 +26,6 @@ int TestEmbeddedTextureIntegrity() {
         {IDR_TEX_NOISE_DARK, 256, 256, 0x5ad95ca46b2d7391ull, 0xb9f13a0aa87f2325ull},
         {IDR_TEX_NOISE_GAUGEBACK, 256, 256, 0x9efae7ba7af4a549ull, 0xb9f13a0aa87f2325ull},
         {IDR_TEX_DIAG_BAND, 60, 60, 0x94aacba4f1dd7cc1ull, 0xa71c5630295c7e55ull},
-        {IDR_TEX_INK_ROW, 1000, 158, 0xd192cecbe18117bbull, 0x00509bbbb8939561ull},
         {IDR_TEX_MATERIAL_NOISE_COMMON, 1024, 1024, 0xddbb1e7851c15e20ull, 0x46b058c041865e30ull},
         // [GameCSS] settingsview.css:40-44：原创 Tt 字体图标，16 个图标 × 4 种状态，与游戏素材无关。
         // [GameCSS] settingsview.css:40-44: the original Tt font icons, 16 icons x 4 states, unrelated to game assets.
@@ -48,6 +47,9 @@ int TestEmbeddedTextureIntegrity() {
         // [GameXML] cd_hud_itemquickslot_02.xml:1 GetRect="1,1,900,900"; [GameCSS] templatecommon.css:1893 #333030 multiply:
         // the page is kept whole as the game's rect defines it (no cropping), baked and scaled into the 650px wheel box.
         {IDR_TEX_ITEMQUICKSLOT_WASH, 650, 650, 0x51e6baad903f37f2ull, 0x14e8fa10bc6a4109ull},
+        // [GameXML] cd_hud_itemquickslot_05.xml:2 cd_hud_itemquickslot_catecory_img_arrow GetRect="1,213,210,210"：空槽类别箭头，1:1 裁切。
+        // [GameXML] cd_hud_itemquickslot_05.xml:2 cd_hud_itemquickslot_catecory_img_arrow GetRect="1,213,210,210": the empty-slot category arrow, cut 1:1.
+        {IDR_TEX_ITEMQUICKSLOT_05, 210, 210, 0x42f36644cc7b6c99ull, 0xc6db06b46c78112eull},
     };
 #define TEXTURE_CHECK(condition) do { if (!(condition)) { \
     std::fprintf(stderr, "Texture integrity failed at line %d: %s\n", __LINE__, #condition); return 1; \

@@ -3,6 +3,7 @@
 #include "cmm_radial_menu.h"
 #include "cmm_ui_controller.h"
 #include "cmm_ui_widgets.h"
+#include "cmm_ui_native_opacity.h"
 #include "../cmm_font_loader.h"
 #include "../cmm_overlay.h"
 #include "../cmm_overlay_assets.h"
@@ -743,6 +744,16 @@ void RadialMenu::Render(ID2D1RenderTarget* dc, const UiTheme& theme, IDWriteFact
         if (hovered && focusAlpha > 0.0f) assets.DrawSprite(dc, SpriteId::Quickslot_SegmentFocus, focus, focusAlpha);
     }
     dc->SetTransform(wheel);
+    // [GameCSS] itemquickslotview2.css:112 .quickslot-item-image-changeablereserveslot：空槽在格心画 105x105 类别箭头、opacity 0.3；
+    // 该元素位于只做居中的 wrap（:166,355 无 rotate-z），所以箭头在游戏里始终正立，不随格位旋转。
+    // [GameCSS] itemquickslotview2.css:112 .quickslot-item-image-changeablereserveslot: empty slots draw the 105x105 category arrow at the slot centre with opacity 0.3;
+    // the element sits in a centring-only wrap (:166,355, no rotate-z), so in game the arrow always stays upright and never follows the slot rotation.
+    for (std::size_t i = count; i < kRingSlots; ++i) {
+        const auto arrowCenter = Polar(kSlotRadius, step * static_cast<float>(i));
+        assets.DrawSprite(dc, SpriteId::ItemQuickslot_CategoryArrow,
+            D2D1::RectF(arrowCenter.x - 52.5f, arrowCenter.y - 52.5f,
+                       arrowCenter.x + 52.5f, arrowCenter.y + 52.5f), 0.3f);
+    }
     for (std::size_t i = 0; i < count; ++i) {
         const bool hovered = static_cast<int>(i) == m_hovered;
         const float mid = step * static_cast<float>(i);
@@ -840,10 +851,12 @@ void RadialMenu::Render(ID2D1RenderTarget* dc, const UiTheme& theme, IDWriteFact
         theme.DrawTextShadowed(dc, Utf8ToWide(title), m_fmtCenterTitle.Get(),
             D2D1::RectF(-textW * 0.5f, -52.0f, textW * 0.5f, body.empty() ? 30.0f : 8.0f), theme.White());
     if (!body.empty()) {
-        // [GameCSS] itemquickslotview2.css:59 #QuickItemTooltipCenterLine 250x1、mask-gradient-width 100px、上下 margin 各 7px；cdcommon.css:46 装饰线 #f6f0f0 24%。
-        // [GameCSS] itemquickslotview2.css:59 #QuickItemTooltipCenterLine is 250x1 with mask-gradient-width 100px and 7px margins; cdcommon.css:46 deco line #f6f0f0 at 24%.
-        theme.DrawHorizontalFadeLine(dc, -textW * 0.5f, 9.0f, textW, 1.0f,
-            D2D1::ColorF(246.0f / 255.0f, 240.0f / 255.0f, 240.0f / 255.0f, 0.24f));
+        // [GameCSS] itemquickslotview2.css:59 #QuickItemTooltipCenterLine 250x1、mask-gradient-width 100px、上下 margin 各 7px；
+        // [GameCSS] cdcommon.css:46 .common-decoline-noise 以 noise_02_alpha 按 128px 平铺、#f6f0f0 正片叠底、opacity 0.05。
+        // [GameCSS] itemquickslotview2.css:59 #QuickItemTooltipCenterLine is 250x1 with mask-gradient-width 100px and 7px margins;
+        // [GameCSS] cdcommon.css:46 .common-decoline-noise tiles noise_02_alpha at 128px over #f6f0f0 with opacity 0.05.
+        assets.DrawNativeGlow(dc, OverlayAssets::NativeGlow::ItemTooltipLine,
+            D2D1::RectF(-textW * 0.5f, 9.0f, textW * 0.5f, 10.0f), shader::NativeTextureOpacity(0.05f));
         theme.DrawTextShadowed(dc, Utf8ToWide(body), m_fmtCenterBody.Get(),
             D2D1::RectF(-textW * 0.5f, 12.0f, textW * 0.5f, 58.0f), theme.White());
     }
