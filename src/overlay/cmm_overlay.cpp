@@ -3,6 +3,8 @@
 #include "cmm_overlay_input.h"
 #include "cmm_overlay_renderer.h"
 #include "hook/cmm_dxgi_present_hook.h"
+#include "hook/cmm_function_hooks.h"
+#include <MinHook.h>
 #include "../bridge/cmm_i18n.h"
 #include "../core/cmm_log.h"
 #include "audio/cmm_ui_audio.h"
@@ -15,8 +17,8 @@ namespace cmm {
 // 返回全局单例
 // Return the global singleton
 Overlay& Overlay::Instance() {
-    static Overlay s_instance;
-    return s_instance;
+    static auto* s_instance = new Overlay;
+    return *s_instance;
 }
 
 bool Overlay::BlocksModHotkeys() const {
@@ -102,13 +104,17 @@ void Overlay::WorkerLoop() {
     }
 
     for (;;) {
-        HANDLE waitHandles[2] = { m_stopEvent, dirWatch };
-        const DWORD handleCount = (dirWatch != INVALID_HANDLE_VALUE) ? 2u : 1u;
-        const DWORD waitRes = WaitForMultipleObjects(handleCount, waitHandles, FALSE, 200);
+        HANDLE waitHandles[3] = {m_stopEvent};
+        DWORD handleCount = 1;
+        const DWORD directoryIndex = dirWatch != INVALID_HANDLE_VALUE ? handleCount++ : MAXDWORD;
+        if (directoryIndex != MAXDWORD) waitHandles[directoryIndex] = dirWatch;
+        const HANDLE moduleEvent = hook::DxgiPresentHookEngine::Instance().ModuleNotificationEvent();
+        if (moduleEvent) waitHandles[handleCount++] = moduleEvent;
+        const DWORD waitRes = WaitForMultipleObjects(handleCount, waitHandles, FALSE, moduleEvent ? INFINITE : 200);
         if (waitRes == WAIT_OBJECT_0) {
             break;
         }
-        if (dirWatch != INVALID_HANDLE_VALUE && waitRes == WAIT_OBJECT_0 + 1) {
+        if (dirWatch != INVALID_HANDLE_VALUE && waitRes == WAIT_OBJECT_0 + directoryIndex) {
             // 收到系统文件变更通知：重新解析 user_engine_option_save.xml 并重新武装监听句柄
             // OS file-change notification received: re-parse user_engine_option_save.xml and re-arm the watch handle
             if (I18nManager::Instance().RefreshDetectedGameLanguage()) {
@@ -137,11 +143,15 @@ void Overlay::WorkerLoop() {
 bool Overlay::Start(HMODULE selfModule) {
     m_selfModule = selfModule;
     m_stopping.store(false, std::memory_order_release);
+    m_stopSafe.store(false, std::memory_order_release);
+    OverlayInput::Instance().SetShuttingDown(false);
     audio::Initialize(selfModule);
+    FontLoader::Instance().Initialize(selfModule);
 
     // 每帧准备回调：附加输入、消费待处理动作，返回 true 表示本帧需要绘制菜单
     // Per-frame prepare callback: attaches input, consumes pending actions, returns true when the menu should be drawn this frame
     auto prepareCb = [this](HWND gameHwnd) -> bool {
+        if (m_stopping.load(std::memory_order_acquire)) return false;
         if (gameHwnd && IsWindow(gameHwnd)) {
             m_gameWindow.store(gameHwnd, std::memory_order_release);
             OverlayInput::Instance().AttachToWindow(gameHwnd);
@@ -164,13 +174,14 @@ bool Overlay::Start(HMODULE selfModule) {
         }
         // 只要菜单打开、正在播放关闭淡出动画，或有已启用的游戏叠加层，就需要进入渲染管线
         // Enter the render pipeline whenever the menu is open, fading out, or any game overlay layer is enabled
-        return IsOpen() || IsClosing() || ModRegistry::Instance().HasEnabledOverlayLayers() || ModRegistry::Instance().HasDialogWork() || OverlayRenderer::Instance().Controller().HasDialogVisual();
+        return IsOpen() || IsClosing() || ModRegistry::Instance().HasToastWork() || ModRegistry::Instance().HasEnabledOverlayLayers() || ModRegistry::Instance().HasDialogWork() || OverlayRenderer::Instance().Controller().HasDialogVisual();
     };
 
     // 渲染回调：每帧先清屏为全透明（避免关闭菜单后叠加层仍激活时残留菜单旧帧），再绘制游戏叠加层与菜单 UI
     // Render callback: clear to transparent every frame first (prevents frozen menu frame when overlay layers remain active after closing), then render overlays and menu UI
     auto renderCb = [this](ID2D1RenderTarget* dc, float width, float height) -> bool {
         if (!dc) return true;
+        if (!FontLoader::Instance().IsReady()) return true;
         dc->SetTransform(D2D1::Matrix3x2F::Identity());
         dc->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
 
@@ -185,12 +196,15 @@ bool Overlay::Start(HMODULE selfModule) {
         oCtx.hdr_mode = hook::DxgiPresentHookEngine::Instance().GetColorMode();
         oCtx.paper_white_nits = hook::DxgiPresentHookEngine::Instance().GetPaperWhiteNits();
         const std::string lang = I18nManager::Instance().GetActiveLanguage();
-        oCtx.font_collection = FontLoader::Instance().GetFontCollection();
         // 使用 thread_local 缓存避免跨渲染线程竞争
         // Use thread_local cache to avoid races across render threads
         static thread_local std::wstring s_cachedFontFamily;
         s_cachedFontFamily = FontLoader::Instance().ResolveFontFamilyForLanguage(lang);
         oCtx.font_family_name = s_cachedFontFamily.c_str();
+        // 先解析字体（语言切换会重建字体集），再取集合并在叠加层回调期间持有引用
+        // Resolve first (a language switch rebuilds the collection), then fetch it and hold a reference for the layer callbacks
+        const auto fontCollection = FontLoader::Instance().GetFontCollection();
+        oCtx.font_collection = fontCollection.Get();
         ModRegistry::Instance().RenderOverlayLayers(oCtx);
 
         // 若菜单处于打开或关闭淡出状态，在最上层绘制模组菜单 UI
@@ -200,6 +214,9 @@ bool Overlay::Start(HMODULE selfModule) {
             if (IsOpen() && (!keep || OverlayRenderer::Instance().IsClosing())) Close();
             else if (!keep && IsClosing()) FinishClose();
         }
+        // [GameHTML] alertsystemoverview.html:39 ToastMessage：不捕获输入，菜单关闭时也绘制。
+        // [GameHTML] alertsystemoverview.html:39 ToastMessage: no input capture, also drawn with the menu closed.
+        OverlayRenderer::Instance().Controller().RenderToasts(dc,width,height,lang,GetTickCount64());
         // [GameHTML] modalmessage.thtml:12 fit-all：独立弹窗在菜单、自绘页面和游戏叠加层之上绘制。
         // [GameHTML] modalmessage.thtml:12 fit-all: standalone dialogs render above menus, custom pages and game overlays.
         if (ModRegistry::Instance().GetActiveDialog() || OverlayRenderer::Instance().Controller().HasDialogVisual()) {
@@ -224,34 +241,40 @@ bool Overlay::Start(HMODULE selfModule) {
     // 创建停止事件与后台维护线程
     // Create the stop event and the background maintenance thread
     m_stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    if (!m_stopEvent) return false;
+    if (!m_stopEvent) { Stop(); return false; }
     m_workerThread = CreateThread(nullptr, 0, WorkerThreadEntry, this, 0, nullptr);
-    return m_workerThread != nullptr;
+    if (!m_workerThread) { Stop(); return false; }
+    return true;
 }
 
 // 停止叠加层：只执行一次，依次停止线程、输入子系统、Present 钩子与字体加载器
 // Stop the overlay: runs only once, then stops the thread, input subsystem, Present hook, and font loader in order
-void Overlay::Stop() {
-    if (m_stopping.exchange(true, std::memory_order_acq_rel)) return;
-    ModRegistry::Instance().ClearDialogs();
-    OverlayRenderer::Instance().Controller().SetDialogBlocking(false);
-    Close();
-
+bool Overlay::Stop() {
+    if (m_stopping.exchange(true, std::memory_order_acq_rel)) return m_stopSafe.load(std::memory_order_acquire);
+    OverlayInput::Instance().SetShuttingDown(true);
     if (m_stopEvent) SetEvent(m_stopEvent);
     if (m_workerThread) {
-        WaitForSingleObject(m_workerThread, 3000);
+        if (WaitForSingleObject(m_workerThread, 5000) != WAIT_OBJECT_0) return false;
         CloseHandle(m_workerThread);
         m_workerThread = nullptr;
     }
-    if (m_stopEvent) {
-        CloseHandle(m_stopEvent);
-        m_stopEvent = nullptr;
-    }
-
+    if (m_stopEvent) { CloseHandle(m_stopEvent); m_stopEvent = nullptr; }
+    // 先停止渲染和附加回调，再恢复窗口线程输入；失败时保留全部仍被引用的状态。
+    // Stop rendering and attach callbacks before restoring window input; retain all referenced state on failure.
+    if (!hook::DxgiPresentHookEngine::Instance().Stop()) return false;
+    m_isOpen.store(false);
+    m_isClosing.store(false);
+    m_openRequested.store(false);
     OverlayInput::Instance().DetachFromWindow();
-    hook::DxgiPresentHookEngine::Instance().Stop();
+    if (!OverlayInput::Instance().IsSafeToUnload() || !hook::WaitForRuntimeHookCallsToDrain(5000)) return false;
+    MH_Uninitialize();
+    ModRegistry::Instance().ClearDialogs();
+    OverlayRenderer::Instance().Controller().SetDialogBlocking(false);
+    OverlayRenderer::Instance().Release();
     FontLoader::Instance().Shutdown();
     audio::Shutdown();
+    m_stopSafe.store(true, std::memory_order_release);
+    return true;
 }
 
 } // namespace cmm

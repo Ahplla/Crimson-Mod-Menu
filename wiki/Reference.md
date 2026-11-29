@@ -1,6 +1,6 @@
 # API Index
 
-The v1 table contains api_version, struct_size, and the following 24 operations. Return values of int generally use 1 for success and 0 for an unsuccessful request. State queries, text sizes, handles, and bitmasks have the specific meanings listed here.
+The v1 table contains api_version, struct_size, and the following 47 operations. Return values of int generally use 1 for success and 0 for an unsuccessful request. State queries, text sizes, handles, and bitmasks have the specific meanings listed here.
 
 ## Function table
 
@@ -30,21 +30,43 @@ The v1 table contains api_version, struct_size, and the following 24 operations.
 | set_overlay_layer | int | const char* mod_id, const char* layer_id, const CrimsonOverlayLayer* layer | [Overlays](Overlays.md) |
 | show_dialog | CrimsonDialogHandle | const char* mod_id, const CrimsonDialogOptions* options | [Dialogs](Dialogs.md) |
 | close_dialog | int | const char* mod_id, CrimsonDialogHandle dialog | [Dialogs](Dialogs.md) |
+| set_tab_actions | int | const char* mod_id, const char* tab_key, const CrimsonTabAction* actions, uint32_t count | [Actions and layout](Actions-and-Layout.md) |
+| set_tab_managed | int | const char* mod_id, const char* tab_key, int managed | [Actions and layout](Actions-and-Layout.md) |
+| set_item_presentation | int | const char* mod_id, const char* tab_key, const char* item_key, uint32_t presentation | [Actions and layout](Actions-and-Layout.md) |
+| set_item_icon | int | const char* mod_id, const char* tab_key, const char* item_key, const CrimsonItemIcon* icon | [Actions and layout](Actions-and-Layout.md) |
+| set_table_cell_styles | int | const char* mod_id, const char* tab_key, const char* item_key, const CrimsonTableCellStyle* styles, uint32_t count | [Controls](Controls.md#table-cell-text-colors) |
+| copy_active_language | int | char* code, uint32_t capacity | [Localization](Localization.md) |
+| overlay_state | int state | const char* mod_id, const char* layer_id | [Overlays](Overlays.md) |
+| copy_game_font | int | wchar_t* family, uint32_t family_capacity, void** collection | [Fonts](Fonts.md) |
+| game_font_revision | uint64_t | None | [Fonts](Fonts.md) |
+| enable_host_persistence | int | const char* mod_id, uint32_t flags | [Host persistence](Host-Persistence.md) |
+| get_stored_value | int result | const char* mod_id, const char* tab_key, const char* item_key, CrimsonSettingValue* out_value, char* text_buffer, uint32_t text_capacity, uint32_t* out_text_bytes | [Host persistence](Host-Persistence.md) |
+| set_item_chart | int | const char* mod_id, const char* tab_key, const char* item_key, const CrimsonChart* chart | [Charts](Charts.md) |
+| push_chart_sample | int | const char* mod_id, const char* tab_key, const char* item_key, uint32_t series_index, float value | [Charts](Charts.md) |
+| show_toast | CrimsonToastHandle | const char* mod_id, const CrimsonToast* toast | [Toasts](Toasts.md) |
+| cancel_toast | int | const char* mod_id, CrimsonToastHandle handle | [Toasts](Toasts.md) |
+| set_hotkey_listener | int | const char* mod_id, const char* listener_id, const CrimsonHotkeyListener* listener | [Hotkey listeners](Hotkeys.md) |
+| set_hotkey_enabled | int | const char* mod_id, const char* listener_id, int enabled | [Hotkey listeners](Hotkeys.md) |
+| audio_is_available | int state | None | [Audio](Audio.md) |
+| play_ui_sound | int | uint32_t sound, float volume | [Audio](Audio.md) |
+| play_ui_event | int | const char* event_name, float volume | [Audio](Audio.md) |
+| ui_sound_event_name | const char* | uint32_t sound | [Audio](Audio.md) |
+| update_toast | int | const char* mod_id, CrimsonToastHandle handle, const CrimsonToast* toast | [Toasts](Toasts.md) |
+| dismiss_toast | int | const char* mod_id, CrimsonToastHandle handle | [Toasts](Toasts.md) |
 
-## Exported entry points
+Use CRIMSON_API_HAS to check an operation against the returned table size before calling it. [Versions](Versions.md) explains shorter version 1 tables and ownership.
 
-| Export | Return | Parameters | Purpose |
+The Toast operations accept CrimsonToastStyle values CRIMSON_TOAST_SHORT (0), CRIMSON_TOAST_PANEL (1) and CRIMSON_TOAST_EVENT (2). EVENT follows the game's live event notification, with a left icon, optional gold title and white body. All three styles share CrimsonToast, configurable display timing and the same function table. See [Toasts](Toasts.md) for placement, limits and lifecycle rules.
+
+## Entry points
+
+| Entry point | Return | Parameters | Purpose |
 | --- | --- | --- | --- |
-| CrimsonModMenu_GetApi | int | uint32_t api_version, void* out_api, uint32_t out_size | Negotiate an exact API table |
-| CrimsonModMenu_GetHotkeyApi | int | uint32_t api_version, void* out_api, uint32_t out_size | Negotiate the optional [hotkey listener](Hotkeys.md) table |
-| CrimsonModMenu_GetAudioApi | int | uint32_t api_version, void* out_api, uint32_t out_size | Negotiate the optional [audio](Audio.md) table |
+| CrimsonModMenu_GetApi | int | uint32_t api_version, void* out_api, uint32_t out_size | Acquire the single API table |
 | CrimsonModMenu_Shutdown | void | None | Stop the host through its lifecycle entry point |
-| CrimsonModMenu_CopyGameFont | int | wchar_t* family, uint32_t family_capacity, void** collection | Acquire the current game font with an owned collection reference |
-| CrimsonModMenu_GameFontRevision | uint64_t | None | Observe game font state changes |
-| CrimsonModMenu_OverlayState | int state | const char* mod_id, const char* layer_id | Query an absent, disabled, or enabled layer |
 
-Use the negotiated table for normal mod operations. Use unregister_mod for a single mod's cleanup. Check the font exports separately when using the optional font extension.
+Normal mod operations use the table. A mod ends its own integration with unregister_mod.
 
 ## Author implementation guide
 
-[Examples](Examples.md) provides working API usage patterns. [Safety](Safety.md) describes concrete lifetime, thread, ABI, and persistence hazards. [Quickstart](Quickstart.md) gives the shortest integration sequence.
+[Examples](Examples.md) provides API usage patterns. [Safety](Safety.md) describes lifetime, thread, ABI and persistence hazards. [Quickstart](Quickstart.md) gives the shortest integration sequence.

@@ -21,7 +21,7 @@ public:
     bool Start(HMODULE selfModule);
     // 停止钩子与后台线程并释放相关资源
     // Stop the hooks and the background thread and release related resources
-    void Stop();
+    bool Stop();
 
     // 菜单开启/关闭状态控制
     // Menu open/close state control
@@ -83,6 +83,7 @@ private:
     // 正在停止标志（保证 Stop 只执行一次）
     // Stopping flag (ensures Stop runs only once)
     std::atomic<bool>  m_stopping{false};
+    std::atomic<bool>  m_stopSafe{false};
     // 捕获到的游戏窗口
     // Captured game window
     std::atomic<HWND>  m_gameWindow{nullptr};

@@ -555,6 +555,22 @@ bool InstallFunctionHooks(const std::vector<FunctionHookRequest>& requests) {
     return true;
 }
 
+// 批量禁用函数 Hook 但保留 trampoline：之后不再有新调用进入，在途调用仍可安全返回原函数
+// Batch-disable function hooks but keep their trampolines: no new calls enter, in-flight calls can still return through the original
+bool DisableFunctionHooks(const std::vector<FunctionHook*>& hooks) {
+    std::lock_guard<std::mutex> lock(g_functionHooksMutex);
+    bool success = true;
+    for (FunctionHook* hook : hooks) {
+        if (!hook || !hook->installed || !hook->target) continue;
+        const auto result = MH_DisableHook(hook->target);
+        if (result != MH_OK && result != MH_ERROR_DISABLED) {
+            LogFunctionHookFailure("disable", -1, nullptr, result);
+            success = false;
+        }
+    }
+    return success;
+}
+
 // 批量卸载函数 Hook：先 QueueDisable + ApplyQueued 禁用，再逐个 RemoveHook 并清空描述
 // Batch-remove function hooks: QueueDisable + ApplyQueued first, then RemoveHook each and clear the descriptor
 bool RemoveFunctionHooks(const std::vector<FunctionHook*>& hooks) {
@@ -573,15 +589,12 @@ bool RemoveFunctionHooks(const std::vector<FunctionHook*>& hooks) {
 
     // 先禁用全部活动 Hook
     // Disable all active hooks first
-    MH_STATUS result = MH_OK;
     for (FunctionHook* hook : active) {
-        result = MH_QueueDisableHook(hook->target);
-        if (result != MH_OK) break;
-    }
-    if (result == MH_OK) result = MH_ApplyQueued();
-    if (result != MH_OK) {
-        LogFunctionHookFailure("disable", -1, nullptr, result);
-        return false;
+        const auto result = MH_DisableHook(hook->target);
+        if (result != MH_OK && result != MH_ERROR_DISABLED) {
+            LogFunctionHookFailure("disable", -1, nullptr, result);
+            return false;
+        }
     }
     for (FunctionHook* hook : active) {
         const MH_STATUS removeResult = MH_RemoveHook(hook->target);

@@ -1,7 +1,7 @@
 // 测试通过生产版本入口取得函数表，避免依赖未公开的内部符号。
 // Tests acquire tables through the production version entry rather than private implementation symbols.
 #pragma once
-#include "crimson_mod_menu_api_v1.h"
+#include "crimson_mod_menu_api.h"
 
 inline const CrimsonModMenuApiV1& TestApi() {
     static const auto api = [] {

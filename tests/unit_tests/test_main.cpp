@@ -32,6 +32,7 @@
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 // 断言宏：条件不成立时打印表达式与文件行号，并使当前测试函数返回 1（失败）
@@ -43,6 +44,20 @@
             return 1;                                                                         \
         }                                                                                     \
     } while (0)
+
+// 测试在模拟首帧前等待后台资源；生产帧路径只查询就绪状态。
+// Tests wait for background resources before simulating the first frame; production frames only check readiness.
+bool WaitForTestFonts() {
+    auto& fonts = cmm::FontLoader::Instance();
+    fonts.Initialize(nullptr);
+    const auto start = GetTickCount64();
+    while (!fonts.IsReady()) {
+        if (GetTickCount64() - start > 15000) return false;
+        Sleep(1);
+    }
+    return true;
+}
+
 
 namespace {
 
@@ -541,6 +556,7 @@ int TestHostConfigPersistence() {
     store.SetPath(ini_path.wstring());
     const auto defaults = store.Load();
     CMM_EXPECT(defaults.gamepad_icon_style == cmm::GamepadIconStyle::Xbox);
+    CMM_EXPECT(defaults.toasts_enabled && store.ToastsEnabled());
     CMM_EXPECT(defaults.toggle_key == "F5" && defaults.gamepad_toggle == "Back,LeftShoulder");
     store.ResetDefaults();
     store.UpdateLanguageOverride("jpn");
@@ -550,6 +566,7 @@ int TestHostConfigPersistence() {
     store.UpdateAutoSave(false);
     store.UpdateForceVirtualKeyboard(true);
     store.UpdateUiSoundVolume(37);
+    store.UpdateToastsEnabled(false);
     CMM_EXPECT(store.SaveNow());
 
     // 重新加载验证全部字段落盘生效
@@ -563,6 +580,7 @@ int TestHostConfigPersistence() {
     CMM_EXPECT(store.GetGamepadIconStyle() == cmm::GamepadIconStyle::PlayStation);
     CMM_EXPECT(reloaded.auto_save == false);
     CMM_EXPECT(reloaded.ui_sound_volume == 37);
+    CMM_EXPECT(!reloaded.toasts_enabled && !store.ToastsEnabled());
     CMM_EXPECT(reloaded.force_virtual_keyboard && !reloaded.force_gamepad_ui);
 
     // 验证写盘保留用户自定义注释与第三方节
@@ -632,6 +650,79 @@ int TestHostConfigPersistence() {
     std::filesystem::remove(ini_path, ec);
     store.UpdateForceVirtualKeyboard(false);
     std::printf("[PASS] TestHostConfigPersistence\n");
+    return 0;
+}
+
+// 测试读取失败不会覆盖用户 INI：被独占锁定或超大的文件保持原样，缺失的文件仍写入模板，行内注释不进入值且写回保留
+// Tests that read failures never overwrite the user's INI: a locked or oversized file stays untouched, a missing file still
+// gets the template, and inline comments stay out of the value but survive a save
+int TestHostConfigReadFailureKeepsFile() {
+    wchar_t exe_dir[MAX_PATH]{};
+    GetModuleFileNameW(nullptr, exe_dir, MAX_PATH);
+    const std::filesystem::path ini_path = std::filesystem::path(exe_dir).parent_path() / L"cmm_test_config_fail.ini";
+    std::error_code ec;
+    std::filesystem::remove(ini_path, ec);
+    auto readAll = [&]() {
+        std::ifstream file(ini_path, std::ios::binary);
+        return std::string((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+    };
+    auto writeAll = [&](const std::string& text) {
+        std::ofstream file(ini_path, std::ios::binary | std::ios::trunc);
+        file << text;
+        return file.good();
+    };
+
+    auto& store = cmm::HostConfigStore::Instance();
+    const std::wstring oldPath = store.GetPath();
+    store.SetPath(ini_path.wstring());
+
+    // 缺失文件：写入内置模板
+    // Missing file: the built-in template is written
+    store.Load();
+    const std::string created = readAll();
+    CMM_EXPECT(created.find("[Input]") != std::string::npos && created.find("ToggleKey=F5") != std::string::npos);
+
+    // 独占锁定（不共享读）：Load 用默认值，保存失败，文件内容不变
+    // Exclusively locked (no read sharing): Load uses defaults, saving fails, the file content is unchanged
+    const std::string user = "; my notes\r\n[Input]\r\nToggleKey=F7\r\n[OtherMod]\r\nKey=1\r\n";
+    CMM_EXPECT(writeAll(user));
+    {
+        const HANDLE lock = CreateFileW(ini_path.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        CMM_EXPECT(lock != INVALID_HANDLE_VALUE);
+        const auto loaded = store.Load();
+        const bool saved = store.SaveNow();
+        CloseHandle(lock);
+        CMM_EXPECT(loaded.toggle_key == "F5");
+        CMM_EXPECT(!saved);
+    }
+    CMM_EXPECT(readAll() == user);
+    // 解锁后可正常读取，用户内容仍在
+    // After unlocking it reads normally and the user's content is still there
+    CMM_EXPECT(store.Load().toggle_key == "F7");
+
+    // 超过 512KB：不读取也不覆盖
+    // Larger than 512 KB: neither read nor overwritten
+    std::string big = user;
+    big.append(600 * 1024, ';');
+    CMM_EXPECT(writeAll(big));
+    CMM_EXPECT(store.Load().toggle_key == "F5");
+    CMM_EXPECT(!store.SaveNow());
+    CMM_EXPECT(readAll() == big);
+
+    // 行内注释：值不含注释，写回时注释保留；无前导空白的 ; 仍属于值
+    // Inline comments: the value excludes the comment and a save keeps it; a ; without leading whitespace stays in the value
+    CMM_EXPECT(writeAll("[Input]\r\nToggleKey=F6 ; my key\r\n[OtherMod]\r\nPath=a;b\r\n"));
+    CMM_EXPECT(store.Load().toggle_key == "F6");
+    store.UpdateToggleKey("F8");
+    CMM_EXPECT(store.SaveNow());
+    const std::string commented = readAll();
+    CMM_EXPECT(commented.find("ToggleKey=F8 ; my key\r\n") != std::string::npos);
+    CMM_EXPECT(commented.find("Path=a;b\r\n") != std::string::npos);
+
+    std::filesystem::remove(ini_path, ec);
+    store.SetPath(oldPath);
+    store.ResetDefaults();
+    std::printf("[PASS] TestHostConfigReadFailureKeepsFile\n");
     return 0;
 }
 
@@ -707,6 +798,9 @@ int TestFontLoaderLanguageResolution() {
     CMM_EXPECT(SUCCEEDED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory), reinterpret_cast<IUnknown**>(&dwriteFactory))));
 
     auto& fontLoader = cmm::FontLoader::Instance();
+    // 字体集必须以持有引用的方式返回，语言切换重建时调用方的指针不会悬空
+    // The collection must be returned as an owning reference so a rebuild on a language switch cannot dangle the caller's pointer
+    static_assert(std::is_same_v<decltype(fontLoader.GetFontCollection()), Microsoft::WRL::ComPtr<IDWriteFontCollection>>);
     fontLoader.Shutdown();
     wchar_t familyBuffer[256]{};
     void* collection = nullptr;
@@ -717,11 +811,20 @@ int TestFontLoaderLanguageResolution() {
     std::error_code ec;
     if (std::filesystem::is_regular_file(gameRoot / L"0012\\0.pamt", ec)) {
         fontLoader.Initialize(nullptr, dwriteFactory, gameRoot);
+        CMM_EXPECT(WaitForTestFonts());
         const std::wstring zhoCnFont = fontLoader.ResolveFontFamilyForLanguage("zho-cn");
+        // 切换语言前取得的字体集在重建后仍由调用方持有且可用
+        // A collection fetched before a language switch stays held and usable after the rebuild
+        const auto zhoCnCollection = fontLoader.GetFontCollection();
+        CMM_EXPECT(zhoCnCollection != nullptr);
         const std::wstring engFont = fontLoader.ResolveFontFamilyForLanguage("eng");
         CMM_EXPECT(!zhoCnFont.empty());
         CMM_EXPECT(!engFont.empty());
         CMM_EXPECT(fontLoader.GetLoadedGameFontCount() >= 2u);
+        CMM_EXPECT(fontLoader.GetFontCollection() == zhoCnCollection);
+        UINT32 heldIndex = 0;
+        BOOL heldExists = FALSE;
+        CMM_EXPECT(SUCCEEDED(zhoCnCollection->FindFamilyName(zhoCnFont.c_str(), &heldIndex, &heldExists)) && heldExists);
         CMM_EXPECT(fontLoader.GetFontCollection() != nullptr);
         CMM_EXPECT(fontLoader.GameFontRevision() > revision);
         CMM_EXPECT(!fontLoader.CopyGameFont(familyBuffer, 1, &collection) && collection == nullptr);
@@ -732,6 +835,7 @@ int TestFontLoaderLanguageResolution() {
                     zhoCnFont.c_str(), engFont.c_str(), fontLoader.GetLoadedGameFontCount());
     } else {
         fontLoader.Initialize(nullptr, dwriteFactory);
+        CMM_EXPECT(WaitForTestFonts());
         const std::wstring zhoCnFont = fontLoader.ResolveFontFamilyForLanguage("zho-cn");
         const std::wstring engFont = fontLoader.ResolveFontFamilyForLanguage("eng");
         CMM_EXPECT(!zhoCnFont.empty());
@@ -742,6 +846,49 @@ int TestFontLoaderLanguageResolution() {
 
     fontLoader.Shutdown();
     dwriteFactory->Release();
+    return 0;
+}
+
+// 测试关闭期间的窗口附加：关闭开始后拒绝子类化；窗口过程已是自身时不得把自身记为原过程
+// Tests window attach around shutdown: subclassing is refused once shutdown started; a window already using our proc must never be chained to itself
+int TestOverlayInputAttachDuringShutdown() {
+    auto& input = cmm::OverlayInput::Instance();
+    const HWND window = CreateWindowExW(0, L"STATIC", L"CMM shutdown attach test", 0, 0, 0, 1, 1,
+                                        HWND_MESSAGE, nullptr, GetModuleHandleW(nullptr), nullptr);
+    const HWND other = CreateWindowExW(0, L"STATIC", L"CMM self chain test", 0, 0, 0, 1, 1,
+                                       HWND_MESSAGE, nullptr, GetModuleHandleW(nullptr), nullptr);
+    CMM_EXPECT(window != nullptr && other != nullptr);
+    const LONG_PTR original = GetWindowLongPtrW(window, GWLP_WNDPROC);
+
+    input.SetShuttingDown(true);
+    input.AttachToWindow(window);
+    const bool refused = input.GetAttachedWindow() == nullptr &&
+        GetWindowLongPtrW(window, GWLP_WNDPROC) == original;
+    input.SetShuttingDown(false);
+    CMM_EXPECT(refused);
+
+    input.AttachToWindow(window);
+    CMM_EXPECT(input.GetAttachedWindow() == window);
+    const LONG_PTR subclass = GetWindowLongPtrW(window, GWLP_WNDPROC);
+    CMM_EXPECT(subclass != original);
+
+    // 另一窗口的过程已经是我们的子类过程（如摘除进行中）：附加必须拒绝，原过程保持不变
+    // Another window already routes to our subclass proc (as during a detach): the attach must be refused and the original kept
+    const LONG_PTR otherOriginal = SetWindowLongPtrW(other, GWLP_WNDPROC, subclass);
+    input.AttachToWindow(other);
+    const bool selfChainRefused = input.GetAttachedWindow() == window;
+    SetWindowLongPtrW(other, GWLP_WNDPROC, otherOriginal);
+    CMM_EXPECT(selfChainRefused);
+    CMM_EXPECT(SendMessageW(window, WM_GETTEXTLENGTH, 0, 0) ==
+               static_cast<LRESULT>(wcslen(L"CMM shutdown attach test")));
+
+    input.DetachFromWindow();
+    CMM_EXPECT(input.GetAttachedWindow() == nullptr);
+    CMM_EXPECT(GetWindowLongPtrW(window, GWLP_WNDPROC) == original);
+    DestroyWindow(other);
+    DestroyWindow(window);
+    input.Reset();
+    std::printf("[PASS] TestOverlayInputAttachDuringShutdown\n");
     return 0;
 }
 
@@ -824,10 +971,31 @@ int TestOverlayInputStateMachine() {
     CMM_EXPECT(input.ConsumeKeybindCaptureResult().cancelled);
 
     input.StartKeybindCapture(cmm::KeybindCaptureMode::KeyboardOnly);
+    // 按住启动录制的 Enter 产生的自动重复不能被录制
+    // Auto-repeat of the Enter held to start capture must not be recorded
+    input.HandleWin32Message(nullptr, WM_KEYDOWN, VK_RETURN, LPARAM(1) << 30);
+    CMM_EXPECT(input.IsCapturingKeybind());
     input.HandleWin32Message(nullptr, WM_KEYDOWN, VK_F6, 0);
     CMM_EXPECT(!input.IsCapturingKeybind());
     const auto kbRes = input.ConsumeKeybindCaptureResult();
     CMM_EXPECT(kbRes.completed && kbRes.bindingStr == "F6");
+
+    // 手柄录制须先观察到全部松开：启动时按住的 X 即使超过 150ms 也不能被录制
+    // Gamepad capture must first see every button released: an X held from start is not recorded even after 150 ms
+    XINPUT_GAMEPAD heldX{}; heldX.wButtons = XINPUT_GAMEPAD_X;
+    XINPUT_GAMEPAD pressY{}; pressY.wButtons = XINPUT_GAMEPAD_Y;
+    input.SetVirtualGamepadState(heldX);
+    input.StartKeybindCapture(cmm::KeybindCaptureMode::GamepadOnly);
+    Sleep(170);
+    input.SetVirtualGamepadState(heldX);
+    input.SetVirtualGamepadState({});
+    CMM_EXPECT(input.IsCapturingKeybind());
+    input.SetVirtualGamepadState(pressY);
+    input.SetVirtualGamepadState({});
+    CMM_EXPECT(!input.IsCapturingKeybind());
+    const auto padRes = input.ConsumeKeybindCaptureResult();
+    CMM_EXPECT(padRes.completed && padRes.bindingStr == "Y");
+    input.ConsumePendingActions();
 
     // 验证单独 Shift 键能作为独立按键录制与识别
     // Verify that standalone Shift can be captured as an independent keybind and matched
@@ -1058,6 +1226,24 @@ int TestTextEditMultilineAndViewportScaling() {
     CMM_EXPECT(!input.ConsumeTextEditEvents().confirm);
     input.HandleWin32Message(nullptr,WM_KEYUP,VK_TAB,0);
     CMM_EXPECT(input.HeldTextConfirmSources()==0);
+
+    // AltGr（伪造左 Ctrl + 右 Alt）输入字符，不能触发全选；普通 Ctrl+A 仍然全选。
+    // AltGr (fake left Ctrl + right Alt) types characters and must not select all; plain Ctrl+A still selects all.
+    input.SetTextEditing(true, false);
+    input.HandleWin32Message(nullptr,WM_KEYDOWN,VK_CONTROL,0);
+    input.HandleWin32Message(nullptr,WM_KEYDOWN,VK_MENU,LPARAM(1)<<24);
+    input.HandleWin32Message(nullptr,WM_KEYDOWN,'A',0);
+    input.HandleWin32Message(nullptr,WM_CHAR,0x0105,0);
+    input.HandleWin32Message(nullptr,WM_KEYDOWN,'C',0);
+    input.HandleWin32Message(nullptr,WM_KEYDOWN,'Z',0);
+    const auto altGr=input.ConsumeTextEditEvents();
+    CMM_EXPECT(altGr.keyEvents.size()==1 && altGr.keyEvents[0].action==cmm::TextKeyAction::InsertText &&
+               altGr.keyEvents[0].text=="\xC4\x85");
+    input.HandleWin32Message(nullptr,WM_KEYUP,VK_MENU,LPARAM(1)<<24);
+    input.HandleWin32Message(nullptr,WM_KEYDOWN,'A',0);
+    const auto ctrlA=input.ConsumeTextEditEvents();
+    CMM_EXPECT(ctrlA.keyEvents.size()==1 && ctrlA.keyEvents[0].action==cmm::TextKeyAction::SelectAll);
+    input.HandleWin32Message(nullptr,WM_KEYUP,VK_CONTROL,0);
     input.SetTextEditing(false, false);
 
     std::printf("[PASS] TestTextEditMultilineAndViewportScaling\n");
@@ -1666,6 +1852,7 @@ int TestReproGameFontRenderFrame() {
     std::error_code ec;
     if (std::filesystem::is_regular_file(gameRoot / L"0012\\0.pamt", ec)) {
         cmm::FontLoader::Instance().Initialize(nullptr, dwriteFactory, gameRoot);
+        CMM_EXPECT(WaitForTestFonts());
     }
 
     cmm::I18nManager::Instance().SetActiveLanguage("zho-cn");
@@ -2513,13 +2700,28 @@ int TestNewControlsAndFileBrowser() {
     CMM_EXPECT(model.fileBrowser.active);
     CMM_EXPECT(model.fileBrowser.currentDir == s_st.initialDirectory);
     CMM_EXPECT(model.fileBrowser.fileNameBounds.bottom < model.fileBrowser.confirmBtnBounds.top);
-    CMM_EXPECT(model.keyguides.empty());
+    for (const auto action : {cmm::OverlayAction::Search, cmm::OverlayAction::NavLeft, cmm::OverlayAction::EditPath,
+                             cmm::OverlayAction::Activate, cmm::OverlayAction::ResetDefault}) {
+        CMM_EXPECT(std::any_of(model.keyguides.begin(), model.keyguides.end(),
+            [&](const auto& guide) { return guide.action == action; }));
+    }
+    CMM_EXPECT(std::none_of(model.keyguides.begin(), model.keyguides.end(), [](const auto& guide) {
+        return guide.action == cmm::OverlayAction::SaveSettings || guide.action == cmm::OverlayAction::BackOrClose;
+    }));
     CMM_EXPECT((model.fileBrowser.upBtnBounds.left+model.fileBrowser.upBtnBounds.right)*0.5f == model.fileBrowser.listBounds.left+38.5f);
     CMM_EXPECT(model.fileBrowser.pathBounds.left > model.fileBrowser.upBtnBounds.right && model.fileBrowser.pathBounds.right == model.fileBrowser.listBounds.right);
     // 路径编辑支持粘贴长 Unicode 路径、相对目录、取消和无效目录，不提交文件选择。
     // Path editing supports pasted long Unicode paths, relative directories, cancellation and invalid directories without submitting a file selection.
+    // EmptyClipboard 后 SetClipboardData 需要有效所有者；测试使用独立消息窗口。
+    // SetClipboardData needs a valid owner after EmptyClipboard; use a dedicated message window in this test.
+    struct ClipboardOwner {
+        HWND window = CreateWindowExW(0, L"STATIC", L"CMM clipboard test", 0, 0, 0, 1, 1,
+            HWND_MESSAGE, nullptr, GetModuleHandleW(nullptr), nullptr);
+        ~ClipboardOwner() { if (window) DestroyWindow(window); }
+    } clipboardOwner;
+    CMM_EXPECT(clipboardOwner.window != nullptr);
     auto replacePath=[&](const std::wstring& path) {
-        if (!cmm::OverlayInput::WriteClipboardUtf8(nullptr,cmm::ui::WideToUtf8(path.c_str()))) return false;
+        if (!cmm::OverlayInput::WriteClipboardUtf8(clipboardOwner.window,cmm::ui::WideToUtf8(path.c_str()))) return false;
         input.HandleWin32Message(nullptr,WM_KEYDOWN,VK_CONTROL,0);
         input.HandleWin32Message(nullptr,WM_KEYDOWN,'A',0);
         input.HandleWin32Message(nullptr,WM_KEYDOWN,'V',0);
@@ -2858,7 +3060,9 @@ int TestExternalTextEditorRendering();
 int TestNativeKeyguideAndTabs();
 int TestGamepadIconStyles();
 int TestGamepadApply();
+int TestSliderDragAutoSave();
 int TestModHomepage();
+int TestVisibleItemsLifetime();
 int TestBackgroundFontPreview();
 int TestNativeRowMaterial();
 int TestEmbeddedTextureIntegrity();
@@ -2866,96 +3070,137 @@ int TestNativeMouseClickEffect();
 int TestScrollingTextRendering();
 int BenchmarkMenuScrolling();
 int TestControlRefinements();
+int TestChartControl();
+int TestToasts();
 int TestCloseEscapeIsolation();
+int TestCaptureLifecycle();
+int TestMethodHookPool();
+int TestWndProcSubclassChain();
+int TestXInputHooksAndCursorClip();
+int TestHeldReleaseAndCloseGuards();
+int TestDeferredUiTargetIdentity();
 int TestBindingFiltersAndNumericSteps();
+int TestNumericValueCoercionAndApiGuard();
 int TestApiVersionNegotiation();
 int TestApiClientNegotiation();
 int TestApiOperations();
 int TestModDialogs();
 int TestRestartRequired();
+int TestHostPersistence();
+int TestRebuildCost();
+int BenchmarkRebuildCost();
 int TestCallbackWatchdog();
 int TestCallbackTimeoutConfig();
 int TestHotkeyListeners();
 int TestUiAudio();
 int TestUiAudioDevice();
+int TestPresentBackendBackBufferLifetime();
+int TestSdkCompatibility();
+int TestSdkCompatibilityAnsi();
+int TestGameFontFallbacks();
+
+int RunPreparedTest(int (*test)()) {
+    CMM_EXPECT(WaitForTestFonts());
+    return test();
+}
 
 int main() {
+    if (TestSdkCompatibility() != 0 || TestSdkCompatibilityAnsi() != 0 || TestGameFontFallbacks() != 0) return 1;
     if (std::getenv("CMM_TEST_IME_ONLY")) {
         cmm::InstallCrashHandler();
-        const int result = TestImeTextStore() != 0 ? 1 : TestVirtualInputQueue();
+        const int result = RunPreparedTest(TestImeTextStore) != 0 ? 1 : RunPreparedTest(TestVirtualInputQueue);
         cmm::UninstallCrashHandler();
         return result;
     }
-    if (TestUiAudio() != 0) return 1;
-    if (std::getenv("CMM_TEST_AUDIO_DEVICE")) return TestUiAudioDevice();
+    if (RunPreparedTest(TestUiAudio) != 0) return 1;
+    if (std::getenv("CMM_TEST_AUDIO_DEVICE")) return RunPreparedTest(TestUiAudioDevice);
     if (std::getenv("CMM_TEST_HOTKEYS_ONLY")) {
-        if (TestApiVersionNegotiation() != 0) return 1;
-        if (TestApiClientNegotiation() != 0) return 1;
-        return TestHotkeyListeners();
+        if (RunPreparedTest(TestApiVersionNegotiation) != 0) return 1;
+        if (RunPreparedTest(TestApiClientNegotiation) != 0) return 1;
+        return RunPreparedTest(TestHotkeyListeners);
     }
+    if (std::getenv("CMM_TEST_TOASTS_ONLY")) return RunPreparedTest(TestToasts);
+    if (std::getenv("CMM_TEST_CHART_ONLY")) return TestChartControl();
     if (std::getenv("CMM_BENCH_MENU")) return BenchmarkMenuScrolling();
-    if (std::getenv("CMM_BENCH_RENDER")) return TestScrollingTextRendering();
-    if (TestCallbackWatchdog() != 0) return 1;
-    if (TestCallbackTimeoutConfig() != 0) return 1;
+    if (std::getenv("CMM_BENCH_RENDER")) return RunPreparedTest(TestScrollingTextRendering);
+    if (std::getenv("CMM_BENCH_REBUILD")) return BenchmarkRebuildCost();
+    if (RunPreparedTest(TestCallbackWatchdog) != 0) return 1;
+    if (RunPreparedTest(TestCallbackTimeoutConfig) != 0) return 1;
     if (std::getenv("CMM_TEST_BINDINGS_ONLY")) {
-        if (TestReadableBindings() != 0) return 1;
-        if (TestHostConfigPersistence() != 0) return 1;
-        if (TestBindingFiltersAndNumericSteps() != 0) return 1;
-        return TestOverlayInputStateMachine();
+        if (RunPreparedTest(TestReadableBindings) != 0) return 1;
+        if (RunPreparedTest(TestHostConfigPersistence) != 0) return 1;
+        if (RunPreparedTest(TestBindingFiltersAndNumericSteps) != 0) return 1;
+        return RunPreparedTest(TestOverlayInputStateMachine);
     }
-    if (TestApiVersionNegotiation() != 0) return 1;
-    if (TestApiClientNegotiation() != 0) return 1;
-    if (TestApiOperations() != 0) return 1;
-    if (TestHotkeyListeners() != 0) return 1;
-    if (TestModDialogs() != 0) return 1;
-    if (TestRestartRequired() != 0) return 1;
-    if (std::getenv("CMM_TEST_FILE_BROWSER_ONLY")) return TestNewControlsAndFileBrowser();
+    if (RunPreparedTest(TestApiVersionNegotiation) != 0) return 1;
+    if (RunPreparedTest(TestApiClientNegotiation) != 0) return 1;
+    if (RunPreparedTest(TestApiOperations) != 0) return 1;
+    if (RunPreparedTest(TestHotkeyListeners) != 0) return 1;
+    if (RunPreparedTest(TestModDialogs) != 0) return 1;
+    if (RunPreparedTest(TestRestartRequired) != 0) return 1;
+    if (RunPreparedTest(TestHostPersistence) != 0) return 1;
+    if (RunPreparedTest(TestRebuildCost) != 0) return 1;
+    if (std::getenv("CMM_TEST_FILE_BROWSER_ONLY")) return RunPreparedTest(TestNewControlsAndFileBrowser);
     if (std::getenv("CMM_TEST_CONTROLS_ONLY")) {
-        if (TestControlRefinements() != 0) return 1;
-        if (TestScrollingTextRendering() != 0) return 1;
-        return TestOverlayTwoLevelNavigationAndMouseHitTest();
+        if (RunPreparedTest(TestControlRefinements) != 0) return 1;
+        if (RunPreparedTest(TestScrollingTextRendering) != 0) return 1;
+        return RunPreparedTest(TestOverlayTwoLevelNavigationAndMouseHitTest);
     }
-    if (TestCloseEscapeIsolation() != 0) return 1;
-    if (TestVirtualInputQueue() != 0) return 1;
-    if (TestNativeKeyguideAndTabs() != 0) return 1;
-    if (TestGamepadIconStyles() != 0) return 1;
-    if (TestGamepadApply() != 0) return 1;
-    if (TestModHomepage() != 0) return 1;
-    if (TestBackgroundFontPreview() != 0) return 1;
-    if (TestNativeRowMaterial() != 0) return 1;
-    if (TestEmbeddedTextureIntegrity() != 0) return 1;
-    if (TestNativeMouseClickEffect() != 0) return 1;
-    if (TestScrollingTextRendering() != 0) return 1;
-    if (TestControlRefinements() != 0) return 1;
+    if (RunPreparedTest(TestCloseEscapeIsolation) != 0) return 1;
+    if (RunPreparedTest(TestCaptureLifecycle) != 0) return 1;
+    if (RunPreparedTest(TestMethodHookPool) != 0) return 1;
+    if (RunPreparedTest(TestWndProcSubclassChain) != 0) return 1;
+    if (RunPreparedTest(TestXInputHooksAndCursorClip) != 0) return 1;
+    if (RunPreparedTest(TestHeldReleaseAndCloseGuards) != 0) return 1;
+    if (RunPreparedTest(TestDeferredUiTargetIdentity) != 0) return 1;
+    if (RunPreparedTest(TestVirtualInputQueue) != 0) return 1;
+    if (RunPreparedTest(TestNativeKeyguideAndTabs) != 0) return 1;
+    if (RunPreparedTest(TestGamepadIconStyles) != 0) return 1;
+    if (RunPreparedTest(TestGamepadApply) != 0) return 1;
+    if (RunPreparedTest(TestSliderDragAutoSave) != 0) return 1;
+    if (RunPreparedTest(TestModHomepage) != 0) return 1;
+    if (RunPreparedTest(TestVisibleItemsLifetime) != 0) return 1;
+    if (RunPreparedTest(TestBackgroundFontPreview) != 0) return 1;
+    if (RunPreparedTest(TestNativeRowMaterial) != 0) return 1;
+    if (RunPreparedTest(TestEmbeddedTextureIntegrity) != 0) return 1;
+    if (RunPreparedTest(TestNativeMouseClickEffect) != 0) return 1;
+    if (RunPreparedTest(TestScrollingTextRendering) != 0) return 1;
+    if (RunPreparedTest(TestControlRefinements) != 0) return 1;
+    if (RunPreparedTest(TestChartControl) != 0) return 1;
+    if (RunPreparedTest(TestToasts) != 0) return 1;
     if (std::getenv("CMM_TEST_NATIVE_ONLY")) return 0;
-    if (TestImeTextStore() != 0) return 1;
-    if (TestUnifiedTextEditor() != 0) return 1;
-    if (TestExternalTextEditorRendering() != 0) return 1;
+    if (RunPreparedTest(TestImeTextStore) != 0) return 1;
+    if (RunPreparedTest(TestUnifiedTextEditor) != 0) return 1;
+    if (RunPreparedTest(TestExternalTextEditorRendering) != 0) return 1;
     // 依次运行全部测试，任一失败立即返回 1；全部通过则打印总结并返回 0
     // Runs all tests in order and returns 1 on the first failure; prints a summary and returns 0 when all pass
-    if (TestModSettingsAbiVersionAndRegistrationContract() != 0) return 1;
-    if (TestBindingFiltersAndNumericSteps() != 0) return 1;
-    if (TestModDiscoveryUiAndCallbacks() != 0) return 1;
-    if (TestReadableBindings() != 0) return 1;
-    if (TestHostConfigPersistence() != 0) return 1;
-    if (TestHostSessionLog() != 0) return 1;
-    if (TestOverlaySpriteCatalog() != 0) return 1;
-    if (TestFontLoaderLanguageResolution() != 0) return 1;
-    if (TestOverlayInputStateMachine() != 0) return 1;
-    if (TestTextEditMultilineAndViewportScaling() != 0) return 1;
-    if (TestNativeUiMaterialKernels() != 0) return 1;
-    if (TestFourWayBorderPixels() != 0) return 1;
-    if (TestTextShadowPixels() != 0) return 1;
-    if (TestNativeTextureMultiply() != 0) return 1;
-    if (TestNativeMaskGradient() != 0) return 1;
-    if (TestOverlayAtlasResourceLoading() != 0) return 1;
-    if (TestOverlayTwoLevelNavigationAndMouseHitTest() != 0) return 1;
-    if (TestSavePromptModalHotkeysAndEscBack() != 0) return 1;
-    if (TestGamepadVirtualKeyboard() != 0) return 1;
-    if (TestTsfImeSnapshotAndEscPriority() != 0) return 1;
-    if (TestNewControlsAndFileBrowser() != 0) return 1;
-    if (TestGameLanguageDetection() != 0) return 1;
-    if (TestReproGameFontRenderFrame() != 0) return 1;
+    if (RunPreparedTest(TestModSettingsAbiVersionAndRegistrationContract) != 0) return 1;
+    if (RunPreparedTest(TestBindingFiltersAndNumericSteps) != 0) return 1;
+    if (RunPreparedTest(TestNumericValueCoercionAndApiGuard) != 0) return 1;
+    if (RunPreparedTest(TestModDiscoveryUiAndCallbacks) != 0) return 1;
+    if (RunPreparedTest(TestReadableBindings) != 0) return 1;
+    if (RunPreparedTest(TestHostConfigPersistence) != 0) return 1;
+    if (RunPreparedTest(TestHostConfigReadFailureKeepsFile) != 0) return 1;
+    if (RunPreparedTest(TestHostSessionLog) != 0) return 1;
+    if (RunPreparedTest(TestOverlaySpriteCatalog) != 0) return 1;
+    if (RunPreparedTest(TestFontLoaderLanguageResolution) != 0) return 1;
+    if (RunPreparedTest(TestOverlayInputStateMachine) != 0) return 1;
+    if (RunPreparedTest(TestOverlayInputAttachDuringShutdown) != 0) return 1;
+    if (RunPreparedTest(TestTextEditMultilineAndViewportScaling) != 0) return 1;
+    if (RunPreparedTest(TestNativeUiMaterialKernels) != 0) return 1;
+    if (RunPreparedTest(TestFourWayBorderPixels) != 0) return 1;
+    if (RunPreparedTest(TestTextShadowPixels) != 0) return 1;
+    if (RunPreparedTest(TestNativeTextureMultiply) != 0) return 1;
+    if (RunPreparedTest(TestNativeMaskGradient) != 0) return 1;
+    if (RunPreparedTest(TestOverlayAtlasResourceLoading) != 0) return 1;
+    if (RunPreparedTest(TestOverlayTwoLevelNavigationAndMouseHitTest) != 0) return 1;
+    if (RunPreparedTest(TestSavePromptModalHotkeysAndEscBack) != 0) return 1;
+    if (RunPreparedTest(TestGamepadVirtualKeyboard) != 0) return 1;
+    if (RunPreparedTest(TestTsfImeSnapshotAndEscPriority) != 0) return 1;
+    if (RunPreparedTest(TestNewControlsAndFileBrowser) != 0) return 1;
+    if (RunPreparedTest(TestGameLanguageDetection) != 0) return 1;
+    if (RunPreparedTest(TestReproGameFontRenderFrame) != 0) return 1;
+    if (RunPreparedTest(TestPresentBackendBackBufferLifetime) != 0) return 1;
     // 退出前主动停止全局单例，避免进程退出时静态析构产生悬空 COM 释放
     // Stop global singletons before exit to avoid dangling COM releases during static destruction
     cmm::Overlay::Instance().Stop();

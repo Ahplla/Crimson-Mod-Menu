@@ -22,11 +22,11 @@ BEGIN
         ; String version info block (locale 040904B0 = en-US, Unicode)
         BLOCK "040904B0"
         BEGIN
-            VALUE "CompanyName",      "dofo7777, ..."
+            VALUE "CompanyName",      "dofo7777"
             VALUE "FileDescription",  "Crimson Mod Menu"
             VALUE "FileVersion",      CRIMSON_MOD_MENU_VERSION_STRING
             VALUE "InternalName",     "CrimsonModMenu.asi"
-            VALUE "LegalCopyright",   "Copyright (C) 2026 dofo7777"
+            VALUE "LegalCopyright",   "Copyright (C) 2026 dofo7777, Daebak"
             VALUE "OriginalFilename", "CrimsonModMenu.asi"
             VALUE "ProductName",      "Crimson Mod Menu"
             VALUE "ProductVersion",   CRIMSON_MOD_MENU_VERSION_STRING
@@ -86,3 +86,7 @@ IDR_TEX_ABOUT_ICON RCDATA "textures/cmm_mod_menu.png"
 308 RCDATA "audio/714452233.wav"
 309 RCDATA "audio/880489046.wav"
 310 RCDATA "audio/929607284.wav"
+
+; [GameXML] cd_ink_bg_03.xml:2：Toast 墨迹标签，版权属于 Pearl Abyss。
+; [GameXML] cd_ink_bg_03.xml:2: Toast ink label, copyright Pearl Abyss.
+IDR_TEX_TOAST_INK_LABEL RCDATA "textures/tex_toast_ink_label.png"

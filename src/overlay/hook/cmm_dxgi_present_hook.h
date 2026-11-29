@@ -3,6 +3,7 @@
 #include "cmm_present_backend.h"
 
 #include <windows.h>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 
@@ -48,11 +49,12 @@ public:
                PresentRequestCloseCallback closeCb);
     // 卸载全部钩子并释放捕获状态
     // Remove all hooks and release captured state
-    void Stop();
+    bool Stop();
 
     // 后台线程周期检查后加载的 sl.interposer.dll
     // Periodically checks (from the background thread) for a late-loaded sl.interposer.dll
     void PollLateLoadedStreamline();
+    HANDLE ModuleNotificationEvent() const noexcept;
 
     // 获取捕获到的游戏窗口
     // Get the captured game window
@@ -85,5 +87,20 @@ private:
     DxgiPresentHookEngine() = default;
     ~DxgiPresentHookEngine() { Stop(); }
 };
+
+#ifdef CMM_UNIT_TESTS
+// 仅供单元测试：直接驱动捕获表与游戏窗口锁定规则，无需 GPU
+// Unit tests only: drive the capture table and the game-window latch rule directly, without a GPU
+namespace testing {
+bool ShouldReplaceOverlayGameWindow(HWND latched, HWND candidate, bool candidateCaptured);
+void ResetCapturedSwapChains();
+void RegisterCapturedSwapChain(std::uintptr_t identity, HWND outputWindow);
+std::size_t CountCapturedSwapChainsForWindow(HWND outputWindow);
+void StoreResizePresentQueues(std::uintptr_t identity, bool valid, unsigned bufferCount);
+// 返回 -1=无记录，0=使用创建期队列，1=使用逐缓冲队列
+// Returns -1 = no record, 0 = creation queue in use, 1 = per-back-buffer queues in use
+int CapturedPresentQueueOverride(std::uintptr_t identity);
+} // namespace testing
+#endif
 
 } // namespace cmm::hook

@@ -20,6 +20,11 @@ void SetCallbackTimeoutMs(std::uint32_t timeoutMs);
 std::uint32_t GetCallbackTimeoutMs();
 bool AreModCallbacksDisabled(const std::string& modId);
 
+#ifdef CMM_UNIT_TESTS
+void SetCallbackClockForTests(ULONGLONG (*clock)());
+void PollCallbackWatchdogForTests();
+#endif
+
 struct CallbackWatchState;
 struct CallbackWatchAccess;
 
@@ -41,13 +46,16 @@ private:
     CallbackWatchState* m_state = nullptr;
     CallbackWatchScope* m_previous = nullptr;
     CallbackWatchScope* m_next = nullptr;
+    CallbackWatchScope* m_parent = nullptr;
     const char* m_name = nullptr;
     std::uintptr_t m_address = 0;
     ULONGLONG m_started = 0;
+    ULONGLONG m_elapsed = 0;
     DWORD m_threadId = 0;
     std::uint32_t m_limit = 0;
     bool m_allowed = false;
     bool m_linked = false;
+    bool m_paused = false;
 };
 
 // SEH 仍由独立叶函数处理，RAII 在其外层保证异常路径也撤销监视记录。

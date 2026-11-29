@@ -15,6 +15,55 @@
     std::printf("[FAIL] %s:%d: %s\n", __FILE__, __LINE__, #condition); return 1; } } while (0)
 
 namespace {
+ULONGLONG simulatedAwakeMs = 0;
+ULONGLONG SimulatedAwakeClock() { return simulatedAwakeMs; }
+
+int TestAwakeAndNestedTiming() {
+    struct RestoreClock {
+        ~RestoreClock() { cmm::SetCallbackClockForTests(nullptr); }
+    } restore;
+    cmm::SetCallbackClockForTests(&SimulatedAwakeClock);
+    simulatedAwakeMs = 1000;
+    {
+        cmm::CallbackWatchScope scope("watch_suspend", nullptr, 0);
+        simulatedAwakeMs += 40;
+        // 睡眠期间无偏时钟不前进，反复轮询也不得隔离。
+        // The unbiased clock does not advance during suspend; repeated polls must not quarantine.
+        for (int i = 0; i < 10; ++i) cmm::PollCallbackWatchdogForTests();
+        WATCH_EXPECT(scope.Finish() && !cmm::AreModCallbacksDisabled("watch_suspend"));
+    }
+    {
+        cmm::CallbackWatchScope parent("watch_innocent_parent", "parent", 0);
+        simulatedAwakeMs += 30;
+        {
+            cmm::CallbackWatchScope child("watch_slow_child", nullptr, 0);
+            simulatedAwakeMs += 140;
+            cmm::PollCallbackWatchdogForTests();
+            WATCH_EXPECT(!cmm::AreModCallbacksDisabled("watch_innocent_parent"));
+            WATCH_EXPECT(!child.Finish());
+        }
+        simulatedAwakeMs += 30;
+        WATCH_EXPECT(parent.Finish());
+    }
+    {
+        cmm::CallbackWatchScope parent("watch_recursive", "parent", 0);
+        simulatedAwakeMs += 60;
+        {
+            cmm::CallbackWatchScope child("watch_recursive", "child", 0);
+            simulatedAwakeMs += 60;
+            WATCH_EXPECT(child.Finish());
+        }
+        WATCH_EXPECT(!parent.Finish());
+    }
+    {
+        cmm::CallbackWatchScope host("CDModMenu", "host", 0);
+        simulatedAwakeMs += 10000;
+        cmm::PollCallbackWatchdogForTests();
+        WATCH_EXPECT(host.Finish() && !cmm::AreModCallbacksDisabled("CDModMenu"));
+    }
+    return 0;
+}
+
 struct WatchdogFixture {
     std::uint32_t previousTimeout = cmm::GetCallbackTimeoutMs();
     WatchdogFixture() { cmm::ModRegistry::Instance().Clear(); cmm::SetCallbackTimeoutMs(100); }
@@ -86,6 +135,7 @@ void Spin(const char*, const CrimsonOverlayRenderContext*, void* user) {
 
 int TestCallbackWatchdog() {
     WatchdogFixture fixture;
+    WATCH_EXPECT(TestAwakeAndNestedTiming() == 0);
     auto& registry = cmm::ModRegistry::Instance();
     CallState healthy;
     WATCH_EXPECT(Register("watch_healthy") && Overlay("watch_healthy", Draw, &healthy));

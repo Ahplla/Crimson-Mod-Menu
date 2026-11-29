@@ -2,6 +2,10 @@
 
 These C++ examples use the public v1 API declarations. Make CrimsonModMenuApiV1 and the associated API types available to the compilation unit. The examples use C++20 and Windows x64. Standard platform includes are shown where needed.
 
+[BSX Lua Integration](BSX-Lua.md) provides a Safe tier settings panel, a Native menu state monitor, and the shared service workflow for presenting BSX script controls in CMM.
+
+These purpose written examples use the same MIT License as the rest of the project, and mods built from them keep their own license.
+
 ## What the mod author implements
 
 | Responsibility | Required work |
@@ -53,7 +57,9 @@ public:
         CrimsonModMenuApiV1 candidate{};
         if (!query(1, &candidate, sizeof(candidate)) ||
             candidate.api_version != 1 ||
-            candidate.struct_size != sizeof(candidate) ||
+            candidate.struct_size < CRIMSON_MOD_MENU_API_V1_BASE_SIZE ||
+            candidate.struct_size > sizeof(candidate) ||
+            (candidate.struct_size - CRIMSON_MOD_MENU_API_V1_BASE_SIZE) % sizeof(void*) != 0 ||
             !candidate.register_mod || !candidate.unregister_mod) return false;
         api_ = candidate;
         config_path_ = absolute_config_path;
@@ -461,11 +467,12 @@ The author handles Font and ExportPath in on_setting_changed, copies their strin
 
 ## Example 6. Game font ownership
 
-Use this object on one thread with a loaded host. Connect resolves the optional exports. Refresh retains the previous font until a replacement succeeds. A successful copy owns one collection reference, released by Reset or destruction.
+Use this object on one thread with a loaded host. Connect accepts the already negotiated table and checks its font members. Refresh retains the previous font until a replacement succeeds. A successful copy owns one collection reference, released by Reset or destruction.
 
 ```cpp
 #include <dwrite.h>
 #include <limits>
+#include <string>
 
 class GameFont {
 public:
@@ -474,13 +481,13 @@ public:
     GameFont& operator=(const GameFont&) = delete;
     ~GameFont() { Reset(); }
 
-    bool Connect(HMODULE host) {
-        if (!host) return false;
-        copy_ = reinterpret_cast<CrimsonModMenuCopyGameFontFn>(
-            GetProcAddress(host, "CrimsonModMenu_CopyGameFont"));
-        revision_ = reinterpret_cast<CrimsonModMenuGameFontRevisionFn>(
-            GetProcAddress(host, "CrimsonModMenu_GameFontRevision"));
-        return copy_ && revision_;
+    bool Connect(const CrimsonModMenuApiV1& api) {
+        copy_ = nullptr;
+        revision_ = nullptr;
+        if (!CRIMSON_API_HAS(api, copy_game_font) || !CRIMSON_API_HAS(api, game_font_revision)) return false;
+        copy_ = api.copy_game_font;
+        revision_ = api.game_font_revision;
+        return true;
     }
 
     bool Refresh() {

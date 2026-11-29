@@ -340,8 +340,8 @@ constexpr BuiltinL10nRow kBuiltinRows[] = {
         "cmm_restart_saved",
         {
             "Settings saved. Some changes will take effect after restarting the game.",
-            "设置已保存。部分更改将在重启游戏后生效。",
-            "設定已儲存。部分變更將在重新啟動遊戲後生效。",
+            "设置已保存，部分更改将在重启游戏后生效。",
+            "設定已儲存，部分變更將在重新啟動遊戲後生效。",
             "설정이 저장되었습니다. 일부 변경 사항은 게임을 재시작한 후 적용됩니다.",
             "設定を保存しました。一部の変更はゲームの再起動後に反映されます。",
             "Einstellungen gespeichert. Einige Änderungen werden nach einem Neustart des Spiels wirksam.",
@@ -481,6 +481,14 @@ constexpr BuiltinL10nRow kBuiltinRows[] = {
         }
     },
     {
+        "cmm_chart_no_data",
+        {
+            "No data", "暂无数据", "暫無資料", "데이터 없음", "データなし",
+            "Keine Daten", "Aucune donnée", "Sin datos", "Sin datos", "Sem dados",
+            "Нет данных", "Nessun dato", "Brak danych", "Veri yok", "لا توجد بيانات"
+        }
+    },
+    {
         "cmm_key_parent",
         {
             "Parent", "上级目录", "上層目錄", "상위 폴더", "上の階層",
@@ -535,6 +543,10 @@ constexpr BuiltinL10nRow kBuiltinRows[] = {
     {
         "cmm_file_unavailable",
         { "The file or folder is unavailable.", "无法访问此文件或文件夹。", "無法存取此檔案或資料夾。", "파일 또는 폴더에 접근할 수 없습니다.", "ファイルまたはフォルダーにアクセスできません。", "Datei oder Ordner nicht verfügbar.", "Fichier ou dossier inaccessible.", "El archivo o carpeta no está disponible.", "El archivo o carpeta no está disponible.", "Arquivo ou pasta indisponível.", "Файл или папка недоступны.", "File o cartella non disponibile.", "Plik lub folder jest niedostępny.", "Dosya veya klasöre erişilemiyor.", "الملف أو المجلد غير متاح." }
+    },
+    {
+        "cmm_file_truncated",
+        { "Too many entries: only part of this folder is shown.", "条目过多：仅显示此文件夹的部分内容。", "項目過多：僅顯示此資料夾的部分內容。", "항목이 너무 많아 이 폴더의 일부만 표시됩니다.", "項目が多すぎるため、このフォルダーの一部のみ表示しています。", "Zu viele Einträge: Nur ein Teil dieses Ordners wird angezeigt.", "Trop d'éléments : seule une partie de ce dossier est affichée.", "Demasiados elementos: solo se muestra parte de esta carpeta.", "Demasiados elementos: solo se muestra parte de esta carpeta.", "Itens demais: apenas parte desta pasta é exibida.", "Слишком много элементов: показана только часть папки.", "Troppi elementi: è mostrata solo una parte di questa cartella.", "Zbyt wiele elementów: wyświetlana jest tylko część tego folderu.", "Çok fazla öğe: bu klasörün yalnızca bir kısmı gösteriliyor.", "عناصر كثيرة جدًا: يُعرض جزء فقط من هذا المجلد." }
     },
     {
         "cmm_file_overwrite_title",

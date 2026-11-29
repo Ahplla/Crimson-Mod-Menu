@@ -38,6 +38,7 @@ public:
     // [GameHTML] modalmessage.thtml:34-60：独立模态层先阻断下层输入，再复用原生弹窗绘制。
     // [GameHTML] modalmessage.thtml:34-60: standalone modals block underlying input and reuse native dialog rendering.
     void SetDialogBlocking(bool blocking);
+    void RenderToasts(ID2D1RenderTarget* dc, float width, float height, const std::string& language, uint64_t now);
     void RenderDialog(ID2D1RenderTarget* dc, float width, float height, const std::string& language);
     bool HasDialogVisual() const noexcept { return m_dialogModel.confirmModal.active; }
     // 菜单打开通知（记录打开动画起始节拍）
@@ -69,7 +70,9 @@ public:
     friend struct NativeClickEffectTestAccess;
     friend struct ControlRefinementTestAccess;
     friend struct ModHomepageTestAccess;
+    friend struct VisibleItemsTestAccess;
     friend struct AudioInputTestAccess;
+    friend struct DeferredTargetTestAccess;
     // 测试只读视图，用于验证输入路由、模态状态与响应式布局。
     // Read-only test view for input routing, modal state and responsive-layout assertions.
     const UiModel& GetModelForTests() const noexcept { return m_model; }
@@ -102,6 +105,9 @@ private:
     // 按视口度量与设备计算本帧布局（1920x1080 设计坐标）
     // Compute this frame's layout from the viewport metrics and device (1920x1080 design coordinates)
     void ComputeLayout(const ViewportMetrics& vp, InputDevice dev, const std::string& langCode);
+    // 重建模型；编辑或录制目标行消失时取消对应操作
+    // Rebuild the model; cancel a text edit or binding capture whose target row vanished
+    void RebuildModel(const std::string& langCode);
     // 消费本帧动作与鼠标状态，驱动导航/激活/文本编辑等交互
     // Consume this frame's actions and mouse state to drive navigation/activation/text-editing interactions
     bool ProcessInputs(const ViewportMetrics& vp, const std::vector<OverlayAction>& actions,
@@ -150,6 +156,9 @@ private:
     // 用虚拟鼠标 X 坐标设置滑块值
     // Set the slider value from the virtual mouse X coordinate
     void SetSliderFromMouseX(DisplayRow& row, float virtualMouseX);
+    // 结束滑块拖动；拖动中有修改且开启自动保存时只在此保存一次
+    // End a slider drag; with auto-save on, a drag that changed the value saves once here
+    void EndSliderDrag();
     // 激活行（进入详情、触发按钮、开始绑定捕获等）
     // Activate a row (enter details, fire a button, start bind capture, etc.)
     void ActivateRow(DisplayRow& row, bool dispatchCustomInput = true);
@@ -194,6 +203,10 @@ private:
     // Edit a filename through the shared text engine for both mouse and gamepad activation.
     void BeginFileNameEdit();
     void BeginFileBrowserTextEdit(bool path);
+    // 开始内置文本编辑的共用入口（数值、文本、颜色行、文件浏览器与搜索栏）
+    // Shared entry point for starting a built-in text edit (number, text and color rows, file browser, search bar)
+    void BeginTextEdit(std::string text, std::size_t rowIndex, bool multiline, bool numeric, bool hexColor,
+                       bool resetKeyboardCursor);
     void CommitFileBrowserDirectory();
     // 最终提交选中的文件路径到对应设置项并关闭文件浏览器
     // Commit the final selected file path to the target setting item and close the file browser
@@ -208,6 +221,9 @@ private:
     // Jump to the selected result in the search modal (mod or tab/item) and close the modal
     void JumpToSearchResult(std::size_t resultIndex);
     void ClearSearchQuery();
+    // 字体搜索与设置搜索共用清空语义，清空时保留编辑会话和输入法保护。
+    // Font and settings searches share clear semantics, preserving the editing session and IME protection.
+    void ClearFontSearch();
     void CaptureModalExit(unsigned id);
     void CloseFileBrowser();
     // [GameHTML] modalmessage.thtml:18-26：盘符弹窗沿用共用退出快照与淡出。
@@ -244,6 +260,9 @@ private:
     MouseState m_frameMouse{};
     MouseClickEffect m_clickEffect;
     std::uint64_t m_frameNumber = 0;
+    // 本次滑块拖动已修改数值，结束拖动时待自动保存
+    // The current slider drag changed a value; auto-save is pending until the drag ends
+    bool m_sliderDragSavePending = false;
     std::string m_customPageKey;
     float m_frameSeconds = 0;
 };

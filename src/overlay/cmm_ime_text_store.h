@@ -10,6 +10,8 @@
 #include <functional>
 #include <string>
 #include <vector>
+#include <utility>
+#include <wrl/client.h>
 
 namespace cmm {
 
@@ -19,15 +21,20 @@ class ImeTextStore final : public ITextStoreACP, public ITfContextOwnerCompositi
 public:
     using Update = std::function<void(const std::wstring&, LONG, const std::wstring&, bool)>;
     explicit ImeTextStore(HWND window, Update update) : window_(window), update_(std::move(update)) {}
+    void CancelUpdates() { cancelling_ = true; }
     void Discard() {
+        Microsoft::WRL::ComPtr<ITextStoreACP> keepAlive(this);
+        cancelling_ = true;
         text_.clear(); composing_ = false; dirty_ = false;
         selection_ = {0, 0, {TS_AE_END, FALSE}};
-        update_({}, 0, {}, false);
-        update_ = [](const auto&, LONG, const auto&, bool) {};
+        auto update = std::exchange(update_, {});
+        if (update) update({}, 0, {}, false);
     }
     void SetCaret(RECT caret) {
+        Microsoft::WRL::ComPtr<ITextStoreACP> keepAlive(this);
         caret_ = caret;
-        if (sink_ && (sinkMask_ & TS_AS_LAYOUT_CHANGE)) sink_->OnLayoutChange(TS_LC_CHANGE, 0);
+        Microsoft::WRL::ComPtr<ITextStoreACPSink> sink(sink_);
+        if (sink && (sinkMask_ & TS_AS_LAYOUT_CHANGE)) sink->OnLayoutChange(TS_LC_CHANGE, 0);
     }
 
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** out) override {
@@ -48,14 +55,15 @@ public:
     HRESULT STDMETHODCALLTYPE AdviseSink(REFIID iid, IUnknown* unknown, DWORD mask) override {
         if (iid != __uuidof(ITextStoreACPSink)) return E_INVALIDARG;
         ITextStoreACPSink* next = nullptr;
-        if (!unknown || FAILED(unknown->QueryInterface(iid, reinterpret_cast<void**>(&next)))) return E_NOINTERFACE;
+        if (!unknown || FAILED(unknown->QueryInterface(iid, reinterpret_cast<void**>(&next))) || !next) return E_NOINTERFACE;
         if (sink_) {
             IUnknown* currentIdentity = nullptr;
             IUnknown* nextIdentity = nullptr;
-            sink_->QueryInterface(IID_IUnknown, reinterpret_cast<void**>(&currentIdentity));
-            next->QueryInterface(IID_IUnknown, reinterpret_cast<void**>(&nextIdentity));
-            const bool same = currentIdentity == nextIdentity;
-            currentIdentity->Release(); nextIdentity->Release();
+            const auto currentResult = sink_->QueryInterface(IID_IUnknown, reinterpret_cast<void**>(&currentIdentity));
+            const auto nextResult = next->QueryInterface(IID_IUnknown, reinterpret_cast<void**>(&nextIdentity));
+            const bool same = SUCCEEDED(currentResult) && SUCCEEDED(nextResult) && currentIdentity && currentIdentity == nextIdentity;
+            if (currentIdentity) currentIdentity->Release();
+            if (nextIdentity) nextIdentity->Release();
             if (!same) { next->Release(); return CONNECT_E_ADVISELIMIT; }
             sink_->Release();
         }
@@ -66,15 +74,19 @@ public:
         if (!sink_ || !unknown) return CONNECT_E_NOCONNECTION;
         IUnknown* identity = nullptr;
         IUnknown* current = nullptr;
-        unknown->QueryInterface(IID_IUnknown, reinterpret_cast<void**>(&identity));
-        sink_->QueryInterface(IID_IUnknown, reinterpret_cast<void**>(&current));
-        const bool same = identity == current;
-        identity->Release(); current->Release();
+        const auto identityResult = unknown->QueryInterface(IID_IUnknown, reinterpret_cast<void**>(&identity));
+        const auto currentResult = sink_->QueryInterface(IID_IUnknown, reinterpret_cast<void**>(&current));
+        const bool same = SUCCEEDED(identityResult) && SUCCEEDED(currentResult) && identity && identity == current;
+        if (identity) identity->Release();
+        if (current) current->Release();
         if (!same) return CONNECT_E_NOCONNECTION;
-        sink_->Release(); sink_ = nullptr;
+        auto* previous = std::exchange(sink_, nullptr);
+        sinkMask_ = 0; pendingLock_ = 0;
+        previous->Release();
         return S_OK;
     }
     HRESULT STDMETHODCALLTYPE RequestLock(DWORD flags, HRESULT* session) override {
+        Microsoft::WRL::ComPtr<ITextStoreACP> keepAlive(this);
         if (!session) return E_POINTER;
         if (!sink_) return E_UNEXPECTED;
         if (lock_) {
@@ -85,11 +97,13 @@ public:
         // TSF 可能在只读锁内请求升级；释放当前锁后再串行授予，绝不重入编辑器。
         // TSF may request an upgrade under a read lock; grant it after release without reentering the editor.
         lock_ = flags;
-        *session = sink_->OnLockGranted(flags);
+        Microsoft::WRL::ComPtr<ITextStoreACPSink> sink(sink_);
+        *session = sink->OnLockGranted(flags);
         lock_ = 0;
-        while (pendingLock_) {
+        while (pendingLock_ && sink_) {
             const DWORD pending = pendingLock_; pendingLock_ = 0;
-            lock_ = pending; sink_->OnLockGranted(pending); lock_ = 0;
+            sink = sink_;
+            lock_ = pending; sink->OnLockGranted(pending); lock_ = 0;
         }
         Publish();
         return S_OK;
@@ -224,7 +238,7 @@ private:
             if (count && std::find(ids, ids + count, id) == ids + count) continue;
             TS_ATTRVAL value{};
             value.idAttr = id;
-            value.varValue.vt = id == GUID_PROP_INPUTSCOPE ? VT_UNKNOWN : id == TSATTRID_Text_Orientation ? VT_I4 : VT_BOOL;
+            value.varValue.vt = id == GUID_PROP_INPUTSCOPE ? VT_EMPTY : id == TSATTRID_Text_Orientation ? VT_I4 : VT_BOOL;
             attributes_.push_back(value);
         }
         return S_OK;
@@ -234,18 +248,29 @@ private:
     bool Writable() const { return (lock_ & TS_LF_READWRITE) == TS_LF_READWRITE; }
     void Publish() {
         if (!dirty_ || publishing_) return;
-        publishing_ = true; dirty_ = false;
-        if (composing_) update_(text_, selection_.acpEnd, {}, true);
-        else {
+        // 外部通知可解除订阅、释放宿主引用或重入编辑；持有自身和当前接收器直到回调返回。
+        // Notifications may unadvise, release the host reference or edit reentrantly; retain self and each sink until callbacks return.
+        Microsoft::WRL::ComPtr<ITextStoreACP> keepAlive(this);
+        publishing_ = true;
+        while (dirty_) {
+            dirty_ = false;
+            if (cancelling_) break;
+            const auto update = update_;
+            if (composing_) {
+                const auto preedit = text_;
+                if (update) update(preedit, selection_.acpEnd, {}, true);
+                continue;
+            }
             const std::wstring committed = std::move(text_);
             text_.clear(); selection_ = {0, 0, {TS_AE_END, FALSE}};
-            update_({}, 0, committed, false);
-            if (!committed.empty() && sink_) {
+            if (update) update({}, 0, committed, false);
+            if (!committed.empty() && sink_ && !cancelling_) {
                 // 已确认文本归编辑器管理；通知 TSF 文档归零以便继续下一次组合。
                 // The editor now owns committed text; notify TSF that the document is empty for the next composition.
                 TS_TEXTCHANGE change{0, static_cast<LONG>(committed.size()), 0};
-                if (sinkMask_ & TS_AS_TEXT_CHANGE) sink_->OnTextChange(0, &change);
-                if (sinkMask_ & TS_AS_SEL_CHANGE) sink_->OnSelectionChange();
+                Microsoft::WRL::ComPtr<ITextStoreACPSink> sink(sink_);
+                if (sinkMask_ & TS_AS_TEXT_CHANGE) sink->OnTextChange(0, &change);
+                if (sink_ == sink.Get() && (sinkMask_ & TS_AS_SEL_CHANGE)) sink->OnSelectionChange();
             }
         }
         publishing_ = false;
@@ -255,7 +280,7 @@ private:
     Update update_;
     ITextStoreACPSink* sink_ = nullptr;
     DWORD sinkMask_ = 0, lock_ = 0, pendingLock_ = 0;
-    bool composing_ = false, dirty_ = false, publishing_ = false;
+    bool composing_ = false, dirty_ = false, publishing_ = false, cancelling_ = false;
     std::wstring text_;
     std::vector<TS_ATTRVAL> attributes_;
     TS_SELECTION_ACP selection_{0, 0, {TS_AE_END, FALSE}};

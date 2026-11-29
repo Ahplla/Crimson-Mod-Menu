@@ -71,7 +71,7 @@ Keep locks brief and release mod locks before calling back into the host when an
 
 Calling a table after failed negotiation, using a mismatched layout, or retaining it after host unload can jump through invalid addresses. Request the exact version, verify the result, version, and structure size, then validate every operation you use. Standard Windows x64 alignment is part of the contract.
 
-Use the declared callback signatures and calling convention. A cast that hides a different parameter list can corrupt arguments or execution state. The C++ Client validates the complete v1 table during connection.
+Use the declared callback signatures and calling convention. A cast that hides a different parameter list can corrupt arguments or execution state. The C++ Client validates every advertised member of the version 1 table during connection and clears unavailable tail members. Check CRIMSON_API_HAS before calling a capability that an older host may omit.
 
 ## Exceptions at callback boundaries
 
@@ -112,7 +112,7 @@ Saving only the supplied loaded tab entries as the entire configuration can disc
 
 ## COM and text ownership
 
-A borrowed render context collection belongs to the callback. A collection returned by CrimsonModMenu_CopyGameFont carries a reference owned by the caller. Releasing a borrowed pointer can invalidate the host's resource; omitting the release of an owned reference leaks resources.
+A borrowed render context collection belongs to the callback. A collection returned by copy_game_font carries a reference owned by the caller. Releasing a borrowed pointer can invalidate the host's resource; omitting the release of an owned reference leaks resources.
 
 Pair each owned reference with one release and destroy related text formats before host teardown. Preserve the prior valid font until a replacement copy succeeds.
 

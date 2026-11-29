@@ -2,7 +2,7 @@
 
 #include "cmm_overlay_assets.h"
 #include "ui/cmm_ui_native_opacity.h"
-#include "crimson_mod_menu_api_v1.h"
+#include "crimson_mod_menu_api.h"
 
 #include <algorithm>
 #include <array>

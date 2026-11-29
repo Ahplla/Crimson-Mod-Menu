@@ -4,27 +4,27 @@ The C++ API offers Client, Mod, and TextEditor in crimson::v1. The names crimson
 
 ## Connection
 
-LoadApi takes a CrimsonModMenuApiV1 reference and an optional host module handle. It returns true after validating a complete v1 table. A failed attempt clears its output and supports a later retry.
+LoadApi takes a CrimsonModMenuApiV1 reference and an optional host module handle. It returns true after validating every advertised member of a version 1 table. A failed attempt clears its output and supports a later retry.
 
-Client::Connect accepts an optional HMODULE. A connected Client exposes its table through Api and converts to true. Keep the Client alive longer than Mod objects that reference it.
+Client::Connect accepts an optional HMODULE. It negotiates once for all features. A connected Client exposes its table through Api and converts to true; an older host can leave later capabilities unavailable. Keep the Client alive longer than Mod objects that reference it.
 
 | Client operation | Purpose |
 | --- | --- |
 | Connect(host) | Negotiate the API with the chosen or default host |
 | Api() | Access the negotiated CrimsonModMenuApiV1 |
-| HasHotkeys() | Check optional automatic hotkey support |
-| HotkeyApi() | Access the negotiated CrimsonHotkeyApiV1 |
-| HasAudio() | Check optional audio extension support |
+| HasHotkeys() | Check hotkey capabilities in the main table |
+| HasAudio() | Check audio capabilities in the main table |
 | IsAudioAvailable() | Check current audio output readiness |
-| AudioApi() | Access the negotiated CrimsonAudioApiV1 |
-| PlaySound(sound, volume) | Request a catalogue sound by enum or event name, with volume defaulting to 1.0f |
+| PlayUiSound(sound, volume) | Request a catalogue sound by enum or event name, with volume defaulting to 1.0f |
 | RefreshMods() | Refresh the mod list metadata |
 | IsMenuOpen() | Query menu visibility |
-| DrawText(target, text, x, y, width, height, params) | Draw UTF 8 or wide text according to the overload |
+| DrawOverlayText(target, text, x, y, width, height, params) | Draw UTF 8 or wide text according to the overload |
+
+PlaySound and DrawText remain available as compatibility aliases. Prefer PlayUiSound and DrawOverlayText in new integrations to avoid Windows macro name collisions.
 
 ## Mod
 
-[Audio](Audio.md) documents native sounds and their playback lifetime. crimson::LoadAudioApi separately negotiates the optional audio extension; Client::Connect also queries it without requiring its availability.
+[Audio](Audio.md) documents native sounds and their playback lifetime. Access all operations through Client::Api or the convenience methods; audio uses the same connection as settings.
 
 Construct Mod with a Client reference and a stable identity string. Each method supplies that identity automatically.
 
@@ -38,6 +38,13 @@ Construct Mod with a Client reference and a stable identity string. Each method 
 | SetSectionVisible | tab, section, visible | Change loaded section visibility |
 | SetBindingFilter | tab, item, filter | Set or clear a binding policy |
 | SetItemCallbacks | item, callbacks | Replace independent item handlers |
+| SetTabActions | tab, actions, count | Replace the tab's page actions |
+| SetTabManaged | tab, managed | Choose mod owned saving for a tab |
+| SetItemPresentation | tab, item, flags | Configure a row's presentation |
+| SetItemIcon | tab, item, icon | Set or clear an ordinary row icon |
+| SetTableCellStyles | tab, item, styles, count | Replace table cell text colors |
+| SetItemChart | tab, item, chart | Set, replace or remove a chart |
+| PushChartSample | tab, item, series, value | Append a chart sample |
 | ListenHotkey | id, binding, callback, optional user | Watch one binding |
 | ListenHotkeys | id, bindings, count, callback, optional user | Watch keyboard and controller alternatives |
 | ListenItemHotkey | id, tab, item, callback, optional user | Follow a binding setting automatically |
@@ -50,10 +57,16 @@ Construct Mod with a Client reference and a stable identity string. Each method 
 | GetVisibleItems | items, capacity, total | Query visible settings |
 | ShowDialog | options | Return a dialog handle |
 | CloseDialog | dialog | Cancel an owned dialog |
+| ShowToast | toast | Submit a notification and return its handle |
+| CancelToast | handle | Remove an owned Toast immediately |
+| UpdateToast | handle, toast | Replace a queued or visible Toast and restart its display timing |
+| DismissToast | handle | Remove a queued Toast or start the visible Toast's exit |
+| EnableHostPersistence | flags, default 0 | Enable saving by the host |
+| GetStoredValue | tab, item, value, text | Copy a stored value into caller owned state |
 
 Register and Unregister are explicit lifetime operations. Arrange Unregister before mod state is destroyed. Refresh with a populated tab and the default scope selects CRIMSON_REFRESH_TAB automatically.
 
-[Hotkey listeners](Hotkeys.md) documents binding syntax, event data, threading, and complete usage examples. LoadHotkeyApi separately queries the optional extension; Client::Connect also queries it without requiring its availability.
+[Hotkey listeners](Hotkeys.md) documents binding syntax, event data, threading and usage examples. Its operations use the same main table.
 
 ## TextEditor
 

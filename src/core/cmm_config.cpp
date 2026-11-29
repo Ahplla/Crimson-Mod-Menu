@@ -3,6 +3,7 @@
 #include "core/cmm_config.h"
 #include "audio/cmm_ui_audio.h"
 #include "core/cmm_log.h"
+#include "mod_discovery/cmm_registry.h"
 #include "bridge/cmm_i18n.h"
 #include "crimson_mod_menu.hpp"
 #include "crimson_mod_menu_version.h"
@@ -30,6 +31,7 @@ std::wstring      g_cfg_path;
 HostConfig        g_cfg{};
 std::atomic<GamepadIconStyle> g_gamepad_icon_style{GamepadIconStyle::Xbox};
 std::atomic<bool> g_cfg_dirty{false};
+std::atomic<bool> g_toasts_enabled{true};
 HANDLE            g_wake_event = nullptr;
 
 // 去除首尾空白字符（空格、制表符、回车、换行）
@@ -99,22 +101,39 @@ std::string SanitizeKeyBinding(std::string_view raw, bool expectGamepad, const c
     return fallback;
 }
 
+// 读取结果：只有“文件不存在”才允许用模板新建；“存在但读不了”必须保留原文件
+// Read result: only "file does not exist" may create it from the template; "exists but unreadable" must leave the file alone
+enum class ReadStatus { Ok, NotFound, Failed };
+
 // 读取文件并转换为 UTF-8 字符串：依次尝试 UTF-16LE(BOM)、UTF-8(BOM)、严格 UTF-8、系统 ANSI 代码页
 // Read a file and convert it to UTF-8: try UTF-16LE BOM, UTF-8 BOM, strict UTF-8, then the system ANSI code page
-bool ReadFileBytesAsUtf8(const std::wstring& path, std::string* output) {
-    if (!output || path.empty()) return false;
-    const HANDLE file = CreateFileW(
-        path.c_str(), GENERIC_READ,
-        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (file == INVALID_HANDLE_VALUE) return false;
+ReadStatus ReadFileBytesAsUtf8(const std::wstring& path, std::string* output) {
+    if (!output || path.empty()) return ReadStatus::Failed;
+    HANDLE file = INVALID_HANDLE_VALUE;
+    // 文件被编辑器或杀毒软件独占时短暂重试（只在后台工作线程调用，最多约 200ms）
+    // Retry briefly while an editor or AV scanner holds the file exclusively (only called on the worker thread, ~200 ms max)
+    for (int attempt = 0;; ++attempt) {
+        file = CreateFileW(
+            path.c_str(), GENERIC_READ,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (file != INVALID_HANDLE_VALUE) break;
+        const DWORD err = GetLastError();
+        if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) return ReadStatus::NotFound;
+        if ((err != ERROR_SHARING_VIOLATION && err != ERROR_LOCK_VIOLATION) || attempt >= 4) {
+            LogWarn("HostConfigStore: cannot open the existing ini (err=%lu)", err);
+            return ReadStatus::Failed;
+        }
+        Sleep(50);
+    }
 
     LARGE_INTEGER size{};
     // 限制最大 512KB（524288 字节），拒绝异常大的文件
     // Cap the file at 512KB (524288 bytes) to reject abnormally large files
     if (!GetFileSizeEx(file, &size) || size.QuadPart < 0 || size.QuadPart > 524288) {
         CloseHandle(file);
-        return false;
+        LogWarn("HostConfigStore: the ini is larger than 512 KB or its size is unknown");
+        return ReadStatus::Failed;
     }
     std::vector<std::uint8_t> bytes(static_cast<std::size_t>(size.QuadPart));
     std::size_t total = 0;
@@ -130,17 +149,23 @@ bool ReadFileBytesAsUtf8(const std::wstring& path, std::string* output) {
         total += read;
     }
     CloseHandle(file);
-    if (!ok || total != bytes.size()) return false;
+    if (!ok || total != bytes.size()) {
+        LogWarn("HostConfigStore: failed to read the ini");
+        return ReadStatus::Failed;
+    }
 
     // FF FE 是 UTF-16 LE 的 BOM
     // FF FE marks a UTF-16 LE BOM
     if (bytes.size() >= 2 && bytes[0] == 0xff && bytes[1] == 0xfe) {
-        if (((bytes.size() - 2) % sizeof(wchar_t)) != 0) return false;
+        if (((bytes.size() - 2) % sizeof(wchar_t)) != 0) {
+            LogWarn("HostConfigStore: the ini has a UTF-16 BOM but an odd byte count");
+            return ReadStatus::Failed;
+        }
         const std::size_t count = (bytes.size() - 2) / sizeof(wchar_t);
         std::wstring wide(count, L'\0');
         if (count != 0) std::memcpy(wide.data(), bytes.data() + 2, count * sizeof(wchar_t));
         *output = WideToUtf8(wide);
-        return true;
+        return ReadStatus::Ok;
     }
 
     std::size_t offset = 0;
@@ -151,7 +176,7 @@ bool ReadFileBytesAsUtf8(const std::wstring& path, std::string* output) {
     }
     if (offset == bytes.size()) {
         output->clear();
-        return true;
+        return ReadStatus::Ok;
     }
 
     const char* rawPtr = reinterpret_cast<const char*>(bytes.data() + offset);
@@ -161,17 +186,20 @@ bool ReadFileBytesAsUtf8(const std::wstring& path, std::string* output) {
     const int wlen = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, rawPtr, rawLen, nullptr, 0);
     if (wlen > 0) {
         output->assign(rawPtr, static_cast<std::size_t>(rawLen));
-        return true;
+        return ReadStatus::Ok;
     }
 
     // 不是合法 UTF-8 时，按系统 ANSI 代码页转换
     // Not valid UTF-8: convert via the system ANSI code page instead
     const int acpWlen = MultiByteToWideChar(CP_ACP, 0, rawPtr, rawLen, nullptr, 0);
-    if (acpWlen <= 0) return false;
+    if (acpWlen <= 0) {
+        LogWarn("HostConfigStore: the ini is neither UTF-8 nor decodable in the ANSI code page");
+        return ReadStatus::Failed;
+    }
     std::wstring wide(static_cast<std::size_t>(acpWlen), L'\0');
     MultiByteToWideChar(CP_ACP, 0, rawPtr, rawLen, wide.data(), acpWlen);
     *output = WideToUtf8(wide);
-    return true;
+    return ReadStatus::Ok;
 }
 
 // 高保真 INI 文档模型：保留现有注释、空白行与第三方自定义键值
@@ -183,6 +211,9 @@ struct IniLine {
     std::string section;
     std::string key;
     std::string value;
+    // 值后的行内注释（含前导空白），写盘时原样保留
+    // Inline comment after the value (with its leading whitespace), written back verbatim
+    std::string comment;
 };
 
 // INI 文档：按行建模（Raw、Section、KeyValue 三类），支持解析、查询、更新与序列化
@@ -228,6 +259,21 @@ public:
             item.section = currentSection;
             item.key = TrimUtf8(std::string_view(trimmed).substr(0, eq));
             item.value = TrimUtf8(std::string_view(trimmed).substr(eq + 1));
+            // 非引号值中，空白后的 ; 或 # 起始行内注释（如 "ToggleKey=F6 ; 备注"）
+            // In an unquoted value, ; or # after whitespace starts an inline comment (e.g. "ToggleKey=F6 ; note")
+            if (!item.value.empty() && item.value.front() != '"') {
+                for (std::size_t i = 1; i < item.value.size(); ++i) {
+                    const char c = item.value[i];
+                    const char prev = item.value[i - 1];
+                    if ((c == ';' || c == '#') && (prev == ' ' || prev == '\t')) {
+                        std::size_t cut = i;
+                        while (cut > 0 && (item.value[cut - 1] == ' ' || item.value[cut - 1] == '\t')) --cut;
+                        item.comment = item.value.substr(cut);
+                        item.value.resize(cut);
+                        break;
+                    }
+                }
+            }
             m_lines.push_back(std::move(item));
         }
         // 去除末尾因结尾换行产生多余的空 Raw 行
@@ -296,6 +342,7 @@ public:
                 out += l.key;
                 out += '=';
                 out += l.value;
+                out += l.comment;
             } else if (l.kind == IniLine::Kind::Section) {
                 out += '[';
                 out += l.section;
@@ -379,7 +426,8 @@ HostConfig HostConfigStore::Load() {
 
     HostConfig loaded{};
     std::string iniText;
-    if (!path.empty() && ReadFileBytesAsUtf8(path, &iniText)) {
+    const ReadStatus status = path.empty() ? ReadStatus::Failed : ReadFileBytesAsUtf8(path, &iniText);
+    if (status == ReadStatus::Ok) {
         IniDocument doc;
         doc.Parse(iniText);
 
@@ -410,6 +458,9 @@ HostConfig HostConfigStore::Load() {
         if (doc.TryGet("Input", "VirtualGamepadOverlay", &val)) {
             loaded.virtual_gamepad_overlay = ParseBoolValue(val, false);
         }
+        if (doc.TryGet("Notifications", "Enabled", &val)) {
+            loaded.toasts_enabled = ParseBoolValue(val,true);
+        }
         if (doc.TryGet("General", "AutoSave", &val)) {
             loaded.auto_save = ParseBoolValue(val, false);
         }
@@ -427,15 +478,20 @@ HostConfig HostConfigStore::Load() {
                 loaded.callback_timeout_ms = timeout;
             }
         }
-    } else if (!path.empty()) {
-        // 文件不存在或读取失败：落盘一份默认配置
-        // File missing or unreadable: persist a default config
+    } else if (status == ReadStatus::NotFound) {
+        // 文件不存在：落盘一份默认配置
+        // File missing: persist a default config
         WriteConfigFile(path, loaded);
+    } else if (!path.empty()) {
+        // 文件存在但读不了：只在内存中使用默认值，不覆盖用户文件
+        // File exists but cannot be read: use defaults in memory only and never overwrite the user's file
+        LogWarn("HostConfigStore: using default settings; the existing ini was left unchanged");
     }
 
     {
         std::lock_guard<std::mutex> lock(g_cfg_mutex);
         g_cfg = loaded;
+        g_toasts_enabled.store(loaded.toasts_enabled,std::memory_order_release);
         audio::SetVolume(loaded.ui_sound_volume * 0.01f);
         SetCallbackTimeoutMs(loaded.callback_timeout_ms);
         g_gamepad_icon_style.store(loaded.gamepad_icon_style, std::memory_order_relaxed);
@@ -477,6 +533,20 @@ GamepadIconStyle HostConfigStore::GetGamepadIconStyle() const noexcept {
     return g_gamepad_icon_style.load(std::memory_order_relaxed);
 }
 
+// 配置锁释放后再清队列，防止与模组注册表锁形成反向锁序。
+// Release the config lock before clearing the queue to avoid an inverted registry lock order.
+void HostConfigStore::UpdateToastsEnabled(bool enabled) {
+    {
+        std::lock_guard lock(g_cfg_mutex);
+        g_cfg.toasts_enabled=enabled;
+        g_toasts_enabled.store(enabled,std::memory_order_release);
+    }
+    if (!enabled) ModRegistry::Instance().ClearToasts();
+}
+bool HostConfigStore::ToastsEnabled() const noexcept {
+    return g_toasts_enabled.load(std::memory_order_acquire);
+}
+
 // 更新自动保存开关
 // Update the auto-save flag
 void HostConfigStore::UpdateAutoSave(bool enabled) {
@@ -515,6 +585,7 @@ void HostConfigStore::UpdateVirtualGamepadOverlay(bool enabled) {
 void HostConfigStore::ResetDefaults() {
     std::lock_guard<std::mutex> lock(g_cfg_mutex);
     g_cfg = HostConfig{};
+    g_toasts_enabled.store(g_cfg.toasts_enabled,std::memory_order_release);
     audio::SetVolume(g_cfg.ui_sound_volume * 0.01f);
     SetCallbackTimeoutMs(g_cfg.callback_timeout_ms);
     g_gamepad_icon_style.store(g_cfg.gamepad_icon_style, std::memory_order_relaxed);
@@ -574,7 +645,14 @@ bool HostConfigStore::WriteConfigFile(const std::wstring& path, const HostConfig
     std::string existing;
     // 已有文件则在其基础上更新；否则从编译期默认配置模板初始化
     // Update on top of the existing file when present; otherwise start from the compiled default config template
-    if (ReadFileBytesAsUtf8(path, &existing) && !existing.empty()) {
+    // 文件存在但读不了时放弃保存（脏标记保留，下次再试），避免用模板覆盖用户注释与第三方键
+    // When the file exists but cannot be read, skip the save (the dirty flag stays for a retry) instead of overwriting the user's comments and third-party keys with the template
+    const ReadStatus status = ReadFileBytesAsUtf8(path, &existing);
+    if (status == ReadStatus::Failed) {
+        LogWarn("HostConfigStore: save skipped; the existing ini could not be read");
+        return false;
+    }
+    if (status == ReadStatus::Ok && !existing.empty()) {
         doc.Parse(existing);
     } else {
         doc.Parse(reinterpret_cast<const char*>(cmm_generated::kDefaultConfig));
@@ -591,6 +669,7 @@ bool HostConfigStore::WriteConfigFile(const std::wstring& path, const HostConfig
     doc.Set("Input", "ForceVirtualKeyboard", cfg.force_virtual_keyboard ? "true" : "false");
     doc.Set("Input", "VirtualGamepadOverlay", cfg.virtual_gamepad_overlay ? "true" : "false");
     doc.Set("General", "AutoSave", cfg.auto_save ? "true" : "false");
+    doc.Set("Notifications", "Enabled", cfg.toasts_enabled ? "true" : "false");
     doc.Set("Safety", "CallbackTimeoutMs", std::to_string(cfg.callback_timeout_ms));
 
     const std::string content = doc.Serialize();

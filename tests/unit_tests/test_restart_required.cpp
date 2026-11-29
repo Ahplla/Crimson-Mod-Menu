@@ -88,7 +88,7 @@ int TestRestartRequired() {
     auto dismiss = [&] {
         const auto dialog = registry.GetActiveDialog();
         const bool ok = dialog && dialog->restart_notice && !dialog->on_result &&
-            dialog->message.find("Restart Test") != std::string::npos &&
+            dialog->message.starts_with("Restart Test ") && dialog->message.find('\n') == std::string::npos &&
             registry.CompleteDialog(dialog->handle, CRIMSON_DIALOG_YES);
         registry.DispatchDialogResults();
         return ok && !registry.GetActiveDialog();
@@ -158,7 +158,7 @@ int TestRestartRequired() {
     // Actual controller paths for manual save, save before close, auto save and final close save share the notice.
     UiController controller;
     auto& model = controller.TestModel();
-    model.inDetail = true; model.activeModIndex = 0;
+    model.inDetail = true; model.activeModIndex = 0; model.activeModId = reg.mod_id;
     RESTART_CHECK(change("startup", crimson::Value(true)));
     state.fail = true;
     RestartRequiredTestAccess::Save(controller);

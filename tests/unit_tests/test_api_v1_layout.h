@@ -1,5 +1,5 @@
 #pragma once
-#include "crimson_mod_menu_api_v1.h"
+#include "crimson_mod_menu_api.h"
 
 static_assert(sizeof(void*) == 8);
 static_assert(sizeof(CrimsonColorRGBA) == 4);
@@ -273,7 +273,7 @@ static_assert(CRIMSON_EDITOR_FOCUSED == 8);
 
 // 未发布 v1 的当前 Win64 布局；发布后通过新增版本演进。
 // Current Win64 layout of unreleased v1; evolve through new versions after release.
-static_assert(sizeof(CrimsonModMenuApiV1) == 200);
+static_assert(sizeof(CrimsonModMenuApiV1) == 384);
 static_assert(alignof(CrimsonModMenuApiV1) == 8);
 static_assert(offsetof(CrimsonModMenuApiV1, api_version) == 0);
 static_assert(offsetof(CrimsonModMenuApiV1, struct_size) == 4);
@@ -304,3 +304,9 @@ static_assert(offsetof(CrimsonModMenuApiV1, close_dialog) == 192);
 static_assert(sizeof(CrimsonDialogOptions) == 56);
 static_assert(sizeof(CrimsonOverlayLayer) == 40);
 static_assert(sizeof(CrimsonItemCallbacks) == 32);
+
+static_assert(CRIMSON_MOD_MENU_API_V1_BASE_SIZE == 200);
+static_assert(offsetof(CrimsonModMenuApiV1, set_tab_actions) == 200);
+static_assert(offsetof(CrimsonModMenuApiV1, ui_sound_event_name) == 360);
+static_assert(offsetof(CrimsonModMenuApiV1, update_toast) == 368);
+static_assert(offsetof(CrimsonModMenuApiV1, dismiss_toast) == 376);

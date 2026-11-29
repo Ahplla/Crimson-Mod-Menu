@@ -18,6 +18,8 @@ For a default Steam installation, the menu plugin location is C:\Program Files (
 
 The menu creates CrimsonModMenu.ini beside its plugin when an existing configuration is absent. See [Configuration](Configuration.md) for the available options.
 
+Keep the supplied LICENSE text and third party notices with the host package when redistributing it with a mod.
+
 ## First launch
 
 Open the menu with F5, or use LB + View on an Xbox style controller. The list contains the menu's own settings and mods that have registered with it. Select a mod to open its homepage or settings tabs.
@@ -26,7 +28,7 @@ Try changing a simple setting, then use the Save prompt. Restart the game and ch
 
 ## Update
 
-Close the game, retain a copy of CrimsonModMenu.ini and any mod configuration you want to preserve, then replace CrimsonModMenu.asi with the intended version. Keep each participating mod aligned with the API compatibility information supplied for that version.
+Close the game, retain a copy of CrimsonModMenu.ini, the CrimsonModMenu.mods folder, and any mod configuration you want to preserve, then replace CrimsonModMenu.asi with the intended version. Keep each participating mod aligned with the API compatibility information supplied for that version.
 
 After updating, open the menu and check the installed mods, their tabs, and any custom overlays. Product and API versions are described in [Versions](Versions.md).
 

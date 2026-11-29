@@ -82,7 +82,7 @@ public:
     // 获取预创建平铺画刷（如 Pattern_Diagonal01Alpha 等）
     // Get pre-created tile brush (e.g. Pattern_Diagonal01Alpha)
     ID2D1BitmapBrush* GetTileBrush(SpriteId id) const;
-    enum class NativeGlow { Keyguide, TabHover, TabFocus, TabLight, TabLine, TabHoverLine, TabFocusLine, ModalBackground, ModalLine, ModalDotsTop, ModalDotsBottom, RowBase, RowDiagonal, RowFocus };
+    enum class NativeGlow { Keyguide, TabHover, TabFocus, TabLight, TabLine, TabHoverLine, TabFocusLine, ModalBackground, ModalLine, ModalDotsTop, ModalDotsBottom, RowBase, RowDiagonal, RowFocus, ToastShort0, ToastShort1, ToastPanel, EventGradation, EventTextLine, EventLine1, EventLine2, EventLine3, EventLine4, EventLine5 };
     // [GameCSS] keyguide.css:319、tabbar.css:68,77,80：复用原始纹理合成和缓存，保留 RGB、mask 与 multiply。
     // [GameCSS] keyguide.css:319, tabbar.css:68,77,80: share original texture composition and caching, preserving RGB, masks and multiply.
     std::uint64_t NativeSurfaceBuildCount() const { return m_nativeSurfaceBuilds; }
@@ -140,7 +140,7 @@ private:
     // 模块句柄用于初始化时解码原始 RGB，不在逐帧绘制中重新读取资源。
     // Retain the module handle to decode original RGB during initialization without re-reading resources every frame.
     HMODULE m_resourceModule = nullptr;
-    std::array<ui::UiTexturePixels, 11> m_nativeGlowPixels;
+    std::array<ui::UiTexturePixels, 20> m_nativeGlowPixels;
     struct GlowCache {
         ID2D1Bitmap* bitmap = nullptr;
         NativeGlow kind = NativeGlow::Keyguide;

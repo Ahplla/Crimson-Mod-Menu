@@ -4,6 +4,7 @@
 #include "test_api_v1_layout.h"
 #include "mod_discovery/cmm_registry.h"
 #include <array>
+#include <cstring>
 #include <cstdio>
 #include <filesystem>
 #include <thread>
@@ -23,8 +24,18 @@ int TestApiVersionNegotiation() {
         API_EXPECT(buffer == original);
     }
     for (uint32_t size = 0; size < sizeof(api); ++size) {
-        API_EXPECT(!CrimsonModMenu_GetApi(1, buffer.data(), size));
-        API_EXPECT(buffer == original);
+        buffer=original;
+        const bool valid=size>=CRIMSON_MOD_MENU_API_V1_BASE_SIZE && (size-CRIMSON_MOD_MENU_API_V1_BASE_SIZE)%8==0;
+        API_EXPECT(bool(CrimsonModMenu_GetApi(1,buffer.data(),size))==valid);
+        if (!valid) API_EXPECT(buffer==original);
+        else {
+            uint32_t copied=0;
+            std::memcpy(&copied,buffer.data()+4,sizeof(copied));
+            API_EXPECT(copied==size);
+            API_EXPECT(std::memcmp(buffer.data(),&api,sizeof(api.api_version))==0);
+            API_EXPECT(std::memcmp(buffer.data()+8,reinterpret_cast<const unsigned char*>(&api)+8,size-8)==0);
+            for (size_t i=size;i<buffer.size();++i) API_EXPECT(buffer[i]==0xa5);
+        }
     }
     API_EXPECT(!CrimsonModMenu_GetApi(1, nullptr, sizeof(api)));
     API_EXPECT(CrimsonModMenu_GetApi(1, buffer.data(), static_cast<uint32_t>(buffer.size())));
@@ -35,6 +46,11 @@ int TestApiVersionNegotiation() {
     query.join();
     API_EXPECT(other.register_mod && !api.register_mod);
     API_EXPECT(crimson::LoadApi(api));
+    // 单一协商入口是产品约束，旧分散导出不应继续出现在宿主符号表。
+    // A single negotiation entry is a product requirement; former feature exports must be absent from the host symbol table.
+    for (const auto* symbol : {"CrimsonModMenu_GetAudioApi","CrimsonModMenu_GetHotkeyApi","CrimsonModMenu_SetItemChart",
+                              "CrimsonModMenu_ShowToast","CrimsonModMenu_CopyGameFont","CrimsonModMenu_EnableHostPersistence"})
+        API_EXPECT(!GetProcAddress(GetModuleHandleW(nullptr),symbol));
     API_EXPECT(TestApiFromC() == 0);
     CrimsonModRegistration reg{};
     reg.mod_id = "api_contract";
@@ -83,10 +99,76 @@ int TestApiClientNegotiation() {
         API_EXPECT(!api.register_mod && !api.api_version);
         API_EXPECT(!client.Connect(fixture.module) && !client);
     }
+    // 模拟宿主声明完整表但遗漏任意一个功能，客户端必须拒绝并清零。
+    // Simulate a host advertising a complete table but omitting any operation; the client must reject and clear it.
+#define MISSING_MEMBER(member) do { auto bad=source; bad.member=nullptr; configure(&bad,5); api=source; API_EXPECT(!crimson::LoadApi(api,fixture.module) && !api.register_mod && !api.ui_sound_event_name); } while(false)
+    MISSING_MEMBER(register_mod);
+    MISSING_MEMBER(unregister_mod);
+    MISSING_MEMBER(set_binding_filter);
+    MISSING_MEMBER(update_item);
+    MISSING_MEMBER(create_text_editor);
+    MISSING_MEMBER(destroy_text_editor);
+    MISSING_MEMBER(default_text_editor_style);
+    MISSING_MEMBER(draw_text_editor);
+    MISSING_MEMBER(get_text_editor_text);
+    MISSING_MEMBER(set_text_editor_text);
+    MISSING_MEMBER(focus_text_editor);
+    MISSING_MEMBER(update_tab_content);
+    MISSING_MEMBER(set_section_visible);
+    MISSING_MEMBER(open_custom_page);
+    MISSING_MEMBER(close_custom_page);
+    MISSING_MEMBER(get_visible_items);
+    MISSING_MEMBER(is_menu_open);
+    MISSING_MEMBER(draw_text_utf8);
+    MISSING_MEMBER(draw_text_wide);
+    MISSING_MEMBER(refresh);
+    MISSING_MEMBER(set_item_callbacks);
+    MISSING_MEMBER(set_overlay_layer);
+    MISSING_MEMBER(show_dialog);
+    MISSING_MEMBER(close_dialog);
+    MISSING_MEMBER(set_tab_actions);
+    MISSING_MEMBER(set_tab_managed);
+    MISSING_MEMBER(set_item_presentation);
+    MISSING_MEMBER(set_item_icon);
+    MISSING_MEMBER(set_table_cell_styles);
+    MISSING_MEMBER(copy_active_language);
+    MISSING_MEMBER(overlay_state);
+    MISSING_MEMBER(copy_game_font);
+    MISSING_MEMBER(game_font_revision);
+    MISSING_MEMBER(enable_host_persistence);
+    MISSING_MEMBER(get_stored_value);
+    MISSING_MEMBER(set_item_chart);
+    MISSING_MEMBER(push_chart_sample);
+    MISSING_MEMBER(show_toast);
+    MISSING_MEMBER(cancel_toast);
+    MISSING_MEMBER(set_hotkey_listener);
+    MISSING_MEMBER(set_hotkey_enabled);
+    MISSING_MEMBER(audio_is_available);
+    MISSING_MEMBER(play_ui_sound);
+    MISSING_MEMBER(play_ui_event);
+    MISSING_MEMBER(ui_sound_event_name);
+    MISSING_MEMBER(update_toast);
+    MISSING_MEMBER(dismiss_toast);
+#undef MISSING_MEMBER
     configure(&source, 5);
     API_EXPECT(client.Connect(fixture.module));
-    API_EXPECT(!client.HasHotkeys());
-    API_EXPECT(!client.HasAudio() && !client.PlaySound(CRIMSON_SOUND_DEFAULT));
+    API_EXPECT(client.HasHotkeys() && client.HasAudio());
+    API_EXPECT(client.Api().show_toast && client.Api().set_item_chart && client.Api().copy_game_font);
+    for (const auto mode : {6,8}) {
+        configure(&source,mode);
+        API_EXPECT(client.Connect(fixture.module) && !client.HasHotkeys() && !client.HasAudio());
+        API_EXPECT(client.Api().struct_size==CRIMSON_MOD_MENU_API_V1_BASE_SIZE);
+        API_EXPECT(!client.Api().show_toast && !client.Api().ui_sound_event_name && !client.Api().dismiss_toast);
+        crimson::Mod oldMod(client,"old_host");
+        CrimsonToast toast=CrimsonToastDefaults(); toast.message="unavailable";
+        API_EXPECT(!oldMod.ShowToast(toast) && !oldMod.EnableHostPersistence() && !oldMod.UpdateToast(1,toast) && !oldMod.DismissToast(1));
+    }
+    for (const auto mode : {7,9}) {
+        configure(&source,mode);
+        API_EXPECT(!client.Connect(fixture.module) && !client);
+    }
+    configure(&source,5);
+    API_EXPECT(client.Connect(fixture.module));
     crimson::Mod mod(client, "api_retry");
     API_EXPECT(mod.Register() && mod.Unregister());
     std::printf("[PASS] TestApiClientNegotiation\n");

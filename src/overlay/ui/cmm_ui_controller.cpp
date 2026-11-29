@@ -58,6 +58,56 @@ bool HasCustomSave(const UiModel& model) {
             ShortcutDefaultAction(action.gamepad_button, true) == OverlayAction::SaveSettings);
     });
 }
+
+std::string RowTabKey(const UiModel& model, const DisplayRow& row) {
+    return row.tab_index < model.tabs.size() ? model.tabs[row.tab_index].tab_key : std::string();
+}
+
+// 行快照的下标附带稳定键交给注册表，在锁内校验；页面变化后旧下标不会作用到其他条目。
+// Row-snapshot indices go to the registry with their stable keys for verification under its lock; stale indices never hit another item.
+bool InteractRow(const UiModel& model, const DisplayRow& row, int direction) {
+    const auto tab = RowTabKey(model, row);
+    return ModRegistry::Instance().InteractWithItem(row.mod_index, row.tab_index, row.sec_index, row.item_index, direction, nullptr,
+                                                    row.mod_id.c_str(), tab.c_str(), row.item.key.c_str());
+}
+
+bool NotifyRowActivated(const UiModel& model, const DisplayRow& row) {
+    const auto tab = RowTabKey(model, row);
+    return ModRegistry::Instance().NotifyItemActivated(row.mod_index, row.tab_index, row.sec_index, row.item_index,
+                                                       row.mod_id.c_str(), tab.c_str(), row.item.key.c_str());
+}
+
+bool SetRowText(const UiModel& model, const DisplayRow& row, const std::string& text) {
+    const auto tab = RowTabKey(model, row);
+    return ModRegistry::Instance().SetItemTextValue(row.mod_index, row.tab_index, row.sec_index, row.item_index, text,
+                                                    row.mod_id.c_str(), tab.c_str(), row.item.key.c_str());
+}
+
+// 延迟操作（确认弹窗、文件浏览器）按稳定键重新定位目标；目标消失或控件类型改变时返回 false。
+// Deferred actions (confirm modal, file browser) re-resolve their target by stable key; false when it vanished or changed control type.
+bool ResolveItemByKey(const std::string& modId, const std::string& tabKey, const std::string& itemKey, CrimsonControlType type,
+                      std::size_t& mi, std::size_t& ti, std::size_t& si, std::size_t& ii) {
+    const auto mods = ModRegistry::Instance().GetModsSnapshot();
+    for (std::size_t m = 0; m < mods.size(); ++m) {
+        if (mods[m].mod_id != modId) continue;
+        const auto& tabs = mods[m].tabs;
+        for (std::size_t t = 0; t < tabs.size(); ++t) {
+            if (tabs[t].key != tabKey) continue;
+            for (std::size_t sec = 0; sec < tabs[t].sections.size(); ++sec) {
+                const auto& items = tabs[t].sections[sec].items;
+                for (std::size_t i = 0; i < items.size(); ++i) {
+                    if (items[i].key != itemKey) continue;
+                    if (items[i].control_type != type) return false;
+                    mi = m; ti = t; si = sec; ii = i;
+                    return true;
+                }
+            }
+            return false;
+        }
+        return false;
+    }
+    return false;
+}
 }
 
 bool UiController::ProcessTabActions(std::vector<OverlayAction>& actions, MouseState& mouse) {
@@ -166,6 +216,7 @@ void UiController::NotifyOpened() {
     m_model.animModalPrevMask = 0;
     m_model.isDraggingSlider = false;
     m_model.draggedRowIndex = SIZE_MAX;
+    m_sliderDragSavePending = false;
     m_model.isDraggingScrollbar = false;
     m_model.isDraggingTextSel = false;
     CancelTextEdit();
@@ -204,10 +255,21 @@ void UiController::NotifyClosing() {
         m_model.closeAnimStartTick = GetTickCount64();
         m_model.fadeLastTick = m_model.closeAnimStartTick;
     }
-    m_model.isDraggingSlider = false;
-    m_model.draggedRowIndex = SIZE_MAX;
+    // 拖动中关闭菜单也要保存最终值
+    // Closing the menu mid-drag still saves the final value
+    EndSliderDrag();
     m_model.isDraggingScrollbar = false;
     m_model.isDraggingTextSel = false;
+}
+
+// 重建后编辑或录制的目标行已消失时取消该操作，不让旧会话提交到其他行。
+// After a rebuild, cancel a text edit or binding capture whose target row vanished so the old session never commits to another row.
+void UiController::RebuildModel(const std::string& langCode) {
+    const bool rowEdit = m_model.isEditingText && m_model.editingRowIndex != SIZE_MAX;
+    const bool capturing = m_model.capturingRowIndex != SIZE_MAX;
+    m_model.Rebuild(langCode);
+    if (rowEdit && m_model.editingRowIndex == SIZE_MAX) CancelTextEdit();
+    if (capturing && m_model.capturingRowIndex == SIZE_MAX) OverlayInput::Instance().CancelKeybindCapture();
 }
 
 // 强制直接从详情页返回模组列表（不触发弹窗，供保存/丢弃后调用）
@@ -253,8 +315,20 @@ void UiController::ReturnToModList() {
 void UiController::AutoSaveActiveMod() {
     if (!m_model.inDetail || m_model.tabManaged) return;
     if (!HostConfigStore::Instance().GetSnapshot().auto_save) return;
-    ModRegistry::Instance().SaveMod(m_model.activeModIndex);
+    ModRegistry::Instance().SaveMod(m_model.activeModIndex, m_model.activeModId.c_str());
     HostConfigStore::Instance().RequestAsyncSave();
+}
+
+// 结束滑块拖动：拖动期间不逐帧保存，松开、取消或关闭时按需自动保存一次
+// End a slider drag: nothing is saved per frame while dragging; release, cancel or close auto-saves once if needed
+void UiController::EndSliderDrag() {
+    m_model.isDraggingSlider = false;
+    m_model.draggedRowIndex = SIZE_MAX;
+    if (!m_sliderDragSavePending) return;
+    m_sliderDragSavePending = false;
+    // 关闭流程可能已统一保存，已无未保存修改时不重复回调
+    // The close path may already have saved everything; skip a duplicate callback when nothing is unsaved
+    if (ModRegistry::Instance().HasUnsavedChanges(m_model.activeModIndex)) AutoSaveActiveMod();
 }
 
 // 关闭菜单时只保存确有宿主管理修改的模组，随后请求一次异步写盘。
@@ -264,7 +338,7 @@ void UiController::SaveAllModsSilent() {
     for (std::size_t i = 0; i < mods.size(); ++i) {
         // 自主管理页签的操作不会产生该标记，也不会额外触发配置回调。
         // Managed tab actions do not set this flag or trigger an extra config callback.
-        if (mods[i].has_unsaved_changes) ModRegistry::Instance().SaveMod(i);
+        if (mods[i].has_unsaved_changes) ModRegistry::Instance().SaveMod(i, mods[i].mod_id.c_str());
     }
     HostConfigStore::Instance().RequestAsyncSave();
 }
@@ -283,14 +357,14 @@ bool UiController::ExecuteSavePromptChoice(int choice) {
     if (choice == 0) {
         // 保存当前模组并执行退出目标
         // Save the current mod and execute the exit target
-        ModRegistry::Instance().SaveMod(m_model.activeModIndex);
+        ModRegistry::Instance().SaveMod(m_model.activeModIndex, m_model.activeModId.c_str());
         HostConfigStore::Instance().RequestAsyncSave();
         if (target == SavePromptExitTarget::CloseMenu) return false;
         ReturnToModListDirect();
     } else if (choice == 1) {
         // 丢弃当前模组未保存修改并执行退出目标
         // Discard unsaved changes for the current mod and execute the exit target
-        ModRegistry::Instance().DiscardModChanges(m_model.activeModIndex);
+        ModRegistry::Instance().DiscardModChanges(m_model.activeModIndex, m_model.activeModId.c_str());
         if (target == SavePromptExitTarget::CloseMenu) return false;
         ReturnToModListDirect();
     }
@@ -315,7 +389,12 @@ void UiController::ExecuteConfirmModalChoice(int choice) {
     if (choice != 0) return;
 
     if (cm.purpose == ConfirmModalPurpose::ButtonAction) {
-        ModRegistry::Instance().InteractWithItem(cm.mod_index, cm.tab_index, cm.sec_index, cm.item_index, 0);
+        // 弹窗期间页面可能已变化：按键重新定位按钮，目标消失则取消。
+        // The page may have changed while the modal was open: re-resolve the button by key and cancel when it is gone.
+        if (!ResolveItemByKey(cm.mod_id, cm.tab_key, cm.item_key, cm.control_type, cm.mod_index, cm.tab_index, cm.sec_index, cm.item_index))
+            return;
+        ModRegistry::Instance().InteractWithItem(cm.mod_index, cm.tab_index, cm.sec_index, cm.item_index, 0, nullptr,
+                                                 cm.mod_id.c_str(), cm.tab_key.c_str(), cm.item_key.c_str());
         AutoSaveActiveMod();
     } else if (cm.purpose == ConfirmModalPurpose::FileOverwrite) {
         CommitFileBrowserPath(cm.pendingFilePath);
@@ -336,6 +415,10 @@ void UiController::OpenFileBrowserForRow(const DisplayRow& row) {
     fb.targetTabIndex = row.tab_index;
     fb.targetSecIndex = row.sec_index;
     fb.targetItemIndex = row.item_index;
+    fb.targetModId = row.mod_id;
+    fb.targetTabKey = RowTabKey(m_model, row);
+    fb.targetItemKey = row.item.key;
+    fb.targetControlType = row.item.control_type;
     fb.editingFileName = false;
     fb.editingPath = false;
     fb.selectedEntry = 0;
@@ -455,11 +538,24 @@ void UiController::RefreshFileBrowserEntries() {
     const std::filesystem::path dirPath(Utf8ToWide(fb.currentDir));
     std::vector<FileBrowserEntry> dirs;
     std::vector<FileBrowserEntry> files;
+    // 显示上限按保留条目计，扫描上限按枚举条目计（含被过滤的文件），避免过滤后的大目录在渲染线程上被完整枚举。
+    // The display cap counts kept entries and the scan cap counts every enumerated entry (filtered files included), so a large filtered folder is not fully enumerated on the render thread.
+    constexpr std::size_t kMaxShownEntries = 512;
+    constexpr std::size_t kMaxScannedEntries = 4096;
+    std::size_t scanned = 0;
+    bool truncated = false;
 
     if (std::filesystem::exists(dirPath, ec) && std::filesystem::is_directory(dirPath, ec)) {
         // 用错误码推进目录迭代，避免磁盘移除或权限变化导致异常穿过渲染线程。
         // Advance directory iteration with error codes so drive removal or permission changes cannot throw through the render thread.
         for (std::filesystem::directory_iterator it(dirPath, ec), end; !ec && it != end; it.increment(ec)) {
+            // 仍有未处理条目时才截断，从而只在确实缺少条目时提示。
+            // Stop only while another entry is pending, so the notice appears only when entries are really missing.
+            if (dirs.size() + files.size() >= kMaxShownEntries || scanned >= kMaxScannedEntries) {
+                truncated = true;
+                break;
+            }
+            ++scanned;
             const auto& entry = *it;
             std::error_code typeEc;
             const bool isDir = entry.is_directory(typeEc);
@@ -478,10 +574,16 @@ void UiController::RefreshFileBrowserEntries() {
                 }
                 files.push_back(std::move(item));
             }
-            if (dirs.size() + files.size() >= 512u) break;
         }
     }
     if (ec) fb.error_utf8 = I18nManager::Instance().GetText("cmm_file_unavailable", "The file or folder is unavailable.");
+    else if (truncated) {
+        // 截断按枚举顺序发生，排序后只是目录的一部分，必须告知用户。
+        // Truncation follows enumeration order, so the sorted list is only part of the folder and the user must be told.
+        fb.error_utf8 = I18nManager::Instance().GetText("cmm_file_truncated", "Too many entries: only part of this folder is shown.");
+        LogInfo("File browser: listing truncated after %zu scanned entries (%zu shown) in %s",
+            scanned, dirs.size() + files.size(), fb.currentDir.c_str());
+    }
 
     auto cmpName = [](const FileBrowserEntry& a, const FileBrowserEntry& b) {
         return a.name_utf8 < b.name_utf8;
@@ -582,24 +684,37 @@ void UiController::BeginFileBrowserTextEdit(bool path) {
     fb.editingFileName = !path;
     fb.editingPath = path;
     fb.confirmation = {};
-    m_model.isEditingText = true;
-    m_model.editingMultiline = false;
-    m_model.editingNumeric = false;
-    m_model.editingIsHexColor = false;
-    m_model.editingRowIndex = SIZE_MAX;
-    m_model.Editor().text = path ? fb.currentDir : fb.fileNameBuffer;
-    m_model.Editor().caret = m_model.Editor().text.size();
-    m_model.Editor().anchor = m_model.Editor().caret;
-    m_model.virtualKeyboard.active = OverlayInput::Instance().GetActiveDevice() == InputDevice::Gamepad ||
-                                     (HostConfigStore::Instance().GetSnapshot().force_gamepad_ui || HostConfigStore::Instance().GetSnapshot().force_virtual_keyboard);
-    m_model.virtualKeyboard.shiftOn = false;
     m_model.virtualKeyboard.symbolsOn = m_model.virtualKeyboard.controlOn = false;
     m_model.virtualKeyboard.pressedKey = -1;
-    m_model.virtualKeyboard.selectedRow = 0;
-    m_model.virtualKeyboard.selectedCol = m_model.editingNumeric || m_model.editingIsHexColor ? 0 : 1;
+    m_model.virtualKeyboard.symbolsOn = m_model.virtualKeyboard.controlOn = false;
+    m_model.virtualKeyboard.pressedKey = -1;
+    BeginTextEdit(path ? fb.currentDir : fb.fileNameBuffer, SIZE_MAX, false, false, false, true);
+}
+
+// 开始内置文本编辑：设置编辑模式与目标行、载入文本并把光标放到末尾、按设备打开虚拟键盘，清空撤销历史与滚动后通知输入层。
+// Begin a built-in text edit: configure mode and target, load text, position the caret, initialize keyboard and undo state, then notify input.
+// resetKeyboardCursor 为真时同时复位虚拟键盘的 Shift 与选中键。
+// When resetKeyboardCursor is true, also reset the virtual keyboard's Shift state and selected key.
+void UiController::BeginTextEdit(std::string text, std::size_t rowIndex, bool multiline, bool numeric, bool hexColor,
+                                 bool resetKeyboardCursor) {
+    m_model.isEditingText = true;
+    m_model.editingMultiline = multiline;
+    m_model.editingNumeric = numeric;
+    m_model.editingIsHexColor = hexColor;
+    m_model.editingRowIndex = rowIndex;
+    m_model.Editor().text = std::move(text);
+    m_model.Editor().caret = m_model.Editor().text.size();
+    m_model.Editor().anchor = m_model.Editor().caret;
+    m_model.virtualKeyboard.active = (OverlayInput::Instance().GetActiveDevice() == InputDevice::Gamepad) ||
+                                     (HostConfigStore::Instance().GetSnapshot().force_gamepad_ui || HostConfigStore::Instance().GetSnapshot().force_virtual_keyboard);
+    if (resetKeyboardCursor) {
+        m_model.virtualKeyboard.shiftOn = false;
+        m_model.virtualKeyboard.selectedRow = 0;
+        m_model.virtualKeyboard.selectedCol = m_model.editingNumeric || m_model.editingIsHexColor ? 0 : 1;
+    }
     m_model.Editor().ResetHistory();
     m_model.EditScroll() = {};
-    OverlayInput::Instance().SetTextEditing(true, false);
+    OverlayInput::Instance().SetTextEditing(true, m_model.editingMultiline);
 }
 
 void UiController::CommitFileBrowserDirectory() {
@@ -635,8 +750,16 @@ void UiController::CommitFileBrowserDirectory() {
 // Commit the final file path to the target setting item and close the file browser
 void UiController::CommitFileBrowserPath(const std::string& fullPath) {
     auto& fb = m_model.fileBrowser;
+    // 浏览期间目标项可能已移动或移除：按键重新定位，目标消失则关闭浏览器而不写入其他条目。
+    // The target may have moved or been removed while browsing: re-resolve by key and close without writing another item when gone.
+    if (!ResolveItemByKey(fb.targetModId, fb.targetTabKey, fb.targetItemKey, fb.targetControlType,
+                          fb.targetModIndex, fb.targetTabIndex, fb.targetSecIndex, fb.targetItemIndex)) {
+        CloseFileBrowser();
+        return;
+    }
     if (!ModRegistry::Instance().SetItemTextValue(
-        fb.targetModIndex, fb.targetTabIndex, fb.targetSecIndex, fb.targetItemIndex, fullPath)) {
+        fb.targetModIndex, fb.targetTabIndex, fb.targetSecIndex, fb.targetItemIndex, fullPath,
+        fb.targetModId.c_str(), fb.targetTabKey.c_str(), fb.targetItemKey.c_str())) {
         fb.error_utf8 = I18nManager::Instance().GetText("cmm_file_invalid_name", "Enter a valid file name.");
         return;
     }
@@ -714,6 +837,19 @@ void UiController::CloseDriveMenu() {
     m_model.fileBrowser.driveMenuOpen = false;
 }
 
+void UiController::ClearFontSearch() {
+    auto& fb = m_model.fileBrowser;
+    if (!fb.active || !fb.fontPicker || m_model.imeActive || m_model.imeCandidates.visible) return;
+    if (fb.editingPath) {
+        m_model.Editor().SelectAll();
+        m_model.Editor().EraseSelection();
+        m_model.EditScroll() = {};
+    }
+    fb.fontSearch.clear();
+    fb.currentDir.clear();
+    RefreshFileBrowserEntries();
+}
+
 void UiController::ClearSearchQuery() {
     if (!m_model.search.active || m_model.imeActive || m_model.imeCandidates.visible) return;
     m_model.Editor().SelectAll();
@@ -731,19 +867,7 @@ void UiController::OpenSearchModal() {
     m_model.search.query.clear();
     m_model.search.selectedResult = 0;
     m_model.search.scrollOffset = 0.0f;
-    m_model.isEditingText = true;
-    m_model.editingMultiline = false;
-    m_model.editingNumeric = false;
-    m_model.editingIsHexColor = false;
-    m_model.editingRowIndex = SIZE_MAX;
-    m_model.Editor().text.clear();
-    m_model.Editor().caret = 0;
-    m_model.Editor().anchor = 0;
-    m_model.virtualKeyboard.active = (OverlayInput::Instance().GetActiveDevice() == InputDevice::Gamepad) ||
-                                     (HostConfigStore::Instance().GetSnapshot().force_gamepad_ui || HostConfigStore::Instance().GetSnapshot().force_virtual_keyboard);
-    m_model.Editor().ResetHistory();
-    m_model.EditScroll() = {};
-    OverlayInput::Instance().SetTextEditing(true, false);
+    BeginTextEdit({}, SIZE_MAX, false, false, false, false);
 }
 
 // 跳转到搜索弹窗中选中的结果（模组或指定页签的设置项）并关闭搜索弹窗
@@ -846,7 +970,7 @@ void UiController::CommitTextEdit() {
                 float v = std::stof(m_model.Editor().text);
                 v = std::clamp(v, row.item.min_value, row.item.max_value);
                 OwnedSettingValue val;
-                if (row.item.is_integer || row.item.current_value.type == CRIMSON_VALUE_INT) {
+                if (row.item.is_integer) {
                     // 整数设置项使用 INT 类型存储
                     // Store integer settings as CRIMSON_VALUE_INT
                     val.type = CRIMSON_VALUE_INT;
@@ -859,8 +983,7 @@ void UiController::CommitTextEdit() {
             } catch (...) {
             }
         } else {
-            ModRegistry::Instance().SetItemTextValue(
-                row.mod_index, row.tab_index, row.sec_index, row.item_index, m_model.Editor().text);
+            SetRowText(m_model, row, m_model.Editor().text);
         }
         AutoSaveActiveMod();
     }
@@ -1105,7 +1228,7 @@ void UiController::BuildVirtualKeyboardLayout(const ViewportMetrics& vp) {
         addActionKey(3, 12, 1, VirtualKeyKind::Confirm, lblConfirm);
     }
 
-    const auto& candidates = m_model.imeCandidates;
+    const auto candidates = TsfImeManager::Instance().GetSnapshot(true);
     const bool hasCandidates = candidates.visible && !candidates.candidates.empty();
     // [GameCSS] cdcommon.css:88-92 编辑框单层边线；按用户微软参考把候选嵌入键盘工具栏。
     // [GameCSS] cdcommon.css:88-92 editbox single border; embed candidates in the keyboard toolbar following the user's Microsoft reference.
@@ -1172,7 +1295,18 @@ void UiController::BuildVirtualKeyboardLayout(const ViewportMetrics& vp) {
         const float pageKeyW = toolbarH * 2.0f;
         const float candidateLeft = left + pageKeyW + gap;
         const float candidateRight = right - pageKeyW - gap;
-        const auto items = Widgets::LayoutImeCandidates(m_theme, candidates, candidateRight - candidateLeft, false, gap);
+        auto items = Widgets::LayoutImeCandidates(m_theme, candidates, candidateRight - candidateLeft, false, gap);
+        // [GameCSS] cdcommon_font.css:26 .font-text-minor-white；用户要求键盘候选先按字宽容纳，再均分余量铺满，保留现有 8px 键间距。
+        // [GameCSS] cdcommon_font.css:26 .font-text-minor-white; the requested keyboard candidates fit measured words first, then share spare width while retaining existing 8px key gaps.
+        float usedWidth = items.empty() ? 0.0f : gap * static_cast<float>(items.size() - 1);
+        for (const auto& item : items) usedWidth += item.width;
+        const float spareWidth = std::max(0.0f, candidateRight - candidateLeft - usedWidth);
+        // 补取依据文字的原始宽度，不能被铺满后的宽度阻止；最多多读一个放不下的词以确定停止点。
+        // Refill decisions use original text widths before stretching; at most one word that does not fit is read to determine the stopping point.
+        if (!items.empty() && items.back().index + 1u == candidates.pageStart + candidates.candidates.size() &&
+            candidates.fromTsf && candidates.canLoadMore && spareWidth > gap + 16.0f)
+            OverlayInput::Instance().RequestKeyboardCandidate(candidates.revision);
+        if (!items.empty()) for (auto& item : items) item.width += spareWidth / static_cast<float>(items.size());
         addActionKey(rows, 0, 1, VirtualKeyKind::PreviousCandidatePage, L"");
         vk.keys.back().bounds = {left, gridTop, left + pageKeyW, gridTop + toolbarH};
         if (!items.empty()) vk.keys.back().candidateIndex = items.front().index > items.size()
@@ -1182,7 +1316,7 @@ void UiController::BuildVirtualKeyboardLayout(const ViewportMetrics& vp) {
         for (const auto& item : items) {
             addActionKey(rows, static_cast<float>(column++), 1, VirtualKeyKind::Candidate, item.label);
             vk.keys.back().candidateIndex = item.index;
-            vk.keys.back().bounds = {x, gridTop, x + item.width, gridTop + toolbarH};
+            vk.keys.back().bounds = {x, gridTop, &item == &items.back() ? candidateRight : x + item.width, gridTop + toolbarH};
             x += item.width + gap;
         }
         addActionKey(rows, static_cast<float>(column), 1, VirtualKeyKind::NextCandidatePage, L"");
@@ -1201,6 +1335,13 @@ void UiController::BuildVirtualKeyboardLayout(const ViewportMetrics& vp) {
 void UiController::ActivateVirtualKey(const VirtualKeyCell& cell, std::size_t maxLen) {
     auto& input = OverlayInput::Instance();
     const bool composing = m_model.imeActive || m_model.imeCandidates.visible;
+    if (m_model.imeCandidates.visible && (cell.kind == VirtualKeyKind::MoveLeft || cell.kind == VirtualKeyKind::MoveRight)) {
+        const auto kind = cell.kind == VirtualKeyKind::MoveLeft ? VirtualKeyKind::PreviousCandidatePage : VirtualKeyKind::NextCandidatePage;
+        for (const auto& key : m_model.virtualKeyboard.keys) if (key.kind == kind) {
+            input.BrowseImeCandidate(key.candidateIndex, kind == VirtualKeyKind::PreviousCandidatePage);
+            return;
+        }
+    }
     if (composing) {
         UINT key = 0;
         switch (cell.kind) {
@@ -1425,6 +1566,7 @@ void UiController::ProcessTextEditInput(const ViewportMetrics& vp, const std::ve
             case TextKeyAction::Backspace: editor.Erase(true, ke.ctrlHeld); break;
             case TextKeyAction::Delete:
                 if (m_model.search.active) ClearSearchQuery();
+                else if (m_model.fileBrowser.active && m_model.fileBrowser.fontPicker && m_model.fileBrowser.editingPath) ClearFontSearch();
                 else editor.Erase(false, ke.ctrlHeld);
                 break;
             case TextKeyAction::MoveLeft: editor.MoveHorizontal(true, ke.shiftHeld, ke.ctrlHeld); break;
@@ -1481,6 +1623,8 @@ void UiController::ProcessTextEditInput(const ViewportMetrics& vp, const std::ve
     // Gamepad drives the virtual keyboard (auto-opens if a gamepad nav/activate action arrives while editing)
     for (OverlayAction act : actions) {
         if (m_model.search.active && act==OverlayAction::ResetDefault) { ClearSearchQuery(); continue; }
+        if (m_model.fileBrowser.active && m_model.fileBrowser.fontPicker &&
+            (act == OverlayAction::ResetDefault || act == OverlayAction::ClearSearch)) { ClearFontSearch(); continue; }
         if (!m_model.virtualKeyboard.active &&
             (act == OverlayAction::NavUp || act == OverlayAction::NavDown ||
              act == OverlayAction::NavLeft || act == OverlayAction::NavRight ||
@@ -1508,7 +1652,13 @@ void UiController::ProcessTextEditInput(const ViewportMetrics& vp, const std::ve
         }
         if (act == OverlayAction::ImePreviousPage || act == OverlayAction::ImeNextPage) {
             if (m_model.virtualKeyboard.choosingInputMethod) m_model.virtualKeyboard.inputMethodPage += act == OverlayAction::ImePreviousPage ? -1 : 1;
-            else if (m_model.imeCandidates.visible) OverlayInput::Instance().QueueVirtualKey(act == OverlayAction::ImePreviousPage ? VK_PRIOR : VK_NEXT);
+            else if (m_model.imeCandidates.visible) {
+                const auto kind = act == OverlayAction::ImePreviousPage ? VirtualKeyKind::PreviousCandidatePage : VirtualKeyKind::NextCandidatePage;
+                const auto& keys = m_model.virtualKeyboard.keys;
+                const auto key = std::find_if(keys.begin(), keys.end(), [&](const auto& item) { return item.kind == kind; });
+                if (m_model.virtualKeyboard.active && key != keys.end()) ActivateVirtualKey(*key, maxLen);
+                else OverlayInput::Instance().QueueVirtualKey(act == OverlayAction::ImePreviousPage ? VK_PRIOR : VK_NEXT);
+            }
             else m_model.virtualKeyboard.symbolsOn = !m_model.virtualKeyboard.symbolsOn;
             BuildVirtualKeyboardLayout(vp);
         }
@@ -1651,7 +1801,8 @@ void UiController::ProcessTextEditInput(const ViewportMetrics& vp, const std::ve
         // Modals and ordinary fields share footer routing so outside-click handling cannot swallow cancel or newline actions.
         for (const auto& guide : m_model.keyguides) {
             if (!Widgets::HitTestKeyguide(guide,mouse.x,mouse.y)) continue;
-            if (guide.label == lblNewline) InsertTextAtCaret("\n", maxLen);
+            if (guide.action == OverlayAction::ClearSearch) ClearFontSearch();
+            else if (guide.label == lblNewline) InsertTextAtCaret("\n", maxLen);
             else if (guide.action == OverlayAction::BackOrClose) CancelTextEdit();
             else if (guide.action == OverlayAction::Activate || guide.action == OverlayAction::SaveSettings) CommitTextEdit();
             return;
@@ -1802,7 +1953,9 @@ void UiController::ResetCurrentPageDefaults(const std::string& langCode) {
     // [GameHTML] settingsview.html:205 #OptionPresetKeyguideRestoreSet trigger-sound。
     // [GameHTML] settingsview.html:205 #OptionPresetKeyguideRestoreSet trigger-sound.
     audio::Play(CRIMSON_SOUND_DEFAULT);
-    if (ModRegistry::Instance().ResetToDefaults(m_model.activeModIndex, static_cast<int>(m_model.activeTabIndex))) {
+    const char* tabKey = m_model.activeTabIndex < m_model.tabs.size() ? m_model.tabs[m_model.activeTabIndex].tab_key.c_str() : nullptr;
+    if (ModRegistry::Instance().ResetToDefaults(m_model.activeModIndex, static_cast<int>(m_model.activeTabIndex),
+                                                m_model.activeModId.c_str(), tabKey)) {
         AutoSaveActiveMod();
         m_model.SetStatusBanner(I18nManager::Instance().GetText("cmm_status_reset", "Default settings restored."));
     }
@@ -1816,7 +1969,7 @@ void UiController::SaveCurrentMod(const std::string& langCode) {
     // [GameHTML] settingsview.html:222 #OptionPresetKeyguideApplySet trigger-sound。
     // [GameHTML] settingsview.html:222 #OptionPresetKeyguideApplySet trigger-sound.
     audio::Play(CRIMSON_SOUND_DEFAULT);
-    if (!ModRegistry::Instance().SaveMod(m_model.activeModIndex)) return;
+    if (!ModRegistry::Instance().SaveMod(m_model.activeModIndex, m_model.activeModId.c_str())) return;
     HostConfigStore::Instance().RequestAsyncSave();
     m_model.SetStatusBanner(I18nManager::Instance().GetText("cmm_status_saved", "Settings saved."));
 }
@@ -1855,7 +2008,7 @@ void UiController::AdjustRowValue(DisplayRow& row, int direction) {
                 return;
             }
         }
-        ModRegistry::Instance().InteractWithItem(row.mod_index, row.tab_index, row.sec_index, row.item_index, direction);
+        InteractRow(m_model, row, direction);
         AutoSaveActiveMod();
         return;
     }
@@ -1896,7 +2049,7 @@ void UiController::AdjustRowValue(DisplayRow& row, int direction) {
         d = std::clamp(d, 1, maxD);
         char buf[32]{};
         std::snprintf(buf, sizeof(buf), "%04d-%02d-%02d", y, m, d);
-        ModRegistry::Instance().SetItemTextValue(row.mod_index, row.tab_index, row.sec_index, row.item_index, buf);
+        SetRowText(m_model, row, buf);
         AutoSaveActiveMod();
         return;
     }
@@ -1912,7 +2065,7 @@ void UiController::AdjustRowValue(DisplayRow& row, int direction) {
         else ss = (ss + direction + 60) % 60;
         char buf[32]{};
         std::snprintf(buf, sizeof(buf), "%02d:%02d:%02d", hh, mm, ss);
-        ModRegistry::Instance().SetItemTextValue(row.mod_index, row.tab_index, row.sec_index, row.item_index, buf);
+        SetRowText(m_model, row, buf);
         AutoSaveActiveMod();
         return;
     }
@@ -1942,15 +2095,14 @@ void UiController::AdjustRowValue(DisplayRow& row, int direction) {
             hi = std::clamp(AdvanceNumericStep(hi,row.item.min_value,row.item.max_value,step,direction), lo, row.item.max_value);
         }
         const std::string formatted = crimson::FormatRangeValue(lo, hi, row.item.is_integer);
-        ModRegistry::Instance().SetItemTextValue(row.mod_index, row.tab_index, row.sec_index, row.item_index, formatted);
+        SetRowText(m_model, row, formatted);
         AutoSaveActiveMod();
         return;
     }
 
     if (row.kind == RowKind::Toggle || row.kind == RowKind::Slider || row.kind == RowKind::Number ||
         row.kind == RowKind::Dropdown) {
-        ModRegistry::Instance().InteractWithItem(
-            row.mod_index, row.tab_index, row.sec_index, row.item_index, direction);
+        InteractRow(m_model, row, direction);
         AutoSaveActiveMod();
     }
 }
@@ -1974,10 +2126,12 @@ void UiController::SetSliderFromMouseX(DisplayRow& row, float virtualMouseX) {
         else val.color_val.a = v;
         // [GameHTML] selection.thtml:226,228：拖动只在离散值变化时发声，保持静止不会每帧触发。
         // [GameHTML] selection.thtml:226,228: dragging sounds only when the discrete value changes, never on idle frames.
-        if (std::memcmp(&val.color_val, &row.item.current_value.color_val, sizeof(val.color_val)) != 0)
-            audio::Play(CRIMSON_SOUND_DEFAULT);
-        ModRegistry::Instance().ApplySettingChange(row.mod_id, tabKey, row.item.key, val);
-        AutoSaveActiveMod();
+        // 数值未变化时不回调、不保存；保存推迟到拖动结束
+        // Unchanged values fire no callback and no save; saving is deferred to the end of the drag
+        if (row.item.current_value.type == CRIMSON_VALUE_COLOR &&
+            std::memcmp(&val.color_val, &row.item.current_value.color_val, sizeof(val.color_val)) == 0) return;
+        audio::Play(CRIMSON_SOUND_DEFAULT);
+        if (ModRegistry::Instance().ApplySettingChange(row.mod_id, tabKey, row.item.key, val)) m_sliderDragSavePending = true;
         return;
     }
 
@@ -1985,7 +2139,7 @@ void UiController::SetSliderFromMouseX(DisplayRow& row, float virtualMouseX) {
         const float range = row.item.max_value - row.item.min_value;
         const float v=SnapNumericStep(row.item.min_value+ratio*range,row.item.min_value,row.item.max_value,row.item.step);
         auto newVal = row.item.current_value;
-        if (row.item.is_integer || newVal.type == CRIMSON_VALUE_INT) {
+        if (row.item.is_integer) {
             newVal.type = CRIMSON_VALUE_INT;
             newVal.int_val = static_cast<std::int32_t>(std::lround(v));
         } else {
@@ -1994,11 +2148,13 @@ void UiController::SetSliderFromMouseX(DisplayRow& row, float virtualMouseX) {
         }
         // [GameHTML] selection.thtml:226,228：鼠标与方向输入共享音效，步长未变化时静音。
         // [GameHTML] selection.thtml:226,228: mouse and axis input share sound, with unchanged steps silent.
-        if ((newVal.type == CRIMSON_VALUE_INT && newVal.int_val != row.item.current_value.int_val) ||
-            (newVal.type == CRIMSON_VALUE_FLOAT && newVal.float_val != row.item.current_value.float_val))
-            audio::Play(CRIMSON_SOUND_DEFAULT);
-        ModRegistry::Instance().ApplySettingChange(row.mod_id, tabKey, row.item.key, newVal);
-        AutoSaveActiveMod();
+        // 步长未变化时也不回调、不保存
+        // An unchanged step fires no callback and no save either
+        const auto& cur = row.item.current_value;
+        if (newVal.type == cur.type && ((newVal.type == CRIMSON_VALUE_INT && newVal.int_val == cur.int_val) ||
+            (newVal.type == CRIMSON_VALUE_FLOAT && newVal.float_val == cur.float_val))) return;
+        audio::Play(CRIMSON_SOUND_DEFAULT);
+        if (ModRegistry::Instance().ApplySettingChange(row.mod_id, tabKey, row.item.key, newVal)) m_sliderDragSavePending = true;
         return;
     }
 
@@ -2016,9 +2172,10 @@ void UiController::SetSliderFromMouseX(DisplayRow& row, float virtualMouseX) {
         const std::string formatted = crimson::FormatRangeValue(lo, hi, row.item.is_integer);
         // [GameHTML] selection.thtml:226,228：范围滑块沿用离散变更声。
         // [GameHTML] selection.thtml:226,228: range sliders reuse discrete change feedback.
-        if (formatted != row.item.current_value.str_val) audio::Play(CRIMSON_SOUND_DEFAULT);
-        ModRegistry::Instance().SetItemTextValue(row.mod_index, row.tab_index, row.sec_index, row.item_index, formatted);
-        AutoSaveActiveMod();
+        if (formatted == row.item.current_value.str_val) return;
+        audio::Play(CRIMSON_SOUND_DEFAULT);
+        if (SetRowText(m_model, row, formatted))
+            m_sliderDragSavePending = true;
     }
 }
 
@@ -2103,10 +2260,14 @@ void UiController::ActivateRow(DisplayRow& row, bool dispatchCustomInput) {
                 cm.tab_index = row.tab_index;
                 cm.sec_index = row.sec_index;
                 cm.item_index = row.item_index;
+                cm.mod_id = row.mod_id;
+                cm.tab_key = RowTabKey(m_model, row);
+                cm.item_key = row.item.key;
+                cm.control_type = row.item.control_type;
                 cm.pendingFilePath.clear();
                 break;
             }
-            ModRegistry::Instance().InteractWithItem(row.mod_index, row.tab_index, row.sec_index, row.item_index, 0);
+            InteractRow(m_model, row, 0);
             AutoSaveActiveMod();
             break;
 
@@ -2126,26 +2287,26 @@ void UiController::ActivateRow(DisplayRow& row, bool dispatchCustomInput) {
                     break;
                 }
             }
-            ModRegistry::Instance().InteractWithItem(row.mod_index, row.tab_index, row.sec_index, row.item_index, 0);
+            InteractRow(m_model, row, 0);
             AutoSaveActiveMod();
             break;
 
         case RowKind::Keybind:
             // 键盘绑定：进入仅键盘的录制捕获模式
             // Keyboard binding: start capture in keyboard-only mode
-            ModRegistry::Instance().NotifyItemActivated(row.mod_index, row.tab_index, row.sec_index, row.item_index);
+            NotifyRowActivated(m_model, row);
             m_model.capturingRowIndex = m_model.selectedRowIndex;
             OverlayInput::Instance().StartKeybindCapture(KeybindCaptureMode::KeyboardOnly,
-                ModRegistry::Instance().GetBindingFilter(row.mod_id,m_model.tabs[row.tab_index].tab_key,row.item.key));
+                ModRegistry::Instance().GetBindingFilter(row.mod_id,RowTabKey(m_model, row),row.item.key));
             break;
 
         case RowKind::GamepadBind:
             // 手柄绑定：进入仅手柄的录制捕获模式
             // Gamepad binding: start capture in gamepad-only mode
-            ModRegistry::Instance().NotifyItemActivated(row.mod_index, row.tab_index, row.sec_index, row.item_index);
+            NotifyRowActivated(m_model, row);
             m_model.capturingRowIndex = m_model.selectedRowIndex;
             OverlayInput::Instance().StartKeybindCapture(KeybindCaptureMode::GamepadOnly,
-                ModRegistry::Instance().GetBindingFilter(row.mod_id,m_model.tabs[row.tab_index].tab_key,row.item.key));
+                ModRegistry::Instance().GetBindingFilter(row.mod_id,RowTabKey(m_model, row),row.item.key));
             break;
 
         case RowKind::CustomRow: {
@@ -2156,7 +2317,7 @@ void UiController::ActivateRow(DisplayRow& row, bool dispatchCustomInput) {
         }
 
         case RowKind::ColorHeader: {
-            ModRegistry::Instance().NotifyItemActivated(row.mod_index, row.tab_index, row.sec_index, row.item_index);
+            NotifyRowActivated(m_model, row);
             const std::string key = row.mod_id + ":" + row.item.key;
             // 展开/收起该颜色的 RGBA 通道子行
             // Toggle the expanded RGBA channel sub-rows of this color
@@ -2166,7 +2327,7 @@ void UiController::ActivateRow(DisplayRow& row, bool dispatchCustomInput) {
         }
 
         case RowKind::MultiSelectHeader: {
-            ModRegistry::Instance().NotifyItemActivated(row.mod_index, row.tab_index, row.sec_index, row.item_index);
+            NotifyRowActivated(m_model, row);
             const std::string key = row.mod_id + ":" + row.item.key;
             if (m_model.expandedMultiSelects.contains(key)) m_model.expandedMultiSelects.erase(key);
             else m_model.expandedMultiSelects.insert(key);
@@ -2184,78 +2345,32 @@ void UiController::ActivateRow(DisplayRow& row, bool dispatchCustomInput) {
             break;
 
         case RowKind::FilePath:
-            ModRegistry::Instance().NotifyItemActivated(row.mod_index, row.tab_index, row.sec_index, row.item_index);
+            NotifyRowActivated(m_model, row);
             OpenFileBrowserForRow(row);
             break;
 
         case RowKind::Number:
-            ModRegistry::Instance().NotifyItemActivated(row.mod_index, row.tab_index, row.sec_index, row.item_index);
-            m_model.isEditingText = true;
-            m_model.editingMultiline = false;
-            m_model.editingNumeric = true;
-            m_model.editingIsHexColor = false;
-            m_model.editingRowIndex = m_model.selectedRowIndex;
-            m_model.Editor().text = FormatItemValueText(row.item);
-            m_model.Editor().caret = m_model.Editor().text.size();
-            m_model.Editor().anchor = m_model.Editor().caret;
-            m_model.virtualKeyboard.active = (OverlayInput::Instance().GetActiveDevice() == InputDevice::Gamepad) ||
-                                             (HostConfigStore::Instance().GetSnapshot().force_gamepad_ui || HostConfigStore::Instance().GetSnapshot().force_virtual_keyboard);
-            m_model.virtualKeyboard.shiftOn = false;
-            m_model.virtualKeyboard.selectedRow = 0;
-            m_model.virtualKeyboard.selectedCol = m_model.editingNumeric || m_model.editingIsHexColor ? 0 : 1;
-            m_model.Editor().ResetHistory();
-            m_model.EditScroll() = {};
-            OverlayInput::Instance().SetTextEditing(true, false);
+            NotifyRowActivated(m_model, row);
+            BeginTextEdit(FormatItemValueText(row.item), m_model.selectedRowIndex, false, true, false, true);
             break;
 
         case RowKind::Date:
         case RowKind::Time:
-            ModRegistry::Instance().NotifyItemActivated(row.mod_index, row.tab_index, row.sec_index, row.item_index);
+            NotifyRowActivated(m_model, row);
             // 手柄/键盘按下确认键：循环切换 年/月/日 或 时/分/秒 当前调节的分段（绝非文本输入框，保证手柄完全可控）
             // Gamepad/keyboard activate: cycle the active segment (Year/Month/Day or Hour/Minute/Second) (never an edit box, fully gamepad-controllable)
             m_model.activeSegment = (m_model.activeSegment + 1u) % 3u;
             break;
 
         case RowKind::Text:
-            ModRegistry::Instance().NotifyItemActivated(row.mod_index, row.tab_index, row.sec_index, row.item_index);
-            m_model.isEditingText = true;
-            m_model.editingMultiline = row.is_multiline_text;
-            m_model.editingNumeric = false;
-            m_model.editingIsHexColor = false;
-            m_model.editingRowIndex = m_model.selectedRowIndex;
-            m_model.Editor().text = row.item.current_value.str_val;
-            m_model.Editor().caret = m_model.Editor().text.size();
-            m_model.Editor().anchor = m_model.Editor().caret;
-            m_model.EditScroll().y = 0.0f;
+            NotifyRowActivated(m_model, row);
             m_model.multilineModal.active = row.is_multiline_text;
             m_model.multilineModal.title_utf8 = row.title_utf8;
-            m_model.virtualKeyboard.active = (OverlayInput::Instance().GetActiveDevice() == InputDevice::Gamepad) ||
-                                             (HostConfigStore::Instance().GetSnapshot().force_gamepad_ui || HostConfigStore::Instance().GetSnapshot().force_virtual_keyboard);
-            m_model.virtualKeyboard.shiftOn = false;
-            m_model.virtualKeyboard.selectedRow = 0;
-            m_model.virtualKeyboard.selectedCol = m_model.editingNumeric || m_model.editingIsHexColor ? 0 : 1;
-            m_model.Editor().ResetHistory();
-            m_model.EditScroll() = {};
-            OverlayInput::Instance().SetTextEditing(true, m_model.editingMultiline);
+            BeginTextEdit(row.item.current_value.str_val, m_model.selectedRowIndex, row.is_multiline_text, false, false, true);
             break;
 
         case RowKind::ColorHex:
-            m_model.isEditingText = true;
-            m_model.editingMultiline = false;
-            m_model.editingNumeric = false;
-            m_model.editingIsHexColor = true;
-            m_model.editingRowIndex = m_model.selectedRowIndex;
-            m_model.Editor().text = FormatItemValueText(row.item);
-            m_model.Editor().caret = m_model.Editor().text.size();
-            m_model.Editor().anchor = m_model.Editor().caret;
-            m_model.virtualKeyboard.active = (OverlayInput::Instance().GetActiveDevice() == InputDevice::Gamepad) ||
-                                             (HostConfigStore::Instance().GetSnapshot().force_gamepad_ui || HostConfigStore::Instance().GetSnapshot().force_virtual_keyboard);
-            m_model.virtualKeyboard.shiftOn = false;
-            m_model.virtualKeyboard.selectedRow = 0;
-            m_model.virtualKeyboard.selectedCol = m_model.editingNumeric || m_model.editingIsHexColor ? 0 : 1;
-            m_model.Editor().ResetHistory();
-            m_model.EditScroll() = {};
-            OverlayInput::Instance().SetTextEditing(true, false);
+            BeginTextEdit(FormatItemValueText(row.item), m_model.selectedRowIndex, false, false, true, true);
             break;
 
         default:
@@ -2540,6 +2655,17 @@ void UiController::ComputeLayout(const ViewportMetrics& vp, InputDevice dev, con
     {
         std::vector<VisibleItemRecord> visibleRecs;
         const std::string curTabKey = (m_model.activeTabIndex < m_model.tabs.size()) ? m_model.tabs[m_model.activeTabIndex].tab_key : "";
+        // 悬停行与渲染帧的命中规则一致：鼠标所在的第一个可聚焦行
+        // The hovered row follows the render frame's hit rule: the first focusable row under the mouse
+        std::size_t hoveredRow = SIZE_MAX;
+        if (m_frameMouse.valid) {
+            for (std::size_t i = 0; i < m_model.rows.size(); ++i) {
+                if (m_model.rows[i].IsFocusable() && PointInRect(m_frameMouse.x, m_frameMouse.y, m_model.rows[i].bounds)) {
+                    hoveredRow = i;
+                    break;
+                }
+            }
+        }
         for (std::size_t i = 0; i < m_model.rows.size(); ++i) {
             const auto& r = m_model.rows[i];
             if (r.bounds.bottom > r.bounds.top && r.bounds.bottom >= listTop && r.bounds.top <= listBottom) {
@@ -2549,7 +2675,7 @@ void UiController::ComputeLayout(const ViewportMetrics& vp, InputDevice dev, con
                     r.bounds.top,
                     r.bounds.bottom,
                     (i == m_model.selectedRowIndex),
-                    false
+                    (i == hoveredRow)
                 });
             }
         }
@@ -2809,8 +2935,8 @@ void UiController::ComputeLayout(const ViewportMetrics& vp, InputDevice dev, con
             {close.first,close.second,lblClose,OverlayAction::BackOrClose,{}}};
         Widgets::LayoutModalKeyguides(m_theme,bar,m_model.search.panelBounds);
     } else if (m_model.fileBrowser.active) {
-        // [GameHTML] modalmessage.thtml:34-60：文件页仅保留就地操作；盘符弹窗复用搜索的按键区，避免底栏重复。
-        // [GameHTML] modalmessage.thtml:34-60: retain local file actions only; the drive modal shares search's action area without a duplicate footer.
+        // [GameHTML] settingsview.html:196 #KeyMapKeyGuide、keyguide.thtml:49-63：保留导航提示，仅省略与右侧重复的确认和取消。
+        // [GameHTML] settingsview.html:196 #KeyMapKeyGuide, keyguide.thtml:49-63: retain navigation guides and omit only confirmation and cancellation duplicated on the right.
         auto& fb = m_model.fileBrowser;
         fb.driveActions.keyguides.clear();
         if (fb.driveMenuOpen) {
@@ -2818,6 +2944,43 @@ void UiController::ComputeLayout(const ViewportMetrics& vp, InputDevice dev, con
             fb.driveActions.keyguides = {{select.first, select.second, lblSelect, OverlayAction::Activate, {}},
                 {cancel.first, cancel.second, lblCancel, OverlayAction::BackOrClose, {}}};
             Widgets::LayoutModalKeyguides(m_theme, fb.driveActions, fb.driveMenuBounds);
+        } else {
+            if (!m_model.isEditingText) {
+                const auto search = makeKey('V', 7);
+                const auto searchLabel = Utf8ToWide(I18nManager::Instance().GetText(
+                    fb.fontPicker ? "cmm_font_search" : "cmm_file_drives", fb.fontPicker ? "Search Fonts" : "Drives"));
+                m_model.keyguides.push_back({search.first, search.second, searchLabel, OverlayAction::Search, {}});
+                if (!fb.fontPicker) {
+                    const auto parent = makeKey('A', 2), path = makeKey(VK_F2, 6), select = makeKey('F', 14);
+                    m_model.keyguides.push_back({parent.first, parent.second,
+                        Utf8ToWide(I18nManager::Instance().GetText("cmm_key_parent", "Parent Folder")), OverlayAction::NavLeft, {}});
+                    m_model.keyguides.push_back({path.first, path.second,
+                        Utf8ToWide(I18nManager::Instance().GetText("cmm_file_path", "Path")), OverlayAction::EditPath, {}});
+                    m_model.keyguides.push_back({select.first, select.second, lblSelect, OverlayAction::Activate, {}});
+                    if (fb.mode != CRIMSON_FILE_SELECT_FOLDER) {
+                        const auto name = makeKey('R', 15);
+                        m_model.keyguides.push_back({name.first, name.second,
+                            Utf8ToWide(I18nManager::Instance().GetText("cmm_file_name", "File Name")), OverlayAction::ResetDefault, {}});
+                    }
+                }
+            } else if (m_model.virtualKeyboard.active) {
+                const auto input = makeKey(VK_RETURN, 12), backspace = makeKey(VK_BACK, 14);
+                m_model.keyguides.push_back({input.first, input.second,
+                    Utf8ToWide(I18nManager::Instance().GetText("cmm_vk_input", "Input")), OverlayAction::None, {}});
+                m_model.keyguides.push_back({backspace.first, backspace.second,
+                    Utf8ToWide(I18nManager::Instance().GetText("cmm_vk_backspace", "Backspace")), OverlayAction::None, {}});
+                if (!fb.fontPicker) {
+                    const auto shift = makeKey(VK_SHIFT, 15);
+                    m_model.keyguides.push_back({shift.first, shift.second,
+                        Utf8ToWide(I18nManager::Instance().GetText("cmm_vk_shift", "Shift")), OverlayAction::None, {}});
+                }
+            }
+            // [GameHTML] keyguide.thtml:49-63 #KeyGuideButtonIcon：字体搜索与 V 搜索共用 Del、手柄 Y 及可点击清空提示。
+            // [GameHTML] keyguide.thtml:49-63 #KeyGuideButtonIcon: font search shares Del, gamepad Y and a clickable clear guide with V search.
+            if (fb.fontPicker) {
+                const auto clear = makeKey(VK_DELETE, 15);
+                m_model.keyguides.push_back({clear.first, clear.second, lblClear, OverlayAction::ClearSearch, {}});
+            }
         }
     } else if (m_model.isEditingText) {
         // 文本编辑态：虚拟键盘激活时显示完整手柄操作提示，否则显示标准保存/换行/取消
@@ -3228,8 +3391,7 @@ bool UiController::ProcessInputsCore(const ViewportMetrics& vp, const std::vecto
                             // [GameHTML] inputcustomizingview.html:270 #InputCustomizingKeyguideEraseSet clears bindings.
                             audio::Play(CRIMSON_SOUND_DEFAULT);
                             const auto& row = m_model.rows[m_model.capturingRowIndex];
-                            ModRegistry::Instance().SetItemTextValue(
-                                row.mod_index, row.tab_index, row.sec_index, row.item_index, "");
+                            SetRowText(m_model, row, "");
                             AutoSaveActiveMod();
                         }
                         OverlayInput::Instance().CancelKeybindCapture();
@@ -3253,8 +3415,7 @@ bool UiController::ProcessInputsCore(const ViewportMetrics& vp, const std::vecto
                     b.modifiers = mod;
                     b.code = mouse.rightClicked ? VK_RBUTTON : VK_LBUTTON;
                     if (!OverlayInput::Instance().AcceptsCapturedBinding(false,b.code)) return true;
-                    ModRegistry::Instance().SetItemTextValue(
-                        row.mod_index, row.tab_index, row.sec_index, row.item_index, crimson::SerializeBinding(b));
+                    SetRowText(m_model, row, crimson::SerializeBinding(b));
                     AutoSaveActiveMod();
                     OverlayInput::Instance().CancelKeybindCapture();
                     m_model.capturingRowIndex = SIZE_MAX;
@@ -3280,8 +3441,7 @@ bool UiController::ProcessInputsCore(const ViewportMetrics& vp, const std::vecto
             else if (res.bindingStr.empty()) audio::Play(CRIMSON_SOUND_DEFAULT);
             if (res.completed && m_model.capturingRowIndex < m_model.rows.size()) {
                 const auto& row = m_model.rows[m_model.capturingRowIndex];
-                ModRegistry::Instance().SetItemTextValue(
-                    row.mod_index, row.tab_index, row.sec_index, row.item_index, res.bindingStr);
+                SetRowText(m_model, row, res.bindingStr);
                 AutoSaveActiveMod();
             }
             m_model.capturingRowIndex = SIZE_MAX;
@@ -3425,7 +3585,11 @@ bool UiController::ProcessInputsCore(const ViewportMetrics& vp, const std::vecto
                     openDriveMenu();
                     return true;
                 case OverlayAction::ResetDefault:
-                    BeginFileNameEdit();
+                    if (fb.fontPicker) ClearFontSearch();
+                    else BeginFileNameEdit();
+                    return true;
+                case OverlayAction::ClearSearch:
+                    ClearFontSearch();
                     return true;
                 // L3 在文件浏览器仍编辑路径；H 不触发文件操作。
                 // L3 still edits the path in the file browser; H does not trigger a file action.
@@ -3496,6 +3660,7 @@ bool UiController::ProcessInputsCore(const ViewportMetrics& vp, const std::vecto
                         if (kg.action == OverlayAction::BackOrClose) { CloseFileBrowser(); return true; }
                         if (kg.action == OverlayAction::SaveSettings) { CommitFileBrowserSelection(); return true; }
                         if (kg.action == OverlayAction::Search) { openDriveMenu(); return true; }
+                        if (kg.action == OverlayAction::ClearSearch) { ClearFontSearch(); return true; }
                         if (kg.action == OverlayAction::ResetDefault) { BeginFileNameEdit(); return true; }
                         if (kg.action == OverlayAction::EditPath) { BeginFileBrowserTextEdit(true); m_model.Editor().SelectAll(); return true; }
                         if (kg.action == OverlayAction::NavLeft) { goParentDir(); return true; }
@@ -3749,19 +3914,7 @@ bool UiController::ProcessInputsCore(const ViewportMetrics& vp, const std::vecto
         // Clicking the search bar restores text focus.
         if (PointInRect(mouse.x, mouse.y, m_model.search.barBounds)) {
             m_model.search.editing = true;
-            m_model.isEditingText = true;
-            m_model.editingMultiline = false;
-            m_model.editingNumeric = false;
-            m_model.editingIsHexColor = false;
-            m_model.editingRowIndex = SIZE_MAX;
-            m_model.Editor().text = m_model.search.query;
-            m_model.Editor().caret = m_model.Editor().text.size();
-            m_model.Editor().anchor = m_model.Editor().caret;
-            m_model.virtualKeyboard.active = (OverlayInput::Instance().GetActiveDevice() == InputDevice::Gamepad) ||
-                                             (HostConfigStore::Instance().GetSnapshot().force_gamepad_ui || HostConfigStore::Instance().GetSnapshot().force_virtual_keyboard);
-            m_model.Editor().ResetHistory();
-            m_model.EditScroll() = {};
-            OverlayInput::Instance().SetTextEditing(true, false);
+            BeginTextEdit(m_model.search.query, SIZE_MAX, false, false, false, false);
             return true;
         }
 
@@ -3889,10 +4042,7 @@ bool UiController::ProcessInputsCore(const ViewportMetrics& vp, const std::vecto
         if (mouse.leftDown && m_model.draggedRowIndex < m_model.rows.size()) {
             SetSliderFromMouseX(m_model.rows[m_model.draggedRowIndex], mouse.x);
         }
-        if (mouse.leftReleased || !mouse.leftDown) {
-            m_model.isDraggingSlider = false;
-            m_model.draggedRowIndex = SIZE_MAX;
-        }
+        if (mouse.leftReleased || !mouse.leftDown) EndSliderDrag();
     }
 
     if (m_model.isDraggingScrollbar) {
@@ -3918,6 +4068,7 @@ bool UiController::ProcessInputsCore(const ViewportMetrics& vp, const std::vecto
 bool UiController::RenderFrame(ID2D1RenderTarget* dc, float screenWidth, float screenHeight,
                                const std::string& currentLanguage) {
     if (!dc || screenWidth <= 0.0f || screenHeight <= 0.0f) return true;
+    if (!FontLoader::Instance().IsReady()) return true;
 
     m_theme.EnsureResources(dc, m_dwriteFactory, m_selfModule, currentLanguage);
 
@@ -4008,7 +4159,7 @@ bool UiController::RenderFrame(ID2D1RenderTarget* dc, float screenWidth, float s
         m_model.savePrompt.active = m_model.confirmModal.active = m_model.fileBrowser.active = false;
         m_customPageKey = pageKey;
     }
-    m_model.Rebuild(currentLanguage);
+    RebuildModel(currentLanguage);
     ComputeLayout(vp, dev, currentLanguage);
 
     bool closeRequested = false;
@@ -4042,7 +4193,7 @@ bool UiController::RenderFrame(ID2D1RenderTarget* dc, float screenWidth, float s
 
         // 输入可能改变了模型（选中行、页签等），重新构建并再次计算布局
         // Input may have changed the model (selection, tab, ...), so rebuild and recompute the layout again
-        m_model.Rebuild(currentLanguage);
+        RebuildModel(currentLanguage);
         updateKeyboardViewport();
         ComputeLayout(vp, dev, currentLanguage);
         if (!wasEditing && m_model.isEditingText && virtualMouse.leftClicked && m_model.editingRowIndex < m_model.rows.size() && !m_model.multilineModal.active) {
@@ -4310,8 +4461,9 @@ bool UiController::RenderFrame(ID2D1RenderTarget* dc, float screenWidth, float s
         // 全屏原生风格文件浏览器页面：直接替换设置列表，保持与游戏设置页一致的全屏两栏视觉
         // Full-screen native file browser page: replaces the settings list with matching full-screen two-column layout
         renderWithFade(getModalAlpha(5), [&] { Widgets::RenderFileBrowserModal(baseContext); });
-        // [GameHTML] keyguide.thtml:49-63：按用户要求仅显示右侧操作组，隐藏最底部整排提示及其渐变背景。
-        // [GameHTML] keyguide.thtml:49-63: show only the right-side actions as requested, hiding the entire footer and its gradient background.
+        // [GameHTML] settingsview.html:196 #KeyMapKeyGuide：底栏显示非重复的导航与搜索操作。
+        // [GameHTML] settingsview.html:196 #KeyMapKeyGuide: the footer displays navigation and search actions without duplicates.
+        Widgets::RenderKeyguideBar(footerContext);
     } else {
         Widgets::RenderChromeAndTabbar(baseContext);
         const float tabListAlpha = 0.35f + 0.65f * (1.0f - (1.0f - tabInProgress) * (1.0f - tabInProgress));
@@ -4325,6 +4477,7 @@ bool UiController::RenderFrame(ID2D1RenderTarget* dc, float screenWidth, float s
     if (m_modalExits[5].model) renderWithFade(getModalAlpha(5), [&] {
         auto modal=modalContext(5);
         Widgets::RenderFileBrowserModal(modal);
+        Widgets::RenderKeyguideBar(modal);
     });
     float dimAlpha = 0.0f;
     for (int id : {1, 2, 3, 4, 6}) if ((modalMask & (1u << id)) || m_modalExits[id].model) dimAlpha = std::max(dimAlpha, getModalAlpha(id));
@@ -4415,9 +4568,10 @@ std::uint32_t UiController::DrawExternalTextEditor(const std::shared_ptr<Externa
     const float fontSize = field->style.font_size > 0 ? field->style.font_size : 24.0f;
     if (!field->format || field->resolvedFamily != family || field->resolvedFontSize != fontSize) {
         field->format.Reset();
-        m_dwriteFactory->CreateTextFormat(family.c_str(), field->fontFamily.empty() ? FontLoader::Instance().GetFontCollection() : nullptr,
+        m_dwriteFactory->CreateTextFormat(family.c_str(), field->fontFamily.empty() ? FontLoader::Instance().GetFontCollection().Get() : nullptr,
             DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, fontSize, L"", &field->format);
         if (!field->format) return 0;
+        FontLoader::Instance().ApplyFontFallback(field->format.Get());
         field->format->SetWordWrapping(field->multiline ? DWRITE_WORD_WRAPPING_WRAP : DWRITE_WORD_WRAPPING_NO_WRAP);
         field->format->SetParagraphAlignment(field->multiline ? DWRITE_PARAGRAPH_ALIGNMENT_NEAR : DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
         field->resolvedFamily = family; field->resolvedFontSize = fontSize;

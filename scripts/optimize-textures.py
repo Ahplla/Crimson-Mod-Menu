@@ -81,7 +81,8 @@ def main():
     args = parser.parse_args()
     resource_dir = ROOT / "src" / "resources"
     script = (resource_dir / "cmm_resources.rc").read_text(encoding="utf-8")
-    paths = list(dict.fromkeys(re.findall(r'^\s*\w+\s+RCDATA\s+"([^"]+)"', script, re.MULTILINE)))
+    paths = [path for path in dict.fromkeys(re.findall(r'^\s*\w+\s+RCDATA\s+"([^"]+)"', script, re.MULTILINE))
+             if Path(path).suffix.lower() == ".png"]
     if not paths:
         raise ValueError("No embedded textures found")
     before = after = 0

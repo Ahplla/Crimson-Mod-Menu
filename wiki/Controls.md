@@ -102,7 +102,7 @@ For a table with two columns and three rows, supply six cells in this order: row
 
 ## Table cell text colors
 
-CrimsonModMenu_SetTableCellStyles is an optional export available separately from the v1 function table. Resolve it as CrimsonModMenuSetTableCellStylesFn. It lets a mod color individual data cells, such as the status column of a diagnostics table, while retaining wrapping and the standard text shadow.
+set_table_cell_styles belongs to CrimsonModMenuApiV1. Check CRIMSON_API_HAS(api, set_table_cell_styles) before use. It lets a mod color individual data cells, such as the status column of a diagnostics table, while retaining wrapping and the standard text shadow.
 
 | Parameter | Meaning |
 | --- | --- |

@@ -31,30 +31,18 @@ int TestUiAudio() {
 #define AUDIO_CHECK(x) do { if (!(x)) { std::printf("[FAIL] audio line %d: %s\n", __LINE__, #x); return 1; } } while (false)
     using namespace cmm;
     using namespace cmm::ui;
-    std::array<unsigned char, sizeof(CrimsonAudioApiV1)+16> output;
-    output.fill(0xa5);
-    const auto unchanged = output;
-    AUDIO_CHECK(!CrimsonModMenu_GetAudioApi(2, output.data(), static_cast<uint32_t>(output.size())));
-    AUDIO_CHECK(output == unchanged);
-    for (unsigned size = 0; size < sizeof(CrimsonAudioApiV1); ++size) {
-        AUDIO_CHECK(!CrimsonModMenu_GetAudioApi(1, output.data(), size));
-        AUDIO_CHECK(output == unchanged);
-    }
-    AUDIO_CHECK(!CrimsonModMenu_GetAudioApi(1, nullptr, sizeof(CrimsonAudioApiV1)));
-    AUDIO_CHECK(CrimsonModMenu_GetAudioApi(1, output.data(), static_cast<uint32_t>(output.size())));
-    for (unsigned i = sizeof(CrimsonAudioApiV1); i < output.size(); ++i) AUDIO_CHECK(output[i] == 0xa5);
-    CrimsonAudioApiV1 api{};
-    AUDIO_CHECK(crimson::LoadAudioApi(api));
-    AUDIO_CHECK(!crimson::LoadAudioApi(api, nullptr) && !api.play);
-    AUDIO_CHECK(crimson::LoadAudioApi(api));
-    AUDIO_CHECK(!api.play(CRIMSON_SOUND_COUNT, 1));
-    AUDIO_CHECK(!api.play(0, -1) && !api.play(0, 1.01f));
-    AUDIO_CHECK(!api.play(0, std::numeric_limits<float>::quiet_NaN()));
-    AUDIO_CHECK(!api.play(0, std::numeric_limits<float>::infinity()));
-    AUDIO_CHECK(!api.play_event(nullptr,1) && !api.play_event("not_an_embedded_event",1));
-    AUDIO_CHECK(!api.event_name(CRIMSON_SOUND_COUNT));
-    AUDIO_CHECK(api.play_event("none",1) && api.play(CRIMSON_SOUND_SILENT,1));
-    AUDIO_CHECK(!audio::Available() && !api.play(CRIMSON_SOUND_DEFAULT,1));
+    CrimsonModMenuApiV1 api{};
+    AUDIO_CHECK(crimson::LoadApi(api));
+    AUDIO_CHECK(!crimson::LoadApi(api,nullptr) && !api.play_ui_sound);
+    AUDIO_CHECK(crimson::LoadApi(api) && CRIMSON_API_HAS(api,ui_sound_event_name));
+    AUDIO_CHECK(!api.play_ui_sound(CRIMSON_SOUND_COUNT, 1));
+    AUDIO_CHECK(!api.play_ui_sound(0, -1) && !api.play_ui_sound(0, 1.01f));
+    AUDIO_CHECK(!api.play_ui_sound(0, std::numeric_limits<float>::quiet_NaN()));
+    AUDIO_CHECK(!api.play_ui_sound(0, std::numeric_limits<float>::infinity()));
+    AUDIO_CHECK(!api.play_ui_event(nullptr,1) && !api.play_ui_event("not_an_embedded_event",1));
+    AUDIO_CHECK(!api.ui_sound_event_name(CRIMSON_SOUND_COUNT));
+    AUDIO_CHECK(api.play_ui_event("none",1) && api.play_ui_sound(CRIMSON_SOUND_SILENT,1));
+    AUDIO_CHECK(!audio::Available() && !api.play_ui_sound(CRIMSON_SOUND_DEFAULT,1));
 
     // 原始导出帧数来自 CDKit，不使用播放实现自身生成预期结果。
     // Expected export frame counts come from CDKit, independently of the playback implementation.
@@ -76,7 +64,7 @@ int TestUiAudio() {
     struct Restore { ~Restore() { audio::SetTestSink(nullptr); } } restore;
     audio::SetTestSink(Capture);
     events.clear();
-    for (unsigned i = 0; i < CRIMSON_SOUND_COUNT; ++i) AUDIO_CHECK(api.play_event(api.event_name(i),0.5f));
+    for (unsigned i = 0; i < CRIMSON_SOUND_COUNT; ++i) AUDIO_CHECK(api.play_ui_event(api.ui_sound_event_name(i),0.5f));
     AUDIO_CHECK(events.size() == CRIMSON_SOUND_COUNT-1);
     events.clear();
     UiController controller;

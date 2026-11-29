@@ -1,52 +1,40 @@
 # Versions and Compatibility
 
-## Documentation baseline
+## Version dimensions
 
 | Version dimension | Value | Meaning |
 | --- | --- | --- |
 | Product version | 1.0.0 | Crimson Mod Menu product identity covered by this edition |
-| API version | 1 | Function table selected through CrimsonModMenu_GetApi |
+| API version | 1 | The single function table obtained through CrimsonModMenu_GetApi |
 | Registration ABI version | 1 | Value supplied in CrimsonModRegistration.abi_version |
-| Function table | CrimsonModMenuApiV1 | Complete set of 24 v1 operations |
+| Function table | CrimsonModMenuApiV1 | 47 operations covering every public feature |
 
-These are separate version dimensions. A participating mod also has its own mod_version string. API compatibility is determined by negotiation and matching data layouts.
+These dimensions are separate. A participating mod also has its own mod_version string. Audio, hotkeys, fonts, charts, Toasts and persistence use the same table and API version as settings and overlays.
 
 ## CrimsonModMenu_GetApi
 
-The entry point accepts uint32_t api_version, void* out_api, and uint32_t out_size, and returns int. Resolve it using CrimsonModMenuGetApiFn.
+The entry point accepts uint32_t api_version, void* out_api and uint32_t out_size, and returns int. Resolve it using CrimsonModMenuGetApiFn. Zero the destination before requesting CRIMSON_MOD_MENU_API_VERSION_1 and sizeof(CrimsonModMenuApiV1).
 
-A successful request returns 1 and copies the complete requested table, including api_version and struct_size. Storage must hold the complete table. Any additional tail space remains unchanged.
+Success returns 1. api_version is 1 and struct_size reports the number of bytes copied. On Windows x64, the full current table is 384 bytes. The original 24 operations occupy a 200 byte prefix, which remains accepted. Shorter tables contain complete members from the start of the same table. Capacity between 200 and 384 bytes must end on an eight byte member boundary. A capacity of at least 384 bytes receives the current complete table, leaving any additional tail space unchanged.
 
-An unsupported version, null output pointer, or insufficient capacity returns 0 and leaves the output unchanged. Initialize the destination before querying and use it after a successful result.
+An unsupported version, null destination, capacity below 200 bytes or incomplete member boundary returns 0 and leaves the destination unchanged. Use the result only after successful negotiation and validation. Keep all returned pointers valid by keeping the host loaded.
 
-The supported request in this edition is CRIMSON_MOD_MENU_API_VERSION_1. The registration uses CRIMSON_MOD_SETTINGS_ABI_VERSION. Both constants equal 1.
+## Capability checks
 
-## ABI requirements
+An older host can return a shorter version 1 table. Check that the version is 1, struct_size fits the allocated destination, the size covers the base prefix and every advertised function pointer is nonnull. A member beyond struct_size is unavailable even if the destination contained an old pointer before the query. Zero initialization prevents stale values in that tail.
 
-Use Windows x64 data layout and the standard ABI alignment. Fill registration.struct_size with sizeof(CrimsonModRegistration); the host requires the exact registration size for this contract. Set reserved fields to zero.
+CRIMSON_API_HAS(api, member) checks the returned size and the member pointer before use. For example, CRIMSON_API_HAS(api, show_toast) determines whether that connection supports Toasts. All capabilities come from the same negotiation. The C++ LoadApi helper performs validation and clears output on failure; Client::Connect reuses its result for every feature.
 
-Each API table belongs to its requested version. Verify the returned version and size before using its members. Future API versions can define their own types and negotiation values while maintaining explicit compatibility choices.
+Use a textual description when charts are unavailable, keep the mod's own saving when host persistence is unavailable, and skip optional notifications or sounds when their members are absent. A feature whose availability is essential should report the unsupported capability during initialization.
 
-## Loading and reloading
+## Registration ABI
 
-The copied function pointers remain valid while the host is loaded. The table itself is a copy held by the caller, and the caller coordinates its lifetime with the host. Stop host calls before host unload and acquire a fresh table after reload.
+Use Windows x64 data layout and standard alignment. Set registration.abi_version to CRIMSON_MOD_SETTINGS_ABI_VERSION and registration.struct_size to sizeof(CrimsonModRegistration); the registration requires an exact structure size. Set reserved fields to zero.
 
-The C++ connection helper validates all 24 v1 function pointers. Delayed initialization can retry the same negotiation once the host becomes available.
+The API version and registration ABI both remain 1. A shorter supported API table does not change registration fields or the meaning of an existing member.
 
-## Optional exports
+## Loading and cleanup
 
-CrimsonModMenu_GetAudioApi negotiates CrimsonAudioApiV1, audio API version 1. Main API version 1 and registration ABI version 1 retain their layouts. Check extension support and handle playback acceptance separately from device readiness. [Audio](Audio.md) documents the catalogue, parameters, and lifecycle.
+The caller owns its copied table, and every function pointer is valid only while the host remains loaded. Coordinate worker calls, callbacks and cleanup with that lifetime. Stop calls before host unload and acquire a fresh table after reload. Use unregister_mod to end one mod's registration. CrimsonModMenu_Shutdown belongs to the host lifecycle and is not a mod cleanup operation.
 
-CrimsonModMenu_GetHotkeyApi negotiates the optional CrimsonHotkeyApiV1 extension, version 1. Main API version 1 and registration ABI version 1 retain their layouts. Check extension availability before registering [hotkey listeners](Hotkeys.md).
-
-CrimsonModMenu_CopyGameFont and CrimsonModMenu_GameFontRevision are resolved separately. Their availability can be checked independently of API version 1. [Fonts](Fonts.md) explains the extension's result and ownership rules.
-
-CrimsonModMenu_OverlayState is an optional layer state query resolved separately from the table. [Overlays](Overlays.md) describes its three result values.
-
-CrimsonModMenu_Shutdown is a host lifecycle operation. A participating mod uses unregister_mod to end its own integration.
-
-## Feature coverage
-
-This edition covers mod metadata, localized tabs, 24 control types, binding filters, runtime content updates, custom pages and rows, overlay layers, text drawing, interactive editors, and queued dialogs. Use capability checks for optional exports and the documented version contract for table operations.
-
-When preparing a mod update, verify connection, registration, settings round trips, save behavior, callback cleanup, and any optional extensions the mod uses. Keep the mod's declared compatibility aligned with the version actually validated.
+Verify connection, capability handling, registration, settings round trips, save behavior, callback cleanup and every feature your mod uses. Keep the mod's compatibility declaration aligned with the host versions actually validated.

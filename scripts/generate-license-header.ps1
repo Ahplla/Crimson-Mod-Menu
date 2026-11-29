@@ -10,7 +10,9 @@ param(
 
 $ErrorActionPreference = "Stop"
 $resolvedInput = (Resolve-Path -LiteralPath $InputPath).Path
-$bytes = [System.IO.File]::ReadAllBytes($resolvedInput)
+# 只嵌入第三方声明与游戏资源归属，项目自身的许可正文随分发包单独提供。
+# Embed only third party notices and game asset attribution; the project's own license texts ship separately with the distribution.
+[byte[]]$bytes = [System.IO.File]::ReadAllBytes($resolvedInput)
 $outputDirectory = [System.IO.Path]::GetDirectoryName([System.IO.Path]::GetFullPath($OutputPath))
 if (-not (Test-Path -LiteralPath $outputDirectory)) {
     [System.IO.Directory]::CreateDirectory($outputDirectory) | Out-Null
@@ -19,8 +21,8 @@ if (-not (Test-Path -LiteralPath $outputDirectory)) {
 $builder = [System.Text.StringBuilder]::new()
 [void]$builder.AppendLine("#pragma once")
 [void]$builder.AppendLine("")
-[void]$builder.AppendLine("// 自动生成的第三方开源许可清单（来源于 Licenses.txt）")
-[void]$builder.AppendLine("// Auto-generated third-party open source licenses (sourced from Licenses.txt)")
+[void]$builder.AppendLine("// 自动生成的第三方许可正文（来源于 Licenses.txt）")
+[void]$builder.AppendLine("// Auto-generated third party notices (from Licenses.txt)")
 [void]$builder.AppendLine("namespace cmm_generated {")
 [void]$builder.AppendLine("inline constexpr unsigned char kLicenses[] = {")
 for ($index = 0; $index -lt $bytes.Length; $index += 16) {
@@ -34,7 +36,9 @@ for ($index = 0; $index -lt $bytes.Length; $index += 16) {
 }
 [void]$builder.AppendLine("    0x00")
 [void]$builder.AppendLine("};")
-[void]$builder.AppendLine("}  // namespace cmm_generated")
+[void]$builder.AppendLine("// 结束生成的许可命名空间。")
+[void]$builder.AppendLine("// End the generated license namespace.")
+[void]$builder.AppendLine("}")
 
 $utf8WithoutBom = [System.Text.UTF8Encoding]::new($false)
 [System.IO.File]::WriteAllText([System.IO.Path]::GetFullPath($OutputPath), $builder.ToString(), $utf8WithoutBom)

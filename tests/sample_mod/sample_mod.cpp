@@ -120,6 +120,8 @@ std::string g_time = "11:30:00";
 std::string g_hotkey = "LeftTrigger,RightTrigger";
 std::string g_route_hotkey = "F2"; // 默认 F2（虚拟键码 113 = VK_F2）
 // default F2 (virtual-key code 113 = VK_F2)
+std::string g_toast_hotkey = "F9"; // 默认 F9，用于依次演示三种 Toast 外观
+// default F9, cycles the three Toast appearances
 int g_multi_flags = 5; // 二进制 0101：默认选中第 1、3 项
 // binary 0101: items 1 & 3 selected by default
 std::string g_spawn_range = "15,65";
@@ -482,6 +484,12 @@ int SampleGetTabContent(const char* tab_key, const char* lang_code, CrimsonModTa
         it8k.current_value = crimson::Value(g_route_hotkey.c_str());
         s_items.push_back(it8k);
 
+        auto it8t = crimson::Keybind("General.ToastDemo", zh ? "触发 Toast 通知 (键盘)" : "Trigger Toast (Keyboard)", "F9",
+                                     zh ? "依次演示短消息、面板通知，以及事件通知的成功、警告、失败状态。"
+                                        : "Cycles the short message, the panel notice and the event success, warning and error states.");
+        it8t.current_value = crimson::Value(g_toast_hotkey.c_str());
+        s_items.push_back(it8t);
+
         auto itEmpty = crimson::EmptyRow("General.EmptyAction", zh ? "空设置行示例" : "Empty Row Example",
                                          zh ? "演示整行可点击激活的空设置行（无右侧控件）。" : "Demonstrates clickable empty setting row (no right control).");
         s_items.push_back(itEmpty);
@@ -843,6 +851,8 @@ void SampleOnSettingChanged(const char*, const char* key, const CrimsonSettingVa
         g_hotkey = new_value->str_val ? new_value->str_val : "";
     } else if (std::strcmp(key, "General.RouteHotkey") == 0 && new_value->type == CRIMSON_VALUE_STRING) {
         g_route_hotkey = new_value->str_val ? new_value->str_val : "";
+    } else if (std::strcmp(key, "General.ToastDemo") == 0 && new_value->type == CRIMSON_VALUE_STRING) {
+        g_toast_hotkey = new_value->str_val ? new_value->str_val : "";
     } else if (std::strcmp(key, "General.MultiFlags") == 0 && new_value->type == CRIMSON_VALUE_INT) {
         g_multi_flags = new_value->int_val;
     } else if (std::strcmp(key, "General.SpawnRange") == 0 && new_value->type == CRIMSON_VALUE_STRING) {
@@ -1625,6 +1635,7 @@ void SampleResetDefaults(const char* tab_key, void*) {
         g_time = "11:30:00";
         g_hotkey = "LeftTrigger,RightTrigger";
         g_route_hotkey = "F2";
+        g_toast_hotkey = "F9";
         g_multi_flags = 5;
         g_spawn_range = "15,65";
         g_open_file_path.clear();
@@ -1666,6 +1677,33 @@ void SampleHotkeyTriggered(const CrimsonHotkeyEvent*, void*) {
     UpdateDynamicTitle();
 }
 
+// 依次触发三种 Toast 外观，便于在游戏中逐项核对。
+// Cycle the three Toast appearances for in-game inspection.
+void SampleToastTriggered(const CrimsonHotkeyEvent*, void*) {
+    static int step = 0;
+    CrimsonToast toast = CrimsonToastDefaults();
+    switch (step++ % 3) {
+        case 0:
+            toast.style = CRIMSON_TOAST_SHORT;
+            toast.message = "示例模组：设置已保存";
+            break;
+        case 1:
+            toast.style = CRIMSON_TOAST_PANEL;
+            toast.title = "示例面板";
+            toast.subtitle = "可选副标题";
+            toast.message = "面板样式复用游戏知识提示的文本区域与原生标签背景。";
+            toast.duration_ms = 4000;
+            break;
+        default:
+            toast.style = CRIMSON_TOAST_EVENT;
+            toast.title = "出征任务完成";
+            toast.subtitle = "副标题排在标题下方";
+            toast.message = "事件样式复用游戏出征任务通知的材质、轨道与字体。";
+            break;
+    }
+    g_mod.ShowToast(toast);
+}
+
 // 后台工作线程：重试注册模组，直到成功或收到停止事件。
 // Background worker thread: retry mod registration until success or stop event.
 DWORD WINAPI RegisterWorker(void*) {
@@ -1674,7 +1712,7 @@ DWORD WINAPI RegisterWorker(void*) {
     // The current SDK's Mod::Register supplies the ABI version, structure size and ID bound at construction.
     reg.fallback_name = "Sample Navigation Mod";
     reg.mod_version = "1.0.0";
-    reg.mod_author = "dofo7777";
+    reg.mod_author = "dofo7777, Daebak";
     reg.has_homepage = 1;
     reg.get_mod_info = &SampleGetModInfo;
     reg.get_tabs = &SampleGetTabs;
@@ -1708,7 +1746,8 @@ DWORD WINAPI RegisterWorker(void*) {
             // 关联设置项后自动使用当前值，菜单改键无需模组再次注册或轮询。
             // Item listeners follow current values automatically without mod polling or registration after rebinding.
             if (!g_mod.ListenItemHotkey("route_keyboard", "tab_general", "General.RouteHotkey", &SampleHotkeyTriggered) ||
-                !g_mod.ListenItemHotkey("route_gamepad", "tab_general", "General.Hotkey", &SampleHotkeyTriggered)) {
+                !g_mod.ListenItemHotkey("route_gamepad", "tab_general", "General.Hotkey", &SampleHotkeyTriggered) ||
+                !g_mod.ListenItemHotkey("toast_demo", "tab_general", "General.ToastDemo", &SampleToastTriggered)) {
                 g_mod.Unregister();
                 return 0;
             }

@@ -1,127 +1,138 @@
 // v1 适配器只通过函数表对外暴露操作；内部状态由共享服务管理。
 // The v1 adapter exposes operations only through its table; shared services own internal state.
-#include "crimson_mod_menu_api_v1.h"
+#include "crimson_mod_menu_api.h"
 #include "cmm_api_versions.h"
+#include "cmm_api_guard.h"
 #include "mod_discovery/cmm_registry.h"
 #include "core/cmm_log.h"
 #include "overlay/cmm_overlay.h"
 #include "overlay/cmm_overlay_text.h"
 #include "overlay/ui/cmm_external_text_editor.h"
+#include "overlay/cmm_font_loader.h"
+#include "mod_discovery/cmm_mod_persistence.h"
+#include "mod_discovery/cmm_charts.h"
+#include "bridge/cmm_i18n.h"
 #include <cstring>
+#include <algorithm>
+#include "audio/cmm_ui_audio.h"
 
 namespace {
 
 // C API：注册 Mod，成功返回 1
 // C API: register a mod, returns 1 on success
 int Register(const CrimsonModRegistration* reg) {
-    if (!cmm::ModRegistry::Instance().RegisterMod(reg)) return 0;
-    cmm::LogInfo("Registered mod id='%s' version='%s' homepage=%u",
-                 reg->mod_id ? reg->mod_id : "?",
-                 reg->mod_version ? reg->mod_version : "?",
-                 static_cast<unsigned>(reg->has_homepage));
-    return 1;
+    return cmm::api::Guarded("Register", 0, [&] {
+        if (!cmm::ModRegistry::Instance().RegisterMod(reg)) return 0;
+        cmm::LogInfo("Registered mod id='%s' version='%s' homepage=%u",
+                     reg->mod_id ? reg->mod_id : "?",
+                     reg->mod_version ? reg->mod_version : "?",
+                     static_cast<unsigned>(reg->has_homepage));
+        return 1;
+    });
 }
 
 // C API：注销 Mod
 // C API: unregister a mod
 int Unregister(const char* mod_id) {
     if (!mod_id || !mod_id[0]) return 0;
-    const bool ok = cmm::ModRegistry::Instance().UnregisterMod(mod_id);
-    if (ok) cmm::LogInfo("Unregistered mod id='%s'", mod_id);
-    return ok ? 1 : 0;
+    return cmm::api::Guarded("Unregister", 0, [&] {
+        const bool ok = cmm::ModRegistry::Instance().UnregisterMod(mod_id);
+        if (ok) cmm::LogInfo("Unregistered mod id='%s'", mod_id);
+        return ok ? 1 : 0;
+    });
 }
 
 // C API：设置按键过滤策略；不改变旧设置项结构的布局。
 // C API: set binding filters without changing the legacy setting-item layout.
 int SetBindingFilter(const char* mod_id,const char* tab_key,const char* item_key,const CrimsonBindingFilter* filter) {
     if (!mod_id || !item_key) return 0;
-    return cmm::ModRegistry::Instance().SetBindingFilter(mod_id,tab_key ? tab_key : "",item_key,filter) ? 1 : 0;
+    return cmm::api::Guarded("SetBindingFilter", 0, [&] { return cmm::ModRegistry::Instance().SetBindingFilter(mod_id,tab_key ? tab_key : "",item_key,filter) ? 1 : 0; });
 }
 
 // C API：运行时替换设置项的完整数据。
 // C API: replace a setting item's complete data at runtime.
 int UpdateItem(const char* mod_id, const char* tab_key, const char* item_key, const CrimsonModSettingItem* new_item) {
     if (!mod_id || !item_key || !new_item) return 0;
-    return cmm::ModRegistry::Instance().UpdateItem(mod_id, tab_key ? tab_key : "", item_key, *new_item) ? 1 : 0;
+    return cmm::api::Guarded("UpdateItem", 0, [&] { return cmm::ModRegistry::Instance().UpdateItem(mod_id, tab_key ? tab_key : "", item_key, *new_item) ? 1 : 0; });
 }
 
 // C API：直接更新页签内容（new_content 可为 NULL，表示使缓存失效）
 // C API: update tab content directly (NULL new_content invalidates the cache)
 int UpdateTabContent(const char* mod_id, const char* tab_key, const CrimsonModTabContent* new_content) {
     if (!mod_id || !mod_id[0] || !tab_key || !tab_key[0]) return 0;
-    return cmm::ModRegistry::Instance().UpdateTabContent(mod_id, tab_key, new_content) ? 1 : 0;
+    return cmm::api::Guarded("UpdateTabContent", 0, [&] { return cmm::ModRegistry::Instance().UpdateTabContent(mod_id, tab_key, new_content) ? 1 : 0; });
 }
 
 // C API：设置分区可见性
 // C API: set section visibility
 int SetSectionVisible(const char* mod_id, const char* tab_key, const char* section_key, int visible) {
     if (!mod_id || !section_key) return 0;
-    return cmm::ModRegistry::Instance().SetSectionVisible(mod_id, tab_key ? tab_key : "", section_key, visible != 0) ? 1 : 0;
+    return cmm::api::Guarded("SetSectionVisible", 0, [&] { return cmm::ModRegistry::Instance().SetSectionVisible(mod_id, tab_key ? tab_key : "", section_key, visible != 0) ? 1 : 0; });
 }
 
 // C API：打开自定义页面
 // C API: open a custom page
 int OpenCustomPage(const char* mod_id, const char* page_id, const CrimsonModCustomPageCallbacks* callbacks, void* user_data) {
     if (!mod_id || !page_id || !callbacks) return 0;
-    return cmm::ModRegistry::Instance().OpenCustomPage(mod_id, page_id, callbacks, user_data) ? 1 : 0;
+    return cmm::api::Guarded("OpenCustomPage", 0, [&] { return cmm::ModRegistry::Instance().OpenCustomPage(mod_id, page_id, callbacks, user_data) ? 1 : 0; });
 }
 
 // C API：关闭自定义页面（mod_id 传 NULL 表示无条件关闭）
 // C API: close the custom page (NULL mod_id closes unconditionally)
 int CloseCustomPage(const char* mod_id) {
-    return cmm::ModRegistry::Instance().CloseCustomPage(mod_id ? mod_id : "") ? 1 : 0;
+    return cmm::api::Guarded("CloseCustomPage", 0, [&] { return cmm::ModRegistry::Instance().CloseCustomPage(mod_id ? mod_id : "") ? 1 : 0; });
 }
 
 // C API：查询当前屏幕上可见的条目列表
 // C API: query the items currently visible on screen
 int GetVisibleItems(const char* mod_id, CrimsonVisibleItemInfo* out_items, uint32_t max_count, uint32_t* out_total_count) {
     if (!mod_id || !mod_id[0]) return 0;
-    return cmm::ModRegistry::Instance().GetVisibleItems(mod_id, out_items, max_count, out_total_count) ? 1 : 0;
+    return cmm::api::Guarded("GetVisibleItems", 0, [&] { return cmm::ModRegistry::Instance().GetVisibleItems(mod_id, out_items, max_count, out_total_count) ? 1 : 0; });
 }
 
 // C API：查询 Mod Menu 是否处于打开状态。
 // C API: query whether the Mod Menu is currently open.
 int IsMenuOpen(void) {
-    return cmm::Overlay::Instance().IsOpen() ? 1 : 0;
+    return cmm::api::Guarded("IsMenuOpen", 0, [&] { return cmm::Overlay::Instance().IsOpen() ? 1 : 0; });
 }
 
 CrimsonTextEditorHandle CreateTextEditor(const char* initial_utf8, uint32_t max_bytes, int multiline) {
-    return cmm::ui::CreateTextEditor(initial_utf8, max_bytes, multiline);
+    return cmm::api::Guarded("CreateTextEditor", CrimsonTextEditorHandle{}, [&] { return cmm::ui::CreateTextEditor(initial_utf8, max_bytes, multiline); });
 }
 
 void DestroyTextEditor(CrimsonTextEditorHandle editor) {
-    return cmm::ui::DestroyTextEditor(editor);
+    cmm::api::GuardedVoid("DestroyTextEditor", [&] { cmm::ui::DestroyTextEditor(editor); });
 }
 
 void DefaultTextEditorStyle(CrimsonTextEditorStyle* style) {
-    return cmm::ui::DefaultTextEditorStyle(style);
+    cmm::api::GuardedVoid("DefaultTextEditorStyle", [&] { cmm::ui::DefaultTextEditorStyle(style); });
 }
 
 uint32_t DrawTextEditor(CrimsonTextEditorHandle editor, void* d2d1_render_target, float x, float y, float width, float height, const CrimsonTextEditorStyle* style) {
-    return cmm::ui::DrawTextEditor(editor, d2d1_render_target, x, y, width, height, style);
+    return cmm::api::Guarded("DrawTextEditor", uint32_t{0}, [&] { return cmm::ui::DrawTextEditor(editor, d2d1_render_target, x, y, width, height, style); });
 }
 
 uint32_t GetTextEditorText(CrimsonTextEditorHandle editor, char* buffer, uint32_t capacity) {
-    return cmm::ui::GetTextEditorText(editor, buffer, capacity);
+    return cmm::api::Guarded("GetTextEditorText", uint32_t{0}, [&] { return cmm::ui::GetTextEditorText(editor, buffer, capacity); });
 }
 
 int SetTextEditorText(CrimsonTextEditorHandle editor, const char* text_utf8) {
-    return cmm::ui::SetTextEditorText(editor, text_utf8);
+    return cmm::api::Guarded("SetTextEditorText", 0, [&] { return cmm::ui::SetTextEditorText(editor, text_utf8); });
 }
 
 int FocusTextEditor(CrimsonTextEditorHandle editor) {
-    return cmm::ui::FocusTextEditor(editor);
+    return cmm::api::Guarded("FocusTextEditor", 0, [&] { return cmm::ui::FocusTextEditor(editor); });
 }
 
 int DrawTextUtf8(void* d2d1_render_target, const char* text_utf8, float x, float y, float width, float height, const CrimsonDrawTextParams* params) {
-    return cmm::DrawTextUtf8Ex(d2d1_render_target, text_utf8, x, y, width, height, params);
+    return cmm::api::Guarded("DrawTextUtf8", 0, [&] { return cmm::DrawTextUtf8Ex(d2d1_render_target, text_utf8, x, y, width, height, params); });
 }
 
 int DrawTextWide(void* d2d1_render_target, const wchar_t* text_wide, float x, float y, float width, float height, const CrimsonDrawTextParams* params) {
-    return cmm::DrawTextWideEx(d2d1_render_target, text_wide, x, y, width, height, params);
+    return cmm::api::Guarded("DrawTextWide", 0, [&] { return cmm::DrawTextWideEx(d2d1_render_target, text_wide, x, y, width, height, params); });
 }
 
-int Refresh(const char* mod_id, const char* tab_key, CrimsonRefreshScope scope) {
+int RefreshImpl(const char* mod_id, const char* tab_key, CrimsonRefreshScope scope) {
     auto& registry = cmm::ModRegistry::Instance();
     if (scope == CRIMSON_REFRESH_MOD_LIST) {
         if ((mod_id && *mod_id) || (tab_key && *tab_key)) return 0;
@@ -137,20 +148,130 @@ int Refresh(const char* mod_id, const char* tab_key, CrimsonRefreshScope scope) 
     }
 }
 
+int Refresh(const char* mod_id, const char* tab_key, CrimsonRefreshScope scope) {
+    return cmm::api::Guarded("Refresh", 0, [&] { return RefreshImpl(mod_id, tab_key, scope); });
+}
+
 int SetItemCallbacks(const char* mod_id, const char* item_key, const CrimsonItemCallbacks* callbacks) {
-    return mod_id && item_key && cmm::ModRegistry::Instance().SetItemCallbacks(mod_id, item_key, callbacks);
+    return cmm::api::Guarded("SetItemCallbacks", 0, [&] { return (mod_id && item_key && cmm::ModRegistry::Instance().SetItemCallbacks(mod_id, item_key, callbacks)) ? 1 : 0; });
 }
 
 int SetOverlayLayer(const char* mod_id, const char* layer_id, const CrimsonOverlayLayer* layer) {
-    return mod_id && layer_id && cmm::ModRegistry::Instance().SetOverlayLayer(mod_id, layer_id, layer);
+    return cmm::api::Guarded("SetOverlayLayer", 0, [&] { return (mod_id && layer_id && cmm::ModRegistry::Instance().SetOverlayLayer(mod_id, layer_id, layer)) ? 1 : 0; });
 }
 
 CrimsonDialogHandle ShowDialog(const char* mod_id, const CrimsonDialogOptions* options) {
-    return mod_id && options ? cmm::ModRegistry::Instance().ShowDialog(mod_id, *options) : 0;
+    return cmm::api::Guarded("ShowDialog", CrimsonDialogHandle{}, [&] { return mod_id && options ? cmm::ModRegistry::Instance().ShowDialog(mod_id, *options) : 0; });
 }
 
 int CloseDialog(const char* mod_id, CrimsonDialogHandle dialog) {
-    return mod_id && cmm::ModRegistry::Instance().CloseDialog(mod_id, dialog);
+    return cmm::api::Guarded("CloseDialog", 0, [&] { return (mod_id && cmm::ModRegistry::Instance().CloseDialog(mod_id, dialog)) ? 1 : 0; });
+}
+
+int SetTabActions(const char* mod, const char* tab, const CrimsonTabAction* actions, uint32_t count) {
+    if (!mod || !tab) return 0;
+    try { return cmm::ModRegistry::Instance().SetTabActions(mod, tab, actions, count); } catch (...) { return 0; }
+}
+int SetTabManaged(const char* mod, const char* tab, int managed) {
+    if (!mod || !tab) return 0;
+    try { return cmm::ModRegistry::Instance().SetTabManaged(mod, tab, managed != 0); } catch (...) { return 0; }
+}
+int SetItemPresentation(const char* mod, const char* tab, const char* item, uint32_t flags) {
+    if (!mod || !tab || !item) return 0;
+    try { return cmm::ModRegistry::Instance().SetItemPresentation(mod, tab, item, flags); } catch (...) { return 0; }
+}
+int SetItemIcon(const char* mod, const char* tab, const char* item, const CrimsonItemIcon* icon) {
+    if (!mod || !tab || !item) return 0;
+    try { return cmm::ModRegistry::Instance().SetItemIcon(mod, tab, item, icon); } catch (...) { return 0; }
+}
+
+int SetItemChart(const char* mod, const char* tab, const char* item, const CrimsonChart* chart) {
+    if (!mod || !tab || !item) return 0;
+    try { return cmm::ModRegistry::Instance().SetItemChart(mod, tab, item, chart) ? 1 : 0; } catch (...) { return 0; }
+}
+// 采样只写入图表环形缓冲，不经过注册表锁或版本。
+// Samples go only into the chart ring buffer, bypassing the registry lock and revision.
+int PushChartSample(const char* mod, const char* tab, const char* item, uint32_t series, float value) {
+    if (!mod || !tab || !item) return 0;
+    try { return cmm::ChartStore::Instance().Push(mod, tab, item, series, value) ? 1 : 0; } catch (...) { return 0; }
+}
+
+int SetTableCellStyles(const char* mod_id, const char* tab_key,
+    const char* item_key, const CrimsonTableCellStyle* styles, uint32_t count) {
+    if (!mod_id || !tab_key || !item_key) return 0;
+    try {
+        return cmm::ModRegistry::Instance().SetTableCellStyles(mod_id, tab_key, item_key, styles, count) ? 1 : 0;
+    } catch (...) { return 0; }
+}
+
+int EnableHostPersistence(const char* mod_id, uint32_t flags) {
+    if (!mod_id) return 0;
+    try { return cmm::ModPersistenceStore::Instance().Enable(mod_id, flags) ? 1 : 0; } catch (...) { return 0; }
+}
+
+// 未找到时输出 NONE；字符串缓冲区不足时返回 -1 并报告所需字节数（含结尾零）。
+// Output NONE when nothing is stored; a short string buffer returns -1 and reports the required bytes including the terminator.
+int GetStoredValue(const char* mod_id, const char* tab_key, const char* item_key,
+    CrimsonSettingValue* out_value, char* text_buffer, uint32_t text_capacity, uint32_t* out_text_bytes) {
+    if (out_text_bytes) *out_text_bytes = 0;
+    if (!out_value) return CRIMSON_STORED_VALUE_MISSING;
+    *out_value = {};
+    if (!mod_id || !tab_key || !item_key) return CRIMSON_STORED_VALUE_MISSING;
+    try {
+        cmm::OwnedSettingValue value;
+        if (!cmm::ModPersistenceStore::Instance().GetValue(mod_id, tab_key, item_key, value)) return CRIMSON_STORED_VALUE_MISSING;
+        if (value.type != CRIMSON_VALUE_STRING) {
+            *out_value = value.ToC();
+            return CRIMSON_STORED_VALUE_FOUND;
+        }
+        if (value.str_val.size() >= UINT32_MAX) return CRIMSON_STORED_VALUE_MISSING;
+        const auto required = static_cast<uint32_t>(value.str_val.size() + 1);
+        if (out_text_bytes) *out_text_bytes = required;
+        out_value->type = CRIMSON_VALUE_STRING;
+        if (!text_buffer || text_capacity < required) return CRIMSON_STORED_VALUE_BUFFER_TOO_SMALL;
+        std::memcpy(text_buffer, value.str_val.c_str(), required);
+        out_value->str_val = text_buffer;
+        return CRIMSON_STORED_VALUE_FOUND;
+    } catch (...) {
+        *out_value = {};
+        if (out_text_bytes) *out_text_bytes = 0;
+        return CRIMSON_STORED_VALUE_MISSING;
+    }
+}
+
+int CopyActiveLanguage(char* code, uint32_t capacity) {
+    if (!code || !capacity) return 0;
+    code[0] = '\0';
+    try {
+        const auto language = cmm::I18nManager::Instance().GetActiveLanguage();
+        if (language.empty() || language == "Auto" || language.size() >= capacity) return 0;
+        std::memcpy(code, language.c_str(), language.size() + 1);
+        return 1;
+    } catch (...) { return 0; }
+}
+
+int OverlayState(const char* mod_id, const char* layer_id) {
+    if (!mod_id || !layer_id) return 0;
+    return cmm::api::Guarded("OverlayState", 0, [&] { return cmm::ModRegistry::Instance().OverlayState(mod_id, layer_id); });
+}
+
+int CopyGameFont(wchar_t* family, uint32_t capacity, void** collection) {
+    if (collection) *collection = nullptr;
+    if (family && capacity) family[0] = 0;
+    return cmm::api::Guarded("CopyGameFont",0,[&] { return cmm::FontLoader::Instance().CopyGameFont(family,capacity,collection) ? 1 : 0; });
+}
+uint64_t GameFontRevision(void) {
+    return cmm::api::Guarded("GameFontRevision",uint64_t{},[&] { return cmm::FontLoader::Instance().GameFontRevision(); });
+}
+
+
+CrimsonToastHandle ShowToast(const char* mod, const CrimsonToast* toast) {
+    if (!mod || !toast) return 0;
+    try { return cmm::ModRegistry::Instance().ShowToast(mod, toast); } catch (...) { return 0; }
+}
+int CancelToast(const char* mod, CrimsonToastHandle handle) {
+    if (!mod || !handle) return 0;
+    try { return cmm::ModRegistry::Instance().CancelToast(mod, handle) ? 1 : 0; } catch (...) { return 0; }
 }
 
 const CrimsonModMenuApiV1 kApiV1 = {
@@ -180,13 +301,47 @@ const CrimsonModMenuApiV1 kApiV1 = {
     &SetOverlayLayer,
     &ShowDialog,
     &CloseDialog,
+    &SetTabActions,
+    &SetTabManaged,
+    &SetItemPresentation,
+    &SetItemIcon,
+    &SetTableCellStyles,
+    &CopyActiveLanguage,
+    &OverlayState,
+    &CopyGameFont,
+    &GameFontRevision,
+    &EnableHostPersistence,
+    &GetStoredValue,
+    &SetItemChart,
+    &PushChartSample,
+    &ShowToast,
+    &CancelToast,
+    [](const char* mod, const char* id, const CrimsonHotkeyListener* listener) {
+        return cmm::api::Guarded("SetHotkeyListener",0,[&] { return mod && id && cmm::ModRegistry::Instance().SetHotkeyListener(mod,id,listener) ? 1 : 0; });
+    },
+    [](const char* mod, const char* id, int enabled) {
+        return cmm::api::Guarded("SetHotkeyEnabled",0,[&] { return mod && id && cmm::ModRegistry::Instance().SetHotkeyEnabled(mod,id,enabled!=0) ? 1 : 0; });
+    },
+    [] { return int(cmm::audio::Available()); },
+    [](uint32_t sound,float volume) { return int(cmm::audio::Play(sound,volume)); },
+    [](const char* event,float volume) { return int(cmm::audio::PlayEvent(event,volume)); },
+    &cmm::audio::EventName,
+    [](const char* mod, CrimsonToastHandle handle, const CrimsonToast* toast) {
+        return cmm::api::Guarded("UpdateToast",0,[&] { return mod && toast && cmm::ModRegistry::Instance().UpdateToast(mod,handle,toast) ? 1 : 0; });
+    },
+    [](const char* mod, CrimsonToastHandle handle) {
+        return cmm::api::Guarded("DismissToast",0,[&] { return mod && cmm::ModRegistry::Instance().DismissToast(mod,handle) ? 1 : 0; });
+    },
 };
 }
 
 namespace cmm::api {
 int CopyV1(void* out_api, std::uint32_t out_size) {
-    if (!out_api || out_size < sizeof(kApiV1)) return 0;
-    std::memcpy(out_api, &kApiV1, sizeof(kApiV1));
+    if (!out_api || out_size < CRIMSON_MOD_MENU_API_V1_BASE_SIZE ||
+        (out_size < sizeof(kApiV1) && (out_size - CRIMSON_MOD_MENU_API_V1_BASE_SIZE) % sizeof(void*) != 0)) return 0;
+    auto copy = kApiV1;
+    copy.struct_size = static_cast<uint32_t>(std::min<size_t>(out_size, sizeof(copy)));
+    std::memcpy(out_api, &copy, copy.struct_size);
     return 1;
 }
 }

@@ -32,6 +32,9 @@ struct HostConfig {
     // Default LB + View, using CrimsonRoute's comma-separated names.
     std::string gamepad_toggle = "Back,LeftShoulder";
     GamepadIconStyle gamepad_icon_style = GamepadIconStyle::Xbox;
+    // 允许模组提交 Toast；关闭时清理活动与等待通知。
+    // Allow mod Toast submissions; disabling clears active and waiting notifications.
+    bool        toasts_enabled = true;
     bool        auto_save         = false;       // 默认关闭“自动保存”：修改与保存分离，退出前弹窗询问是否保存
                                                  // Auto-save off by default: edits and saves are separated, prompt before exit
     bool        force_gamepad_ui  = false;       // 强制使用手柄风格 UI（键鼠用户也可预览手柄图标与虚拟键盘）
@@ -76,6 +79,8 @@ public:
     // 图标绘制使用原子快照，避免逐图标锁定配置或访问磁盘。
     // Icon rendering uses an atomic snapshot without per-icon configuration locks or disk access.
     GamepadIconStyle GetGamepadIconStyle() const noexcept;
+    void UpdateToastsEnabled(bool enabled);
+    bool ToastsEnabled() const noexcept;
     void UpdateAutoSave(bool enabled);
     void UpdateUiSoundVolume(unsigned percent);
     void UpdateForceGamepadUi(bool enabled);

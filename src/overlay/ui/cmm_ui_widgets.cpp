@@ -2,6 +2,7 @@
 // Crimson Mod Menu 覆盖层 UI 控件渲染实现：暗色背景、页签栏、设置列表/详情面板、键位提示条、鼠标光标等控件的 Direct2D 绘制
 // Crimson Mod Menu overlay UI widget rendering: Direct2D drawing of the dark backdrop, tab bar, setting list / details panel, keyguide bar, mouse cursor and other widgets
 #include "cmm_ui_widgets.h"
+#include "cmm_ui_chart.h"
 #include "cmm_ui_shader.h"
 #include "cmm_ui_native_opacity.h"
 #include "../cmm_key_icons.h"
@@ -645,6 +646,14 @@ void RenderSettingRow(const RenderContext& ctx, std::size_t index, const Display
         return;
     }
 
+    // 附加图表的长文本行改为绘制图表：沿用普通设置行的原生底纹，标题与图表替代说明文本。
+    // A long-text row with an attached chart draws the chart instead: it keeps the native setting-row material, with the title and chart replacing the description.
+    if (row.kind == RowKind::LongText && row.chart) {
+        RenderRowBackground(ctx, row, false, false);
+        RenderChartRow(ctx, row);
+        return;
+    }
+
     // 只读长文本说明块（无背景、无边框，采用与详情正文一致的字号与排版规范）不要修改，也不能改成游戏风格
     // Read-only long-text description block (no background, no border, using typography matching description body)
     if (row.kind == RowKind::LongText) {
@@ -704,7 +713,7 @@ void RenderSettingRow(const RenderContext& ctx, std::size_t index, const Display
     const bool below = (row.item.presentation & CRIMSON_PRESENTATION_DESCRIPTION_BELOW) != 0;
     const float titleRight = actionRow ? row.bounds.right - 15.0f : row.controlBounds.left - 16.0f;
     const bool hasIcon = row.HasLeadingIcon();
-    if (hasIcon) DrawLeadingIcon(ctx, row.bounds, row.item.control_type == CRIMSON_CONTROL_FONT ? SpriteId::Function_Font : SpriteId::None,
+    if (hasIcon) DrawLeadingIcon(ctx, row.bounds, SpriteId::None,
         AcquireRowIconBitmap(ctx, row), row.item.icon.get());
     const D2D1_RECT_F titleRect = D2D1::RectF(row.bounds.left + row.TitleTextInset(), row.bounds.top + (below ? 10.0f : 0.0f),
         titleRight, below ? row.bounds.top + 10.0f + row.presentation_title_height : row.bounds.bottom);
@@ -1712,9 +1721,12 @@ void DrawNativeModalRibbon(const RenderContext& ctx, const D2D1_RECT_F& pb, bool
 // [GameHTML] modalmessage.thtml:28-60; [GameCSS] templatecommon.css:2849,2857,2865,2974: share layout between menu and standalone mod dialogs.
 void LayoutMessageModal(UiTheme& theme, const ViewportMetrics& vp, InputDevice dev,
     ModalActionBar& bar, D2D1_RECT_F& panel, const std::string& message,
-    const std::vector<std::string>& labels, bool savePrompt) {
+    const std::vector<std::string>& labels, bool savePrompt, bool preferSingleLine) {
+        // [GameCSS] templatecommon.css:2849,2857,2965：原生 1100px 面板与 600px 正文；用户要求保存通知合为一行，允许正文扩展至既有 1050px 分隔线宽度。
+        // [GameCSS] templatecommon.css:2849,2857,2965: native 1100px panel and 600px body; the requested single-line save notice may extend to the existing 1050px divider width.
+        bar.messageWidth = preferSingleLine ? std::clamp(std::ceil(theme.MeasureTextWidth(Utf8ToWide(message), theme.FormatModalBody(), 20000.0f)) + 2.0f, 600.0f, 1050.0f) : 600.0f;
         float messageH = 30;
-        if (auto* layout=theme.AcquireTextLayout(Utf8ToWide(message),theme.FormatModalBody(),600,vp.ContentHeight()-180)) {
+        if (auto* layout=theme.AcquireTextLayout(Utf8ToWide(message),theme.FormatModalBody(),bar.messageWidth,vp.ContentHeight()-180)) {
             DWRITE_TEXT_METRICS metrics{};
             if (SUCCEEDED(layout->GetMetrics(&metrics))) messageH=std::max(30.0f,30.0f*metrics.lineCount);
             layout->Release();
@@ -1749,7 +1761,7 @@ void RenderMessageModal(const RenderContext& ctx, const ModalActionBar& actions,
     ctx.theme->DrawTextShadowed(ctx.dc,title,ctx.theme->FormatModalTitle(),
         {cx-550,panel.top+20,cx+550,panel.top+50},ctx.theme->Yellow());
     ctx.theme->DrawTextShadowed(ctx.dc,message,ctx.theme->FormatModalBody(),
-        {cx-300,panel.top+65,cx+300,panel.bottom-75},ctx.theme->White());
+        {cx-actions.messageWidth*.5f,panel.top+65,cx+actions.messageWidth*.5f,panel.bottom-75},ctx.theme->White());
     auto actionContext=ctx;
     actionContext.keyguideHoverAlpha=ctx.modalBtnAlpha;
     // [GameHTML] keyguide.thtml:50 .keyguide-hover：只绘制当前输入方式对应的一个目标，避免鼠标与旧焦点同时高亮。
@@ -1785,6 +1797,7 @@ void RenderVirtualKeyboard(const RenderContext& ctx) {
     const auto& vk = ctx.model->virtualKeyboard;
     if (!vk.active || !ctx.model->isEditingText) return;
     const auto inputMethods = TsfImeManager::Instance().GetInputMethods();
+    const auto candidates = TsfImeManager::Instance().GetSnapshot(true);
     // [GameCSS] cdcommon.css:86-92 .builtin_editbox：深灰底、边线与聚焦橙色；几何遵循用户要求的全宽贴底键盘。
     // [GameCSS] cdcommon.css:86-92 .builtin_editbox: dark gray fill, border and orange focus; geometry follows the requested full-width dock.
     ctx.dc->FillRectangle(vk.panelBounds, ctx.theme->Backdrop());
@@ -1799,7 +1812,7 @@ void RenderVirtualKeyboard(const RenderContext& ctx) {
             (key.kind == VirtualKeyKind::ToggleIme && vk.choosingInputMethod) ||
             (key.kind == VirtualKeyKind::InputMethod && std::any_of(inputMethods.begin(), inputMethods.end(),
                 [&](const auto& method) { return method.id == key.candidateIndex && method.active; })) ||
-            (key.kind == VirtualKeyKind::Candidate && key.candidateIndex == ctx.model->imeCandidates.pageStart + ctx.model->imeCandidates.selectedInPage);
+            (key.kind == VirtualKeyKind::Candidate && key.candidateIndex == candidates.pageStart + candidates.selectedInPage);
         // [GameCSS] settingsview.css:64-67 独立按键采用水墨按钮底与金色焦点框；功能符号为用户要求的原创贴图。
         // [GameCSS] settingsview.css:64-67 individual keys use ink button backgrounds and gold focus borders; function symbols are original requested textures.
         DisplayRow keyRow{};

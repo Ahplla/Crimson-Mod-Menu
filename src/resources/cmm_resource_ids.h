@@ -46,3 +46,7 @@
 // [GameXML] cd_image_playguideimage.xml:283；[GameCSS] cdcommon_font.css:12、cdcommon.css:122：游戏徽记与双色黄，Ahplla 拼图遮罩。
 // [GameXML] cd_image_playguideimage.xml:283; [GameCSS] cdcommon_font.css:12, cdcommon.css:122: game emblem in two yellows with Ahplla's puzzle mask.
 #define IDR_TEX_ABOUT_ICON 117
+
+// [GameXML] texture/cd_ink_bg_03.xml:2，cd_ink_bg_label_01_alpha 的无损裁剪，500×106。
+// [GameXML] texture/cd_ink_bg_03.xml:2, lossless 500x106 crop of cd_ink_bg_label_01_alpha.
+#define IDR_TEX_TOAST_INK_LABEL 118

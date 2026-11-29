@@ -98,7 +98,7 @@ namespace Widgets {
     // [GameHTML] modalmessage.thtml:28-60: reuse the title, body, two-button structure and native layout.
     void LayoutMessageModal(UiTheme& theme, const ViewportMetrics& vp, InputDevice dev,
         ModalActionBar& bar, D2D1_RECT_F& panel, const std::string& message,
-        const std::vector<std::string>& labels, bool savePrompt);
+        const std::vector<std::string>& labels, bool savePrompt, bool preferSingleLine = false);
     void RenderMessageModal(const RenderContext& ctx, const ModalActionBar& actions, const D2D1_RECT_F& panel,
         const std::wstring& title, const std::wstring& message);
     void RenderModalBackdrop(const RenderContext& ctx, float alpha);

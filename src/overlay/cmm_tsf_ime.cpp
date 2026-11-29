@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <atomic>
 #include <vector>
+#include <unordered_set>
 
 namespace cmm {
 namespace {
@@ -73,8 +74,10 @@ bool SendSystemImeKey(HWND window, UINT key, bool shift, std::uint32_t session) 
         auto& event = events[count++];
         event.type = INPUT_KEYBOARD;
         event.ki.wVk = vk;
-        event.ki.wScan = static_cast<WORD>(MapVirtualKeyW(vk, MAPVK_VK_TO_VSC));
+        const auto scan = MapVirtualKeyW(vk, MAPVK_VK_TO_VSC_EX);
+        event.ki.wScan = static_cast<WORD>(scan & 0xff);
         event.ki.dwFlags = release ? KEYEVENTF_KEYUP : 0;
+        if ((scan & 0xff00) == 0xe000) event.ki.dwFlags |= KEYEVENTF_EXTENDEDKEY;
         event.ki.dwExtraInfo = kVirtualImeInputTag | (static_cast<ULONG_PTR>(session) << 32);
     };
     const bool addShift = shift && !(GetAsyncKeyState(VK_SHIFT) & 0x8000);
@@ -103,7 +106,7 @@ std::string BstrToUtf8(BSTR bstr) {
 // End anonymous namespace.
 }
 
-bool ime::ExtractCandidateSnapshot(ITfCandidateListUIElement* candElem, ImeCandidateSnapshot& outSnap, bool expand) {
+bool ime::ExtractCandidateSnapshot(ITfCandidateListUIElement* candElem, ImeCandidateSnapshot& outSnap) {
     if (!candElem) return false;
     UINT count = 0;
     if (FAILED(candElem->GetCount(&count)) || count == 0) {
@@ -159,27 +162,15 @@ bool ime::ExtractCandidateSnapshot(ITfCandidateListUIElement* candElem, ImeCandi
         pageEnd = pageStart + kMaxCandidatesPerPage;
     }
 
-    // 只读接口只能使用原生页内数字键；只有支持索引选择的输入法才预读更多，避免展示无法提交的词。
-    // Read-only interfaces rely on native page digits; prefetch only with indexed selection so every displayed candidate can be committed.
-    ITfCandidateListUIElementBehavior* behavior = nullptr;
-    const bool expanded = expand && SUCCEEDED(candElem->QueryInterface(__uuidof(ITfCandidateListUIElementBehavior),
-        reinterpret_cast<void**>(&behavior))) && behavior;
-    if (behavior) behavior->Release();
-    if (expanded && selection >= pageStart && selection < count) pageStart = selection;
-    const UINT requiredEnd = std::max(pageStart + 1u, pageEnd);
-    const UINT readEnd = expanded ? pageStart + std::min(count - pageStart, 64u) : pageEnd;
     outSnap.candidates.clear();
-    outSnap.candidates.reserve(readEnd - pageStart);
-    for (UINT i = pageStart; i < readEnd; ++i) {
+    outSnap.candidates.reserve(pageEnd - pageStart);
+    for (UINT i = pageStart; i < pageEnd; ++i) {
         BSTR bstr = nullptr;
         if (SUCCEEDED(candElem->GetString(i, &bstr)) && bstr != nullptr) {
             outSnap.candidates.push_back(BstrToUtf8(bstr));
             SysFreeString(bstr);
         } else {
             if (bstr) SysFreeString(bstr);
-            // 某些输入法延迟生成下一页；预读失败保留已读原生候选，继续使用正常翻页。
-            // Some IMEs generate later pages lazily; a failed lookahead preserves the native candidates and normal paging.
-            if (expanded && i >= requiredEnd) break;
             // 逐条读取失败时放弃隐藏原生候选窗（防止某些搜狗/Rime 特殊状态下出现空壳候选框）
             // Abort hiding the native UI if item reading fails (prevents blank boxes on buggy third-party IME states)
             return false;
@@ -188,12 +179,36 @@ bool ime::ExtractCandidateSnapshot(ITfCandidateListUIElement* candElem, ImeCandi
 
     outSnap.totalCount = count;
     outSnap.pageStart = pageStart;
-    outSnap.expanded = expanded;
+    outSnap.expanded = false;
+    outSnap.canLoadMore = pageEnd < count;
     outSnap.pageIndex = currentPage;
     outSnap.pageCount = std::max(1u, totalPages);
     outSnap.selectedInPage = (selection >= pageStart && selection - pageStart < outSnap.candidates.size()) ? (selection - pageStart) : 0u;
     outSnap.visible = !outSnap.candidates.empty();
     outSnap.fromTsf = true;
+    return true;
+}
+
+bool ime::AppendKeyboardCandidate(ITfCandidateListUIElement* element, ImeCandidateSnapshot& snapshot) {
+    if (!element || !snapshot.visible || !snapshot.canLoadMore) return false;
+    snapshot.canLoadMore = false;
+    if (snapshot.pageStart >= snapshot.totalCount ||
+        snapshot.candidates.size() >= snapshot.totalCount - snapshot.pageStart) return false;
+    // 只在支持绝对索引选词时补取，避免显示无法提交的词；每次仅取一项用于宽度测量。
+    // Refill only when absolute-index selection is supported so every displayed word is selectable; read one item per width check.
+    ITfCandidateListUIElementBehavior* behavior = nullptr;
+    const HRESULT support = element->QueryInterface(__uuidof(ITfCandidateListUIElementBehavior), reinterpret_cast<void**>(&behavior));
+    if (behavior) behavior->Release();
+    if (FAILED(support) || !behavior) return false;
+    BSTR text = nullptr;
+    const UINT index = snapshot.pageStart + static_cast<UINT>(snapshot.candidates.size());
+    const HRESULT read = element->GetString(index, &text);
+    const auto value = SUCCEEDED(read) && text ? BstrToUtf8(text) : std::string{};
+    if (text) SysFreeString(text);
+    if (value.empty()) return false;
+    snapshot.candidates.push_back(value);
+    snapshot.expanded = true;
+    snapshot.canLoadMore = index < snapshot.totalCount - 1u;
     return true;
 }
 
@@ -221,6 +236,9 @@ struct TsfImeManager::Impl final : public ITfUIElementSink, public ITfInputProce
     ITfDocumentMgr*       previousAssociation = nullptr;
     HWND                 virtualWindow = nullptr;
     std::uint32_t        virtualSession = 0;
+    bool                focusChanged = false;
+    bool                endingVirtualInput = false;
+    std::unordered_set<DWORD> nativeElements;
     std::vector<TF_INPUTPROCESSORPROFILE> inputProfiles;
     std::vector<std::uint32_t> profileIds;
     std::uint32_t nextProfileId = 0;
@@ -260,6 +278,7 @@ struct TsfImeManager::Impl final : public ITfUIElementSink, public ITfInputProce
     // Refresh candidate or reading UI element data; returns true when successfully captured and native UI may be hidden
     bool RefreshElement(DWORD dwUIElementId, bool isBegin) {
         if (!uiElemMgr || !owner) return false;
+        if (!isBegin && nativeElements.contains(dwUIElementId)) return false;
         ITfUIElement* elem = nullptr;
         if (FAILED(uiElemMgr->GetUIElement(dwUIElementId, &elem)) || !elem) {
             return false;
@@ -272,18 +291,14 @@ struct TsfImeManager::Impl final : public ITfUIElementSink, public ITfInputProce
         ITfCandidateListUIElement* candElem = nullptr;
         if (SUCCEEDED(elem->QueryInterface(IID_ITfCandidateListUIElement, reinterpret_cast<void**>(&candElem))) && candElem) {
             ImeCandidateSnapshot snap{};
-            if (ime::ExtractCandidateSnapshot(candElem, snap, virtualStore != nullptr)) {
+            if (ime::ExtractCandidateSnapshot(candElem, snap)) {
                 activeCandidateId = dwUIElementId;
                 std::lock_guard<std::mutex> lock(owner->m_snapshotMutex);
                 snap.readingUtf8 = owner->m_snapshot.readingUtf8;
+                snap.revision = ++owner->m_snapshotRevision;
                 owner->m_snapshot = std::move(snap);
+                owner->m_keyboardSnapshot = {};
                 captured = true;
-            } else if (isBegin) {
-                // BeginUIElement 时某些输入法尚未填充词条（GetCount=0 时 Extract 会返回 true 且 candidates 为空），
-                // 仅当接口读取出错时放行系统原生候选窗
-                // Some IMEs haven't populated items on BeginUIElement (GetCount==0 still returns true with empty list);
-                // only fall back to native UI when interface calls fail
-                captured = false;
             }
             candElem->Release();
         }
@@ -322,12 +337,16 @@ struct TsfImeManager::Impl final : public ITfUIElementSink, public ITfInputProce
             return S_OK;
         }
         const bool ok = RefreshElement(dwUIElementId, true);
+        // 已放行的原生窗口在本会话中继续由系统显示，避免后续更新再绘制一个叠加候选窗。
+        // Keep an allowed native window under system control for this session to avoid a duplicate overlay on later updates.
+        if (!ok) nativeElements.insert(dwUIElementId);
+        else nativeElements.erase(dwUIElementId);
         *pbShow = ok ? FALSE : TRUE;
         return S_OK;
     }
 
     HRESULT STDMETHODCALLTYPE OnActivated(DWORD, LANGID, REFCLSID, REFGUID category, REFGUID, HKL, DWORD flags) override {
-        if (category == GUID_TFCAT_TIP_KEYBOARD && (flags & TF_IPSINK_FLAG_ACTIVE))
+        if (hostWindow && category == GUID_TFCAT_TIP_KEYBOARD && (flags & TF_IPSINK_FLAG_ACTIVE))
             PostMessageW(hostWindow, kMsgSystemInputMethodChanged, 0, 0);
         return S_OK;
     }
@@ -345,10 +364,13 @@ struct TsfImeManager::Impl final : public ITfUIElementSink, public ITfInputProce
     // ITfUIElementSink::EndUIElement — 候选会话结束时清空对应快照
     // ITfUIElementSink::EndUIElement — clear corresponding snapshot when the candidate session ends
     HRESULT STDMETHODCALLTYPE EndUIElement(DWORD dwUIElementId) override {
+        nativeElements.erase(dwUIElementId);
         if (!owner) return S_OK;
         std::lock_guard<std::mutex> lock(owner->m_snapshotMutex);
         if (dwUIElementId == activeCandidateId) {
             activeCandidateId = TF_INVALID_UIELEMENTID;
+            owner->m_keyboardSnapshot = {};
+            owner->m_snapshot.revision = ++owner->m_snapshotRevision;
             owner->m_snapshot.visible = false;
             owner->m_snapshot.candidates.clear();
             owner->m_snapshot.totalCount = 0;
@@ -366,8 +388,8 @@ struct TsfImeManager::Impl final : public ITfUIElementSink, public ITfInputProce
 };
 
 TsfImeManager& TsfImeManager::Instance() {
-    static TsfImeManager s_instance;
-    return s_instance;
+    static auto* s_instance = new TsfImeManager;
+    return *s_instance;
 }
 
 TsfImeManager::~TsfImeManager() {
@@ -380,6 +402,7 @@ TsfImeManager::~TsfImeManager() {
 
 void TsfImeManager::EnsureAttachedOnWindowThread(HWND hwnd) {
     if (!hwnd || !IsWindow(hwnd)) return;
+    if (GetWindowThreadProcessId(hwnd, nullptr) != GetCurrentThreadId()) return;
     if (m_impl && m_impl->sinkCookie != TF_INVALID_COOKIE) return;
 
     const DWORD tid = GetCurrentThreadId();
@@ -390,7 +413,7 @@ void TsfImeManager::EnsureAttachedOnWindowThread(HWND hwnd) {
     const HRESULT hrCo = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     if (hrCo == S_OK || hrCo == S_FALSE) {
         impl->comInitializedByUs = true;
-    } else if (hrCo != RPC_E_CHANGED_MODE) {
+    } else {
         LogWarn("TSF IME: CoInitializeEx failed (hr=0x%08X)", static_cast<unsigned>(hrCo));
         impl->Release();
         return;
@@ -468,6 +491,7 @@ void TsfImeManager::EnsureAttachedOnWindowThread(HWND hwnd) {
 }
 
 void TsfImeManager::DetachOnWindowThread() {
+    if (m_impl && m_impl->windowThreadId != GetCurrentThreadId()) return;
     EndVirtualInputOnWindowThread();
     ClearSnapshot();
     Impl* impl = m_impl;
@@ -514,9 +538,9 @@ void TsfImeManager::RefreshInputMethodsOnWindowThread() {
     if (!m_impl) return;
     ITfInputProcessorProfiles* profiles = nullptr;
     if (FAILED(CoCreateInstance(CLSID_TF_InputProcessorProfiles, nullptr, CLSCTX_INPROC_SERVER,
-        __uuidof(ITfInputProcessorProfiles), reinterpret_cast<void**>(&profiles)))) return;
+        __uuidof(ITfInputProcessorProfiles), reinterpret_cast<void**>(&profiles))) || !profiles) return;
     ITfInputProcessorProfileMgr* manager = nullptr;
-    if (FAILED(profiles->QueryInterface(__uuidof(ITfInputProcessorProfileMgr), reinterpret_cast<void**>(&manager)))) {
+    if (FAILED(profiles->QueryInterface(__uuidof(ITfInputProcessorProfileMgr), reinterpret_cast<void**>(&manager))) || !manager) {
         profiles->Release(); return;
     }
     TF_INPUTPROCESSORPROFILE active{};
@@ -525,10 +549,10 @@ void TsfImeManager::RefreshInputMethodsOnWindowThread() {
     std::vector<std::uint32_t> profileIds;
     std::vector<InputMethodChoice> choices;
     LANGID* languages = nullptr; ULONG count = 0;
-    if (SUCCEEDED(profiles->GetLanguageList(&languages, &count))) {
+    if (SUCCEEDED(profiles->GetLanguageList(&languages, &count)) && languages) {
         for (ULONG i = 0; i < count; ++i) {
             IEnumTfInputProcessorProfiles* entries = nullptr;
-            if (FAILED(manager->EnumProfiles(languages[i], &entries))) continue;
+            if (FAILED(manager->EnumProfiles(languages[i], &entries)) || !entries) continue;
             TF_INPUTPROCESSORPROFILE profile{}; ULONG fetched = 0;
             while (entries->Next(1, &profile, &fetched) == S_OK) {
                 if (!(profile.dwFlags & TF_IPP_FLAG_ENABLED)) continue;
@@ -537,7 +561,7 @@ void TsfImeManager::RefreshInputMethodsOnWindowThread() {
                 std::wstring name;
                 if (ime) {
                     BSTR description = nullptr;
-                    if (SUCCEEDED(profiles->GetLanguageProfileDescription(profile.clsid, profile.langid, profile.guidProfile, &description))) {
+                    if (SUCCEEDED(profiles->GetLanguageProfileDescription(profile.clsid, profile.langid, profile.guidProfile, &description)) && description) {
                         name.assign(description, SysStringLen(description)); SysFreeString(description);
                     }
                 } else {
@@ -576,9 +600,9 @@ bool TsfImeManager::ActivateInputMethodOnWindowThread(std::uint32_t id) {
     const auto profile = m_impl->inputProfiles[entry - m_impl->profileIds.begin()];
     ITfInputProcessorProfiles* profiles = nullptr;
     if (FAILED(CoCreateInstance(CLSID_TF_InputProcessorProfiles, nullptr, CLSCTX_INPROC_SERVER,
-        __uuidof(ITfInputProcessorProfiles), reinterpret_cast<void**>(&profiles)))) return false;
+        __uuidof(ITfInputProcessorProfiles), reinterpret_cast<void**>(&profiles))) || !profiles) return false;
     ITfInputProcessorProfileMgr* manager = nullptr;
-    if (FAILED(profiles->QueryInterface(__uuidof(ITfInputProcessorProfileMgr), reinterpret_cast<void**>(&manager)))) {
+    if (FAILED(profiles->QueryInterface(__uuidof(ITfInputProcessorProfileMgr), reinterpret_cast<void**>(&manager))) || !manager) {
         profiles->Release(); return false;
     }
     EndVirtualInputOnWindowThread();
@@ -609,31 +633,39 @@ bool TsfImeManager::ActivateInstalledImeOnWindowThread() {
 bool TsfImeManager::ProcessVirtualKey(HWND window, UINT key, bool shift,
         const std::function<void(const std::wstring&, LONG, const std::wstring&, bool)>& update, std::uint32_t session) {
     EnsureAttachedOnWindowThread(window);
-    if (!m_impl) return false;
+    if (!m_impl || m_impl->windowThreadId != GetCurrentThreadId() || m_impl->endingVirtualInput) return false;
+    if (m_impl->virtualDocument && m_impl->virtualSession != session) EndVirtualInputOnWindowThread();
     auto& impl = *m_impl;
     if (!impl.virtualDocument) {
         impl.virtualSession = session;
         impl.virtualStore = new ImeTextStore(window, update);
         TfEditCookie cookie = 0;
-        if (FAILED(impl.threadMgrEx->CreateDocumentMgr(&impl.virtualDocument)) ||
+        if (FAILED(impl.threadMgrEx->CreateDocumentMgr(&impl.virtualDocument)) || !impl.virtualDocument ||
             FAILED(impl.virtualDocument->CreateContext(impl.clientId, 0,
-                static_cast<ITextStoreACP*>(impl.virtualStore), &impl.virtualContext, &cookie)) ||
+                static_cast<ITextStoreACP*>(impl.virtualStore), &impl.virtualContext, &cookie)) || !impl.virtualContext ||
             FAILED(impl.virtualDocument->Push(impl.virtualContext))) {
             EndVirtualInputOnWindowThread();
             return false;
         }
-        impl.threadMgrEx->GetFocus(&impl.previousFocus);
+        if (FAILED(impl.threadMgrEx->GetFocus(&impl.previousFocus))) {
+            EndVirtualInputOnWindowThread();
+            return false;
+        }
+        if (FAILED(impl.threadMgrEx->AssociateFocus(window, impl.virtualDocument, &impl.previousAssociation))) {
+            EndVirtualInputOnWindowThread();
+            return false;
+        }
         impl.virtualWindow = window;
-        impl.threadMgrEx->AssociateFocus(window, impl.virtualDocument, &impl.previousAssociation);
+        impl.focusChanged = true;
         if (FAILED(impl.threadMgrEx->SetFocus(impl.virtualDocument))) {
             EndVirtualInputOnWindowThread();
             return false;
         }
         ITfCompartmentMgr* modes = nullptr;
-        if (SUCCEEDED(impl.threadMgrEx->QueryInterface(__uuidof(ITfCompartmentMgr), reinterpret_cast<void**>(&modes)))) {
+        if (SUCCEEDED(impl.threadMgrEx->QueryInterface(__uuidof(ITfCompartmentMgr), reinterpret_cast<void**>(&modes))) && modes) {
             for (const GUID& id : {GUID_COMPARTMENT_KEYBOARD_OPENCLOSE, GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION}) {
                 ITfCompartment* mode = nullptr;
-                if (SUCCEEDED(modes->GetCompartment(id, &mode))) {
+                if (SUCCEEDED(modes->GetCompartment(id, &mode)) && mode) {
                     VARIANT value{}; value.vt = VT_I4; value.lVal = 1;
                     mode->SetValue(impl.clientId, &value);
                     mode->Release();
@@ -649,11 +681,11 @@ bool TsfImeManager::ProcessVirtualKey(HWND window, UINT key, bool shift,
 bool TsfImeManager::ChangeCandidatePageOnWindowThread(int direction) {
     if (!m_impl || !m_impl->uiElemMgr || m_impl->activeCandidateId == TF_INVALID_UIELEMENTID) return false;
     ITfUIElement* element = nullptr;
-    if (FAILED(m_impl->uiElemMgr->GetUIElement(m_impl->activeCandidateId, &element))) return false;
+    if (FAILED(m_impl->uiElemMgr->GetUIElement(m_impl->activeCandidateId, &element)) || !element) return false;
     ITfCandidateListUIElementBehavior* behavior = nullptr;
     HRESULT hr = element->QueryInterface(__uuidof(ITfCandidateListUIElementBehavior), reinterpret_cast<void**>(&behavior));
     element->Release();
-    if (FAILED(hr)) return false;
+    if (FAILED(hr) || !behavior) return false;
     UINT count = 0, page = 0;
     const HRESULT pagesResult = behavior->GetPageIndex(nullptr, 0, &count);
     hr = E_NOTIMPL;
@@ -675,8 +707,8 @@ bool TsfImeManager::ChangeCandidatePageOnWindowThread(int direction) {
 
 bool TsfImeManager::BrowseCandidateOnWindowThread(std::uint32_t absoluteIndex) {
     if (!m_impl || !m_impl->uiElemMgr || m_impl->activeCandidateId == TF_INVALID_UIELEMENTID) return false;
-    const auto snapshot = GetSnapshot();
-    if (!snapshot.visible || !snapshot.expanded || absoluteIndex >= snapshot.totalCount) return false;
+    const auto snapshot = GetSnapshot(true);
+    if (!snapshot.visible || absoluteIndex >= snapshot.totalCount) return false;
     const DWORD elementId = m_impl->activeCandidateId;
     ITfUIElement* element = nullptr;
     if (FAILED(m_impl->uiElemMgr->GetUIElement(elementId, &element)) || !element) return false;
@@ -688,21 +720,36 @@ bool TsfImeManager::BrowseCandidateOnWindowThread(std::uint32_t absoluteIndex) {
     // Browsing changes only the IME selection without committing text; refresh explicitly for IMEs that omit update notifications.
     hr = behavior->SetSelection(absoluteIndex);
     behavior->Release();
-    if (SUCCEEDED(hr) && m_impl->activeCandidateId == elementId) m_impl->RefreshElement(elementId, false);
+    if (SUCCEEDED(hr) && m_impl->activeCandidateId == elementId) {
+        m_impl->RefreshElement(elementId, false);
+        std::lock_guard<std::mutex> lock(m_snapshotMutex);
+        if (m_snapshot.visible && absoluteIndex >= m_snapshot.pageStart &&
+            absoluteIndex - m_snapshot.pageStart < m_snapshot.candidates.size()) {
+            m_keyboardSnapshot = m_snapshot;
+            const auto offset = absoluteIndex - m_snapshot.pageStart;
+            m_keyboardSnapshot.candidates.erase(m_keyboardSnapshot.candidates.begin(), m_keyboardSnapshot.candidates.begin() + offset);
+            m_keyboardSnapshot.pageStart = absoluteIndex;
+            m_keyboardSnapshot.selectedInPage = 0;
+            m_keyboardSnapshot.revision = ++m_snapshotRevision;
+        }
+    }
     return SUCCEEDED(hr);
 }
 
-bool TsfImeManager::SelectCandidateOnWindowThread(std::uint32_t absoluteIndex) {
+bool TsfImeManager::SelectCandidateOnWindowThread(std::uint32_t absoluteIndex, std::uint32_t session) {
     if (!m_impl || !m_impl->uiElemMgr || m_impl->activeCandidateId == TF_INVALID_UIELEMENTID) return false;
     const auto snapshot=GetSnapshot();
-    if (!snapshot.visible || absoluteIndex<snapshot.pageStart ||
-        absoluteIndex-snapshot.pageStart>=snapshot.candidates.size()) return false;
+    const auto keyboard=GetSnapshot(true);
+    const auto contains = [&](const ImeCandidateSnapshot& value) {
+        return value.visible && absoluteIndex >= value.pageStart && absoluteIndex - value.pageStart < value.candidates.size();
+    };
+    if (!contains(snapshot) && !contains(keyboard)) return false;
     ITfUIElement* element = nullptr;
-    if (FAILED(m_impl->uiElemMgr->GetUIElement(m_impl->activeCandidateId, &element))) return false;
+    if (FAILED(m_impl->uiElemMgr->GetUIElement(m_impl->activeCandidateId, &element)) || !element) return false;
     ITfCandidateListUIElementBehavior* behavior = nullptr;
     HRESULT hr = element->QueryInterface(__uuidof(ITfCandidateListUIElementBehavior), reinterpret_cast<void**>(&behavior));
     element->Release();
-    if (SUCCEEDED(hr)) {
+    if (SUCCEEDED(hr) && behavior) {
         hr=behavior->SetSelection(absoluteIndex);
         if (SUCCEEDED(hr)) hr=behavior->Finalize();
         behavior->Release();
@@ -710,9 +757,10 @@ bool TsfImeManager::SelectCandidateOnWindowThread(std::uint32_t absoluteIndex) {
     }
     // 某些输入法只提供只读候选接口；将页内数字键交给当前 TSF 文档，绝不直接插入候选文本或建立新文档。
     // Some IMEs expose read-only candidates; pass a page digit to the current TSF document without inserting text or creating a document.
+    if (!contains(snapshot)) return false;
     const auto local=absoluteIndex-snapshot.pageStart;
     if (local>=9 || !m_impl->threadMgrEx) return false;
-    return SendSystemImeKey(m_impl->hostWindow, '1' + local, false, m_impl->virtualSession);
+    return SendSystemImeKey(m_impl->hostWindow, '1' + local, false, m_impl->virtualStore ? m_impl->virtualSession : session);
 }
 
 void TsfImeManager::SetVirtualCaretOnWindowThread(RECT caret) {
@@ -720,9 +768,17 @@ void TsfImeManager::SetVirtualCaretOnWindowThread(RECT caret) {
 }
 
 void TsfImeManager::EndVirtualInputOnWindowThread() {
-    if (!m_impl) return;
+    if (!m_impl || m_impl->windowThreadId != GetCurrentThreadId() || m_impl->endingVirtualInput) return;
     auto& impl = *m_impl;
-    if (impl.virtualStore) impl.virtualStore->Discard();
+    impl.endingVirtualInput = true;
+    // 先阻止提交，再结束 TSF 组合；解除文档关联后才清空文本存储。
+    // Suppress commits before terminating TSF composition, then clear the store after detaching the document.
+    if (impl.virtualStore) impl.virtualStore->CancelUpdates();
+    if (impl.virtualContext) {
+        Microsoft::WRL::ComPtr<ITfContextOwnerCompositionServices> compositions;
+        if (SUCCEEDED(impl.virtualContext->QueryInterface(IID_PPV_ARGS(&compositions))) && compositions)
+            compositions->TerminateComposition(nullptr);
+    }
     ClearSnapshot();
     if (impl.virtualDocument) {
         if (impl.virtualWindow) {
@@ -731,14 +787,17 @@ void TsfImeManager::EndVirtualInputOnWindowThread() {
             if (replaced) replaced->Release();
             impl.virtualWindow = nullptr;
         }
-        impl.threadMgrEx->SetFocus(impl.previousFocus);
+        if (impl.focusChanged) impl.threadMgrEx->SetFocus(impl.previousFocus);
         impl.virtualDocument->Pop(TF_POPF_ALL);
     }
     if (impl.virtualContext) { impl.virtualContext->Release(); impl.virtualContext = nullptr; }
     if (impl.virtualDocument) { impl.virtualDocument->Release(); impl.virtualDocument = nullptr; }
     if (impl.previousAssociation) { impl.previousAssociation->Release(); impl.previousAssociation = nullptr; }
     if (impl.previousFocus) { impl.previousFocus->Release(); impl.previousFocus = nullptr; }
-    if (impl.virtualStore) { impl.virtualStore->Release(); impl.virtualStore = nullptr; }
+    if (impl.virtualStore) { impl.virtualStore->Discard(); impl.virtualStore->Release(); impl.virtualStore = nullptr; }
+    impl.focusChanged = false;
+    impl.virtualSession = 0;
+    impl.endingVirtualInput = false;
 }
 
 void TsfImeManager::SetEditingActive(bool active) {
@@ -748,9 +807,31 @@ void TsfImeManager::SetEditingActive(bool active) {
     }
 }
 
-ImeCandidateSnapshot TsfImeManager::GetSnapshot() const {
+ImeCandidateSnapshot TsfImeManager::GetSnapshot(bool virtualKeyboard) const {
     std::lock_guard<std::mutex> lock(m_snapshotMutex);
+    if (virtualKeyboard && m_keyboardSnapshot.visible) return m_keyboardSnapshot;
     return m_snapshot;
+}
+
+void TsfImeManager::LoadKeyboardCandidateOnWindowThread(std::uint32_t revision) {
+    if (!m_impl || !m_impl->uiElemMgr || m_impl->activeCandidateId == TF_INVALID_UIELEMENTID) return;
+    auto snapshot = GetSnapshot(true);
+    if (snapshot.revision != revision || !snapshot.fromTsf || !snapshot.visible || !snapshot.canLoadMore) return;
+    ITfUIElement* element = nullptr;
+    if (FAILED(m_impl->uiElemMgr->GetUIElement(m_impl->activeCandidateId, &element)) || !element) return;
+    ITfCandidateListUIElement* candidates = nullptr;
+    const HRESULT query = element->QueryInterface(__uuidof(ITfCandidateListUIElement), reinterpret_cast<void**>(&candidates));
+    element->Release();
+    if (FAILED(query) || !candidates) return;
+    ime::AppendKeyboardCandidate(candidates, snapshot);
+    candidates->Release();
+    // COM 调用可能同步触发候选更新；只发布仍属于同一快照的结果，并使重复投递失效。
+    // COM calls may synchronously update candidates; publish only for the same snapshot and invalidate duplicate requests.
+    std::lock_guard<std::mutex> lock(m_snapshotMutex);
+    const auto current = m_keyboardSnapshot.visible ? m_keyboardSnapshot.revision : m_snapshot.revision;
+    if (revision != current) return;
+    snapshot.revision = ++m_snapshotRevision;
+    m_keyboardSnapshot = std::move(snapshot);
 }
 
 bool TsfImeManager::HasActiveTsfCandidates() const {
@@ -767,11 +848,15 @@ void TsfImeManager::SetImmFallbackSnapshot(const ImeCandidateSnapshot& snap) {
     }
     m_snapshot = snap;
     m_snapshot.fromTsf = false;
+    m_snapshot.revision = ++m_snapshotRevision;
+    m_keyboardSnapshot = {};
 }
 
 void TsfImeManager::ClearSnapshot() {
     std::lock_guard<std::mutex> lock(m_snapshotMutex);
     m_snapshot = {};
+    m_snapshot.revision = ++m_snapshotRevision;
+    m_keyboardSnapshot = {};
 }
 
 } // namespace cmm

@@ -1,0 +1,64 @@
+#pragma once
+
+#include "cmm_function_hooks.h"
+#include <array>
+#include <mutex>
+#include <utility>
+
+namespace cmm::hook {
+
+// 同一接口方法可以同时来自原生实现和多个代理；每个入口持有自己的稳定跳板槽。
+// One interface method may come from native and multiple proxy implementations; each entry owns a stable trampoline slot.
+template<class Fn, auto Handler> class MethodHookPool;
+
+template<class... Args, auto Handler>
+class MethodHookPool<HRESULT(STDMETHODCALLTYPE*)(Args...), Handler> {
+public:
+    using Fn = HRESULT(STDMETHODCALLTYPE*)(Args...);
+    static constexpr std::size_t kCapacity = 8;
+
+    static bool Install(void* target) {
+        if (!target) return false;
+        std::lock_guard lock(Mutex());
+        if (!IsRuntimeHooksActive()) return false;
+        for (const auto& entry : Entries())
+            if (GetFunctionHookTargetState(&entry.hook, target) == FunctionHookTargetState::Matching) return true;
+        for (std::size_t i = 0; i < kCapacity; ++i) {
+            auto& entry = Entries()[i];
+            if (!IsFunctionHookInstalled(&entry.hook)) {
+                return InstallFunctionHooks({{&entry.hook, target,
+                    reinterpret_cast<void*>(Detours()[i]), reinterpret_cast<void**>(&entry.original)}});
+            }
+        }
+        return false;
+    }
+
+    static void AppendHooks(std::vector<FunctionHook*>& output) {
+        std::lock_guard lock(Mutex());
+        for (auto& entry : Entries()) if (entry.hook.installed) output.push_back(&entry.hook);
+    }
+
+private:
+    struct Entry { FunctionHook hook{}; Fn original = nullptr; };
+    // 保持进程期存储，避免 DLL 静态析构与仍在途的回调竞争。
+    // Keep process lifetime storage to avoid DLL static destruction racing callbacks still in flight.
+    static auto& Entries() { static auto* entries = new std::array<Entry, kCapacity>{}; return *entries; }
+    static auto& Mutex() { static auto* mutex = new std::mutex; return *mutex; }
+
+    template<std::size_t Slot> static HRESULT STDMETHODCALLTYPE Invoke(Args... args) noexcept {
+        ScopedRuntimeHookCall call;
+        const auto original = Entries()[Slot].original;
+        if (!original) return E_FAIL;
+        try { return Handler(original, args...); }
+        catch (...) { return E_FAIL; }
+    }
+    template<std::size_t... Slots> static constexpr auto MakeDetours(std::index_sequence<Slots...>) {
+        return std::array<Fn, kCapacity>{&Invoke<Slots>...};
+    }
+    static const auto& Detours() {
+        static constexpr auto functions = MakeDetours(std::make_index_sequence<kCapacity>{});
+        return functions;
+    }
+};
+
+}

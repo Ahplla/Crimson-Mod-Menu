@@ -14,8 +14,8 @@ namespace cmm {
 // 返回全局单例
 // Return the global singleton
 OverlayRenderer& OverlayRenderer::Instance() {
-    static OverlayRenderer s_instance;
-    return s_instance;
+    static auto* s_instance = new OverlayRenderer;
+    return *s_instance;
 }
 
 // 初始化内部控制器
@@ -62,7 +62,11 @@ int DrawTextWideEx(
 
     const std::string lang = cmm::I18nManager::Instance().GetActiveLanguage();
     const std::wstring family = cmm::FontLoader::Instance().ResolveFontFamilyForLanguage(lang);
-    IDWriteFontCollection* fontCol = cmm::FontLoader::Instance().GetFontCollection();
+    if (family.empty()) {
+        if (createdDwrite) createdDwrite->Release();
+        return 0;
+    }
+    const auto fontCol = cmm::FontLoader::Instance().GetFontCollection();
     const wchar_t* fontName = (params && params->custom_font_family && params->custom_font_family[0] != L'\0')
         ? params->custom_font_family
         : family.c_str();
@@ -71,7 +75,7 @@ int DrawTextWideEx(
         UINT32 idx = 0;
         BOOL exists = FALSE;
         if (SUCCEEDED(fontCol->FindFamilyName(fontName, &idx, &exists)) && exists) {
-            useCol = fontCol;
+            useCol = fontCol.Get();
         }
     }
 
@@ -91,6 +95,7 @@ int DrawTextWideEx(
         return 0;
     }
 
+    cmm::FontLoader::Instance().ApplyFontFallback(fmt);
     DWRITE_TEXT_ALIGNMENT align = DWRITE_TEXT_ALIGNMENT_LEADING;
     if (params) {
         if (params->text_alignment == 1) align = DWRITE_TEXT_ALIGNMENT_CENTER;

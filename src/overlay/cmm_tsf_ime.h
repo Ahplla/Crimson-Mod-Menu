@@ -32,6 +32,10 @@ struct ImeCandidateSnapshot {
     // 虚拟键盘可显示原生页之后的候选，并通过绝对索引继续翻页。
     // The virtual keyboard may show candidates beyond the native page and continue paging by absolute index.
     bool                     expanded = false;
+    // 快照编号拒绝过期补取请求；读取失败或到达末尾后停止补取，直到输入法更新候选。
+    // Snapshot revisions reject stale refill requests; read failures and list exhaustion stop refills until the IME updates candidates.
+    std::uint32_t            revision = 0;
+    bool                     canLoadMore = true;
     // 当前页内高亮选中的索引（0-based）
     // Highlighted selection index within the current page (0-based)
     std::uint32_t            selectedInPage = 0;
@@ -84,7 +88,8 @@ public:
 
     // 获取最新候选词快照（线程安全，供渲染线程每帧调用）
     // Fetch the latest candidate snapshot (thread-safe, called per frame from the render thread)
-    ImeCandidateSnapshot GetSnapshot() const;
+    ImeCandidateSnapshot GetSnapshot(bool virtualKeyboard = false) const;
+    void LoadKeyboardCandidateOnWindowThread(std::uint32_t revision);
 
     // 当前是否已由 TSF 采集到活跃候选词
     // Whether TSF currently holds active candidates
@@ -107,7 +112,7 @@ public:
     bool ProcessVirtualKey(HWND window, UINT key, bool shift,
         const std::function<void(const std::wstring&, LONG, const std::wstring&, bool)>& update, std::uint32_t session);
     bool ChangeCandidatePageOnWindowThread(int direction);
-    bool SelectCandidateOnWindowThread(std::uint32_t absoluteIndex);
+    bool SelectCandidateOnWindowThread(std::uint32_t absoluteIndex, std::uint32_t session = 0);
     bool BrowseCandidateOnWindowThread(std::uint32_t absoluteIndex);
     void EndVirtualInputOnWindowThread();
     void SetVirtualCaretOnWindowThread(RECT caret);
@@ -122,6 +127,10 @@ private:
     std::atomic<bool>            m_editingActive{false};
     mutable std::mutex           m_snapshotMutex;
     ImeCandidateSnapshot         m_snapshot{};
+    // 虚拟键盘的补取结果独立保存，普通候选窗始终读取原生分页快照。
+    // Store virtual-keyboard refills separately so the ordinary candidate popup always reads the native page snapshot.
+    ImeCandidateSnapshot         m_keyboardSnapshot{};
+    std::uint32_t                m_snapshotRevision = 0;
     std::vector<InputMethodChoice> m_inputMethods;
 };
 

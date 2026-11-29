@@ -80,7 +80,10 @@ enum class OverlayAction : std::uint16_t {
     EditPath,
     // 在默认浏览器打开当前模组的外部主页。
     // Open the current mod's external homepage in the default browser.
-    OpenModHomepage
+    OpenModHomepage,
+    // 清空当前搜索，普通设置页不处理此动作。
+    // Clear the current search; ordinary settings pages ignore this action.
+    ClearSearch
 };
 
 // 鼠标状态快照（由窗口消息采集，供 UI 每帧消费并清空事件位）
@@ -173,6 +176,10 @@ public:
     // 恢复原 WndProc 并解除子类化
     // Restore the original WndProc and remove the subclass
     void DetachFromWindow();
+    bool IsSafeToUnload();
+    // 关闭开始后拒绝 AttachToWindow（Present 线程仍可能每帧请求附加）
+    // Refuse AttachToWindow once shutdown has started (the Present thread may still request an attach every frame)
+    void SetShuttingDown(bool shuttingDown) noexcept { m_shuttingDown.store(shuttingDown, std::memory_order_release); }
 
     // 设置菜单开启状态（开启时屏蔽游戏输入）
     // Set menu-open state (game input is suppressed while open)
@@ -185,6 +192,12 @@ public:
     // 测试叠加层使用真实 XInput 状态处理器，包括按住、录制和文本编辑。
     // The test overlay uses the real XInput state processor, including holds, binding capture and text editing.
     void SetVirtualGamepadState(const XINPUT_GAMEPAD& gamepad);
+#ifdef CMM_UNIT_TESTS
+    // 测试替换真实手柄读取（nullptr 恢复），并单独驱动一次手柄轮询
+    // Tests replace the physical pad read (nullptr restores it) and drive one gamepad poll on its own
+    static void SetXInputReaderForTests(DWORD (WINAPI* reader)(DWORD, XINPUT_STATE*));
+    void UpdateGamepadForTests() { UpdateGamepad(); }
+#endif
     // 处理一条 Win32 消息；返回 true 表示已消费该消息
     // Handle one Win32 message; returns true when the message was consumed
     bool HandleWin32Message(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
@@ -237,6 +250,7 @@ public:
     bool QueueVirtualCharacter(wchar_t character);
     void SelectImeCandidate(std::uint32_t absoluteIndex);
     void BrowseImeCandidate(std::uint32_t absoluteIndex, bool previous);
+    void RequestKeyboardCandidate(std::uint32_t revision);
     void SetVirtualImeEnabled(bool enabled);
     void SelectInputMethod(std::uint32_t id);
     void RefreshInputMethods();
@@ -283,6 +297,9 @@ public:
     // 判断虚拟键码是否匹配开关绑定
     // Whether the virtual key matches the toggle binding
     bool MatchesToggleKey(UINT vk) const noexcept;
+    // 文本编辑时开关绑定是否为会输入字符的按键（此时不关闭菜单）
+    // Whether the toggle binding is a character-typing key while text is being edited (the menu then stays open)
+    bool ToggleBindingTypesText() const noexcept;
     std::uint32_t GetTogglePadMask() const noexcept { return m_togglePadMask.load(std::memory_order_acquire); }
 
 private:
@@ -299,6 +316,12 @@ private:
     // Poll XInput gamepad state and translate it into actions
     void UpdateGamepad();
     void ProcessGamepadState(const XINPUT_STATE& state);
+    // 写入录制结果并结束按键录制
+    // Store the capture result and end keybind capture
+    void FinishKeybindCapture(KeybindCaptureResult result);
+    // 录制键鼠绑定（withModifiers 为真时附带当前 Ctrl/Alt/Shift）
+    // Capture a keyboard/mouse binding (with the current Ctrl/Alt/Shift when withModifiers is true)
+    void CaptureKeyboardMouseBinding(UINT code, bool withModifiers);
     std::atomic<bool> m_virtualGamepadActive{false};
     // 菜单打开时的鼠标光标回退采样
     // Mouse cursor fallback sampling while the menu is open
@@ -334,9 +357,25 @@ private:
     std::atomic<unsigned>        m_holdKeys{0};
     std::atomic<unsigned>        m_holdPad{0};
     std::atomic<HWND>            m_attachedHwnd{nullptr};
-    // 原始窗口过程与保存的光标
-    // Original window procedure and saved cursor
-    WNDPROC                      m_origWndProc = nullptr;
+    std::atomic<bool> m_shuttingDown{false};
+    std::atomic<bool> m_tsfDetached{true};
+    // 每个子类化过的窗口一条记录：原窗口过程在安装子类前发布；被别的子类压住无法摘除时保留在链中做纯转发。
+    // One record per subclassed window: the original proc is published before the subclass is installed; when another
+    // subclass sits above ours and we cannot unhook, we stay in the chain as a pure pass-through.
+    struct SubclassRecord {
+        std::atomic<HWND>    hwnd{nullptr};
+        std::atomic<WNDPROC> original{nullptr};
+        std::atomic<bool>    passThrough{true};
+        std::atomic<bool>    inChain{false};
+    };
+    std::array<SubclassRecord, 8> m_subclasses{};
+    std::mutex                   m_subclassMutex;
+    SubclassRecord* FindSubclass(HWND hwnd) noexcept;
+    // 在窗口线程恢复菜单打开前的光标
+    // Restore the pre-menu cursor on the window thread
+    void RestoreCursorOnWindowThread(HWND hwnd, WNDPROC original);
+    // 保存的光标
+    // Saved cursor
     HCURSOR                      m_savedCursor = nullptr;
 
     // 线程安全 IME 同步状态（由渲染线程写入，窗口线程消费）
@@ -406,6 +445,9 @@ private:
     // 手柄绑定捕获期间记录到的峰值掩码与捕获起始节拍
     // Peak mask recorded during gamepad bind capture and capture start tick
     std::uint32_t                m_capturePadPeakMask = 0;
+    // 录制开始后是否已观察到手柄全部松开
+    // Whether all gamepad buttons were seen released after capture started
+    bool                         m_capturePadArmed = false;
     ULONGLONG                    m_captureStartTick = 0;
     // 待确认的单键修饰键按下状态（用于支持单独 Shift / Ctrl / Alt 绑定录制）
     // Pending modifier key pressed state (supports capturing standalone Shift / Ctrl / Alt)

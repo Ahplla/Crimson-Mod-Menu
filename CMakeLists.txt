@@ -1,7 +1,27 @@
 # 文件用途：Crimson Mod Menu 顶层 CMake 构建脚本（宿主 ASI + 示例模组 + 单元测试）
 # File purpose: top-level CMake build script for Crimson Mod Menu (host ASI + sample mod + unit tests)
 cmake_minimum_required(VERSION 3.20)
+cmake_policy(SET CMP0091 NEW)
+# 静态链接运行库，避免插件依赖游戏目录中的旧版 VC 运行库。
+# Link the runtime statically so plugins do not depend on an older VC runtime in the game directory.
+set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 project(CrimsonModMenu C CXX)
+
+# 直接使用 CMake 构建时也根据输入更新内嵌配置与第三方许可。
+# Regenerate embedded configuration and third party notices from their inputs in direct CMake builds too.
+find_program(CMM_POWERSHELL NAMES pwsh powershell REQUIRED)
+file(MAKE_DIRECTORY "${CMAKE_SOURCE_DIR}/generated")
+add_custom_command(OUTPUT "${CMAKE_SOURCE_DIR}/generated/cmm_default_config.h"
+    COMMAND "${CMM_POWERSHELL}" -NoProfile -ExecutionPolicy Bypass -File "${CMAKE_SOURCE_DIR}/scripts/generate-default-config.ps1"
+        -InputPath "${CMAKE_SOURCE_DIR}/config/CrimsonModMenu.ini" -OutputPath "${CMAKE_SOURCE_DIR}/generated/cmm_default_config.h"
+    DEPENDS config/CrimsonModMenu.ini scripts/generate-default-config.ps1 VERBATIM)
+add_custom_command(OUTPUT "${CMAKE_SOURCE_DIR}/generated/cmm_licenses.h"
+    COMMAND "${CMM_POWERSHELL}" -NoProfile -ExecutionPolicy Bypass -File "${CMAKE_SOURCE_DIR}/scripts/generate-license-header.ps1"
+        -InputPath "${CMAKE_SOURCE_DIR}/Licenses.txt"
+        -OutputPath "${CMAKE_SOURCE_DIR}/generated/cmm_licenses.h"
+    DEPENDS Licenses.txt scripts/generate-license-header.ps1 VERBATIM)
+add_custom_target(cmm_generated_headers DEPENDS
+    "${CMAKE_SOURCE_DIR}/generated/cmm_default_config.h" "${CMAKE_SOURCE_DIR}/generated/cmm_licenses.h")
 
 # 使用 C++23
 # Require C++23
@@ -50,8 +70,11 @@ set(CMM_CORE_SOURCES
     src/core/cmm_background_task.cpp
     src/core/cmm_config.cpp
     src/mod_discovery/cmm_registry.cpp
+    src/mod_discovery/cmm_mod_persistence.cpp
     src/mod_discovery/cmm_dialogs.cpp
     src/mod_discovery/cmm_hotkeys.cpp
+    src/mod_discovery/cmm_charts.cpp
+    src/mod_discovery/cmm_toasts.cpp
     src/bridge/cmm_i18n.cpp
     src/overlay/cmm_overlay_assets.cpp
     src/overlay/cmm_font_loader.cpp
@@ -66,6 +89,8 @@ set(CMM_CORE_SOURCES
     src/overlay/ui/cmm_ui_fourway.cpp
     src/overlay/ui/cmm_ui_model.cpp
     src/overlay/ui/cmm_ui_widgets.cpp
+    src/overlay/ui/cmm_ui_chart.cpp
+    src/overlay/ui/cmm_ui_toast.cpp
     src/overlay/ui/cmm_ui_controller.cpp
     src/overlay/ui/cmm_ui_dialog.cpp
     src/overlay/ui/cmm_text_editor_api.cpp
@@ -80,6 +105,7 @@ add_library(CrimsonModMenu SHARED
     ${MINHOOK_SOURCES}
     ${CMM_CORE_SOURCES}
 )
+add_dependencies(CrimsonModMenu cmm_generated_headers)
 
 # 宿主导出符号的编译宏
 # Compile definition for exporting host symbols
@@ -143,3 +169,4 @@ endforeach()
 set_property(SOURCE "${CMM_RESOURCE_SCRIPT}" APPEND PROPERTY OBJECT_DEPENDS ${CMM_TEXTURE_RESOURCES})
 add_subdirectory(tests/sample_mod)
 add_subdirectory(tests/unit_tests)
+add_dependencies(cmm_unit_tests cmm_generated_headers)

@@ -14,10 +14,13 @@ CrimsonModMenu.ini lives beside CrimsonModMenu.asi. The menu reads it during ini
 | Input | ForceVirtualKeyboard | false | Show the virtual keyboard during mouse text editing as well |
 | Input | VirtualGamepadOverlay | false | Show a clickable controller panel for simulated controller input |
 | General | AutoSave | false | Request saving when mod settings change |
+| Notifications | Enabled | true | Allow mod Toasts; disabling clears existing notifications and rejects new submissions and updates |
 | Audio | Volume | 100 | Menu sound volume, from 0 through 100; zero mutes host and mod playback independently of game volume |
 | Safety | CallbackTimeoutMs | 2000 | Elapsed time limit in milliseconds for a mod callback; 0 disables monitoring, 100 through 60000 are accepted |
 
 Use true or false for Boolean options. Use the exact section and key names shown above. Language choices and canonical values appear in [Localization](Localization.md).
+
+The Show Mod Notifications toggle under General, Mod Notifications controls Notifications, Enabled. Turning it off clears active and queued Toasts. Turning it on permits future notifications without restoring the cleared queue.
 
 ## Common configurations
 
@@ -31,6 +34,7 @@ Use true or false for Boolean options. Use the exact section and key names shown
 | Show the keyboard while using a mouse | Input | ForceVirtualKeyboard | true |
 | Save changes automatically | General | AutoSave | true |
 | Mute menu sounds | Audio | Volume | 0 |
+| Hide mod Toasts | Notifications | Enabled | false |
 
 ## Binding names
 
@@ -40,7 +44,7 @@ GamepadIconStyle changes the displayed button artwork. GamepadToggle continues t
 
 ## Persistence responsibilities
 
-CrimsonModMenu.ini stores the host's configuration. Participating mods manage their own settings through their save callbacks and chosen configuration format. AutoSave requests those callbacks, so each mod controls how the resulting values are written.
+CrimsonModMenu.ini stores the host's configuration. Participating mods manage their own settings through their save callbacks and chosen configuration format. AutoSave requests those callbacks, so each mod controls how the resulting values are written. Mods that use [host persistence](Host-Persistence.md) have their values stored by the menu in the CrimsonModMenu.mods folder beside the plugin, one file per mod.
 
 ## Callback timeouts
 

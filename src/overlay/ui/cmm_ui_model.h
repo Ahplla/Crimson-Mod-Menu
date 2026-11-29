@@ -9,6 +9,7 @@
 #include "cmm_external_text_editor.h"
 #include "../cmm_overlay_input.h"
 #include "../../mod_discovery/cmm_registry.h"
+#include "../../mod_discovery/cmm_charts.h"
 
 #include <d2d1.h>
 #include <cstdint>
@@ -139,6 +140,9 @@ struct DisplayRow {
     mutable Microsoft::WRL::ComPtr<ID2D1Bitmap> icon_bitmap;
     mutable ID2D1RenderTarget* icon_target = nullptr;
     mutable std::shared_ptr<const ItemIcon> icon_bitmap_source;
+    // 长文本行附加的图表；数据由 ChartStore 持有，推送采样无需重建行快照。
+    // Chart attached to a long-text row; ChartStore owns the data, so pushed samples need no row-snapshot rebuild.
+    std::shared_ptr<const ChartEntry> chart;
     bool           is_modified = false;
     bool           expanded = false;
     // 分组行是否允许折叠（允许折叠时该行可聚焦、可点击切换展开/收起）
@@ -179,15 +183,16 @@ struct DisplayRow {
     int            order_total = 0;
 
     // [GameCSS] settingsview.css:64、keyguide.css:96：图标宽度与间距共用；无图标时仅显式开启的普通行保留空位。
+    // [GameCSS] settingsview.css:64, keyguide.css:96: share icon sizing and spacing; only explicitly opted-in ordinary rows reserve empty slots.
     bool HasLeadingIconSlot() const noexcept {
-        return (item.icon || item.control_type == CRIMSON_CONTROL_FONT ||
+        return (item.icon ||
             (item.presentation & CRIMSON_PRESENTATION_RESERVE_ICON_SPACE)) && kind != RowKind::Section && kind != RowKind::LongText &&
             kind != RowKind::CustomRow && kind != RowKind::Table && kind != RowKind::ColorChannel &&
             kind != RowKind::ColorHex && kind != RowKind::MultiSelectOption && kind != RowKind::ReorderItem;
     }
 
     bool HasLeadingIcon() const noexcept {
-        return HasLeadingIconSlot() && (item.icon || item.control_type == CRIMSON_CONTROL_FONT);
+        return HasLeadingIconSlot() && item.icon;
     }
 
     // 测量和绘制共用文字起点，避免空图标行的换行宽度与实际显示不一致。
@@ -387,6 +392,9 @@ struct VirtualGamepadState {
 // [GameHTML] modalmessage.thtml:34-60: all confirmation modals share action buttons, focus and hold state.
 struct ModalActionBar {
     int selectedButton = 0;
+    // [GameCSS] templatecommon.css:2857 .modal-message-text-area：默认正文宽 600px，单行保存通知由布局按文字宽度扩展。
+    // [GameCSS] templatecommon.css:2857 .modal-message-text-area: default body width is 600px; layout expands single-line save notices to their measured text width.
+    float messageWidth = 600.0f;
     // [GameHTML] keyguide.thtml:50 .keyguide-hover：鼠标悬停与方向键焦点分开，移出后不残留选中高光。
     // [GameHTML] keyguide.thtml:50 .keyguide-hover: separate pointer hover from navigation focus so leaving a button clears its highlight.
     bool keyboardFocus = true;
@@ -451,6 +459,12 @@ struct ConfirmModalState : ModalActionBar {
     std::size_t         tab_index = 0;
     std::size_t         sec_index = 0;
     std::size_t         item_index = 0;
+    // 目标稳定身份：确认时按键重新定位，目标消失或类型改变则取消
+    // Target stable identity: re-resolved by key on confirm; cancelled when the target vanished or changed type
+    std::string         mod_id;
+    std::string         tab_key;
+    std::string         item_key;
+    CrimsonControlType  control_type = CRIMSON_CONTROL_BUTTON;
     // 待覆盖保存的完整文件路径（FileOverwrite 模式使用）
     // Pending full file path to overwrite (used in FileOverwrite mode)
     std::string         pendingFilePath;
@@ -494,6 +508,12 @@ struct FileBrowserModal {
     std::size_t                   targetTabIndex = 0;
     std::size_t                   targetSecIndex = 0;
     std::size_t                   targetItemIndex = 0;
+    // 目标稳定身份：提交路径时按键重新定位，目标消失或类型改变则关闭浏览器
+    // Target stable identity: re-resolved by key on commit; the browser closes when the target vanished or changed type
+    std::string                   targetModId;
+    std::string                   targetTabKey;
+    std::string                   targetItemKey;
+    CrimsonControlType            targetControlType = CRIMSON_CONTROL_FILE_PATH;
     std::vector<std::string>      drives;
     std::size_t                   currentDriveIndex = 0;
     bool                          driveMenuOpen = false;

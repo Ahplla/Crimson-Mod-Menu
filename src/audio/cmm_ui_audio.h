@@ -1,7 +1,7 @@
 // 内嵌原生 PCM、音库参数和有界异步播放；渲染线程不访问磁盘或创建设备。
 // Embedded native PCM, bank parameters and bounded asynchronous playback; rendering never accesses disk or creates devices.
 #pragma once
-#include "crimson_mod_menu_audio_api.h"
+#include "crimson_mod_menu_api.h"
 #include <windows.h>
 #include <cstdint>
 #include <span>

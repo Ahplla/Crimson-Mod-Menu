@@ -55,7 +55,7 @@ Players can adjust layer visibility and order through the host's overlay setting
 
 ## Querying layer state
 
-The optional CrimsonModMenu_OverlayState export accepts mod_id and layer_id and returns 0 for an absent layer, 1 for a disabled layer, or 2 for an enabled layer. Resolve it as CrimsonModMenuOverlayStateFn and check availability separately from the v1 function table.
+The overlay_state member accepts mod_id and layer_id and returns 0 for an absent layer, 1 for a disabled layer or 2 for an enabled layer. Check CRIMSON_API_HAS(api, overlay_state) before calling it on an older host.
 
 A worker can use this query to follow changes made in the overlay settings. It reports layer registration and enabled state, while actual presentation also depends on callback availability and the current rendering session.
 

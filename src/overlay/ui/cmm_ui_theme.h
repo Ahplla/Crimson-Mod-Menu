@@ -5,7 +5,10 @@
 #include <windows.h>
 
 #include <cmath>
+#include <list>
 #include <string>
+#include <string_view>
+#include <unordered_map>
 #include <vector>
 #include <wrl/client.h>
 #include "../cmm_key_icons.h"
@@ -276,7 +279,7 @@ public:
     // [GameHTML] keyguide.thtml:63 inherits the 2px shadow from font-text-sub-white; shadow3 only preserves compatibility with existing callers.
     void DrawTextStroked(ID2D1RenderTarget* dc, const std::wstring& text,
                          IDWriteTextFormat* fmt, const D2D1_RECT_F& rect,
-                         ID2D1Brush* fg, bool shadow3) const;
+                         ID2D1Brush* fg, bool shadow3, float strokeAlpha = 102.0f / 255.0f) const;
 
     // 测量文本宽度（受 maxWidth 限制）
     // Measure text width (clamped by maxWidth)
@@ -436,6 +439,12 @@ public:
     std::uint64_t TextFormatRevision() const noexcept      { return m_textFormatRevision; }
     IDWriteTextFormat* FormatDescTitle() const noexcept    { return m_formatDescTitle; }
     IDWriteTextFormat* FormatDescBody() const noexcept     { return m_formatDescBody; }
+    IDWriteTextFormat* FormatToastShort() const noexcept { return m_formatToastShort; }
+    IDWriteTextFormat* FormatToastPanel() const noexcept { return m_formatToastPanel; }
+    IDWriteTextFormat* FormatToastTitle() const noexcept { return m_formatToastTitle; }
+    IDWriteTextFormat* FormatToastEventTitle() const noexcept { return m_formatToastEventTitle; }
+    IDWriteTextFormat* FormatToastEventBody() const noexcept { return m_formatToastEventBody; }
+    IDWriteTextFormat* FormatChartCaption() const noexcept { return m_formatChartCaption; }
     IDWriteTextFormat* FormatSmall() const noexcept        { return m_formatSmall; }
     IDWriteTextFormat* FormatVersion() const noexcept      { return m_formatVersion; }
     IDWriteTextFormat* FormatKeyguide() const noexcept     { return m_formatKeyguide; }
@@ -522,6 +531,12 @@ private:
     std::uint64_t        m_textFormatRevision = 0;
     IDWriteTextFormat*    m_formatDescTitle = nullptr;
     IDWriteTextFormat*    m_formatDescBody = nullptr;
+    IDWriteTextFormat* m_formatToastShort = nullptr;
+    IDWriteTextFormat* m_formatToastPanel = nullptr;
+    IDWriteTextFormat* m_formatToastTitle = nullptr;
+    IDWriteTextFormat* m_formatToastEventTitle = nullptr;
+    IDWriteTextFormat* m_formatToastEventBody = nullptr;
+    IDWriteTextFormat* m_formatChartCaption = nullptr;
     IDWriteTextFormat*    m_formatSmall = nullptr;
     IDWriteTextFormat*    m_formatVersion = nullptr;
     IDWriteTextFormat*    m_formatKeyguide = nullptr;
@@ -540,10 +555,24 @@ private:
         DWRITE_TEXT_ALIGNMENT align;
         DWRITE_PARAGRAPH_ALIGNMENT paragraph;
         DWRITE_WORD_WRAPPING wrap;
-        std::uint64_t used;
     };
-    mutable std::vector<LayoutEntry> m_layouts;
-    mutable std::uint64_t m_layoutClock = 0;
+    // 布局缓存键；text 指向链表节点内的字符串（节点地址稳定）。
+    // Layout cache key; text views the string inside the list node (node addresses are stable).
+    struct LayoutKey {
+        std::wstring_view text;
+        IDWriteTextFormat* format;
+        float width, height;
+        DWRITE_TEXT_ALIGNMENT align;
+        DWRITE_PARAGRAPH_ALIGNMENT paragraph;
+        DWRITE_WORD_WRAPPING wrap;
+        bool operator==(const LayoutKey&) const = default;
+    };
+    struct LayoutKeyHash { std::size_t operator()(const LayoutKey& key) const noexcept; };
+    // 哈希索引加最近使用链表（表头最新），查找与淘汰均为常数时间。
+    // Hash index plus a most-recently-used list (front is newest): lookup and eviction are constant time.
+    mutable std::list<LayoutEntry> m_layouts;
+    mutable std::unordered_map<LayoutKey, std::list<LayoutEntry>::iterator, LayoutKeyHash> m_layoutIndex;
+    void ClearLayoutCache() const { m_layoutIndex.clear(); m_layouts.clear(); }
     std::string           m_lastLangCode;
     std::wstring          m_currentFontFamily;
     IDWriteFontCollection* m_lastFontCollection = nullptr;

@@ -7,11 +7,11 @@
 #include "overlay/cmm_overlay_renderer.h"
 #include <atomic>
 #include <chrono>
+#include <cstdlib>
 #include <cstdio>
 #include <thread>
 
 namespace {
-static_assert(sizeof(CrimsonHotkeyApiV1) == 24 && offsetof(CrimsonHotkeyApiV1, set_listener) == 8);
 static_assert(sizeof(CrimsonHotkeyListener) == 64 && offsetof(CrimsonHotkeyListener, on_triggered) == 40);
 static_assert(sizeof(CrimsonHotkeyEvent) == 56 && offsetof(CrimsonHotkeyEvent, gamepad_index) == 48);
 struct Events {
@@ -52,23 +52,9 @@ int TestHotkeyListeners() {
     cmm::Overlay::Instance().Close();
     cmm::Overlay::Instance().FinishClose();
     cmm::OverlayInput::Instance().Reset();
-    CrimsonHotkeyApiV1 api{};
-    HOTKEY_CHECK(CrimsonModMenu_GetHotkeyApi(1, &api, sizeof(api)));
-    HOTKEY_CHECK(api.api_version == 1 && api.struct_size == sizeof(api) && api.set_listener && api.set_enabled);
-    std::array<unsigned char, sizeof(api) + 8> output;
-    output.fill(0xa5);
-    const auto original = output;
-    for (const auto version : {0u, 2u, UINT32_MAX}) {
-        HOTKEY_CHECK(!CrimsonModMenu_GetHotkeyApi(version, output.data(), static_cast<uint32_t>(output.size())));
-        HOTKEY_CHECK(output == original);
-    }
-    for (uint32_t size = 0; size < sizeof(api); ++size) {
-        HOTKEY_CHECK(!CrimsonModMenu_GetHotkeyApi(1, output.data(), size));
-        HOTKEY_CHECK(output == original);
-    }
-    HOTKEY_CHECK(!CrimsonModMenu_GetHotkeyApi(1, nullptr, sizeof(api)));
-    HOTKEY_CHECK(CrimsonModMenu_GetHotkeyApi(1, output.data(), static_cast<uint32_t>(output.size())));
-    for (size_t i = sizeof(api); i < output.size(); ++i) HOTKEY_CHECK(output[i] == 0xa5);
+    CrimsonModMenuApiV1 api{};
+    HOTKEY_CHECK(crimson::LoadApi(api));
+    HOTKEY_CHECK(CRIMSON_API_HAS(api,set_hotkey_listener) && CRIMSON_API_HAS(api,set_hotkey_enabled));
     crimson::Client client;
     HOTKEY_CHECK(client.Connect() && client.HasHotkeys());
     crimson::Mod mod(client, "hotkey_test");
@@ -109,9 +95,9 @@ int TestHotkeyListeners() {
     HOTKEY_CHECK(!mod.ListenHotkey("action", "F6+F7", &Record, &events));
     HOTKEY_CHECK(!mod.ListenHotkey("action", "", &Record, &events));
     HOTKEY_CHECK(!mod.ListenHotkey("action", "F6", nullptr));
-    HOTKEY_CHECK(!api.set_listener("missing", "action", &invalid));
-    HOTKEY_CHECK(!api.set_listener(nullptr, "action", nullptr));
-    HOTKEY_CHECK(!api.set_enabled("hotkey_test", "action", 2));
+    HOTKEY_CHECK(!api.set_hotkey_listener("missing", "action", &invalid));
+    HOTKEY_CHECK(!api.set_hotkey_listener(nullptr, "action", nullptr));
+    HOTKEY_CHECK(api.set_hotkey_enabled("hotkey_test", "action", 2));
     HOTKEY_CHECK(!mod.SetHotkeyEnabled("absent", true));
     invalid.bindings = bindings; invalid.tab_key = "settings"; invalid.item_key = "key";
     HOTKEY_CHECK(!mod.SetHotkeyListener("action", &invalid));
@@ -301,6 +287,47 @@ int TestHotkeyListeners() {
     HOTKEY_CHECK(mod.ListenHotkey("clear", "F6", &Record, &events));
     registry.Clear(); sample(); HOTKEY_CHECK(!registry.HasHotkeyListeners());
     keyValue = "F6";
+
+    // 分发解析设置项时，get_tab_content 可等待另一线程注册和注销模组，不得死锁。
+    // While dispatch resolves an item, get_tab_content may wait for another thread to register and unregister a mod without deadlock.
+    struct WorkerState { const crimson::Client* client; std::atomic<int> calls{0}; std::atomic<bool> ok{false}; } worker{&client};
+    CrimsonModRegistration workerRegistration{};
+    workerRegistration.get_tabs = &LoadTabs;
+    workerRegistration.get_tab_content = +[](const char* lang, const char* tab, CrimsonModTabContent* out, void* data) -> int {
+        auto& state = *static_cast<WorkerState*>(data);
+        ++state.calls;
+        std::thread peer([&state] {
+            crimson::Mod other(*state.client, "hotkey_peer");
+            CrimsonModRegistration peerRegistration{};
+            peerRegistration.get_tabs = &LoadTabs;
+            state.ok = other.Register(peerRegistration) && other.Unregister();
+        });
+        peer.join();
+        return LoadContent(lang, tab, out, data);
+    };
+    workerRegistration.user_data = &worker;
+    crimson::Mod workerMod(client, "hotkey_worker");
+    HOTKEY_CHECK(workerMod.Register(workerRegistration));
+    events = {};
+    HOTKEY_CHECK(workerMod.ListenItemHotkey("worker", "settings", "key", &Record, &events));
+    // 首次分发在辅助线程中解析设置项，便于超时检测。
+    // The first dispatch resolves the item on a helper thread so a timeout can detect a hang.
+    input.keys.fill(false); input.pads.fill(0);
+    std::atomic<bool> dispatched{false};
+    std::thread resolving([&] { sample(); dispatched = true; });
+    const auto resolveDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!dispatched.load() && std::chrono::steady_clock::now() < resolveDeadline) std::this_thread::yield();
+    if (!dispatched.load()) {
+        // 死锁的线程无法回收，直接以失败退出而不是挂起测试。
+        // A deadlocked thread cannot be reclaimed; exit with failure instead of hanging the test run.
+        std::fprintf(stderr, "Hotkey check failed at %d: dispatch deadlocked in get_tab_content\n", __LINE__);
+        std::fflush(stderr);
+        std::_Exit(1);
+    }
+    resolving.join();
+    HOTKEY_CHECK(worker.calls.load() >= 1 && worker.ok.load());
+    input.keys[VK_F6] = true; sample(); HOTKEY_CHECK(events.count == 1 && events.item == "key");
+    HOTKEY_CHECK(workerMod.Unregister() && !registry.HasHotkeyListeners());
     std::puts("[PASS] TestHotkeyListeners");
     return 0;
 #undef HOTKEY_CHECK

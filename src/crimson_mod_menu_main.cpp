@@ -1,7 +1,7 @@
 #include "overlay/cmm_system_fonts.h"
 // Crimson Mod Menu 的 DLL 入口源文件：把自身注册为宿主模组，并启动 DXGI 叠加层与后台工作线程
 // DLL entry source of Crimson Mod Menu: registers itself as the host mod, and starts the DXGI overlay plus the background worker thread
-#include "crimson_mod_menu_helpers.hpp"
+#include "crimson_mod_menu.hpp"
 #include "crimson_mod_menu_version.h"
 #include "cmm_licenses.h"
 #include "core/cmm_config.h"
@@ -217,6 +217,44 @@ const LangText kSelfSecTesting[] = {
     { "fre", "Tests et accessibilité" }, { "spa-es", "Pruebas y accesibilidad" }, { "spa-mx", "Pruebas y accesibilidad" },
     { "por-br", "Testes e acessibilidade" }, { "rus", "Тестирование и доступность" }, { "ita", "Test e accessibilità" },
     { "pol", "Testy i dostępność" }, { "tur", "Test ve Erişilebilirlik" }, { "ara", "الاختبار وإمكانية الوصول" }
+};
+
+// "模组通知" 分组与开关的多语言表
+// Localized texts of the "Mod Notifications" section and switch
+const LangText kSelfSecToasts[] = {
+    { "eng", "Mod Notifications" }, { "zho-cn", "模组通知" }, { "zho-tw", "模組通知" },
+    { "kor", "모드 알림" }, { "jpn", "Mod通知" }, { "ger", "Mod-Benachrichtigungen" },
+    { "fre", "Notifications des mods" }, { "spa-es", "Notificaciones de mods" }, { "spa-mx", "Notificaciones de mods" },
+    { "por-br", "Notificações de mods" }, { "rus", "Уведомления модов" }, { "ita", "Notifiche dei mod" },
+    { "pol", "Powiadomienia modów" }, { "tur", "Mod Bildirimleri" }, { "ara", "إشعارات التعديلات" }
+};
+
+const LangText kSelfToastsTitle[] = {
+    { "eng", "Show Mod Notifications" }, { "zho-cn", "显示模组通知" }, { "zho-tw", "顯示模組通知" },
+    { "kor", "모드 알림 표시" }, { "jpn", "Mod通知を表示" }, { "ger", "Mod-Benachrichtigungen anzeigen" },
+    { "fre", "Afficher les notifications des mods" }, { "spa-es", "Mostrar notificaciones de mods" }, { "spa-mx", "Mostrar notificaciones de mods" },
+    { "por-br", "Mostrar notificações de mods" }, { "rus", "Показывать уведомления модов" }, { "ita", "Mostra notifiche dei mod" },
+    { "pol", "Pokazuj powiadomienia modów" }, { "tur", "Mod Bildirimlerini Göster" }, { "ara", "إظهار إشعارات التعديلات" }
+};
+
+// Toast 文案描述实际通知行为，不限制为屏幕角落。
+// Toast help describes notification behavior without restricting it to a screen corner.
+const LangText kSelfToastsDesc[] = {
+    {"eng","Allow mods to display Toast messages during gameplay without capturing input."},
+    {"zho-cn","允许模组在游戏中显示 Toast 通知，不占用输入。"},
+    {"zho-tw","允許模組在遊戲中顯示 Toast 通知，不佔用輸入。"},
+    {"kor","입력을 가로채지 않고 게임 중 모드 Toast 알림을 표시합니다."},
+    {"jpn","入力を奪わずに、プレイ中の Mod Toast 通知を表示します。"},
+    {"ger","Mods dürfen während des Spiels Toast-Meldungen anzeigen, ohne Eingaben abzufangen."},
+    {"fre","Autoriser les messages Toast des mods pendant le jeu sans capturer les commandes."},
+    {"spa-es","Permitir mensajes Toast de mods durante el juego sin capturar los controles."},
+    {"spa-mx","Permitir mensajes Toast de mods durante el juego sin capturar los controles."},
+    {"por-br","Permitir mensagens Toast de mods durante o jogo sem capturar os controles."},
+    {"rus","Разрешить уведомления Toast от модов во время игры без перехвата управления."},
+    {"ita","Consenti ai mod di mostrare messaggi Toast durante il gioco senza acquisire i comandi."},
+    {"pol","Zezwalaj na komunikaty Toast modów podczas gry bez przechwytywania sterowania."},
+    {"tur","Modların oyun sırasında girişleri engellemeden Toast mesajları göstermesine izin verir."},
+    {"ara","السماح للتعديلات بعرض إشعارات Toast أثناء اللعب دون اعتراض الإدخال."}
 };
 
 // "强制显示手柄界面" 设置项标题与描述的多语言表
@@ -569,7 +607,8 @@ int SelfGetTabContent(const char* tab_key, const char* lang_code, CrimsonModTabC
         static thread_local CrimsonModSettingItem s_input_items[3];
         static thread_local CrimsonModSettingItem s_persist_items[2];
         static thread_local CrimsonModSettingItem s_test_items[3];
-        static thread_local CrimsonModSection s_sections[4];
+        static thread_local CrimsonModSettingItem s_toast_items[1];
+        static thread_local CrimsonModSection s_sections[5];
 
         const auto& langs = cmm::I18nManager::GetSupportedLanguages();
         // 下拉框第 0 项为“自动”：优先跟随游戏语言，无法读取时使用系统语言
@@ -686,7 +725,7 @@ int SelfGetTabContent(const char* tab_key, const char* lang_code, CrimsonModTabC
         s_test_items[2].current_value = crimson::Value(cfg.force_virtual_keyboard);
 
         // 组装 General 页的四个区块：本地化 / 快捷键 / 持久化 / 测试与辅助
-        // Assemble the four General-page sections: localization / hotkeys / persistence / testing & accessibility
+        // Assemble the General-page sections: localization / hotkeys / persistence / testing & accessibility
         s_sections[0] = {
             "sec_self_localization",
             PickByLang(lang_code, kSelfSecLocalization, std::size(kSelfSecLocalization), "Language & Localization"),
@@ -712,8 +751,15 @@ int SelfGetTabContent(const char* tab_key, const char* lang_code, CrimsonModTabC
             3
         };
 
+        // [GameHTML] settingsview.html:66-76；[GameCSS] selection.css:5-11：通知开关作为独立设置行。
+        // [GameHTML] settingsview.html:66-76; [GameCSS] selection.css:5-11: the notification toggle is a standalone settings row.
+        s_toast_items[0]=crimson::Toggle("Notifications.Enabled",
+            PickByLang(lang_code,kSelfToastsTitle,std::size(kSelfToastsTitle),kSelfToastsTitle[0].text),true,
+            PickByLang(lang_code,kSelfToastsDesc,std::size(kSelfToastsDesc),kSelfToastsDesc[0].text));
+        s_toast_items[0].current_value=crimson::Value(cfg.toasts_enabled);
+        s_sections[4]={"sec_self_toasts",PickByLang(lang_code,kSelfSecToasts,std::size(kSelfSecToasts),kSelfSecToasts[0].text),s_toast_items,1};
         out_content->sections = s_sections;
-        out_content->section_count = 4;
+        out_content->section_count = 5;
         return 1;
     }
 
@@ -806,7 +852,7 @@ int SelfGetTabContent(const char* tab_key, const char* lang_code, CrimsonModTabC
         s_about_body = std::format(
             "{}\n\n"
             "{}: v{}\n"
-            "{}: dofo7777\n"
+            "{}: dofo7777, Daebak\n"
             "{}\n"
             "{}: {}\n"
             "{}: {}\n"
@@ -887,6 +933,10 @@ void SelfOnSettingChanged(const char*, const char* key, const CrimsonSettingValu
     if (!key || !val) return;
     if (std::strcmp(key, "Audio.Volume") == 0 && val->type == CRIMSON_VALUE_INT) {
         cmm::HostConfigStore::Instance().UpdateUiSoundVolume(static_cast<unsigned>(val->int_val));
+        return;
+    }
+    if (std::strcmp(key,"Notifications.Enabled")==0 && val->type==CRIMSON_VALUE_BOOL) {
+        cmm::HostConfigStore::Instance().UpdateToastsEnabled(val->bool_val!=0);
         return;
     }
     if (std::strcmp(key, "General.Language") == 0 && val->type == CRIMSON_VALUE_INT) {
@@ -993,7 +1043,7 @@ void RegisterMenu() {
     reg.mod_id = "CDModMenu";
     reg.fallback_name = kSelfModName;
     reg.mod_version = CRIMSON_MOD_MENU_VERSION_STRING;
-    reg.mod_author = "dofo7777";
+    reg.mod_author = "dofo7777, Daebak";
     reg.has_homepage = 0;
     reg.get_mod_info = &SelfGetModInfo;
     reg.get_tabs = &SelfGetTabs;
@@ -1016,8 +1066,8 @@ void RegisterMenu() {
 // 后台工作线程：安装崩溃处理与日志系统，注册菜单后进入事件循环
 // Background worker thread: install the crash handler and logging, register the menu, then run the event loop
 DWORD WINAPI RunMenu(void* pinned_module) {
-    cmm::InstallCrashHandler();
     cmm::InitLog(g_self_module);
+    cmm::InstallCrashHandler();
     if (!cmm::StartCallbackWatchdog()) {
         cmm::LogWarn("Callback watchdog unavailable; elapsed time will only be checked when callbacks return");
     }
@@ -1053,7 +1103,10 @@ DWORD WINAPI RunMenu(void* pinned_module) {
         // Before leaving the loop: unhook the save-wake event, flush pending saves once more and stop the overlay
         cmm::HostConfigStore::Instance().SetSaveWakeEvent(nullptr);
         cmm::HostConfigStore::Instance().FlushPendingSave();
-        cmm::Overlay::Instance().Stop();
+        if (!cmm::Overlay::Instance().Stop()) {
+            cmm::LogError("shutdown_not_quiescent=1; self_pin_retained=1; unload_safe=0");
+            ExitThread(1);
+        }
     }
     cmm::StopCallbackWatchdog();
     cmm::UninstallCrashHandler();
@@ -1069,8 +1122,10 @@ DWORD WINAPI RunMenu(void* pinned_module) {
 // 导出的关闭接口：通知工作线程停止并等待它退出
 // Exported shutdown API: signal the worker thread to stop and wait for it to exit
 extern "C" CRIMSON_HOST_API void CrimsonModMenu_Shutdown() {
-    if (g_worker && SetEvent(g_stop_event)) {
-        WaitForSingleObject(g_worker, INFINITE);
+    HANDLE worker = nullptr;
+    if (g_worker && DuplicateHandle(GetCurrentProcess(), g_worker, GetCurrentProcess(), &worker, SYNCHRONIZE, FALSE, 0)) {
+        if (SetEvent(g_stop_event)) WaitForSingleObject(worker, INFINITE);
+        CloseHandle(worker);
     }
 }
 
@@ -1118,6 +1173,7 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID reserved) {
         // 线程创建失败：清理句柄并拒绝加载
         // Thread creation failed: clean up the handles and refuse loading
         if (!g_worker) {
+            FreeLibrary(pin);
             CloseHandle(g_stop_event);
             CloseHandle(g_save_event);
             return FALSE;

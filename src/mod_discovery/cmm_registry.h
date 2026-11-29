@@ -3,9 +3,8 @@
 #pragma once
 
 #include "crimson_mod_menu_api.h"
-#include "crimson_mod_menu_table_api.h"
-#include "crimson_mod_menu_ui_api.h"
 #include "cmm_hotkeys.h"
+#include "cmm_toasts.h"
 #include "../overlay/cmm_binding_filter.h"
 
 #include <cstdint>
@@ -16,6 +15,12 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
+
+// 颜色逐分量比较，供条目内容比较判断更新是否无变化。
+// Per-channel color comparison so item content comparisons can detect no-op updates.
+inline bool operator==(const CrimsonColorRGBA& a, const CrimsonColorRGBA& b) noexcept {
+    return a.r == b.r && a.g == b.g && a.b == b.b && a.a == b.a;
+}
 
 namespace cmm {
 
@@ -66,6 +71,7 @@ struct OwnedSettingValue {
     // 转换回 C ABI 值（str_val 指向内部字符串）
     // Convert back to a C ABI value (str_val points at the internal string)
     CrimsonSettingValue ToC() const;
+    bool operator==(const OwnedSettingValue&) const = default;
 };
 
 // 编辑序号用于区分保存快照与保存回调期间发生的新修改。
@@ -174,6 +180,9 @@ struct RegisteredItem {
     // 保存此设置的更改后提示重启游戏。
     // Notify the player to restart the game after saving changes to this setting.
     bool                     requires_restart = false;
+    // 逐字段比较；更新内容未变时不提升修订号。
+    // Field-wise comparison; an update with unchanged content does not bump the revision.
+    bool operator==(const RegisteredItem&) const = default;
 };
 
 // 已注册的设置分组
@@ -195,6 +204,7 @@ struct RegisteredSection {
     // 分组内的设置项
     // Items in this section
     std::vector<RegisteredItem> items;
+    bool operator==(const RegisteredSection&) const = default;
 };
 
 // 已注册的页签（内容按需懒加载，并记录加载时的语言代码）
@@ -325,6 +335,10 @@ struct RegisteredMod {
     // Keep values before edits by tab and item key; content refreshes preserve pending restart requirements.
     std::unordered_map<std::string, RestartSettingChange> restart_baselines;
     std::uint64_t restart_revision = 0;
+    // 宿主托管保存：本会话已套用存储值的页签，以及恢复默认后等待从存储中清除的未加载页签。
+    // Host-managed saving: tabs that already received stored values this session, and unloaded tabs reset to defaults awaiting removal from storage.
+    std::unordered_set<std::string> persist_applied_tabs;
+    std::unordered_set<std::string> persist_reset_tabs;
     // 主页信息
     // Homepage info
     RegisteredHomepage           homepage;
@@ -469,6 +483,16 @@ public:
     bool InvokeTabAction(const std::string& mod_id, const std::string& tab, const std::string& key);
     bool SetItemPresentation(const std::string& mod_id, const std::string& tab, const std::string& item, std::uint32_t flags);
     bool SetItemIcon(const std::string& mod_id, const std::string& tab, const std::string& item, const CrimsonItemIcon* icon);
+    // 图表数据保存在 ChartStore；仅当行高或图表存在性改变时增加版本。
+    // Chart data lives in ChartStore; the revision increases only when the row height or chart presence changes.
+    CrimsonToastHandle ShowToast(const std::string& mod_id, const CrimsonToast* toast);
+    bool UpdateToast(const std::string& mod_id, CrimsonToastHandle handle, const CrimsonToast* toast);
+    bool DismissToast(const std::string& mod_id, CrimsonToastHandle handle);
+    void ClearToasts();
+    bool CancelToast(const std::string& mod_id, CrimsonToastHandle handle);
+    bool HasToastWork() const;
+    ToastFrame GetToastFrame(uint64_t now);
+    bool SetItemChart(const std::string& mod_id, const std::string& tab, const std::string& item, const CrimsonChart* chart);
     int OverlayState(const std::string& mod_id, const std::string& layer_id) const;
     bool SetTableCellStyles(const std::string& mod_id, const std::string& tab_key,
         const std::string& item_key, const CrimsonTableCellStyle* styles, std::uint32_t count);
@@ -521,6 +545,13 @@ public:
     // 获取模组列表快照（加锁拷贝）
     // Get a snapshot copy of the mod list (taken under lock)
     std::vector<RegisteredMod> GetModsSnapshot() const;
+    // 只拷贝列表元信息（ID、名称、版本、作者、说明），不拷贝页签内容，供模组列表重建使用。
+    // Copy only list metadata (id, names, version, author, description) without tab content, for rebuilding the mod list.
+    std::vector<RegisteredMod> GetModListSnapshot() const;
+    // 加锁拷贝单个模组；下标越界时返回 false。
+    // Copy a single mod under the lock; returns false when the index is out of range.
+    bool GetModSnapshot(std::size_t mod_index, RegisteredMod& out) const;
+    bool GetModSnapshot(const std::string& mod_id, std::size_t& mod_index, RegisteredMod& out) const;
     // 按稳定 ID 查询并懒加载主页网址，避免选择变化或注销后打开另一模组的页面。
     // Query and lazily load a homepage URL by stable ID so selection changes or removal cannot open another mod's page.
     std::string GetModHomepageUrl(const std::string& mod_id, const std::string& lang_code);
@@ -553,7 +584,8 @@ public:
     bool NotifyItemActivated(std::size_t mod_index,
                              std::size_t tab_index,
                              std::size_t section_index,
-                             std::size_t item_index);
+                             std::size_t item_index,
+                             const char* expected_mod = nullptr, const char* expected_tab = nullptr, const char* expected_item = nullptr);
 
     // 直接设置文本类设置项的值
     // Set a text-like item's value directly
@@ -561,17 +593,19 @@ public:
                           std::size_t tab_index,
                           std::size_t section_index,
                           std::size_t item_index,
-                          const std::string& new_text);
+                          const std::string& new_text,
+                          const char* expected_mod = nullptr, const char* expected_tab = nullptr, const char* expected_item = nullptr);
 
     // 恢复默认（tab_index < 0 时恢复全部页签）
     // Reset to defaults (tab_index < 0 resets all tabs)
-    bool ResetToDefaults(std::size_t mod_index, int tab_index = -1);
+    bool ResetToDefaults(std::size_t mod_index, int tab_index = -1,
+                         const char* expected_mod = nullptr, const char* expected_tab = nullptr);
     // 保存模组配置（触发保存回调）
     // Save the mod's config (fires the save callbacks)
     bool SaveMod(std::size_t mod_index, const char* expected_mod = nullptr);
     // 放弃未保存的修改
     // Discard unsaved changes
-    bool DiscardModChanges(std::size_t mod_index);
+    bool DiscardModChanges(std::size_t mod_index, const char* expected_mod = nullptr);
     // 是否有未保存的修改
     // Whether there are unsaved changes
     bool HasUnsavedChanges(std::size_t mod_index) const;
@@ -632,8 +666,8 @@ public:
     // 清空可见项快照
     // Clear the visible-items snapshot
     void ClearVisibleItemsSnapshot();
-    // 查询可见项（写入 out_items，返回是否成功）
-    // Query visible items (fills out_items, returns success)
+    // 查询可见项（写入 out_items，返回是否成功）；键指针在该模组注销前有效
+    // Query visible items (fills out_items, returns success); key pointers stay valid until that mod unregisters
     bool GetVisibleItems(const std::string& mod_id, CrimsonVisibleItemInfo* out_items, std::uint32_t max_count, std::uint32_t* out_total_count) const;
 
     // 游戏叠加层（按 z_order 排序，Mod Menu 自身始终在最顶层）
@@ -689,8 +723,10 @@ public:
     void DispatchHotkeys(const HotkeyInputSnapshot& input);
 
 private:
-    void ResolveHotkeyItem(HotkeyListenerState& listener);
-    void RemoveHotkeysLocked(const std::string* mod_id);
+    void ResolveHotkeyItem(HotkeyListenerState& listener, std::unique_lock<std::recursive_mutex>& serial);
+    // 移除的监听移入 released，调用方解锁后再释放，避免在宿主锁内卸载模块。
+    // Removed listeners move into released; callers drop it after unlocking so modules never unload under host locks.
+    void RemoveHotkeysLocked(const std::string* mod_id, std::vector<std::shared_ptr<void>>& released);
     std::recursive_mutex m_hotkey_mutex;
     std::unordered_map<std::string, std::shared_ptr<HotkeyListenerState>> m_hotkeys;
     bool m_dispatching_hotkeys = false;
@@ -705,6 +741,11 @@ private:
     // 保护以下所有成员的互斥锁
     // Mutex guarding all members below
     mutable std::mutex                  m_mutex;
+    void RemoveToastsLocked(const std::string* mod_id);
+    std::deque<std::shared_ptr<ToastRequest>> m_toasts;
+    CrimsonToastHandle m_nextToastHandle = 0, m_startedToast = 0;
+    uint64_t m_toastStartedAt = 0, m_toastDismissedAt = 0, m_toastDismissElapsed = 0;
+    bool m_toastDismissing = false;
     std::deque<std::shared_ptr<const DialogRequest>> m_dialogs;
     std::deque<std::pair<std::shared_ptr<const DialogRequest>, CrimsonDialogResult>> m_dialog_results;
     CrimsonDialogHandle m_next_dialog = 1;
@@ -725,6 +766,9 @@ private:
     // 当前屏幕上可见的配置项
     // Setting items currently visible on screen
     std::vector<VisibleItemRecord>      m_visible_items;
+    // 按模组驻留的可见项键字符串；只增不删直到该模组注销，使返回给 Mod 的指针跨帧有效
+    // Per-mod interned visible-item key strings; only grown until that mod unregisters, so pointers handed to mods stay valid across frames
+    mutable std::unordered_map<std::string, std::unordered_set<std::string>> m_visible_key_pool;
     // 已注册的叠加层列表
     // Registered overlay layers
     std::vector<RegisteredOverlayLayer> m_overlay_layers;

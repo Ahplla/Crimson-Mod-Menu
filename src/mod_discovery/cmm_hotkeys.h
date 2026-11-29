@@ -1,8 +1,8 @@
 // 物理输入快照与监听状态；仅热键串行锁保护状态，不把模组回调放进注册表锁。
 // Physical input snapshots and listener state; the hotkey serialization lock guards state without invoking mods under the registry lock.
 #pragma once
-#include "crimson_mod_menu_hotkey_api.h"
-#include "crimson_mod_menu_helpers.hpp"
+#include "crimson_mod_menu_api.h"
+#include "crimson_mod_menu.hpp"
 #include <array>
 #include <memory>
 #include <string>

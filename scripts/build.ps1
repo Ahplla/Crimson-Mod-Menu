@@ -61,10 +61,10 @@ function Initialize-MsvcEnvironment {
     # 按名称降序取第一个，即最新安装的编译器版本
     # Sort descending and take the first, i.e. the newest installed compiler version
     $compilerInstall = Get-ChildItem -LiteralPath $msvcRoot -Directory |
-        Sort-Object Name -Descending | Select-Object -First 1
+        Sort-Object { [version]$_.Name } -Descending | Select-Object -First 1
     $sdkIncludeRoot = Join-Path $sdkRoot 'Include'
     $sdkInstall = Get-ChildItem -LiteralPath $sdkIncludeRoot -Directory |
-        Sort-Object Name -Descending | Select-Object -First 1
+        Sort-Object { [version]$_.Name } -Descending | Select-Object -First 1
     if (-not $compilerInstall -or -not $sdkInstall) {
         throw "Matching MSVC compiler or Windows SDK not found"
     }
@@ -118,12 +118,14 @@ $genConfigHeader = Join-Path $generatedDir 'cmm_default_config.h'
 $genConfigScript = Join-Path $projectRoot 'scripts\generate-default-config.ps1'
 Write-Host "Generating default config header: $genConfigHeader"
 & powershell -ExecutionPolicy Bypass -File $genConfigScript -InputPath $configIni -OutputPath $genConfigHeader
+if ($LASTEXITCODE -ne 0) { throw 'Default config generation failed' }
 
 $licenseTxt = Join-Path $projectRoot 'Licenses.txt'
 $genLicenseHeader = Join-Path $generatedDir 'cmm_licenses.h'
 $genLicenseScript = Join-Path $projectRoot 'scripts\generate-license-header.ps1'
 Write-Host "Generating licenses header: $genLicenseHeader"
 & powershell -ExecutionPolicy Bypass -File $genLicenseScript -InputPath $licenseTxt -OutputPath $genLicenseHeader
+if ($LASTEXITCODE -ne 0) { throw 'License header generation failed' }
 
 Write-Host "Configuring CMake (Ninja)..."
 # CMake 传参要求正斜杠路径
@@ -148,6 +150,10 @@ if ($LASTEXITCODE -ne 0) { throw "Build failed" }
 $binDir = Join-Path $buildDirectory 'bin'
 Copy-Item -LiteralPath (Join-Path $binDir 'CrimsonModMenu.asi') -Destination (Join-Path $projectRoot 'build\CrimsonModMenu.asi') -Force
 Copy-Item -LiteralPath (Join-Path $binDir 'sample_mod.asi') -Destination (Join-Path $projectRoot 'build\sample_mod.asi') -Force
+# 分发包只携带一份 MIT 正文与第三方声明，覆盖宿主、SDK 与 Wiki。
+# Ship a single MIT text plus the third party notices, covering the host, the SDK and the Wiki.
+Copy-Item -LiteralPath (Join-Path $projectRoot 'LICENSE') -Destination (Join-Path $projectRoot 'build\LICENSE') -Force
+Copy-Item -LiteralPath $licenseTxt -Destination (Join-Path $projectRoot 'build\Licenses.txt') -Force
 
 # 默认运行单元测试（可用 -SkipTests 跳过）
 # Run unit tests unless -SkipTests is given

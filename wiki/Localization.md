@@ -27,7 +27,7 @@ Auto is a configuration choice. Content queries receive the resolved active lang
 
 ## Read the current menu language
 
-CrimsonModMenu_CopyActiveLanguage is an optional export that preserves the v1 function table. Resolve it as CrimsonModMenuCopyActiveLanguageFn after connecting to the host. It lets a mod's separate settings window and overlays follow the menu language even before its settings page is opened.
+copy_active_language belongs to CrimsonModMenuApiV1. Check CRIMSON_API_HAS(api, copy_active_language) after connecting. It lets a mod's separate settings window and overlays follow the menu language even before its settings page is opened.
 
 | Parameter or result | Meaning |
 | --- | --- |
@@ -52,7 +52,7 @@ Choose an explicit fallback language for translations your mod has yet to provid
 
 ## Font changes
 
-The default text drawing functions follow the game language font. Mods that retain their own game font formats can check CrimsonModMenu_GameFontRevision and replace their font state after the revision changes.
+The default text drawing functions follow the game language font. Mods that retain their own game font formats can check game_font_revision and replace their font state after the revision changes.
 
 ## Author checks
 

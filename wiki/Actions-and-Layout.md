@@ -1,10 +1,10 @@
 # Actions and layout
 
-Mods can put frequently used page actions in the bottom keyguide bar, attach icons to ordinary rows and display standalone buttons as wide rows with a description underneath. These optional exports extend API version 1 without changing its function table or registration ABI. Resolve the exports by name after connecting, and retain ordinary buttons when an export is unavailable.
+Mods can put frequently used page actions in the bottom keyguide bar, attach icons to ordinary rows and display standalone buttons as wide rows with a description underneath. These operations share CrimsonModMenuApiV1 with every other feature. Check each required member with CRIMSON_API_HAS after connecting, and retain ordinary controls when a capability is unavailable.
 
 ## Page actions
 
-CrimsonModMenu_SetTabActions accepts mod_id, tab_key, actions, and count. Use the CrimsonModMenuSetTabActionsFn function type. Register the mod first. The host copies all entries and strings before returning. Each call replaces the tab's complete action list, and count zero clears it. A tab accepts up to four actions.
+set_tab_actions accepts mod_id, tab_key, actions, and count. Register the mod first. The host copies all entries and strings before returning. Each call replaces the tab's complete action list, and count zero clears it. A tab accepts up to four actions.
 
 | CrimsonTabAction field | Meaning |
 | --- | --- |
@@ -26,7 +26,7 @@ A return value of 1 means the list was accepted. Zero means invalid arguments or
 
 ## Tabs managed by the mod
 
-CrimsonModMenu_SetTabManaged accepts mod_id, tab_key, and managed. Resolve it with CrimsonModMenuSetTabManagedFn. A nonzero managed value declares that the mod owns that tab's editing, persistence, and confirmation flow. Zero restores normal host management. Register this policy immediately after mod registration, before the player edits the tab.
+set_tab_managed accepts mod_id, tab_key, and managed. A nonzero managed value declares that the mod owns that tab's editing, persistence, and confirmation flow. Zero restores normal host management. Register this policy immediately after mod registration, before the player edits the tab.
 
 Values still update and reach on_setting_changed normally. They do not mark the mod as having unsaved host settings, trigger automatic saving, or enter the host's configuration export. The tab has no default Save or Reset controls or keyboard actions; its registered actions remain available. Host reset and discard operations skip managed tabs. Use this for search filters, location browsers, and editors with their own Save, Delete, and Back actions.
 
@@ -34,7 +34,7 @@ The host copies the policy by tab identity, retains it through content refreshes
 
 ## Wide action rows and descriptions
 
-CrimsonModMenu_SetItemPresentation accepts mod_id, tab_key, item_key, and a presentation bit mask. Use the CrimsonModMenuSetItemPresentationFn function type. Set the presentation after registration, including before the item is first loaded.
+set_item_presentation accepts mod_id, tab_key, item_key, and a presentation bit mask. Set the presentation after registration, including before the item is first loaded.
 
 | Flag | Value | Result |
 | --- | --- | --- |
@@ -48,7 +48,7 @@ A return value of 1 means the override was accepted; zero means invalid argument
 
 ## Leading row icons
 
-CrimsonModMenu_SetItemIcon attaches an image to an ordinary setting row by mod_id, tab_key and item_key. Resolve it as CrimsonModMenuSetItemIconFn after registering the mod. The extension leaves API version 1 and its registration ABI unchanged. An older host without this export continues to show the ordinary text row.
+set_item_icon attaches an image to an ordinary setting row by mod_id, tab_key and item_key. Check CRIMSON_API_HAS(api, set_item_icon), then call the member after registering the mod. An older host without this member continues to show the ordinary text row.
 
 Pass a CrimsonItemIcon descriptor to set or replace the image, or a null descriptor to clear it. The function copies the pixels before returning. It returns 1 when accepted and 0 for invalid arguments, an unregistered mod or a resource limit. A rejected update retains the previous icon. The mod owns the input buffer and can release it after the call returns. Its memory must remain readable and unchanged throughout the call.
 
@@ -66,7 +66,7 @@ Icons use the file browser's leading image placement and shadow: a 25 pixel left
 
 Publish icons from a worker when preparing a page, before or after its content is loaded. Assignments survive content refreshes and language changes, and are cleared when the mod unregisters or replaces its registration. The mod remains responsible for decoding its images and for selecting stable item keys. Keep the ordinary row label meaningful when an icon is missing.
 
-This helper publishes a decoded image after the mod has connected and registered. Keep setIcon null when the optional export is absent.
+This helper publishes a decoded image after the mod has connected and registered. Keep setIcon null when the table member is absent.
 
 ```cpp
 struct IconPublisher {
@@ -83,16 +83,16 @@ struct IconPublisher {
         image.stride_bytes = stride;
         image.pixels_rgba8 = rgba;
         image.byte_count = readableBytes;
-        return setIcon("example.locations", "locations", itemKey, &image) != 0;
+        return setIcon("example_locations", "locations", itemKey, &image) != 0;
     }
 
     bool Remove(const char* itemKey) const {
-        return !setIcon || setIcon("example.locations", "locations", itemKey, nullptr) != 0;
+        return !setIcon || setIcon("example_locations", "locations", itemKey, nullptr) != 0;
     }
 };
 ```
 
-Initialize setIcon with the optional export from the connected host. Keep decoded image buffers in the mod's owned page model until Publish returns. Handle a false result by retaining the ordinary row and recording a bounded error outside rendering. In on_button_clicked, use the row's item key to select the location; the icon does not add a separate callback. Load location data before publishing, save it on the mod's worker after explicit edits, and remove keys for deleted entries. Stop workers and unregister before releasing callback state or the host module. Icon metadata itself is presentation state and is published again on the next registration.
+Set setIcon to api.set_item_icon after CRIMSON_API_HAS(api, set_item_icon) succeeds. Keep decoded image buffers in the mod's owned page model until Publish returns. Handle a false result by retaining the ordinary row and recording a bounded error outside rendering. In on_button_clicked, use the row's item key to select the location; the icon does not add a separate callback. Load location data before publishing, save it on the mod's worker after explicit edits, and remove keys for deleted entries. Stop workers and unregister before releasing callback state or the host module. Icon metadata itself is presentation state and is published again on the next registration.
 
 ## Integration responsibilities
 
@@ -100,4 +100,4 @@ Load the mod's configuration before publishing its pages. Keep an owned model fo
 
 For example, a location list can register New, Previous, Next, and Refresh, with ordinary wide rows opening each location. Its editor can replace those with Save, Delete, and Back. Delete can use the existing confirmation dialog API before changing data. The callback distinguishes these operations by their stable action keys, while labels can change with the language.
 
-Keep the host module loaded while calling these extensions. Stop worker updates before unregistering the mod, and keep callback state alive until unregister has completed. A missing extension should leave the mod operable through its ordinary controls.
+Keep the host module loaded while calling these operations. Stop worker updates before unregistering the mod, and keep callback state alive until unregister has completed. An unavailable capability should leave the mod operable through its ordinary controls.

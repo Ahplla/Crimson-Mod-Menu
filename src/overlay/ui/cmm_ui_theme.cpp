@@ -5,6 +5,7 @@
 #include "cmm_ui_text_stroke.h"
 #include "../cmm_font_loader.h"
 #include "../cmm_overlay_assets.h"
+#include "../../core/cmm_com_release.h"
 
 #include <algorithm>
 #include <array>
@@ -16,20 +17,6 @@
 #endif
 
 namespace cmm::ui {
-namespace {
-
-// COM 指针安全释放模板（释放后置空）
-// Safe COM pointer release template (nulls the pointer after Release)
-template <typename T>
-void SafeRelease(T** pp) {
-    if (pp && *pp) {
-        (*pp)->Release();
-        *pp = nullptr;
-    }
-}
-
-} // namespace
-
 // [GameCSS] cdcommon_font.css:6-45 text-shadow 与 templatecommon.css:366 text-stroke；仅缓存装饰覆盖率，正文保留原绘制路径。
 // [GameCSS] cdcommon_font.css:6-45 text-shadow and templatecommon.css:366 text-stroke; cache decorative coverage while preserving the foreground draw path.
 struct UiTheme::TextShadowCache {
@@ -337,6 +324,12 @@ void UiTheme::ReleaseTextFormats() {
     SafeRelease(&m_formatTable);
     SafeRelease(&m_formatDescTitle);
     SafeRelease(&m_formatDescBody);
+    SafeRelease(&m_formatToastShort);
+    SafeRelease(&m_formatToastPanel);
+    SafeRelease(&m_formatToastTitle);
+    SafeRelease(&m_formatToastEventTitle);
+    SafeRelease(&m_formatToastEventBody);
+    SafeRelease(&m_formatChartCaption);
     SafeRelease(&m_formatSmall);
     SafeRelease(&m_formatVersion);
     SafeRelease(&m_formatKeyguide);
@@ -349,7 +342,7 @@ void UiTheme::ReleaseTextFormats() {
 // 释放主题持有的全部 D2D/DWrite 资源并复位缓存状态
 // Release every D2D/DWrite resource held by the theme and reset cached state
 void UiTheme::Release() {
-    m_layouts.clear();
+    ClearLayoutCache();
     ReleaseBrushes();
     ReleaseTextFormats();
     SafeRelease(&m_textRenderingParams);
@@ -530,14 +523,15 @@ ID2D1LinearGradientBrush* UiTheme::BottomFadeBrush(float bottomY) const noexcept
 // Resolve the font for the language and create all DWrite text formats
 void UiTheme::CreateTextFormats(IDWriteFactory* dwriteFactory, const std::string& langCode) {
     ++m_textFormatRevision;
-    m_layouts.clear();
+    ClearLayoutCache();
     ReleaseTextFormats();
     if (!dwriteFactory) return;
 
     const std::wstring family = FontLoader::Instance().ResolveFontFamilyForLanguage(langCode);
-    IDWriteFontCollection* fontCol = FontLoader::Instance().GetFontCollection();
+    if (family.empty()) return;
+    const auto fontCol = FontLoader::Instance().GetFontCollection();
     m_currentFontFamily = family;
-    m_lastFontCollection = fontCol;
+    m_lastFontCollection = fontCol.Get();
     m_lastLangCode = langCode;
 
     // 自定义字体族在游戏字体集中存在时使用该字体集
@@ -548,7 +542,7 @@ void UiTheme::CreateTextFormats(IDWriteFactory* dwriteFactory, const std::string
         UINT32 idx = 0;
         BOOL exists = FALSE;
         if (SUCCEEDED(fontCol->FindFamilyName(fontName, &idx, &exists)) && exists) {
-            useCol = fontCol;
+            useCol = fontCol.Get();
         }
     }
 
@@ -597,6 +591,52 @@ void UiTheme::CreateTextFormats(IDWriteFactory* dwriteFactory, const std::string
     // [GameCSS] cdcommon_font.css:34 .font-text-caption-white 为 17px；项目多行输入沿用该字号，行距另行设置。
     // [GameCSS] cdcommon_font.css:34 .font-text-caption-white is 17px; project multiline inputs reuse this size with separately configured line spacing.
     dwriteFactory->CreateTextFormat(fontName, useCol, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 17.0f, L"", &m_formatEditMultiline);
+
+    // [GameHTML] alertsystemoverview.html:57 与 alertsystemview.html:773,775；[GameCSS] cdcommon_font.css:14,23,34。
+    // [GameHTML] alertsystemoverview.html:57 and alertsystemview.html:773,775; [GameCSS] cdcommon_font.css:14,23,34.
+    dwriteFactory->CreateTextFormat(fontName,useCol,DWRITE_FONT_WEIGHT_NORMAL,DWRITE_FONT_STYLE_NORMAL,DWRITE_FONT_STRETCH_NORMAL,17,L"",&m_formatToastShort);
+    dwriteFactory->CreateTextFormat(fontName,useCol,DWRITE_FONT_WEIGHT_NORMAL,DWRITE_FONT_STYLE_NORMAL,DWRITE_FONT_STRETCH_NORMAL,21,L"",&m_formatToastPanel);
+    dwriteFactory->CreateTextFormat(fontName,useCol,DWRITE_FONT_WEIGHT_NORMAL,DWRITE_FONT_STYLE_NORMAL,DWRITE_FONT_STRETCH_NORMAL,18,L"",&m_formatToastTitle);
+    // [GameHTML] alertsystemview.html:1035,1043；[GameCSS] cdcommon_font.css:12,26：事件标题 24px 金色，正文 19px 白色。
+    // [GameHTML] alertsystemview.html:1035,1043; [GameCSS] cdcommon_font.css:12,26: event titles use 24px gold and bodies use 19px white.
+    dwriteFactory->CreateTextFormat(fontName,useCol,DWRITE_FONT_WEIGHT_NORMAL,DWRITE_FONT_STYLE_NORMAL,DWRITE_FONT_STRETCH_NORMAL,24,L"",&m_formatToastEventTitle);
+    dwriteFactory->CreateTextFormat(fontName,useCol,DWRITE_FONT_WEIGHT_NORMAL,DWRITE_FONT_STYLE_NORMAL,DWRITE_FONT_STRETCH_NORMAL,19,L"",&m_formatToastEventBody);
+    // [GameCSS] settingsview.html:47 的 15px 用于授权扩展图例，保持左对齐。
+    // [GameCSS] 15px from settingsview.html:47 for the authorized extension legend, retaining leading alignment.
+    dwriteFactory->CreateTextFormat(fontName,useCol,DWRITE_FONT_WEIGHT_NORMAL,DWRITE_FONT_STYLE_NORMAL,DWRITE_FONT_STRETCH_NORMAL,15,L"",&m_formatChartCaption);
+    for (auto* format : {m_formatToastShort,m_formatToastPanel,m_formatToastTitle,m_formatToastEventTitle,m_formatToastEventBody,m_formatChartCaption}) if (format) {
+        format->SetTextAlignment(format==m_formatToastShort ? DWRITE_TEXT_ALIGNMENT_CENTER : DWRITE_TEXT_ALIGNMENT_LEADING);
+        format->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+        format->SetWordWrapping(format==m_formatToastPanel || format==m_formatToastEventTitle || format==m_formatToastEventBody ? DWRITE_WORD_WRAPPING_EMERGENCY_BREAK : DWRITE_WORD_WRAPPING_NO_WRAP);
+    }
+    // [GameCSS] alertsystemview.css:895 .knowledge-alert-messeage-text：23px 行距；基线由字体度量决定。
+    // [GameCSS] alertsystemview.css:895 .knowledge-alert-messeage-text: 23px line height; the baseline follows font metrics.
+    if (m_formatToastPanel) {
+        Microsoft::WRL::ComPtr<IDWriteTextLayout> naturalLine;
+        DWRITE_LINE_METRICS metrics{};
+        UINT32 count=0;
+        if (SUCCEEDED(dwriteFactory->CreateTextLayout(L"Ag",2,m_formatToastPanel,200,100,&naturalLine)) &&
+            SUCCEEDED(naturalLine->GetLineMetrics(&metrics,1,&count)) && count==1)
+            m_formatToastPanel->SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM,23,metrics.baseline+(23-metrics.height)*.5f);
+    }
+    // [GameCSS] alertsystemview.css:43,49：标题 25px 与正文 21px 行高，基线随当前游戏字体度量。
+    // [GameCSS] alertsystemview.css:43,49: title and body line heights are 25px and 21px, with baselines from the active game font metrics.
+    for (auto* format : {m_formatToastEventTitle,m_formatToastEventBody}) if (format) {
+        Microsoft::WRL::ComPtr<IDWriteTextLayout> naturalLine;
+        DWRITE_LINE_METRICS metrics{};
+        UINT32 count=0;
+        const float lineHeight=format==m_formatToastEventTitle ? 25.0f : 21.0f;
+        if (SUCCEEDED(dwriteFactory->CreateTextLayout(L"Ag",2,format,300,100,&naturalLine)) &&
+            SUCCEEDED(naturalLine->GetLineMetrics(&metrics,1,&count)) && count==1)
+            format->SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM,lineHeight,metrics.baseline+(lineHeight-metrics.height)*.5f);
+    }
+
+    // [GameCSS] cdcommon_font.css:6-45 的 Basefont；按用户指定顺序用游戏字体补字，最后使用系统默认回退。
+    // [GameCSS] cdcommon_font.css:6-45 Basefont; use the requested game-font order for missing glyphs, then system fallback.
+    for (auto* format : {m_formatTab, m_formatSection, m_formatItem, m_formatValue, m_formatValueLeft,
+            m_formatTable, m_formatDescTitle, m_formatDescBody, m_formatSmall, m_formatVersion,
+            m_formatToastShort, m_formatToastPanel, m_formatToastTitle, m_formatToastEventTitle, m_formatToastEventBody, m_formatChartCaption, m_formatKeyguide, m_formatModalTitle, m_formatModalBody, m_formatEdit, m_formatEditMultiline})
+        FontLoader::Instance().ApplyFontFallback(format);
 
     // 按各文本用途设置对齐与换行：页签/值居中，标题/正文左对齐，长文本允许换行
     // Set alignment and wrapping per text role: tabs/values centered, titles/body leading, long text wraps
@@ -664,10 +704,10 @@ void UiTheme::EnsureResources(ID2D1RenderTarget* dc, IDWriteFactory* dwriteFacto
     }
 
     const std::wstring family = FontLoader::Instance().ResolveFontFamilyForLanguage(langCode);
-    IDWriteFontCollection* fontCol = FontLoader::Instance().GetFontCollection();
+    const auto fontCol = FontLoader::Instance().GetFontCollection();
     // 语言、字体族、字体集变化或文本格式缺失时重建
     // Rebuild text formats when language, font family, or collection changes, or formats are missing
-    if (m_lastLangCode != langCode || m_currentFontFamily != family || m_lastFontCollection != fontCol || !m_formatItem) {
+    if (m_lastLangCode != langCode || m_currentFontFamily != family || m_lastFontCollection != fontCol.Get() || !m_formatItem) {
         CreateTextFormats(dwriteFactory, langCode);
     }
 }
@@ -708,13 +748,17 @@ void UiTheme::DrawTextShadowOnly(ID2D1RenderTarget* dc, const std::wstring& text
 // [GameCSS] templatecommon.css:366 .interaction-keyguide-text uses a 1px stroke; [GameDXIL] font.dxil.txt:747-825 generates it from the nine-neighbor maximum.
 void UiTheme::DrawTextStroked(ID2D1RenderTarget* dc, const std::wstring& text,
                               IDWriteTextFormat* fmt, const D2D1_RECT_F& rect,
-                              ID2D1Brush* fg, bool shadow3) const {
+                              ID2D1Brush* fg, bool shadow3, float strokeAlpha) const {
     if (!dc || !fmt || !fg || text.empty()) return;
     // [GameCSS] templatecommon.css:366：阴影、描边、正文复用同一次排版，保持字体、换行和对齐完全一致。
     // [GameCSS] templatecommon.css:366: shadow, stroke and foreground reuse one layout with identical font, wrapping and alignment.
     Microsoft::WRL::ComPtr<IDWriteTextLayout> layout;
     layout.Attach(AcquireTextLayout(text, fmt, rect.right - rect.left, rect.bottom - rect.top));
     if (!layout) return;
+    // [GameCSS] alertsystemoverview_alertsystemview_shared.css:11 和 alertsystemview.css:895,898 使用实黑描边。
+    // [GameCSS] alertsystemoverview_alertsystemview_shared.css:11 and alertsystemview.css:895,898 use solid black strokes.
+    const auto previousStroke = m_strokeBrush ? m_strokeBrush->GetColor() : D2D1::ColorF(0,0.0f);
+    if (m_strokeBrush) m_strokeBrush->SetColor(D2D1::ColorF(0,std::clamp(strokeAlpha,0.0f,1.0f)));
     // [GameEXE] PE 6B07E5E9 RVA 0x4401DF0/0x4401EB3 先提交阴影，再提交正文与描边；保留已验证的阴影核。
     // [GameEXE] PE 6B07E5E9 RVA 0x4401DF0/0x4401EB3 submit shadow before fill and stroke; preserve the verified shadow kernel.
     (void)shadow3;
@@ -734,6 +778,7 @@ void UiTheme::DrawTextStroked(ID2D1RenderTarget* dc, const std::wstring& text,
         }
     }
     dc->DrawTextLayout(D2D1::Point2F(rect.left, rect.top), layout.Get(), fg);
+    if (m_strokeBrush) m_strokeBrush->SetColor(previousStroke);
 }
 
 // 用 DWrite 布局测量文本宽度；创建布局失败时按每字符 16px 估算
@@ -743,15 +788,18 @@ IDWriteTextLayout* UiTheme::AcquireTextLayout(const std::wstring& text, IDWriteT
     const auto align = format->GetTextAlignment();
     const auto paragraph = format->GetParagraphAlignment();
     const auto wrap = format->GetWordWrapping();
-    for (auto& entry : m_layouts) {
-        if (entry.format.Get() == format && entry.width == width && entry.height == height &&
-            entry.align == align && entry.paragraph == paragraph && entry.wrap == wrap && entry.text == text) {
-            entry.used = ++m_layoutClock;
+    // NaN 尺寸无法作为键比较，直接创建不缓存的布局。
+    // NaN sizes cannot be compared as keys, so create an uncached layout.
+    const bool cacheable = !std::isnan(width) && !std::isnan(height);
+    if (cacheable) {
+        const auto found = m_layoutIndex.find(LayoutKey{text, format, width, height, align, paragraph, wrap});
+        if (found != m_layoutIndex.end()) {
+            m_layouts.splice(m_layouts.begin(), m_layouts, found->second);
 #ifdef CMM_UNIT_TESTS
             ++cacheCounters.layoutHits;
 #endif
-            entry.layout->AddRef();
-            return entry.layout.Get();
+            found->second->layout->AddRef();
+            return found->second->layout.Get();
         }
     }
 #ifdef CMM_UNIT_TESTS
@@ -759,13 +807,42 @@ IDWriteTextLayout* UiTheme::AcquireTextLayout(const std::wstring& text, IDWriteT
 #endif
     LayoutEntry entry{};
     entry.text = text; entry.format = format; entry.width = width; entry.height = height;
-    entry.align = align; entry.paragraph = paragraph; entry.wrap = wrap; entry.used = ++m_layoutClock;
+    entry.align = align; entry.paragraph = paragraph; entry.wrap = wrap;
     if (FAILED(m_dwriteFactory->CreateTextLayout(text.data(), static_cast<UINT32>(text.size()), format, width, height, &entry.layout))) return nullptr;
+    if (format==m_formatToastPanel || format==m_formatToastTitle || format==m_formatToastEventTitle) {
+        // [GameCSS] alertsystemview.css:895,898：正文与标题均为 letter-spacing:1px，测量和绘制共享排版。
+        // [GameCSS] alertsystemview.css:895,898: body and title both use letter-spacing:1px, sharing layouts for measurement and drawing.
+        // [GameCSS] alertsystemview.css:43：事件标题也使用 1px 字距，事件正文保留默认字距。
+        // [GameCSS] alertsystemview.css:43: event titles also use 1px spacing while event bodies retain default spacing.
+        Microsoft::WRL::ComPtr<IDWriteTextLayout1> spaced;
+        if (SUCCEEDED(entry.layout.As(&spaced)))
+            spaced->SetCharacterSpacing(.5f,.5f,0,{0,static_cast<UINT32>(text.size())});
+    }
     auto* layout = entry.layout.Get();
     layout->AddRef();
-    if (m_layouts.size() < 256) m_layouts.push_back(std::move(entry));
-    else *std::min_element(m_layouts.begin(), m_layouts.end(), [](const auto& a, const auto& b) { return a.used < b.used; }) = std::move(entry);
+    if (!cacheable) return layout;
+    // 容量从 256 提高到 1024，宽表格同屏文字较多时不再反复淘汰。
+    // Capacity rises from 256 to 1024 so wide tables with many visible strings no longer thrash the cache.
+    if (m_layouts.size() >= 1024) {
+        const auto& oldest = m_layouts.back();
+        m_layoutIndex.erase(LayoutKey{oldest.text, oldest.format.Get(), oldest.width, oldest.height, oldest.align, oldest.paragraph, oldest.wrap});
+        m_layouts.pop_back();
+    }
+    m_layouts.push_front(std::move(entry));
+    const auto& stored = m_layouts.front();
+    m_layoutIndex.emplace(LayoutKey{stored.text, stored.format.Get(), stored.width, stored.height, stored.align, stored.paragraph, stored.wrap},
+        m_layouts.begin());
     return layout;
+}
+
+std::size_t UiTheme::LayoutKeyHash::operator()(const LayoutKey& key) const noexcept {
+    std::size_t value = std::hash<std::wstring_view>{}(key.text);
+    const auto mix = [&](std::size_t part) { value ^= part + 0x9e3779b97f4a7c15ull + (value << 6) + (value >> 2); };
+    mix(std::hash<const void*>{}(key.format));
+    mix(std::hash<float>{}(key.width));
+    mix(std::hash<float>{}(key.height));
+    mix(static_cast<std::size_t>(key.align) | (static_cast<std::size_t>(key.paragraph) << 8) | (static_cast<std::size_t>(key.wrap) << 16));
+    return value;
 }
 
 // [GameCSS] cdcommon_font.css:6-45：使用实际字体排版度量，并共享缓存。

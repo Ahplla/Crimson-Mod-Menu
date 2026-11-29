@@ -1,9 +1,11 @@
 // Crimson Mod Menu 模组注册中心实现：Mod 注册/注销、页签与设置项的按需懒加载、设置变更分发、自定义页面/自绘行/叠加层生命周期
 // Crimson Mod Menu mod-registry implementation: mod registration, lazy loading of tabs/items, setting-change dispatch, custom page/row/overlay lifecycles
 #include "cmm_control_values.h"
+#include "cmm_charts.h"
 #include "cmm_numeric_step.h"
 #include "cmm_registry.h"
-#include "crimson_mod_menu_helpers.hpp"
+#include "cmm_mod_persistence.h"
+#include "crimson_mod_menu.hpp"
 #include "../bridge/cmm_i18n.h"
 #include "../core/cmm_log.h"
 #include "../core/cmm_callback_watchdog.h"
@@ -336,6 +338,60 @@ void SafeInvokeActivatedHandler(CrimsonModItemActivatedFn fn, const char* mod_id
 
 // 将单个 C 风格设置项描述解析为内部 RegisteredItem
 // Parse a single C-style setting item descriptor into an internal RegisteredItem
+// 与保存快照相同的资格：可写且带持久值的设置项。
+// Same eligibility as the save snapshot: writable items carrying a persistent value.
+bool PersistentItem(const RegisteredItem& item) {
+    return !item.read_only && item.control_type != CRIMSON_CONTROL_BUTTON &&
+        item.control_type != CRIMSON_CONTROL_EMPTY_ROW && item.control_type != CRIMSON_CONTROL_LONG_TEXT &&
+        item.control_type != CRIMSON_CONTROL_CUSTOM_ROW;
+}
+
+using StoredTab = std::unordered_map<std::string, OwnedSettingValue>;
+struct StoredChange {
+    std::string tab_key, item_key;
+    OwnedSettingValue value;
+};
+
+// 仅对启用宿主托管保存的模组读取；返回空指针表示未启用。
+// Read only for mods with host-managed saving; a null pointer means it is disabled.
+std::unique_ptr<StoredTab> ReadStoredTab(const std::string& mod_id, const std::string& tab_key) {
+    auto& store = ModPersistenceStore::Instance();
+    if (!store.IsEnabled(mod_id)) return {};
+    return std::make_unique<StoredTab>(store.GetTabValues(mod_id, tab_key));
+}
+
+// 每个页签每会话只套用一次，避免刷新或切换语言覆盖尚未保存的编辑；对该控件无效的存储值被忽略。
+// Apply once per tab and session so refreshes or language changes never override unsaved edits; stored values invalid for the control are ignored.
+void ApplyStoredValues(RegisteredMod& mod, const std::string& tab, std::vector<RegisteredSection>& sections,
+                       const StoredTab* stored, std::vector<StoredChange>& changes) {
+    if (!stored || mod.managed_tabs.contains(tab)) return;
+    const bool first = mod.persist_applied_tabs.insert(tab).second;
+    if (!first || mod.persist_reset_tabs.contains(tab)) return;
+    for (auto& section : sections) {
+        for (auto& item : section.items) {
+            if (!PersistentItem(item)) continue;
+            const auto found = stored->find(item.key);
+            if (found == stored->end() || !ValidValue(item, found->second) ||
+                !AllowedBinding(mod, tab, item, found->second.str_val) ||
+                SameSettingValue(item.current_value, found->second)) continue;
+            item.current_value = found->second;
+            changes.push_back({tab, item.key, found->second});
+        }
+    }
+}
+
+// 存储值与模组提供的值不同时通知模组，使其运行时状态与菜单一致。
+// Notify the mod when a stored value differs from the value it supplied, keeping its runtime state in line with the menu.
+void NotifyStoredChanges(const std::string& mod_id, CrimsonModOnSettingChangedFn fn, void* user_data,
+                         const std::vector<StoredChange>& changes) {
+    if (!fn) return;
+    for (const auto& change : changes) {
+        CrimsonSettingValue c_val = change.value.ToC();
+        InvokeModCallback(mod_id, "on_setting_changed", SafeInvokeChanged, fn, change.tab_key.c_str(),
+                          change.item_key.c_str(), &c_val, user_data);
+    }
+}
+
 bool ParseSingleItem(const CrimsonModSettingItem& c_item, RegisteredItem& item) {
     if (!c_item.key || c_item.key[0] == '\0') return false;
 
@@ -422,6 +478,12 @@ bool ParseSingleItem(const CrimsonModSettingItem& c_item, RegisteredItem& item) 
 
     if (!SafeIniName(item.key) || !ValidControlType(item.control_type)) return false;
     if (!SafeFormat(item.value_format, item.is_integer)) item.value_format.clear();
+    // 数值项的初始值必须与 is_integer 一致，否则格式化与编辑校验会按错误类型处理。
+    // Numeric items' initial values must match is_integer, or formatting and edit validation would use the wrong type.
+    if (item.control_type == CRIMSON_CONTROL_SLIDER || item.control_type == CRIMSON_CONTROL_NUMBER) {
+        CoerceNumericValue(item, item.default_value);
+        CoerceNumericValue(item, item.current_value);
+    }
     return true;
 }
 
@@ -523,23 +585,33 @@ CrimsonSettingValue OwnedSettingValue::ToC() const {
 // Meyers 单例：线程安全的全局模组注册中心
 // Meyers singleton: the thread-safe global mod registry
 ModRegistry& ModRegistry::Instance() {
-    static ModRegistry s_instance;
-    return s_instance;
+    static auto* s_instance = new ModRegistry;
+    return *s_instance;
 }
 
 // 清空全部已注册 Mod 并递增版本号
 // Clear all registered mods and bump the revision counter
 void ModRegistry::Clear() {
+    // 移除的记录在解锁后析构；最后一个模块引用若在锁内释放，DLL_PROCESS_DETACH 会在宿主锁内运行。
+    // Removed records are destroyed after unlocking; dropping the last module reference under the locks would run DLL_PROCESS_DETACH there.
+    std::vector<std::shared_ptr<void>> released;
+    std::vector<RegisteredMod> mods;
+    std::vector<RegisteredOverlayLayer> layers;
+    ActiveCustomPage page;
+    std::vector<ActiveCustomPage> exits;
     std::lock_guard serial(m_hotkey_mutex);
     std::lock_guard<std::mutex> lock(m_mutex);
-    RemoveHotkeysLocked(nullptr);
-    m_mods.clear();
-    m_overlay_layers.clear();
+    RemoveHotkeysLocked(nullptr, released);
+    mods.swap(m_mods);
+    layers.swap(m_overlay_layers);
+    ChartStore::Instance().Clear();
+    RemoveToastsLocked(nullptr);
     m_dialogs.clear();
     m_dialog_results.clear();
-    m_custom_page = {};
-    m_pending_page_exits.clear();
+    page = std::exchange(m_custom_page, {});
+    exits.swap(m_pending_page_exits);
     m_custom_page_thread = 0;
+    m_visible_key_pool.clear();
     ++m_revision;
 }
 
@@ -562,6 +634,7 @@ bool ModRegistry::RegisterMod(const CrimsonModRegistration* reg) {
         return false;
     }
 
+    std::vector<std::shared_ptr<void>> released;
     std::lock_guard serial(m_hotkey_mutex);
     RegisteredMod mod;
     mod.mod_id = reg->mod_id;
@@ -590,11 +663,18 @@ bool ModRegistry::RegisterMod(const CrimsonModRegistration* reg) {
     bool replaced = false;
     for (auto& existing : m_mods) {
         if (existing.mod_id == mod.mod_id) {
-            RemoveHotkeysLocked(&mod.mod_id);
+            RemoveHotkeysLocked(&mod.mod_id, released);
             // 同名重注册时保留已登记的按钮/激活回调
             // Preserve previously registered button/activated handlers on re-registration
             mod.button_handlers = std::move(existing.button_handlers);
             mod.activated_handlers = std::move(existing.activated_handlers);
+            // 旧记录的模块引用在解锁后释放。
+            // The old record's module reference is released after unlocking.
+            released.push_back(std::move(existing.callbackModule));
+            // 与图标一致，重新注册时清除图表。
+            // Like icons, charts are cleared on re-registration.
+            ChartStore::Instance().RemoveMod(mod.mod_id);
+            RemoveToastsLocked(&mod.mod_id);
             existing = std::move(mod);
             replaced = true;
             break;
@@ -610,22 +690,41 @@ bool ModRegistry::RegisterMod(const CrimsonModRegistration* reg) {
 // 注销 Mod，并级联清理其叠加层、自定义页面与可见项快照
 // Unregister a mod and cascade-clean its overlay layers, custom page and visible-item snapshot
 bool ModRegistry::UnregisterMod(const std::string& mod_id) {
+    // 移除的记录在解锁后析构；最后一个模块引用若在锁内释放，DLL_PROCESS_DETACH 会在宿主锁内运行。
+    // Removed records are destroyed after unlocking; dropping the last module reference under the locks would run DLL_PROCESS_DETACH there.
+    std::vector<std::shared_ptr<void>> released;
     std::lock_guard serial(m_hotkey_mutex);
     std::lock_guard<std::mutex> lock(m_mutex);
-    RemoveHotkeysLocked(&mod_id);
+    RemoveHotkeysLocked(&mod_id, released);
     const auto prev = m_mods.size();
     std::erase_if(m_dialogs, [&](const auto& d) { return d->mod_id == mod_id; });
     std::erase_if(m_dialog_results, [&](const auto& d) { return d.first->mod_id == mod_id; });
-    std::erase_if(m_mods, [&](const RegisteredMod& m) { return m.mod_id == mod_id; });
-    std::erase_if(m_overlay_layers, [&](const RegisteredOverlayLayer& l) { return l.mod_id == mod_id; });
-    std::erase_if(m_pending_page_exits, [&](const ActiveCustomPage& page) { return page.mod_id == mod_id; });
+    std::erase_if(m_mods, [&](RegisteredMod& m) {
+        if (m.mod_id != mod_id) return false;
+        released.push_back(std::move(m.callbackModule));
+        return true;
+    });
+    std::erase_if(m_overlay_layers, [&](RegisteredOverlayLayer& l) {
+        if (l.mod_id != mod_id) return false;
+        released.push_back(std::move(l.callbackModule));
+        return true;
+    });
+    std::erase_if(m_pending_page_exits, [&](ActiveCustomPage& page) {
+        if (page.mod_id != mod_id) return false;
+        released.push_back(std::move(page.callbackModule));
+        return true;
+    });
+    ChartStore::Instance().RemoveMod(mod_id);
+    RemoveToastsLocked(&mod_id);
     if (m_custom_page.active && m_custom_page.mod_id == mod_id) {
+        released.push_back(std::move(m_custom_page.callbackModule));
         m_custom_page = {};
     }
     if (m_visible_mod_id == mod_id) {
         m_visible_mod_id.clear();
         m_visible_items.clear();
     }
+    m_visible_key_pool.erase(mod_id);
     if (m_mods.size() != prev) {
         ++m_revision;
         return true;
@@ -835,21 +934,35 @@ void ModRegistry::EnsureTabContentLoaded(std::size_t mod_index, std::size_t tab_
         return;
     }
 
-    std::lock_guard<std::mutex> lock(m_mutex);
-    for (auto& m : m_mods) {
-        if (m.mod_id != mod_id) continue;
-        for (auto& t : m.tabs) {
-            if (t.key == tab_key) {
-                for (auto& section : parsed)
-                    for (auto& item : section.items) ApplyTableCellStyles(m, tab_key, item);
-                t.sections = std::move(parsed);
-                t.content_loaded = true;
-                t.loaded_lang_code = lang_code;
-                ++m_revision;
-                return;
+    // 存储值在锁外读取（来自内存缓存），锁内套用，变更通知在锁外发送。
+    // Stored values are read outside the lock (from the memory cache), applied under it and notified outside it.
+    const auto stored = ReadStoredTab(mod_id, tab_key);
+    std::vector<StoredChange> changes;
+    CrimsonModOnSettingChangedFn changed_fn = nullptr;
+    bool found = false;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        for (auto& m : m_mods) {
+            if (found || m.mod_id != mod_id) continue;
+            for (auto& t : m.tabs) {
+                if (t.key == tab_key) {
+                    for (auto& section : parsed)
+                        for (auto& item : section.items) ApplyTableCellStyles(m, tab_key, item);
+                    ApplyStoredValues(m, tab_key, parsed, stored.get(), changes);
+                    t.sections = std::move(parsed);
+                    t.content_loaded = true;
+                    t.loaded_lang_code = lang_code;
+                    ++m_revision;
+                    changed_fn = m.on_setting_changed;
+                    user_data = m.user_data;
+                    callbackModule = m.callbackModule;
+                    found = true;
+                    break;
+                }
             }
         }
     }
+    if (found) NotifyStoredChanges(mod_id, changed_fn, user_data, changes);
 }
 
 // 使指定页签（tab_key 为空表示全部）的缓存失效，下次访问时重新向 Mod 拉取
@@ -1051,6 +1164,18 @@ bool ModRegistry::SetItemIcon(const std::string& mod_id, const std::string& tab,
     return false;
 }
 
+bool ModRegistry::SetItemChart(const std::string& mod_id, const std::string& tab, const std::string& key, const CrimsonChart* chart) {
+    if (!SafeModId(mod_id) || !SafeIniName(tab) || !SafeIniName(key)) return false;
+    std::lock_guard<std::mutex> lock(m_mutex);
+    for (const auto& mod : m_mods) if (mod.mod_id == mod_id) {
+        bool layoutChanged = false;
+        if (!ChartStore::Instance().Set(mod_id, tab, key, chart, layoutChanged)) return false;
+        if (layoutChanged) ++m_revision;
+        return true;
+    }
+    return false;
+}
+
 bool ModRegistry::SetTableCellStyles(const std::string& mod_id, const std::string& tab_key,
     const std::string& item_key, const CrimsonTableCellStyle* styles, std::uint32_t count) {
     if (mod_id.empty() || !SafeIniName(tab_key) || !SafeIniName(item_key) ||
@@ -1099,6 +1224,9 @@ bool ModRegistry::UpdateItem(const std::string& mod_id, const std::string& tab_k
                 for (auto& item : s.items) {
                     if (item.key == item_key) {
                         ApplyTableCellStyles(m, t.key, parsedItem);
+                        // 内容完全相同（如定时重复推送）时不提升修订号，避免界面整页重建。
+                        // Identical content (e.g. a periodic re-push) keeps the revision so the UI does not rebuild the page.
+                        if (item == parsedItem) return true;
                         item = std::move(parsedItem);
                         ++m_revision;
                         return true;
@@ -1133,6 +1261,40 @@ bool ModRegistry::SetItemCallbacks(const std::string& mod_id, const std::string&
 std::vector<RegisteredMod> ModRegistry::GetModsSnapshot() const {
     std::lock_guard<std::mutex> lock(m_mutex);
     return m_mods;
+}
+
+std::vector<RegisteredMod> ModRegistry::GetModListSnapshot() const {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    std::vector<RegisteredMod> result(m_mods.size());
+    for (std::size_t i = 0; i < m_mods.size(); ++i) {
+        const auto& source = m_mods[i];
+        auto& entry = result[i];
+        entry.mod_id = source.mod_id;
+        entry.fallback_name = source.fallback_name;
+        entry.mod_name = source.mod_name;
+        entry.mod_version = source.mod_version;
+        entry.mod_author = source.mod_author;
+        entry.mod_description = source.mod_description;
+    }
+    return result;
+}
+
+// 在同一临界区按稳定标识定位并复制，避免快照期间下标变化。
+// Resolve the stable identity and copy under one lock to avoid index changes during snapshotting.
+bool ModRegistry::GetModSnapshot(const std::string& mod_id, std::size_t& mod_index, RegisteredMod& out) const {
+    std::lock_guard lock(m_mutex);
+    for (std::size_t i = 0; i < m_mods.size(); ++i) {
+        if (m_mods[i].mod_id == mod_id) { mod_index = i; out = m_mods[i]; return true; }
+    }
+    mod_index = SIZE_MAX;
+    return false;
+}
+
+bool ModRegistry::GetModSnapshot(std::size_t mod_index, RegisteredMod& out) const {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (mod_index >= m_mods.size()) return false;
+    out = m_mods[mod_index];
+    return true;
 }
 
 std::size_t ModRegistry::GetModCount() const {
@@ -1200,7 +1362,8 @@ found:
 bool ModRegistry::NotifyItemActivated(std::size_t mod_index,
                                       std::size_t tab_index,
                                       std::size_t section_index,
-                                      std::size_t item_index) {
+                                      std::size_t item_index,
+                                      const char* expected_mod, const char* expected_tab, const char* expected_item) {
     std::string mod_id, tab_key, item_key;
     CrimsonModOnItemActivatedFn act_fn = nullptr;
     ItemActivatedHandler item_act{};
@@ -1210,11 +1373,16 @@ bool ModRegistry::NotifyItemActivated(std::size_t mod_index,
         std::lock_guard<std::mutex> lock(m_mutex);
         if (mod_index >= m_mods.size()) return false;
         const auto& mod = m_mods[mod_index];
+        if (expected_mod && mod.mod_id != expected_mod) return false;
         if (tab_index >= mod.tabs.size()) return false;
         const auto& tab = mod.tabs[tab_index];
+        if (expected_tab && tab.key != expected_tab) return false;
         if (section_index >= tab.sections.size()) return false;
         const auto& sec = tab.sections[section_index];
         if (item_index >= sec.items.size()) return false;
+        // 下标在锁外取得时按稳定键校验，避免页面变化后通知到其他条目。
+        // Indices taken outside the lock are verified by stable key so a changed page never notifies another item.
+        if (expected_item && sec.items[item_index].key != expected_item) return false;
         mod_id = mod.mod_id;
         tab_key = tab.key;
         item_key = sec.items[item_index].key;
@@ -1369,7 +1537,9 @@ bool ModRegistry::InteractWithItem(std::size_t mod_index,
     // delta==0 表示确认/激活，额外触发一次激活事件
     // delta==0 means confirm/activate, so also fire the activated event
     if (delta_direction == 0) {
-        NotifyItemActivated(mod_index, tab_index, section_index, item_index);
+        // 锁已释放，按本次交互的键重新校验，期间被替换的条目不会收到激活事件。
+        // The lock was released, so re-verify by this interaction's keys; an item replaced meanwhile gets no activation.
+        NotifyItemActivated(mod_index, tab_index, section_index, item_index, mod_id.c_str(), tab_key.c_str(), item_key.c_str());
     }
     // 触发按钮：先 Mod 自身的 on_button_clicked，再注册中心登记的回调
     // Fire button: the mod's own on_button_clicked first, then the registry-registered handler
@@ -1396,7 +1566,8 @@ bool ModRegistry::SetItemTextValue(std::size_t mod_index,
                                   std::size_t tab_index,
                                   std::size_t section_index,
                                   std::size_t item_index,
-                                  const std::string& new_text) {
+                                  const std::string& new_text,
+                                  const char* expected_mod, const char* expected_tab, const char* expected_item) {
     std::string mod_id;
     std::string tab_key, item_key;
     OwnedSettingValue updated;
@@ -1408,15 +1579,28 @@ bool ModRegistry::SetItemTextValue(std::size_t mod_index,
         if (mod_index >= m_mods.size()) return false;
         auto& mod = m_mods[mod_index];
         mod_id = mod.mod_id;
+        if (expected_mod && mod_id != expected_mod) return false;
         if (tab_index >= mod.tabs.size()) return false;
         auto& tab = mod.tabs[tab_index];
         tab_key = tab.key;
+        if (expected_tab && tab_key != expected_tab) return false;
         if (section_index >= tab.sections.size()) return false;
         auto& sec = tab.sections[section_index];
         if (item_index >= sec.items.size()) return false;
+        if (expected_item && (sec.hidden || sec.items[item_index].hidden || sec.items[item_index].key != expected_item)) return false;
 
         auto& item = sec.items[item_index];
         if (item.read_only) return false;
+        // 只接受以字符串保存的控件；开关、滑块等非文本项不得被改写为字符串。
+        // Accept only string-valued controls; toggles, sliders and other non-text items must never be rewritten as strings.
+        switch (item.control_type) {
+            case CRIMSON_CONTROL_TEXT: case CRIMSON_CONTROL_MULTILINE_TEXT: case CRIMSON_CONTROL_DATE:
+            case CRIMSON_CONTROL_TIME: case CRIMSON_CONTROL_KEYBIND: case CRIMSON_CONTROL_GAMEPAD_BIND:
+            case CRIMSON_CONTROL_RANGE_SLIDER: case CRIMSON_CONTROL_FILE_PATH: case CRIMSON_CONTROL_FONT:
+                break;
+            default:
+                return false;
+        }
         // 绑定类控件要校验键盘/手柄兼容性
         // Binding controls validate keyboard/gamepad compatibility
         if (!AllowedBinding(mod,tab.key,item,new_text)) return false;
@@ -1450,7 +1634,7 @@ bool ModRegistry::SetItemTextValue(std::size_t mod_index,
 
 // 恢复默认值：优先调用 Mod 的 reset_defaults；没有该回调时逐条回退并走 on_setting_changed 兜底
 // Reset to defaults: prefer the mod's reset_defaults; without it, fall back per item and notify via on_setting_changed
-bool ModRegistry::ResetToDefaults(std::size_t mod_index, int tab_index) {
+bool ModRegistry::ResetToDefaults(std::size_t mod_index, int tab_index, const char* expected_mod, const char* expected_tab) {
     std::string mod_id;
     CrimsonModResetDefaultsFn reset_fn = nullptr;
     CrimsonModOnSettingChangedFn changed_fn = nullptr;
@@ -1473,6 +1657,7 @@ bool ModRegistry::ResetToDefaults(std::size_t mod_index, int tab_index) {
         if (mod_index >= m_mods.size()) return false;
         auto& mod = m_mods[mod_index];
         mod_id = mod.mod_id;
+        if (expected_mod && mod_id != expected_mod) return false;
 
         reset_fn = mod.reset_defaults;
         changed_fn = mod.on_setting_changed;
@@ -1485,6 +1670,7 @@ bool ModRegistry::ResetToDefaults(std::size_t mod_index, int tab_index) {
             if (static_cast<std::size_t>(tab_index) >= mod.tabs.size()) return false;
             if (mod.tabs[tab_index].is_homepage) return false;
             tab_key = mod.tabs[tab_index].key;
+            if (expected_tab && tab_key != expected_tab) return false;
             if (mod.managed_tabs.contains(tab_key)) return false;
             has_tab_key = true;
         }
@@ -1496,6 +1682,9 @@ bool ModRegistry::ResetToDefaults(std::size_t mod_index, int tab_index) {
             if (mod.tabs[t].is_homepage) continue;
             if (mod.managed_tabs.contains(mod.tabs[t].key)) continue;
             reset_tabs.push_back(mod.tabs[t].key);
+            // 模组自行重置的未加载页签：保存时清除其存储值，加载时不再套用。
+            // Unloaded tabs reset by the mod itself: drop their stored values on save and skip them on load.
+            if (reset_fn && !mod.tabs[t].content_loaded) mod.persist_reset_tabs.insert(mod.tabs[t].key);
             for (auto& sec : mod.tabs[t].sections) {
                 for (auto& item : sec.items) {
                     // 跳过只读/按钮/空行/长文本/自绘行/无默认值的条目
@@ -1562,6 +1751,8 @@ bool ModRegistry::SaveMod(std::size_t mod_index, const char* expected_mod) {
     };
     std::vector<OwnedEntry> snapshot;
     bool requires_restart = false;
+    bool persist = false;
+    std::vector<std::string> cleared_tabs;
 
     {
         std::lock_guard<std::mutex> lock(m_mutex);
@@ -1570,7 +1761,11 @@ bool ModRegistry::SaveMod(std::size_t mod_index, const char* expected_mod) {
         mod_id = mod.mod_id;
         save_cfg_fn = mod.on_save_config;
         if (expected_mod && mod_id != expected_mod) return false;
-        if (!save_cfg_fn) return false;
+        // 启用宿主托管保存时 on_save_config 可以为空。
+        // With host-managed saving, on_save_config may be null.
+        persist = ModPersistenceStore::Instance().IsEnabled(mod_id);
+        if (!save_cfg_fn && !persist) return false;
+        cleared_tabs.assign(mod.persist_reset_tabs.begin(), mod.persist_reset_tabs.end());
         mod_name = mod.mod_name.empty() ? mod.fallback_name : mod.mod_name;
         if (mod_name.empty()) mod_name = mod_id;
         user_data = mod.user_data;
@@ -1582,7 +1777,7 @@ bool ModRegistry::SaveMod(std::size_t mod_index, const char* expected_mod) {
 
         // 收集需要导出的配置条目快照（跳过主页/未加载页签）
         // Snapshot the config entries to export (skip homepage/unloaded tabs)
-        if (save_cfg_fn) {
+        if (save_cfg_fn || persist) {
             for (const auto& tab : mod.tabs) {
                 if (tab.is_homepage || !tab.content_loaded || mod.managed_tabs.contains(tab.key)) continue;
                 for (const auto& sec : tab.sections) {
@@ -1614,15 +1809,27 @@ bool ModRegistry::SaveMod(std::size_t mod_index, const char* expected_mod) {
     for (const auto& e : snapshot) {
         c_entries.push_back({ e.tab_key.c_str(), e.item_key.c_str(), e.val.ToC() });
     }
-    const bool completed = InvokeModCallback(mod_id, "on_save_config", SafeInvokeSaveConfig, save_cfg_fn,
-        c_entries.empty() ? nullptr : c_entries.data(), static_cast<std::uint32_t>(c_entries.size()), user_data);
+    // 宿主先合并写入自己的文件，再照常调用模组的保存回调；任一失败都保留未保存状态。
+    // The host merges into its own file first, then calls the mod's save callback as usual; either failure keeps the unsaved state.
+    bool persisted = false;
+    if (persist) {
+        std::vector<StoredEntry> stored;
+        stored.reserve(snapshot.size());
+        for (const auto& e : snapshot) stored.push_back({ e.tab_key, e.item_key, e.val });
+        persisted = ModPersistenceStore::Instance().Save(mod_id, stored, cleared_tabs);
+    }
+    bool completed = !persist || persisted;
+    if (save_cfg_fn) {
+        completed = InvokeModCallback(mod_id, "on_save_config", SafeInvokeSaveConfig, save_cfg_fn,
+            c_entries.empty() ? nullptr : c_entries.data(), static_cast<std::uint32_t>(c_entries.size()), user_data) && completed;
+    }
     std::shared_ptr<DialogRequest> notice;
     if (completed && requires_restart) {
         notice = std::make_shared<DialogRequest>();
         notice->mod_id = mod_id;
         notice->restart_notice = true;
         notice->title = I18nManager::Instance().GetText("cmm_restart_title", "Restart Required");
-        notice->message = mod_name + "\n\n" + I18nManager::Instance().GetText("cmm_restart_saved",
+        notice->message = mod_name + " " + I18nManager::Instance().GetText("cmm_restart_saved",
             "Settings saved. Some changes will take effect after restarting the game.");
         notice->yes_text = I18nManager::Instance().GetText("cmm_key_close", "Close");
     }
@@ -1630,6 +1837,7 @@ bool ModRegistry::SaveMod(std::size_t mod_index, const char* expected_mod) {
         std::lock_guard<std::mutex> lock(m_mutex);
         for (auto& mod : m_mods) if (mod.mod_id == mod_id &&
             !mod.callbackModule.owner_before(callbackModule) && !callbackModule.owner_before(mod.callbackModule)) {
+            if (persisted) for (const auto& tab : cleared_tabs) mod.persist_reset_tabs.erase(tab);
             if (!completed) {
                 mod.has_unsaved_changes = true;
             } else {
@@ -1659,12 +1867,17 @@ bool ModRegistry::SaveMod(std::size_t mod_index, const char* expected_mod) {
 
 // 丢弃未保存的修改：清空非主页页签内容，下次访问时重新加载
 // Discard unsaved changes: clear non-homepage tab content so it reloads next time
-bool ModRegistry::DiscardModChanges(std::size_t mod_index) {
+bool ModRegistry::DiscardModChanges(std::size_t mod_index, const char* expected_mod) {
     std::lock_guard<std::mutex> lock(m_mutex);
     if (mod_index >= m_mods.size()) return false;
     auto& mod = m_mods[mod_index];
+    if (expected_mod && mod.mod_id != expected_mod) return false;
     mod.has_unsaved_changes = false;
     mod.restart_baselines.clear();
+    // 重新加载时再次套用已保存的值。
+    // Reapply the saved values when the tabs reload.
+    mod.persist_applied_tabs.clear();
+    mod.persist_reset_tabs.clear();
     ++m_revision;
     for (auto& tab : mod.tabs) {
         if (!tab.is_homepage && !mod.managed_tabs.contains(tab.key)) {
@@ -1707,7 +1920,12 @@ bool ModRegistry::UpdateTabContent(const std::string& mod_id, const std::string&
     if (new_content && !ParseSections(*new_content, parsed)) {
         return false;
     }
-    std::lock_guard<std::mutex> lock(m_mutex);
+    const auto stored = new_content ? ReadStoredTab(mod_id, tab_key) : nullptr;
+    std::vector<StoredChange> changes;
+    CrimsonModOnSettingChangedFn changed_fn = nullptr;
+    void* user_data = nullptr;
+    std::shared_ptr<void> callbackModule;
+    std::unique_lock<std::mutex> lock(m_mutex);
     for (auto& mod : m_mods) {
         if (mod.mod_id != mod_id) continue;
         for (auto& tab : mod.tabs) {
@@ -1715,14 +1933,26 @@ bool ModRegistry::UpdateTabContent(const std::string& mod_id, const std::string&
                 if (new_content) {
                     for (auto& section : parsed)
                         for (auto& item : section.items) ApplyTableCellStyles(mod, tab_key, item);
+                    // 页签首次经此路径获得内容时同样套用存储值。
+                    // Stored values also apply when a tab first receives content through this path.
+                    ApplyStoredValues(mod, tab_key, parsed, stored.get(), changes);
+                    changed_fn = mod.on_setting_changed;
+                    user_data = mod.user_data;
+                    callbackModule = mod.callbackModule;
+                    auto language = I18nManager::Instance().GetActiveLanguage();
+                    // 已加载且内容与语言均未变化时不提升修订号。
+                    // Keep the revision when the loaded content and language are unchanged.
+                    if (tab.content_loaded && tab.loaded_lang_code == language && tab.sections == parsed && changes.empty()) return true;
                     tab.sections = std::move(parsed);
                     tab.content_loaded = true;
-                    tab.loaded_lang_code = I18nManager::Instance().GetActiveLanguage();
+                    tab.loaded_lang_code = std::move(language);
                 } else {
                     tab.content_loaded = false;
                     tab.sections.clear();
                 }
                 ++m_revision;
+                lock.unlock();
+                NotifyStoredChanges(mod_id, changed_fn, user_data, changes);
                 return true;
             }
         }
@@ -1958,12 +2188,15 @@ bool ModRegistry::GetVisibleItems(const std::string& mod_id, CrimsonVisibleItemI
     }
     if (out_total_count) *out_total_count = static_cast<std::uint32_t>(m_visible_items.size());
     if (out_items && max_count > 0) {
-        // 拷贝到调用方缓冲区；字符串指针指向内部存储，调用期间有效
-        // Copy into the caller's buffer; the string pointers refer to internal storage and stay valid during the call
+        // 拷贝到调用方缓冲区；键字符串驻留在按模组的池中（节点地址稳定），快照每帧替换后指针仍有效，直到该模组注销
+        // Copy into the caller's buffer; key strings are interned in a per-mod pool (stable node addresses), so the pointers
+        // survive the per-frame snapshot replacement and stay valid until that mod unregisters
+        auto& pool = m_visible_key_pool[mod_id];
+        const auto intern = [&pool](const std::string& key) { return pool.insert(key).first->c_str(); };
         const std::size_t n = std::min<std::size_t>(max_count, m_visible_items.size());
         for (std::size_t i = 0; i < n; ++i) {
-            out_items[i].tab_key = m_visible_items[i].tab_key.c_str();
-            out_items[i].item_key = m_visible_items[i].item_key.c_str();
+            out_items[i].tab_key = intern(m_visible_items[i].tab_key);
+            out_items[i].item_key = intern(m_visible_items[i].item_key);
             out_items[i].top = m_visible_items[i].top;
             out_items[i].bottom = m_visible_items[i].bottom;
             out_items[i].is_focused = m_visible_items[i].is_focused ? 1 : 0;
@@ -2204,12 +2437,17 @@ std::string ModRegistry::FormatItemValue(const RegisteredItem& item) {
         case CRIMSON_CONTROL_SLIDER:
         case CRIMSON_CONTROL_NUMBER: {
             char buf[64]{};
-            if (item.is_integer || item.current_value.type == CRIMSON_VALUE_INT) {
+            // 格式串按 is_integer 校验过，因此按 is_integer 选择参数类型并转换取值。
+            // The format was validated against is_integer, so pick the argument type by is_integer and convert the value.
+            const auto& v = item.current_value;
+            if (item.is_integer) {
                 const char* fmt = item.value_format.empty() ? "%d" : item.value_format.c_str();
-                std::snprintf(buf, sizeof(buf), fmt, item.current_value.int_val);
+                const int n = v.type == CRIMSON_VALUE_FLOAT ? static_cast<int>(std::lround(v.float_val)) : v.int_val;
+                std::snprintf(buf, sizeof(buf), fmt, n);
             } else {
                 const char* fmt = item.value_format.empty() ? "%.2f" : item.value_format.c_str();
-                std::snprintf(buf, sizeof(buf), fmt, item.current_value.float_val);
+                const double n = v.type == CRIMSON_VALUE_INT ? static_cast<double>(v.int_val) : static_cast<double>(v.float_val);
+                std::snprintf(buf, sizeof(buf), fmt, n);
             }
             return buf;
         }

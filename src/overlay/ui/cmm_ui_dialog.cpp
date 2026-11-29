@@ -6,6 +6,7 @@
 #include "core/cmm_config.h"
 #include "overlay/cmm_overlay.h"
 #include "audio/cmm_ui_audio.h"
+#include "overlay/cmm_font_loader.h"
 
 namespace cmm::ui {
 void UiController::SetDialogBlocking(bool blocking) {
@@ -17,7 +18,8 @@ void UiController::SetDialogBlocking(bool blocking) {
         input.SetTextEditing(false);
         input.CancelKeybindCapture();
         m_model.capturingRowIndex = SIZE_MAX;
-        m_model.isDraggingSlider = m_model.isDraggingScrollbar = m_model.isDraggingTextSel = false;
+        EndSliderDrag();
+        m_model.isDraggingScrollbar = m_model.isDraggingTextSel = false;
         m_model.saveHold.Cancel();
         m_model.resetHold.Cancel();
         for (auto* bar : {static_cast<ModalActionBar*>(&m_model.confirmModal), static_cast<ModalActionBar*>(&m_model.savePrompt)})
@@ -33,6 +35,7 @@ void UiController::SetDialogBlocking(bool blocking) {
 void UiController::RenderDialog(ID2D1RenderTarget* dc, float width, float height, const std::string& language) {
     auto request = ModRegistry::Instance().GetActiveDialog();
     if ((!request && !HasDialogVisual()) || !dc || width <= 0 || height <= 0) return;
+    if (!FontLoader::Instance().IsReady()) return;
     SetDialogBlocking(true);
     m_theme.EnsureResources(dc, m_dwriteFactory, m_selfModule, language);
     auto& input = OverlayInput::Instance();
@@ -79,7 +82,7 @@ void UiController::RenderDialog(ID2D1RenderTarget* dc, float width, float height
     // [GameHTML] modalmessage.thtml:34,57-60 #ModalMessageCancelKeyguideSet: notices show one dismissal keyguide using the native layout.
     if (!m_dialogExitStarted) Widgets::LayoutMessageModal(m_theme, vp, device, modal, modal.panelBounds, modal.message_utf8,
         request && request->restart_notice ? std::vector<std::string>{modal.yes_text_utf8} :
-            std::vector<std::string>{modal.yes_text_utf8, modal.no_text_utf8}, false);
+            std::vector<std::string>{modal.yes_text_utf8, modal.no_text_utf8}, false, request && request->restart_notice);
     const int buttonCount = static_cast<int>(modal.keyguides.size());
     // [GameHTML] modalmessage.thtml:126 progress-time：按调用方指定的毫秒数驱动原生进度组件。
     // [GameHTML] modalmessage.thtml:126 progress-time: drive the native progress component with caller-supplied milliseconds.

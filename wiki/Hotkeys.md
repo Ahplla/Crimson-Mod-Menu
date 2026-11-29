@@ -4,11 +4,9 @@ The host can watch keyboard, mouse button, and XInput controller bindings and ca
 
 ## Connect
 
-Resolve CrimsonModMenu_GetHotkeyApi as CrimsonModMenuGetHotkeyApiFn and request CRIMSON_HOTKEY_API_VERSION_1 with space for CrimsonHotkeyApiV1. Success returns 1 and fills the complete table. Unknown versions, null output, and insufficient capacity return 0 without changing the output. Extra trailing bytes remain untouched.
+Connect through CrimsonModMenu_GetApi and check CRIMSON_API_HAS for set_hotkey_listener and set_hotkey_enabled. Both operations belong to the main CrimsonModMenuApiV1 table. Register the mod before adding listeners.
 
-Check the returned api_version, struct_size, set_listener, and set_enabled before use. The extension version is 1. It is independent of product version, the main API version, and registration ABI version. Its availability is determined by this capability check. Register the mod through the main API before adding listeners.
-
-The C++ Client negotiates this optional extension during Connect. HasHotkeys reports availability and HotkeyApi returns the table. A missing extension still permits the main API connection. LoadHotkeyApi also supports a separate query.
+The C++ Client negotiates once during Connect. HasHotkeys checks these capabilities in that table. A shorter table without hotkeys still permits ordinary settings integration.
 
 ## Binding strings
 
@@ -31,8 +29,8 @@ A standalone listener accepts up to 32 alternatives, with at most 256 bytes per 
 
 | Operation | Parameters | Result |
 | --- | --- | --- |
-| set_listener | mod_id, listener_id, const CrimsonHotkeyListener* listener | 1 creates, replaces, or removes a listener; 0 rejects the request |
-| set_enabled | mod_id, listener_id, int enabled | 1 updates an existing listener; 0 rejects an unknown listener or a value other than 0 or 1 |
+| set_hotkey_listener | mod_id, listener_id, const CrimsonHotkeyListener* listener | 1 creates, replaces, or removes a listener; 0 rejects the request |
+| set_hotkey_enabled | mod_id, listener_id, int enabled | 1 updates an existing listener; 0 rejects an unknown listener or a value other than 0 or 1 |
 
 Listener identities belong to one registered mod. Use a stable, nonempty listener_id, at most 256 bytes, without newline characters. Reusing that identity replaces the entire descriptor atomically. Failed validation preserves the previous listener. A null descriptor removes it; removing an already absent identity succeeds while its mod remains registered.
 

@@ -59,7 +59,7 @@ struct State {
     std::thread worker;
     ~State();
 };
-State& Data() { static State state; return state; }
+State& Data() { static auto* state = new State; return *state; }
 #ifdef CMM_UNIT_TESTS
 std::atomic<void (*)(std::uint32_t, float)> g_testSink{nullptr};
 std::atomic<unsigned> g_submitted{0};
@@ -266,13 +266,4 @@ bool PlayEvent(const char* name, float volume) noexcept {
 void SetTestSink(void (*sink)(std::uint32_t, float)) noexcept { g_testSink.store(sink); }
 unsigned SubmittedForTests() noexcept { return g_submitted.load(std::memory_order_relaxed); }
 #endif
-}
-
-extern "C" CRIMSON_HOST_API int CrimsonModMenu_GetAudioApi(uint32_t version, void* output, uint32_t size) {
-    if (version != CRIMSON_AUDIO_API_VERSION_1 || !output || size < sizeof(CrimsonAudioApiV1)) return 0;
-    const CrimsonAudioApiV1 api{1, sizeof(api), [] { return int(cmm::audio::Available()); },
-        [](uint32_t cue, float volume) { return int(cmm::audio::Play(cue, volume)); },
-        [](const char* name, float volume) { return int(cmm::audio::PlayEvent(name, volume)); }, cmm::audio::EventName};
-    std::memcpy(output, &api, sizeof(api));
-    return 1;
 }

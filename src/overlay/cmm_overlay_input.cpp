@@ -2,6 +2,8 @@
 // cmm_overlay_input.cpp — Overlay input subsystem: game window subclassing, IAT/XInput input suppression, clipboard & IME text input
 #include "cmm_overlay_input.h"
 #include "cmm_close_escape_guard.h"
+#include "cmm_cursor_clip_tracker.h"
+#include "cmm_xinput_hook_table.h"
 #include "hook/cmm_function_hooks.h"
 #include "../core/cmm_log.h"
 #include "../mod_discovery/cmm_registry.h"
@@ -33,6 +35,7 @@ constexpr UINT kMsgImeCandidate  = WM_APP + 0x436;
 constexpr UINT kMsgVirtualIme    = WM_APP + 0x437;
 constexpr UINT kMsgInputMethod = WM_APP + 0x438;
 constexpr UINT kMsgBrowseImeCandidate = WM_APP + 0x43A;
+constexpr UINT kMsgLoadKeyboardCandidate = WM_APP + 0x43B;
 
 // 把定长宽字符串切片转成 UTF-8（自动去掉结尾 NUL）
 // Convert a fixed-length wide-char slice to UTF-8 (trailing NULs stripped)
@@ -90,7 +93,6 @@ using GetKeyStateFn       = SHORT(WINAPI*)(int);
 using GetKeyboardStateFn  = BOOL(WINAPI*)(PBYTE);
 using SetCursorPosFn      = BOOL(WINAPI*)(int, int);
 using ClipCursorFn        = BOOL(WINAPI*)(const RECT*);
-using XInputGetStateFn    = DWORD(WINAPI*)(DWORD, XINPUT_STATE*);
 
 // 保存游戏原始的 API 指针，供 Hook 透传调用
 // Saved original API pointers for transparent forwarding from the hooks
@@ -109,10 +111,36 @@ std::atomic<bool>         g_suppressGameInput{false};
 // 所有关闭后键盘入口共享释放守卫；原始状态读取绕过本模块的游戏 IAT 屏蔽。
 // All post-close keyboard paths share a release guard; physical reads bypass this module's game IAT suppression.
 CloseEscapeGuard g_closeEscapeGuard;
+// 菜单打开期间游戏光标裁剪的保存与恢复
+// Saves and restores the game's cursor clip around the menu
+CursorClipTracker g_cursorClip;
+// 菜单开关键（如 F5）关闭菜单后同样隔离到松开；手柄关闭键另有守卫。
+// The menu toggle key (e.g. F5) is likewise isolated until release after closing; gamepad closing buttons have their own guard.
+CloseEscapeGuard g_closeToggleGuard;
+ClosePadGuard g_closePadGuard;
+// 菜单打开前游戏已收到按下的键鼠，打开期间只放行它们的释放。
+// Keys and buttons the game saw pressed before the menu opened; only their releases pass while it is open.
+HeldGameInput g_heldGameInput;
+
+bool ReadPhysicalKeyDown(UINT vk) {
+    if (vk == 0 || vk > 0xFF) return false;
+    const auto read = g_origGetAsyncKeyState ? g_origGetAsyncKeyState : &::GetAsyncKeyState;
+    return (read(static_cast<int>(vk)) & 0x8000) != 0;
+}
 
 bool ReadPhysicalEscapeDown() {
-    const auto read = g_origGetAsyncKeyState ? g_origGetAsyncKeyState : &::GetAsyncKeyState;
-    return (read(VK_ESCAPE) & 0x8000) != 0;
+    return ReadPhysicalKeyDown(VK_ESCAPE);
+}
+
+// 菜单打开时判断消息是否为需交给游戏的释放；WM_INPUT 先只读预览，游戏读取时再由 IAT Hook 清零其余内容。
+// While the menu is open, decide whether a message is a release the game must get; WM_INPUT is only peeked here,
+// and the IAT hook zeroes everything else when the game reads it.
+bool ForwardsHeldRelease(UINT msg, WPARAM wParam, LPARAM lParam) {
+    if (msg != WM_INPUT) return g_heldGameInput.IsHeldRelease(msg, wParam, lParam);
+    alignas(RAWINPUT) std::uint8_t buffer[sizeof(RAWINPUT)]{};
+    UINT size = sizeof(buffer);
+    const UINT read = ::GetRawInputData(reinterpret_cast<HRAWINPUT>(lParam), RID_INPUT, buffer, &size, sizeof(RAWINPUTHEADER));
+    return read != static_cast<UINT>(-1) && g_heldGameInput.HasHeldRawRelease(buffer, read);
 }
 
 // 内联 XInput 钩子（拦截所有 xinput1_4 / xinput1_3 / xinput9_1_0 动态调用与 XInputGetStateEx）
@@ -121,122 +149,154 @@ struct XInputModuleHook {
     // 被 Hook 的 xinput 模块句柄
     // Handle of the hooked xinput module
     HMODULE mod = nullptr;
+    // 在 kXInputDlls 中的下标：决定本模块专用的 Detour 与跳板槽
+    // Index in kXInputDlls: selects this module's own detours and trampoline slot
+    std::size_t slot = 0;
+    // 卸载时在途调用未排空：Hook 已禁用但不移除，跳板保持分配
+    // In-flight calls did not drain on uninstall: the hook is disabled but not removed, its trampoline stays allocated
+    bool retired = false;
     cmm::hook::FunctionHook stateHook{};
     cmm::hook::FunctionHook stateExHook{};
     XInputGetStateFn origState = nullptr;
     XInputGetStateFn origStateEx = nullptr;
 };
-// 保护 g_xinputModuleHooks 的互斥锁与已安装模块列表
-// Mutex guarding g_xinputModuleHooks plus the list of hooked modules
+// 游戏可能动态加载的全部 xinput DLL 名；下标即跳板表槽位
+// All xinput DLL names the game may load dynamically; the index is the trampoline-table slot
+constexpr const wchar_t* kXInputDlls[] = {
+    L"xinput1_4.dll", L"xinput1_3.dll", L"xinput9_1_0.dll", L"xinputuap.dll"
+};
+static_assert(std::size(kXInputDlls) == XInputTrampolineTable::kSlots);
+// 保护 g_xinputModuleHooks 的互斥锁与已安装模块列表（只用于安装/卸载，Hook 调用路径不取此锁）
+// Mutex guarding g_xinputModuleHooks plus the list of hooked modules (install/uninstall only; the hook call path never takes it)
 std::mutex g_xinputHookMutex;
 std::vector<XInputModuleHook> g_xinputModuleHooks;
+// 逐模块跳板与在途计数；未连接槽的降频轮询门
+// Per-module trampolines with in-flight counting; poll gate for disconnected slots
+XInputTrampolineTable g_xinputTrampolines;
+XInputDisconnectedPollGate g_xinputPollGate;
+// 卸载时等待在途跳板调用的上限
+// Upper bound for waiting on in-flight trampoline calls during uninstall
+constexpr DWORD kXInputHookDrainTimeoutMs = 500;
+#ifdef CMM_UNIT_TESTS
+std::atomic<XInputGetStateFn> g_testXInputReader{nullptr};
+#endif
 
-// XInputGetState 的内联 Hook：菜单打开时清零手柄状态
-// Inline hook of XInputGetState: zero the gamepad state while the menu is open
+// 内联 Hook：只转发到本模块（Slot）自己的跳板，菜单打开时清零手柄状态
+// Inline hook: forwards only to this module's (Slot) own trampoline and zeroes the gamepad state while the menu is open
+template <std::size_t Slot, bool Ex>
 DWORD WINAPI HookXInputGetStateInline(DWORD dwUserIndex, XINPUT_STATE* pState) {
     cmm::hook::ScopedRuntimeHookCall hookCall;
-    XInputGetStateFn orig = nullptr;
-    {
-        std::lock_guard<std::mutex> lock(g_xinputHookMutex);
-        if (!g_xinputModuleHooks.empty()) orig = g_xinputModuleHooks[0].origState;
-    }
+    DWORD res = ERROR_DEVICE_NOT_CONNECTED;
     // 无原函数时报告设备未连接
     // Report "device not connected" when no original function exists
-    if (!orig) return ERROR_DEVICE_NOT_CONNECTED;
-    const DWORD res = orig(dwUserIndex, pState);
+    if (!g_xinputTrampolines.CallSlot(Slot, Ex, dwUserIndex, pState, &res)) return ERROR_DEVICE_NOT_CONNECTED;
     // 成功读取后清空 Gamepad，使游戏收不到任何手柄输入
     // Zero Gamepad after a successful read so the game receives no gamepad input
     if (res == ERROR_SUCCESS && pState && g_suppressGameInput.load(std::memory_order_acquire)) {
         std::memset(&pState->Gamepad, 0, sizeof(pState->Gamepad));
+    } else if (res == ERROR_SUCCESS && pState) {
+        g_closePadGuard.Filter(dwUserIndex, pState->Gamepad);
     }
     return res;
 }
 
-// XInputGetStateEx（导出序号 100）的内联 Hook，行为同 HookXInputGetStateInline
-// Inline hook of XInputGetStateEx (export ordinal 100), same behavior as HookXInputGetStateInline
-DWORD WINAPI HookXInputGetStateExInline(DWORD dwUserIndex, XINPUT_STATE* pState) {
-    cmm::hook::ScopedRuntimeHookCall hookCall;
-    XInputGetStateFn orig = nullptr;
-    {
-        std::lock_guard<std::mutex> lock(g_xinputHookMutex);
-        if (!g_xinputModuleHooks.empty()) orig = g_xinputModuleHooks[0].origStateEx;
-    }
-    if (!orig) return ERROR_DEVICE_NOT_CONNECTED;
-    const DWORD res = orig(dwUserIndex, pState);
-    if (res == ERROR_SUCCESS && pState && g_suppressGameInput.load(std::memory_order_acquire)) {
-        std::memset(&pState->Gamepad, 0, sizeof(pState->Gamepad));
-    }
-    return res;
-}
+// 每个槽一对 Detour：XInputGetState 与 XInputGetStateEx（导出序号 100）
+// One detour pair per slot: XInputGetState and XInputGetStateEx (export ordinal 100)
+constexpr XInputGetStateFn kXInputStateDetours[XInputTrampolineTable::kSlots] = {
+    &HookXInputGetStateInline<0, false>, &HookXInputGetStateInline<1, false>,
+    &HookXInputGetStateInline<2, false>, &HookXInputGetStateInline<3, false>,
+};
+constexpr XInputGetStateFn kXInputStateExDetours[XInputTrampolineTable::kSlots] = {
+    &HookXInputGetStateInline<0, true>, &HookXInputGetStateInline<1, true>,
+    &HookXInputGetStateInline<2, true>, &HookXInputGetStateInline<3, true>,
+};
 
 // 枚举并钩住进程中已加载的所有 XInput DLL
 // Enumerate and hook every XInput DLL already loaded in the process
 void InstallXInputInlineHooks() {
     std::lock_guard<std::mutex> lock(g_xinputHookMutex);
-    // 游戏可能动态加载的全部 xinput DLL 名
-    // All xinput DLL names the game may load dynamically
-    static constexpr const wchar_t* kXInputDlls[] = {
-        L"xinput1_4.dll", L"xinput1_3.dll", L"xinput9_1_0.dll", L"xinputuap.dll"
-    };
-    for (const wchar_t* dllName : kXInputDlls) {
+    for (std::size_t slot = 0; slot < std::size(kXInputDlls); ++slot) {
+        const wchar_t* dllName = kXInputDlls[slot];
         HMODULE mod = GetModuleHandleW(dllName);
         // 未加载则跳过
         // Skip when not loaded
         if (!mod) continue;
-        // 下面检查是否重复安装
-        // Duplicate-install check below
+        // 下面检查是否重复安装（同一模块或同一槽只装一次）
+        // Duplicate-install check below (one install per module and per slot)
         bool already = false;
         for (const auto& h : g_xinputModuleHooks) {
-            if (h.mod == mod) { already = true; break; }
+            if (h.mod == mod || h.slot == slot) { already = true; break; }
         }
         if (already) continue;
 
         XInputModuleHook entry{};
         entry.mod = mod;
+        entry.slot = slot;
         void* pState = reinterpret_cast<void*>(GetProcAddress(mod, "XInputGetState"));
         // XInputGetStateEx 以序号 100 导出
         // XInputGetStateEx is exported as ordinal 100
         void* pStateEx = reinterpret_cast<void*>(GetProcAddress(mod, reinterpret_cast<LPCSTR>(100)));
         std::vector<cmm::hook::FunctionHookRequest> reqs;
         if (pState) {
-            reqs.push_back({ &entry.stateHook, pState, reinterpret_cast<void*>(&HookXInputGetStateInline),
+            reqs.push_back({ &entry.stateHook, pState, reinterpret_cast<void*>(kXInputStateDetours[slot]),
                              reinterpret_cast<PVOID*>(&entry.origState) });
         }
         if (pStateEx && pStateEx != pState) {
-            reqs.push_back({ &entry.stateExHook, pStateEx, reinterpret_cast<void*>(&HookXInputGetStateExInline),
+            reqs.push_back({ &entry.stateExHook, pStateEx, reinterpret_cast<void*>(kXInputStateExDetours[slot]),
                              reinterpret_cast<PVOID*>(&entry.origStateEx) });
         }
         if (!reqs.empty() && cmm::hook::InstallFunctionHooks(reqs)) {
             g_xinputModuleHooks.push_back(entry);
+            g_xinputTrampolines.Publish(slot, entry.origState, entry.origStateEx);
             cmm::LogInfo("Installed XInput inline hooks on %ls (state=%d, stateEx=%d)",
                          dllName, pState != nullptr ? 1 : 0, (pStateEx && pStateEx != pState) ? 1 : 0);
         }
     }
 }
 
-// 移除所有 XInput 内联 Hook 并清空记录
-// Remove all XInput inline hooks and clear the records
+// 移除所有 XInput 内联 Hook：先禁用、撤下跳板、等待在途调用排空，再移除（释放跳板）
+// Remove all XInput inline hooks: disable, withdraw the trampolines, wait for in-flight calls to drain, then remove (freeing the trampolines)
 void UninstallXInputInlineHooks() {
     std::lock_guard<std::mutex> lock(g_xinputHookMutex);
     std::vector<cmm::hook::FunctionHook*> toRemove;
     for (auto& h : g_xinputModuleHooks) {
+        if (h.retired) continue;
         if (h.stateHook.installed) toRemove.push_back(&h.stateHook);
         if (h.stateExHook.installed) toRemove.push_back(&h.stateExHook);
     }
-    if (!toRemove.empty()) cmm::hook::RemoveFunctionHooks(toRemove);
-    g_xinputModuleHooks.clear();
+    if (!toRemove.empty() && !cmm::hook::DisableFunctionHooks(toRemove)) {
+        // 禁用失败时 Hook 仍会被调用，保留跳板让游戏继续读到手柄
+        // When disabling fails the hooks are still being called; keep the trampolines so the game still reads its pads
+        cmm::LogWarn("xinput_hook_disable_failed=1; hooks_kept=1");
+        return;
+    }
+    g_xinputTrampolines.ClearAll();
+    if (!g_xinputTrampolines.WaitForCallsToDrain(kXInputHookDrainTimeoutMs)) {
+        // 仍有调用在使用跳板：不移除已禁用的 Hook，跳板保持分配（少量内存泄漏，换取不执行已释放代码）
+        // A call is still using a trampoline: keep the disabled hooks so their trampolines stay allocated (a small leak instead of running freed code)
+        cmm::LogWarn("xinput_hook_calls_not_drained=1; active=%u; trampolines_retained=1",
+                     g_xinputTrampolines.InFlightCalls());
+        for (auto& h : g_xinputModuleHooks) h.retired = true;
+        return;
+    }
+    if (!toRemove.empty() && !cmm::hook::RemoveFunctionHooks(toRemove)) return;
+    std::erase_if(g_xinputModuleHooks, [](const XInputModuleHook& h) { return !h.retired; });
 }
 
-// 读取真实手柄状态（绕过我们自己的 Hook，供菜单内部使用）
-// Read the real gamepad state, bypassing our own hooks (for the menu itself)
+// 读取真实手柄状态（绕过我们自己的 Hook，供菜单内部使用）；未连接的槽每秒只重试一次
+// Read the real gamepad state, bypassing our own hooks (for the menu itself); disconnected slots are retried once per second
 DWORD ReadXInputStateBypass(DWORD userIndex, XINPUT_STATE* outState) {
-    {
-        std::lock_guard<std::mutex> lock(g_xinputHookMutex);
-        for (const auto& h : g_xinputModuleHooks) {
-            if (h.origState) return h.origState(userIndex, outState);
-        }
-    }
-    return ::XInputGetState(userIndex, outState);
+#ifdef CMM_UNIT_TESTS
+    if (const XInputGetStateFn reader = g_testXInputReader.load(std::memory_order_acquire)) return reader(userIndex, outState);
+#endif
+    const ULONGLONG now = GetTickCount64();
+    if (!g_xinputPollGate.ShouldPoll(userIndex, now)) return ERROR_DEVICE_NOT_CONNECTED;
+    DWORD res = ERROR_DEVICE_NOT_CONNECTED;
+    // 跳板在锁外调用，不阻塞游戏自己的 XInput 调用
+    // The trampoline is called outside the lock, so the game's own XInput calls are never blocked
+    if (!g_xinputTrampolines.CallFirstState(userIndex, outState, &res)) res = ::XInputGetState(userIndex, outState);
+    g_xinputPollGate.Record(userIndex, res, now);
+    return res;
 }
 
 // 记录一个被改写的 IAT 槽：槽地址、Hook 入口、原始函数
@@ -258,9 +318,19 @@ UINT WINAPI HookGetRawInputData(HRAWINPUT hRawInput, UINT uiCommand, LPVOID pDat
     cmm::hook::ScopedRuntimeHookCall hookCall;
     if (!g_origGetRawInputData) return static_cast<UINT>(-1);
     const UINT res = g_origGetRawInputData(hRawInput, uiCommand, pData, pcbSize, cbSizeHeader);
-    if (res != static_cast<UINT>(-1) && uiCommand == RID_INPUT && pData)
-        g_closeEscapeGuard.FilterRawPacket(pData, res, g_suppressGameInput.load(std::memory_order_acquire),
-                                           GetTickCount64(), ReadPhysicalEscapeDown());
+    if (res != static_cast<UINT>(-1) && uiCommand == RID_INPUT && pData) {
+        // 菜单打开时只放行游戏已见按下的释放；关闭后先过关闭键守卫，再记录游戏实际收到的按下。
+        // While open, only releases of presses the game saw pass; after closing, the closing-key guards run first,
+        // then the presses the game actually received are recorded.
+        if (g_suppressGameInput.load(std::memory_order_acquire)) {
+            g_heldGameInput.FilterSuppressedRaw(pData, res);
+        } else {
+            const ULONGLONG now = GetTickCount64();
+            g_closeEscapeGuard.FilterRawPacket(pData, res, false, now, ReadPhysicalEscapeDown());
+            g_closeToggleGuard.FilterRawPacket(pData, res, false, now, ReadPhysicalKeyDown(g_closeToggleGuard.Key()));
+            g_heldGameInput.ObserveRaw(pData, res);
+        }
+    }
     return res;
 }
 
@@ -271,8 +341,13 @@ UINT WINAPI HookGetRawInputBuffer(PRAWINPUT pData, PUINT pcbSize, UINT cbSizeHea
     if (!g_origGetRawInputBuffer) return static_cast<UINT>(-1);
     const UINT capacity = pcbSize ? *pcbSize : 0;
     const UINT res = g_origGetRawInputBuffer(pData, pcbSize, cbSizeHeader);
-    return g_closeEscapeGuard.FilterRawBuffer(pData, capacity, res, g_suppressGameInput.load(std::memory_order_acquire),
-                                              GetTickCount64(), ReadPhysicalEscapeDown());
+    if (g_suppressGameInput.load(std::memory_order_acquire))
+        return g_heldGameInput.FilterSuppressedRawBuffer(pData, capacity, res);
+    const ULONGLONG now = GetTickCount64();
+    UINT count = g_closeEscapeGuard.FilterRawBuffer(pData, capacity, res, false, now, ReadPhysicalEscapeDown());
+    count = g_closeToggleGuard.FilterRawBuffer(pData, capacity, count, false, now, ReadPhysicalKeyDown(g_closeToggleGuard.Key()));
+    g_heldGameInput.ObserveRawBuffer(pData, capacity, count);
+    return count;
 }
 
 // 读取真实状态以消耗旧按下位，再应用菜单屏蔽和关闭键释放守卫。
@@ -284,8 +359,10 @@ SHORT WINAPI HookGetAsyncKeyState(int vKey) {
     const bool suppressAll = g_suppressGameInput.load(std::memory_order_acquire);
     const SHORT state = g_origGetAsyncKeyState ? g_origGetAsyncKeyState(vKey) : ::GetAsyncKeyState(vKey);
     const bool escape = vKey == VK_ESCAPE && g_closeEscapeGuard.SuppressState(GetTickCount64(), (state & 0x8000) != 0);
+    const bool toggle = vKey != VK_ESCAPE && static_cast<UINT>(vKey) == g_closeToggleGuard.Key() &&
+        g_closeToggleGuard.SuppressState(GetTickCount64(), (state & 0x8000) != 0);
     if (suppressAll) return 0;
-    return escape ? 0 : state;
+    return escape || toggle ? 0 : state;
 }
 
 // GetKeyState 的队列状态不能用于判定物理释放，必须另外读取绕过 Hook 的异步状态。
@@ -294,6 +371,8 @@ SHORT WINAPI HookGetKeyState(int nVirtKey) {
     cmm::hook::ScopedRuntimeHookCall hookCall;
     if (g_suppressGameInput.load(std::memory_order_acquire)) return 0;
     if (nVirtKey == VK_ESCAPE && g_closeEscapeGuard.SuppressQueuedState(GetTickCount64(), ReadPhysicalEscapeDown())) return 0;
+    if (nVirtKey != VK_ESCAPE && static_cast<UINT>(nVirtKey) == g_closeToggleGuard.Key() &&
+        g_closeToggleGuard.SuppressQueuedState(GetTickCount64(), ReadPhysicalKeyDown(static_cast<UINT>(nVirtKey)))) return 0;
     return g_origGetKeyState ? g_origGetKeyState(nVirtKey) : ::GetKeyState(nVirtKey);
 }
 
@@ -302,8 +381,12 @@ SHORT WINAPI HookGetKeyState(int nVirtKey) {
 BOOL WINAPI HookGetKeyboardState(PBYTE keys) {
     cmm::hook::ScopedRuntimeHookCall hookCall;
     const BOOL result = g_origGetKeyboardState ? g_origGetKeyboardState(keys) : ::GetKeyboardState(keys);
-    if (result) g_closeEscapeGuard.FilterKeyboardState(keys, g_suppressGameInput.load(std::memory_order_acquire),
-                                                       GetTickCount64(), ReadPhysicalEscapeDown());
+    if (result) {
+        const ULONGLONG now = GetTickCount64();
+        g_closeEscapeGuard.FilterKeyboardState(keys, g_suppressGameInput.load(std::memory_order_acquire),
+                                               now, ReadPhysicalEscapeDown());
+        g_closeToggleGuard.FilterKeyboardState(keys, false, now, ReadPhysicalKeyDown(g_closeToggleGuard.Key()));
+    }
     return result;
 }
 
@@ -315,12 +398,13 @@ BOOL WINAPI HookSetCursorPos(int X, int Y) {
     return g_origSetCursorPos ? g_origSetCursorPos(X, Y) : ::SetCursorPos(X, Y);
 }
 
-// 菜单打开时阻止游戏把光标重新裁剪到游戏窗口
-// Block the game from re-clipping the cursor to its window while the menu is open
+// 菜单打开时阻止游戏把光标重新裁剪到游戏窗口；记录游戏最近要求的裁剪，关闭菜单时恢复
+// Block the game from re-clipping the cursor to its window while the menu is open; record the game's latest requested clip and restore it on close
 BOOL WINAPI HookClipCursor(const RECT* lpRect) {
     cmm::hook::ScopedRuntimeHookCall hookCall;
-    if (g_suppressGameInput.load(std::memory_order_acquire) && lpRect != nullptr) return TRUE;
-    return g_origClipCursor ? g_origClipCursor(lpRect) : ::ClipCursor(lpRect);
+    return g_cursorClip.OnGameClip(lpRect, g_suppressGameInput.load(std::memory_order_acquire), [](const RECT* rect) {
+        return g_origClipCursor ? g_origClipCursor(rect) : ::ClipCursor(rect);
+    });
 }
 
 // IAT 版 XInputGetState Hook：成功读取后清零手柄状态
@@ -331,6 +415,8 @@ DWORD WINAPI HookXInputGetState(DWORD dwUserIndex, XINPUT_STATE* pState) {
     const DWORD res = g_origXInputGetState(dwUserIndex, pState);
     if (res == ERROR_SUCCESS && pState && g_suppressGameInput.load(std::memory_order_acquire)) {
         std::memset(&pState->Gamepad, 0, sizeof(pState->Gamepad));
+    } else if (res == ERROR_SUCCESS && pState) {
+        g_closePadGuard.Filter(dwUserIndex, pState->Gamepad);
     }
     return res;
 }
@@ -383,8 +469,8 @@ bool PatchIatSlot(void** slot, void* hook, void* original) {
 // 单例访问
 // Singleton access
 OverlayInput& OverlayInput::Instance() {
-    static OverlayInput s_instance;
-    return s_instance;
+    static auto* s_instance = new OverlayInput;
+    return *s_instance;
 }
 
 // 读取系统剪贴板中的 Unicode 文本并转为 UTF-8
@@ -582,6 +668,9 @@ void OverlayInput::UninstallGameInputSuppression() {
     // Stop swallowing input first
     g_suppressGameInput.store(false, std::memory_order_release);
     g_closeEscapeGuard.Reset();
+    g_closeToggleGuard.Reset();
+    g_closePadGuard.Reset();
+    g_heldGameInput.Reset();
     UninstallXInputInlineHooks();
     std::lock_guard<std::mutex> lock(g_iatMutex);
     std::vector<IatPatchSlot> remaining;
@@ -614,58 +703,147 @@ void OverlayInput::UninstallGameInputSuppression() {
     g_iatSlots.swap(remaining);
 }
 
+bool OverlayInput::IsSafeToUnload() {
+    if (!m_tsfDetached.load(std::memory_order_acquire)) return false;
+    for (const auto& slot : m_subclasses)
+        if (slot.inChain.load(std::memory_order_acquire) && IsWindow(slot.hwnd.load(std::memory_order_acquire))) return false;
+    std::scoped_lock lock(g_iatMutex, g_xinputHookMutex);
+    return g_iatSlots.empty() && g_xinputModuleHooks.empty();
+}
+
 // 把游戏窗口子类化，并安装输入屏蔽
 // Subclass the game window and install input suppression
 void OverlayInput::AttachToWindow(HWND gameHwnd) {
     if (!gameHwnd || !IsWindow(gameHwnd)) return;
+    // 关闭已开始：不再子类化
+    // Shutdown has started: never subclass again
+    if (m_shuttingDown.load(std::memory_order_acquire)) return;
     // 已附加到同一窗口则直接返回
     // Already attached to this window
     if (m_attachedHwnd.load(std::memory_order_acquire) == gameHwnd) return;
+
+    if (GetWindowLongPtrW(gameHwnd, GWLP_WNDPROC) == reinterpret_cast<LONG_PTR>(&SubclassWndProc) &&
+        !FindSubclass(gameHwnd)) return;
 
     // 先摘掉旧窗口
     // Detach the previous window first
     DetachFromWindow();
 
-    LONG_PTR prev = SetWindowLongPtrW(gameHwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&OverlayInput::SubclassWndProc));
-    if (prev != 0) {
-        // 保存原 WndProc 供后续转发
-        // Save the original WndProc for forwarding
-        m_origWndProc = reinterpret_cast<WNDPROC>(prev);
+    SubclassRecord* record = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(m_subclassMutex);
+        record = FindSubclass(gameHwnd);
+        if (!record) {
+            // 复用空槽或已销毁窗口的槽
+            // Reuse an empty slot or the slot of a destroyed window
+            for (auto& slot : m_subclasses) {
+                const HWND owner = slot.hwnd.load(std::memory_order_acquire);
+                if (owner && IsWindow(owner)) continue;
+                slot.passThrough.store(true, std::memory_order_release);
+                slot.inChain.store(false, std::memory_order_release);
+                slot.original.store(nullptr, std::memory_order_release);
+                slot.hwnd.store(gameHwnd, std::memory_order_release);
+                record = &slot;
+                break;
+            }
+        }
+    }
+
+    bool attached = false;
+    if (!record) {
+        LogWarn("No free WndProc subclass slot for game window 0x%p", gameHwnd);
+    } else if (record->inChain.load(std::memory_order_acquire)) {
+        // 上次因别的子类压在上面而未能摘除，我们仍在链中：复用保存的原窗口过程，不再重复子类化
+        // We could not unhook last time because another subclass sat above ours, so we are still in the chain:
+        // reuse the stored original instead of subclassing again (which would chain back to ourselves)
+        attached = record->original.load(std::memory_order_acquire) != nullptr;
+    } else {
+        // 先发布原窗口过程再安装子类，窗口线程的第一条消息就能转发；若期间链被改动则以返回值修正
+        // Publish the original before installing the subclass so the window thread's first message can forward;
+        // if the chain changed in between, the returned previous value fixes it up
+        const LONG_PTR current = GetWindowLongPtrW(gameHwnd, GWLP_WNDPROC);
+        record->original.store(reinterpret_cast<WNDPROC>(current), std::memory_order_release);
+        const LONG_PTR prev = SetWindowLongPtrW(gameHwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&OverlayInput::SubclassWndProc));
+        if (prev != 0) {
+            if (prev != current) record->original.store(reinterpret_cast<WNDPROC>(prev), std::memory_order_release);
+            record->inChain.store(true, std::memory_order_release);
+            attached = true;
+        } else {
+            LogWarn("SetWindowLongPtrW failed for game window 0x%p (err=%lu)", gameHwnd, GetLastError());
+        }
+    }
+    if (attached) {
+        record->passThrough.store(false, std::memory_order_release);
         m_attachedHwnd.store(gameHwnd, std::memory_order_release);
         LogInfo("Attached WndProc subclass to game window 0x%p", gameHwnd);
         LogGameWindow(gameHwnd, "attach");
-    } else {
-        LogWarn("SetWindowLongPtrW failed for game window 0x%p (err=%lu)", gameHwnd, GetLastError());
     }
 
     InstallGameInputSuppression();
 }
 
+OverlayInput::SubclassRecord* OverlayInput::FindSubclass(HWND hwnd) noexcept {
+    if (!hwnd) return nullptr;
+    for (auto& slot : m_subclasses) {
+        if (slot.hwnd.load(std::memory_order_acquire) == hwnd) return &slot;
+    }
+    return nullptr;
+}
+
 // 摘除子类并卸载输入屏蔽
 // Remove the subclass and uninstall input suppression
 void OverlayInput::DetachFromWindow() {
-    // 先关闭菜单
-    // Close the menu first
-    SetMenuOpen(false);
+    const bool restoreUi = IsMenuOpen() || IsTextEditing();
+    // 先撤下附加窗口再关闭菜单：关闭时不再投递异步恢复消息（摘除子类后它们会落到游戏 WndProc），改为下面同步执行
+    // Unpublish the window before closing the menu: closing then posts no async restore messages (after unhooking they
+    // would land in the game's WndProc); they run synchronously below instead
     HWND hwnd = m_attachedHwnd.exchange(nullptr, std::memory_order_acq_rel);
+    SetMenuOpen(false);
+    if (IsTextEditing()) SetTextEditing(false, false);
     if (hwnd && IsWindow(hwnd)) {
-        // 若在窗口线程上直接卸载 TSF，否则异步投递到窗口线程安全清理
-        // Detach TSF directly on the window thread, or post asynchronously to clean up safely
+        m_tsfDetached.store(false, std::memory_order_release);
+        // 在窗口线程上直接恢复 IME/光标并卸载 TSF，否则同步发送到窗口线程，确保在摘除子类前完成
+        // Restore IME/cursor and detach TSF directly on the window thread, otherwise send them synchronously so they
+        // finish before the subclass is removed
         if (GetWindowThreadProcessId(hwnd, nullptr) == GetCurrentThreadId()) {
+            if (restoreUi) {
+                SyncImeOnWindowThread(hwnd);
+                SubclassRecord* record = FindSubclass(hwnd);
+                RestoreCursorOnWindowThread(hwnd, record ? record->original.load(std::memory_order_acquire) : nullptr);
+            }
             TsfImeManager::Instance().DetachOnWindowThread();
+            m_tsfDetached.store(true, std::memory_order_release);
         } else {
-            SendMessageTimeoutW(hwnd, kMsgDetachTsf, 0, 0, SMTO_ABORTIFHUNG, 100, nullptr);
+            if (restoreUi) {
+                SendMessageTimeoutW(hwnd, kMsgSyncImeState, 0, 0, SMTO_ABORTIFHUNG, 100, nullptr);
+                SendMessageTimeoutW(hwnd, kMsgRestoreCursor, 0, 0, SMTO_ABORTIFHUNG, 100, nullptr);
+            }
+            if (!SendMessageTimeoutW(hwnd, kMsgDetachTsf, 0, 0, SMTO_ABORTIFHUNG | SMTO_BLOCK, 1000, nullptr)) {
+                if (auto* record = FindSubclass(hwnd)) record->passThrough.store(true, std::memory_order_release);
+                UninstallGameInputSuppression();
+                return;
+            }
         }
     }
-    if (hwnd && m_origWndProc && IsWindow(hwnd)) {
-        LONG_PTR cur = GetWindowLongPtrW(hwnd, GWLP_WNDPROC);
-        // 仅当 WndProc 仍是我们的才恢复，避免覆盖别人后装的子类
-        // Restore only if WndProc is still ours, so we don't clobber someone else's subclass
-        if (cur == reinterpret_cast<LONG_PTR>(&OverlayInput::SubclassWndProc)) {
-            SetWindowLongPtrW(hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(m_origWndProc));
+    if (SubclassRecord* record = FindSubclass(hwnd)) {
+        // 先切换为纯转发，再尝试摘除；原窗口过程一直保留，供仍在途或仍经由别的子类到达的消息使用
+        // Switch to pure pass-through first, then try to unhook; the original stays stored for messages still in
+        // flight or still arriving through another subclass
+        record->passThrough.store(true, std::memory_order_release);
+        if (IsWindow(hwnd) && record->inChain.load(std::memory_order_acquire)) {
+            const LONG_PTR cur = GetWindowLongPtrW(hwnd, GWLP_WNDPROC);
+            // 仅当 WndProc 仍是我们的才恢复，避免覆盖别人后装的子类
+            // Restore only if WndProc is still ours, so we don't clobber someone else's subclass
+            if (cur == reinterpret_cast<LONG_PTR>(&OverlayInput::SubclassWndProc)) {
+                const WNDPROC original = record->original.load(std::memory_order_acquire);
+                if (original && SetWindowLongPtrW(hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(original)) != 0) {
+                    record->inChain.store(false, std::memory_order_release);
+                }
+            } else {
+                LogWarn("Another WndProc subclass sits above ours on window 0x%p; staying in the chain as pass-through", hwnd);
+            }
         }
     }
-    m_origWndProc = nullptr;
     UninstallGameInputSuppression();
 }
 
@@ -674,8 +852,34 @@ void OverlayInput::DetachFromWindow() {
 void OverlayInput::SetMenuOpen(bool open) {
     // 先建立关闭守卫，再发布菜单关闭和游戏输入放行，消除转换期间的泄漏窗口。
     // Arm the closing guard before publishing menu closure and releasing game input, eliminating the transition leak window.
-    if (!open && m_menuOpen.load(std::memory_order_acquire))
-        g_closeEscapeGuard.Arm(GetTickCount64(), ReadPhysicalEscapeDown());
+    if (!open && m_menuOpen.load(std::memory_order_acquire)) {
+        const ULONGLONG now = GetTickCount64();
+        g_closeEscapeGuard.Arm(now, ReadPhysicalEscapeDown());
+        // 开关键与手柄键可能同样在关闭后仍按住；它们的按下游戏从未见过，松开前继续隔离。
+        // The toggle key and gamepad buttons may also still be held after closing; the game never saw those presses,
+        // so they stay isolated until released.
+        const UINT toggleKey = m_toggleKeyCode.load(std::memory_order_acquire);
+        if (toggleKey != 0u && toggleKey != VK_ESCAPE && toggleKey <= 0xFFu)
+            g_closeToggleGuard.Arm(now, ReadPhysicalKeyDown(toggleKey), toggleKey);
+        else
+            g_closeToggleGuard.Reset();
+        for (DWORD user = 0; user < XUSER_MAX_COUNT; ++user) {
+            XINPUT_STATE state{};
+            if (ReadXInputStateBypass(user, &state) != ERROR_SUCCESS) state = {};
+            g_closePadGuard.Arm(user, state.Gamepad);
+        }
+    }
+    if (open && !m_menuOpen.load(std::memory_order_acquire)) {
+        // 屏蔽开始前保存游戏当前的光标裁剪（仅游戏在前台时；等于整个虚拟屏幕即未裁剪）
+        // Save the game's current cursor clip before suppression starts (only while the game is foreground; the whole virtual screen means no clip)
+        const HWND hwnd = m_attachedHwnd.load(std::memory_order_acquire);
+        RECT current{};
+        const int left = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        const int top = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        const RECT virtualScreen{ left, top, left + GetSystemMetrics(SM_CXVIRTUALSCREEN), top + GetSystemMetrics(SM_CYVIRTUALSCREEN) };
+        const bool saveClip = hwnd && GetForegroundWindow() == hwnd && GetClipCursor(&current);
+        g_cursorClip.BeginMenu(saveClip ? &current : nullptr, virtualScreen);
+    }
     if (open) g_suppressGameInput.store(true, std::memory_order_release);
     const bool prev = m_menuOpen.exchange(open, std::memory_order_acq_rel);
     // 菜单打开期间游戏收不到输入
@@ -693,6 +897,10 @@ void OverlayInput::SetMenuOpen(bool open) {
         SetTextEditing(false, false);
         m_capturingKeybind.store(false, std::memory_order_release);
         Reset();
+        // 恢复游戏最近要求的光标裁剪（菜单期间被吞掉的请求或打开时保存的裁剪），仅当游戏窗口仍在前台
+        // Restore the game's latest requested cursor clip (a request swallowed while open, or the clip saved at open), only while the game window is still foreground
+        const HWND clipWindow = m_attachedHwnd.load(std::memory_order_acquire);
+        g_cursorClip.EndMenu(clipWindow && GetForegroundWindow() == clipWindow, [](const RECT& clip) { ::ClipCursor(&clip); });
         if (HWND hwnd = m_attachedHwnd.load(std::memory_order_acquire); hwnd && IsWindow(hwnd)) {
             PostMessageW(hwnd, kMsgRestoreCursor, 0, 0);
         }
@@ -863,6 +1071,12 @@ void OverlayInput::BrowseImeCandidate(std::uint32_t absoluteIndex, bool previous
     PostMessageW(GetAttachedWindow(), kMsgBrowseImeCandidate, packed, m_editSession.load());
 }
 
+void OverlayInput::RequestKeyboardCandidate(std::uint32_t revision) {
+    // 虚拟键盘按需补取交给窗口线程，编辑会话与快照编号共同拒绝过期请求。
+    // Queue virtual-keyboard refills on the window thread; edit sessions and snapshot revisions reject stale requests.
+    PostMessageW(GetAttachedWindow(), kMsgLoadKeyboardCandidate, revision, m_editSession.load());
+}
+
 void OverlayInput::SelectInputMethod(std::uint32_t id) {
     PostMessageW(GetAttachedWindow(), kMsgInputMethod, id, m_editSession.load());
 }
@@ -907,7 +1121,7 @@ void OverlayInput::ProcessVirtualKeyOnWindowThread(HWND window, UINT key, wchar_
     if (composing && !VirtualImeEnabled()) {
         if (key == VK_RETURN || key == VK_TAB || key == VK_SPACE || key == VK_ESCAPE) {
             const auto candidates = TsfImeManager::Instance().GetSnapshot();
-            if (key != VK_ESCAPE && candidates.visible && TsfImeManager::Instance().SelectCandidateOnWindowThread(candidates.pageStart + candidates.selectedInPage)) return;
+            if (key != VK_ESCAPE && candidates.visible && TsfImeManager::Instance().SelectCandidateOnWindowThread(candidates.pageStart + candidates.selectedInPage, session)) return;
             if (HIMC imc = ImmGetContext(window)) {
                 ImmNotifyIME(imc, NI_COMPOSITIONSTR, key == VK_ESCAPE ? CPS_CANCEL : CPS_COMPLETE, 0);
                 ImmReleaseContext(window, imc);
@@ -1058,9 +1272,15 @@ bool OverlayInput::HandleImeMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
                 // Final result string: append it to the pending-commit buffer
                 if (lParam & GCS_RESULTSTR) {
                     const LONG bytes = ImmGetCompositionStringW(imc, GCS_RESULTSTR, nullptr, 0);
-                    if (bytes > 0 && bytes < 4096) {
+                    // 超长结果串不再整段丢弃：读完整串后在码点边界截断到 2047 个 UTF-16 单元
+                    // Overlong results are no longer dropped: read the full string, then truncate to 2047 UTF-16 units at a code-point boundary
+                    if (bytes > 0 && bytes <= (1 << 20)) {
                         std::wstring w(static_cast<std::size_t>(bytes) / sizeof(wchar_t), L'\0');
                         ImmGetCompositionStringW(imc, GCS_RESULTSTR, w.data(), static_cast<DWORD>(bytes));
+                        if (w.size() > 2047) {
+                            w.resize(2047);
+                            if (w.back() >= 0xd800 && w.back() <= 0xdbff) w.pop_back();
+                        }
                         const auto committed = WideToUtf8Slice(w.data(), static_cast<int>(w.size()));
                         m_imePendingCommit += committed;
                         m_textEvents.keyEvents.push_back({TextKeyAction::InsertText, false, false, committed});
@@ -1120,8 +1340,12 @@ bool OverlayInput::HandleImeMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
                             const std::uint32_t pageSize = cl->dwPageSize > 0 ? cl->dwPageSize : 9u;
                             const std::uint32_t pageStart = std::min(static_cast<std::uint32_t>(cl->dwPageStart),
                                                                      static_cast<std::uint32_t>(cl->dwCount));
-                            const std::uint32_t pageEnd = std::min(static_cast<std::uint32_t>(cl->dwCount),
-                                                                   pageStart + std::min(pageSize, 16u));
+                            // dwOffset 数组只读取缓冲区内实际存在的项，防止异常 dwCount 越界读取
+                            // Only read dwOffset entries that actually lie inside the buffer, so a bogus dwCount cannot read out of bounds
+                            const std::uint32_t offsetSlots = static_cast<std::uint32_t>(
+                                (bytes - offsetof(CANDIDATELIST, dwOffset)) / sizeof(DWORD));
+                            const std::uint32_t pageEnd = std::min({static_cast<std::uint32_t>(cl->dwCount),
+                                                                   pageStart + std::min(pageSize, 16u), offsetSlots});
                             for (std::uint32_t i = pageStart; i < pageEnd; ++i) {
                                 const DWORD off = cl->dwOffset[i];
                                 if (off < bytes) {
@@ -1178,6 +1402,7 @@ void OverlayInput::StartKeybindCapture(KeybindCaptureMode mode,const BindingFilt
     m_captureFilter=filter;
     m_keybindResult = {};
     m_capturePadPeakMask = 0;
+    m_capturePadArmed = false;
     m_captureStartTick = GetTickCount64();
     m_pendingModifierVk.store(0, std::memory_order_release);
     m_captureMode.store(mode, std::memory_order_release);
@@ -1189,6 +1414,32 @@ void OverlayInput::StartKeybindCapture(KeybindCaptureMode mode,const BindingFilt
 bool OverlayInput::AcceptsCapturedBinding(bool gamepad,std::uint32_t code) const {
     std::lock_guard<std::mutex> lock(m_mutex);
     return (gamepad==(m_captureMode.load()==KeybindCaptureMode::GamepadOnly)) && m_captureFilter.Allows(gamepad,code);
+}
+
+// 写入录制结果并结束按键录制
+// Store the capture result and end keybind capture
+void OverlayInput::FinishKeybindCapture(KeybindCaptureResult result) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    m_keybindResult = std::move(result);
+    m_capturingKeybind.store(false, std::memory_order_release);
+}
+
+// 录制键鼠绑定：切换到键鼠设备，按需读取修饰键；过滤器拒绝时继续录制，否则写入结果并结束录制
+// Capture a keyboard/mouse binding: switch to the keyboard/mouse device and read modifiers if asked; keep capturing when the filter rejects it, otherwise store the result and end capture
+void OverlayInput::CaptureKeyboardMouseBinding(UINT code, bool withModifiers) {
+    m_activeDevice.store(InputDevice::KeyboardMouse, std::memory_order_release);
+    crimson::Binding b{};
+    b.gamepad = false;
+    b.code = code;
+    if (withModifiers) {
+        // 修饰键位掩码：1=Ctrl，2=Alt，4=Shift（高位置位表示按下）
+        // Modifier bitmask: 1=Ctrl, 2=Alt, 4=Shift (high bit set means pressed)
+        if ((::GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0) b.modifiers |= 1;
+        if ((::GetAsyncKeyState(VK_MENU) & 0x8000) != 0)    b.modifiers |= 2;
+        if ((::GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0)   b.modifiers |= 4;
+    }
+    if (!AcceptsCapturedBinding(b.gamepad,b.code)) return;
+    FinishKeybindCapture({ true, false, SerializeBinding(b) });
 }
 
 void OverlayInput::CancelKeybindCapture() {
@@ -1213,6 +1464,27 @@ LRESULT CALLBACK OverlayInput::SubclassWndProc(HWND hwnd, UINT msg, WPARAM wPara
     cmm::hook::ScopedRuntimeHookCall hookCall;
     auto& self = OverlayInput::Instance();
 
+    // 已解除（或因上方另有子类而无法摘除）的窗口：原样转发全部消息，不做任何拦截
+    // Detached window (or one we could not unhook because another subclass sits above us): forward every message unchanged
+    SubclassRecord* const record = self.FindSubclass(hwnd);
+    const WNDPROC original = record ? record->original.load(std::memory_order_acquire) : nullptr;
+    if (msg == kMsgDetachTsf || msg == WM_NCDESTROY) {
+        TsfImeManager::Instance().DetachOnWindowThread();
+        self.m_tsfDetached.store(true, std::memory_order_release);
+        if (msg == kMsgDetachTsf) return 1;
+    }
+    if (!record || record->passThrough.load(std::memory_order_acquire)) {
+        const LRESULT result = original ? CallWindowProcW(original, hwnd, msg, wParam, lParam)
+                                        : DefWindowProcW(hwnd, msg, wParam, lParam);
+        if (record && msg == WM_NCDESTROY) {
+            // 窗口销毁后释放记录，避免句柄值被复用时误判仍在链中
+            // Release the record once the window is destroyed so a reused handle value is not mistaken as still chained
+            record->inChain.store(false, std::memory_order_release);
+            record->hwnd.store(nullptr, std::memory_order_release);
+        }
+        return result;
+    }
+
     // 系统队列可能在编辑结束后才交付虚拟按键，来源标记确保它们不会触发游戏或菜单热键。
     // The system queue may deliver virtual keys after editing ends; their source tag prevents gameplay or menu shortcuts.
     const LPARAM extra = GetMessageExtraInfo();
@@ -1229,6 +1501,11 @@ LRESULT CALLBACK OverlayInput::SubclassWndProc(HWND hwnd, UINT msg, WPARAM wPara
                 static_cast<wchar_t>((wParam >> 16) & 0xFFFF), (wParam & 0x100) != 0);
         return 0;
     }
+    if (msg == kMsgLoadKeyboardCandidate) {
+        if (self.IsTextEditing() && static_cast<unsigned>(lParam) == self.m_editSession.load())
+            TsfImeManager::Instance().LoadKeyboardCandidateOnWindowThread(static_cast<std::uint32_t>(wParam));
+        return 0;
+    }
     if (msg == kMsgBrowseImeCandidate) {
         if (self.IsTextEditing() && static_cast<unsigned>(lParam) == self.m_editSession.load() &&
             !TsfImeManager::Instance().BrowseCandidateOnWindowThread(static_cast<std::uint32_t>(wParam))) {
@@ -1239,8 +1516,12 @@ LRESULT CALLBACK OverlayInput::SubclassWndProc(HWND hwnd, UINT msg, WPARAM wPara
     if (msg == kMsgImeCandidate) {
         if (self.IsTextEditing() && static_cast<unsigned>(lParam) == self.m_editSession.load()) {
             const auto candidates=TsfImeManager::Instance().GetSnapshot();
-            if (!candidates.visible || wParam<candidates.pageStart || wParam-candidates.pageStart>=candidates.candidates.size()) return 0;
-            if (!TsfImeManager::Instance().SelectCandidateOnWindowThread(static_cast<std::uint32_t>(wParam)) && !candidates.fromTsf) {
+            const auto keyboard=TsfImeManager::Instance().GetSnapshot(true);
+            const auto contains = [&](const ImeCandidateSnapshot& value) {
+                return value.visible && wParam >= value.pageStart && wParam - value.pageStart < value.candidates.size();
+            };
+            if (!contains(candidates) && !contains(keyboard)) return 0;
+            if (!TsfImeManager::Instance().SelectCandidateOnWindowThread(static_cast<std::uint32_t>(wParam), self.m_editSession.load()) && !candidates.fromTsf) {
                 if (HIMC imc = ImmGetContext(hwnd)) {
                     // IMM32 的选择与提交是两个步骤；完成组合后由正常 WM_IME_COMPOSITION 交付文本。
                     // IMM32 selection and commit are separate; normal WM_IME_COMPOSITION delivers the completed text.
@@ -1289,10 +1570,6 @@ LRESULT CALLBACK OverlayInput::SubclassWndProc(HWND hwnd, UINT msg, WPARAM wPara
         }
         return 0;
     }
-    if (msg == kMsgDetachTsf) {
-        TsfImeManager::Instance().DetachOnWindowThread();
-        return 0;
-    }
     // 候选窗位置脏标记：在窗口线程刷新候选窗
     // Candidate-window position dirty flag: refresh it on the window thread
     if (msg == kMsgSyncImePos) {
@@ -1303,18 +1580,7 @@ LRESULT CALLBACK OverlayInput::SubclassWndProc(HWND hwnd, UINT msg, WPARAM wPara
     }
 
     if (msg == kMsgRestoreCursor) {
-        // 若菜单已重新打开，则忽略尚未处理的恢复光标消息。
-        // Ignore a queued cursor restoration if the menu has already reopened.
-        if (self.IsMenuOpen()) return 0;
-        // 恢复菜单打开前保存的光标，并通知原 WndProc 刷新光标
-        // Restore the cursor saved before the menu opened, and notify the original WndProc to refresh it
-        HCURSOR restore = self.m_savedCursor ? self.m_savedCursor : LoadCursorW(nullptr, IDC_ARROW);
-        self.m_savedCursor = nullptr;
-        ::SetCursor(restore);
-        if (self.m_origWndProc) {
-            CallWindowProcW(self.m_origWndProc, hwnd, WM_SETCURSOR,
-                            reinterpret_cast<WPARAM>(hwnd), MAKELPARAM(HTCLIENT, WM_MOUSEMOVE));
-        }
+        self.RestoreCursorOnWindowThread(hwnd, original);
         return 0;
     }
 
@@ -1324,13 +1590,21 @@ LRESULT CALLBACK OverlayInput::SubclassWndProc(HWND hwnd, UINT msg, WPARAM wPara
         g_closeEscapeGuard.SuppressMessage(msg, wParam, lParam, GetTickCount64(), ReadPhysicalEscapeDown())) {
         return 0;
     }
+    // 关闭用的开关键自动重复与释放同样吞掉，直到松开后的新按下。
+    // Auto-repeats and the release of a closing toggle key are swallowed too, until a fresh press after release.
+    if (!self.IsMenuOpen() && wParam != VK_ESCAPE && wParam == g_closeToggleGuard.Key() &&
+        g_closeToggleGuard.SuppressMessage(msg, wParam, lParam, GetTickCount64(), ReadPhysicalKeyDown(static_cast<UINT>(wParam)))) {
+        return 0;
+    }
 
     // 可配置开关热键随时可开关模组菜单（默认 F5）
     // The configurable toggle hotkey can open/close the mod menu at any time (default F5)
     if (!virtualTextKey && (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) && self.MatchesToggleKey(static_cast<UINT>(wParam))) {
         // bit 30 表示按键重复，忽略重复按下
         // bit 30 marks key auto-repeat; ignore repeats
-        if ((lParam & (1LL << 30)) == 0 && !self.IsCapturingKeybind()) {
+        // 文本编辑时，会输入字符的开关键（如 M）交给输入框，不关闭菜单。
+        // While editing text, a toggle key that types a character (such as M) goes to the text field and does not close the menu.
+        if ((lParam & (1LL << 30)) == 0 && !self.IsCapturingKeybind() && !self.ToggleBindingTypesText()) {
             const ULONGLONG now = GetTickCount64();
             self.m_lastWndProcToggleTick.store(now, std::memory_order_release);
             // 若 120ms 内已由轮询兜底派发过 ToggleOpen，则避免重复触发
@@ -1343,7 +1617,10 @@ LRESULT CALLBACK OverlayInput::SubclassWndProc(HWND hwnd, UINT msg, WPARAM wPara
         }
     }
 
-    if (self.IsMenuOpen()) {
+    // 菜单打开前游戏已收到按下的键鼠，其释放（窗口消息或原始输入）照常交给游戏，避免关闭后卡键。
+    // Releases of keys and buttons the game saw pressed before the menu opened (window message or raw input) still reach
+    // the game, so nothing stays stuck after closing.
+    if (self.IsMenuOpen() && !(!virtualTextKey && ForwardsHeldRelease(msg, wParam, lParam))) {
         if (msg == WM_SETCURSOR) {
             // 菜单内隐藏系统光标：先保存当前光标供恢复，渲染层绘制自定义光标
             // Hide the system cursor while the menu is open: save it for later restore; the renderer draws its own cursor
@@ -1402,12 +1679,33 @@ LRESULT CALLBACK OverlayInput::SubclassWndProc(HWND hwnd, UINT msg, WPARAM wPara
         }
     }
 
-    if (self.m_origWndProc) {
-        // 未被消费的消息转发给原 WndProc
-        // Forward unconsumed messages to the original WndProc
-        return CallWindowProcW(self.m_origWndProc, hwnd, msg, wParam, lParam);
+    g_heldGameInput.ObserveMessage(msg, wParam, lParam);
+    // 未被消费的消息转发给原 WndProc
+    // Forward unconsumed messages to the original WndProc
+    const LRESULT result = original ? CallWindowProcW(original, hwnd, msg, wParam, lParam)
+                                    : DefWindowProcW(hwnd, msg, wParam, lParam);
+    if (msg == WM_NCDESTROY) {
+        record->passThrough.store(true, std::memory_order_release);
+        record->inChain.store(false, std::memory_order_release);
+        record->hwnd.store(nullptr, std::memory_order_release);
     }
-    return DefWindowProcW(hwnd, msg, wParam, lParam);
+    return result;
+}
+
+// 恢复菜单打开前保存的光标，并通知原 WndProc 刷新光标
+// Restore the cursor saved before the menu opened, and notify the original WndProc to refresh it
+void OverlayInput::RestoreCursorOnWindowThread(HWND hwnd, WNDPROC original) {
+    // 若菜单已重新打开，则忽略尚未处理的恢复光标请求。
+    // Ignore a pending cursor restoration if the menu has already reopened.
+    if (IsMenuOpen()) return;
+    if (GetCapture() == hwnd) ReleaseCapture();
+    HCURSOR restore = m_savedCursor ? m_savedCursor : LoadCursorW(nullptr, IDC_ARROW);
+    m_savedCursor = nullptr;
+    ::SetCursor(restore);
+    if (original) {
+        CallWindowProcW(original, hwnd, WM_SETCURSOR,
+                        reinterpret_cast<WPARAM>(hwnd), MAKELPARAM(HTCLIENT, WM_MOUSEMOVE));
+    }
 }
 
 // 菜单打开时的消息处理入口；返回 true 表示消息已被消费
@@ -1439,8 +1737,12 @@ bool OverlayInput::HandleWin32Message(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
         // Record modifiers in window-message order instead of depending on asynchronous state after release.
         const bool rightControl=wParam==VK_RCONTROL || (wParam==VK_CONTROL && (lParam&(1LL<<24)));
         const bool rightShift=wParam==VK_RSHIFT || (wParam==VK_SHIFT && MapVirtualKeyW((lParam>>16)&0xff,MAPVK_VSC_TO_VK_EX)==VK_RSHIFT);
+        // Alt 单独记录（16=左，32=右），AltGr 会附带伪造的左 Ctrl，不能当作 Ctrl 快捷键。
+        // Alt is tracked separately (16=left, 32=right); AltGr adds a fake left Ctrl and must not act as a Ctrl shortcut.
+        const bool rightAlt=wParam==VK_RMENU || (wParam==VK_MENU && (lParam&(1LL<<24)));
         const unsigned modifier=(wParam==VK_CONTROL || wParam==VK_LCONTROL || wParam==VK_RCONTROL) ? (rightControl ? 2u : 1u) :
-            (wParam==VK_SHIFT || wParam==VK_LSHIFT || wParam==VK_RSHIFT) ? (rightShift ? 8u : 4u) : 0u;
+            (wParam==VK_SHIFT || wParam==VK_LSHIFT || wParam==VK_RSHIFT) ? (rightShift ? 8u : 4u) :
+            (wParam==VK_MENU || wParam==VK_LMENU || wParam==VK_RMENU) ? (rightAlt ? 32u : 16u) : 0u;
         if (msg==WM_KEYDOWN || msg==WM_SYSKEYDOWN) m_editModifiers.fetch_or(modifier);
         else m_editModifiers.fetch_and(~modifier);
         const unsigned bit = wParam == VK_SPACE ? 1u : wParam == 'R' ? 2u : wParam == VK_RETURN ? 4u : wParam == 'F' ? 8u : wParam == VK_TAB ? 16u : wParam == VK_ESCAPE ? 32u : 0u;
@@ -1459,9 +1761,7 @@ bool OverlayInput::HandleWin32Message(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             // Esc cancels capture (both keyboard and gamepad capture modes support Esc to cancel)
             if (vk == VK_ESCAPE) {
                 m_pendingModifierVk.store(0, std::memory_order_release);
-                std::lock_guard<std::mutex> lock(m_mutex);
-                m_keybindResult = { false, true, {} };
-                m_capturingKeybind.store(false, std::memory_order_release);
+                FinishKeybindCapture({ false, true, {} });
                 return true;
             }
 
@@ -1471,13 +1771,15 @@ bool OverlayInput::HandleWin32Message(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                 return true;
             }
 
+            // 忽略自动重复：按住启动录制的 Enter/F 不能被录成新绑定，只接受新的按下。
+            // Ignore auto-repeat: the held Enter/F that started capture must not be recorded; only fresh presses count.
+            if ((lParam & (1LL << 30)) != 0) return true;
+
             // Delete/Back 清除当前绑定
             // Delete/Back clears the current binding
             if (vk == VK_DELETE || vk == VK_BACK) {
                 m_pendingModifierVk.store(0, std::memory_order_release);
-                std::lock_guard<std::mutex> lock(m_mutex);
-                m_keybindResult = { true, false, {} };
-                m_capturingKeybind.store(false, std::memory_order_release);
+                FinishKeybindCapture({ true, false, {} });
                 return true;
             }
 
@@ -1495,20 +1797,7 @@ bool OverlayInput::HandleWin32Message(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             // 伴随其他普通按键按下，清空单独修饰键的待定状态
             // When another regular key is pressed with modifiers, clear pending standalone modifier
             m_pendingModifierVk.store(0, std::memory_order_release);
-
-            m_activeDevice.store(InputDevice::KeyboardMouse, std::memory_order_release);
-            crimson::Binding b{};
-            b.gamepad = false;
-            b.code = vk;
-            // 修饰键位掩码：1=Ctrl，2=Alt，4=Shift（高位置位表示按下）
-            // Modifier bitmask: 1=Ctrl, 2=Alt, 4=Shift (high bit set means pressed)
-            if ((::GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0) b.modifiers |= 1;
-            if ((::GetAsyncKeyState(VK_MENU) & 0x8000) != 0)    b.modifiers |= 2;
-            if ((::GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0)   b.modifiers |= 4;
-            if (!AcceptsCapturedBinding(b.gamepad,b.code)) return true;
-            std::lock_guard<std::mutex> lock(m_mutex);
-            m_keybindResult = { true, false, SerializeBinding(b) };
-            m_capturingKeybind.store(false, std::memory_order_release);
+            CaptureKeyboardMouseBinding(vk, true);
             return true;
         }
 
@@ -1516,17 +1805,7 @@ bool OverlayInput::HandleWin32Message(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
         // Middle mouse button pressed: record as middle-click binding (VK_MBUTTON = 4)
         if (msg == WM_MBUTTONDOWN && mode != KeybindCaptureMode::GamepadOnly) {
             m_pendingModifierVk.store(0, std::memory_order_release);
-            m_activeDevice.store(InputDevice::KeyboardMouse, std::memory_order_release);
-            crimson::Binding b{};
-            b.gamepad = false;
-            b.code = VK_MBUTTON;
-            if ((::GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0) b.modifiers |= 1;
-            if ((::GetAsyncKeyState(VK_MENU) & 0x8000) != 0)    b.modifiers |= 2;
-            if ((::GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0)   b.modifiers |= 4;
-            if (!AcceptsCapturedBinding(b.gamepad,b.code)) return true;
-            std::lock_guard<std::mutex> lock(m_mutex);
-            m_keybindResult = { true, false, SerializeBinding(b) };
-            m_capturingKeybind.store(false, std::memory_order_release);
+            CaptureKeyboardMouseBinding(VK_MBUTTON, true);
             return true;
         }
 
@@ -1534,18 +1813,8 @@ bool OverlayInput::HandleWin32Message(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
         // Side mouse button pressed: record as side buttons X1/X2 binding (VK_XBUTTON1 = 5, VK_XBUTTON2 = 6)
         if (msg == WM_XBUTTONDOWN && mode != KeybindCaptureMode::GamepadOnly) {
             m_pendingModifierVk.store(0, std::memory_order_release);
-            m_activeDevice.store(InputDevice::KeyboardMouse, std::memory_order_release);
             const WORD btn = GET_XBUTTON_WPARAM(wParam);
-            crimson::Binding b{};
-            b.gamepad = false;
-            b.code = (btn == XBUTTON2) ? VK_XBUTTON2 : VK_XBUTTON1;
-            if ((::GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0) b.modifiers |= 1;
-            if ((::GetAsyncKeyState(VK_MENU) & 0x8000) != 0)    b.modifiers |= 2;
-            if ((::GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0)   b.modifiers |= 4;
-            if (!AcceptsCapturedBinding(b.gamepad,b.code)) return true;
-            std::lock_guard<std::mutex> lock(m_mutex);
-            m_keybindResult = { true, false, SerializeBinding(b) };
-            m_capturingKeybind.store(false, std::memory_order_release);
+            CaptureKeyboardMouseBinding((btn == XBUTTON2) ? VK_XBUTTON2 : VK_XBUTTON1, true);
             return true;
         }
 
@@ -1554,15 +1823,7 @@ bool OverlayInput::HandleWin32Message(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
         if (msg == WM_KEYUP || msg == WM_SYSKEYUP) {
             const UINT pending = m_pendingModifierVk.exchange(0, std::memory_order_acq_rel);
             if (pending != 0 && mode != KeybindCaptureMode::GamepadOnly) {
-                m_activeDevice.store(InputDevice::KeyboardMouse, std::memory_order_release);
-                crimson::Binding b{};
-                b.gamepad = false;
-                b.code = pending;
-                b.modifiers = 0;
-                if (!AcceptsCapturedBinding(b.gamepad,b.code)) return true;
-                std::lock_guard<std::mutex> lock(m_mutex);
-                m_keybindResult = { true, false, SerializeBinding(b) };
-                m_capturingKeybind.store(false, std::memory_order_release);
+                CaptureKeyboardMouseBinding(pending, false);
                 return true;
             }
             return true;
@@ -1626,7 +1887,10 @@ bool OverlayInput::HandleWin32Message(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
         }
         if (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) {
             const UINT vk = static_cast<UINT>(wParam);
-            const bool ctrl = (m_editModifiers.load()&3u) || ((g_origGetAsyncKeyState ? g_origGetAsyncKeyState(VK_CONTROL) : ::GetAsyncKeyState(VK_CONTROL))&0x8000);
+            // Ctrl+Alt（含 AltGr）用于输入字符（如波兰语 AltGr+A = ą），不作为编辑快捷键。
+            // Ctrl+Alt (including AltGr) types characters (e.g. Polish AltGr+A = ą) and is not an editing shortcut.
+            const bool alt = (m_editModifiers.load()&48u) || ((g_origGetAsyncKeyState ? g_origGetAsyncKeyState(VK_MENU) : ::GetAsyncKeyState(VK_MENU))&0x8000);
+            const bool ctrl = !alt && ((m_editModifiers.load()&3u) || ((g_origGetAsyncKeyState ? g_origGetAsyncKeyState(VK_CONTROL) : ::GetAsyncKeyState(VK_CONTROL))&0x8000));
             const bool shift = (m_editModifiers.load()&12u) || ((g_origGetAsyncKeyState ? g_origGetAsyncKeyState(VK_SHIFT) : ::GetAsyncKeyState(VK_SHIFT))&0x8000);
             const bool multiline = m_textMultiline.load(std::memory_order_acquire);
             // 确认只接收首次按下，取消后不能由系统按键重复重新起计时。
@@ -1678,6 +1942,7 @@ bool OverlayInput::HandleWin32Message(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                                               TsfImeManager::Instance().GetSnapshot().visible;
                     if (imeComposing) {
                         lock.unlock();
+                        TsfImeManager::Instance().EndVirtualInputOnWindowThread();
                         if (hwnd && IsWindow(hwnd)) {
                             if (HIMC imc = ImmGetContext(hwnd)) {
                                 ImmNotifyIME(imc, NI_COMPOSITIONSTR, CPS_CANCEL, 0);
@@ -1743,7 +2008,7 @@ bool OverlayInput::HandleWin32Message(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             const bool isRepeat = (lParam & (1LL << 30)) != 0;
             // 单次按下进入有界队列，编辑和录制分支已经提前返回。
             // Queue single presses with a fixed bound; editing and binding capture already returned above.
-            if (!isRepeat && !MatchesToggleKey(vk) && !m_editModifiers.load()) {
+            if (!isRepeat && !MatchesToggleKey(vk) && !(m_editModifiers.load()&15u)) {
                 std::lock_guard<std::mutex> lock(m_mutex);
                 if (m_shortcutPressCount < m_shortcutPresses.size()) m_shortcutPresses[m_shortcutPressCount++] = {vk, false};
             }
@@ -1803,6 +2068,9 @@ bool OverlayInput::HandleWin32Message(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                 // 对齐游戏 SettingViewUiCommonY：键盘为 R（手柄为 Y）
                 // Aligned with the game's SettingViewUiCommonY: R on keyboard (Y on gamepad)
                 case 'R':       if (!isRepeat) PushAction(OverlayAction::ResetDefault); return true;
+                // Del 清空选择器搜索，不复用恢复默认值动作。
+                // Del clears picker searches without reusing the reset-defaults action.
+                case VK_DELETE: if (!isRepeat) PushAction(OverlayAction::ClearSearch); return true;
                 default:        break;
             }
             return false;
@@ -1961,8 +2229,29 @@ void OverlayInput::UpdateGamepad() {
         return;
     }
 
+    // 游戏窗口不在前台时手柄不驱动菜单：只同步历史状态，回到前台时仍按住的键不会被当成新按下
+    // The gamepad never drives the menu while the game window is not foreground: only sync history, so buttons still held on refocus are not new presses
+    if (const HWND attached = GetAttachedWindow(); attached && GetForegroundWindow() != attached) {
+        const std::uint32_t padMask = m_togglePadMask.load(std::memory_order_acquire);
+        m_holdPad.store(0);
+        m_prevGamepadButtons = state.Gamepad.wButtons;
+        m_prevLeftTrigger = state.Gamepad.bLeftTrigger;
+        m_prevRightTrigger = state.Gamepad.bRightTrigger;
+        m_prevToggleComboDown = padMask != 0u && (crimson::PadButtons(state.Gamepad) & padMask) == padMask;
+        m_lastNavDir = 0;
+        m_navHoldStartTick = 0;
+        m_lastNavRepeatTick = 0;
+        return;
+    }
+
     ProcessGamepadState(state);
 }
+
+#ifdef CMM_UNIT_TESTS
+void OverlayInput::SetXInputReaderForTests(DWORD (WINAPI* reader)(DWORD, XINPUT_STATE*)) {
+    g_testXInputReader.store(reader, std::memory_order_release);
+}
+#endif
 
 void OverlayInput::SetVirtualGamepadState(const XINPUT_GAMEPAD& gamepad) {
     const bool active = gamepad.wButtons || gamepad.bLeftTrigger || gamepad.bRightTrigger ||
@@ -2026,9 +2315,11 @@ void OverlayInput::ProcessGamepadState(const XINPUT_STATE& state) {
             if (state.Gamepad.bLeftTrigger > 120)  curMask |= (1u << 16);
             if (state.Gamepad.bRightTrigger > 120) curMask |= (1u << 17);
 
-            // 150ms 防抖窗口，等待组合键稳定
-            // 150ms debounce window, waiting for the combo to settle
-            if (now - m_captureStartTick >= 150) {
+            // 先等待全部按键松开一次，避免把启动录制时仍按住的按键录进去；之后 150ms 防抖窗口，等待组合键稳定
+            // First wait until every button is released once, so the button still held from starting capture is not recorded; then a 150ms debounce window lets the combo settle
+            if (!m_capturePadArmed) {
+                if (curMask == 0) m_capturePadArmed = true;
+            } else if (now - m_captureStartTick >= 150) {
                 if (curMask != 0) {
                     // 记录按下过的峰值掩码（支持组合键）
                     // Accumulate the peak mask of pressed buttons (supports combos)
@@ -2194,6 +2485,16 @@ void OverlayInput::SetToggleBindings(std::string_view keyBinding, std::string_vi
     }
 }
 
+// 无 Ctrl/Alt 的字符键开关绑定在文本编辑时会输入字符（功能键、修饰键组合仍可开关菜单）
+// A toggle binding on a character key without Ctrl/Alt types into the text field while editing (function keys and modifier combos still toggle)
+bool OverlayInput::ToggleBindingTypesText() const noexcept {
+    if (!IsTextEditing() || (m_toggleKeyMods.load(std::memory_order_acquire) & 3u) != 0u) return false;
+    const std::uint32_t code = m_toggleKeyCode.load(std::memory_order_acquire);
+    return code == VK_SPACE || (code >= '0' && code <= '9') || (code >= 'A' && code <= 'Z') ||
+        (code >= VK_NUMPAD0 && code <= VK_DIVIDE) || (code >= VK_OEM_1 && code <= VK_OEM_3) ||
+        (code >= VK_OEM_4 && code <= VK_OEM_8) || code == VK_OEM_102;
+}
+
 // 判断按键是否匹配当前开关热键（键码与修饰键掩码须完全一致）
 // Check whether vk matches the toggle hotkey (key code and modifier mask must match exactly)
 bool OverlayInput::MatchesToggleKey(UINT vk) const noexcept {
@@ -2224,6 +2525,16 @@ bool OverlayInput::MatchesToggleKey(UINT vk) const noexcept {
 void OverlayInput::UpdateFrame() {
     const ULONGLONG now = GetTickCount64();
     g_closeEscapeGuard.ObservePhysical(now, ReadPhysicalEscapeDown());
+    g_closeToggleGuard.ObservePhysical(now, ReadPhysicalKeyDown(g_closeToggleGuard.Key()));
+    // 游戏不轮询手柄时也要发现松开，否则之后的新按下会被误当成旧按住。
+    // Notice releases even while the game is not polling, or a later fresh press would be mistaken for the old hold.
+    if (g_closePadGuard.Active()) {
+        for (DWORD user = 0; user < XUSER_MAX_COUNT; ++user) {
+            XINPUT_STATE state{};
+            if (ReadXInputStateBypass(user, &state) != ERROR_SUCCESS) state = {};
+            g_closePadGuard.Observe(user, state.Gamepad);
+        }
+    }
     HWND attached = m_attachedHwnd.load(std::memory_order_acquire);
     HWND fg = GetForegroundWindow();
     const bool fgMatches = (!attached && fg != nullptr) || (attached && fg == attached);
@@ -2238,9 +2549,12 @@ void OverlayInput::UpdateFrame() {
     const bool toggleKeyDown = code != 0u && (readKey(static_cast<int>(code)) & 0x8000) != 0 &&
         mods == m_toggleKeyMods.load(std::memory_order_acquire);
 
-    // 录制快捷键期间不响应开关热键
-    // Ignore the toggle hotkey while capturing a keybind
-    if (!m_capturingKeybind.load(std::memory_order_acquire)) {
+    // 录制快捷键期间不响应开关热键；文本编辑时会输入字符的开关键也不兜底触发，且按住到编辑结束也不补发。
+    // Ignore the toggle hotkey while capturing a keybind; a character-typing toggle key is not polled while editing text, nor fired later if still held when editing ends.
+    if (ToggleBindingTypesText()) {
+        m_prevF5Down = toggleKeyDown;
+        m_toggleFallbackFired = toggleKeyDown;
+    } else if (!m_capturingKeybind.load(std::memory_order_acquire)) {
         const bool keyDown = toggleKeyDown;
         if (keyDown && !m_prevF5Down) {
             m_toggleRisingTick = now;

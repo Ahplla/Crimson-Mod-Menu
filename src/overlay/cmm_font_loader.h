@@ -2,11 +2,13 @@
 
 #include <dwrite_3.h>
 #include <windows.h>
+#include <wrl/client.h>
 
 #include <cstdint>
 #include <atomic>
 #include <filesystem>
 #include <mutex>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -24,26 +26,31 @@ public:
     // Singleton accessor
     static FontLoader& Instance();
 
-    // 初始化：定位游戏根目录并索引 0012/0.pamt 中的 ui/fonts/*.ttf 条目
-    // Initialize: locate the game root and index the ui/fonts/*.ttf entries in 0012/0.pamt
+    // 初始化后台归档加载；调用线程不读取游戏文件。
+    // Initialize background archive loading without reading game files on the calling thread.
     bool Initialize(HMODULE selfModule, IDWriteFactory* dwriteFactory = nullptr, const std::filesystem::path& gameRootOverride = {});
     // 关闭并释放全部内存字体与 DWrite 资源
     // Shut down and release all in-memory fonts and DWrite resources
     void Shutdown();
 
-    // 针对指定语言代码（如 "zho-cn", "eng"）从游戏归档加载字体并返回字体族名
-    // Load the font for the given language code (e.g. "zho-cn", "eng") from the game archive and return its family name
+    // 请求指定语言字体；后台结果就绪前返回空串，调用方延后首次绘制。
+    // Request the language font; return empty before readiness so callers defer the first draw.
     std::wstring ResolveFontFamilyForLanguage(const std::string& langCode);
+    bool IsReady();
+    Microsoft::WRL::ComPtr<IDWriteFontFallback> GetFontFallback(const std::string& language = {}) const;
+    void ApplyFontFallback(IDWriteTextFormat* format) const;
 
     // 返回已注册内存字体的 DirectWrite 自定义字体集（未加载到游戏字体时返回 nullptr，回退系统字体集）
     // Return the DirectWrite custom font collection of registered in-memory fonts (nullptr when no game font is loaded, falls back to the system font collection)
-    IDWriteFontCollection* GetFontCollection() const;
+    // 返回持有引用的完整游戏字体集合；语言切换复用集合，关闭后调用方持有的引用仍有效。
+    // Return an owning reference to all game fonts; language changes reuse it and held references remain valid after shutdown.
+    Microsoft::WRL::ComPtr<IDWriteFontCollection> GetFontCollection() const;
     // 原子复制当前已加载游戏字体并持有集合引用；不触发解包或系统回退。
     // Atomically copy the loaded game font and retain its collection without extraction or system fallback.
     bool CopyGameFont(wchar_t* family, uint32_t capacity, void** collection) const;
     // 后台预览复制字体字节，避免持有宿主字体集合或依赖宿主关闭后的内存。
     // Background previews copy font bytes without retaining host collections or depending on memory after host shutdown.
-    bool CopyGameFontBytes(std::wstring& family, std::vector<std::uint8_t>& bytes) const;
+    bool CopyGameFontBytes(std::wstring& family, std::vector<std::uint8_t>& bytes, const std::string& language = {}) const;
     uint64_t GameFontRevision() const { return m_revision.load(std::memory_order_acquire); }
 
     // 获取当前活动语言的兜底系统字体族名
@@ -55,6 +62,10 @@ public:
     std::size_t GetLoadedGameFontCount() const;
 
 private:
+    struct AsyncState;
+    std::shared_ptr<AsyncState> m_async;
+    void PollFontTask();
+    bool InitializeWorker(HMODULE selfModule, IDWriteFactory* factory, const std::filesystem::path& root);
     FontLoader() = default;
     ~FontLoader() { Shutdown(); }
 
@@ -101,11 +112,6 @@ private:
     // 缓存键 -> 已加载字体
     // Cache key -> loaded font
     std::unordered_map<std::string, LoadedMemoryFont>      m_loadedFonts;
-    // 当前语言代码与解析出的字体族名
-    // Current language code and resolved font family name
-    std::string                                            m_currentLang;
-    std::wstring                                           m_currentFamily;
-
     // DWrite 5 工厂（创建内存字体加载器与字体集）
     // DWrite factory5 (creates the in-memory font loader and font collection)
     IDWriteFactory5*                                       m_dwriteFactory5 = nullptr;

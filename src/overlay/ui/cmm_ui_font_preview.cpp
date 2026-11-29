@@ -33,7 +33,7 @@ FontPreviewPixels RasterizeFontPreview(const FontPreviewRequest& request) {
     auto family = request.family;
     if (family == L"Game" || family == L"Auto") {
         const bool useGame = family == L"Game" || request.allowGameFont;
-        if (!useGame || !FontLoader::Instance().CopyGameFontBytes(family, gameBytes))
+        if (!useGame || !FontLoader::Instance().CopyGameFontBytes(family, gameBytes, request.language))
             family = FontLoader::Instance().GetFallbackFontFamily(request.language);
     }
     ComPtr<IDWriteFactory> dwrite;
@@ -61,6 +61,11 @@ FontPreviewPixels RasterizeFontPreview(const FontPreviewRequest& request) {
     // [GameCSS] cdcommon_font.css:10 .font-text-main: retain the preview's 24px body text and default wrapping.
     Check(dwrite->CreateTextFormat(family.c_str(), collection.Get(), DWRITE_FONT_WEIGHT_NORMAL,
         DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 24.0f, L"", &format));
+    // [GameCSS] cdcommon_font.css:10 .font-text-main font-family: Basefont；预览按请求语言沿用游戏字体补字顺序。
+    // [GameCSS] cdcommon_font.css:10 .font-text-main font-family: Basefont; previews retain the game fallback order for the requested language.
+    const auto fallback = FontLoader::Instance().GetFontFallback(request.language);
+    ComPtr<IDWriteTextFormat1> extended;
+    if (fallback && SUCCEEDED(format.As(&extended))) Check(extended->SetFontFallback(fallback.Get()));
 
     // [GameCSS] cdcommon_font.css:10 text-shadow:2px 2px 1px；四像素逻辑留边容纳阴影和抗锯齿。
     // [GameCSS] cdcommon_font.css:10 text-shadow:2px 2px 1px; four logical pixels of padding contain the shadow and antialiasing.

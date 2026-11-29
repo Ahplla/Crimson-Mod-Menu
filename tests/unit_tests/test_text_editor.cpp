@@ -320,6 +320,11 @@ int TestExternalTextEditorRendering() {
     for (const auto& key : model.virtualKeyboard.keys)
         if (key.kind==cmm::ui::VirtualKeyKind::Candidate) widths.push_back(key.bounds.right-key.bounds.left);
     EDIT_EXPECT(widths.size()==3 && widths[0]<widths[1] && widths[2]<widths[1]);
+    // 短词保留不同字宽，并共享全部剩余空间，最后一项必须贴齐右侧翻页键前的边界。
+    // Short words retain different text widths while sharing all spare space; the final item must reach the boundary before the next-page key.
+    float filledWidth = 16.0f;
+    for (const float width : widths) filledWidth += width;
+    EDIT_EXPECT(std::fabs(filledWidth - (nextPage.left - previousPage.right - 16.0f)) < .01f);
     // 短原生页的后续候选应填满可用空间，下一页从最后可见项之后开始，不能跳过被裁掉的词。
     // Continuation candidates from short native pages fill available space, and paging resumes after the last visible entry without skipping clipped words.
     candidates.expanded = true; candidates.pageStart = 23; candidates.totalCount = 120;

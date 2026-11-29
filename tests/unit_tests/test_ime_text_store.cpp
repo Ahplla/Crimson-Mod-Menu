@@ -3,6 +3,7 @@
 #include "overlay/cmm_ime_candidates.h"
 #include <cstdio>
 #include <vector>
+#include <thread>
 #include <imm.h>
 
 #define IME_EXPECT(x) do { if (!(x)) { std::printf("[FAIL] IME line %d: %s\n", __LINE__, #x); return 1; } } while (false)
@@ -14,6 +15,7 @@ struct CandidateList final : ITfCandidateListUIElementBehavior {
     bool indexed = true;
     bool failPageTable = false;
     UINT count = 120, selection = 0, readable = 120;
+    UINT reads = 0;
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** out) override {
         if (!out) return E_POINTER;
         *out = nullptr;
@@ -33,6 +35,7 @@ struct CandidateList final : ITfCandidateListUIElementBehavior {
     HRESULT STDMETHODCALLTYPE GetCount(UINT* result) override { *result = count; return S_OK; }
     HRESULT STDMETHODCALLTYPE GetSelection(UINT* result) override { *result = selection; return S_OK; }
     HRESULT STDMETHODCALLTYPE GetString(UINT index, BSTR* text) override {
+        ++reads;
         *text = nullptr;
         if (index >= count || index >= readable) return E_INVALIDARG;
         *text = SysAllocString(std::to_wstring(index).c_str());
@@ -57,6 +60,8 @@ struct CandidateList final : ITfCandidateListUIElementBehavior {
 struct StoreSink final : ITextStoreACPSink {
     ULONG refs = 1;
     std::function<HRESULT(DWORD)> grant;
+    std::function<void()> changed;
+    int selections = 0;
     std::vector<TS_TEXTCHANGE> changes;
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** out) override {
         if (!out) return E_POINTER;
@@ -66,8 +71,8 @@ struct StoreSink final : ITextStoreACPSink {
     }
     ULONG STDMETHODCALLTYPE AddRef() override { return ++refs; }
     ULONG STDMETHODCALLTYPE Release() override { return --refs; }
-    HRESULT STDMETHODCALLTYPE OnTextChange(DWORD, const TS_TEXTCHANGE* change) override { changes.push_back(*change); return S_OK; }
-    HRESULT STDMETHODCALLTYPE OnSelectionChange() override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE OnTextChange(DWORD, const TS_TEXTCHANGE* change) override { changes.push_back(*change); if (changed) changed(); return S_OK; }
+    HRESULT STDMETHODCALLTYPE OnSelectionChange() override { ++selections; return S_OK; }
     HRESULT STDMETHODCALLTYPE OnLayoutChange(TsLayoutCode, TsViewCookie) override { return S_OK; }
     HRESULT STDMETHODCALLTYPE OnStatusChange(DWORD) override { return S_OK; }
     HRESULT STDMETHODCALLTYPE OnAttrsChange(LONG, LONG, ULONG, const TS_ATTRID*) override { return S_OK; }
@@ -82,26 +87,34 @@ struct StoreSink final : ITextStoreACPSink {
 int TestImeTextStore() {
     CandidateList candidates;
     cmm::ImeCandidateSnapshot snapshot;
-    IME_EXPECT(cmm::ime::ExtractCandidateSnapshot(&candidates, snapshot, false));
-    IME_EXPECT(!snapshot.expanded && snapshot.candidates.size() == 5 && snapshot.pageCount == 24);
-    IME_EXPECT(cmm::ime::ExtractCandidateSnapshot(&candidates, snapshot, true));
-    IME_EXPECT(snapshot.expanded && snapshot.candidates.size() == 64 && snapshot.candidates.back() == "63");
+    IME_EXPECT(cmm::ime::ExtractCandidateSnapshot(&candidates, snapshot));
+    IME_EXPECT(!snapshot.expanded && snapshot.candidates.size() == 5 && snapshot.pageCount == 24 && candidates.reads == 5);
+    auto keyboard = snapshot;
+    IME_EXPECT(cmm::ime::AppendKeyboardCandidate(&candidates, keyboard));
+    IME_EXPECT(keyboard.expanded && keyboard.candidates.size() == 6 && keyboard.candidates.back() == "5" && candidates.reads == 6);
+    IME_EXPECT(snapshot.candidates.size() == 5 && !snapshot.expanded);
     candidates.selection = 23;
-    IME_EXPECT(cmm::ime::ExtractCandidateSnapshot(&candidates, snapshot, true));
-    IME_EXPECT(snapshot.pageStart == 23 && snapshot.selectedInPage == 0 && snapshot.candidates.front() == "23");
+    IME_EXPECT(cmm::ime::ExtractCandidateSnapshot(&candidates, snapshot));
+    IME_EXPECT(snapshot.pageStart == 20 && snapshot.selectedInPage == 3 && snapshot.candidates.front() == "20");
     candidates.selection = 119;
-    IME_EXPECT(cmm::ime::ExtractCandidateSnapshot(&candidates, snapshot, true));
-    IME_EXPECT(snapshot.candidates.size() == 1 && snapshot.candidates.front() == "119");
+    IME_EXPECT(cmm::ime::ExtractCandidateSnapshot(&candidates, snapshot));
+    const auto endReads = candidates.reads;
+    IME_EXPECT(!cmm::ime::AppendKeyboardCandidate(&candidates, snapshot) && candidates.reads == endReads);
+    IME_EXPECT(snapshot.candidates.size() == 5 && snapshot.candidates.back() == "119");
     candidates.selection = 0; candidates.readable = 5;
-    IME_EXPECT(cmm::ime::ExtractCandidateSnapshot(&candidates, snapshot, true));
+    IME_EXPECT(cmm::ime::ExtractCandidateSnapshot(&candidates, snapshot));
+    IME_EXPECT(!cmm::ime::AppendKeyboardCandidate(&candidates, snapshot) && !snapshot.canLoadMore);
+    const auto failedReads = candidates.reads;
+    IME_EXPECT(!cmm::ime::AppendKeyboardCandidate(&candidates, snapshot) && candidates.reads == failedReads);
     IME_EXPECT(snapshot.candidates.size() == 5 && snapshot.visible);
     candidates.readable = 3;
-    IME_EXPECT(!cmm::ime::ExtractCandidateSnapshot(&candidates, snapshot, true));
+    IME_EXPECT(!cmm::ime::ExtractCandidateSnapshot(&candidates, snapshot));
     candidates.readable = candidates.count; candidates.indexed = false;
-    IME_EXPECT(cmm::ime::ExtractCandidateSnapshot(&candidates, snapshot, true));
+    IME_EXPECT(cmm::ime::ExtractCandidateSnapshot(&candidates, snapshot));
+    IME_EXPECT(!cmm::ime::AppendKeyboardCandidate(&candidates, snapshot));
     IME_EXPECT(!snapshot.expanded && snapshot.candidates.size() == 5);
     candidates.failPageTable = true;
-    IME_EXPECT(cmm::ime::ExtractCandidateSnapshot(&candidates, snapshot, false));
+    IME_EXPECT(cmm::ime::ExtractCandidateSnapshot(&candidates, snapshot));
     IME_EXPECT(snapshot.candidates.size() == 9 && snapshot.pageCount == 14);
 
     std::wstring preedit, committed;
@@ -168,11 +181,78 @@ int TestImeTextStore() {
     IME_EXPECT(!active && preedit.empty() && committed == L"你好");
     IME_EXPECT(store->UnadviseSink(&sink) == S_OK && sink.refs == 1);
     store->Release();
+    // 接收器在授权锁中取消订阅并释放最后一个宿主引用，排队升级不得访问已释放对象。
+    // The sink unadvises and releases the last host reference inside a lock callback; queued upgrades must not access freed objects.
+    StoreSink releasing;
+    auto* transient = new cmm::ImeTextStore(nullptr, [](const auto&, LONG, const auto&, bool) {});
+    IME_EXPECT(transient->AdviseSink(__uuidof(ITextStoreACPSink), &releasing, TS_AS_ALL_SINKS) == S_OK);
+    releasing.grant = [&](DWORD) {
+        HRESULT queued = E_FAIL;
+        transient->RequestLock(TS_LF_READWRITE, &queued);
+        transient->UnadviseSink(&releasing);
+        transient->Release();
+        return queued == TS_S_ASYNC ? S_OK : E_FAIL;
+    };
+    IME_EXPECT(transient->RequestLock(TS_LF_READ, &session) == S_OK && session == S_OK && releasing.refs == 1);
+
+    StoreSink reentrant;
+    std::wstring delivered;
+    auto* changing = new cmm::ImeTextStore(nullptr, [&](const auto&, LONG, const auto& text, bool) { delivered += text; });
+    IME_EXPECT(changing->AdviseSink(__uuidof(ITextStoreACPSink), &reentrant, TS_AS_ALL_SINKS) == S_OK);
+    reentrant.grant = [&](DWORD) { return changing->SetText(0, 0, 0, L"a", 1, &change); };
+    reentrant.changed = [&] {
+        if (reentrant.changes.size() == 1) {
+            HRESULT nested = E_FAIL;
+            changing->RequestLock(TS_LF_READWRITE, &nested);
+        } else changing->UnadviseSink(&reentrant);
+    };
+    IME_EXPECT(changing->RequestLock(TS_LF_READWRITE, &session) == S_OK);
+    IME_EXPECT(delivered == L"aa" && reentrant.changes.size() == 2 && reentrant.selections == 1 && reentrant.refs == 1);
+    IME_EXPECT(changing->RequestSupportedAttrs(0, 1, &GUID_PROP_INPUTSCOPE) == S_OK);
+    TS_ATTRVAL attribute{}; ULONG fetched = 0;
+    IME_EXPECT(changing->RetrieveRequestedAttrs(1, &attribute, &fetched) == S_OK && fetched == 1 && attribute.varValue.vt == VT_EMPTY);
+    changing->Release();
+
+    StoreSink cancelSink;
+    auto* cancelled = new cmm::ImeTextStore(nullptr, [&](const auto&, LONG, const auto& text, bool) { delivered += text; });
+    cancelled->AdviseSink(__uuidof(ITextStoreACPSink), &cancelSink, TS_AS_ALL_SINKS);
+    cancelSink.grant = [&](DWORD) {
+        BOOL accept = FALSE;
+        cancelled->OnStartComposition(nullptr, &accept);
+        return cancelled->SetText(0, 0, 0, L"cancel", 6, &change);
+    };
+    cancelled->RequestLock(TS_LF_READWRITE, &session);
+    cancelled->CancelUpdates();
+    cancelled->OnEndComposition(nullptr);
+    cancelled->Discard();
+    IME_EXPECT(delivered == L"aa");
+    cancelled->UnadviseSink(&cancelSink);
+    cancelled->Release();
     std::printf("[PASS] TestImeTextStore\n");
     return 0;
 }
 
 int TestVirtualInputQueue() {
+    // MTA 窗口拒绝 STA 专用 TSF 接入，失败后保留调用方原来的 COM 单元。
+    // Reject STA-only TSF attachment on an MTA window while preserving the caller's COM apartment after failure.
+    bool rejectedMta = false;
+    std::thread mtaWindow([&] {
+        if (FAILED(CoInitializeEx(nullptr, COINIT_MULTITHREADED))) return;
+        const HWND window = CreateWindowExW(0, L"STATIC", L"CmmMtaImeTest", 0, 0, 0, 0, 0,
+            HWND_MESSAGE, nullptr, GetModuleHandleW(nullptr), nullptr);
+        if (window) {
+            auto& ime = cmm::TsfImeManager::Instance();
+            rejectedMta = !ime.ProcessVirtualKey(window, 0, false, {}, 1);
+            ime.DetachOnWindowThread();
+            APTTYPE type{};
+            APTTYPEQUALIFIER qualifier{};
+            rejectedMta = rejectedMta && SUCCEEDED(CoGetApartmentType(&type, &qualifier)) && type == APTTYPE_MTA;
+            DestroyWindow(window);
+        }
+        CoUninitialize();
+    });
+    mtaWindow.join();
+    IME_EXPECT(rejectedMta);
     const auto apartment = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     IME_EXPECT(SUCCEEDED(apartment));
     WNDCLASSW windowClass{};
@@ -194,6 +274,24 @@ int TestVirtualInputQueue() {
         }
     };
     pump();
+
+    // 字母开关键在文本编辑时输入字符而不关闭菜单；功能键开关键仍然生效。
+    // A letter toggle key types while editing text instead of closing the menu; a function-key toggle still works.
+    input.ConsumePendingActions(); input.ConsumeTextEditEvents();
+    input.SetToggleBindings("M", "Back,LeftShoulder");
+    SendMessageW(window, WM_KEYDOWN, 'M', 0);
+    SendMessageW(window, WM_CHAR, L'm', 0);
+    SendMessageW(window, WM_KEYUP, 'M', 0);
+    const auto typedActions = input.ConsumePendingActions();
+    IME_EXPECT(std::find(typedActions.begin(), typedActions.end(), cmm::OverlayAction::ToggleOpen) == typedActions.end());
+    const auto typed = input.ConsumeTextEditEvents();
+    IME_EXPECT(typed.keyEvents.size() == 1 && typed.keyEvents[0].text == "m");
+    input.SetToggleBindings("F5", "Back,LeftShoulder");
+    SendMessageW(window, WM_KEYDOWN, VK_F5, 0);
+    SendMessageW(window, WM_KEYUP, VK_F5, 0);
+    const auto functionActions = input.ConsumePendingActions();
+    IME_EXPECT(std::find(functionActions.begin(), functionActions.end(), cmm::OverlayAction::ToggleOpen) != functionActions.end());
+    input.ConsumeTextEditEvents();
 
     // 系统配置刷新不能改变已有选择的身份；切换验证读取系统确认的激活项。
     // Refreshing system profiles must preserve selection identities; switching checks the active profile confirmed by Windows.
@@ -276,24 +374,44 @@ int TestVirtualInputQueue() {
         std::printf("[IME] preedit=%s candidates=%zu committed_events=%zu\n", events.imeComposition.c_str(), events.imeCandidates.candidates.size(), events.keyEvents.size());
         IME_EXPECT(events.imeActive && events.imeComposition == "ni'hao" && !events.imeCandidates.candidates.empty() && events.keyEvents.empty());
         IME_EXPECT(input.GetActiveDevice() == cmm::InputDevice::Gamepad);
-        // 支持预读的实机输入法应允许越过原生短页继续浏览，且浏览本身不能提交文字。
-        // A live IME supporting prefetch must browse beyond its short native page without committing text.
-        if (events.imeCandidates.expanded && events.imeCandidates.candidates.size() > 20) {
-            const auto expected = events.imeCandidates.candidates[20];
-            const auto next = events.imeCandidates.pageStart + 20;
+        // 补取仅改变键盘快照，普通候选保持原生页；重复与过期请求不能继续加载。
+        // Refills change only the keyboard snapshot while ordinary candidates keep the native page; duplicate and stale requests cannot load more.
+        const auto nativePage = events.imeCandidates;
+        input.RequestKeyboardCandidate(nativePage.revision); pump();
+        input.RequestKeyboardCandidate(nativePage.revision); pump();
+        auto keyboardPage = ime.GetSnapshot(true);
+        IME_EXPECT(ime.GetSnapshot().candidates == nativePage.candidates && !ime.GetSnapshot().expanded);
+        if (keyboardPage.expanded) {
+            IME_EXPECT(keyboardPage.candidates.size() == nativePage.candidates.size() + 1);
+            const auto expected = keyboardPage.candidates.back();
+            const auto next = keyboardPage.pageStart + static_cast<std::uint32_t>(keyboardPage.candidates.size()) - 1u;
             input.BrowseImeCandidate(next, false); pump();
             events = input.ConsumeTextEditEvents();
-            IME_EXPECT(events.imeActive && events.keyEvents.empty() && events.imeCandidates.pageStart == next);
-            IME_EXPECT(events.imeCandidates.candidates.front() == expected);
-            std::printf("[IME] continuation_start=%u candidates=%zu\n", next, events.imeCandidates.candidates.size());
+            keyboardPage = ime.GetSnapshot(true);
+            IME_EXPECT(events.imeActive && events.keyEvents.empty() && keyboardPage.pageStart == next);
+            IME_EXPECT(keyboardPage.candidates.front() == expected);
+            std::printf("[IME] native_candidates=%zu keyboard_candidates=%zu continuation_start=%u\n", nativePage.candidates.size(),
+                nativePage.candidates.size() + 1, next);
         }
-        const auto chosen = events.imeCandidates.candidates.front();
-        input.SelectImeCandidate(events.imeCandidates.pageStart); pump();
+        const auto chosen = keyboardPage.candidates.front();
+        input.SelectImeCandidate(keyboardPage.pageStart); pump();
         const auto commitDeadline = GetTickCount64() + 1000;
         while (GetTickCount64() < commitDeadline) { MsgWaitForMultipleObjects(0, nullptr, FALSE, 10, QS_ALLINPUT); pump(); }
 
         events = input.ConsumeTextEditEvents();
-        IME_EXPECT(!events.imeActive && events.keyEvents.size() == 1 && events.keyEvents.back().text == chosen);
+        std::printf("[IME] commit active=%d expected=%s events=%zu composition=%s\n", events.imeActive, chosen.c_str(), events.keyEvents.size(), events.imeComposition.c_str());
+        // 后续候选可能只完成 ni 而保留 hao；尊重输入法分段组合，不要求选单字就立即提交整句。
+        // Later candidates may resolve ni while leaving hao; honor segmented IME composition without requiring a single character to commit the whole phrase.
+        if (events.imeActive) {
+            IME_EXPECT(events.keyEvents.empty() && events.imeComposition.starts_with(chosen));
+            input.QueueVirtualKey(VK_RETURN);
+            const auto finishDeadline = GetTickCount64() + 300;
+            while (GetTickCount64() < finishDeadline) { MsgWaitForMultipleObjects(0, nullptr, FALSE, 10, QS_ALLINPUT); pump(); }
+            events = input.ConsumeTextEditEvents();
+            IME_EXPECT(!events.imeActive && events.keyEvents.size() == 1 && events.keyEvents.back().text.starts_with(chosen));
+        } else {
+            IME_EXPECT(events.keyEvents.size() == 1 && events.keyEvents.back().text == chosen);
+        }
         auto key = [&](UINT vk, wchar_t character = 0) {
             if (GetForegroundWindow() != window || GetFocus() != window) return false;
             input.QueueVirtualKey(vk, character);

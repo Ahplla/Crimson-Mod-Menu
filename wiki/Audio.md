@@ -4,18 +4,16 @@ Crimson Mod Menu includes native game UI sounds for list navigation, changing se
 
 Menu Sound Volume controls menu sounds and sounds requested by participating mods. It accepts 0 through 100, defaults to 100, and is saved as Volume in the Audio configuration section. Zero mutes these sounds. This volume is independent of the game's volume settings. Native cue gain, pitch, and layered subtab playback are preserved; the game's live master effects and mixer settings can make its final output sound different.
 
-## Optional audio API
+## Audio operations
 
-CrimsonModMenu_GetAudioApi negotiates CrimsonAudioApiV1 using CRIMSON_AUDIO_API_VERSION_1, whose value is 1. Audio API version 1 is independent of product version, main API version 1, and registration ABI version 1. An older host can support the main API without this extension.
-
-Resolve the export using CrimsonModMenuGetAudioApiFn, zero initialize the destination, and pass the requested version, the destination address, and sizeof(CrimsonAudioApiV1). Success returns 1 and copies the complete table. An unsupported version, null destination, or insufficient capacity returns 0 without modifying the destination. Verify api_version, struct_size, and every function pointer before calling the table. The C++ helper crimson::LoadAudioApi performs these checks and clears its output on failure.
+Audio belongs to CrimsonModMenuApiV1. Connect through CrimsonModMenu_GetApi once, then check CRIMSON_API_HAS for the audio members you need. Client::HasAudio checks playback support and Client::IsAudioAvailable checks output readiness. The API and registration ABI versions remain 1.
 
 | Operation | Parameters | Result |
 | --- | --- | --- |
-| is_available | None | 1 while audio output is ready, otherwise 0 |
-| play | uint32_t sound, float volume | 1 if accepted, otherwise 0 |
-| play_event | const char* event_name, float volume | 1 if accepted, otherwise 0 |
-| event_name | uint32_t sound | Host owned read only event name, or null for an invalid sound |
+| audio_is_available | None | 1 while audio output is ready, otherwise 0 |
+| play_ui_sound | uint32_t sound, float volume | 1 if accepted, otherwise 0 |
+| play_ui_event | const char* event_name, float volume | 1 if accepted, otherwise 0 |
+| ui_sound_event_name | uint32_t sound | Host owned read only event name, or null for an invalid sound |
 
 Sound must be a catalogue value below CRIMSON_SOUND_COUNT. Volume must be finite and within 0 through 1. It multiplies the native cue gain and Menu Sound Volume. Names are case sensitive and select the catalogue events below. The name none is an additional alias for silence. Unknown names, null names, invalid sound IDs, and invalid volumes return 0.
 
@@ -46,7 +44,7 @@ MODAL_OPEN and MODAL_CLOSE are available for explicit mod requests. Ordinary hos
 
 ## C++ usage
 
-Client::Connect optionally negotiates audio. HasAudio checks extension support; IsAudioAvailable checks current output readiness. AudioApi provides the table. PlaySound accepts either a CrimsonUiSound or an event name, with an optional volume defaulting to 1.0f. Custom pages and custom rows own their feedback; standard host controls already provide their own sounds.
+Client::Connect obtains every capability through the main table. HasAudio checks playback support; IsAudioAvailable checks current output readiness. Api exposes the table. PlayUiSound accepts either a CrimsonUiSound or an event name, with an optional volume defaulting to 1.0f. PlaySound remains available for existing integrations. Custom pages and custom rows own their feedback; standard host controls already provide their own sounds.
 
 This example assumes the SDK declarations are in scope. The mod supplies its initialization, configuration, and callback lifecycle. All methods run on one mod owned thread; marshal callbacks to that thread if they arrive elsewhere.
 
@@ -55,7 +53,7 @@ class ActionFeedback {
 public:
     bool Initialize(HMODULE host, bool savedEnabled) {
         enabled_ = savedEnabled;
-        return crimson::LoadAudioApi(audio_, host);
+        return client_.Connect(host) && client_.HasAudio();
     }
 
     void SetEnabled(bool enabled) { enabled_ = enabled; }
@@ -63,13 +61,13 @@ public:
 
     bool CustomActionCompleted() const {
         if (!enabled_) return true;
-        return audio_.play && audio_.play(CRIMSON_SOUND_CONFIRM, 0.7f) != 0;
+        return client_.PlayUiSound(CRIMSON_SOUND_CONFIRM, 0.7f);
     }
 
-    void Shutdown() { audio_ = {}; }
+    void Shutdown() { client_ = {}; }
 
 private:
-    CrimsonAudioApiV1 audio_{};
+    crimson::Client client_;
     bool enabled_ = true;
 };
 ```
@@ -78,12 +76,12 @@ During initialization outside DllMain, load and validate the mod's saved prefere
 
 When the preference changes, call SetEnabled and persist Enabled through the mod's save handler. Write a complete temporary file beside the destination, verify the write, and replace the destination atomically. Preserve the last valid file if saving fails and report the failure through the mod's normal status mechanism.
 
-The mod owns this object and any callback user data. Keep them alive throughout every callback, and copy borrowed callback values before retaining them. Audio calls retain neither the event name nor other mod data after returning. event_name returns host owned storage: copy it if long term ownership is needed, and never free or modify the returned pointer.
+The mod owns this object and any callback user data. Keep them alive throughout every callback, and copy borrowed callback values before retaining them. Audio calls retain neither the event name nor other mod data after returning. ui_sound_event_name returns host owned storage: copy it if long term ownership is needed, and never free or modify the returned pointer.
 
-Before Shutdown, disable or unregister callbacks and wait for running callbacks and worker calls to finish. Then clear the audio table and release mod state. Concurrently clearing a table while another thread calls it is a data race; using a copied function pointer after host unload can crash. Keep the host loaded throughout every call, serialize lifecycle changes with callers, and acquire a fresh table after host reload. Never call audio initialization or playback from DllMain. Request feedback from input or action callbacks, once per event, rather than every rendering frame.
+Before Shutdown, disable or unregister callbacks and wait for running callbacks and worker calls to finish. Then clear the client and release mod state. Concurrently clearing a table while another thread calls it is a data race; using a copied function pointer after host unload can crash. Keep the host loaded throughout every call, serialize lifecycle changes with callers, and acquire a fresh table after host reload. Never call audio initialization or playback from DllMain. Request feedback from input or action callbacks, once per event, rather than every rendering frame.
 
 ## Troubleshooting
 
-If feedback is silent, check Menu Sound Volume, the Windows output device and application mixer, extension negotiation, and is_available. A working extension can temporarily have no usable output device. The host automatically retries device initialization. is_available reports device readiness even when Menu Sound Volume is zero.
+If feedback is silent, check Menu Sound Volume, the Windows output device and application mixer, main table capability checks and audio_is_available. A connected host can temporarily have no usable output device. The host automatically retries device initialization. audio_is_available reports device readiness even when Menu Sound Volume is zero.
 
 See [Configuration](Configuration.md), [C++ helpers](Cpp.md), and [Safety](Safety.md) for related settings and lifecycle guidance.

@@ -3,6 +3,7 @@
 #include "cmm_overlay_assets.h"
 #include "../resources/cmm_resource_ids.h"
 #include "../core/cmm_log.h"
+#include "../core/cmm_com_release.h"
 #include "ui/cmm_ui_texture.h"
 #include "ui/cmm_ui_mask_gradient.h"
 
@@ -15,25 +16,11 @@
 
 namespace cmm {
 
-namespace {
-
-// 安全释放 COM 指针并置空
-// Safely release a COM pointer and null it out
-template <typename T>
-void SafeRelease(T** pp) {
-    if (pp && *pp) {
-        (*pp)->Release();
-        *pp = nullptr;
-    }
-}
-
-} // namespace
-
 // 单例访问
 // Singleton accessor
 OverlayAssets& OverlayAssets::Instance() {
-    static OverlayAssets s_instance;
-    return s_instance;
+    static auto* s_instance = new OverlayAssets;
+    return *s_instance;
 }
 
 // 从模块 RCDATA 资源加载图片并解码为 D2D 位图（WIC 管线：内存流、解码器、32bppPBGRA 转换、D2D 位图）
@@ -432,6 +419,24 @@ bool OverlayAssets::LoadResources(ID2D1RenderTarget* dc, HMODULE module) {
     // [GameTexture] texture/cd_itemslot_00.xml:2 is 1,162,1000,102; texture/cd_common_pattern_00.xml:17 is 818,379,60,60.
     ui::ReadUiTextureCrop(m_wicFactory,mod,IDR_TEX_ITEMSLOT_00,{1,162,1000,102},m_nativeGlowPixels[9]);
     ui::ReadUiTextureCrop(m_wicFactory,mod,IDR_TEX_PATTERN_00,{818,379,60,60},m_nativeGlowPixels[10]);
+    // [GameXML] cd_common_pattern_00.xml:6,8 与 cd_common_00.xml:42：短 Toast 的两层斜纹和拉伸遮罩。
+    // [GameXML] cd_common_pattern_00.xml:6,8 and cd_common_00.xml:42: two short Toast patterns and stretched mask.
+    ui::ReadUiTextureCrop(m_wicFactory,mod,IDR_TEX_PATTERN_00,{822,131,60,60},m_nativeGlowPixels[11]);
+    ui::ReadUiTextureCrop(m_wicFactory,mod,IDR_TEX_PATTERN_00,{886,103,64,64},m_nativeGlowPixels[12]);
+    ui::ReadUiTextureCrop(m_wicFactory,mod,IDR_TEX_COMMON_00,{1,204,430,60},m_nativeGlowPixels[13]);
+    // [GameXML] cd_ink_bg_03.xml:2：保留标签原始 RGBA，在绘制时乘 #1c1c1c。
+    // [GameXML] cd_ink_bg_03.xml:2: retain the label's original RGBA and multiply by #1c1c1c when drawing.
+    ui::ReadUiTextureCrop(m_wicFactory,mod,IDR_TEX_TOAST_INK_LABEL,{0,0,500,106},m_nativeGlowPixels[14]);
+    // [GameXML] cd_common_bg_00.xml:17：事件半圆渐隐底；Toast 不提供图标，不加载图标素材。
+    // [GameXML] cd_common_bg_00.xml:17: event half-circle backdrop; Toasts offer no icon, so no icon asset is loaded.
+    ui::ReadUiTextureCrop(m_wicFactory,mod,IDR_TEX_COMMON_BG_00,{257,257,254,254},m_nativeGlowPixels[15]);
+    // [GameXML] cd_common_pattern_00.xml:26,27,34,35：事件横竖装饰线，保留原始 RGBA。
+    // [GameXML] cd_common_pattern_00.xml:26,27,34,35: event horizontal and vertical rules, retaining original RGBA.
+    ui::ReadUiTextureCrop(m_wicFactory,mod,IDR_TEX_PATTERN_00,{53,1020,50,1},m_nativeGlowPixels[16]);
+    ui::ReadUiTextureCrop(m_wicFactory,mod,IDR_TEX_PATTERN_00,{1,1016,100,2},m_nativeGlowPixels[17]);
+    ui::ReadUiTextureCrop(m_wicFactory,mod,IDR_TEX_PATTERN_00,{1018,1,1,50},m_nativeGlowPixels[18]);
+    ui::ReadUiTextureCrop(m_wicFactory,mod,IDR_TEX_PATTERN_00,{1010,1,2,100},m_nativeGlowPixels[19]);
+
     const auto nativeProps = D2D1::BitmapProperties(D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
     // [GameCSS] keyguide.css:336：一次预乘，绘制图标时复用，不影响计时器的白色进度纹理。
     // [GameCSS] keyguide.css:336: precompute multiply once for icons without affecting the timer's white progress texture.
@@ -638,6 +643,18 @@ void OverlayAssets::DrawNativeGlow(ID2D1RenderTarget* dc, NativeGlow kind, const
             gradient=ui::shader::QuantizeMaskGradient(ui::shader::MaskGradientDirection::Right,float(width),float(height),1,600,100,1,.3f);
         else if (kind==NativeGlow::RowFocus)
             gradient=ui::shader::QuantizeMaskGradient(ui::shader::MaskGradientDirection::Right,float(width),float(height),1,635.625366f,1,.5f,.1f);
+        // [GameCSS] alertsystemview.css:41,46,109-113：事件底板与装饰线沿各自节点坐标计算遮罩。
+        // [GameCSS] alertsystemview.css:41,46,109-113: event background and rules compute masks in their own node coordinates.
+        if (kind==NativeGlow::EventGradation)
+            gradient=ui::shader::QuantizeMaskGradient(ui::shader::MaskGradientDirection::Left,float(width),float(height),1,100);
+        else if (kind==NativeGlow::EventTextLine)
+            gradient=ui::shader::QuantizeMaskGradient(ui::shader::MaskGradientDirection::Right,200,float(height),1,60);
+        else if (kind>=NativeGlow::EventLine1) {
+            const bool vertical=kind==NativeGlow::EventLine4 || kind==NativeGlow::EventLine5;
+            gradient=ui::shader::QuantizeMaskGradient(kind==NativeGlow::EventLine4 ? ui::shader::MaskGradientDirection::None :
+                vertical ? ui::shader::MaskGradientDirection::Horizontal : ui::shader::MaskGradientDirection::Vertical,
+                float(width),float(height),1,kind==NativeGlow::EventLine2 ? 30.0f : 20.0f);
+        }
         // [GameHTML] settingsview.html:35 的原生行宽为 1000；窄虚拟键是项目扩展，复用该模板归一化渐变。
         // [GameHTML] settingsview.html:35 sets native rows to 1000; compact virtual keys are a project extension reusing that template's normalized gradient.
         // 原生有符号宽度打包的溢出行为未确认；不得把不支持的宽度变成全透明按钮。
@@ -662,6 +679,35 @@ void OverlayAssets::DrawNativeGlow(ID2D1RenderTarget* dc, NativeGlow kind, const
             } else if (kind == NativeGlow::TabLight) {
                 color = sample(m_nativeGlowPixels[5],px/240,(py-80)/160,false);
                 color[0] *= 175.0f/255; color[1] *= 229.0f/255;
+            } else if (kind>=NativeGlow::EventGradation) {
+                // [GameCSS] alertsystemview.css:41：黑色半圆渐隐底。
+                // [GameCSS] alertsystemview.css:41: black half-circle backdrop.
+                if (kind==NativeGlow::EventGradation) {
+                    color=sample(m_nativeGlowPixels[15],px/width,py/height,false);
+                    color[0]=color[1]=color[2]=0;
+                    mask=gradient ? ui::shader::SampleMaskGradient(*gradient,px/width,py/height) : 0;
+                } else {
+                    // [GameCSS] cdcommon.css:48-51,109；alertsystemview.css:46,109-113：文字线白色，背景装饰线 #222325，原生尺寸平铺。
+                    // [GameCSS] cdcommon.css:48-51,109; alertsystemview.css:46,109-113: white text rule, #222325 background rules and native-size tiling.
+                    const unsigned index=kind==NativeGlow::EventLine1 ? 16 : kind==NativeGlow::EventLine4 ? 18 : kind==NativeGlow::EventLine5 ? 19 : 17;
+                    const auto& pixels=m_nativeGlowPixels[index];
+                    color=sample(pixels,px/pixels.width,py/pixels.height,true);
+                    const bool textLine=kind==NativeGlow::EventTextLine;
+                    color[0]*=(textLine ? 240.0f : 37.0f)/255;
+                    color[1]*=(textLine ? 240.0f : 35.0f)/255;
+                    color[2]*=(textLine ? 246.0f : 34.0f)/255;
+                    mask=gradient ? ui::shader::SampleMaskGradient(*gradient,px/width,py/height) : 0;
+                }
+            } else if (kind>=NativeGlow::ToastShort0) {
+                // [GameHTML] alertsystemoverview.html:15-16：20×30 与 28×38 平铺，multiply #181818，title_bg_07 遮罩。
+                // [GameHTML] alertsystemoverview.html:15-16: 20x30 and 28x38 tiling, multiply #181818, title_bg_07 mask.
+                // [GameCSS] alertsystemview.css:889：面板标签 multiply #1c1c1c；水墨着色器未重现，只使用原始标签。
+                // [GameCSS] alertsystemview.css:889: panel label multiply #1c1c1c; the ink shader is not reproduced, only the original label is used.
+                const bool panel=kind==NativeGlow::ToastPanel, second=kind==NativeGlow::ToastShort1;
+                color=panel ? sample(m_nativeGlowPixels[14],px/width,py/height,false) :
+                    sample(m_nativeGlowPixels[second ? 12 : 11],px/(second ? 28 : 20),py/(second ? 38 : 30),true);
+                for (int c=0;c<3;++c) color[c]*=(panel ? 28.0f : 24.0f)/255;
+                mask=panel ? 1.0f : sample(m_nativeGlowPixels[13],px/width,py/height,false)[3];
             } else if (kind>=NativeGlow::RowBase) {
                 // [GameHTML] settingsview.html:66,69；[GameCSS] templatecommon.css:1535：背景使用墨纹 RGBA，斜纹使用墨纹 alpha 作遮罩。
                 // [GameHTML] settingsview.html:66,69; [GameCSS] templatecommon.css:1535: backgrounds use ink RGBA, while the diagonal uses ink alpha as its mask.

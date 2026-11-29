@@ -2,6 +2,10 @@
 
 The API uses a C compatible function table. A mod can call this table directly or use the [C++ client](Cpp.md). Both approaches use API version 1 and the same registered mod state.
 
+For BSX Lua scripts, [BSX Lua Integration](BSX-Lua.md) describes the recommended shared UI and settings service route, a Safe tier panel example, and optional direct Native FFI calls.
+
+The public SDK uses the MIT License. Independent mods can use their own license, including proprietary terms.
+
 ## 1. Connect to the host
 
 Wait until CrimsonModMenu.asi is loaded, then resolve CrimsonModMenu_GetApi. Perform this work during normal mod initialization after the module loader has completed its callbacks.
@@ -12,7 +16,7 @@ Wait until CrimsonModMenu.asi is loaded, then resolve CrimsonModMenu_GetApi. Per
 | out_api | Writable storage for CrimsonModMenuApiV1 |
 | out_size | sizeof(CrimsonModMenuApiV1) |
 
-A result of 1 supplies the function table. Check that api_version is 1 and struct_size matches sizeof(CrimsonModMenuApiV1). A result of 0 means the request needs a supported version, a valid output pointer, or sufficient storage. Retry connection after a delayed host load.
+A result of 1 supplies the table and reports its copied size in struct_size. Zero initialize the table, validate API version 1 and the complete member prefix described in [Versions](Versions.md), then use CRIMSON_API_HAS for any feature you require. The C++ Client performs validation during Connect. A result of 0 leaves the destination unchanged; verify the version, destination and capacity. Retry connection after a delayed host load.
 
 Keep the table while the host remains loaded. Acquire a fresh table after the host reloads.
 
