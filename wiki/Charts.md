@@ -17,17 +17,17 @@ set_item_chart(mod_id, tab_key, item_key, chart) copies the complete description
 | struct_size | sizeof(CrimsonChart) |
 | kind | CRIMSON_CHART_LINE, CRIMSON_CHART_AREA or CRIMSON_CHART_BARS |
 | flags | CRIMSON_CHART_FIXED_Y_MIN and CRIMSON_CHART_FIXED_Y_MAX; an unset bound scales to the data |
-| height_rows | Chart height in standard rows, 1 to 8; zero means 3 |
+| height_rows | Chart height in standard rows, 1 to CRIMSON_CHART_MAX_HEIGHT_ROWS (8); zero means CRIMSON_CHART_DEFAULT_HEIGHT_ROWS (3) |
 | y_min, y_max | Fixed bounds, used only with their flag; they must be finite, and y_min below y_max when both are fixed |
 | value_format | Empty, or one %f or %g conversion with an optional single-digit precision, such as "%.1f ms"; "%%" prints a percent sign |
-| series, series_count | 1 to 4 CrimsonChartSeries entries |
+| series, series_count | 1 to CRIMSON_CHART_MAX_SERIES (4) CrimsonChartSeries entries |
 | reserved | Set to zero |
 
 | CrimsonChartSeries field | Meaning |
 | --- | --- |
 | label | UTF-8 legend label, up to 128 bytes; may be empty |
 | values, value_count | Initial samples, oldest first; values may be null when value_count is zero |
-| capacity | Ring buffer size, 1 to 512; zero means the larger of 120 and value_count, at most 512 |
+| capacity | Ring buffer size, 1 to CRIMSON_CHART_MAX_POINTS (512); zero means the larger of CRIMSON_CHART_DEFAULT_POINTS (120) and value_count, at most CRIMSON_CHART_MAX_POINTS |
 | color | RGBA line color; zero alpha selects the menu palette, using game gold, trade blue, unique item orange and management green |
 | reserved | Set to zero |
 
