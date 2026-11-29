@@ -342,6 +342,10 @@ bool OverlayAssets::LoadResources(ID2D1RenderTarget* dc, HMODULE module) {
                                                               100.0f, 0.0f, 350u, 1u);
         m_knowledgeDecoLineVertical = CreateMaskedMaterial(dc, noise02Alpha, true, nullptr, 0.05f, &lineTint,
                                                             0.0f, 50.0f, 1u, 300u);
+        // [GameCSS] knowledgepanel2.css:192 无图变体的竖线只有 180px 高，渐隐宽度仍是 50px。
+        // [GameCSS] knowledgepanel2.css:192 the image-less vertical line is 180px tall while the fade stays 50px.
+        m_knowledgeDecoLineVerticalShort = CreateMaskedMaterial(dc, noise02Alpha, true, nullptr, 0.05f, &lineTint,
+                                                                0.0f, 50.0f, 1u, 180u);
     }
 
     // 预生成页签激活半圆斜纹暖金平铺画刷（tabbar.css: diagonal_01_alpha × #ffe7c4, background-size 35px）
@@ -633,6 +637,7 @@ void OverlayAssets::ReleaseResources() {
     SafeRelease(&m_knowledgeNoiseCircle);
     SafeRelease(&m_knowledgeDecoLineHorizontal);
     SafeRelease(&m_knowledgeDecoLineVertical);
+    SafeRelease(&m_knowledgeDecoLineVerticalShort);
     // 先释放图集位图
     // Release the atlas bitmaps first
     for (ID2D1Bitmap*& bmp : m_atlases) {

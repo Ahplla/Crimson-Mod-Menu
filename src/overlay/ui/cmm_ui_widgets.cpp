@@ -1837,9 +1837,16 @@ constexpr float kKnowledgeDecoLineHorWidth = 350.0f;
 constexpr float kKnowledgeDecoLineVerLeft = -18.0f;
 constexpr float kKnowledgeDecoLineVerTop = 345.0f;
 constexpr float kKnowledgeDecoLineVerHeight = 300.0f;
-// [GameCSS] knowledgepanel2.css:160 与 176：图片底 330 与标题牌 top: 350 之间的 20px 间距。
-// [GameCSS] knowledgepanel2.css:160 and 176: 20px between the image bottom at 330 and the title plaque at 350.
-constexpr float kKnowledgeImageGap = 20.0f;
+// [GameCSS] knowledgepanel2.css:160、176 #KnowledgeInfoTitleWrap margin-top: 30px 加 top: 350px：图片底 330 到标题牌 380 共 50px。
+// [GameCSS] knowledgepanel2.css:160, 176 #KnowledgeInfoTitleWrap margin-top: 30px plus top: 350px puts the plaque at 380, 50px below the image bottom at 330.
+constexpr float kKnowledgeTitleOffsetWithImage = 50.0f;
+// [GameCSS] knowledgepanel2.css:161 .knowledge-info-wrap-no-image top: 0px：无图变体只留 margin-top: 30px。
+// [GameCSS] knowledgepanel2.css:161 .knowledge-info-wrap-no-image top: 0px: the image-less variant keeps only the 30px margin.
+constexpr float kKnowledgeTitleOffsetNoImage = 30.0f;
+// [GameCSS] knowledgepanel2.css:192 #TooltipInfoDecoLineVer.knowledge-info-no-image：left -18px、top 0px、1×180px。
+// [GameCSS] knowledgepanel2.css:192 #TooltipInfoDecoLineVer.knowledge-info-no-image: left -18px, top 0px, 1x180px.
+constexpr float kKnowledgeNoImageLineTop = 0.0f;
+constexpr float kKnowledgeNoImageLineHeight = 180.0f;
 // [GameCSS] knowledgepanel2.css:175 #KnowledgeInfoTitleBg background-size: 480px 68px、repeat-y、left: -18px。
 // [GameCSS] knowledgepanel2.css:175 #KnowledgeInfoTitleBg background-size: 480px 68px, repeat-y, left: -18px.
 constexpr float kKnowledgeTitleBgWidth = 480.0f;
@@ -1908,9 +1915,13 @@ void LayoutKnowledgePanel(UiTheme& theme, const ViewportMetrics& vp, InputDevice
     // [GameCSS] knowledgepanel2.css:179 标题 margin-top: 3px、margin-bottom: 5px 合为 8px 行盒。
     // [GameCSS] knowledgepanel2.css:179 title margins of 3px and 5px combine into an 8px line box.
     const float titleBlock = titleHeight + 8.0f;
+    // 描述牌相对标题牌顶部还要再下移 margin-top: 5px，面板高度必须计入这一段。
+    // The description plaque sits another 5px margin-top below the title wrap, so the panel height has to include it.
+    constexpr float kKnowledgeDescriptionOffset = 5.0f;
+    const float titleOffset = layout.hasImage ? kKnowledgeTitleOffsetWithImage : kKnowledgeTitleOffsetNoImage;
     const float contentHeight = kKnowledgePanelPaddingTop +
-        (layout.hasImage ? kKnowledgeImageBox + kKnowledgeImageGap : 0.0f) +
-        kKnowledgeCategoryBands + titleBlock + plaqueHeight + kKnowledgePanelPaddingBottom;
+        (layout.hasImage ? kKnowledgeImageBox : 0.0f) + titleOffset +
+        titleBlock + kKnowledgeDescriptionOffset + plaqueHeight + kKnowledgePanelPaddingBottom;
     const float panelHeight = contentHeight + kKnowledgeActionBar;
     const float top = std::max(20.0f, std::floor((vp.ContentHeight() - panelHeight) * 0.5f));
     const float left = std::floor((vp.viewW - kKnowledgePanelWidth) * 0.5f);
@@ -1933,17 +1944,20 @@ void LayoutKnowledgePanel(UiTheme& theme, const ViewportMetrics& vp, InputDevice
                         std::floor(y + (kKnowledgeImageBox - height) * 0.5f), 0.0f, 0.0f};
         layout.image.right = layout.image.left + width;
         layout.image.bottom = layout.image.top + height;
-        y += kKnowledgeImageBox + kKnowledgeImageGap;
+        y += kKnowledgeImageBox;
     }
-    layout.category = {contentLeft + kKnowledgeCategoryOffsetX, y,
-                       contentLeft + kKnowledgeCategoryOffsetX + kKnowledgeTitleWidth, y + kKnowledgeCategoryBands};
-    y += kKnowledgeCategoryBands;
-    layout.title = {contentLeft, y + 3.0f,
-                    contentLeft + kKnowledgeTitleWidth - kKnowledgeTitleRightMargin, y + titleHeight};
-    y = layout.title.bottom + 5.0f;
-    // [GameCSS] knowledgepanel2.css:173 描述牌与标题之间沿用 margin-top: 5px。
-    // [GameCSS] knowledgepanel2.css:173 the description plaque keeps its 5px margin-top below the title.
-    const float plaqueTop = y + 5.0f;
+    const float titleTop = y + titleOffset;
+    // [GameCSS] knowledgepanel2.css:177 分类小标题以 top: -32px 贴在标题牌上方，不占流式高度。
+    // [GameCSS] knowledgepanel2.css:177 the category caption sits 32px above the plaque and takes no flow height.
+    layout.category = {contentLeft + kKnowledgeCategoryOffsetX, titleTop - kKnowledgeCategoryBands,
+                       contentLeft + kKnowledgeCategoryOffsetX + kKnowledgeTitleWidth, titleTop};
+    // [GameCSS] knowledgepanel2.css:179 标题在标题牌内再下移 margin-top: 3px。
+    // [GameCSS] knowledgepanel2.css:179 the title starts 3px margin-top below the plaque top.
+    layout.title = {contentLeft, titleTop + 3.0f,
+                    contentLeft + kKnowledgeTitleWidth - kKnowledgeTitleRightMargin, titleTop + 3.0f + titleHeight};
+    // [GameCSS] knowledgepanel2.css:173 描述牌与标题牌之间沿用 margin-top: 5px。
+    // [GameCSS] knowledgepanel2.css:173 the description plaque keeps its 5px margin-top below the title wrap.
+    const float plaqueTop = titleTop + titleBlock + kKnowledgeDescriptionOffset;
     const float plaqueLeft = contentLeft + kKnowledgePlaqueOffsetX;
     layout.description = {plaqueLeft, plaqueTop, plaqueLeft + kKnowledgePlaqueWidth, plaqueTop + plaqueHeight};
     // [GameCSS] knowledgepanel2.css:174 只有 padding-left: 10px，右缘直接贴牌面内边界。
@@ -1974,12 +1988,12 @@ void RenderKnowledgePanel(const RenderContext& ctx, const ModalActionBar& bar,
     ID2D1RenderTarget* dc = ctx.dc;
     // [GameHTML] knowledgepanel2.html:417-423：装饰线、水墨底、图片按 DOM 顺序由下往上绘制。
     // [GameHTML] knowledgepanel2.html:417-423: deco lines, ink plate and image draw bottom up in DOM order.
+    const auto drawMaterial = [&](ID2D1Bitmap* material, const D2D1_RECT_F& dest) {
+        if (material) dc->DrawBitmap(material, dest, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR);
+    };
     if (layout.hasImage) {
         const float columnLeft = layout.panel.left + kKnowledgePanelPaddingLeft;
         const float columnTop = layout.imageBox.top;
-        const auto drawMaterial = [&](ID2D1Bitmap* material, const D2D1_RECT_F& dest) {
-            if (material) dc->DrawBitmap(material, dest, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR);
-        };
         // [GameCSS] templatecommon.css:589 纵向装饰线；knowledgepanel2.css:194 覆盖为 left: -18px、top: 470px、height: 300px。
         // [GameCSS] templatecommon.css:589 vertical deco line; knowledgepanel2.css:194 overrides to left: -18px, top: 470px, height: 300px.
         const float verLeft = columnLeft + kKnowledgeDecoLineVerLeft;
@@ -2001,6 +2015,14 @@ void RenderKnowledgePanel(const RenderContext& ctx, const ModalActionBar& bar,
         // [GameCSS] knowledgepanel2.css:163 水墨底：330px 方框，紧贴图片下方铺开。
         // [GameCSS] knowledgepanel2.css:163 ink plate: a 330px box that sits directly behind the image.
         drawMaterial(assets.KnowledgeInkPlate(), layout.imageBox);
+    } else {
+        // [GameCSS] knowledgepanel2.css:192 无图变体保留左侧竖装饰线：列左 -18px、高 180px、上下 50px 渐隐。
+        // [GameCSS] knowledgepanel2.css:192 the image-less variant keeps its left vertical line: -18px from the column, 180px tall with 50px end fades.
+        const float columnLeft = layout.panel.left + kKnowledgePanelPaddingLeft;
+        const float lineLeft = columnLeft + kKnowledgeDecoLineVerLeft;
+        const float lineTop = layout.panel.top + kKnowledgePanelPaddingTop + kKnowledgeNoImageLineTop;
+        drawMaterial(assets.KnowledgeDecoLineVerticalShort(),
+            {lineLeft, lineTop, lineLeft + 1.0f, lineTop + kKnowledgeNoImageLineHeight});
     }
     // [GameCSS] knowledgepanel2.css:164 .knowledge-info-image：上下各 10px 线性渐隐，中间保持原样。
     // [GameCSS] knowledgepanel2.css:164 .knowledge-info-image: 10px linear fade at the top and bottom while the middle stays intact.

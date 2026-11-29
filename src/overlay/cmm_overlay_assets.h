@@ -94,6 +94,9 @@ public:
     // [GameCSS] templatecommon.css:589：纵向装饰线（噪点 × #f6f0f0、5%，上下 50px 渐隐）。
     // [GameCSS] templatecommon.css:589: vertical deco line (noise x #f6f0f0 at 5%, 50px fade at both ends).
     ID2D1Bitmap* KnowledgeDecoLineVertical() const { return m_knowledgeDecoLineVertical; }
+    // [GameCSS] knowledgepanel2.css:192：无图变体的左侧竖装饰线（同上，1×180px、上下 50px 渐隐）。
+    // [GameCSS] knowledgepanel2.css:192: left vertical line of the image-less variant (same rules, 1x180px with a 50px fade at both ends).
+    ID2D1Bitmap* KnowledgeDecoLineVerticalShort() const { return m_knowledgeDecoLineVerticalShort; }
     enum class NativeGlow { Keyguide, TabHover, TabFocus, TabLight, TabLine, TabHoverLine, TabFocusLine, ModalBackground, ModalLine, ModalDotsTop, ModalDotsBottom, RowBase, RowDiagonal, RowFocus, ToastShort0, ToastShort1, ToastPanel, EventGradation, EventTextLine, EventLine1, EventLine2, EventLine3, EventLine4, EventLine5 };
     // [GameCSS] keyguide.css:319、tabbar.css:68,77,80：复用原始纹理合成和缓存，保留 RGB、mask 与 multiply。
     // [GameCSS] keyguide.css:319, tabbar.css:68,77,80: share original texture composition and caching, preserving RGB, masks and multiply.
@@ -145,6 +148,7 @@ private:
     ID2D1Bitmap* m_knowledgeNoiseCircle = nullptr;
     ID2D1Bitmap* m_knowledgeDecoLineHorizontal = nullptr;
     ID2D1Bitmap* m_knowledgeDecoLineVertical = nullptr;
+    ID2D1Bitmap* m_knowledgeDecoLineVerticalShort = nullptr;
     // 页签辉光平铺位图
     // Tab-glow tile bitmap
     ID2D1Bitmap* m_tabGlowTile = nullptr;
