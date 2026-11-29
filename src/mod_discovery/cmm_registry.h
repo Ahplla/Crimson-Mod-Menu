@@ -93,6 +93,9 @@ struct ItemIcon {
 struct RegisteredItem {
     std::uint32_t presentation = 0;
     std::shared_ptr<const ItemIcon> icon;
+    // 模组通过扩展导出设置的简短悬停提示（UTF-8），与右侧详情说明相互独立。
+    // Short hover hint (UTF-8) set through the extension export, independent of the details-panel description.
+    std::string tooltip;
     // 唯一键
     // Unique key
     std::string              key;
@@ -291,6 +294,7 @@ struct RegisteredMod {
     std::unordered_map<std::string, std::uint32_t> item_presentations;
     std::unordered_map<std::string, std::shared_ptr<const ItemIcon>> item_icons;
     std::size_t item_icon_bytes = 0;
+    std::unordered_map<std::string, std::string> item_tooltips;
     // 模组唯一 ID
     // Unique mod ID
     std::string                  mod_id;
@@ -493,6 +497,7 @@ public:
     bool HasToastWork() const;
     ToastFrame GetToastFrame(uint64_t now);
     bool SetItemChart(const std::string& mod_id, const std::string& tab, const std::string& item, const CrimsonChart* chart);
+    bool SetItemTooltip(const std::string& mod_id, const std::string& tab, const std::string& item, const char* utf8_text);
     int OverlayState(const std::string& mod_id, const std::string& layer_id) const;
     bool SetTableCellStyles(const std::string& mod_id, const std::string& tab_key,
         const std::string& item_key, const CrimsonTableCellStyle* styles, std::uint32_t count);

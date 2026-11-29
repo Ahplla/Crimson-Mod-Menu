@@ -1,6 +1,6 @@
 # API Index
 
-The v1 table contains api_version, struct_size, and the following 47 operations. Return values of int generally use 1 for success and 0 for an unsuccessful request. State queries, text sizes, handles, and bitmasks have the specific meanings listed here.
+The v1 table contains api_version, struct_size, and the following 48 operations. Return values of int generally use 1 for success and 0 for an unsuccessful request. State queries, text sizes, handles, and bitmasks have the specific meanings listed here.
 
 ## Function table
 
@@ -53,6 +53,7 @@ The v1 table contains api_version, struct_size, and the following 47 operations.
 | ui_sound_event_name | const char* | uint32_t sound | [Audio](Audio.md) |
 | update_toast | int | const char* mod_id, CrimsonToastHandle handle, const CrimsonToast* toast | [Toasts](Toasts.md) |
 | dismiss_toast | int | const char* mod_id, CrimsonToastHandle handle | [Toasts](Toasts.md) |
+| set_item_tooltip | int | const char* mod_id, const char* tab_key, const char* item_key, const char* utf8_text | [Tooltips](Tooltips.md) |
 
 Use CRIMSON_API_HAS to check an operation against the returned table size before calling it. [Versions](Versions.md) explains shorter version 1 tables and ownership.
 

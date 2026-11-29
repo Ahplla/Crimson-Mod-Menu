@@ -3072,6 +3072,7 @@ int BenchmarkMenuScrolling();
 int TestControlRefinements();
 int TestChartControl();
 int TestToasts();
+int TestRowTooltips();
 int TestCloseEscapeIsolation();
 int TestCaptureLifecycle();
 int TestMethodHookPool();
@@ -3168,6 +3169,7 @@ int main() {
     if (RunPreparedTest(TestControlRefinements) != 0) return 1;
     if (RunPreparedTest(TestChartControl) != 0) return 1;
     if (RunPreparedTest(TestToasts) != 0) return 1;
+    if (RunPreparedTest(TestRowTooltips) != 0) return 1;
     if (std::getenv("CMM_TEST_NATIVE_ONLY")) return 0;
     if (RunPreparedTest(TestImeTextStore) != 0) return 1;
     if (RunPreparedTest(TestUnifiedTextEditor) != 0) return 1;
