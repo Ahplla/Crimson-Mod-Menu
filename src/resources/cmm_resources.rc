@@ -42,36 +42,38 @@ END
 
 ; 游戏原生 UI 图集（编译时直接内嵌至 ASI 文件）
 ; Native game UI textures (embedded into the ASI file at compile time)
-; PNG 保留原始尺寸和 alpha；轻度压缩的 RGB 误差最多为 2，DDS 转换以 Windows WIC 解码结果为准。
-; PNGs preserve original dimensions and alpha; mild RGB compression has maximum error 2, and DDS conversion uses Windows WIC decoded pixels.
-IDR_TEX_COMMON_BG_00     RCDATA "textures/cd_common_bg_00.png"
-IDR_TEX_KEYGUIDE_00      RCDATA "textures/cd_icon_keyguide_00.png"
-IDR_TEX_KEYGUIDE_01      RCDATA "textures/cd_icon_keyguide_01.png"
-IDR_TEX_ICON_COMMON_00   RCDATA "textures/cd_icon_common_00.png"
-IDR_TEX_ITEMSLOT_00      RCDATA "textures/cd_itemslot_00.png"
-IDR_TEX_PATTERN_00       RCDATA "textures/cd_common_pattern_00.png"
-IDR_TEX_MAINMENU_DIMMED  RCDATA "textures/cd_commonimage_mainmenu_dimmed.png"
-IDR_TEX_CURSOR_DEFAULT   RCDATA "textures/cd_common_mouse_cursor_normal.png"
-IDR_TEX_COMMON_00        RCDATA "textures/cd_common_00.png"
-IDR_TEX_NOISE_DARK       RCDATA "textures/tex_noise_dark.png"
-IDR_TEX_NOISE_GAUGEBACK  RCDATA "textures/tex_noise_gaugeback.png"
-IDR_TEX_DIAG_BAND        RCDATA "textures/tex_diag_band.png"
-IDR_TEX_INK_ROW          RCDATA "textures/tex_ink_row.png"
+; 内嵌图片为 WebP（有损 q90，alpha 无损），由 scripts/build-textures.py 从游戏原始素材重新生成；
+; WIC 不支持 WebP，运行时由仓库内嵌的 libwebp 解码器（third_party/libwebp）读取。
+; Embedded images are WebP (lossy q90, lossless alpha) regenerated from the retail game assets by scripts/build-textures.py;
+; WIC cannot read WebP, so the vendored libwebp decoder (third_party/libwebp) handles them at runtime.
+IDR_TEX_COMMON_BG_00     RCDATA "textures/cd_common_bg_00.webp"
+IDR_TEX_KEYGUIDE_00      RCDATA "textures/cd_icon_keyguide_00.webp"
+IDR_TEX_KEYGUIDE_01      RCDATA "textures/cd_icon_keyguide_01.webp"
+IDR_TEX_ICON_COMMON_00   RCDATA "textures/cd_icon_common_00.webp"
+IDR_TEX_ITEMSLOT_00      RCDATA "textures/cd_itemslot_00.webp"
+IDR_TEX_PATTERN_00       RCDATA "textures/cd_common_pattern_00.webp"
+IDR_TEX_MAINMENU_DIMMED  RCDATA "textures/cd_commonimage_mainmenu_dimmed.webp"
+IDR_TEX_CURSOR_DEFAULT   RCDATA "textures/cd_common_mouse_cursor_normal.webp"
+IDR_TEX_COMMON_00        RCDATA "textures/cd_common_00.webp"
+IDR_TEX_NOISE_DARK       RCDATA "textures/tex_noise_dark.webp"
+IDR_TEX_NOISE_GAUGEBACK  RCDATA "textures/tex_noise_gaugeback.webp"
+IDR_TEX_DIAG_BAND        RCDATA "textures/tex_diag_band.webp"
+IDR_TEX_INK_ROW          RCDATA "textures/tex_ink_row.webp"
 
 ; [GameCSS] gamecommon.css:949-960；[GameMaterial] uimaterialparameters.xml:2：保留完整四通道，运行时按绿色通道采样。
 ; [GameCSS] gamecommon.css:949-960; [GameMaterial] uimaterialparameters.xml:2: retain all four channels and sample green at runtime.
-IDR_TEX_MATERIAL_NOISE_COMMON RCDATA "textures/material_noise_common.png"
+IDR_TEX_MATERIAL_NOISE_COMMON RCDATA "textures/material_noise_common.webp"
 
 ; 原创透明功能贴图；[GameCSS] keyguide.css:96 与 settingsview.css:40-45 为风格参考。
 ; Original transparent function textures; [GameCSS] keyguide.css:96 and settingsview.css:40-45 are style references.
-IDR_TEX_FUNCTION_ICONS RCDATA "textures/cmm_function_icons.png"
+IDR_TEX_FUNCTION_ICONS RCDATA "textures/cmm_function_icons.webp"
 ; [GameCSS] tabbar.css:80：原生聚焦光晕图集。
 ; [GameCSS] tabbar.css:80: native focus-light atlas.
-IDR_TEX_ITEMQUICKSLOT_03 RCDATA "textures/cd_hud_itemquickslot_03.png"
+IDR_TEX_ITEMQUICKSLOT_03 RCDATA "textures/cd_hud_itemquickslot_03.webp"
 
 ; [GameXML] cd_image_playguideimage.xml:283；[GameCSS] cdcommon_font.css:12、cdcommon.css:122：SVG 重绘的 Ahplla 图标，离线烘焙透明遮罩。
 ; [GameXML] cd_image_playguideimage.xml:283; [GameCSS] cdcommon_font.css:12, cdcommon.css:122: SVG redraw of Ahplla's icon with an offline-baked transparent mask.
-IDR_TEX_ABOUT_ICON RCDATA "textures/cmm_mod_menu.png"
+IDR_TEX_ABOUT_ICON RCDATA "textures/cmm_mod_menu.webp"
 
 ; CDKit 从 soundcommon/windows 的原生 UI 音库解码；保留原始 PCM，音高与增益由播放层应用。
 ; CDKit decodes native UI banks from soundcommon/windows; retain original PCM and apply pitch and gain during playback.
@@ -89,14 +91,14 @@ IDR_TEX_ABOUT_ICON RCDATA "textures/cmm_mod_menu.png"
 
 ; [GameXML] cd_ink_bg_03.xml:2：Toast 墨迹标签
 ; [GameXML] cd_ink_bg_03.xml:2: Toast ink label, copyright Pearl Abyss.
-IDR_TEX_TOAST_INK_LABEL RCDATA "textures/tex_toast_ink_label.png"
+IDR_TEX_TOAST_INK_LABEL RCDATA "textures/tex_toast_ink_label.webp"
 
 ; [GameCSS] knowledgepanel2.css:163、170：知识弹窗图片背后的水墨底与圆噪点装饰
 ; [GameCSS] knowledgepanel2.css:163,170: the ink plate and noise circle behind the knowledge popup image, copyright Pearl Abyss.
-IDR_TEX_KNOWLEDGE_INK_MASK RCDATA "textures/cd_ink_tooltip_mask_04.png"
-IDR_TEX_KNOWLEDGE_CHARACTER_BG RCDATA "textures/cd_knowledgeimage_character_bg.png"
-IDR_TEX_TOOLTIP_DECOLINE RCDATA "textures/cd_tooltip_decoline_00.png"
+IDR_TEX_KNOWLEDGE_INK_MASK RCDATA "textures/cd_ink_tooltip_mask_04.webp"
+IDR_TEX_KNOWLEDGE_CHARACTER_BG RCDATA "textures/cd_knowledgeimage_character_bg.webp"
+IDR_TEX_TOOLTIP_DECOLINE RCDATA "textures/cd_tooltip_decoline_00.webp"
 
 ; [GameCSS] templatecommon.css:1893：轮盘环底暗盘
 ; [GameCSS] templatecommon.css:1893: the ring wash behind the wheel, copyright Pearl Abyss.
-IDR_TEX_ITEMQUICKSLOT_WASH RCDATA "textures/cd_hud_itemquickslot_bg_00.png"
+IDR_TEX_ITEMQUICKSLOT_WASH RCDATA "textures/cd_hud_itemquickslot_bg_00.webp"

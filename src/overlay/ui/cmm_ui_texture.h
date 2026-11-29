@@ -1,11 +1,14 @@
 #pragma once
 
+#include "cmm_ui_webp.h"
+
 #include <d2d1.h>
 #include <wincodec.h>
 #include <wrl/client.h>
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <vector>
 
 namespace cmm::ui {
@@ -27,6 +30,25 @@ inline bool ReadUiTextureCrop(IWICImagingFactory* wic, HMODULE module, int resou
     auto* bytes = handle ? static_cast<BYTE*>(LockResource(handle)) : nullptr;
     const DWORD size = SizeofResource(module, resource);
     if (!bytes || !size) return false;
+    // 内嵌素材以 WebP 存放，WIC 不支持该格式，先走 libwebp；裁剪语义与 WIC 分支完全一致。
+    // Embedded assets are WebP, which WIC does not support, so try libwebp first; the crop semantics match the WIC branch.
+    std::uint32_t webpWidth = 0;
+    std::uint32_t webpHeight = 0;
+    std::vector<std::uint8_t> webpPixels;
+    if (IsWebpImage(bytes, size)) {
+        if (!DecodeWebpBgra(bytes, size, webpWidth, webpHeight, webpPixels)) return false;
+        if (crop.X < 0 || crop.Y < 0 || crop.X + crop.Width > static_cast<INT>(webpWidth) ||
+            crop.Y + crop.Height > static_cast<INT>(webpHeight)) return false;
+        output.width = static_cast<UINT>(crop.Width);
+        output.height = static_cast<UINT>(crop.Height);
+        output.bgra.resize(std::size_t(output.width) * output.height * 4);
+        for (UINT row = 0; row < output.height; ++row) {
+            const auto* source = webpPixels.data() +
+                (std::size_t(crop.Y + static_cast<INT>(row)) * webpWidth + static_cast<std::size_t>(crop.X)) * 4;
+            std::memcpy(output.bgra.data() + std::size_t(row) * output.width * 4, source, std::size_t(output.width) * 4);
+        }
+        return true;
+    }
     using Microsoft::WRL::ComPtr;
     ComPtr<IWICStream> stream;
     ComPtr<IWICBitmapDecoder> decoder;

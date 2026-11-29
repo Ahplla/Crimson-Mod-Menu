@@ -106,6 +106,7 @@ target_include_directories(cmm_unit_tests PRIVATE
 # 链接与宿主相同的系统库
 # Link the same system libraries as the host
 target_link_libraries(cmm_unit_tests PRIVATE
+    cmm_libwebpdecoder
     d3d12
     d3d11
     dxgi

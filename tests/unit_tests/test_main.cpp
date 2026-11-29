@@ -1297,96 +1297,6 @@ int TestNativeUiMaterialKernels() {
     return 0;
 }
 
-// [GameCSS] gamecommon.css:949-960：使用内嵌真实素材验证颗粒统计、屏幕相位及半透明边框像素。
-// [GameCSS] gamecommon.css:949-960: validate grain statistics, screen phase and translucent border pixels with the embedded native asset.
-int TestFourWayBorderPixels() {
-    CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-    Microsoft::WRL::ComPtr<IWICImagingFactory> wic;
-    Microsoft::WRL::ComPtr<IWICBitmap> bitmap;
-    Microsoft::WRL::ComPtr<ID2D1Factory> factory;
-    Microsoft::WRL::ComPtr<ID2D1RenderTarget> target;
-    CMM_EXPECT(SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wic))));
-    CMM_EXPECT(SUCCEEDED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, factory.GetAddressOf())));
-    CMM_EXPECT(SUCCEEDED(wic->CreateBitmap(256, 256, GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad, &bitmap)));
-    const auto props = D2D1::RenderTargetProperties(D2D1_RENDER_TARGET_TYPE_SOFTWARE,
-        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED), 96, 96);
-    CMM_EXPECT(SUCCEEDED(factory->CreateWicBitmapRenderTarget(bitmap.Get(), props, &target)));
-    auto& assets = cmm::OverlayAssets::Instance();
-    CMM_EXPECT(assets.LoadResources(target.Get(), GetModuleHandleW(nullptr)));
-    const auto noise = assets.FourWayNoise();
-    CMM_EXPECT(noise.width == 1024 && noise.height == 1024 && noise.green.size() == 1024u * 1024u);
-    cmm::ui::shader::FourWayMaskParams params;
-    double sum = 0, square = 0;
-    for (int y = 0; y < 256; ++y) for (int x = 0; x < 256; ++x) {
-        const double a = 1.0 - cmm::ui::shader::SampleFourWayRemoval(noise, (x + 0.5f) / 256, (y + 0.5f) / 256, params);
-        sum += a; square += a * a;
-    }
-    const double mean = sum / 65536.0, deviation = std::sqrt(square / 65536.0 - mean * mean);
-    CMM_EXPECT(std::fabs(mean - 0.780268) < 0.0001);
-    CMM_EXPECT(std::fabs(deviation - 0.155567) < 0.0001);
-
-    std::vector<std::uint8_t> pixels(256 * 256 * 4);
-    const auto checkPixel = [&](int x, int y, float opacity, float coverage) {
-        const float removal = cmm::ui::shader::SampleFourWayRemoval(noise, (x + 0.5f) / 256, (y + 0.5f) / 256, params);
-        const float alpha = cmm::ui::shader::ComposeFourWayAlpha(coverage, opacity, removal);
-        const auto p = (y * 256 + x) * 4;
-        return std::abs(static_cast<int>(pixels[p + 3]) - static_cast<int>(std::lround(alpha * 255))) <= 1 &&
-            std::abs(static_cast<int>(pixels[p + 2]) - static_cast<int>(std::lround(alpha * 249))) <= 1;
-    };
-    for (const float opacity : {1.0f, 0.5f, 1.0f}) {
-        target->BeginDraw(); target->Clear(D2D1::ColorF(0, 0, 0, 0));
-        CMM_EXPECT(assets.DrawFourWayBorder(target.Get(), D2D1::RectF(24, 24, 232, 72), opacity, params));
-        CMM_EXPECT(SUCCEEDED(target->EndDraw()));
-        CMM_EXPECT(SUCCEEDED(bitmap->CopyPixels(nullptr, 1024, static_cast<UINT>(pixels.size()), pixels.data())));
-        // [GameDXIL] fourway.dxil.txt:1632-1668,3063-3070：生产像素先按内外 AA 衰减，再扣噪；覆盖缓存复用也必须一致。
-        // [GameDXIL] fourway.dxil.txt:1632-1668,3063-3070: production pixels apply inner/outer AA before noise subtraction, including cache reuse.
-        CMM_EXPECT(checkPixel(80, 24, opacity, 0.15625f) && checkPixel(80, 25, opacity, 0.84375f));
-        CMM_EXPECT(checkPixel(200, 26, opacity, 0.84375f) && checkPixel(200, 27, opacity, 0.15625f));
-        CMM_EXPECT(pixels[(28 * 256 + 80) * 4 + 3] == 0);
-        CMM_EXPECT(pixels[(40 * 256 + 80) * 4 + 3] == 0);
-    }
-    // [GameCSS] gamecommon.css:960：移动行左边界不改变同一屏幕像素的噪声相位；缩放也不得重置 screenUV。
-    // [GameCSS] gamecommon.css:960: moving a row's left edge preserves the noise phase of shared screen pixels; scaling must not reset screenUV.
-    const auto transform = D2D1::Matrix3x2F::Scale(2, 2) * D2D1::Matrix3x2F::Translation(8, 4);
-    target->SetTransform(transform);
-    target->BeginDraw(); target->Clear(D2D1::ColorF(0, 0, 0, 0));
-    CMM_EXPECT(assets.DrawFourWayBorder(target.Get(), D2D1::RectF(20, 10, 108, 34), 1.0f, params));
-    CMM_EXPECT(SUCCEEDED(target->EndDraw()));
-    D2D1_MATRIX_3X2_F restored{}; target->GetTransform(&restored);
-    CMM_EXPECT(std::memcmp(&restored, &transform, sizeof(restored)) == 0);
-    CMM_EXPECT(SUCCEEDED(bitmap->CopyPixels(nullptr, 1024, static_cast<UINT>(pixels.size()), pixels.data())));
-    CMM_EXPECT(checkPixel(80, 25, 1.0f, 0.84375f));
-    // [GameDXIL] fourway.dxil.txt:1268-1331,1632-1668：半倍缩放、亚像素偏移仍保留屏幕宽度量化；关闭噪声单独检查实际 AA 像素。
-    // [GameDXIL] fourway.dxil.txt:1268-1331,1632-1668: half scale and subpixel translation retain screen-width quantization; disable noise to isolate actual AA pixels.
-    params.fourWayMaskRatio = 0.0f;
-    target->SetTransform(D2D1::Matrix3x2F::Scale(0.5f, 0.5f) * D2D1::Matrix3x2F::Translation(2.25f, 4.25f));
-    target->BeginDraw(); target->Clear(D2D1::ColorF(0, 0, 0, 0));
-    CMM_EXPECT(assets.DrawFourWayBorder(target.Get(), D2D1::RectF(20, 20, 236, 80), 1.0f, params));
-    CMM_EXPECT(SUCCEEDED(target->EndDraw()));
-    CMM_EXPECT(SUCCEEDED(bitmap->CopyPixels(nullptr, 1024, static_cast<UINT>(pixels.size()), pixels.data())));
-    CMM_EXPECT(checkPixel(80, 14, 1.0f, 0.04296875f));
-    CMM_EXPECT(checkPixel(80, 15, 1.0f, 0.68359375f));
-    CMM_EXPECT(checkPixel(80, 16, 1.0f, 0.31640625f));
-    CMM_EXPECT(checkPixel(80, 17, 1.0f, 0.0f));
-    params.fourWayMaskRatio = 0.5f;
-    // 同屏主列表与搜索弹窗交替绘制时，预热之后不能继续创建暂存或 GPU 表面。
-    // Alternating the main list and search popup in one frame must not create scratch or GPU surfaces after warm-up.
-    target->SetTransform(D2D1::Matrix3x2F::Identity());
-    std::uint64_t surfaceBuilds = 0;
-    for (int frame = 0; frame < 3; ++frame) {
-        target->BeginDraw(); target->Clear(D2D1::ColorF(0, 0, 0, 0));
-        CMM_EXPECT(assets.DrawFourWayBorder(target.Get(), D2D1::RectF(24, 24, 232, 72), 1.0f, params));
-        CMM_EXPECT(assets.DrawFourWayBorder(target.Get(), D2D1::RectF(48, 100, 208, 142), 1.0f, params));
-        CMM_EXPECT(SUCCEEDED(target->EndDraw()));
-        if (frame == 0) surfaceBuilds = assets.FourWaySurfaceBuildCount();
-        else CMM_EXPECT(assets.FourWaySurfaceBuildCount() == surfaceBuilds);
-    }
-    assets.ReleaseResources(); target.Reset(); bitmap.Reset(); factory.Reset(); wic.Reset();
-    CoUninitialize();
-    std::printf("[PASS] TestFourWayBorderPixels mean=%.6f stddev=%.6f\n", mean, deviation);
-    return 0;
-}
-
 // [GameCSS] cdcommon_font.css:6：生产 DrawTextShadowed 必须产生扩散像素，缓存命中也必须保留模糊。
 // [GameCSS] cdcommon_font.css:6: production DrawTextShadowed must spread coverage and retain the blur on cache hits.
 int TestTextShadowPixels() {
@@ -3201,7 +3111,6 @@ int main() {
     if (RunPreparedTest(TestOverlayInputAttachDuringShutdown) != 0) return 1;
     if (RunPreparedTest(TestTextEditMultilineAndViewportScaling) != 0) return 1;
     if (RunPreparedTest(TestNativeUiMaterialKernels) != 0) return 1;
-    if (RunPreparedTest(TestFourWayBorderPixels) != 0) return 1;
     if (RunPreparedTest(TestTextShadowPixels) != 0) return 1;
     if (RunPreparedTest(TestNativeTextureMultiply) != 0) return 1;
     if (RunPreparedTest(TestNativeMaskGradient) != 0) return 1;

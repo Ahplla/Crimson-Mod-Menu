@@ -125,6 +125,7 @@ target_include_directories(CrimsonModMenu PRIVATE
 # 链接 DirectX / 图形 / 输入 / 系统相关库
 # Link DirectX, graphics, input and system libraries
 target_link_libraries(CrimsonModMenu PRIVATE
+    cmm_libwebpdecoder
     d3d12
     d3d11
     dxgi
@@ -162,6 +163,10 @@ set_target_properties(CrimsonModMenu PROPERTIES
 set(CMM_RESOURCE_SCRIPT "${CMAKE_SOURCE_DIR}/src/resources/cmm_resources.rc")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMM_RESOURCE_SCRIPT}")
 file(STRINGS "${CMM_RESOURCE_SCRIPT}" CMM_RESOURCE_LINES REGEX "^[A-Za-z0-9_]+[ \t]+RCDATA")
+# 内嵌图片使用 WebP：WIC 不解 WebP，仓库内嵌 libwebp 解码器（仅解码）。
+# Embedded images use WebP; WIC cannot decode WebP, so the repo vendors the libwebp decoder (decode only).
+add_subdirectory(third_party/libwebp)
+
 set(CMM_TEXTURE_RESOURCES)
 foreach(CMM_RESOURCE_LINE IN LISTS CMM_RESOURCE_LINES)
     if(CMM_RESOURCE_LINE MATCHES "RCDATA[ \t]+\"([^\"]+)\"")
