@@ -192,6 +192,7 @@ void UiController::Release() {
     m_dialogModel.fileBrowser.fontPreview = {};
     m_clickEffect = {};
     if (m_dialogImage) { m_dialogImage->Release(); m_dialogImage = nullptr; }
+    m_radial.ReleaseResources();
     m_theme.Release();
     OverlayAssets::Instance().ReleaseResources();
     m_dwriteFactory = nullptr;

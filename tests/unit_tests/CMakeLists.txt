@@ -48,6 +48,7 @@ add_executable(cmm_unit_tests
     test_text_editor.cpp
     test_ime_text_store.cpp
     test_present_backend.cpp
+    test_radial_menu.cpp
     ${CMAKE_SOURCE_DIR}/minhook/src/buffer.c
     ${CMAKE_SOURCE_DIR}/minhook/src/hook.c
     ${CMAKE_SOURCE_DIR}/minhook/src/trampoline.c
@@ -82,6 +83,7 @@ add_executable(cmm_unit_tests
     ${CMAKE_SOURCE_DIR}/src/overlay/ui/cmm_ui_toast.cpp
     ${CMAKE_SOURCE_DIR}/src/overlay/ui/cmm_ui_controller.cpp
     ${CMAKE_SOURCE_DIR}/src/overlay/ui/cmm_ui_dialog.cpp
+    ${CMAKE_SOURCE_DIR}/src/overlay/ui/cmm_radial_menu.cpp
     ${CMAKE_SOURCE_DIR}/src/overlay/ui/cmm_text_editor_api.cpp
     ${CMAKE_SOURCE_DIR}/src/overlay/cmm_overlay_renderer.cpp
     ${CMAKE_SOURCE_DIR}/src/overlay/cmm_overlay.cpp

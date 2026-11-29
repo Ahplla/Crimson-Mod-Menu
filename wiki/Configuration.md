@@ -13,6 +13,9 @@ CrimsonModMenu.ini lives beside CrimsonModMenu.asi. The menu reads it during ini
 | Input | ForceGamepadUI | false | Use gamepad presentation while working with keyboard or mouse |
 | Input | ForceVirtualKeyboard | false | Show the virtual keyboard during mouse text editing as well |
 | Input | VirtualGamepadOverlay | false | Show a clickable controller panel for simulated controller input |
+| Radial | Enabled | true | Enable the hold-to-open [radial quick menu](Radial-Menu.md) |
+| Radial | Key | F6 | Keyboard key held to show the radial quick menu |
+| Radial | GamepadKey | Back,RightShoulder | Controller combination held to show the radial quick menu |
 | General | AutoSave | false | Request saving when mod settings change |
 | Notifications | Enabled | true | Allow mod Toasts; disabling clears existing notifications and rejects new submissions and updates |
 | Audio | Volume | 100 | Menu sound volume, from 0 through 100; zero mutes host and mod playback independently of game volume |
@@ -31,6 +34,8 @@ The Show Mod Notifications toggle under General, Mod Notifications controls Noti
 | Follow the game language | Localization | Language | Auto |
 | Use F6 for the menu | Input | ToggleKey | F6 |
 | Use Ctrl and F6 | Input | ToggleKey | Ctrl+F6 |
+| Hold F7 for the radial quick menu | Radial | Key | F7 |
+| Turn off the radial quick menu | Radial | Enabled | false |
 | Use PlayStation button artwork | Input | GamepadIconStyle | PlayStation |
 | Show the keyboard while using a mouse | Input | ForceVirtualKeyboard | true |
 | Save changes automatically | General | AutoSave | true |
@@ -40,6 +45,8 @@ The Show Mod Notifications toggle under General, Mod Notifications controls Noti
 ## Binding names
 
 Keyboard combinations use plus separated names, such as Ctrl+F6. Gamepad combinations use comma separated names such as Back,LeftShoulder or LeftTrigger,RightTrigger. Back corresponds to the View button on Xbox style controllers.
+
+The menu toggle and the radial trigger must differ. When both use the same key or controller combination, the menu toggle takes priority and the radial trigger does nothing, so change Radial Key as well when moving the menu to F6.
 
 GamepadIconStyle changes the displayed button artwork. GamepadToggle continues to use the same canonical controller names with either icon family.
 

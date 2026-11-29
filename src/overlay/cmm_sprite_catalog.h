@@ -36,8 +36,8 @@ enum class AtlasId : std::uint8_t {
     // 用户要求的原创功能图集；[GameCSS] settingsview.css:40-45 仅为箭头笔触与着色参考。
     // Original function atlas requested by the user; [GameCSS] settingsview.css:40-45 only references arrow strokes and tint.
     FunctionIcons,
-    // [GameXML] cd_hud_itemquickslot_03.xml:11：原生页签聚焦光晕图集。
-    // [GameXML] cd_hud_itemquickslot_03.xml:11: native tab focus-light atlas.
+    // [GameXML] cd_hud_itemquickslot_03.xml:7,9,11：原生页签聚焦光晕与物品轮盘扇区图集。
+    // [GameXML] cd_hud_itemquickslot_03.xml:7,9,11: native tab focus-light and item wheel segment atlas.
     ItemQuickslot03,
     // [GameXML] cd_image_playguideimage.xml:283；[GameCSS] cdcommon_font.css:12、cdcommon.css:122：Ahplla 拼图设计与游戏纹章的 SVG 烘焙图。
     // [GameXML] cd_image_playguideimage.xml:283; [GameCSS] cdcommon_font.css:12, cdcommon.css:122: SVG bake of Ahplla's puzzle design and the game emblem.
@@ -232,7 +232,16 @@ enum class SpriteId : std::uint16_t {
 
     // [GameCSS] knowledgepanel2.css:175 #KnowledgeInfoTitleBg：知识弹窗标题牌 417x71。
     // [GameCSS] knowledgepanel2.css:175 #KnowledgeInfoTitleBg: knowledge popup title plaque 417x71.
-    Common00_TooltipTitleBg08
+    Common00_TooltipTitleBg08,
+    // [GameXML] cd_hud_itemquickslot_03.xml:9 cd_hud_itemquickslot_selected_bg（8 格物品轮盘的扇区底板 320x228）
+    // [GameXML] cd_hud_itemquickslot_03.xml:9 cd_hud_itemquickslot_selected_bg (segment plate of the 8-slot item wheel 320x228)
+    Quickslot_Segment,
+    // [GameXML] cd_hud_itemquickslot_03.xml:7 cd_hud_itemquickslot_focus_bg（8 格物品轮盘的金边聚焦扇区 320x210）
+    // [GameXML] cd_hud_itemquickslot_03.xml:7 cd_hud_itemquickslot_focus_bg (gold-rimmed focus segment of the 8-slot item wheel 320x210)
+    Quickslot_SegmentFocus,
+    // [GameXML] cd_common_00.xml:8 cd_common_gauge_00（轮盘指针线 546x8）
+    // [GameXML] cd_common_00.xml:8 cd_common_gauge_00 (radial cursor line 546x8)
+    Common00_Gauge00
 };
 
 // 精灵信息：所属图集 + 图集内源矩形（虚拟 1080p 坐标）
@@ -509,6 +518,18 @@ inline SpriteInfo GetSpriteInfo(SpriteId id) {
         // [GameTexture] cd_common_00.xml:43 cd_common_tooltip_title_bg_08 GetRect 454,69,417,71.
         case SpriteId::Common00_TooltipTitleBg08:
             return { AtlasId::Common00, { 454.0f, 69.0f, 871.0f, 140.0f } };
+        // [GameXML] cd_hud_itemquickslot_03.xml:9 GetRect="576,1,320,228"：物品轮盘扇区底板，外弧朝上（rotate-z 0 为正上方）。
+        // [GameXML] cd_hud_itemquickslot_03.xml:9 GetRect="576,1,320,228": item wheel segment plate, outer arc up (rotate-z 0 is 12 o'clock).
+        case SpriteId::Quickslot_Segment:
+            return { AtlasId::ItemQuickslot03, { 576.0f, 1.0f, 576.0f + 320.0f, 1.0f + 228.0f } };
+        // [GameXML] cd_hud_itemquickslot_03.xml:7 GetRect="576,231,320,210"：物品轮盘金边聚焦扇区。
+        // [GameXML] cd_hud_itemquickslot_03.xml:7 GetRect="576,231,320,210": item wheel gold-rimmed focus segment.
+        case SpriteId::Quickslot_SegmentFocus:
+            return { AtlasId::ItemQuickslot03, { 576.0f, 231.0f, 576.0f + 320.0f, 231.0f + 210.0f } };
+        // [GameXML] cd_common_00.xml:8 GetRect="1,823,546,8"：轮盘指针线（横向平铺的细线）。
+        // [GameXML] cd_common_00.xml:8 GetRect="1,823,546,8": radial cursor line (a thin horizontally repeating line).
+        case SpriteId::Common00_Gauge00:
+            return { AtlasId::Common00, { 1.0f, 823.0f, 1.0f + 546.0f, 823.0f + 8.0f } };
 
         // 未知精灵：返回空矩形
         // Unknown sprite: return an empty rect

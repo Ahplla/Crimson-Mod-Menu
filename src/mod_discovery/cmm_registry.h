@@ -108,6 +108,9 @@ struct ItemIcon {
 // A registered setting item (host-side persistent copy, including constraints and visibility state)
 struct RegisteredItem {
     std::uint32_t presentation = 0;
+    // 轮盘快捷菜单标志（CRIMSON_RADIAL_HIDE / CRIMSON_RADIAL_PIN）
+    // Radial quick menu flags (CRIMSON_RADIAL_HIDE / CRIMSON_RADIAL_PIN)
+    std::uint32_t radial_flags = 0;
     std::shared_ptr<const ItemIcon> icon;
     // 模组通过扩展导出设置的简短悬停提示（UTF-8），与右侧详情说明相互独立。
     // Short hover hint (UTF-8) set through the extension export, independent of the details-panel description.
@@ -308,6 +311,7 @@ struct RegisteredMod {
     std::unordered_map<std::string, std::vector<TabAction>> tab_actions;
     std::unordered_set<std::string> managed_tabs;
     std::unordered_map<std::string, std::uint32_t> item_presentations;
+    std::unordered_map<std::string, std::uint32_t> item_radial_flags;
     std::unordered_map<std::string, std::shared_ptr<const ItemIcon>> item_icons;
     std::size_t item_icon_bytes = 0;
     std::unordered_map<std::string, std::string> item_tooltips;
@@ -514,6 +518,9 @@ public:
     std::vector<TabAction> GetTabActions(const std::string& mod_id, const std::string& tab) const;
     bool InvokeTabAction(const std::string& mod_id, const std::string& tab, const std::string& key);
     bool SetItemPresentation(const std::string& mod_id, const std::string& tab, const std::string& item, std::uint32_t flags);
+    // 轮盘快捷菜单的隐藏/置顶标志，跨延迟加载与内容刷新保留。
+    // Radial quick menu hide/pin flags, preserved across lazy loading and content refreshes.
+    bool SetItemRadial(const std::string& mod_id, const std::string& tab, const std::string& item, std::uint32_t flags);
     bool SetItemIcon(const std::string& mod_id, const std::string& tab, const std::string& item, const CrimsonItemIcon* icon);
     // 图表数据保存在 ChartStore；仅当行高或图表存在性改变时增加版本。
     // Chart data lives in ChartStore; the revision increases only when the row height or chart presence changes.
