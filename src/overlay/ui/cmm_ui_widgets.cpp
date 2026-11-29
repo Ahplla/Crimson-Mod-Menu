@@ -1819,6 +1819,24 @@ constexpr float kKnowledgeDescriptionMaxHeight = 480.0f;
 // [GameCSS] knowledgepanel2.css:163 .knowledge-info-image: 330px box with margin-left: 50px.
 constexpr float kKnowledgeImageBox = 330.0f;
 constexpr float kKnowledgeImageInset = 50.0f;
+// [GameCSS] knowledgepanel2.css:163 .knowledge-info-image-ink-bg left: 45px：水墨底比图片左移 5px。
+// [GameCSS] knowledgepanel2.css:163 .knowledge-info-image-ink-bg left: 45px: the ink plate sits 5px left of the image.
+constexpr float kKnowledgeInkInset = 45.0f;
+// [GameCSS] knowledgepanel2.css:188 圆噪点 318px，left: 56px、top: 138px（.knowledge-info-deco-wrap top: -125px）。
+// [GameCSS] knowledgepanel2.css:188 noise circle 318px at left: 56px, top: 138px inside .knowledge-info-deco-wrap (top: -125px).
+constexpr float kKnowledgeCircleSize = 318.0f;
+constexpr float kKnowledgeCircleLeft = 56.0f;
+constexpr float kKnowledgeCircleTop = 13.0f;
+// [GameCSS] knowledgepanel2.css:191 横向装饰线 left: 90px、top: 127px（偏移后 2px）、350×1px。
+// [GameCSS] knowledgepanel2.css:191 horizontal deco line at left: 90px, top: 127px (2px after the wrap offset), 350x1px.
+constexpr float kKnowledgeDecoLineHorLeft = 90.0f;
+constexpr float kKnowledgeDecoLineHorTop = 2.0f;
+constexpr float kKnowledgeDecoLineHorWidth = 350.0f;
+// [GameCSS] templatecommon.css:589 纵向装饰线 left: -18px、top: 470px（偏移后 345px）、1×300px。
+// [GameCSS] templatecommon.css:589 vertical deco line at left: -18px, top: 470px (345px after the wrap offset), 1x300px.
+constexpr float kKnowledgeDecoLineVerLeft = -18.0f;
+constexpr float kKnowledgeDecoLineVerTop = 345.0f;
+constexpr float kKnowledgeDecoLineVerHeight = 300.0f;
 // [GameCSS] knowledgepanel2.css:160 与 176：图片底 330 与标题牌 top: 350 之间的 20px 间距。
 // [GameCSS] knowledgepanel2.css:160 and 176: 20px between the image bottom at 330 and the title plaque at 350.
 constexpr float kKnowledgeImageGap = 20.0f;
@@ -1907,6 +1925,10 @@ void LayoutKnowledgePanel(UiTheme& theme, const ViewportMetrics& vp, InputDevice
         const float width = static_cast<float>(imageWidth) * scale;
         const float height = static_cast<float>(imageHeight) * scale;
         const float boxLeft = contentLeft + kKnowledgeImageInset;
+        // [GameCSS] knowledgepanel2.css:163 .knowledge-info-image-ink-bg：水墨底用同一个 330px 方框，只是左移 5px。
+        // [GameCSS] knowledgepanel2.css:163 .knowledge-info-image-ink-bg: the ink plate reuses the 330px box, shifted 5px left.
+        layout.imageBox = {contentLeft + kKnowledgeInkInset, y,
+                           contentLeft + kKnowledgeInkInset + kKnowledgeImageBox, y + kKnowledgeImageBox};
         layout.image = {std::floor(boxLeft + (kKnowledgeImageBox - width) * 0.5f),
                         std::floor(y + (kKnowledgeImageBox - height) * 0.5f), 0.0f, 0.0f};
         layout.image.right = layout.image.left + width;
@@ -1950,6 +1972,36 @@ void RenderKnowledgePanel(const RenderContext& ctx, const ModalActionBar& bar,
     if (!ctx.dc || !ctx.theme) return;
     auto& assets = OverlayAssets::Instance();
     ID2D1RenderTarget* dc = ctx.dc;
+    // [GameHTML] knowledgepanel2.html:417-423：装饰线、水墨底、图片按 DOM 顺序由下往上绘制。
+    // [GameHTML] knowledgepanel2.html:417-423: deco lines, ink plate and image draw bottom up in DOM order.
+    if (layout.hasImage) {
+        const float columnLeft = layout.panel.left + kKnowledgePanelPaddingLeft;
+        const float columnTop = layout.imageBox.top;
+        const auto drawMaterial = [&](ID2D1Bitmap* material, const D2D1_RECT_F& dest) {
+            if (material) dc->DrawBitmap(material, dest, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR);
+        };
+        // [GameCSS] templatecommon.css:589 纵向装饰线；knowledgepanel2.css:194 覆盖为 left: -18px、top: 470px、height: 300px。
+        // [GameCSS] templatecommon.css:589 vertical deco line; knowledgepanel2.css:194 overrides to left: -18px, top: 470px, height: 300px.
+        const float verLeft = columnLeft + kKnowledgeDecoLineVerLeft;
+        const float verTop = columnTop + kKnowledgeDecoLineVerTop;
+        drawMaterial(assets.KnowledgeDecoLineVertical(),
+            {verLeft, verTop, verLeft + 1.0f, verTop + kKnowledgeDecoLineVerHeight});
+        // [GameCSS] knowledgepanel2.css:191 横向装饰线；templatecommon.css:587 给出来源尺寸 350×1px。
+        // [GameCSS] knowledgepanel2.css:191 horizontal deco line; templatecommon.css:587 defines the 350x1px source size.
+        const float horLeft = columnLeft + kKnowledgeDecoLineHorLeft;
+        const float horTop = columnTop + kKnowledgeDecoLineHorTop;
+        drawMaterial(assets.KnowledgeDecoLineHorizontal(),
+            {horLeft, horTop, horLeft + kKnowledgeDecoLineHorWidth, horTop + 1.0f});
+        // [GameCSS] knowledgepanel2.css:188 圆噪点：318px 见方，按 DOM 顺序先于水墨底绘制，因此位于最底层。
+        // [GameCSS] knowledgepanel2.css:188 noise circle: a 318px square drawn before the ink plate, so it stays at the bottom.
+        const float circleLeft = columnLeft + kKnowledgeCircleLeft;
+        const float circleTop = columnTop + kKnowledgeCircleTop;
+        drawMaterial(assets.KnowledgeNoiseCircle(),
+            {circleLeft, circleTop, circleLeft + kKnowledgeCircleSize, circleTop + kKnowledgeCircleSize});
+        // [GameCSS] knowledgepanel2.css:163 水墨底：330px 方框，紧贴图片下方铺开。
+        // [GameCSS] knowledgepanel2.css:163 ink plate: a 330px box that sits directly behind the image.
+        drawMaterial(assets.KnowledgeInkPlate(), layout.imageBox);
+    }
     // [GameCSS] knowledgepanel2.css:164 .knowledge-info-image：上下各 10px 线性渐隐，中间保持原样。
     // [GameCSS] knowledgepanel2.css:164 .knowledge-info-image: 10px linear fade at the top and bottom while the middle stays intact.
     if (layout.hasImage && image) {

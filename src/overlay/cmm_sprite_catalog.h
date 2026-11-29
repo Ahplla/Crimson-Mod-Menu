@@ -42,6 +42,15 @@ enum class AtlasId : std::uint8_t {
     // [GameXML] cd_image_playguideimage.xml:283；[GameCSS] cdcommon_font.css:12、cdcommon.css:122：Ahplla 拼图设计与游戏纹章的 SVG 烘焙图。
     // [GameXML] cd_image_playguideimage.xml:283; [GameCSS] cdcommon_font.css:12, cdcommon.css:122: SVG bake of Ahplla's puzzle design and the game emblem.
     AboutIcon,
+    // [GameXML] cd_ink_bg_02.xml:2：知识弹窗图片的水墨遮罩。
+    // [GameXML] cd_ink_bg_02.xml:2: ink mask behind the knowledge popup image.
+    KnowledgeInk,
+    // [GameXML] Image/Knowledgeimage/cd_knowledgeimage_character_bg.xml:2：知识弹窗图片的底图。
+    // [GameXML] Image/Knowledgeimage/cd_knowledgeimage_character_bg.xml:2: base image behind the knowledge popup picture.
+    KnowledgeImageBg,
+    // [GameXML] cd_tootip_decoline.xml:2：知识弹窗圆噪点装饰的遮罩。
+    // [GameXML] cd_tootip_decoline.xml:2: mask of the knowledge popup noise circle.
+    TooltipDecoline,
     // 图集数量哨兵（不加载为真实图集）
     // Atlas count sentinel (not loaded as a real atlas)
     Count
@@ -162,6 +171,18 @@ enum class SpriteId : std::uint16_t {
     // [GameCSS] cdcommon.css:46 .common-decoline-noise 的噪点底图。
     // [GameCSS] cdcommon.css:46 noise tile of .common-decoline-noise.
     Pattern_Noise02Alpha,
+    // [GameXML] cd_common_pattern_00.xml:33 cd_common_pattern_noise_02 GetRect 435,864,128,128。
+    // [GameXML] cd_common_pattern_00.xml:33 cd_common_pattern_noise_02 GetRect 435,864,128,128.
+    Pattern_Noise02,
+    // [GameCSS] knowledgepanel2.css:163 .knowledge-info-image-ink-bg 的水墨遮罩整图。
+    // [GameCSS] knowledgepanel2.css:163 whole ink mask of .knowledge-info-image-ink-bg.
+    KnowledgeInkMask,
+    // [GameCSS] knowledgepanel2.css:163 .knowledge-info-image-ink-bg 的底图整图。
+    // [GameCSS] knowledgepanel2.css:163 whole base image of .knowledge-info-image-ink-bg.
+    KnowledgeCharacterBg,
+    // [GameCSS] knowledgepanel2.css:188 圆噪点装饰的遮罩整图。
+    // [GameCSS] knowledgepanel2.css:188 whole mask of the noise circle decoration.
+    TooltipDecolineMask,
 
     // cd_commonimage_mainmenu_dimmed（主菜单暗角遮罩，整图拉伸）
     // cd_commonimage_mainmenu_dimmed (main menu vignette, stretched as a whole)
@@ -408,6 +429,22 @@ inline SpriteInfo GetSpriteInfo(SpriteId id) {
         // [GameTexture] cd_common_pattern_00.xml:40 cd_common_pattern_noise_02_alpha GetRect 756,1,128,128.
         case SpriteId::Pattern_Noise02Alpha:
             return { AtlasId::Pattern00, { 756.0f, 1.0f, 884.0f, 129.0f } };
+        // [GameTexture] cd_common_pattern_00.xml:39 cd_common_pattern_noise_02 GetRect 435,864,128,128。
+        // [GameTexture] cd_common_pattern_00.xml:39 cd_common_pattern_noise_02 GetRect 435,864,128,128.
+        case SpriteId::Pattern_Noise02:
+            return { AtlasId::Pattern00, { 435.0f, 864.0f, 563.0f, 992.0f } };
+        // [GameTexture] cd_ink_bg_02.xml:2 cd_ink_tooltip_mask_04 GetRect 1,1,500,500，内嵌时已裁切并按运行时 330px 缩放。
+        // [GameTexture] cd_ink_bg_02.xml:2 cd_ink_tooltip_mask_04 GetRect 1,1,500,500; embedded cropped and scaled to the runtime 330px.
+        case SpriteId::KnowledgeInkMask:
+            return { AtlasId::KnowledgeInk, { 0.0f, 0.0f, 330.0f, 330.0f } };
+        // [GameTexture] Image/Knowledgeimage/cd_knowledgeimage_character_bg.xml:2 GetRect 0,0,512,512，内嵌时缩放到 330px。
+        // [GameTexture] Image/Knowledgeimage/cd_knowledgeimage_character_bg.xml:2 GetRect 0,0,512,512; embedded scaled to 330px.
+        case SpriteId::KnowledgeCharacterBg:
+            return { AtlasId::KnowledgeImageBg, { 0.0f, 0.0f, 330.0f, 330.0f } };
+        // [GameTexture] cd_tootip_decoline.xml:2 cd_tooltip_decoline_00 GetRect 1,1,664,664，内嵌时裁切并缩放到 318px。
+        // [GameTexture] cd_tootip_decoline.xml:2 cd_tooltip_decoline_00 GetRect 1,1,664,664; embedded cropped and scaled to 318px.
+        case SpriteId::TooltipDecolineMask:
+            return { AtlasId::TooltipDecoline, { 0.0f, 0.0f, 318.0f, 318.0f } };
 
         // cd_commonimage_mainmenu_dimmed（整图 256x256）
         // cd_commonimage_mainmenu_dimmed (whole image 256x256)

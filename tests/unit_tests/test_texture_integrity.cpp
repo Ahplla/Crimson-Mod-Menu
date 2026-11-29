@@ -36,6 +36,13 @@ int TestEmbeddedTextureIntegrity() {
         // [GameXML] cd_ink_bg_03.xml:2：指纹取自独立解码的游戏 DDS 裁剪，约束 Toast 标签的原始 RGBA。
         // [GameXML] cd_ink_bg_03.xml:2: fingerprints come from an independently decoded game DDS crop, preserving the Toast label's original RGBA.
         {IDR_TEX_TOAST_INK_LABEL, 500, 106, 0xfb4b7a696814a7dfull, 0x30bde40e5a886165ull},
+        // [GameXML] cd_ink_bg_02.xml:2、Image/Knowledgeimage/cd_knowledgeimage_character_bg.xml:2、cd_tootip_decoline.xml:2：
+        // 知识弹窗素材从游戏 DDS 裁剪并缩放到运行时 330/330/318px，alpha 指纹约束水墨与装饰线轮廓。
+        // [GameXML] cd_ink_bg_02.xml:2, Image/Knowledgeimage/cd_knowledgeimage_character_bg.xml:2, cd_tootip_decoline.xml:2:
+        // knowledge popup sources cropped from the game DDS and scaled to the runtime 330/330/318px; the alpha hashes protect the ink and deco contours.
+        {IDR_TEX_KNOWLEDGE_INK_MASK, 330, 330, 0xb613ae2fee8bed63ull, 0xaf80f73d2d210ed3ull},
+        {IDR_TEX_KNOWLEDGE_CHARACTER_BG, 330, 330, 0x5154eb5c9cb824f9ull, 0x5432d4a9e1428371ull},
+        {IDR_TEX_TOOLTIP_DECOLINE, 318, 318, 0x917db57e625053eaull, 0x14e69f2acd036f11ull},
     };
 #define TEXTURE_CHECK(condition) do { if (!(condition)) { \
     std::fprintf(stderr, "Texture integrity failed at line %d: %s\n", __LINE__, #condition); return 1; \
@@ -91,7 +98,7 @@ int TestEmbeddedTextureIntegrity() {
     // 图片负载上限为 6.5 MiB，为资源维护保留余量并防止体积回退。
     // Cap image payload at 6.5 MiB to allow asset maintenance while preventing size regressions.
     TEXTURE_CHECK(totalBytes < 13ull * 1024 * 1024 / 2);
-    std::printf("[PASS] TestEmbeddedTextureIntegrity (18 atlases, original dimensions & alpha & material green, %llu bytes)\n", totalBytes);
+    std::printf("[PASS] TestEmbeddedTextureIntegrity (21 atlases, original dimensions & alpha & material green, %llu bytes)\n", totalBytes);
 #undef TEXTURE_CHECK
     return 0;
 }

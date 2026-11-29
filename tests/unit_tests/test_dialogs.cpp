@@ -236,6 +236,12 @@ int TestModDialogs() {
         DIALOG_CHECK(closeEnough(geometry.panel.right - geometry.panel.left, 560.0f));
         DIALOG_CHECK(geometry.panel.top >= 20.0f && geometry.panel.bottom <= 1080.0f);
         DIALOG_CHECK(geometry.image.left > geometry.panel.left && geometry.image.right < geometry.panel.right);
+        // [GameCSS] knowledgepanel2.css:163：水墨底仍是 330px 方框，只比图片左移 5px。
+        // [GameCSS] knowledgepanel2.css:163: the ink plate keeps the 330px box and only shifts 5px left of the image.
+        DIALOG_CHECK(closeEnough(geometry.imageBox.right - geometry.imageBox.left, 330.0f));
+        DIALOG_CHECK(closeEnough(geometry.imageBox.bottom - geometry.imageBox.top, 330.0f));
+        DIALOG_CHECK(closeEnough(geometry.image.left - geometry.imageBox.left, 5.0f));
+        DIALOG_CHECK(geometry.image.top > geometry.imageBox.top && geometry.image.bottom < geometry.imageBox.bottom);
         DIALOG_CHECK(geometry.category.bottom <= geometry.title.top);
         DIALOG_CHECK(geometry.title.bottom <= geometry.description.top);
         DIALOG_CHECK(geometry.description.bottom < geometry.panel.bottom);

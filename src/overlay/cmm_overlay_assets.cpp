@@ -16,6 +16,40 @@
 
 namespace cmm {
 
+namespace {
+// 图集资源 ID 表：顺序必须与 AtlasId 枚举一一对应，加载与运行时合成共用同一份表。
+// Atlas resource table: the order must match the AtlasId enum one to one, shared by loading and runtime composition.
+constexpr int kAtlasResourceIds[] = {
+    IDR_TEX_COMMON_BG_00,
+    IDR_TEX_KEYGUIDE_00,
+    IDR_TEX_KEYGUIDE_01,
+    IDR_TEX_ICON_COMMON_00,
+    IDR_TEX_ITEMSLOT_00,
+    IDR_TEX_PATTERN_00,
+    IDR_TEX_MAINMENU_DIMMED,
+    IDR_TEX_CURSOR_DEFAULT,
+    IDR_TEX_COMMON_00,
+    IDR_TEX_NOISE_DARK,
+    IDR_TEX_NOISE_GAUGEBACK,
+    IDR_TEX_DIAG_BAND,
+    IDR_TEX_INK_ROW,
+    IDR_TEX_FUNCTION_ICONS,
+    IDR_TEX_ITEMQUICKSLOT_03,
+    IDR_TEX_ABOUT_ICON,
+    IDR_TEX_KNOWLEDGE_INK_MASK,
+    IDR_TEX_KNOWLEDGE_CHARACTER_BG,
+    IDR_TEX_TOOLTIP_DECOLINE
+};
+constexpr std::size_t kAtlasResourceIdCount = sizeof(kAtlasResourceIds) / sizeof(kAtlasResourceIds[0]);
+
+// 取图集对应的内嵌资源 ID
+// Look up the embedded resource ID of an atlas
+int AtlasResourceId(AtlasId id) {
+    const auto index = static_cast<std::size_t>(id);
+    return index < kAtlasResourceIdCount ? kAtlasResourceIds[index] : 0;
+}
+}
+
 // 单例访问
 // Singleton accessor
 OverlayAssets& OverlayAssets::Instance() {
@@ -193,28 +227,11 @@ bool OverlayAssets::LoadResources(ID2D1RenderTarget* dc, HMODULE module) {
 
     // 图集资源 ID 顺序必须与 AtlasId 枚举一致（下方 static_assert 校验）。
     // Atlas resource IDs must match the AtlasId enum order (checked by the static_assert below).
-    const int resIds[] = {
-        IDR_TEX_COMMON_BG_00,
-        IDR_TEX_KEYGUIDE_00,
-        IDR_TEX_KEYGUIDE_01,
-        IDR_TEX_ICON_COMMON_00,
-        IDR_TEX_ITEMSLOT_00,
-        IDR_TEX_PATTERN_00,
-        IDR_TEX_MAINMENU_DIMMED,
-        IDR_TEX_CURSOR_DEFAULT,
-        IDR_TEX_COMMON_00,
-        IDR_TEX_NOISE_DARK,
-        IDR_TEX_NOISE_GAUGEBACK,
-        IDR_TEX_DIAG_BAND,
-        IDR_TEX_INK_ROW,
-        IDR_TEX_FUNCTION_ICONS,
-        IDR_TEX_ITEMQUICKSLOT_03,
-        IDR_TEX_ABOUT_ICON
-    };
+    const int* resIds = kAtlasResourceIds;
 
     // 编译期校验：资源数组数量与 AtlasId::Count 一致
     // Compile-time check: resource array size matches AtlasId::Count
-    static_assert(sizeof(resIds) / sizeof(resIds[0]) == static_cast<std::size_t>(AtlasId::Count));
+    static_assert(kAtlasResourceIdCount == static_cast<std::size_t>(AtlasId::Count));
 
     // 依次解码每个图集位图
     // Decode each atlas bitmap in turn
@@ -305,6 +322,26 @@ bool OverlayAssets::LoadResources(ID2D1RenderTarget* dc, HMODULE module) {
                 }
             }
         }
+    }
+
+    // [GameCSS] knowledgepanel2.css:163,188、templatecommon.css:587-589：知识弹窗的水墨底、圆噪点与装饰线，按 CSS 的 mask 与 multiply 规则预合成。
+    // [GameCSS] knowledgepanel2.css:163,188, templatecommon.css:587-589: ink plate, noise circle and deco lines of the knowledge popup, composed from the CSS mask and multiply rules.
+    {
+        const D2D1_COLOR_F inkBase = D2D1::ColorF(212.0f / 255.0f, 212.0f / 255.0f, 212.0f / 255.0f, 1.0f); // #d4d4d4
+        const D2D1_COLOR_F lineTint = D2D1::ColorF(246.0f / 255.0f, 240.0f / 255.0f, 240.0f / 255.0f, 1.0f); // #f6f0f0
+        const SpriteInfo characterBg = GetSpriteInfo(SpriteId::KnowledgeCharacterBg);
+        const SpriteInfo inkMask = GetSpriteInfo(SpriteId::KnowledgeInkMask);
+        const SpriteInfo decoline = GetSpriteInfo(SpriteId::TooltipDecolineMask);
+        const SpriteInfo noise02 = GetSpriteInfo(SpriteId::Pattern_Noise02);
+        const SpriteInfo noise02Alpha = GetSpriteInfo(SpriteId::Pattern_Noise02Alpha);
+        m_knowledgeInkPlate = CreateMaskedMaterial(dc, characterBg, false, &inkMask, 1.0f, &inkBase,
+                                                   0.0f, 0.0f, 330u, 330u);
+        m_knowledgeNoiseCircle = CreateMaskedMaterial(dc, noise02, true, &decoline, 0.1f, nullptr,
+                                                       0.0f, 0.0f, 318u, 318u);
+        m_knowledgeDecoLineHorizontal = CreateMaskedMaterial(dc, noise02Alpha, true, nullptr, 0.05f, &lineTint,
+                                                              100.0f, 0.0f, 350u, 1u);
+        m_knowledgeDecoLineVertical = CreateMaskedMaterial(dc, noise02Alpha, true, nullptr, 0.05f, &lineTint,
+                                                            0.0f, 50.0f, 1u, 300u);
     }
 
     // 预生成页签激活半圆斜纹暖金平铺画刷（tabbar.css: diagonal_01_alpha × #ffe7c4, background-size 35px）
@@ -526,6 +563,31 @@ ID2D1Bitmap* OverlayAssets::CreateBaseTileBitmap(ID2D1RenderTarget* dc, AtlasId 
     return tile;
 }
 
+// [GameCSS] knowledgepanel2.css:163,188、templatecommon.css:587-589：按遮罩 alpha、不透明度、multiply 底色与边缘渐隐合成预乘材质位图。
+// [GameCSS] knowledgepanel2.css:163,188, templatecommon.css:587-589: compose a premultiplied material bitmap from mask alpha, opacity, a multiply tint and edge fades.
+ID2D1Bitmap* OverlayAssets::CreateMaskedMaterial(ID2D1RenderTarget* dc, const SpriteInfo& source, bool tile,
+                                                 const SpriteInfo* mask, float opacity, const D2D1_COLOR_F* tint,
+                                                 float fadeX, float fadeY, UINT width, UINT height) {
+    if (!dc || !width || !height) return nullptr;
+    const auto readLayer = [&](const SpriteInfo& info, ui::UiTexturePixels& pixels) {
+        const WICRect crop{static_cast<INT>(info.rect.left), static_cast<INT>(info.rect.top),
+                           static_cast<INT>(info.rect.right - info.rect.left),
+                           static_cast<INT>(info.rect.bottom - info.rect.top)};
+        return ui::ReadUiTextureCrop(m_wicFactory, m_resourceModule, AtlasResourceId(info.atlas), crop, pixels);
+    };
+    ui::UiTexturePixels sourcePixels;
+    if (!readLayer(source, sourcePixels)) return nullptr;
+    ui::UiTexturePixels maskPixels;
+    if (mask && !readLayer(*mask, maskPixels)) return nullptr;
+    ui::UiTexturePixels composed;
+    if (!ui::ComposeMaskedLayer(sourcePixels, tile, mask ? &maskPixels : nullptr, opacity, tint,
+                                fadeX, fadeY, width, height, composed)) return nullptr;
+    ID2D1Bitmap* material = nullptr;
+    const auto props = D2D1::BitmapProperties(D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
+    if (FAILED(dc->CreateBitmap(D2D1::SizeU(width, height), composed.bgra.data(), width * 4, props, &material))) return nullptr;
+    return material;
+}
+
 // 从图集中裁剪子图，生成可平铺小图块（不染色）
 // Crop a sub-rect from the atlas into a tileable bitmap (no tint)
 ID2D1Bitmap* OverlayAssets::CreateTileBitmap(ID2D1RenderTarget* dc, AtlasId atlas, const D2D1_RECT_F& src) {
@@ -565,6 +627,12 @@ void OverlayAssets::ReleaseResources() {
     for (auto*& wedge : m_progressWedges) SafeRelease(&wedge);
     SafeRelease(&m_progressLayer);
     for (auto*& atlas : m_keyIconAtlases) SafeRelease(&atlas);
+    // [GameCSS] knowledgepanel2.css:163,188、templatecommon.css:587-589：知识弹窗合成材质随图集一起释放。
+    // [GameCSS] knowledgepanel2.css:163,188, templatecommon.css:587-589: release the composed knowledge popup materials with the atlases.
+    SafeRelease(&m_knowledgeInkPlate);
+    SafeRelease(&m_knowledgeNoiseCircle);
+    SafeRelease(&m_knowledgeDecoLineHorizontal);
+    SafeRelease(&m_knowledgeDecoLineVertical);
     // 先释放图集位图
     // Release the atlas bitmaps first
     for (ID2D1Bitmap*& bmp : m_atlases) {

@@ -50,3 +50,13 @@
 // [GameXML] texture/cd_ink_bg_03.xml:2，cd_ink_bg_label_01_alpha 的无损裁剪，500×106。
 // [GameXML] texture/cd_ink_bg_03.xml:2, lossless 500x106 crop of cd_ink_bg_label_01_alpha.
 #define IDR_TEX_TOAST_INK_LABEL 118
+
+// [GameXML] texture/cd_ink_bg_02.xml:2 cd_ink_tooltip_mask_04 GetRect 1,1,500,500，缩放到运行时 330px 的知识图槽。
+// [GameXML] texture/cd_ink_bg_02.xml:2 cd_ink_tooltip_mask_04 GetRect 1,1,500,500, scaled to the 330px knowledge image slot.
+#define IDR_TEX_KNOWLEDGE_INK_MASK 119
+// [GameXML] texture/Image/Knowledgeimage/cd_knowledgeimage_character_bg.xml:2 cd_knowledgeimage_character_bg GetRect 0,0,512,512。
+// [GameXML] texture/Image/Knowledgeimage/cd_knowledgeimage_character_bg.xml:2 cd_knowledgeimage_character_bg GetRect 0,0,512,512.
+#define IDR_TEX_KNOWLEDGE_CHARACTER_BG 120
+// [GameXML] texture/cd_tootip_decoline.xml:2 cd_tooltip_decoline_00 GetRect 1,1,664,664，缩放到运行时 318px 圆噪点。
+// [GameXML] texture/cd_tootip_decoline.xml:2 cd_tooltip_decoline_00 GetRect 1,1,664,664, scaled to the 318px noise circle.
+#define IDR_TEX_TOOLTIP_DECOLINE 121

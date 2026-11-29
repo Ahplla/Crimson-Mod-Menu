@@ -69,6 +69,8 @@ A knowledge image is raw RGBA8, not a texture or a file path. CrimsonKnowledgePo
 
 The host fits the image inside the panel's 330 pixel slot while keeping its aspect ratio and fades the top and bottom ten pixels, which matches how the game presents its own knowledge art. A square image fills the slot; a wide or tall image leaves space above and below or left and right.
 
+Behind the slot the host draws the same ink wash, noise circle and two thin noise rules the game uses, so a mod image sits on the native frame instead of bare background. Nothing extra is required from the mod: pass the pixels and the decoration follows. Popups without an image skip that decoration and shrink to the text.
+
 An image only exists while its popup is open; the host releases it after the popup fades out. Rebuilding the same pixels for a repeated call is unnecessary work, so keep the buffer in mod state and pass it again while the entry can be reopened.
 
 ## Choosing a dialog API
