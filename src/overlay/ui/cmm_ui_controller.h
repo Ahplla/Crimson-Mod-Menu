@@ -71,6 +71,7 @@ public:
     friend struct ControlRefinementTestAccess;
     friend struct ModHomepageTestAccess;
     friend struct VisibleItemsTestAccess;
+    friend struct ModEnablerTestAccess;
     friend struct AudioInputTestAccess;
     friend struct DeferredTargetTestAccess;
     friend struct TooltipTestAccess;
@@ -182,6 +183,12 @@ private:
     // 恢复当前页默认值
     // Reset the current page to defaults
     void ResetCurrentPageDefaults(const std::string& langCode);
+    // 模组列表中切换焦点模组的启停（键盘 R、手柄 Y 或点击按键提示）
+    // Toggle the focused mod's enabled state in the mod list (keyboard R, gamepad Y or clicking the key guide)
+    bool ToggleFocusedModEnabled();
+    // 被禁用的模组不能进入设置页，提示玩家先启用。
+    // A disabled mod cannot open its settings; tell the player to enable it first.
+    bool RejectDisabledMod(const std::string& modId);
     // 保存当前模组设置（可能弹出保存提示）
     // Save the current mod's settings (may raise the save prompt)
     void SaveCurrentMod(const std::string& langCode);
@@ -261,6 +268,11 @@ private:
     ULONGLONG m_dialogExitStarted = 0;
     float m_dialogExitAlpha = 1;
     MouseState m_dialogMouse;
+    // [GameHTML] knowledgepanel2.html:386-424：知识弹窗保留分类文本、分区几何与上传后的模组图片。
+    // [GameHTML] knowledgepanel2.html:386-424: knowledge popups retain the category text, section geometry and the uploaded mod image.
+    KnowledgePanelLayout m_knowledgePanel;
+    std::string m_dialogCategory;
+    ID2D1Bitmap* m_dialogImage = nullptr;
     // 视图状态模型
     // View state model
     UiModel         m_model;

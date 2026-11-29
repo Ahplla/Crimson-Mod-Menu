@@ -145,6 +145,10 @@ struct DisplayRow {
     // Chart attached to a long-text row; ChartStore owns the data, so pushed samples need no row-snapshot rebuild.
     std::shared_ptr<const ChartEntry> chart;
     bool           is_modified = false;
+    // 模组列表行：被玩家禁用（变暗并显示徽章）与启停选择待重启生效
+    // Mod list rows: disabled by the player (dimmed with a badge) and an enable choice pending a restart
+    bool           mod_disabled = false;
+    bool           mod_restart_pending = false;
     bool           expanded = false;
     // 分组行是否允许折叠（允许折叠时该行可聚焦、可点击切换展开/收起）
     // Whether this section row is collapsible (focusable and clickable to toggle collapse/expand)
@@ -403,6 +407,20 @@ struct ModalActionBar {
     D2D1_RECT_F buttonBounds[3]{};
     std::vector<KeyguideButton> keyguides;
     HoldGesture holds[3]{};
+};
+
+// [GameHTML] knowledgepanel2.html:386-424 #KnowledgeInfo：知识弹窗的分区几何，图片、标题牌与描述牌各自独立。
+// [GameHTML] knowledgepanel2.html:386-424 #KnowledgeInfo: geometry of the knowledge popup, with separate image, title plaque and description plaque.
+struct KnowledgePanelLayout {
+    D2D1_RECT_F panel{0, 0, 0, 0};
+    D2D1_RECT_F image{0, 0, 0, 0};
+    D2D1_RECT_F category{0, 0, 0, 0};
+    D2D1_RECT_F title{0, 0, 0, 0};
+    D2D1_RECT_F description{0, 0, 0, 0};
+    D2D1_RECT_F descriptionText{0, 0, 0, 0};
+    // 图片按自身比例居中放进 330px 方框，方框位置由 CSS 固定。
+    // The image keeps its own aspect inside a centered 330px box whose position comes from CSS.
+    bool hasImage = false;
 };
 
 struct SavePromptModal : ModalActionBar {

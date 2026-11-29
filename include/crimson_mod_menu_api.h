@@ -877,6 +877,42 @@ typedef struct CrimsonDialogOptions {
     void* user_data;
 } CrimsonDialogOptions;
 
+// 知识弹窗图片使用顶行优先、非预乘 RGBA8；宿主在返回前复制像素，因此像素缓冲区可立即释放。
+// Knowledge popup images use top-down straight RGBA8; the host copies pixels before returning, so the buffer can be released immediately.
+// 宽高各为 1..512，stride_bytes 至少为 width*4，byte_count 覆盖最后一行；struct_size 必须等于 sizeof(CrimsonKnowledgePopupImage)。
+// Width and height are 1..512, stride_bytes is at least width*4, byte_count covers the last row, and struct_size must equal sizeof(CrimsonKnowledgePopupImage).
+typedef struct CrimsonKnowledgePopupImage {
+    uint32_t struct_size;
+    uint32_t width;
+    uint32_t height;
+    uint32_t stride_bytes;
+    const uint8_t* pixels_rgba8;
+    uint64_t byte_count;
+} CrimsonKnowledgePopupImage;
+
+#define CRIMSON_KNOWLEDGE_IMAGE_MAX_EDGE 512u
+
+// 知识弹窗沿用游戏原生知识信息面板：可选大图、分类小标题、黄色标题与米色正文，只有一个关闭按键组。
+// Knowledge popups reuse the native knowledge information panel: optional large image, category caption, yellow title and beige body, with one dismissal keyguide.
+// 标题与正文必须非空，其余字符串可为空；struct_size 必须等于 sizeof(CrimsonKnowledgePopup)。
+// Title and message must be populated and other strings may be empty; struct_size must equal sizeof(CrimsonKnowledgePopup).
+// 用户关闭报告 CRIMSON_DIALOG_NO，close_dialog 取消报告 CRIMSON_DIALOG_CANCELLED。
+// User dismissal reports CRIMSON_DIALOG_NO and a close_dialog cancellation reports CRIMSON_DIALOG_CANCELLED.
+typedef struct CrimsonKnowledgePopup {
+    uint32_t struct_size;
+    const char* category;
+    const char* title;
+    const char* message;
+    const char* close_text;
+    const CrimsonKnowledgePopupImage* image;
+    CrimsonDialogResultFn on_result;
+    void* user_data;
+} CrimsonKnowledgePopup;
+
+// 与 show_dialog 共用弹窗队列、容量、所有权与结果回调线程；图片像素保留到弹窗关闭。
+// Shares the dialog queue, capacity, ownership and result thread with show_dialog; image pixels stay owned until the popup closes.
+typedef CrimsonDialogHandle (*CrimsonModMenuShowKnowledgePopupFn)(const char* mod_id, const CrimsonKnowledgePopup* popup);
+
 // 页签操作复制字符串，最多四项；按下时调用注册的 on_button_clicked。
 // Tab actions copy strings, allow up to four entries, and invoke the registered on_button_clicked on press.
 typedef struct CrimsonTabAction {
@@ -1242,6 +1278,9 @@ typedef struct CrimsonModMenuApiV1 {
     // 行提示追加在表尾，旧版较短函数表仍按 struct_size 保持可用。
     // Row tooltips append at the table tail; older shorter tables remain usable through struct_size.
     CrimsonModMenuSetItemTooltipFn set_item_tooltip;
+    // 知识弹窗同样追加在表尾，不改动既有成员布局。
+    // Knowledge popups also append at the table tail without touching existing member layout.
+    CrimsonModMenuShowKnowledgePopupFn show_knowledge_popup;
 } CrimsonModMenuApiV1;
 
 #define CRIMSON_MOD_MENU_API_V1_BASE_SIZE ((uint32_t)offsetof(CrimsonModMenuApiV1, set_tab_actions))

@@ -19,6 +19,7 @@ The default menu shortcut is F5. On an Xbox style controller, hold LB and press 
 | [Installation](Installation.md) | Requirements, placement, first launch, updates, and removal |
 | [Usage](Usage.md) | Navigation, settings, saving, search, text entry, and overlays |
 | [Configuration](Configuration.md) | Every host configuration option and its default |
+| [Enabling mods](Enabling-Mods.md) | Turning mods off and on from the mod list |
 | [Troubleshooting](Troubleshooting.md) | Practical checks for loading, input, persistence, and integration |
 | [Callback timeouts](Callback-Timeouts.md) | Callback time limits, recovery, and fault behavior |
 
@@ -40,6 +41,7 @@ The default menu shortcut is F5. On an Xbox style controller, hold LB and press 
 | [Tooltips](Tooltips.md) | Short hover and focus hints on setting rows, limits, and languages |
 | [Bindings](Bindings.md) | Keyboard and gamepad values, capture, and filtering |
 | [Hotkey listeners](Hotkeys.md) | Automatic keyboard and controller callbacks, live rebinding, and cleanup |
+| [Enabling mods](Enabling-Mods.md) | The player's enable switch, state queries, and change notification |
 | [Updates](Updates.md) | Refresh scopes, content replacement, and visibility |
 | [Pages](Pages.md) | Custom pages, custom rows, input events, and visible items |
 | [Overlays](Overlays.md) | Layer registration, ordering, drawing, and display context |

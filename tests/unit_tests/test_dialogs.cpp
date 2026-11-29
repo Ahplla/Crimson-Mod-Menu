@@ -7,7 +7,10 @@
 #include "overlay/cmm_overlay_assets.h"
 #include <wrl/client.h>
 #include <thread>
+#include <cmath>
 #include <cstdio>
+#include <cstdlib>
+#include <filesystem>
 #include <vector>
 
 #define DIALOG_CHECK(x) do { if (!(x)) { std::printf("[FAIL] Dialogs:%d: %s\n", __LINE__, #x); return 1; } } while (false)
@@ -15,6 +18,9 @@
 namespace cmm::ui {
 struct DialogExitTestAccess {
     static void Finish(UiController& c) { c.m_dialogExitStarted=GetTickCount64()-151; }
+    // 知识弹窗的分区几何只读暴露给测试，用于核对原生 CSS 的像素位置。
+    // Read-only access to the knowledge popup geometry so tests can verify the native CSS pixel positions.
+    static const KnowledgePanelLayout& Knowledge(const UiController& c) { return c.m_knowledgePanel; }
 };
 }
 
@@ -151,6 +157,136 @@ int TestModDialogs() {
     overlay.PrepareDialogs();
     DIALOG_CHECK(!input.IsMenuOpen());
     input.HandleWin32Message(nullptr, WM_KEYUP, VK_ESCAPE, 0);
+
+    // 知识弹窗：原生知识信息面板样式、图片像素复制与单一关闭键组。
+    // Knowledge popup: native knowledge information panel style, image pixel copying and one dismissal keyguide.
+    {
+        const auto closeEnough = [](float a, float b) { return std::fabs(a - b) < 0.75f; };
+        std::vector<std::uint8_t> rgba(64u * 48u * 4u);
+        for (std::uint32_t y = 0; y < 48; ++y) for (std::uint32_t x = 0; x < 64; ++x) {
+            auto* pixel = rgba.data() + (static_cast<std::size_t>(y) * 64u + x) * 4u;
+            pixel[0] = static_cast<std::uint8_t>(x * 4u);
+            pixel[1] = static_cast<std::uint8_t>(y * 5u);
+            pixel[2] = 0x40;
+            pixel[3] = 255u;
+        }
+        CrimsonKnowledgePopupImage image{};
+        image.struct_size = sizeof(image);
+        image.width = 64; image.height = 48; image.stride_bytes = 64u * 4u;
+        image.pixels_rgba8 = rgba.data(); image.byte_count = rgba.size();
+        struct KnowledgeResults { std::vector<CrimsonDialogResult> values; } knowledgeResults;
+        CrimsonKnowledgePopup popup{};
+        popup.struct_size = sizeof(popup);
+        popup.category = "Category";
+        popup.title = "Knowledge Title";
+        popup.message = "Knowledge body text used to verify the native description plaque.";
+        popup.close_text = "Dismiss";
+        popup.image = &image;
+        popup.user_data = &knowledgeResults;
+        popup.on_result = [](CrimsonDialogHandle, CrimsonDialogResult value, void* user) {
+            static_cast<KnowledgeResults*>(user)->values.push_back(value);
+        };
+        // 结构大小与必填文本先拒绝，再拒绝越界图片。
+        // Struct size and required text are rejected first, followed by out-of-range images.
+        auto broken = popup;
+        broken.struct_size = sizeof(popup) - 8;
+        DIALOG_CHECK(!mod.ShowKnowledgePopup(broken));
+        broken = popup; broken.title = nullptr;
+        DIALOG_CHECK(!mod.ShowKnowledgePopup(broken));
+        broken = popup; broken.message = "";
+        DIALOG_CHECK(!mod.ShowKnowledgePopup(broken));
+        auto wide = image; wide.width = CRIMSON_KNOWLEDGE_IMAGE_MAX_EDGE + 1u;
+        broken = popup; broken.image = &wide;
+        DIALOG_CHECK(!mod.ShowKnowledgePopup(broken));
+        auto shortPixels = image; shortPixels.byte_count = 16;
+        broken = popup; broken.image = &shortPixels;
+        DIALOG_CHECK(!mod.ShowKnowledgePopup(broken));
+        auto narrowStride = image; narrowStride.stride_bytes = 64u * 4u - 4u;
+        broken = popup; broken.image = &narrowStride;
+        DIALOG_CHECK(!mod.ShowKnowledgePopup(broken));
+        auto wrongImageSize = image; wrongImageSize.struct_size = sizeof(image) - 8;
+        broken = popup; broken.image = &wrongImageSize;
+        DIALOG_CHECK(!mod.ShowKnowledgePopup(broken));
+
+        const auto knowledge = mod.ShowKnowledgePopup(popup);
+        DIALOG_CHECK(knowledge);
+        const auto request = registry.GetActiveDialog();
+        DIALOG_CHECK(request && request->style == DialogStyle::Knowledge && request->category == "Category");
+        DIALOG_CHECK(request->image_width == 64 && request->image_height == 48 && request->image_pixels);
+        // 像素按预乘 BGRA 复制：红蓝交换，alpha 255 时数值不变。
+        // Pixels are copied as premultiplied BGRA: red and blue swap and alpha 255 keeps the values.
+        const auto* copied = request->image_pixels->data() + (static_cast<std::size_t>(1) * 64u + 2u) * 4u;
+        DIALOG_CHECK(copied[0] == 0x40 && copied[1] == 5u && copied[2] == 8u && copied[3] == 255u);
+
+        input.SetActiveDevice(InputDevice::KeyboardMouse);
+        DIALOG_CHECK(render() && input.IsMenuOpen() && !client.IsMenuOpen());
+        const auto& geometry = ui::DialogExitTestAccess::Knowledge(controller);
+        DIALOG_CHECK(geometry.hasImage && modal.keyguides.size() == 1);
+        DIALOG_CHECK(modal.keyguides[0].action == OverlayAction::BackOrClose && modal.keyguides[0].holdMs == 0);
+        DIALOG_CHECK(modal.keyguides[0].label == L"Dismiss");
+        // [GameCSS] knowledgepanel2.css:163,171,176：330px 图片框、480px 文字列、438px 标题宽。
+        // [GameCSS] knowledgepanel2.css:163,171,176: 330px image box, 480px text column, 438px title width.
+        DIALOG_CHECK(closeEnough(geometry.image.right - geometry.image.left, 330.0f));
+        DIALOG_CHECK(closeEnough(geometry.image.bottom - geometry.image.top, 247.5f));
+        DIALOG_CHECK(closeEnough(geometry.title.right - geometry.title.left, 418.0f));
+        DIALOG_CHECK(closeEnough(geometry.description.right - geometry.description.left, 451.2f));
+        DIALOG_CHECK(closeEnough(geometry.panel.right - geometry.panel.left, 560.0f));
+        DIALOG_CHECK(geometry.panel.top >= 20.0f && geometry.panel.bottom <= 1080.0f);
+        DIALOG_CHECK(geometry.image.left > geometry.panel.left && geometry.image.right < geometry.panel.right);
+        DIALOG_CHECK(geometry.category.bottom <= geometry.title.top);
+        DIALOG_CHECK(geometry.title.bottom <= geometry.description.top);
+        DIALOG_CHECK(geometry.description.bottom < geometry.panel.bottom);
+
+        // 审计渲染：仅在校验开关开启时导出图片，避免测试依赖磁盘。
+        // Audit render: images are exported only with the check switch enabled, so tests do not depend on disk writes.
+        if (std::getenv("CMM_DUMP_FRAMES")) {
+            const auto savePng = [&](const wchar_t* name) {
+                const auto directory = std::filesystem::current_path() / L"build";
+                std::filesystem::create_directories(directory);
+                ComPtr<IWICStream> stream; ComPtr<IWICBitmapEncoder> encoder; ComPtr<IWICBitmapFrameEncode> frame;
+                if (!wic || FAILED(wic->CreateStream(&stream))) return;
+                if (FAILED(stream->InitializeFromFilename((directory / name).c_str(), GENERIC_WRITE))) return;
+                if (FAILED(wic->CreateEncoder(GUID_ContainerFormatPng, nullptr, &encoder))) return;
+                if (FAILED(encoder->Initialize(stream.Get(), WICBitmapEncoderNoCache))) return;
+                if (FAILED(encoder->CreateNewFrame(&frame, nullptr))) return;
+                if (FAILED(frame->Initialize(nullptr))) return;
+                if (FAILED(frame->WriteSource(bitmap.Get(), nullptr))) return;
+                frame->Commit(); encoder->Commit();
+            };
+            savePng(L"knowledge-popup-image.png");
+            const float imagePanelHeight = geometry.panel.bottom - geometry.panel.top;
+            DIALOG_CHECK(registry.CompleteDialog(knowledge, CRIMSON_DIALOG_NO));
+            ui::DialogExitTestAccess::Finish(controller);
+            DIALOG_CHECK(render());
+            // 无图片版本：分类、标题与正文照常绘制，面板高度按文字收缩。
+            // Image-less variant: category, title and body still draw and the panel shrinks to the text.
+            auto textOnly = popup;
+            textOnly.image = nullptr;
+            const auto textHandle = mod.ShowKnowledgePopup(textOnly);
+            DIALOG_CHECK(textHandle);
+            DIALOG_CHECK(render());
+            const auto& textGeometry = ui::DialogExitTestAccess::Knowledge(controller);
+            DIALOG_CHECK(!textGeometry.hasImage);
+            DIALOG_CHECK(textGeometry.image.right == textGeometry.image.left);
+            DIALOG_CHECK(textGeometry.panel.bottom - textGeometry.panel.top < imagePanelHeight);
+            savePng(L"knowledge-popup-no-image.png");
+            DIALOG_CHECK(registry.CompleteDialog(textHandle, CRIMSON_DIALOG_NO));
+            ui::DialogExitTestAccess::Finish(controller);
+            DIALOG_CHECK(render());
+        }
+
+        input.HandleWin32Message(nullptr, WM_KEYDOWN, VK_ESCAPE, 0);
+        DIALOG_CHECK(render() && !registry.GetActiveDialog());
+        // 结果在下一帧准备阶段分发，与消息弹窗一致。
+        // Results are dispatched during the next frame's prepare step, matching message dialogs.
+        DIALOG_CHECK(render());
+        DIALOG_CHECK(knowledgeResults.values.size() == 1 && knowledgeResults.values[0] == CRIMSON_DIALOG_NO);
+        ui::DialogExitTestAccess::Finish(controller);
+        DIALOG_CHECK(render() && !controller.HasDialogVisual());
+        overlay.PrepareDialogs();
+        DIALOG_CHECK(!input.IsMenuOpen());
+        input.HandleWin32Message(nullptr, WM_KEYUP, VK_ESCAPE, 0);
+    }
 
     // 第三层页面继续绘制，但弹窗期间不接收输入；完成后原页面恢复。
     // Third-level pages continue rendering but receive no input until the dialog completes.

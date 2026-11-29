@@ -156,6 +156,12 @@ enum class SpriteId : std::uint16_t {
     Pattern_Hor01,
     Pattern_Ver01,
     Pattern_SquareDot,
+    // [GameCSS] knowledgepanel2.css:174 #KnowledgeInfoDiscriptionText 的斜纹底图。
+    // [GameCSS] knowledgepanel2.css:174 diagonal tile of #KnowledgeInfoDiscriptionText.
+    Pattern_Diagonal06,
+    // [GameCSS] cdcommon.css:46 .common-decoline-noise 的噪点底图。
+    // [GameCSS] cdcommon.css:46 noise tile of .common-decoline-noise.
+    Pattern_Noise02Alpha,
 
     // cd_commonimage_mainmenu_dimmed（主菜单暗角遮罩，整图拉伸）
     // cd_commonimage_mainmenu_dimmed (main menu vignette, stretched as a whole)
@@ -201,7 +207,11 @@ enum class SpriteId : std::uint16_t {
 
     // cd_common_tooltip_title_bg_04（提示框/弹窗标题背景横条 497x56）
     // cd_common_tooltip_title_bg_04 (tooltip / popup title background strip 497x56)
-    Common00_TooltipTitleBg04
+    Common00_TooltipTitleBg04,
+
+    // [GameCSS] knowledgepanel2.css:175 #KnowledgeInfoTitleBg：知识弹窗标题牌 417x71。
+    // [GameCSS] knowledgepanel2.css:175 #KnowledgeInfoTitleBg: knowledge popup title plaque 417x71.
+    Common00_TooltipTitleBg08
 };
 
 // 精灵信息：所属图集 + 图集内源矩形（虚拟 1080p 坐标）
@@ -390,6 +400,14 @@ inline SpriteInfo GetSpriteInfo(SpriteId id) {
             return { AtlasId::Pattern00, { 1018.0f, 1.0f, 1019.0f, 51.0f } };
         case SpriteId::Pattern_SquareDot:
             return { AtlasId::Pattern00, { 143.0f, 1016.0f, 155.0f, 1020.0f } };
+        // [GameTexture] cd_common_pattern_00.xml:22 cd_common_decoline_pattern_diagonal_06 GetRect 884,235,64,64。
+        // [GameTexture] cd_common_pattern_00.xml:22 cd_common_decoline_pattern_diagonal_06 GetRect 884,235,64,64.
+        case SpriteId::Pattern_Diagonal06:
+            return { AtlasId::Pattern00, { 884.0f, 235.0f, 948.0f, 299.0f } };
+        // [GameTexture] cd_common_pattern_00.xml:40 cd_common_pattern_noise_02_alpha GetRect 756,1,128,128。
+        // [GameTexture] cd_common_pattern_00.xml:40 cd_common_pattern_noise_02_alpha GetRect 756,1,128,128.
+        case SpriteId::Pattern_Noise02Alpha:
+            return { AtlasId::Pattern00, { 756.0f, 1.0f, 884.0f, 129.0f } };
 
         // cd_commonimage_mainmenu_dimmed（整图 256x256）
         // cd_commonimage_mainmenu_dimmed (whole image 256x256)
@@ -449,6 +467,11 @@ inline SpriteInfo GetSpriteInfo(SpriteId id) {
         // cd_common_tooltip_title_bg_04 (tooltip / popup title background strip)
         case SpriteId::Common00_TooltipTitleBg04:
             return { AtlasId::Common00, { 1.0f, 356.0f, 498.0f, 412.0f } };
+
+        // [GameTexture] cd_common_00.xml:43 cd_common_tooltip_title_bg_08 GetRect 454,69,417,71。
+        // [GameTexture] cd_common_00.xml:43 cd_common_tooltip_title_bg_08 GetRect 454,69,417,71.
+        case SpriteId::Common00_TooltipTitleBg08:
+            return { AtlasId::Common00, { 454.0f, 69.0f, 871.0f, 140.0f } };
 
         // 未知精灵：返回空矩形
         // Unknown sprite: return an empty rect

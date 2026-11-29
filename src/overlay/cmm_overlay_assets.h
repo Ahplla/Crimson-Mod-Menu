@@ -104,13 +104,18 @@ private:
     // 由图集源区域创建染色平铺位图
     // Create a tinted tile bitmap from an atlas source region
     ID2D1Bitmap* CreateTintedTileBitmap(ID2D1RenderTarget* dc, AtlasId atlas, const D2D1_RECT_F& src, D2D1_COLOR_F tint);
+    // [GameCSS] knowledgepanel2.css:174：把底图按 multiply 合成到不透明底色，生成整块可平铺材质。
+    // [GameCSS] knowledgepanel2.css:174: multiply the tile into an opaque base color and produce a fully tileable block.
+    ID2D1Bitmap* CreateBaseTileBitmap(ID2D1RenderTarget* dc, AtlasId atlas, const D2D1_RECT_F& src, D2D1_COLOR_F base);
 
     // 图集位图表（下标与 AtlasId 一一对应）
     // Atlas bitmap table (indexed 1:1 by AtlasId)
     std::array<ID2D1Bitmap*, static_cast<std::size_t>(AtlasId::Count)> m_atlases{};
     // 平铺位图槽数量（魔法数字 6：背景/遮罩/斜纹等常用平铺块数量）
     // Tile slot count (magic number 6: number of frequently used tile blocks such as backgrounds/masks/diagonals)
-    static constexpr std::size_t kTileSlotCount = 6;
+    // 平铺位图槽数量（魔法数字 8：背景/遮罩/斜纹/知识弹窗材质等常用平铺块数量）
+    // Tile slot count (magic number 8: number of frequently used tile blocks such as backgrounds/masks/diagonals/knowledge-popup materials)
+    static constexpr std::size_t kTileSlotCount = 8;
     // 平铺位图槽
     // Tile bitmap slots
     std::array<ID2D1Bitmap*, kTileSlotCount> m_tiles{};

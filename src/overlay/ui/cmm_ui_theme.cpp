@@ -332,6 +332,7 @@ void UiTheme::ReleaseTextFormats() {
     SafeRelease(&m_formatChartCaption);
     SafeRelease(&m_formatSmall);
     SafeRelease(&m_formatVersion);
+    SafeRelease(&m_formatKnowledgeBody);
     SafeRelease(&m_formatKeyguide);
     SafeRelease(&m_formatModalTitle);
     SafeRelease(&m_formatModalBody);
@@ -575,6 +576,11 @@ void UiTheme::CreateTextFormats(IDWriteFactory* dwriteFactory, const std::string
     // [GameCSS] settingsview.html:47 #VersionWrap 明确使用 font-size:15px。
     // [GameCSS] settingsview.html:47 #VersionWrap explicitly uses font-size:15px.
     dwriteFactory->CreateTextFormat(fontName, useCol, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 15.0f, L"", &m_formatVersion);
+    // [GameHTML] knowledgepanel2.html:411 #KnowledgeInfoDiscriptionText 使用 font-text-caption-minor-beige；[GameCSS] cdcommon_font.css:41 字号 15px。
+    // [GameHTML] knowledgepanel2.html:411 #KnowledgeInfoDiscriptionText uses font-text-caption-minor-beige; [GameCSS] cdcommon_font.css:41 sets font-size:15px.
+    // [GameCSS] knowledgepanel2.css:174 未声明行距，因此保留字体自然度量，不另外设定行高。
+    // [GameCSS] knowledgepanel2.css:174 omits line height, so the natural font metrics stay untouched.
+    dwriteFactory->CreateTextFormat(fontName, useCol, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 15.0f, L"", &m_formatKnowledgeBody);
     // [GameHTML] keyguide.thtml:63 #KeyGuideButtonText 使用 font-text-sub-white；[GameCSS] cdcommon_font.css:19 字号 18px。
     // [GameHTML] keyguide.thtml:63 #KeyGuideButtonText uses font-text-sub-white; [GameCSS] cdcommon_font.css:19 sets font-size:18px.
     dwriteFactory->CreateTextFormat(fontName, useCol, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 18.0f, L"", &m_formatKeyguide);
@@ -634,7 +640,7 @@ void UiTheme::CreateTextFormats(IDWriteFactory* dwriteFactory, const std::string
     // [GameCSS] cdcommon_font.css:6-45 的 Basefont；按用户指定顺序用游戏字体补字，最后使用系统默认回退。
     // [GameCSS] cdcommon_font.css:6-45 Basefont; use the requested game-font order for missing glyphs, then system fallback.
     for (auto* format : {m_formatTab, m_formatSection, m_formatItem, m_formatValue, m_formatValueLeft,
-            m_formatTable, m_formatDescTitle, m_formatDescBody, m_formatSmall, m_formatVersion,
+            m_formatTable, m_formatDescTitle, m_formatDescBody, m_formatSmall, m_formatVersion, m_formatKnowledgeBody,
             m_formatToastShort, m_formatToastPanel, m_formatToastTitle, m_formatToastEventTitle, m_formatToastEventBody, m_formatChartCaption, m_formatKeyguide, m_formatModalTitle, m_formatModalBody, m_formatEdit, m_formatEditMultiline})
         FontLoader::Instance().ApplyFontFallback(format);
 
@@ -656,6 +662,7 @@ void UiTheme::CreateTextFormats(IDWriteFactory* dwriteFactory, const std::string
     }
     if (m_formatSmall)         { m_formatSmall->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING); m_formatSmall->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER); }
     if (m_formatVersion)       { m_formatVersion->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING); m_formatVersion->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER); }
+    if (m_formatKnowledgeBody) { m_formatKnowledgeBody->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING); m_formatKnowledgeBody->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR); m_formatKnowledgeBody->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP); }
     if (m_formatKeyguide)      { m_formatKeyguide->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING); m_formatKeyguide->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER); m_formatKeyguide->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP); }
     if (m_formatEdit)          { m_formatEdit->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING); m_formatEdit->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER); m_formatEdit->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP); }
     if (m_formatEditMultiline) {
