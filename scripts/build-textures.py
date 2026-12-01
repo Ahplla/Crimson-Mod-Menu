@@ -38,7 +38,6 @@ SOURCES = {
     'material_noise': 'ui/texture/material_noise_common.dds',
     'itemquickslot_03': 'ui/texture/cd_hud_itemquickslot_03.dds',
     'itemquickslot_02': 'ui/texture/cd_hud_itemquickslot_02.dds',
-    'itemquickslot_05': 'ui/texture/cd_hud_itemquickslot_05.dds',
     'ink_bg_02': 'ui/texture/cd_ink_bg_02.dds',
     'ink_bg_03': 'ui/texture/cd_ink_bg_03.dds',
     'knowledge_character': 'ui/texture/image/knowledgeimage/cd_knowledgeimage_character_bg.dds',
@@ -107,14 +106,6 @@ def build(sources, quality):
     # [GameXML] cd_common_pattern_00.xml:17 diagonal_03_1 GetRect=818,379,60,60；[GameCSS] settingsview.html:69 底色 #3f3b36
     entries.append(('tex_diag_band.webp', multiply(crop(pattern, (818, 379, 878, 439)), (0x3f, 0x3b, 0x36)),
                     'diagonal_03_1 × #3f3b36（settingsview.html:69）'))
-
-    # [GameXML] cd_hud_itemquickslot_05.xml:2 cd_hud_itemquickslot_catecory_img_arrow GetRect=1,213,210,210；
-    # [GameCSS] itemquickslotview2.css:112 .quickslot-item-image-changeablereserveslot：空槽箭头按 105px、0.3 透明度绘制。
-    # [GameXML] cd_hud_itemquickslot_05.xml:2 cd_hud_itemquickslot_catecory_img_arrow GetRect=1,213,210,210;
-    # [GameCSS] itemquickslotview2.css:112 .quickslot-item-image-changeablereserveslot: empty-slot arrow drawn at 105px and 0.3 opacity.
-    entries.append(('cd_hud_itemquickslot_05.webp',
-                    crop(load(sources['itemquickslot_05']), (1, 213, 211, 423)),
-                    'catecory_img_arrow 1:1 裁切 / 1:1 crop'))
 
     # [GameXML] cd_ink_bg_03.xml:2 cd_ink_bg_label_01_alpha GetRect=1,477,500,106：1:1 无损裁切。
     # [GameXML] cd_ink_bg_03.xml:2 cd_ink_bg_label_01_alpha GetRect=1,477,500,106: a 1:1 crop.

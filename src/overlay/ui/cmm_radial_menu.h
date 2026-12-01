@@ -184,6 +184,7 @@ private:
     std::string SliceIdentity(int index) const;
     void EnsureFormats(IDWriteFactory* dwrite, const std::string& lang);
     std::wstring Ellipsize(const UiTheme& theme, const std::string& text, IDWriteTextFormat* format, float maxWidth);
+    std::wstring WrapTwoLines(IDWriteFactory* dwrite, const std::string& text, IDWriteTextFormat* format, float maxWidth);
     // 方向到已占用的格：空格与死区返回 -1。
     // Direction to an occupied slot: empty slots and the deadzone return -1.
     int OccupiedSlot(float dx, float dy, float deadzone) const noexcept;
@@ -243,6 +244,8 @@ private:
     // 绘制资源：文字格式按语言与字体缓存。
     // Render resources: text formats cached per language and font.
     Microsoft::WRL::ComPtr<IDWriteTextFormat> m_fmtTitle;
+    Microsoft::WRL::ComPtr<IDWriteTextFormat> m_fmtTitleWrap;
+    Microsoft::WRL::ComPtr<IDWriteTextFormat> m_fmtTitleBottom;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> m_fmtValue;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> m_fmtCenterTitle;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> m_fmtCenterBody;

@@ -85,18 +85,16 @@ struct ViewportMetrics {
     }
 };
 
-// [GameCSS] gamecommon.css:74 .ui-view-max-size-21-9（max-width:2520px）与 settingsview.html:52-76 边角锚定容器（ui-scale-left-top / ui-scale-right-bot）
-// [GameCSS] gamecommon.css:74 .ui-view-max-size-21-9 (max-width:2520px) and settingsview.html:52-76 corner-anchored layers (ui-scale-left-top / ui-scale-right-bot)
-// [GameCSS] gamecommon.css:78 .reference-size（1920px × 1080px 设计基准）
-// [GameCSS] gamecommon.css:78 .reference-size (1920px x 1080px design baseline)
-// 视口度量计算（实机 1920x1200 / 1920x1080 / 21:9 像素实证）：
-// Viewport metrics computation (verified against live 1920x1200 / 1920x1080 / 21:9 captures):
-// 1. 常规及宽屏（16:10 如 1920x1200、16:9、21:9、32:9）：统一按 1080p 屏高缩放（scale = screenH / 1080），
-//    逻辑高度恒为 1080px，逻辑宽度为 min(screenW / scale, 2520px) 并水平居中（16:10 为 1728x1080，与游戏完全一致）
-// 1. Standard & widescreen (16:10 like 1920x1200, 16:9, 21:9, 32:9): always scale by 1080p height (scale = screenH / 1080),
-//    logical height is always 1080px, logical width is min(screenW / scale, 2520px) centered horizontally (1728x1080 on 16:10, exact match to game)
-// 2. 极窄屏（如 4:3 / 5:4，逻辑宽度小于 1680px 时）：按 1680 设计宽度缩放，防止左右两栏重叠
-// 2. Very narrow aspects (e.g. 4:3 / 5:4 where logical width < 1680px): scale by 1680 design width to prevent column overlap
+// [GameXML] uigameconfig.xml:5,306 ReferenceDimension(1920x1080) 与 UIWindow GameMain auto-scaling="true" use-auto-pr="true"
+// [GameXML] uigameconfig.xml:5,306 ReferenceDimension(1920x1080) and UIWindow GameMain auto-scaling="true" use-auto-pr="true"
+// [GameCode] CrimsonDesert.exe RVA 0x123d94d0（阈值初始化 0x394280 -> 1.59, 0x394380 -> 2.40）：
+// [GameCode] CrimsonDesert.exe RVA 0x123d94d0 (thresholds initialized at 0x394280 -> 1.59, 0x394380 -> 2.40):
+// 宽高比在 (1.59, 2.40) 内按高缩放 screenH/1080，超出区间取 min(screenW/1920, screenH/1080)
+// Use screenH/1080 when aspect is in (1.59, 2.40), otherwise min(screenW/1920, screenH/1080)
+// [GameCSS] gamecommon.css:74 .ui-view-max-size-21-9（max-width:2520px, max-height:1080px, top:50%, left:50%, translate(-50%,-50%)）
+// [GameCSS] gamecommon.css:74 .ui-view-max-size-21-9 (max-width:2520px, max-height:1080px, top:50%, left:50%, translate(-50%,-50%))
+// [GameHTML] settingsview.html:145 与 itemquickslotview2.html:54 均使用 #UIViewMaxSize.ui-view-max-size-21-9
+// [GameHTML] settingsview.html:145 and itemquickslotview2.html:54 both use #UIViewMaxSize.ui-view-max-size-21-9
 inline ViewportMetrics ComputeViewportMetrics(float renderW, float renderH,
                                               float clientW = 0.0f, float clientH = 0.0f) noexcept {
     ViewportMetrics m{};
@@ -105,26 +103,28 @@ inline ViewportMetrics ComputeViewportMetrics(float renderW, float renderH,
     m.clientW = (clientW > 1.0f) ? clientW : m.screenW;
     m.clientH = (clientH > 1.0f) ? clientH : m.screenH;
 
-    // 优先按 1080p 屏高缩放（实测 1920x1200 游戏 scale = 1200/1080 = 1.1111, viewW = 1728, viewH = 1080）
-    // Prefer 1080p height scaling (measured on live 1920x1200 game: scale = 1200/1080 = 1.1111, viewW = 1728, viewH = 1080)
-    const float heightScale = std::max(0.25f, m.screenH / 1080.0f);
-    const float logicalWByH = static_cast<float>(static_cast<double>(m.screenW) * 1080.0 / static_cast<double>(m.screenH));
+    constexpr float kRefW = 1920.0f;
+    constexpr float kRefH = 1080.0f;
+    constexpr float kMinHeightScaleAspect = 1.59f;
+    constexpr float kMaxHeightScaleAspect = 2.40f;
+    constexpr float kMaxViewW = 2520.0f;
+    constexpr float kMaxViewH = 1080.0f;
 
-    if (logicalWByH >= 1680.0f) {
-        m.scale = heightScale;
-        m.viewW = std::min(logicalWByH, 2520.0f);
-        m.viewH = 1080.0f;
-        m.originX = (logicalWByH > 2520.0f)
-            ? std::max(0.0f, std::floor((m.screenW - m.viewW * m.scale) * 0.5f))
-            : 0.0f;
-        m.originY = 0.0f;
-    } else {
-        m.scale = std::max(0.25f, m.screenW / 1680.0f);
-        m.viewW = 1680.0f;
-        m.viewH = std::max(1080.0f, m.screenH / m.scale);
-        m.originX = 0.0f;
-        m.originY = 0.0f;
-    }
+    const double scaleW = static_cast<double>(m.screenW) / static_cast<double>(kRefW);
+    const double scaleH = static_cast<double>(m.screenH) / static_cast<double>(kRefH);
+    const float aspect = m.screenW / m.screenH;
+    const double rawScale = (aspect > kMinHeightScaleAspect && aspect < kMaxHeightScaleAspect)
+        ? scaleH
+        : std::min(scaleW, scaleH);
+    const double safeScale = std::max(1e-3, rawScale);
+    m.scale = static_cast<float>(safeScale);
+
+    const float logicalW = static_cast<float>(static_cast<double>(m.screenW) / safeScale);
+    const float logicalH = static_cast<float>(static_cast<double>(m.screenH) / safeScale);
+    m.viewW = std::min(logicalW, kMaxViewW);
+    m.viewH = std::min(logicalH, kMaxViewH);
+    m.originX = std::max(0.0f, std::floor((m.screenW - m.viewW * m.scale) * 0.5f));
+    m.originY = std::max(0.0f, std::floor((m.screenH - m.viewH * m.scale) * 0.5f));
     return m;
 }
 

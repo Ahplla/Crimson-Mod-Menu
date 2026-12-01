@@ -47,9 +47,6 @@ int TestEmbeddedTextureIntegrity() {
         // [GameXML] cd_hud_itemquickslot_02.xml:1 GetRect="1,1,900,900"; [GameCSS] templatecommon.css:1893 #333030 multiply:
         // the page is kept whole as the game's rect defines it (no cropping), baked and scaled into the 650px wheel box.
         {IDR_TEX_ITEMQUICKSLOT_WASH, 650, 650, 0x51e6baad903f37f2ull, 0x14e8fa10bc6a4109ull},
-        // [GameXML] cd_hud_itemquickslot_05.xml:2 cd_hud_itemquickslot_catecory_img_arrow GetRect="1,213,210,210"：空槽类别箭头，1:1 裁切。
-        // [GameXML] cd_hud_itemquickslot_05.xml:2 cd_hud_itemquickslot_catecory_img_arrow GetRect="1,213,210,210": the empty-slot category arrow, cut 1:1.
-        {IDR_TEX_ITEMQUICKSLOT_05, 210, 210, 0x42f36644cc7b6c99ull, 0xc6db06b46c78112eull},
     };
 #define TEXTURE_CHECK(condition) do { if (!(condition)) { \
     std::fprintf(stderr, "Texture integrity failed at line %d: %s\n", __LINE__, #condition); return 1; \
