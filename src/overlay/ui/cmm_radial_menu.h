@@ -93,7 +93,11 @@ public:
     // [GameCSS] itemquickslotview2.css:167-170 focus_in: the background reaches 1.01 at 50ms and 1 at 100ms; option changes use the separate 120ms animation at :331-352.
     static constexpr ULONGLONG kFocusMs = 117;
     static constexpr ULONGLONG kSelectMs = 120;
-    static constexpr float kMouseDeadzone = 64.0f;
+    // [GameCode] CrimsonDesert.exe RVA 0x128a1f7..0x128a21b (UIGamePlayControlCommon_RadialCursor):
+    // [GameCode] CrimsonDesert.exe RVA 0x128a1f7..0x128a21b (UIGamePlayControlCommon_RadialCursor):
+    // 鼠标中心死区判定为 dx*dx + dy*dy < 100.0（即半径 10px），而非 64px。
+    // The native mouse center deadzone is dx*dx + dy*dy < 100.0 (radius 10 px), not 64 px.
+    static constexpr float kMouseDeadzone = 10.0f;
     static constexpr float kStickDeadzone = 0.5f;
     // [GameSeq] itemquickslotview2.css:1-4 的 .cpp-show 与 .cpp-hide 分别指向 cd_seq_ui_itemquickslot_all_appear 与 all_disappear，
     // 两者 _endTimePiece 为 1199 与 659，每秒 3600 time piece（与 cmm_ui_native_motion.h 的弹窗同单位）→ 333ms 与 183ms。
