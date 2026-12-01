@@ -847,6 +847,8 @@ void RadialMenu::ReleaseResources() {
     m_icons.clear();
     m_iconTarget = nullptr;
     m_fmtTitle.Reset();
+    m_fmtTitleWrap.Reset();
+    m_fmtTitleBottom.Reset();
     m_fmtValue.Reset();
     m_fmtCenterTitle.Reset();
     m_fmtCenterBody.Reset();
@@ -885,9 +887,52 @@ void RadialMenu::EnsureFormats(IDWriteFactory* dwrite, const std::string& lang) 
     // [GameCSS] cdcommon_font.css:26,34：扇区标签 19px，数值与说明 17px；itemquickslotview2.css:58 中心提示名 28px。
     // [GameCSS] cdcommon_font.css:26,34: slice labels at 19px, values and captions at 17px; itemquickslotview2.css:58 puts the center tooltip name at 28px.
     make(19.0f, false, m_fmtTitle);
+    // 设计需要：无图标扇区使用 19px 居中两行换行标签（虽然与游戏单行底对齐不同，但因无图标属于预期设计）。
+    // Intentional design: icon-less slots use 19px two-line wrapped labels (differs from the game's icon-centric single-line layout by design).
+    make(19.0f, true, m_fmtTitleWrap);
+    if (m_fmtTitleWrap) m_fmtTitleWrap->SetWordWrapping(DWRITE_WORD_WRAPPING_EMERGENCY_BREAK);
+    make(19.0f, true, m_fmtTitleBottom);
+    if (m_fmtTitleBottom) {
+        m_fmtTitleBottom->SetWordWrapping(DWRITE_WORD_WRAPPING_EMERGENCY_BREAK);
+        m_fmtTitleBottom->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+    }
     make(17.0f, false, m_fmtValue);
     make(28.0f, true, m_fmtCenterTitle);
     make(17.0f, true, m_fmtCenterBody);
+}
+
+// 最多两行换行：在 maxWidth 内超出两行时截断并加省略号，结果按文本与宽度缓存。
+// Wrap up to two lines: truncate with an ellipsis when exceeding two lines within maxWidth, cached by text and width.
+std::wstring RadialMenu::WrapTwoLines(IDWriteFactory* dwrite, const std::string& text, IDWriteTextFormat* format, float maxWidth) {
+    std::wstring wide = Utf8ToWide(text);
+    if (wide.empty() || !dwrite || !format) return wide;
+    std::wstring key = wide;
+    key += L'\x1f';
+    key += std::to_wstring(static_cast<int>(maxWidth));
+    key += L'2';
+    if (const auto found = m_ellipsized.find(key); found != m_ellipsized.end()) return found->second;
+    const auto fitsTwoLines = [&](const std::wstring& candidate) -> bool {
+        Microsoft::WRL::ComPtr<IDWriteTextLayout> layout;
+        if (FAILED(dwrite->CreateTextLayout(candidate.c_str(), static_cast<UINT32>(candidate.size()),
+                                            format, maxWidth, 1000.0f, &layout)) || !layout) return true;
+        DWRITE_TEXT_METRICS metrics{};
+        if (FAILED(layout->GetMetrics(&metrics))) return true;
+        return metrics.lineCount <= 2u;
+    };
+    std::wstring result = wide;
+    if (!fitsTwoLines(wide)) {
+        std::size_t keep = wide.size();
+        while (keep > 1) {
+            --keep;
+            if (keep > 0 && IS_LOW_SURROGATE(wide[keep]) && IS_HIGH_SURROGATE(wide[keep - 1])) --keep;
+            while (keep > 1 && wide[keep - 1] == L' ') --keep;
+            result = wide.substr(0, keep) + L"…";
+            if (fitsTwoLines(result)) break;
+        }
+    }
+    if (m_ellipsized.size() > 512) m_ellipsized.clear();
+    m_ellipsized.emplace(std::move(key), result);
+    return result;
 }
 
 // 超出宽度时截断并加省略号，结果按文本与宽度缓存。
@@ -1025,18 +1070,13 @@ void RadialMenu::Render(ID2D1RenderTarget* dc, const UiTheme& theme, IDWriteFact
             dc->SetTransform(wheel);
             const auto center = Polar(kSlotRadius, step * i);
             if (!occupied) {
-                // [GameCSS] itemquickslotview2.css:112：空槽105px类别图，opacity 0.3，图标保持正立。
-                // [GameCSS] itemquickslotview2.css:112: empty slots use upright 105px category icons at opacity 0.3.
-                assets.DrawSprite(dc, SpriteId::ItemQuickslot_CategoryArrow,
-                    {center.x - 52.5f, center.y - 52.5f, center.x + 52.5f, center.y + 52.5f}, shader::NativeTextureOpacity(0.3f));
+                // 设计需要：游戏原生空槽叠加默认类别箭头（佣兵、装备等），但模组轮盘没有对应图标，
+                // 故刻意不绘制默认箭头叠层，仅保留原生环底暗盘；此差异为预期设计。
+                // Intentional design: the game overlays a default category arrow on empty slots (mercenaries, gear, etc.),
+                // whereas the mod wheel has no matching icons, so the default arrow overlay is intentionally omitted.
                 continue;
             }
             const auto& slice = m_slices[i];
-            // [GameCSS] itemquickslotview2.css:380 .quickslot-item-name：266px盒内bottom68px、height30px；标签独立于焦点动画。
-            // [GameCSS] itemquickslotview2.css:380 .quickslot-item-name: bottom68px and height30px inside a 266px box; labels remain independent of focus animation.
-            const auto titleRect = D2D1::RectF(center.x - 85, center.y + 35, center.x + 85, center.y + 65);
-            theme.DrawTextShadowed(dc, Ellipsize(theme, slice.title, m_fmtTitle.Get(), 170), m_fmtTitle.Get(), titleRect,
-                hovered ? theme.SliceFocus() : theme.White());
             if (slice.icon) {
                 auto& cached = m_icons[slice.icon.get()];
                 if (!cached.bitmap) {
@@ -1065,9 +1105,19 @@ void RadialMenu::Render(ID2D1RenderTarget* dc, const UiTheme& theme, IDWriteFact
                 Widgets::RenderSelectionDots(dots, center.x, center.y - 53,
                     slice.control == CRIMSON_CONTROL_TOGGLE ? 2 : slice.optionCount,
                     slice.control == CRIMSON_CONTROL_TOGGLE ? (slice.checked ? 1 : 0) : static_cast<int>(slice.optionIndex));
+                // [GameCSS] itemquickslotview2.css:380 .quickslot-item-name：带图标时标题留在图标下方，并允许最多两行换行。
+                // [GameCSS] itemquickslotview2.css:380 .quickslot-item-name: keep the label below the icon, allowing up to two wrapped lines.
+                const auto titleRect = D2D1::RectF(center.x - 68, center.y + 34, center.x + 68, center.y + 82);
+                theme.DrawTextShadowed(dc, WrapTwoLines(dwrite, slice.title, m_fmtTitleBottom.Get(), 136), m_fmtTitleBottom.Get(), titleRect,
+                    hovered ? theme.SliceFocus() : theme.White());
             } else if (slice.kind == RadialSliceKind::Mod || slice.kind == RadialSliceKind::Menu) {
-                assets.DrawSprite(dc, SpriteId::ItemQuickslot_CategoryArrow,
-                    {center.x - 52.5f, center.y - 52.5f, center.x + 52.5f, center.y + 52.5f}, shader::NativeTextureOpacity(0.3f));
+                // 设计需要：模组与入口扇区没有图标，且刻意不叠加默认类别箭头，
+                // 因此将标题移至扇区中心并支持最多两行换行；虽然与游戏底部单行位置不同，但是预期设计。
+                // Intentional design: mod and menu slices have no icons and intentionally omit the default category arrow,
+                // so the title is centered in the slice with up to two wrapped lines; this differs from the game's bottom single-line layout by design.
+                const auto titleRect = D2D1::RectF(center.x - 68, center.y - 26, center.x + 68, center.y + 26);
+                theme.DrawTextShadowed(dc, WrapTwoLines(dwrite, slice.title, m_fmtTitleWrap.Get(), 136), m_fmtTitleWrap.Get(), titleRect,
+                    hovered ? theme.SliceFocus() : theme.White());
             } else {
                 // [GameCSS] selection.css:14、cdcommon_font.css:26：选项与数值居中，17px字幕不随悬停缩放。
                 // [GameCSS] selection.css:14 and cdcommon_font.css:26: centered options and values, with static 17px captions during hover.
@@ -1087,6 +1137,11 @@ void RadialMenu::Render(ID2D1RenderTarget* dc, const UiTheme& theme, IDWriteFact
                         slice.control == CRIMSON_CONTROL_TOGGLE ? 2 : slice.optionCount,
                         slice.control == CRIMSON_CONTROL_TOGGLE ? (slice.checked ? 1 : 0) : static_cast<int>(slice.optionIndex));
                 }
+                // 设计需要：无图标控件标题保留在数值与轨道下方，并支持最多两行换行避免长标题截断；此差异为预期设计。
+                // Intentional design: icon-less control titles sit below the value/track and wrap up to two lines to avoid truncating long names.
+                const auto titleRect = D2D1::RectF(center.x - 68, center.y + 34, center.x + 68, center.y + 82);
+                theme.DrawTextShadowed(dc, WrapTwoLines(dwrite, slice.title, m_fmtTitleBottom.Get(), 136), m_fmtTitleBottom.Get(), titleRect,
+                    hovered ? theme.SliceFocus() : theme.White());
             }
         }
         dc->SetTransform(wheel);
@@ -1127,9 +1182,14 @@ void RadialMenu::Render(ID2D1RenderTarget* dc, const UiTheme& theme, IDWriteFact
         const std::string heading = m_level == 2 ? m_modTitle : I18nManager::Instance().GetText("cmm_radial_title", "Quick Menu");
         theme.DrawTextShadowed(dc, Ellipsize(theme, heading, m_fmtCenterTitle.Get(), 430), m_fmtCenterTitle.Get(),
             {cx - 215, cy - 405, cx + 215, cy - 355}, theme.White());
-        if (m_pageCount > 1) theme.DrawTextShadowed(dc,
-            Utf8ToWide(std::to_string(m_page + 1) + " · " + std::to_string(m_pageCount)), m_fmtValue.Get(),
-            {cx - 125, cy - 355, cx + 125, cy - 330}, theme.TextDim());
+        if (m_pageCount > 1) {
+            // [GameHTML] selection.thtml:174-176 CommonItemSelector max-item-by-page="10"：复用游戏原生页码圆点，每组最多显示 10 个圆点。
+            // [GameHTML] selection.thtml:174-176 CommonItemSelector max-item-by-page="10": reuse the game's native page dots, showing at most 10 dots per group.
+            RenderContext pageDots{};
+            pageDots.dc = dc;
+            pageDots.theme = &theme;
+            Widgets::RenderSelectionDots(pageDots, cx, cy - 344.0f, m_pageCount, static_cast<int>(m_page));
+        }
         if (fading) dc->PopLayer();
     }
     if (rootAlpha > 0) {

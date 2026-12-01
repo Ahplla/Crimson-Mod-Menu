@@ -1177,6 +1177,24 @@ int TestTextEditMultilineAndViewportScaling() {
     CMM_EXPECT(std::fabs(vp219.viewW - 2520.0f) < 0.001f);
     CMM_EXPECT(vp219.originX > 0.0f);
 
+    // 验证窄屏（aspect <= 1.59，如 4:3 与 1:10 长条）回退到居中的 1920x1080 16:9 画布
+    // Verify narrow aspects (aspect <= 1.59, such as 4:3 and 1:10 strips) fall back to a centered 1920x1080 16:9 canvas
+    const auto vp43 = cmm::ui::ComputeViewportMetrics(1280.0f, 960.0f);
+    CMM_EXPECT(std::fabs(vp43.scale - (1280.0f / 1920.0f)) < 0.001f);
+    CMM_EXPECT(std::fabs(vp43.viewW - 1920.0f) < 0.1f);
+    CMM_EXPECT(std::fabs(vp43.viewH - 1080.0f) < 0.1f);
+    CMM_EXPECT(std::fabs(vp43.originX - 0.0f) < 0.001f);
+    CMM_EXPECT(std::fabs(vp43.originY - 120.0f) < 0.5f);
+
+    const auto vpTallStrip = cmm::ui::ComputeViewportMetrics(200.0f, 2000.0f);
+    CMM_EXPECT(std::fabs(vpTallStrip.scale - (200.0f / 1920.0f)) < 0.0005f);
+    CMM_EXPECT(std::fabs(vpTallStrip.viewW - 1920.0f) < 0.1f);
+    CMM_EXPECT(std::fabs(vpTallStrip.viewH - 1080.0f) < 0.1f);
+    CMM_EXPECT(std::fabs(vpTallStrip.originX - 0.0f) < 0.001f);
+    CMM_EXPECT(vpTallStrip.originY > 900.0f);
+    CMM_EXPECT(std::fabs(vpTallStrip.ScreenToVirtualX(100.0f) - 960.0f) < 0.5f);
+    CMM_EXPECT(std::fabs(vpTallStrip.ScreenToVirtualY(vpTallStrip.originY + 540.0f * vpTallStrip.scale) - 540.0f) < 0.5f);
+
     // 验证渲染分辨率与窗口客户区分辨率不同时的坐标映射
     // Verify coordinate mapping when render resolution differs from window client resolution
     const auto vpScaled = cmm::ui::ComputeViewportMetrics(2560.0f, 1440.0f, 1280.0f, 720.0f);
