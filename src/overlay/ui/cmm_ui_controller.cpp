@@ -113,7 +113,7 @@ bool ResolveItemByKey(const std::string& modId, const std::string& tabKey, const
 bool UiController::ProcessTabActions(std::vector<OverlayAction>& actions, MouseState& mouse) {
     auto& input = OverlayInput::Instance();
     const auto presses = input.ConsumeShortcutPresses();
-    if (!m_model.inDetail || m_model.isEditingText || m_model.capturingRowIndex != SIZE_MAX ||
+    if (m_model.radialSelection || !m_model.inDetail || m_model.isEditingText || m_model.capturingRowIndex != SIZE_MAX ||
         m_model.savePrompt.active || m_model.confirmModal.active || m_model.fileBrowser.active ||
         m_model.multilineModal.active || m_model.search.active || ModRegistry::Instance().GetActiveCustomPage().active ||
         m_model.activeTabIndex >= m_model.tabs.size()) return false;
@@ -198,9 +198,57 @@ void UiController::Release() {
     m_dwriteFactory = nullptr;
 }
 
+void UiController::BeginRadialSelection() {
+    ReturnToModListDirect();
+    m_model.radialSelection = true;
+    m_radialReturnRequested = false;
+    m_model.search = {};
+    m_model.lastBuild.revision = 0;
+    m_model.SetStatusBanner(I18nManager::Instance().GetText("cmm_radial_selection_hint",
+        "Add a mod, or open it to choose a control."));
+}
+
+bool UiController::CanAddFocusedToRadial() const {
+    if (m_model.selectedRowIndex >= m_model.rows.size()) return false;
+    const auto& row = m_model.rows[m_model.selectedRowIndex];
+    if (row.kind == RowKind::ModHeader) return !row.mod_disabled;
+    return m_model.inDetail && row.tab_index < m_model.tabs.size() && !row.item.key.empty() && !row.item.hidden &&
+        IsRadialControlSupported(row.item) && !(row.item.radial_flags & CRIMSON_RADIAL_HIDE);
+}
+
+bool UiController::AddFocusedToRadial() {
+    if (!CanAddFocusedToRadial()) return false;
+    const auto& row = m_model.rows[m_model.selectedRowIndex];
+    RadialEntry entry{row.mod_id, {}, {}};
+    if (row.kind != RowKind::ModHeader) {
+        entry.tab_key = m_model.tabs[row.tab_index].tab_key;
+        entry.item_key = row.item.key;
+    }
+    // 再次解析稳定身份，防止绘制快照过期后添加隐藏、禁用或已注销的目标。
+    // Re-resolve stable identities so a stale draw snapshot cannot add a hidden, disabled or unregistered target.
+    RegisteredMod mod;
+    std::size_t index = 0;
+    if (!ModRegistry::Instance().GetModSnapshot(entry.mod_id, index, mod) || !mod.enabled) return false;
+    if (!entry.item_key.empty()) {
+        bool valid = false;
+        for (const auto& tab : mod.tabs) if (tab.key == entry.tab_key)
+            for (const auto& section : tab.sections) if (!section.hidden)
+                for (const auto& item : section.items) if (item.key == entry.item_key)
+                    valid = !item.hidden && IsRadialControlSupported(item) && !(item.radial_flags & CRIMSON_RADIAL_HIDE);
+        if (!valid) return false;
+    }
+    if (!HostConfigStore::Instance().AddRadialEntry(entry)) return false;
+    audio::Play(CRIMSON_SOUND_CONFIRM);
+    m_model.SetStatusBanner(I18nManager::Instance().GetText("cmm_radial_added", "Added to the wheel."));
+    if (m_model.radialSelection) m_radialReturnRequested = true;
+    return true;
+}
+
 // 菜单打开时调用：记录打开动画起始时间并重置所有瞬时交互/弹窗/拖拽状态
 // Called when the menu opens: record the open-animation start tick and reset all transient modal/edit/drag states
 void UiController::NotifyOpened() {
+    m_model.radialSelection = false;
+    m_radialReturnRequested = false;
     // [GameCSS] cdcommon.css:7 #MainMenuDimmedView.cpp-show-panel 的打开音效。
     // [GameCSS] cdcommon.css:7 #MainMenuDimmedView.cpp-show-panel opens the menu.
     audio::Play(CRIMSON_SOUND_MENU_OPEN);
@@ -293,6 +341,9 @@ void UiController::ReturnToModListDirect() {
 // 从详情页返回模组列表：若存在未保存修改且未开启自动保存，弹出保存询问模态框
 // Return from the detail page to the mod list: if unsaved changes exist without auto-save, trigger the save prompt modal
 void UiController::ReturnToModList() {
+    // 收藏选择只改变导航，不保存或放弃此前已有的设置修改。
+    // Favorite selection changes navigation without saving or discarding prior setting changes.
+    if (m_model.radialSelection) { ReturnToModListDirect(); return; }
     CancelTextEdit();
     if (m_model.capturingRowIndex != SIZE_MAX) {
         OverlayInput::Instance().CancelKeybindCapture();
@@ -918,6 +969,7 @@ void UiController::JumpToSearchResult(std::size_t resultIndex) {
 // 统一处理关闭菜单请求（详情页存在未保存修改且未开启自动保存时弹出询问弹窗）；返回 false 表示立即关闭菜单
 // Unified menu-close request handler (opens save prompt when in details with unsaved changes and auto-save off); returns false to close immediately
 bool UiController::RequestCloseMenu() {
+    if (m_model.radialSelection) { m_radialReturnRequested = true; return true; }
     if (m_model.inDetail && !HostConfigStore::Instance().GetSnapshot().auto_save &&
         ModRegistry::Instance().HasUnsavedChanges(m_model.activeModIndex)) {
         m_model.savePrompt = {};
@@ -2014,6 +2066,7 @@ void UiController::SaveCurrentMod(const std::string& langCode) {
 // 左右方向键调整行值：颜色通道按 5 步进、日期/时间按选中段循环、其余交给注册表交互
 // Adjust a row's value with left/right keys: color channels step by 5, date/time cycle the active segment, others delegate to the registry
 void UiController::AdjustRowValue(DisplayRow& row, int direction) {
+    if (m_model.radialSelection) return;
     if (row.item.read_only) return;
     // [GameHTML] selection.thtml:226,228：有效的离散控件输入使用默认声，自绘行由模组决定。
     // [GameHTML] selection.thtml:226,228: discrete control input uses the default sound; mods own custom rows.
@@ -2241,6 +2294,10 @@ bool UiController::DispatchFocusedCustomRowAction(OverlayAction action) {
 // 激活（确认）当前行：模组头进入详情页，其余按行类型触发对应的交互与编辑模式。
 // Activate the current row: a mod header enters its detail page and other rows trigger their interaction or editing mode.
 void UiController::ActivateRow(DisplayRow& row, bool dispatchCustomInput) {
+    if (m_model.radialSelection && row.kind != RowKind::ModHeader && row.kind != RowKind::Section) {
+        AddFocusedToRadial();
+        return;
+    }
     // [GameHTML] settingsview.html:217,286,376：激活有效设置控件；只读项、文字和自绘行不补播。
     // [GameHTML] settingsview.html:217,286,376: activate valid settings controls; read-only, text and custom rows stay silent.
     switch (row.kind) {
@@ -3168,7 +3225,27 @@ void UiController::ComputeLayout(const ViewportMetrics& vp, InputDevice dev, con
         m_model.keyguides.push_back({ kBck.first, kBck.second, lblBack, OverlayAction::BackOrClose, {} });
     }
 
-    const bool actionPage = m_model.inDetail && !m_model.isEditingText && m_model.capturingRowIndex == SIZE_MAX &&
+    // [GameHTML] settingsview.html:196-231 KeyGuide：收藏是独立的原生底栏按键，不改变设置行结构。
+    // [GameHTML] settingsview.html:196-231 KeyGuide: favorites use a standalone native footer guide without changing settings rows.
+    const bool browsing = !m_model.isEditingText && m_model.capturingRowIndex == SIZE_MAX &&
+        !m_model.savePrompt.active && !m_model.confirmModal.active && !m_model.fileBrowser.active &&
+        !m_model.search.active && !ModRegistry::Instance().GetActiveCustomPage().active;
+    if (browsing) {
+        if (m_model.radialSelection) {
+            std::erase_if(m_model.keyguides, [&](const auto& guide) {
+                return guide.action != OverlayAction::BackOrClose &&
+                    !(guide.action == OverlayAction::Activate && (!m_model.inDetail ||
+                        (m_model.selectedRowIndex < m_model.rows.size() && m_model.rows[m_model.selectedRowIndex].kind == RowKind::Section)));
+            });
+        }
+        if (CanAddFocusedToRadial()) {
+            const auto key = makeKey(VK_F2, 5);
+            const auto label = Utf8ToWide(I18nManager::Instance().GetTextForLanguage(langCode, "cmm_radial_add_to_wheel", "Add to Wheel"));
+            m_model.keyguides.insert(m_model.keyguides.begin(), {key.first, key.second, label, OverlayAction::RadialAdd, {}});
+        }
+    }
+
+    const bool actionPage = !m_model.radialSelection && m_model.inDetail && !m_model.isEditingText && m_model.capturingRowIndex == SIZE_MAX &&
         !m_model.savePrompt.active && !m_model.confirmModal.active && !m_model.fileBrowser.active &&
         !m_model.search.active && !ModRegistry::Instance().GetActiveCustomPage().active;
     if (actionPage) {
@@ -3807,6 +3884,12 @@ bool UiController::ProcessInputsCore(const ViewportMetrics& vp, const std::vecto
     }
 
     for (OverlayAction act : actions) {
+        if (act == OverlayAction::RadialAdd || act == OverlayAction::EditPath) {
+            AddFocusedToRadial();
+            return true;
+        }
+        if (m_model.radialSelection && (act == OverlayAction::SaveSettings || act == OverlayAction::ResetDefault ||
+            act == OverlayAction::Search || act == OverlayAction::OpenModHomepage)) continue;
         // 自绘行只消费声明的导航动作；菜单开关与切页不转交模组。
         // Custom rows consume only declared navigation actions; menu toggle and tab switching stay with the host.
         if (DispatchFocusedCustomRowAction(act)) continue;
@@ -3830,6 +3913,7 @@ bool UiController::ProcessInputsCore(const ViewportMetrics& vp, const std::vecto
                     ReturnToModList();
                     return true;
                 }
+                if (m_model.radialSelection) { m_radialReturnRequested = true; return true; }
                 return false;
 
             case OverlayAction::OpenModHomepage:
@@ -3969,9 +4053,11 @@ bool UiController::ProcessInputsCore(const ViewportMetrics& vp, const std::vecto
 
         for (const auto& kg : m_model.keyguides) {
             if (Widgets::HitTestKeyguide(kg,mouse.x,mouse.y)) {
+                if (kg.action == OverlayAction::RadialAdd) { AddFocusedToRadial(); return true; }
                 if (kg.action == OverlayAction::BackOrClose) {
                     if (DispatchFocusedCustomRowAction(kg.action)) return true;
                     if (m_model.inDetail) { ReturnToModList(); return true; }
+                    if (m_model.radialSelection) { m_radialReturnRequested = true; return true; }
                     return false;
                 }
                 if (kg.action == OverlayAction::ToggleOpen) {
@@ -3999,6 +4085,7 @@ bool UiController::ProcessInputsCore(const ViewportMetrics& vp, const std::vecto
             if (mouse.y < vp.ListTop() || mouse.y > vp.ListTop() + m_model.visibleListHeight) continue;
             if (!row.IsFocusable() || !PointInRect(mouse.x, mouse.y, row.bounds)) continue;
             m_model.selectedRowIndex = i;
+            if (m_model.radialSelection) { ActivateRow(row); return true; }
 
             if (row.kind == RowKind::CustomRow) {
                 // 自绘行点击只派发一次左键按下，未消费时再按普通确认处理。

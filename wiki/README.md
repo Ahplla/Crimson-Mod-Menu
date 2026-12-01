@@ -18,7 +18,7 @@ The default menu shortcut is F5. On an Xbox style controller, hold LB and press 
 | --- | --- |
 | [Installation](Installation.md) | Requirements, placement, first launch, updates, and removal |
 | [Usage](Usage.md) | Navigation, settings, saving, search, text entry, and overlays |
-| [Radial quick menu](Radial-Menu.md) | The hold-to-open wheel for quick mod settings, and how mods hide or pin entries |
+| [Radial quick menu](Radial-Menu.md) | User selected wheel shortcuts and per-control placement for mod authors |
 | [Configuration](Configuration.md) | Every host configuration option and its default |
 | [Enabling mods](Enabling-Mods.md) | Turning mods off and on from the mod list |
 | [Troubleshooting](Troubleshooting.md) | Practical checks for loading, input, persistence, and integration |

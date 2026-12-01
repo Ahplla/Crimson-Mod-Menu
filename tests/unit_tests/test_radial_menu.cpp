@@ -5,6 +5,7 @@
 #include "mod_discovery/cmm_registry.h"
 #include "overlay/ui/cmm_radial_menu.h"
 #include "overlay/ui/cmm_ui_controller.h"
+#include "overlay/ui/cmm_ui_widgets.h"
 #include "overlay/cmm_overlay.h"
 #include "overlay/cmm_overlay_renderer.h"
 #include "overlay/cmm_overlay_input.h"
@@ -29,13 +30,14 @@
 
 namespace cmm::ui {
 struct RadialTestAccess {
-    static void Settle(RadialMenu& r, ULONGLONG now) { r.m_openTick = now - 1000; r.m_hoverTick = now - 1000; }
+    static void Settle(RadialMenu& r, ULONGLONG now) { r.m_openTick = now - 1000; r.m_hoverTick = now - 1000; r.UpdateTooltip(now - 1000); }
     static bool Apply(RadialMenu& r, const RadialSlice& slice, int direction) { return r.ApplyItem(slice, direction); }
     static void Hover(RadialMenu& r, int index) { r.m_hovered = index; }
     static void Rewind(RadialMenu& r, ULONGLONG now, ULONGLONG elapsed) { r.m_openTick = now - elapsed; r.m_hoverTick = now - 1000; }
     static float AlphaAt(RadialMenu& r, ULONGLONG now) { return r.Alpha(now); }
     static float DimAt(RadialMenu& r, ULONGLONG now) { return r.DimAlpha(now); }
     static float BoxScale(RadialMenu& r, ULONGLONG now) { return r.BoxScale(now); }
+    static float TooltipAt(RadialMenu& r, ULONGLONG now) { r.UpdateTooltip(now); return r.TooltipOpacity(now); }
 };
 }
 
@@ -102,12 +104,6 @@ D2D1_POINT_2F SlicePoint(std::size_t index, float radius = 220.0f) {
 int IndexOf(const cmm::ui::RadialMenu& radial, const char* itemKey) {
     const auto& slices = radial.Slices();
     for (std::size_t i = 0; i < slices.size(); ++i) if (slices[i].item_key == itemKey) return static_cast<int>(i);
-    return -1;
-}
-
-int IndexOfKind(const cmm::ui::RadialMenu& radial, cmm::ui::RadialSliceKind kind) {
-    const auto& slices = radial.Slices();
-    for (std::size_t i = 0; i < slices.size(); ++i) if (slices[i].kind == kind) return static_cast<int>(i);
     return -1;
 }
 
@@ -186,6 +182,8 @@ int TestRadialMenu() {
     registry.Clear();
     auto& config = HostConfigStore::Instance();
     const bool autoSaveBefore = config.GetSnapshot().auto_save;
+    const auto entriesBefore = config.GetSnapshot().radial_entries;
+    for (const auto& entry : entriesBefore) config.RemoveRadialEntry(entry);
     config.UpdateAutoSave(false);
     std::array<RadialMod, 5> mods;
     mods[0].id = "weather_control"; mods[0].name = "Weather Control"; mods[0].version = "2.1.0"; mods[0].author = "Skyward";
@@ -220,6 +218,16 @@ int TestRadialMenu() {
         auto reg = MakeRegistration(mod);
         RADIAL_CHECK(TestApi().register_mod(&reg));
     }
+    // 首次打开只提供完整菜单入口；注册不会自动加入模组，收藏按用户顺序去重。
+    // The first opening contains only the full-menu entry; registration never adds mods automatically and shortcuts preserve user order.
+    {
+        RadialMenu empty;
+        empty.Open(false, 1);
+        empty.Update({}, "eng", ComputeViewportMetrics(1920, 1080), 2);
+        RADIAL_CHECK(empty.Slices().size() == 1 && empty.Slices()[0].kind == RadialSliceKind::Menu);
+        empty.Reset();
+    }
+    for (const auto& mod : mods) RADIAL_CHECK(config.AddRadialEntry({mod.id, "", ""}));
     const auto vp = ComputeViewportMetrics(1920, 1080);
     // 与叠加层相同使用当前界面语言，使模组推送的内容不被按语言重新加载。
     // Use the active UI language like the overlay does, so content pushed by the mod is not reloaded per language.
@@ -232,7 +240,7 @@ int TestRadialMenu() {
     radial.Open(true, now);
     RADIAL_CHECK(radial.IsOpen() && radial.IsVisible() && radial.HoldActive());
     RADIAL_CHECK(radial.Update(idle, lang, vp, now));
-    RADIAL_CHECK(radial.Level() == 1 && radial.Slices().size() == 5 && radial.PageCount() == 1);
+    RADIAL_CHECK(radial.Level() == 1 && radial.Slices().size() == 6 && radial.PageCount() == 1);
     RADIAL_CHECK(radial.Slices()[0].title == "Weather Control" && radial.Slices()[0].value == "v2.1.0");
     // 鼠标角度选择与死区取消。
     // Mouse angle selection and deadzone clearing.
@@ -269,7 +277,9 @@ int TestRadialMenu() {
     blocked.blocked = true;
     blocked.mouse.x = SlicePoint(0).x; blocked.mouse.y = SlicePoint(0).y;
     radial.Update(blocked, lang, vp, ++now);
-    RADIAL_CHECK(radial.Hovered() == down);
+    RADIAL_CHECK(radial.Hovered() == down && !radial.HoldActive());
+    radial.Open(true, ++now);
+    radial.Update(idle, lang, vp, ++now);
     // 在 Weather Control 上松开触发键：进入第二层并保持打开。
     // Releasing the trigger on Weather Control opens level 2, which stays open.
     move.mouse.x = SlicePoint(0).x; move.mouse.y = SlicePoint(0).y;
@@ -280,13 +290,13 @@ int TestRadialMenu() {
     RADIAL_CHECK(radial.IsOpen() && radial.Level() == 2 && radial.ActiveModId() == "weather_control" && !radial.HoldActive());
     radial.Update(released, lang, vp, ++now);
     RADIAL_CHECK(radial.IsOpen() && radial.Level() == 2);
-    // 第二层：12 个可快速调整的条目（跳过需确认的按钮与文本），8 格环每页 6 个 + 更多 + 返回。
-    // Level 2: 12 quick items (the confirm button and text are skipped), on the 8-slot ring 6 per page plus More and Back.
+    // 第二层每页完整容纳8个控件，导航不会挤走控件。
+    // Level 2 fits eight controls per page without navigation displacing controls.
     RADIAL_CHECK(radial.PageCount() == 2 && radial.Slices().size() == RadialMenu::kRingSlots);
     RADIAL_CHECK(IndexOf(radial, "reset_all") < 0 && IndexOf(radial, "label") < 0);
-    RADIAL_CHECK(IndexOfKind(radial, RadialSliceKind::More) == 6 && IndexOfKind(radial, RadialSliceKind::Back) == 7);
-    // 开关：点击翻转，经 on_setting_changed 通知，未开启自动保存时只标记未保存并出现保存扇区。
-    // Toggle: a click flips it through on_setting_changed; without auto-save it is only marked unsaved and a Save slice appears.
+    RADIAL_CHECK(std::all_of(radial.Slices().begin(), radial.Slices().end(), [](const auto& slice) { return slice.kind == RadialSliceKind::Item; }));
+    // 开关修改后保留槽位置，独立保存操作不再激活选中的控件。
+    // Toggle changes preserve slot positions; the separate Save action never activates the selected control.
     const auto clickAt = [&](int index, bool right = false) {
         RadialInput click;
         click.mouse.valid = true;
@@ -301,17 +311,21 @@ int TestRadialMenu() {
     RADIAL_CHECK(FindRegistered("weather_control", "lock_weather")->current_value.bool_val);
     RADIAL_CHECK(w.lastChanged == "lock_weather" && w.values[0].bool_val && w.saves == 0);
     RADIAL_CHECK(registry.HasUnsavedChanges(0));
-    RADIAL_CHECK(IndexOfKind(radial, RadialSliceKind::Save) >= 0 && radial.Slices().size() == RadialMenu::kRingSlots);
-    clickAt(IndexOfKind(radial, RadialSliceKind::Save));
-    RADIAL_CHECK(w.saves == 1 && !registry.HasUnsavedChanges(0) && IndexOfKind(radial, RadialSliceKind::Save) < 0);
-    // 自动保存：下拉点击切换到下一项并立即保存；右键切换回上一项。
-    // Auto-save: a dropdown click cycles to the next option and saves at once; right-click cycles back.
+    RADIAL_CHECK(radial.Slices().size() == RadialMenu::kRingSlots);
+    RadialInput save;
+    save.actions = {OverlayAction::SaveSettings};
+    radial.Update(save, lang, vp, ++now);
+    RADIAL_CHECK(w.saves == 1 && !registry.HasUnsavedChanges(0) && radial.Slices().size() == RadialMenu::kRingSlots);
+    // 自动保存：下拉点击切换到下一项，方向键切回上一项。
+    // Auto-save: clicking a dropdown advances its option and a direction key moves back.
     config.UpdateAutoSave(true);
     index = IndexOf(radial, "preset");
     clickAt(index);
     RADIAL_CHECK(FindRegistered("weather_control", "preset")->current_value.int_val == 1 && w.saves == 2);
     RADIAL_CHECK(radial.Slices()[static_cast<std::size_t>(IndexOf(radial, "preset"))].value == "Rain");
-    clickAt(IndexOf(radial, "preset"), true);
+    RadialInput previousValue;
+    previousValue.actions = {OverlayAction::NavLeft};
+    radial.Update(previousValue, lang, vp, ++now);
     RADIAL_CHECK(FindRegistered("weather_control", "preset")->current_value.int_val == 0 && w.saves == 3);
     // 滑块：滚轮、肩键与左右键按条目步长调整，并在边界处钳制。
     // Slider: wheel, bumpers and left/right step by the item's step and clamp at the bounds.
@@ -323,7 +337,7 @@ int TestRadialMenu() {
     RADIAL_CHECK(FindRegistered("weather_control", "wind")->current_value.int_val == 55);
     RadialInput bumper;
     bumper.gamepad = true;
-    bumper.actions = {OverlayAction::PrevTab, OverlayAction::PrevTab};
+    bumper.actions = {OverlayAction::NavLeft, OverlayAction::NavLeft};
     radial.Update(bumper, lang, vp, ++now);
     RADIAL_CHECK(FindRegistered("weather_control", "wind")->current_value.int_val == 45);
     RadialInput keys;
@@ -332,37 +346,42 @@ int TestRadialMenu() {
     RADIAL_CHECK(FindRegistered("weather_control", "wind")->current_value.int_val == 100);
     RADIAL_CHECK(radial.Slices()[static_cast<std::size_t>(IndexOf(radial, "wind"))].value == "100%" &&
                  radial.Slices()[static_cast<std::size_t>(IndexOf(radial, "wind"))].gauge == 1.0f);
-    // 手柄方向键生成的导航动作被忽略（方向来自摇杆）。
-    // Navigation actions from the gamepad are ignored (direction comes from the stick).
+    // 十字键调整数值，摇杆由输入层独立处理角度。
+    // The d-pad adjusts values while the input layer handles stick angle independently.
     RadialInput padNav;
     padNav.gamepad = true;
     padNav.actions = {OverlayAction::NavLeft};
     radial.Update(padNav, lang, vp, ++now);
-    RADIAL_CHECK(FindRegistered("weather_control", "wind")->current_value.int_val == 100);
+    RADIAL_CHECK(FindRegistered("weather_control", "wind")->current_value.int_val == 95);
     // 枚举按钮切换到下一项而不触发按钮；普通按钮经 InteractWithItem 触发回调。
     // The enum button cycles to the next option without firing; the plain button fires through InteractWithItem.
-    clickAt(IndexOf(radial, "season"));
+    RadialTestAccess::Hover(radial, IndexOf(radial, "season"));
+    RadialInput nextValue;
+    nextValue.actions = {OverlayAction::NavRight};
+    radial.Update(nextValue, lang, vp, ++now);
     RADIAL_CHECK(FindRegistered("weather_control", "season")->current_value.int_val == 2 && w.buttons == 0);
+    clickAt(IndexOf(radial, "season"));
+    RADIAL_CHECK(FindRegistered("weather_control", "season")->current_value.int_val == 2 && w.buttons == 1);
     RadialTestAccess::Hover(radial, IndexOf(radial, "refresh"));
     RadialInput apply;
     apply.gamepad = true;
-    apply.actions = {OverlayAction::SaveSettings};
+    apply.actions = {OverlayAction::Activate};
     radial.Update(apply, lang, vp, ++now);
-    RADIAL_CHECK(w.buttons == 1 && w.lastChanged == "refresh");
+    RADIAL_CHECK(w.buttons == 2 && w.lastChanged == "refresh");
     config.UpdateAutoSave(false);
-    // 分页：未悬停可步进扇区时肩键翻页，“更多”扇区循环翻页。
-    // Paging: bumpers page when no stepping slice is hovered, and the More slice wraps around.
+    // 分页：肩键始终翻页，控件不会因保存状态改变而跨页移动。
+    // Paging: bumpers always page, and save state cannot move controls between pages.
     RadialTestAccess::Hover(radial, -1);
     RadialInput next;
     next.actions = {OverlayAction::NextTab};
     radial.Update(next, lang, vp, ++now);
     RADIAL_CHECK(radial.Page() == 1 && IndexOf(radial, "sandstorms") >= 0 && IndexOf(radial, "lock_weather") < 0);
-    RADIAL_CHECK(IndexOf(radial, "lightning") >= 0);
-    const RadialSlice stale = radial.Slices()[static_cast<std::size_t>(IndexOf(radial, "lightning"))];
-    clickAt(IndexOfKind(radial, RadialSliceKind::More));
+    RADIAL_CHECK(IndexOf(radial, "snow") >= 0);
+    radial.Update(next, lang, vp, ++now);
     RADIAL_CHECK(radial.Page() == 0 && IndexOf(radial, "lock_weather") >= 0);
     // 身份校验：条目在轮盘打开期间消失或变为只读时拒绝应用。
     // Identity check: applying is refused when the item disappears or becomes read-only while the ring is open.
+    const RadialSlice stale = radial.Slices()[static_cast<std::size_t>(IndexOf(radial, "lightning"))];
     const int changesBefore = w.changes;
     auto readOnly = w.items[8];
     readOnly.read_only = 1;
@@ -377,22 +396,22 @@ int TestRadialMenu() {
     RADIAL_CHECK(!RadialTestAccess::Apply(radial, stale, 0) && w.changes == changesBefore);
     radial.Update(released, lang, vp, ++now);
     RADIAL_CHECK(IndexOf(radial, "lightning") < 0 && radial.PageCount() == 1);
-    // 分页边界：7 个设置加返回占满 8 格为一页，8 个设置分两页。
-    // Paging boundary: 7 settings plus Back fill the 8 slots on one page, 8 settings need two.
-    for (const std::size_t count : {9u, 10u}) {
+    // 分页边界：8个设置为一页，9个设置为两页。
+    // Paging boundary: eight settings fit one page; nine need two.
+    for (const std::size_t count : {10u, 11u}) {
         std::vector<CrimsonModSettingItem> subset(w.items.begin(), w.items.begin() + count);
         for (std::size_t i = 0; i < subset.size(); ++i) subset[i].current_value = w.values[i].ToC();
         CrimsonModSection subsetSection{"main", "Main", subset.data(), static_cast<uint32_t>(subset.size())};
         CrimsonModTabContent subsetContent{&subsetSection, 1};
         RADIAL_CHECK(TestApi().update_tab_content("weather_control", "main", &subsetContent));
         radial.Update(released, lang, vp, ++now);
-        RADIAL_CHECK(radial.PageCount() == (count == 9u ? 1u : 2u) && radial.Slices().size() == RadialMenu::kRingSlots);
+        RADIAL_CHECK(radial.PageCount() == (count == 10u ? 1u : 2u) && radial.Slices().size() == RadialMenu::kRingSlots);
     }
     // 扩展导出：HIDE 从轮盘移除、PIN 置顶，非法标志被拒绝。
     // Extension export: HIDE removes from the radial, PIN moves to the front, invalid flags are rejected.
     RADIAL_CHECK(TestApi().set_item_radial("weather_control", "main", "fog_density", CRIMSON_RADIAL_PIN) == 1);
     RADIAL_CHECK(TestApi().set_item_radial("weather_control", "main", "wind", CRIMSON_RADIAL_HIDE) == 1);
-    RADIAL_CHECK(TestApi().set_item_radial("weather_control", "main", "wind", 4u) == 0);
+    RADIAL_CHECK(TestApi().set_item_radial("weather_control", "main", "wind", 8u) == 0);
     RADIAL_CHECK(TestApi().set_item_radial("missing_mod", "main", "wind", 0u) == 0);
     RADIAL_CHECK(TestApi().set_item_radial(nullptr, "main", "wind", 0u) == 0);
     radial.Update(released, lang, vp, ++now);
@@ -413,15 +432,15 @@ int TestRadialMenu() {
     radial.Update(padBack, lang, vp, ++now);
     RADIAL_CHECK(radial.IsOpen() && radial.Level() == 1 && radial.Hovered() == 0);
     clickAt(1);
-    RADIAL_CHECK(radial.Level() == 2 && radial.ActiveModId() == "horse_stamina" && radial.Slices().size() == 3);
+    RADIAL_CHECK(radial.Level() == 2 && radial.ActiveModId() == "horse_stamina" && radial.Slices().size() == 2);
     RadialInput rightEmpty;
     rightEmpty.mouse.valid = true; rightEmpty.mouse.x = 960; rightEmpty.mouse.y = 540; rightEmpty.mouse.rightClicked = true;
     radial.Update(rightEmpty, lang, vp, ++now);
     RADIAL_CHECK(radial.Level() == 1);
-    // 返回扇区。
-    // The Back slice.
+    // 返回操作不占用物品槽。
+    // The Back action does not consume an item slot.
     clickAt(1);
-    clickAt(IndexOfKind(radial, RadialSliceKind::Back));
+    radial.Update(padBack, lang, vp, ++now);
     RADIAL_CHECK(radial.Level() == 1 && radial.IsOpen());
     // 菜单开关键请求打开完整菜单并关闭轮盘。
     // The menu toggle requests the full menu and closes the radial.
@@ -441,6 +460,8 @@ int TestRadialMenu() {
     RadialInput esc;
     esc.actions = {OverlayAction::BackOrClose};
     radial.Update(esc, lang, vp, ++now);
+    RADIAL_CHECK(radial.IsOpen() && radial.Level() == 1);
+    radial.Update(esc, lang, vp, ++now);
     RADIAL_CHECK(!radial.IsOpen());
     now += 1000;
     radial.Update(released, lang, vp, now);
@@ -458,8 +479,101 @@ int TestRadialMenu() {
     now += 1000;
     radial.Update(released, lang, vp, now);
 
-    // 4. 宿主只有在存在快速设置时出现，并与完整菜单一样置顶。
-    // 4. The host appears only when it has quick settings, pinned first like in the full menu.
+    // 指针切层、分页与按住释放不得执行同位置的新控件，屏幕外侧点击也不得命中环槽。
+    // Pointer transitions, paging and hold release must not execute a replacement control; clicks outside the ring must miss.
+    radial.Open(true, ++now);
+    radial.Update(idle, lang, vp, ++now);
+    RadialInput heldClick = idle;
+    heldClick.mouse.valid = heldClick.mouse.leftClicked = true;
+    heldClick.mouse.x = SlicePoint(0).x; heldClick.mouse.y = SlicePoint(0).y;
+    radial.Update(heldClick, lang, vp, ++now);
+    RADIAL_CHECK(radial.Level() == 2 && radial.Hovered() < 0);
+    const auto beforeRelease = w.changes;
+    radial.Update(released, lang, vp, ++now);
+    RADIAL_CHECK(!radial.IsOpen() && w.changes == beforeRelease);
+    radial.Reset();
+    radial.Open(false, now += 1000);
+    radial.Update(released, lang, vp, ++now);
+    clickAt(0);
+    RadialInput outside;
+    outside.mouse.valid = outside.mouse.leftClicked = true;
+    outside.mouse.x = 960; outside.mouse.y = 0;
+    radial.Update(outside, lang, vp, ++now);
+    RADIAL_CHECK(w.changes == beforeRelease);
+    // 滚轮保留小数增量，两个半格只步进一次。
+    // Fractional wheel deltas accumulate so two half ticks step exactly once.
+    index = IndexOf(radial, "wind");
+    RadialTestAccess::Hover(radial, index);
+    const auto beforeWheel = FindRegistered("weather_control", "wind")->current_value.int_val;
+    RadialInput halfWheel;
+    halfWheel.mouse.wheelDelta = -0.5f;
+    radial.Update(halfWheel, lang, vp, ++now);
+    RADIAL_CHECK(FindRegistered("weather_control", "wind")->current_value.int_val == beforeWheel);
+    radial.Update(halfWheel, lang, vp, ++now);
+    RADIAL_CHECK(FindRegistered("weather_control", "wind")->current_value.int_val == beforeWheel - 5);
+    // 滑条拖动使用显示比例并在松开时自动保存一次。
+    // Slider dragging uses the displayed scale and autosaves once on release.
+    config.UpdateAutoSave(true);
+    const int dragSaves = w.saves;
+    RadialTestAccess::Settle(radial, now);
+    const auto sliderCenter = SlicePoint(static_cast<std::size_t>(index), RadialMenu::kSlotRadius);
+    RadialInput drag;
+    drag.mouse.valid = drag.mouse.leftClicked = drag.mouse.leftDown = true;
+    drag.mouse.x = sliderCenter.x; drag.mouse.y = sliderCenter.y + 26.5f;
+    radial.Update(drag, lang, vp, ++now);
+    RADIAL_CHECK(FindRegistered("weather_control", "wind")->current_value.int_val == 50 && w.saves == dragSaves);
+    drag.mouse.leftClicked = false; drag.mouse.x += 75;
+    radial.Update(drag, lang, vp, ++now);
+    RADIAL_CHECK(FindRegistered("weather_control", "wind")->current_value.int_val == 100 && w.saves == dragSaves);
+    drag.mouse.leftDown = false; drag.mouse.leftReleased = true;
+    radial.Update(drag, lang, vp, ++now);
+    RADIAL_CHECK(w.saves == dragSaves + 1);
+    radial.Reset();
+    config.UpdateAutoSave(false);
+
+    // 单控件快捷项与整模组并存，作者HIDE生效，删除仅移除收藏而不修改控件值。
+    // Individual controls coexist with whole-mod shortcuts, author HIDE takes effect and removal changes only the shortcut.
+    {
+        const auto originalEntries = config.GetSnapshot().radial_entries;
+        for (const auto& entry : originalEntries) config.RemoveRadialEntry(entry);
+        RADIAL_CHECK(config.AddRadialEntry({"weather_control", "main", "lock_weather"}));
+        RadialMenu direct;
+        direct.Open(false, now += 1000);
+        direct.Update(released, lang, vp, ++now);
+        RADIAL_CHECK(direct.Slices().size() == 2 && direct.Slices()[0].kind == RadialSliceKind::Item &&
+            direct.Slices()[1].kind == RadialSliceKind::Menu);
+        const bool before = FindRegistered("weather_control", "lock_weather")->current_value.bool_val;
+        RadialTestAccess::Hover(direct, 0);
+        RadialInput activate;
+        activate.actions = {OverlayAction::Activate};
+        direct.Update(activate, lang, vp, ++now);
+        RADIAL_CHECK(FindRegistered("weather_control", "lock_weather")->current_value.bool_val != before);
+        RadialInput toggleDirection;
+        toggleDirection.actions = {OverlayAction::NavLeft};
+        direct.Update(toggleDirection, lang, vp, ++now);
+        RADIAL_CHECK(FindRegistered("weather_control", "lock_weather")->current_value.bool_val == before && direct.Hovered() == 0);
+        RADIAL_CHECK(TestApi().set_item_radial("weather_control", "main", "lock_weather", CRIMSON_RADIAL_HIDE));
+        direct.Update(released, lang, vp, ++now);
+        RADIAL_CHECK(direct.Slices().size() == 1 && direct.Slices()[0].kind == RadialSliceKind::Menu);
+        RADIAL_CHECK(TestApi().set_item_radial("weather_control", "main", "lock_weather", CRIMSON_RADIAL_ONLY));
+        direct.Update(released, lang, vp, ++now);
+        RADIAL_CHECK(direct.Slices().size() == 2 && IndexOf(direct, "lock_weather") == 0);
+        RadialTestAccess::Hover(direct, 0);
+        RadialInput remove;
+        remove.actions = {OverlayAction::RadialRemove};
+        direct.Update(remove, lang, vp, ++now);
+        RADIAL_CHECK(config.GetSnapshot().radial_entries.empty() && direct.Slices().size() == 1);
+        RadialInput add;
+        add.actions = {OverlayAction::RadialAdd};
+        direct.Update(add, lang, vp, ++now);
+        RADIAL_CHECK(!direct.IsOpen() && direct.ConsumeAddRequest() && !direct.ConsumeAddRequest() && direct.ConsumeMenuRequest());
+        RADIAL_CHECK(TestApi().set_item_radial("weather_control", "main", "lock_weather", CRIMSON_RADIAL_DEFAULT));
+        direct.Reset();
+        for (const auto& entry : originalEntries) config.AddRadialEntry(entry);
+    }
+
+    // 4. 宿主与其他模组一样，必须由用户添加才能出现在轮盘。
+    // 4. Like any other mod, the host appears only after the user adds it.
     {
         static RadialMod host;
         host.id = "CDModMenu"; host.name = "Crimson Mod Menu"; host.version = "1.0.0"; host.author = "dofo7777";
@@ -469,7 +583,7 @@ int TestRadialMenu() {
         RADIAL_CHECK(TestApi().register_mod(&reg));
         radial.Open(false, now);
         radial.Update(released, lang, vp, ++now);
-        RADIAL_CHECK(radial.Slices().size() == 5 && radial.Slices()[0].mod_id == "weather_control");
+        RADIAL_CHECK(radial.Slices().size() == 6 && radial.Slices()[0].mod_id == "weather_control");
         radial.Reset();
         RADIAL_CHECK(TestApi().unregister_mod("CDModMenu"));
         host.items = {crimson::Toggle("General.AutoSave", "Auto-Save on Change", false)};
@@ -478,7 +592,11 @@ int TestRadialMenu() {
         RADIAL_CHECK(TestApi().register_mod(&reg));
         radial.Open(false, now);
         radial.Update(released, lang, vp, ++now);
-        RADIAL_CHECK(radial.Slices().size() == 6 && radial.Slices()[0].mod_id == "CDModMenu");
+        RADIAL_CHECK(radial.Slices().size() == 6 && radial.Slices()[0].mod_id == "weather_control");
+        RADIAL_CHECK(config.AddRadialEntry({"CDModMenu", "", ""}));
+        radial.Update(released, lang, vp, ++now);
+        RADIAL_CHECK(radial.Slices().size() == 7 && radial.Slices()[5].mod_id == "CDModMenu");
+        RADIAL_CHECK(config.RemoveRadialEntry({"CDModMenu", "", ""}));
         radial.Reset();
         RADIAL_CHECK(TestApi().unregister_mod("CDModMenu"));
     }
@@ -606,6 +724,32 @@ int TestRadialMenu() {
         UiController controller;
         RADIAL_CHECK(controller.Initialize(target.Get(), dwrite.Get(), GetModuleHandleW(nullptr)));
         auto& preview = controller.Radial();
+        // 一万选项也只绘制当前十项圆点，像素范围不能超过原生控件宽度。
+        // Ten thousand options still draw only the current ten dots within the native control width.
+        {
+            UiTheme dotsTheme;
+            dotsTheme.EnsureResources(target.Get(), dwrite.Get(), GetModuleHandleW(nullptr), lang);
+            RADIAL_CHECK(dotsTheme.White() && dotsTheme.DotGray());
+            RenderContext dots{};
+            dots.dc = target.Get(); dots.theme = &dotsTheme;
+            target->BeginDraw();
+            target->Clear(D2D1::ColorF(0, 0.0f));
+            Widgets::RenderSelectionDots(dots, 960, 540, 10000, 9999);
+            RADIAL_CHECK(SUCCEEDED(target->EndDraw()));
+            const WICRect row{0, 532, 1920, 16};
+            std::vector<BYTE> pixels(1920 * 16 * 4);
+            RADIAL_CHECK(SUCCEEDED(bitmap->CopyPixels(&row, 1920 * 4, static_cast<UINT>(pixels.size()), pixels.data())));
+            int groups = 0;
+            bool previousColumn = false;
+            for (int x = 0; x < 1920; ++x) {
+                bool painted = false;
+                for (int y = 0; y < 16; ++y) painted |= pixels[(y * 1920 + x) * 4 + 3] != 0;
+                RADIAL_CHECK(!painted || (x >= 914 && x <= 1006));
+                if (painted && !previousColumn) ++groups;
+                previousColumn = painted;
+            }
+            RADIAL_CHECK(groups == 10);
+        }
         const auto draw = [&](const char* name) -> bool {
             target->BeginDraw();
             // 模拟游戏画面的暗色渐变背景，便于检查半透明扇区。
@@ -639,7 +783,7 @@ int TestRadialMenu() {
             RADIAL_CHECK(draw("radial-appear-100ms.png"));
             RadialTestAccess::Settle(preview, GetTickCount64());
         }
-        RADIAL_CHECK(preview.IsOpen() && preview.Level() == 1 && preview.Slices().size() == 5);
+        RADIAL_CHECK(preview.IsOpen() && preview.Level() == 1 && preview.Slices().size() == 6);
         // 第二层：恢复完整内容，混合开关、下拉、滑块、按钮并分页。
         // Level 2: restore the full content mixing toggle, dropdown, slider and button with pages.
         for (std::size_t i = 0; i < w.items.size(); ++i) w.items[i].current_value = w.values[i].ToC();
@@ -669,6 +813,19 @@ int TestRadialMenu() {
             input.SetVirtualGamepadState(XINPUT_GAMEPAD{});
             input.ConsumePendingActions();
         }
+        // [GameSeq] 中心说明独立淡入与离开淡出：换值不重启说明，离开槽后保留上一条说明直到117ms结束。
+        // [GameSeq] The center tooltip fades independently: value changes preserve it and leaving a slot retains its content until the 117ms exit ends.
+        const auto tooltipTime = GetTickCount64() + 1000;
+        RADIAL_CHECK(RadialTestAccess::TooltipAt(preview, tooltipTime) > .999f);
+        RadialTestAccess::Hover(preview, -1);
+        RADIAL_CHECK(RadialTestAccess::TooltipAt(preview, tooltipTime) > .999f);
+        const auto tooltipMid = RadialTestAccess::TooltipAt(preview, tooltipTime + 50);
+        RADIAL_CHECK(tooltipMid > 0 && tooltipMid < .1f);
+        RADIAL_CHECK(RadialTestAccess::TooltipAt(preview, tooltipTime + 117) == 0);
+        RadialTestAccess::Hover(preview, IndexOf(preview, "wind"));
+        RADIAL_CHECK(RadialTestAccess::TooltipAt(preview, tooltipTime + 200) == 0);
+        RADIAL_CHECK(RadialTestAccess::TooltipAt(preview, tooltipTime + 300) < .1f);
+        RADIAL_CHECK(RadialTestAccess::TooltipAt(preview, tooltipTime + 417) > .999f);
         preview.Reset();
         controller.Release();
         if (dump) FontLoader::Instance().Shutdown();
@@ -703,10 +860,27 @@ int TestRadialMenu() {
         RADIAL_CHECK(std::fabs(RadialTestAccess::BoxScale(seq, close + RadialMenu::kDisappearBoxMs) - RadialMenu::kDisappearBoxScale) < 0.0001f);
         RADIAL_CHECK(RadialTestAccess::DimAt(seq, close + RadialMenu::kDisappearBoxMs) <= 0.0001f);
         seq.Reset();
+        // 打开尚未完成时关闭与淡出途中重开，缩放和透明度必须连续。
+        // Closing before appear finishes and reopening during exit must preserve scale and opacity continuity.
+        seq.Open(false, open);
+        const float openingAlpha = RadialTestAccess::AlphaAt(seq, open + 30);
+        const float openingScale = RadialTestAccess::BoxScale(seq, open + 30);
+        seq.Close(open + 30);
+        RADIAL_CHECK(std::fabs(RadialTestAccess::AlphaAt(seq, open + 30) - openingAlpha) < .0001f);
+        RADIAL_CHECK(std::fabs(RadialTestAccess::BoxScale(seq, open + 30) - openingScale) < .0001f);
+        const float closingAlpha = RadialTestAccess::AlphaAt(seq, open + 60);
+        const float closingScale = RadialTestAccess::BoxScale(seq, open + 60);
+        seq.Open(false, open + 60);
+        RADIAL_CHECK(std::fabs(RadialTestAccess::AlphaAt(seq, open + 60) - closingAlpha) < .0001f);
+        RADIAL_CHECK(std::fabs(RadialTestAccess::BoxScale(seq, open + 60) - closingScale) < .0001f);
+        RADIAL_CHECK(RadialTestAccess::AlphaAt(seq, open + 100) > closingAlpha);
+        seq.Reset();
     }
 
     input.Reset();
     input.ConsumePendingActions();
+    for (const auto& entry : config.GetSnapshot().radial_entries) config.RemoveRadialEntry(entry);
+    for (const auto& entry : entriesBefore) config.AddRadialEntry(entry);
     config.UpdateAutoSave(autoSaveBefore);
     I18nManager::Instance().SetManualLanguageOverride("Auto");
     registry.Clear();

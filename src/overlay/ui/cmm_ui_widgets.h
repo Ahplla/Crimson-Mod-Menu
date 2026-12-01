@@ -66,6 +66,9 @@ struct RenderContext {
 };
 
 namespace Widgets {
+    // [GameHTML] selection.thtml:173-176 max-item-by-page=10：菜单与轮盘复用有界的原生选项圆点。
+    // [GameHTML] selection.thtml:173-176 max-item-by-page=10: menus and the wheel share bounded native option dots.
+    void RenderSelectionDots(const RenderContext& ctx, float centerX, float dotY, std::size_t count, int activeIndex);
     // [GameHTML] tabbar.thtml:224-234：可复用的完整页签组件。
     // [GameHTML] tabbar.thtml:224-234: reusable complete tab component.
     void RenderTabHeader(const RenderContext& ctx, const TabItem& tab, std::size_t index);

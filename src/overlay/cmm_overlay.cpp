@@ -251,7 +251,11 @@ bool Overlay::Start(HMODULE selfModule) {
         // If the menu is open or fading out, render the Mod Menu UI on the topmost layer
         if (IsOpen() || IsClosing()) {
             const bool keep = OverlayRenderer::Instance().RenderFrame(dc, width, height, lang);
-            if (IsOpen() && (!keep || OverlayRenderer::Instance().IsClosing())) Close();
+            if (OverlayRenderer::Instance().Controller().ConsumeRadialReturnRequest()) {
+                Close();
+                OpenRadial();
+            }
+            else if (IsOpen() && (!keep || OverlayRenderer::Instance().IsClosing())) Close();
             else if (!keep && IsClosing()) FinishClose();
         }
         // 轮盘绘制在菜单之上、独立弹窗之下；淡出结束后交还输入。
@@ -259,7 +263,13 @@ bool Overlay::Start(HMODULE selfModule) {
         if (IsRadialVisible()) {
             auto& controller = OverlayRenderer::Instance().Controller();
             const bool keep = controller.RenderRadial(dc, width, height, lang);
-            if (controller.Radial().ConsumeMenuRequest() && !IsOpen()) Open();
+            const bool add = controller.Radial().ConsumeAddRequest();
+            const bool menu = controller.Radial().ConsumeMenuRequest();
+            if ((menu || add) && !IsOpen()) {
+                OverlayInput::Instance().SetRadialActive(false);
+                Open();
+                if (add) controller.BeginRadialSelection();
+            }
             if (!keep) FinishRadialClose();
         }
         // [GameHTML] alertsystemoverview.html:39 ToastMessage：不捕获输入，菜单关闭时也绘制。

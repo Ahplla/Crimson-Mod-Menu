@@ -54,6 +54,8 @@ GamepadIconStyle changes the displayed button artwork. GamepadToggle continues t
 
 CrimsonModMenu.ini stores the host's configuration. Participating mods manage their own settings through their save callbacks and chosen configuration format. AutoSave requests those callbacks, so each mod controls how the resulting values are written. Mods that use [host persistence](Host-Persistence.md) have their values stored by the menu in the CrimsonModMenu.mods folder beside the plugin, one file per mod.
 
+The RadialEntries section stores up to 1024 shortcuts in their selected order. Add and Remove in the [radial menu](Radial-Menu.md) update this section automatically. Repeated additions retain one copy. Temporarily unavailable mods and controls keep their stored shortcuts. Restoring the host's default settings preserves this list. Mod authors' per-control placement settings remain separate from the player's shortcut choices.
+
 ## Callback timeouts
 
 CallbackTimeoutMs applies to each callback invoked by the menu, including queries, settings events, custom drawing, custom pages, overlays, and dialog results. The limit is captured when the callback starts. Invalid values use 2000 milliseconds. Close the game, edit the value, and restart to apply it. For example, a value of 3000 gives each callback three seconds.

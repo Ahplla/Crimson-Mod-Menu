@@ -8,12 +8,20 @@
 
 #include <map>
 #include <string>
+#include <vector>
 
 namespace cmm {
 
 // 手柄图标外观独立于输入设备与按键绑定，默认沿用 Xbox。
 // Gamepad icon appearance is independent of the input device and bindings, defaulting to Xbox.
 enum class GamepadIconStyle { Xbox, PlayStation };
+
+// 稳定收藏身份；整个模组和单个控件分别作为独立快捷入口。
+// Stable favorite identity; whole mods and individual controls form separate shortcuts.
+struct RadialEntry {
+    std::string mod_id, tab_key, item_key;
+    bool operator==(const RadialEntry&) const = default;
+};
 
 // 宿主自身配置（通过后台线程异步读写 CrimsonModMenu.ini，绝不在游戏线程执行磁盘 I/O）
 // Host's own config (read/written asynchronously via a background thread; never do disk I/O on the game thread)
@@ -37,6 +45,9 @@ struct HostConfig {
     bool        radial_enabled = true;
     std::string radial_key = "F6";
     std::string radial_gamepad = "Back,RightShoulder";
+    // 根轮盘收藏按玩家添加顺序保存；空页签和控件键表示整个模组。
+    // Root-wheel favorites preserve insertion order; empty tab and item keys represent the entire mod.
+    std::vector<RadialEntry> radial_entries;
     GamepadIconStyle gamepad_icon_style = GamepadIconStyle::Xbox;
     // 允许模组提交 Toast；关闭时清理活动与等待通知。
     // Allow mod Toast submissions; disabling clears active and waiting notifications.
@@ -89,6 +100,11 @@ public:
     void UpdateRadialEnabled(bool enabled);
     void UpdateRadialKey(const std::string& binding_str);
     void UpdateRadialGamepad(const std::string& binding_str);
+    // 收藏变更只更新内存并请求异步写盘；重复添加成功但不改变顺序。
+    // Favorite changes update memory and request an async save; duplicate additions succeed without reordering.
+    bool AddRadialEntry(const RadialEntry& entry);
+    bool RemoveRadialEntry(const RadialEntry& entry);
+    std::uint64_t RadialEntriesRevision() const noexcept;
     void UpdateGamepadIconStyle(GamepadIconStyle style);
     // 图标绘制使用原子快照，避免逐图标锁定配置或访问磁盘。
     // Icon rendering uses an atomic snapshot without per-icon configuration locks or disk access.
@@ -104,8 +120,8 @@ public:
     // Stored per-mod enable choice; mods without an entry default to enabled.
     bool IsModEnabled(const std::string& mod_id) const;
     void UpdateModEnabled(const std::string& mod_id, bool enabled);
-    // 恢复为内置默认值（保留模组启停选择，它们不属于宿主设置页）
-    // Restore built-in default values (keeping per-mod enable choices, which are not host settings)
+    // 恢复内置默认值，保留模组启停选择和轮盘收藏。
+    // Restore built-in defaults while retaining mod enable choices and radial favorites.
     void ResetDefaults();
     // 获取当前内存配置快照
     // Get a snapshot of the current in-memory config

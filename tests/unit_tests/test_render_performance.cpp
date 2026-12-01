@@ -218,6 +218,32 @@ int TestScrollingTextRendering() {
         model.Rebuild("eng");
         RENDER_CHECK(model.lastBuild.query == "changed");
     }
+    {
+        // [GameHTML] itemquickslotview2.html:57；[GameCSS] templatecommon.css:1907,1918：轮盘暗角须保留透明轮廓，动画不得重复合成静态材质。
+        // [GameHTML] itemquickslotview2.html:57; [GameCSS] templatecommon.css:1907,1918: the wheel vignette must retain its alpha contour and animation must reuse static material surfaces.
+        auto& assets=cmm::OverlayAssets::Instance();
+        const auto drawRadial=[&](float alpha) {
+            target->BeginDraw();
+            target->SetTransform(D2D1::Matrix3x2F::Identity());
+            target->Clear(D2D1::ColorF(0,0,0,0));
+            assets.DrawRadialBackdrop(target.Get(),{0,0,640,320},alpha);
+            assets.DrawRadialHeaderChrome(target.Get(),{320,420},alpha,alpha);
+            return SUCCEEDED(target->EndDraw()) &&
+                SUCCEEDED(bitmap->CopyPixels(nullptr,640*4,static_cast<UINT>(pixels.size()),pixels.data()));
+        };
+        RENDER_CHECK(drawRadial(1));
+        const auto radialPixels=pixels;
+        const auto surfaceCount=assets.NativeSurfaceBuildCount();
+        BYTE minAlpha=255,maxAlpha=0;
+        for (std::size_t i=3;i<pixels.size();i+=4) {
+            minAlpha=std::min(minAlpha,pixels[i]);
+            maxAlpha=std::max(maxAlpha,pixels[i]);
+        }
+        RENDER_CHECK(maxAlpha>32 && maxAlpha-minAlpha>16);
+        RENDER_CHECK(drawRadial(.5f) && pixels!=radialPixels);
+        RENDER_CHECK(drawRadial(1) && pixels==radialPixels);
+        RENDER_CHECK(assets.NativeSurfaceBuildCount()==surfaceCount);
+    }
     theme.Release();
     cmm::OverlayAssets::Instance().ReleaseResources();
     std::printf("[PASS] TestScrollingTextRendering\n");

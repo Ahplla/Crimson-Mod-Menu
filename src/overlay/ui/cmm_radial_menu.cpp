@@ -5,27 +5,27 @@
 #include "cmm_ui_widgets.h"
 #include "cmm_ui_native_opacity.h"
 #include "../cmm_font_loader.h"
+#include "../cmm_key_icons.h"
 #include "../cmm_overlay.h"
 #include "../cmm_overlay_assets.h"
 #include "../../bridge/cmm_i18n.h"
 #include "../../core/cmm_config.h"
+#include "../../mod_discovery/cmm_numeric_step.h"
 #include "audio/cmm_ui_audio.h"
 #include "crimson_mod_menu_api.h"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <iterator>
 #include <numbers>
+#include <unordered_set>
 
 namespace cmm::ui {
 
 namespace {
 
 constexpr float kTwoPi = 2.0f * std::numbers::pi_v<float>;
-
-// 宿主自身的模组标识，与完整菜单一致置顶。
-// The host's own mod id, pinned first like in the full menu.
-constexpr const char* kHostModId = "CDModMenu";
 
 std::string DisplayName(const RegisteredMod& mod) {
     if (!mod.mod_name.empty()) return mod.mod_name;
@@ -52,6 +52,18 @@ float OutQuart(float t) noexcept {
     return 1.0f - inverse * inverse * inverse * inverse;
 }
 
+// [GameSeq] cd_seq_ui_itemquickslot_itemtooltip_appear.paseq 的 _opacity 在780piece内使用 InQuart；disappear 在420piece内使用 OutExpo。
+// [GameSeq] cd_seq_ui_itemquickslot_itemtooltip_appear.paseq uses InQuart for _opacity over 780 pieces; disappear uses OutExpo over 420 pieces.
+float InQuart(float t) noexcept {
+    t = std::clamp(t, 0.0f, 1.0f);
+    return t * t * t * t;
+}
+
+float OutExpo(float t) noexcept {
+    t = std::clamp(t, 0.0f, 1.0f);
+    return t >= 1.0f ? 1.0f : 1.0f - std::exp2(-10.0f * t);
+}
+
 // 单段关键帧求值：段落起点为 0、终点 endMs，返回该段内按缓动映射的 0..1。
 // One keyframe interval: from 0 to endMs, mapped to 0..1 by the given easing.
 float Ramp(ULONGLONG elapsed, ULONGLONG endMs, float (*ease)(float)) noexcept {
@@ -71,6 +83,14 @@ float SelectKeyframeScale(float t) noexcept {
 
 float SelectKeyframeAlpha(float t) noexcept {
     return OutQuad(std::clamp(t, 0.0f, 1.0f) / 0.7f);
+}
+
+// [GameCSS] itemquickslotview2.css:343-351 translate-x：左切换-120%或右切换20%→-53%→-50%，以居中位置为零点。
+// [GameCSS] itemquickslotview2.css:343-351 translate-x: left -120% or right 20% -> -53% -> -50%, relative to the centered position.
+float SelectKeyframeOffset(float t, int direction) noexcept {
+    t = std::clamp(t, 0.0f, 1.0f);
+    const float start = direction < 0 ? -0.7f : 0.7f;
+    return t < .7f ? start + (-.03f - start) * OutQuad(t / .7f) : -.03f + .03f * OutQuad((t - .7f) / .3f);
 }
 
 D2D1_POINT_2F Polar(float radius, float angle) noexcept {
@@ -139,37 +159,28 @@ int RadialMenu::OccupiedSlot(float dx, float dy, float deadzone) const noexcept 
 }
 
 bool RadialMenu::IsQuickActionable(const RegisteredSection& section, const RegisteredItem& item) noexcept {
-    if (section.hidden || item.hidden || item.read_only || (item.radial_flags & CRIMSON_RADIAL_HIDE)) return false;
-    switch (item.control_type) {
-        case CRIMSON_CONTROL_TOGGLE:
-        case CRIMSON_CONTROL_SLIDER:
-        case CRIMSON_CONTROL_NUMBER:
-            return true;
-        // 需要确认的按钮在轮盘中跳过，仍可在完整菜单里经确认弹窗执行。
-        // Buttons that need confirmation are skipped in the radial and stay available through the full menu's confirm modal.
-        case CRIMSON_CONTROL_BUTTON:
-            return item.confirm_message.empty();
-        case CRIMSON_CONTROL_DROPDOWN:
-        case CRIMSON_CONTROL_ENUM_BUTTON:
-            return !item.options.empty();
-        default:
-            return false;
-    }
+    if (section.hidden || item.hidden || (item.radial_flags & CRIMSON_RADIAL_HIDE)) return false;
+    return IsRadialControlSupported(item);
 }
 
 bool RadialMenu::HasValueStep(CrimsonControlType type) noexcept {
-    return type == CRIMSON_CONTROL_DROPDOWN || type == CRIMSON_CONTROL_ENUM_BUTTON ||
+    return type == CRIMSON_CONTROL_TOGGLE || type == CRIMSON_CONTROL_DROPDOWN || type == CRIMSON_CONTROL_ENUM_BUTTON ||
            type == CRIMSON_CONTROL_SLIDER || type == CRIMSON_CONTROL_NUMBER;
 }
 
 void RadialMenu::Open(bool holdActive, ULONGLONG now) {
     // 淡出途中重新打开时从当前透明度继续淡入，避免闪烁。
     // Reopening during the fade-out continues from the current opacity to avoid flicker.
+    const bool resume = IsVisible();
+    m_startAlpha = resume ? Alpha(now) : 0.0f;
+    m_startDim = resume ? DimAlpha(now) : 0.0f;
+    m_startScale = resume ? BoxScale(now) : kAppearBoxScale;
+    m_startHeader = resume ? HeaderAlpha(now) : 0.0f;
     m_open = true;
     m_closing = false;
     m_visible.store(true, std::memory_order_release);
     m_holdActive = holdActive;
-    m_menuRequested = false;
+    m_menuRequested = m_addRequested = false;
     m_level = 1;
     m_modId.clear();
     m_page = 0;
@@ -177,6 +188,14 @@ void RadialMenu::Open(bool holdActive, ULONGLONG now) {
     m_hoverTick = now;
     m_openTick = now;
     m_cursorX = m_cursorY = 0.0f;
+    m_lastMouseX = m_lastMouseY = -1.0f;
+    m_awaitPointerMotion = false;
+    m_wheelRemainder = 0.0f;
+    m_guides.clear();
+    m_valueIdentity.clear();
+    m_tooltipIdentity.clear();
+    m_tooltipActive = false;
+    m_tooltipStartOpacity = 0.0f;
     m_dirty = true;
     // [GameCSS] itemquickslotview2.css:3 .item-quickslot-body.cpp-show sound-event: ui__button__default。
     // [GameCSS] itemquickslotview2.css:3 .item-quickslot-body.cpp-show sound-event: ui__button__default.
@@ -185,6 +204,11 @@ void RadialMenu::Open(bool holdActive, ULONGLONG now) {
 
 void RadialMenu::Close(ULONGLONG now) {
     if (!m_open) return;
+    FinishDrag();
+    m_closeAlpha = Alpha(now);
+    m_closeDim = DimAlpha(now);
+    m_closeScale = BoxScale(now);
+    m_closeHeader = HeaderAlpha(now);
     m_open = false;
     m_closing = true;
     m_holdActive = false;
@@ -195,11 +219,19 @@ void RadialMenu::Close(ULONGLONG now) {
 }
 
 void RadialMenu::Reset() noexcept {
-    m_open = m_closing = m_holdActive = m_menuRequested = false;
+    m_open = m_closing = m_holdActive = m_menuRequested = m_addRequested = false;
     m_visible.store(false, std::memory_order_release);
     m_level = 1;
     m_modId.clear();
     m_hovered = -1;
+    m_guides.clear();
+    m_entries.clear();
+    m_slices.clear();
+    m_icons.clear();
+    m_dragging = m_dragChanged = false;
+    m_tooltipIdentity.clear();
+    m_tooltipActive = false;
+    m_tooltipStartOpacity = 0.0f;
 }
 
 float RadialMenu::Alpha(ULONGLONG now) const noexcept {
@@ -207,13 +239,14 @@ float RadialMenu::Alpha(ULONGLONG now) const noexcept {
     // [GameSeq] The wheel body composes QuikSlotTabbarBodyWrap's _opacity and _opacity-weight (native alpha = encode(opacity) x weight).
     if (m_closing) {
         const ULONGLONG elapsed = now > m_closeTick ? now - m_closeTick : 0;
-        const float inverse = Ramp(elapsed, kDisappearBoxMs, OutQuart);
-        return shader::NativeTextureOpacity(1.0f - Ramp(elapsed, kDisappearBoxMs, [](float t) { return t; }), 1.0f - inverse);
+        const float t = Ramp(elapsed, kDisappearBoxMs, [](float t) { return t; });
+        return m_closeAlpha * shader::NativeTextureOpacity(1.0f - t, 1.0f - t);
     }
     if (!m_open) return 0.0f;
     const ULONGLONG elapsed = now > m_openTick ? now - m_openTick : 0;
-    return shader::NativeTextureOpacity(Ramp(elapsed, kAppearBoxOpacityMs, OutQuad),
-                                       Ramp(elapsed, kAppearBoxWeightMs, OutQuart));
+    const float track = shader::NativeTextureOpacity(Ramp(elapsed, kAppearBoxOpacityMs, [](float t) { return t; }),
+                                                     Ramp(elapsed, kAppearBoxWeightMs, OutQuart));
+    return m_startAlpha + (1.0f - m_startAlpha) * track;
 }
 
 float RadialMenu::DimAlpha(ULONGLONG now) const noexcept {
@@ -224,24 +257,52 @@ float RadialMenu::DimAlpha(ULONGLONG now) const noexcept {
     if (m_closing) {
         const ULONGLONG elapsed = now > m_closeTick ? now - m_closeTick : 0;
         const ULONGLONG fall = elapsed > kDisappearViewHoldMs ? elapsed - kDisappearViewHoldMs : 0;
-        return shader::NativeTextureOpacity(1.0f - Ramp(fall, kDisappearBoxMs - kDisappearViewHoldMs, [](float t) { return t; }),
+        return m_closeDim * shader::NativeTextureOpacity(1.0f - Ramp(fall, kDisappearBoxMs - kDisappearViewHoldMs, [](float t) { return t; }),
                                            1.0f - Ramp(elapsed, kDisappearBoxMs, OutQuart));
     }
     if (!m_open) return 0.0f;
     const ULONGLONG elapsed = now > m_openTick ? now - m_openTick : 0;
-    return shader::NativeTextureOpacity(Ramp(elapsed, kAppearBoxOpacityMs, OutQuad),
-                                       Ramp(elapsed, kAppearBoxOpacityMs, OutQuart));
+    const float track = shader::NativeTextureOpacity(Ramp(elapsed, kAppearBoxOpacityMs, OutQuad),
+                                                     Ramp(elapsed, kAppearBoxOpacityMs, OutQuart));
+    return m_startDim + (1.0f - m_startDim) * track;
 }
 
 float RadialMenu::BoxScale(ULONGLONG now) const noexcept {
-    // [GameSeq] QuikSlotTabbarBodyWrap 的 _scale-x/_scale-y：出现 0.85→1（0..960 piece，OutQuart），离开 1→0.9（0..600 piece，OutQuart）。
-    // [GameSeq] QuikSlotTabbarBodyWrap _scale-x/_scale-y: 0.85->1 on appear (pieces 0..960, OutQuart) and 1->0.9 on disappear (pieces 0..600, OutQuart).
+    // [GameSeq] QuikSlotTabbarBodyWrap 的 _scale-x/_scale-y：出现 0.85→1（0..960 piece，OutQuart），离开 1→0.9（0..600 piece，线性）。
+    // [GameSeq] QuikSlotTabbarBodyWrap _scale-x/_scale-y: 0.85->1 on appear (pieces 0..960, OutQuart) and 1->0.9 on disappear (pieces 0..600, linear).
     if (m_closing) {
         const ULONGLONG elapsed = now > m_closeTick ? now - m_closeTick : 0;
-        return 1.0f - (1.0f - kDisappearBoxScale) * Ramp(elapsed, kDisappearBoxMs, OutQuart);
+        return m_closeScale + (kDisappearBoxScale - m_closeScale) * Ramp(elapsed, kDisappearBoxMs, [](float t) { return t; });
     }
     const ULONGLONG elapsed = now > m_openTick ? now - m_openTick : 0;
-    return kAppearBoxScale + (1.0f - kAppearBoxScale) * Ramp(elapsed, kAppearBoxScaleMs, OutQuart);
+    return m_startScale + (1.0f - m_startScale) * Ramp(elapsed, kAppearBoxScaleMs, OutQuart);
+}
+
+// [GameCSS] itemquickslotview2.css:1-4 all_appear 与 all_disappear：标题栏独立走 QuickSlotItemListSection 的 780 与 540 piece 轨道。
+// [GameCSS] itemquickslotview2.css:1-4 all_appear and all_disappear: the header independently follows QuickSlotItemListSection's 780 and 540 piece tracks.
+float RadialMenu::HeaderAlpha(ULONGLONG now) const noexcept {
+    if (m_closing) return m_closeHeader * shader::NativeTextureOpacity(1.0f - Ramp(now > m_closeTick ? now - m_closeTick : 0, 150, [](float t) { return t; }));
+    if (!m_open) return 0.0f;
+    const auto elapsed = now > m_openTick ? now - m_openTick : 0;
+    const float track = shader::NativeTextureOpacity(Ramp(elapsed, 17, [](float t) { return t; }), Ramp(elapsed, 217, OutSine));
+    return m_startHeader + (1.0f - m_startHeader) * track;
+}
+
+float RadialMenu::TooltipOpacity(ULONGLONG now) const noexcept {
+    const auto elapsed = now > m_tooltipTick ? now - m_tooltipTick : 0;
+    return m_tooltipActive ? Ramp(elapsed, 217, InQuart) : m_tooltipStartOpacity * (1.0f - Ramp(elapsed, 117, OutExpo));
+}
+
+void RadialMenu::UpdateTooltip(ULONGLONG now) {
+    if (m_closing) return;
+    const auto identity = SliceIdentity(m_hovered);
+    if (identity != m_tooltipIdentity) {
+        m_tooltipStartOpacity = TooltipOpacity(now);
+        m_tooltipActive = !identity.empty();
+        m_tooltipIdentity = identity;
+        m_tooltipTick = now;
+    }
+    if (m_tooltipActive) m_tooltipSlice = m_slices[m_hovered];
 }
 
 std::string RadialMenu::SliceIdentity(int index) const {
@@ -262,9 +323,9 @@ void RadialMenu::Rebuild(const std::string& lang) {
     if (m_level == 2) {
         auto mods = registry.GetModsSnapshot();
         const std::size_t index = FindMod(mods, m_modId);
-        if (index == SIZE_MAX) {
-            // 模组已注销：回到第一层。
-            // The mod was unregistered: return to level 1.
+        if (index == SIZE_MAX || !mods[index].enabled) {
+            // 模组已注销或禁用：回到第一层，收藏身份仍保留。
+            // The mod was unregistered or disabled: return to level 1 while retaining its favorite identity.
             m_level = 1;
             m_modId.clear();
             m_page = 0;
@@ -285,9 +346,13 @@ void RadialMenu::Rebuild(const std::string& lang) {
                             slice.tab_key = tab.key;
                             slice.item_key = item.key;
                             slice.title = item.title.empty() ? item.key : item.title;
-                            slice.value = ModRegistry::FormatItemValue(item);
+                            slice.value = FormatItemValueText(item);
                             slice.detail = item.description;
                             slice.control = item.control_type;
+                            slice.checked = item.control_type == CRIMSON_CONTROL_TOGGLE && item.current_value.bool_val;
+                            slice.optionCount = item.options.size();
+                            slice.optionIndex = static_cast<std::size_t>(std::max(0, item.current_value.int_val));
+                            slice.icon = item.icon;
                             if ((item.control_type == CRIMSON_CONTROL_SLIDER || item.control_type == CRIMSON_CONTROL_NUMBER) &&
                                 item.max_value > item.min_value) {
                                 const float current = item.is_integer || item.current_value.type == CRIMSON_VALUE_INT
@@ -300,76 +365,102 @@ void RadialMenu::Rebuild(const std::string& lang) {
                 }
                 m_entries = std::move(pinned);
                 m_entries.insert(m_entries.end(), std::make_move_iterator(normal.begin()), std::make_move_iterator(normal.end()));
-                // 未开启自动保存时提供保存扇区，与完整菜单的手动保存一致。
-                // Without auto-save offer a Save slice, matching the full menu's manual save.
                 m_modUnsaved = mod.has_unsaved_changes && !HostConfigStore::Instance().GetSnapshot().auto_save;
-                if (m_modUnsaved) {
-                    RadialSlice save;
-                    save.kind = RadialSliceKind::Save;
-                    save.mod_id = mod.mod_id;
-                    save.title = I18nManager::Instance().GetText("cmm_key_save", "Save");
-                    m_fixed.push_back(std::move(save));
-                }
-                RadialSlice back;
-                back.kind = RadialSliceKind::Back;
-                back.title = I18nManager::Instance().GetText("cmm_key_back", "Back");
-                m_fixed.push_back(std::move(back));
             }
         }
     }
     if (m_level == 1) {
         registry.EnsureModListInfoLoaded(lang);
+        const auto config = HostConfigStore::Instance().GetSnapshot();
+        // 同一模组的多个控件收藏只加载一次内容，避免长收藏列表反复复制整张注册表。
+        // Load each referenced mod once so a long list of control favorites does not repeatedly copy the entire registry.
+        std::unordered_set<std::string> loadedMods;
         auto mods = registry.GetModsSnapshot();
-        std::vector<std::size_t> order;
-        const std::size_t host = FindMod(mods, kHostModId);
-        if (host != SIZE_MAX) order.push_back(host);
-        for (std::size_t i = 0; i < mods.size(); ++i) if (i != host) order.push_back(i);
-        for (const auto index : order) {
-            if (index == host) {
-                // 宿主只有在存在可快速调整的设置时才显示。
-                // The host is shown only when it has quick-actionable settings.
-                const auto loaded = LoadModContent(index, lang);
-                if (index >= loaded.size() || loaded[index].mod_id != kHostModId || !HasQuickItems(loaded[index])) continue;
-            }
+        for (const auto& entry : config.radial_entries) {
+            if (!loadedMods.insert(entry.mod_id).second) continue;
+            const auto index = FindMod(mods, entry.mod_id);
+            if (index == SIZE_MAX || !mods[index].enabled) continue;
+            mods = LoadModContent(index, lang);
+        }
+        for (const auto& entry : config.radial_entries) {
+            const auto index = FindMod(mods, entry.mod_id);
+            if (index == SIZE_MAX || !mods[index].enabled) continue;
             const auto& mod = mods[index];
             RadialSlice slice;
-            slice.kind = RadialSliceKind::Mod;
-            slice.mod_id = mod.mod_id;
-            slice.title = DisplayName(mod);
-            slice.detail = mod.mod_author;
-            if (!mod.mod_version.empty()) slice.value = "v" + mod.mod_version;
+            slice.mod_id = entry.mod_id;
+            if (entry.item_key.empty()) {
+                if (!HasQuickItems(mod)) continue;
+                slice.kind = RadialSliceKind::Mod;
+                slice.title = DisplayName(mod);
+                slice.detail = mod.mod_author;
+                if (!mod.mod_version.empty()) slice.value = "v" + mod.mod_version;
+            } else {
+                slice.kind = RadialSliceKind::Item;
+                slice.tab_key = entry.tab_key;
+                slice.item_key = entry.item_key;
+                std::size_t mi = 0, ti = 0, si = 0, ii = 0;
+                if (!FindItem(mods, slice, mi, ti, si, ii)) continue;
+                const auto& section = mods[mi].tabs[ti].sections[si];
+                const auto& item = section.items[ii];
+                if (!IsQuickActionable(section, item)) continue;
+                slice.title = item.title.empty() ? item.key : item.title;
+                slice.value = FormatItemValueText(item);
+                slice.detail = item.description;
+                slice.control = item.control_type;
+                slice.checked = item.control_type == CRIMSON_CONTROL_TOGGLE && item.current_value.bool_val;
+                slice.optionCount = item.options.size();
+                slice.optionIndex = static_cast<std::size_t>(std::max(0, item.current_value.int_val));
+                slice.icon = item.icon;
+                if ((item.control_type == CRIMSON_CONTROL_SLIDER || item.control_type == CRIMSON_CONTROL_NUMBER) && item.max_value > item.min_value) {
+                    const float current = item.is_integer || item.current_value.type == CRIMSON_VALUE_INT ?
+                        static_cast<float>(item.current_value.int_val) : item.current_value.float_val;
+                    slice.gauge = std::clamp((current - item.min_value) / (item.max_value - item.min_value), 0.0f, 1.0f);
+                }
+            }
+            m_modUnsaved |= mod.has_unsaved_changes && !config.auto_save;
             m_entries.push_back(std::move(slice));
         }
+        RadialSlice menu;
+        menu.kind = RadialSliceKind::Menu;
+        menu.title = I18nManager::Instance().GetText("cmm_radial_open_menu", "Open Mod Menu");
+        m_fixed.push_back(std::move(menu));
     }
     m_revision = registry.GetRevision();
+    m_entriesRevision = HostConfigStore::Instance().RadialEntriesRevision();
     m_lang = lang;
     m_dirty = false;
     Paginate();
+    for (auto it = m_icons.begin(); it != m_icons.end();) {
+        const bool used = std::any_of(m_slices.begin(), m_slices.end(), [&](const auto& slice) { return slice.icon == it->second.source; });
+        if (!used) it = m_icons.erase(it); else ++it;
+    }
     int restored = -1;
     for (std::size_t i = 0; !hovered.empty() && i < m_slices.size(); ++i)
         if (SliceIdentity(static_cast<int>(i)) == hovered) restored = static_cast<int>(i);
     m_hovered = restored;
 }
 
-// 分页：条目放不满 8 格环（第一层 8 个模组，第二层扣除返回与保存扇区）时分页，“更多”扇区翻页，固定扇区（保存、返回）出现在每一页。
-// Paging: entries that do not fit the 8-slot ring (8 mods on level 1, level 2 minus its Back and Save slices) are paged with a More slice; fixed slices (Save, Back) appear on every page.
+// [GameHTML] itemlist.thtml:88-106 RadialPageList：分页与返回不会改变物品槽的位置，八格全部用于控件。
+// [GameHTML] itemlist.thtml:88-106 RadialPageList: paging and returning never displace items; all eight slots hold controls.
 void RadialMenu::Paginate() {
     const std::size_t capacity = kMaxSlices - m_fixed.size();
-    const bool paged = m_entries.size() > capacity;
-    const std::size_t perPage = paged ? capacity - 1 : capacity;
-    m_pageCount = paged ? (m_entries.size() + perPage - 1) / perPage : 1;
-    if (m_page >= m_pageCount) m_page = m_pageCount - 1;
+    m_pageCount = std::max<std::size_t>(1, (m_entries.size() + capacity - 1) / capacity);
+    m_page = std::min(m_page, m_pageCount - 1);
     m_slices.clear();
-    const std::size_t begin = m_page * perPage;
-    for (std::size_t i = begin; i < m_entries.size() && i < begin + perPage; ++i) m_slices.push_back(m_entries[i]);
-    if (paged) {
-        RadialSlice more;
-        more.kind = RadialSliceKind::More;
-        more.title = I18nManager::Instance().GetText("cmm_radial_more", "More");
-        more.value = std::to_string(m_page + 1) + " / " + std::to_string(m_pageCount);
-        m_slices.push_back(std::move(more));
-    }
+    const std::size_t begin = m_page * capacity;
+    for (std::size_t i = begin; i < m_entries.size() && i < begin + capacity; ++i) m_slices.push_back(m_entries[i]);
     m_slices.insert(m_slices.end(), m_fixed.begin(), m_fixed.end());
+}
+
+// 切换内容后等待输入方向变化，防止未移动的鼠标或摇杆在新页上误触同位置条目。
+// Await a direction change after replacing content so a stationary pointer cannot trigger a different item at the same position.
+void RadialMenu::ResetPointer() noexcept {
+    m_hovered = -1;
+    m_cursorX = m_cursorY = 0.0f;
+    m_awaitPointerMotion = true;
+    m_wheelRemainder = 0.0f;
+    m_guides.clear();
+    m_valueIdentity.clear();
 }
 
 void RadialMenu::EnterMod(const std::string& modId, const std::string& lang) {
@@ -377,6 +468,7 @@ void RadialMenu::EnterMod(const std::string& modId, const std::string& lang) {
     m_modId = modId;
     m_page = 0;
     m_hovered = -1;
+    ResetPointer();
     Rebuild(lang);
 }
 
@@ -386,6 +478,7 @@ void RadialMenu::GoBack(const std::string& lang) {
     m_modId.clear();
     m_hovered = -1;
     m_page = 0;
+    ResetPointer();
     Rebuild(lang);
     // 返回第一层时定位到刚才的模组所在页并保持悬停。
     // Returning to level 1 jumps to the page of the mod just left and keeps it hovered.
@@ -423,7 +516,7 @@ void RadialMenu::ChangePage(int delta, ULONGLONG now) {
     const auto count = static_cast<int>(m_pageCount);
     m_page = static_cast<std::size_t>(((static_cast<int>(m_page) + delta) % count + count) % count);
     Paginate();
-    m_hovered = -1;
+    ResetPointer();
     m_hoverTick = now;
     // [GameHTML] itemquickslotview2.html:125,126 QuickSlotSelectPrev/NextKeyGuide trigger-sound: ui__button__click__tick。
     // [GameHTML] itemquickslotview2.html:125,126 QuickSlotSelectPrev/NextKeyGuide trigger-sound: ui__button__click__tick.
@@ -433,10 +526,62 @@ void RadialMenu::ChangePage(int delta, ULONGLONG now) {
 bool RadialMenu::SaveActiveMod() {
     auto& registry = ModRegistry::Instance();
     const auto mods = registry.GetModsSnapshot();
-    const std::size_t index = FindMod(mods, m_modId);
-    if (index == SIZE_MAX || !registry.SaveMod(index, m_modId.c_str())) return false;
-    HostConfigStore::Instance().RequestAsyncSave();
-    return true;
+    bool saved = false;
+    for (std::size_t index = 0; index < mods.size(); ++index) {
+        const auto& mod = mods[index];
+        const bool included = m_level == 2 ? mod.mod_id == m_modId : std::any_of(m_entries.begin(), m_entries.end(),
+            [&](const auto& entry) { return entry.mod_id == mod.mod_id; });
+        if (included && mod.has_unsaved_changes) {
+            if (!registry.SaveMod(index, mod.mod_id.c_str())) return false;
+            saved = true;
+        }
+    }
+    if (saved) HostConfigStore::Instance().RequestAsyncSave();
+    return saved;
+}
+
+// [GameHTML] selection.thtml:226-228：拖动按原始步长吸附，只在数值变化时通知，松开后统一保存。
+// [GameHTML] selection.thtml:226-228: dragging snaps to the original step, notifies on changes and saves once on release.
+void RadialMenu::DragSlider(float ratio) {
+    auto& registry = ModRegistry::Instance();
+    const auto mods = registry.GetModsSnapshot();
+    std::size_t mi = 0, ti = 0, si = 0, ii = 0;
+    if (!std::isfinite(ratio) || !FindItem(mods, m_dragSlice, mi, ti, si, ii) || !mods[mi].enabled) { FinishDrag(); return; }
+    const auto& section = mods[mi].tabs[ti].sections[si];
+    const auto& item = section.items[ii];
+    if (!IsQuickActionable(section, item) || (item.control_type != CRIMSON_CONTROL_SLIDER && item.control_type != CRIMSON_CONTROL_NUMBER)) {
+        FinishDrag(); return;
+    }
+    const float number = SnapNumericStep(item.min_value + std::clamp(ratio, 0.0f, 1.0f) * (item.max_value - item.min_value),
+        item.min_value, item.max_value, item.step);
+    auto value = item.current_value;
+    if (item.is_integer || value.type == CRIMSON_VALUE_INT) {
+        value.type = CRIMSON_VALUE_INT;
+        value.int_val = static_cast<std::int32_t>(std::lround(number));
+        if (value.int_val == item.current_value.int_val) return;
+    } else {
+        value.type = CRIMSON_VALUE_FLOAT;
+        value.float_val = number;
+        if (value.float_val == item.current_value.float_val) return;
+    }
+    if (registry.ApplySettingChange(m_dragSlice.mod_id, m_dragSlice.tab_key, m_dragSlice.item_key, value)) {
+        m_dragChanged = m_dirty = true;
+        audio::Play(CRIMSON_SOUND_TICK);
+    }
+}
+
+void RadialMenu::FinishDrag() {
+    m_dragging = false;
+    if (!m_dragChanged) return;
+    m_dragChanged = false;
+    if (!HostConfigStore::Instance().GetSnapshot().auto_save) return;
+    auto& registry = ModRegistry::Instance();
+    const auto mods = registry.GetModsSnapshot();
+    const auto mi = FindMod(mods, m_dragSlice.mod_id);
+    if (mi != SIZE_MAX && !mods[mi].managed_tabs.contains(m_dragSlice.tab_key)) {
+        registry.SaveMod(mi, m_dragSlice.mod_id.c_str());
+        HostConfigStore::Instance().RequestAsyncSave();
+    }
 }
 
 // 通过与完整菜单相同的 InteractWithItem 路径修改；按身份重新定位并在注册表内再次校验。
@@ -445,7 +590,7 @@ bool RadialMenu::ApplyItem(const RadialSlice& slice, int direction) {
     auto& registry = ModRegistry::Instance();
     const auto mods = registry.GetModsSnapshot();
     std::size_t mi = 0, ti = 0, si = 0, ii = 0;
-    if (!FindItem(mods, slice, mi, ti, si, ii)) return false;
+    if (!FindItem(mods, slice, mi, ti, si, ii) || !mods[mi].enabled) return false;
     const auto& section = mods[mi].tabs[ti].sections[si];
     const auto& item = section.items[ii];
     if (!IsQuickActionable(section, item)) return false;
@@ -460,9 +605,11 @@ bool RadialMenu::ApplyItem(const RadialSlice& slice, int direction) {
         case CRIMSON_CONTROL_DROPDOWN:
             delta = direction;
             break;
-        // 枚举按钮在 delta 0 时是触发按钮，轮盘中主操作改为切换到下一项。
-        // An enum button triggers on delta 0, so the radial's primary action cycles to the next option instead.
+        // 枚举按钮保留激活回调，方向输入仅修改选项。
+        // Enum buttons retain their activation callback; directional input only changes the option.
         case CRIMSON_CONTROL_ENUM_BUTTON:
+            delta = direction;
+            break;
         case CRIMSON_CONTROL_SLIDER:
         case CRIMSON_CONTROL_NUMBER:
             delta = direction == 0 ? 1 : direction;
@@ -485,175 +632,220 @@ void RadialMenu::Activate(int index, int direction, const std::string& lang, ULO
     if (index < 0 || static_cast<std::size_t>(index) >= m_slices.size()) return;
     const RadialSlice slice = m_slices[static_cast<std::size_t>(index)];
     switch (slice.kind) {
+        case RadialSliceKind::Menu:
+            m_menuRequested = true;
+            Close(now);
+            break;
         case RadialSliceKind::Mod:
             // [GameHTML] quickslotitem.thtml:19,42 页签箭头 trigger-sound: ui__menu__tep（切换内容层级）。
             // [GameHTML] quickslotitem.thtml:19,42 the tab arrow trigger-sound: ui__menu__tep when the content level changes.
             audio::Play(CRIMSON_SOUND_TAB);
             EnterMod(slice.mod_id, lang);
             break;
-        case RadialSliceKind::Back:
-            audio::Play(CRIMSON_SOUND_CANCEL);
-            GoBack(lang);
-            break;
-        case RadialSliceKind::More:
-            // [GameHTML] itemquickslotview2.html:125,126 QuickSlotSelectPrev/NextKeyGuide trigger-sound: ui__button__click__tick：
-            // 轮盘的上一页/下一页即这两支键位提示，翻页沿用同一声音。
-            // [GameHTML] itemquickslotview2.html:125,126 QuickSlotSelectPrev/NextKeyGuide trigger-sound: ui__button__click__tick:
-            // the wheel's previous/next page are those two keyguides, so paging reuses the same sound.
-            audio::Play(CRIMSON_SOUND_TICK);
-            ChangePage(direction < 0 ? -1 : 1, now);
-            break;
-        case RadialSliceKind::Save:
-            audio::Play(SaveActiveMod() ? CRIMSON_SOUND_CONFIRM : CRIMSON_SOUND_CANCEL);
-            m_dirty = true;
-            break;
         case RadialSliceKind::Item:
             // [GameHTML] itemquickslotview2.html:127,130 QuickSlotSelectKeyGuide trigger-sound: ui__button__click__a。
             // [GameHTML] itemquickslotview2.html:127,130 QuickSlotSelectKeyGuide trigger-sound: ui__button__click__a.
-            audio::Play(ApplyItem(slice, direction) ? CRIMSON_SOUND_CONFIRM : CRIMSON_SOUND_CANCEL);
-            m_dirty = true;
+            if (ApplyItem(slice, direction)) {
+                audio::Play(direction ? CRIMSON_SOUND_TICK : CRIMSON_SOUND_CONFIRM);
+                m_valueIdentity = SliceIdentity(index);
+                m_valueTick = now;
+                m_valueDirection = direction < 0 ? -1 : 1;
+                m_dirty = true;
+            } else audio::Play(CRIMSON_SOUND_CANCEL);
             break;
+    }
+}
+
+void RadialMenu::Dispatch(OverlayAction action, const std::string& lang, ULONGLONG now) {
+    const bool steps = m_hovered >= 0 && static_cast<std::size_t>(m_hovered) < m_slices.size() &&
+        m_slices[m_hovered].kind == RadialSliceKind::Item && HasValueStep(m_slices[m_hovered].control);
+    switch (action) {
+        case OverlayAction::RadialTrigger: Close(now); break;
+        case OverlayAction::ToggleOpen: m_menuRequested = true; Close(now); break;
+        case OverlayAction::BackOrClose:
+            FinishDrag();
+            m_holdActive = false;
+            if (m_level == 2) { audio::Play(CRIMSON_SOUND_CANCEL); GoBack(lang); }
+            else Close(now);
+            break;
+        case OverlayAction::RadialAdd:
+            m_addRequested = m_menuRequested = true;
+            Close(now);
+            break;
+        case OverlayAction::RadialRemove:
+            if (m_level == 1 && m_hovered >= 0 && m_slices[m_hovered].kind != RadialSliceKind::Menu) {
+                const auto item = m_slices[m_hovered];
+                if (HostConfigStore::Instance().RemoveRadialEntry({item.mod_id, item.tab_key, item.item_key})) {
+                    HostConfigStore::Instance().RequestAsyncSave();
+                    ResetPointer();
+                    Rebuild(lang);
+                    audio::Play(CRIMSON_SOUND_CANCEL);
+                }
+            }
+            break;
+        case OverlayAction::SaveSettings:
+            if (m_modUnsaved) {
+                audio::Play(SaveActiveMod() ? CRIMSON_SOUND_CONFIRM : CRIMSON_SOUND_CANCEL);
+                m_dirty = true;
+            }
+            break;
+        case OverlayAction::Activate:
+            if (m_hovered >= 0 && m_slices[m_hovered].kind == RadialSliceKind::Item) m_holdActive = false;
+            Activate(m_hovered, 0, lang, now);
+            break;
+        case OverlayAction::PrevTab: ChangePage(-1, now); break;
+        case OverlayAction::NextTab: ChangePage(1, now); break;
+        case OverlayAction::NavUp: Rotate(-1, now); break;
+        case OverlayAction::NavDown: Rotate(1, now); break;
+        case OverlayAction::NavLeft:
+        case OverlayAction::NavRight: {
+            const int direction = action == OverlayAction::NavLeft ? -1 : 1;
+            if (steps) { m_holdActive = false; Activate(m_hovered, direction, lang, now); }
+            else Rotate(direction, now);
+            break;
+        }
+        default: break;
     }
 }
 
 bool RadialMenu::Update(const RadialInput& input, const std::string& lang, const ViewportMetrics& vp, ULONGLONG now) {
     if (!IsVisible()) return false;
     if (m_closing) {
-        if (now - m_closeTick >= kDisappearMs) {
-            m_closing = false;
-            m_visible.store(false, std::memory_order_release);
+        if (now >= m_closeTick && now - m_closeTick >= kDisappearMs) {
+            Reset();
             return false;
         }
         return true;
     }
-    if (m_dirty || lang != m_lang || ModRegistry::Instance().GetRevision() != m_revision) Rebuild(lang);
-    // 独立弹窗（如重启提示）占用输入时轮盘保持显示但不响应。
-    // While a standalone dialog (such as the restart notice) owns input the radial stays visible but inert.
-    if (input.blocked) return true;
-
-    const float cx = vp.viewW * 0.5f;
-    const float cy = vp.viewH * 0.5f;
+    if (m_dirty || lang != m_lang || ModRegistry::Instance().GetRevision() != m_revision ||
+        HostConfigStore::Instance().RadialEntriesRevision() != m_entriesRevision) Rebuild(lang);
+    m_blocked = input.blocked;
+    m_mouseValid = input.mouse.valid;
+    if (input.blocked) {
+        // 弹窗占用期间松开的触发键不在弹窗退出后补执行。
+        // A trigger released while a dialog owns input must not execute later when the dialog closes.
+        m_holdActive = false;
+        FinishDrag();
+        return true;
+    }
+    m_gamepad = input.gamepad;
+    const float cx = vp.viewW * 0.5f, cy = vp.viewH * 0.5f;
+    const float boxScale = BoxScale(now);
+    const float localMouseX = (input.mouse.x - cx) / boxScale;
+    const float localMouseY = (input.mouse.y - cy) / boxScale;
+    if (m_dragging) {
+        if (input.mouse.valid && input.mouse.leftDown) DragSlider((localMouseX - m_dragLeft) / 150.0f);
+        else FinishDrag();
+        if (input.actions.empty() && !input.mouse.rightClicked) {
+            if (m_dirty) Rebuild(lang);
+            return true;
+        }
+    }
     const auto mouseSlice = [&] {
-        return input.mouse.valid ? OccupiedSlot(input.mouse.x - cx, input.mouse.y - cy, kMouseDeadzone) : -1;
+        const float dx = localMouseX, dy = localMouseY;
+        // [GameCSS] templatecommon.css:1884 #QuikSlotTabbarBodyWrap 650px：点击只命中轮盘本体，不把屏幕角落当物品槽。
+        // [GameCSS] templatecommon.css:1884 #QuikSlotTabbarBodyWrap 650px: clicks hit the wheel body, never an unrelated screen corner.
+        if (!input.mouse.valid || dx * dx + dy * dy > kRingBox * kRingBox * 0.25f) return -1;
+        return OccupiedSlot(dx, dy, kMouseDeadzone);
     };
-    // [GameHTML] quickslotitem.thtml:114-121 RadialCursor max-line-distance 100：指针线跟随最近一次的鼠标或摇杆方向，最长 100px。
-    // [GameHTML] quickslotitem.thtml:114-121 RadialCursor max-line-distance 100: the cursor line follows the latest mouse or stick direction, at most 100px.
+    OverlayAction guideAction = OverlayAction::None;
+    if (input.mouse.valid) for (const auto& guide : m_guides)
+        if (Widgets::HitTestKeyguide(guide, input.mouse.x, input.mouse.y)) { guideAction = guide.action; break; }
+    const bool pointerMoved = input.mouse.valid && input.mouse.moved &&
+        (input.mouse.x != m_lastMouseX || input.mouse.y != m_lastMouseY);
+    const bool stickMoved = std::fabs(input.stickX - m_lastStickX) > 0.02f || std::fabs(input.stickY - m_lastStickY) > 0.02f;
+    if (pointerMoved || stickMoved) m_awaitPointerMotion = false;
+    m_lastMouseX = input.mouse.x; m_lastMouseY = input.mouse.y;
+    m_lastStickX = input.stickX; m_lastStickY = input.stickY;
     const auto pointCursor = [&](float dx, float dy, float length) {
-        const float distance = std::sqrt(dx * dx + dy * dy);
-        const float scale = distance > 0.0f ? std::min(length, 100.0f) / distance : 0.0f;
-        m_cursorX = dx * scale;
-        m_cursorY = dy * scale;
+        const float distance = std::hypot(dx, dy);
+        const float scale = distance > 0.0f ? std::min(length, kCursorLineMaxLength) / distance : 0.0f;
+        m_cursorX = dx * scale; m_cursorY = dy * scale;
     };
-    // 鼠标移动按角度选择，死区内取消选择；摇杆超出死区时选择，回中后保留上次选择；空格不可选。
-    // Mouse movement selects by angle and clears inside the deadzone; the stick selects beyond its deadzone and keeps the selection when centered; empty slots are not selectable.
-    if (input.mouse.valid && input.mouse.moved) {
+    if (!m_awaitPointerMotion && pointerMoved && guideAction == OverlayAction::None) {
         SetHovered(mouseSlice(), now, true);
         const float dx = input.mouse.x - cx, dy = input.mouse.y - cy;
-        const float distance = std::sqrt(dx * dx + dy * dy);
-        pointCursor(dx, dy, distance < kMouseDeadzone ? 0.0f : distance);
+        pointCursor(dx, dy, std::hypot(dx, dy) < kMouseDeadzone ? 0.0f : std::hypot(dx, dy));
     }
-    const float stick = std::sqrt(input.stickX * input.stickX + input.stickY * input.stickY);
-    if (stick >= kStickDeadzone) {
+    const float stick = std::hypot(input.stickX, input.stickY);
+    if (!m_awaitPointerMotion && input.gamepad && stick >= kStickDeadzone) {
         SetHovered(OccupiedSlot(input.stickX, -input.stickY, 0.0f), now, true);
-        pointCursor(input.stickX, -input.stickY, 100.0f * std::min(stick, 1.0f));
+        pointCursor(input.stickX, -input.stickY, kCursorLineMaxLength * std::min(stick, 1.0f));
     } else if (input.gamepad) {
         pointCursor(0.0f, 0.0f, 0.0f);
     }
-
-    // 第一层按住触发键时松开：选中模组则进入其轮盘（之后保持打开），否则关闭。
-    // Releasing the held trigger on level 1 opens the hovered mod's ring (which then stays open), otherwise closes.
+    if (input.mouse.rightClicked) {
+        Dispatch(OverlayAction::BackOrClose, lang, now);
+        return true;
+    }
+    // 退出和翻页优先，避免同帧输入穿透到下一层；每次松开最多执行一次操作。
+    // Exit and paging win over activation to prevent input leaking into the next level; a release executes at most one action.
+    for (const auto action : input.actions) {
+        if (action == OverlayAction::BackOrClose || action == OverlayAction::ToggleOpen ||
+            action == OverlayAction::RadialTrigger || action == OverlayAction::RadialAdd || action == OverlayAction::RadialRemove ||
+            action == OverlayAction::PrevTab || action == OverlayAction::NextTab) {
+            Dispatch(action, lang, now);
+            return true;
+        }
+    }
+    if (input.mouse.leftClicked && guideAction != OverlayAction::None) {
+        Dispatch(guideAction, lang, now);
+        if (m_open && m_dirty) Rebuild(lang);
+        return true;
+    }
     if (m_holdActive && !input.triggerHeld) {
         m_holdActive = false;
-        if (m_level == 1) {
-            if (m_hovered >= 0) Activate(m_hovered, 0, lang, now);
-            else { Close(now); return true; }
+        if (m_hovered >= 0) {
+            const bool enterMod = m_slices[m_hovered].kind == RadialSliceKind::Mod;
+            Activate(m_hovered, 0, lang, now);
+            if (enterMod || !m_open) return true;
+            if (m_dirty) Rebuild(lang);
         }
+        Close(now);
+        return true;
     }
-
-    const auto hoveredSteps = [&] {
-        return m_hovered >= 0 && static_cast<std::size_t>(m_hovered) < m_slices.size() &&
-               m_slices[static_cast<std::size_t>(m_hovered)].kind == RadialSliceKind::Item &&
-               HasValueStep(m_slices[static_cast<std::size_t>(m_hovered)].control);
-    };
     if (input.mouse.leftClicked) {
         const int index = mouseSlice();
-        if (index >= 0) { SetHovered(index, now, false); Activate(index, 0, lang, now); }
-    }
-    if (m_open && input.mouse.rightClicked) {
-        const int index = input.mouse.valid ? mouseSlice() : m_hovered;
-        if (index >= 0) SetHovered(index, now, false);
-        // 右键在可步进的扇区上为反向操作，否则返回上一层或关闭。
-        // Right-click reverses the action on a stepping slice, otherwise goes back a level or closes.
-        if (index >= 0 && hoveredSteps()) Activate(index, -1, lang, now);
-        else if (m_level == 2) {
-            // [GameHTML] itemquickslotview2.html:114 QuickSlotKeyguideDepthExitSet trigger-sound: ui__button__click__x。
-            // [GameHTML] itemquickslotview2.html:114 QuickSlotKeyguideDepthExitSet trigger-sound: ui__button__click__x.
-            audio::Play(CRIMSON_SOUND_CANCEL);
-            GoBack(lang);
+        if (index >= 0) {
+            SetHovered(index, now, false);
+            const auto& slice = m_slices[index];
+            const auto center = Polar(kSlotRadius, kTwoPi * index / kRingSlots);
+            if (slice.gauge >= 0 && !slice.icon && std::fabs(localMouseY - center.y - 26.5f) <= 12.0f &&
+                std::fabs(localMouseX - center.x) <= 85.0f) {
+                m_dragSlice = slice;
+                m_dragLeft = center.x - 75;
+                m_dragging = true;
+                m_holdActive = false;
+                DragSlider((localMouseX - m_dragLeft) / 150.0f);
+                if (!input.mouse.leftDown) FinishDrag();
+                if (m_dirty) Rebuild(lang);
+                return true;
+            }
+            const int level = m_level;
+            Dispatch(OverlayAction::Activate, lang, now);
+            if (level != m_level) return true;
         }
-        else Close(now);
     }
-    if (m_open && input.mouse.wheelDelta != 0.0f) {
-        const int direction = input.mouse.wheelDelta > 0.0f ? 1 : -1;
-        if (hoveredSteps()) Activate(m_hovered, direction, lang, now);
-        else ChangePage(-direction, now);
+    if (std::isfinite(input.mouse.wheelDelta)) m_wheelRemainder += input.mouse.wheelDelta;
+    const int wheelSteps = static_cast<int>(std::clamp(m_wheelRemainder, -32.0f, 32.0f));
+    m_wheelRemainder -= wheelSteps;
+    for (int i = 0; i < std::abs(wheelSteps); ++i) {
+        if (m_hovered >= 0 && m_slices[m_hovered].kind == RadialSliceKind::Item && HasValueStep(m_slices[m_hovered].control))
+            Dispatch(wheelSteps > 0 ? OverlayAction::NavRight : OverlayAction::NavLeft, lang, now);
+        else { ChangePage(wheelSteps > 0 ? -1 : 1, now); break; }
     }
-
     for (const auto action : input.actions) {
-        if (!m_open) break;
-        switch (action) {
-            case OverlayAction::RadialTrigger:
-                Close(now);
-                break;
-            case OverlayAction::ToggleOpen:
-                m_menuRequested = true;
-                Close(now);
-                break;
-            // 手柄 B 在第二层返回第一层；Esc（键盘）或第一层的 B 关闭轮盘。
-            // Gamepad B goes from level 2 back to level 1; Esc (keyboard) or B on level 1 closes the radial.
-            case OverlayAction::BackOrClose:
-                if (input.gamepad && m_level == 2) {
-                    // [GameHTML] itemquickslotview2.html:114 退出层级音效。
-                    // [GameHTML] itemquickslotview2.html:114 exit-depth sound.
-                    audio::Play(CRIMSON_SOUND_CANCEL);
-                    GoBack(lang);
-                }
-                else Close(now);
-                break;
-            case OverlayAction::Activate:
-            case OverlayAction::SaveSettings:
-                if (m_hovered >= 0) Activate(m_hovered, 0, lang, now);
-                break;
-            case OverlayAction::PrevTab:
-            case OverlayAction::NextTab: {
-                const int direction = action == OverlayAction::NextTab ? 1 : -1;
-                if (hoveredSteps()) Activate(m_hovered, direction, lang, now);
-                else ChangePage(direction, now);
-                break;
-            }
-            // 手柄方向由摇杆角度决定，忽略其生成的导航动作；键盘上下轮换选择，左右在可步进扇区上调整。
-            // Gamepad direction comes from the stick angle, so its navigation actions are ignored; keyboard up/down rotates, left/right steps a stepping slice.
-            case OverlayAction::NavUp:
-            case OverlayAction::NavDown:
-                if (!input.gamepad) Rotate(action == OverlayAction::NavDown ? 1 : -1, now);
-                break;
-            case OverlayAction::NavLeft:
-            case OverlayAction::NavRight: {
-                if (input.gamepad) break;
-                const int direction = action == OverlayAction::NavRight ? 1 : -1;
-                if (hoveredSteps()) Activate(m_hovered, direction, lang, now);
-                else Rotate(direction, now);
-                break;
-            }
-            default:
-                break;
-        }
+        const int level = m_level;
+        Dispatch(action, lang, now);
+        if (!m_open || level != m_level) break;
     }
     if (m_open && m_dirty) Rebuild(lang);
     return true;
 }
 
 void RadialMenu::ReleaseResources() {
+    m_icons.clear();
+    m_iconTarget = nullptr;
     m_fmtTitle.Reset();
     m_fmtValue.Reset();
     m_fmtCenterTitle.Reset();
@@ -723,209 +915,235 @@ std::wstring RadialMenu::Ellipsize(const UiTheme& theme, const std::string& text
     return result;
 }
 
+// [GameHTML] itemquickslotview2.html:96-135 与 itemlist.thtml:88-106：独立导航、调节、执行、保存与返回提示。
+// [GameHTML] itemquickslotview2.html:96-135 and itemlist.thtml:88-106: independent navigation, adjustment, activation, save and back prompts.
+void RadialMenu::LayoutGuides(const UiTheme& theme, const ViewportMetrics& vp, const std::string& lang) {
+    m_guides.clear();
+    const auto add = [&](OverlayAction action, unsigned vk, unsigned pad, const std::string& label) {
+        KeyguideButton guide;
+        const auto icon = m_gamepad ? PadIconRectForBit(std::countr_zero(pad)) : KeyIconRectForVK(vk);
+        guide.iconAtlas = m_gamepad ? AtlasId::Keyguide00 : AtlasId::Keyguide01;
+        guide.iconSrc = {icon.x, icon.y, icon.x + icon.w, icon.y + icon.h};
+        guide.label = Utf8ToWide(label);
+        guide.action = action;
+        m_guides.push_back(std::move(guide));
+    };
+    auto& tr = I18nManager::Instance();
+    if (m_hovered >= 0 && static_cast<std::size_t>(m_hovered) < m_slices.size()) {
+        const auto& item = m_slices[m_hovered];
+        if (item.kind == RadialSliceKind::Item && HasValueStep(item.control)) {
+            add(OverlayAction::NavLeft, VK_LEFT, XINPUT_GAMEPAD_DPAD_LEFT, tr.GetText("cmm_radial_decrease", "Decrease"));
+            add(OverlayAction::NavRight, VK_RIGHT, XINPUT_GAMEPAD_DPAD_RIGHT, tr.GetText("cmm_radial_increase", "Increase"));
+        }
+        add(OverlayAction::Activate, VK_RETURN, XINPUT_GAMEPAD_A,
+            item.kind != RadialSliceKind::Item ? tr.GetText("cmm_key_select", "Select") :
+            item.control == CRIMSON_CONTROL_TOGGLE ? tr.GetText("cmm_key_toggle", "Toggle") : tr.GetText("cmm_key_confirm", "Confirm"));
+    }
+    if (m_level == 1) {
+        add(OverlayAction::RadialAdd, VK_F2, XINPUT_GAMEPAD_X, tr.GetText("cmm_radial_add", "Add"));
+        if (m_hovered >= 0 && m_slices[m_hovered].kind != RadialSliceKind::Menu)
+            add(OverlayAction::RadialRemove, VK_DELETE, XINPUT_GAMEPAD_Y, tr.GetText("cmm_radial_remove", "Remove"));
+    }
+    if (m_modUnsaved)
+        add(OverlayAction::SaveSettings, VK_SPACE, XINPUT_GAMEPAD_START, tr.GetText("cmm_key_save", "Save"));
+    add(OverlayAction::BackOrClose, VK_ESCAPE, XINPUT_GAMEPAD_B,
+        m_level == 2 ? tr.GetText("cmm_key_back", "Back") : tr.GetText("cmm_key_close", "Close"));
+    // [GameCSS] keyguide.css:1-9 keyguide-horizontal-section right-sticky：底部提示从右边缘向左排列，高40px。
+    // [GameCSS] keyguide.css:1-9 keyguide-horizontal-section right-sticky: 40px footer prompts align inward from the right edge.
+    float right = vp.viewW - 125.0f;
+    for (auto it = m_guides.rbegin(); it != m_guides.rend(); ++it) {
+        const float width = Widgets::MeasureKeyguideButton(theme, *it);
+        it->bounds = {right - width, vp.KeyguideY(), right, vp.KeyguideY() + 40.0f};
+        right -= width;
+    }
+    if (m_pageCount > 1) {
+        // [GameCSS] templatecommon.css:1882,1911：页签栏位于环心上方380px，左右键40px。
+        // [GameCSS] templatecommon.css:1882,1911: the header sits 380px above the wheel center with 40px side keys.
+        add(OverlayAction::PrevTab, 'Q', XINPUT_GAMEPAD_LEFT_SHOULDER, "");
+        m_guides.back().bounds = {vp.viewW * 0.5f - 265, vp.viewH * 0.5f - 400, vp.viewW * 0.5f - 225, vp.viewH * 0.5f - 360};
+        add(OverlayAction::NextTab, 'E', XINPUT_GAMEPAD_RIGHT_SHOULDER, "");
+        m_guides.back().bounds = {vp.viewW * 0.5f + 225, vp.viewH * 0.5f - 400, vp.viewW * 0.5f + 265, vp.viewH * 0.5f - 360};
+    }
+}
+
 void RadialMenu::Render(ID2D1RenderTarget* dc, const UiTheme& theme, IDWriteFactory* dwrite, const ViewportMetrics& vp,
                         const std::string& lang, ULONGLONG now) {
     if (!dc || !IsVisible()) return;
-    const float alpha = Alpha(now);
-    if (alpha <= 0.0f) return;
     EnsureFormats(dwrite, lang);
+    UpdateTooltip(now);
+    if (m_iconTarget != dc) { m_icons.clear(); m_iconTarget = dc; }
+    LayoutGuides(theme, vp, lang);
     D2D1_MATRIX_3X2_F previous{};
     dc->GetTransform(&previous);
-    const auto base = D2D1::Matrix3x2F::Scale(vp.scale, vp.scale) * D2D1::Matrix3x2F::Translation(vp.originX, vp.originY);
-    const float cx = vp.viewW * 0.5f;
-    const float cy = vp.viewH * 0.5f;
-    // [GameSeq] 缩放取 QuikSlotTabbarBodyWrap 的关键帧，与透明度各走各的轨道。
-    // [GameSeq] The scale follows QuikSlotTabbarBodyWrap's keyframes on its own track, independent of the alpha.
-    const float scale = BoxScale(now);
-    const bool layer = alpha < 0.999f;
     const auto previousAntialias = dc->GetAntialiasMode();
+    const auto base = D2D1::Matrix3x2F::Scale(vp.scale, vp.scale) * D2D1::Matrix3x2F::Translation(vp.originX, vp.originY);
+    const float cx = vp.viewW * 0.5f, cy = vp.viewH * 0.5f;
+    const float rootAlpha = DimAlpha(now), alpha = Alpha(now) * rootAlpha;
+    const float scale = BoxScale(now);
+    const auto wheel = D2D1::Matrix3x2F::Scale(scale, scale) * D2D1::Matrix3x2F::Translation(cx, cy) * base;
+    auto& assets = OverlayAssets::Instance();
     dc->SetTransform(base);
     dc->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-    // [GameCSS] itemquickslotview2.css:6 .opacity-quickslot-bg mask-gradient-start-opacity 0.9；cdcommon.css:109 #MainMenuDimmed × #222325 multiply：
-    // 轮盘与弹窗共用同一层全屏暗化，本身只按 alpha 淡出，因此绘制在图层之外。
-    // [GameCSS] itemquickslotview2.css:6 .opacity-quickslot-bg mask-gradient-start-opacity 0.9; cdcommon.css:109 #MainMenuDimmed x #222325 multiply:
-    // the wheel shares the modal full-screen dim, which fades by alpha alone and is therefore drawn outside the layer.
-    {
-        RenderContext dim{};
-        dim.dc = dc;
-        dim.theme = &theme;
-        dim.viewport = vp;
-        Widgets::RenderModalBackdrop(dim, DimAlpha(now));
-    }
-    if (layer) {
-        D2D1_LAYER_PARAMETERS lp{};
-        lp.contentBounds = D2D1::InfiniteRect();
-        lp.maskAntialiasMode = D2D1_ANTIALIAS_MODE_PER_PRIMITIVE;
-        lp.opacity = alpha;
-        dc->PushLayer(lp, nullptr);
-    }
-    auto& assets = OverlayAssets::Instance();
-    const auto wheel = D2D1::Matrix3x2F::Scale(scale, scale) * D2D1::Matrix3x2F::Translation(cx, cy) * base;
-    // [GameSeq] 聚焦扇区按 ani-select-left/right 的 0.12s 进度求值，其余格保持静止态。
-    // [GameSeq] The focused segment evaluates the 0.12s ani-select-left/right progress; every other slot stays at rest.
-    const float focusT = std::clamp(static_cast<float>(now - m_hoverTick) / static_cast<float>(kFocusMs), 0.0f, 1.0f);
-    const float focusScale = SelectKeyframeScale(focusT);
-    const float focusAlpha = SelectKeyframeAlpha(focusT);
-    const std::size_t count = std::min(m_slices.size(), kRingSlots);
-    const float step = kTwoPi / static_cast<float>(kRingSlots);
-    const float slotAngle = 360.0f / static_cast<float>(kRingSlots);
-    // [GameCSS] templatecommon.css:1893 .quickslot-bg background-image cd_hud_itemquickslot_bg_00 900x900 画进 650px 轮盘盒、background-color #333030 multiply。
-    // [GameCSS] templatecommon.css:1893 .quickslot-bg draws cd_hud_itemquickslot_bg_00 (900x900) into the 650px wheel box with background-color #333030 multiply.
-    dc->SetTransform(wheel);
-    assets.DrawSprite(dc, SpriteId::ItemQuickslot_Wash,
-        D2D1::RectF(-kRingBox * 0.5f, -kRingBox * 0.5f, kRingBox * 0.5f, kRingBox * 0.5f));
-    // [GameCSS] itemquickslotview2.css:257-264 .quickslot-item-equipped-bg* 232x165 与 :245,248-255 .quickslot-item-focus-bg-8-* 232x152：
-    // 精灵以格中心为中心（self-center）并按 rotate-z 旋转；游戏的第 i 格位于 (i+1)*45°（第 7 格为 0°），此处第 0 格位于 0°，八个位置相同。
-    // [GameCSS] itemquickslotview2.css:257-264 .quickslot-item-equipped-bg* 232x165 and :245,248-255 .quickslot-item-focus-bg-8-* 232x152:
-    // sprites are centered on the slot (self-center) and turned by rotate-z; the game's slot i sits at (i+1)*45deg (slot 7 at 0deg), here slot 0 is at 0deg, the same eight positions.
-    const auto plate = D2D1::RectF(-116.0f, -kSlotRadius - 82.5f, 116.0f, -kSlotRadius + 82.5f);
-    const auto focus = D2D1::RectF(-116.0f, -kSlotRadius - 76.0f, 116.0f, -kSlotRadius + 76.0f);
-    const auto slotPivot = D2D1::Point2F(0.0f, -kSlotRadius);
-    for (std::size_t i = 0; i < kRingSlots; ++i) {
-        const bool occupied = i < count;
-        const bool hovered = occupied && static_cast<int>(i) == m_hovered;
-        // [GameSeq] 聚焦格以格中心为原点按 ani-select 关键帧缩放，底板淡出、聚焦扇区淡入。
-        // [GameSeq] The focused slot scales about its own centre per the ani-select keyframes, the plate fading out as the focus segment fades in.
-        const float slotScale = hovered ? focusScale : 1.0f;
-        dc->SetTransform(D2D1::Matrix3x2F::Scale(slotScale, slotScale, slotPivot) *
-                         D2D1::Matrix3x2F::Rotation(slotAngle * static_cast<float>(i)) * wheel);
-        // [GameCSS] itemquickslotview2.css:126 空槽以 0.3 透明度的类别图示意；这里空格以 40% 透明度的底板显示。
-        // [GameCSS] itemquickslotview2.css:126 marks empty slots with a category image at 0.3 opacity; here an empty slot is the plate at 40%.
-        const float plateOpacity = !occupied ? 0.4f : hovered ? 1.0f - focusAlpha : 1.0f;
-        if (plateOpacity > 0.0f) assets.DrawSprite(dc, SpriteId::Quickslot_Segment, plate, plateOpacity);
-        if (hovered && focusAlpha > 0.0f) assets.DrawSprite(dc, SpriteId::Quickslot_SegmentFocus, focus, focusAlpha);
-    }
-    dc->SetTransform(wheel);
-    // [GameCSS] itemquickslotview2.css:112 .quickslot-item-image-changeablereserveslot：空槽在格心画 105x105 类别箭头、opacity 0.3；
-    // 该元素位于只做居中的 wrap（:166,355 无 rotate-z），所以箭头在游戏里始终正立，不随格位旋转。
-    // [GameCSS] itemquickslotview2.css:112 .quickslot-item-image-changeablereserveslot: empty slots draw the 105x105 category arrow at the slot centre with opacity 0.3;
-    // the element sits in a centring-only wrap (:166,355, no rotate-z), so in game the arrow always stays upright and never follows the slot rotation.
-    for (std::size_t i = count; i < kRingSlots; ++i) {
-        const auto arrowCenter = Polar(kSlotRadius, step * static_cast<float>(i));
-        assets.DrawSprite(dc, SpriteId::ItemQuickslot_CategoryArrow,
-            D2D1::RectF(arrowCenter.x - 52.5f, arrowCenter.y - 52.5f,
-                       arrowCenter.x + 52.5f, arrowCenter.y + 52.5f), 0.3f);
-    }
-    for (std::size_t i = 0; i < count; ++i) {
-        const bool hovered = static_cast<int>(i) == m_hovered;
-        const float mid = step * static_cast<float>(i);
-        const auto& slice = m_slices[i];
-        const auto center = Polar(kSlotRadius, mid);
-        const float chord = 2.0f * kSlotRadius * std::sin(step * 0.5f);
-        const float width = std::clamp(chord - 18.0f, 70.0f, 170.0f);
-        // [GameCSS] cdcommon_font.css:26 扇区标签 19px #f6f0f0；itemquickslotview2.css:326 聚焦时切 #ffd9a8 并加 1px #18181866 描边。
-        // [GameCSS] cdcommon_font.css:26 slice labels are 19px #f6f0f0; itemquickslotview2.css:326 turns the focused label #ffd9a8 with a 1px #18181866 stroke.
-        const bool fixed = slice.kind != RadialSliceKind::Mod && slice.kind != RadialSliceKind::Item;
-        ID2D1Brush* titleBrush = hovered ? static_cast<ID2D1Brush*>(theme.SliceFocus()) :
-            fixed ? static_cast<ID2D1Brush*>(theme.WhiteSoft()) : static_cast<ID2D1Brush*>(theme.White());
-        const float titleY = slice.value.empty() && slice.gauge < 0.0f ? center.y : center.y - 13.0f;
-        const auto titleRect = D2D1::RectF(center.x - width * 0.5f, titleY - 13.0f, center.x + width * 0.5f, titleY + 13.0f);
-        const auto title = Ellipsize(theme, slice.title, m_fmtTitle.Get(), width);
-        // [GameSeq] 标签随聚焦格一起缩放，与底板共用同一关键帧。
-        // [GameSeq] The label scales with the focused slot, sharing the plate's keyframes.
-        const float textScale = hovered ? focusScale : 1.0f;
-        dc->SetTransform(D2D1::Matrix3x2F::Scale(textScale, textScale, center) * wheel);
-        if (hovered) theme.DrawTextStroked(dc, title, m_fmtTitle.Get(), titleRect, titleBrush, false);
-        else theme.DrawTextShadowed(dc, title, m_fmtTitle.Get(), titleRect, titleBrush);
-        if (!slice.value.empty()) {
-            // [GameCSS] cdcommon_font.css:34 数值 17px #f6f0f0，聚焦不改变颜色。
-            // [GameCSS] cdcommon_font.css:34 values are 17px #f6f0f0 and keep their colour when focused.
-            theme.DrawTextShadowed(dc, Ellipsize(theme, slice.value, m_fmtValue.Get(), width), m_fmtValue.Get(),
-                D2D1::RectF(center.x - width * 0.5f, center.y + 1.0f, center.x + width * 0.5f, center.y + 25.0f), theme.White());
-        }
-        if (slice.gauge >= 0.0f) {
-            // [GameCSS] gauge.css .common-gauge-bar-wrap：5px 高的数值条。
-            // [GameCSS] gauge.css .common-gauge-bar-wrap: a 5px value gauge.
-            const float gw = std::min(90.0f, width - 10.0f);
-            const auto track = D2D1::RectF(center.x - gw * 0.5f, center.y + 29.0f, center.x + gw * 0.5f, center.y + 34.0f);
-            dc->FillRectangle(track, theme.GaugeBack());
-            dc->FillRectangle(D2D1::RectF(track.left, track.top, track.left + gw * slice.gauge, track.bottom),
-                hovered ? static_cast<ID2D1Brush*>(theme.Gold()) : static_cast<ID2D1Brush*>(theme.GaugeFill()));
-            dc->DrawRectangle(track, theme.GaugeBorder(), 1.0f);
-        }
-    }
-    // [GameHTML] itemquickslotview2.html:129、quickslotitem.thtml:114-126：指针线从中心指向输入方向，绘制在中心提示之下。
-    // [GameHTML] itemquickslotview2.html:129, quickslotitem.thtml:114-126: the cursor line points from the center toward the input direction, below the center tooltip.
-    const float cursorLength = std::sqrt(m_cursorX * m_cursorX + m_cursorY * m_cursorY);
-    if (m_open && cursorLength >= 1.0f) {
-        const float degrees = std::atan2(m_cursorY, m_cursorX) * 180.0f / std::numbers::pi_v<float>;
-        const auto ray = D2D1::Matrix3x2F::Rotation(degrees) * wheel;
-        // [GameCSS] itemquickslotview2.css:474 .radial-cursor-line max-line-distance 100：线长即指针距离，上限 100px。
-        // [GameCSS] itemquickslotview2.css:474 .radial-cursor-line max-line-distance 100: the line is the pointer distance, capped at 100px.
-        const float length = std::min(cursorLength, kCursorLineMaxLength);
-        dc->SetTransform(ray);
-        assets.DrawBitmapHead(dc, assets.RadialCursorLine(),
-            D2D1::RectF(0.0f, -kCursorLineHeight * 0.5f, length, kCursorLineHeight * 0.5f), kCursorLineTileWidth);
-        // [GameCSS] itemquickslotview2.css:476-477 .radial-cursor-tip left 97%、25px；.cpp-enter-slot 换用 cd_common_queickslot_cursor_arrow。
-        // [GameCSS] itemquickslotview2.css:476-477 .radial-cursor-tip sits at 97% with 25px; .cpp-enter-slot swaps in cd_common_queickslot_cursor_arrow.
-        const float tipX = length * 0.97f;
-        assets.DrawBitmapHead(dc, m_hovered >= 0 ? assets.RadialCursorArrow() : assets.RadialCursorTip(),
-            D2D1::RectF(tipX - kCursorTipSize * 0.5f, -kCursorTipSize * 0.5f,
-                       tipX + kCursorTipSize * 0.5f, kCursorTipSize * 0.5f));
+    // [GameHTML] itemquickslotview2.html:37-41 #MainMenuDimmed：原生噪点暗角独立于轮盘缩放。
+    // [GameHTML] itemquickslotview2.html:37-41 #MainMenuDimmed: the native noise vignette is independent of wheel scaling.
+    assets.DrawRadialBackdrop(dc, {-vp.originX / vp.scale, -vp.originY / vp.scale,
+        vp.viewW + vp.originX / vp.scale, vp.viewH + vp.originY / vp.scale}, rootAlpha);
+    const auto beginGroup = [&](float opacity) {
+        D2D1_LAYER_PARAMETERS layer{};
+        layer.contentBounds = D2D1::InfiniteRect();
+        layer.maskAntialiasMode = D2D1_ANTIALIAS_MODE_PER_PRIMITIVE;
+        layer.opacity = std::clamp(opacity, 0.0f, 1.0f);
+        dc->PushLayer(layer, nullptr);
+    };
+    if (alpha > 0.0f) {
+        const bool fading = alpha < 0.999f;
+        if (fading) beginGroup(alpha);
         dc->SetTransform(wheel);
-        // [GameCSS] itemquickslotview2.css:475 .radial-cursor-center 12px，居中于轮盘中心。
-        // [GameCSS] itemquickslotview2.css:475 .radial-cursor-center is 12px, centred on the wheel.
-        assets.DrawBitmapHead(dc, assets.RadialCursorPoint(),
-            D2D1::RectF(-kCursorPointSize * 0.5f, -kCursorPointSize * 0.5f,
-                       kCursorPointSize * 0.5f, kCursorPointSize * 0.5f));
-    }
-    // [GameCSS] itemquickslotview2.css:55,58,59 .quickslot-tooltip-wrap：中心提示（270px 宽）显示悬停项名称（28px），名称与数值之间为 250px 渐隐装饰线。
-    // [GameCSS] itemquickslotview2.css:55,58,59 .quickslot-tooltip-wrap: the center tooltip (270px wide) shows the hovered name at 28px with a 250px fading rule between name and value.
-    std::string title, body, header;
-    if (m_hovered >= 0 && static_cast<std::size_t>(m_hovered) < count) {
-        const auto& slice = m_slices[static_cast<std::size_t>(m_hovered)];
-        title = slice.title;
-        if (slice.kind == RadialSliceKind::Mod) {
-            body = slice.value;
-            if (!slice.detail.empty()) body += (body.empty() ? "" : "  |  ") + slice.detail;
-        } else if (slice.kind == RadialSliceKind::Item) {
-            body = slice.value;
-            header = m_modTitle;
-        } else {
-            header = m_modTitle;
+        // [GameCSS] templatecommon.css:1893 .quickslot-item-list-bg-8：650px 原图已经预乘 #333030。
+        // [GameCSS] templatecommon.css:1893 .quickslot-item-list-bg-8: the 650px original is precomposed with #333030.
+        assets.DrawSprite(dc, SpriteId::ItemQuickslot_Wash, {-325, -325, 325, 325});
+        const float elapsed = static_cast<float>(now > m_hoverTick ? now - m_hoverTick : 0);
+        // [GameCSS] itemquickslotview2.css:167-170 focus_in：只有焦点背景执行0.9→1.01→1，延迟60piece后淡入。
+        // [GameCSS] itemquickslotview2.css:167-170 focus_in: only the focus background scales 0.9→1.01→1 and fades in after 60 pieces.
+        const float focusScale = elapsed < 50 ? 0.9f + 0.11f * OutSine(elapsed / 50) :
+            1.01f - 0.01f * std::clamp((elapsed - 50) / 50, 0.0f, 1.0f);
+        const float focusAlpha = std::clamp((elapsed - 60.0f / 3.6f) / (120.0f / 3.6f), 0.0f, 1.0f);
+        const float step = kTwoPi / kRingSlots;
+        for (std::size_t i = 0; i < kRingSlots; ++i) {
+            const bool occupied = i < m_slices.size();
+            const bool hovered = occupied && static_cast<int>(i) == m_hovered;
+            // [GameCSS] itemquickslotview2.css:176-200：未装备槽只有环底，选中态底板与悬停金边为独立图层。
+            // [GameCSS] itemquickslotview2.css:176-200: idle slots use the ring base; the selected plate and hover rim are separate layers.
+            dc->SetTransform(D2D1::Matrix3x2F::Rotation(45.0f * i) * wheel);
+            if (occupied && m_slices[i].checked)
+                assets.DrawSprite(dc, SpriteId::Quickslot_Segment, {-116, -kSlotRadius - 82.5f, 116, -kSlotRadius + 82.5f});
+            if (hovered && focusAlpha > 0) {
+                dc->SetTransform(D2D1::Matrix3x2F::Scale(focusScale, focusScale, {0, -kSlotRadius}) *
+                    D2D1::Matrix3x2F::Rotation(45.0f * i) * wheel);
+                assets.DrawSprite(dc, SpriteId::Quickslot_SegmentFocus, {-116, -kSlotRadius - 76, 116, -kSlotRadius + 76}, focusAlpha);
+            }
+            dc->SetTransform(wheel);
+            const auto center = Polar(kSlotRadius, step * i);
+            if (!occupied) {
+                // [GameCSS] itemquickslotview2.css:112：空槽105px类别图，opacity 0.3，图标保持正立。
+                // [GameCSS] itemquickslotview2.css:112: empty slots use upright 105px category icons at opacity 0.3.
+                assets.DrawSprite(dc, SpriteId::ItemQuickslot_CategoryArrow,
+                    {center.x - 52.5f, center.y - 52.5f, center.x + 52.5f, center.y + 52.5f}, shader::NativeTextureOpacity(0.3f));
+                continue;
+            }
+            const auto& slice = m_slices[i];
+            // [GameCSS] itemquickslotview2.css:380 .quickslot-item-name：266px盒内bottom68px、height30px；标签独立于焦点动画。
+            // [GameCSS] itemquickslotview2.css:380 .quickslot-item-name: bottom68px and height30px inside a 266px box; labels remain independent of focus animation.
+            const auto titleRect = D2D1::RectF(center.x - 85, center.y + 35, center.x + 85, center.y + 65);
+            theme.DrawTextShadowed(dc, Ellipsize(theme, slice.title, m_fmtTitle.Get(), 170), m_fmtTitle.Get(), titleRect,
+                hovered ? theme.SliceFocus() : theme.White());
+            if (slice.icon) {
+                auto& cached = m_icons[slice.icon.get()];
+                if (!cached.bitmap) {
+                    cached.source = slice.icon;
+                    const auto& icon = *slice.icon;
+                    const auto props = D2D1::BitmapProperties(D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED), 96, 96);
+                    dc->CreateBitmap(D2D1::SizeU(icon.width * 2u, icon.height), icon.bgra_with_shadow.data(), icon.width * 8u, &props, &cached.bitmap);
+                }
+                if (cached.bitmap) {
+                    // [GameCSS] itemquickslotview2.css:355 #ItemOutfit：92px原生物品框，原色图片等比缩放；仅选项切换播放:331-352动画。
+                    // [GameCSS] itemquickslotview2.css:355 #ItemOutfit: native 92px item box with proportional full-color images; only option changes animate via :331-352.
+                    const bool changing = SliceIdentity(static_cast<int>(i)) == m_valueIdentity && HasValueStep(slice.control);
+                    const float t = static_cast<float>(now > m_valueTick ? now - m_valueTick : 0) / kSelectMs;
+                    const float iconScale = changing ? SelectKeyframeScale(t) : 1.0f;
+                    const float fit = 92.0f * iconScale / std::max(slice.icon->width, slice.icon->height);
+                    const float w = slice.icon->width * fit, h = slice.icon->height * fit;
+                    const float offset = changing ? 92.0f * SelectKeyframeOffset(t, m_valueDirection) : 0.0f;
+                    dc->DrawBitmap(cached.bitmap.Get(), {center.x + offset - w / 2, center.y - h / 2, center.x + offset + w / 2, center.y + h / 2},
+                        changing ? shader::NativeTextureOpacity(SelectKeyframeAlpha(t)) : 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                        {0, 0, static_cast<float>(slice.icon->width), static_cast<float>(slice.icon->height)});
+                }
+                // [GameCSS] itemquickslotview2.css:398 .quickslot-item-selector top80px：266px槽盒内位于中心上方53px。
+                // [GameCSS] itemquickslotview2.css:398 .quickslot-item-selector top80px: 53px above center in the 266px slot box.
+                RenderContext dots{};
+                dots.dc = dc; dots.theme = &theme;
+                Widgets::RenderSelectionDots(dots, center.x, center.y - 53,
+                    slice.control == CRIMSON_CONTROL_TOGGLE ? 2 : slice.optionCount,
+                    slice.control == CRIMSON_CONTROL_TOGGLE ? (slice.checked ? 1 : 0) : static_cast<int>(slice.optionIndex));
+            } else if (slice.kind == RadialSliceKind::Mod || slice.kind == RadialSliceKind::Menu) {
+                assets.DrawSprite(dc, SpriteId::ItemQuickslot_CategoryArrow,
+                    {center.x - 52.5f, center.y - 52.5f, center.x + 52.5f, center.y + 52.5f}, shader::NativeTextureOpacity(0.3f));
+            } else {
+                // [GameCSS] selection.css:14、cdcommon_font.css:26：选项与数值居中，17px字幕不随悬停缩放。
+                // [GameCSS] selection.css:14 and cdcommon_font.css:26: centered options and values, with static 17px captions during hover.
+                theme.DrawTextShadowed(dc, Ellipsize(theme, slice.value, m_fmtValue.Get(), 130), m_fmtValue.Get(),
+                    {center.x - 65, center.y - 4, center.x + 65, center.y + 22}, theme.White());
+                if (slice.gauge >= 0) {
+                    // [GameCSS] selection.css:42,45 与 gauge.css:14-17：150px轨道、5px高及11×19游标。
+                    // [GameCSS] selection.css:42,45 and gauge.css:14-17: 150px track, 5px height and 11x19 thumb.
+                    assets.DrawGauge(dc, {center.x - 75, center.y + 24, center.x + 75, center.y + 29}, slice.gauge,
+                        theme.GaugeFill(), theme.GaugeBorder(), theme.GaugeBack());
+                } else if (slice.optionCount || slice.control == CRIMSON_CONTROL_TOGGLE) {
+                    // [GameHTML] selection.thtml:147-170 CommonBoolSliderWithText：ON、OFF和枚举共用选中圆点。
+                    // [GameHTML] selection.thtml:147-170 CommonBoolSliderWithText: ON, OFF and enums share selection dots.
+                    RenderContext dots{};
+                    dots.dc = dc; dots.theme = &theme;
+                    Widgets::RenderSelectionDots(dots, center.x, center.y + 27,
+                        slice.control == CRIMSON_CONTROL_TOGGLE ? 2 : slice.optionCount,
+                        slice.control == CRIMSON_CONTROL_TOGGLE ? (slice.checked ? 1 : 0) : static_cast<int>(slice.optionIndex));
+                }
+            }
         }
-    } else if (m_level == 2) {
-        title = m_modTitle;
-        if (m_entries.empty()) body = I18nManager::Instance().GetText("cmm_radial_empty", "No quick settings");
-        else if (m_modUnsaved) body = I18nManager::Instance().GetText("cmm_radial_unsaved", "Unsaved changes");
-    } else {
-        title = I18nManager::Instance().GetText("cmm_radial_title", "Quick Menu");
-    }
-    const float textW = 250.0f;
-    // [GameCSS] cdcommon_font.css:34 17px #acacac：上方模组上下文行。
-    // [GameCSS] cdcommon_font.css:34 17px #acacac: the mod context line above the name.
-    if (!header.empty())
-        theme.DrawTextShadowed(dc, Ellipsize(theme, header, m_fmtValue.Get(), textW), m_fmtValue.Get(),
-            D2D1::RectF(-textW * 0.5f, -78.0f, textW * 0.5f, -54.0f), theme.TextDim());
-    // [GameCSS] itemquickslotview2.css:58 .quickslot-center-tooltip-name font-title-sub 28px #f6f0f0。
-    // [GameCSS] itemquickslotview2.css:58 .quickslot-center-tooltip-name uses font-title-sub at 28px #f6f0f0.
-    if (!title.empty())
-        theme.DrawTextShadowed(dc, Utf8ToWide(title), m_fmtCenterTitle.Get(),
-            D2D1::RectF(-textW * 0.5f, -52.0f, textW * 0.5f, body.empty() ? 30.0f : 8.0f), theme.White());
-    if (!body.empty()) {
-        // [GameCSS] itemquickslotview2.css:59 #QuickItemTooltipCenterLine 250x1、mask-gradient-width 100px、上下 margin 各 7px；
-        // [GameCSS] cdcommon.css:46 .common-decoline-noise 以 noise_02_alpha 按 128px 平铺、#f6f0f0 正片叠底、opacity 0.05。
-        // [GameCSS] itemquickslotview2.css:59 #QuickItemTooltipCenterLine is 250x1 with mask-gradient-width 100px and 7px margins;
-        // [GameCSS] cdcommon.css:46 .common-decoline-noise tiles noise_02_alpha at 128px over #f6f0f0 with opacity 0.05.
-        assets.DrawNativeGlow(dc, OverlayAssets::NativeGlow::ItemTooltipLine,
-            D2D1::RectF(-textW * 0.5f, 9.0f, textW * 0.5f, 10.0f), shader::NativeTextureOpacity(0.05f));
-        theme.DrawTextShadowed(dc, Utf8ToWide(body), m_fmtCenterBody.Get(),
-            D2D1::RectF(-textW * 0.5f, 12.0f, textW * 0.5f, 58.0f), theme.White());
-    }
-    // [GameCSS] 分页点：当前页金色，其余灰色，黑色外框。
-    // [GameCSS] Page dots: the current page in gold, others gray, with black outlines.
-    if (m_pageCount > 1) {
-        const float spacing = 14.0f;
-        const float x0 = -spacing * static_cast<float>(m_pageCount - 1) * 0.5f;
-        for (std::size_t p = 0; p < m_pageCount; ++p) {
-            const auto dot = D2D1::Ellipse(D2D1::Point2F(x0 + spacing * static_cast<float>(p), 78.0f), 4.0f, 4.0f);
-            dc->FillEllipse(dot, p == m_page ? static_cast<ID2D1Brush*>(theme.Gold()) : static_cast<ID2D1Brush*>(theme.DotGray()));
-            dc->DrawEllipse(dot, theme.PureBlack(), 1.0f);
+        dc->SetTransform(wheel);
+        // [GameHTML] itemquickslotview2.html:135-142：指针在中心信息之前绘制，关闭时随本体保留。
+        // [GameHTML] itemquickslotview2.html:135-142: draw the pointer before the center information and retain it through the body exit.
+        const float length = std::hypot(m_cursorX, m_cursorY);
+        if (length >= 1) {
+            dc->SetTransform(D2D1::Matrix3x2F::Rotation(std::atan2(m_cursorY, m_cursorX) * 180 / std::numbers::pi_v<float>) * wheel);
+            assets.DrawBitmapHead(dc, assets.RadialCursorLine(), {0, -4.5f, length, 4.5f}, kCursorLineTileWidth);
+            assets.DrawBitmapHead(dc, m_hovered >= 0 ? assets.RadialCursorArrow() : assets.RadialCursorTip(),
+                {length * .97f - 12.5f, -12.5f, length * .97f + 12.5f, 12.5f});
+            dc->SetTransform(wheel);
+            assets.DrawBitmapHead(dc, assets.RadialCursorPoint(), {-6, -6, 6, 6});
         }
+        // [GameCSS] itemquickslotview2.css:51-70：270×280中心信息盒、28px名称、250px分隔线和居中数值。
+        // [GameCSS] itemquickslotview2.css:51-70: 270x280 center information box, 28px name, 250px separator and centered values.
+        const float tooltipAlpha = shader::NativeTextureOpacity(TooltipOpacity(now));
+        if (tooltipAlpha > 0) {
+            const bool tooltipFading = tooltipAlpha < .999f;
+            if (tooltipFading) beginGroup(tooltipAlpha);
+            dc->PushAxisAlignedClip({-135, -140, 135, 140}, D2D1_ANTIALIAS_MODE_ALIASED);
+            theme.DrawTextShadowed(dc, Utf8ToWide(m_tooltipSlice.title), m_fmtCenterTitle.Get(), {-135, -88, 135, -12}, theme.White());
+            assets.DrawNativeGlow(dc, OverlayAssets::NativeGlow::ItemTooltipLine, {-125, 17, 125, 18}, shader::NativeTextureOpacity(.05f));
+            theme.DrawTextShadowed(dc, Utf8ToWide(m_tooltipSlice.value), m_fmtCenterBody.Get(), {-125, 25, 125, 50}, theme.White());
+            if (!m_tooltipSlice.detail.empty()) theme.DrawTextShadowed(dc, Utf8ToWide(m_tooltipSlice.detail), m_fmtCenterBody.Get(), {-125, 55, 125, 125}, theme.TextDim());
+            dc->PopAxisAlignedClip();
+            if (tooltipFading) dc->PopLayer();
+        }
+        if (fading) dc->PopLayer();
+    }
+    dc->SetTransform(base);
+    const float headerAlpha = HeaderAlpha(now) * rootAlpha;
+    if (headerAlpha > 0) {
+        const bool fading = headerAlpha < .999f;
+        if (fading) beginGroup(headerAlpha);
+        const float rune = m_closing ? 1.0f : Ramp(now > m_openTick ? now - m_openTick : 0, 217, [](float t) { return t; });
+        assets.DrawRadialHeaderChrome(dc, {cx, cy}, 1.0f, rune);
+        const std::string heading = m_level == 2 ? m_modTitle : I18nManager::Instance().GetText("cmm_radial_title", "Quick Menu");
+        theme.DrawTextShadowed(dc, Ellipsize(theme, heading, m_fmtCenterTitle.Get(), 430), m_fmtCenterTitle.Get(),
+            {cx - 215, cy - 405, cx + 215, cy - 355}, theme.White());
+        if (m_pageCount > 1) theme.DrawTextShadowed(dc,
+            Utf8ToWide(std::to_string(m_page + 1) + " · " + std::to_string(m_pageCount)), m_fmtValue.Get(),
+            {cx - 125, cy - 355, cx + 125, cy - 330}, theme.TextDim());
+        if (fading) dc->PopLayer();
+    }
+    if (rootAlpha > 0) {
+        const bool fading = rootAlpha < .999f;
+        if (fading) beginGroup(rootAlpha);
+        RenderContext ctx{};
+        ctx.dc = dc; ctx.theme = &theme; ctx.viewport = vp; ctx.langCode = lang;
+        ctx.device = m_gamepad ? InputDevice::Gamepad : InputDevice::KeyboardMouse;
+        ctx.mouseValid = m_mouseValid && !m_gamepad; ctx.mouseX = m_lastMouseX; ctx.mouseY = m_lastMouseY;
+        ctx.keyguidesInteractive = m_open && !m_blocked;
+        for (const auto& guide : m_guides) Widgets::RenderKeyguideButton(ctx, guide);
+        if (fading) dc->PopLayer();
     }
     dc->SetAntialiasMode(previousAntialias);
-    dc->SetTransform(base);
-    if (layer) dc->PopLayer();
     dc->SetTransform(previous);
 }
 
@@ -947,7 +1165,8 @@ bool UiController::RenderRadial(ID2D1RenderTarget* dc, float screenWidth, float 
     const auto config = HostConfigStore::Instance().GetSnapshot();
     const auto device = config.force_gamepad_ui ? InputDevice::Gamepad : input.GetActiveDevice();
     RadialInput frame;
-    frame.blocked = m_dialogBlocking || ModRegistry::Instance().GetActiveDialog() != nullptr;
+    frame.blocked = m_dialogBlocking || ModRegistry::Instance().GetActiveDialog() != nullptr ||
+        Overlay::Instance().IsOpen() || Overlay::Instance().IsClosing();
     // 完整菜单同时打开时由菜单消费输入，轮盘只完成淡出。
     // When the full menu is open at the same time it consumes input and the radial only finishes its fade.
     if (!frame.blocked && m_radial.IsOpen() && !Overlay::Instance().IsOpen() && !Overlay::Instance().IsClosing()) {

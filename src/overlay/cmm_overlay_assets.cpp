@@ -6,6 +6,7 @@
 #include "../core/cmm_com_release.h"
 #include "ui/cmm_ui_texture.h"
 #include "ui/cmm_ui_mask_gradient.h"
+#include "ui/cmm_ui_native_opacity.h"
 
 #include <wincodec.h>
 #include <algorithm>
@@ -527,6 +528,12 @@ bool OverlayAssets::LoadResources(ID2D1RenderTarget* dc, HMODULE module) {
     ui::ReadUiTextureCrop(m_wicFactory,mod,IDR_TEX_PATTERN_00,{1,1016,100,2},m_nativeGlowPixels[17]);
     ui::ReadUiTextureCrop(m_wicFactory,mod,IDR_TEX_PATTERN_00,{1018,1,1,50},m_nativeGlowPixels[18]);
     ui::ReadUiTextureCrop(m_wicFactory,mod,IDR_TEX_PATTERN_00,{1010,1,2,100},m_nativeGlowPixels[19]);
+    // [GameXML] cd_image_common.xml:115、cd_common_bg_00.xml:4、cd_common_pattern_00.xml:4,39：轮盘暗角与标题的原始遮罩和噪点。
+    // [GameXML] cd_image_common.xml:115, cd_common_bg_00.xml:4, cd_common_pattern_00.xml:4,39: original masks and noise for the wheel vignette and header.
+    ui::ReadUiTextureCrop(m_wicFactory,mod,IDR_TEX_MAINMENU_DIMMED,{0,0,256,256},m_nativeGlowPixels[20]);
+    ui::ReadUiTextureCrop(m_wicFactory,mod,IDR_TEX_COMMON_BG_00,{1,769,254,254},m_nativeGlowPixels[21]);
+    ui::ReadUiTextureCrop(m_wicFactory,mod,IDR_TEX_PATTERN_00,{1,775,500,87},m_nativeGlowPixels[22]);
+    ui::ReadUiTextureCrop(m_wicFactory,mod,IDR_TEX_PATTERN_00,{435,864,128,128},m_nativeGlowPixels[23]);
 
     const auto nativeProps = D2D1::BitmapProperties(D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
     // [GameCSS] keyguide.css:336：一次预乘，绘制图标时复用，不影响计时器的白色进度纹理。
@@ -795,7 +802,7 @@ void OverlayAssets::DrawNativeGlow(ID2D1RenderTarget* dc, NativeGlow kind, const
         m_nativeGlowScratch.resize(std::size_t(uploadWidth)*uploadHeight*4);
         // [GameCSS] templatecommon.css:2856,2962-2967：弹窗背景 100px、顶点线 250px，其余装饰线 200px 渐隐；itemquickslotview2.css:59 轮盘中心线为 100px。
         // [GameCSS] templatecommon.css:2856,2962-2967: modal edges fade over 100px, top dots over 250px and other rules over 200px; itemquickslotview2.css:59 gives the wheel center rule 100px.
-        const float fadeWidth = kind==NativeGlow::ItemTooltipLine ? 100.0f :
+        const float fadeWidth = kind==NativeGlow::RadialRune ? 10.0f : kind==NativeGlow::ItemTooltipLine ? 100.0f :
             kind==NativeGlow::ModalBackground ? 100.0f : kind==NativeGlow::ModalDotsTop ? 250.0f :
             kind>=NativeGlow::ModalLine ? 200.0f : kind==NativeGlow::TabLine ? 20.0f : kind==NativeGlow::TabFocusLine ? 30.0f : 60.0f;
         auto gradient = ui::shader::QuantizeMaskGradient(ui::shader::MaskGradientDirection::Vertical,
@@ -805,15 +812,15 @@ void OverlayAssets::DrawNativeGlow(ID2D1RenderTarget* dc, NativeGlow kind, const
         if (kind==NativeGlow::RowBase)
             gradient=ui::shader::QuantizeMaskGradient(ui::shader::MaskGradientDirection::Left,float(width),float(height),1,{}, {},1,.6f);
         else if (kind==NativeGlow::RowDiagonal)
-            gradient=ui::shader::QuantizeMaskGradient(ui::shader::MaskGradientDirection::Right,float(width),float(height),1,600,100,1,.3f);
+            gradient=ui::shader::QuantizeMaskGradient(ui::shader::MaskGradientDirection::Right,float(width),float(height),1.0f,600.0f,100.0f,1.0f,.3f);
         else if (kind==NativeGlow::RowFocus)
-            gradient=ui::shader::QuantizeMaskGradient(ui::shader::MaskGradientDirection::Right,float(width),float(height),1,635.625366f,1,.5f,.1f);
+            gradient=ui::shader::QuantizeMaskGradient(ui::shader::MaskGradientDirection::Right,float(width),float(height),1.0f,635.625366f,1.0f,.5f,.1f);
         // [GameCSS] alertsystemview.css:41,46,109-113：事件底板与装饰线沿各自节点坐标计算遮罩。
         // [GameCSS] alertsystemview.css:41,46,109-113: event background and rules compute masks in their own node coordinates.
         if (kind==NativeGlow::EventGradation)
-            gradient=ui::shader::QuantizeMaskGradient(ui::shader::MaskGradientDirection::Left,float(width),float(height),1,100);
+            gradient=ui::shader::QuantizeMaskGradient(ui::shader::MaskGradientDirection::Left,float(width),float(height),1.0f,100.0f);
         else if (kind==NativeGlow::EventTextLine)
-            gradient=ui::shader::QuantizeMaskGradient(ui::shader::MaskGradientDirection::Right,200,float(height),1,60);
+            gradient=ui::shader::QuantizeMaskGradient(ui::shader::MaskGradientDirection::Right,200.0f,float(height),1.0f,60.0f);
         else if (kind>=NativeGlow::EventLine1) {
             const bool vertical=kind==NativeGlow::EventLine4 || kind==NativeGlow::EventLine5;
             gradient=ui::shader::QuantizeMaskGradient(kind==NativeGlow::EventLine4 ? ui::shader::MaskGradientDirection::None :
@@ -825,9 +832,9 @@ void OverlayAssets::DrawNativeGlow(ID2D1RenderTarget* dc, NativeGlow kind, const
         // 原生有符号宽度打包的溢出行为未确认；不得把不支持的宽度变成全透明按钮。
         // Native signed-width packing overflow is unverified; unsupported widths must not turn buttons fully transparent.
         if (!gradient && kind==NativeGlow::RowDiagonal)
-            gradient=ui::shader::QuantizeMaskGradient(ui::shader::MaskGradientDirection::Right,1000,float(height),1,600,100,1,.3f);
+            gradient=ui::shader::QuantizeMaskGradient(ui::shader::MaskGradientDirection::Right,1000,float(height),1.0f,600.0f,100.0f,1.0f,.3f);
         else if (!gradient && kind==NativeGlow::RowFocus)
-            gradient=ui::shader::QuantizeMaskGradient(ui::shader::MaskGradientDirection::Right,1000,float(height),1,635.625366f,1,.5f,.1f);
+            gradient=ui::shader::QuantizeMaskGradient(ui::shader::MaskGradientDirection::Right,1000,float(height),1.0f,635.625366f,1.0f,.5f,.1f);
         for (UINT y=0; y<height; ++y) for (UINT x=0; x<width; ++x) {
             const float px=x+.5f, py=y+.5f;
             std::array<float,4> color{};
@@ -873,6 +880,23 @@ void OverlayAssets::DrawNativeGlow(ID2D1RenderTarget* dc, NativeGlow kind, const
                     sample(m_nativeGlowPixels[second ? 12 : 11],px/(second ? 28 : 20),py/(second ? 38 : 30),true);
                 for (int c=0;c<3;++c) color[c]*=(panel ? 28.0f : 24.0f)/255;
                 mask=panel ? 1.0f : sample(m_nativeGlowPixels[13],px/width,py/height,false)[3];
+            } else if (kind==NativeGlow::RadialBackdrop || kind==NativeGlow::RadialHeader) {
+                // [GameHTML] itemquickslotview2.html:57；[GameCSS] cdcommon.css:9,109、templatecommon.css:1907：原噪点平铺，乘指定底色，再应用独立 alpha 遮罩。
+                // [GameHTML] itemquickslotview2.html:57; [GameCSS] cdcommon.css:9,109, templatecommon.css:1907: tile native noise, multiply by the specified base color, then apply the separate alpha mask.
+                const bool backdrop=kind==NativeGlow::RadialBackdrop;
+                const float tileSize=backdrop ? 256.0f : 88.0f;
+                color=sample(m_nativeGlowPixels[7],px/tileSize,py/tileSize,true);
+                color[0]*=(backdrop ? 37.0f : 58.0f)/255;
+                color[1]*=(backdrop ? 35.0f : 58.0f)/255;
+                color[2]*=(backdrop ? 34.0f : 58.0f)/255;
+                mask=sample(m_nativeGlowPixels[backdrop ? 20 : 21],px/width,py/height,false)[3];
+            } else if (kind==NativeGlow::RadialRune) {
+                // [GameCSS] cdcommon.css:56、templatecommon.css:1918：noise_02 按 35px 平铺，符文遮罩保持原宽高比，两端渐隐 10px。
+                // [GameCSS] cdcommon.css:56, templatecommon.css:1918: tile noise_02 at 35px, preserve the rune mask aspect ratio and fade its ends over 10px.
+                color=sample(m_nativeGlowPixels[23],px/35.0f,py/35.0f,true);
+                color[0]*=240.0f/255; color[1]*=240.0f/255; color[2]*=246.0f/255;
+                mask=sample(m_nativeGlowPixels[22],px/(35.0f*500.0f/87.0f),py/35.0f,true)[3];
+                mask*=gradient ? ui::shader::SampleMaskGradient(*gradient,px/width,py/height) : 0;
             } else if (kind>=NativeGlow::RowBase) {
                 // [GameHTML] settingsview.html:66,69；[GameCSS] templatecommon.css:1535：背景使用墨纹 RGBA，斜纹使用墨纹 alpha 作遮罩。
                 // [GameHTML] settingsview.html:66,69; [GameCSS] templatecommon.css:1535: backgrounds use ink RGBA, while the diagonal uses ink alpha as its mask.
@@ -930,6 +954,26 @@ void OverlayAssets::DrawNativeGlow(ID2D1RenderTarget* dc, NativeGlow kind, const
     cache->used=++m_nextGlowCache;
     const D2D1_RECT_F source{1,1,float(width+1),float(height+1)};
     dc->DrawBitmap(cache->bitmap,bounds,std::clamp(opacity,0.0f,1.0f),D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,&source);
+}
+
+void OverlayAssets::DrawRadialBackdrop(ID2D1RenderTarget* dc, const D2D1_RECT_F& bounds, float opacity) {
+    // [GameCSS] cdcommon.css:9 #MainMenuDimmed opacity 0.9；itemquickslotview2.css:6 仅覆盖渐变起始透明度，不改变纹理遮罩。
+    // [GameCSS] cdcommon.css:9 #MainMenuDimmed opacity 0.9; itemquickslotview2.css:6 only overrides gradient start opacity, retaining the texture mask.
+    DrawNativeGlow(dc,NativeGlow::RadialBackdrop,bounds,ui::shader::NativeTextureOpacity(0.9f)*opacity);
+}
+
+void OverlayAssets::DrawRadialHeaderChrome(ID2D1RenderTarget* dc, D2D1_POINT_2F center, float opacity, float runeOpacity) {
+    // [GameCSS] itemquickslotview2.css:9 高 600px 居中容器；templatecommon.css:1912 标题 top -80px，因此基线为圆心上方 380px。
+    // [GameCSS] itemquickslotview2.css:9 centers a 600px container; templatecommon.css:1912 places its header at top -80px, hence 380px above the wheel center.
+    const float headerY=center.y-380.0f;
+    // [GameCSS] templatecommon.css:1907 #QuickSlotItemBg：1280×100px，top -48px，opacity 0.75。
+    // [GameCSS] templatecommon.css:1907 #QuickSlotItemBg: 1280x100px, top -48px, opacity 0.75.
+    DrawNativeGlow(dc,NativeGlow::RadialHeader,{center.x-640,headerY-48,center.x+640,headerY+52},
+        ui::shader::NativeTextureOpacity(0.75f)*opacity);
+    // [GameCSS] templatecommon.css:1918 #QuickSlotItemDecoBigRune：720×35px，top -16px，opacity 0.002。
+    // [GameCSS] templatecommon.css:1918 #QuickSlotItemDecoBigRune: 720x35px, top -16px, opacity 0.002.
+    DrawNativeGlow(dc,NativeGlow::RadialRune,{center.x-360,headerY-16,center.x+360,headerY+19},
+        ui::shader::NativeTextureOpacity(0.002f)*runeOpacity*opacity);
 }
 
 // 用预生成的平铺画刷填充目标矩形

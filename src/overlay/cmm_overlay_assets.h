@@ -52,6 +52,13 @@ public:
     void DrawBitmapHead(ID2D1RenderTarget* dc, ID2D1Bitmap* bitmap, const D2D1_RECT_F& dest,
                         float naturalWidth = 0.0f, float opacity = 1.0f);
 
+    // [GameHTML] itemquickslotview2.html:55-57；[GameCSS] cdcommon.css:9,109：轮盘专用噪点暗角，透明度参数来自视图动画轨道。
+    // [GameHTML] itemquickslotview2.html:55-57; [GameCSS] cdcommon.css:9,109: wheel noise vignette, with opacity supplied by the view animation track.
+    void DrawRadialBackdrop(ID2D1RenderTarget* dc, const D2D1_RECT_F& bounds, float opacity);
+    // [GameCSS] templatecommon.css:1907,1912,1918：标题独立于环体缩放，背景与符文分别使用其动画透明度。
+    // [GameCSS] templatecommon.css:1907,1912,1918: the header stays independent of wheel scaling; background and runes use their separate animation opacities.
+    void DrawRadialHeaderChrome(ID2D1RenderTarget* dc, D2D1_POINT_2F center, float opacity, float runeOpacity);
+
     // 绘制进度仪表（填充/边框/背景三色画刷）
     // Draw a progress gauge (fill/border/back brushes)
     void DrawGauge(ID2D1RenderTarget* dc, const D2D1_RECT_F& dest, float progress,
@@ -114,7 +121,11 @@ public:
         // [GameCSS] itemquickslotview2.css:59 轮盘中心线：250x1 噪点线、mask-gradient-width 100px（与弹窗装饰线的 200px 不同）。
         // [GameCSS] itemquickslotview2.css:59 wheel center rule: a 250x1 noise line with mask-gradient-width 100px (unlike the modal rule's 200px).
         ItemTooltipLine,
-        RowBase, RowDiagonal, RowFocus, ToastShort0, ToastShort1, ToastPanel, EventGradation, EventTextLine, EventLine1, EventLine2, EventLine3, EventLine4, EventLine5 };
+        RowBase, RowDiagonal, RowFocus,
+        // [GameCSS] cdcommon.css:9,56,109；templatecommon.css:1907,1918：轮盘暗角、标题噪点和符文缓存。
+        // [GameCSS] cdcommon.css:9,56,109; templatecommon.css:1907,1918: wheel vignette, header noise and rune caches.
+        RadialBackdrop, RadialHeader, RadialRune,
+        ToastShort0, ToastShort1, ToastPanel, EventGradation, EventTextLine, EventLine1, EventLine2, EventLine3, EventLine4, EventLine5 };
     // [GameCSS] keyguide.css:319、tabbar.css:68,77,80：复用原始纹理合成和缓存，保留 RGB、mask 与 multiply。
     // [GameCSS] keyguide.css:319, tabbar.css:68,77,80: share original texture composition and caching, preserving RGB, masks and multiply.
     std::uint64_t NativeSurfaceBuildCount() const { return m_nativeSurfaceBuilds; }
@@ -196,7 +207,7 @@ private:
     // 模块句柄用于初始化时解码原始 RGB，不在逐帧绘制中重新读取资源。
     // Retain the module handle to decode original RGB during initialization without re-reading resources every frame.
     HMODULE m_resourceModule = nullptr;
-    std::array<ui::UiTexturePixels, 20> m_nativeGlowPixels;
+    std::array<ui::UiTexturePixels, 24> m_nativeGlowPixels;
     struct GlowCache {
         ID2D1Bitmap* bitmap = nullptr;
         NativeGlow kind = NativeGlow::Keyguide;

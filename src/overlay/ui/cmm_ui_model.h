@@ -602,6 +602,9 @@ struct UiModel {
     // 两级导航状态
     // Two-level navigation state
     bool                            inDetail = false;
+    // 从轮盘进入的添加模式沿用完整菜单导航，控件只用于选择快捷入口。
+    // Add mode entered from the wheel uses full-menu navigation and controls only select shortcuts.
+    bool                            radialSelection = false;
     std::string                     activeModId;
     std::string                     activeModName;
     std::size_t                     activeModIndex = 0;
@@ -738,7 +741,7 @@ struct UiModel {
         std::uint64_t revision;
         std::string language, mod, query;
         std::size_t tab;
-        bool detail, searching;
+        bool detail, searching, radialSelection;
         std::unordered_set<std::string> colors, multi, sections;
         bool operator==(const BuildKey&) const = default;
     };

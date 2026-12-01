@@ -1842,6 +1842,13 @@ DWORD WINAPI RegisterWorker(void*) {
             g_mod.SetItemCallbacks("General.ResetAll", &buttonCallbacks);
             CrimsonItemCallbacks activationCallbacks{nullptr, nullptr, &SampleRegisteredActivatedCb, nullptr};
             g_mod.SetItemCallbacks("General.Enabled", &activationCallbacks);
+            // 作者为每个控件分别声明：菜单与轮盘、仅菜单、仅轮盘；玩家自行添加快捷入口。
+            // Authors declare each control separately: menu and wheel, menu only, or wheel only; players add their own shortcuts.
+            // 旧宿主不支持 ONLY 时返回失败，该示例继续使用完整菜单中的原控件。
+            // An older host returns failure for unsupported ONLY flags, so this example keeps the original full-menu control.
+            g_mod.SetItemRadial("tab_general", "General.Enabled", CRIMSON_RADIAL_DEFAULT);
+            g_mod.SetItemRadial("tab_general", "General.ResetAll", CRIMSON_RADIAL_HIDE);
+            g_mod.SetItemRadial("tab_general", "General.Preset", CRIMSON_RADIAL_ONLY);
             CrimsonOverlayLayer layer{CRIMSON_OVERLAY_ALL, "Route Overlay", &SampleOverlayRender, nullptr, 10, g_route_enabled};
             g_mod.SetOverlay("sample_route_overlay", &layer);
             // 关联设置项后自动使用当前值，菜单改键无需模组再次注册或轮询。

@@ -322,7 +322,7 @@ void UiModel::Rebuild(const std::string& langCode) {
     const auto revision = registry.GetRevision();
     if (lastBuild.revision == revision && lastBuild.language == langCode && lastBuild.mod == activeModId &&
         lastBuild.query == search.query && lastBuild.tab == activeTabIndex && lastBuild.detail == inDetail &&
-        lastBuild.searching == search.active && lastBuild.colors == expandedColors &&
+        lastBuild.searching == search.active && lastBuild.radialSelection == radialSelection && lastBuild.colors == expandedColors &&
         lastBuild.multi == expandedMultiSelects && lastBuild.sections == toggledSections) return;
     const std::string previousTab = inDetail && activeTabIndex < tabs.size() && tabs[activeTabIndex].mod_id == activeModId
         ? tabs[activeTabIndex].tab_key : std::string();
@@ -393,7 +393,7 @@ void UiModel::Rebuild(const std::string& langCode) {
     rowTargets.Capture(rowTargets.targets[1], capturingRowIndex);
     rowTargets.Capture(rowTargets.targets[2], draggedRowIndex);
     lastBuild = {revision, langCode, activeModId, search.query, activeTabIndex,
-                 inDetail, search.active, expandedColors, expandedMultiSelects, toggledSections};
+                 inDetail, search.active, radialSelection, expandedColors, expandedMultiSelects, toggledSections};
     tabs.clear();
     // 保留旧行，仅用于在内容不变时沿用表格的逐行测量结果。
     // Keep the old rows only to reuse per-line table measurements when the content is unchanged.
@@ -533,6 +533,10 @@ void UiModel::Rebuild(const std::string& langCode) {
         activeTabIndex = found == currentTabs.end() ? 0 : static_cast<std::size_t>(found - currentTabs.begin());
     }
     if (activeTabIndex >= active.tabs.size()) activeTabIndex = 0;
+    const auto visibleItem = [&](const RegisteredItem& item) {
+        return radialSelection ? !item.hidden && IsRadialControlSupported(item) && !(item.radial_flags & CRIMSON_RADIAL_HIDE)
+                               : IsItemVisibleInMenu(item);
+    };
     const bool hasSearchQuery = false;
     if (!active.tabs.empty()) {
         if (search.active) {
@@ -554,7 +558,7 @@ void UiModel::Rebuild(const std::string& langCode) {
                     if (ssec.hidden) continue;
                     const bool secMatch = !search.query.empty() && ContainsCaseInsensitive(ssec.title, search.query);
                     for (const auto& sitem : ssec.items) {
-                        if (sitem.hidden) continue;
+                        if (!visibleItem(sitem)) continue;
                         const std::string itTitle = !sitem.title.empty() ? sitem.title : sitem.key;
                         if (!search.query.empty() && !secMatch &&
                             !ContainsCaseInsensitive(itTitle, search.query) &&
@@ -658,6 +662,7 @@ void UiModel::Rebuild(const std::string& langCode) {
         for (std::size_t si = 0; si < curTab.sections.size(); ++si) {
             const auto& sec = curTab.sections[si];
             if (sec.hidden) continue;
+            if (std::none_of(sec.items.begin(), sec.items.end(), visibleItem)) continue;
             const bool secMatched = hasSearchQuery && ContainsCaseInsensitive(sec.title, search.query);
             const std::string secStateKey = mod.mod_id + ":" + curTab.key + ":" + sec.key;
             const bool isCollapsed = sec.collapsible && !hasSearchQuery &&
@@ -679,7 +684,7 @@ void UiModel::Rebuild(const std::string& langCode) {
 
             for (std::size_t ii = 0; ii < sec.items.size(); ++ii) {
                 const auto& item = sec.items[ii];
-                if (item.hidden) continue;
+                if (!visibleItem(item)) continue;
                 // [GameHTML] settingsview.html:411-416 SubCategoryItem #SubCategoryText：长文本允许只由分组提供标题，显式空标题不得回退为内部键名。
                 // [GameHTML] settingsview.html:411-416 SubCategoryItem #SubCategoryText: long text may use only the section heading; an explicitly empty title must not fall back to an internal key.
                 const std::string rawTitle = (item.control_type == CRIMSON_CONTROL_LONG_TEXT || !item.title.empty())

@@ -29,10 +29,52 @@ namespace {
 std::mutex        g_cfg_mutex;
 std::wstring      g_cfg_path;
 HostConfig        g_cfg{};
+std::atomic<std::uint64_t> g_radial_revision{1};
 std::atomic<GamepadIconStyle> g_gamepad_icon_style{GamepadIconStyle::Xbox};
 std::atomic<bool> g_cfg_dirty{false};
 std::atomic<bool> g_toasts_enabled{true};
 HANDLE            g_wake_event = nullptr;
+
+// 收藏身份按十六进制编码，保持大小写和任意 UTF-8 名称，并避免 INI 分隔符冲突。
+// Hexadecimal favorite identities preserve case and arbitrary UTF-8 names while avoiding INI separator collisions.
+bool ValidRadialEntry(const RadialEntry& entry) {
+    if (entry.mod_id.empty() || entry.tab_key.empty() != entry.item_key.empty()) return false;
+    for (const auto* value : {&entry.mod_id, &entry.tab_key, &entry.item_key}) {
+        if (value->size() > 1024) return false;
+        for (const unsigned char ch : *value) if (ch < 32 || ch == 127) return false;
+    }
+    return true;
+}
+
+std::string EncodeRadialEntry(const RadialEntry& entry) {
+    static constexpr char digits[] = "0123456789abcdef";
+    std::string result;
+    for (const auto* value : {&entry.mod_id, &entry.tab_key, &entry.item_key}) {
+        if (value != &entry.mod_id) result += '.';
+        for (const unsigned char ch : *value) { result += digits[ch >> 4]; result += digits[ch & 15]; }
+    }
+    return result;
+}
+
+bool DecodeRadialEntry(const std::string& encoded, RadialEntry& entry) {
+    const auto digit = [](char ch) { return ch >= '0' && ch <= '9' ? ch - '0' :
+        ch >= 'a' && ch <= 'f' ? ch - 'a' + 10 : ch >= 'A' && ch <= 'F' ? ch - 'A' + 10 : -1; };
+    std::size_t start = 0;
+    for (auto* value : {&entry.mod_id, &entry.tab_key, &entry.item_key}) {
+        value->clear();
+        const auto dot = encoded.find('.', start);
+        if ((value != &entry.item_key) != (dot != std::string::npos)) return false;
+        const auto end = dot == std::string::npos ? encoded.size() : dot;
+        if ((end - start) % 2 || end - start > 2048) return false;
+        for (auto i = start; i < end; i += 2) {
+            const int high = digit(encoded[i]), low = digit(encoded[i + 1]);
+            if (high < 0 || low < 0) return false;
+            *value += static_cast<char>((high << 4) | low);
+        }
+        start = end + 1;
+    }
+    return ValidRadialEntry(entry);
+}
 
 // 去除首尾空白字符（空格、制表符、回车、换行）
 // Trim leading and trailing whitespace (space, tab, CR, LF)
@@ -332,6 +374,14 @@ public:
         m_lines.push_back(std::move(kv));
     }
 
+    // 删除宿主管理的小节键值，同时保留小节标题与用户注释。
+    // Remove keys in a host-managed section while preserving its header and user comments.
+    void ClearEntries(std::string_view section) {
+        std::erase_if(m_lines, [&](const auto& line) {
+            return line.kind == IniLine::Kind::KeyValue && AsciiCaseInsensitiveEquals(line.section, section);
+        });
+    }
+
     // 按出现顺序列出某小节的全部键值
     // List every key/value of a section in file order
     std::vector<std::pair<std::string, std::string>> Entries(std::string_view section) const {
@@ -464,6 +514,19 @@ HostConfig HostConfigStore::Load() {
         if (doc.TryGet("Radial", "GamepadKey", &val)) {
             loaded.radial_gamepad = SanitizeKeyBinding(val, true, "Back,RightShoulder");
         }
+        std::vector<std::pair<unsigned, RadialEntry>> favorites;
+        for (const auto& [key, value] : doc.Entries("RadialEntries")) {
+            unsigned order = 0;
+            const auto parsed = std::from_chars(key.data(), key.data() + key.size(), order);
+            RadialEntry entry;
+            if (parsed.ec == std::errc{} && parsed.ptr == key.data() + key.size() && DecodeRadialEntry(value, entry))
+                favorites.emplace_back(order, std::move(entry));
+        }
+        std::stable_sort(favorites.begin(), favorites.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+        for (auto& [order, entry] : favorites)
+            if (loaded.radial_entries.size() < 1024 &&
+                std::find(loaded.radial_entries.begin(), loaded.radial_entries.end(), entry) == loaded.radial_entries.end())
+                loaded.radial_entries.push_back(std::move(entry));
         if (doc.TryGet("Input", "GamepadIconStyle", &val)) {
             loaded.gamepad_icon_style = AsciiCaseInsensitiveEquals(TrimUtf8(val), "PlayStation")
                 ? GamepadIconStyle::PlayStation : GamepadIconStyle::Xbox;
@@ -513,6 +576,7 @@ HostConfig HostConfigStore::Load() {
     {
         std::lock_guard<std::mutex> lock(g_cfg_mutex);
         g_cfg = loaded;
+        g_radial_revision.fetch_add(1, std::memory_order_release);
         g_toasts_enabled.store(loaded.toasts_enabled,std::memory_order_release);
         audio::SetVolume(loaded.ui_sound_volume * 0.01f);
         SetCallbackTimeoutMs(loaded.callback_timeout_ms);
@@ -558,6 +622,33 @@ void HostConfigStore::UpdateRadialKey(const std::string& binding_str) {
 void HostConfigStore::UpdateRadialGamepad(const std::string& binding_str) {
     std::lock_guard<std::mutex> lock(g_cfg_mutex);
     g_cfg.radial_gamepad = SanitizeKeyBinding(binding_str, true, "Back,RightShoulder");
+}
+
+bool HostConfigStore::AddRadialEntry(const RadialEntry& entry) {
+    if (!ValidRadialEntry(entry)) return false;
+    {
+        std::lock_guard<std::mutex> lock(g_cfg_mutex);
+        if (std::find(g_cfg.radial_entries.begin(), g_cfg.radial_entries.end(), entry) != g_cfg.radial_entries.end()) return true;
+        if (g_cfg.radial_entries.size() >= 1024) return false;
+        g_cfg.radial_entries.push_back(entry);
+        g_radial_revision.fetch_add(1, std::memory_order_release);
+    }
+    RequestAsyncSave();
+    return true;
+}
+
+bool HostConfigStore::RemoveRadialEntry(const RadialEntry& entry) {
+    {
+        std::lock_guard<std::mutex> lock(g_cfg_mutex);
+        if (!std::erase(g_cfg.radial_entries, entry)) return false;
+        g_radial_revision.fetch_add(1, std::memory_order_release);
+    }
+    RequestAsyncSave();
+    return true;
+}
+
+std::uint64_t HostConfigStore::RadialEntriesRevision() const noexcept {
+    return g_radial_revision.load(std::memory_order_acquire);
 }
 
 // 同步持久化配置与绘制快照；非法枚举值安全回退为 Xbox。
@@ -636,9 +727,11 @@ void HostConfigStore::UpdateModEnabled(const std::string& mod_id, bool enabled) 
 void HostConfigStore::ResetDefaults() {
     std::lock_guard<std::mutex> lock(g_cfg_mutex);
     auto modEnabled = std::move(g_cfg.mod_enabled);
+    auto radialEntries = std::move(g_cfg.radial_entries);
     g_cfg = HostConfig{};
     g_toasts_enabled.store(g_cfg.toasts_enabled,std::memory_order_release);
     g_cfg.mod_enabled = std::move(modEnabled);
+    g_cfg.radial_entries = std::move(radialEntries);
     audio::SetVolume(g_cfg.ui_sound_volume * 0.01f);
     SetCallbackTimeoutMs(g_cfg.callback_timeout_ms);
     g_gamepad_icon_style.store(g_cfg.gamepad_icon_style, std::memory_order_relaxed);
@@ -724,6 +817,9 @@ bool HostConfigStore::WriteConfigFile(const std::wstring& path, const HostConfig
     doc.Set("Radial", "Enabled", cfg.radial_enabled ? "true" : "false");
     doc.Set("Radial", "Key", cfg.radial_key);
     doc.Set("Radial", "GamepadKey", cfg.radial_gamepad);
+    doc.ClearEntries("RadialEntries");
+    for (std::size_t i = 0; i < cfg.radial_entries.size(); ++i)
+        doc.Set("RadialEntries", std::to_string(i), EncodeRadialEntry(cfg.radial_entries[i]));
     doc.Set("General", "AutoSave", cfg.auto_save ? "true" : "false");
     doc.Set("Notifications", "Enabled", cfg.toasts_enabled ? "true" : "false");
     doc.Set("Safety", "CallbackTimeoutMs", std::to_string(cfg.callback_timeout_ms));

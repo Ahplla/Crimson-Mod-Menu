@@ -1128,8 +1128,9 @@ bool ModRegistry::SetItemPresentation(const std::string& mod_id, const std::stri
 // 标志按页签与条目键保存，条目尚未加载时也可预先设置。
 // Flags are stored by tab and item key, so they may be set before the item is first loaded.
 bool ModRegistry::SetItemRadial(const std::string& mod_id, const std::string& tab, const std::string& key, std::uint32_t flags) {
-    constexpr std::uint32_t supported = CRIMSON_RADIAL_HIDE | CRIMSON_RADIAL_PIN;
-    if (!SafeModId(mod_id) || !SafeIniName(tab) || !SafeIniName(key) || (flags & ~supported)) return false;
+    constexpr std::uint32_t supported = CRIMSON_RADIAL_HIDE | CRIMSON_RADIAL_PIN | CRIMSON_RADIAL_ONLY;
+    if (!SafeModId(mod_id) || !SafeIniName(tab) || !SafeIniName(key) || (flags & ~supported) ||
+        ((flags & CRIMSON_RADIAL_HIDE) && (flags & CRIMSON_RADIAL_ONLY))) return false;
     std::lock_guard<std::mutex> lock(m_mutex);
     for (auto& mod : m_mods) if (mod.mod_id == mod_id) {
         const auto id = tab + "\n" + key;
@@ -1141,6 +1142,23 @@ bool ModRegistry::SetItemRadial(const std::string& mod_id, const std::string& ta
         return true;
     }
     return false;
+}
+
+bool IsRadialControlSupported(const RegisteredItem& item) noexcept {
+    if (item.read_only) return false;
+    switch (item.control_type) {
+        case CRIMSON_CONTROL_TOGGLE:
+        case CRIMSON_CONTROL_SLIDER:
+        case CRIMSON_CONTROL_NUMBER: return true;
+        case CRIMSON_CONTROL_BUTTON: return item.confirm_message.empty();
+        case CRIMSON_CONTROL_DROPDOWN:
+        case CRIMSON_CONTROL_ENUM_BUTTON: return !item.options.empty();
+        default: return false;
+    }
+}
+
+bool IsItemVisibleInMenu(const RegisteredItem& item) noexcept {
+    return !item.hidden && (!(item.radial_flags & CRIMSON_RADIAL_ONLY) || !IsRadialControlSupported(item));
 }
 
 bool ModRegistry::SetItemIcon(const std::string& mod_id, const std::string& tab, const std::string& key, const CrimsonItemIcon* input) {

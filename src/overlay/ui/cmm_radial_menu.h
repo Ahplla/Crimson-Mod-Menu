@@ -1,6 +1,7 @@
 #pragma once
 
 #include "cmm_ui_theme.h"
+#include "cmm_ui_model.h"
 #include "../cmm_overlay_input.h"
 #include "../../mod_discovery/cmm_registry.h"
 
@@ -15,14 +16,14 @@
 #include <unordered_map>
 #include <vector>
 
-// 本文件：轮盘快捷菜单（类似游戏武器轮盘）—— 第一层每个模组一个扇区，第二层为该模组可快速调整的设置。
-// This file: the radial quick menu (like a game weapon wheel) — level 1 has one slice per mod, level 2 the mod's quick settings.
+// 本文件：原生轮盘快捷菜单，第一层为用户添加的模组或控件，第二层为模组快速设置。
+// This file: native radial quick menu with user-added mods or controls at the root and quick settings inside a mod.
 
 namespace cmm::ui {
 
 // 扇区种类
 // Slice kind
-enum class RadialSliceKind : std::uint8_t { Mod, Item, Back, Save, More };
+enum class RadialSliceKind : std::uint8_t { Mod, Item, Menu };
 
 // 单个扇区：保存身份键，应用修改时按身份重新查找，避免轮盘打开期间目标变化。
 // One slice: keeps identity keys and re-resolves them at apply time, since the target may change while the ring is open.
@@ -36,6 +37,10 @@ struct RadialSlice {
     std::string detail;
     CrimsonControlType control = CRIMSON_CONTROL_TOGGLE;
     float gauge = -1.0f;
+    bool checked = false;
+    std::size_t optionCount = 0;
+    std::size_t optionIndex = 0;
+    std::shared_ptr<const ItemIcon> icon;
 };
 
 // 每帧输入快照（鼠标为 1080p 虚拟坐标，摇杆 Y 轴向上为正），单测可直接构造。
@@ -55,8 +60,8 @@ public:
     // [GameCSS] quickslotitem.css:27 .quickslot-item-list-8：与游戏物品轮盘相同的固定 8 格环，空格按空槽绘制。
     // [GameCSS] quickslotitem.css:27 .quickslot-item-list-8: a fixed 8-slot ring like the game's item wheel; unused slots draw as empty slots.
     static constexpr std::size_t kRingSlots = 8;
-    // 每页最多 8 个扇区；第二层固定包含返回扇区（未保存时还有保存扇区），放不下时分页并加入“更多”扇区。
-    // At most 8 slices per page; level 2 always has a Back slice (plus Save when unsaved) and pages the rest behind a "More" slice.
+    // [GameHTML] itemlist.thtml:88-106 RadialPageList：翻页提示独立于八个物品槽，保存和返回同样使用独立按键提示。
+    // [GameHTML] itemlist.thtml:88-106 RadialPageList: paging lives outside the eight item slots, as do Save and Back keyguides.
     static constexpr std::size_t kMaxSlices = kRingSlots;
     // [GameCSS] templatecommon.css:1899 .quickslot-item-list-8 layout-radial-radius 224px：格中心半径。
     // [GameCSS] templatecommon.css:1899 .quickslot-item-list-8 layout-radial-radius 224px: slot center radius.
@@ -80,9 +85,10 @@ public:
     static constexpr float kCursorTintR = 192.0f / 255.0f;
     static constexpr float kCursorTintG = 167.0f / 255.0f;
     static constexpr float kCursorTintB = 120.0f / 255.0f;
-    // [GameCSS] itemquickslotview2.css:331-332 ani-select-left/right 0.12s OutQuad：聚焦扇区的缩放与淡入时长。
-    // [GameCSS] itemquickslotview2.css:331-332 ani-select-left/right 0.12s OutQuad: scale and fade duration of the focus segment.
-    static constexpr ULONGLONG kFocusMs = 120;
+    // [GameCSS] itemquickslotview2.css:167-170 focus_in：背景在 50ms 达 1.01、100ms 回 1；选项切换另用 :331-352 的 120ms 动画。
+    // [GameCSS] itemquickslotview2.css:167-170 focus_in: the background reaches 1.01 at 50ms and 1 at 100ms; option changes use the separate 120ms animation at :331-352.
+    static constexpr ULONGLONG kFocusMs = 117;
+    static constexpr ULONGLONG kSelectMs = 120;
     static constexpr float kMouseDeadzone = 64.0f;
     static constexpr float kStickDeadzone = 0.5f;
     // [GameSeq] itemquickslotview2.css:1-4 的 .cpp-show 与 .cpp-hide 分别指向 cd_seq_ui_itemquickslot_all_appear 与 all_disappear，
@@ -92,15 +98,15 @@ public:
     static constexpr ULONGLONG kAppearMs = 333;
     static constexpr ULONGLONG kDisappearMs = 183;
     // [GameSeq] appear QuikSlotTabbarBodyWrap：_scale-x/_scale-y 0.85→1 至 960 piece（267ms，OutQuart），
-    // _opacity 0→1 至 60 piece（17ms，OutQuad），_opacity-weight 0→1 至 1140 piece（317ms，OutQuart）。
+    // _opacity 0→1 至 60 piece（17ms，线性），_opacity-weight 0→1 至 1140 piece（317ms，OutQuart）。
     // [GameSeq] appear QuikSlotTabbarBodyWrap: _scale-x/_scale-y 0.85->1 by piece 960 (267 ms, OutQuart),
-    // _opacity 0->1 by piece 60 (17 ms, OutQuad), _opacity-weight 0->1 by piece 1140 (317 ms, OutQuart).
+    // _opacity 0->1 by piece 60 (17 ms, linear), _opacity-weight 0->1 by piece 1140 (317 ms, OutQuart).
     static constexpr float kAppearBoxScale = 0.85f;
     static constexpr ULONGLONG kAppearBoxScaleMs = 267;
     static constexpr ULONGLONG kAppearBoxOpacityMs = 17;
     static constexpr ULONGLONG kAppearBoxWeightMs = 317;
-    // [GameSeq] disappear 同一节点：_scale-x/_scale-y 1→0.9 与 _opacity/_opacity-weight 1→0 都落在 0..600 piece（167ms，OutQuart）。
-    // [GameSeq] disappear on the same node: _scale-x/_scale-y 1->0.9 and _opacity/_opacity-weight 1->0 all run 0..600 pieces (167 ms, OutQuart).
+    // [GameSeq] disappear 同一节点：_scale-x/_scale-y 1→0.9 与 _opacity/_opacity-weight 1→0 都落在 0..600 piece（167ms，线性）。
+    // [GameSeq] disappear on the same node: _scale-x/_scale-y 1->0.9 and _opacity/_opacity-weight 1->0 all run 0..600 pieces (167 ms, linear).
     static constexpr float kDisappearBoxScale = 0.9f;
     static constexpr ULONGLONG kDisappearBoxMs = 167;
     // [GameSeq] disappear UI_UIViewMaxSize._opacity 先保持 1 到 540 piece（150ms）再降到 0（600 piece，线性）。
@@ -118,8 +124,8 @@ public:
     // 只收录开关、按钮（无确认弹窗）、下拉、枚举按钮、滑块与数字；跳过只读、隐藏和 HIDE 标志的条目。
     // Only toggles, buttons (without confirmation), dropdowns, enum buttons, sliders and numbers qualify; read-only, hidden and HIDE-flagged items are skipped.
     static bool IsQuickActionable(const RegisteredSection& section, const RegisteredItem& item) noexcept;
-    // 是否支持正反两个方向的步进（下拉、枚举、滑块、数字）。
-    // Whether the control steps in both directions (dropdown, enum, slider, number).
+    // 是否支持左右调节（开关、下拉、枚举、滑块、数字）。
+    // Whether the control supports left and right adjustment (toggle, dropdown, enum, slider, number).
     static bool HasValueStep(CrimsonControlType type) noexcept;
 
     void Open(bool holdActive, ULONGLONG now);
@@ -132,6 +138,7 @@ public:
     // 轮盘内按下菜单开关键时请求打开完整菜单。
     // Pressing the menu toggle inside the radial requests the full menu.
     bool ConsumeMenuRequest() noexcept { const bool r = m_menuRequested; m_menuRequested = false; return r; }
+    bool ConsumeAddRequest() noexcept { const bool r = m_addRequested; m_addRequested = false; return r; }
 
     int Level() const noexcept { return m_level; }
     std::size_t Page() const noexcept { return m_page; }
@@ -163,9 +170,17 @@ private:
     void Activate(int index, int direction, const std::string& lang, ULONGLONG now);
     bool ApplyItem(const RadialSlice& slice, int direction);
     bool SaveActiveMod();
+    void DragSlider(float ratio);
+    void FinishDrag();
     float Alpha(ULONGLONG now) const noexcept;
     float DimAlpha(ULONGLONG now) const noexcept;
     float BoxScale(ULONGLONG now) const noexcept;
+    float HeaderAlpha(ULONGLONG now) const noexcept;
+    float TooltipOpacity(ULONGLONG now) const noexcept;
+    void UpdateTooltip(ULONGLONG now);
+    void LayoutGuides(const UiTheme& theme, const ViewportMetrics& vp, const std::string& lang);
+    void Dispatch(OverlayAction action, const std::string& lang, ULONGLONG now);
+    void ResetPointer() noexcept;
     std::string SliceIdentity(int index) const;
     void EnsureFormats(IDWriteFactory* dwrite, const std::string& lang);
     std::wstring Ellipsize(const UiTheme& theme, const std::string& text, IDWriteTextFormat* format, float maxWidth);
@@ -178,6 +193,7 @@ private:
     std::atomic<bool> m_visible{false};
     bool m_holdActive = false;
     bool m_menuRequested = false;
+    bool m_addRequested = false;
     int m_level = 1;
     std::string m_modId;
     std::size_t m_page = 0;
@@ -186,7 +202,31 @@ private:
     ULONGLONG m_hoverTick = 0;
     ULONGLONG m_openTick = 0;
     ULONGLONG m_closeTick = 0;
+    float m_closeAlpha = 1.0f, m_closeDim = 1.0f, m_closeScale = 1.0f, m_closeHeader = 1.0f;
+    float m_startAlpha = 0.0f, m_startDim = 0.0f, m_startScale = kAppearBoxScale, m_startHeader = 0.0f;
+    ULONGLONG m_valueTick = 0;
+    std::string m_valueIdentity;
+    int m_valueDirection = 1;
+    // [GameCSS] itemquickslotview2.css:51-53 的中心说明独立淡入淡出，离开槽时保留上一条内容直到淡出结束。
+    // [GameCSS] itemquickslotview2.css:51-53 fades the center tooltip independently, retaining the previous content until its exit ends.
+    std::string m_tooltipIdentity;
+    RadialSlice m_tooltipSlice;
+    bool m_tooltipActive = false;
+    ULONGLONG m_tooltipTick = 0;
+    float m_tooltipStartOpacity = 0.0f;
+    bool m_gamepad = false;
+    bool m_mouseValid = false;
+    bool m_blocked = false;
+    bool m_awaitPointerMotion = false;
+    float m_lastMouseX = 0.0f, m_lastMouseY = 0.0f;
+    float m_lastStickX = 0.0f, m_lastStickY = 0.0f;
+    float m_wheelRemainder = 0.0f;
+    std::vector<KeyguideButton> m_guides;
+    bool m_dragging = false, m_dragChanged = false;
+    RadialSlice m_dragSlice;
+    float m_dragLeft = 0.0f;
     std::uint64_t m_revision = 0;
+    std::uint64_t m_entriesRevision = 0;
     std::string m_lang;
     bool m_dirty = true;
     std::vector<RadialSlice> m_entries;
@@ -210,6 +250,12 @@ private:
     std::wstring m_fmtFamily;
     IDWriteFontCollection* m_fmtCollection = nullptr;
     std::unordered_map<std::wstring, std::wstring> m_ellipsized;
+    struct CachedIcon {
+        std::shared_ptr<const ItemIcon> source;
+        Microsoft::WRL::ComPtr<ID2D1Bitmap> bitmap;
+    };
+    std::unordered_map<const ItemIcon*, CachedIcon> m_icons;
+    ID2D1RenderTarget* m_iconTarget = nullptr;
 };
 
 } // namespace cmm::ui

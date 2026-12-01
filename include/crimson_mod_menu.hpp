@@ -676,6 +676,11 @@ public:
     bool SetItemPresentation(const char* tab, const char* item, uint32_t flags) const {
         return Api().set_item_presentation && Api().set_item_presentation(id_.c_str(),tab,item,flags);
     }
+    // 每个控件独立声明显示位置，使用同一 API 表的可选成员；旧宿主返回 false。
+    // Each control independently declares placement through an optional member of the same API table; older hosts return false.
+    bool SetItemRadial(const char* tab, const char* item, uint32_t flags) const {
+        return CRIMSON_API_HAS(Api(), set_item_radial) && Api().set_item_radial(id_.c_str(), tab, item, flags);
+    }
     bool SetItemIcon(const char* tab, const char* item, const CrimsonItemIcon* icon) const {
         return Api().set_item_icon && Api().set_item_icon(id_.c_str(),tab,item,icon);
     }
