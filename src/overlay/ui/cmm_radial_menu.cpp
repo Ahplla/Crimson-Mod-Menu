@@ -734,7 +734,7 @@ bool RadialMenu::Update(const RadialInput& input, const std::string& lang, const
     const float localMouseX = (input.mouse.x - cx) / boxScale;
     const float localMouseY = (input.mouse.y - cy) / boxScale;
     if (m_dragging) {
-        if (input.mouse.valid && input.mouse.leftDown) DragSlider((localMouseX - m_dragLeft) / 150.0f);
+        if (input.mouse.valid && input.mouse.leftDown) DragSlider((localMouseX - m_dragLeft) / kGaugeWidth);
         else FinishDrag();
         if (input.actions.empty() && !input.mouse.rightClicked) {
             if (m_dirty) Rebuild(lang);
@@ -810,13 +810,13 @@ bool RadialMenu::Update(const RadialInput& input, const std::string& lang, const
             SetHovered(index, now, false);
             const auto& slice = m_slices[index];
             const auto center = Polar(kSlotRadius, kTwoPi * index / kRingSlots);
-            if (slice.gauge >= 0 && !slice.icon && std::fabs(localMouseY - center.y - 26.5f) <= 12.0f &&
-                std::fabs(localMouseX - center.x) <= 85.0f) {
+            if (slice.gauge >= 0 && !slice.icon && std::fabs(localMouseY - center.y - kGaugeOffsetY) <= 12.0f &&
+                std::fabs(localMouseX - center.x) <= kGaugeWidth * 0.5f + 10.0f) {
                 m_dragSlice = slice;
-                m_dragLeft = center.x - 75;
+                m_dragLeft = center.x - kGaugeWidth * 0.5f;
                 m_dragging = true;
                 m_holdActive = false;
-                DragSlider((localMouseX - m_dragLeft) / 150.0f);
+                DragSlider((localMouseX - m_dragLeft) / kGaugeWidth);
                 if (!input.mouse.leftDown) FinishDrag();
                 if (m_dirty) Rebuild(lang);
                 return true;
@@ -1119,29 +1119,32 @@ void RadialMenu::Render(ID2D1RenderTarget* dc, const UiTheme& theme, IDWriteFact
                 theme.DrawTextShadowed(dc, WrapTwoLines(dwrite, slice.title, m_fmtTitleWrap.Get(), 136), m_fmtTitleWrap.Get(), titleRect,
                     hovered ? theme.SliceFocus() : theme.White());
             } else {
+                // 设计需要：无图标控件扇区没有预留图标区，故按“上方最多两行标题 + 下方数值与控件”居中排布；
+                // 虽然与游戏原生给图标留位的底标题布局不同，但是预期设计。
+                // Intentional design: icon-less control slices reserve no icon area, so they stack a two-line title above
+                // the value and control centered in the slice; this differs from the game's icon-centric layout by design.
+                const auto titleRect = D2D1::RectF(center.x - 68, center.y - 50, center.x + 68, center.y + 2);
+                theme.DrawTextShadowed(dc, WrapTwoLines(dwrite, slice.title, m_fmtTitleWrap.Get(), 136), m_fmtTitleWrap.Get(), titleRect,
+                    hovered ? theme.SliceFocus() : theme.White());
                 // [GameCSS] selection.css:14、cdcommon_font.css:26：选项与数值居中，17px字幕不随悬停缩放。
                 // [GameCSS] selection.css:14 and cdcommon_font.css:26: centered options and values, with static 17px captions during hover.
                 theme.DrawTextShadowed(dc, Ellipsize(theme, slice.value, m_fmtValue.Get(), 130), m_fmtValue.Get(),
-                    {center.x - 65, center.y - 4, center.x + 65, center.y + 22}, theme.White());
+                    {center.x - 65, center.y + 4, center.x + 65, center.y + 26}, theme.White());
                 if (slice.gauge >= 0) {
-                    // [GameCSS] selection.css:42,45 与 gauge.css:14-17：150px轨道、5px高及11×19游标。
-                    // [GameCSS] selection.css:42,45 and gauge.css:14-17: 150px track, 5px height and 11x19 thumb.
-                    assets.DrawGauge(dc, {center.x - 75, center.y + 24, center.x + 75, center.y + 29}, slice.gauge,
+                    // [GameCSS] gauge.css:14-17：5px高轨道及11×19游标；宽度按扇区弦宽收窄至 kGaugeWidth 以防越界。
+                    // [GameCSS] gauge.css:14-17: 5px track and 11x19 thumb; width narrowed to kGaugeWidth to fit cleanly inside the slice.
+                    assets.DrawGauge(dc, {center.x - kGaugeWidth * 0.5f, center.y + kGaugeOffsetY - 2.5f,
+                        center.x + kGaugeWidth * 0.5f, center.y + kGaugeOffsetY + 2.5f}, slice.gauge,
                         theme.GaugeFill(), theme.GaugeBorder(), theme.GaugeBack());
                 } else if (slice.optionCount || slice.control == CRIMSON_CONTROL_TOGGLE) {
                     // [GameHTML] selection.thtml:147-170 CommonBoolSliderWithText：ON、OFF和枚举共用选中圆点。
                     // [GameHTML] selection.thtml:147-170 CommonBoolSliderWithText: ON, OFF and enums share selection dots.
                     RenderContext dots{};
                     dots.dc = dc; dots.theme = &theme;
-                    Widgets::RenderSelectionDots(dots, center.x, center.y + 27,
+                    Widgets::RenderSelectionDots(dots, center.x, center.y + kGaugeOffsetY,
                         slice.control == CRIMSON_CONTROL_TOGGLE ? 2 : slice.optionCount,
                         slice.control == CRIMSON_CONTROL_TOGGLE ? (slice.checked ? 1 : 0) : static_cast<int>(slice.optionIndex));
                 }
-                // 设计需要：无图标控件标题保留在数值与轨道下方，并支持最多两行换行避免长标题截断；此差异为预期设计。
-                // Intentional design: icon-less control titles sit below the value/track and wrap up to two lines to avoid truncating long names.
-                const auto titleRect = D2D1::RectF(center.x - 68, center.y + 34, center.x + 68, center.y + 82);
-                theme.DrawTextShadowed(dc, WrapTwoLines(dwrite, slice.title, m_fmtTitleBottom.Get(), 136), m_fmtTitleBottom.Get(), titleRect,
-                    hovered ? theme.SliceFocus() : theme.White());
             }
         }
         dc->SetTransform(wheel);

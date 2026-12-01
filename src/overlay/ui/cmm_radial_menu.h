@@ -85,6 +85,10 @@ public:
     static constexpr float kCursorTintR = 192.0f / 255.0f;
     static constexpr float kCursorTintG = 167.0f / 255.0f;
     static constexpr float kCursorTintB = 120.0f / 255.0f;
+    // 设计需要：无图标控件扇区的滑块轨道尺寸与纵向偏移（标题居上、数值与控件居下）。
+    // Intentional design: track width and vertical offset for icon-less control slices (title above, value and control below).
+    static constexpr float kGaugeWidth = 136.0f;
+    static constexpr float kGaugeOffsetY = 30.5f;
     // [GameCSS] itemquickslotview2.css:167-170 focus_in：背景在 50ms 达 1.01、100ms 回 1；选项切换另用 :331-352 的 120ms 动画。
     // [GameCSS] itemquickslotview2.css:167-170 focus_in: the background reaches 1.01 at 50ms and 1 at 100ms; option changes use the separate 120ms animation at :331-352.
     static constexpr ULONGLONG kFocusMs = 117;

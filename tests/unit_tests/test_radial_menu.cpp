@@ -519,10 +519,10 @@ int TestRadialMenu() {
     const auto sliderCenter = SlicePoint(static_cast<std::size_t>(index), RadialMenu::kSlotRadius);
     RadialInput drag;
     drag.mouse.valid = drag.mouse.leftClicked = drag.mouse.leftDown = true;
-    drag.mouse.x = sliderCenter.x; drag.mouse.y = sliderCenter.y + 26.5f;
+    drag.mouse.x = sliderCenter.x; drag.mouse.y = sliderCenter.y + RadialMenu::kGaugeOffsetY;
     radial.Update(drag, lang, vp, ++now);
     RADIAL_CHECK(FindRegistered("weather_control", "wind")->current_value.int_val == 50 && w.saves == dragSaves);
-    drag.mouse.leftClicked = false; drag.mouse.x += 75;
+    drag.mouse.leftClicked = false; drag.mouse.x += RadialMenu::kGaugeWidth * 0.5f;
     radial.Update(drag, lang, vp, ++now);
     RADIAL_CHECK(FindRegistered("weather_control", "wind")->current_value.int_val == 100 && w.saves == dragSaves);
     drag.mouse.leftDown = false; drag.mouse.leftReleased = true;
