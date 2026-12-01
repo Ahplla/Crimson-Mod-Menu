@@ -741,10 +741,16 @@ bool RadialMenu::Update(const RadialInput& input, const std::string& lang, const
             return true;
         }
     }
-    const auto mouseSlice = [&] {
+    const auto mouseHoverSlice = [&] {
+        // [GameCode] CrimsonDesert.exe RVA 0x128a1c1..0x128a28a：鼠标方向悬停只受 10px 中心死区约束，不因移出轮盘外缘而丢失焦点。
+        // [GameCode] CrimsonDesert.exe RVA 0x128a1c1..0x128a28a: mouse directional hover uses only the 10px center deadzone and keeps focus past the outer rim.
+        if (!input.mouse.valid) return -1;
+        return OccupiedSlot(localMouseX, localMouseY, kMouseDeadzone);
+    };
+    const auto mouseClickSlice = [&] {
         const float dx = localMouseX, dy = localMouseY;
-        // [GameCSS] templatecommon.css:1884 #QuikSlotTabbarBodyWrap 650px：点击只命中轮盘本体，不把屏幕角落当物品槽。
-        // [GameCSS] templatecommon.css:1884 #QuikSlotTabbarBodyWrap 650px: clicks hit the wheel body, never an unrelated screen corner.
+        // [GameCSS] templatecommon.css:1884 #QuikSlotTabbarBodyWrap 650px：左键点击只命中轮盘本体，不把屏幕角落当物品槽。
+        // [GameCSS] templatecommon.css:1884 #QuikSlotTabbarBodyWrap 650px: left clicks hit the wheel body, never an unrelated screen corner.
         if (!input.mouse.valid || dx * dx + dy * dy > kRingBox * kRingBox * 0.25f) return -1;
         return OccupiedSlot(dx, dy, kMouseDeadzone);
     };
@@ -763,9 +769,11 @@ bool RadialMenu::Update(const RadialInput& input, const std::string& lang, const
         m_cursorX = dx * scale; m_cursorY = dy * scale;
     };
     if (!m_awaitPointerMotion && pointerMoved && guideAction == OverlayAction::None) {
-        SetHovered(mouseSlice(), now, true);
-        const float dx = input.mouse.x - cx, dy = input.mouse.y - cy;
-        pointCursor(dx, dy, std::hypot(dx, dy) < kMouseDeadzone ? 0.0f : std::hypot(dx, dy));
+        SetHovered(mouseHoverSlice(), now, true);
+        // [GameCode] CrimsonDesert.exe RVA 0x128a1f7..0x128a368：中心 10px 死区内隐藏，之外在 10..100px 平滑伸长。
+        // [GameCode] CrimsonDesert.exe RVA 0x128a1f7..0x128a368: hidden inside the 10px center deadzone, smoothly extending across 10..100px outside.
+        const float dist = std::hypot(localMouseX, localMouseY);
+        pointCursor(localMouseX, localMouseY, dist < kMouseDeadzone ? 0.0f : dist);
     }
     const float stick = std::hypot(input.stickX, input.stickY);
     if (!m_awaitPointerMotion && input.gamepad && stick >= kStickDeadzone) {
@@ -805,7 +813,7 @@ bool RadialMenu::Update(const RadialInput& input, const std::string& lang, const
         return true;
     }
     if (input.mouse.leftClicked) {
-        const int index = mouseSlice();
+        const int index = mouseClickSlice();
         if (index >= 0) {
             SetHovered(index, now, false);
             const auto& slice = m_slices[index];
@@ -1086,28 +1094,30 @@ void RadialMenu::Render(ID2D1RenderTarget* dc, const UiTheme& theme, IDWriteFact
                     dc->CreateBitmap(D2D1::SizeU(icon.width * 2u, icon.height), icon.bgra_with_shadow.data(), icon.width * 8u, &props, &cached.bitmap);
                 }
                 if (cached.bitmap) {
-                    // [GameCSS] itemquickslotview2.css:355 #ItemOutfit：92px原生物品框，原色图片等比缩放；仅选项切换播放:331-352动画。
-                    // [GameCSS] itemquickslotview2.css:355 #ItemOutfit: native 92px item box with proportional full-color images; only option changes animate via :331-352.
+                    // 设计需要：带图标扇区为下方最多两行标题留出不重叠空间，图标收紧至 64px 并上移至 center.y - 12，
+                    // 避免原先 92px 居中图标底部(+46)与标题(+34..+82)重叠及标题溢出扇区；选项切换仍沿用 :331-352 动画。
+                    // Intentional design: icon slices size the icon to 64px centered at center.y - 12 so the two-line title below never overlaps or overflows the wedge; option changes still use :331-352.
                     const bool changing = SliceIdentity(static_cast<int>(i)) == m_valueIdentity && HasValueStep(slice.control);
                     const float t = static_cast<float>(now > m_valueTick ? now - m_valueTick : 0) / kSelectMs;
                     const float iconScale = changing ? SelectKeyframeScale(t) : 1.0f;
-                    const float fit = 92.0f * iconScale / std::max(slice.icon->width, slice.icon->height);
+                    const float fit = 64.0f * iconScale / std::max(slice.icon->width, slice.icon->height);
                     const float w = slice.icon->width * fit, h = slice.icon->height * fit;
-                    const float offset = changing ? 92.0f * SelectKeyframeOffset(t, m_valueDirection) : 0.0f;
-                    dc->DrawBitmap(cached.bitmap.Get(), {center.x + offset - w / 2, center.y - h / 2, center.x + offset + w / 2, center.y + h / 2},
+                    const float offset = changing ? 64.0f * SelectKeyframeOffset(t, m_valueDirection) : 0.0f;
+                    const float iconCenterY = center.y - 12.0f;
+                    dc->DrawBitmap(cached.bitmap.Get(), {center.x + offset - w / 2, iconCenterY - h / 2, center.x + offset + w / 2, iconCenterY + h / 2},
                         changing ? shader::NativeTextureOpacity(SelectKeyframeAlpha(t)) : 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
                         {0, 0, static_cast<float>(slice.icon->width), static_cast<float>(slice.icon->height)});
                 }
-                // [GameCSS] itemquickslotview2.css:398 .quickslot-item-selector top80px：266px槽盒内位于中心上方53px。
-                // [GameCSS] itemquickslotview2.css:398 .quickslot-item-selector top80px: 53px above center in the 266px slot box.
+                // [GameCSS] itemquickslotview2.css:398 .quickslot-item-selector：圆点位于图标上方（center.y - 50），与 64px 图标(-44..+20)无重叠。
+                // [GameCSS] itemquickslotview2.css:398 .quickslot-item-selector: dots sit above the icon at center.y - 50 without overlapping the 64px icon (-44..+20).
                 RenderContext dots{};
                 dots.dc = dc; dots.theme = &theme;
-                Widgets::RenderSelectionDots(dots, center.x, center.y - 53,
+                Widgets::RenderSelectionDots(dots, center.x, center.y - 50,
                     slice.control == CRIMSON_CONTROL_TOGGLE ? 2 : slice.optionCount,
                     slice.control == CRIMSON_CONTROL_TOGGLE ? (slice.checked ? 1 : 0) : static_cast<int>(slice.optionIndex));
-                // [GameCSS] itemquickslotview2.css:380 .quickslot-item-name：带图标时标题留在图标下方，并允许最多两行换行。
-                // [GameCSS] itemquickslotview2.css:380 .quickslot-item-name: keep the label below the icon, allowing up to two wrapped lines.
-                const auto titleRect = D2D1::RectF(center.x - 68, center.y + 34, center.x + 68, center.y + 82);
+                // 设计需要：带图标时标题位于图标下方(+24..+72)，使用与无图标扇区相同的 136px 最多两行换行策略，且完全落在扇区边界内。
+                // Intentional design: place the two-line wrapped title below the icon (+24..+72) with the same 136px wrap rule, staying inside the wedge bounds.
+                const auto titleRect = D2D1::RectF(center.x - 68, center.y + 24, center.x + 68, center.y + 72);
                 theme.DrawTextShadowed(dc, WrapTwoLines(dwrite, slice.title, m_fmtTitleBottom.Get(), 136), m_fmtTitleBottom.Get(), titleRect,
                     hovered ? theme.SliceFocus() : theme.White());
             } else if (slice.kind == RadialSliceKind::Mod || slice.kind == RadialSliceKind::Menu) {

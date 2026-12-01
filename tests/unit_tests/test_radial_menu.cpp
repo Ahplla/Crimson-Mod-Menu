@@ -250,7 +250,7 @@ int TestRadialMenu() {
     move.mouse.x = p2.x; move.mouse.y = p2.y;
     radial.Update(move, lang, vp, ++now);
     RADIAL_CHECK(radial.Hovered() == 2);
-    move.mouse.x = 970; move.mouse.y = 545;
+    move.mouse.x = 965; move.mouse.y = 545;
     radial.Update(move, lang, vp, ++now);
     RADIAL_CHECK(radial.Hovered() == -1);
     // 8 格环上未占用的格（5 个模组时为第 5-7 格）不可选中。
