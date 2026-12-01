@@ -107,17 +107,20 @@ ID2D1Bitmap* AcquireRowIconBitmap(const RenderContext& ctx, const DisplayRow& ro
     return row.icon_bitmap.Get();
 }
 
-// 绘制分页圆点（Toggle 开关 / Dropdown 选项）：激活点放大且为白色，其余为灰色
-// Draws pagination dots (toggle / dropdown): the active dot is larger and white, the rest are gray
+// [GameHTML] selection.thtml:173-176 CommonItemSelector max-item-by-page=10；[GameCSS] selection.css:22-28 原生圆点按当前十项分组显示。
+// [GameHTML] selection.thtml:173-176 CommonItemSelector max-item-by-page=10; [GameCSS] selection.css:22-28 native dots display the current group of ten.
 void DrawPaginationDots(const RenderContext& ctx, float centerX, float dotY,
                         std::size_t count, int activeIndex) {
     if (count < 2u || !ctx.theme->White() || !ctx.theme->DotGray()) return;
+    const std::size_t activeItem = std::min(count - 1, static_cast<std::size_t>(std::max(0, activeIndex)));
+    const std::size_t first = activeItem / 10u * 10u;
+    const std::size_t visible = std::min<std::size_t>(10, count - first);
     const float span = 9.0f; // selection.css: 3px/5px 圆点间距 + margin 0 2px
     // selection.css: 3px/5px dot pitch + margin 0 2px
-    const float totalW = static_cast<float>(count - 1) * span;
+    const float totalW = static_cast<float>(visible - 1) * span;
     const float startX = centerX - totalW * 0.5f;
-    for (std::size_t i = 0; i < count; ++i) {
-        const bool active = (static_cast<int>(i) == activeIndex);
+    for (std::size_t i = 0; i < visible; ++i) {
+        const bool active = i + first == activeItem;
         const float r = active ? 2.5f : 1.5f; // selection.css: 5px active / 3px inactive 圆点 + 1px #000 描边
         // selection.css: 5px active / 3px inactive dots with a 1px #000 border
         const D2D1_POINT_2F pt = D2D1::Point2F(startX + static_cast<float>(i) * span, dotY);
@@ -984,7 +987,9 @@ void RenderSettingRow(const RenderContext& ctx, std::size_t index, const Display
             DrawArrow(ctx, SpriteId::OptionButton_Right, row.rightArrowBounds, focused, rh, row.item.read_only);
 
             const std::wstring opt = Utf8ToWide(FormatItemValueText(row.item));
-            const bool showDots = row.item.options.size() >= 2u && row.item.options.size() <= 12u;
+            // [GameHTML] selection.thtml:174-176 的十项分组也适用于长选项列表，数量多时仍保留状态圆点。
+            // [GameHTML] selection.thtml:174-176 groups long option lists into ten, preserving state dots for larger lists.
+            const bool showDots = row.item.options.size() >= 2u;
             const float cy = (row.bounds.top + row.bounds.bottom) * 0.5f;
             // [GameCSS] settingsview.css:47,82 align-items:center：枚举滑块与分组中的同类控件均按整行居中文字。
             // [GameCSS] settingsview.css:47,82 align-items:center: enum sliders, including grouped rows, center text within the full row.
@@ -1249,6 +1254,9 @@ void RenderSettingRow(const RenderContext& ctx, std::size_t index, const Display
 // end of anonymous namespace
 
 namespace Widgets {
+void RenderSelectionDots(const RenderContext& ctx, float centerX, float dotY, std::size_t count, int activeIndex) {
+    DrawPaginationDots(ctx, centerX, dotY, count, activeIndex);
+}
 
 // 对外暴露的控件渲染接口
 // Exported widget rendering interface

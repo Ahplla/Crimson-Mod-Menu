@@ -2059,7 +2059,7 @@ bool OverlayInput::HandleWin32Message(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                     if (!isRepeat) PushAction(OverlayAction::Activate);
                     return true;
                 case VK_RETURN: if (!isRepeat) PushAction(OverlayAction::Activate); return true;
-                case VK_F2:     if (!isRepeat) PushAction(OverlayAction::EditPath); return true;
+                case VK_F2:     if (!isRepeat) PushAction(IsRadialActive() ? OverlayAction::RadialAdd : OverlayAction::EditPath); return true;
                 case 'H':       if (!isRepeat) PushAction(OverlayAction::OpenModHomepage); return true;
                 case VK_SPACE:  if (!isRepeat) PushAction(OverlayAction::SaveSettings); return true;
                 // 搜索快捷键：V 键或 Ctrl+F（单键无冲突，底部按键提示栏直接展示）
@@ -2078,7 +2078,7 @@ bool OverlayInput::HandleWin32Message(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                 case 'R':       if (!isRepeat) PushAction(OverlayAction::ResetDefault); return true;
                 // Del 清空选择器搜索，不复用恢复默认值动作。
                 // Del clears picker searches without reusing the reset-defaults action.
-                case VK_DELETE: if (!isRepeat) PushAction(OverlayAction::ClearSearch); return true;
+                case VK_DELETE: if (!isRepeat) PushAction(IsRadialActive() && !ModRegistry::Instance().GetActiveDialog() ? OverlayAction::RadialRemove : OverlayAction::ClearSearch); return true;
                 default:        break;
             }
             return false;
@@ -2442,11 +2442,16 @@ void OverlayInput::ProcessGamepadState(const XINPUT_STATE& state) {
             if (pressed & (1u << bit)) m_shortcutPresses[m_shortcutPressCount++] = {1u << bit, true};
     }
     if (pressed & XINPUT_GAMEPAD_B)              PushAction(OverlayAction::BackOrClose);
+    // [GameHTML] itemquickslotview2.html:125-130 InteractionA2：轮盘的 A 激活控件，Start 单独保存；独立弹窗沿用自己的映射。
+    // [GameHTML] itemquickslotview2.html:125-130 InteractionA2: radial A activates a control and Start saves separately; standalone dialogs keep their mapping.
+    const bool radialControls = IsRadialActive() && !ModRegistry::Instance().GetActiveDialog();
     // [GameHTML] settingsview.html:217-224、subsettingsview.html:128-130：X 选择，A 与空格同为应用；Start 保留为保存别名。
     // [GameHTML] settingsview.html:217-224, subsettingsview.html:128-130: X selects, A applies like Space; Start remains a save alias.
-    if (pressed & XINPUT_GAMEPAD_X)             PushAction(OverlayAction::Activate);
-    if (pressed & XINPUT_GAMEPAD_Y)              PushAction(OverlayAction::ResetDefault);
-    if (pressed & (XINPUT_GAMEPAD_A | XINPUT_GAMEPAD_START)) PushAction(OverlayAction::SaveSettings);
+    if (pressed & XINPUT_GAMEPAD_X) PushAction(radialControls ? OverlayAction::RadialAdd : OverlayAction::Activate);
+    if (pressed & XINPUT_GAMEPAD_Y) PushAction(radialControls ? OverlayAction::RadialRemove : OverlayAction::ResetDefault);
+    if (!radialControls && (pressed & XINPUT_GAMEPAD_BACK) && !toggleComboDown && !radialPadDown) PushAction(OverlayAction::RadialAdd);
+    if (pressed & XINPUT_GAMEPAD_A) PushAction(radialControls ? OverlayAction::Activate : OverlayAction::SaveSettings);
+    if (pressed & XINPUT_GAMEPAD_START) PushAction(OverlayAction::SaveSettings);
     // 右摇杆按下（RS / R3）打开设置搜索
     // Right stick click (RS / R3) opens settings search
     if (pressed & XINPUT_GAMEPAD_RIGHT_THUMB)    PushAction(OverlayAction::Search);
@@ -2457,17 +2462,21 @@ void OverlayInput::ProcessGamepadState(const XINPUT_STATE& state) {
     // Trigger rising edge (threshold 120)
     const bool ltPressed = (state.Gamepad.bLeftTrigger > 120) && (m_prevLeftTrigger <= 120);
     const bool rtPressed = (state.Gamepad.bRightTrigger > 120) && (m_prevRightTrigger <= 120);
-    if (ltPressed || (pressed & XINPUT_GAMEPAD_LEFT_SHOULDER))  PushAction(OverlayAction::PrevTab);
-    if (rtPressed || (pressed & XINPUT_GAMEPAD_RIGHT_SHOULDER)) PushAction(OverlayAction::NextTab);
+    if (ltPressed) PushAction(radialControls ? OverlayAction::NavLeft : OverlayAction::PrevTab);
+    if (rtPressed) PushAction(radialControls ? OverlayAction::NavRight : OverlayAction::NextTab);
+    if (pressed & XINPUT_GAMEPAD_LEFT_SHOULDER) PushAction(OverlayAction::PrevTab);
+    if (pressed & XINPUT_GAMEPAD_RIGHT_SHOULDER) PushAction(OverlayAction::NextTab);
 
     // 摇杆死区（XInput 摇杆范围为 ±32768）
     // Stick deadzone (XInput stick range is ±32768)
     constexpr short kDeadzone = 12000;
     int dir = 0;
-    if ((buttons & XINPUT_GAMEPAD_DPAD_UP) || state.Gamepad.sThumbLY > kDeadzone)        dir = 1;
-    else if ((buttons & XINPUT_GAMEPAD_DPAD_DOWN) || state.Gamepad.sThumbLY < -kDeadzone) dir = 2;
-    else if ((buttons & XINPUT_GAMEPAD_DPAD_LEFT) || state.Gamepad.sThumbLX < -kDeadzone) dir = 3;
-    else if ((buttons & XINPUT_GAMEPAD_DPAD_RIGHT) || state.Gamepad.sThumbLX > kDeadzone) dir = 4;
+    // 轮盘摇杆只负责角度选槽，不能同时生成调值或轮换焦点的动作。
+    // The radial stick selects by angle and must not also emit value changes or focus rotation.
+    if ((buttons & XINPUT_GAMEPAD_DPAD_UP) || (!radialControls && state.Gamepad.sThumbLY > kDeadzone)) dir = 1;
+    else if ((buttons & XINPUT_GAMEPAD_DPAD_DOWN) || (!radialControls && state.Gamepad.sThumbLY < -kDeadzone)) dir = 2;
+    else if ((buttons & XINPUT_GAMEPAD_DPAD_LEFT) || (!radialControls && state.Gamepad.sThumbLX < -kDeadzone)) dir = 3;
+    else if ((buttons & XINPUT_GAMEPAD_DPAD_RIGHT) || (!radialControls && state.Gamepad.sThumbLX > kDeadzone)) dir = 4;
 
     if (dir != 0) {
         bool fire = false;

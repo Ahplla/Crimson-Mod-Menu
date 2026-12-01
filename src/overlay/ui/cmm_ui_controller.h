@@ -9,6 +9,7 @@
 #include <dwrite.h>
 #include <windows.h>
 
+#include <utility>
 #include <string>
 #include <vector>
 
@@ -49,6 +50,10 @@ public:
     // 绘制并推进轮盘一帧；返回 false 表示轮盘已完全关闭。
     // Draw and advance the radial by one frame; returns false once it is fully closed.
     bool RenderRadial(ID2D1RenderTarget* dc, float width, float height, const std::string& language);
+    // 通过原生完整菜单浏览模组与控件；选择完成或取消后返回轮盘。
+    // Browse mods and controls through the native full menu; return to the wheel after selection or cancellation.
+    void BeginRadialSelection();
+    bool ConsumeRadialReturnRequest() noexcept { return std::exchange(m_radialReturnRequested, false); }
     // 菜单打开通知（记录打开动画起始节拍）
     // Menu-opened notification (records the open-animation start tick)
     void NotifyOpened();
@@ -71,6 +76,7 @@ public:
     IDWriteFactory* GetDWriteFactory() const noexcept { return m_dwriteFactory; }
 
 #ifdef CMM_UNIT_TESTS
+    friend struct RadialFavoritesTestAccess;
     friend struct NativeInputTestAccess;
     friend struct DialogExitTestAccess;
     friend struct RestartRequiredTestAccess;
@@ -285,6 +291,9 @@ private:
     // View state model
     UiModel         m_model;
     RadialMenu      m_radial;
+    bool m_radialReturnRequested = false;
+    bool CanAddFocusedToRadial() const;
+    bool AddFocusedToRadial();
     const struct RenderContext* m_currentContext = nullptr;
     MouseState m_frameMouse{};
     MouseClickEffect m_clickEffect;

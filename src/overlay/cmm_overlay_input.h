@@ -86,7 +86,11 @@ enum class OverlayAction : std::uint16_t {
     ClearSearch,
     // 轮盘快捷菜单按键或手柄组合刚按下（上升沿）。
     // The radial quick menu key or pad combo was just pressed (rising edge).
-    RadialTrigger
+    RadialTrigger,
+    // 通过完整模组菜单添加轮盘快捷项，或移除选中的快捷项。
+    // Add a radial shortcut through the full mod menu, or remove the selected shortcut.
+    RadialAdd,
+    RadialRemove
 };
 
 // 鼠标状态快照（由窗口消息采集，供 UI 每帧消费并清空事件位）

@@ -959,14 +959,17 @@ typedef int (*CrimsonModMenuSetItemTooltipFn)(const char*, const char*, const ch
 // 自主管理页签由模组负责保存和确认，宿主不把这些值加入未保存状态或配置快照。
 // Managed tabs own saving and confirmation; the host excludes their values from dirty state and config snapshots.
 typedef int (*CrimsonModMenuSetTabManagedFn)(const char*, const char*, int);
-// 轮盘快捷菜单标志：HIDE 不在轮盘中显示该条目，PIN 把条目排在其模组轮盘的最前面；0 恢复默认。
-// Radial quick menu flags: HIDE removes the item from the radial, PIN places it first in its mod's ring; 0 restores the default.
-// 宿主在返回前复制键名；可在条目首次加载前设置，并在内容刷新后保留；完整菜单不受影响。
-// The host copies the keys before returning; flags may be set before the item first loads and survive content refreshes; the full menu is unaffected.
+// 轮盘标志：HIDE 仅在菜单显示，ONLY 仅在轮盘显示，PIN 优先排列；0 恢复菜单与轮盘默认显示。
+// Radial flags: HIDE shows an item only in the menu, ONLY only in the wheel, PIN sorts it first; 0 restores menu and wheel defaults.
+// HIDE 与 ONLY 互斥；不支持轮盘的控件保留菜单入口；这些标志由模组作者管理。
+// HIDE and ONLY are mutually exclusive; unsupported controls keep their menu entry; mod authors manage these flags.
+// 宿主在返回前复制键名；可在条目加载前设置并跨内容刷新保留；失败返回 0，成功返回 1。
+// The host copies keys before returning; flags can precede loading and survive refreshes; returns 0 on failure and 1 on success.
 typedef enum CrimsonItemRadialFlags {
     CRIMSON_RADIAL_DEFAULT = 0,
     CRIMSON_RADIAL_HIDE = 1,
-    CRIMSON_RADIAL_PIN = 2
+    CRIMSON_RADIAL_PIN = 2,
+    CRIMSON_RADIAL_ONLY = 4
 } CrimsonItemRadialFlags;
 typedef int (*CrimsonModMenuSetItemRadialFn)(const char*, const char*, const char*, uint32_t);
 

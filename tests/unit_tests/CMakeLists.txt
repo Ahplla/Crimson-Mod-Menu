@@ -49,6 +49,7 @@ add_executable(cmm_unit_tests
     test_ime_text_store.cpp
     test_present_backend.cpp
     test_radial_menu.cpp
+    test_radial_favorites.cpp
     ${CMAKE_SOURCE_DIR}/minhook/src/buffer.c
     ${CMAKE_SOURCE_DIR}/minhook/src/hook.c
     ${CMAKE_SOURCE_DIR}/minhook/src/trampoline.c

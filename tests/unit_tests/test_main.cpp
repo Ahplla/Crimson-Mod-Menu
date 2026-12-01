@@ -3011,6 +3011,7 @@ int TestSdkCompatibility();
 int TestSdkCompatibilityAnsi();
 int TestGameFontFallbacks();
 int TestRadialMenu();
+int TestRadialFavorites();
 
 int RunPreparedTest(int (*test)()) {
     CMM_EXPECT(WaitForTestFonts());
@@ -3053,6 +3054,7 @@ int main() {
     if (RunPreparedTest(TestRestartRequired) != 0) return 1;
     if (RunPreparedTest(TestHostPersistence) != 0) return 1;
     if (RunPreparedTest(TestRebuildCost) != 0) return 1;
+    if (RunPreparedTest(TestRadialFavorites) != 0) return 1;
     if (std::getenv("CMM_TEST_RADIAL_ONLY")) {
         const int result = RunPreparedTest(TestRadialMenu);
         cmm::Overlay::Instance().Stop();

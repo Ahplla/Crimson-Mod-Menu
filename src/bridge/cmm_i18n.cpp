@@ -193,6 +193,59 @@ constexpr BuiltinL10nRow kBuiltinRows[] = {
         }
     },
     {
+        "cmm_radial_open_menu",
+        {
+            "Open Mod Menu", "打开模组菜单", "開啟模組選單", "모드 메뉴 열기", "MODメニューを開く",
+            "Mod-Menü öffnen", "Ouvrir le menu des mods", "Abrir menú de mods", "Abrir menú de mods", "Abrir menu de mods",
+            "Открыть меню модов", "Apri menu mod", "Otwórz menu modów", "Mod Menüsünü Aç", "فتح قائمة التعديلات"
+        }
+    },
+    {
+        "cmm_radial_add",
+        {
+            "Add", "添加", "新增", "추가", "追加",
+            "Hinzufügen", "Ajouter", "Añadir", "Añadir", "Adicionar",
+            "Добавить", "Aggiungi", "Dodaj", "Ekle", "إضافة"
+        }
+    },
+    {
+        "cmm_radial_add_to_wheel",
+        {
+            "Add to Wheel", "添加到轮盘", "新增至輪盤", "휠에 추가", "ホイールに追加",
+            "Zum Rad hinzufügen", "Ajouter à la roue", "Añadir a la rueda", "Añadir a la rueda", "Adicionar à roda",
+            "Добавить в колесо", "Aggiungi alla ruota", "Dodaj do koła", "Çarka Ekle", "إضافة إلى العجلة"
+        }
+    },
+    {
+        "cmm_radial_added",
+        {
+            "Added to the wheel.", "已添加到轮盘。", "已新增至輪盤。", "휠에 추가했습니다.", "ホイールに追加しました。",
+            "Zum Rad hinzugefügt.", "Ajouté à la roue.", "Añadido a la rueda.", "Añadido a la rueda.", "Adicionado à roda.",
+            "Добавлено в колесо.", "Aggiunto alla ruota.", "Dodano do koła.", "Çarka eklendi.", "تمت الإضافة إلى العجلة."
+        }
+    },
+    {
+        "cmm_radial_selection_hint",
+        {
+            "Add a mod, or open it to choose a control.", "选择模组直接添加，或打开模组选择控件。", "選擇模組直接新增，或開啟模組選擇控制項。",
+            "모드를 추가하거나 열어서 컨트롤을 선택하세요.", "MODを追加するか、開いて操作項目を選択してください。",
+            "Füge eine Mod hinzu oder öffne sie, um ein Steuerelement auszuwählen.",
+            "Ajoutez un mod ou ouvrez-le pour choisir une commande.",
+            "Añade un mod o ábrelo para elegir un control.", "Añade un mod o ábrelo para elegir un control.",
+            "Adicione um mod ou abra-o para escolher um controle.", "Добавьте мод или откройте его, чтобы выбрать элемент управления.",
+            "Aggiungi un mod o aprilo per scegliere un controllo.", "Dodaj mod lub otwórz go, aby wybrać element sterujący.",
+            "Bir mod ekleyin veya bir kontrol seçmek için açın.", "أضف تعديلاً أو افتحه لاختيار عنصر تحكم."
+        }
+    },
+    {
+        "cmm_radial_remove",
+        {
+            "Remove", "移除", "移除", "제거", "削除",
+            "Entfernen", "Retirer", "Quitar", "Quitar", "Remover",
+            "Удалить", "Rimuovi", "Usuń", "Kaldır", "إزالة"
+        }
+    },
+    {
         "cmm_radial_title",
         {
             "Quick Menu", "快捷菜单", "快捷選單", "빠른 메뉴", "クイックメニュー",
@@ -206,6 +259,22 @@ constexpr BuiltinL10nRow kBuiltinRows[] = {
             "More", "更多", "更多", "더 보기", "次へ",
             "Mehr", "Plus", "Más", "Más", "Mais",
             "Ещё", "Altro", "Więcej", "Daha Fazla", "المزيد"
+        }
+    },
+    {
+        "cmm_radial_decrease",
+        {
+            "Decrease", "减少", "減少", "감소", "減らす",
+            "Verringern", "Diminuer", "Reducir", "Reducir", "Diminuir",
+            "Уменьшить", "Riduci", "Zmniejsz", "Azalt", "تقليل"
+        }
+    },
+    {
+        "cmm_radial_increase",
+        {
+            "Increase", "增加", "增加", "증가", "増やす",
+            "Erhöhen", "Augmenter", "Aumentar", "Aumentar", "Aumentar",
+            "Увеличить", "Aumenta", "Zwiększ", "Artır", "زيادة"
         }
     },
     {

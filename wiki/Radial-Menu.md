@@ -1,70 +1,92 @@
 # Radial Quick Menu
 
-The radial quick menu changes mod settings from a wheel without opening the full menu, similar to a weapon wheel. Like the game's item quick slot wheel, the wheel has eight slots drawn with the game's own slot textures, and unused slots stay empty. The mod wheel shows one slice per registered mod. Choosing a mod opens that mod's ring with its quick settings. Changes use the same paths as the full menu, so mods receive the same callbacks and the same saving rules apply.
+The wheel contains shortcuts you choose. A new configuration starts with Open Mod Menu. Registering a mod adds nothing to the wheel. Each page contains up to seven shortcuts and the permanent menu entry. A shortcut can open a mod's quick controls or directly operate one supported control.
 
-## Open the wheel
+## Add shortcuts
 
-Hold F6 on the keyboard, or hold RB + View on an Xbox style controller, while the full menu is closed and the game window is in the foreground. The wheel opens centered on screen and takes input exactly like the full menu does: the game receives no keyboard, mouse, raw input, or controller input while it is open. When it closes, input returns to the game the same way it does after the full menu closes.
+1. Hold F6, or RB + View on an Xbox style controller, while the full menu is closed.
+2. Choose Add using F2, X on the controller, or the clickable prompt. This opens the normal mod menu in selection mode.
+3. Navigate the mod list. Use Add to Wheel to add the highlighted mod, or enter the mod and navigate its tabs to a supported control.
+4. Use Add to Wheel on that control. Selection mode adds the shortcut without changing the control's value.
 
-Both triggers can be changed on the Crimson Mod Menu General page under Radial Quick Menu, or through [Configuration](Configuration.md). Disabling the wheel there stops the trigger key from being captured at all.
+The normal mod menu also offers Add to Wheel for eligible selections. Keyboard users can press F2. Controller users can press View. Repeated additions keep one copy. Shortcuts retain their order across restarts.
 
-## Choose a mod
+Mod authors choose which controls can appear in the wheel. Controls restricted to the wheel are available in the selection flow. A control excluded from the wheel cannot be added.
 
-While holding the trigger, point at a slice with the mouse or with either stick. The center shows the highlighted mod's full name, version, and author. Release the trigger on a highlighted slice to open that mod's ring. Releasing with nothing highlighted, for example with the mouse still at the center, closes the wheel. After you return from a mod's ring with Back, the mod wheel stays open until you choose a mod or close it. Clicking a slice, or pressing A, also opens the mod's ring while the trigger is held.
+Select a shortcut on the outer wheel and use Remove, Delete on the keyboard or Y on the controller, to remove it. Removing a shortcut preserves the mod and its setting value. Open Mod Menu remains available on every outer page.
 
-Crimson Mod Menu itself appears first when it has quick settings, as in the full menu. With more than eight mods, the last slice is More and dots below the center show the current page.
+## Open and navigate
 
-## Change settings
+The default trigger is F6, or RB + View. Change these bindings or disable the wheel on Crimson Mod Menu's General page. The full menu shortcut remains F5, or LB + View. Input returns to the game after the closing animation completes.
 
-The mod ring stays open after you release the trigger. Each slice shows the setting's name and current value, and sliders also show a gauge.
-
-| Setting | Primary action | Reverse action |
-| --- | --- | --- |
-| Switch | Click, A, F, or Enter flips it | None |
-| Button | Click, A, F, or Enter runs it | None |
-| Option list or enum button | Click, A, F, Enter, wheel up, RB, or Right selects the next option | Right click, wheel down, LB, or Left selects the previous option |
-| Slider or number | Click, A, F, Enter, wheel up, RB, or Right steps up | Right click, wheel down, LB, or Left steps down |
-
-Sliders and numbers use the setting's own step and stop at its bounds. Option lists cycle around. When the settings do not fit the eight slots together with Back (and Save, if shown), they are split into pages: the More slice, or LB and RB and the mouse wheel when no adjustable slice is highlighted, change the page, and dots below the center show the current page.
+Point at a mod shortcut and release the trigger to open its controls. The mod wheel then stays open for adjustment. You can also enter a mod while holding the trigger, point at a control, and release to operate it once and close. Releasing over an empty slot closes the wheel without changing a setting. A direct control shortcut operates once when the trigger is released.
 
 | Action | Keyboard and mouse | Xbox style controller |
 | --- | --- | --- |
-| Highlight a slice | Move the mouse, or Up and Down | Left or right stick |
-| Return to the mod wheel | Back slice, or right click anywhere except an adjustable slice | Back slice or B |
-| Close the wheel | Esc, or press the trigger again | B on the mod wheel, or press the trigger again |
-| Open the full menu | F5 | LB + View |
+| Highlight | Mouse inside the wheel, Up or Down | Either stick, D-pad Up or Down |
+| Activate | Left click, Enter or F | A |
+| Previous or next page | Q or E, page prompts | LB or RB |
+| Decrease or increase | Left or Right, mouse wheel | D-pad Left or Right, LT or RT |
+| Save changes | Space or the Save prompt | Start |
+| Return | Right click or Esc | B |
+| Close from the outer wheel | Esc or the trigger again | B or the trigger again |
+| Open the full menu | Open Mod Menu or F5 | Open Mod Menu or LB + View |
 
-The stick keeps the last highlighted slice when it returns to the center, so you can release the stick before pressing A.
+Paging always changes pages, including when an adjustable control is highlighted. Moving a stick selects a slot without also changing its value. The stick keeps the highlighted slot when centered. After a page or level changes, move the pointer before selecting another control.
+
+## Controls
+
+| Control | Activation | Adjustment |
+| --- | --- | --- |
+| Toggle | Switch ON or OFF | Left, Right or the mouse wheel switches state; two dots identify the current state |
+| Button | Run its callback | None |
+| Dropdown | Select the next option | Move to the previous or next option |
+| Enum button | Run its button callback for the current option | Change the option without running the button |
+| Slider or number | Increase by one step | Step within the bounds, or drag the visible slider |
+
+Sliders retain their declared range and step. Option indicators show the current group of up to ten choices, keeping large option lists inside the control. The center displays the selected name, value and description. An optional item image uses the same image provided for that control in the full menu.
 
 ## Saving
 
-With AutoSave enabled, each change is saved immediately, exactly like in the full menu. With AutoSave disabled, changes apply during the session and the mod ring shows a Save slice while the mod has unsaved changes. Choose Save to persist them. Settings that require a restart show the usual Restart Required notice after saving.
+With AutoSave enabled, discrete changes save immediately and a slider drag saves once when it ends. With AutoSave disabled, changes apply to the session and Save appears as a separate prompt. Saving does not activate the highlighted control or change the arrangement of slots. On the outer wheel, Save saves pending changes for the mods represented by its shortcuts. Within a mod, it saves that mod.
 
-## Which settings appear
+Tabs that manage their own configuration retain their existing saving responsibilities. Restart notices follow the same rules as the full menu.
 
-The wheel lists switches, buttons, option lists, enum buttons, sliders, and number fields from all of a mod's tabs. It skips text, colors, bindings, tables, files, fonts, custom rows, read only and hidden settings, and settings in hidden sections. Buttons that ask for confirmation in the full menu are not shown in the wheel; use the full menu to run them through their confirmation prompt. A mod with no quick settings shows an empty ring with a Back slice.
+## Eligible controls
 
-The wheel identifies every setting by mod, tab, and item key. If a mod replaces or removes a setting while the wheel is open, the change is rejected instead of being applied to a different setting, and the ring is rebuilt from the mod's current content.
+The wheel operates toggles, buttons, dropdowns, enum buttons, sliders and number fields. Hidden controls, hidden sections, read only controls, empty option lists and buttons requiring confirmation remain unavailable. Text editing, colors, bindings, tables, files, fonts and custom controls remain accessible through the full menu. A mod shortcut opens its currently eligible controls.
 
-## For mod authors
+Unavailable shortcuts remain stored so a temporarily missing mod can return with its original shortcut. The wheel checks the mod, tab and item identity again before applying a change. A removed or newly restricted target cannot accidentally operate a different setting.
 
-No registration change is needed: eligible settings appear automatically, loaded through the same tab callbacks as the full menu. Your on_setting_changed, on_button_clicked, on_item_activated, and on_save_config callbacks run exactly as they do for the full menu, on the render thread and under the callback watchdog. A setting changed from the wheel has the same value constraints as one changed from the full menu.
+## Control placement for mod authors
 
-### Hiding and pinning settings
+Use set_item_radial in the single CrimsonModMenuApiV1 function table returned by CrimsonModMenu_GetApi. Each call applies independently to one mod_id, tab_key and item_key. Product version, API version and registration ABI are separate; this option does not require a registration ABI change.
 
-set_item_radial belongs to CrimsonModMenuApiV1 and takes mod_id, tab_key, item_key, and a flag mask. Check CRIMSON_API_HAS(api, set_item_radial) after connecting through CrimsonModMenu_GetApi. An older host without this member simply shows every eligible setting, so keep the ordinary behaviour and continue without it.
-
-| Flag | Value | Result |
+| Flag | Value | Behavior |
 | --- | --- | --- |
-| CRIMSON_RADIAL_DEFAULT | 0 | Removes the override |
-| CRIMSON_RADIAL_HIDE | 1 | Leaves the setting out of the wheel |
-| CRIMSON_RADIAL_PIN | 2 | Places the setting before unpinned settings in the mod's ring |
+| CRIMSON_RADIAL_DEFAULT | 0 | The control appears in the menu and is eligible for user selected wheel shortcuts |
+| CRIMSON_RADIAL_HIDE | 1 | The control appears only in the menu |
+| CRIMSON_RADIAL_PIN | 2 | Put the control ahead of unpinned controls inside an added mod shortcut |
+| CRIMSON_RADIAL_ONLY | 4 | An eligible control appears only in the wheel and in the Add selection flow |
+
+PIN can accompany HIDE or ONLY. HIDE and ONLY together are invalid. Controls the wheel cannot operate keep their menu fallback when marked ONLY. Changing placement grants eligibility; it never adds a shortcut automatically.
+
+Check CRIMSON_API_HAS(api, set_item_radial) before calling. Hosts without this member retain ordinary menu access. A host with the member can still reject a flag it does not support, so check the return value. Zero means invalid identifiers, unsupported or conflicting flags, or an unregistered mod; one means accepted. The host copies the identifiers before returning. Placement can be set after registration and before content loads, survives content refreshes and ends when the mod unregisters.
+
+The following helper is intended for a mod that has already registered its controls and validated the API table:
 
 ```c
-if (CRIMSON_API_HAS(api, set_item_radial)) {
-    api.set_item_radial("my_mod", "general", "enabled", CRIMSON_RADIAL_PIN);
-    api.set_item_radial("my_mod", "general", "debug_dump", CRIMSON_RADIAL_HIDE);
+static int configure_control_placement(const CrimsonModMenuApiV1* api)
+{
+    if (!api || !CRIMSON_API_HAS((*api), set_item_radial)) return 0;
+    if (!api->set_item_radial("my_mod", "general", "enabled",
+                              CRIMSON_RADIAL_DEFAULT)) return 0;
+    if (!api->set_item_radial("my_mod", "general", "diagnostics",
+                              CRIMSON_RADIAL_HIDE)) return 0;
+    if (!api->set_item_radial("my_mod", "general", "quick_action",
+                              CRIMSON_RADIAL_ONLY)) return 0;
+    return 1;
 }
 ```
 
-The host copies the identifiers before returning, so the strings only need to stay valid during the call. Call it from any thread after registering the mod, including before the item is first loaded. Flags survive content refreshes and are removed when the mod unregisters. The full menu is not affected. A return value of 1 means the flags were accepted; zero means invalid arguments, unsupported flag bits, or an unregistered mod.
+The mod still owns initialization, callback state, configuration loading and saving, and cleanup. Load persisted values before exposing controls, keep callback data alive through unregistration, and perform state changes and error handling in the same callbacks used by the full menu. Registration must succeed before this helper runs. On failure, retain ordinary access and report the unavailable placement to the user through the mod's normal diagnostics. Unregister and wait for callbacks to finish before releasing state or unloading. See [Quickstart](Quickstart.md) for the complete integration workflow.

@@ -108,8 +108,8 @@ struct ItemIcon {
 // A registered setting item (host-side persistent copy, including constraints and visibility state)
 struct RegisteredItem {
     std::uint32_t presentation = 0;
-    // 轮盘快捷菜单标志（CRIMSON_RADIAL_HIDE / CRIMSON_RADIAL_PIN）
-    // Radial quick menu flags (CRIMSON_RADIAL_HIDE / CRIMSON_RADIAL_PIN)
+    // 模组声明的轮盘显示位置与置顶标志。
+    // Mod-declared radial placement and pin flags.
     std::uint32_t radial_flags = 0;
     std::shared_ptr<const ItemIcon> icon;
     // 模组通过扩展导出设置的简短悬停提示（UTF-8），与右侧详情说明相互独立。
@@ -206,6 +206,11 @@ struct RegisteredItem {
     // Field-wise comparison; an update with unchanged content does not bump the revision.
     bool operator==(const RegisteredItem&) const = default;
 };
+
+// 轮盘支持性独立于显示位置；不支持的控件保留完整菜单入口。
+// Radial support is independent of placement; unsupported controls keep their full-menu entry.
+bool IsRadialControlSupported(const RegisteredItem& item) noexcept;
+bool IsItemVisibleInMenu(const RegisteredItem& item) noexcept;
 
 // 已注册的设置分组
 // A registered setting section
