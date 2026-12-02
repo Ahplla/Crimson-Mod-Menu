@@ -26,18 +26,20 @@ While a mod is disabled, Crimson Mod Menu:
 
 The host cannot stop code that a mod runs on its own, such as game hooks, timers, or threads. A well behaved mod checks its state at startup and listens for changes, then stops its gameplay effects while it is disabled and resumes them when it is enabled.
 
-## Extension exports
+## Table operations
 
-The switch is an optional extension declared in crimson_mod_menu_enable_api.h. Resolve the exports with GetProcAddress; on an older host they are missing and the mod should treat itself as always enabled.
+The switch uses is_mod_enabled and set_enabled_listener in CrimsonModMenuApiV1. Check CRIMSON_API_HAS for both operations. An older table can omit them; treat the mod as enabled and skip the listener when they are unavailable.
 
-| Export | Return | Parameters | Purpose |
+| Operation | Return | Parameters | Purpose |
 | --- | --- | --- | --- |
-| CrimsonModMenu_IsModEnabled | int state | const char* mod_id | 1 enabled, 0 disabled, -1 invalid ID |
-| CrimsonModMenu_SetEnabledListener | int | const char* mod_id, CrimsonModEnabledChangedFn on_changed, void* user_data, uint32_t flags | Set or clear the change listener and the restart flag |
+| is_mod_enabled | int state | const char* mod_id | 1 enabled, 0 disabled, -1 invalid ID |
+| set_enabled_listener | int | const char* mod_id, CrimsonModEnabledChangedFn on_changed, void* user_data, uint32_t flags | Set or clear the change listener and the restart flag |
 
-CrimsonModMenu_IsModEnabled reports the current state of a registered mod. For an ID that is not registered yet it reports the stored choice, so a mod can decide before registering whether to install its features. Treat any value other than 0 as enabled.
+is_mod_enabled reports the current state of a registered mod. For an ID that is not registered yet it reports the stored choice, so a mod can decide before registering whether to install its features. Treat any value other than 0 as enabled.
 
-CrimsonModMenu_SetEnabledListener requires a registered mod. It returns 1 on success and 0 for an absent mod, an invalid ID, or unknown flags. A null on_changed clears the listener and keeps the flags. Registering the same mod_id again keeps the listener and flags; unregistering removes them.
+set_enabled_listener requires a registered mod. It returns 1 on success and 0 for an absent mod, an invalid ID, or unknown flags. A null on_changed clears the listener; the supplied flags still determine the restart policy. Registering the same mod_id again keeps the listener and flags; unregistering removes them.
+
+The existing CrimsonModMenu_IsModEnabled and CrimsonModMenu_SetEnabledListener exports remain available for older clients. New integrations use the table. A client explicitly connecting to a different HMODULE uses that module's returned table for enable operations as well. Keep that selected module loaded until cleanup finishes.
 
 | Flag | Value | Meaning |
 | --- | --- | --- |
@@ -52,18 +54,9 @@ For a mod with CRIMSON_MOD_ENABLE_REQUIRES_RESTART, a toggle does not change its
 
 ## C++ client
 
-Client::Connect resolves both exports. HasEnableSwitch reports their availability and IsModEnabled returns true on an older host.
+Client::Connect negotiates the table once. HasEnableSwitch checks its two enable members. Mod::IsEnabled returns true when the query is unavailable, and Mod::SetEnabledListener returns false when its member is absent. Neither method performs a separate default module lookup.
 
-```cpp
-crimson::Client client;
-client.Connect();
-crimson::Mod mod(client, "my_mod");
-if (mod.IsEnabled()) InstallHooks();
-mod.Register(registration);
-mod.SetEnabledListener([](void*, int enabled) {
-    if (enabled) InstallHooks(); else RemoveHooks();
-});
-```
+Connect outside DllMain, load the complete configuration, then register the mod before setting its listener. Initialize owned callback state before registration. Check the initial enabled state and use the change callback to update the same state; gameplay hooks and workers should read it with suitable synchronization. Handle a failed connection or listener registration by keeping the optional feature inactive and allowing an initialization retry. During cleanup, stop producers, unregister, finish in-flight callbacks, and release hooks and state outside loader callbacks. [Safety](Safety.md) explains callback and unloading coordination.
 
 A mod that can only apply the switch at startup passes CRIMSON_MOD_ENABLE_REQUIRES_RESTART as the third argument of SetEnabledListener.
 

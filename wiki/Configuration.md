@@ -19,6 +19,9 @@ CrimsonModMenu.ini lives beside CrimsonModMenu.asi. The menu reads it during ini
 | General | AutoSave | false | Request saving when mod settings change |
 | Notifications | Enabled | true | Allow mod Toasts; disabling clears existing notifications and rejects new submissions and updates |
 | Audio | Volume | 100 | Menu sound volume, from 0 through 100; zero mutes host and mod playback independently of game volume |
+| Appearance | MenuBackground | Automatic | Automatic follows the current local player state; Menu keeps the main-menu background; Gameplay keeps the translucent settings background |
+| Appearance | MenuBackgroundOpacity | 100 | Percentage of the selected background strength, 0 through 100 |
+| Appearance | RadialBackgroundOpacity | 100 | Percentage of the native radial backdrop strength, 0 through 100 |
 | Safety | CallbackTimeoutMs | 2000 | Elapsed time limit in milliseconds for a mod callback; 0 disables monitoring, 100 through 60000 are accepted |
 | Mods | mod_id | 1 | Written when the player toggles a mod in the mod list; 0 keeps that mod disabled, see [Enabling mods](Enabling-Mods.md) |
 
@@ -63,3 +66,11 @@ CallbackTimeoutMs applies to each callback invoked by the menu, including querie
 When a callback reaches its limit, the session log records the mod ID, callback name, thread ID, and elapsed time. The menu skips subsequent callbacks for that mod until the game restarts. Registering the same mod again keeps this disabled state. Queries and input callbacks that return after timing out yield an unsuccessful result, and a timed out save retains the pending changes state.
 
 Monitoring checks active calls periodically, so detection can occur shortly after the configured limit. A timeout leaves an executing callback on its original thread until it returns. An infinite loop can therefore keep the game stalled. See [Callback timeouts & fault recovery](Callback-Timeouts.md) for recovery steps.
+
+## Background appearance
+
+Under General, Background, select Menu Background and adjust the independent Menu Background Opacity and Radial Background Opacity sliders. Zero makes the backdrop transparent. A value of 100 preserves its original strength. Text, icons and controls retain their readability. These controls affect the host background; mods control the opacity of their own drawing.
+
+Automatic is the default. It detects the current local player and switches to the game's translucent settings background during play, then returns to the main-menu background when the local player is removed. Opening the game process alone does not count as entering gameplay. Detection updates periodically, including while the menu is closed. Native gameplay settings use a different background and opacity from the main-menu presentation; the radial keeps its native masked backdrop.
+
+Your saved percentages remain in effect across automatic changes. Choose Gameplay or Menu to select a background explicitly. When detection is unavailable for a game version or the current state cannot be read, Automatic uses the main-menu presentation. Manual choices remain available. A transparent custom page takes precedence over the menu backdrop setting while that page is open.

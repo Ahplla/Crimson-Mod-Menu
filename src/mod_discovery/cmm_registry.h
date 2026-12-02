@@ -31,7 +31,9 @@ namespace cmm {
 // The dialog style selects the draw path: message dialogs reuse the native dialog and knowledge popups reuse the native knowledge information panel.
 enum class DialogStyle : std::uint8_t {
     Message = 0,
-    Knowledge = 1
+    Knowledge = 1,
+    Input = 2,
+    MultilineInput = 3
 };
 
 struct DialogRequest {
@@ -42,6 +44,9 @@ struct DialogRequest {
     std::string category;
     std::uint32_t yes_hold_ms = 0, no_hold_ms = 0;
     CrimsonDialogResultFn on_result = nullptr;
+    CrimsonInputDialogResultFn on_input_result = nullptr;
+    std::string initial_text;
+    std::uint32_t max_bytes = 0;
     void* user_data = nullptr;
     // 宿主重启通知仅提供关闭操作，不调用模组结果回调。
     // Host restart notices offer only dismissal and never invoke mod result callbacks.
@@ -51,6 +56,16 @@ struct DialogRequest {
     // Converted premultiplied BGRA8 pixels, copied on submission and released when the popup closes.
     std::shared_ptr<const std::vector<std::uint8_t>> image_pixels;
     std::uint32_t image_width = 0, image_height = 0;
+};
+
+// 完成结果拥有输入文本，取消与注销会随队列一并释放。
+// Completion records own input text, released together with the queue on cancellation or unregister.
+struct DialogCompletion {
+    std::shared_ptr<const DialogRequest> first;
+    CrimsonDialogResult second;
+    std::string text;
+    DialogCompletion(std::shared_ptr<const DialogRequest> request, CrimsonDialogResult result, std::string value = {})
+        : first(std::move(request)), second(result), text(std::move(value)) {}
 };
 
 struct TabAction {
@@ -305,9 +320,21 @@ struct ItemActivatedHandler {
     void*                     user_data = nullptr;
 };
 
+// 放弃更改监听及其所属模块的生命周期引用。
+// Discard listener and a lifetime reference to its owning module.
+struct DiscardHandler {
+    CrimsonModDiscardChangesFn callback = nullptr;
+    void* user_data = nullptr;
+    std::shared_ptr<void> module;
+};
+
 // 已注册模组的完整宿主侧状态（信息与页签均懒加载，回调原样保存）
 // Full host-side state of a registered mod (info and tabs are lazy-loaded, callbacks kept as-is)
 struct RegisteredMod {
+    // 放弃监听独立持有模块；处理中拒绝同模组嵌套放弃，注销使用共用生命周期边界。
+    // The discard listener retains its module; nested discards are rejected and unregister shares its lifetime boundary.
+    std::shared_ptr<DiscardHandler> discard_handler;
+    bool discarding = false;
     // 查询与事件副本持有模块，注销后已取出的回调仍可安全返回。
     // Query and event copies retain the module so extracted callbacks can safely return after unregister.
     std::shared_ptr<void> callbackModule;
@@ -441,6 +468,7 @@ struct RegisteredMod {
 // 当前激活的第三层自定义页面
 // The currently active third-level custom page
 struct ActiveCustomPage {
+    std::uint32_t flags = CRIMSON_PAGE_DEFAULT;
     std::shared_ptr<void> callbackModule;
     // 是否有激活的页面
     // Whether a page is active
@@ -651,6 +679,7 @@ public:
     // 放弃未保存的修改
     // Discard unsaved changes
     bool DiscardModChanges(std::size_t mod_index, const char* expected_mod = nullptr);
+    bool SetDiscardCallback(const std::string& mod_id, CrimsonModDiscardChangesFn callback, void* user_data);
     // 是否有未保存的修改
     // Whether there are unsaved changes
     bool HasUnsavedChanges(std::size_t mod_index) const;
@@ -686,7 +715,7 @@ public:
     // Third-level custom page lifecycle
     // 打开自定义页面
     // Open a custom page
-    bool OpenCustomPage(const std::string& mod_id, const std::string& page_id, const CrimsonModCustomPageCallbacks* callbacks, void* user_data);
+    bool OpenCustomPage(const std::string& mod_id, const std::string& page_id, const CrimsonModCustomPageCallbacks* callbacks, void* user_data, std::uint32_t flags = CRIMSON_PAGE_DEFAULT);
     // 关闭当前模组的自定义页面（若为空字符串则无条件关闭）
     // Close the current mod's custom page (unconditionally closed if mod_id is empty)
     bool CloseCustomPage(const std::string& mod_id = "");
@@ -760,6 +789,8 @@ public:
     std::shared_ptr<const DialogRequest> GetActiveDialog() const;
     bool HasDialogWork() const;
     bool CompleteDialog(CrimsonDialogHandle handle, CrimsonDialogResult result);
+    CrimsonDialogHandle ShowInputDialog(const std::string& mod_id, const CrimsonInputDialogOptions& options, bool multiline);
+    bool CompleteInputDialog(CrimsonDialogHandle handle, CrimsonDialogResult result, const std::string& text);
     void DispatchDialogResults();
     void ClearDialogs();
 
@@ -813,7 +844,7 @@ private:
     uint64_t m_toastStartedAt = 0, m_toastDismissedAt = 0, m_toastDismissElapsed = 0;
     bool m_toastDismissing = false;
     std::deque<std::shared_ptr<const DialogRequest>> m_dialogs;
-    std::deque<std::pair<std::shared_ptr<const DialogRequest>, CrimsonDialogResult>> m_dialog_results;
+    std::deque<DialogCompletion> m_dialog_results;
     CrimsonDialogHandle m_next_dialog = 1;
     // 已注册模组列表
     // Registered mod list

@@ -10,6 +10,8 @@
 #include "../../bridge/cmm_i18n.h"
 #include "crimson_mod_menu.hpp"
 #include "crimson_mod_menu_version.h"
+#include "core/cmm_config.h"
+#include "core/cmm_game_session.h"
 
 #include <algorithm>
 #include <cmath>
@@ -1264,12 +1266,22 @@ void RenderSelectionDots(const RenderContext& ctx, float centerX, float dotY, st
 // 渲染全屏暗色遮罩背景（对齐游戏双层结构：MainMenuDimmedView.html #222325 噪点层 + SettingsView.html #171717 0.8 叠加，保留细腻羊皮纸颗粒与底层微透感）
 // Renders the full-screen dark backdrop (aligned with game two-layer stack: MainMenuDimmedView #222325 noise + SettingsView #171717 veil, preserving fine grain & subtle bleed-through)
 void RenderBackdrop(const RenderContext& ctx, float screenW, float screenH) {
+    const auto page = ModRegistry::Instance().GetActiveCustomPage();
+    if (page.active && (page.flags & CRIMSON_PAGE_TRANSPARENT)) return;
     const D2D1_RECT_F full = D2D1::RectF(0.0f, 0.0f, screenW, screenH);
     auto& assets = OverlayAssets::Instance();
-
+    const auto config = HostConfigStore::Instance().GetSnapshot();
+    // [GameCSS] settingsview.css:57 #MainMenuDimmed.setting-mask-image：游玩时使用 0.8 原生透明度，玩家百分比仅调节背景。
+    // [GameCSS] settingsview.css:57 #MainMenuDimmed.setting-mask-image: use native 0.8 opacity during play; the player's percentage affects only the backdrop.
+    const float alpha = ctx.openAlpha * config.menu_background_opacity * .01f;
+    if (config.menu_background == MenuBackgroundMode::Gameplay ||
+        (config.menu_background == MenuBackgroundMode::Automatic && GetGameSessionState() == GameSessionState::Playing)) {
+        assets.DrawNativeGlow(ctx.dc, OverlayAssets::NativeGlow::SettingsBackdrop, full, shader::NativeTextureOpacity(.8f) * alpha);
+        return;
+    }
     shader::InkSpreadParams ink{};
     ink.progress = ctx.openAlpha;
-    shader::DrawInkSpreadBackdrop(ctx.dc, ctx.theme, assets, full, ctx.openAlpha, ink);
+    shader::DrawInkSpreadBackdrop(ctx.dc, ctx.theme, assets, full, alpha, ink);
 }
 
 // 渲染外框与页签栏：右上角版本号、装饰线、手柄 LT/RT 切换提示、各页签的激活/悬停高亮与标题文本
@@ -1692,9 +1704,9 @@ void RenderCustomPage(const RenderContext& ctx) {
     const auto cp = ModRegistry::Instance().GetActiveCustomPage();
     if (!cp.active) return;
 
-    // [GameCSS] settingsview.css 页面背景微光遮罩
-    // [GameCSS] settingsview.css page background vignette overlay
-    OverlayAssets::Instance().DrawSprite(
+    // [GameCSS] settingsview.css:57 #MainMenuDimmed：透明页面按调用方要求省略背景及底板，保留控件结构。
+    // [GameCSS] settingsview.css:57 #MainMenuDimmed: transparent pages omit the backdrop and sheet as requested while preserving controls.
+    if (!(cp.flags & CRIMSON_PAGE_TRANSPARENT)) OverlayAssets::Instance().DrawSprite(
         ctx.dc, SpriteId::InkRow_Sheet,
         D2D1::RectF(Layout::kListLeft, Layout::kTabbarTop + Layout::kTabbarHeight + 10.0f,
                     ctx.viewport.DecoVerX() - 10.0f, ctx.viewport.KeyguideY() - 16.0f),
@@ -2535,15 +2547,20 @@ void RenderMultilineEditModal(const RenderContext& ctx) {
     // [GameCSS] templatecommon.css:2907 游戏原生水墨斜纹多行输入槽
     // [GameCSS] templatecommon.css:2907 game-native ink & diagonal multiline input well
     const D2D1_RECT_F& eb = mm.editorBounds;
-    DrawNativeInputWell(ctx, eb, true);
+    // [GameCSS] templatecommon.css:2984-2994：单行沿用原生输入槽，多行沿用现有扩展槽。
+    // [GameCSS] templatecommon.css:2984-2994: single lines use the native well and multiline uses the existing extended well.
+    DrawNativeInputWell(ctx, eb, ctx.model->editingMultiline);
 
     // 复用全局统一输入框渲染框架，消除重复排版/选区/IME/光标逻辑
     // Delegate directly to DrawUnifiedTextField to eliminate duplicated layout/selection/IME/caret logic
-    const D2D1_RECT_F tr = D2D1::RectF(eb.left + 14.0f, eb.top + 12.0f, eb.right - 18.0f, eb.bottom - 12.0f);
+    // [GameCSS] templatecommon.css:2994 .modal-message-input-text：单行使用完整 45px 行高。
+    // [GameCSS] templatecommon.css:2994 .modal-message-input-text: single lines use the full 45px line height.
+    const float insetY = ctx.model->editingMultiline ? 12.0f : 0.0f;
+    const D2D1_RECT_F tr = D2D1::RectF(eb.left + 14.0f, eb.top + insetY, eb.right - 18.0f, eb.bottom - insetY);
     float contentH = 0.0f;
     float maxScroll = 0.0f;
     DrawUnifiedTextField(ctx, tr, ctx.model->Editor().text, ctx.model->Editor().caret, ctx.model->Editor().anchor,
-                         true, &ctx.model->EditScroll().y, L"", &contentH, &maxScroll);
+                         ctx.model->editingMultiline, &ctx.model->EditScroll().y, L"", &contentH, &maxScroll);
 
     // [GameHTML] keyguide.thtml:49-63：绘制布局阶段保存的按键，悬停与点击共用同一个内容区域。
     // [GameHTML] keyguide.thtml:49-63: draw the laid-out keys so hover and clicks share the same content bounds.

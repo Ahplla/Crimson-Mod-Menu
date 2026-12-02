@@ -6,12 +6,13 @@ The C++ API offers Client, Mod, and TextEditor in crimson::v1. The names crimson
 
 LoadApi takes a CrimsonModMenuApiV1 reference and an optional host module handle. It returns true after validating every advertised member of a version 1 table. A failed attempt clears its output and supports a later retry.
 
-Client::Connect accepts an optional HMODULE. It negotiates once for all features. A connected Client exposes its table through Api and converts to true; an older host can leave later capabilities unavailable. Keep the Client alive longer than Mod objects that reference it.
+Client::Connect accepts an optional HMODULE. It negotiates once for all features. A connected Client exposes its table through Api and converts to true; an older host can leave later capabilities unavailable. Keep the Client alive longer than Mod objects that reference it. Passing an explicit HMODULE selects that host for all Mod methods, including enable queries and listeners. Enable helpers use the negotiated table without another module lookup. Shorter hosts lacking these members report HasEnableSwitch false, IsEnabled true and SetEnabledListener false.
 
 | Client operation | Purpose |
 | --- | --- |
 | Connect(host) | Negotiate the API with the chosen or default host |
 | Api() | Access the negotiated CrimsonModMenuApiV1 |
+| HasEnableSwitch() | Check enable queries and listeners on the connected table |
 | HasHotkeys() | Check hotkey capabilities in the main table |
 | HasAudio() | Check audio capabilities in the main table |
 | IsAudioAvailable() | Check current audio output readiness |
@@ -39,6 +40,9 @@ Construct Mod with a Client reference and a stable identity string. Each method 
 | SetBindingFilter | tab, item, filter | Set or clear a binding policy |
 | SetItemCallbacks | item, callbacks | Replace independent item handlers |
 | SetTabActions | tab, actions, count | Replace the tab's page actions |
+| IsEnabled | None | Query this mod through the connected table; unavailable capability defaults to enabled |
+| SetEnabledListener | callback, user, optional flags | Listen for enable changes using the same host connection |
+| SetDiscardCallback | callback, optional user | Restore owned saved state when the native Discard action runs; null removes the callback |
 | SetTabManaged | tab, managed | Choose mod owned saving for a tab |
 | SetItemPresentation | tab, item, flags | Configure a row's presentation |
 | SetItemIcon | tab, item, icon | Set or clear an ordinary row icon |
@@ -53,9 +57,12 @@ Construct Mod with a Client reference and a stable identity string. Each method 
 | RemoveHotkeyListener | id | Remove a listener and synchronize with its callback |
 | SetOverlay | layer, config | Create, update, or remove an overlay |
 | OpenPage | page, callbacks, optional user | Open a custom page |
+| OpenPage | page, options | Open a custom page with CrimsonCustomPageOptions, including a transparent background |
 | ClosePage | None | Close this mod's page |
 | GetVisibleItems | items, capacity, total | Query visible settings |
 | ShowDialog | options | Return a dialog handle |
+| ShowInputDialog | options | Open a single line input dialog with an owned initial value |
+| ShowMultilineInputDialog | options | Open a multiline input dialog with an owned initial value |
 | ShowKnowledgePopup | popup | Return a handle for a knowledge panel popup |
 | CloseDialog | dialog | Cancel an owned dialog |
 | ShowToast | toast | Submit a notification and return its handle |

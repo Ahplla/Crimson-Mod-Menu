@@ -124,7 +124,7 @@ public:
         RowBase, RowDiagonal, RowFocus,
         // [GameCSS] cdcommon.css:9,56,109；templatecommon.css:1907,1918：轮盘暗角、标题噪点和符文缓存。
         // [GameCSS] cdcommon.css:9,56,109; templatecommon.css:1907,1918: wheel vignette, header noise and rune caches.
-        RadialBackdrop, RadialHeader, RadialRune,
+        SettingsBackdrop, RadialBackdrop, RadialHeader, RadialRune,
         ToastShort0, ToastShort1, ToastPanel, EventGradation, EventTextLine, EventLine1, EventLine2, EventLine3, EventLine4, EventLine5 };
     // [GameCSS] keyguide.css:319、tabbar.css:68,77,80：复用原始纹理合成和缓存，保留 RGB、mask 与 multiply。
     // [GameCSS] keyguide.css:319, tabbar.css:68,77,80: share original texture composition and caching, preserving RGB, masks and multiply.

@@ -8,6 +8,7 @@
 #include "../bridge/cmm_i18n.h"
 #include "../core/cmm_log.h"
 #include "audio/cmm_ui_audio.h"
+#include "core/cmm_game_session.h"
 
 // 本文件：cmm::Overlay 实现 —— 单例生命周期、菜单开关、Present 钩子启动/停止与后台线程
 // This file: implements cmm::Overlay — singleton lifecycle, menu open/close, Present hook start/stop, and the background worker thread.
@@ -126,6 +127,7 @@ DWORD WINAPI Overlay::WorkerThreadEntry(void* param) {
 // 后台线程主循环：监听游戏选项目录文件变更（零轮询热同步语言），并维护后加载的 Streamline 与游戏窗口句柄
 // Background loop: watches the game option directory for file-change events (zero-poll language sync) and maintains late-loaded Streamline & game window handle
 void Overlay::WorkerLoop() {
+    InitializeGameSession();
     HANDLE dirWatch = INVALID_HANDLE_VALUE;
     const std::wstring optDir = I18nManager::ResolveGameOptionDirectory();
     if (!optDir.empty()) {
@@ -144,10 +146,11 @@ void Overlay::WorkerLoop() {
         if (directoryIndex != MAXDWORD) waitHandles[directoryIndex] = dirWatch;
         const HANDLE moduleEvent = hook::DxgiPresentHookEngine::Instance().ModuleNotificationEvent();
         if (moduleEvent) waitHandles[handleCount++] = moduleEvent;
-        const DWORD waitRes = WaitForMultipleObjects(handleCount, waitHandles, FALSE, moduleEvent ? INFINITE : 200);
+        const DWORD waitRes = WaitForMultipleObjects(handleCount, waitHandles, FALSE, 250);
         if (waitRes == WAIT_OBJECT_0) {
             break;
         }
+        PollGameSession();
         if (dirWatch != INVALID_HANDLE_VALUE && waitRes == WAIT_OBJECT_0 + directoryIndex) {
             // 收到系统文件变更通知：重新解析 user_engine_option_save.xml 并重新武装监听句柄
             // OS file-change notification received: re-parse user_engine_option_save.xml and re-arm the watch handle

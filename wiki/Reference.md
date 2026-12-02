@@ -1,6 +1,6 @@
 # API Index
 
-The v1 table contains api_version, struct_size, and the following 48 operations. Return values of int generally use 1 for success and 0 for an unsuccessful request. State queries, text sizes, handles, and bitmasks have the specific meanings listed here.
+On Windows x64, the current v1 table is 456 bytes and contains api_version, struct_size, and 56 operations. The original 200 byte prefix remains supported. [Versions](Versions.md#compatible-table-prefixes) lists the appended members and their size boundaries. Return values of int generally use 1 for success and 0 for an unsuccessful request. State queries, text sizes, handles, and bitmasks have the specific meanings listed here.
 
 ## Function table
 
@@ -29,9 +29,15 @@ The v1 table contains api_version, struct_size, and the following 48 operations.
 | set_item_callbacks | int | const char* mod_id, const char* item_key, const CrimsonItemCallbacks* callbacks | [Registration](Registration.md) |
 | set_overlay_layer | int | const char* mod_id, const char* layer_id, const CrimsonOverlayLayer* layer | [Overlays](Overlays.md) |
 | show_dialog | CrimsonDialogHandle | const char* mod_id, const CrimsonDialogOptions* options | [Dialogs](Dialogs.md) |
+| show_input_dialog | CrimsonDialogHandle | const char* mod_id, const CrimsonInputDialogOptions* options | [Dialogs](Dialogs.md) |
+| show_multiline_input_dialog | CrimsonDialogHandle | const char* mod_id, const CrimsonInputDialogOptions* options | [Dialogs](Dialogs.md) |
+| open_custom_page_ex | int | const char* mod_id, const char* page_id, const CrimsonCustomPageOptions* options | [Pages](Pages.md) |
 | close_dialog | int | const char* mod_id, CrimsonDialogHandle dialog | [Dialogs](Dialogs.md) |
 | show_knowledge_popup | CrimsonDialogHandle | const char* mod_id, const CrimsonKnowledgePopup* popup | [Dialogs](Dialogs.md) |
 | set_tab_actions | int | const char* mod_id, const char* tab_key, const CrimsonTabAction* actions, uint32_t count | [Actions and layout](Actions-and-Layout.md) |
+| is_mod_enabled | int state | const char* mod_id | [Enabling mods](Enabling-Mods.md) |
+| set_enabled_listener | int | const char* mod_id, CrimsonModEnabledChangedFn on_changed, void* user_data, uint32_t flags | [Enabling mods](Enabling-Mods.md) |
+| set_discard_callback | int | const char* mod_id, CrimsonModDiscardChangesFn callback, void* user_data | [Discarding changes](Settings.md#discarding-changes) |
 | set_tab_managed | int | const char* mod_id, const char* tab_key, int managed | [Actions and layout](Actions-and-Layout.md) |
 | set_item_presentation | int | const char* mod_id, const char* tab_key, const char* item_key, uint32_t presentation | [Actions and layout](Actions-and-Layout.md) |
 | set_item_icon | int | const char* mod_id, const char* tab_key, const char* item_key, const CrimsonItemIcon* icon | [Actions and layout](Actions-and-Layout.md) |
@@ -73,7 +79,7 @@ The Toast operations accept CrimsonToastStyle values CRIMSON_TOAST_SHORT (0), CR
 | CrimsonModMenu_IsModEnabled | int state | const char* mod_id | Query whether the player [enabled](Enabling-Mods.md) a mod |
 | CrimsonModMenu_SetEnabledListener | int | const char* mod_id, CrimsonModEnabledChangedFn on_changed, void* user_data, uint32_t flags | Receive [enable](Enabling-Mods.md) changes or declare a restart requirement |
 
-Normal mod operations use the table. A mod ends its own integration with unregister_mod.
+The named feature exports are retained for existing clients. New integrations use the corresponding members of the single table, including is_mod_enabled and set_enabled_listener. A mod ends its own integration with unregister_mod.
 
 ## Author implementation guide
 

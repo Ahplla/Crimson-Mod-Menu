@@ -552,6 +552,19 @@ HostConfig HostConfigStore::Load() {
             if (parsed.ec == std::errc{} && parsed.ptr == val.data() + val.size() && percent <= 100)
                 loaded.ui_sound_volume = percent;
         }
+        if (doc.TryGet("Appearance", "MenuBackground", &val)) {
+            const auto mode = TrimUtf8(val);
+            loaded.menu_background = AsciiCaseInsensitiveEquals(mode, "Gameplay") ? MenuBackgroundMode::Gameplay :
+                AsciiCaseInsensitiveEquals(mode, "Menu") ? MenuBackgroundMode::Menu : MenuBackgroundMode::Automatic;
+        }
+        for (const auto& entry : {std::pair{"MenuBackgroundOpacity", &loaded.menu_background_opacity},
+                                 std::pair{"RadialBackgroundOpacity", &loaded.radial_background_opacity}}) {
+            if (doc.TryGet("Appearance", entry.first, &val)) {
+                unsigned percent = 100;
+                const auto parsed = std::from_chars(val.data(), val.data() + val.size(), percent);
+                if (parsed.ec == std::errc{} && parsed.ptr == val.data() + val.size() && percent <= 100) *entry.second = percent;
+            }
+        }
         for (const auto& [key, value] : doc.Entries("Mods")) {
             if (!key.empty()) loaded.mod_enabled[key] = ParseBoolValue(value, true);
         }
@@ -703,6 +716,22 @@ void HostConfigStore::UpdateUiSoundVolume(unsigned percent) {
     audio::SetVolume(percent * 0.01f);
 }
 
+void HostConfigStore::UpdateMenuBackground(MenuBackgroundMode mode) {
+    if (mode != MenuBackgroundMode::Automatic && mode != MenuBackgroundMode::Menu && mode != MenuBackgroundMode::Gameplay) return;
+    std::lock_guard<std::mutex> lock(g_cfg_mutex);
+    g_cfg.menu_background = mode;
+}
+void HostConfigStore::UpdateMenuBackgroundOpacity(unsigned percent) {
+    if (percent > 100) return;
+    std::lock_guard<std::mutex> lock(g_cfg_mutex);
+    g_cfg.menu_background_opacity = percent;
+}
+void HostConfigStore::UpdateRadialBackgroundOpacity(unsigned percent) {
+    if (percent > 100) return;
+    std::lock_guard<std::mutex> lock(g_cfg_mutex);
+    g_cfg.radial_background_opacity = percent;
+}
+
 // 更新虚拟手柄测试面板开关
 // Update the virtual gamepad overlay flag
 void HostConfigStore::UpdateVirtualGamepadOverlay(bool enabled) {
@@ -808,6 +837,10 @@ bool HostConfigStore::WriteConfigFile(const std::wstring& path, const HostConfig
     // Only the host-owned keys are updated; everything else in the file is left untouched
     doc.Set("Localization", "Language", cfg.language_override);
     doc.Set("Audio", "Volume", std::to_string(cfg.ui_sound_volume));
+    doc.Set("Appearance", "MenuBackground", cfg.menu_background == MenuBackgroundMode::Gameplay ? "Gameplay" :
+        cfg.menu_background == MenuBackgroundMode::Menu ? "Menu" : "Automatic");
+    doc.Set("Appearance", "MenuBackgroundOpacity", std::to_string(cfg.menu_background_opacity));
+    doc.Set("Appearance", "RadialBackgroundOpacity", std::to_string(cfg.radial_background_opacity));
     doc.Set("Input", "ToggleKey", cfg.toggle_key);
     doc.Set("Input", "GamepadToggle", cfg.gamepad_toggle);
     doc.Set("Input", "ForceGamepadUI", cfg.force_gamepad_ui ? "true" : "false");

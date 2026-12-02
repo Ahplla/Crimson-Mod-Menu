@@ -679,6 +679,7 @@ bool ModRegistry::RegisterMod(const CrimsonModRegistration* reg) {
             // 旧记录的模块引用在解锁后释放。
             // The old record's module reference is released after unlocking.
             released.push_back(std::move(existing.callbackModule));
+            released.push_back(std::move(existing.discard_handler));
             // 与图标一致，重新注册时清除图表。
             // Like icons, charts are cleared on re-registration.
             ChartStore::Instance().RemoveMod(mod.mod_id);
@@ -716,6 +717,7 @@ bool ModRegistry::UnregisterMod(const std::string& mod_id) {
     std::erase_if(m_mods, [&](RegisteredMod& m) {
         if (m.mod_id != mod_id) return false;
         released.push_back(std::move(m.callbackModule));
+        released.push_back(std::move(m.discard_handler));
         return true;
     });
     std::erase_if(m_overlay_layers, [&](RegisteredOverlayLayer& l) {
@@ -1817,8 +1819,8 @@ bool ModRegistry::ResetToDefaults(std::size_t mod_index, int tab_index, const ch
     return true;
 }
 
-// 保存 Mod：通过 on_save_config 批量导出全量配置条目快照
-// Save the mod: bulk-export full config entry snapshots via on_save_config
+// 保存 Mod：导出已加载普通页签的可保存条目，模组负责合并完整配置。
+// Save the mod: export eligible values from loaded ordinary tabs; the mod merges its complete configuration.
 bool ModRegistry::SaveMod(std::size_t mod_index, const char* expected_mod) {
     std::string mod_id;
     std::string mod_name;
@@ -1948,28 +1950,85 @@ bool ModRegistry::SaveMod(std::size_t mod_index, const char* expected_mod) {
     return completed;
 }
 
-// 丢弃未保存的修改：清空非主页页签内容，下次访问时重新加载
-// Discard unsaved changes: clear non-homepage tab content so it reloads next time
+// 独立 SEH 叶函数把失败传回宿主，避免清除仍未恢复的工作状态。
+// A separate SEH leaf returns failures to the host so unrestored working state stays pending.
+static int SafeInvokeDiscard(CrimsonModDiscardChangesFn callback, const char* const* tabs, uint32_t count, void* user) noexcept {
+    __try { return callback(tabs, count, user) == 1 ? 1 : 0; }
+    __except (EXCEPTION_EXECUTE_HANDLER) { LogError("Mod discard callback raised an exception"); return 0; }
+}
+
+bool ModRegistry::SetDiscardCallback(const std::string& mod_id, CrimsonModDiscardChangesFn callback, void* user_data) {
+    if (!SafeModId(mod_id)) return false;
+    std::shared_ptr<DiscardHandler> next, previous;
+    if (callback) {
+        next = std::make_shared<DiscardHandler>();
+        next->callback = callback;
+        next->user_data = user_data;
+        next->module = RetainCallbackModule(callback);
+        if (!next->module) return false;
+    }
+    std::lock_guard serial(m_hotkey_mutex);
+    std::lock_guard lock(m_mutex);
+    for (auto& mod : m_mods) if (mod.mod_id == mod_id) {
+        previous = std::exchange(mod.discard_handler, std::move(next));
+        return true;
+    }
+    return false;
+}
+
+// 在普通页签失效前通知模组恢复已保存状态；失败保持页面与待保存标记。
+// Notify the mod to restore saved state before invalidating ordinary tabs; failure retains content and pending edits.
 bool ModRegistry::DiscardModChanges(std::size_t mod_index, const char* expected_mod) {
-    std::lock_guard<std::mutex> lock(m_mutex);
-    if (mod_index >= m_mods.size()) return false;
-    auto& mod = m_mods[mod_index];
-    if (expected_mod && mod.mod_id != expected_mod) return false;
-    mod.has_unsaved_changes = false;
-    mod.restart_baselines.clear();
-    // 重新加载时再次套用已保存的值。
-    // Reapply the saved values when the tabs reload.
-    mod.persist_applied_tabs.clear();
-    mod.persist_reset_tabs.clear();
-    ++m_revision;
-    for (auto& tab : mod.tabs) {
-        if (!tab.is_homepage && !mod.managed_tabs.contains(tab.key)) {
-            tab.content_loaded = false;
-            tab.sections.clear();
+    std::shared_ptr<DiscardHandler> handler;
+    std::lock_guard serial(m_hotkey_mutex);
+    std::string mod_id;
+    std::vector<std::string> tabs;
+    {
+        std::lock_guard lock(m_mutex);
+        if (mod_index >= m_mods.size()) return false;
+        auto& mod = m_mods[mod_index];
+        if ((expected_mod && mod.mod_id != expected_mod) || mod.discarding) return false;
+        mod_id = mod.mod_id;
+        handler = mod.has_unsaved_changes ? mod.discard_handler : nullptr;
+        for (const auto& tab : mod.tabs)
+            if (!tab.is_homepage && !mod.managed_tabs.contains(tab.key)) tabs.push_back(tab.key);
+    }
+    std::vector<const char*> keys;
+    keys.reserve(tabs.size());
+    for (const auto& tab : tabs) keys.push_back(tab.c_str());
+    {
+        std::lock_guard lock(m_mutex);
+        m_mods[mod_index].discarding = true;
+    }
+    bool restored = !handler;
+    if (handler) {
+        try {
+            restored = InvokeModCallback(mod_id, "on_discard_changes", SafeInvokeDiscard,
+                handler->callback, keys.data(), static_cast<uint32_t>(keys.size()), handler->user_data) == 1;
+        } catch (...) {
+            // 派发器自身失败也必须走统一收尾，解除正在放弃的标记并保留修改。
+            // Dispatcher failures also use common cleanup to clear the discarding flag and retain edits.
+            LogError("Mod discard callback dispatch failed: mod=%s", mod_id.c_str());
         }
     }
-    ++m_revision;
-    return true;
+    std::lock_guard lock(m_mutex);
+    for (auto& mod : m_mods) if (mod.mod_id == mod_id && mod.discarding) {
+        mod.discarding = false;
+        if (!restored) return false;
+        mod.has_unsaved_changes = false;
+        mod.restart_baselines.clear();
+        mod.persist_applied_tabs.clear();
+        mod.persist_reset_tabs.clear();
+        for (auto& tab : mod.tabs) {
+            if (!tab.is_homepage && !mod.managed_tabs.contains(tab.key)) {
+                tab.content_loaded = false;
+                tab.sections.clear();
+            }
+        }
+        ++m_revision;
+        return true;
+    }
+    return false;
 }
 
 // 查询指定 Mod 当前是否有未保存的修改
@@ -2131,8 +2190,8 @@ bool ModRegistry::DispatchCustomRowInput(const std::string& mod_id, const std::s
 
 // 打开第三层自定义页面；若已有页面处于激活状态，先触发其 on_exit
 // Open a third-level custom page; if another page is active, fire its on_exit first
-bool ModRegistry::OpenCustomPage(const std::string& mod_id, const std::string& page_id, const CrimsonModCustomPageCallbacks* callbacks, void* user_data) {
-    if (mod_id.empty() || page_id.empty() || !callbacks) return false;
+bool ModRegistry::OpenCustomPage(const std::string& mod_id, const std::string& page_id, const CrimsonModCustomPageCallbacks* callbacks, void* user_data, std::uint32_t flags) {
+    if (mod_id.empty() || page_id.empty() || !callbacks || (flags & ~CRIMSON_PAGE_TRANSPARENT)) return false;
     ActiveCustomPage prev;
     {
         std::lock_guard<std::mutex> lock(m_mutex);
@@ -2149,6 +2208,7 @@ bool ModRegistry::OpenCustomPage(const std::string& mod_id, const std::string& p
             prev = {};
         }
         m_custom_page.active = true;
+        m_custom_page.flags = flags;
         m_custom_page.mod_id = mod_id;
         m_custom_page.page_id = page_id;
         m_custom_page.callbacks = *callbacks;

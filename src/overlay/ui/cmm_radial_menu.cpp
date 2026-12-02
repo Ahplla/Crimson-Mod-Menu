@@ -1040,7 +1040,8 @@ void RadialMenu::Render(ID2D1RenderTarget* dc, const UiTheme& theme, IDWriteFact
     // [GameHTML] itemquickslotview2.html:37-41 #MainMenuDimmed：原生噪点暗角独立于轮盘缩放。
     // [GameHTML] itemquickslotview2.html:37-41 #MainMenuDimmed: the native noise vignette is independent of wheel scaling.
     assets.DrawRadialBackdrop(dc, {-vp.originX / vp.scale, -vp.originY / vp.scale,
-        vp.viewW + vp.originX / vp.scale, vp.viewH + vp.originY / vp.scale}, rootAlpha);
+        vp.viewW + vp.originX / vp.scale, vp.viewH + vp.originY / vp.scale},
+        rootAlpha * HostConfigStore::Instance().GetSnapshot().radial_background_opacity * .01f);
     const auto beginGroup = [&](float opacity) {
         D2D1_LAYER_PARAMETERS layer{};
         layer.contentBounds = D2D1::InfiniteRect();

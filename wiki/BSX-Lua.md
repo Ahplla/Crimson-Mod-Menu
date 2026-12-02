@@ -19,7 +19,7 @@ BSX provides the service interfaces; automatic presentation in CMM still require
 | Native permission | Separate approval of the script folder's static file SHA-256 when the script requests Native access |
 | FFI execution | Native scripts use the documented interpreted FFI mode |
 
-Product versions, the BSX Lua API level, BSX service contracts, the CMM API version, and the CMM registration ABI are independent. The 5 in BSX.Lua.UI/5 identifies a BSX service contract, not a requirement to set lua_api to 5. Every CMM operation uses the same CrimsonModMenuApiV1 table obtained through CrimsonModMenu_GetApi. The FFI example below describes its current 47 operations and Windows x64 size of 384 bytes.
+Product versions, the BSX Lua API level, BSX service contracts, the CMM API version, and the CMM registration ABI are independent. The 5 in BSX.Lua.UI/5 identifies a BSX service contract, not a requirement to set lua_api to 5. Every CMM operation uses the same CrimsonModMenuApiV1 table obtained through CrimsonModMenu_GetApi. The current Windows x64 table contains 56 operations in 456 bytes. The FFI monitor below requests a compatible 384 byte prefix containing the first 47 operations, which includes everything it uses. [Versions](Versions.md#compatible-table-prefixes) describes the later members.
 
 The [BSX integration guide](https://cdal-dev.github.io/status/docs.html#bsx-integration) describes service discovery and the native and Lua boundaries. The [interoperability guide](https://cdal-dev.github.io/status/docs.html#interop) explains script dependencies, exports, shared hooks, and overlay state. The [BSX Lua guide](https://cdal-dev.github.io/status/docs.html#lua-guide) covers approval and configuration. The [Lua API reference](https://cdal-dev.github.io/status/lua-api.html) documents script calls. Native approval grants native code capabilities and should be reserved for scripts the player trusts.
 
@@ -224,7 +224,7 @@ Resolve CrimsonModMenu_GetApi as a function returning int with the following arg
 | Parameter | C type | Value for this example |
 | --- | --- | --- |
 | api_version | uint32_t | 1 |
-| out_api | void* | Writable storage for the complete v1 table |
+| out_api | void* | Writable storage for a supported v1 table prefix |
 | out_size | uint32_t | Size of that storage in bytes, obtained with ffi.sizeof |
 
 A return value of 1 supplies the table. Verify its api_version and struct_size before calling a member. A return value of 0 leaves the destination unchanged and indicates an unsupported version, a null output pointer, insufficient storage or an incomplete member boundary. The example creates a fresh zeroed destination for each request.
@@ -378,7 +378,7 @@ assert(ffi.sizeof("CmmBsxApiV1") == 384, "Unexpected CMM v1 layout")
 local kernel = ffi.load("kernel32.dll")
 ```
 
-Allocate the complete current table and pass its size. A host may return a shorter supported member prefix, starting at 200 bytes. A declaration ending at is_menu_open is below that minimum. Replacing preceding members with guessed padding or omitting fields can select a different function even when the allocation appears large enough.
+Allocate the declared 384 byte prefix and pass its size. A host may return a shorter supported member prefix, starting at 200 bytes. A declaration ending at is_menu_open is below that minimum. Keep every preceding member in its documented position; guessed padding or omitted fields can select a different function even when the allocation appears large enough. To use a later capability, extend the declaration in the documented order and check that the returned size covers its nonnull pointer.
 
 ### 3. Connect and poll
 

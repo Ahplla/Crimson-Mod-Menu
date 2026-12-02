@@ -18,7 +18,9 @@ add_executable(cmm_unit_tests
     test_game_fonts.cpp
     test_ui_audio.cpp
     test_dialogs.cpp
+    test_game_session.cpp
     test_restart_required.cpp
+    test_discard_changes.cpp
     test_host_persistence.cpp
     test_api_c.c
     ${CMAKE_SOURCE_DIR}/src/api/cmm_api_dispatch.cpp
@@ -59,6 +61,7 @@ add_executable(cmm_unit_tests
     ${CMAKE_SOURCE_DIR}/src/core/cmm_browser_launcher.cpp
     ${CMAKE_SOURCE_DIR}/src/core/cmm_background_task.cpp
     ${CMAKE_SOURCE_DIR}/src/core/cmm_config.cpp
+    ${CMAKE_SOURCE_DIR}/src/core/cmm_game_session.cpp
     ${CMAKE_SOURCE_DIR}/src/mod_discovery/cmm_registry.cpp
     ${CMAKE_SOURCE_DIR}/src/mod_discovery/cmm_mod_persistence.cpp
     ${CMAKE_SOURCE_DIR}/src/mod_discovery/cmm_dialogs.cpp

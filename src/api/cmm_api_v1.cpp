@@ -353,6 +353,29 @@ const CrimsonModMenuApiV1 kApiV1 = {
     &SetItemTooltip,
     &ShowKnowledgePopup,
     &SetItemRadial,
+    [](const char* mod, const CrimsonInputDialogOptions* options) {
+        return cmm::api::Guarded("ShowInputDialog", CrimsonDialogHandle{}, [&] {
+            return mod && options ? cmm::ModRegistry::Instance().ShowInputDialog(mod, *options, false) : 0;
+        });
+    },
+    [](const char* mod, const CrimsonInputDialogOptions* options) {
+        return cmm::api::Guarded("ShowMultilineInputDialog", CrimsonDialogHandle{}, [&] {
+            return mod && options ? cmm::ModRegistry::Instance().ShowInputDialog(mod, *options, true) : 0;
+        });
+    },
+    [](const char* mod, const char* page, const CrimsonCustomPageOptions* options) {
+        return cmm::api::Guarded("OpenCustomPageEx", 0, [&] {
+            return mod && page && options && options->struct_size == sizeof(*options) &&
+                cmm::ModRegistry::Instance().OpenCustomPage(mod, page, &options->callbacks, options->user_data, options->flags) ? 1 : 0;
+        });
+    },
+    &CrimsonModMenu_IsModEnabled,
+    &CrimsonModMenu_SetEnabledListener,
+    [](const char* mod, CrimsonModDiscardChangesFn callback, void* user) {
+        return cmm::api::Guarded("SetDiscardCallback", 0, [&] {
+            return mod && cmm::ModRegistry::Instance().SetDiscardCallback(mod, callback, user) ? 1 : 0;
+        });
+    },
 };
 }
 

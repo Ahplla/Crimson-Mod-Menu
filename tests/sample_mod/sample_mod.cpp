@@ -32,6 +32,32 @@ struct DialogDemoState {
 };
 DialogDemoState g_dialog_demo;
 
+// 输入结果在回调内复制到模组状态；示例只保留本次会话，卸载前注销会移除待处理回调。
+// Copy input results into mod state during the callback; this demo keeps session state and unregister removes pending callbacks before unload.
+struct InputDemoState { CrimsonDialogHandle handle = 0; std::string single, multiline; } g_input_demo;
+void ShowInputDemo(bool multiline) {
+    if (g_input_demo.handle) return;
+    const bool zh = g_dialog_demo.chinese;
+    CrimsonInputDialogOptions options{};
+    options.struct_size = sizeof(options);
+    options.title = multiline ? (zh ? "多行输入" : "Multiline Input") : (zh ? "单行输入" : "Single Line Input");
+    auto& value = multiline ? g_input_demo.multiline : g_input_demo.single;
+    options.initial_text = value.c_str();
+    options.max_bytes = multiline ? 4096 : 128;
+    options.user_data = &value;
+    options.on_result = [](CrimsonDialogHandle, CrimsonDialogResult result, const char* text, void* user) {
+        g_input_demo.handle = 0;
+        if (result == CRIMSON_DIALOG_YES && text) *static_cast<std::string*>(user) = text;
+        g_mod.Refresh("tab_general");
+    };
+    g_input_demo.handle = multiline ? g_mod.ShowMultilineInputDialog(options) : g_mod.ShowInputDialog(options);
+    if (!g_input_demo.handle) {
+        CrimsonDialogOptions error{};
+        error.message = zh ? "输入弹窗暂不可用，请更新菜单或等待其他弹窗关闭。" : "Input dialog unavailable. Update the menu or wait for queued dialogs to close.";
+        g_mod.ShowDialog(error);
+    }
+}
+
 CrimsonModSettingItem DialogResultItem(bool chinese) {
     const char* message = chinese ? "尚未选择" : "No selection yet";
     if (g_dialog_demo.callback_count) {
@@ -643,6 +669,13 @@ int SampleGetTabContent(const char* tab_key, const char* lang_code, CrimsonModTa
             zh ? "同一知识弹窗省略图片，用于对比文字自适应高度。" : "The same popup without an image to compare automatic text height."));
         s_items.push_back(KnowledgeResultItem(zh));
         s_items.push_back(DialogResultItem(zh));
+        // [GameHTML] settingsview.html:275-297 SettingButton：三个示例入口各占一行。
+        // [GameHTML] settingsview.html:275-297 SettingButton: each of the three demo actions occupies its own row.
+        s_items.push_back(crimson::Button("General.SingleInput", zh ? "单行输入弹窗" : "Single Line Input Dialog", zh ? "打开" : "Open"));
+        s_items.push_back(crimson::Button("General.MultilineInput", zh ? "多行输入弹窗" : "Multiline Input Dialog", zh ? "打开" : "Open"));
+        s_items.push_back(crimson::LongText("General.SingleInputResult", zh ? "单行输入结果" : "Single Line Result", g_input_demo.single.c_str()));
+        s_items.push_back(crimson::LongText("General.MultilineInputResult", zh ? "多行输入结果" : "Multiline Result", g_input_demo.multiline.c_str()));
+        s_items.push_back(crimson::Button("General.TransparentPage", zh ? "透明背景三级页面" : "Transparent Custom Page", zh ? "打开" : "Open"));
         const uint32_t coreCount = static_cast<uint32_t>(s_items.size());
 
         // 新增高级控件演示分组（支持折叠，涵盖确认按钮、多选复选、范围双滑块、进度条、状态徽章、表格与全屏文件浏览/保存）
@@ -1667,6 +1700,21 @@ void SampleOverlayRender(const char*, const CrimsonOverlayRenderContext* ctx, vo
 // Exported callback: count clicks, update dynamic title, open 3rd page, or thoroughly transform setting item
 void SampleOnButtonClicked(const char*, const char* key, void*) {
     if (!key) return;
+    if (std::strcmp(key,"General.SingleInput")==0 || std::strcmp(key,"General.MultilineInput")==0) {
+        ShowInputDemo(std::strcmp(key,"General.MultilineInput")==0);
+        return;
+    }
+    if (std::strcmp(key,"General.TransparentPage")==0) {
+        CrimsonCustomPageOptions options{};
+        options.struct_size = sizeof(options);
+        options.flags = CRIMSON_PAGE_TRANSPARENT;
+        options.callbacks = {&SampleCustomPageEnter, &SampleCustomPageRender, &SampleCustomPageInput, &SampleCustomPageExit};
+        if (!g_mod.OpenPage("sample_transparent_page", options)) {
+            CrimsonDialogOptions error{}; error.message = g_dialog_demo.chinese ? "透明页面暂不可用，请更新菜单。" : "Transparent pages are unavailable. Update the menu.";
+            g_mod.ShowDialog(error);
+        }
+        return;
+    }
     if (std::strcmp(key, "General.ShowDialog") == 0) {
         ShowSampleDialog(false);
     } else if (std::strcmp(key, "General.ShowHoldDialog") == 0) {
@@ -1751,8 +1799,8 @@ void SampleResetDefaults(const char* tab_key, void*) {
     }
 }
 
-// 导出回调：接收全量配置快照并记录字体值，供测试验证保存回调。
-// Exported callback: receive the full config snapshot and record the font value for save-callback verification.
+// 导出回调：接收已加载页签的保存快照并记录字体值，供测试验证保存回调。
+// Exported callback: receive the save snapshot from loaded tabs and record the font value for save-callback verification.
 void SampleOnSaveConfig(const CrimsonModConfigEntry* entries, std::uint32_t count, void*) {
     ++g_save_called_count;
     g_saved_entries_count = static_cast<int>(count);
@@ -1892,6 +1940,7 @@ __declspec(dllexport) int SampleMod_Shutdown() {
     }
     g_mod.Unregister();
     g_dialog_demo.handle = 0;
+    g_input_demo.handle = 0;
     return 1;
 }
 

@@ -7,7 +7,7 @@
 | Product version | 1.0.0 | Crimson Mod Menu product identity covered by this edition |
 | API version | 1 | The single function table obtained through CrimsonModMenu_GetApi |
 | Registration ABI version | 1 | Value supplied in CrimsonModRegistration.abi_version |
-| Function table | CrimsonModMenuApiV1 | 47 operations covering every public feature |
+| Function table | CrimsonModMenuApiV1 | 56 operations covering public mod features |
 
 These dimensions are separate. A participating mod also has its own mod_version string. Audio, hotkeys, fonts, charts, Toasts and persistence use the same table and API version as settings and overlays.
 
@@ -15,9 +15,27 @@ These dimensions are separate. A participating mod also has its own mod_version 
 
 The entry point accepts uint32_t api_version, void* out_api and uint32_t out_size, and returns int. Resolve it using CrimsonModMenuGetApiFn. Zero the destination before requesting CRIMSON_MOD_MENU_API_VERSION_1 and sizeof(CrimsonModMenuApiV1).
 
-Success returns 1. api_version is 1 and struct_size reports the number of bytes copied. On Windows x64, the full current table is 384 bytes. The original 24 operations occupy a 200 byte prefix, which remains accepted. Shorter tables contain complete members from the start of the same table. Capacity between 200 and 384 bytes must end on an eight byte member boundary. A capacity of at least 384 bytes receives the current complete table, leaving any additional tail space unchanged.
+Success returns 1. api_version is 1 and struct_size reports the number of bytes copied. On Windows x64, the full current table is 456 bytes. The original 24 operations occupy a 200 byte prefix, which remains accepted. Shorter tables contain complete members from the start of the same table. Capacity between 200 and 456 bytes must end on an eight byte member boundary. A capacity of at least 456 bytes receives the current complete table, leaving any additional tail space unchanged.
 
 An unsupported version, null destination, capacity below 200 bytes or incomplete member boundary returns 0 and leaves the destination unchanged. Use the result only after successful negotiation and validation. Keep all returned pointers valid by keeping the host loaded.
+
+## Compatible table prefixes
+
+The first 384 bytes contain 47 operations, ending with dismiss_toast. Later capabilities append in the following order. All sizes and offsets below apply to Windows x64, with standard alignment. The API version and registration ABI remain 1 throughout.
+
+| Member | Byte offset | Size needed to include the member | Operation count |
+| --- | --- | --- | --- |
+| set_item_tooltip | 384 | 392 | 48 |
+| show_knowledge_popup | 392 | 400 | 49 |
+| set_item_radial | 400 | 408 | 50 |
+| show_input_dialog | 408 | 416 | 51 |
+| show_multiline_input_dialog | 416 | 424 | 52 |
+| open_custom_page_ex | 424 | 432 | 53 |
+| is_mod_enabled | 432 | 440 | 54 |
+| set_enabled_listener | 440 | 448 | 55 |
+| set_discard_callback | 448 | 456 | 56 |
+
+A 408 byte host therefore supports tooltips, knowledge popups and radial item flags, while a 384 byte host does not advertise those three operations. Use the returned size and CRIMSON_API_HAS rather than assuming a product version implies a particular table length.
 
 ## Capability checks
 

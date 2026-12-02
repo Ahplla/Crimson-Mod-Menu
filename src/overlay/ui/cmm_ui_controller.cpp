@@ -419,7 +419,7 @@ bool UiController::ExecuteSavePromptChoice(int choice) {
     } else if (choice == 1) {
         // 丢弃当前模组未保存修改并执行退出目标
         // Discard unsaved changes for the current mod and execute the exit target
-        ModRegistry::Instance().DiscardModChanges(m_model.activeModIndex, m_model.activeModId.c_str());
+        if (!ModRegistry::Instance().DiscardModChanges(m_model.activeModIndex, m_model.activeModId.c_str())) return true;
         if (target == SavePromptExitTarget::CloseMenu) return false;
         ReturnToModListDirect();
     }
@@ -985,6 +985,15 @@ bool UiController::RequestCloseMenu() {
 // Commit the active text edit: write the buffer back to the mod setting as hex color, number, or plain text depending on the edit mode
 void UiController::CommitTextEdit() {
     if (!m_model.isEditingText) return;
+    if (m_model.inputDialog) {
+        ModRegistry::Instance().CompleteInputDialog(m_model.inputDialog, CRIMSON_DIALOG_YES, m_model.Editor().text);
+        m_model.inputDialog = 0;
+        m_model.isEditingText = false;
+        m_model.virtualKeyboard.active = false;
+        OverlayInput::Instance().SetTextEditing(false);
+        audio::Play(CRIMSON_SOUND_CONFIRM);
+        return;
+    }
     if (m_model.fileBrowser.editingPath) { CommitFileBrowserDirectory(); return; }
     auto* confirmation=m_model.fileBrowser.editingFileName ? &m_model.fileBrowser.confirmation :
         m_model.multilineModal.active ? &m_model.multilineModal.confirmation : nullptr;
@@ -1054,6 +1063,15 @@ void UiController::CommitTextEdit() {
 // 取消文本编辑：清空全部编辑状态（缓冲区、光标、选区、IME）并通知输入层
 // Cancel text editing: clear all edit state (buffer, caret, selection, IME) and notify the input layer
 void UiController::CancelTextEdit() {
+    if (m_model.inputDialog) {
+        ModRegistry::Instance().CompleteInputDialog(m_model.inputDialog, CRIMSON_DIALOG_NO, {});
+        m_model.inputDialog = 0;
+        m_model.isEditingText = false;
+        m_model.virtualKeyboard.active = false;
+        OverlayInput::Instance().SetTextEditing(false);
+        audio::Play(CRIMSON_SOUND_CANCEL);
+        return;
+    }
     if (m_model.search.active) CaptureModalExit(3);
     if (m_model.multilineModal.active) CaptureModalExit(4);
     if (m_model.externalEditor) {
@@ -1140,6 +1158,9 @@ D2D1_RECT_F UiController::EditingTextRect() const {
     if (m_model.externalEditor) return m_model.externalEditor->textBounds;
     if (m_model.multilineModal.active) {
         const auto r = m_model.multilineModal.editorBounds;
+        // [GameCSS] templatecommon.css:2994 .modal-message-input-text：45px 单行高度完整用于排版。
+        // [GameCSS] templatecommon.css:2994 .modal-message-input-text: use the full 45px single-line height for layout.
+        if (!m_model.editingMultiline) return {r.left + 14, r.top, r.right - 18, r.bottom};
         return {r.left + 14, r.top + 12, r.right - 18, r.bottom - 12};
     }
     if (m_model.search.active) {
@@ -1600,7 +1621,7 @@ bool UiController::HandleVirtualGamepadClick(const MouseState& mouse, std::vecto
 void UiController::ProcessTextEditInput(const ViewportMetrics& vp, const std::vector<OverlayAction>& actions, const MouseState& mouse) {
     // 编辑长度上限：优先取设置项自身的 max_length，否则多行 1024、单行 128
     // Edit length cap: prefer the item's own max_length, else 1024 for multiline, 128 for single-line
-    const std::size_t maxLen = m_model.fileBrowser.editingPath ? 131072u : m_model.externalEditor ? m_model.externalEditor->maxBytes : (m_model.editingRowIndex < m_model.rows.size() &&
+    const std::size_t maxLen = m_model.inputDialog ? m_model.inputDialogMaxBytes : m_model.fileBrowser.editingPath ? 131072u : m_model.externalEditor ? m_model.externalEditor->maxBytes : (m_model.editingRowIndex < m_model.rows.size() &&
                                 m_model.rows[m_model.editingRowIndex].item.max_length > 0)
                                    ? m_model.rows[m_model.editingRowIndex].item.max_length
                                    : (m_model.editingMultiline ? 1024u : 128u);
@@ -1890,7 +1911,7 @@ void UiController::ProcessTextEditInput(const ViewportMetrics& vp, const std::ve
             if (PointInRect(mouse.x, mouse.y, m_model.multilineModal.editorBounds)) {
                 const auto& eb = m_model.multilineModal.editorBounds;
                 const D2D1_RECT_F tr = D2D1::RectF(eb.left + 14.0f, eb.top + 12.0f, eb.right - 18.0f, eb.bottom - 12.0f);
-                const std::size_t off = HitTestTextByteOffset(m_model.Editor().text, EditingTextRect(), mouse.x, mouse.y, m_model.EditScroll().y, true);
+                const std::size_t off = HitTestTextByteOffset(m_model.Editor().text, EditingTextRect(), mouse.x, mouse.y, m_model.EditScroll().y, m_model.editingMultiline);
                 m_model.Editor().BeginSelection(off, std::max(1u, mouse.clickCount), mouse.shiftHeld);
                 m_model.isDraggingTextSel = true;
                 return;
@@ -1898,7 +1919,7 @@ void UiController::ProcessTextEditInput(const ViewportMetrics& vp, const std::ve
             if (PointInRect(mouse.x, mouse.y, m_model.multilineModal.panelBounds)) {
                 return;
             }
-            CommitTextEdit();
+            if (!m_model.inputDialog) CommitTextEdit();
             return;
         }
         // 搜索弹窗编辑时的点击处理（点击清空按钮、输入框或直接点击结果项跳转）
@@ -4350,7 +4371,7 @@ bool UiController::RenderFrame(ID2D1RenderTarget* dc, float screenWidth, float s
     }
 
     const bool textOwnsFocus = m_model.isEditingText && !m_model.confirmModal.active && !m_model.savePrompt.active;
-    if (textOwnsFocus != OverlayInput::Instance().IsTextEditing()) {
+    if (!m_dialogBlocking && textOwnsFocus != OverlayInput::Instance().IsTextEditing()) {
         OverlayInput::Instance().SetTextEditing(textOwnsFocus, m_model.editingMultiline);
         m_model.imeComposition.clear(); m_model.imeCandidates = {}; m_model.imeActive = false;
     }

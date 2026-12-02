@@ -42,7 +42,7 @@ public:
     void SetDialogBlocking(bool blocking);
     void RenderToasts(ID2D1RenderTarget* dc, float width, float height, const std::string& language, uint64_t now);
     void RenderDialog(ID2D1RenderTarget* dc, float width, float height, const std::string& language);
-    bool HasDialogVisual() const noexcept { return m_dialogModel.confirmModal.active; }
+    bool HasDialogVisual() const noexcept { return m_dialogModel.confirmModal.active || m_dialogModel.multilineModal.active; }
     // 轮盘快捷菜单：状态由叠加层在 Present 线程驱动，菜单关闭时也可独立显示。
     // Radial quick menu: driven by the overlay on the Present thread and shown independently of the full menu.
     RadialMenu& Radial() noexcept { return m_radial; }
@@ -109,6 +109,8 @@ public:
 #endif
 
 private:
+    void RenderInputDialog(ID2D1RenderTarget* dc, float width, float height, const std::string& language,
+                           const std::shared_ptr<const DialogRequest>& request);
     // 按当前列表焦点或详情页模组解析网址，统一键盘、手柄与鼠标入口。
     // Resolve the focused list entry or detail-page mod URL for keyboard, gamepad and mouse actions.
     std::string CurrentModHomepageUrl(const std::string& langCode) const;
