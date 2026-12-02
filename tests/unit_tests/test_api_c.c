@@ -28,6 +28,19 @@ int TestApiFromC(void) {
     reg.struct_size = sizeof(reg);
     reg.mod_id = "api_c_consumer";
     if (!api.register_mod(&reg)) return 1;
+    {
+        CrimsonInputDialogOptions options = {0};
+        CrimsonDialogHandle handle;
+        options.struct_size = sizeof(options);
+        options.title = "C input";
+        options.initial_text = "Line 1\nLine 2";
+        if (!CRIMSON_API_HAS(api,show_input_dialog) || !CRIMSON_API_HAS(api,show_multiline_input_dialog) ||
+            !CRIMSON_API_HAS(api,open_custom_page_ex)) return 1;
+        handle = api.show_input_dialog(reg.mod_id,&options);
+        if (!handle || !api.close_dialog(reg.mod_id,handle)) return 1;
+        handle = api.show_multiline_input_dialog(reg.mod_id,&options);
+        if (!handle || !api.close_dialog(reg.mod_id,handle)) return 1;
+    }
     // 纯 C 调用方可设置图表并推送采样；布局固定为 32 与 48 字节。
     // A pure C consumer can set a chart and push samples; the layouts are fixed at 32 and 48 bytes.
     {
@@ -80,6 +93,8 @@ int TestApiFromC(void) {
         toast.subtitle = 0;
         if (!api.update_toast(reg.mod_id,handle,&toast) || !api.cancel_toast(reg.mod_id,handle)) return 1;
     }
+    if (!api.set_discard_callback(reg.mod_id, 0, 0) || api.is_mod_enabled(reg.mod_id) != 1 ||
+        !api.set_enabled_listener(reg.mod_id, 0, 0, CRIMSON_MOD_ENABLE_DEFAULT)) return 1;
     listener.struct_size = sizeof(listener);
     listener.bindings = bindings;
     listener.binding_count = 2;

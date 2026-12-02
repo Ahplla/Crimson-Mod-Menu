@@ -3,6 +3,7 @@
 #include "cmm_registry.h"
 #include "core/cmm_log.h"
 #include "core/cmm_callback_watchdog.h"
+#include "overlay/ui/cmm_text_editor.h"
 #include <algorithm>
 #include <windows.h>
 
@@ -13,6 +14,45 @@ void InvokeDialogResult(CrimsonDialogResultFn fn, CrimsonDialogHandle handle, Cr
     __try { fn(handle, result, user); }
     __except (EXCEPTION_EXECUTE_HANDLER) { LogError("Mod dialog callback raised an exception"); }
 }
+void InvokeInputResult(CrimsonInputDialogResultFn fn, CrimsonDialogHandle handle, CrimsonDialogResult result, const char* text, void* user) noexcept {
+    if (!fn) return;
+    __try { fn(handle, result, text, user); }
+    __except (EXCEPTION_EXECUTE_HANDLER) { LogError("Mod input dialog callback raised an exception"); }
+}
+}
+
+CrimsonDialogHandle ModRegistry::ShowInputDialog(const std::string& mod_id, const CrimsonInputDialogOptions& options, bool multiline) {
+    if (mod_id.empty() || options.struct_size != sizeof(options) || options.reserved ||
+        !options.title || !*options.title || options.max_bytes > 131072) return 0;
+    auto request = std::make_shared<DialogRequest>();
+    request->mod_id = mod_id;
+    request->title = options.title;
+    request->style = multiline ? DialogStyle::MultilineInput : DialogStyle::Input;
+    request->max_bytes = options.max_bytes ? options.max_bytes : multiline ? 4096u : 128u;
+    ui::TextEditor editor;
+    editor.Insert(options.initial_text ? options.initial_text : "", request->max_bytes, multiline);
+    request->initial_text = std::move(editor.text);
+    request->on_input_result = options.on_result;
+    request->user_data = options.user_data;
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (m_dialogs.size() + m_dialog_results.size() >= 64 || !m_next_dialog || ModDisabledLocked(mod_id) ||
+        std::none_of(m_mods.begin(), m_mods.end(), [&](const auto& m) { return m.mod_id == mod_id; })) return 0;
+    request->handle = m_next_dialog++;
+    m_dialogs.push_back(request);
+    return request->handle;
+}
+
+bool ModRegistry::CompleteInputDialog(CrimsonDialogHandle handle, CrimsonDialogResult result, const std::string& text) {
+    if (result != CRIMSON_DIALOG_YES && result != CRIMSON_DIALOG_NO) return false;
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (m_dialogs.empty() || m_dialogs.front()->handle != handle) return false;
+    const auto& request = m_dialogs.front();
+    if (request->style != DialogStyle::Input && request->style != DialogStyle::MultilineInput) return false;
+    ui::TextEditor editor;
+    if (result == CRIMSON_DIALOG_YES) editor.Insert(text, request->max_bytes, request->style == DialogStyle::MultilineInput);
+    m_dialog_results.emplace_back(request, result, std::move(editor.text));
+    m_dialogs.pop_front();
+    return true;
 }
 
 // 被玩家禁用的模组不能显示弹窗。
@@ -113,6 +153,9 @@ bool ModRegistry::CompleteDialog(CrimsonDialogHandle handle, CrimsonDialogResult
 }
 
 void ModRegistry::DispatchDialogResults() {
+    // 与注销共用生命周期边界，注销返回前等待正在执行的结果回调；回调仍在注册表锁外执行。
+    // Share the unregister lifetime boundary so unregister waits for running result callbacks; callbacks still run outside the registry lock.
+    std::lock_guard serial(m_hotkey_mutex);
     // 只处理进入本帧时已有的结果，回调新增弹窗或取消其他弹窗不会导致无限重入。
     // Process only results present at frame entry so callbacks cannot cause unbounded reentrant dispatch.
     std::size_t count;
@@ -120,15 +163,21 @@ void ModRegistry::DispatchDialogResults() {
     while (count--) {
         std::shared_ptr<const DialogRequest> request;
         CrimsonDialogResult result{};
+        std::string text;
         {
             std::lock_guard<std::mutex> lock(m_mutex);
             if (m_dialog_results.empty()) break;
             request = m_dialog_results.front().first;
             result = m_dialog_results.front().second;
+            text = std::move(m_dialog_results.front().text);
             m_dialog_results.pop_front();
         }
-        InvokeModCallback(request->mod_id, "dialog.on_result", InvokeDialogResult,
-            request->on_result, request->handle, result, request->user_data);
+        if (request->on_input_result)
+            InvokeModCallback(request->mod_id, "input_dialog.on_result", InvokeInputResult,
+                request->on_input_result, request->handle, result, result == CRIMSON_DIALOG_YES ? text.c_str() : nullptr, request->user_data);
+        else
+            InvokeModCallback(request->mod_id, "dialog.on_result", InvokeDialogResult,
+                request->on_result, request->handle, result, request->user_data);
     }
 }
 

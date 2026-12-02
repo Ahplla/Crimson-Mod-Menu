@@ -27,7 +27,7 @@ void UiController::SetDialogBlocking(bool blocking) {
     } else {
         input.SetTextEditing(Overlay::Instance().IsOpen() && m_model.isEditingText, m_model.editingMultiline);
         m_dialogHandle = 0;
-        m_dialogModel.confirmModal = {};
+        m_dialogModel = {};
         m_dialogExitStarted = 0;
     }
 }
@@ -38,6 +38,11 @@ void UiController::RenderDialog(ID2D1RenderTarget* dc, float width, float height
     if (!FontLoader::Instance().IsReady()) return;
     SetDialogBlocking(true);
     m_theme.EnsureResources(dc, m_dwriteFactory, m_selfModule, language);
+    if (m_dialogModel.multilineModal.active || (!HasDialogVisual() && request &&
+        (request->style == DialogStyle::Input || request->style == DialogStyle::MultilineInput))) {
+        RenderInputDialog(dc, width, height, language, request);
+        return;
+    }
     auto& input = OverlayInput::Instance();
     auto& modal = m_dialogModel.confirmModal;
     const auto now = GetTickCount64();
@@ -180,5 +185,119 @@ void UiController::RenderDialog(ID2D1RenderTarget* dc, float width, float height
         ModRegistry::Instance().CompleteDialog(request->handle,
             choice == 0 && !knowledgeStyle ? CRIMSON_DIALOG_YES : CRIMSON_DIALOG_NO);
     }
+}
+
+void UiController::RenderInputDialog(ID2D1RenderTarget* dc, float width, float height, const std::string& language,
+                                   const std::shared_ptr<const DialogRequest>& request) {
+    // 暂借同一编辑器控制器，作用域结束必定归还菜单模型，后台请求始终只访问队列。
+    // Borrow the shared editor controller and always restore the menu model at scope exit; worker requests only access the queue.
+    struct ModelScope {
+        UiModel& menu;
+        UiModel& dialog;
+        ModelScope(UiModel& a, UiModel& b) : menu(a), dialog(b) { std::swap(menu, dialog); }
+        ~ModelScope() { std::swap(menu, dialog); }
+    } scope(m_model, m_dialogModel);
+    auto& input = OverlayInput::Instance();
+    const auto now = GetTickCount64();
+    if (m_model.multilineModal.active && !m_dialogExitStarted &&
+        (!request || request->handle != m_dialogHandle || !m_model.isEditingText)) {
+        m_dialogExitStarted = now;
+        m_dialogExitAlpha = ModalOpacity(now, m_dialogStarted, false);
+        m_model.isEditingText = false;
+        m_model.virtualKeyboard.active = false;
+        input.SetTextEditing(false);
+    }
+    if (m_dialogExitStarted && ModalOpacity(now, m_dialogExitStarted, true) == 0) {
+        m_model = {};
+        m_dialogHandle = 0;
+        m_dialogExitStarted = 0;
+        return;
+    }
+    const bool opening = !m_model.multilineModal.active;
+    if (opening) {
+        if (!request) return;
+        m_model = {};
+        m_dialogHandle = request->handle;
+        m_dialogStarted = now;
+        BeginTextEdit(request->initial_text, SIZE_MAX, request->style == DialogStyle::MultilineInput, false, false, true);
+        m_model.inputDialog = request->handle;
+        m_model.inputDialogMaxBytes = request->max_bytes;
+        m_model.multilineModal.active = true;
+        m_model.multilineModal.title_utf8 = request->title;
+    }
+    float clientW = width, clientH = height;
+    RECT client{};
+    if (const auto window = input.GetAttachedWindow(); window && GetClientRect(window, &client) && client.right > 0 && client.bottom > 0) {
+        clientW = float(client.right); clientH = float(client.bottom);
+    }
+    // [GameHTML] modalmessageview.html:49 .ui-scale-center-mid：输入弹窗共享菜单缩放和窗口坐标转换。
+    // [GameHTML] modalmessageview.html:49 .ui-scale-center-mid: input dialogs share menu scaling and client coordinate conversion.
+    auto vp = ComputeViewportMetrics(width, height, clientW, clientH);
+    const auto config = HostConfigStore::Instance().GetSnapshot();
+    const auto device = config.force_gamepad_ui ? InputDevice::Gamepad : input.GetActiveDevice();
+    auto actions = input.ConsumePendingActions();
+    auto mouse = input.GetMouseStateAndClearEvents();
+    mouse.x = vp.ScreenToVirtualX(mouse.x); mouse.y = vp.ScreenToVirtualY(mouse.y);
+    if (opening || m_dialogExitStarted) {
+        actions.clear(); mouse.leftClicked = mouse.rightClicked = false;
+        input.ConsumeTextEditEvents();
+    }
+    if (!m_dialogExitStarted) {
+        BuildVirtualKeyboardLayout(vp);
+        vp.keyboardInset = m_model.virtualKeyboard.active ? vp.viewH - m_model.virtualKeyboard.panelBounds.top : 0;
+        ComputeLayout(vp, device, language);
+        auto& modal = m_model.multilineModal;
+        if (!m_model.editingMultiline) {
+            // [GameCSS] templatecommon.css:2984,2994：600×45 单行槽嵌入现有消息横带，保留标题和底栏间距。
+            // [GameCSS] templatecommon.css:2984,2994: embed the 600x45 single-line well in the existing message ribbon with its title and footer spacing.
+            const float cx = vp.viewW * .5f;
+            const float top = (vp.ContentHeight() - 185) * .48f;
+            modal.panelBounds = {cx - 550, top, cx + 550, top + 185};
+            modal.editorBounds = {cx - 300, top + 66, cx + 300, top + 111};
+        }
+        // [GameHTML] modalmessage.thtml:51,57；[GameCSS] templatecommon.css:2972,2975：确认与取消复用 60px 操作栏。
+        // [GameHTML] modalmessage.thtml:51,57; [GameCSS] templatecommon.css:2972,2975: confirmation and cancellation reuse the 60px action strip.
+        modal.confirmation.button.label = Utf8ToWide(I18nManager::Instance().GetText("cmm_key_confirm", "Confirm"));
+        modal.confirmation.button.holdMs = 0;
+        modal.confirmation.approved = true;
+        const auto& panel = modal.panelBounds;
+        Widgets::LayoutKeyguidePair(m_theme, modal.confirmation.button, modal.cancelButton,
+            {panel.left, panel.bottom - 60, panel.right, panel.bottom});
+        modal.confirmBtnBounds = Widgets::KeyguideContentBounds(modal.confirmation.button);
+        modal.cancelBtnBounds = Widgets::KeyguideContentBounds(modal.cancelButton);
+        if (!opening) ProcessTextEditInput(vp, actions, mouse);
+    }
+    RenderContext ctx{};
+    ctx.dc = dc; ctx.dwrite = m_dwriteFactory; ctx.theme = &m_theme; ctx.model = &m_model;
+    ctx.viewport = vp; ctx.device = device; ctx.langCode = language; ctx.frameTick = now;
+    ctx.frozen = m_dialogExitStarted != 0 || !m_model.isEditingText;
+    if (!m_dialogExitStarted) m_dialogMouse = mouse;
+    ctx.mouseX = m_dialogMouse.x; ctx.mouseY = m_dialogMouse.y; ctx.mouseValid = m_dialogMouse.valid;
+    // [GameCSS] keyguide.css:317,327-329：输入弹窗也沿用 150ms 悬停展开，退出期间冻结当前进度。
+    // [GameCSS] keyguide.css:317,327-329: input dialogs also use the 150ms hover reveal and freeze progress during exit.
+    const auto& modal = m_model.multilineModal;
+    const int highlighted = !m_dialogMouse.valid ? -1 :
+        Widgets::HitTestKeyguide(modal.confirmation.button, m_dialogMouse.x, m_dialogMouse.y) ? 0 :
+        Widgets::HitTestKeyguide(modal.cancelButton, m_dialogMouse.x, m_dialogMouse.y) ? 1 : -1;
+    ctx.modalBtnAlpha = Widgets::UpdateKeyguideHighlight(highlighted,
+        m_dialogExitStarted ? m_dialogExitStarted : now, m_model.animLastModalBtn, m_model.modalBtnAnimTick);
+    ctx.forceShowCursor = config.force_gamepad_ui;
+    D2D1_MATRIX_3X2_F previous{};
+    dc->GetTransform(&previous);
+    dc->SetTransform(D2D1::Matrix3x2F::Scale(vp.scale, vp.scale) * D2D1::Matrix3x2F::Translation(vp.originX, vp.originY));
+    // [GameSeq] cd_seq_ui_modalmessage_appear.paseq：沿用消息弹窗淡入淡出，只在过渡时创建一个合成层。
+    // [GameSeq] cd_seq_ui_modalmessage_appear.paseq: reuse message fades with one composition layer only during transitions.
+    const float alpha = m_dialogExitStarted ? ModalOpacity(now, m_dialogExitStarted, true, m_dialogExitAlpha) : ModalOpacity(now, m_dialogStarted, false);
+    Widgets::RenderModalBackdrop(ctx, alpha);
+    if (alpha < 1) dc->PushLayer(D2D1::LayerParameters(D2D1::InfiniteRect(), nullptr, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+        D2D1::Matrix3x2F::Identity(), alpha), nullptr);
+    Widgets::RenderMultilineEditModal(ctx);
+    if (m_model.isEditingText) {
+        if (m_model.virtualKeyboard.active) Widgets::RenderVirtualKeyboard(ctx);
+        Widgets::RenderImeCandidatePopup(ctx);
+    }
+    if (alpha < 1) dc->PopLayer();
+    Widgets::RenderCursor(ctx);
+    dc->SetTransform(previous);
 }
 }

@@ -1,7 +1,7 @@
 #pragma once
 #include "crimson_mod_menu_api.h"
-// 启停查询入口与主表分开导出，封装头统一引用。
-// Enable query entry points are exported separately from the main table and referenced by the wrapper.
+// 兼容旧导出声明；当前 C++ 操作全部使用连接的统一函数表。
+// Preserve legacy declarations; current C++ operations all use the connected unified table.
 #include "crimson_mod_menu_enable_api.h"
 // v1 的纯数据构造与绑定辅助函数，不依赖宿主导出解析。
 // Pure v1 data builders and binding helpers, independent of host export resolution.
@@ -532,6 +532,15 @@ inline bool LoadApi(CrimsonModMenuApiV1& out, HMODULE host = detail::HostModule(
     if (api.struct_size >= offsetof(CrimsonModMenuApiV1,ui_sound_event_name) + sizeof(api.ui_sound_event_name) && !api.ui_sound_event_name) return false;
     if (api.struct_size >= offsetof(CrimsonModMenuApiV1,update_toast) + sizeof(api.update_toast) && !api.update_toast) return false;
     if (api.struct_size >= offsetof(CrimsonModMenuApiV1,dismiss_toast) + sizeof(api.dismiss_toast) && !api.dismiss_toast) return false;
+    if (api.struct_size >= offsetof(CrimsonModMenuApiV1,set_item_tooltip) + sizeof(api.set_item_tooltip) && !api.set_item_tooltip) return false;
+    if (api.struct_size >= offsetof(CrimsonModMenuApiV1,show_knowledge_popup) + sizeof(api.show_knowledge_popup) && !api.show_knowledge_popup) return false;
+    if (api.struct_size >= offsetof(CrimsonModMenuApiV1,set_item_radial) + sizeof(api.set_item_radial) && !api.set_item_radial) return false;
+    if (api.struct_size >= offsetof(CrimsonModMenuApiV1,show_input_dialog) + sizeof(api.show_input_dialog) && !api.show_input_dialog) return false;
+    if (api.struct_size >= offsetof(CrimsonModMenuApiV1,show_multiline_input_dialog) + sizeof(api.show_multiline_input_dialog) && !api.show_multiline_input_dialog) return false;
+    if (api.struct_size >= offsetof(CrimsonModMenuApiV1,open_custom_page_ex) + sizeof(api.open_custom_page_ex) && !api.open_custom_page_ex) return false;
+    if (api.struct_size >= offsetof(CrimsonModMenuApiV1,is_mod_enabled) + sizeof(api.is_mod_enabled) && !api.is_mod_enabled) return false;
+    if (api.struct_size >= offsetof(CrimsonModMenuApiV1,set_enabled_listener) + sizeof(api.set_enabled_listener) && !api.set_enabled_listener) return false;
+    if (api.struct_size >= offsetof(CrimsonModMenuApiV1,set_discard_callback) + sizeof(api.set_discard_callback) && !api.set_discard_callback) return false;
     std::memset(reinterpret_cast<unsigned char*>(&api)+api.struct_size,0,sizeof(api)-api.struct_size);
     out = api;
     return true;
@@ -590,17 +599,17 @@ inline bool GetStoredValue(const char* mod_id, const char* tab, const char* item
     return ReadStoredValue(api.get_stored_value,mod_id,tab,item,value,text);
 }
 
-// 启停入口由宿主导出；缺失时按旧版宿主处理，模组不启用该功能。
-// The host exports the enable entry points; when missing the host is older and the mod skips the feature.
+// 启停能力来自指定宿主的统一函数表，较短的旧表按不支持处理。
+// Enable capability comes from the selected host table; shorter older tables report it unavailable.
 inline bool HasEnableSwitch(HMODULE host = detail::HostModule()) {
-    return host && GetProcAddress(host, "CrimsonModMenu_IsModEnabled") &&
-        GetProcAddress(host, "CrimsonModMenu_SetEnabledListener");
+    CrimsonModMenuApiV1 api{};
+    return LoadApi(api, host) && CRIMSON_API_HAS(api, is_mod_enabled) && CRIMSON_API_HAS(api, set_enabled_listener);
 }
 
 class Client {
 public:
     bool Connect(HMODULE host = detail::HostModule()) { return LoadApi(api_,host); }
-    bool HasEnableSwitch() const { return v1::HasEnableSwitch(); }
+    bool HasEnableSwitch() const { return CRIMSON_API_HAS(api_, is_mod_enabled) && CRIMSON_API_HAS(api_, set_enabled_listener); }
     explicit operator bool() const noexcept { return api_.register_mod != nullptr; }
     const CrimsonModMenuApiV1& Api() const noexcept { return api_; }
     bool HasHotkeys() const noexcept { return api_.set_hotkey_listener && api_.set_hotkey_enabled; }
@@ -728,6 +737,15 @@ public:
         return Api().open_custom_page && Api().open_custom_page(id_.c_str(), page, &callbacks, user);
     }
     bool ClosePage() const { return Api().close_custom_page && Api().close_custom_page(id_.c_str()); }
+    bool OpenPage(const char* page, const CrimsonCustomPageOptions& options) const {
+        return CRIMSON_API_HAS(Api(), open_custom_page_ex) && Api().open_custom_page_ex(id_.c_str(), page, &options);
+    }
+    CrimsonDialogHandle ShowInputDialog(const CrimsonInputDialogOptions& options) const {
+        return CRIMSON_API_HAS(Api(), show_input_dialog) ? Api().show_input_dialog(id_.c_str(), &options) : 0;
+    }
+    CrimsonDialogHandle ShowMultilineInputDialog(const CrimsonInputDialogOptions& options) const {
+        return CRIMSON_API_HAS(Api(), show_multiline_input_dialog) ? Api().show_multiline_input_dialog(id_.c_str(), &options) : 0;
+    }
     bool GetVisibleItems(CrimsonVisibleItemInfo* items, uint32_t capacity, uint32_t* total) const {
         return Api().get_visible_items && Api().get_visible_items(id_.c_str(), items, capacity, total);
     }
@@ -741,10 +759,13 @@ public:
     }
     // 启停状态由宿主保存；旧版宿主或缺省返回行为按未禁用处理。
     // The host stores the enable state; older hosts or failures report an enabled mod.
-    bool IsEnabled() const { return CrimsonModMenu_IsModEnabled(id_.c_str()) != 0; }
+    bool IsEnabled() const { return !CRIMSON_API_HAS(Api(), is_mod_enabled) || Api().is_mod_enabled(id_.c_str()) != 0; }
     bool SetEnabledListener(CrimsonModEnabledChangedFn fn, void* user_data,
                             uint32_t flags = CRIMSON_MOD_ENABLE_DEFAULT) const {
-        return CrimsonModMenu_SetEnabledListener(id_.c_str(), fn, user_data, flags) != 0;
+        return CRIMSON_API_HAS(Api(), set_enabled_listener) && Api().set_enabled_listener(id_.c_str(), fn, user_data, flags) != 0;
+    }
+    bool SetDiscardCallback(CrimsonModDiscardChangesFn callback, void* user_data = nullptr) const {
+        return CRIMSON_API_HAS(Api(), set_discard_callback) && Api().set_discard_callback(id_.c_str(), callback, user_data) != 0;
     }
     bool CloseDialog(CrimsonDialogHandle dialog) const {
         return Api().close_dialog && Api().close_dialog(id_.c_str(), dialog);

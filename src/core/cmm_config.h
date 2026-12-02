@@ -15,6 +15,7 @@ namespace cmm {
 // 手柄图标外观独立于输入设备与按键绑定，默认沿用 Xbox。
 // Gamepad icon appearance is independent of the input device and bindings, defaulting to Xbox.
 enum class GamepadIconStyle { Xbox, PlayStation };
+enum class MenuBackgroundMode { Automatic, Menu, Gameplay };
 
 // 稳定收藏身份；整个模组和单个控件分别作为独立快捷入口。
 // Stable favorite identity; whole mods and individual controls form separate shortcuts.
@@ -26,6 +27,11 @@ struct RadialEntry {
 // 宿主自身配置（通过后台线程异步读写 CrimsonModMenu.ini，绝不在游戏线程执行磁盘 I/O）
 // Host's own config (read/written asynchronously via a background thread; never do disk I/O on the game thread)
 struct HostConfig {
+    // 不透明度是原生背景强度的百分比；自动模式只切换背景，不覆盖玩家保存的值。
+    // Opacity is a percentage of the native backdrop strength; automatic mode switches backgrounds without overwriting saved values.
+    MenuBackgroundMode menu_background = MenuBackgroundMode::Automatic;
+    unsigned menu_background_opacity = 100;
+    unsigned radial_background_opacity = 100;
     // 内嵌音效使用独立音量，百分比 0 至 100；0 为静音。
     // Embedded audio has independent volume, from 0 through 100 percent; zero mutes it.
     unsigned ui_sound_volume = 100;
@@ -113,6 +119,9 @@ public:
     bool ToastsEnabled() const noexcept;
     void UpdateAutoSave(bool enabled);
     void UpdateUiSoundVolume(unsigned percent);
+    void UpdateMenuBackground(MenuBackgroundMode mode);
+    void UpdateMenuBackgroundOpacity(unsigned percent);
+    void UpdateRadialBackgroundOpacity(unsigned percent);
     void UpdateForceGamepadUi(bool enabled);
     void UpdateForceVirtualKeyboard(bool enabled);
     void UpdateVirtualGamepadOverlay(bool enabled);

@@ -707,8 +707,8 @@ typedef void (*CrimsonModOnButtonClickedFn)(const char* tab_key, const char* ite
 // 恢复默认设置时通知模组
 // Notify the mod when defaults are restored
 typedef void (*CrimsonModResetDefaultsFn)(const char* tab_key, void* user_data);
-// 完整配置保存回调（用户请求保存时下发全量配置条目）
-// Full config save callback (all config entries are sent when the user requests a save)
+// 保存快照仅含已加载、非模组托管页签中的可保存条目；在回调内复制并合并到模组完整配置。
+// Save snapshots contain eligible values from loaded, host-managed tabs; copy and merge them into the complete mod configuration.
 typedef void (*CrimsonModSaveConfigFn)(const CrimsonModConfigEntry* entries, uint32_t entry_count, void* user_data);
 
 // 自绘配置行生命周期回调
@@ -781,8 +781,8 @@ typedef struct CrimsonModRegistration {
     // 恢复默认的回调
     // Reset-to-defaults callback
     CrimsonModResetDefaultsFn    reset_defaults;
-    CrimsonModSaveConfigFn       on_save_config;     // 完整配置列表保存回调（用户请求保存时下发全量配置）
-                                                      // Full config save callback (all entries sent when the user requests a save)
+    CrimsonModSaveConfigFn       on_save_config;     // 已加载普通页签的保存快照；模组负责合并完整配置
+                                                      // Save snapshot of loaded ordinary tabs; the mod merges its complete configuration
     // 自绘行进入回调
     // Custom row enter callback
     CrimsonModCustomRowEnterFn   on_custom_row_enter;
@@ -876,6 +876,66 @@ typedef struct CrimsonDialogOptions {
     CrimsonDialogResultFn on_result;
     void* user_data;
 } CrimsonDialogOptions;
+
+// 输入弹窗在提交时复制 UTF-8 文本；回调在渲染线程执行，text 只在回调期间有效。
+// Input dialogs copy UTF-8 text on submission; callbacks run on the render thread and text is valid only during the callback.
+// YES 返回确认文本；NO 与 CANCELLED 返回空指针。卸载前注销模组，禁止在回调中卸载。
+// YES returns accepted text; NO and CANCELLED return null. Unregister before unloading and never unload inside a callback.
+// 在回调外注销会等待已开始的弹窗结果回调；回调不得等待正在注销的工作线程。
+// Unregister outside callbacks waits for active dialog results; callbacks must not wait for a worker that is unregistering.
+typedef void (*CrimsonInputDialogResultFn)(CrimsonDialogHandle dialog, CrimsonDialogResult result, const char* text, void* user_data);
+typedef struct CrimsonInputDialogOptions {
+    uint32_t struct_size;
+    const char* title;
+    const char* initial_text;
+    // UTF-8 字节上限，不含终止符；0 使用单行 128、多行 4096，最大 131072。
+    // UTF-8 byte limit excluding the terminator; zero uses 128 for single line or 4096 for multiline, maximum 131072.
+    uint32_t max_bytes;
+    uint32_t reserved;
+    CrimsonInputDialogResultFn on_result;
+    void* user_data;
+} CrimsonInputDialogOptions;
+
+// 透明页面省略宿主全屏背景与页面底板；保留返回导航和模态输入隔离。
+// Transparent pages omit the host full-screen backdrop and page sheet while retaining back navigation and modal input isolation.
+typedef enum CrimsonCustomPageFlags {
+    CRIMSON_PAGE_DEFAULT = 0,
+    CRIMSON_PAGE_TRANSPARENT = 1
+} CrimsonCustomPageFlags;
+typedef struct CrimsonCustomPageOptions {
+    uint32_t struct_size;
+    uint32_t flags;
+    CrimsonModCustomPageCallbacks callbacks;
+    void* user_data;
+} CrimsonCustomPageOptions;
+
+// 玩家可在模组列表中统一启停模组；宿主停止绘制其叠加层、派发其热键并隐藏其设置，模组自身负责停止游戏内效果。
+// Players switch mods in the list; the host stops overlays, hotkeys and settings, while each mod stops its own gameplay effects.
+enum CrimsonModEnableFlags {
+    CRIMSON_MOD_ENABLE_DEFAULT = 0,
+    // 模组无法在运行中启停：切换只保存选择，重启游戏后生效，期间不调用监听。
+    // The mod cannot switch at runtime: toggling only stores the choice, it applies after restarting the game, and the listener is not called meanwhile.
+    CRIMSON_MOD_ENABLE_REQUIRES_RESTART = 1
+};
+
+// 回调在宿主渲染线程、注册表锁外执行，受回调超时监视；enabled 为 1 表示启用，0 表示禁用。
+// The callback runs on the host render thread outside registry locks under the callback watchdog; enabled is 1 for enabled and 0 for disabled.
+typedef void (*CrimsonModEnabledChangedFn)(void* user_data, int enabled);
+// 返回 1 表示启用，0 表示禁用，-1 表示参数无效；未注册的 ID 返回保存的选择，便于注册前决定是否安装功能。
+// Returns 1 when enabled, 0 when disabled and -1 for an invalid argument; an unregistered ID reports the stored choice so a mod can decide before registering.
+typedef int (*CrimsonModMenuIsModEnabledFn)(const char* mod_id);
+// 模组须已注册；空回调清除监听，flags 始终设置重启策略。成功返回 1，模组不存在、标志未知或 ID 无效返回 0。
+// The mod must be registered; a null callback clears the listener and flags always set the restart policy. Returns 1 on success, otherwise 0.
+typedef int (*CrimsonModMenuSetEnabledListenerFn)(const char* mod_id, CrimsonModEnabledChangedFn on_changed,
+                                                  void* user_data, uint32_t flags);
+// 放弃通知包含全部普通页签键（包括未加载页签），借用数据仅在回调内有效；模组从已保存状态恢复这些页签。
+// Discard receives all ordinary tab keys, including unloaded tabs, borrowed for the callback; restore these tabs from saved state.
+// 渲染线程调用，返回 1 表示恢复成功；0、异常或超时保留待保存状态。不要读写文件或等待注销线程。
+// Runs on the render thread; return 1 on restoration, while zero, exceptions or timeout retain pending edits. Avoid file I/O and waiting for unregister.
+typedef int (*CrimsonModDiscardChangesFn)(const char* const* tab_keys, uint32_t tab_count, void* user_data);
+// 空回调移除监听；替换、移除和注销等待当前放弃回调，回调外返回后可释放旧用户状态。
+// A null callback removes the listener; replacement, removal and unregister wait for active discards, allowing old state release after returning outside callbacks.
+typedef int (*CrimsonModMenuSetDiscardCallbackFn)(const char* mod_id, CrimsonModDiscardChangesFn callback, void* user_data);
 
 // 知识弹窗图片使用顶行优先、非预乘 RGBA8；宿主在返回前复制像素，因此像素缓冲区可立即释放。
 // Knowledge popup images use top-down straight RGBA8; the host copies pixels before returning, so the buffer can be released immediately.
@@ -1297,6 +1357,16 @@ typedef struct CrimsonModMenuApiV1 {
     // 轮盘条目标志同样追加在表尾，旧版较短函数表按 struct_size 继续可用。
     // Radial item flags also append at the table tail so older shorter tables stay usable through struct_size.
     CrimsonModMenuSetItemRadialFn set_item_radial;
+    // 新功能仅追加在统一表尾；通过 CRIMSON_API_HAS 检查宿主能力。
+    // New features append only to the unified table; check host support with CRIMSON_API_HAS.
+    CrimsonDialogHandle (*show_input_dialog)(const char* mod_id, const CrimsonInputDialogOptions* options);
+    CrimsonDialogHandle (*show_multiline_input_dialog)(const char* mod_id, const CrimsonInputDialogOptions* options);
+    int (*open_custom_page_ex)(const char* mod_id, const char* page_id, const CrimsonCustomPageOptions* options);
+    // 启停与放弃通知使用同一函数表；既有成员偏移与注册结构保持不变。
+    // Enable and discard operations use the same table, preserving existing offsets and the registration structure.
+    CrimsonModMenuIsModEnabledFn is_mod_enabled;
+    CrimsonModMenuSetEnabledListenerFn set_enabled_listener;
+    CrimsonModMenuSetDiscardCallbackFn set_discard_callback;
 } CrimsonModMenuApiV1;
 
 #define CRIMSON_MOD_MENU_API_V1_BASE_SIZE ((uint32_t)offsetof(CrimsonModMenuApiV1, set_tab_actions))

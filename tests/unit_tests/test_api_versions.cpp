@@ -102,6 +102,15 @@ int TestApiClientNegotiation() {
     // 模拟宿主声明完整表但遗漏任意一个功能，客户端必须拒绝并清零。
     // Simulate a host advertising a complete table but omitting any operation; the client must reject and clear it.
 #define MISSING_MEMBER(member) do { auto bad=source; bad.member=nullptr; configure(&bad,5); api=source; API_EXPECT(!crimson::LoadApi(api,fixture.module) && !api.register_mod && !api.ui_sound_event_name); } while(false)
+    MISSING_MEMBER(set_item_tooltip);
+    MISSING_MEMBER(show_knowledge_popup);
+    MISSING_MEMBER(set_item_radial);
+    MISSING_MEMBER(is_mod_enabled);
+    MISSING_MEMBER(set_enabled_listener);
+    MISSING_MEMBER(set_discard_callback);
+    MISSING_MEMBER(show_input_dialog);
+    MISSING_MEMBER(show_multiline_input_dialog);
+    MISSING_MEMBER(open_custom_page_ex);
     MISSING_MEMBER(register_mod);
     MISSING_MEMBER(unregister_mod);
     MISSING_MEMBER(set_binding_filter);
@@ -150,6 +159,22 @@ int TestApiClientNegotiation() {
     MISSING_MEMBER(update_toast);
     MISSING_MEMBER(dismiss_toast);
 #undef MISSING_MEMBER
+    // 每个历史前缀只校验所覆盖的字段，尾部清零；显式模块的启停操作只使用其返回表。
+    // Historical prefixes validate covered fields and clear the tail; explicit modules use only enable operations from their returned table.
+    for (uint32_t size = 200; size <= sizeof(source); size += 8) {
+        auto prefix = source; prefix.struct_size = size;
+        configure(&prefix, 5);
+        API_EXPECT(client.Connect(fixture.module) && client.Api().struct_size == size);
+        API_EXPECT(client.HasEnableSwitch() == (size >= 448));
+    }
+    auto selected = source;
+    selected.is_mod_enabled = [](const char*) -> int { return 0; };
+    selected.set_enabled_listener = [](const char*, CrimsonModEnabledChangedFn, void*, uint32_t flags) -> int { return flags == 1; };
+    configure(&selected, 5);
+    API_EXPECT(client.Connect(fixture.module) && client.HasEnableSwitch());
+    crimson::Mod selectedMod(client, "selected_host");
+    API_EXPECT(!selectedMod.IsEnabled() && selectedMod.SetEnabledListener(nullptr, nullptr, 1));
+    API_EXPECT(!selectedMod.SetEnabledListener(nullptr, nullptr, 0));
     configure(&source, 5);
     API_EXPECT(client.Connect(fixture.module));
     API_EXPECT(client.HasHotkeys() && client.HasAudio());
@@ -160,6 +185,8 @@ int TestApiClientNegotiation() {
         API_EXPECT(client.Api().struct_size==CRIMSON_MOD_MENU_API_V1_BASE_SIZE);
         API_EXPECT(!client.Api().show_toast && !client.Api().ui_sound_event_name && !client.Api().dismiss_toast);
         crimson::Mod oldMod(client,"old_host");
+        API_EXPECT(!client.HasEnableSwitch() && oldMod.IsEnabled() && !oldMod.SetEnabledListener(nullptr, nullptr));
+        API_EXPECT(!oldMod.SetDiscardCallback(nullptr));
         CrimsonToast toast=CrimsonToastDefaults(); toast.message="unavailable";
         API_EXPECT(!oldMod.ShowToast(toast) && !oldMod.EnableHostPersistence() && !oldMod.UpdateToast(1,toast) && !oldMod.DismissToast(1));
     }

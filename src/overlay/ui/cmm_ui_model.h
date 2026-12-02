@@ -630,6 +630,10 @@ struct UiModel {
     // 文本行内编辑状态（支持单行 / 多行、数字、日期/时间、光标、选区、IME 组合串）
     // Inline text-editing state (single/multi-line, numeric, date/time, caret, selection, IME composition string)
     bool                            isEditingText = false;
+    // 独立输入弹窗复用编辑器；长度上限来自已复制的请求。
+    // Standalone input dialogs reuse the editor; the copied request supplies the byte limit.
+    CrimsonDialogHandle             inputDialog = 0;
+    std::size_t                     inputDialogMaxBytes = 0;
     bool                            editingMultiline = false;
     bool                            editingNumeric = false;
     std::size_t                     editingRowIndex = SIZE_MAX;

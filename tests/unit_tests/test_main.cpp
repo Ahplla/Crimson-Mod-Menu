@@ -557,6 +557,7 @@ int TestHostConfigPersistence() {
     const auto defaults = store.Load();
     CMM_EXPECT(defaults.gamepad_icon_style == cmm::GamepadIconStyle::Xbox);
     CMM_EXPECT(defaults.toasts_enabled && store.ToastsEnabled());
+    CMM_EXPECT(defaults.menu_background == cmm::MenuBackgroundMode::Automatic && defaults.menu_background_opacity == 100 && defaults.radial_background_opacity == 100);
     CMM_EXPECT(defaults.toggle_key == "F5" && defaults.gamepad_toggle == "Back,LeftShoulder");
     store.ResetDefaults();
     store.UpdateLanguageOverride("jpn");
@@ -566,6 +567,11 @@ int TestHostConfigPersistence() {
     store.UpdateAutoSave(false);
     store.UpdateForceVirtualKeyboard(true);
     store.UpdateUiSoundVolume(37);
+    store.UpdateMenuBackground(cmm::MenuBackgroundMode::Gameplay);
+    store.UpdateMenuBackgroundOpacity(35);
+    store.UpdateRadialBackgroundOpacity(0);
+    store.UpdateMenuBackgroundOpacity(101);
+    store.UpdateRadialBackgroundOpacity(UINT_MAX);
     store.UpdateToastsEnabled(false);
     CMM_EXPECT(store.SaveNow());
 
@@ -580,6 +586,7 @@ int TestHostConfigPersistence() {
     CMM_EXPECT(store.GetGamepadIconStyle() == cmm::GamepadIconStyle::PlayStation);
     CMM_EXPECT(reloaded.auto_save == false);
     CMM_EXPECT(reloaded.ui_sound_volume == 37);
+    CMM_EXPECT(reloaded.menu_background == cmm::MenuBackgroundMode::Gameplay && reloaded.menu_background_opacity == 35 && reloaded.radial_background_opacity == 0);
     CMM_EXPECT(!reloaded.toasts_enabled && !store.ToastsEnabled());
     CMM_EXPECT(reloaded.force_virtual_keyboard && !reloaded.force_gamepad_ui);
 
@@ -2638,22 +2645,14 @@ int TestNewControlsAndFileBrowser() {
     }));
     CMM_EXPECT((model.fileBrowser.upBtnBounds.left+model.fileBrowser.upBtnBounds.right)*0.5f == model.fileBrowser.listBounds.left+38.5f);
     CMM_EXPECT(model.fileBrowser.pathBounds.left > model.fileBrowser.upBtnBounds.right && model.fileBrowser.pathBounds.right == model.fileBrowser.listBounds.right);
-    // 路径编辑支持粘贴长 Unicode 路径、相对目录、取消和无效目录，不提交文件选择。
-    // Path editing supports pasted long Unicode paths, relative directories, cancellation and invalid directories without submitting a file selection.
-    // EmptyClipboard 后 SetClipboardData 需要有效所有者；测试使用独立消息窗口。
-    // SetClipboardData needs a valid owner after EmptyClipboard; use a dedicated message window in this test.
-    struct ClipboardOwner {
-        HWND window = CreateWindowExW(0, L"STATIC", L"CMM clipboard test", 0, 0, 0, 1, 1,
-            HWND_MESSAGE, nullptr, GetModuleHandleW(nullptr), nullptr);
-        ~ClipboardOwner() { if (window) DestroyWindow(window); }
-    } clipboardOwner;
-    CMM_EXPECT(clipboardOwner.window != nullptr);
+    // 模拟键盘输入验证长 Unicode 路径、相对目录、取消和无效目录，不访问系统剪贴板。
+    // Simulate keyboard input to verify long Unicode paths, relative directories, cancellation and invalid directories without accessing the system clipboard.
     auto replacePath=[&](const std::wstring& path) {
-        if (!cmm::OverlayInput::WriteClipboardUtf8(clipboardOwner.window,cmm::ui::WideToUtf8(path.c_str()))) return false;
         input.HandleWin32Message(nullptr,WM_KEYDOWN,VK_CONTROL,0);
         input.HandleWin32Message(nullptr,WM_KEYDOWN,'A',0);
-        input.HandleWin32Message(nullptr,WM_KEYDOWN,'V',0);
+        input.HandleWin32Message(nullptr,WM_KEYUP,'A',0);
         input.HandleWin32Message(nullptr,WM_KEYUP,VK_CONTROL,0);
+        for (const wchar_t character : path) input.HandleWin32Message(nullptr,WM_CHAR,character,0);
         return renderOnce();
     };
     CMM_EXPECT(click(model.fileBrowser.pathBounds) && input.IsTextEditing() && model.fileBrowser.editingPath);
@@ -3023,6 +3022,8 @@ int TestCallbackWatchdog();
 int TestCallbackTimeoutConfig();
 int TestHotkeyListeners();
 int TestUiAudio();
+int TestGameSession();
+int TestDiscardChanges();
 int TestUiAudioDevice();
 int TestPresentBackendBackBufferLifetime();
 int TestSdkCompatibility();
@@ -3045,6 +3046,11 @@ int main() {
         return result;
     }
     if (RunPreparedTest(TestUiAudio) != 0) return 1;
+    if (std::getenv("CMM_TEST_DIALOGS_ONLY")) {
+        if (RunPreparedTest(TestApiVersionNegotiation) != 0 || RunPreparedTest(TestApiClientNegotiation) != 0 ||
+            RunPreparedTest(TestGameSession) != 0) return 1;
+        return RunPreparedTest(TestModDialogs);
+    }
     if (std::getenv("CMM_TEST_AUDIO_DEVICE")) return RunPreparedTest(TestUiAudioDevice);
     if (std::getenv("CMM_TEST_HOTKEYS_ONLY")) {
         if (RunPreparedTest(TestApiVersionNegotiation) != 0) return 1;
@@ -3067,6 +3073,8 @@ int main() {
     if (RunPreparedTest(TestApiVersionNegotiation) != 0) return 1;
     if (RunPreparedTest(TestApiClientNegotiation) != 0) return 1;
     if (RunPreparedTest(TestApiOperations) != 0) return 1;
+    if (RunPreparedTest(TestDiscardChanges) != 0) return 1;
+    if (RunPreparedTest(TestGameSession) != 0) return 1;
     if (RunPreparedTest(TestHotkeyListeners) != 0) return 1;
     if (RunPreparedTest(TestModDialogs) != 0) return 1;
     if (RunPreparedTest(TestRestartRequired) != 0) return 1;

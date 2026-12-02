@@ -64,7 +64,7 @@ on_save_config receives entries, entry_count, and user_data. Each CrimsonModConf
 
 The snapshot includes eligible settings from currently loaded tabs. Eligible items are writable settings with persistent values. Buttons, empty rows, descriptive text, custom rows, and items marked read_only are excluded. Hidden writable settings in loaded tabs can still participate.
 
-Merge the supplied entries into your complete mod configuration, then persist that configuration. This preserves settings belonging to tabs the player has yet to visit. Copy the snapshot before passing it to a background save task.
+Merge the supplied entries into your complete working configuration, then persist that complete configuration, including changes already made by reset_defaults. This preserves settings belonging to tabs the player has yet to visit. Copy the snapshot before passing it to a background save task.
 
 The callback returns void. Provide any desired save status or error feedback through a status item or [dialog](Dialogs.md).
 
@@ -89,10 +89,39 @@ This property is additive within API v1 and registration ABI 1. Existing descrip
 
 ## Restoring defaults
 
-Supply reset_defaults to restore the mod's values for the requested tab. A null tab_key represents all tabs. Keep the query response consistent with the restored state.
+Supply reset_defaults to restore the mod's working values for the requested tab. A null tab_key represents all ordinary tabs. When some tabs use mod managed saving, a global reset calls reset_defaults separately for each ordinary tab and skips managed tabs. Reset can therefore affect tabs whose content has never loaded. Keep the query response consistent with the restored state.
+
+Reset changes the working configuration and marks changes pending; it does not itself write the mod's INI. The next save snapshot can omit reset values from unloaded tabs. Persist the complete working configuration after merging the supplied entries, or an unloaded tab can silently retain an old saved value. Keep a separate last successfully saved configuration so Discard can reverse a reset as well as ordinary edits.
 
 When reset_defaults is omitted, the host restores eligible loaded items to their default_value and sends corresponding on_setting_changed notifications. Mark informational content read_only to keep reset behavior focused on editable settings.
 
 ## Refreshing presentation
 
 Use refresh when the next content query should rebuild a view. Use update_item to replace an existing loaded item, and update_tab_content to supply complete replacement content for a known tab. [Updates](Updates.md) explains the timing and scope of each operation.
+
+## Discarding changes
+
+Without a discard callback, the native Discard action clears the menu's pending changes and reloads ordinary tab content. It does not restore a mod's own variables or INI. A live value still held by the mod can therefore appear again when the tab reloads. Host persistence reapplies its own saved values when content loads; mods with their own files should supply the callback below or own their Apply and Discard workflow.
+
+set_discard_callback takes mod_id, callback and user_data. Register it after registering the mod and before editing. It returns 1 when installed, replaced or removed; zero means an invalid identity, an unregistered mod or an unusable callback. Pass a null callback to remove it. Replacing the mod registration clears this callback, so install it again after re-registration. Content refresh retains it.
+
+| Callback argument | Meaning |
+| --- | --- |
+| tab_keys | Borrowed array of ordinary tab identities, including tabs whose content has not loaded; excludes the homepage and mod managed tabs |
+| tab_count | Number of identities in the array |
+| user_data | Owned state supplied when installing the callback |
+| Return | Exactly 1 after restoring all supplied tabs; other values report failure |
+
+The callback runs once on the render thread when native Discard processes pending changes, before ordinary content is invalidated. Restore only the supplied tabs from the last successfully saved configuration and reapply their live effects. Copy any borrowed data needed later. Keep this callback short and use an in-memory saved snapshot; file reads and writes belong on a worker.
+
+Success clears the pending state and refreshes ordinary tabs. Failure, an exception or a callback timeout keeps pending changes and leaves the player in the detail page. Report failure through your own status or dialog. Return failure before modifying state when restoration cannot complete, so a partial rollback does not leave inconsistent values. A discard with no pending changes does not call the callback. Recursive discard of the same mod is rejected.
+
+Removing or replacing this callback and unregistering from outside callbacks wait for a currently executing discard callback. Never wait inside it for a worker that is doing one of those operations. Keep state and module lifetime valid until removal completes; other callback types still need their own [shutdown coordination](Safety.md). Never unload from a callback.
+
+Check CRIMSON_API_HAS(api, set_discard_callback) before depending on this behavior. The C++ equivalent is Mod::SetDiscardCallback(callback, user). This member preserves API v1 and registration ABI v1.
+
+## Explicit Apply and Discard
+
+For a workflow that requires successful disk persistence before declaring changes saved, use set_tab_managed immediately after registration. Maintain a complete saved configuration and a separate draft, and implement explicit Apply and Discard through [tab actions](Actions-and-Layout.md#tabs-managed-by-the-mod) or standalone button rows. Apply validates the draft and queues an owned configuration for atomic INI replacement. Advance the saved snapshot only after the write succeeds; show failures and keep the draft available for retry. Discard restores the draft and any preview effects from the saved snapshot. Stop new requests and drain the worker before releasing state.
+
+Managed tabs continue to receive on_setting_changed, but stay outside native Save, Reset and Discard handling. The new discard callback receives only ordinary tabs. AutoSave commits ordinary changes as they occur, so later Discard restores the most recent successful save. A void on_save_config callback is a save request, not an acknowledgement of asynchronous disk success; the mod reports failures and owns that distinction. See [External INI workflow](External-INI.md) for a complete state and callback example.

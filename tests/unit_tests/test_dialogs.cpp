@@ -5,8 +5,12 @@
 #include "overlay/cmm_overlay.h"
 #include "overlay/cmm_overlay_renderer.h"
 #include "overlay/cmm_overlay_assets.h"
+#include "core/cmm_config.h"
+#include "overlay/ui/cmm_ui_widgets.h"
 #include <wrl/client.h>
 #include <thread>
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -131,6 +135,33 @@ int TestModDialogs() {
     DIALOG_CHECK(!mod.ShowDialog(options));
     registry.ClearDialogs();
 
+    // 注销必须等待正在运行的输入结果回调，避免调用方随后释放 user_data 造成悬空访问。
+    // Unregister must wait for an active input result callback before callers can safely release user_data.
+    struct BlockingResult { std::atomic<bool> entered{false}, release{false}; } blocking;
+    CrimsonInputDialogOptions blockingOptions{};
+    blockingOptions.struct_size = sizeof(blockingOptions);
+    blockingOptions.title = "Lifetime";
+    blockingOptions.user_data = &blocking;
+    blockingOptions.on_result = [](CrimsonDialogHandle, CrimsonDialogResult, const char*, void* user) {
+        auto& state = *static_cast<BlockingResult*>(user);
+        state.entered = true;
+        while (!state.release.load()) std::this_thread::yield();
+    };
+    const auto blockingHandle = mod.ShowInputDialog(blockingOptions);
+    DIALOG_CHECK(blockingHandle && registry.CompleteInputDialog(blockingHandle, CRIMSON_DIALOG_YES, "owned"));
+    std::thread dispatch([&] { registry.DispatchDialogResults(); });
+    const auto callbackDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (!blocking.entered.load() && std::chrono::steady_clock::now() < callbackDeadline) std::this_thread::yield();
+    std::atomic<bool> removing{false}, removed{false};
+    std::thread remove([&] { removing = true; removed = mod.Unregister(); });
+    while (!removing.load()) std::this_thread::yield();
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    const bool waitedForCallback = !removed.load();
+    blocking.release = true;
+    dispatch.join(); remove.join();
+    DIALOG_CHECK(blocking.entered && waitedForCallback && removed && !registry.HasDialogWork());
+    DIALOG_CHECK(mod.Register());
+
     DIALOG_CHECK(SUCCEEDED(CoInitializeEx(nullptr, COINIT_MULTITHREADED)));
     ComPtr<IWICImagingFactory> wic;
     ComPtr<IWICBitmap> bitmap;
@@ -154,6 +185,16 @@ int TestModDialogs() {
         if (overlay.IsOpen()) renderer.RenderFrame(target.Get(), 1920, 1080, "eng");
         controller.RenderDialog(target.Get(), 1920, 1080, "eng");
         return SUCCEEDED(target->EndDraw());
+    };
+    auto saveInputFrame = [&](const wchar_t* name) {
+        if (!std::getenv("CMM_DUMP_FRAMES")) return true;
+        const auto directory = std::filesystem::current_path() / L"build";
+        std::filesystem::create_directories(directory);
+        ComPtr<IWICStream> stream; ComPtr<IWICBitmapEncoder> encoder; ComPtr<IWICBitmapFrameEncode> frame;
+        return SUCCEEDED(wic->CreateStream(&stream)) && SUCCEEDED(stream->InitializeFromFilename((directory/name).c_str(),GENERIC_WRITE)) &&
+            SUCCEEDED(wic->CreateEncoder(GUID_ContainerFormatPng,nullptr,&encoder)) && SUCCEEDED(encoder->Initialize(stream.Get(),WICBitmapEncoderNoCache)) &&
+            SUCCEEDED(encoder->CreateNewFrame(&frame,nullptr)) && SUCCEEDED(frame->Initialize(nullptr)) &&
+            SUCCEEDED(frame->WriteSource(bitmap.Get(),nullptr)) && SUCCEEDED(frame->Commit()) && SUCCEEDED(encoder->Commit());
     };
     input.SetActiveDevice(InputDevice::KeyboardMouse);
     first = mod.ShowDialog(options);
@@ -187,6 +228,129 @@ int TestModDialogs() {
     overlay.PrepareDialogs();
     DIALOG_CHECK(!input.IsMenuOpen());
     input.HandleWin32Message(nullptr, WM_KEYUP, VK_ESCAPE, 0);
+
+    // 输入弹窗验证 UTF-8 边界、真实键盘输入、队列与卸载生命周期。
+    // Input dialogs verify UTF-8 boundaries, real keyboard input, queues and unload lifetime.
+    {
+        struct InputResults { std::vector<CrimsonDialogResult> values; std::string text; bool nullText = false; } received;
+        CrimsonInputDialogOptions entry{};
+        entry.struct_size = sizeof(entry); entry.title = "Input"; entry.initial_text = "Hi"; entry.max_bytes = 5;
+        entry.user_data = &received;
+        entry.on_result = [](CrimsonDialogHandle, CrimsonDialogResult result, const char* text, void* user) {
+            auto& out = *static_cast<InputResults*>(user);
+            out.values.push_back(result); out.nullText = text == nullptr; out.text = text ? text : "";
+        };
+        auto invalid = entry; invalid.struct_size = 0;
+        DIALOG_CHECK(!mod.ShowInputDialog(invalid));
+        invalid = entry; invalid.reserved = 1;
+        DIALOG_CHECK(!mod.ShowInputDialog(invalid));
+        invalid = entry; invalid.max_bytes = 131073;
+        DIALOG_CHECK(!mod.ShowMultilineInputDialog(invalid));
+        invalid = entry; invalid.title = nullptr;
+        DIALOG_CHECK(!mod.ShowInputDialog(invalid));
+        input.Reset(); input.SetActiveDevice(InputDevice::KeyboardMouse);
+        CrimsonDialogHandle inputHandle = 0;
+        std::thread worker([&] {
+            std::string initial = "Hi", title = "Single line";
+            auto copied = entry; copied.title = title.c_str(); copied.initial_text = initial.c_str();
+            inputHandle = mod.ShowInputDialog(copied);
+        });
+        worker.join();
+        DIALOG_CHECK(inputHandle && registry.GetActiveDialog()->title == "Single line");
+        DIALOG_CHECK(render() && input.IsTextEditing() && !overlay.IsOpen());
+        auto& editorModel = controller.TestDialogModel();
+        DIALOG_CHECK(editorModel.multilineModal.active && !editorModel.editingMultiline && editorModel.Editor().text == "Hi");
+        input.HandleWin32Message(nullptr, WM_CHAR, L'中', 0);
+        input.HandleWin32Message(nullptr, WM_CHAR, L'x', 0);
+        DIALOG_CHECK(render() && editorModel.Editor().text == "Hi中");
+        ui::DialogExitTestAccess::Entered(controller);
+        DIALOG_CHECK(render() && saveInputFrame(L"single-input-dialog.png"));
+        input.HandleWin32Message(nullptr, WM_KEYDOWN, VK_RETURN, 0);
+        DIALOG_CHECK(render() && !registry.GetActiveDialog());
+        input.HandleWin32Message(nullptr, WM_KEYUP, VK_RETURN, 0);
+        overlay.PrepareDialogs();
+        DIALOG_CHECK(received.values.size() == 1 && received.values.back() == CRIMSON_DIALOG_YES && received.text == "Hi中" && !received.nullText);
+        DIALOG_CHECK(render());
+        ui::DialogExitTestAccess::Finish(controller);
+        DIALOG_CHECK(render() && !controller.HasDialogVisual());
+        overlay.PrepareDialogs();
+        DIALOG_CHECK(!input.IsMenuOpen() && !input.IsTextEditing());
+
+        entry.initial_text = "Line 1\r\nLine 2"; entry.max_bytes = 64;
+        inputHandle = mod.ShowMultilineInputDialog(entry);
+        const auto queued = mod.ShowInputDialog(entry);
+        DIALOG_CHECK(inputHandle && queued && render());
+        DIALOG_CHECK(editorModel.editingMultiline && editorModel.Editor().text == "Line 1\nLine 2");
+        ui::DialogExitTestAccess::Entered(controller);
+        DIALOG_CHECK(render() && saveInputFrame(L"multiline-input-dialog.png"));
+        input.HandleWin32Message(nullptr, WM_KEYDOWN, VK_RETURN, 0);
+        input.HandleWin32Message(nullptr, WM_KEYUP, VK_RETURN, 0);
+        DIALOG_CHECK(render() && registry.GetActiveDialog()->handle == inputHandle && editorModel.Editor().text == "Line 1\nLine 2\n");
+        input.HandleWin32Message(nullptr, WM_KEYDOWN, VK_TAB, 0);
+        DIALOG_CHECK(render() && registry.GetActiveDialog()->handle == queued);
+        input.HandleWin32Message(nullptr, WM_KEYUP, VK_TAB, 0);
+        overlay.PrepareDialogs();
+        DIALOG_CHECK(received.values.size() == 2 && received.text == "Line 1\nLine 2\n");
+        DIALOG_CHECK(render()); ui::DialogExitTestAccess::Finish(controller);
+        DIALOG_CHECK(render() && !controller.HasDialogVisual());
+        DIALOG_CHECK(render() && editorModel.Editor().text == "Line 1 Line 2");
+        input.HandleWin32Message(nullptr, WM_KEYDOWN, VK_ESCAPE, 0);
+        DIALOG_CHECK(render() && !registry.GetActiveDialog());
+        input.HandleWin32Message(nullptr, WM_KEYUP, VK_ESCAPE, 0);
+        overlay.PrepareDialogs();
+        DIALOG_CHECK(received.values.size() == 3 && received.values.back() == CRIMSON_DIALOG_NO && received.nullText);
+        DIALOG_CHECK(render()); ui::DialogExitTestAccess::Finish(controller);
+        DIALOG_CHECK(render() && !controller.HasDialogVisual()); overlay.PrepareDialogs();
+
+        inputHandle = mod.ShowInputDialog(entry);
+        DIALOG_CHECK(inputHandle && !other.CloseDialog(inputHandle) && mod.CloseDialog(inputHandle));
+        registry.DispatchDialogResults();
+        DIALOG_CHECK(received.values.size() == 4 && received.values.back() == CRIMSON_DIALOG_CANCELLED && received.nullText);
+        inputHandle = mod.ShowMultilineInputDialog(entry);
+        DIALOG_CHECK(inputHandle && mod.CloseDialog(inputHandle) && mod.Unregister());
+        registry.DispatchDialogResults();
+        DIALOG_CHECK(received.values.size() == 4 && !registry.HasDialogWork() && mod.Register());
+
+        // 输入弹窗点击外部不提交；点击确认键组允许返回空字符串。
+        // Outside clicks never submit input dialogs; clicking the confirmation guide can return an empty string.
+        entry.initial_text = "";
+        inputHandle = mod.ShowInputDialog(entry);
+        DIALOG_CHECK(inputHandle && render());
+        input.HandleWin32Message(nullptr, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(10,10));
+        DIALOG_CHECK(render() && registry.GetActiveDialog()->handle == inputHandle);
+        input.HandleWin32Message(nullptr, WM_LBUTTONUP, 0, MAKELPARAM(10,10));
+        const auto confirm = editorModel.multilineModal.confirmBtnBounds;
+        const auto confirmPosition = MAKELPARAM(int((confirm.left + confirm.right)*.5f), int((confirm.top + confirm.bottom)*.5f));
+        input.HandleWin32Message(nullptr, WM_MOUSEMOVE, 0, confirmPosition);
+        DIALOG_CHECK(render());
+        input.HandleWin32Message(nullptr, WM_LBUTTONDOWN, MK_LBUTTON, confirmPosition);
+        DIALOG_CHECK(render() && !registry.GetActiveDialog());
+        input.HandleWin32Message(nullptr, WM_LBUTTONUP, 0, confirmPosition);
+        DIALOG_CHECK(render()); ui::DialogExitTestAccess::Finish(controller);
+        DIALOG_CHECK(render() && !controller.HasDialogVisual()); overlay.PrepareDialogs();
+        DIALOG_CHECK(received.values.size() == 5 && received.values.back() == CRIMSON_DIALOG_YES && received.text.empty() && !received.nullText);
+        entry.initial_text = "Line 1\nLine 2";
+
+        // [GameHTML] modalmessage.thtml:300：输入弹窗继续共享手柄虚拟键盘和取消动作。
+        // [GameHTML] modalmessage.thtml:300: input dialogs continue to share the controller keyboard and cancellation action.
+        const auto forceKeyboard = HostConfigStore::Instance().GetSnapshot().force_virtual_keyboard;
+        HostConfigStore::Instance().UpdateForceVirtualKeyboard(true);
+        input.Reset(); input.SetActiveDevice(InputDevice::Gamepad);
+        inputHandle = mod.ShowMultilineInputDialog(entry);
+        DIALOG_CHECK(inputHandle && render() && editorModel.virtualKeyboard.active);
+        DIALOG_CHECK(editorModel.multilineModal.panelBounds.bottom <= editorModel.virtualKeyboard.panelBounds.top);
+        ui::DialogExitTestAccess::Entered(controller);
+        DIALOG_CHECK(render() && saveInputFrame(L"multiline-input-gamepad.png"));
+        XINPUT_GAMEPAD cancelPad{}; cancelPad.wButtons = XINPUT_GAMEPAD_B;
+        input.SetVirtualGamepadState(cancelPad);
+        DIALOG_CHECK(render() && !registry.GetActiveDialog());
+        input.SetVirtualGamepadState({});
+        DIALOG_CHECK(render()); ui::DialogExitTestAccess::Finish(controller);
+        DIALOG_CHECK(render() && !controller.HasDialogVisual()); overlay.PrepareDialogs();
+        DIALOG_CHECK(received.values.size() == 6 && received.values.back() == CRIMSON_DIALOG_NO);
+        HostConfigStore::Instance().UpdateForceVirtualKeyboard(forceKeyboard);
+        input.SetActiveDevice(InputDevice::KeyboardMouse);
+    }
 
     // 知识弹窗：原生知识信息面板样式、图片像素复制与单一关闭键组。
     // Knowledge popup: native knowledge information panel style, image pixel copying and one dismissal keyguide.
@@ -396,7 +560,57 @@ int TestModDialogs() {
     DIALOG_CHECK(results.values.size() == 4 && results.values.back() == CRIMSON_DIALOG_YES);
     ui::DialogExitTestAccess::Finish(controller);
     DIALOG_CHECK(render() && !controller.HasDialogVisual());
+    // 透明页面保留导航与模态隔离，清空背景像素；旧入口仍恢复不透明页。
+    // Transparent pages retain navigation and modal isolation while clearing backdrop pixels; the old entry restores ordinary pages.
+    CrimsonCustomPageOptions pageOptions{};
+    pageOptions.struct_size = sizeof(pageOptions);
+    pageOptions.flags = CRIMSON_PAGE_TRANSPARENT;
+    pageOptions.callbacks = callbacks;
+    pageOptions.user_data = &pageInputs;
+    auto badPage = pageOptions; badPage.flags = 2;
+    DIALOG_CHECK(!mod.OpenPage("transparent", badPage));
+    badPage = pageOptions; --badPage.struct_size;
+    DIALOG_CHECK(!mod.OpenPage("transparent", badPage));
+    DIALOG_CHECK(mod.OpenPage("transparent", pageOptions));
+    controller.TestModel().fadeProgress = 1;
+    DIALOG_CHECK(render() && registry.GetActiveCustomPage().flags == CRIMSON_PAGE_TRANSPARENT);
+    std::uint8_t pixel[4]{};
+    WICRect probe{1100,400,1,1};
+    DIALOG_CHECK(SUCCEEDED(bitmap->CopyPixels(&probe,4,4,pixel)) && pixel[3] == 0);
+    CrimsonInputDialogOptions overlayEntry{};
+    overlayEntry.struct_size = sizeof(overlayEntry); overlayEntry.title = "Input over a page";
+    DIALOG_CHECK(mod.ShowInputDialog(overlayEntry) && render());
+    const auto priorInputs = pageInputs;
+    input.HandleWin32Message(nullptr,WM_CHAR,L'A',0);
+    DIALOG_CHECK(render() && input.IsTextEditing() && controller.TestDialogModel().Editor().text == "A" && pageInputs == priorInputs);
+    input.HandleWin32Message(nullptr,WM_KEYDOWN,VK_ESCAPE,0);
+    DIALOG_CHECK(render()); input.HandleWin32Message(nullptr,WM_KEYUP,VK_ESCAPE,0);
+    DIALOG_CHECK(render()); ui::DialogExitTestAccess::Finish(controller); DIALOG_CHECK(render());
+    overlay.PrepareDialogs();
+    DIALOG_CHECK(!input.IsTextEditing() && registry.GetActiveCustomPage().active);
+    DIALOG_CHECK(mod.OpenPage("ordinary", callbacks, &pageInputs) && render());
+    DIALOG_CHECK(registry.GetActiveCustomPage().flags == CRIMSON_PAGE_DEFAULT);
+    DIALOG_CHECK(SUCCEEDED(bitmap->CopyPixels(&probe,4,4,pixel)) && pixel[3] > 0);
     DIALOG_CHECK(mod.ClosePage());
+
+    // 直接核对真实渲染结果：背景百分比不改变控件，零值完全透明，半值降低覆盖率。
+    // Verify actual rendered backgrounds: zero is transparent and half strength reduces coverage independently of controls.
+    const auto savedConfig = HostConfigStore::Instance().GetSnapshot();
+    auto backdrop = [&](MenuBackgroundMode mode, unsigned percent) {
+        HostConfigStore::Instance().UpdateMenuBackground(mode);
+        HostConfigStore::Instance().UpdateMenuBackgroundOpacity(percent);
+        ui::RenderContext context{}; context.dc = target.Get(); context.theme = &controller.GetTheme();
+        target->BeginDraw(); target->Clear(D2D1::ColorF(0,0,0,0));
+        ui::Widgets::RenderBackdrop(context,1920,1080);
+        if (FAILED(target->EndDraw()) || FAILED(bitmap->CopyPixels(&probe,4,4,pixel))) return -1;
+        return int(pixel[3]);
+    };
+    for (const auto mode : {MenuBackgroundMode::Menu, MenuBackgroundMode::Gameplay}) {
+        const auto full = backdrop(mode,100), half = backdrop(mode,50), zero = backdrop(mode,0);
+        DIALOG_CHECK(full > half && half > 0 && zero == 0);
+    }
+    HostConfigStore::Instance().UpdateMenuBackground(savedConfig.menu_background);
+    HostConfigStore::Instance().UpdateMenuBackgroundOpacity(savedConfig.menu_background_opacity);
     overlay.Close(); overlay.FinishClose();
     // 重启通知在菜单关闭时仍显示；只有一个关闭按键组，鼠标、回车及 Esc 都能关闭。
     // Restart notices remain visible with the menu closed; the single dismissal keyguide accepts mouse, Enter and Esc.

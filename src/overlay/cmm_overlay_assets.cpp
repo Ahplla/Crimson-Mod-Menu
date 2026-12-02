@@ -879,6 +879,11 @@ void OverlayAssets::DrawNativeGlow(ID2D1RenderTarget* dc, NativeGlow kind, const
                     sample(m_nativeGlowPixels[second ? 12 : 11],px/(second ? 28 : 20),py/(second ? 38 : 30),true);
                 for (int c=0;c<3;++c) color[c]*=(panel ? 28.0f : 24.0f)/255;
                 mask=panel ? 1.0f : sample(m_nativeGlowPixels[13],px/width,py/height,false)[3];
+            } else if (kind==NativeGlow::SettingsBackdrop) {
+                // [GameCSS] settingsview.css:57 #MainMenuDimmed.setting-mask-image：无遮罩，原尺寸 256px 噪点正片叠底 #171717。
+                // [GameCSS] settingsview.css:57 #MainMenuDimmed.setting-mask-image: no mask, native 256px noise multiplied by #171717.
+                color=sample(m_nativeGlowPixels[7],px/256.0f,py/256.0f,true);
+                for (int c=0;c<3;++c) color[c]*=23.0f/255;
             } else if (kind==NativeGlow::RadialBackdrop || kind==NativeGlow::RadialHeader) {
                 // [GameHTML] itemquickslotview2.html:57；[GameCSS] cdcommon.css:9,109、templatecommon.css:1907：原噪点平铺，乘指定底色，再应用独立 alpha 遮罩。
                 // [GameHTML] itemquickslotview2.html:57; [GameCSS] cdcommon.css:9,109, templatecommon.css:1907: tile native noise, multiply by the specified base color, then apply the separate alpha mask.

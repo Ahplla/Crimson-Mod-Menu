@@ -101,3 +101,26 @@ The geometry uses virtual 1080p coordinates. top, bottom, is_focused, and is_hov
 The tab_key and item_key strings are owned by the menu and are read-only. They remain valid after the call returns, across later frames, and on any thread, until your mod_id is unregistered; the same key returns the same pointer each time. Copy them if you need them after unregistering.
 
 See [Examples](Examples.md) for an editor page with complete entry, rendering, and exit callbacks.
+
+## Transparent third level pages
+
+open_custom_page_ex takes mod_id, page_id and a CrimsonCustomPageOptions pointer. Set struct_size to sizeof(CrimsonCustomPageOptions), flags to CRIMSON_PAGE_TRANSPARENT, callbacks to the usual CrimsonModCustomPageCallbacks and user_data to your owned page state. The host copies the descriptor. Unsupported flag bits or an incorrect size reject the request with zero. A successful request returns 1.
+
+CRIMSON_PAGE_TRANSPARENT removes the menu's full-screen background and the custom page's background sheet. The game remains visible behind areas the mod leaves undrawn. Navigation, the Back guide, input capture, text editors and modal dialogs continue to work. Mod drawing retains control over its own opacity. Use CRIMSON_PAGE_DEFAULT for ordinary menu presentation; open_custom_page retains its original behavior.
+
+Check CRIMSON_API_HAS(api, open_custom_page_ex) before using this capability. The C++ equivalent is Mod::OpenPage(pageId, options). The existing close_custom_page and Mod::ClosePage operations close either page type.
+
+```cpp
+bool OpenTransparentPage(crimson::Mod& mod,
+                         const CrimsonModCustomPageCallbacks& callbacks,
+                         void* ownedPageState) {
+    CrimsonCustomPageOptions options{};
+    options.struct_size = sizeof(options);
+    options.flags = CRIMSON_PAGE_TRANSPARENT;
+    options.callbacks = callbacks;
+    options.user_data = ownedPageState;
+    return mod.OpenPage("preview", options);
+}
+```
+
+Initialize page state before this call, after registering the mod and loading any configuration. Supply callbacks using the lifecycle example in [Examples](Examples.md). Keep state alive through on_exit and unregister, restore borrowed rendering state before returning from on_render, and save page changes through your own worker or setting callbacks. On a false return, keep the previous page and report the unavailable feature. Stop producers, close the page and unregister before releasing callback state or unloading.

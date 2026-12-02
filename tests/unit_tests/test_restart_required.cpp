@@ -180,6 +180,10 @@ int TestRestartRequired() {
     HostConfigStore::Instance().UpdateAutoSave(oldAutoSave);
     RESTART_CHECK(change("startup", crimson::Value(true)));
     model.savePrompt.active = true; model.savePrompt.exitTarget = SavePromptExitTarget::CloseMenu;
+    RESTART_CHECK(TestApi().set_discard_callback(reg.mod_id, [](const char* const*, uint32_t, void*) -> int { return 0; }, nullptr));
+    RESTART_CHECK(RestartRequiredTestAccess::Leave(controller, 1) && registry.HasUnsavedChanges(0) && model.inDetail);
+    RESTART_CHECK(TestApi().set_discard_callback(reg.mod_id, nullptr, nullptr));
+    model.savePrompt.active = true;
     RESTART_CHECK(!RestartRequiredTestAccess::Leave(controller, 1) && !registry.GetActiveDialog());
 
     RESTART_CHECK(TestApi().unregister_mod(reg.mod_id));

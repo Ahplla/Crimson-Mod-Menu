@@ -697,7 +697,8 @@ int SelfGetTabContent(const char* tab_key, const char* lang_code, CrimsonModTabC
         static thread_local CrimsonModSettingItem s_persist_items[2];
         static thread_local CrimsonModSettingItem s_test_items[3];
         static thread_local CrimsonModSettingItem s_toast_items[1];
-        static thread_local CrimsonModSection s_sections[6];
+        static thread_local CrimsonModSection s_sections[7];
+        static thread_local CrimsonModSettingItem s_appearance_items[3];
 
         const auto& langs = cmm::I18nManager::GetSupportedLanguages();
         // 下拉框第 0 项为“自动”：优先跟随游戏语言，无法读取时使用系统语言
@@ -879,8 +880,42 @@ int SelfGetTabContent(const char* tab_key, const char* lang_code, CrimsonModTabC
             PickByLang(lang_code,kSelfToastsDesc,std::size(kSelfToastsDesc),kSelfToastsDesc[0].text));
         s_toast_items[0].current_value=crimson::Value(cfg.toasts_enabled);
         s_sections[5]={"sec_self_toasts",PickByLang(lang_code,kSelfSecToasts,std::size(kSelfSecToasts),kSelfSecToasts[0].text),s_toast_items,1};
+        // [GameHTML] settingsview.html:313-360：背景设置使用独立枚举行与滑块行，沿用原生控件结构。
+        // [GameHTML] settingsview.html:313-360: background settings use separate enum and slider rows with native control structure.
+        static const LangText appearanceTitle[] = {{"eng","Background"},{"zho-cn","背景"},{"zho-tw","背景"}};
+        static const LangText modeTitle[] = {{"eng","Menu Background"},{"zho-cn","菜单背景"},{"zho-tw","選單背景"}};
+        static const LangText menuOpacityTitle[] = {{"eng","Menu Background Opacity"},{"zho-cn","菜单背景不透明度"},{"zho-tw","選單背景不透明度"}};
+        static const LangText radialOpacityTitle[] = {{"eng","Radial Background Opacity"},{"zho-cn","轮盘背景不透明度"},{"zho-tw","輪盤背景不透明度"}};
+        static const LangText modeDescription[] = {
+            {"eng","Automatic follows the local player state. Gameplay uses the game's translucent settings background. Choose a background manually if automatic detection is unavailable."},
+            {"zho-cn","自动模式跟随本地角色状态，进入游戏后使用游戏设置页的半透明背景。自动检测不可用时可手动选择背景。"},
+            {"zho-tw","自動模式跟隨本地角色狀態，進入遊戲後使用遊戲設定頁的半透明背景。自動偵測不可用時可手動選擇背景。"}};
+        static const LangText opacityDescription[] = {
+            {"eng","0 makes the background transparent. 100 uses the original background strength. Text and controls keep their opacity."},
+            {"zho-cn","0 为全透明，100 为原生背景强度。文字与控件的不透明度保持不变。"},
+            {"zho-tw","0 為全透明，100 為原生背景強度。文字與控制項的不透明度保持不變。"}};
+        static const char* modesEn[] = {"Automatic", "Main Menu", "Gameplay"};
+        static const char* modesCn[] = {"自动", "主菜单", "游玩中"};
+        static const char* modesTw[] = {"自動", "主選單", "遊玩中"};
+        const char* const* modes = lang_code && std::strcmp(lang_code,"zho-cn")==0 ? modesCn :
+            lang_code && std::strcmp(lang_code,"zho-tw")==0 ? modesTw : modesEn;
+        s_appearance_items[0] = crimson::Item(CRIMSON_CONTROL_DROPDOWN, "Appearance.MenuBackground",
+            PickByLang(lang_code,modeTitle,std::size(modeTitle),modeTitle[0].text),crimson::Value(0));
+        s_appearance_items[0].constraints.options = modes;
+        s_appearance_items[0].constraints.option_count = 3;
+        s_appearance_items[0].description = PickByLang(lang_code,modeDescription,std::size(modeDescription),modeDescription[0].text);
+        s_appearance_items[0].current_value = crimson::Value(static_cast<int>(cfg.menu_background));
+        s_appearance_items[1] = crimson::IntSlider("Appearance.MenuBackgroundOpacity",
+            PickByLang(lang_code,menuOpacityTitle,std::size(menuOpacityTitle),menuOpacityTitle[0].text),100,0,100,1,"%d%%",
+            PickByLang(lang_code,opacityDescription,std::size(opacityDescription),opacityDescription[0].text));
+        s_appearance_items[1].current_value = crimson::Value(static_cast<int>(cfg.menu_background_opacity));
+        s_appearance_items[2] = crimson::IntSlider("Appearance.RadialBackgroundOpacity",
+            PickByLang(lang_code,radialOpacityTitle,std::size(radialOpacityTitle),radialOpacityTitle[0].text),100,0,100,1,"%d%%",
+            PickByLang(lang_code,opacityDescription,std::size(opacityDescription),opacityDescription[0].text));
+        s_appearance_items[2].current_value = crimson::Value(static_cast<int>(cfg.radial_background_opacity));
+        s_sections[6] = {"sec_self_appearance",PickByLang(lang_code,appearanceTitle,std::size(appearanceTitle),appearanceTitle[0].text),s_appearance_items,3};
         out_content->sections = s_sections;
-        out_content->section_count = 6;
+        out_content->section_count = 7;
         return 1;
     }
 
@@ -1052,6 +1087,12 @@ void SelfCustomRowExit(const char* tab_key, const char* item_key, void*) {
 // Host callback: propagate setting changes to the config store and the input system
 void SelfOnSettingChanged(const char*, const char* key, const CrimsonSettingValue* val, void*) {
     if (!key || !val) return;
+    if (val->type == CRIMSON_VALUE_INT) {
+        auto& config = cmm::HostConfigStore::Instance();
+        if (std::strcmp(key,"Appearance.MenuBackground")==0) { config.UpdateMenuBackground(static_cast<cmm::MenuBackgroundMode>(val->int_val)); return; }
+        if (std::strcmp(key,"Appearance.MenuBackgroundOpacity")==0) { config.UpdateMenuBackgroundOpacity(static_cast<unsigned>(val->int_val)); return; }
+        if (std::strcmp(key,"Appearance.RadialBackgroundOpacity")==0) { config.UpdateRadialBackgroundOpacity(static_cast<unsigned>(val->int_val)); return; }
+    }
     if (std::strcmp(key, "Audio.Volume") == 0 && val->type == CRIMSON_VALUE_INT) {
         cmm::HostConfigStore::Instance().UpdateUiSoundVolume(static_cast<unsigned>(val->int_val));
         return;
