@@ -125,7 +125,8 @@ public:
         // [GameCSS] cdcommon.css:9,56,109；templatecommon.css:1907,1918：轮盘暗角、标题噪点和符文缓存。
         // [GameCSS] cdcommon.css:9,56,109; templatecommon.css:1907,1918: wheel vignette, header noise and rune caches.
         SettingsBackdrop, RadialBackdrop, RadialHeader, RadialRune,
-        ToastShort0, ToastShort1, ToastPanel, EventGradation, EventTextLine, EventLine1, EventLine2, EventLine3, EventLine4, EventLine5 };
+        ToastShort0, ToastShort1, ToastPanel, EventGradation, EventTextLine, EventLine1, EventLine2, EventLine3, EventLine4, EventLine5,
+        DialogKeyguideBg };
     // [GameCSS] keyguide.css:319、tabbar.css:68,77,80：复用原始纹理合成和缓存，保留 RGB、mask 与 multiply。
     // [GameCSS] keyguide.css:319, tabbar.css:68,77,80: share original texture composition and caching, preserving RGB, masks and multiply.
     std::uint64_t NativeSurfaceBuildCount() const { return m_nativeSurfaceBuilds; }
@@ -207,7 +208,7 @@ private:
     // 模块句柄用于初始化时解码原始 RGB，不在逐帧绘制中重新读取资源。
     // Retain the module handle to decode original RGB during initialization without re-reading resources every frame.
     HMODULE m_resourceModule = nullptr;
-    std::array<ui::UiTexturePixels, 24> m_nativeGlowPixels;
+    std::array<ui::UiTexturePixels, 25> m_nativeGlowPixels;
     struct GlowCache {
         ID2D1Bitmap* bitmap = nullptr;
         NativeGlow kind = NativeGlow::Keyguide;

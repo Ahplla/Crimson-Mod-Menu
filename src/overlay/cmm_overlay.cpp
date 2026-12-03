@@ -1,5 +1,6 @@
 #include "cmm_overlay.h"
 #include "cmm_font_loader.h"
+#include "cmm_key_icons.h"
 #include "cmm_overlay_input.h"
 #include "cmm_overlay_renderer.h"
 #include "hook/cmm_dxgi_present_hook.h"
@@ -202,26 +203,59 @@ bool Overlay::Start(HMODULE selfModule) {
         OverlayInput::Instance().UpdateFrame();
         if (!IsOpen() && !IsClosing() && !ModRegistry::Instance().GetActiveDialog() &&
             !OverlayRenderer::Instance().Controller().HasDialogVisual() && !IsRadialVisible()) {
-            const auto acts = OverlayInput::Instance().ConsumePendingActions();
             const ULONGLONG now = GetTickCount64();
-            for (OverlayAction a : acts) {
-                // 关闭后 200ms 内忽略残余 ToggleOpen，防止刚关又弹回。
-                // Ignore residual ToggleOpen within 200 ms after closing to prevent close-then-reopen bounce.
-                if (a == OverlayAction::ToggleOpen && (now - m_lastToggleTick >= 200)) {
-                    Open();
-                    break;
-                }
-                // 轮盘只在完整菜单关闭、游戏窗口在前台时由触发键打开（前台已在输入采样中检查）。
-                // The radial opens from its trigger only while the full menu is closed and the game is foreground (checked during input sampling).
-                if (a == OverlayAction::RadialTrigger) {
+            if (m_radialHoldPending) {
+                if (m_radialOpenHold.Update(OverlayInput::Instance().IsRadialTriggerHeld(), false, now, 300)) {
+                    m_radialHoldPending = false;
+                    m_radialPromptDisappearTick = 0;
                     OpenRadial();
-                    break;
+                } else if (!m_radialOpenHold.running) {
+                    m_radialHoldPending = false;
+                    m_radialPromptDisappearTick = now;
+                }
+            } else {
+                const auto acts = OverlayInput::Instance().ConsumePendingActions();
+                for (OverlayAction a : acts) {
+                    // 关闭后 200ms 内忽略残余 ToggleOpen，防止刚关又弹回。
+                    // Ignore residual ToggleOpen within 200 ms after closing to prevent close-then-reopen bounce.
+                    if (a == OverlayAction::ToggleOpen && (now - m_lastToggleTick >= 200)) {
+                        Open();
+                        break;
+                    }
+                    // 轮盘只在完整菜单关闭、游戏窗口在前台时由触发键长按打开（前台已在输入采样中检查）。
+                    // The radial opens from holding its trigger only while the full menu is closed and the game is foreground (checked during input sampling).
+                    if (a == OverlayAction::RadialTrigger) {
+                        m_radialHoldPending = true;
+                        m_radialPromptAppearTick = now;
+                        m_radialPromptDisappearTick = 0;
+                        m_radialOpenHold.Cancel();
+                        m_radialOpenHold.Update(true, true, now, 300);
+                        break;
+                    }
                 }
             }
+            if (m_radialHoldPending) {
+                const float t = std::clamp(static_cast<float>(now - m_radialPromptAppearTick) / 120.0f, 0.0f, 1.0f);
+                m_radialPromptAlpha = 1.0f - (1.0f - t) * (1.0f - t);
+            } else if (m_radialPromptDisappearTick != 0) {
+                const float t = std::clamp(static_cast<float>(now - m_radialPromptDisappearTick) / 120.0f, 0.0f, 1.0f);
+                m_radialPromptAlpha = 1.0f - t;
+                if (t >= 1.0f) {
+                    m_radialPromptDisappearTick = 0;
+                    m_radialPromptAlpha = 0.0f;
+                }
+            } else {
+                m_radialPromptAlpha = 0.0f;
+            }
+        } else if (m_radialHoldPending || m_radialPromptDisappearTick != 0) {
+            m_radialOpenHold.Cancel();
+            m_radialHoldPending = false;
+            m_radialPromptDisappearTick = 0;
+            m_radialPromptAlpha = 0.0f;
         }
         // 只要菜单打开、正在播放关闭淡出动画，或有已启用的游戏叠加层，就需要进入渲染管线
         // Enter the render pipeline whenever the menu is open, fading out, or any game overlay layer is enabled
-        return IsOpen() || IsClosing() || IsRadialVisible() || ModRegistry::Instance().HasToastWork() || ModRegistry::Instance().HasEnabledOverlayLayers() || ModRegistry::Instance().HasDialogWork() || OverlayRenderer::Instance().Controller().HasDialogVisual();
+        return IsOpen() || IsClosing() || IsRadialVisible() || m_radialHoldPending || m_radialPromptAlpha > 0.001f || ModRegistry::Instance().HasToastWork() || ModRegistry::Instance().HasEnabledOverlayLayers() || ModRegistry::Instance().HasDialogWork() || OverlayRenderer::Instance().Controller().HasDialogVisual();
     };
 
     // 渲染回调：每帧先清屏为全透明（避免关闭菜单后叠加层仍激活时残留菜单旧帧），再绘制游戏叠加层与菜单 UI
@@ -280,6 +314,57 @@ bool Overlay::Start(HMODULE selfModule) {
                 if (add) controller.BeginRadialSelection();
             }
             if (!keep) FinishRadialClose();
+        }
+        // [GameCSS] keyguidepanel.css:20 .keyguide-list-wrap (bottom:43px, right:125px) 与 templatecommon.css:297 .interaction-dialog-keyguide-bg：
+        // 打开轮盘前按住触发键时在游戏同位置绘制带背景材质与出入渐隐的长按计时提示。
+        // [GameCSS] keyguidepanel.css:20 .keyguide-list-wrap (bottom:43px, right:125px) and templatecommon.css:297 .interaction-dialog-keyguide-bg:
+        // draw the hold-timer prompt with the game's backdrop material and appear/disappear fade at the exact position before opening the wheel.
+        if (m_radialPromptAlpha > 0.001f && !IsRadialVisible() && !IsOpen()) {
+            auto& controller = OverlayRenderer::Instance().Controller();
+            auto& theme = controller.GetTheme();
+            theme.EnsureResources(dc, OverlayRenderer::Instance().GetDWriteFactory(), m_selfModule, lang);
+            const auto vp = ui::ComputeViewportMetrics(width, height);
+            const auto& input = OverlayInput::Instance();
+            const bool pad = input.GetActiveDevice() == InputDevice::Gamepad;
+            const std::uint32_t padMask = input.GetRadialPadMask();
+            const auto icon = pad ? PadIconRectForBit(padMask ? std::countr_zero(padMask) : 9u)
+                                  : KeyIconRectForVK(input.GetRadialKeyCode());
+            ui::KeyguideButton guide{};
+            guide.iconAtlas = pad ? AtlasId::Keyguide00 : AtlasId::Keyguide01;
+            guide.iconSrc = {icon.x, icon.y, icon.x + icon.w, icon.y + icon.h};
+            guide.label = ui::Utf8ToWide(I18nManager::Instance().GetText("cmm_radial_title", "Quick Menu"));
+            guide.holdMs = 300;
+            guide.holding = m_radialHoldPending;
+            guide.holdProgress = m_radialOpenHold.progress;
+            const float w = ui::Widgets::MeasureKeyguideButton(theme, guide);
+            const float right = vp.viewW - 125.0f;
+            const float bottom = vp.viewH - 43.0f;
+            guide.bounds = {right - w, bottom - 40.0f, right, bottom};
+            dc->SetTransform(D2D1::Matrix3x2F::Scale(vp.scale, vp.scale) *
+                             D2D1::Matrix3x2F::Translation(vp.originX, vp.originY));
+            const bool fading = m_radialPromptAlpha < 0.999f;
+            if (fading) {
+                D2D1_LAYER_PARAMETERS lp{};
+                lp.contentBounds = D2D1::RectF(guide.bounds.left - 85.0f, guide.bounds.top - 10.0f,
+                                               guide.bounds.right + 15.0f, guide.bounds.bottom + 15.0f);
+                lp.maskAntialiasMode = D2D1_ANTIALIAS_MODE_ALIASED;
+                lp.opacity = m_radialPromptAlpha;
+                dc->PushLayer(lp, nullptr);
+            }
+            const D2D1_RECT_F bgRect = D2D1::RectF(guide.bounds.left - 75.0f, guide.bounds.top + 5.0f,
+                                                   guide.bounds.right + 5.0f, guide.bounds.bottom + 5.0f);
+            OverlayAssets::Instance().DrawNativeGlow(dc, OverlayAssets::NativeGlow::DialogKeyguideBg, bgRect, 1.0f);
+            ui::RenderContext ctx{};
+            ctx.dc = dc;
+            ctx.theme = &theme;
+            ctx.viewport = vp;
+            ctx.langCode = lang;
+            ctx.device = pad ? InputDevice::Gamepad : InputDevice::KeyboardMouse;
+            ctx.keyguidesInteractive = true;
+            ctx.keyguideHoverAlpha = 1.0f;
+            ui::Widgets::RenderKeyguideButton(ctx, guide);
+            if (fading) dc->PopLayer();
+            dc->SetTransform(D2D1::Matrix3x2F::Identity());
         }
         // [GameHTML] alertsystemoverview.html:39 ToastMessage：不捕获输入，菜单关闭时也绘制。
         // [GameHTML] alertsystemoverview.html:39 ToastMessage: no input capture, also drawn with the menu closed.

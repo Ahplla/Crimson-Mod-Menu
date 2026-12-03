@@ -800,6 +800,22 @@ constexpr BuiltinL10nRow kBuiltinRows[] = {
             "Discord-Community", "Communauté Discord", "Comunidad de Discord", "Comunidad de Discord", "Comunidade do Discord",
             "Сообщество Discord", "Community Discord", "Społeczność Discord", "Discord Topluluğu", "مجتمع Discord"
         }
+    },
+    {
+        "cmm_radial_move_prev",
+        {
+            "Move Forward", "向前移动", "向前移動", "앞으로 이동", "前へ移動",
+            "Nach vorne", "Avancer", "Mover adelante", "Mover adelante", "Mover para frente",
+            "Вперёд", "Sposta avanti", "Przesuń do przodu", "İleri Taşı", "تحريك للأمام"
+        }
+    },
+    {
+        "cmm_radial_move_next",
+        {
+            "Move Backward", "向后移动", "向後移動", "뒤로 이동", "後ろへ移動",
+            "Nach hinten", "Reculer", "Mover atrás", "Mover atrás", "Mover para trás",
+            "Назад", "Sposta indietro", "Przesuń do tyłu", "Geri Taşı", "تحريك للخلف"
+        }
     }
 };
 

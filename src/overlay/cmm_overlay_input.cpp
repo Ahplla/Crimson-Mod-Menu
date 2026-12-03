@@ -2200,6 +2200,18 @@ bool OverlayInput::HandleWin32Message(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                 // Del 清空选择器搜索，不复用恢复默认值动作。
                 // Del clears picker searches without reusing the reset-defaults action.
                 case VK_DELETE: if (!isRepeat) PushAction(IsRadialActive() && !ModRegistry::Instance().GetActiveDialog() ? OverlayAction::RadialRemove : OverlayAction::ClearSearch); return true;
+                case VK_HOME:
+                    if (!isRepeat && IsRadialActive() && !ModRegistry::Instance().GetActiveDialog()) {
+                        PushAction(OverlayAction::RadialMovePrev);
+                        return true;
+                    }
+                    break;
+                case VK_END:
+                    if (!isRepeat && IsRadialActive() && !ModRegistry::Instance().GetActiveDialog()) {
+                        PushAction(OverlayAction::RadialMoveNext);
+                        return true;
+                    }
+                    break;
                 default:        break;
             }
             return false;

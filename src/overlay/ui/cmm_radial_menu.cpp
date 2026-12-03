@@ -230,6 +230,7 @@ void RadialMenu::Open(bool holdActive, ULONGLONG now) {
     m_closing = false;
     m_visible.store(true, std::memory_order_release);
     m_holdActive = holdActive;
+    m_modifiedWhileHeld = false;
     m_menuRequested = m_addRequested = false;
     m_level = 1;
     m_modId.clear();
@@ -261,7 +262,7 @@ void RadialMenu::Close(ULONGLONG now) {
     m_closeHeader = HeaderAlpha(now);
     m_open = false;
     m_closing = true;
-    m_holdActive = false;
+    m_holdActive = m_modifiedWhileHeld = false;
     m_closeTick = now;
     // [GameCSS] itemquickslotview2.css:4 .item-quickslot-body.cpp-hide 同样使用 ui__button__default。
     // [GameCSS] itemquickslotview2.css:4 .item-quickslot-body.cpp-hide also uses ui__button__default.
@@ -269,7 +270,7 @@ void RadialMenu::Close(ULONGLONG now) {
 }
 
 void RadialMenu::Reset() noexcept {
-    m_open = m_closing = m_holdActive = m_menuRequested = m_addRequested = false;
+    m_open = m_closing = m_holdActive = m_modifiedWhileHeld = m_menuRequested = m_addRequested = false;
     m_visible.store(false, std::memory_order_release);
     m_level = 1;
     m_modId.clear();
@@ -704,6 +705,23 @@ void RadialMenu::Dispatch(OverlayAction action, const std::string& lang, ULONGLO
                 }
             }
             break;
+        case OverlayAction::RadialMovePrev:
+        case OverlayAction::RadialMoveNext:
+            if (m_level == 1 && m_hovered >= 0) {
+                const int delta = action == OverlayAction::RadialMovePrev ? -1 : 1;
+                const auto item = m_slices[m_hovered];
+                if (HostConfigStore::Instance().MoveRadialEntry({item.mod_id, item.tab_key, item.item_key}, delta)) {
+                    const std::size_t globalIndex = m_page * kMaxSlices + static_cast<std::size_t>(m_hovered);
+                    const std::size_t nextGlobal = delta < 0 ? globalIndex - 1 : globalIndex + 1;
+                    m_page = nextGlobal / kMaxSlices;
+                    Rebuild(lang);
+                    const int nextSlot = static_cast<int>(nextGlobal % kMaxSlices);
+                    m_hovered = nextSlot < static_cast<int>(m_slices.size()) ? nextSlot : -1;
+                    UpdateTooltip(now);
+                    audio::Play(CRIMSON_SOUND_NAVIGATE);
+                }
+            }
+            break;
         case OverlayAction::SaveSettings:
             if (m_modUnsaved) {
                 audio::Play(SaveActiveMod() ? CRIMSON_SOUND_CONFIRM : CRIMSON_SOUND_CANCEL);
@@ -711,7 +729,7 @@ void RadialMenu::Dispatch(OverlayAction action, const std::string& lang, ULONGLO
             }
             break;
         case OverlayAction::Activate:
-            if (m_hovered >= 0 && m_slices[m_hovered].kind == RadialSliceKind::Item) m_holdActive = false;
+            if (m_hovered >= 0 && m_slices[m_hovered].kind == RadialSliceKind::Item && m_holdActive) m_modifiedWhileHeld = true;
             Activate(m_hovered, 0, lang, now);
             break;
         case OverlayAction::PrevTab: ChangePage(-1, now); break;
@@ -721,7 +739,10 @@ void RadialMenu::Dispatch(OverlayAction action, const std::string& lang, ULONGLO
         case OverlayAction::NavLeft:
         case OverlayAction::NavRight: {
             const int direction = action == OverlayAction::NavLeft ? -1 : 1;
-            if (steps) { m_holdActive = false; Activate(m_hovered, direction, lang, now); }
+            if (steps) {
+                if (m_holdActive) m_modifiedWhileHeld = true;
+                Activate(m_hovered, direction, lang, now);
+            }
             else Rotate(direction, now);
             break;
         }
@@ -799,7 +820,7 @@ bool RadialMenu::Update(const RadialInput& input, const std::string& lang, const
     const float stick = std::hypot(input.stickX, input.stickY);
     if (!m_awaitPointerMotion && input.gamepad && stick >= kStickDeadzone) {
         SetHovered(OccupiedSlot(input.stickX, -input.stickY, 0.0f), now, true);
-        pointCursor(input.stickX, -input.stickY, kCursorLineMaxLength * std::min(stick, 1.0f));
+        pointCursor(input.stickX, -input.stickY, kCursorStickMaxLength * std::min(stick, 1.0f));
     } else if (input.gamepad) {
         pointCursor(0.0f, 0.0f, 0.0f);
     }
@@ -812,6 +833,7 @@ bool RadialMenu::Update(const RadialInput& input, const std::string& lang, const
     for (const auto action : input.actions) {
         if (action == OverlayAction::BackOrClose || action == OverlayAction::ToggleOpen || action == OverlayAction::RadialOpenMenu ||
             action == OverlayAction::RadialTrigger || action == OverlayAction::RadialAdd || action == OverlayAction::RadialRemove ||
+            action == OverlayAction::RadialMovePrev || action == OverlayAction::RadialMoveNext ||
             action == OverlayAction::PrevTab || action == OverlayAction::NextTab) {
             Dispatch(action, lang, now);
             return true;
@@ -824,7 +846,9 @@ bool RadialMenu::Update(const RadialInput& input, const std::string& lang, const
     }
     if (m_holdActive && !input.triggerHeld) {
         m_holdActive = false;
-        if (m_hovered >= 0) {
+        const bool alreadyModified = m_modifiedWhileHeld;
+        m_modifiedWhileHeld = false;
+        if (!alreadyModified && m_hovered >= 0) {
             const bool enterMod = m_slices[m_hovered].kind == RadialSliceKind::Mod;
             Activate(m_hovered, 0, lang, now);
             if (enterMod || !m_open) return true;
@@ -844,7 +868,7 @@ bool RadialMenu::Update(const RadialInput& input, const std::string& lang, const
                 m_dragSlice = slice;
                 m_dragLeft = center.x - kGaugeWidth * 0.5f;
                 m_dragging = true;
-                m_holdActive = false;
+                if (m_holdActive) m_modifiedWhileHeld = true;
                 DragSlider((localMouseX - m_dragLeft) / kGaugeWidth);
                 if (!input.mouse.leftDown) FinishDrag();
                 if (m_dirty) Rebuild(lang);
@@ -881,6 +905,7 @@ void RadialMenu::ReleaseResources() {
     m_fmtValue.Reset();
     m_fmtCenterTitle.Reset();
     m_fmtCenterBody.Reset();
+    m_fmtHeader.Reset();
     m_fmtLang.clear();
     m_fmtFamily.clear();
     m_fmtCollection = nullptr;
@@ -891,13 +916,14 @@ void RadialMenu::ReleaseResources() {
 // Create centered text formats from the menu's font family and game font collection, rebuilding on language or font changes.
 void RadialMenu::EnsureFormats(IDWriteFactory* dwrite, const std::string& lang) {
     if (!dwrite) return;
-    const std::wstring family = FontLoader::Instance().ResolveFontFamilyForLanguage(lang);
+    std::wstring family = FontLoader::Instance().ResolveFontFamilyForLanguage(lang);
+    if (family.empty()) family = FontLoader::Instance().GetFallbackFontFamily(lang);
     // 字体集由加载器以 ComPtr 持有，这里只借用原始指针做族名查找与变化检测。
     // The loader owns the collection through a ComPtr; borrow the raw pointer for family lookups and change detection.
     const auto collectionRef = FontLoader::Instance().GetFontCollection();
     IDWriteFontCollection* collection = collectionRef.Get();
     if (m_fmtTitle && m_fmtLang == lang && m_fmtFamily == family && m_fmtCollection == collection) return;
-    m_fmtTitle.Reset(); m_fmtValue.Reset(); m_fmtCenterTitle.Reset(); m_fmtCenterBody.Reset();
+    m_fmtTitle.Reset(); m_fmtValue.Reset(); m_fmtCenterTitle.Reset(); m_fmtCenterBody.Reset(); m_fmtHeader.Reset();
     m_ellipsized.clear();
     m_fmtLang = lang; m_fmtFamily = family; m_fmtCollection = collection;
     IDWriteFontCollection* use = nullptr;
@@ -928,35 +954,46 @@ void RadialMenu::EnsureFormats(IDWriteFactory* dwrite, const std::string& lang) 
     make(17.0f, false, m_fmtValue);
     make(28.0f, true, m_fmtCenterTitle);
     make(17.0f, true, m_fmtCenterBody);
+    // [GameHTML] circularlist.thtml:39 #QuickSlotHeaderText font-text-21-white；[GameCSS] cdcommon_font.css:14：轮盘顶部标题使用 21px。
+    // [GameHTML] circularlist.thtml:39 #QuickSlotHeaderText font-text-21-white; [GameCSS] cdcommon_font.css:14: radial header uses 21px.
+    make(21.0f, false, m_fmtHeader);
 }
 
-// 最多两行换行：在 maxWidth 内超出两行时截断并加省略号，结果按文本与宽度缓存。
-// Wrap up to two lines: truncate with an ellipsis when exceeding two lines within maxWidth, cached by text and width.
 std::wstring RadialMenu::WrapTwoLines(IDWriteFactory* dwrite, const std::string& text, IDWriteTextFormat* format, float maxWidth) {
+    return WrapMaxLines(dwrite, text, format, maxWidth, 2u, L"…");
+}
+
+// 最多 N 行换行：在 maxWidth 内超出 maxLines 行时截断并加省略号，结果按文本、宽度与行数缓存。
+// Wrap up to N lines: truncate with an ellipsis when exceeding maxLines within maxWidth, cached by text, width and line cap.
+std::wstring RadialMenu::WrapMaxLines(IDWriteFactory* dwrite, const std::string& text, IDWriteTextFormat* format,
+                                      float maxWidth, std::uint32_t maxLines, const wchar_t* ellipsis) {
     std::wstring wide = Utf8ToWide(text);
     if (wide.empty() || !dwrite || !format) return wide;
+    const wchar_t* suffix = ellipsis ? ellipsis : L"...";
     std::wstring key = wide;
     key += L'\x1f';
     key += std::to_wstring(static_cast<int>(maxWidth));
-    key += L'2';
+    key += L':';
+    key += std::to_wstring(maxLines);
+    key += suffix;
     if (const auto found = m_ellipsized.find(key); found != m_ellipsized.end()) return found->second;
-    const auto fitsTwoLines = [&](const std::wstring& candidate) -> bool {
+    const auto fitsLines = [&](const std::wstring& candidate) -> bool {
         Microsoft::WRL::ComPtr<IDWriteTextLayout> layout;
         if (FAILED(dwrite->CreateTextLayout(candidate.c_str(), static_cast<UINT32>(candidate.size()),
                                             format, maxWidth, 1000.0f, &layout)) || !layout) return true;
         DWRITE_TEXT_METRICS metrics{};
         if (FAILED(layout->GetMetrics(&metrics))) return true;
-        return metrics.lineCount <= 2u;
+        return metrics.lineCount <= maxLines;
     };
     std::wstring result = wide;
-    if (!fitsTwoLines(wide)) {
+    if (!fitsLines(wide)) {
         std::size_t keep = wide.size();
         while (keep > 1) {
             --keep;
             if (keep > 0 && IS_LOW_SURROGATE(wide[keep]) && IS_HIGH_SURROGATE(wide[keep - 1])) --keep;
             while (keep > 1 && wide[keep - 1] == L' ') --keep;
-            result = wide.substr(0, keep) + L"…";
-            if (fitsTwoLines(result)) break;
+            result = wide.substr(0, keep) + suffix;
+            if (fitsLines(result)) break;
         }
     }
     if (m_ellipsized.size() > 512) m_ellipsized.clear();
@@ -1015,8 +1052,11 @@ void RadialMenu::LayoutGuides(const UiTheme& theme, const ViewportMetrics& vp, c
     }
     if (m_level == 1) {
         add(OverlayAction::RadialAdd, VK_F2, XINPUT_GAMEPAD_X, tr.GetText("cmm_radial_add", "Add"));
-        if (m_hovered >= 0)
+        if (m_hovered >= 0) {
+            add(OverlayAction::RadialMovePrev, VK_HOME, XINPUT_GAMEPAD_DPAD_UP, tr.GetText("cmm_radial_move_prev", "Move Forward"));
+            add(OverlayAction::RadialMoveNext, VK_END, XINPUT_GAMEPAD_DPAD_DOWN, tr.GetText("cmm_radial_move_next", "Move Backward"));
             add(OverlayAction::RadialRemove, VK_DELETE, XINPUT_GAMEPAD_Y, tr.GetText("cmm_radial_remove", "Remove"));
+        }
     }
     add(OverlayAction::RadialOpenMenu, VK_TAB, XINPUT_GAMEPAD_LEFT_THUMB, tr.GetText("cmm_radial_open_menu", "Open Mod Menu"));
     if (m_modUnsaved)
@@ -1202,7 +1242,7 @@ void RadialMenu::Render(ID2D1RenderTarget* dc, const UiTheme& theme, IDWriteFact
             theme.DrawTextShadowed(dc, Utf8ToWide(m_tooltipSlice.title), m_fmtCenterTitle.Get(), {-135, -88, 135, -12}, theme.White());
             assets.DrawNativeGlow(dc, OverlayAssets::NativeGlow::ItemTooltipLine, {-125, 17, 125, 18}, shader::NativeTextureOpacity(.05f));
             theme.DrawTextShadowed(dc, Utf8ToWide(m_tooltipSlice.value), m_fmtCenterBody.Get(), {-125, 25, 125, 50}, theme.White());
-            if (!m_tooltipSlice.detail.empty()) theme.DrawTextShadowed(dc, Utf8ToWide(m_tooltipSlice.detail), m_fmtCenterBody.Get(), {-125, 55, 125, 125}, theme.TextDim());
+            if (!m_tooltipSlice.detail.empty()) theme.DrawTextShadowed(dc, WrapMaxLines(dwrite, m_tooltipSlice.detail, m_fmtCenterBody.Get(), 250.0f, 3u, L"..."), m_fmtCenterBody.Get(), {-125, 55, 125, 125}, theme.TextDim());
             dc->PopAxisAlignedClip();
             if (tooltipFading) dc->PopLayer();
         }
@@ -1216,7 +1256,8 @@ void RadialMenu::Render(ID2D1RenderTarget* dc, const UiTheme& theme, IDWriteFact
         const float rune = m_closing ? 1.0f : Ramp(now > m_openTick ? now - m_openTick : 0, 217, [](float t) { return t; });
         assets.DrawRadialHeaderChrome(dc, {cx, cy}, 1.0f, rune);
         const std::string heading = m_level == 2 ? m_modTitle : I18nManager::Instance().GetText("cmm_radial_title", "Quick Menu");
-        theme.DrawTextShadowed(dc, Ellipsize(theme, heading, m_fmtCenterTitle.Get(), 430), m_fmtCenterTitle.Get(),
+        IDWriteTextFormat* headerFmt = m_fmtHeader ? m_fmtHeader.Get() : m_fmtCenterTitle.Get();
+        theme.DrawTextShadowed(dc, Ellipsize(theme, heading, headerFmt, 430), headerFmt,
             {cx - 215, cy - 405, cx + 215, cy - 355}, theme.White());
         if (m_pageCount > 1) {
             // [GameHTML] selection.thtml:174-176 CommonItemSelector max-item-by-page="10"：复用游戏原生页码圆点，每组最多显示 10 个圆点。

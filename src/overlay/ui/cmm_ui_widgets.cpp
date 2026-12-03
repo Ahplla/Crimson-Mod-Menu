@@ -1287,12 +1287,14 @@ void RenderBackdrop(const RenderContext& ctx, float screenW, float screenH) {
     const D2D1_RECT_F full = D2D1::RectF(0.0f, 0.0f, screenW, screenH);
     auto& assets = OverlayAssets::Instance();
     const auto config = HostConfigStore::Instance().GetSnapshot();
-    // [GameCSS] settingsview.css:57 #MainMenuDimmed.setting-mask-image：游玩时使用 0.8 原生透明度，玩家百分比仅调节背景。
-    // [GameCSS] settingsview.css:57 #MainMenuDimmed.setting-mask-image: use native 0.8 opacity during play; the player's percentage affects only the backdrop.
+    // [GameHTML] mainmenudimmedview.html:15；[GameCSS] cdcommon.css:9,109 #MainMenuDimmed.common-color-black-01：
+    // 游玩时复用背包/主菜单同款 #MainMenuDimmed 遮罩与 0.9 原生透明度（#222325 噪点 + cd_commonimage_mainmenu_dimmed），玩家百分比仅调节背景。
+    // [GameHTML] mainmenudimmedview.html:15; [GameCSS] cdcommon.css:9,109 #MainMenuDimmed.common-color-black-01:
+    // During play, reuse the Inventory/MainMenu #MainMenuDimmed mask and 0.9 native opacity (#222325 noise + cd_commonimage_mainmenu_dimmed); the player's percentage affects only the backdrop.
     const float alpha = ctx.openAlpha * config.menu_background_opacity * .01f;
     if (config.menu_background == MenuBackgroundMode::Gameplay ||
         (config.menu_background == MenuBackgroundMode::Automatic && GetGameSessionState() == GameSessionState::Playing)) {
-        assets.DrawNativeGlow(ctx.dc, OverlayAssets::NativeGlow::SettingsBackdrop, full, shader::NativeTextureOpacity(.8f) * alpha);
+        assets.DrawRadialBackdrop(ctx.dc, full, alpha);
         return;
     }
     shader::InkSpreadParams ink{};

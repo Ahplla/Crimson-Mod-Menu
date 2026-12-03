@@ -3,6 +3,7 @@
 #include <windows.h>
 #include <atomic>
 #include "cmm_dcomp_backend.h"
+#include "ui/cmm_ui_widgets.h"
 
 // 本文件：cmm::Overlay 叠加层宿主类声明 —— 安装 DXGI Present 钩子、驱动后台输入维护线程并管理菜单开关状态
 // This file: declares the cmm::Overlay host class — installs the DXGI Present hook, drives the background input thread, and manages menu open/close state.
@@ -100,6 +101,11 @@ private:
     // 上次切换开关的 GetTickCount64 节拍，用于防抖
     // Tick count of the last toggle, used for debouncing
     ULONGLONG          m_lastToggleTick = 0;
+    ui::HoldGesture    m_radialOpenHold{};
+    bool               m_radialHoldPending = false;
+    ULONGLONG          m_radialPromptAppearTick = 0;
+    ULONGLONG          m_radialPromptDisappearTick = 0;
+    float              m_radialPromptAlpha = 0.0f;
 };
 
 } // namespace cmm
