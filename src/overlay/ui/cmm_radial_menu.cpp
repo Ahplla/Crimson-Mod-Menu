@@ -1336,6 +1336,7 @@ bool UiController::RenderRadial(ID2D1RenderTarget* dc, float screenWidth, float 
         ctx.mouseValid = true;
         ctx.mouseX = frame.mouse.x;
         ctx.mouseY = frame.mouse.y;
+        ctx.frameTick = now;
         ctx.clickEffect = &m_clickEffect;
         D2D1_MATRIX_3X2_F previous{};
         dc->GetTransform(&previous);
