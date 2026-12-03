@@ -12,7 +12,7 @@ register_mod accepts a CrimsonModRegistration descriptor and returns 1 when acce
 | fallback_name | const char* | Display name used before localized metadata is available; a null pointer uses mod_id |
 | mod_version | const char* | The participating mod's version string |
 | mod_author | const char* | Author or team display name |
-| has_homepage | uint8_t | Set to 1 to show the optional homepage tab; 0 keeps only the mod's own tabs |
+| has_homepage | uint8_t | Leave at 0 (default) to hide the synthetic homepage tab and keep only the mod's own tabs; set to 1 only when opting in to the built-in homepage tab |
 | reserved | Three bytes | Initialize to zero |
 | user_data | void* | Mod owned state passed to the registration callbacks |
 
@@ -43,7 +43,7 @@ The menu requests content on demand and retains its own copies. Keep response st
 | CrimsonModHomepage | version | Optional version display |
 | CrimsonModHomepage | url | Full HTTP or HTTPS address with a host; null or empty keeps the homepage within the menu |
 
-Provide get_homepage and a valid url to show the localized Mod Page action, which opens the player's default browser. Set has_homepage to 1 to also display the built in introduction tab, or leave it at 0 to keep the mod's own tab layout. Hosts that require has_homepage to be 1 show external links only with the introduction tab.
+Provide get_homepage and a valid url to show the localized Mod Page action, which opens the player's default browser. By default (when has_homepage is omitted or 0), the synthetic homepage tab stays hidden. Set has_homepage to 1 only if the mod explicitly opts in to the built-in introduction tab; the field remains supported for backward compatibility. Hosts that require has_homepage to be 1 show external links only with the introduction tab.
 
 ## Event callbacks
 

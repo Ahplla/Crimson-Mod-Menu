@@ -224,6 +224,13 @@ bool UiController::AddFocusedToRadial() {
         entry.tab_key = m_model.tabs[row.tab_index].tab_key;
         entry.item_key = row.item.key;
     }
+    if (HostConfigStore::Instance().HasRadialEntry(entry)) {
+        if (!HostConfigStore::Instance().RemoveRadialEntry(entry)) return false;
+        audio::Play(CRIMSON_SOUND_CANCEL);
+        m_model.SetStatusBanner(I18nManager::Instance().GetText("cmm_radial_removed", "Removed from the wheel."));
+        if (m_model.radialSelection) m_radialReturnRequested = true;
+        return true;
+    }
     // 再次解析稳定身份，防止绘制快照过期后添加隐藏、禁用或已注销的目标。
     // Re-resolve stable identities so a stale draw snapshot cannot add a hidden, disabled or unregistered target.
     RegisteredMod mod;
@@ -3196,8 +3203,18 @@ void UiController::ComputeLayout(const ViewportMetrics& vp, InputDevice dev, con
             });
         }
         if (CanAddFocusedToRadial()) {
+            const auto& row = m_model.rows[m_model.selectedRowIndex];
+            RadialEntry entry{row.mod_id, {}, {}};
+            if (row.kind != RowKind::ModHeader) {
+                entry.tab_key = m_model.tabs[row.tab_index].tab_key;
+                entry.item_key = row.item.key;
+            }
+            const bool inWheel = HostConfigStore::Instance().HasRadialEntry(entry);
             const auto key = makeKey('T', 5);
-            const auto label = Utf8ToWide(I18nManager::Instance().GetTextForLanguage(langCode, "cmm_radial_add_to_wheel", "Add to Wheel"));
+            const auto label = Utf8ToWide(I18nManager::Instance().GetTextForLanguage(
+                langCode,
+                inWheel ? "cmm_radial_remove_from_wheel" : "cmm_radial_add_to_wheel",
+                inWheel ? "Remove from Wheel" : "Add to Wheel"));
             m_model.keyguides.insert(m_model.keyguides.begin(), {key.first, key.second, label, OverlayAction::RadialAdd, {}});
         }
     }

@@ -2,43 +2,8 @@
 #include "cmm_resource_ids.h"
 #include "crimson_mod_menu_version.h"
 
-; 文件用途：Windows 资源脚本，嵌入版本信息与游戏原生 UI 图集
-; File purpose: Windows resource script embedding version info and the game's native UI texture atlases
-
-; 版本信息资源
-; Version information resource
-VS_VERSION_INFO VERSIONINFO
- FILEVERSION    CRIMSON_MOD_MENU_VERSION_MAJOR,CRIMSON_MOD_MENU_VERSION_MINOR,CRIMSON_MOD_MENU_VERSION_PATCH,0
- PRODUCTVERSION CRIMSON_MOD_MENU_VERSION_MAJOR,CRIMSON_MOD_MENU_VERSION_MINOR,CRIMSON_MOD_MENU_VERSION_PATCH,0
- FILEFLAGSMASK  VS_FFI_FILEFLAGSMASK
- FILEFLAGS      0x0L
- FILEOS         VOS_NT_WINDOWS32
- FILETYPE       VFT_DLL
- FILESUBTYPE    VFT2_UNKNOWN
-BEGIN
-    BLOCK "StringFileInfo"
-    BEGIN
-        ; 字符串版本信息块（语言代码页 040904B0 = 英语-美国，Unicode）
-        ; String version info block (locale 040904B0 = en-US, Unicode)
-        BLOCK "040904B0"
-        BEGIN
-            VALUE "CompanyName",      "dofo7777"
-            VALUE "FileDescription",  "Crimson Mod Menu"
-            VALUE "FileVersion",      CRIMSON_MOD_MENU_VERSION_STRING
-            VALUE "InternalName",     "CrimsonModMenu.asi"
-            VALUE "LegalCopyright",   "Copyright (C) 2026 dofo7777, Daebak"
-            VALUE "OriginalFilename", "CrimsonModMenu.asi"
-            VALUE "ProductName",      "Crimson Mod Menu"
-            VALUE "ProductVersion",   CRIMSON_MOD_MENU_VERSION_STRING
-        END
-    END
-    BLOCK "VarFileInfo"
-    BEGIN
-        ; 语言/代码页翻译声明（0x0409 = en-US，1200 = Unicode）
-        ; Translation declaration (0x0409 = en-US, 1200 = Unicode)
-        VALUE "Translation", 0x0409, 1200
-    END
-END
+; 文件用途：Windows 资源脚本，嵌入游戏原生 UI 图集
+; File purpose: Windows resource script embedding the game's native UI texture atlases
 
 ; 游戏原生 UI 图集（编译时直接内嵌至 ASI 文件）
 ; Native game UI textures (embedded into the ASI file at compile time)

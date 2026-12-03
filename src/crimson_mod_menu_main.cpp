@@ -1370,7 +1370,7 @@ void RegisterMenu() {
     reg.fallback_name = kSelfModName;
     reg.mod_version = CRIMSON_MOD_MENU_VERSION_STRING;
     reg.mod_author = "dofo7777, Daebak";
-    reg.has_homepage = 1;
+    reg.has_homepage = 0;
     reg.get_mod_info = &SelfGetModInfo;
     reg.get_tabs = &SelfGetTabs;
     reg.get_tab_content = &SelfGetTabContent;

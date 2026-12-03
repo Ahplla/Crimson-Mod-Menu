@@ -94,8 +94,6 @@ using GetAsyncKeyStateFn  = SHORT(WINAPI*)(int);
 using GetKeyStateFn       = SHORT(WINAPI*)(int);
 using GetKeyboardStateFn  = BOOL(WINAPI*)(PBYTE);
 using SetCursorPosFn      = BOOL(WINAPI*)(int, int);
-using SetPhysicalCursorPosFn = BOOL(WINAPI*)(int, int);
-using SetCursorFn         = HCURSOR(WINAPI*)(HCURSOR);
 using GetCursorPosFn      = BOOL(WINAPI*)(LPPOINT);
 using ClipCursorFn        = BOOL(WINAPI*)(const RECT*);
 
@@ -107,8 +105,6 @@ GetAsyncKeyStateFn  g_origGetAsyncKeyState = nullptr;
 GetKeyStateFn       g_origGetKeyState = nullptr;
 GetKeyboardStateFn  g_origGetKeyboardState = nullptr;
 SetCursorPosFn      g_origSetCursorPos = nullptr;
-SetPhysicalCursorPosFn g_origSetPhysicalCursorPos = nullptr;
-SetCursorFn         g_origSetCursor = nullptr;
 GetCursorPosFn      g_origGetCursorPos = nullptr;
 ClipCursorFn        g_origClipCursor = nullptr;
 XInputGetStateFn    g_origXInputGetState = nullptr;
@@ -425,22 +421,6 @@ BOOL WINAPI HookSetCursorPos(int X, int Y) {
     NativeInputBypass bypass;
     if (g_suppressGameInput.load(std::memory_order_acquire)) return TRUE;
     return g_origSetCursorPos ? g_origSetCursorPos(X, Y) : ::SetCursorPos(X, Y);
-}
-
-// 菜单打开时吞掉游戏对物理光标位置的设置与系统光标切换，避免光标闪烁与回传。
-// Swallow game SetPhysicalCursorPos and SetCursor calls while open to prevent cursor flickering and teleporting.
-BOOL WINAPI HookSetPhysicalCursorPos(int X, int Y) {
-    cmm::hook::ScopedRuntimeHookCall hookCall;
-    NativeInputBypass bypass;
-    if (g_suppressGameInput.load(std::memory_order_acquire)) return TRUE;
-    return g_origSetPhysicalCursorPos ? g_origSetPhysicalCursorPos(X, Y) : ::SetPhysicalCursorPos(X, Y);
-}
-
-HCURSOR WINAPI HookSetCursor(HCURSOR hCursor) {
-    cmm::hook::ScopedRuntimeHookCall hookCall;
-    NativeInputBypass bypass;
-    if (g_suppressGameInput.load(std::memory_order_acquire)) return nullptr;
-    return g_origSetCursor ? g_origSetCursor(hCursor) : ::SetCursor(hCursor);
 }
 
 // 菜单打开时冻结游戏通过 GetCursorPos 读取的坐标，不让游戏收到鼠标移动。
@@ -805,16 +785,6 @@ void OverlayInput::InstallGameInputSuppression() {
                     std::memcpy(&g_origSetCursorPos, slot, sizeof(void*));
                 if (g_origSetCursorPos)
                     PatchIatSlot(slot, reinterpret_cast<void*>(&HookSetCursorPos), reinterpret_cast<void*>(g_origSetCursorPos));
-            } else if (std::strcmp(fnName, "SetPhysicalCursorPos") == 0) {
-                if (!g_origSetPhysicalCursorPos && *slot != reinterpret_cast<void*>(&HookSetPhysicalCursorPos))
-                    std::memcpy(&g_origSetPhysicalCursorPos, slot, sizeof(void*));
-                if (g_origSetPhysicalCursorPos)
-                    PatchIatSlot(slot, reinterpret_cast<void*>(&HookSetPhysicalCursorPos), reinterpret_cast<void*>(g_origSetPhysicalCursorPos));
-            } else if (std::strcmp(fnName, "SetCursor") == 0) {
-                if (!g_origSetCursor && *slot != reinterpret_cast<void*>(&HookSetCursor))
-                    std::memcpy(&g_origSetCursor, slot, sizeof(void*));
-                if (g_origSetCursor)
-                    PatchIatSlot(slot, reinterpret_cast<void*>(&HookSetCursor), reinterpret_cast<void*>(g_origSetCursor));
             } else if (std::strcmp(fnName, "GetCursorPos") == 0) {
                 if (!g_origGetCursorPos && *slot != reinterpret_cast<void*>(&HookGetCursorPos))
                     std::memcpy(&g_origGetCursorPos, slot, sizeof(void*));
@@ -1116,7 +1086,6 @@ void OverlayInput::Reset() {
     m_mouseState.rightClicked = false;
     m_mouseState.moved = false;
     m_mouseState.wheelDelta = 0.0f;
-    m_lastMouseMoveTick.store(0, std::memory_order_release);
     m_textEvents = {};
     m_pendingHighSurrogate = 0;
     m_keybindResult = {};
@@ -2292,7 +2261,6 @@ bool OverlayInput::HandleWin32Message(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
 
         case WM_MOUSEMOVE: {
             m_activeDevice.store(InputDevice::KeyboardMouse, std::memory_order_release);
-            m_lastMouseMoveTick.store(GetTickCount64(), std::memory_order_release);
             const float mx = static_cast<float>(GET_X_LPARAM(lParam));
             const float my = static_cast<float>(GET_Y_LPARAM(lParam));
             std::lock_guard<std::mutex> lock(m_mutex);
@@ -2394,10 +2362,6 @@ bool OverlayInput::HandleWin32Message(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
 // Fallback: when the menu is open but the game hides the cursor via SetCursor and no WM_MOUSEMOVE arrives, update the mouse position from screen coordinates
 void OverlayInput::UpdateCursorFallback() {
     if (!m_menuOpen.load(std::memory_order_acquire)) return;
-    // 窗口线程刚收到 WM_MOUSEMOVE 时不从后台轮询 GetCursorPos 覆盖坐标，避免两条路径竞争抖动。
-    // Skip GetCursorPos polling while WM_MOUSEMOVE is actively arriving so the two paths never race.
-    const ULONGLONG lastMove = m_lastMouseMoveTick.load(std::memory_order_acquire);
-    if (lastMove != 0 && (GetTickCount64() - lastMove) < 100) return;
     HWND hwnd = m_attachedHwnd.load(std::memory_order_acquire);
     if (!hwnd || !IsWindow(hwnd)) return;
 
