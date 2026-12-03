@@ -1814,7 +1814,15 @@ LRESULT CALLBACK OverlayInput::SubclassWndProc(HWND hwnd, UINT msg, WPARAM wPara
                 return imeRes;
             }
             if ((msg == WM_KEYDOWN || msg == WM_KEYUP) && static_cast<UINT>(wParam) == VK_PROCESSKEY) {
-                return DefWindowProcW(hwnd, msg, wParam, lParam);
+                // 输入法激活时 Ctrl 组合键（如 Ctrl+A/C/V/X/Z/Y，排除 AltGr）不应交给 DefWindowProcW，避免被 IME 当成字符输入。
+                // Do not forward Ctrl combinations (e.g. Ctrl+A/C/V/X/Z/Y, excluding AltGr) to DefWindowProcW under IME so the IME cannot turn them into typed text.
+                const bool altDown = (self.m_editModifiers.load() & 48u) != 0u ||
+                    ((g_origGetAsyncKeyState ? g_origGetAsyncKeyState(VK_MENU) : ::GetAsyncKeyState(VK_MENU)) & 0x8000) != 0;
+                const bool ctrlDown = !altDown && ((self.m_editModifiers.load() & 3u) != 0u ||
+                    ((g_origGetAsyncKeyState ? g_origGetAsyncKeyState(VK_CONTROL) : ::GetAsyncKeyState(VK_CONTROL)) & 0x8000) != 0);
+                if (!ctrlDown) {
+                    return DefWindowProcW(hwnd, msg, wParam, lParam);
+                }
             }
         }
         if (self.HandleWin32Message(hwnd, msg, wParam, lParam)) {
@@ -2032,6 +2040,9 @@ bool OverlayInput::HandleWin32Message(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             return true;
         }
         if (msg == WM_CHAR) {
+            const bool alt = (m_editModifiers.load()&48u) || ((g_origGetAsyncKeyState ? g_origGetAsyncKeyState(VK_MENU) : ::GetAsyncKeyState(VK_MENU))&0x8000);
+            const bool ctrl = !alt && ((m_editModifiers.load()&3u) || ((g_origGetAsyncKeyState ? g_origGetAsyncKeyState(VK_CONTROL) : ::GetAsyncKeyState(VK_CONTROL))&0x8000));
+            if (ctrl) return true;
             const wchar_t ch = static_cast<wchar_t>(wParam);
             // 控制字符由 WM_KEYDOWN 统一处理，避免 Backspace/Enter 双重触发
             // Control characters are handled uniformly in WM_KEYDOWN to avoid double-firing Backspace/Enter
@@ -2055,7 +2066,7 @@ bool OverlayInput::HandleWin32Message(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             return true;
         }
         if (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) {
-            const UINT vk = static_cast<UINT>(wParam);
+            const UINT vk = ResolveProcessKeyVk(hwnd, static_cast<UINT>(wParam), lParam);
             // Ctrl+Alt（含 AltGr）用于输入字符（如波兰语 AltGr+A = ą），不作为编辑快捷键。
             // Ctrl+Alt (including AltGr) types characters (e.g. Polish AltGr+A = ą) and is not an editing shortcut.
             const bool alt = (m_editModifiers.load()&48u) || ((g_origGetAsyncKeyState ? g_origGetAsyncKeyState(VK_MENU) : ::GetAsyncKeyState(VK_MENU))&0x8000);
