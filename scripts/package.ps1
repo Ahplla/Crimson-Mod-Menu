@@ -1,12 +1,12 @@
-[CmdletBinding()]
+﻿[CmdletBinding()]
 param(
     [switch]$SkipTests,
     [switch]$SkipBuild,
     [string]$SevenZipPath = $env:CRIMSON_MOD_MENU_7ZIP
 )
 
-# 先执行同一正式构建，再将 ASI 与许可证打包为 7z（BCJ + LZMA2 -mx=9）；默认配置由 ASI 首次启动时创建。
-# Run the official build first, then pack the ASI and license notices into a 7z archive (BCJ + LZMA2 -mx=9); default INI is created on first launch.
+# 先执行同一正式构建，再将 ASI 打包为 7z（BCJ + LZMA2 -mx=9）；默认配置由 ASI 首次启动时创建。
+# Run the official build first, then pack the ASI into a 7z archive (BCJ + LZMA2 -mx=9); default INI is created on first launch.
 $ErrorActionPreference = "Stop"
 $projectRoot = Split-Path -Parent $PSScriptRoot
 $workspaceRoot = Split-Path -Parent $projectRoot
@@ -96,12 +96,8 @@ if (-not [regex]::IsMatch($changelogText, $changelogVersionPattern)) {
 $package = Join-Path $packageDirectory "CrimsonModMenu-$version.7z"
 $candidatePackage = Join-Path $buildDirectory "package-staging\CrimsonModMenu-$version.7z.pending"
 $builtAsi = Join-Path $buildDirectory "CrimsonModMenu.asi"
-$builtLicense = Join-Path $projectRoot "LICENSE"
-$builtNotices = Join-Path $projectRoot "Licenses.txt"
-foreach ($required in @($builtAsi, $builtLicense, $builtNotices)) {
-    if (-not (Test-Path -LiteralPath $required -PathType Leaf)) {
-        throw "Missing required package input: $required"
-    }
+if (-not (Test-Path -LiteralPath $builtAsi -PathType Leaf)) {
+    throw "Missing required package input: $builtAsi"
 }
 
 $stagingDirectory = Join-Path $buildDirectory "package-staging"
@@ -119,11 +115,7 @@ if (Test-Path -LiteralPath $stagingDirectory) {
 New-Item -ItemType Directory -Force -Path $stagingDirectory | Out-Null
 
 $asiInput = Join-Path $stagingDirectory "CrimsonModMenu.asi"
-$licenseInput = Join-Path $stagingDirectory "LICENSE"
-$noticesInput = Join-Path $stagingDirectory "Licenses.txt"
 Copy-Item -LiteralPath $builtAsi -Destination $asiInput -Force
-Copy-Item -LiteralPath $builtLicense -Destination $licenseInput -Force
-Copy-Item -LiteralPath $builtNotices -Destination $noticesInput -Force
 
 New-Item -ItemType Directory -Force -Path $packageDirectory | Out-Null
 if (Test-Path -LiteralPath $candidatePackage -PathType Leaf) {
@@ -139,7 +131,7 @@ try {
     # 7z：BCJ 预处理 x86/x64 跳转地址，再以 LZMA2 Ultra (-mx=9) 压缩。
     # 7z: BCJ pre-filters x86/x64 branch targets, followed by LZMA2 Ultra (-mx=9) compression.
     $archiveOutput = & $sevenZip a -t7z -m0=BCJ -m1=LZMA2 -mx=9 `
-        "-w$stagingDirectory" $candidatePackage 'CrimsonModMenu.asi' 'LICENSE' 'Licenses.txt' -y 2>&1
+        "-w$stagingDirectory" $candidatePackage 'CrimsonModMenu.asi' -y 2>&1
     $archiveExitCode = $LASTEXITCODE
 } finally {
     Pop-Location
