@@ -64,6 +64,8 @@ struct HostConfig {
     bool        toasts_enabled = true;
     bool        auto_save         = false;       // 默认关闭“自动保存”：修改与保存分离，退出前弹窗询问是否保存
                                                  // Auto-save off by default: edits and saves are separated, prompt before exit
+    bool        logging_enabled   = true;        // 是否启用诊断日志文件输出（可在菜单或 INI 中关闭）
+                                                 // Whether diagnostic log file output is enabled (can be disabled in menu or INI)
     bool        force_gamepad_ui  = false;       // 强制使用手柄风格 UI（键鼠用户也可预览手柄图标与虚拟键盘）
                                                  // Force gamepad-style UI (lets keyboard/mouse users preview gamepad icons and virtual keyboard)
     // 鼠标模式也在编辑时显示虚拟键盘。
@@ -122,6 +124,7 @@ public:
     void UpdateToastsEnabled(bool enabled);
     bool ToastsEnabled() const noexcept;
     void UpdateAutoSave(bool enabled);
+    void UpdateLoggingEnabled(bool enabled);
     void UpdateUiSoundVolume(unsigned percent);
     void UpdateMenuBackground(MenuBackgroundMode mode);
     void UpdateMenuBackgroundOpacity(unsigned percent);

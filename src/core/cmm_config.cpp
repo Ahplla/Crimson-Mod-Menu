@@ -550,6 +550,9 @@ HostConfig HostConfigStore::Load() {
         if (doc.TryGet("General", "AutoSave", &val)) {
             loaded.auto_save = ParseBoolValue(val, false);
         }
+        if (doc.TryGet("Diagnostics", "Logging", &val)) {
+            loaded.logging_enabled = ParseBoolValue(val, true);
+        }
         if (doc.TryGet("Audio", "Volume", &val)) {
             unsigned percent = 100;
             const auto parsed = std::from_chars(val.data(), val.data() + val.size(), percent);
@@ -699,6 +702,11 @@ bool HostConfigStore::ToastsEnabled() const noexcept {
 void HostConfigStore::UpdateAutoSave(bool enabled) {
     std::lock_guard<std::mutex> lock(g_cfg_mutex);
     g_cfg.auto_save = enabled;
+}
+
+void HostConfigStore::UpdateLoggingEnabled(bool enabled) {
+    std::lock_guard<std::mutex> lock(g_cfg_mutex);
+    g_cfg.logging_enabled = enabled;
 }
 
 // 更新强制手柄 UI 开关
@@ -859,6 +867,7 @@ bool HostConfigStore::WriteConfigFile(const std::wstring& path, const HostConfig
     for (std::size_t i = 0; i < cfg.radial_entries.size(); ++i)
         doc.Set("RadialEntries", std::to_string(i), EncodeRadialEntry(cfg.radial_entries[i]));
     doc.Set("General", "AutoSave", cfg.auto_save ? "true" : "false");
+    doc.Set("Diagnostics", "Logging", cfg.logging_enabled ? "true" : "false");
     doc.Set("Notifications", "Enabled", cfg.toasts_enabled ? "true" : "false");
     doc.Set("Safety", "CallbackTimeoutMs", std::to_string(cfg.callback_timeout_ms));
     for (const auto& [mod_id, enabled] : cfg.mod_enabled) doc.Set("Mods", mod_id, enabled ? "1" : "0");

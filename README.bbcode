@@ -1,0 +1,178 @@
+[center][size=6][b]Crimson Mod Menu[/b][/size]
+
+In-game mod menu for Crimson Desert
+《红色沙漠》游戏内模组菜单[/center]
+
+[size=5][b]Overview 简介[/b][/size]
+
+Crimson Mod Menu provides a unified in-game settings menu and radial quick menu for Crimson Desert ASI mods.
+
+Crimson Mod Menu 为《红色沙漠》ASI 模组提供统一的游戏内设置菜单、轮盘快捷菜单。
+
+[b]Github: [/b] [url=https://github.com/dofo7777/Crimson-Mod-Menu]https://github.com/dofo7777/Crimson-Mod-Menu[/url]
+[b]Wiki:[/b] [url=https://github.com/dofo7777/Crimson-Mod-Menu/tree/master/wiki]https://github.com/dofo7777/Crimson-Mod-Menu/tree/master/wiki[/url]
+[b]Discord:[/b] [url=https://discord.gg/ddgbFyhcxB]https://discord.gg/ddgbFyhcxB[/url]
+
+[list]
+[*]Unified in-game mod settings menu (default F5 or View + LB). Supports search, 15 languages, virtual keyboard, and keyboard/mouse or controller operation.[/*]
+[*]Radial quick menu (default F6 or View + RB) with 8 customizable shortcut slots per page; press Tab or Left Stick click to open the full menu.[/*]
+[/list]
+
+[list]
+[*]统一的游戏内模组设置菜单（默认 F5 或 View + LB 打开）。支持搜索、支持 15 种语言、虚拟键盘，以及键鼠与手柄操作。[/*]
+[*]轮盘快捷菜单（默认 F6 或 View + RB），每页提供 8 个自定义快捷槽位，按 Tab 或手柄左摇杆按下可直接打开完整菜单。[/*]
+[/list]
+
+[size=5][b]For Mod Authors 模组作者适配[/b][/size]
+
+Crimson Mod Menu is licensed under the MIT License. Mod authors can add support for or use Crimson Mod Menu without needing to publish source code or facing any restrictions.
+
+Mod authors can integrate with Crimson Mod Menu through the C ABI (CrimsonModMenu_GetApi) or the header-only C++ wrapper. Thank you for adapting existing or new mods.
+
+[list]
+[*]Integration guide, API reference, and examples: [url=https://github.com/dofo7777/Crimson-Mod-Menu/tree/master/wiki]https://github.com/dofo7777/Crimson-Mod-Menu/tree/master/wiki[/url][/*]
+[*]Source repository and SDK headers: [url=https://github.com/dofo7777/Crimson-Mod-Menu]https://github.com/dofo7777/Crimson-Mod-Menu[/url][/*]
+[/list]
+
+Crimson Mod Menu 使用 MIT 许可，模组作者无需公开代码，或受到任何限制即可添加支持或使用 Crimson Mod Menu。
+
+模组作者可通过 C ABI（CrimsonModMenu_GetApi）或纯头文件 C++ 封装接入 Crimson Mod Menu。感谢你愿意为你的现有或新模组添加适配。
+
+[list]
+[*]接入指南、API 参考与示例代码：[url=https://github.com/dofo7777/Crimson-Mod-Menu/tree/master/wiki]https://github.com/dofo7777/Crimson-Mod-Menu/tree/master/wiki[/url][/*]
+[*]源码仓库与 SDK 头文件：[url=https://github.com/dofo7777/Crimson-Mod-Menu]https://github.com/dofo7777/Crimson-Mod-Menu[/url][/*]
+[/list]
+
+[size=5][b]Credits 鸣谢[/b][/size]
+
+[list]
+[*]Thanks to Ahplla for creating the Crimson Mod Menu logo and providing many helpful suggestions.[/*]
+[*]Thanks to Daebak for contributing code.[/*]
+[*]Thanks to Ratrider for feedback and suggestions.[/*]
+[/list]
+
+[list]
+[*]感谢 Ahplla 创建 Crimson Mod Menu 的 Logo 并提供了许多宝贵建议，非常感谢。[/*]
+[*]感谢 Daebak 贡献代码。[/*]
+[*]感谢 Ratrider 提供的反馈与建议。[/*]
+[/list]
+
+[size=5][b]Installation[/b][/size]
+
+[b]Mod manager (Recommended)[/b]
+
+[list=1]
+[*]Exit the game completely.[/*]
+[*]Install [url=https://www.nexusmods.com/crimsondesert/mods/633]Definitive Mod Manager[/url].[/*]
+[*]Drag the unextracted CrimsonModMenu release archive onto the manager window.[/*]
+[*]Confirm that the mod manager reports Crimson Mod Menu as installed. The manager installs CrimsonModMenu.asi into bin64 and manages the loader required by ASI Mods. Crimson Mod Menu creates CrimsonModMenu.ini the first time the game starts.[/*]
+[*]Start the game and press F5 (or View + LB) to open the Mod Menu.[/*]
+[/list]
+
+[b]Manual installation[/b]
+
+[list=1]
+[*]Exit the game completely.[/*]
+[*]Open the game's bin64 folder.
+
+The default Steam location is usually: [System Disk]\Program Files (x86)\Steam\steamapps\common\Crimson Desert\bin64[/*]
+[*]Download [url=https://github.com/ThirteenAG/Ultimate-ASI-Loader/releases]Ultimate ASI Loader[/url] and choose Ultimate-ASI-Loader_x64.zip from the release assets.[/*]
+[*]Extract dinput8.dll, rename it to winmm.dll, and copy winmm.dll into bin64 next to CrimsonDesert.exe.[/*]
+[*]Copy CrimsonModMenu.asi from the release archive into bin64.[/*]
+[*]The bin64 folder should now contain CrimsonDesert.exe, winmm.dll, and CrimsonModMenu.asi.[/*]
+[*]Start the game. If CrimsonModMenu.ini is missing, the Mod will recreate the default file automatically.[/*]
+[/list]
+
+[size=5][b]Configuration[/b][/size]
+
+Press F5 (or View + LB) in-game to open the Mod Menu, or edit CrimsonModMenu.ini in bin64.
+
+[size=5][b]Using the features[/b][/size]
+
+[b]Mod Settings Menu[/b]
+
+Press F5 (or View + LB) to open the Mod Menu. You can browse registered mods, search settings, change bindings, manage per-mod enable states, and reorder screen overlays.
+
+[b]Radial Quick Menu[/b]
+
+Hold F6 (or View + RB) to open the radial quick menu. Each outer page holds up to 8 shortcuts added from the menu (F2 or View). Press Tab (or Left Stick click) inside the radial wheel to open the full Mod Menu.
+
+[size=5][b]Logs and Troubleshooting[/b][/size]
+
+When logging is enabled ([Diagnostics] Logging=true in CrimsonModMenu.ini), every game launch creates a UTC-timestamped log file inside the bin64 folder.
+
+CrimsonModMenu-date-timeZ.log
+
+Crimson Mod Menu keeps only the five newest log files. You can disable logging in the General settings tab or by setting Logging=false under [Diagnostics].
+
+When reporting a problem on [url=https://github.com/dofo7777/Crimson-Mod-Menu/issues]GitHub Issues[/url], include the newest log file. You may redact information that you do not wish to share.
+
+[size=5][b]Uninstallation[/b][/size]
+
+If Crimson Mod Menu was installed through DMM, uninstall Crimson Mod Menu in the Mod manager.
+
+For a manual installation, exit the game completely, then delete these files manually. You must delete them even if Crimson Mod Menu has already been uninstalled through the Mod manager:
+
+CrimsonModMenu.asi
+CrimsonModMenu.ini
+CrimsonModMenu-*.log
+
+[b][size=5]安装[/size][/b]
+
+[b]模组管理器安装（推荐）[/b]
+
+[list=1]
+[*]完全退出游戏。[/*]
+[*]安装 [url=https://www.nexusmods.com/crimsondesert/mods/633]Definitive Mod Manager[/url]。[/*]
+[*]将未解压的 CrimsonModMenu 发布压缩包拖入模组管理器窗口。[/*]
+[*]确认模组管理器显示已安装。模组管理器会把 CrimsonModMenu.asi 安装到 bin64，并管理 ASI 模组所需的加载器。首次启动游戏时，Crimson Mod Menu 会自动创建 CrimsonModMenu.ini。[/*]
+[*]启动游戏，按 F5（或手柄 View + LB）即可打开模组菜单。[/*]
+[/list]
+
+[b]手动安装[/b]
+
+[list=1]
+[*]完全退出游戏。[/*]
+[*]打开游戏的 bin64 文件夹。
+
+Steam 默认位置通常为：[System Disk]\Program Files (x86)\Steam\steamapps\common\Crimson Desert\bin64[/*]
+[*]打开 [url=https://github.com/ThirteenAG/Ultimate-ASI-Loader/releases]Ultimate ASI Loader 发布页面[/url]，从 Assets 下载 Ultimate-ASI-Loader_x64.zip。[/*]
+[*]解压得到 dinput8.dll，将其重命名为 winmm.dll，再复制到 bin64，与 CrimsonDesert.exe 放在同一目录。[/*]
+[*]将发布压缩包中的 CrimsonModMenu.asi 复制到 bin64。[/*]
+[*]此时 bin64 中至少应有 CrimsonDesert.exe、winmm.dll 和 CrimsonModMenu.asi。[/*]
+[*]启动游戏。如果 CrimsonModMenu.ini 缺失，模组会自动重新创建默认配置文件。[/*]
+[/list]
+
+[size=5][b]配置[/b][/size]
+
+游戏中按 F5（或手柄 View + LB）打开模组菜单，或直接编辑 bin64 中的 CrimsonModMenu.ini。
+
+[size=5][b]功能用法[/b][/size]
+
+[b]模组设置菜单[/b]
+
+游戏中按 F5（或手柄 View + LB）打开模组菜单，可浏览已注册模组、搜索设置项、修改按键绑定、管理模组启停以及调整屏幕叠加层排序。
+
+[b]轮盘快捷菜单[/b]
+
+按住 F6（或手柄 View + RB）打开轮盘快捷菜单。外环每页最多可存放 8 个从菜单添加（F2 或 View）的快捷项。在轮盘内按 Tab（或手柄左摇杆按下）可直接打开完整模组菜单。
+
+[size=5][b]日志与问题反馈[/b][/size]
+
+启用日志时（CrimsonModMenu.ini 中 [Diagnostics] Logging=true），每次启动游戏都会在 bin64 文件夹中创建一份带 UTC 时间的日志文件。
+
+CrimsonModMenu-date-timeZ.log
+
+Crimson Mod Menu 只保留最新的五份日志。可在“常规”设置页或将 [Diagnostics] 下的 Logging 设为 false 来关闭日志。
+
+在 [url=https://github.com/dofo7777/Crimson-Mod-Menu/issues]GitHub Issues[/url] 反馈问题时，请附上最新的日志文件。不希望公开的信息可以先行删除或遮盖。
+
+[size=5][b]卸载[/b][/size]
+
+如果通过 DMM 安装，请在模组管理器中卸载 Crimson Mod Menu。
+
+手动安装的用户请完全退出游戏，再手动删除下列文件。即使已在模组管理器中卸载 Crimson Mod Menu，也需要删除这些文件：
+
+CrimsonModMenu.asi
+CrimsonModMenu.ini
+CrimsonModMenu-*.log

@@ -6,6 +6,7 @@
 #include "cmm_licenses.h"
 #include "core/cmm_config.h"
 #include "core/cmm_log.h"
+#include "core/cmm_browser_launcher.h"
 #include "core/cmm_callback_watchdog.h"
 #include "mod_discovery/cmm_registry.h"
 #include "bridge/cmm_i18n.h"
@@ -289,12 +290,29 @@ const LangText kSelfForcePadDesc[] = {
 // The independent virtual keyboard toggle preserves the current input device and prompts.
 const LangText kSelfForceKeyboardTitle[] = {
     { "eng", "Always Show Virtual Keyboard" }, { "zho-cn", "强制开启虚拟键盘" }, { "zho-tw", "強制開啟虛擬鍵盤" },
-    { "kor", "가상 키보드 항상 표시" }, { "jpn", "仮想キーボードを常に表示" }
+    { "kor", "가상 키보드 항상 표시" }, { "jpn", "仮想キーボードを常に表示" },
+    { "ger", "Virtuelle Tastatur immer anzeigen" }, { "fre", "Toujours afficher le clavier virtuel" },
+    { "spa-es", "Mostrar siempre el teclado virtual" }, { "spa-mx", "Mostrar siempre el teclado virtual" },
+    { "por-br", "Sempre mostrar teclado virtual" }, { "rus", "Всегда показывать экранную клавиатуру" },
+    { "ita", "Mostra sempre tastiera virtuale" }, { "pol", "Zawsze pokazuj klawiaturę ekranową" },
+    { "tur", "Sanal Klavyeyi Her Zaman Göster" }, { "ara", "إظهار لوحة المفاتيح الافتراضية دائماً" }
 };
 const LangText kSelfForceKeyboardDesc[] = {
     { "eng", "Show the docked virtual keyboard whenever a text field is focused, including mouse mode. The page resizes above it." },
     { "zho-cn", "编辑文本时自动显示底部虚拟键盘，支持鼠标点击和手柄操作；页面自动缩小以避让键盘。" },
-    { "zho-tw", "編輯文字時自動顯示底部虛擬鍵盤，支援滑鼠與手把操作；頁面自動縮小以避讓鍵盤。" }
+    { "zho-tw", "編輯文字時自動顯示底部虛擬鍵盤，支援滑鼠與手把操作；頁面自動縮小以避讓鍵盤。" },
+    { "kor", "마우스 모드를 포함해 텍스트 입력란에 초점이 맞춰질 때마다 하단 가상 키보드를 표시합니다. 페이지 높이가 키보드 위로 자동 조정됩니다." },
+    { "jpn", "マウス操作時を含め、テキスト欄にフォーカスすると下部に仮想キーボードを表示します。ページはその上に収まるよう自動調整されます。" },
+    { "ger", "Zeigt die angedockte virtuelle Tastatur bei jedem fokussierten Textfeld an, auch im Mausmodus. Die Seite passt sich darüber an." },
+    { "fre", "Affiche le clavier virtuel ancré dès qu'un champ texte est sélectionné, même à la souris. La page se redimensionne au-dessus." },
+    { "spa-es", "Muestra el teclado virtual acoplado al enfocar un campo de texto, incluso con ratón. La página se ajusta encima." },
+    { "spa-mx", "Muestra el teclado virtual acoplado al enfocar un campo de texto, incluso con ratón. La página se ajusta arriba." },
+    { "por-br", "Exibe o teclado virtual acoplado sempre que um campo de texto estiver em foco, incluindo no modo mouse. A página se ajusta acima dele." },
+    { "rus", "Показывает закреплённую экранную клавиатуру при фокусе на текстовом поле, включая режим мыши. Страница подстраивается сверху." },
+    { "ita", "Mostra la tastiera virtuale ancorata quando un campo di testo è attivo, anche con il mouse. La pagina si ridimensiona sopra." },
+    { "pol", "Pokazuje zadokowaną klawiaturę ekranową po wybraniu pola tekstowego, także w trybie myszy. Strona dopasowuje się powyżej." },
+    { "tur", "Fare modu dahil bir metin alanına odaklanıldığında alt sanal klavyeyi gösterir. Sayfa klavyenin üstüne sığacak şekilde daralır." },
+    { "ara", "يعرض لوحة المفاتيح الافتراضية المثبتة عند التركيز على أي حقل نصي، بما في ذلك وضع الفأرة، مع تقليص الصفحة فوقها." }
 };
 
 // "虚拟手柄测试面板" 设置项标题与描述的多语言表
@@ -596,24 +614,24 @@ const AboutLabels kAboutLabels[] = {
     { "ara",    "الإصدار",    "المؤلف",    "اللغة النشطة",     "التعديلات",      "ملف الإعدادات",  "سجل الجلسة" }
 };
 
-// 按用户要求署名图标作者，所有菜单语言均保留 Ahplla 的原始拼写。
-// Credit the icon artist as requested, preserving Ahplla's original spelling in every menu language.
+// 按用户要求在设置关于页署名致谢 Ahplla、Daebak 与 Ratrider，保留原始拼写。
+// Credit Ahplla, Daebak, and Ratrider in the About page as requested, preserving their original spellings.
 const LangText kSelfIconCredit[] = {
-    { "eng", "Thanks to Ahplla for drawing the Crimson Mod Menu icon." },
-    { "zho-cn", "感谢 Ahplla 绘制 Crimson Mod Menu 图标。" },
-    { "zho-tw", "感謝 Ahplla 繪製 Crimson Mod Menu 圖示。" },
-    { "kor", "Crimson Mod Menu 아이콘을 그려 주신 Ahplla님께 감사드립니다." },
-    { "jpn", "Crimson Mod Menu のアイコンを描いてくださった Ahplla さんに感謝します。" },
-    { "ger", "Danke an Ahplla für die Gestaltung des Crimson Mod Menu-Symbols." },
-    { "fre", "Merci à Ahplla pour la création de l’icône de Crimson Mod Menu." },
-    { "spa-es", "Gracias a Ahplla por dibujar el icono de Crimson Mod Menu." },
-    { "spa-mx", "Gracias a Ahplla por dibujar el icono de Crimson Mod Menu." },
-    { "por-br", "Agradecimentos a Ahplla por desenhar o ícone do Crimson Mod Menu." },
-    { "rus", "Спасибо Ahplla за создание значка Crimson Mod Menu." },
-    { "ita", "Grazie ad Ahplla per aver disegnato l’icona di Crimson Mod Menu." },
-    { "pol", "Podziękowania dla Ahplla za narysowanie ikony Crimson Mod Menu." },
-    { "tur", "Crimson Mod Menu simgesini çizdiği için Ahplla’ya teşekkürler." },
-    { "ara", "شكرًا لـ Ahplla على رسم أيقونة Crimson Mod Menu." }
+    { "eng", "Thanks to Ahplla for creating the Crimson Mod Menu logo and providing many helpful suggestions.\nThanks to Daebak for contributing code.\nThanks to Ratrider for feedback and suggestions." },
+    { "zho-cn", "感谢 Ahplla 创建 Crimson Mod Menu 的 Logo 并提供了许多宝贵建议，非常感谢。\n感谢 Daebak 贡献代码。\n感谢 Ratrider 提供的反馈与建议。" },
+    { "zho-tw", "感謝 Ahplla 建立 Crimson Mod Menu 的 Logo 並提供了許多寶貴建議，非常感謝。\n感謝 Daebak 貢獻程式碼。\n感謝 Ratrider 提供的意見與建議。" },
+    { "kor", "Crimson Mod Menu 로고를 제작하고 많은 조언을 주신 Ahplla님께 깊이 감사드립니다.\n코드 기여를 해 주신 Daebak님께 감사드립니다.\n피드백과 제안을 주신 Ratrider님께 감사드립니다." },
+    { "jpn", "Crimson Mod Menu のロゴ制作と多くのご提案をくださった Ahplla さんに心より感謝いたします。\nコードに貢献してくださった Daebak さんに感謝いたします。\nフィードバックとご提案をくださった Ratrider さんに感謝いたします。" },
+    { "ger", "Vielen Dank an Ahplla für die Erstellung des Crimson Mod Menu-Logos und viele hilfreiche Vorschläge.\nVielen Dank an Daebak für Codebeiträge.\nVielen Dank an Ratrider für Feedback und Vorschläge." },
+    { "fre", "Un grand merci à Ahplla pour la création du logo de Crimson Mod Menu et ses nombreuses suggestions.\nMerci à Daebak pour sa contribution au code.\nMerci à Ratrider pour ses retours et suggestions." },
+    { "spa-es", "Muchas gracias a Ahplla por crear el logotipo de Crimson Mod Menu y aportar tantas sugerencias.\nGracias a Daebak por contribuir con código.\nGracias a Ratrider por sus comentarios y sugerencias." },
+    { "spa-mx", "Muchas gracias a Ahplla por crear el logotipo de Crimson Mod Menu y aportar tantas sugerencias.\nGracias a Daebak por contribuir con código.\nGracias a Ratrider por sus comentarios y sugerencias." },
+    { "por-br", "Muito obrigado a Ahplla por criar o logotipo do Crimson Mod Menu e dar muitas sugestões.\nObrigado a Daebak pela contribuição no código.\nObrigado a Ratrider pelo feedback e sugestões." },
+    { "rus", "Большое спасибо Ahplla за создание логотипа Crimson Mod Menu и множество полезных предложений.\nСпасибо Daebak за вклад в код.\nСпасибо Ratrider за отзывы и предложения." },
+    { "ita", "Grazie di cuore ad Ahplla per aver creato il logo di Crimson Mod Menu e per i molti suggerimenti.\nGrazie a Daebak per il contributo al codice.\nGrazie a Ratrider per feedback e suggerimenti." },
+    { "pol", "Serdeczne podziękowania dla Ahplla za stworzenie logo Crimson Mod Menu i wiele cennych sugestii.\nPodziękowania dla Daebak za wkład w kod.\nPodziękowania dla Ratrider za opinie i sugestie." },
+    { "tur", "Crimson Mod Menu logosunu oluşturduğu ve birçok öneri sunduğu için Ahplla'ya çok teşekkürler.\nKod katkısı için Daebak'a teşekkürler.\nGeri bildirim ve önerileri için Ratrider'a teşekkürler." },
+    { "ara", "شكرًا جزيلًا لـ Ahplla على تصميم شعار Crimson Mod Menu وتقديم العديد من الاقتراحات.\nشكرًا لـ Daebak على المساهمة في الكود.\nشكرًا لـ Ratrider على الملاحظات والاقتراحات." }
 };
 
 // 按语言代码挑选关于页标签；缺省回退到首行（英语）
@@ -660,6 +678,14 @@ int SelfGetModInfo(const char* lang_code, CrimsonModInfo* out_info, void*) {
     return 1;
 }
 
+int SelfGetHomepage(const char* lang_code, CrimsonModHomepage* out_homepage, void*) {
+    if (!out_homepage) return 0;
+    *out_homepage = {};
+    out_homepage->summary = PickByLang(lang_code, kSelfModDesc, std::size(kSelfModDesc), kSelfModDesc[0].text);
+    out_homepage->url = "https://www.nexusmods.com/games/crimsondesert/mods/4701";
+    return 1;
+}
+
 // 宿主回调：返回固定的 "General"、"Overlays" 与 "About" 三个标签
 // Host callback: return the three fixed tabs "General", "Overlays" and "About"
 int SelfGetTabs(const char* lang_code, CrimsonModTabList* out_tabs, void*) {
@@ -694,7 +720,7 @@ int SelfGetTabContent(const char* tab_key, const char* lang_code, CrimsonModTabC
         static thread_local std::string s_radial_key;
         static thread_local std::string s_radial_pad;
         static thread_local CrimsonModSettingItem s_radial_items[3];
-        static thread_local CrimsonModSettingItem s_persist_items[2];
+        static thread_local CrimsonModSettingItem s_persist_items[3];
         static thread_local CrimsonModSettingItem s_test_items[3];
         static thread_local CrimsonModSettingItem s_toast_items[1];
         static thread_local CrimsonModSection s_sections[7];
@@ -815,6 +841,34 @@ int SelfGetTabContent(const char* tab_key, const char* lang_code, CrimsonModTabC
         s_persist_items[1] = crimson::IntSlider("Audio.Volume", PickByLang(lang_code, soundTitle, std::size(soundTitle), soundTitle[0].text),
             100, 0, 100, 1, "%d%%", PickByLang(lang_code, soundDescription, std::size(soundDescription), soundDescription[0].text));
         s_persist_items[1].current_value = crimson::Value(static_cast<int>(cfg.ui_sound_volume));
+        static const LangText loggingTitle[] = {
+            {"eng", "Diagnostic Logging"}, {"zho-cn", "启用诊断日志"}, {"zho-tw", "啟用診斷日誌"},
+            {"kor", "진단 로그 사용"}, {"jpn", "診断ログを有効化"}, {"ger", "Diagnoseprotokoll"},
+            {"fre", "Journalisation"}, {"spa-es", "Registro de diagnóstico"}, {"spa-mx", "Registro de diagnóstico"},
+            {"por-br", "Registro de diagnóstico"}, {"rus", "Журнал диагностики"}, {"ita", "Log di diagnostica"},
+            {"pol", "Dziennik diagnostyczny"}, {"tur", "Tanılama Günlüğü"}, {"ara", "سجل التشخيص"}};
+        static const LangText loggingDescription[] = {
+            {"eng", "Write host diagnostic logs to disk. Disable to stop writing log files."},
+            {"zho-cn", "将宿主运行诊断日志写入磁盘文件；关闭后不再生成或写入日志文件。"},
+            {"zho-tw", "將宿主執行診斷日誌寫入磁碟檔案；關閉後不再產生或寫入日誌檔案。"},
+            {"kor", "진단 로그를 디스크에 기록합니다. 끄면 로그 파일을 작성하지 않습니다."},
+            {"jpn", "診断ログをディスクに書き込みます。オフにするとログ出力を停止します。"},
+            {"ger", "Schreibt Diagnoseprotokolle auf die Festplatte. Deaktivieren stoppt die Protokollausgabe."},
+            {"fre", "Enregistre les journaux de diagnostic sur le disque. Désactivez pour arrêter l'écriture."},
+            {"spa-es", "Guarda registros de diagnóstico en disco. Desactívalo para dejar de escribir registros."},
+            {"spa-mx", "Guarda registros de diagnóstico en disco. Desactívalo para dejar de escribir registros."},
+            {"por-br", "Grava logs de diagnóstico no disco. Desative para parar de gravar arquivos de log."},
+            {"rus", "Записывает диагностический журнал на диск. Отключите, чтобы остановить запись."},
+            {"ita", "Scrive i log di diagnostica su disco. Disattiva per interrompere la scrittura."},
+            {"pol", "Zapisuje dziennik diagnostyczny na dysku. Wyłącz, aby zatrzymać zapis."},
+            {"tur", "Tanılama günlüklerini diske yazar. Günlük dosyası yazmayı durdurmak için kapatın."},
+            {"ara", "يكتب سجلات التشخيص على القرص. عطّله لإيقاف كتابة ملفات السجل."}};
+        s_persist_items[2] = crimson::Toggle(
+            "General.LoggingEnabled",
+            PickByLang(lang_code, loggingTitle, std::size(loggingTitle), loggingTitle[0].text),
+            true,
+            PickByLang(lang_code, loggingDescription, std::size(loggingDescription), loggingDescription[0].text));
+        s_persist_items[2].current_value = crimson::Value(cfg.logging_enabled);
 
         // 强制手柄 UI 开关（General.ForceGamepadUI）与虚拟手柄测试面板开关（General.VirtualGamepadOverlay）
         // Force gamepad UI toggle (General.ForceGamepadUI) and virtual gamepad test overlay toggle (General.VirtualGamepadOverlay)
@@ -864,7 +918,7 @@ int SelfGetTabContent(const char* tab_key, const char* lang_code, CrimsonModTabC
             "sec_self_persistence",
             PickByLang(lang_code, kSelfSecPersistence, std::size(kSelfSecPersistence), "Configuration & Saving"),
             s_persist_items,
-            2
+            3
         };
         s_sections[4] = {
             "sec_self_testing",
@@ -882,23 +936,84 @@ int SelfGetTabContent(const char* tab_key, const char* lang_code, CrimsonModTabC
         s_sections[5]={"sec_self_toasts",PickByLang(lang_code,kSelfSecToasts,std::size(kSelfSecToasts),kSelfSecToasts[0].text),s_toast_items,1};
         // [GameHTML] settingsview.html:313-360：背景设置使用独立枚举行与滑块行，沿用原生控件结构。
         // [GameHTML] settingsview.html:313-360: background settings use separate enum and slider rows with native control structure.
-        static const LangText appearanceTitle[] = {{"eng","Background"},{"zho-cn","背景"},{"zho-tw","背景"}};
-        static const LangText modeTitle[] = {{"eng","Menu Background"},{"zho-cn","菜单背景"},{"zho-tw","選單背景"}};
-        static const LangText menuOpacityTitle[] = {{"eng","Menu Background Opacity"},{"zho-cn","菜单背景不透明度"},{"zho-tw","選單背景不透明度"}};
-        static const LangText radialOpacityTitle[] = {{"eng","Radial Background Opacity"},{"zho-cn","轮盘背景不透明度"},{"zho-tw","輪盤背景不透明度"}};
+        static const LangText appearanceTitle[] = {
+            {"eng", "Background"}, {"zho-cn", "背景"}, {"zho-tw", "背景"},
+            {"kor", "배경"}, {"jpn", "背景"}, {"ger", "Hintergrund"},
+            {"fre", "Arrière-plan"}, {"spa-es", "Fondo"}, {"spa-mx", "Fondo"},
+            {"por-br", "Plano de fundo"}, {"rus", "Фон"}, {"ita", "Sfondo"},
+            {"pol", "Tło"}, {"tur", "Arka Plan"}, {"ara", "الخلفية"}};
+        static const LangText modeTitle[] = {
+            {"eng", "Menu Background"}, {"zho-cn", "菜单背景"}, {"zho-tw", "選單背景"},
+            {"kor", "메뉴 배경"}, {"jpn", "メニュー背景"}, {"ger", "Menühintergrund"},
+            {"fre", "Fond du menu"}, {"spa-es", "Fondo del menú"}, {"spa-mx", "Fondo del menú"},
+            {"por-br", "Fundo do menu"}, {"rus", "Фон меню"}, {"ita", "Sfondo menu"},
+            {"pol", "Tło menu"}, {"tur", "Menü Arka Planı"}, {"ara", "خلفية القائمة"}};
+        static const LangText menuOpacityTitle[] = {
+            {"eng", "Menu Background Opacity"}, {"zho-cn", "菜单背景不透明度"}, {"zho-tw", "選單背景不透明度"},
+            {"kor", "메뉴 배경 불투명도"}, {"jpn", "メニュー背景の不透明度"}, {"ger", "Menühintergrund-Deckkraft"},
+            {"fre", "Opacité du fond du menu"}, {"spa-es", "Opacidad del fondo del menú"}, {"spa-mx", "Opacidad del fondo del menú"},
+            {"por-br", "Opacidade do fundo do menu"}, {"rus", "Непрозрачность фона меню"}, {"ita", "Opacità sfondo menu"},
+            {"pol", "Krycie tła menu"}, {"tur", "Menü Arka Plan Opaklığı"}, {"ara", "عتامة خلفية القائمة"}};
+        static const LangText radialOpacityTitle[] = {
+            {"eng", "Radial Background Opacity"}, {"zho-cn", "轮盘背景不透明度"}, {"zho-tw", "輪盤背景不透明度"},
+            {"kor", "방사형 메뉴 배경 불투명도"}, {"jpn", "リングメニュー背景の不透明度"}, {"ger", "Radiale Hintergrund-Deckkraft"},
+            {"fre", "Opacité du fond radial"}, {"spa-es", "Opacidad del fondo radial"}, {"spa-mx", "Opacidad del fondo radial"},
+            {"por-br", "Opacidade do fundo radial"}, {"rus", "Непрозрачность фона колеса"}, {"ita", "Opacità sfondo radiale"},
+            {"pol", "Krycie tła kołowego"}, {"tur", "Dairesel Menü Arka Plan Opaklığı"}, {"ara", "عتامة الخلفية الدائرية"}};
         static const LangText modeDescription[] = {
-            {"eng","Automatic follows the local player state. Gameplay uses the game's translucent settings background. Choose a background manually if automatic detection is unavailable."},
-            {"zho-cn","自动模式跟随本地角色状态，进入游戏后使用游戏设置页的半透明背景。自动检测不可用时可手动选择背景。"},
-            {"zho-tw","自動模式跟隨本地角色狀態，進入遊戲後使用遊戲設定頁的半透明背景。自動偵測不可用時可手動選擇背景。"}};
+            {"eng", "Automatic follows the local player state. Gameplay uses the game's translucent settings background. Choose a background manually if automatic detection is unavailable."},
+            {"zho-cn", "自动模式跟随本地角色状态，进入游戏后使用游戏设置页的半透明背景。自动检测不可用时可手动选择背景。"},
+            {"zho-tw", "自動模式跟隨本地角色狀態，進入遊戲後使用遊戲設定頁的半透明背景。自動偵測不可用時可手動選擇背景。"},
+            {"kor", "자동 모드는 로컬 플레이어 상태를 따라 게임 진입 시 반투명 설정 배경을 사용합니다. 자동 감지가 되지 않으면 수동으로 선택할 수 있습니다."},
+            {"jpn", "自動はローカルプレイヤーの状態に追従し、ゲーム中は半透明の設定背景を使用します。自動判定できない場合は手動で選択できます。"},
+            {"ger", "Automatisch folgt dem lokalen Spielerzustand und nutzt im Spiel den halbtransparenten Einstellungshintergrund. Bei Bedarf manuell wählen."},
+            {"fre", "Automatique suit l'état du joueur local et utilise le fond translucide en jeu. Choisissez manuellement si la détection automatique échoue."},
+            {"spa-es", "Automático sigue el estado del jugador local y usa el fondo translúcido en partida. Elige uno manual si la detección falla."},
+            {"spa-mx", "Automático sigue el estado del jugador local y usa el fondo translúcido en partida. Elige uno manual si la detección falla."},
+            {"por-br", "Automático acompanha o estado do jogador local e usa o fundo translúcido em jogo. Escolha manualmente se a detecção falhar."},
+            {"rus", "Автоматически отслеживает состояние игрока и использует полупрозрачный фон в игре. При сбое можно выбрать вручную."},
+            {"ita", "Automatico segue lo stato del giocatore locale e usa lo sfondo traslucido in gioco. Scegli manualmente se il rilevamento fallisce."},
+            {"pol", "Automatycznie śledzi stan gracza i używa półprzezroczystego tła w grze. Wybierz ręcznie, jeśli wykrywanie zawiedzie."},
+            {"tur", "Otomatik mod yerel oyuncu durumunu izler ve oyunda yarı saydam arka plan kullanır. Algılama çalışmazsa elle seçilebilir."},
+            {"ara", "يتبع الوضع التلقائي حالة اللاعب المحلي ويستخدم الخلفية شبه الشفافة أثناء اللعب. يمكن الاختيار يدوياً عند تعذر الكشف."}};
         static const LangText opacityDescription[] = {
-            {"eng","0 makes the background transparent. 100 uses the original background strength. Text and controls keep their opacity."},
-            {"zho-cn","0 为全透明，100 为原生背景强度。文字与控件的不透明度保持不变。"},
-            {"zho-tw","0 為全透明，100 為原生背景強度。文字與控制項的不透明度保持不變。"}};
-        static const char* modesEn[] = {"Automatic", "Main Menu", "Gameplay"};
-        static const char* modesCn[] = {"自动", "主菜单", "游玩中"};
-        static const char* modesTw[] = {"自動", "主選單", "遊玩中"};
-        const char* const* modes = lang_code && std::strcmp(lang_code,"zho-cn")==0 ? modesCn :
-            lang_code && std::strcmp(lang_code,"zho-tw")==0 ? modesTw : modesEn;
+            {"eng", "0 makes the background transparent. 100 uses the original background strength. Text and controls keep their opacity."},
+            {"zho-cn", "0 为全透明，100 为原生背景强度。文字与控件的不透明度保持不变。"},
+            {"zho-tw", "0 為全透明，100 為原生背景強度。文字與控制項的不透明度保持不變。"},
+            {"kor", "0은 완전 투명, 100은 기본 배경 강도입니다. 텍스트와 컨트롤의 불투명도는 유지됩니다."},
+            {"jpn", "0 で完全透明、100 で元の背景の濃さになります。文字やコントロールの不透明度は変わりません。"},
+            {"ger", "0 macht den Hintergrund transparent, 100 nutzt die Originalstärke. Text und Steuerelemente behalten ihre Deckkraft."},
+            {"fre", "0 rend le fond transparent, 100 utilise l'intensité d'origine. Le texte et les contrôles gardent leur opacité."},
+            {"spa-es", "0 hace el fondo transparente y 100 usa la intensidad original. El texto y los controles conservan su opacidad."},
+            {"spa-mx", "0 hace el fondo transparente y 100 usa la intensidad original. El texto y los controles conservan su opacidad."},
+            {"por-br", "0 torna o fundo transparente e 100 usa a força original. Texto e controles mantêm sua opacidade."},
+            {"rus", "0 делает фон прозрачным, 100 использует исходную плотность. Текст и элементы управления сохраняют непрозрачность."},
+            {"ita", "0 rende lo sfondo trasparente e 100 usa l'intensità originale. Testo e controlli mantengono la loro opacità."},
+            {"pol", "0 oznacza pełną przezroczystość, a 100 oryginalną moc tła. Tekst i kontrolki zachowują swoje krycie."},
+            {"tur", "0 arka planı saydam yapar, 100 özgün yoğunluğu kullanır. Metin ve denetimlerin opaklığı korunur."},
+            {"ara", "القيمة 0 تجعل الخلفية شفافة، و100 تستخدم الشدة الأصلية، مع بقاء عتامة النص وعناصر التحكم ثابتة."}};
+        static const LangText modeAutoLabel[] = {
+            {"eng", "Automatic"}, {"zho-cn", "自动"}, {"zho-tw", "自動"},
+            {"kor", "자동"}, {"jpn", "自動"}, {"ger", "Automatisch"},
+            {"fre", "Automatique"}, {"spa-es", "Automático"}, {"spa-mx", "Automático"},
+            {"por-br", "Automático"}, {"rus", "Авто"}, {"ita", "Automatico"},
+            {"pol", "Automatycznie"}, {"tur", "Otomatik"}, {"ara", "تلقائي"}};
+        static const LangText modeMainMenuLabel[] = {
+            {"eng", "Main Menu"}, {"zho-cn", "主菜单"}, {"zho-tw", "主選單"},
+            {"kor", "메인 메뉴"}, {"jpn", "メインメニュー"}, {"ger", "Hauptmenü"},
+            {"fre", "Menu principal"}, {"spa-es", "Menú principal"}, {"spa-mx", "Menú principal"},
+            {"por-br", "Menu principal"}, {"rus", "Главное меню"}, {"ita", "Menu principale"},
+            {"pol", "Menu główne"}, {"tur", "Ana Menü"}, {"ara", "القائمة الرئيسية"}};
+        static const LangText modeGameplayLabel[] = {
+            {"eng", "Gameplay"}, {"zho-cn", "游玩中"}, {"zho-tw", "遊玩中"},
+            {"kor", "게임 플레이"}, {"jpn", "ゲームプレイ"}, {"ger", "Spiel"},
+            {"fre", "En jeu"}, {"spa-es", "En partida"}, {"spa-mx", "En partida"},
+            {"por-br", "Em jogo"}, {"rus", "В игре"}, {"ita", "In gioco"},
+            {"pol", "W grze"}, {"tur", "Oyun İçi"}, {"ara", "أثناء اللعب"}};
+        static const char* modes[3]{};
+        modes[0] = PickByLang(lang_code, modeAutoLabel, std::size(modeAutoLabel), modeAutoLabel[0].text);
+        modes[1] = PickByLang(lang_code, modeMainMenuLabel, std::size(modeMainMenuLabel), modeMainMenuLabel[0].text);
+        modes[2] = PickByLang(lang_code, modeGameplayLabel, std::size(modeGameplayLabel), modeGameplayLabel[0].text);
         s_appearance_items[0] = crimson::Item(CRIMSON_CONTROL_DROPDOWN, "Appearance.MenuBackground",
             PickByLang(lang_code,modeTitle,std::size(modeTitle),modeTitle[0].text),crimson::Value(0));
         s_appearance_items[0].constraints.options = modes;
@@ -990,7 +1105,7 @@ int SelfGetTabContent(const char* tab_key, const char* lang_code, CrimsonModTabC
     // "About" page: shows version, author, active language, loaded mod count, config file, log path, and open source licenses
     if (std::strcmp(tab_key, "About") == 0) {
         static thread_local std::string s_about_body;
-        static thread_local CrimsonModSettingItem s_about_items[3];
+        static thread_local CrimsonModSettingItem s_about_items[7];
         static thread_local CrimsonModSection s_about_sections[3];
 
         // 当前语言代码；为空时按英语处理
@@ -1035,27 +1150,42 @@ int SelfGetTabContent(const char* tab_key, const char* lang_code, CrimsonModTabC
 
         // [GameHTML] settingsview.html:411-416 SubCategoryItem #SubCategoryText：模组名称作为独立分组标题，长文本仅保留正文。
         // [GameHTML] settingsview.html:411-416 SubCategoryItem #SubCategoryText: show the mod name as a separate section header and keep only the body in the long text.
+        static thread_local std::string s_open_btn, s_github_title, s_author_title, s_wiki_title, s_discord_title;
+        auto& i18n = cmm::I18nManager::Instance();
+        s_open_btn = i18n.GetTextForLanguage(activeCode, "cmm_about_open", "Open");
+        s_github_title = i18n.GetTextForLanguage(activeCode, "cmm_about_link_github", "GitHub Repository");
+        s_author_title = i18n.GetTextForLanguage(activeCode, "cmm_about_link_author", "Author Profile");
+        s_wiki_title = i18n.GetTextForLanguage(activeCode, "cmm_about_link_wiki", "Wiki Documentation");
+        s_discord_title = i18n.GetTextForLanguage(activeCode, "cmm_about_link_discord", "Discord Community");
         s_about_items[1] = crimson::LongText(
             "About.Info",
             "",
             s_about_body.c_str());
+        s_about_items[2] = crimson::Button("About.LinkGitHub", s_github_title.c_str(), s_open_btn.c_str(),
+            "https://github.com/dofo7777/Crimson-Mod-Menu");
+        s_about_items[3] = crimson::Button("About.LinkAuthor", s_author_title.c_str(), s_open_btn.c_str(),
+            "https://www.nexusmods.com/profile/dofo7777");
+        s_about_items[4] = crimson::Button("About.LinkWiki", s_wiki_title.c_str(), s_open_btn.c_str(),
+            "https://github.com/dofo7777/Crimson-Mod-Menu/tree/master/wiki");
+        s_about_items[5] = crimson::Button("About.LinkDiscord", s_discord_title.c_str(), s_open_btn.c_str(),
+            "https://discord.gg/ddgbFyhcxB");
         s_about_sections[1] = {
             "sec_self_about",
             kSelfModName,
             &s_about_items[1],
-            1
+            5
         };
 
         // 分区 3：开源许可（保留分组标题，正文项标题留空避免连续显示两行“开源许可”）
         // Section 3: Open source licenses (keep section header; leave item title empty to avoid duplicate heading)
-        s_about_items[2] = crimson::LongText(
+        s_about_items[6] = crimson::LongText(
             "About.Licenses",
             "",
             reinterpret_cast<const char*>(cmm_generated::kLicenses));
         s_about_sections[2] = {
             "sec_self_license",
             PickByLang(lang_code, kSelfSecLicenses, std::size(kSelfSecLicenses), "Open Source Licenses"),
-            &s_about_items[2],
+            &s_about_items[6],
             1
         };
 
@@ -1137,6 +1267,9 @@ void SelfOnSettingChanged(const char*, const char* key, const CrimsonSettingValu
     // Auto-save toggle changed: persist it to the config
     } else if (std::strcmp(key, "General.AutoSave") == 0 && val->type == CRIMSON_VALUE_BOOL) {
         cmm::HostConfigStore::Instance().UpdateAutoSave(val->bool_val != 0);
+    } else if (std::strcmp(key, "General.LoggingEnabled") == 0 && val->type == CRIMSON_VALUE_BOOL) {
+        cmm::HostConfigStore::Instance().UpdateLoggingEnabled(val->bool_val != 0);
+        cmm::SetLoggingEnabled(val->bool_val != 0);
     // 强制手柄界面开关变化：写回配置
     // Force gamepad UI toggle changed: persist it to the config
     } else if (std::strcmp(key, "General.ForceGamepadUI") == 0 && val->type == CRIMSON_VALUE_BOOL) {
@@ -1179,11 +1312,27 @@ void SelfOnSettingChanged(const char*, const char* key, const CrimsonSettingValu
     }
 }
 
+// 关于页外链按钮回调：在后台浏览器线程异步打开仓库、作者主页、Wiki 与 Discord。
+// About-page link button callback: opens repository, author profile, Wiki, and Discord asynchronously on the browser thread.
+void SelfOnButtonClicked(const char* tab_key, const char* key, void*) {
+    if (!tab_key || !key || std::strcmp(tab_key, "About") != 0) return;
+    if (std::strcmp(key, "About.LinkGitHub") == 0) {
+        cmm::OpenBrowserAsync(L"https://github.com/dofo7777/Crimson-Mod-Menu");
+    } else if (std::strcmp(key, "About.LinkAuthor") == 0) {
+        cmm::OpenBrowserAsync(L"https://www.nexusmods.com/profile/dofo7777");
+    } else if (std::strcmp(key, "About.LinkWiki") == 0) {
+        cmm::OpenBrowserAsync(L"https://github.com/dofo7777/Crimson-Mod-Menu/tree/master/wiki");
+    } else if (std::strcmp(key, "About.LinkDiscord") == 0) {
+        cmm::OpenBrowserAsync(L"https://discord.gg/ddgbFyhcxB");
+    }
+}
+
 // 宿主回调：把 General 页重置为默认配置
 // Host callback: reset the General page to the default configuration
 void SelfResetDefaults(const char* tab_key, void*) {
     if (!tab_key || std::strcmp(tab_key, "General") == 0) {
         cmm::HostConfigStore::Instance().ResetDefaults();
+        cmm::SetLoggingEnabled(cmm::HostConfigStore::Instance().GetSnapshot().logging_enabled);
         ApplySelfLanguageIndex(0);
         SyncInputBindingsFromConfig(cmm::HostConfigStore::Instance().GetSnapshot());
         cmm::ModRegistry::Instance().RefreshModList();
@@ -1205,6 +1354,7 @@ void RegisterMenu() {
     cmm::HostConfigStore::Instance().SetSaveWakeEvent(g_save_event);
     cmm::HostConfigStore::Instance().InitDefaultPath(g_self_module);
     const auto cfg = cmm::HostConfigStore::Instance().Load();
+    cmm::SetLoggingEnabled(cfg.logging_enabled);
     // 在配置加载前已注册的模组也应用玩家保存的启停选择。
     // Mods that registered before the config was loaded also receive the player's stored enable choice.
     cmm::ModRegistry::Instance().ApplyStoredModEnabledStates();
@@ -1220,14 +1370,16 @@ void RegisterMenu() {
     reg.fallback_name = kSelfModName;
     reg.mod_version = CRIMSON_MOD_MENU_VERSION_STRING;
     reg.mod_author = "dofo7777, Daebak";
-    reg.has_homepage = 0;
+    reg.has_homepage = 1;
     reg.get_mod_info = &SelfGetModInfo;
     reg.get_tabs = &SelfGetTabs;
     reg.get_tab_content = &SelfGetTabContent;
+    reg.get_homepage = &SelfGetHomepage;
     reg.on_custom_row_render = &SelfRenderCustomRow;
     reg.on_custom_row_input = &SelfCustomRowInput;
     reg.on_custom_row_exit = &SelfCustomRowExit;
     reg.on_setting_changed = &SelfOnSettingChanged;
+    reg.on_button_clicked = &SelfOnButtonClicked;
     reg.reset_defaults = &SelfResetDefaults;
     reg.on_save_config = &SelfSaveConfig;
     cmm::ModRegistry::Instance().RegisterMod(&reg);

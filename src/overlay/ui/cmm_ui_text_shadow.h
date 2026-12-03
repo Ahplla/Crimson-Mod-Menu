@@ -56,10 +56,50 @@ inline bool FilterGameTextShadowCoverage(std::span<const uint8_t> coverage,
         const float b = sample.second >= 0 ? static_cast<float>(row[sample.second]) : 0.0f;
         return a + (b - a) * sample.fraction;
     };
+    const int dMinus = static_cast<int>(std::floor(-stepX));
+    const int dPlus = static_cast<int>(std::floor(stepX));
+    const uint32_t simdStart = static_cast<uint32_t>(std::max(0, -dMinus));
+    const int maxEnd = static_cast<int>(width) - 1 - dPlus;
+    const uint32_t simdEnd = maxEnd > static_cast<int>(simdStart) ? static_cast<uint32_t>(maxEnd) : simdStart;
+    const auto vTwo = _mm_set1_ps(2.0f);
+    const auto vQuarter = _mm_set1_ps(0.25f);
+    const auto vZero = _mm_setzero_si128();
+    const auto loadU8x4AsF32 = [&](const uint8_t* ptr) {
+        std::uint32_t raw = 0;
+        std::memcpy(&raw, ptr, sizeof(raw));
+        const auto v8 = _mm_cvtsi32_si128(static_cast<int>(raw));
+        const auto v16 = _mm_unpacklo_epi8(v8, vZero);
+        const auto v32 = _mm_unpacklo_epi16(v16, vZero);
+        return _mm_cvtepi32_ps(v32);
+    };
     for (uint32_t y = 0; y < height; ++y) {
         const auto* row = coverage.data() + static_cast<size_t>(y) * width;
         auto* output = scratch.horizontal.data() + static_cast<size_t>(y) * width;
-        for (uint32_t x = 0; x < width; ++x) {
+        uint32_t x = 0;
+        for (; x < simdStart; ++x) {
+            output[x] = (sampleRow(row, scratch.columns[x].minus) + 2.0f * row[x] +
+                         sampleRow(row, scratch.columns[x].plus)) * 0.25f;
+        }
+        // 内部像素使用逐列精确小数权重与 SSE2 四像素并行，保证与标量路径逐位一致。
+        // Interior pixels use exact per-column fractions with 4-wide SSE2 to remain bit-identical to the scalar path.
+        for (; x + 4 <= simdEnd; x += 4) {
+            const auto& c0 = scratch.columns[x];
+            const auto& c1 = scratch.columns[x + 1];
+            const auto& c2 = scratch.columns[x + 2];
+            const auto& c3 = scratch.columns[x + 3];
+            const auto vFracMinus = _mm_set_ps(c3.minus.fraction, c2.minus.fraction, c1.minus.fraction, c0.minus.fraction);
+            const auto vFracPlus = _mm_set_ps(c3.plus.fraction, c2.plus.fraction, c1.plus.fraction, c0.plus.fraction);
+            const auto m0 = loadU8x4AsF32(row + x + dMinus);
+            const auto m1 = loadU8x4AsF32(row + x + dMinus + 1);
+            const auto p0 = loadU8x4AsF32(row + x + dPlus);
+            const auto p1 = loadU8x4AsF32(row + x + dPlus + 1);
+            const auto c = loadU8x4AsF32(row + x);
+            const auto m = _mm_add_ps(m0, _mm_mul_ps(_mm_sub_ps(m1, m0), vFracMinus));
+            const auto p = _mm_add_ps(p0, _mm_mul_ps(_mm_sub_ps(p1, p0), vFracPlus));
+            const auto res = _mm_mul_ps(_mm_add_ps(_mm_add_ps(m, _mm_mul_ps(vTwo, c)), p), vQuarter);
+            _mm_storeu_ps(output + x, res);
+        }
+        for (; x < width; ++x) {
             output[x] = (sampleRow(row, scratch.columns[x].minus) + 2.0f * row[x] +
                          sampleRow(row, scratch.columns[x].plus)) * 0.25f;
         }

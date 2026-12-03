@@ -354,6 +354,76 @@ int TestControlRefinements() {
     CONTROL_CHECK(TestApi().set_item_presentation("test_icon_slot", "locations", "place", base));
     CONTROL_CHECK(publishedItem().presentation == base);
     std::printf("[PASS] ExplicitIconSlotLayoutAndRendering\n");
+
+    // 按钮设置项底框与悬停/聚焦态验证（鼠标悬停及键盘/手柄选中均可激活，并支持离屏预览导出）。
+    // Verify button setting item plate and hover/focus states (activated by mouse hover or keyboard/gamepad selection, with optional preview export).
+    {
+        auto makeBtn = [](const char* key, const char* title, const char* label, bool readOnly = false) {
+            DisplayRow r;
+            r.kind = RowKind::Button;
+            r.row_height = Layout::kRowHeight;
+            r.title_utf8 = title;
+            r.item.key = key;
+            r.item.title = title;
+            r.item.control_type = CRIMSON_CONTROL_BUTTON;
+            r.item.button_text = label;
+            r.item.read_only = readOnly;
+            return r;
+        };
+        model.rows = {
+            makeBtn("btn_normal", "Reset Configuration", "Reset"),
+            makeBtn("btn_focused", "Apply & Reload Settings", "Apply"),
+            makeBtn("btn_hovered", "Open Output Folder", "Open"),
+            makeBtn("btn_disabled", "Locked Maintenance Action", "Unavailable", true),
+        };
+        model.selectedRowIndex = 1;
+        ControlRefinementTestAccess::Layout(controller, vp);
+        ctx.device = InputDevice::KeyboardMouse;
+        ctx.focusLineAlpha = 1.0f;
+        ctx.hoverAlpha = 1.0f;
+        // 先不悬停第 0 行，再悬停第 0 行对比按钮区像素，确保悬停态可见且与普通态不同。
+        // Compare button-area pixels on row 0 before and after mouse hover to verify distinct visual feedback.
+        ctx.mouseX = 0.0f; ctx.mouseY = 0.0f;
+        CONTROL_CHECK(draw(0, low));
+        ctx.mouseX = (model.rows[0].controlBounds.left + model.rows[0].controlBounds.right) * 0.5f;
+        ctx.mouseY = (model.rows[0].bounds.top + model.rows[0].bounds.bottom) * 0.5f;
+        CONTROL_CHECK(draw(0, high) && low != high);
+
+        if (const char* dumpPath = std::getenv("CMM_DUMP_BUTTON_PREVIEW")) {
+            ComPtr<IWICBitmap> previewBmp;
+            ComPtr<ID2D1RenderTarget> previewTarget;
+            CONTROL_CHECK(SUCCEEDED(wic->CreateBitmap(1920, 420, GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad, &previewBmp)));
+            CONTROL_CHECK(SUCCEEDED(factory->CreateWicBitmapRenderTarget(previewBmp.Get(), props, &previewTarget)));
+            UiTheme previewTheme;
+            previewTheme.EnsureResources(previewTarget.Get(), dwrite.Get(), GetModuleHandleW(nullptr), "eng");
+            RenderContext pctx = ctx;
+            pctx.dc = previewTarget.Get();
+            pctx.theme = &previewTheme;
+            pctx.mouseX = (model.rows[2].controlBounds.left + model.rows[2].controlBounds.right) * 0.5f;
+            pctx.mouseY = (model.rows[2].bounds.top + model.rows[2].bounds.bottom) * 0.5f;
+            pctx.focusLineAlpha = 1.0f;
+            pctx.hoverAlpha = 1.0f;
+            previewTarget->BeginDraw();
+            previewTarget->Clear(D2D1::ColorF(0.05f, 0.05f, 0.06f, 1.0f));
+            OverlayAssets::Instance().DrawNativeGlow(previewTarget.Get(), OverlayAssets::NativeGlow::SettingsBackdrop,
+                                                      D2D1::RectF(0.0f, 0.0f, 1920.0f, 1080.0f), 0.9f);
+            Widgets::RenderSettingList(pctx);
+            CONTROL_CHECK(SUCCEEDED(previewTarget->EndDraw()));
+            const std::wstring wpath(dumpPath, dumpPath + std::strlen(dumpPath));
+            ComPtr<IWICStream> stream;
+            ComPtr<IWICBitmapEncoder> encoder;
+            ComPtr<IWICBitmapFrameEncode> frame;
+            CONTROL_CHECK(SUCCEEDED(wic->CreateStream(&stream)) && SUCCEEDED(stream->InitializeFromFilename(wpath.c_str(), GENERIC_WRITE)));
+            CONTROL_CHECK(SUCCEEDED(wic->CreateEncoder(GUID_ContainerFormatPng, nullptr, &encoder)) &&
+                          SUCCEEDED(encoder->Initialize(stream.Get(), WICBitmapEncoderNoCache)));
+            CONTROL_CHECK(SUCCEEDED(encoder->CreateNewFrame(&frame, nullptr)) && SUCCEEDED(frame->Initialize(nullptr)) &&
+                          SUCCEEDED(frame->WriteSource(previewBmp.Get(), nullptr)) && SUCCEEDED(frame->Commit()) &&
+                          SUCCEEDED(encoder->Commit()));
+            previewTheme.Release();
+        }
+        std::printf("[PASS] ButtonPlateAndHoverStateRendering\n");
+    }
+
     input.Reset();
     std::printf("[PASS] TestControlRefinements\n");
     return 0;

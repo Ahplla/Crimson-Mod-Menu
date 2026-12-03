@@ -760,6 +760,46 @@ constexpr BuiltinL10nRow kBuiltinRows[] = {
             "Die Änderung, ob dieser Mod aktiviert ist, wird nach einem Neustart des Spiels wirksam.", "Le changement d'activation de ce mod prendra effet après le redémarrage du jeu.", "El cambio de activación de este mod se aplicará después de reiniciar el juego.", "El cambio de activación de este mod se aplicará después de reiniciar el juego.", "A alteração na ativação deste mod entrará em vigor após reiniciar o jogo.",
             "Изменение состояния этого мода вступит в силу после перезапуска игры.", "La modifica all'attivazione di questa mod avrà effetto dopo il riavvio del gioco.", "Zmiana włączenia tego moda zacznie obowiązywać po ponownym uruchomieniu gry.", "Bu modun etkinlik durumundaki değişiklik oyun yeniden başlatıldıktan sonra geçerli olacak.", "سيسري تغيير حالة تفعيل هذا التعديل بعد إعادة تشغيل اللعبة."
         }
+    },
+    {
+        "cmm_about_open",
+        {
+            "Open", "打开", "開啟", "열기", "開く",
+            "Öffnen", "Ouvrir", "Abrir", "Abrir", "Abrir",
+            "Открыть", "Apri", "Otwórz", "Aç", "فتح"
+        }
+    },
+    {
+        "cmm_about_link_github",
+        {
+            "GitHub Repository", "GitHub 仓库", "GitHub 儲存庫", "GitHub 저장소", "GitHub リポジトリ",
+            "GitHub-Repository", "Dépôt GitHub", "Repositorio de GitHub", "Repositorio de GitHub", "Repositório GitHub",
+            "Репозиторий GitHub", "Repository GitHub", "Repozytorium GitHub", "GitHub Deposu", "مستودع GitHub"
+        }
+    },
+    {
+        "cmm_about_link_author",
+        {
+            "Author Profile", "作者主页", "作者主頁", "작성자 프로필", "作成者プロフィール",
+            "Autorenprofil", "Profil de l'auteur", "Perfil del autor", "Perfil del autor", "Perfil do autor",
+            "Профиль автора", "Profilo autore", "Profil autora", "Yazar Profili", "ملف المؤلف"
+        }
+    },
+    {
+        "cmm_about_link_wiki",
+        {
+            "Wiki Documentation", "Wiki 文档", "Wiki 文件", "Wiki 문서", "Wiki ドキュメント",
+            "Wiki-Dokumentation", "Documentation Wiki", "Documentación Wiki", "Documentación Wiki", "Documentação Wiki",
+            "Документация Wiki", "Documentazione Wiki", "Dokumentacja Wiki", "Wiki Belgeleri", "وثائق Wiki"
+        }
+    },
+    {
+        "cmm_about_link_discord",
+        {
+            "Discord Community", "Discord 社区", "Discord 社群", "Discord 커뮤니티", "Discord コミュニティ",
+            "Discord-Community", "Communauté Discord", "Comunidad de Discord", "Comunidad de Discord", "Comunidade do Discord",
+            "Сообщество Discord", "Community Discord", "Społeczność Discord", "Discord Topluluğu", "مجتمع Discord"
+        }
     }
 };
 

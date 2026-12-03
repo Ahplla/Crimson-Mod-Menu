@@ -52,10 +52,12 @@ int TestGameSession() {
         SESSION_CHECK(image);
         const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(image);
         const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(image + dos->e_lfanew);
-        const auto slot = FindGameSessionSlot(image, nt->OptionalHeader.SizeOfImage);
+        GameSessionContract contract{};
+        const bool ok = FindGameSessionContract(image, nt->OptionalHeader.SizeOfImage, contract);
         UnmapViewOfFile(image); CloseHandle(mapping); CloseHandle(file);
-        SESSION_CHECK(slot);
-        std::printf("[PASS] Installed game session slot verified: 0x%zx\n", slot);
+        SESSION_CHECK(ok && contract.slot);
+        std::printf("[PASS] Installed game session contract verified: slot=0x%zx offsets=0x%zx/0x%zx/0x%zx\n",
+                    contract.slot, contract.managerOffset, contract.activeUserOffset, contract.actorOffset);
     }
     std::printf("[PASS] TestGameSession\n");
     return 0;

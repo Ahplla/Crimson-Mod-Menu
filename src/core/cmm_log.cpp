@@ -1,6 +1,7 @@
 // cmm 日志与崩溃诊断模块：异步队列写日志、旧日志保留、启动环境快照与崩溃报告
 // cmm logging and crash-diagnostics module: async queued file logging, old-log retention, startup environment snapshot and crash reports
 #include "cmm_log.h"
+#include "cmm_crash_capture.h"
 #include "crimson_mod_menu_version.h"
 
 #include <windows.h>
@@ -191,16 +192,22 @@ DWORD WINAPI LogWriterThread(void*) {
             if (g_log_wake_event) WaitForSingleObject(g_log_wake_event, 250);
             else Sleep(250);
             local.clear();
+            bool closeWhileDisabled = false;
             {
                 std::lock_guard<std::mutex> lock(g_log_mutex);
-                // 未启用且队列为空时跳过本轮，避免空转
-                // Skip this round when logging is disabled and the queue is empty, to avoid busy-spinning
+                // 未启用且队列为空时跳过本轮，避免空转；未启用时同时关闭已打开句柄
+                // Skip this round when logging is disabled and empty; also close any open handle while disabled
                 if (!g_logging_enabled.load(std::memory_order_relaxed) &&
                     !g_log_thread_stop.load(std::memory_order_acquire) &&
                     g_log_queue.empty()) {
-                    continue;
+                    closeWhileDisabled = true;
+                } else {
+                    local.swap(g_log_queue);
                 }
-                local.swap(g_log_queue);
+            }
+            if (closeWhileDisabled) {
+                CloseLogFileOnWriter();
+                continue;
             }
             AppendDroppedLine(&local);
             WriteLogLinesOnWriter(local);
@@ -718,6 +725,20 @@ std::wstring GetLogFilePath() {
     return g_log_path;
 }
 
+void SetLoggingEnabled(bool enabled) {
+    g_logging_enabled.store(enabled, std::memory_order_release);
+    if (!enabled) {
+        std::lock_guard<std::mutex> lock(g_log_mutex);
+        g_log_queue.clear();
+        g_dropped_log_lines.store(0, std::memory_order_relaxed);
+    }
+    if (g_log_wake_event) SetEvent(g_log_wake_event);
+}
+
+bool IsLoggingEnabled() noexcept {
+    return g_logging_enabled.load(std::memory_order_acquire);
+}
+
 // 性能采样：工作集 / 私有提交 / 系统内存 / VRAM 用量与预算（由主线程每 60 秒调用一次）
 // Performance sample: working set / private commit / system RAM / VRAM usage and budget (called every 60 s by the main thread)
 void SampleLog() {
@@ -771,25 +792,25 @@ void LogGameWindow(HWND window, const char* reason) {
             dpi, static_cast<unsigned>((dpi * 100u + 48u) / 96u));
 }
 
-// 安装崩溃处理：先注册 VEH，再替换未处理异常过滤器（两者都幂等）
-// Install crash handlers: register the VEH first, then replace the unhandled-exception filter (both idempotent)
+// 安装崩溃处理：先安装 CrimsonRaster 风格的预打开 VEH 捕获器，再替换未处理异常过滤器（两者都幂等）
+// Install crash handlers: install the CrimsonRaster-style pre-opened VEH capture first, then replace the unhandled-exception filter (both idempotent)
 void InstallCrashHandler() {
-    if (!g_veh_handle) {
-        g_veh_handle = AddVectoredExceptionHandler(0, VectoredCrashHandler);
+    std::wstring basePath;
+    {
+        std::lock_guard<std::mutex> lock(g_log_mutex);
+        basePath = g_log_base_path;
     }
+    crash_capture::install(basePath.empty() ? nullptr : basePath.c_str());
     if (!g_filter_installed) {
         g_filter_installed = true;
         g_prev_filter = SetUnhandledExceptionFilter(UnhandledCrashFilter);
     }
 }
 
-// 卸载崩溃处理：移除 VEH 并恢复先前的未处理异常过滤器
-// Uninstall crash handlers: remove the VEH and restore the previous unhandled-exception filter
+// 卸载崩溃处理：卸载 VEH 捕获器并恢复先前的未处理异常过滤器
+// Uninstall crash handlers: uninstall the VEH capture and restore the previous unhandled-exception filter
 void UninstallCrashHandler() {
-    if (g_veh_handle) {
-        RemoveVectoredExceptionHandler(g_veh_handle);
-        g_veh_handle = nullptr;
-    }
+    crash_capture::uninstall();
     if (g_filter_installed) {
         g_filter_installed = false;
         SetUnhandledExceptionFilter(g_prev_filter);

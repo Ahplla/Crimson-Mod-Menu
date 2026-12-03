@@ -1014,14 +1014,23 @@ void RenderSettingRow(const RenderContext& ctx, std::size_t index, const Display
         }
 
         case RowKind::Button: {
-            // [GameHTML] settingsview.html:179-192 & settingsview.css:47-48 (#SettingControlNameWrap width:400px right:0 center + .setting-button-widget right:23px)
-            // 游戏原生设置行按钮不画额外内框，右侧 400px 栏居中显示干净标签文本，聚焦时在最右侧显示原生确认键图标（与实机“Brightness Adjustment | Settings”一致）
-            // [GameHTML] settingsview.html:179-192 & settingsview.css:47-48: native setting button rows have no inner box; centered label in right 400px column + focused action key icon at right:23px
+            // [GameCSS] settingsview.css:64-67 与虚拟键盘按键一致：独立按钮复用原生水墨底纹、悬停斜纹与金色聚焦框，键盘/手柄聚焦和鼠标悬停均可激活。
+            // [GameCSS] settingsview.css:64-67 matching virtual-keyboard keys: button plate reuses native ink background, hover diagonal sweep and gold focus border on focus or hover.
+            const float cy = (row.bounds.top + row.bounds.bottom) * 0.5f;
+            const D2D1_RECT_F btnRect = D2D1::RectF(row.controlBounds.left + 64.0f, cy - 22.0f,
+                                                    row.controlBounds.right - 64.0f, cy + 22.0f);
+            DisplayRow btnRow{};
+            btnRow.bounds = btnRect;
+            btnRow.item.read_only = row.item.read_only;
+            RenderRowBackground(ctx, btnRow, focused && !row.item.read_only, hovered && !row.item.read_only);
             const std::wstring bl = Utf8ToWide(FormatItemValueText(row.item));
-            const D2D1_RECT_F textRect = D2D1::RectF(row.controlBounds.left + 20.0f, row.bounds.top,
-                                                     row.controlBounds.right - 20.0f, row.bounds.bottom);
+            const D2D1_RECT_F textRect = D2D1::RectF(btnRect.left + 12.0f, btnRect.top,
+                                                     btnRect.right - 12.0f, btnRect.bottom);
+            const bool active = (focused || hovered) && !row.item.read_only;
             ctx.theme->DrawTextShadowed(ctx.dc, bl, ctx.theme->FormatValue(), textRect,
-                                        pickValueBrush(row.item.read_only));
+                                        row.item.read_only ? static_cast<ID2D1Brush*>(ctx.theme->Disabled())
+                                                           : (active ? static_cast<ID2D1Brush*>(ctx.theme->Gold())
+                                                                     : static_cast<ID2D1Brush*>(ctx.theme->White())));
 
             if (focused && !row.item.read_only) {
                 const bool pad = (ctx.device == InputDevice::Gamepad);
@@ -1031,7 +1040,6 @@ void RenderSettingRow(const RenderContext& ctx, std::size_t index, const Display
                     // [GameCSS] cdcommon.css:431 .small-keyguide (32x32)
                     constexpr float kInlineIconH = 32.0f;
                     const float iconW = kInlineIconH * (kr.w / std::max(1.0f, kr.h));
-                    const float cy = (row.bounds.top + row.bounds.bottom) * 0.5f;
                     DrawKeyIconFitted(ctx.dc, pad ? AtlasId::Keyguide00 : AtlasId::Keyguide01,
                                       D2D1::RectF(kr.x, kr.y, kr.x + kr.w, kr.y + kr.h),
                                       row.bounds.right - 23.0f - iconW, cy, kInlineIconH, 0.94f, nullptr);
