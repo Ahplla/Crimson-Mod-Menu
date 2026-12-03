@@ -531,6 +531,10 @@ HostConfig HostConfigStore::Load() {
             loaded.gamepad_icon_style = AsciiCaseInsensitiveEquals(TrimUtf8(val), "PlayStation")
                 ? GamepadIconStyle::PlayStation : GamepadIconStyle::Xbox;
         }
+        if (doc.TryGet("Rendering", "Renderer", &val)) {
+            loaded.renderer = AsciiCaseInsensitiveEquals(TrimUtf8(val), "DirectComposition")
+                ? OverlayRendererMode::DirectComposition : OverlayRendererMode::Present;
+        }
         if (doc.TryGet("Input", "ForceGamepadUI", &val)) {
             loaded.force_gamepad_ui = ParseBoolValue(val, false);
         }
@@ -836,6 +840,7 @@ bool HostConfigStore::WriteConfigFile(const std::wstring& path, const HostConfig
     // 只更新宿主自己管理的键，文件中其余内容保持原样
     // Only the host-owned keys are updated; everything else in the file is left untouched
     doc.Set("Localization", "Language", cfg.language_override);
+    doc.Set("Rendering", "Renderer", cfg.renderer == OverlayRendererMode::DirectComposition ? "DirectComposition" : "Present");
     doc.Set("Audio", "Volume", std::to_string(cfg.ui_sound_volume));
     doc.Set("Appearance", "MenuBackground", cfg.menu_background == MenuBackgroundMode::Gameplay ? "Gameplay" :
         cfg.menu_background == MenuBackgroundMode::Menu ? "Menu" : "Automatic");

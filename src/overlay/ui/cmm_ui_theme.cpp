@@ -21,6 +21,7 @@ namespace cmm::ui {
 // [GameCSS] cdcommon_font.css:6-45 text-shadow and templatecommon.css:366 text-stroke; cache decorative coverage while preserving the foreground draw path.
 struct UiTheme::TextShadowCache {
     struct Entry {
+        std::size_t hash = 0;
         std::wstring text;
         Microsoft::WRL::ComPtr<IDWriteTextFormat> format;
         float width = 0.0f, height = 0.0f;
@@ -37,7 +38,8 @@ struct UiTheme::TextShadowCache {
         size_t bytes = 0;
         uint64_t used = 0;
     };
-    std::vector<Entry> entries;
+    std::list<Entry> entries;
+    std::unordered_multimap<std::size_t, std::list<Entry>::iterator> index;
     size_t bytes = 0;
     uint64_t clock = 0;
     ID2D1RenderTarget* owner = nullptr;
@@ -90,6 +92,7 @@ bool UiTheme::DrawCachedTextMask(ID2D1RenderTarget* dc, const std::wstring& text
     auto& cache = *m_textShadowCache;
     if (cache.owner != dc) {
         cache.entries.clear();
+        cache.index.clear();
         cache.bytes = 0;
         cache.owner = dc;
     }
@@ -101,7 +104,17 @@ bool UiTheme::DrawCachedTextMask(ID2D1RenderTarget* dc, const std::wstring& text
                                            rect.top + drawOffset + entry.offset.y + entry.size.height);
         dc->DrawBitmap(entry.bitmap.Get(), dest, maskBrush->GetOpacity(), D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR);
     };
-    for (auto& entry : cache.entries) {
+    // 精确参数哈希只缩小查找范围；仍逐项比较原值，保留全部子像素相位与颜色。
+    // Hash exact parameters only to narrow lookup; compare original values to retain every subpixel phase and color.
+    std::size_t hash = std::hash<std::wstring_view>{}(text);
+    const auto mix = [&](std::size_t value) { hash ^= value + 0x9e3779b97f4a7c15ull + (hash << 6) + (hash >> 2); };
+    mix(std::hash<const void*>{}(fmt));
+    for (const auto value : {width, height, scaleX, scaleY, phaseX, phaseY, fillColorAlpha,
+                              maskColor.r, maskColor.g, maskColor.b, maskColor.a}) mix(std::hash<float>{}(value));
+    mix(fmt->GetTextAlignment()); mix(fmt->GetParagraphAlignment()); mix(fmt->GetWordWrapping()); mix(stroke);
+    const auto candidates = cache.index.equal_range(hash);
+    for (auto found = candidates.first; found != candidates.second; ++found) {
+        auto& entry = *found->second;
         if (entry.format.Get() == fmt && entry.width == width && entry.height == height &&
             entry.scaleX == scaleX && entry.scaleY == scaleY && entry.phaseX == phaseX && entry.phaseY == phaseY &&
             entry.alignment == fmt->GetTextAlignment() && entry.paragraph == fmt->GetParagraphAlignment() &&
@@ -109,6 +122,7 @@ bool UiTheme::DrawCachedTextMask(ID2D1RenderTarget* dc, const std::wstring& text
             entry.fillColorAlpha == fillColorAlpha && entry.color.r == maskColor.r && entry.color.g == maskColor.g &&
             entry.color.b == maskColor.b && entry.color.a == maskColor.a) {
             entry.used = cache.clock;
+            cache.entries.splice(cache.entries.begin(), cache.entries, found->second);
 #ifdef CMM_UNIT_TESTS
             ++cacheCounters.maskHits;
 #endif
@@ -235,6 +249,7 @@ bool UiTheme::DrawCachedTextMask(ID2D1RenderTarget* dc, const std::wstring& text
         std::copy(color.begin(), color.end(), pixels.begin() + i * 4);
     }
     TextShadowCache::Entry entry;
+    entry.hash = hash;
 #ifdef CMM_UNIT_TESTS
     const auto filterEnd=std::chrono::steady_clock::now();
     cacheCounters.filterMs+=std::chrono::duration<double,std::milli>(filterEnd-rasterEnd).count();
@@ -255,17 +270,20 @@ bool UiTheme::DrawCachedTextMask(ID2D1RenderTarget* dc, const std::wstring& text
     entry.size = D2D1::SizeF(pixelWidth / scaleX, pixelHeight / scaleY);
     entry.bytes = pixels.size(); entry.used = cache.clock;
     while (!cache.entries.empty() && (cache.entries.size() >= kCacheEntries || cache.bytes + entry.bytes > kCacheBytes)) {
-        const auto oldest = std::min_element(cache.entries.begin(), cache.entries.end(),
-            [](const auto& a, const auto& b) { return a.used < b.used; });
+        const auto oldest = std::prev(cache.entries.end());
+        const auto range = cache.index.equal_range(oldest->hash);
+        for (auto found = range.first; found != range.second; ++found)
+            if (found->second == oldest) { cache.index.erase(found); break; }
         cache.bytes -= oldest->bytes;
         cache.entries.erase(oldest);
     }
     cache.bytes += entry.bytes;
-    cache.entries.push_back(std::move(entry));
+    cache.entries.push_front(std::move(entry));
+    cache.index.emplace(hash, cache.entries.begin());
 #ifdef CMM_UNIT_TESTS
     cacheCounters.uploadMs+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-filterEnd).count();
 #endif
-    drawEntry(cache.entries.back());
+    drawEntry(cache.entries.front());
     return true;
 }
 

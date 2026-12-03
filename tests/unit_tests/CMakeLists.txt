@@ -10,6 +10,8 @@ set_target_properties(cmm_api_query_host PROPERTIES C_STANDARD 11 C_STANDARD_REQ
 
 add_executable(cmm_unit_tests
     test_main.cpp
+    test_tab_scroll.cpp
+    test_dcomp_backend.cpp
     test_audit_regressions.cpp
     test_present_state.cpp
     test_native_input.cpp
@@ -95,6 +97,7 @@ add_executable(cmm_unit_tests
     ${CMAKE_SOURCE_DIR}/src/overlay/ui/cmm_text_editor_api.cpp
     ${CMAKE_SOURCE_DIR}/src/overlay/cmm_overlay_renderer.cpp
     ${CMAKE_SOURCE_DIR}/src/overlay/cmm_overlay.cpp
+    ${CMAKE_SOURCE_DIR}/src/overlay/cmm_dcomp_backend.cpp
     ${CMAKE_SOURCE_DIR}/src/resources/cmm_resources.rc
 )
 
@@ -117,6 +120,7 @@ target_link_libraries(cmm_unit_tests PRIVATE
     cmm_libwebpdecoder
     d3d12
     d3d11
+    dcomp
     dxgi
     d3dcompiler
     d2d1

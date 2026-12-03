@@ -3,8 +3,10 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <span>
 #include <vector>
+#include <emmintrin.h>
 
 namespace cmm::ui {
 
@@ -76,7 +78,25 @@ inline bool FilterGameTextShadowCoverage(std::span<const uint8_t> coverage,
         const auto* plus1 = rowAt(pair.plus.second);
         const auto* center = rowAt(static_cast<int>(y));
         auto* output = filtered.data() + static_cast<size_t>(y) * width;
-        for (uint32_t x = 0; x < width; ++x) {
+        uint32_t x = 0;
+        // SSE2 只并行相同的运算顺序；先取整数再比较小数，保持 lround 的半值向上规则。
+        // SSE2 parallelizes the same operation order; truncate then compare the fraction to preserve lround's positive tie rule.
+        const auto load = [](const float* row, uint32_t offset) { return row ? _mm_loadu_ps(row + offset) : _mm_setzero_ps(); };
+        const auto interpolate = [&](const float* first, const float* second, uint32_t offset, float fraction) {
+            const auto a = load(first, offset), b = load(second, offset);
+            return _mm_add_ps(a, _mm_mul_ps(_mm_sub_ps(b, a), _mm_set1_ps(fraction)));
+        };
+        for (; x + 4 <= width; x += 4) {
+            const auto value = _mm_mul_ps(_mm_add_ps(_mm_add_ps(interpolate(minus0, minus1, x, pair.minus.fraction),
+                _mm_mul_ps(_mm_set1_ps(2.0f), load(center, x))), interpolate(plus0, plus1, x, pair.plus.fraction)), _mm_set1_ps(0.25f));
+            const auto integer = _mm_cvttps_epi32(value);
+            const auto roundUp = _mm_cmpge_ps(_mm_sub_ps(value, _mm_cvtepi32_ps(integer)), _mm_set1_ps(0.5f));
+            const auto rounded = _mm_sub_epi32(integer, _mm_castps_si128(roundUp));
+            const auto packed = _mm_packus_epi16(_mm_packs_epi32(rounded, rounded), _mm_setzero_si128());
+            const auto bytes = static_cast<std::uint32_t>(_mm_cvtsi128_si32(packed));
+            std::memcpy(output + x, &bytes, sizeof(bytes));
+        }
+        for (; x < width; ++x) {
             const float value = (sampleColumn(minus0, minus1, x, pair.minus.fraction) + 2.0f * center[x] +
                                  sampleColumn(plus0, plus1, x, pair.plus.fraction)) * 0.25f;
             output[x] = static_cast<uint8_t>(std::clamp(std::lround(value), 0L, 255L));

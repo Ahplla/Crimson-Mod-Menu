@@ -147,7 +147,7 @@ void Overlay::WorkerLoop() {
         if (directoryIndex != MAXDWORD) waitHandles[directoryIndex] = dirWatch;
         const HANDLE moduleEvent = hook::DxgiPresentHookEngine::Instance().ModuleNotificationEvent();
         if (moduleEvent) waitHandles[handleCount++] = moduleEvent;
-        const DWORD waitRes = WaitForMultipleObjects(handleCount, waitHandles, FALSE, 250);
+        const DWORD waitRes = WaitForMultipleObjects(handleCount, waitHandles, FALSE, m_useComposition ? 16 : 250);
         if (waitRes == WAIT_OBJECT_0) {
             break;
         }
@@ -164,13 +164,15 @@ void Overlay::WorkerLoop() {
                 dirWatch = INVALID_HANDLE_VALUE;
             }
         }
-        hook::DxgiPresentHookEngine::Instance().PollLateLoadedStreamline();
-        HWND captured = hook::DxgiPresentHookEngine::Instance().GetCapturedGameWindow();
+        if (m_useComposition) m_composition.Tick();
+        else hook::DxgiPresentHookEngine::Instance().PollLateLoadedStreamline();
+        HWND captured = m_useComposition ? m_composition.GameWindow() : hook::DxgiPresentHookEngine::Instance().GetCapturedGameWindow();
         if (captured && IsWindow(captured)) {
             m_gameWindow.store(captured, std::memory_order_release);
         }
     }
 
+    if (m_useComposition) m_composition.Release();
     if (dirWatch != INVALID_HANDLE_VALUE) {
         FindCloseChangeNotification(dirWatch);
     }
@@ -180,6 +182,7 @@ void Overlay::WorkerLoop() {
 // Install the Present hook and start the background thread; returns whether everything succeeded
 bool Overlay::Start(HMODULE selfModule) {
     m_selfModule = selfModule;
+    m_useComposition = HostConfigStore::Instance().GetSnapshot().renderer == OverlayRendererMode::DirectComposition;
     m_stopping.store(false, std::memory_order_release);
     m_stopSafe.store(false, std::memory_order_release);
     OverlayInput::Instance().SetShuttingDown(false);
@@ -237,8 +240,8 @@ bool Overlay::Start(HMODULE selfModule) {
         oCtx.width = width;
         oCtx.height = height;
         oCtx.menu_open = IsOpen() ? 1 : 0;
-        oCtx.hdr_mode = hook::DxgiPresentHookEngine::Instance().GetColorMode();
-        oCtx.paper_white_nits = hook::DxgiPresentHookEngine::Instance().GetPaperWhiteNits();
+        oCtx.hdr_mode = m_useComposition ? 0 : hook::DxgiPresentHookEngine::Instance().GetColorMode();
+        oCtx.paper_white_nits = m_useComposition ? 80.0f : hook::DxgiPresentHookEngine::Instance().GetPaperWhiteNits();
         const std::string lang = I18nManager::Instance().GetActiveLanguage();
         // 使用 thread_local 缓存避免跨渲染线程竞争
         // Use thread_local cache to avoid races across render threads
@@ -295,7 +298,9 @@ bool Overlay::Start(HMODULE selfModule) {
         FinishClose();
     };
 
-    if (!hook::DxgiPresentHookEngine::Instance().Start(selfModule, std::move(prepareCb), std::move(renderCb), std::move(closeCb))) {
+    if (m_useComposition) {
+        m_composition.Configure(selfModule, std::move(prepareCb), std::move(renderCb));
+    } else if (!hook::DxgiPresentHookEngine::Instance().Start(selfModule, std::move(prepareCb), std::move(renderCb), std::move(closeCb))) {
         audio::Shutdown();
         return false;
     }
@@ -323,7 +328,7 @@ bool Overlay::Stop() {
     if (m_stopEvent) { CloseHandle(m_stopEvent); m_stopEvent = nullptr; }
     // 先停止渲染和附加回调，再恢复窗口线程输入；失败时保留全部仍被引用的状态。
     // Stop rendering and attach callbacks before restoring window input; retain all referenced state on failure.
-    if (!hook::DxgiPresentHookEngine::Instance().Stop()) return false;
+    if (!m_useComposition && !hook::DxgiPresentHookEngine::Instance().Stop()) return false;
     m_isOpen.store(false);
     m_isClosing.store(false);
     m_openRequested.store(false);

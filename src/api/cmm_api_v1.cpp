@@ -397,6 +397,16 @@ const CrimsonModMenuApiV1 kApiV1 = {
     },
     &SetItemRadialOptions,
     &SetItemRadialState,
+    [](const char* mod, const char* tab, CrimsonTabScrollMode mode, float offset) {
+        return cmm::api::Guarded("ScrollTab", 0, [&] {
+            return mod && tab && cmm::ModRegistry::Instance().ScrollTab(mod, tab, mode, offset) ? 1 : 0;
+        });
+    },
+    [](const char* mod, const char* tab, CrimsonTabScrollState* state) {
+        return cmm::api::Guarded("GetTabScroll", 0, [&] {
+            return mod && tab && state && cmm::ModRegistry::Instance().GetTabScroll(mod, tab, *state) ? 1 : 0;
+        });
+    },
 };
 }
 

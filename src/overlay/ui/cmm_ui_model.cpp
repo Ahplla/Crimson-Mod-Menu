@@ -880,6 +880,18 @@ void UiModel::Rebuild(const std::string& langCode) {
     // 表格内容未变时沿用逐行测量，避免每次修订都从头分帧重新排版而导致滚动跳动。
     // Reuse per-line measurements of unchanged tables so a revision does not restart the multi-frame layout and make scrolling jump.
     for (auto& row : rows) {
+        if (row.kind == RowKind::LongText && !row.chart) {
+            for (auto& old : previousRows) {
+                if (old.kind != row.kind || old.mod_id != row.mod_id || old.tab_index != row.tab_index ||
+                    old.item.key != row.item.key || old.title_utf8 != row.title_utf8 || old.desc_utf8 != row.desc_utf8) continue;
+                row.long_layout = std::move(old.long_layout);
+                row.long_text = std::move(old.long_text);
+                row.long_format_revision = old.long_format_revision;
+                row.row_height = old.row_height;
+                row.height_computed = old.height_computed;
+                break;
+            }
+        }
         if (row.kind != RowKind::Table) continue;
         for (auto& old : previousRows) {
             if (old.kind != RowKind::Table || old.mod_id != row.mod_id || old.tab_index != row.tab_index ||

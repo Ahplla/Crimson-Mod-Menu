@@ -3036,6 +3036,8 @@ int TestUiAudioDevice();
 int TestPresentBackendBackBufferLifetime();
 int TestPresentD3D11State();
 int TestNativeInputIsolation();
+int TestTabScroll();
+int TestDcompBackend();
 int TestQueryGenerations();
 int TestFileBrowserBackgroundIo();
 int TestSdkCompatibility();
@@ -3091,6 +3093,8 @@ int main() {
     if (RunPreparedTest(TestModDialogs) != 0) return 1;
     if (RunPreparedTest(TestRestartRequired) != 0) return 1;
     if (RunPreparedTest(TestHostPersistence) != 0) return 1;
+    if (RunPreparedTest(TestTabScroll) != 0) return 1;
+    if (RunPreparedTest(TestDcompBackend) != 0) return 1;
     if (RunPreparedTest(TestQueryGenerations) != 0) return 1;
     if (RunPreparedTest(TestFileBrowserBackgroundIo) != 0) return 1;
     if (RunPreparedTest(TestRebuildCost) != 0) return 1;

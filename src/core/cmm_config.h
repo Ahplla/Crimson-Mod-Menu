@@ -16,6 +16,7 @@ namespace cmm {
 // Gamepad icon appearance is independent of the input device and bindings, defaulting to Xbox.
 enum class GamepadIconStyle { Xbox, PlayStation };
 enum class MenuBackgroundMode { Automatic, Menu, Gameplay };
+enum class OverlayRendererMode { Present, DirectComposition };
 
 // 稳定收藏身份；整个模组和单个控件分别作为独立快捷入口。
 // Stable favorite identity; whole mods and individual controls form separate shortcuts.
@@ -27,6 +28,9 @@ struct RadialEntry {
 // 宿主自身配置（通过后台线程异步读写 CrimsonModMenu.ini，绝不在游戏线程执行磁盘 I/O）
 // Host's own config (read/written asynchronously via a background thread; never do disk I/O on the game thread)
 struct HostConfig {
+    // 后端只在启动时读取；后备模式使用独立硬件表面，不安装游戏图形钩子。
+    // Read the backend only at startup; fallback uses an independent hardware surface without installing game graphics hooks.
+    OverlayRendererMode renderer = OverlayRendererMode::Present;
     // 不透明度是原生背景强度的百分比；自动模式只切换背景，不覆盖玩家保存的值。
     // Opacity is a percentage of the native backdrop strength; automatic mode switches backgrounds without overwriting saved values.
     MenuBackgroundMode menu_background = MenuBackgroundMode::Automatic;

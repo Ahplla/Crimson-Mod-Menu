@@ -290,6 +290,8 @@ void UiController::NotifyOpened() {
 // 菜单关闭时调用：记录关闭淡出动画起始节拍（若已在淡出中则保持当前进度，避免重复触发导致闪烁）
 // Called when the menu begins closing: record the close fade-out start tick (idempotent if already closing so progress never resets)
 void UiController::NotifyClosing() {
+    ModRegistry::Instance().ResolveTabScroll({}, {}, 0, 0, m_model.tabScrollIdentity,
+        m_model.scrollOffset, m_model.targetScrollOffset);
     if (!m_model.focusedCustomRowItemKey.empty()) {
         ModRegistry::Instance().NotifyCustomRowExit(m_model.focusedCustomRowModId, m_model.focusedCustomRowTabKey, m_model.focusedCustomRowItemKey);
         m_model.focusedCustomRowModId.clear();
@@ -2556,7 +2558,8 @@ void UiController::ComputeLayout(const ViewportMetrics& vp, InputDevice dev, con
             }
             row.row_height = std::max(Layout::kTableRowHeight, row.table_offsets.back());
         }
-        if (row.kind == RowKind::LongText && !row.height_computed) {
+        if (row.kind == RowKind::LongText && !row.chart &&
+            (!row.long_layout || row.long_format_revision != m_theme.TextFormatRevision())) {
             std::wstring combined = Utf8ToWide(row.title_utf8);
             const std::wstring body = Utf8ToWide(row.desc_utf8);
             if (!body.empty()) {
@@ -2568,13 +2571,18 @@ void UiController::ComputeLayout(const ViewportMetrics& vp, InputDevice dev, con
             if (m_theme.DWriteFactory() && m_theme.FormatDescBody()) {
                 if (SUCCEEDED(m_theme.DWriteFactory()->CreateTextLayout(
                         combined.c_str(), static_cast<UINT32>(combined.size()),
-                        m_theme.FormatDescBody(), textW, 20000.0f, &layout))) {
+                        m_theme.FormatDescBody(), textW, 10000000.0f, &layout))) {
                     DWRITE_TEXT_METRICS tm{};
                     if (SUCCEEDED(layout->GetMetrics(&tm))) {
                         // 真实排版计算高度 + 上下各 16px 内边距（最小 53px）
                         // True formatted layout height + 16px top/bottom padding (min 53px)
                         row.row_height = std::max(53.0f, std::ceil(tm.height) + 32.0f);
                         row.height_computed = true;
+                        // [GameHTML] settingsview.html:261 #SettingContainer：长正文保留完整高度供滚动，不截断到固定视口。
+                        // [GameHTML] settingsview.html:261 #SettingContainer: retain full body height for scrolling instead of truncating to a fixed viewport.
+                        row.long_text = std::move(combined);
+                        row.long_layout = layout;
+                        row.long_format_revision = m_theme.TextFormatRevision();
                     }
                     layout->Release();
                 }
@@ -2614,6 +2622,13 @@ void UiController::ComputeLayout(const ViewportMetrics& vp, InputDevice dev, con
     const float listHeight = std::max(Layout::kRowHeight, listBottom - listTop);
     m_model.visibleListHeight = listHeight;
     const float maxScroll = std::max(0.0f, m_model.totalContentHeight - listHeight);
+    // [GameHTML] settingsview.html:261 #SettingContainer 的跟随滚动；先测量新增正文，再应用模组请求及用户位置。
+    // [GameHTML] settingsview.html:261 #SettingContainer follow scrolling: measure new content before applying mod requests and user position.
+    const bool tabScrollVisible = m_model.inDetail && !m_model.isClosing && !m_model.search.active &&
+        m_model.activeTabIndex < m_model.tabs.size() && !ModRegistry::Instance().GetActiveCustomPage().active;
+    ModRegistry::Instance().ResolveTabScroll(tabScrollVisible ? m_model.activeModId : std::string{},
+        tabScrollVisible ? m_model.tabs[m_model.activeTabIndex].tab_key : std::string{}, listHeight, maxScroll,
+        m_model.tabScrollIdentity, m_model.scrollOffset, m_model.targetScrollOffset);
     m_model.targetScrollOffset = std::clamp(m_model.targetScrollOffset, 0.0f, maxScroll);
     m_model.scrollOffset = std::clamp(m_model.scrollOffset, 0.0f, maxScroll);
     if (m_model.isEditingText && !m_model.multilineModal.active && m_model.editingRowIndex < m_model.rows.size()) {

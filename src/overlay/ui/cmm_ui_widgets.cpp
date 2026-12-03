@@ -662,6 +662,14 @@ void RenderSettingRow(const RenderContext& ctx, std::size_t index, const Display
     // 只读长文本说明块（无背景、无边框，采用与详情正文一致的字号与排版规范）不要修改，也不能改成游戏风格
     // Read-only long-text description block (no background, no border, using typography matching description body)
     if (row.kind == RowKind::LongText) {
+        if (row.long_layout) {
+            // [GameCSS] cdcommon_font.css:19 .font-text-sub-white：沿用既有长正文留白与字体阴影，复用测量布局。
+            // [GameCSS] cdcommon_font.css:19 .font-text-sub-white: retain existing long-body insets and shadows, reusing the measured layout.
+            const auto tr = D2D1::RectF(row.bounds.left + 24.0f, row.bounds.top + 14.0f, row.bounds.right - 24.0f, row.bounds.bottom - 14.0f);
+            ctx.theme->DrawTextShadowOnly(ctx.dc, row.long_text, ctx.theme->FormatDescBody(), tr, row.long_layout.Get());
+            ctx.dc->DrawTextLayout(D2D1::Point2F(tr.left, tr.top), row.long_layout.Get(), ctx.theme->White());
+            return;
+        }
         std::wstring combined = Utf8ToWide(row.title_utf8);
         const std::wstring body = Utf8ToWide(row.desc_utf8);
         if (!body.empty()) {
