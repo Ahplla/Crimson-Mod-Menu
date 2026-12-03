@@ -1357,7 +1357,12 @@ void RenderTabHeader(const RenderContext& ctx, const TabItem& tab, std::size_t i
 // [GameCSS] settingsview.html:47 #VersionWrap：top:0 + margin-top:50px、right:100px、width:500px；高度由文字内容确定。
 // [GameCSS] settingsview.html:47 #VersionWrap: top:0 + margin-top:50px, right:100px and width:500px; text content determines the height.
 void DrawVersionLabel(const RenderContext& ctx) {
-    const std::wstring ver = L"Crimson Mod Menu v" + Utf8ToWide(CRIMSON_MOD_MENU_VERSION_STRING);
+    // [GameHTML] settingsview.html:170 #VersionWrap：沿用原生版本容器，详情页显示当前模组提供的版本。
+    // [GameHTML] settingsview.html:170 #VersionWrap: retain the native version container and show the current mod's version in detail views.
+    if (ctx.model->inDetail && ctx.model->activeModVersion.empty()) return;
+    const std::wstring ver = ctx.model->inDetail
+        ? Utf8ToWide(ctx.model->activeModName + " v" + ctx.model->activeModVersion)
+        : L"Crimson Mod Menu v" + Utf8ToWide(CRIMSON_MOD_MENU_VERSION_STRING);
     auto* format = ctx.theme->FormatVersion();
     if (!format) return;
     float contentHeight = format->GetFontSize();
@@ -2149,12 +2154,16 @@ void RenderKnowledgePanel(const RenderContext& ctx, const ModalActionBar& bar,
         RenderKeyguideButton(actionContext, bar.keyguides[i], highlighted == static_cast<int>(i));
 }
 
+// [GameHTML] modalmessage.thtml:29-31 #ModalMessageTextArea：保存失败复用正文容器与现有重试按键。
+// [GameHTML] modalmessage.thtml:29-31 #ModalMessageTextArea: save failures reuse the body container and existing retry actions.
 void RenderSavePromptModal(const RenderContext& ctx) {
     const auto& modal=ctx.model->savePrompt;
     if (!modal.active) return;
     RenderMessageModal(ctx,modal,modal.panelBounds,
         Utf8ToWide(I18nManager::Instance().GetText("cmm_prompt_unsaved_title","Unsaved Changes")),
-        Utf8ToWide(I18nManager::Instance().GetText("cmm_prompt_unsaved_body","You have unsaved changes. Do you want to save them before leaving?")));
+        Utf8ToWide(modal.saveFailed
+            ? I18nManager::Instance().GetText("cmm_status_save_failed","Could not save settings. Please try again.")
+            : I18nManager::Instance().GetText("cmm_prompt_unsaved_body","You have unsaved changes. Do you want to save them before leaving?")));
 }
 
 // 渲染手柄虚拟键盘：对齐游戏原生深色面板、实时输入预览框与原版金框按键网格

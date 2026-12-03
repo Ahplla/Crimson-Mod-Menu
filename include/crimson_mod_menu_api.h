@@ -928,6 +928,11 @@ typedef int (*CrimsonModMenuIsModEnabledFn)(const char* mod_id);
 // The mod must be registered; a null callback clears the listener and flags always set the restart policy. Returns 1 on success, otherwise 0.
 typedef int (*CrimsonModMenuSetEnabledListenerFn)(const char* mod_id, CrimsonModEnabledChangedFn on_changed,
                                                   void* user_data, uint32_t flags);
+// 旧二进制兼容入口只转发统一函数表；新接入始终通过 CrimsonModMenu_GetApi。
+// Legacy binary entry points only forward to the unified table; new integrations always use CrimsonModMenu_GetApi.
+CRIMSON_HOST_API int CrimsonModMenu_IsModEnabled(const char* mod_id);
+CRIMSON_HOST_API int CrimsonModMenu_SetEnabledListener(const char* mod_id, CrimsonModEnabledChangedFn on_changed,
+                                                       void* user_data, uint32_t flags);
 // 放弃通知包含全部普通页签键（包括未加载页签），借用数据仅在回调内有效；模组从已保存状态恢复这些页签。
 // Discard receives all ordinary tab keys, including unloaded tabs, borrowed for the callback; restore these tabs from saved state.
 // 渲染线程调用，返回 1 表示恢复成功；0、异常或超时保留待保存状态。不要读写文件或等待注销线程。
@@ -1032,6 +1037,61 @@ typedef enum CrimsonItemRadialFlags {
     CRIMSON_RADIAL_ONLY = 4
 } CrimsonItemRadialFlags;
 typedef int (*CrimsonModMenuSetItemRadialFn)(const char*, const char*, const char*, uint32_t);
+
+// 轮盘状态展示模式：NONE 按控件原生类型展示；TOGGLE 转为开/关状态；MULTI 转为多状态列表。
+// Radial state presentation mode: NONE uses native control display; TOGGLE presents ON/OFF; MULTI presents a multi-state list.
+typedef enum CrimsonRadialStateMode {
+    CRIMSON_RADIAL_STATE_NONE = 0,
+    CRIMSON_RADIAL_STATE_TOGGLE = 1,
+    CRIMSON_RADIAL_STATE_MULTI = 2
+} CrimsonRadialStateMode;
+
+// 轮盘条目配置（支持将按钮或热键绑定控件转换为轮盘开关或多状态控件；传 nullptr 重置）。
+// Radial item options (allows button or hotkey-bind controls to present as toggle or multi-state switches on the wheel; pass nullptr to reset).
+typedef struct CrimsonRadialItemOptions {
+    uint32_t struct_size;
+    // CrimsonItemRadialFlags 组合（HIDE 与 ONLY 互斥）。
+    // Combination of CrimsonItemRadialFlags (HIDE and ONLY are mutually exclusive).
+    uint32_t flags;
+    // CrimsonRadialStateMode 枚举值。
+    // CrimsonRadialStateMode enum value.
+    uint32_t state_mode;
+    uint32_t reserved;
+    // 多状态标签数组（MULTI 模式必填；TOGGLE 模式可选，最多 2 项依次覆盖关/开文案）。
+    // State label array (required for MULTI; optional for TOGGLE, up to 2 entries overriding off/on labels).
+    const char* const* states;
+    // 状态数量（MULTI 模式至少 1；TOGGLE 模式为 0 或 2）。
+    // Number of states (at least 1 for MULTI; 0 or 2 for TOGGLE).
+    uint32_t state_count;
+    // 初始激活状态索引（MULTI 模式 0..state_count-1；TOGGLE 模式 0=关, 非0=开）。
+    // Initial active state index (0..state_count-1 for MULTI; 0=off, non-zero=on for TOGGLE).
+    int32_t active_state;
+    // 可选扇区高亮覆盖：-1 自动（TOGGLE 看 active_state!=0，MULTI 看 active_state>0），0 灭，1 亮。
+    // Optional sector highlight override: -1 auto (TOGGLE active_state!=0, MULTI active_state>0), 0 off, 1 on.
+    int32_t is_active;
+    uint32_t reserved2;
+} CrimsonRadialItemOptions;
+
+// 轮盘条目运行时状态更新（可随时由模组推送，线程安全且不重建页签）。
+// Runtime radial item state update (mods can push this from any thread without rebuilding tabs).
+typedef struct CrimsonRadialItemState {
+    uint32_t struct_size;
+    // 当前状态索引（TOGGLE 模式 0=关, 非0=开；MULTI 模式 0..state_count-1）。
+    // Current state index (0=off, non-zero=on for TOGGLE; 0..state_count-1 for MULTI).
+    int32_t active_state;
+    // 可选扇区高亮覆盖：-1 自动，0 灭，1 亮。
+    // Optional sector highlight override: -1 auto, 0 off, 1 on.
+    int32_t is_active;
+    uint32_t reserved;
+    // 可选单次状态文案覆盖（nullptr 保留状态表或默认 ON/OFF 文案）。
+    // Optional status label override (nullptr keeps the state table or default ON/OFF label).
+    const char* status_text;
+} CrimsonRadialItemState;
+
+typedef int (*CrimsonModMenuSetItemRadialOptionsFn)(const char* mod_id, const char* tab_key,
+    const char* item_key, const CrimsonRadialItemOptions* options);
+typedef int (*CrimsonModMenuSetItemRadialStateFn)(const char* mod_id, const char* tab_key,
+    const char* item_key, const CrimsonRadialItemState* state);
 
 // 数据单元格使用从零开始的行列号；颜色透明度为零时保留主题正文颜色。
 // Data cells use zero-based row and column indices; zero alpha retains the theme text color.
@@ -1367,6 +1427,10 @@ typedef struct CrimsonModMenuApiV1 {
     CrimsonModMenuIsModEnabledFn is_mod_enabled;
     CrimsonModMenuSetEnabledListenerFn set_enabled_listener;
     CrimsonModMenuSetDiscardCallbackFn set_discard_callback;
+    // 轮盘条目配置与运行时状态更新追加在表尾；旧宿主按 struct_size 继续保持可用。
+    // Radial item options and runtime state updates append at the table tail; older hosts remain usable via struct_size.
+    CrimsonModMenuSetItemRadialOptionsFn set_item_radial_options;
+    CrimsonModMenuSetItemRadialStateFn set_item_radial_state;
 } CrimsonModMenuApiV1;
 
 #define CRIMSON_MOD_MENU_API_V1_BASE_SIZE ((uint32_t)offsetof(CrimsonModMenuApiV1, set_tab_actions))

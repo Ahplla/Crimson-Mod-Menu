@@ -12,6 +12,7 @@
 #include <MinHook.h>
 #include <windowsx.h>
 #include <imm.h>
+#include <intrin.h>
 
 #include <algorithm>
 #include <atomic>
@@ -20,6 +21,7 @@
 #include <cstring>
 #include <limits>
 #include <vector>
+#include <utility>
 
 namespace cmm {
 namespace {
@@ -421,6 +423,104 @@ DWORD WINAPI HookXInputGetState(DWORD dwUserIndex, XINPUT_STATE* pState) {
     return res;
 }
 
+// 内联钩子覆盖其他 DLL 与动态解析入口；宿主直接调用系统 API 时绕过游戏输入过滤。
+// Inline hooks cover other DLLs and dynamically resolved calls; direct host calls bypass game-input filtering.
+std::mutex g_nativeHookMutex;
+std::atomic<bool> g_nativeHooksAccepting{false};
+std::atomic<unsigned> g_nativeHookCalls{0};
+std::uintptr_t g_inputHostBegin = 0, g_inputHostEnd = 0;
+thread_local bool g_nativeInputBypass = false;
+
+struct NativeInputCall {
+    cmm::hook::ScopedRuntimeHookCall runtime;
+    NativeInputCall() { g_nativeHookCalls.fetch_add(1); }
+    ~NativeInputCall() { g_nativeHookCalls.fetch_sub(1); }
+};
+struct NativeInputBypass {
+    bool previous = std::exchange(g_nativeInputBypass, true);
+    ~NativeInputBypass() { g_nativeInputBypass = previous; }
+};
+
+template<auto Filter, class R, class... Args>
+struct NativeInputHook {
+    using Fn = R(WINAPI*)(Args...);
+    static inline cmm::hook::FunctionHook hook;
+    static inline Fn target = nullptr, trampoline = nullptr;
+    static R WINAPI Detour(Args... args) {
+        NativeInputCall call;
+        const auto caller = reinterpret_cast<std::uintptr_t>(_ReturnAddress());
+        const bool accepting = g_nativeHooksAccepting.load();
+        if (!accepting || g_nativeInputBypass || (caller >= g_inputHostBegin && caller < g_inputHostEnd)) {
+            NativeInputBypass bypass;
+            return (accepting ? trampoline : target)(args...);
+        }
+        return Filter(args...);
+    }
+    static cmm::hook::FunctionHookRequest Request(HMODULE user32, const char* name, Fn& original) {
+        target = reinterpret_cast<Fn>(GetProcAddress(user32, name));
+        if (!original) original = target;
+        return {&hook, reinterpret_cast<void*>(target), reinterpret_cast<void*>(&Detour), reinterpret_cast<void**>(&trampoline)};
+    }
+};
+using NativeRawData = NativeInputHook<&HookGetRawInputData, UINT, HRAWINPUT, UINT, LPVOID, PUINT, UINT>;
+using NativeRawBuffer = NativeInputHook<&HookGetRawInputBuffer, UINT, PRAWINPUT, PUINT, UINT>;
+using NativeAsyncKey = NativeInputHook<&HookGetAsyncKeyState, SHORT, int>;
+using NativeKey = NativeInputHook<&HookGetKeyState, SHORT, int>;
+using NativeKeyboard = NativeInputHook<&HookGetKeyboardState, BOOL, PBYTE>;
+using NativeCursor = NativeInputHook<&HookSetCursorPos, BOOL, int, int>;
+using NativeClip = NativeInputHook<&HookClipCursor, BOOL, const RECT*>;
+
+std::vector<cmm::hook::FunctionHook*> NativeInputHooks() {
+    return {&NativeRawData::hook, &NativeRawBuffer::hook, &NativeAsyncKey::hook, &NativeKey::hook,
+            &NativeKeyboard::hook, &NativeCursor::hook, &NativeClip::hook};
+}
+void InstallNativeInputHooks() {
+    std::lock_guard lock(g_nativeHookMutex);
+    for (const auto* hook : NativeInputHooks()) if (hook->installed) return;
+    HMODULE host = nullptr;
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+        reinterpret_cast<LPCWSTR>(&InstallNativeInputHooks), &host)) return;
+    const auto* base = reinterpret_cast<const std::uint8_t*>(host);
+    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(base + dos->e_lfanew);
+    g_inputHostBegin = reinterpret_cast<std::uintptr_t>(base);
+    g_inputHostEnd = g_inputHostBegin + nt->OptionalHeader.SizeOfImage;
+    const HMODULE user32 = GetModuleHandleW(L"user32.dll");
+    if (!user32) return;
+    const std::vector<cmm::hook::FunctionHookRequest> requests{
+        NativeRawData::Request(user32, "GetRawInputData", g_origGetRawInputData),
+        NativeRawBuffer::Request(user32, "GetRawInputBuffer", g_origGetRawInputBuffer),
+        NativeAsyncKey::Request(user32, "GetAsyncKeyState", g_origGetAsyncKeyState),
+        NativeKey::Request(user32, "GetKeyState", g_origGetKeyState),
+        NativeKeyboard::Request(user32, "GetKeyboardState", g_origGetKeyboardState),
+        NativeCursor::Request(user32, "SetCursorPos", g_origSetCursorPos),
+        NativeClip::Request(user32, "ClipCursor", g_origClipCursor)};
+    g_nativeHooksAccepting.store(true);
+    if (!cmm::hook::InstallFunctionHooks(requests)) {
+        const auto hooks = NativeInputHooks();
+        const bool retained = std::any_of(hooks.begin(), hooks.end(), [](const auto* hook) { return hook->installed; });
+        g_nativeHooksAccepting.store(retained);
+        cmm::LogWarn("Native keyboard and mouse hook installation failed");
+    }
+}
+void UninstallNativeInputHooks() {
+    std::lock_guard lock(g_nativeHookMutex);
+    auto hooks = NativeInputHooks();
+    std::erase_if(hooks, [](const auto* hook) { return !hook->installed; });
+    if (hooks.empty()) return;
+    if (!cmm::hook::DisableFunctionHooks(hooks)) return;
+    // 先撤下入口再停止使用跳板；迟到调用改走已恢复的系统入口。
+    // Disable entries before withdrawing trampolines; late calls use the restored system entry.
+    g_nativeHooksAccepting.store(false);
+    const auto start = GetTickCount64();
+    while (g_nativeHookCalls.load() && GetTickCount64() - start < 500) Sleep(1);
+    if (g_nativeHookCalls.load()) {
+        cmm::LogWarn("native_input_calls_not_drained=1; trampolines_retained=1");
+        return;
+    }
+    cmm::hook::RemoveFunctionHooks(hooks);
+}
+
 // 仅替换游戏 EXE 自己的 IAT 槽，使用 std::atomic_ref 原子替换并校验原值（对齐 CrimsonRoute PatchManualRouteInputImport）
 // Patch only the game EXE's own IAT slot, atomically swap via std::atomic_ref with original-value validation (aligned with CrimsonRoute PatchManualRouteInputImport)
 bool PatchIatSlot(void** slot, void* hook, void* original) {
@@ -518,6 +618,8 @@ bool OverlayInput::WriteClipboardUtf8(HWND owner, const std::string& utf8) {
 // Parse the game EXE's PE import table and swap input-related IAT slots to our hooks
 void OverlayInput::InstallGameInputSuppression() {
     std::lock_guard<std::mutex> lock(g_iatMutex);
+    InstallNativeInputHooks();
+    InstallXInputInlineHooks();
     // 幂等：已安装则直接返回
     // Idempotent: return immediately if already installed
     if (!g_iatSlots.empty()) return;
@@ -672,6 +774,7 @@ void OverlayInput::UninstallGameInputSuppression() {
     g_closePadGuard.Reset();
     g_heldGameInput.Reset();
     UninstallXInputInlineHooks();
+    UninstallNativeInputHooks();
     std::lock_guard<std::mutex> lock(g_iatMutex);
     std::vector<IatPatchSlot> remaining;
     for (const auto& s : g_iatSlots) {
@@ -707,7 +810,8 @@ bool OverlayInput::IsSafeToUnload() {
     if (!m_tsfDetached.load(std::memory_order_acquire)) return false;
     for (const auto& slot : m_subclasses)
         if (slot.inChain.load(std::memory_order_acquire) && IsWindow(slot.hwnd.load(std::memory_order_acquire))) return false;
-    std::scoped_lock lock(g_iatMutex, g_xinputHookMutex);
+    std::scoped_lock lock(g_iatMutex, g_xinputHookMutex, g_nativeHookMutex);
+    for (const auto* hook : NativeInputHooks()) if (hook->installed) return false;
     return g_iatSlots.empty() && g_xinputModuleHooks.empty();
 }
 
@@ -1639,9 +1743,9 @@ LRESULT CALLBACK OverlayInput::SubclassWndProc(HWND hwnd, UINT msg, WPARAM wPara
             return TRUE;
         }
         if (msg == WM_INPUT) {
-            // 吞掉原始输入，避免游戏收到
-            // Swallow raw input so the game never sees it
-            return 0;
+            // 前台原始输入必须交给默认窗口过程清理，游戏窗口过程仍不接收该输入。
+            // Foreground raw input needs default-window cleanup without delivering it to the game's window procedure.
+            return GET_RAWINPUT_CODE_WPARAM(wParam) == RIM_INPUT ? DefWindowProcW(hwnd, msg, wParam, lParam) : 0;
         }
         // 文本编辑态下的 IME 消息与 VK_PROCESSKEY（0xE5）必须交由 DefWindowProcW 驱动系统输入法
         // In text-editing mode, IME messages and VK_PROCESSKEY (0xE5) must go to DefWindowProcW to drive the system IME
@@ -2059,6 +2163,11 @@ bool OverlayInput::HandleWin32Message(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                     if (!isRepeat) PushAction(OverlayAction::Activate);
                     return true;
                 case VK_RETURN: if (!isRepeat) PushAction(OverlayAction::Activate); return true;
+                case VK_TAB:
+                    if (!isRepeat && IsRadialActive() && !ModRegistry::Instance().GetActiveDialog()) {
+                        PushAction(OverlayAction::RadialOpenMenu);
+                    }
+                    return true;
                 case VK_F2:     if (!isRepeat) PushAction(IsRadialActive() ? OverlayAction::RadialAdd : OverlayAction::EditPath); return true;
                 case 'H':       if (!isRepeat) PushAction(OverlayAction::OpenModHomepage); return true;
                 case VK_SPACE:  if (!isRepeat) PushAction(OverlayAction::SaveSettings); return true;
@@ -2452,10 +2561,10 @@ void OverlayInput::ProcessGamepadState(const XINPUT_STATE& state) {
     if (!radialControls && (pressed & XINPUT_GAMEPAD_BACK) && !toggleComboDown && !radialPadDown) PushAction(OverlayAction::RadialAdd);
     if (pressed & XINPUT_GAMEPAD_A) PushAction(radialControls ? OverlayAction::Activate : OverlayAction::SaveSettings);
     if (pressed & XINPUT_GAMEPAD_START) PushAction(OverlayAction::SaveSettings);
-    // 右摇杆按下（RS / R3）打开设置搜索
-    // Right stick click (RS / R3) opens settings search
+    // 右摇杆按下（RS / R3）打开设置搜索；轮盘模式下左摇杆按下（LS / L3）直接打开完整模组菜单
+    // Right stick click (RS / R3) opens settings search; in radial mode left stick click (LS / L3) opens the full mod menu
     if (pressed & XINPUT_GAMEPAD_RIGHT_THUMB)    PushAction(OverlayAction::Search);
-    if (pressed & XINPUT_GAMEPAD_LEFT_THUMB)     PushAction(OverlayAction::OpenModHomepage);
+    if (pressed & XINPUT_GAMEPAD_LEFT_THUMB)     PushAction(radialControls ? OverlayAction::RadialOpenMenu : OverlayAction::OpenModHomepage);
     // 对齐游戏 SubMenuMoveLeft2/Right2 (LT/RT) 并兼容 LB/RB
     // Aligned with the game's SubMenuMoveLeft2/Right2 (LT/RT), with LB/RB as fallback
     // 扳机上升沿（阈值 120）

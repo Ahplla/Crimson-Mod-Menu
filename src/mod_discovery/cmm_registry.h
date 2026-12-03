@@ -119,6 +119,17 @@ struct ItemIcon {
     std::vector<std::uint8_t> bgra_with_shadow;
 };
 
+// 轮盘条目配置与运行时状态（跨页签重载保留，注销时清除）。
+// Radial item options and runtime state (preserved across tab reloads, cleared on unregister).
+struct RadialItemConfig {
+    std::uint32_t state_mode = CRIMSON_RADIAL_STATE_NONE;
+    std::vector<std::string> states;
+    std::int32_t active_state = 0;
+    std::int32_t is_active = -1;
+    std::string status_text;
+    bool operator==(const RadialItemConfig&) const = default;
+};
+
 // 已注册的单个设置项（宿主侧持久化副本，含约束与可见性状态）
 // A registered setting item (host-side persistent copy, including constraints and visibility state)
 struct RegisteredItem {
@@ -126,6 +137,9 @@ struct RegisteredItem {
     // 模组声明的轮盘显示位置与置顶标志。
     // Mod-declared radial placement and pin flags.
     std::uint32_t radial_flags = 0;
+    // 模组声明的轮盘状态转换配置与当前状态。
+    // Mod-declared radial state conversion options and current state.
+    RadialItemConfig radial_config;
     std::shared_ptr<const ItemIcon> icon;
     // 模组通过扩展导出设置的简短悬停提示（UTF-8），与右侧详情说明相互独立。
     // Short hover hint (UTF-8) set through the extension export, independent of the details-panel description.
@@ -331,6 +345,9 @@ struct DiscardHandler {
 // 已注册模组的完整宿主侧状态（信息与页签均懒加载，回调原样保存）
 // Full host-side state of a registered mod (info and tabs are lazy-loaded, callbacks kept as-is)
 struct RegisteredMod {
+    // 查询代次在注册、失效、推送与查询提交时更新，拒绝锁外回调返回的过期结果。
+    // Advance the query generation on registration, invalidation, pushes and commits to reject stale unlocked callback results.
+    std::uint64_t load_revision = 0;
     // 放弃监听独立持有模块；处理中拒绝同模组嵌套放弃，注销使用共用生命周期边界。
     // The discard listener retains its module; nested discards are rejected and unregister shares its lifetime boundary.
     std::shared_ptr<DiscardHandler> discard_handler;
@@ -344,6 +361,7 @@ struct RegisteredMod {
     std::unordered_set<std::string> managed_tabs;
     std::unordered_map<std::string, std::uint32_t> item_presentations;
     std::unordered_map<std::string, std::uint32_t> item_radial_flags;
+    std::unordered_map<std::string, RadialItemConfig> item_radial_configs;
     std::unordered_map<std::string, std::shared_ptr<const ItemIcon>> item_icons;
     std::size_t item_icon_bytes = 0;
     std::unordered_map<std::string, std::string> item_tooltips;
@@ -554,6 +572,13 @@ public:
     // 轮盘快捷菜单的隐藏/置顶标志，跨延迟加载与内容刷新保留。
     // Radial quick menu hide/pin flags, preserved across lazy loading and content refreshes.
     bool SetItemRadial(const std::string& mod_id, const std::string& tab, const std::string& item, std::uint32_t flags);
+    // 轮盘条目配置与运行时状态更新，跨延迟加载与内容刷新保留。
+    // Radial item options and runtime state updates, preserved across lazy loading and content refreshes.
+    bool SetItemRadialOptions(const std::string& mod_id, const std::string& tab, const std::string& item, const CrimsonRadialItemOptions* options);
+    bool SetItemRadialState(const std::string& mod_id, const std::string& tab, const std::string& item, const CrimsonRadialItemState* state);
+    // 从轮盘或菜单触发绑定到指定设置项的热键监听。
+    // Trigger hotkey listeners bound to the specified setting item from the radial wheel or menu.
+    bool TriggerItemHotkey(const std::string& mod_id, const std::string& tab_key, const std::string& item_key);
     bool SetItemIcon(const std::string& mod_id, const std::string& tab, const std::string& item, const CrimsonItemIcon* icon);
     // 图表数据保存在 ChartStore；仅当行高或图表存在性改变时增加版本。
     // Chart data lives in ChartStore; the revision increases only when the row height or chart presence changes.
@@ -809,9 +834,12 @@ public:
     // Player toggle: stores the choice; runtime-switchable mods apply it at once and are notified once outside locks, restart-only mods queue a restart notice.
     bool SetModEnabled(const std::string& mod_id, bool enabled);
     bool SetModEnabledListener(const std::string& mod_id, CrimsonModEnabledChangedFn fn, void* user_data, std::uint32_t flags);
-    // 配置加载后把保存的选择应用到更早注册的模组。
-    // Apply stored choices to mods that registered before the configuration was loaded.
+    // 配置加载后排队应用保存的选择，由 Present 线程通知更早注册的模组。
+    // Queue stored choices after configuration loads so the Present thread notifies earlier registrations.
     void ApplyStoredModEnabledStates();
+    // Present 线程在输入与绘制前处理启动配置，回调始终留在该线程。
+    // The Present thread applies startup configuration before input and rendering, keeping callbacks on that thread.
+    void DispatchStoredModEnabledStates();
 
 private:
     // 在持锁状态下查询模组是否被玩家禁用（未注册视为未禁用）。
@@ -849,6 +877,8 @@ private:
     // 已注册模组列表
     // Registered mod list
     std::vector<RegisteredMod>          m_mods;
+    bool m_storedEnableStatesPending = false;
+    std::uint64_t m_nextLoadRevision = 0;
     // 修订版本号，从 1 开始，每次结构性变更后递增
     // Revision counter, starts at 1 and increments on structure or value changes
     std::uint64_t                       m_revision = 1;

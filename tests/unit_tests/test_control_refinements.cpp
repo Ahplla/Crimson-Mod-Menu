@@ -18,7 +18,14 @@ namespace cmm::ui {
 struct ControlRefinementTestAccess {
     static void Font(UiController& c, const DisplayRow& row) { c.OpenFileBrowserForRow(row); }
     static void Search(UiController& c, const ViewportMetrics& vp) { c.ProcessInputs(vp, {OverlayAction::Search}, {}, "eng"); }
-    static void Filter(UiController& c) { c.CommitFileBrowserDirectory(); }
+    static void Filter(UiController& c) {
+        c.CommitFileBrowserDirectory();
+        const auto deadline = GetTickCount64() + 10000;
+        while ((c.m_model.fileBrowser.ioRequest || c.m_model.fileBrowser.ioTask) && GetTickCount64() < deadline) {
+            c.PollFileBrowserIO();
+            Sleep(1);
+        }
+    }
     static void Input(UiController& c, const ViewportMetrics& vp, const std::vector<OverlayAction>& actions = {}, const MouseState& mouse = {}) {
         if (c.m_model.isEditingText) c.ProcessTextEditInput(vp, actions, mouse);
         else c.ProcessInputs(vp, actions, mouse, "eng");

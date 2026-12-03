@@ -11,6 +11,7 @@
 #include "../cmm_overlay_input.h"
 #include "../../mod_discovery/cmm_registry.h"
 #include "../../mod_discovery/cmm_charts.h"
+#include "../../core/cmm_file_browser.h"
 
 #include <d2d1.h>
 #include <cstdint>
@@ -427,6 +428,7 @@ struct KnowledgePanelLayout {
 };
 
 struct SavePromptModal : ModalActionBar {
+    bool saveFailed = false;
     bool                 active = false;
     SavePromptExitTarget exitTarget = SavePromptExitTarget::ReturnToModList;
     // 选中的按钮：0 = Save, 1 = Discard, 2 = Cancel
@@ -506,6 +508,10 @@ struct FileBrowserEntry {
 // 游戏设置风格全屏文件浏览 / 文件夹选择 / 文件保存状态（支持平滑滚动与原生可拖拽滚动条）
 // Full-screen game-settings-styled file browser / folder picker / save state (supports smooth scroll and native draggable scrollbar)
 struct FileBrowserModal {
+    // 每个请求独立拥有结果；切换目录或关闭时丢弃句柄，不等待旧系统调用。
+    // Each request owns its result; navigation or closure drops the handle without waiting for old system calls.
+    std::optional<FileBrowserRequest> ioRequest;
+    BackgroundTask<FileBrowserResult> ioTask;
     bool fontPicker = false;
     bool allowGameFont = false;
     std::string fontSearch;
@@ -607,6 +613,7 @@ struct UiModel {
     bool                            radialSelection = false;
     std::string                     activeModId;
     std::string                     activeModName;
+    std::string                     activeModVersion;
     std::size_t                     activeModIndex = 0;
     std::size_t                     activeTabIndex = 0;
     std::size_t                     savedListIndex = 0;

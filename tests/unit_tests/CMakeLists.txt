@@ -10,6 +10,9 @@ set_target_properties(cmm_api_query_host PROPERTIES C_STANDARD 11 C_STANDARD_REQ
 
 add_executable(cmm_unit_tests
     test_main.cpp
+    test_audit_regressions.cpp
+    test_present_state.cpp
+    test_native_input.cpp
     test_hook_pool.cpp
     test_callback_watchdog.cpp
     test_api_versions.cpp
@@ -60,6 +63,7 @@ add_executable(cmm_unit_tests
     ${CMAKE_SOURCE_DIR}/src/core/cmm_callback_watchdog.cpp
     ${CMAKE_SOURCE_DIR}/src/core/cmm_browser_launcher.cpp
     ${CMAKE_SOURCE_DIR}/src/core/cmm_background_task.cpp
+    ${CMAKE_SOURCE_DIR}/src/core/cmm_file_browser.cpp
     ${CMAKE_SOURCE_DIR}/src/core/cmm_config.cpp
     ${CMAKE_SOURCE_DIR}/src/core/cmm_game_session.cpp
     ${CMAKE_SOURCE_DIR}/src/mod_discovery/cmm_registry.cpp

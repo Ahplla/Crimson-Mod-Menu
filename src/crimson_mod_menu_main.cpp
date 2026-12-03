@@ -155,7 +155,7 @@ const LangText kSelfOverlayEmptyDesc[] = {
     { "rus", "В настоящее время слои оверлеев модов не зарегистрированы.\nКогда другие моды зарегистрируют оверлеи, они появятся здесь с переключателями и настройкой порядка отрисовки." },
     { "ita", "Nessun livello di sovrapposizione mod attualmente registrato.\nQuando altri mod registrano sovrapposizioni, appariranno qui con interruttori e controlli per l'ordine di rendering." },
     { "pol", "Obecnie nie zarejestrowano żadnych nakładek modów.\nGdy inne mody zarejestrują nakładki, pojawią się one tutaj z przełącznikami i kontrolą kolejności renderowania." },
-    { "tur", "Şu anda kayıtlı mod bindirme katmanı bulunmamaktadır.\nDiğer modlar bindirme kaydettiğinde, burada açma/kapatma ve oluşturma sırası kontrolleriyle listelenecektir." },
+    { "tur", "Şu anda kayıtlı mod bindirme katmanı bulunmamaktadır.\nDiğer modlar bindirme kaydettiğinde, burada açma & kapatma ve oluşturma sırası kontrolleriyle listelenecektir." },
     { "ara", "لا توجد طبقات تراكب للتعديلات مسجلة حاليًا.\nعندما تسجل التعديلات الأخرى تراكبات، ستظهر هنا مع مفاتيح تبديل وعناصر تحكم في ترتيب العرض." }
 };
 
@@ -274,7 +274,7 @@ const LangText kSelfForcePadDesc[] = {
     { "kor", "키보드/마우스 사용 중에도 메뉴에 게임패드 버튼 안내, 탭 트리거 및 가상 키보드를 강제로 표시합니다." },
     { "jpn", "キーボード・マウス使用時でもコントローラーのボタン表示やタブ切替ガイド、仮想キーボードを強制表示します。" },
     { "ger", "Erzwingt Gamepad-Tastenhinweise, Tab-Trigger und die virtuelle Tastatur auch bei Verwendung von Tastatur und Maus." },
-    { "fre", "Force l'affichage des icônes manette, des gâchettes d'onglets et du clavier virtuel même au clavier/souris." },
+    { "fre", "Force l'affichage des icônes manette, des gâchettes d'onglets et du clavier virtuel même au clavier & souris." },
     { "spa-es", "Fuerza los iconos de mando, gatillos de pestañas y teclado virtual incluso con teclado y ratón." },
     { "spa-mx", "Fuerza los íconos de control, gatillos de pestañas y teclado virtual incluso con teclado y ratón." },
     { "por-br", "Força a exibição de ícones de controle, gatilhos de abas e teclado virtual mesmo usando teclado e mouse." },
@@ -308,12 +308,12 @@ const LangText kSelfVirtualPadTitle[] = {
 };
 
 const LangText kSelfVirtualPadDesc[] = {
-    { "eng", "Shows a clickable on-screen gamepad overlay while the menu is open so you can simulate D-pad, A/B/X/Y, LT/RT, and Start inputs with the mouse." },
-    { "zho-cn", "在菜单打开时显示一个可点击的虚拟手柄测试叠加层，方便直接用鼠标模拟十字键、A/B/X/Y、LT/RT 与 Start 按键来测试手柄交互。" },
-    { "zho-tw", "在選單開啟時顯示一個可點擊的虛擬手把測試疊加層，方便直接用滑鼠模擬十字鍵、A/B/X/Y、LT/RT 與 Start 按鍵來測試手把互動。" },
+    { "eng", "Shows a clickable on-screen gamepad overlay while the menu is open so you can simulate D-pad, A & B & X & Y, LT & RT, and Start inputs with the mouse." },
+    { "zho-cn", "在菜单打开时显示一个可点击的虚拟手柄测试叠加层，方便直接用鼠标模拟十字键、A & B & X & Y、LT & RT 与 Start 按键来测试手柄交互。" },
+    { "zho-tw", "在選單開啟時顯示一個可點擊的虛擬手把測試疊加層，方便直接用滑鼠模擬十字鍵、A & B & X & Y、LT & RT 與 Start 按鍵來測試手把互動。" },
     { "kor", "메뉴가 열려 있을 때 클릭 가능한 가상 게임패드 오버레이를 표시하여 마우스로 패드 입력을 테스트할 수 있습니다." },
     { "jpn", "メニュー表示中にクリック可能な仮想コントローラーを重ね表示し、マウスでコントローラー操作をテストできます。" },
-    { "ger", "Zeigt bei geöffnetem Menü ein anklickbares virtuelles Gamepad-Overlay zum Testen von Steuerkreuz, A/B/X/Y, LT/RT und Start per Maus." },
+    { "ger", "Zeigt bei geöffnetem Menü ein anklickbares virtuelles Gamepad-Overlay zum Testen von Steuerkreuz, A & B & X & Y, LT & RT und Start per Maus." },
     { "fre", "Affiche une manette virtuelle cliquable lorsque le menu est ouvert pour simuler les boutons à la souris." },
     { "spa-es", "Muestra una superposición de mando virtual clicable mientras el menú está abierto para simular entradas con el ratón." },
     { "spa-mx", "Muestra una superposición de control virtual clicable mientras el menú está abierto para simular entradas con el ratón." },
@@ -372,7 +372,7 @@ const LangText kSelfToggleKeyTitle[] = {
     { "kor", "키보드 전환 키" }, { "jpn", "キーボード切替キー" }, { "ger", "Tastatur-Umschalttaste" },
     { "fre", "Touche d'ouverture (Clavier)" }, { "spa-es", "Tecla de apertura (Teclado)" }, { "spa-mx", "Tecla de apertura (Teclado)" },
     { "por-br", "Tecla de atalho (Teclado)" }, { "rus", "Клавиша открытия (Клавиатура)" }, { "ita", "Tasto apertura (Tastiera)" },
-    { "pol", "Klawisz przełączania (Klawiatura)" }, { "tur", "Klavye Açma/Kapama Tuşu" }, { "ara", "مفتاح التبديل (لوحة المفاتيح)" }
+    { "pol", "Klawisz przełączania (Klawiatura)" }, { "tur", "Klavye Açma & Kapama Tuşu" }, { "ara", "مفتاح التبديل (لوحة المفاتيح)" }
 };
 
 // 键盘开关热键设置项描述的多语言表

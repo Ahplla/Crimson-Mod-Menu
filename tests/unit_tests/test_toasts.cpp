@@ -420,7 +420,18 @@ int TestToastExtendedFields() {
     // The previous structure declares 40 bytes, so the subtitle is treated as absent.
     CrimsonToast legacy=toast;
     legacy.struct_size=CRIMSON_TOAST_BYTES_V1;
-    const auto legacyHandle=cmm::ModRegistry::Instance().ShowToast("toast_extended",&legacy);
+    SYSTEM_INFO system{};
+    GetSystemInfo(&system);
+    auto* pages = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, 2 * system.dwPageSize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    TOAST_CHECK(pages);
+    struct FreePages { void* pages; ~FreePages() { VirtualFree(pages, 0, MEM_RELEASE); } } freePages{pages};
+    DWORD oldProtection = 0;
+    TOAST_CHECK(VirtualProtect(pages + system.dwPageSize, system.dwPageSize, PAGE_NOACCESS, &oldProtection));
+    auto* shortToast = reinterpret_cast<CrimsonToast*>(pages + system.dwPageSize - CRIMSON_TOAST_BYTES_V1);
+    std::memcpy(shortToast, &legacy, CRIMSON_TOAST_BYTES_V1);
+    // 真实旧结构紧邻不可读页，不能读取新版尾字段。
+    // A real legacy-sized object borders an inaccessible page, preventing reads of newer trailing fields.
+    const auto legacyHandle=cmm::ModRegistry::Instance().ShowToast("toast_extended",shortToast);
     TOAST_CHECK(legacyHandle);
     const auto legacyFrame=registry.GetToastFrame(0);
     TOAST_CHECK(legacyFrame.request && legacyFrame.request->handle==legacyHandle);

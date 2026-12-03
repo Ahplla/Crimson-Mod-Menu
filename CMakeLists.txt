@@ -68,6 +68,7 @@ set(CMM_CORE_SOURCES
     src/core/cmm_callback_watchdog.cpp
     src/core/cmm_browser_launcher.cpp
     src/core/cmm_background_task.cpp
+    src/core/cmm_file_browser.cpp
     src/core/cmm_config.cpp
     src/core/cmm_game_session.cpp
     src/mod_discovery/cmm_registry.cpp

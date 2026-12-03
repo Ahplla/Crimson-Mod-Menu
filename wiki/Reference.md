@@ -62,6 +62,8 @@ On Windows x64, the current v1 table is 456 bytes and contains api_version, stru
 | dismiss_toast | int | const char* mod_id, CrimsonToastHandle handle | [Toasts](Toasts.md) |
 | set_item_tooltip | int | const char* mod_id, const char* tab_key, const char* item_key, const char* utf8_text | [Tooltips](Tooltips.md) |
 | set_item_radial | int | const char* mod_id, const char* tab_key, const char* item_key, uint32_t flags | Choose menu only, menu and wheel, or wheel only placement for one control, with optional pinning in the [radial quick menu](Radial-Menu.md) |
+| set_item_radial_options | int | const char* mod_id, const char* tab_key, const char* item_key, const CrimsonRadialItemOptions* options | Configure radial placement flags and ON/OFF or multi-state conversion for a control in the [radial quick menu](Radial-Menu.md) |
+| set_item_radial_state | int | const char* mod_id, const char* tab_key, const char* item_key, const CrimsonRadialItemState* state | Push runtime active state, highlight override or status label to a [radial quick menu](Radial-Menu.md) item |
 
 Use CRIMSON_API_HAS to check an operation against the returned table size before calling it. [Versions](Versions.md) explains shorter version 1 tables and ownership.
 

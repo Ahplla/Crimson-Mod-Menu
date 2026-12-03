@@ -10,7 +10,7 @@ namespace cmm {
 
 // 每类最多一个任务，各类使用独立线程，阻塞的系统服务不会阻断其他类别。
 // Allow one task per category on independent threads so a blocked system service cannot stall other categories.
-enum class BackgroundLane { Browser, FontCatalog, FontPreview, GameFont, Count };
+enum class BackgroundLane { Browser, FontCatalog, FontPreview, GameFont, FileBrowser, Count };
 enum class BackgroundApartment { Mta, Sta };
 enum class BackgroundStatus { Pending, Ready, Failed };
 

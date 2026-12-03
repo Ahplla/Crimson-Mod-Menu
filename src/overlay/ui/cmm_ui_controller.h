@@ -88,6 +88,7 @@ public:
     friend struct ModEnablerTestAccess;
     friend struct AudioInputTestAccess;
     friend struct DeferredTargetTestAccess;
+    friend struct FileBrowserTestAccess;
     friend struct TooltipTestAccess;
     // 测试只读视图，用于验证输入路由、模态状态与响应式布局。
     // Read-only test view for input routing, modal state and responsive-layout assertions.
@@ -227,6 +228,8 @@ private:
     // 刷新文件浏览器当前目录的子目录与文件列表
     // Refresh the subdirectory and file entries for the file browser's current directory
     void RefreshFileBrowserEntries();
+    void QueueFileBrowserIO(FileBrowserRequest request);
+    void PollFileBrowserIO();
     // 执行文件浏览器确认选择（保存模式下检测覆盖并按需弹出覆盖确认框）
     // Execute file browser confirmation (in save mode, checks overwrite and opens confirm modal when needed)
     void CommitFileBrowserSelection();

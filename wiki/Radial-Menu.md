@@ -1,6 +1,6 @@
 # Radial Quick Menu
 
-The wheel contains shortcuts you choose. A new configuration starts with Open Mod Menu. Registering a mod adds nothing to the wheel. Each page contains up to seven shortcuts and the permanent menu entry. A shortcut can open a mod's quick controls or directly operate one supported control.
+The wheel contains shortcuts you choose. A new configuration starts empty. Registering a mod adds nothing to the wheel. Each outer page holds up to eight shortcuts, and you can open the full mod menu at any time with Tab on the keyboard, Left Stick click on a controller, or the Open Mod Menu keyguide prompt. A shortcut can open a mod's quick controls or directly operate one supported control.
 
 ## Add shortcuts
 
@@ -13,7 +13,7 @@ The normal mod menu also offers Add to Wheel for eligible selections. Keyboard u
 
 Mod authors choose which controls can appear in the wheel. Controls restricted to the wheel are available in the selection flow. A control excluded from the wheel cannot be added.
 
-Select a shortcut on the outer wheel and use Remove, Delete on the keyboard or Y on the controller, to remove it. Removing a shortcut preserves the mod and its setting value. Open Mod Menu remains available on every outer page.
+Select a shortcut on the outer wheel and use Remove, Delete on the keyboard or Y on the controller, to remove it. Removing a shortcut preserves the mod and its setting value.
 
 ## Open and navigate
 
@@ -30,7 +30,7 @@ Point at a mod shortcut and release the trigger to open its controls. The mod wh
 | Save changes | Space or the Save prompt | Start |
 | Return | Right click or Esc | B |
 | Close from the outer wheel | Esc or the trigger again | B or the trigger again |
-| Open the full menu | Open Mod Menu or F5 | Open Mod Menu or LB + View |
+| Open the full menu | Tab or the Open Mod Menu prompt | Left Stick click or the Open Mod Menu prompt |
 
 Paging always changes pages, including when an adjustable control is highlighted. Moving a stick selects a slot without also changing its value. The stick keeps the highlighted slot when centered. After a page or level changes, move the pointer before selecting another control.
 
@@ -39,7 +39,8 @@ Paging always changes pages, including when an adjustable control is highlighted
 | Control | Activation | Adjustment |
 | --- | --- | --- |
 | Toggle | Switch ON or OFF | Left, Right or the mouse wheel switches state; two dots identify the current state |
-| Button | Run its callback | None |
+| Button | Run its callback; can optionally present ON/OFF or multi-state status | None |
+| Keybind or gamepad bind | Trigger bound hotkey listeners | None |
 | Dropdown | Select the next option | Move to the previous or next option |
 | Enum button | Run its button callback for the current option | Change the option without running the button |
 | Slider or number | Increase by one step | Step within the bounds, or drag the visible slider |
@@ -54,7 +55,7 @@ Tabs that manage their own configuration retain their existing saving responsibi
 
 ## Eligible controls
 
-The wheel operates toggles, buttons, dropdowns, enum buttons, sliders and number fields. Hidden controls, hidden sections, read only controls, empty option lists and buttons requiring confirmation remain unavailable. Text editing, colors, bindings, tables, files, fonts and custom controls remain accessible through the full menu. A mod shortcut opens its currently eligible controls.
+The wheel operates toggles, buttons, keybinds, gamepad binds, dropdowns, enum buttons, sliders and number fields. Hidden controls, hidden sections, read only controls, empty option lists and buttons requiring confirmation remain unavailable. Text editing, colors, tables, files, fonts and custom controls remain accessible through the full menu. A mod shortcut opens its currently eligible controls.
 
 Unavailable shortcuts remain stored so a temporarily missing mod can return with its original shortcut. The wheel checks the mod, tab and item identity again before applying a change. A removed or newly restricted target cannot accidentally operate a different setting.
 
@@ -88,5 +89,11 @@ static int configure_control_placement(const CrimsonModMenuApiV1* api)
     return 1;
 }
 ```
+
+## Stateful buttons and hotkey controls
+
+Buttons, keybinds and gamepad binds can be presented as ON/OFF switches or multi-state controls on the wheel using set_item_radial_options and updated from any thread with set_item_radial_state.
+
+Use CRIMSON_RADIAL_STATE_TOGGLE to render ON/OFF (or two custom labels) with two selection dots and sector highlight, or CRIMSON_RADIAL_STATE_MULTI with a state label array to render the active state label and selection dots. Call set_item_radial_state whenever your mod's underlying state changes to update the active index, sector highlight override or status label without rebuilding tabs. Pass nullptr to set_item_radial_options to restore default native display.
 
 The mod still owns initialization, callback state, configuration loading and saving, and cleanup. Load persisted values before exposing controls, keep callback data alive through unregistration, and perform state changes and error handling in the same callbacks used by the full menu. Registration must succeed before this helper runs. On failure, retain ordinary access and report the unavailable placement to the user through the mod's normal diagnostics. Unregister and wait for callbacks to finish before releasing state or unloading. See [Quickstart](Quickstart.md) for the complete integration workflow.

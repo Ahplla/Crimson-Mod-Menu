@@ -2492,10 +2492,18 @@ int TestNewControlsAndFileBrowser() {
     ctrl.NotifyOpened();
 
     auto renderOnce = [&]() -> bool {
-        dcRt->BeginDraw();
-        const bool keep = ctrl.RenderFrame(dcRt, 1920.0f, 1200.0f, "eng");
-        dcRt->EndDraw();
-        return keep;
+        // 后台文件操作通过后续帧完成；测试驱动帧而不要求 UI 同步等待磁盘。
+        // Background file operations finish on later frames; tests drive frames instead of requiring synchronous UI disk waits.
+        const auto deadline = GetTickCount64() + 10000;
+        do {
+            dcRt->BeginDraw();
+            const bool keep = ctrl.RenderFrame(dcRt, 1920.0f, 1200.0f, "eng");
+            dcRt->EndDraw();
+            const auto& browser = ctrl.GetModelForTests().fileBrowser;
+            if (!keep || (!browser.ioRequest && !browser.ioTask)) return keep;
+            Sleep(1);
+        } while (GetTickCount64() < deadline);
+        return false;
     };
 
     auto& input = cmm::OverlayInput::Instance();
@@ -3026,6 +3034,10 @@ int TestGameSession();
 int TestDiscardChanges();
 int TestUiAudioDevice();
 int TestPresentBackendBackBufferLifetime();
+int TestPresentD3D11State();
+int TestNativeInputIsolation();
+int TestQueryGenerations();
+int TestFileBrowserBackgroundIo();
 int TestSdkCompatibility();
 int TestSdkCompatibilityAnsi();
 int TestGameFontFallbacks();
@@ -3079,6 +3091,8 @@ int main() {
     if (RunPreparedTest(TestModDialogs) != 0) return 1;
     if (RunPreparedTest(TestRestartRequired) != 0) return 1;
     if (RunPreparedTest(TestHostPersistence) != 0) return 1;
+    if (RunPreparedTest(TestQueryGenerations) != 0) return 1;
+    if (RunPreparedTest(TestFileBrowserBackgroundIo) != 0) return 1;
     if (RunPreparedTest(TestRebuildCost) != 0) return 1;
     if (RunPreparedTest(TestRadialFavorites) != 0) return 1;
     if (std::getenv("CMM_TEST_RADIAL_ONLY")) {
@@ -3151,6 +3165,8 @@ int main() {
     if (RunPreparedTest(TestGameLanguageDetection) != 0) return 1;
     if (RunPreparedTest(TestReproGameFontRenderFrame) != 0) return 1;
     if (RunPreparedTest(TestPresentBackendBackBufferLifetime) != 0) return 1;
+    if (RunPreparedTest(TestPresentD3D11State) != 0) return 1;
+    if (RunPreparedTest(TestNativeInputIsolation) != 0) return 1;
     // 退出前主动停止全局单例，避免进程退出时静态析构产生悬空 COM 释放
     // Stop global singletons before exit to avoid dangling COM releases during static destruction
     cmm::Overlay::Instance().Stop();

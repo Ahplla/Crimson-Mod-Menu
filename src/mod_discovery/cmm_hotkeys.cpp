@@ -230,4 +230,35 @@ void ModRegistry::DispatchHotkeys(const HotkeyInputSnapshot& input) {
     }
     if (blocked()) disarm();
 }
+
+bool ModRegistry::TriggerItemHotkey(const std::string& mod_id, const std::string& tab_key, const std::string& item_key) {
+    if (mod_id.empty() || tab_key.empty() || item_key.empty()) return false;
+    std::vector<std::shared_ptr<HotkeyListenerState>> listeners;
+    std::unique_lock serial(m_hotkey_mutex);
+    {
+        std::lock_guard lock(m_mutex);
+        if (ModDisabledLocked(mod_id)) return false;
+        for (const auto& entry : m_hotkeys) {
+            const auto& listener = entry.second;
+            if (!listener->active || !listener->enabled) continue;
+            if (listener->mod_id == mod_id && listener->tab_key == tab_key && listener->item_key == item_key) {
+                listeners.push_back(listener);
+            }
+        }
+    }
+    bool triggered = false;
+    for (const auto& listener : listeners) {
+        if (!listener->active || !listener->enabled) continue;
+        ResolveHotkeyItem(*listener, serial);
+        if (!listener->active || !listener->enabled) continue;
+        const std::string bindingText = !listener->bindings.empty() ? listener->bindings.front().text : listener->item_binding;
+        const std::uint32_t deviceIndex = (!listener->bindings.empty() && listener->bindings.front().binding.gamepad)
+            ? 0u : CRIMSON_HOTKEY_KEYBOARD_INDEX;
+        CrimsonHotkeyEvent event{sizeof(event), listener->mod_id.c_str(), listener->listener_id.c_str(),
+            bindingText.c_str(), listener->tab_key.c_str(), listener->item_key.c_str(), deviceIndex};
+        InvokeModCallback(listener->mod_id, "on_hotkey_triggered", SafeHotkeyCallback, listener->callback, &event, listener->user_data);
+        triggered = true;
+    }
+    return triggered;
+}
 }

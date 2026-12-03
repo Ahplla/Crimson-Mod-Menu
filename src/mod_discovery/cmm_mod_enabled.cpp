@@ -154,9 +154,15 @@ bool ModRegistry::SetModEnabledListener(const std::string& mod_id, CrimsonModEna
 }
 
 void ModRegistry::ApplyStoredModEnabledStates() {
+    std::lock_guard lock(m_mutex);
+    m_storedEnableStatesPending = true;
+}
+
+void ModRegistry::DispatchStoredModEnabledStates() {
     std::vector<std::string> ids;
     {
         std::lock_guard<std::mutex> lock(m_mutex);
+        if (!std::exchange(m_storedEnableStatesPending, false)) return;
         for (const auto& mod : m_mods) if (CanDisableMod(mod.mod_id)) ids.push_back(mod.mod_id);
     }
     auto& config = HostConfigStore::Instance();
@@ -165,12 +171,14 @@ void ModRegistry::ApplyStoredModEnabledStates() {
 }
 
 extern "C" CRIMSON_HOST_API int CrimsonModMenu_IsModEnabled(const char* mod_id) {
-    if (!mod_id || !cmm::SafeModId(mod_id)) return -1;
-    try { return cmm::ModRegistry::Instance().IsModEnabled(mod_id) ? 1 : 0; } catch (...) { return -1; }
+    CrimsonModMenuApiV1 api{};
+    if (!CrimsonModMenu_GetApi(CRIMSON_MOD_MENU_API_VERSION_1, &api, sizeof(api)) || !api.is_mod_enabled) return -1;
+    return api.is_mod_enabled(mod_id);
 }
 
 extern "C" CRIMSON_HOST_API int CrimsonModMenu_SetEnabledListener(const char* mod_id, CrimsonModEnabledChangedFn on_changed,
                                                                   void* user_data, uint32_t flags) {
-    if (!mod_id) return 0;
-    try { return cmm::ModRegistry::Instance().SetModEnabledListener(mod_id, on_changed, user_data, flags) ? 1 : 0; } catch (...) { return 0; }
+    CrimsonModMenuApiV1 api{};
+    if (!CrimsonModMenu_GetApi(CRIMSON_MOD_MENU_API_VERSION_1, &api, sizeof(api)) || !api.set_enabled_listener) return 0;
+    return api.set_enabled_listener(mod_id, on_changed, user_data, flags);
 }
