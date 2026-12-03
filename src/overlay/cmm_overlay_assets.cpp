@@ -856,9 +856,25 @@ void OverlayAssets::DrawNativeGlow(ID2D1RenderTarget* dc, NativeGlow kind, const
                 color = sample(m_nativeGlowPixels[5],px/240,(py-80)/160,false);
                 color[0] *= 175.0f/255; color[1] *= 229.0f/255;
             } else if (kind==NativeGlow::DialogKeyguideBg) {
-                color=sample(m_nativeGlowPixels[24],1.0f-px/width,py/height,false);
-                color[0]=color[1]=color[2]=0;
-                mask=gradient ? ui::shader::SampleMaskGradient(*gradient,px/width,py/height) : 1.0f;
+                // [GameCSS] templatecommon.css:297、gamecommon.css:1253：cd_common_bg_02 水平翻转与纵向 15px 渐隐为外轮廓，
+                // 叠合 material_noise_common 的方块墨迹遮罩与 cd_common_pattern_noise_01 颗粒底纹，还原游戏键位提示的复杂纹理。
+                // [GameCSS] templatecommon.css:297, gamecommon.css:1253: flipped cd_common_bg_02 and vertical 15px fade form the envelope,
+                // combined with material_noise_common blocky ink cutouts and cd_common_pattern_noise_01 grain for the native keyguide texture.
+                const float bgAlpha = sample(m_nativeGlowPixels[24], 1.0f - px/width, py/height, false)[3];
+                const float grad = gradient ? ui::shader::SampleMaskGradient(*gradient, px/width, py/height) : 1.0f;
+                ui::shader::FourWayMaskParams fw{};
+                fw.originalMaskRatio = 1.0f;
+                fw.fourWayMaskRatio = 0.72f;
+                fw.intensity = 1.15f;
+                fw.falloff = 1.1f;
+                fw.uvTilingX = 1.15f;
+                fw.uvTilingY = 0.45f;
+                fw.invert = true;
+                const float removal = ui::shader::SampleFourWayRemoval(m_fourWayBorder.Noise(), px/width, py/height, fw);
+                const auto grain = sample(m_nativeGlowPixels[7], px/256.0f, py/256.0f, true);
+                const float shade = (18.0f + 22.0f * grain[0]) / 255.0f;
+                color = {shade, shade, shade, 1.0f};
+                mask = std::clamp(bgAlpha * grad - removal, 0.0f, 1.0f);
             } else if (kind>=NativeGlow::EventGradation) {
                 // [GameCSS] alertsystemview.css:41：黑色半圆渐隐底。
                 // [GameCSS] alertsystemview.css:41: black half-circle backdrop.
