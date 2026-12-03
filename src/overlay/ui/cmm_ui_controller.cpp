@@ -45,7 +45,7 @@ OverlayAction ShortcutDefaultAction(std::uint32_t code, bool pad) {
         case VK_SPACE: return OverlayAction::SaveSettings;
         case 'V': return OverlayAction::Search;
         case 'H': return OverlayAction::OpenModHomepage;
-        case VK_F2: return OverlayAction::EditPath;
+        case 'T': return OverlayAction::EditPath;
         case 'Q': case 'Z': case VK_PRIOR: return OverlayAction::PrevTab;
         case 'E': case 'C': case VK_NEXT: return OverlayAction::NextTab;
         default: return OverlayAction::None;
@@ -3003,7 +3003,7 @@ void UiController::ComputeLayout(const ViewportMetrics& vp, InputDevice dev, con
                     fb.fontPicker ? "cmm_font_search" : "cmm_file_drives", fb.fontPicker ? "Search Fonts" : "Drives"));
                 m_model.keyguides.push_back({search.first, search.second, searchLabel, OverlayAction::Search, {}});
                 if (!fb.fontPicker) {
-                    const auto parent = makeKey('A', 2), path = makeKey(VK_F2, 6), select = makeKey('F', 14);
+                    const auto parent = makeKey('A', 2), path = makeKey('T', 6), select = makeKey('F', 14);
                     m_model.keyguides.push_back({parent.first, parent.second,
                         Utf8ToWide(I18nManager::Instance().GetText("cmm_key_parent", "Parent Folder")), OverlayAction::NavLeft, {}});
                     m_model.keyguides.push_back({path.first, path.second,
@@ -3196,7 +3196,7 @@ void UiController::ComputeLayout(const ViewportMetrics& vp, InputDevice dev, con
             });
         }
         if (CanAddFocusedToRadial()) {
-            const auto key = makeKey(VK_F2, 5);
+            const auto key = makeKey('T', 5);
             const auto label = Utf8ToWide(I18nManager::Instance().GetTextForLanguage(langCode, "cmm_radial_add_to_wheel", "Add to Wheel"));
             m_model.keyguides.insert(m_model.keyguides.begin(), {key.first, key.second, label, OverlayAction::RadialAdd, {}});
         }

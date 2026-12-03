@@ -352,8 +352,8 @@ bool Overlay::Start(HMODULE selfModule) {
                 lp.opacity = m_radialPromptAlpha;
                 dc->PushLayer(lp, nullptr);
             }
-            const D2D1_RECT_F bgRect = D2D1::RectF(guide.bounds.left - 55.0f, guide.bounds.top - 4.0f,
-                                                   guide.bounds.right + 18.0f, guide.bounds.bottom + 4.0f);
+            const D2D1_RECT_F bgRect = D2D1::RectF(guide.bounds.left - 60.0f, guide.bounds.top - 10.0f,
+                                                   guide.bounds.right + 28.0f, guide.bounds.bottom + 10.0f);
             OverlayAssets::Instance().DrawNativeGlow(dc, OverlayAssets::NativeGlow::DialogKeyguideBg, bgRect, 0.90f);
             ui::RenderContext ctx{};
             ctx.dc = dc;

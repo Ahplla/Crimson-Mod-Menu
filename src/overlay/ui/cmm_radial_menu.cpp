@@ -597,7 +597,6 @@ void RadialMenu::FinishDrag() {
     m_dragging = false;
     if (!m_dragChanged) return;
     m_dragChanged = false;
-    if (!HostConfigStore::Instance().GetSnapshot().auto_save) return;
     auto& registry = ModRegistry::Instance();
     const auto mods = registry.GetModsSnapshot();
     const auto mi = FindMod(mods, m_dragSlice.mod_id);
@@ -644,9 +643,9 @@ bool RadialMenu::ApplyItem(const RadialSlice& slice, int direction) {
     }
     if (!registry.InteractWithItem(mi, ti, si, ii, delta, nullptr,
                                    slice.mod_id.c_str(), slice.tab_key.c_str(), slice.item_key.c_str())) return false;
-    // 与完整菜单 AutoSaveActiveMod 相同：仅在开启自动保存且页签不自主管理时保存并请求写盘。
-    // Same as the full menu's AutoSaveActiveMod: save and request a write only with auto-save on and an unmanaged tab.
-    if (HostConfigStore::Instance().GetSnapshot().auto_save && !mods[mi].managed_tabs.contains(slice.tab_key)) {
+    // 轮盘切换/调节后立即保存，不弹出或提示保存确认。
+    // Save immediately after toggling or adjusting in the wheel without a save confirmation prompt.
+    if (!mods[mi].managed_tabs.contains(slice.tab_key)) {
         registry.SaveMod(mi, slice.mod_id.c_str());
         HostConfigStore::Instance().RequestAsyncSave();
     }
@@ -683,7 +682,9 @@ void RadialMenu::Dispatch(OverlayAction action, const std::string& lang, ULONGLO
     switch (action) {
         case OverlayAction::RadialTrigger: Close(now); break;
         case OverlayAction::ToggleOpen:
-        case OverlayAction::RadialOpenMenu: m_menuRequested = true; Close(now); break;
+            m_menuRequested = true;
+            Close(now);
+            break;
         case OverlayAction::BackOrClose:
             FinishDrag();
             m_holdActive = false;
@@ -831,7 +832,7 @@ bool RadialMenu::Update(const RadialInput& input, const std::string& lang, const
     // 退出和翻页优先，避免同帧输入穿透到下一层；每次松开最多执行一次操作。
     // Exit and paging win over activation to prevent input leaking into the next level; a release executes at most one action.
     for (const auto action : input.actions) {
-        if (action == OverlayAction::BackOrClose || action == OverlayAction::ToggleOpen || action == OverlayAction::RadialOpenMenu ||
+        if (action == OverlayAction::BackOrClose || action == OverlayAction::ToggleOpen ||
             action == OverlayAction::RadialTrigger || action == OverlayAction::RadialAdd || action == OverlayAction::RadialRemove ||
             action == OverlayAction::RadialMovePrev || action == OverlayAction::RadialMoveNext ||
             action == OverlayAction::PrevTab || action == OverlayAction::NextTab) {
@@ -1051,16 +1052,13 @@ void RadialMenu::LayoutGuides(const UiTheme& theme, const ViewportMetrics& vp, c
             item.control == CRIMSON_CONTROL_TOGGLE ? tr.GetText("cmm_key_toggle", "Toggle") : tr.GetText("cmm_key_confirm", "Confirm"));
     }
     if (m_level == 1) {
-        add(OverlayAction::RadialAdd, VK_F2, XINPUT_GAMEPAD_X, tr.GetText("cmm_radial_add", "Add"));
+        add(OverlayAction::RadialAdd, 'T', XINPUT_GAMEPAD_X, tr.GetText("cmm_radial_add", "Add"));
         if (m_hovered >= 0) {
             add(OverlayAction::RadialMovePrev, VK_HOME, XINPUT_GAMEPAD_DPAD_UP, tr.GetText("cmm_radial_move_prev", "Move Forward"));
             add(OverlayAction::RadialMoveNext, VK_END, XINPUT_GAMEPAD_DPAD_DOWN, tr.GetText("cmm_radial_move_next", "Move Backward"));
             add(OverlayAction::RadialRemove, VK_DELETE, XINPUT_GAMEPAD_Y, tr.GetText("cmm_radial_remove", "Remove"));
         }
     }
-    add(OverlayAction::RadialOpenMenu, VK_TAB, XINPUT_GAMEPAD_LEFT_THUMB, tr.GetText("cmm_radial_open_menu", "Open Mod Menu"));
-    if (m_modUnsaved)
-        add(OverlayAction::SaveSettings, VK_SPACE, XINPUT_GAMEPAD_START, tr.GetText("cmm_key_save", "Save"));
     add(OverlayAction::BackOrClose, VK_ESCAPE, XINPUT_GAMEPAD_B,
         m_level == 2 ? tr.GetText("cmm_key_back", "Back") : tr.GetText("cmm_key_close", "Close"));
     // [GameCSS] keyguide.css:1-9 keyguide-horizontal-section right-sticky：底部提示从右边缘向左排列，高40px。

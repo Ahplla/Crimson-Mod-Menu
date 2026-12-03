@@ -2667,16 +2667,16 @@ int TestNewControlsAndFileBrowser() {
     CMM_EXPECT(replacePath(L"folder") && press(VK_RETURN));
     CMM_EXPECT(!input.IsTextEditing() && std::filesystem::path(cmm::ui::Utf8ToWide(model.fileBrowser.currentDir)) == fixture.directory/L"folder");
     CMM_EXPECT(s_st.fileChanges==0 && model.fileBrowser.active);
-    CMM_EXPECT(press(VK_F2) && model.fileBrowser.editingPath && model.Editor().SelectedText()==model.fileBrowser.currentDir);
+    CMM_EXPECT(press('T') && model.fileBrowser.editingPath && model.Editor().SelectedText()==model.fileBrowser.currentDir);
     CMM_EXPECT(replacePath(L"..") && press(VK_RETURN));
     CMM_EXPECT(model.fileBrowser.currentDir==s_st.initialDirectory);
     const auto longDirectory=fixture.directory/(std::wstring(75,L'界')+L"路径");
     std::filesystem::create_directory(longDirectory);
-    CMM_EXPECT(press(VK_F2) && replacePath(L"\""+longDirectory.wstring()+L"\"") && press(VK_RETURN));
+    CMM_EXPECT(press('T') && replacePath(L"\""+longDirectory.wstring()+L"\"") && press(VK_RETURN));
     CMM_EXPECT(!input.IsTextEditing() && std::filesystem::path(cmm::ui::Utf8ToWide(model.fileBrowser.currentDir))==longDirectory);
     CMM_EXPECT(click(model.fileBrowser.upBtnBounds) && model.fileBrowser.currentDir==s_st.initialDirectory);
     std::filesystem::remove(longDirectory);
-    CMM_EXPECT(press(VK_F2) && replacePath(L"missing-directory") && press(VK_RETURN));
+    CMM_EXPECT(press('T') && replacePath(L"missing-directory") && press(VK_RETURN));
     CMM_EXPECT(model.fileBrowser.editingPath && input.IsTextEditing() && !model.fileBrowser.error_utf8.empty());
     CMM_EXPECT(model.fileBrowser.currentDir==s_st.initialDirectory && s_st.fileChanges==0);
     CMM_EXPECT(press(VK_ESCAPE) && !input.IsTextEditing() && model.fileBrowser.active);
@@ -2687,7 +2687,7 @@ int TestNewControlsAndFileBrowser() {
     CMM_EXPECT(renderOnce());
     CMM_EXPECT(model.fileBrowser.pathBounds.bottom < model.virtualKeyboard.panelBounds.top);
     CMM_EXPECT(press(VK_ESCAPE) && !model.fileBrowser.editingPath && model.fileBrowser.currentDir==s_st.initialDirectory);
-    CMM_EXPECT(press(VK_F2) && press(VK_ESCAPE));
+    CMM_EXPECT(press('T') && press(VK_ESCAPE));
     input.HandleWin32Message(nullptr, WM_RBUTTONDOWN, 0, MAKELPARAM(300, 165));
     CMM_EXPECT(renderOnce() && model.fileBrowser.active);
     CMM_EXPECT(model.fileBrowser.confirmBtnBounds.bottom == model.fileBrowser.listBounds.bottom);
