@@ -509,12 +509,11 @@ using NativeAsyncKey = NativeInputHook<&HookGetAsyncKeyState, SHORT, int>;
 using NativeKey = NativeInputHook<&HookGetKeyState, SHORT, int>;
 using NativeKeyboard = NativeInputHook<&HookGetKeyboardState, BOOL, PBYTE>;
 using NativeCursor = NativeInputHook<&HookSetCursorPos, BOOL, int, int>;
-using NativeGetCursor = NativeInputHook<&HookGetCursorPos, BOOL, LPPOINT>;
 using NativeClip = NativeInputHook<&HookClipCursor, BOOL, const RECT*>;
 
 std::vector<cmm::hook::FunctionHook*> NativeInputHooks() {
     return {&NativeRawData::hook, &NativeRawBuffer::hook, &NativeAsyncKey::hook, &NativeKey::hook,
-            &NativeKeyboard::hook, &NativeCursor::hook, &NativeGetCursor::hook, &NativeClip::hook};
+            &NativeKeyboard::hook, &NativeCursor::hook, &NativeClip::hook};
 }
 void InstallNativeInputHooks() {
     std::lock_guard lock(g_nativeHookMutex);
@@ -536,7 +535,6 @@ void InstallNativeInputHooks() {
         NativeKey::Request(user32, "GetKeyState", g_origGetKeyState),
         NativeKeyboard::Request(user32, "GetKeyboardState", g_origGetKeyboardState),
         NativeCursor::Request(user32, "SetCursorPos", g_origSetCursorPos),
-        NativeGetCursor::Request(user32, "GetCursorPos", g_origGetCursorPos),
         NativeClip::Request(user32, "ClipCursor", g_origClipCursor)};
     g_nativeHooksAccepting.store(true);
     if (!cmm::hook::InstallFunctionHooks(requests)) {
@@ -2223,11 +2221,8 @@ bool OverlayInput::HandleWin32Message(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                     return true;
                 case VK_RETURN: if (!isRepeat) PushAction(OverlayAction::Activate); return true;
                 case VK_TAB:
-                    if (!isRepeat && IsRadialActive() && !ModRegistry::Instance().GetActiveDialog()) {
-                        PushAction(OverlayAction::RadialOpenMenu);
-                    }
                     return true;
-                case VK_F2:     if (!isRepeat) PushAction(IsRadialActive() ? OverlayAction::RadialAdd : OverlayAction::EditPath); return true;
+                case 'T':       if (!isRepeat) PushAction(IsRadialActive() ? OverlayAction::RadialAdd : OverlayAction::EditPath); return true;
                 case 'H':       if (!isRepeat) PushAction(OverlayAction::OpenModHomepage); return true;
                 case VK_SPACE:  if (!isRepeat) PushAction(OverlayAction::SaveSettings); return true;
                 // 搜索快捷键：V 键或 Ctrl+F（单键无冲突，底部按键提示栏直接展示）
@@ -2635,7 +2630,7 @@ void OverlayInput::ProcessGamepadState(const XINPUT_STATE& state) {
     // 右摇杆按下（RS / R3）打开设置搜索；轮盘模式下左摇杆按下（LS / L3）直接打开完整模组菜单
     // Right stick click (RS / R3) opens settings search; in radial mode left stick click (LS / L3) opens the full mod menu
     if (pressed & XINPUT_GAMEPAD_RIGHT_THUMB)    PushAction(OverlayAction::Search);
-    if (pressed & XINPUT_GAMEPAD_LEFT_THUMB)     PushAction(radialControls ? OverlayAction::RadialOpenMenu : OverlayAction::OpenModHomepage);
+    if (pressed & XINPUT_GAMEPAD_LEFT_THUMB)     if (!radialControls) PushAction(OverlayAction::OpenModHomepage);
     // 对齐游戏 SubMenuMoveLeft2/Right2 (LT/RT) 并兼容 LB/RB
     // Aligned with the game's SubMenuMoveLeft2/Right2 (LT/RT), with LB/RB as fallback
     // 扳机上升沿（阈值 120）

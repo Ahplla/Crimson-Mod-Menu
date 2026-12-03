@@ -226,17 +226,17 @@ int TestRadialMenu() {
         empty.Open(false, 1);
         empty.Update({}, "eng", ComputeViewportMetrics(1920, 1080), 2);
         RADIAL_CHECK(empty.Slices().empty());
-        RadialInput openMenu;
-        openMenu.actions = {OverlayAction::RadialOpenMenu};
-        empty.Update(openMenu, "eng", ComputeViewportMetrics(1920, 1080), 3);
-        RADIAL_CHECK(!empty.IsOpen() && empty.ConsumeMenuRequest() && !empty.ConsumeMenuRequest());
+        RadialInput addMod;
+        addMod.actions = {OverlayAction::RadialAdd};
+        empty.Update(addMod, "eng", ComputeViewportMetrics(1920, 1080), 3);
+        RADIAL_CHECK(!empty.IsOpen() && empty.ConsumeAddRequest() && !empty.ConsumeAddRequest());
         empty.Reset();
-        // 按住打开后，同帧松开与打开完整菜单必须优先进入菜单。
-        // After hold-to-open, opening the full menu must win over a trigger release in the same frame.
+        // 按住打开后，同帧松开与添加快捷项必须优先进入添加流程。
+        // After hold-to-open, opening the add-to-wheel picker must win over a trigger release in the same frame.
         empty.Open(true, 4);
-        openMenu.triggerHeld = false;
-        empty.Update(openMenu, "eng", ComputeViewportMetrics(1920, 1080), 5);
-        RADIAL_CHECK(empty.ConsumeMenuRequest());
+        addMod.triggerHeld = false;
+        empty.Update(addMod, "eng", ComputeViewportMetrics(1920, 1080), 5);
+        RADIAL_CHECK(empty.ConsumeAddRequest());
         empty.Reset();
     }
     for (const auto& mod : mods) RADIAL_CHECK(config.AddRadialEntry({mod.id, "", ""}));
@@ -307,8 +307,8 @@ int TestRadialMenu() {
     RADIAL_CHECK(radial.PageCount() == 2 && radial.Slices().size() == RadialMenu::kRingSlots);
     RADIAL_CHECK(IndexOf(radial, "reset_all") < 0 && IndexOf(radial, "label") < 0);
     RADIAL_CHECK(std::all_of(radial.Slices().begin(), radial.Slices().end(), [](const auto& slice) { return slice.kind == RadialSliceKind::Item; }));
-    // 开关修改后保留槽位置，独立保存操作不再激活选中的控件。
-    // Toggle changes preserve slot positions; the separate Save action never activates the selected control.
+    // 开关修改后立即保存并保留槽位置，无需额外保存确认。
+    // Toggle changes save immediately and preserve slot positions without save confirmation.
     const auto clickAt = [&](int index, bool right = false) {
         RadialInput click;
         click.mouse.valid = true;
@@ -321,15 +321,11 @@ int TestRadialMenu() {
     RADIAL_CHECK(index >= 0);
     clickAt(index);
     RADIAL_CHECK(FindRegistered("weather_control", "lock_weather")->current_value.bool_val);
-    RADIAL_CHECK(w.lastChanged == "lock_weather" && w.values[0].bool_val && w.saves == 0);
-    RADIAL_CHECK(registry.HasUnsavedChanges(0));
+    RADIAL_CHECK(w.lastChanged == "lock_weather" && w.values[0].bool_val && w.saves == 1);
+    RADIAL_CHECK(!registry.HasUnsavedChanges(0));
     RADIAL_CHECK(radial.Slices().size() == RadialMenu::kRingSlots);
-    RadialInput save;
-    save.actions = {OverlayAction::SaveSettings};
-    radial.Update(save, lang, vp, ++now);
-    RADIAL_CHECK(w.saves == 1 && !registry.HasUnsavedChanges(0) && radial.Slices().size() == RadialMenu::kRingSlots);
-    // 自动保存：下拉点击切换到下一项，方向键切回上一项。
-    // Auto-save: clicking a dropdown advances its option and a direction key moves back.
+    // 下拉点击切换到下一项，方向键切回上一项，均立即保存。
+    // Clicking a dropdown advances its option and a direction key moves back, saving immediately.
     config.UpdateAutoSave(true);
     index = IndexOf(radial, "preset");
     clickAt(index);
