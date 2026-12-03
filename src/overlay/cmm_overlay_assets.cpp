@@ -856,25 +856,26 @@ void OverlayAssets::DrawNativeGlow(ID2D1RenderTarget* dc, NativeGlow kind, const
                 color = sample(m_nativeGlowPixels[5],px/240,(py-80)/160,false);
                 color[0] *= 175.0f/255; color[1] *= 229.0f/255;
             } else if (kind==NativeGlow::DialogKeyguideBg) {
-                // [GameCSS] templatecommon.css:297、gamecommon.css:1253：cd_common_bg_02 水平翻转与纵向 15px 渐隐为外轮廓，
-                // 叠合 material_noise_common 的方块墨迹遮罩与 cd_common_pattern_noise_01 颗粒底纹，还原游戏键位提示的复杂纹理。
-                // [GameCSS] templatecommon.css:297, gamecommon.css:1253: flipped cd_common_bg_02 and vertical 15px fade form the envelope,
-                // combined with material_noise_common blocky ink cutouts and cd_common_pattern_noise_01 grain for the native keyguide texture.
-                const float bgAlpha = sample(m_nativeGlowPixels[24], 1.0f - px/width, py/height, false)[3];
-                const float grad = gradient ? ui::shader::SampleMaskGradient(*gradient, px/width, py/height) : 1.0f;
-                ui::shader::FourWayMaskParams fw{};
-                fw.originalMaskRatio = 1.0f;
-                fw.fourWayMaskRatio = 0.72f;
-                fw.intensity = 1.15f;
-                fw.falloff = 1.1f;
-                fw.uvTilingX = 1.15f;
-                fw.uvTilingY = 0.45f;
-                fw.invert = true;
-                const float removal = ui::shader::SampleFourWayRemoval(m_fourWayBorder.Noise(), px/width, py/height, fw);
-                const auto grain = sample(m_nativeGlowPixels[7], px/256.0f, py/256.0f, true);
-                const float shade = (18.0f + 22.0f * grain[0]) / 255.0f;
+                // [GameCSS] templatecommon.css:297、gamecommon.css:1253：按键提示背景的阶梯方块墨迹轮廓与颗粒/斜纹底纹。
+                // [GameCSS] templatecommon.css:297, gamecommon.css:1253: stepped rectangular ink-block silhouette with grain and diagonal brush texture.
+                const float u = px / width;
+                const float v = py / height;
+                const auto inRect = [&](float l, float t, float r, float b) {
+                    return u >= l && u <= r && v >= t && v <= b;
+                };
+                float a = 0.0f;
+                if (inRect(0.24f, 0.14f, 0.87f, 0.96f)) a = std::max(a, 0.92f);
+                if (inRect(0.34f, 0.06f, 0.80f, 0.16f)) a = std::max(a, 0.90f);
+                if (inRect(0.14f, 0.24f, 0.25f, 0.96f)) a = std::max(a, 0.86f);
+                if (inRect(0.06f, 0.68f, 0.15f, 0.96f)) a = std::max(a, 0.80f);
+                if (inRect(0.01f, 0.42f, 0.08f, 0.66f)) a = std::max(a, 0.55f);
+                if (inRect(0.87f, 0.18f, 0.98f, 0.46f)) a = std::max(a, 0.78f);
+                if (inRect(0.20f, 0.86f, 0.24f, 0.96f)) a = std::min(a, 0.25f);
+                const auto grain = sample(m_nativeGlowPixels[7], px / 256.0f, py / 256.0f, true);
+                const auto diag = sample(m_nativeGlowPixels[10], px / 80.0f, py / 80.0f, true);
+                const float shade = (26.0f + 18.0f * grain[0] + 10.0f * diag[0]) / 255.0f;
                 color = {shade, shade, shade, 1.0f};
-                mask = std::clamp(bgAlpha * grad - removal, 0.0f, 1.0f);
+                mask = a * (0.82f + 0.16f * grain[0]);
             } else if (kind>=NativeGlow::EventGradation) {
                 // [GameCSS] alertsystemview.css:41：黑色半圆渐隐底。
                 // [GameCSS] alertsystemview.css:41: black half-circle backdrop.

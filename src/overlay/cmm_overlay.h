@@ -106,6 +106,7 @@ private:
     ULONGLONG          m_radialPromptAppearTick = 0;
     ULONGLONG          m_radialPromptDisappearTick = 0;
     float              m_radialPromptAlpha = 0.0f;
+    float              m_radialPromptScaleY = 0.0f;
 };
 
 } // namespace cmm

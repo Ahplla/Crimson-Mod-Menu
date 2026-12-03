@@ -234,24 +234,37 @@ bool Overlay::Start(HMODULE selfModule) {
                     }
                 }
             }
+            // [GameSeq] cd_seq_ui_rootkeyguide_dialog_show (0..540 piece = 150ms OutQuart _opacity & _height) 与
+            // cd_seq_ui_rootkeyguide_dialog_hide (780..840 piece _opacity 1->0, 840..1560 piece _height 1->0 OutQuart)。
+            // [GameSeq] 1:1 keyframes from cd_seq_ui_rootkeyguide_dialog_show/hide (3600 pieces/s, OutQuart).
+            const auto outQuart = [](float x) {
+                const float inv = 1.0f - std::clamp(x, 0.0f, 1.0f);
+                return 1.0f - inv * inv * inv * inv;
+            };
             if (m_radialHoldPending) {
-                const float t = std::clamp(static_cast<float>(now - m_radialPromptAppearTick) / 120.0f, 0.0f, 1.0f);
-                m_radialPromptAlpha = 1.0f - (1.0f - t) * (1.0f - t);
+                const float pieces = static_cast<float>(now - m_radialPromptAppearTick) * 3.6f;
+                const float q = outQuart(pieces / 540.0f);
+                m_radialPromptAlpha = q;
+                m_radialPromptScaleY = q;
             } else if (m_radialPromptDisappearTick != 0) {
-                const float t = std::clamp(static_cast<float>(now - m_radialPromptDisappearTick) / 120.0f, 0.0f, 1.0f);
-                m_radialPromptAlpha = 1.0f - t;
-                if (t >= 1.0f) {
+                const float pieces = static_cast<float>(now - m_radialPromptDisappearTick) * 3.6f;
+                m_radialPromptAlpha = pieces < 780.0f ? 1.0f : (1.0f - outQuart((pieces - 780.0f) / 60.0f));
+                m_radialPromptScaleY = pieces < 840.0f ? 1.0f : (1.0f - outQuart((pieces - 840.0f) / 720.0f));
+                if (pieces >= 1560.0f) {
                     m_radialPromptDisappearTick = 0;
                     m_radialPromptAlpha = 0.0f;
+                    m_radialPromptScaleY = 0.0f;
                 }
             } else {
                 m_radialPromptAlpha = 0.0f;
+                m_radialPromptScaleY = 0.0f;
             }
         } else if (m_radialHoldPending || m_radialPromptDisappearTick != 0) {
             m_radialOpenHold.Cancel();
             m_radialHoldPending = false;
             m_radialPromptDisappearTick = 0;
             m_radialPromptAlpha = 0.0f;
+            m_radialPromptScaleY = 0.0f;
         }
         // 只要菜单打开、正在播放关闭淡出动画，或有已启用的游戏叠加层，就需要进入渲染管线
         // Enter the render pipeline whenever the menu is open, fading out, or any game overlay layer is enabled
@@ -341,30 +354,35 @@ bool Overlay::Start(HMODULE selfModule) {
             const float right = vp.viewW - 125.0f;
             const float bottom = vp.viewH - 43.0f;
             guide.bounds = {right - w, bottom - 40.0f, right, bottom};
-            dc->SetTransform(D2D1::Matrix3x2F::Scale(vp.scale, vp.scale) *
-                             D2D1::Matrix3x2F::Translation(vp.originX, vp.originY));
-            const bool fading = m_radialPromptAlpha < 0.999f;
-            if (fading) {
-                D2D1_LAYER_PARAMETERS lp{};
-                lp.contentBounds = D2D1::RectF(guide.bounds.left - 85.0f, guide.bounds.top - 14.0f,
-                                               guide.bounds.right + 34.0f, guide.bounds.bottom + 14.0f);
-                lp.maskAntialiasMode = D2D1_ANTIALIAS_MODE_ALIASED;
-                lp.opacity = m_radialPromptAlpha;
-                dc->PushLayer(lp, nullptr);
+            const float scaleY = std::clamp(m_radialPromptScaleY, 0.0f, 1.0f);
+            if (scaleY > 0.001f) {
+                const D2D1_POINT_2F pivot = D2D1::Point2F(guide.bounds.right, (guide.bounds.top + guide.bounds.bottom) * 0.5f);
+                dc->SetTransform(D2D1::Matrix3x2F::Scale(1.0f, scaleY, pivot) *
+                                 D2D1::Matrix3x2F::Scale(vp.scale, vp.scale) *
+                                 D2D1::Matrix3x2F::Translation(vp.originX, vp.originY));
+                const bool fading = m_radialPromptAlpha < 0.999f;
+                if (fading) {
+                    D2D1_LAYER_PARAMETERS lp{};
+                    lp.contentBounds = D2D1::RectF(guide.bounds.left - 85.0f, guide.bounds.top - 14.0f,
+                                                   guide.bounds.right + 34.0f, guide.bounds.bottom + 14.0f);
+                    lp.maskAntialiasMode = D2D1_ANTIALIAS_MODE_ALIASED;
+                    lp.opacity = m_radialPromptAlpha;
+                    dc->PushLayer(lp, nullptr);
+                }
+                const D2D1_RECT_F bgRect = D2D1::RectF(guide.bounds.left - 75.0f, guide.bounds.top - 12.0f,
+                                                       guide.bounds.right + 32.0f, guide.bounds.bottom + 12.0f);
+                OverlayAssets::Instance().DrawNativeGlow(dc, OverlayAssets::NativeGlow::DialogKeyguideBg, bgRect, 0.90f);
+                ui::RenderContext ctx{};
+                ctx.dc = dc;
+                ctx.theme = &theme;
+                ctx.viewport = vp;
+                ctx.langCode = lang;
+                ctx.device = pad ? InputDevice::Gamepad : InputDevice::KeyboardMouse;
+                ctx.keyguidesInteractive = true;
+                ctx.keyguideHoverAlpha = 1.0f;
+                ui::Widgets::RenderKeyguideButton(ctx, guide);
+                if (fading) dc->PopLayer();
             }
-            const D2D1_RECT_F bgRect = D2D1::RectF(guide.bounds.left - 75.0f, guide.bounds.top - 12.0f,
-                                                   guide.bounds.right + 32.0f, guide.bounds.bottom + 12.0f);
-            OverlayAssets::Instance().DrawNativeGlow(dc, OverlayAssets::NativeGlow::DialogKeyguideBg, bgRect, 0.90f);
-            ui::RenderContext ctx{};
-            ctx.dc = dc;
-            ctx.theme = &theme;
-            ctx.viewport = vp;
-            ctx.langCode = lang;
-            ctx.device = pad ? InputDevice::Gamepad : InputDevice::KeyboardMouse;
-            ctx.keyguidesInteractive = true;
-            ctx.keyguideHoverAlpha = 1.0f;
-            ui::Widgets::RenderKeyguideButton(ctx, guide);
-            if (fading) dc->PopLayer();
             dc->SetTransform(D2D1::Matrix3x2F::Identity());
         }
         // [GameHTML] alertsystemoverview.html:39 ToastMessage：不捕获输入，菜单关闭时也绘制。
