@@ -72,8 +72,8 @@ public:
     // [GameCSS] itemquickslotview2.css:474 .radial-cursor-line：9px 高指针线，脚本按 max-line-distance 100 拉伸。
     // [GameCSS] itemquickslotview2.css:474 .radial-cursor-line: 9px tall pointer line stretched by the script up to max-line-distance 100.
     static constexpr float kCursorLineHeight = 9.0f;
-    static constexpr float kCursorLineMaxLength = 180.0f;
-    static constexpr float kCursorStickMaxLength = 150.0f;
+    static constexpr float kCursorLineMaxLength = 142.0f;
+    static constexpr float kCursorStickMaxLength = 142.0f;
     // [GameCSS] itemquickslotview2.css:474 .radial-cursor-line background-size 270px 9px：平铺贴图一格的宽度，线只画首段。
     // [GameCSS] itemquickslotview2.css:474 .radial-cursor-line background-size 270px 9px: the width of one tile; the line draws only its head.
     static constexpr float kCursorLineTileWidth = 270.0f;

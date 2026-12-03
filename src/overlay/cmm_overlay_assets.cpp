@@ -824,7 +824,7 @@ void OverlayAssets::DrawNativeGlow(ID2D1RenderTarget* dc, NativeGlow kind, const
         else if (kind==NativeGlow::EventTextLine)
             gradient=ui::shader::QuantizeMaskGradient(ui::shader::MaskGradientDirection::Right,200.0f,float(height),1.0f,60.0f);
         else if (kind==NativeGlow::DialogKeyguideBg)
-            gradient=ui::shader::QuantizeMaskGradient(ui::shader::MaskGradientDirection::Vertical,float(width),float(height),1.0f,15.0f,0.0f,1.0f,0.0f);
+            gradient=ui::shader::QuantizeMaskGradient(ui::shader::MaskGradientDirection::Vertical,float(width),float(height),1.0f,15.0f);
         else if (kind>=NativeGlow::EventLine1) {
             const bool vertical=kind==NativeGlow::EventLine4 || kind==NativeGlow::EventLine5;
             gradient=ui::shader::QuantizeMaskGradient(kind==NativeGlow::EventLine4 ? ui::shader::MaskGradientDirection::None :

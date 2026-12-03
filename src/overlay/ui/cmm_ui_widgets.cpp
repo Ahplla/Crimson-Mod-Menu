@@ -1287,14 +1287,14 @@ void RenderBackdrop(const RenderContext& ctx, float screenW, float screenH) {
     const D2D1_RECT_F full = D2D1::RectF(0.0f, 0.0f, screenW, screenH);
     auto& assets = OverlayAssets::Instance();
     const auto config = HostConfigStore::Instance().GetSnapshot();
-    // [GameHTML] mainmenudimmedview.html:15；[GameCSS] cdcommon.css:9,109 #MainMenuDimmed.common-color-black-01：
-    // 游玩时复用背包/主菜单同款 #MainMenuDimmed 遮罩与 0.9 原生透明度（#222325 噪点 + cd_commonimage_mainmenu_dimmed），玩家百分比仅调节背景。
-    // [GameHTML] mainmenudimmedview.html:15; [GameCSS] cdcommon.css:9,109 #MainMenuDimmed.common-color-black-01:
-    // During play, reuse the Inventory/MainMenu #MainMenuDimmed mask and 0.9 native opacity (#222325 noise + cd_commonimage_mainmenu_dimmed); the player's percentage affects only the backdrop.
+    // [GameHTML] settingsview.html:49 #MainMenuDimmed.setting-mask-image：mask-image:none，background-color:#171717，opacity:0.8。
+    // 直接在 D2D UNORM 表面以 0.8 线性混合，避免对 0.8 再做 sRGB 编码导致 0.906 过暗。
+    // [GameHTML] settingsview.html:49 #MainMenuDimmed.setting-mask-image: mask-image:none, #171717, opacity:0.8.
+    // Blend at 0.8 directly on the D2D UNORM surface instead of sRGB-encoding 0.8 to 0.906 (which made gameplay too dark).
     const float alpha = ctx.openAlpha * config.menu_background_opacity * .01f;
     if (config.menu_background == MenuBackgroundMode::Gameplay ||
         (config.menu_background == MenuBackgroundMode::Automatic && GetGameSessionState() == GameSessionState::Playing)) {
-        assets.DrawRadialBackdrop(ctx.dc, full, alpha);
+        assets.DrawNativeGlow(ctx.dc, OverlayAssets::NativeGlow::SettingsBackdrop, full, 0.8f * alpha);
         return;
     }
     shader::InkSpreadParams ink{};
@@ -1690,10 +1690,12 @@ void RenderKeyguideButton(const RenderContext& ctx, const KeyguideButton& kg, bo
     const auto icon = Layout::ComputeBottomKeyguideIconMetrics(kg.iconAtlas == AtlasId::Keyguide01, kg.iconSrc);
     // [GameCSS] cdcommon.css:369,371 宽键四边 margin:2px；templatecommon.css:519 的组右 margin:10px 不属于可见内容。
     // [GameCSS] cdcommon.css:369,371 give wide keys 2px margins; the group right margin of 10px in templatecommon.css:519 is outside visual content.
-    const float iconLeft = kg.bounds.left + icon.margin;
+    const float iconLeft = kg.iconOnRight
+        ? (kg.bounds.right - Layout::kKeyguideGroupRightMargin - icon.margin - icon.width)
+        : (kg.bounds.left + icon.margin);
     const D2D1_RECT_F iconRect = D2D1::RectF(iconLeft, cy - icon.height * 0.5f,
                                           iconLeft + icon.width, cy + icon.height * 0.5f);
-    if (ctx.keyguidesInteractive && (hover || focused || kg.holding)) {
+    if (!kg.iconOnRight && ctx.keyguidesInteractive && (hover || focused || kg.holding)) {
         // [GameHTML] keyguide.thtml:40-50：长按计时与悬停层独立，按下不能令已展开的高光消失后重播。
         // [GameHTML] keyguide.thtml:40-50: hold timing and hover layers are independent; pressing must not erase and restart an established highlight.
         const float holdAlpha=kg.holding ? std::min(1.0f,kg.holdProgress*kg.holdMs/150.0f) : 0.0f;
@@ -1714,8 +1716,11 @@ void RenderKeyguideButton(const RenderContext& ctx, const KeyguideButton& kg, bo
     OverlayAssets::Instance().DrawKeyIconRegion(ctx.dc, kg.iconAtlas, kg.iconSrc, iconRect, 1.0f);
     // [GameCSS] templatecommon.css:556 .keyguide-label 左右 margin 各 5px；纵向仍沿用当前文字居中，基线不作猜测。
     // [GameCSS] templatecommon.css:556 .keyguide-label has 5px side margins; retain current vertical text centering without guessing a baseline.
-    const D2D1_RECT_F textRect = D2D1::RectF(iconRect.right + icon.margin + Layout::kKeyguideLabelMargin, kg.bounds.top,
-        kg.bounds.right - Layout::kKeyguideGroupRightMargin - Layout::kKeyguideLabelMargin, kg.bounds.bottom);
+    const D2D1_RECT_F textRect = kg.iconOnRight
+        ? D2D1::RectF(kg.bounds.left + Layout::kKeyguideLabelMargin, kg.bounds.top,
+                      iconRect.left - icon.margin - Layout::kKeyguideLabelMargin, kg.bounds.bottom)
+        : D2D1::RectF(iconRect.right + icon.margin + Layout::kKeyguideLabelMargin, kg.bounds.top,
+                      kg.bounds.right - Layout::kKeyguideGroupRightMargin - Layout::kKeyguideLabelMargin, kg.bounds.bottom);
     // [GameHTML] keyguide.thtml:63；[GameCSS] cdcommon_font.css:19：标签保持 #f6f0f0 和 2px 阴影。
     // [GameHTML] keyguide.thtml:63; [GameCSS] cdcommon_font.css:19: labels retain #f6f0f0 and the 2px shadow.
     ctx.theme->DrawTextShadowed(ctx.dc, kg.label, ctx.theme->FormatKeyguide(), textRect, ctx.theme->White());
