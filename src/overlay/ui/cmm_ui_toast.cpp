@@ -7,7 +7,8 @@
 namespace cmm::ui {
 void UiController::RenderToasts(ID2D1RenderTarget* dc, float width, float height,
                               const std::string& language, uint64_t now) {
-    if (!dc || width<=0 || height<=0 || !FontLoader::Instance().IsReady()) return;
+    if (!dc || width<=0 || height<=0) return;
+    (void)FontLoader::Instance().IsReady();
     m_theme.EnsureResources(dc,m_dwriteFactory,m_selfModule,language);
     if (!m_theme.FormatToastShort() || !m_theme.FormatToastPanel() || !m_theme.FormatToastTitle() ||
         !m_theme.FormatToastEventTitle() || !m_theme.FormatToastEventBody()) return;

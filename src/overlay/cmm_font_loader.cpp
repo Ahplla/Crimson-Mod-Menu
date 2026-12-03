@@ -373,6 +373,12 @@ void FontLoader::PollFontTask() {
     const auto root = state.root;
     state.pending = SubmitBackgroundTask<AsyncState::Catalog>(BackgroundLane::GameFont, BackgroundApartment::Mta,
         [root] {
+            struct PriorityGuard {
+                HANDLE thread = GetCurrentThread();
+                int previous = GetThreadPriority(thread);
+                PriorityGuard() { SetThreadPriority(thread, THREAD_PRIORITY_BELOW_NORMAL); }
+                ~PriorityGuard() { if (previous != THREAD_PRIORITY_ERROR_RETURN) SetThreadPriority(thread, previous); }
+            } priorityGuard;
             auto owner = std::shared_ptr<FontLoader>(new FontLoader, [](FontLoader* value) { delete value; });
             auto& worker = *owner;
             Microsoft::WRL::ComPtr<IDWriteFactory> factory;
@@ -485,7 +491,9 @@ std::wstring FontLoader::ResolveFontFamilyForLanguage(const std::string& languag
         m_revision.fetch_add(1, std::memory_order_release);
     }
     PollFontTask();
-    if (!m_async->catalog) return {};
+    // 游戏字体仍在后台解压时先返回系统兜底字体，避免 F5 菜单在启动阶段黑屏或无响应。
+    // Return the system fallback family while game fonts are still decompressing in the background so F5 works immediately at startup.
+    if (!m_async->catalog) return GetFallbackFontFamily(code);
     const auto& languages = m_async->catalog->languages;
     auto found = languages.find(code);
     if (found == languages.end()) found = languages.find("");
