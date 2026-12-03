@@ -35,7 +35,7 @@ void UiController::SetDialogBlocking(bool blocking) {
 void UiController::RenderDialog(ID2D1RenderTarget* dc, float width, float height, const std::string& language) {
     auto request = ModRegistry::Instance().GetActiveDialog();
     if ((!request && !HasDialogVisual()) || !dc || width <= 0 || height <= 0) return;
-    if (!FontLoader::Instance().IsReady()) return;
+    (void)FontLoader::Instance().IsReady();
     SetDialogBlocking(true);
     m_theme.EnsureResources(dc, m_dwriteFactory, m_selfModule, language);
     if (m_dialogModel.multilineModal.active || (!HasDialogVisual() && request &&

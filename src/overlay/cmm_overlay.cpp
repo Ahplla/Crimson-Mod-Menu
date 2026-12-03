@@ -228,7 +228,9 @@ bool Overlay::Start(HMODULE selfModule) {
     // Render callback: clear to transparent every frame first (prevents frozen menu frame when overlay layers remain active after closing), then render overlays and menu UI
     auto renderCb = [this](ID2D1RenderTarget* dc, float width, float height) -> bool {
         if (!dc) return true;
-        if (!FontLoader::Instance().IsReady()) return true;
+        // 仅轮询后台字体任务完成状态，不阻塞渲染（就绪前先使用系统兜底字体，就绪后自动切换为游戏字体）。
+        // Poll the background font task without blocking rendering (use system fallback fonts until ready, then switch automatically).
+        (void)FontLoader::Instance().IsReady();
         dc->SetTransform(D2D1::Matrix3x2F::Identity());
         dc->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
 

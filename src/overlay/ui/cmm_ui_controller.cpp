@@ -4162,7 +4162,7 @@ bool UiController::ProcessInputsCore(const ViewportMetrics& vp, const std::vecto
 bool UiController::RenderFrame(ID2D1RenderTarget* dc, float screenWidth, float screenHeight,
                                const std::string& currentLanguage) {
     if (!dc || screenWidth <= 0.0f || screenHeight <= 0.0f) return true;
-    if (!FontLoader::Instance().IsReady()) return true;
+    (void)FontLoader::Instance().IsReady();
 
     m_theme.EnsureResources(dc, m_dwriteFactory, m_selfModule, currentLanguage);
     if (!m_model.isClosing) PollFileBrowserIO();

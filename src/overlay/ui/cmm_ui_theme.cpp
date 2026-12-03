@@ -86,7 +86,9 @@ bool UiTheme::DrawCachedTextMask(ID2D1RenderTarget* dc, const std::wstring& text
     const float originX = ((rect.left + drawOffset) * transform._11 + transform._31) * dpiX / 96.0f;
     const float originY = ((rect.top + drawOffset) * transform._22 + transform._32) * dpiY / 96.0f;
     if (!std::isfinite(originX) || !std::isfinite(originY)) return false;
-    const float phaseX = originX - std::floor(originX), phaseY = originY - std::floor(originY);
+    // 缓存位图固定以零子像素相位光栅化，绘制时由双线性采样承接滚动与非整数 DPI/缩放下的亚像素位移，避免每帧重建缓存。
+    // Rasterize cached bitmaps at zero subpixel phase and let bilinear sampling handle fractional scroll/DPI/scale positions without thrashing the cache.
+    constexpr float phaseX = 0.0f, phaseY = 0.0f;
     if (!m_textShadowCache) m_textShadowCache = new (std::nothrow) TextShadowCache;
     if (!m_textShadowCache) return false;
     auto& cache = *m_textShadowCache;
@@ -102,7 +104,7 @@ bool UiTheme::DrawCachedTextMask(ID2D1RenderTarget* dc, const std::wstring& text
                                            rect.top + drawOffset + entry.offset.y,
                                            rect.left + drawOffset + entry.offset.x + entry.size.width,
                                            rect.top + drawOffset + entry.offset.y + entry.size.height);
-        dc->DrawBitmap(entry.bitmap.Get(), dest, maskBrush->GetOpacity(), D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR);
+        dc->DrawBitmap(entry.bitmap.Get(), dest, maskBrush->GetOpacity(), D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
     };
     // 精确参数哈希只缩小查找范围；仍逐项比较原值，保留全部子像素相位与颜色。
     // Hash exact parameters only to narrow lookup; compare original values to retain every subpixel phase and color.
