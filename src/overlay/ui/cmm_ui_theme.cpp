@@ -592,7 +592,8 @@ void UiTheme::CreateTextFormats(IDWriteFactory* dwriteFactory, const std::string
     ReleaseTextFormats();
     if (!dwriteFactory) return;
 
-    const std::wstring family = FontLoader::Instance().ResolveFontFamilyForLanguage(langCode);
+    std::wstring family = FontLoader::Instance().ResolveFontFamilyForLanguage(langCode);
+    if (family.empty()) family = FontLoader::Instance().GetFallbackFontFamily(langCode);
     if (family.empty()) return;
     const auto fontCol = FontLoader::Instance().GetFontCollection();
     m_currentFontFamily = family;
@@ -774,7 +775,8 @@ void UiTheme::EnsureResources(ID2D1RenderTarget* dc, IDWriteFactory* dwriteFacto
         CreateBrushes(dc);
     }
 
-    const std::wstring family = FontLoader::Instance().ResolveFontFamilyForLanguage(langCode);
+    std::wstring family = FontLoader::Instance().ResolveFontFamilyForLanguage(langCode);
+    if (family.empty()) family = FontLoader::Instance().GetFallbackFontFamily(langCode);
     const auto fontCol = FontLoader::Instance().GetFontCollection();
     // 语言、字体族、字体集变化或文本格式缺失时重建
     // Rebuild text formats when language, font family, or collection changes, or formats are missing

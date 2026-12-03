@@ -91,6 +91,10 @@ enum class OverlayAction : std::uint16_t {
     // Add a radial shortcut through the full mod menu, or remove the selected shortcut.
     RadialAdd,
     RadialRemove,
+    // 在轮盘第一层中将当前选中项向前或向后移动。
+    // Move the selected item forward or backward on the radial root ring.
+    RadialMovePrev,
+    RadialMoveNext,
     // 轮盘模式下按简单快捷键（如 Tab / 左摇杆按下）直接打开完整模组菜单。
     // Open the full mod menu directly from the radial wheel via a dedicated shortcut (Tab / Left Stick click).
     RadialOpenMenu
@@ -326,6 +330,7 @@ public:
     bool IsRadialTriggerHeld() const noexcept {
         return m_radialKeyHeld.load(std::memory_order_acquire) || m_radialPadHeld.load(std::memory_order_acquire);
     }
+    std::uint32_t GetRadialKeyCode() const noexcept { return m_radialKeyCode.load(std::memory_order_acquire); }
     // 每帧键盘触发键状态（UpdateFrame 读取物理键后调用；单测可直接驱动）。
     // Per-frame keyboard trigger state (called by UpdateFrame with the physical key; unit tests may drive it directly).
     void ProcessRadialKeyState(bool keyDown, bool foreground);

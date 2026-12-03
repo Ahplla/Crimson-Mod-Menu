@@ -116,6 +116,7 @@ public:
     // Favorite changes update memory and request an async save; duplicate additions succeed without reordering.
     bool AddRadialEntry(const RadialEntry& entry);
     bool RemoveRadialEntry(const RadialEntry& entry);
+    bool MoveRadialEntry(const RadialEntry& entry, int delta);
     std::uint64_t RadialEntriesRevision() const noexcept;
     void UpdateGamepadIconStyle(GamepadIconStyle style);
     // 图标绘制使用原子快照，避免逐图标锁定配置或访问磁盘。

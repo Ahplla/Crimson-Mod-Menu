@@ -97,6 +97,7 @@ public:
 
     // 主题访问器
     // Theme accessor
+    UiTheme& GetTheme() noexcept { return m_theme; }
     const UiTheme& GetTheme() const noexcept { return m_theme; }
 
     // 自绘文本框复用当前帧上下文与全局输入焦点。

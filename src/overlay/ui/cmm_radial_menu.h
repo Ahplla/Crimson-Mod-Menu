@@ -72,7 +72,8 @@ public:
     // [GameCSS] itemquickslotview2.css:474 .radial-cursor-line：9px 高指针线，脚本按 max-line-distance 100 拉伸。
     // [GameCSS] itemquickslotview2.css:474 .radial-cursor-line: 9px tall pointer line stretched by the script up to max-line-distance 100.
     static constexpr float kCursorLineHeight = 9.0f;
-    static constexpr float kCursorLineMaxLength = 100.0f;
+    static constexpr float kCursorLineMaxLength = 180.0f;
+    static constexpr float kCursorStickMaxLength = 150.0f;
     // [GameCSS] itemquickslotview2.css:474 .radial-cursor-line background-size 270px 9px：平铺贴图一格的宽度，线只画首段。
     // [GameCSS] itemquickslotview2.css:474 .radial-cursor-line background-size 270px 9px: the width of one tile; the line draws only its head.
     static constexpr float kCursorLineTileWidth = 270.0f;
@@ -193,6 +194,8 @@ private:
     void EnsureFormats(IDWriteFactory* dwrite, const std::string& lang);
     std::wstring Ellipsize(const UiTheme& theme, const std::string& text, IDWriteTextFormat* format, float maxWidth);
     std::wstring WrapTwoLines(IDWriteFactory* dwrite, const std::string& text, IDWriteTextFormat* format, float maxWidth);
+    std::wstring WrapMaxLines(IDWriteFactory* dwrite, const std::string& text, IDWriteTextFormat* format, float maxWidth,
+                              std::uint32_t maxLines, const wchar_t* ellipsis);
     // 方向到已占用的格：空格与死区返回 -1。
     // Direction to an occupied slot: empty slots and the deadzone return -1.
     int OccupiedSlot(float dx, float dy, float deadzone) const noexcept;
@@ -201,6 +204,7 @@ private:
     bool m_closing = false;
     std::atomic<bool> m_visible{false};
     bool m_holdActive = false;
+    bool m_modifiedWhileHeld = false;
     bool m_menuRequested = false;
     bool m_addRequested = false;
     int m_level = 1;
@@ -257,6 +261,7 @@ private:
     Microsoft::WRL::ComPtr<IDWriteTextFormat> m_fmtValue;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> m_fmtCenterTitle;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> m_fmtCenterBody;
+    Microsoft::WRL::ComPtr<IDWriteTextFormat> m_fmtHeader;
     std::string m_fmtLang;
     std::wstring m_fmtFamily;
     IDWriteFontCollection* m_fmtCollection = nullptr;

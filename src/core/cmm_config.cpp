@@ -667,6 +667,24 @@ bool HostConfigStore::RemoveRadialEntry(const RadialEntry& entry) {
     return true;
 }
 
+bool HostConfigStore::MoveRadialEntry(const RadialEntry& entry, int delta) {
+    if (delta == 0) return false;
+    {
+        std::lock_guard<std::mutex> lock(g_cfg_mutex);
+        const auto it = std::find(g_cfg.radial_entries.begin(), g_cfg.radial_entries.end(), entry);
+        if (it == g_cfg.radial_entries.end()) return false;
+        const std::size_t idx = static_cast<std::size_t>(it - g_cfg.radial_entries.begin());
+        const std::size_t target = delta < 0
+            ? (idx > 0 ? idx - 1 : idx)
+            : (idx + 1 < g_cfg.radial_entries.size() ? idx + 1 : idx);
+        if (target == idx) return false;
+        std::swap(g_cfg.radial_entries[idx], g_cfg.radial_entries[target]);
+        g_radial_revision.fetch_add(1, std::memory_order_release);
+    }
+    RequestAsyncSave();
+    return true;
+}
+
 std::uint64_t HostConfigStore::RadialEntriesRevision() const noexcept {
     return g_radial_revision.load(std::memory_order_acquire);
 }

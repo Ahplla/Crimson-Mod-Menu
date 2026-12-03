@@ -1940,14 +1940,8 @@ void UiController::ProcessTextEditInput(const ViewportMetrics& vp, const std::ve
         PointInRect(mouse.x, mouse.y, m_model.search.listBounds)) {
         m_model.search.scrollOffset = std::max(0.0f, m_model.search.scrollOffset - mouse.wheelDelta * 100.0f);
     }
-    if (m_model.search.active && mouse.moved && PointInRect(mouse.x, mouse.y, m_model.search.listBounds)) {
-        for (std::size_t i = 0; i < m_model.search.results.size(); ++i) {
-            if (PointInRect(mouse.x, mouse.y, m_model.search.results[i].bounds)) {
-                m_model.search.selectedResult = i;
-                break;
-            }
-        }
-    }
+    // 搜索结果高亮边框仅随键盘选择或点击切换，鼠标悬停仅保留行内斜纹反馈。
+    // Search result focus border follows keyboard selection or click; mouse hover keeps its own diagonal sweep.
 
 
 
@@ -3605,8 +3599,11 @@ bool UiController::ProcessInputsCore(const ViewportMetrics& vp, const std::vecto
                 for (std::size_t i = 0; i < fb.driveOptionBounds.size(); ++i) {
                     const auto& bounds = fb.driveOptionBounds[i];
                     if (bounds.bottom > bounds.top && PointInRect(mouse.x, mouse.y, bounds)) {
-                        if (mouse.moved || mouse.leftClicked) fb.highlightedDrive = i;
-                        if (mouse.leftClicked) { selectDrive(i); return true; }
+                        if (mouse.leftClicked) {
+                            fb.highlightedDrive = i;
+                            selectDrive(i);
+                            return true;
+                        }
                     }
                 }
                 if (mouse.leftClicked) {
@@ -3709,14 +3706,8 @@ bool UiController::ProcessInputsCore(const ViewportMetrics& vp, const std::vecto
             if (std::fabs(mouse.wheelDelta) > 0.01f) {
                 fb.targetScrollOffset = std::clamp(fb.targetScrollOffset - mouse.wheelDelta * itemStride * 2.0f, 0.0f, maxFbScroll);
             }
-            if (mouse.moved && !fb.isDraggingScrollbar && PointInRect(mouse.x, mouse.y, fb.listBounds)) {
-                for (std::size_t i = 0; i < fb.entries.size(); ++i) {
-                    if (PointInRect(mouse.x, mouse.y, fb.entries[i].bounds)) {
-                        fb.selectedEntry = i;
-                        break;
-                    }
-                }
-            }
+            // 文件/字体列表高亮边框仅由键盘或点击切换激活项，鼠标悬停仅触发行内斜纹。
+            // File/font list focus border follows keyboard or click activation; mouse hover only drives the row diagonal sweep.
             if (mouse.leftClicked) {
                 if (fb.scrollbarTrackBounds.right > fb.scrollbarTrackBounds.left && PointInRect(mouse.x, mouse.y, fb.scrollbarTrackBounds)) {
                     fb.isDraggingScrollbar = true;
@@ -3951,16 +3942,8 @@ bool UiController::ProcessInputsCore(const ViewportMetrics& vp, const std::vecto
             0.0f, maxScroll);
     }
 
-    // 鼠标悬停时同步选中行（拖拽滑块/滚动条期间跳过）
-    // Hovering a row selects it (skipped while dragging the slider or scrollbar)
-    if (mouse.moved && !m_model.isDraggingSlider && !m_model.isDraggingScrollbar) {
-        for (std::size_t i = 0; i < m_model.rows.size(); ++i) {
-            if (m_model.rows[i].IsFocusable() && PointInRect(mouse.x, mouse.y, m_model.rows[i].bounds)) {
-                m_model.selectedRowIndex = i;
-                break;
-            }
-        }
-    }
+    // 高亮边框始终跟随激活项（键盘/手柄导航或鼠标点击）；鼠标悬停仅保留行内斜纹，不抢占激活边框。
+    // The highlight border always stays on the active item (keyboard/gamepad nav or click); mouse hover only drives the row diagonal sweep.
 
     if (mouse.leftClicked) {
         if (m_model.inDetail && m_model.tabs.size() > 1u) {

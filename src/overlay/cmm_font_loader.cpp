@@ -491,9 +491,7 @@ std::wstring FontLoader::ResolveFontFamilyForLanguage(const std::string& languag
         m_revision.fetch_add(1, std::memory_order_release);
     }
     PollFontTask();
-    // 游戏字体仍在后台解压时先返回系统兜底字体，避免 F5 菜单在启动阶段黑屏或无响应。
-    // Return the system fallback family while game fonts are still decompressing in the background so F5 works immediately at startup.
-    if (!m_async->catalog) return GetFallbackFontFamily(code);
+    if (!m_async->catalog) return {};
     const auto& languages = m_async->catalog->languages;
     auto found = languages.find(code);
     if (found == languages.end()) found = languages.find("");
