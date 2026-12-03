@@ -1,5 +1,6 @@
 # Crimson Mod Menu
-![](src/resources/icons/cmm_mod_menu.svg)
+<img src="src/resources/icons/cmm_mod_menu.svg" width="128px">
+
 
 The host, the public API headers, the C++ SDK, the sample mod and the Wiki including its usage examples are licensed under the [MIT License](LICENSE). Independent mods may use their own license, including a proprietary license.
 
