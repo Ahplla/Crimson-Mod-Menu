@@ -114,6 +114,7 @@ public:
     void UpdateRadialGamepad(const std::string& binding_str);
     // 收藏变更只更新内存并请求异步写盘；重复添加成功但不改变顺序。
     // Favorite changes update memory and request an async save; duplicate additions succeed without reordering.
+    bool HasRadialEntry(const RadialEntry& entry) const;
     bool AddRadialEntry(const RadialEntry& entry);
     bool RemoveRadialEntry(const RadialEntry& entry);
     bool MoveRadialEntry(const RadialEntry& entry, int delta);

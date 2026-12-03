@@ -644,6 +644,12 @@ void HostConfigStore::UpdateRadialGamepad(const std::string& binding_str) {
     g_cfg.radial_gamepad = SanitizeKeyBinding(binding_str, true, "Back,RightShoulder");
 }
 
+bool HostConfigStore::HasRadialEntry(const RadialEntry& entry) const {
+    if (!ValidRadialEntry(entry)) return false;
+    std::lock_guard<std::mutex> lock(g_cfg_mutex);
+    return std::find(g_cfg.radial_entries.begin(), g_cfg.radial_entries.end(), entry) != g_cfg.radial_entries.end();
+}
+
 bool HostConfigStore::AddRadialEntry(const RadialEntry& entry) {
     if (!ValidRadialEntry(entry)) return false;
     {

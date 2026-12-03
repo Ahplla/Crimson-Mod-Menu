@@ -1,15 +1,15 @@
 # Radial Quick Menu
 
-The wheel contains shortcuts you choose. A new configuration starts empty. Registering a mod adds nothing to the wheel. Each outer page holds up to eight shortcuts, and you can open the full mod menu at any time with Tab on the keyboard, Left Stick click on a controller, or the Open Mod Menu keyguide prompt. A shortcut can open a mod's quick controls or directly operate one supported control.
+The wheel contains shortcuts you choose. A new configuration starts empty. Registering a mod adds nothing to the wheel. Each outer page holds up to eight shortcuts. A shortcut can open a mod's quick controls or directly operate one supported control.
 
 ## Add shortcuts
 
 1. Hold F6, or RB + View on an Xbox style controller, while the full menu is closed.
-2. Choose Add using F2, X on the controller, or the clickable prompt. This opens the normal mod menu in selection mode.
+2. Choose Add using T, X on the controller, or the clickable prompt. This opens the normal mod menu in selection mode.
 3. Navigate the mod list. Use Add to Wheel to add the highlighted mod, or enter the mod and navigate its tabs to a supported control.
 4. Use Add to Wheel on that control. Selection mode adds the shortcut without changing the control's value.
 
-The normal mod menu also offers Add to Wheel for eligible selections. Keyboard users can press F2. Controller users can press View. Repeated additions keep one copy. Shortcuts retain their order across restarts.
+The normal mod menu also offers Add to Wheel for eligible selections (automatically switching to Remove from Wheel when the focused item is already on the wheel). Keyboard users can press T. Controller users can press View. Repeated additions keep one copy, and pressing T or View again removes it. Shortcuts retain their order across restarts.
 
 Mod authors choose which controls can appear in the wheel. Controls restricted to the wheel are available in the selection flow. A control excluded from the wheel cannot be added.
 
@@ -27,10 +27,9 @@ Point at a mod shortcut and release the trigger to open its controls. The mod wh
 | Activate | Left click, Enter or F | A |
 | Previous or next page | Q or E, page prompts | LB or RB |
 | Decrease or increase | Left or Right, mouse wheel | D-pad Left or Right, LT or RT |
-| Save changes | Space or the Save prompt | Start |
+| Move forward or backward (outer wheel) | Home or End | D-pad Up or Down |
 | Return | Right click or Esc | B |
 | Close from the outer wheel | Esc or the trigger again | B or the trigger again |
-| Open the full menu | Tab or the Open Mod Menu prompt | Left Stick click or the Open Mod Menu prompt |
 
 Paging always changes pages, including when an adjustable control is highlighted. Moving a stick selects a slot without also changing its value. The stick keeps the highlighted slot when centered. After a page or level changes, move the pointer before selecting another control.
 
@@ -45,11 +44,11 @@ Paging always changes pages, including when an adjustable control is highlighted
 | Enum button | Run its button callback for the current option | Change the option without running the button |
 | Slider or number | Increase by one step | Step within the bounds, or drag the visible slider |
 
-Sliders retain their declared range and step. Option indicators show the current group of up to ten choices, keeping large option lists inside the control. The center displays the selected name, value and description. An optional item image uses the same image provided for that control in the full menu.
+Sliders retain their declared range and step. Option indicators show the current group of up to ten choices, keeping large option lists inside the control. The center displays the selected name, value and description (up to two lines, truncated with `...` if longer). An optional item image uses the same image provided for that control in the full menu.
 
 ## Saving
 
-With AutoSave enabled, discrete changes save immediately and a slider drag saves once when it ends. With AutoSave disabled, changes apply to the session and Save appears as a separate prompt. Saving does not activate the highlighted control or change the arrangement of slots. On the outer wheel, Save saves pending changes for the mods represented by its shortcuts. Within a mod, it saves that mod.
+Discrete changes in the wheel save immediately without requiring a separate save confirmation prompt, and a slider drag saves once when it ends. Saving does not activate the highlighted control or change the arrangement of slots.
 
 Tabs that manage their own configuration retain their existing saving responsibilities. Restart notices follow the same rules as the full menu.
 

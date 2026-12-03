@@ -1240,7 +1240,7 @@ void RadialMenu::Render(ID2D1RenderTarget* dc, const UiTheme& theme, IDWriteFact
             theme.DrawTextShadowed(dc, Utf8ToWide(m_tooltipSlice.title), m_fmtCenterTitle.Get(), {-135, -88, 135, -12}, theme.White());
             assets.DrawNativeGlow(dc, OverlayAssets::NativeGlow::ItemTooltipLine, {-125, 17, 125, 18}, shader::NativeTextureOpacity(.05f));
             theme.DrawTextShadowed(dc, Utf8ToWide(m_tooltipSlice.value), m_fmtCenterBody.Get(), {-125, 25, 125, 50}, theme.White());
-            if (!m_tooltipSlice.detail.empty()) theme.DrawTextShadowed(dc, WrapMaxLines(dwrite, m_tooltipSlice.detail, m_fmtCenterBody.Get(), 250.0f, 3u, L"..."), m_fmtCenterBody.Get(), {-125, 55, 125, 125}, theme.TextDim());
+            if (!m_tooltipSlice.detail.empty()) theme.DrawTextShadowed(dc, WrapMaxLines(dwrite, m_tooltipSlice.detail, m_fmtCenterBody.Get(), 250.0f, 2u, L"..."), m_fmtCenterBody.Get(), {-125, 55, 125, 125}, theme.TextDim());
             dc->PopAxisAlignedClip();
             if (tooltipFading) dc->PopLayer();
         }

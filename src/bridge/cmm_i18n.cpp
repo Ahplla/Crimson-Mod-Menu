@@ -217,11 +217,27 @@ constexpr BuiltinL10nRow kBuiltinRows[] = {
         }
     },
     {
+        "cmm_radial_remove_from_wheel",
+        {
+            "Remove from Wheel", "从轮盘删除", "從輪盤移除", "휠에서 제거", "ホイールから削除",
+            "Aus dem Rad entfernen", "Retirer de la roue", "Quitar de la rueda", "Quitar de la rueda", "Remover da roda",
+            "Удалить из колеса", "Rimuovi dalla ruota", "Usuń z koła", "Çarktan Kaldır", "إزالة من العجلة"
+        }
+    },
+    {
         "cmm_radial_added",
         {
             "Added to the wheel.", "已添加到轮盘。", "已新增至輪盤。", "휠에 추가했습니다.", "ホイールに追加しました。",
             "Zum Rad hinzugefügt.", "Ajouté à la roue.", "Añadido a la rueda.", "Añadido a la rueda.", "Adicionado à roda.",
             "Добавлено в колесо.", "Aggiunto alla ruota.", "Dodano do koła.", "Çarka eklendi.", "تمت الإضافة إلى العجلة."
+        }
+    },
+    {
+        "cmm_radial_removed",
+        {
+            "Removed from the wheel.", "已从轮盘删除。", "已從輪盤移除。", "휠에서 제거했습니다.", "ホイールから削除しました。",
+            "Aus dem Rad entfernt.", "Retiré de la roue.", "Quitado de la rueda.", "Quitado de la rueda.", "Removido da roda.",
+            "Удалено из колеса.", "Rimosso dalla ruota.", "Usunięto z koła.", "Çarktan kaldırıldı.", "تمت الإزالة من العجلة."
         }
     },
     {
