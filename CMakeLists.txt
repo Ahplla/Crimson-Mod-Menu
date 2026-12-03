@@ -100,6 +100,7 @@ set(CMM_CORE_SOURCES
     src/overlay/ui/cmm_text_editor_api.cpp
     src/overlay/cmm_overlay_renderer.cpp
     src/overlay/cmm_overlay.cpp
+    src/overlay/cmm_dcomp_backend.cpp
     src/resources/cmm_resources.rc
 )
 
@@ -130,6 +131,7 @@ target_link_libraries(CrimsonModMenu PRIVATE
     cmm_libwebpdecoder
     d3d12
     d3d11
+    dcomp
     dxgi
     d3dcompiler
     d2d1

@@ -160,6 +160,11 @@ struct DisplayRow {
     // 是否已精确计算过真实排版高度（避免每帧重复创建 DirectWrite 布局导致卡顿）
     // Whether true layout height has been computed (prevents frame hitches from recreating DirectWrite layout every frame)
     bool           height_computed = false;
+    // 长正文缓存排版与编码结果；内容及字体变化时重新测量。
+    // Cache long-body layout and decoded text; remeasure when content or fonts change.
+    std::wstring long_text;
+    Microsoft::WRL::ComPtr<IDWriteTextLayout> long_layout;
+    std::uint64_t long_format_revision = 0;
     float          row_height = 53.0f;
     float presentation_title_height = 0;
 
@@ -675,6 +680,7 @@ struct UiModel {
     // Smooth-scroll and drag state
     float                           scrollOffset = 0.0f;
     float                           targetScrollOffset = 0.0f;
+    std::uint64_t                   tabScrollIdentity = 0;
     float                           totalContentHeight = 0.0f;
     float                           visibleListHeight = 800.0f;
     bool                            isDraggingSlider = false;

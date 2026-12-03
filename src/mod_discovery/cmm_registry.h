@@ -6,6 +6,7 @@
 #include "crimson_mod_menu_enable_api.h"
 #include "cmm_hotkeys.h"
 #include "cmm_toasts.h"
+#include "cmm_tab_scroll.h"
 #include "../overlay/cmm_binding_filter.h"
 
 #include <cstdint>
@@ -358,6 +359,7 @@ struct RegisteredMod {
     std::unordered_map<std::string,BindingFilter> binding_filters;
     std::unordered_map<std::string, std::vector<CrimsonTableCellStyle>> table_cell_styles;
     std::unordered_map<std::string, std::vector<TabAction>> tab_actions;
+    std::unordered_map<std::string, TabScroll> tab_scroll;
     std::unordered_set<std::string> managed_tabs;
     std::unordered_map<std::string, std::uint32_t> item_presentations;
     std::unordered_map<std::string, std::uint32_t> item_radial_flags;
@@ -567,6 +569,10 @@ public:
     bool SetTabActions(const std::string& mod_id, const std::string& tab, const CrimsonTabAction* actions, std::uint32_t count);
     bool SetTabManaged(const std::string& mod_id, const std::string& tab, bool managed);
     std::vector<TabAction> GetTabActions(const std::string& mod_id, const std::string& tab) const;
+    bool ScrollTab(const std::string& mod_id, const std::string& tab, CrimsonTabScrollMode mode, float offset);
+    bool GetTabScroll(const std::string& mod_id, const std::string& tab, CrimsonTabScrollState& state) const;
+    void ResolveTabScroll(const std::string& mod_id, const std::string& tab, float height, float maximum,
+                         std::uint64_t& identity, float& position, float& target);
     bool InvokeTabAction(const std::string& mod_id, const std::string& tab, const std::string& key);
     bool SetItemPresentation(const std::string& mod_id, const std::string& tab, const std::string& item, std::uint32_t flags);
     // 轮盘快捷菜单的隐藏/置顶标志，跨延迟加载与内容刷新保留。
@@ -879,6 +885,7 @@ private:
     std::vector<RegisteredMod>          m_mods;
     bool m_storedEnableStatesPending = false;
     std::uint64_t m_nextLoadRevision = 0;
+    std::uint64_t m_nextScrollIdentity = 0, m_visibleScrollIdentity = 0;
     // 修订版本号，从 1 开始，每次结构性变更后递增
     // Revision counter, starts at 1 and increments on structure or value changes
     std::uint64_t                       m_revision = 1;

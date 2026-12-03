@@ -543,6 +543,8 @@ inline bool LoadApi(CrimsonModMenuApiV1& out, HMODULE host = detail::HostModule(
     if (api.struct_size >= offsetof(CrimsonModMenuApiV1,set_discard_callback) + sizeof(api.set_discard_callback) && !api.set_discard_callback) return false;
     if (api.struct_size >= offsetof(CrimsonModMenuApiV1,set_item_radial_options) + sizeof(api.set_item_radial_options) && !api.set_item_radial_options) return false;
     if (api.struct_size >= offsetof(CrimsonModMenuApiV1,set_item_radial_state) + sizeof(api.set_item_radial_state) && !api.set_item_radial_state) return false;
+    if (api.struct_size >= offsetof(CrimsonModMenuApiV1,scroll_tab) + sizeof(api.scroll_tab) && !api.scroll_tab) return false;
+    if (api.struct_size >= offsetof(CrimsonModMenuApiV1,get_tab_scroll) + sizeof(api.get_tab_scroll) && !api.get_tab_scroll) return false;
     std::memset(reinterpret_cast<unsigned char*>(&api)+api.struct_size,0,sizeof(api)-api.struct_size);
     out = api;
     return true;
@@ -680,6 +682,13 @@ public:
     }
     bool SetTabActions(const char* tab, const CrimsonTabAction* actions, uint32_t count) const {
         return Api().set_tab_actions && Api().set_tab_actions(id_.c_str(),tab,actions,count);
+    }
+    bool ScrollTab(const char* tab, CrimsonTabScrollMode mode, float offset = 0) const {
+        return CRIMSON_API_HAS(Api(), scroll_tab) && Api().scroll_tab(id_.c_str(), tab, mode, offset);
+    }
+    bool GetTabScroll(const char* tab, CrimsonTabScrollState& state) const {
+        state = {sizeof(state)};
+        return CRIMSON_API_HAS(Api(), get_tab_scroll) && Api().get_tab_scroll(id_.c_str(), tab, &state);
     }
     bool SetTabManaged(const char* tab, bool managed) const {
         return Api().set_tab_managed && Api().set_tab_managed(id_.c_str(),tab,managed);

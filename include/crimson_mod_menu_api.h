@@ -1352,6 +1352,31 @@ typedef enum CrimsonUiSound {
 // Mods obtain every operation through the single GetApi entry and one shared table.
 // 绘制和编辑器操作须在渲染回调内调用；其余操作可从工作线程调用，回调不得跨模组卸载存活。
 // Drawing and editor operations require render callbacks; other operations may run on workers, and callbacks must not outlive mod unloading.
+// 滚动坐标使用菜单设计单位；BOTTOM 强制到底，FOLLOW_BOTTOM 在首次显示或已在底部时跟随。
+// Scroll coordinates use menu design units; BOTTOM forces the end, while FOLLOW_BOTTOM follows initially or when already at the bottom.
+// 用户向上滚动会暂停跟随，回到底部会恢复；STOP_FOLLOWING 保留当前位置。
+// Scrolling upward pauses following; returning to the bottom resumes it. STOP_FOLLOWING retains the current position.
+typedef enum CrimsonTabScrollMode {
+    CRIMSON_SCROLL_OFFSET = 0,
+    CRIMSON_SCROLL_BOTTOM = 1,
+    CRIMSON_SCROLL_FOLLOW_BOTTOM = 2,
+    CRIMSON_SCROLL_STOP_FOLLOWING = 3
+} CrimsonTabScrollMode;
+
+typedef struct CrimsonTabScrollState {
+    uint32_t struct_size;
+    float offset;
+    float maximum;
+    float viewport;
+    uint8_t visible;
+    uint8_t at_bottom;
+    uint8_t following;
+    uint8_t initialized;
+} CrimsonTabScrollState;
+
+typedef int (*CrimsonModMenuScrollTabFn)(const char* mod_id, const char* tab_key, CrimsonTabScrollMode mode, float offset);
+typedef int (*CrimsonModMenuGetTabScrollFn)(const char* mod_id, const char* tab_key, CrimsonTabScrollState* state);
+
 typedef struct CrimsonModMenuApiV1 {
     uint32_t api_version;
     uint32_t struct_size;
@@ -1431,6 +1456,14 @@ typedef struct CrimsonModMenuApiV1 {
     // Radial item options and runtime state updates append at the table tail; older hosts remain usable via struct_size.
     CrimsonModMenuSetItemRadialOptionsFn set_item_radial_options;
     CrimsonModMenuSetItemRadialStateFn set_item_radial_state;
+    // 工作线程及回调均可请求；返回 1 表示已接受，隐藏页签在下次显示时应用，注销后清除。
+    // Workers and callbacks may request scrolling; 1 means accepted, hidden tabs apply it on next display, and unregister clears it.
+    // OFFSET 要求有限非负值，其他模式忽略 offset；同页签最后一个定位请求优先，跟随开关不会覆盖定位。
+    // OFFSET requires a finite nonnegative value; other modes ignore offset. The last positioning request wins, independently of follow policy.
+    CrimsonModMenuScrollTabFn scroll_tab;
+    // 调用方先填写 struct_size；返回 0 表示参数无效或模组不存在，返回 1 提供最近布局状态。
+    // Set struct_size before calling; 0 indicates invalid input or a missing mod, and 1 returns the latest layout state.
+    CrimsonModMenuGetTabScrollFn get_tab_scroll;
 } CrimsonModMenuApiV1;
 
 #define CRIMSON_MOD_MENU_API_V1_BASE_SIZE ((uint32_t)offsetof(CrimsonModMenuApiV1, set_tab_actions))

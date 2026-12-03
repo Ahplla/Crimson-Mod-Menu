@@ -1081,6 +1081,55 @@ bool ModRegistry::SetTabActions(const std::string& mod_id, const std::string& ta
     return false;
 }
 
+bool ModRegistry::ScrollTab(const std::string& mod_id, const std::string& tab, CrimsonTabScrollMode mode, float offset) {
+    if (!SafeModId(mod_id) || !SafeIniName(tab) || mode < CRIMSON_SCROLL_OFFSET || mode > CRIMSON_SCROLL_STOP_FOLLOWING ||
+        (mode == CRIMSON_SCROLL_OFFSET && (!std::isfinite(offset) || offset < 0))) return false;
+    std::lock_guard<std::mutex> lock(m_mutex);
+    for (auto& mod : m_mods) if (mod.mod_id == mod_id) {
+        // 允许懒加载页签预先提交请求，限制数量以避免错误键无限积累。
+        // Allow requests before lazy tab loading, with a bound to prevent unlimited accumulation of incorrect keys.
+        if (!mod.tab_scroll.contains(tab) && mod.tab_scroll.size() >= 64) return false;
+        auto& scroll = mod.tab_scroll[tab];
+        if (!scroll.identity) scroll.identity = ++m_nextScrollIdentity;
+        scroll.Request(mode, offset);
+        return true;
+    }
+    return false;
+}
+
+bool ModRegistry::GetTabScroll(const std::string& mod_id, const std::string& tab, CrimsonTabScrollState& state) const {
+    if (!SafeModId(mod_id) || !SafeIniName(tab) || state.struct_size != sizeof(state)) return false;
+    std::lock_guard<std::mutex> lock(m_mutex);
+    for (const auto& mod : m_mods) if (mod.mod_id == mod_id) {
+        state = {sizeof(state)};
+        const auto found = mod.tab_scroll.find(tab);
+        if (found != mod.tab_scroll.end()) {
+            const auto& scroll = found->second;
+            state.offset = scroll.position; state.maximum = scroll.maximum; state.viewport = scroll.viewport;
+            state.visible = scroll.identity == m_visibleScrollIdentity;
+            state.at_bottom = scroll.atBottom; state.following = scroll.follow && scroll.atBottom;
+            state.initialized = scroll.initialized;
+        }
+        return true;
+    }
+    return false;
+}
+
+void ModRegistry::ResolveTabScroll(const std::string& mod_id, const std::string& tab, float height, float maximum,
+                                   std::uint64_t& identity, float& position, float& target) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    m_visibleScrollIdentity = 0;
+    for (auto& mod : m_mods) if (mod.mod_id == mod_id) {
+        const auto found = mod.tab_scroll.find(tab);
+        if (found == mod.tab_scroll.end()) break;
+        auto& scroll = found->second;
+        scroll.Resolve(height, maximum, identity != scroll.identity, position, target);
+        identity = m_visibleScrollIdentity = scroll.identity;
+        return;
+    }
+    identity = 0;
+}
+
 bool ModRegistry::SetTabManaged(const std::string& mod_id, const std::string& tab, bool managed) {
     if (!SafeModId(mod_id) || !SafeIniName(tab)) return false;
     std::lock_guard<std::mutex> lock(m_mutex);

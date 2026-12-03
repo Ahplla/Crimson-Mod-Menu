@@ -107,6 +107,8 @@ int TestApiClientNegotiation() {
     MISSING_MEMBER(set_item_radial);
     MISSING_MEMBER(set_item_radial_options);
     MISSING_MEMBER(set_item_radial_state);
+    MISSING_MEMBER(scroll_tab);
+    MISSING_MEMBER(get_tab_scroll);
     MISSING_MEMBER(is_mod_enabled);
     MISSING_MEMBER(set_enabled_listener);
     MISSING_MEMBER(set_discard_callback);

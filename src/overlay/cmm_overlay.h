@@ -2,6 +2,7 @@
 
 #include <windows.h>
 #include <atomic>
+#include "cmm_dcomp_backend.h"
 
 // 本文件：cmm::Overlay 叠加层宿主类声明 —— 安装 DXGI Present 钩子、驱动后台输入维护线程并管理菜单开关状态
 // This file: declares the cmm::Overlay host class — installs the DXGI Present hook, drives the background input thread, and manages menu open/close state.
@@ -75,6 +76,8 @@ private:
     // 自身模块句柄（用于定位嵌入资源）
     // Handle of this module (used to locate embedded resources)
     HMODULE            m_selfModule = nullptr;
+    bool               m_useComposition = false;
+    DcompBackend       m_composition;
     // 后台维护线程句柄
     // Background maintenance thread handle
     HANDLE             m_workerThread = nullptr;
