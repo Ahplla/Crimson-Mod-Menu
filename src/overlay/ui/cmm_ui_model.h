@@ -242,6 +242,7 @@ struct KeyguideButton {
     std::uint64_t holdMs = 0;
     float holdProgress = 0;
     bool holding = false;
+    bool iconOnRight = false;
     std::string tab_action;
     std::uint32_t keyboard_vk = 0, gamepad_button = 0;
 };

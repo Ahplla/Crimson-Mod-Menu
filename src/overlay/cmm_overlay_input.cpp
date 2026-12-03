@@ -94,6 +94,7 @@ using GetAsyncKeyStateFn  = SHORT(WINAPI*)(int);
 using GetKeyStateFn       = SHORT(WINAPI*)(int);
 using GetKeyboardStateFn  = BOOL(WINAPI*)(PBYTE);
 using SetCursorPosFn      = BOOL(WINAPI*)(int, int);
+using GetCursorPosFn      = BOOL(WINAPI*)(LPPOINT);
 using ClipCursorFn        = BOOL(WINAPI*)(const RECT*);
 
 // 保存游戏原始的 API 指针，供 Hook 透传调用
@@ -104,8 +105,15 @@ GetAsyncKeyStateFn  g_origGetAsyncKeyState = nullptr;
 GetKeyStateFn       g_origGetKeyState = nullptr;
 GetKeyboardStateFn  g_origGetKeyboardState = nullptr;
 SetCursorPosFn      g_origSetCursorPos = nullptr;
+GetCursorPosFn      g_origGetCursorPos = nullptr;
 ClipCursorFn        g_origClipCursor = nullptr;
 XInputGetStateFn    g_origXInputGetState = nullptr;
+
+// 菜单打开时冻结游戏读取到的鼠标屏幕坐标，避免游戏轮询 GetCursorPos 感知鼠标移动。
+// Freeze the cursor position reported to the game while the menu is open so polling GetCursorPos sees no mouse motion.
+std::mutex g_frozenCursorMutex;
+POINT g_frozenCursorPos{};
+bool g_hasFrozenCursorPos = false;
 
 // 菜单打开时置位：所有 Hook 在此时吞掉、清零游戏收到的输入
 // Set while the menu is open: all hooks swallow/zero the input the game would receive
@@ -415,6 +423,27 @@ BOOL WINAPI HookSetCursorPos(int X, int Y) {
     return g_origSetCursorPos ? g_origSetCursorPos(X, Y) : ::SetCursorPos(X, Y);
 }
 
+// 菜单打开时冻结游戏通过 GetCursorPos 读取的坐标，不让游戏收到鼠标移动。
+// Freeze GetCursorPos while the menu is open so the game receives no mouse movement.
+BOOL WINAPI HookGetCursorPos(LPPOINT lpPoint) {
+    cmm::hook::ScopedRuntimeHookCall hookCall;
+    NativeInputBypass bypass;
+    if (g_suppressGameInput.load(std::memory_order_acquire)) {
+        std::lock_guard<std::mutex> lock(g_frozenCursorMutex);
+        if (lpPoint && g_hasFrozenCursorPos) {
+            *lpPoint = g_frozenCursorPos;
+            return TRUE;
+        }
+    }
+    const BOOL ok = g_origGetCursorPos ? g_origGetCursorPos(lpPoint) : ::GetCursorPos(lpPoint);
+    if (ok && lpPoint && !g_suppressGameInput.load(std::memory_order_acquire)) {
+        std::lock_guard<std::mutex> lock(g_frozenCursorMutex);
+        g_frozenCursorPos = *lpPoint;
+        g_hasFrozenCursorPos = true;
+    }
+    return ok;
+}
+
 // 菜单打开时阻止游戏把光标重新裁剪到游戏窗口；记录游戏最近要求的裁剪，关闭菜单时恢复
 // Block the game from re-clipping the cursor to its window while the menu is open; record the game's latest requested clip and restore it on close
 BOOL WINAPI HookClipCursor(const RECT* lpRect) {
@@ -480,11 +509,12 @@ using NativeAsyncKey = NativeInputHook<&HookGetAsyncKeyState, SHORT, int>;
 using NativeKey = NativeInputHook<&HookGetKeyState, SHORT, int>;
 using NativeKeyboard = NativeInputHook<&HookGetKeyboardState, BOOL, PBYTE>;
 using NativeCursor = NativeInputHook<&HookSetCursorPos, BOOL, int, int>;
+using NativeGetCursor = NativeInputHook<&HookGetCursorPos, BOOL, LPPOINT>;
 using NativeClip = NativeInputHook<&HookClipCursor, BOOL, const RECT*>;
 
 std::vector<cmm::hook::FunctionHook*> NativeInputHooks() {
     return {&NativeRawData::hook, &NativeRawBuffer::hook, &NativeAsyncKey::hook, &NativeKey::hook,
-            &NativeKeyboard::hook, &NativeCursor::hook, &NativeClip::hook};
+            &NativeKeyboard::hook, &NativeCursor::hook, &NativeGetCursor::hook, &NativeClip::hook};
 }
 void InstallNativeInputHooks() {
     std::lock_guard lock(g_nativeHookMutex);
@@ -506,6 +536,7 @@ void InstallNativeInputHooks() {
         NativeKey::Request(user32, "GetKeyState", g_origGetKeyState),
         NativeKeyboard::Request(user32, "GetKeyboardState", g_origGetKeyboardState),
         NativeCursor::Request(user32, "SetCursorPos", g_origSetCursorPos),
+        NativeGetCursor::Request(user32, "GetCursorPos", g_origGetCursorPos),
         NativeClip::Request(user32, "ClipCursor", g_origClipCursor)};
     g_nativeHooksAccepting.store(true);
     if (!cmm::hook::InstallFunctionHooks(requests)) {
@@ -756,6 +787,11 @@ void OverlayInput::InstallGameInputSuppression() {
                     std::memcpy(&g_origSetCursorPos, slot, sizeof(void*));
                 if (g_origSetCursorPos)
                     PatchIatSlot(slot, reinterpret_cast<void*>(&HookSetCursorPos), reinterpret_cast<void*>(g_origSetCursorPos));
+            } else if (std::strcmp(fnName, "GetCursorPos") == 0) {
+                if (!g_origGetCursorPos && *slot != reinterpret_cast<void*>(&HookGetCursorPos))
+                    std::memcpy(&g_origGetCursorPos, slot, sizeof(void*));
+                if (g_origGetCursorPos)
+                    PatchIatSlot(slot, reinterpret_cast<void*>(&HookGetCursorPos), reinterpret_cast<void*>(g_origGetCursorPos));
             } else if (std::strcmp(fnName, "ClipCursor") == 0) {
                 if (!g_origClipCursor && *slot != reinterpret_cast<void*>(&HookClipCursor))
                     std::memcpy(&g_origClipCursor, slot, sizeof(void*));
@@ -995,6 +1031,17 @@ void OverlayInput::SetMenuOpen(bool open) {
         const RECT virtualScreen{ left, top, left + GetSystemMetrics(SM_CXVIRTUALSCREEN), top + GetSystemMetrics(SM_CYVIRTUALSCREEN) };
         const bool saveClip = hwnd && GetForegroundWindow() == hwnd && GetClipCursor(&current);
         g_cursorClip.BeginMenu(saveClip ? &current : nullptr, virtualScreen);
+        NativeInputBypass bypass;
+        POINT pt{};
+        if (g_origGetCursorPos ? g_origGetCursorPos(&pt) : ::GetCursorPos(&pt)) {
+            std::lock_guard<std::mutex> lock(g_frozenCursorMutex);
+            g_frozenCursorPos = pt;
+            g_hasFrozenCursorPos = true;
+        }
+    }
+    if (!open) {
+        std::lock_guard<std::mutex> lock(g_frozenCursorMutex);
+        g_hasFrozenCursorPos = false;
     }
     if (open) g_suppressGameInput.store(true, std::memory_order_release);
     const bool prev = m_menuOpen.exchange(open, std::memory_order_acq_rel);

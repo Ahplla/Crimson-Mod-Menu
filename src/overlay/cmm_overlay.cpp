@@ -336,6 +336,7 @@ bool Overlay::Start(HMODULE selfModule) {
             guide.holdMs = 300;
             guide.holding = m_radialHoldPending;
             guide.holdProgress = m_radialOpenHold.progress;
+            guide.iconOnRight = true;
             const float w = ui::Widgets::MeasureKeyguideButton(theme, guide);
             const float right = vp.viewW - 125.0f;
             const float bottom = vp.viewH - 43.0f;
@@ -345,15 +346,15 @@ bool Overlay::Start(HMODULE selfModule) {
             const bool fading = m_radialPromptAlpha < 0.999f;
             if (fading) {
                 D2D1_LAYER_PARAMETERS lp{};
-                lp.contentBounds = D2D1::RectF(guide.bounds.left - 85.0f, guide.bounds.top - 10.0f,
-                                               guide.bounds.right + 15.0f, guide.bounds.bottom + 15.0f);
+                lp.contentBounds = D2D1::RectF(guide.bounds.left - 80.0f, guide.bounds.top - 10.0f,
+                                               guide.bounds.right + 30.0f, guide.bounds.bottom + 10.0f);
                 lp.maskAntialiasMode = D2D1_ANTIALIAS_MODE_ALIASED;
                 lp.opacity = m_radialPromptAlpha;
                 dc->PushLayer(lp, nullptr);
             }
-            const D2D1_RECT_F bgRect = D2D1::RectF(guide.bounds.left - 75.0f, guide.bounds.top + 5.0f,
-                                                   guide.bounds.right + 5.0f, guide.bounds.bottom + 5.0f);
-            OverlayAssets::Instance().DrawNativeGlow(dc, OverlayAssets::NativeGlow::DialogKeyguideBg, bgRect, 1.0f);
+            const D2D1_RECT_F bgRect = D2D1::RectF(guide.bounds.left - 55.0f, guide.bounds.top - 4.0f,
+                                                   guide.bounds.right + 18.0f, guide.bounds.bottom + 4.0f);
+            OverlayAssets::Instance().DrawNativeGlow(dc, OverlayAssets::NativeGlow::DialogKeyguideBg, bgRect, 0.90f);
             ui::RenderContext ctx{};
             ctx.dc = dc;
             ctx.theme = &theme;

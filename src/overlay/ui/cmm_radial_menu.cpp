@@ -954,9 +954,9 @@ void RadialMenu::EnsureFormats(IDWriteFactory* dwrite, const std::string& lang) 
     make(17.0f, false, m_fmtValue);
     make(28.0f, true, m_fmtCenterTitle);
     make(17.0f, true, m_fmtCenterBody);
-    // [GameHTML] circularlist.thtml:39 #QuickSlotHeaderText font-text-21-white；[GameCSS] cdcommon_font.css:14：轮盘顶部标题使用 21px。
-    // [GameHTML] circularlist.thtml:39 #QuickSlotHeaderText font-text-21-white; [GameCSS] cdcommon_font.css:14: radial header uses 21px.
-    make(21.0f, false, m_fmtHeader);
+    // [GameHTML] tabbar.thtml:234 #QuickSlotHeaderText font-text-sub-white；[GameCSS] cdcommon_font.css:19：轮盘顶部标题使用 18px。
+    // [GameHTML] tabbar.thtml:234 #QuickSlotHeaderText font-text-sub-white; [GameCSS] cdcommon_font.css:19: radial header uses 18px.
+    make(18.0f, false, m_fmtHeader);
 }
 
 std::wstring RadialMenu::WrapTwoLines(IDWriteFactory* dwrite, const std::string& text, IDWriteTextFormat* format, float maxWidth) {
@@ -1319,12 +1319,15 @@ bool UiController::RenderRadial(ID2D1RenderTarget* dc, float screenWidth, float 
     frame.stickY = stick.y;
     frame.gamepad = device == InputDevice::Gamepad;
     const ULONGLONG now = GetTickCount64();
+    if (!frame.blocked && m_radial.IsOpen() && frame.mouse.clickEffect.pending) {
+        m_clickEffect.Start(frame.mouse.clickEffect.x, frame.mouse.clickEffect.y, frame.mouse.clickEffect.tick);
+    }
     const bool visible = m_radial.Update(frame, language, vp, now);
     if (!visible) return false;
     m_radial.Render(dc, m_theme, m_dwriteFactory, vp, language, now);
     if (m_radial.IsOpen() && !frame.blocked && frame.mouse.valid) {
-        // [GameHTML] gamecursorscreenwidget.css:1：光标最后绘制。
-        // [GameHTML] gamecursorscreenwidget.css:1: the cursor is drawn last.
+        // [GameHTML] gamecursorscreenwidget.css:1：光标最后绘制，并传入鼠标点击特效。
+        // [GameHTML] gamecursorscreenwidget.css:1: the cursor is drawn last, together with the mouse click effect.
         RenderContext ctx{};
         ctx.dc = dc;
         ctx.theme = &m_theme;
@@ -1335,6 +1338,7 @@ bool UiController::RenderRadial(ID2D1RenderTarget* dc, float screenWidth, float 
         ctx.mouseValid = true;
         ctx.mouseX = frame.mouse.x;
         ctx.mouseY = frame.mouse.y;
+        ctx.clickEffect = &m_clickEffect;
         D2D1_MATRIX_3X2_F previous{};
         dc->GetTransform(&previous);
         dc->SetTransform(D2D1::Matrix3x2F::Scale(vp.scale, vp.scale) * D2D1::Matrix3x2F::Translation(vp.originX, vp.originY));
