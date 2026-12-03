@@ -1340,6 +1340,7 @@ bool UiController::RenderRadial(ID2D1RenderTarget* dc, float screenWidth, float 
         D2D1_MATRIX_3X2_F previous{};
         dc->GetTransform(&previous);
         dc->SetTransform(D2D1::Matrix3x2F::Scale(vp.scale, vp.scale) * D2D1::Matrix3x2F::Translation(vp.originX, vp.originY));
+        Widgets::RenderMouseClickEffect(ctx);
         Widgets::RenderCursor(ctx);
         dc->SetTransform(previous);
     }

@@ -346,14 +346,14 @@ bool Overlay::Start(HMODULE selfModule) {
             const bool fading = m_radialPromptAlpha < 0.999f;
             if (fading) {
                 D2D1_LAYER_PARAMETERS lp{};
-                lp.contentBounds = D2D1::RectF(guide.bounds.left - 80.0f, guide.bounds.top - 10.0f,
-                                               guide.bounds.right + 30.0f, guide.bounds.bottom + 10.0f);
+                lp.contentBounds = D2D1::RectF(guide.bounds.left - 85.0f, guide.bounds.top - 14.0f,
+                                               guide.bounds.right + 34.0f, guide.bounds.bottom + 14.0f);
                 lp.maskAntialiasMode = D2D1_ANTIALIAS_MODE_ALIASED;
                 lp.opacity = m_radialPromptAlpha;
                 dc->PushLayer(lp, nullptr);
             }
-            const D2D1_RECT_F bgRect = D2D1::RectF(guide.bounds.left - 60.0f, guide.bounds.top - 10.0f,
-                                                   guide.bounds.right + 28.0f, guide.bounds.bottom + 10.0f);
+            const D2D1_RECT_F bgRect = D2D1::RectF(guide.bounds.left - 75.0f, guide.bounds.top - 12.0f,
+                                                   guide.bounds.right + 32.0f, guide.bounds.bottom + 12.0f);
             OverlayAssets::Instance().DrawNativeGlow(dc, OverlayAssets::NativeGlow::DialogKeyguideBg, bgRect, 0.90f);
             ui::RenderContext ctx{};
             ctx.dc = dc;

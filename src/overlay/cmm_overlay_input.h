@@ -435,6 +435,7 @@ private:
     std::array<ShortcutPress, 32> m_shortcutPresses{};
     std::size_t m_shortcutPressCount = 0;
     MouseState                   m_mouseState{};
+    std::atomic<ULONGLONG>       m_lastMouseMoveTick{0};
     TextEditEvents               m_textEvents{};
     wchar_t                     m_pendingHighSurrogate = 0;
     ULONGLONG                   m_lastTextClickTick = 0;
