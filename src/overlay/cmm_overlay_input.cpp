@@ -123,9 +123,18 @@ ClosePadGuard g_closePadGuard;
 // 菜单打开前游戏已收到按下的键鼠，打开期间只放行它们的释放。
 // Keys and buttons the game saw pressed before the menu opened; only their releases pass while it is open.
 HeldGameInput g_heldGameInput;
+thread_local bool g_nativeInputBypass = false;
+
+// 绕过自身内联输入过滤的重入守卫（同时覆盖 IAT 与内联 Hook 调用下游其他模组钩子，以及宿主物理按键采样）。
+// Re-entrancy guard that bypasses our inline input filter when calling downstream hooks or sampling unfiltered physical keys.
+struct NativeInputBypass {
+    bool previous = std::exchange(g_nativeInputBypass, true);
+    ~NativeInputBypass() { g_nativeInputBypass = previous; }
+};
 
 bool ReadPhysicalKeyDown(UINT vk) {
     if (vk == 0 || vk > 0xFF) return false;
+    NativeInputBypass bypass;
     const auto read = g_origGetAsyncKeyState ? g_origGetAsyncKeyState : &::GetAsyncKeyState;
     return (read(static_cast<int>(vk)) & 0x8000) != 0;
 }
@@ -318,6 +327,7 @@ std::vector<IatPatchSlot> g_iatSlots;
 // IAT hook of GetRawInputData: zero raw mouse, keyboard and HID input while the menu is open
 UINT WINAPI HookGetRawInputData(HRAWINPUT hRawInput, UINT uiCommand, LPVOID pData, PUINT pcbSize, UINT cbSizeHeader) {
     cmm::hook::ScopedRuntimeHookCall hookCall;
+    NativeInputBypass bypass;
     if (!g_origGetRawInputData) return static_cast<UINT>(-1);
     const UINT res = g_origGetRawInputData(hRawInput, uiCommand, pData, pcbSize, cbSizeHeader);
     if (res != static_cast<UINT>(-1) && uiCommand == RID_INPUT && pData) {
@@ -340,6 +350,7 @@ UINT WINAPI HookGetRawInputData(HRAWINPUT hRawInput, UINT uiCommand, LPVOID pDat
 // Buffered reads preserve mixed mouse, keyboard and HID records; after closing only the closing Esc cycle is neutralized.
 UINT WINAPI HookGetRawInputBuffer(PRAWINPUT pData, PUINT pcbSize, UINT cbSizeHeader) {
     cmm::hook::ScopedRuntimeHookCall hookCall;
+    NativeInputBypass bypass;
     if (!g_origGetRawInputBuffer) return static_cast<UINT>(-1);
     const UINT capacity = pcbSize ? *pcbSize : 0;
     const UINT res = g_origGetRawInputBuffer(pData, pcbSize, cbSizeHeader);
@@ -356,6 +367,7 @@ UINT WINAPI HookGetRawInputBuffer(PRAWINPUT pData, PUINT pcbSize, UINT cbSizeHea
 // Read real state to consume the old press bit, then apply menu suppression and the closing-key release guard.
 SHORT WINAPI HookGetAsyncKeyState(int vKey) {
     cmm::hook::ScopedRuntimeHookCall hookCall;
+    NativeInputBypass bypass;
     // 先读全局屏蔽再读守卫；关闭发布 false 前已 Arm，不能在两者之间漏掉一次查询。
     // Read global suppression before the guard; closure arms before publishing false, leaving no query gap between the two.
     const bool suppressAll = g_suppressGameInput.load(std::memory_order_acquire);
@@ -371,6 +383,7 @@ SHORT WINAPI HookGetAsyncKeyState(int vKey) {
 // GetKeyState reports queued state, so physical release requires a separate asynchronous read that bypasses the hook.
 SHORT WINAPI HookGetKeyState(int nVirtKey) {
     cmm::hook::ScopedRuntimeHookCall hookCall;
+    NativeInputBypass bypass;
     if (g_suppressGameInput.load(std::memory_order_acquire)) return 0;
     if (nVirtKey == VK_ESCAPE && g_closeEscapeGuard.SuppressQueuedState(GetTickCount64(), ReadPhysicalEscapeDown())) return 0;
     if (nVirtKey != VK_ESCAPE && static_cast<UINT>(nVirtKey) == g_closeToggleGuard.Key() &&
@@ -382,6 +395,7 @@ SHORT WINAPI HookGetKeyState(int nVirtKey) {
 // The full keyboard-state table shares the per-key isolation state so it cannot bypass closing-Esc suppression.
 BOOL WINAPI HookGetKeyboardState(PBYTE keys) {
     cmm::hook::ScopedRuntimeHookCall hookCall;
+    NativeInputBypass bypass;
     const BOOL result = g_origGetKeyboardState ? g_origGetKeyboardState(keys) : ::GetKeyboardState(keys);
     if (result) {
         const ULONGLONG now = GetTickCount64();
@@ -396,6 +410,7 @@ BOOL WINAPI HookGetKeyboardState(PBYTE keys) {
 // Swallow the game's SetCursorPos and pretend success while the menu is open
 BOOL WINAPI HookSetCursorPos(int X, int Y) {
     cmm::hook::ScopedRuntimeHookCall hookCall;
+    NativeInputBypass bypass;
     if (g_suppressGameInput.load(std::memory_order_acquire)) return TRUE;
     return g_origSetCursorPos ? g_origSetCursorPos(X, Y) : ::SetCursorPos(X, Y);
 }
@@ -404,6 +419,7 @@ BOOL WINAPI HookSetCursorPos(int X, int Y) {
 // Block the game from re-clipping the cursor to its window while the menu is open; record the game's latest requested clip and restore it on close
 BOOL WINAPI HookClipCursor(const RECT* lpRect) {
     cmm::hook::ScopedRuntimeHookCall hookCall;
+    NativeInputBypass bypass;
     return g_cursorClip.OnGameClip(lpRect, g_suppressGameInput.load(std::memory_order_acquire), [](const RECT* rect) {
         return g_origClipCursor ? g_origClipCursor(rect) : ::ClipCursor(rect);
     });
@@ -429,16 +445,11 @@ std::mutex g_nativeHookMutex;
 std::atomic<bool> g_nativeHooksAccepting{false};
 std::atomic<unsigned> g_nativeHookCalls{0};
 std::uintptr_t g_inputHostBegin = 0, g_inputHostEnd = 0;
-thread_local bool g_nativeInputBypass = false;
 
 struct NativeInputCall {
     cmm::hook::ScopedRuntimeHookCall runtime;
     NativeInputCall() { g_nativeHookCalls.fetch_add(1); }
     ~NativeInputCall() { g_nativeHookCalls.fetch_sub(1); }
-};
-struct NativeInputBypass {
-    bool previous = std::exchange(g_nativeInputBypass, true);
-    ~NativeInputBypass() { g_nativeInputBypass = previous; }
 };
 
 template<auto Filter, class R, class... Args>
@@ -454,6 +465,7 @@ struct NativeInputHook {
             NativeInputBypass bypass;
             return (accepting ? trampoline : target)(args...);
         }
+        NativeInputBypass bypass;
         return Filter(args...);
     }
     static cmm::hook::FunctionHookRequest Request(HMODULE user32, const char* name, Fn& original) {
@@ -2727,6 +2739,9 @@ void OverlayInput::ProcessRadialKeyState(bool keyDown, bool foreground) {
 // 每帧更新：全局热键检测（未附加窗口或被其他 ASI 截获时也能可靠开关）、ESC 延迟兜底、光标兜底与手柄轮询
 // Per-frame update: global hotkey detection (works even without WndProc or if another ASI intercepts it), delayed ESC fallback, cursor fallback and gamepad polling
 void OverlayInput::UpdateFrame() {
+    // 物理键轮询必须绕过自身输入屏蔽，防止经由其他模组 Hook 链折返时被 HookGetAsyncKeyState 吞掉而造成长按闪烁。
+    // Physical key polling must bypass our own input suppression so a chained third-party hook cannot route back into HookGetAsyncKeyState and cause hold flickering.
+    NativeInputBypass bypass;
     const ULONGLONG now = GetTickCount64();
     g_closeEscapeGuard.ObservePhysical(now, ReadPhysicalEscapeDown());
     g_closeToggleGuard.ObservePhysical(now, ReadPhysicalKeyDown(g_closeToggleGuard.Key()));

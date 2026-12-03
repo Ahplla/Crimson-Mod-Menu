@@ -676,6 +676,7 @@ int SampleGetTabContent(const char* tab_key, const char* lang_code, CrimsonModTa
         s_items.push_back(crimson::LongText("General.SingleInputResult", zh ? "单行输入结果" : "Single Line Result", g_input_demo.single.c_str()));
         s_items.push_back(crimson::LongText("General.MultilineInputResult", zh ? "多行输入结果" : "Multiline Result", g_input_demo.multiline.c_str()));
         s_items.push_back(crimson::Button("General.TransparentPage", zh ? "透明背景三级页面" : "Transparent Custom Page", zh ? "打开" : "Open"));
+        s_items.push_back(crimson::LongText("General.PerfChart", zh ? "性能折线图示例" : "Performance Chart Example", ""));
         const uint32_t coreCount = static_cast<uint32_t>(s_items.size());
 
         // 新增高级控件演示分组（支持折叠，涵盖确认按钮、多选复选、范围双滑块、进度条、状态徽章、表格与全屏文件浏览/保存）
@@ -1897,6 +1898,22 @@ DWORD WINAPI RegisterWorker(void*) {
             g_mod.SetItemRadial("tab_general", "General.Enabled", CRIMSON_RADIAL_DEFAULT);
             g_mod.SetItemRadial("tab_general", "General.ResetAll", CRIMSON_RADIAL_HIDE);
             g_mod.SetItemRadial("tab_general", "General.Preset", CRIMSON_RADIAL_ONLY);
+            static constexpr float kFrameSamples[] = { 16.2f, 16.6f, 15.8f, 17.1f, 16.4f, 15.9f, 16.5f, 16.3f, 16.0f, 16.8f, 16.1f, 16.4f };
+            static constexpr float kCpuSamples[] = { 4.1f, 4.4f, 3.9f, 4.8f, 4.2f, 3.8f, 4.3f, 4.0f, 3.9f, 4.5f, 4.1f, 4.2f };
+            const CrimsonChartSeries chartSeries[]{
+                { "Frame", kFrameSamples, static_cast<uint32_t>(std::size(kFrameSamples)), 32u, {249, 213, 152, 255}, 0u },
+                { "CPU",   kCpuSamples,   static_cast<uint32_t>(std::size(kCpuSamples)),   32u, {130, 198, 255, 255}, 0u },
+            };
+            CrimsonChart demoChart{};
+            demoChart.struct_size = sizeof(demoChart);
+            demoChart.kind = CRIMSON_CHART_LINE;
+            demoChart.flags = CRIMSON_CHART_FIXED_Y_MIN;
+            demoChart.height_rows = 3u;
+            demoChart.y_min = 0.0f;
+            demoChart.value_format = "%.1f ms";
+            demoChart.series = chartSeries;
+            demoChart.series_count = static_cast<uint32_t>(std::size(chartSeries));
+            g_mod.SetItemChart("tab_general", "General.PerfChart", &demoChart);
             CrimsonOverlayLayer layer{CRIMSON_OVERLAY_ALL, "Route Overlay", &SampleOverlayRender, nullptr, 10, g_route_enabled};
             g_mod.SetOverlay("sample_route_overlay", &layer);
             // 关联设置项后自动使用当前值，菜单改键无需模组再次注册或轮询。

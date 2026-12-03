@@ -141,8 +141,24 @@ bool UiTheme::DrawCachedTextMask(ID2D1RenderTarget* dc, const std::wstring& text
                                                            width, height, layout.GetAddressOf()))) return false;
     DWRITE_OVERHANG_METRICS overhang{};
     DWRITE_TEXT_METRICS metrics{};
-    if (FAILED(layout->GetOverhangMetrics(&overhang)) || FAILED(layout->GetMetrics(&metrics))) return false;
-    if (metrics.widthIncludingTrailingWhitespace <= 0.0f || metrics.height <= 0.0f) return true;
+    bool gotMetrics = false;
+    const auto foundLayout = (!std::isnan(width) && !std::isnan(height))
+        ? m_layoutIndex.find(LayoutKey{text, fmt, width, height, fmt->GetTextAlignment(), fmt->GetParagraphAlignment(), fmt->GetWordWrapping()})
+        : m_layoutIndex.end();
+    if (foundLayout != m_layoutIndex.end() && foundLayout->second->hasMetrics) {
+        overhang = foundLayout->second->overhang;
+        metrics = foundLayout->second->metrics;
+        gotMetrics = true;
+    } else {
+        if (FAILED(layout->GetOverhangMetrics(&overhang)) || FAILED(layout->GetMetrics(&metrics))) return false;
+        if (foundLayout != m_layoutIndex.end()) {
+            foundLayout->second->overhang = overhang;
+            foundLayout->second->metrics = metrics;
+            foundLayout->second->hasMetrics = true;
+        }
+        gotMetrics = true;
+    }
+    if (!gotMetrics || metrics.widthIncludingTrailingWhitespace <= 0.0f || metrics.height <= 0.0f) return true;
     // [GameCSS] cdcommon_font.css:6 的 1px 模糊需要四周透明留边；额外一像素承接双线性采样。
     // [GameCSS] cdcommon_font.css:6 requires transparent margins for the 1px blur; one extra pixel accommodates bilinear sampling.
     const float padX = stroke ? 2.0f : std::ceil(scaleX) + 1.0f;
@@ -190,13 +206,13 @@ bool UiTheme::DrawCachedTextMask(ID2D1RenderTarget* dc, const std::wstring& text
         if (FAILED(factory->CreateWicBitmapRenderTarget(cache.scratch.Get(), props, cache.scratchTarget.GetAddressOf())) ||
             FAILED(cache.scratchTarget->CreateSolidColorBrush(D2D1::ColorF(D2D1::ColorF::White), cache.coverageBrush.GetAddressOf())))
             return false;
+        cache.scratchTarget->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+        cache.scratchTarget->SetTextRenderingParams(m_textRenderingParams);
     }
 #ifdef CMM_UNIT_TESTS
     cacheCounters.scratchPixels+=uint64_t(cache.scratchWidth)*cache.scratchHeight;
     cacheCounters.glyphPixels+=uint64_t(pw)*ph;
 #endif
-    cache.scratchTarget->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
-    cache.scratchTarget->SetTextRenderingParams(m_textRenderingParams);
     cache.scratchTarget->BeginDraw();
     // [GameCSS] cdcommon_font.css:6：阴影核只读取当前字形边界；较大暂存表面的其余像素无需清空或重绘。
     // [GameCSS] cdcommon_font.css:6: the shadow kernel reads only the current glyph bounds; the rest of a larger scratch surface needs no clearing or redraw.
@@ -218,9 +234,25 @@ bool UiTheme::DrawCachedTextMask(ID2D1RenderTarget* dc, const std::wstring& text
         BYTE* data = nullptr;
         if (FAILED(lock->GetStride(&stride)) || FAILED(lock->GetDataPointer(&bytes, &data)) || !data ||
             bytes < static_cast<size_t>(ph - 1) * stride + static_cast<size_t>(pw) * 4) return false;
-        for (UINT y = 0; y < ph; ++y)
-            for (UINT x = 0; x < pw; ++x)
-                coverage[static_cast<size_t>(y) * pw + x] = data[static_cast<size_t>(y) * stride + x * 4 + 3];
+        const auto mask32 = _mm_set1_epi32(static_cast<int>(0xFF000000u));
+        for (UINT y = 0; y < ph; ++y) {
+            const auto* srcRow = data + static_cast<size_t>(y) * stride;
+            auto* dstRow = coverage.data() + static_cast<size_t>(y) * pw;
+            UINT x = 0;
+            // SSE2 每次从 16 个 BGRA 像素提取高字节 Alpha，保持与标量完全一致的覆盖率。
+            // Extract alpha bytes from 16 BGRA pixels per SSE2 iteration with identical coverage values.
+            for (; x + 16 <= pw; x += 16) {
+                const auto p0 = _mm_srli_epi32(_mm_and_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(srcRow + x * 4)), mask32), 24);
+                const auto p1 = _mm_srli_epi32(_mm_and_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(srcRow + (x + 4) * 4)), mask32), 24);
+                const auto p2 = _mm_srli_epi32(_mm_and_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(srcRow + (x + 8) * 4)), mask32), 24);
+                const auto p3 = _mm_srli_epi32(_mm_and_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(srcRow + (x + 12) * 4)), mask32), 24);
+                const auto lo16 = _mm_packs_epi32(p0, p1);
+                const auto hi16 = _mm_packs_epi32(p2, p3);
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(dstRow + x), _mm_packus_epi16(lo16, hi16));
+            }
+            for (; x < pw; ++x)
+                dstRow[x] = srcRow[x * 4 + 3];
+        }
     }
     auto& filtered = cache.filtered;
 #ifdef CMM_UNIT_TESTS
@@ -233,20 +265,28 @@ bool UiTheme::DrawCachedTextMask(ID2D1RenderTarget* dc, const std::wstring& text
     pixels.resize(filtered.size() * 4);
     // [GameDXIL] font.dxil.txt:886-899、954-956：预先计算 256 档覆盖率的预乘颜色，逐像素直接查表，保留相同的舍入规则。
     // [GameDXIL] font.dxil.txt:886-899,954-956: precompute premultiplied colors for 256 coverage levels and look them up per pixel with identical rounding.
-    std::array<std::array<uint8_t, 4>, 256> colors, strokeColors;
+    std::array<std::uint32_t, 256> colors, strokeColors;
     const auto makeColors = [&](auto& table, float fillFactor) {
         const auto byte = [](float v) { return static_cast<uint8_t>(std::clamp(std::lround(v), 0L, 255L)); };
         for (size_t value = 0; value < table.size(); ++value) {
             const uint8_t alpha = byte(static_cast<float>(value) * maskColor.a * fillFactor);
-            table[value] = {byte(alpha * maskColor.b), byte(alpha * maskColor.g), byte(alpha * maskColor.r), alpha};
+            const std::uint32_t packed = static_cast<std::uint32_t>(byte(alpha * maskColor.b)) |
+                (static_cast<std::uint32_t>(byte(alpha * maskColor.g)) << 8) |
+                (static_cast<std::uint32_t>(byte(alpha * maskColor.r)) << 16) |
+                (static_cast<std::uint32_t>(alpha) << 24);
+            table[value] = packed;
         }
     };
     makeColors(colors, 1.0f);
     const bool separateStroke = stroke && fillColorAlpha != 1.0f;
     if (separateStroke) makeColors(strokeColors, fillColorAlpha);
-    for (size_t i = 0; i < filtered.size(); ++i) {
-        const auto& color = separateStroke && coverage[i] == 0 ? strokeColors[filtered[i]] : colors[filtered[i]];
-        std::copy(color.begin(), color.end(), pixels.begin() + i * 4);
+    auto* dstPixels = reinterpret_cast<std::uint32_t*>(pixels.data());
+    if (separateStroke) {
+        for (size_t i = 0; i < filtered.size(); ++i)
+            dstPixels[i] = (coverage[i] == 0 ? strokeColors : colors)[filtered[i]];
+    } else {
+        for (size_t i = 0; i < filtered.size(); ++i)
+            dstPixels[i] = colors[filtered[i]];
     }
     TextShadowCache::Entry entry;
     entry.hash = hash;

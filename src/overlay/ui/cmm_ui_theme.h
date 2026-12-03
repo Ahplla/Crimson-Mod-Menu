@@ -563,6 +563,9 @@ private:
         DWRITE_TEXT_ALIGNMENT align;
         DWRITE_PARAGRAPH_ALIGNMENT paragraph;
         DWRITE_WORD_WRAPPING wrap;
+        bool hasMetrics = false;
+        DWRITE_OVERHANG_METRICS overhang{};
+        DWRITE_TEXT_METRICS metrics{};
     };
     // 布局缓存键；text 指向链表节点内的字符串（节点地址稳定）。
     // Layout cache key; text views the string inside the list node (node addresses are stable).
