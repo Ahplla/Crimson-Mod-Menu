@@ -228,6 +228,13 @@ private:
     // D3D11 resources
     ID3D11Device*             m_d3d11Device = nullptr;
     ID3D11DeviceContext*      m_d3d11Ctx = nullptr;
+    // 独立延迟上下文录制合成；执行时恢复游戏立即上下文的完整状态。
+    // Record composition on a private deferred context and restore the entire game context on execution.
+    ID3D11DeviceContext* m_d3d11DrawCtx = nullptr;
+    // 单线程设备不能创建延迟上下文，改用完整上下文状态交换。
+    // Single-threaded devices cannot create deferred contexts, so use complete context-state swapping instead.
+    ID3D11DeviceContext1* m_d3d11StateCtx = nullptr;
+    ID3DDeviceContextState* m_d3d11PrivateState = nullptr;
     ID3D11Texture2D*          m_d3d11OverlayTex = nullptr;
     ID3D11ShaderResourceView* m_d3d11OverlaySrv = nullptr;
     ID3D11Texture2D*          m_d3d11SceneTex = nullptr;

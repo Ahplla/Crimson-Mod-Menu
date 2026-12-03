@@ -541,6 +541,8 @@ inline bool LoadApi(CrimsonModMenuApiV1& out, HMODULE host = detail::HostModule(
     if (api.struct_size >= offsetof(CrimsonModMenuApiV1,is_mod_enabled) + sizeof(api.is_mod_enabled) && !api.is_mod_enabled) return false;
     if (api.struct_size >= offsetof(CrimsonModMenuApiV1,set_enabled_listener) + sizeof(api.set_enabled_listener) && !api.set_enabled_listener) return false;
     if (api.struct_size >= offsetof(CrimsonModMenuApiV1,set_discard_callback) + sizeof(api.set_discard_callback) && !api.set_discard_callback) return false;
+    if (api.struct_size >= offsetof(CrimsonModMenuApiV1,set_item_radial_options) + sizeof(api.set_item_radial_options) && !api.set_item_radial_options) return false;
+    if (api.struct_size >= offsetof(CrimsonModMenuApiV1,set_item_radial_state) + sizeof(api.set_item_radial_state) && !api.set_item_radial_state) return false;
     std::memset(reinterpret_cast<unsigned char*>(&api)+api.struct_size,0,sizeof(api)-api.struct_size);
     out = api;
     return true;
@@ -689,6 +691,61 @@ public:
     // Each control independently declares placement through an optional member of the same API table; older hosts return false.
     bool SetItemRadial(const char* tab, const char* item, uint32_t flags) const {
         return CRIMSON_API_HAS(Api(), set_item_radial) && Api().set_item_radial(id_.c_str(), tab, item, flags);
+    }
+    // 配置轮盘显示标志与状态转换模式（如将按钮或热键转换为开关或多状态控件）。
+    // Configure radial display flags and state mode (e.g. turning a button or hotkey into a toggle or multi-state control).
+    bool SetItemRadialOptions(const char* tab, const char* item, const CrimsonRadialItemOptions* options) const {
+        return CRIMSON_API_HAS(Api(), set_item_radial_options) && Api().set_item_radial_options(id_.c_str(), tab, item, options);
+    }
+    bool SetItemRadialOptions(const char* tab, const char* item, const CrimsonRadialItemOptions& options) const {
+        return SetItemRadialOptions(tab, item, &options);
+    }
+    bool SetItemRadialToggle(const char* tab, const char* item, bool active, uint32_t flags = CRIMSON_RADIAL_DEFAULT,
+                             const char* off_label = nullptr, const char* on_label = nullptr) const {
+        const char* labels[2]{off_label ? off_label : "", on_label ? on_label : ""};
+        const bool has_labels = (off_label && *off_label) || (on_label && *on_label);
+        CrimsonRadialItemOptions opts{};
+        opts.struct_size = sizeof(opts);
+        opts.flags = flags;
+        opts.state_mode = CRIMSON_RADIAL_STATE_TOGGLE;
+        opts.states = has_labels ? labels : nullptr;
+        opts.state_count = has_labels ? 2u : 0u;
+        opts.active_state = active ? 1 : 0;
+        opts.is_active = -1;
+        return SetItemRadialOptions(tab, item, opts);
+    }
+    bool SetItemRadialMultiState(const char* tab, const char* item, const char* const* states, uint32_t state_count,
+                                 int32_t active_state = 0, uint32_t flags = CRIMSON_RADIAL_DEFAULT,
+                                 int32_t is_active = -1) const {
+        CrimsonRadialItemOptions opts{};
+        opts.struct_size = sizeof(opts);
+        opts.flags = flags;
+        opts.state_mode = CRIMSON_RADIAL_STATE_MULTI;
+        opts.states = states;
+        opts.state_count = state_count;
+        opts.active_state = active_state;
+        opts.is_active = is_active;
+        return SetItemRadialOptions(tab, item, opts);
+    }
+    bool SetItemRadialState(const char* tab, const char* item, const CrimsonRadialItemState& state) const {
+        return CRIMSON_API_HAS(Api(), set_item_radial_state) && Api().set_item_radial_state(id_.c_str(), tab, item, &state);
+    }
+    bool SetItemRadialToggleState(const char* tab, const char* item, bool active, const char* status_text = nullptr) const {
+        CrimsonRadialItemState state{};
+        state.struct_size = sizeof(state);
+        state.active_state = active ? 1 : 0;
+        state.is_active = -1;
+        state.status_text = status_text;
+        return SetItemRadialState(tab, item, state);
+    }
+    bool SetItemRadialMultiStateIndex(const char* tab, const char* item, int32_t active_state, int32_t is_active = -1,
+                                      const char* status_text = nullptr) const {
+        CrimsonRadialItemState state{};
+        state.struct_size = sizeof(state);
+        state.active_state = active_state;
+        state.is_active = is_active;
+        state.status_text = status_text;
+        return SetItemRadialState(tab, item, state);
     }
     bool SetItemIcon(const char* tab, const char* item, const CrimsonItemIcon* icon) const {
         return Api().set_item_icon && Api().set_item_icon(id_.c_str(),tab,item,icon);

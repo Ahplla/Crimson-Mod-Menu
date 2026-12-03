@@ -406,25 +406,36 @@ bool UiController::ExecuteSavePromptChoice(int choice) {
     const bool held = choice >= 0 && static_cast<std::size_t>(choice) < m_model.savePrompt.keyguides.size() &&
         m_model.savePrompt.keyguides[choice].holdMs != 0;
     audio::Play(held ? CRIMSON_SOUND_TICK : choice == 0 ? CRIMSON_SOUND_CONFIRM : CRIMSON_SOUND_CANCEL);
-    CaptureModalExit(1);
     const auto target = m_model.savePrompt.exitTarget;
-    m_model.savePrompt.active = false;
     if (choice == 0) {
         // 保存当前模组并执行退出目标
         // Save the current mod and execute the exit target
-        ModRegistry::Instance().SaveMod(m_model.activeModIndex, m_model.activeModId.c_str());
+        if (!ModRegistry::Instance().SaveMod(m_model.activeModIndex, m_model.activeModId.c_str())) {
+            m_model.savePrompt.pendingChoice = -1;
+            m_model.savePrompt.saveFailed = true;
+            m_model.SetStatusBanner(I18nManager::Instance().GetText("cmm_status_save_failed", "Could not save settings. Please try again."));
+            return true;
+        }
+        CaptureModalExit(1);
+        m_model.savePrompt.active = false;
         HostConfigStore::Instance().RequestAsyncSave();
         if (target == SavePromptExitTarget::CloseMenu) return false;
         ReturnToModListDirect();
     } else if (choice == 1) {
         // 丢弃当前模组未保存修改并执行退出目标
         // Discard unsaved changes for the current mod and execute the exit target
-        if (!ModRegistry::Instance().DiscardModChanges(m_model.activeModIndex, m_model.activeModId.c_str())) return true;
+        if (!ModRegistry::Instance().DiscardModChanges(m_model.activeModIndex, m_model.activeModId.c_str())) {
+            m_model.savePrompt.pendingChoice = -1;
+            return true;
+        }
+        CaptureModalExit(1);
+        m_model.savePrompt.active = false;
         if (target == SavePromptExitTarget::CloseMenu) return false;
         ReturnToModListDirect();
     }
-    // choice == 2 为取消，保留在当前页面
-    // choice == 2 is cancel; remain on the current page
+    // choice == 2 为取消，保留在当前页面。
+    // choice == 2 is cancel; remain on the current page.
+    if (choice == 2) { CaptureModalExit(1); m_model.savePrompt.active = false; }
     return true;
 }
 
@@ -461,6 +472,9 @@ void UiController::ExecuteConfirmModalChoice(int choice) {
 void UiController::OpenFileBrowserForRow(const DisplayRow& row) {
     auto& fb = m_model.fileBrowser;
     fb.active = true;
+    fb.ioRequest.reset();
+    fb.ioTask.reset();
+    fb.entries.clear();
     fb.confirmation = {};
     fb.mode = row.item.file_dialog_mode;
     fb.confirmOverwrite = (row.item.confirm_overwrite != 0);
@@ -500,47 +514,13 @@ void UiController::OpenFileBrowserForRow(const DisplayRow& row) {
         RefreshFileBrowserEntries();
         return;
     }
-    const DWORD mask = GetLogicalDrives();
-    for (int i = 0; i < 26; ++i) {
-        if ((mask & (1u << i)) != 0u) {
-            std::string drv(1, static_cast<char>('A' + i));
-            drv += ":";
-            fb.drives.push_back(std::move(drv));
-        }
-    }
-
-    std::error_code ec;
-    std::filesystem::path startDir;
-    if (!row.item.current_value.str_val.empty()) {
-        std::filesystem::path curP(Utf8ToWide(row.item.current_value.str_val));
-        if (std::filesystem::is_directory(curP, ec)) {
-            startDir = curP;
-        } else if (curP.has_parent_path() && std::filesystem::is_directory(curP.parent_path(), ec)) {
-            startDir = curP.parent_path();
-            fb.fileNameBuffer = WideToUtf8(curP.filename().c_str());
-        }
-    }
-    if (startDir.empty() && !row.item.initial_directory.empty()) {
-        std::filesystem::path initP(Utf8ToWide(row.item.initial_directory));
-        if (std::filesystem::is_directory(initP, ec)) {
-            startDir = initP;
-        }
-    }
-    if (startDir.empty()) {
-        startDir = std::filesystem::current_path(ec);
-    }
-    fb.currentDir = WideToUtf8(startDir.c_str());
+    fb.currentDir = row.item.initial_directory;
     fb.currentDriveIndex = 0;
-    if (!fb.currentDir.empty()) {
-        const char drvChar = static_cast<char>(std::toupper(static_cast<unsigned char>(fb.currentDir[0])));
-        for (std::size_t i = 0; i < fb.drives.size(); ++i) {
-            if (!fb.drives[i].empty() && static_cast<char>(std::toupper(static_cast<unsigned char>(fb.drives[i][0]))) == drvChar) {
-                fb.currentDriveIndex = i;
-                break;
-            }
-        }
-    }
-    RefreshFileBrowserEntries();
+    FileBrowserRequest request;
+    request.operation = FileBrowserOperation::Open;
+    request.path = row.item.current_value.str_val;
+    request.initialDirectory = row.item.initial_directory;
+    QueueFileBrowserIO(std::move(request));
 }
 
 // 刷新文件浏览器当前目录的子目录与符合扩展名过滤的文件条目
@@ -573,81 +553,78 @@ void UiController::RefreshFileBrowserEntries() {
         return;
     }
 
-    std::vector<std::string> exts;
-    if (!fb.filter_utf8.empty()) {
-        std::size_t pos = 0;
-        while (pos < fb.filter_utf8.size()) {
-            const std::size_t sep = fb.filter_utf8.find(';', pos);
-            std::string tok = fb.filter_utf8.substr(pos, sep == std::string::npos ? std::string::npos : sep - pos);
-            for (char& c : tok) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-            if (!tok.empty() && tok != "*" && tok != "*.*") {
-                if (tok[0] == '*') tok.erase(0, 1);
-                exts.push_back(std::move(tok));
-            }
-            if (sep == std::string::npos) break;
-            pos = sep + 1;
+    QueueFileBrowserIO({FileBrowserOperation::List});
+}
+
+// 磁盘访问只提交拥有数据的请求；被替换的结果不会写回新的浏览会话。
+// Submit only owning requests for disk access; replaced results never write into a new browsing session.
+void UiController::QueueFileBrowserIO(FileBrowserRequest request) {
+    auto& fb = m_model.fileBrowser;
+    request.directory = fb.currentDir;
+    request.filter = fb.filter_utf8;
+    request.mode = fb.mode;
+    fb.ioTask.reset();
+    fb.ioRequest = std::move(request);
+    fb.error_utf8 = I18nManager::Instance().GetText("cmm_file_loading", "Loading...");
+    PollFileBrowserIO();
+}
+
+void UiController::PollFileBrowserIO() {
+    auto& fb = m_model.fileBrowser;
+    if (!fb.active || fb.fontPicker) { fb.ioRequest.reset(); fb.ioTask.reset(); return; }
+    if (fb.ioRequest) {
+        if (IsBackgroundLaneBusy(BackgroundLane::FileBrowser)) return;
+        fb.ioTask = SubmitBackgroundTask<FileBrowserResult>(BackgroundLane::FileBrowser, BackgroundApartment::Mta,
+            [request = *fb.ioRequest] { return ReadFileBrowser(request); });
+        fb.ioRequest.reset();
+        if (!fb.ioTask) {
+            fb.error_utf8 = I18nManager::Instance().GetText("cmm_file_unavailable", "The file or folder is unavailable.");
+            return;
         }
     }
-
-    std::error_code ec;
-    const std::filesystem::path dirPath(Utf8ToWide(fb.currentDir));
-    std::vector<FileBrowserEntry> dirs;
-    std::vector<FileBrowserEntry> files;
-    // 显示上限按保留条目计，扫描上限按枚举条目计（含被过滤的文件），避免过滤后的大目录在渲染线程上被完整枚举。
-    // The display cap counts kept entries and the scan cap counts every enumerated entry (filtered files included), so a large filtered folder is not fully enumerated on the render thread.
-    constexpr std::size_t kMaxShownEntries = 512;
-    constexpr std::size_t kMaxScannedEntries = 4096;
-    std::size_t scanned = 0;
-    bool truncated = false;
-
-    if (std::filesystem::exists(dirPath, ec) && std::filesystem::is_directory(dirPath, ec)) {
-        // 用错误码推进目录迭代，避免磁盘移除或权限变化导致异常穿过渲染线程。
-        // Advance directory iteration with error codes so drive removal or permission changes cannot throw through the render thread.
-        for (std::filesystem::directory_iterator it(dirPath, ec), end; !ec && it != end; it.increment(ec)) {
-            // 仍有未处理条目时才截断，从而只在确实缺少条目时提示。
-            // Stop only while another entry is pending, so the notice appears only when entries are really missing.
-            if (dirs.size() + files.size() >= kMaxShownEntries || scanned >= kMaxScannedEntries) {
-                truncated = true;
-                break;
-            }
-            ++scanned;
-            const auto& entry = *it;
-            std::error_code typeEc;
-            const bool isDir = entry.is_directory(typeEc);
-            if (typeEc) continue;
-            FileBrowserEntry item{};
-            item.name_utf8 = WideToUtf8(entry.path().filename().c_str());
-            item.full_path_utf8 = WideToUtf8(entry.path().c_str());
-            item.is_dir = isDir;
-            if (isDir) {
-                dirs.push_back(std::move(item));
-            } else if (fb.mode != CRIMSON_FILE_SELECT_FOLDER) {
-                if (!exts.empty()) {
-                    std::string ext = WideToUtf8(entry.path().extension().c_str());
-                    for (char& c : ext) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-                    if (std::find(exts.begin(), exts.end(), ext) == exts.end()) continue;
-                }
-                files.push_back(std::move(item));
-            }
-        }
+    if (!fb.ioTask || fb.ioTask->Status() == BackgroundStatus::Pending) return;
+    const auto task = std::exchange(fb.ioTask, {});
+    const auto* result = task->Get();
+    if (result && result->pathEdit && (!fb.editingPath || m_model.Editor().text != result->editorText)) return;
+    if (!result || result->error != FileBrowserError::None) {
+        fb.error_utf8 = result && result->error == FileBrowserError::InvalidName
+            ? I18nManager::Instance().GetText("cmm_file_invalid_name", "Enter a valid file name.")
+            : I18nManager::Instance().GetText("cmm_file_unavailable", "The file or folder is unavailable.");
+        return;
     }
-    if (ec) fb.error_utf8 = I18nManager::Instance().GetText("cmm_file_unavailable", "The file or folder is unavailable.");
-    else if (truncated) {
-        // 截断按枚举顺序发生，排序后只是目录的一部分，必须告知用户。
-        // Truncation follows enumeration order, so the sorted list is only part of the folder and the user must be told.
-        fb.error_utf8 = I18nManager::Instance().GetText("cmm_file_truncated", "Too many entries: only part of this folder is shown.");
-        LogInfo("File browser: listing truncated after %zu scanned entries (%zu shown) in %s",
-            scanned, dirs.size() + files.size(), fb.currentDir.c_str());
+    if (result->pathEdit) CancelTextEdit();
+    fb.error_utf8.clear();
+    if (result->operation == FileBrowserOperation::Select &&
+        (!result->selectedDirectory || fb.mode == CRIMSON_FILE_SELECT_FOLDER)) {
+        if (fb.mode == CRIMSON_FILE_SAVE && fb.confirmOverwrite && result->exists) {
+            auto& cm = m_model.confirmModal;
+            cm = {};
+            cm.active = true;
+            cm.purpose = ConfirmModalPurpose::FileOverwrite;
+            cm.title_utf8 = I18nManager::Instance().GetText("cmm_file_overwrite_title", "Overwrite File?");
+            cm.message_utf8 = I18nManager::Instance().GetText("cmm_file_overwrite_msg", "This file already exists. Overwrite it?") +
+                "\n\n" + result->path;
+            cm.yes_text_utf8 = I18nManager::Instance().GetText("cmm_file_overwrite_yes", "Overwrite");
+            cm.no_text_utf8 = I18nManager::Instance().GetText("cmm_key_cancel", "Cancel");
+            cm.selectedButton = 1;
+            cm.pendingFilePath = result->path;
+        } else CommitFileBrowserPath(result->path);
+        return;
     }
-
-    auto cmpName = [](const FileBrowserEntry& a, const FileBrowserEntry& b) {
-        return a.name_utf8 < b.name_utf8;
-    };
-    std::sort(dirs.begin(), dirs.end(), cmpName);
-    std::sort(files.begin(), files.end(), cmpName);
-    fb.entries.reserve(dirs.size() + files.size());
-    for (auto& d : dirs) fb.entries.push_back(std::move(d));
-    for (auto& f : files) fb.entries.push_back(std::move(f));
+    fb.currentDir = result->directory;
+    if (result->operation == FileBrowserOperation::Open) {
+        fb.drives = result->drives;
+        fb.fileNameBuffer = result->fileName;
+    } else if (result->operation == FileBrowserOperation::Select) fb.fileNameBuffer.clear();
+    const auto root = WideToUtf8(std::filesystem::path(Utf8ToWide(fb.currentDir)).root_name().c_str());
+    for (std::size_t i = 0; i < fb.drives.size(); ++i)
+        if (_stricmp(root.c_str(), fb.drives[i].c_str()) == 0) { fb.currentDriveIndex = i; break; }
+    fb.entries.clear();
+    for (const auto& entry : result->entries) fb.entries.push_back({entry.name, entry.path, entry.directory});
+    fb.selectedEntry = 0;
+    fb.scrollOffset = fb.targetScrollOffset = 0.0f;
+    fb.isDraggingScrollbar = false;
+    if (result->truncated) fb.error_utf8 = I18nManager::Instance().GetText("cmm_file_truncated", "Too many entries: only part of this folder is shown.");
 }
 
 // 执行文件浏览器确认操作：保存模式下若目标文件已存在且启用覆盖确认，则弹出覆盖确认框
@@ -663,65 +640,21 @@ void UiController::CommitFileBrowserSelection() {
         return;
     }
 
-    if (fb.mode == CRIMSON_FILE_SELECT_FOLDER) {
-        CommitFileBrowserPath(fb.currentDir);
-        return;
-    }
-
+    if (fb.ioRequest || fb.ioTask) return;
     std::string targetPath;
-    if (!fb.fileNameBuffer.empty()) {
-        std::filesystem::path p = std::filesystem::path(Utf8ToWide(fb.currentDir)) / std::filesystem::path(Utf8ToWide(fb.fileNameBuffer));
-        targetPath = WideToUtf8(p.c_str());
-    } else if (fb.selectedEntry < fb.entries.size() && !fb.entries[fb.selectedEntry].is_dir) {
-        targetPath = fb.entries[fb.selectedEntry].full_path_utf8;
-    }
+    if (fb.mode == CRIMSON_FILE_SELECT_FOLDER) targetPath = fb.currentDir;
+    else if (!fb.fileNameBuffer.empty()) {
+        const auto path = std::filesystem::path(Utf8ToWide(fb.currentDir)) / std::filesystem::path(Utf8ToWide(fb.fileNameBuffer));
+        targetPath = WideToUtf8(path.c_str());
+    } else if (fb.selectedEntry < fb.entries.size()) targetPath = fb.entries[fb.selectedEntry].full_path_utf8;
     if (targetPath.empty()) {
         fb.error_utf8 = I18nManager::Instance().GetText("cmm_file_enter_name", "Enter a file name.");
         return;
     }
-
-    const std::filesystem::path target(Utf8ToWide(targetPath));
-    std::error_code ec;
-    const bool exists = std::filesystem::exists(target, ec);
-    if (ec || (fb.mode == CRIMSON_FILE_OPEN && !exists)) {
-        fb.error_utf8 = I18nManager::Instance().GetText("cmm_file_unavailable", "The file or folder is unavailable.");
-        return;
-    }
-    if (exists && std::filesystem::is_directory(target, ec)) {
-        fb.currentDir = WideToUtf8(target.c_str());
-        fb.fileNameBuffer.clear();
-        RefreshFileBrowserEntries();
-        return;
-    }
-    const std::wstring leaf = target.filename().wstring();
-    if (ec || leaf.empty() || leaf.find_first_of(L"<>:\"|?*") != std::wstring::npos || leaf.back() == L'.' || leaf.back() == L' ') {
-        fb.error_utf8 = I18nManager::Instance().GetText("cmm_file_invalid_name", "Enter a valid file name.");
-        return;
-    }
-    if (!std::filesystem::is_directory(target.parent_path(), ec) || ec) {
-        fb.error_utf8 = I18nManager::Instance().GetText("cmm_file_unavailable", "The file or folder is unavailable.");
-        return;
-    }
-    fb.error_utf8.clear();
-
-    if (fb.mode == CRIMSON_FILE_SAVE && fb.confirmOverwrite) {
-        if (exists) {
-            auto& cm = m_model.confirmModal;
-            cm = {};
-            cm.active = true;
-            cm.purpose = ConfirmModalPurpose::FileOverwrite;
-            cm.title_utf8 = I18nManager::Instance().GetText("cmm_file_overwrite_title", "Overwrite File?");
-            cm.message_utf8 = I18nManager::Instance().GetText("cmm_file_overwrite_msg", "This file already exists. Overwrite it?") +
-                              "\n\n" + targetPath;
-            cm.yes_text_utf8 = I18nManager::Instance().GetText("cmm_file_overwrite_yes", "Overwrite");
-            cm.no_text_utf8 = I18nManager::Instance().GetText("cmm_key_cancel", "Cancel");
-            cm.selectedButton = 1;
-            cm.pendingFilePath = targetPath;
-            return;
-        }
-    }
-
-    CommitFileBrowserPath(targetPath);
+    FileBrowserRequest request;
+    request.operation = FileBrowserOperation::Select;
+    request.path = std::move(targetPath);
+    QueueFileBrowserIO(std::move(request));
 }
 
 void UiController::BeginFileNameEdit() {
@@ -735,6 +668,8 @@ void UiController::BeginFileBrowserTextEdit(bool path) {
     if (fb.fontPicker && !path) return;
     if (!fb.active || (!path && fb.mode == CRIMSON_FILE_SELECT_FOLDER)) return;
     fb.driveMenuOpen = false;
+    fb.ioRequest.reset();
+    fb.ioTask.reset();
     fb.error_utf8.clear();
     fb.editingFileName = !path;
     fb.editingPath = path;
@@ -779,26 +714,14 @@ void UiController::CommitFileBrowserDirectory() {
         fb.currentDir = fb.fontSearch;
         CancelTextEdit(); RefreshFileBrowserEntries(); return;
     }
-    auto text = Utf8ToWide(m_model.Editor().text);
-    if (text.size() >= 2 && text.front() == L'"' && text.back() == L'"') text = text.substr(1, text.size() - 2);
-    std::filesystem::path destination(text);
-    if (!destination.empty() && destination.is_relative()) destination = std::filesystem::path(Utf8ToWide(fb.currentDir)) / destination;
-    std::error_code error;
-    if (destination.empty() || !std::filesystem::is_directory(destination, error) || error) {
-        fb.error_utf8 = I18nManager::Instance().GetText("cmm_file_unavailable", "The file or folder is unavailable.");
-        return;
-    }
-    destination = std::filesystem::weakly_canonical(destination, error);
-    if (error) {
-        fb.error_utf8 = I18nManager::Instance().GetText("cmm_file_unavailable", "The file or folder is unavailable.");
-        return;
-    }
-    fb.currentDir = WideToUtf8(destination.c_str());
-    const auto root = WideToUtf8(destination.root_name().c_str());
-    for (std::size_t i = 0; i < fb.drives.size(); ++i)
-        if (_stricmp(root.c_str(), fb.drives[i].c_str()) == 0) { fb.currentDriveIndex = i; break; }
-    CancelTextEdit();
-    RefreshFileBrowserEntries();
+    auto text = m_model.Editor().text;
+    if (text.size() >= 2 && text.front() == '"' && text.back() == '"') text = text.substr(1, text.size() - 2);
+    FileBrowserRequest request;
+    request.operation = FileBrowserOperation::Directory;
+    request.path = std::move(text);
+    request.pathEdit = fb.editingPath;
+    request.editorText = m_model.Editor().text;
+    QueueFileBrowserIO(std::move(request));
 }
 
 // 最终将文件路径写入设置项并关闭文件浏览器
@@ -883,6 +806,8 @@ void UiController::CloseFileBrowser() {
     CloseDriveMenu();
     if (m_model.fileBrowser.active) CaptureModalExit(5);
     m_model.fileBrowser.active=false;
+    m_model.fileBrowser.ioRequest.reset();
+    m_model.fileBrowser.ioTask.reset();
     m_model.fileBrowser.editingFileName=false;
     m_model.fileBrowser.editingPath=false;
 }
@@ -2883,7 +2808,9 @@ void UiController::ComputeLayout(const ViewportMetrics& vp, InputDevice dev, con
     }
     if (m_model.savePrompt.active) {
         auto& modal=m_model.savePrompt;
-        Widgets::LayoutMessageModal(m_theme,vp,dev,modal,modal.panelBounds,text("cmm_prompt_unsaved_body","You have unsaved changes. Do you want to save them before leaving?"),
+        Widgets::LayoutMessageModal(m_theme,vp,dev,modal,modal.panelBounds,modal.saveFailed
+                ? text("cmm_status_save_failed","Could not save settings. Please try again.")
+                : text("cmm_prompt_unsaved_body","You have unsaved changes. Do you want to save them before leaving?"),
             {text("cmm_key_save","Save"),text("cmm_prompt_discard","Discard"),text("cmm_prompt_cancel","Cancel")},true);
     }
 
@@ -3638,17 +3565,11 @@ bool UiController::ProcessInputsCore(const ViewportMetrics& vp, const std::vecto
         };
         auto selectDrive = [&](std::size_t index) {
             if (index >= fb.drives.size()) return;
-            std::error_code ec;
-            const std::string destination = fb.drives[index] + "\\";
-            if (!std::filesystem::is_directory(std::filesystem::path(Utf8ToWide(destination)), ec) || ec) {
-                fb.error_utf8 = I18nManager::Instance().GetText("cmm_file_unavailable", "The file or folder is unavailable.");
-                CloseDriveMenu();
-                return;
-            }
+            FileBrowserRequest request;
+            request.operation = FileBrowserOperation::Directory;
+            request.path = fb.drives[index] + "\\";
             CloseDriveMenu();
-            fb.currentDriveIndex = index;
-            fb.currentDir = destination;
-            RefreshFileBrowserEntries();
+            QueueFileBrowserIO(std::move(request));
         };
         // [GameHTML] modalmessage.thtml:18 #ModalBackGroundClick：盘符弹窗独占输入，取消点击不得穿透到底层文件列表。
         // [GameHTML] modalmessage.thtml:18 #ModalBackGroundClick: the drive modal owns input so cancellation clicks never reach the file list.
@@ -4229,6 +4150,7 @@ bool UiController::RenderFrame(ID2D1RenderTarget* dc, float screenWidth, float s
     if (!FontLoader::Instance().IsReady()) return true;
 
     m_theme.EnsureResources(dc, m_dwriteFactory, m_selfModule, currentLanguage);
+    if (!m_model.isClosing) PollFileBrowserIO();
 
 #ifdef CMM_UNIT_TESTS
     const ULONGLONG nowTick = m_clockForTests ? m_clockForTests() : GetTickCount64();

@@ -34,6 +34,8 @@ The first 384 bytes contain 47 operations, ending with dismiss_toast. Later capa
 | is_mod_enabled | 432 | 440 | 54 |
 | set_enabled_listener | 440 | 448 | 55 |
 | set_discard_callback | 448 | 456 | 56 |
+| set_item_radial_options | 456 | 464 | 57 |
+| set_item_radial_state | 464 | 472 | 58 |
 
 A 408 byte host therefore supports tooltips, knowledge popups and radial item flags, while a 384 byte host does not advertise those three operations. Use the returned size and CRIMSON_API_HAS rather than assuming a product version implies a particular table length.
 

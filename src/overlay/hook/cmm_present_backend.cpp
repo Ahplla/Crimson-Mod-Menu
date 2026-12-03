@@ -279,6 +279,9 @@ void PresentBackend::ReleaseGpuResources(bool waitForGpu) {
     SafeRelease(&m_d3d11Cb);
     SafeRelease(&m_d3d11Ps);
     SafeRelease(&m_d3d11Vs);
+    SafeRelease(&m_d3d11PrivateState);
+    SafeRelease(&m_d3d11StateCtx);
+    SafeRelease(&m_d3d11DrawCtx);
     SafeRelease(&m_d3d11Ctx);
     SafeRelease(&m_d3d11Device);
 
@@ -868,6 +871,22 @@ bool PresentBackend::BindD3D11(IDXGISwapChain* swapChain,
     }
     m_d3d11Device = dev;
     m_d3d11Device->GetImmediateContext(&m_d3d11Ctx);
+    if (FAILED(m_d3d11Device->CreateDeferredContext(0, &m_d3d11DrawCtx))) {
+        ID3D11Device1* device1 = nullptr;
+        const auto level = m_d3d11Device->GetFeatureLevel();
+        HRESULT stateHr = m_d3d11Device->QueryInterface(IID_PPV_ARGS(&device1));
+        if (SUCCEEDED(stateHr)) stateHr = m_d3d11Ctx->QueryInterface(IID_PPV_ARGS(&m_d3d11StateCtx));
+        if (SUCCEEDED(stateHr)) {
+            const UINT flags = (m_d3d11Device->GetCreationFlags() & D3D11_CREATE_DEVICE_SINGLETHREADED)
+                ? D3D11_1_CREATE_DEVICE_CONTEXT_STATE_SINGLETHREADED : 0;
+            stateHr = device1->CreateDeviceContextState(flags, &level, 1, D3D11_SDK_VERSION,
+                __uuidof(ID3D11Device), nullptr, &m_d3d11PrivateState);
+        }
+        SafeRelease(&device1);
+        if (FAILED(stateHr)) { ReleaseGpuResources(false); return false; }
+        m_d3d11DrawCtx = m_d3d11Ctx;
+        m_d3d11DrawCtx->AddRef();
+    }
     m_swapChain = swapChain;
     m_hwnd = GetSwapChainWindow(swapChain);
     m_width = desc.BufferDesc.Width;
@@ -1134,7 +1153,7 @@ bool PresentBackend::SubmitD3D12(IDXGISwapChain* swapChain, ID3D12CommandQueue* 
 // 提交一帧 D3D11 合成：把软件 DIB 拷进动态 overlay 纹理，HDR 时先拷贝场景，再画全屏三角形
 // Submit one D3D11 composite frame: copy the software DIB into the dynamic overlay texture, copy the scene first in HDR, then draw the fullscreen triangle
 bool PresentBackend::SubmitD3D11(IDXGISwapChain* swapChain) {
-    if (!swapChain || !m_d3d11Device || !m_d3d11Ctx || !m_d3d11OverlayTex) return false;
+    if (!swapChain || !m_d3d11Device || !m_d3d11Ctx || !m_d3d11DrawCtx || !m_d3d11OverlayTex) return false;
     if (m_gpuSubmitFailed.load(std::memory_order_acquire)) return false;
 
     // 每帧获取后台缓冲与 RTV，绘制后解绑并释放，不跨帧持有交换链缓冲引用
@@ -1147,10 +1166,22 @@ bool PresentBackend::SubmitD3D11(IDXGISwapChain* swapChain) {
         return false;
     }
 
+    // 每个退出路径均恢复单线程设备的游戏状态；正常设备由命令列表恢复。
+    // Restore single-threaded game state on every exit path; ordinary devices restore it through command-list execution.
+    struct RestoreContext {
+        ID3D11DeviceContext1* context;
+        ID3DDeviceContextState* previous = nullptr;
+        ~RestoreContext() {
+            if (context) context->SwapDeviceContextState(previous, nullptr);
+            SafeRelease(&previous);
+        }
+    } restore{m_d3d11StateCtx};
+    if (m_d3d11StateCtx) m_d3d11StateCtx->SwapDeviceContextState(m_d3d11PrivateState, &restore.previous);
+
     // WRITE_DISCARD 映射动态纹理，逐行拷贝 DIB 像素（注意目标行距是 mapped.RowPitch）
     // Map the dynamic texture with WRITE_DISCARD and copy the DIB row by row (note the destination pitch is mapped.RowPitch)
     D3D11_MAPPED_SUBRESOURCE mapped{};
-    if (FAILED(m_d3d11Ctx->Map(m_d3d11OverlayTex, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
+    if (FAILED(m_d3d11DrawCtx->Map(m_d3d11OverlayTex, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
         rtv->Release();
         bb->Release();
         return false;
@@ -1159,46 +1190,53 @@ bool PresentBackend::SubmitD3D11(IDXGISwapChain* swapChain) {
         std::memcpy(static_cast<std::uint8_t*>(mapped.pData) + static_cast<std::size_t>(row) * mapped.RowPitch,
                     m_dibPixels + static_cast<std::size_t>(row) * m_dibStride, m_dibStride);
     }
-    m_d3d11Ctx->Unmap(m_d3d11OverlayTex, 0);
+    m_d3d11DrawCtx->Unmap(m_d3d11OverlayTex, 0);
 
     const bool hdrPq = (m_colorMode > 1.5f);
     // HDR PQ：先把后台缓冲拷进场景纹理，着色器内完成 PQ 合成后覆盖写回
     // HDR PQ: copy the back buffer into the scene texture first; the shader composites in PQ and overwrites the result
     if (hdrPq && m_d3d11SceneTex) {
-        m_d3d11Ctx->CopyResource(m_d3d11SceneTex, bb);
+        m_d3d11DrawCtx->CopyResource(m_d3d11SceneTex, bb);
     }
 
     const float consts[4]{ m_colorMode, m_sdrWhiteNits, m_studioRange, 0.0f };
-    m_d3d11Ctx->UpdateSubresource(m_d3d11Cb, 0, nullptr, consts, 0, 0);
+    m_d3d11DrawCtx->UpdateSubresource(m_d3d11Cb, 0, nullptr, consts, 0, 0);
     const D3D11_VIEWPORT vp{ 0.0f, 0.0f, static_cast<float>(m_width), static_cast<float>(m_height), 0.0f, 1.0f };
     const float bf[4]{ 0, 0, 0, 0 };
-    m_d3d11Ctx->OMSetRenderTargets(1, &rtv, nullptr);
+    m_d3d11DrawCtx->OMSetRenderTargets(1, &rtv, nullptr);
     // 混合因子全 0，采样掩码 0xffffffff：HDR 用覆盖态，其余用预乘 alpha 混合态
     // Blend factors all zero, sample mask 0xffffffff: overwrite state for HDR, premultiplied blend otherwise
-    m_d3d11Ctx->OMSetBlendState(hdrPq ? m_d3d11Overwrite : m_d3d11Blend, bf, 0xffffffffu);
-    m_d3d11Ctx->RSSetState(m_d3d11Raster);
-    m_d3d11Ctx->RSSetViewports(1, &vp);
-    m_d3d11Ctx->IASetInputLayout(nullptr);
-    m_d3d11Ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-    m_d3d11Ctx->VSSetShader(m_d3d11Vs, nullptr, 0);
-    m_d3d11Ctx->PSSetShader(m_d3d11Ps, nullptr, 0);
-    m_d3d11Ctx->PSSetConstantBuffers(0, 1, &m_d3d11Cb);
+    m_d3d11DrawCtx->OMSetBlendState(hdrPq ? m_d3d11Overwrite : m_d3d11Blend, bf, 0xffffffffu);
+    m_d3d11DrawCtx->RSSetState(m_d3d11Raster);
+    m_d3d11DrawCtx->RSSetViewports(1, &vp);
+    m_d3d11DrawCtx->IASetInputLayout(nullptr);
+    m_d3d11DrawCtx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    m_d3d11DrawCtx->VSSetShader(m_d3d11Vs, nullptr, 0);
+    m_d3d11DrawCtx->PSSetShader(m_d3d11Ps, nullptr, 0);
+    m_d3d11DrawCtx->PSSetConstantBuffers(0, 1, &m_d3d11Cb);
     ID3D11ShaderResourceView* srvs[2]{ m_d3d11OverlaySrv, m_d3d11SceneSrv };
-    m_d3d11Ctx->PSSetShaderResources(0, 2, srvs);
-    m_d3d11Ctx->PSSetSamplers(0, 1, &m_d3d11Sampler);
+    m_d3d11DrawCtx->PSSetShaderResources(0, 2, srvs);
+    m_d3d11DrawCtx->PSSetSamplers(0, 1, &m_d3d11Sampler);
     // 全屏三角形（3 顶点，无输入布局，顶点位置由 VS 的 SV_VertexID 生成）
     // Fullscreen triangle (3 vertices, no input layout; positions generated from SV_VertexID in the VS)
-    m_d3d11Ctx->Draw(3, 0);
+    m_d3d11DrawCtx->Draw(3, 0);
     // 绘制完成后解绑 SRV，避免后续渲染阶段仍引用这些纹理造成状态冲突
     // Unbind the SRVs after drawing so later stages don't keep referencing these textures
     ID3D11ShaderResourceView* nullSrvs[2]{ nullptr, nullptr };
-    m_d3d11Ctx->PSSetShaderResources(0, 2, nullSrvs);
+    m_d3d11DrawCtx->PSSetShaderResources(0, 2, nullSrvs);
     // 解绑 RTV，避免立即上下文继续间接引用后台缓冲
     // Unbind the RTV so the immediate context no longer references the back buffer indirectly
-    m_d3d11Ctx->OMSetRenderTargets(0, nullptr, nullptr);
+    m_d3d11DrawCtx->OMSetRenderTargets(0, nullptr, nullptr);
+    HRESULT recorded = S_OK;
+    if (!m_d3d11StateCtx) {
+        ID3D11CommandList* commands = nullptr;
+        recorded = m_d3d11DrawCtx->FinishCommandList(FALSE, &commands);
+        if (SUCCEEDED(recorded) && commands) m_d3d11Ctx->ExecuteCommandList(commands, TRUE);
+        SafeRelease(&commands);
+    }
     rtv->Release();
     bb->Release();
-    return true;
+    return SUCCEEDED(recorded);
 }
 
 // 交换链当前描述是否仍与绑定时一致（尺寸、格式，D3D12 下还有缓冲数）

@@ -173,12 +173,49 @@ bool WriteFileAtomically(const std::wstring& path, const std::string& content) {
 
 // Windows 设备名不能作为文件名，加前缀避开。
 // Windows device names cannot be file names, so prefix them.
-std::wstring FileNameFor(const std::string& mod_id) {
+std::wstring LegacyFileNameFor(const std::string& mod_id) {
     std::string upper(mod_id);
     for (auto& c : upper) c = static_cast<char>(c >= 'a' && c <= 'z' ? c - 32 : c);
     const bool device = upper == "CON" || upper == "PRN" || upper == "AUX" || upper == "NUL" ||
         (upper.size() == 4 && (upper.starts_with("COM") || upper.starts_with("LPT")) && upper[3] >= '0' && upper[3] <= '9');
     return (device ? L"~" : L"") + std::wstring(mod_id.begin(), mod_id.end()) + L".ini";
+}
+
+// 文件名包含大小写位图，使区分大小写的 ID 在 Windows 默认目录中仍拥有独立文件。
+// Include a case bitmap so case-sensitive IDs still own distinct files in default Windows directories.
+std::wstring FileNameFor(const std::string& mod_id) {
+    std::wstring name;
+    std::wstring mask;
+    constexpr wchar_t hex[] = L"0123456789abcdef";
+    for (std::size_t i = 0; i < mod_id.size(); i += 4) {
+        unsigned bits = 0;
+        for (std::size_t j = i; j < std::min(i + 4, mod_id.size()); ++j) {
+            const char c = mod_id[j];
+            const bool upper = c >= 'A' && c <= 'Z';
+            name += static_cast<wchar_t>(upper ? c + ('a' - 'A') : c);
+            if (upper) bits |= 1u << (j - i);
+        }
+        mask += hex[bits];
+    }
+    return name + L"~" + mask + L".ini";
+}
+
+// 新文件优先；只导入实际文件名大小写完全一致的旧文件，并在下次保存时写入独立新路径。
+// Prefer the new file; import a legacy file only on an exact filename-case match and save to the distinct new path.
+ReadResult ReadModFile(const std::wstring& directory, const std::string& mod_id, std::string& text) {
+    const auto result = ReadStoredFile(directory + L"\\" + FileNameFor(mod_id), text);
+    if (result != ReadResult::Missing) return result;
+    const auto legacyName = LegacyFileNameFor(mod_id);
+    const auto legacyPath = directory + L"\\" + legacyName;
+    WIN32_FIND_DATAW found{};
+    const HANDLE search = FindFirstFileW(legacyPath.c_str(), &found);
+    if (search == INVALID_HANDLE_VALUE) {
+        const DWORD error = GetLastError();
+        return error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND ? ReadResult::Missing : ReadResult::Unreadable;
+    }
+    FindClose(search);
+    if (legacyName != found.cFileName) return ReadResult::Missing;
+    return ReadStoredFile(legacyPath, text);
 }
 
 std::wstring DefaultDirectory() {
@@ -263,7 +300,7 @@ ModPersistenceStore::CachedFile& ModPersistenceStore::LoadLocked(const std::stri
     const auto dir = m_directory.empty() ? DefaultDirectory() : m_directory;
     if (dir.empty()) return *slot;
     std::string text;
-    slot->state = ReadStoredFile(dir + L"\\" + FileNameFor(mod_id), text);
+    slot->state = ReadModFile(dir, mod_id, text);
     if (slot->state == ReadResult::Loaded) slot->doc.Parse(text);
     else if (slot->state == ReadResult::Unreadable)
         LogWarn("ModPersistenceStore: stored settings for '%s' are unreadable and will not be overwritten", mod_id.c_str());
@@ -307,7 +344,7 @@ bool ModPersistenceStore::Save(const std::string& mod_id, const std::vector<Stor
     // 保存前重新读取磁盘，合并期间被外部修改的键也能保留。
     // Re-read the disk before saving so keys edited externally in the meantime are preserved.
     std::string text;
-    const auto state = ReadStoredFile(path, text);
+    const auto state = ReadModFile(dir, mod_id, text);
     if (state == ReadResult::Unreadable) {
         LogError("ModPersistenceStore: refusing to overwrite unreadable stored settings for '%s'", mod_id.c_str());
         auto& slot = m_cache[mod_id];

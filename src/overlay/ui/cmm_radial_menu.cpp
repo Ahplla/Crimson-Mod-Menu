@@ -131,6 +131,56 @@ std::vector<RegisteredMod> LoadModContent(std::size_t index, const std::string& 
     return registry.GetModsSnapshot();
 }
 
+// 从已注册条目构造轮盘扇区（包含模组推送的开关/多状态转换配置）。
+// Build a radial slice from a registered item, including mod-declared toggle/multi-state radial conversions.
+RadialSlice BuildItemSlice(const RegisteredMod& mod, const RegisteredTab& tab, const RegisteredItem& item) {
+    RadialSlice slice;
+    slice.kind = RadialSliceKind::Item;
+    slice.mod_id = mod.mod_id;
+    slice.tab_key = tab.key;
+    slice.item_key = item.key;
+    slice.title = item.title.empty() ? item.key : item.title;
+    slice.detail = item.description;
+    slice.control = item.control_type;
+    slice.icon = item.icon;
+    const auto& cfg = item.radial_config;
+    if (cfg.state_mode == CRIMSON_RADIAL_STATE_TOGGLE) {
+        const bool active = cfg.active_state != 0;
+        slice.optionCount = 2;
+        slice.optionIndex = active ? 1u : 0u;
+        slice.checked = cfg.is_active >= 0 ? (cfg.is_active != 0) : active;
+        if (!cfg.status_text.empty()) {
+            slice.value = cfg.status_text;
+        } else if (cfg.states.size() >= 2) {
+            slice.value = cfg.states[active ? 1u : 0u];
+        } else {
+            slice.value = I18nManager::Instance().GetText(active ? "cmm_toggle_on" : "cmm_toggle_off", active ? "ON" : "OFF");
+        }
+    } else if (cfg.state_mode == CRIMSON_RADIAL_STATE_MULTI) {
+        slice.optionCount = cfg.states.size();
+        slice.optionIndex = slice.optionCount
+            ? static_cast<std::size_t>(std::clamp(cfg.active_state, 0, static_cast<std::int32_t>(slice.optionCount - 1)))
+            : 0u;
+        slice.checked = cfg.is_active >= 0 ? (cfg.is_active != 0) : (slice.optionIndex > 0);
+        if (!cfg.status_text.empty()) {
+            slice.value = cfg.status_text;
+        } else if (slice.optionIndex < cfg.states.size()) {
+            slice.value = cfg.states[slice.optionIndex];
+        }
+    } else {
+        slice.value = FormatItemValueText(item);
+        slice.checked = item.control_type == CRIMSON_CONTROL_TOGGLE && item.current_value.bool_val;
+        slice.optionCount = item.options.size();
+        slice.optionIndex = static_cast<std::size_t>(std::max(0, item.current_value.int_val));
+        if ((item.control_type == CRIMSON_CONTROL_SLIDER || item.control_type == CRIMSON_CONTROL_NUMBER) && item.max_value > item.min_value) {
+            const float current = item.is_integer || item.current_value.type == CRIMSON_VALUE_INT ?
+                static_cast<float>(item.current_value.int_val) : item.current_value.float_val;
+            slice.gauge = std::clamp((current - item.min_value) / (item.max_value - item.min_value), 0.0f, 1.0f);
+        }
+    }
+    return slice;
+}
+
 bool HasQuickItems(const RegisteredMod& mod) {
     for (const auto& tab : mod.tabs) {
         if (tab.is_homepage) continue;
@@ -315,6 +365,10 @@ std::string RadialMenu::SliceIdentity(int index) const {
 // Rebuild the current level's slices from the registry, keeping the hovered slice by identity and the page.
 void RadialMenu::Rebuild(const std::string& lang) {
     auto& registry = ModRegistry::Instance();
+    // 先记录版本再复制内容；构建期间的并发更新会在下一帧重新触发重建。
+    // Record revisions before copying content so concurrent updates trigger another rebuild next frame.
+    const auto revision = registry.GetRevision();
+    const auto entriesRevision = HostConfigStore::Instance().RadialEntriesRevision();
     const std::string hovered = SliceIdentity(m_hovered);
     m_entries.clear();
     m_fixed.clear();
@@ -340,25 +394,7 @@ void RadialMenu::Rebuild(const std::string& lang) {
                     for (const auto& section : tab.sections) {
                         for (const auto& item : section.items) {
                             if (!IsQuickActionable(section, item)) continue;
-                            RadialSlice slice;
-                            slice.kind = RadialSliceKind::Item;
-                            slice.mod_id = mod.mod_id;
-                            slice.tab_key = tab.key;
-                            slice.item_key = item.key;
-                            slice.title = item.title.empty() ? item.key : item.title;
-                            slice.value = FormatItemValueText(item);
-                            slice.detail = item.description;
-                            slice.control = item.control_type;
-                            slice.checked = item.control_type == CRIMSON_CONTROL_TOGGLE && item.current_value.bool_val;
-                            slice.optionCount = item.options.size();
-                            slice.optionIndex = static_cast<std::size_t>(std::max(0, item.current_value.int_val));
-                            slice.icon = item.icon;
-                            if ((item.control_type == CRIMSON_CONTROL_SLIDER || item.control_type == CRIMSON_CONTROL_NUMBER) &&
-                                item.max_value > item.min_value) {
-                                const float current = item.is_integer || item.current_value.type == CRIMSON_VALUE_INT
-                                    ? static_cast<float>(item.current_value.int_val) : item.current_value.float_val;
-                                slice.gauge = std::clamp((current - item.min_value) / (item.max_value - item.min_value), 0.0f, 1.0f);
-                            }
+                            RadialSlice slice = BuildItemSlice(mod, tab, item);
                             ((item.radial_flags & CRIMSON_RADIAL_PIN) ? pinned : normal).push_back(std::move(slice));
                         }
                     }
@@ -395,38 +431,24 @@ void RadialMenu::Rebuild(const std::string& lang) {
                 slice.detail = mod.mod_author;
                 if (!mod.mod_version.empty()) slice.value = "v" + mod.mod_version;
             } else {
-                slice.kind = RadialSliceKind::Item;
-                slice.tab_key = entry.tab_key;
-                slice.item_key = entry.item_key;
+                RadialSlice probe;
+                probe.mod_id = entry.mod_id;
+                probe.tab_key = entry.tab_key;
+                probe.item_key = entry.item_key;
                 std::size_t mi = 0, ti = 0, si = 0, ii = 0;
-                if (!FindItem(mods, slice, mi, ti, si, ii)) continue;
-                const auto& section = mods[mi].tabs[ti].sections[si];
+                if (!FindItem(mods, probe, mi, ti, si, ii)) continue;
+                const auto& tab = mods[mi].tabs[ti];
+                const auto& section = tab.sections[si];
                 const auto& item = section.items[ii];
                 if (!IsQuickActionable(section, item)) continue;
-                slice.title = item.title.empty() ? item.key : item.title;
-                slice.value = FormatItemValueText(item);
-                slice.detail = item.description;
-                slice.control = item.control_type;
-                slice.checked = item.control_type == CRIMSON_CONTROL_TOGGLE && item.current_value.bool_val;
-                slice.optionCount = item.options.size();
-                slice.optionIndex = static_cast<std::size_t>(std::max(0, item.current_value.int_val));
-                slice.icon = item.icon;
-                if ((item.control_type == CRIMSON_CONTROL_SLIDER || item.control_type == CRIMSON_CONTROL_NUMBER) && item.max_value > item.min_value) {
-                    const float current = item.is_integer || item.current_value.type == CRIMSON_VALUE_INT ?
-                        static_cast<float>(item.current_value.int_val) : item.current_value.float_val;
-                    slice.gauge = std::clamp((current - item.min_value) / (item.max_value - item.min_value), 0.0f, 1.0f);
-                }
+                slice = BuildItemSlice(mods[mi], tab, item);
             }
             m_modUnsaved |= mod.has_unsaved_changes && !config.auto_save;
             m_entries.push_back(std::move(slice));
         }
-        RadialSlice menu;
-        menu.kind = RadialSliceKind::Menu;
-        menu.title = I18nManager::Instance().GetText("cmm_radial_open_menu", "Open Mod Menu");
-        m_fixed.push_back(std::move(menu));
     }
-    m_revision = registry.GetRevision();
-    m_entriesRevision = HostConfigStore::Instance().RadialEntriesRevision();
+    m_revision = revision;
+    m_entriesRevision = entriesRevision;
     m_lang = lang;
     m_dirty = false;
     Paginate();
@@ -600,6 +622,8 @@ bool RadialMenu::ApplyItem(const RadialSlice& slice, int direction) {
         // The primary action of toggles, buttons and dropdowns reuses the full menu's activation (delta 0), including the activated event.
         case CRIMSON_CONTROL_TOGGLE:
         case CRIMSON_CONTROL_BUTTON:
+        case CRIMSON_CONTROL_KEYBIND:
+        case CRIMSON_CONTROL_GAMEPAD_BIND:
             delta = 0;
             break;
         case CRIMSON_CONTROL_DROPDOWN:
@@ -632,10 +656,6 @@ void RadialMenu::Activate(int index, int direction, const std::string& lang, ULO
     if (index < 0 || static_cast<std::size_t>(index) >= m_slices.size()) return;
     const RadialSlice slice = m_slices[static_cast<std::size_t>(index)];
     switch (slice.kind) {
-        case RadialSliceKind::Menu:
-            m_menuRequested = true;
-            Close(now);
-            break;
         case RadialSliceKind::Mod:
             // [GameHTML] quickslotitem.thtml:19,42 页签箭头 trigger-sound: ui__menu__tep（切换内容层级）。
             // [GameHTML] quickslotitem.thtml:19,42 the tab arrow trigger-sound: ui__menu__tep when the content level changes.
@@ -661,7 +681,8 @@ void RadialMenu::Dispatch(OverlayAction action, const std::string& lang, ULONGLO
         m_slices[m_hovered].kind == RadialSliceKind::Item && HasValueStep(m_slices[m_hovered].control);
     switch (action) {
         case OverlayAction::RadialTrigger: Close(now); break;
-        case OverlayAction::ToggleOpen: m_menuRequested = true; Close(now); break;
+        case OverlayAction::ToggleOpen:
+        case OverlayAction::RadialOpenMenu: m_menuRequested = true; Close(now); break;
         case OverlayAction::BackOrClose:
             FinishDrag();
             m_holdActive = false;
@@ -673,7 +694,7 @@ void RadialMenu::Dispatch(OverlayAction action, const std::string& lang, ULONGLO
             Close(now);
             break;
         case OverlayAction::RadialRemove:
-            if (m_level == 1 && m_hovered >= 0 && m_slices[m_hovered].kind != RadialSliceKind::Menu) {
+            if (m_level == 1 && m_hovered >= 0) {
                 const auto item = m_slices[m_hovered];
                 if (HostConfigStore::Instance().RemoveRadialEntry({item.mod_id, item.tab_key, item.item_key})) {
                     HostConfigStore::Instance().RequestAsyncSave();
@@ -789,7 +810,7 @@ bool RadialMenu::Update(const RadialInput& input, const std::string& lang, const
     // 退出和翻页优先，避免同帧输入穿透到下一层；每次松开最多执行一次操作。
     // Exit and paging win over activation to prevent input leaking into the next level; a release executes at most one action.
     for (const auto action : input.actions) {
-        if (action == OverlayAction::BackOrClose || action == OverlayAction::ToggleOpen ||
+        if (action == OverlayAction::BackOrClose || action == OverlayAction::ToggleOpen || action == OverlayAction::RadialOpenMenu ||
             action == OverlayAction::RadialTrigger || action == OverlayAction::RadialAdd || action == OverlayAction::RadialRemove ||
             action == OverlayAction::PrevTab || action == OverlayAction::NextTab) {
             Dispatch(action, lang, now);
@@ -994,9 +1015,10 @@ void RadialMenu::LayoutGuides(const UiTheme& theme, const ViewportMetrics& vp, c
     }
     if (m_level == 1) {
         add(OverlayAction::RadialAdd, VK_F2, XINPUT_GAMEPAD_X, tr.GetText("cmm_radial_add", "Add"));
-        if (m_hovered >= 0 && m_slices[m_hovered].kind != RadialSliceKind::Menu)
+        if (m_hovered >= 0)
             add(OverlayAction::RadialRemove, VK_DELETE, XINPUT_GAMEPAD_Y, tr.GetText("cmm_radial_remove", "Remove"));
     }
+    add(OverlayAction::RadialOpenMenu, VK_TAB, XINPUT_GAMEPAD_LEFT_THUMB, tr.GetText("cmm_radial_open_menu", "Open Mod Menu"));
     if (m_modUnsaved)
         add(OverlayAction::SaveSettings, VK_SPACE, XINPUT_GAMEPAD_START, tr.GetText("cmm_key_save", "Save"));
     add(OverlayAction::BackOrClose, VK_ESCAPE, XINPUT_GAMEPAD_B,
@@ -1121,10 +1143,10 @@ void RadialMenu::Render(ID2D1RenderTarget* dc, const UiTheme& theme, IDWriteFact
                 const auto titleRect = D2D1::RectF(center.x - 68, center.y + 24, center.x + 68, center.y + 72);
                 theme.DrawTextShadowed(dc, WrapTwoLines(dwrite, slice.title, m_fmtTitleBottom.Get(), 136), m_fmtTitleBottom.Get(), titleRect,
                     hovered ? theme.SliceFocus() : theme.White());
-            } else if (slice.kind == RadialSliceKind::Mod || slice.kind == RadialSliceKind::Menu) {
-                // 设计需要：模组与入口扇区没有图标，且刻意不叠加默认类别箭头，
+            } else if (slice.kind == RadialSliceKind::Mod) {
+                // 设计需要：模组扇区没有图标，且刻意不叠加默认类别箭头，
                 // 因此将标题移至扇区中心并支持最多两行换行；虽然与游戏底部单行位置不同，但是预期设计。
-                // Intentional design: mod and menu slices have no icons and intentionally omit the default category arrow,
+                // Intentional design: mod slices have no icons and intentionally omit the default category arrow,
                 // so the title is centered in the slice with up to two wrapped lines; this differs from the game's bottom single-line layout by design.
                 const auto titleRect = D2D1::RectF(center.x - 68, center.y - 26, center.x + 68, center.y + 26);
                 theme.DrawTextShadowed(dc, WrapTwoLines(dwrite, slice.title, m_fmtTitleWrap.Get(), 136), m_fmtTitleWrap.Get(), titleRect,

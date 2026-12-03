@@ -273,7 +273,7 @@ static_assert(CRIMSON_EDITOR_FOCUSED == 8);
 
 // 当前 v1 的 Win64 布局；新增成员追加到表尾并保留既有前缀。
 // Current v1 Win64 layout; append members at the tail and preserve existing prefixes.
-static_assert(sizeof(CrimsonModMenuApiV1) == 456);
+static_assert(sizeof(CrimsonModMenuApiV1) == 472);
 static_assert(alignof(CrimsonModMenuApiV1) == 8);
 static_assert(offsetof(CrimsonModMenuApiV1, api_version) == 0);
 static_assert(offsetof(CrimsonModMenuApiV1, struct_size) == 4);
@@ -323,6 +323,23 @@ static_assert(offsetof(CrimsonModMenuApiV1, open_custom_page_ex) == 424);
 static_assert(offsetof(CrimsonModMenuApiV1, is_mod_enabled) == 432);
 static_assert(offsetof(CrimsonModMenuApiV1, set_enabled_listener) == 440);
 static_assert(offsetof(CrimsonModMenuApiV1, set_discard_callback) == 448);
+static_assert(offsetof(CrimsonModMenuApiV1, set_item_radial_options) == 456);
+static_assert(offsetof(CrimsonModMenuApiV1, set_item_radial_state) == 464);
+static_assert(sizeof(CrimsonRadialItemOptions) == 40);
+static_assert(alignof(CrimsonRadialItemOptions) == 8);
+static_assert(offsetof(CrimsonRadialItemOptions, struct_size) == 0);
+static_assert(offsetof(CrimsonRadialItemOptions, flags) == 4);
+static_assert(offsetof(CrimsonRadialItemOptions, state_mode) == 8);
+static_assert(offsetof(CrimsonRadialItemOptions, states) == 16);
+static_assert(offsetof(CrimsonRadialItemOptions, state_count) == 24);
+static_assert(offsetof(CrimsonRadialItemOptions, active_state) == 28);
+static_assert(offsetof(CrimsonRadialItemOptions, is_active) == 32);
+static_assert(sizeof(CrimsonRadialItemState) == 24);
+static_assert(alignof(CrimsonRadialItemState) == 8);
+static_assert(offsetof(CrimsonRadialItemState, struct_size) == 0);
+static_assert(offsetof(CrimsonRadialItemState, active_state) == 4);
+static_assert(offsetof(CrimsonRadialItemState, is_active) == 8);
+static_assert(offsetof(CrimsonRadialItemState, status_text) == 16);
 static_assert(sizeof(CrimsonKnowledgePopupImage) == 32);
 static_assert(alignof(CrimsonKnowledgePopupImage) == 8);
 static_assert(offsetof(CrimsonKnowledgePopupImage, struct_size) == 0);

@@ -168,6 +168,11 @@ int TestRestartRequired() {
     RESTART_CHECK(dismiss());
     RESTART_CHECK(change("startup", crimson::Value(false)));
     model.savePrompt.active = true; model.savePrompt.exitTarget = SavePromptExitTarget::CloseMenu;
+    state.fail = true;
+    RESTART_CHECK(RestartRequiredTestAccess::Leave(controller, 0));
+    RESTART_CHECK(model.savePrompt.active && model.inDetail && registry.HasUnsavedChanges(0));
+    RESTART_CHECK(!model.statusBanner.empty() && !registry.GetActiveDialog());
+    state.fail = false;
     RESTART_CHECK(!RestartRequiredTestAccess::Leave(controller, 0) && dismiss());
     const bool oldAutoSave = HostConfigStore::Instance().GetSnapshot().auto_save;
     HostConfigStore::Instance().UpdateAutoSave(true);

@@ -401,6 +401,7 @@ void UiModel::Rebuild(const std::string& langCode) {
     rows.clear();
     tabActions.clear();
     tabManaged = false;
+    activeModVersion.clear();
     if (!inDetail) {
         // 列表态：确保模组列表元信息已加载
         // List view: ensure mod list metadata is loaded
@@ -591,6 +592,7 @@ void UiModel::Rebuild(const std::string& langCode) {
     activeModIndex = activeIdx;
     activeModName = !mod.mod_name.empty() ? mod.mod_name : mod.fallback_name;
     if (activeModName.empty()) activeModName = mod.mod_id;
+    activeModVersion = mod.mod_version;
 
     // 详情页顶部页签一一对应模组的各 tab
     // Detail-page tabs mirror the mod's tabs one to one

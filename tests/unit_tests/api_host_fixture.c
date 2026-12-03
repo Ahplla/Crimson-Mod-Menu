@@ -2,6 +2,12 @@
 // Simulate invalid negotiation and recovery using the real table supplied by the test process.
 #include "crimson_mod_menu_api.h"
 #include <string.h>
+#include <windows.h>
+
+// 从独立 DLL 调用输入 API，验证主程序 IAT 以外的调用同样被隔离。
+// Call input APIs from an independent DLL to verify isolation beyond the main executable's IAT.
+__declspec(dllexport) SHORT CmmFixture_ReadKeyState(int key) { volatile SHORT value = GetKeyState(key); return value; }
+__declspec(dllexport) BOOL CmmFixture_ReadKeyboardState(PBYTE keys) { volatile BOOL value = GetKeyboardState(keys); return value; }
 static CrimsonModMenuApiV1 source;
 static int mode;
 __declspec(dllexport) void CmmFixture_SetApi(const CrimsonModMenuApiV1* api, int value) { source = *api; mode = value; }

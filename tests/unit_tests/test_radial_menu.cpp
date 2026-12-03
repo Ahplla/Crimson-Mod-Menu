@@ -159,9 +159,10 @@ int TestRadialMenu() {
         const auto ok = [&](CrimsonControlType type) { item.control_type = type; return RadialMenu::IsQuickActionable(section, item); };
         item.options = {"A", "B"};
         RADIAL_CHECK(ok(CRIMSON_CONTROL_TOGGLE) && ok(CRIMSON_CONTROL_BUTTON) && ok(CRIMSON_CONTROL_DROPDOWN) &&
-                     ok(CRIMSON_CONTROL_ENUM_BUTTON) && ok(CRIMSON_CONTROL_SLIDER) && ok(CRIMSON_CONTROL_NUMBER));
+                     ok(CRIMSON_CONTROL_ENUM_BUTTON) && ok(CRIMSON_CONTROL_SLIDER) && ok(CRIMSON_CONTROL_NUMBER) &&
+                     ok(CRIMSON_CONTROL_KEYBIND) && ok(CRIMSON_CONTROL_GAMEPAD_BIND));
         RADIAL_CHECK(!ok(CRIMSON_CONTROL_TEXT) && !ok(CRIMSON_CONTROL_MULTILINE_TEXT) && !ok(CRIMSON_CONTROL_COLOR) &&
-                     !ok(CRIMSON_CONTROL_KEYBIND) && !ok(CRIMSON_CONTROL_GAMEPAD_BIND) && !ok(CRIMSON_CONTROL_LONG_TEXT) &&
+                     !ok(CRIMSON_CONTROL_LONG_TEXT) &&
                      !ok(CRIMSON_CONTROL_CUSTOM_ROW) && !ok(CRIMSON_CONTROL_TABLE) && !ok(CRIMSON_CONTROL_REORDER_ITEM) &&
                      !ok(CRIMSON_CONTROL_EMPTY_ROW) && !ok(CRIMSON_CONTROL_FILE_PATH));
         item.options.clear();
@@ -218,13 +219,24 @@ int TestRadialMenu() {
         auto reg = MakeRegistration(mod);
         RADIAL_CHECK(TestApi().register_mod(&reg));
     }
-    // 首次打开只提供完整菜单入口；注册不会自动加入模组，收藏按用户顺序去重。
-    // The first opening contains only the full-menu entry; registration never adds mods automatically and shortcuts preserve user order.
+    // 首次打开为空，不再占用固定菜单格；按轮盘打开菜单快捷键（Tab / 左摇杆）可请求打开完整菜单。
+    // The first opening is empty with no fixed menu slot; pressing the radial open-menu shortcut requests the full menu.
     {
         RadialMenu empty;
         empty.Open(false, 1);
         empty.Update({}, "eng", ComputeViewportMetrics(1920, 1080), 2);
-        RADIAL_CHECK(empty.Slices().size() == 1 && empty.Slices()[0].kind == RadialSliceKind::Menu);
+        RADIAL_CHECK(empty.Slices().empty());
+        RadialInput openMenu;
+        openMenu.actions = {OverlayAction::RadialOpenMenu};
+        empty.Update(openMenu, "eng", ComputeViewportMetrics(1920, 1080), 3);
+        RADIAL_CHECK(!empty.IsOpen() && empty.ConsumeMenuRequest() && !empty.ConsumeMenuRequest());
+        empty.Reset();
+        // 按住打开后，同帧松开与打开完整菜单必须优先进入菜单。
+        // After hold-to-open, opening the full menu must win over a trigger release in the same frame.
+        empty.Open(true, 4);
+        openMenu.triggerHeld = false;
+        empty.Update(openMenu, "eng", ComputeViewportMetrics(1920, 1080), 5);
+        RADIAL_CHECK(empty.ConsumeMenuRequest());
         empty.Reset();
     }
     for (const auto& mod : mods) RADIAL_CHECK(config.AddRadialEntry({mod.id, "", ""}));
@@ -240,7 +252,7 @@ int TestRadialMenu() {
     radial.Open(true, now);
     RADIAL_CHECK(radial.IsOpen() && radial.IsVisible() && radial.HoldActive());
     RADIAL_CHECK(radial.Update(idle, lang, vp, now));
-    RADIAL_CHECK(radial.Level() == 1 && radial.Slices().size() == 6 && radial.PageCount() == 1);
+    RADIAL_CHECK(radial.Level() == 1 && radial.Slices().size() == 5 && radial.PageCount() == 1);
     RADIAL_CHECK(radial.Slices()[0].title == "Weather Control" && radial.Slices()[0].value == "v2.1.0");
     // 鼠标角度选择与死区取消。
     // Mouse angle selection and deadzone clearing.
@@ -540,8 +552,7 @@ int TestRadialMenu() {
         RadialMenu direct;
         direct.Open(false, now += 1000);
         direct.Update(released, lang, vp, ++now);
-        RADIAL_CHECK(direct.Slices().size() == 2 && direct.Slices()[0].kind == RadialSliceKind::Item &&
-            direct.Slices()[1].kind == RadialSliceKind::Menu);
+        RADIAL_CHECK(direct.Slices().size() == 1 && direct.Slices()[0].kind == RadialSliceKind::Item);
         const bool before = FindRegistered("weather_control", "lock_weather")->current_value.bool_val;
         RadialTestAccess::Hover(direct, 0);
         RadialInput activate;
@@ -554,20 +565,106 @@ int TestRadialMenu() {
         RADIAL_CHECK(FindRegistered("weather_control", "lock_weather")->current_value.bool_val == before && direct.Hovered() == 0);
         RADIAL_CHECK(TestApi().set_item_radial("weather_control", "main", "lock_weather", CRIMSON_RADIAL_HIDE));
         direct.Update(released, lang, vp, ++now);
-        RADIAL_CHECK(direct.Slices().size() == 1 && direct.Slices()[0].kind == RadialSliceKind::Menu);
+        RADIAL_CHECK(direct.Slices().empty());
         RADIAL_CHECK(TestApi().set_item_radial("weather_control", "main", "lock_weather", CRIMSON_RADIAL_ONLY));
         direct.Update(released, lang, vp, ++now);
-        RADIAL_CHECK(direct.Slices().size() == 2 && IndexOf(direct, "lock_weather") == 0);
+        RADIAL_CHECK(direct.Slices().size() == 1 && IndexOf(direct, "lock_weather") == 0);
         RadialTestAccess::Hover(direct, 0);
         RadialInput remove;
         remove.actions = {OverlayAction::RadialRemove};
         direct.Update(remove, lang, vp, ++now);
-        RADIAL_CHECK(config.GetSnapshot().radial_entries.empty() && direct.Slices().size() == 1);
+        RADIAL_CHECK(config.GetSnapshot().radial_entries.empty() && direct.Slices().empty());
         RadialInput add;
         add.actions = {OverlayAction::RadialAdd};
         direct.Update(add, lang, vp, ++now);
         RADIAL_CHECK(!direct.IsOpen() && direct.ConsumeAddRequest() && !direct.ConsumeAddRequest() && direct.ConsumeMenuRequest());
         RADIAL_CHECK(TestApi().set_item_radial("weather_control", "main", "lock_weather", CRIMSON_RADIAL_DEFAULT));
+        // 热键绑定控件支持轮盘触发，按钮与热键支持转换 ON/OFF 开关或多状态渲染与实时更新。
+        // Keybind controls trigger on the wheel, and buttons/keybinds support ON/OFF or multi-state conversion and live state updates.
+        {
+            static int hotkeyTriggers = 0;
+            hotkeyTriggers = 0;
+            RadialMod ext;
+            ext.id = "radial_ext"; ext.name = "Radial Ext"; ext.version = "1.0.0"; ext.author = "Tester";
+            ext.items = {
+                crimson::Keybind("toggle_key", "Toggle Hotkey", "F7"),
+                crimson::GamepadBind("pad_action", "Pad Action", "A"),
+                crimson::Button("mode_btn", "Mode Button", "Cycle"),
+            };
+            ext.Init();
+            auto extReg = MakeRegistration(ext);
+            RADIAL_CHECK(TestApi().register_mod(&extReg));
+            CrimsonHotkeyListener hk{sizeof(hk), nullptr, 0, "main", "toggle_key",
+                [](const CrimsonHotkeyEvent*, void*) { ++hotkeyTriggers; }, nullptr, 0, 1};
+            RADIAL_CHECK(TestApi().set_hotkey_listener("radial_ext", "hk_toggle", &hk));
+
+            const char* toggleLabels[2] = {"Disabled", "Enabled"};
+            CrimsonRadialItemOptions toggleOpts{};
+            toggleOpts.struct_size = sizeof(toggleOpts);
+            toggleOpts.state_mode = CRIMSON_RADIAL_STATE_TOGGLE;
+            toggleOpts.states = toggleLabels;
+            toggleOpts.state_count = 2;
+            toggleOpts.active_state = 1;
+            toggleOpts.is_active = -1;
+            RADIAL_CHECK(TestApi().set_item_radial_options("radial_ext", "main", "toggle_key", &toggleOpts));
+
+            const char* multiLabels[3] = {"Off", "Low", "High"};
+            CrimsonRadialItemOptions multiOpts{};
+            multiOpts.struct_size = sizeof(multiOpts);
+            multiOpts.state_mode = CRIMSON_RADIAL_STATE_MULTI;
+            multiOpts.states = multiLabels;
+            multiOpts.state_count = 3;
+            multiOpts.active_state = 2;
+            multiOpts.is_active = -1;
+            RADIAL_CHECK(TestApi().set_item_radial_options("radial_ext", "main", "mode_btn", &multiOpts));
+
+            RADIAL_CHECK(config.AddRadialEntry({"radial_ext", "main", "toggle_key"}));
+            RADIAL_CHECK(config.AddRadialEntry({"radial_ext", "main", "pad_action"}));
+            RADIAL_CHECK(config.AddRadialEntry({"radial_ext", "main", "mode_btn"}));
+
+            RadialMenu extWheel;
+            extWheel.Open(false, now += 100);
+            extWheel.Update(released, lang, vp, ++now);
+            RADIAL_CHECK(extWheel.Slices().size() == 3);
+            RADIAL_CHECK(extWheel.Slices()[0].optionCount == 2 && extWheel.Slices()[0].optionIndex == 1 &&
+                         extWheel.Slices()[0].checked && extWheel.Slices()[0].value == "Enabled");
+            RADIAL_CHECK(extWheel.Slices()[1].control == CRIMSON_CONTROL_GAMEPAD_BIND && extWheel.Slices()[1].value == "A");
+            RADIAL_CHECK(extWheel.Slices()[2].optionCount == 3 && extWheel.Slices()[2].optionIndex == 2 &&
+                         extWheel.Slices()[2].checked && extWheel.Slices()[2].value == "High");
+
+            RadialTestAccess::Hover(extWheel, 0);
+            RadialInput act;
+            act.actions = {OverlayAction::Activate};
+            extWheel.Update(act, lang, vp, ++now);
+            RADIAL_CHECK(hotkeyTriggers == 1);
+
+            CrimsonRadialItemState nextToggle{};
+            nextToggle.struct_size = sizeof(nextToggle);
+            nextToggle.active_state = 0;
+            nextToggle.is_active = -1;
+            RADIAL_CHECK(TestApi().set_item_radial_state("radial_ext", "main", "toggle_key", &nextToggle));
+
+            CrimsonRadialItemState nextMulti{};
+            nextMulti.struct_size = sizeof(nextMulti);
+            nextMulti.active_state = 0;
+            nextMulti.is_active = -1;
+            RADIAL_CHECK(TestApi().set_item_radial_state("radial_ext", "main", "mode_btn", &nextMulti));
+
+            extWheel.Update(released, lang, vp, ++now);
+            RADIAL_CHECK(!extWheel.Slices()[0].checked && extWheel.Slices()[0].optionIndex == 0 && extWheel.Slices()[0].value == "Disabled");
+            RADIAL_CHECK(!extWheel.Slices()[2].checked && extWheel.Slices()[2].optionIndex == 0 && extWheel.Slices()[2].value == "Off");
+
+            RADIAL_CHECK(TestApi().set_item_radial_options("radial_ext", "main", "toggle_key", nullptr));
+            extWheel.Update(released, lang, vp, ++now);
+            RADIAL_CHECK(extWheel.Slices()[0].optionCount == 0 && !extWheel.Slices()[0].checked && extWheel.Slices()[0].value == "F7");
+
+            extWheel.Reset();
+            config.RemoveRadialEntry({"radial_ext", "main", "toggle_key"});
+            config.RemoveRadialEntry({"radial_ext", "main", "pad_action"});
+            config.RemoveRadialEntry({"radial_ext", "main", "mode_btn"});
+            RADIAL_CHECK(TestApi().unregister_mod("radial_ext"));
+        }
+
         direct.Reset();
         for (const auto& entry : originalEntries) config.AddRadialEntry(entry);
     }
@@ -583,7 +680,7 @@ int TestRadialMenu() {
         RADIAL_CHECK(TestApi().register_mod(&reg));
         radial.Open(false, now);
         radial.Update(released, lang, vp, ++now);
-        RADIAL_CHECK(radial.Slices().size() == 6 && radial.Slices()[0].mod_id == "weather_control");
+        RADIAL_CHECK(radial.Slices().size() == 5 && radial.Slices()[0].mod_id == "weather_control");
         radial.Reset();
         RADIAL_CHECK(TestApi().unregister_mod("CDModMenu"));
         host.items = {crimson::Toggle("General.AutoSave", "Auto-Save on Change", false)};
@@ -592,10 +689,10 @@ int TestRadialMenu() {
         RADIAL_CHECK(TestApi().register_mod(&reg));
         radial.Open(false, now);
         radial.Update(released, lang, vp, ++now);
-        RADIAL_CHECK(radial.Slices().size() == 6 && radial.Slices()[0].mod_id == "weather_control");
+        RADIAL_CHECK(radial.Slices().size() == 5 && radial.Slices()[0].mod_id == "weather_control");
         RADIAL_CHECK(config.AddRadialEntry({"CDModMenu", "", ""}));
         radial.Update(released, lang, vp, ++now);
-        RADIAL_CHECK(radial.Slices().size() == 7 && radial.Slices()[5].mod_id == "CDModMenu");
+        RADIAL_CHECK(radial.Slices().size() == 6 && radial.Slices()[5].mod_id == "CDModMenu");
         RADIAL_CHECK(config.RemoveRadialEntry({"CDModMenu", "", ""}));
         radial.Reset();
         RADIAL_CHECK(TestApi().unregister_mod("CDModMenu"));
@@ -783,7 +880,7 @@ int TestRadialMenu() {
             RADIAL_CHECK(draw("radial-appear-100ms.png"));
             RadialTestAccess::Settle(preview, GetTickCount64());
         }
-        RADIAL_CHECK(preview.IsOpen() && preview.Level() == 1 && preview.Slices().size() == 6);
+        RADIAL_CHECK(preview.IsOpen() && preview.Level() == 1 && preview.Slices().size() == 5);
         // 第二层：恢复完整内容，混合开关、下拉、滑块、按钮并分页。
         // Level 2: restore the full content mixing toggle, dropdown, slider and button with pages.
         for (std::size_t i = 0; i < w.items.size(); ++i) w.items[i].current_value = w.values[i].ToC();

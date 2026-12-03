@@ -75,6 +75,8 @@ void ApplyTableCellStyles(const RegisteredMod& mod, const std::string& tab, Regi
     item.presentation = presentation == mod.item_presentations.end() ? 0u : presentation->second;
     const auto radial = mod.item_radial_flags.find(tab + "\n" + item.key);
     item.radial_flags = radial == mod.item_radial_flags.end() ? 0u : radial->second;
+    const auto radial_cfg = mod.item_radial_configs.find(tab + "\n" + item.key);
+    item.radial_config = radial_cfg == mod.item_radial_configs.end() ? RadialItemConfig{} : radial_cfg->second;
     const auto icon = mod.item_icons.find(tab + "\n" + item.key);
     item.icon = icon == mod.item_icons.end() ? nullptr : icon->second;
     const auto tooltip = mod.item_tooltips.find(tab + "\n" + item.key);
@@ -608,6 +610,7 @@ void ModRegistry::Clear() {
     std::lock_guard<std::mutex> lock(m_mutex);
     RemoveHotkeysLocked(nullptr, released);
     mods.swap(m_mods);
+    m_storedEnableStatesPending = false;
     layers.swap(m_overlay_layers);
     ChartStore::Instance().Clear();
     RemoveToastsLocked(nullptr);
@@ -668,6 +671,7 @@ bool ModRegistry::RegisterMod(const CrimsonModRegistration* reg) {
     mod.enabled = !CanDisableMod(mod.mod_id) || HostConfigStore::Instance().IsModEnabled(mod.mod_id);
 
     std::lock_guard<std::mutex> lock(m_mutex);
+    mod.load_revision = ++m_nextLoadRevision;
     bool replaced = false;
     for (auto& existing : m_mods) {
         if (existing.mod_id == mod.mod_id) {
@@ -755,6 +759,7 @@ void ModRegistry::EnsureModListInfoLoaded(const std::string& lang_code) {
     // Pending entries are collected under the lock, then invoked outside it
     struct Pending {
         std::string mod_id;
+        std::uint64_t load_revision = 0;
         CrimsonModGetInfoFn fn = nullptr;
         void* user_data = nullptr;
     std::shared_ptr<void> callbackModule;
@@ -765,7 +770,7 @@ void ModRegistry::EnsureModListInfoLoaded(const std::string& lang_code) {
         for (const auto& m : m_mods) {
             if (!m.info_loaded || m.info_lang_code != lang_code) {
                 if (m.get_mod_info) {
-                    todo.push_back({ m.mod_id, m.get_mod_info, m.user_data, m.callbackModule });
+                    todo.push_back({ m.mod_id, m.load_revision, m.get_mod_info, m.user_data, m.callbackModule });
                 }
             }
         }
@@ -780,7 +785,8 @@ void ModRegistry::EnsureModListInfoLoaded(const std::string& lang_code) {
             std::string desc = SafeStr(info.mod_description);
             std::lock_guard<std::mutex> lock(m_mutex);
             for (auto& m : m_mods) {
-                if (m.mod_id == p.mod_id) {
+                if (m.mod_id == p.mod_id && m.load_revision == p.load_revision) {
+                    m.load_revision = ++m_nextLoadRevision;
                     if (!name.empty()) m.mod_name = std::move(name);
                     m.mod_description = std::move(desc);
                     m.info_loaded = true;
@@ -821,6 +827,7 @@ std::string ModRegistry::GetModHomepageUrl(const std::string& mod_id, const std:
 // Lazily load a mod's tab list and homepage info per language
 void ModRegistry::EnsureModTabsLoaded(std::size_t mod_index, const std::string& lang_code) {
     std::string mod_id;
+    std::uint64_t load_revision = 0;
     bool has_homepage = false;
     CrimsonModGetTabsFn fn = nullptr;
     CrimsonModGetHomepageFn home_fn = nullptr;
@@ -834,6 +841,7 @@ void ModRegistry::EnsureModTabsLoaded(std::size_t mod_index, const std::string& 
         if (mod_index >= m_mods.size()) return;
         const auto& m = m_mods[mod_index];
         mod_id = m.mod_id;
+        load_revision = m.load_revision;
         has_homepage = m.has_homepage;
         fn = m.get_tabs;
         home_fn = m.get_homepage;
@@ -899,7 +907,8 @@ void ModRegistry::EnsureModTabsLoaded(std::size_t mod_index, const std::string& 
 
     std::lock_guard<std::mutex> lock(m_mutex);
     for (auto& m : m_mods) {
-        if (m.mod_id != mod_id) continue;
+        if (m.mod_id != mod_id || m.load_revision != load_revision) continue;
+        m.load_revision = ++m_nextLoadRevision;
         if (hp_ok) {
             m.homepage = std::move(hp);
             if (!m.homepage.author.empty()) m.mod_author = m.homepage.author;
@@ -919,6 +928,7 @@ void ModRegistry::EnsureModTabsLoaded(std::size_t mod_index, const std::string& 
 // Lazily load one tab's sections/items, validate them, then write back into the cache
 void ModRegistry::EnsureTabContentLoaded(std::size_t mod_index, std::size_t tab_index, const std::string& lang_code) {
     std::string mod_id;
+    std::uint64_t load_revision = 0;
     std::string tab_key;
     CrimsonModGetTabContentFn fn = nullptr;
     void* user_data = nullptr;
@@ -933,6 +943,7 @@ void ModRegistry::EnsureTabContentLoaded(std::size_t mod_index, std::size_t tab_
         if (t.is_homepage || (t.content_loaded && t.loaded_lang_code == lang_code)) return;
         if (!m.get_tab_content) return;
         mod_id = m.mod_id;
+        load_revision = m.load_revision;
         tab_key = t.key;
         fn = m.get_tab_content;
         user_data = m.user_data;
@@ -959,12 +970,13 @@ void ModRegistry::EnsureTabContentLoaded(std::size_t mod_index, std::size_t tab_
     {
         std::lock_guard<std::mutex> lock(m_mutex);
         for (auto& m : m_mods) {
-            if (found || m.mod_id != mod_id) continue;
+            if (found || m.mod_id != mod_id || m.load_revision != load_revision) continue;
             for (auto& t : m.tabs) {
                 if (t.key == tab_key) {
                     for (auto& section : parsed)
                         for (auto& item : section.items) ApplyTableCellStyles(m, tab_key, item);
                     ApplyStoredValues(m, tab_key, parsed, stored.get(), changes);
+                    m.load_revision = ++m_nextLoadRevision;
                     t.sections = std::move(parsed);
                     t.content_loaded = true;
                     t.loaded_lang_code = lang_code;
@@ -988,16 +1000,16 @@ bool ModRegistry::RefreshTab(const std::string& mod_id, const std::string& tab_k
     for (auto& m : m_mods) {
         if (m.mod_id != mod_id) continue;
         if (tab_key.empty()) {
+            m.load_revision = ++m_nextLoadRevision;
             m.tabs_loaded = false;
             m.homepage.loaded = false;
-            for (auto& t : m.tabs) {
-                t.content_loaded = false;
-            }
+            for (auto& t : m.tabs) t.content_loaded = false;
             ++m_revision;
             return true;
         }
         for (auto& t : m.tabs) {
             if (t.key == tab_key) {
+                m.load_revision = ++m_nextLoadRevision;
                 t.content_loaded = false;
                 if (t.is_homepage) m.homepage.loaded = false;
                 ++m_revision;
@@ -1014,6 +1026,7 @@ bool ModRegistry::RefreshTab(const std::string& mod_id, const std::string& tab_k
 void ModRegistry::RefreshModList() {
     std::lock_guard<std::mutex> lock(m_mutex);
     for (auto& m : m_mods) {
+        m.load_revision = ++m_nextLoadRevision;
         m.info_loaded = false;
     }
     ++m_revision;
@@ -1146,12 +1159,87 @@ bool ModRegistry::SetItemRadial(const std::string& mod_id, const std::string& ta
     return false;
 }
 
+bool ModRegistry::SetItemRadialOptions(const std::string& mod_id, const std::string& tab, const std::string& key, const CrimsonRadialItemOptions* options) {
+    constexpr std::uint32_t supported = CRIMSON_RADIAL_HIDE | CRIMSON_RADIAL_PIN | CRIMSON_RADIAL_ONLY;
+    if (!SafeModId(mod_id) || !SafeIniName(tab) || !SafeIniName(key)) return false;
+    std::uint32_t flags = 0;
+    RadialItemConfig cfg;
+    if (options) {
+        if (options->struct_size != sizeof(CrimsonRadialItemOptions)) return false;
+        flags = options->flags;
+        if ((flags & ~supported) || ((flags & CRIMSON_RADIAL_HIDE) && (flags & CRIMSON_RADIAL_ONLY))) return false;
+        if (options->state_mode > CRIMSON_RADIAL_STATE_MULTI) return false;
+        if (options->is_active < -1 || options->is_active > 1) return false;
+        cfg.state_mode = options->state_mode;
+        cfg.is_active = options->is_active;
+        if (cfg.state_mode == CRIMSON_RADIAL_STATE_MULTI) {
+            if (!options->states || options->state_count == 0 || options->state_count > 64u) return false;
+            cfg.states.reserve(options->state_count);
+            for (std::uint32_t i = 0; i < options->state_count; ++i) {
+                if (!options->states[i]) return false;
+                cfg.states.emplace_back(options->states[i]);
+            }
+            cfg.active_state = std::clamp(options->active_state, 0, static_cast<std::int32_t>(cfg.states.size() - 1));
+        } else if (cfg.state_mode == CRIMSON_RADIAL_STATE_TOGGLE) {
+            if (options->state_count != 0 && (options->state_count != 2 || !options->states)) return false;
+            if (options->state_count == 2) {
+                if (!options->states[0] || !options->states[1]) return false;
+                cfg.states = {options->states[0], options->states[1]};
+            }
+            cfg.active_state = options->active_state != 0 ? 1 : 0;
+        }
+    }
+    std::lock_guard<std::mutex> lock(m_mutex);
+    for (auto& mod : m_mods) if (mod.mod_id == mod_id) {
+        const auto id = tab + "\n" + key;
+        if (flags) mod.item_radial_flags[id] = flags; else mod.item_radial_flags.erase(id);
+        if (cfg.state_mode != CRIMSON_RADIAL_STATE_NONE) mod.item_radial_configs[id] = cfg;
+        else mod.item_radial_configs.erase(id);
+        for (auto& page : mod.tabs) if (page.key == tab)
+            for (auto& section : page.sections) for (auto& item : section.items)
+                if (item.key == key) {
+                    item.radial_flags = flags;
+                    item.radial_config = cfg;
+                }
+        ++m_revision;
+        return true;
+    }
+    return false;
+}
+
+bool ModRegistry::SetItemRadialState(const std::string& mod_id, const std::string& tab, const std::string& key, const CrimsonRadialItemState* state) {
+    if (!SafeModId(mod_id) || !SafeIniName(tab) || !SafeIniName(key) || !state ||
+        state->struct_size != sizeof(CrimsonRadialItemState) ||
+        state->is_active < -1 || state->is_active > 1) return false;
+    std::lock_guard<std::mutex> lock(m_mutex);
+    for (auto& mod : m_mods) if (mod.mod_id == mod_id) {
+        const auto id = tab + "\n" + key;
+        auto& cfg = mod.item_radial_configs[id];
+        if (cfg.state_mode == CRIMSON_RADIAL_STATE_NONE) cfg.state_mode = CRIMSON_RADIAL_STATE_TOGGLE;
+        if (cfg.state_mode == CRIMSON_RADIAL_STATE_MULTI && !cfg.states.empty()) {
+            cfg.active_state = std::clamp(state->active_state, 0, static_cast<std::int32_t>(cfg.states.size() - 1));
+        } else {
+            cfg.active_state = state->active_state != 0 ? 1 : 0;
+        }
+        cfg.is_active = state->is_active;
+        cfg.status_text = state->status_text ? state->status_text : "";
+        for (auto& page : mod.tabs) if (page.key == tab)
+            for (auto& section : page.sections) for (auto& item : section.items)
+                if (item.key == key) item.radial_config = cfg;
+        ++m_revision;
+        return true;
+    }
+    return false;
+}
+
 bool IsRadialControlSupported(const RegisteredItem& item) noexcept {
     if (item.read_only) return false;
     switch (item.control_type) {
         case CRIMSON_CONTROL_TOGGLE:
         case CRIMSON_CONTROL_SLIDER:
-        case CRIMSON_CONTROL_NUMBER: return true;
+        case CRIMSON_CONTROL_NUMBER:
+        case CRIMSON_CONTROL_KEYBIND:
+        case CRIMSON_CONTROL_GAMEPAD_BIND: return true;
         case CRIMSON_CONTROL_BUTTON: return item.confirm_message.empty();
         case CRIMSON_CONTROL_DROPDOWN:
         case CRIMSON_CONTROL_ENUM_BUTTON: return !item.options.empty();
@@ -1588,7 +1676,14 @@ bool ModRegistry::InteractWithItem(std::size_t mod_index,
             // 按钮：只触发点击回调，不改变值
             // Button: fires click callbacks only, value unchanged
             case CRIMSON_CONTROL_BUTTON:
+                if (delta_direction != 0) return false;
                 trigger_button = true;
+                break;
+            // 热键/手柄绑定：从轮盘激活时触发关联热键监听
+            // Keybind/gamepad-bind: triggers associated hotkey listeners when activated from the wheel
+            case CRIMSON_CONTROL_KEYBIND:
+            case CRIMSON_CONTROL_GAMEPAD_BIND:
+                if (delta_direction != 0) return false;
                 break;
             // 原生排序项：方向键调整次序，点击激活切换开关状态
             // Native reorder item: arrow keys adjust order, click/activate toggles switch state
@@ -1625,6 +1720,9 @@ bool ModRegistry::InteractWithItem(std::size_t mod_index,
         // 锁已释放，按本次交互的键重新校验，期间被替换的条目不会收到激活事件。
         // The lock was released, so re-verify by this interaction's keys; an item replaced meanwhile gets no activation.
         NotifyItemActivated(mod_index, tab_index, section_index, item_index, mod_id.c_str(), tab_key.c_str(), item_key.c_str());
+        if (ctrlType == CRIMSON_CONTROL_KEYBIND || ctrlType == CRIMSON_CONTROL_GAMEPAD_BIND) {
+            TriggerItemHotkey(mod_id, tab_key, item_key);
+        }
     }
     // 触发按钮：先 Mod 自身的 on_button_clicked，再注册中心登记的回调
     // Fire button: the mod's own on_button_clicked first, then the registry-registered handler
@@ -2021,6 +2119,7 @@ bool ModRegistry::DiscardModChanges(std::size_t mod_index, const char* expected_
         mod.persist_reset_tabs.clear();
         for (auto& tab : mod.tabs) {
             if (!tab.is_homepage && !mod.managed_tabs.contains(tab.key)) {
+                mod.load_revision = ++m_nextLoadRevision;
                 tab.content_loaded = false;
                 tab.sections.clear();
             }
@@ -2045,6 +2144,7 @@ bool ModRegistry::UpdateTabs(const std::string& mod_id) {
     std::lock_guard<std::mutex> lock(m_mutex);
     for (auto& mod : m_mods) {
         if (mod.mod_id == mod_id) {
+            mod.load_revision = ++m_nextLoadRevision;
             mod.tabs_loaded = false;
             ++m_revision;
             return true;
@@ -2072,6 +2172,7 @@ bool ModRegistry::UpdateTabContent(const std::string& mod_id, const std::string&
         if (mod.mod_id != mod_id) continue;
         for (auto& tab : mod.tabs) {
             if (tab.key == tab_key) {
+                mod.load_revision = ++m_nextLoadRevision;
                 if (new_content) {
                     for (auto& section : parsed)
                         for (auto& item : section.items) ApplyTableCellStyles(mod, tab_key, item);
@@ -2360,6 +2461,7 @@ void ModRegistry::InvalidateHostOverlaysTabLocked() {
         if (m.mod_id != "CDModMenu") continue;
         for (auto& t : m.tabs) {
             if (t.key == "Overlays") {
+                m.load_revision = ++m_nextLoadRevision;
                 t.content_loaded = false;
                 break;
             }

@@ -145,12 +145,30 @@ int TestHostPersistence() {
     auto& registry = ModRegistry::Instance();
     store.Clear();
     store.SetDirectory(dir.wstring());
-    const auto file = dir / L"persist_test.ini";
-    PERSIST_CHECK(std::filesystem::path(store.PathFor(kModId)) == file);
-    PERSIST_CHECK(std::filesystem::path(store.PathFor("con")).filename() == L"~con.ini");
-    PERSIST_CHECK(std::filesystem::path(store.PathFor("LPT1")).filename() == L"~LPT1.ini");
+    const std::filesystem::path file(store.PathFor(kModId));
+    PERSIST_CHECK(file.parent_path() == dir);
     PERSIST_CHECK(store.PathFor("con") != store.PathFor("_con"));
-    PERSIST_CHECK(std::filesystem::path(store.PathFor("CONSOLE")).filename() == L"CONSOLE.ini");
+    PERSIST_CHECK(_wcsicmp(store.PathFor("CaseIdentity").c_str(), store.PathFor("caseidentity").c_str()) != 0);
+    std::filesystem::create_directories(dir);
+    const auto high = OwnedSettingValue::FromC(crimson::Value(31));
+    const auto low = OwnedSettingValue::FromC(crimson::Value(47));
+    PERSIST_CHECK(store.Save("CaseIdentity", {{"main", "value", high}}, {}));
+    PERSIST_CHECK(store.Save("caseidentity", {{"main", "value", low}}, {}));
+    store.Clear();
+    OwnedSettingValue restored;
+    PERSIST_CHECK(store.GetValue("CaseIdentity", "main", "value", restored) && restored.int_val == 31);
+    PERSIST_CHECK(store.GetValue("caseidentity", "main", "value", restored) && restored.int_val == 47);
+    // 旧文件只属于大小写完全匹配的 ID；另一个 ID 的保存不能覆盖它。
+    // A legacy file belongs only to the exact-case ID; saving another ID must not overwrite it.
+    WriteAll(dir / L"LegacyCase.ini", "[main]\r\nvalue=i:31\r\n");
+    PERSIST_CHECK(!store.GetValue("legacycase", "main", "value", restored));
+    PERSIST_CHECK(store.GetValue("LegacyCase", "main", "value", restored) && restored.int_val == 31);
+    PERSIST_CHECK(store.Save("legacycase", {{"main", "value", low}}, {}));
+    PERSIST_CHECK(store.Save("LegacyCase", {{"main", "value", high}}, {}));
+    store.Clear();
+    PERSIST_CHECK(store.GetValue("LegacyCase", "main", "value", restored) && restored.int_val == 31);
+    PERSIST_CHECK(store.GetValue("legacycase", "main", "value", restored) && restored.int_val == 47);
+    store.Clear();
 
     // 编码层：每种类型往返，字符串含分隔符、换行、反斜杠、首尾空格、Unicode 与非法 UTF-8。
     // Encoding layer: every type round-trips, strings include delimiters, line breaks, backslashes, edge spaces, Unicode and invalid UTF-8.
@@ -193,7 +211,7 @@ int TestHostPersistence() {
     // 已有文件：未加载页签、未知键与注释必须在合并后保留。
     // Existing file: unloaded tabs, unknown keys and comments must survive the merge.
     std::filesystem::create_directories(dir);
-    WriteAll(file, "; my note\r\n[general]\r\nlegacy=i:5\r\n\r\n[extra]\r\nlevel=i:7\r\nmotto=s:keep = me; ok\r\n");
+    WriteAll(dir / L"persist_test.ini", "; my note\r\n[general]\r\nlegacy=i:5\r\n\r\n[extra]\r\nlevel=i:7\r\nmotto=s:keep = me; ok\r\n");
     PERSIST_CHECK(TestApi().enable_host_persistence(kModId, CRIMSON_HOST_PERSISTENCE_DEFAULT) == 1);
     PERSIST_CHECK(store.IsEnabled(kModId));
     PERSIST_CHECK(TestApi().get_stored_value(kModId, "extra", "level", &out, nullptr, 0, nullptr) == 1 && out.int_val == 7);
@@ -230,7 +248,7 @@ int TestHostPersistence() {
         PERSIST_CHECK(content.find("count=i:7") != std::string::npos);
         PERSIST_CHECK(content.find("tint=c:0A141E28") != std::string::npos);
         PERSIST_CHECK(content.find("locked=") == std::string::npos && content.find("run=") == std::string::npos);
-        PERSIST_CHECK(!std::filesystem::exists(dir / L"persist_test.ini.tmp"));
+        PERSIST_CHECK(!std::filesystem::exists(std::filesystem::path(file.wstring() + L".tmp")));
     }
 
     // 新会话：菜单从未打开、模组尚未注册时即可读取全部类型。

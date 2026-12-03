@@ -20,7 +20,8 @@ std::shared_ptr<ToastRequest> MakeToast(const std::string& mod_id, const Crimson
     // The previous 40-byte structure stays valid; the subtitle is read only with the extended size.
     if (!source || (source->struct_size != sizeof(CrimsonToast) && source->struct_size != CRIMSON_TOAST_BYTES_V1)) return {};
     const bool extended = source->struct_size == sizeof(CrimsonToast);
-    const CrimsonToast value = *source;
+    CrimsonToast value{};
+    std::memcpy(&value, source, extended ? sizeof(value) : CRIMSON_TOAST_BYTES_V1);
     if (value.style > CRIMSON_TOAST_EVENT || value.reserved || !value.duration_ms || value.duration_ms > 60000 ||
         value.fade_in_ms > 60000 || value.fade_out_ms > 60000) return {};
     auto request = std::make_shared<ToastRequest>();

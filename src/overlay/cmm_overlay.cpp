@@ -109,6 +109,7 @@ void Overlay::FinishRadialClose() {
 // Dialogs do not toggle the menu; reuse hook isolation and window-thread cursor restoration.
 void Overlay::PrepareDialogs() {
     auto& registry = ModRegistry::Instance();
+    registry.DispatchStoredModEnabledStates();
     registry.DispatchDialogResults();
     const bool active = registry.GetActiveDialog() != nullptr || OverlayRenderer::Instance().Controller().HasDialogVisual();
     OverlayInput::Instance().SetMenuOpen(IsOpen() || IsClosing() || active || IsRadialVisible());

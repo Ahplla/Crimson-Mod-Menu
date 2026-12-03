@@ -22,6 +22,7 @@
 #include <iterator>
 #include <string>
 #include <vector>
+#include <thread>
 
 namespace cmm::ui {
 struct ModEnablerTestAccess {
@@ -38,11 +39,13 @@ namespace {
 struct EnableEvents {
     int calls = 0;
     int last = -1;
+    DWORD thread = 0;
 };
 void RecordEnabled(void* user, int enabled) {
     auto& events = *static_cast<EnableEvents*>(user);
     ++events.calls;
     events.last = enabled;
+    events.thread = GetCurrentThreadId();
 }
 void RecordHotkey(const CrimsonHotkeyEvent*, void* user) { ++*static_cast<int*>(user); }
 void CountDraw(const char*, const CrimsonOverlayRenderContext*, void* user) { ++*static_cast<int*>(user); }
@@ -242,9 +245,13 @@ int TestModEnabler() {
     ENABLE_CHECK(RegisterNamed("gamma", "Gamma") && registry.IsModEnabled("gamma"));
     ENABLE_CHECK(CrimsonModMenu_SetEnabledListener("gamma", &RecordEnabled, &gammaEvents, 0));
     config.UpdateModEnabled("gamma", false);
-    registry.ApplyStoredModEnabledStates();
-    registry.ApplyStoredModEnabledStates();
+    std::thread startup([&] { registry.ApplyStoredModEnabledStates(); registry.ApplyStoredModEnabledStates(); });
+    startup.join();
+    ENABLE_CHECK(gammaEvents.calls == 0);
+    registry.DispatchStoredModEnabledStates();
+    registry.DispatchStoredModEnabledStates();
     ENABLE_CHECK(!registry.IsModEnabled("gamma") && gammaEvents.calls == 1 && gammaEvents.last == 0);
+    ENABLE_CHECK(gammaEvents.thread == GetCurrentThreadId());
     ENABLE_CHECK(TestApi().unregister_mod("gamma"));
 
     // 8. 模组列表：禁用行变暗并带徽章，不能进入设置页；R / 按键提示点击切换，标签随状态变化。

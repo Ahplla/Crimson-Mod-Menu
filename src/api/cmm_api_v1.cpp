@@ -4,6 +4,7 @@
 #include "cmm_api_versions.h"
 #include "cmm_api_guard.h"
 #include "mod_discovery/cmm_registry.h"
+#include "mod_discovery/cmm_control_values.h"
 #include "core/cmm_log.h"
 #include "overlay/cmm_overlay.h"
 #include "overlay/cmm_overlay_text.h"
@@ -192,6 +193,16 @@ int SetItemRadial(const char* mod, const char* tab, const char* item, uint32_t f
     if (!mod || !tab || !item) return 0;
     try { return cmm::ModRegistry::Instance().SetItemRadial(mod, tab, item, flags) ? 1 : 0; } catch (...) { return 0; }
 }
+// 轮盘条目配置与运行时状态更新在返回前复制所有文本；校验失败返回 0。
+// Radial item options and runtime state updates copy all strings before returning; invalid inputs return 0.
+int SetItemRadialOptions(const char* mod, const char* tab, const char* item, const CrimsonRadialItemOptions* options) {
+    if (!mod || !tab || !item) return 0;
+    try { return cmm::ModRegistry::Instance().SetItemRadialOptions(mod, tab, item, options) ? 1 : 0; } catch (...) { return 0; }
+}
+int SetItemRadialState(const char* mod, const char* tab, const char* item, const CrimsonRadialItemState* state) {
+    if (!mod || !tab || !item || !state) return 0;
+    try { return cmm::ModRegistry::Instance().SetItemRadialState(mod, tab, item, state) ? 1 : 0; } catch (...) { return 0; }
+}
 int SetItemIcon(const char* mod, const char* tab, const char* item, const CrimsonItemIcon* icon) {
     if (!mod || !tab || !item) return 0;
     try { return cmm::ModRegistry::Instance().SetItemIcon(mod, tab, item, icon); } catch (...) { return 0; }
@@ -369,13 +380,23 @@ const CrimsonModMenuApiV1 kApiV1 = {
                 cmm::ModRegistry::Instance().OpenCustomPage(mod, page, &options->callbacks, options->user_data, options->flags) ? 1 : 0;
         });
     },
-    &CrimsonModMenu_IsModEnabled,
-    &CrimsonModMenu_SetEnabledListener,
+    [](const char* mod) {
+        return cmm::api::Guarded("IsModEnabled", -1, [&] {
+            return mod && cmm::SafeModId(mod) ? (cmm::ModRegistry::Instance().IsModEnabled(mod) ? 1 : 0) : -1;
+        });
+    },
+    [](const char* mod, CrimsonModEnabledChangedFn callback, void* user, uint32_t flags) {
+        return cmm::api::Guarded("SetEnabledListener", 0, [&] {
+            return mod && cmm::ModRegistry::Instance().SetModEnabledListener(mod, callback, user, flags) ? 1 : 0;
+        });
+    },
     [](const char* mod, CrimsonModDiscardChangesFn callback, void* user) {
         return cmm::api::Guarded("SetDiscardCallback", 0, [&] {
             return mod && cmm::ModRegistry::Instance().SetDiscardCallback(mod, callback, user) ? 1 : 0;
         });
     },
+    &SetItemRadialOptions,
+    &SetItemRadialState,
 };
 }
 

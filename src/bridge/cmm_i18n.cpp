@@ -338,7 +338,7 @@ constexpr BuiltinL10nRow kBuiltinRows[] = {
         {
             "Toggle", "切换开关", "切換開關", "전환", "切替",
             "Umschalten", "Basculer", "Alternar", "Alternar", "Alternar",
-            "Переключить", "Attiva/Disattiva", "Przełącz", "Değiştir", "تبديل"
+            "Переключить", "Attiva & Disattiva", "Przełącz", "Değiştir", "تبديل"
         }
     },
     {
@@ -370,7 +370,7 @@ constexpr BuiltinL10nRow kBuiltinRows[] = {
         {
             "Shift", "大小写", "大小寫", "대소문자", "大文字",
             "Umschalt", "Maj", "Mayús", "Mayús", "Maiúsc.",
-            "Регистр", "Maiusc", "Shift", "Büyük/Küçük", "حالة الأحرف"
+            "Регистр", "Maiusc", "Shift", "Büyük & Küçük", "حالة الأحرف"
         }
     },
     {
@@ -419,6 +419,14 @@ constexpr BuiltinL10nRow kBuiltinRows[] = {
             "  Hex (#RRGGBBAA)", "  十六进制 (Hex)", "  十六進位 (Hex)", "  16진수 (Hex)", "  16進数 (Hex)",
             "  Hex (#RRGGBBAA)", "  Hex (#RRGGBBAA)", "  Hex (#RRGGBBAA)", "  Hex (#RRGGBBAA)", "  Hex (#RRGGBBAA)",
             "  Hex (#RRGGBBAA)", "  Hex (#RRGGBBAA)", "  Hex (#RRGGBBAA)", "  Hex (#RRGGBBAA)", "  Hex (#RRGGBBAA)"
+        }
+    },
+    {
+        "cmm_status_save_failed",
+        {
+            "Could not save settings. Please try again.", "设置保存失败，请重试。", "設定儲存失敗，請重試。", "설정을 저장하지 못했습니다. 다시 시도하세요.", "設定を保存できませんでした。もう一度お試しください。",
+            "Einstellungen konnten nicht gespeichert werden. Bitte erneut versuchen.", "Impossible d’enregistrer les paramètres. Réessayez.", "No se pudieron guardar los ajustes. Inténtalo de nuevo.", "No se pudieron guardar los ajustes. Inténtalo de nuevo.", "Não foi possível salvar as configurações. Tente novamente.",
+            "Не удалось сохранить настройки. Повторите попытку.", "Impossibile salvare le impostazioni. Riprova.", "Nie udało się zapisać ustawień. Spróbuj ponownie.", "Ayarlar kaydedilemedi. Lütfen tekrar deneyin.", "تعذر حفظ الإعدادات. يرجى المحاولة مرة أخرى."
         }
     },
     {
@@ -640,6 +648,10 @@ constexpr BuiltinL10nRow kBuiltinRows[] = {
     {
         "cmm_file_invalid_name",
         { "Enter a valid file name.", "请输入有效的文件名。", "請輸入有效的檔案名稱。", "유효한 파일 이름을 입력하세요.", "有効なファイル名を入力してください。", "Gültigen Dateinamen eingeben.", "Saisissez un nom de fichier valide.", "Introduce un nombre válido.", "Introduce un nombre válido.", "Insira um nome de arquivo válido.", "Введите допустимое имя файла.", "Inserisci un nome valido.", "Wpisz prawidłową nazwę pliku.", "Geçerli bir dosya adı girin.", "أدخل اسم ملف صالحًا." }
+    },
+    {
+        "cmm_file_loading",
+        { "Loading...", "正在加载…", "正在載入…", "불러오는 중...", "読み込み中…", "Wird geladen...", "Chargement...", "Cargando...", "Cargando...", "Carregando...", "Загрузка...", "Caricamento...", "Wczytywanie...", "Yükleniyor...", "جارٍ التحميل..." }
     },
     {
         "cmm_file_unavailable",

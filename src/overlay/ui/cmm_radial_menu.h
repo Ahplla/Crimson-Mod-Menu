@@ -23,7 +23,7 @@ namespace cmm::ui {
 
 // 扇区种类
 // Slice kind
-enum class RadialSliceKind : std::uint8_t { Mod, Item, Menu };
+enum class RadialSliceKind : std::uint8_t { Mod, Item };
 
 // 单个扇区：保存身份键，应用修改时按身份重新查找，避免轮盘打开期间目标变化。
 // One slice: keeps identity keys and re-resolves them at apply time, since the target may change while the ring is open.

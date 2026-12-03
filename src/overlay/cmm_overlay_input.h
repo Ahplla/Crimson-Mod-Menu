@@ -90,7 +90,10 @@ enum class OverlayAction : std::uint16_t {
     // 通过完整模组菜单添加轮盘快捷项，或移除选中的快捷项。
     // Add a radial shortcut through the full mod menu, or remove the selected shortcut.
     RadialAdd,
-    RadialRemove
+    RadialRemove,
+    // 轮盘模式下按简单快捷键（如 Tab / 左摇杆按下）直接打开完整模组菜单。
+    // Open the full mod menu directly from the radial wheel via a dedicated shortcut (Tab / Left Stick click).
+    RadialOpenMenu
 };
 
 // 鼠标状态快照（由窗口消息采集，供 UI 每帧消费并清空事件位）
