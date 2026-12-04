@@ -13,7 +13,7 @@ The normal mod menu also offers Add to Wheel for eligible selections (automatica
 
 Mod authors choose which controls can appear in the wheel. Controls restricted to the wheel are available in the selection flow. A control excluded from the wheel cannot be added.
 
-Select a shortcut on the outer wheel and use Remove, Delete on the keyboard or Y on the controller, to remove it. Removing a shortcut preserves the mod and its setting value.
+Select a shortcut on the outer wheel and use Remove, T on the keyboard or Y on the controller, to remove it. The keyboard key matches the mod menu, where T also toggles a wheel entry: with an entry highlighted the wheel removes it, and with nothing highlighted the same key opens the full menu to add one. Delete on the keyboard no longer removes wheel entries and stays assigned to clearing searches. Removing a shortcut preserves the mod and its setting value.
 
 ## Open and navigate
 
@@ -64,7 +64,7 @@ Unavailable shortcuts remain stored so a temporarily missing mod can return with
 
 ## Control placement for mod authors
 
-Use set_item_radial in the single CrimsonModMenuApiV1 function table returned by CrimsonModMenu_GetApi. Each call applies independently to one mod_id, tab_key and item_key. Product version, API version and registration ABI are separate; this option does not require a registration ABI change.
+Use Mod::SetItemRadial. It reaches set_item_radial inside the single version 1 function table that Client::Connect negotiates. Each call applies independently to one tab and item of the mod. Product version, API version and registration ABI are separate; this option does not require a registration ABI change.
 
 | Flag | Value | Behavior |
 | --- | --- | --- |
@@ -75,28 +75,28 @@ Use set_item_radial in the single CrimsonModMenuApiV1 function table returned by
 
 PIN can accompany HIDE or ONLY. HIDE and ONLY together are invalid. Controls the wheel cannot operate keep their menu fallback when marked ONLY. Changing placement grants eligibility; it never adds a shortcut automatically.
 
-Check CRIMSON_API_HAS(api, set_item_radial) before calling. Hosts without this member retain ordinary menu access. A host with the member can still reject a flag it does not support, so check the return value. Zero means invalid identifiers, unsupported or conflicting flags, or an unregistered mod; one means accepted. The host copies the identifiers before returning. Placement can be set after registration and before content loads, survives content refreshes and ends when the mod unregisters.
+No capability check is needed before the call: the client returns false when an older host omits the operation. Hosts without this member retain ordinary menu access. A host with the member can still reject a flag it does not support, so check the return value. False means invalid identifiers, unsupported or conflicting flags, or an unregistered mod; true means accepted. The host copies the identifiers before returning. Placement can be set after registration and before content loads, survives content refreshes and ends when the mod unregisters.
 
-The following helper is intended for a mod that has already registered its controls and validated the API table:
+The following helper is intended for a mod that has already connected its client and registered its controls:
 
-```c
-static int configure_control_placement(const CrimsonModMenuApiV1* api)
-{
-    if (!api || !CRIMSON_API_HAS((*api), set_item_radial)) return 0;
-    if (!api->set_item_radial("my_mod", "general", "enabled",
-                              CRIMSON_RADIAL_DEFAULT)) return 0;
-    if (!api->set_item_radial("my_mod", "general", "diagnostics",
-                              CRIMSON_RADIAL_HIDE)) return 0;
-    if (!api->set_item_radial("my_mod", "general", "quick_action",
-                              CRIMSON_RADIAL_ONLY)) return 0;
-    return 1;
+```cpp
+#include "crimson_mod_menu.hpp"
+
+crimson::Client client;
+crimson::Mod mod(client, "my_mod");
+
+bool ConfigureControlPlacement() {
+    if (!mod.SetItemRadial("general", "enabled", CRIMSON_RADIAL_DEFAULT)) return false;
+    if (!mod.SetItemRadial("general", "diagnostics", CRIMSON_RADIAL_HIDE)) return false;
+    if (!mod.SetItemRadial("general", "quick_action", CRIMSON_RADIAL_ONLY)) return false;
+    return true;
 }
 ```
 
 ## Stateful buttons and hotkey controls
 
-Buttons, keybinds and gamepad binds can be presented as ON & OFF switches or multi-state controls on the wheel using set_item_radial_options and updated from any thread with set_item_radial_state.
+Buttons, keybinds and gamepad binds can be presented as ON & OFF switches or multi-state controls on the wheel using Mod::SetItemRadialOptions, and updated from any thread with Mod::SetItemRadialState. Mod::SetItemRadialToggle and Mod::SetItemRadialMultiState configure the common cases directly.
 
-Use CRIMSON_RADIAL_STATE_TOGGLE to render ON & OFF (or two custom labels) with two selection dots and sector highlight, or CRIMSON_RADIAL_STATE_MULTI with a state label array to render the active state label and selection dots. Call set_item_radial_state whenever your mod's underlying state changes to update the active index, sector highlight override or status label without rebuilding tabs. Pass nullptr to set_item_radial_options to restore default native display.
+Use CRIMSON_RADIAL_STATE_TOGGLE to render ON & OFF (or two custom labels) with two selection dots and sector highlight, or CRIMSON_RADIAL_STATE_MULTI with a state label array to render the active state label and selection dots. Call Mod::SetItemRadialState whenever your mod's underlying state changes to update the active index, sector highlight override or status label without rebuilding tabs. Mod::SetItemRadialToggleState and Mod::SetItemRadialMultiStateIndex cover the toggle and multi-state cases. Pass nullptr to Mod::SetItemRadialOptions to restore default native display.
 
 The mod still owns initialization, callback state, configuration loading and saving, and cleanup. Load persisted values before exposing controls, keep callback data alive through unregistration, and perform state changes and error handling in the same callbacks used by the full menu. Registration must succeed before this helper runs. On failure, retain ordinary access and report the unavailable placement to the user through the mod's normal diagnostics. Unregister and wait for callbacks to finish before releasing state or unloading. See [Quickstart](Quickstart.md) for the complete integration workflow.

@@ -47,6 +47,22 @@ CrimsonModOverlayRenderFn receives layer_id, ctx, and user_data. Draw during thi
 
 Overlay dimensions use screen pixels. Custom menu pages use the virtual coordinate system described in [Pages](Pages.md). Use the dimensions of the callback that performs the drawing.
 
+## Frame identity and timing
+
+The host advances one presented frame index for each frame it presents, and reads a performance counter immediately before the game's Present call. get_overlay_frame_info exposes that information so a layer can align its drawing with game content in the same frame, or derive a frame rate, without guessing pipeline latency.
+
+| CrimsonOverlayFrameInfo field | Meaning |
+| --- | --- |
+| struct_size | Set to sizeof(CrimsonOverlayFrameInfo) before the call |
+| frame_index | Monotonic presented frame index, an equal value means the same frame |
+| present_qpc | Performance counter value read before this frame's Present call |
+| qpc_frequency | Clock frequency for converting counter deltas into seconds |
+| frame_seconds | Interval since the previous Present, zero when it cannot be measured |
+
+Set struct_size before calling, and check CRIMSON_API_HAS(api, get_overlay_frame_info) for hosts that predate this member. A result of 1 means the fields were filled.
+
+Two rules keep alignment predictable. Content that matches a HUD element should be drawn from the state that belongs to the current frame_index, never from an interpolated history, because both the layer and the game scene reach the screen through the same presented frame. A layer should also tolerate a dropped frame: when the host cannot compose a frame, the callback for that frame is skipped rather than delayed, so frame_index can advance by more than one between two draws.
+
 ## Input and visibility
 
 Overlay callbacks provide drawing access while gameplay input remains with the game. Use a custom page for interactive editing. menu_open lets a layer adapt its content while the settings menu is visible.

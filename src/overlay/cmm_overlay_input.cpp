@@ -2262,7 +2262,10 @@ bool OverlayInput::HandleWin32Message(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                 case VK_RETURN: if (!isRepeat) PushAction(OverlayAction::Activate); return true;
                 case VK_TAB:
                     return true;
-                case 'T':       if (!isRepeat) PushAction(IsRadialActive() ? OverlayAction::RadialAdd : OverlayAction::EditPath); return true;
+                // 轮盘内 T 与模组菜单一致：悬停条目时删除，否则打开菜单添加；菜单内仍是编辑目录路径。
+                // Inside the wheel T matches the mod menu: delete the hovered entry or open the menu to add one;
+                // inside the menu it still edits the directory path.
+                case 'T':       if (!isRepeat) PushAction(IsRadialActive() ? OverlayAction::RadialAddOrRemove : OverlayAction::EditPath); return true;
                 case 'H':       if (!isRepeat) PushAction(OverlayAction::OpenModHomepage); return true;
                 case VK_SPACE:  if (!isRepeat) PushAction(OverlayAction::SaveSettings); return true;
                 // 搜索快捷键：V 键或 Ctrl+F（单键无冲突，底部按键提示栏直接展示）
@@ -2281,9 +2284,9 @@ bool OverlayInput::HandleWin32Message(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                 // 对齐游戏 SettingViewUiCommonY：键盘为 R（手柄为 Y）
                 // Aligned with the game's SettingViewUiCommonY: R on keyboard (Y on gamepad)
                 case 'R':       if (!isRepeat) PushAction(OverlayAction::ResetDefault); return true;
-                // Del 清空选择器搜索，不复用恢复默认值动作。
-                // Del clears picker searches without reusing the reset-defaults action.
-                case VK_DELETE: if (!isRepeat) PushAction(IsRadialActive() && !ModRegistry::Instance().GetActiveDialog() ? OverlayAction::RadialRemove : OverlayAction::ClearSearch); return true;
+                // Del 只清空选择器搜索：轮盘条目改由 T 删除，与模组菜单保持一致。
+                // Del only clears picker searches; wheel entries are deleted with T, matching the mod menu.
+                case VK_DELETE: if (!isRepeat) PushAction(OverlayAction::ClearSearch); return true;
                 default:        break;
             }
             return false;

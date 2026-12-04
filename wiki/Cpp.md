@@ -23,6 +23,51 @@ Client::Connect accepts an optional HMODULE. It negotiates once for all features
 
 PlaySound and DrawText remain available as compatibility aliases. Prefer PlayUiSound and DrawOverlayText in new integrations to avoid Windows macro name collisions.
 
+## Waiting for the host and detecting an installation
+
+Two questions look alike and must stay separate. Installation asks whether CrimsonModMenu.asi exists beside the game executable. Loading asks whether the host module is present in the process right now. A mod can be installed and not loaded, and the module handle alone cannot tell that state apart from a missing installation.
+
+| Operation | Result and default |
+| --- | --- |
+| IsHostLoaded | True while the host module is present in the process; no file access |
+| IsInstalled | True when the module is loaded, or when CrimsonModMenu.asi exists beside the game executable |
+| WaitForHost | Polls for the host and returns true on load; 15 seconds by default, or the budget you pass |
+| RequireHost | Waits, then shows the prompt that matches the installation state, and returns false so the caller stops loading |
+| kHostWaitDefault | 15 seconds, the budget used by WaitForHost and RequireHost |
+| kHostWaitPoll | 50 milliseconds between polls |
+
+Fifteen seconds is chosen from measured loading, not from a guess. Enumerating 2000 ASI files takes about 30 milliseconds, so listing is never the bottleneck. Loading them takes 5.5 seconds once the files are cached, about 2.75 milliseconds each, and 194 seconds on first touch, about 97 milliseconds each, because every new file is inspected before it maps. A game also needs at least a minute to reach a usable state, so a mod that gives up after 15 seconds is early rather than late: by then the host either loaded or the installation is wrong. Pass a larger budget when your deployment is unusually heavy.
+
+Call these operations outside the module load callback. Inside DllMain the loader lock is held, so the host cannot finish loading while you sleep and the wait simply ends in the timeout. Start a worker thread after loading completes, or wait from the first callback the host invokes.
+
+RequireHost covers both failure states. Without an installation it asks the player to install Crimson Mod Menu. With an installation that never loaded it asks the player to check the ASI loader. Both prompts use the system interface language, cover English, Simplified Chinese, Traditional Chinese, Korean, Japanese, German, French, Spanish for Spain, Spanish for Mexico, Portuguese for Brazil, Russian, Italian, Polish, Turkish, and Arabic, and append the English copy on non English systems. Neither prompt reads a configuration file, and Yes opens the Nexus Mods page.
+
+```cpp
+#include <chrono>
+#include "crimson_mod_menu.hpp"
+
+bool StartMod()
+{
+    if (!crimson::RequireHost("Crimson Example Mod")) return false;
+    crimson::Client client;
+    if (!client.Connect()) return false;
+    return RegisterControls(client);
+}
+
+bool StartModWithLongerWait()
+{
+    if (!crimson::WaitForHost(std::chrono::milliseconds(30000)))
+    {
+        const bool installed = crimson::IsInstalled();
+        LogStartupProblem(installed ? "installed but not loaded" : "not installed");
+        return false;
+    }
+    return true;
+}
+```
+
+The example assumes the SDK declarations are in scope. Keep the calling thread free while waiting, and never retry in a loop that blocks rendering.
+
 ## Mod
 
 [Audio](Audio.md) documents native sounds and their playback lifetime. Access all operations through Client::Api or the convenience methods; audio uses the same connection as settings.

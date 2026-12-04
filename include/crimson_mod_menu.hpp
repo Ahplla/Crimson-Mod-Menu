@@ -8,6 +8,7 @@
 #include <windows.h>
 #include <xinput.h>
 #include <charconv>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <string>
@@ -1053,6 +1054,309 @@ private:
 #pragma pop_macro("PlaySound")
 #pragma pop_macro("DrawText")
 
+// 宿主自检、安装判定与加载等待：三件事互相独立，模组可以只取需要的部分。
+// Host self check, installation detection and load waiting: three independent concerns a mod can use separately.
+// 安装判定只看游戏目录里的 CrimsonModMenu.asi 文件，加载等待只看模块句柄，两者不能相互替代。
+// Installation detection inspects the CrimsonModMenu.asi file in the game folder; load waiting inspects the module handle, and neither substitutes for the other.
+// 等待不得在 DllMain 中进行：加载器锁被占用时模块无法完成加载，休眠只会一直等不到宿主。
+// Never wait inside DllMain: with the loader lock held the module cannot finish loading, so sleeping only delays until the timeout.
+namespace crimson::v1 {
+
+// 默认等待 15 秒，50 毫秒轮询一次。
+// Wait 15 seconds by default, polling every 50 milliseconds.
+inline constexpr std::chrono::milliseconds kHostWaitDefault{ 15000 };
+inline constexpr std::chrono::milliseconds kHostWaitPoll{ 50 };
+
+namespace detail {
+
+// 宿主模块文件名与下载页地址。
+// Host module file name and download page address.
+inline constexpr const wchar_t* kHostModuleName = L"CrimsonModMenu.asi";
+inline constexpr const char* kRequirementUrl = "https://www.nexusmods.com/crimsondesert/mods/4701";
+
+// 单一语言的提示文案：body 中的 %s 由模组名替换。
+// Prompt text for one language; %s inside body is replaced with the mod name.
+struct RequirementText {
+    const char* code;
+    const char* title;
+    const char* body;
+};
+
+// 宿主缺席：文件不存在，玩家没有安装。
+// Host absent: the file is missing, so the player never installed it.
+inline constexpr RequirementText kRequirementMissing[15] = {
+    { "eng",
+      "Crimson Mod Menu Required",
+      "%s requires Crimson Mod Menu to run. Install it and restart the game." },
+    { "zho-cn",
+      "需要 Crimson Mod Menu",
+      "%s 需要 Crimson Mod Menu 才能运行，请安装后重新启动游戏。" },
+    { "zho-tw",
+      "需要 Crimson Mod Menu",
+      "%s 需要 Crimson Mod Menu 才能執行，請安裝後重新啟動遊戲。" },
+    { "kor",
+      "Crimson Mod Menu 필요",
+      "%s 모드는 Crimson Mod Menu가 있어야 실행됩니다. 설치한 뒤 게임을 다시 시작하세요." },
+    { "jpn",
+      "Crimson Mod Menu が必要です",
+      "%s を実行するには Crimson Mod Menu が必要です。インストールしてゲームを再起動してください。" },
+    { "ger",
+      "Crimson Mod Menu erforderlich",
+      "%s benötigt Crimson Mod Menu. Installieren Sie es und starten Sie das Spiel neu." },
+    { "fre",
+      "Crimson Mod Menu requis",
+      "%s nécessite Crimson Mod Menu pour fonctionner. Installez-le puis redémarrez le jeu." },
+    { "spa-es",
+      "Se requiere Crimson Mod Menu",
+      "%s necesita Crimson Mod Menu para funcionar. Instálalo y reinicia el juego." },
+    { "spa-mx",
+      "Se requiere Crimson Mod Menu",
+      "%s necesita Crimson Mod Menu para funcionar. Instálalo y reinicia el juego." },
+    { "por-br",
+      "Crimson Mod Menu necessário",
+      "%s precisa do Crimson Mod Menu para funcionar. Instale e reinicie o jogo." },
+    { "rus",
+      "Требуется Crimson Mod Menu",
+      "Для работы %s требуется Crimson Mod Menu. Установите его и перезапустите игру." },
+    { "ita",
+      "Crimson Mod Menu richiesto",
+      "%s richiede Crimson Mod Menu per funzionare. Installalo e riavvia il gioco." },
+    { "pol",
+      "Wymagany Crimson Mod Menu",
+      "%s wymaga Crimson Mod Menu. Zainstaluj go i uruchom grę ponownie." },
+    { "tur",
+      "Crimson Mod Menu gerekli",
+      "%s çalışmak için Crimson Mod Menu gerektirir. Kurup oyunu yeniden başlatın." },
+    { "ara",
+      "Crimson Mod Menu مطلوب",
+      "يتطلب %s وجود Crimson Mod Menu للتشغيل. ثبّته ثم أعد تشغيل اللعبة." }
+};
+
+// 宿主已安装但没加载：文件在游戏目录里，模块没有出现，通常是 ASI 加载器或文件位置的问题。
+// Host installed but not loaded: the file sits in the game folder yet the module never appeared, which usually means the ASI loader or the file location is wrong.
+inline constexpr RequirementText kRequirementUnloaded[15] = {
+    { "eng",
+      "Crimson Mod Menu Did Not Load",
+      "%s found Crimson Mod Menu in the game folder but the menu did not load. Check the ASI loader and restart the game." },
+    { "zho-cn",
+      "Crimson Mod Menu 未加载",
+      "%s 在游戏目录里找到了 Crimson Mod Menu，但菜单没有加载。请检查 ASI 加载器后重新启动游戏。" },
+    { "zho-tw",
+      "Crimson Mod Menu 未載入",
+      "%s 在遊戲目錄裡找到了 Crimson Mod Menu，但選單沒有載入。請檢查 ASI 載入器後重新啟動遊戲。" },
+    { "kor",
+      "Crimson Mod Menu가 로드되지 않았습니다",
+      "%s 모드는 게임 폴더에서 Crimson Mod Menu를 찾았지만 메뉴가 로드되지 않았습니다. ASI 로더를 확인한 뒤 게임을 다시 시작하세요." },
+    { "jpn",
+      "Crimson Mod Menu が読み込まれていません",
+      "%s はゲームフォルダーに Crimson Mod Menu を見つけましたが、メニューが読み込まれていません。ASI ローダーを確認してゲームを再起動してください。" },
+    { "ger",
+      "Crimson Mod Menu wurde nicht geladen",
+      "%s hat Crimson Mod Menu im Spielordner gefunden, aber das Menü wurde nicht geladen. Prüfen Sie den ASI Loader und starten Sie das Spiel neu." },
+    { "fre",
+      "Crimson Mod Menu ne s'est pas chargé",
+      "%s a trouvé Crimson Mod Menu dans le dossier du jeu, mais le menu ne s'est pas chargé. Vérifiez le chargeur ASI puis redémarrez le jeu." },
+    { "spa-es",
+      "Crimson Mod Menu no se cargó",
+      "%s encontró Crimson Mod Menu en la carpeta del juego, pero el menú no se cargó. Comprueba el cargador ASI y reinicia el juego." },
+    { "spa-mx",
+      "Crimson Mod Menu no se cargó",
+      "%s encontró Crimson Mod Menu en la carpeta del juego, pero el menú no se cargó. Revisa el cargador ASI y reinicia el juego." },
+    { "por-br",
+      "O Crimson Mod Menu não foi carregado",
+      "%s encontrou o Crimson Mod Menu na pasta do jogo, mas o menu não foi carregado. Verifique o carregador ASI e reinicie o jogo." },
+    { "rus",
+      "Crimson Mod Menu не загрузился",
+      "%s нашёл Crimson Mod Menu в папке игры, но меню не загрузилось. Проверьте ASI-загрузчик и перезапустите игру." },
+    { "ita",
+      "Crimson Mod Menu non è stato caricato",
+      "%s ha trovato Crimson Mod Menu nella cartella del gioco, ma il menu non è stato caricato. Controlla il loader ASI e riavvia il gioco." },
+    { "pol",
+      "Crimson Mod Menu nie został wczytany",
+      "%s znalazł Crimson Mod Menu w folderze gry, ale menu nie zostało wczytane. Sprawdź loader ASI i uruchom grę ponownie." },
+    { "tur",
+      "Crimson Mod Menu yüklenmedi",
+      "%s oyun klasöründe Crimson Mod Menu buldu ancak menü yüklenmedi. ASI yükleyiciyi denetleyip oyunu yeniden başlatın." },
+    { "ara",
+      "لم يتم تحميل Crimson Mod Menu",
+      "وجد %s ملف Crimson Mod Menu في مجلد اللعبة لكن القائمة لم يتم تحميلها. تحقق من محمّل ASI ثم أعد تشغيل اللعبة." }
+};
+
+// 按系统界面语言在当前表中选出文案，未覆盖的语言返回英文。
+// Select the text for the system interface language from the given table, returning English for unlisted languages.
+inline const RequirementText& TextForSystem(const RequirementText* table) {
+    const LANGID language = GetUserDefaultUILanguage();
+    switch (PRIMARYLANGID(language)) {
+        case LANG_CHINESE:
+            switch (SUBLANGID(language)) {
+                case SUBLANG_CHINESE_TRADITIONAL:
+                case SUBLANG_CHINESE_HONGKONG:
+                case SUBLANG_CHINESE_MACAU:
+                    return table[2];
+                default:
+                    return table[1];
+            }
+        case LANG_KOREAN: return table[3];
+        case LANG_JAPANESE: return table[4];
+        case LANG_GERMAN: return table[5];
+        case LANG_FRENCH: return table[6];
+        case LANG_SPANISH:
+            return SUBLANGID(language) == SUBLANG_SPANISH_MEXICAN ? table[8] : table[7];
+        case LANG_PORTUGUESE: return table[9];
+        case LANG_RUSSIAN: return table[10];
+        case LANG_ITALIAN: return table[11];
+        case LANG_POLISH: return table[12];
+        case LANG_TURKISH: return table[13];
+        case LANG_ARABIC: return table[14];
+        default: return table[0];
+    }
+}
+
+// UTF-8 转 UTF-16；空输入返回空串。
+// Convert UTF-8 to UTF-16, returning an empty string for empty input.
+inline std::wstring Widen(const char* text) {
+    std::wstring out;
+    if (!text || !*text) return out;
+    const int size = MultiByteToWideChar(CP_UTF8, 0, text, -1, nullptr, 0);
+    if (size <= 1) return out;
+    out.resize(static_cast<std::size_t>(size - 1));
+    MultiByteToWideChar(CP_UTF8, 0, text, -1, out.data(), size);
+    return out;
+}
+
+// 用模组名替换正文里的 %s；模组名为空时使用 Mod。
+// Replace %s in the body with the mod name, using Mod when the name is empty.
+inline std::string ReplaceModName(const char* body, const char* mod_name) {
+    std::string out = body ? body : "";
+    const auto placeholder = out.find("%s");
+    if (placeholder == std::string::npos) return out;
+    out.replace(placeholder, 2, (mod_name && *mod_name) ? mod_name : "Mod");
+    return out;
+}
+
+// 组装提示正文：系统语言文案在前，非英文系统再追加英文原文，末尾附下载页地址。
+// Assemble the prompt body: the system language text first, then the English copy on non English systems, ending with the download address.
+inline std::string RequirementContent(const RequirementText& text, const char* mod_name) {
+    static const char kBreak[] = { 10, 10, 0 };
+    std::string content = ReplaceModName(text.body, mod_name);
+    if (text.code != kRequirementMissing[0].code) {
+        content += kBreak;
+        content += ReplaceModName(kRequirementMissing[0].body, mod_name);
+    }
+    content += kBreak;
+    content += kRequirementUrl;
+    return content;
+}
+
+// 弹窗：使用系统本地化的「是、否」按钮，是表示打开下载页，返回玩家是否接受安装。
+// Dialog: use the system localized yes and no buttons, where yes opens the download page, reporting whether the player accepted installation.
+inline bool ShowRequirement(const RequirementText& text, const char* mod_name) {
+    using MessageBoxWFn = int(WINAPI*)(HWND, LPCWSTR, LPCWSTR, UINT);
+    const HMODULE user32 = LoadLibraryW(L"user32.dll");
+    if (!user32) return false;
+    bool accepted = false;
+    if (const auto message_box = reinterpret_cast<MessageBoxWFn>(GetProcAddress(user32, "MessageBoxW"))) {
+        const std::wstring title = Widen(text.title);
+        const std::wstring body = Widen(RequirementContent(text, mod_name).c_str());
+        accepted = message_box(nullptr, body.c_str(), title.c_str(), MB_YESNO | MB_ICONINFORMATION) == IDYES;
+    }
+    FreeLibrary(user32);
+    return accepted;
+}
+
+// 在默认浏览器打开下载页；shell32 在运行时解析，成功返回 true。
+// Open the download page in the default browser, resolving shell32 at runtime and returning true on success.
+inline bool OpenRequirementPage() {
+    using ShellExecuteWFn = HINSTANCE(WINAPI*)(HWND, LPCWSTR, LPCWSTR, LPCWSTR, LPCWSTR, INT);
+    const HMODULE shell = LoadLibraryW(L"shell32.dll");
+    if (!shell) return false;
+    bool opened = false;
+    if (const auto shell_execute = reinterpret_cast<ShellExecuteWFn>(GetProcAddress(shell, "ShellExecuteW"))) {
+        const std::wstring url = Widen(kRequirementUrl);
+        opened = reinterpret_cast<INT_PTR>(shell_execute(nullptr, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL)) > 32;
+    }
+    FreeLibrary(shell);
+    return opened;
+}
+
+// 去掉文件名后的目录，保留末尾反斜杠，便于直接拼接文件名。
+// Strip the file name from a path and keep the trailing backslash so a file name can be appended directly.
+inline std::wstring DirectoryOf(const std::wstring& path) {
+    const auto slash = path.find_last_of(L"\\/");
+    if (slash == std::wstring::npos) return {};
+    return path.substr(0, slash + 1);
+}
+
+// 进程主模块目录，即游戏可执行文件所在目录，ASI 加载器默认从该目录取文件。
+// Directory of the process main module, the game executable folder that an ASI loader reads by default.
+inline std::wstring ProcessDirectory() {
+    wchar_t path[MAX_PATH];
+    const DWORD length = GetModuleFileNameW(nullptr, path, MAX_PATH);
+    if (length == 0 || length >= MAX_PATH) return {};
+    return DirectoryOf(std::wstring(path, length));
+}
+
+// 指定目录下是否存在宿主文件。
+// Whether the host file exists in the given directory.
+inline bool HostFileExistsIn(const std::wstring& directory) {
+    if (directory.empty()) return false;
+    const std::wstring candidate = directory + kHostModuleName;
+    const DWORD attributes = GetFileAttributesW(candidate.c_str());
+    return attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY) == 0;
+}
+
+} // namespace detail
+
+// 宿主是否已加载：只查询模块句柄，不做文件访问。
+// Whether the host is loaded: queries the module handle without touching the file system.
+inline bool IsHostLoaded() {
+    return GetModuleHandleW(detail::kHostModuleName) != nullptr;
+}
+
+// 宿主是否已安装：已加载，或游戏可执行文件目录中存在 CrimsonModMenu.asi。
+// Whether the host is installed: either loaded now, or present as CrimsonModMenu.asi beside the game executable.
+inline bool IsInstalled() {
+    return IsHostLoaded() || detail::HostFileExistsIn(detail::ProcessDirectory());
+}
+
+// 等待宿主加载，超时返回 false；默认 15 秒，间隔 50 毫秒。
+// Wait for the host to load and return false on timeout, using 15 seconds by default and a 50 millisecond interval.
+// 只能在模块加载回调之外的线程调用，DllMain 里占用加载器锁会等不到宿主。
+// Call this outside the module load callback only: holding the loader lock inside DllMain prevents the host from ever appearing.
+inline bool WaitForHost(std::chrono::milliseconds timeout = kHostWaitDefault) {
+    if (IsHostLoaded()) return true;
+    if (timeout.count() <= 0) return false;
+    const ULONGLONG deadline = GetTickCount64() + static_cast<ULONGLONG>(timeout.count());
+    for (;;) {
+        if (IsHostLoaded()) return true;
+        const ULONGLONG now = GetTickCount64();
+        if (now >= deadline) return false;
+        const ULONGLONG remaining = deadline - now;
+        const ULONGLONG step = static_cast<ULONGLONG>(kHostWaitPoll.count());
+        Sleep(static_cast<DWORD>(remaining < step ? remaining : step));
+    }
+}
+
+// 检测系统界面语言，返回规范语言代码，例如 zho-cn、eng 或 por-br。
+// Detect the system interface language and return its canonical code, for example zho-cn, eng or por-br.
+inline std::string DetectSystemLanguage() {
+    return detail::TextForSystem(detail::kRequirementMissing).code;
+}
+
+// 自检入口：先等待宿主，仍未出现时按安装状态给出对应提示，返回 false 表示模组应停止加载。
+// Self check entry point: wait for the host first, then show the prompt that matches the installation state, returning false so the mod stops loading.
+// 未安装时提示安装并附下载页；已安装但没加载时提示检查 ASI 加载器，两种情况的「是」都会打开下载页。
+// The prompt asks for installation with the download page when absent, and asks to check the ASI loader when installed but not loaded; yes opens the download page in both cases.
+inline bool RequireHost(const char* mod_name, std::chrono::milliseconds timeout = kHostWaitDefault) {
+    if (WaitForHost(timeout)) return true;
+    const bool installed = IsInstalled();
+    const auto& text = detail::TextForSystem(installed ? detail::kRequirementUnloaded : detail::kRequirementMissing);
+    if (detail::ShowRequirement(text, mod_name)) detail::OpenRequirementPage();
+    return false;
+}
+
+} // namespace crimson::v1
+
 namespace crimson {
 using v1::Client;
 using v1::Mod;
@@ -1060,4 +1364,9 @@ using v1::TextEditor;
 using v1::LoadApi;
 using v1::EnableHostPersistence;
 using v1::GetStoredValue;
+using v1::IsHostLoaded;
+using v1::IsInstalled;
+using v1::WaitForHost;
+using v1::DetectSystemLanguage;
+using v1::RequireHost;
 }

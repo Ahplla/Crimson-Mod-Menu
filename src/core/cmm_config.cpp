@@ -3,7 +3,9 @@
 #include "core/cmm_config.h"
 #include "audio/cmm_ui_audio.h"
 #include "core/cmm_log.h"
+#include "core/cmm_diagnostics.h"
 #include "mod_discovery/cmm_registry.h"
+#include "mod_discovery/cmm_mod_persistence.h"
 #include "bridge/cmm_i18n.h"
 #include "crimson_mod_menu.hpp"
 #include "crimson_mod_menu_version.h"
@@ -437,8 +439,8 @@ void HostConfigStore::SetPath(std::wstring path) {
     g_cfg_path = std::move(path);
 }
 
-// 由自身模块路径推导默认 INI 路径：传入模块句柄时用同名 .ini，否则用模块目录下的 CrimsonModMenu.ini
-// Derive the default INI path from the own module: <module>.ini when a handle is given, else CrimsonModMenu.ini in the module directory
+// 由自身模块路径推导默认 INI 路径：传入模块句柄时归入托管目录 CrimsonModMenu\<宿主 id>\<宿主 id>.ini，否则用模块目录下的 CrimsonModMenu.ini
+// Derive the default INI path from the own module: the managed folder CrimsonModMenu\<host id>\<host id>.ini when a handle is given, else CrimsonModMenu.ini in the module directory
 void HostConfigStore::InitDefaultPath(HMODULE self_module) {
     // 32768 字符缓冲，兼容超过 MAX_PATH 的长路径
     // 32768-char buffer, safe for paths longer than MAX_PATH
@@ -447,14 +449,28 @@ void HostConfigStore::InitDefaultPath(HMODULE self_module) {
     if (len == 0 || len >= pathBuf.size()) return;
     std::wstring base(pathBuf.data(), len);
     if (self_module) {
-        // 去掉扩展名，得到 <模块名>.ini
-        // Strip the extension to obtain <module>.ini
-        const std::size_t dot = base.find_last_of(L'.');
-        if (dot != std::wstring::npos) base.resize(dot);
-        SetPath(base + L".ini");
-    } else {
+        // 宿主与其他模组共用托管目录接口：目录与文件名都取宿主 id，模块旁的旧 ini 走同一套导入规则
+        // The host shares the managed folder interface with every mod: folder and file take the host id, and the legacy ini beside the module moves through the same import rule
+        std::wstring folder;
+        if (cmm::HostManagedFolderPath(&folder) && !folder.empty()) {
+            const std::size_t sep = base.find_last_of(L"\\/");
+            const std::wstring dir = (sep == std::wstring::npos) ? std::wstring{} : base.substr(0, sep + 1);
+            const std::string legacy_utf8 = WideToUtf8(dir + kHostModWide + L".ini");
+            const std::string target_utf8 = WideToUtf8(kHostModWide + std::wstring(L".ini"));
+            cmm::HostManagedImportLegacy(legacy_utf8.c_str(), target_utf8.c_str(), false);
+            SetPath(folder + L"\\" + kHostModWide + L".ini");
+            return;
+        }
+        // 托管目录不可用时退回模块同级目录
+        // Fall back to the module directory when the managed folder is unavailable
+        const std::size_t sep = base.find_last_of(L"\\/");
+        const std::wstring dir = (sep == std::wstring::npos) ? std::wstring{} : base.substr(0, sep + 1);
+        SetPath(dir + L"CrimsonModMenu.ini");
+        return;
+    }
+    {
         // 未传模块句柄：取模块所在目录，使用固定文件名
-        // No module handle: use the module's directory with the fixed file name
+        // No module handle: use the module directory with the fixed file name
         const std::size_t sep = base.find_last_of(L"\\/");
         const std::wstring dir = (sep == std::wstring::npos) ? std::wstring{} : base.substr(0, sep + 1);
         SetPath(dir + L"CrimsonModMenu.ini");
@@ -553,6 +569,15 @@ HostConfig HostConfigStore::Load() {
         if (doc.TryGet("Diagnostics", "Logging", &val)) {
             loaded.logging_enabled = ParseBoolValue(val, true);
         }
+        if (doc.TryGet("Diagnostics", "Performance", &val)) {
+            loaded.diagnostics_enabled = ParseBoolValue(val, false);
+        }
+        if (doc.TryGet("Diagnostics", "PeriodSeconds", &val)) {
+            unsigned seconds = 60;
+            const auto parsed = std::from_chars(val.data(), val.data() + val.size(), seconds);
+            if (parsed.ec == std::errc{} && parsed.ptr == val.data() + val.size() && seconds >= 10 && seconds <= 600)
+                loaded.diagnostics_period_seconds = seconds;
+        }
         if (doc.TryGet("Audio", "Volume", &val)) {
             unsigned percent = 100;
             const auto parsed = std::from_chars(val.data(), val.data() + val.size(), percent);
@@ -600,6 +625,8 @@ HostConfig HostConfigStore::Load() {
         g_toasts_enabled.store(loaded.toasts_enabled,std::memory_order_release);
         audio::SetVolume(loaded.ui_sound_volume * 0.01f);
         SetCallbackTimeoutMs(loaded.callback_timeout_ms);
+        Diagnostics::Instance().SetEnabled(loaded.diagnostics_enabled);
+        Diagnostics::Instance().SetPeriodSeconds(loaded.diagnostics_period_seconds);
         g_gamepad_icon_style.store(loaded.gamepad_icon_style, std::memory_order_relaxed);
         g_cfg_dirty.store(false, std::memory_order_release);
     }
@@ -709,6 +736,26 @@ GamepadIconStyle HostConfigStore::GetGamepadIconStyle() const noexcept {
 
 // 配置锁释放后再清队列，防止与模组注册表锁形成反向锁序。
 // Release the config lock before clearing the queue to avoid an inverted registry lock order.
+// 更新性能诊断开关，并立即同步到诊断模块
+// Update the performance diagnostics switch and synchronize it to the diagnostics module right away
+void HostConfigStore::UpdateDiagnosticsEnabled(bool enabled) {
+    {
+        std::lock_guard lock(g_cfg_mutex);
+        g_cfg.diagnostics_enabled = enabled;
+    }
+    Diagnostics::Instance().SetEnabled(enabled);
+}
+
+// 更新聚合周期，范围由诊断模块统一收敛到 10 到 600 秒
+// Update the aggregation period, with the diagnostics module clamping it into 10 through 600 seconds
+void HostConfigStore::UpdateDiagnosticsPeriodSeconds(unsigned seconds) {
+    {
+        std::lock_guard lock(g_cfg_mutex);
+        g_cfg.diagnostics_period_seconds = seconds;
+    }
+    Diagnostics::Instance().SetPeriodSeconds(seconds);
+}
+
 void HostConfigStore::UpdateToastsEnabled(bool enabled) {
     {
         std::lock_guard lock(g_cfg_mutex);
@@ -892,6 +939,8 @@ bool HostConfigStore::WriteConfigFile(const std::wstring& path, const HostConfig
         doc.Set("RadialEntries", std::to_string(i), EncodeRadialEntry(cfg.radial_entries[i]));
     doc.Set("General", "AutoSave", cfg.auto_save ? "true" : "false");
     doc.Set("Diagnostics", "Logging", cfg.logging_enabled ? "true" : "false");
+    doc.Set("Diagnostics", "Performance", cfg.diagnostics_enabled ? "true" : "false");
+    doc.Set("Diagnostics", "PeriodSeconds", std::to_string(cfg.diagnostics_period_seconds));
     doc.Set("Notifications", "Enabled", cfg.toasts_enabled ? "true" : "false");
     doc.Set("Safety", "CallbackTimeoutMs", std::to_string(cfg.callback_timeout_ms));
     for (const auto& [mod_id, enabled] : cfg.mod_enabled) doc.Set("Mods", mod_id, enabled ? "1" : "0");

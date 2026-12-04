@@ -140,7 +140,7 @@ CallbackWatchScope::CallbackWatchScope(const std::string& modId, const char* cal
     if (!m_allowed) return;
     // 宿主自身不永久隔离；子模组回调仍有独立的计时和停用状态。
     // Never quarantine the host itself; child mod callbacks retain independent timing and quarantine.
-    if (modId == "CDModMenu") m_limit = 0;
+    if (modId == "CrimsonModMenu") m_limit = 0;
     m_started = Now();
     m_parent = g_threadScope;
     if (m_parent) {

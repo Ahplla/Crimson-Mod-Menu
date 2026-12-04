@@ -712,6 +712,22 @@ void RadialMenu::Dispatch(OverlayAction action, const std::string& lang, ULONGLO
             m_addRequested = m_menuRequested = true;
             Close(now);
             break;
+        // 轮盘内 T：悬停条目删除，否则与添加键相同。
+        // T inside the wheel deletes the hovered entry and otherwise behaves like the add key.
+        case OverlayAction::RadialAddOrRemove:
+            if (m_level == 1 && m_hovered >= 0) {
+                const auto item = m_slices[m_hovered];
+                if (HostConfigStore::Instance().RemoveRadialEntry({item.mod_id, item.tab_key, item.item_key})) {
+                    HostConfigStore::Instance().RequestAsyncSave();
+                    ResetPointer();
+                    Rebuild(lang);
+                    audio::Play(CRIMSON_SOUND_CANCEL);
+                }
+                break;
+            }
+            m_addRequested = m_menuRequested = true;
+            Close(now);
+            break;
         case OverlayAction::RadialRemove:
             if (m_level == 1 && m_hovered >= 0) {
                 const auto item = m_slices[m_hovered];
@@ -848,6 +864,7 @@ bool RadialMenu::Update(const RadialInput& input, const std::string& lang, const
     for (const auto action : input.actions) {
         if (action == OverlayAction::BackOrClose || action == OverlayAction::ToggleOpen ||
             action == OverlayAction::RadialTrigger || action == OverlayAction::RadialAdd || action == OverlayAction::RadialRemove ||
+            action == OverlayAction::RadialAddOrRemove ||
             action == OverlayAction::RadialMovePrev || action == OverlayAction::RadialMoveNext ||
             action == OverlayAction::PrevTab || action == OverlayAction::NextTab) {
             Dispatch(action, lang, now);
@@ -1079,7 +1096,13 @@ void RadialMenu::LayoutGuides(const UiTheme& theme, const ViewportMetrics& vp, c
             item.control == CRIMSON_CONTROL_TOGGLE ? tr.GetText("cmm_key_toggle", "Toggle") : tr.GetText("cmm_key_confirm", "Confirm"));
     }
     if (m_level == 1) {
-        add(OverlayAction::RadialAdd, 'T', XINPUT_GAMEPAD_X, tr.GetText("cmm_radial_add", "Add"));
+        // 键盘 T 同时承担添加与删除，因此提示随悬停状态切换；手柄仍是 X 添加、Y 删除。
+        // The keyboard's T both adds and removes, so the prompt follows the hover state; the pad keeps X to add and Y to remove.
+        if (m_hovered >= 0) {
+            add(OverlayAction::RadialRemove, 'T', XINPUT_GAMEPAD_Y, tr.GetText("cmm_radial_remove", "Remove"));
+        } else {
+            add(OverlayAction::RadialAddOrRemove, 'T', XINPUT_GAMEPAD_X, tr.GetText("cmm_radial_add", "Add"));
+        }
         if (m_hovered >= 0) {
             // 键盘 Z 与 C 在轮盘内移动高亮条目；手柄的十字键只用于切换高亮，没有移动绑定。
             // The keyboard's Z and C move the highlighted wheel entry; the controller's D-pad only switches highlight and holds no move binding.
@@ -1087,7 +1110,6 @@ void RadialMenu::LayoutGuides(const UiTheme& theme, const ViewportMetrics& vp, c
                 add(OverlayAction::RadialMovePrev, 'Z', XINPUT_GAMEPAD_DPAD_UP, tr.GetText("cmm_radial_move_prev", "Move Forward"));
                 add(OverlayAction::RadialMoveNext, 'C', XINPUT_GAMEPAD_DPAD_DOWN, tr.GetText("cmm_radial_move_next", "Move Backward"));
             }
-            add(OverlayAction::RadialRemove, VK_DELETE, XINPUT_GAMEPAD_Y, tr.GetText("cmm_radial_remove", "Remove"));
         }
     }
     add(OverlayAction::BackOrClose, VK_ESCAPE, XINPUT_GAMEPAD_B,

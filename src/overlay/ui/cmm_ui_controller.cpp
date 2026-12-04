@@ -38,6 +38,9 @@ OverlayAction ShortcutDefaultAction(std::uint32_t code, bool pad) {
             default: return OverlayAction::None;
         }
     }
+    // 菜单自身的每个默认键都要在这里登记，模组才能用同一按键覆盖它；Esc 另行保留，见 ProcessTabActions。
+    // Every built-in menu key is registered here so a mod can take it over with the same key; Esc stays reserved,
+    // which ProcessTabActions enforces.
     switch (code) {
         case 'F': case VK_RETURN: return OverlayAction::Activate;
         case VK_ESCAPE: return OverlayAction::BackOrClose;
@@ -46,6 +49,11 @@ OverlayAction ShortcutDefaultAction(std::uint32_t code, bool pad) {
         case 'V': return OverlayAction::Search;
         case 'H': return OverlayAction::OpenModHomepage;
         case 'T': return OverlayAction::EditPath;
+        case VK_DELETE: return OverlayAction::ClearSearch;
+        case 'W': case VK_UP: return OverlayAction::NavUp;
+        case 'S': case VK_DOWN: return OverlayAction::NavDown;
+        case 'A': case VK_LEFT: return OverlayAction::NavLeft;
+        case 'D': case VK_RIGHT: return OverlayAction::NavRight;
         case 'Q': case 'Z': case VK_PRIOR: return OverlayAction::PrevTab;
         case 'E': case 'C': case VK_NEXT: return OverlayAction::NextTab;
         default: return OverlayAction::None;
@@ -128,8 +136,10 @@ bool UiController::ProcessTabActions(std::vector<OverlayAction>& actions, MouseS
         if (!action.enabled || (action.keyboard_vk && input.MatchesToggleKey(action.keyboard_vk))) continue;
         for (const auto& press : presses) if (press.code && press.code == (press.gamepad ? action.gamepad_button : action.keyboard_vk)) {
             selected = action.key;
+            // 模组注册的按键优先于菜单默认功能，只有 Esc 例外：返回操作永远由菜单保留。
+            // A mod-registered key wins over the menu's default action except for Esc: going back always stays with the menu.
             const auto standard = ShortcutDefaultAction(press.code, press.gamepad);
-            if (standard != OverlayAction::None) std::erase(actions, standard);
+            if (standard != OverlayAction::None && standard != OverlayAction::BackOrClose) std::erase(actions, standard);
         }
         // 原生确认与保存的按住状态不能穿透到同键的模组操作后面。
         // Native confirm and save hold state must not leak through a mod action sharing the same key.
@@ -3174,7 +3184,7 @@ void UiController::ComputeLayout(const ViewportMetrics& vp, InputDevice dev, con
                     // [GameHTML] settingsview.html:217 activation guide: only interactive custom rows reuse the native Select button.
                     // 关于页 Logo 按用户要求作为无提示彩蛋，不显示额外选择引导。
                     // The About logo is a hidden interaction by user request and has no extra Select guide.
-                    if (row.IsFocusable() && !(row.mod_id == "CDModMenu" && row.tab_index < m_model.tabs.size() &&
+                    if (row.IsFocusable() && !(row.mod_id == "CrimsonModMenu" && row.tab_index < m_model.tabs.size() &&
                         about_puzzle::Matches(m_model.tabs[row.tab_index].tab_key.c_str(), row.item.key.c_str())))
                         m_model.keyguides.push_back({ kSel.first, kSel.second, lblSelect, OverlayAction::Activate, {} });
                     break;

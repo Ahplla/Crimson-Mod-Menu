@@ -12,6 +12,10 @@
 #include "core/cmm_browser_launcher.h"
 #include "core/cmm_callback_watchdog.h"
 #include "mod_discovery/cmm_registry.h"
+#include "mod_discovery/cmm_charts.h"
+#include "core/cmm_diagnostics.h"
+#include "core/cmm_environment.h"
+#include "overlay/hook/cmm_dxgi_present_hook.h"
 #include "bridge/cmm_i18n.h"
 #include "overlay/cmm_overlay.h"
 #include "overlay/cmm_overlay_input.h"
@@ -82,6 +86,9 @@ const char* PickByLang(const char* lang_code, const LangText* rows, std::size_t 
 // 模组名称在所有界面语言中保留原名，不进行翻译
 // Preserve the original mod name in every UI language without translation
 constexpr char kSelfModName[] = "Crimson Mod Menu";
+// 宿主自身注册的模组 ID，注册结构与诊断图表键都使用它
+// The mod ID the host registers for itself; both the registration and the diagnostics chart keys use it
+constexpr char kSelfModId[] = cmm::kHostModId;
 
 // 模组描述的多语言表
 // Localized table of the mod description
@@ -131,6 +138,174 @@ const LangText kSelfTabOverlays[] = {
     { "fre", "Superpositions" }, { "spa-es", "Superposiciones" }, { "spa-mx", "Superposiciones" },
     { "por-br", "Sobreposições" }, { "rus", "Оверлеи" }, { "ita", "Sovrapposizioni" },
     { "pol", "Nakładki" }, { "tur", "Bindirmeler" }, { "ara", "التراكبات" }
+};
+
+// "Diagnostics" 标签名
+// Localized names of the "Diagnostics" tab
+const LangText kSelfTabDiagnostics[] = {
+    { "eng", "Diagnostics" }, { "zho-cn", "诊断" }, { "zho-tw", "診斷" },
+    { "kor", "진단" }, { "jpn", "診断" }, { "ger", "Diagnose" },
+    { "fre", "Diagnostic" }, { "spa-es", "Diagnóstico" }, { "spa-mx", "Diagnóstico" },
+    { "por-br", "Diagnóstico" }, { "rus", "Диагностика" }, { "ita", "Diagnostica" },
+    { "pol", "Diagnostyka" }, { "tur", "Tanılama" }, { "ara", "التشخيص" }
+};
+
+// "性能诊断" 区块标题
+// "Performance diagnostics" section title
+const LangText kSelfSecDiagPerformance[] = {
+    { "eng", "Performance Diagnostics" }, { "zho-cn", "性能诊断" }, { "zho-tw", "效能診斷" },
+    { "kor", "성능 진단" }, { "jpn", "パフォーマンス診断" }, { "ger", "Leistungsdiagnose" },
+    { "fre", "Diagnostic de performance" }, { "spa-es", "Diagnóstico de rendimiento" },
+    { "spa-mx", "Diagnóstico de rendimiento" }, { "por-br", "Diagnóstico de desempenho" },
+    { "rus", "Диагностика производительности" }, { "ita", "Diagnostica prestazioni" },
+    { "pol", "Diagnostyka wydajności" }, { "tur", "Performans tanılama" }, { "ara", "تشخيص الأداء" }
+};
+
+// "帧节拍" 区块标题
+// "Frame timing" section title
+const LangText kSelfSecDiagFrame[] = {
+    { "eng", "Frame Timing" }, { "zho-cn", "帧节拍" }, { "zho-tw", "影格節奏" },
+    { "kor", "프레임 타이밍" }, { "jpn", "フレームタイミング" }, { "ger", "Frame-Takt" },
+    { "fre", "Cadence des images" }, { "spa-es", "Cadencia de fotogramas" },
+    { "spa-mx", "Cadencia de fotogramas" }, { "por-br", "Cadência de quadros" },
+    { "rus", "Ритм кадров" }, { "ita", "Cadenza fotogrammi" },
+    { "pol", "Rytm klatek" }, { "tur", "Kare zamanlaması" }, { "ara", "إيقاع الإطارات" }
+};
+
+// "叠加层绘制耗时" 区块标题
+// "Overlay draw cost" section title
+const LangText kSelfSecDiagOverlay[] = {
+    { "eng", "Overlay Draw Cost" }, { "zho-cn", "叠加层绘制耗时" }, { "zho-tw", "疊加層繪製耗時" },
+    { "kor", "오버레이 그리기 비용" }, { "jpn", "オーバーレイ描画コスト" }, { "ger", "Overlay-Zeichenkosten" },
+    { "fre", "Coût de dessin des superpositions" }, { "spa-es", "Coste de dibujo de superposiciones" },
+    { "spa-mx", "Coste de dibujo de superposiciones" }, { "por-br", "Custo de desenho das sobreposições" },
+    { "rus", "Стоимость отрисовки оверлеев" }, { "ita", "Costo di disegno delle sovrapposizioni" },
+    { "pol", "Koszt rysowania nakładek" }, { "tur", "Bindirme çizim maliyeti" }, { "ara", "كلفة رسم الطبقات" }
+};
+
+// 性能诊断开关与其说明
+// Performance diagnostics toggle and its description
+const LangText kSelfDiagEnable[] = {
+    { "eng", "Record performance diagnostics" }, { "zho-cn", "记录性能诊断" }, { "zho-tw", "記錄效能診斷" },
+    { "kor", "성능 진단 기록" }, { "jpn", "パフォーマンス診断を記録" }, { "ger", "Leistungsdiagnose aufzeichnen" },
+    { "fre", "Enregistrer le diagnostic de performance" }, { "spa-es", "Registrar el diagnóstico de rendimiento" },
+    { "spa-mx", "Registrar el diagnóstico de rendimiento" }, { "por-br", "Registrar diagnóstico de desempenho" },
+    { "rus", "Записывать диагностику производительности" }, { "ita", "Registra la diagnostica prestazioni" },
+    { "pol", "Zapisuj diagnostykę wydajności" }, { "tur", "Performans tanılamayı kaydet" }, { "ara", "تسجيل تشخيص الأداء" }
+};
+const LangText kSelfDiagEnableDesc[] = {
+    { "eng", "Samples frame timing and every mod overlay callback; disabled means zero cost." },
+    { "zho-cn", "采样帧节拍与每个模组叠加层回调耗时；关闭时没有额外开销。" },
+    { "zho-tw", "取樣影格節奏與每個模組疊加層回呼耗時；關閉時沒有額外開銷。" },
+    { "kor", "프레임 타이밍과 모든 모드 오버레이 콜백 시간을 샘플링합니다. 끄면 비용이 없습니다." },
+    { "jpn", "フレームタイミングと各モッドのオーバーレイコールバック時間を計測します。無効時は負荷がありません。" },
+    { "ger", "Erfasst Frame-Takt und jede Overlay-Callback-Zeit; deaktiviert entstehen keine Kosten." },
+    { "fre", "Échantillonne la cadence des images et chaque rappel de superposition; désactivé, aucun coût." },
+    { "spa-es", "Muestrea la cadencia de fotogramas y cada devolución de superposición; desactivado no cuesta nada." },
+    { "spa-mx", "Muestrea la cadencia de fotogramas y cada devolución de superposición; desactivado no cuesta nada." },
+    { "por-br", "Amostra a cadência de quadros e cada retorno de sobreposição; desativado não custa nada." },
+    { "rus", "Снимает ритм кадров и время каждого колбэка оверлея; при выключении затрат нет." },
+    { "ita", "Campiona la cadenza fotogrammi e ogni callback di sovrapposizione; disattivato non costa nulla." },
+    { "pol", "Próbkuje rytm klatek i czas każdego wywołania nakładki; wyłączone nic nie kosztuje." },
+    { "tur", "Kare zamanlamasını ve her mod bindirme geri çağrısını örnekler; kapalıyken maliyeti yoktur." },
+    { "ara", "يأخذ عينات من إيقاع الإطارات وزمن كل نداء طبقة؛ التعطيل بلا كلفة." }
+};
+
+// 聚合周期与立即写出按钮
+// Aggregation period and the write-now button
+const LangText kSelfDiagPeriod[] = {
+    { "eng", "Aggregation period (seconds)" }, { "zho-cn", "聚合周期（秒）" }, { "zho-tw", "彙總週期（秒）" },
+    { "kor", "집계 주기(초)" }, { "jpn", "集計周期（秒）" }, { "ger", "Aggregationsintervall (Sekunden)" },
+    { "fre", "Période d'agrégation (secondes)" }, { "spa-es", "Periodo de agregación (segundos)" },
+    { "spa-mx", "Periodo de agregación (segundos)" }, { "por-br", "Período de agregação (segundos)" },
+    { "rus", "Период агрегации (секунды)" }, { "ita", "Periodo di aggregazione (secondi)" },
+    { "pol", "Okres agregacji (sekundy)" }, { "tur", "Toplama aralığı (saniye)" }, { "ara", "مدة التجميع (ثوان)" }
+};
+const LangText kSelfDiagPeriodDesc[] = {
+    { "eng", "One aggregated line is written to the log per period." },
+    { "zho-cn", "每个周期向日志写入一行聚合结果。" },
+    { "zho-tw", "每個週期向日誌寫入一行彙總結果。" },
+    { "kor", "주기마다 집계 한 줄을 로그에 기록합니다." },
+    { "jpn", "周期ごとに集計結果を一行ログへ書き出します。" },
+    { "ger", "Pro Intervall wird eine aggregierte Zeile ins Protokoll geschrieben." },
+    { "fre", "Une ligne agrégée est écrite dans le journal par période." },
+    { "spa-es", "Cada periodo escribe una línea agregada en el registro." },
+    { "spa-mx", "Cada periodo escribe una línea agregada en el registro." },
+    { "por-br", "Cada período grava uma linha agregada no log." },
+    { "rus", "За период в журнал пишется одна агрегированная строка." },
+    { "ita", "Ogni periodo scrive una riga aggregata nel registro." },
+    { "pol", "Co okres do dziennika trafia jedna zagregowana linia." },
+    { "tur", "Her dönemde günlüğe bir toplu satır yazılır." },
+    { "ara", "تُكتب سطر مجمّع واحد في السجل لكل مدة." }
+};
+const LangText kSelfDiagFlush[] = {
+    { "eng", "Write window now" }, { "zho-cn", "立即写出本窗口" }, { "zho-tw", "立即寫出本視窗" },
+    { "kor", "지금 창 기록" }, { "jpn", "この期間を今すぐ書き出す" }, { "ger", "Intervall jetzt schreiben" },
+    { "fre", "Écrire la fenêtre maintenant" }, { "spa-es", "Escribir la ventana ahora" },
+    { "spa-mx", "Escribir la ventana ahora" }, { "por-br", "Gravar a janela agora" },
+    { "rus", "Записать окно сейчас" }, { "ita", "Scrivi la finestra adesso" },
+    { "pol", "Zapisz okno teraz" }, { "tur", "Dönemi şimdi yaz" }, { "ara", "اكتب النافذة الآن" }
+};
+
+// 两张图表的行标题
+// Row titles for both charts
+const LangText kSelfDiagFpsChart[] = {
+    { "eng", "Frame rate" }, { "zho-cn", "帧率" }, { "zho-tw", "影格率" },
+    { "kor", "프레임률" }, { "jpn", "フレームレート" }, { "ger", "Bildrate" },
+    { "fre", "Fréquence d'images" }, { "spa-es", "Tasa de fotogramas" }, { "spa-mx", "Tasa de fotogramas" },
+    { "por-br", "Taxa de quadros" }, { "rus", "Частота кадров" }, { "ita", "Frequenza fotogrammi" },
+    { "pol", "Liczba klatek" }, { "tur", "Kare hızı" }, { "ara", "معدل الإطارات" }
+};
+const LangText kSelfDiagMsChart[] = {
+    { "eng", "Frame time" }, { "zho-cn", "帧时间" }, { "zho-tw", "影格時間" },
+    { "kor", "프레임 시간" }, { "jpn", "フレーム時間" }, { "ger", "Frame-Zeit" },
+    { "fre", "Temps par image" }, { "spa-es", "Tiempo por fotograma" }, { "spa-mx", "Tiempo por fotograma" },
+    { "por-br", "Tempo por quadro" }, { "rus", "Время кадра" }, { "ita", "Tempo per fotogramma" },
+    { "pol", "Czas klatki" }, { "tur", "Kare süresi" }, { "ara", "زمن الإطار" }
+};
+
+// 诊断页没有可绘制图层的提示：与叠加层管理页的提示区分，不暗示可以在本页管理图层
+// Hint used when the diagnostics page has no layer to plot; unlike the overlay page it never implies management
+const LangText kSelfDiagNoLayers[] = {
+    { "eng", "No enabled mod overlay layer is currently drawn, so there is no cost to chart." },
+    { "zho-cn", "当前没有启用的模组叠加层在绘制，因此没有可绘制的耗时曲线。" },
+    { "zho-tw", "目前沒有啟用的模組疊加層在繪製，因此沒有可繪製的耗時曲線。" },
+    { "kor", "현재 활성화된 모드 오버레이가 없어 표시할 비용 곡선이 없습니다." },
+    { "jpn", "有効なModオーバーレイが描画されていないため、表示できるコスト曲線はありません。" },
+    { "ger", "Es wird derzeit keine aktive Mod-Überlagerung gezeichnet, daher gibt es keine Kostenkurve." },
+    { "fre", "Aucune superposition active de mod n'est dessinée, il n'y a donc pas de courbe de coût." },
+    { "spa-es", "No se está dibujando ninguna superposición activa de mod, así que no hay curva de coste." },
+    { "spa-mx", "No se está dibujando ninguna superposición activa de mod, así que no hay curva de coste." },
+    { "por-br", "Nenhuma sobreposição ativa de mod está sendo desenhada, então não há curva de custo." },
+    { "rus", "Активные оверлеи модов сейчас не рисуются, поэтому кривых стоимости нет." },
+    { "ita", "Nessuna sovrapposizione attiva di mod viene disegnata, quindi non ci sono curve di costo." },
+    { "pol", "Żadna aktywna nakładka moda nie jest rysowana, więc nie ma krzywych kosztu." },
+    { "tur", "Etkin bir mod bindirmesi çizilmediği için maliyet eğrisi yok." },
+    { "ara", "لا تُرسم أي طبقة مود نشطة حالياً، لذا لا يوجد منحنى كلفة." }
+};
+
+// 环境表标题与两列表头
+// Environment section title and both column headers
+const LangText kSelfDiagEnvironmentTitle[] = {
+    { "eng", "Environment" }, { "zho-cn", "环境" }, { "zho-tw", "環境" },
+    { "kor", "환경" }, { "jpn", "環境" }, { "ger", "Umgebung" },
+    { "fre", "Environnement" }, { "spa-es", "Entorno" }, { "spa-mx", "Entorno" },
+    { "por-br", "Ambiente" }, { "rus", "Окружение" }, { "ita", "Ambiente" },
+    { "pol", "Środowisko" }, { "tur", "Ortam" }, { "ara", "البيئة" }
+};
+const LangText kSelfDiagEnvKeyColumn[] = {
+    { "eng", "Item" }, { "zho-cn", "项目" }, { "zho-tw", "項目" },
+    { "kor", "항목" }, { "jpn", "項目" }, { "ger", "Eintrag" },
+    { "fre", "Élément" }, { "spa-es", "Elemento" }, { "spa-mx", "Elemento" },
+    { "por-br", "Item" }, { "rus", "Параметр" }, { "ita", "Voce" },
+    { "pol", "Pozycja" }, { "tur", "Öğe" }, { "ara", "العنصر" }
+};
+const LangText kSelfDiagEnvValueColumn[] = {
+    { "eng", "Value" }, { "zho-cn", "数值" }, { "zho-tw", "數值" },
+    { "kor", "값" }, { "jpn", "値" }, { "ger", "Wert" },
+    { "fre", "Valeur" }, { "spa-es", "Valor" }, { "spa-mx", "Valor" },
+    { "por-br", "Valor" }, { "rus", "Значение" }, { "ita", "Valore" },
+    { "pol", "Wartość" }, { "tur", "Değer" }, { "ara", "القيمة" }
 };
 
 // "叠加层管理" 区块标题的多语言表
@@ -689,18 +864,25 @@ int SelfGetHomepage(const char* lang_code, CrimsonModHomepage* out_homepage, voi
     return 1;
 }
 
-// 宿主回调：返回固定的 "General"、"Overlays" 与 "About" 三个标签
-// Host callback: return the three fixed tabs "General", "Overlays" and "About"
+// 宿主回调：返回固定的 "General"、"Overlays"、"Diagnostics" 与 "About" 四个标签
+// Host callback: return the four fixed tabs "General", "Overlays", "Diagnostics" and "About"
 int SelfGetTabs(const char* lang_code, CrimsonModTabList* out_tabs, void*) {
     if (!out_tabs) return 0;
     // thread_local 静态缓冲：地址稳定，可以安全地返回给宿主持有
     // thread_local static buffer: stable address, safe to hand to the host for retention
-    static thread_local CrimsonModTabDescriptor s_tabs[3];
+    static thread_local CrimsonModTabDescriptor s_tabs[4];
     s_tabs[0] = { "General",  PickByLang(lang_code, kSelfTabGeneral,  std::size(kSelfTabGeneral),  "General") };
     s_tabs[1] = { "Overlays", PickByLang(lang_code, kSelfTabOverlays, std::size(kSelfTabOverlays), "Overlays") };
-    s_tabs[2] = { "About",    PickByLang(lang_code, kSelfTabAbout,    std::size(kSelfTabAbout),    "About") };
+    // 诊断页签排在关于之前，且只在性能诊断开启时出现；关闭后页签整体隐藏。
+    // The Diagnostics tab sits before About and only exists while performance diagnostics are enabled;
+    // switching them off hides the tab entirely.
+    int tabCount = 2;
+    if (cmm::HostConfigStore::Instance().GetSnapshot().diagnostics_enabled) {
+        s_tabs[tabCount++] = { "Diagnostics", PickByLang(lang_code, kSelfTabDiagnostics, std::size(kSelfTabDiagnostics), "Diagnostics") };
+    }
+    s_tabs[tabCount++] = { "About", PickByLang(lang_code, kSelfTabAbout, std::size(kSelfTabAbout), "About") };
     out_tabs->tabs = s_tabs;
-    out_tabs->tab_count = 3;
+    out_tabs->tab_count = tabCount;
     return 1;
 }
 
@@ -726,7 +908,8 @@ int SelfGetTabContent(const char* tab_key, const char* lang_code, CrimsonModTabC
         static thread_local CrimsonModSettingItem s_persist_items[3];
         static thread_local CrimsonModSettingItem s_test_items[3];
         static thread_local CrimsonModSettingItem s_toast_items[1];
-        static thread_local CrimsonModSection s_sections[7];
+        static thread_local CrimsonModSettingItem s_diag_items[1];
+        static thread_local CrimsonModSection s_sections[8];
         static thread_local CrimsonModSettingItem s_appearance_items[3];
 
         const auto& langs = cmm::I18nManager::GetSupportedLanguages();
@@ -1032,8 +1215,23 @@ int SelfGetTabContent(const char* tab_key, const char* lang_code, CrimsonModTabC
             PickByLang(lang_code,opacityDescription,std::size(opacityDescription),opacityDescription[0].text));
         s_appearance_items[2].current_value = crimson::Value(static_cast<int>(cfg.radial_background_opacity));
         s_sections[6] = {"sec_self_appearance",PickByLang(lang_code,appearanceTitle,std::size(appearanceTitle),appearanceTitle[0].text),s_appearance_items,3};
+        // 性能诊断开关放在这里：诊断页签只在这个开关打开时出现，关掉后页签整体消失。
+        // The performance diagnostics switch lives here: the Diagnostics tab only exists while this switch is on,
+        // so turning it off removes the whole tab.
+        s_diag_items[0] = crimson::Toggle(
+            "Diagnostics.Enabled",
+            PickByLang(lang_code, kSelfDiagEnable, std::size(kSelfDiagEnable), kSelfDiagEnable[0].text),
+            false,
+            PickByLang(lang_code, kSelfDiagEnableDesc, std::size(kSelfDiagEnableDesc), kSelfDiagEnableDesc[0].text));
+        s_diag_items[0].current_value = crimson::Value(cfg.diagnostics_enabled);
+        s_sections[7] = {
+            "sec_self_diagnostics",
+            PickByLang(lang_code, kSelfSecDiagPerformance, std::size(kSelfSecDiagPerformance), kSelfSecDiagPerformance[0].text),
+            s_diag_items,
+            1
+        };
         out_content->sections = s_sections;
-        out_content->section_count = 7;
+        out_content->section_count = 8;
         return 1;
     }
 
@@ -1101,6 +1299,222 @@ int SelfGetTabContent(const char* tab_key, const char* lang_code, CrimsonModTabC
         };
         out_content->sections = &s_overlay_section;
         out_content->section_count = 1;
+        return 1;
+    }
+
+    // "Diagnostics" 页：聚合周期与立即写出、帧率/帧时间图表、逐层耗时图表与环境配置表
+    // "Diagnostics" page: aggregation period and write-now, frame-rate and frame-time charts, per-layer cost charts
+    // and the environment table
+    if (std::strcmp(tab_key, "Diagnostics") == 0) {
+        static thread_local CrimsonModSettingItem s_perf_items[2];
+        static thread_local CrimsonModSettingItem s_frame_items[2];
+        static thread_local CrimsonModSettingItem s_env_items[1];
+        static thread_local CrimsonModSection s_sections[4];
+        static thread_local std::vector<CrimsonModSettingItem> s_layer_items;
+        static thread_local std::vector<std::string> s_layer_keys;
+        static thread_local std::vector<std::string> s_layer_titles;
+        static thread_local std::vector<std::string> s_table_cells;
+        static thread_local std::vector<const char*> s_table_cell_ptrs;
+        static const char* s_table_headers[2]{};
+        // 图表配置只在缺失时挂接一次：重新 Set 会清空已有采样，曲线不应因翻页而重来。
+        // Chart configs are attached once when missing: re-running Set would clear existing samples, so the curves
+        // must not restart just because the page was rebuilt.
+        static thread_local CrimsonChartSeries s_fps_series{};
+        static thread_local CrimsonChartSeries s_ms_series[2]{};
+        static thread_local CrimsonChart s_fps_chart{};
+        static thread_local CrimsonChart s_ms_chart{};
+        static thread_local CrimsonChartSeries s_layer_series{};
+        static thread_local CrimsonChart s_layer_chart{};
+
+        const auto cfg = cmm::HostConfigStore::Instance().GetSnapshot();
+        auto& diag = cmm::Diagnostics::Instance();
+        auto& charts = cmm::ChartStore::Instance();
+        bool layout_changed = false;
+
+        if (!charts.Find(kSelfModId, "Diagnostics", "Diagnostics.FpsChart")) {
+            s_fps_series.label = "FPS";
+            s_fps_series.capacity = 120;
+            s_fps_chart.struct_size = sizeof(CrimsonChart);
+            s_fps_chart.kind = CRIMSON_CHART_AREA;
+            s_fps_chart.flags = CRIMSON_CHART_FIXED_Y_MIN;
+            s_fps_chart.height_rows = 3;
+            s_fps_chart.y_min = 0.0f;
+            s_fps_chart.value_format = "%.0f";
+            s_fps_chart.series = &s_fps_series;
+            s_fps_chart.series_count = 1;
+            charts.Set(kSelfModId, "Diagnostics", "Diagnostics.FpsChart", &s_fps_chart, layout_changed);
+        }
+        if (!charts.Find(kSelfModId, "Diagnostics", "Diagnostics.MsChart")) {
+            // 两条曲线：平均帧时间与窗口内最长帧时间，避免把最长值当成帧时间读数
+            // Two series: the average frame time and the window's worst frame time, so the worst value is never
+            // mistaken for the frame time reading
+            s_ms_series[0].label = "avg ms";
+            s_ms_series[0].capacity = 120;
+            s_ms_series[1].label = "worst ms";
+            s_ms_series[1].capacity = 120;
+            s_ms_chart.struct_size = sizeof(CrimsonChart);
+            s_ms_chart.kind = CRIMSON_CHART_LINE;
+            s_ms_chart.flags = CRIMSON_CHART_FIXED_Y_MIN;
+            s_ms_chart.height_rows = 3;
+            s_ms_chart.y_min = 0.0f;
+            s_ms_chart.value_format = "%.2f";
+            s_ms_chart.series = s_ms_series;
+            s_ms_chart.series_count = 2;
+            charts.Set(kSelfModId, "Diagnostics", "Diagnostics.MsChart", &s_ms_chart, layout_changed);
+        }
+
+        // 每层一行图表：行按已注册图层生成，采样数据由渲染线程推送，因此图层在打开页面前
+        // 就已出现，也不会因为当时还没有采样而漏掉。
+        // One chart row per layer: rows follow registered layers while samples arrive from the render thread,
+        // so a layer shows up before the page is opened and is never dropped just because it had no sample yet.
+        const auto registeredLayers = cmm::ModRegistry::Instance().GetOverlayLayersSnapshot();
+        std::vector<cmm::OverlayLayerTiming> layers;
+        diag.SnapshotOverlay(&layers);
+        const std::size_t drawnLayerCount = std::count_if(registeredLayers.begin(), registeredLayers.end(),
+            [](const auto& layer) { return layer.enabled; });
+        s_layer_items.clear();
+        s_layer_keys.clear();
+        s_layer_titles.clear();
+        s_layer_items.reserve(registeredLayers.size() + 1);
+        s_layer_keys.reserve(registeredLayers.size() + 1);
+        s_layer_titles.reserve(registeredLayers.size() + 1);
+        for (const auto& registered : registeredLayers) {
+            if (!registered.enabled) continue;
+            const auto& layer = registered;
+            s_layer_keys.push_back("Diagnostics.Layer:" + layer.mod_id + ":" + layer.layer_id);
+            s_layer_titles.push_back(layer.display_name.empty()
+                ? layer.mod_id + " / " + layer.layer_id
+                : layer.display_name + " [" + layer.mod_id + "]");
+            const std::string& chart_key = s_layer_keys.back();
+            if (!charts.Find(kSelfModId, "Diagnostics", chart_key)) {
+                s_layer_series.label = layer.layer_id.c_str();
+                s_layer_series.capacity = 120;
+                s_layer_chart.struct_size = sizeof(CrimsonChart);
+                s_layer_chart.kind = CRIMSON_CHART_AREA;
+                s_layer_chart.flags = CRIMSON_CHART_FIXED_Y_MIN;
+                s_layer_chart.height_rows = 2;
+                s_layer_chart.y_min = 0.0f;
+                s_layer_chart.value_format = "%.2f";
+                s_layer_chart.series = &s_layer_series;
+                s_layer_chart.series_count = 1;
+                bool layer_layout_changed = false;
+                charts.Set(kSelfModId, "Diagnostics", chart_key, &s_layer_chart, layer_layout_changed);
+            }
+            s_layer_items.push_back(crimson::LongText(chart_key.c_str(), s_layer_titles.back().c_str(), ""));
+        }
+        if (s_layer_items.empty()) {
+            // 没有叠加层时不画空图，只留一行说明
+            // With no overlay layers there is nothing to plot, so a single line explains the empty section
+            static thread_local CrimsonModSettingItem s_empty_item;
+            s_empty_item = crimson::LongText(
+                "Diagnostics.NoLayers",
+                "",
+                PickByLang(lang_code, kSelfDiagNoLayers, std::size(kSelfDiagNoLayers), kSelfDiagNoLayers[0].text));
+            s_layer_items.push_back(s_empty_item);
+        }
+
+        const auto& env = cmm::GetEnvironmentSnapshot();
+        const auto backend = cmm::hook::DxgiPresentHookEngine::Instance().GetBackendSnapshot();
+        std::uint64_t frameIndex = 0;
+        cmm::hook::DxgiPresentHookEngine::Instance().GetFrameStats(&frameIndex, nullptr, nullptr, nullptr);
+        const std::string configPath = WideToUtf8(cmm::HostConfigStore::Instance().GetPath());
+        const std::string logPath = WideToUtf8(cmm::GetLogFilePath());
+
+        s_table_cells.clear();
+        const auto addRow = [&](const std::string& label, const std::string& value) {
+            s_table_cells.push_back(label);
+            s_table_cells.push_back(value);
+        };
+        addRow("Version", std::format("{} / API {} B", CRIMSON_MOD_MENU_VERSION_STRING, sizeof(CrimsonModMenuApiV1)));
+        addRow("Game", env.game_exe.empty() ? std::string("--") : std::format("{} {}", env.game_exe, env.game_version));
+        addRow("Renderer", backend.bound
+            ? std::format("{} {}x{}  color={}  white={:.0f} nits", backend.d3d12 ? "D3D12" : "D3D11",
+                          backend.width, backend.height, backend.color_mode, backend.paper_white_nits)
+            : std::string("unbound"));
+        addRow("Presented frames", std::to_string(frameIndex));
+        addRow("Display", env.display_width
+            ? std::format("{}x{}@{} Hz", env.display_width, env.display_height, env.display_refresh_hz)
+            : std::string("--"));
+        addRow("GPU", env.gpu.empty() ? std::string("--") : std::format("{}  {} MiB", env.gpu, env.vram_mib));
+        addRow("CPU", env.cpu.empty() ? std::string("--") : env.cpu);
+        addRow("Memory", std::format("{} MiB free / {} MiB total", env.ram_available_mib, env.ram_total_mib));
+        addRow("Windows", env.windows_version.empty() ? std::string("--") : env.windows_version);
+        addRow("Language", (lang_code && lang_code[0]) ? lang_code : "eng");
+        addRow("Mods", std::format("{} mods / {} overlay layers",
+                                   cmm::ModRegistry::Instance().GetModCount(), drawnLayerCount));
+        addRow("Period", std::format("{} s", cfg.diagnostics_period_seconds));
+        addRow("Config file", configPath.empty() ? std::string("--") : configPath);
+        addRow("Log file", logPath.empty() ? std::string("--") : logPath);
+
+        s_table_cell_ptrs.clear();
+        s_table_cell_ptrs.reserve(s_table_cells.size());
+        for (const auto& cell : s_table_cells) s_table_cell_ptrs.push_back(cell.c_str());
+        s_table_headers[0] = PickByLang(lang_code, kSelfDiagEnvKeyColumn, std::size(kSelfDiagEnvKeyColumn),
+                                        kSelfDiagEnvKeyColumn[0].text);
+        s_table_headers[1] = PickByLang(lang_code, kSelfDiagEnvValueColumn, std::size(kSelfDiagEnvValueColumn),
+                                        kSelfDiagEnvValueColumn[0].text);
+        s_env_items[0] = crimson::Item(
+            CRIMSON_CONTROL_TABLE,
+            "Diagnostics.Environment",
+            PickByLang(lang_code, kSelfDiagEnvironmentTitle, std::size(kSelfDiagEnvironmentTitle),
+                       kSelfDiagEnvironmentTitle[0].text),
+            crimson::Value(""));
+        s_env_items[0].read_only = 1;
+        s_env_items[0].constraints.table_headers = s_table_headers;
+        s_env_items[0].constraints.table_column_count = 2;
+        s_env_items[0].constraints.table_cells = s_table_cell_ptrs.data();
+        s_env_items[0].constraints.table_row_count = static_cast<uint32_t>(s_table_cells.size() / 2);
+
+        s_perf_items[0] = crimson::IntSlider(
+            "Diagnostics.PeriodSeconds",
+            PickByLang(lang_code, kSelfDiagPeriod, std::size(kSelfDiagPeriod), kSelfDiagPeriod[0].text),
+            60, 10, 600, 10, "%d",
+            PickByLang(lang_code, kSelfDiagPeriodDesc, std::size(kSelfDiagPeriodDesc), kSelfDiagPeriodDesc[0].text));
+        s_perf_items[0].current_value = crimson::Value(static_cast<int>(cfg.diagnostics_period_seconds));
+        const char* const flushLabel = PickByLang(
+            lang_code, kSelfDiagFlush, std::size(kSelfDiagFlush), kSelfDiagFlush[0].text);
+        s_perf_items[1] = crimson::Button(
+            "Diagnostics.Flush",
+            flushLabel,
+            flushLabel,
+            PickByLang(lang_code, kSelfDiagPeriodDesc, std::size(kSelfDiagPeriodDesc), kSelfDiagPeriodDesc[0].text));
+
+        s_frame_items[0] = crimson::LongText(
+            "Diagnostics.FpsChart",
+            PickByLang(lang_code, kSelfDiagFpsChart, std::size(kSelfDiagFpsChart), kSelfDiagFpsChart[0].text),
+            "");
+        s_frame_items[1] = crimson::LongText(
+            "Diagnostics.MsChart",
+            PickByLang(lang_code, kSelfDiagMsChart, std::size(kSelfDiagMsChart), kSelfDiagMsChart[0].text),
+            "");
+
+        s_sections[0] = {
+            "sec_self_diag_performance",
+            PickByLang(lang_code, kSelfSecDiagPerformance, std::size(kSelfSecDiagPerformance), kSelfSecDiagPerformance[0].text),
+            s_perf_items,
+            2
+        };
+        s_sections[1] = {
+            "sec_self_diag_frame",
+            PickByLang(lang_code, kSelfSecDiagFrame, std::size(kSelfSecDiagFrame), kSelfSecDiagFrame[0].text),
+            s_frame_items,
+            2
+        };
+        s_sections[2] = {
+            "sec_self_diag_overlay",
+            PickByLang(lang_code, kSelfSecDiagOverlay, std::size(kSelfSecDiagOverlay), kSelfSecDiagOverlay[0].text),
+            s_layer_items.data(),
+            static_cast<uint32_t>(s_layer_items.size())
+        };
+        s_sections[3] = {
+            "sec_self_diag_environment",
+            PickByLang(lang_code, kSelfDiagEnvironmentTitle, std::size(kSelfDiagEnvironmentTitle),
+                       kSelfDiagEnvironmentTitle[0].text),
+            s_env_items,
+            1
+        };
+        out_content->sections = s_sections;
+        out_content->section_count = 4;
         return 1;
     }
 
@@ -1239,7 +1653,7 @@ void SelfOnSettingChanged(const char*, const char* key, const CrimsonSettingValu
         // After a language switch, refresh the mod list and the self tab so the UI re-localizes immediately
         ApplySelfLanguageIndex(val->int_val);
         cmm::ModRegistry::Instance().RefreshModList();
-        cmm::ModRegistry::Instance().RefreshTab("CDModMenu", "");
+        cmm::ModRegistry::Instance().RefreshTab(kSelfModId, "");
     // 键盘热键变化：写回配置并重新同步输入绑定
     // Keyboard hotkey changed: persist it to the config and re-sync the input bindings
     } else if (std::strcmp(key, "General.ToggleKey") == 0 && val->type == CRIMSON_VALUE_STRING) {
@@ -1283,6 +1697,15 @@ void SelfOnSettingChanged(const char*, const char* key, const CrimsonSettingValu
         cmm::HostConfigStore::Instance().UpdateVirtualGamepadOverlay(val->bool_val != 0);
     } else if (std::strcmp(key, "General.ForceVirtualKeyboard") == 0 && val->type == CRIMSON_VALUE_BOOL) {
         cmm::HostConfigStore::Instance().UpdateForceVirtualKeyboard(val->bool_val != 0);
+    // 性能诊断开关与聚合周期：写回配置并立即同步到诊断单例
+    // Performance diagnostics switch and period: persist them and apply them to the diagnostics singleton right away
+    } else if (std::strcmp(key, "Diagnostics.Enabled") == 0 && val->type == CRIMSON_VALUE_BOOL) {
+        cmm::HostConfigStore::Instance().UpdateDiagnosticsEnabled(val->bool_val != 0);
+        // 页签列表随开关变化，必须重新查询宿主自己的标签集。
+        // The tab list changes with the switch, so the host's own tab set has to be queried again.
+        cmm::ModRegistry::Instance().RefreshTab(kSelfModId, "");
+    } else if (std::strcmp(key, "Diagnostics.PeriodSeconds") == 0 && val->type == CRIMSON_VALUE_INT) {
+        cmm::HostConfigStore::Instance().UpdateDiagnosticsPeriodSeconds(static_cast<unsigned>(val->int_val));
     // 叠加层开关与排序：原生排序控件组响应
     // Overlay toggle and order: native reorder control group response
     } else if (std::strncmp(key, "Overlay.Layer:", 14) == 0 && val->type == CRIMSON_VALUE_BOOL) {
@@ -1310,7 +1733,7 @@ void SelfOnSettingChanged(const char*, const char* key, const CrimsonSettingValu
             std::string layer_id(colon + 1);
             const int zOrder = (val->type == CRIMSON_VALUE_INT) ? val->int_val : static_cast<int>(val->float_val);
             cmm::ModRegistry::Instance().SetOverlayLayerOrder(mod_id, layer_id, zOrder);
-            cmm::ModRegistry::Instance().RefreshTab("CDModMenu", "Overlays");
+            cmm::ModRegistry::Instance().RefreshTab(kSelfModId, "Overlays");
         }
     }
 }
@@ -1318,7 +1741,16 @@ void SelfOnSettingChanged(const char*, const char* key, const CrimsonSettingValu
 // 关于页外链按钮回调：在后台浏览器线程异步打开仓库、作者主页、Wiki 与 Discord。
 // About-page link button callback: opens repository, author profile, Wiki, and Discord asynchronously on the browser thread.
 void SelfOnButtonClicked(const char* tab_key, const char* key, void*) {
-    if (!tab_key || !key || std::strcmp(tab_key, "About") != 0) return;
+    if (!tab_key || !key) return;
+    // 诊断页：立即输出一次聚合窗口，便于对照游戏内正在发生的问题
+    // Diagnostics page: emit the current aggregation window immediately for comparing against what just happened in game
+    if (std::strcmp(tab_key, "Diagnostics") == 0) {
+        if (std::strcmp(key, "Diagnostics.Flush") == 0) {
+            cmm::Diagnostics::Instance().FlushAggregate("manual");
+        }
+        return;
+    }
+    if (std::strcmp(tab_key, "About") != 0) return;
     if (std::strcmp(key, "About.LinkGitHub") == 0) {
         cmm::OpenBrowserAsync(L"https://github.com/dofo7777/Crimson-Mod-Menu");
     } else if (std::strcmp(key, "About.LinkAuthor") == 0) {
@@ -1339,7 +1771,7 @@ void SelfResetDefaults(const char* tab_key, void*) {
         ApplySelfLanguageIndex(0);
         SyncInputBindingsFromConfig(cmm::HostConfigStore::Instance().GetSnapshot());
         cmm::ModRegistry::Instance().RefreshModList();
-        cmm::ModRegistry::Instance().RefreshTab("CDModMenu", "");
+        cmm::ModRegistry::Instance().RefreshTab(kSelfModId, "");
     }
 }
 
@@ -1369,7 +1801,7 @@ void RegisterMenu() {
     CrimsonModRegistration reg{};
     reg.abi_version = CRIMSON_MOD_SETTINGS_ABI_VERSION;
     reg.struct_size = sizeof(reg);
-    reg.mod_id = "CDModMenu";
+    reg.mod_id = kSelfModId;
     reg.fallback_name = kSelfModName;
     reg.mod_version = CRIMSON_MOD_MENU_VERSION_STRING;
     reg.mod_author = "dofo7777, Daebak";
@@ -1386,6 +1818,26 @@ void RegisterMenu() {
     reg.reset_defaults = &SelfResetDefaults;
     reg.on_save_config = &SelfSaveConfig;
     cmm::ModRegistry::Instance().RegisterMod(&reg);
+
+    // 性能诊断的图表采样：直接写进诊断页的两条曲线；菜单关闭时渲染线程仍会推送，曲线因此保持连续。
+    // Chart sink for performance diagnostics: writes straight into the two Diagnostics-page curves; the render thread
+    // keeps pushing while the menu is closed, so the curves stay continuous.
+    cmm::Diagnostics::Instance().SetChartSink([](float average_fps, float average_ms, float worst_ms) {
+        auto& charts = cmm::ChartStore::Instance();
+        charts.Push(kSelfModId, "Diagnostics", "Diagnostics.FpsChart", 0, average_fps);
+        charts.Push(kSelfModId, "Diagnostics", "Diagnostics.MsChart", 0, average_ms);
+        charts.Push(kSelfModId, "Diagnostics", "Diagnostics.MsChart", 1, worst_ms);
+    });
+    // 逐层耗时曲线：图表键与诊断页的图层行同构，未打开过诊断页时 Push 自动失败，不会拖慢渲染
+    // Per-layer cost curves: chart keys mirror the layer rows on the diagnostics page; pushes fail harmlessly
+    // while that page has never been built, so rendering never slows down
+    cmm::Diagnostics::Instance().SetOverlaySink([](const char* mod_id, const char* layer_id, float milliseconds) {
+        std::string key = "Diagnostics.Layer:";
+        key += mod_id ? mod_id : "";
+        key += ':';
+        key += layer_id ? layer_id : "";
+        cmm::ChartStore::Instance().Push(kSelfModId, "Diagnostics", key, 0, milliseconds);
+    });
 
     // 启动 DXGI Present 叠加层；失败只记录警告，不致命
     // Start the DXGI Present overlay; failure is only logged as a warning, not fatal

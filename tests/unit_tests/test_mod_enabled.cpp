@@ -139,9 +139,9 @@ int TestModEnabler() {
     ENABLE_CHECK(CrimsonModMenu_IsModEnabled("alpha") == 0 && CrimsonModMenu_IsModEnabled("unknown_mod") == 1);
     ENABLE_CHECK(CrimsonModMenu_IsModEnabled(nullptr) == -1 && CrimsonModMenu_IsModEnabled("") == -1 &&
         CrimsonModMenu_IsModEnabled("bad id") == -1);
-    ENABLE_CHECK(RegisterNamed("CDModMenu", "Crimson Mod Menu") && RegisterNamed("alpha", "Alpha") && RegisterNamed("beta", "Beta"));
+    ENABLE_CHECK(RegisterNamed("CrimsonModMenu", "Crimson Mod Menu") && RegisterNamed("alpha", "Alpha") && RegisterNamed("beta", "Beta"));
     ENABLE_CHECK(!registry.IsModEnabled("alpha") && registry.IsModEnabled("beta"));
-    ENABLE_CHECK(!registry.SetModEnabled("CDModMenu", false) && registry.IsModEnabled("CDModMenu"));
+    ENABLE_CHECK(!registry.SetModEnabled("CrimsonModMenu", false) && registry.IsModEnabled("CrimsonModMenu"));
     ENABLE_CHECK(!registry.SetModEnabled("missing", false) && config.IsModEnabled("missing"));
     crimson::Client client;
     ENABLE_CHECK(client.Connect() && client.HasEnableSwitch());
@@ -305,11 +305,11 @@ int TestModEnabler() {
     // 宿主行没有切换提示，切换动作也不改变其状态。
     // The host row has no toggle guide and the toggle action leaves it unchanged.
     model.Rebuild("eng");
-    model.selectedRowIndex = RowOf(model, "CDModMenu");
+    model.selectedRowIndex = RowOf(model, "CrimsonModMenu");
     ModEnablerTestAccess::Layout(controller);
     ENABLE_CHECK(toggleGuide() == model.keyguides.end());
     ModEnablerTestAccess::Input(controller, {OverlayAction::ResetDefault});
-    ENABLE_CHECK(registry.IsModEnabled("CDModMenu"));
+    ENABLE_CHECK(registry.IsModEnabled("CrimsonModMenu"));
     // 需要重启的模组在列表中显示待重启徽章，并弹出重启提示而非横幅。
     // A restart-required mod shows the pending-restart badge in the list and raises the restart notice instead of a banner.
     model.statusBanner.clear();
@@ -332,7 +332,7 @@ int TestModEnabler() {
     if (const char* dump = std::getenv("CMM_DUMP_MOD_ENABLER")) {
         using Microsoft::WRL::ComPtr;
         registry.Clear();
-        ENABLE_CHECK(RegisterNamed("CDModMenu", "Crimson Mod Menu", "1.0.0", "dofo7777"));
+        ENABLE_CHECK(RegisterNamed("CrimsonModMenu", "Crimson Mod Menu", "1.0.0", "dofo7777"));
         ENABLE_CHECK(RegisterNamed("photo_mode", "Photo Mode", "2.1.0", "Lens"));
         ENABLE_CHECK(RegisterNamed("weather_control", "Weather Control", "0.9.4", "Skywatch"));
         ENABLE_CHECK(RegisterNamed("better_hud", "Better HUD", "1.3.2", "Pixel"));

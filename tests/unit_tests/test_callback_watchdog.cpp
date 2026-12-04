@@ -56,10 +56,10 @@ int TestAwakeAndNestedTiming() {
         WATCH_EXPECT(!parent.Finish());
     }
     {
-        cmm::CallbackWatchScope host("CDModMenu", "host", 0);
+        cmm::CallbackWatchScope host("CrimsonModMenu", "host", 0);
         simulatedAwakeMs += 10000;
         cmm::PollCallbackWatchdogForTests();
-        WATCH_EXPECT(host.Finish() && !cmm::AreModCallbacksDisabled("CDModMenu"));
+        WATCH_EXPECT(host.Finish() && !cmm::AreModCallbacksDisabled("CrimsonModMenu"));
     }
     return 0;
 }

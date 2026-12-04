@@ -25,6 +25,11 @@ inline bool operator==(const CrimsonColorRGBA& a, const CrimsonColorRGBA& b) noe
 }
 
 namespace cmm {
+// 宿主自身的模组 id：注册进列表的条目、托管目录、ini 与日志都按它命名
+// The host's own mod id: the entry it registers, its managed folder, ini and logs are all named after it
+inline constexpr char kHostModId[] = "CrimsonModMenu";
+inline constexpr wchar_t kHostModWide[] = L"CrimsonModMenu";
+
 
 // 弹窗拥有提交文本；队列只共享不可变请求，结果在渲染线程分发。
 // Dialogs own submitted text; queues share immutable requests and dispatch results on the render thread.

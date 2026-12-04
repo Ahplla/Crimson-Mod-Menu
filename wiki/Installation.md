@@ -16,7 +16,7 @@ The menu supports Direct3D 12 and Direct3D 11 presentation. Overlay render callb
 
 For a default Steam installation, the menu plugin location is C:\Program Files (x86)\Steam\steamapps\common\Crimson Desert\bin64\CrimsonModMenu.asi.
 
-The menu creates CrimsonModMenu.ini beside its plugin when an existing configuration is absent. See [Configuration](Configuration.md) for the available options.
+The menu creates its configuration at Bin64\CrimsonModMenu\CrimsonModMenu\CrimsonModMenu.ini when an existing configuration is absent. See [Configuration](Configuration.md) for the available options.
 
 Keep the supplied LICENSE text and third party notices with the host package when redistributing it with a mod.
 
@@ -28,10 +28,10 @@ Try changing a simple setting, then use the Save prompt. Restart the game and ch
 
 ## Update
 
-Close the game, retain a copy of CrimsonModMenu.ini, the CrimsonModMenu.mods folder, and any mod configuration you want to preserve, then replace CrimsonModMenu.asi with the intended version. Keep each participating mod aligned with the API compatibility information supplied for that version.
+Close the game, retain a copy of the CrimsonModMenu folder, which holds the host configuration at CrimsonModMenu\CrimsonModMenu.ini together with every mod folder, then replace CrimsonModMenu.asi with the intended version. Keep each participating mod aligned with the API compatibility information supplied for that version.
 
 After updating, open the menu and check the installed mods, their tabs, and any custom overlays. Product and API versions are described in [Versions](Versions.md).
 
 ## Remove
 
-Close the game and remove CrimsonModMenu.asi from the loader's plugin location. Retaining CrimsonModMenu.ini preserves the menu configuration for a later installation. Review each dependent mod's requirements before changing its installation.
+Close the game and remove CrimsonModMenu.asi from the loader's plugin location. Retaining the CrimsonModMenu folder preserves the menu configuration for a later installation. Review each dependent mod's requirements before changing its installation.

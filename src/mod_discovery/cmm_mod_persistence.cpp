@@ -171,51 +171,170 @@ bool WriteFileAtomically(const std::wstring& path, const std::string& content) {
     return true;
 }
 
-// Windows 设备名不能作为文件名，加前缀避开。
-// Windows device names cannot be file names, so prefix them.
-std::wstring LegacyFileNameFor(const std::string& mod_id) {
-    std::string upper(mod_id);
-    for (auto& c : upper) c = static_cast<char>(c >= 'a' && c <= 'z' ? c - 32 : c);
-    const bool device = upper == "CON" || upper == "PRN" || upper == "AUX" || upper == "NUL" ||
-        (upper.size() == 4 && (upper.starts_with("COM") || upper.starts_with("LPT")) && upper[3] >= '0' && upper[3] <= '9');
-    return (device ? L"~" : L"") + std::wstring(mod_id.begin(), mod_id.end()) + L".ini";
-}
-
-// 文件名包含大小写位图，使区分大小写的 ID 在 Windows 默认目录中仍拥有独立文件。
-// Include a case bitmap so case-sensitive IDs still own distinct files in default Windows directories.
+// 每个模组的 ini 直接用 mod id 作文件名。
+// Each mod keeps its settings in an ini file named after the mod id.
 std::wstring FileNameFor(const std::string& mod_id) {
-    std::wstring name;
-    std::wstring mask;
-    constexpr wchar_t hex[] = L"0123456789abcdef";
-    for (std::size_t i = 0; i < mod_id.size(); i += 4) {
-        unsigned bits = 0;
-        for (std::size_t j = i; j < std::min(i + 4, mod_id.size()); ++j) {
-            const char c = mod_id[j];
-            const bool upper = c >= 'A' && c <= 'Z';
-            name += static_cast<wchar_t>(upper ? c + ('a' - 'A') : c);
-            if (upper) bits |= 1u << (j - i);
-        }
-        mask += hex[bits];
-    }
-    return name + L"~" + mask + L".ini";
+    return std::wstring(mod_id.begin(), mod_id.end()) + L".ini";
 }
 
-// 新文件优先；只导入实际文件名大小写完全一致的旧文件，并在下次保存时写入独立新路径。
-// Prefer the new file; import a legacy file only on an exact filename-case match and save to the distinct new path.
+// 模组子目录名与持久化文件同名（去掉 .ini 后缀），使同一个模组的 ini、日志与其它文件同处一层。
+// The mod sub folder shares the stored file name without the .ini suffix so one mod's ini, logs and other files live together.
+std::wstring FolderFor(const std::string& mod_id) {
+    return std::wstring(mod_id.begin(), mod_id.end());
+}
+
+// 旧布局用 <小写名>~<大小写位图> 编码大小写：位图的每个十六进制位对应四个字符里的大写位置。
+// The old layout encoded case as <lowercase>~<bitmap>, where each hex digit marks the uppercase letters of four characters.
+std::wstring RestoreLegacyModId(const std::wstring& name) {
+    std::wstring stem = name;
+    std::wstring extension;
+    const std::wstring ini = L".ini";
+    if (stem.size() > ini.size() && _wcsicmp(stem.c_str() + stem.size() - ini.size(), ini.c_str()) == 0) {
+        extension = stem.substr(stem.size() - ini.size());
+        stem.resize(stem.size() - ini.size());
+    }
+    const std::size_t tilde = stem.find_last_of(L'~');
+    if (tilde == std::wstring::npos || tilde == 0 || tilde + 1 == stem.size()) return {};
+    const std::wstring bitmap = stem.substr(tilde + 1);
+    // 位图长度必须与字符数匹配，否则视为普通名字
+    // The bitmap length must match the character count, otherwise the name is taken as is
+    if (bitmap.size() != (tilde + 3) / 4) return {};
+    std::wstring id = stem.substr(0, tilde);
+    for (std::size_t chunk = 0; chunk < bitmap.size(); ++chunk) {
+        const wchar_t hex = bitmap[chunk];
+        const bool digit = hex >= L'0' && hex <= L'9';
+        const wchar_t lower = static_cast<wchar_t>(hex | 0x20);
+        const bool letter = lower >= L'a' && lower <= L'f';
+        if (!digit && !letter) return {};
+        const unsigned bits = digit ? static_cast<unsigned>(hex - L'0') : static_cast<unsigned>(lower - L'a' + 10);
+        for (std::size_t j = 0; j < 4; ++j) {
+            const std::size_t index = chunk * 4 + j;
+            if (index >= id.size()) break;
+            if (((bits >> j) & 1u) != 0) id[index] = static_cast<wchar_t>(towupper(id[index]));
+        }
+    }
+    return id + extension;
+}
+
+
+// 逐项搬进目标目录：同名项保留目标已有文件，移不动的内容留在原处，绝不删除玩家数据。
+// Move entries into the target one by one: keep files that already exist, leave anything that cannot move, and never delete player data.
+void MergeDirectory(const std::wstring& from, const std::wstring& to) {
+    WIN32_FIND_DATAW entry{};
+    const HANDLE found = FindFirstFileW((from + L"\\*").c_str(), &entry);
+    if (found == INVALID_HANDLE_VALUE) return;
+    do {
+        if (wcscmp(entry.cFileName, L".") == 0 || wcscmp(entry.cFileName, L"..") == 0) continue;
+        const std::wstring source = from + L"\\" + entry.cFileName;
+        const std::wstring target = to + L"\\" + entry.cFileName;
+        if (GetFileAttributesW(target.c_str()) != INVALID_FILE_ATTRIBUTES) continue;
+        MoveFileW(source.c_str(), target.c_str());
+    } while (FindNextFileW(found, &entry));
+    FindClose(found);
+    // 只在源目录已空时才会成功，残留内容原样保留
+    // Only succeeds once the source is empty, so leftovers stay where they are
+    RemoveDirectoryW(from.c_str());
+}
+
+// 目录内的 ini 与其它文件也带位图后缀，改回原始 mod id 名；目标已存在时两者都保留
+// Files inside the folder carry the bitmap too, so they move back to the raw mod id; an existing target keeps both
+void NormalizeMaskedEntries(const std::wstring& dir) {
+    WIN32_FIND_DATAW entry{};
+    const HANDLE found = FindFirstFileW((dir + L"\\*").c_str(), &entry);
+    if (found == INVALID_HANDLE_VALUE) return;
+    std::vector<std::wstring> names;
+    do {
+        if (wcscmp(entry.cFileName, L".") == 0 || wcscmp(entry.cFileName, L"..") == 0) continue;
+        if ((entry.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) continue;
+        names.emplace_back(entry.cFileName);
+    } while (FindNextFileW(found, &entry));
+    FindClose(found);
+    for (const auto& name : names) {
+        const std::wstring restored = RestoreLegacyModId(name);
+        if (restored.empty() || restored == name) continue;
+        const std::wstring from = dir + L"\\" + name;
+        const std::wstring to = dir + L"\\" + restored;
+        if (GetFileAttributesW(to.c_str()) != INVALID_FILE_ATTRIBUTES) continue;
+        MoveFileW(from.c_str(), to.c_str());
+    }
+}
+
+// 把带位图后缀的旧目录与 ini 改成原始 mod id：能改名就改名，否则逐项合并，目标已有内容一律保留
+// Rename bitmap folders and ini files back to the raw mod id: rename when possible, merge otherwise, keeping every existing target
+void MigrateMaskedNames(const std::wstring& rootDir) {
+    WIN32_FIND_DATAW entry{};
+    const HANDLE found = FindFirstFileW((rootDir + L"\\*").c_str(), &entry);
+    if (found == INVALID_HANDLE_VALUE) return;
+    std::vector<std::wstring> folders, files;
+    do {
+        if (wcscmp(entry.cFileName, L".") == 0 || wcscmp(entry.cFileName, L"..") == 0) continue;
+        auto& bucket = (entry.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 ? folders : files;
+        bucket.emplace_back(entry.cFileName);
+    } while (FindNextFileW(found, &entry));
+    FindClose(found);
+    for (const auto& name : folders) {
+        const std::wstring restored = RestoreLegacyModId(name);
+        if (restored.empty() || restored == name) continue;
+        const std::wstring from = rootDir + L"\\" + name;
+        const std::wstring to = rootDir + L"\\" + restored;
+        if (!MoveFileW(from.c_str(), to.c_str())) {
+            if (GetFileAttributesW(to.c_str()) == INVALID_FILE_ATTRIBUTES) continue;
+            MergeDirectory(from, to);
+        }
+        NormalizeMaskedEntries(to);
+    }
+    for (const auto& name : files) {
+        const std::wstring restored = RestoreLegacyModId(name);
+        if (restored.empty() || restored == name) continue;
+        const std::wstring from = rootDir + L"\\" + name;
+        const std::wstring to = rootDir + L"\\" + restored;
+        if (GetFileAttributesW(to.c_str()) != INVALID_FILE_ATTRIBUTES) continue;
+        MoveFileW(from.c_str(), to.c_str());
+    }
+}
+
+// 迁移旧布局：<module>.mods\<名称>.ini 搬进 <module>\<名称>\<名称>.ini，位图后缀同时还原
+// Migrate the legacy layout: move <module>.mods\<name>.ini into <module>\<name>\<name>.ini and restore the bitmap suffix
+void MigrateLegacyModsDirectory(const std::wstring& rootDir) {
+    const std::wstring legacyRoot = rootDir + L".mods";
+    WIN32_FIND_DATAW entry{};
+    const HANDLE found = FindFirstFileW((legacyRoot + L"\\*.ini").c_str(), &entry);
+    if (found == INVALID_HANDLE_VALUE) return;
+    do {
+        if ((entry.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) continue;
+        std::wstring fileName = entry.cFileName;
+        const std::wstring restored = RestoreLegacyModId(fileName);
+        if (!restored.empty()) fileName = restored;
+        const std::wstring suffix = L".ini";
+        if (fileName.size() <= suffix.size()) continue;
+        fileName.resize(fileName.size() - suffix.size());
+        const std::wstring targetDir = rootDir + L"\\" + fileName;
+        EnsureNestedDirectory(targetDir);
+        const std::wstring to = targetDir + L"\\" + fileName + suffix;
+        // 目标已存在时不覆盖玩家已有设置
+        // Do not overwrite existing player settings when the target is already present
+        if (GetFileAttributesW(to.c_str()) != INVALID_FILE_ATTRIBUTES) continue;
+        MoveFileW((legacyRoot + L"\\" + entry.cFileName).c_str(), to.c_str());
+    } while (FindNextFileW(found, &entry));
+    FindClose(found);
+}
+
+// 新文件优先；更早的布局把 ini 直接放在根目录，仍按文件名大小写精确核对后读取
+// Prefer the current file; the earliest layout kept the ini at the root, still read after an exact filename-case check
 ReadResult ReadModFile(const std::wstring& directory, const std::string& mod_id, std::string& text) {
-    const auto result = ReadStoredFile(directory + L"\\" + FileNameFor(mod_id), text);
+    const auto result = ReadStoredFile(directory + L"\\" + FolderFor(mod_id) + L"\\" + FileNameFor(mod_id), text);
     if (result != ReadResult::Missing) return result;
-    const auto legacyName = LegacyFileNameFor(mod_id);
-    const auto legacyPath = directory + L"\\" + legacyName;
+    const std::wstring legacyName = FileNameFor(mod_id);
+    const std::wstring candidate = directory + L"\\" + legacyName;
     WIN32_FIND_DATAW found{};
-    const HANDLE search = FindFirstFileW(legacyPath.c_str(), &found);
+    const HANDLE search = FindFirstFileW(candidate.c_str(), &found);
     if (search == INVALID_HANDLE_VALUE) {
         const DWORD error = GetLastError();
-        return error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND ? ReadResult::Missing : ReadResult::Unreadable;
+        return (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) ? ReadResult::Missing : ReadResult::Unreadable;
     }
     FindClose(search);
     if (legacyName != found.cFileName) return ReadResult::Missing;
-    return ReadStoredFile(legacyPath, text);
+    return ReadStoredFile(candidate, text);
 }
 
 std::wstring DefaultDirectory() {
@@ -229,7 +348,11 @@ std::wstring DefaultDirectory() {
     const auto sep = base.find_last_of(L"\\/");
     const auto dot = base.find_last_of(L'.');
     if (dot != std::wstring::npos && (sep == std::wstring::npos || dot > sep)) base.resize(dot);
-    return base + L".mods";
+    // 首次使用时整理旧布局：带位图后缀的名字还原为原始 mod id，旧 CrimsonModMenu.mods 里的设置搬进模组目录
+    // Normalize the old layout once: bitmap names return to the raw mod id and legacy CrimsonModMenu.mods settings move into the mod folders
+    static const bool migrated = (MigrateMaskedNames(base), MigrateLegacyModsDirectory(base), true);
+    (void)migrated;
+    return base;
 }
 
 int Hex(char c) {
@@ -264,7 +387,7 @@ std::wstring ModPersistenceStore::GetDirectory() const {
 
 std::wstring ModPersistenceStore::PathFor(const std::string& mod_id) const {
     const auto dir = GetDirectory();
-    return dir.empty() ? std::wstring{} : dir + L"\\" + FileNameFor(mod_id);
+    return dir.empty() ? std::wstring{} : dir + L"\\" + FolderFor(mod_id) + L"\\" + FileNameFor(mod_id);
 }
 
 void ModPersistenceStore::Clear() {
@@ -340,7 +463,8 @@ bool ModPersistenceStore::Save(const std::string& mod_id, const std::vector<Stor
     std::lock_guard lock(m_mutex);
     const auto dir = m_directory.empty() ? DefaultDirectory() : m_directory;
     if (dir.empty()) return false;
-    const auto path = dir + L"\\" + FileNameFor(mod_id);
+    const auto modDir = dir + L"\\" + FolderFor(mod_id);
+    const auto path = modDir + L"\\" + FileNameFor(mod_id);
     // 保存前重新读取磁盘，合并期间被外部修改的键也能保留。
     // Re-read the disk before saving so keys edited externally in the meantime are preserved.
     std::string text;
@@ -367,7 +491,7 @@ bool ModPersistenceStore::Save(const std::string& mod_id, const std::vector<Stor
         }
         doc.Set(entry.tab_key, entry.item_key, EncodeValue(entry.value));
     }
-    if (!CreateDirectoryW(dir.c_str(), nullptr) && GetLastError() != ERROR_ALREADY_EXISTS) {
+    if (!CreateDirectoryW(modDir.c_str(), nullptr) && GetLastError() != ERROR_ALREADY_EXISTS) {
         LogWarn("ModPersistenceStore: cannot create settings folder (err=%lu)", GetLastError());
         return false;
     }
@@ -484,6 +608,179 @@ bool ModPersistenceStore::DecodeValue(std::string_view text, OwnedSettingValue& 
     }
     default: return false;
     }
+}
+
+namespace {
+
+// UTF-8 相对路径转宽字符，失败返回空串
+// Widen a UTF-8 relative path, returning an empty string on failure
+std::wstring WidenRelative(const char* relative) {
+    if (!relative || !*relative) return {};
+    const int size = MultiByteToWideChar(CP_UTF8, 0, relative, -1, nullptr, 0);
+    if (size <= 1) return {};
+    std::wstring wide(static_cast<std::size_t>(size - 1), L'\0');
+    if (MultiByteToWideChar(CP_UTF8, 0, relative, -1, wide.data(), size) <= 0) return {};
+    return wide;
+}
+
+// 逐段创建目录，绝对路径与上跳段已在调用前拒绝
+// Create directories segment by segment; absolute paths and parent segments are rejected by the caller
+bool EnsureNestedDirectory(const std::wstring& path) {
+    std::wstring current;
+    for (std::size_t i = 0; i < path.size(); ++i) {
+        current.push_back(path[i]);
+        const bool last = (i + 1 == path.size());
+        if (!last && path[i] != L'\\' && path[i] != L'/') continue;
+        const auto trimmed = current.find_last_not_of(L"\\/");
+        if (trimmed == std::wstring::npos) continue;
+        const std::wstring segment = current.substr(0, trimmed + 1);
+        if (segment.size() == 2 && segment[1] == L':') continue;
+        CreateDirectoryW(segment.c_str(), nullptr);
+    }
+    return true;
+}
+
+} // namespace
+
+// 返回模组数据目录，目录不存在时创建
+// Return the mod data folder, creating it when missing
+bool ModDataDirectoryPath(const std::string& mod_id, std::wstring* out_dir) {
+    if (!out_dir || !SafeModId(mod_id)) return false;
+    const std::wstring root = DefaultDirectory();
+    if (root.empty()) return false;
+    const std::wstring dir = root + L"\\" + FolderFor(mod_id);
+    EnsureNestedDirectory(dir);
+    *out_dir = dir;
+    return true;
+}
+
+namespace {
+
+// 在指定托管目录内解析相对路径，拒绝绝对路径、盘符与 .. 段
+// Resolve a relative path inside the given managed folder, rejecting absolute paths, drive letters and parent segments
+bool ResolveManagedRelative(const std::wstring& dir, const char* relative, std::wstring* out_path) {
+    if (!out_path || dir.empty()) return false;
+    const std::wstring rel = WidenRelative(relative);
+    if (rel.empty()) return false;
+    if (rel[0] == L'\\' || rel[0] == L'/') return false;
+    if (rel.size() > 1 && rel[1] == L':') return false;
+    static const std::wstring kParent = L"..";
+    if (rel.find(kParent) != std::wstring::npos) return false;
+    std::wstring path = dir + L"\\" + rel;
+    const auto separator = path.find_last_of(L"\\/");
+    if (separator != std::wstring::npos) EnsureNestedDirectory(path.substr(0, separator));
+    *out_path = std::move(path);
+    return true;
+}
+
+} // namespace
+
+bool ModFilePath(const std::string& mod_id, const char* relative, std::wstring* out_path) {
+    std::wstring dir;
+    if (!ModDataDirectoryPath(mod_id, &dir)) return false;
+    return ResolveManagedRelative(dir, relative, out_path);
+}
+
+// 在命名空间内打开文件，mode 位含义与 CrimsonFileMode 一致
+// Open a file inside the namespace, with mode bits matching CrimsonFileMode
+void* ModFileOpen(const std::string& mod_id, const char* relative, std::uint32_t mode) {
+    std::wstring path;
+    if (!ModFilePath(mod_id, relative, &path)) return nullptr;
+    const bool read = (mode & 1u) != 0;
+    const bool write = (mode & 2u) != 0;
+    const bool append = (mode & 4u) != 0;
+    const bool create = (mode & 8u) != 0;
+    const bool truncate = (mode & 16u) != 0;
+    DWORD access = 0;
+    if (read) access |= GENERIC_READ;
+    if (write || append || truncate) access |= GENERIC_WRITE;
+    if (access == 0) access = GENERIC_READ;
+    DWORD disposition = OPEN_EXISTING;
+    if (truncate) disposition = CREATE_ALWAYS;
+    else if (create) disposition = OPEN_ALWAYS;
+    const DWORD share = (write || append || truncate) ? FILE_SHARE_READ : (FILE_SHARE_READ | FILE_SHARE_WRITE);
+    const HANDLE handle = CreateFileW(path.c_str(), access, share, nullptr, disposition, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (handle == INVALID_HANDLE_VALUE) return nullptr;
+    if (append) SetFilePointer(handle, 0, nullptr, FILE_END);
+    return static_cast<void*>(handle);
+}
+
+// 同卷原子替换，目标已存在时整体替换而不是原地改写
+// Atomic replace on the same volume so an existing target is swapped whole instead of rewritten in place
+bool ModFileReplace(const std::string& mod_id, const char* temporary_relative, const char* target_relative) {
+    std::wstring from;
+    std::wstring to;
+    if (!ModFilePath(mod_id, temporary_relative, &from) || !ModFilePath(mod_id, target_relative, &to)) return false;
+    return MoveFileExW(from.c_str(), to.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
+}
+
+// 删除命名空间内的文件，文件本就不存在也算成功
+// Delete a file inside the namespace, treating an already missing file as success
+bool ModFileDelete(const std::string& mod_id, const char* relative) {
+    std::wstring path;
+    if (!ModFilePath(mod_id, relative, &path)) return false;
+    if (DeleteFileW(path.c_str())) return true;
+    return GetLastError() == ERROR_FILE_NOT_FOUND || GetLastError() == ERROR_PATH_NOT_FOUND;
+}
+
+// 把玩家目录下的旧文件导入命名空间，overwrite 为 0 时保留已有目标
+// Import a legacy file from the player folder into the namespace, keeping an existing target when overwrite is 0
+bool ModFileImportLegacy(const std::string& mod_id, const char* source_path, const char* target_relative, bool overwrite) {
+    const std::wstring source = WidenRelative(source_path);
+    if (source.empty()) return false;
+    std::wstring target;
+    if (!ModFilePath(mod_id, target_relative, &target)) return false;
+    if (GetFileAttributesW(target.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        if (!overwrite) return true;
+        return CopyFileW(source.c_str(), target.c_str(), FALSE) != 0;
+    }
+    return CopyFileW(source.c_str(), target.c_str(), TRUE) != 0;
+}
+
+// 宿主自身文件托管：目录名固定为宿主模块名，与各模组目录并列，宿主因此和自己注册的模组走同一套接口
+// Host file hosting: the folder is named after the host module and sits beside mod folders, so the host uses the same interface as the mods it registers
+namespace {
+
+// 宿主托管目录，不存在时创建
+// The host managed folder, created when missing
+bool HostFolderPath(std::wstring* out_dir) {
+    if (!out_dir) return false;
+    const std::wstring root = DefaultDirectory();
+    if (root.empty()) return false;
+    const std::wstring dir = root + L"\\" + kHostModWide;
+    EnsureNestedDirectory(dir);
+    *out_dir = dir;
+    return true;
+}
+
+} // namespace
+
+bool HostManagedFolderPath(std::wstring* out_dir) {
+    return HostFolderPath(out_dir);
+}
+
+bool HostManagedFilePath(const char* relative, std::wstring* out_path) {
+    std::wstring dir;
+    if (!HostFolderPath(&dir)) return false;
+    return ResolveManagedRelative(dir, relative, out_path);
+}
+
+// 把旧位置的宿主文件搬进托管目录；目标已存在时保留现有文件并返回成功，源文件成功搬移后删除
+// Move a host file from the old location into the managed folder, keeping an existing target and deleting the source after a successful move
+bool HostManagedImportLegacy(const char* source_path, const char* target_relative, bool overwrite) {
+    const std::wstring source = WidenRelative(source_path);
+    if (source.empty()) return false;
+    std::wstring target;
+    if (!HostManagedFilePath(target_relative, &target)) return false;
+    if (GetFileAttributesW(target.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        if (!overwrite) return true;
+        if (!CopyFileW(source.c_str(), target.c_str(), FALSE)) return false;
+        DeleteFileW(source.c_str());
+        return true;
+    }
+    if (!CopyFileW(source.c_str(), target.c_str(), TRUE)) return false;
+    DeleteFileW(source.c_str());
+    return true;
 }
 
 } // namespace cmm

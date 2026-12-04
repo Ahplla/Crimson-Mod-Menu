@@ -82,6 +82,23 @@ public:
     // 获取 HDR 参考白电平亮度（nits）
     // Get HDR reference paper white luminance (in nits)
     float GetPaperWhiteNits() const noexcept;
+    // 查询最近一帧的呈现统计：帧序号、Present 前的 QPC 值、时钟频率与帧间隔秒数
+    // Query the latest present statistics: frame index, QPC read before Present, clock frequency and frame interval in seconds
+    void GetFrameStats(std::uint64_t* out_frame_index, std::int64_t* out_present_qpc,
+                       double* out_qpc_frequency, float* out_frame_seconds) const noexcept;
+
+    // 呈现后端当前绑定状态，供诊断页展示渲染路径与后台缓冲规格
+    // Current present-backend binding, used by the diagnostics page for the render path and back-buffer size
+    struct BackendSnapshot {
+        bool bound = false;
+        bool d3d12 = false;
+        std::uint32_t width = 0;
+        std::uint32_t height = 0;
+        int color_mode = 0;
+        float paper_white_nits = 0.0f;
+        bool gpu_submit_failed = false;
+    };
+    BackendSnapshot GetBackendSnapshot() const noexcept;
 
 private:
     DxgiPresentHookEngine() = default;

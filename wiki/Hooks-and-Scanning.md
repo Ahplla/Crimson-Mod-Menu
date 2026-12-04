@@ -121,4 +121,4 @@ bool InstallUpdateHook(const crimson::Mod& mod) {
 
 ## Cleanup and safety
 
-Calling unregister_mod automatically removes every managed hook owned by that mod. Mods that unload dynamically should still call RemoveAllHooks or Unregister before freeing detour code and ensure no threads remain inside detour bodies. Always check CRIMSON_API_HAS when targeting older host builds.
+Calling unregister_mod automatically removes every managed hook owned by that mod. Mods that unload dynamically should still call RemoveAllHooks or Unregister before freeing detour code and ensure no threads remain inside detour bodies. On older host builds the managed helpers report the missing capability by returning a zero handle or false.

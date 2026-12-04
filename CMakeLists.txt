@@ -66,6 +66,8 @@ set(CMM_CORE_SOURCES
     src/api/cmm_api_v2.cpp
     src/audio/cmm_ui_audio.cpp
     src/core/cmm_log.cpp
+    src/core/cmm_diagnostics.cpp
+    src/core/cmm_environment.cpp
     src/core/cmm_mod_log.cpp
     src/core/cmm_memory_scanner.cpp
     src/core/cmm_callback_watchdog.cpp
