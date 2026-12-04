@@ -2,13 +2,13 @@
 
 Host persistence lets the menu store a mod's settings for it. Without it, a mod implements on_save_config, merges the snapshot of loaded tabs into its complete configuration, writes a file, and handles errors itself, as [Settings](Settings.md#saving) describes. With host persistence enabled, the host does all of that and the mod reads its values back with one call at startup.
 
-Both persistence operations belong to CrimsonModMenuApiV1. Check CRIMSON_API_HAS(api, enable_host_persistence) and CRIMSON_API_HAS(api, get_stored_value) after the single API negotiation. Keep your own saving when those members are unavailable on an older host.
+Both persistence operations are available through Mod: EnableHostPersistence and GetStoredValue. Each returns false on an older host without the capability, so keep your own saving in that case.
 
 ## When to use it
 
 Use it when your settings are ordinary menu values and you have no other reason to own the file format. Keep your own on_save_config when the values must live in an existing configuration file, be shared with external tools, or be validated together before they are written. Both can run together: the host saves first, then calls on_save_config if you registered one.
 
-Tabs managed by the mod (set_tab_managed) are never stored by the host, just as they are excluded from the save snapshot.
+Tabs managed by the mod (SetTabManaged) are never stored by the host, just as they are excluded from the save snapshot.
 
 ## Enabling
 
@@ -17,13 +17,13 @@ Tabs managed by the mod (set_tab_managed) are never stored by the host, just as 
 | enable_host_persistence | int | const char* mod_id, uint32_t flags |
 | get_stored_value | int | const char* mod_id, const char* tab_key, const char* item_key, CrimsonSettingValue* out_value, char* text_buffer, uint32_t text_capacity, uint32_t* out_text_bytes |
 
-Call these members through the negotiated table.
+Call these helpers on the mod object.
 
-Call enable_host_persistence once during initialization, preferably before register_mod. Pass CRIMSON_HOST_PERSISTENCE_DEFAULT (0) as flags; other values are reserved and rejected. It returns 1 when enabled and 0 for an invalid mod_id or unknown flags. The call reads the stored file on the calling thread, so later tab loads only use memory. Enabling lasts until the host unloads and survives unregistering and registering again. Both members can be called from ordinary threads outside DllMain.
+Call EnableHostPersistence once during initialization, preferably before Register. Pass CRIMSON_HOST_PERSISTENCE_DEFAULT (0) as flags; other values are reserved and rejected. It returns true when enabled and false for an invalid identity or unknown flags. The call reads the stored file on the calling thread, so later tab loads only use memory. Enabling lasts until the host unloads and survives unregistering and registering again. Both helpers can be called from ordinary threads outside DllMain.
 
 ## What is stored where
 
-Values are written to CrimsonModMenu.mods\&lt;mod_id&gt;.ini (for example CrimsonModMenu.mods\example_mod.ini) in the folder that holds the menu's ASI. The folder is created on the first save. A mod_id equal to a Windows device name such as CON or COM1 is stored as ~CON.ini. File names on Windows ignore case, so two mods whose IDs differ only by case share a file; keep IDs distinct.
+Values are written to Bin64\CrimsonModMenu\<mod_id>\<mod_id>.ini, where Bin64 is the game folder that holds the game executable and CrimsonModMenu.asi (for example Bin64\CrimsonModMenu\example_mod\example_mod.ini). The folder is created on the first save and also holds that mod's managed log files and any other files the mod keeps there. A mod_id equal to a Windows device name such as CON or COM1 is stored as ~CON.ini. Folder and file names on Windows ignore case, so two mods whose IDs differ only by case share one folder; keep IDs distinct.
 
 Every tab is one [tab_key] section and every setting is one item_key=value line. The same items as in the save snapshot are stored: writable settings with persistent values. Buttons, empty rows, descriptive text, custom rows, and read only items are skipped. Tab and item keys must follow the key rules from [Settings](Settings.md#tabs-and-sections) (no = [ ] ; # or line breaks, no leading or trailing space); a save with unsupported keys fails and leaves the previous file intact.
 
@@ -47,9 +47,9 @@ On every save the host reads the file again and merges the snapshot into it. Sec
 
 ## Loading and the startup read pattern
 
-Mods need their settings when the game starts, not when the player opens the menu. Read them with get_stored_value during initialization. It works before register_mod and before the menu ever opens, whether or not persistence has been enabled yet.
+Mods need their settings when the game starts, not when the player opens the menu. Read them with GetStoredValue during initialization. It works before Register and before the menu ever opens, whether or not persistence has been enabled yet.
 
-The function returns CRIMSON_STORED_VALUE_FOUND (1) when a value is stored, CRIMSON_STORED_VALUE_MISSING (0) when nothing is stored, the file is missing or unreadable, or an argument is invalid, and CRIMSON_STORED_VALUE_BUFFER_TOO_SMALL (-1) when a string does not fit. For strings the text is copied into text_buffer and out_value->str_val points at it. out_text_bytes may be null; for strings it receives the required size including the terminating zero, so a short buffer can be enlarged and the call repeated. The host does not know your controls at this point, so check the type and range of every value before using it, and fall back to your default otherwise.
+The read reports CRIMSON_STORED_VALUE_FOUND (1) when a value is stored, CRIMSON_STORED_VALUE_MISSING (0) when nothing is stored, the file is missing or unreadable, or an argument is invalid, and CRIMSON_STORED_VALUE_BUFFER_TOO_SMALL (-1) when a string does not fit. GetStoredValue returns true only for a found value, copies a string into the std::string you pass, and repeats an oversized read itself, so no buffer management is needed. The host does not know your controls at this point, so check the type and range of every value before using it, and fall back to your default otherwise.
 
 ```cpp
 struct Config {
@@ -83,4 +83,4 @@ Restoring defaults works as before and the next save stores the defaults. When r
 
 ## Compatibility
 
-Check both members through the main table. A host without those capabilities can still use your own on_save_config. Persistence starts only after enable_host_persistence succeeds; otherwise a settings mod needs its own save handler.
+Both helpers return false on a host without the capabilities, and such a host can still use your own on_save_config. Persistence starts only after EnableHostPersistence succeeds; otherwise a settings mod needs its own save handler.

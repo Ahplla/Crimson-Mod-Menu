@@ -46,6 +46,7 @@ add_executable(cmm_unit_tests
     test_rebuild_cost.cpp
     test_control_refinements.cpp
     test_chart_control.cpp
+    test_diagnostics.cpp
     test_toasts.cpp
     test_tooltips.cpp
     test_close_escape.cpp
@@ -63,6 +64,8 @@ add_executable(cmm_unit_tests
     ${CMAKE_SOURCE_DIR}/minhook/src/trampoline.c
     ${CMAKE_SOURCE_DIR}/minhook/src/hde/hde64.c
     ${CMAKE_SOURCE_DIR}/src/core/cmm_log.cpp
+    ${CMAKE_SOURCE_DIR}/src/core/cmm_diagnostics.cpp
+    ${CMAKE_SOURCE_DIR}/src/core/cmm_environment.cpp
     ${CMAKE_SOURCE_DIR}/src/core/cmm_mod_log.cpp
     ${CMAKE_SOURCE_DIR}/src/core/cmm_memory_scanner.cpp
     ${CMAKE_SOURCE_DIR}/src/core/cmm_callback_watchdog.cpp

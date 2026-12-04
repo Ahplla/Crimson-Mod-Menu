@@ -1,6 +1,6 @@
 # Mod Author Examples
 
-These C++ examples use the public v1 API declarations. Make CrimsonModMenuApiV1 and the associated API types available to the compilation unit. The examples use C++20 and Windows x64. Standard platform includes are shown where needed.
+These C++ examples use the C++ client. Include crimson_mod_menu.hpp, create one crimson::Client, connect it once, and hand that client to every crimson::Mod and crimson::TextEditor you construct. The client negotiates the version 1 table for all features, and each mod object carries its own stable identity into the calls that need one. The examples use C++20 and Windows x64. Standard platform includes are shown where needed.
 
 [BSX Lua Integration](BSX-Lua.md) provides a Safe tier settings panel, a Native menu state monitor, and the shared service workflow for presenting BSX script controls in Crimson Mod Menu.
 
@@ -24,7 +24,7 @@ The menu handles presentation, persistence, rotated logs, and hook chaining. The
 
 ## Recommended starter: host persistence, managed logging, and multi-mod safe hooks
 
-Start with this pattern for new mods. Host persistence eliminates manual INI file parsing, managed logging creates rotated logs under CrimsonModMenu.logs, and ScanAndInstallHook safely chains multiple mods on the same target while pausing automatically when the player disables the mod.
+Start with this pattern for new mods. Host persistence eliminates manual INI file parsing, managed logging creates rotated logs inside each mod's own CrimsonModMenu\<mod_id> folder, and ScanAndInstallHook safely chains multiple mods on the same target while pausing automatically when the player disables the mod.
 
 ```cpp
 #include "crimson_mod_menu.hpp"
@@ -34,6 +34,7 @@ Start with this pattern for new mods. Host persistence eliminates manual INI fil
 class ManagedStarterMod {
 public:
     bool Start() {
+        // One connection covers registration, logging, persistence and hooks.
         if (!client_.Connect()) return false;
 
         // Keep 5 rotated log files by default in host format.
@@ -48,6 +49,7 @@ public:
             enabled_.store(stored.bool_val != 0);
         }
 
+        // Register supplies the ABI, the structure size and the mod identity.
         CrimsonModRegistration reg{};
         reg.fallback_name = "Managed Starter";
         reg.mod_version = "1.0.0";
@@ -107,7 +109,7 @@ private:
 
     static int GetContent(const char*, const char*, CrimsonModTabContent* out, void*) {
         static CrimsonModSettingItem items[1];
-        items[0] = crimson::Toggle("Enabled", "Enable feature", true, "Stored by the host under CrimsonModMenu.mods.");
+        items[0] = crimson::Toggle("Enabled", "Enable feature", true, "Stored by the host under CrimsonModMenu\<mod_id>.");
         items[0].current_value = crimson::Value(enabled_.load());
         static CrimsonModSection sections[] = { { "General", "General", items, 1 } };
         out->sections = sections;
@@ -157,19 +159,8 @@ public:
     bool Start(const std::wstring& absolute_config_path) {
         if (worker_.joinable() ||
             !std::filesystem::path(absolute_config_path).is_absolute()) return false;
-        HMODULE host = GetModuleHandleW(L"CrimsonModMenu.asi");
-        if (!host) return false;
-        auto query = reinterpret_cast<CrimsonModMenuGetApiFn>(
-            GetProcAddress(host, "CrimsonModMenu_GetApi"));
-        if (!query) return false;
-        CrimsonModMenuApiV1 candidate{};
-        if (!query(1, &candidate, sizeof(candidate)) ||
-            candidate.api_version != 1 ||
-            candidate.struct_size < CRIMSON_MOD_MENU_API_V1_BASE_SIZE ||
-            candidate.struct_size > sizeof(candidate) ||
-            (candidate.struct_size - CRIMSON_MOD_MENU_API_V1_BASE_SIZE) % sizeof(void*) != 0 ||
-            !candidate.register_mod || !candidate.unregister_mod) return false;
-        api_ = candidate;
+        // A failed connection leaves the object usable for a later attempt.
+        if (!client_.Connect()) return false;
         config_path_ = absolute_config_path;
         working_.enabled = GetPrivateProfileIntW(
             L"Settings", L"Enabled", 1, config_path_.c_str()) != 0;
@@ -179,10 +170,8 @@ public:
         save_pending_ = false;
         worker_ = std::thread([this] { SaveWorker(); });
 
+        // Register supplies the ABI, the structure size and the mod identity.
         CrimsonModRegistration reg{};
-        reg.abi_version = CRIMSON_MOD_SETTINGS_ABI_VERSION;
-        reg.struct_size = sizeof(reg);
-        reg.mod_id = "example_settings";
         reg.fallback_name = "Example Settings";
         reg.mod_version = "1.0.0";
         reg.mod_author = "Example Author";
@@ -193,7 +182,7 @@ public:
         reg.on_setting_changed = Changed;
         reg.reset_defaults = Reset;
         reg.on_save_config = Save;
-        registered_ = api_.register_mod(&reg) != 0;
+        registered_ = mod_.Register(reg);
         if (!registered_) FinishStopAfterCallbacksComplete();
         return registered_;
     }
@@ -207,7 +196,7 @@ public:
 
     void BeginStop() {
         if (registered_) {
-            api_.unregister_mod("example_settings");
+            mod_.Unregister();
             registered_ = false;
         }
     }
@@ -222,20 +211,6 @@ public:
     }
 
 private:
-    static CrimsonSettingValue Boolean(bool value) {
-        CrimsonSettingValue result{};
-        result.type = CRIMSON_VALUE_BOOL;
-        result.bool_val = value ? 1 : 0;
-        return result;
-    }
-
-    static CrimsonSettingValue Integer(int value) {
-        CrimsonSettingValue result{};
-        result.type = CRIMSON_VALUE_INT;
-        result.int_val = value;
-        return result;
-    }
-
     static int GetInfo(const char*, CrimsonModInfo* out, void*) {
         if (!out) return 0;
         *out = {"Example Settings", "A toggle and scale for an example feature."};
@@ -256,23 +231,10 @@ private:
         const auto state = self.ReadSettings();
         thread_local CrimsonModSettingItem items[2];
         thread_local CrimsonModSection section;
-        items[0] = {};
-        items[0].key = "Enabled";
-        items[0].title = "Enable feature";
-        items[0].control_type = CRIMSON_CONTROL_TOGGLE;
-        items[0].default_value = Boolean(true);
-        items[0].current_value = Boolean(state.enabled);
-        items[1] = {};
-        items[1].key = "Scale";
-        items[1].title = "Scale";
-        items[1].control_type = CRIMSON_CONTROL_SLIDER;
-        items[1].default_value = Integer(100);
-        items[1].current_value = Integer(state.scale);
-        items[1].constraints.min_value = 25;
-        items[1].constraints.max_value = 200;
-        items[1].constraints.step = 5;
-        items[1].constraints.is_integer = 1;
-        items[1].constraints.value_format = "%d%%";
+        items[0] = crimson::Toggle("Enabled", "Enable feature", true);
+        items[0].current_value = crimson::Value(state.enabled);
+        items[1] = crimson::IntSlider("Scale", "Scale", 100, 25, 200, 5, "%d%%");
+        items[1].current_value = crimson::Value(state.scale);
         section = {};
         section.key = "Feature";
         section.title = "Feature";
@@ -363,7 +325,8 @@ private:
         }
     }
 
-    CrimsonModMenuApiV1 api_{};
+    crimson::Client client_{};
+    crimson::Mod mod_{client_, "example_settings"};
     bool registered_ = false;
     mutable std::mutex state_mutex_;
     Settings working_;
@@ -380,17 +343,21 @@ private:
 
 Retain the class instance through registration and all active callbacks. Gameplay reads a copy from ReadSettings and uses enabled to gate its feature and scale to size it. LastSaveError exposes the most recent persistence result; surface a failing result through your mod's status view or dialog, and allow the player to retry Save.
 
-For teardown, first stop the mod's other producers and call BeginStop while the host is alive. Keep the instance and module alive until callbacks already dispatched by the host have returned. Then call FinishStopAfterCallbacksComplete from an ordinary worker or lifecycle thread. It drains the pending save and joins the worker. Your mod loader or lifecycle coordinator supplies the callback completion barrier. unregister_mod alone supplies registration removal, not a completion barrier. See [Safety](Safety.md).
+For teardown, first stop the mod's other producers and call BeginStop while the host is alive. Keep the instance and module alive until callbacks already dispatched by the host have returned. Then call FinishStopAfterCallbacksComplete from an ordinary worker or lifecycle thread. It drains the pending save and joins the worker. Your mod loader or lifecycle coordinator supplies the callback completion barrier. Unregister alone supplies registration removal, not a completion barrier. See [Safety](Safety.md).
 
 The example maintains live working values. A product that offers rollback on Discard should also maintain committed values and define when queries restore them. For localization, replace the fixed display strings with stable strings selected from lang_code.
 
 ## Example 2. Overlay drawing and visibility
 
-Register the owner first. Keep HudState alive while the layer exists and through any active render callback. Call SetHud with a negotiated table. Set enabled through its atomic when the mod's own setting changes.
+Register the owner first. Keep HudState alive while the layer exists and through any active render callback. Create the layer through the mod object, which supplies the identity and the connected table, and draw text through the same client. Set enabled through its atomic when the mod's own setting changes.
 
 ```cpp
+#include <atomic>
+
 struct HudState {
-    CrimsonModMenuApiV1 api{};
+    HudState(crimson::Client& client, const char* id) : client(client), mod(client, id) {}
+    crimson::Client& client;
+    crimson::Mod mod;
     std::atomic<bool> enabled{true};
 };
 
@@ -402,12 +369,11 @@ void DrawHud(const char*, const CrimsonOverlayRenderContext* ctx, void* user) {
     style.font_size = 22;
     style.color = &color;
     style.shadowed = 1;
-    state.api.draw_text_utf8(ctx->d2d1_render_target, "Example HUD ready",
-                            32, 32, 400, 48, &style);
+    state.client.DrawOverlayText(ctx->d2d1_render_target, "Example HUD ready",
+                                32, 32, 400, 48, &style);
 }
 
-bool SetHud(const CrimsonModMenuApiV1& api, const char* mod_id, HudState& state) {
-    state.api = api;
+bool SetHud(HudState& state) {
     CrimsonOverlayLayer layer{};
     layer.fields = CRIMSON_OVERLAY_ALL;
     layer.display_name = "Example HUD";
@@ -415,31 +381,38 @@ bool SetHud(const CrimsonModMenuApiV1& api, const char* mod_id, HudState& state)
     layer.user_data = &state;
     layer.z_order = 10;
     layer.enabled = 1;
-    return api.set_overlay_layer(mod_id, "example_hud", &layer) != 0;
+    return state.mod.SetOverlay("example_hud", &layer);
 }
 
-bool SetHudVisible(const CrimsonModMenuApiV1& api, const char* mod_id, bool shown) {
+bool SetHudVisible(HudState& state, bool shown) {
     CrimsonOverlayLayer patch{};
     patch.fields = CRIMSON_OVERLAY_ENABLED;
     patch.enabled = shown ? 1 : 0;
-    return api.set_overlay_layer(mod_id, "example_hud", &patch) != 0;
+    return state.mod.SetOverlay("example_hud", &patch);
 }
 
-void RemoveHud(const CrimsonModMenuApiV1& api, const char* mod_id) {
-    api.set_overlay_layer(mod_id, "example_hud", nullptr);
+void RemoveHud(HudState& state) {
+    state.mod.SetOverlay("example_hud", nullptr);
 }
 ```
 
-The caller checks the function table before registering the layer. Initialize state.api once before drawing begins. RemoveHud starts layer cleanup; retain HudState until active drawing has finished.
+Each layer call reports its own result, so no capability check is needed: a host without overlay support returns false and the example continues without a HUD. Connect the client once before drawing begins. RemoveHud starts layer cleanup; retain HudState until active drawing has finished.
 
 ## Example 3. A custom page with an editor
 
 This page stores text in an owned std::string. Entry creates the editor, rendering commits confirmed text, and exit destroys the editor. Call OpenNotes for a registered owner and retain NotesPage until its exit callback and any active callback have completed.
 
 ```cpp
+#include <atomic>
+#include <memory>
+#include <string>
+#include <utility>
+
 struct NotesPage {
-    CrimsonModMenuApiV1 api{};
-    CrimsonTextEditorHandle editor = 0;
+    NotesPage(crimson::Client& client, const char* id) : client(client), mod(client, id) {}
+    crimson::Client& client;
+    crimson::Mod mod;
+    std::unique_ptr<crimson::TextEditor> editor;
     std::string committed = "Write a note.";
     std::atomic<bool> exited{true};
 };
@@ -447,58 +420,53 @@ struct NotesPage {
 void NotesEnter(const char*, void* user) {
     auto& page = *static_cast<NotesPage*>(user);
     page.exited.store(false);
-    page.editor = page.api.create_text_editor(page.committed.c_str(), 4096, 1);
-    if (page.editor) page.api.focus_text_editor(page.editor);
+    page.editor = std::make_unique<crimson::TextEditor>(page.client, page.committed.c_str(), 4096, true);
+    if (page.editor) page.editor->Focus();
 }
 
 void NotesRender(const char*, const CrimsonCustomRenderContext* ctx, void* user) {
     auto& page = *static_cast<NotesPage*>(user);
     if (!ctx || !page.editor) return;
-    CrimsonTextEditorStyle style{};
-    page.api.default_text_editor_style(&style);
-    const uint32_t result = page.api.draw_text_editor(page.editor,
-        ctx->d2d1_render_target, ctx->left, ctx->top,
-        ctx->right - ctx->left, ctx->bottom - ctx->top, &style);
+    const CrimsonTextEditorStyle style = crimson::TextEditor::DefaultStyle(page.client);
+    const uint32_t result = page.editor->Draw(ctx->d2d1_render_target,
+        ctx->left, ctx->top, ctx->right - ctx->left, ctx->bottom - ctx->top, &style);
     if (result & CRIMSON_EDITOR_COMMITTED) {
-        const uint32_t size = page.api.get_text_editor_text(page.editor, nullptr, 0);
-        if (size) {
-            std::string text(size, '\0');
-            if (page.api.get_text_editor_text(page.editor, text.data(), size) == size) {
-                text.pop_back();
-                page.committed = std::move(text);
-            }
-        }
+        // An empty committed read keeps the previous text.
+        std::string text = page.editor->GetText();
+        if (!text.empty()) page.committed = std::move(text);
     }
 }
 
 void NotesExit(const char*, void* user) {
     auto& page = *static_cast<NotesPage*>(user);
-    if (page.editor) page.api.destroy_text_editor(page.editor);
-    page.editor = 0;
+    page.editor.reset();
     page.exited.store(true);
 }
 
-bool OpenNotes(const CrimsonModMenuApiV1& api, const char* mod_id, NotesPage& page) {
-    page.api = api;
+bool OpenNotes(NotesPage& page) {
     page.exited.store(false);
     CrimsonModCustomPageCallbacks callbacks{};
     callbacks.on_enter = NotesEnter;
     callbacks.on_render = NotesRender;
     callbacks.on_exit = NotesExit;
-    const bool accepted = api.open_custom_page(mod_id, "notes", &callbacks, &page) != 0;
+    const bool accepted = page.mod.OpenPage("notes", callbacks, &page);
     if (!accepted) page.exited.store(true);
     return accepted;
 }
 ```
 
-Request close_custom_page while the owner is registered so normal exit can release the editor. Keep committed access on the render thread, or copy it through synchronized mod state for another thread. Queue persistence of the confirmed text using the ownership pattern from Example 1. The exited flag reports callback progress; the lifecycle coordinator still owns the final callback completion barrier. An accepted page request can also be superseded before entry, so track pending requests as part of that coordinator.
+Request the page close through the mod object while the owner is registered so normal exit can release the editor. The editor is destroyed with the page object, which keeps its own handle. Keep committed access on the render thread, or copy it through synchronized mod state for another thread. Queue persistence of the confirmed text using the ownership pattern from Example 1. The exited flag reports callback progress; the lifecycle coordinator still owns the final callback completion barrier. An accepted page request can also be superseded before entry, so track pending requests as part of that coordinator.
 
 ## Example 4. A confirmation dialog
 
 The result callback sets an owned flag. A worker can consume that flag to perform the actual operation. Keep ConfirmationState alive through result delivery.
 
 ```cpp
+#include <atomic>
+
 struct ConfirmationState {
+    ConfirmationState(crimson::Client& client, const char* id) : mod(client, id) {}
+    crimson::Mod mod;
     std::atomic<bool> replace_requested{false};
     std::atomic<int> last_result{0};
 };
@@ -509,8 +477,7 @@ void ConfirmResult(CrimsonDialogHandle, CrimsonDialogResult result, void* user) 
     if (result == CRIMSON_DIALOG_YES) state.replace_requested.store(true);
 }
 
-CrimsonDialogHandle AskToReplace(const CrimsonModMenuApiV1& api,
-                                const char* mod_id, ConfirmationState& state) {
+CrimsonDialogHandle AskToReplace(ConfirmationState& state) {
     CrimsonDialogOptions options{};
     options.title = "Replace profile";
     options.message = "Replace the selected profile with the current settings?";
@@ -519,7 +486,7 @@ CrimsonDialogHandle AskToReplace(const CrimsonModMenuApiV1& api,
     options.yes_hold_ms = 1000;
     options.on_result = ConfirmResult;
     options.user_data = &state;
-    return api.show_dialog(mod_id, &options);
+    return state.mod.ShowDialog(options);
 }
 ```
 
@@ -532,13 +499,7 @@ These helpers return populated settings. The label arrays have static lifetime. 
 ```cpp
 CrimsonModSettingItem MakeFontSetting() {
     static const char* options[] = {"Game"};
-    CrimsonModSettingItem item{};
-    item.key = "Font";
-    item.title = "Overlay font";
-    item.control_type = CRIMSON_CONTROL_FONT;
-    item.default_value.type = CRIMSON_VALUE_STRING;
-    item.default_value.str_val = "Auto";
-    item.current_value = item.default_value;
+    auto item = crimson::Item(CRIMSON_CONTROL_FONT, "Font", "Overlay font", crimson::Value("Auto"));
     item.constraints.options = options;
     item.constraints.option_count = 1;
     item.constraints.max_length = 255;
@@ -546,13 +507,7 @@ CrimsonModSettingItem MakeFontSetting() {
 }
 
 CrimsonModSettingItem MakeExportSetting() {
-    CrimsonModSettingItem item{};
-    item.key = "ExportPath";
-    item.title = "Export destination";
-    item.control_type = CRIMSON_CONTROL_FILE_PATH;
-    item.default_value.type = CRIMSON_VALUE_STRING;
-    item.default_value.str_val = "";
-    item.current_value = item.default_value;
+    auto item = crimson::Item(CRIMSON_CONTROL_FILE_PATH, "ExportPath", "Export destination", crimson::Value(""));
     item.constraints.file_dialog_mode = CRIMSON_FILE_SAVE;
     item.constraints.confirm_overwrite = 1;
     item.constraints.file_filter = ".json";
@@ -561,11 +516,7 @@ CrimsonModSettingItem MakeExportSetting() {
 }
 
 CrimsonModSettingItem MakeExportButton() {
-    CrimsonModSettingItem item{};
-    item.key = "Export";
-    item.title = "Export profile";
-    item.control_type = CRIMSON_CONTROL_BUTTON;
-    item.constraints.button_text = "Export";
+    auto item = crimson::Button("Export", "Export profile", "Export");
     item.constraints.confirm_message = "Export the current profile?";
     return item;
 }
@@ -575,7 +526,7 @@ The author handles Font and ExportPath in on_setting_changed, copies their strin
 
 ## Example 6. Game font ownership
 
-Use this object on one thread with a loaded host. Connect accepts the already negotiated table and checks its font members. Refresh retains the previous font until a replacement succeeds. A successful copy owns one collection reference, released by Reset or destruction.
+Use this object on one thread with a loaded host. Connect keeps the connected client and reports false when that client does not offer the two font operations. Those operations have no dedicated wrapper, so Refresh calls them through the negotiated table. Refresh retains the previous font until a replacement succeeds. A successful copy owns one collection reference, released by Reset or destruction.
 
 ```cpp
 #include <dwrite.h>
@@ -589,22 +540,25 @@ public:
     GameFont& operator=(const GameFont&) = delete;
     ~GameFont() { Reset(); }
 
-    bool Connect(const CrimsonModMenuApiV1& api) {
-        copy_ = nullptr;
-        revision_ = nullptr;
-        if (!CRIMSON_API_HAS(api, copy_game_font) || !CRIMSON_API_HAS(api, game_font_revision)) return false;
-        copy_ = api.copy_game_font;
-        revision_ = api.game_font_revision;
+    bool Connect(crimson::Client& client) {
+        collection_ = nullptr;
+        family_.clear();
+        observed_ = (std::numeric_limits<uint64_t>::max)();
+        // The two font operations have no wrapper, so inspect the negotiated table.
+        const auto& api = client.Api();
+        if (!api.copy_game_font || !api.game_font_revision) return false;
+        client_ = &client;
         return true;
     }
 
     bool Refresh() {
-        if (!copy_ || !revision_) return false;
-        const uint64_t next = revision_();
+        if (!client_) return false;
+        const auto& api = client_->Api();
+        const uint64_t next = api.game_font_revision();
         if (collection_ && next == observed_) return true;
         wchar_t family[256]{};
         void* copied = nullptr;
-        if (!copy_(family, 256, &copied)) return false;
+        if (!api.copy_game_font(family, 256, &copied)) return false;
         if (collection_) collection_->Release();
         collection_ = static_cast<IDWriteFontCollection*>(copied);
         family_ = family;
@@ -623,8 +577,7 @@ public:
     const wchar_t* Family() const { return family_.c_str(); }
 
 private:
-    CrimsonModMenuCopyGameFontFn copy_ = nullptr;
-    CrimsonModMenuGameFontRevisionFn revision_ = nullptr;
+    const crimson::Client* client_ = nullptr;
     uint64_t observed_ = (std::numeric_limits<uint64_t>::max)();
     IDWriteFontCollection* collection_ = nullptr;
     std::wstring family_;
@@ -638,14 +591,14 @@ Use Collection and Family when creating a DirectWrite format, then retain that f
 This policy accepts F6 and F7 as the main keyboard key. Modifier combinations remain available for those main keys. Register the owner first, then apply the policy to the Shortcut item in the General tab.
 
 ```cpp
-bool ConfigureShortcut(const CrimsonModMenuApiV1& api, const char* mod_id) {
+bool ConfigureShortcut(const crimson::Mod& mod) {
     const uint32_t allowed[] = {VK_F6, VK_F7};
     CrimsonBindingFilter filter{};
     filter.struct_size = sizeof(filter);
     filter.categories = CRIMSON_BIND_FUNCTION;
     filter.allow_codes = allowed;
     filter.allow_count = 2;
-    return api.set_binding_filter(mod_id, "General", "Shortcut", &filter) != 0;
+    return mod.SetBindingFilter("General", "Shortcut", &filter);
 }
 ```
 
@@ -656,19 +609,13 @@ The host copies the allowed array during the call. Define Shortcut as CRIMSON_CO
 Expose an item keyed Connection in the Status tab, then replace it with the complete descriptor below when the state changes. Keep the same current state available to get_tab_content so a refresh preserves the display.
 
 ```cpp
-bool UpdateConnection(const CrimsonModMenuApiV1& api,
-                      const char* mod_id, bool connected) {
-    CrimsonModSettingItem item{};
-    item.key = "Connection";
-    item.title = "Connection";
-    item.control_type = CRIMSON_CONTROL_STATUS_BADGE;
+bool UpdateConnection(const crimson::Mod& mod, bool connected) {
+    auto item = crimson::Item(CRIMSON_CONTROL_STATUS_BADGE, "Connection", "Connection",
+                              crimson::Value("Waiting"));
     item.read_only = 1;
-    item.default_value.type = CRIMSON_VALUE_STRING;
-    item.default_value.str_val = "Waiting";
-    item.current_value.type = CRIMSON_VALUE_STRING;
-    item.current_value.str_val = connected ? "Ready" : "Waiting";
+    item.current_value = crimson::Value(connected ? "Ready" : "Waiting");
     item.constraints.status_tone = connected ? CRIMSON_STATUS_OK : CRIMSON_STATUS_WARNING;
-    return api.update_item(mod_id, "Status", "Connection", &item) != 0;
+    return mod.UpdateItem("Status", item);
 }
 ```
 
@@ -679,8 +626,12 @@ An unloaded target can yield 0. Retain the status in owned state and use refresh
 The row displays an activation count and increments it on a normalized activation action. The row state is confined to render and input callbacks in this example.
 
 ```cpp
+#include <cstdio>
+#include <cstring>
+
 struct CounterRow {
-    CrimsonModMenuApiV1 api{};
+    explicit CounterRow(crimson::Client& client) : client(client) {}
+    crimson::Client& client;
     int count = 0;
 };
 
@@ -690,7 +641,7 @@ void DrawCounterRow(const char*, const char* item,
     auto& state = *static_cast<CounterRow*>(user);
     char label[64]{};
     sprintf_s(label, "Activations: %d", state.count);
-    state.api.draw_text_utf8(ctx->d2d1_render_target, label,
+    state.client.DrawOverlayText(ctx->d2d1_render_target, label,
         ctx->left, ctx->top, ctx->right - ctx->left,
         ctx->bottom - ctx->top, nullptr);
 }
@@ -706,13 +657,8 @@ int CounterInput(const char*, const char* item,
 }
 
 CrimsonModSettingItem MakeCounterRow() {
-    CrimsonModSettingItem item{};
-    item.key = "Counter";
-    item.title = "Counter";
-    item.control_type = CRIMSON_CONTROL_CUSTOM_ROW;
-    item.read_only = 0;
-    item.constraints.custom_height = 80;
-    return item;
+    // CustomRow defaults to display only; the final argument enables input.
+    return crimson::CustomRow("Counter", "Counter", 80.0f, nullptr, true);
 }
 ```
 
@@ -745,3 +691,82 @@ int LocalizedInfo(const char* language, CrimsonModInfo* out, void* user) {
 ```
 
 Register LocalizedInfo as get_mod_info and pass the ModTranslations instance through user_data, or route it through a member of your main mod state. Each successful query returns a complete pair of name and description pointers with stable lifetime.
+
+## Example 11. A chart in a settings row
+
+The mod owns the sample storage. Create the chart once with the series the row shows, append samples from the producer, and pass a null chart to remove it. Chart colors with zero alpha follow the theme palette, and non-finite samples are stored as gaps.
+
+```cpp
+#include <array>
+
+struct FrametimeChart {
+    FrametimeChart(crimson::Client& client, const char* id) : mod(client, id) {}
+    crimson::Mod mod;
+    std::array<float, 120> samples{};
+    uint32_t count = 0;
+
+    bool Create() {
+        CrimsonChartSeries series{};
+        series.label = "Frame time";
+        series.values = samples.data();
+        series.value_count = count;
+        series.capacity = static_cast<uint32_t>(samples.size());
+        CrimsonChart chart{};
+        chart.struct_size = sizeof(chart);
+        chart.kind = CRIMSON_CHART_LINE;
+        chart.height_rows = 3;
+        chart.value_format = "%.1f ms";
+        chart.series = &series;
+        chart.series_count = 1;
+        return mod.SetItemChart("Performance", "Frametime", &chart);
+    }
+
+    void Push(float milliseconds) {
+        // Appending a sample rebuilds nothing and may run from a worker thread.
+        mod.PushChartSample("Performance", "Frametime", 0, milliseconds);
+    }
+
+    bool Remove() {
+        return mod.SetItemChart("Performance", "Frametime", nullptr);
+    }
+};
+```
+
+Return a matching item from the tab content so the row exists before the first chart. Replace the whole chart through SetItemChart when the series labels or the scale change, and keep the value array alive while the chart is registered.
+
+## Example 12. A hotkey listener
+
+Listeners use the binding syntax described in [Hotkeys](Hotkeys.md). Register the owner first, then add the listener through the mod object, which supplies the identity and the connected table.
+
+```cpp
+#include <atomic>
+
+struct ToggleHotkey {
+    ToggleHotkey(crimson::Client& client, const char* id) : mod(client, id) {}
+    crimson::Mod mod;
+    std::atomic<bool> enabled{true};
+
+    static void OnTriggered(const CrimsonHotkeyEvent* event, void* user) {
+        auto& self = *static_cast<ToggleHotkey*>(user);
+        if (!event || !self.enabled.load()) return;
+        // Perform the bound action once per activation.
+    }
+
+    bool Listen() {
+        const bool added = mod.ListenHotkey("toggle_feature", "Ctrl+F6", OnTriggered, this);
+        return added && mod.SetHotkeyEnabled("toggle_feature", enabled.load());
+    }
+
+    bool Pause(bool paused) {
+        // Pausing keeps the listener registered while the feature is unavailable.
+        return mod.SetHotkeyEnabled("toggle_feature", !paused);
+    }
+
+    bool Remove() {
+        // Removal synchronizes with any callback already dispatched.
+        return mod.RemoveHotkeyListener("toggle_feature");
+    }
+};
+```
+
+ListenItemHotkey follows a keybind setting automatically when the player rebinds it, and ListenHotkeys accepts keyboard and controller alternatives in one call. A failed listener call reports that the connected host lacks hotkey support; the example then keeps the feature reachable from the settings tab. Remove the listener before the owning state is destroyed.

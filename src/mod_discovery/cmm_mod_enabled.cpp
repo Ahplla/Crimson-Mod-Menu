@@ -14,9 +14,8 @@
 
 namespace cmm {
 namespace {
-// 宿主自身的模组 ID，不能被禁用。
-// The host's own mod ID, which cannot be disabled.
-constexpr const char* kHostModId = "CDModMenu";
+// 宿主自身的模组 ID 由注册表头文件统一提供，不能被禁用。
+// The host's own mod ID comes from the registry header and cannot be disabled.
 
 // SEH 隔离在叶函数中，外层看门狗负责耗时观测。
 // Isolate SEH in a leaf function; the outer watchdog observes callback duration.

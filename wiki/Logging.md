@@ -4,10 +4,10 @@ Crimson Mod Menu provides a host-managed logging directory for every mod, matchi
 
 ## Storage location and format
 
-Managed mod logs live under the host managed log folder, organized into one subfolder per mod_id:
+Managed mod logs live under the host managed log folder, which sits in the game's Bin64 folder inside CrimsonModMenu, organized into one subfolder per mod_id:
 
 ```text
-CrimsonModMenu.logs/<mod_id>/<mod_id>-YYYYMMDD-HHMMSS-mmm.log
+Bin64\CrimsonModMenu\<mod_id>\<mod_id>-YYYYMMDD-HHMMSS-mmm.log
 ```
 
 Every line uses the same UTC timestamp and level layout as the host log:
@@ -75,15 +75,30 @@ void ShutdownLogging(const crimson::Mod& mod) {
 
 log_mod_message enqueues formatted lines onto a bounded host background writer so calls from render, input, or gameplay callbacks never block on disk I/O. Avoid calling flush_mod_log from hot frame callbacks; reserve it for initialization milestones, crash boundaries, or shutdown.
 
+## Performance diagnostics in the host log
+
+With [Diagnostics Performance](Configuration.md) enabled, the host appends one aggregated summary per window to its session log, followed by one line per overlay layer that ran in that window:
+
+```text
+[2026-12-04T14:31:00.002Z] [INFO] diag_window reason=period period_s=60 presented=7401 frames=7401 avg_fps=123.4 min_fps=96.1 max_fps=144.0 avg_ms=8.10 max_ms=10.41 overlays=2
+[2026-12-04T14:31:00.002Z] [INFO] diag_overlay mod=CrimsonRoute layer=map calls=7401 last_ms=0.412 min_ms=0.180 p50_ms=0.290 p95_ms=0.640 max_ms=3.900
+```
+
+reason is period for a scheduled window and manual when the player pressed Write window now on the Diagnostics tab. presented is the last presented frame index, frames counts the sampled frames, avg_fps, min_fps, max_fps, avg_ms, and max_ms describe the same window, and overlays counts the layers reported on the following lines. Each diag_overlay line names the mod and layer and reports callback count with last, minimum, median, p95, and maximum callback time in milliseconds.
+
+These lines only appear while performance diagnostics are enabled, and the window resets after each summary so consecutive lines never overlap. No mod settings, file contents, or personal data are recorded.
+
 ## Host session logs and crash capture
 
-Alongside per-mod logs under CrimsonModMenu.logs, Crimson Mod Menu maintains its own rotated session logs and a dedicated crash capture log next to CrimsonModMenu.asi:
+Alongside per-mod logs inside CrimsonModMenu\<mod_id>, Crimson Mod Menu keeps its own rotated session logs and a dedicated crash capture log in Bin64\CrimsonModMenu\CrimsonModMenu:
 
 | File | Purpose |
 | --- | --- |
-| CrimsonModMenu-YYYYMMDD-HHMMSS-mmm.log | Host session log (automatically rotated, keeping the 5 most recent sessions) |
+| CrimsonModMenu-YYYYMMDD-HHMMSSZ.log | Host session log (automatically rotated, keeping the 5 most recent sessions) |
 | CrimsonModMenu-crash.log | Crash diagnostic report written when an unhandled exception or fatal fault occurs |
+
+Session logs and the crash report that an earlier build left beside CrimsonModMenu.asi are moved into this folder on the next start. An existing file in the folder is never overwritten, so a log with the same name stays where it was.
 
 Each crash report records the UTC timestamp, exception type (distinguishing real unhandled crashes tagged Crash from handled first-chance exceptions tagged FirstChance), exception code, faulting address formatted as module+RVA, thread identifier, and register context so mod authors and players can pinpoint which module faulted.
 
-When reporting a crash or investigating a mod conflict, attach both the newest host session log, CrimsonModMenu-crash.log, and the affected mod's latest file from CrimsonModMenu.logs.
+When reporting a crash or investigating a mod conflict, attach both the newest host session log, CrimsonModMenu-crash.log, and the affected mod's latest file from Bin64\CrimsonModMenu\<mod_id>.

@@ -855,6 +855,40 @@ typedef struct CrimsonOverlayLayer {
     int enabled;
 } CrimsonOverlayLayer;
 
+// 叠加层帧信息：宿主每个呈现帧填写一次，模组据此把自身的绘制与游戏内容对齐到同一帧。
+// Overlay frame information: the host fills this once per presented frame so a mod can align its own drawing with game content in the same frame.
+// 调用前把 struct_size 填成 sizeof(CrimsonOverlayFrameInfo)。
+// Set struct_size to sizeof(CrimsonOverlayFrameInfo) before calling.
+typedef struct CrimsonOverlayFrameInfo {
+    uint32_t struct_size;
+    // 宿主呈现帧序号，单调递增，同一个值表示同一帧
+    // Monotonic host presented frame index, an equal value means the same frame
+    uint64_t frame_index;
+    // 本帧调用 Present 之前读取的 QPC 值
+    // QueryPerformanceCounter value read before this frame's Present call
+    int64_t present_qpc;
+    // QPC 时钟频率，用于把 QPC 差值换算成秒
+    // QPC clock frequency, used to convert QPC deltas into seconds
+    double qpc_frequency;
+    // 距上一帧 Present 的间隔秒数，无法测量时为 0
+    // Seconds since the previous Present, 0 when it cannot be measured
+    float frame_seconds;
+} CrimsonOverlayFrameInfo;
+
+// 文件访问模式位：可组合，写入与追加自动获得写权限
+// File access mode bits: combinable, write and append imply write access
+typedef enum CrimsonFileMode {
+    CRIMSON_FILE_READ = 1,
+    CRIMSON_FILE_WRITE = 2,
+    CRIMSON_FILE_APPEND = 4,
+    CRIMSON_FILE_CREATE = 8,
+    CRIMSON_FILE_TRUNCATE = 16
+} CrimsonFileMode;
+
+// 流式文件句柄，0 表示无效；支持分块读写，绝不要求整文件进入内存
+// Streaming file handle where 0 is invalid; reads and writes are chunked and never require the whole file in memory
+typedef void* CrimsonFileHandle;
+
 // 弹窗独立于菜单；字符串在提交时复制，结果回调在渲染线程执行一次。
 // Dialogs are independent of the menu; strings are copied on submission and results run once on the render thread.
 typedef uint64_t CrimsonDialogHandle;
@@ -1751,6 +1785,30 @@ typedef struct CrimsonModMenuApiV1 {
     // Enumerate managed hooks for one mod (or all mods when mod_id==NULL) and query global multi-hook diagnostics
     int (*list_mod_hooks)(const char* mod_id, CrimsonHookInfo* out_infos, uint32_t max_count, uint32_t* out_total_count);
     int (*get_hook_diagnostics)(CrimsonHookDiagnostics* out_diag);
+    // 查询最近一个呈现帧的序号与呈现时刻，供模组在回调之外对齐内容或统计帧率
+    // Query the latest presented frame index and present timing so a mod can align content or measure the frame rate outside a callback
+    int (*get_overlay_frame_info)(CrimsonOverlayFrameInfo* out_info);
+    // 取得模组数据目录，宿主负责创建；每个模组的 ini、日志与其它文件同处这一层
+    // Get the mod data folder, created by the host; one mod's ini, logs and other files share this level
+    int (*get_mod_data_dir)(const char* mod_id, char* out_path, uint32_t capacity);
+    // 解析命名空间内的相对路径，拒绝绝对路径、盘符与上跳段
+    // Resolve a relative path inside the mod namespace, rejecting absolute paths, drive letters and parent segments
+    int (*get_mod_file_path)(const char* mod_id, const char* relative, char* out_path, uint32_t capacity);
+    CrimsonFileHandle (*file_open)(const char* mod_id, const char* relative, uint32_t mode);
+    int64_t (*file_read)(CrimsonFileHandle file, void* buffer, uint32_t bytes);
+    int64_t (*file_write)(CrimsonFileHandle file, const void* buffer, uint32_t bytes);
+    int (*file_seek)(CrimsonFileHandle file, int64_t offset, int origin);
+    int64_t (*file_size)(CrimsonFileHandle file);
+    int (*file_flush)(CrimsonFileHandle file);
+    void (*file_close)(CrimsonFileHandle file);
+    // 同卷原子替换，先把新内容写成临时文件再整体换名
+    // Atomic replace on the same volume, writing new content to a temporary file before swapping names
+    int (*file_replace)(const char* mod_id, const char* temporary_relative, const char* target_relative);
+    int (*file_delete)(const char* mod_id, const char* relative);
+    int (*file_exists)(const char* mod_id, const char* relative);
+    // 把玩家目录下的旧文件导入命名空间，overwrite 为 0 时保留已有目标
+    // Import a legacy file from the player folder into the namespace, keeping an existing target when overwrite is 0
+    int (*file_import_legacy)(const char* mod_id, const char* source_path, const char* target_relative, int overwrite);
 } CrimsonModMenuApiV1;
 
 #define CRIMSON_MOD_MENU_API_V1_BASE_SIZE ((uint32_t)offsetof(CrimsonModMenuApiV1, set_tab_actions))

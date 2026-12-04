@@ -37,7 +37,7 @@ For a STRING record, the worker reads OwnedEntry.text. This design remains valid
 
 ## Unload races
 
-unregister_mod removes future registration access and associated state. A callback already dispatched can still be active. Immediately destroying user_data or unloading its module can turn that callback into a use after free.
+Mod::Unregister removes future registration access and associated state. A callback already dispatched can still be active. Immediately destroying user_data or unloading its module can turn that callback into a use after free.
 
 Use a lifecycle coordinator that retains the module and callback state through in flight work. Stop new producers, close interactive features while their exit callbacks are available, destroy editors on the render thread, unregister, and release state after a callback completion barrier. Join workers before module unload.
 
@@ -69,9 +69,9 @@ Keep locks brief and release mod locks before calling back into the host when an
 
 ## ABI and function pointer validation
 
-Calling a table after failed negotiation, using a mismatched layout, or retaining it after host unload can jump through invalid addresses. Request the exact version, verify the result, version, and structure size, then validate every operation you use. Standard Windows x64 alignment is part of the contract.
+Calling a table after failed negotiation, using a mismatched layout, or retaining it after host unload can jump through invalid addresses. Client::Connect requests the exact version, verifies the result, version, and structure size, and validates every advertised operation, so a connected client is safe to call. Standard Windows x64 alignment is part of the contract.
 
-Use the declared callback signatures and calling convention. A cast that hides a different parameter list can corrupt arguments or execution state. The C++ Client validates every advertised member of the version 1 table during connection and clears unavailable tail members. Check CRIMSON_API_HAS before calling a capability that an older host may omit.
+Use the declared callback signatures and calling convention. A cast that hides a different parameter list can corrupt arguments or execution state. The C++ Client validates every advertised member of the version 1 table during connection and clears unavailable tail members. An operation that an older host omits reports false or zero through its Mod method, so check the returned result instead of calling an unchecked function pointer.
 
 ## Exceptions at callback boundaries
 
@@ -100,7 +100,7 @@ void GuardEvent(std::atomic<bool>& failed, Operation&& operation) noexcept {
 }
 ```
 
-Apply this pattern to the body of each callback that invokes fallible C++ operations. Report the failure later through a stable diagnostic path. Exception containment complements valid pointers, synchronization, and correct resource ownership.
+Apply this pattern to the body of each callback that invokes fallible C++ operations, including Mod and Client calls that allocate. Report the failure later through a stable diagnostic path. Exception containment complements valid pointers, synchronization, and correct resource ownership.
 
 ## Persistence and file operations
 
@@ -112,7 +112,7 @@ Saving only the supplied loaded tab entries as the entire configuration can disc
 
 ## COM and text ownership
 
-A borrowed render context collection belongs to the callback. A collection returned by copy_game_font carries a reference owned by the caller. Releasing a borrowed pointer can invalidate the host's resource; omitting the release of an owned reference leaks resources.
+A borrowed render context collection belongs to the callback. A collection obtained through the client with the copy_game_font operation carries a reference owned by the caller. Releasing a borrowed pointer can invalidate the host's resource; omitting the release of an owned reference leaks resources.
 
 Pair each owned reference with one release and destroy related text formats before host teardown. Preserve the prior valid font until a replacement copy succeeds.
 

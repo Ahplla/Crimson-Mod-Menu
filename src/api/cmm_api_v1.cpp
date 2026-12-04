@@ -9,6 +9,7 @@
 #include "core/cmm_mod_log.h"
 #include "core/cmm_memory_scanner.h"
 #include "overlay/hook/cmm_managed_hooks.h"
+#include "overlay/hook/cmm_dxgi_present_hook.h"
 #include "overlay/cmm_overlay.h"
 #include "overlay/cmm_overlay_text.h"
 #include "overlay/ui/cmm_external_text_editor.h"
@@ -162,6 +163,111 @@ int SetItemCallbacks(const char* mod_id, const char* item_key, const CrimsonItem
 
 int SetOverlayLayer(const char* mod_id, const char* layer_id, const CrimsonOverlayLayer* layer) {
     return cmm::api::Guarded("SetOverlayLayer", 0, [&] { return (mod_id && layer_id && cmm::ModRegistry::Instance().SetOverlayLayer(mod_id, layer_id, layer)) ? 1 : 0; });
+}
+
+// 查询最近一个呈现帧的序号与呈现时刻，调用方必须先把 struct_size 填成本结构大小
+// Query the latest presented frame index and present timing, the caller must set struct_size to this structure's size first
+int GetOverlayFrameInfo(CrimsonOverlayFrameInfo* out_info) {
+    return cmm::api::Guarded("GetOverlayFrameInfo", 0, [&] {
+        if (!out_info || out_info->struct_size < sizeof(CrimsonOverlayFrameInfo)) return 0;
+        std::uint64_t frameIndex = 0;
+        std::int64_t presentQpc = 0;
+        double qpcFrequency = 0.0;
+        float frameSeconds = 0.0f;
+        cmm::hook::DxgiPresentHookEngine::Instance().GetFrameStats(
+            &frameIndex, &presentQpc, &qpcFrequency, &frameSeconds);
+        out_info->frame_index = frameIndex;
+        out_info->present_qpc = presentQpc;
+        out_info->qpc_frequency = qpcFrequency;
+        out_info->frame_seconds = frameSeconds;
+        return 1;
+    });
+}
+// 宽字符路径转 UTF-8，容量不足返回 0
+// Convert a wide path to UTF-8, returning 0 when the buffer is too small
+int CopyWidePath(const std::wstring& path, char* out_path, uint32_t capacity) {
+    if (!out_path || capacity == 0) return 0;
+    const int size = WideCharToMultiByte(CP_UTF8, 0, path.c_str(), -1, out_path, static_cast<int>(capacity), nullptr, nullptr);
+    return size > 0 ? 1 : 0;
+}
+
+int GetModDataDir(const char* mod_id, char* out_path, uint32_t capacity) {
+    return cmm::api::Guarded("GetModDataDir", 0, [&] {
+        std::wstring dir;
+        return (mod_id && cmm::ModDataDirectoryPath(mod_id, &dir) && CopyWidePath(dir, out_path, capacity)) ? 1 : 0;
+    });
+}
+
+int GetModFilePath(const char* mod_id, const char* relative, char* out_path, uint32_t capacity) {
+    return cmm::api::Guarded("GetModFilePath", 0, [&] {
+        std::wstring path;
+        return (mod_id && cmm::ModFilePath(mod_id, relative, &path) && CopyWidePath(path, out_path, capacity)) ? 1 : 0;
+    });
+}
+
+CrimsonFileHandle FileOpen(const char* mod_id, const char* relative, uint32_t mode) {
+    return cmm::api::Guarded("FileOpen", static_cast<CrimsonFileHandle>(nullptr), [&] {
+        return mod_id ? cmm::ModFileOpen(mod_id, relative, mode) : nullptr;
+    });
+}
+
+int64_t FileRead(CrimsonFileHandle file, void* buffer, uint32_t bytes) {
+    if (!file || !buffer || bytes == 0) return -1;
+    DWORD read = 0;
+    return ReadFile(static_cast<HANDLE>(file), buffer, bytes, &read, nullptr) ? static_cast<int64_t>(read) : -1;
+}
+
+int64_t FileWrite(CrimsonFileHandle file, const void* buffer, uint32_t bytes) {
+    if (!file || !buffer || bytes == 0) return -1;
+    DWORD written = 0;
+    return WriteFile(static_cast<HANDLE>(file), buffer, bytes, &written, nullptr) ? static_cast<int64_t>(written) : -1;
+}
+
+int FileSeek(CrimsonFileHandle file, int64_t offset, int origin) {
+    if (!file) return 0;
+    LARGE_INTEGER distance{};
+    distance.QuadPart = offset;
+    return SetFilePointerEx(static_cast<HANDLE>(file), distance, nullptr, static_cast<DWORD>(origin)) ? 1 : 0;
+}
+
+int64_t FileSize(CrimsonFileHandle file) {
+    if (!file) return -1;
+    LARGE_INTEGER size{};
+    return GetFileSizeEx(static_cast<HANDLE>(file), &size) ? size.QuadPart : -1;
+}
+
+int FileFlush(CrimsonFileHandle file) {
+    return file && FlushFileBuffers(static_cast<HANDLE>(file)) ? 1 : 0;
+}
+
+void FileClose(CrimsonFileHandle file) {
+    if (file) CloseHandle(static_cast<HANDLE>(file));
+}
+
+int FileReplace(const char* mod_id, const char* temporary_relative, const char* target_relative) {
+    return cmm::api::Guarded("FileReplace", 0, [&] {
+        return (mod_id && cmm::ModFileReplace(mod_id, temporary_relative, target_relative)) ? 1 : 0;
+    });
+}
+
+int FileDelete(const char* mod_id, const char* relative) {
+    return cmm::api::Guarded("FileDelete", 0, [&] {
+        return (mod_id && cmm::ModFileDelete(mod_id, relative)) ? 1 : 0;
+    });
+}
+
+int FileExists(const char* mod_id, const char* relative) {
+    return cmm::api::Guarded("FileExists", 0, [&] {
+        std::wstring path;
+        return (mod_id && cmm::ModFilePath(mod_id, relative, &path) &&
+                GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES) ? 1 : 0;
+    });
+}
+
+int FileImportLegacy(const char* mod_id, const char* source_path, const char* target_relative, int overwrite) {
+    return cmm::api::Guarded("FileImportLegacy", 0, [&] {
+        return (mod_id && cmm::ModFileImportLegacy(mod_id, source_path, target_relative, overwrite != 0)) ? 1 : 0;
+    });
 }
 
 CrimsonDialogHandle ShowDialog(const char* mod_id, const CrimsonDialogOptions* options) {
@@ -532,6 +638,20 @@ const CrimsonModMenuApiV1 kApiV1 = {
             return cmm::hook::ManagedHookManager::Instance().GetDiagnostics(out_diag) ? 1 : 0;
         });
     },
+    &GetOverlayFrameInfo,
+    &GetModDataDir,
+    &GetModFilePath,
+    &FileOpen,
+    &FileRead,
+    &FileWrite,
+    &FileSeek,
+    &FileSize,
+    &FileFlush,
+    &FileClose,
+    &FileReplace,
+    &FileDelete,
+    &FileExists,
+    &FileImportLegacy,
 };
 }
 

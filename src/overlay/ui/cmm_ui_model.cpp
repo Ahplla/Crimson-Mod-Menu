@@ -452,10 +452,10 @@ void UiModel::Rebuild(const std::string& langCode) {
         // Pin the host first while retaining registry indices so selection opens the correct mod.
         std::vector<std::size_t> modOrder;
         modOrder.reserve(mods.size());
-        const auto host = std::find_if(mods.begin(), mods.end(), [](const auto& mod) { return mod.mod_id == "CDModMenu"; });
+        const auto host = std::find_if(mods.begin(), mods.end(), [](const auto& mod) { return mod.mod_id == "CrimsonModMenu"; });
         if (host != mods.end()) modOrder.push_back(static_cast<std::size_t>(host - mods.begin()));
         for (std::size_t mi = 0; mi < mods.size(); ++mi)
-            if (mods[mi].mod_id != "CDModMenu") modOrder.push_back(mi);
+            if (mods[mi].mod_id != "CrimsonModMenu") modOrder.push_back(mi);
 
         // 每个模组一行：名称 + 描述，副标题为版本号与作者
         // One row per mod: name + description, subtitle with version and author

@@ -64,6 +64,12 @@ struct HostConfig {
     bool        toasts_enabled = true;
     bool        auto_save         = false;       // 默认关闭“自动保存”：修改与保存分离，退出前弹窗询问是否保存
                                                  // Auto-save off by default: edits and saves are separated, prompt before exit
+    // 性能诊断默认关闭：关闭时渲染循环不取时钟、不做统计，开销为零。
+    // Performance diagnostics are off by default: when disabled the render loop reads no clock and samples nothing
+    bool        diagnostics_enabled = false;
+    // 诊断聚合写盘周期，默认 60 秒，允许 10 到 600 秒。
+    // Aggregation period for diagnostics output, 60 seconds by default, valid from 10 through 600 seconds
+    unsigned    diagnostics_period_seconds = 60;
     bool        logging_enabled   = true;        // 是否启用诊断日志文件输出（可在菜单或 INI 中关闭）
                                                  // Whether diagnostic log file output is enabled (can be disabled in menu or INI)
     bool        force_gamepad_ui  = false;       // 强制使用手柄风格 UI（键鼠用户也可预览手柄图标与虚拟键盘）
@@ -124,6 +130,10 @@ public:
     // Icon rendering uses an atomic snapshot without per-icon configuration locks or disk access.
     GamepadIconStyle GetGamepadIconStyle() const noexcept;
     void UpdateToastsEnabled(bool enabled);
+    // 性能诊断开关与聚合周期；关闭时立刻停止采样
+    // Performance diagnostics switch and aggregation period; disabling stops sampling immediately
+    void UpdateDiagnosticsEnabled(bool enabled);
+    void UpdateDiagnosticsPeriodSeconds(unsigned seconds);
     bool ToastsEnabled() const noexcept;
     void UpdateAutoSave(bool enabled);
     void UpdateLoggingEnabled(bool enabled);

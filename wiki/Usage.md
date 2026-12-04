@@ -68,3 +68,15 @@ A font control offers Auto, system font families, and Game when the mod enables 
 ## Manage overlays
 
 The menu's overlay settings list registered layers. Change their enabled state and order there. A layer can remain visible during gameplay, and the menu appears above mod layers when opened.
+
+## Read performance diagnostics
+
+The host's Diagnostics tab measures the game frame pacing and the drawing cost of every enabled mod layer. Turn on Record performance diagnostics under General to start sampling; the Diagnostics tab appears before About while it is on and disappears when it is turned off. While diagnostics are off the frame path samples nothing at all.
+
+The tab is built from charts and one table rather than prose rows. The frame-rate chart plots the average frame rate of each sampling window, and the frame-time chart plots two series side by side: the average frame time and the worst frame time of the same window, so a stutter never hides behind an average. Both charts keep filling while the menu is closed, so opening the menu shows what just happened instead of a single reading.
+
+Every overlay layer gets its own cost chart, one row per layer, labelled with the mod and layer identifiers. The curve is the callback time in milliseconds, which makes a layer responsible for frame-time spikes visible at a glance. With no overlay layers registered the section shows a single line explaining the state.
+
+The environment table lists the values that matter when reporting a problem: host and API version, game executable and file version, renderer path with back-buffer size and colour mode, presented frame index, display mode, graphics adapter and VRAM, processor, memory, Windows build, active language, mod and layer counts, the aggregation period, and the configuration and log file paths.
+
+Aggregation period selects how often a summary is written to the host log, from 10 through 600 seconds. Write window now emits the current window immediately and restarts it. [Managed logging](Logging.md) describes the resulting lines, and [Configuration](Configuration.md) shows the matching INI keys.

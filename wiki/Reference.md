@@ -90,6 +90,20 @@ On Windows x64, the current v1 table is 456 bytes and contains api_version, stru
 | inspect_target_detour | int | const void* target, CrimsonDetourInfo* out_info | Decode a pre-existing entry jump and target module; see [Hooks and memory scanning](Hooks-and-Scanning.md) |
 | list_mod_hooks | int | const char* mod_id, CrimsonHookInfo* out_infos, uint32_t max_count, uint32_t* out_total_count | Enumerate hooks owned by one mod or all mods when mod_id is NULL; see [Hooks and memory scanning](Hooks-and-Scanning.md) |
 | get_hook_diagnostics | int | CrimsonHookDiagnostics* out_diag | Query process-wide multi-hook counts, max chain depth, and last error; see [Hooks and memory scanning](Hooks-and-Scanning.md) |
+| get_overlay_frame_info | int | CrimsonOverlayFrameInfo* out_info | Query the latest presented frame index, present timing and frame interval; see [Overlays](Overlays.md) |
+| get_mod_data_dir | int | const char* mod_id, char* out_path, uint32_t capacity | Query the module folder in UTF-8, creating it when missing; see [Managed files](Managed-Files.md) |
+| get_mod_file_path | int | const char* mod_id, const char* relative, char* out_path, uint32_t capacity | Resolve a relative path inside the module folder; absolute paths, drive letters and parent segments are rejected |
+| file_open | CrimsonFileHandle | const char* mod_id, const char* relative, uint32_t mode | Open a streaming handle with CrimsonFileMode bits; 0 means failure |
+| file_read | int64_t | CrimsonFileHandle file, void* buffer, uint32_t bytes | Read one chunk, returning the byte count or -1 |
+| file_write | int64_t | CrimsonFileHandle file, const void* buffer, uint32_t bytes | Write one chunk, returning the byte count or -1 |
+| file_seek | int | CrimsonFileHandle file, int64_t offset, int origin | Move the position with a 64-bit offset |
+| file_size | int64_t | CrimsonFileHandle file | Total size in bytes, or -1 |
+| file_flush | int | CrimsonFileHandle file | Force buffered content to disk |
+| file_close | void | CrimsonFileHandle file | Release the handle; safe to call with 0 |
+| file_replace | int | const char* mod_id, const char* temporary_relative, const char* target_relative | Atomically swap a finished temporary file onto its final name |
+| file_delete | int | const char* mod_id, const char* relative | Remove a file, success when it is gone afterwards |
+| file_exists | int | const char* mod_id, const char* relative | Report whether a relative path currently exists |
+| file_import_legacy | int | const char* mod_id, const char* source_path, const char* target_relative, int overwrite | Copy a legacy file into the module folder, keeping an existing target when overwrite is 0 |
 
 Use CRIMSON_API_HAS to check an operation against the returned table size before calling it. [Versions](Versions.md) explains shorter version 1 tables and ownership.
 

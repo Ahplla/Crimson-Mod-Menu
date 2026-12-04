@@ -6,7 +6,7 @@ For example, the INI contains General, Level = 70 and Display, Level = 100. If o
 
 ## State and callbacks
 
-The example below uses two integer settings and a worker supplied by the mod. It requires the discard callback capability and uses ordinary host Save and Discard. The worker accepts an owned Config and eventually calls SaveCompleted with that exact Config and the disk result. Returning false from the submit function means no job was accepted and no completion will arrive. Run accepted jobs in order and invoke completion exactly once. SaveCompleted may run on the worker; the mutex protects state shared with menu callbacks.
+The example below uses two integer settings and a worker supplied by the mod. It requires the discard callback capability, which Initialize reports by returning false on a host that lacks it, and uses ordinary host Save and Discard. The worker accepts an owned Config and eventually calls SaveCompleted with that exact Config and the disk result. Returning false from the submit function means no job was accepted and no completion will arrive. Run accepted jobs in order and invoke completion exactly once. SaveCompleted may run on the worker; the mutex protects state shared with menu callbacks.
 
 ```cpp
 #include "crimson_mod_menu.hpp"
@@ -108,8 +108,7 @@ private:
 
 public:
     bool Initialize(Config loaded, Submit submit, void* worker, HMODULE host) {
-        if (registered_ || !Valid(loaded) || !submit || !client_.Connect(host) ||
-            !CRIMSON_API_HAS(client_.Api(), set_discard_callback)) return false;
+        if (registered_ || !Valid(loaded) || !submit || !client_.Connect(host)) return false;
         working_ = saved_ = loaded;
         submit_ = submit; worker_ = worker;
         CrimsonModRegistration registration{};
@@ -156,4 +155,4 @@ public:
 4. Poll Failed on a suitable mod UI callback and display a useful status with a retry action. An additional Save while a job is pending reports failure in this example. Since on_save_config returns void, native Save can clear the menu's pending flag before the worker reports success. The saved snapshot still advances only on success. Use managed tabs with explicit Apply and Discard when this distinction must control navigation or unsaved prompts.
 5. Stop new menu and worker submissions before cleanup, coordinate completion of other active callbacks, call Shutdown outside callbacks, drain accepted worker jobs, stop the worker, and only then destroy ExternalIni or unload either module. Keep the object alive while SaveCompleted can still arrive. Do not call Shutdown while holding the state mutex.
 
-The discard callback excludes managed tabs, so an integration that adds them must preserve their separate draft and persistence policy. On older hosts without set_discard_callback, choose a managed workflow at initialization or explain that the native Discard action cannot restore the mod's own live state. See [Settings](Settings.md), [Actions and layout](Actions-and-Layout.md) and [Safety](Safety.md).
+The discard callback excludes managed tabs, so an integration that adds them must preserve their separate draft and persistence policy. On older hosts without discard callback support, SetDiscardCallback returns false, so choose a managed workflow at initialization or explain that the native Discard action cannot restore the mod's own live state. See [Settings](Settings.md), [Actions and layout](Actions-and-Layout.md) and [Safety](Safety.md).

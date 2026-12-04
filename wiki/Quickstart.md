@@ -24,8 +24,8 @@ Keep the table while the host remains loaded. Acquire a fresh table after the ho
 
 Before registering UI or hooks, opt into Crimson Mod Menu's managed runtime services so you do not need to write custom INI parsers or log file rotators:
 
-1. Call configure_mod_log (or mod.ConfigureLog(5, CRIMSON_LOG_INFO)) to configure rotated logging under CrimsonModMenu.logs using the host timestamp format, keeping 5 files by default or any custom count up to 100. You can also call log_mod_message directly without configuring first to use the defaults.
-2. Call enable_host_persistence (or mod.EnableHostPersistence()) so the host automatically saves and restores your mod's settings under CrimsonModMenu.mods. Read saved startup values with get_stored_value (or mod.GetStoredValue).
+1. Call configure_mod_log (or mod.ConfigureLog(5, CRIMSON_LOG_INFO)) to configure rotated logging inside CrimsonModMenu\<mod_id> using the host timestamp format, keeping 5 files by default or any custom count up to 100. You can also call log_mod_message directly without configuring first to use the defaults.
+2. Call enable_host_persistence (or mod.EnableHostPersistence()) so the host automatically saves and restores your mod's settings under CrimsonModMenu\<mod_id>. Read saved startup values with get_stored_value (or mod.GetStoredValue).
 
 See [Managed logging](Logging.md) and [Host persistence](Host-Persistence.md) for all options. If you need a custom INI layout later, see [External INI workflow](External-INI.md).
 
@@ -63,7 +63,7 @@ See [Hooks and memory scanning](Hooks-and-Scanning.md) for export hooks, RTTI vt
 
 When the player changes a setting, on_setting_changed receives the tab key, item key, and new CrimsonSettingValue. Update your working state, log key milestones via log_mod_message, and keep get_tab_content aligned with your current state.
 
-Open the menu, select your mod, change the setting, save, and restart the game. Confirm that host persistence restores the saved value, that your log file appears under CrimsonModMenu.logs, and that disabling the mod in the mod list cleanly pauses hooks flagged with CRIMSON_HOOK_AUTO_DISABLE_WITH_MOD.
+Open the menu, select your mod, change the setting, save, and restart the game. Confirm that host persistence restores the saved value, that your log file appears inside CrimsonModMenu\<mod_id>, and that disabling the mod in the mod list cleanly pauses hooks flagged with CRIMSON_HOOK_AUTO_DISABLE_WITH_MOD.
 
 ## 6. Finish the lifetime cleanly
 

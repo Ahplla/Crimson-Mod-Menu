@@ -3,6 +3,7 @@
 #include "cmm_log.h"
 #include "cmm_crash_capture.h"
 #include "crimson_mod_menu_version.h"
+#include "mod_discovery/cmm_mod_persistence.h"
 
 #include <windows.h>
 #include <dxgi1_4.h>
@@ -668,10 +669,30 @@ void InitLog(void* module) {
     if (len == 0 || len >= modPath.size()) return;
 
     std::wstring base(modPath.data(), len);
-    // 去掉扩展名得到基础路径（如 xxx.dll -> xxx）
-    // Strip the extension to get the base path (e.g. xxx.dll -> xxx)
+    // 宿主与各模组共用文件托管目录：目录与文件名取宿主 id，旧位置的文件按同一套导入规则搬迁
+    // Host and mods share the managed folder: the folder and file name take the host id, and legacy files move through the same import rule
     const std::size_t dot = base.find_last_of(L'.');
     if (dot != std::wstring::npos) base.resize(dot);
+    const std::size_t sep = base.find_last_of(L"\\/");
+    const std::wstring module_dir = (sep == std::wstring::npos) ? std::wstring{} : base.substr(0, sep + 1);
+    const std::wstring stem = (sep == std::wstring::npos) ? base : base.substr(sep + 1);
+    std::wstring folder;
+    if (HostManagedFolderPath(&folder) && !folder.empty()) {
+        base = folder + L"\\" + kHostModWide;
+        // 旧日志文件名形如 <模块名干>-YYYYMMDD-HHMMSSZ.log 与 <模块名干>-crash.log
+        // Legacy log names take the form <stem>-YYYYMMDD-HHMMSSZ.log and <stem>-crash.log
+        WIN32_FIND_DATAW entry{};
+        const HANDLE found = FindFirstFileW((module_dir + stem + L"-*.log").c_str(), &entry);
+        if (found != INVALID_HANDLE_VALUE) {
+            do {
+                if ((entry.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) continue;
+                const std::string source = WideToUtf8(module_dir + entry.cFileName);
+                const std::string target = WideToUtf8(std::wstring(entry.cFileName));
+                HostManagedImportLegacy(source.c_str(), target.c_str(), false);
+            } while (FindNextFileW(found, &entry));
+            FindClose(found);
+        }
+    }
 
     SYSTEMTIME st{};
     GetSystemTime(&st);

@@ -27,7 +27,7 @@ Crimson Mod Menu handles shared runtime infrastructure cleanly so you can focus 
 
 | Area | What Crimson Mod Menu handles for you |
 | --- | --- |
-| Configuration storage | [Host persistence](Host-Persistence.md) writes type-preserving INI files atomically under CrimsonModMenu.mods, merges unloaded tabs, and restores values at startup with zero custom parser code |
+| Configuration storage | [Host persistence](Host-Persistence.md) writes type-preserving INI files atomically under CrimsonModMenu\<mod_id>, merges unloaded tabs, and restores values at startup with zero custom parser code |
 | Logging and crash diagnostics | [Managed logging](Logging.md) creates per-mod folders, formats UTC timestamps identically to the host, rotates files (default 5, customizable), writes off the game thread, and pairs with host crash capture in CrimsonModMenu-crash.log |
 | Multi-mod hooking | [Hooks and memory scanning](Hooks-and-Scanning.md) chains multiple mods hooking the same target through atomic W^X relays, supports arbitrary unload order, rolls back failed batches, and pauses hooks automatically via CRIMSON_HOOK_AUTO_DISABLE_WITH_MOD |
 | Game update resilience | Abstract PE64 scanning supports IDA nibble wildcards, pipe alternatives, .pdata function-boundary verification, RIP-relative resolution, and MSVC x64 RTTI vtable lookup, failing closed when a game patch changes a target |
@@ -85,6 +85,20 @@ The first 384 bytes contain 47 operations, ending with dismiss_toast. Later capa
 | inspect_target_detour | 656 | 664 | 82 |
 | list_mod_hooks | 664 | 672 | 83 |
 | get_hook_diagnostics | 672 | 680 | 84 |
+| get_overlay_frame_info | 680 | 688 | 85 |
+| get_mod_data_dir | 688 | 696 | 86 |
+| get_mod_file_path | 696 | 704 | 87 |
+| file_open | 704 | 712 | 88 |
+| file_read | 712 | 720 | 89 |
+| file_write | 720 | 728 | 90 |
+| file_seek | 728 | 736 | 91 |
+| file_size | 736 | 744 | 92 |
+| file_flush | 744 | 752 | 93 |
+| file_close | 752 | 760 | 94 |
+| file_replace | 760 | 768 | 95 |
+| file_delete | 768 | 776 | 96 |
+| file_exists | 776 | 784 | 97 |
+| file_import_legacy | 784 | 792 | 98 |
 
 Use the returned struct_size and CRIMSON_API_HAS to verify table support explicitly.
 

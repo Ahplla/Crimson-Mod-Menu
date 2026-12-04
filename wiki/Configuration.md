@@ -1,6 +1,6 @@
 # Configuration
 
-CrimsonModMenu.ini lives beside CrimsonModMenu.asi. The menu reads it during initialization and persists its own settings as they change. Close the game before editing the file manually, then restart to load the edited values.
+CrimsonModMenu.ini lives in Bin64\CrimsonModMenu\CrimsonModMenu, the folder of the host module. The menu reads it during initialization and persists its own settings as they change. Close the game before editing the file manually, then restart to load the edited values.
 
 ## Options
 
@@ -24,6 +24,8 @@ CrimsonModMenu.ini lives beside CrimsonModMenu.asi. The menu reads it during ini
 | Appearance | RadialBackgroundOpacity | 100 | Percentage of the native radial backdrop strength, 0 through 100 |
 | Safety | CallbackTimeoutMs | 2000 | Elapsed time limit in milliseconds for a mod callback; 0 disables monitoring, 100 through 60000 are accepted |
 | Mods | mod_id | 1 | Written when the player toggles a mod in the mod list; 0 keeps that mod disabled, see [Enabling mods](Enabling-Mods.md) |
+| Diagnostics | Performance | false | Sample frame pacing and every mod overlay callback; disabling removes all sampling from the frame path |
+| Diagnostics | PeriodSeconds | 60 | Aggregation window in seconds, 10 through 600; one summary plus one line per overlay layer is written to the host log per window |
 
 Use true or false for Boolean options. Use the exact section and key names shown above. Language choices and canonical values appear in [Localization](Localization.md).
 
@@ -44,6 +46,8 @@ The Show Mod Notifications toggle under General, Mod Notifications controls Noti
 | Save changes automatically | General | AutoSave | true |
 | Mute menu sounds | Audio | Volume | 0 |
 | Hide mod Toasts | Notifications | Enabled | false |
+| Measure frame pacing and overlay cost | Diagnostics | Performance | true |
+| Write a performance summary every two minutes | Diagnostics | PeriodSeconds | 120 |
 
 ## Binding names
 
@@ -55,9 +59,15 @@ GamepadIconStyle changes the displayed button artwork. GamepadToggle continues t
 
 ## Persistence responsibilities
 
-CrimsonModMenu.ini stores the host's configuration. Participating mods manage their own settings through their save callbacks and chosen configuration format. AutoSave requests those callbacks, so each mod controls how the resulting values are written. Mods that use [host persistence](Host-Persistence.md) have their values stored by the menu in the CrimsonModMenu.mods folder beside the plugin, one file per mod.
+CrimsonModMenu.ini stores the host's configuration. Participating mods manage their own settings through their save callbacks and chosen configuration format. AutoSave requests those callbacks, so each mod controls how the resulting values are written. Mods that use [host persistence](Host-Persistence.md) have their values stored by the menu under Bin64\CrimsonModMenu\<mod_id>, one folder and one INI file per mod.
 
 The RadialEntries section stores up to 1024 shortcuts in their selected order. Add and Remove in the [radial menu](Radial-Menu.md) update this section automatically. Repeated additions retain one copy. Temporarily unavailable mods and controls keep their stored shortcuts. Restoring the host's default settings preserves this list. Mod authors' per-control placement settings remain separate from the player's shortcut choices.
+
+## Performance diagnostics
+
+Record performance diagnostics on the General tab writes Performance, and the Diagnostics tab then appears directly before About. Turning the switch off hides that tab again, so the menu keeps only what is actually being recorded. The Diagnostics tab itself writes PeriodSeconds. Because the tab and the INI hold the same values, using the menu and editing the file by hand are equivalent. Diagnostics stay off by default: while off, the frame path reads one atomic flag and never samples, so leaving the feature disabled costs nothing.
+
+Measured frame pacing feeds two charts on the Diagnostics tab, frame rate and frame time, which keep filling while the menu is closed. Each aggregation window also writes a summary to the host session log, described in [Managed logging](Logging.md).
 
 ## Callback timeouts
 
