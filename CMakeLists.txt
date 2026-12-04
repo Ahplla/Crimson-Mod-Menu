@@ -63,8 +63,11 @@ set(CMM_CORE_SOURCES
     src/crimson_mod_menu_main.cpp
     src/api/cmm_api_dispatch.cpp
     src/api/cmm_api_v1.cpp
+    src/api/cmm_api_v2.cpp
     src/audio/cmm_ui_audio.cpp
     src/core/cmm_log.cpp
+    src/core/cmm_mod_log.cpp
+    src/core/cmm_memory_scanner.cpp
     src/core/cmm_callback_watchdog.cpp
     src/core/cmm_browser_launcher.cpp
     src/core/cmm_background_task.cpp
@@ -85,6 +88,7 @@ set(CMM_CORE_SOURCES
     src/overlay/cmm_overlay_input.cpp
     src/overlay/cmm_tsf_ime.cpp
     src/overlay/hook/cmm_function_hooks.cpp
+    src/overlay/hook/cmm_managed_hooks.cpp
     src/overlay/hook/cmm_present_backend.cpp
     src/overlay/hook/cmm_dxgi_present_hook.cpp
     src/overlay/ui/cmm_ui_theme.cpp
@@ -129,6 +133,7 @@ target_include_directories(CrimsonModMenu PRIVATE
 # Link DirectX, graphics, input and system libraries
 target_link_libraries(CrimsonModMenu PRIVATE
     cmm_libwebpdecoder
+    cmm_stb_vorbis
     d3d12
     d3d11
     dcomp
@@ -170,6 +175,9 @@ file(STRINGS "${CMM_RESOURCE_SCRIPT}" CMM_RESOURCE_LINES REGEX "^[A-Za-z0-9_]+[ 
 # 内嵌图片使用 WebP：WIC 不解 WebP，仓库内嵌 libwebp 解码器（仅解码）。
 # Embedded images use WebP; WIC cannot decode WebP, so the repo vendors the libwebp decoder (decode only).
 add_subdirectory(third_party/libwebp)
+# 内嵌音效使用 Ogg Vorbis，由仓库内嵌 stb_vorbis 在运行时解码。
+# Embedded audio uses Ogg Vorbis, decoded at runtime by the vendored stb_vorbis decoder.
+add_subdirectory(third_party/stb_vorbis)
 
 set(CMM_TEXTURE_RESOURCES)
 foreach(CMM_RESOURCE_LINE IN LISTS CMM_RESOURCE_LINES)

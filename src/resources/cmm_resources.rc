@@ -39,19 +39,19 @@ IDR_TEX_ITEMQUICKSLOT_03 RCDATA "textures/cd_hud_itemquickslot_03.webp"
 ; [GameXML] cd_image_playguideimage.xml:283; [GameCSS] cdcommon_font.css:12, cdcommon.css:122: SVG redraw of Ahplla's icon with an offline-baked transparent mask.
 IDR_TEX_ABOUT_ICON RCDATA "textures/cmm_mod_menu.webp"
 
-; CDKit 从 soundcommon/windows 的原生 UI 音库解码；保留原始 PCM，音高与增益由播放层应用。
-; CDKit decodes native UI banks from soundcommon/windows; retain original PCM and apply pitch and gain during playback.
-300 RCDATA "audio/106196333.wav"
-301 RCDATA "audio/163749874.wav"
-302 RCDATA "audio/234263984.wav"
-303 RCDATA "audio/26469462.wav"
-304 RCDATA "audio/397219249.wav"
-305 RCDATA "audio/484671832.wav"
-306 RCDATA "audio/651491075.wav"
-307 RCDATA "audio/655850893.wav"
-308 RCDATA "audio/714452233.wav"
-309 RCDATA "audio/880489046.wav"
-310 RCDATA "audio/929607284.wav"
+; CDKit 从 soundcommon/windows 的原生 UI 音库解码后转码为 Ogg Vorbis，运行时由 stb_vorbis 解码，音高与增益由播放层应用。
+; Decoded by CDKit from native UI banks in soundcommon/windows and encoded as Ogg Vorbis; decoded at runtime via stb_vorbis with pitch and gain applied during playback.
+300 RCDATA "audio/106196333.ogg"
+301 RCDATA "audio/163749874.ogg"
+302 RCDATA "audio/234263984.ogg"
+303 RCDATA "audio/26469462.ogg"
+304 RCDATA "audio/397219249.ogg"
+305 RCDATA "audio/484671832.ogg"
+306 RCDATA "audio/651491075.ogg"
+307 RCDATA "audio/655850893.ogg"
+308 RCDATA "audio/714452233.ogg"
+309 RCDATA "audio/880489046.ogg"
+310 RCDATA "audio/929607284.ogg"
 
 ; [GameXML] cd_ink_bg_03.xml:2：Toast 墨迹标签
 ; [GameXML] cd_ink_bg_03.xml:2: Toast ink label, copyright Pearl Abyss.

@@ -6,6 +6,7 @@
 #include "../core/cmm_callback_watchdog.h"
 #include "../core/cmm_config.h"
 #include "../core/cmm_log.h"
+#include "../overlay/hook/cmm_managed_hooks.h"
 
 #include <windows.h>
 #include <algorithm>
@@ -124,6 +125,7 @@ bool ModRegistry::ApplyModEnabled(const std::string& mod_id, bool enabled, bool 
         }
     }
     if (!enabled) CloseCustomPage(mod_id);
+    hook::ManagedHookManager::Instance().SyncModEnabledState(mod_id, enabled);
     if (fn) InvokeModCallback(mod_id, "on_enabled_changed", SafeInvokeEnabledChanged, fn, user_data, enabled ? 1 : 0);
     LogInfo("Mod %s %s", mod_id.c_str(), enabled ? "enabled" : "disabled");
     return true;

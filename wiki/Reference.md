@@ -62,8 +62,34 @@ On Windows x64, the current v1 table is 456 bytes and contains api_version, stru
 | dismiss_toast | int | const char* mod_id, CrimsonToastHandle handle | [Toasts](Toasts.md) |
 | set_item_tooltip | int | const char* mod_id, const char* tab_key, const char* item_key, const char* utf8_text | [Tooltips](Tooltips.md) |
 | set_item_radial | int | const char* mod_id, const char* tab_key, const char* item_key, uint32_t flags | Choose menu only, menu and wheel, or wheel only placement for one control, with optional pinning in the [radial quick menu](Radial-Menu.md) |
-| set_item_radial_options | int | const char* mod_id, const char* tab_key, const char* item_key, const CrimsonRadialItemOptions* options | Configure radial placement flags and ON/OFF or multi-state conversion for a control in the [radial quick menu](Radial-Menu.md) |
+| set_item_radial_options | int | const char* mod_id, const char* tab_key, const char* item_key, const CrimsonRadialItemOptions* options | Configure radial placement flags and ON & OFF or multi-state conversion for a control in the [radial quick menu](Radial-Menu.md) |
 | set_item_radial_state | int | const char* mod_id, const char* tab_key, const char* item_key, const CrimsonRadialItemState* state | Push runtime active state, highlight override or status label to a [radial quick menu](Radial-Menu.md) item |
+| scroll_tab | int | const char* mod_id, const char* tab_key, CrimsonTabScrollMode mode, float offset | Request tab scroll position or bottom following; see [Updates](Updates.md) |
+| get_tab_scroll | int | const char* mod_id, const char* tab_key, CrimsonTabScrollState* state | Query latest tab scroll offset, viewport, and follow state; see [Updates](Updates.md) |
+| configure_mod_log | int | const char* mod_id, const CrimsonModLogConfig* config | Configure per-mod retention count (default 5), minimum level, and flags; see [Managed logging](Logging.md) |
+| log_mod_message | int | const char* mod_id, CrimsonLogLevel level, const char* category_utf8, const char* message_utf8 | Enqueue a host-formatted log entry for mod_id; see [Managed logging](Logging.md) |
+| flush_mod_log | int | const char* mod_id | Flush queued log entries for mod_id to disk; see [Managed logging](Logging.md) |
+| copy_mod_log_path | uint32_t | const char* mod_id, char* out_path_utf8, uint32_t capacity | Copy active UTF-8 log file path for mod_id; see [Managed logging](Logging.md) |
+| scan_module_info | int | const char* module_name_utf8, CrimsonModuleInfo* out_info | Query loaded PE64 module bounds, sections, and exception directory; see [Hooks and memory scanning](Hooks-and-Scanning.md) |
+| scan_pattern | int | const CrimsonScanRequest* request, CrimsonScanResult* out_result | Scan PE sections or address ranges using IDA patterns or raw bytes and masks; see [Hooks and memory scanning](Hooks-and-Scanning.md) |
+| scan_resolve | int | const CrimsonScanResolveRequest* request, CrimsonScanResolveResult* out_result | Resolve RIP-relative targets, branches, .pdata function bounds, calls, captures, and section classes; see [Hooks and memory scanning](Hooks-and-Scanning.md) |
+| scan_rtti_vtable | int | const CrimsonRttiVtableRequest* request, CrimsonRttiVtableResult* out_result | Locate an MSVC x64 RTTI vtable and slot by class name; see [Hooks and memory scanning](Hooks-and-Scanning.md) |
+| install_hook | CrimsonHookHandle | const char* mod_id, const CrimsonHookRequest* request | Install an inline or virtual table slot hook into a multi-mod chain; see [Hooks and memory scanning](Hooks-and-Scanning.md) |
+| install_hooks | int | const char* mod_id, const CrimsonHookRequest* requests, uint32_t count, CrimsonHookHandle* out_handles | Transactionally install a batch of hooks with automatic rollback; see [Hooks and memory scanning](Hooks-and-Scanning.md) |
+| install_export_hook | CrimsonHookHandle | const char* mod_id, const char* module_name_utf8, const char* proc_name_utf8, const CrimsonHookRequest* request | Resolve a module export and install a multi-mod chained hook; see [Hooks and memory scanning](Hooks-and-Scanning.md) |
+| install_rtti_vtable_hook | CrimsonHookHandle | const char* mod_id, const CrimsonRttiVtableRequest* rtti_request, const CrimsonHookRequest* hook_request, CrimsonRttiVtableResult* out_rtti_result | Locate an RTTI vtable slot and install a multi-mod hook in one call; see [Hooks and memory scanning](Hooks-and-Scanning.md) |
+| scan_and_install_hook | CrimsonHookHandle | const char* mod_id, const CrimsonScanRequest* scan_request, const CrimsonHookRequest* hook_request, CrimsonScanResult* out_scan_result | Scan a target and install a multi-mod hook in one fail-closed call; see [Hooks and memory scanning](Hooks-and-Scanning.md) |
+| enable_hook | int | const char* mod_id, CrimsonHookHandle handle | Enable a managed hook; see [Hooks and memory scanning](Hooks-and-Scanning.md) |
+| disable_hook | int | const char* mod_id, CrimsonHookHandle handle | Disable a managed hook while keeping chain integrity; see [Hooks and memory scanning](Hooks-and-Scanning.md) |
+| set_hooks_enabled | int | const char* mod_id, const CrimsonHookHandle* handles, uint32_t count, int enabled | Batch enable or disable hooks owned by mod_id; see [Hooks and memory scanning](Hooks-and-Scanning.md) |
+| set_hook_priority | int | const char* mod_id, CrimsonHookHandle handle, int32_t new_priority | Update chain priority and atomically relink execution order; see [Hooks and memory scanning](Hooks-and-Scanning.md) |
+| remove_hook | int | const char* mod_id, CrimsonHookHandle handle | Remove a single managed hook; see [Hooks and memory scanning](Hooks-and-Scanning.md) |
+| remove_mod_hooks | int | const char* mod_id | Remove all managed hooks owned by mod_id; see [Hooks and memory scanning](Hooks-and-Scanning.md) |
+| get_hook_info | int | CrimsonHookHandle handle, CrimsonHookInfo* out_info | Query hook metadata, chain depth, and chain index; see [Hooks and memory scanning](Hooks-and-Scanning.md) |
+| list_target_hooks | int | void* target, int is_vtable_slot, CrimsonHookInfo* out_infos, uint32_t max_count, uint32_t* out_total_count | Enumerate all hooks chained on a target address; see [Hooks and memory scanning](Hooks-and-Scanning.md) |
+| inspect_target_detour | int | const void* target, CrimsonDetourInfo* out_info | Decode a pre-existing entry jump and target module; see [Hooks and memory scanning](Hooks-and-Scanning.md) |
+| list_mod_hooks | int | const char* mod_id, CrimsonHookInfo* out_infos, uint32_t max_count, uint32_t* out_total_count | Enumerate hooks owned by one mod or all mods when mod_id is NULL; see [Hooks and memory scanning](Hooks-and-Scanning.md) |
+| get_hook_diagnostics | int | CrimsonHookDiagnostics* out_diag | Query process-wide multi-hook counts, max chain depth, and last error; see [Hooks and memory scanning](Hooks-and-Scanning.md) |
 
 Use CRIMSON_API_HAS to check an operation against the returned table size before calling it. [Versions](Versions.md) explains shorter version 1 tables and ownership.
 

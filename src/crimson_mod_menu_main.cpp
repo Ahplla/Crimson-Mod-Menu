@@ -6,6 +6,9 @@
 #include "cmm_licenses.h"
 #include "core/cmm_config.h"
 #include "core/cmm_log.h"
+#include "core/cmm_mod_log.h"
+#include "core/cmm_memory_scanner.h"
+#include "overlay/hook/cmm_managed_hooks.h"
 #include "core/cmm_browser_launcher.h"
 #include "core/cmm_callback_watchdog.h"
 #include "mod_discovery/cmm_registry.h"
@@ -682,7 +685,7 @@ int SelfGetHomepage(const char* lang_code, CrimsonModHomepage* out_homepage, voi
     if (!out_homepage) return 0;
     *out_homepage = {};
     out_homepage->summary = PickByLang(lang_code, kSelfModDesc, std::size(kSelfModDesc), kSelfModDesc[0].text);
-    out_homepage->url = "https://www.nexusmods.com/games/crimsondesert/mods/4701";
+    out_homepage->url = "https://www.nexusmods.com/crimsondesert/mods/4701";
     return 1;
 }
 
@@ -1166,7 +1169,7 @@ int SelfGetTabContent(const char* tab_key, const char* lang_code, CrimsonModTabC
         s_about_items[3] = crimson::Button("About.LinkAuthor", s_author_title.c_str(), s_open_btn.c_str(),
             "https://www.nexusmods.com/profile/dofo7777");
         s_about_items[4] = crimson::Button("About.LinkWiki", s_wiki_title.c_str(), s_open_btn.c_str(),
-            "https://github.com/dofo7777/Crimson-Mod-Menu/tree/master/wiki");
+            "https://dofo7777.github.io/Crimson-Mod-Menu/wiki/index.html");
         s_about_items[5] = crimson::Button("About.LinkDiscord", s_discord_title.c_str(), s_open_btn.c_str(),
             "https://discord.gg/ddgbFyhcxB");
         s_about_sections[1] = {
@@ -1321,7 +1324,7 @@ void SelfOnButtonClicked(const char* tab_key, const char* key, void*) {
     } else if (std::strcmp(key, "About.LinkAuthor") == 0) {
         cmm::OpenBrowserAsync(L"https://www.nexusmods.com/profile/dofo7777");
     } else if (std::strcmp(key, "About.LinkWiki") == 0) {
-        cmm::OpenBrowserAsync(L"https://github.com/dofo7777/Crimson-Mod-Menu/tree/master/wiki");
+        cmm::OpenBrowserAsync(L"https://dofo7777.github.io/Crimson-Mod-Menu/wiki/index.html");
     } else if (std::strcmp(key, "About.LinkDiscord") == 0) {
         cmm::OpenBrowserAsync(L"https://discord.gg/ddgbFyhcxB");
     }
@@ -1437,6 +1440,9 @@ DWORD WINAPI RunMenu(void* pinned_module) {
         }
     }
     cmm::StopCallbackWatchdog();
+    cmm::hook::ManagedHookManager::Instance().Shutdown();
+    cmm::scanner::ResetScannerCaches();
+    cmm::ModLogStore::Instance().Shutdown();
     cmm::UninstallCrashHandler();
     cmm::ShutdownLog();
     // 释放固定的模块句柄并退出线程，防止工作线程运行期间 DLL 被卸载

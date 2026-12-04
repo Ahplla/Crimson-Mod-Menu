@@ -1917,10 +1917,17 @@ DWORD WINAPI RegisterWorker(void*) {
             CrimsonOverlayLayer layer{CRIMSON_OVERLAY_ALL, "Route Overlay", &SampleOverlayRender, nullptr, 10, g_route_enabled};
             g_mod.SetOverlay("sample_route_overlay", &layer);
             // 关联设置项后自动使用当前值，菜单改键无需模组再次注册或轮询。
+            // 启用宿主托管设置存储与托管日志（默认 5 份轮转、与宿主同格式）
+            // Enable host-managed settings persistence and managed logging (default 5-file rotation in host format)
+            g_mod.EnableHostPersistence();
+            g_mod.ConfigureLog(5, CRIMSON_LOG_INFO);
+            g_mod.LogInfo("Sample mod registered with host persistence and managed logging", "lifecycle");
+
             // Item listeners follow current values automatically without mod polling or registration after rebinding.
             if (!g_mod.ListenItemHotkey("route_keyboard", "tab_general", "General.RouteHotkey", &SampleHotkeyTriggered) ||
                 !g_mod.ListenItemHotkey("route_gamepad", "tab_general", "General.Hotkey", &SampleHotkeyTriggered) ||
                 !g_mod.ListenItemHotkey("toast_demo", "tab_general", "General.ToastDemo", &SampleToastTriggered)) {
+                g_mod.LogError("Failed to register sample mod hotkey listeners", "lifecycle");
                 g_mod.Unregister();
                 return 0;
             }

@@ -1,19 +1,19 @@
-// 内嵌原生 PCM、音库参数和有界异步播放；渲染线程不访问磁盘或创建设备。
-// Embedded native PCM, bank parameters and bounded asynchronous playback; rendering never accesses disk or creates devices.
+// 内嵌 Ogg Vorbis 音频解码、音库参数和有界异步播放；渲染线程不访问磁盘或创建设备。
+// Embedded Ogg Vorbis audio decoding, bank parameters and bounded asynchronous playback; rendering never accesses disk or creates devices.
 #pragma once
 #include "crimson_mod_menu_api.h"
 #include <windows.h>
 #include <cstdint>
 #include <span>
+#include <vector>
 
 namespace cmm::audio {
-struct PcmView {
-    const std::uint8_t* data = nullptr;
-    std::uint32_t bytes = 0;
+struct DecodedPcm {
+    std::vector<std::int16_t> samples;
     std::uint32_t rate = 0;
     std::uint16_t channels = 0;
 };
-bool ReadPcmWave(std::span<const std::uint8_t> wave, PcmView& output) noexcept;
+bool DecodeVorbisAudio(std::span<const std::uint8_t> vorbis, DecodedPcm& output) noexcept;
 const char* EventName(std::uint32_t sound) noexcept;
 bool Initialize(HMODULE module);
 void Shutdown();

@@ -4,24 +4,47 @@
 
 | Version dimension | Value | Meaning |
 | --- | --- | --- |
-| Product version | 1.0.0 | Crimson Mod Menu product identity covered by this edition |
+| Product version | 1.1.0 | Crimson Mod Menu product identity covered by this edition |
 | API version | 1 | The single function table obtained through CrimsonModMenu_GetApi |
 | Registration ABI version | 1 | Value supplied in CrimsonModRegistration.abi_version |
-| Function table | CrimsonModMenuApiV1 | 56 operations covering public mod features |
+| Function table | CrimsonModMenuApiV1 | 84 operations covering public mod features (680 bytes on Windows x64) |
 
-These dimensions are separate. A participating mod also has its own mod_version string. Audio, hotkeys, fonts, charts, Toasts and persistence use the same table and API version as settings and overlays.
+These dimensions are separate. A participating mod also has its own mod_version string. Settings, overlays, audio, hotkeys, fonts, charts, Toasts, radial menus, host persistence, managed logging, memory scanning, and multi-mod hooks all share the same unified version 1 table.
+
+## How Crimson Mod Menu maintains compatibility
+
+Crimson Mod Menu is engineered so mods compiled once keep working across host updates without forced rebuilds:
+
+1. Single append-only v1 table: New public operations are added strictly to the end of CrimsonModMenuApiV1. Existing member offsets and signatures never shift, so a binary compiled against an older SDK continues to call the exact same slots on newer hosts.
+2. Size-bounded copy and capability checks: CrimsonModMenu_GetApi copies only up to the caller's struct_size and reports the actual copied size back. Calling CRIMSON_API_HAS(api, member) lets a newer mod run cleanly on an older host with graceful fallback for optional features.
+3. Explicit struct_size on extensible descriptors: Option, request, and result structs carry a struct_size field validated by the host, preventing silent memory mismatches across SDK revisions.
+4. Decoupled product and API versions: Updating Crimson Mod Menu for game patches, UI improvements, or new controls does not bump the API or registration ABI version.
+5. Parallel version negotiation reserve: If an unavoidable breaking layout change ever requires a future API version 2, CrimsonModMenu_GetApi will negotiate version 2 alongside version 1 so all existing version 1 mods keep running untouched.
+
+## What Crimson Mod Menu handles to minimize adaptation work
+
+Crimson Mod Menu handles shared runtime infrastructure cleanly so you can focus on gameplay logic:
+
+| Area | What Crimson Mod Menu handles for you |
+| --- | --- |
+| Configuration storage | [Host persistence](Host-Persistence.md) writes type-preserving INI files atomically under CrimsonModMenu.mods, merges unloaded tabs, and restores values at startup with zero custom parser code |
+| Logging and crash diagnostics | [Managed logging](Logging.md) creates per-mod folders, formats UTC timestamps identically to the host, rotates files (default 5, customizable), writes off the game thread, and pairs with host crash capture in CrimsonModMenu-crash.log |
+| Multi-mod hooking | [Hooks and memory scanning](Hooks-and-Scanning.md) chains multiple mods hooking the same target through atomic W^X relays, supports arbitrary unload order, rolls back failed batches, and pauses hooks automatically via CRIMSON_HOOK_AUTO_DISABLE_WITH_MOD |
+| Game update resilience | Abstract PE64 scanning supports IDA nibble wildcards, pipe alternatives, .pdata function-boundary verification, RIP-relative resolution, and MSVC x64 RTTI vtable lookup, failing closed when a game patch changes a target |
+| Native UI, input, and localization | One settings registration automatically gains keyboard, mouse, and controller navigation, IME text editing, keybinding capture, live hotkey listeners, radial quick-menu integration, viewport scaling, native game fonts, and 15-language routing |
+| Lifecycle cleanup | Calling unregister_mod automatically tears down the mod's hotkeys, overlays, dialogs, Toasts, managed hooks, and managed log handles |
 
 ## CrimsonModMenu_GetApi
 
 The entry point accepts uint32_t api_version, void* out_api and uint32_t out_size, and returns int. Resolve it using CrimsonModMenuGetApiFn. Zero the destination before requesting CRIMSON_MOD_MENU_API_VERSION_1 and sizeof(CrimsonModMenuApiV1).
 
-Success returns 1. api_version is 1 and struct_size reports the number of bytes copied. On Windows x64, the full current table is 456 bytes. The original 24 operations occupy a 200 byte prefix, which remains accepted. Shorter tables contain complete members from the start of the same table. Capacity between 200 and 456 bytes must end on an eight byte member boundary. A capacity of at least 456 bytes receives the current complete table, leaving any additional tail space unchanged.
+Success returns 1. api_version is 1 and struct_size reports the number of bytes copied. On Windows x64, the full current table is 680 bytes. The original 24 operations occupy a 200 byte prefix, which remains accepted. Shorter tables contain complete members from the start of the same table. Capacity between 200 and 680 bytes must end on an eight byte member boundary. A capacity of at least 680 bytes receives the current complete table, leaving any additional tail space unchanged.
 
 An unsupported version, null destination, capacity below 200 bytes or incomplete member boundary returns 0 and leaves the destination unchanged. Use the result only after successful negotiation and validation. Keep all returned pointers valid by keeping the host loaded.
 
 ## Compatible table prefixes
 
-The first 384 bytes contain 47 operations, ending with dismiss_toast. Later capabilities append in the following order. All sizes and offsets below apply to Windows x64, with standard alignment. The API version and registration ABI remain 1 throughout.
+The first 384 bytes contain 47 operations, ending with dismiss_toast. Later capabilities append in the following order on Windows x64 with standard alignment. The API version and registration ABI remain 1 throughout.
 
 | Member | Byte offset | Size needed to include the member | Operation count |
 | --- | --- | --- | --- |
@@ -36,25 +59,47 @@ The first 384 bytes contain 47 operations, ending with dismiss_toast. Later capa
 | set_discard_callback | 448 | 456 | 56 |
 | set_item_radial_options | 456 | 464 | 57 |
 | set_item_radial_state | 464 | 472 | 58 |
+| scroll_tab | 472 | 480 | 59 |
+| get_tab_scroll | 480 | 488 | 60 |
+| configure_mod_log | 488 | 496 | 61 |
+| log_mod_message | 496 | 504 | 62 |
+| flush_mod_log | 504 | 512 | 63 |
+| copy_mod_log_path | 512 | 520 | 64 |
+| scan_module_info | 520 | 528 | 65 |
+| scan_pattern | 528 | 536 | 66 |
+| scan_resolve | 536 | 544 | 67 |
+| scan_rtti_vtable | 544 | 552 | 68 |
+| install_hook | 552 | 560 | 69 |
+| install_hooks | 560 | 568 | 70 |
+| install_export_hook | 568 | 576 | 71 |
+| install_rtti_vtable_hook | 576 | 584 | 72 |
+| scan_and_install_hook | 584 | 592 | 73 |
+| enable_hook | 592 | 600 | 74 |
+| disable_hook | 600 | 608 | 75 |
+| set_hooks_enabled | 608 | 616 | 76 |
+| set_hook_priority | 616 | 624 | 77 |
+| remove_hook | 624 | 632 | 78 |
+| remove_mod_hooks | 632 | 640 | 79 |
+| get_hook_info | 640 | 648 | 80 |
+| list_target_hooks | 648 | 656 | 81 |
+| inspect_target_detour | 656 | 664 | 82 |
+| list_mod_hooks | 664 | 672 | 83 |
+| get_hook_diagnostics | 672 | 680 | 84 |
 
-A 408 byte host therefore supports tooltips, knowledge popups and radial item flags, while a 384 byte host does not advertise those three operations. Use the returned size and CRIMSON_API_HAS rather than assuming a product version implies a particular table length.
+Use the returned struct_size and CRIMSON_API_HAS to verify table support explicitly.
 
 ## Capability checks
 
 An older host can return a shorter version 1 table. Check that the version is 1, struct_size fits the allocated destination, the size covers the base prefix and every advertised function pointer is nonnull. A member beyond struct_size is unavailable even if the destination contained an old pointer before the query. Zero initialization prevents stale values in that tail.
 
-CRIMSON_API_HAS(api, member) checks the returned size and the member pointer before use. For example, CRIMSON_API_HAS(api, show_toast) determines whether that connection supports Toasts. All capabilities come from the same negotiation. The C++ LoadApi helper performs validation and clears output on failure; Client::Connect reuses its result for every feature.
+CRIMSON_API_HAS(api, member) checks the returned size and the member pointer before use. The C++ LoadApi helper performs validation and clears output on failure; Client::Connect reuses its result for every feature.
 
-Use a textual description when charts are unavailable, keep the mod's own saving when host persistence is unavailable, and skip optional notifications or sounds when their members are absent. A feature whose availability is essential should report the unsupported capability during initialization.
+Use a fallback when an optional capability is absent: keep manual INI saving if host persistence is unavailable, skip optional notifications or sounds when their members are absent, and report missing essential capabilities clearly during initialization.
 
 ## Registration ABI
 
 Use Windows x64 data layout and standard alignment. Set registration.abi_version to CRIMSON_MOD_SETTINGS_ABI_VERSION and registration.struct_size to sizeof(CrimsonModRegistration); the registration requires an exact structure size. Set reserved fields to zero.
 
-The API version and registration ABI both remain 1. A shorter supported API table does not change registration fields or the meaning of an existing member.
-
 ## Loading and cleanup
 
 The caller owns its copied table, and every function pointer is valid only while the host remains loaded. Coordinate worker calls, callbacks and cleanup with that lifetime. Stop calls before host unload and acquire a fresh table after reload. Use unregister_mod to end one mod's registration. CrimsonModMenu_Shutdown belongs to the host lifecycle and is not a mod cleanup operation.
-
-Verify connection, capability handling, registration, settings round trips, save behavior, callback cleanup and every feature your mod uses. Keep the mod's compatibility declaration aligned with the host versions actually validated.

@@ -127,3 +127,15 @@ Use Item followed by explicit constraints for additional controls such as tables
 | ParseRangeValue | Read the two endpoints from a range string |
 
 Keep strings returned by formatting or serialization alive while a descriptor points to their contents. [Safety](Safety.md) gives examples of ownership and thread mistakes to avoid.
+
+## Managed logging, scanner, and hook wrappers
+
+The C++ Client and Mod classes expose checked wrappers (using CRIMSON_API_HAS internally) for host-managed runtime services:
+
+| Owner | Methods | Purpose |
+| --- | --- | --- |
+| Mod | ConfigureLog, Log, LogTrace, LogDebug, LogInfo, LogWarn, LogError, FlushLog, GetLogPath | Write rotated mod logs in host format; see [Managed logging](Logging.md) |
+| Client | ScanModuleInfo, ScanPattern, ScanUniqueCode, ScanResolve, ScanRttiVtable | Scan loaded modules, resolve RIP-relative or .pdata bounds, and query RTTI vtables |
+| Mod | InstallHook, InstallHooks, InstallExportHook, InstallRttiVtableHook, ScanAndInstallHook | Install multi-mod safe inline, export, virtual table, or scan-driven hooks |
+| Mod | EnableHook, DisableHook, SetHooksEnabled, SetHookPriority, RemoveHook, RemoveAllHooks | Control hook state, chain priority, and cleanup |
+| Client | GetHookInfo, ListTargetHooks, ListModHooks, InspectTargetDetour, GetHookDiagnostics | Inspect single hooks, multi-mod target chains, pre-existing detours, and global diagnostics |

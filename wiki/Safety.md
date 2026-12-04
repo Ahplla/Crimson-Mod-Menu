@@ -41,7 +41,7 @@ unregister_mod removes future registration access and associated state. A callba
 
 Use a lifecycle coordinator that retains the module and callback state through in flight work. Stop new producers, close interactive features while their exit callbacks are available, destroy editors on the render thread, unregister, and release state after a callback completion barrier. Join workers before module unload.
 
-A delay of a fixed number of milliseconds is an unreliable substitute for completion. The public API provides registration removal rather than a callback draining operation. A loader without an established completion barrier can retain the mod module and callback state for the remaining host lifetime.
+A delay of a fixed number of milliseconds is an unreliable substitute for completion. The public API provides registration removal, while your module loader coordinates any callback completion barrier. A loader without an established completion barrier can retain the mod module and callback state for the remaining host lifetime.
 
 ## Callback timeouts
 
