@@ -224,15 +224,8 @@ bool UiController::AddFocusedToRadial() {
         entry.tab_key = m_model.tabs[row.tab_index].tab_key;
         entry.item_key = row.item.key;
     }
-    if (HostConfigStore::Instance().HasRadialEntry(entry)) {
-        if (!HostConfigStore::Instance().RemoveRadialEntry(entry)) return false;
-        audio::Play(CRIMSON_SOUND_CANCEL);
-        m_model.SetStatusBanner(I18nManager::Instance().GetText("cmm_radial_removed", "Removed from the wheel."));
-        if (m_model.radialSelection) m_radialReturnRequested = true;
-        return true;
-    }
-    // 再次解析稳定身份，防止绘制快照过期后添加隐藏、禁用或已注销的目标。
-    // Re-resolve stable identities so a stale draw snapshot cannot add a hidden, disabled or unregistered target.
+    // 再次解析稳定身份，防止绘制快照过期后添加或移除隐藏、禁用或已注销的目标。
+    // Re-resolve stable identities so a stale draw snapshot cannot add or remove a hidden, disabled or unregistered target.
     RegisteredMod mod;
     std::size_t index = 0;
     if (!ModRegistry::Instance().GetModSnapshot(entry.mod_id, index, mod) || !mod.enabled) return false;
@@ -243,6 +236,13 @@ bool UiController::AddFocusedToRadial() {
                 for (const auto& item : section.items) if (item.key == entry.item_key)
                     valid = !item.hidden && IsRadialControlSupported(item) && !(item.radial_flags & CRIMSON_RADIAL_HIDE);
         if (!valid) return false;
+    }
+    if (HostConfigStore::Instance().HasRadialEntry(entry)) {
+        if (!HostConfigStore::Instance().RemoveRadialEntry(entry)) return false;
+        audio::Play(CRIMSON_SOUND_CANCEL);
+        m_model.SetStatusBanner(I18nManager::Instance().GetText("cmm_radial_removed", "Removed from the wheel."));
+        if (m_model.radialSelection) m_radialReturnRequested = true;
+        return true;
     }
     if (!HostConfigStore::Instance().AddRadialEntry(entry)) return false;
     audio::Play(CRIMSON_SOUND_CONFIRM);

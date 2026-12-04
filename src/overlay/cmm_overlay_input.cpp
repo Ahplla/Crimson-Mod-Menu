@@ -2202,6 +2202,9 @@ bool OverlayInput::HandleWin32Message(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                 }
                 return true;
             }
+            // 轮盘内 Z 与 C 移动高亮条目、A 与 D 调节数值，方向键不参与轮盘操作；弹窗占用时输入仍交给弹窗处理。
+            // Inside the wheel Z and C move the highlighted entry and A and D adjust values, the arrow keys take no part in wheel operation, and dialogs keep handling their input.
+            const bool radialKeys = IsRadialActive() && !ModRegistry::Instance().GetActiveDialog();
             switch (vk) {
                 // Esc 键作为逐级返回键：取消弹窗 -> 退出第三层 -> 返回模组列表 -> 关闭菜单（开关热键 F5 负责直接切换开关）
                 // Esc acts as hierarchical Back: cancel modal -> exit custom page -> return to mod list -> close menu (toggle hotkey F5 directly toggles the menu)
@@ -2217,9 +2220,17 @@ bool OverlayInput::HandleWin32Message(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                 case 'W':       PushAction(OverlayAction::NavUp); return true;
                 case VK_DOWN:
                 case 'S':       PushAction(OverlayAction::NavDown); return true;
+                // 轮盘内 A 与 D 调节数值，与设置页一致；左右方向键不再参与轮盘操作。
+                // Inside the wheel A and D adjust values like the settings page; the left and right arrow keys take no part in the wheel.
                 case VK_LEFT:
-                case 'A':       PushAction(OverlayAction::NavLeft); return true;
+                    if (radialKeys) return true;
+                    PushAction(OverlayAction::NavLeft);
+                    return true;
                 case VK_RIGHT:
+                    if (radialKeys) return true;
+                    PushAction(OverlayAction::NavRight);
+                    return true;
+                case 'A':       PushAction(OverlayAction::NavLeft); return true;
                 case 'D':       PushAction(OverlayAction::NavRight); return true;
                 // 对齐游戏 inputmap_common.xml：SettingViewUiCommonX = F (选择/激活，保留 Enter)，SettingViewUiCommonA = Space (应用/保存，保留 Tab 兼容)
                 // Aligned with game inputmap_common.xml: SettingViewUiCommonX = F (Select/Activate, Enter kept), SettingViewUiCommonA = Space (Apply/Save, Tab kept)
@@ -2242,29 +2253,19 @@ bool OverlayInput::HandleWin32Message(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                 // 对齐游戏 SubMenuMoveLeft2/Right2 (Z/C) 与 SettingViewSubMenuMoveLeft/Right (Q/E)
                 // Aligned with the game's SubMenuMoveLeft2/Right2 (Z/C) and SettingViewSubMenuMoveLeft/Right (Q/E)
                 case 'Q':
-                case 'Z':
                 case VK_PRIOR:  if (!isRepeat) PushAction(OverlayAction::PrevTab); return true;
                 case 'E':
-                case 'C':
                 case VK_NEXT:   if (!isRepeat) PushAction(OverlayAction::NextTab); return true;
+                // 轮盘内 Z 与 C 移动高亮条目，完整菜单中仍然切换页签。
+                // Inside the wheel Z and C move the highlighted entry; the full menu keeps them as previous and next tab.
+                case 'Z':       if (!isRepeat) PushAction(radialKeys ? OverlayAction::RadialMovePrev : OverlayAction::PrevTab); return true;
+                case 'C':       if (!isRepeat) PushAction(radialKeys ? OverlayAction::RadialMoveNext : OverlayAction::NextTab); return true;
                 // 对齐游戏 SettingViewUiCommonY：键盘为 R（手柄为 Y）
                 // Aligned with the game's SettingViewUiCommonY: R on keyboard (Y on gamepad)
                 case 'R':       if (!isRepeat) PushAction(OverlayAction::ResetDefault); return true;
                 // Del 清空选择器搜索，不复用恢复默认值动作。
                 // Del clears picker searches without reusing the reset-defaults action.
                 case VK_DELETE: if (!isRepeat) PushAction(IsRadialActive() && !ModRegistry::Instance().GetActiveDialog() ? OverlayAction::RadialRemove : OverlayAction::ClearSearch); return true;
-                case VK_HOME:
-                    if (!isRepeat && IsRadialActive() && !ModRegistry::Instance().GetActiveDialog()) {
-                        PushAction(OverlayAction::RadialMovePrev);
-                        return true;
-                    }
-                    break;
-                case VK_END:
-                    if (!isRepeat && IsRadialActive() && !ModRegistry::Instance().GetActiveDialog()) {
-                        PushAction(OverlayAction::RadialMoveNext);
-                        return true;
-                    }
-                    break;
                 default:        break;
             }
             return false;

@@ -175,6 +175,9 @@ private:
     void GoBack(const std::string& lang);
     void SetHovered(int index, ULONGLONG now, bool sound);
     void Rotate(int delta, ULONGLONG now);
+    // 移动当前高亮条目在轮盘中的次序，成功后焦点跟随到新槽位。
+    // Move the highlighted entry's order in the wheel and keep focus on its new slot on success.
+    bool MoveHovered(int delta, const std::string& lang, ULONGLONG now);
     void ChangePage(int delta, ULONGLONG now);
     void Activate(int index, int direction, const std::string& lang, ULONGLONG now);
     bool ApplyItem(const RadialSlice& slice, int direction);
