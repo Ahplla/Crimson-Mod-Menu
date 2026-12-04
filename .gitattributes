@@ -1,0 +1,6 @@
+# 文件用途：固定需要精确换行的文件类型，避免核心自动换行设置影响发布脚本。
+# File purpose: pin the file types that need exact line endings so the core autocrlf setting cannot distort published scripts.
+# GitHub Actions 在 Linux 容器内执行 run 脚本，工作流文件必须是 LF。
+# GitHub Actions runs run scripts inside Linux containers, so workflow files must use LF.
+.github/workflows/*.yml text eol=lf
+.github/workflows/*.yaml text eol=lf

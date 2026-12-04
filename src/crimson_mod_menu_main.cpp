@@ -1169,7 +1169,7 @@ int SelfGetTabContent(const char* tab_key, const char* lang_code, CrimsonModTabC
         s_about_items[3] = crimson::Button("About.LinkAuthor", s_author_title.c_str(), s_open_btn.c_str(),
             "https://www.nexusmods.com/profile/dofo7777");
         s_about_items[4] = crimson::Button("About.LinkWiki", s_wiki_title.c_str(), s_open_btn.c_str(),
-            "https://dofo7777.github.io/Crimson-Mod-Menu/wiki/index.html");
+            "https://dofo7777.github.io/Crimson-Mod-Menu");
         s_about_items[5] = crimson::Button("About.LinkDiscord", s_discord_title.c_str(), s_open_btn.c_str(),
             "https://discord.gg/ddgbFyhcxB");
         s_about_sections[1] = {
@@ -1324,7 +1324,7 @@ void SelfOnButtonClicked(const char* tab_key, const char* key, void*) {
     } else if (std::strcmp(key, "About.LinkAuthor") == 0) {
         cmm::OpenBrowserAsync(L"https://www.nexusmods.com/profile/dofo7777");
     } else if (std::strcmp(key, "About.LinkWiki") == 0) {
-        cmm::OpenBrowserAsync(L"https://dofo7777.github.io/Crimson-Mod-Menu/wiki/index.html");
+        cmm::OpenBrowserAsync(L"https://dofo7777.github.io/Crimson-Mod-Menu");
     } else if (std::strcmp(key, "About.LinkDiscord") == 0) {
         cmm::OpenBrowserAsync(L"https://discord.gg/ddgbFyhcxB");
     }
