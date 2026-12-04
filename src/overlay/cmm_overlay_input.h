@@ -251,6 +251,9 @@ public:
     // Thread-safely toggle text-editing state (switches back to the window thread via PostMessage to touch IMM32, avoiding cross-thread crashes)
     void SetTextEditing(bool editing, bool multiline = false);
     bool IsTextEditing() const noexcept { return m_textEditing.load(std::memory_order_acquire); }
+    // Ctrl 快捷键是否按下（排除 AltGr 与 Alt 组合）：窗口消息顺序与异步物理状态取并集。
+    // Whether a Ctrl shortcut is held (excluding AltGr and Alt combinations): the union of message order and asynchronous physical state.
+    bool IsCtrlShortcutDown() const noexcept;
     // 更新 IME 候选窗定位（客户区物理像素坐标）
     // Update IME candidate-window position (client-area physical pixel coordinates)
     void SetImeCaretClientPos(int clientX, int clientY, int lineHeight);

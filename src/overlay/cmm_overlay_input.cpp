@@ -73,8 +73,11 @@ UINT ResolveProcessKeyVk(HWND hwnd, UINT vk, LPARAM lParam) {
     if (vk != VK_PROCESSKEY) return vk;
     UINT realVk = hwnd ? ImmGetVirtualKey(hwnd) : 0;
     if (realVk == 0 || realVk == VK_PROCESSKEY) {
+        // 扩展键（方向键、Ins/Del/Home/End 等）需要 0xE0 前缀才能映射到正确的虚拟键码。
+        // Extended keys (arrows, Ins/Del/Home/End and so on) need the 0xE0 prefix to map to the right virtual-key code.
         const UINT scancode = static_cast<UINT>((lParam >> 16) & 0xFF);
-        realVk = MapVirtualKeyW(scancode, MAPVK_VSC_TO_VK_EX);
+        const bool extended = (lParam & (1LL << 24)) != 0;
+        realVk = MapVirtualKeyW(extended ? (scancode | 0xE000u) : scancode, MAPVK_VSC_TO_VK_EX);
         if (realVk == 0) {
             realVk = MapVirtualKeyW(scancode, MAPVK_VSC_TO_VK);
         }
@@ -1816,11 +1819,7 @@ LRESULT CALLBACK OverlayInput::SubclassWndProc(HWND hwnd, UINT msg, WPARAM wPara
             if ((msg == WM_KEYDOWN || msg == WM_KEYUP) && static_cast<UINT>(wParam) == VK_PROCESSKEY) {
                 // 输入法激活时 Ctrl 组合键（如 Ctrl+A/C/V/X/Z/Y，排除 AltGr）不应交给 DefWindowProcW，避免被 IME 当成字符输入。
                 // Do not forward Ctrl combinations (e.g. Ctrl+A/C/V/X/Z/Y, excluding AltGr) to DefWindowProcW under IME so the IME cannot turn them into typed text.
-                const bool altDown = (self.m_editModifiers.load() & 48u) != 0u ||
-                    ((g_origGetAsyncKeyState ? g_origGetAsyncKeyState(VK_MENU) : ::GetAsyncKeyState(VK_MENU)) & 0x8000) != 0;
-                const bool ctrlDown = !altDown && ((self.m_editModifiers.load() & 3u) != 0u ||
-                    ((g_origGetAsyncKeyState ? g_origGetAsyncKeyState(VK_CONTROL) : ::GetAsyncKeyState(VK_CONTROL)) & 0x8000) != 0);
-                if (!ctrlDown) {
+                if (!self.IsCtrlShortcutDown()) {
                     return DefWindowProcW(hwnd, msg, wParam, lParam);
                 }
             }
@@ -1885,6 +1884,19 @@ void OverlayInput::RestoreCursorOnWindowThread(HWND hwnd, WNDPROC original) {
     }
 }
 
+// Ctrl 快捷键是否按下：窗口消息顺序与异步物理状态取并集，AltGr 与 Alt 组合不算快捷键
+// Whether a Ctrl shortcut is held: the union of message order and asynchronous physical state, with AltGr and Alt combinations excluded
+bool OverlayInput::IsCtrlShortcutDown() const noexcept {
+    const unsigned mods = m_editModifiers.load(std::memory_order_acquire);
+    if ((mods & 48u) != 0u) return false;
+    if ((mods & 3u) != 0u) return true;
+    const auto asyncDown = [](int vk) {
+        return (g_origGetAsyncKeyState ? g_origGetAsyncKeyState(vk) : ::GetAsyncKeyState(vk)) & 0x8000;
+    };
+    if (asyncDown(VK_MENU)) return false;
+    return asyncDown(VK_CONTROL) != 0;
+}
+
 // 菜单打开时的消息处理入口；返回 true 表示消息已被消费
 // Message handler while the menu is open; returns true when the message was consumed
 bool OverlayInput::HandleWin32Message(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
@@ -1912,14 +1924,18 @@ bool OverlayInput::HandleWin32Message(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
     if (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN || msg == WM_KEYUP || msg == WM_SYSKEYUP) {
         // 记录窗口消息顺序中的修饰键；渲染帧处理时不能依赖已经松开的异步状态。
         // Record modifiers in window-message order instead of depending on asynchronous state after release.
-        const bool rightControl=wParam==VK_RCONTROL || (wParam==VK_CONTROL && (lParam&(1LL<<24)));
-        const bool rightShift=wParam==VK_RSHIFT || (wParam==VK_SHIFT && MapVirtualKeyW((lParam>>16)&0xff,MAPVK_VSC_TO_VK_EX)==VK_RSHIFT);
+        // 输入法激活时修饰键也可能以 VK_PROCESSKEY 到达，先还原真实键码再记录。
+        // Under an active IME a modifier can also arrive as VK_PROCESSKEY, so resolve the real key code before recording.
+        const UINT rawVk = static_cast<UINT>(wParam);
+        const UINT effVk = rawVk == VK_PROCESSKEY ? ResolveProcessKeyVk(hwnd, rawVk, lParam) : rawVk;
+        const bool rightControl=effVk==VK_RCONTROL || (effVk==VK_CONTROL && (lParam&(1LL<<24)));
+        const bool rightShift=effVk==VK_RSHIFT || (effVk==VK_SHIFT && MapVirtualKeyW((lParam>>16)&0xff,MAPVK_VSC_TO_VK_EX)==VK_RSHIFT);
         // Alt 单独记录（16=左，32=右），AltGr 会附带伪造的左 Ctrl，不能当作 Ctrl 快捷键。
         // Alt is tracked separately (16=left, 32=right); AltGr adds a fake left Ctrl and must not act as a Ctrl shortcut.
-        const bool rightAlt=wParam==VK_RMENU || (wParam==VK_MENU && (lParam&(1LL<<24)));
-        const unsigned modifier=(wParam==VK_CONTROL || wParam==VK_LCONTROL || wParam==VK_RCONTROL) ? (rightControl ? 2u : 1u) :
-            (wParam==VK_SHIFT || wParam==VK_LSHIFT || wParam==VK_RSHIFT) ? (rightShift ? 8u : 4u) :
-            (wParam==VK_MENU || wParam==VK_LMENU || wParam==VK_RMENU) ? (rightAlt ? 32u : 16u) : 0u;
+        const bool rightAlt=effVk==VK_RMENU || (effVk==VK_MENU && (lParam&(1LL<<24)));
+        const unsigned modifier=(effVk==VK_CONTROL || effVk==VK_LCONTROL || effVk==VK_RCONTROL) ? (rightControl ? 2u : 1u) :
+            (effVk==VK_SHIFT || effVk==VK_LSHIFT || effVk==VK_RSHIFT) ? (rightShift ? 8u : 4u) :
+            (effVk==VK_MENU || effVk==VK_LMENU || effVk==VK_RMENU) ? (rightAlt ? 32u : 16u) : 0u;
         if (msg==WM_KEYDOWN || msg==WM_SYSKEYDOWN) m_editModifiers.fetch_or(modifier);
         else m_editModifiers.fetch_and(~modifier);
         const unsigned bit = wParam == VK_SPACE ? 1u : wParam == 'R' ? 2u : wParam == VK_RETURN ? 4u : wParam == 'F' ? 8u : wParam == VK_TAB ? 16u : wParam == VK_ESCAPE ? 32u : 0u;
@@ -2018,6 +2034,9 @@ bool OverlayInput::HandleWin32Message(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
     if (m_textEditing.load(std::memory_order_acquire)) {
         if (msg == WM_UNICHAR) {
             if (wParam == UNICODE_NOCHAR) return true;
+            // Ctrl 快捷键期间输入法不得把按键当成字符上屏。
+            // While a Ctrl shortcut is held the IME must not commit the key as typed text.
+            if (IsCtrlShortcutDown()) return true;
             if (wParam < 0x20 || wParam > 0x10ffff || (wParam >= 0xd800 && wParam <= 0xdfff)) return true;
             wchar_t units[2]{};
             int count = 1;
@@ -2040,9 +2059,9 @@ bool OverlayInput::HandleWin32Message(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             return true;
         }
         if (msg == WM_CHAR) {
-            const bool alt = (m_editModifiers.load()&48u) || ((g_origGetAsyncKeyState ? g_origGetAsyncKeyState(VK_MENU) : ::GetAsyncKeyState(VK_MENU))&0x8000);
-            const bool ctrl = !alt && ((m_editModifiers.load()&3u) || ((g_origGetAsyncKeyState ? g_origGetAsyncKeyState(VK_CONTROL) : ::GetAsyncKeyState(VK_CONTROL))&0x8000));
-            if (ctrl) return true;
+            // Ctrl 快捷键期间输入法不得把按键当成字符插入。
+            // While a Ctrl shortcut is held the IME must not insert the key as typed text.
+            if (IsCtrlShortcutDown()) return true;
             const wchar_t ch = static_cast<wchar_t>(wParam);
             // 控制字符由 WM_KEYDOWN 统一处理，避免 Backspace/Enter 双重触发
             // Control characters are handled uniformly in WM_KEYDOWN to avoid double-firing Backspace/Enter
@@ -2069,8 +2088,7 @@ bool OverlayInput::HandleWin32Message(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             const UINT vk = ResolveProcessKeyVk(hwnd, static_cast<UINT>(wParam), lParam);
             // Ctrl+Alt（含 AltGr）用于输入字符（如波兰语 AltGr+A = ą），不作为编辑快捷键。
             // Ctrl+Alt (including AltGr) types characters (e.g. Polish AltGr+A = ą) and is not an editing shortcut.
-            const bool alt = (m_editModifiers.load()&48u) || ((g_origGetAsyncKeyState ? g_origGetAsyncKeyState(VK_MENU) : ::GetAsyncKeyState(VK_MENU))&0x8000);
-            const bool ctrl = !alt && ((m_editModifiers.load()&3u) || ((g_origGetAsyncKeyState ? g_origGetAsyncKeyState(VK_CONTROL) : ::GetAsyncKeyState(VK_CONTROL))&0x8000));
+            const bool ctrl = IsCtrlShortcutDown();
             const bool shift = (m_editModifiers.load()&12u) || ((g_origGetAsyncKeyState ? g_origGetAsyncKeyState(VK_SHIFT) : ::GetAsyncKeyState(VK_SHIFT))&0x8000);
             const bool multiline = m_textMultiline.load(std::memory_order_acquire);
             // 确认只接收首次按下，取消后不能由系统按键重复重新起计时。
