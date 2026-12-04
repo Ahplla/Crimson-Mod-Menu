@@ -2,9 +2,9 @@
 # File purpose: top-level CMake build script for Crimson Mod Menu (host ASI + sample mod + unit tests)
 cmake_minimum_required(VERSION 3.20)
 cmake_policy(SET CMP0091 NEW)
-# 静态链接运行库，避免插件依赖游戏目录中的旧版 VC 运行库。
-# Link the runtime statically so plugins do not depend on an older VC runtime in the game directory.
-set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+# 动态链接运行库（/MD），与 MSVC 默认配置一致。
+# Link the runtime dynamically (/MD), matching the MSVC default.
+set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreadedDLL$<$<CONFIG:Debug>:DebugDLL>")
 project(CrimsonModMenu C CXX)
 
 # 直接使用 CMake 构建时也根据输入更新内嵌配置与第三方许可。
@@ -23,9 +23,9 @@ add_custom_command(OUTPUT "${CMAKE_SOURCE_DIR}/generated/cmm_licenses.h"
 add_custom_target(cmm_generated_headers DEPENDS
     "${CMAKE_SOURCE_DIR}/generated/cmm_default_config.h" "${CMAKE_SOURCE_DIR}/generated/cmm_licenses.h")
 
-# 使用 C++23
-# Require C++23
-set(CMAKE_CXX_STANDARD 23)
+# 使用 C++20
+# Require C++20
+set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 # MSVC 编译选项：警告等级 3、多进程编译、UTF-8 源码、禁用不安全函数警告、Unicode 字符集等
