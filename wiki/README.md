@@ -12,9 +12,7 @@ Browse registered mods, adjust settings, assign keyboard and gamepad bindings, e
 
 The default menu shortcut is F5. On an Xbox style controller, hold LB and press View. The menu supports keyboard, mouse, and gamepad navigation, with prompts that follow the active input device. Hold F6, or RB + View, for the [radial quick menu](Radial-Menu.md), which changes common mod settings from a wheel without opening the full menu.
 
-## Complete reading order (from simple to high customization)
-
-The sidebar and bottom navigation follow the sections below in order so you can read straight through or jump to any topic.
+## Reading order
 
 ### Part 1: Player guide
 
