@@ -65,4 +65,33 @@ private:
     std::unordered_set<std::string> m_enabled;
 };
 
+// 模组文件托管：每个模组在 CrimsonModMenu\<模组> 下拥有独立目录，供 ini、日志与其它文件共用
+// Mod file hosting: every mod owns a folder under CrimsonModMenu\<mod> shared by its ini, logs and other files
+// 解析命名空间内的相对路径；拒绝绝对路径、盘符与 .. 段
+// Resolve a relative path inside the mod namespace; absolute paths, drive letters and .. segments are rejected
+bool ModFilePath(const std::string& mod_id, const char* relative, std::wstring* out_path);
+// 返回模组数据目录，目录不存在时创建
+// Return the mod data folder, creating it when missing
+bool ModDataDirectoryPath(const std::string& mod_id, std::wstring* out_dir);
+// 在命名空间内打开文件，mode 位含义与 CrimsonFileMode 一致
+// Open a file inside the namespace, with mode bits matching CrimsonFileMode
+void* ModFileOpen(const std::string& mod_id, const char* relative, std::uint32_t mode);
+// 同卷原子替换，用于配置与索引写回
+// Atomic replace on the same volume, used when rewriting configuration or index files
+bool ModFileReplace(const std::string& mod_id, const char* temporary_relative, const char* target_relative);
+// 删除命名空间内的文件，返回 1 表示已删除或本就不存在
+// Delete a file inside the namespace, returning 1 when it is gone afterwards
+bool ModFileDelete(const std::string& mod_id, const char* relative);
+// 把玩家目录下的旧文件导入命名空间，overwrite 为 0 时保留已有目标
+// Import a legacy file from the player folder into the namespace, keeping an existing target when overwrite is 0
+bool ModFileImportLegacy(const std::string& mod_id, const char* source_path, const char* target_relative, bool overwrite);
+// 旧布局用 <小写名>~<大小写位图> 命名目录与 ini；返回还原后的原始 mod id，名字不含该后缀时返回空串
+// The old layout named folders and ini files <lowercase>~<case bitmap>; return the restored mod id, or empty without that suffix
+std::wstring RestoreLegacyModId(const std::wstring& name);
+// 宿主自身文件托管：目录名取宿主 id，与模组目录并列，宿主与它注册的模组共用同一套接口
+// Host file hosting: the folder is named after the host id and sits beside mod folders, so the host uses one interface with the mods it registers
+bool HostManagedFolderPath(std::wstring* out_dir);
+bool HostManagedFilePath(const char* relative, std::wstring* out_path);
+bool HostManagedImportLegacy(const char* source_path, const char* target_relative, bool overwrite);
+
 } // namespace cmm

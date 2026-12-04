@@ -10,6 +10,7 @@
 #include "crimson_mod_menu.hpp"
 #include "../bridge/cmm_i18n.h"
 #include "../core/cmm_log.h"
+#include "../core/cmm_diagnostics.h"
 #include "../core/cmm_callback_watchdog.h"
 #include "../core/cmm_config.h"
 #include "../overlay/cmm_overlay.h"
@@ -2511,14 +2512,17 @@ bool ModRegistry::GetVisibleItems(const std::string& mod_id, CrimsonVisibleItemI
 // Invalidate the host mod's Overlays tab cache while locked so layer list/order changes reflect immediately in UI
 void ModRegistry::InvalidateHostOverlaysTabLocked() {
     for (auto& m : m_mods) {
-        if (m.mod_id != "CDModMenu") continue;
+        if (m.mod_id != "CrimsonModMenu") continue;
+        // 叠加层管理页与诊断页都按图层列表生成行，图层增删或启用状态变化时两页都要重建。
+        // The overlay page and the diagnostics page both build rows from the layer list, so both are rebuilt when
+        // a layer is added, removed or toggled.
+        bool invalidated = false;
         for (auto& t : m.tabs) {
-            if (t.key == "Overlays") {
-                m.load_revision = ++m_nextLoadRevision;
-                t.content_loaded = false;
-                break;
-            }
+            if (t.key != "Overlays" && t.key != "Diagnostics") continue;
+            t.content_loaded = false;
+            invalidated = true;
         }
+        if (invalidated) m.load_revision = ++m_nextLoadRevision;
         break;
     }
 }
@@ -2718,11 +2722,23 @@ void ModRegistry::RenderOverlayLayers(const CrimsonOverlayRenderContext& ctx) {
         std::lock_guard<std::mutex> lock(m_mutex);
         std::erase_if(layers, [&](const RegisteredOverlayLayer& l) { return ModDisabledLocked(l.mod_id); });
     }
+    LARGE_INTEGER qpcFrequency{};
+    const bool measure = Diagnostics::Instance().Enabled() && QueryPerformanceFrequency(&qpcFrequency) != 0 &&
+                         qpcFrequency.QuadPart > 0;
     for (const auto& l : layers) {
         // 跳过禁用或没有渲染回调的层
         // Skip disabled layers or layers without a render callback
-        if (l.enabled && l.render_fn) {
-            InvokeModCallback(l.mod_id, "overlay.on_render", SafeInvokeOverlayRender, l.render_fn, l.layer_id.c_str(), &ctx, l.user_data);
+        if (!l.enabled || !l.render_fn) continue;
+        // 只在诊断开启时取时钟，关闭时渲染循环不增加额外开销
+        // Read the clock only while diagnostics are enabled so a disabled run adds no render-loop cost
+        LARGE_INTEGER started{};
+        if (measure) QueryPerformanceCounter(&started);
+        InvokeModCallback(l.mod_id, "overlay.on_render", SafeInvokeOverlayRender, l.render_fn, l.layer_id.c_str(), &ctx, l.user_data);
+        if (measure) {
+            LARGE_INTEGER finished{};
+            QueryPerformanceCounter(&finished);
+            Diagnostics::Instance().RecordOverlayCallback(l.mod_id.c_str(), l.layer_id.c_str(),
+                finished.QuadPart - started.QuadPart, qpcFrequency.QuadPart);
         }
     }
 }

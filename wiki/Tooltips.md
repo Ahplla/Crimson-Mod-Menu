@@ -1,6 +1,6 @@
 # Tooltips
 
-Mods can attach a short hint to an ordinary setting row. The menu shows it in a small panel after the player rests the pointer on the row, or after keyboard or gamepad focus rests on it. The optional export extends API version 1 without changing its function table or registration ABI. An older host without the export shows the row without a tooltip.
+Mods can attach a short hint to an ordinary setting row. The menu shows it in a small panel after the player rests the pointer on the row, or after keyboard or gamepad focus rests on it. The tooltip operation belongs to the version 1 function table, so it extends API version 1 without changing the registration ABI. An older host without the operation shows the row without a tooltip.
 
 ## Tooltips and descriptions
 
@@ -8,22 +8,22 @@ The right side details panel already shows the selected row's full description, 
 
 ## Setting a tooltip
 
-CrimsonModMenu_SetItemTooltip accepts mod_id, tab_key, item_key and utf8_text. Resolve it as CrimsonModMenuSetItemTooltipFn after registering the mod. The host copies the text before returning, so the mod can release its buffer afterwards.
+Mod::SetItemTooltip accepts a tab, an item and UTF 8 text. Construct the client, connect it, then register the mod before setting tooltips; the mod supplies its identity automatically. The host copies the text before returning, so the mod can release its buffer afterwards.
 
 | Parameter or result | Meaning |
 | --- | --- |
-| mod_id, tab_key, item_key | Identity of the row; the item does not have to be loaded yet |
+| tab, item | Identity of the row; the item does not have to be loaded yet |
 | utf8_text | Null terminated UTF 8 text of at most CRIMSON_ITEM_TOOLTIP_MAX_BYTES (1,024) bytes; null or an empty string clears the tooltip |
 | 1 | The tooltip was set, replaced or cleared; clearing a row without a tooltip also returns 1 |
 | 0 | Invalid identifiers, an unregistered mod, text that is too long or not valid UTF 8, or the per mod limit |
 
-A rejected call keeps the previous tooltip. Each mod can retain up to CRIMSON_ITEM_TOOLTIP_MAX_COUNT (4,096) tooltip identities. Clear the keys of removed entries when replacing a dynamic list. Setting the same text again leaves the current presentation unchanged. The function is safe to call from any thread, including from the mod's content callbacks.
+A rejected call keeps the previous tooltip. Each mod can retain up to CRIMSON_ITEM_TOOLTIP_MAX_COUNT (4,096) tooltip identities. Clear the keys of removed entries when replacing a dynamic list. Setting the same text again leaves the current presentation unchanged. The method is safe to call from any thread, including from the mod's content callbacks.
 
 ## Languages
 
 Tooltips are keyed by the row identity, not by language. They survive content refreshes and language changes, and are removed when the mod unregisters or replaces its registration. Because the host keeps the last text, publish the tooltip again whenever the language changes.
 
-The simplest way is to set the tooltips inside get_tab_content for the lang_code it receives. The host applies the tooltip map after that callback returns, so the newly loaded rows already show the text for the new language. A mod that loads its pages differently can follow CrimsonModMenu_CopyActiveLanguage from [Localization](Localization.md) and republish after a change.
+The simplest way is to set the tooltips inside get_tab_content for the lang_code it receives. The host applies the tooltip map after that callback returns, so the newly loaded rows already show the text for the new language. A mod that loads its pages differently can read the active language through the client's copy_active_language operation, documented in [Localization](Localization.md), and republish after a change.
 
 ## Display
 
@@ -39,22 +39,24 @@ Scrolling, a click, a wheel step, any key or button press, a focus change, openi
 ## Example
 
 ```cpp
-static CrimsonModMenuSetItemTooltipFn g_setTooltip = nullptr;
+#include "crimson_mod_menu.hpp"
+#include <cstring>
 
-void ResolveTooltipExport(HMODULE host) {
-    g_setTooltip = reinterpret_cast<CrimsonModMenuSetItemTooltipFn>(
-        GetProcAddress(host, "CrimsonModMenu_SetItemTooltip"));
+crimson::Client client;
+crimson::Mod mod(client, "example.mod");
+
+bool Start() {
+    if (!client.Connect()) return false;
+    return mod.Register();
 }
 
 int GetTabContent(const char* tab, const char* lang, CrimsonModTabContent* out, void* user) {
     const bool german = std::strcmp(lang, "ger") == 0;
-    if (g_setTooltip) {
-        g_setTooltip("example.mod", tab, "fast_travel",
-            german ? "Gilt erst nach dem Laden eines Spielstands." : "Takes effect after loading a save.");
-    }
+    mod.SetItemTooltip(tab, "fast_travel",
+        german ? "Gilt erst nach dem Laden eines Spielstands." : "Takes effect after loading a save.");
     // Fill out with the localized sections as usual.
     return FillSections(tab, lang, out, user);
 }
 ```
 
-Keep the host module loaded while calling the export, and stop calling it before unregistering the mod.
+Keep the host module loaded while calling the client, and stop calling it before unregistering the mod. An older host returns false from SetItemTooltip and shows the row without a hint, so the callback needs no capability check.

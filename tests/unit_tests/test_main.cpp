@@ -3048,6 +3048,8 @@ int TestSdkCompatibilityAnsi();
 int TestGameFontFallbacks();
 int TestRadialMenu();
 int TestRadialFavorites();
+int TestDiagnostics();
+int TestManagedFiles();
 
 int RunPreparedTest(int (*test)()) {
     CMM_EXPECT(WaitForTestFonts());
@@ -3145,6 +3147,8 @@ int main() {
     if (RunPreparedTest(TestScrollingTextRendering) != 0) return 1;
     if (RunPreparedTest(TestControlRefinements) != 0) return 1;
     if (RunPreparedTest(TestChartControl) != 0) return 1;
+    if (RunPreparedTest(TestDiagnostics) != 0) return 1;
+    if (RunPreparedTest(TestManagedFiles) != 0) return 1;
     if (RunPreparedTest(TestToasts) != 0) return 1;
     if (RunPreparedTest(TestRowTooltips) != 0) return 1;
     if (std::getenv("CMM_TEST_NATIVE_ONLY")) return 0;

@@ -51,6 +51,9 @@ public:
     // Back-buffer and frame-slot cap (magic number 8: a DXGI swap chain has at most 8 back buffers; frame slots are aligned with that)
     static constexpr std::size_t kMaxBackBuffers = 8;
     static constexpr std::size_t kFrameSlots     = 8;
+    // 帧槽全部占用时的等待上限，超时后放弃本帧以避免拖动游戏线程
+    // Upper bound for waiting when every frame slot is busy, the frame is abandoned on timeout so the game thread is not dragged
+    static constexpr DWORD       kSlotBusyWaitMilliseconds = 2;
 
     PresentBackend() = default;
     ~PresentBackend() { ReleaseAll(); }

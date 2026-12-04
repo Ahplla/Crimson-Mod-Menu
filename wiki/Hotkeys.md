@@ -4,7 +4,7 @@ The host can watch keyboard, mouse button, and XInput controller bindings and ca
 
 ## Connect
 
-Connect through CrimsonModMenu_GetApi and check CRIMSON_API_HAS for set_hotkey_listener and set_hotkey_enabled. Both operations belong to the main CrimsonModMenuApiV1 table. Register the mod before adding listeners.
+Connect once through the C++ Client. HasHotkeys reports whether the negotiated table provides the hotkey operations, which belong to the main version 1 Crimson Mod Menu table. Register the mod before adding listeners.
 
 The C++ Client negotiates once during Connect. HasHotkeys checks these capabilities in that table. A shorter table without hotkeys still permits ordinary settings integration.
 
@@ -120,9 +120,7 @@ bool Install(const Config& value) {
 bool Start(LoadConfig load) {
     if (registered || !load || !load(config)) return false;
     if (!client.Connect() || !client.HasHotkeys()) return false;
-    CrimsonModRegistration registration{};
-    registration.fallback_name = "Hotkey Example";
-    if (!mod.Register(registration)) return false;
+    if (!mod.Register()) return false;
     registered = true;
     if (Install(config)) return true;
     if (mod.Unregister()) registered = false;

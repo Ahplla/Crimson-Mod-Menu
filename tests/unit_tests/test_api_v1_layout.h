@@ -273,7 +273,7 @@ static_assert(CRIMSON_EDITOR_FOCUSED == 8);
 
 // 当前 v1 的 Win64 布局；新增成员追加到表尾并保留既有前缀。
 // Current v1 Win64 layout; append members at the tail and preserve existing prefixes.
-static_assert(sizeof(CrimsonModMenuApiV1) == 680);
+static_assert(sizeof(CrimsonModMenuApiV1) == 792);
 static_assert(offsetof(CrimsonModMenuApiV1, scroll_tab) == 472);
 static_assert(offsetof(CrimsonModMenuApiV1, get_tab_scroll) == 480);
 static_assert(offsetof(CrimsonModMenuApiV1, configure_mod_log) == 488);
@@ -300,6 +300,20 @@ static_assert(offsetof(CrimsonModMenuApiV1, list_target_hooks) == 648);
 static_assert(offsetof(CrimsonModMenuApiV1, inspect_target_detour) == 656);
 static_assert(offsetof(CrimsonModMenuApiV1, list_mod_hooks) == 664);
 static_assert(offsetof(CrimsonModMenuApiV1, get_hook_diagnostics) == 672);
+static_assert(offsetof(CrimsonModMenuApiV1, get_overlay_frame_info) == 680);
+static_assert(offsetof(CrimsonModMenuApiV1, get_mod_data_dir) == 688);
+static_assert(offsetof(CrimsonModMenuApiV1, get_mod_file_path) == 696);
+static_assert(offsetof(CrimsonModMenuApiV1, file_open) == 704);
+static_assert(offsetof(CrimsonModMenuApiV1, file_read) == 712);
+static_assert(offsetof(CrimsonModMenuApiV1, file_write) == 720);
+static_assert(offsetof(CrimsonModMenuApiV1, file_seek) == 728);
+static_assert(offsetof(CrimsonModMenuApiV1, file_size) == 736);
+static_assert(offsetof(CrimsonModMenuApiV1, file_flush) == 744);
+static_assert(offsetof(CrimsonModMenuApiV1, file_close) == 752);
+static_assert(offsetof(CrimsonModMenuApiV1, file_replace) == 760);
+static_assert(offsetof(CrimsonModMenuApiV1, file_delete) == 768);
+static_assert(offsetof(CrimsonModMenuApiV1, file_exists) == 776);
+static_assert(offsetof(CrimsonModMenuApiV1, file_import_legacy) == 784);
 static_assert(sizeof(CrimsonTabScrollState) == 20);
 static_assert(alignof(CrimsonModMenuApiV1) == 8);
 static_assert(offsetof(CrimsonModMenuApiV1, api_version) == 0);

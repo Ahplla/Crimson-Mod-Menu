@@ -1001,6 +1001,24 @@ bool PresentBackend::SubmitD3D12(IDXGISwapChain* swapChain, ID3D12CommandQueue* 
             break;
         }
     }
+    // 全部帧槽仍被 GPU 占用时，短暂等待最早提交的槽完成，避免整帧叠加层被丢弃而闪烁
+    // When every frame slot is still in use, briefly wait for the oldest submitted slot instead of dropping the whole frame's overlay and flickering
+    if (slot >= kFrameSlots) {
+        std::size_t oldest = m_nextSlot % kFrameSlots;
+        for (std::size_t off = 1; off < kFrameSlots; ++off) {
+            const std::size_t cand = (m_nextSlot + off) % kFrameSlots;
+            if (m_slotFenceValues[cand] == 0) continue;
+            if (m_slotFenceValues[oldest] == 0 || m_slotFenceValues[cand] < m_slotFenceValues[oldest])
+                oldest = cand;
+        }
+        // 等待上限按毫秒计，游戏线程最多被占用这个上限，超时后仍然放弃本帧以保证不卡顿
+        // The wait is capped in milliseconds so the game thread is bounded; after the timeout this frame is still abandoned to avoid stalling
+        if (m_slotFenceValues[oldest] != 0 && m_fenceEvent) {
+            if (SUCCEEDED(m_fence->SetEventOnCompletion(m_slotFenceValues[oldest], m_fenceEvent)))
+                WaitForSingleObject(m_fenceEvent, kSlotBusyWaitMilliseconds);
+            if (m_fence->GetCompletedValue() >= m_slotFenceValues[oldest]) slot = oldest;
+        }
+    }
     if (slot >= kFrameSlots) return false;
 
     if (!swapChain || !m_rtvHeap) return false;

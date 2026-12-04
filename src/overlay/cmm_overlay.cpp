@@ -8,6 +8,7 @@
 #include <MinHook.h>
 #include "../bridge/cmm_i18n.h"
 #include "../core/cmm_log.h"
+#include "../core/cmm_diagnostics.h"
 #include "audio/cmm_ui_audio.h"
 #include "core/cmm_game_session.h"
 
@@ -194,6 +195,16 @@ bool Overlay::Start(HMODULE selfModule) {
     // Per-frame prepare callback: attaches input, consumes pending actions, returns true when the menu should be drawn this frame
     auto prepareCb = [this](HWND gameHwnd) -> bool {
         if (m_stopping.load(std::memory_order_acquire)) return false;
+        // 性能诊断采样：关闭时只读一次原子量，不做任何统计
+        // Performance diagnostics sampling: a disabled run performs one atomic read and no sampling
+        if (Diagnostics::Instance().Enabled()) {
+            std::uint64_t frameIndex = 0;
+            float frameSeconds = 0.0f;
+            if (!m_useComposition) {
+                hook::DxgiPresentHookEngine::Instance().GetFrameStats(&frameIndex, nullptr, nullptr, &frameSeconds);
+            }
+            Diagnostics::Instance().Tick(frameIndex, frameSeconds);
+        }
         if (gameHwnd && IsWindow(gameHwnd)) {
             m_gameWindow.store(gameHwnd, std::memory_order_release);
             OverlayInput::Instance().AttachToWindow(gameHwnd);

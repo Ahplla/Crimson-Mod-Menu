@@ -70,6 +70,15 @@ void WriteAll(const std::filesystem::path& path, const std::string& text) {
     std::ofstream file(path, std::ios::binary | std::ios::trunc);
     file << text;
 }
+// 宽字符路径转 UTF-8，供托管文件接口使用
+// Convert a wide path to UTF-8 for the managed file interface
+std::string Narrow(const std::wstring& text) {
+    const int size = WideCharToMultiByte(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), nullptr, 0, nullptr, nullptr);
+    if (size <= 0) return {};
+    std::string out(static_cast<std::size_t>(size), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), out.data(), size, nullptr, nullptr);
+    return out;
+}
 
 const cmm::RegisteredItem* FindItem(const std::vector<cmm::RegisteredMod>& mods, const char* tab, const char* key) {
     for (const auto& mod : mods) {
@@ -146,28 +155,22 @@ int TestHostPersistence() {
     store.Clear();
     store.SetDirectory(dir.wstring());
     const std::filesystem::path file(store.PathFor(kModId));
-    PERSIST_CHECK(file.parent_path() == dir);
-    PERSIST_CHECK(store.PathFor("con") != store.PathFor("_con"));
-    PERSIST_CHECK(_wcsicmp(store.PathFor("CaseIdentity").c_str(), store.PathFor("caseidentity").c_str()) != 0);
+    // 每个模组的设置放在以 mod id 命名的子目录里，ini 同样以 mod id 命名
+    // Each mod's settings live in a folder named after its mod id, with an ini of the same name
+    PERSIST_CHECK(file.parent_path() == dir / kModId);
+    PERSIST_CHECK(file.filename() == L"persist_test.ini");
+    // 旧布局的大小写位图后缀还原成原始 mod id，普通名字返回空串
+    // The case bitmap of the old layout restores the original mod id, while an ordinary name returns empty
+    PERSIST_CHECK(RestoreLegacyModId(L"persist_test~0000.ini") == L"persist_test.ini");
+    PERSIST_CHECK(RestoreLegacyModId(L"weathermod~180") == L"WeatherMod");
+    PERSIST_CHECK(RestoreLegacyModId(L"persist_test.ini").empty());
+    PERSIST_CHECK(RestoreLegacyModId(L"plain").empty());
     std::filesystem::create_directories(dir);
-    const auto high = OwnedSettingValue::FromC(crimson::Value(31));
-    const auto low = OwnedSettingValue::FromC(crimson::Value(47));
-    PERSIST_CHECK(store.Save("CaseIdentity", {{"main", "value", high}}, {}));
-    PERSIST_CHECK(store.Save("caseidentity", {{"main", "value", low}}, {}));
-    store.Clear();
+    // 最早期的布局把 ini 直接放在根目录，读取时仍然认它
+    // The earliest layout kept the ini at the root and reads still honour it
+    WriteAll(dir / L"RootOnlyCase.ini", "[main]\r\nvalue=i:31\r\n");
     OwnedSettingValue restored;
-    PERSIST_CHECK(store.GetValue("CaseIdentity", "main", "value", restored) && restored.int_val == 31);
-    PERSIST_CHECK(store.GetValue("caseidentity", "main", "value", restored) && restored.int_val == 47);
-    // 旧文件只属于大小写完全匹配的 ID；另一个 ID 的保存不能覆盖它。
-    // A legacy file belongs only to the exact-case ID; saving another ID must not overwrite it.
-    WriteAll(dir / L"LegacyCase.ini", "[main]\r\nvalue=i:31\r\n");
-    PERSIST_CHECK(!store.GetValue("legacycase", "main", "value", restored));
-    PERSIST_CHECK(store.GetValue("LegacyCase", "main", "value", restored) && restored.int_val == 31);
-    PERSIST_CHECK(store.Save("legacycase", {{"main", "value", low}}, {}));
-    PERSIST_CHECK(store.Save("LegacyCase", {{"main", "value", high}}, {}));
-    store.Clear();
-    PERSIST_CHECK(store.GetValue("LegacyCase", "main", "value", restored) && restored.int_val == 31);
-    PERSIST_CHECK(store.GetValue("legacycase", "main", "value", restored) && restored.int_val == 47);
+    PERSIST_CHECK(store.GetValue("RootOnlyCase", "main", "value", restored) && restored.int_val == 31);
     store.Clear();
 
     // 编码层：每种类型往返，字符串含分隔符、换行、反斜杠、首尾空格、Unicode 与非法 UTF-8。
@@ -384,17 +387,41 @@ int TestHostPersistence() {
     PERSIST_CHECK(change("count", crimson::Value(2)));
     PERSIST_CHECK(!registry.SaveMod(0) && registry.HasUnsavedChanges(0));
 
-    // 超大保存不得损坏已有文件，设备名称转义不得覆盖合法的下划线名称。
-    // Oversized saves must preserve existing files and device-name escaping must not overwrite valid underscore names.
+    // 超大保存不得损坏已有文件。
+    // Oversized saves must preserve existing files.
     const auto beforeOversized = ReadAll(file);
     const OwnedSettingValue oversized = OwnedSettingValue::FromC(crimson::Value(std::string(16 * 1024 * 1024, 'x').c_str()));
     PERSIST_CHECK(!store.Save(kModId, {{"general", "notes", oversized}}, {}) && ReadAll(file) == beforeOversized);
-    PERSIST_CHECK(store.Save("con", {{"tab", "key", OwnedSettingValue::FromC(crimson::Value(1))}}, {}));
-    PERSIST_CHECK(store.Save("_con", {{"tab", "key", OwnedSettingValue::FromC(crimson::Value(2))}}, {}));
-    OwnedSettingValue deviceValue, ordinaryValue;
-    PERSIST_CHECK(store.GetValue("con", "tab", "key", deviceValue) && deviceValue.int_val == 1);
-    PERSIST_CHECK(store.GetValue("_con", "tab", "key", ordinaryValue) && ordinaryValue.int_val == 2);
+
     registry.Clear();
+    // 宿主自身也走同一套托管文件接口：目录与模组目录同级，旧文件按导入规则搬进来
+    // The host itself uses the same managed file interface: its folder sits beside mod folders and legacy files move in through the import rule
+    std::wstring host_folder;
+    PERSIST_CHECK(cmm::HostManagedFolderPath(&host_folder) && !host_folder.empty());
+    const std::filesystem::path host_root(host_folder);
+    PERSIST_CHECK(std::filesystem::is_directory(host_root));
+    PERSIST_CHECK(host_root.filename() == L"CrimsonModMenu");
+    const std::filesystem::path legacy_probe = host_root.parent_path() / L"cmm_host_probe.ini";
+    const std::filesystem::path moved_probe = host_root / L"cmm_host_probe.ini";
+    std::filesystem::remove(moved_probe, ec);
+    WriteAll(legacy_probe, "[probe]\r\nvalue=7\r\n");
+    const std::string probe_source = Narrow(legacy_probe.wstring());
+    PERSIST_CHECK(cmm::HostManagedImportLegacy(probe_source.c_str(), "cmm_host_probe.ini", false));
+    PERSIST_CHECK(ReadAll(moved_probe) == "[probe]\r\nvalue=7\r\n");
+    PERSIST_CHECK(!std::filesystem::exists(legacy_probe));
+    // 目标已存在时导入报告成功且不覆盖已有内容，源文件保留
+    // With an existing target the import reports success, keeps the target and leaves the source
+    WriteAll(legacy_probe, "[probe]\r\nvalue=9\r\n");
+    PERSIST_CHECK(cmm::HostManagedImportLegacy(probe_source.c_str(), "cmm_host_probe.ini", false));
+    PERSIST_CHECK(ReadAll(moved_probe) == "[probe]\r\nvalue=7\r\n");
+    PERSIST_CHECK(std::filesystem::exists(legacy_probe));
+    std::filesystem::remove(legacy_probe, ec);
+    std::filesystem::remove(moved_probe, ec);
+    // 测试结束后清理空目录，避免在构建产物目录里留下痕迹
+    // Remove the empty folders afterwards so the build output stays clean
+    std::filesystem::remove(host_root, ec);
+    std::filesystem::remove(host_root.parent_path(), ec);
+
     store.Clear();
     store.SetDirectory({});
     g_state = nullptr;

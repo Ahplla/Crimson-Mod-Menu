@@ -81,7 +81,7 @@ See [Examples](Examples.md) for a dialog with hold confirmation and an owned res
 
 ## Single line and multiline input
 
-show_input_dialog and show_multiline_input_dialog accept a registered mod_id and a CrimsonInputDialogOptions pointer. Both return a nonzero CrimsonDialogHandle when accepted, or zero for an invalid descriptor, an unavailable owner, a disabled mod or a full dialog queue. Check CRIMSON_API_HAS for each operation. These members share API version 1 and registration ABI version 1 with other menu features.
+ShowInputDialog and ShowMultilineInputDialog take a CrimsonInputDialogOptions reference on a registered mod. Both return a nonzero CrimsonDialogHandle when accepted, or zero for an invalid descriptor, an unavailable owner, a disabled mod, a full dialog queue or an older host without the capability. These operations share API version 1 and registration ABI version 1 with other menu features.
 
 | Field | Meaning |
 | --- | --- |
@@ -135,9 +135,6 @@ class NotePrompt {
 public:
     bool Initialize(std::string loadedText, void (*enqueueSave)(std::string)) {
         if (!enqueueSave || !client_.Connect()) return false;
-        const auto& api = client_.Api();
-        if (!CRIMSON_API_HAS(api, show_input_dialog) ||
-            !CRIMSON_API_HAS(api, show_multiline_input_dialog)) return false;
         text_ = std::move(loadedText);
         enqueueSave_ = enqueueSave;
         registered_ = mod_.Register();

@@ -2,7 +2,7 @@
 
 A Toast is a notification submitted explicitly by a mod. It can appear during gameplay with the menu closed and captures no keyboard, mouse or controller input. Use it for short results such as a saved preset or a completed action. Use [Dialogs](Dialogs.md) when a player must answer a question.
 
-All Toast operations belong to CrimsonModMenuApiV1. Check each required member with CRIMSON_API_HAS after connecting through CrimsonModMenu_GetApi. The API and registration ABI versions remain 1.
+All Toast operations belong to the version 1 function table that the C++ Client negotiates during Connect, and each one has a Mod method. A rejection returns zero from ShowToast and false from UpdateToast, DismissToast and CancelToast, so no capability check is required. The API and registration ABI versions remain 1.
 
 ## Styles and timing
 
@@ -45,7 +45,7 @@ Text must be null terminated, readable and unchanged throughout a call. The host
 
 Register the mod before submitting notifications. Up to CRIMSON_TOAST_MAX_PER_MOD (eight) notifications per mod and CRIMSON_TOAST_MAX_TOTAL (32) overall may be retained, including the currently visible notification. The host displays one at a time in submission order. A full queue, invalid options or an unregistered owner rejects a new submission; record the result in mod status or skip redundant feedback within the current frame.
 
-update_toast replaces the message and options of a queued or active Toast and restarts its timing on the next rendered frame. A rejected update keeps the previous request. An update after dismissal has been requested is rejected. dismiss_toast immediately removes a queued Toast; for the active Toast it begins the configured exit from its current visual state on the next rendered frame. cancel_toast removes either kind immediately. Handles belong to their submitting mod; another mod cannot update, dismiss or cancel them. An expired or already removed handle returns 0.
+Mod::UpdateToast replaces the message and options of a queued or active Toast and restarts its timing on the next rendered frame. A rejected update keeps the previous request. An update after dismissal has been requested is rejected. Mod::DismissToast immediately removes a queued Toast; for the active Toast it begins the configured exit from its current visual state on the next rendered frame. Mod::CancelToast removes either kind immediately. Handles belong to their submitting mod; another mod cannot update, dismiss or cancel them. An expired or already removed handle returns false.
 
 In General, Mod Notifications, the Show Mod Notifications toggle controls the host setting Notifications, Enabled, which defaults to true. Turning it off clears active and queued Toasts and rejects new submissions and updates. Re-enabling it permits future submissions; cleared notifications do not return. See [Configuration](Configuration.md).
 
@@ -69,11 +69,8 @@ public:
 
     bool Start(HMODULE host, const NotificationPreferences& saved) {
         if (registered_ || !Valid(saved) || !client_.Connect(host)) return false;
-        if (!CRIMSON_API_HAS(client_.Api(), show_toast)) return false;
         preferences_ = saved;
-        CrimsonModRegistration registration{};
-        registration.fallback_name = "Completion Notices";
-        registered_ = mod_.Register(registration);
+        registered_ = mod_.Register();
         return registered_;
     }
 
@@ -117,10 +114,10 @@ Load saved preferences into an owned NotificationPreferences before Start, using
 
 For a titled message, set style to CRIMSON_TOAST_PANEL or CRIMSON_TOAST_EVENT and supply an optional title plus a concise body. Add a subtitle when the title needs a short second line. Changing only style preserves the default 500 millisecond entrance and exit; mods can override either duration. All styles use the same CrimsonToast descriptor and operations. An older host can support Toast operations while rejecting a newer style, so check the submission result and use SHORT or PANEL as a fallback when appropriate.
 
-Retain a returned handle only when the mod needs to update or dismiss that notification; check the corresponding table members first. Completion callbacks own no notification storage after submission because the host copies it.
+Retain a returned handle only when the mod needs to update or dismiss that notification; Mod::UpdateToast, Mod::DismissToast and Mod::CancelToast report a rejected request through their result. Completion callbacks own no notification storage after submission because the host copies it.
 
 ## Lifetime and thread responsibilities
 
-Toast operations may run on ordinary threads, including host callbacks, while the host and mod registration remain valid. Never call them from DllMain. Coordinate shutdown with producers: stop or join workers first, unregister while mod callback state still exists, then release that state and the host reference. A submission racing with unregister can fail; a copied function pointer called after host unload can execute freed memory.
+Toast operations may run on ordinary threads, including host callbacks, while the host and mod registration remain valid. Never call them from DllMain. Coordinate shutdown with producers: stop or join workers first, unregister while mod callback state still exists, then release that state and the host reference. A submission racing with unregister can fail; a client call made after host unload can execute freed memory.
 
 Passing a pointer to a destroyed or concurrently modified string is unsafe even though the host copies it. Build the message in owned storage, serialize changes to that storage during the call, and release it after the result returns. The example uses one lifecycle thread for precisely that ownership boundary.

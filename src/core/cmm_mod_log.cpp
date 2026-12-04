@@ -111,8 +111,38 @@ bool EnsureDirectoryExists(const std::wstring& dir) {
     return GetLastError() == ERROR_ALREADY_EXISTS;
 }
 
-// 计算默认托管日志根目录：<host_module_without_ext>.logs
-// Compute the default managed log root directory: <host_module_without_ext>.logs
+// 迁移旧布局：<module>.logs\<模组>\* 搬进 <module>\<模组>\，目标已存在则跳过，失败保留旧文件
+// Migrate the legacy layout: move <module>.logs\<mod>\* into <module>\<mod>\ and skip existing targets, keeping legacy files when a move fails
+void MigrateLegacyLogDirectory(const std::wstring& rootDir) {
+    const std::wstring legacyRoot = rootDir + L".logs";
+    WIN32_FIND_DATAW entry{};
+    const HANDLE mods = FindFirstFileW((legacyRoot + L"\\*").c_str(), &entry);
+    if (mods == INVALID_HANDLE_VALUE) return;
+    do {
+        if ((entry.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) continue;
+        if (wcscmp(entry.cFileName, L".") == 0 || wcscmp(entry.cFileName, L"..") == 0) continue;
+        const std::wstring targetDir = rootDir + L"\\" + entry.cFileName;
+        EnsureDirectoryExists(targetDir);
+        WIN32_FIND_DATAW file{};
+        const std::wstring files = legacyRoot + L"\\" + entry.cFileName + L"\\*";
+        const HANDLE found = FindFirstFileW(files.c_str(), &file);
+        if (found == INVALID_HANDLE_VALUE) continue;
+        do {
+            if ((file.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) continue;
+            const std::wstring from = legacyRoot + L"\\" + entry.cFileName + L"\\" + file.cFileName;
+            const std::wstring to = targetDir + L"\\" + file.cFileName;
+            // 目标已存在时不覆盖玩家已有日志
+            // Do not overwrite an existing player log when the target is already present
+            if (GetFileAttributesW(to.c_str()) != INVALID_FILE_ATTRIBUTES) continue;
+            MoveFileW(from.c_str(), to.c_str());
+        } while (FindNextFileW(found, &file));
+        FindClose(found);
+    } while (FindNextFileW(mods, &entry));
+    FindClose(mods);
+}
+
+// 计算默认托管日志根目录：<host_module_without_ext>，每个模组在其下拥有独立子目录
+// Compute the default managed log root directory: <host_module_without_ext>, where each mod owns its own sub folder
 std::wstring DefaultManagedLogRoot() {
     HMODULE self = nullptr;
     GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
@@ -120,7 +150,7 @@ std::wstring DefaultManagedLogRoot() {
     std::wstring modulePath(MAX_PATH, L'\0');
     for (;;) {
         const DWORD len = GetModuleFileNameW(self, modulePath.data(), static_cast<DWORD>(modulePath.size()));
-        if (len == 0) return L"CrimsonModMenu.logs";
+        if (len == 0) return L"CrimsonModMenu";
         if (len < modulePath.size() - 1) {
             modulePath.resize(len);
             break;
@@ -132,7 +162,11 @@ std::wstring DefaultManagedLogRoot() {
     if (dot != std::wstring::npos && (slash == std::wstring::npos || dot > slash)) {
         modulePath.resize(dot);
     }
-    return modulePath + L".logs";
+    // 首次使用时把旧 CrimsonModMenu.logs 里的日志搬进新的模组目录
+    // Move legacy CrimsonModMenu.logs content into the new per-mod folders on first use
+    static const bool migrated = (MigrateLegacyLogDirectory(modulePath), true);
+    (void)migrated;
+    return modulePath;
 }
 
 // 清理指定模组目录下超出保留上限的旧日志文件（按文件名降序保留最新 keepExisting 份）

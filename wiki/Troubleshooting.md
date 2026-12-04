@@ -37,4 +37,4 @@
 
 ## Useful diagnostic information
 
-Record the product version, API version, participating mod version, relevant operation, return value, active input device, and a short reproduction sequence. Attach the newest host session log, CrimsonModMenu-crash.log, and the mod's latest log under CrimsonModMenu.logs. For rendering issues, include display resolution and SDR or HDR mode. For persistence issues, include the setting key, the before and after values, and the point where Save was requested.
+Record the product version, API version, participating mod version, relevant operation, return value, active input device, and a short reproduction sequence. Attach the newest host session log, CrimsonModMenu-crash.log, and the mod's latest log inside CrimsonModMenu\<mod_id>. For rendering issues, include display resolution and SDR or HDR mode. For persistence issues, include the setting key, the before and after values, and the point where Save was requested.

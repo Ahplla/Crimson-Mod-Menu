@@ -574,6 +574,21 @@ int TestRadialMenu() {
         add.actions = {OverlayAction::RadialAdd};
         direct.Update(add, lang, vp, ++now);
         RADIAL_CHECK(!direct.IsOpen() && direct.ConsumeAddRequest() && !direct.ConsumeAddRequest() && direct.ConsumeMenuRequest());
+        // 键盘 T 在轮盘内一键两用：悬停条目时删除，未悬停时打开完整菜单添加。
+        // The keyboard's T does both inside the wheel: it removes a hovered entry and opens the full menu otherwise.
+        RADIAL_CHECK(config.AddRadialEntry({"weather_control", "main", "lock_weather"}));
+        direct.Open(false, now += 1000);
+        direct.Update(released, lang, vp, ++now);
+        RADIAL_CHECK(direct.Slices().size() == 1);
+        RadialTestAccess::Hover(direct, 0);
+        RadialInput combinedRemove;
+        combinedRemove.actions = {OverlayAction::RadialAddOrRemove};
+        direct.Update(combinedRemove, lang, vp, ++now);
+        RADIAL_CHECK(config.GetSnapshot().radial_entries.empty() && direct.Slices().empty());
+        RadialInput combinedAdd;
+        combinedAdd.actions = {OverlayAction::RadialAddOrRemove};
+        direct.Update(combinedAdd, lang, vp, ++now);
+        RADIAL_CHECK(!direct.IsOpen() && direct.ConsumeAddRequest());
         RADIAL_CHECK(TestApi().set_item_radial("weather_control", "main", "lock_weather", CRIMSON_RADIAL_DEFAULT));
         // 热键绑定控件支持轮盘触发，按钮与热键支持转换 ON/OFF 开关或多状态渲染与实时更新。
         // Keybind controls trigger on the wheel, and buttons/keybinds support ON/OFF or multi-state conversion and live state updates.
@@ -669,7 +684,7 @@ int TestRadialMenu() {
     // 4. Like any other mod, the host appears only after the user adds it.
     {
         static RadialMod host;
-        host.id = "CDModMenu"; host.name = "Crimson Mod Menu"; host.version = "1.0.0"; host.author = "dofo7777";
+        host.id = "CrimsonModMenu"; host.name = "Crimson Mod Menu"; host.version = "1.0.0"; host.author = "dofo7777";
         host.items = {crimson::LongText("about", "About", "Text only")};
         host.Init();
         auto reg = MakeRegistration(host);
@@ -678,7 +693,7 @@ int TestRadialMenu() {
         radial.Update(released, lang, vp, ++now);
         RADIAL_CHECK(radial.Slices().size() == 5 && radial.Slices()[0].mod_id == "weather_control");
         radial.Reset();
-        RADIAL_CHECK(TestApi().unregister_mod("CDModMenu"));
+        RADIAL_CHECK(TestApi().unregister_mod("CrimsonModMenu"));
         host.items = {crimson::Toggle("General.AutoSave", "Auto-Save on Change", false)};
         host.Init();
         reg = MakeRegistration(host);
@@ -686,12 +701,12 @@ int TestRadialMenu() {
         radial.Open(false, now);
         radial.Update(released, lang, vp, ++now);
         RADIAL_CHECK(radial.Slices().size() == 5 && radial.Slices()[0].mod_id == "weather_control");
-        RADIAL_CHECK(config.AddRadialEntry({"CDModMenu", "", ""}));
+        RADIAL_CHECK(config.AddRadialEntry({"CrimsonModMenu", "", ""}));
         radial.Update(released, lang, vp, ++now);
-        RADIAL_CHECK(radial.Slices().size() == 6 && radial.Slices()[5].mod_id == "CDModMenu");
-        RADIAL_CHECK(config.RemoveRadialEntry({"CDModMenu", "", ""}));
+        RADIAL_CHECK(radial.Slices().size() == 6 && radial.Slices()[5].mod_id == "CrimsonModMenu");
+        RADIAL_CHECK(config.RemoveRadialEntry({"CrimsonModMenu", "", ""}));
         radial.Reset();
-        RADIAL_CHECK(TestApi().unregister_mod("CDModMenu"));
+        RADIAL_CHECK(TestApi().unregister_mod("CrimsonModMenu"));
     }
 
     // 5. 触发键与前台规则、手柄组合与摇杆、与菜单开关的冲突处理。
