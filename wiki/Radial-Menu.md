@@ -24,12 +24,14 @@ Point at a mod shortcut and release the trigger to open its controls. The mod wh
 | Action | Keyboard and mouse | Xbox style controller |
 | --- | --- | --- |
 | Highlight | Mouse inside the wheel, Up or Down | Either stick, D-pad Up or Down |
-| Activate | Left click, Enter or F | A |
+| Activate | Left click, F or Enter | A |
 | Previous or next page | Q or E, page prompts | LB or RB |
-| Decrease or increase | Left or Right, mouse wheel | D-pad Left or Right, LT or RT |
-| Move forward or backward (outer wheel) | Home or End | D-pad Up or Down |
+| Adjust the highlighted control | A or D, mouse wheel | D-pad Left or Right, LT or RT |
+| Move forward or backward (outer wheel) | Z or C | Not bound |
 | Return | Right click or Esc | B |
 | Close from the outer wheel | Esc or the trigger again | B or the trigger again |
+
+The left and right arrow keys take no part in the wheel. A and D adjust the highlighted control and share the combined Adjust prompt used by the settings menu. Z and C move the highlighted shortcut, and the mouse wheel adjusts the same control. On a controller the direction pad and triggers adjust while the stick selects slots.
 
 Paging always changes pages, including when an adjustable control is highlighted. Moving a stick selects a slot without also changing its value. The stick keeps the highlighted slot when centered. After a page or level changes, move the pointer before selecting another control.
 
@@ -37,14 +39,16 @@ Paging always changes pages, including when an adjustable control is highlighted
 
 | Control | Activation | Adjustment |
 | --- | --- | --- |
-| Toggle | Switch ON or OFF | Left, Right or the mouse wheel switches state; two dots identify the current state |
+| Toggle | Switch ON or OFF | A or D, the mouse wheel, or the controller's directions and triggers switch state; two dots identify the current state |
 | Button | Run its callback; can optionally present ON & OFF or multi-state status | None |
 | Keybind or gamepad bind | Trigger bound hotkey listeners | None |
-| Dropdown | Select the next option | Move to the previous or next option |
-| Enum button | Run its button callback for the current option | Change the option without running the button |
-| Slider or number | Increase by one step | Step within the bounds, or drag the visible slider |
+| Dropdown | Select the next option | A or D, the mouse wheel, or the controller's directions and triggers move to the previous or next option |
+| Enum button | Run its button callback for the current option | A or D, the mouse wheel, or the controller's directions and triggers change the option without running the button |
+| Slider or number | Increase by one step | A or D, the mouse wheel, or the controller's directions and triggers adjust within the bounds, or drag the visible slider |
 
 Sliders retain their declared range and step. Option indicators show the current group of up to ten choices, keeping large option lists inside the control. The center displays the selected name, value and description (up to two lines, truncated with ... if longer). An optional item image uses the same image provided for that control in the full menu.
+
+Activation moves a highlighted control forward by one step. A dropdown wraps from its last option back to its first. A slider or number advances by one step, holds at its maximum, and returns to its minimum only once it is already at that maximum. An enum button runs its button callback for the current option without changing the option, so its options change through the adjustment inputs.
 
 ## Saving
 
