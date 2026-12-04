@@ -27,6 +27,7 @@ add_executable(cmm_unit_tests
     test_restart_required.cpp
     test_discard_changes.cpp
     test_host_persistence.cpp
+    test_managed_services.cpp
     test_api_c.c
     ${CMAKE_SOURCE_DIR}/src/api/cmm_api_dispatch.cpp
     ${CMAKE_SOURCE_DIR}/src/api/cmm_api_v1.cpp
@@ -62,6 +63,8 @@ add_executable(cmm_unit_tests
     ${CMAKE_SOURCE_DIR}/minhook/src/trampoline.c
     ${CMAKE_SOURCE_DIR}/minhook/src/hde/hde64.c
     ${CMAKE_SOURCE_DIR}/src/core/cmm_log.cpp
+    ${CMAKE_SOURCE_DIR}/src/core/cmm_mod_log.cpp
+    ${CMAKE_SOURCE_DIR}/src/core/cmm_memory_scanner.cpp
     ${CMAKE_SOURCE_DIR}/src/core/cmm_callback_watchdog.cpp
     ${CMAKE_SOURCE_DIR}/src/core/cmm_browser_launcher.cpp
     ${CMAKE_SOURCE_DIR}/src/core/cmm_background_task.cpp
@@ -83,6 +86,7 @@ add_executable(cmm_unit_tests
     ${CMAKE_SOURCE_DIR}/src/overlay/cmm_tsf_ime.cpp
     ${CMAKE_SOURCE_DIR}/src/overlay/hook/cmm_present_backend.cpp
     ${CMAKE_SOURCE_DIR}/src/overlay/hook/cmm_function_hooks.cpp
+    ${CMAKE_SOURCE_DIR}/src/overlay/hook/cmm_managed_hooks.cpp
     ${CMAKE_SOURCE_DIR}/src/overlay/hook/cmm_dxgi_present_hook.cpp
     ${CMAKE_SOURCE_DIR}/src/overlay/ui/cmm_ui_theme.cpp
     ${CMAKE_SOURCE_DIR}/src/overlay/ui/cmm_ui_font_preview.cpp
@@ -118,6 +122,7 @@ target_include_directories(cmm_unit_tests PRIVATE
 # Link the same system libraries as the host
 target_link_libraries(cmm_unit_tests PRIVATE
     cmm_libwebpdecoder
+    cmm_stb_vorbis
     d3d12
     d3d11
     dcomp

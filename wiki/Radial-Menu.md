@@ -38,13 +38,13 @@ Paging always changes pages, including when an adjustable control is highlighted
 | Control | Activation | Adjustment |
 | --- | --- | --- |
 | Toggle | Switch ON or OFF | Left, Right or the mouse wheel switches state; two dots identify the current state |
-| Button | Run its callback; can optionally present ON/OFF or multi-state status | None |
+| Button | Run its callback; can optionally present ON & OFF or multi-state status | None |
 | Keybind or gamepad bind | Trigger bound hotkey listeners | None |
 | Dropdown | Select the next option | Move to the previous or next option |
 | Enum button | Run its button callback for the current option | Change the option without running the button |
 | Slider or number | Increase by one step | Step within the bounds, or drag the visible slider |
 
-Sliders retain their declared range and step. Option indicators show the current group of up to ten choices, keeping large option lists inside the control. The center displays the selected name, value and description (up to two lines, truncated with `...` if longer). An optional item image uses the same image provided for that control in the full menu.
+Sliders retain their declared range and step. Option indicators show the current group of up to ten choices, keeping large option lists inside the control. The center displays the selected name, value and description (up to two lines, truncated with ... if longer). An optional item image uses the same image provided for that control in the full menu.
 
 ## Saving
 
@@ -91,8 +91,8 @@ static int configure_control_placement(const CrimsonModMenuApiV1* api)
 
 ## Stateful buttons and hotkey controls
 
-Buttons, keybinds and gamepad binds can be presented as ON/OFF switches or multi-state controls on the wheel using set_item_radial_options and updated from any thread with set_item_radial_state.
+Buttons, keybinds and gamepad binds can be presented as ON & OFF switches or multi-state controls on the wheel using set_item_radial_options and updated from any thread with set_item_radial_state.
 
-Use CRIMSON_RADIAL_STATE_TOGGLE to render ON/OFF (or two custom labels) with two selection dots and sector highlight, or CRIMSON_RADIAL_STATE_MULTI with a state label array to render the active state label and selection dots. Call set_item_radial_state whenever your mod's underlying state changes to update the active index, sector highlight override or status label without rebuilding tabs. Pass nullptr to set_item_radial_options to restore default native display.
+Use CRIMSON_RADIAL_STATE_TOGGLE to render ON & OFF (or two custom labels) with two selection dots and sector highlight, or CRIMSON_RADIAL_STATE_MULTI with a state label array to render the active state label and selection dots. Call set_item_radial_state whenever your mod's underlying state changes to update the active index, sector highlight override or status label without rebuilding tabs. Pass nullptr to set_item_radial_options to restore default native display.
 
 The mod still owns initialization, callback state, configuration loading and saving, and cleanup. Load persisted values before exposing controls, keep callback data alive through unregistration, and perform state changes and error handling in the same callbacks used by the full menu. Registration must succeed before this helper runs. On failure, retain ordinary access and report the unavailable placement to the user through the mod's normal diagnostics. Unregister and wait for callbacks to finish before releasing state or unloading. See [Quickstart](Quickstart.md) for the complete integration workflow.

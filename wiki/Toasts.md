@@ -12,7 +12,7 @@ All Toast operations belong to CrimsonModMenuApiV1. Check each required member w
 | CRIMSON_TOAST_PANEL | 1 | A panel toward the upper left, with a game ink label, wrapping body text and an optional title |
 | CRIMSON_TOAST_EVENT | 2 | An event notification toward the upper left, with an ink backdrop, an optional gold title, an optional subtitle and wrapping white body text |
 
-These styles adapt game notification materials and motion for mod messages. EVENT follows the game's live expedition event notification, with a 24 pixel gold title and 19 pixel white body at the reference display scale. It uses the live notification presentation rather than the wide rows, selection outline and timestamps shown in notification history. Its backdrop reveals itself with the game ink spread parameters, retimed to the mod's entrance, hold and exit durations. The host scales it with the viewport; pixel level material effects are approximated.
+These styles adapt game notification materials and motion for mod messages. EVENT follows the game's live expedition event notification, with a 24 pixel gold title and 19 pixel white body at the reference display scale. It presents the live expedition notification style with compact overlay styling and viewport scaling. Its backdrop reveals itself with the game ink spread parameters, retimed to the mod's entrance, hold and exit durations. The host scales it with the viewport; pixel level material effects are approximated.
 
 Choose a compact message that remains useful when the game is moving behind it. Short messages remain on one line; long text can be clipped by the viewport. PANEL and EVENT support multiple lines and have a bounded visible area, so split a long explanation into an ordinary settings description or custom page.
 
@@ -43,7 +43,7 @@ Text must be null terminated, readable and unchanged throughout a call. The host
 | dismiss_toast | mod_id, handle | 1 requests removal of an owned notification, otherwise 0 |
 | cancel_toast | mod_id, handle | 1 removes an owned notification immediately, otherwise 0 |
 
-Register the mod before submitting notifications. Up to CRIMSON_TOAST_MAX_PER_MOD (eight) notifications per mod and CRIMSON_TOAST_MAX_TOTAL (32) overall may be retained, including the currently visible notification. The host displays one at a time in submission order. A full queue, invalid options or an unregistered owner rejects a new submission; report the result through ordinary mod status or skip redundant feedback rather than retrying repeatedly during one frame.
+Register the mod before submitting notifications. Up to CRIMSON_TOAST_MAX_PER_MOD (eight) notifications per mod and CRIMSON_TOAST_MAX_TOTAL (32) overall may be retained, including the currently visible notification. The host displays one at a time in submission order. A full queue, invalid options or an unregistered owner rejects a new submission; record the result in mod status or skip redundant feedback within the current frame.
 
 update_toast replaces the message and options of a queued or active Toast and restarts its timing on the next rendered frame. A rejected update keeps the previous request. An update after dismissal has been requested is rejected. dismiss_toast immediately removes a queued Toast; for the active Toast it begins the configured exit from its current visual state on the next rendered frame. cancel_toast removes either kind immediately. Handles belong to their submitting mod; another mod cannot update, dismiss or cancel them. An expired or already removed handle returns 0.
 

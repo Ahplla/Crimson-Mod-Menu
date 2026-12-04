@@ -4,6 +4,8 @@
 #include "crimson_mod_menu.hpp"
 #include "core/cmm_config.h"
 #include "core/cmm_log.h"
+#include "core/cmm_mod_log.h"
+#include "overlay/hook/cmm_managed_hooks.h"
 #include "mod_discovery/cmm_registry.h"
 #include "mod_discovery/cmm_control_values.h"
 #include "bridge/cmm_i18n.h"
@@ -3023,6 +3025,7 @@ int TestApiOperations();
 int TestModDialogs();
 int TestRestartRequired();
 int TestHostPersistence();
+int TestManagedServices();
 int TestRebuildCost();
 int BenchmarkRebuildCost();
 int TestModEnabler();
@@ -3052,6 +3055,12 @@ int RunPreparedTest(int (*test)()) {
 }
 
 int main() {
+    if (std::getenv("CMM_TEST_SERVICES_ONLY")) {
+        const int result = TestManagedServices();
+        cmm::hook::ManagedHookManager::Instance().Shutdown();
+        cmm::ModLogStore::Instance().Shutdown();
+        return result;
+    }
     if (TestSdkCompatibility() != 0 || TestSdkCompatibilityAnsi() != 0 || TestGameFontFallbacks() != 0) return 1;
     if (std::getenv("CMM_TEST_IME_ONLY")) {
         cmm::InstallCrashHandler();
@@ -3093,6 +3102,7 @@ int main() {
     if (RunPreparedTest(TestModDialogs) != 0) return 1;
     if (RunPreparedTest(TestRestartRequired) != 0) return 1;
     if (RunPreparedTest(TestHostPersistence) != 0) return 1;
+    if (RunPreparedTest(TestManagedServices) != 0) return 1;
     if (RunPreparedTest(TestTabScroll) != 0) return 1;
     if (RunPreparedTest(TestDcompBackend) != 0) return 1;
     if (RunPreparedTest(TestQueryGenerations) != 0) return 1;
@@ -3173,6 +3183,8 @@ int main() {
     if (RunPreparedTest(TestNativeInputIsolation) != 0) return 1;
     // 退出前主动停止全局单例，避免进程退出时静态析构产生悬空 COM 释放
     // Stop global singletons before exit to avoid dangling COM releases during static destruction
+    cmm::hook::ManagedHookManager::Instance().Shutdown();
+    cmm::ModLogStore::Instance().Shutdown();
     cmm::Overlay::Instance().Stop();
     cmm::OverlayAssets::Instance().ReleaseResources();
     cmm::FontLoader::Instance().Shutdown();

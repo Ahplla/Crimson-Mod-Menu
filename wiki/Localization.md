@@ -56,4 +56,4 @@ The default text drawing functions follow the game language font. Mods that reta
 
 ## Author checks
 
-Test the same setting in more than one language, check long labels and option text, and confirm that saved values keep their meaning. Text capacity should account for UTF 8 byte length. Custom pages should use the current draw region and language rather than assuming a fixed text width.
+Test the same setting in more than one language, check long labels and option text, and confirm that saved values keep their meaning. Text capacity should account for UTF 8 byte length. Custom pages should measure text dynamically from the current draw region and active language.

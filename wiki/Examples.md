@@ -2,7 +2,7 @@
 
 These C++ examples use the public v1 API declarations. Make CrimsonModMenuApiV1 and the associated API types available to the compilation unit. The examples use C++20 and Windows x64. Standard platform includes are shown where needed.
 
-[BSX Lua Integration](BSX-Lua.md) provides a Safe tier settings panel, a Native menu state monitor, and the shared service workflow for presenting BSX script controls in CMM.
+[BSX Lua Integration](BSX-Lua.md) provides a Safe tier settings panel, a Native menu state monitor, and the shared service workflow for presenting BSX script controls in Crimson Mod Menu.
 
 These purpose written examples use the same MIT License as the rest of the project, and mods built from them keep their own license.
 
@@ -10,19 +10,127 @@ These purpose written examples use the same MIT License as the rest of the proje
 
 | Responsibility | Required work |
 | --- | --- |
-| Initialization | Wait for the host, negotiate v1, load saved settings, and register |
+| Initialization | Wait for the host, negotiate v1, enable managed logging and host persistence, and register |
 | Identity | Choose a stable mod_id and supply display metadata |
 | Content | Return valid tabs, sections, items, and localized text with stable storage |
-| Gameplay | Read the mod's settings and apply them to the actual feature |
-| Persistence | Own the complete configuration, merge save entries, write it, and report failures |
+| Gameplay and hooks | Read mod settings and install multi-mod safe hooks using the unified scanner |
+| Persistence | Prefer [Host Persistence](Host-Persistence.md) for settings; use custom INI only when needed |
 | Reset | Restore the intended defaults and update gameplay state |
 | Optional features | Register the callbacks needed for pages, rows, overlays, dialogs, or editors |
 | Concurrency | Protect shared data and keep drawing and editor work on the render thread |
 | Teardown | Stop new work, release render resources, unregister, finish callbacks, and join workers |
 
-The menu handles presentation and interaction. The mod owns the feature represented by each setting.
+The menu handles presentation, persistence, rotated logs, and hook chaining. The mod owns the gameplay behavior represented by each setting.
 
-## Example 1. Settings with configuration loading and saving
+## Recommended starter: host persistence, managed logging, and multi-mod safe hooks
+
+Start with this pattern for new mods. Host persistence eliminates manual INI file parsing, managed logging creates rotated logs under CrimsonModMenu.logs, and ScanAndInstallHook safely chains multiple mods on the same target while pausing automatically when the player disables the mod.
+
+```cpp
+#include "crimson_mod_menu.hpp"
+#include <atomic>
+#include <string>
+
+class ManagedStarterMod {
+public:
+    bool Start() {
+        if (!client_.Connect()) return false;
+
+        // Keep 5 rotated log files by default in host format.
+        mod_.ConfigureLog(5, CRIMSON_LOG_INFO);
+        mod_.LogInfo("Starting ManagedStarterMod", "lifecycle");
+
+        // Restore saved settings from host persistence before registering tabs.
+        mod_.EnableHostPersistence();
+        CrimsonSettingValue stored{};
+        std::string text;
+        if (mod_.GetStoredValue("General", "Enabled", stored, text) && stored.type == CRIMSON_VALUE_BOOL) {
+            enabled_.store(stored.bool_val != 0);
+        }
+
+        CrimsonModRegistration reg{};
+        reg.fallback_name = "Managed Starter";
+        reg.mod_version = "1.0.0";
+        reg.mod_author = "Example Author";
+        reg.user_data = this;
+        reg.get_tabs = GetTabs;
+        reg.get_tab_content = GetContent;
+        reg.on_setting_changed = Changed;
+        if (!mod_.Register(reg)) {
+            mod_.LogError("Registration failed", "lifecycle");
+            return false;
+        }
+
+        CrimsonScanRequest scan{};
+        scan.struct_size = sizeof(scan);
+        scan.scope = CRIMSON_SCAN_SCOPE_EXECUTABLE;
+        scan.pattern_ida = "48 89 5C 24 ?? 57 48 83 EC 20";
+        scan.flags = CRIMSON_SCAN_REQUIRE_UNIQUE | CRIMSON_SCAN_REQUIRE_FUNCTION_START;
+
+        CrimsonHookRequest hook{};
+        hook.struct_size = sizeof(hook);
+        hook.hook_name = "starter_tick";
+        hook.detour = reinterpret_cast<void*>(&DetourTick);
+        hook.original_out = reinterpret_cast<void**>(&orig_tick_);
+        hook.flags = CRIMSON_HOOK_AUTO_DISABLE_WITH_MOD;
+
+        CrimsonScanResult scan_res{};
+        hook_ = mod_.ScanAndInstallHook(scan, hook, &scan_res);
+        if (!hook_) {
+            mod_.LogWarn("Optional tick signature did not match uniquely; running without hook", "hooks");
+        }
+        return true;
+    }
+
+    void Stop() {
+        mod_.LogInfo("Stopping ManagedStarterMod", "lifecycle");
+        // Unregister removes managed hooks and flushes managed logs cleanly.
+        mod_.Unregister();
+        hook_ = 0;
+    }
+
+private:
+    using TickFn = void(*)(void*, float);
+    static void DetourTick(void* self, float dt) {
+        if (enabled_.load()) {
+            // Apply gameplay logic safely.
+        }
+        orig_tick_(self, dt);
+    }
+
+    static int GetTabs(const char*, CrimsonModTabList* out, void*) {
+        static const CrimsonModTabDescriptor kTabs[] = { { "General", "General" } };
+        out->tabs = kTabs;
+        out->tab_count = 1;
+        return 1;
+    }
+
+    static int GetContent(const char*, const char*, CrimsonModTabContent* out, void*) {
+        static CrimsonModSettingItem items[1];
+        items[0] = crimson::Toggle("Enabled", "Enable feature", true, "Stored by the host under CrimsonModMenu.mods.");
+        items[0].current_value = crimson::Value(enabled_.load());
+        static CrimsonModSection sections[] = { { "General", "General", items, 1 } };
+        out->sections = sections;
+        out->section_count = 1;
+        return 1;
+    }
+
+    static void Changed(const char*, const char* item, const CrimsonSettingValue* val, void*) {
+        if (std::string_view(item) == "Enabled" && val && val->type == CRIMSON_VALUE_BOOL) {
+            enabled_.store(val->bool_val != 0);
+            static_cast<void>(val);
+        }
+    }
+
+    crimson::Client client_;
+    crimson::Mod mod_{client_, "managed_starter"};
+    CrimsonHookHandle hook_ = 0;
+    static inline TickFn orig_tick_ = nullptr;
+    static inline std::atomic<bool> enabled_{true};
+};
+```
+
+## Example 1. Custom external INI workflow (for custom file formats)
 
 This class exposes an enable toggle and an integer scale. It loads a configuration, applies setting changes to owned state, restores defaults, and saves through a worker. The gameplay integration reads ReadSettings and applies enabled and scale to its own feature.
 

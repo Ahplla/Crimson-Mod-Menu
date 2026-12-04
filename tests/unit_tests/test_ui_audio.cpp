@@ -1,5 +1,5 @@
-// 验证内嵌 PCM、公开 C ABI 边界和真实输入路由的发声与静音条件。
-// Verify embedded PCM, public C ABI boundaries and real input routing for sound and silence.
+// 验证内嵌 Ogg Vorbis 解码、公开 C ABI 边界和真实输入路由的发声与静音条件。
+// Verify embedded Ogg Vorbis decoding, public C ABI boundaries and real input routing for sound and silence.
 #include "audio/cmm_ui_audio.h"
 #include "core/cmm_config.h"
 #include "crimson_mod_menu.hpp"
@@ -44,22 +44,25 @@ int TestUiAudio() {
     AUDIO_CHECK(api.play_ui_event("none",1) && api.play_ui_sound(CRIMSON_SOUND_SILENT,1));
     AUDIO_CHECK(!audio::Available() && !api.play_ui_sound(CRIMSON_SOUND_DEFAULT,1));
 
-    // 原始导出帧数来自 CDKit，不使用播放实现自身生成预期结果。
-    // Expected export frame counts come from CDKit, independently of the playback implementation.
+    // 原始导出帧数来自 CDKit，校验内嵌 Ogg Vorbis 解码后的采样率、声道与帧数。
+    // Expected export frame counts come from CDKit; verify decoded Ogg Vorbis rate, channels and frame counts.
     constexpr unsigned frames[]{73218,85706,36913,85155,6650,11429,6650,76595,45470,20929,28296};
     for (unsigned i = 0; i < std::size(frames); ++i) {
         const auto resource = FindResourceW(nullptr, MAKEINTRESOURCEW(300+i), RT_RCDATA);
         AUDIO_CHECK(resource);
         const auto bytes = static_cast<const std::uint8_t*>(LockResource(LoadResource(nullptr,resource)));
         const auto size = SizeofResource(nullptr,resource);
-        audio::PcmView pcm;
-        AUDIO_CHECK(audio::ReadPcmWave({bytes,size},pcm));
+        audio::DecodedPcm pcm;
+        AUDIO_CHECK(audio::DecodeVorbisAudio({bytes,size},pcm));
         AUDIO_CHECK(pcm.rate == 48000 && pcm.channels == (i == 5 ? 1 : 2));
-        AUDIO_CHECK(pcm.bytes / (2*pcm.channels) == frames[i]);
-        AUDIO_CHECK(!audio::ReadPcmWave({bytes,size-1},pcm) && !pcm.data);
+        AUDIO_CHECK(pcm.samples.size() / pcm.channels == frames[i]);
+        audio::DecodedPcm truncated;
+        AUDIO_CHECK(!audio::DecodeVorbisAudio({bytes,size/2},truncated) ||
+            truncated.samples.size() / truncated.channels < frames[i]);
+        AUDIO_CHECK(!audio::DecodeVorbisAudio({},truncated) && truncated.samples.empty());
         std::vector<std::uint8_t> damaged(bytes,bytes+size);
-        damaged[16] = 0xff; damaged[17] = damaged[18] = damaged[19] = 0xff;
-        AUDIO_CHECK(!audio::ReadPcmWave(damaged,pcm) && !pcm.data);
+        damaged[0] ^= 0xff; damaged[1] ^= 0xff; damaged[2] ^= 0xff; damaged[3] ^= 0xff;
+        AUDIO_CHECK(!audio::DecodeVorbisAudio(damaged,pcm) && pcm.samples.empty());
     }
     struct Restore { ~Restore() { audio::SetTestSink(nullptr); } } restore;
     audio::SetTestSink(Capture);

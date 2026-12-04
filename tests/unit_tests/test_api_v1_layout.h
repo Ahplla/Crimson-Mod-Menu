@@ -273,9 +273,33 @@ static_assert(CRIMSON_EDITOR_FOCUSED == 8);
 
 // 当前 v1 的 Win64 布局；新增成员追加到表尾并保留既有前缀。
 // Current v1 Win64 layout; append members at the tail and preserve existing prefixes.
-static_assert(sizeof(CrimsonModMenuApiV1) == 488);
+static_assert(sizeof(CrimsonModMenuApiV1) == 680);
 static_assert(offsetof(CrimsonModMenuApiV1, scroll_tab) == 472);
 static_assert(offsetof(CrimsonModMenuApiV1, get_tab_scroll) == 480);
+static_assert(offsetof(CrimsonModMenuApiV1, configure_mod_log) == 488);
+static_assert(offsetof(CrimsonModMenuApiV1, log_mod_message) == 496);
+static_assert(offsetof(CrimsonModMenuApiV1, flush_mod_log) == 504);
+static_assert(offsetof(CrimsonModMenuApiV1, copy_mod_log_path) == 512);
+static_assert(offsetof(CrimsonModMenuApiV1, scan_module_info) == 520);
+static_assert(offsetof(CrimsonModMenuApiV1, scan_pattern) == 528);
+static_assert(offsetof(CrimsonModMenuApiV1, scan_resolve) == 536);
+static_assert(offsetof(CrimsonModMenuApiV1, scan_rtti_vtable) == 544);
+static_assert(offsetof(CrimsonModMenuApiV1, install_hook) == 552);
+static_assert(offsetof(CrimsonModMenuApiV1, install_hooks) == 560);
+static_assert(offsetof(CrimsonModMenuApiV1, install_export_hook) == 568);
+static_assert(offsetof(CrimsonModMenuApiV1, install_rtti_vtable_hook) == 576);
+static_assert(offsetof(CrimsonModMenuApiV1, scan_and_install_hook) == 584);
+static_assert(offsetof(CrimsonModMenuApiV1, enable_hook) == 592);
+static_assert(offsetof(CrimsonModMenuApiV1, disable_hook) == 600);
+static_assert(offsetof(CrimsonModMenuApiV1, set_hooks_enabled) == 608);
+static_assert(offsetof(CrimsonModMenuApiV1, set_hook_priority) == 616);
+static_assert(offsetof(CrimsonModMenuApiV1, remove_hook) == 624);
+static_assert(offsetof(CrimsonModMenuApiV1, remove_mod_hooks) == 632);
+static_assert(offsetof(CrimsonModMenuApiV1, get_hook_info) == 640);
+static_assert(offsetof(CrimsonModMenuApiV1, list_target_hooks) == 648);
+static_assert(offsetof(CrimsonModMenuApiV1, inspect_target_detour) == 656);
+static_assert(offsetof(CrimsonModMenuApiV1, list_mod_hooks) == 664);
+static_assert(offsetof(CrimsonModMenuApiV1, get_hook_diagnostics) == 672);
 static_assert(sizeof(CrimsonTabScrollState) == 20);
 static_assert(alignof(CrimsonModMenuApiV1) == 8);
 static_assert(offsetof(CrimsonModMenuApiV1, api_version) == 0);

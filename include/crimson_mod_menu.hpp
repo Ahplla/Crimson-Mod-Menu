@@ -645,6 +645,61 @@ public:
     template<class... Args> bool DrawText(Args&&... args) const { return DrawOverlayText(std::forward<Args>(args)...); }
     template<class... Args> bool DrawTextA(Args&&... args) const { return DrawOverlayText(std::forward<Args>(args)...); }
     template<class... Args> bool DrawTextW(Args&&... args) const { return DrawOverlayText(std::forward<Args>(args)...); }
+
+    // 抽象内存与签名扫描辅助方法
+    // Abstract memory and signature scanner helpers
+    bool ScanModuleInfo(const char* module_name, CrimsonModuleInfo& out_info) const {
+        out_info.struct_size = sizeof(out_info);
+        return CRIMSON_API_HAS(api_, scan_module_info) && api_.scan_module_info(module_name, &out_info) != 0;
+    }
+    bool ScanPattern(const CrimsonScanRequest& request, CrimsonScanResult& out_result) const {
+        out_result.struct_size = sizeof(out_result);
+        return CRIMSON_API_HAS(api_, scan_pattern) && api_.scan_pattern(&request, &out_result) != 0;
+    }
+    void* ScanUniqueCode(const char* pattern_ida, const char* module_name = nullptr,
+                         int32_t result_offset = 0, uint32_t extra_flags = 0,
+                         CrimsonScanResult* out_result = nullptr) const {
+        CrimsonScanRequest req{};
+        req.struct_size = sizeof(req);
+        req.module_name = module_name;
+        req.scope = CRIMSON_SCAN_SCOPE_EXECUTABLE;
+        req.pattern_ida = pattern_ida;
+        req.result_offset = result_offset;
+        req.flags = CRIMSON_SCAN_REQUIRE_UNIQUE | extra_flags;
+        CrimsonScanResult local{};
+        CrimsonScanResult* res = out_result ? out_result : &local;
+        return ScanPattern(req, *res) ? res->match_address : nullptr;
+    }
+    bool ScanResolve(const CrimsonScanResolveRequest& request, CrimsonScanResolveResult& out_result) const {
+        out_result.struct_size = sizeof(out_result);
+        return CRIMSON_API_HAS(api_, scan_resolve) && api_.scan_resolve(&request, &out_result) != 0;
+    }
+    bool ScanRttiVtable(const CrimsonRttiVtableRequest& request, CrimsonRttiVtableResult& out_result) const {
+        out_result.struct_size = sizeof(out_result);
+        return CRIMSON_API_HAS(api_, scan_rtti_vtable) && api_.scan_rtti_vtable(&request, &out_result) != 0;
+    }
+    bool GetHookInfo(CrimsonHookHandle handle, CrimsonHookInfo& out_info) const {
+        out_info.struct_size = sizeof(out_info);
+        return CRIMSON_API_HAS(api_, get_hook_info) && api_.get_hook_info(handle, &out_info) != 0;
+    }
+    bool ListTargetHooks(void* target, bool is_vtable_slot, CrimsonHookInfo* out_infos,
+                         uint32_t max_count, uint32_t* out_total) const {
+        return CRIMSON_API_HAS(api_, list_target_hooks) &&
+               api_.list_target_hooks(target, is_vtable_slot ? 1 : 0, out_infos, max_count, out_total) != 0;
+    }
+    bool InspectTargetDetour(const void* target, CrimsonDetourInfo& out_info) const {
+        out_info.struct_size = sizeof(out_info);
+        return CRIMSON_API_HAS(api_, inspect_target_detour) && api_.inspect_target_detour(target, &out_info) != 0;
+    }
+    bool ListModHooks(const char* mod_id, CrimsonHookInfo* out_infos,
+                      uint32_t max_count, uint32_t* out_total) const {
+        return CRIMSON_API_HAS(api_, list_mod_hooks) &&
+               api_.list_mod_hooks(mod_id, out_infos, max_count, out_total) != 0;
+    }
+    bool GetHookDiagnostics(CrimsonHookDiagnostics& out_diag) const {
+        out_diag.struct_size = sizeof(out_diag);
+        return CRIMSON_API_HAS(api_, get_hook_diagnostics) && api_.get_hook_diagnostics(&out_diag) != 0;
+    }
 private:
     CrimsonModMenuApiV1 api_{};
 };
@@ -849,6 +904,105 @@ public:
     }
     bool GetStoredValue(const char* tab, const char* item, CrimsonSettingValue& value, std::string& text) const {
         return ReadStoredValue(Api().get_stored_value,id_.c_str(),tab,item,value,text);
+    }
+
+    // 托管模组日志辅助方法（默认 5 份轮转、与宿主同格式，无需手动管理文件）
+    // Host-managed mod logging helpers (default 5-file rotation in host format, zero manual file handling)
+    bool ConfigureLog(uint32_t max_files = 5, CrimsonLogLevel min_level = CRIMSON_LOG_TRACE,
+                      uint32_t flags = CRIMSON_MOD_LOG_DEFAULT) const {
+        if (!CRIMSON_API_HAS(Api(), configure_mod_log)) return false;
+        const CrimsonModLogConfig cfg{sizeof(cfg), max_files, min_level, flags};
+        return Api().configure_mod_log(id_.c_str(), &cfg) != 0;
+    }
+    bool Log(CrimsonLogLevel level, const char* message, const char* category = nullptr) const {
+        return CRIMSON_API_HAS(Api(), log_mod_message) &&
+               Api().log_mod_message(id_.c_str(), level, category, message) != 0;
+    }
+    bool LogTrace(const char* message, const char* category = nullptr) const { return Log(CRIMSON_LOG_TRACE, message, category); }
+    bool LogDebug(const char* message, const char* category = nullptr) const { return Log(CRIMSON_LOG_DEBUG, message, category); }
+    bool LogInfo(const char* message, const char* category = nullptr) const { return Log(CRIMSON_LOG_INFO, message, category); }
+    bool LogWarn(const char* message, const char* category = nullptr) const { return Log(CRIMSON_LOG_WARN, message, category); }
+    bool LogError(const char* message, const char* category = nullptr) const { return Log(CRIMSON_LOG_ERROR, message, category); }
+    bool FlushLog() const {
+        return CRIMSON_API_HAS(Api(), flush_mod_log) && Api().flush_mod_log(id_.c_str()) != 0;
+    }
+    std::string GetLogPath() const {
+        if (!CRIMSON_API_HAS(Api(), copy_mod_log_path)) return {};
+        const uint32_t required = Api().copy_mod_log_path(id_.c_str(), nullptr, 0);
+        if (required <= 1) return {};
+        std::string out(required, '\0');
+        if (Api().copy_mod_log_path(id_.c_str(), out.data(), required) != required) return {};
+        out.pop_back();
+        return out;
+    }
+
+    // 多模组安全托管 Hook 辅助方法（支持内联、虚表槽、导出函数、RTTI、扫描一体化与批量控制）
+    // Multi-mod safe managed Hook helpers (inline, vtable slot, export, RTTI, scan-and-hook, and batch controls)
+    CrimsonHookHandle InstallHook(const CrimsonHookRequest& request) const {
+        return CRIMSON_API_HAS(Api(), install_hook) ? Api().install_hook(id_.c_str(), &request) : 0;
+    }
+    CrimsonHookHandle InstallHook(void* target, void* detour, void** original_out,
+                                  const char* hook_name = nullptr, int32_t priority = 0,
+                                  uint32_t flags = CRIMSON_HOOK_AUTO_DISABLE_WITH_MOD) const {
+        CrimsonHookRequest req{};
+        req.struct_size = sizeof(req);
+        req.hook_name = hook_name;
+        req.target = target;
+        req.detour = detour;
+        req.original_out = original_out;
+        req.priority = priority;
+        req.flags = flags;
+        return InstallHook(req);
+    }
+    bool InstallHooks(const CrimsonHookRequest* requests, uint32_t count, CrimsonHookHandle* out_handles) const {
+        return CRIMSON_API_HAS(Api(), install_hooks) &&
+               Api().install_hooks(id_.c_str(), requests, count, out_handles) != 0;
+    }
+    CrimsonHookHandle InstallExportHook(const char* module_name, const char* proc_name,
+                                        void* detour, void** original_out,
+                                        const char* hook_name = nullptr, int32_t priority = 0,
+                                        uint32_t flags = CRIMSON_HOOK_AUTO_DISABLE_WITH_MOD) const {
+        if (!CRIMSON_API_HAS(Api(), install_export_hook)) return 0;
+        CrimsonHookRequest req{};
+        req.struct_size = sizeof(req);
+        req.hook_name = hook_name;
+        req.detour = detour;
+        req.original_out = original_out;
+        req.priority = priority;
+        req.flags = flags;
+        return Api().install_export_hook(id_.c_str(), module_name, proc_name, &req);
+    }
+    CrimsonHookHandle InstallRttiVtableHook(const CrimsonRttiVtableRequest& rtti_request,
+                                            const CrimsonHookRequest& hook_request,
+                                            CrimsonRttiVtableResult* out_rtti = nullptr) const {
+        return CRIMSON_API_HAS(Api(), install_rtti_vtable_hook)
+            ? Api().install_rtti_vtable_hook(id_.c_str(), &rtti_request, &hook_request, out_rtti) : 0;
+    }
+    CrimsonHookHandle ScanAndInstallHook(const CrimsonScanRequest& scan_request,
+                                         const CrimsonHookRequest& hook_request,
+                                         CrimsonScanResult* out_scan = nullptr) const {
+        return CRIMSON_API_HAS(Api(), scan_and_install_hook)
+            ? Api().scan_and_install_hook(id_.c_str(), &scan_request, &hook_request, out_scan) : 0;
+    }
+    bool EnableHook(CrimsonHookHandle handle) const {
+        return CRIMSON_API_HAS(Api(), enable_hook) && Api().enable_hook(id_.c_str(), handle) != 0;
+    }
+    bool DisableHook(CrimsonHookHandle handle) const {
+        return CRIMSON_API_HAS(Api(), disable_hook) && Api().disable_hook(id_.c_str(), handle) != 0;
+    }
+    bool SetHooksEnabled(bool enabled, const CrimsonHookHandle* handles = nullptr, uint32_t count = 0) const {
+        return CRIMSON_API_HAS(Api(), set_hooks_enabled) &&
+               Api().set_hooks_enabled(id_.c_str(), handles, count, enabled ? 1 : 0) != 0;
+    }
+    bool SetHookPriority(CrimsonHookHandle handle, int32_t new_priority) const {
+        return CRIMSON_API_HAS(Api(), set_hook_priority) &&
+               Api().set_hook_priority(id_.c_str(), handle, new_priority) != 0;
+    }
+    bool RemoveHook(CrimsonHookHandle handle) const {
+        return CRIMSON_API_HAS(Api(), remove_hook) && Api().remove_hook(id_.c_str(), handle) != 0;
+    }
+    bool RemoveAllHooks() const {
+        return CRIMSON_API_HAS(Api(), remove_mod_hooks) && Api().remove_mod_hooks(id_.c_str()) != 0;
     }
 private:
     const CrimsonModMenuApiV1& Api() const { return client_.Api(); }

@@ -1,10 +1,13 @@
 #include "cmm_ui_audio.h"
 #include "core/cmm_log.h"
+#include <stb_vorbis.h>
 #include <xaudio2.h>
 #include <array>
 #include <atomic>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <mutex>
 #include <thread>
 
@@ -41,7 +44,7 @@ constexpr std::array<Cue, CRIMSON_SOUND_COUNT> kCues{{
 constexpr std::array<unsigned, 11> kMedia{{106196333,163749874,234263984,26469462,397219249,
     484671832,651491075,655850893,714452233,880489046,929607284}};
 struct Request { unsigned sound; float volume; ULONGLONG created; };
-struct Voice { IXAudio2SourceVoice* ptr = nullptr; PcmView pcm; float gain = 1; };
+struct Voice { IXAudio2SourceVoice* ptr = nullptr; const std::uint8_t* data = nullptr; std::uint32_t bytes = 0; float gain = 1; };
 struct EngineStatus : IXAudio2EngineCallback {
     std::atomic<bool> failed{false};
     void STDMETHODCALLTYPE OnProcessingPassStart() override {}
@@ -84,23 +87,30 @@ void RunDevice(HMODULE module, State& state) noexcept {
     }
     if (FAILED(engine->RegisterForCallbacks(&status))) { cleanup(); return; }
     registered = true;
-    std::array<PcmView, kMedia.size()> pcm{};
+    std::array<DecodedPcm, kMedia.size()> pcm{};
     for (unsigned i = 0; i < kMedia.size(); ++i) {
         const auto resource = FindResourceW(module, MAKEINTRESOURCEW(300 + i), RT_RCDATA);
         const auto loaded = resource ? LoadResource(module, resource) : nullptr;
         const auto bytes = loaded ? static_cast<const std::uint8_t*>(LockResource(loaded)) : nullptr;
-        if (!bytes || !ReadPcmWave({bytes, SizeofResource(module, resource)}, pcm[i])) {
-            LogWarn("UI audio unavailable: invalid embedded PCM");
+        if (!bytes || !DecodeVorbisAudio({bytes, SizeofResource(module, resource)}, pcm[i])) {
+            LogWarn("UI audio unavailable: invalid embedded Vorbis audio");
             cleanup(); return;
         }
     }
     for (unsigned i = 0; i < kCues.size(); ++i) for (unsigned j = 0; j < kCues[i].count; ++j) {
         auto& voice = voices[i][j];
         const auto& layer = kCues[i].layers[j];
-        for (unsigned k = 0; k < kMedia.size(); ++k) if (kMedia[k] == layer.media) voice.pcm = pcm[k];
-        WAVEFORMATEX format{WAVE_FORMAT_PCM, voice.pcm.channels, voice.pcm.rate,
-            voice.pcm.rate * voice.pcm.channels * 2u, static_cast<WORD>(voice.pcm.channels * 2), 16, 0};
-        if (!voice.pcm.data || FAILED(engine->CreateSourceVoice(&voice.ptr, &format, 0, 2))) {
+        const DecodedPcm* media = nullptr;
+        for (unsigned k = 0; k < kMedia.size(); ++k) if (kMedia[k] == layer.media) media = &pcm[k];
+        if (!media || media->samples.empty()) {
+            LogWarn("UI audio unavailable: missing decoded media");
+            cleanup(); return;
+        }
+        voice.data = reinterpret_cast<const std::uint8_t*>(media->samples.data());
+        voice.bytes = static_cast<std::uint32_t>(media->samples.size() * sizeof(std::int16_t));
+        WAVEFORMATEX format{WAVE_FORMAT_PCM, media->channels, media->rate,
+            media->rate * media->channels * 2u, static_cast<WORD>(media->channels * 2), 16, 0};
+        if (FAILED(engine->CreateSourceVoice(&voice.ptr, &format, 0, 2))) {
             LogWarn("UI audio unavailable: source voice initialization failed");
             cleanup(); return;
         }
@@ -144,8 +154,8 @@ void RunDevice(HMODULE module, State& state) noexcept {
                 auto& voice = voices[request.sound][j];
                 XAUDIO2_BUFFER buffer{};
                 buffer.Flags = XAUDIO2_END_OF_STREAM;
-                buffer.AudioBytes = voice.pcm.bytes;
-                buffer.pAudioData = voice.pcm.data;
+                buffer.AudioBytes = voice.bytes;
+                buffer.pAudioData = voice.data;
                 failed |= FAILED(voice.ptr->SetVolume(voice.gain * request.volume));
                 failed |= FAILED(voice.ptr->SubmitSourceBuffer(&buffer));
                 failed |= FAILED(voice.ptr->Start(0, 1));
@@ -181,35 +191,32 @@ State::~State() {
 }
 }
 
-bool ReadPcmWave(std::span<const std::uint8_t> wave, PcmView& output) noexcept {
+bool DecodeVorbisAudio(std::span<const std::uint8_t> vorbis, DecodedPcm& output) noexcept {
     output = {};
-    auto u16 = [&](std::size_t offset) { std::uint16_t v; std::memcpy(&v, wave.data() + offset, 2); return v; };
-    auto u32 = [&](std::size_t offset) { std::uint32_t v; std::memcpy(&v, wave.data() + offset, 4); return v; };
-    if (wave.size() < 12 || std::memcmp(wave.data(), "RIFF", 4) || std::memcmp(wave.data()+8, "WAVE", 4) ||
-        u32(4) != wave.size() - 8) return false;
-    PcmView parsed;
-    bool format = false;
-    for (std::size_t offset = 12; offset < wave.size();) {
-        if (wave.size() - offset < 8) return false;
-        const auto size = u32(offset + 4);
-        const auto start = offset + 8;
-        if (size > wave.size() - start) return false;
-        if (!std::memcmp(wave.data()+offset, "fmt ", 4)) {
-            if (format || size < 16 || u16(start) != 1 || u16(start+14) != 16) return false;
-            parsed.channels = u16(start+2); parsed.rate = u32(start+4);
-            if ((parsed.channels != 1 && parsed.channels != 2) || parsed.rate < 8000 || parsed.rate > 192000 ||
-                u16(start+12) != parsed.channels*2 || u32(start+8) != parsed.rate*parsed.channels*2) return false;
-            format = true;
-        } else if (!std::memcmp(wave.data()+offset, "data", 4)) {
-            if (parsed.data || !size) return false;
-            parsed.data = wave.data()+start; parsed.bytes = size;
-        }
-        offset = start + size + (size & 1);
-        if (offset > wave.size()) return false;
+    if (vorbis.empty() || vorbis.size() > static_cast<std::size_t>((std::numeric_limits<int>::max)())) {
+        return false;
     }
-    if (!format || !parsed.data || parsed.bytes % (parsed.channels*2)) return false;
-    output = parsed;
-    return true;
+    int channels = 0;
+    int rate = 0;
+    short* raw = nullptr;
+    const int frames = stb_vorbis_decode_memory(
+        vorbis.data(), static_cast<int>(vorbis.size()), &channels, &rate, &raw);
+    if (frames <= 0 || !raw || (channels != 1 && channels != 2) || rate < 8000 || rate > 192000) {
+        std::free(raw);
+        return false;
+    }
+    try {
+        const std::size_t sampleCount = static_cast<std::size_t>(frames) * static_cast<std::size_t>(channels);
+        output.samples.assign(raw, raw + sampleCount);
+        output.rate = static_cast<std::uint32_t>(rate);
+        output.channels = static_cast<std::uint16_t>(channels);
+        std::free(raw);
+        return true;
+    } catch (...) {
+        std::free(raw);
+        output = {};
+        return false;
+    }
 }
 
 const char* EventName(std::uint32_t sound) noexcept { return sound < kCues.size() ? kCues[sound].name : nullptr; }

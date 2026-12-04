@@ -1377,6 +1377,261 @@ typedef struct CrimsonTabScrollState {
 typedef int (*CrimsonModMenuScrollTabFn)(const char* mod_id, const char* tab_key, CrimsonTabScrollMode mode, float offset);
 typedef int (*CrimsonModMenuGetTabScrollFn)(const char* mod_id, const char* tab_key, CrimsonTabScrollState* state);
 
+// 托管模组日志 API（按模组隔离目录、默认宿主格式与 5 份保留轮转、后台异步写盘）
+// Host-managed mod logging API (per-mod directory, host format and 5-file retention by default, async writes)
+
+typedef enum CrimsonLogLevel {
+    CRIMSON_LOG_TRACE = 0,
+    CRIMSON_LOG_DEBUG = 1,
+    CRIMSON_LOG_INFO  = 2,
+    CRIMSON_LOG_WARN  = 3,
+    CRIMSON_LOG_ERROR = 4
+} CrimsonLogLevel;
+
+typedef enum CrimsonModLogFlags {
+    CRIMSON_MOD_LOG_DEFAULT           = 0,
+    CRIMSON_MOD_LOG_MIRROR_HOST       = 1u << 0,
+    CRIMSON_MOD_LOG_FLUSH_IMMEDIATELY = 1u << 1
+} CrimsonModLogFlags;
+
+typedef struct CrimsonModLogConfig {
+    uint32_t struct_size;
+    // 保留的日志文件数量；0 表示使用宿主默认值 5（范围 1..100）
+    // Number of retained log files; 0 selects the host default of 5 (range 1..100)
+    uint32_t max_files;
+    // 最低记录等级（低于此等级的日志会被忽略）
+    // Minimum log level to write (entries below this level are dropped)
+    CrimsonLogLevel min_level;
+    // CrimsonModLogFlags 组合标志位
+    // Bitmask of CrimsonModLogFlags
+    uint32_t flags;
+} CrimsonModLogConfig;
+
+// 抽象内存与签名扫描 API（IDA 掩码/多备选/原始字节、PE 节、.pdata 函数边界、RIP 解析、RTTI vtable）
+// Abstract memory and signature scanner API (IDA wildcards/alternatives/raw bytes, PE sections, .pdata function bounds, RIP resolution, RTTI vtable)
+
+typedef enum CrimsonScanStatus {
+    CRIMSON_SCAN_STATUS_OK               = 0,
+    CRIMSON_SCAN_STATUS_INVALID_ARGUMENT = 1,
+    CRIMSON_SCAN_STATUS_MODULE_NOT_FOUND = 2,
+    CRIMSON_SCAN_STATUS_SECTION_NOT_FOUND = 3,
+    CRIMSON_SCAN_STATUS_INVALID_PATTERN  = 4,
+    CRIMSON_SCAN_STATUS_INVALID_RANGE    = 5,
+    CRIMSON_SCAN_STATUS_NOT_FOUND        = 6,
+    CRIMSON_SCAN_STATUS_NOT_UNIQUE       = 7,
+    CRIMSON_SCAN_STATUS_CONTRACT_FAILED  = 8
+} CrimsonScanStatus;
+
+typedef enum CrimsonScanScope {
+    CRIMSON_SCAN_SCOPE_EXECUTABLE    = 0,
+    CRIMSON_SCAN_SCOPE_READONLY_DATA = 1,
+    CRIMSON_SCAN_SCOPE_WRITABLE_DATA = 2,
+    CRIMSON_SCAN_SCOPE_ALL_SECTIONS  = 3,
+    CRIMSON_SCAN_SCOPE_SECTION_NAME  = 4,
+    CRIMSON_SCAN_SCOPE_ADDRESS_RANGE = 5
+} CrimsonScanScope;
+
+typedef enum CrimsonScanFlags {
+    CRIMSON_SCAN_DEFAULT                = 0,
+    CRIMSON_SCAN_REQUIRE_UNIQUE         = 1u << 0,
+    CRIMSON_SCAN_REQUIRE_FUNCTION_START = 1u << 1,
+    CRIMSON_SCAN_CONTAINING_FUNCTION    = 1u << 2
+} CrimsonScanFlags;
+
+typedef enum CrimsonScanResolveKind {
+    CRIMSON_RESOLVE_RIP_RELATIVE        = 0,
+    CRIMSON_RESOLVE_REL32_BRANCH        = 1,
+    CRIMSON_RESOLVE_CONTAINING_FUNCTION = 2,
+    CRIMSON_RESOLVE_FUNCTION_RANGE      = 3,
+    CRIMSON_RESOLVE_CALLS_FUNCTION      = 4,
+    CRIMSON_RESOLVE_CAPTURE_U8          = 5,
+    CRIMSON_RESOLVE_CAPTURE_U16         = 6,
+    CRIMSON_RESOLVE_CAPTURE_U32         = 7,
+    CRIMSON_RESOLVE_CAPTURE_I32         = 8,
+    CRIMSON_RESOLVE_CAPTURE_U64         = 9,
+    CRIMSON_RESOLVE_IS_WRITABLE_DATA    = 10,
+    CRIMSON_RESOLVE_IS_EXECUTABLE       = 11
+} CrimsonScanResolveKind;
+
+typedef struct CrimsonModuleInfo {
+    uint32_t struct_size;
+    void* base_address;
+    size_t image_size;
+    uint16_t section_count;
+    uint8_t has_exception_directory;
+    uint8_t reserved;
+} CrimsonModuleInfo;
+
+typedef struct CrimsonScanRequest {
+    uint32_t struct_size;
+    // 模块名（UTF-8）；NULL 或空串表示主游戏可执行映像
+    // Module name in UTF-8; NULL or empty selects the main executable image
+    const char* module_name;
+    CrimsonScanScope scope;
+    // 当 scope 为 CRIMSON_SCAN_SCOPE_SECTION_NAME 时指定的节名（如 ".text"）
+    // PE section name when scope is CRIMSON_SCAN_SCOPE_SECTION_NAME (e.g. ".text")
+    const char* section_name;
+    // 当 scope 为 CRIMSON_SCAN_SCOPE_ADDRESS_RANGE 时指定的 [range_start, range_end)
+    // Explicit [range_start, range_end) bounds when scope is CRIMSON_SCAN_SCOPE_ADDRESS_RANGE
+    const void* range_start;
+    const void* range_end;
+    // IDA 文本签名（支持 "??" / "C?" 通配符与 "|" 多备选），与 pattern_bytes 二选一
+    // IDA text signature (supports "??" / "C?" wildcards and "|" alternatives), mutually exclusive with pattern_bytes
+    const char* pattern_ida;
+    // 原始字节模式与可选掩码（mask 为 NULL 表示精确匹配），与 pattern_ida 二选一
+    // Raw byte pattern with optional mask (NULL mask means exact match), mutually exclusive with pattern_ida
+    const uint8_t* pattern_bytes;
+    const uint8_t* pattern_mask;
+    size_t pattern_length;
+    // 应用于命中地址的有符号字节偏移
+    // Signed byte offset applied to the matched address
+    int32_t result_offset;
+    // CrimsonScanFlags 组合标志位
+    // Bitmask of CrimsonScanFlags
+    uint32_t flags;
+} CrimsonScanRequest;
+
+typedef struct CrimsonScanResult {
+    uint32_t struct_size;
+    CrimsonScanStatus status;
+    uint32_t total_matches;
+    uint32_t returned_matches;
+    void* match_address;
+    void* function_start;
+    void* function_end;
+    // 可选输出缓冲区：由调用方提供以收集多个命中地址
+    // Optional caller-provided buffer to collect multiple match addresses
+    void** out_matches;
+    uint32_t max_matches;
+} CrimsonScanResult;
+
+typedef struct CrimsonScanResolveRequest {
+    uint32_t struct_size;
+    CrimsonScanResolveKind kind;
+    const char* module_name;
+    const void* address;
+    const void* secondary_address;
+    uint32_t disp_offset;
+    uint32_t instruction_size;
+    uint8_t expected_opcode;
+    uint8_t reserved[3];
+} CrimsonScanResolveRequest;
+
+typedef struct CrimsonScanResolveResult {
+    uint32_t struct_size;
+    CrimsonScanStatus status;
+    void* resolved_address;
+    void* range_end;
+    uint64_t captured_value;
+} CrimsonScanResolveResult;
+
+typedef struct CrimsonRttiVtableRequest {
+    uint32_t struct_size;
+    // 模块名（UTF-8）；NULL 或空串表示主游戏可执行映像
+    // Module name in UTF-8; NULL or empty selects the main executable image
+    const char* module_name;
+    // MSVC 修饰类名（如 ".?AVMyClass@@"）
+    // MSVC decorated class name (e.g. ".?AVMyClass@@")
+    const char* decorated_name;
+    // 可选：指定读取的槽索引（UINT32_MAX 表示不按索引读取）
+    // Optional: vtable slot index to read (UINT32_MAX means do not select by index)
+    uint32_t slot_index;
+    // 可选：在 vtable 中反查指向此函数地址的唯一槽位
+    // Optional: locate the unique vtable slot pointing to this function address
+    void* slot_target;
+} CrimsonRttiVtableRequest;
+
+typedef struct CrimsonRttiVtableResult {
+    uint32_t struct_size;
+    CrimsonScanStatus status;
+    uint32_t vtable_matches;
+    uint32_t slot_count;
+    uint32_t resolved_slot_index;
+    void* vtable_address;
+    void* slot_address;
+    void* slot_function;
+} CrimsonRttiVtableResult;
+
+// 宿主托管的多模组安全 Hook API（MinHook + W^X 原子跳板链 + 导出/虚表/RTTI/扫描一体化）
+// Host-managed multi-mod safe Hook API (MinHook + W^X atomic relay chains + export/vtable/RTTI/scan-and-hook)
+
+typedef uint64_t CrimsonHookHandle;
+
+typedef enum CrimsonHookFlags {
+    CRIMSON_HOOK_DEFAULT                      = 0,
+    CRIMSON_HOOK_CREATE_DISABLED              = 1u << 0,
+    CRIMSON_HOOK_VTABLE_SLOT                  = 1u << 1,
+    CRIMSON_HOOK_REJECT_PREEXISTING_DETOUR    = 1u << 2,
+    CRIMSON_HOOK_ALLOW_NON_EXECUTABLE_TARGET  = 1u << 3,
+    CRIMSON_HOOK_AUTO_DISABLE_WITH_MOD        = 1u << 4
+} CrimsonHookFlags;
+
+typedef struct CrimsonHookRequest {
+    uint32_t struct_size;
+    // 可选诊断名称（用于日志与链审查）
+    // Optional diagnostic name (used in logs and chain inspection)
+    const char* hook_name;
+    // 目标函数地址或虚表槽地址（scan_and_install_hook / install_export_hook / install_rtti_vtable_hook 会自动填充）
+    // Target function or vtable slot address (populated automatically by scan/export/RTTI helpers)
+    void* target;
+    // 模组替代函数地址
+    // Replacement detour function address
+    void* detour;
+    // 输出原函数调用跳板指针（整个 Hook 生命周期内保持稳定有效，指向链下一节点或原函数）
+    // Receives the stable call-original relay pointer (valid for the hook's lifetime, dispatching to the next hook or original)
+    void** original_out;
+    // 链内执行优先级：数值越大越先执行（最外层）；同优先级按安装顺序执行
+    // Chain execution priority: higher runs first (outermost); equal priorities follow installation order
+    int32_t priority;
+    // CrimsonHookFlags 组合标志位
+    // Bitmask of CrimsonHookFlags
+    uint32_t flags;
+} CrimsonHookRequest;
+
+typedef struct CrimsonHookInfo {
+    uint32_t struct_size;
+    CrimsonHookHandle handle;
+    void* target;
+    void* detour;
+    void* trampoline;
+    int32_t priority;
+    uint32_t flags;
+    uint32_t chain_depth;
+    uint32_t chain_index;
+    uint8_t enabled;
+    uint8_t is_vtable_slot;
+    uint8_t had_preexisting_detour;
+    uint8_t reserved;
+    char target_module[64];
+    char owner_mod_id[64];
+    char hook_name[64];
+} CrimsonHookInfo;
+
+typedef struct CrimsonDetourInfo {
+    uint32_t struct_size;
+    uint8_t has_detour;
+    uint8_t reserved[3];
+    uint32_t overwritten_bytes;
+    void* destination;
+    char encoding[32];
+    char destination_module[64];
+} CrimsonDetourInfo;
+
+typedef struct CrimsonHookDiagnostics {
+    uint32_t struct_size;
+    uint32_t total_hooks;
+    uint32_t enabled_hooks;
+    uint32_t total_targets;
+    uint32_t shared_targets;
+    uint32_t max_chain_depth;
+    uint32_t inline_targets;
+    uint32_t vtable_targets;
+    uint32_t preexisting_detour_targets;
+    int32_t last_error_code;
+    char last_error_stage[32];
+} CrimsonHookDiagnostics;
+
+
 typedef struct CrimsonModMenuApiV1 {
     uint32_t api_version;
     uint32_t struct_size;
@@ -1464,6 +1719,38 @@ typedef struct CrimsonModMenuApiV1 {
     // 调用方先填写 struct_size；返回 0 表示参数无效或模组不存在，返回 1 提供最近布局状态。
     // Set struct_size before calling; 0 indicates invalid input or a missing mod, and 1 returns the latest layout state.
     CrimsonModMenuGetTabScrollFn get_tab_scroll;
+    // 托管模组日志接口：追加在 v1 表尾，保持所有已编译旧模组完全兼容。
+    // Host-managed mod logging: appended to the v1 table tail with full compatibility for previously compiled mods.
+    int (*configure_mod_log)(const char* mod_id, const CrimsonModLogConfig* config);
+    int (*log_mod_message)(const char* mod_id, CrimsonLogLevel level, const char* category_utf8, const char* message_utf8);
+    int (*flush_mod_log)(const char* mod_id);
+    uint32_t (*copy_mod_log_path)(const char* mod_id, char* out_path_utf8, uint32_t capacity);
+    // 抽象内存与签名扫描接口：追加在 v1 表尾，未命中或不唯一时 fail closed。
+    // Abstract memory and signature scanner: appended to the v1 table tail, failing closed on missing or ambiguous matches.
+    int (*scan_module_info)(const char* module_name_utf8, CrimsonModuleInfo* out_info);
+    int (*scan_pattern)(const CrimsonScanRequest* request, CrimsonScanResult* out_result);
+    int (*scan_resolve)(const CrimsonScanResolveRequest* request, CrimsonScanResolveResult* out_result);
+    int (*scan_rtti_vtable)(const CrimsonRttiVtableRequest* request, CrimsonRttiVtableResult* out_result);
+    // 多模组安全托管 Hook 接口：支持同一目标链式共存、事务批量安装、导出/RTTI/扫描一体化挂钩与随模组启停联动。
+    // Multi-mod safe managed Hook API: supports chained coexistence on the same target, transactional batches, export/RTTI/scan-and-hook, and mod-enable sync.
+    CrimsonHookHandle (*install_hook)(const char* mod_id, const CrimsonHookRequest* request);
+    int (*install_hooks)(const char* mod_id, const CrimsonHookRequest* requests, uint32_t count, CrimsonHookHandle* out_handles);
+    CrimsonHookHandle (*install_export_hook)(const char* mod_id, const char* module_name_utf8, const char* proc_name_utf8, const CrimsonHookRequest* request);
+    CrimsonHookHandle (*install_rtti_vtable_hook)(const char* mod_id, const CrimsonRttiVtableRequest* rtti_request, const CrimsonHookRequest* hook_request, CrimsonRttiVtableResult* out_rtti_result);
+    CrimsonHookHandle (*scan_and_install_hook)(const char* mod_id, const CrimsonScanRequest* scan_request, const CrimsonHookRequest* hook_request, CrimsonScanResult* out_scan_result);
+    int (*enable_hook)(const char* mod_id, CrimsonHookHandle handle);
+    int (*disable_hook)(const char* mod_id, CrimsonHookHandle handle);
+    int (*set_hooks_enabled)(const char* mod_id, const CrimsonHookHandle* handles, uint32_t count, int enabled);
+    int (*set_hook_priority)(const char* mod_id, CrimsonHookHandle handle, int32_t new_priority);
+    int (*remove_hook)(const char* mod_id, CrimsonHookHandle handle);
+    int (*remove_mod_hooks)(const char* mod_id);
+    int (*get_hook_info)(CrimsonHookHandle handle, CrimsonHookInfo* out_info);
+    int (*list_target_hooks)(void* target, int is_vtable_slot, CrimsonHookInfo* out_infos, uint32_t max_count, uint32_t* out_total_count);
+    int (*inspect_target_detour)(const void* target, CrimsonDetourInfo* out_info);
+    // 枚举指定模组（或 mod_id==NULL 时全部模组）的托管 Hook，以及全局多重 Hook 诊断摘要
+    // Enumerate managed hooks for one mod (or all mods when mod_id==NULL) and query global multi-hook diagnostics
+    int (*list_mod_hooks)(const char* mod_id, CrimsonHookInfo* out_infos, uint32_t max_count, uint32_t* out_total_count);
+    int (*get_hook_diagnostics)(CrimsonHookDiagnostics* out_diag);
 } CrimsonModMenuApiV1;
 
 #define CRIMSON_MOD_MENU_API_V1_BASE_SIZE ((uint32_t)offsetof(CrimsonModMenuApiV1, set_tab_actions))
