@@ -6,6 +6,9 @@
 #include "mod_discovery/cmm_registry.h"
 #include "mod_discovery/cmm_control_values.h"
 #include "core/cmm_log.h"
+#include "core/cmm_mod_log.h"
+#include "core/cmm_memory_scanner.h"
+#include "overlay/hook/cmm_managed_hooks.h"
 #include "overlay/cmm_overlay.h"
 #include "overlay/cmm_overlay_text.h"
 #include "overlay/ui/cmm_external_text_editor.h"
@@ -405,6 +408,128 @@ const CrimsonModMenuApiV1 kApiV1 = {
     [](const char* mod, const char* tab, CrimsonTabScrollState* state) {
         return cmm::api::Guarded("GetTabScroll", 0, [&] {
             return mod && tab && state && cmm::ModRegistry::Instance().GetTabScroll(mod, tab, *state) ? 1 : 0;
+        });
+    },
+    [](const char* mod, const CrimsonModLogConfig* config) {
+        return cmm::api::Guarded("ConfigureModLog", 0, [&] {
+            return mod && cmm::ModLogStore::Instance().Configure(mod, config) ? 1 : 0;
+        });
+    },
+    [](const char* mod, CrimsonLogLevel level, const char* category, const char* message) {
+        return cmm::api::Guarded("LogModMessage", 0, [&] {
+            return mod && message && cmm::ModLogStore::Instance().Log(mod, level, category, message) ? 1 : 0;
+        });
+    },
+    [](const char* mod) {
+        return cmm::api::Guarded("FlushModLog", 0, [&] {
+            return mod && cmm::ModLogStore::Instance().Flush(mod) ? 1 : 0;
+        });
+    },
+    [](const char* mod, char* out_path, uint32_t capacity) {
+        return cmm::api::Guarded("CopyModLogPath", uint32_t{0}, [&] {
+            return mod ? cmm::ModLogStore::Instance().CopyLogPath(mod, out_path, capacity) : uint32_t{0};
+        });
+    },
+    [](const char* module_name, CrimsonModuleInfo* out_info) {
+        return cmm::api::Guarded("ScanModuleInfo", 0, [&] {
+            return cmm::scanner::QueryModuleInfo(module_name, out_info) ? 1 : 0;
+        });
+    },
+    [](const CrimsonScanRequest* request, CrimsonScanResult* out_result) {
+        return cmm::api::Guarded("ScanPattern", 0, [&] {
+            return cmm::scanner::ScanPattern(request, out_result) ? 1 : 0;
+        });
+    },
+    [](const CrimsonScanResolveRequest* request, CrimsonScanResolveResult* out_result) {
+        return cmm::api::Guarded("ScanResolve", 0, [&] {
+            return cmm::scanner::ResolveAddress(request, out_result) ? 1 : 0;
+        });
+    },
+    [](const CrimsonRttiVtableRequest* request, CrimsonRttiVtableResult* out_result) {
+        return cmm::api::Guarded("ScanRttiVtable", 0, [&] {
+            return cmm::scanner::FindRttiVtable(request, out_result) ? 1 : 0;
+        });
+    },
+    [](const char* mod, const CrimsonHookRequest* request) {
+        return cmm::api::Guarded("InstallHook", CrimsonHookHandle{0}, [&] {
+            return cmm::hook::ManagedHookManager::Instance().Install(mod, request);
+        });
+    },
+    [](const char* mod, const CrimsonHookRequest* requests, uint32_t count, CrimsonHookHandle* out_handles) {
+        return cmm::api::Guarded("InstallHooks", 0, [&] {
+            return cmm::hook::ManagedHookManager::Instance().InstallBatch(mod, requests, count, out_handles) ? 1 : 0;
+        });
+    },
+    [](const char* mod, const char* module_name, const char* proc_name, const CrimsonHookRequest* request) {
+        return cmm::api::Guarded("InstallExportHook", CrimsonHookHandle{0}, [&] {
+            return cmm::hook::ManagedHookManager::Instance().InstallExport(mod, module_name, proc_name, request);
+        });
+    },
+    [](const char* mod, const CrimsonRttiVtableRequest* rtti_req, const CrimsonHookRequest* hook_req, CrimsonRttiVtableResult* out_rtti) {
+        return cmm::api::Guarded("InstallRttiVtableHook", CrimsonHookHandle{0}, [&] {
+            return cmm::hook::ManagedHookManager::Instance().InstallRttiVtable(mod, rtti_req, hook_req, out_rtti);
+        });
+    },
+    [](const char* mod, const CrimsonScanRequest* scan_req, const CrimsonHookRequest* hook_req, CrimsonScanResult* out_scan) {
+        return cmm::api::Guarded("ScanAndInstallHook", CrimsonHookHandle{0}, [&] {
+            return cmm::hook::ManagedHookManager::Instance().ScanAndInstall(mod, scan_req, hook_req, out_scan);
+        });
+    },
+    [](const char* mod, CrimsonHookHandle handle) {
+        return cmm::api::Guarded("EnableHook", 0, [&] {
+            return cmm::hook::ManagedHookManager::Instance().Enable(mod, handle) ? 1 : 0;
+        });
+    },
+    [](const char* mod, CrimsonHookHandle handle) {
+        return cmm::api::Guarded("DisableHook", 0, [&] {
+            return cmm::hook::ManagedHookManager::Instance().Disable(mod, handle) ? 1 : 0;
+        });
+    },
+    [](const char* mod, const CrimsonHookHandle* handles, uint32_t count, int enabled) {
+        return cmm::api::Guarded("SetHooksEnabled", 0, [&] {
+            return cmm::hook::ManagedHookManager::Instance().SetBatchEnabled(mod, handles, count, enabled != 0) ? 1 : 0;
+        });
+    },
+    [](const char* mod, CrimsonHookHandle handle, int32_t new_priority) {
+        return cmm::api::Guarded("SetHookPriority", 0, [&] {
+            return cmm::hook::ManagedHookManager::Instance().SetPriority(mod, handle, new_priority) ? 1 : 0;
+        });
+    },
+    [](const char* mod, CrimsonHookHandle handle) {
+        return cmm::api::Guarded("RemoveHook", 0, [&] {
+            return cmm::hook::ManagedHookManager::Instance().Remove(mod, handle) ? 1 : 0;
+        });
+    },
+    [](const char* mod) {
+        return cmm::api::Guarded("RemoveModHooks", 0, [&] {
+            if (!mod || !cmm::SafeModId(mod)) return 0;
+            cmm::hook::ManagedHookManager::Instance().RemoveModHooks(mod);
+            return 1;
+        });
+    },
+    [](CrimsonHookHandle handle, CrimsonHookInfo* out_info) {
+        return cmm::api::Guarded("GetHookInfo", 0, [&] {
+            return cmm::hook::ManagedHookManager::Instance().GetInfo(handle, out_info) ? 1 : 0;
+        });
+    },
+    [](void* target, int is_vtable_slot, CrimsonHookInfo* out_infos, uint32_t max_count, uint32_t* out_total) {
+        return cmm::api::Guarded("ListTargetHooks", 0, [&] {
+            return cmm::hook::ManagedHookManager::Instance().ListTargetHooks(target, is_vtable_slot != 0, out_infos, max_count, out_total) ? 1 : 0;
+        });
+    },
+    [](const void* target, CrimsonDetourInfo* out_info) {
+        return cmm::api::Guarded("InspectTargetDetour", 0, [&] {
+            return cmm::hook::ManagedHookManager::Instance().InspectTargetDetour(target, out_info) ? 1 : 0;
+        });
+    },
+    [](const char* mod, CrimsonHookInfo* out_infos, uint32_t max_count, uint32_t* out_total) {
+        return cmm::api::Guarded("ListModHooks", 0, [&] {
+            return cmm::hook::ManagedHookManager::Instance().ListModHooks(mod, out_infos, max_count, out_total) ? 1 : 0;
+        });
+    },
+    [](CrimsonHookDiagnostics* out_diag) {
+        return cmm::api::Guarded("GetHookDiagnostics", 0, [&] {
+            return cmm::hook::ManagedHookManager::Instance().GetDiagnostics(out_diag) ? 1 : 0;
         });
     },
 };

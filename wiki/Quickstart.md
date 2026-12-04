@@ -20,7 +20,16 @@ A result of 1 supplies the table and reports its copied size in struct_size. Zer
 
 Keep the table while the host remains loaded. Acquire a fresh table after the host reloads.
 
-## 2. Register your mod
+## 2. Enable managed logging and host persistence
+
+Before registering UI or hooks, opt into Crimson Mod Menu's managed runtime services so you do not need to write custom INI parsers or log file rotators:
+
+1. Call configure_mod_log (or mod.ConfigureLog(5, CRIMSON_LOG_INFO)) to configure rotated logging under CrimsonModMenu.logs using the host timestamp format, keeping 5 files by default or any custom count up to 100. You can also call log_mod_message directly without configuring first to use the defaults.
+2. Call enable_host_persistence (or mod.EnableHostPersistence()) so the host automatically saves and restores your mod's settings under CrimsonModMenu.mods. Read saved startup values with get_stored_value (or mod.GetStoredValue).
+
+See [Managed logging](Logging.md) and [Host persistence](Host-Persistence.md) for all options. If you need a custom INI layout later, see [External INI workflow](External-INI.md).
+
+## 3. Register your mod and expose settings
 
 Initialize CrimsonModRegistration with zero values, then populate the identity, size, and callbacks.
 
@@ -36,43 +45,26 @@ Initialize CrimsonModRegistration with zero values, then populate the identity, 
 | get_tabs | Supplies the settings tabs |
 | get_tab_content | Supplies each tab's sections and settings |
 | on_setting_changed | Applies values to the mod's working state |
-| on_save_config | Persists the mod's configuration |
+| on_save_config | Optional when using host persistence; receives saved snapshot |
 
-Call register_mod with the registration descriptor. A result of 1 means the host accepted it. [Registration](Registration.md) describes optional metadata and additional callbacks.
+Call register_mod with the registration descriptor. A result of 1 means the host accepted it. Return a positive result from each successful query callback and keep returned arrays and strings in persistent mod-owned storage while the host consumes the response. [Registration](Registration.md) and [Controls](Controls.md) cover all metadata and control types.
 
-## 3. Expose one setting
+## 4. Install multi-mod safe hooks with the scanner
 
-Have get_tabs return one tab with key General and title General. Have get_tab_content return one section with key Main and the following item.
+When your mod hooks a game function or virtual table slot, route hooks through Crimson Mod Menu's unified scanner and managed hook engine:
 
-| Field | Value |
-| --- | --- |
-| key | OverlayEnabled |
-| title | Enable overlay |
-| description | Show the overlay during gameplay. |
-| control_type | CRIMSON_CONTROL_TOGGLE |
-| default_value.type | CRIMSON_VALUE_BOOL |
-| default_value.bool_val | 1 |
-| current_value.type | CRIMSON_VALUE_BOOL |
-| current_value.bool_val | The value currently held in your mod state |
+1. Describe the target with CrimsonScanRequest (IDA pattern with wildcards and pipe alternatives, or raw bytes and mask) and set CRIMSON_SCAN_REQUIRE_UNIQUE and CRIMSON_SCAN_REQUIRE_FUNCTION_START so updates fail closed on missing or ambiguous targets.
+2. Describe the detour with CrimsonHookRequest and set CRIMSON_HOOK_AUTO_DISABLE_WITH_MOD so turning the mod off in the menu automatically pauses its hooks.
+3. Call scan_and_install_hook (or mod.ScanAndInstallHook). Multiple mods hooking the same function are chained automatically and can unload in any order without breaking each other.
 
-Return a positive result from each successful query callback. Keep the returned arrays and strings in mod owned storage while the host consumes the response. Persistent storage reused on the next query is a suitable approach.
+See [Hooks and memory scanning](Hooks-and-Scanning.md) for export hooks, RTTI vtable hooks, batch transactions, priorities, and chain diagnostics.
 
-## 4. Apply changes
+## 5. Apply changes and verify
 
-When the player changes OverlayEnabled, on_setting_changed receives the General tab key, the OverlayEnabled item key, and a CrimsonSettingValue tagged CRIMSON_VALUE_BOOL. Read bool_val and update the working configuration.
+When the player changes a setting, on_setting_changed receives the tab key, item key, and new CrimsonSettingValue. Update your working state, log key milestones via log_mod_message, and keep get_tab_content aligned with your current state.
 
-Keep get_tab_content aligned with that configuration so a refresh or language change returns the intended values.
+Open the menu, select your mod, change the setting, save, and restart the game. Confirm that host persistence restores the saved value, that your log file appears under CrimsonModMenu.logs, and that disabling the mod in the mod list cleanly pauses hooks flagged with CRIMSON_HOOK_AUTO_DISABLE_WITH_MOD.
 
-## 5. Save
+## 6. Finish the lifetime cleanly
 
-on_save_config receives an array of CrimsonModConfigEntry records. Merge those records into the mod's complete configuration and persist that configuration. The snapshot covers eligible settings in loaded tabs, so the mod's own state supplies values for other tabs.
-
-Copy the callback data into owned storage before handing it to asynchronous work. Keep rendering and input callbacks responsive while saving.
-
-## 6. Verify the experience
-
-Open the menu, select Example Mod, and confirm that the toggle appears. Change it, save, and restart the game. Confirm the mod restores the saved value. Check the same flow with a gamepad and with a different menu language.
-
-## 7. Finish the lifetime cleanly
-
-Close active custom pages and dialogs while their callbacks remain valid. Destroy text editors on the render callback thread. Stop new host calls, unregister the mod, and allow active callbacks to finish before releasing mod state or unloading the mod.
+Close active custom pages and dialogs while their callbacks remain valid. Destroy text editors on the render callback thread. Stop new host calls and call unregister_mod (or mod.Unregister()), which automatically removes all managed hooks and flushes and closes the mod's managed log before you release state or unload.

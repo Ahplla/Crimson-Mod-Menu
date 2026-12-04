@@ -1,7 +1,7 @@
 # Crimson Mod Menu
 <img src="src/resources/icons/cmm_mod_menu.svg" width="128px">
 
-Crimson Mod Menu brings mod settings, custom pages, radial shortcuts, and game overlays into Crimson Desert through a versioned C API and header-only C++ SDK.
+Crimson Mod Menu brings mod settings, host-managed persistence, managed logging, multi-mod safe hooking, memory scanning, radial shortcuts, custom pages, and game overlays into Crimson Desert through a versioned C API and header-only C++ SDK.
 
 ## Public headers and API locations
 
@@ -9,7 +9,7 @@ All public headers live under [include/](include):
 
 | File | Purpose |
 | --- | --- |
-| [include/crimson_mod_menu_api.h](include/crimson_mod_menu_api.h) | C ABI v1 function table (CrimsonModMenuApiV1), registration structs, control types, and CRIMSON_API_HAS feature checks |
+| [include/crimson_mod_menu_api.h](include/crimson_mod_menu_api.h) | C ABI v1 function table (CrimsonModMenuApiV1), registration structs, managed logging, memory scanner, multi-mod hooks, control types, and CRIMSON_API_HAS feature checks |
 | [include/crimson_mod_menu.hpp](include/crimson_mod_menu.hpp) | Header-only C++17+ SDK (crimson::Client, crimson::Mod, crimson::TextEditor, crimson::Item, crimson::Value) |
 | [include/crimson_mod_menu_api_query.h](include/crimson_mod_menu_api_query.h) | Host module lookup and CrimsonModMenu_GetApi resolution helpers |
 | [include/crimson_mod_menu_enable_api.h](include/crimson_mod_menu_enable_api.h) | Enable switch query and listener helpers |
@@ -19,24 +19,38 @@ A complete working reference mod is available in [tests/sample_mod/sample_mod.cp
 
 ## Quickstart
 
-1. **Include the header**: Add include/ to your include path and include crimson_mod_menu.hpp (or crimson_mod_menu_api.h for pure C).
-2. **Connect to the host**: Wait until CrimsonModMenu.asi is loaded, then call crimson::Client::Connect() (or resolve CrimsonModMenu_GetApi and request CRIMSON_MOD_MENU_API_VERSION_1).
-3. **Register your mod**: Zero-initialize CrimsonModRegistration, set abi_version = CRIMSON_MOD_SETTINGS_ABI_VERSION, struct_size = sizeof(CrimsonModRegistration), mod_id, and callbacks (get_tabs, get_tab_content, on_setting_changed, on_save_config). Leave has_homepage = 0 unless you explicitly opt in to the optional introduction tab.
-4. **Return mod-owned storage**: Keep strings, tab descriptors, section descriptors, and item arrays in persistent mod-owned storage so pointers remain valid while the host reads the query result.
-5. **Apply and persist**: Update your mod state in on_setting_changed, keep get_tab_content in sync with that state, and persist configuration in on_save_config (or use host persistence).
-6. **Shut down cleanly**: Close any active custom pages or dialogs, stop new host calls, and call Unregister() before releasing mod state or unloading.
+1. Include the header: Add include/ to your include path and include crimson_mod_menu.hpp (or crimson_mod_menu_api.h for pure C).
+2. Connect to the host: Wait until CrimsonModMenu.asi is loaded, then call crimson::Client::Connect() (or resolve CrimsonModMenu_GetApi and request CRIMSON_MOD_MENU_API_VERSION_1).
+3. Register your mod: Zero-initialize CrimsonModRegistration, set abi_version = CRIMSON_MOD_SETTINGS_ABI_VERSION, struct_size = sizeof(CrimsonModRegistration), mod_id, and callbacks. Leave has_homepage = 0 unless you explicitly opt in to the optional introduction tab.
+4. Enable host-managed services: Call EnableHostPersistence() for automatic INI saving, ConfigureLog() and LogInfo() for automatic rotated logs, and ScanAndInstallHook() or InstallHook() for multi-mod safe hooks that follow the mod enable switch.
+5. Expose settings and react to changes: Return persistent mod-owned arrays from get_tabs and get_tab_content, and update runtime state in on_setting_changed.
+6. Shut down cleanly: Close active custom pages or dialogs, stop new host calls, and call Unregister() before unloading. Unregistering automatically flushes managed logs and removes managed hooks.
 
 ## Your first mod
+
+The recommended starter uses host-managed persistence, host-managed logging, and a multi-mod safe managed hook out of the box:
 
 ```cpp
 #include "crimson_mod_menu.hpp"
 #include <atomic>
+#include <string>
 
 namespace {
 
 crimson::Client g_client;
 crimson::Mod g_mod(g_client, "example_mod");
-std::atomic<bool> g_enabled{true};
+std::atomic<bool> g_feature_enabled{true};
+
+using TargetFn = void(*)(void*, float);
+TargetFn g_orig_target = nullptr;
+CrimsonHookHandle g_target_hook = 0;
+
+void DetourTarget(void* self, float dt) {
+    if (g_feature_enabled.load()) {
+        // Apply mod behavior here before or after the original call.
+    }
+    g_orig_target(self, dt);
+}
 
 int GetTabs(const char*, CrimsonModTabList* out_tabs, void*) {
     static const CrimsonModTabDescriptor kTabs[] = {
@@ -49,14 +63,13 @@ int GetTabs(const char*, CrimsonModTabList* out_tabs, void*) {
 
 int GetTabContent(const char*, const char*, CrimsonModTabContent* out_content, void*) {
     static CrimsonModSettingItem kItems[1];
-    kItems[0] = crimson::Item(
-        CRIMSON_CONTROL_TOGGLE,
-        "OverlayEnabled",
-        "Enable overlay",
-        crimson::Value(g_enabled.load())
+    kItems[0] = crimson::Toggle(
+        "FeatureEnabled",
+        "Enable feature",
+        true,
+        "Turn the example gameplay hook on or off."
     );
-    kItems[0].default_value = crimson::Value(true);
-    kItems[0].description = "Show the overlay during gameplay.";
+    kItems[0].current_value = crimson::Value(g_feature_enabled.load());
 
     static CrimsonModSection kSections[] = {
         { "Main", "Main", kItems, 1 },
@@ -67,13 +80,11 @@ int GetTabContent(const char*, const char*, CrimsonModTabContent* out_content, v
 }
 
 void OnSettingChanged(const char*, const char* item_key, const CrimsonSettingValue* val, void*) {
-    if (std::string_view(item_key) == "OverlayEnabled" && val && val->type == CRIMSON_VALUE_BOOL) {
-        g_enabled.store(val->bool_val != 0);
+    if (std::string_view(item_key) == "FeatureEnabled" && val && val->type == CRIMSON_VALUE_BOOL) {
+        const bool enabled = val->bool_val != 0;
+        g_feature_enabled.store(enabled);
+        g_mod.LogInfo(enabled ? "Feature enabled" : "Feature disabled", "settings");
     }
-}
-
-void OnSaveConfig(const CrimsonModConfigEntry*, uint32_t, void*) {
-    // Persist g_enabled to your mod's INI or JSON file.
 }
 
 } // namespace
@@ -81,6 +92,18 @@ void OnSaveConfig(const CrimsonModConfigEntry*, uint32_t, void*) {
 void InitExampleMod() {
     if (!g_client.Connect()) return;
 
+    // 1. Configure host-managed logging (default 5-file rotation in host format).
+    g_mod.ConfigureLog(5, CRIMSON_LOG_INFO);
+
+    // 2. Enable host-managed INI persistence and restore saved values.
+    g_mod.EnableHostPersistence();
+    CrimsonSettingValue stored{};
+    std::string text;
+    if (g_mod.GetStoredValue("General", "FeatureEnabled", stored, text) && stored.type == CRIMSON_VALUE_BOOL) {
+        g_feature_enabled.store(stored.bool_val != 0);
+    }
+
+    // 3. Register settings UI with Crimson Mod Menu.
     CrimsonModRegistration reg{};
     reg.fallback_name = "Example Mod";
     reg.mod_version = "1.0.0";
@@ -88,26 +111,44 @@ void InitExampleMod() {
     reg.get_tabs = &GetTabs;
     reg.get_tab_content = &GetTabContent;
     reg.on_setting_changed = &OnSettingChanged;
-    reg.on_save_config = &OnSaveConfig;
-    g_mod.Register(reg);
+    if (!g_mod.Register(reg)) {
+        g_mod.LogError("Mod registration failed", "lifecycle");
+        return;
+    }
+
+    // 4. Scan and install a multi-mod safe hook that automatically pauses when the mod is disabled.
+    CrimsonScanRequest scan{};
+    scan.struct_size = sizeof(scan);
+    scan.scope = CRIMSON_SCAN_SCOPE_EXECUTABLE;
+    scan.pattern_ida = "48 89 5C 24 ?? 57 48 83 EC 20";
+    scan.flags = CRIMSON_SCAN_REQUIRE_UNIQUE | CRIMSON_SCAN_REQUIRE_FUNCTION_START;
+
+    CrimsonHookRequest hook{};
+    hook.struct_size = sizeof(hook);
+    hook.hook_name = "example_target";
+    hook.detour = reinterpret_cast<void*>(&DetourTarget);
+    hook.original_out = reinterpret_cast<void**>(&g_orig_target);
+    hook.flags = CRIMSON_HOOK_AUTO_DISABLE_WITH_MOD;
+
+    g_target_hook = g_mod.ScanAndInstallHook(scan, hook);
+    g_mod.LogInfo(g_target_hook ? "Example mod ready with managed hook" : "Example mod ready without hook", "lifecycle");
 }
 
 void ShutdownExampleMod() {
+    // Automatically removes managed hooks and flushes managed logs.
     g_mod.Unregister();
 }
 ```
 
-## Documentation
+## Documentation roadmap (from simple to advanced)
 
-Full documentation lives in [wiki/README.md](wiki/README.md):
+Full documentation is available online at https://dofo7777.github.io/Crimson-Mod-Menu/wiki/index.html and in [wiki/README.md](wiki/README.md) organized in order from simple to high customization (or preview locally via docsify serve wiki):
 
-- [API Quickstart](wiki/Quickstart.md)
-- [Registration](wiki/Registration.md)
-- [Controls](wiki/Controls.md)
-- [C++ Client and Helpers](wiki/Cpp.md)
-- [BSX Lua Integration](wiki/BSX-Lua.md)
-- [Radial Quick Menu](wiki/Radial-Menu.md)
-- [API Reference](wiki/Reference.md)
+1. Player guide: [Installation](wiki/Installation.md), [Usage](wiki/Usage.md), [Configuration](wiki/Configuration.md), [Callback Timeouts](wiki/Callback-Timeouts.md), [Troubleshooting](wiki/Troubleshooting.md)
+2. Quickstart and recommended host services: [API Quickstart](wiki/Quickstart.md), [Host Persistence](wiki/Host-Persistence.md), [Managed Logging](wiki/Logging.md), [Hooks and Memory Scanning](wiki/Hooks-and-Scanning.md), [Enabling Mods](wiki/Enabling-Mods.md)
+3. Settings and UI controls: [Registration](wiki/Registration.md), [Settings](wiki/Settings.md), [Controls](wiki/Controls.md), [Actions and Layout](wiki/Actions-and-Layout.md), [Bindings](wiki/Bindings.md), [Hotkey Listeners](wiki/Hotkeys.md), [Radial Quick Menu](wiki/Radial-Menu.md), [Tooltips](wiki/Tooltips.md), [Toasts](wiki/Toasts.md), [Dialogs](wiki/Dialogs.md), [Charts](wiki/Charts.md)
+4. High customization: [Updates](wiki/Updates.md), [Custom Pages and Rows](wiki/Pages.md), [Overlays](wiki/Overlays.md), [Text and Editors](wiki/Text.md), [Fonts](wiki/Fonts.md), [Audio](wiki/Audio.md), [Localization](wiki/Localization.md), [External INI Workflow](wiki/External-INI.md), [BSX Lua Integration](wiki/BSX-Lua.md)
+5. SDK, compatibility, and reference: [C++ Client and Helpers](wiki/Cpp.md), [Examples](wiki/Examples.md), [Safety](wiki/Safety.md), [Versions and Compatibility](wiki/Versions.md), [API Reference](wiki/Reference.md)
 
 ## Licensing
 

@@ -1,5 +1,6 @@
 #include "cmm_game_session.h"
 #include "cmm_log.h"
+#include "cmm_memory_scanner.h"
 #include <windows.h>
 #include <algorithm>
 #include <atomic>
@@ -12,22 +13,12 @@ namespace {
 std::atomic<GameSessionState> state{GameSessionState::Unknown};
 GameSessionContract activeContract{};
 std::uintptr_t imageBase = 0;
-struct ByteMatch { std::size_t offset; std::uint8_t value; };
-// 跨版本指令模板：保留操作码与 ModRM 约束，放开对象链位移字节并在命中后反解验证，不固定 RVA 或偏移。
-// Cross-version instruction templates: fix opcodes and ModRM while wildcarding chain displacements and capturing/validating them from the matched instructions.
-constexpr ByteMatch globalPattern[] = {
-    {0,0x48},{1,0x8b},{2,0x05},{7,0x48},{8,0x8b},{9,0x48},
-    {11,0x4c},{12,0x8d},{13,0x45},{14,0xe0},{15,0x48},{16,0x8d},{17,0x54},
-    {18,0x24},{19,0x28},{20,0x48},{21,0x8b},{22,0x89},{23,0xf0},{24,0},{25,0},{26,0},{27,0xe8},{32,0x90}
-};
-constexpr ByteMatch accessorPattern[] = {
-    {0,0x48},{1,0x89},{2,0x5c},{3,0x24},{4,0x18},{5,0x48},{6,0x89},{7,0x54},
-    {8,0x24},{9,0x10},{10,0x55},{11,0x56},{12,0x57},{13,0x41},{14,0x56},{15,0x41},
-    {16,0x57},{17,0x48},{18,0x83},{19,0xec},{20,0x50},
-    {0x23,0x48},{0x24,0x8b},{0x25,0x79},
-    {0xeb,0x49},{0xec,0x8b},{0xed,0x46},
-    {0xef,0x4c},{0xf0,0x8b},{0xf1,0xb0}
-};
+// 跨版本指令模板（IDA 模式）：保留操作码与 ModRM 约束，放开对象链位移字节并在命中后反解验证，不固定 RVA 或偏移。
+// Cross-version instruction templates (IDA pattern): fix opcodes and ModRM while wildcarding chain displacements and capturing/validating them from matched instructions.
+constexpr const char* kGlobalPatternIda =
+    "48 8B 05 ?? ?? ?? ?? 48 8B 48 ?? 4C 8D 45 E0 48 8D 54 24 28 48 8B 89 F0 00 00 00 E8 ?? ?? ?? ?? 90";
+constexpr const char* kAccessorPrologueIda =
+    "48 89 5C 24 18 48 89 54 24 10 55 56 57 41 56 41 57 48 83 EC 50";
 bool ReadPointer(std::uintptr_t address, std::uintptr_t& value) {
     SIZE_T copied = 0;
     return address && ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(address), &value, sizeof(value), &copied) && copied == sizeof(value);
@@ -45,71 +36,96 @@ bool ValidOffset(std::size_t offset) noexcept {
 
 bool FindGameSessionContract(const std::uint8_t* image, std::size_t size, GameSessionContract& out) {
     out = {};
-    const auto copy = [&](std::size_t offset, auto& value) {
-        if (!image || offset > size || sizeof(value) > size - offset) return false;
-        std::memcpy(&value, image + offset, sizeof(value));
+    const scanner::ImageView view = scanner::OpenMemoryImage(image, size);
+    if (!view || view.size != size) return false;
+
+    const auto copy = [&](const std::uint8_t* ptr, auto& value) {
+        if (!ptr || ptr < view.base) return false;
+        const auto offset = static_cast<std::size_t>(ptr - view.base);
+        if (offset > view.size || sizeof(value) > view.size - offset) return false;
+        std::memcpy(&value, ptr, sizeof(value));
         return true;
     };
-    IMAGE_DOS_HEADER dos{};
-    IMAGE_NT_HEADERS64 nt{};
-    if (!copy(0, dos) || dos.e_magic != IMAGE_DOS_SIGNATURE || dos.e_lfanew < sizeof(dos) ||
-        !copy(static_cast<std::size_t>(dos.e_lfanew), nt) || nt.Signature != IMAGE_NT_SIGNATURE ||
-        nt.FileHeader.Machine != IMAGE_FILE_MACHINE_AMD64 || nt.OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC ||
-        nt.OptionalHeader.SizeOfImage != size || nt.FileHeader.SizeOfOptionalHeader != sizeof(IMAGE_OPTIONAL_HEADER64) ||
-        nt.FileHeader.NumberOfSections == 0 || nt.FileHeader.NumberOfSections > 96) return false;
-    const std::size_t table = dos.e_lfanew + sizeof(DWORD) + sizeof(IMAGE_FILE_HEADER) + nt.FileHeader.SizeOfOptionalHeader;
-    const auto sectionAt = [&](unsigned index, IMAGE_SECTION_HEADER& section) {
-        return copy(table + index * sizeof(section), section) && section.VirtualAddress <= size &&
-            section.Misc.VirtualSize <= size - section.VirtualAddress;
-    };
-    const auto unique = [&](std::span<const ByteMatch> pattern) {
-        std::size_t found = 0;
-        const auto required = pattern.back().offset + 1;
-        for (unsigned i = 0; i < nt.FileHeader.NumberOfSections; ++i) {
-            IMAGE_SECTION_HEADER section{};
-            if (!sectionAt(i, section)) return std::size_t{0};
-            if (!(section.Characteristics & IMAGE_SCN_MEM_EXECUTE) || section.Misc.VirtualSize < required) continue;
-            const auto end = std::size_t(section.VirtualAddress) + section.Misc.VirtualSize - required + 1;
-            for (std::size_t pos = section.VirtualAddress; pos < end; ++pos) {
-                if (image[pos] != pattern[0].value || image[pos+1] != pattern[1].value || image[pos+2] != pattern[2].value) continue;
-                if (std::all_of(pattern.begin(), pattern.end(), [&](auto item) { return image[pos+item.offset] == item.value; })) {
-                    if (found) return std::size_t{0};
-                    found = pos;
-                }
-            }
+
+    // 使用统一抽象扫描引擎定位唯一全局槽引用指令，并在存在 .pdata 时校验其位于合法函数内。
+    // Locate the unique global-slot reference via the unified scanner and verify it lies inside a valid .pdata function when present.
+    const std::uint8_t* const globalHit = scanner::FindUniqueCodePattern(view, kGlobalPatternIda);
+    if (!globalHit) return false;
+    const bool hasPdata = scanner::HasExceptionDirectory(view);
+    if (hasPdata && !scanner::FindContainingFunction(view, globalHit)) return false;
+
+    // 定位本地角色访问函数：在可执行节中验证序言 + 内部三条对象链读取指令唯一匹配，并校验 .pdata 函数入口边界。
+    // Locate the local-actor accessor: require a unique match of prologue plus the three chain loads, and verify the .pdata function start.
+    const std::uint8_t* accessorHit = nullptr;
+    std::uint32_t accessorMatches = 0;
+    const auto* sections = IMAGE_FIRST_SECTION(view.headers);
+    for (std::uint16_t i = 0; i < view.headers->FileHeader.NumberOfSections && accessorMatches < 2; ++i) {
+        const IMAGE_SECTION_HEADER& sec = sections[i];
+        const std::size_t secSize = static_cast<std::size_t>(sec.Misc.VirtualSize);
+        if ((sec.Characteristics & IMAGE_SCN_MEM_EXECUTE) == 0 || secSize < 0xf6u ||
+            sec.VirtualAddress >= view.size || secSize > view.size - sec.VirtualAddress) {
+            continue;
         }
-        return found;
-    };
-    const auto global = unique(globalPattern);
-    const auto accessor = unique(accessorPattern);
-    if (!global || !accessor) return false;
-    std::int32_t displacement = 0;
-    if (!copy(global + 3, displacement)) return false;
-    const auto target = static_cast<std::int64_t>(global) + 7 + displacement;
-    if (target <= 0 || target % alignof(void*) || static_cast<std::uint64_t>(target) > size - sizeof(void*)) return false;
-    // 从命中指令反解对象链偏移（manager / activeUser / actor），并校验三者一致且对齐。
-    // Capture the chain offsets (manager, activeUser, actor) directly from matched instructions and validate alignment/bounds.
-    std::uint8_t managerDisp = 0, activeUserDisp1 = 0, activeUserDisp2 = 0;
-    std::uint32_t actorDisp = 0;
-    if (!copy(global + 10, managerDisp) ||
-        !copy(accessor + 0x26, activeUserDisp1) ||
-        !copy(accessor + 0xee, activeUserDisp2) ||
-        !copy(accessor + 0xf2, actorDisp)) return false;
-    if (activeUserDisp1 != activeUserDisp2 ||
-        !ValidOffset(managerDisp) || !ValidOffset(activeUserDisp1) || !ValidOffset(actorDisp)) return false;
-    for (unsigned i = 0; i < nt.FileHeader.NumberOfSections; ++i) {
-        IMAGE_SECTION_HEADER section{};
-        if (!sectionAt(i, section)) return false;
-        if ((section.Characteristics & IMAGE_SCN_MEM_WRITE) && !(section.Characteristics & IMAGE_SCN_MEM_EXECUTE) &&
-            target >= section.VirtualAddress && target + sizeof(void*) <= std::uint64_t(section.VirtualAddress) + section.Misc.VirtualSize) {
-            out.slot = static_cast<std::size_t>(target);
-            out.managerOffset = managerDisp;
-            out.activeUserOffset = activeUserDisp1;
-            out.actorOffset = actorDisp;
-            return true;
+        const std::uint8_t* const secBegin = view.base + sec.VirtualAddress;
+        const std::uint8_t* const secEnd = secBegin + secSize;
+        if (!scanner::IsReadableMemory(secBegin, secSize)) continue;
+
+        CrimsonScanRequest req{};
+        req.struct_size = sizeof(req);
+        req.scope = CRIMSON_SCAN_SCOPE_ADDRESS_RANGE;
+        req.range_start = const_cast<std::uint8_t*>(secBegin);
+        req.range_end = const_cast<std::uint8_t*>(secEnd);
+        req.pattern_ida = kAccessorPrologueIda;
+
+        void* candidates[64]{};
+        CrimsonScanResult res{};
+        res.struct_size = sizeof(res);
+        res.out_matches = candidates;
+        res.max_matches = 64;
+        if (!scanner::ScanPattern(&req, &res)) continue;
+        for (std::uint32_t k = 0; k < res.returned_matches; ++k) {
+            const auto* p = static_cast<const std::uint8_t*>(candidates[k]);
+            if (p + 0xf6u > secEnd) continue;
+            if (p[0x23] != 0x48 || p[0x24] != 0x8b || p[0x25] != 0x79 ||
+                p[0xeb] != 0x49 || p[0xec] != 0x8b || p[0xed] != 0x46 ||
+                p[0xef] != 0x4c || p[0xf0] != 0x8b || p[0xf1] != 0xb0) {
+                continue;
+            }
+            if (hasPdata) {
+                const scanner::CodeRange fn = scanner::FunctionRangeAt(view, p);
+                if (!fn || p + 0xf6u > fn.end) continue;
+            }
+            accessorHit = p;
+            ++accessorMatches;
+            if (accessorMatches >= 2) break;
         }
     }
-    return false;
+    if (accessorMatches != 1 || !accessorHit) return false;
+
+    // 解析全局指针槽并校验其对齐且落在映像可写非可执行数据节中。
+    // Resolve the global pointer slot and verify it is pointer-aligned inside a writable non-executable data section.
+    const std::uint8_t* const targetPtr = scanner::ResolveRipRelative(globalHit, 3, 7);
+    if (!targetPtr || targetPtr <= view.base) return false;
+    const auto targetRva = static_cast<std::size_t>(targetPtr - view.base);
+    if ((targetRva % alignof(void*)) != 0 || targetRva > view.size - sizeof(void*)) return false;
+    if (!scanner::IsWritableImageDataRange(view, targetPtr, sizeof(void*))) return false;
+
+    // 从命中指令反解对象链偏移（manager / activeUser / actor），并校验三者一致且对齐。
+    // Capture the chain offsets (manager, activeUser, actor) directly from matched instructions and validate alignment and bounds.
+    std::uint8_t managerDisp = 0, activeUserDisp1 = 0, activeUserDisp2 = 0;
+    std::uint32_t actorDisp = 0;
+    if (!copy(globalHit + 10, managerDisp) ||
+        !copy(accessorHit + 0x26, activeUserDisp1) ||
+        !copy(accessorHit + 0xee, activeUserDisp2) ||
+        !copy(accessorHit + 0xf2, actorDisp)) return false;
+    if (activeUserDisp1 != activeUserDisp2 ||
+        !ValidOffset(managerDisp) || !ValidOffset(activeUserDisp1) || !ValidOffset(actorDisp)) return false;
+
+    out.slot = targetRva;
+    out.managerOffset = managerDisp;
+    out.activeUserOffset = activeUserDisp1;
+    out.actorOffset = actorDisp;
+    return true;
 }
 
 std::size_t FindGameSessionSlot(const std::uint8_t* image, std::size_t size) {

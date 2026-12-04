@@ -33,7 +33,8 @@
 | Dialog creation returns 0 | Check registration, populated message, and outstanding request capacity |
 | Game font copy returns 0 | Keep a valid font meanwhile and retry with sufficient family capacity when font state is ready |
 | A callback crashes during teardown | Review state ownership, active callbacks, render cleanup, and unload ordering in [Safety](Safety.md) |
+| A scan or hook fails to install | Verify pattern uniqueness, .pdata function boundaries, and inspect existing hooks via list_target_hooks, inspect_target_detour, and get_hook_diagnostics in [Hooks and Memory Scanning](Hooks-and-Scanning.md) |
 
 ## Useful diagnostic information
 
-Record the product version, API version, participating mod version, relevant operation, return value, active input device, and a short reproduction sequence. For rendering issues, include display resolution and SDR or HDR mode. For persistence issues, include the setting key, the before and after values, and the point where Save was requested.
+Record the product version, API version, participating mod version, relevant operation, return value, active input device, and a short reproduction sequence. Attach the newest host session log, CrimsonModMenu-crash.log, and the mod's latest log under CrimsonModMenu.logs. For rendering issues, include display resolution and SDR or HDR mode. For persistence issues, include the setting key, the before and after values, and the point where Save was requested.

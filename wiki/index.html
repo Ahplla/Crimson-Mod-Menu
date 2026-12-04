@@ -1,0 +1,495 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>Crimson Mod Menu Documentation</title>
+  <meta name="description" content="Official documentation for Crimson Mod Menu: player guide, mod author quickstart, managed services, API reference, and compatibility.">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, minimum-scale=1.0">
+  <link rel="icon" type="image/svg+xml" href="./logo.svg">
+
+  <!-- Docsify 5.1.0 核心主题与暗色扩展主题 -->
+  <!-- Docsify 5.1.0 core theme and dark addon stylesheet -->
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/docsify@5.1.0/dist/themes/core.min.css">
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/docsify@5.1.0/dist/themes/addons/core-dark.min.css">
+
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Vollkorn:wght@400;600;700&display=swap">
+
+  <style>
+    /* 纯色暗炭背景 + 金色标题配色与游戏字体阴影（无额外图片或音频依赖） */
+    /* Clean solid charcoal backdrop + gold headings and text shadow palette (zero extra texture or audio assets) */
+    :root {
+      --cd-gold: #f9d598;
+      --cd-yellow: #ffd292;
+      --cd-underline: #ffd871;
+      --cd-beige: #ffe7c2;
+      --cd-white: #f6f0f0;
+      --cd-white-soft: rgba(246, 240, 240, 0.74);
+      --cd-dim: #acacac;
+      --cd-backdrop: #171717;
+      --cd-slot: #252423;
+      --cd-track: #1c1b1a;
+      --cd-well: #161513;
+      --cd-trough: #101010;
+      --cd-border: rgba(246, 240, 240, 0.16);
+      --cd-scroll-track: rgba(229, 210, 201, 0.20);
+      --cd-shadow: #181818;
+
+      --color-bg: var(--cd-backdrop);
+      --color-text: var(--cd-white);
+      --theme-color: var(--cd-gold);
+      --strong-color: var(--cd-beige);
+      --heading-color: var(--cd-gold);
+      --blockquote-color: var(--cd-dim);
+      --blockquote-border-color: var(--cd-gold);
+      --blockquote-border-width: 0 0 0 2px;
+      --border-color: var(--cd-border);
+      --border-radius: 0;
+      --font-family: 'Segoe UI', 'Microsoft YaHei', system-ui, -apple-system, sans-serif;
+      --font-family-display: 'Vollkorn', Georgia, 'Noto Serif SC', serif;
+      --font-family-mono: 'Cascadia Code', Consolas, ui-monospace, monospace;
+      --font-size: 16px;
+      --line-height: 1.65;
+      --content-max-width: 82ch;
+
+      --link-color: var(--cd-yellow);
+      --link-color-hover: var(--cd-underline);
+      --link-underline-color: rgba(249, 213, 152, 0.35);
+      --link-underline-color-hover: var(--cd-gold);
+      --link-underline-thickness: 1px;
+
+      --sidebar-width: 300px;
+      --sidebar-bg: #151413;
+      --sidebar-border-color: var(--cd-border);
+      --sidebar-color: var(--cd-white-soft);
+      --sidebar-link-color: var(--cd-white-soft);
+      --sidebar-link-color-active: var(--cd-underline);
+      --sidebar-group-title-color: var(--cd-gold);
+      --sidebar-name-color: var(--cd-gold);
+      --sidebar-name-font-family: var(--font-family-display);
+      --sidebar-toggle-bg: var(--cd-slot);
+      --sidebar-toggle-bg-hover: var(--cd-gold);
+      --sidebar-toggle-color: var(--cd-beige);
+      --sidebar-toggle-color-hover: var(--cd-trough);
+
+      --code-bg: var(--cd-slot);
+      --code-color: var(--cd-beige);
+      --codeblock-bg: #131211;
+      --codeblock-color: var(--cd-white);
+      --codeblock-comment: #7c7a76;
+      --codeblock-function: #f9d598;
+      --codeblock-keyword: #e8836b;
+      --codeblock-operator: #ffd292;
+      --codeblock-property: #ffe7c2;
+      --codeblock-punctuation: #acacac;
+      --codeblock-selector: #d8c39b;
+      --codeblock-tag: #e8836b;
+      --codeblock-variable: #f19408;
+
+      --form-element-bg: var(--cd-well);
+      --form-element-border-color: var(--cd-border);
+      --form-element-color: var(--cd-white);
+
+      --button-bg: var(--cd-slot);
+      --button-color: var(--cd-gold);
+      --table-row-alt-bg: rgba(37, 36, 35, 0.45);
+      --mark-bg: rgba(249, 213, 152, 0.25);
+      --mark-color: var(--cd-beige);
+    }
+
+    ::selection {
+      background: rgba(241, 148, 8, 0.35);
+      color: #ffffff;
+    }
+
+    body {
+      background-color: var(--cd-backdrop);
+      color: var(--cd-white);
+      text-shadow: 1px 1px 1px var(--cd-shadow);
+      scrollbar-width: thin;
+      scrollbar-color: var(--cd-white) var(--cd-scroll-track);
+    }
+
+    /* 简洁游戏风纯色滚动条：1px 中心轨道与 5px 滑块 */
+    /* Clean solid game-styled scrollbar: 1px center track hairline and 5px thumb */
+    ::-webkit-scrollbar {
+      width: 13px;
+      height: 13px;
+    }
+
+    ::-webkit-scrollbar-track {
+      background: linear-gradient(
+        to right,
+        transparent 6px,
+        var(--cd-scroll-track) 6px,
+        var(--cd-scroll-track) 7px,
+        transparent 7px
+      );
+    }
+
+    ::-webkit-scrollbar-track:horizontal {
+      background: linear-gradient(
+        to bottom,
+        transparent 6px,
+        var(--cd-scroll-track) 6px,
+        var(--cd-scroll-track) 7px,
+        transparent 7px
+      );
+    }
+
+    ::-webkit-scrollbar-thumb {
+      background-color: rgba(246, 240, 240, 0.72);
+      border: 4px solid transparent;
+      background-clip: padding-box;
+      border-radius: 0;
+    }
+
+    ::-webkit-scrollbar-thumb:hover,
+    ::-webkit-scrollbar-thumb:active {
+      background-color: var(--cd-gold);
+    }
+
+    ::-webkit-scrollbar-corner {
+      background: transparent;
+    }
+
+    .sidebar {
+      background-color: #151413;
+      border-right: 1px solid var(--cd-border);
+      scrollbar-width: thin;
+      scrollbar-color: var(--cd-white) var(--cd-scroll-track);
+    }
+
+    .sidebar .app-name {
+      margin: 14px 16px 8px;
+    }
+
+    .cd-brand-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .cd-brand-main {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      min-width: 0;
+    }
+
+    .cd-brand-logo {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      flex: 0 0 auto;
+      border: none;
+      background: transparent;
+      padding: 0;
+      opacity: 0.92;
+      transition: opacity 0.15s ease;
+    }
+
+    .cd-brand-logo:hover {
+      opacity: 1;
+    }
+
+    .cd-brand-logo img {
+      display: block;
+      width: 32px;
+      height: 32px;
+    }
+
+    .cd-brand-title {
+      font-family: var(--font-family-display);
+      font-size: 1.05rem;
+      font-weight: 600;
+      letter-spacing: 0.02em;
+      color: var(--cd-gold) !important;
+      text-shadow: 2px 2px 1px var(--cd-shadow);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .cd-brand-links {
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      flex: 0 0 auto;
+    }
+
+    .cd-icon-link {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      border: none;
+      background: transparent;
+      padding: 0;
+      color: var(--cd-white-soft) !important;
+      transition: color 0.15s ease;
+    }
+
+    .cd-icon-link:hover {
+      color: var(--cd-gold) !important;
+    }
+
+    .cd-icon-link svg {
+      width: 20px;
+      height: 20px;
+      fill: currentColor;
+      display: block;
+    }
+
+    .sidebar-nav > ul > li > p,
+    .sidebar-nav > ul > li > strong {
+      font-family: var(--font-family-display);
+      color: var(--cd-gold);
+      font-size: 1.02rem;
+      letter-spacing: 0.02em;
+      text-shadow: 2px 2px 1px var(--cd-shadow);
+      margin-top: 1.15em;
+      padding-bottom: 0.25em;
+      border-bottom: 1px solid rgba(249, 213, 152, 0.25);
+    }
+
+    .sidebar-nav a {
+      border-left: 2px solid transparent;
+      padding-left: 8px;
+      border-radius: 0px;
+      transition: color 0.15s ease, background-color 0.15s ease, border-color 0.15s ease;
+    }
+
+    .sidebar-nav a:hover {
+      color: var(--cd-gold) !important;
+      background-color: rgba(249, 213, 152, 0.07);
+      border-left-color: rgba(249, 213, 152, 0.65);
+    }
+
+    .sidebar-nav li.active > a {
+      color: var(--cd-underline) !important;
+      font-weight: bold;
+      text-shadow: 2px 2px 1px var(--cd-shadow);
+      border-left-color: var(--cd-underline);
+      background-color: rgba(249, 213, 152, 0.12);
+    }
+
+    .search {
+      border-bottom: 1px solid var(--cd-border) !important;
+      padding: 12px 14px !important;
+    }
+
+    .search input[type="search"],
+    .search .input-wrap input {
+      background-color: var(--cd-well) !important;
+      color: var(--cd-white) !important;
+      border: 1px solid var(--cd-border) !important;
+      border-radius: 0px !important;
+    }
+
+    .search input[type="search"]:focus,
+    .search .input-wrap input:focus {
+      border-color: var(--cd-gold) !important;
+      outline: none !important;
+    }
+
+    /* 正文金色标题与阴影 */
+    /* Gold content headings with subtle shadow */
+    .markdown-section h1,
+    .markdown-section h2,
+    .markdown-section h3,
+    .markdown-section h4 {
+      font-family: var(--font-family-display);
+      color: var(--cd-gold);
+      text-shadow: 2px 2px 1px var(--cd-shadow);
+      letter-spacing: 0.015em;
+    }
+
+    .markdown-section h1 {
+      color: var(--cd-beige);
+      padding-bottom: 0.35em;
+      border-bottom: 1px solid rgba(249, 213, 152, 0.35);
+    }
+
+    .markdown-section h2 {
+      padding-bottom: 0.28em;
+      border-bottom: 1px solid var(--cd-border);
+    }
+
+    .markdown-section h3 {
+      color: var(--cd-yellow);
+    }
+
+    .markdown-section strong {
+      color: var(--cd-beige);
+      text-shadow: 2px 2px 1px var(--cd-shadow);
+    }
+
+    .markdown-section hr {
+      height: 1px;
+      border: none;
+      background-color: var(--cd-border);
+      margin: 2em 0;
+    }
+
+    .markdown-section table {
+      display: table;
+      width: 100%;
+      border-collapse: collapse;
+      border: 1px solid var(--cd-border);
+      background-color: var(--cd-well);
+    }
+
+    .markdown-section th {
+      font-family: var(--font-family-display);
+      color: var(--cd-beige);
+      background-color: var(--cd-slot);
+      border-bottom: 1px solid rgba(249, 213, 152, 0.35);
+      text-shadow: 2px 2px 1px var(--cd-shadow);
+      font-weight: 600;
+    }
+
+    .markdown-section th,
+    .markdown-section td {
+      border: 1px solid rgba(246, 240, 240, 0.10);
+      padding: 8px 12px;
+    }
+
+    .markdown-section tr:hover td {
+      background-color: rgba(241, 233, 218, 0.04);
+    }
+
+    .markdown-section pre {
+      background-color: #131211 !important;
+      border: 1px solid rgba(249, 213, 152, 0.18);
+      border-left: 2px solid rgba(249, 213, 152, 0.55);
+      border-radius: 3px;
+    }
+
+    .markdown-section pre > code {
+      background: transparent !important;
+      text-shadow: none;
+    }
+
+    .markdown-section :not(pre) > code {
+      background: var(--cd-slot);
+      color: var(--cd-beige);
+      border: 1px solid rgba(246, 240, 240, 0.12);
+      border-radius: 2px;
+      padding: 0.12em 0.4em;
+    }
+
+    .docsify-copy-code-button {
+      background-color: var(--cd-slot) !important;
+      color: var(--cd-gold) !important;
+      border: 1px solid rgba(249, 213, 152, 0.35) !important;
+      font-size: 12px !important;
+    }
+
+    .docsify-pagination-container {
+      border-top: 1px solid var(--cd-border) !important;
+      margin-top: 3rem !important;
+      padding-top: 1.5rem !important;
+    }
+
+    .pagination-item:not(:last-child) a .pagination-item-label,
+    .pagination-item:not(:last-child) a .pagination-item-title,
+    .pagination-item:not(:last-child) a .pagination-item-subtitle {
+      opacity: 0.85 !important;
+    }
+
+    .pagination-item-label,
+    .pagination-item-subtitle {
+      color: var(--cd-dim) !important;
+      font-size: 0.85em !important;
+    }
+
+    .pagination-item-title {
+      font-family: var(--font-family-display);
+      color: var(--cd-gold) !important;
+      text-shadow: 2px 2px 1px var(--cd-shadow);
+    }
+
+    .pagination-item a:hover .pagination-item-title {
+      color: var(--cd-underline) !important;
+    }
+  </style>
+</head>
+<body>
+  <div id="app">Loading Crimson Mod Menu documentation...</div>
+
+  <script>
+    window.$docsify = {
+      name: 'Crimson Mod Menu',
+      logo: './logo.svg',
+      homepage: 'README.md',
+      loadSidebar: '_sidebar.md',
+      subMaxLevel: 3,
+      auto2top: true,
+      relativePath: true,
+      notFoundPage: false,
+      search: {
+        maxAge: 86400000,
+        paths: 'auto',
+        placeholder: 'Search documentation...',
+        noData: 'No matching pages found.',
+        depth: 4
+      },
+      pagination: {
+        previousText: 'Previous',
+        nextText: 'Next',
+        crossChapter: true,
+        crossChapterText: true
+      },
+      copyCode: {
+        buttonText: 'Copy',
+        errorText: 'Copy failed',
+        successText: 'Copied'
+      },
+      plugins: [
+       function (hook) {
+          function mountBrandBar() {
+            const appNameEl = document.querySelector('.sidebar .app-name');
+            if (!appNameEl || appNameEl.querySelector('.cd-brand-bar')) return;
+            appNameEl.innerHTML =
+              '<div class="cd-brand-bar">' +
+                '<div class="cd-brand-main">' +
+                  '<a class="cd-brand-logo" href="https://www.nexusmods.com/crimsondesert/mods/4701" target="_blank" rel="noopener noreferrer" title="Crimson Mod Menu on Nexus Mods" aria-label="Crimson Mod Menu on Nexus Mods">' +
+                    '<img src="./logo.svg" alt="Crimson Mod Menu">' +
+                  '</a>' +
+                  '<a class="cd-brand-title" href="#/">Crimson Mod Menu</a>' +
+                '</div>' +
+                '<div class="cd-brand-links">' +
+                  '<a class="cd-icon-link" href="https://github.com/dofo7777/Crimson-Mod-Menu" target="_blank" rel="noopener noreferrer" title="GitHub Repository" aria-label="GitHub Repository">' +
+                    '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0 0 16 8c0-4.42-3.58-8-8-8Z"/></svg>' +
+                  '</a>' +
+                  '<a class="cd-icon-link" href="https://discord.gg/ddgbFyhcxB" target="_blank" rel="noopener noreferrer" title="Discord Community" aria-label="Discord Community">' +
+                    '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20.317 4.37a19.791 19.791 0 0 0-4.885-1.515.074.074 0 0 0-.079.037c-.21.375-.444.864-.608 1.25a18.27 18.27 0 0 0-5.487 0 12.64 12.64 0 0 0-.617-1.25.077.077 0 0 0-.079-.037A19.736 19.736 0 0 0 3.677 4.37a.07.07 0 0 0-.032.027C.533 9.046-.32 13.58.099 18.057a.082.082 0 0 0 .031.057 19.9 19.9 0 0 0 5.993 3.03.078.078 0 0 0 .084-.028 14.09 14.09 0 0 0 1.226-1.994.076.076 0 0 0-.041-.106 13.107 13.107 0 0 1-1.872-.892.077.077 0 0 1-.008-.128 10.2 10.2 0 0 0 .372-.292.074.074 0 0 1 .077-.01c3.928 1.793 8.18 1.793 12.062 0a.074.074 0 0 1 .078.01c.12.098.246.198.373.292a.077.077 0 0 1-.006.127 12.299 12.299 0 0 1-1.873.892.077.077 0 0 0-.041.107c.36.698.772 1.362 1.225 1.993a.076.076 0 0 0 .084.028 19.839 19.839 0 0 0 6.002-3.03.077.077 0 0 0 .032-.054c.5-5.177-.838-9.674-3.549-13.66a.061.061 0 0 0-.031-.028ZM8.02 15.33c-1.183 0-2.157-1.085-2.157-2.419 0-1.333.956-2.419 2.157-2.419 1.21 0 2.176 1.096 2.157 2.42 0 1.333-.956 2.418-2.157 2.418Zm7.975 0c-1.183 0-2.157-1.085-2.157-2.419 0-1.333.955-2.419 2.157-2.419 1.21 0 2.176 1.096 2.157 2.42 0 1.333-.946 2.418-2.157 2.418Z"/></svg>' +
+                  '</a>' +
+                '</div>' +
+              '</div>';
+          }
+          hook.mounted(mountBrandBar);
+          hook.doneEach(mountBrandBar);
+        }
+      ]
+    };
+  </script>
+
+  <!-- Docsify 5.1.0 核心与插件脚本 -->
+  <!-- Docsify 5.1.0 core and plugin scripts -->
+  <script src="https://cdn.jsdelivr.net/npm/docsify@5.1.0/dist/docsify.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/docsify@5.1.0/dist/plugins/search.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/docsify-copy-code@3.0.2/dist/docsify-copy-code.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/docsify-pagination@2.10.1/dist/docsify-pagination.min.js"></script>
+
+  <!-- Prism 1.30.0 语法高亮（C、C++、Lua、INI、PowerShell） -->
+  <!-- Prism 1.30.0 syntax highlighting grammars (C, C++, Lua, INI, PowerShell) -->
+  <script src="https://cdn.jsdelivr.net/npm/prismjs@1.30.0/components/prism-c.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/prismjs@1.30.0/components/prism-cpp.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/prismjs@1.30.0/components/prism-lua.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/prismjs@1.30.0/components/prism-ini.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/prismjs@1.30.0/components/prism-powershell.min.js"></script>
+</body>
+</html>

@@ -1,0 +1,833 @@
+// 宿主托管的多模组安全 Hook 实现：W^X 跳板池、目标链原子重排、内联/虚表槽/导出/RTTI/扫描挂钩与模组启停联动
+// Host-managed multi-mod safe hook implementation: W^X relay thunk pool, atomic target chain relinking, inline/vtable/export/RTTI/scan hooks, and mod-enable sync
+#include "cmm_managed_hooks.h"
+#include "cmm_function_hooks.h"
+#include "../../core/cmm_log.h"
+#include "../../core/cmm_memory_scanner.h"
+#include "../../mod_discovery/cmm_control_values.h"
+#include "../../mod_discovery/cmm_registry.h"
+
+#include "MinHook.h"
+
+#include <windows.h>
+
+#include <algorithm>
+#include <cstring>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace cmm::hook {
+namespace {
+
+// 合法的 Hook 请求标志位掩码
+// Mask of valid hook request flags
+constexpr std::uint32_t kValidHookFlags =
+    CRIMSON_HOOK_CREATE_DISABLED |
+    CRIMSON_HOOK_VTABLE_SLOT |
+    CRIMSON_HOOK_REJECT_PREEXISTING_DETOUR |
+    CRIMSON_HOOK_ALLOW_NON_EXECUTABLE_TARGET |
+    CRIMSON_HOOK_AUTO_DISABLE_WITH_MOD;
+
+// 单个 8KB W^X 跳板页块可容纳的跳板槽数量（4KB 只读可执行代码页 + 4KB 可读写指针表页）
+// Number of relay slots per 8 KB W^X slab (4 KB RX code page + 4 KB RW pointer page)
+constexpr std::size_t kRelaysPerSlab = 256;
+constexpr std::size_t kRelayCodeStride = 16;
+constexpr std::size_t kPageBytes = 4096;
+
+// 单个 W^X 原子跳板槽：code 位于 RX 页，target_slot 位于 RW 页且 8 字节对齐
+// Single W^X atomic relay slot: code lives in the RX page, target_slot lives in the RW page (8-byte aligned)
+struct RelaySlot {
+    void* code = nullptr;
+    void* volatile* target_slot = nullptr;
+
+    explicit operator bool() const noexcept { return code != nullptr && target_slot != nullptr; }
+
+    void SetTarget(void* target) const noexcept {
+        if (target_slot) {
+            InterlockedExchangePointer(target_slot, target);
+        }
+    }
+};
+
+// W^X 跳板页块池：仅在宿主关闭时释放页面，确保在途线程不会踏入已释放代码页
+// W^X relay slab pool: slabs are released only at host shutdown so in-flight threads never execute freed code pages
+class RelayPool {
+public:
+    RelaySlot Allocate() {
+        if (!free_slots_.empty()) {
+            const RelaySlot slot = free_slots_.back();
+            free_slots_.pop_back();
+            return slot;
+        }
+        auto* base = static_cast<std::uint8_t*>(
+            VirtualAlloc(nullptr, kPageBytes * 2, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+        if (!base) return {};
+
+        std::memset(base, 0xCC, kPageBytes);
+        std::memset(base + kPageBytes, 0, kPageBytes);
+        for (std::size_t i = 0; i < kRelaysPerSlab; ++i) {
+            std::uint8_t* slotCode = base + i * kRelayCodeStride;
+            const std::int32_t disp = static_cast<std::int32_t>(
+                (kPageBytes + i * sizeof(void*)) - (i * kRelayCodeStride + 6));
+            slotCode[0] = 0xFF;
+            slotCode[1] = 0x25;
+            std::memcpy(slotCode + 2, &disp, sizeof(disp));
+        }
+
+        DWORD oldProtect = 0;
+        if (!VirtualProtect(base, kPageBytes, PAGE_EXECUTE_READ, &oldProtect)) {
+            VirtualFree(base, 0, MEM_RELEASE);
+            return {};
+        }
+        FlushInstructionCache(GetCurrentProcess(), base, kPageBytes);
+        slabs_.push_back(base);
+
+        free_slots_.reserve(free_slots_.size() + kRelaysPerSlab);
+        for (std::size_t i = kRelaysPerSlab; i > 0; --i) {
+            const std::size_t idx = i - 1;
+            RelaySlot s;
+            s.code = base + idx * kRelayCodeStride;
+            s.target_slot = reinterpret_cast<void* volatile*>(base + kPageBytes + idx * sizeof(void*));
+            free_slots_.push_back(s);
+        }
+        const RelaySlot out = free_slots_.back();
+        free_slots_.pop_back();
+        return out;
+    }
+
+    void ReleaseAllSlabs() {
+        free_slots_.clear();
+        for (std::uint8_t* slab : slabs_) {
+            VirtualFree(slab, 0, MEM_RELEASE);
+        }
+        slabs_.clear();
+    }
+
+private:
+    std::vector<std::uint8_t*> slabs_;
+    std::vector<RelaySlot> free_slots_;
+};
+
+// 目标链键：区分内联函数地址与虚表槽地址
+// Target chain key: distinguishes inline function targets from vtable slot targets
+struct TargetKey {
+    void* target = nullptr;
+    bool is_vtable_slot = false;
+
+    bool operator==(const TargetKey& other) const noexcept {
+        return target == other.target && is_vtable_slot == other.is_vtable_slot;
+    }
+};
+
+struct TargetKeyHash {
+    std::size_t operator()(const TargetKey& k) const noexcept {
+        return std::hash<std::uintptr_t>{}(reinterpret_cast<std::uintptr_t>(k.target)) ^
+               (k.is_vtable_slot ? 0x9e3779b97f4a7c15ull : 0ull);
+    }
+};
+
+// 单个模组安装的 Hook 节点
+// A single mod-owned hook node within a target chain
+struct ManagedHookNode {
+    CrimsonHookHandle handle = 0;
+    std::uint64_t seq = 0;
+    std::string mod_id;
+    std::string hook_name;
+    TargetKey key{};
+    void* detour = nullptr;
+    void** original_out = nullptr;
+    std::int32_t priority = 0;
+    std::uint32_t flags = 0;
+    bool user_enabled = false;
+    bool mod_enabled = true;
+    RelaySlot next_relay{};
+
+    bool IsEffectivelyEnabled() const noexcept {
+        if (!user_enabled) return false;
+        if ((flags & CRIMSON_HOOK_AUTO_DISABLE_WITH_MOD) != 0 && !mod_enabled) return false;
+        return true;
+    }
+};
+
+// 单个目标地址上的多模组共享 Hook 链
+// Shared multi-mod hook chain for a single target address
+struct TargetChain {
+    TargetKey key{};
+    RelaySlot entry_relay{};
+    void* real_trampoline = nullptr;
+    bool preexisting_detour = false;
+    std::string preexisting_encoding;
+    std::vector<std::shared_ptr<ManagedHookNode>> nodes;
+};
+
+// 原子写入虚表槽指针（临时调整页保护）
+// Atomically write a vtable slot pointer (temporarily adjusting page protection)
+bool PatchVtableSlot(void* slot_address, void* new_value, void** out_old_value) noexcept {
+    if (!slot_address || !scanner::IsReadableMemory(slot_address, sizeof(void*))) return false;
+    DWORD oldProtect = 0;
+    if (!VirtualProtect(slot_address, sizeof(void*), PAGE_READWRITE, &oldProtect)) {
+        return false;
+    }
+    void* prev = InterlockedExchangePointer(reinterpret_cast<void* volatile*>(slot_address), new_value);
+    DWORD dummy = 0;
+    VirtualProtect(slot_address, sizeof(void*), oldProtect, &dummy);
+    if (out_old_value) *out_old_value = prev;
+    return true;
+}
+
+// 将 UTF-8 字符串拷贝至固定长度缓冲区（截断保底）
+// Copy a UTF-8 string into a fixed-size buffer safely (truncation-safe)
+void CopyBoundedString(char* dst, std::size_t cap, const std::string& src) noexcept {
+    if (!dst || cap == 0) return;
+    const std::size_t n = std::min(src.size(), cap - 1);
+    if (n > 0) std::memcpy(dst, src.data(), n);
+    dst[n] = '\0';
+}
+
+// 填充单个节点的诊断信息结构
+// Populate a CrimsonHookInfo diagnostic struct for a single node
+void FillHookInfoLocked(const TargetChain& chain, const ManagedHookNode& node,
+                        std::uint32_t chainIndex, CrimsonHookInfo& out) noexcept {
+    const std::uint32_t savedSize = out.struct_size;
+    out = {};
+    out.struct_size = savedSize;
+    out.handle = node.handle;
+    out.target = node.key.target;
+    out.detour = node.detour;
+    out.trampoline = node.next_relay.code;
+    out.priority = node.priority;
+    out.flags = node.flags;
+    out.enabled = node.IsEffectivelyEnabled() ? 1 : 0;
+    out.is_vtable_slot = node.key.is_vtable_slot ? 1 : 0;
+    out.had_preexisting_detour = chain.preexisting_detour ? 1 : 0;
+    out.chain_depth = static_cast<std::uint32_t>(chain.nodes.size());
+    out.chain_index = chainIndex;
+    HookModuleNameForAddress(node.key.target, out.target_module, sizeof(out.target_module));
+    CopyBoundedString(out.owner_mod_id, sizeof(out.owner_mod_id), node.mod_id);
+    CopyBoundedString(out.hook_name, sizeof(out.hook_name), node.hook_name);
+}
+
+// UTF-8 转宽字符（用于 GetModuleHandleW）
+// Convert UTF-8 to wide string (for GetModuleHandleW)
+std::wstring Utf8ToWide(const char* utf8) {
+    if (!utf8 || !utf8[0]) return {};
+    const int n = MultiByteToWideChar(CP_UTF8, 0, utf8, -1, nullptr, 0);
+    if (n <= 1) return {};
+    std::wstring out(static_cast<std::size_t>(n - 1), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, utf8, -1, out.data(), n - 1);
+    return out;
+}
+
+// 内部全局管理器状态
+// Internal process-wide manager state
+struct ManagedHookState {
+    std::mutex mutex;
+    RelayPool relay_pool;
+    std::uint64_t next_handle = 1;
+    std::uint64_t next_seq = 1;
+    std::unordered_map<TargetKey, std::unique_ptr<TargetChain>, TargetKeyHash> chains;
+    std::unordered_map<CrimsonHookHandle, std::shared_ptr<ManagedHookNode>> handles;
+    std::int32_t last_error_code = 0;
+    std::string last_error_stage;
+
+    void RecordErrorLocked(std::int32_t code, const char* stage) {
+        last_error_code = code;
+        last_error_stage = stage ? stage : "";
+    }
+
+    // 按优先级降序、注册序号升序重排目标链，并原子刷新全部跳板槽
+    // Sort the target chain by priority DESC then seq ASC, and atomically relink all relay slots
+    static void RelinkChainLocked(TargetChain& chain) noexcept {
+        std::sort(chain.nodes.begin(), chain.nodes.end(),
+                  [](const std::shared_ptr<ManagedHookNode>& a, const std::shared_ptr<ManagedHookNode>& b) {
+                      if (a->priority != b->priority) return a->priority > b->priority;
+                      return a->seq < b->seq;
+                  });
+
+        void* nextTarget = chain.real_trampoline;
+        for (auto it = chain.nodes.rbegin(); it != chain.nodes.rend(); ++it) {
+            const auto& node = *it;
+            if (node->IsEffectivelyEnabled()) {
+                node->next_relay.SetTarget(nextTarget);
+                nextTarget = node->detour;
+            } else {
+                node->next_relay.SetTarget(chain.real_trampoline);
+            }
+        }
+        chain.entry_relay.SetTarget(nextTarget);
+    }
+
+    // 卸载目标链底层 Hook（当链上不再有任何节点时调用）
+    // Tear down the underlying hook on a target chain (called when no nodes remain)
+    static void TeardownChainLocked(TargetChain& chain) noexcept {
+        chain.entry_relay.SetTarget(chain.real_trampoline);
+        if (chain.key.is_vtable_slot) {
+            void* ignored = nullptr;
+            PatchVtableSlot(chain.key.target, chain.real_trampoline, &ignored);
+        } else {
+            MH_DisableHook(chain.key.target);
+            MH_RemoveHook(chain.key.target);
+        }
+    }
+
+    // 在已持有 mutex 的情况下安装单个节点
+    // Install a single hook node while holding mutex
+    CrimsonHookHandle InstallLocked(const char* mod_id, const CrimsonHookRequest* request, bool modCurrentlyEnabled) {
+        if (!mod_id || !SafeModId(mod_id) || !request || request->struct_size != sizeof(CrimsonHookRequest)) {
+            return 0;
+        }
+        if (!request->target || !request->detour) return 0;
+        if ((request->flags & ~kValidHookFlags) != 0) return 0;
+
+        const bool isVtable = (request->flags & CRIMSON_HOOK_VTABLE_SLOT) != 0;
+        const bool allowNonExec = (request->flags & CRIMSON_HOOK_ALLOW_NON_EXECUTABLE_TARGET) != 0;
+        const bool rejectPreexisting = (request->flags & CRIMSON_HOOK_REJECT_PREEXISTING_DETOUR) != 0;
+        const bool startDisabled = (request->flags & CRIMSON_HOOK_CREATE_DISABLED) != 0;
+
+        if (isVtable) {
+            if (!scanner::IsReadableMemory(request->target, sizeof(void*))) return 0;
+            void* currentFn = nullptr;
+            std::memcpy(&currentFn, request->target, sizeof(currentFn));
+            if (!currentFn || (!allowNonExec && !scanner::IsExecutableMemory(currentFn))) return 0;
+        } else {
+            if (!allowNonExec && !scanner::IsExecutableMemory(request->target)) return 0;
+        }
+        if (!allowNonExec && !scanner::IsExecutableMemory(request->detour)) return 0;
+
+        const TargetKey key{request->target, isVtable};
+        TargetChain* chain = nullptr;
+        bool createdNewChain = false;
+
+        auto chainIt = chains.find(key);
+        if (chainIt != chains.end()) {
+            chain = chainIt->second.get();
+            if (rejectPreexisting && chain->preexisting_detour) return 0;
+        } else {
+            auto newChain = std::make_unique<TargetChain>();
+            newChain->key = key;
+            newChain->entry_relay = relay_pool.Allocate();
+            if (!newChain->entry_relay) return 0;
+
+            if (isVtable) {
+                void* origFn = nullptr;
+                std::memcpy(&origFn, request->target, sizeof(origFn));
+                newChain->real_trampoline = origFn;
+                newChain->entry_relay.SetTarget(origFn);
+                if (!PatchVtableSlot(request->target, newChain->entry_relay.code, &newChain->real_trampoline)) {
+                    return 0;
+                }
+                newChain->entry_relay.SetTarget(newChain->real_trampoline);
+            } else {
+                FunctionEntryDetour existing{};
+                const bool hasExisting = DecodeFunctionEntryDetour(
+                    static_cast<const std::uint8_t*>(request->target), &existing);
+                if (hasExisting && rejectPreexisting) {
+                    return 0;
+                }
+                newChain->preexisting_detour = hasExisting;
+                if (hasExisting && existing.encoding) {
+                    newChain->preexisting_encoding = existing.encoding;
+                }
+
+                const MH_STATUS initStatus = MH_Initialize();
+                if (initStatus != MH_OK && initStatus != MH_ERROR_ALREADY_INITIALIZED) {
+                    return 0;
+                }
+                void* trampoline = nullptr;
+                const MH_STATUS createStatus = MH_CreateHook(
+                    request->target, newChain->entry_relay.code, &trampoline);
+                if (createStatus != MH_OK || !trampoline) {
+                    RecordErrorLocked(static_cast<std::int32_t>(createStatus), "create");
+                    return 0;
+                }
+                newChain->real_trampoline = trampoline;
+                newChain->entry_relay.SetTarget(trampoline);
+
+                const MH_STATUS enableStatus = MH_EnableHook(request->target);
+                if (enableStatus != MH_OK) {
+                    RecordErrorLocked(static_cast<std::int32_t>(enableStatus), "enable");
+                    MH_RemoveHook(request->target);
+                    return 0;
+                }
+            }
+            chain = newChain.get();
+            chains.emplace(key, std::move(newChain));
+            createdNewChain = true;
+        }
+
+        const RelaySlot nextRelay = relay_pool.Allocate();
+        if (!nextRelay) {
+            if (createdNewChain) {
+                TeardownChainLocked(*chain);
+                chains.erase(key);
+            }
+            return 0;
+        }
+        nextRelay.SetTarget(chain->real_trampoline);
+
+        auto node = std::make_shared<ManagedHookNode>();
+        node->handle = next_handle++;
+        node->seq = next_seq++;
+        node->mod_id = mod_id;
+        if (request->hook_name && request->hook_name[0]) {
+            node->hook_name = request->hook_name;
+        }
+        node->key = key;
+        node->detour = request->detour;
+        node->original_out = request->original_out;
+        node->priority = request->priority;
+        node->flags = request->flags;
+        node->user_enabled = !startDisabled;
+        node->mod_enabled = modCurrentlyEnabled;
+        node->next_relay = nextRelay;
+
+        if (node->original_out) {
+            *node->original_out = node->next_relay.code;
+        }
+
+        chain->nodes.push_back(node);
+        handles.emplace(node->handle, node);
+        RelinkChainLocked(*chain);
+
+        LogInfo("ManagedHook installed: mod='%s' name='%s' handle=%llu kind=%s chain_depth=%zu enabled=%d",
+                node->mod_id.c_str(),
+                node->hook_name.empty() ? "-" : node->hook_name.c_str(),
+                static_cast<unsigned long long>(node->handle),
+                isVtable ? "vtable" : "inline",
+                chain->nodes.size(),
+                node->IsEffectivelyEnabled() ? 1 : 0);
+        return node->handle;
+    }
+
+    // 在已持有 mutex 的情况下移除单个节点
+    // Remove a single node while holding mutex
+    bool RemoveLocked(const char* mod_id, CrimsonHookHandle handle) {
+        auto it = handles.find(handle);
+        if (it == handles.end()) return false;
+        auto node = it->second;
+        if (mod_id && node->mod_id != mod_id) return false;
+
+        handles.erase(it);
+        auto chainIt = chains.find(node->key);
+        if (chainIt != chains.end()) {
+            TargetChain& chain = *chainIt->second;
+            node->user_enabled = false;
+            node->next_relay.SetTarget(chain.real_trampoline);
+            std::erase_if(chain.nodes, [&](const std::shared_ptr<ManagedHookNode>& n) {
+                return n->handle == handle;
+            });
+            if (chain.nodes.empty()) {
+                TeardownChainLocked(chain);
+                chains.erase(chainIt);
+            } else {
+                RelinkChainLocked(chain);
+            }
+        }
+        return true;
+    }
+
+    ~ManagedHookState() {
+        std::lock_guard<std::mutex> lock(mutex);
+        for (auto& [_, chain] : chains) {
+            for (const auto& node : chain->nodes) {
+                node->user_enabled = false;
+                node->next_relay.SetTarget(chain->real_trampoline);
+            }
+            TeardownChainLocked(*chain);
+        }
+        chains.clear();
+        handles.clear();
+        relay_pool.ReleaseAllSlabs();
+    }
+};
+
+ManagedHookState& State() {
+    static ManagedHookState s;
+    return s;
+}
+
+} // namespace
+
+ManagedHookManager& ManagedHookManager::Instance() {
+    static ManagedHookManager instance;
+    return instance;
+}
+
+ManagedHookManager::~ManagedHookManager() = default;
+
+CrimsonHookHandle ManagedHookManager::Install(const char* mod_id, const CrimsonHookRequest* request) {
+    const bool modEnabled = (mod_id && SafeModId(mod_id)) ? ModRegistry::Instance().IsModEnabled(mod_id) : true;
+    auto& st = State();
+    std::lock_guard<std::mutex> lock(st.mutex);
+    return st.InstallLocked(mod_id, request, modEnabled);
+}
+
+bool ManagedHookManager::InstallBatch(const char* mod_id, const CrimsonHookRequest* requests,
+                                      std::uint32_t count, CrimsonHookHandle* out_handles) {
+    if (!mod_id || !SafeModId(mod_id) || !requests || count == 0 || !out_handles) return false;
+    std::memset(out_handles, 0, static_cast<std::size_t>(count) * sizeof(CrimsonHookHandle));
+    const bool modEnabled = ModRegistry::Instance().IsModEnabled(mod_id);
+
+    auto& st = State();
+    std::lock_guard<std::mutex> lock(st.mutex);
+    std::vector<CrimsonHookHandle> installed;
+    installed.reserve(count);
+
+    for (std::uint32_t i = 0; i < count; ++i) {
+        const CrimsonHookHandle h = st.InstallLocked(mod_id, &requests[i], modEnabled);
+        if (h == 0) {
+            for (auto it = installed.rbegin(); it != installed.rend(); ++it) {
+                st.RemoveLocked(mod_id, *it);
+            }
+            std::memset(out_handles, 0, static_cast<std::size_t>(count) * sizeof(CrimsonHookHandle));
+            return false;
+        }
+        installed.push_back(h);
+        out_handles[i] = h;
+    }
+    return true;
+}
+
+CrimsonHookHandle ManagedHookManager::InstallExport(const char* mod_id,
+                                                    const char* module_name_utf8,
+                                                    const char* proc_name_utf8,
+                                                    const CrimsonHookRequest* request) {
+    if (!mod_id || !SafeModId(mod_id) || !proc_name_utf8 || !proc_name_utf8[0] ||
+        !request || request->struct_size != sizeof(CrimsonHookRequest)) {
+        return 0;
+    }
+    HMODULE mod = nullptr;
+    if (!module_name_utf8 || !module_name_utf8[0]) {
+        mod = GetModuleHandleW(nullptr);
+    } else {
+        const std::wstring wide = Utf8ToWide(module_name_utf8);
+        if (wide.empty()) return 0;
+        mod = GetModuleHandleW(wide.c_str());
+    }
+    if (!mod) return 0;
+    void* proc = reinterpret_cast<void*>(GetProcAddress(mod, proc_name_utf8));
+    if (!proc) return 0;
+
+    CrimsonHookRequest resolved = *request;
+    resolved.target = proc;
+    return Install(mod_id, &resolved);
+}
+
+CrimsonHookHandle ManagedHookManager::InstallRttiVtable(const char* mod_id,
+                                                        const CrimsonRttiVtableRequest* rtti_request,
+                                                        const CrimsonHookRequest* hook_request,
+                                                        CrimsonRttiVtableResult* out_rtti_result) {
+    if (!mod_id || !SafeModId(mod_id) || !rtti_request || !hook_request ||
+        hook_request->struct_size != sizeof(CrimsonHookRequest)) {
+        return 0;
+    }
+    CrimsonRttiVtableResult localResult{};
+    localResult.struct_size = sizeof(localResult);
+    CrimsonRttiVtableResult* resultPtr = out_rtti_result ? out_rtti_result : &localResult;
+
+    if (!scanner::FindRttiVtable(rtti_request, resultPtr) || !resultPtr->slot_address) {
+        return 0;
+    }
+    CrimsonHookRequest resolved = *hook_request;
+    resolved.target = resultPtr->slot_address;
+    resolved.flags |= CRIMSON_HOOK_VTABLE_SLOT;
+    return Install(mod_id, &resolved);
+}
+
+CrimsonHookHandle ManagedHookManager::ScanAndInstall(const char* mod_id,
+                                                     const CrimsonScanRequest* scan_request,
+                                                     const CrimsonHookRequest* hook_request,
+                                                     CrimsonScanResult* out_scan_result) {
+    if (!mod_id || !SafeModId(mod_id) || !scan_request || !hook_request ||
+        hook_request->struct_size != sizeof(CrimsonHookRequest)) {
+        return 0;
+    }
+    CrimsonScanResult localResult{};
+    localResult.struct_size = sizeof(localResult);
+    CrimsonScanResult* resultPtr = out_scan_result ? out_scan_result : &localResult;
+
+    if (!scanner::ScanPattern(scan_request, resultPtr) || !resultPtr->match_address) {
+        return 0;
+    }
+    CrimsonHookRequest resolvedHook = *hook_request;
+    resolvedHook.target = resultPtr->match_address;
+    return Install(mod_id, &resolvedHook);
+}
+
+bool ManagedHookManager::Enable(const char* mod_id, CrimsonHookHandle handle) {
+    if (!mod_id || !SafeModId(mod_id) || handle == 0) return false;
+    auto& st = State();
+    std::lock_guard<std::mutex> lock(st.mutex);
+    auto it = st.handles.find(handle);
+    if (it == st.handles.end() || it->second->mod_id != mod_id) return false;
+    auto& node = it->second;
+    if (node->user_enabled) return true;
+    auto chainIt = st.chains.find(node->key);
+    if (chainIt == st.chains.end()) return false;
+    node->user_enabled = true;
+    st.RelinkChainLocked(*chainIt->second);
+    return true;
+}
+
+bool ManagedHookManager::Disable(const char* mod_id, CrimsonHookHandle handle) {
+    if (!mod_id || !SafeModId(mod_id) || handle == 0) return false;
+    auto& st = State();
+    std::lock_guard<std::mutex> lock(st.mutex);
+    auto it = st.handles.find(handle);
+    if (it == st.handles.end() || it->second->mod_id != mod_id) return false;
+    auto& node = it->second;
+    if (!node->user_enabled) return true;
+    auto chainIt = st.chains.find(node->key);
+    if (chainIt == st.chains.end()) return false;
+    node->user_enabled = false;
+    st.RelinkChainLocked(*chainIt->second);
+    return true;
+}
+
+bool ManagedHookManager::SetBatchEnabled(const char* mod_id, const CrimsonHookHandle* handles,
+                                         std::uint32_t count, bool enabled) {
+    if (!mod_id || !SafeModId(mod_id)) return false;
+    if (count > 0 && !handles) return false;
+
+    auto& st = State();
+    std::lock_guard<std::mutex> lock(st.mutex);
+    std::vector<TargetChain*> dirtyChains;
+    const auto markDirty = [&](TargetChain* c) {
+        if (std::find(dirtyChains.begin(), dirtyChains.end(), c) == dirtyChains.end()) {
+            dirtyChains.push_back(c);
+        }
+    };
+
+    if (!handles && count == 0) {
+        for (auto& [_, node] : st.handles) {
+            if (node->mod_id != mod_id) continue;
+            if (node->user_enabled != enabled) {
+                node->user_enabled = enabled;
+                if (auto chainIt = st.chains.find(node->key); chainIt != st.chains.end()) {
+                    markDirty(chainIt->second.get());
+                }
+            }
+        }
+    } else {
+        // 先校验所有句柄均归属该模组，避免部分更新
+        // Validate ownership of every handle first to avoid partial updates
+        for (std::uint32_t i = 0; i < count; ++i) {
+            auto it = st.handles.find(handles[i]);
+            if (it == st.handles.end() || it->second->mod_id != mod_id) return false;
+        }
+        for (std::uint32_t i = 0; i < count; ++i) {
+            auto& node = st.handles[handles[i]];
+            if (node->user_enabled != enabled) {
+                node->user_enabled = enabled;
+                if (auto chainIt = st.chains.find(node->key); chainIt != st.chains.end()) {
+                    markDirty(chainIt->second.get());
+                }
+            }
+        }
+    }
+
+    for (TargetChain* c : dirtyChains) {
+        st.RelinkChainLocked(*c);
+    }
+    return true;
+}
+
+bool ManagedHookManager::SetPriority(const char* mod_id, CrimsonHookHandle handle, std::int32_t new_priority) {
+    if (!mod_id || !SafeModId(mod_id) || handle == 0) return false;
+    auto& st = State();
+    std::lock_guard<std::mutex> lock(st.mutex);
+    auto it = st.handles.find(handle);
+    if (it == st.handles.end() || it->second->mod_id != mod_id) return false;
+    auto& node = it->second;
+    if (node->priority == new_priority) return true;
+    auto chainIt = st.chains.find(node->key);
+    if (chainIt == st.chains.end()) return false;
+    node->priority = new_priority;
+    st.RelinkChainLocked(*chainIt->second);
+    return true;
+}
+
+bool ManagedHookManager::Remove(const char* mod_id, CrimsonHookHandle handle) {
+    if (!mod_id || !SafeModId(mod_id) || handle == 0) return false;
+    auto& st = State();
+    std::lock_guard<std::mutex> lock(st.mutex);
+    return st.RemoveLocked(mod_id, handle);
+}
+
+bool ManagedHookManager::GetInfo(CrimsonHookHandle handle, CrimsonHookInfo* out_info) {
+    if (handle == 0 || !out_info || out_info->struct_size != sizeof(CrimsonHookInfo)) return false;
+    auto& st = State();
+    std::lock_guard<std::mutex> lock(st.mutex);
+    auto it = st.handles.find(handle);
+    if (it == st.handles.end()) return false;
+    const auto& node = it->second;
+    auto chainIt = st.chains.find(node->key);
+    if (chainIt == st.chains.end()) return false;
+    const TargetChain& chain = *chainIt->second;
+
+    std::uint32_t index = 0;
+    for (std::size_t i = 0; i < chain.nodes.size(); ++i) {
+        if (chain.nodes[i]->handle == handle) {
+            index = static_cast<std::uint32_t>(i);
+            break;
+        }
+    }
+    FillHookInfoLocked(chain, *node, index, *out_info);
+    return true;
+}
+
+bool ManagedHookManager::ListTargetHooks(void* target, bool is_vtable_slot,
+                                         CrimsonHookInfo* out_infos, std::uint32_t max_count,
+                                         std::uint32_t* out_total_count) {
+    if (out_total_count) *out_total_count = 0;
+    if (!target) return false;
+    if (max_count > 0 && !out_infos) return false;
+
+    auto& st = State();
+    std::lock_guard<std::mutex> lock(st.mutex);
+    auto chainIt = st.chains.find(TargetKey{target, is_vtable_slot});
+    if (chainIt == st.chains.end()) return true;
+
+    const TargetChain& chain = *chainIt->second;
+    const auto total = static_cast<std::uint32_t>(chain.nodes.size());
+    if (out_total_count) *out_total_count = total;
+
+    const std::uint32_t copyCount = std::min(total, max_count);
+    for (std::uint32_t i = 0; i < copyCount; ++i) {
+        if (out_infos[i].struct_size == 0) out_infos[i].struct_size = sizeof(CrimsonHookInfo);
+        if (out_infos[i].struct_size != sizeof(CrimsonHookInfo)) return false;
+        FillHookInfoLocked(chain, *chain.nodes[i], i, out_infos[i]);
+    }
+    return true;
+}
+
+bool ManagedHookManager::InspectTargetDetour(const void* target, CrimsonDetourInfo* out_info) {
+    if (!target || !out_info || out_info->struct_size != sizeof(CrimsonDetourInfo)) return false;
+    const std::uint32_t savedSize = out_info->struct_size;
+    *out_info = {};
+    out_info->struct_size = savedSize;
+
+    FunctionEntryDetour detour{};
+    if (!DecodeFunctionEntryDetour(static_cast<const std::uint8_t*>(target), &detour)) {
+        out_info->has_detour = 0;
+        return true;
+    }
+    out_info->has_detour = 1;
+    out_info->destination = const_cast<std::uint8_t*>(detour.destination);
+    out_info->overwritten_bytes = static_cast<std::uint32_t>(detour.overwrittenBytes);
+    if (detour.encoding) {
+        CopyBoundedString(out_info->encoding, sizeof(out_info->encoding), detour.encoding);
+    }
+    HookModuleNameForAddress(detour.destination, out_info->destination_module, sizeof(out_info->destination_module));
+    return true;
+}
+
+bool ManagedHookManager::ListModHooks(const char* mod_id, CrimsonHookInfo* out_infos,
+                                      std::uint32_t max_count, std::uint32_t* out_total_count) {
+    if (out_total_count) *out_total_count = 0;
+    if (mod_id && !SafeModId(mod_id)) return false;
+    if (max_count > 0 && !out_infos) return false;
+
+    auto& st = State();
+    std::lock_guard<std::mutex> lock(st.mutex);
+    std::uint32_t total = 0;
+    std::uint32_t copied = 0;
+    for (const auto& [_, chainPtr] : st.chains) {
+        const TargetChain& chain = *chainPtr;
+        for (std::size_t i = 0; i < chain.nodes.size(); ++i) {
+            const auto& node = *chain.nodes[i];
+            if (mod_id && node.mod_id != mod_id) continue;
+            if (copied < max_count) {
+                if (out_infos[copied].struct_size == 0) out_infos[copied].struct_size = sizeof(CrimsonHookInfo);
+                if (out_infos[copied].struct_size != sizeof(CrimsonHookInfo)) return false;
+                FillHookInfoLocked(chain, node, static_cast<std::uint32_t>(i), out_infos[copied]);
+                ++copied;
+            }
+            ++total;
+        }
+    }
+    if (out_total_count) *out_total_count = total;
+    return true;
+}
+
+bool ManagedHookManager::GetDiagnostics(CrimsonHookDiagnostics* out_diag) {
+    if (!out_diag || out_diag->struct_size != sizeof(CrimsonHookDiagnostics)) return false;
+    const std::uint32_t savedSize = out_diag->struct_size;
+    *out_diag = {};
+    out_diag->struct_size = savedSize;
+
+    auto& st = State();
+    std::lock_guard<std::mutex> lock(st.mutex);
+    out_diag->total_hooks = static_cast<std::uint32_t>(st.handles.size());
+    out_diag->total_targets = static_cast<std::uint32_t>(st.chains.size());
+    for (const auto& [_, chainPtr] : st.chains) {
+        const TargetChain& chain = *chainPtr;
+        const auto depth = static_cast<std::uint32_t>(chain.nodes.size());
+        if (depth > 1) ++out_diag->shared_targets;
+        if (depth > out_diag->max_chain_depth) out_diag->max_chain_depth = depth;
+        if (chain.key.is_vtable_slot) ++out_diag->vtable_targets;
+        else ++out_diag->inline_targets;
+        if (chain.preexisting_detour) ++out_diag->preexisting_detour_targets;
+        for (const auto& node : chain.nodes) {
+            if (node->IsEffectivelyEnabled()) ++out_diag->enabled_hooks;
+        }
+    }
+    out_diag->last_error_code = st.last_error_code;
+    CopyBoundedString(out_diag->last_error_stage, sizeof(out_diag->last_error_stage), st.last_error_stage);
+    return true;
+}
+
+void ManagedHookManager::SyncModEnabledState(const std::string& mod_id, bool mod_enabled) {
+    if (mod_id.empty()) return;
+    auto& st = State();
+    std::lock_guard<std::mutex> lock(st.mutex);
+    std::vector<TargetChain*> dirtyChains;
+    for (auto& [_, node] : st.handles) {
+        if (node->mod_id != mod_id) continue;
+        if (node->mod_enabled == mod_enabled) continue;
+        node->mod_enabled = mod_enabled;
+        if ((node->flags & CRIMSON_HOOK_AUTO_DISABLE_WITH_MOD) != 0) {
+            if (auto chainIt = st.chains.find(node->key); chainIt != st.chains.end()) {
+                if (std::find(dirtyChains.begin(), dirtyChains.end(), chainIt->second.get()) == dirtyChains.end()) {
+                    dirtyChains.push_back(chainIt->second.get());
+                }
+            }
+        }
+    }
+    for (TargetChain* c : dirtyChains) {
+        st.RelinkChainLocked(*c);
+    }
+}
+
+void ManagedHookManager::RemoveModHooks(const std::string& mod_id) {
+    if (mod_id.empty()) return;
+    auto& st = State();
+    std::lock_guard<std::mutex> lock(st.mutex);
+    std::vector<CrimsonHookHandle> toRemove;
+    for (const auto& [h, node] : st.handles) {
+        if (node->mod_id == mod_id) toRemove.push_back(h);
+    }
+    for (CrimsonHookHandle h : toRemove) {
+        st.RemoveLocked(mod_id.c_str(), h);
+    }
+}
+
+void ManagedHookManager::Shutdown() {
+    auto& st = State();
+    std::lock_guard<std::mutex> lock(st.mutex);
+    for (auto& [_, chain] : st.chains) {
+        for (const auto& node : chain->nodes) {
+            node->user_enabled = false;
+            node->next_relay.SetTarget(chain->real_trampoline);
+        }
+        st.TeardownChainLocked(*chain);
+    }
+    st.chains.clear();
+    st.handles.clear();
+    st.relay_pool.ReleaseAllSlabs();
+}
+
+} // namespace cmm::hook

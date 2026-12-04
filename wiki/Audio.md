@@ -1,6 +1,6 @@
 # Menu Audio
 
-Crimson Mod Menu includes native game UI sounds for list navigation, changing settings, tab selection, buttons, confirmations, cancellation, and opening or closing the complete menu. Sound follows the accepted interaction rather than animation frames. Hovering and scrolling the main settings list remain silent. Ordinary dialogs open and close silently; their confirmation, cancellation, and supported scroll actions provide feedback. Completed hold confirmations use the tick sound.
+Crimson Mod Menu includes native game UI sounds for list navigation, changing settings, tab selection, buttons, confirmations, cancellation, and opening or closing the complete menu. Sound follows the accepted interaction while animation frames stay silent. Hovering and scrolling the main settings list remain silent. Ordinary dialogs open and close silently; their confirmation, cancellation, and supported scroll actions provide feedback. Completed hold confirmations use the tick sound.
 
 Menu Sound Volume controls menu sounds and sounds requested by participating mods. It accepts 0 through 100, defaults to 100, and is saved as Volume in the Audio configuration section. Zero mutes these sounds. This volume is independent of the game's volume settings. Native cue gain, pitch, and layered subtab playback are preserved; the game's live master effects and mixer settings can make its final output sound different.
 
@@ -78,7 +78,7 @@ When the preference changes, call SetEnabled and persist Enabled through the mod
 
 The mod owns this object and any callback user data. Keep them alive throughout every callback, and copy borrowed callback values before retaining them. Audio calls retain neither the event name nor other mod data after returning. ui_sound_event_name returns host owned storage: copy it if long term ownership is needed, and never free or modify the returned pointer.
 
-Before Shutdown, disable or unregister callbacks and wait for running callbacks and worker calls to finish. Then clear the client and release mod state. Concurrently clearing a table while another thread calls it is a data race; using a copied function pointer after host unload can crash. Keep the host loaded throughout every call, serialize lifecycle changes with callers, and acquire a fresh table after host reload. Never call audio initialization or playback from DllMain. Request feedback from input or action callbacks, once per event, rather than every rendering frame.
+Before Shutdown, disable or unregister callbacks and wait for running callbacks and worker calls to finish. Then clear the client and release mod state. Concurrently clearing a table while another thread calls it is a data race; using a copied function pointer after host unload can crash. Keep the host loaded throughout every call, serialize lifecycle changes with callers, and acquire a fresh table after host reload. Never call audio initialization or playback from DllMain. Request feedback from input or action callbacks once per accepted event.
 
 ## Troubleshooting
 

@@ -69,13 +69,13 @@ A knowledge image is raw RGBA8, not a texture or a file path. CrimsonKnowledgePo
 
 The host fits the image inside the panel's 330 pixel slot while keeping its aspect ratio and fades the top and bottom ten pixels, which matches how the game presents its own knowledge art. A square image fills the slot; a wide or tall image leaves space above and below or left and right.
 
-Behind the slot the host draws the same ink wash, noise circle and two thin noise rules the game uses, so a mod image sits on the native frame instead of bare background. Nothing extra is required from the mod: pass the pixels and the decoration follows. Popups without an image skip that decoration and shrink to the text.
+Behind the slot the host draws the same ink wash, noise circle and two thin noise rules the game uses, so a mod image sits cleanly inside the native frame. Nothing extra is required from the mod: pass the pixels and the decoration follows. Popups without an image skip that decoration and shrink to the text.
 
 An image only exists while its popup is open; the host releases it after the popup fades out. Rebuilding the same pixels for a repeated call is unnecessary work, so keep the buffer in mod state and pass it again while the entry can be reopened.
 
 ## Choosing a dialog API
 
-Use a BUTTON item's confirm_message for confirmation attached to a settings action. Use show_dialog for requests triggered elsewhere, such as a background operation finishing or a mod shortcut opening a choice. Use show_knowledge_popup for lore, codex entries and item descriptions that should read like the game's own knowledge panel rather than a yes or no prompt.
+Use a BUTTON item's confirm_message for confirmation attached to a settings action. Use show_dialog for requests triggered elsewhere, such as a background operation finishing or a mod shortcut opening a choice. Use show_knowledge_popup for lore, codex entries and item descriptions framed as the game's own knowledge panel.
 
 See [Examples](Examples.md) for a dialog with hold confirmation and an owned result flag.
 
@@ -103,7 +103,7 @@ The dialog collects text. The mod decides how to validate, apply and save it. Ke
 
 ### C++ example
 
-This example loads the initial value before initialization. Call Open and read Failed on the render thread, such as from a mod button callback. The supplied save function must enqueue an owned string for atomic file replacement on a worker and report later disk failures through the mod's normal status UI. For example, accepting `Camp\nSupplies` in multiline mode queues exactly that two-line text.
+This example loads the initial value before initialization. Call Open and read Failed on the render thread, such as from a mod button callback. The supplied save function must enqueue an owned string for atomic file replacement on a worker and report later disk failures through the mod's normal status UI. For example, accepting two-line text joined by a newline in multiline mode queues both lines verbatim.
 
 ```cpp
 #include "crimson_mod_menu.hpp"

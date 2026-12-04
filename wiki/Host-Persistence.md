@@ -23,7 +23,7 @@ Call enable_host_persistence once during initialization, preferably before regis
 
 ## What is stored where
 
-Values are written to `CrimsonModMenu.mods\<mod_id>.ini` in the folder that holds the menu's ASI. The folder is created on the first save. A mod_id equal to a Windows device name such as CON or COM1 is stored as `~CON.ini`. File names on Windows ignore case, so two mods whose IDs differ only by case share a file; keep IDs distinct.
+Values are written to CrimsonModMenu.mods\&lt;mod_id&gt;.ini (for example CrimsonModMenu.mods\example_mod.ini) in the folder that holds the menu's ASI. The folder is created on the first save. A mod_id equal to a Windows device name such as CON or COM1 is stored as ~CON.ini. File names on Windows ignore case, so two mods whose IDs differ only by case share a file; keep IDs distinct.
 
 Every tab is one [tab_key] section and every setting is one item_key=value line. The same items as in the save snapshot are stored: writable settings with persistent values. Buttons, empty rows, descriptive text, custom rows, and read only items are skipped. Tab and item keys must follow the key rules from [Settings](Settings.md#tabs-and-sections) (no = [ ] ; # or line breaks, no leading or trailing space); a save with unsupported keys fails and leaves the previous file intact.
 
@@ -34,10 +34,10 @@ Values carry their type:
 | b: | CRIMSON_VALUE_BOOL | enabled=b:1 |
 | i: | CRIMSON_VALUE_INT | count=i:-3 |
 | f: | CRIMSON_VALUE_FLOAT, shortest form that reads back exactly | scale=f:1.25 |
-| s: | CRIMSON_VALUE_STRING, UTF 8 | `name=s:Line one\nLine two` |
+| s: | CRIMSON_VALUE_STRING, UTF 8 | name=s:Line one\nLine two |
 | c: | CRIMSON_VALUE_COLOR as RRGGBBAA hexadecimal | tint=c:FF8000FF |
 
-Strings escape a backslash as `\\`, line breaks as `\n` and `\r`, a tab as `\t`, and other control characters, a trailing space and bytes that are not valid UTF 8 as `\xHH`. Equals signs, semicolons and Unicode text are written as they are.
+Strings escape a backslash as double backslash, line breaks as \n and \r, a tab as \t, and other control characters, a trailing space and bytes that are not valid UTF 8 as \xHH. Equals signs, semicolons and Unicode text are written as they are.
 
 The file is replaced atomically: the host writes a temporary file, flushes it and moves it over the old one. A missing file is treated as empty. A file that exists but cannot be read (locked, larger than 16 MB, or not valid UTF 8, for example after editing it in another encoding) is never overwritten: saving fails, the mod keeps its unsaved state, and an error is logged. Fix or delete the file and save again. A write exceeding 16 MB also fails and preserves the previous file.
 
@@ -75,7 +75,7 @@ Config is the mod's owned configuration with validated default strength and gree
 
 crimson::EnableHostPersistence and crimson::GetStoredValue are the same helpers as free functions taking mod_id. They return false on an older host without the capabilities.
 
-When the menu loads a tab, the host replaces each item's current_value with the stored value if that value is valid for the item: same type, inside the control's range, an existing option, the text length and line rules, and an allowed binding. Invalid stored values are ignored and the value from your query stays. For every item whose stored value differs from the value you supplied, the host calls on_setting_changed once, so your runtime state matches the menu. A mod that served its values from the startup read receives no such calls. This happens once per tab and session; refreshes, content updates and language changes keep unsaved edits instead of reapplying the file.
+When the menu loads a tab, the host replaces each item's current_value with the stored value if that value is valid for the item: same type, inside the control's range, an existing option, the text length and line rules, and an allowed binding. Invalid stored values are ignored and the value from your query stays. For every item whose stored value differs from the value you supplied, the host calls on_setting_changed once, so your runtime state matches the menu. A mod that served its values from the startup read receives no such calls. This happens once per tab and session; refreshes, content updates and language changes preserve unsaved in-memory edits cleanly.
 
 ## Reset and discard
 

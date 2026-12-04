@@ -5,6 +5,8 @@
 #include "cmm_numeric_step.h"
 #include "cmm_registry.h"
 #include "cmm_mod_persistence.h"
+#include "../core/cmm_mod_log.h"
+#include "../overlay/hook/cmm_managed_hooks.h"
 #include "crimson_mod_menu.hpp"
 #include "../bridge/cmm_i18n.h"
 #include "../core/cmm_log.h"
@@ -735,6 +737,8 @@ bool ModRegistry::UnregisterMod(const std::string& mod_id) {
         return true;
     });
     ChartStore::Instance().RemoveMod(mod_id);
+    ModLogStore::Instance().CloseMod(mod_id);
+    hook::ManagedHookManager::Instance().RemoveModHooks(mod_id);
     RemoveToastsLocked(&mod_id);
     if (m_custom_page.active && m_custom_page.mod_id == mod_id) {
         released.push_back(std::move(m_custom_page.callbackModule));
