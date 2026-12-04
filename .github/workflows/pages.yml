@@ -1,0 +1,67 @@
+# 文件用途：把 wiki 目录发布到 GitHub Pages 仓库根地址，站点首页即文档首页。
+# File purpose: publish the wiki folder to the GitHub Pages repository root so the site home page is the documentation home page.
+name: Deploy wiki
+
+on:
+  push:
+    branches: [master]
+    paths:
+      - 'wiki/**'
+      - '.github/workflows/pages.yml'
+  # 首次启用 Pages 或手动重发时使用。
+  # Used for the first deployment or a manual republish.
+  workflow_dispatch:
+
+# Pages 发布所需的最小权限。
+# Minimal permissions required for a Pages deployment.
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+# 同一时间只保留一次发布，新任务取代排队中的旧任务。
+# Keep a single deployment at a time; a new run supersedes the queued one.
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    # 发布任务只需数分钟，超时设置避免挂起的任务占满并发队列。
+    # A deployment needs only a few minutes; the timeout keeps a stuck run from occupying the concurrency queue.
+    timeout-minutes: 10
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      # 只取最近一次提交且只取出 wiki 目录，避免下载历史与源码。
+      # Fetch only the latest commit and check out only the wiki folder to avoid downloading history and source.
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          fetch-tags: false
+          sparse-checkout: wiki
+          sparse-checkout-cone-mode: true
+          persist-credentials: false
+
+      # 组装发布目录：wiki 内容直接作为站点根目录，并补齐 .nojekyll 以保留 _sidebar.md。
+      # Assemble the site: the wiki content becomes the site root and .nojekyll keeps _sidebar.md from being stripped.
+      - name: Assemble site
+        run: |
+          mkdir -p _site
+          cp -r wiki/. _site/
+          touch _site/.nojekyll
+
+      - name: Configure Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
