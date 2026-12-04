@@ -7,10 +7,28 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, minimum-scale=1.0">
   <link rel="icon" type="image/svg+xml" href="./logo.svg">
 
-  <!-- Docsify 5.1.0 核心主题与暗色扩展主题 -->
-  <!-- Docsify 5.1.0 core theme and dark addon stylesheet -->
+  <!-- Docsify 5.1.0 核心主题；暗色扩展主题按当前主题动态加载 -->
+  <!-- Docsify 5.1.0 core theme; the dark addon stylesheet is loaded dynamically for the active theme -->
   <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/docsify@5.1.0/dist/themes/core.min.css">
-  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/docsify@5.1.0/dist/themes/addons/core-dark.min.css">
+
+  <script>
+    // 首屏渲染前应用保存的主题，避免浅色与深色之间闪烁
+    // Apply the saved theme before the first paint to avoid a flash between the light and dark palettes
+    (function () {
+      var theme = 'light';
+      try {
+        theme = localStorage.getItem('cd-theme') === 'dark' ? 'dark' : 'light';
+      } catch (e) {}
+      document.documentElement.setAttribute('data-theme', theme);
+      if (theme === 'dark') {
+        var addon = document.createElement('link');
+        addon.id = 'cd-dark-addon';
+        addon.rel = 'stylesheet';
+        addon.href = 'https://cdn.jsdelivr.net/npm/docsify@5.1.0/dist/themes/addons/core-dark.min.css';
+        document.head.appendChild(addon);
+      }
+    })();
+  </script>
 
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -20,22 +38,21 @@
     /* 纯色暗炭背景 + 金色标题配色与游戏字体阴影（无额外图片或音频依赖） */
     /* Clean solid charcoal backdrop + gold headings and text shadow palette (zero extra texture or audio assets) */
     :root {
-      --cd-gold: #f9d598;
-      --cd-yellow: #ffd292;
-      --cd-underline: #ffd871;
-      --cd-beige: #ffe7c2;
-      --cd-white: #f6f0f0;
-      --cd-white-soft: rgba(246, 240, 240, 0.74);
-      --cd-dim: #acacac;
-      --cd-backdrop: #171717;
-      --cd-slot: #252423;
-      --cd-track: #1c1b1a;
-      --cd-well: #161513;
-      --cd-trough: #101010;
-      --cd-border: rgba(246, 240, 240, 0.16);
-      --cd-scroll-track: rgba(229, 210, 201, 0.20);
-      --cd-shadow: #181818;
-
+      color-scheme: light;
+      --cd-gold: #8a6520;
+      --cd-yellow: #7a5a15;
+      --cd-underline: #9c6d1c;
+      --cd-beige: #4a3a1c;
+      --cd-white: #24211d;
+      --cd-white-soft: rgba(36, 33, 29, 0.72);
+      --cd-dim: #6a655c;
+      --cd-backdrop: #f4f1ea;
+      --cd-slot: #e7e2d6;
+      --cd-track: #ded8ca;
+      --cd-well: #efeade;
+      --cd-trough: #d9d3c5;
+      --cd-border: rgba(36, 33, 29, 0.16);
+      --cd-scroll-track: rgba(36, 33, 29, 0.16);
       --color-bg: var(--cd-backdrop);
       --color-text: var(--cd-white);
       --theme-color: var(--cd-gold);
@@ -52,15 +69,13 @@
       --font-size: 16px;
       --line-height: 1.65;
       --content-max-width: 82ch;
-
       --link-color: var(--cd-yellow);
       --link-color-hover: var(--cd-underline);
       --link-underline-color: rgba(249, 213, 152, 0.35);
       --link-underline-color-hover: var(--cd-gold);
       --link-underline-thickness: 1px;
-
       --sidebar-width: 300px;
-      --sidebar-bg: #151413;
+      --sidebar-bg: #ece7db;
       --sidebar-border-color: var(--cd-border);
       --sidebar-color: var(--cd-white-soft);
       --sidebar-link-color: var(--cd-white-soft);
@@ -72,11 +87,55 @@
       --sidebar-toggle-bg-hover: var(--cd-gold);
       --sidebar-toggle-color: var(--cd-beige);
       --sidebar-toggle-color-hover: var(--cd-trough);
-
       --code-bg: var(--cd-slot);
       --code-color: var(--cd-beige);
-      --codeblock-bg: #131211;
+      --codeblock-bg: #efeade;
       --codeblock-color: var(--cd-white);
+      --codeblock-comment: #8a857c;
+      --codeblock-function: #7a5a12;
+      --codeblock-keyword: #a33a24;
+      --codeblock-operator: #7a5a15;
+      --codeblock-property: #5c4620;
+      --codeblock-punctuation: #6a655c;
+      --codeblock-selector: #6b5320;
+      --codeblock-tag: #a33a24;
+      --codeblock-variable: #a35a00;
+      --form-element-bg: var(--cd-well);
+      --form-element-border-color: var(--cd-border);
+      --form-element-color: var(--cd-white);
+      --button-bg: var(--cd-slot);
+      --button-color: var(--cd-gold);
+      --table-row-alt-bg: rgba(36, 33, 29, 0.04);
+      --mark-bg: rgba(154, 101, 32, 0.22);
+      --mark-color: var(--cd-beige);
+      --cd-thumb: rgba(36, 33, 29, 0.5);
+      --cd-hairline: rgba(36, 33, 29, 0.10);
+      --cd-hover: rgba(36, 33, 29, 0.06);
+      --cd-active: rgba(154, 101, 32, 0.14);
+      --cd-selection-bg: rgba(154, 101, 32, 0.26);
+      --cd-selection-color: #24211d;
+    }
+
+    /* 深色主题覆盖：仅替换调色板相关变量 */
+    /* Dark theme overrides: only the palette variables change */
+    html[data-theme="dark"] {
+      color-scheme: dark;
+      --cd-gold: #f9d598;
+      --cd-yellow: #ffd292;
+      --cd-underline: #ffd871;
+      --cd-beige: #ffe7c2;
+      --cd-white: #f6f0f0;
+      --cd-white-soft: rgba(246, 240, 240, 0.74);
+      --cd-dim: #acacac;
+      --cd-backdrop: #171717;
+      --cd-slot: #252423;
+      --cd-track: #1c1b1a;
+      --cd-well: #161513;
+      --cd-trough: #101010;
+      --cd-border: rgba(246, 240, 240, 0.16);
+      --cd-scroll-track: rgba(229, 210, 201, 0.20);
+      --sidebar-bg: #151413;
+      --codeblock-bg: #131211;
       --codeblock-comment: #7c7a76;
       --codeblock-function: #f9d598;
       --codeblock-keyword: #e8836b;
@@ -86,29 +145,32 @@
       --codeblock-selector: #d8c39b;
       --codeblock-tag: #e8836b;
       --codeblock-variable: #f19408;
-
-      --form-element-bg: var(--cd-well);
-      --form-element-border-color: var(--cd-border);
-      --form-element-color: var(--cd-white);
-
-      --button-bg: var(--cd-slot);
-      --button-color: var(--cd-gold);
       --table-row-alt-bg: rgba(37, 36, 35, 0.45);
       --mark-bg: rgba(249, 213, 152, 0.25);
-      --mark-color: var(--cd-beige);
+      --cd-thumb: rgba(246, 240, 240, 0.72);
+      --cd-hairline: rgba(246, 240, 240, 0.10);
+      --cd-hover: rgba(249, 213, 152, 0.07);
+      --cd-active: rgba(249, 213, 152, 0.12);
+      --cd-selection-bg: rgba(241, 148, 8, 0.35);
+      --cd-selection-color: #ffffff;
     }
 
     ::selection {
-      background: rgba(241, 148, 8, 0.35);
-      color: #ffffff;
+      background: var(--cd-selection-bg);
+      color: var(--cd-selection-color);
+    }
+
+    @supports (-moz-appearance: none) {
+      html {
+        scrollbar-width: thin;
+        scrollbar-color: var(--cd-thumb) var(--cd-scroll-track);
+      }
     }
 
     body {
       background-color: var(--cd-backdrop);
       color: var(--cd-white);
       text-shadow: 1px 1px 1px var(--cd-shadow);
-      scrollbar-width: thin;
-      scrollbar-color: var(--cd-white) var(--cd-scroll-track);
     }
 
     /* 简洁游戏风纯色滚动条：1px 中心轨道与 5px 滑块 */
@@ -139,7 +201,7 @@
     }
 
     ::-webkit-scrollbar-thumb {
-      background-color: rgba(246, 240, 240, 0.72);
+      background-color: var(--cd-thumb);
       border: 4px solid transparent;
       background-clip: padding-box;
       border-radius: 0;
@@ -155,10 +217,8 @@
     }
 
     .sidebar {
-      background-color: #151413;
+      background-color: var(--sidebar-bg);
       border-right: 1px solid var(--cd-border);
-      scrollbar-width: thin;
-      scrollbar-color: var(--cd-white) var(--cd-scroll-track);
     }
 
     .sidebar .app-name {
@@ -242,6 +302,11 @@
       display: block;
     }
 
+    html[data-theme="dark"] .cd-theme-toggle .cd-icon-sun,
+    html[data-theme="light"] .cd-theme-toggle .cd-icon-moon {
+      display: none;
+    }
+
     .sidebar-nav > ul > li > p,
     .sidebar-nav > ul > li > strong {
       font-family: var(--font-family-display);
@@ -263,8 +328,8 @@
 
     .sidebar-nav a:hover {
       color: var(--cd-gold) !important;
-      background-color: rgba(249, 213, 152, 0.07);
-      border-left-color: rgba(249, 213, 152, 0.65);
+      background-color: var(--cd-hover);
+      border-left-color: var(--cd-gold);
     }
 
     .sidebar-nav li.active > a {
@@ -272,7 +337,7 @@
       font-weight: bold;
       text-shadow: 2px 2px 1px var(--cd-shadow);
       border-left-color: var(--cd-underline);
-      background-color: rgba(249, 213, 152, 0.12);
+      background-color: var(--cd-active);
     }
 
     .search {
@@ -302,7 +367,6 @@
     .markdown-section h4 {
       font-family: var(--font-family-display);
       color: var(--cd-gold);
-      text-shadow: 2px 2px 1px var(--cd-shadow);
       letter-spacing: 0.015em;
     }
 
@@ -323,7 +387,6 @@
 
     .markdown-section strong {
       color: var(--cd-beige);
-      text-shadow: 2px 2px 1px var(--cd-shadow);
     }
 
     .markdown-section hr {
@@ -345,14 +408,13 @@
       font-family: var(--font-family-display);
       color: var(--cd-beige);
       background-color: var(--cd-slot);
-      border-bottom: 1px solid rgba(249, 213, 152, 0.35);
-      text-shadow: 2px 2px 1px var(--cd-shadow);
+      border-bottom: 1px solid var(--cd-gold);
       font-weight: 600;
     }
 
     .markdown-section th,
     .markdown-section td {
-      border: 1px solid rgba(246, 240, 240, 0.10);
+      border: 1px solid var(--cd-hairline);
       padding: 8px 12px;
     }
 
@@ -361,9 +423,9 @@
     }
 
     .markdown-section pre {
-      background-color: #131211 !important;
-      border: 1px solid rgba(249, 213, 152, 0.18);
-      border-left: 2px solid rgba(249, 213, 152, 0.55);
+      background-color: var(--codeblock-bg) !important;
+      border: 1px solid var(--cd-border);
+      border-left: 2px solid var(--cd-gold);
       border-radius: 3px;
     }
 
@@ -375,7 +437,7 @@
     .markdown-section :not(pre) > code {
       background: var(--cd-slot);
       color: var(--cd-beige);
-      border: 1px solid rgba(246, 240, 240, 0.12);
+      border: 1px solid var(--cd-hairline);
       border-radius: 2px;
       padding: 0.12em 0.4em;
     }
@@ -449,6 +511,36 @@
       },
       plugins: [
        function (hook) {
+          var CD_THEME_KEY = 'cd-theme';
+          var CD_DARK_ADDON = 'https://cdn.jsdelivr.net/npm/docsify@5.1.0/dist/themes/addons/core-dark.min.css';
+
+          // 应用主题：更新根属性、按需加载暗色扩展表并同步按钮状态
+          // Apply a theme: update the root attribute, load the dark addon on demand and sync the button state
+          function applyTheme(theme, persist) {
+            const dark = theme === 'dark';
+            document.documentElement.setAttribute('data-theme', dark ? 'dark' : 'light');
+            let addon = document.getElementById('cd-dark-addon');
+            if (dark && !addon) {
+              addon = document.createElement('link');
+              addon.id = 'cd-dark-addon';
+              addon.rel = 'stylesheet';
+              addon.href = CD_DARK_ADDON;
+              document.head.appendChild(addon);
+            } else if (!dark && addon) {
+              addon.parentNode.removeChild(addon);
+            }
+            if (persist) {
+              try { localStorage.setItem(CD_THEME_KEY, dark ? 'dark' : 'light'); } catch (e) {}
+            }
+            const button = document.querySelector('.cd-theme-toggle');
+            if (button) {
+              const label = dark ? 'Switch to light theme' : 'Switch to dark theme';
+              button.setAttribute('aria-pressed', dark ? 'true' : 'false');
+              button.setAttribute('title', label);
+              button.setAttribute('aria-label', label);
+            }
+          }
+
           function mountBrandBar() {
             const appNameEl = document.querySelector('.sidebar .app-name');
             if (!appNameEl || appNameEl.querySelector('.cd-brand-bar')) return;
@@ -467,8 +559,17 @@
                   '<a class="cd-icon-link" href="https://discord.gg/ddgbFyhcxB" target="_blank" rel="noopener noreferrer" title="Discord Community" aria-label="Discord Community">' +
                     '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20.317 4.37a19.791 19.791 0 0 0-4.885-1.515.074.074 0 0 0-.079.037c-.21.375-.444.864-.608 1.25a18.27 18.27 0 0 0-5.487 0 12.64 12.64 0 0 0-.617-1.25.077.077 0 0 0-.079-.037A19.736 19.736 0 0 0 3.677 4.37a.07.07 0 0 0-.032.027C.533 9.046-.32 13.58.099 18.057a.082.082 0 0 0 .031.057 19.9 19.9 0 0 0 5.993 3.03.078.078 0 0 0 .084-.028 14.09 14.09 0 0 0 1.226-1.994.076.076 0 0 0-.041-.106 13.107 13.107 0 0 1-1.872-.892.077.077 0 0 1-.008-.128 10.2 10.2 0 0 0 .372-.292.074.074 0 0 1 .077-.01c3.928 1.793 8.18 1.793 12.062 0a.074.074 0 0 1 .078.01c.12.098.246.198.373.292a.077.077 0 0 1-.006.127 12.299 12.299 0 0 1-1.873.892.077.077 0 0 0-.041.107c.36.698.772 1.362 1.225 1.993a.076.076 0 0 0 .084.028 19.839 19.839 0 0 0 6.002-3.03.077.077 0 0 0 .032-.054c.5-5.177-.838-9.674-3.549-13.66a.061.061 0 0 0-.031-.028ZM8.02 15.33c-1.183 0-2.157-1.085-2.157-2.419 0-1.333.956-2.419 2.157-2.419 1.21 0 2.176 1.096 2.157 2.42 0 1.333-.956 2.418-2.157 2.418Zm7.975 0c-1.183 0-2.157-1.085-2.157-2.419 0-1.333.955-2.419 2.157-2.419 1.21 0 2.176 1.096 2.157 2.42 0 1.333-.946 2.418-2.157 2.418Z"/></svg>' +
                   '</a>' +
+                  '<a class="cd-icon-link cd-theme-toggle" aria-pressed="false" title="Switch to dark theme" aria-label="Switch to dark theme">' +
+                    '<svg class="cd-icon-sun" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4.6"/><path d="M11 1h2v3.2h-2zM11 19.8h2V23h-2zM1 11h3.2v2H1zM19.8 11H23v2h-3.2zM4.2 5.6l1.4-1.4 2.3 2.3-1.4 1.4zM16.1 17.5l1.4-1.4 2.3 2.3-1.4 1.4zM4.2 18.4l2.3-2.3 1.4 1.4-2.3 2.3zM16.1 6.5l2.3-2.3 1.4 1.4-2.3 2.3z"/></svg>' +
+                    '<svg class="cd-icon-moon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20.7 14.6A8.9 8.9 0 0 1 9.4 3.3a8.9 8.9 0 1 0 11.3 11.3Z"/></svg>' +
+                  '</a>' +
                 '</div>' +
               '</div>';
+            applyTheme(document.documentElement.getAttribute('data-theme') || 'light', false);
+            const toggle = appNameEl.querySelector('.cd-theme-toggle');
+            if (toggle) toggle.addEventListener('click', function () {
+              applyTheme(document.documentElement.getAttribute('data-theme') === 'dark' ? 'light' : 'dark', true);
+            });
           }
           hook.mounted(mountBrandBar);
           hook.doneEach(mountBrandBar);
