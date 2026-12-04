@@ -676,6 +676,23 @@ void RadialMenu::Activate(int index, int direction, const std::string& lang, ULO
     }
 }
 
+// 交换当前条目在轮盘中的次序，成功后焦点跟随到新槽位。
+// Swap the highlighted entry's order in the wheel and keep focus on its new slot on success.
+bool RadialMenu::MoveHovered(int delta, const std::string& lang, ULONGLONG now) {
+    if (m_level != 1 || m_hovered < 0 || static_cast<std::size_t>(m_hovered) >= m_slices.size()) return false;
+    const auto item = m_slices[m_hovered];
+    if (!HostConfigStore::Instance().MoveRadialEntry({item.mod_id, item.tab_key, item.item_key}, delta)) return false;
+    const std::size_t globalIndex = m_page * kMaxSlices + static_cast<std::size_t>(m_hovered);
+    const std::size_t nextGlobal = delta < 0 ? globalIndex - 1 : globalIndex + 1;
+    m_page = nextGlobal / kMaxSlices;
+    Rebuild(lang);
+    const int nextSlot = static_cast<int>(nextGlobal % kMaxSlices);
+    m_hovered = nextSlot < static_cast<int>(m_slices.size()) ? nextSlot : -1;
+    UpdateTooltip(now);
+    audio::Play(CRIMSON_SOUND_NAVIGATE);
+    return true;
+}
+
 void RadialMenu::Dispatch(OverlayAction action, const std::string& lang, ULONGLONG now) {
     const bool steps = m_hovered >= 0 && static_cast<std::size_t>(m_hovered) < m_slices.size() &&
         m_slices[m_hovered].kind == RadialSliceKind::Item && HasValueStep(m_slices[m_hovered].control);
@@ -706,23 +723,20 @@ void RadialMenu::Dispatch(OverlayAction action, const std::string& lang, ULONGLO
                 }
             }
             break;
+        // [GameHTML] itemquickslotview2.html:127,130 QuickSlotSelectKeyGuide：轮盘内 Z 与 C 移动当前条目，数值改由 A 与 D 调节。
+        // [GameHTML] itemquickslotview2.html:127,130 QuickSlotSelectKeyGuide: inside the wheel Z and C move the highlighted entry while A and D adjust its value.
         case OverlayAction::RadialMovePrev:
-        case OverlayAction::RadialMoveNext:
+        case OverlayAction::RadialMoveNext: {
+            const int delta = action == OverlayAction::RadialMovePrev ? -1 : 1;
             if (m_level == 1 && m_hovered >= 0) {
-                const int delta = action == OverlayAction::RadialMovePrev ? -1 : 1;
-                const auto item = m_slices[m_hovered];
-                if (HostConfigStore::Instance().MoveRadialEntry({item.mod_id, item.tab_key, item.item_key}, delta)) {
-                    const std::size_t globalIndex = m_page * kMaxSlices + static_cast<std::size_t>(m_hovered);
-                    const std::size_t nextGlobal = delta < 0 ? globalIndex - 1 : globalIndex + 1;
-                    m_page = nextGlobal / kMaxSlices;
-                    Rebuild(lang);
-                    const int nextSlot = static_cast<int>(nextGlobal % kMaxSlices);
-                    m_hovered = nextSlot < static_cast<int>(m_slices.size()) ? nextSlot : -1;
-                    UpdateTooltip(now);
-                    audio::Play(CRIMSON_SOUND_NAVIGATE);
-                }
+                MoveHovered(delta, lang, now);
+                break;
             }
+            // 外层轮盘以外没有可移动条目时，Z 与 C 继续用于旋转焦点。
+            // Outside the outer wheel nothing is movable, so Z and C keep rotating focus.
+            Rotate(delta, now);
             break;
+        }
         case OverlayAction::SaveSettings:
             if (m_modUnsaved) {
                 audio::Play(SaveActiveMod() ? CRIMSON_SOUND_CONFIRM : CRIMSON_SOUND_CANCEL);
@@ -1041,21 +1055,38 @@ void RadialMenu::LayoutGuides(const UiTheme& theme, const ViewportMetrics& vp, c
         m_guides.push_back(std::move(guide));
     };
     auto& tr = I18nManager::Instance();
+    // 与设置页一致：可调控件只显示一条合并图标提示，键盘取 A/D，手柄取十字左右。
+    // Matching the settings page: adjustable controls show one combined icon prompt, A/D on keyboard and D-pad left and right on a controller.
+    const auto addSprite = [&](const SpriteInfo& sprite, const std::string& label) {
+        KeyguideButton guide;
+        guide.iconAtlas = sprite.atlas;
+        guide.iconSrc = sprite.rect;
+        guide.label = Utf8ToWide(label);
+        m_guides.push_back(std::move(guide));
+    };
     if (m_hovered >= 0 && static_cast<std::size_t>(m_hovered) < m_slices.size()) {
         const auto& item = m_slices[m_hovered];
+        // [GameHTML] itemquickslotview2.html:127,130 调节提示复用设置页图标与 cmm_key_adjust 文案。
+        // [GameHTML] itemquickslotview2.html:127,130 the adjustment prompt reuses the settings page icon and the cmm_key_adjust label.
         if (item.kind == RadialSliceKind::Item && HasValueStep(item.control)) {
-            add(OverlayAction::NavLeft, VK_LEFT, XINPUT_GAMEPAD_DPAD_LEFT, tr.GetText("cmm_radial_decrease", "Decrease"));
-            add(OverlayAction::NavRight, VK_RIGHT, XINPUT_GAMEPAD_DPAD_RIGHT, tr.GetText("cmm_radial_increase", "Increase"));
+            addSprite(GetSpriteInfo(m_gamepad ? SpriteId::Pad_Dpad_LeftRight : SpriteId::Key_A_D),
+                tr.GetText("cmm_key_adjust", "Adjust"));
         }
-        add(OverlayAction::Activate, VK_RETURN, XINPUT_GAMEPAD_A,
+        // 激活键与设置页一致显示 F，回车仍然是等效别名。
+        // Activation shows F like the settings page while Enter remains an equivalent alias.
+        add(OverlayAction::Activate, 'F', XINPUT_GAMEPAD_A,
             item.kind != RadialSliceKind::Item ? tr.GetText("cmm_key_select", "Select") :
             item.control == CRIMSON_CONTROL_TOGGLE ? tr.GetText("cmm_key_toggle", "Toggle") : tr.GetText("cmm_key_confirm", "Confirm"));
     }
     if (m_level == 1) {
         add(OverlayAction::RadialAdd, 'T', XINPUT_GAMEPAD_X, tr.GetText("cmm_radial_add", "Add"));
         if (m_hovered >= 0) {
-            add(OverlayAction::RadialMovePrev, VK_HOME, XINPUT_GAMEPAD_DPAD_UP, tr.GetText("cmm_radial_move_prev", "Move Forward"));
-            add(OverlayAction::RadialMoveNext, VK_END, XINPUT_GAMEPAD_DPAD_DOWN, tr.GetText("cmm_radial_move_next", "Move Backward"));
+            // 键盘 Z 与 C 在轮盘内移动高亮条目；手柄的十字键只用于切换高亮，没有移动绑定。
+            // The keyboard's Z and C move the highlighted wheel entry; the controller's D-pad only switches highlight and holds no move binding.
+            if (!m_gamepad) {
+                add(OverlayAction::RadialMovePrev, 'Z', XINPUT_GAMEPAD_DPAD_UP, tr.GetText("cmm_radial_move_prev", "Move Forward"));
+                add(OverlayAction::RadialMoveNext, 'C', XINPUT_GAMEPAD_DPAD_DOWN, tr.GetText("cmm_radial_move_next", "Move Backward"));
+            }
             add(OverlayAction::RadialRemove, VK_DELETE, XINPUT_GAMEPAD_Y, tr.GetText("cmm_radial_remove", "Remove"));
         }
     }
