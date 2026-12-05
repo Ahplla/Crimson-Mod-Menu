@@ -3478,6 +3478,10 @@ bool UiController::ProcessInputs(const ViewportMetrics& vp, const std::vector<Ov
 
 bool UiController::ProcessInputsCore(const ViewportMetrics& vp, const std::vector<OverlayAction>& actions,
                                      const MouseState& mouse, const std::string& langCode) {
+    // Alt+F4 请求：无论菜单停在哪一层都关闭菜单并把退出序列交还游戏，未保存修改仍先经过保存提示。
+    // Alt+F4 request: close the menu from any level and hand the quit sequence back to the game; unsaved changes still
+    // go through the save prompt first.
+    if (std::find(actions.begin(), actions.end(), OverlayAction::QuitGame) != actions.end()) return RequestCloseMenu();
     if (m_model.capturingRowIndex != SIZE_MAX) {
         // 优先响应底部按键提示按钮点击（清除/取消）
         // Prioritize bottom keyguide button clicks while capturing (Clear/Cancel)
@@ -4288,7 +4292,8 @@ bool UiController::RenderFrame(ID2D1RenderTarget* dc, float screenWidth, float s
         // Draw the current frame even on close; the caller begins fading after submitting a complete frame.
         const bool tabAction = ProcessTabActions(actions, virtualMouse);
         if (tabAction) std::erase_if(actions, [](OverlayAction action) {
-            return action != OverlayAction::ToggleOpen && action != OverlayAction::PrevTab && action != OverlayAction::NextTab;
+            return action != OverlayAction::ToggleOpen && action != OverlayAction::QuitGame &&
+                action != OverlayAction::PrevTab && action != OverlayAction::NextTab;
         });
         ProcessHoldInputs(actions, virtualMouse, nowTick);
         if (!ProcessInputs(vp, actions, virtualMouse, currentLanguage)) {

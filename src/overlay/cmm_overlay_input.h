@@ -101,7 +101,11 @@ enum class OverlayAction : std::uint16_t {
     // 轮盘内同一按键同时承担添加与删除：悬停已有条目时删除该条目，否则打开完整菜单添加快捷项。
     // One wheel key both adds and removes: with an entry hovered it deletes that entry, otherwise it opens the full
     // menu to add a shortcut.
-    RadialAddOrRemove
+    RadialAddOrRemove,
+    // 菜单打开时按下 Alt+F4：关闭菜单，随后把退出序列交还游戏，由游戏弹出标准退出确认。
+    // Alt+F4 while the menu is open: close the menu, then hand the quit sequence to the game so it raises its standard
+    // quit confirmation.
+    QuitGame
 };
 
 // 鼠标状态快照（由窗口消息采集，供 UI 每帧消费并清空事件位）

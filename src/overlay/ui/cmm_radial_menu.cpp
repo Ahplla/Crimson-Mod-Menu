@@ -708,6 +708,11 @@ void RadialMenu::Dispatch(OverlayAction action, const std::string& lang, ULONGLO
             if (m_level == 2) { audio::Play(CRIMSON_SOUND_CANCEL); GoBack(lang); }
             else Close(now);
             break;
+        // 轮盘内的 Alt+F4 只关闭轮盘，退出序列在输入交还游戏后补发。
+        // Alt+F4 inside the wheel only closes the wheel; the quit sequence is replayed once input goes back to the game.
+        case OverlayAction::QuitGame:
+            Close(now);
+            break;
         case OverlayAction::RadialAdd:
             m_addRequested = m_menuRequested = true;
             Close(now);
@@ -863,6 +868,7 @@ bool RadialMenu::Update(const RadialInput& input, const std::string& lang, const
     // Exit and paging win over activation to prevent input leaking into the next level; a release executes at most one action.
     for (const auto action : input.actions) {
         if (action == OverlayAction::BackOrClose || action == OverlayAction::ToggleOpen ||
+            action == OverlayAction::QuitGame ||
             action == OverlayAction::RadialTrigger || action == OverlayAction::RadialAdd || action == OverlayAction::RadialRemove ||
             action == OverlayAction::RadialAddOrRemove ||
             action == OverlayAction::RadialMovePrev || action == OverlayAction::RadialMoveNext ||

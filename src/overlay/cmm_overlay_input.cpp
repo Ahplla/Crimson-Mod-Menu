@@ -1,6 +1,7 @@
 // cmm_overlay_input.cpp — 覆盖层输入子系统：游戏窗口子类化、IAT/XInput 输入屏蔽、剪贴板与 IME 文本输入
 // cmm_overlay_input.cpp — Overlay input subsystem: game window subclassing, IAT/XInput input suppression, clipboard & IME text input
 #include "cmm_overlay_input.h"
+#include "cmm_alt_f4_quit.h"
 #include "cmm_close_escape_guard.h"
 #include "cmm_cursor_clip_tracker.h"
 #include "cmm_xinput_hook_table.h"
@@ -131,6 +132,9 @@ CursorClipTracker g_cursorClip;
 // The menu toggle key (e.g. F5) is likewise isolated until release after closing; gamepad closing buttons have their own guard.
 CloseEscapeGuard g_closeToggleGuard;
 ClosePadGuard g_closePadGuard;
+// 菜单打开时被吞掉的 Alt+F4：菜单彻底关闭后再把同一次退出序列交还游戏。
+// Alt+F4 swallowed while the menu is open: the same quit sequence goes back to the game once the menu has fully closed.
+AltF4QuitGuard g_altF4Quit;
 // 菜单打开前游戏已收到按下的键鼠，打开期间只放行它们的释放。
 // Keys and buttons the game saw pressed before the menu opened; only their releases pass while it is open.
 HeldGameInput g_heldGameInput;
@@ -163,6 +167,19 @@ bool ForwardsHeldRelease(UINT msg, WPARAM wParam, LPARAM lParam) {
     UINT size = sizeof(buffer);
     const UINT read = ::GetRawInputData(reinterpret_cast<HRAWINPUT>(lParam), RID_INPUT, buffer, &size, sizeof(RAWINPUTHEADER));
     return read != static_cast<UINT>(-1) && g_heldGameInput.HasHeldRawRelease(buffer, read);
+}
+
+// 补发 Alt+F4：带 Alt 上下文的系统键按下与抬起，交给游戏自身的退出流程处理，宿主从不自行结束进程。
+// Replay Alt+F4 as an Alt-context system key down and up so the game's own quit flow handles it; the host never ends the process itself.
+void ReplayAltF4ToGame(HWND hwnd) {
+    if (!hwnd || !IsWindow(hwnd)) return;
+    const auto scan = static_cast<LPARAM>(MapVirtualKeyW(VK_F4, MAPVK_VK_TO_VSC)) << 16;
+    // bit 29 标记 Alt 上下文；抬起消息另置 bit 30（先前按下）与 bit 31（状态转换）。
+    // Bit 29 marks the Alt context; the key-up message also sets bit 30 (previously down) and bit 31 (transition).
+    constexpr auto context = static_cast<LPARAM>(std::uintptr_t{1} << 29);
+    PostMessageW(hwnd, WM_SYSKEYDOWN, VK_F4, 1 | scan | context);
+    PostMessageW(hwnd, WM_SYSKEYUP, VK_F4, 1 | scan | context |
+        static_cast<LPARAM>(std::uintptr_t{1} << 30) | static_cast<LPARAM>(std::uintptr_t{1} << 31));
 }
 
 // 内联 XInput 钩子（拦截所有 xinput1_4 / xinput1_3 / xinput9_1_0 动态调用与 XInputGetStateEx）
@@ -1781,6 +1798,19 @@ LRESULT CALLBACK OverlayInput::SubclassWndProc(HWND hwnd, UINT msg, WPARAM wPara
         }
     }
 
+    // 菜单打开时接管 Alt+F4：吞掉退出序列，关闭菜单，菜单彻底关闭后再把同一次序列交还游戏。
+    // Take over Alt+F4 while the menu is open: swallow the quit sequence, close the menu, then hand the same sequence back
+    // to the game once the menu has fully closed.
+    if (self.IsMenuOpen() && !self.IsCapturingKeybind() && AltF4QuitGuard::IsAltF4Sequence(msg, wParam, lParam)) {
+        // 只对首次按下发起请求；系统自动重复保持吞掉，不重复关闭菜单。
+        // Only the first press starts the request; auto-repeat stays swallowed and never closes the menu twice.
+        if (msg == WM_SYSKEYDOWN && (lParam & (1LL << 30)) == 0) {
+            g_altF4Quit.Intercept(GetTickCount64());
+            self.PushAction(OverlayAction::QuitGame);
+        }
+        return 0;
+    }
+
     // 轮盘触发键由每帧轮询识别；菜单关闭时吞掉其按键消息，避免游戏收到同一次按键。
     // The radial trigger key is detected by per-frame polling; swallow its key messages while closed so the game never sees the press.
     if (!virtualTextKey && !self.IsMenuOpen() && !self.IsCapturingKeybind() &&
@@ -2844,6 +2874,11 @@ void OverlayInput::UpdateFrame() {
     HWND attached = m_attachedHwnd.load(std::memory_order_acquire);
     HWND fg = GetForegroundWindow();
     const bool fgMatches = (!attached && fg != nullptr) || (attached && fg == attached);
+    // 菜单彻底关闭后把被吞掉的 Alt+F4 交还游戏，由游戏自身的退出流程弹出标准确认。
+    // Hand the swallowed Alt+F4 back to the game once the menu is fully closed, so its own quit flow raises the standard confirmation.
+    if (g_altF4Quit.Pending() && !IsMenuOpen() && g_altF4Quit.Take(now) && attached && fgMatches) {
+        ReplayAltF4ToGame(attached);
+    }
     // 读取屏蔽前的物理键及修饰键，保证菜单输入隔离期间仍能检测开关热键。
     // Read unfiltered physical keys and modifiers so the toggle hotkey remains detectable during menu input isolation.
     const auto readKey = g_origGetAsyncKeyState ? g_origGetAsyncKeyState : &::GetAsyncKeyState;
