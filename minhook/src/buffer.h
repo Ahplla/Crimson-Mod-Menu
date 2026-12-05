@@ -42,6 +42,9 @@ VOID   UninitializeBuffer(VOID);
 LPVOID AllocateBuffer(LPVOID pOrigin);
 BOOL   ReserveBufferNear(LPVOID pOrigin, ULONG_PTR range);
 VOID   FreeBuffer(LPVOID pBuffer);
+// 保留已发布跳板直到进程退出。
+// Retain a published trampoline until process exit.
+VOID   RetainBuffer(LPVOID pBuffer);
 BOOL   IsExecutableAddress(LPVOID pAddress);
 VOID   GetLastBufferAllocationDiagnostic(DWORD* lastError,
                                          UINT* allocationAttempts,

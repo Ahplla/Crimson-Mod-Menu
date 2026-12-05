@@ -2514,8 +2514,7 @@ void ModRegistry::InvalidateHostOverlaysTabLocked() {
     for (auto& m : m_mods) {
         if (m.mod_id != "CrimsonModMenu") continue;
         // 叠加层管理页与诊断页都按图层列表生成行，图层增删或启用状态变化时两页都要重建。
-        // The overlay page and the diagnostics page both build rows from the layer list, so both are rebuilt when
-        // a layer is added, removed or toggled.
+        // Both pages build rows from the layer list and are rebuilt when a layer is added, removed or toggled.
         bool invalidated = false;
         for (auto& t : m.tabs) {
             if (t.key != "Overlays" && t.key != "Diagnostics") continue;

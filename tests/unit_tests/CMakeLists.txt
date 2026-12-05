@@ -13,6 +13,7 @@ add_executable(cmm_unit_tests
     test_tab_scroll.cpp
     test_dcomp_backend.cpp
     test_audit_regressions.cpp
+    test_audit_fixes.cpp
     test_present_state.cpp
     test_native_input.cpp
     test_hook_pool.cpp

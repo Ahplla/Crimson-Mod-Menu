@@ -1,3 +1,4 @@
+#include "core/cmm_diagnostics_text.h"
 #include "overlay/cmm_system_fonts.h"
 // Crimson Mod Menu 的 DLL 入口源文件：把自身注册为宿主模组，并启动 DXGI 叠加层与后台工作线程
 // DLL entry source of Crimson Mod Menu: registers itself as the host mod, and starts the DXGI overlay plus the background worker thread
@@ -88,7 +89,7 @@ const char* PickByLang(const char* lang_code, const LangText* rows, std::size_t 
 constexpr char kSelfModName[] = "Crimson Mod Menu";
 // 宿主自身注册的模组 ID，注册结构与诊断图表键都使用它
 // The mod ID the host registers for itself; both the registration and the diagnostics chart keys use it
-constexpr char kSelfModId[] = cmm::kHostModId;
+constexpr const char* kSelfModId = cmm::kHostModId;
 
 // 模组描述的多语言表
 // Localized table of the mod description
@@ -874,8 +875,7 @@ int SelfGetTabs(const char* lang_code, CrimsonModTabList* out_tabs, void*) {
     s_tabs[0] = { "General",  PickByLang(lang_code, kSelfTabGeneral,  std::size(kSelfTabGeneral),  "General") };
     s_tabs[1] = { "Overlays", PickByLang(lang_code, kSelfTabOverlays, std::size(kSelfTabOverlays), "Overlays") };
     // 诊断页签排在关于之前，且只在性能诊断开启时出现；关闭后页签整体隐藏。
-    // The Diagnostics tab sits before About and only exists while performance diagnostics are enabled;
-    // switching them off hides the tab entirely.
+    // The Diagnostics tab sits before About and only exists while performance diagnostics are enabled; switching them off hides the tab entirely.
     int tabCount = 2;
     if (cmm::HostConfigStore::Instance().GetSnapshot().diagnostics_enabled) {
         s_tabs[tabCount++] = { "Diagnostics", PickByLang(lang_code, kSelfTabDiagnostics, std::size(kSelfTabDiagnostics), "Diagnostics") };
@@ -1080,8 +1080,7 @@ int SelfGetTabContent(const char* tab_key, const char* lang_code, CrimsonModTabC
         // 组装 General 页的六个区块：本地化 & 快捷键 & 轮盘 & 持久化 & 测试与辅助 & 通知
         // Assemble the General-page sections: localization & hotkeys & radial & persistence & testing & toasts
         // 每个区块使用独立下标，新增区块前先扩大数组并同步 section_count，避免互相覆盖导致开关消失
-        // Give every section its own index, and grow the array together with section_count before adding one,
-        // so sections cannot overwrite each other and hide their toggles
+        // Give every section its own index, and grow the array together with section_count before adding one, so sections cannot overwrite each other and hide their toggles
         s_sections[0] = {
             "sec_self_localization",
             PickByLang(lang_code, kSelfSecLocalization, std::size(kSelfSecLocalization), "Language & Localization"),
@@ -1216,8 +1215,7 @@ int SelfGetTabContent(const char* tab_key, const char* lang_code, CrimsonModTabC
         s_appearance_items[2].current_value = crimson::Value(static_cast<int>(cfg.radial_background_opacity));
         s_sections[6] = {"sec_self_appearance",PickByLang(lang_code,appearanceTitle,std::size(appearanceTitle),appearanceTitle[0].text),s_appearance_items,3};
         // 性能诊断开关放在这里：诊断页签只在这个开关打开时出现，关掉后页签整体消失。
-        // The performance diagnostics switch lives here: the Diagnostics tab only exists while this switch is on,
-        // so turning it off removes the whole tab.
+        // The performance diagnostics switch lives here: the Diagnostics tab only exists while this switch is on, so turning it off removes the whole tab.
         s_diag_items[0] = crimson::Toggle(
             "Diagnostics.Enabled",
             PickByLang(lang_code, kSelfDiagEnable, std::size(kSelfDiagEnable), kSelfDiagEnable[0].text),
@@ -1303,8 +1301,7 @@ int SelfGetTabContent(const char* tab_key, const char* lang_code, CrimsonModTabC
     }
 
     // "Diagnostics" 页：聚合周期与立即写出、帧率/帧时间图表、逐层耗时图表与环境配置表
-    // "Diagnostics" page: aggregation period and write-now, frame-rate and frame-time charts, per-layer cost charts
-    // and the environment table
+    // "Diagnostics" page: aggregation period and write-now, frame-rate and frame-time charts, per-layer cost charts and the environment table
     if (std::strcmp(tab_key, "Diagnostics") == 0) {
         static thread_local CrimsonModSettingItem s_perf_items[2];
         static thread_local CrimsonModSettingItem s_frame_items[2];
@@ -1317,8 +1314,7 @@ int SelfGetTabContent(const char* tab_key, const char* lang_code, CrimsonModTabC
         static thread_local std::vector<const char*> s_table_cell_ptrs;
         static const char* s_table_headers[2]{};
         // 图表配置只在缺失时挂接一次：重新 Set 会清空已有采样，曲线不应因翻页而重来。
-        // Chart configs are attached once when missing: re-running Set would clear existing samples, so the curves
-        // must not restart just because the page was rebuilt.
+        // Chart configs are attached once when missing: re-running Set would clear existing samples, so the curves must not restart just because the page was rebuilt.
         static thread_local CrimsonChartSeries s_fps_series{};
         static thread_local CrimsonChartSeries s_ms_series[2]{};
         static thread_local CrimsonChart s_fps_chart{};
@@ -1346,8 +1342,7 @@ int SelfGetTabContent(const char* tab_key, const char* lang_code, CrimsonModTabC
         }
         if (!charts.Find(kSelfModId, "Diagnostics", "Diagnostics.MsChart")) {
             // 两条曲线：平均帧时间与窗口内最长帧时间，避免把最长值当成帧时间读数
-            // Two series: the average frame time and the window's worst frame time, so the worst value is never
-            // mistaken for the frame time reading
+            // Two series: the average frame time and the window's worst frame time, so the worst value is never mistaken for the frame time reading
             s_ms_series[0].label = "avg ms";
             s_ms_series[0].capacity = 120;
             s_ms_series[1].label = "worst ms";
@@ -1363,10 +1358,8 @@ int SelfGetTabContent(const char* tab_key, const char* lang_code, CrimsonModTabC
             charts.Set(kSelfModId, "Diagnostics", "Diagnostics.MsChart", &s_ms_chart, layout_changed);
         }
 
-        // 每层一行图表：行按已注册图层生成，采样数据由渲染线程推送，因此图层在打开页面前
-        // 就已出现，也不会因为当时还没有采样而漏掉。
-        // One chart row per layer: rows follow registered layers while samples arrive from the render thread,
-        // so a layer shows up before the page is opened and is never dropped just because it had no sample yet.
+        // 每层一行图表：按已注册图层生成，渲染线程推送采样，没有采样的图层也会出现。
+        // One chart row per layer: rows follow registered layers while samples arrive from the render thread, so a layer shows up before the page is opened and is never dropped just because it had no sample yet.
         const auto registeredLayers = cmm::ModRegistry::Instance().GetOverlayLayersSnapshot();
         std::vector<cmm::OverlayLayerTiming> layers;
         diag.SnapshotOverlay(&layers);
@@ -1383,7 +1376,7 @@ int SelfGetTabContent(const char* tab_key, const char* lang_code, CrimsonModTabC
             const auto& layer = registered;
             s_layer_keys.push_back("Diagnostics.Layer:" + layer.mod_id + ":" + layer.layer_id);
             s_layer_titles.push_back(layer.display_name.empty()
-                ? layer.mod_id + " / " + layer.layer_id
+                ? layer.mod_id + " & " + layer.layer_id
                 : layer.display_name + " [" + layer.mod_id + "]");
             const std::string& chart_key = s_layer_keys.back();
             if (!charts.Find(kSelfModId, "Diagnostics", chart_key)) {
@@ -1420,31 +1413,33 @@ int SelfGetTabContent(const char* tab_key, const char* lang_code, CrimsonModTabC
         const std::string configPath = WideToUtf8(cmm::HostConfigStore::Instance().GetPath());
         const std::string logPath = WideToUtf8(cmm::GetLogFilePath());
 
+        const auto& text = cmm::GetDiagnosticsText(lang_code ? lang_code : "eng");
         s_table_cells.clear();
         const auto addRow = [&](const std::string& label, const std::string& value) {
             s_table_cells.push_back(label);
             s_table_cells.push_back(value);
         };
-        addRow("Version", std::format("{} / API {} B", CRIMSON_MOD_MENU_VERSION_STRING, sizeof(CrimsonModMenuApiV1)));
-        addRow("Game", env.game_exe.empty() ? std::string("--") : std::format("{} {}", env.game_exe, env.game_version));
-        addRow("Renderer", backend.bound
-            ? std::format("{} {}x{}  color={}  white={:.0f} nits", backend.d3d12 ? "D3D12" : "D3D11",
-                          backend.width, backend.height, backend.color_mode, backend.paper_white_nits)
-            : std::string("unbound"));
-        addRow("Presented frames", std::to_string(frameIndex));
-        addRow("Display", env.display_width
+        addRow(text.labels[0], std::format("{} & API {} B", CRIMSON_MOD_MENU_VERSION_STRING, sizeof(CrimsonModMenuApiV1)));
+        addRow(text.labels[1], env.game_exe.empty() ? std::string("--") : std::format("{} {}", env.game_exe, env.game_version));
+        addRow(text.labels[2], backend.bound
+            ? std::format("{} {}x{} & {} {} & {} {:.0f} nits", backend.d3d12 ? "D3D12" : "D3D11",
+                          backend.width, backend.height, text.color_mode, backend.color_mode,
+                          text.reference_white, backend.paper_white_nits)
+            : std::string(text.disconnected));
+        addRow(text.labels[3], std::to_string(frameIndex));
+        addRow(text.labels[4], env.display_width
             ? std::format("{}x{}@{} Hz", env.display_width, env.display_height, env.display_refresh_hz)
             : std::string("--"));
-        addRow("GPU", env.gpu.empty() ? std::string("--") : std::format("{}  {} MiB", env.gpu, env.vram_mib));
-        addRow("CPU", env.cpu.empty() ? std::string("--") : env.cpu);
-        addRow("Memory", std::format("{} MiB free / {} MiB total", env.ram_available_mib, env.ram_total_mib));
-        addRow("Windows", env.windows_version.empty() ? std::string("--") : env.windows_version);
-        addRow("Language", (lang_code && lang_code[0]) ? lang_code : "eng");
-        addRow("Mods", std::format("{} mods / {} overlay layers",
-                                   cmm::ModRegistry::Instance().GetModCount(), drawnLayerCount));
-        addRow("Period", std::format("{} s", cfg.diagnostics_period_seconds));
-        addRow("Config file", configPath.empty() ? std::string("--") : configPath);
-        addRow("Log file", logPath.empty() ? std::string("--") : logPath);
+        addRow(text.labels[5], env.gpu.empty() ? std::string("--") : std::format("{}  {} MiB", env.gpu, env.vram_mib));
+        addRow(text.labels[6], env.cpu.empty() ? std::string("--") : env.cpu);
+        addRow(text.labels[7], std::format("{} MiB {} & {} MiB {}", env.ram_available_mib, text.available, env.ram_total_mib, text.total));
+        addRow(text.labels[8], env.windows_version.empty() ? std::string("--") : env.windows_version);
+        addRow(text.labels[9], (lang_code && lang_code[0]) ? lang_code : "eng");
+        addRow(text.labels[10], std::format("{} {} & {} {}",
+                                   cmm::ModRegistry::Instance().GetModCount(), text.mods, drawnLayerCount, text.layers));
+        addRow(text.labels[11], std::format("{} s", cfg.diagnostics_period_seconds));
+        addRow(text.labels[12], configPath.empty() ? std::string("--") : configPath);
+        addRow(text.labels[13], logPath.empty() ? std::string("--") : logPath);
 
         s_table_cell_ptrs.clear();
         s_table_cell_ptrs.reserve(s_table_cells.size());
@@ -1820,8 +1815,7 @@ void RegisterMenu() {
     cmm::ModRegistry::Instance().RegisterMod(&reg);
 
     // 性能诊断的图表采样：直接写进诊断页的两条曲线；菜单关闭时渲染线程仍会推送，曲线因此保持连续。
-    // Chart sink for performance diagnostics: writes straight into the two Diagnostics-page curves; the render thread
-    // keeps pushing while the menu is closed, so the curves stay continuous.
+    // Chart sink for performance diagnostics: writes straight into the two Diagnostics-page curves; the render thread keeps pushing while the menu is closed, so the curves stay continuous.
     cmm::Diagnostics::Instance().SetChartSink([](float average_fps, float average_ms, float worst_ms) {
         auto& charts = cmm::ChartStore::Instance();
         charts.Push(kSelfModId, "Diagnostics", "Diagnostics.FpsChart", 0, average_fps);
@@ -1829,8 +1823,7 @@ void RegisterMenu() {
         charts.Push(kSelfModId, "Diagnostics", "Diagnostics.MsChart", 1, worst_ms);
     });
     // 逐层耗时曲线：图表键与诊断页的图层行同构，未打开过诊断页时 Push 自动失败，不会拖慢渲染
-    // Per-layer cost curves: chart keys mirror the layer rows on the diagnostics page; pushes fail harmlessly
-    // while that page has never been built, so rendering never slows down
+    // Per-layer cost curves: chart keys mirror the layer rows on the diagnostics page; pushes fail harmlessly while that page has never been built, so rendering never slows down
     cmm::Diagnostics::Instance().SetOverlaySink([](const char* mod_id, const char* layer_id, float milliseconds) {
         std::string key = "Diagnostics.Layer:";
         key += mod_id ? mod_id : "";
@@ -1892,7 +1885,10 @@ DWORD WINAPI RunMenu(void* pinned_module) {
         }
     }
     cmm::StopCallbackWatchdog();
-    cmm::hook::ManagedHookManager::Instance().Shutdown();
+    if (!cmm::hook::ManagedHookManager::Instance().Shutdown()) {
+        cmm::LogError("managed_hooks_shutdown_failed=1; self_pin_retained=1");
+        ExitThread(1);
+    }
     cmm::scanner::ResetScannerCaches();
     cmm::ModLogStore::Instance().Shutdown();
     cmm::UninstallCrashHandler();

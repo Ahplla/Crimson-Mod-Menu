@@ -1,5 +1,5 @@
-// 宿主托管的模组日志实现：按 <host>.logs/<mod_id>/<mod_id>-<timestamp>.log 落盘，支持自定义保留数量与异步写盘
-// Host-managed mod log implementation: writes to <host>.logs/<mod_id>/<mod_id>-<timestamp>.log with configurable retention and async I/O
+// 宿主托管的模组日志实现：按宿主数据根目录与模组目录分层落盘，支持自定义保留数量与异步写盘
+// Host-managed mod log implementation: writes under the host data root and each mod folder with configurable retention and async I/O
 #include "cmm_mod_log.h"
 #include "cmm_log.h"
 #include "../mod_discovery/cmm_control_values.h"
@@ -13,6 +13,9 @@
 #include <cstring>
 #include <deque>
 #include <memory>
+#include <future>
+#include <functional>
+#include <atomic>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -121,7 +124,10 @@ void MigrateLegacyLogDirectory(const std::wstring& rootDir) {
     do {
         if ((entry.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) continue;
         if (wcscmp(entry.cFileName, L".") == 0 || wcscmp(entry.cFileName, L"..") == 0) continue;
-        const std::wstring targetDir = rootDir + L"\\" + entry.cFileName;
+        const std::wstring name(entry.cFileName);
+        const std::string id = WideToUtf8(name);
+        if (!SafeModId(id)) continue;
+        const std::wstring targetDir = rootDir + L"\\" + name;
         EnsureDirectoryExists(targetDir);
         WIN32_FIND_DATAW file{};
         const std::wstring files = legacyRoot + L"\\" + entry.cFileName + L"\\*";
@@ -235,372 +241,281 @@ std::string SanitizeMessage(const char* message) {
     return out;
 }
 
-// 单个模组的托管日志状态
-// Per-mod managed log state
+// 配置字段由入队锁保护；文件句柄与路径只由工作线程访问。
+// The queue lock protects configuration; only the writer thread accesses file handles and paths.
 struct ModLogChannel {
     std::string mod_id;
+    std::wstring root_dir;
     std::uint32_t max_files = ModLogStore::kDefaultMaxFiles;
     CrimsonLogLevel min_level = CRIMSON_LOG_TRACE;
     std::uint32_t flags = 0;
+    std::uint64_t dropped_lines = 0;
     std::wstring file_path;
     HANDLE file_handle = INVALID_HANDLE_VALUE;
-    std::uint64_t dropped_lines = 0;
-    bool opened = false;
 };
 
-// 异步队列中的待写项
-// Queued write item in the async log queue
-struct QueuedModLogEntry {
-    std::string mod_id;
-    std::string formatted_line;
-    bool flush_now = false;
-};
+#ifdef CMM_UNIT_TESTS
+std::atomic<HANDLE> g_writeEntered{};
+std::atomic<HANDLE> g_writeResume{};
+#endif
 
-// 内部存储状态（全局唯一）
-// Internal store state (process-wide singleton)
+bool OpenChannel(ModLogChannel& ch, std::uint32_t maxFiles) {
+    if (ch.file_handle != INVALID_HANDLE_VALUE) return true;
+    const std::wstring root = ch.root_dir.empty() ? DefaultManagedLogRoot() : ch.root_dir;
+    const std::wstring name = Utf8ToWide(ch.mod_id);
+    const std::wstring dir = root + L"\\" + name;
+    if (!EnsureDirectoryExists(dir)) return false;
+    const std::wstring stamp = FormatSessionStamp();
+    for (unsigned attempt = 0; attempt < 100; ++attempt) {
+        std::wstring path = dir + L"\\" + name + L"-" + stamp;
+        if (attempt) path += L"-" + std::to_wstring(attempt);
+        path += L".log";
+        ch.file_handle = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                     nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (ch.file_handle != INVALID_HANDLE_VALUE) {
+            ch.file_path = std::move(path);
+            PruneModLogFiles(dir, name, ch.file_path, maxFiles);
+            return true;
+        }
+        if (GetLastError() != ERROR_FILE_EXISTS) break;
+    }
+    return false;
+}
+
+void CloseChannel(ModLogChannel& ch) {
+    if (ch.file_handle == INVALID_HANDLE_VALUE) return;
+    FlushFileBuffers(ch.file_handle);
+    CloseHandle(ch.file_handle);
+    ch.file_handle = INVALID_HANDLE_VALUE;
+}
+
+// 所有磁盘操作都在同一个工作线程按队列顺序执行，任务持有频道所有权。
+// Every disk operation runs in queue order on one writer, and each job owns its channel.
 struct ModLogStoreState {
     std::mutex mutex;
+    std::mutex lifecycle_mutex;
     std::condition_variable cv;
-    std::condition_variable flush_cv;
     std::wstring custom_root_dir;
-    std::unordered_map<std::string, ModLogChannel> channels;
-    std::deque<QueuedModLogEntry> queue;
+    std::unordered_map<std::string, std::shared_ptr<ModLogChannel>> channels;
+    std::deque<std::function<void()>> queue;
     std::thread worker;
-    bool worker_started = false;
     bool stopping = false;
-    std::uint64_t processed_seq = 0;
-    std::uint64_t enqueued_seq = 0;
 
-    std::wstring ResolveRootDirLocked() const {
-        return custom_root_dir.empty() ? DefaultManagedLogRoot() : custom_root_dir;
-    }
-
-    // 为频道打开会话日志文件并执行旧日志轮转清理（需在持锁或写线程中调用）
-    // Open a session log file for a channel and prune old files (called under lock or on writer)
-    bool EnsureChannelOpenedLocked(ModLogChannel& ch) {
-        if (ch.opened && ch.file_handle != INVALID_HANDLE_VALUE) return true;
-        const std::wstring rootDir = ResolveRootDirLocked();
-        const std::wstring modWide = Utf8ToWide(ch.mod_id);
-        const std::wstring modDir = rootDir + L"\\" + modWide;
-        if (!EnsureDirectoryExists(modDir)) return false;
-
-        // 同毫秒内重复创建时附加递增序号避免冲突
-        // Append an incrementing suffix if created within the same millisecond to avoid collisions
-        const std::wstring stamp = FormatSessionStamp();
-        HANDLE handle = INVALID_HANDLE_VALUE;
-        std::wstring chosenPath;
-        for (unsigned attempt = 0; attempt < 100; ++attempt) {
-            std::wstring candidate = modDir + L"\\" + modWide + L"-" + stamp;
-            if (attempt > 0) {
-                candidate += L"-" + std::to_wstring(attempt);
-            }
-            candidate += L".log";
-            handle = CreateFileW(candidate.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                                 nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
-            if (handle != INVALID_HANDLE_VALUE) {
-                chosenPath = std::move(candidate);
-                break;
-            }
-            if (GetLastError() != ERROR_FILE_EXISTS) break;
+    std::shared_ptr<ModLogChannel> ChannelLocked(const char* id) {
+        auto& channel = channels[id];
+        if (!channel) {
+            channel = std::make_shared<ModLogChannel>();
+            channel->mod_id = id;
+            channel->root_dir = custom_root_dir;
         }
-        if (handle == INVALID_HANDLE_VALUE) return false;
-
-        ch.file_handle = handle;
-        ch.file_path = chosenPath;
-        ch.opened = true;
-        PruneModLogFiles(modDir, modWide, chosenPath, ch.max_files);
-        return true;
+        return channel;
     }
 
-    void CloseChannelLocked(ModLogChannel& ch) {
-        if (ch.file_handle != INVALID_HANDLE_VALUE) {
-            FlushFileBuffers(ch.file_handle);
-            CloseHandle(ch.file_handle);
-            ch.file_handle = INVALID_HANDLE_VALUE;
-        }
-        ch.opened = false;
-    }
-
-    void EnsureWorkerLocked() {
-        if (worker_started || stopping) return;
-        worker_started = true;
-        worker = std::thread([this] { WorkerLoop(); });
+    void EnqueueLocked(std::function<void()> job) {
+        if (!worker.joinable()) worker = std::thread([this] { WorkerLoop(); });
+        queue.push_back(std::move(job));
+        cv.notify_one();
     }
 
     void WorkerLoop() {
         for (;;) {
-            QueuedModLogEntry entry;
+            std::function<void()> job;
             {
-                std::unique_lock<std::mutex> lock(mutex);
+                std::unique_lock lock(mutex);
                 cv.wait(lock, [&] { return stopping || !queue.empty(); });
-                if (queue.empty()) {
-                    if (stopping) break;
-                    continue;
-                }
-                entry = std::move(queue.front());
+                if (queue.empty()) break;
+                job = std::move(queue.front());
                 queue.pop_front();
-                auto it = channels.find(entry.mod_id);
-                if (it != channels.end()) {
-                    if (EnsureChannelOpenedLocked(it->second) && it->second.file_handle != INVALID_HANDLE_VALUE) {
-                        DWORD written = 0;
-                        WriteFile(it->second.file_handle, entry.formatted_line.data(),
-                                  static_cast<DWORD>(entry.formatted_line.size()), &written, nullptr);
-                        if (entry.flush_now) {
-                            FlushFileBuffers(it->second.file_handle);
-                        }
-                    }
-                }
-                ++processed_seq;
-                if (queue.empty()) {
-                    flush_cv.notify_all();
-                }
             }
+            try { job(); } catch (...) {}
         }
-        // 退出前刷盘并关闭所有打开的句柄
-        // Flush and close all open handles before exiting
-        std::lock_guard<std::mutex> lock(mutex);
-        for (auto& [_, ch] : channels) {
-            CloseChannelLocked(ch);
-        }
-        flush_cv.notify_all();
     }
 
-    ~ModLogStoreState() {
-        std::thread toJoin;
+    void Stop() {
+        std::lock_guard lifecycle(lifecycle_mutex);
         {
-            std::lock_guard<std::mutex> lock(mutex);
+            std::lock_guard lock(mutex);
+            if (!channels.empty()) {
+                auto closing = std::move(channels);
+                channels.clear();
+                EnqueueLocked([closing = std::move(closing)] {
+                    for (const auto& [id, channel] : closing) CloseChannel(*channel);
+                });
+            }
             stopping = true;
             cv.notify_all();
-            if (worker_started && worker.joinable()) {
-                toJoin = std::move(worker);
-                worker_started = false;
-            }
         }
-        if (toJoin.joinable()) toJoin.join();
-        std::lock_guard<std::mutex> lock(mutex);
-        for (auto& [_, ch] : channels) {
-            CloseChannelLocked(ch);
-        }
-        channels.clear();
-        queue.clear();
+        if (worker.joinable()) worker.join();
     }
+    ~ModLogStoreState() { Stop(); }
 };
 
 ModLogStoreState& State() {
-    static ModLogStoreState s;
-    return s;
+    static ModLogStoreState state;
+    return state;
 }
 
-} // namespace
+// 同步控制任务也通过队列执行，等待期间不会持有生产者锁。
+// Synchronous control jobs also use the queue, releasing the producer lock before waiting.
+template<class Result, class Fn>
+std::future<Result> QueueResultLocked(ModLogStoreState& state, Fn fn) {
+    auto task = std::make_shared<std::packaged_task<Result()>>(std::move(fn));
+    auto result = task->get_future();
+    state.EnqueueLocked([task] { (*task)(); });
+    return result;
+}
+
+// 结束匿名命名空间。
+// End the anonymous namespace.
+}
 
 ModLogStore& ModLogStore::Instance() {
     static ModLogStore instance;
     return instance;
 }
-
 ModLogStore::~ModLogStore() = default;
 
 void ModLogStore::SetDirectory(const std::wstring& root_dir) {
-    auto& st = State();
-    // 先刷空当前队列，再切换目录并关闭旧句柄
-    // Drain the current queue before switching directories and closing old handles
+    auto& state = State();
+    std::lock_guard lifecycle(state.lifecycle_mutex);
+    std::future<void> done;
     {
-        std::unique_lock<std::mutex> lock(st.mutex);
-        const std::uint64_t target = st.enqueued_seq;
-        if (st.worker_started) {
-            st.flush_cv.wait(lock, [&] { return st.processed_seq >= target || st.stopping; });
-        }
-        for (auto& [_, ch] : st.channels) {
-            st.CloseChannelLocked(ch);
-            ch.file_path.clear();
-        }
-        st.channels.clear();
-        st.custom_root_dir = root_dir;
-        st.stopping = false;
+        std::lock_guard lock(state.mutex);
+        auto closing = std::move(state.channels);
+        state.channels.clear();
+        state.custom_root_dir = root_dir;
+        state.stopping = false;
+        done = QueueResultLocked<void>(state, [closing = std::move(closing)] {
+            for (const auto& [id, channel] : closing) CloseChannel(*channel);
+        });
     }
+    done.get();
 }
 
 bool ModLogStore::Configure(const char* mod_id, const CrimsonModLogConfig* config) {
     if (!mod_id || !SafeModId(mod_id)) return false;
-    std::uint32_t maxFiles = kDefaultMaxFiles;
+    std::uint32_t maxFiles = kDefaultMaxFiles, flags = 0;
     CrimsonLogLevel minLevel = CRIMSON_LOG_TRACE;
-    std::uint32_t flags = 0;
     if (config) {
-        if (config->struct_size != sizeof(CrimsonModLogConfig)) return false;
-        if ((config->flags & ~kValidModLogFlags) != 0) return false;
-        if (config->max_files > kMaxAllowedFiles) return false;
-        maxFiles = config->max_files == 0 ? kDefaultMaxFiles : config->max_files;
-        if (config->min_level < CRIMSON_LOG_TRACE || config->min_level > CRIMSON_LOG_ERROR) return false;
-        minLevel = config->min_level;
+        if (config->struct_size != sizeof(*config) || (config->flags & ~kValidModLogFlags) ||
+            config->max_files > kMaxAllowedFiles || config->min_level < CRIMSON_LOG_TRACE ||
+            config->min_level > CRIMSON_LOG_ERROR) return false;
+        maxFiles = config->max_files ? config->max_files : kDefaultMaxFiles;
         flags = config->flags;
+        minLevel = config->min_level;
     }
-
-    auto& st = State();
-    std::lock_guard<std::mutex> lock(st.mutex);
-    if (st.stopping) return false;
-    auto& ch = st.channels[mod_id];
-    ch.mod_id = mod_id;
-    ch.max_files = maxFiles;
-    ch.min_level = minLevel;
-    ch.flags = flags;
-    // 若日志文件已打开，立即按新的保留数量裁剪多余旧文件
-    // If the log file is already open, immediately prune excess old files under the new retention limit
-    if (ch.opened && !ch.file_path.empty()) {
-        const std::wstring rootDir = st.ResolveRootDirLocked();
-        const std::wstring modWide = Utf8ToWide(ch.mod_id);
-        PruneModLogFiles(rootDir + L"\\" + modWide, modWide, ch.file_path, ch.max_files);
-    }
+    auto& state = State();
+    std::lock_guard lock(state.mutex);
+    if (state.stopping) return false;
+    auto channel = state.ChannelLocked(mod_id);
+    channel->max_files = maxFiles;
+    channel->min_level = minLevel;
+    channel->flags = flags;
+    state.EnqueueLocked([channel, maxFiles] {
+        if (channel->file_handle == INVALID_HANDLE_VALUE) return;
+        const auto separator = channel->file_path.find_last_of(L"\\/");
+        PruneModLogFiles(channel->file_path.substr(0, separator), Utf8ToWide(channel->mod_id),
+                         channel->file_path, maxFiles);
+    });
     return true;
 }
 
-bool ModLogStore::Log(const char* mod_id, CrimsonLogLevel level,
-                      const char* category_utf8, const char* message_utf8) {
-    if (!mod_id || !SafeModId(mod_id) || !message_utf8) return false;
-    if (level < CRIMSON_LOG_TRACE || level > CRIMSON_LOG_ERROR) return false;
-
+bool ModLogStore::Log(const char* mod_id, CrimsonLogLevel level, const char* category_utf8, const char* message_utf8) {
+    if (!mod_id || !SafeModId(mod_id) || !message_utf8 || level < CRIMSON_LOG_TRACE || level > CRIMSON_LOG_ERROR) return false;
     const std::string category = SanitizeCategory(category_utf8);
     const std::string message = SanitizeMessage(message_utf8);
-    const std::string timestamp = FormatUtcTimestamp();
-
-    // 按宿主格式拼接单行日志：[UTC] [LEVEL] ([category] )message\r\n
-    // Assemble the single log line in host format: [UTC] [LEVEL] ([category] )message\r\n
-    std::string line;
-    line.reserve(timestamp.size() + category.size() + message.size() + 24);
-    line += '[';
-    line += timestamp;
-    line += "] [";
-    line += LevelTag(level);
-    line += "] ";
-    if (!category.empty()) {
-        line += '[';
-        line += category;
-        line += "] ";
-    }
-    line += message;
-    line += "\r\n";
-
-    bool mirrorHost = false;
-    {
-        auto& st = State();
-        std::lock_guard<std::mutex> lock(st.mutex);
-        if (st.stopping) return false;
-        auto it = st.channels.find(mod_id);
-        if (it == st.channels.end()) {
-            ModLogChannel ch;
-            ch.mod_id = mod_id;
-            it = st.channels.emplace(mod_id, std::move(ch)).first;
+    std::string line = "[" + FormatUtcTimestamp() + "] [" + LevelTag(level) + "] ";
+    if (!category.empty()) line += "[" + category + "] ";
+    line += message + "\r\n";
+    auto& state = State();
+    std::lock_guard lock(state.mutex);
+    if (state.stopping) return false;
+    auto channel = state.ChannelLocked(mod_id);
+    if (level < channel->min_level) return true;
+    if (state.queue.size() >= kMaxQueuedModLogLines) { ++channel->dropped_lines; return false; }
+    const auto flags = channel->flags;
+    const auto maxFiles = channel->max_files;
+    state.EnqueueLocked([channel, line = std::move(line), flags, maxFiles, level, category, message] {
+#ifdef CMM_UNIT_TESTS
+        if (const auto entered = g_writeEntered.load()) {
+            SetEvent(entered);
+            if (const auto resume = g_writeResume.load()) WaitForSingleObject(resume, 5000);
         }
-        ModLogChannel& ch = it->second;
-        if (level < ch.min_level) return true;
-        mirrorHost = (ch.flags & CRIMSON_MOD_LOG_MIRROR_HOST) != 0;
-        if (st.queue.size() >= kMaxQueuedModLogLines) {
-            ++ch.dropped_lines;
-            return false;
+#endif
+        if (OpenChannel(*channel, maxFiles)) {
+            DWORD written = 0;
+            WriteFile(channel->file_handle, line.data(), static_cast<DWORD>(line.size()), &written, nullptr);
+            if (flags & CRIMSON_MOD_LOG_FLUSH_IMMEDIATELY) FlushFileBuffers(channel->file_handle);
         }
-        st.EnsureWorkerLocked();
-        st.queue.push_back(QueuedModLogEntry{
-            mod_id,
-            std::move(line),
-            (ch.flags & CRIMSON_MOD_LOG_FLUSH_IMMEDIATELY) != 0
-        });
-        ++st.enqueued_seq;
-        st.cv.notify_one();
-    }
-
-    if (mirrorHost) {
-        const char* cat = category.empty() ? "" : category.c_str();
-        if (level >= CRIMSON_LOG_ERROR) {
-            LogError("[mod:%s%s%s] %s", mod_id, cat[0] ? ":" : "", cat, message.c_str());
-        } else if (level >= CRIMSON_LOG_WARN) {
-            LogWarn("[mod:%s%s%s] %s", mod_id, cat[0] ? ":" : "", cat, message.c_str());
-        } else {
-            LogInfo("[mod:%s%s%s] %s", mod_id, cat[0] ? ":" : "", cat, message.c_str());
+        // 宿主镜像日志同样在后台写，调用线程不会等待另一条磁盘路径。
+        // Mirrored host logs also run in the background so callers never wait for another disk path.
+        if (flags & CRIMSON_MOD_LOG_MIRROR_HOST) {
+            const char* cat = category.c_str();
+            if (level >= CRIMSON_LOG_ERROR) LogError("[mod:%s%s%s] %s", channel->mod_id.c_str(), *cat ? ":" : "", cat, message.c_str());
+            else if (level >= CRIMSON_LOG_WARN) LogWarn("[mod:%s%s%s] %s", channel->mod_id.c_str(), *cat ? ":" : "", cat, message.c_str());
+            else LogInfo("[mod:%s%s%s] %s", channel->mod_id.c_str(), *cat ? ":" : "", cat, message.c_str());
         }
-    }
+    });
     return true;
 }
 
 bool ModLogStore::Flush(const char* mod_id) {
     if (!mod_id || !SafeModId(mod_id)) return false;
-    auto& st = State();
-    std::unique_lock<std::mutex> lock(st.mutex);
-    auto it = st.channels.find(mod_id);
-    if (it == st.channels.end()) return false;
-    const std::uint64_t target = st.enqueued_seq;
-    if (st.worker_started && !st.stopping) {
-        st.flush_cv.wait(lock, [&] { return st.processed_seq >= target || st.stopping; });
+    auto& state = State();
+    std::future<bool> done;
+    {
+        std::lock_guard lock(state.mutex);
+        const auto it = state.channels.find(mod_id);
+        if (state.stopping || it == state.channels.end()) return false;
+        done = QueueResultLocked<bool>(state, [channel = it->second] {
+            return channel->file_handle == INVALID_HANDLE_VALUE || FlushFileBuffers(channel->file_handle) != FALSE;
+        });
     }
-    it = st.channels.find(mod_id);
-    if (it != st.channels.end() && it->second.file_handle != INVALID_HANDLE_VALUE) {
-        FlushFileBuffers(it->second.file_handle);
-    }
-    return true;
+    return done.get();
 }
 
 std::uint32_t ModLogStore::CopyLogPath(const char* mod_id, char* out_path_utf8, std::uint32_t capacity) {
-    if (out_path_utf8 && capacity > 0) out_path_utf8[0] = '\0';
+    if (out_path_utf8 && capacity) *out_path_utf8 = '\0';
     if (!mod_id || !SafeModId(mod_id)) return 0;
-
-    std::wstring path;
+    auto& state = State();
+    std::future<std::wstring> done;
     {
-        auto& st = State();
-        std::lock_guard<std::mutex> lock(st.mutex);
-        if (st.stopping) return 0;
-        auto it = st.channels.find(mod_id);
-        if (it == st.channels.end()) {
-            ModLogChannel ch;
-            ch.mod_id = mod_id;
-            it = st.channels.emplace(mod_id, std::move(ch)).first;
-        }
-        if (!st.EnsureChannelOpenedLocked(it->second)) return 0;
-        path = it->second.file_path;
+        std::lock_guard lock(state.mutex);
+        if (state.stopping) return 0;
+        auto channel = state.ChannelLocked(mod_id);
+        done = QueueResultLocked<std::wstring>(state, [channel, maxFiles = channel->max_files] {
+            return OpenChannel(*channel, maxFiles) ? channel->file_path : std::wstring{};
+        });
     }
-
-    const std::string utf8 = WideToUtf8(path);
+    const auto utf8 = WideToUtf8(done.get());
     if (utf8.empty() || utf8.size() >= UINT32_MAX) return 0;
-    const auto required = static_cast<std::uint32_t>(utf8.size() + 1);
-    if (out_path_utf8 && capacity >= required) {
-        std::memcpy(out_path_utf8, utf8.c_str(), required);
-    }
-    return required;
+    const auto needed = static_cast<std::uint32_t>(utf8.size() + 1);
+    if (out_path_utf8 && capacity >= needed) std::memcpy(out_path_utf8, utf8.c_str(), needed);
+    return needed;
 }
 
 void ModLogStore::CloseMod(const std::string& mod_id) {
-    if (mod_id.empty()) return;
-    auto& st = State();
-    std::unique_lock<std::mutex> lock(st.mutex);
-    const std::uint64_t target = st.enqueued_seq;
-    if (st.worker_started && !st.stopping) {
-        st.flush_cv.wait(lock, [&] { return st.processed_seq >= target || st.stopping; });
-    }
-    auto it = st.channels.find(mod_id);
-    if (it != st.channels.end()) {
-        st.CloseChannelLocked(it->second);
-        st.channels.erase(it);
-    }
-}
-
-void ModLogStore::Shutdown() {
-    auto& st = State();
-    std::thread toJoin;
+    auto& state = State();
+    std::future<void> done;
     {
-        std::lock_guard<std::mutex> lock(st.mutex);
-        st.stopping = true;
-        st.cv.notify_all();
-        if (st.worker_started && st.worker.joinable()) {
-            toJoin = std::move(st.worker);
-            st.worker_started = false;
-        }
+        std::lock_guard lock(state.mutex);
+        const auto it = state.channels.find(mod_id);
+        if (state.stopping || it == state.channels.end()) return;
+        done = QueueResultLocked<void>(state, [channel = it->second] { CloseChannel(*channel); });
+        state.channels.erase(it);
     }
-    if (toJoin.joinable()) {
-        toJoin.join();
-    }
-    std::lock_guard<std::mutex> lock(st.mutex);
-    for (auto& [_, ch] : st.channels) {
-        st.CloseChannelLocked(ch);
-    }
-    st.channels.clear();
-    st.queue.clear();
+    done.get();
 }
 
-} // namespace cmm
+void ModLogStore::Shutdown() { State().Stop(); }
+
+#ifdef CMM_UNIT_TESTS
+void ModLogStore::SetWriteBarrierForTesting(void* entered, void* resume) {
+    g_writeResume.store(static_cast<HANDLE>(resume));
+    g_writeEntered.store(static_cast<HANDLE>(entered));
+}
+#endif
+
+// 结束 cmm 命名空间。
+// End the cmm namespace.
+}

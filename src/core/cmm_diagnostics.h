@@ -23,6 +23,7 @@ struct OverlayLayerTiming {
     double min_ms = 0.0;
     double median_ms = 0.0;
     double p95_ms = 0.0;
+    std::size_t percentile_samples = 0;
     double max_ms = 0.0;
 };
 
@@ -79,16 +80,17 @@ public:
 private:
     Diagnostics() = default;
 
-    static constexpr std::size_t kFrameSamples = 256;
     static constexpr std::size_t kLayerCapacity = 16;
-    static constexpr std::size_t kLayerSamples = 64;
+    static constexpr std::size_t kLayerSamples = 2048;
 
     struct LayerEntry {
         std::string mod_id;
         std::string layer_id;
         std::uint64_t callbacks = 0;
         std::size_t sample_count = 0;
-        std::size_t sample_next = 0;
+        std::uint64_t random_state = 0x9e3779b97f4a7c15ull;
+        double min_ms = 0.0;
+        double max_ms = 0.0;
         double last_ms = 0.0;
         std::uint64_t last_push_tick = 0;
         std::array<double, kLayerSamples> samples{};
@@ -105,9 +107,9 @@ private:
     std::atomic<std::uint64_t> m_presented_frames{0};
     std::atomic<std::int64_t> m_last_aggregate_tick{0};
 
-    std::array<double, kFrameSamples> m_frame_samples{};
-    std::size_t m_frame_sample_count = 0;
-    std::size_t m_frame_sample_next = 0;
+    std::uint64_t m_frame_sample_count = 0;
+    double m_frame_total_ms = 0.0;
+    double m_frame_fastest_ms = 0.0;
     double m_frame_worst_ms = 0.0;
     std::array<LayerEntry, kLayerCapacity> m_layers{};
     std::size_t m_layer_count = 0;
@@ -117,4 +119,6 @@ private:
     std::function<void(const char*, const char*, float)> m_overlay_sink;
 };
 
-} // namespace cmm
+// 结束 cmm 命名空间。
+// End the cmm namespace.
+}

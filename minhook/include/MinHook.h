@@ -177,6 +177,9 @@ extern "C" {
     // Parameters:
     //   pTarget [in] A pointer to the target function.
     MH_STATUS WINAPI MH_RemoveHook(LPVOID pTarget);
+    // 宿主内部移除操作：保留跳板直到进程退出，供在途 detour 继续调用。
+    // Internal host removal: retain the trampoline until process exit for in-flight detours.
+    MH_STATUS WINAPI MH_RemoveHookRetainingTrampoline(LPVOID pTarget);
 
     // Enables an already created hook.
     // Parameters:

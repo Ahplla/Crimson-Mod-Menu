@@ -1,3 +1,4 @@
+int TestAuditFixes();
 // Crimson Mod Menu 单元测试入口：覆盖模组发现/注册契约、宿主配置持久化、会话日志、精灵图集、字体解析、输入状态机、视口缩放与无头渲染回归
 // Crimson Mod Menu unit-test entry point: covers the mod discovery/registration contract, host config persistence, session log, sprite atlas, font resolution, input state machine, viewport scaling and headless rendering regression
 #include "test_api_access.h"
@@ -3185,6 +3186,7 @@ int main() {
     if (RunPreparedTest(TestPresentBackendBackBufferLifetime) != 0) return 1;
     if (RunPreparedTest(TestPresentD3D11State) != 0) return 1;
     if (RunPreparedTest(TestNativeInputIsolation) != 0) return 1;
+    if (RunPreparedTest(TestAuditFixes) != 0) return 1;
     // 退出前主动停止全局单例，避免进程退出时静态析构产生悬空 COM 释放
     // Stop global singletons before exit to avoid dangling COM releases during static destruction
     cmm::hook::ManagedHookManager::Instance().Shutdown();

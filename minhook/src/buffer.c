@@ -55,6 +55,7 @@ typedef struct _MEMORY_BLOCK
     struct _MEMORY_BLOCK *pNext;
     PMEMORY_SLOT pFree;         // First element of the free slot list.
     UINT usedCount;
+    BOOL retained;
 } MEMORY_BLOCK, *PMEMORY_BLOCK;
 
 //-------------------------------------------------------------------------
@@ -86,7 +87,9 @@ VOID UninitializeBuffer(VOID)
     while (pBlock)
     {
         PMEMORY_BLOCK pNext = pBlock->pNext;
-        VirtualFree(pBlock, 0, MEM_RELEASE);
+        // 已发布的托管跳板可能仍被 detour 使用，页面由进程退出时回收。
+        // Published managed trampolines may still be used by detours; process exit reclaims their pages.
+        if (!pBlock->retained) VirtualFree(pBlock, 0, MEM_RELEASE);
         pBlock = pNext;
     }
 }
@@ -313,6 +316,7 @@ static PMEMORY_BLOCK GetMemoryBlockInRange(LPVOID pOrigin, ULONG_PTR range)
         PMEMORY_SLOT pSlot = (PMEMORY_SLOT)pBlock + 1;
         pBlock->pFree = NULL;
         pBlock->usedCount = 0;
+        pBlock->retained = FALSE;
         do
         {
             pSlot->pNext = pBlock->pFree;
@@ -392,6 +396,21 @@ VOID GetLastBufferAllocationDiagnostic(DWORD* lastError,
 }
 
 //-------------------------------------------------------------------------
+// 永久保留已发布的槽，不把槽重新加入空闲链表。
+// Retain a published slot for process lifetime without returning it to the free list.
+VOID RetainBuffer(LPVOID pBuffer)
+{
+    PMEMORY_BLOCK pBlock = g_pMemoryBlocks;
+    ULONG_PTR target = ((ULONG_PTR)pBuffer / MEMORY_BLOCK_SIZE) * MEMORY_BLOCK_SIZE;
+    while (pBlock) {
+        if ((ULONG_PTR)pBlock == target) {
+            pBlock->retained = TRUE;
+            return;
+        }
+        pBlock = pBlock->pNext;
+    }
+}
+
 VOID FreeBuffer(LPVOID pBuffer)
 {
     PMEMORY_BLOCK pBlock = g_pMemoryBlocks;

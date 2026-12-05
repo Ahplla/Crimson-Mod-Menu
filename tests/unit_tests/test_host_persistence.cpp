@@ -161,7 +161,7 @@ int TestHostPersistence() {
     PERSIST_CHECK(file.filename() == L"persist_test.ini");
     // 旧布局的大小写位图后缀还原成原始 mod id，普通名字返回空串
     // The case bitmap of the old layout restores the original mod id, while an ordinary name returns empty
-    PERSIST_CHECK(RestoreLegacyModId(L"persist_test~0000.ini") == L"persist_test.ini");
+    PERSIST_CHECK(RestoreLegacyModId(L"persist_test~000.ini") == L"persist_test.ini");
     PERSIST_CHECK(RestoreLegacyModId(L"weathermod~180") == L"WeatherMod");
     PERSIST_CHECK(RestoreLegacyModId(L"persist_test.ini").empty());
     PERSIST_CHECK(RestoreLegacyModId(L"plain").empty());
