@@ -96,7 +96,10 @@ typedef enum CrimsonControlType {
                                        // File browse / folder select / file save control (game-settings-styled browser modal with overwrite prompt)
     // 全屏字体选择器；constraints.options 包含 Game 时提供游戏字体，值为 Auto、Game 或系统字体族名。
     // Full-screen font picker; include Game in constraints.options to offer game fonts; values are Auto, Game or system family names.
-    CRIMSON_CONTROL_FONT          = 23
+    CRIMSON_CONTROL_FONT          = 23,
+    // RGB 颜色控件（COLOR，Alpha 固定为 255）
+    // RGB color control (COLOR, alpha is fixed at 255)
+    CRIMSON_CONTROL_COLOR_RGB      = 24
 } CrimsonControlType;
 
 // 状态徽章与进度条语义色调（对应游戏 cdcommon.css 语义色）
