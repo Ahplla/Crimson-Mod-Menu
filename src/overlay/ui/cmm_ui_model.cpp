@@ -125,6 +125,16 @@ bool ParseHexColor(const std::string& text, CrimsonColorRGBA& out, bool rgbOnly)
     return true;
 }
 
+wchar_t KeyboardPunctuationLegend(unsigned vk) {
+    if (!IsKeyboardPunctuationKey(vk)) return 0;
+    const auto hwnd = OverlayInput::Instance().GetAttachedWindow();
+    const DWORD thread = hwnd ? GetWindowThreadProcessId(hwnd, nullptr) : 0;
+    const HKL layout = GetKeyboardLayout(thread);
+    // The high bit marks a dead key, such as ABNT's tilde.
+    const UINT character = MapVirtualKeyExW(vk, MAPVK_VK_TO_CHAR, layout) & 0x7fffffff;
+    return character > L' ' && character <= 0xffff ? static_cast<wchar_t>(character) : 0;
+}
+
 // 把内部按键绑定串格式化为可读标签：手柄按位显示键名，键鼠显示修饰键 + 本地化键名
 // Format an internal binding string into a readable label: gamepad buttons by bitmask, keyboard as modifiers + localized key name
 std::string FormatKeybindDisplay(const std::string& raw, bool gamepad) {
@@ -165,6 +175,12 @@ std::string FormatKeybindDisplay(const std::string& raw, bool gamepad) {
         if (b.modifiers & 1) label += "Ctrl + ";
         if (b.modifiers & 2) label += "Alt + ";
         if (b.modifiers & 4) label += "Shift + ";
+        if (const auto character = KeyboardPunctuationLegend(b.code)) {
+            const wchar_t legend[] = {character, L'\0'};
+            label += WideToUtf8(legend);
+            return label;
+        }
+        if (b.code == VK_APPS) return label + "Menu";
         wchar_t keyName[80]{};
         // 虚拟键码 -> 扩展扫描码，供 GetKeyNameTextW 取本地化键名
         // Virtual-key code -> extended scan code, for GetKeyNameTextW to fetch the localized key name
@@ -173,9 +189,8 @@ std::string FormatKeybindDisplay(const std::string& raw, bool gamepad) {
         if (GetKeyNameTextW(lp, keyName, static_cast<int>(std::size(keyName))) > 0) {
             label += WideToUtf8(keyName);
         } else {
-            // 取不到键名时退化为 VK_xx
-            // Fall back to VK_xx when the key name is unavailable
-            label += "VK_" + std::to_string(b.code);
+            // Fall back to the name used in saved bindings when Windows has no key name.
+            label += crimson::binding_detail::KeyName(b.code);
         }
     }
     return label.empty() ? raw : label;
