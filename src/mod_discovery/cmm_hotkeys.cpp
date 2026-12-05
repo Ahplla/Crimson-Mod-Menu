@@ -57,7 +57,7 @@ bool ModRegistry::SetHotkeyListener(const std::string& mod_id, const std::string
     std::shared_ptr<HotkeyListenerState> next;
     if (config) {
         if (config->struct_size != sizeof(*config) || !config->on_triggered ||
-            config->flags != 0 ||
+            (config->flags & ~CRIMSON_HOTKEY_EXACT_GAMEPAD) != 0 ||
             config->binding_count > 32 || (config->binding_count && !config->bindings)) return false;
         next = std::make_shared<HotkeyListenerState>();
         next->mod_id = mod_id; next->listener_id = id;
@@ -67,6 +67,7 @@ bool ModRegistry::SetHotkeyListener(const std::string& mod_id, const std::string
             if (!ValidId(next->tab_key) || !ValidId(next->item_key) || config->binding_count) return false;
         }
         next->callback = config->on_triggered; next->user_data = config->user_data;
+        next->flags = config->flags;
         next->enabled = config->enabled != 0;
         for (unsigned i = 0; i < config->binding_count; ++i) {
             HotkeyBindingState binding;
@@ -215,8 +216,12 @@ void ModRegistry::DispatchHotkeys(const HotkeyInputSnapshot& input) {
                 if (blocked()) { disarm(); return; }
                 if (!listener->active || !listener->enabled) break;
                 const bool connected = !binding.binding.gamepad || input.connected[device];
+                // 精确模式只限制数字按钮；明确绑定的扳机仍须按住，未绑定扳机不影响原有组合。
+                // Exact mode restricts digital buttons; explicitly bound triggers must be held, while unbound triggers do not affect the chord.
+                const bool exactButtons = (listener->flags & CRIMSON_HOTKEY_EXACT_GAMEPAD) == 0 ||
+                    (input.pads[device] & 0xffffu) == (binding.binding.code & 0xffffu);
                 const bool down = binding.binding.gamepad ?
-                    (input.pads[device] & binding.binding.code) == binding.binding.code : MatchesKeyboard(binding.binding, input);
+                    exactButtons && (input.pads[device] & binding.binding.code) == binding.binding.code : MatchesKeyboard(binding.binding, input);
                 if (!connected) { binding.armed[device] = false; continue; }
                 if (!down) { binding.armed[device] = true; continue; }
                 if (!binding.armed[device]) continue;

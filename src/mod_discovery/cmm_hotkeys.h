@@ -32,6 +32,7 @@ struct HotkeyListenerState {
     std::shared_ptr<void> callback_module;
     CrimsonHotkeyCallbackFn callback = nullptr;
     void* user_data = nullptr;
+    std::uint32_t flags = 0;
     bool enabled = false;
     bool active = true;
     std::uint64_t resolved_revision = 0;

@@ -141,6 +141,7 @@ target_link_libraries(cmm_unit_tests PRIVATE
     bcrypt
     version
     psapi
+    pdh
     gdi32
     user32
     imm32

@@ -627,6 +627,33 @@ bool PatchIatSlot(void** slot, void* hook, void* original) {
 
 } // namespace
 
+// 模组读取与菜单内部共享同一套未屏蔽物理按键入口。
+// Mod reads share the menu's unfiltered physical key entry point.
+int OverlayInput::ReadKeyDown(std::uint32_t virtualKey) {
+    return ReadPhysicalKeyDown(virtualKey) ? 1 : 0;
+}
+
+// 手柄采样复用宿主跳板生命周期与断连降频；失败时返回清零的状态。
+// Gamepad reads reuse host trampoline lifetime handling and disconnected polling limits; failures return a cleared state.
+int OverlayInput::ReadGamepad(std::uint32_t index, CrimsonGamepadState* state) {
+    if (!state || state->struct_size != sizeof(*state)) return 0;
+    *state = {};
+    state->struct_size = sizeof(*state);
+    if (index >= XUSER_MAX_COUNT) return 0;
+    NativeInputBypass bypass;
+    XINPUT_STATE physical{};
+    if (ReadXInputStateBypass(index, &physical) != ERROR_SUCCESS) return 0;
+    state->packet = physical.dwPacketNumber;
+    state->buttons = physical.Gamepad.wButtons;
+    state->left_trigger = physical.Gamepad.bLeftTrigger;
+    state->right_trigger = physical.Gamepad.bRightTrigger;
+    state->left_x = physical.Gamepad.sThumbLX;
+    state->left_y = physical.Gamepad.sThumbLY;
+    state->right_x = physical.Gamepad.sThumbRX;
+    state->right_y = physical.Gamepad.sThumbRY;
+    return 1;
+}
+
 // 单例访问
 // Singleton access
 OverlayInput& OverlayInput::Instance() {

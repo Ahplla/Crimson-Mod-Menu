@@ -33,6 +33,30 @@ bool UsesDisabledAppearance(const DisplayRow& row) noexcept {
            row.kind != RowKind::ProgressBar && row.kind != RowKind::StatusBadge;
 }
 
+// 右栏单行文字自动收窄：先量自然宽度，超出可用宽度时二分回退并补三个点，任何长度都不会溢出所在栏。
+// Fit a single-line right-column label: measure its natural width and, when it exceeds the available width, drop the tail
+// with a three-dot suffix through a binary search so no label ever overflows its column.
+std::wstring FitSingleLineText(const RenderContext& ctx, const std::wstring& text, IDWriteTextFormat* fmt, float maxWidth) {
+    if (text.empty() || !fmt || maxWidth <= 0.0f) return text;
+    const auto measure = [&](const std::wstring& value) {
+        return ctx.theme->MeasureTextWidth(value, fmt, 4096.0f);
+    };
+    if (measure(text) <= maxWidth) return text;
+    static const std::wstring kSuffix = L"...";
+    if (measure(kSuffix) > maxWidth) return {};
+    std::size_t low = 0;
+    std::size_t high = text.size();
+    while (low < high) {
+        const std::size_t middle = (low + high + 1) / 2;
+        if (measure(text.substr(0, middle) + kSuffix) <= maxWidth) low = middle;
+        else high = middle - 1;
+    }
+    // 不切断代理对，避免留下半个 UTF-16 字符。
+    // Never split a surrogate pair, so no half UTF-16 character is left behind.
+    if (low > 0 && low < text.size() && (static_cast<unsigned>(text[low]) & 0xFC00u) == 0xDC00u) --low;
+    return text.substr(0, low) + kSuffix;
+}
+
 // 绘制左右箭头图标：禁用态用禁用色，聚焦/悬停用金色，否则用白色
 // Draws a left/right arrow icon: disabled color when disabled, gold when focused/hovered, white otherwise
 void DrawArrow(const RenderContext& ctx, SpriteId id, const D2D1_RECT_F& r,
@@ -785,12 +809,13 @@ void RenderSettingRow(const RenderContext& ctx, std::size_t index, const Display
             DrawArrow(ctx, SpriteId::OptionButton_Left, row.leftArrowBounds, focused, lh, row.item.read_only);
             DrawArrow(ctx, SpriteId::OptionButton_Right, row.rightArrowBounds, focused, rh, row.item.read_only);
 
-            const std::wstring val = Utf8ToWide(FormatItemValueText(row.item));
             const float cy = (row.bounds.top + row.bounds.bottom) * 0.5f;
             // [GameCSS] settingsview.css:47,68,82 align-items:center：开关与枚举值共用整行中心，圆点不改变文字基线。
             // [GameCSS] settingsview.css:47,68,82 align-items:center: toggles and enums share the row center; dots do not shift the text baseline.
             const D2D1_RECT_F vr = D2D1::RectF(row.leftArrowBounds.right + 8.0f, row.bounds.top,
                                                row.rightArrowBounds.left - 8.0f, row.bounds.bottom);
+            const std::wstring val = FitSingleLineText(ctx, Utf8ToWide(FormatItemValueText(row.item)),
+                                                      ctx.theme->FormatValue(), vr.right - vr.left);
             ctx.theme->DrawTextShadowed(ctx.dc, val, ctx.theme->FormatValue(), vr, pickValueBrush(row.item.read_only));
             const float cx = (row.leftArrowBounds.right + row.rightArrowBounds.left) * 0.5f;
             DrawPaginationDots(ctx, cx, cy + 15.0f, 2u, row.item.current_value.bool_val ? 1 : 0);
@@ -859,7 +884,8 @@ void RenderSettingRow(const RenderContext& ctx, std::size_t index, const Display
             const float boxLeft = std::floor(row.leftArrowBounds.right + 8.0f);
             const float boxRight = std::floor(row.rightArrowBounds.left - 8.0f);
             const D2D1_RECT_F eb = D2D1::RectF(boxLeft, row.bounds.top, boxRight, row.bounds.bottom);
-            const std::wstring val = Utf8ToWide(FormatItemValueText(row.item));
+            const std::wstring val = FitSingleLineText(ctx, Utf8ToWide(FormatItemValueText(row.item)),
+                                                      ctx.theme->FormatValue(), eb.right - eb.left);
             ctx.theme->DrawTextShadowed(ctx.dc, val, ctx.theme->FormatValue(), eb, pickValueBrush(row.item.read_only));
             break;
         }
@@ -985,6 +1011,7 @@ void RenderSettingRow(const RenderContext& ctx, std::size_t index, const Display
 
             const D2D1_RECT_F vr = D2D1::RectF(row.sliderTrackBounds.right + 10.0f, row.bounds.top,
                                                row.rightArrowBounds.left - 6.0f, row.bounds.bottom);
+            valStr = FitSingleLineText(ctx, valStr, ctx.theme->FormatValueLeft(), vr.right - vr.left);
             ctx.theme->DrawTextShadowed(ctx.dc, valStr, ctx.theme->FormatValueLeft(), vr,
                                         pickValueBrush(row.item.read_only));
             break;
@@ -1165,67 +1192,86 @@ void RenderSettingRow(const RenderContext& ctx, std::size_t index, const Display
                 ctx.dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(activeX, trackTop + 16.0f), 2.2f, 2.2f), ctx.theme->Gold());
             }
 
-            const std::wstring valW = Utf8ToWide(FormatItemValueText(row.item));
             const D2D1_RECT_F vr = D2D1::RectF(tr.right + 10.0f, row.bounds.top, row.controlBounds.right - 12.0f, row.bounds.bottom);
+            const std::wstring valW = FitSingleLineText(ctx, Utf8ToWide(FormatItemValueText(row.item)),
+                                                       ctx.theme->FormatValueLeft(), vr.right - vr.left);
             ctx.theme->DrawTextShadowed(ctx.dc, valW, ctx.theme->FormatValueLeft(), vr, pickValueBrush(row.item.read_only));
             break;
         }
 
         case RowKind::ProgressBar: {
-            // [GameCSS] gauge.css:15-17 + cdcommon.css:210-218 游戏原生细长量规进度条（6px #101010 槽 + 1px #6c6c6c 边 + 语义色填充 + 上方紧凑文案）
-            // [GameCSS] gauge.css:15-17 + cdcommon.css:210-218 native slim gauge progress bar (6px #101010 trough + 1px #6c6c6c border + semantic fill + clean label above)
+            // [GameCSS] cdcommon.css:210-218 语义色只读进度指示条：单行圆角进度条，数值文字直接落在条内，不再另起一行。
+            // [GameCSS] cdcommon.css:210-218 semantic-toned read-only progress indicator: one rounded bar with the value text
+            // inside it, so the row stays a single line instead of stacking a label above the gauge.
             const float span = std::max(0.0001f, row.item.max_value - row.item.min_value);
             const float ratio = std::clamp((row.item.current_value.float_val - row.item.min_value) / span, 0.0f, 1.0f);
-            const float barLeft = row.controlBounds.left + 24.0f;
-            const float barRight = row.controlBounds.right - 24.0f;
-            const float cy = (row.bounds.top + row.bounds.bottom) * 0.5f;
+            const D2D1_RECT_F bar = D2D1::RectF(row.controlBounds.left + 20.0f, row.bounds.top + 12.0f,
+                                                row.controlBounds.right - 20.0f, row.bounds.bottom - 12.0f);
+            if (ID2D1SolidColorBrush* bg = ctx.theme->BrushByColor(D2D1::ColorF(0x1f / 255.0f, 0x1e / 255.0f, 0x1d / 255.0f, 0.92f))) {
+                ctx.dc->FillRoundedRectangle(D2D1::RoundedRect(bar, 3.0f, 3.0f), bg);
+            }
 
-            const std::wstring label = Utf8ToWide(FormatItemValueText(row.item));
-            const D2D1_RECT_F lblR = D2D1::RectF(barLeft, row.bounds.top + 4.0f, barRight, cy + 4.0f);
-            ctx.theme->DrawTextShadowed(ctx.dc, label, ctx.theme->FormatSmall(), lblR, ctx.theme->White());
-
-            const float barTop = std::floor(cy + 10.0f);
-            const D2D1_RECT_F bar = D2D1::RectF(barLeft, barTop, barRight, barTop + 6.0f);
-            if (ctx.theme->GaugeBack()) ctx.dc->FillRectangle(bar, ctx.theme->GaugeBack());
-
-            D2D1_COLOR_F fillCol = D2D1::ColorF(0xf3 / 255.0f, 0xf0 / 255.0f, 0xe1 / 255.0f, 0.92f);
-            if (row.item.status_tone == CRIMSON_STATUS_OK) fillCol = D2D1::ColorF(0x31 / 255.0f, 0xba / 255.0f, 0x7e / 255.0f, 0.92f);
-            else if (row.item.status_tone == CRIMSON_STATUS_WARNING) fillCol = D2D1::ColorF(0xf9 / 255.0f, 0xd5 / 255.0f, 0x98 / 255.0f, 0.92f);
-            else if (row.item.status_tone == CRIMSON_STATUS_ERROR) fillCol = D2D1::ColorF(0xd1 / 255.0f, 0x4d / 255.0f, 0x45 / 255.0f, 0.92f);
-
+            D2D1_COLOR_F fillCol = D2D1::ColorF(0xac / 255.0f, 0xac / 255.0f, 0xac / 255.0f, 0.75f);
+            if (row.item.status_tone == CRIMSON_STATUS_OK) fillCol = D2D1::ColorF(0x31 / 255.0f, 0xba / 255.0f, 0x7e / 255.0f, 0.85f);
+            else if (row.item.status_tone == CRIMSON_STATUS_WARNING) fillCol = D2D1::ColorF(0xf9 / 255.0f, 0xd5 / 255.0f, 0x98 / 255.0f, 0.85f);
+            else if (row.item.status_tone == CRIMSON_STATUS_ERROR) fillCol = D2D1::ColorF(0xd1 / 255.0f, 0x4d / 255.0f, 0x45 / 255.0f, 0.85f);
             if (ratio > 0.001f) {
                 const float fillW = (bar.right - bar.left) * ratio;
                 const D2D1_RECT_F fillR = D2D1::RectF(bar.left, bar.top, bar.left + fillW, bar.bottom);
-                if (auto* fb = ctx.theme->BrushByColor(fillCol)) {
-                    ctx.dc->FillRectangle(fillR, fb);
+                if (ID2D1SolidColorBrush* fb = ctx.theme->BrushByColor(fillCol)) {
+                    ctx.dc->FillRoundedRectangle(D2D1::RoundedRect(fillR, 3.0f, 3.0f), fb);
                 }
             }
-            if (ctx.theme->GaugeBorder()) ctx.dc->DrawRectangle(bar, ctx.theme->GaugeBorder(), 1.0f);
+            if (ID2D1SolidColorBrush* bdr = ctx.theme->BrushByColor(D2D1::ColorF(0x4a / 255.0f, 0x43 / 255.0f, 0x38 / 255.0f, 0.90f))) {
+                ctx.dc->DrawRoundedRectangle(D2D1::RoundedRect(bar, 3.0f, 3.0f), bdr, 1.0f);
+            }
+
+            // 条内文字左对齐并预留 12px 边距，超长时按条内宽度收窄。
+            // The inline value keeps a 12px inset and is narrowed to the bar width when it is too long.
+            const D2D1_RECT_F textR = D2D1::RectF(bar.left + 12.0f, bar.top, bar.right - 12.0f, bar.bottom);
+            const std::wstring label = FitSingleLineText(ctx, Utf8ToWide(FormatItemValueText(row.item)),
+                                                        ctx.theme->FormatValue(), textR.right - textR.left);
+            ctx.theme->DrawTextShadowed(ctx.dc, label, ctx.theme->FormatValue(), textR, ctx.theme->White());
             break;
         }
 
         case RowKind::StatusBadge: {
             // [GameCSS] cdcommon_font.css:43-45 & selection.css:23 无胶囊纯语义文字 + 5px 带黑边状态圆点（对齐游戏原生克制风格）
             // [GameCSS] cdcommon_font.css:43-45 & selection.css:23 boxless semantic text + 5px black-rimmed status dot (aligned with restrained native style)
+            // 纯文字徽章（CRIMSON_STATUS_PLAIN）不画圆点，数值右对齐并保留色调；其余色调维持原生圆点加文字的居中组合。
+            // A plain badge (CRIMSON_STATUS_PLAIN) draws no dot and right-aligns the tone-coloured value; every other tone keeps
+            // the native dot plus centred text group.
+            const bool plain = row.item.status_tone == CRIMSON_STATUS_PLAIN;
             D2D1_COLOR_F toneCol = D2D1::ColorF(0xac / 255.0f, 0xac / 255.0f, 0xac / 255.0f, 1.0f);
             if (row.item.status_tone == CRIMSON_STATUS_OK) toneCol = D2D1::ColorF(0x31 / 255.0f, 0xba / 255.0f, 0x7e / 255.0f, 1.0f);
             else if (row.item.status_tone == CRIMSON_STATUS_WARNING) toneCol = D2D1::ColorF(0xff / 255.0f, 0xd2 / 255.0f, 0x92 / 255.0f, 1.0f);
             else if (row.item.status_tone == CRIMSON_STATUS_ERROR) toneCol = D2D1::ColorF(0xd1 / 255.0f, 0x4d / 255.0f, 0x45 / 255.0f, 1.0f);
 
-            const std::wstring text = Utf8ToWide(FormatItemValueText(row.item));
-            const float textW = std::min(320.0f, ctx.theme->MeasureTextWidth(text, ctx.theme->FormatValueLeft(), 320.0f));
+            auto* const valueFormat = ctx.theme->FormatValueLeft();
+            // 右栏右缘固定预留 12px；圆点占 16px，宽度不够时先收窄文字而不是溢出所在栏。
+            // The right column always keeps a 12px inset; the dot takes 16px and the text is narrowed instead of overflowing.
+            const float right = row.controlBounds.right - 12.0f;
+            const float dotSlot = plain ? 0.0f : 16.0f;
+            const float available = std::max(24.0f, right - row.controlBounds.left - dotSlot);
+            const std::wstring fitted = FitSingleLineText(ctx, Utf8ToWide(FormatItemValueText(row.item)), valueFormat, available);
+            const float textW = ctx.theme->MeasureTextWidth(fitted, valueFormat, 4096.0f);
             const float cy = (row.bounds.top + row.bounds.bottom) * 0.5f;
-            const float groupW = 16.0f + textW;
-            const float startX = std::floor((row.controlBounds.left + row.controlBounds.right - groupW) * 0.5f);
-            const D2D1_POINT_2F dotPt = D2D1::Point2F(startX + 4.0f, cy);
-            if (ctx.theme->PureBlack()) {
-                ctx.dc->FillEllipse(D2D1::Ellipse(dotPt, 4.5f, 4.5f), ctx.theme->PureBlack());
+            float startX = right - textW;
+            if (!plain) {
+                const float groupW = dotSlot + textW;
+                startX = std::max(row.controlBounds.left, std::floor((row.controlBounds.left + right - groupW) * 0.5f));
+                const D2D1_POINT_2F dotPt = D2D1::Point2F(startX + 4.0f, cy);
+                if (ctx.theme->PureBlack()) {
+                    ctx.dc->FillEllipse(D2D1::Ellipse(dotPt, 4.5f, 4.5f), ctx.theme->PureBlack());
+                }
+                if (ID2D1SolidColorBrush* dotB = ctx.theme->BrushByColor(toneCol)) {
+                    ctx.dc->FillEllipse(D2D1::Ellipse(dotPt, 3.5f, 3.5f), dotB);
+                }
             }
-            ID2D1SolidColorBrush* dotB = ctx.theme->BrushByColor(toneCol);
-            if (dotB) ctx.dc->FillEllipse(D2D1::Ellipse(dotPt, 3.5f, 3.5f), dotB);
-            const D2D1_RECT_F tr = D2D1::RectF(startX + 16.0f, row.bounds.top, row.controlBounds.right - 12.0f, row.bounds.bottom);
-            ctx.theme->DrawTextShadowed(ctx.dc, text, ctx.theme->FormatValueLeft(), tr,
-                                        dotB ? static_cast<ID2D1Brush*>(dotB) : static_cast<ID2D1Brush*>(ctx.theme->White()));
+            ID2D1SolidColorBrush* toneBrush = ctx.theme->BrushByColor(toneCol);
+            const D2D1_RECT_F tr = D2D1::RectF(startX + dotSlot, row.bounds.top, right, row.bounds.bottom);
+            ctx.theme->DrawTextShadowed(ctx.dc, fitted, valueFormat, tr,
+                                        toneBrush ? static_cast<ID2D1Brush*>(toneBrush) : static_cast<ID2D1Brush*>(ctx.theme->White()));
             break;
         }
 

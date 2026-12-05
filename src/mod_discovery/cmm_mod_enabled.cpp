@@ -169,6 +169,34 @@ void ModRegistry::DispatchStoredModEnabledStates() {
     auto& config = HostConfigStore::Instance();
     for (const auto& id : ids) ApplyModEnabled(id, config.IsModEnabled(id), false);
 }
+
+// 渲染线程每帧写入当前显示的模组与页签；宿主页面据此只在可见时采样。
+// The render thread records the displayed mod and tab every frame so host pages sample only while visible.
+void ModRegistry::SetVisibleTab(std::string mod_id, std::string tab_key) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    m_visible_mod_id = std::move(mod_id);
+    m_visible_tab_key = std::move(tab_key);
+}
+
+bool ModRegistry::IsTabVisible(const std::string& mod_id, const std::string& tab_key) const {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    return !m_visible_tab_key.empty() && m_visible_mod_id == mod_id && m_visible_tab_key == tab_key;
+}
+
+// 模组声明默认页签后，宿主打开菜单时直接落到该页；空键表示清除设置。
+// After a mod declares a default tab, the host opens the menu straight on it; an empty key clears the setting.
+void ModRegistry::SetDefaultPage(std::string mod_id, std::string tab_key) {
+    if (mod_id.empty()) return;
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (tab_key.empty()) m_default_tabs.erase(mod_id);
+    else m_default_tabs[std::move(mod_id)] = std::move(tab_key);
+}
+
+std::string ModRegistry::GetDefaultPage(const std::string& mod_id) const {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    const auto it = m_default_tabs.find(mod_id);
+    return it == m_default_tabs.end() ? std::string{} : it->second;
+}
 }
 
 extern "C" CRIMSON_HOST_API int CrimsonModMenu_IsModEnabled(const char* mod_id) {
