@@ -1015,6 +1015,18 @@ int TestOverlayInputStateMachine() {
     const auto kbRes = input.ConsumeKeybindCaptureResult();
     CMM_EXPECT(kbRes.completed && kbRes.bindingStr == "F6");
 
+    cmm::CapturedKeyboardPress capturePress;
+    bool menuKeyDown = true;
+    const auto readMenuKey = [&](unsigned vk) { return vk == VK_APPS && menuKeyDown; };
+    capturePress.Arm(VK_APPS);
+    CMM_EXPECT(!capturePress.Blocks(VK_F5, readMenuKey));
+    CMM_EXPECT(capturePress.Blocks(VK_APPS, readMenuKey));
+    CMM_EXPECT(capturePress.Blocks(VK_APPS, readMenuKey));
+    menuKeyDown = false;
+    CMM_EXPECT(!capturePress.Blocks(VK_APPS, readMenuKey));
+    menuKeyDown = true;
+    CMM_EXPECT(!capturePress.Blocks(VK_APPS, readMenuKey));
+
     // ABNT punctuation and the Application key use the same capture path as other keys.
     const unsigned abntKeys[] = {VK_OEM_7, VK_OEM_6, VK_OEM_5, VK_OEM_102, cmm::kAbntSlashVk, VK_APPS};
     for (const auto key : abntKeys) {

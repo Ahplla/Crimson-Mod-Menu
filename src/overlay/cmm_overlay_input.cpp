@@ -1621,7 +1621,9 @@ void OverlayInput::CaptureKeyboardMouseBinding(UINT code, bool withModifiers) {
         if ((::GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0)   b.modifiers |= 4;
     }
     if (!AcceptsCapturedBinding(b.gamepad,b.code)) return;
-    FinishKeybindCapture({ true, false, SerializeBinding(b) });
+    auto binding = SerializeBinding(b);
+    if (withModifiers && !binding.empty()) m_capturedKeyboardPress.Arm(code);
+    FinishKeybindCapture({ true, false, std::move(binding) });
 }
 
 void OverlayInput::CancelKeybindCapture() {
@@ -2891,11 +2893,15 @@ void OverlayInput::UpdateFrame() {
         mods == m_toggleKeyMods.load(std::memory_order_acquire);
 
     // 录制快捷键期间不响应开关热键；文本编辑时会输入字符的开关键也不兜底触发，且按住到编辑结束也不补发。
-    // Ignore the toggle hotkey while capturing a keybind; a character-typing toggle key is not polled while editing text, nor fired later if still held when editing ends.
-    if (ToggleBindingTypesText()) {
+    // Consume the press used by the picker, even after capture completes. Do not replay it after release.
+    const bool capturing = IsCapturingKeybind();
+    const bool capturedPress = m_capturedKeyboardPress.Blocks(code, [readKey](unsigned vk) {
+        return (readKey(static_cast<int>(vk)) & 0x8000) != 0;
+    });
+    if (capturing || capturedPress || ToggleBindingTypesText()) {
         m_prevF5Down = toggleKeyDown;
         m_toggleFallbackFired = toggleKeyDown;
-    } else if (!m_capturingKeybind.load(std::memory_order_acquire)) {
+    } else {
         const bool keyDown = toggleKeyDown;
         if (keyDown && !m_prevF5Down) {
             m_toggleRisingTick = now;
