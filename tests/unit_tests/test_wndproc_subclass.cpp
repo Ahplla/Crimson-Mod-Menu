@@ -79,6 +79,59 @@ int TestWndProcSubclassChain() {
     input.DetachFromWindow();
     WNDPROC_EXPECT(ProcOf(a) == game);
 
+    // 真实子类消息路径中，IME 的 VK_PROCESSKEY 必须保留 Ctrl+A 作为编辑动作，不能在 IME 路径变成字符 a。
+    // In the real subclass path, IME VK_PROCESSKEY must retain Ctrl+A as an editing action and never become character a in the IME path.
+    input.AttachToWindow(a);
+    input.SetMenuOpen(true);
+    input.SetTextEditing(true);
+    SendMessageW(a, WM_KEYDOWN, VK_CONTROL, 0);
+    SendMessageW(a, WM_KEYDOWN, VK_PROCESSKEY, static_cast<LPARAM>(0x1e) << 16);
+    SendMessageW(a, WM_KEYDOWN, VK_PROCESSKEY, static_cast<LPARAM>(0x1e) << 16);
+    SendMessageW(a, WM_CHAR, L'a', 0);
+    SendMessageW(a, WM_KEYUP, VK_PROCESSKEY, static_cast<LPARAM>(0x1e) << 16);
+    SendMessageW(a, WM_KEYUP, VK_CONTROL, 0);
+    const auto shortcut = input.ConsumeTextEditEvents();
+    for (const auto& event : shortcut.keyEvents)
+        std::fprintf(stderr, "Test subclass shortcut event: action=%u text=%s\n",
+            static_cast<unsigned>(event.action), event.text.c_str());
+    WNDPROC_EXPECT(shortcut.keyEvents.size() == 1 &&
+        shortcut.keyEvents.front().action == cmm::TextKeyAction::SelectAll);
+    // 松开另一个键时，Ctrl 状态必须从消息顺序保留，不能读成抖动键的伪键码 A。
+    // Releasing another key must preserve Ctrl message order instead of reading a jittering key as pseudo-key A.
+    SendMessageW(a, WM_KEYDOWN, VK_CONTROL, 0);
+    SendMessageW(a, WM_KEYDOWN, 'B', 0);
+    SendMessageW(a, WM_KEYUP, 'B', static_cast<LPARAM>(1) << 30 | static_cast<LPARAM>(1) << 31);
+    SendMessageW(a, WM_KEYDOWN, VK_PROCESSKEY, static_cast<LPARAM>(0x1e) << 16);
+    SendMessageW(a, WM_CHAR, 0x01, 0);
+    SendMessageW(a, WM_KEYUP, VK_PROCESSKEY, static_cast<LPARAM>(0x1e) << 16);
+    SendMessageW(a, WM_KEYUP, VK_CONTROL, 0);
+    const auto repeatedShortcut = input.ConsumeTextEditEvents();
+    WNDPROC_EXPECT(repeatedShortcut.keyEvents.size() == 1 &&
+        repeatedShortcut.keyEvents.front().action == cmm::TextKeyAction::SelectAll);
+    // 输入法激活时 Ctrl+方向键仍执行编辑器的光标移动。
+    // With IME active, Ctrl+arrow keys still move the editor caret.
+    SendMessageW(a, WM_KEYDOWN, VK_CONTROL, 0);
+    SendMessageW(a, WM_KEYDOWN, VK_PROCESSKEY, static_cast<LPARAM>(0x49) << 16);
+    SendMessageW(a, WM_KEYUP, VK_PROCESSKEY, static_cast<LPARAM>(0xc9) << 16);
+    SendMessageW(a, WM_KEYDOWN, VK_PROCESSKEY, static_cast<LPARAM>(0x4b) << 16);
+    SendMessageW(a, WM_KEYUP, VK_PROCESSKEY, static_cast<LPARAM>(0xcb) << 16);
+    SendMessageW(a, WM_KEYUP, VK_CONTROL, 0);
+    const auto imeNavigation = input.ConsumeTextEditEvents();
+    WNDPROC_EXPECT(imeNavigation.keyEvents.size() == 2 &&
+        imeNavigation.keyEvents[0].action == cmm::TextKeyAction::MoveLeft &&
+        imeNavigation.keyEvents[1].action == cmm::TextKeyAction::MoveRight);
+    SendMessageW(a, WM_KEYDOWN, VK_CONTROL, 0);
+    SendMessageW(a, WM_KEYDOWN, VK_PROCESSKEY, static_cast<LPARAM>(0xcb) << 16);
+    SendMessageW(a, WM_CHAR, L'd', 0);
+    SendMessageW(a, WM_KEYUP, VK_PROCESSKEY, static_cast<LPARAM>(0xcb) << 16);
+    SendMessageW(a, WM_KEYUP, VK_CONTROL, 0);
+    const auto editorNavigation = input.ConsumeTextEditEvents();
+    WNDPROC_EXPECT(editorNavigation.keyEvents.size() == 1 &&
+        editorNavigation.keyEvents.front().action == cmm::TextKeyAction::MoveRight);
+    input.SetTextEditing(false);
+    input.DetachFromWindow();
+    Pump();
+
     // 第三方子类压在上面：摘除后游戏窗口过程仍收到全部消息，且不再吞输入
     // A third-party subclass on top: after detaching, the game's proc still receives every message and nothing is swallowed
     input.AttachToWindow(a);

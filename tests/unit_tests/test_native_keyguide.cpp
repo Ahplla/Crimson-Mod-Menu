@@ -711,10 +711,16 @@ int TestNativeKeyguideAndTabs() {
         NATIVE_CHECK(model.imeCandidateHits.size()==2);
         const auto hit=model.imeCandidateHits[0].first;
         NATIVE_CHECK(hit.bottom-hit.top==30);
-        NATIVE_CHECK(model.imeCandidateHits[1].first.left==hit.right);
+        const auto secondHit=model.imeCandidateHits[1].first;
+        const auto items=Widgets::LayoutImeCandidates(theme,model.imeCandidates,ComputeViewportMetrics(320,200).viewW-48,true);
+        NATIVE_CHECK(items.size()==2 && std::fabs((secondHit.left-hit.left)-items[0].width)<0.01f);
+        NATIVE_CHECK(std::fabs(hit.right-hit.left-items[0].width)<0.01f);
         NATIVE_CHECK(SUCCEEDED(bitmap->CopyPixels(nullptr,320*4,UINT(partial.size()),partial.data())));
         const int hx=int(hit.left),hy=int(hit.top);
-        NATIVE_CHECK(partial[(hy*320+hx)*4+3]>0 && partial[(hy*320+hx-1)*4+3]==0 && partial[((hy-1)*320+hx)*4+3]==0);
+        // 词框本身可选中，文字与选中背景的 8px 留白不影响命中范围。
+        // The full word box is selectable; its 8px text inset does not reduce the hit area.
+        NATIVE_CHECK(partial[(hy*320+hx+8)*4+3]>0 && partial[(hy*320+hx-1)*4+3]==0 &&
+            partial[((hy-1)*320+hx+8)*4+3]==0);
         // 页数变化不能再影响候选宽度或像素；长词优先，后续候选只在完整放得下时显示。
         // Page counts must no longer affect candidate widths or pixels; long entries take priority and later candidates appear only when they fit completely.
         model.imeCandidates.pageCount=33;
@@ -726,6 +732,12 @@ int TestNativeKeyguideAndTabs() {
         lengths.candidates={std::string(65,'W'),"i","short"};
         auto sized=Widgets::LayoutImeCandidates(theme,lengths,1800,true);
         NATIVE_CHECK(sized.size()==3 && sized[0].width>760 && sized[0].width>sized[1].width);
+        // 每个候选的可用空间与实际字宽成对返回，绘制可按相同留白精确居中。
+        // Each candidate returns its usable space with measured text so drawing can center them with identical insets.
+        for (const auto& item : sized) {
+            NATIVE_CHECK(item.textWidth>0 && std::fabs(item.inset*2+item.textWidth-item.width)<0.01f);
+            NATIVE_CHECK(std::fabs(item.inset-8.0f)<0.01f);
+        }
         const float firstWidth=sized[0].width;
         sized=Widgets::LayoutImeCandidates(theme,lengths,firstWidth+1,true);
         NATIVE_CHECK(sized.size()==1 && sized[0].width==firstWidth && sized[0].index==9);
@@ -737,7 +749,8 @@ int TestNativeKeyguideAndTabs() {
         NATIVE_CHECK(sized.size()==2 && sized[0].index==10 && sized[0].width<1200);
         lengths.candidates={"i"};lengths.selectedInPage=0;
         sized=Widgets::LayoutImeCandidates(theme,lengths,1200,true);
-        NATIVE_CHECK(sized.size()==1 && sized[0].width<100);
+        NATIVE_CHECK(sized.size()==1 && sized[0].width<100 &&
+            std::fabs(sized[0].inset*2+sized[0].textWidth-sized[0].width)<0.01f);
         const HWND candidateWindow=CreateWindowExW(0,L"STATIC",L"CMM candidate routing test",0,0,0,1,1,HWND_MESSAGE,nullptr,GetModuleHandleW(nullptr),nullptr);
         NATIVE_CHECK(candidateWindow!=nullptr);
         input.AttachToWindow(candidateWindow);input.SetTextEditing(true);

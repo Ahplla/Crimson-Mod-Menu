@@ -256,6 +256,15 @@ enum class SpriteId : std::uint16_t {
     // [GameCSS] itemquickslotview2.css:477 .radial-cursor-tip.cpp-enter-slot：cd_common_queickslot_cursor_arrow（50x50 命中格时的箭头）
     // [GameCSS] itemquickslotview2.css:477 .radial-cursor-tip.cpp-enter-slot: cd_common_queickslot_cursor_arrow (50x50 arrow while a slot is hit)
     Common00_QuickslotCursorArrow,
+    // [GameXML] cd_hud_itemquickslot_03.xml:12 GetRect="815,895,200,66"：轮盘页签的 90x30 选中底板。
+    // [GameXML] cd_hud_itemquickslot_03.xml:12 GetRect="815,895,200,66": the 90x30 checked plate of the radial tab.
+    Quickslot_TabCheck,
+    // [GameXML] cd_hud_itemquickslot_03.xml:13 GetRect="847,443,160,160"：轮盘页签的 55x55 焦点圆环。
+    // [GameXML] cd_hud_itemquickslot_03.xml:13 GetRect="847,443,160,160": the 55x55 focus ring of the radial tab.
+    Quickslot_TabRim,
+    // [GameXML] cd_hud_itemquickslot_03.xml:14 GetRect="1,773,200,200"：轮盘页签的 170x170 金色焦点光晕。
+    // [GameXML] cd_hud_itemquickslot_03.xml:14 GetRect="1,773,200,200": the 170x170 gold focus light of the radial tab.
+    Quickslot_TabLight,
     // [GameCSS] templatecommon.css:1893 轮盘环底暗盘：整张 650px 材质。
     // [GameCSS] templatecommon.css:1893 the ring wash of the wheel: one 650px material.
     ItemQuickslot_Wash
@@ -580,6 +589,18 @@ inline SpriteInfo GetSpriteInfo(SpriteId id) {
         // [GameXML] cd_common_00.xml:28 GetRect="803,196,50,50": the arrow tip shown while a slot is hit.
         case SpriteId::Common00_QuickslotCursorArrow:
             return { AtlasId::Common00, { 803.0f, 196.0f, 803.0f + 50.0f, 196.0f + 50.0f } };
+        // [GameXML] cd_hud_itemquickslot_03.xml:12 cd_hud_itemquickslot_tabber_check GetRect 815,895,200,66。
+        // [GameXML] cd_hud_itemquickslot_03.xml:12 cd_hud_itemquickslot_tabber_check GetRect 815,895,200,66.
+        case SpriteId::Quickslot_TabCheck:
+            return { AtlasId::ItemQuickslot03, { 815.0f, 895.0f, 815.0f + 200.0f, 895.0f + 66.0f } };
+        // [GameXML] cd_hud_itemquickslot_03.xml:13 cd_hud_itemquickslot_tabber_check_rim GetRect 847,443,160,160。
+        // [GameXML] cd_hud_itemquickslot_03.xml:13 cd_hud_itemquickslot_tabber_check_rim GetRect 847,443,160,160.
+        case SpriteId::Quickslot_TabRim:
+            return { AtlasId::ItemQuickslot03, { 847.0f, 443.0f, 847.0f + 160.0f, 443.0f + 160.0f } };
+        // [GameXML] cd_hud_itemquickslot_03.xml:14 cd_hud_itemquickslot_tabber_check_glow GetRect 1,773,200,200。
+        // [GameXML] cd_hud_itemquickslot_03.xml:14 cd_hud_itemquickslot_tabber_check_glow GetRect 1,773,200,200.
+        case SpriteId::Quickslot_TabLight:
+            return { AtlasId::ItemQuickslot03, { 1.0f, 773.0f, 1.0f + 200.0f, 773.0f + 200.0f } };
         // [GameCSS] templatecommon.css:1893：环底暗盘按整张材质绘制，材质宽高即 650px。
         // [GameCSS] templatecommon.css:1893: the ring wash draws as one material whose size is the 650px wheel box.
         case SpriteId::ItemQuickslot_Wash:
