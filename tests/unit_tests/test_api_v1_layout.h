@@ -206,6 +206,7 @@ static_assert(CRIMSON_CONTROL_KEYBIND == 3);
 static_assert(CRIMSON_CONTROL_BUTTON == 4);
 static_assert(CRIMSON_CONTROL_TEXT == 5);
 static_assert(CRIMSON_CONTROL_COLOR == 6);
+static_assert(CRIMSON_CONTROL_COLOR_RGB == 24);
 static_assert(CRIMSON_CONTROL_LONG_TEXT == 7);
 static_assert(CRIMSON_CONTROL_ENUM_BUTTON == 8);
 static_assert(CRIMSON_CONTROL_NUMBER == 9);

@@ -102,14 +102,14 @@ bool PointInRect(float px, float py, const D2D1_RECT_F& r) noexcept {
 
 // 解析 #RRGGBB / #RRGGBBAA 十六进制颜色；'#' 等非十六进制字符会被忽略
 // Parse a #RRGGBB / #RRGGBBAA hex color; non-hex characters such as '#' are ignored
-bool ParseHexColor(const std::string& text, CrimsonColorRGBA& out) {
+bool ParseHexColor(const std::string& text, CrimsonColorRGBA& out, bool rgbOnly) {
     std::string hex;
     for (char c : text) {
         if ((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
             hex.push_back(c);
         }
     }
-    if (hex.size() != 6u && hex.size() != 8u) return false;
+    if (hex.size() != 6u && (rgbOnly || hex.size() != 8u)) return false;
     unsigned r = 0, g = 0, b = 0, a = 255;
     // 6 位：RGB，Alpha 默认 255
     // 6 digits: RGB, alpha defaults to 255
@@ -228,14 +228,9 @@ std::string FormatItemValueText(const RegisteredItem& item) {
             return item.button_text.empty()
                        ? I18nManager::Instance().GetText("cmm_btn_trigger", "Run")
                        : item.button_text;
-        // 颜色：#RRGGBBAA
-        // Color: #RRGGBBAA
-        case CRIMSON_CONTROL_COLOR: {
-            char buf[32]{};
-            const auto& c = item.current_value.color_val;
-            std::snprintf(buf, sizeof(buf), "#%02X%02X%02X%02X", c.r, c.g, c.b, c.a);
-            return buf;
-        }
+        case CRIMSON_CONTROL_COLOR_RGB:
+        case CRIMSON_CONTROL_COLOR:
+            return ModRegistry::FormatItemValue(item);
         // 按键绑定：复用按键显示格式化
         // Keybind: reuse keybind display formatting
         case CRIMSON_CONTROL_KEYBIND:
@@ -759,7 +754,8 @@ void UiModel::Rebuild(const std::string& langCode) {
                     break;
                 case CRIMSON_CONTROL_DATE:        row.kind = RowKind::Date; break;
                 case CRIMSON_CONTROL_TIME:        row.kind = RowKind::Time; break;
-                case CRIMSON_CONTROL_COLOR:       row.kind = RowKind::ColorHeader; break;
+                case CRIMSON_CONTROL_COLOR:
+                case CRIMSON_CONTROL_COLOR_RGB:   row.kind = RowKind::ColorHeader; break;
                 case CRIMSON_CONTROL_LONG_TEXT: {
                     row.kind = RowKind::LongText;
                     // 长文本同样按换行数估算高度，支持超长文本（如开源许可协议）在视口内平滑滚动
@@ -842,11 +838,13 @@ void UiModel::Rebuild(const std::string& langCode) {
             }
 
             if (colorExpanded) {
+                const bool rgbOnly = item.control_type == CRIMSON_CONTROL_COLOR_RGB;
                 // 通道行的 i18n 键与回退文案（R/G/B/A）
                 // i18n keys and fallback labels for the channel rows (R/G/B/A)
                 static constexpr const char* kChKeys[4]      = { "cmm_color_r", "cmm_color_g", "cmm_color_b", "cmm_color_a" };
                 static constexpr const char* kChFallbacks[4] = { "  Red (R)", "  Green (G)", "  Blue (B)", "  Alpha (A)" };
-                for (std::uint8_t ch = 0; ch < 4; ++ch) {
+                const std::uint8_t channelCount = rgbOnly ? 3 : 4;
+                for (std::uint8_t ch = 0; ch < channelCount; ++ch) {
                     DisplayRow crow;
                     crow.kind = RowKind::ColorChannel;
                     crow.mod_id = mod.mod_id;
@@ -869,7 +867,9 @@ void UiModel::Rebuild(const std::string& langCode) {
                 hrow.sec_index = si;
                 hrow.item_index = ii;
                 hrow.item = item;
-                hrow.title_utf8 = I18nManager::Instance().GetText("cmm_color_hex", "  Hex (#RRGGBBAA)");
+                hrow.title_utf8 = rgbOnly
+                    ? I18nManager::Instance().GetText("cmm_color_hex_rgb", "  Hex (#RRGGBB)")
+                    : I18nManager::Instance().GetText("cmm_color_hex", "  Hex (#RRGGBBAA)");
                 hrow.desc_utf8 = row.desc_utf8;
                 hrow.row_height = Layout::kRowHeight;
                 rows.push_back(std::move(hrow));
