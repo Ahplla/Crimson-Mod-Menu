@@ -3098,6 +3098,7 @@ int TestToasts();
 int TestRowTooltips();
 int TestCloseEscapeIsolation();
 int TestAltF4QuitInterception();
+int TestAltF4MenuInterception();
 int TestCaptureLifecycle();
 int TestMethodHookPool();
 int TestWndProcSubclassChain();
@@ -3215,6 +3216,7 @@ int main() {
     }
     if (RunPreparedTest(TestCloseEscapeIsolation) != 0) return 1;
     if (RunPreparedTest(TestAltF4QuitInterception) != 0) return 1;
+    if (RunPreparedTest(TestAltF4MenuInterception) != 0) return 1;
     if (RunPreparedTest(TestCaptureLifecycle) != 0) return 1;
     if (RunPreparedTest(TestMethodHookPool) != 0) return 1;
     if (RunPreparedTest(TestWndProcSubclassChain) != 0) return 1;
