@@ -51,6 +51,7 @@ add_executable(cmm_unit_tests
     test_toasts.cpp
     test_tooltips.cpp
     test_close_escape.cpp
+    test_alt_f4_quit.cpp
     test_capture_lifecycle.cpp
     test_wndproc_subclass.cpp
     test_xinput_cursor.cpp
