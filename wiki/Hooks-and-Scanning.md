@@ -1,12 +1,12 @@
 # Hooks and Memory Scanning
 
-Crimson Mod Menu includes an abstract PE64 memory and signature scanner paired with a host-managed multi-mod hooking engine. Mods can locate game functions and virtual tables safely across updates, install inline, export, virtual table, or scan-driven hooks, coexist on the same target address without conflicts, and inspect multi-hook chains at runtime.
+Crimson Mod Menu includes an abstract PE64 memory and signature scanner paired with a host-managed multi-mod hooking engine. Mods can locate game functions and virtual tables safely across updates, install inline, export, virtual table, or scan-driven hooks, share a target through the same managed chain, and inspect multi-hook chains at runtime.
 
 ## Why use host-managed hooks
 
 When two independent mods hook the same target address directly with raw MinHook, the second hook fails with an already-created error or chains fragile trampolines that crash if the first mod unloads early.
 
-Crimson Mod Menu owns one underlying hook per target address and links every mod's detour through an atomic W^X relay chain. Each mod receives a stable original function pointer that stays valid for the hook's lifetime. Mods can enable, disable, reprioritize, or remove hooks in any order without breaking other mods on the same target.
+Crimson Mod Menu owns one underlying hook per target address and links every mod's detour through an atomic W^X relay chain. Each mod receives a stable original function pointer that stays valid for the hook's lifetime. Mods can enable, disable, reprioritize, or remove hooks in any order while preserving other participants registered through this manager. These guarantees do not extend to independent hook managers patching the same entry. A foreign entry jump can change prologue scan results or trigger CRIMSON_HOOK_REJECT_PREEXISTING_DETOUR. Removing an earlier hook may overwrite a later foreign patch. Coordinate entry ownership and detach behavior before using the same target across managers; see [BSX Lua integration](BSX-Lua.md#native-hook-coexistence).
 
 ## Abstract memory and signature scanner
 

@@ -4,6 +4,7 @@
 // DLL entry source of Crimson Mod Menu: registers itself as the host mod, and starts the DXGI overlay plus the background worker thread
 #include "crimson_mod_menu.hpp"
 #include "crimson_mod_menu_version.h"
+#include "integrations/bsx_lua/adapter.h"
 #include "cmm_licenses.h"
 #include "core/cmm_config.h"
 #include "core/cmm_log.h"
@@ -1852,6 +1853,7 @@ DWORD WINAPI RunMenu(void* pinned_module) {
     // Wait 150 ms for the host to finish initializing before registering; skip on timeout so the host load is never blocked
     if (WaitForSingleObject(g_stop_event, 150) == WAIT_TIMEOUT) {
         RegisterMenu();
+        cmm::bsx_lua::Start();
         HANDLE wait_handles[2] = { g_stop_event, g_save_event };
         ULONGLONG last_sample = GetTickCount64();
         cmm::SampleLog();
@@ -1878,6 +1880,7 @@ DWORD WINAPI RunMenu(void* pinned_module) {
         // 退出循环前解除保存唤醒事件，并做最后一次落盘、停止叠加层
         // Before leaving the loop: unhook the save-wake event, flush pending saves once more and stop the overlay
         cmm::HostConfigStore::Instance().SetSaveWakeEvent(nullptr);
+        cmm::bsx_lua::Stop();
         cmm::HostConfigStore::Instance().FlushPendingSave();
         if (!cmm::Overlay::Instance().Stop()) {
             cmm::LogError("shutdown_not_quiescent=1; self_pin_retained=1; unload_safe=0");

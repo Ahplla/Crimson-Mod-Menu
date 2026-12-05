@@ -4,7 +4,7 @@ cmake_minimum_required(VERSION 3.20)
 cmake_policy(SET CMP0091 NEW)
 # 动态链接运行库（/MD），与 MSVC 默认配置一致。
 # Link the runtime dynamically (/MD), matching the MSVC default.
-set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreadedDLL$<$<CONFIG:Debug>:DebugDLL>")
+set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL")
 project(CrimsonModMenu C CXX)
 
 # 直接使用 CMake 构建时也根据输入更新内嵌配置与第三方许可。
@@ -166,6 +166,7 @@ set_target_properties(CrimsonModMenu PROPERTIES
     SUFFIX ".asi"
     OUTPUT_NAME "CrimsonModMenu"
 )
+add_subdirectory(src/integrations/bsx_lua)
 
 # 子目录：示例模组与单元测试
 # Subdirectories: sample mod and unit tests

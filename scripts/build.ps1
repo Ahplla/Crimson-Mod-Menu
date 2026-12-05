@@ -162,6 +162,9 @@ if (-not $SkipTests) {
     Write-Host "Running unit tests: $testExe"
     & $testExe
     if ($LASTEXITCODE -ne 0) { throw "Unit tests failed" }
+    & (Join-Path $binDir 'cmm_bsx_tests.exe')
+    if ($LASTEXITCODE -ne 0) { throw "BSX adapter tests failed" }
 }
 
 Write-Host "Build complete. Output: $(Join-Path $projectRoot 'build\CrimsonModMenu.asi')"
+& (Join-Path $PSScriptRoot 'stage-bsx-lua.ps1')
