@@ -7,6 +7,8 @@
 #include "cmm_licenses.h"
 #include "core/cmm_config.h"
 #include "core/cmm_log.h"
+#include "core/cmm_log_export.h"
+#include "core/cmm_background_task.h"
 #include "core/cmm_mod_log.h"
 #include "core/cmm_memory_scanner.h"
 #include "overlay/hook/cmm_managed_hooks.h"
@@ -211,6 +213,131 @@ const LangText kSelfDiagEnableDesc[] = {
     { "tur", "Kare zamanlamasını ve her mod bindirme geri çağrısını örnekler; kapalıyken maliyeti yoktur." },
     { "ara", "يأخذ عينات من إيقاع الإطارات وزمن كل نداء طبقة؛ التعطيل بلا كلفة." }
 };
+
+struct LogExportText {
+    const char* lang;
+    const char* title;
+    const char* description;
+    const char* button;
+    const char* saved;
+    const char* failed;
+    const char* empty;
+};
+
+const LogExportText kLogExportText[] = {
+    { "eng",
+      "Export logs for support",
+      "Exports all log files from the CMM folder directly to a ZIP on your Desktop.",
+      "Export",
+      "Log ZIP saved to your Desktop.",
+      "Could not export logs. Check that the Desktop is accessible and try again.",
+      "No log files found in the CMM folder." },
+    { "zho-cn",
+      "导出日志以获取支持",
+      "将 CMM 文件夹中的所有日志文件直接导出为桌面上的 ZIP 文件。",
+      "导出",
+      "日志 ZIP 已保存到桌面。",
+      "无法导出日志。请确认桌面可以访问后重试。",
+      "CMM 文件夹中没有日志文件。" },
+    { "zho-tw",
+      "匯出記錄以取得支援",
+      "將 CMM 資料夾中的所有記錄檔直接匯出為桌面上的 ZIP 檔案。",
+      "匯出",
+      "記錄 ZIP 已儲存到桌面。",
+      "無法匯出記錄。請確認桌面可存取後再試一次。",
+      "CMM 資料夾中沒有記錄檔。" },
+    { "kor",
+      "지원용 로그 내보내기",
+      "CMM 폴더의 모든 로그 파일을 바탕 화면에 ZIP 파일로 바로 내보냅니다.",
+      "내보내기",
+      "로그 ZIP 파일을 바탕 화면에 저장했습니다.",
+      "로그를 내보낼 수 없습니다. 바탕 화면에 접근할 수 있는지 확인하고 다시 시도하세요.",
+      "CMM 폴더에 로그 파일이 없습니다." },
+    { "jpn",
+      "サポート用のログをエクスポート",
+      "CMM フォルダー内のすべてのログファイルを ZIP にまとめ、デスクトップに直接保存します。",
+      "エクスポート",
+      "ログの ZIP をデスクトップに保存しました。",
+      "ログをエクスポートできませんでした。デスクトップにアクセスできることを確認し、再試行してください。",
+      "CMM フォルダーにログファイルがありません。" },
+    { "ger",
+      "Protokolle für den Support exportieren",
+      "Exportiert alle Protokolldateien aus dem CMM-Ordner direkt als ZIP-Datei auf den Desktop.",
+      "Exportieren",
+      "Die ZIP-Datei mit den Protokollen wurde auf dem Desktop gespeichert.",
+      "Die Protokolle konnten nicht exportiert werden. Prüfe den Zugriff auf den Desktop und versuche es erneut.",
+      "Im CMM-Ordner wurden keine Protokolldateien gefunden." },
+    { "fre",
+      "Exporter les journaux pour l’assistance",
+      "Exporte tous les fichiers journaux du dossier CMM directement dans un fichier ZIP sur le Bureau.",
+      "Exporter",
+      "Le fichier ZIP des journaux a été enregistré sur le Bureau.",
+      "Impossible d’exporter les journaux. Vérifiez que le Bureau est accessible, puis réessayez.",
+      "Aucun fichier journal dans le dossier CMM." },
+    { "spa-es",
+      "Exportar registros para soporte",
+      "Exporta todos los archivos de registro de la carpeta de CMM directamente a un ZIP en tu escritorio.",
+      "Exportar",
+      "El ZIP con los registros se ha guardado en el escritorio.",
+      "No se han podido exportar los registros. Comprueba que puedes acceder al escritorio e inténtalo de nuevo.",
+      "No se han encontrado archivos de registro en la carpeta de CMM." },
+    { "spa-mx",
+      "Exportar registros para soporte",
+      "Exporta todos los archivos de registro de la carpeta de CMM directamente a un ZIP en tu escritorio.",
+      "Exportar",
+      "El ZIP con los registros se guardó en el escritorio.",
+      "No se pudieron exportar los registros. Verifica que tengas acceso al escritorio y vuelve a intentarlo.",
+      "No se encontraron archivos de registro en la carpeta de CMM." },
+    { "por-br",
+      "Exportar logs para suporte",
+      "Isso exporta todos os arquivos de logs da pasta do CMM direto em um zip no seu Desktop.",
+      "Exportar",
+      "O ZIP com os logs foi salvo no Desktop.",
+      "Não foi possível exportar os logs. Confira se o Desktop está acessível e tente de novo.",
+      "Nenhum arquivo de log encontrado na pasta do CMM." },
+    { "rus",
+      "Экспорт журналов для поддержки",
+      "Экспортирует все файлы журналов из папки CMM прямо в ZIP-архив на рабочем столе.",
+      "Экспортировать",
+      "ZIP-архив с журналами сохранён на рабочем столе.",
+      "Не удалось экспортировать журналы. Проверьте доступ к рабочему столу и повторите попытку.",
+      "В папке CMM не найдено файлов журналов." },
+    { "ita",
+      "Esporta i log per l’assistenza",
+      "Esporta tutti i file di log della cartella di CMM direttamente in un archivio ZIP sul desktop.",
+      "Esporta",
+      "L’archivio ZIP dei log è stato salvato sul desktop.",
+      "Impossibile esportare i log. Verifica che il desktop sia accessibile e riprova.",
+      "Nessun file di log trovato nella cartella di CMM." },
+    { "pol",
+      "Eksportuj logi dla pomocy technicznej",
+      "Eksportuje wszystkie pliki logów z folderu CMM bezpośrednio do archiwum ZIP na pulpicie.",
+      "Eksportuj",
+      "Archiwum ZIP z logami zapisano na pulpicie.",
+      "Nie udało się wyeksportować logów. Sprawdź dostęp do pulpitu i spróbuj ponownie.",
+      "Nie znaleziono plików logów w folderze CMM." },
+    { "tur",
+      "Destek için günlükleri dışa aktar",
+      "CMM klasöründeki tüm günlük dosyalarını doğrudan masaüstünde bir ZIP dosyasına aktarır.",
+      "Dışa aktar",
+      "Günlüklerin ZIP dosyası masaüstüne kaydedildi.",
+      "Günlükler dışa aktarılamadı. Masaüstünün erişilebilir olduğunu kontrol edip tekrar deneyin.",
+      "CMM klasöründe günlük dosyası bulunamadı." },
+    { "ara",
+      "تصدير السجلات للدعم",
+      "يصدّر جميع ملفات السجل من مجلد CMM مباشرةً إلى ملف ZIP على سطح المكتب.",
+      "تصدير",
+      "تم حفظ ملف ZIP للسجلات على سطح المكتب.",
+      "تعذّر تصدير السجلات. تحقّق من إمكانية الوصول إلى سطح المكتب وحاول مجددًا.",
+      "لم يُعثر على ملفات سجل في مجلد CMM." },
+};
+
+const LogExportText& GetLogExportText(std::string_view lang) {
+    for (const auto& text : kLogExportText) {
+        if (lang == text.lang) return text;
+    }
+    return kLogExportText[0];
+}
 
 // 聚合周期与立即写出按钮
 // Aggregation period and the write-now button
@@ -908,7 +1035,7 @@ int SelfGetTabContent(const char* tab_key, const char* lang_code, CrimsonModTabC
         static thread_local CrimsonModSettingItem s_persist_items[3];
         static thread_local CrimsonModSettingItem s_test_items[3];
         static thread_local CrimsonModSettingItem s_toast_items[1];
-        static thread_local CrimsonModSettingItem s_diag_items[1];
+        static thread_local CrimsonModSettingItem s_diag_items[2];
         static thread_local CrimsonModSection s_sections[8];
         static thread_local CrimsonModSettingItem s_appearance_items[3];
 
@@ -1222,11 +1349,14 @@ int SelfGetTabContent(const char* tab_key, const char* lang_code, CrimsonModTabC
             false,
             PickByLang(lang_code, kSelfDiagEnableDesc, std::size(kSelfDiagEnableDesc), kSelfDiagEnableDesc[0].text));
         s_diag_items[0].current_value = crimson::Value(cfg.diagnostics_enabled);
+        const auto& exportText = GetLogExportText(lang_code ? lang_code : "eng");
+        s_diag_items[1] = crimson::Button("Diagnostics.ExportLogs", exportText.title,
+            exportText.button, exportText.description);
         s_sections[7] = {
             "sec_self_diagnostics",
             PickByLang(lang_code, kSelfSecDiagPerformance, std::size(kSelfSecDiagPerformance), kSelfSecDiagPerformance[0].text),
             s_diag_items,
-            1
+            2
         };
         out_content->sections = s_sections;
         out_content->section_count = 8;
@@ -1733,10 +1863,50 @@ void SelfOnSettingChanged(const char*, const char* key, const CrimsonSettingValu
     }
 }
 
+void ShowLogExportResult(cmm::LogExportResult result) {
+    const auto& text = GetLogExportText(cmm::I18nManager::Instance().GetActiveLanguage());
+    const char* message = text.failed;
+    switch (result) {
+        case cmm::LogExportResult::Saved:
+            cmm::LogInfo("Support log export completed");
+            message = text.saved;
+            break;
+        case cmm::LogExportResult::Empty:
+            cmm::LogInfo("Support log export found no log files");
+            message = text.empty;
+            break;
+        case cmm::LogExportResult::Failed:
+            cmm::LogWarn("Support log export failed");
+            break;
+    }
+    CrimsonToast toast{};
+    toast.struct_size = sizeof(toast);
+    toast.style = CRIMSON_TOAST_SHORT;
+    toast.duration_ms = 5000;
+    toast.message = message;
+    cmm::ModRegistry::Instance().ShowToast(kSelfModId, &toast);
+}
+
 // 关于页外链按钮回调：在后台浏览器线程异步打开仓库、作者主页、Wiki 与 Discord。
 // About-page link button callback: opens repository, author profile, Wiki, and Discord asynchronously on the browser thread.
 void SelfOnButtonClicked(const char* tab_key, const char* key, void*) {
     if (!tab_key || !key) return;
+    if (std::strcmp(tab_key, "General") == 0 && std::strcmp(key, "Diagnostics.ExportLogs") == 0) {
+        const auto lane = cmm::BackgroundLane::LogExport;
+        if (!cmm::IsBackgroundLaneBusy(lane) &&
+            !cmm::RunBackgroundTask(lane, cmm::BackgroundApartment::Mta, [module = g_self_module](bool) {
+                auto result = cmm::LogExportResult::Failed;
+                try {
+                    result = cmm::ExportSupportLogs(module);
+                } catch (...) {
+                    // Present the same failure message for path and allocation errors.
+                }
+                ShowLogExportResult(result);
+            })) {
+            ShowLogExportResult(cmm::LogExportResult::Failed);
+        }
+        return;
+    }
     // 诊断页：立即输出一次聚合窗口，便于对照游戏内正在发生的问题
     // Diagnostics page: emit the current aggregation window immediately for comparing against what just happened in game
     if (std::strcmp(tab_key, "Diagnostics") == 0) {
