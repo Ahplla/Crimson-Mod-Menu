@@ -19,6 +19,24 @@
 
 namespace cmm {
 
+// A captured key can still be down when the picker applies the new shortcut.
+class CapturedKeyboardPress {
+public:
+    void Arm(unsigned vk) noexcept { m_key.store(vk, std::memory_order_release); }
+
+    template<class ReadKeyDown>
+    bool Blocks(unsigned vk, ReadKeyDown readKeyDown) {
+        auto captured = m_key.load(std::memory_order_acquire);
+        if (!captured) return false;
+        if (readKeyDown(captured)) return captured == vk;
+        m_key.compare_exchange_strong(captured, 0, std::memory_order_acq_rel);
+        return false;
+    }
+
+private:
+    std::atomic<unsigned> m_key{0};
+};
+
 // 输入设备类型
 // Input device type
 enum class InputDevice : std::uint8_t {
@@ -408,6 +426,7 @@ private:
     std::atomic<bool>            m_textMultiline{false};
     std::atomic<unsigned> m_editModifiers{0};
     std::atomic<bool>            m_capturingKeybind{false};
+    CapturedKeyboardPress          m_capturedKeyboardPress;
     std::atomic<KeybindCaptureMode> m_captureMode{KeybindCaptureMode::KeyboardOnly};
     std::atomic<InputDevice>     m_activeDevice{InputDevice::KeyboardMouse};
     std::atomic<unsigned>        m_holdKeys{0};

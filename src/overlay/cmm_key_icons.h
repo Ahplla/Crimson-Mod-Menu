@@ -8,6 +8,15 @@
 
 namespace cmm {
 
+inline constexpr unsigned kAbntSlashVk = 0xC1;
+inline constexpr unsigned kAbntDecimalVk = 0xC2;
+
+constexpr bool IsKeyboardPunctuationKey(unsigned vk) noexcept {
+    return (vk >= VK_OEM_1 && vk <= VK_OEM_3) ||
+           (vk >= VK_OEM_4 && vk <= VK_OEM_8) ||
+           vk == VK_OEM_102 || vk == kAbntSlashVk || vk == kAbntDecimalVk;
+}
+
 // 图集子矩形（图集内像素坐标与宽高；valid=false 表示无对应图标）
 // Atlas sub-rect (pixel coordinates and size inside the atlas; valid=false means no matching icon)
 struct KeyIconRect { float x, y, w, h; bool valid; };
