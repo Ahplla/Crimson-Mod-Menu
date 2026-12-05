@@ -1862,7 +1862,7 @@ DWORD WINAPI RegisterWorker(void*) {
     // The current SDK's Mod::Register supplies the ABI version, structure size and ID bound at construction.
     reg.fallback_name = "Sample Navigation Mod";
     reg.mod_version = "1.0.0";
-    reg.mod_author = "dofo7777, Daebak";
+    reg.mod_author = "dofo7777, Daebak, Ahplla";
     reg.has_homepage = 1;
     reg.get_mod_info = &SampleGetModInfo;
     reg.get_tabs = &SampleGetTabs;
