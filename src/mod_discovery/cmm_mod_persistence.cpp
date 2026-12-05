@@ -17,6 +17,8 @@ namespace cmm {
 
 namespace {
 
+bool EnsureNestedDirectory(const std::wstring& path);
+
 // 设置文件上限 16 MB；更大的文件视为无法读取，保持原样。
 // Settings files are capped at 16 MB; larger files count as unreadable and stay untouched.
 constexpr std::uint64_t kMaxStoredFileBytes = 16ull * 1024ull * 1024ull;
@@ -183,6 +185,8 @@ std::wstring FolderFor(const std::string& mod_id) {
     return std::wstring(mod_id.begin(), mod_id.end());
 }
 
+}
+
 // 旧布局用 <小写名>~<大小写位图> 编码大小写：位图的每个十六进制位对应四个字符里的大写位置。
 // The old layout encoded case as <lowercase>~<bitmap>, where each hex digit marks the uppercase letters of four characters.
 std::wstring RestoreLegacyModId(const std::wstring& name) {
@@ -216,6 +220,8 @@ std::wstring RestoreLegacyModId(const std::wstring& name) {
     return id + extension;
 }
 
+
+namespace {
 
 // 逐项搬进目标目录：同名项保留目标已有文件，移不动的内容留在原处，绝不删除玩家数据。
 // Move entries into the target one by one: keep files that already exist, leave anything that cannot move, and never delete player data.
@@ -309,7 +315,7 @@ void MigrateLegacyModsDirectory(const std::wstring& rootDir) {
         if (fileName.size() <= suffix.size()) continue;
         fileName.resize(fileName.size() - suffix.size());
         const std::wstring targetDir = rootDir + L"\\" + fileName;
-        EnsureNestedDirectory(targetDir);
+        if (!EnsureNestedDirectory(targetDir)) continue;
         const std::wstring to = targetDir + L"\\" + fileName + suffix;
         // 目标已存在时不覆盖玩家已有设置
         // Do not overwrite existing player settings when the target is already present
@@ -348,8 +354,8 @@ std::wstring DefaultDirectory() {
     const auto sep = base.find_last_of(L"\\/");
     const auto dot = base.find_last_of(L'.');
     if (dot != std::wstring::npos && (sep == std::wstring::npos || dot > sep)) base.resize(dot);
-    // 首次使用时整理旧布局：带位图后缀的名字还原为原始 mod id，旧 CrimsonModMenu.mods 里的设置搬进模组目录
-    // Normalize the old layout once: bitmap names return to the raw mod id and legacy CrimsonModMenu.mods settings move into the mod folders
+    // 首次使用时整理旧目录，并把旧设置搬进以 mod ID 命名的目录。
+    // On first use, normalize legacy folders and move old settings into folders named after mod IDs.
     static const bool migrated = (MigrateMaskedNames(base), MigrateLegacyModsDirectory(base), true);
     (void)migrated;
     return base;
@@ -491,7 +497,7 @@ bool ModPersistenceStore::Save(const std::string& mod_id, const std::vector<Stor
         }
         doc.Set(entry.tab_key, entry.item_key, EncodeValue(entry.value));
     }
-    if (!CreateDirectoryW(modDir.c_str(), nullptr) && GetLastError() != ERROR_ALREADY_EXISTS) {
+    if (!EnsureNestedDirectory(modDir)) {
         LogWarn("ModPersistenceStore: cannot create settings folder (err=%lu)", GetLastError());
         return false;
     }
@@ -618,8 +624,9 @@ std::wstring WidenRelative(const char* relative) {
     if (!relative || !*relative) return {};
     const int size = MultiByteToWideChar(CP_UTF8, 0, relative, -1, nullptr, 0);
     if (size <= 1) return {};
-    std::wstring wide(static_cast<std::size_t>(size - 1), L'\0');
+    std::wstring wide(static_cast<std::size_t>(size), L'\0');
     if (MultiByteToWideChar(CP_UTF8, 0, relative, -1, wide.data(), size) <= 0) return {};
+    wide.resize(static_cast<std::size_t>(size - 1));
     return wide;
 }
 
@@ -635,7 +642,9 @@ bool EnsureNestedDirectory(const std::wstring& path) {
         if (trimmed == std::wstring::npos) continue;
         const std::wstring segment = current.substr(0, trimmed + 1);
         if (segment.size() == 2 && segment[1] == L':') continue;
-        CreateDirectoryW(segment.c_str(), nullptr);
+        if (!CreateDirectoryW(segment.c_str(), nullptr) && GetLastError() != ERROR_ALREADY_EXISTS) return false;
+        const DWORD attributes = GetFileAttributesW(segment.c_str());
+        if (attributes == INVALID_FILE_ATTRIBUTES || !(attributes & FILE_ATTRIBUTE_DIRECTORY)) return false;
     }
     return true;
 }
@@ -649,7 +658,7 @@ bool ModDataDirectoryPath(const std::string& mod_id, std::wstring* out_dir) {
     const std::wstring root = DefaultDirectory();
     if (root.empty()) return false;
     const std::wstring dir = root + L"\\" + FolderFor(mod_id);
-    EnsureNestedDirectory(dir);
+    if (!EnsureNestedDirectory(dir)) return false;
     *out_dir = dir;
     return true;
 }
@@ -668,7 +677,7 @@ bool ResolveManagedRelative(const std::wstring& dir, const char* relative, std::
     if (rel.find(kParent) != std::wstring::npos) return false;
     std::wstring path = dir + L"\\" + rel;
     const auto separator = path.find_last_of(L"\\/");
-    if (separator != std::wstring::npos) EnsureNestedDirectory(path.substr(0, separator));
+    if (separator != std::wstring::npos && !EnsureNestedDirectory(path.substr(0, separator))) return false;
     *out_path = std::move(path);
     return true;
 }
@@ -701,7 +710,13 @@ void* ModFileOpen(const std::string& mod_id, const char* relative, std::uint32_t
     const DWORD share = (write || append || truncate) ? FILE_SHARE_READ : (FILE_SHARE_READ | FILE_SHARE_WRITE);
     const HANDLE handle = CreateFileW(path.c_str(), access, share, nullptr, disposition, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (handle == INVALID_HANDLE_VALUE) return nullptr;
-    if (append) SetFilePointer(handle, 0, nullptr, FILE_END);
+    if (append) {
+        LARGE_INTEGER end{};
+        if (!SetFilePointerEx(handle, end, nullptr, FILE_END)) {
+            CloseHandle(handle);
+            return nullptr;
+        }
+    }
     return static_cast<void*>(handle);
 }
 
@@ -748,7 +763,7 @@ bool HostFolderPath(std::wstring* out_dir) {
     const std::wstring root = DefaultDirectory();
     if (root.empty()) return false;
     const std::wstring dir = root + L"\\" + kHostModWide;
-    EnsureNestedDirectory(dir);
+    if (!EnsureNestedDirectory(dir)) return false;
     *out_dir = dir;
     return true;
 }

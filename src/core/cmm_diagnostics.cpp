@@ -9,8 +9,8 @@
 #include <cstdio>
 #include <numeric>
 
-// 本文件：宿主性能诊断实现 —— 帧节拍环形采样、各模组叠加层回调耗时统计、周期聚合与图表推送
-// This file: implements host performance diagnostics — ring sampling of frame pacing, per-mod overlay callback timing, periodic aggregation and chart pushes
+// 本文件：宿主性能诊断实现 —— 完整周期帧节拍统计、各模组叠加层回调耗时统计、周期聚合与图表推送
+// This file: implements host performance diagnostics — full-window frame pacing statistics, per-mod overlay callback timing, periodic aggregation and chart pushes
 
 namespace cmm {
 namespace {
@@ -30,7 +30,9 @@ double Percentile(const std::vector<double>& sorted, double ratio) {
     return sorted[index] + (sorted[index + 1] - sorted[index]) * fraction;
 }
 
-} // namespace
+// 结束匿名命名空间。
+// End the anonymous namespace.
+}
 
 Diagnostics& Diagnostics::Instance() {
     static auto* instance = new Diagnostics;
@@ -38,10 +40,12 @@ Diagnostics& Diagnostics::Instance() {
 }
 
 void Diagnostics::SetEnabled(bool enabled) {
-    const bool previous = m_enabled.exchange(enabled, std::memory_order_acq_rel);
-    if (previous == enabled) return;
     std::lock_guard<std::mutex> lock(m_mutex);
+    if (m_enabled.load(std::memory_order_relaxed) == enabled) return;
     ResetWindowLocked();
+    m_presented_frames.store(0, std::memory_order_relaxed);
+    m_last_aggregate_tick.store(0, std::memory_order_relaxed);
+    m_enabled.store(enabled, std::memory_order_release);
 }
 
 bool Diagnostics::Enabled() const noexcept {
@@ -68,9 +72,9 @@ void Diagnostics::SetOverlaySink(std::function<void(const char*, const char*, fl
 }
 
 void Diagnostics::ResetWindowLocked() {
-    m_frame_samples.fill(0.0);
     m_frame_sample_count = 0;
-    m_frame_sample_next = 0;
+    m_frame_total_ms = 0.0;
+    m_frame_fastest_ms = 0.0;
     m_frame_worst_ms = 0.0;
     m_layer_count = 0;
     for (auto& layer : m_layers) layer = LayerEntry{};
@@ -78,20 +82,22 @@ void Diagnostics::ResetWindowLocked() {
 
 void Diagnostics::Tick(std::uint64_t presented_frame_index, float frame_seconds) {
     if (!m_enabled.load(std::memory_order_acquire)) return;
-    m_presented_frames.store(presented_frame_index, std::memory_order_relaxed);
-
-    if (std::isfinite(frame_seconds) && frame_seconds > 0.0f && frame_seconds <= 1.0f) {
-        const double milliseconds = static_cast<double>(frame_seconds) * 1000.0;
+    {
         std::lock_guard<std::mutex> lock(m_mutex);
-        m_frame_samples[m_frame_sample_next] = milliseconds;
-        m_frame_sample_next = (m_frame_sample_next + 1) % kFrameSamples;
-        if (m_frame_sample_count < kFrameSamples) ++m_frame_sample_count;
-        m_frame_worst_ms = std::max(m_frame_worst_ms, milliseconds);
+        if (!m_enabled.load(std::memory_order_relaxed)) return;
+        m_presented_frames.store(presented_frame_index, std::memory_order_relaxed);
+        if (std::isfinite(frame_seconds) && frame_seconds > 0.0f && frame_seconds <= 1.0f) {
+            const double milliseconds = static_cast<double>(frame_seconds) * 1000.0;
+            if (m_frame_sample_count == 0) m_frame_fastest_ms = milliseconds;
+            ++m_frame_sample_count;
+            m_frame_total_ms += milliseconds;
+            m_frame_fastest_ms = std::min(m_frame_fastest_ms, milliseconds);
+            m_frame_worst_ms = std::max(m_frame_worst_ms, milliseconds);
+        }
     }
 
     // 图表采样：有间隔上限地推送平均帧率、平均帧时间与最长帧时间，保持曲线可读
-    // Chart sampling pushes the average frame rate, the average frame time and the longest frame time with a spacing
-    // limit so the curve stays readable
+    // Chart sampling rate-limits average FPS, average frame time and longest frame time to keep curves readable.
     static thread_local std::uint64_t s_lastChartPush = 0;
     const std::uint64_t now = GetTickCount64();
     if (s_lastChartPush == 0 || now - s_lastChartPush >= kChartPushIntervalMs) {
@@ -132,13 +138,26 @@ void Diagnostics::RecordOverlayCallback(const char* mod_id, const char* layer_id
     bool pushSample = false;
     {
         std::lock_guard<std::mutex> lock(m_mutex);
+        if (!m_enabled.load(std::memory_order_relaxed)) return;
         LayerEntry* entry = FindLayerLocked(mod_id, layer_id ? layer_id : "");
         if (!entry) return;
         ++entry->callbacks;
         entry->last_ms = milliseconds;
-        entry->samples[entry->sample_next] = milliseconds;
-        entry->sample_next = (entry->sample_next + 1) % kLayerSamples;
-        if (entry->sample_count < kLayerSamples) ++entry->sample_count;
+        if (entry->callbacks == 1) entry->min_ms = milliseconds;
+        entry->min_ms = std::min(entry->min_ms, milliseconds);
+        entry->max_ms = std::max(entry->max_ms, milliseconds);
+        // 蓄水池采样覆盖整个窗口，极值与计数保持精确；日志同时报告分位样本数。
+        // Reservoir sampling covers the full window; extrema and counts stay exact, and logs report the percentile sample count.
+        if (entry->sample_count < kLayerSamples) {
+            entry->samples[entry->sample_count++] = milliseconds;
+        } else {
+            auto& random = entry->random_state;
+            random ^= random >> 12;
+            random ^= random << 25;
+            random ^= random >> 27;
+            const auto slot = (random * 2685821657736338717ull) % entry->callbacks;
+            if (slot < kLayerSamples) entry->samples[slot] = milliseconds;
+        }
         // 每层单独限速：一帧多次回调也不会把曲线洗平
         // Rate limit per layer so several callbacks in one frame cannot wash the curve flat
         if (entry->last_push_tick == 0 || now - entry->last_push_tick >= kChartPushIntervalMs) {
@@ -173,19 +192,10 @@ FrameTimingSummary Diagnostics::FrameSummaryLocked() const {
     summary.frames = m_frame_sample_count;
     summary.maximum_ms = m_frame_worst_ms;
     if (m_frame_sample_count == 0) return summary;
-    double total = 0.0;
-    double fastest_ms = m_frame_samples[0];
-    double slowest_ms = m_frame_samples[0];
-    for (std::size_t i = 0; i < m_frame_sample_count; ++i) {
-        const double value = m_frame_samples[i];
-        total += value;
-        fastest_ms = std::min(fastest_ms, value);
-        slowest_ms = std::max(slowest_ms, value);
-    }
-    summary.average_ms = total / static_cast<double>(m_frame_sample_count);
+    summary.average_ms = m_frame_total_ms / static_cast<double>(m_frame_sample_count);
     summary.average_fps = summary.average_ms > 0.0 ? 1000.0 / summary.average_ms : 0.0;
-    summary.minimum_fps = slowest_ms > 0.0 ? 1000.0 / slowest_ms : 0.0;
-    summary.maximum_fps = fastest_ms > 0.0 ? 1000.0 / fastest_ms : 0.0;
+    summary.minimum_fps = m_frame_worst_ms > 0.0 ? 1000.0 / m_frame_worst_ms : 0.0;
+    summary.maximum_fps = m_frame_fastest_ms > 0.0 ? 1000.0 / m_frame_fastest_ms : 0.0;
     return summary;
 }
 
@@ -205,8 +215,9 @@ std::vector<OverlayLayerTiming> Diagnostics::OverlaySummaryLocked() const {
         }
         std::vector<double> sorted(entry.samples.begin(), entry.samples.begin() + static_cast<std::ptrdiff_t>(entry.sample_count));
         std::sort(sorted.begin(), sorted.end());
-        timing.min_ms = sorted.front();
-        timing.max_ms = sorted.back();
+        timing.min_ms = entry.min_ms;
+        timing.max_ms = entry.max_ms;
+        timing.percentile_samples = entry.sample_count;
         timing.median_ms = Percentile(sorted, 0.5);
         timing.p95_ms = Percentile(sorted, 0.95);
         result.push_back(std::move(timing));
@@ -242,11 +253,13 @@ void Diagnostics::FlushAggregate(const char* reason) {
             frame.average_fps, frame.minimum_fps, frame.maximum_fps,
             frame.average_ms, frame.maximum_ms, layers.size());
     for (const auto& layer : layers) {
-        LogInfo("diag_overlay mod=%s layer=%s calls=%llu last_ms=%.3f min_ms=%.3f p50_ms=%.3f p95_ms=%.3f max_ms=%.3f",
+        LogInfo("diag_overlay mod=%s layer=%s calls=%llu last_ms=%.3f min_ms=%.3f p50_ms=%.3f p95_ms=%.3f max_ms=%.3f percentile_samples=%zu",
                 layer.mod_id.c_str(), layer.layer_id.c_str(),
                 static_cast<unsigned long long>(layer.callbacks),
-                layer.last_ms, layer.min_ms, layer.median_ms, layer.p95_ms, layer.max_ms);
+                layer.last_ms, layer.min_ms, layer.median_ms, layer.p95_ms, layer.max_ms, layer.percentile_samples);
     }
 }
 
-} // namespace cmm
+// 结束 cmm 命名空间。
+// End the cmm namespace.
+}

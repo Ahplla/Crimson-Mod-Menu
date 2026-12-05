@@ -841,6 +841,8 @@ void HostConfigStore::ResetDefaults() {
     auto modEnabled = std::move(g_cfg.mod_enabled);
     auto radialEntries = std::move(g_cfg.radial_entries);
     g_cfg = HostConfig{};
+    Diagnostics::Instance().SetEnabled(g_cfg.diagnostics_enabled);
+    Diagnostics::Instance().SetPeriodSeconds(g_cfg.diagnostics_period_seconds);
     g_toasts_enabled.store(g_cfg.toasts_enabled,std::memory_order_release);
     g_cfg.mod_enabled = std::move(modEnabled);
     g_cfg.radial_entries = std::move(radialEntries);

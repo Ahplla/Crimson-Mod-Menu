@@ -1,0 +1,53 @@
+#pragma once
+
+#include <cstdint>
+#include <mutex>
+
+namespace cmm::hook {
+
+// 同一把锁发布与读取完整帧快照，拒绝辅助窗口和代理原生呈现入口。
+// Publish and read a complete frame under one lock, rejecting auxiliary windows and native proxy presents.
+class FrameStats {
+public:
+    struct Snapshot {
+        std::uint64_t index = 0;
+        std::int64_t qpc = 0;
+        double frequency = 0.0;
+        float seconds = 0.0f;
+    };
+
+    bool Record(std::uintptr_t chain, std::uintptr_t window, std::uintptr_t gameWindow,
+                bool nativeProxy, std::int64_t qpc, std::int64_t frequency) {
+        if (!chain || !gameWindow || window != gameWindow || nativeProxy || qpc <= 0 || frequency <= 0) return false;
+        std::lock_guard lock(mutex_);
+        double seconds = 0.0;
+        if (chain_ == chain && frame_.qpc > 0 && frame_.frequency == static_cast<double>(frequency))
+            seconds = static_cast<double>(qpc - frame_.qpc) / static_cast<double>(frequency);
+        frame_.seconds = seconds > 0.0 && seconds <= 1.0 ? static_cast<float>(seconds) : 0.0f;
+        frame_.qpc = qpc;
+        frame_.frequency = static_cast<double>(frequency);
+        ++frame_.index;
+        chain_ = chain;
+        return true;
+    }
+
+    Snapshot Read() const {
+        std::lock_guard lock(mutex_);
+        return frame_;
+    }
+
+    void Reset() {
+        std::lock_guard lock(mutex_);
+        frame_ = {};
+        chain_ = 0;
+    }
+
+private:
+    mutable std::mutex mutex_;
+    Snapshot frame_;
+    std::uintptr_t chain_ = 0;
+};
+
+// 结束钩子命名空间。
+// End the hook namespace.
+}
