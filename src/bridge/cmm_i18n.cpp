@@ -438,6 +438,14 @@ constexpr BuiltinL10nRow kBuiltinRows[] = {
         }
     },
     {
+        "cmm_color_hex_rgb",
+        {
+            "  Hex (#RRGGBB)", "  十六进制 (Hex)", "  十六進位 (Hex)", "  16진수 (Hex)", "  16進数 (Hex)",
+            "  Hex (#RRGGBB)", "  Hex (#RRGGBB)", "  Hex (#RRGGBB)", "  Hex (#RRGGBB)", "  Hex (#RRGGBB)",
+            "  Hex (#RRGGBB)", "  Hex (#RRGGBB)", "  Hex (#RRGGBB)", "  Hex (#RRGGBB)", "  Hex (#RRGGBB)"
+        }
+    },
+    {
         "cmm_status_save_failed",
         {
             "Could not save settings. Please try again.", "设置保存失败，请重试。", "設定儲存失敗，請重試。", "설정을 저장하지 못했습니다. 다시 시도하세요.", "設定を保存できませんでした。もう一度お試しください。",

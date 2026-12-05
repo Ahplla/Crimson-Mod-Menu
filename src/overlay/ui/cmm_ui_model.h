@@ -262,7 +262,7 @@ std::size_t  PrevUtf8Boundary(const std::string& s, std::size_t pos) noexcept;
 std::size_t  NextUtf8Boundary(const std::string& s, std::size_t pos) noexcept;
 // 解析十六进制颜色文本（如 #RRGGBBAA）
 // Parse a hex color string (e.g. #RRGGBBAA)
-bool         ParseHexColor(const std::string& text, CrimsonColorRGBA& out);
+bool         ParseHexColor(const std::string& text, CrimsonColorRGBA& out, bool rgbOnly);
 // 将内部按键绑定串格式化为展示文本
 // Format an internal keybind string for display
 std::string  FormatKeybindDisplay(const std::string& raw, bool gamepad = false);

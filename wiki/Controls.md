@@ -30,6 +30,7 @@ CrimsonControlType defines 24 controls. Each row below gives the numeric identif
 | CRIMSON_CONTROL_TABLE | 21 | NONE | Display column headers and rows of text |
 | CRIMSON_CONTROL_FILE_PATH | 22 | STRING | Choose an existing file, a folder, or a save destination |
 | CRIMSON_CONTROL_FONT | 23 | STRING | Choose Auto, Game when enabled, or a system font family |
+| CRIMSON_CONTROL_COLOR_RGB | 24 | COLOR | Select RGB components |
 
 Mark progress bars, status badges, tables, and descriptive rows read_only when defining informational content. Update their display through update_item or update_tab_content.
 
@@ -99,6 +100,10 @@ The table displays its column headers and data, with no separate title above it.
 The complete table scrolls within the settings page. Mouse scrolling and keyboard or controller navigation can move through a table taller than the visible area. Keep the arrays and UTF 8 strings alive until the host finishes consuming the query or update. Publish a complete replacement through update_item or update_tab_content when the data changes.
 
 For a table with two columns and three rows, supply six cells in this order: row 1 column 1, row 1 column 2, row 2 column 1, row 2 column 2, row 3 column 1, row 3 column 2.
+
+## RGB color control
+
+`CRIMSON_CONTROL_COLOR_RGB` expands to three sliders for red, green and blue, each from 0 to 255, and an editable `#RRGGBB` field. The control uses `CRIMSON_VALUE_COLOR` and the existing `COLOR` storage format. The host fixes the alpha byte at 255.
 
 ## Table cell text colors
 
