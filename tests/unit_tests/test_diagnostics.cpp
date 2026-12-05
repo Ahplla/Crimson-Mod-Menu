@@ -1,6 +1,5 @@
 // 宿主性能诊断与模组文件命名空间：帧节拍窗口、叠加层耗时分位、图表采样、命名空间路径校验与文件读写
-// Host performance diagnostics and the per-mod file namespace: frame pacing windows, overlay timing percentiles,
-// chart sampling, namespace path validation and file reads/writes
+// Host performance diagnostics and the per-mod file namespace: frame pacing windows, overlay timing percentiles, chart sampling, namespace path validation and file reads/writes
 #include "test_api_access.h"
 #include "crimson_mod_menu_api.h"
 #include "core/cmm_diagnostics.h"
@@ -206,8 +205,7 @@ int TestDiagnosticsChartSinkWiring() {
 }
 
 // 命名空间路径：拒绝绝对路径、盘符与上跳段，接受嵌套相对路径并建立所在目录
-// Namespace paths: absolute paths, drive letters and parent segments are rejected; nested relative paths create
-// their folder and resolve inside the mod data directory
+// Namespace paths: absolute paths, drive letters and parent segments are rejected; nested relative paths create their folder and resolve inside the mod data directory
 int TestManagedFileNamespace() {
     using namespace cmm;
     std::wstring path;
@@ -337,7 +335,9 @@ int TestManagedFileLegacyImport() {
     return 0;
 }
 
-}  // namespace
+// 结束匿名命名空间。
+// End the anonymous namespace.
+}
 
 int TestDiagnostics() {
     if (TestDiagnosticsDisabledIsFree() != 0) return 1;

@@ -52,8 +52,8 @@ struct RelaySlot {
     }
 };
 
-// W^X 跳板页块池：仅在宿主关闭时释放页面，确保在途线程不会踏入已释放代码页
-// W^X relay slab pool: slabs are released only at host shutdown so in-flight threads never execute freed code pages
+// W^X 跳板页块池：已发布代码保留至进程退出，不猜测任意签名 detour 的退出时机。
+// W^X relay slab pool: published code survives until process exit without guessing when arbitrary detours finish.
 class RelayPool {
 public:
     RelaySlot Allocate() {
@@ -96,14 +96,6 @@ public:
         const RelaySlot out = free_slots_.back();
         free_slots_.pop_back();
         return out;
-    }
-
-    void ReleaseAllSlabs() {
-        free_slots_.clear();
-        for (std::uint8_t* slab : slabs_) {
-            VirtualFree(slab, 0, MEM_RELEASE);
-        }
-        slabs_.clear();
     }
 
 private:
@@ -159,6 +151,7 @@ struct TargetChain {
     RelaySlot entry_relay{};
     void* real_trampoline = nullptr;
     bool preexisting_detour = false;
+    bool detached = false;
     std::string preexisting_encoding;
     std::vector<std::shared_ptr<ManagedHookNode>> nodes;
 };
@@ -262,15 +255,16 @@ struct ManagedHookState {
 
     // 卸载目标链底层 Hook（当链上不再有任何节点时调用）
     // Tear down the underlying hook on a target chain (called when no nodes remain)
-    static void TeardownChainLocked(TargetChain& chain) noexcept {
+    static bool TeardownChainLocked(TargetChain& chain) noexcept {
+        if (chain.detached) return true;
         chain.entry_relay.SetTarget(chain.real_trampoline);
         if (chain.key.is_vtable_slot) {
             void* ignored = nullptr;
-            PatchVtableSlot(chain.key.target, chain.real_trampoline, &ignored);
+            chain.detached = PatchVtableSlot(chain.key.target, chain.real_trampoline, &ignored);
         } else {
-            MH_DisableHook(chain.key.target);
-            MH_RemoveHook(chain.key.target);
+            chain.detached = MH_RemoveHookRetainingTrampoline(chain.key.target) == MH_OK;
         }
+        return chain.detached;
     }
 
     // 在已持有 mutex 的情况下安装单个节点
@@ -304,7 +298,7 @@ struct ManagedHookState {
         auto chainIt = chains.find(key);
         if (chainIt != chains.end()) {
             chain = chainIt->second.get();
-            if (rejectPreexisting && chain->preexisting_detour) return 0;
+            if (chain->detached || (rejectPreexisting && chain->preexisting_detour)) return 0;
         } else {
             auto newChain = std::make_unique<TargetChain>();
             newChain->key = key;
@@ -361,8 +355,7 @@ struct ManagedHookState {
         const RelaySlot nextRelay = relay_pool.Allocate();
         if (!nextRelay) {
             if (createdNewChain) {
-                TeardownChainLocked(*chain);
-                chains.erase(key);
+                if (TeardownChainLocked(*chain)) chains.erase(key);
             }
             return 0;
         }
@@ -410,43 +403,31 @@ struct ManagedHookState {
         auto node = it->second;
         if (mod_id && node->mod_id != mod_id) return false;
 
-        handles.erase(it);
         auto chainIt = chains.find(node->key);
         if (chainIt != chains.end()) {
             TargetChain& chain = *chainIt->second;
+            if (chain.nodes.size() == 1 && !TeardownChainLocked(chain)) return false;
             node->user_enabled = false;
             node->next_relay.SetTarget(chain.real_trampoline);
             std::erase_if(chain.nodes, [&](const std::shared_ptr<ManagedHookNode>& n) {
                 return n->handle == handle;
             });
             if (chain.nodes.empty()) {
-                TeardownChainLocked(chain);
                 chains.erase(chainIt);
             } else {
                 RelinkChainLocked(chain);
             }
         }
+        handles.erase(it);
         return true;
-    }
-
-    ~ManagedHookState() {
-        std::lock_guard<std::mutex> lock(mutex);
-        for (auto& [_, chain] : chains) {
-            for (const auto& node : chain->nodes) {
-                node->user_enabled = false;
-                node->next_relay.SetTarget(chain->real_trampoline);
-            }
-            TeardownChainLocked(*chain);
-        }
-        chains.clear();
-        handles.clear();
-        relay_pool.ReleaseAllSlabs();
     }
 };
 
 ManagedHookState& State() {
-    static ManagedHookState s;
-    return s;
+    // 旧 original 指针只引用独立代码页与数据页，宿主停止后仍然有效。
+    // Retired original pointers only reference standalone code and data pages and survive host shutdown.
+    static auto* s = new ManagedHookState;
+    return *s;
 }
 
 } // namespace
@@ -815,19 +796,21 @@ void ManagedHookManager::RemoveModHooks(const std::string& mod_id) {
     }
 }
 
-void ManagedHookManager::Shutdown() {
+bool ManagedHookManager::Shutdown() {
     auto& st = State();
     std::lock_guard<std::mutex> lock(st.mutex);
+    bool detached = true;
     for (auto& [_, chain] : st.chains) {
         for (const auto& node : chain->nodes) {
             node->user_enabled = false;
             node->next_relay.SetTarget(chain->real_trampoline);
         }
-        st.TeardownChainLocked(*chain);
+        if (!st.TeardownChainLocked(*chain)) detached = false;
     }
+    if (!detached) return false;
     st.chains.clear();
     st.handles.clear();
-    st.relay_pool.ReleaseAllSlabs();
+    return true;
 }
 
 } // namespace cmm::hook

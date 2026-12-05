@@ -99,9 +99,9 @@ public:
     // Remove all managed hooks owned by the specified mod (called automatically by ModRegistry::UnregisterMod)
     void RemoveModHooks(const std::string& mod_id);
 
-    // 宿主关闭时安全卸载全部剩余托管 Hook
-    // Safely remove all remaining managed hooks during host shutdown
-    void Shutdown();
+    // 宿主关闭时恢复全部目标入口，失败返回 false；已发布跳板保留至进程退出。
+    // Restore all targets at shutdown, returning false on failure; published trampolines survive until process exit.
+    bool Shutdown();
 
 private:
     ManagedHookManager() = default;

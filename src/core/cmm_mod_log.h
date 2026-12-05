@@ -24,8 +24,8 @@ public:
     // Maximum configurable retained log files per mod
     static constexpr std::uint32_t kMaxAllowedFiles = 100;
 
-    // 供单元测试覆写托管日志根目录；空串恢复为宿主默认 <host>.logs 目录
-    // Override the managed log root directory for unit tests; empty string restores the default <host>.logs directory
+    // 供单元测试覆写托管日志根目录；空串恢复为宿主默认数据目录
+    // Override the managed log root directory for unit tests; empty string restores the default host data directory
     void SetDirectory(const std::wstring& root_dir);
 
     // 配置指定模组的托管日志参数（保留数量、最低等级、标志位）；未配置时首次写日志自动使用默认参数
@@ -51,6 +51,12 @@ public:
     // 宿主关闭时刷盘全部模组日志并停止后台写线程
     // Flush all mod logs and stop the background writer thread during host shutdown
     void Shutdown();
+
+#ifdef CMM_UNIT_TESTS
+    // 测试专用：暂停写线程以验证生产者不等待磁盘操作。
+    // Tests only: pause the writer to verify producers never wait for disk operations.
+    void SetWriteBarrierForTesting(void* entered, void* resume);
+#endif
 
 private:
     ModLogStore() = default;

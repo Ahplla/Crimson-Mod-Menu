@@ -8,8 +8,7 @@
 #include <mutex>
 
 // 本文件：诊断页运行环境快照实现 —— 系统版本、CPU、内存、显卡、显示模式与游戏可执行文件信息
-// This file: implements the diagnostics environment snapshot — system version, CPU, memory, graphics adapter,
-// display mode and game executable information
+// This file: implements the diagnostics environment snapshot — system version, CPU, memory, graphics adapter, display mode and game executable information
 
 namespace cmm {
 namespace {
@@ -128,7 +127,9 @@ void ReadGameExecutable(std::string* name, std::string* version) {
     *version = text;
 }
 
-} // namespace
+// 结束匿名命名空间。
+// End the anonymous namespace.
+}
 
 const EnvironmentSnapshot& GetEnvironmentSnapshot() {
     static EnvironmentSnapshot snapshot;
@@ -151,4 +152,6 @@ const EnvironmentSnapshot& GetEnvironmentSnapshot() {
     return snapshot;
 }
 
-} // namespace cmm
+// 结束 cmm 命名空间。
+// End the cmm namespace.
+}

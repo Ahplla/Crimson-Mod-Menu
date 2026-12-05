@@ -1,3 +1,4 @@
+#include "cmm_frame_stats.h"
 // DXGI Present 钩子引擎实现：钩住 factory 导出与 swap chain vtable，捕获游戏交换链并在 Present 时渲染叠加层
 // DXGI Present hook engine: hooks factory exports and swap-chain vtables, captures the game swap chain, and renders the overlay during Present
 #include "cmm_dxgi_present_hook.h"
@@ -326,10 +327,7 @@ std::atomic<bool> g_firstCaptureLogged{false};
 
 // 最近一帧的呈现统计：帧序号单调递增，QPC 在原 Present 之前读取，帧间隔用于帧率显示
 // Latest present statistics: the frame index increases monotonically, the QPC is read before the original Present and the interval feeds the frame-rate display
-std::atomic<std::uint64_t> g_presentFrameIndex{0};
-std::atomic<std::int64_t> g_presentQpc{0};
-std::atomic<double> g_presentQpcFrequency{0.0};
-std::atomic<float> g_presentFrameSeconds{0.0f};
+FrameStats g_frameStats;
 
 // 各层钩子安装状态掩码（位含义见各安装处注释）
 // Per-layer hook installation status masks (bit meanings documented at the install sites)
@@ -495,6 +493,13 @@ CreateDxgiFactory2Fn g_originalCreateStreamlineDxgiFactory2 = nullptr;
             if (capture.nativeSwapChainIdentity == identity && capture.appSwapChainIdentity != identity) return;
         }
     }
+    // 只有通过窗口与代理筛选的呈现入口才发布帧信息；回调读取的是同一完整快照。
+    // Only a present passing window and proxy filters publishes frame data; callbacks read one coherent snapshot.
+    LARGE_INTEGER presentTime{}, frequency{};
+    if (QueryPerformanceCounter(&presentTime) && QueryPerformanceFrequency(&frequency)) {
+        g_frameStats.Record(CanonicalComIdentityToken(swapChain), reinterpret_cast<std::uintptr_t>(swapChainWindow),
+                            reinterpret_cast<std::uintptr_t>(gameWindow), false, presentTime.QuadPart, frequency.QuadPart);
+    }
     const bool shouldDraw = g_prepareCb ? g_prepareCb(gameWindow) : false;
     const PresentRendererResizeState resizeStateBeforeLock =
         g_presentRendererResizeState.load(std::memory_order_acquire);
@@ -577,29 +582,6 @@ CreateDxgiFactory2Fn g_originalCreateStreamlineDxgiFactory2 = nullptr;
     }
 }
 
-// RecordPresentFrame：记录本帧序号、Present 前的 QPC 值、时钟频率与帧间隔，供模组查询与诊断页显示
-// RecordPresentFrame: record this frame's index, the QPC value read before Present, the clock frequency and the frame interval for mod queries and the diagnostics page
-void RecordPresentFrame() {
-    if (g_presentQpcFrequency.load(std::memory_order_relaxed) <= 0.0) {
-        LARGE_INTEGER frequency{};
-        if (QueryPerformanceFrequency(&frequency) && frequency.QuadPart > 0) {
-            g_presentQpcFrequency.store(static_cast<double>(frequency.QuadPart), std::memory_order_release);
-        }
-    }
-    LARGE_INTEGER now{};
-    QueryPerformanceCounter(&now);
-    const std::int64_t previous = g_presentQpc.exchange(now.QuadPart, std::memory_order_acq_rel);
-    const double qpcFrequency = g_presentQpcFrequency.load(std::memory_order_acquire);
-    // 只有正数且不超过一秒的间隔才作为本帧时长，长时间挂起不写入误导性帧率
-    // Only a positive interval of at most one second becomes this frame's duration so a long stall cannot report a misleading frame rate
-    if (previous > 0 && qpcFrequency > 0.0) {
-        const double seconds = static_cast<double>(now.QuadPart - previous) / qpcFrequency;
-        g_presentFrameSeconds.store(seconds > 0.0 && seconds <= 1.0 ? static_cast<float>(seconds) : 0.0f,
-                                    std::memory_order_release);
-    }
-    g_presentFrameIndex.fetch_add(1, std::memory_order_acq_rel);
-}
-
 // ===== SwapChain 钩子回调（对齐 CrimsonRoute） =====
 // ===== SwapChain hook callbacks (aligned with CrimsonRoute) =====
 // 两种 Present 入口共用渲染流程，保留每个钩子槽的原函数与异常安全重入复位。
@@ -611,7 +593,6 @@ HRESULT CallPresentWithOverlay(Fn original, SwapChain* swapChain, UINT syncInter
     g_insideDxgiPresentHook = true;
     struct ResetPresent { ~ResetPresent() { g_insideDxgiPresentHook = false; } } resetPresent;
     if ((flags & DXGI_PRESENT_TEST) == 0) {
-        RecordPresentFrame();
         try { RenderPresentOverlay(swapChain, flags); } catch (...) {}
     }
     return original ? original(swapChain, syncInterval, flags, extra...) : E_FAIL;
@@ -1316,10 +1297,11 @@ float DxgiPresentHookEngine::GetPaperWhiteNits() const noexcept {
 // Query the latest present statistics, a null argument means the caller does not need that value
 void DxgiPresentHookEngine::GetFrameStats(std::uint64_t* out_frame_index, std::int64_t* out_present_qpc,
                                           double* out_qpc_frequency, float* out_frame_seconds) const noexcept {
-    if (out_frame_index) *out_frame_index = g_presentFrameIndex.load(std::memory_order_acquire);
-    if (out_present_qpc) *out_present_qpc = g_presentQpc.load(std::memory_order_acquire);
-    if (out_qpc_frequency) *out_qpc_frequency = g_presentQpcFrequency.load(std::memory_order_acquire);
-    if (out_frame_seconds) *out_frame_seconds = g_presentFrameSeconds.load(std::memory_order_acquire);
+    const auto frame = g_frameStats.Read();
+    if (out_frame_index) *out_frame_index = frame.index;
+    if (out_present_qpc) *out_present_qpc = frame.qpc;
+    if (out_qpc_frequency) *out_qpc_frequency = frame.frequency;
+    if (out_frame_seconds) *out_frame_seconds = frame.seconds;
 }
 
 // 读取呈现后端绑定状态：只读取发布会话的标量，不触碰正在重建的 GPU 资源
@@ -1434,6 +1416,7 @@ bool DxgiPresentHookEngine::Stop() {
                                   std::memory_order_release);
     g_presentColorSpaceHintValid.store(0, std::memory_order_release);
     g_overlayGameWindow.store(nullptr, std::memory_order_release);
+    g_frameStats.Reset();
     g_prepareCb = nullptr;
     g_renderCb = nullptr;
     g_closeCb = nullptr;

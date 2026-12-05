@@ -816,7 +816,7 @@ VOID WINAPI MH_GetLastCreateHookDiagnostic(
 }
 
 //-------------------------------------------------------------------------
-MH_STATUS WINAPI MH_RemoveHook(LPVOID pTarget)
+static MH_STATUS RemoveHook(LPVOID pTarget, BOOL retainTrampoline)
 {
     MH_STATUS status = MH_OK;
 
@@ -845,7 +845,8 @@ MH_STATUS WINAPI MH_RemoveHook(LPVOID pTarget)
 
             if (status == MH_OK)
             {
-                FreeBuffer(g_hooks.pItems[pos].pTrampoline);
+                if (retainTrampoline) RetainBuffer(g_hooks.pItems[pos].pTrampoline);
+                else FreeBuffer(g_hooks.pItems[pos].pTrampoline);
                 DeleteHookEntry(pos);
             }
         }
@@ -865,6 +866,18 @@ MH_STATUS WINAPI MH_RemoveHook(LPVOID pTarget)
 }
 
 //-------------------------------------------------------------------------
+MH_STATUS WINAPI MH_RemoveHook(LPVOID pTarget)
+{
+    return RemoveHook(pTarget, FALSE);
+}
+
+// 内部托管钩子使用：恢复目标入口并保留已经交给模组的跳板。
+// Internal managed hooks: restore the target entry while retaining the trampoline already given to mods.
+MH_STATUS WINAPI MH_RemoveHookRetainingTrampoline(LPVOID pTarget)
+{
+    return RemoveHook(pTarget, TRUE);
+}
+
 static MH_STATUS EnableHook(LPVOID pTarget, BOOL enable)
 {
     MH_STATUS status = MH_OK;

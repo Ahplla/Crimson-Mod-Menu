@@ -6,6 +6,7 @@
 #include "hook/cmm_dxgi_present_hook.h"
 #include "hook/cmm_function_hooks.h"
 #include <MinHook.h>
+#include "hook/cmm_managed_hooks.h"
 #include "../bridge/cmm_i18n.h"
 #include "../core/cmm_log.h"
 #include "../core/cmm_diagnostics.h"
@@ -440,7 +441,11 @@ bool Overlay::Stop() {
     m_openRequested.store(false);
     OverlayInput::Instance().DetachFromWindow();
     if (!OverlayInput::Instance().IsSafeToUnload() || !hook::WaitForRuntimeHookCallsToDrain(5000)) return false;
-    MH_Uninitialize();
+    // 先恢复托管钩子入口并保留已发布跳板，再释放宿主自己的 MinHook 状态。
+    // Restore managed targets and retain published trampolines before releasing the host MinHook state.
+    if (!hook::ManagedHookManager::Instance().Shutdown()) return false;
+    const auto uninitialized = MH_Uninitialize();
+    if (uninitialized != MH_OK && uninitialized != MH_ERROR_NOT_INITIALIZED) return false;
     ModRegistry::Instance().ClearDialogs();
     OverlayRenderer::Instance().Controller().SetDialogBlocking(false);
     // 轮盘状态与输入标志随宿主停止一起清空，避免下次注入残留旧条目。

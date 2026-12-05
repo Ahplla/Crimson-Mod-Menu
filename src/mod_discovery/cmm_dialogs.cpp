@@ -119,7 +119,8 @@ CrimsonDialogHandle ModRegistry::ShowKnowledgePopup(const std::string& mod_id, c
     }
     std::lock_guard<std::mutex> lock(m_mutex);
     if (m_dialogs.size() + m_dialog_results.size() >= 64 || !m_next_dialog ||
-        std::none_of(m_mods.begin(), m_mods.end(), [&](const auto& m) { return m.mod_id == mod_id; })) return 0;
+        std::none_of(m_mods.begin(), m_mods.end(), [&](const auto& m) { return m.mod_id == mod_id; }) ||
+        ModDisabledLocked(mod_id)) return 0;
     request->handle = m_next_dialog++;
     m_dialogs.push_back(request);
     return request->handle;

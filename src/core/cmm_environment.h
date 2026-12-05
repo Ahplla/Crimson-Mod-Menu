@@ -4,8 +4,7 @@
 #include <string>
 
 // 本文件：诊断页使用的运行环境快照声明 —— 系统、CPU、内存、显卡、显示模式与游戏可执行文件信息
-// This file: declares the runtime environment snapshot used by the diagnostics page — system, CPU, memory,
-// graphics adapter, display mode and game executable information
+// This file: declares the runtime environment snapshot used by the diagnostics page — system, CPU, memory, graphics adapter, display mode and game executable information
 
 namespace cmm {
 
@@ -38,4 +37,6 @@ struct EnvironmentSnapshot {
 // Collect the environment snapshot once; the first call enumerates DXGI adapters and later calls reuse the cache
 const EnvironmentSnapshot& GetEnvironmentSnapshot();
 
-} // namespace cmm
+// 结束 cmm 命名空间。
+// End the cmm namespace.
+}
