@@ -971,7 +971,8 @@ void UiController::CommitTextEdit() {
             // 十六进制颜色编辑：解析成功才应用
             // Hex color edit: apply only when parsing succeeds
             CrimsonColorRGBA col{};
-            if (ParseHexColor(m_model.Editor().text, col)) {
+            const bool rgbOnly = row.item.control_type == CRIMSON_CONTROL_COLOR_RGB;
+            if (ParseHexColor(m_model.Editor().text, col, rgbOnly)) {
                 OwnedSettingValue val;
                 val.type = CRIMSON_VALUE_COLOR;
                 val.color_val = col;
