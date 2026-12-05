@@ -2278,6 +2278,91 @@ int TestTsfImeSnapshotAndEscPriority() {
 
 // 验证新控件（可折叠分组、按钮确认弹窗、多选复选、范围双滑块、进度条、状态徽章、表格、全屏文件浏览器、多行弹窗与搜索）
 // Verifies new controls (collapsible section, button confirm modal, multi-select, range slider, progress bar, status badge, table, full-screen file browser, multiline modal, search)
+int TestRgbColorControl() {
+    using namespace cmm;
+    using namespace cmm::ui;
+    auto& registry = ModRegistry::Instance();
+    registry.Clear();
+
+    constexpr auto modId = "test_rgb_control";
+    CrimsonColorRGBA changed{};
+    CrimsonModRegistration reg{};
+    reg.abi_version = CRIMSON_MOD_SETTINGS_ABI_VERSION;
+    reg.struct_size = sizeof(reg);
+    reg.mod_id = modId;
+    reg.fallback_name = "RGB color control test";
+    reg.user_data = &changed;
+    reg.get_tabs = [](const char*, CrimsonModTabList* out, void*) -> int {
+        static const CrimsonModTabDescriptor tabs[]{{"main", "Main"}};
+        *out = {tabs, 1};
+        return 1;
+    };
+    reg.get_tab_content = [](const char*, const char*, CrimsonModTabContent* out, void*) -> int {
+        static const CrimsonModSettingItem items[]{
+            crimson::ColorRgb("rgb", "RGB", 0, 128, 255),
+            crimson::Color("rgba", "RGBA", {0, 128, 255, 64})
+        };
+        static const CrimsonModSection section{"colors", "Colors", items, 2};
+        *out = {&section, 1};
+        return 1;
+    };
+    reg.on_setting_changed = [](const char*, const char*, const CrimsonSettingValue* value, void* data) {
+        *static_cast<CrimsonColorRGBA*>(data) = value->color_val;
+    };
+    CMM_EXPECT(TestApi().register_mod(&reg));
+
+    UiModel model;
+    model.inDetail = true;
+    model.activeModId = modId;
+    model.expandedColors = {"test_rgb_control:rgb", "test_rgb_control:rgba"};
+    model.Rebuild("eng");
+    model.Rebuild("eng");
+
+    for (const auto* key : {"rgb", "rgba"}) {
+        const bool rgbOnly = std::string_view(key) == "rgb";
+        unsigned headers = 0, channels = 0, hexFields = 0;
+        for (const auto& row : model.rows) {
+            if (row.item.key != key) continue;
+            if (row.kind == RowKind::ColorHeader) {
+                ++headers;
+                CMM_EXPECT(FormatItemValueText(row.item) == (rgbOnly ? "#0080FF" : "#0080FF40"));
+                CMM_EXPECT(row.item.current_value.color_val.a == (rgbOnly ? 255 : 64));
+            } else if (row.kind == RowKind::ColorChannel) {
+                CMM_EXPECT(row.sub_index == channels);
+                ++channels;
+            } else if (row.kind == RowKind::ColorHex) {
+                ++hexFields;
+            }
+        }
+        CMM_EXPECT(headers == 1 && channels == (rgbOnly ? 3u : 4u) && hexFields == 1);
+    }
+
+    CrimsonColorRGBA color{};
+    CMM_EXPECT(ParseHexColor("#FF8000", color, true));
+    CMM_EXPECT(color.r == 255 && color.g == 128 && color.b == 0 && color.a == 255);
+    CMM_EXPECT(!ParseHexColor("#FF800080", color, true));
+    CMM_EXPECT(ParseHexColor("#FF800080", color, false) && color.a == 128);
+
+    const auto edit = OwnedSettingValue::FromC(crimson::Value(color));
+    CMM_EXPECT(registry.ApplySettingChange(modId, "main", "rgb", edit));
+    CMM_EXPECT(changed.r == 255 && changed.g == 128 && changed.b == 0 && changed.a == 255);
+    CMM_EXPECT(registry.ApplySettingChange(modId, "main", "rgba", edit));
+    CMM_EXPECT(changed.a == 128);
+
+    auto rgb = crimson::ColorRgb("rgb", "RGB", 5, 10, 15);
+    rgb.default_value.color_val.a = 55;
+    rgb.current_value = crimson::Value(CrimsonColorRGBA{10, 20, 30, 128});
+    CMM_EXPECT(TestApi().update_item(modId, "main", "rgb", &rgb));
+    const auto mods = registry.GetModsSnapshot();
+    const auto& item = mods[0].tabs[0].sections[0].items[0];
+    CMM_EXPECT(item.current_value.color_val.a == 255 && item.default_value.color_val.a == 255);
+    CMM_EXPECT(FormatItemValueText(item) == "#0A141E");
+
+    registry.Clear();
+    std::puts("[PASS] RgbColorControl");
+    return 0;
+}
+
 int TestNewControlsAndFileBrowser() {
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
 
@@ -3058,6 +3143,7 @@ int RunPreparedTest(int (*test)()) {
 }
 
 int main() {
+    if (std::getenv("CMM_TEST_RGB_ONLY")) return TestRgbColorControl();
     if (std::getenv("CMM_TEST_SERVICES_ONLY")) {
         const int result = TestManagedServices();
         cmm::hook::ManagedHookManager::Instance().Shutdown();
@@ -3180,6 +3266,7 @@ int main() {
     if (RunPreparedTest(TestSavePromptModalHotkeysAndEscBack) != 0) return 1;
     if (RunPreparedTest(TestGamepadVirtualKeyboard) != 0) return 1;
     if (RunPreparedTest(TestTsfImeSnapshotAndEscPriority) != 0) return 1;
+    if (TestRgbColorControl() != 0) return 1;
     if (RunPreparedTest(TestNewControlsAndFileBrowser) != 0) return 1;
     if (RunPreparedTest(TestGameLanguageDetection) != 0) return 1;
     if (RunPreparedTest(TestReproGameFontRenderFrame) != 0) return 1;

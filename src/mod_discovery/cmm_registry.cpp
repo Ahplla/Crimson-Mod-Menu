@@ -115,7 +115,7 @@ std::string NormalizeHomepageUrl(const char* value) {
 // 校验控件类型是否落在合法枚举区间 [TOGGLE, FILE_PATH]
 // Check the control type is within the valid enum range [TOGGLE, FILE_PATH]
 bool ValidControlType(CrimsonControlType t) noexcept {
-    return t >= CRIMSON_CONTROL_TOGGLE && t <= CRIMSON_CONTROL_FONT;
+    return t >= CRIMSON_CONTROL_TOGGLE && t <= CRIMSON_CONTROL_COLOR_RGB;
 }
 
 // 校验绑定字符串与控件类型是否匹配（键盘绑定不能含手柄键，手柄绑定反之）
@@ -382,10 +382,12 @@ void ApplyStoredValues(RegisteredMod& mod, const std::string& tab, std::vector<R
             if (!PersistentItem(item)) continue;
             const auto found = stored->find(item.key);
             if (found == stored->end() || !ValidValue(item, found->second) ||
-                !AllowedBinding(mod, tab, item, found->second.str_val) ||
-                SameSettingValue(item.current_value, found->second)) continue;
-            item.current_value = found->second;
-            changes.push_back({tab, item.key, found->second});
+                !AllowedBinding(mod, tab, item, found->second.str_val)) continue;
+            auto value = found->second;
+            MakeRgbOpaque(item.control_type, value);
+            if (SameSettingValue(item.current_value, value)) continue;
+            item.current_value = value;
+            changes.push_back({tab, item.key, std::move(value)});
         }
     }
 }
@@ -493,6 +495,10 @@ bool ParseSingleItem(const CrimsonModSettingItem& c_item, RegisteredItem& item) 
     if (item.control_type == CRIMSON_CONTROL_SLIDER || item.control_type == CRIMSON_CONTROL_NUMBER) {
         CoerceNumericValue(item, item.default_value);
         CoerceNumericValue(item, item.current_value);
+    } else if (item.control_type == CRIMSON_CONTROL_COLOR_RGB) {
+        if (!ValidValue(item, item.default_value) || !ValidValue(item, item.current_value)) return false;
+        MakeRgbOpaque(item.control_type, item.default_value);
+        MakeRgbOpaque(item.control_type, item.current_value);
     }
     return true;
 }
@@ -1544,6 +1550,7 @@ bool ModRegistry::ApplySettingChange(const std::string& mod_id,
     void* user_data = nullptr;
     std::shared_ptr<void> callbackModule;
     std::string resolved_tab;
+    CrimsonSettingValue callback_value{};
     {
         std::lock_guard<std::mutex> lock(m_mutex);
         for (auto& mod : m_mods) {
@@ -1558,6 +1565,13 @@ bool ModRegistry::ApplySettingChange(const std::string& mod_id,
                             if (item.read_only || !ValidValue(item, new_value) || !AllowedBinding(mod,tab.key,item,new_value.str_val)) return false;
                             RememberRestartBaseline(mod, tab.key, item);
                             item.current_value = new_value;
+                            MakeRgbOpaque(item.control_type, item.current_value);
+                            if (mod.on_setting_changed) {
+                                callback_value = new_value.ToC();
+                                if (item.control_type == CRIMSON_CONTROL_COLOR_RGB) {
+                                    callback_value.color_val = item.current_value.color_val;
+                                }
+                            }
                             if (!mod.managed_tabs.contains(tab.key)) mod.has_unsaved_changes = true;
                             ++m_revision;
                             fn = mod.on_setting_changed;
@@ -1578,8 +1592,7 @@ bool ModRegistry::ApplySettingChange(const std::string& mod_id,
 // Lock released; the mod callback below is invoked safely outside the lock
 found:
     if (fn) {
-        CrimsonSettingValue c_val = new_value.ToC();
-        InvokeModCallback(mod_id, "on_setting_changed", SafeInvokeChanged, fn, resolved_tab.c_str(), item_key.c_str(), &c_val, user_data);
+        InvokeModCallback(mod_id, "on_setting_changed", SafeInvokeChanged, fn, resolved_tab.c_str(), item_key.c_str(), &callback_value, user_data);
     }
     return true;
 }
@@ -2812,6 +2825,11 @@ std::string ModRegistry::FormatItemValue(const RegisteredItem& item) {
         // Default time 12:00:00 when empty
         case CRIMSON_CONTROL_TIME:
             return item.current_value.str_val.empty() ? "12:00:00" : item.current_value.str_val;
+        case CRIMSON_CONTROL_COLOR_RGB:
+            return std::format("#{:02X}{:02X}{:02X}",
+                               item.current_value.color_val.r,
+                               item.current_value.color_val.g,
+                               item.current_value.color_val.b);
         // 颜色格式化为 #RRGGBBAA
         // Format the color as #RRGGBBAA
         case CRIMSON_CONTROL_COLOR:
