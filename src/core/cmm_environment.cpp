@@ -2,16 +2,25 @@
 
 #include <windows.h>
 #include <dxgi1_4.h>
+#include <pdh.h>
+#include <pdhmsg.h>
+#include <psapi.h>
 
+#include <algorithm>
 #include <array>
 #include <cstdio>
 #include <mutex>
+#include <vector>
 
 // 本文件：诊断页运行环境快照实现 —— 系统版本、CPU、内存、显卡、显示模式与游戏可执行文件信息
 // This file: implements the diagnostics environment snapshot — system version, CPU, memory, graphics adapter, display mode and game executable information
 
 namespace cmm {
 namespace {
+
+// 被选中的首选显卡适配器，持有一次引用直到进程结束，用于实时显存占用查询
+// The chosen preferred adapter, referenced once until process exit and reused for live VRAM queries
+IDXGIAdapter3* g_preferred_adapter = nullptr;
 
 std::string WideToUtf8(const std::wstring& text) {
     if (text.empty()) return {};
@@ -65,6 +74,13 @@ void ReadAdapter(std::string* model, std::uint64_t* vram_mib) {
                 best = memory;
                 if (model) *model = WideToUtf8(desc.Description);
                 if (vram_mib) *vram_mib = memory;
+                // 保留所选适配器的 IDXGIAdapter3 引用，供实时显存占用查询复用
+                // Keep an IDXGIAdapter3 reference to the chosen adapter so live VRAM queries can reuse it
+                IDXGIAdapter3* keep = nullptr;
+                if (SUCCEEDED(adapter->QueryInterface(__uuidof(IDXGIAdapter3), reinterpret_cast<void**>(&keep))) && keep) {
+                    if (g_preferred_adapter) g_preferred_adapter->Release();
+                    g_preferred_adapter = keep;
+                }
             }
         }
         adapter->Release();
@@ -152,6 +168,309 @@ const EnvironmentSnapshot& GetEnvironmentSnapshot() {
     return snapshot;
 }
 
+namespace {
+
+// 整机专用显存占用来自 GPU Adapter Memory 计数器：按实例求和即可覆盖全部适配器。
+// Machine-wide dedicated VRAM comes from the GPU Adapter Memory counters; summing every instance covers all adapters.
+struct AdapterMemoryQuery {
+    PDH_HQUERY query = nullptr;
+    PDH_HCOUNTER counter = nullptr;
+    bool primed = false;
+    bool failed = false;
+    std::uint64_t retry_at = 0;
+};
+
+AdapterMemoryQuery g_adapter_memory;
+
+bool OpenAdapterMemoryQuery(std::uint64_t now) {
+    if (g_adapter_memory.counter) return true;
+    if (g_adapter_memory.failed && now < g_adapter_memory.retry_at) return false;
+    if (g_adapter_memory.query) {
+        PdhCloseQuery(g_adapter_memory.query);
+        g_adapter_memory.query = nullptr;
+    }
+    if (PdhOpenQueryW(nullptr, 0, &g_adapter_memory.query) != ERROR_SUCCESS) {
+        g_adapter_memory.query = nullptr;
+        g_adapter_memory.failed = true;
+        g_adapter_memory.retry_at = now + 30000;
+        return false;
+    }
+    if (PdhAddEnglishCounterW(g_adapter_memory.query, L"\GPU Adapter Memory(*)\Dedicated Usage", 0,
+                              &g_adapter_memory.counter) != ERROR_SUCCESS) {
+        PdhCloseQuery(g_adapter_memory.query);
+        g_adapter_memory.query = nullptr;
+        g_adapter_memory.counter = nullptr;
+        g_adapter_memory.failed = true;
+        g_adapter_memory.retry_at = now + 30000;
+        return false;
+    }
+    g_adapter_memory.primed = false;
+    g_adapter_memory.failed = false;
+    return true;
+}
+
+// 第一次采样只建立基准；计数器不可用时返回 false，调用方保留 0 让曲线留空。
+// The first sample only establishes the baseline; when the counters are unreadable the call reports false and the caller
+// keeps zero so the curve stays empty instead of showing a wrong number.
+bool ReadSystemVramMib(std::uint64_t now, std::uint64_t* out_mib) {
+    *out_mib = 0;
+    if (!OpenAdapterMemoryQuery(now)) return false;
+    if (PdhCollectQueryData(g_adapter_memory.query) != ERROR_SUCCESS) return false;
+    if (!g_adapter_memory.primed) {
+        g_adapter_memory.primed = true;
+        return false;
+    }
+    DWORD size = 0;
+    DWORD count = 0;
+    const PDH_STATUS first = PdhGetFormattedCounterArrayW(g_adapter_memory.counter, PDH_FMT_DOUBLE, &size, &count, nullptr);
+    if (first != PDH_MORE_DATA || size == 0) return false;
+    std::vector<unsigned char> buffer(static_cast<std::size_t>(size) + sizeof(PDH_FMT_COUNTERVALUE_ITEM_W));
+    auto* items = reinterpret_cast<PDH_FMT_COUNTERVALUE_ITEM_W*>(buffer.data());
+    if (PdhGetFormattedCounterArrayW(g_adapter_memory.counter, PDH_FMT_DOUBLE, &size, &count, items) != ERROR_SUCCESS) return false;
+    double total = 0.0;
+    for (DWORD i = 0; i < count; ++i)
+        if (items[i].FmtValue.CStatus == ERROR_SUCCESS) total += items[i].FmtValue.doubleValue;
+    if (total <= 0.0) return false;
+    *out_mib = static_cast<std::uint64_t>(total / 1048576.0);
+    return true;
+}
+
+} // namespace
+
+const LiveMemoryUsage& GetLiveMemoryUsage() {
+    static LiveMemoryUsage usage;
+    static ULONGLONG sampled_at = 0;
+    static std::mutex mutex;
+    // 加锁只保护采样节流：互斥量无竞争时开销可忽略，避免任意线程同时查询适配器
+    // The lock only guards sample throttling: an uncontended mutex is negligible here and keeps two threads from querying the adapter at once
+    std::lock_guard<std::mutex> lock(mutex);
+    const ULONGLONG now = GetTickCount64();
+    if (sampled_at != 0 && now - sampled_at < 1000) return usage;
+    sampled_at = now;
+
+    MEMORYSTATUSEX memory{};
+    memory.dwLength = sizeof(memory);
+    if (GlobalMemoryStatusEx(&memory) && memory.ullTotalPhys > 0) {
+        usage.ram_total_mib = memory.ullTotalPhys / 1048576ull;
+        usage.ram_used_mib = usage.ram_total_mib - memory.ullAvailPhys / 1048576ull;
+    }
+    // 游戏自身的内存占用取工作集，与任务管理器“内存”一列一致。
+    // The game's own memory reading uses the working set, matching the Memory column in Task Manager.
+    PROCESS_MEMORY_COUNTERS_EX counters{};
+    usage.process_ram_used_mib = 0;
+    if (GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&counters), sizeof(counters)))
+        usage.process_ram_used_mib = counters.WorkingSetSize / 1048576ull;
+
+    usage.vram_total_mib = GetEnvironmentSnapshot().vram_mib;
+    usage.vram_used_mib = 0;
+    std::uint64_t systemVram = 0;
+    if (ReadSystemVramMib(now, &systemVram)) usage.vram_used_mib = systemVram;
+    // QueryVideoMemoryInfo 返回本进程在该适配器上的用量，正好是游戏自己占的那一份。
+    // QueryVideoMemoryInfo reports this process's usage on that adapter, which is exactly the game's own share.
+    usage.process_vram_used_mib = 0;
+    if (g_preferred_adapter) {
+        DXGI_QUERY_VIDEO_MEMORY_INFO info{};
+        if (SUCCEEDED(g_preferred_adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &info)))
+            usage.process_vram_used_mib = info.CurrentUsage / 1048576ull;
+    }
+    return usage;
+}
+
+namespace {
+
+// 内核时间包含空闲时间，因此忙时比例要再从总量里扣掉空闲增量。
+// Kernel time already contains idle time, so the busy ratio subtracts the idle delta from the total delta.
+struct CpuTimes {
+    std::uint64_t idle = 0;
+    std::uint64_t kernel = 0;
+    std::uint64_t user = 0;
+    bool valid = false;
+};
+
+bool ReadCpuTimes(CpuTimes* out) {
+    FILETIME idle{}, kernel{}, user{};
+    if (!GetSystemTimes(&idle, &kernel, &user)) return false;
+    const auto join = [](const FILETIME& value) {
+        return (static_cast<std::uint64_t>(value.dwHighDateTime) << 32) | value.dwLowDateTime;
+    };
+    out->idle = join(idle);
+    out->kernel = join(kernel);
+    out->user = join(user);
+    out->valid = true;
+    return true;
+}
+
+// GPU Engine 计数器只取最忙引擎的占用，与任务管理器的整体 GPU 读数一致。
+// The GPU Engine counters report the busiest engine, matching Task Manager's overall GPU reading.
+struct GpuQuery {
+    PDH_HQUERY query = nullptr;
+    PDH_HCOUNTER counter = nullptr;
+    bool primed = false;
+    bool failed = false;
+    std::uint64_t retry_at = 0;
+};
+
+GpuQuery g_gpu;
+
+bool OpenGpuQuery(std::uint64_t now) {
+    if (g_gpu.counter) return true;
+    if (g_gpu.failed && now < g_gpu.retry_at) return false;
+    if (g_gpu.query) {
+        PdhCloseQuery(g_gpu.query);
+        g_gpu.query = nullptr;
+    }
+    // 计数器路径用英文原名注册，非英文系统上同样可用。
+    // Register the English counter path so non-English systems resolve it too.
+    if (PdhOpenQueryW(nullptr, 0, &g_gpu.query) != ERROR_SUCCESS) {
+        g_gpu.query = nullptr;
+        g_gpu.failed = true;
+        g_gpu.retry_at = now + 30000;
+        return false;
+    }
+    if (PdhAddEnglishCounterW(g_gpu.query, L"\GPU Engine(*)\Utilization Percentage", 0, &g_gpu.counter) != ERROR_SUCCESS) {
+        PdhCloseQuery(g_gpu.query);
+        g_gpu.query = nullptr;
+        g_gpu.counter = nullptr;
+        g_gpu.failed = true;
+        g_gpu.retry_at = now + 30000;
+        return false;
+    }
+    g_gpu.primed = false;
+    g_gpu.failed = false;
+    return true;
+}
+
+// 实例名形如 pid_1234_luid_0x00000000_0x0000ABCD_phys_0_eng_0_engtype_3D，进程号就在开头。
+// Instance names look like pid_1234_luid_0x00000000_0x0000ABCD_phys_0_eng_0_engtype_3D, with the process ID first.
+bool InstanceBelongsToProcess(const wchar_t* name, DWORD process_id) {
+    if (!name || wcsncmp(name, L"pid_", 4) != 0) return false;
+    unsigned long parsed = 0;
+    const wchar_t* digit = name + 4;
+    for (; *digit >= L'0' && *digit <= L'9'; ++digit) {
+        parsed = parsed * 10 + static_cast<unsigned long>(*digit - L'0');
+        if (parsed > 0xFFFFFFFFul) return false;
+    }
+    return digit != name + 4 && parsed == process_id;
+}
+
+// 速率计数器需要两次采样；第一次只建立基准，返回不可读。
+// Rate counters need two samples; the first only establishes the baseline and reports nothing readable.
+// 同一次读取同时给出整机读数（最忙引擎）与游戏进程读数（该进程各引擎之和）。
+// One read reports both the machine-wide value (busiest engine) and the game's own value (the sum of its engines).
+bool ReadGpuPercent(std::uint64_t now, float* percent, float* process_percent) {
+    *percent = 0.0f;
+    *process_percent = 0.0f;
+    if (!OpenGpuQuery(now)) return false;
+    if (PdhCollectQueryData(g_gpu.query) != ERROR_SUCCESS) return false;
+    if (!g_gpu.primed) {
+        g_gpu.primed = true;
+        return false;
+    }
+    DWORD size = 0;
+    DWORD count = 0;
+    const PDH_STATUS first = PdhGetFormattedCounterArrayW(g_gpu.counter, PDH_FMT_DOUBLE, &size, &count, nullptr);
+    if (first != PDH_MORE_DATA || size == 0) return false;
+    std::vector<unsigned char> buffer(static_cast<std::size_t>(size) + sizeof(PDH_FMT_COUNTERVALUE_ITEM_W));
+    auto* items = reinterpret_cast<PDH_FMT_COUNTERVALUE_ITEM_W*>(buffer.data());
+    if (PdhGetFormattedCounterArrayW(g_gpu.counter, PDH_FMT_DOUBLE, &size, &count, items) != ERROR_SUCCESS) return false;
+    const DWORD process_id = GetCurrentProcessId();
+    double busiest = 0.0;
+    double process_total = 0.0;
+    for (DWORD i = 0; i < count; ++i) {
+        if (items[i].FmtValue.CStatus != ERROR_SUCCESS) continue;
+        busiest = std::max(busiest, items[i].FmtValue.doubleValue);
+        if (InstanceBelongsToProcess(items[i].szName, process_id)) process_total += items[i].FmtValue.doubleValue;
+    }
+    *percent = static_cast<float>(std::clamp(busiest, 0.0, 100.0));
+    // 多个引擎各占一部分，合计后按 100% 封顶。
+    // Several engines each contribute a share, so the sum is capped at 100%.
+    *process_percent = static_cast<float>(std::clamp(process_total, 0.0, 100.0));
+    return true;
+}
+
+// 进程 CPU 时间与整机口径一致：忙时增量除以（墙钟增量 × 核心数）。
+// Process CPU time uses the machine-wide scale: the busy delta divided by (wall delta × core count).
+struct ProcessCpuTimes {
+    std::uint64_t kernel = 0;
+    std::uint64_t user = 0;
+    ULONGLONG wall = 0;
+    bool valid = false;
+};
+
+bool ReadProcessCpuTimes(ProcessCpuTimes* out) {
+    FILETIME creation{}, exit{}, kernel{}, user{};
+    if (!GetProcessTimes(GetCurrentProcess(), &creation, &exit, &kernel, &user)) return false;
+    const auto join = [](const FILETIME& value) {
+        return (static_cast<std::uint64_t>(value.dwHighDateTime) << 32) | value.dwLowDateTime;
+    };
+    out->kernel = join(kernel);
+    out->user = join(user);
+    out->wall = GetTickCount64();
+    out->valid = true;
+    return true;
+}
+
+unsigned ProcessorCount() {
+    SYSTEM_INFO info{};
+    GetSystemInfo(&info);
+    return info.dwNumberOfProcessors ? info.dwNumberOfProcessors : 1;
+}
+
+} // namespace
+
+const LiveUsage& GetLiveUsage() {
+    static LiveUsage usage;
+    static CpuTimes previous;
+    static ProcessCpuTimes previous_process;
+    static ULONGLONG sampled_at = 0;
+    static std::mutex mutex;
+    // 采样节流与查询对象共用一把锁，避免渲染线程与页面构建线程同时读写 PDH 查询。
+    // One lock guards both the sample throttle and the query object, so the render and page-build threads never share a PDH query unsafely.
+    std::lock_guard<std::mutex> lock(mutex);
+    const ULONGLONG now = GetTickCount64();
+    if (sampled_at != 0 && now - sampled_at < 1000) return usage;
+    sampled_at = now;
+
+    CpuTimes current;
+    if (previous.valid && ReadCpuTimes(&current)) {
+        const std::uint64_t total = (current.kernel - previous.kernel) + (current.user - previous.user);
+        const std::uint64_t idle = current.idle - previous.idle;
+        const std::uint64_t busy = total > idle ? total - idle : 0;
+        usage.cpu_available = total != 0;
+        usage.cpu_percent = total ? std::clamp(static_cast<float>(static_cast<double>(busy) * 100.0 / static_cast<double>(total)), 0.0f, 100.0f) : 0.0f;
+    } else {
+        current = {};
+        ReadCpuTimes(&current);
+        usage.cpu_available = false;
+        usage.cpu_percent = 0.0f;
+    }
+    if (current.valid) previous = current;
+
+    ProcessCpuTimes process_times;
+    if (ReadProcessCpuTimes(&process_times)) {
+        if (previous_process.valid) {
+            const std::uint64_t busy = (process_times.kernel - previous_process.kernel) +
+                                       (process_times.user - previous_process.user);
+            const std::uint64_t wall = (process_times.wall - previous_process.wall) * 10000ull;
+            const std::uint64_t total = wall * ProcessorCount();
+            usage.process_cpu_available = total != 0;
+            usage.process_cpu_percent = total ? std::clamp(static_cast<float>(
+                static_cast<double>(busy) * 100.0 / static_cast<double>(total)), 0.0f, 100.0f) : 0.0f;
+        } else {
+            usage.process_cpu_available = false;
+            usage.process_cpu_percent = 0.0f;
+        }
+        previous_process = process_times;
+    }
+
+    usage.gpu_available = ReadGpuPercent(now, &usage.gpu_percent, &usage.process_gpu_percent);
+    // 进程 GPU 与整机 GPU 同源同一次采样，可读性一致。
+    // The process GPU share comes from the same sample as the machine-wide value, so both are readable together.
+    usage.process_gpu_available = usage.gpu_available;
+    return usage;
+}
+
 // 结束 cmm 命名空间。
 // End the cmm namespace.
 }
+

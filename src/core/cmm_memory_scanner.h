@@ -39,6 +39,14 @@ bool IsReadableMemory(const void* pointer, std::size_t size) noexcept;
 // Check whether an address lies in committed executable pages
 bool IsExecutableMemory(const void* address) noexcept;
 
+// 返回包含地址的已提交内存区域及访问权限，读取失败时清空输出。
+// Return the committed region containing an address and its access flags, clearing output on failure.
+bool QueryMemoryRegion(const void* address, CrimsonMemoryRegion* out_region) noexcept;
+
+// 只在完整读取全部请求字节时成功。
+// Succeed only when every requested byte was read.
+bool ReadMemory(const void* address, void* output, std::size_t bytes) noexcept;
+
 // 从已加载模块名解析并校验 PE64 映像头（module_name_utf8 为空或 NULL 表示主可执行映像）
 // Resolve and validate a PE64 image header from a loaded module name (NULL or empty selects the main executable)
 ImageView OpenModuleImage(const char* module_name_utf8) noexcept;
@@ -91,6 +99,10 @@ const std::uint8_t* FindUniqueCodePattern(const ImageView& image,
 // Query PE module information (C API backend)
 bool QueryModuleInfo(const char* module_name_utf8, CrimsonModuleInfo* out_info);
 
+// 枚举已加载模块自己的导入槽，回调返回零时停止；所有字符串只在回调期间借用。
+// Visit a loaded module's own import slots, stopping when the callback returns zero; strings are borrowed during the callback.
+bool VisitImports(const char* module_name_utf8, CrimsonImportVisitFn visitor, void* context);
+
 // 执行抽象模式扫描请求（C API 后端）
 // Execute an abstract pattern scan request (C API backend)
 bool ScanPattern(const CrimsonScanRequest* request, CrimsonScanResult* out_result);
@@ -102,6 +114,13 @@ bool ResolveAddress(const CrimsonScanResolveRequest* request, CrimsonScanResolve
 // 执行 MSVC x64 RTTI vtable 查找请求（C API 后端）
 // Execute an MSVC x64 RTTI vtable lookup request (C API backend)
 bool FindRttiVtable(const CrimsonRttiVtableRequest* request, CrimsonRttiVtableResult* out_result);
+
+// 离线映像与运行时共用完全相同的扫描、地址解析和 RTTI 实现。
+// Offline images use exactly the same scanning, address resolution, and RTTI implementation as runtime.
+bool ScanPattern(const ImageView& image, const CrimsonScanRequest* request, CrimsonScanResult* out_result);
+bool ResolveAddress(const ImageView& image, const CrimsonScanResolveRequest* request, CrimsonScanResolveResult* out_result);
+bool FindRttiVtable(const ImageView& image, const CrimsonRttiVtableRequest* request, CrimsonRttiVtableResult* out_result);
+bool InspectDetour(const void* entry, CrimsonDetourInfo* out_info);
 
 // 清理缓存的 RTTI 索引（测试或关闭时调用）
 // Clear cached RTTI indices (called during tests or shutdown)

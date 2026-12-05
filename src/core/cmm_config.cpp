@@ -570,7 +570,7 @@ HostConfig HostConfigStore::Load() {
             loaded.logging_enabled = ParseBoolValue(val, true);
         }
         if (doc.TryGet("Diagnostics", "Performance", &val)) {
-            loaded.diagnostics_enabled = ParseBoolValue(val, false);
+            loaded.diagnostics_enabled = ParseBoolValue(val, true);
         }
         if (doc.TryGet("Diagnostics", "PeriodSeconds", &val)) {
             unsigned seconds = 60;
