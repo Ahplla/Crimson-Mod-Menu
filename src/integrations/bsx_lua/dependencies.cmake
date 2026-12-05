@@ -1,0 +1,21 @@
+# 上游文件只下载到忽略的构建目录；固定修订与摘要，首次配置需要网络。
+# Download upstream files only into the ignored build directory; pin revision and hashes, requiring network on first configure.
+set(CMM_BSX_DEPS "${CMAKE_SOURCE_DIR}/build/external/cdal")
+set(CMM_BSX_REVISION a06ccf7725ea8a900046f446412fb6ee234ea5d6)
+function(cmm_bsx_dependency path digest)
+    set(destination "${CMM_BSX_DEPS}/${path}")
+    if(EXISTS "${destination}")
+        file(SHA256 "${destination}" actual)
+        if(actual STREQUAL digest)
+            return()
+        endif()
+    endif()
+    get_filename_component(directory "${destination}" DIRECTORY)
+    file(MAKE_DIRECTORY "${directory}")
+    file(DOWNLOAD "https://raw.githubusercontent.com/cdal-dev/CDAL/${CMM_BSX_REVISION}/${path}"
+        "${destination}" EXPECTED_HASH "SHA256=${digest}" TLS_VERIFY ON TIMEOUT 60)
+endfunction()
+cmm_bsx_dependency(bsx/include/bsx/bsx.h c9690e01613900c490db528f4412377e3269d12b7416a2137bcc2f1e745675b7)
+cmm_bsx_dependency(bsx/include/bsx/status.h 26ebe8b48e6afcd5c4054d2b53930e1894aaf8097bff68a2db6aeb89d2eafd49)
+cmm_bsx_dependency(bsx/lua/service.h 532b674ff428bb0b183dd88d1bb0089f60db73ff2fd964aef8cf4dbe54dd0a30)
+cmm_bsx_dependency(LICENSE d6f58336a06cdc45fe3401f0c7ac8c974d9dca694feec7d99719c8c4a43d5fbf)

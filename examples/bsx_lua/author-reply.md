@@ -1,0 +1,7 @@
+Thanks for the corrections and for offering to help with the APIs. We will convert BSX MCM and panel controls into Crimson Mod Menu registrations ourselves and test the integration. I have also prepared a Lua SDK and a damage multiplier example using BSX gameplay hooks backed by CDAL, and will recommend this approach to BSX Lua mod authors.
+
+For native hook coexistence, Crimson Mod Menu should continue installing and owning its entry hook. I would prefer an explicit protocol that lets CDAL attach downstream, with agreed original-byte access and detach rules. The current cdal_hook_function and cdal_read_original exports do not appear to provide that notification protocol, so I am keeping this part pending rather than claiming shared-target compatibility.
+
+The current conversion stays inside one ASI. I understand that publishing BSX.ExternalMenu.State/1 and accessing BSX.Lua.Console/1 require a BSX plugin; those capabilities are not included in this preview.
+
+One licensing question: may we redistribute the unchanged bsx/lua/service.h declarations with our MIT-licensed SDK, and distribute our independent adapter compiled against them? That header is outside the SDK header directories explicitly listed in section 2(c). We will preserve your copyright and full license notices, including in About → Licenses, and keep the official CDAL and BSX runtimes as separately installed dependencies.

@@ -68,7 +68,7 @@ Extend beyond standard settings with live updates, custom pages, overlays, typog
 | 27 | [Audio](Audio.md) | Native menu sounds, volume, playback operations, and lifetime |
 | 28 | [Localization](Localization.md) | Supported language codes and localized content |
 | 29 | [External INI Workflow](External-INI.md) | Custom file persistence when a mod owns its own INI format |
-| 30 | [BSX Lua Integration](BSX-Lua.md) | Shared services, Safe tier settings, script interoperability, and optional Native FFI |
+| 30 | [BSX Lua Integration](BSX-Lua.md) and [Lua SDK](BSX-Lua-SDK.md) | Automatic MCM conversion, configuration, damage example and service compatibility |
 
 ### Part 5: SDK, compatibility, and reference
 

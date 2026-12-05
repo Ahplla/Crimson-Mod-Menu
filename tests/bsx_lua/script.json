@@ -1,0 +1,7 @@
+{
+  "name": "Crimson Mod Menu Lua SDK Tests",
+  "version": "1.0.0",
+  "lua_api": 4,
+  "changes": true,
+  "uses": ["ui", "player", "server_commands"]
+}
