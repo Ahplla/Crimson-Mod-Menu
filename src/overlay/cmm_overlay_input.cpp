@@ -1,6 +1,7 @@
 // cmm_overlay_input.cpp — 覆盖层输入子系统：游戏窗口子类化、IAT/XInput 输入屏蔽、剪贴板与 IME 文本输入
 // cmm_overlay_input.cpp — Overlay input subsystem: game window subclassing, IAT/XInput input suppression, clipboard & IME text input
 #include "cmm_overlay_input.h"
+#include "cmm_key_icons.h"
 #include "cmm_alt_f4_quit.h"
 #include "cmm_close_escape_guard.h"
 #include "cmm_cursor_clip_tracker.h"
@@ -1647,7 +1648,9 @@ void OverlayInput::CaptureKeyboardMouseBinding(UINT code, bool withModifiers) {
         if ((::GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0)   b.modifiers |= 4;
     }
     if (!AcceptsCapturedBinding(b.gamepad,b.code)) return;
-    FinishKeybindCapture({ true, false, SerializeBinding(b) });
+    auto binding = SerializeBinding(b);
+    if (withModifiers && !binding.empty()) m_capturedKeyboardPress.Arm(code);
+    FinishKeybindCapture({ true, false, std::move(binding) });
 }
 
 void OverlayInput::CancelKeybindCapture() {
@@ -2799,8 +2802,7 @@ bool OverlayInput::ToggleBindingTypesText() const noexcept {
     if (!IsTextEditing() || (m_toggleKeyMods.load(std::memory_order_acquire) & 3u) != 0u) return false;
     const std::uint32_t code = m_toggleKeyCode.load(std::memory_order_acquire);
     return code == VK_SPACE || (code >= '0' && code <= '9') || (code >= 'A' && code <= 'Z') ||
-        (code >= VK_NUMPAD0 && code <= VK_DIVIDE) || (code >= VK_OEM_1 && code <= VK_OEM_3) ||
-        (code >= VK_OEM_4 && code <= VK_OEM_8) || code == VK_OEM_102;
+        (code >= VK_NUMPAD0 && code <= VK_DIVIDE) || IsKeyboardPunctuationKey(code);
 }
 
 // 判断按键是否匹配当前开关热键（键码与修饰键掩码须完全一致）
@@ -2918,11 +2920,15 @@ void OverlayInput::UpdateFrame() {
         mods == m_toggleKeyMods.load(std::memory_order_acquire);
 
     // 录制快捷键期间不响应开关热键；文本编辑时会输入字符的开关键也不兜底触发，且按住到编辑结束也不补发。
-    // Ignore the toggle hotkey while capturing a keybind; a character-typing toggle key is not polled while editing text, nor fired later if still held when editing ends.
-    if (ToggleBindingTypesText()) {
+    // Consume the press used by the picker, even after capture completes. Do not replay it after release.
+    const bool capturing = IsCapturingKeybind();
+    const bool capturedPress = m_capturedKeyboardPress.Blocks(code, [readKey](unsigned vk) {
+        return (readKey(static_cast<int>(vk)) & 0x8000) != 0;
+    });
+    if (capturing || capturedPress || ToggleBindingTypesText()) {
         m_prevF5Down = toggleKeyDown;
         m_toggleFallbackFired = toggleKeyDown;
-    } else if (!m_capturingKeybind.load(std::memory_order_acquire)) {
+    } else {
         const bool keyDown = toggleKeyDown;
         if (keyDown && !m_prevF5Down) {
             m_toggleRisingTick = now;
