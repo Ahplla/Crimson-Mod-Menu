@@ -1459,7 +1459,10 @@ int SelfGetTabContent(const char* tab_key, const char* lang_code, CrimsonModTabC
         static thread_local CrimsonModSettingItem s_usage_items[2];
         static thread_local CrimsonModSettingItem s_frame_items[2];
         static thread_local std::vector<CrimsonModSettingItem> s_env_items;
-        static thread_local CrimsonModSection s_sections[4];
+        // 配置文件与日志文件各自成组，每组只有一行路径。
+        // The config file and the log file each become their own group holding a single path row.
+        static thread_local CrimsonModSettingItem s_file_items[2];
+        static thread_local CrimsonModSection s_sections[6];
         static thread_local std::vector<CrimsonModSettingItem> s_layer_items;
         static thread_local std::vector<std::string> s_layer_keys;
         static thread_local std::vector<std::string> s_layer_titles;
@@ -1678,10 +1681,11 @@ int SelfGetTabContent(const char* tab_key, const char* lang_code, CrimsonModTabC
         addBadge(kSelfDiagEnvKeys[7], text.labels[8], 7);
         addBadge(kSelfDiagEnvKeys[8], text.labels[9], 8);
         addBadge(kSelfDiagEnvKeys[9], text.labels[10], 9);
-        // 配置文件与日志文件路径可能很长，使用整行只读文本以免在控件栏内被截断
-        // Config and log paths can be long, so they use full-width read-only text rows instead of being truncated inside the control column
-        s_env_items.push_back(crimson::LongText(kSelfDiagEnvKeys[10], text.labels[12], s_env_values[10].c_str()));
-        s_env_items.push_back(crimson::LongText(kSelfDiagEnvKeys[11], text.labels[13], s_env_values[11].c_str()));
+        // 配置文件与日志文件的路径移出环境组，各自成组：组名说明文件种类，组内只放路径本身。
+        // The config and log paths leave the environment group and each get their own group: the header names the file
+        // kind and the group contains the path alone.
+        s_file_items[0] = crimson::LongText(kSelfDiagEnvKeys[10], "", s_env_values[10].c_str());
+        s_file_items[1] = crimson::LongText(kSelfDiagEnvKeys[11], "", s_env_values[11].c_str());
 
         s_usage_items[0] = crimson::LongText(
             "Diagnostics.MemoryChart",
@@ -1725,8 +1729,20 @@ int SelfGetTabContent(const char* tab_key, const char* lang_code, CrimsonModTabC
             s_env_items.data(),
             static_cast<uint32_t>(s_env_items.size())
         };
+        s_sections[4] = {
+            "sec_self_diag_config",
+            text.labels[12],
+            &s_file_items[0],
+            1
+        };
+        s_sections[5] = {
+            "sec_self_diag_log",
+            text.labels[13],
+            &s_file_items[1],
+            1
+        };
         out_content->sections = s_sections;
-        out_content->section_count = 4;
+        out_content->section_count = 6;
         return 1;
     }
 
