@@ -1,19 +1,19 @@
 #pragma once
 
-#include <windows.h>
-
 #include <atomic>
 #include <cstdint>
 #include <mutex>
 #include <string>
 #include <vector>
 #include <functional>
+#include <windows.h>
+
+namespace cmm::ui { class UiTheme; }
 
 // 本文件：TSF UI-Less 输入法候选词采集器声明 —— 在游戏窗口线程拦截微软拼音、搜狗、微信/QQ 与 Rime 等输入法的候选词列表
 // This file: declares the TSF UI-Less IME candidate collector — captures candidate lists from Microsoft Pinyin, Sogou, WeChat/QQ and Rime on the game window thread.
 
 namespace cmm {
-
 // 系统输入配置变化由 TSF 通知窗口线程，再发布给渲染线程。
 // TSF notifies the window thread of input profile changes before publishing to the render thread.
 inline constexpr UINT kMsgSystemInputMethodChanged = WM_APP + 0x439;
@@ -89,11 +89,17 @@ public:
     // 获取最新候选词快照（线程安全，供渲染线程每帧调用）
     // Fetch the latest candidate snapshot (thread-safe, called per frame from the render thread)
     ImeCandidateSnapshot GetSnapshot(bool virtualKeyboard = false) const;
-    void LoadKeyboardCandidateOnWindowThread(std::uint32_t revision);
+    // 按当前候选条可用宽度一次补取足够容纳的候选。
+    // Refill enough candidates for the current strip width in one window-thread pass.
+    void LoadKeyboardCandidatesOnWindowThread(std::uint32_t revision, float availableWidth,
+                                              const ui::UiTheme& theme);
 
     // 当前是否已由 TSF 采集到活跃候选词
     // Whether TSF currently holds active candidates
     bool HasActiveTsfCandidates() const;
+    // 输入法连接是否已完成；渲染线程仅读取缓存，窗口线程负责按键与候选。
+    // Whether the IME connection is ready; the render thread reads cached data while the window thread owns keys and candidate reads.
+    bool IsAttached() const noexcept { return m_attached.load(std::memory_order_acquire); }
 
     // 写入 IMM32 兜底候选词（当 TSF 未提供候选词时，兼容纯 IMM32 输入法）
     // Store IMM32 fallback candidates (supports pure-IMM32 IMEs when TSF provides no candidates)
@@ -125,12 +131,17 @@ private:
     struct Impl;
     Impl*                        m_impl = nullptr;
     std::atomic<bool>            m_editingActive{false};
+    std::atomic<bool>            m_attached{false};
     mutable std::mutex           m_snapshotMutex;
     ImeCandidateSnapshot         m_snapshot{};
     // 虚拟键盘的补取结果独立保存，普通候选窗始终读取原生分页快照。
     // Store virtual-keyboard refills separately so the ordinary candidate popup always reads the native page snapshot.
     ImeCandidateSnapshot         m_keyboardSnapshot{};
     std::uint32_t                m_snapshotRevision = 0;
+    // 最近受理的虚拟键盘宽度请求，用于拒绝渲染线程每帧重复读取。
+    // The last accepted virtual-keyboard width rejects duplicate reads from the render thread every frame.
+    std::uint32_t                m_keyboardRequestRevision = 0;
+    std::uint32_t                m_keyboardRequestWidth = 0;
     std::vector<InputMethodChoice> m_inputMethods;
 };
 

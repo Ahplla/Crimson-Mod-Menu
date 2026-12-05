@@ -99,6 +99,9 @@ public:
     // Theme accessor
     UiTheme& GetTheme() noexcept { return m_theme; }
     const UiTheme& GetTheme() const noexcept { return m_theme; }
+    // 返回主菜单主题，供窗口线程按相同字体宽度读取候选。
+    // Return the main menu theme so the window thread can measure candidates with the same font.
+    static const UiTheme& SharedTheme() noexcept;
 
     // 自绘文本框复用当前帧上下文与全局输入焦点。
     // Custom text fields reuse the current frame context and global input focus.

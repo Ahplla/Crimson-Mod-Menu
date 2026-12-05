@@ -38,6 +38,9 @@ struct RadialTestAccess {
     static float DimAt(RadialMenu& r, ULONGLONG now) { return r.DimAlpha(now); }
     static float BoxScale(RadialMenu& r, ULONGLONG now) { return r.BoxScale(now); }
     static float TooltipAt(RadialMenu& r, ULONGLONG now) { r.UpdateTooltip(now); return r.TooltipOpacity(now); }
+    static void Guides(RadialMenu& r, const UiTheme& theme, const ViewportMetrics& vp, const std::string& lang) {
+        r.LayoutGuides(theme, vp, lang);
+    }
 };
 }
 
@@ -143,6 +146,31 @@ int TestRadialMenu() {
     RADIAL_CHECK(RadialMenu::SliceFromVector(100, 0, 4, 10) == 1);
     RADIAL_CHECK(RadialMenu::SliceFromVector(0, 100, 4, 10) == 2);
     RADIAL_CHECK(RadialMenu::SliceFromVector(-100, 0, 4, 10) == 3);
+    // [GameCSS] itemquickslotview2.css:476-477：尖端以 left:97% 定位，节点 25px，贴图 20px。
+    // [GameCSS] itemquickslotview2.css:476-477: the tip is placed at left:97%, with a 25px node and 20px image.
+    RADIAL_CHECK(std::fabs(RadialMenu::kRadialCursorTipAnchor - .97f) < .001f);
+    RADIAL_CHECK(std::fabs(RadialMenu::kCursorTipCenterOffset - 12.5f) < .001f);
+    RADIAL_CHECK(std::fabs(RadialMenu::kCursorTipCenterY + 12.5f) < .001f);
+    RADIAL_CHECK(std::fabs(RadialMenu::kCursorSpriteSize - 20.0f) < .001f);
+    const auto cursor = RadialMenu::CursorLayout(100.0f);
+    // 20px 贴图在 25px 节点盒内居中，节点中心与 line left:97% 对齐。
+    // Center the 20px image in its 25px node, with the node center aligned to line left:97%.
+    RADIAL_CHECK(std::fabs((cursor.tip.left + cursor.tip.right) * .5f - 97.0f) < .001f);
+    RADIAL_CHECK(std::fabs(cursor.tip.right - cursor.tip.left - 25.0f) < .001f);
+    RADIAL_CHECK(std::fabs(cursor.point.right - cursor.point.left - 12.0f) < .001f);
+    const auto hiddenCursor = RadialMenu::CursorLayout(0.0f);
+    RADIAL_CHECK(hiddenCursor.tip.right == hiddenCursor.tip.left);
+    std::vector<cmm::ui::KeyguideButton> responsiveGuides(4);
+    responsiveGuides[0].action = cmm::OverlayAction::PrevTab;
+    responsiveGuides[1].action = cmm::OverlayAction::NextTab;
+    responsiveGuides[2].action = cmm::OverlayAction::Activate;
+    responsiveGuides[3].action = cmm::OverlayAction::BackOrClose;
+    ViewportMetrics wide;
+    wide.viewW = 2100.0f; wide.viewH = 1080.0f;
+    RadialMenu::LayoutRadialKeyguides(responsiveGuides, wide, 1050.0f, 540.0f, false);
+    RADIAL_CHECK(responsiveGuides[2].bounds.left < responsiveGuides[3].bounds.left);
+    RADIAL_CHECK(responsiveGuides[3].bounds.right < 2100.0f);
+    RADIAL_CHECK(responsiveGuides[0].bounds.left < 900.0f && responsiveGuides[1].bounds.left > 1200.0f);
     RADIAL_CHECK(RadialMenu::SliceFromVector(5, 5, 4, 10) == -1);
     RADIAL_CHECK(RadialMenu::SliceFromVector(100, 0, 0, 10) == -1);
     const auto at = [](float degrees) {

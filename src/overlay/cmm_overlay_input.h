@@ -286,6 +286,9 @@ public:
     // Ctrl 快捷键是否按下（排除 AltGr 与 Alt 组合）：窗口消息顺序与异步物理状态取并集。
     // Whether a Ctrl shortcut is held (excluding AltGr and Alt combinations): the union of message order and asynchronous physical state.
     bool IsCtrlShortcutDown() const noexcept;
+    // 在 IME 消息分流前记录窗口消息中的修饰键状态。
+    // Record window-message modifier state before dispatching IME messages.
+    void UpdateEditModifiers(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
     // 更新 IME 候选窗定位（客户区物理像素坐标）
     // Update IME candidate-window position (client-area physical pixel coordinates)
     void SetImeCaretClientPos(int clientX, int clientY, int lineHeight);
@@ -299,7 +302,9 @@ public:
     bool QueueVirtualCharacter(wchar_t character);
     void SelectImeCandidate(std::uint32_t absoluteIndex);
     void BrowseImeCandidate(std::uint32_t absoluteIndex, bool previous);
-    void RequestKeyboardCandidate(std::uint32_t revision);
+    // 请求一次与候选条可用宽度匹配的整批补取。
+    // Request one complete candidate refill matching the strip's available width.
+    void RequestKeyboardCandidates(std::uint32_t revision, float availableWidth);
     void SetVirtualImeEnabled(bool enabled);
     void SelectInputMethod(std::uint32_t id);
     void RefreshInputMethods();

@@ -2,6 +2,8 @@
 // cmm_tsf_ime.cpp — TSF UI-Less IME candidate collector implementation (supports Microsoft Pinyin, Sogou, WeChat/QQ, Rime/Weasel with fail-open native fallback)
 #include "cmm_tsf_ime.h"
 #include "cmm_ime_candidates.h"
+#include "ui/cmm_ui_theme.h"
+#include "ui/cmm_ui_model.h"
 // 在此翻译单元实例化 SDK 的文本属性 GUID，其他文件只引用声明。
 // Instantiate SDK text-attribute GUIDs in this translation unit; other files only use declarations.
 #include <initguid.h>
@@ -15,6 +17,9 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
+#include <cwchar>
+#include <limits>
 #include <vector>
 #include <unordered_set>
 
@@ -27,6 +32,16 @@ constexpr std::uint32_t kMaxCandidatesPerPage = 16u;
 // 默认每页候选词数（当输入法未实现 GetPageIndex 时回退使用）
 // Default page size when an IME does not implement GetPageIndex
 constexpr std::uint32_t kDefaultPageSize = 9u;
+// 候选条每个词的左右内边距，与绘制使用的实际字宽保持一致。
+// Candidate-strip item inset on both sides, matching the measured label width used by drawing.
+constexpr float kKeyboardCandidateInset = 4.0f;
+// 候选条相邻词之间的固定空隙，与虚拟键盘布局共享。
+// Fixed gap between strip items, shared with the virtual-keyboard layout.
+constexpr float kKeyboardCandidateGap = 8.0f;
+// 虚拟键盘单次补取上限，限制异常候选列表带来的开销。
+// Virtual-keyboard batch limit, bounding work for abnormal candidate lists.
+constexpr std::size_t kMaxKeyboardCandidates = 128u;
+
 
 bool SameInputProfile(const TF_INPUTPROCESSORPROFILE& left, const TF_INPUTPROCESSORPROFILE& right) {
     return left.dwProfileType == right.dwProfileType && left.langid == right.langid &&
@@ -189,27 +204,80 @@ bool ime::ExtractCandidateSnapshot(ITfCandidateListUIElement* candElem, ImeCandi
     return true;
 }
 
-bool ime::AppendKeyboardCandidate(ITfCandidateListUIElement* element, ImeCandidateSnapshot& snapshot) {
+bool ime::FillKeyboardCandidates(ITfCandidateListUIElement* element, const ui::UiTheme& theme,
+                                 ImeCandidateSnapshot& snapshot, float availableWidth) {
     if (!element || !snapshot.visible || !snapshot.canLoadMore) return false;
     snapshot.canLoadMore = false;
     if (snapshot.pageStart >= snapshot.totalCount ||
         snapshot.candidates.size() >= snapshot.totalCount - snapshot.pageStart) return false;
-    // 只在支持绝对索引选词时补取，避免显示无法提交的词；每次仅取一项用于宽度测量。
-    // Refill only when absolute-index selection is supported so every displayed word is selectable; read one item per width check.
+    // 只在支持绝对索引选词时补取，避免显示无法提交的词。
+    // Refill only when absolute-index selection is supported so every displayed word is selectable.
     ITfCandidateListUIElementBehavior* behavior = nullptr;
     const HRESULT support = element->QueryInterface(__uuidof(ITfCandidateListUIElementBehavior), reinterpret_cast<void**>(&behavior));
     if (behavior) behavior->Release();
     if (FAILED(support) || !behavior) return false;
-    BSTR text = nullptr;
-    const UINT index = snapshot.pageStart + static_cast<UINT>(snapshot.candidates.size());
-    const HRESULT read = element->GetString(index, &text);
-    const auto value = SUCCEEDED(read) && text ? BstrToUtf8(text) : std::string{};
-    if (text) SysFreeString(text);
-    if (value.empty()) return false;
-    snapshot.candidates.push_back(value);
+
+    // 最多读取可显示的整条候选；页面外的不可见词保留给翻页，不需要逐项载入。
+    // Read up to one complete visible strip; candidates outside it remain available through paging and need no per-item loading.
+    if (availableWidth <= kKeyboardCandidateInset * 2.0f) return false;
+    const auto measure = [&](const std::string& text) {
+        const auto label = ui::Utf8ToWide(text);
+        return std::min(availableWidth,
+            std::ceil(theme.MeasureTextWidth(label, theme.FormatValueLeft(), availableWidth) +
+                      kKeyboardCandidateInset * 2.0f));
+    };
+    float usedWidth = 0.0f;
+    const std::size_t existing = snapshot.candidates.size();
+    for (std::size_t i = 0; i < existing && i < kMaxKeyboardCandidates; ++i)
+        usedWidth += measure(snapshot.candidates[i]) + (i ? kKeyboardCandidateGap : 0.0f);
+    const std::size_t remaining = static_cast<std::size_t>(snapshot.totalCount - snapshot.pageStart - existing);
+    if (existing >= kMaxKeyboardCandidates || usedWidth >= availableWidth) return false;
+
+    // 一次性读取候选条中的整批词，任一读取失败都保持原生候选窗可见。
+    // Read the strip's complete visible batch at once; any read failure keeps the native candidate popup visible.
+    std::vector<std::string> batch;
+    batch.reserve(std::min<std::size_t>(remaining, kMaxKeyboardCandidates - existing));
+    float batchWidth = usedWidth;
+    while (batch.size() < remaining && existing + batch.size() < kMaxKeyboardCandidates) {
+        BSTR text = nullptr;
+        const UINT index = snapshot.pageStart + static_cast<UINT>(existing + batch.size());
+        const HRESULT read = element->GetString(index, &text);
+        const auto value = SUCCEEDED(read) && text ? BstrToUtf8(text) : std::string{};
+        if (text) SysFreeString(text);
+        if (value.empty()) return false;
+        const float itemWidth = measure(value);
+        const float nextWidth = batchWidth + kKeyboardCandidateGap + itemWidth;
+        if (nextWidth > availableWidth) return false;
+        batch.push_back(value);
+        batchWidth = nextWidth;
+    }
+    if (batch.empty()) return false;
+    snapshot.candidates.insert(snapshot.candidates.end(), batch.begin(), batch.end());
     snapshot.expanded = true;
-    snapshot.canLoadMore = index < snapshot.totalCount - 1u;
+    snapshot.canLoadMore = snapshot.pageStart + snapshot.candidates.size() < snapshot.totalCount;
     return true;
+}
+
+float ime::KeyboardCandidateInset() noexcept {
+    return kKeyboardCandidateInset;
+}
+
+float ime::KeyboardCandidateGap() noexcept {
+    return kKeyboardCandidateGap;
+}
+
+bool ime::KeyboardCandidatesFit(const ui::UiTheme& theme, const ImeCandidateSnapshot& snapshot,
+                                float availableWidth, float gap) {
+    if (!snapshot.visible || snapshot.candidates.empty() || availableWidth <= 0.0f ||
+        !theme.FormatValueLeft()) return false;
+    float usedWidth = gap * static_cast<float>(snapshot.candidates.size() - 1u);
+    for (const auto& value : snapshot.candidates) {
+        const auto label = ui::Utf8ToWide(value);
+        usedWidth += std::min(availableWidth,
+            std::ceil(theme.MeasureTextWidth(label, theme.FormatValueLeft(), availableWidth) +
+                      kKeyboardCandidateInset * 2.0f));
+    }
+    return usedWidth <= availableWidth;
 }
 
 // TSF 内部 COM 状态与 ITfUIElementSink 接收器
@@ -370,6 +438,8 @@ struct TsfImeManager::Impl final : public ITfUIElementSink, public ITfInputProce
         if (dwUIElementId == activeCandidateId) {
             activeCandidateId = TF_INVALID_UIELEMENTID;
             owner->m_keyboardSnapshot = {};
+            owner->m_keyboardRequestRevision = 0;
+            owner->m_keyboardRequestWidth = 0;
             owner->m_snapshot.revision = ++owner->m_snapshotRevision;
             owner->m_snapshot.visible = false;
             owner->m_snapshot.candidates.clear();
@@ -487,6 +557,7 @@ void TsfImeManager::EnsureAttachedOnWindowThread(HWND hwnd) {
     impl->source->AdviseSink(__uuidof(ITfInputProcessorProfileActivationSink),
         static_cast<ITfInputProcessorProfileActivationSink*>(impl), &impl->profileSinkCookie);
     m_impl = impl;
+    m_attached.store(true, std::memory_order_release);
     LogInfo("TSF IME: UI-Less sink attached on window thread %lu (cookie=%lu)", tid, impl->sinkCookie);
 }
 
@@ -496,6 +567,7 @@ void TsfImeManager::DetachOnWindowThread() {
     ClearSnapshot();
     Impl* impl = m_impl;
     m_impl = nullptr;
+    m_attached.store(false, std::memory_order_release);
     if (!impl) return;
 
     if (impl->source && impl->profileSinkCookie != TF_INVALID_COOKIE)
@@ -813,7 +885,21 @@ ImeCandidateSnapshot TsfImeManager::GetSnapshot(bool virtualKeyboard) const {
     return m_snapshot;
 }
 
-void TsfImeManager::LoadKeyboardCandidateOnWindowThread(std::uint32_t revision) {
+void TsfImeManager::LoadKeyboardCandidatesOnWindowThread(std::uint32_t revision, float availableWidth,
+                                                         const ui::UiTheme& theme) {
+    const std::uint32_t widthKey = static_cast<std::uint32_t>(std::clamp(std::floor(availableWidth), 0.0f,
+        static_cast<float>(std::numeric_limits<std::uint32_t>::max())));
+    {
+        std::lock_guard<std::mutex> lock(m_snapshotMutex);
+        const auto current = GetSnapshot(true);
+        if (current.revision != revision || current.expanded ||
+            ime::KeyboardCandidatesFit(theme, current, availableWidth, kKeyboardCandidateGap)) return;
+        if (m_keyboardRequestRevision == revision && m_keyboardRequestWidth == widthKey) {
+            return;
+        }
+        m_keyboardRequestRevision = revision;
+        m_keyboardRequestWidth = widthKey;
+    }
     if (!m_impl || !m_impl->uiElemMgr || m_impl->activeCandidateId == TF_INVALID_UIELEMENTID) return;
     auto snapshot = GetSnapshot(true);
     if (snapshot.revision != revision || !snapshot.fromTsf || !snapshot.visible || !snapshot.canLoadMore) return;
@@ -823,7 +909,7 @@ void TsfImeManager::LoadKeyboardCandidateOnWindowThread(std::uint32_t revision) 
     const HRESULT query = element->QueryInterface(__uuidof(ITfCandidateListUIElement), reinterpret_cast<void**>(&candidates));
     element->Release();
     if (FAILED(query) || !candidates) return;
-    ime::AppendKeyboardCandidate(candidates, snapshot);
+    ime::FillKeyboardCandidates(candidates, theme, snapshot, availableWidth);
     candidates->Release();
     // COM 调用可能同步触发候选更新；只发布仍属于同一快照的结果，并使重复投递失效。
     // COM calls may synchronously update candidates; publish only for the same snapshot and invalidate duplicate requests.
@@ -832,6 +918,8 @@ void TsfImeManager::LoadKeyboardCandidateOnWindowThread(std::uint32_t revision) 
     if (revision != current) return;
     snapshot.revision = ++m_snapshotRevision;
     m_keyboardSnapshot = std::move(snapshot);
+    m_keyboardRequestRevision = revision;
+    m_keyboardRequestWidth = widthKey;
 }
 
 bool TsfImeManager::HasActiveTsfCandidates() const {
@@ -857,6 +945,8 @@ void TsfImeManager::ClearSnapshot() {
     m_snapshot = {};
     m_snapshot.revision = ++m_snapshotRevision;
     m_keyboardSnapshot = {};
+    m_keyboardRequestRevision = 0;
+    m_keyboardRequestWidth = 0;
 }
 
 } // namespace cmm

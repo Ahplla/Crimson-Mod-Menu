@@ -2,6 +2,7 @@
 // Crimson Mod Menu 覆盖层 UI 控件渲染实现：暗色背景、页签栏、设置列表/详情面板、键位提示条、鼠标光标等控件的 Direct2D 绘制
 // Crimson Mod Menu overlay UI widget rendering: Direct2D drawing of the dark backdrop, tab bar, setting list / details panel, keyguide bar, mouse cursor and other widgets
 #include "cmm_ui_widgets.h"
+#include "../cmm_ime_candidates.h"
 #include "cmm_ui_chart.h"
 #include "cmm_ui_shader.h"
 #include "cmm_ui_native_opacity.h"
@@ -1777,6 +1778,33 @@ void RenderKeyguideButton(const RenderContext& ctx, const KeyguideButton& kg, bo
     ctx.theme->DrawTextShadowed(ctx.dc, kg.label, ctx.theme->FormatKeyguide(), textRect, ctx.theme->White());
 }
 
+void RenderRadialKeyguide(const RenderContext& ctx, const KeyguideButton& kg, float pressWeight) {
+    if (!ctx.dc || !ctx.theme || kg.bounds.right <= kg.bounds.left) return;
+    const bool hover = ctx.keyguidesInteractive && ctx.mouseValid && HitTestKeyguide(kg, ctx.mouseX, ctx.mouseY);
+    const float left = kg.bounds.left;
+    const float right = std::min(kg.bounds.right, left + 170.0f);
+    const float top = (kg.bounds.top + kg.bounds.bottom) * .5f - 13.5f;
+    const float bottom = top + 27.0f;
+    // [GameHTML] keyguide.thtml:571-574 原生背景由中央与左右角三层组成，纹理尚未随 UI 归档提取。
+    // [GameHTML] keyguide.thtml:571-574 the native background uses center and two corner textures not yet extracted with the UI archive.
+    // [GameCSS] templatecommon.css:355-363 明暗 & 悬停使用 #1f1f1f、#e3e3e3，保持中央 50% 纹理遮罩。
+    // [GameCSS] templatecommon.css:355-363 dark & hover use #1f1f1f and #e3e3e3 while retaining the center's 50% texture mask.
+    OverlayAssets& assets = OverlayAssets::Instance();
+    // [GameCSS] templatecommon.css:356,358,361 点击效果 #f4f4f4 隐藏中央纹理，聚焦为 #e3e3e3。
+    // [GameCSS] templatecommon.css:356,358,361 the checked effect uses #f4f4f4 with a hidden center, while focus uses #e3e3e3.
+    const float press = std::clamp(pressWeight, 0.0f, 1.0f);
+    const float hitWeight = hover ? .48f : 0.0f;
+    assets.DrawNativeGlow(ctx.dc, OverlayAssets::NativeGlow::DialogKeyguideBg,
+        {left + 6.0f, top, right - 6.0f, bottom}, std::max({.45f + .11f * hitWeight, .56f * press}));
+    // [GameCSS] templatecommon.css:364,366；keyguide.thtml:587,591：27px 图标、#f6f0f0 文字和 1px 黑色描边。
+    // [GameCSS] templatecommon.css:364,366; keyguide.thtml:587,591: 27px icon, #f6f0f0 text and a 1px black stroke.
+    const float iconLeft = left + 6.0f;
+    const D2D1_RECT_F iconRect = {iconLeft, top, iconLeft + 27.0f, bottom};
+    assets.DrawKeyIconRegion(ctx.dc, kg.iconAtlas, kg.iconSrc, iconRect, 1.0f);
+    const D2D1_RECT_F textRect = {iconRect.right + 4.0f, top, right - 4.0f, bottom};
+    ctx.theme->DrawTextShadowed(ctx.dc, kg.label, ctx.theme->FormatKeyguide(), textRect, ctx.theme->White());
+}
+
 // 渲染第三层完全自绘页面（由 Mod 完全绘制画布，底部常驻显示返回按键提示）
 // Renders the third-level custom page (canvas fully drawn by the mod, with persistent Back keyguide at the bottom)
 void RenderCustomPage(const RenderContext& ctx) {
@@ -2327,13 +2355,13 @@ void RenderVirtualKeyboard(const RenderContext& ctx) {
             ctx.dc->DrawEllipse(D2D1::Ellipse(center, 5, 12), keyText, 1.5f);
             ctx.dc->DrawLine({center.x - 12, center.y}, {center.x + 12, center.y}, keyText, 1.5f);
         } else if (icon == SpriteId::None) {
-            // [GameCSS] settingsview.css:68 .setting-button-item-name 保留文字留白；系统名称用原生按键提示字号，候选按用户要求左对齐且保留原候选条 8px 留白。
-            // [GameCSS] settingsview.css:68 .setting-button-item-name retains label spacing; system names use native keyguide type, while requested candidates align left with the strip's existing 8px inset.
+            // [GameCSS] settingsview.css:68 .setting-button-item-name 保留文字留白；系统名称用原生按键提示字号，候选在各自的文字框内居中。
+            // [GameCSS] settingsview.css:68 .setting-button-item-name retains label spacing; system names use native keyguide type, while candidates center inside their text boxes.
             auto textBounds = key.bounds;
             auto* format = ctx.theme->FormatValue();
             if (key.kind == VirtualKeyKind::InputMethod) { textBounds.left += 10; textBounds.right -= 10; }
             if (key.kind == VirtualKeyKind::InputMethod) format = ctx.theme->FormatKeyguide();
-            if (key.kind == VirtualKeyKind::Candidate) { textBounds.left += 8; textBounds.right -= 8; format = ctx.theme->FormatValueLeft(); }
+            if (key.kind == VirtualKeyKind::Candidate) { textBounds.left += 8; textBounds.right -= 8; format = ctx.theme->FormatValue(); }
             ctx.dc->PushAxisAlignedClip(key.bounds, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
             ctx.theme->DrawTextShadowed(ctx.dc, key.label, format, textBounds, keyText);
             ctx.dc->PopAxisAlignedClip();
@@ -2350,8 +2378,8 @@ void RenderVirtualKeyboard(const RenderContext& ctx) {
     }
 }
 
-// [GameCSS] cdcommon_font.css:26 .font-text-minor-white；按用户要求以实际字宽排列，16px 留白沿用候选条，首项可独占可用宽度。
-// [GameCSS] cdcommon_font.css:26 .font-text-minor-white; requested content sizing retains the strip's 16px spacing and lets the first item occupy all available width.
+// [GameCSS] cdcommon_font.css:26 .font-text-minor-white；按用户要求以实际字宽排列，词框包含字宽与两侧留白，首项可独占可用宽度。
+// [GameCSS] cdcommon_font.css:26 .font-text-minor-white; requested content sizing includes measured text and side insets, letting the first item occupy all available width.
 std::vector<ImeCandidateItem> LayoutImeCandidates(const UiTheme& theme, const ImeCandidateSnapshot& candidates,
                                                  float availableWidth, bool numbered, float gap) {
     std::vector<ImeCandidateItem> items;
@@ -2360,8 +2388,13 @@ std::vector<ImeCandidateItem> LayoutImeCandidates(const UiTheme& theme, const Im
     for (std::size_t i = 0; i < candidates.candidates.size(); ++i) {
         auto label = Utf8ToWide(candidates.candidates[i]);
         if (numbered) label = std::to_wstring(i + 1) + L". " + label;
-        const float width = std::ceil(theme.MeasureTextWidth(label, theme.FormatValueLeft(), availableWidth) + 16.0f);
-        items.push_back({std::move(label), width, candidates.pageStart + static_cast<std::uint32_t>(i)});
+        const float textWidth = std::ceil(theme.MeasureTextWidth(label, theme.FormatValueLeft(), availableWidth));
+        // 容器只包含实际文字和左右留白，词间空隙始终保留；过长的首项裁切到可用宽度。
+        // A container holds the measured word and its side insets, while gaps stay between words; an oversized first item clips at available width.
+        const float inset = numbered ? std::min(8.0f,
+            textWidth > availableWidth ? 0.0f : (availableWidth - textWidth) * 0.5f) : ime::KeyboardCandidateInset();
+        items.push_back({std::move(label), std::min(textWidth + inset * 2.0f, availableWidth), textWidth, inset,
+                         candidates.pageStart + static_cast<std::uint32_t>(i)});
     }
     // 仅在选中项超出可见范围时向后移动起点，不为后续候选压缩前面的长词。
     // Move the start only to reveal the selection; never shrink earlier long candidates to make room for later ones.
@@ -2411,15 +2444,17 @@ void RenderImeCandidatePopup(const RenderContext& ctx) {
     ctx.dc->PushAxisAlignedClip(box, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
     float x = box.left;
     for (const auto& item : items) {
+        // 每个词的容器边界同时是鼠标命中区，词的文字在各自区域内居中。
+        // Each word's container is also its mouse hit area, with its text centered inside.
         const D2D1_RECT_F bounds{x, box.top, x + item.width, box.bottom};
         ctx.model->imeCandidateHits.push_back({bounds, item.index});
         const bool selected = item.index == cand.pageStart + cand.selectedInPage;
         const bool hover = ctx.mouseValid && PointInRect(ctx.mouseX, ctx.mouseY, bounds);
         if (selected || hover) ctx.dc->FillRectangle(bounds, ctx.theme->EditSelection());
-        // [GameCSS] cdcommon_font.css:26,28 正文与选中金色；保留候选条的 8px 左内边距，超长首项只在视口边缘裁切。
-        // [GameCSS] cdcommon_font.css:26,28 normal and selected gold text; retain the strip's 8px left inset and clip an oversized first item only at the viewport edge.
-        const D2D1_RECT_F textBounds{bounds.left + 8.0f, bounds.top, bounds.right - 8.0f, bounds.bottom};
-        ctx.theme->DrawTextShadowed(ctx.dc, item.label, ctx.theme->FormatValueLeft(), textBounds,
+        // [GameCSS] cdcommon_font.css:26,28 正文与选中金色；每个词的文字在其容器内居中，超长首项只在视口边缘裁切。
+        // [GameCSS] cdcommon_font.css:26,28 normal and selected gold text; center each word in its own bounds and clip an oversized first item only at the viewport edge.
+        const D2D1_RECT_F textBounds{bounds.left + item.inset, bounds.top, bounds.right - item.inset, bounds.bottom};
+        ctx.theme->DrawTextShadowed(ctx.dc, item.label, ctx.theme->FormatValue(), textBounds,
                                    selected ? ctx.theme->Gold() : ctx.theme->White());
         x = bounds.right;
     }

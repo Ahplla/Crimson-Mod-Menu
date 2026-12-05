@@ -58,6 +58,9 @@ public:
     // [GameCSS] templatecommon.css:1907,1912,1918：标题独立于环体缩放，背景与符文分别使用其动画透明度。
     // [GameCSS] templatecommon.css:1907,1912,1918: the header stays independent of wheel scaling; background and runes use their separate animation opacities.
     void DrawRadialHeaderChrome(ID2D1RenderTarget* dc, D2D1_POINT_2F center, float opacity, float runeOpacity);
+    // [GameCSS] itemquickslotview2.css:152-154：选中底板、圆环与光晕按各自尺寸和时间动画绘制。
+    // [GameCSS] itemquickslotview2.css:152-154: draw the checked plate, ring and light at their own sizes and animation times.
+    void DrawRadialHeaderFocus(ID2D1RenderTarget* dc, float centerX, float textBottom, ULONGLONG elapsed);
 
     // 绘制进度仪表（填充/边框/背景三色画刷）
     // Draw a progress gauge (fill/border/back brushes)
