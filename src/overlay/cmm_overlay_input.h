@@ -18,15 +18,6 @@
 
 namespace cmm {
 
-inline constexpr unsigned kAbntSlashVk = 0xC1;
-inline constexpr unsigned kAbntDecimalVk = 0xC2;
-
-constexpr bool IsKeyboardPunctuationKey(unsigned vk) noexcept {
-    return (vk >= VK_OEM_1 && vk <= VK_OEM_3) ||
-           (vk >= VK_OEM_4 && vk <= VK_OEM_8) ||
-           vk == VK_OEM_102 || vk == kAbntSlashVk || vk == kAbntDecimalVk;
-}
-
 // 输入设备类型
 // Input device type
 enum class InputDevice : std::uint8_t {

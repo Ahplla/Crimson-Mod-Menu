@@ -52,6 +52,7 @@ enum class AtlasId : std::uint8_t {
     // [GameCSS] templatecommon.css:1893 .quickslot-item-list-bg-8：8 格轮盘 650px 环底暗盘（900x900 取整块）。
     // [GameCSS] templatecommon.css:1893 .quickslot-item-list-bg-8: 650px ring wash behind the 8-slot wheel (the whole 900x900 sheet).
     ItemQuickslotWash,
+    KeyboardIcons,
     // 图集数量哨兵（不加载为真实图集）
     // Atlas count sentinel (not loaded as a real atlas)
     Count
@@ -270,6 +271,23 @@ struct SpriteInfo {
     // Source rect (left, top, right, bottom)
     D2D1_RECT_F rect{0, 0, 0, 0};
 };
+
+inline SpriteInfo GetKeyboardBindingIcon(unsigned vk, wchar_t punctuation) {
+    if (vk == VK_APPS) return {AtlasId::KeyboardIcons, {84, 0, 164, 80}};
+    if (IsKeyboardPunctuationKey(vk)) {
+        // The game atlas uses fixed US legends, so look them up by symbol.
+        switch (punctuation) {
+            case L'~': return {AtlasId::KeyboardIcons, {0, 0, 80, 80}};
+            case L'[': vk = VK_OEM_4; break;
+            case L']': vk = VK_OEM_6; break;
+            case L'\\': vk = VK_OEM_5; break;
+            case L'/': vk = VK_OEM_2; break;
+            default: return {};
+        }
+    }
+    const auto r = KeyIconRectForVK(vk);
+    return r.valid ? SpriteInfo{AtlasId::Keyguide01, {r.x, r.y, r.x + r.w, r.y + r.h}} : SpriteInfo{};
+}
 
 // 查询精灵的图集与 UV 矩形；未知 id 落到 default 返回空矩形
 // Look up a sprite's atlas and UV rect; unknown ids hit default and return an empty rect
