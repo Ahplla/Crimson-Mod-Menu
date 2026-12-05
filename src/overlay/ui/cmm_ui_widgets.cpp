@@ -172,13 +172,19 @@ void DrawKeybindIcons(const RenderContext& ctx, const std::string& rawBinding,
             if (b.modifiers & 2) { const KeyIconRect r = KeyIconRectForVK(VK_MENU);    if (r.valid) icons.push_back({ AtlasId::Keyguide01, rectOf(r) }); }
             if (b.modifiers & 4) { const KeyIconRect r = KeyIconRectForVK(VK_SHIFT);   if (r.valid) icons.push_back({ AtlasId::Keyguide01, rectOf(r) }); }
             const KeyIconRect r = KeyIconRectForVK(b.code);
-            if (r.valid) icons.push_back({ AtlasId::Keyguide01, rectOf(r) });
+            // The atlas uses fixed punctuation legends and has no icon for some keys (e.g. Menu).
+            if (r.valid && !IsKeyboardPunctuationKey(b.code)) {
+                icons.push_back({ AtlasId::Keyguide01, rectOf(r) });
+            } else {
+                icons.clear();
+            }
         }
     }
 
     if (icons.empty()) {
-        const std::wstring ks = Utf8ToWide(I18nManager::Instance().GetText("cmm_val_unbound", "Unbound"));
-        ctx.theme->DrawTextShadowed(ctx.dc, ks, ctx.theme->FormatValue(), area, ctx.theme->TextDim());
+        const std::wstring ks = Utf8ToWide(FormatKeybindDisplay(rawBinding, gamepad));
+        ctx.theme->DrawTextShadowed(ctx.dc, ks, ctx.theme->FormatValue(), area,
+                                   rawBinding.empty() ? ctx.theme->TextDim() : ctx.theme->Gold());
         return;
     }
 

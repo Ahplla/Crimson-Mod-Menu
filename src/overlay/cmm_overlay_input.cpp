@@ -2772,8 +2772,7 @@ bool OverlayInput::ToggleBindingTypesText() const noexcept {
     if (!IsTextEditing() || (m_toggleKeyMods.load(std::memory_order_acquire) & 3u) != 0u) return false;
     const std::uint32_t code = m_toggleKeyCode.load(std::memory_order_acquire);
     return code == VK_SPACE || (code >= '0' && code <= '9') || (code >= 'A' && code <= 'Z') ||
-        (code >= VK_NUMPAD0 && code <= VK_DIVIDE) || (code >= VK_OEM_1 && code <= VK_OEM_3) ||
-        (code >= VK_OEM_4 && code <= VK_OEM_8) || code == VK_OEM_102;
+        (code >= VK_NUMPAD0 && code <= VK_DIVIDE) || IsKeyboardPunctuationKey(code);
 }
 
 // 判断按键是否匹配当前开关热键（键码与修饰键掩码须完全一致）
