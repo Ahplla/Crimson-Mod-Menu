@@ -78,6 +78,9 @@ namespace Widgets {
     // [GameHTML] keyguide.thtml:40-63：共用按钮组件负责计时器显隐、图标、文字与高光。
     // [GameHTML] keyguide.thtml:40-63: the shared button component owns timer visibility, icon, label and highlight.
     void RenderKeyguideButton(const RenderContext& ctx, const KeyguideButton& keyguide, bool focused = false);
+    // [GameHTML] keyguide.thtml:563-595；[GameCSS] templatecommon.css:346-366：快速轮盘独立 30px 交互气泡。
+    // [GameHTML] keyguide.thtml:563-595; [GameCSS] templatecommon.css:346-366: the wheel's separate 30px interaction bubble.
+    void RenderRadialKeyguide(const RenderContext& ctx, const KeyguideButton& keyguide, float pressWeight);
     // [GameCSS] templatecommon.css:2974-2977：弹窗居中排列相同的按键组件，尺寸由图标与标签计算。
     // [GameCSS] templatecommon.css:2974-2977: modals center the same keyguide components, sizing them from icons and labels.
     struct KeyguideInputState { bool pressed=false, hovered=false; unsigned down=0; };
@@ -168,6 +171,10 @@ namespace Widgets {
     struct ImeCandidateItem {
         std::wstring label;
         float width = 0;
+        // 实际字宽与容器内边距共用，保证每个词的文字在各自区域居中。
+        // Measured label and per-item inset keep every word centered in its own bounds.
+        float textWidth = 0;
+        float inset = 0;
         std::uint32_t index = 0;
     };
     std::vector<ImeCandidateItem> LayoutImeCandidates(const UiTheme& theme, const ImeCandidateSnapshot& candidates,

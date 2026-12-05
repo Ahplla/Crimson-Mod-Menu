@@ -2,6 +2,8 @@
 // CMM 悬浮菜单 UI 控制器实现：输入处理、布局计算与逐帧渲染调度
 // CMM overlay menu UI controller implementation: input handling, layout computation and per-frame render orchestration
 #include "cmm_ui_controller.h"
+#include "../cmm_overlay_renderer.h"
+#include "../cmm_ime_candidates.h"
 #include "cmm_ui_widgets.h"
 #include "../cmm_font_loader.h"
 #include "../cmm_key_icons.h"
@@ -22,6 +24,12 @@
 #include <filesystem>
 
 namespace cmm::ui {
+
+// 主菜单控制器是候选绘制与测量的唯一主题来源。
+// The main-menu controller is the single theme source for both candidate layout and measurement.
+const UiTheme& UiController::SharedTheme() noexcept {
+    return OverlayRenderer::Instance().Controller().GetTheme();
+}
 
 namespace {
 OverlayAction ShortcutDefaultAction(std::uint32_t code, bool pad) {
@@ -1371,23 +1379,30 @@ void UiController::BuildVirtualKeyboardLayout(const ViewportMetrics& vp) {
         // [GameCSS] keyguide.css:96 .interaction-keyguide-group-icon uses 27px icons; paging keys adapt to twice the toolbar height to accommodate wide key icons.
         const float left = gridLeft;
         const float right = gridLeft + gridW;
+        // IME 写入的按键坐标也会被命中测试读取，统一使用当前视口的设计坐标。
+        // Hit testing also reads IME key coordinates, so use design coordinates consistently in the current viewport.
+        const auto translate = m_model.imeCandidates.visible ? vp.originX / vp.scale : 0.0f;
         const float pageKeyW = toolbarH * 2.0f;
-        const float candidateLeft = left + pageKeyW + gap;
-        const float candidateRight = right - pageKeyW - gap;
+        const float candidateLeft = left + pageKeyW + gap + translate;
+        const float candidateRight = right - pageKeyW - gap + translate;
+        // 按原生整批字宽读取候选，显示前已具备足够数量的词。
+        // Read the native batch by its full measured width before presentation.
+        const auto keyboard = TsfImeManager::Instance().GetSnapshot(true);
+        if (candidates.fromTsf && candidates.canLoadMore && (!candidates.expanded ||
+            !ime::KeyboardCandidatesFit(m_theme, keyboard, candidateRight - candidateLeft, gap)))
+            OverlayInput::Instance().RequestKeyboardCandidates(candidates.revision, candidateRight - candidateLeft);
         auto items = Widgets::LayoutImeCandidates(m_theme, candidates, candidateRight - candidateLeft, false, gap);
-        // [GameCSS] cdcommon_font.css:26 .font-text-minor-white；用户要求键盘候选先按字宽容纳，再均分余量铺满，保留现有 8px 键间距。
-        // [GameCSS] cdcommon_font.css:26 .font-text-minor-white; the requested keyboard candidates fit measured words first, then share spare width while retaining existing 8px key gaps.
+        // [GameCSS] cdcommon_font.css:26 .font-text-minor-white；用户要求每个键盘候选在自己的容器中居中，保留现有 8px 键间距。
+        // [GameCSS] cdcommon_font.css:26 .font-text-minor-white; the requested keyboard candidates center within their own containers while retaining existing 8px key gaps.
         float usedWidth = items.empty() ? 0.0f : gap * static_cast<float>(items.size() - 1);
         for (const auto& item : items) usedWidth += item.width;
         const float spareWidth = std::max(0.0f, candidateRight - candidateLeft - usedWidth);
-        // 补取依据文字的原始宽度，不能被铺满后的宽度阻止；最多多读一个放不下的词以确定停止点。
-        // Refill decisions use original text widths before stretching; at most one word that does not fit is read to determine the stopping point.
-        if (!items.empty() && items.back().index + 1u == candidates.pageStart + candidates.candidates.size() &&
-            candidates.fromTsf && candidates.canLoadMore && spareWidth > gap + 16.0f)
-            OverlayInput::Instance().RequestKeyboardCandidate(candidates.revision);
-        if (!items.empty()) for (auto& item : items) item.width += spareWidth / static_cast<float>(items.size());
+        if (!items.empty()) for (auto& item : items) {
+            item.width += spareWidth / static_cast<float>(items.size());
+            item.inset = std::max(0.0f, (item.width - item.textWidth) * 0.5f);
+        }
         addActionKey(rows, 0, 1, VirtualKeyKind::PreviousCandidatePage, L"");
-        vk.keys.back().bounds = {left, gridTop, left + pageKeyW, gridTop + toolbarH};
+        vk.keys.back().bounds = {left + translate, gridTop, left + pageKeyW + translate, gridTop + toolbarH};
         if (!items.empty()) vk.keys.back().candidateIndex = items.front().index > items.size()
             ? items.front().index - static_cast<std::uint32_t>(items.size()) : 0u;
         float x = candidateLeft;
@@ -1399,7 +1414,7 @@ void UiController::BuildVirtualKeyboardLayout(const ViewportMetrics& vp) {
             x += item.width + gap;
         }
         addActionKey(rows, static_cast<float>(column), 1, VirtualKeyKind::NextCandidatePage, L"");
-        vk.keys.back().bounds = {right - pageKeyW, gridTop, right, gridTop + toolbarH};
+        vk.keys.back().bounds = {right - pageKeyW + translate, gridTop, right + translate, gridTop + toolbarH};
         if (!items.empty()) vk.keys.back().candidateIndex = items.back().index + 1u;
     }
     // 可见候选数随内容变化，布局完成后再夹紧手柄焦点。

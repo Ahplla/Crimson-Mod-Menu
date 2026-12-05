@@ -243,6 +243,9 @@ struct KeyguideButton {
     float holdProgress = 0;
     bool holding = false;
     bool iconOnRight = false;
+    // [GameHTML] itemquickslotview2.html:123-135：快速轮盘使用 27px 原生气泡提示，底栏组件保持原样。
+    // [GameHTML] itemquickslotview2.html:123-135: the quick wheel uses a 27px native bubble prompt while footer components remain unchanged.
+    bool radialCompact = false;
     std::string tab_action;
     std::uint32_t keyboard_vk = 0, gamepad_button = 0;
 };

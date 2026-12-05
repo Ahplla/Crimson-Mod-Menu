@@ -1007,6 +1007,67 @@ void OverlayAssets::DrawRadialHeaderChrome(ID2D1RenderTarget* dc, D2D1_POINT_2F 
         ui::shader::NativeTextureOpacity(0.002f)*runeOpacity*opacity);
 }
 
+void OverlayAssets::DrawRadialHeaderFocus(ID2D1RenderTarget* dc, float centerX, float textBottom, ULONGLONG elapsed) {
+    if (!dc) return;
+    // [GameCSS] itemquickslotview2.css:154,156 .quickslot-tabbar-header-focus-light：170x170，bottom:-83px，left:5px；
+    // [GameCSS] itemquickslotview2.css:154,156 .quickslot-tabbar-header-focus-light: 170x170, bottom:-83px, left:5px;
+    // 父节点为 180×54px 标题文本区，左边缘在标题中心向左 90px。
+    // its 180x54px header text parent starts 90px left of the header center.
+    const float textLeft = centerX - 90.0f;
+    static constexpr float kLightKeys[][2] = {
+        {0.00f, .20f}, {0.10f, .15f}, {0.22f, .25f}, {0.34f, .22f}, {0.42f, .30f}, {0.50f, .24f},
+        {0.62f, .27f}, {0.74f, .18f}, {0.85f, .22f}, {0.92f, .15f}, {1.00f, .20f}};
+    const float lightPhase = static_cast<float>(elapsed % 1500ull) / 1500.0f;
+    float lightWeight = kLightKeys[0][1];
+    for (std::size_t i = 1; i < std::size(kLightKeys); ++i) {
+        if (lightPhase > kLightKeys[i][0]) continue;
+        const float span = kLightKeys[i][0] - kLightKeys[i - 1][0];
+        const float t = span > 0.0f ? (lightPhase - kLightKeys[i - 1][0]) / span : 1.0f;
+        lightWeight = kLightKeys[i - 1][1] + (kLightKeys[i][1] - kLightKeys[i - 1][1]) * t;
+        break;
+    }
+    DrawSprite(dc, SpriteId::Quickslot_TabLight,
+        {textLeft + 5.0f, textBottom + 83.0f - 170.0f,
+         textLeft + 5.0f + 170.0f, textBottom + 83.0f},
+        ui::shader::NativeTextureOpacity(lightWeight));
+    // [GameCSS] gamecommon.css:2593-2602 @keyframes header-focus-ring：0.4s，重量关键帧的缩放 & 透明度线性插值。
+    // [GameCSS] gamecommon.css:2593-2602 @keyframes header-focus-ring: 0.4s, linear interpolation of weighted scale & opacity keyframes.
+    static constexpr float kRingKeys[][4] = {
+        {0.00f, 1.00f, 1.00f, .40f}, {0.12f, 1.00f, 1.00f, .70f},
+        {0.20f, 1.05f, 1.01f, .30f}, {0.37f, 1.05f, 1.01f, .60f},
+        {0.50f, .98f, .99f, .40f}, {0.62f, .98f, .99f, .70f},
+        {0.73f, 1.06f, 1.02f, .50f}, {0.83f, 1.06f, 1.02f, .80f},
+        {1.00f, 1.00f, 1.00f, .40f}};
+    const float ringPhase = static_cast<float>(elapsed % 400ull) / 400.0f;
+    float ringScaleX = 1, ringScaleY = 1, ringWeight = .4f;
+    for (std::size_t i = 1; i < std::size(kRingKeys); ++i) {
+        if (ringPhase > kRingKeys[i][0]) continue;
+        const float span = kRingKeys[i][0] - kRingKeys[i - 1][0];
+        const float t = span > 0.0f ? (ringPhase - kRingKeys[i - 1][0]) / span : 1.0f;
+        ringScaleX = kRingKeys[i - 1][1] + (kRingKeys[i][1] - kRingKeys[i - 1][1]) * t;
+        ringScaleY = kRingKeys[i - 1][2] + (kRingKeys[i][2] - kRingKeys[i - 1][2]) * t;
+        ringWeight = kRingKeys[i - 1][3] + (kRingKeys[i][3] - kRingKeys[i - 1][3]) * t;
+        break;
+    }
+    // [GameCSS] itemquickslotview2.css:153-156 圆环 left:63px、自身宽 55px；在同一 180×54px 相对定位区内水平居中。
+    // [GameCSS] itemquickslotview2.css:153-156 ring left:63px, width 55px; its center aligns with the 180x54px relative header box.
+    const float rimCenterX = centerX;
+    const float rimCenterY = textBottom + 22.0f - 27.5f;
+    // 按当前变换叠加焦点圆环缩放，绘制结束后恢复原变换。
+    // Compose ring scaling onto the current transform, then restore the original transform.
+    D2D1_MATRIX_3X2_F previous{};
+    dc->GetTransform(&previous);
+    dc->SetTransform(D2D1::Matrix3x2F::Scale(ringScaleX, ringScaleY, {rimCenterX, rimCenterY}) * previous);
+    DrawSprite(dc, SpriteId::Quickslot_TabRim,
+        {rimCenterX - 27.5f, rimCenterY - 27.5f, rimCenterX + 27.5f, rimCenterY + 27.5f},
+        ui::shader::NativeTextureOpacity(ringWeight));
+    dc->SetTransform(previous);
+    // [GameCSS] itemquickslotview2.css:152 .quickslot-tabbar-header-focus：90x30，bottom:-10px，水平居中。
+    // [GameCSS] itemquickslotview2.css:152 .quickslot-tabbar-header-focus: 90x30, bottom:-10px, centered.
+    DrawSprite(dc, SpriteId::Quickslot_TabCheck,
+        {centerX - 45.0f, textBottom + 10.0f - 30.0f, centerX + 45.0f, textBottom + 10.0f});
+}
+
 // 用预生成的平铺画刷填充目标矩形
 // Fill the dest rect with the pre-generated tile brush
 void OverlayAssets::DrawTiled(ID2D1RenderTarget* dc, SpriteId tile, const D2D1_RECT_F& dest, float opacity) {

@@ -10,6 +10,8 @@
 #include "../core/cmm_log.h"
 #include "../mod_discovery/cmm_registry.h"
 #include "crimson_mod_menu.hpp"
+#include "ui/cmm_ui_controller.h"
+#include "ui/cmm_ui_theme.h"
 
 #include <MinHook.h>
 #include <windowsx.h>
@@ -1280,10 +1282,11 @@ void OverlayInput::BrowseImeCandidate(std::uint32_t absoluteIndex, bool previous
     PostMessageW(GetAttachedWindow(), kMsgBrowseImeCandidate, packed, m_editSession.load());
 }
 
-void OverlayInput::RequestKeyboardCandidate(std::uint32_t revision) {
-    // 虚拟键盘按需补取交给窗口线程，编辑会话与快照编号共同拒绝过期请求。
-    // Queue virtual-keyboard refills on the window thread; edit sessions and snapshot revisions reject stale requests.
-    PostMessageW(GetAttachedWindow(), kMsgLoadKeyboardCandidate, revision, m_editSession.load());
+void OverlayInput::RequestKeyboardCandidates(std::uint32_t revision, float availableWidth) {
+    // 一次投递整行宽度，编辑会话与快照编号共同拒绝过期请求。
+    // Post the complete strip width at once; edit sessions and snapshot revisions reject stale requests.
+    const auto width = static_cast<WORD>(std::clamp(std::lround(availableWidth), 1l, 65535l));
+    PostMessageW(GetAttachedWindow(), kMsgLoadKeyboardCandidate, revision, MAKELONG(m_editSession.load(), width));
 }
 
 void OverlayInput::SelectInputMethod(std::uint32_t id) {
@@ -1300,7 +1303,10 @@ void OverlayInput::SetVirtualImeEnabled(bool enabled) {
 }
 
 void OverlayInput::ProcessVirtualKeyOnWindowThread(HWND window, UINT key, wchar_t fallback, bool shift) {
-    if (VirtualImeEnabled() && key && (GetForegroundWindow() != window || GetFocus() != window)) return;
+    // 窗口线程已完成子类分流时，TSF 文档关联与按键都发生在同一窗口线程，不依赖帧率或焦点时序。
+    // Once the window-thread subclass owns the event, its TSF document and key run on that same thread without frame timing or focus-order dependence.
+    const bool connected = VirtualImeEnabled() && TsfImeManager::Instance().IsAttached();
+    if (connected && key && (GetForegroundWindow() != window || GetFocus() != window)) return;
     const auto session = m_editSession.load();
     auto update = [this, session](const std::wstring& preedit, LONG caret, const std::wstring& committed, bool active) {
         if (!IsTextEditing() || session != m_editSession.load()) return;
@@ -1327,7 +1333,7 @@ void OverlayInput::ProcessVirtualKeyOnWindowThread(HWND window, UINT key, wchar_
             return;
         }
     }
-    if (composing && !VirtualImeEnabled()) {
+    if (composing && !connected) {
         if (key == VK_RETURN || key == VK_TAB || key == VK_SPACE || key == VK_ESCAPE) {
             const auto candidates = TsfImeManager::Instance().GetSnapshot();
             if (key != VK_ESCAPE && candidates.visible && TsfImeManager::Instance().SelectCandidateOnWindowThread(candidates.pageStart + candidates.selectedInPage, session)) return;
@@ -1339,7 +1345,7 @@ void OverlayInput::ProcessVirtualKeyOnWindowThread(HWND window, UINT key, wchar_
         }
     }
     const UINT imeKey = key == VK_TAB && composing ? VK_RETURN : key;
-    if (VirtualImeEnabled() && TsfImeManager::Instance().ProcessVirtualKey(window, imeKey, shift, update, session)) return;
+    if (connected && TsfImeManager::Instance().ProcessVirtualKey(window, imeKey, shift, update, session)) return;
     if (fallback) {
         std::lock_guard<std::mutex> lock(m_mutex);
         m_textEvents.keyEvents.push_back({TextKeyAction::InsertText, false, false, WideCharToUtf8(fallback)});
@@ -1713,8 +1719,9 @@ LRESULT CALLBACK OverlayInput::SubclassWndProc(HWND hwnd, UINT msg, WPARAM wPara
         return 0;
     }
     if (msg == kMsgLoadKeyboardCandidate) {
-        if (self.IsTextEditing() && static_cast<unsigned>(lParam) == self.m_editSession.load())
-            TsfImeManager::Instance().LoadKeyboardCandidateOnWindowThread(static_cast<std::uint32_t>(wParam));
+        if (self.IsTextEditing() && static_cast<unsigned>(LOWORD(lParam)) == self.m_editSession.load())
+            TsfImeManager::Instance().LoadKeyboardCandidatesOnWindowThread(static_cast<std::uint32_t>(wParam),
+                static_cast<float>(HIWORD(lParam)), cmm::ui::UiController::SharedTheme());
         return 0;
     }
     if (msg == kMsgBrowseImeCandidate) {
@@ -1873,7 +1880,13 @@ LRESULT CALLBACK OverlayInput::SubclassWndProc(HWND hwnd, UINT msg, WPARAM wPara
             if ((msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN || msg == WM_CHAR) && !virtualTextKey)
                 self.SetActiveDevice(InputDevice::KeyboardMouse);
             LRESULT imeRes = 0;
-            if (self.HandleImeMessage(hwnd, msg, wParam, lParam, &imeRes)) {
+            // 先记录真实修饰键状态，再分流 IME；任何实际按键上的 Ctrl 组合都不得交给输入法处理。
+            // Record real modifier state before IME dispatch; no Ctrl combination on a real key may reach the IME.
+            self.UpdateEditModifiers(hwnd, msg, wParam, lParam);
+            const UINT effectiveKey = static_cast<UINT>(wParam) == VK_PROCESSKEY ?
+                ResolveProcessKeyVk(hwnd, static_cast<UINT>(wParam), lParam) : static_cast<UINT>(wParam);
+            if (!(self.IsCtrlShortcutDown() && !IsModifierVk(effectiveKey)) &&
+                self.HandleImeMessage(hwnd, msg, wParam, lParam, &imeRes)) {
                 return imeRes;
             }
             if ((msg == WM_KEYDOWN || msg == WM_KEYUP) && static_cast<UINT>(wParam) == VK_PROCESSKEY) {
@@ -1957,6 +1970,42 @@ bool OverlayInput::IsCtrlShortcutDown() const noexcept {
     return asyncDown(VK_CONTROL) != 0;
 }
 
+// 按窗口消息顺序记录修饰键与长按状态；IME 分流前调用，保证真实按键优先于异步键盘表。
+// Record modifiers and holds in window-message order before IME dispatch, so real keys take precedence over asynchronous keyboard tables.
+void OverlayInput::UpdateEditModifiers(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    if (msg != WM_KEYDOWN && msg != WM_SYSKEYDOWN && msg != WM_KEYUP && msg != WM_SYSKEYUP) return;
+    // 输入法激活时修饰键也可能以 VK_PROCESSKEY 到达，先还原真实键码再记录。
+    // Under an active IME a modifier can also arrive as VK_PROCESSKEY, so resolve the real key code before recording.
+    const UINT rawVk = static_cast<UINT>(wParam);
+    const UINT effVk = rawVk == VK_PROCESSKEY ? ResolveProcessKeyVk(hwnd, rawVk, lParam) : rawVk;
+    // 快速点按可能丢失修饰键按下消息；看到 Ctrl+非修饰键时据此恢复 Ctrl 状态。
+    // Quick taps may miss the modifier's press message; restore Ctrl state when a non-modifier key arrives with Ctrl held.
+    const auto asyncDown = [](int vk) {
+        return (g_origGetAsyncKeyState ? g_origGetAsyncKeyState(vk) : ::GetAsyncKeyState(vk)) & 0x8000;
+    };
+    const bool modifierKey = IsModifierVk(effVk);
+    if ((msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) && !modifierKey && asyncDown(VK_CONTROL) &&
+        !asyncDown(VK_MENU) && (m_editModifiers.load(std::memory_order_acquire) & 3u) == 0u)
+        m_editModifiers.fetch_or(1u);
+    const bool rightControl = effVk == VK_RCONTROL || (effVk == VK_CONTROL && (lParam & (1LL << 24)));
+    const bool rightShift = effVk == VK_RSHIFT ||
+        (effVk == VK_SHIFT && MapVirtualKeyW((lParam >> 16) & 0xff, MAPVK_VSC_TO_VK_EX) == VK_RSHIFT);
+    // Alt 单独记录（16=左，32=右），AltGr 会附带伪造的左 Ctrl，不能当作 Ctrl 快捷键。
+    // Alt is tracked separately (16=left, 32=right); AltGr adds a fake left Ctrl and must not act as a Ctrl shortcut.
+    const bool rightAlt = effVk == VK_RMENU || (effVk == VK_MENU && (lParam & (1LL << 24)));
+    const unsigned modifier =
+        (effVk == VK_CONTROL || effVk == VK_LCONTROL || effVk == VK_RCONTROL) ? (rightControl ? 2u : 1u) :
+        (effVk == VK_SHIFT || effVk == VK_LSHIFT || effVk == VK_RSHIFT) ? (rightShift ? 8u : 4u) :
+        (effVk == VK_MENU || effVk == VK_LMENU || effVk == VK_RMENU) ? (rightAlt ? 32u : 16u) : 0u;
+    const bool down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
+    if (down) m_editModifiers.fetch_or(modifier);
+    else m_editModifiers.fetch_and(~modifier);
+    const unsigned bit = rawVk == VK_SPACE ? 1u : rawVk == 'R' ? 2u : rawVk == VK_RETURN ? 4u :
+        rawVk == 'F' ? 8u : rawVk == VK_TAB ? 16u : rawVk == VK_ESCAPE ? 32u : 0u;
+    if (down) m_holdKeys.fetch_or(bit);
+    else m_holdKeys.fetch_and(~bit);
+}
+
 // 菜单打开时的消息处理入口；返回 true 表示消息已被消费
 // Message handler while the menu is open; returns true when the message was consumed
 bool OverlayInput::HandleWin32Message(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
@@ -1981,27 +2030,7 @@ bool OverlayInput::HandleWin32Message(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
         m_shortcutPressCount = 0;
         m_mouseState.clickEffect = {};
     }
-    if (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN || msg == WM_KEYUP || msg == WM_SYSKEYUP) {
-        // 记录窗口消息顺序中的修饰键；渲染帧处理时不能依赖已经松开的异步状态。
-        // Record modifiers in window-message order instead of depending on asynchronous state after release.
-        // 输入法激活时修饰键也可能以 VK_PROCESSKEY 到达，先还原真实键码再记录。
-        // Under an active IME a modifier can also arrive as VK_PROCESSKEY, so resolve the real key code before recording.
-        const UINT rawVk = static_cast<UINT>(wParam);
-        const UINT effVk = rawVk == VK_PROCESSKEY ? ResolveProcessKeyVk(hwnd, rawVk, lParam) : rawVk;
-        const bool rightControl=effVk==VK_RCONTROL || (effVk==VK_CONTROL && (lParam&(1LL<<24)));
-        const bool rightShift=effVk==VK_RSHIFT || (effVk==VK_SHIFT && MapVirtualKeyW((lParam>>16)&0xff,MAPVK_VSC_TO_VK_EX)==VK_RSHIFT);
-        // Alt 单独记录（16=左，32=右），AltGr 会附带伪造的左 Ctrl，不能当作 Ctrl 快捷键。
-        // Alt is tracked separately (16=left, 32=right); AltGr adds a fake left Ctrl and must not act as a Ctrl shortcut.
-        const bool rightAlt=effVk==VK_RMENU || (effVk==VK_MENU && (lParam&(1LL<<24)));
-        const unsigned modifier=(effVk==VK_CONTROL || effVk==VK_LCONTROL || effVk==VK_RCONTROL) ? (rightControl ? 2u : 1u) :
-            (effVk==VK_SHIFT || effVk==VK_LSHIFT || effVk==VK_RSHIFT) ? (rightShift ? 8u : 4u) :
-            (effVk==VK_MENU || effVk==VK_LMENU || effVk==VK_RMENU) ? (rightAlt ? 32u : 16u) : 0u;
-        if (msg==WM_KEYDOWN || msg==WM_SYSKEYDOWN) m_editModifiers.fetch_or(modifier);
-        else m_editModifiers.fetch_and(~modifier);
-        const unsigned bit = wParam == VK_SPACE ? 1u : wParam == 'R' ? 2u : wParam == VK_RETURN ? 4u : wParam == 'F' ? 8u : wParam == VK_TAB ? 16u : wParam == VK_ESCAPE ? 32u : 0u;
-        if (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) m_holdKeys.fetch_or(bit);
-        else m_holdKeys.fetch_and(~bit);
-    }
+    UpdateEditModifiers(hwnd, msg, wParam, lParam);
 
     // 1. 快捷键录制模式（键盘与手柄严格互斥）
     // 1. Keybind capture mode (keyboard and gamepad are strictly exclusive)
