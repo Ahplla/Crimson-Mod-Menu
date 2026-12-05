@@ -510,6 +510,10 @@ int TestReadableBindings() {
         {"Shift", false, VK_SHIFT, 0, "Shift"},
         {"Ctrl", false, VK_CONTROL, 0, "Ctrl"},
         {"Alt", false, VK_MENU, 0, "Alt"},
+        {"Menu", false, VK_APPS, 0, "Apps"},
+        {"Application", false, VK_APPS, 0, "Apps"},
+        {"VK_193", false, cmm::kAbntSlashVk, 0, "VK_193"},
+        {"Shift+VK_193", false, cmm::kAbntSlashVk, 4, "Shift+VK_193"},
         {"Ctrl+Shift", false, VK_SHIFT, 1, "Ctrl+Shift"},
         {"Numpad9", false, VK_NUMPAD9, 0, "Numpad9"},
         {"NumpadDivide", false, VK_DIVIDE, 0, "NumpadDivide"},
@@ -522,6 +526,7 @@ int TestReadableBindings() {
         CMM_EXPECT(binding.gamepad == test.gamepad && binding.code == test.code && binding.modifiers == test.modifiers);
         CMM_EXPECT(crimson::SerializeBinding(binding) == test.canonical);
         CMM_EXPECT(crimson::Matches(binding, test.modifiers, test.code, true, test.code));
+        if (!test.gamepad) CMM_EXPECT(!crimson::Matches(binding, test.modifiers ^ 4u, test.code, true, 0));
     }
     crimson::Binding binding{};
     for (const auto text : {"", "Ctrl+", "+A", "Ctrl++A", "Ctrl+Ctrl+A", "A+B", "A,B",
@@ -542,6 +547,7 @@ int TestReadableBindings() {
     CMM_EXPECT(crimson::ParseBinding(crimson::SerializeBinding({true, 0x3f3ff}), binding, true));
     CMM_EXPECT(binding.gamepad && binding.code == 0x3f3ff);
     CMM_EXPECT(crimson::SerializeBinding({}).empty());
+    CMM_EXPECT(cmm::ui::FormatKeybindDisplay("Apps") == "Menu");
     std::printf("[PASS] TestReadableBindings\n");
     return 0;
 }
@@ -989,6 +995,27 @@ int TestOverlayInputStateMachine() {
     CMM_EXPECT(!input.IsCapturingKeybind());
     const auto kbRes = input.ConsumeKeybindCaptureResult();
     CMM_EXPECT(kbRes.completed && kbRes.bindingStr == "F6");
+
+    // ABNT punctuation and the Application key use the same capture path as other keys.
+    const unsigned abntKeys[] = {VK_OEM_7, VK_OEM_6, VK_OEM_5, VK_OEM_102, cmm::kAbntSlashVk, VK_APPS};
+    for (const auto key : abntKeys) {
+        input.StartKeybindCapture(cmm::KeybindCaptureMode::KeyboardOnly);
+        input.HandleWin32Message(nullptr, WM_KEYDOWN, key, 0);
+        const auto captured = input.ConsumeKeybindCaptureResult();
+        CMM_EXPECT(captured.completed && captured.bindingStr == crimson::SerializeBinding({false, key}));
+        input.SetToggleBindings(captured.bindingStr, "");
+        input.SetRadialBindings(captured.bindingStr, "");
+        CMM_EXPECT(input.MatchesToggleKey(key) && !input.MatchesRadialKey(key));
+        input.SetTextEditing(true, false);
+        CMM_EXPECT(input.ToggleBindingTypesText() == (key != VK_APPS));
+        input.SetTextEditing(false, false);
+    }
+    input.SetToggleBindings("Shift+VK_193", "Back,LeftShoulder");
+    input.SetTextEditing(true, false);
+    CMM_EXPECT(input.ToggleBindingTypesText());
+    input.SetTextEditing(false, false);
+    input.SetToggleBindings("F5", "Back,LeftShoulder");
+    input.SetRadialBindings("F6", "Back,RightShoulder");
 
     // 手柄录制须先观察到全部松开：启动时按住的 X 即使超过 150ms 也不能被录制
     // Gamepad capture must first see every button released: an X held from start is not recorded even after 150 ms
