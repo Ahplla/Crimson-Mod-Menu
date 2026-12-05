@@ -66,6 +66,6 @@ For example, a function key shortcut can select CRIMSON_BIND_FUNCTION and provid
 
 Esc cancels capture. Delete and Backspace clear a keyboard assignment. These capture actions retain their special roles while a filter is active. The completed value arrives through on_setting_changed with CRIMSON_VALUE_STRING.
 
-Punctuation is captured as a key plus its modifiers. Its displayed label uses the active keyboard layout. For example, on Brazilian ABNT, the same key produces `/` alone and `?` with Shift. The two shortcuts are distinct. The keyboard Menu (Application) key saves as `Apps`, and `Menu` and `Application` are accepted aliases. In keyboard bindings it is distinct from Alt and from the controller's Menu button.
+Punctuation is captured as a key plus its modifiers. The binding picker uses the active keyboard layout to choose the punctuation icon or text label. For example, on Brazilian ABNT, the same key produces `/` alone and `?` with Shift. The two shortcuts are distinct, and the picker shows Shift plus the slash icon for the latter. The keyboard Menu (Application) key saves as `Apps`, and `Menu` and `Application` are accepted aliases. In keyboard bindings it is distinct from Alt and from the controller's Menu button.
 
 The C++ Binding helpers can parse, serialize, and match these values. See [Cpp](Cpp.md) for the helper names and intended workflow.

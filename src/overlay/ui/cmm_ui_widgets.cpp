@@ -171,10 +171,9 @@ void DrawKeybindIcons(const RenderContext& ctx, const std::string& rawBinding,
             if (b.modifiers & 1) { const KeyIconRect r = KeyIconRectForVK(VK_CONTROL); if (r.valid) icons.push_back({ AtlasId::Keyguide01, rectOf(r) }); }
             if (b.modifiers & 2) { const KeyIconRect r = KeyIconRectForVK(VK_MENU);    if (r.valid) icons.push_back({ AtlasId::Keyguide01, rectOf(r) }); }
             if (b.modifiers & 4) { const KeyIconRect r = KeyIconRectForVK(VK_SHIFT);   if (r.valid) icons.push_back({ AtlasId::Keyguide01, rectOf(r) }); }
-            const KeyIconRect r = KeyIconRectForVK(b.code);
-            // The atlas uses fixed punctuation legends and has no icon for some keys (e.g. Menu).
-            if (r.valid && !IsKeyboardPunctuationKey(b.code)) {
-                icons.push_back({ AtlasId::Keyguide01, rectOf(r) });
+            const auto icon = GetKeyboardBindingIcon(b.code, KeyboardPunctuationLegend(b.code));
+            if (icon.rect.right > icon.rect.left && OverlayAssets::Instance().GetAtlas(icon.atlas)) {
+                icons.push_back({icon.atlas, icon.rect});
             } else {
                 icons.clear();
             }

@@ -265,6 +265,7 @@ std::size_t  NextUtf8Boundary(const std::string& s, std::size_t pos) noexcept;
 bool         ParseHexColor(const std::string& text, CrimsonColorRGBA& out, bool rgbOnly);
 // 将内部按键绑定串格式化为展示文本
 // Format an internal keybind string for display
+wchar_t KeyboardPunctuationLegend(unsigned vk);
 std::string  FormatKeybindDisplay(const std::string& raw, bool gamepad = false);
 // 将注册项当前值格式化为展示文本
 // Format a registered item's current value for display

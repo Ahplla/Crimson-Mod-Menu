@@ -548,6 +548,25 @@ int TestReadableBindings() {
     CMM_EXPECT(binding.gamepad && binding.code == 0x3f3ff);
     CMM_EXPECT(crimson::SerializeBinding({}).empty());
     CMM_EXPECT(cmm::ui::FormatKeybindDisplay("Apps") == "Menu");
+    struct IconCase { unsigned vk; wchar_t legend; unsigned atlasVk; };
+    const IconCase icons[] = {
+        {VK_OEM_6, L'[', VK_OEM_4},
+        {VK_OEM_5, L']', VK_OEM_6},
+        {VK_OEM_102, L'\\', VK_OEM_5},
+        {cmm::kAbntSlashVk, L'/', VK_OEM_2},
+        {VK_OEM_5, L'\\', VK_OEM_5}, // US backslash uses the same code as the ABNT right bracket.
+    };
+    for (const auto& test : icons) {
+        const auto icon = cmm::GetKeyboardBindingIcon(test.vk, test.legend);
+        const auto source = cmm::KeyIconRectForVK(test.atlasVk);
+        CMM_EXPECT(source.valid && icon.atlas == cmm::AtlasId::Keyguide01);
+        CMM_EXPECT(icon.rect.left == source.x && icon.rect.top == source.y);
+    }
+    const auto tilde = cmm::GetKeyboardBindingIcon(VK_OEM_7, L'~');
+    const auto menu = cmm::GetKeyboardBindingIcon(VK_APPS, 0);
+    CMM_EXPECT(tilde.atlas == cmm::AtlasId::KeyboardIcons && tilde.rect.right == 80);
+    CMM_EXPECT(menu.atlas == cmm::AtlasId::KeyboardIcons && menu.rect.left == 84 && menu.rect.right == 164);
+    CMM_EXPECT(cmm::GetKeyboardBindingIcon(VK_OEM_7, L'\'').rect.right == 0);
     std::printf("[PASS] TestReadableBindings\n");
     return 0;
 }

@@ -39,7 +39,8 @@ constexpr int kAtlasResourceIds[] = {
     IDR_TEX_KNOWLEDGE_INK_MASK,
     IDR_TEX_KNOWLEDGE_CHARACTER_BG,
     IDR_TEX_TOOLTIP_DECOLINE,
-    IDR_TEX_ITEMQUICKSLOT_WASH
+    IDR_TEX_ITEMQUICKSLOT_WASH,
+    IDR_TEX_KEYBOARD_ICONS
 };
 constexpr std::size_t kAtlasResourceIdCount = sizeof(kAtlasResourceIds) / sizeof(kAtlasResourceIds[0]);
 

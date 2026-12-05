@@ -1,6 +1,7 @@
 // cmm_overlay_input.cpp — 覆盖层输入子系统：游戏窗口子类化、IAT/XInput 输入屏蔽、剪贴板与 IME 文本输入
 // cmm_overlay_input.cpp — Overlay input subsystem: game window subclassing, IAT/XInput input suppression, clipboard & IME text input
 #include "cmm_overlay_input.h"
+#include "cmm_key_icons.h"
 #include "cmm_alt_f4_quit.h"
 #include "cmm_close_escape_guard.h"
 #include "cmm_cursor_clip_tracker.h"
