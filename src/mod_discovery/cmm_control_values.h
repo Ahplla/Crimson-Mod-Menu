@@ -60,6 +60,7 @@ inline bool ValidValue(const RegisteredItem& item, const OwnedSettingValue& v) {
         const auto allowed = count == 32u ? UINT32_MAX : ((std::uint32_t{1} << count) - 1u);
         return (static_cast<std::uint32_t>(integer) & ~allowed) == 0u;
     }
+    case CRIMSON_CONTROL_COLOR_RGB:
     case CRIMSON_CONTROL_COLOR: return v.type==CRIMSON_VALUE_COLOR; // 颜色选择器必须是颜色值
                                                                     // Color picker must be a color value
     default: break;
@@ -82,6 +83,13 @@ inline bool ValidValue(const RegisteredItem& item, const OwnedSettingValue& v) {
         return true;                                  // 多行文本允许任意内容
                                                      // Multiline text allows any content
     default: return false;
+    }
+}
+// RGB 控件共用 COLOR 值类型，Alpha 固定为 255。
+// RGB controls use the COLOR value type with alpha fixed at 255.
+inline void MakeRgbOpaque(CrimsonControlType control, OwnedSettingValue& value) noexcept {
+    if (control == CRIMSON_CONTROL_COLOR_RGB && value.type == CRIMSON_VALUE_COLOR) {
+        value.color_val.a = 255;
     }
 }
 // 把滑条/数值框的 INT/FLOAT 值统一为 is_integer 所指的类型，并在范围有效时夹取到 [min, max]。
