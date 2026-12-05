@@ -11,6 +11,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdint>
 #include <string>
 #include <string_view>
 #include <limits>
@@ -186,6 +187,15 @@ inline CrimsonModSettingItem GamepadBind(const char* key, const char* title, con
 // Build an RGBA color picker item
 inline CrimsonModSettingItem Color(const char* key, const char* title, CrimsonColorRGBA def_val, const char* desc = nullptr) {
     auto i = Item(CRIMSON_CONTROL_COLOR, key, title, Value(def_val));
+    i.description = desc;
+    return i;
+}
+
+// 构造 RGB 颜色选择项
+// Build an RGB color picker item
+inline CrimsonModSettingItem ColorRgb(const char* key, const char* title, std::uint8_t red,
+                                      std::uint8_t green, std::uint8_t blue, const char* desc = nullptr) {
+    auto i = Item(CRIMSON_CONTROL_COLOR_RGB, key, title, Value(CrimsonColorRGBA{red, green, blue, 255}));
     i.description = desc;
     return i;
 }

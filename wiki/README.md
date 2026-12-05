@@ -44,7 +44,7 @@ Build complete native-style settings pages, keybindings, hotkeys, quick wheel en
 | --- | --- | --- |
 | 11 | [Registration](Registration.md) | Mod identity, metadata, callbacks, and lifetime |
 | 12 | [Settings](Settings.md) | Tabs, sections, item definitions, values, and persistence |
-| 13 | [Controls](Controls.md) | All 24 control types and their constraints |
+| 13 | [Controls](Controls.md) | All 25 control types and their constraints |
 | 14 | [Actions and Layout](Actions-and-Layout.md) | Page shortcuts, leading row icons, wide action rows, and descriptions |
 | 15 | [Bindings](Bindings.md) | Keyboard and gamepad values, capture, and filtering |
 | 16 | [Hotkey Listeners](Hotkeys.md) | Automatic keyboard and controller callbacks, live rebinding, and cleanup |
