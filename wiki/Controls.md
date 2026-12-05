@@ -1,6 +1,6 @@
 # Control Reference
 
-CrimsonControlType defines 24 controls. Each row below gives the numeric identifier, value representation, and primary constraints. All names retain their exact API spelling.
+CrimsonControlType defines 25 controls. Each row below gives the numeric identifier, value representation, and primary constraints. All names retain their exact API spelling.
 
 ## Control catalog
 
