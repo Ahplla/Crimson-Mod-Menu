@@ -4,7 +4,7 @@ cmake_minimum_required(VERSION 3.20)
 cmake_policy(SET CMP0091 NEW)
 # 动态链接运行库（/MD），与 MSVC 默认配置一致。
 # Link the runtime dynamically (/MD), matching the MSVC default.
-set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreadedDLL$<$<CONFIG:Debug>:DebugDLL>")
+set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL")
 project(CrimsonModMenu C CXX)
 
 # 直接使用 CMake 构建时也根据输入更新内嵌配置与第三方许可。
@@ -149,6 +149,7 @@ target_link_libraries(CrimsonModMenu PRIVATE
     bcrypt
     version
     psapi
+    pdh
     gdi32
     user32
     imm32

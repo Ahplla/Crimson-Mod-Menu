@@ -9,8 +9,10 @@
 #include "core/cmm_mod_log.h"
 #include "core/cmm_memory_scanner.h"
 #include "overlay/hook/cmm_managed_hooks.h"
+#include "overlay/hook/cmm_function_hooks.h"
 #include "overlay/hook/cmm_dxgi_present_hook.h"
 #include "overlay/cmm_overlay.h"
+#include "overlay/cmm_overlay_input.h"
 #include "overlay/cmm_overlay_text.h"
 #include "overlay/ui/cmm_external_text_editor.h"
 #include "overlay/cmm_font_loader.h"
@@ -42,6 +44,7 @@ int Unregister(const char* mod_id) {
     if (!mod_id || !mod_id[0]) return 0;
     return cmm::api::Guarded("Unregister", 0, [&] {
         const bool ok = cmm::ModRegistry::Instance().UnregisterMod(mod_id);
+        cmm::hook::ManagedHookManager::Instance().ReleaseRetiredWindowsHooks(mod_id);
         if (ok) cmm::LogInfo("Unregistered mod id='%s'", mod_id);
         return ok ? 1 : 0;
     });
@@ -652,6 +655,61 @@ const CrimsonModMenuApiV1 kApiV1 = {
     &FileDelete,
     &FileExists,
     &FileImportLegacy,
+    [](const char* mod, const char* source, const char* target, int overwrite) {
+        return cmm::api::Guarded("FileCopy", 0, [&] { return mod && cmm::ModFileCopy(mod, source, target, overwrite != 0) ? 1 : 0; });
+    },
+    [](const void* data, uint32_t bytes) {
+        return cmm::api::Guarded("IniParse", CrimsonIniHandle{0}, [&] { return cmm::ModIniParse(data, bytes); });
+    },
+    [](CrimsonIniHandle handle) {
+        cmm::api::Guarded("IniRelease", 0, [&] { cmm::ModIniRelease(handle); return 1; });
+    },
+    [](CrimsonIniHandle handle, const char* section, const char* key, char* output, uint32_t capacity) {
+        return cmm::api::Guarded("IniGet", int64_t{-1}, [&] { return cmm::ModIniGet(handle, section, key, output, capacity); });
+    },
+    [](CrimsonIniHandle handle, CrimsonIniVisitFn visit, void* context) {
+        return cmm::api::Guarded("IniVisit", 0, [&] { return cmm::ModIniVisit(handle, visit, context); });
+    },
+    [](CrimsonIniHandle handle, const char* section, const char* key, const char* value) {
+        return cmm::api::Guarded("IniSet", 0, [&] { return cmm::ModIniSet(handle, section, key, value); });
+    },
+    [](CrimsonIniHandle handle, const char* text, uint32_t bytes) {
+        return cmm::api::Guarded("IniAppend", 0, [&] { return cmm::ModIniAppend(handle, text, bytes); });
+    },
+    [](CrimsonIniHandle handle, char* output, uint32_t capacity) {
+        return cmm::api::Guarded("IniCopyText", int64_t{-1}, [&] { return cmm::ModIniCopyText(handle, output, capacity); });
+    },
+    [](const char* mod, const char* relative, const char* defaults, uint32_t bytes, CrimsonIniUpdateFn update, void* context) {
+        return cmm::api::Guarded("IniUpdate", 0, [&] { return mod ? cmm::ModIniUpdate(mod, relative, defaults, bytes, update, context) : 0; });
+    },
+    [](const void* pointer, size_t bytes) { return cmm::scanner::IsReadableMemory(pointer, bytes) ? 1 : 0; },
+    [](const void* pointer) { return cmm::scanner::IsExecutableMemory(pointer) ? 1 : 0; },
+    [](const char* mod, const char* name, uint32_t maximum, char* output, uint32_t capacity, uint32_t* bytes, uint64_t* revision) {
+        return cmm::api::Guarded("ReadModLog", 0, [&] { return cmm::ModLogStore::Instance().Read(mod, name, maximum, output, capacity, bytes, revision); });
+    },
+    [](const char* mod, CrimsonModLogVisitFn visitor, void* context) {
+        return cmm::api::Guarded("VisitModLogs", 0, [&] { return cmm::ModLogStore::Instance().Visit(mod, visitor, context); });
+    },
+    &cmm::OverlayInput::ReadKeyDown,
+    &cmm::OverlayInput::ReadGamepad,
+    [](const void* address, CrimsonMemoryRegion* region) { return cmm::scanner::QueryMemoryRegion(address, region) ? 1 : 0; },
+    [](const void* source, void* destination, size_t bytes) { return cmm::scanner::ReadMemory(source, destination, bytes) ? 1 : 0; },
+    [](const char* mod, int32_t hookId, void* callback, uint32_t threadId) -> void* {
+        return cmm::api::Guarded("InstallWindowsHook", static_cast<void*>(nullptr), [&] {
+            return mod ? cmm::hook::ManagedHookManager::Instance().InstallWindowsHook(mod, hookId, callback, threadId) : nullptr;
+        });
+    },
+    [](const char* mod, void* handle) {
+        return cmm::api::Guarded("RemoveWindowsHook", 0, [&] {
+            return mod && cmm::hook::ManagedHookManager::Instance().RemoveWindowsHook(mod, handle) ? 1 : 0;
+        });
+    },
+    [](const char* module, CrimsonImportVisitFn visitor, void* context) {
+        return cmm::api::Guarded("ScanImports", 0, [&] { return cmm::scanner::VisitImports(module, visitor, context) ? 1 : 0; });
+    },
+    [](const char* module) {
+        return cmm::api::Guarded("PrepareHookMemory", 0, [&] { return cmm::hook::PrepareModuleHookMemory(module) ? 1 : 0; });
+    },
 };
 }
 

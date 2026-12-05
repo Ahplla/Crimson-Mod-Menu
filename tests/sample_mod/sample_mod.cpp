@@ -934,8 +934,8 @@ int SampleGetTabContent(const char* tab_key, const char* lang_code, CrimsonModTa
     // About tab: long-text license plus diagnostic filler items
     } else if (std::strcmp(tab_key, "tab_about") == 0) {
         s_items.push_back(crimson::LongText("About.License", zh ? "MIT 许可证与压力测试说明" : "MIT License & Stress Test Info",
-                                            zh ? "示例导航模组 v1.0.0\n版权所有 (c) 2026 Crimson Team。\n本模组共注册 6 个页签、超过 500 个设置项，覆盖全部原生控件与动态标题刷新。"
-                                               : "Sample Navigation Mod v1.0.0\nCopyright (c) 2026 Crimson Team.\nRegisters 6 tabs and 500+ settings covering all controls and dynamic title updates."));
+                                            zh ? "示例导航模组 v1.0.0\n本模组共注册 6 个页签、超过 500 个设置项，覆盖全部原生控件与动态标题刷新。"
+                                               : "Sample Navigation Mod v1.0.0\nRegisters 6 tabs and 500+ settings covering all controls and dynamic title updates."));
         AppendFillerItems(s_items, s_pool, "About.Filler", "诊断与统计项", "Diagnostic Item", 20, zh);
         s_sections.push_back({ "sec_about", zh ? "关于" : "About", s_items.data(), 1 });
         s_sections.push_back({ "sec_about_diag", zh ? "扩展信息" : "Extended Info", s_items.data() + 1, 20 });

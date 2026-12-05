@@ -3,6 +3,7 @@
 #include "test_api_access.h"
 #include "crimson_mod_menu_api.h"
 #include "core/cmm_diagnostics.h"
+#include "core/cmm_environment.h"
 #include "mod_discovery/cmm_charts.h"
 #include "mod_discovery/cmm_mod_persistence.h"
 
@@ -204,6 +205,57 @@ int TestDiagnosticsChartSinkWiring() {
     return 0;
 }
 
+// 占用采样节流：第一次推送不受一秒阈值约束，紧接着的一帧必须被丢弃
+// Usage sampling throttle: the first push is never held back by the one-second threshold and the very next frame must be dropped
+int TestDiagnosticsUsageSinkThrottle() {
+    using namespace cmm;
+    Diagnostics& diag = Diagnostics::Instance();
+    static int calls = 0;
+    calls = 0;
+    diag.SetUsageSink([] { ++calls; });
+    // 等过一次节流窗口，保证后面的首帧采样一定被接受
+    // Wait out one throttle window so the first sample below is certainly accepted
+    for (int waited = 0; waited < 300 && calls == 0; ++waited) {
+        diag.TickUsage();
+        if (calls == 0) Sleep(10);
+    }
+    DIAG_CHECK(calls == 1);
+    diag.TickUsage();
+    DIAG_CHECK(calls == 1);
+    // 一秒之后再次采样应恢复推送
+    // After one second sampling resumes
+    for (int waited = 0; waited < 300 && calls == 1; ++waited) {
+        Sleep(10);
+        diag.TickUsage();
+    }
+    DIAG_CHECK(calls == 2);
+    diag.SetUsageSink(nullptr);
+    diag.TickUsage();
+    DIAG_CHECK(calls == 2);
+    return 0;
+}
+
+// 实时占用读数：可用时落在 0 到 100 之间，内存已用量不超过总量，游戏进程占用不超过整机
+// Live utilisation readings: they stay within 0 to 100 when available, used memory never exceeds the total, and the game
+// process never reports more than the whole machine
+int TestLiveUsageReadings() {
+    using namespace cmm;
+    const auto& memory = GetLiveMemoryUsage();
+    DIAG_CHECK(memory.ram_total_mib == 0 || memory.ram_used_mib <= memory.ram_total_mib);
+    DIAG_CHECK(memory.vram_total_mib == 0 || memory.vram_used_mib <= memory.vram_total_mib);
+    // 本进程就在测试进程里，工作集必然大于零，且不会超过整机已用内存。
+    // The tested process is this one, so its working set is always positive and never exceeds machine-wide usage.
+    DIAG_CHECK(memory.process_ram_used_mib > 0);
+    DIAG_CHECK(memory.ram_used_mib == 0 || memory.process_ram_used_mib <= memory.ram_used_mib);
+    DIAG_CHECK(memory.vram_total_mib == 0 || memory.process_vram_used_mib <= memory.vram_total_mib);
+    const auto& usage = GetLiveUsage();
+    DIAG_CHECK(!usage.cpu_available || (usage.cpu_percent >= 0.0f && usage.cpu_percent <= 100.0f));
+    DIAG_CHECK(!usage.gpu_available || (usage.gpu_percent >= 0.0f && usage.gpu_percent <= 100.0f));
+    DIAG_CHECK(!usage.process_cpu_available || (usage.process_cpu_percent >= 0.0f && usage.process_cpu_percent <= 100.0f));
+    DIAG_CHECK(!usage.process_gpu_available || (usage.process_gpu_percent >= 0.0f && usage.process_gpu_percent <= 100.0f));
+    return 0;
+}
+
 // 命名空间路径：拒绝绝对路径、盘符与上跳段，接受嵌套相对路径并建立所在目录
 // Namespace paths: absolute paths, drive letters and parent segments are rejected; nested relative paths create their folder and resolve inside the mod data directory
 int TestManagedFileNamespace() {
@@ -343,7 +395,9 @@ int TestDiagnostics() {
     if (TestDiagnosticsDisabledIsFree() != 0) return 1;
     if (TestDiagnosticsFrameWindow() != 0) return 1;
     if (TestDiagnosticsOverlayWindow() != 0) return 1;
-    return TestDiagnosticsChartSinkWiring();
+    if (TestDiagnosticsChartSinkWiring() != 0) return 1;
+    if (TestDiagnosticsUsageSinkThrottle() != 0) return 1;
+    return TestLiveUsageReadings();
 }
 
 int TestManagedFiles() {

@@ -264,6 +264,10 @@ bool UiController::AddFocusedToRadial() {
 // 菜单打开时调用：记录打开动画起始时间并重置所有瞬时交互/弹窗/拖拽状态
 // Called when the menu opens: record the open-animation start tick and reset all transient modal/edit/drag states
 void UiController::NotifyOpened() {
+    // 轮盘选择自己决定落点，只有普通打开才走默认页；标记在重置轮盘状态前记录。
+    // A radial pick decides its own target, so only a plain open takes the default page; record the flag before
+    // the radial state is reset.
+    m_defaultPageStage = m_model.radialSelection ? 0u : 1u;
     m_model.radialSelection = false;
     m_radialReturnRequested = false;
     // [GameCSS] cdcommon.css:7 #MainMenuDimmedView.cpp-show-panel 的打开音效。
@@ -331,6 +335,54 @@ void UiController::NotifyClosing() {
     EndSliderDrag();
     m_model.isDraggingScrollbar = false;
     m_model.isDraggingTextSel = false;
+}
+
+// 打开菜单后直接落到模组声明的默认页：第一帧从列表进入模组详情，下一帧按稳定键选中目标页签。
+// After the menu opens, land directly on the page a mod declares as default: the first frame enters the mod detail
+// page from the list, and the next frame selects the target tab by its stable key.
+void UiController::ApplyDefaultModPage() {
+    if (m_defaultPageStage == 0) return;
+    // 轮盘选择与搜索弹窗的落点由玩家决定，默认页不介入。
+    // Radial picks and an open search modal decide their own target, so the default page stays out.
+    if (m_model.radialSelection || m_model.search.active) { m_defaultPageStage = 0; return; }
+    const auto mods = ModRegistry::Instance().GetModsSnapshot();
+    std::size_t modIndex = SIZE_MAX;
+    std::string tabKey;
+    for (std::size_t i = 0; i < mods.size(); ++i) {
+        auto declared = ModRegistry::Instance().GetDefaultPage(mods[i].mod_id);
+        if (declared.empty() || !mods[i].enabled) continue;
+        modIndex = i;
+        tabKey = std::move(declared);
+        break;
+    }
+    if (modIndex == SIZE_MAX) { m_defaultPageStage = 0; return; }
+    const auto& mod = mods[modIndex];
+    if (m_defaultPageStage == 1) {
+        m_model.savedListIndex = m_model.selectedRowIndex;
+        m_model.activeModId = mod.mod_id;
+        m_model.activeModIndex = modIndex;
+        m_model.activeTabIndex = 0;
+        m_model.selectedRowIndex = 0;
+        m_model.scrollOffset = 0.0f;
+        m_model.targetScrollOffset = 0.0f;
+        m_model.inDetail = true;
+        m_defaultPageStage = 2;
+        return;
+    }
+    // 目标页签可能被功能开关隐藏；找不到时保持详情页首个子页签并结束跳转。
+    // The target tab may be hidden by a feature switch; when it is missing the detail page keeps its first tab and
+    // the jump ends.
+    if (m_model.inDetail && m_model.activeModId == mod.mod_id) {
+        for (std::size_t ti = 0; ti < m_model.tabs.size(); ++ti) {
+            if (m_model.tabs[ti].tab_key != tabKey) continue;
+            m_model.activeTabIndex = ti;
+            m_model.selectedRowIndex = 0;
+            m_model.scrollOffset = 0.0f;
+            m_model.targetScrollOffset = 0.0f;
+            break;
+        }
+    }
+    m_defaultPageStage = 0;
 }
 
 // 重建后编辑或录制的目标行已消失时取消该操作，不让旧会话提交到其他行。
@@ -4273,8 +4325,16 @@ bool UiController::RenderFrame(ID2D1RenderTarget* dc, float screenWidth, float s
         m_model.savePrompt.active = m_model.confirmModal.active = m_model.fileBrowser.active = false;
         m_customPageKey = pageKey;
     }
+    ApplyDefaultModPage();
     RebuildModel(currentLanguage);
     ComputeLayout(vp, dev, currentLanguage);
+
+    // 记录当前显示的模组与页签：宿主诊断页只在自身可见时按秒采样占用曲线。
+    // Record the displayed mod and tab so the host diagnostics page samples its usage curves only while it is visible.
+    ModRegistry::Instance().SetVisibleTab(
+        m_model.inDetail ? m_model.activeModId : std::string{},
+        m_model.inDetail && m_model.activeTabIndex < m_model.tabs.size()
+            ? m_model.tabs[m_model.activeTabIndex].tab_key : std::string{});
 
     bool closeRequested = false;
     bool hadActions = false;

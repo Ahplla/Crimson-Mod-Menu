@@ -37,6 +37,50 @@ struct EnvironmentSnapshot {
 // Collect the environment snapshot once; the first call enumerates DXGI adapters and later calls reuse the cache
 const EnvironmentSnapshot& GetEnvironmentSnapshot();
 
+// 实时内存与显存占用（MiB）；系统整体与游戏进程分成两组，诊断页的曲线因此能同时画出两者
+// Live memory and VRAM occupancy (MiB); the system and the game process are kept in separate pairs, so the diagnostics
+// curves can plot both at once
+struct LiveMemoryUsage {
+    // 整机已用与总内存
+    // Machine-wide used and total memory
+    std::uint64_t ram_used_mib = 0;
+    std::uint64_t ram_total_mib = 0;
+    // 整机已用显存与显存总量（全部适配器上的专用显存）
+    // Machine-wide used VRAM and total VRAM (dedicated memory across every adapter)
+    std::uint64_t vram_used_mib = 0;
+    std::uint64_t vram_total_mib = 0;
+    // 游戏进程自身的工作集与本地显存占用
+    // The game process's own working set and local video memory usage
+    std::uint64_t process_ram_used_mib = 0;
+    std::uint64_t process_vram_used_mib = 0;
+};
+
+// 读取实时内存与显存占用；一秒内复用上次采样，供诊断页曲线逐秒读取
+// Read the live memory and VRAM occupancy; one sample is reused for a second so the diagnostics curves can read it every second
+const LiveMemoryUsage& GetLiveMemoryUsage();
+
+// 处理器与显卡整体占用百分比；GPU 依赖 Windows GPU Engine 性能计数器，不可读时 available 为 false
+// Overall processor and graphics utilisation in percent; the GPU value needs the Windows GPU Engine performance
+// counters, so available stays false when they cannot be read
+struct LiveUsage {
+    // 整机占用：CPU 为全核使用率，GPU 为最忙引擎的使用率
+    // Machine-wide utilisation: CPU across all cores, GPU taken from the busiest engine
+    float cpu_percent = 0.0f;
+    float gpu_percent = 0.0f;
+    bool cpu_available = false;
+    bool gpu_available = false;
+    // 游戏进程占用：CPU 按核心数折算成整机比例，GPU 为该进程各引擎之和
+    // Game process utilisation: CPU is expressed as a share of the whole machine and GPU sums that process's engines
+    float process_cpu_percent = 0.0f;
+    float process_gpu_percent = 0.0f;
+    bool process_cpu_available = false;
+    bool process_gpu_available = false;
+};
+
+// 读取实时占用；一秒内复用上次采样，供诊断页逐秒推送曲线
+// Read the live utilisation; one sample is reused for a second so the diagnostics page can push one curve point per second
+const LiveUsage& GetLiveUsage();
+
 // 结束 cmm 命名空间。
 // End the cmm namespace.
 }

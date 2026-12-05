@@ -68,6 +68,19 @@ public:
     // Remove a hook owned by the specified mod; removes the underlying MinHook or restores the vtable slot when it is the last hook on that target
     bool Remove(const char* mod_id, CrimsonHookHandle handle);
 
+    // 安装同进程消息或现有低级输入 Hook；返回宿主管理的不透明句柄。
+    // Install same-process message or existing low-level input hooks and return an opaque managed handle.
+    void* InstallWindowsHook(const char* mod_id, std::int32_t hook_id,
+                             void* callback, std::uint32_t thread_id);
+
+    // 移除 Windows Hook；失败保留所有权，成功后模块引用保留至模组注销。
+    // Remove a Windows hook, retaining ownership on failure and its module reference until unregister on success.
+    bool RemoveWindowsHook(const char* mod_id, void* handle);
+
+    // 调用方排空回调并注销模组后，在注册表锁外释放手动移除 Hook 的模块引用。
+    // After caller-side draining and unregister, release manually removed hook modules outside registry locks.
+    void ReleaseRetiredWindowsHooks(const std::string& mod_id);
+
     // 查询 Hook 诊断与链状态信息
     // Query diagnostic and chain state information for a hook
     bool GetInfo(CrimsonHookHandle handle, CrimsonHookInfo* out_info);

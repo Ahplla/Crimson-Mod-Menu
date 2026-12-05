@@ -298,6 +298,13 @@ private:
     UiModel         m_model;
     RadialMenu      m_radial;
     bool m_radialReturnRequested = false;
+    // 默认页跳转阶段：0 空闲，1 待进入模组详情，2 待选中目标页签（详情页标签列表要等一帧重建后才存在）。
+    // Default-page jump stage: 0 idle, 1 waiting to enter the mod detail page, 2 waiting to select the target tab
+    // (the detail tab list only exists after one rebuild frame).
+    unsigned m_defaultPageStage = 0;
+    // 打开菜单后把导航落到模组声明的默认页；轮盘或搜索接管导航时让位。
+    // Land navigation on the mod-declared default page after opening; step aside when the wheel or search owns navigation.
+    void ApplyDefaultModPage();
     bool CanAddFocusedToRadial() const;
     bool AddFocusedToRadial();
     const struct RenderContext* m_currentContext = nullptr;

@@ -2,6 +2,7 @@
 
 #include "cmm_tsf_ime.h"
 #include "cmm_binding_filter.h"
+#include "crimson_mod_menu_api.h"
 
 #include <windows.h>
 #include <xinput.h>
@@ -191,6 +192,11 @@ public:
     // 单例访问器
     // Singleton accessor
     static OverlayInput& Instance();
+
+    // 模组通用物理输入读取，绕过宿主菜单的游戏输入屏蔽，不消费菜单动作队列。
+    // Shared physical input reads for mods bypass the host menu's game-input filtering without consuming queued menu actions.
+    static int ReadKeyDown(std::uint32_t virtualKey);
+    static int ReadGamepad(std::uint32_t index, CrimsonGamepadState* state);
 
     // 子类化游戏窗口以接收输入消息
     // Subclass the game window to receive input messages
