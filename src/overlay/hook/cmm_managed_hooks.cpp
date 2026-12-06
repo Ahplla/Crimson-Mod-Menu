@@ -2,6 +2,7 @@
 // Host-managed multi-mod safe hook implementation: W^X relay thunk pool, atomic target chain relinking, inline/vtable/export/RTTI/scan hooks, and mod-enable sync
 #include "cmm_managed_hooks.h"
 #include "cmm_function_hooks.h"
+#include "../../core/cmm_cdal_interop.h"
 #include "../../core/cmm_log.h"
 #include "../../core/cmm_memory_scanner.h"
 #include "../../mod_discovery/cmm_control_values.h"
@@ -12,6 +13,7 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <array>
 #include <cstring>
 #include <memory>
 #include <mutex>
@@ -150,6 +152,8 @@ struct TargetChain {
     TargetKey key{};
     RelaySlot entry_relay{};
     void* real_trampoline = nullptr;
+    std::array<std::uint8_t, 16> installed_entry_bytes{};
+    std::size_t installed_entry_len = 0;
     bool preexisting_detour = false;
     bool detached = false;
     std::string preexisting_encoding;
@@ -262,7 +266,26 @@ struct ManagedHookState {
             void* ignored = nullptr;
             chain.detached = PatchVtableSlot(chain.key.target, chain.real_trampoline, &ignored);
         } else {
-            chain.detached = MH_RemoveHookRetainingTrampoline(chain.key.target) == MH_OK;
+            // 仅当入口字节仍与本管理器启用时写入的字节完全一致、且 CDAL 未在同目标挂接活动钩子时才恢复，否则保留直通跳板避免覆盖外部钩子。
+            // Only restore entry bytes if they still match what this manager wrote on enable and CDAL has no active hook at the target; otherwise keep the relay as a pass-through so an external hook chained on top is never overwritten.
+            bool entryOverwrittenExternally = false;
+            if (chain.installed_entry_len > 0 &&
+                IsReadableImageMemory(chain.key.target, chain.installed_entry_len)) {
+                entryOverwrittenExternally = std::memcmp(
+                    chain.key.target,
+                    chain.installed_entry_bytes.data(),
+                    chain.installed_entry_len) != 0;
+            }
+            const auto cdal = cdal_interop::ProbeCdalInspect();
+            const std::uint32_t cdalCount = cdal_interop::CountCdalHooksNearTarget(cdal, chain.key.target);
+            if (entryOverwrittenExternally || cdalCount > 0) {
+                LogInfo("ManagedHook teardown kept pass-through relay (entry_changed=%d cdal_hooks=%u)",
+                        entryOverwrittenExternally ? 1 : 0,
+                        static_cast<unsigned>(cdalCount));
+                chain.detached = true;
+            } else {
+                chain.detached = MH_RemoveHookRetainingTrampoline(chain.key.target) == MH_OK;
+            }
         }
         return chain.detached;
     }
@@ -318,12 +341,27 @@ struct ManagedHookState {
                 FunctionEntryDetour existing{};
                 const bool hasExisting = DecodeFunctionEntryDetour(
                     static_cast<const std::uint8_t*>(request->target), &existing);
-                if (hasExisting && rejectPreexisting) {
+                const auto cdal = cdal_interop::ProbeCdalInspect();
+                cdal_interop::CdalHookInfo firstCdalHook{};
+                const std::uint32_t cdalHooksAtTarget = cdal_interop::CountCdalHooksNearTarget(
+                    cdal, request->target, 16, &firstCdalHook);
+                if ((hasExisting || cdalHooksAtTarget > 0) && rejectPreexisting) {
+                    RecordErrorLocked(1, cdalHooksAtTarget > 0 ? "reject_preexisting_cdal_hook" : "reject_preexisting_detour");
                     return 0;
                 }
-                newChain->preexisting_detour = hasExisting;
+                if (cdalHooksAtTarget > 0) {
+                    LogInfo("ManagedHook detected %u existing CDAL hook(s) near target (first_owner='%s' kind=%u priority=%d chain_index=%u); installing host-owned MinHook relay",
+                            static_cast<unsigned>(cdalHooksAtTarget),
+                            (firstCdalHook.owner && firstCdalHook.owner[0]) ? firstCdalHook.owner : "unknown",
+                            static_cast<unsigned>(firstCdalHook.kind),
+                            static_cast<int>(firstCdalHook.priority),
+                            static_cast<unsigned>(firstCdalHook.chain_index));
+                }
+                newChain->preexisting_detour = hasExisting || (cdalHooksAtTarget > 0);
                 if (hasExisting && existing.encoding) {
                     newChain->preexisting_encoding = existing.encoding;
+                } else if (cdalHooksAtTarget > 0) {
+                    newChain->preexisting_encoding = "cdal_detected";
                 }
 
                 const MH_STATUS initStatus = MH_Initialize();
@@ -345,6 +383,19 @@ struct ManagedHookState {
                     RecordErrorLocked(static_cast<std::int32_t>(enableStatus), "enable");
                     MH_RemoveHook(request->target);
                     return 0;
+                }
+                // 记录 MinHook 启用后实际写入入口的跳转字节，供卸载时检测外部叠挂。
+                // Snapshot the entry jump bytes written by MinHook on enable so teardown can detect external chaining.
+                FunctionEntryDetour installedDetour{};
+                if (DecodeFunctionEntryDetour(
+                        static_cast<const std::uint8_t*>(request->target), &installedDetour) &&
+                    installedDetour.overwrittenBytes > 0 &&
+                    installedDetour.overwrittenBytes <= newChain->installed_entry_bytes.size() &&
+                    IsReadableImageMemory(request->target, installedDetour.overwrittenBytes)) {
+                    std::memcpy(newChain->installed_entry_bytes.data(),
+                                request->target,
+                                installedDetour.overwrittenBytes);
+                    newChain->installed_entry_len = installedDetour.overwrittenBytes;
                 }
             }
             chain = newChain.get();

@@ -87,7 +87,9 @@ std::unique_ptr<Page> ConvertPanel(const bsx_lua_ui_panel_v5& panel,
     std::unordered_map<std::string, unsigned> occurrences;
     for (std::uint32_t i = 0; i < std::min(panel.widget_count, 128u); ++i) {
         const auto& widget = panel.widgets[i];
-        if (LayoutOnly(widget.kind)) continue;
+        // 工具提示属于前一个控件；布局项与 HUD 配置不能单独成为菜单行。
+        // Tooltips belong to the preceding control; layout and HUD configuration cannot become standalone menu rows.
+        if (LayoutOnly(widget.kind) && widget.kind != BSX_LUA_UI_TOOLTIP) continue;
         if (widget.kind == BSX_LUA_UI_TOOLTIP && !page->rows.empty()) {
             page->rows.back().description = Text(widget.text_value);
             if (page->rows.back().description.empty()) page->rows.back().description = Text(widget.label);
@@ -128,13 +130,25 @@ std::unique_ptr<Page> ConvertPanel(const bsx_lua_ui_panel_v5& panel,
             }
             if (row.labels.size() > 256) {
                 row.labels.clear(); row.text = "More than 256 options; use this control in BSX Overlay";
-            } else if (!row.labels.empty() && (widget.kind != BSX_LUA_UI_LISTBOX || row.labels.size() == widget.list_count))
-                row.item = crimson::Item(CRIMSON_CONTROL_DROPDOWN, nullptr, nullptr, crimson::Value(widget.int_value));
-            else row.text = "Options are unavailable; waiting for a complete snapshot";
+            } else if (!row.labels.empty() && (widget.kind != BSX_LUA_UI_LISTBOX || row.labels.size() == widget.list_count)) {
+                // BSX C 接口的下拉与列表使用 0 基索引，未选中时为 -1；无有效选项时插入前置占位项避免显示原始 -1。
+                // BSX C combo and listbox widgets use 0-based indices with -1 when unselected; prepend a sentinel when unselected instead of showing raw -1.
+                std::int32_t selected = widget.int_value;
+                const auto count = static_cast<std::int32_t>(row.labels.size());
+                if (selected < 0 || selected >= count) {
+                    if (row.labels.size() < 256) {
+                        row.labels.insert(row.labels.begin(), "None");
+                        row.option_offset = 1;
+                    }
+                    selected = 0;
+                }
+                row.item = crimson::Item(CRIMSON_CONTROL_DROPDOWN, nullptr, nullptr, crimson::Value(selected));
+            } else row.text = "Options are unavailable; waiting for a complete snapshot";
             break;
         }
         case BSX_LUA_UI_INPUT_TEXT: case BSX_LUA_UI_HOTKEY:
             row.item = crimson::Text(nullptr, nullptr, nullptr, widget.kind == BSX_LUA_UI_HOTKEY ? 63 : 127);
+            row.radial_hide = true;
             break;
         case BSX_LUA_UI_MULTILINE:
             row.item = crimson::MultilineText(nullptr, nullptr, nullptr, 127); break;
@@ -152,6 +166,9 @@ std::unique_ptr<Page> ConvertPanel(const bsx_lua_ui_panel_v5& panel,
             break;
         default: row.text = "This BSX widget is not supported by the menu adapter"; break;
         }
+        // 文本、热键、多行输入和只读状态不进入轮盘，避免误触或把长文本塞入扇区。
+        // Text, hotkeys, multiline input and read-only status stay out of the wheel to prevent accidental edits and overflow.
+        if (row.item.control_type == CRIMSON_CONTROL_LONG_TEXT || row.item.read_only) row.radial_hide = true;
     }
     return page;
 }

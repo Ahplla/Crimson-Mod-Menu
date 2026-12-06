@@ -1,5 +1,6 @@
 #include "adapter.h"
 #include "model.h"
+#include <algorithm>
 #include <atomic>
 #include <array>
 #include <map>
@@ -19,8 +20,9 @@ struct Adapter::Impl {
         Impl* owner{};
         std::string folder, id;
         std::atomic<bool> active{};
-        bool registered{}, force{};
-        std::shared_ptr<const Model> model;
+        bool registered{}, force{}, radial_policy_dirty{};
+        bool republish_later{};
+        std::atomic<std::shared_ptr<const Model>> model;
     };
     struct Action {
         Script* script{};
@@ -33,12 +35,17 @@ struct Adapter::Impl {
     CrimsonModMenuApiV1 api{};
     std::atomic<bool> stopped{};
     std::map<std::string, std::unique_ptr<Script>> scripts;
-    std::mutex queue_mutex;
-    std::vector<Action> queue;
+    std::mutex poll_mutex;
+    std::mutex publish_mutex;
+    std::mutex set_mutex;
+    std::mutex action_mutex;
+    std::vector<Action> action_queue;
     std::atomic<unsigned> rejected{};
+    std::atomic<bool> republish_requested{};
+    std::atomic<bool> queue_rejected{};
 
     static std::shared_ptr<const Model> Snapshot(Script& script) {
-        return script.active.load() ? std::atomic_load(&script.model) : nullptr;
+        return script.active.load() ? script.model.load() : nullptr;
     }
     static int Info(const char*, CrimsonModInfo* out, void* context) {
         callback_model = Snapshot(*static_cast<Script*>(context));
@@ -64,27 +71,54 @@ struct Adapter::Impl {
         return nullptr;
     }
     static void Enqueue(Script& script, const char* tab, const char* key, const CrimsonSettingValue* value) {
+        if (!script.active.load() || script.owner->stopped.load()) return;
         auto model = Snapshot(script);
         if (!model || !tab || !key || script.owner->stopped.load()) return;
         const auto* row = Find(*model, tab, key);
         if (!row || row->item.read_only) return;
+        // 先取得动作锁，让已排队状态与合并操作保持一致。
+        // Take the action lock first so queued state and coalescing remain consistent.
+        std::lock_guard action_lock(script.owner->action_mutex);
+        // 合并同一设置的连续修改时必须保留最新值，避免旧请求覆盖新操作。
+        // Coalescing repeated edits for the same setting must keep the newest value so an older edit cannot overwrite a newer one.
         Action action{&script, tab, key};
         action.panel = row->panel; action.widget = row->widget; action.button = !value;
         action.list_version = row->list_version;
         if (value) {
             if (value->type != row->item.current_value.type) return;
+            if (row->item.control_type == CRIMSON_CONTROL_DROPDOWN) {
+                const auto count = static_cast<std::int32_t>(row->labels.size());
+                if (value->int_val < 0 || value->int_val >= count) return;
+            }
             action.value = *value;
             if (value->type == CRIMSON_VALUE_STRING) {
                 if (!value->str_val || strnlen(value->str_val, 192) >= 192) return;
-                action.text = value->str_val; action.value.str_val = nullptr;
+                action.text = value->str_val;
+                action.value.str_val = nullptr;
             }
         } else if (row->item.control_type != CRIMSON_CONTROL_BUTTON) return;
-        std::lock_guard lock(script.owner->queue_mutex);
-        if (script.owner->queue.size() >= 256) { ++script.owner->rejected; return; }
-        script.owner->queue.push_back(std::move(action));
+        // 使用独立队列可在轮盘连续拖动时合并同一设置，避免旧请求耗尽队列。
+        // A separate queue coalesces repeated edits during wheel dragging before stale requests exhaust the queue.
+        for (auto found = script.owner->action_queue.begin(); found != script.owner->action_queue.end(); ++found) {
+            if (found->script != &script || found->tab != tab || found->key != key) continue;
+            script.owner->action_queue.erase(found);
+            break;
+        }
+        if (script.owner->action_queue.size() >= 256) {
+            ++script.owner->rejected;
+            script.owner->queue_rejected = true;
+            return;
+        }
+        script.owner->action_queue.push_back(std::move(action));
     }
     static void Changed(const char* tab, const char* key, const CrimsonSettingValue* value, void* context) {
-        try { if (value) Enqueue(*static_cast<Script*>(context), tab, key, value); } catch (...) {}
+        auto* script = static_cast<Script*>(context);
+        try {
+            // 空值表示轮盘移除了当前选项，只允许提交菜单中可编辑的设置控件。
+            // A null value means the wheel cleared its selection; only editable menu controls may submit it.
+            if (script && script->active.load() && (value || !script->owner->stopped.load()))
+                Enqueue(*script, tab, key, value);
+        } catch (...) {}
     }
     static void Button(const char* tab, const char* key, void* context) {
         try { Enqueue(*static_cast<Script*>(context), tab, key, nullptr); } catch (...) {}
@@ -94,7 +128,13 @@ struct Adapter::Impl {
     }
     void Drain(const bsx_lua_ui_service_v5* ui, const bsx_lua_settings_service_v1* settings) {
         std::vector<Action> pending;
-        { std::lock_guard lock(queue_mutex); pending.swap(queue); }
+        {
+            // 在设置队列锁内快照，防止新值插入已取出的旧动作之间。
+            // Snapshot the queued actions under the settings lock so a new value cannot interleave with an older one.
+            std::lock_guard set_lock(set_mutex);
+            std::lock_guard action_lock(action_mutex);
+            pending.swap(action_queue);
+        }
         for (const auto& action : pending) {
             auto& script = *action.script;
             auto model = Snapshot(script);
@@ -104,8 +144,10 @@ struct Adapter::Impl {
                 row->list_version != action.list_version) continue;
             bool accepted = false;
             if (row->ini && settings && settings->set_entry) {
-                accepted = settings->set_entry(settings->context, script.folder.c_str(), row->section.c_str(),
-                                               row->ini_key.c_str(), action.text.c_str()) == BSX_OK;
+                std::lock_guard set_lock(set_mutex);
+                if (!stopped.load() && script.active.load())
+                    accepted = settings->set_entry(settings->context, script.folder.c_str(), row->section.c_str(),
+                                                   row->ini_key.c_str(), action.text.c_str()) == BSX_OK;
             } else if (ui && ui->submit_action) {
                 const auto& value = action.value;
                 float rgba[4]{};
@@ -113,21 +155,40 @@ struct Adapter::Impl {
                     rgba[0] = value.color_val.r / 255.f; rgba[1] = value.color_val.g / 255.f;
                     rgba[2] = value.color_val.b / 255.f; rgba[3] = value.color_val.a / 255.f;
                 }
-                accepted = ui->submit_action(ui->context, row->panel, row->widget, row->kind,
-                    value.type == CRIMSON_VALUE_BOOL ? value.bool_val : 0,
-                    value.type == CRIMSON_VALUE_FLOAT ? value.float_val : 0,
-                    value.type == CRIMSON_VALUE_INT ? value.int_val : 0,
-                    value.type == CRIMSON_VALUE_STRING ? action.text.c_str() : nullptr, rgba) != 0;
+                if (!stopped.load() && script.active.load()) {
+                    const std::int32_t submittedInt = value.type == CRIMSON_VALUE_INT
+                        ? (row->item.control_type == CRIMSON_CONTROL_DROPDOWN
+                            ? value.int_val - row->option_offset
+                            : value.int_val)
+                        : 0;
+                    accepted = ui->submit_action(ui->context, row->panel, row->widget, row->kind,
+                        value.type == CRIMSON_VALUE_BOOL ? value.bool_val : 0,
+                        value.type == CRIMSON_VALUE_FLOAT ? value.float_val : 0,
+                        submittedInt,
+                        value.type == CRIMSON_VALUE_STRING ? action.text.c_str() : nullptr, rgba) != 0;
+                }
             }
-            script.force = true;
             if (!accepted) Report(script, "Action was refused or the provider is unavailable; restoring the published value.");
+            // 请求回到轮询线程，避免与 BSX 回调或其他菜单请求并发修改脚本状态。
+            // Request a republish on the polling thread to avoid concurrent script state edits from a BSX callback or menu request.
+            std::lock_guard publish_lock(publish_mutex);
+            if (!stopped.load() && script.active.load()) {
+                script.force = true;
+                republish_requested = true;
+                if (action.button) script.republish_later = true;
+            }
         }
-        if (rejected.exchange(0)) for (auto& [_, script] : scripts) if (script->registered) {
-            script->force = true;
-            Report(*script, "Action queue is full; try the control again.");
-        }
+        if (queue_rejected.exchange(false)) std::lock_guard publish_lock(publish_mutex);
+    }
+    std::shared_ptr<const Model> Published(Script& script) {
+        // 轮询和立即回包的 BSX 实现可能在菜单回调线程更新模型。
+        // A polling implementation and a loopback BSX implementation may publish from the menu callback thread.
+        std::lock_guard publish_lock(publish_mutex);
+        return Snapshot(script);
     }
     void Publish(const std::string& folder, std::shared_ptr<Model> model) {
+        std::lock_guard publish_lock(publish_mutex);
+        if (stopped.load()) return;
         auto found = scripts.find(folder);
         if (found == scripts.end()) {
             if (scripts.size() >= 512) return;
@@ -136,10 +197,25 @@ struct Adapter::Impl {
             found = scripts.emplace(folder, std::move(script)).first;
         }
         auto& script = *found->second;
-        const auto old = std::atomic_load(&script.model);
+        const auto old = Snapshot(script);
+        if (!old || old->revision != model->revision) script.radial_policy_dirty = true;
         if (script.registered && old && old->revision == model->revision && !script.force) return;
+        // 仍属于同一已发布面板的值只用于局部重置，不能覆盖已排队的新值。
+        // Values from the same published panel only restore failed edits and cannot overwrite a newer queued value.
+        if (old && old->revision == model->revision) {
+            std::lock_guard action_lock(action_mutex);
+            for (const auto& action : action_queue) {
+                if (action.script != &script || action.button) continue;
+                auto* current = const_cast<Row*>(Find(*model, action.tab, action.key));
+                if (!current || current->panel != action.panel || current->widget != action.widget ||
+                    current->list_version != action.list_version) continue;
+                current->item.current_value = action.value;
+                if (action.value.type == CRIMSON_VALUE_STRING)
+                    current->item.current_value.str_val = action.text.c_str();
+            }
+        }
         model->Bind();
-        std::atomic_store(&script.model, std::shared_ptr<const Model>(model));
+        script.model.store(std::shared_ptr<const Model>(model));
         script.active = true;
         if (!script.registered) {
             CrimsonModRegistration registration{};
@@ -161,11 +237,24 @@ struct Adapter::Impl {
             if (!sameTabs) api.set_tab_managed(script.id.c_str(), page->key.c_str(), 1);
             CrimsonModTabContent content{&page->section, 1};
             if (sameTabs) api.update_tab_content(script.id.c_str(), page->key.c_str(), &content);
+            // 菜单和轮盘可使用同一设置控件；文本、热键与只读状态仅在菜单中提供。
+            // The menu and wheel share configurable controls; text, hotkeys and read-only status remain menu only.
+            if (CRIMSON_API_HAS(api, set_item_radial) && (!sameTabs || script.radial_policy_dirty)) {
+                for (const auto& row : page->rows) {
+                    if (!row.item.key) continue;
+                    if (api.set_item_radial(script.id.c_str(), page->key.c_str(), row.key.c_str(),
+                        row.radial_hide ? CRIMSON_RADIAL_HIDE : CRIMSON_RADIAL_DEFAULT) == 0) {
+                        Report(script, "The radial control policy could not be applied.");
+                    }
+                }
+                script.radial_policy_dirty = false;
+            }
         }
         if (!sameTabs) api.refresh(script.id.c_str(), nullptr, CRIMSON_REFRESH_MOD);
         script.force = false;
     }
     void Poll(Adapter::Lookup lookup) {
+        std::lock_guard poll_lock(poll_mutex);
         if (stopped) return;
         auto* ui = Service<bsx_lua_ui_service_v5>(lookup, BSX_LUA_UI_SERVICE_V5, 5);
         auto* settings = Service<bsx_lua_settings_service_v1>(lookup, BSX_LUA_SETTINGS_SERVICE, 1);
@@ -220,15 +309,40 @@ struct Adapter::Impl {
         // 先更新实例身份，再处理复制的动作，防止旧控件动作击中新脚本实例。
         // Refresh instance identities before draining copied actions so stale controls cannot act on a new script instance.
         Drain(ui, settings);
+        // 按钮动作不改变设置快照，写入成功后单独重新发布一次。
+        // Button actions do not change the settings snapshot, so publish once more after a successful submission.
+        bool republish = republish_requested.exchange(false);
+        std::vector<std::pair<std::string, std::shared_ptr<Model>>> button_republish;
+        for (auto& [folder, script] : scripts) {
+            if (script->registered && script->republish_later && !stopped) {
+                const auto it = models.find(folder);
+                if (it != models.end() && !it->second->pages.empty()) button_republish.emplace_back(folder, it->second);
+            }
+            script->republish_later = false;
+        }
+        for (auto& [folder, model] : button_republish) Publish(folder, std::move(model));
     }
     void Stop() {
-        stopped = true;
+        std::lock_guard poll_lock(poll_mutex);
+        {
+            std::lock_guard publish_lock(publish_mutex);
+            if (stopped.exchange(true)) return;
+            republish_requested = false;
+            queue_rejected = false;
+        }
         for (auto& [_, script] : scripts) {
             script->active = false;
+            script->republish_later = false;
             if (script->registered) api.unregister_mod(script->id.c_str());
             script->registered = false;
         }
-        std::lock_guard lock(queue_mutex); queue.clear();
+        {
+            // 清理排队动作时先取得设置锁，避免与正在执行的 INI 写入交错。
+            // Take the settings lock before clearing actions so teardown cannot interleave with an INI write.
+            std::lock_guard set_lock(set_mutex);
+            std::lock_guard action_lock(action_mutex);
+            action_queue.clear();
+        }
     }
 };
 Adapter::Adapter(const CrimsonModMenuApiV1& api) : impl_(new Impl) { impl_->api = api; }

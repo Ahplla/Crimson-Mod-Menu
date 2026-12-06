@@ -1,6 +1,6 @@
-# 上游文件只下载到忽略的构建目录；固定修订与摘要，首次配置需要网络。
-# Download upstream files only into the ignored build directory; pin revision and hashes, requiring network on first configure.
-set(CMM_BSX_DEPS "${CMAKE_SOURCE_DIR}/build/external/cdal")
+# 优先使用仓库内未修改的上游头文件（依据 CDAL 与 BSX 源码可用许可 1.0 第 2(c)、3 与 4 条），并校对 SHA-256 摘要。
+# Prefer the unmodified upstream headers vendored under third_party/cdal (per sections 2(c), 3, and 4 of LicenseRef-CDAL-BSX-Source-Available-1.0) and verify their SHA-256 digests.
+set(CMM_BSX_DEPS "${CMAKE_SOURCE_DIR}/third_party/cdal")
 set(CMM_BSX_REVISION a06ccf7725ea8a900046f446412fb6ee234ea5d6)
 function(cmm_bsx_dependency path digest)
     set(destination "${CMM_BSX_DEPS}/${path}")
@@ -9,6 +9,7 @@ function(cmm_bsx_dependency path digest)
         if(actual STREQUAL digest)
             return()
         endif()
+        message(FATAL_ERROR "SHA-256 mismatch for unmodified upstream header ${destination}: expected ${digest}, got ${actual}")
     endif()
     get_filename_component(directory "${destination}" DIRECTORY)
     file(MAKE_DIRECTORY "${directory}")
