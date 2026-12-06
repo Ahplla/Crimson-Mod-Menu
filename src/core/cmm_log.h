@@ -14,6 +14,9 @@ void InitLog(void* module_handle);
 // 关闭日志系统并释放资源
 // Shut down the logging system and release resources
 void ShutdownLog();
+// 同步刷盘当前已入队的宿主日志，供导出支持日志前调用
+// Synchronously flush currently queued host logs, e.g. before exporting support logs
+void FlushLog();
 // 写入一条示例日志（用于验证日志管线是否正常）
 // Write a sample log entry (to verify the log pipeline works)
 void SampleLog();

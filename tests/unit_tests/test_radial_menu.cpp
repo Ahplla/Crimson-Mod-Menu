@@ -41,10 +41,7 @@ struct RadialTestAccess {
     static void Guides(RadialMenu& r, const UiTheme& theme, const ViewportMetrics& vp, const std::string& lang) {
         r.LayoutGuides(theme, vp, lang);
     }
-    static bool AllCompact(const RadialMenu& r) {
-        for (const auto& guide : r.m_guides) if (!guide.radialCompact) return false;
-        return !r.m_guides.empty();
-    }
+    static const std::vector<KeyguideButton>& GetGuides(const RadialMenu& r) { return r.m_guides; }
 };
 }
 
@@ -248,15 +245,23 @@ int TestRadialMenu() {
         RADIAL_CHECK(alphaAt(normal, 80, 1) == 0 && alphaAt(normal, 9, 20) == 0 && alphaAt(normal, 151, 20) == 0);
         assets.ReleaseResources();
     }
-    // 返回、添加、删除提示也必须走气泡渲染，不能重新退回普通底栏。
-    // Back, add and remove prompts must also use bubble rendering instead of the regular footer.
+    // 轮盘底部提示位于底栏安全区且互不重叠，不压在轮盘或中心详情上。
+    // Radial footer prompts sit in the bottom-right safe area without overlapping each other or the wheel.
     {
         cmm::ui::UiTheme theme;
         cmm::ui::RadialMenu menu;
         cmm::ui::ViewportMetrics viewport;
         viewport.viewW = 1920.0f; viewport.viewH = 1080.0f;
         cmm::ui::RadialTestAccess::Guides(menu, theme, viewport, "en");
-        RADIAL_CHECK(cmm::ui::RadialTestAccess::AllCompact(menu));
+        const auto& guides = cmm::ui::RadialTestAccess::GetGuides(menu);
+        RADIAL_CHECK(!guides.empty());
+        for (std::size_t i = 0; i < guides.size(); ++i) {
+            RADIAL_CHECK(guides[i].bounds.top >= viewport.KeyguideY() - 0.5f);
+            RADIAL_CHECK(guides[i].bounds.right <= viewport.viewW - 125.0f + 0.5f);
+            if (i + 1 < guides.size()) {
+                RADIAL_CHECK(guides[i].bounds.right <= guides[i + 1].bounds.left + 0.5f);
+            }
+        }
     }
     RADIAL_CHECK(RadialMenu::SliceFromVector(5, 5, 4, 10) == -1);
     RADIAL_CHECK(RadialMenu::SliceFromVector(100, 0, 0, 10) == -1);

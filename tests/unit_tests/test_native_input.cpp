@@ -33,24 +33,13 @@ int TestNativeInputIsolation() {
     } cleanup{input, window, fixture, original};
     INPUT_CHECK(window && externalKey && externalKeys);
     input.AttachToWindow(window);
+    input.SetMenuOpen(true);
     BYTE held[256]{};
     held[VK_F9] = 0x80;
     INPUT_CHECK(SetKeyboardState(held));
-    BYTE checkKeys[256]{};
-    readKeys(checkKeys);
-    const SHORT rkBefore = readKey(VK_F9);
-    input.SetMenuOpen(true);
     // 宿主动态调用保留真实状态，外部 DLL 的相同调用必须被清零。
     // Dynamic host calls retain the real state while the same calls from an external DLL must be zeroed.
-    const SHORT rk = readKey(VK_F9);
-    const SHORT gk = ::GetKeyState(VK_F9);
-    const SHORT ek = externalKey(VK_F9);
-    if ((rk & 0x8000) == 0) {
-        std::printf("DBG NativeInput: checkKeys[F9]=0x%02x rkBefore=0x%x readKey=0x%x GetKeyState=0x%x externalKey=0x%x\n",
-            checkKeys[VK_F9], static_cast<unsigned>(rkBefore), static_cast<unsigned>(rk),
-            static_cast<unsigned>(gk), static_cast<unsigned>(ek));
-    }
-    INPUT_CHECK((rk & 0x8000) != 0);
+    INPUT_CHECK((readKey(VK_F9) & 0x8000) != 0);
     INPUT_CHECK(externalKey(VK_F9) == 0);
     BYTE filtered[256]{};
     INPUT_CHECK(externalKeys(filtered));

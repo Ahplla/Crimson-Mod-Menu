@@ -40,6 +40,10 @@ public:
     // Synchronously flush all currently queued log entries for the given mod
     bool Flush(const char* mod_id);
 
+    // 同步刷盘全部活动模组的托管日志，供支持日志导出前调用
+    // Synchronously flush all active managed mod logs, used before support-log export
+    void FlushAll();
+
     // 拷贝指定模组当前活动日志文件的 UTF-8 路径；返回含结尾零所需字节数，失败返回 0
     // Copy the active log file path of the given mod in UTF-8; returns required bytes including NUL, or 0 on failure
     std::uint32_t CopyLogPath(const char* mod_id, char* out_path_utf8, std::uint32_t capacity);

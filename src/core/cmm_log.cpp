@@ -60,6 +60,10 @@ std::atomic<bool> g_log_thread_stop{false};
 // 日志是否启用（初始化成功后才置位）
 // Whether logging is enabled (set only after init succeeds)
 std::atomic<bool> g_logging_enabled{false};
+// 刷盘请求序号与已完成序号，供 FlushLog 等待写线程落盘
+// Flush request and completion sequence numbers so FlushLog can wait for the writer thread
+std::atomic<std::uint64_t> g_log_flush_requested{0};
+std::atomic<std::uint64_t> g_log_flush_completed{0};
 
 // 保护 GPU 适配器指针的互斥锁
 // Mutex protecting the GPU adapter pointer
@@ -212,6 +216,11 @@ DWORD WINAPI LogWriterThread(void*) {
             }
             AppendDroppedLine(&local);
             WriteLogLinesOnWriter(local);
+            const std::uint64_t req = g_log_flush_requested.load(std::memory_order_acquire);
+            if (req > g_log_flush_completed.load(std::memory_order_relaxed)) {
+                if (g_log_file != INVALID_HANDLE_VALUE) FlushFileBuffers(g_log_file);
+                g_log_flush_completed.store(req, std::memory_order_release);
+            }
         }
         local.clear();
         {
@@ -737,6 +746,23 @@ void ShutdownLog() {
     g_logging_enabled.store(false, std::memory_order_release);
     StopLogWriter();
     ReplaceGpuAdapter(nullptr);
+}
+
+// 唤醒日志写线程并等待当前队列刷盘（最多等待 500ms）
+// Wake the log writer thread and wait for the current queue to flush (up to 500 ms)
+void FlushLog() {
+    HANDLE wake = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(g_log_mutex);
+        if (!g_log_thread || !g_log_wake_event) return;
+        wake = g_log_wake_event;
+    }
+    const std::uint64_t target = g_log_flush_requested.fetch_add(1, std::memory_order_acq_rel) + 1;
+    SetEvent(wake);
+    const ULONGLONG deadline = GetTickCount64() + 500;
+    while (g_log_flush_completed.load(std::memory_order_acquire) < target && GetTickCount64() < deadline) {
+        Sleep(1);
+    }
 }
 
 // 返回当前日志文件路径（加锁拷贝）
