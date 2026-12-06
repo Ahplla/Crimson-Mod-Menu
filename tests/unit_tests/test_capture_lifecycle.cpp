@@ -23,6 +23,17 @@ HWND CreateTestWindow(bool visible) {
 int TestCaptureLifecycle() {
     namespace t = cmm::hook::testing;
 
+    // 交换链钩子组合：Present 或 Present1 只要一个，Resize 或 Resize1 只要一个，避免代理的可选入口拖死整条链
+    // Swap-chain hook combinations: either Present entry plus either resize entry, so an optional proxy entry cannot disable the whole chain
+    CAPTURE_EXPECT(!t::HasDrawableSwapChainHooks(0));
+    CAPTURE_EXPECT(!t::HasDrawableSwapChainHooks(0x01));
+    CAPTURE_EXPECT(t::HasDrawableSwapChainHooks(0x01 | 0x04));
+    CAPTURE_EXPECT(t::HasDrawableSwapChainHooks(0x02 | 0x08));
+    CAPTURE_EXPECT(t::HasDrawableSwapChainHooks(0x01 | 0x08));
+    CAPTURE_EXPECT(t::HasDrawableSwapChainHooks(0x02 | 0x04));
+    CAPTURE_EXPECT(!t::HasDrawableSwapChainHooks(0x02 | 0x10));
+    CAPTURE_EXPECT(!t::HasDrawableSwapChainHooks(0x08 | 0x10));
+
     HWND splash = CreateTestWindow(true);
     HWND game = CreateTestWindow(true);
     HWND hidden = CreateTestWindow(false);

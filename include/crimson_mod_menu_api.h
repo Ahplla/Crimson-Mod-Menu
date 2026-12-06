@@ -111,8 +111,12 @@ typedef enum CrimsonStatusTone {
                                 // Normal green (#31ba7e)
     CRIMSON_STATUS_WARNING = 2, // 警告/降级金黄 (#f9d598)
                                 // Warning/degraded gold-yellow (#f9d598)
-    CRIMSON_STATUS_ERROR   = 3  // 失败/错误红 (#d14d45)
+    CRIMSON_STATUS_ERROR   = 3, // 失败/错误红 (#d14d45)
                                 // Failure/error red (#d14d45)
+    // 纯文字徽章：不绘制状态圆点，数值按普通右栏文字显示；只新增枚举值，结构体布局与注册 ABI 保持不变。
+    // Plain text badge: no status dot is drawn and the value renders as ordinary right-column text; only an enum value is
+    // added, so struct layouts and the registration ABI stay unchanged. Older hosts show it as neutral with a dot.
+    CRIMSON_STATUS_PLAIN   = 4
 } CrimsonStatusTone;
 
 // 文件浏览器模式（用于 CRIMSON_CONTROL_FILE_PATH）
@@ -1315,6 +1319,9 @@ typedef int (*CrimsonModMenuCancelToastFn)(const char* mod_id, CrimsonToastHandl
 // Hotkey types and operations belong to the main API table.
 
 #define CRIMSON_HOTKEY_KEYBOARD_INDEX UINT32_MAX
+// 精确匹配手柄数字按钮；扳机只检查绑定要求，未绑定的扳机不影响触发。
+// Match digital gamepad buttons exactly; triggers are required only when bound and otherwise ignored.
+#define CRIMSON_HOTKEY_EXACT_GAMEPAD 1u
 
 
 // 事件字符串仅在回调期间有效；手柄编号为 0 至 3，键鼠使用 KEYBOARD_INDEX。
@@ -1334,8 +1341,8 @@ typedef void (*CrimsonHotkeyCallbackFn)(const CrimsonHotkeyEvent* event, void* u
 // Standalone listeners copy up to 32 bindings; mix Keyboard:Ctrl+F6 and Gamepad:A, with keyboard preferred without a prefix.
 // 设置项监听填写 tab_key 与 item_key 且清空 bindings；宿主自动加载并跟随绑定控件当前值。
 // Item listeners set tab_key and item_key with no bindings; the host loads and follows the binding control's current value.
-// enabled 为 0 时暂停；flags 保留且必须为 0。宿主菜单、弹窗、编辑及录制期间强制暂停。
-// Zero enabled pauses; flags is reserved and must be 0. Host menus, dialogs, editing and capture always suspend dispatch.
+// enabled 为 0 时暂停；flags 可用 EXACT_GAMEPAD。宿主菜单、弹窗、编辑及录制期间强制暂停。
+// Zero enabled pauses; flags accepts EXACT_GAMEPAD. Host menus, dialogs, editing and capture always suspend dispatch.
 typedef struct CrimsonHotkeyListener {
     uint32_t struct_size;
     const char* const* bindings;
@@ -1472,7 +1479,8 @@ typedef enum CrimsonScanFlags {
     CRIMSON_SCAN_DEFAULT                = 0,
     CRIMSON_SCAN_REQUIRE_UNIQUE         = 1u << 0,
     CRIMSON_SCAN_REQUIRE_FUNCTION_START = 1u << 1,
-    CRIMSON_SCAN_CONTAINING_FUNCTION    = 1u << 2
+    CRIMSON_SCAN_CONTAINING_FUNCTION    = 1u << 2,
+    CRIMSON_SCAN_FUNCTION_ENTRY_FALLBACK = 1u << 3
 } CrimsonScanFlags;
 
 typedef enum CrimsonScanResolveKind {
@@ -1487,7 +1495,13 @@ typedef enum CrimsonScanResolveKind {
     CRIMSON_RESOLVE_CAPTURE_I32         = 8,
     CRIMSON_RESOLVE_CAPTURE_U64         = 9,
     CRIMSON_RESOLVE_IS_WRITABLE_DATA    = 10,
-    CRIMSON_RESOLVE_IS_EXECUTABLE       = 11
+    CRIMSON_RESOLVE_IS_EXECUTABLE       = 11,
+    CRIMSON_RESOLVE_IS_READABLE_DATA    = 12,
+    CRIMSON_RESOLVE_IS_RTTI_LOCATOR     = 13,
+    CRIMSON_RESOLVE_UNIQUE_POINTER_SLOT = 14,
+    CRIMSON_RESOLVE_POINTER_INDEX      = 15,
+    CRIMSON_RESOLVE_NEXT_FUNCTION      = 16,
+    CRIMSON_RESOLVE_SECTION_RANGE      = 17
 } CrimsonScanResolveKind;
 
 typedef struct CrimsonModuleInfo {
@@ -1669,6 +1683,49 @@ typedef struct CrimsonHookDiagnostics {
 } CrimsonHookDiagnostics;
 
 
+// 控制器物理状态；摇杆保留 XInput 原始有符号范围，扳机保留 0 至 255。
+// Physical controller state; sticks retain the signed XInput range and triggers retain 0 through 255.
+typedef struct CrimsonGamepadState {
+    uint32_t struct_size;
+    uint32_t packet;
+    uint32_t buttons;
+    uint8_t left_trigger;
+    uint8_t right_trigger;
+    int16_t left_x;
+    int16_t left_y;
+    int16_t right_x;
+    int16_t right_y;
+    uint16_t reserved;
+} CrimsonGamepadState;
+
+// 通用 INI 文档句柄；事务回调借用三个文档，只允许修改 output，返回 0 放弃提交。
+// Generic INI document handles; transaction callbacks borrow three documents, may change only output, and return 0 to abort.
+typedef uint64_t CrimsonIniHandle;
+typedef void (*CrimsonIniVisitFn)(const char* section, const char* key, const char* value, void* context);
+typedef int (*CrimsonIniUpdateFn)(CrimsonIniHandle current, CrimsonIniHandle defaults, CrimsonIniHandle output, void* context);
+// 日志名称仅在回调中有效，current 表示本次会话；回调返回 0 停止枚举。
+// Log names are borrowed during the callback; current identifies this session, and returning 0 stops enumeration.
+typedef int (*CrimsonModLogVisitFn)(const char* file_name_utf8, uint64_t bytes, int current, void* context);
+
+typedef enum CrimsonMemoryFlags {
+    CRIMSON_MEMORY_READABLE = 1u,
+    CRIMSON_MEMORY_WRITABLE = 2u,
+    CRIMSON_MEMORY_EXECUTABLE = 4u
+} CrimsonMemoryFlags;
+
+// 单个已提交区域的边界与权限；end 为不包含的末地址，查询不延长对象生命周期。
+// Bounds and access flags for one committed region; end is exclusive and querying does not extend object lifetime.
+typedef struct CrimsonMemoryRegion {
+    uint32_t struct_size;
+    uint32_t flags;
+    uintptr_t begin;
+    uintptr_t end;
+} CrimsonMemoryRegion;
+
+// 导入表名称仅在回调内有效；按序号导入时 symbol 为空，回调返回 0 停止枚举。
+// Import names live only during the callback; ordinal imports have a null symbol, and returning 0 stops enumeration.
+typedef int (*CrimsonImportVisitFn)(const char* import_module, const char* symbol, uint16_t ordinal, void** slot, void* context);
+
 typedef struct CrimsonModMenuApiV1 {
     uint32_t api_version;
     uint32_t struct_size;
@@ -1771,6 +1828,8 @@ typedef struct CrimsonModMenuApiV1 {
     // 多模组安全托管 Hook 接口：支持同一目标链式共存、事务批量安装、导出/RTTI/扫描一体化挂钩与随模组启停联动。
     // Multi-mod safe managed Hook API: supports chained coexistence on the same target, transactional batches, export/RTTI/scan-and-hook, and mod-enable sync.
     CrimsonHookHandle (*install_hook)(const char* mod_id, const CrimsonHookRequest* request);
+    // 即使失败也要检查输出句柄；非零句柄表示回滚移除失败，仍由调用方负责清理。
+    // Inspect output handles even on failure: nonzero handles remain caller-owned after failed rollback removal.
     int (*install_hooks)(const char* mod_id, const CrimsonHookRequest* requests, uint32_t count, CrimsonHookHandle* out_handles);
     CrimsonHookHandle (*install_export_hook)(const char* mod_id, const char* module_name_utf8, const char* proc_name_utf8, const CrimsonHookRequest* request);
     CrimsonHookHandle (*install_rtti_vtable_hook)(const char* mod_id, const CrimsonRttiVtableRequest* rtti_request, const CrimsonHookRequest* hook_request, CrimsonRttiVtableResult* out_rtti_result);
@@ -1812,6 +1871,53 @@ typedef struct CrimsonModMenuApiV1 {
     // 把玩家目录下的旧文件导入命名空间，overwrite 为 0 时保留已有目标
     // Import a legacy file from the player folder into the namespace, keeping an existing target when overwrite is 0
     int (*file_import_legacy)(const char* mod_id, const char* source_path, const char* target_relative, int overwrite);
+    // 同命名空间内完整复制，目标存在且不覆盖时保留目标。
+    // Copy a complete file within one namespace, preserving an existing target when overwrite is zero.
+    int (*file_copy)(const char* mod_id, const char* source_relative, const char* target_relative, int overwrite);
+    // 文档接受 UTF-8、UTF-8 BOM 或 UTF-16LE；句柄为 0 表示失败。字符串长度含结尾零，-1 表示缺失或错误。
+    // Documents accept UTF-8, UTF-8 BOM or UTF-16LE; zero handles fail. String sizes include NUL, and -1 means missing or invalid.
+    CrimsonIniHandle (*ini_parse)(const void* data, uint32_t bytes);
+    void (*ini_release)(CrimsonIniHandle document);
+    int64_t (*ini_get)(CrimsonIniHandle document, const char* section, const char* key, char* output, uint32_t capacity);
+    int (*ini_visit)(CrimsonIniHandle document, CrimsonIniVisitFn visitor, void* context);
+    int (*ini_set)(CrimsonIniHandle document, const char* section, const char* key, const char* value);
+    int (*ini_append)(CrimsonIniHandle document, const char* text_utf8, uint32_t bytes);
+    int64_t (*ini_copy_text)(CrimsonIniHandle document, char* output, uint32_t capacity);
+    // 后台线程调用；模板保留注释，事务串行读改写。返回 -1 现有内容无效、0 失败、1 无变化、2 已提交。
+    // Call on a worker; comments survive serialized transactions. Returns -1 for invalid existing content, 0 failure, 1 unchanged, 2 committed.
+    // update 为空时以模板原子恢复默认；提交失败仍保留原文件。事务句柄仅在回调内有效。
+    // A null update atomically restores the template, retaining the old file on commit failure. Transaction handles live only during the callback.
+    int (*ini_update)(const char* mod_id, const char* relative, const char* template_utf8, uint32_t template_bytes, CrimsonIniUpdateFn update, void* context);
+    int (*memory_is_readable)(const void* address, size_t bytes);
+    int (*memory_is_executable)(const void* address);
+    // 后台线程读取日志尾部；名称为空表示当前会话。最大 8 MiB，不创建日志；返回 1 成功、2 代次无变化、-1 容量不足、0 失败。
+    // Read logs on a worker; an empty name selects the current session. At most 8 MiB, without creating logs; returns 1, 2 unchanged, -1 for small buffers, or 0 on failure.
+    // out_revision 输入 UINT64_MAX 强制读取；当前会话代次相同时不访问磁盘。out_bytes 不包含结尾零。
+    // Pass UINT64_MAX in out_revision to force a read; unchanged current sessions avoid disk access. out_bytes excludes NUL.
+    int (*read_mod_log)(const char* mod_id, const char* file_name_utf8, uint32_t max_tail_bytes, char* output, uint32_t capacity, uint32_t* out_bytes, uint64_t* out_revision);
+    // 只枚举指定模组的日志，最新文件优先；回调在调用线程执行，文件名仅在回调期间有效。
+    // Enumerate only this mod's logs, newest first; callbacks run on the caller and filenames live only during each callback.
+    int (*visit_mod_logs)(const char* mod_id, CrimsonModLogVisitFn visitor, void* context);
+    // 读取物理输入，绕过菜单自身屏蔽；调用方负责前台与菜单状态门控，不产生输入事件。
+    // Read physical input past menu suppression; callers gate foreground and menu state. These functions do not generate input events.
+    int (*read_key_down)(uint32_t virtual_key);
+    // 控制器索引为 0 至 3；返回 1 已连接、0 不可用，buttons 不含扳机，reserved 必须为零。
+    // Controller indices are 0 through 3; returns 1 connected or 0 unavailable. Buttons exclude triggers and reserved must be zero.
+    int (*read_gamepad)(uint32_t controller_index, CrimsonGamepadState* state);
+    int (*memory_query)(const void* address, CrimsonMemoryRegion* region);
+    // 安全读取当前进程内存，只有全部字节复制成功才返回 1，不改变页面权限。
+    // Read this process safely, returning 1 only for a complete copy without changing page permissions.
+    int (*memory_read)(const void* source, void* destination, size_t bytes);
+    // 安装现有线程消息或低级输入 Hook；回调使用 Windows HOOKPROC 签名，线程范围由调用方指定。
+    // Install thread message or low-level input hooks using a Windows HOOKPROC callback and caller-specified thread scope.
+    void* (*windows_hook_install)(const char* mod_id, int32_t hook_id, void* callback, uint32_t thread_id);
+    // 失败保留句柄及模块引用；成功后须排空自身回调再注销模组，注销前保留回调模块引用。
+    // Failure retains ownership; after success drain callbacks before unregistering the mod, which releases retired callback module references.
+    int (*windows_hook_remove)(const char* mod_id, void* handle);
+    int (*scan_imports)(const char* module_name, CrimsonImportVisitFn visitor, void* context);
+    // 为模块附近预留 Hook 跳板空间；同一映像重复调用不会重复占用，失败不改变现有 Hook。
+    // Reserve nearby hook trampoline space once per image; failure does not change existing hooks.
+    int (*prepare_hook_memory)(const char* module_name);
 } CrimsonModMenuApiV1;
 
 #define CRIMSON_MOD_MENU_API_V1_BASE_SIZE ((uint32_t)offsetof(CrimsonModMenuApiV1, set_tab_actions))

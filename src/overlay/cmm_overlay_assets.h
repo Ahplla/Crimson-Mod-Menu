@@ -45,10 +45,10 @@ public:
     // Draw a sprite tinted with the given brush
     void DrawSpriteTinted(ID2D1RenderTarget* dc, SpriteId id, const D2D1_RECT_F& dest, ID2D1Brush* tint);
 
-    // [GameCSS] itemquickslotview2.css:474 .radial-cursor-line background-repeat repeat-x、background-size 270px 9px：
+    // [GameCSS] itemquickslotview2.css:474 .radial-cursor-line：background-repeat: repeat-x，background-size: 270px 9px。
+    // [GameCSS] itemquickslotview2.css:474 .radial-cursor-line: background-repeat: repeat-x and background-size: 270px 9px.
     // 按自然宽度裁切位图首段，用于游戏里横向平铺的指针线；naturalWidth <= 0 时绘制整张位图。
-    // [GameCSS] itemquickslotview2.css:474 .radial-cursor-line repeats along x at 270px x 9px:
-    // draw the head of the bitmap cropped to the given natural width, used for the game's tiled pointer line; naturalWidth <= 0 draws it whole.
+    // Crop the bitmap's head to the given natural width for the game's tiled pointer line; naturalWidth <= 0 draws it whole.
     void DrawBitmapHead(ID2D1RenderTarget* dc, ID2D1Bitmap* bitmap, const D2D1_RECT_F& dest,
                         float naturalWidth = 0.0f, float opacity = 1.0f);
 
@@ -58,6 +58,17 @@ public:
     // [GameCSS] templatecommon.css:1907,1912,1918：标题独立于环体缩放，背景与符文分别使用其动画透明度。
     // [GameCSS] templatecommon.css:1907,1912,1918: the header stays independent of wheel scaling; background and runes use their separate animation opacities.
     void DrawRadialHeaderChrome(ID2D1RenderTarget* dc, D2D1_POINT_2F center, float opacity, float runeOpacity);
+    // [GameHTML] keyguide.thtml:571-573,593-595；[GameCSS] templatecommon.css:355-363：
+    // [GameHTML] keyguide.thtml:571-573,593-595; [GameCSS] templatecommon.css:355-363:
+    // 普通与聚焦态使用中央 02 及两侧 01、03，按下态隐藏中央并绘制独立的 04、06 两侧底板。
+    // normal and focus use center 02 and sides 01 & 03; pressed hides center and draws separate 04 & 06 sides.
+    void DrawInteractionBubble(ID2D1RenderTarget* dc, const D2D1_RECT_F& centerPlate,
+                               const D2D1_RECT_F& leftPlate, const D2D1_RECT_F& rightPlate, bool trigger, bool focus);
+    // [GameCSS] itemquickslotview2.css:152-154：选中底板、圆环与光晕按各自尺寸和时间动画绘制。
+    // [GameCSS] itemquickslotview2.css:152-154: draw the checked plate, ring and light at their own sizes and animation times.
+    // [GameHTML] itemquickslotview2.html:285-291：焦点位于 180×54px HeaderTextWrap 内。
+    // [GameHTML] itemquickslotview2.html:285-291: focus layers sit inside the 180x54px HeaderTextWrap.
+    void DrawRadialHeaderFocus(ID2D1RenderTarget* dc, float centerX, float textBottom, ULONGLONG elapsed);
 
     // 绘制进度仪表（填充/边框/背景三色画刷）
     // Draw a progress gauge (fill/border/back brushes)
@@ -131,8 +142,8 @@ public:
     // [GameCSS] keyguide.css:319, tabbar.css:68,77,80: share original texture composition and caching, preserving RGB, masks and multiply.
     std::uint64_t NativeSurfaceBuildCount() const { return m_nativeSurfaceBuilds; }
     void DrawNativeGlow(ID2D1RenderTarget* dc, NativeGlow kind, const D2D1_RECT_F& bounds, float opacity, float maskOffsetX = 0);
-    // [GameHTML] keyguide.thtml:53-54；[GameCSS] keyguide.css:364-376：按键外围 120% 顺时针计时器。
-    // [GameHTML] keyguide.thtml:53-54; [GameCSS] keyguide.css:364-376: clockwise hold timer at 120% of the key icon.
+    // [GameHTML] keyguide.thtml:53-54；[GameCSS] keyguide.css:360-375：按键外围 120% 顺时针计时器。
+    // [GameHTML] keyguide.thtml:53-54; [GameCSS] keyguide.css:360-375: clockwise hold timer at 120% of the key icon.
     void DrawKeyProgress(ID2D1RenderTarget* dc, const D2D1_RECT_F& icon, bool pad, float progress);
 
 private:
@@ -185,6 +196,15 @@ private:
     ID2D1Bitmap* m_radialCursorPoint = nullptr;
     ID2D1Bitmap* m_radialCursorTip = nullptr;
     ID2D1Bitmap* m_radialCursorArrow = nullptr;
+    // 按层缓存普通与按下底板，默认、聚焦和按下分别选择对应纹理。
+    // Cache normal and pressed layers separately; default, focus and pressed select their matching textures.
+    std::array<std::array<ID2D1Bitmap*, 3>, 2> m_interactionBubble{};
+    // 按下态的两侧原图位图与普通态分开缓存。
+    // Pressed-side original bitmaps are cached separately from the normal state.
+    std::array<ID2D1Bitmap*, 2> m_interactionBubbleTrigger{};
+    std::array<ui::UiTexturePixels, 3> m_interactionBubbleSides{};
+    std::array<ui::UiTexturePixels, 2> m_interactionBubbleTriggerSides{};
+    ui::UiTexturePixels m_interactionBubbleCenter;
     // 页签辉光平铺位图
     // Tab-glow tile bitmap
     ID2D1Bitmap* m_tabGlowTile = nullptr;

@@ -213,6 +213,9 @@ bool Overlay::Start(HMODULE selfModule) {
         if (m_openRequested.exchange(false, std::memory_order_acq_rel) && !IsOpen()) Open();
         PrepareDialogs();
         OverlayInput::Instance().UpdateFrame();
+        // 诊断页占用曲线：每秒一次，页面不可见时回调自行跳过，不进入采样。
+        // Diagnostics usage curves: once per second; the sink itself skips sampling while its page is hidden.
+        Diagnostics::Instance().TickUsage();
         if (!IsOpen() && !IsClosing() && !ModRegistry::Instance().GetActiveDialog() &&
             !OverlayRenderer::Instance().Controller().HasDialogVisual() && !IsRadialVisible()) {
             const ULONGLONG now = GetTickCount64();

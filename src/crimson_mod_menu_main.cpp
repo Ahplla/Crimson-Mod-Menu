@@ -8,6 +8,8 @@
 #include "cmm_licenses.h"
 #include "core/cmm_config.h"
 #include "core/cmm_log.h"
+#include "core/cmm_log_export.h"
+#include "core/cmm_background_task.h"
 #include "core/cmm_mod_log.h"
 #include "core/cmm_memory_scanner.h"
 #include "overlay/hook/cmm_managed_hooks.h"
@@ -174,6 +176,30 @@ const LangText kSelfSecDiagFrame[] = {
     { "pol", "Rytm klatek" }, { "tur", "Kare zamanlaması" }, { "ara", "إيقاع الإطارات" }
 };
 
+// 占用曲线区块标题与两张曲线行的标题
+// Usage curve section title and the two curve row titles
+const LangText kSelfSecDiagUsage[] = {
+    { "eng", "Live Usage" }, { "zho-cn", "实时占用" }, { "zho-tw", "即時佔用" },
+    { "kor", "실시간 사용량" }, { "jpn", "リアルタイム使用量" }, { "ger", "Live-Auslastung" },
+    { "fre", "Utilisation en direct" }, { "spa-es", "Uso en directo" }, { "spa-mx", "Uso en directo" },
+    { "por-br", "Uso em tempo real" }, { "rus", "Текущая нагрузка" }, { "ita", "Utilizzo in tempo reale" },
+    { "pol", "Użycie na żywo" }, { "tur", "Canlı kullanım" }, { "ara", "الاستخدام المباشر" }
+};
+const LangText kSelfDiagMemoryChart[] = {
+    { "eng", "Memory & VRAM" }, { "zho-cn", "内存与显存" }, { "zho-tw", "記憶體與顯存" },
+    { "kor", "메모리 및 VRAM" }, { "jpn", "メモリと VRAM" }, { "ger", "Arbeitsspeicher & VRAM" },
+    { "fre", "Mémoire & VRAM" }, { "spa-es", "Memoria y VRAM" }, { "spa-mx", "Memoria y VRAM" },
+    { "por-br", "Memória e VRAM" }, { "rus", "Память и видеопамять" }, { "ita", "Memoria e VRAM" },
+    { "pol", "Pamięć i VRAM" }, { "tur", "Bellek ve VRAM" }, { "ara", "الذاكرة وذاكرة الفيديو" }
+};
+const LangText kSelfDiagUsageChart[] = {
+    { "eng", "CPU & GPU usage" }, { "zho-cn", "处理器与显卡占用" }, { "zho-tw", "處理器與顯示卡佔用" },
+    { "kor", "CPU 및 GPU 사용량" }, { "jpn", "CPU と GPU 使用率" }, { "ger", "CPU- & GPU-Auslastung" },
+    { "fre", "Utilisation CPU & GPU" }, { "spa-es", "Uso de CPU y GPU" }, { "spa-mx", "Uso de CPU y GPU" },
+    { "por-br", "Uso de CPU e GPU" }, { "rus", "Загрузка CPU и GPU" }, { "ita", "Uso di CPU e GPU" },
+    { "pol", "Użycie CPU i GPU" }, { "tur", "CPU ve GPU kullanımı" }, { "ara", "استخدام المعالج وكرت الرسوم" }
+};
+
 // "叠加层绘制耗时" 区块标题
 // "Overlay draw cost" section title
 const LangText kSelfSecDiagOverlay[] = {
@@ -213,6 +239,131 @@ const LangText kSelfDiagEnableDesc[] = {
     { "ara", "يأخذ عينات من إيقاع الإطارات وزمن كل نداء طبقة؛ التعطيل بلا كلفة." }
 };
 
+struct LogExportText {
+    const char* lang;
+    const char* title;
+    const char* description;
+    const char* button;
+    const char* saved;
+    const char* failed;
+    const char* empty;
+};
+
+const LogExportText kLogExportText[] = {
+    { "eng",
+      "Export logs for support",
+      "Exports all log files from the CMM folder directly to a ZIP on your Desktop.",
+      "Export",
+      "Log ZIP saved to your Desktop.",
+      "Could not export logs. Check that the Desktop is accessible and try again.",
+      "No log files found in the CMM folder." },
+    { "zho-cn",
+      "导出日志以获取支持",
+      "将 CMM 文件夹中的所有日志文件直接导出为桌面上的 ZIP 文件。",
+      "导出",
+      "日志 ZIP 已保存到桌面。",
+      "无法导出日志。请确认桌面可以访问后重试。",
+      "CMM 文件夹中没有日志文件。" },
+    { "zho-tw",
+      "匯出記錄以取得支援",
+      "將 CMM 資料夾中的所有記錄檔直接匯出為桌面上的 ZIP 檔案。",
+      "匯出",
+      "記錄 ZIP 已儲存到桌面。",
+      "無法匯出記錄。請確認桌面可存取後再試一次。",
+      "CMM 資料夾中沒有記錄檔。" },
+    { "kor",
+      "지원용 로그 내보내기",
+      "CMM 폴더의 모든 로그 파일을 바탕 화면에 ZIP 파일로 바로 내보냅니다.",
+      "내보내기",
+      "로그 ZIP 파일을 바탕 화면에 저장했습니다.",
+      "로그를 내보낼 수 없습니다. 바탕 화면에 접근할 수 있는지 확인하고 다시 시도하세요.",
+      "CMM 폴더에 로그 파일이 없습니다." },
+    { "jpn",
+      "サポート用のログをエクスポート",
+      "CMM フォルダー内のすべてのログファイルを ZIP にまとめ、デスクトップに直接保存します。",
+      "エクスポート",
+      "ログの ZIP をデスクトップに保存しました。",
+      "ログをエクスポートできませんでした。デスクトップにアクセスできることを確認し、再試行してください。",
+      "CMM フォルダーにログファイルがありません。" },
+    { "ger",
+      "Protokolle für den Support exportieren",
+      "Exportiert alle Protokolldateien aus dem CMM-Ordner direkt als ZIP-Datei auf den Desktop.",
+      "Exportieren",
+      "Die ZIP-Datei mit den Protokollen wurde auf dem Desktop gespeichert.",
+      "Die Protokolle konnten nicht exportiert werden. Prüfe den Zugriff auf den Desktop und versuche es erneut.",
+      "Im CMM-Ordner wurden keine Protokolldateien gefunden." },
+    { "fre",
+      "Exporter les journaux pour l’assistance",
+      "Exporte tous les fichiers journaux du dossier CMM directement dans un fichier ZIP sur le Bureau.",
+      "Exporter",
+      "Le fichier ZIP des journaux a été enregistré sur le Bureau.",
+      "Impossible d’exporter les journaux. Vérifiez que le Bureau est accessible, puis réessayez.",
+      "Aucun fichier journal dans le dossier CMM." },
+    { "spa-es",
+      "Exportar registros para soporte",
+      "Exporta todos los archivos de registro de la carpeta de CMM directamente a un ZIP en tu escritorio.",
+      "Exportar",
+      "El ZIP con los registros se ha guardado en el escritorio.",
+      "No se han podido exportar los registros. Comprueba que puedes acceder al escritorio e inténtalo de nuevo.",
+      "No se han encontrado archivos de registro en la carpeta de CMM." },
+    { "spa-mx",
+      "Exportar registros para soporte",
+      "Exporta todos los archivos de registro de la carpeta de CMM directamente a un ZIP en tu escritorio.",
+      "Exportar",
+      "El ZIP con los registros se guardó en el escritorio.",
+      "No se pudieron exportar los registros. Verifica que tengas acceso al escritorio y vuelve a intentarlo.",
+      "No se encontraron archivos de registro en la carpeta de CMM." },
+    { "por-br",
+      "Exportar logs para suporte",
+      "Isso exporta todos os arquivos de logs da pasta do CMM direto em um zip no seu Desktop.",
+      "Exportar",
+      "O ZIP com os logs foi salvo no Desktop.",
+      "Não foi possível exportar os logs. Confira se o Desktop está acessível e tente de novo.",
+      "Nenhum arquivo de log encontrado na pasta do CMM." },
+    { "rus",
+      "Экспорт журналов для поддержки",
+      "Экспортирует все файлы журналов из папки CMM прямо в ZIP-архив на рабочем столе.",
+      "Экспортировать",
+      "ZIP-архив с журналами сохранён на рабочем столе.",
+      "Не удалось экспортировать журналы. Проверьте доступ к рабочему столу и повторите попытку.",
+      "В папке CMM не найдено файлов журналов." },
+    { "ita",
+      "Esporta i log per l’assistenza",
+      "Esporta tutti i file di log della cartella di CMM direttamente in un archivio ZIP sul desktop.",
+      "Esporta",
+      "L’archivio ZIP dei log è stato salvato sul desktop.",
+      "Impossibile esportare i log. Verifica che il desktop sia accessibile e riprova.",
+      "Nessun file di log trovato nella cartella di CMM." },
+    { "pol",
+      "Eksportuj logi dla pomocy technicznej",
+      "Eksportuje wszystkie pliki logów z folderu CMM bezpośrednio do archiwum ZIP na pulpicie.",
+      "Eksportuj",
+      "Archiwum ZIP z logami zapisano na pulpicie.",
+      "Nie udało się wyeksportować logów. Sprawdź dostęp do pulpitu i spróbuj ponownie.",
+      "Nie znaleziono plików logów w folderze CMM." },
+    { "tur",
+      "Destek için günlükleri dışa aktar",
+      "CMM klasöründeki tüm günlük dosyalarını doğrudan masaüstünde bir ZIP dosyasına aktarır.",
+      "Dışa aktar",
+      "Günlüklerin ZIP dosyası masaüstüne kaydedildi.",
+      "Günlükler dışa aktarılamadı. Masaüstünün erişilebilir olduğunu kontrol edip tekrar deneyin.",
+      "CMM klasöründe günlük dosyası bulunamadı." },
+    { "ara",
+      "تصدير السجلات للدعم",
+      "يصدّر جميع ملفات السجل من مجلد CMM مباشرةً إلى ملف ZIP على سطح المكتب.",
+      "تصدير",
+      "تم حفظ ملف ZIP للسجلات على سطح المكتب.",
+      "تعذّر تصدير السجلات. تحقّق من إمكانية الوصول إلى سطح المكتب وحاول مجددًا.",
+      "لم يُعثر على ملفات سجل في مجلد CMM." },
+};
+
+const LogExportText& GetLogExportText(std::string_view lang) {
+    for (const auto& text : kLogExportText) {
+        if (lang == text.lang) return text;
+    }
+    return kLogExportText[0];
+}
+
 // 聚合周期与立即写出按钮
 // Aggregation period and the write-now button
 const LangText kSelfDiagPeriod[] = {
@@ -239,14 +390,6 @@ const LangText kSelfDiagPeriodDesc[] = {
     { "pol", "Co okres do dziennika trafia jedna zagregowana linia." },
     { "tur", "Her dönemde günlüğe bir toplu satır yazılır." },
     { "ara", "تُكتب سطر مجمّع واحد في السجل لكل مدة." }
-};
-const LangText kSelfDiagFlush[] = {
-    { "eng", "Write window now" }, { "zho-cn", "立即写出本窗口" }, { "zho-tw", "立即寫出本視窗" },
-    { "kor", "지금 창 기록" }, { "jpn", "この期間を今すぐ書き出す" }, { "ger", "Intervall jetzt schreiben" },
-    { "fre", "Écrire la fenêtre maintenant" }, { "spa-es", "Escribir la ventana ahora" },
-    { "spa-mx", "Escribir la ventana ahora" }, { "por-br", "Gravar a janela agora" },
-    { "rus", "Записать окно сейчас" }, { "ita", "Scrivi la finestra adesso" },
-    { "pol", "Zapisz okno teraz" }, { "tur", "Dönemi şimdi yaz" }, { "ara", "اكتب النافذة الآن" }
 };
 
 // 两张图表的行标题
@@ -286,8 +429,8 @@ const LangText kSelfDiagNoLayers[] = {
     { "ara", "لا تُرسم أي طبقة مود نشطة حالياً، لذا لا يوجد منحنى كلفة." }
 };
 
-// 环境表标题与两列表头
-// Environment section title and both column headers
+// 环境区块标题
+// Environment section title
 const LangText kSelfDiagEnvironmentTitle[] = {
     { "eng", "Environment" }, { "zho-cn", "环境" }, { "zho-tw", "環境" },
     { "kor", "환경" }, { "jpn", "環境" }, { "ger", "Umgebung" },
@@ -295,19 +438,17 @@ const LangText kSelfDiagEnvironmentTitle[] = {
     { "por-br", "Ambiente" }, { "rus", "Окружение" }, { "ita", "Ambiente" },
     { "pol", "Środowisko" }, { "tur", "Ortam" }, { "ara", "البيئة" }
 };
-const LangText kSelfDiagEnvKeyColumn[] = {
-    { "eng", "Item" }, { "zho-cn", "项目" }, { "zho-tw", "項目" },
-    { "kor", "항목" }, { "jpn", "項目" }, { "ger", "Eintrag" },
-    { "fre", "Élément" }, { "spa-es", "Elemento" }, { "spa-mx", "Elemento" },
-    { "por-br", "Item" }, { "rus", "Параметр" }, { "ita", "Voce" },
-    { "pol", "Pozycja" }, { "tur", "Öğe" }, { "ara", "العنصر" }
-};
-const LangText kSelfDiagEnvValueColumn[] = {
-    { "eng", "Value" }, { "zho-cn", "数值" }, { "zho-tw", "數值" },
-    { "kor", "값" }, { "jpn", "値" }, { "ger", "Wert" },
-    { "fre", "Valeur" }, { "spa-es", "Valor" }, { "spa-mx", "Valor" },
-    { "por-br", "Valor" }, { "rus", "Значение" }, { "ita", "Valore" },
-    { "pol", "Wartość" }, { "tur", "Değer" }, { "ara", "القيمة" }
+
+// 环境信息行的设置键，顺序与逐行数据一致
+// Setting keys of the environment rows, ordered to match the row data
+// 内存、显存与聚合周期已经移出本页：前两者改为页首的实时曲线，周期选项移入常规设置。
+// Memory, VRAM and the aggregation period left this page: the first two became live curves at the top and the period moved
+// into the general settings.
+const char* const kSelfDiagEnvKeys[] = {
+    "Diagnostics.Env.Version", "Diagnostics.Env.Game", "Diagnostics.Env.Renderer",
+    "Diagnostics.Env.Presented", "Diagnostics.Env.Display", "Diagnostics.Env.Gpu",
+    "Diagnostics.Env.Cpu", "Diagnostics.Env.Windows", "Diagnostics.Env.Language",
+    "Diagnostics.Env.Mods", "Diagnostics.Env.Config", "Diagnostics.Env.Log"
 };
 
 // "叠加层管理" 区块标题的多语言表
@@ -421,21 +562,21 @@ const LangText kSelfToastsTitle[] = {
 // Toast 文案描述实际通知行为，不限制为屏幕角落。
 // Toast help describes notification behavior without restricting it to a screen corner.
 const LangText kSelfToastsDesc[] = {
-    {"eng","Allow mods to display Toast messages during gameplay without capturing input."},
-    {"zho-cn","允许模组在游戏中显示 Toast 通知，不占用输入。"},
-    {"zho-tw","允許模組在遊戲中顯示 Toast 通知，不佔用輸入。"},
-    {"kor","입력을 가로채지 않고 게임 중 모드 Toast 알림을 표시합니다."},
-    {"jpn","入力を奪わずに、プレイ中の Mod Toast 通知を表示します。"},
-    {"ger","Mods dürfen während des Spiels Toast-Meldungen anzeigen, ohne Eingaben abzufangen."},
-    {"fre","Autoriser les messages Toast des mods pendant le jeu sans capturer les commandes."},
-    {"spa-es","Permitir mensajes Toast de mods durante el juego sin capturar los controles."},
-    {"spa-mx","Permitir mensajes Toast de mods durante el juego sin capturar los controles."},
-    {"por-br","Permitir mensagens Toast de mods durante o jogo sem capturar os controles."},
-    {"rus","Разрешить уведомления Toast от модов во время игры без перехвата управления."},
-    {"ita","Consenti ai mod di mostrare messaggi Toast durante il gioco senza acquisire i comandi."},
-    {"pol","Zezwalaj na komunikaty Toast modów podczas gry bez przechwytywania sterowania."},
-    {"tur","Modların oyun sırasında girişleri engellemeden Toast mesajları göstermesine izin verir."},
-    {"ara","السماح للتعديلات بعرض إشعارات Toast أثناء اللعب دون اعتراض الإدخال."}
+    {"eng","Allow mods to display toast notifications during gameplay without capturing input."},
+    {"zho-cn","允许模组在游戏中显示浮动通知，不占用输入。"},
+    {"zho-tw","允許模組在遊戲中顯示浮動通知，不佔用輸入。"},
+    {"kor","입력을 가로채지 않고 게임 중 모드 알림을 표시합니다."},
+    {"jpn","入力を奪わずに、プレイ中の Mod 通知を表示します。"},
+    {"ger","Mods dürfen während des Spiels Kurzmitteilungen anzeigen, ohne Eingaben abzufangen."},
+    {"fre","Autoriser les notifications éphémères des mods pendant le jeu sans capturer les commandes."},
+    {"spa-es","Permitir mensajes emergentes de mods durante el juego sin capturar los controles."},
+    {"spa-mx","Permitir mensajes emergentes de mods durante el juego sin capturar los controles."},
+    {"por-br","Permitir mensagens instantâneas de mods durante o jogo sem capturar os controles."},
+    {"rus","Разрешить всплывающие уведомления модов во время игры без перехвата управления."},
+    {"ita","Consenti ai mod di mostrare messaggi temporanei durante il gioco senza acquisire i comandi."},
+    {"pol","Zezwalaj na komunikaty modów podczas gry bez przechwytywania sterowania."},
+    {"tur","Modların oyun sırasında girişleri engellemeden anlık bildirim göstermesine izin verir."},
+    {"ara","السماح للتعديلات بعرض إشعارات منبثقة أثناء اللعب دون اعتراض الإدخال."}
 };
 
 // "强制显示手柄界面" 设置项标题与描述的多语言表
@@ -909,7 +1050,7 @@ int SelfGetTabContent(const char* tab_key, const char* lang_code, CrimsonModTabC
         static thread_local CrimsonModSettingItem s_persist_items[3];
         static thread_local CrimsonModSettingItem s_test_items[3];
         static thread_local CrimsonModSettingItem s_toast_items[1];
-        static thread_local CrimsonModSettingItem s_diag_items[1];
+        static thread_local CrimsonModSettingItem s_diag_items[3];
         static thread_local CrimsonModSection s_sections[8];
         static thread_local CrimsonModSettingItem s_appearance_items[3];
 
@@ -1223,11 +1364,23 @@ int SelfGetTabContent(const char* tab_key, const char* lang_code, CrimsonModTabC
             false,
             PickByLang(lang_code, kSelfDiagEnableDesc, std::size(kSelfDiagEnableDesc), kSelfDiagEnableDesc[0].text));
         s_diag_items[0].current_value = crimson::Value(cfg.diagnostics_enabled);
+        // 聚合周期与开关同在此页：默认 60 秒写一行汇总日志，只有打开诊断页时占用曲线才按秒刷新。
+        // The aggregation period sits beside the switch: one summary line every 60 seconds by default, and the usage curves
+        // refresh every second only while the diagnostics page is open.
+        s_diag_items[1] = crimson::IntSlider(
+            "Diagnostics.PeriodSeconds",
+            PickByLang(lang_code, kSelfDiagPeriod, std::size(kSelfDiagPeriod), kSelfDiagPeriod[0].text),
+            60, 10, 600, 10, "%d",
+            PickByLang(lang_code, kSelfDiagPeriodDesc, std::size(kSelfDiagPeriodDesc), kSelfDiagPeriodDesc[0].text));
+        s_diag_items[1].current_value = crimson::Value(static_cast<int>(cfg.diagnostics_period_seconds));
+        const auto& exportText = GetLogExportText(lang_code ? lang_code : "eng");
+        s_diag_items[2] = crimson::Button("Diagnostics.ExportLogs", exportText.title,
+            exportText.button, exportText.description);
         s_sections[7] = {
             "sec_self_diagnostics",
             PickByLang(lang_code, kSelfSecDiagPerformance, std::size(kSelfSecDiagPerformance), kSelfSecDiagPerformance[0].text),
             s_diag_items,
-            1
+            3
         };
         out_content->sections = s_sections;
         out_content->section_count = 8;
@@ -1301,19 +1454,22 @@ int SelfGetTabContent(const char* tab_key, const char* lang_code, CrimsonModTabC
         return 1;
     }
 
-    // "Diagnostics" 页：聚合周期与立即写出、帧率/帧时间图表、逐层耗时图表与环境配置表
-    // "Diagnostics" page: aggregation period and write-now, frame-rate and frame-time charts, per-layer cost charts and the environment table
+    // "Diagnostics" 页：聚合周期、帧率/帧时间图表、逐层耗时图表与环境信息行
+    // "Diagnostics" page: aggregation period, frame-rate and frame-time charts, per-layer cost charts and environment information rows
     if (std::strcmp(tab_key, "Diagnostics") == 0) {
-        static thread_local CrimsonModSettingItem s_perf_items[2];
+        static thread_local CrimsonModSettingItem s_usage_items[2];
         static thread_local CrimsonModSettingItem s_frame_items[2];
-        static thread_local CrimsonModSettingItem s_env_items[1];
-        static thread_local CrimsonModSection s_sections[4];
+        static thread_local std::vector<CrimsonModSettingItem> s_env_items;
+        // 配置文件与日志文件各自成组，每组只有一行路径。
+        // The config file and the log file each become their own group holding a single path row.
+        static thread_local CrimsonModSettingItem s_file_items[2];
+        static thread_local CrimsonModSection s_sections[6];
         static thread_local std::vector<CrimsonModSettingItem> s_layer_items;
         static thread_local std::vector<std::string> s_layer_keys;
         static thread_local std::vector<std::string> s_layer_titles;
-        static thread_local std::vector<std::string> s_table_cells;
-        static thread_local std::vector<const char*> s_table_cell_ptrs;
-        static const char* s_table_headers[2]{};
+        // 环境信息行的数值文本，按行顺序存放，指针在全部写入后才取用以免重新分配
+        // Value text of the environment rows, kept in row order; pointers are taken after every push so reallocation cannot invalidate them
+        static thread_local std::vector<std::string> s_env_values;
         // 图表配置只在缺失时挂接一次：重新 Set 会清空已有采样，曲线不应因翻页而重来。
         // Chart configs are attached once when missing: re-running Set would clear existing samples, so the curves must not restart just because the page was rebuilt.
         static thread_local CrimsonChartSeries s_fps_series{};
@@ -1322,6 +1478,12 @@ int SelfGetTabContent(const char* tab_key, const char* lang_code, CrimsonModTabC
         static thread_local CrimsonChart s_ms_chart{};
         static thread_local CrimsonChartSeries s_layer_series{};
         static thread_local CrimsonChart s_layer_chart{};
+        // 页首两张占用曲线：内存与显存共用 GiB 轴，CPU 与 GPU 共用百分比轴。
+        // The two usage curves at the top: memory and VRAM share a GiB axis, CPU and GPU share a percentage axis.
+        static thread_local CrimsonChartSeries s_memory_series[4]{};
+        static thread_local CrimsonChartSeries s_usage_series[4]{};
+        static thread_local CrimsonChart s_memory_chart{};
+        static thread_local CrimsonChart s_usage_chart{};
 
         const auto cfg = cmm::HostConfigStore::Instance().GetSnapshot();
         auto& diag = cmm::Diagnostics::Instance();
@@ -1357,6 +1519,56 @@ int SelfGetTabContent(const char* tab_key, const char* lang_code, CrimsonModTabC
             s_ms_chart.series = s_ms_series;
             s_ms_chart.series_count = 2;
             charts.Set(kSelfModId, "Diagnostics", "Diagnostics.MsChart", &s_ms_chart, layout_changed);
+        }
+
+        // 占用曲线只在诊断页可见时按秒推送，因此这里只挂接配置，采样由注册的占用回调完成。
+        // The usage curves are pushed once per second only while this page is visible, so only their configuration is
+        // attached here and the registered usage sink produces the samples.
+        if (!charts.Find(kSelfModId, "Diagnostics", "Diagnostics.MemoryChart")) {
+            // 四条曲线：整机内存与显存，加上游戏进程自己的内存与显存。
+            // Four series: machine-wide memory and VRAM plus the game process's own share of each.
+            s_memory_series[0].label = "RAM";
+            s_memory_series[0].capacity = 120;
+            s_memory_series[1].label = "VRAM";
+            s_memory_series[1].capacity = 120;
+            s_memory_series[2].label = "Game RAM";
+            s_memory_series[2].capacity = 120;
+            s_memory_series[3].label = "Game VRAM";
+            s_memory_series[3].capacity = 120;
+            s_memory_chart.struct_size = sizeof(CrimsonChart);
+            s_memory_chart.kind = CRIMSON_CHART_LINE;
+            s_memory_chart.flags = CRIMSON_CHART_FIXED_Y_MIN;
+            // 图例从两条增到四条，行高随之加一，避免图表区被压成细条。
+            // The legend grew from two entries to four, so the row gets one more line to keep the plot from collapsing.
+            s_memory_chart.height_rows = 4;
+            s_memory_chart.y_min = 0.0f;
+            s_memory_chart.value_format = "%.1f GiB";
+            s_memory_chart.series = s_memory_series;
+            s_memory_chart.series_count = 4;
+            charts.Set(kSelfModId, "Diagnostics", "Diagnostics.MemoryChart", &s_memory_chart, layout_changed);
+        }
+        if (!charts.Find(kSelfModId, "Diagnostics", "Diagnostics.UsageChart")) {
+            // 四条曲线：整机 CPU 与 GPU，加上游戏进程自己的 CPU 与 GPU（进程 CPU 已按核心数折算成整机比例）。
+            // Four series: machine-wide CPU and GPU plus the game process's own shares (its CPU is scaled to the whole
+            // machine, so both CPU curves share one axis).
+            s_usage_series[0].label = "CPU";
+            s_usage_series[0].capacity = 120;
+            s_usage_series[1].label = "GPU";
+            s_usage_series[1].capacity = 120;
+            s_usage_series[2].label = "Game CPU";
+            s_usage_series[2].capacity = 120;
+            s_usage_series[3].label = "Game GPU";
+            s_usage_series[3].capacity = 120;
+            s_usage_chart.struct_size = sizeof(CrimsonChart);
+            s_usage_chart.kind = CRIMSON_CHART_LINE;
+            s_usage_chart.flags = CRIMSON_CHART_FIXED_Y_MIN | CRIMSON_CHART_FIXED_Y_MAX;
+            s_usage_chart.height_rows = 4;
+            s_usage_chart.y_min = 0.0f;
+            s_usage_chart.y_max = 100.0f;
+            s_usage_chart.value_format = "%.0f%%";
+            s_usage_chart.series = s_usage_series;
+            s_usage_chart.series_count = 4;
+            charts.Set(kSelfModId, "Diagnostics", "Diagnostics.UsageChart", &s_usage_chart, layout_changed);
         }
 
         // 每层一行图表：按已注册图层生成，渲染线程推送采样，没有采样的图层也会出现。
@@ -1415,66 +1627,75 @@ int SelfGetTabContent(const char* tab_key, const char* lang_code, CrimsonModTabC
         const std::string logPath = WideToUtf8(cmm::GetLogFilePath());
 
         const auto& text = cmm::GetDiagnosticsText(lang_code ? lang_code : "eng");
-        s_table_cells.clear();
-        const auto addRow = [&](const std::string& label, const std::string& value) {
-            s_table_cells.push_back(label);
-            s_table_cells.push_back(value);
-        };
-        addRow(text.labels[0], std::format("{} & API {} B", CRIMSON_MOD_MENU_VERSION_STRING, sizeof(CrimsonModMenuApiV1)));
-        addRow(text.labels[1], env.game_exe.empty() ? std::string("--") : std::format("{} {}", env.game_exe, env.game_version));
-        addRow(text.labels[2], backend.bound
-            ? std::format("{} {}x{} & {} {} & {} {:.0f} nits", backend.d3d12 ? "D3D12" : "D3D11",
-                          backend.width, backend.height, text.color_mode, backend.color_mode,
-                          text.reference_white, backend.paper_white_nits)
+        // 环境信息逐项成行：内存与显存已移到页首曲线，这里只保留不可量化的文字事实。
+        // The environment entries become one row each: memory and VRAM moved to the curves at the top of the page, so only
+        // text facts remain here.
+        s_env_values.clear();
+        s_env_values.reserve(12);
+        s_env_values.push_back(std::format("{} & API {} B", CRIMSON_MOD_MENU_VERSION_STRING, sizeof(CrimsonModMenuApiV1)));
+        s_env_values.push_back(env.game_exe.empty() ? std::string("--") : std::format("{} {}", env.game_exe, env.game_version));
+        // 渲染器行用技术短名描述色彩模式，单行即可读，不依赖右栏截断。
+        // The renderer row names the colour mode with its technical short form so one line stays readable without truncation.
+        const char* colorModeName = backend.color_mode == 1 ? "scRGB" : backend.color_mode == 2 ? "HDR10" : "SDR";
+        s_env_values.push_back(backend.bound
+            ? std::format("{} {}x{} & {} & {:.0f} nits", backend.d3d12 ? "D3D12" : "D3D11",
+                          backend.width, backend.height, colorModeName, backend.paper_white_nits)
             : std::string(text.disconnected));
-        addRow(text.labels[3], std::to_string(frameIndex));
-        addRow(text.labels[4], env.display_width
+        s_env_values.push_back(std::to_string(frameIndex));
+        s_env_values.push_back(env.display_width
             ? std::format("{}x{}@{} Hz", env.display_width, env.display_height, env.display_refresh_hz)
             : std::string("--"));
-        addRow(text.labels[5], env.gpu.empty() ? std::string("--") : std::format("{}  {} MiB", env.gpu, env.vram_mib));
-        addRow(text.labels[6], env.cpu.empty() ? std::string("--") : env.cpu);
-        addRow(text.labels[7], std::format("{} MiB {} & {} MiB {}", env.ram_available_mib, text.available, env.ram_total_mib, text.total));
-        addRow(text.labels[8], env.windows_version.empty() ? std::string("--") : env.windows_version);
-        addRow(text.labels[9], (lang_code && lang_code[0]) ? lang_code : "eng");
-        addRow(text.labels[10], std::format("{} {} & {} {}",
-                                   cmm::ModRegistry::Instance().GetModCount(), text.mods, drawnLayerCount, text.layers));
-        addRow(text.labels[11], std::format("{} s", cfg.diagnostics_period_seconds));
-        addRow(text.labels[12], configPath.empty() ? std::string("--") : configPath);
-        addRow(text.labels[13], logPath.empty() ? std::string("--") : logPath);
+        s_env_values.push_back(env.gpu.empty() ? std::string("--") : env.gpu);
+        s_env_values.push_back(env.cpu.empty() ? std::string("--") : env.cpu);
+        s_env_values.push_back(env.windows_version.empty() ? std::string("--") : env.windows_version);
+        // 语言行分别报告游戏语言与 Windows 语言，两者不一致时一眼可见。
+        // The language row reports the game language and the Windows language separately, so a mismatch is obvious at once.
+        const std::string gameLanguage = cmm::I18nManager::DetectGameLanguageCode();
+        const std::string windowsLanguage = cmm::I18nManager::ResolveSystemLanguageCode();
+        s_env_values.push_back(std::format("{} {} & {} {}",
+            text.labels[1], gameLanguage.empty() ? std::string("--") : gameLanguage,
+            text.labels[8], windowsLanguage.empty() ? std::string("--") : windowsLanguage));
+        s_env_values.push_back(std::format("{} {} & {} {}", cmm::ModRegistry::Instance().GetModCount(), text.mods,
+                                           drawnLayerCount, text.layers));
+        s_env_values.push_back(configPath.empty() ? std::string("--") : configPath);
+        s_env_values.push_back(logPath.empty() ? std::string("--") : logPath);
 
-        s_table_cell_ptrs.clear();
-        s_table_cell_ptrs.reserve(s_table_cells.size());
-        for (const auto& cell : s_table_cells) s_table_cell_ptrs.push_back(cell.c_str());
-        s_table_headers[0] = PickByLang(lang_code, kSelfDiagEnvKeyColumn, std::size(kSelfDiagEnvKeyColumn),
-                                        kSelfDiagEnvKeyColumn[0].text);
-        s_table_headers[1] = PickByLang(lang_code, kSelfDiagEnvValueColumn, std::size(kSelfDiagEnvValueColumn),
-                                        kSelfDiagEnvValueColumn[0].text);
-        s_env_items[0] = crimson::Item(
-            CRIMSON_CONTROL_TABLE,
-            "Diagnostics.Environment",
-            PickByLang(lang_code, kSelfDiagEnvironmentTitle, std::size(kSelfDiagEnvironmentTitle),
-                       kSelfDiagEnvironmentTitle[0].text),
-            crimson::Value(""));
-        s_env_items[0].read_only = 1;
-        s_env_items[0].constraints.table_headers = s_table_headers;
-        s_env_items[0].constraints.table_column_count = 2;
-        s_env_items[0].constraints.table_cells = s_table_cell_ptrs.data();
-        s_env_items[0].constraints.table_row_count = static_cast<uint32_t>(s_table_cells.size() / 2);
+        s_env_items.clear();
+        s_env_items.reserve(s_env_values.size());
+        // 文字类信息行：标题在左、数值在右；这些行只陈述事实，使用无圆点的纯文字徽章，避免每行多出一个点。
+        // Text information rows put the title on the left and the value on the right; they only state facts, so a plain
+        // badge without the status dot keeps every row free of an extra dot.
+        const auto addBadge = [&](const char* key, const char* title, std::size_t value_index) {
+            auto item = crimson::Item(CRIMSON_CONTROL_STATUS_BADGE, key, title,
+                                      crimson::Value(s_env_values[value_index].c_str()));
+            item.read_only = 1;
+            item.constraints.status_tone = CRIMSON_STATUS_PLAIN;
+            s_env_items.push_back(item);
+        };
+        addBadge(kSelfDiagEnvKeys[0], text.labels[0], 0);
+        addBadge(kSelfDiagEnvKeys[1], text.labels[1], 1);
+        addBadge(kSelfDiagEnvKeys[2], text.labels[2], 2);
+        addBadge(kSelfDiagEnvKeys[3], text.labels[3], 3);
+        addBadge(kSelfDiagEnvKeys[4], text.labels[4], 4);
+        addBadge(kSelfDiagEnvKeys[5], text.labels[5], 5);
+        addBadge(kSelfDiagEnvKeys[6], text.labels[6], 6);
+        addBadge(kSelfDiagEnvKeys[7], text.labels[8], 7);
+        addBadge(kSelfDiagEnvKeys[8], text.labels[9], 8);
+        addBadge(kSelfDiagEnvKeys[9], text.labels[10], 9);
+        // 配置文件与日志文件的路径移出环境组，各自成组：组名说明文件种类，组内只放路径本身。
+        // The config and log paths leave the environment group and each get their own group: the header names the file
+        // kind and the group contains the path alone.
+        s_file_items[0] = crimson::LongText(kSelfDiagEnvKeys[10], "", s_env_values[10].c_str());
+        s_file_items[1] = crimson::LongText(kSelfDiagEnvKeys[11], "", s_env_values[11].c_str());
 
-        s_perf_items[0] = crimson::IntSlider(
-            "Diagnostics.PeriodSeconds",
-            PickByLang(lang_code, kSelfDiagPeriod, std::size(kSelfDiagPeriod), kSelfDiagPeriod[0].text),
-            60, 10, 600, 10, "%d",
-            PickByLang(lang_code, kSelfDiagPeriodDesc, std::size(kSelfDiagPeriodDesc), kSelfDiagPeriodDesc[0].text));
-        s_perf_items[0].current_value = crimson::Value(static_cast<int>(cfg.diagnostics_period_seconds));
-        const char* const flushLabel = PickByLang(
-            lang_code, kSelfDiagFlush, std::size(kSelfDiagFlush), kSelfDiagFlush[0].text);
-        s_perf_items[1] = crimson::Button(
-            "Diagnostics.Flush",
-            flushLabel,
-            flushLabel,
-            PickByLang(lang_code, kSelfDiagPeriodDesc, std::size(kSelfDiagPeriodDesc), kSelfDiagPeriodDesc[0].text));
-
+        s_usage_items[0] = crimson::LongText(
+            "Diagnostics.MemoryChart",
+            PickByLang(lang_code, kSelfDiagMemoryChart, std::size(kSelfDiagMemoryChart), kSelfDiagMemoryChart[0].text),
+            "");
+        s_usage_items[1] = crimson::LongText(
+            "Diagnostics.UsageChart",
+            PickByLang(lang_code, kSelfDiagUsageChart, std::size(kSelfDiagUsageChart), kSelfDiagUsageChart[0].text),
+            "");
         s_frame_items[0] = crimson::LongText(
             "Diagnostics.FpsChart",
             PickByLang(lang_code, kSelfDiagFpsChart, std::size(kSelfDiagFpsChart), kSelfDiagFpsChart[0].text),
@@ -1485,9 +1706,9 @@ int SelfGetTabContent(const char* tab_key, const char* lang_code, CrimsonModTabC
             "");
 
         s_sections[0] = {
-            "sec_self_diag_performance",
-            PickByLang(lang_code, kSelfSecDiagPerformance, std::size(kSelfSecDiagPerformance), kSelfSecDiagPerformance[0].text),
-            s_perf_items,
+            "sec_self_diag_usage",
+            PickByLang(lang_code, kSelfSecDiagUsage, std::size(kSelfSecDiagUsage), kSelfSecDiagUsage[0].text),
+            s_usage_items,
             2
         };
         s_sections[1] = {
@@ -1506,11 +1727,23 @@ int SelfGetTabContent(const char* tab_key, const char* lang_code, CrimsonModTabC
             "sec_self_diag_environment",
             PickByLang(lang_code, kSelfDiagEnvironmentTitle, std::size(kSelfDiagEnvironmentTitle),
                        kSelfDiagEnvironmentTitle[0].text),
-            s_env_items,
+            s_env_items.data(),
+            static_cast<uint32_t>(s_env_items.size())
+        };
+        s_sections[4] = {
+            "sec_self_diag_config",
+            text.labels[12],
+            &s_file_items[0],
+            1
+        };
+        s_sections[5] = {
+            "sec_self_diag_log",
+            text.labels[13],
+            &s_file_items[1],
             1
         };
         out_content->sections = s_sections;
-        out_content->section_count = 4;
+        out_content->section_count = 6;
         return 1;
     }
 
@@ -1734,15 +1967,47 @@ void SelfOnSettingChanged(const char*, const char* key, const CrimsonSettingValu
     }
 }
 
+void ShowLogExportResult(cmm::LogExportResult result) {
+    const auto& text = GetLogExportText(cmm::I18nManager::Instance().GetActiveLanguage());
+    const char* message = text.failed;
+    switch (result) {
+        case cmm::LogExportResult::Saved:
+            cmm::LogInfo("Support log export completed");
+            message = text.saved;
+            break;
+        case cmm::LogExportResult::Empty:
+            cmm::LogInfo("Support log export found no log files");
+            message = text.empty;
+            break;
+        case cmm::LogExportResult::Failed:
+            cmm::LogWarn("Support log export failed");
+            break;
+    }
+    CrimsonToast toast{};
+    toast.struct_size = sizeof(toast);
+    toast.style = CRIMSON_TOAST_SHORT;
+    toast.duration_ms = 5000;
+    toast.message = message;
+    cmm::ModRegistry::Instance().ShowToast(kSelfModId, &toast);
+}
+
 // 关于页外链按钮回调：在后台浏览器线程异步打开仓库、作者主页、Wiki 与 Discord。
 // About-page link button callback: opens repository, author profile, Wiki, and Discord asynchronously on the browser thread.
 void SelfOnButtonClicked(const char* tab_key, const char* key, void*) {
     if (!tab_key || !key) return;
-    // 诊断页：立即输出一次聚合窗口，便于对照游戏内正在发生的问题
-    // Diagnostics page: emit the current aggregation window immediately for comparing against what just happened in game
-    if (std::strcmp(tab_key, "Diagnostics") == 0) {
-        if (std::strcmp(key, "Diagnostics.Flush") == 0) {
-            cmm::Diagnostics::Instance().FlushAggregate("manual");
+    if (std::strcmp(tab_key, "General") == 0 && std::strcmp(key, "Diagnostics.ExportLogs") == 0) {
+        const auto lane = cmm::BackgroundLane::LogExport;
+        if (!cmm::IsBackgroundLaneBusy(lane) &&
+            !cmm::RunBackgroundTask(lane, cmm::BackgroundApartment::Mta, [module = g_self_module](bool) {
+                auto result = cmm::LogExportResult::Failed;
+                try {
+                    result = cmm::ExportSupportLogs(module);
+                } catch (...) {
+                    // Present the same failure message for path and allocation errors.
+                }
+                ShowLogExportResult(result);
+            })) {
+            ShowLogExportResult(cmm::LogExportResult::Failed);
         }
         return;
     }
@@ -1831,6 +2096,36 @@ void RegisterMenu() {
         key += ':';
         key += layer_id ? layer_id : "";
         cmm::ChartStore::Instance().Push(kSelfModId, "Diagnostics", key, 0, milliseconds);
+    });
+
+    // 占用曲线的采样：只在菜单打开且诊断页可见时按秒推送内存/显存与 CPU/GPU，其余时间不读性能计数器。
+    // Usage curve sampling: memory/VRAM and CPU/GPU are pushed once per second only while the menu is open on the
+    // diagnostics page, so the performance counters stay idle the rest of the time.
+    cmm::Diagnostics::Instance().SetUsageSink([] {
+        if (!cmm::Overlay::Instance().IsOpen() ||
+            !cmm::ModRegistry::Instance().IsTabVisible(kSelfModId, "Diagnostics")) return;
+        auto& charts = cmm::ChartStore::Instance();
+        const auto& memory = cmm::GetLiveMemoryUsage();
+        // 图表轴为 GiB，因此 MiB 读数在这里换算，避免把大数字塞进曲线标签。
+        // The chart axis is GiB, so MiB readings are converted here instead of pushing huge numbers into the labels.
+        constexpr float kMibPerGib = 1024.0f;
+        charts.Push(kSelfModId, "Diagnostics", "Diagnostics.MemoryChart", 0,
+                    static_cast<float>(memory.ram_used_mib) / kMibPerGib);
+        charts.Push(kSelfModId, "Diagnostics", "Diagnostics.MemoryChart", 1,
+                    static_cast<float>(memory.vram_used_mib) / kMibPerGib);
+        charts.Push(kSelfModId, "Diagnostics", "Diagnostics.MemoryChart", 2,
+                    static_cast<float>(memory.process_ram_used_mib) / kMibPerGib);
+        charts.Push(kSelfModId, "Diagnostics", "Diagnostics.MemoryChart", 3,
+                    static_cast<float>(memory.process_vram_used_mib) / kMibPerGib);
+        const auto& usage = cmm::GetLiveUsage();
+        if (usage.cpu_available)
+            charts.Push(kSelfModId, "Diagnostics", "Diagnostics.UsageChart", 0, usage.cpu_percent);
+        if (usage.gpu_available)
+            charts.Push(kSelfModId, "Diagnostics", "Diagnostics.UsageChart", 1, usage.gpu_percent);
+        if (usage.process_cpu_available)
+            charts.Push(kSelfModId, "Diagnostics", "Diagnostics.UsageChart", 2, usage.process_cpu_percent);
+        if (usage.process_gpu_available)
+            charts.Push(kSelfModId, "Diagnostics", "Diagnostics.UsageChart", 3, usage.process_gpu_percent);
     });
 
     // 启动 DXGI Present 叠加层；失败只记录警告，不致命

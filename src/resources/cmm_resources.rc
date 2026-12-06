@@ -28,9 +28,10 @@ IDR_TEX_DIAG_BAND        RCDATA "textures/tex_diag_band.webp"
 ; [GameCSS] gamecommon.css:949-960; [GameMaterial] uimaterialparameters.xml:2: retain all four channels and sample green at runtime.
 IDR_TEX_MATERIAL_NOISE_COMMON RCDATA "textures/material_noise_common.webp"
 
-; 原创透明功能贴图；[GameCSS] keyguide.css:96 与 settingsview.css:40-45 为风格参考。
-; Original transparent function textures; [GameCSS] keyguide.css:96 and settingsview.css:40-45 are style references.
+; 原创透明功能贴图；[GameCSS] templatecommon.css:364 与 settingsview.css:40-45 为尺度及配色参考。
+; Original transparent function textures; [GameCSS] templatecommon.css:364 and settingsview.css:40-45 are sizing and color references.
 IDR_TEX_FUNCTION_ICONS RCDATA "textures/cmm_function_icons.webp"
+IDR_TEX_KEYBOARD_ICONS RCDATA "textures/cmm_keyboard_icons.webp"
 ; [GameCSS] tabbar.css:80：原生聚焦光晕图集。
 ; [GameCSS] tabbar.css:80: native focus-light atlas.
 IDR_TEX_ITEMQUICKSLOT_03 RCDATA "textures/cd_hud_itemquickslot_03.webp"
@@ -66,3 +67,7 @@ IDR_TEX_TOOLTIP_DECOLINE RCDATA "textures/cd_tooltip_decoline_00.webp"
 ; [GameCSS] templatecommon.css:1893：轮盘环底暗盘
 ; [GameCSS] templatecommon.css:1893: the ring wash behind the wheel, copyright Pearl Abyss.
 IDR_TEX_ITEMQUICKSLOT_WASH RCDATA "textures/cd_hud_itemquickslot_bg_00.webp"
+
+; [GameXML] texture/cd_uitexture_interaction_00.xml:1-6：交互气泡普通与按下态底板的整页原图
+; [GameXML] texture/cd_uitexture_interaction_00.xml:1-6: whole page containing the normal and pressed interaction-bubble plates
+IDR_TEX_INTERACTION_00 RCDATA "textures/cd_uitexture_interaction_00.webp"

@@ -77,14 +77,17 @@ log_mod_message enqueues formatted lines onto a bounded host background writer s
 
 ## Performance diagnostics in the host log
 
-With [Diagnostics Performance](Configuration.md) enabled, the host appends one aggregated summary per window to its session log, followed by one line per overlay layer that ran in that window:
+With [Diagnostics Performance](Configuration.md) enabled, the host appends one aggregated summary per window to its session log, one memory and utilisation sample, and one line per overlay layer that ran in that window:
 
 ```text
 [2026-12-04T14:31:00.002Z] [INFO] diag_window reason=period period_s=60 presented=7401 frames=7401 avg_fps=123.4 min_fps=96.1 max_fps=144.0 avg_ms=8.10 max_ms=10.41 overlays=2
+[2026-12-04T14:31:00.002Z] [INFO] diag_usage reason=period ram_mib=14820 vram_mib=9260 game_ram_mib=9312 game_vram_mib=8744 cpu_pct=41.2 gpu_pct=97.0 game_cpu_pct=23.5 game_gpu_pct=81.0
 [2026-12-04T14:31:00.002Z] [INFO] diag_overlay mod=CrimsonRoute layer=map calls=7401 last_ms=0.412 min_ms=0.180 p50_ms=0.290 p95_ms=0.640 max_ms=3.900
 ```
 
-reason is period for a scheduled window and manual when the player pressed Write window now on the Diagnostics tab. presented is the last presented frame index, frames counts the sampled frames, avg_fps, min_fps, max_fps, avg_ms, and max_ms describe the same window, and overlays counts the layers reported on the following lines. Each diag_overlay line names the mod and layer and reports callback count with last, minimum, median, p95, and maximum callback time in milliseconds.
+reason is period for a scheduled window. presented is the last presented frame index, frames counts the sampled frames, avg_fps, min_fps, max_fps, avg_ms, and max_ms describe the same window, and overlays counts the layers reported on the following lines. Each diag_overlay line names the mod and layer and reports callback count with last, minimum, median, p95, and maximum callback time in milliseconds.
+
+The diag_usage line records a sample point rather than a window average: ram_mib and vram_mib are machine-wide usage, game_ram_mib and game_vram_mib are the game process's own share, cpu_pct and gpu_pct are machine-wide utilisation, and game_cpu_pct and game_gpu_pct are the game process's share, expressed on the same scale as the machine-wide percentage. Any unreadable percentage is written as -1.0. Static values such as the adapter name or installed memory sizes are never logged. While the Diagnostics page is open, the same readings are plotted once per second on its memory and utilisation curves.
 
 These lines only appear while performance diagnostics are enabled, and the window resets after each summary so consecutive lines never overlap. No mod settings, file contents, or personal data are recorded.
 

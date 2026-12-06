@@ -2,15 +2,18 @@
 // Mod-menu overlay function-hook transaction layer: batch installs/removes function hooks via MinHook, plus runtime in-flight call guards and function-entry detour diagnostics.
 #include "cmm_function_hooks.h"
 #include "../../core/cmm_log.h"
+#include "../../core/cmm_memory_scanner.h"
 
 #include <MinHook.h>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstring>
 #include <limits>
 #include <mutex>
 #include <string>
+#include <utility>
 
 namespace cmm::hook {
 namespace {
@@ -18,6 +21,9 @@ namespace {
 // 安装/卸载事务的互斥锁
 // Mutex serializing hook install/remove transactions
 std::mutex g_functionHooksMutex;
+// 多个模组可准备同一映像，成功后不再重复占用预留槽。
+// Multiple mods may prepare the same image; successful preparation does not consume another reserved slot.
+std::vector<std::pair<std::uintptr_t, std::size_t>> g_preparedHookModules;
 // 运行时 Hook 生命周期状态：0=活动，1=开始卸载，2=已卸载
 // Runtime hook lifecycle state: 0=active, 1=teardown started, 2=torn down
 std::atomic<int> g_runtimeHooksTornDown{kRuntimeHooksActive};
@@ -173,6 +179,8 @@ int GetRuntimeHooksTeardownState() noexcept {
 // 设置运行时 Hook 卸载状态
 // Set the runtime hook teardown state
 void SetRuntimeHooksTeardownState(int state) noexcept {
+    std::lock_guard<std::mutex> lock(g_functionHooksMutex);
+    if (state != kRuntimeHooksActive) g_preparedHookModules.clear();
     g_runtimeHooksTornDown.store(state, std::memory_order_release);
 }
 
@@ -205,6 +213,56 @@ bool WaitForRuntimeHookCallsToDrain(DWORD timeoutMilliseconds) {
         if (GetTickCount64() - start >= timeoutMilliseconds) return false;
         Sleep(1);
     }
+}
+
+bool PrepareModuleHookMemory(const char* module_name_utf8) {
+    // 查询期间保持命名模块的引用，防止读取 PE 头时模块被另一线程卸载。
+    // Hold a named module reference while querying its PE headers to prevent concurrent unloading.
+    HMODULE heldModule = nullptr;
+    if (module_name_utf8 && module_name_utf8[0]) {
+        const int count = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
+            module_name_utf8, -1, nullptr, 0);
+        if (count <= 1 || count > 32768) return false;
+        std::wstring name(static_cast<std::size_t>(count), L'\0');
+        if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, module_name_utf8,
+                -1, name.data(), count) != count ||
+            !GetModuleHandleExW(0, name.c_str(), &heldModule)) return false;
+    }
+    struct ModuleReference {
+        HMODULE value;
+        ~ModuleReference() { if (value) FreeLibrary(value); }
+    } moduleReference{heldModule};
+    CrimsonModuleInfo image{};
+    image.struct_size = sizeof(image);
+    if (!scanner::QueryModuleInfo(module_name_utf8, &image) || !image.base_address || !image.image_size) return false;
+
+    std::lock_guard<std::mutex> lock(g_functionHooksMutex);
+    if (!IsRuntimeHooksActive()) return false;
+    const MH_STATUS initialized = MH_Initialize();
+    if (initialized != MH_OK && initialized != MH_ERROR_ALREADY_INITIALIZED) return false;
+    if (initialized == MH_OK) g_preparedHookModules.clear();
+    const auto base = reinterpret_cast<std::uintptr_t>(image.base_address);
+    const auto key = std::make_pair(base, image.image_size);
+    if (std::find(g_preparedHookModules.begin(), g_preparedHookModules.end(), key) != g_preparedHookModules.end()) return true;
+    if (g_preparedHookModules.size() >= 128) return false;
+
+    // 中点两侧保留映像半径和 64 KiB 余量，使整张映像到预留页均在 rel32 范围内。
+    // Leave the image radius and a 64 KiB margin around its midpoint so the reserved page remains within rel32 reach of the entire image.
+    constexpr std::uintptr_t kRel32Reach = 0x7fff0000;
+    constexpr std::uintptr_t kPreferredRange = 0x40000000;
+    const auto radius = image.image_size / 2 + image.image_size % 2;
+    if (radius >= kRel32Reach || image.image_size > std::numeric_limits<std::uintptr_t>::max() - base) return false;
+    const auto range = std::min(kPreferredRange, kRel32Reach - radius);
+    if (range < 0x10000) return false;
+    const MH_STATUS result = MH_ReserveTrampolineMemory(
+        reinterpret_cast<void*>(base + image.image_size / 2), range);
+    if (result != MH_OK) {
+        LogWarn("optional_hook_memory_unavailable=1; status=%d; module=%s",
+            static_cast<int>(result), HookModuleNameString(image.base_address).c_str());
+        return false;
+    }
+    g_preparedHookModules.push_back(key);
+    return true;
 }
 
 // 校验 [pointer, pointer+size) 是否完全落在已提交且可读（非 GUARD/NOACCESS）的内存页中

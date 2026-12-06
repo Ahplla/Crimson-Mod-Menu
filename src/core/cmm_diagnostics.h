@@ -59,6 +59,14 @@ public:
     // Per-layer cost sink: the milliseconds of one overlay callback, pushed per layer with a rate limit
     void SetOverlaySink(std::function<void(const char* mod_id, const char* layer_id, float milliseconds)> sink);
 
+    // 占用曲线推送回调：每秒最多一次；故意与性能统计开关无关，诊断页打开时仍能实时刷新
+    // Usage curve sink, invoked at most once per second; it deliberately ignores the performance switch so the diagnostics
+    // page keeps refreshing while it is open
+    void SetUsageSink(std::function<void()> sink);
+    // 每帧调用一次：把占用采样节流到一秒一次，回调自身决定诊断页是否可见
+    // Called once per frame: throttle the usage sample to once per second, leaving the visibility decision to the sink
+    void TickUsage();
+
     // 每帧调用一次：采样帧间隔，按周期聚合写盘并推送图表采样
     // Called once per frame: sample the frame interval, aggregate to the log on the period and push a chart sample
     void Tick(std::uint64_t presented_frame_index, float frame_seconds);
@@ -117,6 +125,8 @@ private:
     std::mutex m_sink_mutex;
     std::function<void(float, float, float)> m_chart_sink;
     std::function<void(const char*, const char*, float)> m_overlay_sink;
+    std::function<void()> m_usage_sink;
+    std::atomic<std::uint64_t> m_last_usage_tick{0};
 };
 
 // 结束 cmm 命名空间。
