@@ -174,7 +174,29 @@ int TestImeTextStore() {
     candidates.failPageTable = true;
     IME_EXPECT(cmm::ime::ExtractCandidateSnapshot(&candidates, snapshot));
     IME_EXPECT(snapshot.candidates.size() == 9 && snapshot.pageCount == 14);
+    // 验证线程安全字体测量与窗口线程候选补取不会自锁或跨线程竞态。
+    // Verify thread-safe value-font measurement and window-thread candidate loading do not self-deadlock or race.
+    IME_EXPECT(theme.HasValueFormatThreadSafe());
+    float measuredWidth = 0.0f;
+    IME_EXPECT(theme.MeasureValueTextWidthThreadSafe(L"测试候选", 1000.0f, measuredWidth) && measuredWidth > 0.0f);
+    {
+        auto& imeMgr = cmm::TsfImeManager::Instance();
+        imeMgr.ClearSnapshot();
+        cmm::ImeCandidateSnapshot pending{};
+        pending.visible = true;
+        pending.candidates = {"one", "two"};
+        pending.totalCount = 10;
+        pending.canLoadMore = true;
+        imeMgr.SetImmFallbackSnapshot(pending);
+        const auto currentSnap = imeMgr.GetSnapshot(true);
+        // 此前此处递归加锁 m_snapshotMutex 会立即导致死锁或异常终止。
+        // Previously this recursively locked m_snapshotMutex and immediately deadlocked or aborted.
+        imeMgr.LoadKeyboardCandidatesOnWindowThread(currentSnap.revision, 1000.0f, theme, false);
+        imeMgr.ClearSnapshot();
+    }
     theme.Release();
+    IME_EXPECT(!theme.HasValueFormatThreadSafe());
+    IME_EXPECT(!theme.MeasureValueTextWidthThreadSafe(L"测试候选", 1000.0f, measuredWidth));
 
     std::wstring preedit, committed;
     LONG caret = -1;

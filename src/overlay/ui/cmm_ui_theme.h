@@ -6,6 +6,7 @@
 
 #include <cmath>
 #include <list>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -442,6 +443,12 @@ public:
     IDWriteTextFormat* FormatItem() const noexcept         { return m_formatItem; }
     IDWriteTextFormat* FormatValue() const noexcept        { return m_formatValue; }
     IDWriteTextFormat* FormatValueLeft() const noexcept    { return m_formatValueLeft; }
+    // 线程安全检查值字体与 DirectWrite 工厂是否就绪，供窗口线程使用。
+    // Thread-safely check whether the value font and DirectWrite factory are ready for window-thread callers.
+    bool HasValueFormatThreadSafe() const;
+    // 线程安全地按当前值字体测量单行文本宽度，不触碰渲染线程独占的布局缓存。
+    // Thread-safely measure single-line text width with the current value font without touching the render-thread layout cache.
+    bool MeasureValueTextWidthThreadSafe(const std::wstring& text, float maxWidth, float& outWidth) const;
     IDWriteTextFormat* FormatTable() const noexcept        { return m_formatTable; }
     std::uint64_t TextFormatRevision() const noexcept      { return m_textFormatRevision; }
     IDWriteTextFormat* FormatDescTitle() const noexcept    { return m_formatDescTitle; }
@@ -562,6 +569,11 @@ private:
     IDWriteTextFormat*    m_formatModalBody = nullptr;
     IDWriteTextFormat*    m_formatEdit = nullptr;
     IDWriteTextFormat*    m_formatEditMultiline = nullptr;
+    // 窗口线程与渲染线程共享的值字体快照及互斥锁，防止跨线程释放与缓存竞争。
+    // Shared value-font snapshot and mutex for window and render threads to prevent cross-thread release and cache races.
+    mutable std::mutex                             m_valueFormatMutex;
+    Microsoft::WRL::ComPtr<IDWriteFactory>         m_threadSafeDwriteFactory;
+    Microsoft::WRL::ComPtr<IDWriteTextFormat>      m_threadSafeValueLeft;
 
     // 上次应用的语言与字体（用于检测语言/字体集变化）
     // Last applied language and font (used to detect language/font-collection changes)

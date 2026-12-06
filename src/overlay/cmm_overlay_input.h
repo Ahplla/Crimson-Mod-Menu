@@ -606,6 +606,9 @@ private:
     // 待确认的单键修饰键按下状态（用于支持单独 Shift / Ctrl / Alt 绑定录制）
     // Pending modifier key pressed state (supports capturing standalone Shift / Ctrl / Alt)
     std::atomic<UINT>            m_pendingModifierVk{0};
+    // 最近一次已投递的虚拟键盘候选补取键（会话、快照版本与宽度），避免渲染线程每帧重复投递窗口消息。
+    // Last posted virtual-keyboard candidate refill key (session, revision and width) to avoid per-frame message spam.
+    std::atomic<std::uint64_t>   m_lastKeyboardCandidateRequestKey{0};
 };
 
 } // namespace cmm

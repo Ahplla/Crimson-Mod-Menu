@@ -1297,8 +1297,16 @@ void OverlayInput::RequestKeyboardCandidates(std::uint32_t revision, float avail
     // 一次投递整行宽度，编辑会话与快照编号共同拒绝过期请求。
     // Post the complete strip width at once; edit sessions and snapshot revisions reject stale requests.
     const auto width = static_cast<WORD>(std::clamp(std::lround(availableWidth), 1l, 65535l));
+    const auto session = static_cast<WORD>(m_editSession.load(std::memory_order_acquire));
     TsfImeManager::Instance().SetCandidateAvailableWidth(availableWidth);
-    PostMessageW(GetAttachedWindow(), kMsgLoadKeyboardCandidate, revision, MAKELONG(m_editSession.load(), width));
+    const std::uint64_t requestKey =
+        (static_cast<std::uint64_t>(revision) << 32) |
+        (static_cast<std::uint64_t>(session) << 16) |
+        static_cast<std::uint64_t>(width);
+    if (m_lastKeyboardCandidateRequestKey.exchange(requestKey, std::memory_order_acq_rel) == requestKey) {
+        return;
+    }
+    PostMessageW(GetAttachedWindow(), kMsgLoadKeyboardCandidate, revision, MAKELONG(session, width));
 }
 
 void OverlayInput::SelectInputMethod(std::uint32_t id) {
