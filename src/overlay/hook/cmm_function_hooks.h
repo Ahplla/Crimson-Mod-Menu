@@ -77,6 +77,10 @@ std::uint32_t GetActiveRuntimeHookCallCount() noexcept;
 // Wait until all in-flight hook calls drain (returns false on timeout)
 bool WaitForRuntimeHookCallsToDrain(DWORD timeoutMilliseconds);
 
+// 提前为已加载模块预留 rel32 可达的跳板页；空名称代表主程序，失败只表示可选准备不可用。
+// Reserve a rel32-reachable trampoline page early for a loaded module; an empty name selects the executable, and failure only disables this optional preparation.
+bool PrepareModuleHookMemory(const char* module_name_utf8);
+
 // 内存与入口跳板诊断辅助（对齐 CrimsonRoute）
 // Memory and entry-trampoline diagnostic helpers (aligned with CrimsonRoute)
 bool IsReadableImageMemory(const void* pointer, std::size_t size);

@@ -1,6 +1,8 @@
 #include "overlay/cmm_ime_text_store.h"
 #include "overlay/cmm_overlay_input.h"
 #include "overlay/cmm_ime_candidates.h"
+#include "overlay/ui/cmm_ui_theme.h"
+#include <wrl/client.h>
 #include <cstdio>
 #include <vector>
 #include <thread>
@@ -90,8 +92,61 @@ int TestImeTextStore() {
     IME_EXPECT(cmm::ime::ExtractCandidateSnapshot(&candidates, snapshot));
     IME_EXPECT(!snapshot.expanded && snapshot.candidates.size() == 5 && snapshot.pageCount == 24 && candidates.reads == 5);
     auto keyboard = snapshot;
-    IME_EXPECT(cmm::ime::AppendKeyboardCandidate(&candidates, keyboard));
-    IME_EXPECT(keyboard.expanded && keyboard.candidates.size() == 6 && keyboard.candidates.back() == "5" && candidates.reads == 6);
+    cmm::ui::UiTheme theme;
+    Microsoft::WRL::ComPtr<IDWriteFactory> dwrite;
+    IME_EXPECT(SUCCEEDED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
+        reinterpret_cast<IUnknown**>(dwrite.GetAddressOf()))));
+    theme.EnsureResources(nullptr, dwrite.Get(), GetModuleHandleW(nullptr), "eng");
+    IME_EXPECT(theme.FormatValueLeft() != nullptr);
+    // 一次读取整个可见宽度，而不是逐项补取。
+    // Read the complete visible batch at once rather than appending one entry.
+    IME_EXPECT(cmm::ime::FillKeyboardCandidates(&candidates, theme, keyboard, 1000));
+    IME_EXPECT(keyboard.expanded && keyboard.candidates.size() > 6 &&
+        keyboard.candidates.back() == std::to_string(keyboard.candidates.size() - 1));
+    IME_EXPECT(candidates.reads >= keyboard.candidates.size() &&
+        candidates.reads <= keyboard.candidates.size() + 1);
+    const auto doneReads = candidates.reads;
+    IME_EXPECT(!cmm::ime::FillKeyboardCandidates(&candidates, theme, keyboard, 1000) &&
+        candidates.reads == doneReads);
+    candidates.count = 10000; candidates.readable = candidates.count;
+    const auto beforeLargeReads = candidates.reads;
+    IME_EXPECT(cmm::ime::ExtractCandidateSnapshot(&candidates, snapshot));
+    auto largeDictionary = snapshot;
+    // 大词库只需读取候选条实际可见的整批词，后续词留给下一次翻页。
+    // A large dictionary reads only the visible strip's batch, leaving later words for the next page request.
+    IME_EXPECT(cmm::ime::FillKeyboardCandidates(&candidates, theme, largeDictionary, 1000));
+    const auto largeReads = candidates.reads - beforeLargeReads;
+    IME_EXPECT(largeDictionary.expanded && largeDictionary.candidates.size() > 5 &&
+        largeDictionary.candidates.size() < 128 &&
+        largeReads >= largeDictionary.candidates.size() &&
+        largeReads <= largeDictionary.candidates.size() + 1);
+    IME_EXPECT(cmm::ime::KeyboardCandidatesFit(theme, largeDictionary, 1000.0f,
+        cmm::ime::KeyboardCandidateGap()));
+    for (std::size_t candidateIndex = 1; candidateIndex < largeDictionary.candidates.size(); ++candidateIndex) {
+        auto shorter = largeDictionary;
+        shorter.candidates.resize(candidateIndex);
+        IME_EXPECT(cmm::ime::KeyboardCandidatesFit(theme, shorter, 1000.0f,
+            cmm::ime::KeyboardCandidateGap()));
+    }
+    const auto fullStripReads = candidates.reads;
+    IME_EXPECT(!cmm::ime::FillKeyboardCandidates(&candidates, theme, largeDictionary, 1000) &&
+        candidates.reads == fullStripReads);
+    // 原生页已有选中项时，首项必须保留，后续词仍以实际字宽整批补足。
+    // Preserve the selected native item while filling the rest of the visible batch by measured width.
+    candidates.count = 120; candidates.readable = candidates.count; candidates.selection = 0;
+    IME_EXPECT(cmm::ime::ExtractCandidateSnapshot(&candidates, snapshot));
+    auto nativePage = snapshot;
+    const auto nativeTexts = nativePage.candidates;
+    IME_EXPECT(cmm::ime::FillKeyboardCandidates(&candidates, theme, nativePage, 1000));
+    IME_EXPECT(nativePage.expanded && nativePage.candidates.size() > nativeTexts.size() &&
+        std::equal(nativeTexts.begin(), nativeTexts.end(), nativePage.candidates.begin()));
+    // 不同起点的首次读取均返回同一组完整可见词，不再逐帧添加。
+    // First reads from different starting points publish the same complete visible batch without frame-by-frame additions.
+    IME_EXPECT(cmm::ime::ExtractCandidateSnapshot(&candidates, keyboard));
+    IME_EXPECT(cmm::ime::FillKeyboardCandidates(&candidates, theme, keyboard, 1000));
+    IME_EXPECT(keyboard.candidates.size() == nativePage.candidates.size());
+    candidates.count = 120; candidates.readable = candidates.count;
+    IME_EXPECT(cmm::ime::ExtractCandidateSnapshot(&candidates, snapshot));
     IME_EXPECT(snapshot.candidates.size() == 5 && !snapshot.expanded);
     candidates.selection = 23;
     IME_EXPECT(cmm::ime::ExtractCandidateSnapshot(&candidates, snapshot));
@@ -99,23 +154,27 @@ int TestImeTextStore() {
     candidates.selection = 119;
     IME_EXPECT(cmm::ime::ExtractCandidateSnapshot(&candidates, snapshot));
     const auto endReads = candidates.reads;
-    IME_EXPECT(!cmm::ime::AppendKeyboardCandidate(&candidates, snapshot) && candidates.reads == endReads);
+    IME_EXPECT(!cmm::ime::FillKeyboardCandidates(&candidates, theme, snapshot, 1000) &&
+        candidates.reads == endReads);
     IME_EXPECT(snapshot.candidates.size() == 5 && snapshot.candidates.back() == "119");
     candidates.selection = 0; candidates.readable = 5;
     IME_EXPECT(cmm::ime::ExtractCandidateSnapshot(&candidates, snapshot));
-    IME_EXPECT(!cmm::ime::AppendKeyboardCandidate(&candidates, snapshot) && !snapshot.canLoadMore);
+    IME_EXPECT(!cmm::ime::FillKeyboardCandidates(&candidates, theme, snapshot, 1000) &&
+        !snapshot.canLoadMore);
     const auto failedReads = candidates.reads;
-    IME_EXPECT(!cmm::ime::AppendKeyboardCandidate(&candidates, snapshot) && candidates.reads == failedReads);
+    IME_EXPECT(!cmm::ime::FillKeyboardCandidates(&candidates, theme, snapshot, 1000) &&
+        candidates.reads == failedReads);
     IME_EXPECT(snapshot.candidates.size() == 5 && snapshot.visible);
     candidates.readable = 3;
     IME_EXPECT(!cmm::ime::ExtractCandidateSnapshot(&candidates, snapshot));
-    candidates.readable = candidates.count; candidates.indexed = false;
+    candidates.readable = candidates.count; candidates.indexed = false; candidates.failPageTable = false;
     IME_EXPECT(cmm::ime::ExtractCandidateSnapshot(&candidates, snapshot));
-    IME_EXPECT(!cmm::ime::AppendKeyboardCandidate(&candidates, snapshot));
+    IME_EXPECT(!cmm::ime::FillKeyboardCandidates(&candidates, theme, snapshot, 1000));
     IME_EXPECT(!snapshot.expanded && snapshot.candidates.size() == 5);
     candidates.failPageTable = true;
     IME_EXPECT(cmm::ime::ExtractCandidateSnapshot(&candidates, snapshot));
     IME_EXPECT(snapshot.candidates.size() == 9 && snapshot.pageCount == 14);
+    theme.Release();
 
     std::wstring preedit, committed;
     LONG caret = -1;
@@ -377,12 +436,12 @@ int TestVirtualInputQueue() {
         // 补取仅改变键盘快照，普通候选保持原生页；重复与过期请求不能继续加载。
         // Refills change only the keyboard snapshot while ordinary candidates keep the native page; duplicate and stale requests cannot load more.
         const auto nativePage = events.imeCandidates;
-        input.RequestKeyboardCandidate(nativePage.revision); pump();
-        input.RequestKeyboardCandidate(nativePage.revision); pump();
+        input.RequestKeyboardCandidates(nativePage.revision, 960.0f); pump();
+        input.RequestKeyboardCandidates(nativePage.revision, 960.0f); pump();
         auto keyboardPage = ime.GetSnapshot(true);
         IME_EXPECT(ime.GetSnapshot().candidates == nativePage.candidates && !ime.GetSnapshot().expanded);
         if (keyboardPage.expanded) {
-            IME_EXPECT(keyboardPage.candidates.size() == nativePage.candidates.size() + 1);
+            IME_EXPECT(keyboardPage.candidates.size() > nativePage.candidates.size());
             const auto expected = keyboardPage.candidates.back();
             const auto next = keyboardPage.pageStart + static_cast<std::uint32_t>(keyboardPage.candidates.size()) - 1u;
             input.BrowseImeCandidate(next, false); pump();

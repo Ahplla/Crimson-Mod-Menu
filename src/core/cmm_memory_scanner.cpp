@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstring>
 #include <limits>
 #include <mutex>
@@ -17,7 +18,7 @@ namespace {
 
 // 单个签名模式的最大字节数（支持长指令模板）
 // Maximum byte length of a single signature pattern (supports long instruction templates)
-constexpr std::size_t kMaxPatternBytes = 256;
+constexpr std::size_t kMaxPatternBytes = 4096;
 
 // 解析后的签名模式（支持半字节掩码与 memchr 锚点加速）
 // Parsed signature pattern supporting nibble masks and memchr anchor acceleration
@@ -421,6 +422,11 @@ std::uint32_t CountVtableSlots(const ImageView& image, const std::uint8_t* vtabl
             !IsReadableMemory(slotPtr, sizeof(void*))) {
             break;
         }
+        if (count > 0 && IsReadableMemory(slotPtr - sizeof(void*), sizeof(void*))) {
+            const std::uint8_t* locator = nullptr;
+            std::memcpy(&locator, slotPtr - sizeof(void*), sizeof(locator));
+            if (IsCompleteObjectLocator(image, locator)) break;
+        }
         const void* fn = nullptr;
         std::memcpy(&fn, slotPtr, sizeof(fn));
         if (!fn || (!IsExecutableImageAddress(image, fn) && !IsExecutableMemory(fn))) {
@@ -430,7 +436,38 @@ std::uint32_t CountVtableSlots(const ImageView& image, const std::uint8_t* vtabl
     return count;
 }
 
+#include "cmm_memory_scanner_indices.inc"
+
 } // namespace
+
+bool QueryMemoryRegion(const void* address, CrimsonMemoryRegion* out_region) noexcept {
+    if (!out_region || out_region->struct_size != sizeof(CrimsonMemoryRegion)) return false;
+    *out_region = {};
+    out_region->struct_size = sizeof(CrimsonMemoryRegion);
+    MEMORY_BASIC_INFORMATION info{};
+    if (!address || VirtualQuery(address, &info, sizeof(info)) != sizeof(info) ||
+        info.State != MEM_COMMIT || (info.Protect & (PAGE_GUARD | PAGE_NOACCESS))) return false;
+    const auto begin = reinterpret_cast<std::uintptr_t>(info.BaseAddress);
+    if (!info.RegionSize || info.RegionSize > std::numeric_limits<std::uintptr_t>::max() - begin) return false;
+    const DWORD protection = info.Protect & 0xffu;
+    const bool readable = protection == PAGE_READONLY || protection == PAGE_READWRITE ||
+        protection == PAGE_WRITECOPY || protection == PAGE_EXECUTE_READ ||
+        protection == PAGE_EXECUTE_READWRITE || protection == PAGE_EXECUTE_WRITECOPY;
+    const bool writable = protection == PAGE_READWRITE || protection == PAGE_WRITECOPY ||
+        protection == PAGE_EXECUTE_READWRITE || protection == PAGE_EXECUTE_WRITECOPY;
+    const bool executable = protection == PAGE_EXECUTE || protection == PAGE_EXECUTE_READ ||
+        protection == PAGE_EXECUTE_READWRITE || protection == PAGE_EXECUTE_WRITECOPY;
+    out_region->begin = begin;
+    out_region->end = begin + info.RegionSize;
+    out_region->flags = (readable ? 1u : 0u) | (writable ? 2u : 0u) | (executable ? 4u : 0u);
+    return true;
+}
+
+bool ReadMemory(const void* address, void* output, std::size_t bytes) noexcept {
+    if (!address || !output || !bytes) return false;
+    SIZE_T copied = 0;
+    return ReadProcessMemory(GetCurrentProcess(), address, output, bytes, &copied) && copied == bytes;
+}
 
 bool IsReadableMemory(const void* pointer, std::size_t size) noexcept {
     if (!pointer || size == 0) return false;
@@ -587,35 +624,40 @@ CodeRange FunctionRangeAt(const ImageView& image, const std::uint8_t* entry) noe
     return (range && range.begin == entry) ? range : CodeRange{};
 }
 
-bool IsWritableImageDataRange(const ImageView& image, const std::uint8_t* address, std::size_t size) noexcept {
-    if (!image || !address || size == 0 || !IsReadableMemory(address, size)) return false;
+// 只检查节表与请求范围，避免为每个函数指针重新检查整个映像的页面。
+// Check only section metadata and the requested range, avoiding whole-image page queries for every function pointer.
+bool ImageRangeHasCharacteristics(const ImageView& image, const void* address, std::size_t bytes,
+    DWORD required, DWORD excluded) noexcept {
+    if (!image || !address || !bytes || !IsReadableMemory(address, bytes)) return false;
     const auto target = reinterpret_cast<std::uintptr_t>(address);
-    bool found = false;
-    ForEachSection(image, [&](const IMAGE_SECTION_HEADER& section, const std::uint8_t* data, std::size_t sectionSize) {
-        if (found ||
-            (section.Characteristics & IMAGE_SCN_MEM_WRITE) == 0 ||
-            (section.Characteristics & IMAGE_SCN_MEM_EXECUTE) != 0) {
-            return;
-        }
-        const auto begin = reinterpret_cast<std::uintptr_t>(data);
-        if (target < begin || size > sectionSize || target - begin > sectionSize - size) return;
-        found = true;
-    });
-    return found;
+    const auto base = reinterpret_cast<std::uintptr_t>(image.base);
+    if (target < base || bytes > image.size || target - base > image.size - bytes) return false;
+    const auto count = image.headers->FileHeader.NumberOfSections;
+    if (!count || count > 96) return false;
+    const auto* sections = IMAGE_FIRST_SECTION(image.headers);
+    const auto table = reinterpret_cast<std::uintptr_t>(sections);
+    const auto tableBytes = static_cast<std::size_t>(count) * sizeof(IMAGE_SECTION_HEADER);
+    if (table < base || tableBytes > image.size || table - base > image.size - tableBytes ||
+        !IsReadableMemory(sections, tableBytes)) return false;
+    const auto offset = static_cast<std::size_t>(target - base);
+    for (std::uint16_t index = 0; index < count; ++index) {
+        const auto& section = sections[index];
+        if ((section.Characteristics & required) != required || (section.Characteristics & excluded)) continue;
+        const std::size_t start = section.VirtualAddress;
+        const std::size_t size = section.Misc.VirtualSize;
+        if (start >= image.size || size > image.size - start || bytes > size || offset < start) continue;
+        if (offset - start <= size - bytes) return true;
+    }
+    return false;
+}
+
+bool IsWritableImageDataRange(const ImageView& image, const std::uint8_t* address, std::size_t size) noexcept {
+    return ImageRangeHasCharacteristics(image, address, size, IMAGE_SCN_MEM_WRITE, IMAGE_SCN_MEM_EXECUTE);
 }
 
 bool IsExecutableImageAddress(const ImageView& image, const void* address) noexcept {
-    if (!image || !address) return false;
-    const auto target = reinterpret_cast<std::uintptr_t>(address);
-    bool found = false;
-    ForEachSection(image, [&](const IMAGE_SECTION_HEADER& section, const std::uint8_t* data, std::size_t sectionSize) {
-        if (found || (section.Characteristics & IMAGE_SCN_MEM_EXECUTE) == 0) return;
-        const auto begin = reinterpret_cast<std::uintptr_t>(data);
-        if (target >= begin && target - begin < sectionSize) found = true;
-    });
-    return found;
+    return ImageRangeHasCharacteristics(image, address, 1, IMAGE_SCN_MEM_EXECUTE, 0);
 }
-
 const std::uint8_t* ResolveRipRelative(const std::uint8_t* instruction,
                                        std::size_t disp_offset,
                                        std::size_t instruction_size) noexcept {
@@ -695,7 +737,68 @@ bool QueryModuleInfo(const char* module_name_utf8, CrimsonModuleInfo* out_info) 
     return true;
 }
 
-bool ScanPattern(const CrimsonScanRequest* request, CrimsonScanResult* out_result) {
+bool VisitImports(const char* module_name_utf8, CrimsonImportVisitFn visitor, void* context) {
+    if (!visitor) return false;
+    const ImageView image = OpenModuleImage(module_name_utf8);
+    if (!image || image.headers->OptionalHeader.NumberOfRvaAndSizes <= IMAGE_DIRECTORY_ENTRY_IMPORT) return false;
+    const auto range = [&](std::uint64_t offset, std::size_t bytes) {
+        return offset <= image.size && bytes <= image.size - static_cast<std::size_t>(offset) &&
+            IsReadableMemory(image.base + static_cast<std::size_t>(offset), bytes);
+    };
+    const auto stringAt = [&](std::uint64_t offset) -> const char* {
+        if (offset >= image.size) return nullptr;
+        const char* text = reinterpret_cast<const char*>(image.base + static_cast<std::size_t>(offset));
+        const auto maximum = std::min<std::size_t>(4096, image.size - static_cast<std::size_t>(offset));
+        std::size_t checked = 0;
+        while (checked < maximum) {
+            CrimsonMemoryRegion region{};
+            region.struct_size = sizeof(region);
+            if (!QueryMemoryRegion(text + checked, &region) || !(region.flags & 1u)) return nullptr;
+            const auto cursor = reinterpret_cast<std::uintptr_t>(text + checked);
+            if (cursor >= region.end) return nullptr;
+            const auto bytes = std::min<std::size_t>(maximum - checked, region.end - cursor);
+            if (std::memchr(text + checked, '\0', bytes)) return text;
+            checked += bytes;
+        }
+        return nullptr;
+    };
+    const auto& directory = image.headers->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+    if (!directory.VirtualAddress) return true;
+    if (directory.Size < sizeof(IMAGE_IMPORT_DESCRIPTOR) || !range(directory.VirtualAddress, directory.Size)) return false;
+    const auto* descriptors = reinterpret_cast<const IMAGE_IMPORT_DESCRIPTOR*>(image.base + directory.VirtualAddress);
+    const auto count = directory.Size / sizeof(IMAGE_IMPORT_DESCRIPTOR);
+    for (std::size_t index = 0; index < count; ++index) {
+        const auto& descriptor = descriptors[index];
+        if (!descriptor.Name) return true;
+        const char* importedModule = stringAt(descriptor.Name);
+        if (!importedModule || !descriptor.OriginalFirstThunk || !descriptor.FirstThunk ||
+            !range(descriptor.OriginalFirstThunk, sizeof(IMAGE_THUNK_DATA64)) ||
+            !range(descriptor.FirstThunk, sizeof(IMAGE_THUNK_DATA64))) continue;
+        const auto maximum = std::min((image.size - descriptor.OriginalFirstThunk) / sizeof(IMAGE_THUNK_DATA64),
+                                     (image.size - descriptor.FirstThunk) / sizeof(IMAGE_THUNK_DATA64));
+        for (std::size_t thunk = 0; thunk < maximum; ++thunk) {
+            const auto nameOffset = descriptor.OriginalFirstThunk + thunk * sizeof(IMAGE_THUNK_DATA64);
+            const auto slotOffset = descriptor.FirstThunk + thunk * sizeof(IMAGE_THUNK_DATA64);
+            if (!range(nameOffset, sizeof(IMAGE_THUNK_DATA64)) || !range(slotOffset, sizeof(void*))) return false;
+            const auto* name = reinterpret_cast<const IMAGE_THUNK_DATA64*>(image.base + nameOffset);
+            if (!name->u1.AddressOfData) break;
+            auto** slot = reinterpret_cast<void**>(const_cast<std::uint8_t*>(image.base + slotOffset));
+            const bool byOrdinal = IMAGE_SNAP_BY_ORDINAL64(name->u1.Ordinal) != 0;
+            const char* symbol = nullptr;
+            std::uint16_t ordinal = 0;
+            if (byOrdinal) {
+                ordinal = static_cast<std::uint16_t>(IMAGE_ORDINAL64(name->u1.Ordinal));
+            } else {
+                if (!range(name->u1.AddressOfData, sizeof(WORD) + 1)) continue;
+                symbol = stringAt(name->u1.AddressOfData + offsetof(IMAGE_IMPORT_BY_NAME, Name));
+                if (!symbol) continue;
+            }
+            if (!visitor(importedModule, symbol, ordinal, slot, context)) return true;
+        }
+    }
+    return true;
+}
+bool ScanPattern(const ImageView& suppliedImage, const CrimsonScanRequest* request, CrimsonScanResult* out_result) {
     if (!out_result || out_result->struct_size != sizeof(CrimsonScanResult)) return false;
     const std::uint32_t savedSize = out_result->struct_size;
     void** savedMatches = out_result->out_matches;
@@ -737,9 +840,9 @@ bool ScanPattern(const CrimsonScanRequest* request, CrimsonScanResult* out_resul
         ranges.push_back({begin, end});
         // 如果也提供了模块名（或主映像），打开映像以便支持函数边界检查
         // Open image if available so function-boundary flags can still be verified
-        image = OpenModuleImage(request->module_name);
+        image = suppliedImage;
     } else {
-        image = OpenModuleImage(request->module_name);
+        image = suppliedImage;
         if (!image) {
             out_result->status = CRIMSON_SCAN_STATUS_MODULE_NOT_FOUND;
             return false;
@@ -779,6 +882,7 @@ bool ScanPattern(const CrimsonScanRequest* request, CrimsonScanResult* out_resul
     const bool requireUnique = (request->flags & CRIMSON_SCAN_REQUIRE_UNIQUE) != 0;
     const bool requireFuncStart = (request->flags & CRIMSON_SCAN_REQUIRE_FUNCTION_START) != 0;
     const bool resolveContaining = (request->flags & CRIMSON_SCAN_CONTAINING_FUNCTION) != 0;
+    const bool entryFallback = (request->flags & CRIMSON_SCAN_FUNCTION_ENTRY_FALLBACK) != 0;
 
     // 针对单个已编译模式执行全部范围扫描
     // Run a compiled pattern across all selected ranges
@@ -807,6 +911,42 @@ bool ScanPattern(const CrimsonScanRequest* request, CrimsonScanResult* out_resul
             }
             totalMatches += hits;
             if (limit != 0 && totalMatches >= limit) break;
+        }
+        if (!entryFallback || (totalMatches == 1 &&
+            FunctionRangeAt(image, static_cast<const std::uint8_t*>(firstMatch)))) return;
+        firstMatch = nullptr;
+        totalMatches = 0;
+        collectedCount = 0;
+        std::lock_guard<std::mutex> lock(g_functionEntryIndexMutex);
+        if (!EnsureFunctionEntryIndex(image)) return;
+        const auto constrained = static_cast<std::size_t>(std::count_if(
+            pat.masks.begin(), pat.masks.begin() + pat.size,
+            [](std::uint8_t mask) { return mask != 0; }));
+        for (const auto& fn : g_functionEntryIndex) {
+            if (static_cast<std::size_t>(fn.end - fn.begin) < pat.size) continue;
+            if (std::none_of(ranges.begin(), ranges.end(), [&](const ScanRange& r) {
+                return fn.begin >= r.begin && fn.begin < r.end &&
+                    static_cast<std::size_t>(r.end - fn.begin) >= pat.size;
+            })) continue;
+            bool matches = PatternMatchesAt(fn.begin, pat);
+            if (!matches && fn.detourBytes && fn.detourBytes < pat.size) {
+                std::size_t checked = 0;
+                matches = true;
+                for (std::size_t offset = fn.detourBytes; offset < pat.size; ++offset) {
+                    if (!pat.masks[offset]) continue;
+                    if ((fn.begin[offset] & pat.masks[offset]) != pat.values[offset]) {
+                        matches = false;
+                        break;
+                    }
+                    ++checked;
+                }
+                matches = matches && checked >= std::max<std::size_t>(4, (constrained + 1) / 2);
+            }
+            if (!matches) continue;
+            if (!totalMatches) firstMatch = const_cast<std::uint8_t*>(fn.begin);
+            if (savedMatches && collectedCount < savedMax)
+                savedMatches[collectedCount++] = const_cast<std::uint8_t*>(fn.begin);
+            ++totalMatches;
         }
     };
 
@@ -905,7 +1045,7 @@ bool ScanPattern(const CrimsonScanRequest* request, CrimsonScanResult* out_resul
     return true;
 }
 
-bool ResolveAddress(const CrimsonScanResolveRequest* request, CrimsonScanResolveResult* out_result) {
+bool ResolveAddress(const ImageView& suppliedImage, const CrimsonScanResolveRequest* request, CrimsonScanResolveResult* out_result) {
     if (!out_result || out_result->struct_size != sizeof(CrimsonScanResolveResult)) return false;
     const std::uint32_t savedSize = out_result->struct_size;
     *out_result = {};
@@ -939,7 +1079,7 @@ bool ResolveAddress(const CrimsonScanResolveRequest* request, CrimsonScanResolve
             return true;
         }
         case CRIMSON_RESOLVE_CONTAINING_FUNCTION: {
-            const ImageView image = OpenModuleImage(request->module_name);
+            const ImageView image = suppliedImage;
             const CodeRange fn = FindContainingFunction(image, addr);
             if (!fn) {
                 out_result->status = CRIMSON_SCAN_STATUS_NOT_FOUND;
@@ -951,7 +1091,7 @@ bool ResolveAddress(const CrimsonScanResolveRequest* request, CrimsonScanResolve
             return true;
         }
         case CRIMSON_RESOLVE_FUNCTION_RANGE: {
-            const ImageView image = OpenModuleImage(request->module_name);
+            const ImageView image = suppliedImage;
             const CodeRange fn = FunctionRangeAt(image, addr);
             if (!fn) {
                 out_result->status = CRIMSON_SCAN_STATUS_CONTRACT_FAILED;
@@ -963,7 +1103,7 @@ bool ResolveAddress(const CrimsonScanResolveRequest* request, CrimsonScanResolve
             return true;
         }
         case CRIMSON_RESOLVE_CALLS_FUNCTION: {
-            const ImageView image = OpenModuleImage(request->module_name);
+            const ImageView image = suppliedImage;
             const auto* callee = static_cast<const std::uint8_t*>(request->secondary_address);
             if (!CallsFunction(image, addr, callee)) {
                 out_result->status = CRIMSON_SCAN_STATUS_CONTRACT_FAILED;
@@ -1012,7 +1152,7 @@ bool ResolveAddress(const CrimsonScanResolveRequest* request, CrimsonScanResolve
             return true;
         }
         case CRIMSON_RESOLVE_IS_WRITABLE_DATA: {
-            const ImageView image = OpenModuleImage(request->module_name);
+            const ImageView image = suppliedImage;
             const std::size_t checkSize = request->instruction_size ? request->instruction_size : sizeof(void*);
             if (!IsWritableImageDataRange(image, addr, checkSize)) {
                 out_result->status = CRIMSON_SCAN_STATUS_CONTRACT_FAILED;
@@ -1023,7 +1163,7 @@ bool ResolveAddress(const CrimsonScanResolveRequest* request, CrimsonScanResolve
             return true;
         }
         case CRIMSON_RESOLVE_IS_EXECUTABLE: {
-            const ImageView image = OpenModuleImage(request->module_name);
+            const ImageView image = suppliedImage;
             if (!IsExecutableImageAddress(image, addr)) {
                 out_result->status = CRIMSON_SCAN_STATUS_CONTRACT_FAILED;
                 return false;
@@ -1032,13 +1172,70 @@ bool ResolveAddress(const CrimsonScanResolveRequest* request, CrimsonScanResolve
             out_result->status = CRIMSON_SCAN_STATUS_OK;
             return true;
         }
+        case CRIMSON_RESOLVE_IS_READABLE_DATA:
+        case CRIMSON_RESOLVE_POINTER_INDEX: {
+            std::lock_guard<std::mutex> lock(g_pointerSlotIndexMutex);
+            const bool ready = BuildPointerSlotIndexLocked(suppliedImage);
+            const auto bytes = request->instruction_size ? request->instruction_size : 1;
+            const bool ok = ready && (request->kind == CRIMSON_RESOLVE_POINTER_INDEX ||
+                IsReadableImageDataRange(suppliedImage, addr, bytes));
+            out_result->status = ok ? CRIMSON_SCAN_STATUS_OK : CRIMSON_SCAN_STATUS_CONTRACT_FAILED;
+            return ok;
+        }
+        case CRIMSON_RESOLVE_IS_RTTI_LOCATOR: {
+            const bool ok = IsCompleteObjectLocator(suppliedImage, addr);
+            out_result->status = ok ? CRIMSON_SCAN_STATUS_OK : CRIMSON_SCAN_STATUS_CONTRACT_FAILED;
+            return ok;
+        }
+        case CRIMSON_RESOLVE_UNIQUE_POINTER_SLOT: {
+            std::uint32_t count = 0;
+            out_result->resolved_address = FindUniquePointerSlot(suppliedImage, addr, &count);
+            out_result->captured_value = count;
+            out_result->status = count == 1 ? CRIMSON_SCAN_STATUS_OK :
+                (count ? CRIMSON_SCAN_STATUS_NOT_UNIQUE : CRIMSON_SCAN_STATUS_NOT_FOUND);
+            return out_result->resolved_address != nullptr;
+        }
+        case CRIMSON_RESOLVE_NEXT_FUNCTION: {
+            std::lock_guard<std::mutex> lock(g_functionEntryIndexMutex);
+            if (!EnsureFunctionEntryIndex(suppliedImage)) {
+                out_result->status = CRIMSON_SCAN_STATUS_NOT_FOUND;
+                return false;
+            }
+            const auto found = std::lower_bound(g_functionEntryIndex.begin(), g_functionEntryIndex.end(), addr,
+                [](const CachedImageFunctionEntry& fn, const std::uint8_t* value) { return fn.begin < value; });
+            if (found == g_functionEntryIndex.end()) {
+                out_result->status = CRIMSON_SCAN_STATUS_NOT_FOUND;
+                return false;
+            }
+            out_result->resolved_address = const_cast<std::uint8_t*>(found->begin);
+            out_result->range_end = const_cast<std::uint8_t*>(found->end);
+            out_result->captured_value = found->detourBytes;
+            out_result->status = CRIMSON_SCAN_STATUS_OK;
+            return true;
+        }
+        case CRIMSON_RESOLVE_SECTION_RANGE: {
+            std::uint32_t index = 0;
+            bool found = false;
+            ForEachSection(suppliedImage, [&](const IMAGE_SECTION_HEADER& section,
+                const std::uint8_t* data, std::size_t bytes) {
+                const auto* first = IMAGE_FIRST_SECTION(suppliedImage.headers);
+                index = static_cast<std::uint32_t>(&section - first);
+                if (index != request->disp_offset) return;
+                out_result->resolved_address = const_cast<std::uint8_t*>(data);
+                out_result->range_end = const_cast<std::uint8_t*>(data + bytes);
+                out_result->captured_value = section.Characteristics;
+                found = true;
+            });
+            out_result->status = found ? CRIMSON_SCAN_STATUS_OK : CRIMSON_SCAN_STATUS_INVALID_RANGE;
+            return found;
+        }
         default:
             out_result->status = CRIMSON_SCAN_STATUS_INVALID_ARGUMENT;
             return false;
     }
 }
 
-bool FindRttiVtable(const CrimsonRttiVtableRequest* request, CrimsonRttiVtableResult* out_result) {
+bool FindRttiVtable(const ImageView& suppliedImage, const CrimsonRttiVtableRequest* request, CrimsonRttiVtableResult* out_result) {
     if (!out_result || out_result->struct_size != sizeof(CrimsonRttiVtableResult)) return false;
     const std::uint32_t savedSize = out_result->struct_size;
     *out_result = {};
@@ -1050,7 +1247,7 @@ bool FindRttiVtable(const CrimsonRttiVtableRequest* request, CrimsonRttiVtableRe
         return false;
     }
 
-    const ImageView image = OpenModuleImage(request->module_name);
+    const ImageView image = suppliedImage;
     if (!image) {
         out_result->status = CRIMSON_SCAN_STATUS_MODULE_NOT_FOUND;
         return false;
@@ -1058,6 +1255,7 @@ bool FindRttiVtable(const CrimsonRttiVtableRequest* request, CrimsonRttiVtableRe
 
     const std::string_view wanted(request->decorated_name);
     const std::uint8_t* matchedVtable = nullptr;
+    std::vector<const std::uint8_t*> matchedVtables;
     std::uint32_t matches = 0;
     {
         std::lock_guard<std::mutex> lock(g_rttiIndexMutex);
@@ -1069,6 +1267,7 @@ bool FindRttiVtable(const CrimsonRttiVtableRequest* request, CrimsonRttiVtableRe
         for (const RttiVtableEntry& entry : idx->entries) {
             if (entry.decorated_name == wanted) {
                 matchedVtable = entry.vtable;
+                matchedVtables.push_back(entry.vtable);
                 ++matches;
             }
         }
@@ -1079,6 +1278,33 @@ bool FindRttiVtable(const CrimsonRttiVtableRequest* request, CrimsonRttiVtableRe
         out_result->status = CRIMSON_SCAN_STATUS_NOT_FOUND;
         return false;
     }
+    // 多继承可产生同名虚表；给定函数目标时按全部候选中的唯一槽消歧。
+    // Multiple inheritance may produce same-owner tables; a target function selects its unique slot across all candidates.
+    if (request->slot_target) {
+        std::uint32_t slotMatches = 0;
+        for (const auto* table : matchedVtables) {
+            const auto count = CountVtableSlots(image, table);
+            for (std::uint32_t index = 0; index < count; ++index) {
+                const auto* slot = table + static_cast<std::size_t>(index) * sizeof(void*);
+                void* function = nullptr;
+                std::memcpy(&function, slot, sizeof(function));
+                if (function != request->slot_target) continue;
+                ++slotMatches;
+                out_result->vtable_address = const_cast<std::uint8_t*>(table);
+                out_result->slot_count = count;
+                out_result->resolved_slot_index = index;
+                out_result->slot_address = const_cast<std::uint8_t*>(slot);
+                out_result->slot_function = function;
+            }
+        }
+        out_result->status = slotMatches == 1 ? CRIMSON_SCAN_STATUS_OK :
+            (slotMatches ? CRIMSON_SCAN_STATUS_NOT_UNIQUE : CRIMSON_SCAN_STATUS_NOT_FOUND);
+        if (slotMatches != 1) {
+            out_result->slot_address = nullptr;
+            out_result->slot_function = nullptr;
+        }
+        return slotMatches == 1;
+    }
     if (matches != 1) {
         out_result->status = CRIMSON_SCAN_STATUS_NOT_UNIQUE;
         return false;
@@ -1087,31 +1313,6 @@ bool FindRttiVtable(const CrimsonRttiVtableRequest* request, CrimsonRttiVtableRe
     const std::uint32_t slotCount = CountVtableSlots(image, matchedVtable);
     out_result->vtable_address = const_cast<std::uint8_t*>(matchedVtable);
     out_result->slot_count = slotCount;
-
-    // 若指定了 slot_target，则在 vtable 中反查该目标函数的唯一槽位
-    // If slot_target is specified, locate its unique slot inside the vtable
-    if (request->slot_target) {
-        std::uint32_t foundIndex = UINT32_MAX;
-        std::uint32_t slotMatches = 0;
-        for (std::uint32_t i = 0; i < slotCount; ++i) {
-            const void* fn = nullptr;
-            std::memcpy(&fn, matchedVtable + static_cast<std::size_t>(i) * sizeof(void*), sizeof(fn));
-            if (fn == request->slot_target) {
-                foundIndex = i;
-                ++slotMatches;
-            }
-        }
-        if (slotMatches != 1) {
-            out_result->status = (slotMatches == 0) ? CRIMSON_SCAN_STATUS_NOT_FOUND : CRIMSON_SCAN_STATUS_NOT_UNIQUE;
-            return false;
-        }
-        out_result->resolved_slot_index = foundIndex;
-        out_result->slot_address = const_cast<std::uint8_t*>(
-            matchedVtable + static_cast<std::size_t>(foundIndex) * sizeof(void*));
-        out_result->slot_function = request->slot_target;
-        out_result->status = CRIMSON_SCAN_STATUS_OK;
-        return true;
-    }
 
     // 否则若指定了 slot_index（!= UINT32_MAX），直接读取该槽位
     // Otherwise if slot_index (!= UINT32_MAX) is specified, read that slot directly
@@ -1132,7 +1333,44 @@ bool FindRttiVtable(const CrimsonRttiVtableRequest* request, CrimsonRttiVtableRe
     return true;
 }
 
+bool ScanPattern(const CrimsonScanRequest* request, CrimsonScanResult* out_result) {
+    return ScanPattern(OpenModuleImage(request ? request->module_name : nullptr), request, out_result);
+}
+
+bool ResolveAddress(const CrimsonScanResolveRequest* request, CrimsonScanResolveResult* out_result) {
+    return ResolveAddress(OpenModuleImage(request ? request->module_name : nullptr), request, out_result);
+}
+
+bool FindRttiVtable(const CrimsonRttiVtableRequest* request, CrimsonRttiVtableResult* out_result) {
+    return FindRttiVtable(OpenModuleImage(request ? request->module_name : nullptr), request, out_result);
+}
+bool InspectDetour(const void* entry, CrimsonDetourInfo* out_info) {
+    if (!out_info || out_info->struct_size != sizeof(CrimsonDetourInfo)) return false;
+    *out_info = {};
+    out_info->struct_size = sizeof(CrimsonDetourInfo);
+    FunctionEntryDetour detour{};
+    if (!DecodeFunctionEntryDetour(static_cast<const std::uint8_t*>(entry), &detour)) return true;
+    out_info->has_detour = 1;
+    out_info->destination = const_cast<std::uint8_t*>(detour.destination);
+    out_info->overwritten_bytes = static_cast<std::uint32_t>(detour.overwrittenBytes);
+    if (detour.encoding)
+        std::strncpy(out_info->encoding, detour.encoding, sizeof(out_info->encoding) - 1);
+    return true;
+}
+
 void ResetScannerCaches() {
+    {
+        std::lock_guard<std::mutex> lock(g_pointerSlotIndexMutex);
+        g_pointerSlotIndexAttempted = false;
+        g_pointerSlotIndexReady.store(false, std::memory_order_release);
+        g_pointerSlotIndex.clear();
+        g_pointerSlotDataRanges.clear();
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_functionEntryIndexMutex);
+        g_functionEntryIndexAttempted = false;
+        g_functionEntryIndex.clear();
+    }
     std::lock_guard<std::mutex> lock(g_rttiIndexMutex);
     g_rttiIndices.clear();
 }

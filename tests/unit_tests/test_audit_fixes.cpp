@@ -181,10 +181,14 @@ int CheckDiagnosticsWindow() {
     config.UpdateDiagnosticsEnabled(true);
     config.UpdateDiagnosticsPeriodSeconds(120);
     config.ResetDefaults();
-    FIX_CHECK(!config.GetSnapshot().diagnostics_enabled && !diag.Enabled() && diag.PeriodSeconds() == 60);
+    FIX_CHECK(config.GetSnapshot().diagnostics_enabled && diag.Enabled() && diag.PeriodSeconds() == 60);
+    // 默认值恢复后诊断仍在采样，显式关闭才让热路径停下并清空窗口
+    // Diagnostics keep sampling after the defaults return; only an explicit disable stops the hot path and clears the window
+    config.UpdateDiagnosticsEnabled(false);
     diag.Tick(302, 0.016f);
     diag.SnapshotFrame(&summary);
     FIX_CHECK(summary.frames == 0);
+    config.UpdateDiagnosticsEnabled(true);
     return 0;
 }
 

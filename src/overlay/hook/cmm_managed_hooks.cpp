@@ -146,6 +146,22 @@ struct ManagedHookNode {
     }
 };
 
+// Windows Hook 独立管理，不混入函数入口链或改变调用方指定的线程范围。
+// Manage Windows hooks separately without joining function chains or changing caller-specified thread scope.
+struct ManagedWindowsHook {
+    std::string mod_id;
+    HHOOK hook = nullptr;
+    std::shared_ptr<void> callback_module;
+};
+
+// 手动卸载等待模组排空；自动清理无法证明回调退出，因此对应模块保留至进程退出。
+// Manual removal awaits mod-side draining; automatic cleanup retains modules until process exit without drain evidence.
+struct RetiredWindowsHookModule {
+    std::string mod_id;
+    std::shared_ptr<void> module;
+    bool retain_until_exit = false;
+};
+
 // 单个目标地址上的多模组共享 Hook 链
 // Shared multi-mod hook chain for a single target address
 struct TargetChain {
@@ -160,19 +176,22 @@ struct TargetChain {
     std::vector<std::shared_ptr<ManagedHookNode>> nodes;
 };
 
-// 原子写入虚表槽指针（临时调整页保护）
-// Atomically write a vtable slot pointer (temporarily adjusting page protection)
-bool PatchVtableSlot(void* slot_address, void* new_value, void** out_old_value) noexcept {
+// 仅替换预期槽值，避免覆盖同时安装或后装的外部 Hook。
+// Replace only the expected slot value, preserving concurrent or later external hooks.
+bool PatchVtableSlot(void* slot_address, void* expected, void* new_value) noexcept {
     if (!slot_address || !scanner::IsReadableMemory(slot_address, sizeof(void*))) return false;
     DWORD oldProtect = 0;
     if (!VirtualProtect(slot_address, sizeof(void*), PAGE_READWRITE, &oldProtect)) {
         return false;
     }
-    void* prev = InterlockedExchangePointer(reinterpret_cast<void* volatile*>(slot_address), new_value);
+    void* prev = InterlockedCompareExchangePointer(
+        reinterpret_cast<void* volatile*>(slot_address), new_value, expected);
     DWORD dummy = 0;
-    VirtualProtect(slot_address, sizeof(void*), oldProtect, &dummy);
-    if (out_old_value) *out_old_value = prev;
-    return true;
+    if (!VirtualProtect(slot_address, sizeof(void*), oldProtect, &dummy)) {
+        VirtualProtect(slot_address, sizeof(void*), oldProtect, &dummy);
+        LogWarn("ManagedHook slot protection restore failed; ownership retained");
+    }
+    return prev == expected;
 }
 
 // 将 UTF-8 字符串拷贝至固定长度缓冲区（截断保底）
@@ -227,12 +246,49 @@ struct ManagedHookState {
     std::uint64_t next_seq = 1;
     std::unordered_map<TargetKey, std::unique_ptr<TargetChain>, TargetKeyHash> chains;
     std::unordered_map<CrimsonHookHandle, std::shared_ptr<ManagedHookNode>> handles;
+    std::unordered_map<void*, std::shared_ptr<ManagedWindowsHook>> windows_hooks;
+    std::vector<RetiredWindowsHookModule> retired_windows_modules;
     std::int32_t last_error_code = 0;
     std::string last_error_stage;
 
     void RecordErrorLocked(std::int32_t code, const char* stage) {
         last_error_code = code;
         last_error_stage = stage ? stage : "";
+    }
+
+    // 共用同一模块的引用控制块，避免删除节点时在管理器锁内执行 FreeLibrary。
+    // Share one reference control block per module so node removal never calls FreeLibrary under the manager lock.
+    std::shared_ptr<void> FindWindowsHookModuleLocked(HMODULE module) const {
+        for (const auto& [_, node] : windows_hooks) {
+            if (node->callback_module.get() == module) return node->callback_module;
+        }
+        for (const auto& retired : retired_windows_modules) {
+            if (retired.module.get() == module) return retired.module;
+        }
+        return {};
+    }
+
+    bool RemoveWindowsHookLocked(const char* mod_id, void* handle, bool retainUntilExit) {
+        const auto it = windows_hooks.find(handle);
+        if (it == windows_hooks.end() || (mod_id && it->second->mod_id != mod_id)) return false;
+        const auto& node = *it->second;
+        auto retired = std::find_if(retired_windows_modules.begin(), retired_windows_modules.end(),
+            [&](const RetiredWindowsHookModule& item) {
+                return item.mod_id == node.mod_id && item.module == node.callback_module;
+            });
+        if (retired == retired_windows_modules.end()) {
+            // 在卸钩之前完成分配，失败时仍有完整的活动所有权。
+            // Allocate before unhooking so allocation failure leaves active ownership intact.
+            retired_windows_modules.push_back({node.mod_id, node.callback_module, retainUntilExit});
+        } else if (retainUntilExit) {
+            retired->retain_until_exit = true;
+        }
+        if (!UnhookWindowsHookEx(node.hook)) {
+            RecordErrorLocked(static_cast<std::int32_t>(GetLastError()), "windows_remove");
+            return false;
+        }
+        windows_hooks.erase(it);
+        return true;
     }
 
     // 按优先级降序、注册序号升序重排目标链，并原子刷新全部跳板槽
@@ -263,8 +319,11 @@ struct ManagedHookState {
         if (chain.detached) return true;
         chain.entry_relay.SetTarget(chain.real_trampoline);
         if (chain.key.is_vtable_slot) {
-            void* ignored = nullptr;
-            chain.detached = PatchVtableSlot(chain.key.target, chain.real_trampoline, &ignored);
+            void* current = nullptr;
+            std::memcpy(&current, chain.key.target, sizeof(current));
+            chain.detached = current == chain.real_trampoline ||
+                PatchVtableSlot(chain.key.target, chain.entry_relay.code, chain.real_trampoline);
+
         } else {
             // 仅当入口字节仍与本管理器启用时写入的字节完全一致、且 CDAL 未在同目标挂接活动钩子时才恢复，否则保留直通跳板避免覆盖外部钩子。
             // Only restore entry bytes if they still match what this manager wrote on enable and CDAL has no active hook at the target; otherwise keep the relay as a pass-through so an external hook chained on top is never overwritten.
@@ -333,7 +392,7 @@ struct ManagedHookState {
                 std::memcpy(&origFn, request->target, sizeof(origFn));
                 newChain->real_trampoline = origFn;
                 newChain->entry_relay.SetTarget(origFn);
-                if (!PatchVtableSlot(request->target, newChain->entry_relay.code, &newChain->real_trampoline)) {
+                if (!PatchVtableSlot(request->target, origFn, newChain->entry_relay.code)) {
                     return 0;
                 }
                 newChain->entry_relay.SetTarget(newChain->real_trampoline);
@@ -490,6 +549,70 @@ ManagedHookManager& ManagedHookManager::Instance() {
 
 ManagedHookManager::~ManagedHookManager() = default;
 
+void* ManagedHookManager::InstallWindowsHook(const char* mod_id, std::int32_t hook_id,
+                                            void* callback, std::uint32_t thread_id) {
+    if (!mod_id || !SafeModId(mod_id) || !callback || !scanner::IsExecutableMemory(callback)) return nullptr;
+    if (hook_id == WH_GETMESSAGE) {
+        if (!thread_id) return nullptr;
+        HANDLE thread = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, thread_id);
+        if (!thread) return nullptr;
+        const DWORD process = GetProcessIdOfThread(thread);
+        CloseHandle(thread);
+        if (process != GetCurrentProcessId()) return nullptr;
+    } else if ((hook_id != WH_KEYBOARD_LL && hook_id != WH_MOUSE_LL) || thread_id != 0) {
+        return nullptr;
+    }
+
+    auto node = std::make_shared<ManagedWindowsHook>();
+    node->mod_id = mod_id;
+    HMODULE module = nullptr;
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                           reinterpret_cast<LPCWSTR>(callback), &module)) return nullptr;
+    std::shared_ptr<void> acquired(module, [](void* value) { FreeLibrary(static_cast<HMODULE>(value)); });
+    auto& st = State();
+    {
+        std::lock_guard<std::mutex> lock(st.mutex);
+        node->callback_module = st.FindWindowsHookModuleLocked(module);
+        if (!node->callback_module) node->callback_module = acquired;
+        // 先发布所有权容器，再注册系统 Hook，避免安装成功后分配失败遗失句柄。
+        // Allocate the ownership entry before registering the system hook to avoid losing an installed handle.
+        void* handle = node.get();
+        st.windows_hooks.emplace(handle, node);
+        node->hook = SetWindowsHookExW(hook_id, reinterpret_cast<HOOKPROC>(callback), module, thread_id);
+        if (!node->hook) {
+            st.RecordErrorLocked(static_cast<std::int32_t>(GetLastError()), "windows_install");
+            st.windows_hooks.erase(handle);
+            return nullptr;
+        }
+    }
+    return node.get();
+}
+
+bool ManagedHookManager::RemoveWindowsHook(const char* mod_id, void* handle) {
+    if (!mod_id || !SafeModId(mod_id) || !handle) return false;
+    auto& st = State();
+    std::lock_guard<std::mutex> lock(st.mutex);
+    return st.RemoveWindowsHookLocked(mod_id, handle, false);
+}
+
+void ManagedHookManager::ReleaseRetiredWindowsHooks(const std::string& mod_id) {
+    if (mod_id.empty()) return;
+    std::vector<std::shared_ptr<void>> released;
+    auto& st = State();
+    {
+        std::lock_guard<std::mutex> lock(st.mutex);
+        released.reserve(st.retired_windows_modules.size());
+        for (auto it = st.retired_windows_modules.begin(); it != st.retired_windows_modules.end();) {
+            if (it->mod_id == mod_id && !it->retain_until_exit) {
+                released.push_back(std::move(it->module));
+                it = st.retired_windows_modules.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+}
+
 CrimsonHookHandle ManagedHookManager::Install(const char* mod_id, const CrimsonHookRequest* request) {
     const bool modEnabled = (mod_id && SafeModId(mod_id)) ? ModRegistry::Instance().IsModEnabled(mod_id) : true;
     auto& st = State();
@@ -511,10 +634,11 @@ bool ManagedHookManager::InstallBatch(const char* mod_id, const CrimsonHookReque
     for (std::uint32_t i = 0; i < count; ++i) {
         const CrimsonHookHandle h = st.InstallLocked(mod_id, &requests[i], modEnabled);
         if (h == 0) {
-            for (auto it = installed.rbegin(); it != installed.rend(); ++it) {
-                st.RemoveLocked(mod_id, *it);
+            // 回滚失败的句柄仍交还调用方，不能丢失尚存 Hook 的所有权。
+            // Return handles whose rollback failed so callers retain ownership of surviving hooks.
+            for (std::size_t index = installed.size(); index > 0; --index) {
+                if (st.RemoveLocked(mod_id, installed[index - 1])) out_handles[index - 1] = 0;
             }
-            std::memset(out_handles, 0, static_cast<std::size_t>(count) * sizeof(CrimsonHookHandle));
             return false;
         }
         installed.push_back(h);
@@ -737,26 +861,12 @@ bool ManagedHookManager::ListTargetHooks(void* target, bool is_vtable_slot,
 }
 
 bool ManagedHookManager::InspectTargetDetour(const void* target, CrimsonDetourInfo* out_info) {
-    if (!target || !out_info || out_info->struct_size != sizeof(CrimsonDetourInfo)) return false;
-    const std::uint32_t savedSize = out_info->struct_size;
-    *out_info = {};
-    out_info->struct_size = savedSize;
-
-    FunctionEntryDetour detour{};
-    if (!DecodeFunctionEntryDetour(static_cast<const std::uint8_t*>(target), &detour)) {
-        out_info->has_detour = 0;
-        return true;
-    }
-    out_info->has_detour = 1;
-    out_info->destination = const_cast<std::uint8_t*>(detour.destination);
-    out_info->overwritten_bytes = static_cast<std::uint32_t>(detour.overwrittenBytes);
-    if (detour.encoding) {
-        CopyBoundedString(out_info->encoding, sizeof(out_info->encoding), detour.encoding);
-    }
-    HookModuleNameForAddress(detour.destination, out_info->destination_module, sizeof(out_info->destination_module));
+    if (!scanner::InspectDetour(target, out_info)) return false;
+    if (out_info->has_detour)
+        HookModuleNameForAddress(out_info->destination, out_info->destination_module,
+                                sizeof(out_info->destination_module));
     return true;
 }
-
 bool ManagedHookManager::ListModHooks(const char* mod_id, CrimsonHookInfo* out_infos,
                                       std::uint32_t max_count, std::uint32_t* out_total_count) {
     if (out_total_count) *out_total_count = 0;
@@ -845,12 +955,22 @@ void ManagedHookManager::RemoveModHooks(const std::string& mod_id) {
     for (CrimsonHookHandle h : toRemove) {
         st.RemoveLocked(mod_id.c_str(), h);
     }
+    for (auto it = st.windows_hooks.begin(); it != st.windows_hooks.end();) {
+        const auto current = it++;
+        if (current->second->mod_id == mod_id) {
+            st.RemoveWindowsHookLocked(mod_id.c_str(), current->first, true);
+        }
+    }
 }
 
 bool ManagedHookManager::Shutdown() {
     auto& st = State();
     std::lock_guard<std::mutex> lock(st.mutex);
     bool detached = true;
+    for (auto it = st.windows_hooks.begin(); it != st.windows_hooks.end();) {
+        const auto current = it++;
+        if (!st.RemoveWindowsHookLocked(nullptr, current->first, true)) detached = false;
+    }
     for (auto& [_, chain] : st.chains) {
         for (const auto& node : chain->nodes) {
             node->user_enabled = false;

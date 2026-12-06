@@ -69,18 +69,44 @@ public:
     // [GameCSS] templatecommon.css:1884 #QuikSlotTabbarBodyWrap width/height 650px：轮盘盒与环底暗盘尺寸。
     // [GameCSS] templatecommon.css:1884 #QuikSlotTabbarBodyWrap width/height 650px: wheel box and ring wash size.
     static constexpr float kRingBox = 650.0f;
-    // [GameCSS] itemquickslotview2.css:474 .radial-cursor-line：9px 高指针线，脚本按 max-line-distance 100 拉伸。
-    // [GameCSS] itemquickslotview2.css:474 .radial-cursor-line: 9px tall pointer line stretched by the script up to max-line-distance 100.
+    // [GameCSS] itemquickslotview2.css:472-477 .radial-cursor-line：9px 高指针线，端点由径向光标脚本的线宽决定。
+    // [GameCSS] itemquickslotview2.css:472-477 .radial-cursor-line: a 9px pointer line whose endpoint is set by the radial cursor script.
     static constexpr float kCursorLineHeight = 9.0f;
-    static constexpr float kCursorLineMaxLength = 142.0f;
-    static constexpr float kCursorStickMaxLength = 142.0f;
+    // [GameCSS] itemquickslotview2.css:476 .radial-cursor-tip 位于 left:97%，使用 25px 节点盒及 100% 背景尺寸。
+    // [GameCSS] itemquickslotview2.css:476 .radial-cursor-tip sits at left:97% in a 25px node box with 100% background size.
+    static constexpr float kRadialCursorTipAnchor = .97f;
+    // [GameHTML] quickslotitem.thtml:112,119 QuickSlotItem.RadialCursor max-line-distance="100"：鼠标与摇杆的光标线延伸到 100px。
+    // [GameHTML] quickslotitem.thtml:112,119 QuickSlotItem.RadialCursor max-line-distance="100": mouse and stick pointer lines extend to 100px.
+    static constexpr float kCursorLineMaxLength = 100.0f;
+    static constexpr float kCursorStickMaxLength = 100.0f;
     // [GameCSS] itemquickslotview2.css:474 .radial-cursor-line background-size 270px 9px：平铺贴图一格的宽度，线只画首段。
     // [GameCSS] itemquickslotview2.css:474 .radial-cursor-line background-size 270px 9px: the width of one tile; the line draws only its head.
     static constexpr float kCursorLineTileWidth = 270.0f;
-    // [GameCSS] itemquickslotview2.css:475-477：中心点 12px、尖端与命中箭头 25px。
-    // [GameCSS] itemquickslotview2.css:475-477: 12px center dot, 25px tip and hit arrow.
+    // [GameCSS] itemquickslotview2.css:475-476：中心点为 12px 盒，尖端盒为 25px，背景均按 100% 尺寸绘制。
+    // [GameCSS] itemquickslotview2.css:475-476: the center is a 12px box and the tip a 25px box, both with a 100% background size.
     static constexpr float kCursorPointSize = 12.0f;
     static constexpr float kCursorTipSize = 25.0f;
+    struct CursorGeometry {
+        D2D1_RECT_F line;
+        D2D1_RECT_F point;
+        D2D1_RECT_F tip;
+    };
+    // [GameHTML] itemquickslotview2.html:123-135；itemquickslotview2.css:383-395：快速轮盘专属的 170px 紧凑提示区。
+    // [GameHTML] itemquickslotview2.html:123-135; itemquickslotview2.css:383-395: the wheel's native 170px compact guide area.
+    static constexpr float kRadialGuideWrapWidth = 170.0f;
+    static constexpr float kRadialGuideWrapHeight = 40.0f;
+    // [GameCSS] templatecommon.css:360-363：中央最小宽 46px，最小高 27px，左右底板各宽 35px。
+    // [GameCSS] templatecommon.css:360-363: center minimum width 46px, minimum height 27px, with 35px side plates.
+    static constexpr float RadialGuideCenterMinWidth = 46.0f;
+    static constexpr float RadialGuideBubbleHeight = 27.0f;
+    static constexpr float RadialGuideSideWidth = 35.0f;
+    // [GameHTML] itemquickslotview2.html:124-134 #QuickSlotItemKeyGuide 位于 left:65px、bottom:-55px。
+    // [GameHTML] itemquickslotview2.html:124-134 #QuickSlotItemKeyGuide uses left:65px and bottom:-55px.
+    static constexpr float kQuickSlotGuideLeft = 65.0f;
+    static constexpr float kQuickSlotGuideBottom = -55.0f;
+    // [GameHTML] itemquickslotview2.html:125-126 左右选择提示位于 left:0 与 left:132px。
+    // [GameHTML] itemquickslotview2.html:125-126 the two side prompts use left:0 and left:132px.
+    static constexpr float kQuickSlotGuideSideLeft = 132.0f;
     // [GameCSS] itemquickslotview2.css:474-477 #c0a778 正片叠底：指针四件套的染色。
     // [GameCSS] itemquickslotview2.css:474-477 #c0a778 multiply: the tint of the four pointer parts.
     static constexpr float kCursorTintR = 192.0f / 255.0f;
@@ -94,10 +120,8 @@ public:
     // [GameCSS] itemquickslotview2.css:167-170 focus_in: the background reaches 1.01 at 50ms and 1 at 100ms; option changes use the separate 120ms animation at :331-352.
     static constexpr ULONGLONG kFocusMs = 117;
     static constexpr ULONGLONG kSelectMs = 120;
-    // [GameCode] CrimsonDesert.exe RVA 0x128a1f7..0x128a21b (UIGamePlayControlCommon_RadialCursor):
-    // [GameCode] CrimsonDesert.exe RVA 0x128a1f7..0x128a21b (UIGamePlayControlCommon_RadialCursor):
-    // 鼠标中心死区判定为 dx*dx + dy*dy < 100.0（即半径 10px），而非 64px。
-    // The native mouse center deadzone is dx*dx + dy*dy < 100.0 (radius 10 px), not 64 px.
+    // [GameHTML] quickslotitem.thtml:112 UIGamePlayControlCommon_RadialCursor 绑定径向指针组件；鼠标中心死区为半径 10px。
+    // [GameHTML] quickslotitem.thtml:112 UIGamePlayControlCommon_RadialCursor binds the radial pointer; the mouse center deadzone radius is 10px.
     static constexpr float kMouseDeadzone = 10.0f;
     static constexpr float kStickDeadzone = 0.5f;
     // [GameSeq] itemquickslotview2.css:1-4 的 .cpp-show 与 .cpp-hide 分别指向 cd_seq_ui_itemquickslot_all_appear 与 all_disappear，
@@ -130,6 +154,18 @@ public:
     // 方向到扇区：扇区 0 居中于正上方并顺时针排列；dx 向右、dy 向下；在死区内返回 -1。
     // Direction to slice: slice 0 is centered at 12 o'clock, clockwise; dx right, dy down; returns -1 inside the deadzone.
     static int SliceFromVector(float dx, float dy, std::size_t count, float deadzone) noexcept;
+    // 按真实径向光标样式计算指针线、中心点与尖端盒；尖端属于旋转线节点，长度为线端到中心的距离。
+    // Compute the native radial cursor line, center and tip box; the tip belongs to the rotated line node and length is its distance from the center.
+    static CursorGeometry CursorLayout(float length) noexcept;
+    // 计算轮盘按键提示的紧凑屏幕布局；页签提示与底部提示分组保留独立命中区。
+    // Compute compact radial keyguide screen layout, preserving separate hit areas for page and footer groups.
+    static void LayoutRadialKeyguides(std::vector<KeyguideButton>& guides, float centerX, float centerY,
+                                      float viewW, float viewH, bool gamepad, std::size_t pageGuideFirst,
+                                      std::size_t pageGuideCount, std::size_t footerGuideCount);
+    // 用 ViewportMetrics 安排提示并按动作识别页签与返回分组。
+    // Arrange guides using ViewportMetrics and identify page and back groups by action.
+    static void LayoutRadialKeyguides(std::vector<KeyguideButton>& guides, const ViewportMetrics& viewport,
+                                      float centerX, float centerY, bool gamepad);
     // 只收录开关、按钮（无确认弹窗）、下拉、枚举按钮、滑块与数字；跳过只读、隐藏和 HIDE 标志的条目。
     // Only toggles, buttons (without confirmation), dropdowns, enum buttons, sliders and numbers qualify; read-only, hidden and HIDE-flagged items are skipped.
     static bool IsQuickActionable(const RegisteredSection& section, const RegisteredItem& item) noexcept;
@@ -179,6 +215,9 @@ private:
     // Move the highlighted entry's order in the wheel and keep focus on its new slot on success.
     bool MoveHovered(int delta, const std::string& lang, ULONGLONG now);
     void ChangePage(int delta, ULONGLONG now);
+    // 在按键操作实际执行时启动交互提示按压态。
+    // Start interaction-guide press feedback only when a key action actually executes.
+    void SetGuidePress(OverlayAction action, ULONGLONG now) noexcept;
     void Activate(int index, int direction, const std::string& lang, ULONGLONG now);
     bool ApplyItem(const RadialSlice& slice, int direction);
     bool SaveActiveMod();
@@ -216,6 +255,8 @@ private:
     std::size_t m_pageCount = 1;
     int m_hovered = -1;
     ULONGLONG m_hoverTick = 0;
+    ULONGLONG m_guidePressTick = 0;
+    OverlayAction m_guidePressAction = OverlayAction::None;
     ULONGLONG m_openTick = 0;
     ULONGLONG m_closeTick = 0;
     float m_closeAlpha = 1.0f, m_closeDim = 1.0f, m_closeScale = 1.0f, m_closeHeader = 1.0f;

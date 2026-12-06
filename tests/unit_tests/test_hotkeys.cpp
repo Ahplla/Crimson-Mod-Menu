@@ -87,7 +87,7 @@ int TestHotkeyListeners() {
 
     CrimsonHotkeyListener invalid{sizeof(invalid), bindings, 3, nullptr, nullptr, &Record, &events, 0, 1};
     invalid.struct_size = 0; HOTKEY_CHECK(!mod.SetHotkeyListener("action", &invalid));
-    invalid.struct_size = sizeof(invalid); invalid.flags = 1; HOTKEY_CHECK(!mod.SetHotkeyListener("action", &invalid));
+    invalid.struct_size = sizeof(invalid); invalid.flags = CRIMSON_HOTKEY_EXACT_GAMEPAD | 2u; HOTKEY_CHECK(!mod.SetHotkeyListener("action", &invalid));
     invalid.flags = 2; HOTKEY_CHECK(!mod.SetHotkeyListener("action", &invalid));
     invalid.flags = 0; invalid.binding_count = 33; HOTKEY_CHECK(!mod.SetHotkeyListener("action", &invalid));
     invalid.binding_count = 1; invalid.bindings = nullptr; HOTKEY_CHECK(!mod.SetHotkeyListener("action", &invalid));

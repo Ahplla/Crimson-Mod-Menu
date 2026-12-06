@@ -61,3 +61,7 @@
 // [GameCSS] templatecommon.css:1893 .quickslot-item-list-bg-8 cd_hud_itemquickslot_bg_00 900x900 铺满 650px 轮盘，并按 #333030 正片叠底烘焙。
 // [GameCSS] templatecommon.css:1893 .quickslot-item-list-bg-8 cd_hud_itemquickslot_bg_00 900x900 covering the 650px wheel, baked with the #333030 multiply.
 #define IDR_TEX_ITEMQUICKSLOT_WASH 122
+#define IDR_TEX_KEYBOARD_ICONS 123
+// [GameXML] texture/cd_uitexture_interaction_00.xml:1-6：交互气泡普通与按下态底板的整页原图。
+// [GameXML] texture/cd_uitexture_interaction_00.xml:1-6: whole-page source for the normal and pressed interaction-bubble plates.
+#define IDR_TEX_INTERACTION_00 124

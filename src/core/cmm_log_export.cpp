@@ -1,0 +1,156 @@
+#include "cmm_log_export.h"
+
+#include <miniz.h>
+#include <algorithm>
+#include <cwchar>
+#include <string>
+
+namespace cmm {
+namespace {
+
+namespace fs = std::filesystem;
+
+struct File {
+    HANDLE handle = INVALID_HANDLE_VALUE;
+    ~File() { Close(); }
+    explicit operator bool() const { return handle != INVALID_HANDLE_VALUE; }
+    bool Close() {
+        if (!*this) return true;
+        const bool closed = CloseHandle(handle) != FALSE;
+        handle = INVALID_HANDLE_VALUE;
+        return closed;
+    }
+};
+
+struct TempArchive {
+    fs::path path;
+    File file;
+    mz_zip_archive zip{};
+    bool owned = false;
+    ~TempArchive() {
+        mz_zip_writer_end(&zip);
+        file.Close();
+        if (owned) DeleteFileW(path.c_str());
+    }
+};
+
+bool Seek(HANDLE file, mz_uint64 offset) {
+    LARGE_INTEGER position{};
+    position.QuadPart = static_cast<LONGLONG>(offset);
+    return SetFilePointerEx(file, position, nullptr, FILE_BEGIN) != FALSE;
+}
+
+size_t WriteZip(void* context, mz_uint64 offset, const void* data, size_t size) {
+    const HANDLE file = static_cast<TempArchive*>(context)->file.handle;
+    DWORD written = 0;
+    if (size > MAXDWORD || !Seek(file, offset) ||
+        !WriteFile(file, data, static_cast<DWORD>(size), &written, nullptr))
+        return 0;
+    return written;
+}
+
+struct LogReader {
+    HANDLE file;
+    mz_uint64 length;
+    bool failed = false;
+};
+
+size_t ReadLog(void* context, mz_uint64 offset, void* data, size_t size) {
+    auto& reader = *static_cast<LogReader*>(context);
+    // Snapshot the file length at open. A logger may keep appending during the export.
+    if (offset >= reader.length) return 0;
+    const auto wanted = static_cast<DWORD>(std::min<mz_uint64>({size, reader.length - offset, MAXDWORD}));
+    DWORD read = 0;
+    if (!Seek(reader.file, offset) || !ReadFile(reader.file, data, wanted, &read, nullptr) || read != wanted) {
+        reader.failed = true;
+        return 0;
+    }
+    return read;
+}
+
+bool AddLog(mz_zip_archive& zip, const fs::path& path, const std::u8string& name) {
+    File source{CreateFileW(path.c_str(), GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+        FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_SEQUENTIAL_SCAN, nullptr)};
+    BY_HANDLE_FILE_INFORMATION info{};
+    if (!source || !GetFileInformationByHandle(source.handle, &info) ||
+        (info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)))
+        return false;
+
+    LogReader reader{source.handle, (static_cast<mz_uint64>(info.nFileSizeHigh) << 32) | info.nFileSizeLow};
+    constexpr mz_uint flags = MZ_BEST_SPEED | MZ_ZIP_FLAG_WRITE_HEADER_SET_SIZE;
+    return mz_zip_writer_add_read_buf_callback(&zip, reinterpret_cast<const char*>(name.c_str()),
+        ReadLog, &reader, reader.length, nullptr, nullptr, 0, flags, nullptr, 0, nullptr, 0) && !reader.failed;
+}
+
+} // namespace
+
+LogExportResult WriteLogArchive(const fs::path& root, const fs::path& destination) {
+    try {
+        const DWORD rootAttributes = GetFileAttributesW(root.c_str());
+        if (rootAttributes == INVALID_FILE_ATTRIBUTES) {
+            const auto error = GetLastError();
+            return error == ERROR_PATH_NOT_FOUND || error == ERROR_FILE_NOT_FOUND
+                ? LogExportResult::Empty : LogExportResult::Failed;
+        }
+        if (!(rootAttributes & FILE_ATTRIBUTE_DIRECTORY) || (rootAttributes & FILE_ATTRIBUTE_REPARSE_POINT))
+            return LogExportResult::Failed;
+
+        TempArchive temp{destination};
+        temp.path += L"." + std::to_wstring(GetCurrentProcessId()) + L".tmp";
+        for (auto it = fs::recursive_directory_iterator(root); it != fs::recursive_directory_iterator(); ++it) {
+            const auto& path = it->path();
+            const DWORD attributes = GetFileAttributesW(path.c_str());
+            if (attributes == INVALID_FILE_ATTRIBUTES) return LogExportResult::Failed;
+            if (attributes & FILE_ATTRIBUTE_REPARSE_POINT) {
+                it.disable_recursion_pending();
+                continue;
+            }
+            if ((attributes & FILE_ATTRIBUTE_DIRECTORY) || _wcsicmp(path.extension().c_str(), L".log") != 0)
+                continue;
+
+            if (!temp.owned) {
+                temp.file.handle = CreateFileW(temp.path.c_str(), GENERIC_WRITE, 0,
+                    nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+                if (!temp.file) return LogExportResult::Failed;
+                temp.owned = true;
+                temp.zip.m_pWrite = WriteZip;
+                temp.zip.m_pIO_opaque = &temp;
+                if (!mz_zip_writer_init_v2(&temp.zip, 0, 0)) return LogExportResult::Failed;
+            }
+
+            if (!AddLog(temp.zip, path, path.lexically_relative(root).generic_u8string()))
+                return LogExportResult::Failed;
+        }
+        if (!temp.owned) return LogExportResult::Empty;
+        if (!mz_zip_writer_finalize_archive(&temp.zip) || !FlushFileBuffers(temp.file.handle) ||
+            !temp.file.Close() || !MoveFileW(temp.path.c_str(), destination.c_str()))
+            return LogExportResult::Failed;
+        temp.owned = false;
+        return LogExportResult::Saved;
+    } catch (...) {
+        return LogExportResult::Failed;
+    }
+}
+
+LogExportResult ExportSupportLogs(HMODULE module) {
+    SYSTEMTIME utc{};
+    GetSystemTime(&utc);
+    wchar_t name[64]{};
+    std::swprintf(name, std::size(name), L"cmm-logs-export-%04u%02u%02u-%02u%02u%02uZ.zip",
+        utc.wYear, utc.wMonth, utc.wDay, utc.wHour, utc.wMinute, utc.wSecond);
+
+    std::wstring buffer(32768, L'\0');
+    const DWORD pathLength = GetModuleFileNameW(module, buffer.data(), static_cast<DWORD>(buffer.size()));
+    if (pathLength == 0 || pathLength >= buffer.size()) return LogExportResult::Failed;
+    auto root = fs::path(buffer.substr(0, pathLength));
+    root.replace_extension();
+
+    const DWORD profileLength = GetEnvironmentVariableW(L"USERPROFILE", buffer.data(), static_cast<DWORD>(buffer.size()));
+    if (profileLength == 0 || profileLength >= buffer.size()) return LogExportResult::Failed;
+    const auto desktop = fs::path(buffer.substr(0, profileLength)) / L"Desktop";
+    if (!desktop.is_absolute()) return LogExportResult::Failed;
+    return WriteLogArchive(root, desktop / name);
+}
+
+}

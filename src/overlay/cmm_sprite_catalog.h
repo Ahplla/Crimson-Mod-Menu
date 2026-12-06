@@ -52,6 +52,10 @@ enum class AtlasId : std::uint8_t {
     // [GameCSS] templatecommon.css:1893 .quickslot-item-list-bg-8：8 格轮盘 650px 环底暗盘（900x900 取整块）。
     // [GameCSS] templatecommon.css:1893 .quickslot-item-list-bg-8: 650px ring wash behind the 8-slot wheel (the whole 900x900 sheet).
     ItemQuickslotWash,
+    KeyboardIcons,
+    // [GameXML] texture/cd_uitexture_interaction_00.xml:1-3：交互气泡三层原始底板，顺序与资源表一致。
+    // [GameXML] texture/cd_uitexture_interaction_00.xml:1-3: three original interaction-bubble layers in resource order.
+    Interaction00,
     // 图集数量哨兵（不加载为真实图集）
     // Atlas count sentinel (not loaded as a real atlas)
     Count
@@ -73,8 +77,8 @@ enum class SpriteId : std::uint16_t {
     PadProgressBg,
     PadProgressBar,
 
-    // 原创功能符号；[GameCSS] keyguide.css:96 的 27px 图标框与 settingsview.css:40-45 的色彩作为风格参考。
-    // Original function symbols; [GameCSS] keyguide.css:96 supplies the 27px box and settingsview.css:40-45 supplies style colors.
+    // 原创功能符号；[GameCSS] templatecommon.css:364 的 27px 图标框与 settingsview.css:40-45 的色彩作为风格参考。
+    // Original function symbols; [GameCSS] templatecommon.css:364 supplies the 27px box and settingsview.css:40-45 supplies style colors.
     Function_Back,
     Function_Forward,
     Function_Expand,
@@ -90,8 +94,8 @@ enum class SpriteId : std::uint16_t {
     Function_Clear,
     Function_Confirm,
     Function_Cancel,
-    // 用户要求的原创字体符号；[GameCSS] keyguide.css:96 为 27px，settingsview.css:40-45 提供现有图标配色。
-    // Original font symbol requested by the user; [GameCSS] keyguide.css:96 supplies 27px sizing and settingsview.css:40-45 supplies existing icon colors.
+    // 用户要求的原创字体符号；[GameCSS] templatecommon.css:364 为 27px，settingsview.css:40-45 提供现有图标配色。
+    // Original font symbol requested by the user; [GameCSS] templatecommon.css:364 supplies 27px sizing and settingsview.css:40-45 supplies existing icon colors.
     Function_Font,
 
     // cd_common_bg_00
@@ -255,6 +259,24 @@ enum class SpriteId : std::uint16_t {
     // [GameCSS] itemquickslotview2.css:477 .radial-cursor-tip.cpp-enter-slot：cd_common_queickslot_cursor_arrow（50x50 命中格时的箭头）
     // [GameCSS] itemquickslotview2.css:477 .radial-cursor-tip.cpp-enter-slot: cd_common_queickslot_cursor_arrow (50x50 arrow while a slot is hit)
     Common00_QuickslotCursorArrow,
+    // [GameXML] cd_hud_itemquickslot_03.xml:12 GetRect="815,895,200,66"：轮盘页签的 90x30 选中底板。
+    // [GameXML] cd_hud_itemquickslot_03.xml:12 GetRect="815,895,200,66": the 90x30 checked plate of the radial tab.
+    Quickslot_TabCheck,
+    // [GameXML] cd_hud_itemquickslot_03.xml:13 GetRect="847,443,160,160"：轮盘页签的 55x55 焦点圆环。
+    // [GameXML] cd_hud_itemquickslot_03.xml:13 GetRect="847,443,160,160": the 55x55 focus ring of the radial tab.
+    Quickslot_TabRim,
+    // [GameXML] cd_hud_itemquickslot_03.xml:14 GetRect="1,773,200,200"：轮盘页签的 170x170 金色焦点光晕。
+    // [GameXML] cd_hud_itemquickslot_03.xml:14 GetRect="1,773,200,200": the 170x170 gold focus light of the radial tab.
+    Quickslot_TabLight,
+    // [GameXML] texture/cd_uitexture_interaction_00.xml:1-3：交互气泡中央、左侧与右侧三层底板。
+    // [GameXML] texture/cd_uitexture_interaction_00.xml:1-3: center, left and right layers of the interaction bubble.
+    Interaction_BubbleCenter,
+    Interaction_BubbleLeft,
+    Interaction_BubbleRight,
+    // [GameXML] texture/cd_uitexture_interaction_00.xml:4,6：按下态独立的左右两层底板。
+    // [GameXML] texture/cd_uitexture_interaction_00.xml:4,6: separate left and right plates for the pressed state.
+    Interaction_BubbleLeftTrigger,
+    Interaction_BubbleRightTrigger,
     // [GameCSS] templatecommon.css:1893 轮盘环底暗盘：整张 650px 材质。
     // [GameCSS] templatecommon.css:1893 the ring wash of the wheel: one 650px material.
     ItemQuickslot_Wash
@@ -270,6 +292,23 @@ struct SpriteInfo {
     // Source rect (left, top, right, bottom)
     D2D1_RECT_F rect{0, 0, 0, 0};
 };
+
+inline SpriteInfo GetKeyboardBindingIcon(unsigned vk, wchar_t punctuation) {
+    if (vk == VK_APPS) return {AtlasId::KeyboardIcons, {84, 0, 164, 80}};
+    if (IsKeyboardPunctuationKey(vk)) {
+        // The game atlas uses fixed US legends, so look them up by symbol.
+        switch (punctuation) {
+            case L'~': return {AtlasId::KeyboardIcons, {0, 0, 80, 80}};
+            case L'[': vk = VK_OEM_4; break;
+            case L']': vk = VK_OEM_6; break;
+            case L'\\': vk = VK_OEM_5; break;
+            case L'/': vk = VK_OEM_2; break;
+            default: return {};
+        }
+    }
+    const auto r = KeyIconRectForVK(vk);
+    return r.valid ? SpriteInfo{AtlasId::Keyguide01, {r.x, r.y, r.x + r.w, r.y + r.h}} : SpriteInfo{};
+}
 
 // 查询精灵的图集与 UV 矩形；未知 id 落到 default 返回空矩形
 // Look up a sprite's atlas and UV rect; unknown ids hit default and return an empty rect
@@ -289,8 +328,8 @@ inline SpriteInfo GetSpriteInfo(SpriteId id) {
     if (id == SpriteId::KeyProgressBg) return {AtlasId::Keyguide01, {493, 723, 573, 803}};
     if (id == SpriteId::PadProgressBar) return {AtlasId::Keyguide00, {83, 493, 163, 573}};
     if (id == SpriteId::PadProgressBg) return {AtlasId::Keyguide00, {83, 575, 163, 655}};
-    // 原创 UV：generate-ui-icons.py 每种颜色输出 4×4 个 128px 单元；[GameCSS] keyguide.css:96 为尺度参考，settingsview.css:40-45 为预烘焙 multiply 配色参考。
-    // Original UVs: generate-ui-icons.py outputs 4x4 cells of 128px per color; [GameCSS] keyguide.css:96 references sizing and settingsview.css:40-45 references baked multiply tint.
+    // 原创 UV：generate-ui-icons.py 每种颜色输出 4×4 个 128px 单元；[GameCSS] templatecommon.css:364 为尺度参考，settingsview.css:40-45 为预烘焙 multiply 配色参考。
+    // Original UVs: generate-ui-icons.py outputs 4x4 cells of 128px per color; [GameCSS] templatecommon.css:364 references sizing and settingsview.css:40-45 references baked multiply tint.
     if (id >= SpriteId::Function_Back && id <= SpriteId::Function_Font) {
         const auto index = static_cast<unsigned>(id) - static_cast<unsigned>(SpriteId::Function_Back);
         const float x = static_cast<float>(index % 4) * 128.0f;
@@ -562,6 +601,38 @@ inline SpriteInfo GetSpriteInfo(SpriteId id) {
         // [GameXML] cd_common_00.xml:28 GetRect="803,196,50,50": the arrow tip shown while a slot is hit.
         case SpriteId::Common00_QuickslotCursorArrow:
             return { AtlasId::Common00, { 803.0f, 196.0f, 803.0f + 50.0f, 196.0f + 50.0f } };
+        // [GameXML] cd_hud_itemquickslot_03.xml:12 cd_hud_itemquickslot_tabber_check GetRect 815,895,200,66。
+        // [GameXML] cd_hud_itemquickslot_03.xml:12 cd_hud_itemquickslot_tabber_check GetRect 815,895,200,66.
+        case SpriteId::Quickslot_TabCheck:
+            return { AtlasId::ItemQuickslot03, { 815.0f, 895.0f, 815.0f + 200.0f, 895.0f + 66.0f } };
+        // [GameXML] cd_hud_itemquickslot_03.xml:13 cd_hud_itemquickslot_tabber_check_rim GetRect 847,443,160,160。
+        // [GameXML] cd_hud_itemquickslot_03.xml:13 cd_hud_itemquickslot_tabber_check_rim GetRect 847,443,160,160.
+        case SpriteId::Quickslot_TabRim:
+            return { AtlasId::ItemQuickslot03, { 847.0f, 443.0f, 847.0f + 160.0f, 443.0f + 160.0f } };
+        // [GameXML] cd_hud_itemquickslot_03.xml:14 cd_hud_itemquickslot_tabber_check_glow GetRect 1,773,200,200。
+        // [GameXML] cd_hud_itemquickslot_03.xml:14 cd_hud_itemquickslot_tabber_check_glow GetRect 1,773,200,200.
+        case SpriteId::Quickslot_TabLight:
+            return { AtlasId::ItemQuickslot03, { 1.0f, 773.0f, 1.0f + 200.0f, 773.0f + 200.0f } };
+        // [GameXML] texture/cd_uitexture_interaction_00.xml:2 GetRect 1,863,147,77。
+        // [GameXML] texture/cd_uitexture_interaction_00.xml:2 GetRect 1,863,147,77.
+        case SpriteId::Interaction_BubbleCenter:
+            return { AtlasId::Interaction00, { 1.0f, 863.0f, 148.0f, 940.0f } };
+        // [GameXML] texture/cd_uitexture_interaction_00.xml:1 GetRect 150,863,63,77。
+        // [GameXML] texture/cd_uitexture_interaction_00.xml:1 GetRect 150,863,63,77.
+        case SpriteId::Interaction_BubbleLeft:
+            return { AtlasId::Interaction00, { 150.0f, 863.0f, 213.0f, 940.0f } };
+        // [GameXML] texture/cd_uitexture_interaction_00.xml:3 GetRect 150,942,63,77。
+        // [GameXML] texture/cd_uitexture_interaction_00.xml:3 GetRect 150,942,63,77.
+        case SpriteId::Interaction_BubbleRight:
+            return { AtlasId::Interaction00, { 150.0f, 942.0f, 213.0f, 1019.0f } };
+        // [GameXML] texture/cd_uitexture_interaction_00.xml:4 GetRect 215,863,63,77。
+        // [GameXML] texture/cd_uitexture_interaction_00.xml:4 GetRect 215,863,63,77.
+        case SpriteId::Interaction_BubbleLeftTrigger:
+            return { AtlasId::Interaction00, { 215.0f, 863.0f, 278.0f, 940.0f } };
+        // [GameXML] texture/cd_uitexture_interaction_00.xml:6 GetRect 215,942,63,77。
+        // [GameXML] texture/cd_uitexture_interaction_00.xml:6 GetRect 215,942,63,77.
+        case SpriteId::Interaction_BubbleRightTrigger:
+            return { AtlasId::Interaction00, { 215.0f, 942.0f, 278.0f, 1019.0f } };
         // [GameCSS] templatecommon.css:1893：环底暗盘按整张材质绘制，材质宽高即 650px。
         // [GameCSS] templatecommon.css:1893: the ring wash draws as one material whose size is the 650px wheel box.
         case SpriteId::ItemQuickslot_Wash:

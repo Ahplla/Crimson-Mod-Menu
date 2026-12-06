@@ -751,8 +751,8 @@ bool ModRegistry::UnregisterMod(const std::string& mod_id) {
         released.push_back(std::move(m_custom_page.callbackModule));
         m_custom_page = {};
     }
-    if (m_visible_mod_id == mod_id) {
-        m_visible_mod_id.clear();
+    if (m_visible_items_mod_id == mod_id) {
+        m_visible_items_mod_id.clear();
         m_visible_items.clear();
     }
     m_visible_key_pool.erase(mod_id);
@@ -2477,7 +2477,7 @@ bool ModRegistry::DispatchCustomPageInput(const CrimsonCustomInputEvent& ev) {
 // Update the on-screen visible-items snapshot (written by the UI layout while the menu is open)
 void ModRegistry::UpdateVisibleItemsSnapshot(const std::string& mod_id, std::vector<VisibleItemRecord> items) {
     std::lock_guard<std::mutex> lock(m_mutex);
-    m_visible_mod_id = mod_id;
+    m_visible_items_mod_id = mod_id;
     m_visible_items = std::move(items);
 }
 
@@ -2485,7 +2485,7 @@ void ModRegistry::UpdateVisibleItemsSnapshot(const std::string& mod_id, std::vec
 // Clear the visible-items snapshot (called when the menu closes)
 void ModRegistry::ClearVisibleItemsSnapshot() {
     std::lock_guard<std::mutex> lock(m_mutex);
-    m_visible_mod_id.clear();
+    m_visible_items_mod_id.clear();
     m_visible_items.clear();
 }
 
@@ -2495,7 +2495,7 @@ bool ModRegistry::GetVisibleItems(const std::string& mod_id, CrimsonVisibleItemI
     std::lock_guard<std::mutex> lock(m_mutex);
     // 其它 Mod 或空快照直接返回总数 0
     // A different mod or an empty snapshot just reports a total of 0
-    if (m_visible_mod_id != mod_id || m_visible_items.empty()) {
+    if (m_visible_items_mod_id != mod_id || m_visible_items.empty()) {
         if (out_total_count) *out_total_count = 0;
         return true;
     }
