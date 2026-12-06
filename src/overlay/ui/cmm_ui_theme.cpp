@@ -376,6 +376,10 @@ void UiTheme::ReleaseBrushes() {
 // 释放全部文本格式
 // Release all text formats
 void UiTheme::ReleaseTextFormats() {
+    {
+        std::lock_guard<std::mutex> lock(m_valueFormatMutex);
+        m_threadSafeValueLeft.Reset();
+    }
     ReleaseTextShadows();
     SafeRelease(&m_formatTab);
     SafeRelease(&m_formatSection);
@@ -405,6 +409,11 @@ void UiTheme::ReleaseTextFormats() {
 // 释放主题持有的全部 D2D/DWrite 资源并复位缓存状态
 // Release every D2D/DWrite resource held by the theme and reset cached state
 void UiTheme::Release() {
+    {
+        std::lock_guard<std::mutex> lock(m_valueFormatMutex);
+        m_threadSafeValueLeft.Reset();
+        m_threadSafeDwriteFactory.Reset();
+    }
     ClearLayoutCache();
     ReleaseBrushes();
     ReleaseTextFormats();
@@ -748,6 +757,11 @@ void UiTheme::CreateTextFormats(IDWriteFactory* dwriteFactory, const std::string
         // Multiline text edit uses identical line spacing as description body (26px line height, 20px baseline)
         m_formatEditMultiline->SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, 26.0f, 20.0f);
     }
+    {
+        std::lock_guard<std::mutex> lock(m_valueFormatMutex);
+        m_threadSafeDwriteFactory = dwriteFactory;
+        m_threadSafeValueLeft = m_formatValueLeft;
+    }
 }
 
 // 确保渲染资源就绪：渲染目标变化时重建画刷，语言/字体变化时重建文本格式
@@ -756,6 +770,10 @@ void UiTheme::EnsureResources(ID2D1RenderTarget* dc, IDWriteFactory* dwriteFacto
                               HMODULE selfModule, const std::string& langCode) {
     if (!dwriteFactory) return;
     m_dwriteFactory = dwriteFactory;
+    {
+        std::lock_guard<std::mutex> lock(m_valueFormatMutex);
+        m_threadSafeDwriteFactory = dwriteFactory;
+    }
 
     // [GameEXE] PE 6B07E5E9，RVA 0x440F377/0x440F38E：FT_Load_Glyph flags=0x8006，禁用 hinting 并生成灰阶字形。
     // [GameEXE] PE 6B07E5E9, RVA 0x440F377/0x440F38E: FT_Load_Glyph flags=0x8006 disable hinting and render grayscale glyphs.
@@ -938,6 +956,35 @@ float UiTheme::MeasureTextWidth(const std::wstring& text, IDWriteTextFormat* fmt
     layout->GetMetrics(&metrics);
     layout->Release();
     return metrics.widthIncludingTrailingWhitespace;
+}
+
+bool UiTheme::HasValueFormatThreadSafe() const {
+    std::lock_guard<std::mutex> lock(m_valueFormatMutex);
+    return m_threadSafeDwriteFactory != nullptr && m_threadSafeValueLeft != nullptr;
+}
+
+bool UiTheme::MeasureValueTextWidthThreadSafe(const std::wstring& text, float maxWidth, float& outWidth) const {
+    Microsoft::WRL::ComPtr<IDWriteFactory> factory;
+    Microsoft::WRL::ComPtr<IDWriteTextFormat> format;
+    {
+        std::lock_guard<std::mutex> lock(m_valueFormatMutex);
+        factory = m_threadSafeDwriteFactory;
+        format = m_threadSafeValueLeft;
+    }
+    if (!factory || !format) return false;
+    if (text.empty()) {
+        outWidth = 0.0f;
+        return true;
+    }
+    Microsoft::WRL::ComPtr<IDWriteTextLayout> layout;
+    if (FAILED(factory->CreateTextLayout(text.data(), static_cast<UINT32>(text.size()),
+                                         format.Get(), maxWidth, 64.0f, &layout)) || !layout) {
+        return false;
+    }
+    DWRITE_TEXT_METRICS metrics{};
+    if (FAILED(layout->GetMetrics(&metrics))) return false;
+    outWidth = metrics.widthIncludingTrailingWhitespace;
+    return true;
 }
 
 // 画水平平滑渐隐线：两端各 24% 宽度分 8 步平滑衰减至透明，消除硬台阶断节，复刻 CSS mask-gradient
