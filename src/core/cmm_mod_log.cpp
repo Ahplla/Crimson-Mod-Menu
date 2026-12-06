@@ -436,6 +436,16 @@ bool ModLogStore::Log(const char* mod_id, CrimsonLogLevel level, const char* cat
     auto channel = state.ChannelLocked(mod_id);
     if (level < channel->min_level) return true;
     if (state.queue.size() >= kMaxQueuedModLogLines) { ++channel->dropped_lines; return false; }
+    // 若此前因队列满丢弃过日志行，在下一次成功入队时补记一条丢弃计数警告。
+    // If earlier lines were dropped due to a full queue, prepend a dropped-line warning on the next accepted write.
+    if (channel->dropped_lines > 0) {
+        const std::uint64_t dropped = std::exchange(channel->dropped_lines, 0);
+        std::array<char, 160> warn{};
+        std::snprintf(warn.data(), warn.size(),
+                      "[%s] [WARN] dropped_lines=%llu; reason=queue_busy_or_full\r\n",
+                      FormatUtcTimestamp().c_str(), static_cast<unsigned long long>(dropped));
+        line.insert(0, warn.data());
+    }
     const auto flags = channel->flags;
     const auto maxFiles = channel->max_files;
     state.EnqueueLocked([channel, line = std::move(line), flags, maxFiles, level, category, message] {
@@ -476,6 +486,27 @@ bool ModLogStore::Flush(const char* mod_id) {
         });
     }
     return done.get();
+}
+
+void ModLogStore::FlushAll() {
+    auto& state = State();
+    std::future<bool> done;
+    {
+        std::lock_guard lock(state.mutex);
+        if (state.stopping || state.channels.empty()) return;
+        std::vector<std::shared_ptr<ModLogChannel>> active;
+        active.reserve(state.channels.size());
+        for (const auto& [id, channel] : state.channels) active.push_back(channel);
+        done = QueueResultLocked<bool>(state, [active = std::move(active)] {
+            for (const auto& channel : active) {
+                if (channel && channel->file_handle != INVALID_HANDLE_VALUE) {
+                    FlushFileBuffers(channel->file_handle);
+                }
+            }
+            return true;
+        });
+    }
+    (void)done.get();
 }
 
 std::uint32_t ModLogStore::CopyLogPath(const char* mod_id, char* out_path_utf8, std::uint32_t capacity) {
@@ -540,11 +571,20 @@ int ModLogStore::Read(const char* mod_id, const char* file_name, std::uint32_t m
                     DWORD read = 0;
                     result.status = result.text.empty() ||
                         (ReadFile(file, result.text.data(), static_cast<DWORD>(result.text.size()), &read, nullptr) && read == result.text.size());
-                    // 尾部从完整行开始，避免截断 UTF-8 字符或半条记录。
-                    // Start a clipped tail on a full line to avoid broken UTF-8 or partial records.
+                    // 尾部从完整行开始，避免截断 UTF-8 字符或半条记录；单行超长不含换行时跳过残缺 UTF-8 续字节。
+                    // Start a clipped tail on a full line to avoid broken UTF-8 or partial records; if no newline exists, skip leading UTF-8 continuation bytes.
                     if (offset.QuadPart && !result.text.empty()) {
                         const auto newline = result.text.find('\n');
-                        if (newline != std::string::npos) result.text.erase(0, newline + 1);
+                        if (newline != std::string::npos) {
+                            result.text.erase(0, newline + 1);
+                        } else {
+                            std::size_t skip = 0;
+                            while (skip < result.text.size() &&
+                                   (static_cast<unsigned char>(result.text[skip]) & 0xC0u) == 0x80u) {
+                                ++skip;
+                            }
+                            if (skip) result.text.erase(0, skip);
+                        }
                     }
                 }
             }

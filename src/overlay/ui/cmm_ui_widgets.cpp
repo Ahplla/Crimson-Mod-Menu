@@ -1787,45 +1787,53 @@ void RenderRadialKeyguide(const RenderContext& ctx, const KeyguideButton& kg, fl
     const float press = std::clamp(pressWeight, 0.0f, 1.0f);
     // [GameHTML] keyguide.thtml:583,591：按键图标 27px，文字左右各 4px，气泡随标签增长。
     // [GameHTML] keyguide.thtml:583,591: 27px key icon and 4px text margins, with the bubble growing to fit its label.
-    const float labelWidth = ctx.theme->MeasureTextWidth(kg.label, ctx.theme->FormatInteractionKeyguide(), 126.0f);
-            // [GameCSS] templatecommon.css:364,366：图标左移 3px，文字左右各 4px；轮盘同样使用真实内边距。
-            // [GameCSS] templatecommon.css:364,366: the icon shifts 3px left and text has 4px side margins; the wheel uses those real paddings.
+    const float labelWidth = kg.label.empty() ? 0.0f
+        : ctx.theme->MeasureTextWidth(kg.label, ctx.theme->FormatInteractionKeyguide(), 260.0f);
+    // [GameCSS] templatecommon.css:360-366：中央内容盒最小宽 46px、高 27px，左右底板各 35px 紧贴中央两侧不重叠。
+    // [GameCSS] templatecommon.css:360-366: center content box min-width 46px & height 27px, with 35px side plates flush outside it.
     static constexpr float kIconSize = 27.0f;
     static constexpr float kIconOffsetX = -3.0f;
     static constexpr float kTextMargin = 4.0f;
     static constexpr float kSideWidth = 35.0f;
     static constexpr float kBubbleHeight = 27.0f;
-    const float contentLeft = std::max(RadialMenu::RadialGuideCenterMinWidth,
-        kIconSize + kIconOffsetX + labelWidth + kTextMargin * 2.0f);
-    // [GameHTML] keyguide.thtml:567,571-573：交互气泡由图标与文字确定宽度，并在轮盘提示组中居中。
-    // [GameHTML] keyguide.thtml:567,571-573: the interaction bubble sizes to its icon and text and centers within its wheel guide group.
-    const float left = kg.bounds.left + std::max(0.0f, (kg.bounds.right - kg.bounds.left - contentLeft) * .5f);
-    const float right = left + contentLeft;
+    const float contentWidth = std::max(RadialMenu::RadialGuideCenterMinWidth,
+        kIconSize + (kg.label.empty() ? 0.0f : labelWidth + kTextMargin * 2.0f + 4.0f));
+    // [GameHTML] keyguide.thtml:567,571-573：交互气泡中央板即内容盒，左右 35px 端板位于中央板外侧。
+    // [GameHTML] keyguide.thtml:567,571-573: the interaction bubble center plate is the content box, with 35px side plates outside it.
+    const float centerLeft = kg.bounds.left + std::max(0.0f, (kg.bounds.right - kg.bounds.left - contentWidth) * .5f);
+    const float centerRight = centerLeft + contentWidth;
     const float top = (kg.bounds.top + kg.bounds.bottom) * .5f - kBubbleHeight * .5f;
-    const float bottom = top + RadialMenu::RadialGuideBubbleHeight;
-    // [GameHTML] keyguide.thtml:572-573：中央背景作为动态内容盒，两端各使用独立的 35px 气泡底板。
-    // [GameHTML] keyguide.thtml:572-573: the center background is the content box, with separate 35px sides.
-    // [GameCSS] templatecommon.css:360-363：左右各 35px，中央在两板之间铺放，不与两侧重叠。
-    // [GameCSS] templatecommon.css:360-363: place the center between the two 35px sides without overlap.
-    const float centerLeft = left - kSideWidth;
-    const float centerRight = right + kSideWidth;
+    const float bottom = top + kBubbleHeight;
     OverlayAssets& assets = OverlayAssets::Instance();
     // [GameCSS] templatecommon.css:355,358,356：默认 #1f1f1f，聚焦 #e3e3e3，按下 #f4f4f4。
     // [GameCSS] templatecommon.css:355,358,356: default #1f1f1f, focus #e3e3e3, pressed #f4f4f4.
     assets.DrawInteractionBubble(ctx.dc, {centerLeft, top, centerRight, bottom},
         {centerLeft - kSideWidth, top, centerLeft, bottom},
         {centerRight, top, centerRight + kSideWidth, bottom}, press > 0.0f, hover);
-    // [GameCSS] templatecommon.css:364,366；keyguide.thtml:581,591：27px 图标、25px 行高与 1px 黑色描边。
-    // [GameCSS] templatecommon.css:364,366; keyguide.thtml:581,591: 27px icon, 25px line height and a 1px black stroke.
-    // [GameCSS] templatecommon.css:364 .interaction-keyguide-group-icon：27px 图标位于中央板内，margin-left:-3px。
-    // [GameCSS] templatecommon.css:364 .interaction-keyguide-group-icon: the 27px icon sits inside the center plate with margin-left:-3px.
-    const float iconLeft = centerLeft + kTextMargin + kIconOffsetX;
-    const D2D1_RECT_F iconRect = {iconLeft, top, iconLeft + kIconSize, bottom};
+    // [GameCSS] templatecommon.css:364,366；keyguide.thtml:581,591：27px 图标、17px 文字与 1px 黑色描边。
+    // [GameCSS] templatecommon.css:364,366; keyguide.thtml:581,591: 27px icon, 17px text and a 1px black stroke.
+    D2D1_RECT_F iconRect{};
+    D2D1_RECT_F textRect{};
+    if (kg.iconOnRight) {
+        const float iconRight = centerRight - kTextMargin;
+        iconRect = {iconRight - kIconSize, top, iconRight, bottom};
+        textRect = {centerLeft + kTextMargin, top, std::max(centerLeft + kTextMargin, iconRect.left - 4.0f), bottom};
+    } else {
+        const float iconLeft = centerLeft + kTextMargin + kIconOffsetX;
+        iconRect = {iconLeft, top, iconLeft + kIconSize, bottom};
+        textRect = {iconRect.right + 4.0f, top, iconRect.right + 4.0f + labelWidth, bottom};
+    }
+    if (kg.holdMs > 0 && kg.holding) {
+        // [GameHTML] keyguide.thtml:53-54；[GameCSS] keyguide.css:360-375：长按计时器环绕按键图标 120% 顺时针绘制。
+        // [GameHTML] keyguide.thtml:53-54; [GameCSS] keyguide.css:360-375: clockwise hold timer ring at 120% of the key icon.
+        assets.DrawKeyProgress(ctx.dc, iconRect, ctx.device == InputDevice::Gamepad, kg.holdProgress);
+    }
     assets.DrawKeyIconRegion(ctx.dc, kg.iconAtlas, kg.iconSrc, iconRect, 1.0f);
-    const D2D1_RECT_F textRect = {iconRect.right + 4.0f, top, iconRect.right + 4.0f + labelWidth, bottom};
-    // [GameCSS] templatecommon.css:356：按下效果改变底板颜色；templatecommon.css:366：文字始终保留 1px 描边。
-    // [GameCSS] templatecommon.css:356 changes the pressed plate color; templatecommon.css:366 keeps the 1px text stroke.
-    ctx.theme->DrawInteractionKeyguideText(ctx.dc, kg.label, textRect);
+    if (!kg.label.empty()) {
+        // [GameCSS] templatecommon.css:356：按下效果改变底板颜色；templatecommon.css:366：文字始终保留 1px 描边。
+        // [GameCSS] templatecommon.css:356 changes the pressed plate color; templatecommon.css:366 keeps the 1px text stroke.
+        ctx.theme->DrawInteractionKeyguideText(ctx.dc, kg.label, textRect);
+    }
 }
 
 // 渲染第三层完全自绘页面（由 Mod 完全绘制画布，底部常驻显示返回按键提示）

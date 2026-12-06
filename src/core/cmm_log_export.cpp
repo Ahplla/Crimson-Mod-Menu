@@ -1,4 +1,6 @@
 #include "cmm_log_export.h"
+#include "cmm_log.h"
+#include "cmm_mod_log.h"
 
 #include <miniz.h>
 #include <algorithm>
@@ -101,7 +103,13 @@ LogExportResult WriteLogArchive(const fs::path& root, const fs::path& destinatio
         for (auto it = fs::recursive_directory_iterator(root); it != fs::recursive_directory_iterator(); ++it) {
             const auto& path = it->path();
             const DWORD attributes = GetFileAttributesW(path.c_str());
-            if (attributes == INVALID_FILE_ATTRIBUTES) return LogExportResult::Failed;
+            if (attributes == INVALID_FILE_ATTRIBUTES) {
+                const DWORD err = GetLastError();
+                // 并发轮转可能刚删除旧日志，跳过已消失的文件而非中止整个归档。
+                // Concurrent rotation may have just pruned an old log; skip vanished files instead of failing the archive.
+                if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) continue;
+                return LogExportResult::Failed;
+            }
             if (attributes & FILE_ATTRIBUTE_REPARSE_POINT) {
                 it.disable_recursion_pending();
                 continue;
@@ -119,8 +127,11 @@ LogExportResult WriteLogArchive(const fs::path& root, const fs::path& destinatio
                 if (!mz_zip_writer_init_v2(&temp.zip, 0, 0)) return LogExportResult::Failed;
             }
 
-            if (!AddLog(temp.zip, path, path.lexically_relative(root).generic_u8string()))
+            if (!AddLog(temp.zip, path, path.lexically_relative(root).generic_u8string())) {
+                const DWORD err = GetLastError();
+                if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) continue;
                 return LogExportResult::Failed;
+            }
         }
         if (!temp.owned) return LogExportResult::Empty;
         if (!mz_zip_writer_finalize_archive(&temp.zip) || !FlushFileBuffers(temp.file.handle) ||
@@ -134,6 +145,11 @@ LogExportResult WriteLogArchive(const fs::path& root, const fs::path& destinatio
 }
 
 LogExportResult ExportSupportLogs(HMODULE module) {
+    // 导出前先同步刷盘宿主日志与全部模组托管日志，确保最新记录进入压缩包。
+    // Flush host logs and all managed mod logs before archiving so the newest entries are included.
+    FlushLog();
+    ModLogStore::Instance().FlushAll();
+
     SYSTEMTIME utc{};
     GetSystemTime(&utc);
     wchar_t name[64]{};
