@@ -1,6 +1,7 @@
 // 抽象内存与签名扫描引擎实现：支持 IDA 文本模式（含半字节通配符与 | 备选）、原始字节+掩码、PE 节过滤、.pdata 函数边界、RIP 相对解析与 RTTI vtable 索引
 // Abstract memory and signature scanner implementation: supports IDA text patterns (nibble wildcards and | alternatives), raw bytes+mask, PE section filters, .pdata function bounds, RIP-relative resolution, and RTTI vtable indexing
 #include "cmm_memory_scanner.h"
+#include "cmm_cdal_interop.h"
 
 #include <algorithm>
 #include <array>
@@ -119,6 +120,21 @@ bool PatternMatchesAt(const std::uint8_t* candidate, const CompiledPattern& pat)
     return true;
 }
 
+// 在 CDAL 已加载时优先读取其保存的原始字节，否则直接从内存拷贝。
+// Prefer reading original bytes saved by CDAL when loaded; otherwise copy directly from live memory.
+bool ReadOriginalMemory(const void* address, void* out, std::size_t size) noexcept {
+    if (!address || !out || size == 0) return false;
+    const auto cdal = cdal_interop::ProbeCdalInspect();
+    if (cdal.HasReadOriginal()) {
+        if (cdal.read_original(reinterpret_cast<std::uintptr_t>(address), out, size, nullptr) == 0) {
+            return true;
+        }
+    }
+    if (!IsReadableMemory(address, size)) return false;
+    std::memcpy(out, address, size);
+    return true;
+}
+
 // 在已验证可读的 [begin, end) 内扫描模式，收集最多 max_collect 个命中并统计最多 count_limit 次命中
 // Scan [begin, end) (already verified readable), collecting up to max_collect hits and counting up to count_limit hits
 std::uint32_t ScanReadableRange(const std::uint8_t* begin, const std::uint8_t* end,
@@ -129,6 +145,44 @@ std::uint32_t ScanReadableRange(const std::uint8_t* begin, const std::uint8_t* e
     if (!begin || !end || end <= begin || pat.size == 0 ||
         static_cast<std::size_t>(end - begin) < pat.size) {
         return 0;
+    }
+    const auto cdal = cdal_interop::ProbeCdalInspect();
+    if (cdal.HasReadOriginal() && (!cdal.hook_count || cdal.hook_count() > 0)) {
+        // CDAL 存在活动钩子时分块读取原始字节，使被挂钩函数的序言签名仍可正常匹配。
+        // When CDAL has active hooks, scan chunked original bytes so prologue signatures still match hooked functions.
+        constexpr std::size_t kChunkBytes = 65536;
+        std::vector<std::uint8_t> chunk(kChunkBytes + pat.size);
+        const std::uint8_t anchorByte = pat.values[pat.anchor];
+        std::uint32_t count = 0;
+        const std::size_t totalBytes = static_cast<std::size_t>(end - begin);
+        std::size_t offset = 0;
+        while (offset + pat.size <= totalBytes) {
+            const std::size_t windowSize = std::min(kChunkBytes + pat.size - 1, totalBytes - offset);
+            const std::size_t stepBytes = std::min(kChunkBytes, totalBytes - offset);
+            const std::uint8_t* windowPtr = begin + offset;
+            if (cdal.read_original(reinterpret_cast<std::uintptr_t>(windowPtr), chunk.data(), windowSize, nullptr) != 0) {
+                std::memcpy(chunk.data(), windowPtr, windowSize);
+            }
+            const std::size_t maxStart = std::min(stepBytes, windowSize - pat.size + 1);
+            const std::uint8_t* cursor = chunk.data() + pat.anchor;
+            const std::uint8_t* limitPtr = chunk.data() + maxStart - 1 + pat.anchor;
+            while (cursor <= limitPtr) {
+                const auto* hit = static_cast<const std::uint8_t*>(std::memchr(
+                    cursor, anchorByte, static_cast<std::size_t>(limitPtr - cursor) + 1));
+                if (!hit) break;
+                const std::size_t localStart = static_cast<std::size_t>((hit - pat.anchor) - chunk.data());
+                if (PatternMatchesAt(chunk.data() + localStart, pat)) {
+                    if (out_matches && collected < max_collect) {
+                        out_matches[collected++] = const_cast<std::uint8_t*>(windowPtr + localStart);
+                    }
+                    ++count;
+                    if (count_limit != 0 && count >= count_limit) return count;
+                }
+                cursor = hit + 1;
+            }
+            offset += stepBytes;
+        }
+        return count;
     }
     const std::uint8_t anchorByte = pat.values[pat.anchor];
     const std::uint8_t* last = end - pat.size;
@@ -568,7 +622,7 @@ const std::uint8_t* ResolveRipRelative(const std::uint8_t* instruction,
     if (!instruction || disp_offset + sizeof(std::int32_t) > instruction_size) return nullptr;
     if (!IsReadableMemory(instruction, instruction_size)) return nullptr;
     std::int32_t disp = 0;
-    std::memcpy(&disp, instruction + disp_offset, sizeof(disp));
+    if (!ReadOriginalMemory(instruction + disp_offset, &disp, sizeof(disp))) return nullptr;
     const auto base = reinterpret_cast<std::uintptr_t>(instruction);
     if (instruction_size > std::numeric_limits<std::uintptr_t>::max() - base) return nullptr;
     const std::uintptr_t next = base + instruction_size;
@@ -584,7 +638,9 @@ const std::uint8_t* ResolveRipRelative(const std::uint8_t* instruction,
 
 const std::uint8_t* FollowRelativeBranch(const std::uint8_t* instruction, std::uint8_t opcode) noexcept {
     if (!instruction || !IsReadableMemory(instruction, 5)) return nullptr;
-    if (opcode != 0 && instruction[0] != opcode) return nullptr;
+    std::uint8_t firstByte = 0;
+    if (!ReadOriginalMemory(instruction, &firstByte, sizeof(firstByte))) return nullptr;
+    if (opcode != 0 && firstByte != opcode) return nullptr;
     return ResolveRipRelative(instruction, 1, 5);
 }
 
@@ -927,27 +983,28 @@ bool ResolveAddress(const CrimsonScanResolveRequest* request, CrimsonScanResolve
                 (request->kind == CRIMSON_RESOLVE_CAPTURE_U16) ? 2u :
                 (request->kind == CRIMSON_RESOLVE_CAPTURE_U64) ? 8u : 4u;
             const std::uint8_t* ptr = addr + request->disp_offset;
-            if (!IsReadableMemory(ptr, width)) {
+            std::array<std::uint8_t, 8> raw{};
+            if (!ReadOriginalMemory(ptr, raw.data(), width)) {
                 out_result->status = CRIMSON_SCAN_STATUS_INVALID_RANGE;
                 return false;
             }
             if (request->kind == CRIMSON_RESOLVE_CAPTURE_U8) {
-                out_result->captured_value = *ptr;
+                out_result->captured_value = raw[0];
             } else if (request->kind == CRIMSON_RESOLVE_CAPTURE_U16) {
                 std::uint16_t v = 0;
-                std::memcpy(&v, ptr, sizeof(v));
+                std::memcpy(&v, raw.data(), sizeof(v));
                 out_result->captured_value = v;
             } else if (request->kind == CRIMSON_RESOLVE_CAPTURE_U32) {
                 std::uint32_t v = 0;
-                std::memcpy(&v, ptr, sizeof(v));
+                std::memcpy(&v, raw.data(), sizeof(v));
                 out_result->captured_value = v;
             } else if (request->kind == CRIMSON_RESOLVE_CAPTURE_I32) {
                 std::int32_t v = 0;
-                std::memcpy(&v, ptr, sizeof(v));
+                std::memcpy(&v, raw.data(), sizeof(v));
                 out_result->captured_value = static_cast<std::uint64_t>(static_cast<std::int64_t>(v));
             } else {
                 std::uint64_t v = 0;
-                std::memcpy(&v, ptr, sizeof(v));
+                std::memcpy(&v, raw.data(), sizeof(v));
                 out_result->captured_value = v;
             }
             out_result->resolved_address = const_cast<std::uint8_t*>(ptr);

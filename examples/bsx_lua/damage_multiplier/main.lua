@@ -21,9 +21,10 @@ menu = sdk.new({
     on_error = function(reason) bsx.ui.toast("Damage effect unavailable: " .. reason, { level = "warn" }) end,
 })
 menu:own(function() effect:close() end)
+-- 在 world_ready 事件（含读档后）注册或重新应用伤害倍率；世界就绪前不触发无意义的启动告警。
+-- Register or re-apply the damage multiplier on world_ready (including after save/load) without firing a startup refusal before world_ready.
 local ready = bsx.on("world_ready", function() menu:apply() end)
 menu:own(function() ready:stop() end)
-menu:apply()
 
 -- 正常卸载显式释放；出错停止时 BSX 也会回收脚本拥有的句柄。
 -- Release explicitly on ordinary unload; BSX also reclaims script-owned handles after an error stop.

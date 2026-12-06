@@ -12,6 +12,8 @@ std::map<std::string, CrimsonModRegistration> registrations;
 std::vector<bsx_lua_ui_panel_v5> panels;
 unsigned actions{}, writes{}, refreshes{}, managed{}, reports{};
 std::uint64_t lastWidget{};
+bool lastBool{};
+std::int32_t lastInt{};
 bool available = true, validVersion = true, refuseWrites = false, largeList = false;
 std::string iniValue = "original";
 std::string lastText;
@@ -21,8 +23,8 @@ std::size_t Snapshot(void*, bsx_lua_ui_panel_v5* out, std::size_t count) {
     for (std::size_t i = 0; out && i < std::min(count, panels.size()); ++i) out[i] = panels[i];
     return panels.size();
 }
-int Action(void*, std::uint64_t, std::uint64_t widget, std::uint32_t, std::uint8_t, float, std::int32_t, const char* text, const float*) {
-    ++actions; lastWidget = widget; lastText = text ? text : ""; return 1;
+int Action(void*, std::uint64_t, std::uint64_t widget, std::uint32_t, std::uint8_t boolean, float, std::int32_t intVal, const char* text, const float*) {
+    ++actions; lastWidget = widget; lastBool = boolean != 0; lastInt = intVal; lastText = text ? text : ""; return 1;
 }
 int Items(void*, std::uint64_t, std::uint64_t, std::uint32_t* version, char* out, std::size_t capacity, std::size_t* bytes) {
     if (largeList) {
@@ -55,6 +57,10 @@ bsx_status_service_v1 status{sizeof(status), 1, [] { return 1u; }, [](std::uint3
     if (i) return BSX_E_NOT_FOUND;
     *out = {}; out->state = BSX_PLUGIN_LOADED; strcpy_s(out->file, "scripts/ini_only"); strcpy_s(out->name, "INI Only"); return BSX_OK;
 }};
+std::map<std::string, std::uint32_t> radial;
+int Radial(const char*, const char* tab, const char* key, std::uint32_t flags) {
+    radial[std::string(tab) + "\n" + key] = flags; return 1;
+}
 void* Lookup(const char* name) {
     if (!available) return nullptr;
     ui.api_version = validVersion ? 5 : 99;
@@ -71,6 +77,7 @@ int main() {
     api.set_tab_managed = [](const char*, const char*, int) { ++managed; return 1; };
     api.update_tab_content = [](const char*, const char*, const CrimsonModTabContent*) { ++refreshes; return 1; };
     api.log_mod_message = [](const char*, CrimsonLogLevel, const char*, const char*) { ++reports; return 1; };
+    api.set_item_radial = Radial;
     Adapter adapter(api);
     panels.resize(2);
     auto& panel = panels[0]; panel.panel_id = 10;
@@ -92,31 +99,61 @@ int main() {
     CHECK(items[0].control_type == CRIMSON_CONTROL_TOGGLE && items[1].control_type == CRIMSON_CONTROL_BUTTON);
     CHECK(items[2].constraints.option_count == 2 && std::string(items[2].constraints.options[0]) == "Weapons & Sword");
     const std::string toggleKey = items[0].key, buttonKey = items[1].key, listKey = items[2].key, textKey = items[3].key;
+    CHECK(radial[tab + "\n" + toggleKey] == 0 && radial[tab + "\n" + buttonKey] == 0);
+    CHECK(radial[tab + "\n" + textKey] == CRIMSON_RADIAL_HIDE);
+    panel.widgets[3].kind = BSX_LUA_UI_MULTILINE; adapter.Poll(Lookup);
+    CHECK(radial.at(tab + "\n" + textKey) == CRIMSON_RADIAL_HIDE);
+    panel.widgets[3].kind = BSX_LUA_UI_TEXT; panel.widgets[3].text_value[0] = '\0'; adapter.Poll(Lookup);
+    CHECK(radial.at(tab + "\n" + textKey) == CRIMSON_RADIAL_HIDE);
+    panel.widgets[3].kind = BSX_LUA_UI_INPUT_TEXT; adapter.Poll(Lookup);
     const auto before = refreshes; adapter.Poll(Lookup); CHECK(refreshes == before);
     auto value = crimson::Value(true);
     reg.on_setting_changed(tab.c_str(), toggleKey.c_str(), &value, reg.user_data);
     CHECK(actions == 0); adapter.Poll(Lookup); CHECK(actions == 1 && lastWidget == 11);
+    CHECK(lastBool == true);
     reg.on_button_clicked(tab.c_str(), buttonKey.c_str(), reg.user_data);
     adapter.Poll(Lookup); CHECK(actions == 2 && lastWidget == 12);
     char borrowed[] = "copied"; value = crimson::Value(borrowed);
     reg.on_setting_changed(tab.c_str(), textKey.c_str(), &value, reg.user_data); borrowed[0] = 'X';
     adapter.Poll(Lookup); CHECK(lastText == "copied");
+    CHECK(actions == 3);
+    // 连续编辑同一设置时保留最新值，旧值不会被误提交。
+    // Repeated edits to the same setting coalesce to the newest value so stale values are not submitted.
+    value = crimson::Value(true); reg.on_setting_changed(tab.c_str(), toggleKey.c_str(), &value, reg.user_data);
+    value = crimson::Value(false); reg.on_setting_changed(tab.c_str(), toggleKey.c_str(), &value, reg.user_data);
+    panel.widgets[0].bool_value = 1; adapter.Poll(Lookup);
+    CHECK(actions == 4 && lastBool == false);
+    // 未选中列表（C 侧 int_value = -1）显示前置占位项，选择真实项时按 0 基索引提交给 BSX。
+    // An unselected listbox (C int_value = -1) prepends a sentinel and submits real selections as 0-based indices to BSX.
+    panel.widgets[2].int_value = -1;
+    adapter.Poll(Lookup);
+    CHECK(reg.get_tab_content(tab.c_str(), "eng", &content, reg.user_data));
+    CHECK(content.sections[0].items[2].current_value.int_val == 0 &&
+        content.sections[0].items[2].constraints.option_count == 3 &&
+        std::string(content.sections[0].items[2].constraints.options[0]) == "None" &&
+        std::string(content.sections[0].items[2].constraints.options[1]) == "Weapons & Sword");
+    value = crimson::Value(2); reg.on_setting_changed(tab.c_str(), listKey.c_str(), &value, reg.user_data);
+    adapter.Poll(Lookup); CHECK(actions == 5 && lastWidget == 13 && lastInt == 1);
+    panel.widgets[2].int_value = 0; adapter.Poll(Lookup);
     value = crimson::Value(1); reg.on_setting_changed(tab.c_str(), listKey.c_str(), &value, reg.user_data);
     const auto beforeListChange = actions; panel.widgets[2].list_version = 8;
     adapter.Poll(Lookup); CHECK(actions == beforeListChange);
     panel.widgets[2].list_version = 7;
-    value = crimson::Value(false); reg.on_setting_changed(tab.c_str(), toggleKey.c_str(), &value, reg.user_data);
     const auto previous = actions; panel.panel_id = 20; panel.widgets[0].widget_id = 21;
     adapter.Poll(Lookup); CHECK(actions == previous);
     CHECK(reg.get_tabs("eng", &tabs, reg.user_data) && tab == tabs.tabs[0].key);
     auto ini = registrations.at("bsx_" + Identity("ini_only"));
     CHECK(ini.get_tab_content("settings", "eng", &content, ini.user_data));
     const std::string iniKey = content.sections[0].items[0].key;
-    value = crimson::Value("updated"); ini.on_setting_changed("settings", iniKey.c_str(), &value, ini.user_data);
-    adapter.Poll(Lookup); CHECK(writes == 1 && iniValue == "updated");
     refuseWrites = true; value = crimson::Value("refused");
     ini.on_setting_changed("settings", iniKey.c_str(), &value, ini.user_data);
-    adapter.Poll(Lookup); CHECK(writes == 1 && iniValue == "updated" && reports == 1);
+    adapter.Poll(Lookup); CHECK(writes == 0 && iniValue == "original" && reports == 1);
+    refuseWrites = false;
+    value = crimson::Value("updated"); ini.on_setting_changed("settings", iniKey.c_str(), &value, ini.user_data);
+    adapter.Poll(Lookup); CHECK(writes == 1 && iniValue == "updated");
+    refuseWrites = true; value = crimson::Value("refused again");
+    ini.on_setting_changed("settings", iniKey.c_str(), &value, ini.user_data);
+    adapter.Poll(Lookup); CHECK(writes == 1 && iniValue == "updated" && reports == 2);
     refuseWrites = false;
     ui.struct_size = sizeof(ui) - sizeof(void*); adapter.Poll(Lookup); CHECK(registrations.size() == 1);
     ui.struct_size = sizeof(ui); adapter.Poll(Lookup); CHECK(registrations.size() == 2);
@@ -136,7 +173,8 @@ int main() {
     CHECK(reg.get_tab_content("more_panels", "eng", &content, reg.user_data) && content.sections[0].item_count == 10);
     adapter.Stop(); CHECK(registrations.empty());
     reg.on_setting_changed(tab.c_str(), toggleKey.c_str(), &value, reg.user_data);
+    reg.on_button_clicked(tab.c_str(), buttonKey.c_str(), reg.user_data);
     adapter.Poll(Lookup); CHECK(registrations.empty());
-    std::puts("[PASS] BSX conversion, heap snapshots, HUD filter, list items, queued copies, reload identities, INI writes, ABI rejection and cleanup");
+    std::puts("[PASS] BSX conversion, wheel policy, heap snapshots, HUD filter, list items, queued copies, reload identities, INI writes, ABI rejection and cleanup");
     return 0;
 }

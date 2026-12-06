@@ -523,13 +523,13 @@ const LangText kSelfVirtualPadDesc[] = {
     { "ara", "يعرض طبقة ذراع تحكم افتراضية قابلة للنقر أثناء فتح القائمة لمحاكاة أزرار التحكم بالفأرة." }
 };
 
-// "开源许可" 区块标题的多语言表
-// Localized titles of the "Open Source Licenses" section
+// "许可与声明" 区块标题的多语言表，涵盖 MIT 与第三方许可
+// Localized titles for licenses and notices including MIT and third-party terms
 const LangText kSelfSecLicenses[] = {
-    { "eng", "Open Source Licenses" }, { "zho-cn", "开源许可" }, { "zho-tw", "開源許可" },
-    { "kor", "오픈 소스 라이선스" }, { "jpn", "オープンソースライセンス" }, { "ger", "Open-Source-Lizenzen" },
-    { "fre", "Licences open source" }, { "spa-es", "Licencias de código abierto" }, { "spa-mx", "Licencias de código abierto" },
-    { "por-br", "Licenças de código aberto" }, { "rus", "Лицензии с открытым исходным кодом" }, { "ita", "Licenze open source" },
+    { "eng", "Licenses & Notices" }, { "zho-cn", "许可与声明" }, { "zho-tw", "許可與聲明" },
+    { "kor", "라이선스 및 고지" }, { "jpn", "ライセンスと通知" }, { "ger", "Lizenzen & Hinweise" },
+    { "fre", "Licences & mentions" }, { "spa-es", "Licencias y avisos" }, { "spa-mx", "Licencias y avisos" },
+    { "por-br", "Licenças e avisos" }, { "rus", "Лицензии и уведомления" }, { "ita", "Licenze e avvisi" },
     { "pol", "Licencje open source" }, { "tur", "Açık Kaynak Lisansları" }, { "ara", "تراخيص مفتوحة المصدر" }
 };
 
@@ -1589,15 +1589,15 @@ int SelfGetTabContent(const char* tab_key, const char* lang_code, CrimsonModTabC
             5
         };
 
-        // 分区 3：开源许可（保留分组标题，正文项标题留空避免连续显示两行“开源许可”）
-        // Section 3: Open source licenses (keep section header; leave item title empty to avoid duplicate heading)
+        // 分区 3：许可与声明（包含 MIT 及 CDAL、BSX 的完整第三方许可）
+        // Section 3: licenses and notices (mit terms plus full CDAL and BSX third-party licenses)
         s_about_items[6] = crimson::LongText(
             "About.Licenses",
             "",
             reinterpret_cast<const char*>(cmm_generated::kLicenses));
         s_about_sections[2] = {
             "sec_self_license",
-            PickByLang(lang_code, kSelfSecLicenses, std::size(kSelfSecLicenses), "Open Source Licenses"),
+            PickByLang(lang_code, kSelfSecLicenses, std::size(kSelfSecLicenses), "Licenses & Notices"),
             &s_about_items[6],
             1
         };

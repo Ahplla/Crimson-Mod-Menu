@@ -6,10 +6,20 @@ cmake_policy(SET CMP0091 NEW)
 # Link the runtime dynamically (/MD), matching the MSVC default.
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL")
 project(CrimsonModMenu C CXX)
+# CMake 必须从当前源码树运行，防止复制的工作区引用主检出文件。
+# Require CMake to run from this source tree so a copied worktree cannot reference the main checkout.
+if(NOT CMM_ALLOW_SOURCE_MISMATCH AND NOT CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
+    message(FATAL_ERROR "Build from the current worktree source directory: ${CMAKE_CURRENT_SOURCE_DIR}")
+endif()
 
 # 直接使用 CMake 构建时也根据输入更新内嵌配置与第三方许可。
 # Regenerate embedded configuration and third party notices from their inputs in direct CMake builds too.
-find_program(CMM_POWERSHELL NAMES pwsh powershell REQUIRED)
+# 优先使用 Windows PowerShell；错误缓存的 PowerShell 路径只在 CMake 配置时清除。
+# Prefer Windows PowerShell; remove a stale cached PowerShell path during CMake configuration only.
+if(CMM_POWERSHELL AND NOT EXISTS "${CMM_POWERSHELL}")
+    unset(CMM_POWERSHELL CACHE)
+endif()
+find_program(CMM_POWERSHELL NAMES powershell REQUIRED)
 file(MAKE_DIRECTORY "${CMAKE_SOURCE_DIR}/generated")
 add_custom_command(OUTPUT "${CMAKE_SOURCE_DIR}/generated/cmm_default_config.h"
     COMMAND "${CMM_POWERSHELL}" -NoProfile -ExecutionPolicy Bypass -File "${CMAKE_SOURCE_DIR}/scripts/generate-default-config.ps1"

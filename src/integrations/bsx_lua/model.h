@@ -16,6 +16,10 @@ struct Row {
     std::uint32_t kind{};
     std::uint32_t list_version{};
     bool ini{};
+    bool radial_hide{};
+    // 下拉或列表未选中项（C 侧为 -1）对应的前置占位偏移，提交时需减去该偏移。
+    // Leading sentinel offset for unselected combo or listbox items (-1 on the C side), subtracted on submission.
+    std::int32_t option_offset{};
     CrimsonModSettingItem item{};
     std::vector<std::string> labels;
     std::vector<const char*> options;

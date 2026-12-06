@@ -1,5 +1,5 @@
-# 文件用途：将开源许可证文本转换为编译期嵌入字节数组（对齐 CrimsonRoute 机制）
-# File purpose: converts open source license text into an embedded compile-time byte array (aligned with CrimsonRoute)
+# 文件用途：将许可与第三方声明转换为编译期嵌入字节数组
+# File purpose: convert license and third-party notices into an embedded byte array
 [CmdletBinding()]
 param(
     [Parameter(Mandatory = $true)]
@@ -10,8 +10,8 @@ param(
 
 $ErrorActionPreference = "Stop"
 $resolvedInput = (Resolve-Path -LiteralPath $InputPath).Path
-# 只嵌入第三方声明与游戏资源归属，项目自身的许可正文随分发包单独提供。
-# Embed only third party notices and game asset attribution; the project's own license texts ship separately with the distribution.
+# 嵌入许可与声明清单的完整 UTF-8 正文；分发包同时提供可读的 Licenses.txt。
+# Embed the complete UTF-8 notice manifest; the distribution also includes the readable Licenses.txt.
 [byte[]]$bytes = [System.IO.File]::ReadAllBytes($resolvedInput)
 $outputDirectory = [System.IO.Path]::GetDirectoryName([System.IO.Path]::GetFullPath($OutputPath))
 if (-not (Test-Path -LiteralPath $outputDirectory)) {
