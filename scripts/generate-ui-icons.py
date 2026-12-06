@@ -1,7 +1,7 @@
 # 新增功能图标：按用户要求绘制原创透明贴图，非游戏原有资源。
 # Extension icons: original transparent textures requested by the user, not extracted game assets.
-# [GameCSS] settingsview.css:40-45 箭头使用米白、聚焦暖金；keyguide.css:96 的图标框为 27px。
-# [GameCSS] settingsview.css:40-45 arrows use ivory and focused warm gold; keyguide.css:96 uses a 27px icon box.
+# [GameCSS] settingsview.css:40-45 箭头使用米白、聚焦暖金；templatecommon.css:364 的图标框为 27px。
+# [GameCSS] settingsview.css:40-45 arrows use ivory and focused warm gold; templatecommon.css:364 uses a 27px icon box.
 # [GameCSS] cdcommon_font.css:6-45 阴影为 #181818；轮廓参考 cd_icon_option_button_l/r 的收尖笔触。
 # [GameCSS] cdcommon_font.css:6-45 shadows use #181818; silhouettes reference the tapered cd_icon_option_button_l/r strokes.
 from pathlib import Path

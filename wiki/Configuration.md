@@ -65,7 +65,7 @@ The RadialEntries section stores up to 1024 shortcuts in their selected order. A
 
 ## Performance diagnostics
 
-Record performance diagnostics on the General tab writes Performance, and the Diagnostics tab then appears directly before About. Turning the switch off hides that tab again, so the menu keeps only what is actually being recorded. The aggregation period slider sits beside that switch on the same General section and writes PeriodSeconds. Because the menu and the INI hold the same values, using the menu and editing the file by hand are equivalent. Diagnostics are on by default, and the menu opens on the Diagnostics tab, whose memory and utilisation curves refresh once per second while it is visible; with the switch off the frame path reads one atomic flag and never samples, so disabling it costs nothing.
+Record performance diagnostics on the General tab writes Performance, and the Diagnostics tab then appears directly before About. Turning the switch off hides that tab again, so the menu keeps only what is actually being recorded. The aggregation period slider sits beside that switch on the same General section and writes PeriodSeconds. Because the menu and the INI hold the same values, using the menu and editing the file by hand are equivalent. Diagnostics are on by default, and the memory and utilisation curves on the Diagnostics tab refresh once per second while it is visible; with the switch off the frame path reads one atomic flag and never samples, so disabling it costs nothing.
 
 Measured frame pacing feeds two charts on the Diagnostics tab, frame rate and frame time, which keep filling while the menu is closed. Each aggregation window also writes a summary to the host session log, described in [Managed logging](Logging.md).
 

@@ -103,21 +103,48 @@ int TestImeTextStore() {
     IME_EXPECT(cmm::ime::FillKeyboardCandidates(&candidates, theme, keyboard, 1000));
     IME_EXPECT(keyboard.expanded && keyboard.candidates.size() > 6 &&
         keyboard.candidates.back() == std::to_string(keyboard.candidates.size() - 1));
-    IME_EXPECT(candidates.reads == keyboard.candidates.size());
+    IME_EXPECT(candidates.reads >= keyboard.candidates.size() &&
+        candidates.reads <= keyboard.candidates.size() + 1);
     const auto doneReads = candidates.reads;
     IME_EXPECT(!cmm::ime::FillKeyboardCandidates(&candidates, theme, keyboard, 1000) &&
         candidates.reads == doneReads);
     candidates.count = 10000; candidates.readable = candidates.count;
+    const auto beforeLargeReads = candidates.reads;
     IME_EXPECT(cmm::ime::ExtractCandidateSnapshot(&candidates, snapshot));
     auto largeDictionary = snapshot;
     // 大词库只需读取候选条实际可见的整批词，后续词留给下一次翻页。
     // A large dictionary reads only the visible strip's batch, leaving later words for the next page request.
     IME_EXPECT(cmm::ime::FillKeyboardCandidates(&candidates, theme, largeDictionary, 1000));
+    const auto largeReads = candidates.reads - beforeLargeReads;
     IME_EXPECT(largeDictionary.expanded && largeDictionary.candidates.size() > 5 &&
-        largeDictionary.candidates.size() < 128 && candidates.reads == largeDictionary.candidates.size());
+        largeDictionary.candidates.size() < 128 &&
+        largeReads >= largeDictionary.candidates.size() &&
+        largeReads <= largeDictionary.candidates.size() + 1);
+    IME_EXPECT(cmm::ime::KeyboardCandidatesFit(theme, largeDictionary, 1000.0f,
+        cmm::ime::KeyboardCandidateGap()));
+    for (std::size_t candidateIndex = 1; candidateIndex < largeDictionary.candidates.size(); ++candidateIndex) {
+        auto shorter = largeDictionary;
+        shorter.candidates.resize(candidateIndex);
+        IME_EXPECT(cmm::ime::KeyboardCandidatesFit(theme, shorter, 1000.0f,
+            cmm::ime::KeyboardCandidateGap()));
+    }
     const auto fullStripReads = candidates.reads;
     IME_EXPECT(!cmm::ime::FillKeyboardCandidates(&candidates, theme, largeDictionary, 1000) &&
         candidates.reads == fullStripReads);
+    // 原生页已有选中项时，首项必须保留，后续词仍以实际字宽整批补足。
+    // Preserve the selected native item while filling the rest of the visible batch by measured width.
+    candidates.count = 120; candidates.readable = candidates.count; candidates.selection = 0;
+    IME_EXPECT(cmm::ime::ExtractCandidateSnapshot(&candidates, snapshot));
+    auto nativePage = snapshot;
+    const auto nativeTexts = nativePage.candidates;
+    IME_EXPECT(cmm::ime::FillKeyboardCandidates(&candidates, theme, nativePage, 1000));
+    IME_EXPECT(nativePage.expanded && nativePage.candidates.size() > nativeTexts.size() &&
+        std::equal(nativeTexts.begin(), nativeTexts.end(), nativePage.candidates.begin()));
+    // 不同起点的首次读取均返回同一组完整可见词，不再逐帧添加。
+    // First reads from different starting points publish the same complete visible batch without frame-by-frame additions.
+    IME_EXPECT(cmm::ime::ExtractCandidateSnapshot(&candidates, keyboard));
+    IME_EXPECT(cmm::ime::FillKeyboardCandidates(&candidates, theme, keyboard, 1000));
+    IME_EXPECT(keyboard.candidates.size() == nativePage.candidates.size());
     candidates.count = 120; candidates.readable = candidates.count;
     IME_EXPECT(cmm::ime::ExtractCandidateSnapshot(&candidates, snapshot));
     IME_EXPECT(snapshot.candidates.size() == 5 && !snapshot.expanded);

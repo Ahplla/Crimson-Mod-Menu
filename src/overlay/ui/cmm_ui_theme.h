@@ -280,6 +280,10 @@ public:
     void DrawTextStroked(ID2D1RenderTarget* dc, const std::wstring& text,
                          IDWriteTextFormat* fmt, const D2D1_RECT_F& rect,
                          ID2D1Brush* fg, bool shadow3, float strokeAlpha = 102.0f / 255.0f) const;
+    // [GameCSS] templatecommon.css:366 .interaction-keyguide-text：25px 行高、#f6f0f0 正文与 1px 黑色描边。
+    // [GameCSS] templatecommon.css:366 .interaction-keyguide-text: 25px line height, #f6f0f0 text and a 1px black stroke.
+    void DrawInteractionKeyguideText(ID2D1RenderTarget* dc, const std::wstring& text,
+                                     const D2D1_RECT_F& rect, bool stroked = true) const;
 
     // 测量文本宽度（受 maxWidth 限制）
     // Measure text width (clamped by maxWidth)
@@ -454,6 +458,9 @@ public:
     // [GameCSS] knowledgepanel2.css:174 15px beige body of #KnowledgeInfoDiscriptionText.
     IDWriteTextFormat* FormatKnowledgeBody() const noexcept { return m_formatKnowledgeBody; }
     IDWriteTextFormat* FormatKeyguide() const noexcept     { return m_formatKeyguide; }
+    // [GameCSS] templatecommon.css:366：交互气泡的 23px 字形盒与 25px 行高。
+    // [GameCSS] templatecommon.css:366: 23px glyph box and 25px line height for interaction bubbles.
+    IDWriteTextFormat* FormatInteractionKeyguide() const noexcept { return m_formatInteractionKeyguide; }
     IDWriteTextFormat* FormatModalTitle() const noexcept   { return m_formatModalTitle; }
     IDWriteTextFormat* FormatModalBody() const noexcept    { return m_formatModalBody; }
     IDWriteTextFormat* FormatEdit() const noexcept         { return m_formatEdit; }
@@ -548,6 +555,9 @@ private:
     IDWriteTextFormat*    m_formatVersion = nullptr;
     IDWriteTextFormat*    m_formatKnowledgeBody = nullptr;
     IDWriteTextFormat*    m_formatKeyguide = nullptr;
+    // [GameCSS] templatecommon.css:366：交互提示使用独立的 23px 字形盒，完整保留 25px 行高。
+    // [GameCSS] templatecommon.css:366: interaction prompts use a separate 23px glyph box with the full 25px line height.
+    IDWriteTextFormat*    m_formatInteractionKeyguide = nullptr;
     IDWriteTextFormat*    m_formatModalTitle = nullptr;
     IDWriteTextFormat*    m_formatModalBody = nullptr;
     IDWriteTextFormat*    m_formatEdit = nullptr;

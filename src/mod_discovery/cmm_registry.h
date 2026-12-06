@@ -859,13 +859,6 @@ public:
     // Query whether the given tab is displayed; false whenever the menu is not open.
     bool IsTabVisible(const std::string& mod_id, const std::string& tab_key) const;
 
-    // 设置模组菜单首次打开时默认进入的页签（空键表示停在模组首页）。
-    // Set the tab that opens by default the first time a mod's menu is shown (an empty key keeps the mod home page).
-    void SetDefaultPage(std::string mod_id, std::string tab_key);
-    // 查询模组的默认页签，未设置过时返回空字符串。
-    // Query a mod's default tab; returns an empty string when none was set.
-    std::string GetDefaultPage(const std::string& mod_id) const;
-
 private:
     // 在持锁状态下查询模组是否被玩家禁用（未注册视为未禁用）。
     // Query under the lock whether the player disabled a mod (unregistered counts as not disabled).
@@ -915,9 +908,8 @@ private:
     // Displayed mod and tab, written once per frame by the render thread so host pages can sample only while visible.
     std::string                         m_visible_mod_id;
     std::string                         m_visible_tab_key;
-    // 每个模组首次打开时进入的页签，键为模组 ID，值为页签键。
-    // Tab each mod opens on the first time it is shown, keyed by mod ID with the tab key as the value.
-    std::unordered_map<std::string, std::string> m_default_tabs;
+    // 已结束的自定义页面，等待窗口线程完成退出回调。
+    // Custom pages that have closed and are waiting for the window thread to finish their exit callbacks.
     std::vector<ActiveCustomPage>        m_pending_page_exits;
     std::uint32_t                       m_custom_page_thread = 0;
     // 可见项快照对应的模组 ID

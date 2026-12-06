@@ -1502,6 +1502,15 @@ int TestNativeTextureMultiply() {
     cmm::ui::MultiplyUiTexture(source, D2D1::ColorF(0.5f, 0.25f, 1.0f, 0.5f), output);
     const std::vector<std::uint8_t> expected{16, 8, 32, 64, 13, 13, 50, 128};
     CMM_EXPECT(output == expected);
+    // [GameCSS] templatecommon.css:360,362-363：中央与左右底板各按目标尺寸取样，边缘轮廓不能被截掉。
+    // [GameCSS] templatecommon.css:360,362-363: fit the center and each side plate to their target sizes without clipping contours.
+    cmm::ui::UiTexturePixels bubble{2, 2, {32, 64, 96, 0, 64, 128, 192, 128,
+                                           96, 192, 255, 192, 128, 255, 255, 255}};
+    cmm::ui::UiTexturePixels fitted;
+    CMM_EXPECT(cmm::ui::StretchInteractionBubbleLayer(bubble, 4, 3, fitted));
+    CMM_EXPECT(fitted.width == 4 && fitted.height == 3 && fitted.bgra.size() == 48);
+    CMM_EXPECT(fitted.bgra[0] == 32 && fitted.bgra[47] == 255);
+    CMM_EXPECT(!cmm::ui::StretchInteractionBubbleLayer({}, 4, 3, fitted));
     std::vector<std::uint8_t> impulse(25, 0), dilated;
     impulse[12] = 255;
     CMM_EXPECT(cmm::ui::DilateGameTextStrokeCoverage(impulse, 5, 5, dilated));
@@ -3204,6 +3213,12 @@ int RunPreparedTest(int (*test)()) {
 
 int main() {
     if (std::getenv("CMM_TEST_RGB_ONLY")) return TestRgbColorControl();
+    if (std::getenv("CMM_TEST_WNDPROC_RAW")) {
+        if (TestSdkCompatibility() != 0 || TestSdkCompatibilityAnsi() != 0 ||
+            TestGameFontFallbacks() != 0) return 1;
+        return TestWndProcSubclassChain();
+    }
+    if (std::getenv("CMM_TEST_WNDPROC_ONLY")) return RunPreparedTest(TestWndProcSubclassChain);
     if (std::getenv("CMM_TEST_SERVICES_ONLY")) {
         const int result = TestManagedServices();
         cmm::hook::ManagedHookManager::Instance().Shutdown();

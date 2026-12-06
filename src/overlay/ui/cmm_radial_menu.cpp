@@ -207,33 +207,39 @@ RadialMenu::CursorGeometry RadialMenu::CursorLayout(float length) noexcept {
     if (!std::isfinite(length) || length < 1.0f) return {};
     // [GameCSS] itemquickslotview2.css:474 .radial-cursor-line：线从圆心起沿旋转轴延伸到端点，高 9px。
     // [GameCSS] itemquickslotview2.css:474 .radial-cursor-line: the line runs from the center to the endpoint on the rotation axis and is 9px tall.
+    // [GameHTML] quickslotitem.thtml:121-124：中心点独立于线，尖端是线节点的子元素，随线一起旋转。
+    // [GameHTML] quickslotitem.thtml:121-124: the center is outside the line and the tip is a child of the rotating line node.
     CursorGeometry geometry{};
-    geometry.line = {-1.0f, -kCursorLineHeight * .5f, length, kCursorLineHeight * .5f};
-    // [GameCSS] itemquickslotview2.css:476-477 .radial-cursor-tip：left:97%，translate-x:-50%，translate-y:-50%。
-    // [GameCSS] itemquickslotview2.css:476-477 .radial-cursor-tip: left:97%, translate-x:-50%, translate-y:-50%.
-    const float tipCenterX = length * kRadialCursorTipAnchor;
-    geometry.tip = {tipCenterX - kCursorTipCenterOffset, kCursorTipCenterY,
-                    tipCenterX + kCursorTipCenterOffset, kCursorTipCenterY + kCursorTipSize};
-    // [GameCSS] itemquickslotview2.css:475 .radial-cursor-center：12px 文本盒以 background-size:100% 填满中心点。
-    // [GameCSS] itemquickslotview2.css:475 .radial-cursor-center: a 12px text box fills the center with background-size:100%.
+    // [GameCSS] itemquickslotview2.css:474：水平 9px 线的左端与 wrap 原点重合，端点随指针方向伸缩。
+    // [GameCSS] itemquickslotview2.css:474: the 9px horizontal line starts at the wrap origin and its endpoint follows the pointer.
+    geometry.line = {0.0f, -kCursorLineHeight * .5f, length, kCursorLineHeight * .5f};
+    // [GameCSS] itemquickslotview2.css:475 .radial-cursor-center：12px 中心点按 left:50% top:50% 居中，不随指针方向旋转。
+    // [GameCSS] itemquickslotview2.css:475 .radial-cursor-center: the 12px center uses left:50% and top:50% and does not rotate with the pointer.
     geometry.point = {-kCursorPointSize * .5f, -kCursorPointSize * .5f,
                       kCursorPointSize * .5f, kCursorPointSize * .5f};
+    // [GameCSS] itemquickslotview2.css:476 .radial-cursor-tip：left:97%、top:50%，并向两个方向偏移 50%。
+    // [GameCSS] itemquickslotview2.css:476 .radial-cursor-tip: left:97%, top:50%, with 50% translation in both directions.
+    const float tipCenterX = length * kRadialCursorTipAnchor;
+    const float tipHalf = kCursorTipSize * .5f;
+    geometry.tip = {tipCenterX - tipHalf, -tipHalf, tipCenterX + tipHalf, tipHalf};
     return geometry;
 }
 
 void RadialMenu::LayoutRadialKeyguides(std::vector<KeyguideButton>& guides, float centerX, float centerY,
                                        float viewW, float viewH, bool gamepad, std::size_t pageGuideFirst,
                                        std::size_t pageGuideCount, std::size_t footerGuideCount) {
+    (void)viewW;
+    (void)viewH;
     const std::size_t pageStart = std::min(pageGuideFirst, guides.size());
     const std::size_t pageEnd = std::min(pageStart + pageGuideCount, guides.size());
     const std::size_t footerEnd = std::min(pageEnd + pageGuideCount + footerGuideCount, guides.size());
-    // [GameCSS] templatecommon.css:1907,1911-1912：页签按钮位于标题栏两侧，保持独立命中区。
-    // [GameCSS] templatecommon.css:1907,1911-1912: tab prompts sit beside the header with independent hit areas.
+    // [GameCSS] templatecommon.css:1875 页签按键组件为 40×40px；tabbar.css:40-41 可见图标为 32×32px。
+    // [GameCSS] templatecommon.css:1875 uses 40x40px tab buttons; tabbar.css:40-41 gives each visible icon a 32x32px box.
     for (std::size_t i = pageStart; i < pageEnd; ++i) guides[i].bounds = {
-        i == pageStart ? centerX - 216.0f : centerX + 184.0f,
-        centerY - 411.0f,
-        i == pageStart ? centerX - 184.0f : centerX + 216.0f,
-        centerY - 379.0f};
+        i == pageStart ? centerX - 41.0f : centerX + 1.0f,
+        centerY - 271.0f,
+        i == pageStart ? centerX - 1.0f : centerX + 41.0f,
+        centerY - 231.0f};
     const float wrapLeft = gamepad ? centerX - kRadialGuideWrapWidth * .5f : centerX - 85.0f;
     const float wrapTop = gamepad ? centerY - kRadialGuideWrapHeight * .5f : centerY + 75.0f;
     // [GameHTML] itemquickslotview2.html:123-135：选择旁提示与执行提示在 170×40px 区域内紧凑排列。
@@ -277,15 +283,15 @@ void RadialMenu::LayoutRadialKeyguides(std::vector<KeyguideButton>& guides, cons
     }
     if (pageFirst != guides.size() && footerEnd > pageFirst) {
         const std::size_t pageEnd = std::min(pageFirst + 2, guides.size());
-        // [GameCSS] templatecommon.css:1907,1912：左右页签键保持在标题栏两侧的独立命中区。
-        // [GameCSS] templatecommon.css:1907,1912: left and right tab keys retain independent header hit areas.
+        // [GameCSS] tabbar.css:40-41：左右页签图标位于环心上方 251px，横向中心分别偏移 ±21px。
+        // [GameCSS] tabbar.css:40-41: visible tab icons sit 251px above the wheel center and horizontally offset by +-21px.
         for (std::size_t i = pageFirst; i < pageEnd; ++i) {
-            // [GameCSS] templatecommon.css:1879-1880 .quickslot-tabbar-left-keyguide & right-keyguide：32×32px，
-            // [GameCSS] templatecommon.css:1879-1880 .quickslot-tabbar-left-keyguide & right-keyguide: 32x32px,
-            // [GameCSS] itemquickslotview2.css:155-156：标题 180px，左右各留 2px，共同组成上下居中的 50px 标题行。
-            // [GameCSS] itemquickslotview2.css:155-156: a 180px header with 2px side gaps forms a vertically centered 50px header row.
-            guides[i].bounds = {i == pageFirst ? centerX - 216.0f : centerX + 184.0f, centerY - 411.0f,
-                                i == pageFirst ? centerX - 184.0f : centerX + 216.0f, centerY - 379.0f};
+            // [GameCSS] templatecommon.css:1875 .quickslot-tabbar-keyguide-set：40×40px 按键组件；
+            // [GameCSS] templatecommon.css:1875 .quickslot-tabbar-keyguide-set: 40x40px button component;
+            // [GameCSS] templatecommon.css:1879-1880：可见图标为 32×32px，完整包含在该外层组件内。
+            // [GameCSS] templatecommon.css:1879-1880: the visible 32x32px icon is fully contained within that outer component.
+            guides[i].bounds = {i == pageFirst ? centerX - 41.0f : centerX + 1.0f, centerY - 271.0f,
+                                i == pageFirst ? centerX - 1.0f : centerX + 41.0f, centerY - 231.0f};
         }
         // [GameHTML] itemquickslotview2.html:123-135 #QuickSlotItemKeyGuide：170×40px 区域；
         // [GameHTML] itemquickslotview2.html:123-135 #QuickSlotItemKeyGuide: a 170x40px region;
@@ -1235,9 +1241,9 @@ void RadialMenu::LayoutGuides(const UiTheme& theme, const ViewportMetrics& vp, c
         // 键盘 T 同时承担添加与删除，因此提示随悬停状态切换；手柄仍是 X 添加、Y 删除。
         // The keyboard's T both adds and removes, so the prompt follows the hover state; the pad keeps X to add and Y to remove.
         if (m_hovered >= 0) {
-            add(OverlayAction::RadialRemove, 'T', XINPUT_GAMEPAD_Y, tr.GetText("cmm_radial_remove", "Remove"), false);
+            add(OverlayAction::RadialRemove, 'T', XINPUT_GAMEPAD_Y, tr.GetText("cmm_radial_remove", "Remove"), true);
         } else {
-            add(OverlayAction::RadialAddOrRemove, 'T', XINPUT_GAMEPAD_X, tr.GetText("cmm_radial_add", "Add"), false);
+            add(OverlayAction::RadialAddOrRemove, 'T', XINPUT_GAMEPAD_X, tr.GetText("cmm_radial_add", "Add"), true);
         }
         if (m_hovered >= 0) {
             // 键盘 Z 与 C 在轮盘内移动高亮条目；手柄的十字键只用于切换高亮，没有移动绑定。
@@ -1249,12 +1255,14 @@ void RadialMenu::LayoutGuides(const UiTheme& theme, const ViewportMetrics& vp, c
         }
     }
     add(OverlayAction::BackOrClose, VK_ESCAPE, XINPUT_GAMEPAD_B,
-        m_level == 2 ? tr.GetText("cmm_key_back", "Back") : tr.GetText("cmm_key_close", "Close"), false);
+        m_level == 2 ? tr.GetText("cmm_key_back", "Back") : tr.GetText("cmm_key_close", "Close"), true);
     const std::size_t footerFirst = m_guides.size();
     const std::size_t pageFirst = m_guides.size();
     if (m_pageCount > 1) {
-        // [GameCSS] templatecommon.css:1882,1911：页签栏位于环心上方380px，左右键40px。
-        // [GameCSS] templatecommon.css:1882,1911: the header sits 380px above the wheel center with 40px side keys.
+        // [GameCSS] tabbar.css:32-34：标题栏中心位于环心上方 287px，尺寸为 180×38px。
+        // [GameCSS] tabbar.css:32-34: the header center sits 287px above the wheel center in a 180x38px box.
+        // [GameCSS] tabbar.css:40-41：左右键中心位于环心上方 251px，尺寸为 32×32px。
+        // [GameCSS] tabbar.css:40-41: side keys sit 251px above the wheel center in 32x32px boxes.
         add(OverlayAction::PrevTab, 'Q', XINPUT_GAMEPAD_LEFT_SHOULDER, "");
         add(OverlayAction::NextTab, 'E', XINPUT_GAMEPAD_RIGHT_SHOULDER, "");
     }
@@ -1299,8 +1307,8 @@ void RadialMenu::Render(ID2D1RenderTarget* dc, const UiTheme& theme, IDWriteFact
         // [GameCSS] templatecommon.css:1893 .quickslot-item-list-bg-8: the 650px original is precomposed with #333030.
         assets.DrawSprite(dc, SpriteId::ItemQuickslot_Wash, {-325, -325, 325, 325});
         const float elapsed = static_cast<float>(now > m_hoverTick ? now - m_hoverTick : 0);
-        // [GameCSS] itemquickslotview2.css:167-170 focus_in：只有焦点背景执行0.9→1.01→1，延迟60piece后淡入。
-        // [GameCSS] itemquickslotview2.css:167-170 focus_in: only the focus background scales 0.9→1.01→1 and fades in after 60 pieces.
+        // [GameCSS] itemquickslotview2.css:167-170 focus_in：焦点背景使用对应序列动画；现有缩放与延迟须按序列表审阅。
+        // [GameCSS] itemquickslotview2.css:167-170 focus_in: the focus background uses its sequencer animation; the current scale and delay require sequencer review.
         const float focusScale = elapsed < 50 ? 0.9f + 0.11f * OutSine(elapsed / 50) :
             1.01f - 0.01f * std::clamp((elapsed - 50) / 50, 0.0f, 1.0f);
         const float focusAlpha = std::clamp((elapsed - 60.0f / 3.6f) / (120.0f / 3.6f), 0.0f, 1.0f);
@@ -1412,12 +1420,11 @@ void RadialMenu::Render(ID2D1RenderTarget* dc, const UiTheme& theme, IDWriteFact
             // [GameCSS] itemquickslotview2.css:474 线宽 9px，background-size 270px 9px，background-repeat:repeat-x。
             // [GameCSS] itemquickslotview2.css:474 line height 9px, background-size 270px 9px and background-repeat:repeat-x.
             assets.DrawBitmapHead(dc, assets.RadialCursorLine(), cursor.line, kCursorLineTileWidth);
-            const D2D1_RECT_F tipImage = D2D1::RectF(cursor.tip.left, cursor.tip.top,
-                                                      cursor.tip.left + kCursorSpriteSize,
-                                                      cursor.tip.top + kCursorSpriteSize);
             assets.DrawBitmapHead(dc, m_hovered >= 0 ? assets.RadialCursorArrow() : assets.RadialCursorTip(),
-                tipImage);
+                cursor.tip);
             dc->SetTransform(wheel);
+            // [GameCSS] itemquickslotview2.css:475：中心点与线属于不同节点，在环坐标中绘制并独立于指针方向。
+            // [GameCSS] itemquickslotview2.css:475: the center is separate from the line and draws in wheel space without pointer rotation.
             assets.DrawBitmapHead(dc, assets.RadialCursorPoint(), cursor.point);
         }
         // [GameCSS] itemquickslotview2.css:51-70：270×280中心信息盒、28px名称、250px分隔线和居中数值。
@@ -1445,22 +1452,25 @@ void RadialMenu::Render(ID2D1RenderTarget* dc, const UiTheme& theme, IDWriteFact
         assets.DrawRadialHeaderChrome(dc, {cx, cy}, 1.0f, rune);
         const std::string heading = m_level == 2 ? m_modTitle : I18nManager::Instance().GetText("cmm_radial_title", "Quick Menu");
         IDWriteTextFormat* headerFmt = m_fmtHeader ? m_fmtHeader.Get() : m_fmtCenterTitle.Get();
-        // [GameCSS] itemquickslotview2.css:155-156 .quickslot-tabbar-header-text：180×54px，水平 & 垂直居中；
-        // [GameCSS] itemquickslotview2.css:155-156 .quickslot-tabbar-header-text: 180x54px, horizontally & vertically centered;
+        // [GameCSS] tabbar.css:32-37 .quickslot-tabbar-header-wrap & header-text：180×38px，中心在环心上方 287px。
+        // [GameCSS] tabbar.css:32-37 .quickslot-tabbar-header-wrap & header-text: 180x38px centered 287px above the wheel center.
         // [GameCSS] cdcommon_font.css:37 font-text-caption-gray：17px、#acacac。
         // [GameCSS] cdcommon_font.css:37 font-text-caption-gray: 17px and #acacac.
-        const float headerBottom = cy - 380.0f;
+        const float headerTop = cy - 306.0f;
+        const float headerBottom = cy - 268.0f;
         assets.DrawRadialHeaderFocus(dc, cx, headerBottom, now > m_openTick ? now - m_openTick : 0);
         const auto headerColor = theme.BrushByColor(D2D1::ColorF(0xac / 255.0f, 0xac / 255.0f, 0xac / 255.0f));
         theme.DrawTextShadowed(dc, Ellipsize(theme, heading, headerFmt, 180), headerFmt,
-            {cx - 90.0f, headerBottom - 54.0f, cx + 90.0f, headerBottom}, headerColor);
+            {cx - 90.0f, headerTop, cx + 90.0f, headerBottom}, headerColor);
         if (m_pageCount > 1) {
             // [GameHTML] selection.thtml:174-176 CommonItemSelector max-item-by-page="10"：复用游戏原生页码圆点，每组最多显示 10 个圆点。
             // [GameHTML] selection.thtml:174-176 CommonItemSelector max-item-by-page="10": reuse the game's native page dots, showing at most 10 dots per group.
             RenderContext pageDots{};
             pageDots.dc = dc;
             pageDots.theme = &theme;
-            Widgets::RenderSelectionDots(pageDots, cx, cy - 344.0f, m_pageCount, static_cast<int>(m_page));
+            // [GameCSS] tabbar.css:40-41：页码与左右键共用同一 32×32px 行，位于环心上方 251px。
+            // [GameCSS] tabbar.css:40-41: page dots share the 32x32px tab row, 251px above the wheel center.
+            Widgets::RenderSelectionDots(pageDots, cx, cy - 251.0f, m_pageCount, static_cast<int>(m_page));
         }
         if (fading) dc->PopLayer();
     }
@@ -1473,10 +1483,6 @@ void RadialMenu::Render(ID2D1RenderTarget* dc, const UiTheme& theme, IDWriteFact
         ctx.mouseValid = m_mouseValid && !m_gamepad; ctx.mouseX = m_lastMouseX; ctx.mouseY = m_lastMouseY;
         ctx.keyguidesInteractive = m_open && !m_blocked;
         for (const auto& guide : m_guides) {
-            if (!guide.radialCompact) {
-                Widgets::RenderKeyguideButton(ctx, guide);
-                continue;
-            }
             // [GameCSS] itemquickslotview2.css:393-395 轮盘提示在 0% & 100% 均为 opacity:1，移除底栏展开动画。
             // [GameCSS] itemquickslotview2.css:393-395 the wheel guide is opacity:1 at both 0% and 100%, with no footer reveal.
             const float press = guide.action != OverlayAction::None && guide.action == m_guidePressAction &&

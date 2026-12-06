@@ -111,8 +111,8 @@ enum class RowKind : std::uint8_t {
     FilePath
 };
 
-// [GameCSS] settingsview.css:64 .setting-button-item-name 的 25px 留白与 15px 间隔、keyguide.css:96 的 27px 图标供文件行及模组行共用。
-// [GameCSS] settingsview.css:64 .setting-button-item-name provides 25px inset and 15px spacing; keyguide.css:96 supplies the shared 27px file and mod row icon.
+// [GameCSS] settingsview.css:64 .setting-button-item-name 的 25px 留白与 15px 间隔、templatecommon.css:364 的 27px 图标供文件行及模组行共用。
+// [GameCSS] settingsview.css:64 .setting-button-item-name provides 25px inset and 15px spacing; templatecommon.css:364 supplies the shared 27px file and mod row icon.
 namespace RowIconLayout {
     constexpr float kInset = 25.0f;
     constexpr float kSize = 27.0f;
@@ -193,8 +193,8 @@ struct DisplayRow {
     int            order_index = 0;
     int            order_total = 0;
 
-    // [GameCSS] settingsview.css:64、keyguide.css:96：图标宽度与间距共用；无图标时仅显式开启的普通行保留空位。
-    // [GameCSS] settingsview.css:64, keyguide.css:96: share icon sizing and spacing; only explicitly opted-in ordinary rows reserve empty slots.
+    // [GameCSS] settingsview.css:64、templatecommon.css:364：图标宽度与间距共用；无图标时仅显式开启的普通行保留空位。
+    // [GameCSS] settingsview.css:64, templatecommon.css:364: share icon sizing and spacing; only explicitly opted-in ordinary rows reserve empty slots.
     bool HasLeadingIconSlot() const noexcept {
         return (item.icon ||
             (item.presentation & CRIMSON_PRESENTATION_RESERVE_ICON_SPACE)) && kind != RowKind::Section && kind != RowKind::LongText &&
@@ -243,8 +243,8 @@ struct KeyguideButton {
     float holdProgress = 0;
     bool holding = false;
     bool iconOnRight = false;
-    // [GameHTML] itemquickslotview2.html:123-135：快速轮盘使用 27px 原生气泡提示，底栏组件保持原样。
-    // [GameHTML] itemquickslotview2.html:123-135: the quick wheel uses a 27px native bubble prompt while footer components remain unchanged.
+    // [GameHTML] keyguide.thtml:567,581-591：快速轮盘使用原生气泡提示，底栏组件保持原样。
+    // [GameHTML] keyguide.thtml:567,581-591: the quick wheel uses the native bubble prompt while footer components remain unchanged.
     bool radialCompact = false;
     std::string tab_action;
     std::uint32_t keyboard_vk = 0, gamepad_button = 0;

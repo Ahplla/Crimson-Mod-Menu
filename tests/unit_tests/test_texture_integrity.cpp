@@ -47,6 +47,11 @@ int TestEmbeddedTextureIntegrity() {
         // [GameXML] cd_hud_itemquickslot_02.xml:1 GetRect="1,1,900,900"; [GameCSS] templatecommon.css:1893 #333030 multiply:
         // the page is kept whole as the game's rect defines it (no cropping), baked and scaled into the 650px wheel box.
         {IDR_TEX_ITEMQUICKSLOT_WASH, 650, 650, 0x51e6baad903f37f2ull, 0x14e8fa10bc6a4109ull},
+        // [GameXML] texture/cd_uitexture_interaction_00.xml:1-6；[GameCSS] templatecommon.css:355-363：
+        // 交互气泡普通与按下态底板的整页原图，数目与图集资源表同为 21。
+        // [GameXML] texture/cd_uitexture_interaction_00.xml:1-6; [GameCSS] templatecommon.css:355-363:
+        // whole-page source for the normal and pressed interaction-bubble plates, bringing the atlas table to 21 entries.
+        {IDR_TEX_INTERACTION_00, 1024, 1024, 0x52346a1ec2006479ull, 0x7c4f6b8241e2b63dull},
     };
 #define TEXTURE_CHECK(condition) do { if (!(condition)) { \
     std::fprintf(stderr, "Texture integrity failed at line %d: %s\n", __LINE__, #condition); return 1; \
@@ -90,7 +95,7 @@ int TestEmbeddedTextureIntegrity() {
     // 图片负载上限沿用 6.5 MiB：当前 WebP 素材约 3.1 MB，为后续素材维护保留余量并防止体积回退。
     // Keep the 6.5 MiB image payload cap: the WebP assets are about 3.1 MB today, leaving room for maintenance while preventing size regressions.
     TEXTURE_CHECK(totalBytes < 13ull * 1024 * 1024 / 2);
-    std::printf("[PASS] TestEmbeddedTextureIntegrity (22 webp textures, dimensions, alpha & material green, %llu bytes)\n", totalBytes);
+    std::printf("[PASS] TestEmbeddedTextureIntegrity (21 webp textures, dimensions, alpha & material green, %llu bytes)\n", totalBytes);
 #undef TEXTURE_CHECK
     return 0;
 }

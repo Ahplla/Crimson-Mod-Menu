@@ -71,7 +71,7 @@ The menu's overlay settings list registered layers. Change their enabled state a
 
 ## Read performance diagnostics
 
-The host's Diagnostics tab measures the game frame pacing and the drawing cost of every enabled mod layer. Record performance diagnostics under General switches sampling on and off, sits beside the aggregation period slider, and is on by default; the menu opens on the Diagnostics tab, which appears before About while the switch is on and disappears when it is turned off. While diagnostics are off the frame path samples nothing at all.
+The host's Diagnostics tab measures the game frame pacing and the drawing cost of every enabled mod layer. Record performance diagnostics under General switches sampling on and off, sits beside the aggregation period slider, and is on by default. The Diagnostics tab appears before About while the switch is on and disappears when it is turned off. While diagnostics are off the frame path samples nothing at all.
 
 The tab is built from charts and information rows rather than prose. Two stacked curves sit at the top. The memory curve plots four series on one GiB axis: machine-wide RAM and VRAM, plus the game process's own RAM and VRAM. The utilisation curve plots four series on one percentage axis: machine-wide CPU and GPU, plus the game process's own CPU and GPU, with the process CPU already scaled to the whole machine so both CPU series stay comparable. Both top curves refresh once per second and only while the Diagnostics tab is visible, so the performance counters stay idle the rest of the time. Static values such as the adapter name or installed memory sizes are not plotted and not logged.
 
