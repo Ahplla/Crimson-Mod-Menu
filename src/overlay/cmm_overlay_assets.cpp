@@ -40,7 +40,8 @@ constexpr int kAtlasResourceIds[] = {
     IDR_TEX_KNOWLEDGE_CHARACTER_BG,
     IDR_TEX_TOOLTIP_DECOLINE,
     IDR_TEX_ITEMQUICKSLOT_WASH,
-    IDR_TEX_KEYBOARD_ICONS
+    IDR_TEX_KEYBOARD_ICONS,
+    IDR_TEX_INTERACTION_00
 };
 constexpr std::size_t kAtlasResourceIdCount = sizeof(kAtlasResourceIds) / sizeof(kAtlasResourceIds[0]);
 
@@ -537,6 +538,61 @@ bool OverlayAssets::LoadResources(ID2D1RenderTarget* dc, HMODULE module) {
     // [GameXML] cd_common_bg_00.xml:3 cd_common_bg_02；[GameCSS] templatecommon.css:297 交互键位提示背景。
     // [GameXML] cd_common_bg_00.xml:3 cd_common_bg_02; [GameCSS] templatecommon.css:297 interaction keyguide background.
     ui::ReadUiTextureCrop(m_wicFactory,mod,IDR_TEX_COMMON_BG_00,{1,513,254,254},m_nativeGlowPixels[24]);
+    // [GameXML] texture/cd_uitexture_interaction_00.xml:1-6：读取普通与按下态的原始底板。
+    // [GameXML] texture/cd_uitexture_interaction_00.xml:1-6: read the original normal and pressed plates.
+    ui::ReadUiTextureCrop(m_wicFactory, mod, IDR_TEX_INTERACTION_00, {150, 863, 63, 77}, m_interactionBubbleSides[0]);
+    ui::ReadUiTextureCrop(m_wicFactory, mod, IDR_TEX_INTERACTION_00, {150, 942, 63, 77}, m_interactionBubbleSides[1]);
+    ui::ReadUiTextureCrop(m_wicFactory, mod, IDR_TEX_INTERACTION_00, {1, 863, 147, 77}, m_interactionBubbleCenter);
+    // [GameXML] texture/cd_uitexture_interaction_00.xml:4,6：按下状态两侧使用独立的 04 与 06 原始底板。
+    // [GameXML] texture/cd_uitexture_interaction_00.xml:4,6: pressed state uses the separate original 04 and 06 side layers.
+    ui::ReadUiTextureCrop(m_wicFactory, mod, IDR_TEX_INTERACTION_00, {215, 863, 63, 77}, m_interactionBubbleTriggerSides[0]);
+    ui::ReadUiTextureCrop(m_wicFactory, mod, IDR_TEX_INTERACTION_00, {215, 942, 63, 77}, m_interactionBubbleTriggerSides[1]);
+    // [GameCSS] templatecommon.css:355-356,358,360：普通、聚焦与触发底板分别使用 #1f1f1f、#e3e3e3、#f4f4f4，中央底板透明度为 0.5。
+    // [GameCSS] templatecommon.css:355-356,358,360: normal, focused and triggered plates use #1f1f1f, #e3e3e3 and #f4f4f4; the center plate has opacity 0.5.
+    const D2D1_COLOR_F bubbleColors[3] = {
+        D2D1::ColorF(31.0f / 255.0f, 31.0f / 255.0f, 31.0f / 255.0f, 1.0f),
+        D2D1::ColorF(227.0f / 255.0f, 227.0f / 255.0f, 227.0f / 255.0f, 1.0f),
+        D2D1::ColorF(244.0f / 255.0f, 244.0f / 255.0f, 244.0f / 255.0f, 1.0f),
+    };
+    // [GameCSS] templatecommon.css:360-364：中央为 46×27，两侧各为 35px 宽，图标为 27×27。
+    // [GameCSS] templatecommon.css:360-364: the center is 46×27, both sides are 35px wide and icons are 27×27.
+    ui::UiTexturePixels fitted[3];
+    ui::UiTexturePixels triggerFitted[2];
+    // [GameHTML] keyguide.thtml:585-593：触发效果中央层 opacity: 0，只保留另一对两端底板。
+    // [GameHTML] keyguide.thtml:585-593: the trigger center has opacity 0 and retains only its separate side pair.
+    for (int layer = 0; layer < 2; ++layer) {
+        const auto& source = m_interactionBubbleSides[layer];
+        if (source.bgra.empty()) continue;
+        ui::StretchInteractionBubbleLayer(source, 35u, 27u, fitted[layer]);
+    }
+    if (!m_interactionBubbleCenter.bgra.empty())
+        ui::StretchInteractionBubbleLayer(m_interactionBubbleCenter, 46u, 27u, fitted[2]);
+    for (int layer = 0; layer < 2; ++layer)
+        ui::StretchInteractionBubbleLayer(m_interactionBubbleTriggerSides[layer], 35u, 27u, triggerFitted[layer]);
+    // 普通与聚焦态使用中央及 01、03，触发效果只使用 04、06 两侧底板。
+    // Normal and focus use the center plus sides 01 and 03; the trigger effect alone uses the 04 and 06 side plates.
+    for (int state = 0; state < 2; ++state) for (int layer = 0; layer < 3; ++layer) {
+        const auto& selected = fitted[layer];
+        if (selected.bgra.empty()) continue;
+        D2D1_COLOR_F color = bubbleColors[state];
+        if (layer == 2) color.a = .5f;
+        std::vector<std::uint8_t> pixels;
+        ui::MultiplyUiTexture(selected, color, pixels);
+        const auto props = D2D1::BitmapProperties(D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
+        dc->CreateBitmap(D2D1::SizeU(selected.width, selected.height), pixels.data(),
+                         selected.width * 4, props, &m_interactionBubble[state][layer]);
+    }
+    // [GameCSS] templatecommon.css:356,361-363；[GameHTML] keyguide.thtml:593-595：触发效果中央透明度为 0，只绘制真实的两侧按下底板。
+    // [GameCSS] templatecommon.css:356,361-363; [GameHTML] keyguide.thtml:593-595: triggered centers have opacity 0 and only the real pressed side plates are drawn.
+    for (int layer = 0; layer < 2; ++layer) {
+        const auto& selected = triggerFitted[layer];
+        if (selected.bgra.empty()) continue;
+        std::vector<std::uint8_t> pixels;
+        ui::MultiplyUiTexture(selected, bubbleColors[2], pixels);
+        const auto props = D2D1::BitmapProperties(D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
+        dc->CreateBitmap(D2D1::SizeU(selected.width, selected.height), pixels.data(),
+                         selected.width * 4, props, &m_interactionBubbleTrigger[layer]);
+    }
 
     const auto nativeProps = D2D1::BitmapProperties(D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
     // [GameCSS] keyguide.css:336：一次预乘，绘制图标时复用，不影响计时器的白色进度纹理。
@@ -707,6 +763,8 @@ void OverlayAssets::ReleaseResources() {
     SafeRelease(&m_radialCursorPoint);
     SafeRelease(&m_radialCursorTip);
     SafeRelease(&m_radialCursorArrow);
+    for (auto& state : m_interactionBubble) for (auto& layer : state) SafeRelease(&layer);
+    for (auto& layer : m_interactionBubbleTrigger) SafeRelease(&layer);
     // 先释放图集位图
     // Release the atlas bitmaps first
     for (ID2D1Bitmap*& bmp : m_atlases) {
@@ -748,8 +806,8 @@ void OverlayAssets::DrawKeyIconRegion(ID2D1RenderTarget* dc, AtlasId atlas, cons
 
 void OverlayAssets::DrawKeyProgress(ID2D1RenderTarget* dc, const D2D1_RECT_F& icon, bool pad, float progress) {
     if (!dc) return;
-    // [GameCSS] keyguide.css:364-376：居中放大到图标的 120%，背景和进度使用各输入设备的原图。
-    // [GameCSS] keyguide.css:364-376: center at 120% of the icon and use each input device's original background and fill.
+    // [GameCSS] keyguide.css:360-375：居中放大到图标的 120%，背景和进度使用各输入设备的原图。
+    // [GameCSS] keyguide.css:360-375: center at 120% of the icon and use each input device's original background and fill.
     const float dx = (icon.right-icon.left) * .1f, dy = (icon.bottom-icon.top) * .1f;
     const D2D1_RECT_F r{icon.left-dx, icon.top-dy, icon.right+dx, icon.bottom+dy};
     DrawSprite(dc, pad ? SpriteId::PadProgressBg : SpriteId::KeyProgressBg, r);
@@ -994,25 +1052,30 @@ void OverlayAssets::DrawRadialBackdrop(ID2D1RenderTarget* dc, const D2D1_RECT_F&
 }
 
 void OverlayAssets::DrawRadialHeaderChrome(ID2D1RenderTarget* dc, D2D1_POINT_2F center, float opacity, float runeOpacity) {
-    // [GameCSS] itemquickslotview2.css:9 高 600px 居中容器；templatecommon.css:1912 标题 top -80px，因此基线为圆心上方 380px。
-    // [GameCSS] itemquickslotview2.css:9 centers a 600px container; templatecommon.css:1912 places its header at top -80px, hence 380px above the wheel center.
-    const float headerY=center.y-380.0f;
-    // [GameCSS] templatecommon.css:1907 #QuickSlotItemBg：1280×100px，top -48px，opacity 0.75。
-    // [GameCSS] templatecommon.css:1907 #QuickSlotItemBg: 1280x100px, top -48px, opacity 0.75.
+    // [GameCSS] tabbar.css:32 .quickslot-tabbar-header-wrap：顶部横幅中心位于环心上方 287px。
+    // [GameCSS] tabbar.css:32 .quickslot-tabbar-header-wrap: the top band center is 287px above the wheel center.
+    const float headerY=center.y-287.0f;
+    // [GameCSS] templatecommon.css:1907 #QuickSlotItemBg：独立节点宽 1280px，高 100px，opacity 0.75，按 left:50% 与 top:-48px 相对其父节点定位。
+    // [GameCSS] templatecommon.css:1907 #QuickSlotItemBg: an independent 1280x100px node with opacity 0.75, positioned by left:50% and top:-48px within its parent.
+    // 父节点的完整尺寸与原点未在提取样式中直接给出，当前横幅位置沿用已审计的游戏视觉参照。
+    // The extracted styles do not directly establish the parent size & origin; retain the audited game-visual placement for the banner.
     DrawNativeGlow(dc,NativeGlow::RadialHeader,{center.x-640,headerY-48,center.x+640,headerY+52},
         ui::shader::NativeTextureOpacity(0.75f)*opacity);
-    // [GameCSS] templatecommon.css:1918 #QuickSlotItemDecoBigRune：720×35px，top -16px，opacity 0.002。
-    // [GameCSS] templatecommon.css:1918 #QuickSlotItemDecoBigRune: 720x35px, top -16px, opacity 0.002.
-    DrawNativeGlow(dc,NativeGlow::RadialRune,{center.x-360,headerY-16,center.x+360,headerY+19},
+    // [GameCSS] templatecommon.css:1912 #QuickSlotItemListSection：独立 900×100px 节点，top:-80px，left:50%。
+    // [GameCSS] templatecommon.css:1912 #QuickSlotItemListSection: an independent 900x100px node at top:-80px and left:50%.
+    const float sectionY=center.y-287.0f;
+    // [GameCSS] templatecommon.css:1918 #QuickSlotItemDecoBigRune：该 section 内的 720×35px 节点，top:-16px，left:50%，opacity 0.002。
+    // [GameCSS] templatecommon.css:1918 #QuickSlotItemDecoBigRune: a 720x35px node within the section, at top:-16px and left:50%, opacity 0.002.
+    DrawNativeGlow(dc,NativeGlow::RadialRune,{center.x-360,sectionY-16,center.x+360,sectionY+19},
         ui::shader::NativeTextureOpacity(0.002f)*runeOpacity*opacity);
 }
 
 void OverlayAssets::DrawRadialHeaderFocus(ID2D1RenderTarget* dc, float centerX, float textBottom, ULONGLONG elapsed) {
     if (!dc) return;
-    // [GameCSS] itemquickslotview2.css:154,156 .quickslot-tabbar-header-focus-light：170x170，bottom:-83px，left:5px；
-    // [GameCSS] itemquickslotview2.css:154,156 .quickslot-tabbar-header-focus-light: 170x170, bottom:-83px, left:5px;
-    // 父节点为 180×54px 标题文本区，左边缘在标题中心向左 90px。
-    // its 180x54px header text parent starts 90px left of the header center.
+    // [GameCSS] itemquickslotview2.css:154 .quickslot-tabbar-header-focus-light：光晕宽 170px，高 170px，bottom:-83px，left:5px；
+    // [GameCSS] itemquickslotview2.css:154 .quickslot-tabbar-header-focus-light: 170x170px glow at bottom:-83px and left:5px;
+    // [GameCSS] itemquickslotview2.css:155-156 父节点宽 180px，高 54px，左边缘在标题中心向左 90px。
+    // [GameCSS] itemquickslotview2.css:155-156 the 180x54px parent starts 90px left of the header center.
     const float textLeft = centerX - 90.0f;
     static constexpr float kLightKeys[][2] = {
         {0.00f, .20f}, {0.10f, .15f}, {0.22f, .25f}, {0.34f, .22f}, {0.42f, .30f}, {0.50f, .24f},
@@ -1132,6 +1195,33 @@ void OverlayAssets::DrawSprite(ID2D1RenderTarget* dc, SpriteId id, const D2D1_RE
         D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
         &info.rect
     );
+}
+
+// [GameHTML] keyguide.thtml:571-573,593-595：普通与按下态分别读取独立两侧原图；中央层仅随普通或聚焦态变色。
+// [GameHTML] keyguide.thtml:571-573,593-595: normal and pressed stages use separate side sources; only the center follows normal or focus color.
+// [GameCSS] templatecommon.css:355-363：中央 02 与两侧 01、03 按状态着色，按下态中央隐藏，左右改用 04、06。
+// [GameCSS] templatecommon.css:355-363: center 02 and sides 01 & 03 follow state colors; pressed hides center and uses sides 04 & 06.
+void OverlayAssets::DrawInteractionBubble(ID2D1RenderTarget* dc, const D2D1_RECT_F& centerPlate,
+                                          const D2D1_RECT_F& leftPlate, const D2D1_RECT_F& rightPlate,
+                                          bool trigger, bool focus) {
+    if (!dc) return;
+    const int state = focus ? 1 : 0;
+    // [GameCSS] templatecommon.css:361：按下态中央层 opacity: 0；templatecommon.css:356：独立两侧使用 #f4f4f4。
+    // [GameCSS] templatecommon.css:361 sets pressed center opacity to 0; templatecommon.css:356 colors separate sides #f4f4f4.
+    for (int layer = 0; layer < 2; ++layer) {
+        ID2D1Bitmap* bitmap = trigger ? m_interactionBubbleTrigger[layer] : m_interactionBubble[state][layer];
+        if (bitmap) {
+            dc->DrawBitmap(bitmap, layer == 0 ? leftPlate : rightPlate, 1.0f,
+                           D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+        }
+    }
+    if (!trigger && m_interactionBubble[state][2]) {
+        // [GameCSS] templatecommon.css:360：中央板随标签增长；原图共 147×77px，按目标矩形拉伸。
+        // [GameCSS] templatecommon.css:360: the center follows label width; its 147x77px source stretches to the target rectangle.
+        // 纹理已在创建位图时预乘，绘制不做逐帧运算。
+        // The bitmap is premultiplied once during creation, with no per-frame pixel work.
+        dc->DrawBitmap(m_interactionBubble[state][2], centerPlate, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+    }
 }
 
 // 用 tint 画刷以精灵 alpha 遮罩染色绘制

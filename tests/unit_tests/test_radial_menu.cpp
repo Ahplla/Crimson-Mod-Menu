@@ -41,6 +41,10 @@ struct RadialTestAccess {
     static void Guides(RadialMenu& r, const UiTheme& theme, const ViewportMetrics& vp, const std::string& lang) {
         r.LayoutGuides(theme, vp, lang);
     }
+    static bool AllCompact(const RadialMenu& r) {
+        for (const auto& guide : r.m_guides) if (!guide.radialCompact) return false;
+        return !r.m_guides.empty();
+    }
 };
 }
 
@@ -146,18 +150,24 @@ int TestRadialMenu() {
     RADIAL_CHECK(RadialMenu::SliceFromVector(100, 0, 4, 10) == 1);
     RADIAL_CHECK(RadialMenu::SliceFromVector(0, 100, 4, 10) == 2);
     RADIAL_CHECK(RadialMenu::SliceFromVector(-100, 0, 4, 10) == 3);
-    // [GameCSS] itemquickslotview2.css:476-477：尖端以 left:97% 定位，节点 25px，贴图 20px。
-    // [GameCSS] itemquickslotview2.css:476-477: the tip is placed at left:97%, with a 25px node and 20px image.
+    // [GameHTML] quickslotitem.thtml:112-124：径向指针线、中心点和尖端均来自真实组件层级。
+    // [GameHTML] quickslotitem.thtml:112-124: the radial line, center and tip come from the native component hierarchy.
     RADIAL_CHECK(std::fabs(RadialMenu::kRadialCursorTipAnchor - .97f) < .001f);
-    RADIAL_CHECK(std::fabs(RadialMenu::kCursorTipCenterOffset - 12.5f) < .001f);
-    RADIAL_CHECK(std::fabs(RadialMenu::kCursorTipCenterY + 12.5f) < .001f);
-    RADIAL_CHECK(std::fabs(RadialMenu::kCursorSpriteSize - 20.0f) < .001f);
     const auto cursor = RadialMenu::CursorLayout(100.0f);
-    // 20px 贴图在 25px 节点盒内居中，节点中心与 line left:97% 对齐。
-    // Center the 20px image in its 25px node, with the node center aligned to line left:97%.
+    // [GameCSS] itemquickslotview2.css:474：线从中心原点起，高 9px，长度由组件 100px 上限控制。
+    // [GameCSS] itemquickslotview2.css:474: the line starts at the center origin, is 9px tall and ends at the component's 100px limit.
+    RADIAL_CHECK(cursor.line.left == 0.0f && cursor.line.right == 100.0f);
+    RADIAL_CHECK(cursor.line.top == -4.5f && cursor.line.bottom == 4.5f);
+    // [GameCSS] itemquickslotview2.css:475：12px 中心点居中在 wrap 原点。
+    // [GameCSS] itemquickslotview2.css:475: the 12px center is centered on the wrap origin.
+    RADIAL_CHECK(cursor.point.left == -6.0f && cursor.point.right == 6.0f &&
+                 cursor.point.top == -6.0f && cursor.point.bottom == 6.0f);
+    // [GameCSS] itemquickslotview2.css:476：25px 尖端节点中心与 left:97% 和 top:50% 对齐。
+    // [GameCSS] itemquickslotview2.css:476: the 25px tip node is centered on left:97% and top:50%.
     RADIAL_CHECK(std::fabs((cursor.tip.left + cursor.tip.right) * .5f - 97.0f) < .001f);
-    RADIAL_CHECK(std::fabs(cursor.tip.right - cursor.tip.left - 25.0f) < .001f);
-    RADIAL_CHECK(std::fabs(cursor.point.right - cursor.point.left - 12.0f) < .001f);
+    RADIAL_CHECK(std::fabs((cursor.tip.top + cursor.tip.bottom) * .5f) < .001f);
+    RADIAL_CHECK(cursor.tip.right - cursor.tip.left == 25.0f &&
+                 cursor.tip.bottom - cursor.tip.top == 25.0f);
     const auto hiddenCursor = RadialMenu::CursorLayout(0.0f);
     RADIAL_CHECK(hiddenCursor.tip.right == hiddenCursor.tip.left);
     std::vector<cmm::ui::KeyguideButton> responsiveGuides(4);
@@ -170,7 +180,84 @@ int TestRadialMenu() {
     RadialMenu::LayoutRadialKeyguides(responsiveGuides, wide, 1050.0f, 540.0f, false);
     RADIAL_CHECK(responsiveGuides[2].bounds.left < responsiveGuides[3].bounds.left);
     RADIAL_CHECK(responsiveGuides[3].bounds.right < 2100.0f);
-    RADIAL_CHECK(responsiveGuides[0].bounds.left < 900.0f && responsiveGuides[1].bounds.left > 1200.0f);
+    // [GameCSS] templatecommon.css:1875 与 tabbar.css:40-41：40×40px 按键命中区完整包围 32×32px 可见图标。
+    // [GameCSS] templatecommon.css:1875 and tabbar.css:40-41: each 40x40px button contains its complete 32x32px visible icon.
+    const auto containsTabIcon = [](const D2D1_RECT_F& hit, float iconCenterX) {
+        return hit.left <= iconCenterX - 16.0f && hit.right >= iconCenterX + 16.0f &&
+               hit.top <= 269.0f && hit.bottom >= 301.0f;
+    };
+    RADIAL_CHECK(containsTabIcon(responsiveGuides[0].bounds, 1029.0f));
+    RADIAL_CHECK(containsTabIcon(responsiveGuides[1].bounds, 1071.0f));
+    RADIAL_CHECK(responsiveGuides[0].bounds.right - responsiveGuides[0].bounds.left == 40.0f);
+    RADIAL_CHECK(responsiveGuides[1].bounds.right - responsiveGuides[1].bounds.left == 40.0f);
+    RADIAL_CHECK(responsiveGuides[0].bounds.bottom - responsiveGuides[0].bounds.top == 40.0f);
+    RADIAL_CHECK(responsiveGuides[1].bounds.bottom - responsiveGuides[1].bounds.top == 40.0f);
+    RADIAL_CHECK(responsiveGuides[0].bounds.right <= responsiveGuides[1].bounds.left);
+    // 交互气泡像素验证：呈现真实 01、02、03、04、06 底板以及默认、聚焦、按下三种状态。
+    // Interaction-bubble pixel check: render real 01, 02, 03, 04 and 06 plates in normal, focus and pressed states.
+    {
+        using Microsoft::WRL::ComPtr;
+        struct BubbleComScope {
+            HRESULT hr;
+            BubbleComScope() : hr(CoInitializeEx(nullptr, COINIT_MULTITHREADED)) {}
+            ~BubbleComScope() { if (SUCCEEDED(hr)) CoUninitialize(); }
+        } bubbleComScope;
+        RADIAL_CHECK(SUCCEEDED(bubbleComScope.hr));
+        ComPtr<IWICImagingFactory> wic;
+        ComPtr<IWICBitmap> bitmap;
+        ComPtr<ID2D1Factory> factory;
+        ComPtr<ID2D1RenderTarget> target;
+        RADIAL_CHECK(SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+                                                IID_PPV_ARGS(&wic))));
+        RADIAL_CHECK(SUCCEEDED(wic->CreateBitmap(160, 40, GUID_WICPixelFormat32bppPBGRA,
+                                                WICBitmapCacheOnLoad, &bitmap)));
+        RADIAL_CHECK(SUCCEEDED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, factory.GetAddressOf())));
+        const auto props = D2D1::RenderTargetProperties(D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+            D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED), 96, 96);
+        RADIAL_CHECK(SUCCEEDED(factory->CreateWicBitmapRenderTarget(bitmap.Get(), props, &target)));
+        auto& assets = OverlayAssets::Instance();
+        RADIAL_CHECK(assets.LoadResources(target.Get(), GetModuleHandleW(nullptr)));
+        // [GameCSS] templatecommon.css:360-363：中央最小 46×27px，左右 35×27px；测试标签让中央扩展到 70px。
+        // [GameCSS] templatecommon.css:360-363: center minimum 46x27px and sides 35x27px; the test label grows the center to 70px.
+        const D2D1_RECT_F center{45, 6, 115, 33};
+        const D2D1_RECT_F left{10, 6, 45, 33};
+        const D2D1_RECT_F right{115, 6, 150, 33};
+        const auto render = [&](bool pressed, bool focus, std::vector<BYTE>& pixels) {
+            target->BeginDraw();
+            target->Clear(D2D1::ColorF(0, 0.0f));
+            assets.DrawInteractionBubble(target.Get(), center, left, right, pressed, focus);
+            return SUCCEEDED(target->EndDraw()) &&
+                SUCCEEDED(bitmap->CopyPixels(nullptr, 160 * 4, 160 * 4 * 40, pixels.data()));
+        };
+        const auto alphaAt = [](const std::vector<BYTE>& pixels, int x, int y) {
+            return pixels[(y * 160 + x) * 4 + 3];
+        };
+        const auto colorAt = [](const std::vector<BYTE>& pixels, int x, int y) {
+            const auto* p = pixels.data() + (y * 160 + x) * 4;
+            return std::array<int, 3>{p[2], p[1], p[0]};
+        };
+        std::vector<BYTE> normal(160 * 40 * 4), focus(160 * 40 * 4);
+        std::vector<BYTE> pressed(160 * 40 * 4), interfaceRender(160 * 40 * 4);
+        RADIAL_CHECK(render(false, false, normal));
+        RADIAL_CHECK(render(false, true, focus));
+        RADIAL_CHECK(render(true, true, interfaceRender));
+        pressed = interfaceRender;
+        RADIAL_CHECK(alphaAt(normal, 80, 20) > 0 && alphaAt(normal, 27, 20) > 0 && alphaAt(normal, 132, 20) > 0);
+        RADIAL_CHECK(colorAt(normal, 80, 20)[0] < 20 && colorAt(focus, 80, 20)[0] > 60);
+        RADIAL_CHECK(alphaAt(pressed, 80, 20) == 0 && alphaAt(pressed, 27, 20) > 0 && alphaAt(pressed, 132, 20) > 0);
+        RADIAL_CHECK(alphaAt(normal, 80, 1) == 0 && alphaAt(normal, 9, 20) == 0 && alphaAt(normal, 151, 20) == 0);
+        assets.ReleaseResources();
+    }
+    // 返回、添加、删除提示也必须走气泡渲染，不能重新退回普通底栏。
+    // Back, add and remove prompts must also use bubble rendering instead of the regular footer.
+    {
+        cmm::ui::UiTheme theme;
+        cmm::ui::RadialMenu menu;
+        cmm::ui::ViewportMetrics viewport;
+        viewport.viewW = 1920.0f; viewport.viewH = 1080.0f;
+        cmm::ui::RadialTestAccess::Guides(menu, theme, viewport, "en");
+        RADIAL_CHECK(cmm::ui::RadialTestAccess::AllCompact(menu));
+    }
     RADIAL_CHECK(RadialMenu::SliceFromVector(5, 5, 4, 10) == -1);
     RADIAL_CHECK(RadialMenu::SliceFromVector(100, 0, 0, 10) == -1);
     const auto at = [](float degrees) {

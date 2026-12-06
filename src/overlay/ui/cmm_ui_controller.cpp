@@ -272,10 +272,6 @@ bool UiController::AddFocusedToRadial() {
 // 菜单打开时调用：记录打开动画起始时间并重置所有瞬时交互/弹窗/拖拽状态
 // Called when the menu opens: record the open-animation start tick and reset all transient modal/edit/drag states
 void UiController::NotifyOpened() {
-    // 轮盘选择自己决定落点，只有普通打开才走默认页；标记在重置轮盘状态前记录。
-    // A radial pick decides its own target, so only a plain open takes the default page; record the flag before
-    // the radial state is reset.
-    m_defaultPageStage = m_model.radialSelection ? 0u : 1u;
     m_model.radialSelection = false;
     m_radialReturnRequested = false;
     // [GameCSS] cdcommon.css:7 #MainMenuDimmedView.cpp-show-panel 的打开音效。
@@ -343,54 +339,6 @@ void UiController::NotifyClosing() {
     EndSliderDrag();
     m_model.isDraggingScrollbar = false;
     m_model.isDraggingTextSel = false;
-}
-
-// 打开菜单后直接落到模组声明的默认页：第一帧从列表进入模组详情，下一帧按稳定键选中目标页签。
-// After the menu opens, land directly on the page a mod declares as default: the first frame enters the mod detail
-// page from the list, and the next frame selects the target tab by its stable key.
-void UiController::ApplyDefaultModPage() {
-    if (m_defaultPageStage == 0) return;
-    // 轮盘选择与搜索弹窗的落点由玩家决定，默认页不介入。
-    // Radial picks and an open search modal decide their own target, so the default page stays out.
-    if (m_model.radialSelection || m_model.search.active) { m_defaultPageStage = 0; return; }
-    const auto mods = ModRegistry::Instance().GetModsSnapshot();
-    std::size_t modIndex = SIZE_MAX;
-    std::string tabKey;
-    for (std::size_t i = 0; i < mods.size(); ++i) {
-        auto declared = ModRegistry::Instance().GetDefaultPage(mods[i].mod_id);
-        if (declared.empty() || !mods[i].enabled) continue;
-        modIndex = i;
-        tabKey = std::move(declared);
-        break;
-    }
-    if (modIndex == SIZE_MAX) { m_defaultPageStage = 0; return; }
-    const auto& mod = mods[modIndex];
-    if (m_defaultPageStage == 1) {
-        m_model.savedListIndex = m_model.selectedRowIndex;
-        m_model.activeModId = mod.mod_id;
-        m_model.activeModIndex = modIndex;
-        m_model.activeTabIndex = 0;
-        m_model.selectedRowIndex = 0;
-        m_model.scrollOffset = 0.0f;
-        m_model.targetScrollOffset = 0.0f;
-        m_model.inDetail = true;
-        m_defaultPageStage = 2;
-        return;
-    }
-    // 目标页签可能被功能开关隐藏；找不到时保持详情页首个子页签并结束跳转。
-    // The target tab may be hidden by a feature switch; when it is missing the detail page keeps its first tab and
-    // the jump ends.
-    if (m_model.inDetail && m_model.activeModId == mod.mod_id) {
-        for (std::size_t ti = 0; ti < m_model.tabs.size(); ++ti) {
-            if (m_model.tabs[ti].tab_key != tabKey) continue;
-            m_model.activeTabIndex = ti;
-            m_model.selectedRowIndex = 0;
-            m_model.scrollOffset = 0.0f;
-            m_model.targetScrollOffset = 0.0f;
-            break;
-        }
-    }
-    m_defaultPageStage = 0;
 }
 
 // 重建后编辑或录制的目标行已消失时取消该操作，不让旧会话提交到其他行。
@@ -1375,8 +1323,8 @@ void UiController::BuildVirtualKeyboardLayout(const ViewportMetrics& vp) {
     if (hasCandidates && !showInputMethods) {
         // [GameCSS] gamecommon.css:9,33-35 .fit-all/.left/.right/.row；按用户要求候选在键盘内容容器内排列，先扣除翻页按钮及间距。
         // [GameCSS] gamecommon.css:9,33-35 .fit-all/.left/.right/.row; requested candidates stay inside the keyboard content container after reserving paging buttons and gaps.
-        // [GameCSS] keyguide.css:96 .interaction-keyguide-group-icon 的 27px 图标；翻页键适配为两倍工具栏行高的宽度以容纳宽按键图标。
-        // [GameCSS] keyguide.css:96 .interaction-keyguide-group-icon uses 27px icons; paging keys adapt to twice the toolbar height to accommodate wide key icons.
+        // [GameCSS] templatecommon.css:364 .interaction-keyguide-group-icon 的 27px 图标；翻页键适配为两倍工具栏行高的宽度以容纳宽按键图标。
+        // [GameCSS] templatecommon.css:364 .interaction-keyguide-group-icon uses 27px icons; paging keys adapt to twice the toolbar height to accommodate wide key icons.
         const float left = gridLeft;
         const float right = gridLeft + gridW;
         // IME 写入的按键坐标也会被命中测试读取，统一使用当前视口的设计坐标。
@@ -1562,8 +1510,8 @@ void UiController::BuildVirtualGamepadLayout(const ViewportMetrics& vp) {
         return;
     }
 
-    // [GameCSS] keyguide.css:96,304、settingsview.css:64-68：原生图标与独立按钮；按用户要求扩展为完整手柄测试布局。
-    // [GameCSS] keyguide.css:96,304 and settingsview.css:64-68: native icons and independent buttons; expand to the requested complete controller test layout.
+    // [GameCSS] templatecommon.css:364、settingsview.css:64-68：原生图标与独立按钮；按用户要求扩展为完整手柄测试布局。
+    // [GameCSS] templatecommon.css:364 and settingsview.css:64-68: native icons and independent buttons; expand to the requested complete controller test layout.
     const float panelW = 496.0f, panelH = 208.0f;
     const float right = vp.viewW - 44.0f;
     const float bottom = m_model.virtualKeyboard.active && m_model.isEditingText
@@ -2671,7 +2619,7 @@ void UiController::ComputeLayout(const ViewportMetrics& vp, InputDevice dev, con
             // [GameCSS] settingsview.css:60,64：保持53px最小高度与25px留白，说明采用实际字体度量自适应换行。
             // [GameCSS] settingsview.css:60,64: keep the 53px minimum and 25px inset, measuring wrapped descriptions with the actual font.
             const bool whole = row.kind == RowKind::Button && (row.item.presentation & CRIMSON_PRESENTATION_ACTION_ROW);
-            // [GameCSS] settingsview.css:64 与 keyguide.css:96：真实图标与显式空位共用文字缩进，并与绘制宽度一致。
+            // [GameCSS] settingsview.css:64 与 templatecommon.css:364：真实图标与显式空位共用文字缩进，并与绘制宽度一致。
             const float width = Layout::kListWidth - (whole ? 15.0f : Layout::kControlColW + 16.0f) -
                 row.TitleTextInset();
             const auto measure = [&](const std::string& text, IDWriteTextFormat* format) {
@@ -2914,12 +2862,12 @@ void UiController::ComputeLayout(const ViewportMetrics& vp, InputDevice dev, con
         auto& fb = m_model.fileBrowser;
         fb.panelBounds = D2D1::RectF(0.0f, 0.0f, vp.viewW, vp.ContentHeight());
 
-        // [GameCSS] settingsview.css:14,64、keyguide.css:96：沿用导航高度与列表图标中心，按用户要求移除重复盘符按钮。
-        // [GameCSS] settingsview.css:14,64, keyguide.css:96: retain navigation height and list icon alignment, removing the duplicate drive button as requested.
+        // [GameCSS] settingsview.css:14,64、templatecommon.css:364：沿用导航高度与列表图标中心，按用户要求移除重复盘符按钮。
+        // [GameCSS] settingsview.css:14,64, templatecommon.css:364: retain navigation height and list icon alignment, removing the duplicate drive button as requested.
         const float headerTop = Layout::kTabbarTop;
         const float headerH = Layout::kTabbarHeight;
-        // [GameCSS] settingsview.css:68 .setting-button-item-name 的 25px 左留白与 keyguide.css:96 的 27px 图标；用户要求返回在前并对齐列表图标中心。
-        // [GameCSS] settingsview.css:68 .setting-button-item-name supplies 25px left spacing and keyguide.css:96 uses 27px icons; requested back-first layout aligns with list icon centers.
+        // [GameCSS] settingsview.css:68 .setting-button-item-name 的 25px 左留白与 templatecommon.css:364 的 27px 图标；用户要求返回在前并对齐列表图标中心。
+        // [GameCSS] settingsview.css:68 .setting-button-item-name supplies 25px left spacing and templatecommon.css:364 uses 27px icons; requested back-first layout aligns with list icon centers.
         const float iconCenterX = Layout::kListLeft + 25.0f + 27.0f * 0.5f;
         fb.upBtnBounds = {iconCenterX - headerH * 0.5f, headerTop, iconCenterX + headerH * 0.5f, headerTop + headerH};
         // [GameCSS] cdcommon.css:88-92 .builtin_editbox；用户要求可编辑路径，沿用文件名框的 14px 横向和 2px 纵向内边距。
@@ -4340,7 +4288,6 @@ bool UiController::RenderFrame(ID2D1RenderTarget* dc, float screenWidth, float s
         m_model.savePrompt.active = m_model.confirmModal.active = m_model.fileBrowser.active = false;
         m_customPageKey = pageKey;
     }
-    ApplyDefaultModPage();
     RebuildModel(currentLanguage);
     ComputeLayout(vp, dev, currentLanguage);
 

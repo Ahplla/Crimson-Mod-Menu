@@ -395,6 +395,7 @@ void UiTheme::ReleaseTextFormats() {
     SafeRelease(&m_formatVersion);
     SafeRelease(&m_formatKnowledgeBody);
     SafeRelease(&m_formatKeyguide);
+    SafeRelease(&m_formatInteractionKeyguide);
     SafeRelease(&m_formatModalTitle);
     SafeRelease(&m_formatModalBody);
     SafeRelease(&m_formatEdit);
@@ -649,6 +650,10 @@ void UiTheme::CreateTextFormats(IDWriteFactory* dwriteFactory, const std::string
     // [GameHTML] keyguide.thtml:63 #KeyGuideButtonText 使用 font-text-sub-white；[GameCSS] cdcommon_font.css:19 字号 18px。
     // [GameHTML] keyguide.thtml:63 #KeyGuideButtonText uses font-text-sub-white; [GameCSS] cdcommon_font.css:19 sets font-size:18px.
     dwriteFactory->CreateTextFormat(fontName, useCol, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 18.0f, L"", &m_formatKeyguide);
+    // [GameCSS] templatecommon.css:366 interaction-keyguide-text 的 25px 行高，字形高度按 23px 保留描边空间。
+    // [GameCSS] templatecommon.css:366 the 25px line height of interaction-keyguide-text, with a 23px glyph box retained for the stroke.
+    dwriteFactory->CreateTextFormat(fontName, useCol, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL,
+                                    DWRITE_FONT_STRETCH_NORMAL, 23.0f, L"", &m_formatInteractionKeyguide);
     // [GameHTML] modalmessage.thtml:28,31；[GameCSS] cdcommon_font.css:12,26：24px 黄色标题，19px 白色正文。
     // [GameHTML] modalmessage.thtml:28,31; [GameCSS] cdcommon_font.css:12,26: 24px yellow title and 19px white message.
     dwriteFactory->CreateTextFormat(fontName, useCol, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 24.0f, L"", &m_formatModalTitle);
@@ -706,7 +711,7 @@ void UiTheme::CreateTextFormats(IDWriteFactory* dwriteFactory, const std::string
     // [GameCSS] cdcommon_font.css:6-45 Basefont; use the requested game-font order for missing glyphs, then system fallback.
     for (auto* format : {m_formatTab, m_formatSection, m_formatItem, m_formatValue, m_formatValueLeft,
             m_formatTable, m_formatDescTitle, m_formatDescBody, m_formatSmall, m_formatVersion, m_formatKnowledgeBody,
-            m_formatToastShort, m_formatToastPanel, m_formatToastTitle, m_formatToastEventTitle, m_formatToastEventBody, m_formatChartCaption, m_formatKeyguide, m_formatModalTitle, m_formatModalBody, m_formatEdit, m_formatEditMultiline})
+            m_formatToastShort, m_formatToastPanel, m_formatToastTitle, m_formatToastEventTitle, m_formatToastEventBody, m_formatChartCaption, m_formatKeyguide, m_formatInteractionKeyguide, m_formatModalTitle, m_formatModalBody, m_formatEdit, m_formatEditMultiline})
         FontLoader::Instance().ApplyFontFallback(format);
 
     // 按各文本用途设置对齐与换行：页签/值居中，标题/正文左对齐，长文本允许换行
@@ -729,6 +734,11 @@ void UiTheme::CreateTextFormats(IDWriteFactory* dwriteFactory, const std::string
     if (m_formatVersion)       { m_formatVersion->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING); m_formatVersion->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER); }
     if (m_formatKnowledgeBody) { m_formatKnowledgeBody->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING); m_formatKnowledgeBody->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR); m_formatKnowledgeBody->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP); }
     if (m_formatKeyguide)      { m_formatKeyguide->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING); m_formatKeyguide->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER); m_formatKeyguide->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP); }
+    if (m_formatInteractionKeyguide) {
+        m_formatInteractionKeyguide->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+        m_formatInteractionKeyguide->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        m_formatInteractionKeyguide->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+    }
     if (m_formatEdit)          { m_formatEdit->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING); m_formatEdit->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER); m_formatEdit->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP); }
     if (m_formatEditMultiline) {
         m_formatEditMultiline->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
@@ -744,7 +754,7 @@ void UiTheme::CreateTextFormats(IDWriteFactory* dwriteFactory, const std::string
 // Ensure render resources are ready: recreate brushes when the render target changes, text formats when language/font changes
 void UiTheme::EnsureResources(ID2D1RenderTarget* dc, IDWriteFactory* dwriteFactory,
                               HMODULE selfModule, const std::string& langCode) {
-    if (!dc || !dwriteFactory) return;
+    if (!dwriteFactory) return;
     m_dwriteFactory = dwriteFactory;
 
     // [GameEXE] PE 6B07E5E9，RVA 0x440F377/0x440F38E：FT_Load_Glyph flags=0x8006，禁用 hinting 并生成灰阶字形。
@@ -760,7 +770,7 @@ void UiTheme::EnsureResources(ID2D1RenderTarget* dc, IDWriteFactory* dwriteFacto
 
     // 首次创建或渲染目标变化时：重建画刷并配置抗锯齿
     // On first use or render-target change: recreate brushes and configure antialiasing
-    if (m_dc != dc || !m_goldBrush) {
+    if (dc && (m_dc != dc || !m_goldBrush)) {
         m_dc = dc;
         // 图元逐图元抗锯齿 + 灰阶文本抗锯齿（不用 ClearType 子像素）
         // Per-primitive AA + grayscale text AA (no ClearType subpixel)
@@ -959,6 +969,16 @@ void UiTheme::DrawHorizontalFadeLine(ID2D1RenderTarget* dc, float x, float y, fl
         m_lineBrush->SetColor(centerColor);
         dc->FillRectangle(D2D1::RectF(sx, sy, sx + width, sy + height), m_lineBrush);
     }
+}
+
+// [GameCSS] templatecommon.css:366 .interaction-keyguide-text：25px 行高、白色文字及 1px 黑色描边。
+// [GameCSS] templatecommon.css:366 .interaction-keyguide-text: a 25px line height, white text and a 1px black stroke.
+void UiTheme::DrawInteractionKeyguideText(ID2D1RenderTarget* dc, const std::wstring& text,
+                                          const D2D1_RECT_F& rect, bool stroked) const {
+    // [GameCSS] templatecommon.css:366 text-stroke-color: #00000066，透明度 102。
+    // [GameCSS] templatecommon.css:366 text-stroke-color: #00000066, alpha 102.
+    DrawTextStroked(dc, text, m_formatInteractionKeyguide, rect, m_whiteBrush, false,
+                    stroked ? 102.0f / 255.0f : 0.0f);
 }
 
 // 画竖直平滑渐隐线：前 60% 保持原色，底部 40% 分 8 步平滑衰减至透明

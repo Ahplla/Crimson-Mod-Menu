@@ -8,6 +8,8 @@
 #include <functional>
 #include <windows.h>
 
+struct ITfCandidateListUIElement;
+
 namespace cmm::ui { class UiTheme; }
 
 // 本文件：TSF UI-Less 输入法候选词采集器声明 —— 在游戏窗口线程拦截微软拼音、搜狗、微信/QQ 与 Rime 等输入法的候选词列表
@@ -19,6 +21,30 @@ namespace cmm {
 inline constexpr UINT kMsgSystemInputMethodChanged = WM_APP + 0x439;
 inline constexpr ULONG_PTR kVirtualImeInputTag = 0x434D4D49;
 inline bool IsVirtualImeInput(LPARAM extra) { return (static_cast<ULONG_PTR>(extra) & 0xFFFFFFFFu) == kVirtualImeInputTag; }
+// 读取窗口消息当前携带的输入法来源和编辑会话。
+// Read the IME origin tag and edit session attached to the current window message.
+inline std::pair<std::uint32_t, ULONG_PTR> ExtractVirtualImeInput(LPARAM extra) {
+    const ULONG_PTR value = static_cast<ULONG_PTR>(extra);
+    return {static_cast<std::uint32_t>(value >> 32), value & 0xFFFFFFFFu};
+}
+// 过期输入法消息只允许继续被叠加层吞掉，不能进入游戏热键或输入队列。
+// A stale IME message may only be swallowed by the overlay and must not enter game hotkeys or the input queue.
+inline bool ShouldSwallowVirtualImeInput(LPARAM extra, bool editing, std::uint32_t activeSession) {
+    const auto [session, tag] = ExtractVirtualImeInput(extra);
+    return tag == kVirtualImeInputTag && (!editing || session != activeSession);
+}
+// 同一编辑会话中，Ctrl 伪键松键后的匹配字母被其来源标记精确拦截。
+// In one edit session, the origin tag precisely blocks the matching letter after its Ctrl pseudo key releases.
+inline bool ShouldGuardVirtualImeCharacter(LPARAM extra, bool editing, std::uint32_t activeSession,
+                                           wchar_t character, unsigned releasedLetters) noexcept {
+    const auto [session, tag] = ExtractVirtualImeInput(extra);
+    const wchar_t letter = character >= L'a' && character <= L'z'
+        ? static_cast<wchar_t>(character - L'a' + L'A')
+        : character;
+    if (tag != kVirtualImeInputTag || !editing || session != activeSession ||
+        letter < L'A' || letter > L'Z') return false;
+    return (releasedLetters & (1u << (letter - L'A'))) != 0u;
+}
 
 // 输入法候选词快照（由窗口线程写入，渲染线程只读消费）
 // IME candidate-list snapshot (written on the window thread, read-only on the render thread)
@@ -29,8 +55,8 @@ struct ImeCandidateSnapshot {
     // 当前页的候选词列表，虚拟键盘可附加预读词条（UTF-8）。
     // Current candidate page with optional prefetched entries for the virtual keyboard (UTF-8).
     std::vector<std::string> candidates;
-    // 虚拟键盘可显示原生页之后的候选，并通过绝对索引继续翻页。
-    // The virtual keyboard may show candidates beyond the native page and continue paging by absolute index.
+    // 候选条可显示原生页之后的一整批词，并通过绝对索引继续翻页。
+    // The candidate strip may show a complete batch beyond the native page and continue paging by absolute index.
     bool                     expanded = false;
     // 快照编号拒绝过期补取请求；读取失败或到达末尾后停止补取，直到输入法更新候选。
     // Snapshot revisions reject stale refill requests; read failures and list exhaustion stop refills until the IME updates candidates.
@@ -49,6 +75,11 @@ struct ImeCandidateSnapshot {
     // Current page index (0-based) and total page count
     std::uint32_t            pageIndex = 0;
     std::uint32_t            pageCount = 1;
+    // 输入法确认的绝对选中索引及读取时刻的浏览位置。
+    // IME-confirmed absolute selection and the browse position when it was read.
+    std::uint32_t            selection = 0;
+    std::uint32_t            visitedSelection = 0;
+    bool                     selectionKnown = false;
     // TSF 提供的读音/预编辑串（可选，用于部分输入法兜底）
     // Optional reading/pre-edit string from TSF (fallback for certain IMEs)
     std::string              readingUtf8;
@@ -89,10 +120,20 @@ public:
     // 获取最新候选词快照（线程安全，供渲染线程每帧调用）
     // Fetch the latest candidate snapshot (thread-safe, called per frame from the render thread)
     ImeCandidateSnapshot GetSnapshot(bool virtualKeyboard = false) const;
-    // 按当前候选条可用宽度一次补取足够容纳的候选。
-    // Refill enough candidates for the current strip width in one window-thread pass.
+    // 按当前候选条可用宽度一次读取足够容纳的候选。
+    // Fill enough candidates for the current strip width in one window-thread pass.
     void LoadKeyboardCandidatesOnWindowThread(std::uint32_t revision, float availableWidth,
-                                              const ui::UiTheme& theme);
+                                              const ui::UiTheme& theme, bool immediate);
+    // 在发布前按候选条宽度读取整批词条，不经过逐帧显示补足。
+    // Read the full candidate batch before publication instead of filling it item by item on later frames.
+    bool PrepareCandidatesForDisplay(ITfCandidateListUIElement* list,
+                                     ImeCandidateSnapshot& snapshot, float availableWidth);
+    // 设置候选条宽度，供下一次输入法候选通知直接读取整批词。
+    // Set the candidate strip width for the next IME notification to read its full batch.
+    void SetCandidateAvailableWidth(float availableWidth);
+    // 登记已加载的游戏字体主题，窗口线程按相同字宽读取候选。
+    // Register the loaded game-font theme so the window thread measures candidates with the same fonts.
+    void SetRenderTheme(const ui::UiTheme* theme);
 
     // 当前是否已由 TSF 采集到活跃候选词
     // Whether TSF currently holds active candidates
@@ -122,6 +163,9 @@ public:
     bool BrowseCandidateOnWindowThread(std::uint32_t absoluteIndex);
     void EndVirtualInputOnWindowThread();
     void SetVirtualCaretOnWindowThread(RECT caret);
+    // 原生候选元素在本会话继续由系统绘制，后续更新不得再次发布叠加候选。
+    // A native candidate element remains system drawn for this session, so later updates must not republish overlay candidates.
+    bool IsNativeUIElement(DWORD id) const noexcept;
 
 
 private:
@@ -143,6 +187,12 @@ private:
     std::uint32_t                m_keyboardRequestRevision = 0;
     std::uint32_t                m_keyboardRequestWidth = 0;
     std::vector<InputMethodChoice> m_inputMethods;
+    // 候选条一次发布所需宽度；通知到达时按此宽度读取整批词条。
+    // Candidate strip publish width; a notification reads the full visible batch using this width.
+    std::atomic<float>           m_candidateAvailableWidth{0.0f};
+    // 主题属于进程级菜单控制器；编辑结束时清指针，避免空闲输入法通知使用菜单资源。
+    // The theme belongs to the process-wide menu controller; clear the pointer after editing so idle IME notifications do not use menu resources.
+    std::atomic<const ui::UiTheme*> m_renderTheme{nullptr};
 };
 
 } // namespace cmm

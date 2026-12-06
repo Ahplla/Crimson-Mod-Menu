@@ -183,20 +183,6 @@ bool ModRegistry::IsTabVisible(const std::string& mod_id, const std::string& tab
     return !m_visible_tab_key.empty() && m_visible_mod_id == mod_id && m_visible_tab_key == tab_key;
 }
 
-// 模组声明默认页签后，宿主打开菜单时直接落到该页；空键表示清除设置。
-// After a mod declares a default tab, the host opens the menu straight on it; an empty key clears the setting.
-void ModRegistry::SetDefaultPage(std::string mod_id, std::string tab_key) {
-    if (mod_id.empty()) return;
-    std::lock_guard<std::mutex> lock(m_mutex);
-    if (tab_key.empty()) m_default_tabs.erase(mod_id);
-    else m_default_tabs[std::move(mod_id)] = std::move(tab_key);
-}
-
-std::string ModRegistry::GetDefaultPage(const std::string& mod_id) const {
-    std::lock_guard<std::mutex> lock(m_mutex);
-    const auto it = m_default_tabs.find(mod_id);
-    return it == m_default_tabs.end() ? std::string{} : it->second;
-}
 }
 
 extern "C" CRIMSON_HOST_API int CrimsonModMenu_IsModEnabled(const char* mod_id) {

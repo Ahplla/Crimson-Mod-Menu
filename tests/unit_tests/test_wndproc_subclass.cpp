@@ -79,56 +79,248 @@ int TestWndProcSubclassChain() {
     input.DetachFromWindow();
     WNDPROC_EXPECT(ProcOf(a) == game);
 
-    // 真实子类消息路径中，IME 的 VK_PROCESSKEY 必须保留 Ctrl+A 作为编辑动作，不能在 IME 路径变成字符 a。
-    // In the real subclass path, IME VK_PROCESSKEY must retain Ctrl+A as an editing action and never become character a in the IME path.
+    // 真实子类消息路径中，IME 的 VK_PROCESSKEY 必须保留 Ctrl+A 作为编辑动作，不能在上屏后重复插入字符 a。
+    // In the real subclass path, IME VK_PROCESSKEY must retain Ctrl+A as an editing action and never insert character a again after commit.
+    SetMessageExtraInfo(0);
     input.AttachToWindow(a);
     input.SetMenuOpen(true);
     input.SetTextEditing(true);
     SendMessageW(a, WM_KEYDOWN, VK_CONTROL, 0);
+    // 普通字符在 Ctrl 的按键阶段不产生编辑动作。
+    // An ordinary character produces no editor action during the Ctrl keydown.
+    SendMessageW(a, WM_CHAR, L'q', 0);
+    const auto plainLetter = input.ConsumeTextEditEvents();
+    WNDPROC_EXPECT(plainLetter.keyEvents.empty() && plainLetter.appendedUtf8.empty());
     SendMessageW(a, WM_KEYDOWN, VK_PROCESSKEY, static_cast<LPARAM>(0x1e) << 16);
-    SendMessageW(a, WM_KEYDOWN, VK_PROCESSKEY, static_cast<LPARAM>(0x1e) << 16);
-    SendMessageW(a, WM_CHAR, L'a', 0);
-    SendMessageW(a, WM_KEYUP, VK_PROCESSKEY, static_cast<LPARAM>(0x1e) << 16);
+    SendMessageW(a, WM_KEYUP, VK_PROCESSKEY, static_cast<LPARAM>(0x1e) << 16 |
+        static_cast<LPARAM>(1) << 30 | static_cast<LPARAM>(1) << 31);
     SendMessageW(a, WM_KEYUP, VK_CONTROL, 0);
+    // 输入法可能在快捷键松键后才上屏与其匹配的迟到字符。
+    // The IME may commit its matching delayed character only after the shortcut releases.
+    SendMessageW(a, WM_CHAR, L'a', 0);
     const auto shortcut = input.ConsumeTextEditEvents();
-    for (const auto& event : shortcut.keyEvents)
-        std::fprintf(stderr, "Test subclass shortcut event: action=%u text=%s\n",
-            static_cast<unsigned>(event.action), event.text.c_str());
     WNDPROC_EXPECT(shortcut.keyEvents.size() == 1 &&
         shortcut.keyEvents.front().action == cmm::TextKeyAction::SelectAll);
-    // 松开另一个键时，Ctrl 状态必须从消息顺序保留，不能读成抖动键的伪键码 A。
-    // Releasing another key must preserve Ctrl message order instead of reading a jittering key as pseudo-key A.
+    WNDPROC_EXPECT(!input.IsCtrlShortcutDown());
+    // 输入法伪键上报的 AltGr+A 是真实字符，不能变成 Ctrl+A。
+    // AltGr+A reported by an IME pseudo key is a real character and must not become Ctrl+A.
+    SendMessageW(a, WM_KEYDOWN, VK_CONTROL, 0);
+    SendMessageW(a, WM_KEYDOWN, VK_MENU, static_cast<LPARAM>(1) << 24);
+    SendMessageW(a, WM_KEYDOWN, VK_PROCESSKEY, static_cast<LPARAM>(0x1e) << 16);
+    SendMessageW(a, WM_CHAR, static_cast<WPARAM>(L'\u0105'), 0);
+    SendMessageW(a, WM_KEYUP, VK_PROCESSKEY, static_cast<LPARAM>(0xc01e) << 16);
+    SendMessageW(a, WM_KEYUP, VK_MENU, static_cast<LPARAM>(1) << 24 | static_cast<LPARAM>(1) << 30 | static_cast<LPARAM>(1) << 31);
+    SendMessageW(a, WM_KEYUP, VK_CONTROL, static_cast<LPARAM>(1) << 30 | static_cast<LPARAM>(1) << 31);
+    const auto altGrLetter = input.ConsumeTextEditEvents();
+    // 普通 AltGr 字符可立即上屏，也可仅在输入记录中保留一个待插入字符。
+    // A normal AltGr character may insert immediately or retain exactly one pending insertion in the text record.
+    const bool immediateAltGr =
+        altGrLetter.keyEvents.empty() &&
+        altGrLetter.appendedUtf8 == "\xC4\x85";
+    const bool deferredAltGr =
+        altGrLetter.keyEvents.size() == 1 &&
+        altGrLetter.keyEvents.front().action == cmm::TextKeyAction::InsertText &&
+        altGrLetter.keyEvents.front().text == "\xC4\x85";
+    WNDPROC_EXPECT(immediateAltGr || deferredAltGr);
+    // AltGr 的 Alt 标志在按键消息中独立于窗口焦点，输入法伪字母仍只经字符消息上屏。
+    // The AltGr flag in the key message is independent of window focus, and the IME pseudo letter still inserts only through its character message.
+    SendMessageW(a, WM_KEYDOWN, VK_CONTROL, 0);
+    SendMessageW(a, WM_SYSKEYDOWN, VK_MENU, static_cast<LPARAM>(1) << 24 | static_cast<LPARAM>(1) << 29);
+    SendMessageW(a, WM_KEYDOWN, VK_PROCESSKEY, static_cast<LPARAM>(0x1e) << 16);
+    SendMessageW(a, WM_CHAR, static_cast<WPARAM>(L'\u0105'), 0);
+    SendMessageW(a, WM_KEYUP, VK_PROCESSKEY, static_cast<LPARAM>(0xc01e) << 16);
+    SendMessageW(a, WM_SYSKEYUP, VK_MENU, static_cast<LPARAM>(1) << 24 | static_cast<LPARAM>(1) << 29 |
+        static_cast<LPARAM>(1) << 30 | static_cast<LPARAM>(1) << 31);
+    SendMessageW(a, WM_KEYUP, VK_CONTROL, static_cast<LPARAM>(1) << 30 | static_cast<LPARAM>(1) << 31);
+    const auto focusedAltGrLetter = input.ConsumeTextEditEvents();
+    // 带 AltGr 标志的输入法伪键同样只产生一个待插入字符。
+    // IME pseudo keys carrying the AltGr flag likewise produce only one pending insertion.
+    const bool immediateFocusedAltGr =
+        focusedAltGrLetter.keyEvents.empty() &&
+        focusedAltGrLetter.appendedUtf8 == "\xC4\x85";
+    const bool deferredFocusedAltGr =
+        focusedAltGrLetter.keyEvents.size() == 1 &&
+        focusedAltGrLetter.keyEvents.front().action == cmm::TextKeyAction::InsertText &&
+        focusedAltGrLetter.keyEvents.front().text == "\xC4\x85";
+    WNDPROC_EXPECT(immediateFocusedAltGr || deferredFocusedAltGr);
+    // 松开字母不能松开 Ctrl，后续 Ctrl+A 仍需产生一次全选。
+    // Releasing a letter must not release Ctrl; a following Ctrl+A still produces exactly one SelectAll.
     SendMessageW(a, WM_KEYDOWN, VK_CONTROL, 0);
     SendMessageW(a, WM_KEYDOWN, 'B', 0);
     SendMessageW(a, WM_KEYUP, 'B', static_cast<LPARAM>(1) << 30 | static_cast<LPARAM>(1) << 31);
+    SendMessageW(a, WM_KEYUP, VK_CONTROL, 0);
+    WNDPROC_EXPECT(!input.IsCtrlShortcutDown());
+    SendMessageW(a, WM_KEYDOWN, VK_CONTROL, 0);
     SendMessageW(a, WM_KEYDOWN, VK_PROCESSKEY, static_cast<LPARAM>(0x1e) << 16);
+    SendMessageW(a, WM_KEYDOWN, VK_PROCESSKEY, static_cast<LPARAM>(0x1e) << 16 | static_cast<LPARAM>(1) << 30);
     SendMessageW(a, WM_CHAR, 0x01, 0);
     SendMessageW(a, WM_KEYUP, VK_PROCESSKEY, static_cast<LPARAM>(0x1e) << 16);
     SendMessageW(a, WM_KEYUP, VK_CONTROL, 0);
     const auto repeatedShortcut = input.ConsumeTextEditEvents();
     WNDPROC_EXPECT(repeatedShortcut.keyEvents.size() == 1 &&
         repeatedShortcut.keyEvents.front().action == cmm::TextKeyAction::SelectAll);
+    // 输入法把字符压后到 Ctrl 松键之后时，Ctrl+A 仍不得插入字母 a。
+    // When the IME delays its character until after Ctrl release, Ctrl+A must still never insert letter a.
+    SendMessageW(a, WM_KEYDOWN, VK_CONTROL, 0);
+    SendMessageW(a, WM_KEYDOWN, VK_PROCESSKEY, static_cast<LPARAM>(0x1e) << 16);
+    SendMessageW(a, WM_KEYUP, VK_PROCESSKEY, static_cast<LPARAM>(0x1e) << 16);
+    SendMessageW(a, WM_KEYUP, VK_CONTROL, 0);
+    WNDPROC_EXPECT(!input.IsCtrlShortcutDown());
+    SendMessageW(a, WM_CHAR, L'a', 0);
+    const auto delayedShortcut = input.ConsumeTextEditEvents();
+    WNDPROC_EXPECT(delayedShortcut.keyEvents.size() == 1 &&
+        delayedShortcut.keyEvents.front().action == cmm::TextKeyAction::SelectAll &&
+        delayedShortcut.appendedUtf8.empty());
+    SendMessageW(a, WM_CHAR, L'\x4e2d', 0);
+    const auto delayedEnd = input.ConsumeTextEditEvents();
+    WNDPROC_EXPECT(delayedEnd.keyEvents.size() == 1 &&
+        delayedEnd.keyEvents.front().action == cmm::TextKeyAction::InsertText &&
+        delayedEnd.appendedUtf8 == "\xE4\xB8\xAD");
+    // 带有效会话标记的一次迟到字符被精确拦截，同会话下一枚字符正常上屏。
+    // A stale character with a valid session tag is blocked once, and the next character in that session inserts normally.
+    SetMessageExtraInfo(static_cast<LPARAM>(
+        cmm::kVirtualImeInputTag |
+        (static_cast<ULONG_PTR>(input.GetEditSession()) << 32)));
+    SendMessageW(a, WM_KEYDOWN, VK_CONTROL, 0);
+    SendMessageW(a, WM_KEYDOWN, VK_PROCESSKEY, static_cast<LPARAM>(0x1e) << 16);
+    SendMessageW(a, WM_KEYUP, VK_PROCESSKEY, static_cast<LPARAM>(0x1e) << 16);
+    SendMessageW(a, WM_KEYUP, VK_CONTROL, 0);
+    SendMessageW(a, WM_CHAR, L'a', 0);
+    SendMessageW(a, WM_CHAR, L'b', 0);
+    SetMessageExtraInfo(0);
+    const auto taggedGuard = input.ConsumeTextEditEvents();
+    WNDPROC_EXPECT(taggedGuard.keyEvents.size() == 2 &&
+        taggedGuard.keyEvents[0].action == cmm::TextKeyAction::SelectAll &&
+        taggedGuard.keyEvents[1].action == cmm::TextKeyAction::InsertText &&
+        taggedGuard.keyEvents[1].text == "b");
+    SendMessageW(a, WM_CHAR, L'q', 0);
+    const auto delayedNextLetter = input.ConsumeTextEditEvents();
+    WNDPROC_EXPECT(delayedNextLetter.keyEvents.size() == 1 &&
+        delayedNextLetter.keyEvents.front().action == cmm::TextKeyAction::InsertText &&
+        delayedNextLetter.appendedUtf8 == "q");
+    SendMessageW(a, WM_KEYUP, 'A', static_cast<LPARAM>(1) << 30 | static_cast<LPARAM>(1) << 31);
+    WNDPROC_EXPECT(input.ConsumeTextEditEvents().keyEvents.empty());
+    SendMessageW(a, WM_KEYDOWN, VK_CONTROL, 0);
+    SendMessageW(a, WM_KEYDOWN, VK_PROCESSKEY, static_cast<LPARAM>(0x1e) << 16);
+    SendMessageW(a, WM_KEYUP, VK_PROCESSKEY, static_cast<LPARAM>(0x1e) << 16);
+    SendMessageW(a, WM_KEYUP, VK_CONTROL, 0);
+    const auto nextShortcut = input.ConsumeTextEditEvents();
+    WNDPROC_EXPECT(nextShortcut.keyEvents.size() == 1 &&
+        nextShortcut.keyEvents.front().action == cmm::TextKeyAction::SelectAll &&
+        nextShortcut.appendedUtf8.empty());
+    // Ctrl 先松、字母伪键后松时，仍要吞掉迟到的字符；字符随后到达后正常上屏。
+    // If Ctrl releases before the IME letter, the delayed character remains blocked; a later character inserts normally.
+    SendMessageW(a, WM_KEYDOWN, VK_CONTROL, 0);
+    SendMessageW(a, WM_KEYDOWN, VK_PROCESSKEY, static_cast<LPARAM>(0x1e) << 16);
+    SendMessageW(a, WM_KEYUP, VK_CONTROL, 0);
+    SendMessageW(a, WM_CHAR, L'a', 0);
+    SendMessageW(a, WM_KEYUP, VK_PROCESSKEY, static_cast<LPARAM>(0x1e) << 16);
+    const auto ctrlFirstRelease = input.ConsumeTextEditEvents();
+    WNDPROC_EXPECT(ctrlFirstRelease.keyEvents.size() == 1 &&
+        ctrlFirstRelease.keyEvents.front().action == cmm::TextKeyAction::SelectAll &&
+        ctrlFirstRelease.appendedUtf8.empty());
+    SendMessageW(a, WM_CHAR, L'a', 0);
+    const auto afterLetterRelease = input.ConsumeTextEditEvents();
+    WNDPROC_EXPECT(afterLetterRelease.keyEvents.size() == 1 &&
+        afterLetterRelease.keyEvents.front().action == cmm::TextKeyAction::InsertText &&
+        afterLetterRelease.keyEvents.front().text == "a");
+    // 字母松键后新输入立即正常上屏；上一次组合的字符保护不能跨到下一按键。
+    // New input inserts immediately after the letter release; the previous shortcut guard cannot affect the next key.
+    SendMessageW(a, WM_CHAR, L'q', 0);
+    const auto shortcutTail = input.ConsumeTextEditEvents();
+    WNDPROC_EXPECT(shortcutTail.keyEvents.size() == 1 &&
+        shortcutTail.keyEvents.front().action == cmm::TextKeyAction::InsertText &&
+        shortcutTail.keyEvents.front().text == "q");
+    SendMessageW(a, WM_KEYDOWN, VK_PROCESSKEY, static_cast<LPARAM>(0x10) << 16);
+    SendMessageW(a, WM_CHAR, L'q', 0);
+    SendMessageW(a, WM_KEYUP, VK_PROCESSKEY, static_cast<LPARAM>(0x10) << 16 | static_cast<LPARAM>(1) << 30 | static_cast<LPARAM>(1) << 31);
+    const auto ordinaryLetter = input.ConsumeTextEditEvents();
+    WNDPROC_EXPECT(ordinaryLetter.keyEvents.size() == 1 &&
+        ordinaryLetter.keyEvents.front().action == cmm::TextKeyAction::InsertText &&
+        ordinaryLetter.keyEvents.front().text == "q");
+    SendMessageW(a, WM_CHAR, L'\x4e2d', 0);
+    const auto nextImeLetter = input.ConsumeTextEditEvents();
+    WNDPROC_EXPECT(nextImeLetter.keyEvents.size() == 1 &&
+        nextImeLetter.keyEvents.front().action == cmm::TextKeyAction::InsertText &&
+        nextImeLetter.keyEvents.front().text == "\xE4\xB8\xAD");
+    // ASCII IME 字母的伪键码不能继承此前发现的 Ctrl 残留状态。
+    SendMessageW(a, WM_KEYDOWN, VK_CONTROL, 0);
+    SendMessageW(a, WM_KEYUP, VK_CONTROL, static_cast<LPARAM>(1) << 30 | static_cast<LPARAM>(1) << 31);
+    SendMessageW(a, WM_KEYDOWN, VK_PROCESSKEY, static_cast<LPARAM>(0x1e) << 16);
+    SendMessageW(a, WM_CHAR, L'b', 0);
+    SendMessageW(a, WM_KEYUP, VK_PROCESSKEY, static_cast<LPARAM>(0x1e) << 16);
+    const auto asciiImeLetter = input.ConsumeTextEditEvents();
+    WNDPROC_EXPECT(asciiImeLetter.keyEvents.size() == 1 &&
+        asciiImeLetter.keyEvents.front().action == cmm::TextKeyAction::InsertText &&
+        asciiImeLetter.keyEvents.front().text == "b");
+    // UTF-16 代理项对通过 ContinueUnicode 消息插入时，不能丢失也不能触发未定义位移。
+    // A UTF-16 surrogate pair delivered through the ContinueUnicode message must insert intact without an undefined shift.
+    SendMessageW(a, WM_UNICHAR, 0x1f600, 0);
+    const auto supplementaryLetter = input.ConsumeTextEditEvents();
+    WNDPROC_EXPECT(supplementaryLetter.keyEvents.size() == 1 &&
+        supplementaryLetter.keyEvents.front().action == cmm::TextKeyAction::InsertText &&
+        supplementaryLetter.keyEvents.front().text == "\xF0\x9F\x98\x80");
     // 输入法激活时 Ctrl+方向键仍执行编辑器的光标移动。
     // With IME active, Ctrl+arrow keys still move the editor caret.
+    constexpr LPARAM kLeftArrowLParam = (static_cast<LPARAM>(0x4b) << 16) | (static_cast<LPARAM>(1) << 24);
+    constexpr LPARAM kRightArrowLParam = (static_cast<LPARAM>(0x4d) << 16) | (static_cast<LPARAM>(1) << 24);
     SendMessageW(a, WM_KEYDOWN, VK_CONTROL, 0);
-    SendMessageW(a, WM_KEYDOWN, VK_PROCESSKEY, static_cast<LPARAM>(0x49) << 16);
-    SendMessageW(a, WM_KEYUP, VK_PROCESSKEY, static_cast<LPARAM>(0xc9) << 16);
-    SendMessageW(a, WM_KEYDOWN, VK_PROCESSKEY, static_cast<LPARAM>(0x4b) << 16);
-    SendMessageW(a, WM_KEYUP, VK_PROCESSKEY, static_cast<LPARAM>(0xcb) << 16);
+    SendMessageW(a, WM_KEYDOWN, VK_PROCESSKEY, kLeftArrowLParam);
+    SendMessageW(a, WM_KEYUP, VK_PROCESSKEY, kLeftArrowLParam | (static_cast<LPARAM>(1) << 30) | (static_cast<LPARAM>(1) << 31));
+    SendMessageW(a, WM_KEYDOWN, VK_PROCESSKEY, kRightArrowLParam);
+    SendMessageW(a, WM_KEYUP, VK_PROCESSKEY, kRightArrowLParam | (static_cast<LPARAM>(1) << 30) | (static_cast<LPARAM>(1) << 31));
     SendMessageW(a, WM_KEYUP, VK_CONTROL, 0);
     const auto imeNavigation = input.ConsumeTextEditEvents();
     WNDPROC_EXPECT(imeNavigation.keyEvents.size() == 2 &&
         imeNavigation.keyEvents[0].action == cmm::TextKeyAction::MoveLeft &&
         imeNavigation.keyEvents[1].action == cmm::TextKeyAction::MoveRight);
     SendMessageW(a, WM_KEYDOWN, VK_CONTROL, 0);
-    SendMessageW(a, WM_KEYDOWN, VK_PROCESSKEY, static_cast<LPARAM>(0xcb) << 16);
+    SendMessageW(a, WM_KEYDOWN, VK_PROCESSKEY, kRightArrowLParam);
     SendMessageW(a, WM_CHAR, L'd', 0);
-    SendMessageW(a, WM_KEYUP, VK_PROCESSKEY, static_cast<LPARAM>(0xcb) << 16);
+    SendMessageW(a, WM_KEYUP, VK_PROCESSKEY, kRightArrowLParam | (static_cast<LPARAM>(1) << 30) | (static_cast<LPARAM>(1) << 31));
     SendMessageW(a, WM_KEYUP, VK_CONTROL, 0);
     const auto editorNavigation = input.ConsumeTextEditEvents();
     WNDPROC_EXPECT(editorNavigation.keyEvents.size() == 1 &&
         editorNavigation.keyEvents.front().action == cmm::TextKeyAction::MoveRight);
     input.SetTextEditing(false);
+    input.DetachFromWindow();
+    Pump();
+
+    // 编辑结束后，带会话标记的输入法按键不能被当成菜单开关键。
+    // After editing ends, a tagged IME key cannot act as the menu toggle key.
+    input.AttachToWindow(a);
+    input.SetMenuOpen(false);
+    input.SetTextEditing(false);
+    input.ConsumePendingActions();
+    const ULONG_PTR savedSessionExtraInfo = GetMessageExtraInfo();
+    SetMessageExtraInfo(static_cast<LPARAM>(cmm::kVirtualImeInputTag));
+    SendMessageW(a, WM_KEYDOWN, VK_F5, 0);
+    SendMessageW(a, WM_KEYUP, VK_F5, 0);
+    SetMessageExtraInfo(savedSessionExtraInfo);
+    WNDPROC_EXPECT(input.ConsumePendingActions().empty() && !input.IsMenuOpen());
+    WNDPROC_EXPECT(!cmm::ShouldSwallowVirtualImeInput(
+        static_cast<LPARAM>(cmm::kVirtualImeInputTag), true, 0));
+    WNDPROC_EXPECT(cmm::ShouldSwallowVirtualImeInput(
+        static_cast<LPARAM>(cmm::kVirtualImeInputTag | (static_cast<ULONG_PTR>(1) << 32)), false, 0));
+    WNDPROC_EXPECT(cmm::ShouldSwallowVirtualImeInput(
+        static_cast<LPARAM>(cmm::kVirtualImeInputTag | (static_cast<ULONG_PTR>(1) << 32)), true, 2));
+    WNDPROC_EXPECT(cmm::ShouldGuardVirtualImeCharacter(
+        static_cast<LPARAM>(cmm::kVirtualImeInputTag | (static_cast<ULONG_PTR>(1) << 32)),
+        true, 1, L'A', 1u));
+    WNDPROC_EXPECT(cmm::ShouldGuardVirtualImeCharacter(
+        static_cast<LPARAM>(cmm::kVirtualImeInputTag | (static_cast<ULONG_PTR>(1) << 32)),
+        true, 1, L'a', 1u));
+    WNDPROC_EXPECT(!cmm::ShouldGuardVirtualImeCharacter(
+        static_cast<LPARAM>(cmm::kVirtualImeInputTag | (static_cast<ULONG_PTR>(2) << 32)),
+        true, 1, L'A', 1u));
+    WNDPROC_EXPECT(!cmm::ShouldGuardVirtualImeCharacter(
+        static_cast<LPARAM>(cmm::kVirtualImeInputTag | (static_cast<ULONG_PTR>(1) << 32)),
+        true, 1, L'A', 0u));
+    WNDPROC_EXPECT(!input.ReleaseSyntheticAltGrControl(1u, true, true, 1u));
+    WNDPROC_EXPECT(input.ReleaseSyntheticAltGrControl(3u, true, true, 1u) == 2u);
+    WNDPROC_EXPECT(input.ReleaseSyntheticAltGrControl(3u, true, true, 2u) == 1u);
+    WNDPROC_EXPECT(!input.ReleaseSyntheticAltGrControl(0x11u, false, true, 1u));
+    WNDPROC_EXPECT(input.ReleaseSyntheticAltGrControl(0x13u, false, true, 1u) == 2u);
     input.DetachFromWindow();
     Pump();
 

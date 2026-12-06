@@ -1,6 +1,7 @@
 #include "overlay/ui/cmm_ui_controller.h"
 #include "overlay/ui/cmm_ui_native_motion.h"
 #include "overlay/ui/cmm_ui_native_opacity.h"
+#include "overlay/cmm_ime_candidates.h"
 #include "overlay/cmm_overlay_assets.h"
 #include "overlay/cmm_font_loader.h"
 #include "overlay/cmm_key_icons.h"
@@ -702,7 +703,7 @@ int TestNativeKeyguideAndTabs() {
         // The compact strip starts flush with its first item and routes clicks to the window thread without committing or closing the editor.
         ctx.model=&model;ctx.viewport=ComputeViewportMetrics(320,200);
         model.isEditingText=true;model.Editor().text="unchanged";
-        model.imeCandidates.visible=true;model.imeCandidates.candidates={"one","two"};
+        model.imeCandidates.visible=true;model.imeCandidates.candidates={"i","another"};
         model.imeCandidates.totalCount=2;
         model.imeCaretDesignX=50;model.imeCaretDesignY=25;model.imeCaretDesignH=20;
         target->BeginDraw();target->Clear(D2D1::ColorF(0,0,0,0));
@@ -712,9 +713,14 @@ int TestNativeKeyguideAndTabs() {
         const auto hit=model.imeCandidateHits[0].first;
         NATIVE_CHECK(hit.bottom-hit.top==30);
         const auto secondHit=model.imeCandidateHits[1].first;
-        const auto items=Widgets::LayoutImeCandidates(theme,model.imeCandidates,ComputeViewportMetrics(320,200).viewW-48,true);
-        NATIVE_CHECK(items.size()==2 && std::fabs((secondHit.left-hit.left)-items[0].width)<0.01f);
-        NATIVE_CHECK(std::fabs(hit.right-hit.left-items[0].width)<0.01f);
+        const float popupGap=cmm::ime::KeyboardCandidateGap();
+        const auto popupItems=Widgets::LayoutImeCandidates(
+            theme,model.imeCandidates,ComputeViewportMetrics(320,200).viewW-48,true,popupGap);
+        NATIVE_CHECK(popupItems.size()==2);
+        NATIVE_CHECK(std::fabs(hit.right-hit.left-popupItems[0].width)<.01f);
+        NATIVE_CHECK(std::fabs(secondHit.left-hit.left-popupItems[0].width-popupGap)<.01f);
+        NATIVE_CHECK(std::fabs(secondHit.right-secondHit.left-popupItems[1].width)<.01f);
+        NATIVE_CHECK(popupItems[0].width<popupItems[1].width);
         NATIVE_CHECK(SUCCEEDED(bitmap->CopyPixels(nullptr,320*4,UINT(partial.size()),partial.data())));
         const int hx=int(hit.left),hy=int(hit.top);
         // 词框本身可选中，文字与选中背景的 8px 留白不影响命中范围。
@@ -732,12 +738,11 @@ int TestNativeKeyguideAndTabs() {
         lengths.candidates={std::string(65,'W'),"i","short"};
         auto sized=Widgets::LayoutImeCandidates(theme,lengths,1800,true);
         NATIVE_CHECK(sized.size()==3 && sized[0].width>760 && sized[0].width>sized[1].width);
-        // 每个候选的可用空间与实际字宽成对返回，绘制可按相同留白精确居中。
-        // Each candidate returns its usable space with measured text so drawing can center them with identical insets.
-        for (const auto& item : sized) {
-            NATIVE_CHECK(item.textWidth>0 && std::fabs(item.inset*2+item.textWidth-item.width)<0.01f);
-            NATIVE_CHECK(std::fabs(item.inset-8.0f)<0.01f);
-        }
+        // 每个候选容器由实际标签宽度与两侧内边距组成，长词不被后续候选压缩。
+        // Each container combines its measured label with both insets, without shrinking a long word for later candidates.
+        for (const auto& item : sized)
+            NATIVE_CHECK(item.textWidth>0 && item.inset>=4.0f &&
+                         std::fabs(item.width-item.textWidth-item.inset*2.0f)<.01f);
         const float firstWidth=sized[0].width;
         sized=Widgets::LayoutImeCandidates(theme,lengths,firstWidth+1,true);
         NATIVE_CHECK(sized.size()==1 && sized[0].width==firstWidth && sized[0].index==9);
@@ -749,9 +754,9 @@ int TestNativeKeyguideAndTabs() {
         NATIVE_CHECK(sized.size()==2 && sized[0].index==10 && sized[0].width<1200);
         lengths.candidates={"i"};lengths.selectedInPage=0;
         sized=Widgets::LayoutImeCandidates(theme,lengths,1200,true);
-        NATIVE_CHECK(sized.size()==1 && sized[0].width<100 &&
-            std::fabs(sized[0].inset*2+sized[0].textWidth-sized[0].width)<0.01f);
-        const HWND candidateWindow=CreateWindowExW(0,L"STATIC",L"CMM candidate routing test",0,0,0,1,1,HWND_MESSAGE,nullptr,GetModuleHandleW(nullptr),nullptr);
+        NATIVE_CHECK(sized.size()==1 && sized[0].width<100 && sized[0].textWidth>0 &&
+            std::fabs(sized[0].width-sized[0].textWidth-sized[0].inset*2.0f)<.01f);
+        const HWND candidateWindow=CreateWindowExW(0,L"STATIC",L"candidate routing test",0,0,0,1,1,HWND_MESSAGE,nullptr,GetModuleHandleW(nullptr),nullptr);
         NATIVE_CHECK(candidateWindow!=nullptr);
         input.AttachToWindow(candidateWindow);input.SetTextEditing(true);
         TsfImeManager::Instance().SetImmFallbackSnapshot(model.imeCandidates);
