@@ -72,39 +72,34 @@ public:
     // [GameCSS] itemquickslotview2.css:472-477 .radial-cursor-line：9px 高指针线，端点由径向光标脚本的线宽决定。
     // [GameCSS] itemquickslotview2.css:472-477 .radial-cursor-line: a 9px pointer line whose endpoint is set by the radial cursor script.
     static constexpr float kCursorLineHeight = 9.0f;
-    // [GameCSS] itemquickslotview2.css:476-477 .radial-cursor-tip 位于 left:97%，使用 25px 节点盒。
-    // [GameCSS] itemquickslotview2.css:476-477 .radial-cursor-tip sits at left:97% in a 25px node box.
+    // [GameCSS] itemquickslotview2.css:476 .radial-cursor-tip 位于 left:97%，使用 25px 节点盒及 100% 背景尺寸。
+    // [GameCSS] itemquickslotview2.css:476 .radial-cursor-tip sits at left:97% in a 25px node box with 100% background size.
     static constexpr float kRadialCursorTipAnchor = .97f;
-    // [GameCode] CrimsonDesert.exe RVA 0x128a1f7..0x128a368：鼠标与摇杆的光标线延伸到 100px。
-    // [GameCode] CrimsonDesert.exe RVA 0x128a1f7..0x128a368: mouse and stick pointer lines extend to 100px.
+    // [GameHTML] quickslotitem.thtml:112,119 QuickSlotItem.RadialCursor max-line-distance="100"：鼠标与摇杆的光标线延伸到 100px。
+    // [GameHTML] quickslotitem.thtml:112,119 QuickSlotItem.RadialCursor max-line-distance="100": mouse and stick pointer lines extend to 100px.
     static constexpr float kCursorLineMaxLength = 100.0f;
     static constexpr float kCursorStickMaxLength = 100.0f;
     // [GameCSS] itemquickslotview2.css:474 .radial-cursor-line background-size 270px 9px：平铺贴图一格的宽度，线只画首段。
     // [GameCSS] itemquickslotview2.css:474 .radial-cursor-line background-size 270px 9px: the width of one tile; the line draws only its head.
     static constexpr float kCursorLineTileWidth = 270.0f;
-    // [GameCSS] itemquickslotview2.css:475-477：中心点为 12px 填充盒，尖端为 25px 节点，尖端贴图占 20px。
-    // [GameCSS] itemquickslotview2.css:475-477: a 12px filled center and a 25px tip node with a 20px tip image.
+    // [GameCSS] itemquickslotview2.css:475-476：中心点为 12px 盒，尖端盒为 25px，背景均按 100% 尺寸绘制。
+    // [GameCSS] itemquickslotview2.css:475-476: the center is a 12px box and the tip a 25px box, both with a 100% background size.
     static constexpr float kCursorPointSize = 12.0f;
     static constexpr float kCursorTipSize = 25.0f;
     struct CursorGeometry {
         D2D1_RECT_F line;
-        D2D1_RECT_F tip;
         D2D1_RECT_F point;
+        D2D1_RECT_F tip;
     };
-    // [GameCSS] itemquickslotview2.css:44-45 #QuickSlotCursorTip：left:100%，translate-x:-50%，translate-y:-45%。
-    // [GameCSS] itemquickslotview2.css:44-45 #QuickSlotCursorTip: left:100%, translate-x:-50%, translate-y:-45%.
-    static constexpr float kCursorTipCenterOffset = 12.5f;
-    static constexpr float kCursorTipCenterY = -12.5f;
-    // [GameCSS] itemquickslotview2.css:476-477 尖端与中心点文本盒使用 background-size:100%。
-    // [GameCSS] itemquickslotview2.css:476-477 the tip and center dot text boxes use background-size:100%.
-    static constexpr float kCursorSpriteSize = 20.0f;
-    static constexpr float kCursorTipSpriteTop = 0.0f;
-    static constexpr float kCursorArrowSpriteLeft = 0.0f;
-    static constexpr float kCursorArrowSpriteTop = 0.0f;
     // [GameHTML] itemquickslotview2.html:123-135；itemquickslotview2.css:383-395：快速轮盘专属的 170px 紧凑提示区。
     // [GameHTML] itemquickslotview2.html:123-135; itemquickslotview2.css:383-395: the wheel's native 170px compact guide area.
     static constexpr float kRadialGuideWrapWidth = 170.0f;
     static constexpr float kRadialGuideWrapHeight = 40.0f;
+    // [GameCSS] templatecommon.css:360-363：中央最小宽 46px，最小高 27px，左右底板各宽 35px。
+    // [GameCSS] templatecommon.css:360-363: center minimum width 46px, minimum height 27px, with 35px side plates.
+    static constexpr float RadialGuideCenterMinWidth = 46.0f;
+    static constexpr float RadialGuideBubbleHeight = 27.0f;
+    static constexpr float RadialGuideSideWidth = 35.0f;
     // [GameHTML] itemquickslotview2.html:124-134 #QuickSlotItemKeyGuide 位于 left:65px、bottom:-55px。
     // [GameHTML] itemquickslotview2.html:124-134 #QuickSlotItemKeyGuide uses left:65px and bottom:-55px.
     static constexpr float kQuickSlotGuideLeft = 65.0f;
@@ -125,10 +120,8 @@ public:
     // [GameCSS] itemquickslotview2.css:167-170 focus_in: the background reaches 1.01 at 50ms and 1 at 100ms; option changes use the separate 120ms animation at :331-352.
     static constexpr ULONGLONG kFocusMs = 117;
     static constexpr ULONGLONG kSelectMs = 120;
-    // [GameCode] CrimsonDesert.exe RVA 0x128a1f7..0x128a21b (UIGamePlayControlCommon_RadialCursor):
-    // [GameCode] CrimsonDesert.exe RVA 0x128a1f7..0x128a21b (UIGamePlayControlCommon_RadialCursor):
-    // 鼠标中心死区判定为 dx*dx + dy*dy < 100.0（即半径 10px），而非 64px。
-    // The native mouse center deadzone is dx*dx + dy*dy < 100.0 (radius 10 px), not 64 px.
+    // [GameHTML] quickslotitem.thtml:112 UIGamePlayControlCommon_RadialCursor 绑定径向指针组件；鼠标中心死区为半径 10px。
+    // [GameHTML] quickslotitem.thtml:112 UIGamePlayControlCommon_RadialCursor binds the radial pointer; the mouse center deadzone radius is 10px.
     static constexpr float kMouseDeadzone = 10.0f;
     static constexpr float kStickDeadzone = 0.5f;
     // [GameSeq] itemquickslotview2.css:1-4 的 .cpp-show 与 .cpp-hide 分别指向 cd_seq_ui_itemquickslot_all_appear 与 all_disappear，
@@ -161,8 +154,8 @@ public:
     // 方向到扇区：扇区 0 居中于正上方并顺时针排列；dx 向右、dy 向下；在死区内返回 -1。
     // Direction to slice: slice 0 is centered at 12 o'clock, clockwise; dx right, dy down; returns -1 inside the deadzone.
     static int SliceFromVector(float dx, float dy, std::size_t count, float deadzone) noexcept;
-    // 按真实径向光标样式计算指针线、尖端贴图与中心点；长度为线端到中心的距离。
-    // Compute native radial cursor line, tip image and center dot; length is the line endpoint distance from the center.
+    // 按真实径向光标样式计算指针线、中心点与尖端盒；尖端属于旋转线节点，长度为线端到中心的距离。
+    // Compute the native radial cursor line, center and tip box; the tip belongs to the rotated line node and length is its distance from the center.
     static CursorGeometry CursorLayout(float length) noexcept;
     // 计算轮盘按键提示的紧凑屏幕布局；页签提示与底部提示分组保留独立命中区。
     // Compute compact radial keyguide screen layout, preserving separate hit areas for page and footer groups.

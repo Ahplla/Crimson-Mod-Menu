@@ -299,6 +299,24 @@ bool IsRetryableResizeFailure(HRESULT result) noexcept {
         result == DXGI_ERROR_WAS_STILL_DRAWING;
 }
 
+// 交换链钩子状态位：Present、Present1、两种 Resize 入口以及颜色空间通知
+// Swap-chain hook status bits: Present, Present1, both resize entries, and color-space notifications
+constexpr std::uint32_t kSwapChainPresentHook = 0x01u;
+constexpr std::uint32_t kSwapChainPresent1Hook = 0x02u;
+constexpr std::uint32_t kSwapChainResizeHook = 0x04u;
+constexpr std::uint32_t kSwapChainResize1Hook = 0x08u;
+constexpr std::uint32_t kSwapChainColorHook = 0x10u;
+
+// 判断钩子掩码能否承接完整呈现与 resize，而不是要求所有可选代理实现同时成功
+// Whether the hook mask supports both presenting and resizing without requiring every optional proxy implementation
+bool HasDrawableSwapChainHooks(std::uint32_t mask) noexcept {
+    const bool present =
+        (mask & (kSwapChainPresentHook | kSwapChainPresent1Hook)) != 0;
+    const bool resize =
+        (mask & (kSwapChainResizeHook | kSwapChainResize1Hook)) != 0;
+    return present && resize;
+}
+
 // ===== 全局引擎状态 =====
 // ===== Global engine state =====
 // 叠加渲染后端实例
@@ -315,9 +333,15 @@ PresentFramePrepareCallback g_prepareCb;
 PresentRenderCallback g_renderCb;
 PresentRequestCloseCallback g_closeCb;
 
-// Present 钩子就绪标志、resize 计数与渲染器 resize 状态
-// Present-hook ready flag, resize counter, and renderer resize state
-std::atomic<int> g_presentHookReady{0};
+// 前向声明交换链补装入口，供 Present 路径按需补齐钩子。
+// Forward-declare the swap-chain installation entry so the Present path can complete hooks on demand.
+bool InstallRealSwapChainHooks(IDXGISwapChain* swapChain, bool forceRetry);
+
+// 当前交换链的钩子所有者，以及缺失入口的补装冷却时间
+// Current swap-chain hook owner, plus retry cooldowns for missing entries
+std::atomic<IDXGISwapChain*> g_lastSwapChainHookTarget{nullptr};
+std::atomic<ULONGLONG> g_swapChainHookRetryAfterTick{0};
+std::atomic<ULONGLONG> g_missingPresentHookRetryAfterTick{0};
 std::atomic<int> g_resizeInProgress{0};
 std::atomic<PresentRendererResizeState> g_presentRendererResizeState{
     PresentRendererResizeState::Idle};
@@ -336,9 +360,11 @@ std::atomic<std::uint32_t> g_streamlineDxgiExportHookStatusMask{0};
 std::atomic<std::uint32_t> g_dxgiFactoryMethodHookStatusMask{0};
 std::atomic<std::uint32_t> g_dxgiSwapChainHookStatusMask{0};
 std::atomic<HRESULT> g_dxgiFactoryProbeResult{E_NOINTERFACE};
-// 已尝试安装导出钩子的 sl.interposer.dll 模块句柄：同一模块失败后不再每 200ms 重试（避免反复创建探测 factory 与刷日志）
-// sl.interposer.dll module handle whose export hooks were already attempted: after a failure the same module is not retried every 200 ms (no repeated probe factories and log lines)
+// 上次检查的 sl.interposer.dll 模块句柄，用于识别模块卸载后重新加载
+// Last inspected sl.interposer.dll module handle, used to detect a reload after unload
 std::atomic<HMODULE> g_streamlineExportHookAttemptModule{nullptr};
+std::atomic<ULONGLONG> g_streamlineFactoryRetryAfterTick{0};
+std::atomic<std::uint32_t> g_streamlineUnavailableLoggedMask{0};
 
 // 加载器回调只比较模块名并通过 ntdll 唤醒工作线程；实际安装在加载器锁外执行。
 // The loader callback only compares the module name and wakes the worker through ntdll; installation runs outside the loader lock.
@@ -454,7 +480,6 @@ CreateDxgiFactory2Fn g_originalCreateStreamlineDxgiFactory2 = nullptr;
 // Render the overlay before the game's Present: bind the backend on demand (D3D12 first, D3D11 fallback) and submit
  void RenderPresentOverlay(IDXGISwapChain* swapChain, UINT flags) {
     if (!swapChain || (flags & DXGI_PRESENT_TEST) != 0 ||
-        g_presentHookReady.load(std::memory_order_acquire) == 0 ||
         !IsRuntimeHooksActive() ||
         g_resizeInProgress.load(std::memory_order_acquire) != 0) {
         return;
@@ -482,6 +507,14 @@ CreateDxgiFactory2Fn g_originalCreateStreamlineDxgiFactory2 = nullptr;
     const HWND gameWindow = g_overlayGameWindow.load(std::memory_order_acquire);
     if (!gameWindow || swapChainWindow != gameWindow) return;
 
+    // 未进入 drawable 的交换链也先完成热键与窗口树准备；渲染仅在完整钩子链可用时继续。
+    // Prepare hotkeys and the window tree even before a drawable swap chain is captured; rendering continues only when the complete hook chain is ready.
+    const bool shouldDraw = g_prepareCb ? g_prepareCb(gameWindow) : false;
+    if (!HasDrawableSwapChainHooks(
+            g_dxgiSwapChainHookStatusMask.load(std::memory_order_acquire))) {
+        return;
+    }
+
     std::unique_lock<std::mutex> lock(g_overlayRenderMutex, std::try_to_lock);
     if (!lock.owns_lock()) return;
     // 仅应用提交边界使用应用队列，跳过已识别代理的原生调度线程入口。
@@ -500,7 +533,6 @@ CreateDxgiFactory2Fn g_originalCreateStreamlineDxgiFactory2 = nullptr;
         g_frameStats.Record(CanonicalComIdentityToken(swapChain), reinterpret_cast<std::uintptr_t>(swapChainWindow),
                             reinterpret_cast<std::uintptr_t>(gameWindow), false, presentTime.QuadPart, frequency.QuadPart);
     }
-    const bool shouldDraw = g_prepareCb ? g_prepareCb(gameWindow) : false;
     const PresentRendererResizeState resizeStateBeforeLock =
         g_presentRendererResizeState.load(std::memory_order_acquire);
     if (!shouldDraw &&
@@ -595,6 +627,40 @@ HRESULT CallPresentWithOverlay(Fn original, SwapChain* swapChain, UINT syncInter
     if ((flags & DXGI_PRESENT_TEST) == 0) {
         try { RenderPresentOverlay(swapChain, flags); } catch (...) {}
     }
+    // Present 已证明当前交换链入口可用；按交换链补齐缺失入口，避免旧链的冷却阻塞新链
+    // Present proves this swap-chain entry is usable; complete entries per swap chain so another chain's cooldown cannot block a new one
+    if ((flags & DXGI_PRESENT_TEST) == 0) {
+        const ULONGLONG now = GetTickCount64();
+        const std::uint32_t mask =
+            g_dxgiSwapChainHookStatusMask.load(std::memory_order_acquire);
+        if (mask != (kSwapChainPresentHook | kSwapChainPresent1Hook |
+                     kSwapChainResizeHook | kSwapChainResize1Hook |
+                     kSwapChainColorHook) &&
+            now >= g_missingPresentHookRetryAfterTick.load(
+                        std::memory_order_acquire)) {
+            // 新链与当前钩子所有者的冷却独立，首次呈现立即可补装
+            // A new chain has an independent cooldown from the current hook owner and may be completed on its first present
+            const std::uint32_t previousMask =
+                swapChain ==
+                        g_lastSwapChainHookTarget.load(std::memory_order_acquire)
+                    ? mask
+                    : 0u;
+            if (previousMask == 0) {
+                g_swapChainHookRetryAfterTick.store(0,
+                                                    std::memory_order_release);
+            }
+            (void)InstallRealSwapChainHooks(swapChain, true);
+            const std::uint32_t installedMask =
+                g_dxgiSwapChainHookStatusMask.load(std::memory_order_acquire);
+            if (installedMask != previousMask) {
+                g_missingPresentHookRetryAfterTick.store(
+                    0, std::memory_order_release);
+            } else {
+                g_missingPresentHookRetryAfterTick.store(
+                    now + 1000, std::memory_order_release);
+            }
+        }
+    }
     return original ? original(swapChain, syncInterval, flags, extra...) : E_FAIL;
 }
 
@@ -649,7 +715,8 @@ HRESULT STDMETHODCALLTYPE SetColorSpace1Hook(DxgiSetColorSpaceFn original,
 // Resize start: track only the game window's swap chain, bump the resize counter and enter ReleaseForRetry
 bool BeginPresentResize(IDXGISwapChain* swapChain) {
     if (!swapChain ||
-        g_presentHookReady.load(std::memory_order_acquire) == 0 ||
+        (g_dxgiSwapChainHookStatusMask.load(std::memory_order_acquire) &
+         (kSwapChainResizeHook | kSwapChainResize1Hook)) == 0 ||
         !IsRuntimeHooksActive() ||
         GetSwapChainWindow(swapChain) !=
             g_overlayGameWindow.load(std::memory_order_acquire)) {
@@ -802,34 +869,114 @@ HRESULT STDMETHODCALLTYPE ResizeBuffers1Hook(DxgiResizeBuffers1Fn original,
     return result;
 }
 
-// ===== SwapChain vtable 钩子安装（原子批量安装与一致性校验，对齐 CrimsonRoute） =====
-// ===== SwapChain vtable hook installation (atomic batch install with consistency checks, aligned with CrimsonRoute) =====
-// 在真实交换链的 vtable 上批量安装 Present/ResizeBuffers 等钩子；目标被其他模块占用时放弃，避免钩子冲突
-// Batch-install Present/ResizeBuffers/etc. hooks on the real swap chain's vtable; bail out if a target is owned by another module to avoid hook conflicts
+// ===== SwapChain vtable 钩子的部分发布与补装 =====
+// ===== Partial publication and retry of SwapChain vtable hooks =====
+// 每个入槽独立安装并发布，允许暂时只取得 Present 或 Resize 之一；后续捕获和呈现会补齐缺失入口
+// Install and publish each entry independently so Present or Resize may become available first; later captures and presents retry missing entries
 using PresentHooks = MethodHookPool<DxgiPresentFn, &PresentHook>;
 using Present1Hooks = MethodHookPool<DxgiPresent1Fn, &Present1Hook>;
 using ResizeHooks = MethodHookPool<DxgiResizeBuffersFn, &ResizeBuffersHook>;
 using Resize1Hooks = MethodHookPool<DxgiResizeBuffers1Fn, &ResizeBuffers1Hook>;
 using ColorHooks = MethodHookPool<DxgiSetColorSpaceFn, &SetColorSpace1Hook>;
 
-bool InstallRealSwapChainHooks(IDXGISwapChain* swapChain) {
+bool PublishSwapChainHook(IDXGISwapChain* swapChain,
+                          std::uint32_t hookBits,
+                          std::uint32_t replacedBits) {
+    if (!swapChain || hookBits == 0 || !IsRuntimeHooksActive()) {
+        return false;
+    }
+    const std::uint32_t mask =
+        g_dxgiSwapChainHookStatusMask.fetch_and(~replacedBits,
+                                                std::memory_order_acq_rel);
+    g_dxgiSwapChainHookStatusMask.fetch_or(hookBits, std::memory_order_acq_rel);
+    const std::uint32_t publishedMask = (mask & ~replacedBits) | hookBits;
+    if ((mask & hookBits) == hookBits) return true;
+    if (g_lastSwapChainHookTarget.load(std::memory_order_acquire) !=
+        swapChain) {
+        g_lastSwapChainHookTarget.store(swapChain, std::memory_order_release);
+        LogInfo("swap_chain_hook_owner=1; mask=0x%x", publishedMask);
+    }
+    if (!HasDrawableSwapChainHooks(mask) &&
+        HasDrawableSwapChainHooks(publishedMask)) {
+        g_swapChainHookRetryAfterTick.store(0, std::memory_order_release);
+        LogInfo("swap_chain_hooks_available=1; mask=0x%x", publishedMask);
+    }
+    return true;
+}
+
+bool InstallRealSwapChainHooks(IDXGISwapChain* swapChain, bool forceRetry) {
     if (!swapChain || !IsRuntimeHooksActive()) return false;
     std::lock_guard lock(g_gameSwapChainHookMutex);
+    // 已发布完整可用入口的交换链直接复用，捕获失败后的重试仍可补齐可选入口
+    // A swap chain with complete drawable entries is reused; retries after capture failure may still complete optional entries
+    if (g_lastSwapChainHookTarget.load(std::memory_order_acquire) ==
+            swapChain &&
+        HasDrawableSwapChainHooks(
+            g_dxgiSwapChainHookStatusMask.load(std::memory_order_acquire)) &&
+        !forceRetry) {
+        return HasDrawableSwapChainHooks(
+            g_dxgiSwapChainHookStatusMask.load(std::memory_order_acquire));
+    }
+    // 首次捕获及不完整入口的补装受冷却限制，Present 或捕获触发的强制补装不受限制
+    // Cooldown limits initial capture and incomplete-entry retries; Present or capture-triggered forced retries bypass it
+    const std::uint32_t mask =
+        g_dxgiSwapChainHookStatusMask.load(std::memory_order_acquire);
+    if (!forceRetry &&
+        GetTickCount64() <
+            g_swapChainHookRetryAfterTick.load(std::memory_order_acquire)) {
+        return HasDrawableSwapChainHooks(mask);
+    }
     Microsoft::WRL::ComPtr<IDXGISwapChain1> chain1;
     Microsoft::WRL::ComPtr<IDXGISwapChain3> chain3;
     swapChain->QueryInterface(IID_PPV_ARGS(&chain1));
     swapChain->QueryInterface(IID_PPV_ARGS(&chain3));
-    const bool present = PresentHooks::Install(ReadVtableSlot(swapChain, 8));
-    const bool resize = ResizeHooks::Install(ReadVtableSlot(swapChain, 13));
-    const bool present1 = !chain1 || Present1Hooks::Install(ReadVtableSlot(chain1.Get(), 22));
-    const bool resize1 = !chain3 || Resize1Hooks::Install(ReadVtableSlot(chain3.Get(), 39));
-    const bool color = !chain3 || ColorHooks::Install(ReadVtableSlot(chain3.Get(), 38));
-    if (present && resize && present1 && resize1 && color) {
-        g_dxgiSwapChainHookStatusMask.fetch_or(0x05u | (chain1 ? 0x02u : 0u) | (chain3 ? 0x18u : 0u));
-        g_presentHookReady.store(1, std::memory_order_release);
-        return true;
+    const auto presentSlot = ReadVtableSlot(swapChain, 8);
+    const auto resizeSlot = ReadVtableSlot(swapChain, 13);
+    const auto present1Slot =
+        chain1 ? ReadVtableSlot(chain1.Get(), 22) : nullptr;
+    const auto resize1Slot =
+        chain3 ? ReadVtableSlot(chain3.Get(), 39) : nullptr;
+    const auto colorSlot =
+        chain3 ? ReadVtableSlot(chain3.Get(), 38) : nullptr;
+    // Present1 与 Present 共用实现时同一目标只能安装一种调用约定，经 Present 入口统一接管。
+    // When Present1 and Present share an implementation, one target can hold only one calling convention, routed through the Present entry.
+    const bool present1Shared = present1Slot && present1Slot == presentSlot;
+    std::uint32_t installedBits = 0;
+    std::uint32_t replacedBits = 0;
+    if (PresentHooks::Install(const_cast<void*>(presentSlot))) {
+        installedBits |= kSwapChainPresentHook;
+        // 共用地址同时覆盖两个 Present 入口，缺失入口会按同一实现补装。
+        // A shared address covers both Present entries, and the missing entry is retried through the same implementation.
+        if (present1Shared) {
+            installedBits |= kSwapChainPresent1Hook;
+            replacedBits |= kSwapChainPresent1Hook;
+        }
     }
-    return false;
+    if (ResizeHooks::Install(const_cast<void*>(resizeSlot))) {
+        installedBits |= kSwapChainResizeHook;
+    }
+    if (!present1Shared && present1Slot &&
+        Present1Hooks::Install(const_cast<void*>(present1Slot))) {
+        // Present1 可用时使用其完整参数签名，并移除 Present 入口为同一实现预留的共用标记。
+        // When Present1 is available, use its complete signature and remove the shared marker reserved by Present.
+        installedBits |= kSwapChainPresent1Hook;
+        replacedBits |= kSwapChainPresentHook;
+    }
+    if (resize1Slot && Resize1Hooks::Install(const_cast<void*>(resize1Slot))) {
+        installedBits |= kSwapChainResize1Hook;
+    }
+    if (colorSlot && ColorHooks::Install(const_cast<void*>(colorSlot))) {
+        installedBits |= kSwapChainColorHook;
+    }
+    const std::uint32_t finalMask = installedBits;
+    (void)PublishSwapChainHook(swapChain, finalMask, replacedBits);
+    if (HasDrawableSwapChainHooks(finalMask)) {
+        g_swapChainHookRetryAfterTick.store(0, std::memory_order_release);
+    } else {
+        g_swapChainHookRetryAfterTick.store(GetTickCount64() + 250,
+                                            std::memory_order_release);
+    }
+    return HasDrawableSwapChainHooks(finalMask);
 }
 
 // ===== SwapChain 捕获（严格按 CrimsonRoute 校验 D3D12 DIRECT 队列，防辅助 D3D11 链抢占） =====
@@ -874,10 +1021,17 @@ bool CapturePresentSwapChain(IUnknown* device, IDXGISwapChain* swapChain,
         CanonicalComIdentityToken(swapChain);
     const std::uintptr_t nativeSwapChainIdentity =
         CanonicalComIdentityToken(nativeSwapChain);
-    const bool hooksInstalled = InstallRealSwapChainHooks(hookSwapChain);
+    const bool hooksAvailable =
+        InstallRealSwapChainHooks(
+            hookSwapChain,
+            g_lastSwapChainHookTarget.load(std::memory_order_acquire) !=
+                    hookSwapChain ||
+                !HasDrawableSwapChainHooks(
+                    g_dxgiSwapChainHookStatusMask.load(
+                        std::memory_order_acquire)));
     const std::uintptr_t hookSwapChainIdentity =
         CanonicalComIdentityToken(hookSwapChain);
-    if (!hooksInstalled) {
+    if (!hooksAvailable) {
         queue->Release();
         SafeRelease(&nativeSwapChain);
         return false;
@@ -1025,20 +1179,21 @@ bool InstallReturnedFactoryHooks(IUnknown* createdFactory) {
     const bool coreWindowInstalled = CoreFactoryHooks::Install(ReadVtableSlot(factory2, 16));
     const bool compositionInstalled = CompositionFactoryHooks::Install(ReadVtableSlot(factory2, 24));
 
-// factory 方法掩码：bit0=CreateSwapChain, bit1=ForHwnd, bit2=ForCoreWindow, bit3=ForComposition
+// factory 方法掩码：bit0=CreateSwapChain、bit1=ForHwnd、bit2=ForCoreWindow、bit3=ForComposition
 // factory method mask: bit0=CreateSwapChain, bit1=ForHwnd, bit2=ForCoreWindow, bit3=ForComposition
-    std::uint32_t mask =
+    std::uint32_t installedMask = 0;
+    if (legacyInstalled) installedMask |= 0x01u;
+    if (hwndInstalled) installedMask |= 0x02u;
+    if (coreWindowInstalled) installedMask |= 0x04u;
+    if (compositionInstalled) installedMask |= 0x08u;
+    g_dxgiFactoryMethodHookStatusMask.fetch_or(
+        installedMask, std::memory_order_acq_rel);
+    const std::uint32_t publishedMask =
         g_dxgiFactoryMethodHookStatusMask.load(std::memory_order_acquire);
-    if (legacyInstalled) mask |= 0x01u;
-    if (hwndInstalled) mask |= 0x02u;
-    if (coreWindowInstalled) mask |= 0x04u;
-    if (compositionInstalled) mask |= 0x08u;
-    g_dxgiFactoryMethodHookStatusMask.store(mask, std::memory_order_release);
 
     SafeRelease(&factory2);
     SafeRelease(&factory);
-    return legacyInstalled || hwndInstalled || coreWindowInstalled ||
-        compositionInstalled;
+    return publishedMask != 0;
 }
 
 // ===== DXGI / Streamline Factory 导出钩子 =====
@@ -1114,8 +1269,11 @@ bool InstallDxgiFactoryExportHooks() {
 // sl.interposer.dll export mask, same bit layout as above
     std::uint32_t streamlineExportMask = 0;
     const HMODULE streamline = GetModuleHandleW(L"sl.interposer.dll");
-    g_streamlineExportHookAttemptModule.store(streamline,
-                                              std::memory_order_release);
+    if (g_streamlineExportHookAttemptModule.exchange(
+            streamline, std::memory_order_acq_rel) != streamline) {
+        g_streamlineUnavailableLoggedMask.store(0,
+                                                std::memory_order_release);
+    }
     if (streamline) {
         if (!g_streamlineRetained && !GetModuleHandleExW(0, L"sl.interposer.dll", &g_streamlineRetained)) return false;
         const FARPROC sl0 = GetProcAddress(streamline, "CreateDXGIFactory");
@@ -1145,9 +1303,25 @@ bool InstallDxgiFactoryExportHooks() {
     }
     g_streamlineDxgiExportHookStatusMask.store(streamlineExportMask,
                                                std::memory_order_release);
-    if (streamline && streamlineExportMask == 0) {
+    const std::uint32_t unavailableMask =
+        (streamline && !GetProcAddress(streamline, "CreateDXGIFactory")
+             ? 0x01u
+             : 0u) |
+        (streamline && !GetProcAddress(streamline, "CreateDXGIFactory1")
+             ? 0x02u
+             : 0u) |
+        (streamline && !GetProcAddress(streamline, "CreateDXGIFactory2")
+             ? 0x04u
+             : 0u);
+    const std::uint32_t loggedMask =
+        g_streamlineUnavailableLoggedMask.load(std::memory_order_acquire);
+    if (streamline && unavailableMask != 0 &&
+        (loggedMask & unavailableMask) != unavailableMask &&
+        g_streamlineUnavailableLoggedMask.fetch_or(
+            unavailableMask, std::memory_order_acq_rel) == loggedMask) {
         LogWarn("streamline_export_hooks_unavailable=1; "
-                "retry_same_module=0");
+                "missing_mask=0x%x; retry_same_module=1",
+                unavailableMask);
     }
 
     // 同提供者 Factory 探测：优先 Streamline，无则系统 DXGI（只探测 Factory，不创建设备或交换链）
@@ -1183,9 +1357,10 @@ bool InstallDxgiFactoryExportHooks() {
             exportMask, streamlineExportMask,
             g_dxgiFactoryMethodHookStatusMask.load(std::memory_order_acquire));
 
-    return g_dxgiFactoryMethodHookStatusMask.load(std::memory_order_acquire) !=
-        0 ||
-        exportMask != 0 || streamlineExportMask != 0;
+    // 基础导出安装成功只说明启动事务完成；交换链捕获与绘制就绪由独立掩码表示。
+    // Successful baseline export installation completes startup; swap-chain capture and draw readiness use separate masks.
+    return exportMask != 0 || streamlineExportMask != 0 ||
+        g_dxgiFactoryMethodHookStatusMask.load(std::memory_order_acquire) != 0;
 }
 
 } // namespace
@@ -1211,7 +1386,13 @@ bool DxgiPresentHookEngine::Start(HMODULE selfModule,
     g_presentRendererResizeState.store(PresentRendererResizeState::Idle,
                                        std::memory_order_release);
     g_rendererRetryAfterTick.store(0, std::memory_order_release);
-    g_presentHookReady.store(0, std::memory_order_release);
+    g_dxgiFactoryMethodHookStatusMask.store(0, std::memory_order_release);
+    g_dxgiSwapChainHookStatusMask.store(0, std::memory_order_release);
+    g_lastSwapChainHookTarget.store(nullptr, std::memory_order_release);
+    g_swapChainHookRetryAfterTick.store(0, std::memory_order_release);
+    g_missingPresentHookRetryAfterTick.store(0, std::memory_order_release);
+    g_streamlineFactoryRetryAfterTick.store(0, std::memory_order_release);
+    g_streamlineUnavailableLoggedMask.store(0, std::memory_order_release);
     SetRuntimeHooksTeardownState(kRuntimeHooksActive);
 
     const MH_STATUS mhInit = MH_Initialize();
@@ -1224,23 +1405,31 @@ bool DxgiPresentHookEngine::Start(HMODULE selfModule,
     return InstallDxgiFactoryExportHooks();
 }
 
-// 轮询晚加载的 Streamline：sl.interposer.dll 新出现且其导出钩子未装时补装
-// Poll for late-loaded Streamline: install its export hooks if sl.interposer.dll newly appeared and they are missing
+// 轮询晚加载的 Streamline：导出或 factory 方法尚缺时，在同一模块句柄上按冷却时间补装
+// Poll for late-loaded Streamline: retry missing exports or factory methods on the same module handle after a cooldown
 HANDLE DxgiPresentHookEngine::ModuleNotificationEvent() const noexcept { return g_moduleWake; }
 
 void DxgiPresentHookEngine::PollLateLoadedStreamline() {
     if (!IsRuntimeHooksActive()) return;
-    if (g_streamlineDxgiExportHookStatusMask.load(std::memory_order_acquire) !=
-        0) {
+    const HMODULE streamline = GetModuleHandleW(L"sl.interposer.dll");
+    if (!streamline) return;
+    if (streamline != g_streamlineExportHookAttemptModule.load(
+                          std::memory_order_acquire)) {
+        (void)InstallDxgiFactoryExportHooks();
         return;
     }
-    // 每个模块句柄只尝试一次：导出缺失或安装失败时不再反复重跑整套安装
-    // Try each module handle once: when exports are missing or the install failed, do not rerun the whole install again and again
-    const HMODULE streamline = GetModuleHandleW(L"sl.interposer.dll");
-    if (streamline &&
-        streamline != g_streamlineExportHookAttemptModule.load(
-                          std::memory_order_acquire)) {
-        InstallDxgiFactoryExportHooks();
+    const ULONGLONG now = GetTickCount64();
+    if (now < g_streamlineFactoryRetryAfterTick.load(
+                  std::memory_order_acquire)) return;
+    g_streamlineFactoryRetryAfterTick.store(now + 2000,
+                                            std::memory_order_release);
+    const std::uint32_t exports = g_streamlineDxgiExportHookStatusMask.load(
+        std::memory_order_acquire);
+    const std::uint32_t factory = g_dxgiFactoryMethodHookStatusMask.load(
+        std::memory_order_acquire);
+    if (exports == 0 || (factory & 0x0au) == 0 ||
+        g_dxgiSwapChainHookStatusMask.load(std::memory_order_acquire) == 0) {
+        (void)InstallDxgiFactoryExportHooks();
     }
 }
 
@@ -1250,10 +1439,11 @@ HWND DxgiPresentHookEngine::GetCapturedGameWindow() const noexcept {
     return g_overlayGameWindow.load(std::memory_order_acquire);
 }
 
-// 交换链上是否已安装 Present 钩子
-// Whether Present hooks are installed on a swap chain
+// 交换链是否同时具有可呈现与可 resize 的钩子
+// Whether the swap chain has both presenting and resizing hooks available
 bool DxgiPresentHookEngine::IsSwapChainHooked() const noexcept {
-    return g_presentHookReady.load(std::memory_order_acquire) != 0;
+    return HasDrawableSwapChainHooks(
+        g_dxgiSwapChainHookStatusMask.load(std::memory_order_acquire));
 }
 
 // dxgi.dll 导出钩子状态掩码
@@ -1323,7 +1513,11 @@ DxgiPresentHookEngine::BackendSnapshot DxgiPresentHookEngine::GetBackendSnapshot
 bool DxgiPresentHookEngine::Stop() {
     if (GetRuntimeHooksTeardownState() != kRuntimeHooksActive) return GetRuntimeHooksTeardownState() == kRuntimeHooksTornDown;
 
-    g_presentHookReady.store(0, std::memory_order_release);
+    g_dxgiSwapChainHookStatusMask.store(0, std::memory_order_release);
+    g_lastSwapChainHookTarget.store(nullptr, std::memory_order_release);
+    g_swapChainHookRetryAfterTick.store(0, std::memory_order_release);
+    g_missingPresentHookRetryAfterTick.store(0, std::memory_order_release);
+    g_streamlineFactoryRetryAfterTick.store(0, std::memory_order_release);
     g_presentRendererResizeState.store(PresentRendererResizeState::Idle,
                                        std::memory_order_release);
     SetRuntimeHooksTeardownState(kRuntimeHooksTeardownStarted);
@@ -1409,8 +1603,8 @@ bool DxgiPresentHookEngine::Stop() {
     g_streamlineDxgiExportHookStatusMask.store(0, std::memory_order_release);
     g_streamlineExportHookAttemptModule.store(nullptr,
                                               std::memory_order_release);
+    g_streamlineUnavailableLoggedMask.store(0, std::memory_order_release);
     g_dxgiFactoryMethodHookStatusMask.store(0, std::memory_order_release);
-    g_dxgiSwapChainHookStatusMask.store(0, std::memory_order_release);
     g_presentColorSpaceHintSwapChain.store(nullptr, std::memory_order_release);
     g_presentColorSpaceHint.store(DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
                                   std::memory_order_release);
@@ -1429,6 +1623,12 @@ bool DxgiPresentHookEngine::Stop() {
 
 #ifdef CMM_UNIT_TESTS
 namespace testing {
+
+// 测试入口：转发到内部的交换链钩子组合判定
+// Test entry: forwards to the internal swap-chain hook combination predicate
+bool HasDrawableSwapChainHooks(std::uint32_t mask) {
+    return cmm::hook::HasDrawableSwapChainHooks(mask);
+}
 
 // 测试入口：转发到内部的窗口锁定规则
 // Test entry: forwards to the internal window latch rule

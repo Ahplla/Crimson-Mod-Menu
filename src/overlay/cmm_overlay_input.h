@@ -283,12 +283,16 @@ public:
     // Thread-safely toggle text-editing state (switches back to the window thread via PostMessage to touch IMM32, avoiding cross-thread crashes)
     void SetTextEditing(bool editing, bool multiline = false);
     bool IsTextEditing() const noexcept { return m_textEditing.load(std::memory_order_acquire); }
-    // Ctrl 快捷键是否按下（排除 AltGr 与 Alt 组合）：窗口消息顺序与异步物理状态取并集。
-    // Whether a Ctrl shortcut is held (excluding AltGr and Alt combinations): the union of message order and asynchronous physical state.
+    // Ctrl 快捷键是否按下（排除 AltGr 与 Alt 组合）：只读取窗口消息记录的状态。
+    // Whether a Ctrl shortcut is held (excluding AltGr and Alt combinations): read only the state recorded by window messages.
     bool IsCtrlShortcutDown() const noexcept;
     // 在 IME 消息分流前记录窗口消息中的修饰键状态。
     // Record window-message modifier state before dispatching IME messages.
     void UpdateEditModifiers(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
+    // 结束 AltGr 时只移除当前 Ctrl 松键对应的位，保留真实另一侧 Ctrl。
+    // Ending AltGr removes only the Ctrl bit of this release message and retains a real Ctrl held on the other side.
+    static unsigned ReleaseSyntheticAltGrControl(unsigned modifiers, bool systemMessage, bool physicalAlt,
+                                                unsigned controlBit) noexcept;
     // 更新 IME 候选窗定位（客户区物理像素坐标）
     // Update IME candidate-window position (client-area physical pixel coordinates)
     void SetImeCaretClientPos(int clientX, int clientY, int lineHeight);
@@ -309,6 +313,9 @@ public:
     void SelectInputMethod(std::uint32_t id);
     void RefreshInputMethods();
     bool VirtualImeEnabled() const { return m_virtualImeEnabled.load(std::memory_order_acquire); }
+    // 读取当前文本编辑会话编号，供输入法消息标记与测试核对。
+    // Read the current text-edit session id for IME message tagging and test verification.
+    std::uint32_t GetEditSession() const noexcept { return m_editSession.load(std::memory_order_acquire); }
 
 
     // 剪贴板 UTF-8 读写辅助（用于 Ctrl+C / Ctrl+V / Ctrl+X）
@@ -430,6 +437,59 @@ private:
     std::atomic<unsigned>        m_editSession{0};
     std::atomic<bool>            m_textMultiline{false};
     std::atomic<unsigned> m_editModifiers{0};
+    // 组合字母消息只接受一次编辑器动作，并跳过该组合对应的重复字符。
+    // A composed letter permits one editor action and skips repeated characters from that combination.
+    std::atomic<unsigned> m_textShortcutActive{0};
+    // 输入法快捷键松键后保留一次迟到字符保护，保留 AltGr 字符。
+    // Keep one delayed-character guard after an IME shortcut release so AltGr characters remain available.
+    std::atomic<unsigned> m_imeShortcutGuard{0};
+    // 对应快捷键已经松键，只等待一次迟到字符。
+    // The shortcut has released and waits for exactly one delayed character.
+    std::atomic<unsigned> m_textShortcutReleased{0};
+    // 输入法伪键已经松键，只等待一次迟到字符。
+    // The IME pseudo key has released and waits for exactly one delayed character.
+    std::atomic<unsigned> m_imeShortcutReleased{0};
+    // 快捷键字符在松键前到达时，记录一次已执行的编辑动作。
+    // Record an editor action already completed when its shortcut character arrives before key release.
+    std::atomic<unsigned> m_imeShortcutCompleted{0};
+    // 记录当前输入法伪键是否携带真实 Ctrl，防止窗口过程把编辑快捷键转交输入法。
+    // Records whether the current IME pseudo key carries real Ctrl so the window procedure does not hand an editor shortcut to the IME.
+    std::atomic<bool> m_imeMessageShortcut{false};
+    // 同一次按键的重复消息与 WM_CHAR 不得重复执行编辑动作。
+    // Repeated messages and WM_CHAR from one key must not execute an edit action twice.
+    bool AcceptTextShortcut(UINT key) noexcept;
+    // 只拦截对应快捷键字母的字符，其他输入法字符照常上屏。
+    // Block only the shortcut's matching letter so other IME characters continue to insert normally.
+    bool ConsumeTextShortcutCharacter(wchar_t character) noexcept;
+    // 输入法伪字符使用独立保护区，并在迟到字符检查后结束保护。
+    // Use a separate guard for IME characters and end it after checking for a delayed character.
+    bool ConsumeImeShortcutCharacter(wchar_t character) noexcept;
+    // 记录已处理的字母快捷键，并在松键后保留一次迟到字符保护。
+    // Track a handled letter shortcut and retain one delayed-character guard after its release.
+    void MarkTextShortcutConsumed() noexcept;
+    // 清空全部快捷键保护，使新编辑会话不会拦截新的输入。
+    // Clear every shortcut guard so a new edit session never blocks fresh input.
+    void ClearTextShortcutGuards() noexcept;
+    // 只在本输入法伪键的按下消息上执行一次物理 Ctrl 恢复。
+    // Recover physical Ctrl once, only on this IME pseudo key's press.
+    bool RecoverImeCtrlForCurrentKey(HWND hwnd);
+    // 只供输入法伪键在真实按键缺少 Ctrl 按下消息时恢复 Ctrl。
+    // Recover Ctrl only from an IME pseudo key when the real press message was missed.
+    bool RecoverImeCtrl() const noexcept;
+    // 只有目标窗口拥有前台焦点时才考虑物理 Ctrl 恢复。
+    // Consider physical Ctrl recovery only when the target window has foreground focus.
+    bool CanRecoverImeCtrl(HWND hwnd) const noexcept;
+    // 输入法快捷键帧内交给显式 AltGr 或快捷键保护判定。
+    // IME shortcut frames use explicit AltGr or shortcut-guard decisions.
+    bool IsImeShortcutFrame(UINT rawVk) noexcept;
+    std::atomic<unsigned> m_editCtrlRelease{0};
+    std::atomic<unsigned> m_editCtrlReleaseSerial{0};
+    // 输入法伪键恢复的 Ctrl 编号；真实 Ctrl 松键会使该恢复失效。
+    // Serial for Ctrl recovered from IME pseudo keys; a real Ctrl release invalidates the recovery.
+    std::atomic<unsigned> m_editCtrlRecovery{0};
+    // 当前输入法伪键是否执行物理 Ctrl 恢复；松键后清除。
+    // Whether the current IME pseudo key recovered physical Ctrl; cleared by its release.
+    std::atomic<unsigned> m_editImeCtrlRecovery{0};
     std::atomic<bool>            m_capturingKeybind{false};
     CapturedKeyboardPress          m_capturedKeyboardPress;
     std::atomic<KeybindCaptureMode> m_captureMode{KeybindCaptureMode::KeyboardOnly};
