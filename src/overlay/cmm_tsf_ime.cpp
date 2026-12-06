@@ -235,7 +235,7 @@ bool FillCandidateBatch(ITfCandidateListUIElement* element, const ui::UiTheme& t
     const HRESULT support = element->QueryInterface(__uuidof(ITfCandidateListUIElementBehavior), reinterpret_cast<void**>(&behavior));
     if (behavior) behavior->Release();
     if (FAILED(support) || !behavior) return false;
-    if (!theme.FormatValueLeft()) return false;
+    if (!theme.HasValueFormatThreadSafe()) return false;
 
     // 最多读取可显示的整条候选；首次发布前一次填满，绘制阶段不再逐项补取。
     // Read up to one complete visible strip and publish it in one batch; drawing performs no incremental refill.
@@ -260,8 +260,11 @@ bool FillCandidateBatch(ITfCandidateListUIElement* element, const ui::UiTheme& t
     }
     const auto measure = [&](const std::string& value) {
         const auto label = ui::Utf8ToWide(value);
-        return std::min(availableWidth, std::ceil(theme.MeasureTextWidth(label, theme.FormatValueLeft(), availableWidth) +
-            kKeyboardCandidateInset * 2.0f));
+        float textWidth = 0.0f;
+        if (!theme.MeasureValueTextWidthThreadSafe(label, availableWidth, textWidth)) {
+            textWidth = static_cast<float>(label.size()) * 16.0f;
+        }
+        return std::min(availableWidth, std::ceil(textWidth + kKeyboardCandidateInset * 2.0f));
     };
     const auto widthOf = [&](std::size_t count) {
         float width = count ? kKeyboardCandidateGap * static_cast<float>(count - 1u) : 0.0f;
@@ -334,13 +337,14 @@ float ime::KeyboardCandidateGap() noexcept {
 bool ime::KeyboardCandidatesFit(const ui::UiTheme& theme, const ImeCandidateSnapshot& snapshot,
                                 float availableWidth, float gap) {
     if (!snapshot.visible || snapshot.candidates.empty() || availableWidth <= 0.0f ||
-        !theme.FormatValueLeft()) return false;
+        !theme.HasValueFormatThreadSafe()) return false;
     float usedWidth = gap * static_cast<float>(snapshot.candidates.size() - 1u);
     for (const auto& value : snapshot.candidates) {
         const auto label = ui::Utf8ToWide(value);
+        float textWidth = 0.0f;
+        if (!theme.MeasureValueTextWidthThreadSafe(label, availableWidth, textWidth)) return false;
         usedWidth += std::min(availableWidth,
-            std::ceil(theme.MeasureTextWidth(label, theme.FormatValueLeft(), availableWidth) +
-                      kKeyboardCandidateInset * 2.0f));
+            std::ceil(textWidth + kKeyboardCandidateInset * 2.0f));
     }
     return usedWidth <= availableWidth;
 }
@@ -1018,20 +1022,39 @@ void TsfImeManager::LoadKeyboardCandidatesOnWindowThread(std::uint32_t revision,
                                                          const ui::UiTheme& theme, bool immediate) {
     const std::uint32_t widthKey = static_cast<std::uint32_t>(std::clamp(std::floor(availableWidth), 0.0f,
         static_cast<float>(std::numeric_limits<std::uint32_t>::max())));
+    ImeCandidateSnapshot snapshot{};
     {
+        // 在锁内直接拷贝快照，严禁递归调用 GetSnapshot 或在持锁期间执行字宽测量。
+        // Copy the snapshot directly under the lock; never call GetSnapshot recursively or measure text while locked.
         std::lock_guard<std::mutex> lock(m_snapshotMutex);
-        const auto current = GetSnapshot(true);
+        const auto& current = m_keyboardSnapshot.visible ? m_keyboardSnapshot : m_snapshot;
         if (current.revision != revision || current.expanded ||
-            ime::KeyboardCandidatesFit(theme, current, availableWidth, kKeyboardCandidateGap)) return;
+            !current.fromTsf || !current.visible || !current.canLoadMore) {
+            return;
+        }
         if (m_keyboardRequestRevision == revision && m_keyboardRequestWidth == widthKey) {
             return;
         }
+        snapshot = current;
+    }
+    if (ime::KeyboardCandidatesFit(theme, snapshot, availableWidth, kKeyboardCandidateGap)) {
+        std::lock_guard<std::mutex> lock(m_snapshotMutex);
+        const auto& current = m_keyboardSnapshot.visible ? m_keyboardSnapshot : m_snapshot;
+        if (current.revision == revision) {
+            m_keyboardRequestRevision = revision;
+            m_keyboardRequestWidth = widthKey;
+        }
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> lock(m_snapshotMutex);
+        const auto& current = m_keyboardSnapshot.visible ? m_keyboardSnapshot : m_snapshot;
+        if (current.revision != revision) return;
+        if (m_keyboardRequestRevision == revision && m_keyboardRequestWidth == widthKey) return;
         m_keyboardRequestRevision = revision;
         m_keyboardRequestWidth = widthKey;
     }
     if (!m_impl || !m_impl->uiElemMgr || m_impl->activeCandidateId == TF_INVALID_UIELEMENTID) return;
-    auto snapshot = GetSnapshot(true);
-    if (snapshot.revision != revision || !snapshot.fromTsf || !snapshot.visible || !snapshot.canLoadMore) return;
     ITfUIElement* element = nullptr;
     if (FAILED(m_impl->uiElemMgr->GetUIElement(m_impl->activeCandidateId, &element)) || !element) return;
     ITfCandidateListUIElement* candidates = nullptr;
