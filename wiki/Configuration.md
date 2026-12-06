@@ -24,8 +24,8 @@ CrimsonModMenu.ini lives in Bin64\CrimsonModMenu\CrimsonModMenu, the folder of t
 | Appearance | RadialBackgroundOpacity | 100 | Percentage of the native radial backdrop strength, 0 through 100 |
 | Safety | CallbackTimeoutMs | 2000 | Elapsed time limit in milliseconds for a mod callback; 0 disables monitoring, 100 through 60000 are accepted |
 | Mods | mod_id | 1 | Written when the player toggles a mod in the mod list; 0 keeps that mod disabled, see [Enabling mods](Enabling-Mods.md) |
-| Diagnostics | Performance | false | Sample frame pacing and every mod overlay callback; disabling removes all sampling from the frame path |
-| Diagnostics | PeriodSeconds | 60 | Aggregation window in seconds, 10 through 600; one summary plus one line per overlay layer is written to the host log per window |
+| Diagnostics | Performance | true | Sample frame pacing, every mod overlay callback, and the memory and utilisation readings; disabling removes all sampling from the frame path |
+| Diagnostics | PeriodSeconds | 60 | Aggregation window in seconds, 10 through 600; one summary plus one memory and utilisation sample plus one line per overlay layer is written to the host log per window |
 
 Use true or false for Boolean options. Use the exact section and key names shown above. Language choices and canonical values appear in [Localization](Localization.md).
 
@@ -65,7 +65,7 @@ The RadialEntries section stores up to 1024 shortcuts in their selected order. A
 
 ## Performance diagnostics
 
-Record performance diagnostics on the General tab writes Performance, and the Diagnostics tab then appears directly before About. Turning the switch off hides that tab again, so the menu keeps only what is actually being recorded. The Diagnostics tab itself writes PeriodSeconds. Because the tab and the INI hold the same values, using the menu and editing the file by hand are equivalent. Diagnostics stay off by default: while off, the frame path reads one atomic flag and never samples, so leaving the feature disabled costs nothing.
+Record performance diagnostics on the General tab writes Performance, and the Diagnostics tab then appears directly before About. Turning the switch off hides that tab again, so the menu keeps only what is actually being recorded. The aggregation period slider sits beside that switch on the same General section and writes PeriodSeconds. Because the menu and the INI hold the same values, using the menu and editing the file by hand are equivalent. Diagnostics are on by default, and the memory and utilisation curves on the Diagnostics tab refresh once per second while it is visible; with the switch off the frame path reads one atomic flag and never samples, so disabling it costs nothing.
 
 Measured frame pacing feeds two charts on the Diagnostics tab, frame rate and frame time, which keep filling while the menu is closed. Each aggregation window also writes a summary to the host session log, described in [Managed logging](Logging.md).
 

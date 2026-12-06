@@ -169,6 +169,20 @@ void ModRegistry::DispatchStoredModEnabledStates() {
     auto& config = HostConfigStore::Instance();
     for (const auto& id : ids) ApplyModEnabled(id, config.IsModEnabled(id), false);
 }
+
+// 渲染线程每帧写入当前显示的模组与页签；宿主页面据此只在可见时采样。
+// The render thread records the displayed mod and tab every frame so host pages sample only while visible.
+void ModRegistry::SetVisibleTab(std::string mod_id, std::string tab_key) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    m_visible_mod_id = std::move(mod_id);
+    m_visible_tab_key = std::move(tab_key);
+}
+
+bool ModRegistry::IsTabVisible(const std::string& mod_id, const std::string& tab_key) const {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    return !m_visible_tab_key.empty() && m_visible_mod_id == mod_id && m_visible_tab_key == tab_key;
+}
+
 }
 
 extern "C" CRIMSON_HOST_API int CrimsonModMenu_IsModEnabled(const char* mod_id) {

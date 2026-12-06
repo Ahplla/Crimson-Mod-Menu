@@ -322,6 +322,7 @@ inline unsigned KeyCode(std::string_view name) {
     for (const auto& key : kKeys) if (NameEquals(name, key.name)) return key.code;
     if (NameEquals(name, "Control")) return VK_CONTROL;
     if (NameEquals(name, "Esc")) return VK_ESCAPE;
+    if (NameEquals(name, "Menu") || NameEquals(name, "Application")) return VK_APPS;
     // 无通用名称的扩展虚拟键保留明确的 VK_ 名称，确保录制结果可往返。
     // Unnamed extended virtual keys use explicit VK_ names so captured bindings round-trip.
     if (NameEquals(name.substr(0, 3), "VK_") && Number(name.substr(3), n) && n >= 1 && n <= 254) return n;

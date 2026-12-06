@@ -78,6 +78,9 @@ namespace Widgets {
     // [GameHTML] keyguide.thtml:40-63：共用按钮组件负责计时器显隐、图标、文字与高光。
     // [GameHTML] keyguide.thtml:40-63: the shared button component owns timer visibility, icon, label and highlight.
     void RenderKeyguideButton(const RenderContext& ctx, const KeyguideButton& keyguide, bool focused = false);
+    // [GameHTML] keyguide.thtml:553-595；[GameCSS] templatecommon.css:346-368：快速轮盘的交互气泡及真实底板。
+    // [GameHTML] keyguide.thtml:553-595; [GameCSS] templatecommon.css:346-368: the wheel interaction bubble and its real plates.
+    void RenderRadialKeyguide(const RenderContext& ctx, const KeyguideButton& keyguide, float pressWeight);
     // [GameCSS] templatecommon.css:2974-2977：弹窗居中排列相同的按键组件，尺寸由图标与标签计算。
     // [GameCSS] templatecommon.css:2974-2977: modals center the same keyguide components, sizing them from icons and labels.
     struct KeyguideInputState { bool pressed=false, hovered=false; unsigned down=0; };
@@ -164,10 +167,15 @@ namespace Widgets {
     D2D1_RECT_F LayoutRowTooltip(const RenderContext& ctx, float textWidth, float textHeight);
     void RenderRowTooltip(const RenderContext& ctx);
     // 候选按实际字宽排布；浮窗与虚拟键盘共用同一套可见范围计算。
-    // Candidates use measured text widths; the popup and virtual keyboard share visible-range layout.
+    // 候选使用实测文字宽度，并共用可见范围布局。
+    // Candidates use measured text and a shared visible-range layout.
     struct ImeCandidateItem {
         std::wstring label;
         float width = 0;
+        // 实际字宽与容器内边距共用，保证每个词的文字在各自区域居中。
+        // Measured label and per-item inset keep every word centered in its own bounds.
+        float textWidth = 0;
+        float inset = 0;
         std::uint32_t index = 0;
     };
     std::vector<ImeCandidateItem> LayoutImeCandidates(const UiTheme& theme, const ImeCandidateSnapshot& candidates,

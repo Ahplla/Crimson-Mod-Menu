@@ -44,6 +44,14 @@ public:
     // Copy the active log file path of the given mod in UTF-8; returns required bytes including NUL, or 0 on failure
     std::uint32_t CopyLogPath(const char* mod_id, char* out_path_utf8, std::uint32_t capacity);
 
+    // 后台查询当前或历史日志；尾部读取最多 8 MiB，不隐式创建文件。
+    // Query current or historical logs on a worker; tail reads are bounded to 8 MiB and never create files.
+    int Read(const char* mod_id, const char* file_name, std::uint32_t maximum, char* output,
+             std::uint32_t capacity, std::uint32_t* bytes, std::uint64_t* revision);
+    // 最新日志优先，回调只接收文件名，无法访问其它模组文件。
+    // Visit newest logs first; callbacks receive names and cannot access other mods' files.
+    int Visit(const char* mod_id, CrimsonModLogVisitFn visitor, void* context);
+
     // 注销模组时刷盘并关闭其日志句柄
     // Flush and close the mod's log handle when the mod unregisters
     void CloseMod(const std::string& mod_id);

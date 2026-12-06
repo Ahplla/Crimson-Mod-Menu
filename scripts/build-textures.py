@@ -42,14 +42,15 @@ SOURCES = {
     'ink_bg_03': 'ui/texture/cd_ink_bg_03.dds',
     'knowledge_character': 'ui/texture/image/knowledgeimage/cd_knowledgeimage_character_bg.dds',
     'tooltip_decoline': 'ui/texture/cd_tootip_decoline.dds',
+    'interaction_00': 'ui/texture/cd_uitexture_interaction_00.dds',
 }
 
 LANCZOS = Image.LANCZOS if hasattr(Image, 'LANCZOS') else Image.Resampling.LANCZOS
 
 
 def multiply(image, tint):
-    """[GameCSS] background-blend-mode: multiply —— 逐通道 (v * tint + 127) // 255，alpha 不变。
-    [GameCSS] background-blend-mode: multiply — per channel (v * tint + 127) // 255, alpha untouched."""
+    """[GameCSS] background-blend-mode: multiply，逐通道 (v * tint + 127) // 255，alpha 不变。
+    [GameCSS] background-blend-mode: multiply, per channel (v * tint + 127) // 255, alpha untouched."""
     lookup = lambda factor: [(value * factor + 127) // 255 for value in range(256)]
     red, green, blue, alpha = image.split()
     return Image.merge('RGBA', (red.point(lookup(tint[0])), green.point(lookup(tint[1])),
@@ -87,6 +88,10 @@ def build(sources, quality):
     atlas('common_00', 'cd_common_00.webp', '[GameXML] cd_common_00.xml 整页图集 / whole-page atlas')
     atlas('itemquickslot_03', 'cd_hud_itemquickslot_03.webp',
           '[GameXML] cd_hud_itemquickslot_03.xml 整页图集 / whole-page atlas')
+    # [GameXML] texture/cd_uitexture_interaction_00.xml:1-6：整页保留，运行时按 UV 取普通与按下态的气泡底板。
+    # [GameXML] texture/cd_uitexture_interaction_00.xml:1-6: keep the whole page and sample the normal and pressed bubble plates at runtime.
+    atlas('interaction_00', 'cd_uitexture_interaction_00.webp',
+          '[GameXML] cd_uitexture_interaction_00.xml:1-6 交互气泡原图集 / interaction-bubble atlas')
     atlas('material_noise', 'material_noise_common.webp',
           '[GameMaterial] uimaterialparameters.xml:2 _noiseTex 整页解码，绿色通道供四向遮罩采样 / whole decode, green feeds the 4-way mask')
     atlas('mainmenu_dimmed', 'cd_commonimage_mainmenu_dimmed.webp',

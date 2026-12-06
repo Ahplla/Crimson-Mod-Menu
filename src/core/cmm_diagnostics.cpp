@@ -1,5 +1,6 @@
 #include "core/cmm_diagnostics.h"
 
+#include "core/cmm_environment.h"
 #include "core/cmm_log.h"
 
 #include <windows.h>
@@ -69,6 +70,28 @@ void Diagnostics::SetChartSink(std::function<void(float, float, float)> sink) {
 void Diagnostics::SetOverlaySink(std::function<void(const char*, const char*, float)> sink) {
     std::lock_guard<std::mutex> lock(m_sink_mutex);
     m_overlay_sink = std::move(sink);
+}
+
+void Diagnostics::SetUsageSink(std::function<void()> sink) {
+    std::lock_guard<std::mutex> lock(m_sink_mutex);
+    m_usage_sink = std::move(sink);
+}
+
+// 占用采样节流到一秒一次；不读性能统计开关，诊断页打开期间始终按秒刷新。
+// The usage sample is throttled to once per second and ignores the performance switch, so the diagnostics page keeps
+// refreshing every second while it is open.
+void Diagnostics::TickUsage() {
+    const std::uint64_t now = GetTickCount64();
+    const std::uint64_t last = m_last_usage_tick.load(std::memory_order_acquire);
+    if (last != 0 && now - last < 1000) return;
+    std::function<void()> sink;
+    {
+        std::lock_guard<std::mutex> lock(m_sink_mutex);
+        sink = m_usage_sink;
+    }
+    if (!sink) return;
+    m_last_usage_tick.store(now, std::memory_order_release);
+    sink();
 }
 
 void Diagnostics::ResetWindowLocked() {
@@ -252,6 +275,24 @@ void Diagnostics::FlushAggregate(const char* reason) {
             static_cast<unsigned long long>(frame.frames),
             frame.average_fps, frame.minimum_fps, frame.maximum_fps,
             frame.average_ms, frame.maximum_ms, layers.size());
+
+    // 动态占用以采样点形式记录：每个周期只写当下这一次读数，窗口内的累积交给图表，静态项（显卡型号、内存总量）不写日志。
+    // Dynamic utilisation is logged as a sample point: each period writes the reading at that moment while the window's
+    // accumulation belongs to the charts, and static values such as the adapter name or installed sizes stay out of the log.
+    const auto& memory = GetLiveMemoryUsage();
+    const auto& usage = GetLiveUsage();
+    LogInfo("diag_usage reason=%s ram_mib=%llu vram_mib=%llu game_ram_mib=%llu game_vram_mib=%llu "
+            "cpu_pct=%.1f gpu_pct=%.1f game_cpu_pct=%.1f game_gpu_pct=%.1f",
+            reason ? reason : "manual",
+            static_cast<unsigned long long>(memory.ram_used_mib),
+            static_cast<unsigned long long>(memory.vram_used_mib),
+            static_cast<unsigned long long>(memory.process_ram_used_mib),
+            static_cast<unsigned long long>(memory.process_vram_used_mib),
+            usage.cpu_available ? usage.cpu_percent : -1.0f,
+            usage.gpu_available ? usage.gpu_percent : -1.0f,
+            usage.process_cpu_available ? usage.process_cpu_percent : -1.0f,
+            usage.process_gpu_available ? usage.process_gpu_percent : -1.0f);
+
     for (const auto& layer : layers) {
         LogInfo("diag_overlay mod=%s layer=%s calls=%llu last_ms=%.3f min_ms=%.3f p50_ms=%.3f p95_ms=%.3f max_ms=%.3f percentile_samples=%zu",
                 layer.mod_id.c_str(), layer.layer_id.c_str(),

@@ -2,6 +2,8 @@
 // Crimson Mod Menu 覆盖层 UI 控件渲染实现：暗色背景、页签栏、设置列表/详情面板、键位提示条、鼠标光标等控件的 Direct2D 绘制
 // Crimson Mod Menu overlay UI widget rendering: Direct2D drawing of the dark backdrop, tab bar, setting list / details panel, keyguide bar, mouse cursor and other widgets
 #include "cmm_ui_widgets.h"
+#include "../cmm_ime_candidates.h"
+#include "cmm_radial_menu.h"
 #include "cmm_ui_chart.h"
 #include "cmm_ui_shader.h"
 #include "cmm_ui_native_opacity.h"
@@ -33,6 +35,30 @@ bool UsesDisabledAppearance(const DisplayRow& row) noexcept {
            row.kind != RowKind::ProgressBar && row.kind != RowKind::StatusBadge;
 }
 
+// 右栏单行文字自动收窄：先量自然宽度，超出可用宽度时二分回退并补三个点，任何长度都不会溢出所在栏。
+// Fit a single-line right-column label: measure its natural width and, when it exceeds the available width, drop the tail
+// with a three-dot suffix through a binary search so no label ever overflows its column.
+std::wstring FitSingleLineText(const RenderContext& ctx, const std::wstring& text, IDWriteTextFormat* fmt, float maxWidth) {
+    if (text.empty() || !fmt || maxWidth <= 0.0f) return text;
+    const auto measure = [&](const std::wstring& value) {
+        return ctx.theme->MeasureTextWidth(value, fmt, 4096.0f);
+    };
+    if (measure(text) <= maxWidth) return text;
+    static const std::wstring kSuffix = L"...";
+    if (measure(kSuffix) > maxWidth) return {};
+    std::size_t low = 0;
+    std::size_t high = text.size();
+    while (low < high) {
+        const std::size_t middle = (low + high + 1) / 2;
+        if (measure(text.substr(0, middle) + kSuffix) <= maxWidth) low = middle;
+        else high = middle - 1;
+    }
+    // 不切断代理对，避免留下半个 UTF-16 字符。
+    // Never split a surrogate pair, so no half UTF-16 character is left behind.
+    if (low > 0 && low < text.size() && (static_cast<unsigned>(text[low]) & 0xFC00u) == 0xDC00u) --low;
+    return text.substr(0, low) + kSuffix;
+}
+
 // 绘制左右箭头图标：禁用态用禁用色，聚焦/悬停用金色，否则用白色
 // Draws a left/right arrow icon: disabled color when disabled, gold when focused/hovered, white otherwise
 void DrawArrow(const RenderContext& ctx, SpriteId id, const D2D1_RECT_F& r,
@@ -55,8 +81,8 @@ void DrawIconBitmap(const RenderContext& ctx, ID2D1Bitmap* bitmap, const D2D1_RE
     ctx.dc->DrawBitmap(bitmap, destination, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, &source);
 }
 
-// 原创功能贴图；[GameCSS] keyguide.css:96 参考 27px 尺度，settingsview.css:40-45 参考米白、暖金与禁用色。
-// Original function textures; [GameCSS] keyguide.css:96 references 27px sizing, settingsview.css:40-45 references ivory, gold and disabled colors.
+// 原创功能贴图；[GameCSS] templatecommon.css:364 参考 27px 图标尺度，settingsview.css:40-45 参考米白、暖金与禁用色。
+// Original function textures; [GameCSS] templatecommon.css:364 references 27px icon sizing, settingsview.css:40-45 references ivory, gold and disabled colors.
 // [GameCSS] cdcommon_font.css:6-45 参考 2px #181818 阴影；settingsview.css:40-45 的 multiply 着色预烘焙到 RGB，保留颗粒和连续 alpha。
 // [GameCSS] cdcommon_font.css:6-45 references 2px #181818 shadows; settingsview.css:40-45 multiply tint is baked into RGB to preserve grain and continuous alpha.
 void DrawFunctionIcon(const RenderContext& ctx, SpriteId id, const D2D1_RECT_F& bounds,
@@ -74,8 +100,8 @@ void DrawFunctionIcon(const RenderContext& ctx, SpriteId id, const D2D1_RECT_F& 
     DrawIconBitmap(ctx, assets.GetAtlas(info.atlas), info.rect, shadow, {x, y, x + size, y + size});
 }
 
-// [GameCSS] settingsview.css:64 .setting-button-item-name 与 keyguide.css:96：两种列表使用同一图标框，模组图片等比居中且保留原色。
-// [GameCSS] settingsview.css:64 .setting-button-item-name and keyguide.css:96: both lists share one icon slot, fitting mod images centrally with their original colors.
+// [GameCSS] settingsview.css:64 .setting-button-item-name 与 templatecommon.css:364：两种列表使用同一图标框，模组图片等比居中且保留原色。
+// [GameCSS] settingsview.css:64 .setting-button-item-name and templatecommon.css:364: both lists share one icon slot, fitting mod images centrally with their original colors.
 void DrawLeadingIcon(const RenderContext& ctx, const D2D1_RECT_F& rowBounds, SpriteId sprite,
                      ID2D1Bitmap* bitmap = nullptr, const ItemIcon* image = nullptr) {
     const D2D1_RECT_F bounds{rowBounds.left + RowIconLayout::kInset, rowBounds.top,
@@ -117,14 +143,16 @@ void DrawPaginationDots(const RenderContext& ctx, float centerX, float dotY,
     const std::size_t activeItem = std::min(count - 1, static_cast<std::size_t>(std::max(0, activeIndex)));
     const std::size_t first = activeItem / 10u * 10u;
     const std::size_t visible = std::min<std::size_t>(10, count - first);
-    const float span = 9.0f; // selection.css: 3px/5px 圆点间距 + margin 0 2px
-    // selection.css: 3px/5px dot pitch + margin 0 2px
+    // [GameCSS] selection.css：3px 与 5px 圆点间距 & margin 0 2px。
+    // [GameCSS] selection.css: 3px & 5px dot pitch with margin 0 2px.
+    const float span = 9.0f;
     const float totalW = static_cast<float>(visible - 1) * span;
     const float startX = centerX - totalW * 0.5f;
     for (std::size_t i = 0; i < visible; ++i) {
         const bool active = i + first == activeItem;
-        const float r = active ? 2.5f : 1.5f; // selection.css: 5px active / 3px inactive 圆点 + 1px #000 描边
-        // selection.css: 5px active / 3px inactive dots with a 1px #000 border
+        // [GameCSS] selection.css：激活圆点直径 5px，非激活圆点直径 3px。
+        // [GameCSS] selection.css: active dots are 5px and inactive dots are 3px.
+        const float r = active ? 2.5f : 1.5f;
         const D2D1_POINT_2F pt = D2D1::Point2F(startX + static_cast<float>(i) * span, dotY);
         if (ctx.theme->PureBlack()) {
             ctx.dc->FillEllipse(D2D1::Ellipse(pt, r + 1.0f, r + 1.0f), ctx.theme->PureBlack());
@@ -171,14 +199,19 @@ void DrawKeybindIcons(const RenderContext& ctx, const std::string& rawBinding,
             if (b.modifiers & 1) { const KeyIconRect r = KeyIconRectForVK(VK_CONTROL); if (r.valid) icons.push_back({ AtlasId::Keyguide01, rectOf(r) }); }
             if (b.modifiers & 2) { const KeyIconRect r = KeyIconRectForVK(VK_MENU);    if (r.valid) icons.push_back({ AtlasId::Keyguide01, rectOf(r) }); }
             if (b.modifiers & 4) { const KeyIconRect r = KeyIconRectForVK(VK_SHIFT);   if (r.valid) icons.push_back({ AtlasId::Keyguide01, rectOf(r) }); }
-            const KeyIconRect r = KeyIconRectForVK(b.code);
-            if (r.valid) icons.push_back({ AtlasId::Keyguide01, rectOf(r) });
+            const auto icon = GetKeyboardBindingIcon(b.code, KeyboardPunctuationLegend(b.code));
+            if (icon.rect.right > icon.rect.left && OverlayAssets::Instance().GetAtlas(icon.atlas)) {
+                icons.push_back({icon.atlas, icon.rect});
+            } else {
+                icons.clear();
+            }
         }
     }
 
     if (icons.empty()) {
-        const std::wstring ks = Utf8ToWide(I18nManager::Instance().GetText("cmm_val_unbound", "Unbound"));
-        ctx.theme->DrawTextShadowed(ctx.dc, ks, ctx.theme->FormatValue(), area, ctx.theme->TextDim());
+        const std::wstring ks = Utf8ToWide(FormatKeybindDisplay(rawBinding, gamepad));
+        ctx.theme->DrawTextShadowed(ctx.dc, ks, ctx.theme->FormatValue(), area,
+                                   rawBinding.empty() ? ctx.theme->TextDim() : ctx.theme->Gold());
         return;
     }
 
@@ -591,8 +624,8 @@ void RenderSettingRow(const RenderContext& ctx, std::size_t index, const Display
         const float leftPad = row.collapsible ? 46.0f : 25.0f;
         const D2D1_RECT_F tr = D2D1::RectF(row.bounds.left + leftPad, row.bounds.top, row.bounds.right - 20.0f, row.bounds.bottom);
         if (row.collapsible) {
-            // 原创折叠符号；[GameCSS] keyguide.css:96 的 27px 框仅作为尺度参考，替换字体三角形。
-            // Original fold symbols; [GameCSS] keyguide.css:96 supplies only the 27px sizing reference, replacing font triangles.
+            // 原创折叠符号；[GameCSS] templatecommon.css:364 的 27px 框仅作为尺度参考，替换字体三角形。
+            // Original fold symbols; [GameCSS] templatecommon.css:364 supplies only the 27px sizing reference, replacing font triangles.
             const D2D1_RECT_F cr = D2D1::RectF(row.bounds.left + 16.0f, row.bounds.top, row.bounds.left + 44.0f, row.bounds.bottom);
             // 用户指定折叠符号为 16×16；保留整行命中区域。
             // The user requests a 16x16 fold symbol; retain the full-row hit area.
@@ -785,12 +818,13 @@ void RenderSettingRow(const RenderContext& ctx, std::size_t index, const Display
             DrawArrow(ctx, SpriteId::OptionButton_Left, row.leftArrowBounds, focused, lh, row.item.read_only);
             DrawArrow(ctx, SpriteId::OptionButton_Right, row.rightArrowBounds, focused, rh, row.item.read_only);
 
-            const std::wstring val = Utf8ToWide(FormatItemValueText(row.item));
             const float cy = (row.bounds.top + row.bounds.bottom) * 0.5f;
             // [GameCSS] settingsview.css:47,68,82 align-items:center：开关与枚举值共用整行中心，圆点不改变文字基线。
             // [GameCSS] settingsview.css:47,68,82 align-items:center: toggles and enums share the row center; dots do not shift the text baseline.
             const D2D1_RECT_F vr = D2D1::RectF(row.leftArrowBounds.right + 8.0f, row.bounds.top,
                                                row.rightArrowBounds.left - 8.0f, row.bounds.bottom);
+            const std::wstring val = FitSingleLineText(ctx, Utf8ToWide(FormatItemValueText(row.item)),
+                                                      ctx.theme->FormatValue(), vr.right - vr.left);
             ctx.theme->DrawTextShadowed(ctx.dc, val, ctx.theme->FormatValue(), vr, pickValueBrush(row.item.read_only));
             const float cx = (row.leftArrowBounds.right + row.rightArrowBounds.left) * 0.5f;
             DrawPaginationDots(ctx, cx, cy + 15.0f, 2u, row.item.current_value.bool_val ? 1 : 0);
@@ -859,7 +893,8 @@ void RenderSettingRow(const RenderContext& ctx, std::size_t index, const Display
             const float boxLeft = std::floor(row.leftArrowBounds.right + 8.0f);
             const float boxRight = std::floor(row.rightArrowBounds.left - 8.0f);
             const D2D1_RECT_F eb = D2D1::RectF(boxLeft, row.bounds.top, boxRight, row.bounds.bottom);
-            const std::wstring val = Utf8ToWide(FormatItemValueText(row.item));
+            const std::wstring val = FitSingleLineText(ctx, Utf8ToWide(FormatItemValueText(row.item)),
+                                                      ctx.theme->FormatValue(), eb.right - eb.left);
             ctx.theme->DrawTextShadowed(ctx.dc, val, ctx.theme->FormatValue(), eb, pickValueBrush(row.item.read_only));
             break;
         }
@@ -985,6 +1020,7 @@ void RenderSettingRow(const RenderContext& ctx, std::size_t index, const Display
 
             const D2D1_RECT_F vr = D2D1::RectF(row.sliderTrackBounds.right + 10.0f, row.bounds.top,
                                                row.rightArrowBounds.left - 6.0f, row.bounds.bottom);
+            valStr = FitSingleLineText(ctx, valStr, ctx.theme->FormatValueLeft(), vr.right - vr.left);
             ctx.theme->DrawTextShadowed(ctx.dc, valStr, ctx.theme->FormatValueLeft(), vr,
                                         pickValueBrush(row.item.read_only));
             break;
@@ -1100,12 +1136,12 @@ void RenderSettingRow(const RenderContext& ctx, std::size_t index, const Display
             const std::wstring summary = Utf8ToWide(FormatItemValueText(row.item));
             ctx.theme->DrawTextShadowed(ctx.dc, summary, ctx.theme->FormatValue(), row.controlBounds,
                                         pickValueBrush(row.item.read_only));
-            // [GameCSS] settingsview.css:40-45 控件箭头靠右；keyguide.css:96 为现有折叠图标的尺寸参考。
-            // [GameCSS] settingsview.css:40-45 align the control arrow to the right; keyguide.css:96 references the existing fold icon size.
+            // [GameCSS] settingsview.css:40-45 控件箭头靠右；templatecommon.css:364 为折叠图标的尺度参考。
+            // [GameCSS] settingsview.css:40-45 align the control arrow to the right; templatecommon.css:364 references the fold icon size.
             const D2D1_RECT_F ar = D2D1::RectF(row.controlBounds.right - 44.0f, row.bounds.top,
                                                row.controlBounds.right - 14.0f, row.bounds.bottom);
-            // 原创多选折叠贴图；[GameCSS] keyguide.css:96、settingsview.css:40-45 为尺度和着色参考。
-            // Original multiselect fold texture; [GameCSS] keyguide.css:96 and settingsview.css:40-45 reference size and tint.
+            // 原创多选折叠贴图；[GameCSS] templatecommon.css:364、settingsview.css:40-45 为尺度和着色参考。
+            // Original multiselect fold texture; [GameCSS] templatecommon.css:364 and settingsview.css:40-45 reference size and tint.
             DrawFunctionIcon(ctx, row.expanded ? SpriteId::Function_Expand : SpriteId::Function_Forward, ar,
                              focused || hovered, row.item.read_only, 16.0f);
             break;
@@ -1165,67 +1201,86 @@ void RenderSettingRow(const RenderContext& ctx, std::size_t index, const Display
                 ctx.dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(activeX, trackTop + 16.0f), 2.2f, 2.2f), ctx.theme->Gold());
             }
 
-            const std::wstring valW = Utf8ToWide(FormatItemValueText(row.item));
             const D2D1_RECT_F vr = D2D1::RectF(tr.right + 10.0f, row.bounds.top, row.controlBounds.right - 12.0f, row.bounds.bottom);
+            const std::wstring valW = FitSingleLineText(ctx, Utf8ToWide(FormatItemValueText(row.item)),
+                                                       ctx.theme->FormatValueLeft(), vr.right - vr.left);
             ctx.theme->DrawTextShadowed(ctx.dc, valW, ctx.theme->FormatValueLeft(), vr, pickValueBrush(row.item.read_only));
             break;
         }
 
         case RowKind::ProgressBar: {
-            // [GameCSS] gauge.css:15-17 + cdcommon.css:210-218 游戏原生细长量规进度条（6px #101010 槽 + 1px #6c6c6c 边 + 语义色填充 + 上方紧凑文案）
-            // [GameCSS] gauge.css:15-17 + cdcommon.css:210-218 native slim gauge progress bar (6px #101010 trough + 1px #6c6c6c border + semantic fill + clean label above)
+            // [GameCSS] cdcommon.css:210-218 语义色只读进度指示条：单行圆角进度条，数值文字直接落在条内，不再另起一行。
+            // [GameCSS] cdcommon.css:210-218 semantic-toned read-only progress indicator: one rounded bar with the value text
+            // inside it, so the row stays a single line instead of stacking a label above the gauge.
             const float span = std::max(0.0001f, row.item.max_value - row.item.min_value);
             const float ratio = std::clamp((row.item.current_value.float_val - row.item.min_value) / span, 0.0f, 1.0f);
-            const float barLeft = row.controlBounds.left + 24.0f;
-            const float barRight = row.controlBounds.right - 24.0f;
-            const float cy = (row.bounds.top + row.bounds.bottom) * 0.5f;
+            const D2D1_RECT_F bar = D2D1::RectF(row.controlBounds.left + 20.0f, row.bounds.top + 12.0f,
+                                                row.controlBounds.right - 20.0f, row.bounds.bottom - 12.0f);
+            if (ID2D1SolidColorBrush* bg = ctx.theme->BrushByColor(D2D1::ColorF(0x1f / 255.0f, 0x1e / 255.0f, 0x1d / 255.0f, 0.92f))) {
+                ctx.dc->FillRoundedRectangle(D2D1::RoundedRect(bar, 3.0f, 3.0f), bg);
+            }
 
-            const std::wstring label = Utf8ToWide(FormatItemValueText(row.item));
-            const D2D1_RECT_F lblR = D2D1::RectF(barLeft, row.bounds.top + 4.0f, barRight, cy + 4.0f);
-            ctx.theme->DrawTextShadowed(ctx.dc, label, ctx.theme->FormatSmall(), lblR, ctx.theme->White());
-
-            const float barTop = std::floor(cy + 10.0f);
-            const D2D1_RECT_F bar = D2D1::RectF(barLeft, barTop, barRight, barTop + 6.0f);
-            if (ctx.theme->GaugeBack()) ctx.dc->FillRectangle(bar, ctx.theme->GaugeBack());
-
-            D2D1_COLOR_F fillCol = D2D1::ColorF(0xf3 / 255.0f, 0xf0 / 255.0f, 0xe1 / 255.0f, 0.92f);
-            if (row.item.status_tone == CRIMSON_STATUS_OK) fillCol = D2D1::ColorF(0x31 / 255.0f, 0xba / 255.0f, 0x7e / 255.0f, 0.92f);
-            else if (row.item.status_tone == CRIMSON_STATUS_WARNING) fillCol = D2D1::ColorF(0xf9 / 255.0f, 0xd5 / 255.0f, 0x98 / 255.0f, 0.92f);
-            else if (row.item.status_tone == CRIMSON_STATUS_ERROR) fillCol = D2D1::ColorF(0xd1 / 255.0f, 0x4d / 255.0f, 0x45 / 255.0f, 0.92f);
-
+            D2D1_COLOR_F fillCol = D2D1::ColorF(0xac / 255.0f, 0xac / 255.0f, 0xac / 255.0f, 0.75f);
+            if (row.item.status_tone == CRIMSON_STATUS_OK) fillCol = D2D1::ColorF(0x31 / 255.0f, 0xba / 255.0f, 0x7e / 255.0f, 0.85f);
+            else if (row.item.status_tone == CRIMSON_STATUS_WARNING) fillCol = D2D1::ColorF(0xf9 / 255.0f, 0xd5 / 255.0f, 0x98 / 255.0f, 0.85f);
+            else if (row.item.status_tone == CRIMSON_STATUS_ERROR) fillCol = D2D1::ColorF(0xd1 / 255.0f, 0x4d / 255.0f, 0x45 / 255.0f, 0.85f);
             if (ratio > 0.001f) {
                 const float fillW = (bar.right - bar.left) * ratio;
                 const D2D1_RECT_F fillR = D2D1::RectF(bar.left, bar.top, bar.left + fillW, bar.bottom);
-                if (auto* fb = ctx.theme->BrushByColor(fillCol)) {
-                    ctx.dc->FillRectangle(fillR, fb);
+                if (ID2D1SolidColorBrush* fb = ctx.theme->BrushByColor(fillCol)) {
+                    ctx.dc->FillRoundedRectangle(D2D1::RoundedRect(fillR, 3.0f, 3.0f), fb);
                 }
             }
-            if (ctx.theme->GaugeBorder()) ctx.dc->DrawRectangle(bar, ctx.theme->GaugeBorder(), 1.0f);
+            if (ID2D1SolidColorBrush* bdr = ctx.theme->BrushByColor(D2D1::ColorF(0x4a / 255.0f, 0x43 / 255.0f, 0x38 / 255.0f, 0.90f))) {
+                ctx.dc->DrawRoundedRectangle(D2D1::RoundedRect(bar, 3.0f, 3.0f), bdr, 1.0f);
+            }
+
+            // 条内文字左对齐并预留 12px 边距，超长时按条内宽度收窄。
+            // The inline value keeps a 12px inset and is narrowed to the bar width when it is too long.
+            const D2D1_RECT_F textR = D2D1::RectF(bar.left + 12.0f, bar.top, bar.right - 12.0f, bar.bottom);
+            const std::wstring label = FitSingleLineText(ctx, Utf8ToWide(FormatItemValueText(row.item)),
+                                                        ctx.theme->FormatValue(), textR.right - textR.left);
+            ctx.theme->DrawTextShadowed(ctx.dc, label, ctx.theme->FormatValue(), textR, ctx.theme->White());
             break;
         }
 
         case RowKind::StatusBadge: {
             // [GameCSS] cdcommon_font.css:43-45 & selection.css:23 无胶囊纯语义文字 + 5px 带黑边状态圆点（对齐游戏原生克制风格）
             // [GameCSS] cdcommon_font.css:43-45 & selection.css:23 boxless semantic text + 5px black-rimmed status dot (aligned with restrained native style)
+            // 纯文字徽章（CRIMSON_STATUS_PLAIN）不画圆点，数值右对齐并保留色调；其余色调维持原生圆点加文字的居中组合。
+            // A plain badge (CRIMSON_STATUS_PLAIN) draws no dot and right-aligns the tone-coloured value; every other tone keeps
+            // the native dot plus centred text group.
+            const bool plain = row.item.status_tone == CRIMSON_STATUS_PLAIN;
             D2D1_COLOR_F toneCol = D2D1::ColorF(0xac / 255.0f, 0xac / 255.0f, 0xac / 255.0f, 1.0f);
             if (row.item.status_tone == CRIMSON_STATUS_OK) toneCol = D2D1::ColorF(0x31 / 255.0f, 0xba / 255.0f, 0x7e / 255.0f, 1.0f);
             else if (row.item.status_tone == CRIMSON_STATUS_WARNING) toneCol = D2D1::ColorF(0xff / 255.0f, 0xd2 / 255.0f, 0x92 / 255.0f, 1.0f);
             else if (row.item.status_tone == CRIMSON_STATUS_ERROR) toneCol = D2D1::ColorF(0xd1 / 255.0f, 0x4d / 255.0f, 0x45 / 255.0f, 1.0f);
 
-            const std::wstring text = Utf8ToWide(FormatItemValueText(row.item));
-            const float textW = std::min(320.0f, ctx.theme->MeasureTextWidth(text, ctx.theme->FormatValueLeft(), 320.0f));
+            auto* const valueFormat = ctx.theme->FormatValueLeft();
+            // 右栏右缘固定预留 12px；圆点占 16px，宽度不够时先收窄文字而不是溢出所在栏。
+            // The right column always keeps a 12px inset; the dot takes 16px and the text is narrowed instead of overflowing.
+            const float right = row.controlBounds.right - 12.0f;
+            const float dotSlot = plain ? 0.0f : 16.0f;
+            const float available = std::max(24.0f, right - row.controlBounds.left - dotSlot);
+            const std::wstring fitted = FitSingleLineText(ctx, Utf8ToWide(FormatItemValueText(row.item)), valueFormat, available);
+            const float textW = ctx.theme->MeasureTextWidth(fitted, valueFormat, 4096.0f);
             const float cy = (row.bounds.top + row.bounds.bottom) * 0.5f;
-            const float groupW = 16.0f + textW;
-            const float startX = std::floor((row.controlBounds.left + row.controlBounds.right - groupW) * 0.5f);
-            const D2D1_POINT_2F dotPt = D2D1::Point2F(startX + 4.0f, cy);
-            if (ctx.theme->PureBlack()) {
-                ctx.dc->FillEllipse(D2D1::Ellipse(dotPt, 4.5f, 4.5f), ctx.theme->PureBlack());
+            float startX = right - textW;
+            if (!plain) {
+                const float groupW = dotSlot + textW;
+                startX = std::max(row.controlBounds.left, std::floor((row.controlBounds.left + right - groupW) * 0.5f));
+                const D2D1_POINT_2F dotPt = D2D1::Point2F(startX + 4.0f, cy);
+                if (ctx.theme->PureBlack()) {
+                    ctx.dc->FillEllipse(D2D1::Ellipse(dotPt, 4.5f, 4.5f), ctx.theme->PureBlack());
+                }
+                if (ID2D1SolidColorBrush* dotB = ctx.theme->BrushByColor(toneCol)) {
+                    ctx.dc->FillEllipse(D2D1::Ellipse(dotPt, 3.5f, 3.5f), dotB);
+                }
             }
-            ID2D1SolidColorBrush* dotB = ctx.theme->BrushByColor(toneCol);
-            if (dotB) ctx.dc->FillEllipse(D2D1::Ellipse(dotPt, 3.5f, 3.5f), dotB);
-            const D2D1_RECT_F tr = D2D1::RectF(startX + 16.0f, row.bounds.top, row.controlBounds.right - 12.0f, row.bounds.bottom);
-            ctx.theme->DrawTextShadowed(ctx.dc, text, ctx.theme->FormatValueLeft(), tr,
-                                        dotB ? static_cast<ID2D1Brush*>(dotB) : static_cast<ID2D1Brush*>(ctx.theme->White()));
+            ID2D1SolidColorBrush* toneBrush = ctx.theme->BrushByColor(toneCol);
+            const D2D1_RECT_F tr = D2D1::RectF(startX + dotSlot, row.bounds.top, right, row.bounds.bottom);
+            ctx.theme->DrawTextShadowed(ctx.dc, fitted, valueFormat, tr,
+                                        toneBrush ? static_cast<ID2D1Brush*>(toneBrush) : static_cast<ID2D1Brush*>(ctx.theme->White()));
             break;
         }
 
@@ -1724,6 +1779,53 @@ void RenderKeyguideButton(const RenderContext& ctx, const KeyguideButton& kg, bo
     // [GameHTML] keyguide.thtml:63；[GameCSS] cdcommon_font.css:19：标签保持 #f6f0f0 和 2px 阴影。
     // [GameHTML] keyguide.thtml:63; [GameCSS] cdcommon_font.css:19: labels retain #f6f0f0 and the 2px shadow.
     ctx.theme->DrawTextShadowed(ctx.dc, kg.label, ctx.theme->FormatKeyguide(), textRect, ctx.theme->White());
+}
+
+void RenderRadialKeyguide(const RenderContext& ctx, const KeyguideButton& kg, float pressWeight) {
+    if (!ctx.dc || !ctx.theme || kg.bounds.right <= kg.bounds.left) return;
+    const bool hover = ctx.keyguidesInteractive && ctx.mouseValid && HitTestKeyguide(kg, ctx.mouseX, ctx.mouseY);
+    const float press = std::clamp(pressWeight, 0.0f, 1.0f);
+    // [GameHTML] keyguide.thtml:583,591：按键图标 27px，文字左右各 4px，气泡随标签增长。
+    // [GameHTML] keyguide.thtml:583,591: 27px key icon and 4px text margins, with the bubble growing to fit its label.
+    const float labelWidth = ctx.theme->MeasureTextWidth(kg.label, ctx.theme->FormatInteractionKeyguide(), 126.0f);
+            // [GameCSS] templatecommon.css:364,366：图标左移 3px，文字左右各 4px；轮盘同样使用真实内边距。
+            // [GameCSS] templatecommon.css:364,366: the icon shifts 3px left and text has 4px side margins; the wheel uses those real paddings.
+    static constexpr float kIconSize = 27.0f;
+    static constexpr float kIconOffsetX = -3.0f;
+    static constexpr float kTextMargin = 4.0f;
+    static constexpr float kSideWidth = 35.0f;
+    static constexpr float kBubbleHeight = 27.0f;
+    const float contentLeft = std::max(RadialMenu::RadialGuideCenterMinWidth,
+        kIconSize + kIconOffsetX + labelWidth + kTextMargin * 2.0f);
+    // [GameHTML] keyguide.thtml:567,571-573：交互气泡由图标与文字确定宽度，并在轮盘提示组中居中。
+    // [GameHTML] keyguide.thtml:567,571-573: the interaction bubble sizes to its icon and text and centers within its wheel guide group.
+    const float left = kg.bounds.left + std::max(0.0f, (kg.bounds.right - kg.bounds.left - contentLeft) * .5f);
+    const float right = left + contentLeft;
+    const float top = (kg.bounds.top + kg.bounds.bottom) * .5f - kBubbleHeight * .5f;
+    const float bottom = top + RadialMenu::RadialGuideBubbleHeight;
+    // [GameHTML] keyguide.thtml:572-573：中央背景作为动态内容盒，两端各使用独立的 35px 气泡底板。
+    // [GameHTML] keyguide.thtml:572-573: the center background is the content box, with separate 35px sides.
+    // [GameCSS] templatecommon.css:360-363：左右各 35px，中央在两板之间铺放，不与两侧重叠。
+    // [GameCSS] templatecommon.css:360-363: place the center between the two 35px sides without overlap.
+    const float centerLeft = left - kSideWidth;
+    const float centerRight = right + kSideWidth;
+    OverlayAssets& assets = OverlayAssets::Instance();
+    // [GameCSS] templatecommon.css:355,358,356：默认 #1f1f1f，聚焦 #e3e3e3，按下 #f4f4f4。
+    // [GameCSS] templatecommon.css:355,358,356: default #1f1f1f, focus #e3e3e3, pressed #f4f4f4.
+    assets.DrawInteractionBubble(ctx.dc, {centerLeft, top, centerRight, bottom},
+        {centerLeft - kSideWidth, top, centerLeft, bottom},
+        {centerRight, top, centerRight + kSideWidth, bottom}, press > 0.0f, hover);
+    // [GameCSS] templatecommon.css:364,366；keyguide.thtml:581,591：27px 图标、25px 行高与 1px 黑色描边。
+    // [GameCSS] templatecommon.css:364,366; keyguide.thtml:581,591: 27px icon, 25px line height and a 1px black stroke.
+    // [GameCSS] templatecommon.css:364 .interaction-keyguide-group-icon：27px 图标位于中央板内，margin-left:-3px。
+    // [GameCSS] templatecommon.css:364 .interaction-keyguide-group-icon: the 27px icon sits inside the center plate with margin-left:-3px.
+    const float iconLeft = centerLeft + kTextMargin + kIconOffsetX;
+    const D2D1_RECT_F iconRect = {iconLeft, top, iconLeft + kIconSize, bottom};
+    assets.DrawKeyIconRegion(ctx.dc, kg.iconAtlas, kg.iconSrc, iconRect, 1.0f);
+    const D2D1_RECT_F textRect = {iconRect.right + 4.0f, top, iconRect.right + 4.0f + labelWidth, bottom};
+    // [GameCSS] templatecommon.css:356：按下效果改变底板颜色；templatecommon.css:366：文字始终保留 1px 描边。
+    // [GameCSS] templatecommon.css:356 changes the pressed plate color; templatecommon.css:366 keeps the 1px text stroke.
+    ctx.theme->DrawInteractionKeyguideText(ctx.dc, kg.label, textRect);
 }
 
 // 渲染第三层完全自绘页面（由 Mod 完全绘制画布，底部常驻显示返回按键提示）
@@ -2247,8 +2349,8 @@ void RenderVirtualKeyboard(const RenderContext& ctx) {
         }
         if (key.kind == VirtualKeyKind::PreviousCandidatePage || key.kind == VirtualKeyKind::NextCandidatePage ||
             key.kind == VirtualKeyKind::PreviousInputMethodPage || key.kind == VirtualKeyKind::NextInputMethodPage) {
-            // [GameHTML] keyguide.thtml:49-63；[GameCSS] keyguide.css:96：翻页提示使用真实设备图集，禁止用字符模拟按键。
-            // [GameHTML] keyguide.thtml:49-63; [GameCSS] keyguide.css:96: paging hints use the active device's atlas rather than text imitating keys.
+            // [GameHTML] keyguide.thtml:49-63；[GameCSS] templatecommon.css:364：翻页提示使用真实设备图集，禁止用字符模拟按键。
+            // [GameHTML] keyguide.thtml:49-63; [GameCSS] templatecommon.css:364: paging hints use the active device's atlas rather than text imitating keys.
             const bool previous = key.kind == VirtualKeyKind::PreviousCandidatePage || key.kind == VirtualKeyKind::PreviousInputMethodPage;
             const bool gamepad = ctx.device == InputDevice::Gamepad;
             const auto source = gamepad ? PadIconRectForBit(previous ? 8 : 9) : KeyIconRectForVK(previous ? VK_PRIOR : VK_NEXT);
@@ -2259,8 +2361,8 @@ void RenderVirtualKeyboard(const RenderContext& ctx) {
                 (key.bounds.left + key.bounds.right - width) * 0.5f, (key.bounds.top + key.bounds.bottom) * 0.5f,
                 height, 1.0f, nullptr);
         } else if (key.kind == VirtualKeyKind::MoveLeft || key.kind == VirtualKeyKind::MoveRight) {
-            // [GameCSS] keyguide.css:96 的 27px 图标尺度；用户要求用自绘线条替代字体箭头。
-            // [GameCSS] keyguide.css:96 uses 27px icons; user-requested line drawing replaces font arrows.
+            // [GameCSS] templatecommon.css:364 的 27px 图标尺度；用户要求用自绘线条替代字体箭头。
+            // [GameCSS] templatecommon.css:364 uses 27px icons; user-requested line drawing replaces font arrows.
             const float centerX = (key.bounds.left + key.bounds.right) * 0.5f;
             const float centerY = (key.bounds.top + key.bounds.bottom) * 0.5f;
             const float direction = key.kind == VirtualKeyKind::MoveLeft ? -1.0f : 1.0f;
@@ -2269,26 +2371,26 @@ void RenderVirtualKeyboard(const RenderContext& ctx) {
             ctx.dc->DrawLine({centerX + direction * 11, centerY}, {centerX + direction * 4, centerY - 7}, brush, 1.5f);
             ctx.dc->DrawLine({centerX + direction * 11, centerY}, {centerX + direction * 4, centerY + 7}, brush, 1.5f);
         } else if (key.kind == VirtualKeyKind::ToggleIme) {
-            // [GameCSS] keyguide.css:96 的 27px 图标尺度；用户要求多语言入口，地球键展开系统输入法名称列表。
-            // [GameCSS] keyguide.css:96 uses 27px icons; the requested multilingual globe key opens the list of system input method names.
+            // [GameCSS] templatecommon.css:364 的 27px 图标尺度；用户要求多语言入口，地球键展开系统输入法名称列表。
+            // [GameCSS] templatecommon.css:364 uses 27px icons; the requested multilingual globe key opens the list of system input method names.
             const auto center = D2D1::Point2F((key.bounds.left + key.bounds.right) * 0.5f, (key.bounds.top + key.bounds.bottom) * 0.5f);
             ctx.dc->DrawEllipse(D2D1::Ellipse(center, 12, 12), keyText, 1.5f);
             ctx.dc->DrawEllipse(D2D1::Ellipse(center, 5, 12), keyText, 1.5f);
             ctx.dc->DrawLine({center.x - 12, center.y}, {center.x + 12, center.y}, keyText, 1.5f);
         } else if (icon == SpriteId::None) {
-            // [GameCSS] settingsview.css:68 .setting-button-item-name 保留文字留白；系统名称用原生按键提示字号，候选按用户要求左对齐且保留原候选条 8px 留白。
-            // [GameCSS] settingsview.css:68 .setting-button-item-name retains label spacing; system names use native keyguide type, while requested candidates align left with the strip's existing 8px inset.
+            // [GameCSS] settingsview.css:68 .setting-button-item-name 保留文字留白；系统名称用原生按键提示字号，候选在各自的文字框内居中。
+            // [GameCSS] settingsview.css:68 .setting-button-item-name retains label spacing; system names use native keyguide type, while candidates center inside their text boxes.
             auto textBounds = key.bounds;
             auto* format = ctx.theme->FormatValue();
             if (key.kind == VirtualKeyKind::InputMethod) { textBounds.left += 10; textBounds.right -= 10; }
             if (key.kind == VirtualKeyKind::InputMethod) format = ctx.theme->FormatKeyguide();
-            if (key.kind == VirtualKeyKind::Candidate) { textBounds.left += 8; textBounds.right -= 8; format = ctx.theme->FormatValueLeft(); }
+            if (key.kind == VirtualKeyKind::Candidate) { textBounds.left += 8; textBounds.right -= 8; format = ctx.theme->FormatValue(); }
             ctx.dc->PushAxisAlignedClip(key.bounds, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
             ctx.theme->DrawTextShadowed(ctx.dc, key.label, format, textBounds, keyText);
             ctx.dc->PopAxisAlignedClip();
         } else {
-            // [GameCSS] keyguide.css:96,393 参考 27px 图标及 5px 间距，功能名与图标整体居中。
-            // [GameCSS] keyguide.css:96,393 references 27px icons and a 5px gap, centering symbol and function name together.
+            // [GameCSS] templatecommon.css:364 与 keyguide.css:393 参考 27px 图标及 5px 间距，功能名与图标整体居中。
+            // [GameCSS] templatecommon.css:364 and keyguide.css:393 reference 27px icons and a 5px gap, centering symbol and function name together.
             const float width = key.bounds.right - key.bounds.left;
             const float labelW = ctx.theme->MeasureTextWidth(key.label, ctx.theme->FormatKeyguide(), std::max(1.0f, width - 52.0f));
             const float left = (key.bounds.left + key.bounds.right - labelW - 32.0f) * 0.5f;
@@ -2299,8 +2401,8 @@ void RenderVirtualKeyboard(const RenderContext& ctx) {
     }
 }
 
-// [GameCSS] cdcommon_font.css:26 .font-text-minor-white；按用户要求以实际字宽排列，16px 留白沿用候选条，首项可独占可用宽度。
-// [GameCSS] cdcommon_font.css:26 .font-text-minor-white; requested content sizing retains the strip's 16px spacing and lets the first item occupy all available width.
+// [GameCSS] cdcommon_font.css:26 .font-text-minor-white；按用户要求以实际字宽排列，词框包含字宽与两侧留白，首项可独占可用宽度。
+// [GameCSS] cdcommon_font.css:26 .font-text-minor-white; requested content sizing includes measured text and side insets, letting the first item occupy all available width.
 std::vector<ImeCandidateItem> LayoutImeCandidates(const UiTheme& theme, const ImeCandidateSnapshot& candidates,
                                                  float availableWidth, bool numbered, float gap) {
     std::vector<ImeCandidateItem> items;
@@ -2309,8 +2411,15 @@ std::vector<ImeCandidateItem> LayoutImeCandidates(const UiTheme& theme, const Im
     for (std::size_t i = 0; i < candidates.candidates.size(); ++i) {
         auto label = Utf8ToWide(candidates.candidates[i]);
         if (numbered) label = std::to_wstring(i + 1) + L". " + label;
-        const float width = std::ceil(theme.MeasureTextWidth(label, theme.FormatValueLeft(), availableWidth) + 16.0f);
-        items.push_back({std::move(label), width, candidates.pageStart + static_cast<std::uint32_t>(i)});
+        // [GameCSS] cdcommon_font.css:26 .font-text-minor-white；按实际显示标签（含序号）测量宽度。
+        // [GameCSS] cdcommon_font.css:26 .font-text-minor-white; measure the actual displayed label including its index.
+        const float textWidth = std::ceil(theme.MeasureTextWidth(label, theme.FormatValueLeft(), availableWidth));
+        // 容器只包含实际文字和左右留白，词间空隙始终保留；过长的首项裁切到可用宽度。
+        // A container holds the measured word and its side insets, while gaps stay between words; an oversized first item clips at available width.
+        const float inset = numbered ? std::min(8.0f,
+            textWidth > availableWidth ? 0.0f : (availableWidth - textWidth) * 0.5f) : ime::KeyboardCandidateInset();
+        items.push_back({std::move(label), std::min(textWidth + inset * 2.0f, availableWidth), textWidth, inset,
+                         candidates.pageStart + static_cast<std::uint32_t>(i)});
     }
     // 仅在选中项超出可见范围时向后移动起点，不为后续候选压缩前面的长词。
     // Move the start only to reveal the selection; never shrink earlier long candidates to make room for later ones.
@@ -2333,8 +2442,8 @@ std::vector<ImeCandidateItem> LayoutImeCandidates(const UiTheme& theme, const Im
     return items;
 }
 
-// 渲染光标附近的候选条，宽度随内容增长至视口边界。
-// Render the candidate strip near the caret, growing with its contents up to the viewport edge.
+// 渲染光标附近的候选条；每个词在完整可用宽度内从光标侧向左排列，选中项溢出时移动可见起点。
+// Render the candidate strip near the caret; pack words from the caret side into the available width and move the visible start when the selection overflows.
 void RenderImeCandidatePopup(const RenderContext& ctx) {
     ctx.model->imeCandidateHits.clear();
     if (!ctx.model->isEditingText || ctx.model->virtualKeyboard.active) return;
@@ -2345,32 +2454,41 @@ void RenderImeCandidatePopup(const RenderContext& ctx) {
     // [GameCSS] gamecommon.css:9 .fit-all；保留现有视口边缘 24px 安全距离与 30px 候选行高，内容可使用其余全部宽度。
     // [GameCSS] gamecommon.css:9 .fit-all; retain the existing 24px viewport inset and 30px candidate height, allowing contents to use all remaining width.
     const float candH = 30.0f;
-    const auto items = LayoutImeCandidates(*ctx.theme, cand, vp.viewW - 48.0f, true);
+    const float availableWidth = vp.viewW - 48.0f;
+    const float itemGap = ime::KeyboardCandidateGap();
+    auto items = LayoutImeCandidates(*ctx.theme, cand, availableWidth, true, itemGap);
     if (items.empty()) return;
-    float boxW = 0;
+    float boxW = 0.0f;
     for (const auto& item : items) boxW += item.width;
+    if (items.size() > 1) boxW += itemGap * static_cast<float>(items.size() - 1u);
     // [GameCSS] cdcommon.css:95 .builtin_text_caret；沿用光标锚点与 8px 间距，底部空间不足时显示于光标上方。
     // [GameCSS] cdcommon.css:95 .builtin_text_caret; retain the caret anchor and 8px gap, placing the strip above the caret if it would overflow below.
     const float left = std::clamp(ctx.model->imeCaretDesignX - 10.0f, 24.0f, std::max(24.0f, vp.viewW - boxW - 24.0f));
+    // [GameCSS] cdcommon.css:88-92 .builtin_editbox；无页码 & 无外边框，候选的实际容器组成光标旁的条状背景。
+    // [GameCSS] cdcommon.css:88-92 .builtin_editbox; no page count and no outer border, so the actual item containers form the strip beside the caret.
+    const float hitWidth = std::min(boxW, std::max(0.0f, vp.viewW - 24.0f - left));
     float top = ctx.model->imeCaretDesignY + ctx.model->imeCaretDesignH + 8.0f;
     if (top + candH > vp.ContentHeight() - 24.0f)
         top = std::max(24.0f, ctx.model->imeCaretDesignY - candH - 8.0f);
-    const D2D1_RECT_F box{std::floor(left), std::floor(top), std::floor(left) + boxW, std::floor(top) + candH};
+    const D2D1_RECT_F box{std::floor(left), std::floor(top), std::floor(left) + hitWidth, std::floor(top) + candH};
     ctx.dc->FillRectangle(box, ctx.theme->EditBg());
     ctx.dc->PushAxisAlignedClip(box, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
     float x = box.left;
-    for (const auto& item : items) {
-        const D2D1_RECT_F bounds{x, box.top, x + item.width, box.bottom};
+    for (std::size_t i = 0; i < items.size(); ++i) {
+        const auto& item = items[i];
+        // 每个词的容器边界同时是鼠标命中区，文字按各自测量结果在内边距中居中。
+        // Each word's container is also its mouse hit area, with text centered inside its measured side insets.
+        const D2D1_RECT_F bounds{x, box.top, std::min(x + item.width, box.right), box.bottom};
         ctx.model->imeCandidateHits.push_back({bounds, item.index});
         const bool selected = item.index == cand.pageStart + cand.selectedInPage;
         const bool hover = ctx.mouseValid && PointInRect(ctx.mouseX, ctx.mouseY, bounds);
         if (selected || hover) ctx.dc->FillRectangle(bounds, ctx.theme->EditSelection());
-        // [GameCSS] cdcommon_font.css:26,28 正文与选中金色；保留候选条的 8px 左内边距，超长首项只在视口边缘裁切。
-        // [GameCSS] cdcommon_font.css:26,28 normal and selected gold text; retain the strip's 8px left inset and clip an oversized first item only at the viewport edge.
-        const D2D1_RECT_F textBounds{bounds.left + 8.0f, bounds.top, bounds.right - 8.0f, bounds.bottom};
-        ctx.theme->DrawTextShadowed(ctx.dc, item.label, ctx.theme->FormatValueLeft(), textBounds,
+        // [GameCSS] cdcommon_font.css:26,28 正文与选中金色；每个词的文字在其容器内居中，超长首项只在视口边缘裁切。
+        // [GameCSS] cdcommon_font.css:26,28 normal and selected gold text; center each word in its own bounds and clip an oversized first item only at the viewport edge.
+        const D2D1_RECT_F textBounds{bounds.left + item.inset, bounds.top, bounds.right - item.inset, bounds.bottom};
+        ctx.theme->DrawTextShadowed(ctx.dc, item.label, ctx.theme->FormatValue(), textBounds,
                                    selected ? ctx.theme->Gold() : ctx.theme->White());
-        x = bounds.right;
+        x = std::min(box.right, x + item.width + itemGap);
     }
     ctx.dc->PopAxisAlignedClip();
 }
@@ -2495,8 +2613,8 @@ void RenderVirtualGamepad(const RenderContext& ctx) {
                               D2D1::RectF(kr.x, kr.y, kr.x + kr.w, kr.y + kr.h),
                               cx - iconW * 0.5f, cy, iconH, hovered ? 1.0f : 0.88f, nullptr);
             if (btn.leftX || btn.leftY || btn.rightX || btn.rightY) {
-                // [GameCSS] keyguide.css:96 的原生图标尺度；用户要求的摇杆方向以自绘箭头标在图标右上方。
-                // [GameCSS] keyguide.css:96 native icon sizing; mark the requested stick direction with a drawn arrow at the top-right.
+                // [GameCSS] templatecommon.css:364 的原生图标尺度；用户要求的摇杆方向以自绘箭头标在图标右上方。
+                // [GameCSS] templatecommon.css:364 native icon sizing; mark the requested stick direction with a drawn arrow at the top-right.
                 const float dx = (btn.leftX + btn.rightX) > 0 ? 1.0f : (btn.leftX + btn.rightX) < 0 ? -1.0f : 0.0f;
                 const float dy = (btn.leftY + btn.rightY) > 0 ? -1.0f : (btn.leftY + btn.rightY) < 0 ? 1.0f : 0.0f;
                 const D2D1_POINT_2F tip{btn.bounds.right-7+dx*4, btn.bounds.top+7+dy*4};
@@ -2660,8 +2778,8 @@ void RenderFileBrowserModal(const RenderContext& ctx) {
         fakeRow.bounds = e.bounds;
         RenderRowBackground(ctx, fakeRow, sel, hov);
 
-        // [GameCSS] settingsview.css:64 的 25px 留白与 15px 间隔、keyguide.css:96 的 27px 图标与普通模组行完全共用。
-        // [GameCSS] settingsview.css:64 provides 25px inset and 15px spacing; keyguide.css:96 supplies the same 27px icon used by ordinary mod rows.
+        // [GameCSS] settingsview.css:64 的 25px 留白与 15px 间隔、templatecommon.css:364 的 27px 图标与普通模组行完全共用。
+        // [GameCSS] settingsview.css:64 provides 25px inset and 15px spacing; templatecommon.css:364 supplies the same 27px icon used by ordinary mod rows.
         DrawLeadingIcon(ctx, e.bounds, fb.fontPicker ? SpriteId::Function_Font : e.is_dir ? SpriteId::Function_Folder : SpriteId::Function_File);
         const D2D1_RECT_F er = D2D1::RectF(e.bounds.left + RowIconLayout::kTextInset, e.bounds.top, e.bounds.right - 160.0f, e.bounds.bottom);
         // 用户要求文件夹与文件同色；[GameCSS] cdcommon_font.css:10 .font-text-main 的 #f6f0f0。
@@ -2794,8 +2912,8 @@ void RenderDriveModal(const RenderContext& ctx) {
         option.bounds = r;
         const bool highlighted = i == fb.highlightedDrive;
         RenderRowBackground(ctx, option, highlighted, false);
-        // [GameCSS] settingsview.css:64、keyguide.css:96：盘符与文件列表共用 25px 留白、27px 图标和 15px 间距。
-        // [GameCSS] settingsview.css:64, keyguide.css:96: drive and file lists share 25px inset, 27px icons and 15px spacing.
+        // [GameCSS] settingsview.css:64、templatecommon.css:364：盘符与文件列表共用 25px 留白、27px 图标和 15px 间距。
+        // [GameCSS] settingsview.css:64, templatecommon.css:364: drive and file lists share 25px inset, 27px icons and 15px spacing.
         DrawLeadingIcon(ctx, r, SpriteId::Function_Drive);
         ctx.theme->DrawTextShadowed(ctx.dc, Utf8ToWide(fb.drives[i] + "\\"), ctx.theme->FormatValueLeft(),
             {r.left + RowIconLayout::kTextInset, r.top, r.right - 42.0f, r.bottom}, ctx.theme->White());

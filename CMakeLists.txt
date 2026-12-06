@@ -76,6 +76,7 @@ set(CMM_CORE_SOURCES
     src/api/cmm_api_v2.cpp
     src/audio/cmm_ui_audio.cpp
     src/core/cmm_log.cpp
+    src/core/cmm_log_export.cpp
     src/core/cmm_diagnostics.cpp
     src/core/cmm_environment.cpp
     src/core/cmm_mod_log.cpp
@@ -122,6 +123,10 @@ set(CMM_CORE_SOURCES
 
 # 构建为共享库（ASI 插件本质是 DLL）
 # Build as a shared library (an .asi plugin is a DLL)
+add_library(cmm_miniz STATIC third_party/miniz/miniz.c)
+target_include_directories(cmm_miniz SYSTEM PUBLIC third_party/miniz)
+target_compile_definitions(cmm_miniz PUBLIC MINIZ_NO_STDIO MINIZ_NO_ZLIB_COMPATIBLE_NAMES)
+
 add_library(CrimsonModMenu SHARED
     ${MINHOOK_SOURCES}
     ${CMM_CORE_SOURCES}
@@ -144,6 +149,7 @@ target_include_directories(CrimsonModMenu PRIVATE
 # 链接 DirectX / 图形 / 输入 / 系统相关库
 # Link DirectX, graphics, input and system libraries
 target_link_libraries(CrimsonModMenu PRIVATE
+    cmm_miniz
     cmm_libwebpdecoder
     cmm_stb_vorbis
     d3d12
@@ -159,6 +165,7 @@ target_link_libraries(CrimsonModMenu PRIVATE
     bcrypt
     version
     psapi
+    pdh
     gdi32
     user32
     imm32

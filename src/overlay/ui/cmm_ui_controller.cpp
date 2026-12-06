@@ -2,6 +2,8 @@
 // CMM 悬浮菜单 UI 控制器实现：输入处理、布局计算与逐帧渲染调度
 // CMM overlay menu UI controller implementation: input handling, layout computation and per-frame render orchestration
 #include "cmm_ui_controller.h"
+#include "../cmm_overlay_renderer.h"
+#include "../cmm_ime_candidates.h"
 #include "cmm_ui_widgets.h"
 #include "../cmm_font_loader.h"
 #include "../cmm_key_icons.h"
@@ -22,6 +24,12 @@
 #include <filesystem>
 
 namespace cmm::ui {
+
+// 主菜单控制器是候选绘制与测量的唯一主题来源。
+// The main-menu controller is the single theme source for both candidate layout and measurement.
+const UiTheme& UiController::SharedTheme() noexcept {
+    return OverlayRenderer::Instance().Controller().GetTheme();
+}
 
 namespace {
 OverlayAction ShortcutDefaultAction(std::uint32_t code, bool pad) {
@@ -1315,27 +1323,34 @@ void UiController::BuildVirtualKeyboardLayout(const ViewportMetrics& vp) {
     if (hasCandidates && !showInputMethods) {
         // [GameCSS] gamecommon.css:9,33-35 .fit-all/.left/.right/.row；按用户要求候选在键盘内容容器内排列，先扣除翻页按钮及间距。
         // [GameCSS] gamecommon.css:9,33-35 .fit-all/.left/.right/.row; requested candidates stay inside the keyboard content container after reserving paging buttons and gaps.
-        // [GameCSS] keyguide.css:96 .interaction-keyguide-group-icon 的 27px 图标；翻页键适配为两倍工具栏行高的宽度以容纳宽按键图标。
-        // [GameCSS] keyguide.css:96 .interaction-keyguide-group-icon uses 27px icons; paging keys adapt to twice the toolbar height to accommodate wide key icons.
+        // [GameCSS] templatecommon.css:364 .interaction-keyguide-group-icon 的 27px 图标；翻页键适配为两倍工具栏行高的宽度以容纳宽按键图标。
+        // [GameCSS] templatecommon.css:364 .interaction-keyguide-group-icon uses 27px icons; paging keys adapt to twice the toolbar height to accommodate wide key icons.
         const float left = gridLeft;
         const float right = gridLeft + gridW;
+        // IME 写入的按键坐标也会被命中测试读取，统一使用当前视口的设计坐标。
+        // Hit testing also reads IME key coordinates, so use design coordinates consistently in the current viewport.
+        const auto translate = m_model.imeCandidates.visible ? vp.originX / vp.scale : 0.0f;
         const float pageKeyW = toolbarH * 2.0f;
-        const float candidateLeft = left + pageKeyW + gap;
-        const float candidateRight = right - pageKeyW - gap;
+        const float candidateLeft = left + pageKeyW + gap + translate;
+        const float candidateRight = right - pageKeyW - gap + translate;
+        // 按原生整批字宽读取候选，显示前已具备足够数量的词。
+        // Read the native batch by its full measured width before presentation.
+        const auto keyboard = TsfImeManager::Instance().GetSnapshot(true);
+        if (candidates.fromTsf && candidates.canLoadMore && (!candidates.expanded ||
+            !ime::KeyboardCandidatesFit(m_theme, keyboard, candidateRight - candidateLeft, gap)))
+            OverlayInput::Instance().RequestKeyboardCandidates(candidates.revision, candidateRight - candidateLeft);
         auto items = Widgets::LayoutImeCandidates(m_theme, candidates, candidateRight - candidateLeft, false, gap);
-        // [GameCSS] cdcommon_font.css:26 .font-text-minor-white；用户要求键盘候选先按字宽容纳，再均分余量铺满，保留现有 8px 键间距。
-        // [GameCSS] cdcommon_font.css:26 .font-text-minor-white; the requested keyboard candidates fit measured words first, then share spare width while retaining existing 8px key gaps.
+        // [GameCSS] cdcommon_font.css:26 .font-text-minor-white；用户要求每个键盘候选在自己的容器中居中，保留现有 8px 键间距。
+        // [GameCSS] cdcommon_font.css:26 .font-text-minor-white; the requested keyboard candidates center within their own containers while retaining existing 8px key gaps.
         float usedWidth = items.empty() ? 0.0f : gap * static_cast<float>(items.size() - 1);
         for (const auto& item : items) usedWidth += item.width;
         const float spareWidth = std::max(0.0f, candidateRight - candidateLeft - usedWidth);
-        // 补取依据文字的原始宽度，不能被铺满后的宽度阻止；最多多读一个放不下的词以确定停止点。
-        // Refill decisions use original text widths before stretching; at most one word that does not fit is read to determine the stopping point.
-        if (!items.empty() && items.back().index + 1u == candidates.pageStart + candidates.candidates.size() &&
-            candidates.fromTsf && candidates.canLoadMore && spareWidth > gap + 16.0f)
-            OverlayInput::Instance().RequestKeyboardCandidate(candidates.revision);
-        if (!items.empty()) for (auto& item : items) item.width += spareWidth / static_cast<float>(items.size());
+        if (!items.empty()) for (auto& item : items) {
+            item.width += spareWidth / static_cast<float>(items.size());
+            item.inset = std::max(0.0f, (item.width - item.textWidth) * 0.5f);
+        }
         addActionKey(rows, 0, 1, VirtualKeyKind::PreviousCandidatePage, L"");
-        vk.keys.back().bounds = {left, gridTop, left + pageKeyW, gridTop + toolbarH};
+        vk.keys.back().bounds = {left + translate, gridTop, left + pageKeyW + translate, gridTop + toolbarH};
         if (!items.empty()) vk.keys.back().candidateIndex = items.front().index > items.size()
             ? items.front().index - static_cast<std::uint32_t>(items.size()) : 0u;
         float x = candidateLeft;
@@ -1347,7 +1362,7 @@ void UiController::BuildVirtualKeyboardLayout(const ViewportMetrics& vp) {
             x += item.width + gap;
         }
         addActionKey(rows, static_cast<float>(column), 1, VirtualKeyKind::NextCandidatePage, L"");
-        vk.keys.back().bounds = {right - pageKeyW, gridTop, right, gridTop + toolbarH};
+        vk.keys.back().bounds = {right - pageKeyW + translate, gridTop, right + translate, gridTop + toolbarH};
         if (!items.empty()) vk.keys.back().candidateIndex = items.back().index + 1u;
     }
     // 可见候选数随内容变化，布局完成后再夹紧手柄焦点。
@@ -1495,8 +1510,8 @@ void UiController::BuildVirtualGamepadLayout(const ViewportMetrics& vp) {
         return;
     }
 
-    // [GameCSS] keyguide.css:96,304、settingsview.css:64-68：原生图标与独立按钮；按用户要求扩展为完整手柄测试布局。
-    // [GameCSS] keyguide.css:96,304 and settingsview.css:64-68: native icons and independent buttons; expand to the requested complete controller test layout.
+    // [GameCSS] templatecommon.css:364、settingsview.css:64-68：原生图标与独立按钮；按用户要求扩展为完整手柄测试布局。
+    // [GameCSS] templatecommon.css:364 and settingsview.css:64-68: native icons and independent buttons; expand to the requested complete controller test layout.
     const float panelW = 496.0f, panelH = 208.0f;
     const float right = vp.viewW - 44.0f;
     const float bottom = m_model.virtualKeyboard.active && m_model.isEditingText
@@ -2604,7 +2619,7 @@ void UiController::ComputeLayout(const ViewportMetrics& vp, InputDevice dev, con
             // [GameCSS] settingsview.css:60,64：保持53px最小高度与25px留白，说明采用实际字体度量自适应换行。
             // [GameCSS] settingsview.css:60,64: keep the 53px minimum and 25px inset, measuring wrapped descriptions with the actual font.
             const bool whole = row.kind == RowKind::Button && (row.item.presentation & CRIMSON_PRESENTATION_ACTION_ROW);
-            // [GameCSS] settingsview.css:64 与 keyguide.css:96：真实图标与显式空位共用文字缩进，并与绘制宽度一致。
+            // [GameCSS] settingsview.css:64 与 templatecommon.css:364：真实图标与显式空位共用文字缩进，并与绘制宽度一致。
             const float width = Layout::kListWidth - (whole ? 15.0f : Layout::kControlColW + 16.0f) -
                 row.TitleTextInset();
             const auto measure = [&](const std::string& text, IDWriteTextFormat* format) {
@@ -2847,12 +2862,12 @@ void UiController::ComputeLayout(const ViewportMetrics& vp, InputDevice dev, con
         auto& fb = m_model.fileBrowser;
         fb.panelBounds = D2D1::RectF(0.0f, 0.0f, vp.viewW, vp.ContentHeight());
 
-        // [GameCSS] settingsview.css:14,64、keyguide.css:96：沿用导航高度与列表图标中心，按用户要求移除重复盘符按钮。
-        // [GameCSS] settingsview.css:14,64, keyguide.css:96: retain navigation height and list icon alignment, removing the duplicate drive button as requested.
+        // [GameCSS] settingsview.css:14,64、templatecommon.css:364：沿用导航高度与列表图标中心，按用户要求移除重复盘符按钮。
+        // [GameCSS] settingsview.css:14,64, templatecommon.css:364: retain navigation height and list icon alignment, removing the duplicate drive button as requested.
         const float headerTop = Layout::kTabbarTop;
         const float headerH = Layout::kTabbarHeight;
-        // [GameCSS] settingsview.css:68 .setting-button-item-name 的 25px 左留白与 keyguide.css:96 的 27px 图标；用户要求返回在前并对齐列表图标中心。
-        // [GameCSS] settingsview.css:68 .setting-button-item-name supplies 25px left spacing and keyguide.css:96 uses 27px icons; requested back-first layout aligns with list icon centers.
+        // [GameCSS] settingsview.css:68 .setting-button-item-name 的 25px 左留白与 templatecommon.css:364 的 27px 图标；用户要求返回在前并对齐列表图标中心。
+        // [GameCSS] settingsview.css:68 .setting-button-item-name supplies 25px left spacing and templatecommon.css:364 uses 27px icons; requested back-first layout aligns with list icon centers.
         const float iconCenterX = Layout::kListLeft + 25.0f + 27.0f * 0.5f;
         fb.upBtnBounds = {iconCenterX - headerH * 0.5f, headerTop, iconCenterX + headerH * 0.5f, headerTop + headerH};
         // [GameCSS] cdcommon.css:88-92 .builtin_editbox；用户要求可编辑路径，沿用文件名框的 14px 横向和 2px 纵向内边距。
@@ -4275,6 +4290,13 @@ bool UiController::RenderFrame(ID2D1RenderTarget* dc, float screenWidth, float s
     }
     RebuildModel(currentLanguage);
     ComputeLayout(vp, dev, currentLanguage);
+
+    // 记录当前显示的模组与页签：宿主诊断页只在自身可见时按秒采样占用曲线。
+    // Record the displayed mod and tab so the host diagnostics page samples its usage curves only while it is visible.
+    ModRegistry::Instance().SetVisibleTab(
+        m_model.inDetail ? m_model.activeModId : std::string{},
+        m_model.inDetail && m_model.activeTabIndex < m_model.tabs.size()
+            ? m_model.tabs[m_model.activeTabIndex].tab_key : std::string{});
 
     bool closeRequested = false;
     bool hadActions = false;

@@ -252,6 +252,9 @@ struct ModLogChannel {
     std::uint64_t dropped_lines = 0;
     std::wstring file_path;
     HANDLE file_handle = INVALID_HANDLE_VALUE;
+    // 仅日志线程访问，成功写入后提升，供查看器跳过无变化的文件。
+    // Writer-only generation advances after successful writes so viewers can skip unchanged files.
+    std::uint64_t revision = 0;
 };
 
 #ifdef CMM_UNIT_TESTS
@@ -444,7 +447,8 @@ bool ModLogStore::Log(const char* mod_id, CrimsonLogLevel level, const char* cat
 #endif
         if (OpenChannel(*channel, maxFiles)) {
             DWORD written = 0;
-            WriteFile(channel->file_handle, line.data(), static_cast<DWORD>(line.size()), &written, nullptr);
+            if (WriteFile(channel->file_handle, line.data(), static_cast<DWORD>(line.size()), &written, nullptr) && written)
+                ++channel->revision;
             if (flags & CRIMSON_MOD_LOG_FLUSH_IMMEDIATELY) FlushFileBuffers(channel->file_handle);
         }
         // 宿主镜像日志同样在后台写，调用线程不会等待另一条磁盘路径。
@@ -492,6 +496,106 @@ std::uint32_t ModLogStore::CopyLogPath(const char* mod_id, char* out_path_utf8, 
     const auto needed = static_cast<std::uint32_t>(utf8.size() + 1);
     if (out_path_utf8 && capacity >= needed) std::memcpy(out_path_utf8, utf8.c_str(), needed);
     return needed;
+}
+
+int ModLogStore::Read(const char* mod_id, const char* file_name, std::uint32_t maximum,
+                      char* output, std::uint32_t capacity, std::uint32_t* bytes,
+                      std::uint64_t* revision) {
+    if (bytes) *bytes = 0;
+    if (output && capacity) *output = '\0';
+    if (!mod_id || !SafeModId(mod_id) || !maximum || maximum > 8u * 1024u * 1024u) return 0;
+    const std::string name = file_name ? file_name : "";
+    const std::string prefix = std::string(mod_id) + "-";
+    if (!name.empty() && (name.find_first_of("\\/:") != std::string::npos ||
+        !name.starts_with(prefix) || !name.ends_with(".log"))) return 0;
+    struct Result { int status = 0; std::string text; std::uint64_t generation = 0; };
+    const auto previous = revision ? *revision : UINT64_MAX;
+    auto& state = State();
+    std::future<Result> done;
+    {
+        std::lock_guard lock(state.mutex);
+        if (state.stopping) return 0;
+        const auto found = state.channels.find(mod_id);
+        const auto channel = found == state.channels.end() ? nullptr : found->second;
+        const auto root = state.custom_root_dir;
+        const std::string id(mod_id);
+        done = QueueResultLocked<Result>(state, [channel, root, id, name, maximum, previous] {
+            Result result;
+            if (name.empty()) {
+                result.generation = channel ? channel->revision : 0;
+                if (previous == result.generation) { result.status = 2; return result; }
+                if (!channel || channel->file_path.empty()) { result.status = 1; return result; }
+            }
+            const std::wstring path = name.empty() ? channel->file_path :
+                (root.empty() ? DefaultManagedLogRoot() : root) + L"\\" + Utf8ToWide(id) + L"\\" + Utf8ToWide(name);
+            HANDLE file = CreateFileW(path.c_str(), GENERIC_READ,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (file == INVALID_HANDLE_VALUE) return result;
+            LARGE_INTEGER length{};
+            if (GetFileSizeEx(file, &length) && length.QuadPart >= 0) {
+                LARGE_INTEGER offset{};
+                offset.QuadPart = std::max<LONGLONG>(0, length.QuadPart - maximum);
+                if (SetFilePointerEx(file, offset, nullptr, FILE_BEGIN)) {
+                    result.text.resize(static_cast<size_t>(length.QuadPart - offset.QuadPart));
+                    DWORD read = 0;
+                    result.status = result.text.empty() ||
+                        (ReadFile(file, result.text.data(), static_cast<DWORD>(result.text.size()), &read, nullptr) && read == result.text.size());
+                    // 尾部从完整行开始，避免截断 UTF-8 字符或半条记录。
+                    // Start a clipped tail on a full line to avoid broken UTF-8 or partial records.
+                    if (offset.QuadPart && !result.text.empty()) {
+                        const auto newline = result.text.find('\n');
+                        if (newline != std::string::npos) result.text.erase(0, newline + 1);
+                    }
+                }
+            }
+            CloseHandle(file);
+            return result;
+        });
+    }
+    const auto result = done.get();
+    if (!result.status) return 0;
+    if (bytes) *bytes = static_cast<std::uint32_t>(result.text.size());
+    if (result.status == 2) return 2;
+    if (!output || capacity <= result.text.size()) return -1;
+    std::memcpy(output, result.text.c_str(), result.text.size() + 1);
+    if (revision) *revision = result.generation;
+    return 1;
+}
+
+int ModLogStore::Visit(const char* mod_id, CrimsonModLogVisitFn visitor, void* context) {
+    if (!mod_id || !SafeModId(mod_id) || !visitor) return 0;
+    struct Entry { std::string name; std::uint64_t bytes; bool current; };
+    auto& state = State();
+    std::future<std::vector<Entry>> done;
+    {
+        std::lock_guard lock(state.mutex);
+        if (state.stopping) return 0;
+        const auto found = state.channels.find(mod_id);
+        const auto channel = found == state.channels.end() ? nullptr : found->second;
+        const auto root = state.custom_root_dir;
+        const std::string id(mod_id);
+        done = QueueResultLocked<std::vector<Entry>>(state, [channel, root, id] {
+            std::vector<Entry> entries;
+            const auto directory = (root.empty() ? DefaultManagedLogRoot() : root) + L"\\" + Utf8ToWide(id) + L"\\";
+            WIN32_FIND_DATAW data{};
+            HANDLE search = FindFirstFileW((directory + Utf8ToWide(id) + L"-*.log").c_str(), &data);
+            if (search == INVALID_HANDLE_VALUE) return entries;
+            do {
+                if (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+                entries.push_back({WideToUtf8(data.cFileName),
+                    (static_cast<std::uint64_t>(data.nFileSizeHigh) << 32) | data.nFileSizeLow,
+                    channel && channel->file_path == directory + data.cFileName});
+            } while (entries.size() < 1000 && FindNextFileW(search, &data));
+            FindClose(search);
+            std::sort(entries.begin(), entries.end(), [](const auto& a, const auto& b) { return a.name > b.name; });
+            return entries;
+        });
+    }
+    // 用户回调在调用线程执行，避免嵌套日志读取等待同一工作线程。
+    // Invoke client callbacks on the caller so nested log reads never wait on the same worker.
+    for (const auto& entry : done.get())
+        if (!visitor(entry.name.c_str(), entry.bytes, entry.current ? 1 : 0, context)) break;
+    return 1;
 }
 
 void ModLogStore::CloseMod(const std::string& mod_id) {

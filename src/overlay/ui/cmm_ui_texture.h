@@ -144,4 +144,57 @@ inline bool ComposeMaskedLayer(const UiTexturePixels& source, bool tile,
     return true;
 }
 
+// [GameCSS] templatecommon.css:360-363 .interaction-keyguide-set-bg-center, -left, -right：中央图按目标宽度铺放，左右底板各按 35×27px 适配；
+// [GameCSS] templatecommon.css:360-363 .interaction-keyguide-set-bg-center, -left, -right: stretch the center and fit each side into 35x27px;
+// [GameCSS] templatecommon.css:355 .interaction-keyguide-set-bg：真实 alpha 作为遮罩，body 颜色由 multiply 预先生成。
+// [GameCSS] templatecommon.css:355 .interaction-keyguide-set-bg: the real alpha masks the body color already produced by multiply.
+inline bool StretchInteractionBubbleLayer(const UiTexturePixels& source, UINT width, UINT height,
+                                           UiTexturePixels& output) {
+    output = {};
+    if (!source.width || !source.height || !width || !height) return false;
+    output.width = width;
+    output.height = height;
+    output.bgra.assign(std::size_t(width) * height * 4, 0);
+    // 双线性取样以像素中心对齐，中心与两角使用相同的游戏 UV。
+    // Bilinear sampling aligns on pixel centers so the center and both corners preserve the game's source UVs.
+    const auto sample = [](float value, UINT sourceSize, UINT targetSize) {
+        const float sourcePixel = (value + .5f) * static_cast<float>(sourceSize) /
+                                  static_cast<float>(targetSize) - .5f;
+        const float clamped = std::clamp(sourcePixel, 0.0f, static_cast<float>(sourceSize - 1));
+        const UINT low = static_cast<UINT>(std::floor(clamped));
+        return std::pair<UINT, UINT>{low, std::min(low + 1, sourceSize - 1)};
+    };
+    for (UINT y = 0; y < height; ++y) {
+        const auto [y0, y1] = sample(static_cast<float>(y), source.height, height);
+        const float fy = height > 1 ? std::clamp(
+            (static_cast<float>(y) + .5f) * static_cast<float>(source.height) /
+                static_cast<float>(height) - .5f, 0.0f,
+            static_cast<float>(source.height - 1)) - static_cast<float>(y0) : 0.0f;
+        for (UINT x = 0; x < width; ++x) {
+            const auto [x0, x1] = sample(static_cast<float>(x), source.width, width);
+            const float fx = width > 1 ? std::clamp(
+                (static_cast<float>(x) + .5f) * static_cast<float>(source.width) /
+                    static_cast<float>(width) - .5f, 0.0f,
+                static_cast<float>(source.width - 1)) - static_cast<float>(x0) : 0.0f;
+            const auto index = [&](UINT sx, UINT sy) {
+                return (std::size_t(sy) * source.width + sx) * 4;
+            };
+            const std::size_t topLeft = index(x0, y0);
+            const std::size_t topRight = index(x1, y0);
+            const std::size_t bottomLeft = index(x0, y1);
+            const std::size_t bottomRight = index(x1, y1);
+            const std::size_t destination = (std::size_t(y) * width + x) * 4;
+            for (int channel = 0; channel < 4; ++channel) {
+                const float top = source.bgra[topLeft + channel] * (1.0f - fx) +
+                                  source.bgra[topRight + channel] * fx;
+                const float bottom = source.bgra[bottomLeft + channel] * (1.0f - fx) +
+                                     source.bgra[bottomRight + channel] * fx;
+                output.bgra[destination + channel] = static_cast<std::uint8_t>(
+                    std::lround(top * (1.0f - fy) + bottom * fy));
+            }
+        }
+    }
+    return true;
+}
+
 }

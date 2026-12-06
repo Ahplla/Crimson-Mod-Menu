@@ -94,4 +94,19 @@ bool HostManagedFolderPath(std::wstring* out_dir);
 bool HostManagedFilePath(const char* relative, std::wstring* out_path);
 bool HostManagedImportLegacy(const char* source_path, const char* target_relative, bool overwrite);
 
+// 通用 INI 文档与原子更新；事务参数为借用句柄，release 不会提前销毁它们。
+// Generic INI documents and atomic updates; transaction arguments are borrowed handles that release cannot destroy early.
+CrimsonIniHandle ModIniParse(const void* data, std::uint32_t bytes);
+void ModIniRelease(CrimsonIniHandle handle);
+std::int64_t ModIniGet(CrimsonIniHandle handle, const char* section, const char* key, char* output, std::uint32_t capacity);
+int ModIniVisit(CrimsonIniHandle handle, CrimsonIniVisitFn visit, void* context);
+int ModIniSet(CrimsonIniHandle handle, const char* section, const char* key, const char* value);
+int ModIniAppend(CrimsonIniHandle handle, const char* text, std::uint32_t bytes);
+std::int64_t ModIniCopyText(CrimsonIniHandle handle, char* output, std::uint32_t capacity);
+// 返回 -1 为现有编码无效、0 为操作失败、1 为未变化、2 为已提交；只有 output 可修改，空回调原子恢复模板。
+// Return -1 for invalid existing encoding, 0 on failure, 1 when unchanged or 2 after commit; only output is writable, and a null callback atomically restores the template.
+int ModIniUpdate(const char* mod_id, const char* relative, const char* template_utf8,
+    std::uint32_t template_bytes, CrimsonIniUpdateFn update, void* context);
+bool ModFileCopy(const std::string& mod_id, const char* source_relative, const char* target_relative, bool overwrite);
+
 } // namespace cmm

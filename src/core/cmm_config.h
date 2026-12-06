@@ -64,9 +64,9 @@ struct HostConfig {
     bool        toasts_enabled = true;
     bool        auto_save         = false;       // 默认关闭“自动保存”：修改与保存分离，退出前弹窗询问是否保存
                                                  // Auto-save off by default: edits and saves are separated, prompt before exit
-    // 性能诊断默认关闭：关闭时渲染循环不取时钟、不做统计，开销为零。
-    // Performance diagnostics are off by default: when disabled the render loop reads no clock and samples nothing
-    bool        diagnostics_enabled = false;
+    // 性能诊断默认开启：关闭后该页签整体隐藏且渲染循环不再取时钟。
+    // Performance diagnostics are enabled by default; when disabled, the tab is hidden and the render loop stops reading the clock.
+    bool        diagnostics_enabled = true;
     // 诊断聚合写盘周期，默认 60 秒，允许 10 到 600 秒。
     // Aggregation period for diagnostics output, 60 seconds by default, valid from 10 through 600 seconds
     unsigned    diagnostics_period_seconds = 60;

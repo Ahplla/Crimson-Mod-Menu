@@ -12,12 +12,15 @@
 #include <cstdio>
 #include <cstring>
 #include <limits>
+#include <atomic>
+#include <tuple>
 
 namespace cmm {
 
 namespace {
 
 bool EnsureNestedDirectory(const std::wstring& path);
+std::recursive_mutex g_iniTransactionMutex;
 
 // 设置文件上限 16 MB；更大的文件视为无法读取，保持原样。
 // Settings files are capped at 16 MB; larger files count as unreadable and stay untouched.
@@ -44,8 +47,39 @@ struct StoredLine {
 
 struct StoredDocument {
     std::vector<StoredLine> lines;
+    bool literal_values = false;
+    bool fold_names = false;
 
-    void Parse(std::string_view text) {
+    bool Equal(std::string_view left, std::string_view right) const {
+        if (left == right) return true;
+        if (!fold_names) return false;
+        const auto ascii = [](std::string_view value) {
+            return std::all_of(value.begin(), value.end(), [](unsigned char c) { return c < 128; });
+        };
+        if (ascii(left) && ascii(right)) {
+            if (left.size() != right.size()) return false;
+            for (std::size_t i = 0; i < left.size(); ++i) {
+                const auto lower = [](char c) { return c >= 'A' && c <= 'Z' ? c + ('a' - 'A') : c; };
+                if (lower(left[i]) != lower(right[i])) return false;
+            }
+            return true;
+        }
+        const auto widen = [](std::string_view value) {
+            const int length = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
+                value.data(), static_cast<int>(value.size()), nullptr, 0);
+            std::wstring wide(static_cast<std::size_t>(std::max(0, length)), L'\0');
+            if (length) MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, value.data(),
+                static_cast<int>(value.size()), wide.data(), length);
+            return wide;
+        };
+        const auto a = widen(left), b = widen(right);
+        return CompareStringOrdinal(a.data(), static_cast<int>(a.size()),
+            b.data(), static_cast<int>(b.size()), TRUE) == CSTR_EQUAL;
+    }
+
+    void Parse(std::string_view text, bool literal = false, bool fold = false) {
+        literal_values = literal;
+        fold_names = fold;
         lines.clear();
         std::string section;
         std::size_t cursor = 0;
@@ -62,8 +96,11 @@ struct StoredDocument {
                 section = std::string(Trim(trimmed.substr(1, trimmed.size() - 2)));
                 lines.push_back({StoredLine::Kind::Section, std::string(line), section, {}, {}});
             } else if (const auto eq = trimmed.find('='); eq != std::string_view::npos) {
-                lines.push_back({StoredLine::Kind::KeyValue, {}, section,
-                    std::string(Trim(trimmed.substr(0, eq))), std::string(Trim(trimmed.substr(eq + 1)))});
+                const auto raw_eq = line.find('=');
+                lines.push_back({StoredLine::Kind::KeyValue,
+                    literal_values ? std::string(line.substr(0, raw_eq + 1)) : std::string{}, section,
+                    std::string(Trim(trimmed.substr(0, eq))),
+                    std::string(literal_values ? line.substr(raw_eq + 1) : Trim(trimmed.substr(eq + 1)))});
             } else {
                 lines.push_back({StoredLine::Kind::Raw, std::string(line), section, {}, {}});
             }
@@ -72,7 +109,7 @@ struct StoredDocument {
 
     const std::string* Find(std::string_view section, std::string_view key) const {
         for (const auto& l : lines)
-            if (l.kind == StoredLine::Kind::KeyValue && l.section == section && l.key == key) return &l.value;
+            if (l.kind == StoredLine::Kind::KeyValue && Equal(l.section, section) && Equal(l.key, key)) return &l.value;
         return nullptr;
     }
 
@@ -80,11 +117,11 @@ struct StoredDocument {
         std::size_t last = SIZE_MAX;
         for (std::size_t i = 0; i < lines.size(); ++i) {
             auto& l = lines[i];
-            if (l.section != section) continue;
+            if (!Equal(l.section, section)) continue;
             if (l.kind == StoredLine::Kind::Section) last = i;
             else if (l.kind == StoredLine::Kind::KeyValue) {
                 last = i;
-                if (l.key == key) { l.value = std::move(value); return; }
+                if (Equal(l.key, key)) { l.value = std::move(value); return; }
             }
         }
         StoredLine kv{StoredLine::Kind::KeyValue, {}, section, key, std::move(value)};
@@ -107,7 +144,7 @@ struct StoredDocument {
     std::string Serialize() const {
         std::string out;
         for (const auto& l : lines) {
-            if (l.kind == StoredLine::Kind::KeyValue) out += l.key + "=" + l.value;
+            if (l.kind == StoredLine::Kind::KeyValue) out += (l.raw.empty() ? l.key + "=" : l.raw) + l.value;
             else if (l.kind == StoredLine::Kind::Section) out += "[" + l.section + "]";
             else out += l.raw;
             out += "\r\n";
@@ -148,7 +185,30 @@ ReadResult ReadStoredFile(const std::wstring& path, std::string& text) {
     return ValidUtf8(text) ? ReadResult::Loaded : ReadResult::Unreadable;
 }
 
+// 旧文件与版本备份都先完整复制到临时文件，失败时不能留下貌似成功的目标。
+// Legacy files and version backups are copied to a temporary file first so failure cannot leave a seemingly valid target.
+bool CopyFileAtomically(const std::wstring& source, const std::wstring& target, bool overwrite) {
+    if (source == target) return false;
+    std::lock_guard<std::recursive_mutex> transaction(g_iniTransactionMutex);
+    const DWORD attributes = GetFileAttributesW(target.c_str());
+    if (!overwrite && attributes != INVALID_FILE_ATTRIBUTES) return !(attributes & FILE_ATTRIBUTE_DIRECTORY);
+    const std::wstring temporary = target + L".copy.tmp";
+    if (!CopyFileW(source.c_str(), temporary.c_str(), FALSE)) {
+        const DWORD error = GetLastError();
+        DeleteFileW(temporary.c_str());
+        SetLastError(error);
+        return false;
+    }
+    const DWORD flags = MOVEFILE_WRITE_THROUGH | (overwrite ? MOVEFILE_REPLACE_EXISTING : 0);
+    if (MoveFileExW(temporary.c_str(), target.c_str(), flags)) return true;
+    const DWORD error = GetLastError();
+    DeleteFileW(temporary.c_str());
+    SetLastError(error);
+    return false;
+}
+
 bool WriteFileAtomically(const std::wstring& path, const std::string& content) {
+    std::lock_guard<std::recursive_mutex> transaction(g_iniTransactionMutex);
     const std::wstring tempPath = path + L".tmp";
     const HANDLE file = CreateFileW(tempPath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (file == INVALID_HANDLE_VALUE) {
@@ -466,6 +526,7 @@ std::unordered_map<std::string, OwnedSettingValue> ModPersistenceStore::GetTabVa
 bool ModPersistenceStore::Save(const std::string& mod_id, const std::vector<StoredEntry>& entries,
                                const std::vector<std::string>& cleared_tabs) {
     if (!SafeModId(mod_id)) return false;
+    std::lock_guard<std::recursive_mutex> transaction(g_iniTransactionMutex);
     std::lock_guard lock(m_mutex);
     const auto dir = m_directory.empty() ? DefaultDirectory() : m_directory;
     if (dir.empty()) return false;
@@ -745,11 +806,7 @@ bool ModFileImportLegacy(const std::string& mod_id, const char* source_path, con
     if (source.empty()) return false;
     std::wstring target;
     if (!ModFilePath(mod_id, target_relative, &target)) return false;
-    if (GetFileAttributesW(target.c_str()) != INVALID_FILE_ATTRIBUTES) {
-        if (!overwrite) return true;
-        return CopyFileW(source.c_str(), target.c_str(), FALSE) != 0;
-    }
-    return CopyFileW(source.c_str(), target.c_str(), TRUE) != 0;
+    return CopyFileAtomically(source, target, overwrite);
 }
 
 // 宿主自身文件托管：目录名固定为宿主模块名，与各模组目录并列，宿主因此和自己注册的模组走同一套接口
@@ -796,6 +853,210 @@ bool HostManagedImportLegacy(const char* source_path, const char* target_relativ
     if (!CopyFileW(source.c_str(), target.c_str(), TRUE)) return false;
     DeleteFileW(source.c_str());
     return true;
+}
+
+namespace {
+
+// 通用文档与磁盘事务只在工作线程使用，借用句柄在事务结束后统一销毁。
+// Generic documents and disk transactions are worker-only; borrowed handles are destroyed when the transaction ends.
+struct ManagedIniDocument {
+    std::recursive_mutex mutex;
+    StoredDocument document;
+    bool borrowed = false;
+    bool writable = true;
+};
+std::mutex g_iniDocumentsMutex;
+std::unordered_map<CrimsonIniHandle, std::shared_ptr<ManagedIniDocument>> g_iniDocuments;
+std::atomic<CrimsonIniHandle> g_nextIniDocument{1};
+std::shared_ptr<ManagedIniDocument> FindIni(CrimsonIniHandle handle) {
+    std::lock_guard<std::mutex> lock(g_iniDocumentsMutex);
+    const auto found = g_iniDocuments.find(handle);
+    return found == g_iniDocuments.end() ? nullptr : found->second;
+}
+
+bool DecodeIniBytes(const void* data, std::uint32_t size, std::string* output) {
+    if (!output || (!data && size) || size > kMaxStoredFileBytes) return false;
+    const auto* bytes = static_cast<const unsigned char*>(data);
+    if (size >= 2 && bytes[0] == 0xff && bytes[1] == 0xfe) {
+        if ((size - 2) % sizeof(wchar_t)) return false;
+        std::wstring wide((size - 2) / sizeof(wchar_t), L'\0');
+        if (!wide.empty()) std::memcpy(wide.data(), bytes + 2, size - 2);
+        if (wide.empty()) { output->clear(); return true; }
+        const int count = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS,
+            wide.data(), static_cast<int>(wide.size()), nullptr, 0, nullptr, nullptr);
+        if (count <= 0) return false;
+        output->resize(count);
+        return WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, wide.data(),
+            static_cast<int>(wide.size()), output->data(), count, nullptr, nullptr) == count &&
+            output->find('\0') == std::string::npos;
+    }
+    const std::size_t offset = size >= 3 && bytes[0] == 0xef && bytes[1] == 0xbb && bytes[2] == 0xbf ? 3 : 0;
+    output->assign(size ? reinterpret_cast<const char*>(bytes + offset) : "", size - offset);
+    return ValidUtf8(*output) && output->find('\0') == std::string::npos;
+}
+
+CrimsonIniHandle AddIni(std::string_view text, bool borrowed = false, bool writable = true) {
+    auto document = std::make_shared<ManagedIniDocument>();
+    document->document.Parse(text, true, true);
+    document->borrowed = borrowed;
+    document->writable = writable;
+    std::lock_guard<std::mutex> lock(g_iniDocumentsMutex);
+    if (g_iniDocuments.size() >= 1024) return 0;
+    const CrimsonIniHandle handle = g_nextIniDocument.fetch_add(1);
+    if (!handle) return 0;
+    g_iniDocuments.emplace(handle, std::move(document));
+    return handle;
+}
+
+std::int64_t CopyIniString(std::string_view value, char* output, std::uint32_t capacity) {
+    if (value.size() >= UINT32_MAX) return -1;
+    if (output && capacity > value.size()) {
+        if (!value.empty()) std::memcpy(output, value.data(), value.size());
+        output[value.size()] = '\0';
+    } else if (output && capacity) {
+        output[0] = '\0';
+    }
+    return static_cast<std::int64_t>(value.size() + 1);
+}
+
+bool IniNameValid(const char* value) {
+    if (!value || !*value) return false;
+    const std::string_view text(value);
+    return text.size() <= 4096 && ValidUtf8(text) &&
+        text.find_first_of("\r\n=[]") == std::string_view::npos;
+}
+
+} // namespace
+
+CrimsonIniHandle ModIniParse(const void* data, std::uint32_t bytes) {
+    std::string text;
+    return DecodeIniBytes(data, bytes, &text) ? AddIni(text) : 0;
+}
+
+void ModIniRelease(CrimsonIniHandle handle) {
+    std::lock_guard<std::mutex> lock(g_iniDocumentsMutex);
+    const auto found = g_iniDocuments.find(handle);
+    if (found != g_iniDocuments.end() && !found->second->borrowed) g_iniDocuments.erase(found);
+}
+
+std::int64_t ModIniGet(CrimsonIniHandle handle, const char* section, const char* key,
+    char* output, std::uint32_t capacity) {
+    const auto document = FindIni(handle);
+    if (!document || !section || !key) return -1;
+    std::lock_guard<std::recursive_mutex> lock(document->mutex);
+    const auto* value = document->document.Find(section, key);
+    return value ? CopyIniString(*value, output, capacity) : -1;
+}
+
+int ModIniVisit(CrimsonIniHandle handle, CrimsonIniVisitFn visit, void* context) {
+    const auto document = FindIni(handle);
+    if (!document || !visit) return 0;
+    std::vector<StoredLine> lines;
+    {
+        std::lock_guard<std::recursive_mutex> lock(document->mutex);
+        lines = document->document.lines;
+    }
+    for (const auto& line : lines)
+        if (line.kind == StoredLine::Kind::KeyValue)
+            visit(line.section.c_str(), line.key.c_str(), line.value.c_str(), context);
+    return 1;
+}
+
+int ModIniSet(CrimsonIniHandle handle, const char* section, const char* key, const char* value) {
+    const auto document = FindIni(handle);
+    if (!document || !document->writable || !IniNameValid(section) || !IniNameValid(key) || !value) return 0;
+    const std::string_view text(value);
+    if (text.size() > kMaxStoredFileBytes || text.find_first_of("\r\n") != std::string_view::npos || !ValidUtf8(text)) return 0;
+    std::lock_guard<std::recursive_mutex> lock(document->mutex);
+    if (document->document.Serialize().size() + text.size() + std::strlen(section) + std::strlen(key) > kMaxStoredFileBytes) return 0;
+    document->document.Set(section, key, std::string(text));
+    return 1;
+}
+
+int ModIniAppend(CrimsonIniHandle handle, const char* text, std::uint32_t bytes) {
+    const auto document = FindIni(handle);
+    std::string decoded;
+    if (!document || !document->writable || !DecodeIniBytes(text, bytes, &decoded)) return 0;
+    std::lock_guard<std::recursive_mutex> lock(document->mutex);
+    std::string combined = document->document.Serialize();
+    if (combined.size() + decoded.size() + 2 > kMaxStoredFileBytes) return 0;
+    if (!combined.empty() && !decoded.empty()) combined += "\r\n";
+    combined += decoded;
+    document->document.Parse(combined, true, true);
+    return 1;
+}
+
+std::int64_t ModIniCopyText(CrimsonIniHandle handle, char* output, std::uint32_t capacity) {
+    const auto document = FindIni(handle);
+    if (!document) return -1;
+    std::lock_guard<std::recursive_mutex> lock(document->mutex);
+    return CopyIniString(document->document.Serialize(), output, capacity);
+}
+
+int ModIniUpdate(const char* mod_id, const char* relative, const char* template_utf8,
+    std::uint32_t template_bytes, CrimsonIniUpdateFn update, void* context) {
+    if (!mod_id || !relative) return 0;
+    std::string defaults;
+    if (!DecodeIniBytes(template_utf8, template_bytes, &defaults)) return 0;
+    std::wstring path;
+    if (!ModFilePath(mod_id, relative, &path)) return 0;
+    std::lock_guard<std::recursive_mutex> transaction(g_iniTransactionMutex);
+    // 显式恢复默认同样先完整写临时文件，提交失败保留原文件。
+    // An explicit reset writes a complete temporary file first and preserves the original if commit fails.
+    if (!update) return WriteFileAtomically(path, defaults) ? 2 : 0;
+    // 先读完整原文，未知编码或读取失败时不创建默认文件覆盖玩家数据。
+    // Read the entire source first; unknown encodings or read failures never replace player data with defaults.
+    std::string existing;
+    const HANDLE file = CreateFileW(path.c_str(), GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    bool missing = false;
+    if (file == INVALID_HANDLE_VALUE) {
+        const DWORD error = GetLastError();
+        if (error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND) return 0;
+        missing = true;
+        existing = defaults;
+    } else {
+        struct Close { HANDLE value; ~Close() { CloseHandle(value); } } close{file};
+        LARGE_INTEGER size{};
+        if (!GetFileSizeEx(file, &size) || size.QuadPart < 0) return 0;
+        if (size.QuadPart > static_cast<LONGLONG>(kMaxStoredFileBytes)) return -1;
+        std::string bytes(static_cast<std::size_t>(size.QuadPart), '\0');
+        std::size_t offset = 0;
+        while (offset < bytes.size()) {
+            DWORD count = 0;
+            if (!ReadFile(file, bytes.data() + offset, static_cast<DWORD>(bytes.size() - offset), &count, nullptr) || !count) return 0;
+            offset += count;
+        }
+        if (!DecodeIniBytes(bytes.data(), static_cast<std::uint32_t>(bytes.size()), &existing)) return -1;
+    }
+    std::array<CrimsonIniHandle, 3> handles{};
+    struct ReleaseBorrowed {
+        const std::array<CrimsonIniHandle, 3>& handles;
+        ~ReleaseBorrowed() {
+            std::lock_guard<std::mutex> lock(g_iniDocumentsMutex);
+            for (const auto handle : handles) g_iniDocuments.erase(handle);
+        }
+    } release{handles};
+    handles[0] = AddIni(existing, true, false);
+    handles[1] = AddIni(defaults, true, false);
+    handles[2] = AddIni(defaults, true, true);
+    if (!handles[0] || !handles[1] || !handles[2] || update(handles[0], handles[1], handles[2], context) <= 0) return 0;
+    const auto result = FindIni(handles[2]);
+    if (!result) return 0;
+    std::string merged;
+    {
+        std::lock_guard<std::recursive_mutex> lock(result->mutex);
+        merged = result->document.Serialize();
+    }
+    if (merged.size() > kMaxStoredFileBytes) return 0;
+    if (!missing && merged == existing) return 1;
+    return WriteFileAtomically(path, merged) ? 2 : 0;
+}
+
+bool ModFileCopy(const std::string& mod_id, const char* source_relative, const char* target_relative, bool overwrite) {
+    std::wstring source, target;
+    if (!ModFilePath(mod_id, source_relative, &source) || !ModFilePath(mod_id, target_relative, &target) || source == target) return false;
+    return CopyFileAtomically(source, target, overwrite);
 }
 
 } // namespace cmm
