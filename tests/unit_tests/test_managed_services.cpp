@@ -2,6 +2,7 @@
 // Unit tests: verify host-managed mod logging, abstract memory/signature scanner, and multi-mod safe hook chains
 #include "test_api_access.h"
 #include "crimson_mod_menu.hpp"
+#include "core/cmm_cdal_interop.h"
 #include "core/cmm_mod_log.h"
 #include "core/cmm_memory_scanner.h"
 #include "overlay/hook/cmm_managed_hooks.h"
@@ -422,6 +423,126 @@ int TestMultiModManagedHooks(const CrimsonModMenuApiV1& api) {
     return 0;
 }
 
+// 模拟 CDAL 只读探测接口用于验证冲突检测、原始字节扫描以及本宿主独立安装 Hook 与直通卸载保护
+// Mock read-only CDAL inspection API for verifying conflict detection, original-byte scanning, host-owned hook installation, and pass-through teardown protection
+struct MockCdalInspectState {
+    std::uintptr_t reportedTarget = 0;
+    const std::uint8_t* patchedBase = nullptr;
+    std::size_t patchedSize = 0;
+    const std::uint8_t* originalBytes = nullptr;
+};
+
+MockCdalInspectState g_mockCdal;
+
+std::uint32_t MockCdalHookCount() {
+    return g_mockCdal.reportedTarget != 0 ? 1u : 0u;
+}
+
+std::int32_t MockCdalHookAt(std::uint32_t index, cmm::cdal_interop::CdalHookInfo* out) {
+    if (index != 0 || !out || g_mockCdal.reportedTarget == 0) return -1;
+    out->handle = 7u;
+    out->kind = cmm::cdal_interop::CdalHookKind::Function;
+    out->target = g_mockCdal.reportedTarget;
+    out->owner = "ExternalCdalMod";
+    out->priority = 0;
+    out->id = 0;
+    out->name = "";
+    out->foreign = "";
+    out->chain_index = 0;
+    return 0;
+}
+
+std::int32_t MockCdalReadOriginal(std::uintptr_t target, void* out, std::size_t size,
+                                  std::uint32_t* changed) {
+    if (!target || !out || size == 0) return -1;
+    std::memcpy(out, reinterpret_cast<const void*>(target), size);
+    std::uint32_t didChange = 0;
+    if (g_mockCdal.patchedBase && g_mockCdal.originalBytes && g_mockCdal.patchedSize > 0) {
+        const auto patchStart = reinterpret_cast<std::uintptr_t>(g_mockCdal.patchedBase);
+        const auto patchEnd = patchStart + g_mockCdal.patchedSize;
+        const auto readEnd = target + size;
+        const auto overlapStart = (target > patchStart) ? target : patchStart;
+        const auto overlapEnd = (readEnd < patchEnd) ? readEnd : patchEnd;
+        if (overlapStart < overlapEnd) {
+            const std::size_t dstOffset = static_cast<std::size_t>(overlapStart - target);
+            const std::size_t srcOffset = static_cast<std::size_t>(overlapStart - patchStart);
+            const std::size_t overlapLen = static_cast<std::size_t>(overlapEnd - overlapStart);
+            std::memcpy(static_cast<std::uint8_t*>(out) + dstOffset,
+                        g_mockCdal.originalBytes + srcOffset,
+                        overlapLen);
+            didChange = 1;
+        }
+    }
+    if (changed) *changed = didChange;
+    return 0;
+}
+
+int TestCdalInspectAndHostHookCoexistence(const CrimsonModMenuApiV1& api) {
+    g_mockCdal = {};
+    g_mockCdal.reportedTarget = reinterpret_cast<std::uintptr_t>(&HookTargetSub);
+    const cmm::cdal_interop::CdalInspectApi mockApi{
+        &MockCdalHookCount,
+        &MockCdalHookAt,
+        &MockCdalReadOriginal
+    };
+    cmm::cdal_interop::SetCdalInspectOverrideForTests(&mockApi);
+
+    // 1. CDAL 报告目标已存在钩子时，带 CRIMSON_HOOK_REJECT_PREEXISTING_DETOUR 的请求应按 fail-closed 拒绝
+    // 1. When CDAL reports an existing hook at the target, a request with CRIMSON_HOOK_REJECT_PREEXISTING_DETOUR must fail closed
+    AddFn origRejected = nullptr;
+    CrimsonHookRequest rejectReq{sizeof(rejectReq), "cdal_reject_test", reinterpret_cast<void*>(&HookTargetSub),
+                                 reinterpret_cast<void*>(&DetourSub), reinterpret_cast<void**>(&origRejected),
+                                 0, CRIMSON_HOOK_REJECT_PREEXISTING_DETOUR};
+    const bool rejectedOk = api.install_hook("mod_cdal_reject", &rejectReq) == 0;
+
+    // 2. 允许共存时，由本宿主独立使用自有引擎安装 Hook，卸载时因检测到 CDAL 同目标钩子而保留直通跳板（调用仍返回原值）
+    // 2. When coexistence is allowed, the host installs with its own engine and keeps a pass-through relay on teardown because CDAL also hooks the target
+    g_origSub = nullptr;
+    CrimsonHookRequest coexReq{sizeof(coexReq), "cdal_coex_test", reinterpret_cast<void*>(&HookTargetSub),
+                               reinterpret_cast<void*>(&DetourSub), reinterpret_cast<void**>(&g_origSub),
+                               0, CRIMSON_HOOK_DEFAULT};
+    const CrimsonHookHandle hCoex = api.install_hook("mod_cdal_coex", &coexReq);
+    const bool installedOk = (hCoex != 0 && HookTargetSub(10, 4) == 9);
+    CrimsonHookInfo hinfo{};
+    hinfo.struct_size = sizeof(hinfo);
+    const bool infoOk = (api.get_hook_info(hCoex, &hinfo) == 1 && hinfo.had_preexisting_detour == 1);
+    const bool removedOk = (api.remove_hook("mod_cdal_coex", hCoex) == 1 && HookTargetSub(10, 4) == 6);
+
+    // 3. 验证扫描器通过 cdal_read_original 匹配被跳转覆盖的原始序言字节
+    // 3. Verify the scanner matches original prologue bytes overwritten by a jump via cdal_read_original
+    std::uint8_t liveBuffer[16] = {
+        0xE9, 0x11, 0x22, 0x33, 0x44, 0x90, 0x90, 0x90,
+        0xC3, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC
+    };
+    const std::uint8_t originalPrologue[5] = { 0x48, 0x89, 0x5C, 0x24, 0x08 };
+    g_mockCdal.patchedBase = liveBuffer;
+    g_mockCdal.patchedSize = sizeof(originalPrologue);
+    g_mockCdal.originalBytes = originalPrologue;
+
+    CrimsonScanRequest scanReq{};
+    scanReq.struct_size = sizeof(scanReq);
+    scanReq.scope = CRIMSON_SCAN_SCOPE_ADDRESS_RANGE;
+    scanReq.range_start = liveBuffer;
+    scanReq.range_end = liveBuffer + sizeof(liveBuffer);
+    scanReq.pattern_ida = "48 89 5C 24 08";
+    scanReq.flags = CRIMSON_SCAN_REQUIRE_UNIQUE;
+    CrimsonScanResult scanRes{};
+    scanRes.struct_size = sizeof(scanRes);
+    const bool scanOk = api.scan_pattern(&scanReq, &scanRes) == 1 &&
+                        scanRes.status == CRIMSON_SCAN_STATUS_OK &&
+                        scanRes.match_address == liveBuffer;
+
+    cmm::cdal_interop::SetCdalInspectOverrideForTests(nullptr);
+    g_mockCdal = {};
+
+    SVC_CHECK(rejectedOk);
+    SVC_CHECK(installedOk);
+    SVC_CHECK(infoOk);
+    SVC_CHECK(removedOk);
+    SVC_CHECK(scanOk);
+    return 0;
+}
+
 } // namespace
 
 int TestManagedServices() {
@@ -435,7 +556,8 @@ int TestManagedServices() {
     if (TestManagedModLogging(api) != 0) return 1;
     if (TestAbstractMemoryScanner(api) != 0) return 1;
     if (TestMultiModManagedHooks(api) != 0) return 1;
+    if (TestCdalInspectAndHostHookCoexistence(api) != 0) return 1;
 
-    std::printf("[PASS] TestManagedServices (ManagedLog + Scanner + MultiModHooks)\n");
+    std::printf("[PASS] TestManagedServices (ManagedLog + Scanner + MultiModHooks + CdalInspectCoexistence)\n");
     return 0;
 }

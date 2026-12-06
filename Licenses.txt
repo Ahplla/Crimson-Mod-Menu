@@ -150,10 +150,23 @@ CDAL & BSX public interface declarations
 -------------------------------------------------------------------------------
 
 Project: https://github.com/cdal-dev/CDAL
+Upstream revision: a06ccf7725ea8a900046f446412fb6ee234ea5d6
 Copyright (c) 2026 Ratty123 and CDAL contributors
-The BSX Lua adapter uses unmodified public interface declarations.
-CDAL and BSX runtimes are separately installed dependencies.
-The independently authored Crimson Mod Menu adapter and Lua SDK retain their own MIT license.
+License: LicenseRef-CDAL-BSX-Source-Available-1.0 (reproduced in full below)
+
+Included unmodified upstream build headers under third_party/cdal/:
+- bsx/include/bsx/bsx.h (included unmodified under sections 2(c) and 4)
+- bsx/include/bsx/status.h (included unmodified under sections 2(c) and 4)
+- bsx/lua/service.h (included unmodified under express section 3 authorization
+  from maintainer Ratty123 on the same terms as sections 2(c) and 4: kept
+  unmodified under LicenseRef-CDAL-BSX-Source-Available-1.0 with upstream
+  copyright, SPDX, and LICENSE notices intact, not relicensed to MIT)
+- LICENSE (unmodified upstream license text)
+
+Official CDAL and BSX runtimes are separately installed dependencies and are
+not bundled with Crimson Mod Menu. The independently authored Crimson Mod Menu
+bridge, CDAL interop layer, Lua SDK, and example mod remain under the project's
+MIT license (section 2(b)).
 
 CDAL and BSX Source-Available License
 Version 1.0, 2026-10-30

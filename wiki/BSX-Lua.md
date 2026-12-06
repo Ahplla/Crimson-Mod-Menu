@@ -25,7 +25,7 @@ Each script becomes one mod, and its first six eligible panels become individual
 | --- | --- |
 | Checkbox | Toggle |
 | Slider and float drag | Slider with the published range |
-| Combo and listbox | Dropdown; listbox categories use & |
+| Combo and listbox | Dropdown with 0-based selection; unselected controls show None and listbox categories use & |
 | Button | Independent row, including original Save and Reset actions |
 | Input text and hotkey text | Text field; hotkeys remain BSX chord strings |
 | Multiline text | Multiline input |
@@ -35,7 +35,7 @@ Each script becomes one mod, and its first six eligible panels become individual
 | Pinned HUD panel | Excluded |
 | Unsupported widget | Explanatory text |
 
-Supported rows use the existing radial selection flow. Current BSX snapshots expose no radial-only preference, so conversion does not infer one from labels. Keep panel titles, control labels and duplicate order stable when existing favorites should survive reloads.
+Converted values enter through the shared menu action path: menu and wheel changes submit the same BSX widget and restore the snapshot's published value until a later snapshot arrives. Text fields, hotkeys, multiline input, read-only controls and explanatory rows stay out of the wheel. Switches, sliders, action buttons, dropdowns and color pickers can use the existing favorites flow. Current BSX snapshots expose no radial-only preference, so conversion does not infer one from labels. Keep panel titles, control labels and duplicate order stable when existing favorites should survive reloads.
 
 Nested sections, tabs and tables become readable rows. Custom drawing, images, HUD rendering and BSX themes are not reproduced. This preview converts settings and actions; BSX retains its other overlay features.
 
@@ -77,11 +77,15 @@ unregister_mod does not drain callbacks already dispatched. Keep native callback
 
 ## Native hook coexistence
 
-Crimson Mod Menu installs and owns its own native entry hooks. A future agreement could attach CDAL downstream through an explicit notification and lifetime protocol. Current cdal_hook_function installs hooks, and cdal_read_original reads bytes captured by CDAL; neither supplies that downstream protocol.
+Crimson Mod Menu keeps its independent entry hooks through its per-target W^X relay chain, with no hard dependency on CDAL.
 
-Independent managers patching the same function need additional coordination. A prologue signature may no longer match, and CRIMSON_HOOK_REJECT_PREEXISTING_DETOUR can reject an existing CDAL entry jump. Restoring one manager's entry bytes can overwrite a later manager's hook. Agree on entry ownership, attachment order, original-byte access and detach behavior before claiming shared-target compatibility. [Hooks and scanning](Hooks-and-Scanning.md) describes the guarantees within Crimson Mod Menu's managed chain.
+When the official CDAL runtime is loaded, Crimson Mod Menu optionally probes CDAL's read-only inspection exports at runtime:
 
-The Lua damage example uses BSX gameplay hooks backed by CDAL. It does not transfer ownership of Crimson Mod Menu's hooks to CDAL.
+1. Original-byte scanning: the memory and signature scanner reads original unpatched bytes through cdal_read_original when CDAL has active hooks so prologue signatures and instruction resolution stay accurate.
+2. Conflict & multi-hook inspection: before installing an inline hook, Crimson Mod Menu queries cdal_hook_count and cdal_hook_at to log existing CDAL hooks or patches at the target and honor CRIMSON_HOOK_REJECT_PREEXISTING_DETOUR.
+3. Safe pass-through teardown: when the last managed hook leaves a target, teardown checks whether the entry bytes still match what Crimson Mod Menu wrote and whether CDAL has an active hook at that target. If another hook chained on top or CDAL hooks the target, teardown keeps the relay as a pass-through instead of overwriting entry bytes.
+
+[Hooks and scanning](Hooks-and-Scanning.md) describes the guarantees within Crimson Mod Menu's managed chain. The Lua damage example uses BSX gameplay hooks backed by CDAL and registers or reapplies its scaling on world_ready, including after save and load.
 
 ## Troubleshooting
 
@@ -98,4 +102,4 @@ The Lua damage example uses BSX gameplay hooks backed by CDAL. It does not trans
 
 ## Licenses
 
-CDAL and BSX use the CDAL and BSX Source-Available License 1.0. About → Licenses and the accompanying Licenses.txt retain their attribution and full terms. Official runtime archives are installed separately. The independent Crimson Mod Menu integration and Lua SDK use the project's MIT license. Redistribution of upstream material outside the explicitly permitted SDK paths must satisfy the upstream license and any required written permission.
+CDAL and BSX use the CDAL and BSX Source-Available License 1.0. About → Licenses and the accompanying Licenses.txt retain their attribution and full terms. Unmodified CDAL and BSX build headers remain under LicenseRef-CDAL-BSX-Source-Available-1.0 with upstream copyright and license notices intact, including bsx service declarations included under express section 3 authorization from the upstream author. Official runtime archives are installed separately. The independent Crimson Mod Menu integration, interop layer, example mod and Lua SDK remain under the project's MIT license.
