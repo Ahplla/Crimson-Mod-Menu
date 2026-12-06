@@ -915,26 +915,15 @@ void OverlayAssets::DrawNativeGlow(ID2D1RenderTarget* dc, NativeGlow kind, const
                 color = sample(m_nativeGlowPixels[5],px/240,(py-80)/160,false);
                 color[0] *= 175.0f/255; color[1] *= 229.0f/255;
             } else if (kind==NativeGlow::DialogKeyguideBg) {
-                // [GameCSS] templatecommon.css:297、gamecommon.css:1253：按键提示背景的阶梯方块墨迹轮廓与颗粒/斜纹底纹。
-                // [GameCSS] templatecommon.css:297, gamecommon.css:1253: stepped rectangular ink-block silhouette with grain and diagonal brush texture.
-                const float u = px / width;
+                // [GameCSS] templatecommon.css:297、keyguide.css:24 .interaction-dialog-keyguide-bg：
+                // [GameCSS] templatecommon.css:297, keyguide.css:24 .interaction-dialog-keyguide-bg:
+                // 采样真实 cd_common_bg_02，水平翻转（scale-x:-1），#000000 正片叠底，并叠加 15px 纵向边缘渐变遮罩。
+                // Sample real cd_common_bg_02, mirror horizontally (scale-x:-1), multiply by #000000, and apply the 15px vertical gradient mask.
+                const float u = 1.0f - (px / width);
                 const float v = py / height;
-                const auto inRect = [&](float l, float t, float r, float b) {
-                    return u >= l && u <= r && v >= t && v <= b;
-                };
-                float a = 0.0f;
-                if (inRect(0.24f, 0.14f, 0.87f, 0.96f)) a = std::max(a, 0.92f);
-                if (inRect(0.34f, 0.06f, 0.80f, 0.16f)) a = std::max(a, 0.90f);
-                if (inRect(0.14f, 0.24f, 0.25f, 0.96f)) a = std::max(a, 0.86f);
-                if (inRect(0.06f, 0.68f, 0.15f, 0.96f)) a = std::max(a, 0.80f);
-                if (inRect(0.01f, 0.42f, 0.08f, 0.66f)) a = std::max(a, 0.55f);
-                if (inRect(0.87f, 0.18f, 0.98f, 0.46f)) a = std::max(a, 0.78f);
-                if (inRect(0.20f, 0.86f, 0.24f, 0.96f)) a = std::min(a, 0.25f);
-                const auto grain = sample(m_nativeGlowPixels[7], px / 256.0f, py / 256.0f, true);
-                const auto diag = sample(m_nativeGlowPixels[10], px / 80.0f, py / 80.0f, true);
-                const float shade = (26.0f + 18.0f * grain[0] + 10.0f * diag[0]) / 255.0f;
-                color = {shade, shade, shade, 1.0f};
-                mask = a * (0.82f + 0.16f * grain[0]);
+                color = sample(m_nativeGlowPixels[24], u, v, false);
+                color[0] = color[1] = color[2] = 0.0f;
+                mask = gradient ? ui::shader::SampleMaskGradient(*gradient, px / width, v) : 1.0f;
             } else if (kind>=NativeGlow::EventGradation) {
                 // [GameCSS] alertsystemview.css:41：黑色半圆渐隐底。
                 // [GameCSS] alertsystemview.css:41: black half-circle backdrop.
@@ -1052,9 +1041,9 @@ void OverlayAssets::DrawRadialBackdrop(ID2D1RenderTarget* dc, const D2D1_RECT_F&
 }
 
 void OverlayAssets::DrawRadialHeaderChrome(ID2D1RenderTarget* dc, D2D1_POINT_2F center, float opacity, float runeOpacity) {
-    // [GameCSS] tabbar.css:32 .quickslot-tabbar-header-wrap：顶部横幅中心位于环心上方 287px。
-    // [GameCSS] tabbar.css:32 .quickslot-tabbar-header-wrap: the top band center is 287px above the wheel center.
-    const float headerY=center.y-287.0f;
+    // [GameCSS] templatecommon.css:1882,1911：顶部横幅与符文位于轮盘暗盘（半径 325px）上方安全区，中心在环心上方 380px。
+    // [GameCSS] templatecommon.css:1882,1911: the top banner and rune sit in the safe zone above the 325px wheel wash, centered 380px above wheel center.
+    const float headerY=center.y-380.0f;
     // [GameCSS] templatecommon.css:1907 #QuickSlotItemBg：独立节点宽 1280px，高 100px，opacity 0.75，按 left:50% 与 top:-48px 相对其父节点定位。
     // [GameCSS] templatecommon.css:1907 #QuickSlotItemBg: an independent 1280x100px node with opacity 0.75, positioned by left:50% and top:-48px within its parent.
     // 父节点的完整尺寸与原点未在提取样式中直接给出，当前横幅位置沿用已审计的游戏视觉参照。
@@ -1063,7 +1052,7 @@ void OverlayAssets::DrawRadialHeaderChrome(ID2D1RenderTarget* dc, D2D1_POINT_2F 
         ui::shader::NativeTextureOpacity(0.75f)*opacity);
     // [GameCSS] templatecommon.css:1912 #QuickSlotItemListSection：独立 900×100px 节点，top:-80px，left:50%。
     // [GameCSS] templatecommon.css:1912 #QuickSlotItemListSection: an independent 900x100px node at top:-80px and left:50%.
-    const float sectionY=center.y-287.0f;
+    const float sectionY=center.y-380.0f;
     // [GameCSS] templatecommon.css:1918 #QuickSlotItemDecoBigRune：该 section 内的 720×35px 节点，top:-16px，left:50%，opacity 0.002。
     // [GameCSS] templatecommon.css:1918 #QuickSlotItemDecoBigRune: a 720x35px node within the section, at top:-16px and left:50%, opacity 0.002.
     DrawNativeGlow(dc,NativeGlow::RadialRune,{center.x-360,sectionY-16,center.x+360,sectionY+19},

@@ -1125,9 +1125,9 @@ void RadialMenu::EnsureFormats(IDWriteFactory* dwrite, const std::string& lang) 
     make(17.0f, false, m_fmtValue);
     make(28.0f, true, m_fmtCenterTitle);
     make(17.0f, true, m_fmtCenterBody);
-    // [GameHTML] itemquickslotview2.html:291 #QuickSlotHeaderText font-text-caption-gray；[GameCSS] cdcommon_font.css:37：17px 灰色标题。
-    // [GameHTML] itemquickslotview2.html:291 #QuickSlotHeaderText font-text-caption-gray; [GameCSS] cdcommon_font.css:37: a 17px gray header.
-    make(17.0f, false, m_fmtHeader);
+    // [GameHTML] tabbar.thtml:234 #QuickSlotHeaderText font-text-sub-white；[GameCSS] cdcommon_font.css:19：轮盘顶部标题使用 18px。
+    // [GameHTML] tabbar.thtml:234 #QuickSlotHeaderText font-text-sub-white; [GameCSS] cdcommon_font.css:19: radial header uses 18px.
+    make(18.0f, false, m_fmtHeader);
 }
 
 std::wstring RadialMenu::WrapTwoLines(IDWriteFactory* dwrite, const std::string& text, IDWriteTextFormat* format, float maxWidth) {
@@ -1255,18 +1255,23 @@ void RadialMenu::LayoutGuides(const UiTheme& theme, const ViewportMetrics& vp, c
         }
     }
     add(OverlayAction::BackOrClose, VK_ESCAPE, XINPUT_GAMEPAD_B,
-        m_level == 2 ? tr.GetText("cmm_key_back", "Back") : tr.GetText("cmm_key_close", "Close"), true);
-    const std::size_t footerFirst = m_guides.size();
-    const std::size_t pageFirst = m_guides.size();
-    if (m_pageCount > 1) {
-        // [GameCSS] tabbar.css:32-34：标题栏中心位于环心上方 287px，尺寸为 180×38px。
-        // [GameCSS] tabbar.css:32-34: the header center sits 287px above the wheel center in a 180x38px box.
-        // [GameCSS] tabbar.css:40-41：左右键中心位于环心上方 251px，尺寸为 32×32px。
-        // [GameCSS] tabbar.css:40-41: side keys sit 251px above the wheel center in 32x32px boxes.
-        add(OverlayAction::PrevTab, 'Q', XINPUT_GAMEPAD_LEFT_SHOULDER, "");
-        add(OverlayAction::NextTab, 'E', XINPUT_GAMEPAD_RIGHT_SHOULDER, "");
+        m_level == 2 ? tr.GetText("cmm_key_back", "Back") : tr.GetText("cmm_key_close", "Close"));
+    // [GameCSS] keyguide.css:1-9 keyguide-horizontal-section right-sticky：底部提示从右边缘向左排列，高 40px，避免与轮盘及中心信息重叠。
+    // [GameCSS] keyguide.css:1-9 keyguide-horizontal-section right-sticky: 40px footer prompts align inward from the right edge without overlapping the wheel.
+    float right = vp.viewW - 125.0f;
+    for (auto it = m_guides.rbegin(); it != m_guides.rend(); ++it) {
+        const float width = Widgets::MeasureKeyguideButton(theme, *it);
+        it->bounds = {right - width, vp.KeyguideY(), right, vp.KeyguideY() + 40.0f};
+        right -= width;
     }
-    LayoutRadialKeyguides(m_guides, vp, vp.viewW * .5f, vp.viewH * .5f, m_gamepad);
+    if (m_pageCount > 1) {
+        // [GameCSS] templatecommon.css:1882,1911：页签栏位于环心上方 380px，左右键 40px。
+        // [GameCSS] templatecommon.css:1882,1911: the header sits 380px above the wheel center with 40px side keys.
+        add(OverlayAction::PrevTab, 'Q', XINPUT_GAMEPAD_LEFT_SHOULDER, "");
+        m_guides.back().bounds = {vp.viewW * 0.5f - 265.0f, vp.viewH * 0.5f - 400.0f, vp.viewW * 0.5f - 225.0f, vp.viewH * 0.5f - 360.0f};
+        add(OverlayAction::NextTab, 'E', XINPUT_GAMEPAD_RIGHT_SHOULDER, "");
+        m_guides.back().bounds = {vp.viewW * 0.5f + 225.0f, vp.viewH * 0.5f - 400.0f, vp.viewW * 0.5f + 265.0f, vp.viewH * 0.5f - 360.0f};
+    }
 }
 
 void RadialMenu::Render(ID2D1RenderTarget* dc, const UiTheme& theme, IDWriteFactory* dwrite, const ViewportMetrics& vp,
@@ -1452,25 +1457,19 @@ void RadialMenu::Render(ID2D1RenderTarget* dc, const UiTheme& theme, IDWriteFact
         assets.DrawRadialHeaderChrome(dc, {cx, cy}, 1.0f, rune);
         const std::string heading = m_level == 2 ? m_modTitle : I18nManager::Instance().GetText("cmm_radial_title", "Quick Menu");
         IDWriteTextFormat* headerFmt = m_fmtHeader ? m_fmtHeader.Get() : m_fmtCenterTitle.Get();
-        // [GameCSS] tabbar.css:32-37 .quickslot-tabbar-header-wrap & header-text：180×38px，中心在环心上方 287px。
-        // [GameCSS] tabbar.css:32-37 .quickslot-tabbar-header-wrap & header-text: 180x38px centered 287px above the wheel center.
-        // [GameCSS] cdcommon_font.css:37 font-text-caption-gray：17px、#acacac。
-        // [GameCSS] cdcommon_font.css:37 font-text-caption-gray: 17px and #acacac.
-        const float headerTop = cy - 306.0f;
-        const float headerBottom = cy - 268.0f;
-        assets.DrawRadialHeaderFocus(dc, cx, headerBottom, now > m_openTick ? now - m_openTick : 0);
-        const auto headerColor = theme.BrushByColor(D2D1::ColorF(0xac / 255.0f, 0xac / 255.0f, 0xac / 255.0f));
-        theme.DrawTextShadowed(dc, Ellipsize(theme, heading, headerFmt, 180), headerFmt,
-            {cx - 90.0f, headerTop, cx + 90.0f, headerBottom}, headerColor);
+        // [GameCSS] templatecommon.css:1882,1911：标题位于轮盘上方 380px 安全区，避免与 12 点钟扇区重叠。
+        // [GameCSS] templatecommon.css:1882,1911: the header sits in the 380px safe zone above the wheel without overlapping the 12 o'clock sector.
+        theme.DrawTextShadowed(dc, Ellipsize(theme, heading, headerFmt, 430), headerFmt,
+            {cx - 215.0f, cy - 405.0f, cx + 215.0f, cy - 355.0f}, theme.White());
         if (m_pageCount > 1) {
             // [GameHTML] selection.thtml:174-176 CommonItemSelector max-item-by-page="10"：复用游戏原生页码圆点，每组最多显示 10 个圆点。
             // [GameHTML] selection.thtml:174-176 CommonItemSelector max-item-by-page="10": reuse the game's native page dots, showing at most 10 dots per group.
             RenderContext pageDots{};
             pageDots.dc = dc;
             pageDots.theme = &theme;
-            // [GameCSS] tabbar.css:40-41：页码与左右键共用同一 32×32px 行，位于环心上方 251px。
-            // [GameCSS] tabbar.css:40-41: page dots share the 32x32px tab row, 251px above the wheel center.
-            Widgets::RenderSelectionDots(pageDots, cx, cy - 251.0f, m_pageCount, static_cast<int>(m_page));
+            // [GameCSS] templatecommon.css:1882：页码圆点位于标题栏下方、环盘上方安全区（cy - 344px）。
+            // [GameCSS] templatecommon.css:1882: page dots sit below the header and above the wheel wash (cy - 344px).
+            Widgets::RenderSelectionDots(pageDots, cx, cy - 344.0f, m_pageCount, static_cast<int>(m_page));
         }
         if (fading) dc->PopLayer();
     }
@@ -1483,11 +1482,9 @@ void RadialMenu::Render(ID2D1RenderTarget* dc, const UiTheme& theme, IDWriteFact
         ctx.mouseValid = m_mouseValid && !m_gamepad; ctx.mouseX = m_lastMouseX; ctx.mouseY = m_lastMouseY;
         ctx.keyguidesInteractive = m_open && !m_blocked;
         for (const auto& guide : m_guides) {
-            // [GameCSS] itemquickslotview2.css:393-395 轮盘提示在 0% & 100% 均为 opacity:1，移除底栏展开动画。
-            // [GameCSS] itemquickslotview2.css:393-395 the wheel guide is opacity:1 at both 0% and 100%, with no footer reveal.
-            const float press = guide.action != OverlayAction::None && guide.action == m_guidePressAction &&
-                now >= m_guidePressTick && now - m_guidePressTick < kSelectMs ? 1.0f : 0.0f;
-            Widgets::RenderRadialKeyguide(ctx, guide, press);
+            // [GameCSS] keyguide.css:1-9：轮盘操作提示复用右下角标准按键提示条，避免与轮盘扇区及中心详情重叠。
+            // [GameCSS] keyguide.css:1-9: wheel prompts use the standard bottom-right keyguide bar without overlapping sectors or center details.
+            Widgets::RenderKeyguideButton(ctx, guide);
         }
         if (fading) dc->PopLayer();
     }

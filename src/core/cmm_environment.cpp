@@ -10,6 +10,7 @@
 #include <array>
 #include <cstdio>
 #include <mutex>
+#include <unordered_map>
 #include <vector>
 
 // 本文件：诊断页运行环境快照实现 —— 系统版本、CPU、内存、显卡、显示模式与游戏可执行文件信息
@@ -195,7 +196,7 @@ bool OpenAdapterMemoryQuery(std::uint64_t now) {
         g_adapter_memory.retry_at = now + 30000;
         return false;
     }
-    if (PdhAddEnglishCounterW(g_adapter_memory.query, L"\GPU Adapter Memory(*)\Dedicated Usage", 0,
+    if (PdhAddEnglishCounterW(g_adapter_memory.query, L"\\GPU Adapter Memory(*)\\Dedicated Usage", 0,
                               &g_adapter_memory.counter) != ERROR_SUCCESS) {
         PdhCloseQuery(g_adapter_memory.query);
         g_adapter_memory.query = nullptr;
@@ -227,9 +228,36 @@ bool ReadSystemVramMib(std::uint64_t now, std::uint64_t* out_mib) {
     std::vector<unsigned char> buffer(static_cast<std::size_t>(size) + sizeof(PDH_FMT_COUNTERVALUE_ITEM_W));
     auto* items = reinterpret_cast<PDH_FMT_COUNTERVALUE_ITEM_W*>(buffer.data());
     if (PdhGetFormattedCounterArrayW(g_adapter_memory.counter, PDH_FMT_DOUBLE, &size, &count, items) != ERROR_SUCCESS) return false;
-    double total = 0.0;
-    for (DWORD i = 0; i < count; ++i)
-        if (items[i].FmtValue.CStatus == ERROR_SUCCESS) total += items[i].FmtValue.doubleValue;
+    // 若存在首选适配器 LUID，则优先统计该适配器的专用显存，避免核显与独显重复累加；未命中时回退全适配器求和。
+    // Prefer matching the preferred adapter LUID to avoid summing integrated and discrete GPUs; fall back to summing all adapters if unmatched.
+    wchar_t preferred_luid[64]{};
+    if (g_preferred_adapter) {
+        DXGI_ADAPTER_DESC1 desc{};
+        if (SUCCEEDED(g_preferred_adapter->GetDesc1(&desc))) {
+            std::swprintf(preferred_luid, std::size(preferred_luid), L"luid_0x%08lX_0x%08lX",
+                          static_cast<unsigned long>(desc.AdapterLuid.HighPart),
+                          static_cast<unsigned long>(desc.AdapterLuid.LowPart));
+        }
+    }
+    const auto matches_preferred_luid = [&](const wchar_t* name) {
+        if (!name || preferred_luid[0] == L'\0') return false;
+        const std::size_t needle_len = std::wcslen(preferred_luid);
+        for (const wchar_t* p = name; *p; ++p) {
+            if (_wcsnicmp(p, preferred_luid, needle_len) == 0) return true;
+        }
+        return false;
+    };
+    double matched_total = 0.0;
+    double all_total = 0.0;
+    for (DWORD i = 0; i < count; ++i) {
+        const DWORD st = items[i].FmtValue.CStatus;
+        if (st != PDH_CSTATUS_VALID_DATA && st != PDH_CSTATUS_NEW_DATA) continue;
+        all_total += items[i].FmtValue.doubleValue;
+        if (matches_preferred_luid(items[i].szName)) {
+            matched_total += items[i].FmtValue.doubleValue;
+        }
+    }
+    const double total = matched_total > 0.0 ? matched_total : all_total;
     if (total <= 0.0) return false;
     *out_mib = static_cast<std::uint64_t>(total / 1048576.0);
     return true;
@@ -327,7 +355,7 @@ bool OpenGpuQuery(std::uint64_t now) {
         g_gpu.retry_at = now + 30000;
         return false;
     }
-    if (PdhAddEnglishCounterW(g_gpu.query, L"\GPU Engine(*)\Utilization Percentage", 0, &g_gpu.counter) != ERROR_SUCCESS) {
+    if (PdhAddEnglishCounterW(g_gpu.query, L"\\GPU Engine(*)\\Utilization Percentage", 0, &g_gpu.counter) != ERROR_SUCCESS) {
         PdhCloseQuery(g_gpu.query);
         g_gpu.query = nullptr;
         g_gpu.counter = nullptr;
@@ -374,12 +402,27 @@ bool ReadGpuPercent(std::uint64_t now, float* percent, float* process_percent) {
     auto* items = reinterpret_cast<PDH_FMT_COUNTERVALUE_ITEM_W*>(buffer.data());
     if (PdhGetFormattedCounterArrayW(g_gpu.counter, PDH_FMT_DOUBLE, &size, &count, items) != ERROR_SUCCESS) return false;
     const DWORD process_id = GetCurrentProcessId();
+    // 整机 GPU 占用按引擎实例（去掉 pid_XXXX_ 前缀）累加各进程占比，再取最忙引擎，与任务管理器口径一致。
+    // Machine-wide GPU usage sums all processes per engine (stripping the pid_XXXX_ prefix) and takes the busiest engine, matching Task Manager.
+    std::unordered_map<std::wstring, double> engine_totals;
     double busiest = 0.0;
     double process_total = 0.0;
     for (DWORD i = 0; i < count; ++i) {
-        if (items[i].FmtValue.CStatus != ERROR_SUCCESS) continue;
-        busiest = std::max(busiest, items[i].FmtValue.doubleValue);
-        if (InstanceBelongsToProcess(items[i].szName, process_id)) process_total += items[i].FmtValue.doubleValue;
+        const DWORD st = items[i].FmtValue.CStatus;
+        if (st != PDH_CSTATUS_VALID_DATA && st != PDH_CSTATUS_NEW_DATA) continue;
+        const double value = items[i].FmtValue.doubleValue;
+        if (items[i].szName) {
+            const wchar_t* engine_key = wcsstr(items[i].szName, L"luid_");
+            if (engine_key) {
+                const double engine_sum = (engine_totals[engine_key] += value);
+                busiest = std::max(busiest, engine_sum);
+            } else {
+                busiest = std::max(busiest, value);
+            }
+            if (InstanceBelongsToProcess(items[i].szName, process_id)) process_total += value;
+        } else {
+            busiest = std::max(busiest, value);
+        }
     }
     *percent = static_cast<float>(std::clamp(busiest, 0.0, 100.0));
     // 多个引擎各占一部分，合计后按 100% 封顶。

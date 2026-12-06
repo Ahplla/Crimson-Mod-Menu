@@ -650,10 +650,10 @@ void UiTheme::CreateTextFormats(IDWriteFactory* dwriteFactory, const std::string
     // [GameHTML] keyguide.thtml:63 #KeyGuideButtonText 使用 font-text-sub-white；[GameCSS] cdcommon_font.css:19 字号 18px。
     // [GameHTML] keyguide.thtml:63 #KeyGuideButtonText uses font-text-sub-white; [GameCSS] cdcommon_font.css:19 sets font-size:18px.
     dwriteFactory->CreateTextFormat(fontName, useCol, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 18.0f, L"", &m_formatKeyguide);
-    // [GameCSS] templatecommon.css:366 interaction-keyguide-text 的 25px 行高，字形高度按 23px 保留描边空间。
-    // [GameCSS] templatecommon.css:366 the 25px line height of interaction-keyguide-text, with a 23px glyph box retained for the stroke.
+    // [GameHTML] keyguide.thtml:591 .interaction-keyguide-text 使用 font-text-caption-white；[GameCSS] cdcommon_font.css:34 字号 17px。
+    // [GameHTML] keyguide.thtml:591 .interaction-keyguide-text uses font-text-caption-white; [GameCSS] cdcommon_font.css:34 sets font-size:17px.
     dwriteFactory->CreateTextFormat(fontName, useCol, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL,
-                                    DWRITE_FONT_STRETCH_NORMAL, 23.0f, L"", &m_formatInteractionKeyguide);
+                                    DWRITE_FONT_STRETCH_NORMAL, 17.0f, L"", &m_formatInteractionKeyguide);
     // [GameHTML] modalmessage.thtml:28,31；[GameCSS] cdcommon_font.css:12,26：24px 黄色标题，19px 白色正文。
     // [GameHTML] modalmessage.thtml:28,31; [GameCSS] cdcommon_font.css:12,26: 24px yellow title and 19px white message.
     dwriteFactory->CreateTextFormat(fontName, useCol, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 24.0f, L"", &m_formatModalTitle);
