@@ -1229,6 +1229,37 @@ bool ResolveAddress(const ImageView& suppliedImage, const CrimsonScanResolveRequ
             out_result->status = found ? CRIMSON_SCAN_STATUS_OK : CRIMSON_SCAN_STATUS_INVALID_RANGE;
             return found;
         }
+        case CRIMSON_RESOLVE_RELATIVE_CALLS: {
+            // 直接在可执行节中统计指向目标函数入口的 E8 rel32 调用点，避免全映像通配符扫描命中数百万条指令。
+            // Scan executable sections directly for E8 rel32 call sites targeting addr so wildcard scans do not collect millions of matches.
+            if (!IsExecutableImageAddress(suppliedImage, addr) ||
+                !FunctionRangeAt(suppliedImage, addr)) {
+                out_result->status = CRIMSON_SCAN_STATUS_INVALID_ARGUMENT;
+                return false;
+            }
+            std::uint32_t count = 0;
+            const std::uint8_t* found = nullptr;
+            ForEachSection(suppliedImage, [&](const IMAGE_SECTION_HEADER& section,
+                const std::uint8_t* data, std::size_t bytes) {
+                if ((section.Characteristics & IMAGE_SCN_MEM_EXECUTE) == 0 || !data || bytes < 5) return;
+                const std::size_t limit = bytes - 4;
+                for (std::size_t offset = 0; offset < limit; ++offset) {
+                    const std::uint8_t* call = data + offset;
+                    if (call[0] != 0xe8) continue;
+                    std::int32_t rel = 0;
+                    std::memcpy(&rel, call + 1, sizeof(rel));
+                    if (call + 5 + rel != addr) continue;
+                    if (!FindContainingFunction(suppliedImage, call)) continue;
+                    found = call;
+                    ++count;
+                }
+            });
+            out_result->captured_value = count;
+            out_result->resolved_address = count == 1 ? const_cast<std::uint8_t*>(found) : nullptr;
+            out_result->status = count ? (count == 1 ? CRIMSON_SCAN_STATUS_OK : CRIMSON_SCAN_STATUS_NOT_UNIQUE)
+                                       : CRIMSON_SCAN_STATUS_NOT_FOUND;
+            return count != 0;
+        }
         default:
             out_result->status = CRIMSON_SCAN_STATUS_INVALID_ARGUMENT;
             return false;

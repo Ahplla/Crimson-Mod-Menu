@@ -535,9 +535,6 @@ bool OverlayAssets::LoadResources(ID2D1RenderTarget* dc, HMODULE module) {
     ui::ReadUiTextureCrop(m_wicFactory,mod,IDR_TEX_COMMON_BG_00,{1,769,254,254},m_nativeGlowPixels[21]);
     ui::ReadUiTextureCrop(m_wicFactory,mod,IDR_TEX_PATTERN_00,{1,775,500,87},m_nativeGlowPixels[22]);
     ui::ReadUiTextureCrop(m_wicFactory,mod,IDR_TEX_PATTERN_00,{435,864,128,128},m_nativeGlowPixels[23]);
-    // [GameXML] cd_common_bg_00.xml:3 cd_common_bg_02；[GameCSS] templatecommon.css:297 交互键位提示背景。
-    // [GameXML] cd_common_bg_00.xml:3 cd_common_bg_02; [GameCSS] templatecommon.css:297 interaction keyguide background.
-    ui::ReadUiTextureCrop(m_wicFactory,mod,IDR_TEX_COMMON_BG_00,{1,513,254,254},m_nativeGlowPixels[24]);
     // [GameXML] texture/cd_uitexture_interaction_00.xml:1-6：读取普通与按下态的原始底板。
     // [GameXML] texture/cd_uitexture_interaction_00.xml:1-6: read the original normal and pressed plates.
     ui::ReadUiTextureCrop(m_wicFactory, mod, IDR_TEX_INTERACTION_00, {150, 863, 63, 77}, m_interactionBubbleSides[0]);
@@ -882,8 +879,6 @@ void OverlayAssets::DrawNativeGlow(ID2D1RenderTarget* dc, NativeGlow kind, const
             gradient=ui::shader::QuantizeMaskGradient(ui::shader::MaskGradientDirection::Left,float(width),float(height),1.0f,100.0f);
         else if (kind==NativeGlow::EventTextLine)
             gradient=ui::shader::QuantizeMaskGradient(ui::shader::MaskGradientDirection::Right,200.0f,float(height),1.0f,60.0f);
-        else if (kind==NativeGlow::DialogKeyguideBg)
-            gradient=ui::shader::QuantizeMaskGradient(ui::shader::MaskGradientDirection::Vertical,float(width),float(height),1.0f,15.0f);
         else if (kind>=NativeGlow::EventLine1) {
             const bool vertical=kind==NativeGlow::EventLine4 || kind==NativeGlow::EventLine5;
             gradient=ui::shader::QuantizeMaskGradient(kind==NativeGlow::EventLine4 ? ui::shader::MaskGradientDirection::None :
@@ -914,16 +909,6 @@ void OverlayAssets::DrawNativeGlow(ID2D1RenderTarget* dc, NativeGlow kind, const
             } else if (kind == NativeGlow::TabLight) {
                 color = sample(m_nativeGlowPixels[5],px/240,(py-80)/160,false);
                 color[0] *= 175.0f/255; color[1] *= 229.0f/255;
-            } else if (kind==NativeGlow::DialogKeyguideBg) {
-                // [GameCSS] templatecommon.css:297、keyguide.css:24 .interaction-dialog-keyguide-bg：
-                // [GameCSS] templatecommon.css:297, keyguide.css:24 .interaction-dialog-keyguide-bg:
-                // 采样真实 cd_common_bg_02，水平翻转（scale-x:-1），#000000 正片叠底，并叠加 15px 纵向边缘渐变遮罩。
-                // Sample real cd_common_bg_02, mirror horizontally (scale-x:-1), multiply by #000000, and apply the 15px vertical gradient mask.
-                const float u = 1.0f - (px / width);
-                const float v = py / height;
-                color = sample(m_nativeGlowPixels[24], u, v, false);
-                color[0] = color[1] = color[2] = 0.0f;
-                mask = gradient ? ui::shader::SampleMaskGradient(*gradient, px / width, v) : 1.0f;
             } else if (kind>=NativeGlow::EventGradation) {
                 // [GameCSS] alertsystemview.css:41：黑色半圆渐隐底。
                 // [GameCSS] alertsystemview.css:41: black half-circle backdrop.

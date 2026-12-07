@@ -1501,7 +1501,10 @@ typedef enum CrimsonScanResolveKind {
     CRIMSON_RESOLVE_UNIQUE_POINTER_SLOT = 14,
     CRIMSON_RESOLVE_POINTER_INDEX      = 15,
     CRIMSON_RESOLVE_NEXT_FUNCTION      = 16,
-    CRIMSON_RESOLVE_SECTION_RANGE      = 17
+    CRIMSON_RESOLVE_SECTION_RANGE      = 17,
+    // 在可执行节与有效函数边界内统计直接调用 target（E8 rel32）的位置数量，仅唯一命中时返回 resolved_address。
+    // Count direct relative calls (E8 rel32) targeting address inside executable sections and function bounds; returns resolved_address when unique.
+    CRIMSON_RESOLVE_RELATIVE_CALLS     = 18
 } CrimsonScanResolveKind;
 
 typedef struct CrimsonModuleInfo {
