@@ -335,15 +335,23 @@ bool IsUiViewPresented(std::uintptr_t view, GameMemoryReadBytes read) {
 bool IsGameMenuViewName(const char* name) noexcept {
     if (!name || !name[0]) return false;
     static constexpr const char* kMenuViews[] = {
+        "InventoryEquipmentPanel",
+        "ItemGiftInventory",
+        "QuestMenuPanel",
+        "QuestMenuPanel2",
+        "FactionQuestMenuPanel",
+        "ChallengeMenuPanel2",
         "MainMenuView2",
         "MainMenuDimmedView",
         "WorldMapView",
+        "WorldMapObserverPanel",
         "SettingsView",
         "SubSettingsView",
         "SettingView",
         "GamePauseView",
         "NpcStoreBuyView",
         "NpcStoreSellView",
+        "NpcStoreTradeBuyView",
         "NpcStoreTradeSellView",
         "CharacterView",
         "CharacterListView",
@@ -360,6 +368,7 @@ bool IsGameMenuViewName(const char* name) noexcept {
         "GamePadInputCustomizingView",
         "InputCustomizingView",
         "DownloadContentsView",
+        "ChangeCharacterNoticePanel",
         "SystemView",
         "LicenseView",
         "LogoutView",
@@ -381,10 +390,10 @@ GameMenuState ReadGameMenuState(const GameMenuContract& contract, std::uintptr_t
     if (!ReadPtr(baseAddress + contract.uiRootRegistrySlot, registry, read) || !registry) return GameMenuState::Unknown;
     std::uintptr_t managers = 0;
     if (!ReadPtr(registry + contract.uiManagerArrayOffset, managers, read) || !managers) return GameMenuState::Unknown;
-    // 索引 2（+0x10）对应 GamePlay UIManager。
-    // Index 2 (+0x10) selects the GamePlay UIManager.
+    // 索引 0（+0x00）对应主游戏 UIManager（包含所有游戏界面与菜单视图）。
+    // Index 0 (+0x00) selects the main GamePlay UIManager containing all gameplay and menu views.
     std::uintptr_t uiManager = 0;
-    if (!ReadPtr(managers + 0x10u, uiManager, read) || !uiManager) return GameMenuState::Unknown;
+    if (!ReadPtr(managers, uiManager, read) || !uiManager) return GameMenuState::Unknown;
     std::uintptr_t views = 0;
     std::uint32_t count = 0;
     if (!ReadPtr(uiManager + contract.viewsOffset, views, read) ||

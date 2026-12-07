@@ -203,15 +203,6 @@ struct TextKeyEvent {
     std::string   text;
 };
 
-// 判断光标信息是否表明游戏正显示系统光标（处于背包、地图或设置等游戏菜单中）
-// Check whether cursor info indicates the game is showing the system cursor (in inventory, map, settings or another game menu)
-inline bool IsCursorShowingForGameMenu(const CURSORINFO& info) noexcept {
-    constexpr DWORD kCursorSuppressed = 0x00000002u;
-    return (info.flags & CURSOR_SHOWING) != 0 &&
-           (info.flags & kCursorSuppressed) == 0 &&
-           info.hCursor != nullptr;
-}
-
 // Present 叠加层统一输入控制器：负责游戏窗口 WndProc 子类化、IAT 输入屏蔽、键盘/鼠标/手柄/线程安全 IME 输入
 // Unified input controller for the Present overlay: game-window WndProc subclassing, IAT input suppression, keyboard/mouse/gamepad/thread-safe IME input
 class OverlayInput {
@@ -240,9 +231,6 @@ public:
     // Set menu-open state (game input is suppressed while open)
     void SetMenuOpen(bool open);
     bool IsMenuOpen() const noexcept { return m_menuOpen.load(std::memory_order_acquire); }
-    // 查询叠加层打开前游戏是否处于菜单界面（如背包、地图或设置菜单）
-    // Query whether the game had a menu open (such as inventory, map or settings) before the overlay opened
-    bool IsGameMenuOpen() const noexcept { return m_gameMenuOpen.load(std::memory_order_acquire); }
 
     // 每帧输入采样（键盘热键、手柄轮询、鼠标光标回退）
     // Per-frame input sampling (keyboard hotkeys, gamepad polling, mouse cursor fallback)
@@ -255,9 +243,6 @@ public:
     // Tests replace the physical pad read (nullptr restores it) and drive one gamepad poll on its own
     static void SetXInputReaderForTests(DWORD (WINAPI* reader)(DWORD, XINPUT_STATE*));
     void UpdateGamepadForTests() { UpdateGamepad(); }
-    // 测试设置检测到的游戏菜单状态
-    // Set detected game-menu state for unit tests
-    void SetGameMenuOpenForTests(bool open) noexcept { m_gameMenuOpen.store(open, std::memory_order_release); }
 #endif
     // 处理一条 Win32 消息；返回 true 表示已消费该消息
     // Handle one Win32 message; returns true when the message was consumed
@@ -512,7 +497,6 @@ private:
     std::atomic<unsigned>        m_holdKeys{0};
     std::atomic<unsigned>        m_holdPad{0};
     std::atomic<HWND>            m_attachedHwnd{nullptr};
-    std::atomic<bool>            m_gameMenuOpen{false};
     std::atomic<bool> m_shuttingDown{false};
     std::atomic<bool> m_tsfDetached{true};
     // 每个子类化过的窗口一条记录：原窗口过程在安装子类前发布；被别的子类压住无法摘除时保留在链中做纯转发。
