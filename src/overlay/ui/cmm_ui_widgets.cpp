@@ -9,6 +9,7 @@
 #include "cmm_ui_native_opacity.h"
 #include "../cmm_key_icons.h"
 #include "../cmm_overlay_assets.h"
+#include "../cmm_overlay_input.h"
 #include "../../bridge/cmm_i18n.h"
 #include "crimson_mod_menu.hpp"
 #include "crimson_mod_menu_version.h"
@@ -1343,12 +1344,16 @@ void RenderBackdrop(const RenderContext& ctx, float screenW, float screenH) {
     auto& assets = OverlayAssets::Instance();
     const auto config = HostConfigStore::Instance().GetSnapshot();
     // [GameHTML] settingsview.html:49 #MainMenuDimmed.setting-mask-image：mask-image:none，background-color:#171717，opacity:0.8。
-    // 直接在 D2D UNORM 表面以 0.8 线性混合，避免对 0.8 再做 sRGB 编码导致 0.906 过暗。
+    // 直接在 D2D UNORM 表面以 0.8 线性混合，避免对 0.8 再做 sRGB 编码导致 0.906 过暗；自动模式下若游戏已打开背包、地图或设置等菜单，则切回更暗的菜单背景。
     // [GameHTML] settingsview.html:49 #MainMenuDimmed.setting-mask-image: mask-image:none, #171717, opacity:0.8.
-    // Blend at 0.8 directly on the D2D UNORM surface instead of sRGB-encoding 0.8 to 0.906 (which made gameplay too dark).
+    // Blend at 0.8 directly on the D2D UNORM surface instead of sRGB-encoding 0.8 to 0.906 (which made gameplay too dark); in Automatic mode, switch to the darker menu backdrop when a game menu is open.
     const float alpha = ctx.openAlpha * config.menu_background_opacity * .01f;
-    if (config.menu_background == MenuBackgroundMode::Gameplay ||
-        (config.menu_background == MenuBackgroundMode::Automatic && GetGameSessionState() == GameSessionState::Playing)) {
+    const bool useGameplayBackdrop =
+        config.menu_background == MenuBackgroundMode::Gameplay ||
+        (config.menu_background == MenuBackgroundMode::Automatic &&
+         GetGameSessionState() == GameSessionState::Playing &&
+         !OverlayInput::Instance().IsGameMenuOpen());
+    if (useGameplayBackdrop) {
         assets.DrawNativeGlow(ctx.dc, OverlayAssets::NativeGlow::SettingsBackdrop, full, 0.8f * alpha);
         return;
     }

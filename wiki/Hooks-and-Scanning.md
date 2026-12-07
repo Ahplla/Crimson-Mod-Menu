@@ -41,6 +41,13 @@ IDA patterns support byte wildcards (?? or ?), nibble wildcards (C? or ?C), and 
 | CRIMSON_RESOLVE_CAPTURE_U8 / U16 / U32 / I32 / U64 | Safely read an unsigned or signed immediate or offset at address + disp_offset |
 | CRIMSON_RESOLVE_IS_WRITABLE_DATA | Verify address lies in a writable, non-executable data section |
 | CRIMSON_RESOLVE_IS_EXECUTABLE | Verify address lies in an executable code section |
+| CRIMSON_RESOLVE_IS_READABLE_DATA | Verify address lies in a readable non-executable data section |
+| CRIMSON_RESOLVE_IS_RTTI_LOCATOR | Verify address is a valid MSVC x64 CompleteObjectLocator inside the image |
+| CRIMSON_RESOLVE_UNIQUE_POINTER_SLOT | Locate a unique writable or read-only pointer slot referencing address and report the match count in captured_value |
+| CRIMSON_RESOLVE_POINTER_INDEX | Ensure the image pointer-slot index is built for subsequent readable data and slot queries |
+| CRIMSON_RESOLVE_NEXT_FUNCTION | Return the next .pdata function entry at or after address |
+| CRIMSON_RESOLVE_SECTION_RANGE | Return the address range and characteristics of the PE section indexed by disp_offset |
+| CRIMSON_RESOLVE_RELATIVE_CALLS | Count direct E8 rel32 calls targeting address inside executable sections and .pdata function bounds, returning captured_value as the count and resolved_address when unique |
 
 ## Managed hook operations
 
