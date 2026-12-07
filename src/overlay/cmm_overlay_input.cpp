@@ -41,7 +41,6 @@ constexpr UINT kMsgImeCandidate  = WM_APP + 0x436;
 constexpr UINT kMsgVirtualIme    = WM_APP + 0x437;
 constexpr UINT kMsgInputMethod = WM_APP + 0x438;
 constexpr UINT kMsgBrowseImeCandidate = WM_APP + 0x43A;
-constexpr UINT kMsgLoadKeyboardCandidate = WM_APP + 0x43B;
 
 // 把定长宽字符串切片转成 UTF-8（自动去掉结尾 NUL）
 // Convert a fixed-length wide-char slice to UTF-8 (trailing NULs stripped)
@@ -79,11 +78,12 @@ UINT ResolveProcessKeyVk(HWND hwnd, UINT vk, LPARAM lParam) {
     if (realVk == 0 || realVk == VK_PROCESSKEY) {
         // 扩展键（方向键、Ins/Del/Home/End 等）需要 0xE0 前缀才能映射到正确的虚拟键码。
         // Extended keys (arrows, Ins/Del/Home/End and so on) need the 0xE0 prefix to map to the right virtual-key code.
+        const HKL layout = GetKeyboardLayout(0);
         const UINT scancode = static_cast<UINT>((lParam >> 16) & 0xFF);
         const bool extended = (lParam & (1LL << 24)) != 0;
-        realVk = MapVirtualKeyW(extended ? (scancode | 0xE000u) : scancode, MAPVK_VSC_TO_VK_EX);
+        realVk = MapVirtualKeyExW(extended ? (scancode | 0xE000u) : scancode, MAPVK_VSC_TO_VK_EX, layout);
         if (realVk == 0) {
-            realVk = MapVirtualKeyW(scancode, MAPVK_VSC_TO_VK);
+            realVk = MapVirtualKeyExW(scancode, MAPVK_VSC_TO_VK, layout);
         }
     }
     return (realVk != 0 && realVk != VK_PROCESSKEY) ? realVk : vk;
@@ -1126,9 +1126,6 @@ void OverlayInput::Reset() {
     m_holdKeys.store(0);
     m_editModifiers.store(0);
     ClearTextShortcutGuards();
-    m_editCtrlRelease.store(0);
-    m_editCtrlRecovery.store(0);
-    m_editImeCtrlRecovery.store(0);
     m_holdPad.store(0);
     m_pendingActions.clear();
     m_shortcutPressCount = 0;
@@ -1239,10 +1236,7 @@ void OverlayInput::SetTextEditing(bool editing, bool multiline) {
     // 新编辑会话不得继承上一次组合键的字母保护与修饰键残留。
     // A new edit session must not inherit the previous shortcut's letter guard or modifier residue.
     m_editModifiers.store(0, std::memory_order_release);
-    m_editCtrlRelease.store(0, std::memory_order_release);
     ClearTextShortcutGuards();
-    m_editCtrlRecovery.store(0, std::memory_order_release);
-    m_editImeCtrlRecovery.store(0, std::memory_order_release);
     TsfImeManager::Instance().SetEditingActive(editing);
     {
         std::lock_guard<std::mutex> lock(m_mutex);
@@ -1291,22 +1285,6 @@ void OverlayInput::BrowseImeCandidate(std::uint32_t absoluteIndex, bool previous
     // Post the index and paging direction with the edit session to avoid accessing TSF COM objects across threads.
     const WPARAM packed = absoluteIndex | (static_cast<WPARAM>(previous) << 32);
     PostMessageW(GetAttachedWindow(), kMsgBrowseImeCandidate, packed, m_editSession.load());
-}
-
-void OverlayInput::RequestKeyboardCandidates(std::uint32_t revision, float availableWidth) {
-    // 一次投递整行宽度，编辑会话与快照编号共同拒绝过期请求。
-    // Post the complete strip width at once; edit sessions and snapshot revisions reject stale requests.
-    const auto width = static_cast<WORD>(std::clamp(std::lround(availableWidth), 1l, 65535l));
-    const auto session = static_cast<WORD>(m_editSession.load(std::memory_order_acquire));
-    TsfImeManager::Instance().SetCandidateAvailableWidth(availableWidth);
-    const std::uint64_t requestKey =
-        (static_cast<std::uint64_t>(revision) << 32) |
-        (static_cast<std::uint64_t>(session) << 16) |
-        static_cast<std::uint64_t>(width);
-    if (m_lastKeyboardCandidateRequestKey.exchange(requestKey, std::memory_order_acq_rel) == requestKey) {
-        return;
-    }
-    PostMessageW(GetAttachedWindow(), kMsgLoadKeyboardCandidate, revision, MAKELONG(session, width));
 }
 
 void OverlayInput::SelectInputMethod(std::uint32_t id) {
@@ -1738,29 +1716,19 @@ LRESULT CALLBACK OverlayInput::SubclassWndProc(HWND hwnd, UINT msg, WPARAM wPara
                 static_cast<wchar_t>((wParam >> 16) & 0xFFFF), (wParam & 0x100) != 0);
         return 0;
     }
-    if (msg == kMsgLoadKeyboardCandidate) {
-        if (self.IsTextEditing() && static_cast<unsigned>(LOWORD(lParam)) == self.m_editSession.load()) {
-            TsfImeManager::Instance().SetRenderTheme(cmm::ui::UiController::SharedThemePtr());
-            TsfImeManager::Instance().LoadKeyboardCandidatesOnWindowThread(static_cast<std::uint32_t>(wParam),
-                static_cast<float>(HIWORD(lParam)), cmm::ui::UiController::SharedTheme(), false);
-        }
-        return 0;
-    }
     if (msg == kMsgBrowseImeCandidate) {
-        if (self.IsTextEditing() && static_cast<unsigned>(lParam) == self.m_editSession.load() &&
-            !TsfImeManager::Instance().BrowseCandidateOnWindowThread(static_cast<std::uint32_t>(wParam))) {
+        if (self.IsTextEditing() && static_cast<unsigned>(lParam) == self.m_editSession.load()) {
             self.ProcessVirtualKeyOnWindowThread(hwnd, (wParam >> 32) ? VK_PRIOR : VK_NEXT, 0, false);
         }
         return 0;
     }
     if (msg == kMsgImeCandidate) {
         if (self.IsTextEditing() && static_cast<unsigned>(lParam) == self.m_editSession.load()) {
-            const auto candidates=TsfImeManager::Instance().GetSnapshot();
-            const auto keyboard=TsfImeManager::Instance().GetSnapshot(true);
-            const auto contains = [&](const ImeCandidateSnapshot& value) {
-                return value.visible && wParam >= value.pageStart && wParam - value.pageStart < value.candidates.size();
-            };
-            if (!contains(candidates) && !contains(keyboard)) return 0;
+            const auto candidates = TsfImeManager::Instance().GetSnapshot();
+            if (!candidates.visible || wParam < candidates.pageStart ||
+                wParam - candidates.pageStart >= candidates.candidates.size()) {
+                return 0;
+            }
             if (!TsfImeManager::Instance().SelectCandidateOnWindowThread(static_cast<std::uint32_t>(wParam), self.m_editSession.load()) && !candidates.fromTsf) {
                 if (HIMC imc = ImmGetContext(hwnd)) {
                     // IMM32 的选择与提交是两个步骤；完成组合后由正常 WM_IME_COMPOSITION 交付文本。
@@ -1905,47 +1873,27 @@ LRESULT CALLBACK OverlayInput::SubclassWndProc(HWND hwnd, UINT msg, WPARAM wPara
             // 先记录真实修饰键状态，再分流 IME；任何实际按键上的 Ctrl 组合都不得交给输入法处理。
             // Record real modifier state before IME dispatch; no Ctrl combination on a real key may reach the IME.
             const UINT rawVk = static_cast<UINT>(wParam);
-            UINT effectiveKey = rawVk == VK_PROCESSKEY ? ResolveProcessKeyVk(hwnd, rawVk, lParam) : rawVk;
-            if (rawVk == VK_PROCESSKEY && effectiveKey == VK_PROCESSKEY) {
-                const UINT scan = static_cast<UINT>((lParam >> 16) & 0xffu);
-                const bool extended = (lParam & (1LL << 24)) != 0;
-                effectiveKey = MapVirtualKeyExW(extended ? (scan | 0xe000u) : scan,
-                    MAPVK_VSC_TO_VK_EX, GetKeyboardLayout(0));
-            }
-            // 输入法通知交给 TSF 读取候选；字符与按键分开判断，避免延迟字符吞掉 Ctrl+A 的首次按下。
-            // Let IME notifications reach TSF for candidates; judge character and key messages separately so a delayed character cannot swallow Ctrl+A.
+            const UINT effectiveKey = rawVk == VK_PROCESSKEY ? ResolveProcessKeyVk(hwnd, rawVk, lParam) : rawVk;
+            // 先记录真实修饰键状态，再分流 IME；任何 Ctrl 编辑快捷键都不得交给输入法处理。
+            // Record real modifier state before IME dispatch; Ctrl editing shortcuts must not reach the IME.
             self.UpdateEditModifiers(hwnd, msg, wParam, lParam);
-            const bool recoveredImeCtrl = rawVk == VK_PROCESSKEY &&
-                (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) &&
-                !IsModifierVk(effectiveKey) && self.RecoverImeCtrlForCurrentKey(hwnd);
-            const bool ctrlShortcut = !IsModifierVk(effectiveKey) &&
-                (self.IsImeShortcutFrame(rawVk) || self.IsCtrlShortcutDown() ||
-                 recoveredImeCtrl);
-            // 消息记录的 Ctrl 是输入法伪键的编辑快捷键，拒绝原样交给系统输入法。
-            // Message-recorded Ctrl on an IME pseudo key is an editor shortcut and must not reach the system IME unchanged.
-            if (rawVk == VK_PROCESSKEY && (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN)) {
-                self.m_imeMessageShortcut.store(self.IsCtrlShortcutDown(), std::memory_order_release);
-            } else if (rawVk == VK_PROCESSKEY || rawVk == VK_CONTROL ||
-                rawVk == VK_LCONTROL || rawVk == VK_RCONTROL) {
-                self.m_imeMessageShortcut.store(false, std::memory_order_release);
-            }
-            // 输入法伪键的 AltGr 字母必须留给字符消息，避免未聚焦测试窗口或输入法把字符解释成 Ctrl+A。
-            // AltGr letters from an IME pseudo key must remain available to their character message so an unfocused test window or the IME cannot turn the character into Ctrl+A.
             const bool altGrLetter = rawVk == VK_PROCESSKEY &&
                 effectiveKey >= 'A' && effectiveKey <= 'Z' &&
-                (self.m_editModifiers.load(std::memory_order_acquire) & 48u) != 0u &&
-                (msg == WM_SYSKEYDOWN || (lParam & (1LL << 29)) != 0);
+                ((self.m_editModifiers.load(std::memory_order_acquire) & 48u) != 0u ||
+                 msg == WM_SYSKEYDOWN || (lParam & (1LL << 29)) != 0);
+            const bool isKeyDown = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
+            const bool isKeyUp = msg == WM_KEYUP || msg == WM_SYSKEYUP;
+            const bool ctrlShortcut = !IsModifierVk(effectiveKey) && !altGrLetter &&
+                ((isKeyDown && self.IsCtrlShortcutDown()) ||
+                 (isKeyUp && self.HasActiveShortcutForKey(effectiveKey)));
             if (!ctrlShortcut && !altGrLetter &&
                 self.HandleImeMessage(hwnd, msg, wParam, lParam, &imeRes)) {
                 return imeRes;
             }
-            if (msg != WM_CHAR && (msg == WM_KEYDOWN || msg == WM_KEYUP) && rawVk == VK_PROCESSKEY) {
-                // AltGr 字母由字符消息上屏，其他普通输入法按键继续交由系统输入法处理。
-                // AltGr letters insert through their character message; other ordinary IME keys still reach the system IME.
-                if (!self.m_imeMessageShortcut.load(std::memory_order_acquire) &&
-                    !ctrlShortcut && !altGrLetter) {
-                    return DefWindowProcW(hwnd, msg, wParam, lParam);
-                }
+            if (rawVk == VK_PROCESSKEY && (isKeyDown || isKeyUp) && !ctrlShortcut && !altGrLetter) {
+                // 普通输入法按键交由系统输入法处理。
+                // Ordinary IME keys continue to the system IME.
+                return DefWindowProcW(hwnd, msg, wParam, lParam);
             }
         }
         if (self.HandleWin32Message(hwnd, msg, wParam, lParam)) {
@@ -2008,110 +1956,43 @@ void OverlayInput::RestoreCursorOnWindowThread(HWND hwnd, WNDPROC original) {
     }
 }
 
-// Ctrl 快捷键只读取真实窗口消息记录的 Ctrl 状态；物理状态只在当前输入法伪键上单独恢复。
-// A Ctrl shortcut reads only Ctrl recorded by real window messages; physical state is recovered separately for the current IME pseudo key.
+// Ctrl 快捷键优先读取窗口消息记录的修饰键状态；若消息漏记，则兜底读取物理键状态（排除 AltGr）。
+// Ctrl shortcuts prefer window-message modifier state; when a press message was missed, fall back to physical key state (excluding AltGr).
 bool OverlayInput::IsCtrlShortcutDown() const noexcept {
     const unsigned mods = m_editModifiers.load(std::memory_order_acquire);
-    return (mods & 3u) != 0u && (mods & 48u) == 0u;
-}
-
-bool OverlayInput::RecoverImeCtrl() const noexcept {
-    const unsigned ctrlRelease = m_editCtrlRelease.load(std::memory_order_acquire);
-    if ((ctrlRelease & 3u) == 3u &&
-        m_editCtrlRecovery.load(std::memory_order_acquire) <
-            m_editCtrlReleaseSerial.load(std::memory_order_acquire)) return false;
+    if ((mods & 48u) != 0u) return false;
+    if ((mods & 3u) != 0u) return true;
     const auto asyncDown = [](int vk) {
         return (g_origGetAsyncKeyState ? g_origGetAsyncKeyState(vk) : ::GetAsyncKeyState(vk)) & 0x8000;
     };
     return !asyncDown(VK_MENU) && asyncDown(VK_CONTROL) != 0;
 }
 
-bool OverlayInput::CanRecoverImeCtrl(HWND hwnd) const noexcept {
-    if (!hwnd || !IsWindow(hwnd) || GetForegroundWindow() != hwnd) return false;
-    GUITHREADINFO info{};
-    info.cbSize = sizeof(info);
-    if (!GetGUIThreadInfo(GetWindowThreadProcessId(hwnd, nullptr), &info)) return false;
-    return info.hwndFocus == hwnd && info.hwndActive == hwnd &&
-        (info.flags & (GUI_INMOVESIZE | GUI_INMENUMODE | GUI_POPUPMENUMODE | GUI_SYSTEMMENUMODE)) == 0u;
-}
-
-bool OverlayInput::RecoverImeCtrlForCurrentKey(HWND hwnd) {
-    // 物理恢复仅在当前输入法字母伪键的按下消息上执行一次，AltGr 与真实消息 Ctrl 不参与。
-    // Physical recovery runs once for this IME letter keydown only; AltGr and message-recorded Ctrl are excluded.
-    const unsigned currentRecovery =
-        m_editCtrlReleaseSerial.load(std::memory_order_acquire);
-    if (m_editImeCtrlRecovery.load(std::memory_order_acquire) ==
-            currentRecovery ||
-        (IsImeShortcutFrame(VK_PROCESSKEY) &&
-         m_editModifiers.load(std::memory_order_acquire) != 0u) ||
-        !CanRecoverImeCtrl(hwnd) || !RecoverImeCtrl()) return false;
-    m_editImeCtrlRecovery.store(
-        std::max(1u, currentRecovery),
-        std::memory_order_release);
-    return true;
+bool OverlayInput::HasActiveShortcutForKey(UINT vk) const noexcept {
+    if (vk < 'A' || vk > 'Z') return false;
+    const unsigned bit = 1u << (vk - 'A');
+    return ((m_textShortcutActive.load(std::memory_order_acquire) |
+             m_imeShortcutGuard.load(std::memory_order_acquire)) & bit) != 0u;
 }
 
 // 按窗口消息顺序记录修饰键与长按状态；IME 分流前调用，保证真实按键优先于异步键盘表。
 // Record modifiers and holds in window-message order before IME dispatch, so real keys take precedence over asynchronous keyboard tables.
 void OverlayInput::UpdateEditModifiers(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     if (msg != WM_KEYDOWN && msg != WM_SYSKEYDOWN && msg != WM_KEYUP && msg != WM_SYSKEYUP) return;
-    // 输入法激活时修饰键也可能以 VK_PROCESSKEY 到达，先还原真实键码再记录。
-    // Under an active IME a modifier can also arrive as VK_PROCESSKEY, so resolve the real key code before recording.
+    // 输入法激活时按键也可能以 VK_PROCESSKEY 到达，先还原真实键码再记录。
+    // Under an active IME a key can also arrive as VK_PROCESSKEY, so resolve the real key code before recording.
     const UINT rawVk = static_cast<UINT>(wParam);
-    UINT effVk = rawVk == VK_PROCESSKEY ? ResolveProcessKeyVk(hwnd, rawVk, lParam) : rawVk;
-    // 未聚焦窗口的输入法伪键可能没有真实虚拟键码；只补回字母扫描码，不伪造修饰键。
-    // An IME pseudo key in an unfocused window may lack a real virtual code; recover letters from scancodes without inventing modifiers.
-    if (rawVk == VK_PROCESSKEY && effVk == VK_PROCESSKEY) {
-        const UINT scan = static_cast<UINT>((lParam >> 16) & 0xffu);
-        if (scan >= 0x10u && scan <= 0x19u) {
-            effVk = static_cast<UINT>('A' + scan - 0x10u);
-        } else if (scan >= 0x1eu && scan <= 0x26u) {
-            effVk = static_cast<UINT>('A' + scan - 0x1eu);
-        } else if (scan >= 0x2cu && scan <= 0x32u) {
-            effVk = static_cast<UINT>('Z' - (scan - 0x2cu));
-        }
-    }
-    // 快速点按可能丢失修饰键按下消息；输入法伪键可按物理状态恢复 Ctrl。
-    // Quick taps may miss the Ctrl press; an IME pseudo key may recover it from physical state.
+    const UINT effVk = rawVk == VK_PROCESSKEY ? ResolveProcessKeyVk(hwnd, rawVk, lParam) : rawVk;
     const auto asyncDown = [](int vk) {
         return (g_origGetAsyncKeyState ? g_origGetAsyncKeyState(vk) : ::GetAsyncKeyState(vk)) & 0x8000;
     };
-    const bool modifierKey = IsModifierVk(effVk);
-    // 只以窗口消息记录 Ctrl 松键，普通的字符消息不能改变按键顺序。
-    // Record only Ctrl up messages; ordinary character messages cannot alter key order.
     const bool rightControl = effVk == VK_RCONTROL || (effVk == VK_CONTROL && (lParam & (1LL << 24)));
     const unsigned controlBit = rightControl ? 2u : 1u;
-    unsigned previousModifiers = m_editModifiers.load(std::memory_order_acquire);
+    const unsigned previousModifiers = m_editModifiers.load(std::memory_order_acquire);
     const bool physicalAlt = asyncDown(VK_MENU);
     const bool altGrRelease = physicalAlt &&
         (effVk == VK_CONTROL || effVk == VK_LCONTROL || effVk == VK_RCONTROL) &&
         (msg == WM_KEYUP || msg == WM_SYSKEYUP);
-    // 按真实按键消息更新修饰键状态，字符消息不会清除按下中的 Ctrl。
-    // Update modifiers from real key messages; character messages never clear a held Ctrl.
-    if ((msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) && rawVk != VK_PROCESSKEY && !modifierKey &&
-        (previousModifiers & 0x3cu) != 0u &&
-        m_editCtrlReleaseSerial.load(std::memory_order_acquire) == 0u &&
-        !asyncDown(VK_CONTROL) && !asyncDown(VK_MENU) && !asyncDown(VK_SHIFT)) {
-        m_editModifiers.fetch_and(~0x3cu, std::memory_order_acq_rel);
-        previousModifiers &= ~0x3cu;
-    }
-    const unsigned priorControl = previousModifiers & 3u;
-    // 松键序列只在 Ctrl 确实由消息记录为按下时建立，快速点按可继续使用物理态恢复。
-    // Create a release serial only when a message recorded Ctrl as down; quick taps can still use physical-state recovery.
-    const bool allControlReleased = (msg == WM_KEYUP || msg == WM_SYSKEYUP) &&
-        (effVk == VK_CONTROL || effVk == VK_LCONTROL || effVk == VK_RCONTROL) &&
-        priorControl != 0u && (priorControl & ~controlBit) == 0u;
-    if (modifierKey && (msg == WM_KEYUP || msg == WM_SYSKEYUP) &&
-        (effVk == VK_CONTROL || effVk == VK_LCONTROL || effVk == VK_RCONTROL)) {
-        if (allControlReleased) {
-            m_editCtrlRelease.fetch_or(controlBit, std::memory_order_release);
-            m_editCtrlReleaseSerial.fetch_add(1u, std::memory_order_release);
-        }
-    } else if (modifierKey && (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) &&
-        (effVk == VK_CONTROL || effVk == VK_LCONTROL || effVk == VK_RCONTROL)) {
-        m_editCtrlRelease.store(0, std::memory_order_release);
-        m_editImeCtrlRecovery.store(0, std::memory_order_release);
-    }
     const bool rightShift = effVk == VK_RSHIFT ||
         (effVk == VK_SHIFT && MapVirtualKeyW((lParam >> 16) & 0xff, MAPVK_VSC_TO_VK_EX) == VK_RSHIFT);
     // Alt 单独记录（16=左，32=右），AltGr 会附带伪造的左 Ctrl，不能当作 Ctrl 快捷键。
@@ -2132,7 +2013,7 @@ void OverlayInput::UpdateEditModifiers(HWND hwnd, UINT msg, WPARAM wParam, LPARA
     if (altGrRelease) {
         m_editModifiers.store(ReleaseSyntheticAltGrControl(previousModifiers, msg == WM_SYSKEYUP,
             physicalAlt, controlBit), std::memory_order_release);
-    } else if (!imeLetter) {
+    } else if (!imeLetter && modifier != 0u) {
         if (down) m_editModifiers.fetch_or(modifier);
         else m_editModifiers.fetch_and(~modifier);
     }
@@ -2159,39 +2040,6 @@ bool OverlayInput::AcceptTextShortcut(UINT key) noexcept {
     return (m_textShortcutActive.fetch_or(bit, std::memory_order_acq_rel) & bit) == 0u;
 }
 
-bool OverlayInput::IsImeShortcutFrame(UINT rawVk) noexcept {
-    if (rawVk != VK_PROCESSKEY) return false;
-    // 伪键只负责结束上一枚字母的字符阶段，不能把下一枚普通输入法字母当成 Ctrl 快捷键。
-    // A pseudo key only ends the previous letter's character phase and cannot turn the next ordinary IME letter into a Ctrl shortcut.
-    if ((m_textShortcutActive.load(std::memory_order_acquire) &
-         m_textShortcutReleased.load(std::memory_order_acquire)) != 0u) {
-        m_textShortcutActive.store(0u, std::memory_order_release);
-        m_textShortcutReleased.store(0u, std::memory_order_release);
-    }
-    // 上一次输入法快捷键仍未松键时，同一字母的自动重复属于该快捷键。
-    // While a previously handled IME shortcut remains held, auto-repeat of that letter belongs to the shortcut.
-    const unsigned active = m_imeShortcutGuard.load(std::memory_order_acquire);
-    if ((active & ~m_textShortcutReleased.load(std::memory_order_acquire)) != 0u) {
-        return true;
-    }
-    // Ctrl 已松开但匹配字符尚未到达时，后续按键仍属于该组合键的字符阶段。
-    // After Ctrl releases before its matching character arrives, later keys remain in the shortcut's character phase.
-    if (m_imeShortcutReleased.load(std::memory_order_acquire) != 0u) {
-        return true;
-    }
-    // 新输入法字母结束此前的字符保护与物理恢复阶段；AltGr 已在输入法分流前排除。
-    // A new IME letter ends the previous character guard and physical recovery phase; AltGr is already excluded before IME dispatch.
-    m_imeShortcutGuard.store(0u, std::memory_order_release);
-    m_imeShortcutReleased.store(0u, std::memory_order_release);
-    m_editImeCtrlRecovery.store(0u, std::memory_order_release);
-    return false;
-}
-
-void OverlayInput::MarkTextShortcutConsumed() noexcept {
-    // 在按键已经产生编辑动作；松键后由独立保护处理唯一一次迟到字符。
-    // The key already produced its action; a separate guard handles its single delayed character after release.
-}
-
 void OverlayInput::ClearTextShortcutGuards() noexcept {
     m_textShortcutActive.store(0u, std::memory_order_release);
     m_imeShortcutGuard.store(0u, std::memory_order_release);
@@ -2207,6 +2055,9 @@ bool OverlayInput::ConsumeTextShortcutCharacter(wchar_t character) noexcept {
     if (letter >= L'A' && letter <= L'Z') {
         const unsigned bit = 1u << (letter - L'A');
         if ((m_textShortcutReleased.fetch_and(~bit, std::memory_order_acq_rel) & bit) != 0u) {
+            m_imeShortcutGuard.fetch_and(~bit, std::memory_order_acq_rel);
+            m_imeShortcutReleased.fetch_and(~bit, std::memory_order_acq_rel);
+            m_imeShortcutCompleted.fetch_and(~bit, std::memory_order_acq_rel);
             return true;
         }
     }
@@ -2215,25 +2066,24 @@ bool OverlayInput::ConsumeTextShortcutCharacter(wchar_t character) noexcept {
 }
 
 bool OverlayInput::ConsumeImeShortcutCharacter(wchar_t character) noexcept {
-    // 输入法伪字符清除对应的已执行和已松键保护；其他字符结束全局恢复阶段。
-    // An IME character clears its consumed and released guards; another character ends the global recovery phase.
+    // 输入法伪字符清除对应的已执行和已松键保护；其他字符结束保护阶段。
+    // An IME character clears its consumed and released guards; another character ends the guard phase.
     const wchar_t letter = character >= L'a' && character <= L'z' ? static_cast<wchar_t>(character - L'a' + L'A') : character;
     if (letter >= L'A' && letter <= L'Z') {
         const unsigned bit = 1u << (letter - L'A');
         const unsigned guarded = m_imeShortcutGuard.fetch_and(~bit, std::memory_order_acq_rel);
-        if ((guarded & bit) != 0u) {
-            m_imeShortcutReleased.fetch_and(~bit, std::memory_order_acq_rel);
-            // 相同字符已在快捷键按下消息中执行过动作时，不得重复执行编辑动作。
-            // If the same character already completed its action on the shortcut keydown, it must not repeat that action.
-            if ((m_imeShortcutCompleted.fetch_and(~bit, std::memory_order_acq_rel) & bit) != 0u) return true;
-            m_editCtrlRecovery.store(0u, std::memory_order_release);
+        const unsigned released = m_imeShortcutReleased.fetch_and(~bit, std::memory_order_acq_rel);
+        if (((guarded | released) & bit) != 0u) {
+            if ((m_imeShortcutCompleted.fetch_and(~bit, std::memory_order_acq_rel) & bit) != 0u) {
+                // 若字符在按键松开前已到达并被吞掉，同步清掉在按标记，防止松键时再次触发保护。
+                // If the character arrived before key release and was swallowed, clear the active bit so release does not re-arm the guard.
+                m_textShortcutActive.fetch_and(~bit, std::memory_order_acq_rel);
+                return true;
+            }
             return !IsCtrlShortcutDown();
         }
     }
-    // 迟到字符若不是对应字母，视为该快捷键的字符阶段已经结束。
-    // A delayed character other than the matching letter ends that shortcut's character phase.
     m_imeShortcutReleased.store(0u, std::memory_order_release);
-    m_editCtrlRecovery.store(0u, std::memory_order_release);
     return false;
 }
 
@@ -2253,12 +2103,8 @@ bool OverlayInput::HandleWin32Message(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
     // Release or focus loss immediately cancels holds; the action queue still accepts only initial presses.
     if (msg == WM_KILLFOCUS || (msg == WM_ACTIVATEAPP && !wParam)) {
         m_holdKeys.store(0);
-        m_imeMessageShortcut.store(false, std::memory_order_release);
         m_editModifiers.store(0);
-        m_editCtrlRelease.store(0);
         ClearTextShortcutGuards();
-        m_editCtrlRecovery.store(0);
-        m_editImeCtrlRecovery.store(0);
         m_holdPad.store(0);
         std::lock_guard<std::mutex> lock(m_mutex);
         m_mouseState.leftDown = false;
@@ -2271,10 +2117,7 @@ bool OverlayInput::HandleWin32Message(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
     if (!m_textEditing.load(std::memory_order_acquire) &&
         (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN || msg == WM_KEYUP || msg == WM_SYSKEYUP)) {
         m_editModifiers.store(0, std::memory_order_release);
-        m_editCtrlRelease.store(0, std::memory_order_release);
         ClearTextShortcutGuards();
-        m_editCtrlRecovery.store(0, std::memory_order_release);
-        m_editImeCtrlRecovery.store(0, std::memory_order_release);
     }
     UpdateEditModifiers(hwnd, msg, wParam, lParam);
 
@@ -2442,42 +2285,17 @@ bool OverlayInput::HandleWin32Message(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
         }
         if (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) {
             const UINT rawVk = static_cast<UINT>(wParam);
-            UINT vk = ResolveProcessKeyVk(hwnd, static_cast<UINT>(wParam), lParam);
-            // 编辑控件尚未获得聚焦时，系统输入法可能无法报告伪键字母；按当前布局的扫描码补回字母。
-            // When the editor has not received focus, the system IME may omit its pseudo-key letter; recover it from the current-layout scan code.
-            if (rawVk == VK_PROCESSKEY && vk == VK_PROCESSKEY) {
-                const HKL layout = GetKeyboardLayout(0);
-                const UINT scan = static_cast<UINT>((lParam >> 16) & 0xffu);
-                const bool extended = (lParam & (1LL << 24)) != 0;
-                vk = MapVirtualKeyExW(extended ? (scan | 0xe000u) : scan, MAPVK_VSC_TO_VK_EX, layout);
-                if (vk == 0 || vk == VK_PROCESSKEY) {
-                    vk = MapVirtualKeyExW(scan, MAPVK_VSC_TO_VK, layout);
-                }
-            }
+            const UINT vk = ResolveProcessKeyVk(hwnd, rawVk, lParam);
             // Ctrl+Alt（含 AltGr）用于输入字符（如波兰语 AltGr+A = ą），不作为编辑快捷键。
             // Ctrl+Alt (including AltGr) types characters (e.g. Polish AltGr+A = ą) and is not an editing shortcut.
             const bool altGrLetter = rawVk == VK_PROCESSKEY && vk >= 'A' && vk <= 'Z' &&
                 (m_editModifiers.load(std::memory_order_acquire) & 48u) != 0u;
-            // AltGr 字母只经其字符消息上屏，不能进入 Ctrl 编辑快捷键分支。
-            // AltGr letters insert only through their character message and cannot enter the Ctrl editing shortcut branch.
             if (altGrLetter) return false;
-            const bool ctrl = IsImeShortcutFrame(rawVk) ||
-                (!(rawVk == VK_PROCESSKEY && vk >= 'A' && vk <= 'Z') &&
-                 (IsCtrlShortcutDown() ||
-                  m_editImeCtrlRecovery.load(std::memory_order_acquire) != 0u));
-            // 已记录的真实 Ctrl 按下优先于伪键字母分流，包括未获前台焦点的游戏窗口。
-            // Recorded real Ctrl takes precedence over IME letter dispatch, including a game window without foreground focus.
-            const bool messageCtrl = IsCtrlShortcutDown() ||
-                m_editImeCtrlRecovery.load(std::memory_order_acquire) != 0u;
-            // 输入法伪键上报的字母经字符消息分流。
-            // Letters reported by an IME pseudo key are dispatched through their character messages.
+            const bool ctrl = IsCtrlShortcutDown();
             const bool imeLetter = rawVk == VK_PROCESSKEY && vk >= 'A' && vk <= 'Z';
-            if (imeLetter && messageCtrl) {
-                m_imeMessageShortcut.store(false, std::memory_order_release);
-            }
-            // 输入法伪字母没有真实 Ctrl 消息时，按普通文字继续交给系统输入法。
-            // An IME letter without a real Ctrl message remains normal text for the system IME.
-            if ((imeLetter && !ctrl && !messageCtrl) || altGrLetter) return false;
+            // 输入法伪字母没有 Ctrl 按下时，按普通文字继续交给系统输入法。
+            // An IME letter without Ctrl held remains normal text for the system IME.
+            if (imeLetter && !ctrl) return false;
             const bool shift = (m_editModifiers.load()&12u) || ((g_origGetAsyncKeyState ? g_origGetAsyncKeyState(VK_SHIFT) : ::GetAsyncKeyState(VK_SHIFT))&0x8000);
             const bool multiline = m_textMultiline.load(std::memory_order_acquire);
             // 确认只接收首次按下，取消后不能由系统按键重复重新起计时。
@@ -2487,24 +2305,24 @@ bool OverlayInput::HandleWin32Message(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             std::unique_lock<std::mutex> lock(m_mutex);
             // Ctrl 组合键处理文本编辑；Enter 统一由单行与多行分支处理。
             // Ctrl combinations handle text editing; Enter uses the shared single-line/multiline branch below.
-            if ((ctrl || (imeLetter && messageCtrl)) && !IsModifierVk(vk)) {
+            if (ctrl && !IsModifierVk(vk)) {
                 // 同一次按键的自动重复只执行一次编辑动作。
                 // Auto-repeat from one physical key press executes its editing action only once.
                 if (vk >= 'A' && vk <= 'Z') {
                     if (!AcceptTextShortcut(vk)) return true;
                     if (imeLetter) m_imeShortcutGuard.fetch_or(1u << (vk - 'A'), std::memory_order_release);
-                    MarkTextShortcutConsumed();
                 }
-                if (vk == 'A') {
-                    m_textEvents.keyEvents.push_back({ TextKeyAction::SelectAll, false });
-                    if (imeLetter) m_imeShortcutCompleted.fetch_or(1u << (vk - 'A'), std::memory_order_release);
-                    return true;
-                }
-                if (vk == 'C') { m_textEvents.keyEvents.push_back({ TextKeyAction::Copy, false }); return true; }
-                if (vk == 'X') { m_textEvents.keyEvents.push_back({ TextKeyAction::Cut, false }); return true; }
-                if (vk == 'V') { m_textEvents.keyEvents.push_back({ TextKeyAction::Paste, false }); return true; }
-                if (vk == 'Z') { m_textEvents.keyEvents.push_back({ shift ? TextKeyAction::Redo : TextKeyAction::Undo }); return true; }
-                if (vk == 'Y') { m_textEvents.keyEvents.push_back({ TextKeyAction::Redo }); return true; }
+                const auto markImeDone = [&]() {
+                    if (imeLetter && vk >= 'A' && vk <= 'Z') {
+                        m_imeShortcutCompleted.fetch_or(1u << (vk - 'A'), std::memory_order_release);
+                    }
+                };
+                if (vk == 'A') { m_textEvents.keyEvents.push_back({ TextKeyAction::SelectAll, false }); markImeDone(); return true; }
+                if (vk == 'C') { m_textEvents.keyEvents.push_back({ TextKeyAction::Copy, false }); markImeDone(); return true; }
+                if (vk == 'X') { m_textEvents.keyEvents.push_back({ TextKeyAction::Cut, false }); markImeDone(); return true; }
+                if (vk == 'V') { m_textEvents.keyEvents.push_back({ TextKeyAction::Paste, false }); markImeDone(); return true; }
+                if (vk == 'Z') { m_textEvents.keyEvents.push_back({ shift ? TextKeyAction::Redo : TextKeyAction::Undo }); markImeDone(); return true; }
+                if (vk == 'Y') { m_textEvents.keyEvents.push_back({ TextKeyAction::Redo }); markImeDone(); return true; }
                 if (vk == VK_INSERT) { m_textEvents.keyEvents.push_back({ TextKeyAction::Copy }); return true; }
             }
             if (shift && vk == VK_INSERT) { m_textEvents.keyEvents.push_back({TextKeyAction::Paste}); return true; }
@@ -2597,9 +2415,6 @@ bool OverlayInput::HandleWin32Message(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                 const bool wasGuarded = (m_imeShortcutGuard.fetch_and(~bit, std::memory_order_acq_rel) & bit) != 0u;
                 if (wasActive) m_textShortcutReleased.fetch_or(bit, std::memory_order_acq_rel);
                 if (wasGuarded) m_imeShortcutReleased.fetch_or(bit, std::memory_order_acq_rel);
-            }
-            if (static_cast<UINT>(wParam) == VK_PROCESSKEY) {
-                m_editImeCtrlRecovery.store(0u, std::memory_order_release);
             }
             return true;
         }

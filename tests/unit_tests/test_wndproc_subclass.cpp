@@ -282,6 +282,24 @@ int TestWndProcSubclassChain() {
     const auto editorNavigation = input.ConsumeTextEditEvents();
     WNDPROC_EXPECT(editorNavigation.keyEvents.size() == 1 &&
         editorNavigation.keyEvents.front().action == cmm::TextKeyAction::MoveRight);
+    // 输入法激活时 Ctrl+C/X/V 必须触发复制/剪切/粘贴，且不得插入延迟字符 c/x/v。
+    // With IME active, Ctrl+C/X/V must trigger Copy/Cut/Paste without inserting delayed c/x/v characters.
+    SendMessageW(a, WM_KEYDOWN, VK_CONTROL, 0);
+    SendMessageW(a, WM_KEYDOWN, VK_PROCESSKEY, static_cast<LPARAM>(0x2e) << 16);
+    SendMessageW(a, WM_CHAR, L'c', 0);
+    SendMessageW(a, WM_KEYUP, VK_PROCESSKEY, static_cast<LPARAM>(0x2e) << 16 | (static_cast<LPARAM>(1) << 30) | (static_cast<LPARAM>(1) << 31));
+    SendMessageW(a, WM_KEYDOWN, VK_PROCESSKEY, static_cast<LPARAM>(0x2d) << 16);
+    SendMessageW(a, WM_KEYUP, VK_PROCESSKEY, static_cast<LPARAM>(0x2d) << 16 | (static_cast<LPARAM>(1) << 30) | (static_cast<LPARAM>(1) << 31));
+    SendMessageW(a, WM_KEYDOWN, VK_PROCESSKEY, static_cast<LPARAM>(0x2f) << 16);
+    SendMessageW(a, WM_KEYUP, VK_PROCESSKEY, static_cast<LPARAM>(0x2f) << 16 | (static_cast<LPARAM>(1) << 30) | (static_cast<LPARAM>(1) << 31));
+    SendMessageW(a, WM_KEYUP, VK_CONTROL, 0);
+    SendMessageW(a, WM_CHAR, L'v', 0);
+    const auto imeClipboard = input.ConsumeTextEditEvents();
+    WNDPROC_EXPECT(imeClipboard.keyEvents.size() == 3 &&
+        imeClipboard.keyEvents[0].action == cmm::TextKeyAction::Copy &&
+        imeClipboard.keyEvents[1].action == cmm::TextKeyAction::Cut &&
+        imeClipboard.keyEvents[2].action == cmm::TextKeyAction::Paste &&
+        imeClipboard.appendedUtf8.empty());
     input.SetTextEditing(false);
     input.DetachFromWindow();
     Pump();

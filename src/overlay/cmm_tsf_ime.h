@@ -119,21 +119,7 @@ public:
 
     // 获取最新候选词快照（线程安全，供渲染线程每帧调用）
     // Fetch the latest candidate snapshot (thread-safe, called per frame from the render thread)
-    ImeCandidateSnapshot GetSnapshot(bool virtualKeyboard = false) const;
-    // 按当前候选条可用宽度一次读取足够容纳的候选。
-    // Fill enough candidates for the current strip width in one window-thread pass.
-    void LoadKeyboardCandidatesOnWindowThread(std::uint32_t revision, float availableWidth,
-                                              const ui::UiTheme& theme, bool immediate);
-    // 在发布前按候选条宽度读取整批词条，不经过逐帧显示补足。
-    // Read the full candidate batch before publication instead of filling it item by item on later frames.
-    bool PrepareCandidatesForDisplay(ITfCandidateListUIElement* list,
-                                     ImeCandidateSnapshot& snapshot, float availableWidth);
-    // 设置候选条宽度，供下一次输入法候选通知直接读取整批词。
-    // Set the candidate strip width for the next IME notification to read its full batch.
-    void SetCandidateAvailableWidth(float availableWidth);
-    // 登记已加载的游戏字体主题，窗口线程按相同字宽读取候选。
-    // Register the loaded game-font theme so the window thread measures candidates with the same fonts.
-    void SetRenderTheme(const ui::UiTheme* theme);
+    ImeCandidateSnapshot GetSnapshot() const;
 
     // 当前是否已由 TSF 采集到活跃候选词
     // Whether TSF currently holds active candidates
@@ -160,7 +146,6 @@ public:
         const std::function<void(const std::wstring&, LONG, const std::wstring&, bool)>& update, std::uint32_t session);
     bool ChangeCandidatePageOnWindowThread(int direction);
     bool SelectCandidateOnWindowThread(std::uint32_t absoluteIndex, std::uint32_t session = 0);
-    bool BrowseCandidateOnWindowThread(std::uint32_t absoluteIndex);
     void EndVirtualInputOnWindowThread();
     void SetVirtualCaretOnWindowThread(RECT caret);
     // 原生候选元素在本会话继续由系统绘制，后续更新不得再次发布叠加候选。
@@ -178,21 +163,8 @@ private:
     std::atomic<bool>            m_attached{false};
     mutable std::mutex           m_snapshotMutex;
     ImeCandidateSnapshot         m_snapshot{};
-    // 虚拟键盘的补取结果独立保存，普通候选窗始终读取原生分页快照。
-    // Store virtual-keyboard refills separately so the ordinary candidate popup always reads the native page snapshot.
-    ImeCandidateSnapshot         m_keyboardSnapshot{};
     std::uint32_t                m_snapshotRevision = 0;
-    // 最近受理的虚拟键盘宽度请求，用于拒绝渲染线程每帧重复读取。
-    // The last accepted virtual-keyboard width rejects duplicate reads from the render thread every frame.
-    std::uint32_t                m_keyboardRequestRevision = 0;
-    std::uint32_t                m_keyboardRequestWidth = 0;
     std::vector<InputMethodChoice> m_inputMethods;
-    // 候选条一次发布所需宽度；通知到达时按此宽度读取整批词条。
-    // Candidate strip publish width; a notification reads the full visible batch using this width.
-    std::atomic<float>           m_candidateAvailableWidth{0.0f};
-    // 主题属于进程级菜单控制器；编辑结束时清指针，避免空闲输入法通知使用菜单资源。
-    // The theme belongs to the process-wide menu controller; clear the pointer after editing so idle IME notifications do not use menu resources.
-    std::atomic<const ui::UiTheme*> m_renderTheme{nullptr};
 };
 
 } // namespace cmm

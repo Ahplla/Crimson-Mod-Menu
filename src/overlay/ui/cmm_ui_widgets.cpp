@@ -2318,8 +2318,8 @@ void RenderExternalTextEditor(const RenderContext& ctx, const ExternalTextEditor
 void RenderVirtualKeyboard(const RenderContext& ctx) {
     const auto& vk = ctx.model->virtualKeyboard;
     if (!vk.active || !ctx.model->isEditingText) return;
-    const auto inputMethods = TsfImeManager::Instance().GetInputMethods();
-    const auto candidates = TsfImeManager::Instance().GetSnapshot(true);
+    const auto inputMethods = vk.choosingInputMethod ? TsfImeManager::Instance().GetInputMethods() : std::vector<InputMethodChoice>{};
+    const auto candidates = TsfImeManager::Instance().GetSnapshot();
     // [GameCSS] cdcommon.css:86-92 .builtin_editbox：深灰底、边线与聚焦橙色；几何遵循用户要求的全宽贴底键盘。
     // [GameCSS] cdcommon.css:86-92 .builtin_editbox: dark gray fill, border and orange focus; geometry follows the requested full-width dock.
     ctx.dc->FillRectangle(vk.panelBounds, ctx.theme->Backdrop());
@@ -2394,12 +2394,12 @@ void RenderVirtualKeyboard(const RenderContext& ctx) {
             // [GameCSS] settingsview.css:68 .setting-button-item-name retains label spacing; system names use native keyguide type, while candidates center inside their text boxes.
             auto textBounds = key.bounds;
             auto* format = ctx.theme->FormatValue();
-            if (key.kind == VirtualKeyKind::InputMethod) { textBounds.left += 10; textBounds.right -= 10; }
-            if (key.kind == VirtualKeyKind::InputMethod) format = ctx.theme->FormatKeyguide();
+            const bool needsClip = key.kind == VirtualKeyKind::InputMethod || key.kind == VirtualKeyKind::Candidate;
+            if (key.kind == VirtualKeyKind::InputMethod) { textBounds.left += 10; textBounds.right -= 10; format = ctx.theme->FormatKeyguide(); }
             if (key.kind == VirtualKeyKind::Candidate) { textBounds.left += 8; textBounds.right -= 8; format = ctx.theme->FormatValue(); }
-            ctx.dc->PushAxisAlignedClip(key.bounds, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            if (needsClip) ctx.dc->PushAxisAlignedClip(key.bounds, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
             ctx.theme->DrawTextShadowed(ctx.dc, key.label, format, textBounds, keyText);
-            ctx.dc->PopAxisAlignedClip();
+            if (needsClip) ctx.dc->PopAxisAlignedClip();
         } else {
             // [GameCSS] templatecommon.css:364 与 keyguide.css:393 参考 27px 图标及 5px 间距，功能名与图标整体居中。
             // [GameCSS] templatecommon.css:364 and keyguide.css:393 reference 27px icons and a 5px gap, centering symbol and function name together.
