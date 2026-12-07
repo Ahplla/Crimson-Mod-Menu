@@ -11,7 +11,9 @@
 namespace cmm {
 namespace {
 std::atomic<GameSessionState> state{GameSessionState::Unknown};
+std::atomic<GameMenuState> menuState{GameMenuState::Unknown};
 GameSessionContract activeContract{};
+GameMenuContract activeMenuContract{};
 std::uintptr_t imageBase = 0;
 // 跨版本指令模板（IDA 模式）：保留操作码与 ModRM 约束，放开对象链位移字节并在命中后反解验证，不固定 RVA 或偏移。
 // Cross-version instruction templates (IDA pattern): fix opcodes and ModRM while wildcarding chain displacements and capturing/validating them from matched instructions.
@@ -19,9 +21,24 @@ constexpr const char* kGlobalPatternIda =
     "48 8B 05 ?? ?? ?? ?? 48 8B 48 ?? 4C 8D 45 E0 48 8D 54 24 28 48 8B 89 F0 00 00 00 E8 ?? ?? ?? ?? 90";
 constexpr const char* kAccessorPrologueIda =
     "48 89 5C 24 18 48 89 54 24 10 55 56 57 41 56 41 57 48 83 EC 50";
-bool ReadPointer(std::uintptr_t address, std::uintptr_t& value) {
+// UIRootRegistry 与 UIManager::FindView 跨版本模板，用于只读定位原生 UI 菜单容器。
+// Cross-version templates for UIRootRegistry and UIManager::FindView to locate the native UI menu container read-only.
+constexpr const char* kUiRegistryPatternIda =
+    "0F B6 41 ?? 48 8B D1 3C 03 74 ?? 48 8B 0D ?? ?? ?? ?? 8B D0 48 8B 41 ?? 48 8B 04 D0 C3";
+constexpr const char* kFindViewPatternIda =
+    "48 89 5C 24 08 57 48 83 EC 20 4C 8B 99 ?? ?? ?? ?? 48 8B FA 8B 81 ?? ?? ?? ?? 49 8D 1C C3 4C 3B";
+bool ReadBytes(std::uintptr_t address, void* out, std::size_t bytes) {
     SIZE_T copied = 0;
-    return address && ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(address), &value, sizeof(value), &copied) && copied == sizeof(value);
+    return address && out && bytes &&
+           ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(address), out, bytes, &copied) &&
+           copied == bytes;
+}
+bool ReadPointer(std::uintptr_t address, std::uintptr_t& value) {
+    return ReadBytes(address, &value, sizeof(value));
+}
+bool FindLoadedMenuContract(const std::uint8_t* image, std::size_t size, GameMenuContract& out) noexcept {
+    __try { return FindGameMenuContract(image, size, out); }
+    __except (EXCEPTION_EXECUTE_HANDLER) { out = {}; return false; }
 }
 bool FindLoadedContract(const std::uint8_t* image, std::size_t size, GameSessionContract& out) noexcept {
     // 游戏或加载器可保护映像页；读取失败时关闭自动检测，不让异常越过后台线程。
@@ -165,10 +182,234 @@ GameSessionState ReadGameSession(std::uintptr_t slot, GameSessionReadPointer rea
     return ReadGameSession(GameSessionContract{slot, 0x30u, 0x58u, 0xd8u}, 0u, read);
 }
 
+bool FindGameMenuContract(const std::uint8_t* image, std::size_t size, GameMenuContract& out) {
+    out = {};
+    const scanner::ImageView view = scanner::OpenMemoryImage(image, size);
+    if (!view || view.size != size) return false;
+
+    const auto copy = [&](const std::uint8_t* ptr, auto& value) {
+        if (!ptr || ptr < view.base) return false;
+        const auto offset = static_cast<std::size_t>(ptr - view.base);
+        if (offset > view.size || sizeof(value) > view.size - offset) return false;
+        std::memcpy(&value, ptr, sizeof(value));
+        return true;
+    };
+
+    const std::uint8_t* const regHit = scanner::FindUniqueCodePattern(view, kUiRegistryPatternIda);
+    const std::uint8_t* const findViewHit = scanner::FindUniqueCodePattern(view, kFindViewPatternIda);
+    if (!regHit || !findViewHit) return false;
+    const bool hasPdata = scanner::HasExceptionDirectory(view);
+    if (hasPdata && (!scanner::FunctionRangeAt(view, regHit) || !scanner::FunctionRangeAt(view, findViewHit))) {
+        return false;
+    }
+
+    const std::uint8_t* const registryPtr = scanner::ResolveRipRelative(regHit + 11, 3, 7);
+    if (!registryPtr || registryPtr <= view.base) return false;
+    const auto registryRva = static_cast<std::size_t>(registryPtr - view.base);
+    if ((registryRva % alignof(void*)) != 0 || registryRva > view.size - sizeof(void*)) return false;
+    if (!scanner::IsWritableImageDataRange(view, registryPtr, sizeof(void*))) return false;
+
+    std::uint8_t arrayDisp = 0;
+    std::uint32_t viewsDisp = 0;
+    std::uint32_t countDisp = 0;
+    if (!copy(regHit + 23, arrayDisp) || !copy(findViewHit + 13, viewsDisp) || !copy(findViewHit + 22, countDisp)) {
+        return false;
+    }
+    if (!ValidOffset(arrayDisp) || viewsDisp < 0x100u || countDisp != viewsDisp + sizeof(void*)) {
+        return false;
+    }
+
+    out.uiRootRegistrySlot = registryRva;
+    out.uiManagerArrayOffset = arrayDisp;
+    out.viewsOffset = viewsDisp;
+    out.viewCountOffset = countDisp;
+    return true;
+}
+
+namespace {
+bool ReadPtr(std::uintptr_t addr, std::uintptr_t& val, GameMemoryReadBytes read) {
+    val = 0;
+    return addr && read(addr, &val, sizeof(val));
+}
+
+bool ReadU32(std::uintptr_t addr, std::uint32_t& val, GameMemoryReadBytes read) {
+    val = 0;
+    return addr && read(addr, &val, sizeof(val));
+}
+
+bool ReadU8(std::uintptr_t addr, std::uint8_t& val, GameMemoryReadBytes read) {
+    val = 0;
+    return addr && read(addr, &val, sizeof(val));
+}
+
+bool ReadViewName(std::uintptr_t view, char* out, std::size_t outSize, GameMemoryReadBytes read) {
+    if (!view || !out || outSize < 2) return false;
+    std::uintptr_t cur = view;
+    for (unsigned hop = 0; hop < 16; ++hop) {
+        std::uintptr_t meta = 0;
+        if (!ReadPtr(cur + 0xa0u, meta, read)) return false;
+        if (meta) {
+            std::uintptr_t metaFlag = 0;
+            if (!ReadPtr(meta + 0x08u, metaFlag, read)) return false;
+            if (metaFlag) {
+                if (!ReadPtr(cur + 0x38u, cur, read) || !cur) return false;
+                continue;
+            }
+        }
+        break;
+    }
+    std::uintptr_t namePtr = 0;
+    if (!ReadPtr(cur + 0x108u, namePtr, read) || !namePtr) return false;
+    // 分块或逐字节只读视图名，避免跨页边界整块读取失败。
+    // Read the view name safely up to NUL so a trailing page boundary does not reject valid strings.
+    for (std::size_t i = 0; i + 1 < outSize; ++i) {
+        char ch = 0;
+        if (!read(namePtr + i, &ch, 1)) return false;
+        out[i] = ch;
+        if (ch == '\0') return i > 0;
+    }
+    out[outSize - 1] = '\0';
+    return true;
+}
+
+bool IsUiNodePresented(std::uintptr_t rootNode, GameMemoryReadBytes read) {
+    if (!rootNode) return false;
+    std::uintptr_t visited[32]{};
+    std::uintptr_t cur = rootNode;
+    for (std::size_t hop = 0; hop < 32 && cur; ++hop) {
+        for (std::size_t i = 0; i < hop; ++i) {
+            if (visited[i] == cur) return false;
+        }
+        visited[hop] = cur;
+        std::uint8_t flags = 0;
+        if (!ReadU8(cur + 0xb8u, flags, read)) return false;
+        if ((flags & 0x20u) != 0 || (flags & 0x40u) == 0) return false;
+        if (hop == 0) {
+            std::uintptr_t visState = 0;
+            if (!ReadPtr(cur + 0xa0u, visState, read)) return false;
+            if (visState) {
+                std::uintptr_t status = 0;
+                if (!ReadPtr(visState + 0x08u, status, read)) return false;
+                if (status != 0) return false;
+            }
+        }
+        if (!ReadPtr(cur + 0x38u, cur, read)) return false;
+    }
+    return true;
+}
+
+bool IsUiViewPresented(std::uintptr_t view, GameMemoryReadBytes read) {
+    std::uintptr_t holder = 0;
+    if (!ReadPtr(view + 0xa0u, holder, read)) return false;
+    if (holder && !ReadPtr(holder + 0x28u, holder, read)) return false;
+    if (!holder) return false;
+    std::uintptr_t container = 0;
+    if (!ReadPtr(holder + 0x120u, container, read) || !container) return false;
+    std::uintptr_t state = 0;
+    if (!ReadPtr(container + 0xa0u, state, read)) return false;
+    if (state) {
+        std::uintptr_t busy = 0;
+        if (!ReadPtr(state + 0x08u, busy, read) || busy != 0) return false;
+    }
+    std::uint32_t count = 0;
+    if (!ReadU32(container + 0x48u, count, read) || count == 0) return false;
+    std::uintptr_t arr = 0;
+    if (!ReadPtr(container + 0x40u, arr, read) || !arr) return false;
+    std::uintptr_t rootNode = 0;
+    if (state) {
+        std::uintptr_t alt = 0;
+        if (!ReadPtr(state + 0x70u, alt, read)) return false;
+        if (alt) {
+            if (count == 1) return false;
+            std::uint32_t idx = 0;
+            if (!ReadU32(state + 0xa0u, idx, read)) return false;
+            if (!ReadPtr(arr + (idx > 0 ? 0u : 8u), rootNode, read)) return false;
+        } else {
+            if (!ReadPtr(arr, rootNode, read)) return false;
+        }
+    } else {
+        if (!ReadPtr(arr, rootNode, read)) return false;
+    }
+    return IsUiNodePresented(rootNode, read);
+}
+bool IsGameMenuViewName(const char* name) noexcept {
+    if (!name || !name[0]) return false;
+    static constexpr const char* kMenuViews[] = {
+        "MainMenuView2",
+        "MainMenuDimmedView",
+        "WorldMapView",
+        "SettingsView",
+        "SubSettingsView",
+        "SettingView",
+        "GamePauseView",
+        "NpcStoreBuyView",
+        "NpcStoreSellView",
+        "NpcStoreTradeSellView",
+        "CharacterView",
+        "CharacterListView",
+        "HorseStableView",
+        "ShipInventoryView",
+        "VehicleInventoryView",
+        "VehicleEquipmentView",
+        "KeyMapView",
+        "ModalMessageView",
+        "PopupView",
+        "PlayGuideView",
+        "ArtifactListView",
+        "PetView",
+        "GamePadInputCustomizingView",
+        "InputCustomizingView",
+        "DownloadContentsView",
+        "SystemView",
+        "LicenseView",
+        "LogoutView",
+    };
+    for (const char* candidate : kMenuViews) {
+        if (std::strcmp(name, candidate) == 0) return true;
+    }
+    return false;
+}
+} // namespace
+
+GameMenuState ReadGameMenuState(const GameMenuContract& contract, std::uintptr_t baseAddress, GameMemoryReadBytes read) {
+    if (!contract.uiRootRegistrySlot || !contract.viewsOffset || !contract.viewCountOffset ||
+        !ValidOffset(contract.uiManagerArrayOffset) || !read ||
+        contract.uiRootRegistrySlot > std::numeric_limits<std::uintptr_t>::max() - baseAddress) {
+        return GameMenuState::Unknown;
+    }
+    std::uintptr_t registry = 0;
+    if (!ReadPtr(baseAddress + contract.uiRootRegistrySlot, registry, read) || !registry) return GameMenuState::Unknown;
+    std::uintptr_t managers = 0;
+    if (!ReadPtr(registry + contract.uiManagerArrayOffset, managers, read) || !managers) return GameMenuState::Unknown;
+    // 索引 2（+0x10）对应 GamePlay UIManager。
+    // Index 2 (+0x10) selects the GamePlay UIManager.
+    std::uintptr_t uiManager = 0;
+    if (!ReadPtr(managers + 0x10u, uiManager, read) || !uiManager) return GameMenuState::Unknown;
+    std::uintptr_t views = 0;
+    std::uint32_t count = 0;
+    if (!ReadPtr(uiManager + contract.viewsOffset, views, read) ||
+        !ReadU32(uiManager + contract.viewCountOffset, count, read) || !views || count == 0) {
+        return GameMenuState::Unknown;
+    }
+    const std::uint32_t limit = std::min<std::uint32_t>(count, 512u);
+    for (std::uint32_t i = 0; i < limit; ++i) {
+        std::uintptr_t view = 0;
+        if (!ReadPtr(views + static_cast<std::uintptr_t>(i) * sizeof(void*), view, read) || !view) continue;
+        char name[64]{};
+        if (!ReadViewName(view, name, sizeof(name), read)) continue;
+        if (IsGameMenuViewName(name) && IsUiViewPresented(view, read)) {
+            return GameMenuState::Open;
+        }
+    }
+    return GameMenuState::Closed;
+}
+
 void InitializeGameSession() {
     activeContract = {};
+    activeMenuContract = {};
     imageBase = 0;
     state.store(GameSessionState::Unknown, std::memory_order_release);
+    menuState.store(GameMenuState::Unknown, std::memory_order_release);
     const auto* image = reinterpret_cast<const std::uint8_t*>(GetModuleHandleW(nullptr));
     IMAGE_DOS_HEADER dos{};
     IMAGE_NT_HEADERS64 nt{};
@@ -187,11 +428,28 @@ void InitializeGameSession() {
     } else {
         LogInfo("Game session detection: unavailable for this image");
     }
+    GameMenuContract menuContract{};
+    if (FindLoadedMenuContract(image, nt.OptionalHeader.SizeOfImage, menuContract)) {
+        activeMenuContract = menuContract;
+        if (!imageBase) imageBase = reinterpret_cast<std::uintptr_t>(image);
+        LogInfo("Game menu detection: UIManager contract verified (slot=0x%zx array=0x%zx views=0x%zx/0x%zx)",
+                menuContract.uiRootRegistrySlot, menuContract.uiManagerArrayOffset,
+                menuContract.viewsOffset, menuContract.viewCountOffset);
+    } else {
+        LogInfo("Game menu detection: unavailable for this image");
+    }
     PollGameSession();
 }
 void PollGameSession() {
-    state.store(imageBase ? ReadGameSession(activeContract, imageBase, ReadPointer) : GameSessionState::Unknown,
-                std::memory_order_release);
+    const GameSessionState session =
+        (imageBase && activeContract.slot) ? ReadGameSession(activeContract, imageBase, ReadPointer) : GameSessionState::Unknown;
+    state.store(session, std::memory_order_release);
+    const GameMenuState menu =
+        (imageBase && activeMenuContract.uiRootRegistrySlot && session == GameSessionState::Playing)
+            ? ReadGameMenuState(activeMenuContract, imageBase, ReadBytes)
+            : GameMenuState::Unknown;
+    menuState.store(menu, std::memory_order_release);
 }
 GameSessionState GetGameSessionState() noexcept { return state.load(std::memory_order_acquire); }
+GameMenuState GetGameMenuState() noexcept { return menuState.load(std::memory_order_acquire); }
 }
