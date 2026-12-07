@@ -380,7 +380,6 @@ bool IsGameMenuViewName(const char* name) noexcept {
         "CrossSaveManagementPanel",
         "ChangeCharacterNoticePanel",
         "PhotoModePanel",
-        "InteractionPanel",
         "SystemView",
         "LicenseView",
         "LogoutView",
