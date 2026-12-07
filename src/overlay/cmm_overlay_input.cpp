@@ -1079,6 +1079,14 @@ void OverlayInput::SetMenuOpen(bool open) {
         const RECT virtualScreen{ left, top, left + GetSystemMetrics(SM_CXVIRTUALSCREEN), top + GetSystemMetrics(SM_CYVIRTUALSCREEN) };
         const bool saveClip = hwnd && GetForegroundWindow() == hwnd && GetClipCursor(&current);
         g_cursorClip.BeginMenu(saveClip ? &current : nullptr, virtualScreen);
+        // 在屏蔽与隐藏系统光标前记录游戏是否正显示光标（表示游戏已打开背包、地图或设置等菜单）
+        // Snapshot whether the game is showing its cursor before suppression and cursor hiding begin (indicating an open game menu such as inventory, map or settings)
+        CURSORINFO cursorInfo{};
+        cursorInfo.cbSize = sizeof(cursorInfo);
+        const bool gameMenuOpen = hwnd && GetForegroundWindow() == hwnd &&
+                                  GetCursorInfo(&cursorInfo) &&
+                                  IsCursorShowingForGameMenu(cursorInfo);
+        m_gameMenuOpen.store(gameMenuOpen, std::memory_order_release);
         NativeInputBypass bypass;
         POINT pt{};
         if (g_origGetCursorPos ? g_origGetCursorPos(&pt) : ::GetCursorPos(&pt)) {
@@ -1105,6 +1113,7 @@ void OverlayInput::SetMenuOpen(bool open) {
     } else if (!open && prev) {
         // 刚关闭：释放守卫已经生效；退出编辑与录制，并通知窗口线程恢复光标。
         // Just closed: the release guard is already active; leave editing/capture and ask the window thread to restore the cursor.
+        m_gameMenuOpen.store(false, std::memory_order_release);
         SetTextEditing(false, false);
         m_capturingKeybind.store(false, std::memory_order_release);
         Reset();

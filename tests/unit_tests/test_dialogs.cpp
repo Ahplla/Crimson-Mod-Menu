@@ -609,6 +609,24 @@ int TestModDialogs() {
         const auto full = backdrop(mode,100), half = backdrop(mode,50), zero = backdrop(mode,0);
         DIALOG_CHECK(full > half && half > 0 && zero == 0);
     }
+    // 核对游戏菜单光标检测逻辑与状态开关，游戏打开菜单时自动模式切回更暗的菜单背景。
+    // Verify game-menu cursor detection and state toggle so Automatic mode switches back to the darker menu backdrop when a game menu is open.
+    {
+        HCURSOR arrow = LoadCursorW(nullptr, IDC_ARROW);
+        CURSORINFO visible{sizeof(CURSORINFO), CURSOR_SHOWING, arrow, {0, 0}};
+        CURSORINFO hidden{sizeof(CURSORINFO), 0, arrow, {0, 0}};
+        CURSORINFO nullHandle{sizeof(CURSORINFO), CURSOR_SHOWING, nullptr, {0, 0}};
+        CURSORINFO suppressed{sizeof(CURSORINFO), CURSOR_SHOWING | 0x00000002u, arrow, {0, 0}};
+        DIALOG_CHECK(IsCursorShowingForGameMenu(visible));
+        DIALOG_CHECK(!IsCursorShowingForGameMenu(hidden));
+        DIALOG_CHECK(!IsCursorShowingForGameMenu(nullHandle));
+        DIALOG_CHECK(!IsCursorShowingForGameMenu(suppressed));
+        input.SetGameMenuOpenForTests(true);
+        DIALOG_CHECK(input.IsGameMenuOpen());
+        DIALOG_CHECK(backdrop(MenuBackgroundMode::Automatic, 100) == backdrop(MenuBackgroundMode::Menu, 100));
+        input.SetGameMenuOpenForTests(false);
+        DIALOG_CHECK(!input.IsGameMenuOpen());
+    }
     HostConfigStore::Instance().UpdateMenuBackground(savedConfig.menu_background);
     HostConfigStore::Instance().UpdateMenuBackgroundOpacity(savedConfig.menu_background_opacity);
     overlay.Close(); overlay.FinishClose();

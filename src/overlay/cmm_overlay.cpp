@@ -337,10 +337,10 @@ bool Overlay::Start(HMODULE selfModule) {
             }
             if (!keep) FinishRadialClose();
         }
-        // [GameCSS] keyguidepanel.css:20 .keyguide-list-wrap (bottom:43px, right:125px) 与 templatecommon.css:297 .interaction-dialog-keyguide-bg：
-        // 打开轮盘前按住触发键时在游戏同位置绘制原生 cd_common_bg_02（scale-x:-1、#000000 multiply、15px 纵向渐变）与长按计时提示。
-        // [GameCSS] keyguidepanel.css:20 .keyguide-list-wrap (bottom:43px, right:125px) and templatecommon.css:297 .interaction-dialog-keyguide-bg:
-        // draw the real cd_common_bg_02 backdrop (scale-x:-1, #000000 multiply, 15px vertical gradient) and hold-timer prompt before opening the wheel.
+        // [GameCSS] keyguidepanel.css:20 .keyguide-list-wrap (bottom:43px, right:125px)：打开轮盘前按住触发键时在游戏同位置绘制长按计时提示。
+        // 设计选择：直接移除过于复杂的 .interaction-dialog-keyguide-bg（cd_common_bg_02）背景，仅保留按键提示与长按计时器。
+        // [GameCSS] keyguidepanel.css:20 .keyguide-list-wrap (bottom:43px, right:125px): draw the hold-timer prompt at the game's position before opening the wheel.
+        // Design choice: omit the overly complex .interaction-dialog-keyguide-bg (cd_common_bg_02) backdrop and keep only the keyguide prompt and hold timer.
         if (m_radialPromptAlpha > 0.001f && !IsRadialVisible() && !IsOpen()) {
             auto& controller = OverlayRenderer::Instance().Controller();
             auto& theme = controller.GetTheme();
@@ -363,22 +363,17 @@ bool Overlay::Start(HMODULE selfModule) {
             const float right = vp.viewW - 125.0f;
             const float bottom = vp.viewH - 43.0f;
             guide.bounds = {right - w, bottom - 40.0f, right, bottom};
-            // [GameCSS] templatecommon.css:297：right:-5px、top:5px、width:100%、height:100%、padding-right:75px。
-            // [GameCSS] templatecommon.css:297: right:-5px, top:5px, width:100%, height:100%, padding-right:75px.
-            const D2D1_RECT_F bgRect = D2D1::RectF(guide.bounds.left - 70.0f, guide.bounds.top + 5.0f,
-                                                   guide.bounds.right + 5.0f, guide.bounds.bottom + 5.0f);
             dc->SetTransform(D2D1::Matrix3x2F::Scale(vp.scale, vp.scale) *
                              D2D1::Matrix3x2F::Translation(vp.originX, vp.originY));
             const bool fading = m_radialPromptAlpha < 0.999f;
             if (fading) {
                 D2D1_LAYER_PARAMETERS lp{};
-                lp.contentBounds = D2D1::RectF(bgRect.left - 8.0f, guide.bounds.top - 10.0f,
-                                               bgRect.right + 12.0f, bgRect.bottom + 10.0f);
+                lp.contentBounds = D2D1::RectF(guide.bounds.left - 8.0f, guide.bounds.top - 10.0f,
+                                               guide.bounds.right + 12.0f, guide.bounds.bottom + 10.0f);
                 lp.maskAntialiasMode = D2D1_ANTIALIAS_MODE_ALIASED;
                 lp.opacity = m_radialPromptAlpha;
                 dc->PushLayer(lp, nullptr);
             }
-            OverlayAssets::Instance().DrawNativeGlow(dc, OverlayAssets::NativeGlow::DialogKeyguideBg, bgRect, 1.0f);
             ui::RenderContext ctx{};
             ctx.dc = dc;
             ctx.theme = &theme;
