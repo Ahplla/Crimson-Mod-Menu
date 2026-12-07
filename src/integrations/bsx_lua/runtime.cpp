@@ -1,4 +1,5 @@
 #include "adapter.h"
+#include "bridge_installer.h"
 #include <windows.h>
 
 namespace cmm::bsx_lua {
@@ -35,6 +36,9 @@ DWORD WINAPI Run(void* parameter) {
 }
 void Start() {
     if (worker) return;
+    // 启动前检测到 BSX/plugins 时自动解压并校对配套外部菜单桥接插件
+    // Automatically decompress and verify the companion external-menu bridge plugin when BSX/plugins is present before startup
+    EnsureBsxBridgeInstalledForCurrentModule();
     CrimsonModMenuApiV1 api{};
     if (!CrimsonModMenu_GetApi(1, &api, sizeof(api)) ||
         !CRIMSON_API_HAS(api, register_mod) || !CRIMSON_API_HAS(api, unregister_mod) ||

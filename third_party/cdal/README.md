@@ -7,6 +7,7 @@ This directory contains unmodified upstream interface declaration headers from [
 All files in this directory remain under the **CDAL and BSX Source-Available License 1.0** (`LicenseRef-CDAL-BSX-Source-Available-1.0`) with upstream copyright, SPDX, and `LICENSE` notices intact. They are **not** relicensed to MIT.
 
 - `bsx/include/bsx/bsx.h`: unmodified upstream header included as a build dependency under sections 2(c) and 4.
+- `bsx/include/bsx/external_menu.h`: unmodified upstream header included as a build dependency under sections 2(c) and 4.
 - `bsx/include/bsx/status.h`: unmodified upstream header included as a build dependency under sections 2(c) and 4.
 - `bsx/lua/service.h`: unmodified upstream header included as a build dependency under express section 3 authorization from project maintainer Ratty123 on the same terms as sections 2(c) and 4.
 - `LICENSE`: unmodified upstream license text.

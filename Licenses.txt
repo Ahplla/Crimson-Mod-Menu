@@ -182,6 +182,7 @@ License: LicenseRef-CDAL-BSX-Source-Available-1.0 (reproduced in full below)
 
 Included unmodified upstream build headers under third_party/cdal/:
 - bsx/include/bsx/bsx.h (included unmodified under sections 2(c) and 4)
+- bsx/include/bsx/external_menu.h (included unmodified under sections 2(c) and 4)
 - bsx/include/bsx/status.h (included unmodified under sections 2(c) and 4)
 - bsx/lua/service.h (included unmodified under express section 3 authorization
   from maintainer Ratty123 on the same terms as sections 2(c) and 4: kept
