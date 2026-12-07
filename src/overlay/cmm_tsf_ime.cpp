@@ -2,7 +2,6 @@
 // cmm_tsf_ime.cpp — TSF UI-Less IME candidate collector implementation (supports Microsoft Pinyin, Sogou, WeChat/QQ, Rime/Weasel with fail-open native fallback)
 #include "cmm_tsf_ime.h"
 #include "cmm_ime_candidates.h"
-#include "ui/cmm_ui_theme.h"
 #include "ui/cmm_ui_model.h"
 // 在此翻译单元实例化 SDK 的文本属性 GUID，其他文件只引用声明。
 // Instantiate SDK text-attribute GUIDs in this translation unit; other files only use declarations.
@@ -38,9 +37,6 @@ constexpr float kKeyboardCandidateInset = 4.0f;
 // 候选条相邻词之间的固定空隙，与虚拟键盘布局共享。
 // Fixed gap between strip items, shared with the virtual-keyboard layout.
 constexpr float kKeyboardCandidateGap = 8.0f;
-// 虚拟键盘单次补取上限，限制异常候选列表带来的开销。
-// Virtual-keyboard batch limit, bounding work for abnormal candidate lists.
-constexpr std::size_t kMaxKeyboardCandidates = 128u;
 
 
 bool SameInputProfile(const TF_INPUTPROCESSORPROFILE& left, const TF_INPUTPROCESSORPROFILE& right) {
@@ -214,146 +210,12 @@ bool ime::ExtractCandidateSnapshot(ITfCandidateListUIElement* candElem, ImeCandi
     return true;
 }
 
-// 把原生页与后续词合并成一批，保留确认项，并按实际字宽填满候选条。
-// Merge the native page with following candidates, preserve the confirmed item, and fill the strip by measured width.
-bool FillCandidateBatch(ITfCandidateListUIElement* element, const ui::UiTheme& theme,
-                        ImeCandidateSnapshot& snapshot, float availableWidth) {
-    if (!element || !snapshot.visible || !snapshot.canLoadMore ||
-        snapshot.candidates.empty() || snapshot.pageStart >= snapshot.totalCount) {
-        snapshot.canLoadMore = false;
-        return false;
-    }
-    // 单页已是整张列表时可直接显示，无需为补足触发 COM 读取。
-    // A single page already covering the list can display directly without COM reads for refill.
-    if (snapshot.pageStart == 0u && snapshot.candidates.size() == snapshot.totalCount) {
-        snapshot.canLoadMore = false;
-        return true;
-    }
-    // 只在支持绝对索引选词时读取，避免显示无法提交的词。
-    // Read only when absolute-index selection is supported so every displayed word is selectable.
-    ITfCandidateListUIElementBehavior* behavior = nullptr;
-    const HRESULT support = element->QueryInterface(__uuidof(ITfCandidateListUIElementBehavior), reinterpret_cast<void**>(&behavior));
-    if (behavior) behavior->Release();
-    if (FAILED(support) || !behavior) return false;
-    if (!theme.HasValueFormatThreadSafe()) return false;
-
-    // 最多读取可显示的整条候选；首次发布前一次填满，绘制阶段不再逐项补取。
-    // Read up to one complete visible strip and publish it in one batch; drawing performs no incremental refill.
-    if (availableWidth <= kKeyboardCandidateInset * 2.0f) return false;
-    const std::size_t nativeCount = std::min<std::size_t>(snapshot.candidates.size(),
-        static_cast<std::size_t>(snapshot.totalCount - snapshot.pageStart));
-    const std::size_t limit = std::min<std::size_t>(kMaxKeyboardCandidates,
-        static_cast<std::size_t>(snapshot.totalCount - snapshot.pageStart));
-    std::vector<std::string> merged;
-    merged.reserve(limit);
-    const bool hasSelection = snapshot.selectionKnown && snapshot.selection >= snapshot.pageStart &&
-        static_cast<std::size_t>(snapshot.selection - snapshot.pageStart) < limit;
-    if (hasSelection) merged.insert(merged.end(), snapshot.candidates.begin(), snapshot.candidates.begin() + nativeCount);
-    // 原生页的起点从确认项开始；后续词始终以原生绝对索引读取。
-    // The native page starts at its confirmed item; later entries always use native absolute indexes.
-    std::size_t first = 0;
-    if (snapshot.visitedSelection >= snapshot.pageStart &&
-        snapshot.visitedSelection - snapshot.pageStart < limit) {
-        first = static_cast<std::size_t>(snapshot.visitedSelection - snapshot.pageStart);
-    } else if (snapshot.selectionKnown && snapshot.selection >= snapshot.pageStart) {
-        first = static_cast<std::size_t>(snapshot.selection - snapshot.pageStart);
-    }
-    const auto measure = [&](const std::string& value) {
-        const auto label = ui::Utf8ToWide(value);
-        float textWidth = 0.0f;
-        if (!theme.MeasureValueTextWidthThreadSafe(label, availableWidth, textWidth)) {
-            textWidth = static_cast<float>(label.size()) * 16.0f;
-        }
-        return std::min(availableWidth, std::ceil(textWidth + kKeyboardCandidateInset * 2.0f));
-    };
-    const auto widthOf = [&](std::size_t count) {
-        float width = count ? kKeyboardCandidateGap * static_cast<float>(count - 1u) : 0.0f;
-        for (std::size_t i = 0; i < count; ++i) width += measure(merged[i]);
-        return width;
-    };
-
-    // 从原生已访问位置开始；确认项超出整条宽度时只显示该词。
-    // Start from the native visited position; show only that word when it exceeds the strip width.
-    const std::size_t contextStart = std::min(first, merged.size());
-    std::size_t last = contextStart;
-    while (last < merged.size() && widthOf(last - contextStart + 1u) <= availableWidth) ++last;
-    if (last == contextStart) {
-        const std::size_t selectedOffset = snapshot.selection - snapshot.pageStart;
-        if (selectedOffset >= merged.size()) { snapshot.canLoadMore = false; return false; }
-        merged = {merged[selectedOffset]};
-        first = selectedOffset;
-    }
-    else merged.erase(merged.begin(), merged.begin() + static_cast<std::ptrdiff_t>(contextStart));
-    // 从原生页的实际结尾继续读取，直到候选条完整填满或词库结束。
-    // Continue from the actual end of the native page until the strip fits or the candidate list ends.
-    while (merged.size() < limit) {
-        std::string value;
-        const std::size_t nativeOffset = first + merged.size();
-        if (nativeOffset >= limit) break;
-        if (nativeOffset < nativeCount) {
-            value = snapshot.candidates[nativeOffset];
-        } else {
-            BSTR text = nullptr;
-            const UINT absoluteIndex = snapshot.pageStart + static_cast<UINT>(nativeOffset);
-            const HRESULT read = element->GetString(absoluteIndex, &text);
-            value = SUCCEEDED(read) && text ? BstrToUtf8(text) : std::string{};
-            if (text) SysFreeString(text);
-            // 任意一个词读取失败都放弃整批，保留原生页作为安全回退。
-            // Any failed item read abandons the entire batch and keeps the native page as a safe fallback.
-            if (value.empty()) { snapshot.canLoadMore = false; return false; }
-        }
-        if (widthOf(merged.size()) + kKeyboardCandidateGap + measure(value) > availableWidth) {
-            break;
-        }
-        merged.push_back(std::move(value));
-    }
-    if (merged.empty()) { snapshot.canLoadMore = false; return false; }
-    auto next = std::move(snapshot);
-    next.candidates = std::move(merged);
-    next.pageStart += static_cast<std::uint32_t>(first);
-    next.expanded = next.candidates.size() > nativeCount;
-    // 保留浏览后的绝对高亮位置，绘制与点击均使用同一个输入法确认的索引。
-    // Preserve the absolute matching highlight after browsing; drawing and hit testing share the IME-confirmed index.
-    next.selectedInPage = next.selectionKnown && next.selection >= next.pageStart &&
-        next.selection - next.pageStart < next.candidates.size() ? next.selection - next.pageStart : 0u;
-    next.canLoadMore = false;
-    snapshot = std::move(next);
-    return true;
-}
-
-bool ime::FillKeyboardCandidates(ITfCandidateListUIElement* element, const ui::UiTheme& theme,
-                                 ImeCandidateSnapshot& snapshot, float availableWidth) {
-    return FillCandidateBatch(element, theme, snapshot, availableWidth);
-}
-
 float ime::KeyboardCandidateInset() noexcept {
     return kKeyboardCandidateInset;
 }
 
 float ime::KeyboardCandidateGap() noexcept {
     return kKeyboardCandidateGap;
-}
-
-bool ime::KeyboardCandidatesFit(const ui::UiTheme& theme, const ImeCandidateSnapshot& snapshot,
-                                float availableWidth, float gap) {
-    if (!snapshot.visible || snapshot.candidates.empty() || availableWidth <= 0.0f ||
-        !theme.HasValueFormatThreadSafe()) return false;
-    float usedWidth = gap * static_cast<float>(snapshot.candidates.size() - 1u);
-    for (const auto& value : snapshot.candidates) {
-        const auto label = ui::Utf8ToWide(value);
-        float textWidth = 0.0f;
-        if (!theme.MeasureValueTextWidthThreadSafe(label, availableWidth, textWidth)) return false;
-        usedWidth += std::min(availableWidth,
-            std::ceil(textWidth + kKeyboardCandidateInset * 2.0f));
-    }
-    return usedWidth <= availableWidth;
-}
-
-bool TsfImeManager::PrepareCandidatesForDisplay(ITfCandidateListUIElement* list,
-                                                ImeCandidateSnapshot& snapshot, float availableWidth) {
-    if (!list || availableWidth <= 0.0f) return false;
-    const ui::UiTheme* theme = m_renderTheme.load(std::memory_order_acquire);
-    return theme && FillCandidateBatch(list, *theme, snapshot, availableWidth);
 }
 
 // TSF 内部 COM 状态与 ITfUIElementSink 接收器
@@ -445,7 +307,6 @@ struct TsfImeManager::Impl final : public ITfUIElementSink, public ITfInputProce
                 snap.readingUtf8 = owner->m_snapshot.readingUtf8;
                 snap.revision = ++owner->m_snapshotRevision;
                 owner->m_snapshot = std::move(snap);
-                owner->m_keyboardSnapshot = {};
                 captured = true;
             }
             candElem->Release();
@@ -476,37 +337,6 @@ struct TsfImeManager::Impl final : public ITfUIElementSink, public ITfInputProce
         return captured;
     }
 
-    // 当前输入法候选列表先按完整可见宽度读取，再一次性发布给渲染线程。
-    // Read the current candidate list at the complete visible width, then publish it to the renderer once.
-    void RefreshDisplayCandidates(DWORD dwUIElementId) {
-        if (!uiElemMgr || !owner) return;
-        const auto width = owner->m_candidateAvailableWidth.load(std::memory_order_acquire);
-        if (!std::isfinite(width) || width <= 0.0f) return;
-        ITfUIElement* elem = nullptr;
-        if (FAILED(uiElemMgr->GetUIElement(dwUIElementId, &elem)) || !elem) return;
-        ITfCandidateListUIElement* list = nullptr;
-        ImeCandidateSnapshot snap{};
-        if (SUCCEEDED(elem->QueryInterface(__uuidof(ITfCandidateListUIElement), reinterpret_cast<void**>(&list))) && list &&
-            ime::ExtractCandidateSnapshot(list, snap)) {
-            ImeCandidateSnapshot display = snap;
-            const bool complete = width > 0.0f && snap.canLoadMore &&
-                owner->PrepareCandidatesForDisplay(list, display, width);
-            if (complete || !snap.canLoadMore) {
-                if (!complete) display = std::move(snap);
-                activeCandidateId = dwUIElementId;
-                std::lock_guard<std::mutex> lock(owner->m_snapshotMutex);
-                const auto revision = ++owner->m_snapshotRevision;
-                display.readingUtf8 = owner->m_snapshot.readingUtf8;
-                display.revision = revision;
-                owner->m_snapshot = std::move(display);
-                owner->m_keyboardRequestRevision = 0;
-                owner->m_keyboardRequestWidth = 0;
-            }
-        }
-        if (list) list->Release();
-        elem->Release();
-    }
-
     // ITfUIElementSink::BeginUIElement — 仅在菜单文本编辑态且成功接管数据时返回 *pbShow = FALSE
     // ITfUIElementSink::BeginUIElement — set *pbShow = FALSE only while editing in our overlay and capture succeeded
     HRESULT STDMETHODCALLTYPE BeginUIElement(DWORD dwUIElementId, BOOL* pbShow) override {
@@ -516,7 +346,6 @@ struct TsfImeManager::Impl final : public ITfUIElementSink, public ITfInputProce
             return S_OK;
         }
         const bool ok = RefreshElement(dwUIElementId, true);
-        if (ok) RefreshDisplayCandidates(dwUIElementId);
         // 已放行的原生窗口在本会话中继续由系统显示，避免后续更新再绘制一个叠加候选窗。
         // Keep an allowed native window under system control for this session to avoid a duplicate overlay on later updates.
         if (!ok) nativeElements.insert(dwUIElementId);
@@ -538,7 +367,7 @@ struct TsfImeManager::Impl final : public ITfUIElementSink, public ITfInputProce
             IsNativeElement(dwUIElementId)) {
             return S_OK;
         }
-        RefreshDisplayCandidates(dwUIElementId);
+        RefreshElement(dwUIElementId, false);
         return S_OK;
     }
 
@@ -550,9 +379,6 @@ struct TsfImeManager::Impl final : public ITfUIElementSink, public ITfInputProce
         std::lock_guard<std::mutex> lock(owner->m_snapshotMutex);
         if (dwUIElementId == activeCandidateId) {
             activeCandidateId = TF_INVALID_UIELEMENTID;
-            owner->m_keyboardSnapshot = {};
-            owner->m_keyboardRequestRevision = 0;
-            owner->m_keyboardRequestWidth = 0;
             owner->m_snapshot.revision = ++owner->m_snapshotRevision;
             owner->m_snapshot.visible = false;
             owner->m_snapshot.candidates.clear();
@@ -893,52 +719,17 @@ bool TsfImeManager::ChangeCandidatePageOnWindowThread(int direction) {
     behavior->Release();
     if (SUCCEEDED(hr)) {
         m_impl->RefreshElement(m_impl->activeCandidateId, false);
-        m_impl->RefreshDisplayCandidates(m_impl->activeCandidateId);
-    }
-    return SUCCEEDED(hr);
-}
-
-bool TsfImeManager::BrowseCandidateOnWindowThread(std::uint32_t absoluteIndex) {
-    if (!m_impl || !m_impl->uiElemMgr || m_impl->activeCandidateId == TF_INVALID_UIELEMENTID) return false;
-    if (m_impl->IsNativeElement(m_impl->activeCandidateId)) return false;
-    const auto snapshot = GetSnapshot(true);
-    if (!snapshot.visible || absoluteIndex >= snapshot.totalCount) return false;
-    const DWORD elementId = m_impl->activeCandidateId;
-    ITfUIElement* element = nullptr;
-    if (FAILED(m_impl->uiElemMgr->GetUIElement(elementId, &element)) || !element) return false;
-    ITfCandidateListUIElementBehavior* behavior = nullptr;
-    HRESULT hr = element->QueryInterface(__uuidof(ITfCandidateListUIElementBehavior), reinterpret_cast<void**>(&behavior));
-    element->Release();
-    if (FAILED(hr) || !behavior) return false;
-    // 翻页只改变输入法选择，不确认或插入文字；随后同步读取，兼容不主动发送更新通知的输入法。
-    // Browsing changes only the IME selection without committing text; refresh explicitly for IMEs that omit update notifications.
-    hr = behavior->SetSelection(absoluteIndex);
-    behavior->Release();
-    if (SUCCEEDED(hr) && m_impl->activeCandidateId == elementId) {
-        m_impl->RefreshElement(elementId, false);
-        m_impl->RefreshDisplayCandidates(elementId);
-        std::lock_guard<std::mutex> lock(m_snapshotMutex);
-        if (m_snapshot.visible && absoluteIndex >= m_snapshot.pageStart &&
-            absoluteIndex - m_snapshot.pageStart < m_snapshot.candidates.size()) {
-            m_keyboardSnapshot = m_snapshot;
-            const auto offset = absoluteIndex - m_snapshot.pageStart;
-            m_keyboardSnapshot.candidates.erase(m_keyboardSnapshot.candidates.begin(), m_keyboardSnapshot.candidates.begin() + offset);
-            m_keyboardSnapshot.pageStart = absoluteIndex;
-            m_keyboardSnapshot.selectedInPage = 0;
-            m_keyboardSnapshot.revision = ++m_snapshotRevision;
-        }
     }
     return SUCCEEDED(hr);
 }
 
 bool TsfImeManager::SelectCandidateOnWindowThread(std::uint32_t absoluteIndex, std::uint32_t session) {
     if (!m_impl || !m_impl->uiElemMgr || m_impl->activeCandidateId == TF_INVALID_UIELEMENTID) return false;
-    const auto snapshot=GetSnapshot();
-    const auto keyboard=GetSnapshot(true);
-    const auto contains = [&](const ImeCandidateSnapshot& value) {
-        return value.visible && absoluteIndex >= value.pageStart && absoluteIndex - value.pageStart < value.candidates.size();
-    };
-    if (!contains(snapshot) && !contains(keyboard)) return false;
+    const auto snapshot = GetSnapshot();
+    if (!snapshot.visible || absoluteIndex < snapshot.pageStart ||
+        absoluteIndex - snapshot.pageStart >= snapshot.candidates.size()) {
+        return false;
+    }
     ITfUIElement* element = nullptr;
     if (FAILED(m_impl->uiElemMgr->GetUIElement(m_impl->activeCandidateId, &element)) || !element) return false;
     ITfCandidateListUIElementBehavior* behavior = nullptr;
@@ -952,7 +743,6 @@ bool TsfImeManager::SelectCandidateOnWindowThread(std::uint32_t absoluteIndex, s
     }
     // 某些输入法只提供只读候选接口；将页内数字键交给当前 TSF 文档，绝不直接插入候选文本或建立新文档。
     // Some IMEs expose read-only candidates; pass a page digit to the current TSF document without inserting text or creating a document.
-    if (!contains(snapshot)) return false;
     const auto local=absoluteIndex-snapshot.pageStart;
     if (local>=9 || !m_impl->threadMgrEx) return false;
     return SendSystemImeKey(m_impl->hostWindow, '1' + local, false, m_impl->virtualStore ? m_impl->virtualSession : session);
@@ -998,87 +788,13 @@ void TsfImeManager::EndVirtualInputOnWindowThread() {
 void TsfImeManager::SetEditingActive(bool active) {
     m_editingActive.store(active, std::memory_order_release);
     if (!active) {
-        m_renderTheme.store(nullptr, std::memory_order_release);
         ClearSnapshot();
     }
 }
 
-void TsfImeManager::SetCandidateAvailableWidth(float availableWidth) {
-    m_candidateAvailableWidth.store(std::isfinite(availableWidth) ? std::max(0.0f, availableWidth) : 0.0f,
-                                     std::memory_order_release);
-}
-
-void TsfImeManager::SetRenderTheme(const ui::UiTheme* theme) {
-    m_renderTheme.store(theme, std::memory_order_release);
-}
-
-ImeCandidateSnapshot TsfImeManager::GetSnapshot(bool virtualKeyboard) const {
+ImeCandidateSnapshot TsfImeManager::GetSnapshot() const {
     std::lock_guard<std::mutex> lock(m_snapshotMutex);
-    if (virtualKeyboard && m_keyboardSnapshot.visible) return m_keyboardSnapshot;
     return m_snapshot;
-}
-
-void TsfImeManager::LoadKeyboardCandidatesOnWindowThread(std::uint32_t revision, float availableWidth,
-                                                         const ui::UiTheme& theme, bool immediate) {
-    const std::uint32_t widthKey = static_cast<std::uint32_t>(std::clamp(std::floor(availableWidth), 0.0f,
-        static_cast<float>(std::numeric_limits<std::uint32_t>::max())));
-    ImeCandidateSnapshot snapshot{};
-    {
-        // 在锁内直接拷贝快照，严禁递归调用 GetSnapshot 或在持锁期间执行字宽测量。
-        // Copy the snapshot directly under the lock; never call GetSnapshot recursively or measure text while locked.
-        std::lock_guard<std::mutex> lock(m_snapshotMutex);
-        const auto& current = m_keyboardSnapshot.visible ? m_keyboardSnapshot : m_snapshot;
-        if (current.revision != revision || current.expanded ||
-            !current.fromTsf || !current.visible || !current.canLoadMore) {
-            return;
-        }
-        if (m_keyboardRequestRevision == revision && m_keyboardRequestWidth == widthKey) {
-            return;
-        }
-        snapshot = current;
-    }
-    if (ime::KeyboardCandidatesFit(theme, snapshot, availableWidth, kKeyboardCandidateGap)) {
-        std::lock_guard<std::mutex> lock(m_snapshotMutex);
-        const auto& current = m_keyboardSnapshot.visible ? m_keyboardSnapshot : m_snapshot;
-        if (current.revision == revision) {
-            m_keyboardRequestRevision = revision;
-            m_keyboardRequestWidth = widthKey;
-        }
-        return;
-    }
-    {
-        std::lock_guard<std::mutex> lock(m_snapshotMutex);
-        const auto& current = m_keyboardSnapshot.visible ? m_keyboardSnapshot : m_snapshot;
-        if (current.revision != revision) return;
-        if (m_keyboardRequestRevision == revision && m_keyboardRequestWidth == widthKey) return;
-        m_keyboardRequestRevision = revision;
-        m_keyboardRequestWidth = widthKey;
-    }
-    if (!m_impl || !m_impl->uiElemMgr || m_impl->activeCandidateId == TF_INVALID_UIELEMENTID) return;
-    ITfUIElement* element = nullptr;
-    if (FAILED(m_impl->uiElemMgr->GetUIElement(m_impl->activeCandidateId, &element)) || !element) return;
-    ITfCandidateListUIElement* candidates = nullptr;
-    const HRESULT query = element->QueryInterface(__uuidof(ITfCandidateListUIElement), reinterpret_cast<void**>(&candidates));
-    element->Release();
-    if (FAILED(query) || !candidates) return;
-    ime::FillKeyboardCandidates(candidates, theme, snapshot, availableWidth);
-    candidates->Release();
-    // COM 调用可能同步触发候选更新；只发布仍属于同一快照的结果，并使重复投递失效。
-    // COM calls may synchronously update candidates; publish only for the same snapshot and invalidate duplicate requests.
-    std::lock_guard<std::mutex> lock(m_snapshotMutex);
-    const auto current = m_keyboardSnapshot.visible ? m_keyboardSnapshot.revision : m_snapshot.revision;
-    if (revision != current) return;
-    snapshot.revision = ++m_snapshotRevision;
-    // 最终发布直接替换主快照，虚拟键盘无需先显示临时小批次。
-    // Publish directly into the main snapshot so the virtual keyboard never shows a temporary partial batch.
-    if (immediate) {
-        m_snapshot = snapshot;
-        m_keyboardSnapshot = {};
-    } else {
-        m_keyboardSnapshot = std::move(snapshot);
-    }
-    m_keyboardRequestRevision = revision;
-    m_keyboardRequestWidth = widthKey;
 }
 
 bool TsfImeManager::HasActiveTsfCandidates() const {
@@ -1096,16 +812,12 @@ void TsfImeManager::SetImmFallbackSnapshot(const ImeCandidateSnapshot& snap) {
     m_snapshot = snap;
     m_snapshot.fromTsf = false;
     m_snapshot.revision = ++m_snapshotRevision;
-    m_keyboardSnapshot = {};
 }
 
 void TsfImeManager::ClearSnapshot() {
     std::lock_guard<std::mutex> lock(m_snapshotMutex);
     m_snapshot = {};
     m_snapshot.revision = ++m_snapshotRevision;
-    m_keyboardSnapshot = {};
-    m_keyboardRequestRevision = 0;
-    m_keyboardRequestWidth = 0;
 }
 
 } // namespace cmm
