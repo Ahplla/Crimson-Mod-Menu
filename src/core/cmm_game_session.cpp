@@ -336,11 +336,20 @@ bool IsGameMenuViewName(const char* name) noexcept {
     if (!name || !name[0]) return false;
     static constexpr const char* kMenuViews[] = {
         "InventoryEquipmentPanel",
+        "ItemEquipSlotMenu",
         "ItemGiftInventory",
         "QuestMenuPanel",
         "QuestMenuPanel2",
+        "DailyQuestMenuPanel",
         "FactionQuestMenuPanel",
         "ChallengeMenuPanel2",
+        "KnowledgePanel2",
+        "SkillTreePanel",
+        "VisioneLibraryPanel",
+        "FactionManagementPanel",
+        "MercenaryMoveItemPanel",
+        "MercenarySpawnSlotMenu",
+        "VehicleMoveItemPanel",
         "MainMenuView2",
         "MainMenuDimmedView",
         "WorldMapView",
@@ -368,7 +377,10 @@ bool IsGameMenuViewName(const char* name) noexcept {
         "GamePadInputCustomizingView",
         "InputCustomizingView",
         "DownloadContentsView",
+        "CrossSaveManagementPanel",
         "ChangeCharacterNoticePanel",
+        "PhotoModePanel",
+        "InteractionPanel",
         "SystemView",
         "LicenseView",
         "LogoutView",
@@ -380,7 +392,9 @@ bool IsGameMenuViewName(const char* name) noexcept {
 }
 } // namespace
 
-GameMenuState ReadGameMenuState(const GameMenuContract& contract, std::uintptr_t baseAddress, GameMemoryReadBytes read) {
+GameMenuState ReadGameMenuState(const GameMenuContract& contract, std::uintptr_t baseAddress, GameMemoryReadBytes read,
+                                char* matchedViewOut = nullptr, std::size_t matchedViewOutSize = 0) {
+    if (matchedViewOut && matchedViewOutSize > 0) matchedViewOut[0] = '\0';
     if (!contract.uiRootRegistrySlot || !contract.viewsOffset || !contract.viewCountOffset ||
         !ValidOffset(contract.uiManagerArrayOffset) || !read ||
         contract.uiRootRegistrySlot > std::numeric_limits<std::uintptr_t>::max() - baseAddress) {
@@ -407,10 +421,17 @@ GameMenuState ReadGameMenuState(const GameMenuContract& contract, std::uintptr_t
         char name[64]{};
         if (!ReadViewName(view, name, sizeof(name), read)) continue;
         if (IsGameMenuViewName(name) && IsUiViewPresented(view, read)) {
+            if (matchedViewOut && matchedViewOutSize > 0) {
+                std::snprintf(matchedViewOut, matchedViewOutSize, "%s", name);
+            }
             return GameMenuState::Open;
         }
     }
     return GameMenuState::Closed;
+}
+
+GameMenuState ReadGameMenuState(const GameMenuContract& contract, std::uintptr_t baseAddress, GameMemoryReadBytes read) {
+    return ReadGameMenuState(contract, baseAddress, read, nullptr, 0);
 }
 
 void InitializeGameSession() {
@@ -452,12 +473,25 @@ void InitializeGameSession() {
 void PollGameSession() {
     const GameSessionState session =
         (imageBase && activeContract.slot) ? ReadGameSession(activeContract, imageBase, ReadPointer) : GameSessionState::Unknown;
-    state.store(session, std::memory_order_release);
+    const GameSessionState prevSession = state.exchange(session, std::memory_order_release);
+    if (session != prevSession) {
+        LogInfo("Game session state -> %s",
+                session == GameSessionState::Playing ? "Playing" :
+                session == GameSessionState::Frontend ? "Frontend" : "Unknown");
+    }
+    char matchedView[64]{};
     const GameMenuState menu =
         (imageBase && activeMenuContract.uiRootRegistrySlot && session == GameSessionState::Playing)
-            ? ReadGameMenuState(activeMenuContract, imageBase, ReadBytes)
+            ? ReadGameMenuState(activeMenuContract, imageBase, ReadBytes, matchedView, sizeof(matchedView))
             : GameMenuState::Unknown;
-    menuState.store(menu, std::memory_order_release);
+    const GameMenuState prevMenu = menuState.exchange(menu, std::memory_order_release);
+    if (menu != prevMenu) {
+        LogInfo("Game menu state -> %s%s%s",
+                menu == GameMenuState::Open ? "Open" :
+                menu == GameMenuState::Closed ? "Closed" : "Unknown",
+                matchedView[0] ? " view=" : "",
+                matchedView[0] ? matchedView : "");
+    }
 }
 GameSessionState GetGameSessionState() noexcept { return state.load(std::memory_order_acquire); }
 GameMenuState GetGameMenuState() noexcept { return menuState.load(std::memory_order_acquire); }

@@ -1254,8 +1254,9 @@ void UiController::BuildVirtualKeyboardLayout(const ViewportMetrics& vp) {
         addActionKey(2, 11, 2, VirtualKeyKind::Shift, lblShift);
         addActionKey(3, 0, 1.5f, VirtualKeyKind::Symbols, vk.symbolsOn ? L"ABC" : L"&123");
         addActionKey(3, 1.5f, 1.5f, VirtualKeyKind::Control, L"Ctrl");
+        const auto inputMethods = TsfImeManager::Instance().GetInputMethods();
         std::wstring inputMethodName;
-        for (const auto& profile : TsfImeManager::Instance().GetInputMethods()) if (profile.active) inputMethodName = profile.name;
+        for (const auto& profile : inputMethods) if (profile.active) inputMethodName = profile.name;
         addActionKey(3, 3, 1.5f, VirtualKeyKind::ToggleIme, inputMethodName);
         addActionKey(3, 4.5f, 5.5f, VirtualKeyKind::Space, lblSpace);
         addActionKey(3, 10, 1, VirtualKeyKind::MoveLeft, L"←");
@@ -1263,11 +1264,11 @@ void UiController::BuildVirtualKeyboardLayout(const ViewportMetrics& vp) {
         addActionKey(3, 12, 1, VirtualKeyKind::Confirm, lblConfirm);
     }
 
-    const auto candidates = TsfImeManager::Instance().GetSnapshot(true);
+    const auto candidates = TsfImeManager::Instance().GetSnapshot();
     const bool hasCandidates = candidates.visible && !candidates.candidates.empty();
     // [GameCSS] cdcommon.css:88-92 编辑框单层边线；按用户微软参考把候选嵌入键盘工具栏。
     // [GameCSS] cdcommon.css:88-92 editbox single border; embed candidates in the keyboard toolbar following the user's Microsoft reference.
-    const auto inputMethods = TsfImeManager::Instance().GetInputMethods();
+    const auto inputMethods = vk.choosingInputMethod ? TsfImeManager::Instance().GetInputMethods() : std::vector<InputMethodChoice>{};
     const bool showInputMethods = vk.choosingInputMethod && !inputMethods.empty();
     // [GameCSS] settingsview.css:64-67 独立按钮；系统名称每页最多四项，复用原生翻页提示避免多语言名称挤在一起。
     // [GameCSS] settingsview.css:64-67 independent buttons; show up to four system names per page with native paging hints to keep multilingual names readable.
@@ -1333,12 +1334,8 @@ void UiController::BuildVirtualKeyboardLayout(const ViewportMetrics& vp) {
         const float pageKeyW = toolbarH * 2.0f;
         const float candidateLeft = left + pageKeyW + gap + translate;
         const float candidateRight = right - pageKeyW - gap + translate;
-        // 按原生整批字宽读取候选，显示前已具备足够数量的词。
-        // Read the native batch by its full measured width before presentation.
-        const auto keyboard = TsfImeManager::Instance().GetSnapshot(true);
-        if (candidates.fromTsf && candidates.canLoadMore && (!candidates.expanded ||
-            !ime::KeyboardCandidatesFit(m_theme, keyboard, candidateRight - candidateLeft, gap)))
-            OverlayInput::Instance().RequestKeyboardCandidates(candidates.revision, candidateRight - candidateLeft);
+        // 直接使用原生第一页及当前页候选，不做后台补取或逐帧宽度重算。
+        // Use the native first/current candidate page directly without background refills or per-frame width probing.
         auto items = Widgets::LayoutImeCandidates(m_theme, candidates, candidateRight - candidateLeft, false, gap);
         // [GameCSS] cdcommon_font.css:26 .font-text-minor-white；用户要求每个键盘候选在自己的容器中居中，保留现有 8px 键间距。
         // [GameCSS] cdcommon_font.css:26 .font-text-minor-white; the requested keyboard candidates center within their own containers while retaining existing 8px key gaps.
