@@ -199,7 +199,7 @@ bool FindGameMenuContract(const std::uint8_t* image, std::size_t size, GameMenuC
     const std::uint8_t* const findViewHit = scanner::FindUniqueCodePattern(view, kFindViewPatternIda);
     if (!regHit || !findViewHit) return false;
     const bool hasPdata = scanner::HasExceptionDirectory(view);
-    if (hasPdata && (!scanner::FunctionRangeAt(view, regHit) || !scanner::FunctionRangeAt(view, findViewHit))) {
+    if (hasPdata && !scanner::FunctionRangeAt(view, findViewHit)) {
         return false;
     }
 
