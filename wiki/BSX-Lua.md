@@ -67,9 +67,9 @@ Save only through the script's ownership path or the atomic settings service. Re
 
 ## Input coordination and native lifetime
 
-BSX.ExternalMenu.State/1 uses bsx_overlay_state_service_v1 with an is_open callback. Publishing it requires bsx_interface.register_service inside a BSX plugin. BSX.asi exports lookup, not standalone registration. This single-ASI preview does not publish the service, so BSX may continue its own Lua input capture while Crimson Mod Menu is open.
+BSX.ExternalMenu.State/1 uses bsx_overlay_state_service_v1 with an is_open callback. When CrimsonModMenu.asi detects an existing BSX/plugins directory at startup, it verifies and extracts the embedded companion BSX plugin (CrimsonModMenu.BsxBridge.dll) in memory and writes it atomically into BSX/plugins without creating BSX folders when BSX is absent. The companion plugin queries CrimsonModMenu_GetApi from CrimsonModMenu.asi and publishes the open state cleanly: it prefers the built-in BSX.ExternalMenu.Host/1 service (register_external_menu and unregister_external_menu) so BSX owns the proxy and drains cross-thread is_open calls during teardown, and falls back to raw register_service when running on older BSX builds.
 
-A companion BSX plugin could own registration, query optional services at BSX_EVENT_PLUGINS_LOADED and access BSX.Lua.Console/1. Its provider lifetime and teardown must be explicitly coordinated.
+If BSX was installed without restarting or the companion plugin could not be overwritten while loaded, CrimsonModMenu.asi still functions through read-only bsx_get_service lookup and updates the companion plugin on the next launch.
 
 A Windows module reference keeps code mapped, not the provider context or Lua VM alive. Arbitrary native BSX.Lua.dll hot unloading is unsupported in this preview. Normal script hot reload is handled through published service data.
 
@@ -98,7 +98,7 @@ When the official CDAL runtime is loaded, Crimson Mod Menu optionally probes CDA
 | INI changes wait until restart | HotReload=0 requires console reload or restart |
 | Damage helper refuses | Changes approval, current static-file digest, ServerCommands=1 and a ready game world |
 | Changes disappear after restart | Use the script's Save button and check its result |
-| Lua captures input while the menu is open | External-menu state registration is not included in this preview |
+| Lua captures input while the menu is open | Confirm BSX/plugins/CrimsonModMenu.BsxBridge.dll was installed and loaded after restart |
 
 ## Licenses
 
