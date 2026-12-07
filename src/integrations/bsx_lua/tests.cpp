@@ -1,5 +1,12 @@
 #include "adapter.h"
+#include "bridge_installer.h"
 #include "model.h"
+#ifndef BSX_OVERLAY_STATE_SERVICE_V1_DEFINED
+#define BSX_OVERLAY_STATE_SERVICE_V1_DEFINED
+#endif
+#include <bsx/external_menu.h>
+#include <windows.h>
+#include <filesystem>
 #include <map>
 #include <cstdio>
 #include <cstring>
@@ -175,6 +182,91 @@ int main() {
     reg.on_setting_changed(tab.c_str(), toggleKey.c_str(), &value, reg.user_data);
     reg.on_button_clicked(tab.c_str(), buttonKey.c_str(), reg.user_data);
     adapter.Poll(Lookup); CHECK(registrations.empty());
-    std::puts("[PASS] BSX conversion, wheel policy, heap snapshots, HUD filter, list items, queued copies, reload identities, INI writes, ABI rejection and cleanup");
+
+    // 验证配套 BSX 插件 CrimsonModMenu.BsxBridge.dll：优先走 BSX.ExternalMenu.Host/1，缺失时回退到 register_service
+    // Verify the companion BSX plugin CrimsonModMenu.BsxBridge.dll: prefers BSX.ExternalMenu.Host/1 and falls back to register_service
+    wchar_t exePath[MAX_PATH]{};
+    const DWORD exeLen = GetModuleFileNameW(nullptr, exePath, MAX_PATH);
+    CHECK(exeLen > 0 && exeLen < MAX_PATH);
+    const auto bridgePath = std::filesystem::path(exePath).parent_path() / L"CrimsonModMenu.BsxBridge.dll";
+    HMODULE bridgeMod = LoadLibraryW(bridgePath.c_str());
+    CHECK(bridgeMod != nullptr);
+    if (bridgeMod) {
+        using QueryFn = const bsx_plugin_info* (*)();
+        using LoadFn = int (*)(const bsx_interface*);
+        using UnloadFn = void (*)();
+        auto queryFn = reinterpret_cast<QueryFn>(GetProcAddress(bridgeMod, "bsx_plugin_query"));
+        auto loadFn = reinterpret_cast<LoadFn>(GetProcAddress(bridgeMod, "bsx_plugin_load"));
+        auto unloadFn = reinterpret_cast<UnloadFn>(GetProcAddress(bridgeMod, "bsx_plugin_unload"));
+        CHECK(queryFn && loadFn && unloadFn);
+        const bsx_plugin_info* pinfo = queryFn ? queryFn() : nullptr;
+        CHECK(pinfo && pinfo->api_version == BSX_API_VERSION && std::strcmp(pinfo->name, "CrimsonModMenu.BsxBridge") == 0);
+
+        static unsigned hostRegCalls = 0, hostUnregCalls = 0, rawRegCalls = 0;
+        static bsx_external_menu_registration capturedReg{};
+        static bool exposeHost = true;
+        static const bsx_overlay_state_service_v1* capturedRaw = nullptr;
+        static bsx_external_menu_host_service_v1 mockHost{
+            sizeof(mockHost),
+            BSX_EXTERNAL_MENU_HOST_VERSION,
+            [](bsx_plugin*, const bsx_external_menu_registration* r) -> bsx_result {
+                ++hostRegCalls;
+                if (r) capturedReg = *r;
+                return BSX_OK;
+            },
+            [](bsx_plugin*) -> bsx_result {
+                ++hostUnregCalls;
+                return BSX_OK;
+            }
+        };
+        bsx_interface mockBsx{};
+        mockBsx.struct_size = sizeof(mockBsx);
+        mockBsx.api_version = BSX_API_VERSION;
+        mockBsx.self = reinterpret_cast<bsx_plugin*>(0x1234);
+        mockBsx.get_service = [](const char* name) -> void* {
+            if (exposeHost && name && std::strcmp(name, BSX_EXTERNAL_MENU_HOST_SERVICE) == 0) return &mockHost;
+            return nullptr;
+        };
+        mockBsx.register_service = [](bsx_plugin*, const char* name, void* ptr) -> bsx_result {
+            if (name && std::strcmp(name, BSX_EXTERNAL_MENU_STATE_SERVICE_V1) == 0) {
+                ++rawRegCalls;
+                capturedRaw = static_cast<const bsx_overlay_state_service_v1*>(ptr);
+                return BSX_OK;
+            }
+            return BSX_E_ARGS;
+        };
+
+        exposeHost = true;
+        CHECK(loadFn(&mockBsx) == 1);
+        CHECK(hostRegCalls == 1 && rawRegCalls == 0 && capturedReg.is_open != nullptr);
+        CHECK(capturedReg.is_open(capturedReg.context) == 0);
+        unloadFn();
+        CHECK(hostUnregCalls == 1);
+
+        exposeHost = false;
+        CHECK(loadFn(&mockBsx) == 1);
+        CHECK(rawRegCalls == 1 && capturedRaw != nullptr && capturedRaw->is_open != nullptr);
+        CHECK(capturedRaw->is_open(capturedRaw->context) == 0);
+        unloadFn();
+        CHECK(hostUnregCalls == 1);
+
+        FreeLibrary(bridgeMod);
+    }
+
+    // 验证内存解压与自动安装逻辑：无 BSX 目录时不创建；存在 BSX/plugins 时解压校验写入，再次调用保持幂等
+    // Verify in-memory decompression and auto-install: skips when BSX is absent, installs & verifies when BSX/plugins exists, and is idempotent afterward
+    const auto tempRoot = std::filesystem::temp_directory_path() / L"cmm_bsx_bridge_install_test";
+    std::error_code ec;
+    std::filesystem::remove_all(tempRoot, ec);
+    std::filesystem::create_directories(tempRoot, ec);
+    CHECK(EnsureBsxBridgeInstalled(tempRoot) == BridgeInstallStatus::BxsNotPresent);
+    CHECK(!std::filesystem::exists(tempRoot / L"BSX", ec));
+    std::filesystem::create_directories(tempRoot / L"BSX" / L"plugins", ec);
+    CHECK(EnsureBsxBridgeInstalled(tempRoot) == BridgeInstallStatus::Installed);
+    CHECK(std::filesystem::exists(tempRoot / L"BSX" / L"plugins" / L"CrimsonModMenu.BsxBridge.dll", ec));
+    CHECK(EnsureBsxBridgeInstalled(tempRoot) == BridgeInstallStatus::AlreadyUpToDate);
+    std::filesystem::remove_all(tempRoot, ec);
+
+    std::puts("[PASS] BSX conversion, wheel policy, heap snapshots, HUD filter, list items, queued copies, reload identities, INI writes, ABI rejection, companion bridge auto-install and cleanup");
     return 0;
 }
