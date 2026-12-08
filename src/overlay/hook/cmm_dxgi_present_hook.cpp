@@ -387,12 +387,20 @@ std::mutex g_bootstrapMutex;
 
 void NTAPI OnModuleLoaded(ULONG reason, const ModuleNotificationData* data, void*) {
     if (reason != 1 || !data || !data->baseName || !data->baseName->Buffer) return;
-    constexpr wchar_t expected[] = L"sl.interposer.dll";
-    if (data->baseName->Length != sizeof(expected) - sizeof(wchar_t)) return;
-    for (std::size_t i = 0; i < std::size(expected) - 1; ++i) {
-        auto c = data->baseName->Buffer[i];
-        if (c >= L'A' && c <= L'Z') c += L'a' - L'A';
-        if (c != expected[i]) return;
+    const auto matches = [&](const wchar_t* expected, std::size_t expectedLen) {
+        if (data->baseName->Length != expectedLen * sizeof(wchar_t)) return false;
+        for (std::size_t i = 0; i < expectedLen; ++i) {
+            auto c = data->baseName->Buffer[i];
+            if (c >= L'A' && c <= L'Z') c += L'a' - L'A';
+            if (c != expected[i]) return false;
+        }
+        return true;
+    };
+    constexpr wchar_t kStreamline[] = L"sl.interposer.dll";
+    constexpr wchar_t kDxgi[] = L"dxgi.dll";
+    if (!matches(kStreamline, std::size(kStreamline) - 1) &&
+        !matches(kDxgi, std::size(kDxgi) - 1)) {
+        return;
     }
     if (g_signalModuleEvent && g_moduleWake) g_signalModuleEvent(g_moduleWake, nullptr);
 }
@@ -424,8 +432,16 @@ std::atomic<int> g_presentColorSpaceHint{
     DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709};
 std::atomic<int> g_presentColorSpaceHintValid{0};
 
-// Present 钩子重入守卫（线程局部）/ Re-entry guard for the Present hooks (thread-local)
+// Present 钩子重入守卫（线程局部）
+// Re-entry guard for the Present hooks (thread-local)
 thread_local bool g_insideDxgiPresentHook = false;
+// CreateSwapChain 嵌套深度与内层代理交换链身份：帧生成层（OptiScaler、FSR3 FG、XeFG、Streamline）在游戏 CreateSwapChain 内创建的底层真交换链由内层路径识别并跳过捕获
+// CreateSwapChain nesting depth and inner proxy swap-chain identity: underlying real swap chains created inside an outer CreateSwapChain by frame-generation layers (OptiScaler, FSR3 FG, XeFG, Streamline) are identified and skipped from capture
+thread_local int g_createSwapChainDepth = 0;
+thread_local std::uintptr_t g_nestedInternalSwapChainIdentity = 0;
+// 启动时间戳：用于延迟后的只读原生工厂回退探测，避免在 OptiScaler 或 Streamline 初始化之前抢先改写工厂虚表
+// Startup timestamp: gates the delayed native-only factory fallback probe so we never patch factory vtables ahead of OptiScaler or Streamline
+std::atomic<ULONGLONG> g_engineStartTick{0};
 
 // ===== 函数指针与 FunctionHook 槽（对齐 CrimsonRoute） =====
 // ===== Function pointer typedefs and FunctionHook slots (aligned with CrimsonRoute) =====
@@ -507,6 +523,29 @@ CreateDxgiFactory2Fn g_originalCreateStreamlineDxgiFactory2 = nullptr;
     const HWND gameWindow = g_overlayGameWindow.load(std::memory_order_acquire);
     if (!gameWindow || swapChainWindow != gameWindow) return;
 
+    // 仅允许应用提交边界的交换链进入准备与渲染，拦截帧生成代理（Streamline、OptiScaler、FSR3 FG、XeFG）在独立调度线程上呈现的底层真实交换链
+    // Allow only the application-boundary swap chain into prepare and render, filtering out underlying real swap chains presented on frame-generation pacing threads (Streamline, OptiScaler, FSR3 FG, XeFG)
+    const auto swapChainIdentity = CanonicalComIdentityToken(swapChain);
+    {
+        std::lock_guard captureLock(g_capturedD3D12QueueMutex);
+        bool hasWindowCapture = false;
+        bool matchedAppChain = false;
+        for (const auto& capture : g_capturedD3D12Queues) {
+            if (capture.nativeSwapChainIdentity != 0 &&
+                capture.nativeSwapChainIdentity == swapChainIdentity &&
+                capture.appSwapChainIdentity != swapChainIdentity) {
+                return;
+            }
+            if (capture.outputWindow == gameWindow && capture.appSwapChainIdentity != 0) {
+                hasWindowCapture = true;
+                if (capture.appSwapChainIdentity == swapChainIdentity) {
+                    matchedAppChain = true;
+                }
+            }
+        }
+        if (hasWindowCapture && !matchedAppChain) return;
+    }
+
     // 未进入 drawable 的交换链也先完成热键与窗口树准备；渲染仅在完整钩子链可用时继续。
     // Prepare hotkeys and the window tree even before a drawable swap chain is captured; rendering continues only when the complete hook chain is ready.
     const bool shouldDraw = g_prepareCb ? g_prepareCb(gameWindow) : false;
@@ -517,20 +556,11 @@ CreateDxgiFactory2Fn g_originalCreateStreamlineDxgiFactory2 = nullptr;
 
     std::unique_lock<std::mutex> lock(g_overlayRenderMutex, std::try_to_lock);
     if (!lock.owns_lock()) return;
-    // 仅应用提交边界使用应用队列，跳过已识别代理的原生调度线程入口。
-    // Use the application queue only at its submission boundary, skipping the native pacing entry of a known proxy.
-    {
-        std::lock_guard captureLock(g_capturedD3D12QueueMutex);
-        const auto identity = CanonicalComIdentityToken(swapChain);
-        for (const auto& capture : g_capturedD3D12Queues) {
-            if (capture.nativeSwapChainIdentity == identity && capture.appSwapChainIdentity != identity) return;
-        }
-    }
     // 只有通过窗口与代理筛选的呈现入口才发布帧信息；回调读取的是同一完整快照。
     // Only a present passing window and proxy filters publishes frame data; callbacks read one coherent snapshot.
     LARGE_INTEGER presentTime{}, frequency{};
     if (QueryPerformanceCounter(&presentTime) && QueryPerformanceFrequency(&frequency)) {
-        g_frameStats.Record(CanonicalComIdentityToken(swapChain), reinterpret_cast<std::uintptr_t>(swapChainWindow),
+        g_frameStats.Record(swapChainIdentity, reinterpret_cast<std::uintptr_t>(swapChainWindow),
                             reinterpret_cast<std::uintptr_t>(gameWindow), false, presentTime.QuadPart, frequency.QuadPart);
     }
     const PresentRendererResizeState resizeStateBeforeLock =
@@ -627,24 +657,18 @@ HRESULT CallPresentWithOverlay(Fn original, SwapChain* swapChain, UINT syncInter
     if ((flags & DXGI_PRESENT_TEST) == 0) {
         try { RenderPresentOverlay(swapChain, flags); } catch (...) {}
     }
-    // Present 已证明当前交换链入口可用；按交换链补齐缺失入口，避免旧链的冷却阻塞新链
-    // Present proves this swap-chain entry is usable; complete entries per swap chain so another chain's cooldown cannot block a new one
+    // 仅当当前交换链尚未具备完整可绘制钩子或切换到新交换链时才补装，避免已就绪后每秒冻结全部线程重试可选入口（防止干扰帧生成异步呈现线程）
+    // Complete hooks only when drawable hooks are still missing or the swap chain changed, avoiding per-second thread freezes retrying optional entries on frame-generation wrapper swap chains
     if ((flags & DXGI_PRESENT_TEST) == 0) {
         const ULONGLONG now = GetTickCount64();
         const std::uint32_t mask =
             g_dxgiSwapChainHookStatusMask.load(std::memory_order_acquire);
-        if (mask != (kSwapChainPresentHook | kSwapChainPresent1Hook |
-                     kSwapChainResizeHook | kSwapChainResize1Hook |
-                     kSwapChainColorHook) &&
+        const bool sameOwner =
+            swapChain == g_lastSwapChainHookTarget.load(std::memory_order_acquire);
+        if ((!HasDrawableSwapChainHooks(mask) || !sameOwner) &&
             now >= g_missingPresentHookRetryAfterTick.load(
                         std::memory_order_acquire)) {
-            // 新链与当前钩子所有者的冷却独立，首次呈现立即可补装
-            // A new chain has an independent cooldown from the current hook owner and may be completed on its first present
-            const std::uint32_t previousMask =
-                swapChain ==
-                        g_lastSwapChainHookTarget.load(std::memory_order_acquire)
-                    ? mask
-                    : 0u;
+            const std::uint32_t previousMask = sameOwner ? mask : 0u;
             if (previousMask == 0) {
                 g_swapChainHookRetryAfterTick.store(0,
                                                     std::memory_order_release);
@@ -984,7 +1008,8 @@ bool InstallRealSwapChainHooks(IDXGISwapChain* swapChain, bool forceRetry) {
 // factory 创建交换链后捕获：设备须能 QI 出与交换链匹配的 D3D12 DIRECT 队列，然后安装 vtable 钩子并写入捕获表
 // After the factory creates a swap chain, capture it: the device must QI to a D3D12 DIRECT queue matching the swap chain, then install vtable hooks and register the capture table
 bool CapturePresentSwapChain(IUnknown* device, IDXGISwapChain* swapChain,
-                             HWND outputWindow) {
+                             HWND outputWindow,
+                             std::uintptr_t nestedInternalIdentity = 0) {
     if (!device || !swapChain || !IsRuntimeHooksActive()) return false;
 
     ID3D12CommandQueue* queue = nullptr;
@@ -1019,8 +1044,12 @@ bool CapturePresentSwapChain(IUnknown* device, IDXGISwapChain* swapChain,
 
     const std::uintptr_t appSwapChainIdentity =
         CanonicalComIdentityToken(swapChain);
-    const std::uintptr_t nativeSwapChainIdentity =
+    std::uintptr_t nativeSwapChainIdentity =
         CanonicalComIdentityToken(nativeSwapChain);
+    if (nativeSwapChainIdentity == 0 && nestedInternalIdentity != 0 &&
+        nestedInternalIdentity != appSwapChainIdentity) {
+        nativeSwapChainIdentity = nestedInternalIdentity;
+    }
     const bool hooksAvailable =
         InstallRealSwapChainHooks(
             hookSwapChain,
@@ -1091,18 +1120,47 @@ bool CapturePresentSwapChain(IUnknown* device, IDXGISwapChain* swapChain,
 
 // ===== Factory CreateSwapChain* 钩子 =====
 // ===== Factory CreateSwapChain* hooks =====
+// 跟踪同一线程内的 CreateSwapChain 嵌套深度：外层返回给游戏的交换链正常捕获，内层由帧生成代理创建的底层真交换链只记身份、不挂钩
+// Track per-thread CreateSwapChain nesting depth: capture the outer swap chain returned to the game, while recording only the identity of any inner real swap chain created by a frame-generation proxy without hooking it
+struct ScopedCreateSwapChainDepth {
+    bool isOuter = false;
+    ScopedCreateSwapChainDepth() noexcept {
+        isOuter = (g_createSwapChainDepth == 0);
+        ++g_createSwapChainDepth;
+        if (isOuter) g_nestedInternalSwapChainIdentity = 0;
+    }
+    ~ScopedCreateSwapChainDepth() {
+        --g_createSwapChainDepth;
+        if (isOuter) g_nestedInternalSwapChainIdentity = 0;
+    }
+};
+
+void HandleCreatedSwapChain(const ScopedCreateSwapChainDepth& depth,
+                            IUnknown* device, IDXGISwapChain* swapChain,
+                            HWND outputWindow) {
+    if (!swapChain) return;
+    if (!depth.isOuter) {
+        const auto innerIdentity = CanonicalComIdentityToken(swapChain);
+        if (innerIdentity != 0) g_nestedInternalSwapChainIdentity = innerIdentity;
+        return;
+    }
+    CapturePresentSwapChain(device, swapChain, outputWindow,
+                            g_nestedInternalSwapChainIdentity);
+}
+
 // IDXGIFactory::CreateSwapChain 钩子：原始调用成功后捕获交换链
 // IDXGIFactory::CreateSwapChain hook: capture the swap chain after the original call succeeds
 HRESULT STDMETHODCALLTYPE CreateSwapChainHook(CreateSwapChainFn original,
     IDXGIFactory* factory, IUnknown* device, DXGI_SWAP_CHAIN_DESC* description,
     IDXGISwapChain** swapChain) {
     ScopedRuntimeHookCall hookCall;
+    ScopedCreateSwapChainDepth depth;
     const HRESULT result = original
         ? original(factory, device, description, swapChain)
         : E_FAIL;
     if (SUCCEEDED(result) && swapChain && *swapChain) {
-        CapturePresentSwapChain(
-            device, *swapChain,
+        HandleCreatedSwapChain(
+            depth, device, *swapChain,
             description ? description->OutputWindow : nullptr);
     }
     return result;
@@ -1116,12 +1174,13 @@ HRESULT STDMETHODCALLTYPE CreateSwapChainForHwndHook(CreateSwapChainForHwndFn or
     const DXGI_SWAP_CHAIN_FULLSCREEN_DESC* fullscreen, IDXGIOutput* output,
     IDXGISwapChain1** swapChain) {
     ScopedRuntimeHookCall hookCall;
+    ScopedCreateSwapChainDepth depth;
     const HRESULT result = original
         ? original(factory, device, window, description,
                                            fullscreen, output, swapChain)
         : E_FAIL;
     if (SUCCEEDED(result) && swapChain && *swapChain) {
-        CapturePresentSwapChain(device, *swapChain, window);
+        HandleCreatedSwapChain(depth, device, *swapChain, window);
     }
     return result;
 }
@@ -1133,12 +1192,13 @@ HRESULT STDMETHODCALLTYPE CreateSwapChainForCoreWindowHook(CreateSwapChainForCor
     const DXGI_SWAP_CHAIN_DESC1* description, IDXGIOutput* output,
     IDXGISwapChain1** swapChain) {
     ScopedRuntimeHookCall hookCall;
+    ScopedCreateSwapChainDepth depth;
     const HRESULT result = original
         ? original(factory, device, window,
                                                  description, output, swapChain)
         : E_FAIL;
     if (SUCCEEDED(result) && swapChain && *swapChain) {
-        CapturePresentSwapChain(device, *swapChain, nullptr);
+        HandleCreatedSwapChain(depth, device, *swapChain, nullptr);
     }
     return result;
 }
@@ -1150,12 +1210,13 @@ HRESULT STDMETHODCALLTYPE CreateSwapChainForCompositionHook(CreateSwapChainForCo
     const DXGI_SWAP_CHAIN_DESC1* description, IDXGIOutput* output,
     IDXGISwapChain1** swapChain) {
     ScopedRuntimeHookCall hookCall;
+    ScopedCreateSwapChainDepth depth;
     const HRESULT result = original
         ? original(factory, device, description,
                                                   output, swapChain)
         : E_FAIL;
     if (SUCCEEDED(result) && swapChain && *swapChain) {
-        CapturePresentSwapChain(device, *swapChain, nullptr);
+        HandleCreatedSwapChain(depth, device, *swapChain, nullptr);
     }
     return result;
 }
@@ -1221,18 +1282,16 @@ HRESULT WINAPI CreateDxgiFactory2ExportHook(UINT flags, REFIID iid, void** facto
     return result;
 }
 
-// 安装 dxgi.dll（及已加载的 sl.interposer.dll）的 CreateDXGIFactory* 导出钩子，并做同提供者 factory 探测安装
-// Install CreateDXGIFactory* export hooks on dxgi.dll (and sl.interposer.dll if loaded), then run the same-provider factory probe and install its method hooks
-bool InstallDxgiFactoryExportHooks() {
+// 安装已加载的 dxgi.dll（及 sl.interposer.dll）的 CreateDXGIFactory* 导出钩子；不在启动期主动调用 CreateDXGIFactory1 或 Streamline 导出，避免抢在 OptiScaler 与 Streamline 初始化前改写工厂虚表
+// Install CreateDXGIFactory* export hooks on loaded dxgi.dll (and sl.interposer.dll); do not probe CreateDXGIFactory1 or Streamline exports at startup so we never patch factory vtables ahead of OptiScaler or Streamline
+bool InstallDxgiFactoryExportHooks(bool allowDelayedNativeProbe = false) {
     std::lock_guard bootstrapLock(g_bootstrapMutex);
     if (!IsRuntimeHooksActive()) return false;
-    HMODULE dxgi = GetModuleHandleW(L"dxgi.dll");
-    if (!dxgi) dxgi = LoadLibraryW(L"dxgi.dll");
-    if (!dxgi) return false;
+    const HMODULE dxgi = GetModuleHandleW(L"dxgi.dll");
 
-    const FARPROC create0 = GetProcAddress(dxgi, "CreateDXGIFactory");
-    const FARPROC create1 = GetProcAddress(dxgi, "CreateDXGIFactory1");
-    const FARPROC create2 = GetProcAddress(dxgi, "CreateDXGIFactory2");
+    const FARPROC create0 = dxgi ? GetProcAddress(dxgi, "CreateDXGIFactory") : nullptr;
+    const FARPROC create1 = dxgi ? GetProcAddress(dxgi, "CreateDXGIFactory1") : nullptr;
+    const FARPROC create2 = dxgi ? GetProcAddress(dxgi, "CreateDXGIFactory2") : nullptr;
 
 // 导出函数安装：已安装则跳过，否则经 MinHook 安装并保存原函数指针
 // Export install: skip if already installed, otherwise install via MinHook and save the original pointer
@@ -1324,32 +1383,20 @@ bool InstallDxgiFactoryExportHooks() {
                 unavailableMask);
     }
 
-    // 同提供者 Factory 探测：优先 Streamline，无则系统 DXGI（只探测 Factory，不创建设备或交换链）
-    // Same-provider factory probe: prefer Streamline, else system DXGI (probe the factory only; never create a device or swap chain)
-    IDXGIFactory2* probeFactory = nullptr;
-    HRESULT probeResult = E_NOINTERFACE;
-    if (streamlineExportMask != 0) {
-        if (g_originalCreateStreamlineDxgiFactory1) {
-            probeResult = g_originalCreateStreamlineDxgiFactory1(
-                __uuidof(IDXGIFactory2),
-                reinterpret_cast<void**>(&probeFactory));
-        } else if (g_originalCreateStreamlineDxgiFactory2) {
-            probeResult = g_originalCreateStreamlineDxgiFactory2(
-                0, __uuidof(IDXGIFactory2),
-                reinterpret_cast<void**>(&probeFactory));
-        } else if (g_originalCreateStreamlineDxgiFactory) {
-            probeResult = g_originalCreateStreamlineDxgiFactory(
-                __uuidof(IDXGIFactory2),
-                reinterpret_cast<void**>(&probeFactory));
-        }
-    } else {
-        probeResult = CreateDXGIFactory1(
+    // 仅在延迟回退阶段且工厂方法仍未被游戏调用捕获时，直接经保存的原函数探测原生 DXGI 工厂（绝不重入外部代理或提前调用 Streamline）
+    // Only during the delayed fallback when the game has not yet triggered our export hooks, probe via the saved original DXGI function (never re-entering proxy hooks or calling Streamline early)
+    if (allowDelayedNativeProbe &&
+        g_dxgiFactoryMethodHookStatusMask.load(std::memory_order_acquire) == 0 &&
+        g_dxgiSwapChainHookStatusMask.load(std::memory_order_acquire) == 0 &&
+        g_originalCreateDxgiFactory1) {
+        IDXGIFactory2* probeFactory = nullptr;
+        const HRESULT probeResult = g_originalCreateDxgiFactory1(
             __uuidof(IDXGIFactory2), reinterpret_cast<void**>(&probeFactory));
-    }
-    g_dxgiFactoryProbeResult.store(probeResult, std::memory_order_release);
-    if (SUCCEEDED(probeResult) && probeFactory) {
-        InstallReturnedFactoryHooks(probeFactory);
-        probeFactory->Release();
+        g_dxgiFactoryProbeResult.store(probeResult, std::memory_order_release);
+        if (SUCCEEDED(probeResult) && probeFactory) {
+            InstallReturnedFactoryHooks(probeFactory);
+            probeFactory->Release();
+        }
     }
 
     LogInfo("DXGI Present bootstrap hooks installed (dxgi_mask=0x%x, "
@@ -1357,9 +1404,9 @@ bool InstallDxgiFactoryExportHooks() {
             exportMask, streamlineExportMask,
             g_dxgiFactoryMethodHookStatusMask.load(std::memory_order_acquire));
 
-    // 基础导出安装成功只说明启动事务完成；交换链捕获与绘制就绪由独立掩码表示。
-    // Successful baseline export installation completes startup; swap-chain capture and draw readiness use separate masks.
-    return exportMask != 0 || streamlineExportMask != 0 ||
+    // dxgi.dll 尚未加载时也允许后台线程等待加载器通知后再安装导出钩子
+    // Allow startup to succeed even before dxgi.dll loads so the worker installs export hooks upon loader notification
+    return dxgi == nullptr || exportMask != 0 || streamlineExportMask != 0 ||
         g_dxgiFactoryMethodHookStatusMask.load(std::memory_order_acquire) != 0;
 }
 
@@ -1393,6 +1440,7 @@ bool DxgiPresentHookEngine::Start(HMODULE selfModule,
     g_missingPresentHookRetryAfterTick.store(0, std::memory_order_release);
     g_streamlineFactoryRetryAfterTick.store(0, std::memory_order_release);
     g_streamlineUnavailableLoggedMask.store(0, std::memory_order_release);
+    g_engineStartTick.store(GetTickCount64(), std::memory_order_release);
     SetRuntimeHooksTeardownState(kRuntimeHooksActive);
 
     const MH_STATUS mhInit = MH_Initialize();
@@ -1411,11 +1459,17 @@ HANDLE DxgiPresentHookEngine::ModuleNotificationEvent() const noexcept { return 
 
 void DxgiPresentHookEngine::PollLateLoadedStreamline() {
     if (!IsRuntimeHooksActive()) return;
+    const HMODULE dxgi = GetModuleHandleW(L"dxgi.dll");
     const HMODULE streamline = GetModuleHandleW(L"sl.interposer.dll");
-    if (!streamline) return;
-    if (streamline != g_streamlineExportHookAttemptModule.load(
-                          std::memory_order_acquire)) {
-        (void)InstallDxgiFactoryExportHooks();
+    const std::uint32_t dxgiExports = g_dxgiExportHookStatusMask.load(
+        std::memory_order_acquire);
+    if (dxgi && dxgiExports == 0) {
+        (void)InstallDxgiFactoryExportHooks(false);
+        return;
+    }
+    if (streamline && streamline != g_streamlineExportHookAttemptModule.load(
+                                        std::memory_order_acquire)) {
+        (void)InstallDxgiFactoryExportHooks(false);
         return;
     }
     const ULONGLONG now = GetTickCount64();
@@ -1427,9 +1481,12 @@ void DxgiPresentHookEngine::PollLateLoadedStreamline() {
         std::memory_order_acquire);
     const std::uint32_t factory = g_dxgiFactoryMethodHookStatusMask.load(
         std::memory_order_acquire);
-    if (exports == 0 || (factory & 0x0au) == 0 ||
-        g_dxgiSwapChainHookStatusMask.load(std::memory_order_acquire) == 0) {
-        (void)InstallDxgiFactoryExportHooks();
+    const bool delayedProbeReady =
+        now - g_engineStartTick.load(std::memory_order_acquire) >= 2000;
+    if ((streamline && exports == 0) ||
+        (delayedProbeReady && factory == 0 &&
+         g_dxgiSwapChainHookStatusMask.load(std::memory_order_acquire) == 0)) {
+        (void)InstallDxgiFactoryExportHooks(delayedProbeReady);
     }
 }
 
