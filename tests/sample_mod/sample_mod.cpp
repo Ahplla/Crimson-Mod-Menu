@@ -1877,6 +1877,10 @@ DWORD WINAPI RegisterWorker(void*) {
     reg.on_custom_row_render = &SampleCustomRowRender;
     reg.on_custom_row_input = &SampleCustomRowInput;
 
+    // 如果测试宿主进程直接导出接口则跳过宿主模块等待；真实游戏中等待宿主并在缺失时弹窗提示。
+    // Skip the host-module prompt when hosted directly by a unit-test executable; in-game wait for the host and prompt if missing.
+    if (!g_client.Connect() && !crimson::RequireHost("Crimson Sample Mod")) return 0;
+
     // 最多重试 100 次，每次间隔 100ms
     // Retry up to 100 times with a 100ms interval
     bool registered = false;

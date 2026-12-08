@@ -81,6 +81,9 @@ struct CapturedD3D12Queue {
     std::uintptr_t hookSwapChainIdentity = 0;
     HWND outputWindow = nullptr;
     ID3D12CommandQueue* commandQueue = nullptr;
+    // 帧生成代理底层真实交换链对应的 DIRECT 队列（用于后置合成，避免在游戏主队列上误操作底层后缓冲）
+    // DIRECT command queue belonging to the frame-generation proxy's underlying real swap chain (used for post-FG compositing without touching its back buffers on the game queue)
+    ID3D12CommandQueue* nativeCommandQueue = nullptr;
     bool presentQueueOverrideObserved = false;
     UINT presentQueueCount = 0;
     std::array<ID3D12CommandQueue*, kMaxPresentQueues> presentQueues{};
@@ -185,6 +188,7 @@ ID3D12CommandQueue* FindCapturedPresentQueue(IDXGISwapChain* swapChain) {
 void ClearCapturedD3D12Queue(CapturedD3D12Queue* captured) {
     if (!captured) return;
     SafeRelease(&captured->commandQueue);
+    SafeRelease(&captured->nativeCommandQueue);
     ReleaseCapturedPresentQueues(captured);
     *captured = {};
 }
@@ -439,6 +443,13 @@ thread_local bool g_insideDxgiPresentHook = false;
 // CreateSwapChain nesting depth and inner proxy swap-chain identity: underlying real swap chains created inside an outer CreateSwapChain by frame-generation layers (OptiScaler, FSR3 FG, XeFG, Streamline) are identified and skipped from capture
 thread_local int g_createSwapChainDepth = 0;
 thread_local std::uintptr_t g_nestedInternalSwapChainIdentity = 0;
+thread_local IDXGISwapChain* g_nestedInternalSwapChain = nullptr;
+thread_local ID3D12CommandQueue* g_nestedInternalQueue = nullptr;
+// 帧生成后置合成状态：记录底层真实交换链最近一次呈现时间、身份以及共享叠加层纹理是否已就绪
+// Post-FG compositing state: tracks the underlying real swap chain's latest present tick, identity, and whether the shared overlay texture is ready
+std::atomic<ULONGLONG> g_postFgNativePresentTick{0};
+std::atomic<std::uintptr_t> g_postFgNativeSwapChainIdentity{0};
+std::atomic<bool> g_postFgOverlayReady{false};
 // 启动时间戳：用于延迟后的只读原生工厂回退探测，避免在 OptiScaler 或 Streamline 初始化之前抢先改写工厂虚表
 // Startup timestamp: gates the delayed native-only factory fallback probe so we never patch factory vtables ahead of OptiScaler or Streamline
 std::atomic<ULONGLONG> g_engineStartTick{0};
@@ -523,9 +534,13 @@ CreateDxgiFactory2Fn g_originalCreateStreamlineDxgiFactory2 = nullptr;
     const HWND gameWindow = g_overlayGameWindow.load(std::memory_order_acquire);
     if (!gameWindow || swapChainWindow != gameWindow) return;
 
-    // 仅允许应用提交边界的交换链进入准备与渲染，拦截帧生成代理（Streamline、OptiScaler、FSR3 FG、XeFG）在独立调度线程上呈现的底层真实交换链
-    // Allow only the application-boundary swap chain into prepare and render, filtering out underlying real swap chains presented on frame-generation pacing threads (Streamline, OptiScaler, FSR3 FG, XeFG)
+    // 识别交换链角色：应用边界交换链执行输入准备与 D2D 绘制；若存在独立的帧生成底层真实交换链，则在真实呈现边界上将共享叠加层纹理合成到每一帧（真实帧与插帧），彻底消除帧生成插帧时的 UI 闪烁
+    // Classify swap-chain role: the application-boundary swap chain runs input preparation and D2D drawing; when a distinct frame-generation underlying real swap chain is present, composite the shared overlay texture on its present boundary onto every frame (real and generated) to eliminate FG UI flicker
     const auto swapChainIdentity = CanonicalComIdentityToken(swapChain);
+    bool isNativePostFgSwapChain = false;
+    IDXGISwapChain* pairedNativeSwapChain = nullptr;
+    std::uintptr_t pairedNativeIdentity = 0;
+    ID3D12CommandQueue* pairedNativeQueue = nullptr;
     {
         std::lock_guard captureLock(g_capturedD3D12QueueMutex);
         bool hasWindowCapture = false;
@@ -534,21 +549,95 @@ CreateDxgiFactory2Fn g_originalCreateStreamlineDxgiFactory2 = nullptr;
             if (capture.nativeSwapChainIdentity != 0 &&
                 capture.nativeSwapChainIdentity == swapChainIdentity &&
                 capture.appSwapChainIdentity != swapChainIdentity) {
-                return;
+                isNativePostFgSwapChain = true;
+                if (capture.nativeCommandQueue &&
+                    QueueMatchesSwapChainDevice(swapChain, capture.nativeCommandQueue)) {
+                    pairedNativeQueue = capture.nativeCommandQueue;
+                    pairedNativeQueue->AddRef();
+                }
+                break;
             }
             if (capture.outputWindow == gameWindow && capture.appSwapChainIdentity != 0) {
                 hasWindowCapture = true;
                 if (capture.appSwapChainIdentity == swapChainIdentity) {
                     matchedAppChain = true;
+                    if (capture.nativeSwapChain &&
+                        capture.nativeSwapChainIdentity != 0 &&
+                        capture.nativeSwapChainIdentity != capture.appSwapChainIdentity &&
+                        capture.nativeCommandQueue) {
+                        pairedNativeSwapChain = capture.nativeSwapChain;
+                        pairedNativeIdentity = capture.nativeSwapChainIdentity;
+                        pairedNativeQueue = capture.nativeCommandQueue;
+                        pairedNativeQueue->AddRef();
+                    }
                 }
             }
         }
-        if (hasWindowCapture && !matchedAppChain) return;
+        if (!isNativePostFgSwapChain && hasWindowCapture && !matchedAppChain) return;
+    }
+    struct ReleasePairedQueue {
+        ID3D12CommandQueue*& q;
+        ~ReleasePairedQueue() { SafeRelease(&q); }
+    } releasePairedQueue{pairedNativeQueue};
+
+    // 帧生成底层真实交换链呈现路径：只做轻量 D3D12 纹理合成，不运行 g_prepareCb、模组回调或帧率统计
+    // Frame-generation underlying real swap-chain present path: lightweight D3D12 texture composite only, never running g_prepareCb, mod callbacks or frame stats
+    if (isNativePostFgSwapChain) {
+        if (!pairedNativeQueue) return;
+        g_postFgNativeSwapChainIdentity.store(swapChainIdentity, std::memory_order_release);
+        g_postFgNativePresentTick.store(GetTickCount64(), std::memory_order_release);
+        if (!HasDrawableSwapChainHooks(
+                g_dxgiSwapChainHookStatusMask.load(std::memory_order_acquire)) ||
+            IsIconic(gameWindow)) {
+            return;
+        }
+        if (!g_postFgOverlayReady.load(std::memory_order_acquire) &&
+            g_presentRendererResizeState.load(std::memory_order_acquire) ==
+                PresentRendererResizeState::Idle) {
+            return;
+        }
+        std::lock_guard<std::mutex> lock(g_overlayRenderMutex);
+        if (g_resizeInProgress.load(std::memory_order_acquire) != 0) return;
+        const PresentRendererResizeState resizeState =
+            g_presentRendererResizeState.load(std::memory_order_acquire);
+        if (resizeState != PresentRendererResizeState::Idle) {
+            if (!g_backend.TryReleaseGpuResourcesWithoutWait()) return;
+            PresentRendererResizeState expected = resizeState;
+            if (!g_presentRendererResizeState.compare_exchange_strong(
+                    expected, PresentRendererResizeState::Idle,
+                    std::memory_order_acq_rel)) {
+                return;
+            }
+        }
+        if (!g_postFgOverlayReady.load(std::memory_order_acquire)) return;
+        if (!g_backend.IsBound() || g_backend.GetBoundSwapChain() != swapChain) {
+            const bool hintValid =
+                g_presentColorSpaceHintValid.load(std::memory_order_acquire) != 0 &&
+                (g_presentColorSpaceHintSwapChain.load(std::memory_order_acquire) == swapChain ||
+                 g_presentColorSpaceHintSwapChain.load(std::memory_order_acquire) != nullptr);
+            const auto hintCs = static_cast<DXGI_COLOR_SPACE_TYPE>(
+                g_presentColorSpaceHint.load(std::memory_order_acquire));
+            pairedNativeQueue->AddRef();
+            if (!g_backend.BindD3D12(swapChain, pairedNativeQueue, hintCs, hintValid)) {
+                return;
+            }
+        }
+        const auto res = g_backend.SubmitPreparedOverlay(swapChain, pairedNativeQueue);
+        if (res.swapChainChanged) {
+            PresentRendererResizeState expected = PresentRendererResizeState::Idle;
+            g_presentRendererResizeState.compare_exchange_strong(
+                expected, PresentRendererResizeState::RebindAfterSuccess,
+                std::memory_order_acq_rel);
+        }
+        return;
     }
 
     // 未进入 drawable 的交换链也先完成热键与窗口树准备；渲染仅在完整钩子链可用时继续。
     // Prepare hotkeys and the window tree even before a drawable swap chain is captured; rendering continues only when the complete hook chain is ready.
     const bool shouldDraw = g_prepareCb ? g_prepareCb(gameWindow) : false;
+    if (!shouldDraw) {
+        g_postFgOverlayReady.store(false, std::memory_order_release);
+    }
     if (!HasDrawableSwapChainHooks(
             g_dxgiSwapChainHookStatusMask.load(std::memory_order_acquire))) {
         return;
@@ -595,6 +684,44 @@ CreateDxgiFactory2Fn g_originalCreateStreamlineDxgiFactory2 = nullptr;
     const ULONGLONG now = GetTickCount64();
     if (now < g_rendererRetryAfterTick.load(std::memory_order_relaxed)) return;
 
+    // 检测到帧生成底层真实交换链近期在活跃呈现时，本线程只绘制共享叠加层纹理，由底层真实交换链在每帧（真实帧与插帧）后置合成
+    // When the frame-generation underlying real swap chain has presented recently, only draw the shared overlay texture here and let the real swap chain composite post-FG on every real and generated frame
+    const bool postFgActive =
+        pairedNativeSwapChain != nullptr &&
+        pairedNativeQueue != nullptr &&
+        pairedNativeIdentity != 0 &&
+        g_postFgNativeSwapChainIdentity.load(std::memory_order_acquire) == pairedNativeIdentity &&
+        (now - g_postFgNativePresentTick.load(std::memory_order_acquire)) <= 250;
+
+    if (postFgActive) {
+        if (!g_backend.IsBound() || g_backend.GetBoundSwapChain() != pairedNativeSwapChain) {
+            const bool hintValid =
+                g_presentColorSpaceHintValid.load(std::memory_order_acquire) != 0 &&
+                (g_presentColorSpaceHintSwapChain.load(std::memory_order_acquire) == swapChain ||
+                 g_presentColorSpaceHintSwapChain.load(std::memory_order_acquire) == pairedNativeSwapChain);
+            const auto hintCs = static_cast<DXGI_COLOR_SPACE_TYPE>(
+                g_presentColorSpaceHint.load(std::memory_order_acquire));
+            pairedNativeQueue->AddRef();
+            if (!g_backend.BindD3D12(pairedNativeSwapChain, pairedNativeQueue, hintCs, hintValid)) {
+                g_postFgOverlayReady.store(false, std::memory_order_release);
+                g_rendererRetryAfterTick.store(now + 1000, std::memory_order_relaxed);
+                return;
+            }
+        }
+        const auto res = g_backend.RenderOverlayOnly(g_selfModule, g_renderCb);
+        if (!res.keepOpen) {
+            g_postFgOverlayReady.store(false, std::memory_order_release);
+            if (g_closeCb) g_closeCb();
+        } else if (res.recreateTarget) {
+            g_postFgOverlayReady.store(false, std::memory_order_release);
+            g_rendererRetryAfterTick.store(now + 250, std::memory_order_relaxed);
+        } else {
+            g_postFgOverlayReady.store(res.submitted, std::memory_order_release);
+        }
+        return;
+    }
+
+    g_postFgOverlayReady.store(false, std::memory_order_release);
     ID3D12CommandQueue* frameQueue = FindCapturedPresentQueue(swapChain);
 
     if (!g_backend.IsBound() || g_backend.GetBoundSwapChain() != swapChain) {
@@ -747,6 +874,7 @@ bool BeginPresentResize(IDXGISwapChain* swapChain) {
         return false;
     }
     g_resizeInProgress.fetch_add(1, std::memory_order_acq_rel);
+    g_postFgOverlayReady.store(false, std::memory_order_release);
     g_presentRendererResizeState.store(
         PresentRendererResizeState::ReleaseForRetry, std::memory_order_release);
     return true;
@@ -1009,7 +1137,9 @@ bool InstallRealSwapChainHooks(IDXGISwapChain* swapChain, bool forceRetry) {
 // After the factory creates a swap chain, capture it: the device must QI to a D3D12 DIRECT queue matching the swap chain, then install vtable hooks and register the capture table
 bool CapturePresentSwapChain(IUnknown* device, IDXGISwapChain* swapChain,
                              HWND outputWindow,
-                             std::uintptr_t nestedInternalIdentity = 0) {
+                             IDXGISwapChain* nestedInternalSwapChain = nullptr,
+                             std::uintptr_t nestedInternalIdentity = 0,
+                             ID3D12CommandQueue* nestedInternalQueue = nullptr) {
     if (!device || !swapChain || !IsRuntimeHooksActive()) return false;
 
     ID3D12CommandQueue* queue = nullptr;
@@ -1046,9 +1176,24 @@ bool CapturePresentSwapChain(IUnknown* device, IDXGISwapChain* swapChain,
         CanonicalComIdentityToken(swapChain);
     std::uintptr_t nativeSwapChainIdentity =
         CanonicalComIdentityToken(nativeSwapChain);
-    if (nativeSwapChainIdentity == 0 && nestedInternalIdentity != 0 &&
+    IDXGISwapChain* effectiveNativeSwapChain = nativeSwapChain;
+    ID3D12CommandQueue* effectiveNativeQueue = nullptr;
+    if (nestedInternalSwapChain && nestedInternalIdentity != 0 &&
         nestedInternalIdentity != appSwapChainIdentity) {
+        effectiveNativeSwapChain = nestedInternalSwapChain;
         nativeSwapChainIdentity = nestedInternalIdentity;
+        if (nestedInternalQueue &&
+            QueueMatchesSwapChainDevice(nestedInternalSwapChain, nestedInternalQueue)) {
+            effectiveNativeQueue = nestedInternalQueue;
+            effectiveNativeQueue->AddRef();
+        }
+    } else if (nativeSwapChain && nativeSwapChainIdentity != 0 &&
+               nativeSwapChainIdentity != appSwapChainIdentity) {
+        (void)InstallRealSwapChainHooks(nativeSwapChain, false);
+        if (QueueMatchesSwapChainDevice(nativeSwapChain, queue)) {
+            effectiveNativeQueue = queue;
+            effectiveNativeQueue->AddRef();
+        }
     }
     const bool hooksAvailable =
         InstallRealSwapChainHooks(
@@ -1062,6 +1207,7 @@ bool CapturePresentSwapChain(IUnknown* device, IDXGISwapChain* swapChain,
         CanonicalComIdentityToken(hookSwapChain);
     if (!hooksAvailable) {
         queue->Release();
+        SafeRelease(&effectiveNativeQueue);
         SafeRelease(&nativeSwapChain);
         return false;
     }
@@ -1076,16 +1222,19 @@ bool CapturePresentSwapChain(IUnknown* device, IDXGISwapChain* swapChain,
             appSwapChainIdentity, nativeSwapChainIdentity,
             hookSwapChainIdentity, captureWindow);
         SafeRelease(&destination->commandQueue);
+        SafeRelease(&destination->nativeCommandQueue);
         ReleaseCapturedPresentQueues(destination);
         destination->presentQueueOverrideObserved = false;
         destination->appSwapChain = swapChain;
-        destination->nativeSwapChain = nativeSwapChain;
+        destination->nativeSwapChain = effectiveNativeSwapChain;
         destination->hookSwapChain = hookSwapChain;
         destination->appSwapChainIdentity = appSwapChainIdentity;
         destination->nativeSwapChainIdentity = nativeSwapChainIdentity;
         destination->hookSwapChainIdentity = hookSwapChainIdentity;
         destination->outputWindow = captureWindow;
         destination->commandQueue = queue;
+        destination->nativeCommandQueue = effectiveNativeQueue;
+        g_postFgOverlayReady.store(false, std::memory_order_release);
         // 首次锁定，或旧窗口已销毁/隐藏时改锁到新捕获的游戏窗口
         // Latch the first time, or re-latch to the newly captured game window when the old one was destroyed or hidden
         relatchedFrom = g_overlayGameWindow.load(std::memory_order_acquire);
@@ -1120,18 +1269,26 @@ bool CapturePresentSwapChain(IUnknown* device, IDXGISwapChain* swapChain,
 
 // ===== Factory CreateSwapChain* 钩子 =====
 // ===== Factory CreateSwapChain* hooks =====
-// 跟踪同一线程内的 CreateSwapChain 嵌套深度：外层返回给游戏的交换链正常捕获，内层由帧生成代理创建的底层真交换链只记身份、不挂钩
-// Track per-thread CreateSwapChain nesting depth: capture the outer swap chain returned to the game, while recording only the identity of any inner real swap chain created by a frame-generation proxy without hooking it
+// 跟踪同一线程内的 CreateSwapChain 嵌套深度：外层返回给游戏的交换链正常捕获，内层由帧生成代理创建的底层真交换链记录身份与队列并挂接虚表，以便在真实呈现边界上后置合成共享叠加层
+// Track per-thread CreateSwapChain nesting depth: capture the outer swap chain returned to the game, while recording the inner real swap chain's identity and queue and hooking its vtable for post-FG compositing
 struct ScopedCreateSwapChainDepth {
     bool isOuter = false;
     ScopedCreateSwapChainDepth() noexcept {
         isOuter = (g_createSwapChainDepth == 0);
         ++g_createSwapChainDepth;
-        if (isOuter) g_nestedInternalSwapChainIdentity = 0;
+        if (isOuter) {
+            g_nestedInternalSwapChainIdentity = 0;
+            g_nestedInternalSwapChain = nullptr;
+            SafeRelease(&g_nestedInternalQueue);
+        }
     }
     ~ScopedCreateSwapChainDepth() {
         --g_createSwapChainDepth;
-        if (isOuter) g_nestedInternalSwapChainIdentity = 0;
+        if (isOuter) {
+            g_nestedInternalSwapChainIdentity = 0;
+            g_nestedInternalSwapChain = nullptr;
+            SafeRelease(&g_nestedInternalQueue);
+        }
     }
 };
 
@@ -1141,11 +1298,33 @@ void HandleCreatedSwapChain(const ScopedCreateSwapChainDepth& depth,
     if (!swapChain) return;
     if (!depth.isOuter) {
         const auto innerIdentity = CanonicalComIdentityToken(swapChain);
-        if (innerIdentity != 0) g_nestedInternalSwapChainIdentity = innerIdentity;
+        if (innerIdentity != 0) {
+            g_nestedInternalSwapChainIdentity = innerIdentity;
+            g_nestedInternalSwapChain = swapChain;
+            SafeRelease(&g_nestedInternalQueue);
+            ID3D12CommandQueue* innerQueue = nullptr;
+            if (device && SUCCEEDED(device->QueryInterface(
+                    __uuidof(ID3D12CommandQueue),
+                    reinterpret_cast<void**>(&innerQueue))) && innerQueue) {
+                if (ID3D12CommandQueue* unwrapped = TryUnwrapStreamlineNativeInterface(innerQueue)) {
+                    innerQueue->Release();
+                    innerQueue = unwrapped;
+                }
+                if (innerQueue->GetDesc().Type == D3D12_COMMAND_LIST_TYPE_DIRECT &&
+                    QueueMatchesSwapChainDevice(swapChain, innerQueue)) {
+                    g_nestedInternalQueue = innerQueue;
+                } else {
+                    innerQueue->Release();
+                }
+            }
+            (void)InstallRealSwapChainHooks(swapChain, false);
+        }
         return;
     }
     CapturePresentSwapChain(device, swapChain, outputWindow,
-                            g_nestedInternalSwapChainIdentity);
+                            g_nestedInternalSwapChain,
+                            g_nestedInternalSwapChainIdentity,
+                            g_nestedInternalQueue);
 }
 
 // IDXGIFactory::CreateSwapChain 钩子：原始调用成功后捕获交换链
@@ -1440,6 +1619,9 @@ bool DxgiPresentHookEngine::Start(HMODULE selfModule,
     g_missingPresentHookRetryAfterTick.store(0, std::memory_order_release);
     g_streamlineFactoryRetryAfterTick.store(0, std::memory_order_release);
     g_streamlineUnavailableLoggedMask.store(0, std::memory_order_release);
+    g_postFgNativePresentTick.store(0, std::memory_order_release);
+    g_postFgNativeSwapChainIdentity.store(0, std::memory_order_release);
+    g_postFgOverlayReady.store(false, std::memory_order_release);
     g_engineStartTick.store(GetTickCount64(), std::memory_order_release);
     SetRuntimeHooksTeardownState(kRuntimeHooksActive);
 
@@ -1651,10 +1833,15 @@ bool DxgiPresentHookEngine::Stop() {
         std::lock_guard<std::mutex> lock(g_capturedD3D12QueueMutex);
         for (CapturedD3D12Queue& captured : g_capturedD3D12Queues) {
             SafeRelease(&captured.commandQueue);
+            SafeRelease(&captured.nativeCommandQueue);
             ReleaseCapturedPresentQueues(&captured);
             captured = {};
         }
     }
+
+    g_postFgNativePresentTick.store(0, std::memory_order_release);
+    g_postFgNativeSwapChainIdentity.store(0, std::memory_order_release);
+    g_postFgOverlayReady.store(false, std::memory_order_release);
 
     g_dxgiExportHookStatusMask.store(0, std::memory_order_release);
     g_streamlineDxgiExportHookStatusMask.store(0, std::memory_order_release);
