@@ -2,16 +2,16 @@
 
 The header-only C++ SDK provides two compatible layers inside crimson::v1 (re-exported in crimson). All existing mods written against the 1.1.0 layer (crimson::Client and crimson::Mod) continue to compile and run with zero code changes when updating the headers.
 
-## Downloading and installing the C++ SDK
+## Downloading & installing the C++ SDK from GitHub
 
-1. Copy all five header files into your mod project's include directory:
-   1. crimson_mod_menu.hpp
-   2. crimson_mod_menu_api.h
-   3. crimson_mod_menu_api_query.h
-   4. crimson_mod_menu_enable_api.h
-   5. crimson_mod_menu_version.h
-2. Add that include directory to your CMake or Visual Studio project and compile with C++17 or C++20 on Windows x64.
-3. Include "crimson_mod_menu.hpp" in your mod source files. Do not link any .lib file; the SDK discovers CrimsonModMenu.asi at runtime.
+1. Clone the [Crimson Mod Menu GitHub repository](https://github.com/dofo7777/Crimson-Mod-Menu) or download all five header files directly from the [include folder on GitHub](https://github.com/dofo7777/Crimson-Mod-Menu/tree/master/include):
+   1. [crimson_mod_menu.hpp](https://github.com/dofo7777/Crimson-Mod-Menu/blob/master/include/crimson_mod_menu.hpp)
+   2. [crimson_mod_menu_api.h](https://github.com/dofo7777/Crimson-Mod-Menu/blob/master/include/crimson_mod_menu_api.h)
+   3. [crimson_mod_menu_api_query.h](https://github.com/dofo7777/Crimson-Mod-Menu/blob/master/include/crimson_mod_menu_api_query.h)
+   4. [crimson_mod_menu_enable_api.h](https://github.com/dofo7777/Crimson-Mod-Menu/blob/master/include/crimson_mod_menu_enable_api.h)
+   5. [crimson_mod_menu_version.h](https://github.com/dofo7777/Crimson-Mod-Menu/blob/master/include/crimson_mod_menu_version.h)
+2. Place those files into your mod project's include folder, add that folder to your CMake or Visual Studio include path, and compile with C++17 or C++20 on Windows x64.
+3. Include crimson_mod_menu.hpp in your mod files. Do not link any .lib file; the SDK resolves CrimsonModMenu.asi dynamically at runtime. A complete starter project is in the [starter_mod folder on GitHub](https://github.com/dofo7777/Crimson-Mod-Menu/tree/master/examples/cpp/starter_mod).
 
 ## Why use the Latest C++ SDK
 

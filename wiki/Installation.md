@@ -9,10 +9,13 @@ The menu supports Direct3D 12 and Direct3D 11 presentation. Overlay render callb
 ## Install
 
 1. Close Crimson Desert.
-2. Open the game's installation directory and locate bin64.
-3. Place CrimsonModMenu.asi in bin64, following the ASI loader's loading instructions.
-4. Install the compatible mods you want to use according to their installation instructions.
-5. Launch the game and press F5 after the game window is ready.
+2. Download CrimsonModMenu.asi from [Nexus Mods](https://www.nexusmods.com/crimsondesert/mods/4701) or [GitHub Releases](https://github.com/dofo7777/Crimson-Mod-Menu/releases).
+3. Open the game's installation directory and locate bin64.
+4. Place CrimsonModMenu.asi in bin64, following your ASI loader's loading instructions.
+5. Install the compatible mods you want to use according to their installation instructions.
+6. Launch the game and press F5 after the game window is ready.
+
+Mod authors developing C++, C, or BSX Lua plugins download the public SDK headers and Lua wrapper directly from the [Crimson Mod Menu GitHub repository](https://github.com/dofo7777/Crimson-Mod-Menu) in the [include folder](https://github.com/dofo7777/Crimson-Mod-Menu/tree/master/include) and [sdk bsx_lua folder](https://github.com/dofo7777/Crimson-Mod-Menu/tree/master/sdk/bsx_lua). See [API Quickstart](Quickstart.md) and [C++ Client and Helpers](Cpp.md).
 
 For a default Steam installation, the menu plugin location is C:\Program Files (x86)\Steam\steamapps\common\Crimson Desert\bin64\CrimsonModMenu.asi.
 

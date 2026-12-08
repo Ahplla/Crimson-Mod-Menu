@@ -7,22 +7,25 @@ Crimson Mod Menu brings mod settings, host-managed persistence, managed logging,
 
 Players and mod authors install different files:
 
-1. Runtime plugin for players: Download `CrimsonModMenu.asi` from the release archive and place it in `Crimson Desert\bin64\CrimsonModMenu.asi` alongside your ASI loader.
-2. Header-only C++ SDK for C++ mod authors (recommended): Download the five headers in [include/](include) (`crimson_mod_menu.hpp`, `crimson_mod_menu_api.h`, `crimson_mod_menu_api_query.h`, `crimson_mod_menu_enable_api.h`, `crimson_mod_menu_version.h`) into your mod project's include folder, add that folder to your compiler include path, and `#include "crimson_mod_menu.hpp"`. No `.lib` or static import library is needed; the SDK resolves `CrimsonModMenu.asi` at runtime.
-3. Pure C ABI headers for C mods: Copy `crimson_mod_menu_api.h`, `crimson_mod_menu_api_query.h`, `crimson_mod_menu_enable_api.h`, and `crimson_mod_menu_version.h` from [include/](include) and `#include "crimson_mod_menu_api.h"`.
-4. BSX Lua SDK: Copy [sdk/bsx_lua/crimson_menu.lua](sdk/bsx_lua/crimson_menu.lua) into `scripts/<your_mod>/lib/crimson_menu.lua` and load it with `local sdk = require("lib.crimson_menu")`.
+1. Runtime plugin for players: Download `CrimsonModMenu.asi` from [Nexus Mods](https://www.nexusmods.com/crimsondesert/mods/4701) or [GitHub Releases](https://github.com/dofo7777/Crimson-Mod-Menu/releases) and place it in `Crimson Desert\bin64\CrimsonModMenu.asi` alongside your ASI loader.
+2. Header-only C++ SDK for C++ mod authors (recommended): Clone the [Crimson Mod Menu GitHub repository](https://github.com/dofo7777/Crimson-Mod-Menu) or download the five header files directly from the [include folder on GitHub](https://github.com/dofo7777/Crimson-Mod-Menu/tree/master/include) (`crimson_mod_menu.hpp`, `crimson_mod_menu_api.h`, `crimson_mod_menu_api_query.h`, `crimson_mod_menu_enable_api.h`, `crimson_mod_menu_version.h`) into your mod project's include folder, add that folder to your compiler include path, and `#include "crimson_mod_menu.hpp"`. No `.lib` or static import library is needed; the SDK resolves `CrimsonModMenu.asi` at runtime.
+3. Pure C ABI headers for C mods: Download `crimson_mod_menu_api.h`, `crimson_mod_menu_api_query.h`, `crimson_mod_menu_enable_api.h`, and `crimson_mod_menu_version.h` from the [include folder on GitHub](https://github.com/dofo7777/Crimson-Mod-Menu/tree/master/include) and `#include "crimson_mod_menu_api.h"`.
+4. BSX Lua SDK: Download `crimson_menu.lua` from the [sdk/bsx_lua folder on GitHub](https://github.com/dofo7777/Crimson-Mod-Menu/tree/master/sdk/bsx_lua), place it in `scripts\<your_mod>\lib\crimson_menu.lua`, and load it with `local sdk = require("lib.crimson_menu")`.
 
-| File | Purpose | Who needs it |
+| File | GitHub source location | Who needs it |
 | --- | --- | --- |
-| `CrimsonModMenu.asi` | Runtime host menu and service provider | Players (in `bin64\`) |
-| `include/crimson_mod_menu.hpp` | Header-only C++17+ SDK (`crimson::App`, `crimson::Setting`, `crimson::ModRunner`, RAII wrappers, plus legacy `crimson::Client` & `crimson::Mod`) | C++ mod authors |
-| `include/crimson_mod_menu_api.h` | C ABI v1 function table (`CrimsonModMenuApiV1`), structs, controls, and `CRIMSON_API_HAS` checks | All C & C++ mod authors |
-| `include/crimson_mod_menu_api_query.h` | Host module lookup and `CrimsonModMenu_GetApi` resolution helpers | All C & C++ mod authors |
-| `include/crimson_mod_menu_enable_api.h` | Enable switch query and listener helpers | All C & C++ mod authors |
-| `include/crimson_mod_menu_version.h` | Host product version constants | Optional version checks |
-| `sdk/bsx_lua/crimson_menu.lua` | Lua wrapper for BSX MCM, validation, and resource cleanup | BSX Lua mod authors |
+| `CrimsonModMenu.asi` | [GitHub Releases](https://github.com/dofo7777/Crimson-Mod-Menu/releases) | Players (in `bin64\`) |
+| `crimson_mod_menu.hpp` | [include/crimson_mod_menu.hpp](https://github.com/dofo7777/Crimson-Mod-Menu/blob/master/include/crimson_mod_menu.hpp) | C++ mod authors |
+| `crimson_mod_menu_api.h` | [include/crimson_mod_menu_api.h](https://github.com/dofo7777/Crimson-Mod-Menu/blob/master/include/crimson_mod_menu_api.h) | All C & C++ mod authors |
+| `crimson_mod_menu_api_query.h` | [include/crimson_mod_menu_api_query.h](https://github.com/dofo7777/Crimson-Mod-Menu/blob/master/include/crimson_mod_menu_api_query.h) | All C & C++ mod authors |
+| `crimson_mod_menu_enable_api.h` | [include/crimson_mod_menu_enable_api.h](https://github.com/dofo7777/Crimson-Mod-Menu/blob/master/include/crimson_mod_menu_enable_api.h) | All C & C++ mod authors |
+| `crimson_mod_menu_version.h` | [include/crimson_mod_menu_version.h](https://github.com/dofo7777/Crimson-Mod-Menu/blob/master/include/crimson_mod_menu_version.h) | Optional version checks |
+| `crimson_menu.lua` | [sdk/bsx_lua/crimson_menu.lua](https://github.com/dofo7777/Crimson-Mod-Menu/blob/master/sdk/bsx_lua/crimson_menu.lua) | BSX Lua mod authors |
 
-Working reference mods are available in [examples/cpp/starter_mod/starter_mod.cpp](examples/cpp/starter_mod/starter_mod.cpp) (minimal declarative `crimson::App` starter), [tests/sample_mod/sample_mod.cpp](tests/sample_mod/sample_mod.cpp) (full control gallery), and [examples/bsx_lua/damage_multiplier/main.lua](examples/bsx_lua/damage_multiplier/main.lua) (BSX Lua).
+Working reference mods in the source repository:
+- [examples/cpp/starter_mod](https://github.com/dofo7777/Crimson-Mod-Menu/tree/master/examples/cpp/starter_mod) (minimal declarative `crimson::App` starter)
+- [tests/sample_mod](https://github.com/dofo7777/Crimson-Mod-Menu/tree/master/tests/sample_mod) (full control gallery)
+- [examples/bsx_lua/damage_multiplier](https://github.com/dofo7777/Crimson-Mod-Menu/tree/master/examples/bsx_lua/damage_multiplier) (BSX Lua)
 
 ## Quickstart
 
