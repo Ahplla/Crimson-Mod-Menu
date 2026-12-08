@@ -1,46 +1,59 @@
 # Crimson Mod Menu
 <img src="src/resources/icons/cmm_mod_menu.svg" width="128px">
 
-Crimson Mod Menu brings mod settings, host-managed persistence, managed logging, multi-mod safe hooking, memory scanning, radial shortcuts, custom pages, and game overlays into Crimson Desert through a versioned C API and header-only C++ SDK.
+Crimson Mod Menu brings mod settings, host managed persistence, managed logging, multi mod safe hooking, memory scanning, radial shortcuts, custom pages, and game overlays into Crimson Desert through a versioned C API and header only C++ SDK.
 
 ## SDK files to download and how to install
 
 Players and mod authors install different files:
 
-1. Runtime plugin for players: Download `CrimsonModMenu.asi` from [Nexus Mods](https://www.nexusmods.com/crimsondesert/mods/4701) or [GitHub Releases](https://github.com/dofo7777/Crimson-Mod-Menu/releases) and place it in `Crimson Desert\bin64\CrimsonModMenu.asi` alongside your ASI loader.
-2. Header-only C++ SDK for C++ mod authors (recommended): Clone the [Crimson Mod Menu GitHub repository](https://github.com/dofo7777/Crimson-Mod-Menu) or download the five header files directly from the [include folder on GitHub](https://github.com/dofo7777/Crimson-Mod-Menu/tree/master/include) (`crimson_mod_menu.hpp`, `crimson_mod_menu_api.h`, `crimson_mod_menu_api_query.h`, `crimson_mod_menu_enable_api.h`, `crimson_mod_menu_version.h`) into your mod project's include folder, add that folder to your compiler include path, and `#include "crimson_mod_menu.hpp"`. No `.lib` or static import library is needed; the SDK resolves `CrimsonModMenu.asi` at runtime.
-3. Pure C ABI headers for C mods: Download `crimson_mod_menu_api.h`, `crimson_mod_menu_api_query.h`, `crimson_mod_menu_enable_api.h`, and `crimson_mod_menu_version.h` from the [include folder on GitHub](https://github.com/dofo7777/Crimson-Mod-Menu/tree/master/include) and `#include "crimson_mod_menu_api.h"`.
-4. BSX Lua SDK: Download `crimson_menu.lua` from the [sdk/bsx_lua folder on GitHub](https://github.com/dofo7777/Crimson-Mod-Menu/tree/master/sdk/bsx_lua), place it in `scripts\<your_mod>\lib\crimson_menu.lua`, and load it with `local sdk = require("lib.crimson_menu")`.
+1. Runtime plugin for players: Download CrimsonModMenu.asi from [Nexus Mods](https://www.nexusmods.com/crimsondesert/mods/4701) and place it in Crimson Desert\bin64\CrimsonModMenu.asi alongside your ASI loader.
+2. Header only C++ SDK for C++ mod authors (recommended): Clone the [Crimson Mod Menu GitHub repository](https://github.com/dofo7777/Crimson-Mod-Menu) or download the five header files directly from the [include folder on GitHub](https://github.com/dofo7777/Crimson-Mod-Menu/tree/master/include) (crimson_mod_menu.hpp, crimson_mod_menu_api.h, crimson_mod_menu_api_query.h, crimson_mod_menu_enable_api.h, crimson_mod_menu_version.h) into your mod project's include folder, add that folder to your compiler include path, and include crimson_mod_menu.hpp. No .lib or static import library is needed; the SDK resolves CrimsonModMenu.asi at runtime.
+3. Pure C ABI headers for C mods: Download crimson_mod_menu_api.h, crimson_mod_menu_api_query.h, crimson_mod_menu_enable_api.h, and crimson_mod_menu_version.h from the [include folder on GitHub](https://github.com/dofo7777/Crimson-Mod-Menu/tree/master/include) and include crimson_mod_menu_api.h.
+4. BSX Lua SDK: Download crimson_menu.lua from the [sdk bsx_lua folder on GitHub](https://github.com/dofo7777/Crimson-Mod-Menu/tree/master/sdk/bsx_lua), place it in scripts\<your_mod>\lib\crimson_menu.lua, and load it with require("lib.crimson_menu").
 
 | File | GitHub source location | Who needs it |
 | --- | --- | --- |
-| `CrimsonModMenu.asi` | [GitHub Releases](https://github.com/dofo7777/Crimson-Mod-Menu/releases) | Players (in `bin64\`) |
-| `crimson_mod_menu.hpp` | [include/crimson_mod_menu.hpp](https://github.com/dofo7777/Crimson-Mod-Menu/blob/master/include/crimson_mod_menu.hpp) | C++ mod authors |
-| `crimson_mod_menu_api.h` | [include/crimson_mod_menu_api.h](https://github.com/dofo7777/Crimson-Mod-Menu/blob/master/include/crimson_mod_menu_api.h) | All C & C++ mod authors |
-| `crimson_mod_menu_api_query.h` | [include/crimson_mod_menu_api_query.h](https://github.com/dofo7777/Crimson-Mod-Menu/blob/master/include/crimson_mod_menu_api_query.h) | All C & C++ mod authors |
-| `crimson_mod_menu_enable_api.h` | [include/crimson_mod_menu_enable_api.h](https://github.com/dofo7777/Crimson-Mod-Menu/blob/master/include/crimson_mod_menu_enable_api.h) | All C & C++ mod authors |
-| `crimson_mod_menu_version.h` | [include/crimson_mod_menu_version.h](https://github.com/dofo7777/Crimson-Mod-Menu/blob/master/include/crimson_mod_menu_version.h) | Optional version checks |
-| `crimson_menu.lua` | [sdk/bsx_lua/crimson_menu.lua](https://github.com/dofo7777/Crimson-Mod-Menu/blob/master/sdk/bsx_lua/crimson_menu.lua) | BSX Lua mod authors |
+| CrimsonModMenu.asi | [Nexus Mods](https://www.nexusmods.com/crimsondesert/mods/4701) | Players (in bin64) |
+| crimson_mod_menu.hpp | [include/crimson_mod_menu.hpp](https://github.com/dofo7777/Crimson-Mod-Menu/blob/master/include/crimson_mod_menu.hpp) | C++ mod authors |
+| crimson_mod_menu_api.h | [include/crimson_mod_menu_api.h](https://github.com/dofo7777/Crimson-Mod-Menu/blob/master/include/crimson_mod_menu_api.h) | All C & C++ mod authors |
+| crimson_mod_menu_api_query.h | [include/crimson_mod_menu_api_query.h](https://github.com/dofo7777/Crimson-Mod-Menu/blob/master/include/crimson_mod_menu_api_query.h) | All C & C++ mod authors |
+| crimson_mod_menu_enable_api.h | [include/crimson_mod_menu_enable_api.h](https://github.com/dofo7777/Crimson-Mod-Menu/blob/master/include/crimson_mod_menu_enable_api.h) | All C & C++ mod authors |
+| crimson_mod_menu_version.h | [include/crimson_mod_menu_version.h](https://github.com/dofo7777/Crimson-Mod-Menu/blob/master/include/crimson_mod_menu_version.h) | Optional version checks |
+| crimson_menu.lua | [sdk/bsx_lua/crimson_menu.lua](https://github.com/dofo7777/Crimson-Mod-Menu/blob/master/sdk/bsx_lua/crimson_menu.lua) | BSX Lua mod authors |
 
 Working reference mods in the source repository:
-- [examples/cpp/starter_mod](https://github.com/dofo7777/Crimson-Mod-Menu/tree/master/examples/cpp/starter_mod) (minimal declarative `crimson::App` starter)
-- [tests/sample_mod](https://github.com/dofo7777/Crimson-Mod-Menu/tree/master/tests/sample_mod) (full control gallery)
-- [examples/bsx_lua/damage_multiplier](https://github.com/dofo7777/Crimson-Mod-Menu/tree/master/examples/bsx_lua/damage_multiplier) (BSX Lua)
+
+1. [examples/cpp/starter_mod](https://github.com/dofo7777/Crimson-Mod-Menu/tree/master/examples/cpp/starter_mod) (minimal declarative crimson::App starter)
+2. [tests/sample_mod](https://github.com/dofo7777/Crimson-Mod-Menu/tree/master/tests/sample_mod) (full control gallery)
+3. [examples/bsx_lua/damage_multiplier](https://github.com/dofo7777/Crimson-Mod-Menu/tree/master/examples/bsx_lua/damage_multiplier) (BSX Lua)
+
+## AI Integration Skill
+
+Mod authors using AI coding assistants can install the integration skill from [sdk/skills/crimson-mod-menu-integration](https://github.com/dofo7777/Crimson-Mod-Menu/tree/master/sdk/skills/crimson-mod-menu-integration). It includes SDK driven ABI validation templates, an option mapping worksheet, an INIMETA & INI Master & JSON migration guide, and a local Windows x64 probe.
+
+1. Download or copy the entire sdk/skills/crimson-mod-menu-integration folder from the repository.
+2. Place the folder into your assistant's skills directory:
+   1. Claude Code: ~/.claude/skills/crimson-mod-menu-integration for user scope, or .claude/skills/crimson-mod-menu-integration inside a mod project.
+   2. Codex: $CODEX_HOME/skills/crimson-mod-menu-integration, or ~/.codex/skills/crimson-mod-menu-integration when CODEX_HOME is unset.
+   3. Antigravity & Gemini: ~/.gemini/antigravity/skills/crimson-mod-menu-integration, or .agent/skills/crimson-mod-menu-integration inside a workspace.
+3. For a prompt only setup without installing a skill folder, paste sdk/skills/crimson-mod-menu-integration/SKILL.md and references/MIGRATION_GUIDE.md into CLAUDE.md, AGENTS.md, or the start of your prompt.
+4. Open your mod project in the assistant and invoke /crimson-mod-menu-integration in Claude Code, or $crimson-mod-menu-integration in Codex and Antigravity.
 
 ## Quickstart
 
-1. Include the header: Add `include/` to your include path and include `crimson_mod_menu.hpp` (or `crimson_mod_menu_api.h` for pure C).
-2. Declare your settings with `crimson::App` and `crimson::Setting<T>`: Bind UI controls directly to thread-safe `crimson::Setting` variables, add localization, tooltips, hotkeys, and managed logging & host persistence with fluent builder methods.
-3. Bootstrap safely outside `DllMain` with `crimson::ModRunner`: Start your worker thread in `DLL_PROCESS_ATTACH`, call `RequireAndStart()`, and install multi-mod safe hooks with `ScanAndHook()`.
-4. Shut down cleanly: Call `g_runner.Detach(reserved)` and `g_app.Stop()` on unload. `Stop()` drains active callbacks, unregisters the mod, removes managed hooks & hotkeys, and flushes managed logs automatically.
+1. Include the header: Add include/ to your include path and include crimson_mod_menu.hpp (or crimson_mod_menu_api.h for pure C).
+2. Declare your settings with crimson::App and crimson::Setting<T>: Bind UI controls directly to thread safe crimson::Setting variables, add localization, tooltips, hotkeys, and managed logging & host persistence with fluent builder methods.
+3. Bootstrap safely outside DllMain with crimson::ModRunner: Start your worker thread in DLL_PROCESS_ATTACH, call RequireAndStart(), and install multi mod safe hooks with ScanAndHook().
+4. Shut down cleanly: Call g_runner.Detach(reserved) and g_app.Stop() on unload. Stop() drains active callbacks, unregisters the mod, removes managed hooks & hotkeys, and flushes managed logs automatically.
 
 ## Your first mod
 
-The recommended starter uses `crimson::App`, `crimson::Setting<T>`, and `crimson::ModRunner` so connection, host persistence, thread safety, callback exception isolation, teardown synchronization, and multi-mod safe hooks are handled for you automatically:
+The recommended starter uses crimson::App, crimson::Setting<T>, and crimson::ModRunner so connection, host persistence, thread safety, callback exception isolation, teardown synchronization, and multi mod safe hooks are handled for you automatically:
 
 ```cpp
 #include "crimson_mod_menu.hpp"
-#include <string>
+#include <cstring>
 
 namespace {
 
@@ -96,7 +109,7 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID reserved) {
 }
 ```
 
-Existing mods using `crimson::Client`, `crimson::Mod`, or the C table `CrimsonModMenuApiV1` remain 100% compatible with zero code changes required.
+Existing mods using crimson::Client, crimson::Mod, or the C table CrimsonModMenuApiV1 remain 100% compatible with zero code changes required.
 
 ## Documentation
 

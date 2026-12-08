@@ -16,7 +16,7 @@ The public SDK uses the MIT License. Independent mods keep their own license, in
    5. [crimson_mod_menu_version.h](https://github.com/dofo7777/Crimson-Mod-Menu/blob/master/include/crimson_mod_menu_version.h) (host product version constants)
 2. Copy those downloaded files into your mod project's include folder (for example, your_mod\include) and add that folder to your compiler include path. Pure C projects omit crimson_mod_menu.hpp.
 3. Do not link against any .lib file. Your mod compiles as a Windows x64 .asi or .dll and resolves CrimsonModMenu.asi dynamically at runtime.
-4. For runtime testing, download CrimsonModMenu.asi from [GitHub Releases](https://github.com/dofo7777/Crimson-Mod-Menu/releases) or [Nexus Mods](https://www.nexusmods.com/crimsondesert/mods/4701), and place both CrimsonModMenu.asi and your built mod .asi inside Crimson Desert\bin64.
+4. For runtime testing, download CrimsonModMenu.asi from [Nexus Mods](https://www.nexusmods.com/crimsondesert/mods/4701), and place both CrimsonModMenu.asi and your built mod .asi inside Crimson Desert\bin64.
 5. Complete minimal starter project files are available in the [starter_mod folder on GitHub](https://github.com/dofo7777/Crimson-Mod-Menu/tree/master/examples/cpp/starter_mod).
 
 | Build target | Language standard | Required files from include folder | Runtime dependency |
