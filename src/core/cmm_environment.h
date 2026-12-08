@@ -81,6 +81,14 @@ struct LiveUsage {
 // Read the live utilisation; one sample is reused for a second so the diagnostics page can push one curve point per second
 const LiveUsage& GetLiveUsage();
 
+// 触发一次后台实时占用与内存采样（非阻塞；若后台采样通道正忙或距上次请求不足 950ms 则跳过）
+// Request one asynchronous live memory and utilisation sample (non-blocking; skipped if the diagnostics background lane is busy or within 950 ms)
+void RequestLiveMetricsSample();
+
+// 非阻塞读取最近一次后台采样的内存与占用快照；若尚未完成首次采样则返回 false
+// Read the latest cached live memory and utilisation snapshot without blocking; returns false before the first sample completes
+bool ReadCachedLiveMetrics(LiveMemoryUsage* out_memory, LiveUsage* out_usage);
+
 // 结束 cmm 命名空间。
 // End the cmm namespace.
 }

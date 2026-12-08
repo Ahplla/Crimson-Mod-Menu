@@ -63,6 +63,10 @@ public:
 
     // 尝试无等待释放 GPU 资源（用于 ResizeBuffers 回调内，绝不阻塞游戏线程）
     // Try to release GPU resources without waiting (used inside the ResizeBuffers callback; never blocks the game thread)
+    // 预热跨交换链共享的 D2D 与 DWrite 工厂以及合成着色器字节码（可在后台线程调用，减少首次打开菜单卡顿）
+    // Prewarm swap-chain-independent D2D and DWrite factories plus composite shader blobs (safe on a background thread to avoid first-open hitches)
+    void PrewarmSharedResources();
+
     bool TryReleaseGpuResourcesWithoutWait();
 
     // 释放 GPU 资源（waitForGpu=true 仅用于卸载阶段等待 GPU 空闲）
@@ -135,6 +139,12 @@ private:
     // 释放软件 DIB 资源
     // Release the software DIB resources
     void ReleaseSoftwareDib();
+    // 确保共享 D2D 与 DWrite 工厂已创建
+    // Ensure shared D2D and DWrite factories are created
+    bool EnsureSharedFactories();
+    // 确保 D3D12 合成着色器字节码已编译并缓存
+    // Ensure D3D12 composite shader blobs are compiled and cached
+    bool EnsureCompositeShaderBlobs(ID3DBlob** outVs, ID3DBlob** outPs);
     // 释放硬件 GPU D2D 目标资源
     // Release the hardware GPU D2D target resources
     void ReleaseGpuD2dTarget();
@@ -181,6 +191,9 @@ private:
 
     // 软件 D2D DIB 资源
     // Software D2D DIB resources
+    std::mutex            m_sharedInitMutex;
+    ID3DBlob*             m_cachedVsBlob = nullptr;
+    ID3DBlob*             m_cachedPsBlob = nullptr;
     ID2D1Factory*         m_d2dFactory = nullptr;
     IDWriteFactory*       m_dwriteFactory = nullptr;
     ID2D1DCRenderTarget*  m_d2dTarget = nullptr;

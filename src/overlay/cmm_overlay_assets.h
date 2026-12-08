@@ -25,6 +25,9 @@ public:
     // 从模块资源加载全部图集与平铺块
     // Load all atlases and tile blocks from module resources
     bool LoadResources(ID2D1RenderTarget* dc, HMODULE module);
+    // 在后台线程预解码全部 WebP 图集像素，避免首次打开或重绑渲染目标时在 Present 线程解码
+    // Pre-decode all WebP atlas pixels on a background thread so first open or render-target rebinds never decode on the Present thread
+    void PrewarmWebpResources(HMODULE module);
     // 释放全部位图/画刷资源
     // Release all bitmap/brush resources
     void ReleaseResources();
