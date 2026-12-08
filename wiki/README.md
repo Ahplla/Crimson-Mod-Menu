@@ -14,7 +14,7 @@ The default menu shortcut is F5. On an Xbox style controller, hold LB and press 
 
 ## Getting the SDK from GitHub & choosing an API style
 
-Players download only CrimsonModMenu.asi from [Nexus Mods](https://www.nexusmods.com/crimsondesert/mods/4701) or [GitHub Releases](https://github.com/dofo7777/Crimson-Mod-Menu/releases) and place it in the game's bin64 folder. Mod authors download the header files directly from the [Crimson Mod Menu GitHub repository](https://github.com/dofo7777/Crimson-Mod-Menu), inside the [include folder](https://github.com/dofo7777/Crimson-Mod-Menu/tree/master/include) for C++ and C, or the [sdk bsx_lua folder](https://github.com/dofo7777/Crimson-Mod-Menu/tree/master/sdk/bsx_lua) for BSX Lua:
+Players download only CrimsonModMenu.asi from [Nexus Mods](https://www.nexusmods.com/crimsondesert/mods/4701) and place it in the game's bin64 folder. Mod authors download the header files directly from the [Crimson Mod Menu GitHub repository](https://github.com/dofo7777/Crimson-Mod-Menu), inside the [include folder](https://github.com/dofo7777/Crimson-Mod-Menu/tree/master/include) for C++ and C, or the [sdk bsx_lua folder](https://github.com/dofo7777/Crimson-Mod-Menu/tree/master/sdk/bsx_lua) for BSX Lua:
 
 | Integration path | Exact GitHub source files to download | Recommendation |
 | --- | --- | --- |
