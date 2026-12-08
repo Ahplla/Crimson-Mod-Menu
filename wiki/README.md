@@ -23,6 +23,18 @@ Players download only CrimsonModMenu.asi from [Nexus Mods](https://www.nexusmods
 | C API | Four C headers from the [include folder on GitHub](https://github.com/dofo7777/Crimson-Mod-Menu/tree/master/include): [crimson_mod_menu_api.h](https://github.com/dofo7777/Crimson-Mod-Menu/blob/master/include/crimson_mod_menu_api.h), [crimson_mod_menu_api_query.h](https://github.com/dofo7777/Crimson-Mod-Menu/blob/master/include/crimson_mod_menu_api_query.h), [crimson_mod_menu_enable_api.h](https://github.com/dofo7777/Crimson-Mod-Menu/blob/master/include/crimson_mod_menu_enable_api.h), and [crimson_mod_menu_version.h](https://github.com/dofo7777/Crimson-Mod-Menu/blob/master/include/crimson_mod_menu_version.h) | Best for pure C projects or custom FFI bindings |
 | BSX Lua SDK | [crimson_menu.lua](https://github.com/dofo7777/Crimson-Mod-Menu/blob/master/sdk/bsx_lua/crimson_menu.lua) from the [sdk bsx_lua folder on GitHub](https://github.com/dofo7777/Crimson-Mod-Menu/tree/master/sdk/bsx_lua), placed into your script's lib folder | Best for BSX Lua scripts |
 
+## AI Integration Skill
+
+Mod authors using AI coding assistants can install the integration skill located in the [sdk skills crimson-mod-menu-integration folder](https://github.com/dofo7777/Crimson-Mod-Menu/tree/master/sdk/skills/crimson-mod-menu-integration) (repository path sdk/skills/crimson-mod-menu-integration). It provides ABI negotiation templates, an option mapping worksheet, an INIMETA & INI Master migration checklist, and a local Windows x64 probe.
+
+1. Download or copy the entire sdk/skills/crimson-mod-menu-integration folder from the repository.
+2. Place the folder into your assistant's skills directory:
+   1. Claude Code: ~/.claude/skills/crimson-mod-menu-integration for user scope, or .claude/skills/crimson-mod-menu-integration inside a mod project.
+   2. Codex: $CODEX_HOME/skills/crimson-mod-menu-integration, or ~/.codex/skills/crimson-mod-menu-integration when CODEX_HOME is unset.
+   3. Antigravity or Gemini: ~/.gemini/antigravity/skills/crimson-mod-menu-integration, or .agent/skills/crimson-mod-menu-integration inside a workspace.
+3. For a prompt only setup without installing a skill folder, paste sdk/skills/crimson-mod-menu-integration/SKILL.md and references/MIGRATION_GUIDE.md into CLAUDE.md, AGENTS.md, or the start of your prompt.
+4. Open your mod project in the assistant and invoke /crimson-mod-menu-integration in Claude Code, or $crimson-mod-menu-integration in Codex and Antigravity, to scaffold or verify your integration. See [Installation](Installation.md) and [API Quickstart](Quickstart.md) for SDK setup details.
+
 Code examples across this documentation include an interactive switcher bar so you can compare the Latest C++ SDK, Legacy 1.1.0 C++ SDK, and C API side by side. See [API Quickstart](Quickstart.md) and [C++ Client and Helpers](Cpp.md) for step-by-step setup instructions.
 
 ## Reading order
