@@ -114,6 +114,7 @@
       --cd-active: rgba(154, 101, 32, 0.14);
       --cd-selection-bg: rgba(154, 101, 32, 0.26);
       --cd-selection-color: #24211d;
+      --sidebar-link-spacing: 0.25rem;
     }
 
     /* 深色主题覆盖：仅替换调色板相关变量 */
@@ -426,7 +427,10 @@
       background-color: var(--codeblock-bg) !important;
       border: 1px solid var(--cd-border);
       border-left: 2px solid var(--cd-gold);
-      border-radius: 3px;
+    }
+
+    .cd-sdk-panel.is-active pre {
+      margin: 0 !important;
     }
 
     .markdown-section pre > code {
@@ -439,13 +443,12 @@
       color: var(--cd-beige);
       border: 1px solid var(--cd-hairline);
       border-radius: 2px;
-      padding: 0.12em 0.4em;
+      padding: 0.1em 0.4em;
     }
 
     .docsify-copy-code-button {
       background-color: var(--cd-slot) !important;
       color: var(--cd-gold) !important;
-      border: 1px solid rgba(249, 213, 152, 0.35) !important;
       font-size: 12px !important;
     }
 
@@ -477,78 +480,29 @@
       color: var(--cd-underline) !important;
     }
 
-    /* 统一 API 切换滑块样式（Latest C++ SDK、Legacy 1.1.0 C++ SDK 与 C API） */
-    /* Unified API switcher slider styling (Latest C++ SDK, Legacy 1.1.0 C++ SDK, and C API) */
-    .cd-sdk-global-bar {
-      display: flex;
-      flex-wrap: wrap;
-      align-items: center;
-      justify-content: space-between;
-      gap: 12px;
-      margin: 1em 0 1.4em;
-      padding: 10px 14px;
-      background-color: var(--cd-well);
-      border: 1px solid var(--cd-border);
-      border-left: 3px solid var(--cd-gold);
-    }
-
-    .cd-sdk-global-copy {
-      font-size: 0.9em;
-      color: var(--cd-white-soft);
-    }
-
-    .cd-sdk-global-copy strong {
-      color: var(--cd-gold);
-    }
-
+    /* API 切换滑块样式（Latest C++ SDK、Legacy 1.1.0 C++ SDK 与 C API） */
+    /* API switcher slider styling (Latest C++ SDK, Legacy 1.1.0 C++ SDK, and C API) */
     .cd-sdk-tabs {
-      margin: 1em 0 1.5em;
-      border: 1px solid var(--cd-border);
-      background-color: var(--cd-well);
+      margin: 1em 0 1em;
     }
 
     .cd-sdk-track {
-      position: relative;
-      display: inline-grid;
-      grid-template-columns: repeat(3, minmax(0, 1fr));
-      width: 100%;
-      background-color: var(--cd-slot);
-      border-bottom: 1px solid var(--cd-border);
-      padding: 4px;
-      gap: 4px;
+      display: flex;
       box-sizing: border-box;
-    }
-
-    .cd-sdk-global-bar .cd-sdk-track {
-      width: auto;
-      min-width: 420px;
-      max-width: 100%;
-      border: 1px solid var(--cd-border);
+      justify-content: flex-end;
+      position: relative;
     }
 
     .cd-sdk-slider-thumb {
       position: absolute;
-      top: 4px;
-      bottom: 4px;
-      left: 4px;
-      width: calc((100% - 16px) / 3);
+      top: 0;
+      bottom: 0;
+      left: 0;
       background-color: var(--cd-active);
       border: 1px solid var(--cd-gold);
-      transition: transform 0.22s cubic-bezier(0.22, 1, 0.36, 1);
+      transition: transform 0.20s cubic-bezier(0.22, 1, 0.36, 1);
       pointer-events: none;
       box-sizing: border-box;
-    }
-
-    .cd-sdk-track[data-active-index="0"] .cd-sdk-slider-thumb {
-      transform: translateX(0%);
-    }
-
-    .cd-sdk-track[data-active-index="1"] .cd-sdk-slider-thumb {
-      transform: translateX(calc(100% + 4px));
-    }
-
-    .cd-sdk-track[data-active-index="2"] .cd-sdk-slider-thumb {
-      transform: translateX(calc(200% + 8px));
     }
 
     .cd-sdk-tab-btn {
@@ -559,15 +513,13 @@
       background: transparent;
       color: var(--cd-white-soft);
       font-family: var(--font-family);
-      font-size: 0.84em;
-      font-weight: 600;
-      padding: 7px 10px;
+      font-size: 0.8em;
+      padding: 4px 8px;
       cursor: pointer;
       text-align: center;
       white-space: nowrap;
       overflow: hidden;
       text-overflow: ellipsis;
-      transition: color 0.16s ease;
     }
 
     .cd-sdk-tab-btn:hover {
@@ -580,7 +532,6 @@
 
     .cd-sdk-panel {
       display: none;
-      padding: 0 12px 10px;
     }
 
     .cd-sdk-panel.is-active {
@@ -593,10 +544,6 @@
     }
 
     @media (max-width: 640px) {
-      .cd-sdk-global-bar .cd-sdk-track {
-        width: 100%;
-        min-width: 0;
-      }
       .cd-sdk-tab-btn {
         font-size: 0.76em;
         padding: 6px 4px;
@@ -697,6 +644,7 @@
               applyTheme(document.documentElement.getAttribute('data-theme') === 'dark' ? 'light' : 'dark', true);
             });
           }
+
           // 将 <!-- sdk-tabs:start --> 与 <!-- sdk-tabs:end --> 之间的三档示例渲染为联动滑块选项卡
           // Render three-tier SDK example groups bounded by sdk-tabs comments as synchronized slider tabs
           function setupSdkTabs() {
@@ -724,6 +672,37 @@
               return 'latest';
             }
 
+            // 根据轨道实际宽度与按钮数量动态计算滑块位置与尺寸，不再依赖固定 100% 宽度假设
+            function syncTrackSlider(track, activeIdx) {
+              const idx = Math.max(0, Math.min(TIERS.length - 1, activeIdx));
+              const thumb = track.querySelector('.cd-sdk-slider-thumb');
+              const btns = track.querySelectorAll('.cd-sdk-tab-btn');
+              if (!thumb || !btns.length) return;
+
+              const targetBtn = btns[idx] || btns[0];
+              const trackRect = track.getBoundingClientRect();
+              const btnRect = targetBtn.getBoundingClientRect();
+
+              if (trackRect.width > 0 && btnRect.width > 0) {
+                const offsetX = btnRect.left - trackRect.left + track.scrollLeft;
+                thumb.style.width = btnRect.width + 'px';
+                thumb.style.transform = 'translateX(' + offsetX + 'px)';
+              } else {
+                const count = btns.length;
+                thumb.style.width = (100 / count) + '%';
+                thumb.style.transform = 'translateX(' + (idx * 100) + '%)';
+              }
+            }
+
+            function syncAllSliders(activeIdx) {
+              document.querySelectorAll('.cd-sdk-track').forEach(function (track) {
+                const idx = typeof activeIdx === 'number'
+                  ? activeIdx
+                  : Math.max(0, parseInt(track.getAttribute('data-active-index') || '0', 10) || 0);
+                syncTrackSlider(track, idx);
+              });
+            }
+
             function applyTier(tier, persist) {
               const idx = Math.max(0, TIERS.indexOf(tier));
               if (persist) {
@@ -740,6 +719,9 @@
                   panel.classList.toggle('is-active', panel.getAttribute('data-tier') === TIERS[idx]);
                 });
               });
+              requestAnimationFrame(function () {
+                syncAllSliders(idx);
+              });
             }
 
             function makeTrack(initialIdx) {
@@ -752,8 +734,7 @@
               thumb.setAttribute('aria-hidden', 'true');
               track.appendChild(thumb);
               TIERS.forEach(function (tier, idx) {
-                const btn = document.createElement('button');
-                btn.type = 'button';
+                const btn = document.createElement('div');
                 btn.className = 'cd-sdk-tab-btn';
                 btn.textContent = LABELS[idx];
                 btn.setAttribute('role', 'tab');
@@ -764,6 +745,13 @@
                 track.appendChild(btn);
               });
               return track;
+            }
+
+            if (!window.__cdSdkResizeBound) {
+              window.__cdSdkResizeBound = true;
+              window.addEventListener('resize', function () {
+                syncAllSliders();
+              });
             }
 
             const root = document.querySelector('.markdown-section');
@@ -847,21 +835,9 @@
               parent.removeChild(endComment);
             });
 
-            if (!root.querySelector('.cd-sdk-global-bar')) {
-              const bar = document.createElement('div');
-              bar.className = 'cd-sdk-global-bar';
-              const copy = document.createElement('div');
-              copy.className = 'cd-sdk-global-copy';
-              copy.innerHTML = '<strong>API Style</strong>: Latest C++ SDK wraps thread safety, memory safety, persistence, and teardown barriers automatically.';
-              bar.appendChild(copy);
-              bar.appendChild(makeTrack(initialIdx));
-              const h1 = root.querySelector('h1');
-              if (h1 && h1.nextSibling) {
-                root.insertBefore(bar, h1.nextSibling);
-              } else {
-                root.insertBefore(bar, root.firstChild);
-              }
-            }
+            requestAnimationFrame(function () {
+              syncAllSliders(initialIdx);
+            });
           }
 
           hook.mounted(mountBrandBar);
