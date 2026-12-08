@@ -150,29 +150,80 @@ BOOL CreateTrampolineFunction(PTRAMPOLINE ct)
             finished = TRUE;
         }
 #if defined(_M_X64) || defined(__x86_64__)
+        else if (oldPos == 0 &&
+            ((LPBYTE)pOldInst)[0] == 0x48 && ((LPBYTE)pOldInst)[1] == 0xB8 &&
+            IsExecutableAddress((LPBYTE)pOldInst + 11) &&
+            ((LPBYTE)pOldInst)[10] == 0xFF && ((LPBYTE)pOldInst)[11] == 0xE0)
+        {
+            // 12-byte absolute jump detour (mov rax, imm64; jmp rax):
+            // 12 字节绝对跳转跳板（mov rax, imm64; jmp rax）：
+            // Capture the destination directly into a self-contained JMP_ABS
+            // 直接把目标地址捕获为跳板内自包含的 JMP_ABS，避免后续 14 字节钩子覆盖 pTarget+10 破坏原跳转
+            memcpy(&jmp.address, (LPBYTE)pOldInst + 2, sizeof(jmp.address));
+            pCopySrc = &jmp;
+            copySize = sizeof(jmp);
+            hs.len   = 12;
+            finished = TRUE;
+        }
+        else if (oldPos == 0 &&
+            ((LPBYTE)pOldInst)[0] == 0x49 &&
+            (((LPBYTE)pOldInst)[1] == 0xBB || ((LPBYTE)pOldInst)[1] == 0xBA) &&
+            IsExecutableAddress((LPBYTE)pOldInst + 12) &&
+            ((LPBYTE)pOldInst)[10] == 0x41 && ((LPBYTE)pOldInst)[11] == 0xFF &&
+            ((LPBYTE)pOldInst)[12] == (((LPBYTE)pOldInst)[1] == 0xBB ? 0xE3 : 0xE2))
+        {
+            // 13-byte absolute jump detour (mov r11/r10, imm64; jmp r11/r10):
+            // 13 字节绝对跳转跳板（mov r11 或 r10, imm64; jmp r11 或 r10）：
+            // Capture the destination directly into a self-contained JMP_ABS
+            // 直接把目标地址捕获为跳板内自包含的 JMP_ABS，避免后续覆盖破坏原跳转
+            memcpy(&jmp.address, (LPBYTE)pOldInst + 2, sizeof(jmp.address));
+            pCopySrc = &jmp;
+            copySize = sizeof(jmp);
+            hs.len   = 13;
+            finished = TRUE;
+        }
         else if ((hs.modrm & 0xC7) == 0x05)
         {
             // Instructions using RIP relative addressing. (ModR/M = 00???101B)
+            ULONG_PTR targetAddr = pOldInst + hs.len + (INT32)hs.disp.disp32;
 
-            // Modify the RIP relative address.
-            PUINT32 pRelAddr;
-
-            // Avoid using memcpy to reduce the footprint.
-#ifndef ALLOW_INTRINSICS
-            memcpy(instBuf, (LPBYTE)pOldInst, copySize);
-#else
-            __movsb(instBuf, (LPBYTE)pOldInst, copySize);
-#endif
-            pCopySrc = instBuf;
-
-            // Relative address is stored at (instruction length - immediate value length - 4).
-            pRelAddr = (PUINT32)(instBuf + hs.len - ((hs.flags & 0x3C) >> 2) - 4);
-            *pRelAddr
-                = (UINT32)((pOldInst + hs.len + (INT32)hs.disp.disp32) - (pNewInst + hs.len));
-
-            // Complete the function if JMP (FF /4).
-            if (hs.opcode == 0xFF && hs.modrm_reg == 4)
+            // 14 字节内联间接跳转（FF 25 00 00 00 00 <abs64>，或指针槽落在目标入口前 16 字节内）：
+            // An inline 14-byte indirect jump (FF 25 00 00 00 00 <abs64>, or any FF 25 whose pointer slot lies inside the first 16 bytes of pTarget):
+            // 直接解引用并生成自包含 JMP_ABS，防止后续 14 字节钩子覆写 pTarget+6 导致跳板回跳新钩子引发无限递归（0xC00000FD）
+            // Dereference the inline pointer now into a self-contained JMP_ABS so a later 14-byte detour overwriting pTarget+6 cannot make the trampoline jump back into the new hook and recurse to stack overflow (0xC00000FD)
+            if (hs.opcode == 0xFF && hs.modrm_reg == 4 &&
+                targetAddr >= (ULONG_PTR)ct->pTarget &&
+                targetAddr < (ULONG_PTR)ct->pTarget + 16 &&
+                IsExecutableAddress((LPVOID)targetAddr) &&
+                IsExecutableAddress((LPBYTE)targetAddr + sizeof(ULONG_PTR) - 1))
+            {
+                memcpy(&jmp.address, (LPCVOID)targetAddr, sizeof(jmp.address));
+                pCopySrc = &jmp;
+                copySize = sizeof(jmp);
                 finished = TRUE;
+            }
+            else
+            {
+                // Modify the RIP relative address.
+                PUINT32 pRelAddr;
+
+                // Avoid using memcpy to reduce the footprint.
+#ifndef ALLOW_INTRINSICS
+                memcpy(instBuf, (LPBYTE)pOldInst, copySize);
+#else
+                __movsb(instBuf, (LPBYTE)pOldInst, copySize);
+#endif
+                pCopySrc = instBuf;
+
+                // Relative address is stored at (instruction length - immediate value length - 4).
+                pRelAddr = (PUINT32)(instBuf + hs.len - ((hs.flags & 0x3C) >> 2) - 4);
+                *pRelAddr
+                    = (UINT32)(targetAddr - (pNewInst + hs.len));
+
+                // Complete the function if JMP (FF /4).
+                if (hs.opcode == 0xFF && hs.modrm_reg == 4)
+                    finished = TRUE;
+            }
         }
 #endif
         else if (hs.opcode == 0xE8)
