@@ -1,0 +1,4 @@
+interface:
+  display_name: "Crimson Mod Menu Integration"
+  short_description: "Integrate Crimson Desert ASI mods with Crimson Mod Menu"
+  default_prompt: "Use $crimson-mod-menu-integration to integrate this mod with Crimson Mod Menu, migrate legacy configs, and validate compatibility locally."

@@ -1,0 +1,27 @@
+#pragma once
+
+enum class FixtureMode {
+    Full,
+    Prefix200,
+    Prefix384,
+    Prefix408,
+    Prefix488,
+    Prefix680,
+    Prefix792,
+    QueryRejected,
+    WrongVersion,
+    TooShort,
+    PartialMember,
+    TooLarge,
+    NullBaseMember,
+    NullOldTailMember,
+    NullTooltip,
+    NullKnowledgePopup,
+    NullRadial,
+    NullDiscard,
+    NullFirstUnchecked,
+    NullFirstAppended,
+    NullIniUpdate,
+    NullLastUnchecked,
+    RegisterRejected,
+};
