@@ -145,281 +145,107 @@ std::string SanitizeKeyBinding(std::string_view raw, bool expectGamepad, const c
     return fallback;
 }
 
-// 读取结果：只有“文件不存在”才允许用模板新建；“存在但读不了”必须保留原文件
-// Read result: only "file does not exist" may create it from the template; "exists but unreadable" must leave the file alone
-enum class ReadStatus { Ok, NotFound, Failed };
+// 宿主配置文件上限 512KB（524288 字节），拒绝异常大的文件
+// Host config file cap of 512 KB (524288 bytes) to reject abnormally large files
+constexpr std::uint64_t kMaxHostConfigBytes = 524288;
 
-// 读取文件并转换为 UTF-8 字符串：依次尝试 UTF-16LE(BOM)、UTF-8(BOM)、严格 UTF-8、系统 ANSI 代码页
-// Read a file and convert it to UTF-8: try UTF-16LE BOM, UTF-8 BOM, strict UTF-8, then the system ANSI code page
-ReadStatus ReadFileBytesAsUtf8(const std::wstring& path, std::string* output) {
-    if (!output || path.empty()) return ReadStatus::Failed;
-    HANDLE file = INVALID_HANDLE_VALUE;
-    // 文件被编辑器或杀毒软件独占时短暂重试（只在后台工作线程调用，最多约 200ms）
-    // Retry briefly while an editor or AV scanner holds the file exclusively (only called on the worker thread, ~200 ms max)
-    for (int attempt = 0;; ++attempt) {
-        file = CreateFileW(
-            path.c_str(), GENERIC_READ,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-        if (file != INVALID_HANDLE_VALUE) break;
-        const DWORD err = GetLastError();
-        if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) return ReadStatus::NotFound;
-        if ((err != ERROR_SHARING_VIOLATION && err != ERROR_LOCK_VIOLATION) || attempt >= 4) {
-            LogWarn("HostConfigStore: cannot open the existing ini (err=%lu)", err);
-            return ReadStatus::Failed;
+// 拆分未加引号值的行内注释（空白后的 ; 或 #）；无前导空白的分号属于值本身
+// Split an inline comment (; or # after whitespace) from an unquoted value; a semicolon without leading whitespace stays in the value
+void SplitInlineComment(std::string_view raw, std::string* value, std::string* comment) {
+    std::string trimmed = TrimUtf8(raw);
+    std::string trailing;
+    if (!trimmed.empty() && trimmed.front() != '"') {
+        for (std::size_t i = 1; i < trimmed.size(); ++i) {
+            const char c = trimmed[i];
+            const char prev = trimmed[i - 1];
+            if ((c == ';' || c == '#') && (prev == ' ' || prev == '\t')) {
+                std::size_t cut = i;
+                while (cut > 0 && (trimmed[cut - 1] == ' ' || trimmed[cut - 1] == '\t')) --cut;
+                trailing = trimmed.substr(cut);
+                trimmed.resize(cut);
+                break;
+            }
         }
-        Sleep(50);
     }
-
-    LARGE_INTEGER size{};
-    // 限制最大 512KB（524288 字节），拒绝异常大的文件
-    // Cap the file at 512KB (524288 bytes) to reject abnormally large files
-    if (!GetFileSizeEx(file, &size) || size.QuadPart < 0 || size.QuadPart > 524288) {
-        CloseHandle(file);
-        LogWarn("HostConfigStore: the ini is larger than 512 KB or its size is unknown");
-        return ReadStatus::Failed;
-    }
-    std::vector<std::uint8_t> bytes(static_cast<std::size_t>(size.QuadPart));
-    std::size_t total = 0;
-    bool ok = true;
-    while (total < bytes.size()) {
-        const DWORD req = static_cast<DWORD>(std::min<std::size_t>(
-            bytes.size() - total, std::numeric_limits<DWORD>::max()));
-        DWORD read = 0;
-        if (!ReadFile(file, bytes.data() + total, req, &read, nullptr) || read == 0) {
-            ok = false;
-            break;
-        }
-        total += read;
-    }
-    CloseHandle(file);
-    if (!ok || total != bytes.size()) {
-        LogWarn("HostConfigStore: failed to read the ini");
-        return ReadStatus::Failed;
-    }
-
-    // FF FE 是 UTF-16 LE 的 BOM
-    // FF FE marks a UTF-16 LE BOM
-    if (bytes.size() >= 2 && bytes[0] == 0xff && bytes[1] == 0xfe) {
-        if (((bytes.size() - 2) % sizeof(wchar_t)) != 0) {
-            LogWarn("HostConfigStore: the ini has a UTF-16 BOM but an odd byte count");
-            return ReadStatus::Failed;
-        }
-        const std::size_t count = (bytes.size() - 2) / sizeof(wchar_t);
-        std::wstring wide(count, L'\0');
-        if (count != 0) std::memcpy(wide.data(), bytes.data() + 2, count * sizeof(wchar_t));
-        *output = WideToUtf8(wide);
-        return ReadStatus::Ok;
-    }
-
-    std::size_t offset = 0;
-    // EF BB BF 是 UTF-8 的 BOM，跳过前 3 字节
-    // EF BB BF is the UTF-8 BOM; skip the first 3 bytes
-    if (bytes.size() >= 3 && bytes[0] == 0xef && bytes[1] == 0xbb && bytes[2] == 0xbf) {
-        offset = 3;
-    }
-    if (offset == bytes.size()) {
-        output->clear();
-        return ReadStatus::Ok;
-    }
-
-    const char* rawPtr = reinterpret_cast<const char*>(bytes.data() + offset);
-    const int rawLen = static_cast<int>(bytes.size() - offset);
-    // 严格校验 UTF-8：合法则原样保留
-    // Strictly validate as UTF-8; keep the bytes as-is when valid
-    const int wlen = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, rawPtr, rawLen, nullptr, 0);
-    if (wlen > 0) {
-        output->assign(rawPtr, static_cast<std::size_t>(rawLen));
-        return ReadStatus::Ok;
-    }
-
-    // 不是合法 UTF-8 时，按系统 ANSI 代码页转换
-    // Not valid UTF-8: convert via the system ANSI code page instead
-    const int acpWlen = MultiByteToWideChar(CP_ACP, 0, rawPtr, rawLen, nullptr, 0);
-    if (acpWlen <= 0) {
-        LogWarn("HostConfigStore: the ini is neither UTF-8 nor decodable in the ANSI code page");
-        return ReadStatus::Failed;
-    }
-    std::wstring wide(static_cast<std::size_t>(acpWlen), L'\0');
-    MultiByteToWideChar(CP_ACP, 0, rawPtr, rawLen, wide.data(), acpWlen);
-    *output = WideToUtf8(wide);
-    return ReadStatus::Ok;
+    if (value) *value = std::move(trimmed);
+    if (comment) *comment = std::move(trailing);
 }
 
-// 高保真 INI 文档模型：保留现有注释、空白行与第三方自定义键值
-// High-fidelity INI document model: preserves existing comments, blank lines and third-party custom keys
-struct IniLine {
-    enum class Kind { Raw, Section, KeyValue };
-    Kind        kind = Kind::Raw;
+// 托管 INI 文档句柄的 RAII 守卫，离开作用域自动调用 ModIniRelease
+// RAII guard for a managed INI document handle that calls ModIniRelease on scope exit
+struct ScopedIniHandle {
+    CrimsonIniHandle value = 0;
+    explicit ScopedIniHandle(CrimsonIniHandle handle = 0) : value(handle) {}
+    ~ScopedIniHandle() { if (value) ModIniRelease(value); }
+    ScopedIniHandle(const ScopedIniHandle&) = delete;
+    ScopedIniHandle& operator=(const ScopedIniHandle&) = delete;
+};
+
+// 从托管 INI 文档读取原始键值（保留行内注释）
+// Read a raw key value from a managed INI document (preserving any inline comment)
+bool TryGetRawIniValue(CrimsonIniHandle doc, const char* section, const char* key, std::string* out) {
+    if (!doc) return false;
+    const std::int64_t needed = ModIniGet(doc, section, key, nullptr, 0);
+    if (needed <= 0) return false;
+    std::string buf(static_cast<std::size_t>(needed), '\0');
+    const std::int64_t written = ModIniGet(doc, section, key, buf.data(), static_cast<std::uint32_t>(buf.size()));
+    if (written <= 0) return false;
+    if (!buf.empty() && buf.back() == '\0') buf.pop_back();
+    if (out) *out = std::move(buf);
+    return true;
+}
+
+// 从托管 INI 文档读取去掉行内注释后的键值
+// Read a key value from a managed INI document with any inline comment stripped
+bool TryGetConfigValue(CrimsonIniHandle doc, const char* section, const char* key, std::string* out) {
     std::string raw;
-    std::string section;
-    std::string key;
-    std::string value;
-    // 值后的行内注释（含前导空白），写盘时原样保留
-    // Inline comment after the value (with its leading whitespace), written back verbatim
+    if (!TryGetRawIniValue(doc, section, key, &raw)) return false;
+    SplitInlineComment(raw, out, nullptr);
+    return true;
+}
+
+// 更新托管 INI 文档键值，保留原有行内注释
+// Update a key value in a managed INI document while preserving any existing inline comment
+void SetConfigValue(CrimsonIniHandle doc, const char* section, const char* key, std::string_view value) {
+    std::string existingRaw;
     std::string comment;
-};
-
-// INI 文档：按行建模（Raw、Section、KeyValue 三类），支持解析、查询、更新与序列化
-// INI document: line-based model with Raw, Section and KeyValue kinds; supports parse, lookup, update and serialize
-class IniDocument {
-public:
-    // 解析 INI 文本为行模型
-    // Parse INI text into the line model
-    void Parse(std::string_view text) {
-        m_lines.clear();
-        std::string currentSection;
-        std::size_t cursor = 0;
-        while (cursor <= text.size()) {
-            const std::size_t next = text.find('\n', cursor);
-            const std::size_t end = (next == std::string_view::npos) ? text.size() : next;
-            std::string_view lineView = text.substr(cursor, end - cursor);
-            if (!lineView.empty() && lineView.back() == '\r') lineView.remove_suffix(1);
-            cursor = (next == std::string_view::npos) ? (text.size() + 1) : (next + 1);
-
-            const std::string trimmed = TrimUtf8(lineView);
-            // 空行与以分号、井号开头的注释行原样保留
-            // Blank lines and comment lines starting with ; or # are kept verbatim
-            if (trimmed.empty() || trimmed[0] == ';' || trimmed[0] == '#') {
-                m_lines.push_back({ IniLine::Kind::Raw, std::string(lineView), currentSection, {}, {} });
-                continue;
-            }
-            // [section] 小节头，记录当前小节名
-            // [section] header; remembers the current section name
-            if (trimmed.front() == '[' && trimmed.back() == ']') {
-                currentSection = TrimUtf8(std::string_view(trimmed).substr(1, trimmed.size() - 2));
-                m_lines.push_back({ IniLine::Kind::Section, std::string(lineView), currentSection, {}, {} });
-                continue;
-            }
-            // key=value 键值对，按第一个等号切分
-            // key=value pair, split at the first '='
-            const std::size_t eq = trimmed.find('=');
-            if (eq == std::string::npos) {
-                m_lines.push_back({ IniLine::Kind::Raw, std::string(lineView), currentSection, {}, {} });
-                continue;
-            }
-            IniLine item;
-            item.kind = IniLine::Kind::KeyValue;
-            item.section = currentSection;
-            item.key = TrimUtf8(std::string_view(trimmed).substr(0, eq));
-            item.value = TrimUtf8(std::string_view(trimmed).substr(eq + 1));
-            // 非引号值中，空白后的 ; 或 # 起始行内注释（如 "ToggleKey=F6 ; 备注"）
-            // In an unquoted value, ; or # after whitespace starts an inline comment (e.g. "ToggleKey=F6 ; note")
-            if (!item.value.empty() && item.value.front() != '"') {
-                for (std::size_t i = 1; i < item.value.size(); ++i) {
-                    const char c = item.value[i];
-                    const char prev = item.value[i - 1];
-                    if ((c == ';' || c == '#') && (prev == ' ' || prev == '\t')) {
-                        std::size_t cut = i;
-                        while (cut > 0 && (item.value[cut - 1] == ' ' || item.value[cut - 1] == '\t')) --cut;
-                        item.comment = item.value.substr(cut);
-                        item.value.resize(cut);
-                        break;
-                    }
-                }
-            }
-            m_lines.push_back(std::move(item));
-        }
-        // 去除末尾因结尾换行产生多余的空 Raw 行
-        // Drop trailing empty Raw lines produced by a final newline
-        while (!m_lines.empty() && m_lines.back().kind == IniLine::Kind::Raw && m_lines.back().raw.empty()) {
-            m_lines.pop_back();
-        }
+    if (TryGetRawIniValue(doc, section, key, &existingRaw)) {
+        SplitInlineComment(existingRaw, nullptr, &comment);
     }
+    std::string combined(value);
+    combined += comment;
+    ModIniSet(doc, section, key, combined.c_str());
+}
 
-    // 按小节名加键名查询值（大小写不敏感）
-    // Look up a value by section and key (case-insensitive)
-    bool TryGet(std::string_view section, std::string_view key, std::string* out) const {
-        for (const auto& l : m_lines) {
-            if (l.kind == IniLine::Kind::KeyValue &&
-                AsciiCaseInsensitiveEquals(l.section, section) &&
-                AsciiCaseInsensitiveEquals(l.key, key)) {
-                if (out) *out = l.value;
-                return true;
-            }
-        }
-        return false;
-    }
+// 经 ModIniVisit 按出现顺序收集某小节的全部键值
+// Collect every key and value of a section in file order via ModIniVisit
+std::vector<std::pair<std::string, std::string>> CollectSectionEntries(CrimsonIniHandle doc, std::string_view section) {
+    struct Context {
+        std::string_view target;
+        std::vector<std::pair<std::string, std::string>> entries;
+    } ctx{section, {}};
+    ModIniVisit(doc, [](const char* sec, const char* key, const char* val, void* rawCtx) {
+        auto* c = static_cast<Context*>(rawCtx);
+        if (!sec || !key || !val || !AsciiCaseInsensitiveEquals(sec, c->target)) return;
+        std::string clean;
+        SplitInlineComment(val, &clean, nullptr);
+        c->entries.emplace_back(key, std::move(clean));
+    }, &ctx);
+    return ctx.entries;
+}
 
-    // 更新已有键值；键不存在则插到小节末尾，小节不存在则在文件尾追加新小节
-    // Upsert a key: update in place, append at the section end when the key is missing, or create a new section at file end
-    void Set(std::string_view section, std::string_view key, std::string_view value) {
-        std::size_t lastSectionLine = SIZE_MAX;
-        for (std::size_t i = 0; i < m_lines.size(); ++i) {
-            auto& l = m_lines[i];
-            if (l.kind == IniLine::Kind::Section && AsciiCaseInsensitiveEquals(l.section, section)) {
-                lastSectionLine = i;
-            } else if (l.kind == IniLine::Kind::KeyValue && AsciiCaseInsensitiveEquals(l.section, section)) {
-                lastSectionLine = i;
-                if (AsciiCaseInsensitiveEquals(l.key, key)) {
-                    l.value = std::string(value);
-                    return;
-                }
-            }
-        }
-
-        IniLine kv;
-        kv.kind = IniLine::Kind::KeyValue;
-        kv.section = std::string(section);
-        kv.key = std::string(key);
-        kv.value = std::string(value);
-
-        if (lastSectionLine != SIZE_MAX) {
-            m_lines.insert(m_lines.begin() + static_cast<std::ptrdiff_t>(lastSectionLine + 1), std::move(kv));
-            return;
-        }
-
-        if (!m_lines.empty() && !(m_lines.back().kind == IniLine::Kind::Raw && m_lines.back().raw.empty())) {
-            m_lines.push_back({ IniLine::Kind::Raw, "", {}, {}, {} });
-        }
-        m_lines.push_back({ IniLine::Kind::Section, "[" + std::string(section) + "]", std::string(section), {}, {} });
-        m_lines.push_back(std::move(kv));
-    }
-
-    // 删除宿主管理的小节键值，同时保留小节标题与用户注释。
-    // Remove keys in a host-managed section while preserving its header and user comments.
-    void ClearEntries(std::string_view section) {
-        std::erase_if(m_lines, [&](const auto& line) {
-            return line.kind == IniLine::Kind::KeyValue && AsciiCaseInsensitiveEquals(line.section, section);
-        });
-    }
-
-    // 按出现顺序列出某小节的全部键值
-    // List every key/value of a section in file order
-    std::vector<std::pair<std::string, std::string>> Entries(std::string_view section) const {
-        std::vector<std::pair<std::string, std::string>> out;
-        for (const auto& l : m_lines) {
-            if (l.kind == IniLine::Kind::KeyValue && AsciiCaseInsensitiveEquals(l.section, section)) out.emplace_back(l.key, l.value);
-        }
-        return out;
-    }
-
-    // 序列化为 CRLF 换行的 INI 文本
-    // Serialize to INI text with CRLF line endings
-    std::string Serialize() const {
-        std::string out;
-        out.reserve(512);
-        for (const auto& l : m_lines) {
-            if (l.kind == IniLine::Kind::KeyValue) {
-                out += l.key;
-                out += '=';
-                out += l.value;
-                out += l.comment;
-            } else if (l.kind == IniLine::Kind::Section) {
-                out += '[';
-                out += l.section;
-                out += ']';
-            } else {
-                out += l.raw;
-            }
-            out += "\r\n";
-        }
-        return out;
-    }
-
-private:
-    std::vector<IniLine> m_lines;
-};
+// 将托管 INI 文档序列化为完整 UTF-8 文本
+// Serialize a managed INI document into complete UTF-8 text
+bool CopyIniDocumentText(CrimsonIniHandle doc, std::string* out) {
+    if (!doc || !out) return false;
+    const std::int64_t needed = ModIniCopyText(doc, nullptr, 0);
+    if (needed <= 0) return false;
+    out->assign(static_cast<std::size_t>(needed), '\0');
+    const std::int64_t written = ModIniCopyText(doc, out->data(), static_cast<std::uint32_t>(out->size()));
+    if (written <= 0) return false;
+    if (!out->empty() && out->back() == '\0') out->pop_back();
+    return true;
+}
 
 
 
@@ -502,113 +328,115 @@ HostConfig HostConfigStore::Load() {
 
     HostConfig loaded{};
     std::string iniText;
-    const ReadStatus status = path.empty() ? ReadStatus::Failed : ReadFileBytesAsUtf8(path, &iniText);
-    if (status == ReadStatus::Ok) {
-        IniDocument doc;
-        doc.Parse(iniText);
-
-        std::string val;
-        // 读取 [Localization] 下的 Language 键
-        // Read the Language key under [Localization]
-        if (doc.TryGet("Localization", "Language", &val)) {
-            if (!val.empty()) {
-                loaded.language_override = I18nManager::CanonicalizeLanguageCode(val);
+    const ModIniReadStatus status = path.empty()
+        ? ModIniReadStatus::Failed
+        : ModIniReadFileUtf8(path, kMaxHostConfigBytes, true, &iniText);
+    if (status == ModIniReadStatus::Ok) {
+        const ScopedIniHandle doc(ModIniParse(iniText.data(), static_cast<std::uint32_t>(iniText.size())));
+        if (doc.value) {
+            std::string val;
+            // 读取 [Localization] 下的 Language 键
+            // Read the Language key under [Localization]
+            if (TryGetConfigValue(doc.value, "Localization", "Language", &val)) {
+                if (!val.empty()) {
+                    loaded.language_override = I18nManager::CanonicalizeLanguageCode(val);
+                }
             }
-        }
-        if (doc.TryGet("Input", "ToggleKey", &val)) {
-            loaded.toggle_key = SanitizeKeyBinding(val, false, "F5");
-        }
-        if (doc.TryGet("Input", "GamepadToggle", &val)) {
-            loaded.gamepad_toggle = SanitizeKeyBinding(val, true, "Back,LeftShoulder");
-        }
-        if (doc.TryGet("Radial", "Enabled", &val)) {
-            loaded.radial_enabled = ParseBoolValue(val, true);
-        }
-        if (doc.TryGet("Radial", "Key", &val)) {
-            loaded.radial_key = SanitizeKeyBinding(val, false, "F6");
-        }
-        if (doc.TryGet("Radial", "GamepadKey", &val)) {
-            loaded.radial_gamepad = SanitizeKeyBinding(val, true, "Back,RightShoulder");
-        }
-        std::vector<std::pair<unsigned, RadialEntry>> favorites;
-        for (const auto& [key, value] : doc.Entries("RadialEntries")) {
-            unsigned order = 0;
-            const auto parsed = std::from_chars(key.data(), key.data() + key.size(), order);
-            RadialEntry entry;
-            if (parsed.ec == std::errc{} && parsed.ptr == key.data() + key.size() && DecodeRadialEntry(value, entry))
-                favorites.emplace_back(order, std::move(entry));
-        }
-        std::stable_sort(favorites.begin(), favorites.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
-        for (auto& [order, entry] : favorites)
-            if (loaded.radial_entries.size() < 1024 &&
-                std::find(loaded.radial_entries.begin(), loaded.radial_entries.end(), entry) == loaded.radial_entries.end())
-                loaded.radial_entries.push_back(std::move(entry));
-        if (doc.TryGet("Input", "GamepadIconStyle", &val)) {
-            loaded.gamepad_icon_style = AsciiCaseInsensitiveEquals(TrimUtf8(val), "PlayStation")
-                ? GamepadIconStyle::PlayStation : GamepadIconStyle::Xbox;
-        }
-        if (doc.TryGet("Rendering", "Renderer", &val)) {
-            loaded.renderer = AsciiCaseInsensitiveEquals(TrimUtf8(val), "DirectComposition")
-                ? OverlayRendererMode::DirectComposition : OverlayRendererMode::Present;
-        }
-        if (doc.TryGet("Input", "ForceGamepadUI", &val)) {
-            loaded.force_gamepad_ui = ParseBoolValue(val, false);
-        }
-        if (doc.TryGet("Input", "ForceVirtualKeyboard", &val)) {
-            loaded.force_virtual_keyboard = ParseBoolValue(val, false);
-        }
-        if (doc.TryGet("Input", "VirtualGamepadOverlay", &val)) {
-            loaded.virtual_gamepad_overlay = ParseBoolValue(val, false);
-        }
-        if (doc.TryGet("Notifications", "Enabled", &val)) {
-            loaded.toasts_enabled = ParseBoolValue(val,true);
-        }
-        if (doc.TryGet("General", "AutoSave", &val)) {
-            loaded.auto_save = ParseBoolValue(val, false);
-        }
-        if (doc.TryGet("Diagnostics", "Logging", &val)) {
-            loaded.logging_enabled = ParseBoolValue(val, true);
-        }
-        if (doc.TryGet("Diagnostics", "Performance", &val)) {
-            loaded.diagnostics_enabled = ParseBoolValue(val, true);
-        }
-        if (doc.TryGet("Diagnostics", "PeriodSeconds", &val)) {
-            unsigned seconds = 60;
-            const auto parsed = std::from_chars(val.data(), val.data() + val.size(), seconds);
-            if (parsed.ec == std::errc{} && parsed.ptr == val.data() + val.size() && seconds >= 10 && seconds <= 600)
-                loaded.diagnostics_period_seconds = seconds;
-        }
-        if (doc.TryGet("Audio", "Volume", &val)) {
-            unsigned percent = 100;
-            const auto parsed = std::from_chars(val.data(), val.data() + val.size(), percent);
-            if (parsed.ec == std::errc{} && parsed.ptr == val.data() + val.size() && percent <= 100)
-                loaded.ui_sound_volume = percent;
-        }
-        if (doc.TryGet("Appearance", "MenuBackground", &val)) {
-            const auto mode = TrimUtf8(val);
-            loaded.menu_background = AsciiCaseInsensitiveEquals(mode, "Gameplay") ? MenuBackgroundMode::Gameplay :
-                AsciiCaseInsensitiveEquals(mode, "Menu") ? MenuBackgroundMode::Menu : MenuBackgroundMode::Automatic;
-        }
-        for (const auto& entry : {std::pair{"MenuBackgroundOpacity", &loaded.menu_background_opacity},
-                                 std::pair{"RadialBackgroundOpacity", &loaded.radial_background_opacity}}) {
-            if (doc.TryGet("Appearance", entry.first, &val)) {
+            if (TryGetConfigValue(doc.value, "Input", "ToggleKey", &val)) {
+                loaded.toggle_key = SanitizeKeyBinding(val, false, "F5");
+            }
+            if (TryGetConfigValue(doc.value, "Input", "GamepadToggle", &val)) {
+                loaded.gamepad_toggle = SanitizeKeyBinding(val, true, "Back,LeftShoulder");
+            }
+            if (TryGetConfigValue(doc.value, "Radial", "Enabled", &val)) {
+                loaded.radial_enabled = ParseBoolValue(val, true);
+            }
+            if (TryGetConfigValue(doc.value, "Radial", "Key", &val)) {
+                loaded.radial_key = SanitizeKeyBinding(val, false, "F6");
+            }
+            if (TryGetConfigValue(doc.value, "Radial", "GamepadKey", &val)) {
+                loaded.radial_gamepad = SanitizeKeyBinding(val, true, "Back,RightShoulder");
+            }
+            std::vector<std::pair<unsigned, RadialEntry>> favorites;
+            for (const auto& [key, value] : CollectSectionEntries(doc.value, "RadialEntries")) {
+                unsigned order = 0;
+                const auto parsed = std::from_chars(key.data(), key.data() + key.size(), order);
+                RadialEntry entry;
+                if (parsed.ec == std::errc{} && parsed.ptr == key.data() + key.size() && DecodeRadialEntry(value, entry))
+                    favorites.emplace_back(order, std::move(entry));
+            }
+            std::stable_sort(favorites.begin(), favorites.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+            for (auto& [order, entry] : favorites)
+                if (loaded.radial_entries.size() < 1024 &&
+                    std::find(loaded.radial_entries.begin(), loaded.radial_entries.end(), entry) == loaded.radial_entries.end())
+                    loaded.radial_entries.push_back(std::move(entry));
+            if (TryGetConfigValue(doc.value, "Input", "GamepadIconStyle", &val)) {
+                loaded.gamepad_icon_style = AsciiCaseInsensitiveEquals(TrimUtf8(val), "PlayStation")
+                    ? GamepadIconStyle::PlayStation : GamepadIconStyle::Xbox;
+            }
+            if (TryGetConfigValue(doc.value, "Rendering", "Renderer", &val)) {
+                loaded.renderer = AsciiCaseInsensitiveEquals(TrimUtf8(val), "DirectComposition")
+                    ? OverlayRendererMode::DirectComposition : OverlayRendererMode::Present;
+            }
+            if (TryGetConfigValue(doc.value, "Input", "ForceGamepadUI", &val)) {
+                loaded.force_gamepad_ui = ParseBoolValue(val, false);
+            }
+            if (TryGetConfigValue(doc.value, "Input", "ForceVirtualKeyboard", &val)) {
+                loaded.force_virtual_keyboard = ParseBoolValue(val, false);
+            }
+            if (TryGetConfigValue(doc.value, "Input", "VirtualGamepadOverlay", &val)) {
+                loaded.virtual_gamepad_overlay = ParseBoolValue(val, false);
+            }
+            if (TryGetConfigValue(doc.value, "Notifications", "Enabled", &val)) {
+                loaded.toasts_enabled = ParseBoolValue(val, true);
+            }
+            if (TryGetConfigValue(doc.value, "General", "AutoSave", &val)) {
+                loaded.auto_save = ParseBoolValue(val, false);
+            }
+            if (TryGetConfigValue(doc.value, "Diagnostics", "Logging", &val)) {
+                loaded.logging_enabled = ParseBoolValue(val, true);
+            }
+            if (TryGetConfigValue(doc.value, "Diagnostics", "Performance", &val)) {
+                loaded.diagnostics_enabled = ParseBoolValue(val, true);
+            }
+            if (TryGetConfigValue(doc.value, "Diagnostics", "PeriodSeconds", &val)) {
+                unsigned seconds = 60;
+                const auto parsed = std::from_chars(val.data(), val.data() + val.size(), seconds);
+                if (parsed.ec == std::errc{} && parsed.ptr == val.data() + val.size() && seconds >= 10 && seconds <= 600)
+                    loaded.diagnostics_period_seconds = seconds;
+            }
+            if (TryGetConfigValue(doc.value, "Audio", "Volume", &val)) {
                 unsigned percent = 100;
                 const auto parsed = std::from_chars(val.data(), val.data() + val.size(), percent);
-                if (parsed.ec == std::errc{} && parsed.ptr == val.data() + val.size() && percent <= 100) *entry.second = percent;
+                if (parsed.ec == std::errc{} && parsed.ptr == val.data() + val.size() && percent <= 100)
+                    loaded.ui_sound_volume = percent;
+            }
+            if (TryGetConfigValue(doc.value, "Appearance", "MenuBackground", &val)) {
+                const auto mode = TrimUtf8(val);
+                loaded.menu_background = AsciiCaseInsensitiveEquals(mode, "Gameplay") ? MenuBackgroundMode::Gameplay :
+                    AsciiCaseInsensitiveEquals(mode, "Menu") ? MenuBackgroundMode::Menu : MenuBackgroundMode::Automatic;
+            }
+            for (const auto& entry : {std::pair{"MenuBackgroundOpacity", &loaded.menu_background_opacity},
+                                     std::pair{"RadialBackgroundOpacity", &loaded.radial_background_opacity}}) {
+                if (TryGetConfigValue(doc.value, "Appearance", entry.first, &val)) {
+                    unsigned percent = 100;
+                    const auto parsed = std::from_chars(val.data(), val.data() + val.size(), percent);
+                    if (parsed.ec == std::errc{} && parsed.ptr == val.data() + val.size() && percent <= 100) *entry.second = percent;
+                }
+            }
+            for (const auto& [key, value] : CollectSectionEntries(doc.value, "Mods")) {
+                if (!key.empty()) loaded.mod_enabled[key] = ParseBoolValue(value, true);
+            }
+            if (TryGetConfigValue(doc.value, "Safety", "CallbackTimeoutMs", &val)) {
+                std::uint32_t timeout = 0;
+                const auto parsed = std::from_chars(val.data(), val.data() + val.size(), timeout);
+                if (parsed.ec == std::errc{} && parsed.ptr == val.data() + val.size() &&
+                    (timeout == 0 || (timeout >= kMinCallbackTimeoutMs && timeout <= kMaxCallbackTimeoutMs))) {
+                    loaded.callback_timeout_ms = timeout;
+                }
             }
         }
-        for (const auto& [key, value] : doc.Entries("Mods")) {
-            if (!key.empty()) loaded.mod_enabled[key] = ParseBoolValue(value, true);
-        }
-        if (doc.TryGet("Safety", "CallbackTimeoutMs", &val)) {
-            std::uint32_t timeout = 0;
-            const auto parsed = std::from_chars(val.data(), val.data() + val.size(), timeout);
-            if (parsed.ec == std::errc{} && parsed.ptr == val.data() + val.size() &&
-                (timeout == 0 || (timeout >= kMinCallbackTimeoutMs && timeout <= kMaxCallbackTimeoutMs))) {
-                loaded.callback_timeout_ms = timeout;
-            }
-        }
-    } else if (status == ReadStatus::NotFound) {
+    } else if (status == ModIniReadStatus::Missing) {
         // 文件不存在：落盘一份默认配置
         // File missing: persist a default config
         WriteConfigFile(path, loaded);
@@ -898,87 +726,60 @@ bool HostConfigStore::SaveNow() {
     return FlushPendingSave();
 }
 
-// 原子写盘：在已有文件基础上更新已知键，先写 .tmp 再用 MoveFileEx 替换，保留未知键与注释
-// Atomic write: update known keys on top of the existing file, write .tmp first, then MoveFileEx-replace; unknown keys and comments survive
+// 原子写盘：通过共享 ModIni 文档与原子写盘接口在已有文件基础上更新已知键，保留未知键与注释
+// Atomic write: update known keys on top of the existing file via the shared ModIni document and atomic write API, keeping unknown keys and comments
 bool HostConfigStore::WriteConfigFile(const std::wstring& path, const HostConfig& cfg) {
-    IniDocument doc;
     std::string existing;
     // 已有文件则在其基础上更新；否则从编译期默认配置模板初始化
     // Update on top of the existing file when present; otherwise start from the compiled default config template
     // 文件存在但读不了时放弃保存（脏标记保留，下次再试），避免用模板覆盖用户注释与第三方键
     // When the file exists but cannot be read, skip the save (the dirty flag stays for a retry) instead of overwriting the user's comments and third-party keys with the template
-    const ReadStatus status = ReadFileBytesAsUtf8(path, &existing);
-    if (status == ReadStatus::Failed) {
+    const ModIniReadStatus status = ModIniReadFileUtf8(path, kMaxHostConfigBytes, true, &existing);
+    if (status == ModIniReadStatus::Failed) {
         LogWarn("HostConfigStore: save skipped; the existing ini could not be read");
         return false;
     }
-    if (status == ReadStatus::Ok && !existing.empty()) {
-        doc.Parse(existing);
-    } else {
-        doc.Parse(reinterpret_cast<const char*>(cmm_generated::kDefaultConfig));
+    const std::string_view baseText = (status == ModIniReadStatus::Ok && !existing.empty())
+        ? std::string_view(existing)
+        : std::string_view(reinterpret_cast<const char*>(cmm_generated::kDefaultConfig));
+    const ScopedIniHandle doc(ModIniParse(baseText.data(), static_cast<std::uint32_t>(baseText.size())));
+    if (!doc.value) {
+        LogWarn("HostConfigStore: failed to parse config document");
+        return false;
     }
 
     // 只更新宿主自己管理的键，文件中其余内容保持原样
     // Only the host-owned keys are updated; everything else in the file is left untouched
-    doc.Set("Localization", "Language", cfg.language_override);
-    doc.Set("Rendering", "Renderer", cfg.renderer == OverlayRendererMode::DirectComposition ? "DirectComposition" : "Present");
-    doc.Set("Audio", "Volume", std::to_string(cfg.ui_sound_volume));
-    doc.Set("Appearance", "MenuBackground", cfg.menu_background == MenuBackgroundMode::Gameplay ? "Gameplay" :
+    SetConfigValue(doc.value, "Localization", "Language", cfg.language_override);
+    SetConfigValue(doc.value, "Rendering", "Renderer", cfg.renderer == OverlayRendererMode::DirectComposition ? "DirectComposition" : "Present");
+    SetConfigValue(doc.value, "Audio", "Volume", std::to_string(cfg.ui_sound_volume));
+    SetConfigValue(doc.value, "Appearance", "MenuBackground", cfg.menu_background == MenuBackgroundMode::Gameplay ? "Gameplay" :
         cfg.menu_background == MenuBackgroundMode::Menu ? "Menu" : "Automatic");
-    doc.Set("Appearance", "MenuBackgroundOpacity", std::to_string(cfg.menu_background_opacity));
-    doc.Set("Appearance", "RadialBackgroundOpacity", std::to_string(cfg.radial_background_opacity));
-    doc.Set("Input", "ToggleKey", cfg.toggle_key);
-    doc.Set("Input", "GamepadToggle", cfg.gamepad_toggle);
-    doc.Set("Input", "ForceGamepadUI", cfg.force_gamepad_ui ? "true" : "false");
-    doc.Set("Input", "GamepadIconStyle", cfg.gamepad_icon_style == GamepadIconStyle::PlayStation ? "PlayStation" : "Xbox");
-    doc.Set("Input", "ForceVirtualKeyboard", cfg.force_virtual_keyboard ? "true" : "false");
-    doc.Set("Input", "VirtualGamepadOverlay", cfg.virtual_gamepad_overlay ? "true" : "false");
-    doc.Set("Radial", "Enabled", cfg.radial_enabled ? "true" : "false");
-    doc.Set("Radial", "Key", cfg.radial_key);
-    doc.Set("Radial", "GamepadKey", cfg.radial_gamepad);
-    doc.ClearEntries("RadialEntries");
+    SetConfigValue(doc.value, "Appearance", "MenuBackgroundOpacity", std::to_string(cfg.menu_background_opacity));
+    SetConfigValue(doc.value, "Appearance", "RadialBackgroundOpacity", std::to_string(cfg.radial_background_opacity));
+    SetConfigValue(doc.value, "Input", "ToggleKey", cfg.toggle_key);
+    SetConfigValue(doc.value, "Input", "GamepadToggle", cfg.gamepad_toggle);
+    SetConfigValue(doc.value, "Input", "ForceGamepadUI", cfg.force_gamepad_ui ? "true" : "false");
+    SetConfigValue(doc.value, "Input", "GamepadIconStyle", cfg.gamepad_icon_style == GamepadIconStyle::PlayStation ? "PlayStation" : "Xbox");
+    SetConfigValue(doc.value, "Input", "ForceVirtualKeyboard", cfg.force_virtual_keyboard ? "true" : "false");
+    SetConfigValue(doc.value, "Input", "VirtualGamepadOverlay", cfg.virtual_gamepad_overlay ? "true" : "false");
+    SetConfigValue(doc.value, "Radial", "Enabled", cfg.radial_enabled ? "true" : "false");
+    SetConfigValue(doc.value, "Radial", "Key", cfg.radial_key);
+    SetConfigValue(doc.value, "Radial", "GamepadKey", cfg.radial_gamepad);
+    ModIniClearSectionEntries(doc.value, "RadialEntries");
     for (std::size_t i = 0; i < cfg.radial_entries.size(); ++i)
-        doc.Set("RadialEntries", std::to_string(i), EncodeRadialEntry(cfg.radial_entries[i]));
-    doc.Set("General", "AutoSave", cfg.auto_save ? "true" : "false");
-    doc.Set("Diagnostics", "Logging", cfg.logging_enabled ? "true" : "false");
-    doc.Set("Diagnostics", "Performance", cfg.diagnostics_enabled ? "true" : "false");
-    doc.Set("Diagnostics", "PeriodSeconds", std::to_string(cfg.diagnostics_period_seconds));
-    doc.Set("Notifications", "Enabled", cfg.toasts_enabled ? "true" : "false");
-    doc.Set("Safety", "CallbackTimeoutMs", std::to_string(cfg.callback_timeout_ms));
-    for (const auto& [mod_id, enabled] : cfg.mod_enabled) doc.Set("Mods", mod_id, enabled ? "1" : "0");
+        SetConfigValue(doc.value, "RadialEntries", std::to_string(i).c_str(), EncodeRadialEntry(cfg.radial_entries[i]));
+    SetConfigValue(doc.value, "General", "AutoSave", cfg.auto_save ? "true" : "false");
+    SetConfigValue(doc.value, "Diagnostics", "Logging", cfg.logging_enabled ? "true" : "false");
+    SetConfigValue(doc.value, "Diagnostics", "Performance", cfg.diagnostics_enabled ? "true" : "false");
+    SetConfigValue(doc.value, "Diagnostics", "PeriodSeconds", std::to_string(cfg.diagnostics_period_seconds));
+    SetConfigValue(doc.value, "Notifications", "Enabled", cfg.toasts_enabled ? "true" : "false");
+    SetConfigValue(doc.value, "Safety", "CallbackTimeoutMs", std::to_string(cfg.callback_timeout_ms));
+    for (const auto& [mod_id, enabled] : cfg.mod_enabled)
+        SetConfigValue(doc.value, "Mods", mod_id.c_str(), enabled ? "1" : "0");
 
-    const std::string content = doc.Serialize();
-    // 先写入同目录的 .tmp 临时文件
-    // Write to a .tmp file in the same directory first
-    const std::wstring tempPath = path + L".tmp";
-    const HANDLE file = CreateFileW(
-        tempPath.c_str(), GENERIC_WRITE, 0, nullptr,
-        CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (file == INVALID_HANDLE_VALUE) {
-        LogWarn("HostConfigStore: failed to create temp ini (err=%lu)", GetLastError());
-        return false;
-    }
-
-    std::size_t total = 0;
-    bool ok = true;
-    while (total < content.size()) {
-        const DWORD req = static_cast<DWORD>(std::min<std::size_t>(
-            content.size() - total, std::numeric_limits<DWORD>::max()));
-        DWORD written = 0;
-        if (!WriteFile(file, content.data() + total, req, &written, nullptr) || written == 0) {
-            ok = false;
-            break;
-        }
-        total += written;
-    }
-    if (ok && total == content.size()) ok = FlushFileBuffers(file) != FALSE;
-    else ok = false;
-    CloseHandle(file);
-
-    // 写成功后用 MoveFileEx 原子替换正式文件；失败则删除临时文件
-    // On success, atomically replace the real file via MoveFileEx; delete the temp file on failure
-    if (!ok || !MoveFileExW(tempPath.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-        DeleteFileW(tempPath.c_str());
+    std::string content;
+    if (!CopyIniDocumentText(doc.value, &content) || !ModIniWriteFileAtomically(path, content)) {
         LogWarn("HostConfigStore: atomic config replace failed (err=%lu)", GetLastError());
         return false;
     }
