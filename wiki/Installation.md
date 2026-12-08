@@ -17,7 +17,17 @@ The menu supports Direct3D 12 and Direct3D 11 presentation. Overlay render callb
 
 Mod authors developing C++, C, or BSX Lua plugins download the public SDK headers and Lua wrapper directly from the [Crimson Mod Menu GitHub repository](https://github.com/dofo7777/Crimson-Mod-Menu) in the [include folder](https://github.com/dofo7777/Crimson-Mod-Menu/tree/master/include) and [sdk bsx_lua folder](https://github.com/dofo7777/Crimson-Mod-Menu/tree/master/sdk/bsx_lua). See [API Quickstart](Quickstart.md) and [C++ Client and Helpers](Cpp.md).
 
-Mod authors using AI coding assistants can also install the integration skill from sdk/skills/crimson-mod-menu-integration ([GitHub folder](https://github.com/dofo7777/Crimson-Mod-Menu/tree/master/sdk/skills/crimson-mod-menu-integration)) by copying crimson-mod-menu-integration into ~/.claude/skills/crimson-mod-menu-integration for Claude Code, ~/.codex/skills/crimson-mod-menu-integration (or $CODEX_HOME/skills/crimson-mod-menu-integration) for Codex, or ~/.gemini/antigravity/skills/crimson-mod-menu-integration for Antigravity. When using a prompt only workflow without skill folders, add sdk/skills/crimson-mod-menu-integration/SKILL.md and references/MIGRATION_GUIDE.md to CLAUDE.md, AGENTS.md, or your prompt instructions.
+Mod authors using AI coding assistants can also use the integration prompt from sdk/skills/crimson-mod-menu-integration ([GitHub folder](https://github.com/dofo7777/Crimson-Mod-Menu/tree/master/sdk/skills/crimson-mod-menu-integration)). Start a conversation, add the target mod project, and send the following instruction with your local Windows checkout path:
+
+```text
+Follow the Crimson Mod Menu integration instructions in:
+A:\path\to\Crimson-Mod-Menu\sdk\skills\crimson-mod-menu-integration\SKILL.md
+and:
+A:\path\to\Crimson-Mod-Menu\sdk\skills\crimson-mod-menu-integration\references\MIGRATION_GUIDE.md
+Integrate this mod with Crimson Mod Menu, validate it locally for Windows x64, and report any remaining runtime tests.
+```
+
+Ask the assistant to follow the prompt for every integration task in that conversation.
 
 For a default Steam installation, the menu plugin location is C:\Program Files (x86)\Steam\steamapps\common\Crimson Desert\bin64\CrimsonModMenu.asi.
 

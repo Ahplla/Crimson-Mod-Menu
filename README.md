@@ -30,15 +30,21 @@ Working reference mods in the source repository:
 
 ## AI Integration Skill
 
-Mod authors using AI coding assistants can install the integration skill from [sdk/skills/crimson-mod-menu-integration](https://github.com/dofo7777/Crimson-Mod-Menu/tree/master/sdk/skills/crimson-mod-menu-integration). It includes SDK driven ABI validation templates, an option mapping worksheet, an INIMETA & INI Master & JSON migration guide, and a local Windows x64 probe.
+Mod authors using AI coding assistants can use the integration prompt from [sdk/skills/crimson-mod-menu-integration](https://github.com/dofo7777/Crimson-Mod-Menu/tree/master/sdk/skills/crimson-mod-menu-integration). It includes SDK driven ABI validation templates, an option mapping worksheet, an INIMETA & INI Master & JSON migration guide, and a local Windows x64 probe.
 
-1. Download or copy the entire sdk/skills/crimson-mod-menu-integration folder from the repository.
-2. Place the folder into your assistant's skills directory:
-   1. Claude Code: ~/.claude/skills/crimson-mod-menu-integration for user scope, or .claude/skills/crimson-mod-menu-integration inside a mod project.
-   2. Codex: $CODEX_HOME/skills/crimson-mod-menu-integration, or ~/.codex/skills/crimson-mod-menu-integration when CODEX_HOME is unset.
-   3. Antigravity & Gemini: ~/.gemini/antigravity/skills/crimson-mod-menu-integration, or .agent/skills/crimson-mod-menu-integration inside a workspace.
-3. For a prompt only setup without installing a skill folder, paste sdk/skills/crimson-mod-menu-integration/SKILL.md and references/MIGRATION_GUIDE.md into CLAUDE.md, AGENTS.md, or the start of your prompt.
-4. Open your mod project in the assistant and invoke /crimson-mod-menu-integration in Claude Code, or $crimson-mod-menu-integration in Codex and Antigravity.
+1. Start a conversation in your AI coding assistant.
+2. Add the target mod project to that conversation.
+3. Send the following instruction, replacing the Windows path with your local Crimson Mod Menu checkout when needed:
+
+```text
+Follow the Crimson Mod Menu integration instructions in:
+A:\path\to\Crimson-Mod-Menu\sdk\skills\crimson-mod-menu-integration\SKILL.md
+and:
+A:\path\to\Crimson-Mod-Menu\sdk\skills\crimson-mod-menu-integration\references\MIGRATION_GUIDE.md
+Integrate this mod with Crimson Mod Menu, validate it locally for Windows x64, and report any remaining runtime tests.
+```
+
+4. Ask the assistant to follow the prompt for every integration task in that conversation.
 
 ## Quickstart
 

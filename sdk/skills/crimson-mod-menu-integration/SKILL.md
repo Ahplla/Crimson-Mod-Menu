@@ -32,4 +32,4 @@ Open only the references relevant to the task. Paths in the table below are rela
 5. Choose the right persistence model: prefer host managed persistence (EnableHostPersistence & GetStoredValue) for new mods; use mod owned INI + set_discard_callback (or crimson::App::OnSaveEntries) only when preserving an existing INI path, comments, or external editing contract.
 6. Verify locally: build changed native code for Windows x64, run [Validate-Integration.ps1](scripts/Validate-Integration.ps1) against the target SDK when negotiation, ABI, or template behavior changes, and verify edited settings, Save, Discard, Reset, and restart persistence in game.
 
-See [Installation and Probe Usage](references/INSTALLATION.md) for skill installation paths and local probe commands.
+See [Integration Prompt and Probe Usage](references/INSTALLATION.md) for prompt setup and local probe commands.
