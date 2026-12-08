@@ -211,3 +211,15 @@ void RegisterExternalIniC(const CrimsonModMenuApiV1* api, CrimsonModRegistration
 2. Copy snapshot values into the worker queue before returning from save handlers. The worker merges unknown sections, writes a temporary file beside the destination, and replaces atomically.
 3. Read committed values cleanly on gameplay hooks and reapply preview state after setting changes, resets, or discards.
 4. Stop new menu or worker submissions before unregistering outside callbacks, drain active worker jobs, and keep the host module loaded until cleanup completes. The discard callback excludes managed tabs, which retain host persistence semantics. See [Settings](Settings.md), [Actions and layout](Actions-and-Layout.md) and [Safety](Safety.md).
+
+## Migrating from an INI manager or INIMETA
+
+Mods migrating from an INI manager such as INIMETA or INI Master, or converting JSON overrides into native ASI settings, should inventory every key, type, default, range, hotkey, and gameplay application point before replacing the configuration flow.
+
+1. Remove retired INIMETA or INI Master metadata, build scripts, and obsolete assets from the active mod project while retaining Win32 version resources.
+2. Decide between [Host Persistence](Host-Persistence.md) and a mod owned INI:
+   1. Use host managed persistence for new or ordinary mods. Enable persistence and read stored values before registration. When importing from a legacy INI, validate every imported value and keep the original file as a backup for rollback.
+   2. Keep a mod owned INI when existing file paths, comment preservation, text encoding, or external editing are part of the mod contract. Load and validate the entire file before registration, keep one writer per key, and use the [managed INI parser and updater](Managed-Files.md) or your existing writer with atomic replacement.
+3. For JSON override conversions, identify each overridden game value and its original state, verify equivalent runtime behavior before exposing menu controls, define clear precedence between defaults and overrides, keep the original JSON for rollback, and retire overlapping JSON overrides once the ASI takes ownership.
+4. Route every action button through a single callback and every hotkey through a single event producer to avoid duplicate triggers. Handle global resets across all tabs even if some tabs have not been opened yet.
+5. Verify Edit, Apply, Save, Discard, single tab and global Reset Defaults, missing or read only INI files, locale switching with fallback, hotkey rebinding, and mod enable toggling before release.

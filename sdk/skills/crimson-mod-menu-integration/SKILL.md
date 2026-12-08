@@ -1,0 +1,35 @@
+---
+name: crimson-mod-menu-integration
+description: Integrate Crimson Desert ASI mods with Crimson Mod Menu, migrate from INIMETA or INI Master, convert JSON overrides to ASI settings, and validate x64 ABI compatibility locally.
+---
+
+# Crimson Mod Menu Integration
+
+Use the mod's current behavior and project rules as the starting point. Locate the Crimson Mod Menu SDK in the mod's dependencies or a local checkout of the [official Crimson Mod Menu repository](https://github.com/dofo7777/Crimson-Mod-Menu). Match public headers to the intended host, consult the corresponding wiki documentation for contract rules, and retain applicable license notices when vendoring headers.
+
+| Task | Start here |
+| --- | --- |
+| New ASI mod | wiki/Quickstart.md, examples/cpp/starter_mod, and wiki/Cpp.md. Prefer crimson::App, crimson::Setting, crimson::ModRunner, host persistence, and managed logging. |
+| Migrate INIMETA or INI Master, or convert JSON to ASI | [Migration and External INI](references/MIGRATION_GUIDE.md). Map all existing keys, ranges, hotkeys, and gameplay application points before wiring controls. |
+| Maintain, fix, or update an integration | Trace affected registration, callbacks, and capabilities against the target SDK headers (include/crimson_mod_menu_api.h and include/crimson_mod_menu.hpp). Check wiki/Troubleshooting.md for runtime issues. |
+
+Open only the references relevant to the task. Paths in the table below are relative to the Crimson Mod Menu repository root.
+
+| Topic | Where to look |
+| --- | --- |
+| Connection, ABI, and versions | include/crimson_mod_menu.hpp, include/crimson_mod_menu_api.h, include/crimson_mod_menu_api_query.h, include/crimson_mod_menu_version.h, wiki/Versions.md, wiki/Cpp.md |
+| Registration, controls, and safety | wiki/Registration.md, wiki/Settings.md, wiki/Controls.md, wiki/Safety.md, tests/sample_mod/sample_mod.cpp |
+| Persistence, files, and logging | wiki/Host-Persistence.md, wiki/External-INI.md, wiki/Managed-Files.md, wiki/Logging.md |
+| Input, localization, and enable state | wiki/Bindings.md, wiki/Hotkeys.md, wiki/Localization.md, wiki/Enabling-Mods.md, include/crimson_mod_menu_enable_api.h |
+| Hooks and memory scanning | wiki/Hooks-and-Scanning.md, wiki/Callback-Timeouts.md |
+
+## Core Rules
+
+1. Never connect inside DllMain: initialize outside the Windows loader lock (for example via crimson::ModRunner).
+2. Negotiate safely: pass GetModuleHandleW(L"CrimsonModMenu.asi") explicitly, zero initialize CrimsonModMenuApiV1, check CRIMSON_API_HAS(api, member) before calling optional operations, and keep CrimsonModMenu.asi loaded while API pointers are in use. Use [Connection.hpp](assets/Connection.hpp) when extra validation across all advertised pointer slots in the target SDK is needed (it inspects candidate.struct_size dynamically without hardcoded member lists).
+3. Support standalone fallback when appropriate: if CrimsonModMenu.asi is absent or incompatible and the mod supports standalone mode, fall back cleanly without crashing.
+4. Keep callbacks fast and exception safe: catch all C++ exceptions at the ABI boundary, defer heavy gameplay or disk I O off UI & render callbacks, and drain or stop callbacks before freeing state on shutdown (unregister_mod, never CrimsonModMenu_Shutdown).
+5. Choose the right persistence model: prefer host managed persistence (EnableHostPersistence & GetStoredValue) for new mods; use mod owned INI + set_discard_callback (or crimson::App::OnSaveEntries) only when preserving an existing INI path, comments, or external editing contract.
+6. Verify locally: build changed native code for Windows x64, run [Validate-Integration.ps1](scripts/Validate-Integration.ps1) against the target SDK when negotiation, ABI, or template behavior changes, and verify edited settings, Save, Discard, Reset, and restart persistence in game.
+
+See [Installation and Probe Usage](references/INSTALLATION.md) for skill installation paths and local probe commands.
