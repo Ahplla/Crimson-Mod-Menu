@@ -436,9 +436,11 @@ std::atomic<int> g_presentColorSpaceHint{
     DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709};
 std::atomic<int> g_presentColorSpaceHintValid{0};
 
-// Present 钩子重入守卫（线程局部）
-// Re-entry guard for the Present hooks (thread-local)
-thread_local bool g_insideDxgiPresentHook = false;
+// Present 钩子同交换链重入守卫与嵌套深度（允许外层应用交换链在同线程内调用底层真实交换链的 Present 以便执行后置合成，仅拦截同一交换链重入如 Present1 调 Present）
+// Per-swap-chain Present re-entry guard and nesting depth (allows an outer application swap chain to invoke an inner real swap chain's Present on the same thread for post-FG compositing, blocking only same-swap-chain re-entry such as Present1 calling Present)
+thread_local std::uintptr_t g_activePresentSwapChainIdentity = 0;
+thread_local int g_presentHookDepth = 0;
+std::atomic<bool> g_postFgLogged{false};
 // CreateSwapChain 嵌套深度与内层代理交换链身份：帧生成层（OptiScaler、FSR3 FG、XeFG、Streamline）在游戏 CreateSwapChain 内创建的底层真交换链由内层路径识别并跳过捕获
 // CreateSwapChain nesting depth and inner proxy swap-chain identity: underlying real swap chains created inside an outer CreateSwapChain by frame-generation layers (OptiScaler, FSR3 FG, XeFG, Streamline) are identified and skipped from capture
 thread_local int g_createSwapChainDepth = 0;
@@ -694,6 +696,11 @@ CreateDxgiFactory2Fn g_originalCreateStreamlineDxgiFactory2 = nullptr;
         (now - g_postFgNativePresentTick.load(std::memory_order_acquire)) <= 250;
 
     if (postFgActive) {
+        if (!g_postFgLogged.exchange(true, std::memory_order_acq_rel)) {
+            LogInfo("post_fg_compositing=1; app_swap_chain=0x%llx; native_swap_chain=0x%llx",
+                    static_cast<unsigned long long>(swapChainIdentity),
+                    static_cast<unsigned long long>(pairedNativeIdentity));
+        }
         if (!g_backend.IsBound() || g_backend.GetBoundSwapChain() != pairedNativeSwapChain) {
             const bool hintValid =
                 g_presentColorSpaceHintValid.load(std::memory_order_acquire) != 0 &&
@@ -777,10 +784,21 @@ CreateDxgiFactory2Fn g_originalCreateStreamlineDxgiFactory2 = nullptr;
 // Share rendering between Present entries while retaining each hook slot's original function and exception-safe reentry reset.
 template <typename Fn, typename SwapChain, typename... Extra>
 HRESULT CallPresentWithOverlay(Fn original, SwapChain* swapChain, UINT syncInterval, UINT flags, Extra... extra) {
-    if (g_insideDxgiPresentHook)
+    const auto identity = swapChain ? CanonicalComIdentityToken(swapChain) : 0;
+    if (g_presentHookDepth >= 4 ||
+        (identity != 0 && identity == g_activePresentSwapChainIdentity)) {
         return original ? original(swapChain, syncInterval, flags, extra...) : E_FAIL;
-    g_insideDxgiPresentHook = true;
-    struct ResetPresent { ~ResetPresent() { g_insideDxgiPresentHook = false; } } resetPresent;
+    }
+    const auto previousIdentity = g_activePresentSwapChainIdentity;
+    g_activePresentSwapChainIdentity = identity;
+    ++g_presentHookDepth;
+    struct ResetPresent {
+        std::uintptr_t prev;
+        ~ResetPresent() {
+            --g_presentHookDepth;
+            g_activePresentSwapChainIdentity = prev;
+        }
+    } resetPresent{previousIdentity};
     if ((flags & DXGI_PRESENT_TEST) == 0) {
         try { RenderPresentOverlay(swapChain, flags); } catch (...) {}
     }
@@ -1622,6 +1640,7 @@ bool DxgiPresentHookEngine::Start(HMODULE selfModule,
     g_postFgNativePresentTick.store(0, std::memory_order_release);
     g_postFgNativeSwapChainIdentity.store(0, std::memory_order_release);
     g_postFgOverlayReady.store(false, std::memory_order_release);
+    g_postFgLogged.store(false, std::memory_order_release);
     g_engineStartTick.store(GetTickCount64(), std::memory_order_release);
     SetRuntimeHooksTeardownState(kRuntimeHooksActive);
 
@@ -1842,6 +1861,7 @@ bool DxgiPresentHookEngine::Stop() {
     g_postFgNativePresentTick.store(0, std::memory_order_release);
     g_postFgNativeSwapChainIdentity.store(0, std::memory_order_release);
     g_postFgOverlayReady.store(false, std::memory_order_release);
+    g_postFgLogged.store(false, std::memory_order_release);
 
     g_dxgiExportHookStatusMask.store(0, std::memory_order_release);
     g_streamlineDxgiExportHookStatusMask.store(0, std::memory_order_release);
