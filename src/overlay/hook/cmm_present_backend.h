@@ -51,9 +51,9 @@ public:
     // Back-buffer and frame-slot cap (magic number 8: a DXGI swap chain has at most 8 back buffers; frame slots are aligned with that)
     static constexpr std::size_t kMaxBackBuffers = 8;
     static constexpr std::size_t kFrameSlots     = 8;
-    // 帧槽全部占用时的等待上限，超时后放弃本帧以避免拖动游戏线程
-    // Upper bound for waiting when every frame slot is busy, the frame is abandoned on timeout so the game thread is not dragged
-    static constexpr DWORD       kSlotBusyWaitMilliseconds = 2;
+    // 帧槽全部占用时的等待上限，超时后放弃本帧以避免拖动游戏线程（适当放宽以兼容帧生成队列深度）
+    // Upper bound for waiting when every frame slot is busy; the frame is abandoned on timeout so the game thread is not dragged (relaxed slightly for frame-generation queue depth)
+    static constexpr DWORD       kSlotBusyWaitMilliseconds = 8;
 
     PresentBackend() = default;
     ~PresentBackend() { ReleaseAll(); }
@@ -102,6 +102,14 @@ public:
     };
     FrameResult RenderAndSubmit(IDXGISwapChain* swapChain, ID3D12CommandQueue* perFrameQueue,
                                 HMODULE selfModule, const PresentRenderCallback& renderCb);
+
+    // 仅在游戏线程完成 D2D 叠加层绘制并刷新共享纹理，不直接合成到交换链（供帧生成后置合成路径使用）
+    // Render only the D2D overlay into the shared texture on the game thread without compositing to a swap chain (used by the post-frame-generation compositing path)
+    FrameResult RenderOverlayOnly(HMODULE selfModule, const PresentRenderCallback& renderCb);
+
+    // 将已绘制好的共享叠加层纹理合成到指定交换链当前后缓冲（供帧生成真实呈现线程调用，不触碰 D2D 或模组回调）
+    // Composite the already-rendered shared overlay texture onto the given swap chain's current back buffer (called on the frame-generation present thread without touching D2D or mod callbacks)
+    FrameResult SubmitPreparedOverlay(IDXGISwapChain* swapChain, ID3D12CommandQueue* perFrameQueue);
 
     bool IsBound() const noexcept { return m_bound; }
     // 颜色通知线程只读取已发布的绑定状态，不访问正在重建的渲染资源。

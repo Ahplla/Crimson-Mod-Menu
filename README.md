@@ -20,7 +20,7 @@ A complete working reference mod is available in [tests/sample_mod/sample_mod.cp
 ## Quickstart
 
 1. Include the header: Add include/ to your include path and include crimson_mod_menu.hpp (or crimson_mod_menu_api.h for pure C).
-2. Connect to the host: Wait until CrimsonModMenu.asi is loaded, then call crimson::Client::Connect() (or resolve CrimsonModMenu_GetApi and request CRIMSON_MOD_MENU_API_VERSION_1).
+2. Connect to the host: Wait until CrimsonModMenu.asi is loaded, then call crimson::Client::Connect() (or resolve CrimsonModMenu_GetApi and request CRIMSON_MOD_MENU_API_VERSION_1). Optionally call crimson::RequireHost("Example Mod") outside `DllMain` first if you want a built-in localized prompt when CrimsonModMenu.asi is missing or unloaded.
 3. Register your mod: Zero-initialize CrimsonModRegistration, set abi_version = CRIMSON_MOD_SETTINGS_ABI_VERSION, struct_size = sizeof(CrimsonModRegistration), mod_id, and callbacks. Leave has_homepage = 0 unless you explicitly opt in to the optional introduction tab.
 4. Enable host-managed services: Call EnableHostPersistence() for automatic INI saving, ConfigureLog() and LogInfo() for automatic rotated logs, and ScanAndInstallHook() or InstallHook() for multi-mod safe hooks that follow the mod enable switch.
 5. Expose settings and react to changes: Return persistent mod-owned arrays from get_tabs and get_tab_content, and update runtime state in on_setting_changed.
@@ -90,6 +90,8 @@ void OnSettingChanged(const char*, const char* item_key, const CrimsonSettingVal
 } // namespace
 
 void InitExampleMod() {
+    // Optional: wait for CrimsonModMenu.asi and prompt the player if it is missing or unloaded.
+    if (!crimson::RequireHost("Example Mod")) return;
     if (!g_client.Connect()) return;
 
     // 1. Configure host-managed logging (default 5-file rotation in host format).

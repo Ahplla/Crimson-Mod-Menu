@@ -1266,19 +1266,12 @@ bool PresentBackend::SwapChainMatchesBinding(IDXGISwapChain* swapChain) const {
         desc.BufferDesc.Format == m_format && (!m_isD3D12 || desc.BufferCount == m_bufferCount);
 }
 
-// 渲染一帧并提交：选定 D2D 目标（GPU 优先、回退软件 DIB）执行 UI 绘制，成功后走 D3D12/D3D11 合成提交
-// Render and submit one frame: pick the D2D target (GPU first, software DIB fallback), run the UI draw, then submit via D3D12/D3D11
-PresentBackend::FrameResult PresentBackend::RenderAndSubmit(
-    IDXGISwapChain* swapChain, ID3D12CommandQueue* perFrameQueue,
+// 仅完成 D2D 叠加层绘制并刷新共享纹理，不提交到交换链后缓冲（用于帧生成后置合成：游戏线程画 UI，呈现线程合成到真实帧与插帧）
+// Render only the D2D overlay into the shared texture without submitting to a swap-chain back buffer (for post-FG compositing: game thread draws UI, present thread composites onto real and generated frames)
+PresentBackend::FrameResult PresentBackend::RenderOverlayOnly(
     HMODULE selfModule, const PresentRenderCallback& renderCb) {
     FrameResult res{};
     if (!m_bound || !renderCb) return res;
-    // 不再持有缓冲引用后，未被钩住的 resize 或同地址重建不会失败；描述不一致时请求重绑并跳过本帧
-    // Without held buffer references an untracked resize or a recreate at the same address no longer fails; on a desc mismatch request a rebind and skip this frame
-    if (!SwapChainMatchesBinding(swapChain)) {
-        res.swapChainChanged = true;
-        return res;
-    }
 
     ID2D1RenderTarget* activeTarget = nullptr;
     // D3D12 路径优先尝试硬件 GPU D2D 目标；失败或非 D3D12 时回退软件 DIB
@@ -1316,8 +1309,45 @@ PresentBackend::FrameResult PresentBackend::RenderAndSubmit(
         m_gpuD3d11Ctx->Flush();
     }
 
-    // 按绑定路径分发提交：D3D12 走命令列表合成，D3D11 走立即上下文合成
-    // Dispatch the submit according to the bound path: D3D12 via command lists, D3D11 via the immediate context
+    res.submitted = true;
+    return res;
+}
+
+// 将已绘制的共享叠加层纹理合成到指定交换链后缓冲（仅执行轻量 D3D12 或 D3D11 合成提交）
+// Composite the already-rendered shared overlay texture onto the target swap chain's back buffer (lightweight D3D12 or D3D11 composite submit only)
+PresentBackend::FrameResult PresentBackend::SubmitPreparedOverlay(
+    IDXGISwapChain* swapChain, ID3D12CommandQueue* perFrameQueue) {
+    FrameResult res{};
+    if (!m_bound) return res;
+    // 不再持有缓冲引用后，未被钩住的 resize 或同地址重建不会失败；描述不一致时请求重绑并跳过本帧
+    // Without held buffer references an untracked resize or a recreate at the same address no longer fails; on a desc mismatch request a rebind and skip this frame
+    if (!SwapChainMatchesBinding(swapChain)) {
+        res.swapChainChanged = true;
+        return res;
+    }
+    if (m_isD3D12 && !m_gpuOverlayActive && !m_dibPixels) return res;
+    res.submitted = m_isD3D12 ? SubmitD3D12(swapChain, perFrameQueue) : SubmitD3D11(swapChain);
+    return res;
+}
+
+// 渲染一帧并提交：选定 D2D 目标（GPU 优先、回退软件 DIB）执行 UI 绘制，成功后走 D3D12 或 D3D11 合成提交
+// Render and submit one frame: pick the D2D target (GPU first, software DIB fallback), run the UI draw, then submit via D3D12 or D3D11
+PresentBackend::FrameResult PresentBackend::RenderAndSubmit(
+    IDXGISwapChain* swapChain, ID3D12CommandQueue* perFrameQueue,
+    HMODULE selfModule, const PresentRenderCallback& renderCb) {
+    FrameResult res{};
+    if (!m_bound || !renderCb) return res;
+    if (!SwapChainMatchesBinding(swapChain)) {
+        res.swapChainChanged = true;
+        return res;
+    }
+
+    res = RenderOverlayOnly(selfModule, renderCb);
+    if (!res.keepOpen || res.recreateTarget || !res.submitted) {
+        res.submitted = false;
+        return res;
+    }
+
     res.submitted = m_isD3D12 ? SubmitD3D12(swapChain, perFrameQueue) : SubmitD3D11(swapChain);
     return res;
 }
