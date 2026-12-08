@@ -40,6 +40,8 @@ Fifteen seconds is chosen from measured loading, not from a guess. Enumerating 2
 
 Call these operations outside the module load callback. Inside DllMain the loader lock is held, so the host cannot finish loading while you sleep and the wait simply ends in the timeout. Start a worker thread after loading completes, or wait from the first callback the host invokes.
 
+RequireHost is optional. Mods that require Crimson Mod Menu can call RequireHost to display the built-in prompt and stop loading, while mods with optional menu support or custom error handling can call WaitForHost or Client::Connect directly instead.
+
 RequireHost covers both failure states. Without an installation it asks the player to install Crimson Mod Menu. With an installation that never loaded it asks the player to check the ASI loader. Both prompts use the system interface language, cover English, Simplified Chinese, Traditional Chinese, Korean, Japanese, German, French, Spanish for Spain, Spanish for Mexico, Portuguese for Brazil, Russian, Italian, Polish, Turkish, and Arabic, and append the English copy on non English systems. Neither prompt reads a configuration file, and Yes opens the Nexus Mods page.
 
 ```cpp

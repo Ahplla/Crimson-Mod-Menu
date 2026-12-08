@@ -8,7 +8,7 @@ The public SDK uses the MIT License. Independent mods can use their own license,
 
 ## 1. Connect to the host
 
-Wait until CrimsonModMenu.asi is loaded, then resolve CrimsonModMenu_GetApi. Perform this work during normal mod initialization after the module loader has completed its callbacks.
+Wait until CrimsonModMenu.asi is loaded, then resolve CrimsonModMenu_GetApi. Perform this work during normal mod initialization after the module loader has completed its callbacks. Optionally, C++ mods can call crimson::RequireHost from the [C++ client](Cpp.md) to wait for the host and show a localized installation or ASI loader prompt if CrimsonModMenu.asi is missing or not loaded.
 
 | Argument | Value |
 | --- | --- |
