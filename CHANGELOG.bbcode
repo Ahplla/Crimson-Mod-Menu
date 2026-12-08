@@ -13,6 +13,7 @@ Official Discord server: [url=https://discord.gg/ddgbFyhcxB]https://discord.gg/d
 
 [list]
 [*]Fixed DXGI and Present hook conflicts that disabled frame generation mods (OptiScaler, NVIDIA Streamline DLSS-G, AMD FSR 3 Frame Generation, and Intel XeFG) by removing premature startup factory probing, ignoring nested internal swap chains, filtering non-application swap-chain presents before overlay preparation, and stopping periodic hook retries on active swap chains.
+[*]Fixed MinHook trampoline chaining on functions already patched with 64-bit absolute inline detours (FF 25 00 00 00 00 and mov reg, imm64; jmp reg) so subsequent 14-byte detours (such as Steam Overlay and other overlays) cannot cause recursive stack overflows (0xC00000FD).
 [/list]
 
 [size=4][b]1.1.0 - 2026-12-04[/b][/size]
