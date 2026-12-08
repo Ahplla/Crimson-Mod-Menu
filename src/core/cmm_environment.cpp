@@ -1,4 +1,5 @@
 #include "core/cmm_environment.h"
+#include "core/cmm_background_task.h"
 
 #include <windows.h>
 #include <dxgi1_4.h>
@@ -8,6 +9,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstdio>
 #include <mutex>
 #include <unordered_map>
@@ -511,6 +513,55 @@ const LiveUsage& GetLiveUsage() {
     // The process GPU share comes from the same sample as the machine-wide value, so both are readable together.
     usage.process_gpu_available = usage.gpu_available;
     return usage;
+}
+
+namespace {
+
+// 后台采样缓存：渲染线程只读这里的轻量快照，绝不直接调用 PDH 或 DXGI 查询。
+// Background sample cache: the render thread reads only this lightweight snapshot and never runs PDH or DXGI queries directly.
+struct LiveMetricsCache {
+    std::mutex mutex;
+    bool has_memory = false;
+    bool has_usage = false;
+    LiveMemoryUsage memory{};
+    LiveUsage usage{};
+    std::atomic<ULONGLONG> last_request_tick{0};
+};
+
+LiveMetricsCache& MetricsCache() {
+    static auto* cache = new LiveMetricsCache;
+    return *cache;
+}
+
+} // 匿名命名空间在此结束
+// End of anonymous namespace
+
+void RequestLiveMetricsSample() {
+    auto& cache = MetricsCache();
+    const ULONGLONG now = GetTickCount64();
+    const ULONGLONG prev = cache.last_request_tick.load(std::memory_order_acquire);
+    if (prev != 0 && now - prev < 950) return;
+    if (IsBackgroundLaneBusy(BackgroundLane::Diagnostics)) return;
+    ULONGLONG expected = prev;
+    if (!cache.last_request_tick.compare_exchange_strong(expected, now, std::memory_order_acq_rel)) return;
+    RunBackgroundTask(BackgroundLane::Diagnostics, BackgroundApartment::Mta, [](bool) {
+        const LiveMemoryUsage mem = GetLiveMemoryUsage();
+        const LiveUsage use = GetLiveUsage();
+        auto& c = MetricsCache();
+        std::lock_guard<std::mutex> lock(c.mutex);
+        c.memory = mem;
+        c.usage = use;
+        c.has_memory = true;
+        c.has_usage = true;
+    });
+}
+
+bool ReadCachedLiveMetrics(LiveMemoryUsage* out_memory, LiveUsage* out_usage) {
+    auto& cache = MetricsCache();
+    std::lock_guard<std::mutex> lock(cache.mutex);
+    if (out_memory) *out_memory = cache.memory;
+    if (out_usage) *out_usage = cache.usage;
+    return cache.has_memory && cache.has_usage;
 }
 
 // 结束 cmm 命名空间。

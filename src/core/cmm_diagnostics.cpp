@@ -276,11 +276,12 @@ void Diagnostics::FlushAggregate(const char* reason) {
             frame.average_fps, frame.minimum_fps, frame.maximum_fps,
             frame.average_ms, frame.maximum_ms, layers.size());
 
-    // 动态占用以采样点形式记录：每个周期只写当下这一次读数，窗口内的累积交给图表，静态项（显卡型号、内存总量）不写日志。
-    // Dynamic utilisation is logged as a sample point: each period writes the reading at that moment while the window's
-    // accumulation belongs to the charts, and static values such as the adapter name or installed sizes stay out of the log.
-    const auto& memory = GetLiveMemoryUsage();
-    const auto& usage = GetLiveUsage();
+    // 动态占用以采样点形式记录：渲染线程只读后台缓存快照并触发异步采样，避免 PDH 查询阻塞游戏帧
+    // Dynamic utilisation is logged as a sample point: the render thread reads the cached background snapshot and triggers an async sample so PDH queries never stall game frames
+    LiveMemoryUsage memory{};
+    LiveUsage usage{};
+    (void)ReadCachedLiveMetrics(&memory, &usage);
+    RequestLiveMetricsSample();
     LogInfo("diag_usage reason=%s ram_mib=%llu vram_mib=%llu game_ram_mib=%llu game_vram_mib=%llu "
             "cpu_pct=%.1f gpu_pct=%.1f game_cpu_pct=%.1f game_gpu_pct=%.1f",
             reason ? reason : "manual",

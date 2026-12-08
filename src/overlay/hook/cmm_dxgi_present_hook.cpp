@@ -1704,6 +1704,12 @@ bool DxgiPresentHookEngine::IsSwapChainHooked() const noexcept {
         g_dxgiSwapChainHookStatusMask.load(std::memory_order_acquire));
 }
 
+// 预热共享 D2D 与 DWrite 工厂及合成着色器，避免首次打开菜单时卡顿
+// Prewarm shared D2D and DWrite factories plus composite shaders to avoid first-open hitches
+void DxgiPresentHookEngine::Prewarm() noexcept {
+    g_backend.PrewarmSharedResources();
+}
+
 // dxgi.dll 导出钩子状态掩码
 // dxgi.dll export hook status mask
 std::uint32_t DxgiPresentHookEngine::GetDxgiExportHookMask() const noexcept {

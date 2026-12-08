@@ -297,12 +297,80 @@ void PresentBackend::ReleaseGpuResources(bool waitForGpu) {
     m_gpuSubmitFailed.store(false, std::memory_order_release);
 }
 
-// 彻底释放全部资源（GPU 资源 + D2D/DWrite 工厂），供析构函数调用
-// Release everything (GPU resources plus the D2D/DWrite factories); called from the destructor
+// 彻底释放全部资源（GPU 资源 + D2D 与 DWrite 工厂 + 缓存着色器），供析构函数调用
+// Release everything (GPU resources, D2D and DWrite factories, and cached shader blobs); called from the destructor
 void PresentBackend::ReleaseAll() {
     ReleaseGpuResources(true);
+    std::lock_guard<std::mutex> lock(m_sharedInitMutex);
+    SafeRelease(&m_cachedVsBlob);
+    SafeRelease(&m_cachedPsBlob);
     SafeRelease(&m_dwriteFactory);
     SafeRelease(&m_d2dFactory);
+}
+
+// 确保跨交换链共享的 D2D 与 DWrite 工厂已创建
+// Ensure shared swap-chain-independent D2D and DWrite factories are created
+bool PresentBackend::EnsureSharedFactories() {
+    std::lock_guard<std::mutex> lock(m_sharedInitMutex);
+    if (!m_d2dFactory) {
+        D2D1_FACTORY_OPTIONS opts{};
+        if (FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_MULTI_THREADED, __uuidof(ID2D1Factory),
+                                     &opts, reinterpret_cast<void**>(&m_d2dFactory)))) {
+            return false;
+        }
+    }
+    if (!m_dwriteFactory) {
+        if (FAILED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
+                                       reinterpret_cast<IUnknown**>(&m_dwriteFactory)))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// 编译并缓存 D3D12 全屏合成着色器字节码，避免每次绑定都在 Present 线程重复编译 HLSL
+// Compile and cache D3D12 fullscreen composite shader blobs so HLSL is never recompiled on the Present thread across rebinds
+bool PresentBackend::EnsureCompositeShaderBlobs(ID3DBlob** outVs, ID3DBlob** outPs) {
+    if (!outVs || !outPs) return false;
+    *outVs = nullptr;
+    *outPs = nullptr;
+    std::lock_guard<std::mutex> lock(m_sharedInitMutex);
+    if (!m_cachedVsBlob) {
+        ID3DBlob* errBlob = nullptr;
+        const HRESULT hr = D3DCompile(kCompositeShaderSource, sizeof(kCompositeShaderSource), "CMMPresent", nullptr, nullptr,
+                                      "VS", "vs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &m_cachedVsBlob, &errBlob);
+        SafeRelease(&errBlob);
+        if (FAILED(hr) || !m_cachedVsBlob) {
+            SafeRelease(&m_cachedVsBlob);
+            return false;
+        }
+    }
+    if (!m_cachedPsBlob) {
+        ID3DBlob* errBlob = nullptr;
+        const HRESULT hr = D3DCompile(kCompositeShaderSource, sizeof(kCompositeShaderSource), "CMMPresent", nullptr, nullptr,
+                                      "PS", "ps_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &m_cachedPsBlob, &errBlob);
+        SafeRelease(&errBlob);
+        if (FAILED(hr) || !m_cachedPsBlob) {
+            SafeRelease(&m_cachedPsBlob);
+            return false;
+        }
+    }
+    m_cachedVsBlob->AddRef();
+    m_cachedPsBlob->AddRef();
+    *outVs = m_cachedVsBlob;
+    *outPs = m_cachedPsBlob;
+    return true;
+}
+
+// 预热共享工厂与合成着色器字节码
+// Prewarm shared factories and composite shader blobs
+void PresentBackend::PrewarmSharedResources() {
+    (void)EnsureSharedFactories();
+    ID3DBlob* vs = nullptr;
+    ID3DBlob* ps = nullptr;
+    (void)EnsureCompositeShaderBlobs(&vs, &ps);
+    SafeRelease(&vs);
+    SafeRelease(&ps);
 }
 
 // 根据缓冲格式与钩子传入的颜色空间提示，确定合成模式（0=SDR, 1=scRGB, 2=HDR10 PQ）
@@ -371,26 +439,20 @@ bool PresentBackend::EnsureGpuD2dTarget(HMODULE selfModule) {
     if (m_gpuOverlayAttempted) return false;
     m_gpuOverlayAttempted = true;
 
-    if (!m_d2dFactory) {
-        D2D1_FACTORY_OPTIONS opts{};
-        if (FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_MULTI_THREADED, __uuidof(ID2D1Factory),
-                                     &opts, reinterpret_cast<void**>(&m_d2dFactory)))) {
-            return false;
-        }
-    }
-    if (!m_dwriteFactory) {
-        if (FAILED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
-                                       reinterpret_cast<IUnknown**>(&m_dwriteFactory)))) {
-            return false;
-        }
-    }
+    if (!EnsureSharedFactories()) return false;
 
-    // 按 D3D12 设备的适配器 LUID 枚举 DXGI 适配器，找到对应的物理显卡
-    // Enumerate DXGI adapters and match the one whose LUID equals the D3D12 device's adapter LUID
+    // 优先直接从交换链取父工厂，避免在 Present 持锁期间调用 CreateDXGIFactory1 触发工厂挂钩与 MinHook 挂起全进程线程
+    // Prefer getting the parent factory from the swap chain first so we avoid calling CreateDXGIFactory1 inside Present under g_overlayRenderMutex, which would re-enter factory hooks and suspend all threads via MinHook
     const LUID targetLuid = m_d3d12Device->GetAdapterLuid();
     IDXGIFactory1* factory = nullptr;
     IDXGIAdapter1* matchedAdapter = nullptr;
-    if (SUCCEEDED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&factory))) && factory) {
+    if (m_swapChain && FAILED(m_swapChain->GetParent(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&factory)))) {
+        factory = nullptr;
+    }
+    if (!factory) {
+        CreateDXGIFactory1(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&factory));
+    }
+    if (factory) {
         for (UINT i = 0;; ++i) {
             IDXGIAdapter1* cand = nullptr;
             if (factory->EnumAdapters1(i, &cand) == DXGI_ERROR_NOT_FOUND) break;
@@ -543,17 +605,7 @@ bool PresentBackend::EnsureGpuD2dTarget(HMODULE selfModule) {
 // Ensure the software D2D DIB target is ready: in-memory DIB plus a D2D DC render target, used as fallback for the GPU path
 bool PresentBackend::EnsureSoftwareDib(HMODULE selfModule) {
     if (m_d2dTarget && m_dibPixels && m_width > 0 && m_height > 0) return true;
-    if (!m_d2dFactory) {
-        D2D1_FACTORY_OPTIONS opts{};
-        if (FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_MULTI_THREADED, __uuidof(ID2D1Factory),
-                                     &opts, reinterpret_cast<void**>(&m_d2dFactory))))
-            return false;
-    }
-    if (!m_dwriteFactory) {
-        if (FAILED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
-                                       reinterpret_cast<IUnknown**>(&m_dwriteFactory))))
-            return false;
-    }
+    if (!EnsureSharedFactories()) return false;
 
     m_dibDc = CreateCompatibleDC(nullptr);
     BITMAPINFO bi{};
@@ -708,15 +760,7 @@ bool PresentBackend::BindD3D12(IDXGISwapChain* swapChain, ID3D12CommandQueue* di
 
     ID3DBlob* vs = nullptr;
     ID3DBlob* ps = nullptr;
-    hr = D3DCompile(kCompositeShaderSource, sizeof(kCompositeShaderSource), "CMMPresent", nullptr, nullptr,
-                    "VS", "vs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &vs, &errBlob);
-    SafeRelease(&errBlob);
-    if (SUCCEEDED(hr)) {
-        hr = D3DCompile(kCompositeShaderSource, sizeof(kCompositeShaderSource), "CMMPresent", nullptr, nullptr,
-                        "PS", "ps_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &ps, &errBlob);
-    }
-    SafeRelease(&errBlob);
-    if (FAILED(hr) || !vs || !ps) { SafeRelease(&vs); SafeRelease(&ps); ReleaseGpuResources(false); return false; }
+    if (!EnsureCompositeShaderBlobs(&vs, &ps) || !vs || !ps) { SafeRelease(&vs); SafeRelease(&ps); ReleaseGpuResources(false); return false; }
 
     D3D12_GRAPHICS_PIPELINE_STATE_DESC pso{};
     pso.pRootSignature = m_rootSig;
