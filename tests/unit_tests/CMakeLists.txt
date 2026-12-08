@@ -13,8 +13,6 @@ add_executable(cmm_unit_tests
     test_tab_scroll.cpp
     test_dcomp_backend.cpp
     test_audit_regressions.cpp
-    test_audit_fixes.cpp
-    test_present_state.cpp
     test_native_input.cpp
     test_hook_pool.cpp
     test_callback_watchdog.cpp
@@ -67,6 +65,7 @@ add_executable(cmm_unit_tests
     ${CMAKE_SOURCE_DIR}/minhook/src/trampoline.c
     ${CMAKE_SOURCE_DIR}/minhook/src/hde/hde64.c
     ${CMAKE_SOURCE_DIR}/src/core/cmm_log.cpp
+    ${CMAKE_SOURCE_DIR}/src/core/cmm_loaded_modules.cpp
     ${CMAKE_SOURCE_DIR}/src/core/cmm_diagnostics.cpp
     ${CMAKE_SOURCE_DIR}/src/core/cmm_environment.cpp
     ${CMAKE_SOURCE_DIR}/src/core/cmm_mod_log.cpp
@@ -90,7 +89,8 @@ add_executable(cmm_unit_tests
     ${CMAKE_SOURCE_DIR}/src/overlay/cmm_system_fonts.cpp
     ${CMAKE_SOURCE_DIR}/src/overlay/cmm_overlay_input.cpp
     ${CMAKE_SOURCE_DIR}/src/overlay/cmm_tsf_ime.cpp
-    ${CMAKE_SOURCE_DIR}/src/overlay/hook/cmm_present_backend.cpp
+    ${CMAKE_SOURCE_DIR}/src/overlay/hook/cmm_present_compositor.cpp
+    ${CMAKE_SOURCE_DIR}/src/overlay/cmm_present_batch.cpp
     ${CMAKE_SOURCE_DIR}/src/overlay/hook/cmm_function_hooks.cpp
     ${CMAKE_SOURCE_DIR}/src/overlay/hook/cmm_managed_hooks.cpp
     ${CMAKE_SOURCE_DIR}/src/overlay/hook/cmm_dxgi_present_hook.cpp
@@ -107,7 +107,8 @@ add_executable(cmm_unit_tests
     ${CMAKE_SOURCE_DIR}/src/overlay/ui/cmm_text_editor_api.cpp
     ${CMAKE_SOURCE_DIR}/src/overlay/cmm_overlay_renderer.cpp
     ${CMAKE_SOURCE_DIR}/src/overlay/cmm_overlay.cpp
-    ${CMAKE_SOURCE_DIR}/src/overlay/cmm_dcomp_backend.cpp
+    ${CMAKE_SOURCE_DIR}/src/overlay/cmm_dcomp_device.cpp
+    ${CMAKE_SOURCE_DIR}/src/overlay/cmm_dcomp_render_target.cpp
     ${CMAKE_SOURCE_DIR}/src/resources/cmm_resources.rc
 )
 

@@ -11,6 +11,7 @@
 #include "core/cmm_log_export.h"
 #include "core/cmm_background_task.h"
 #include "core/cmm_mod_log.h"
+#include "core/cmm_loaded_modules.h"
 #include "core/cmm_memory_scanner.h"
 #include "overlay/hook/cmm_managed_hooks.h"
 #include "core/cmm_browser_launcher.h"
@@ -30,6 +31,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cctype>
 #include <cstring>
 #include <format>
@@ -41,15 +43,22 @@ namespace {
 // 本 DLL 的模块句柄，用于解析自身路径和固定引用计数
 // Handle of this DLL module, used to resolve its own path and pin the reference count
 HMODULE g_self_module = nullptr;
+// 初始化线程持有的自保持模块引用，与 CrimsonRoute 的 g_selfPinModule 对齐
+// Self-pin module reference held for the initialization thread, aligned with CrimsonRoute g_selfPinModule
+HMODULE g_self_pin_module = nullptr;
 // 停止事件：通知后台工作线程退出
 // Stop event: tells the background worker thread to exit
 HANDLE  g_stop_event = nullptr;
 // 保存唤醒事件：配置有异步保存挂起时唤醒工作线程
 // Save wake event: wakes the worker thread when an async config save is pending
 HANDLE  g_save_event = nullptr;
-// 后台工作线程句柄
-// Handle of the background worker thread
+// 后台初始化线程句柄，对应 CrimsonRoute 的 g_initializeThread
+// Background initialization thread handle, corresponding to CrimsonRoute g_initializeThread
 HANDLE  g_worker = nullptr;
+// 初始化线程退出状态与退出码，关闭请求必须核对这两项才能释放模块
+// Initialization-thread completion and exit code; a close request verifies both before releasing the module
+std::atomic<bool> g_worker_finished{false};
+std::atomic<DWORD> g_worker_exit_code{1};
 // 自身界面语言在支持语言列表中的索引
 // Index of the self UI language within the supported-language list
 int     g_self_lang_index = 0;
@@ -448,7 +457,8 @@ const char* const kSelfDiagEnvKeys[] = {
     "Diagnostics.Env.Version", "Diagnostics.Env.Game", "Diagnostics.Env.Renderer",
     "Diagnostics.Env.Presented", "Diagnostics.Env.Display", "Diagnostics.Env.Gpu",
     "Diagnostics.Env.Cpu", "Diagnostics.Env.Windows", "Diagnostics.Env.Language",
-    "Diagnostics.Env.Mods", "Diagnostics.Env.Config", "Diagnostics.Env.Log"
+    "Diagnostics.Env.Mods", "Diagnostics.Env.Config", "Diagnostics.Env.Log",
+    "Diagnostics.Env.Modules"
 };
 
 // "叠加层管理" 区块标题的多语言表
@@ -1460,10 +1470,10 @@ int SelfGetTabContent(const char* tab_key, const char* lang_code, CrimsonModTabC
         static thread_local CrimsonModSettingItem s_usage_items[2];
         static thread_local CrimsonModSettingItem s_frame_items[2];
         static thread_local std::vector<CrimsonModSettingItem> s_env_items;
-        // 配置文件与日志文件各自成组，每组只有一行路径。
-        // The config file and the log file each become their own group holding a single path row.
-        static thread_local CrimsonModSettingItem s_file_items[2];
-        static thread_local CrimsonModSection s_sections[6];
+        // 配置、宿主日志与模块清单各自成组，每组只有一行路径。
+        // Config, host logs and the module inventory each become their own group holding a single path row.
+        static thread_local CrimsonModSettingItem s_file_items[3];
+        static thread_local CrimsonModSection s_sections[7];
         static thread_local std::vector<CrimsonModSettingItem> s_layer_items;
         static thread_local std::vector<std::string> s_layer_keys;
         static thread_local std::vector<std::string> s_layer_titles;
@@ -1625,13 +1635,14 @@ int SelfGetTabContent(const char* tab_key, const char* lang_code, CrimsonModTabC
         cmm::hook::DxgiPresentHookEngine::Instance().GetFrameStats(&frameIndex, nullptr, nullptr, nullptr);
         const std::string configPath = WideToUtf8(cmm::HostConfigStore::Instance().GetPath());
         const std::string logPath = WideToUtf8(cmm::GetLogFilePath());
+        const std::string moduleLogPath = WideToUtf8(cmm::GetLoadedModuleLogPath());
 
         const auto& text = cmm::GetDiagnosticsText(lang_code ? lang_code : "eng");
         // 环境信息逐项成行：内存与显存已移到页首曲线，这里只保留不可量化的文字事实。
         // The environment entries become one row each: memory and VRAM moved to the curves at the top of the page, so only
         // text facts remain here.
         s_env_values.clear();
-        s_env_values.reserve(12);
+        s_env_values.reserve(13);
         s_env_values.push_back(std::format("{} & API {} B", CRIMSON_MOD_MENU_VERSION_STRING, sizeof(CrimsonModMenuApiV1)));
         s_env_values.push_back(env.game_exe.empty() ? std::string("--") : std::format("{} {}", env.game_exe, env.game_version));
         // 渲染器行用技术短名描述色彩模式，单行即可读，不依赖右栏截断。
@@ -1659,6 +1670,7 @@ int SelfGetTabContent(const char* tab_key, const char* lang_code, CrimsonModTabC
                                            drawnLayerCount, text.layers));
         s_env_values.push_back(configPath.empty() ? std::string("--") : configPath);
         s_env_values.push_back(logPath.empty() ? std::string("--") : logPath);
+        s_env_values.push_back(moduleLogPath.empty() ? std::string("--") : moduleLogPath);
 
         s_env_items.clear();
         s_env_items.reserve(s_env_values.size());
@@ -1687,6 +1699,7 @@ int SelfGetTabContent(const char* tab_key, const char* lang_code, CrimsonModTabC
         // kind and the group contains the path alone.
         s_file_items[0] = crimson::LongText(kSelfDiagEnvKeys[10], "", s_env_values[10].c_str());
         s_file_items[1] = crimson::LongText(kSelfDiagEnvKeys[11], "", s_env_values[11].c_str());
+        s_file_items[2] = crimson::LongText(kSelfDiagEnvKeys[12], "", s_env_values[12].c_str());
 
         s_usage_items[0] = crimson::LongText(
             "Diagnostics.MemoryChart",
@@ -1742,8 +1755,14 @@ int SelfGetTabContent(const char* tab_key, const char* lang_code, CrimsonModTabC
             &s_file_items[1],
             1
         };
+        s_sections[6] = {
+            "sec_self_diag_modules",
+            text.labels[14],
+            &s_file_items[2],
+            1
+        };
         out_content->sections = s_sections;
-        out_content->section_count = 6;
+        out_content->section_count = 7;
         return 1;
     }
 
@@ -2138,8 +2157,9 @@ void RegisterMenu() {
 
 // 后台工作线程：安装崩溃处理与日志系统，注册菜单后进入事件循环
 // Background worker thread: install the crash handler and logging, register the menu, then run the event loop
-DWORD WINAPI RunMenu(void* pinned_module) {
+DWORD WINAPI RunMenu(void*) {
     cmm::InitLog(g_self_module);
+    cmm::InitializeLoadedModuleLog(g_self_module);
     cmm::InstallCrashHandler();
     if (!cmm::StartCallbackWatchdog()) {
         cmm::LogWarn("Callback watchdog unavailable; elapsed time will only be checked when callbacks return");
@@ -2180,54 +2200,71 @@ DWORD WINAPI RunMenu(void* pinned_module) {
         cmm::HostConfigStore::Instance().FlushPendingSave();
         if (!cmm::Overlay::Instance().Stop()) {
             cmm::LogError("shutdown_not_quiescent=1; self_pin_retained=1; unload_safe=0");
+            g_worker_exit_code.store(1, std::memory_order_release);
+            g_worker_finished.store(true, std::memory_order_release);
             ExitThread(1);
         }
     }
     cmm::StopCallbackWatchdog();
     if (!cmm::hook::ManagedHookManager::Instance().Shutdown()) {
         cmm::LogError("managed_hooks_shutdown_failed=1; self_pin_retained=1");
+        g_worker_exit_code.store(1, std::memory_order_release);
+        g_worker_finished.store(true, std::memory_order_release);
         ExitThread(1);
     }
     cmm::scanner::ResetScannerCaches();
     cmm::ModLogStore::Instance().Shutdown();
+    cmm::ShutdownLoadedModuleLog();
     cmm::UninstallCrashHandler();
     cmm::ShutdownLog();
-    // 释放固定的模块句柄并退出线程，防止工作线程运行期间 DLL 被卸载
-    // Release the pinned module handle and exit the thread so the DLL is not unloaded while the worker runs
-    FreeLibraryAndExitThread(static_cast<HMODULE>(pinned_module), 0);
+    // 与 CrimsonRoute 对齐：在线程内发布完成状态，自保持引用由显式关闭入口释放
+    // Align with CrimsonRoute: publish completion on the worker and release the self-pin from the explicit close path
+    g_worker_exit_code.store(0, std::memory_order_release);
+    g_worker_finished.store(true, std::memory_order_release);
+    return 0;
 }
 
 } // 匿名命名空间在此结束
 // English: end of anonymous namespace
 
-// 导出的关闭接口：通知工作线程停止并等待它退出
-// Exported shutdown API: signal the worker thread to stop and wait for it to exit
+// 导出的关闭接口：按 CrimsonRoute 限时热关闭协议等待初始化线程，成功后才释放自保持引用
+// Exported close interface: wait for the initialization thread under the CrimsonRoute bounded shutdown protocol, then release the self-pin
 extern "C" CRIMSON_HOST_API void CrimsonModMenu_Shutdown() {
-    HANDLE worker = nullptr;
-    if (g_worker && DuplicateHandle(GetCurrentProcess(), g_worker, GetCurrentProcess(), &worker, SYNCHRONIZE, FALSE, 0)) {
-        if (SetEvent(g_stop_event)) WaitForSingleObject(worker, INFINITE);
-        CloseHandle(worker);
+    if (g_stop_event) SetEvent(g_stop_event);
+    const HANDLE worker = g_worker;
+    if (worker && WaitForSingleObject(worker, 30000) == WAIT_OBJECT_0) {
+        const bool safe =
+            g_worker_finished.load(std::memory_order_acquire) &&
+            g_worker_exit_code.load(std::memory_order_acquire) == 0;
+        if (safe) {
+            CloseHandle(g_worker);
+            g_worker = nullptr;
+            if (g_stop_event) {
+                CloseHandle(g_stop_event);
+                g_stop_event = nullptr;
+            }
+            if (g_save_event) {
+                CloseHandle(g_save_event);
+                g_save_event = nullptr;
+            }
+            if (g_self_pin_module) {
+                FreeLibrary(g_self_pin_module);
+                g_self_pin_module = nullptr;
+            }
+        }
     }
 }
 
-// DLL 入口：进程附加时创建事件并启动工作线程；进程分离时清理句柄
-// DLL entry point: on process attach create events and start the worker thread; on detach clean up the handles
+// DLL 入口：只在线程外安装钩子和释放资源，对齐 CrimsonRoute 的加载器锁安全生命周期
+// DLL entry point: perform hooking and resource release outside the loader lock, following CrimsonRoute's loader-safe lifecycle
 BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID reserved) {
     // 进程附加：保存模块句柄、禁用线程库调用，并创建停止/保存事件
     // Process attach: store the module handle, disable thread-library calls, and create the stop/save events
     if (reason == DLL_PROCESS_ATTACH) {
-        // 跳过崩溃上报子进程（如 crashpad_handler.exe），仅在游戏主进程初始化
-        // Skip crash-reporting helper processes (e.g. crashpad_handler.exe); only initialize in the host game process
-        wchar_t exePath[MAX_PATH]{};
-        if (GetModuleFileNameW(nullptr, exePath, MAX_PATH) > 0) {
-            const wchar_t* slash = wcsrchr(exePath, L'\\');
-            const wchar_t* exeName = slash ? (slash + 1) : exePath;
-            if (_wcsicmp(exeName, L"crashpad_handler.exe") == 0) {
-                return TRUE;
-            }
-        }
         g_self_module = module;
         DisableThreadLibraryCalls(module);
+        g_worker_finished.store(false, std::memory_order_release);
+        g_worker_exit_code.store(1, std::memory_order_release);
         g_stop_event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
         g_save_event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
         // 事件创建失败：清理已创建的句柄并返回 FALSE，拒绝加载本 DLL
@@ -2237,34 +2274,43 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID reserved) {
             if (g_save_event) CloseHandle(g_save_event);
             return FALSE;
         }
-        // 固定模块引用计数，防止工作线程运行期间 DLL 被卸载
-        // Pin the module reference count so the DLL is not unloaded while the worker thread runs
-        HMODULE pin = nullptr;
-        // 通过 RunMenu 函数地址锁定本模块；失败则拒绝加载
-        // Pin this module via the address of RunMenu; refuse loading if that fails
-        if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
-                                reinterpret_cast<LPCWSTR>(&RunMenu), &pin)) {
+        // 与 CrimsonRoute 相同，通过 DllMain 地址取得能够明确释放的自保持引用
+        // Match CrimsonRoute by taking an explicitly releasable self-pin through the DllMain address
+        g_self_pin_module = nullptr;
+        HMODULE pinned = nullptr;
+        if (!GetModuleHandleExW(
+                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                reinterpret_cast<LPCWSTR>(&DllMain), &pinned) || !pinned) {
             CloseHandle(g_stop_event);
             CloseHandle(g_save_event);
+            g_stop_event = nullptr;
+            g_save_event = nullptr;
             return FALSE;
         }
-        // 创建后台工作线程，执行 RunMenu
-        // Create the background worker thread that runs RunMenu
-        g_worker = CreateThread(nullptr, 0, RunMenu, pin, 0, nullptr);
-        // 线程创建失败：清理句柄并拒绝加载
-        // Thread creation failed: clean up the handles and refuse loading
+        g_self_pin_module = pinned;
+        // DllMain 只创建初始化线程；MinHook、绘制和卸载均不在加载器锁内执行
+        // DllMain creates only the initialization thread; MinHook, drawing and unloading never run under the loader lock
+        g_worker = CreateThread(nullptr, 0, RunMenu, nullptr, 0, nullptr);
+        // 线程创建失败时保留已取得的引用，避免在加载器锁内递归卸载当前代码
+        // If thread creation fails, retain the acquired pin instead of recursively unloading current code under the loader lock
         if (!g_worker) {
-            FreeLibrary(pin);
             CloseHandle(g_stop_event);
             CloseHandle(g_save_event);
+            g_stop_event = nullptr;
+            g_save_event = nullptr;
+            g_worker_exit_code.store(1, std::memory_order_release);
+            g_worker_finished.store(true, std::memory_order_release);
             return FALSE;
         }
-    // 进程分离（且不是进程终止）时：关闭工作线程与事件句柄
-    // On process detach (not process termination): close the worker thread and event handles
-    } else if (reason == DLL_PROCESS_DETACH && !reserved && g_worker) {
-        CloseHandle(g_worker);
-        CloseHandle(g_stop_event);
-        CloseHandle(g_save_event);
+    // 进程分离只设置停止信号；显式关闭入口负责卸载、排空和释放 GPU 资源
+    // Process detach only sets the stop signal; the explicit close entry handles unhooking, draining and GPU release
+    } else if (reason == DLL_PROCESS_DETACH) {
+        if (g_stop_event) SetEvent(g_stop_event);
+        if (reserved == nullptr && g_worker &&
+            g_worker_finished.load(std::memory_order_acquire)) {
+            CloseHandle(g_worker);
+            g_worker = nullptr;
+        }
     }
     return TRUE;
 }

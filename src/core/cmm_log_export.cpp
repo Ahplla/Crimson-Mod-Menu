@@ -1,5 +1,6 @@
 #include "cmm_log_export.h"
 #include "cmm_log.h"
+#include "cmm_loaded_modules.h"
 #include "cmm_mod_log.h"
 
 #include <miniz.h>
@@ -149,6 +150,9 @@ LogExportResult ExportSupportLogs(HMODULE module) {
     // Flush host logs and all managed mod logs before archiving so the newest entries are included.
     FlushLog();
     ModLogStore::Instance().FlushAll();
+    // 导出时唤醒模块写线程，避免档案漏掉最近的加载记录
+    // Wake the module writer during export so the archive includes the latest load records
+    DrainLoadedModuleEvents();
 
     SYSTEMTIME utc{};
     GetSystemTime(&utc);
