@@ -21,6 +21,7 @@ add_executable(cmm_unit_tests
     test_api_versions.cpp
     test_sdk_compat.cpp
     test_sdk_compat_ansi.cpp
+    test_sdk_app.cpp
     test_game_fonts.cpp
     test_ui_audio.cpp
     test_dialogs.cpp

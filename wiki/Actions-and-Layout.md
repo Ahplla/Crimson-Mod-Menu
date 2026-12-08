@@ -1,10 +1,10 @@
 # Actions and layout
 
-Mods can put frequently used page actions in the bottom keyguide bar, attach icons to ordinary rows and display standalone buttons as wide rows with a description underneath. These operations share CrimsonModMenuApiV1 with every other feature. Check each required member with CRIMSON_API_HAS after connecting, and retain ordinary controls when a capability is unavailable.
+Mods can put frequently used page actions in the bottom keyguide bar, give tabs custom save flows, attach icons to ordinary rows, and display standalone buttons as wide rows with a description underneath. These operations share CrimsonModMenuApiV1 with every other feature.
 
 ## Page actions
 
-set_tab_actions accepts mod_id, tab_key, actions, and count. Register the mod first. The host copies all entries and strings before returning. Each call replaces the tab's complete action list, and count zero clears it. A tab accepts up to four actions.
+set_tab_actions accepts mod_id, tab_key, actions, and count. Register the mod first. Each call replaces the tab's complete action list, up to four actions, and count zero clears it.
 
 | CrimsonTabAction field | Meaning |
 | --- | --- |
@@ -14,27 +14,93 @@ set_tab_actions accepts mod_id, tab_key, actions, and count. Register the mod fi
 | gamepad_button | One XInput digital button bit, or zero to omit the gamepad binding |
 | enabled | Zero hides and disables the action; nonzero enables it |
 
-Each entry needs at least one binding. Keys, keyboard bindings, and gamepad bindings must be unique within the list. Directional arrows, W, A, S, D, gamepad directions, and F5 are reserved. A custom Back action must bind both Escape and gamepad B together. Other supported gamepad bindings are A, X, Y, Start, View, the shoulder buttons, and the stick buttons. Analog triggers and chords are outside this interface. Keyboard actions require an unmodified key press. An action that conflicts with the currently configured menu toggle is temporarily unavailable.
+Each entry needs at least one unique binding. Directional arrows, W, A, S, D, gamepad directions, and F5 are reserved. A custom Back action must bind both Escape and gamepad B together. Registering an enabled action on Space, gamepad A, or gamepad Start transfers saving ownership for that tab from the menu to your mod.
 
-The bar uses the active input device's icons, including the selected controller icon style. Buttons can also be clicked. Long bars wrap onto additional lines and leave room for scrolling content. A mod action registered on a key or button that the menu already uses takes priority: the built-in action is suppressed for that press, so navigation keys, Delete, T, R, V, H, Space, F, the shoulder tabs, and the face buttons can all be reassigned by the active tab. Escape is the single exception and always performs Back. When A has a custom action, X remains available to activate the selected row.
+<!-- sdk-tabs:start -->
 
-Registering an enabled action on Space, gamepad A, or gamepad Start gives that tab ownership of saving. Its standard Save and Reset prompts and inputs are disabled on both devices, so an editor with its own draft and save action cannot accidentally invoke the host's defaults. The mod may still register its own Reset action explicitly. Disabling or removing the custom Save action restores normal host behavior.
+#### Latest C++ SDK (Recommended)
 
-Actions run once per press. Text editing, key recording, searches, file pickers, confirmation dialogs, and custom pages pause page actions. Escape and B normally navigate back; a registered Back action can instead return from a mod's detail view to its list. Keep that return action available whenever the mod enters such a view.
+```cpp
+// Attach custom keyguide actions (up to 4) directly on a TabBuilder.
+void AddTabBarActions(crimson::App& app) {
+    app.Tab("Locations", "Locations")
+       .Action("RefreshList", "Refresh", VK_F6, XINPUT_GAMEPAD_X, [&app]() {
+           app.Refresh("Locations");
+       })
+       .Action("DeleteLoc", "Delete", VK_DELETE, XINPUT_GAMEPAD_Y, [&app]() {
+           app.Toast("Deleted selection.");
+       });
+}
+```
 
-A return value of 1 means the list was accepted. Zero means invalid arguments or an unregistered mod. Action lists survive tab refreshes and are removed when the mod unregisters. Update the list when the language or page context changes. The host verifies that the tab and action still exist before dispatching its callback.
+#### Legacy 1.1.0 C++ SDK
+
+```cpp
+void AddTabBarActionsLegacy(const crimson::Mod& mod) {
+    const CrimsonTabAction actions[] = {
+        { "RefreshList", "Refresh", VK_F6, XINPUT_GAMEPAD_X, 1 },
+        { "DeleteLoc", "Delete", VK_DELETE, XINPUT_GAMEPAD_Y, 1 },
+    };
+    mod.SetTabActions("Locations", actions, 2);
+}
+```
+
+#### C API
+
+```c
+void AddTabBarActionsC(const CrimsonModMenuApiV1* api) {
+    if (!api || !CRIMSON_API_HAS(*api, set_tab_actions)) return;
+    const CrimsonTabAction actions[] = {
+        { "RefreshList", "Refresh", VK_F6, XINPUT_GAMEPAD_X, 1 },
+        { "DeleteLoc", "Delete", VK_DELETE, XINPUT_GAMEPAD_Y, 1 },
+    };
+    api->set_tab_actions("example_mod", "Locations", actions, 2);
+}
+```
+
+<!-- sdk-tabs:end -->
 
 ## Tabs managed by the mod
 
-set_tab_managed accepts mod_id, tab_key, and managed. A nonzero managed value declares that the mod owns that tab's editing, persistence, and confirmation flow. Zero restores normal host management. Register this policy immediately after mod registration, before the player edits the tab.
+set_tab_managed declares that the mod owns a tab's editing, persistence, and confirmation flow. Values still reach change callbacks normally, while host auto-save, unsaved markers, default Save or Reset guides, host export, and Discard skip the tab. Use this for search filters, browsers, or custom editors.
 
-Values still update and reach on_setting_changed normally. They do not mark the mod as having unsaved host settings, trigger automatic saving, or enter the host's configuration export. The tab has no default Save or Reset controls or keyboard actions; its registered actions remain available. Host reset and discard operations skip managed tabs. Use this for search filters, location browsers, and editors with their own Save, Delete, and Back actions.
+<!-- sdk-tabs:start -->
 
-The host copies the policy by tab identity, retains it through content refreshes and delayed tab loading, and removes it on unregister. A return value of 1 means the policy was accepted. Zero means invalid identifiers or an unregistered mod. Changing the policy does not erase an existing unsaved flag or changes on other tabs. A mod that enables the policy after editing must resolve those earlier changes through the normal save or discard flow.
+#### Latest C++ SDK (Recommended)
 
-## Wide action rows and descriptions
+```cpp
+// Mark a live search or browser tab as managed by the mod so host Save/Discard skip it.
+void ConfigureBrowserTab(crimson::App& app, crimson::Setting<std::string>& searchQuery) {
+    app.Tab("Browser", "Preset Browser")
+       .Managed(true)
+       .Section("Search", "Search")
+       .Text("Query", "Filter presets", searchQuery, 64);
+}
+```
 
-set_item_presentation accepts mod_id, tab_key, item_key, and a presentation bit mask. Set the presentation after registration, including before the item is first loaded.
+#### Legacy 1.1.0 C++ SDK
+
+```cpp
+void ConfigureBrowserTabLegacy(crimson::Mod& mod) {
+    mod.SetTabManaged("Browser", true);
+}
+```
+
+#### C API
+
+```c
+void ConfigureBrowserTabC(const CrimsonModMenuApiV1* api) {
+    if (api && CRIMSON_API_HAS(*api, set_tab_managed)) {
+        api->set_tab_managed("example_mod", "Browser", 1);
+    }
+}
+```
+
+<!-- sdk-tabs:end -->
+
+## Wide action rows & descriptions
+
+set_item_presentation changes how a setting row lays out its title, action area, and description.
 
 | Flag | Value | Result |
 | --- | --- | --- |
@@ -42,15 +108,48 @@ set_item_presentation accepts mod_id, tab_key, item_key, and a presentation bit 
 | CRIMSON_PRESENTATION_ACTION_ROW | 1 | A BUTTON uses the full row width with no separate right side button |
 | CRIMSON_PRESENTATION_DESCRIPTION_BELOW | 2 | Displays the item's description beneath its title |
 
-Combine flags 1 and 2 for a list entry containing a name and useful context, such as a location's category, distance, or status. Titles and descriptions wrap, and the row expands to fit the actual text. Whole row buttons retain their normal activation, read only state, and confirmation behavior. Other controls retain their usual interactive area. Use the existing section controls to organize forms into collapsible groups.
+Combine flags 1 and 2 for directory or list entries carrying a name plus context underneath.
 
-A return value of 1 means the override was accepted; zero means invalid arguments or an unregistered mod. Overrides survive content refreshes and are removed on unregister. Pass zero for old item keys when replacing dynamically generated entries, so obsolete overrides do not accumulate.
+<!-- sdk-tabs:start -->
+
+#### Latest C++ SDK (Recommended)
+
+```cpp
+// Render a button as a full-width list entry with wrapped subtitle underneath.
+void AddWideLocationEntry(crimson::App::SectionBuilder& sec) {
+    sec.Button("Loc0", "Harbor Overlook", "Teleport", [] { /* teleport */ })
+       .Description("Region: Coastline   Distance: 420 m")
+       .Presentation(CRIMSON_PRESENTATION_ACTION_ROW | CRIMSON_PRESENTATION_DESCRIPTION_BELOW);
+}
+```
+
+#### Legacy 1.1.0 C++ SDK
+
+```cpp
+void ApplyWideRowStyleLegacy(const crimson::Mod& mod) {
+    mod.SetItemPresentation(
+        "Locations", "Loc0",
+        CRIMSON_PRESENTATION_ACTION_ROW | CRIMSON_PRESENTATION_DESCRIPTION_BELOW);
+}
+```
+
+#### C API
+
+```c
+void ApplyWideRowStyleC(const CrimsonModMenuApiV1* api) {
+    if (api && CRIMSON_API_HAS(*api, set_item_presentation)) {
+        api->set_item_presentation(
+            "example_mod", "Locations", "Loc0",
+            CRIMSON_PRESENTATION_ACTION_ROW | CRIMSON_PRESENTATION_DESCRIPTION_BELOW);
+    }
+}
+```
+
+<!-- sdk-tabs:end -->
 
 ## Leading row icons
 
-set_item_icon attaches an image to an ordinary setting row by mod_id, tab_key and item_key. Check CRIMSON_API_HAS(api, set_item_icon), then call the member after registering the mod. An older host without this member continues to show the ordinary text row.
-
-Pass a CrimsonItemIcon descriptor to set or replace the image, or a null descriptor to clear it. The function copies the pixels before returning. It returns 1 when accepted and 0 for invalid arguments, an unregistered mod or a resource limit. A rejected update retains the previous icon. The mod owns the input buffer and can release it after the call returns. Its memory must remain readable and unchanged throughout the call.
+set_item_icon attaches an RGBA8 icon (1 through 256 pixels per side) to an ordinary row by mod_id, tab_key, and item_key. Pass a null descriptor to clear it. Each mod may retain up to 4,096 icon identities and 32 MiB of decoded pixel storage.
 
 | CrimsonItemIcon field | Required value |
 | --- | --- |
@@ -60,44 +159,45 @@ Pass a CrimsonItemIcon descriptor to set or replace the image, or a null descrip
 | pixels_rgba8 | Top to bottom RGBA8 pixels with straight alpha |
 | byte_count | Readable buffer size, at least (height − 1) × stride_bytes + width × 4 |
 
-Each mod can retain up to 4,096 icon identities and 32 MiB of image storage. Each image counts as width × height × 8 bytes toward that storage limit. Clear obsolete keys when changing a dynamic list. Reusing the same identity replaces its image; an identical image leaves the current presentation intact.
+<!-- sdk-tabs:start -->
 
-Icons use the file browser's leading image placement and shadow: a 25 pixel left inset, a 27 pixel image slot, a 15 pixel gap before text and a shadow displaced by 2 pixels. Images preserve their aspect ratio, original colors and transparency. These dimensions follow the menu's normal screen scaling. The title and any description reserve the icon space and wrap to fit. Icons stay in the same ordinary row as the existing control, including wide action rows. Section headings, long text, tables, custom rows and generated child rows retain their own layouts.
-
-Publish icons from a worker when preparing a page, before or after its content is loaded. Assignments survive content refreshes and language changes, and are cleared when the mod unregisters or replaces its registration. The mod remains responsible for decoding its images and for selecting stable item keys. Keep the ordinary row label meaningful when an icon is missing.
-
-This helper publishes a decoded image after the mod has connected and registered. Keep setIcon null when the table member is absent.
+#### Latest C++ SDK (Recommended)
 
 ```cpp
-struct IconPublisher {
-    CrimsonModMenuSetItemIconFn setIcon = nullptr;
-
-    bool Publish(const char* itemKey, const uint8_t* rgba,
-                 uint32_t width, uint32_t height, uint32_t stride,
-                 uint64_t readableBytes) const {
-        if (!setIcon) return true;
-        CrimsonItemIcon image{};
-        image.struct_size = sizeof(image);
-        image.width = width;
-        image.height = height;
-        image.stride_bytes = stride;
-        image.pixels_rgba8 = rgba;
-        image.byte_count = readableBytes;
-        return setIcon("example_locations", "locations", itemKey, &image) != 0;
-    }
-
-    bool Remove(const char* itemKey) const {
-        return !setIcon || setIcon("example_locations", "locations", itemKey, nullptr) != 0;
-    }
-};
+// Attach an RGBA8 icon inline; empty vector clears any prior icon on Start.
+void AddIconRow(crimson::App::SectionBuilder& sec, std::vector<uint8_t> rgba, uint32_t w, uint32_t h) {
+    sec.Button("Loc0", "Harbor Overlook", "Open", [] {})
+       .Icon(w, h, std::move(rgba));
+}
 ```
 
-Set setIcon to api.set_item_icon after CRIMSON_API_HAS(api, set_item_icon) succeeds. Keep decoded image buffers in the mod's owned page model until Publish returns. Handle a false result by retaining the ordinary row and recording a bounded error outside rendering. In on_button_clicked, use the row's item key to select the location; the icon does not add a separate callback. Load location data before publishing, save it on the mod's worker after explicit edits, and remove keys for deleted entries. Stop workers and unregister before releasing callback state or the host module. Icon metadata itself is presentation state and is published again on the next registration.
+#### Legacy 1.1.0 C++ SDK
+
+```cpp
+void AttachRowIconLegacy(const crimson::Mod& mod, const uint8_t* rgba, uint32_t w, uint32_t h) {
+    CrimsonItemIcon icon{};
+    icon.struct_size = sizeof(icon);
+    icon.width = w;
+    icon.height = h;
+    icon.stride_bytes = w * 4u;
+    icon.pixels_rgba8 = rgba;
+    icon.byte_count = static_cast<uint64_t>(w) * h * 4u;
+    mod.SetItemIcon("Locations", "Loc0", &icon);
+}
+```
+
+#### C API
+
+```c
+void AttachRowIconC(const CrimsonModMenuApiV1* api, const uint8_t* rgba, uint32_t w, uint32_t h) {
+    if (!api || !CRIMSON_API_HAS(*api, set_item_icon)) return;
+    CrimsonItemIcon icon = { sizeof(icon), w, h, w * 4u, rgba, (uint64_t)w * h * 4u };
+    api->set_item_icon("example_mod", "Locations", "Loc0", &icon);
+}
+```
+
+<!-- sdk-tabs:end -->
 
 ## Integration responsibilities
 
-Load the mod's configuration before publishing its pages. Keep an owned model for the current browsing or editing view. In on_button_clicked, copy the tab and action keys before returning if another thread will handle the operation. The callback must stay short; queue file work and configuration persistence to a worker. Save explicitly when the player's chosen action calls for it, and republish the resulting view and actions after completion.
-
-For example, a location list can register New, Previous, Next, and Refresh, with ordinary wide rows opening each location. Its editor can replace those with Save, Delete, and Back. Delete can use the existing confirmation dialog API before changing data. The callback distinguishes these operations by their stable action keys, while labels can change with the language.
-
-Keep the host module loaded while calling these operations. Stop worker updates before unregistering the mod, and keep callback state alive until unregister has completed. An unavailable capability should leave the mod operable through its ordinary controls.
+Keep callbacks short, queue file or network work to background workers, use stable item keys across languages, and clear obsolete dynamic icon or presentation keys when regenerating lists.

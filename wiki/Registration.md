@@ -8,19 +8,68 @@ register_mod accepts a CrimsonModRegistration descriptor and returns 1 when acce
 | --- | --- | --- |
 | abi_version | uint32_t | Set to CRIMSON_MOD_SETTINGS_ABI_VERSION, equal to 1 |
 | struct_size | uint32_t | Set to sizeof(CrimsonModRegistration) |
-| mod_id | const char* | Stable, unique identity using 1 to 80 ASCII letters, digits, underscores, or hyphens |
-| fallback_name | const char* | Display name used before localized metadata is available; a null pointer uses mod_id |
-| mod_version | const char* | The participating mod's version string |
+| mod_id | const char* | Stable unique identity, 1 to 80 ASCII letters, digits, underscores, or hyphens |
+| fallback_name | const char* | Display name before metadata queries run; null falls back to mod_id |
+| mod_version | const char* | Participating mod version string |
 | mod_author | const char* | Author or team display name |
-| has_homepage | uint8_t | Leave at 0 (default) to hide the synthetic homepage tab and keep only the mod's own tabs; set to 1 only when opting in to the built-in homepage tab |
+| has_homepage | uint8_t | Leave 0 to keep only the mod's own tabs; set 1 to include synthetic homepage tab |
 | reserved | Three bytes | Initialize to zero |
-| user_data | void* | Mod owned state passed to the registration callbacks |
+| user_data | void* | Mod owned state passed to registration callbacks |
 
-Use mod_id as a persistent identifier across language and product updates. A second registration with the same mod_id replaces the registration. Independent item handlers are retained during replacement; initialize the new descriptor with every registration callback the mod requires.
+Use mod_id as a persistent identifier across language and version updates.
 
-## Query callbacks
+<!-- sdk-tabs:start -->
 
-Query callbacks receive the active lang_code and user_data. They return a positive integer on success and 0 when content is unavailable. get_tab_content also receives tab_key.
+#### Latest C++ SDK (Recommended)
+
+```cpp
+// Wait cleanly for the host outside DllMain, register, and drain callbacks on Stop().
+crimson::App g_app("example_mod", "Example Mod", "1.0.0", "Author");
+
+void StartMod() {
+    if (!g_app.Start()) return;
+}
+
+void StopMod() {
+    g_app.Stop();
+}
+```
+
+#### Legacy 1.1.0 C++ SDK
+
+```cpp
+bool RegisterModLegacy(crimson::Client& client, crimson::Mod& mod) {
+    if (!client.Connect()) return false;
+    CrimsonModRegistration reg{};
+    reg.fallback_name = "Example Mod";
+    reg.mod_version = "1.0.0";
+    reg.mod_author = "Author";
+    return mod.Register(reg);
+}
+```
+
+#### C API
+
+```c
+int RegisterModC(const CrimsonModMenuApiV1* api) {
+    if (!api || !api->register_mod) return 0;
+    CrimsonModRegistration reg;
+    memset(&reg, 0, sizeof(reg));
+    reg.abi_version = CRIMSON_MOD_SETTINGS_ABI_VERSION;
+    reg.struct_size = sizeof(reg);
+    reg.mod_id = "example_mod";
+    reg.fallback_name = "Example Mod";
+    reg.mod_version = "1.0.0";
+    reg.mod_author = "Author";
+    return api->register_mod(&reg);
+}
+```
+
+<!-- sdk-tabs:end -->
+
+## Metadata, queries, & homepage
+
+Query callbacks receive lang_code and user_data and return nonzero on success. Keep returned strings and arrays valid in stable storage through the host's consumption of the response.
 
 | Registration member | Callback type | Output |
 | --- | --- | --- |
@@ -29,61 +78,132 @@ Query callbacks receive the active lang_code and user_data. They return a positi
 | get_tab_content | CrimsonModGetTabContentFn | CrimsonModTabContent through out_content |
 | get_homepage | CrimsonModGetHomepageFn | CrimsonModHomepage through out_homepage |
 
-The menu requests content on demand and retains its own copies. Keep response strings, arrays, and nested descriptors in stable storage through the host's consumption of the response. Mod owned storage that remains valid until the next query is suitable. Ordinary local variables with automatic lifetime are unsuitable backing storage for returned pointers.
-
-## Metadata and homepage
-
 | Type | Field | Meaning |
 | --- | --- | --- |
 | CrimsonModInfo | mod_name | Localized name shown in the mod list |
 | CrimsonModInfo | mod_description | Localized introduction |
 | CrimsonModHomepage | title | Homepage title |
 | CrimsonModHomepage | summary | Main introduction text |
-| CrimsonModHomepage | author | Optional author display |
-| CrimsonModHomepage | version | Optional version display |
-| CrimsonModHomepage | url | Full HTTP or HTTPS address with a host; null or empty keeps the homepage within the menu |
+| CrimsonModHomepage | url | Optional HTTP or HTTPS URL enabling the Mod Page action |
 
-Provide get_homepage and a valid url to show the localized Mod Page action, which opens the player's default browser. By default (when has_homepage is omitted or 0), the synthetic homepage tab stays hidden. Set has_homepage to 1 only if the mod explicitly opts in to the built-in introduction tab; the field remains supported for backward compatibility. Hosts that require has_homepage to be 1 show external links only with the introduction tab.
+<!-- sdk-tabs:start -->
 
-## Event callbacks
+#### Latest C++ SDK (Recommended)
 
-All callbacks in this table return void except on_custom_row_input, whose result indicates whether the event was consumed.
+```cpp
+// Supply localized mod metadata and optional homepage summary directly on App.
+void ConfigureMetadata(crimson::App& app) {
+    app.Description("Example mod description.")
+       .LocalizedInfo("ger", "Beispiel-Mod", "Lokalisierte Beschreibung.")
+       .Homepage("https://example.com/", "Overview", "Introduction summary.");
+}
+```
 
-| Member | Callback type | Arguments before user_data | Purpose |
-| --- | --- | --- | --- |
-| on_setting_changed | CrimsonModOnSettingChangedFn | tab_key, item_key, new_value | Apply a changed value to mod state |
-| on_item_activated | CrimsonModOnItemActivatedFn | tab_key, item_key | Handle row activation |
-| on_button_clicked | CrimsonModOnButtonClickedFn | tab_key, item_key | Perform a button action |
-| reset_defaults | CrimsonModResetDefaultsFn | tab_key | Restore one tab, or all tabs when tab_key is null |
-| on_save_config | CrimsonModSaveConfigFn | entries, entry_count | Persist the supplied settings snapshot |
-| on_custom_row_enter | CrimsonModCustomRowEnterFn | tab_key, item_key | Enter an interactive custom row |
-| on_custom_row_exit | CrimsonModCustomRowExitFn | tab_key, item_key | Leave an interactive custom row |
-| on_custom_row_render | CrimsonModCustomRowRenderFn | tab_key, item_key, ctx | Draw within the supplied row region |
-| on_custom_row_input | CrimsonModCustomRowInputFn | tab_key, item_key, ev | Consume input with a nonzero result, or return 0 for host handling |
+#### Legacy 1.1.0 C++ SDK
 
-Registration callbacks are optional according to the features a mod supplies. A settings integration typically supplies get_tabs, get_tab_content, on_setting_changed, and on_save_config. A custom page integration can register identity and page callbacks independently of ordinary settings content.
+```cpp
+static int GetModInfoLegacy(const char*, CrimsonModInfo* out, void*) {
+    if (!out) return 0;
+    *out = { "Example Mod", "Example mod description." };
+    return 1;
+}
 
-## Independent item handlers
+static int GetTabsLegacy(const char*, CrimsonModTabList* out, void*) {
+    static const CrimsonModTabDescriptor kTabs[] = { { "General", "General" } };
+    if (!out) return 0;
+    *out = { kTabs, 1 };
+    return 1;
+}
+```
 
-set_item_callbacks accepts mod_id, item_key, and a CrimsonItemCallbacks pointer. It returns 1 for an accepted update and 0 when the request cannot be applied.
+#### C API
 
-| CrimsonItemCallbacks field | Meaning |
-| --- | --- |
-| on_button | CrimsonModButtonCallbackFn receiving mod_id, item_key, and button_user_data |
-| button_user_data | State owned by the button handler |
-| on_activated | CrimsonModItemActivatedFn receiving mod_id, tab_key, item_key, and activated_user_data |
-| activated_user_data | State owned by the activation handler |
+```c
+static int GetModInfoC(const char* lang, CrimsonModInfo* out, void* user) {
+    (void)lang; (void)user;
+    if (!out) return 0;
+    out->mod_name = "Example Mod";
+    out->mod_description = "Example mod description.";
+    return 1;
+}
 
-Each call replaces the pair of independent handlers. A null descriptor clears the pair. These handlers are associated with item_key throughout the mod, so use distinct item keys across tabs when assigning independent behavior.
+static int GetTabsC(const char* lang, CrimsonModTabList* out, void* user) {
+    static const CrimsonModTabDescriptor kTabs[] = { { "General", "General" } };
+    (void)lang; (void)user;
+    if (!out) return 0;
+    out->tabs = kTabs;
+    out->tab_count = 1;
+    return 1;
+}
+```
 
-Independent handlers supplement registration callbacks. Button handling calls the registration's on_button_clicked before the independent on_button handler. A button can also produce activation and a CRIMSON_VALUE_NONE setting notification. Choose a single action callback for the gameplay effect so one click performs it once.
+<!-- sdk-tabs:end -->
 
-## Lifetime and threads
+## Event callbacks & independent item handlers
 
-Callbacks have a default elapsed time limit of 2000 milliseconds. A timeout disables subsequent callbacks for that mod until the game restarts. Active calls still need to return on their own. See [Callback timeouts & fault recovery](Callback-Timeouts.md) for configuration and recovery behavior.
+| Member | Arguments before user_data | Purpose |
+| --- | --- | --- |
+| on_setting_changed | tab_key, item_key, new_value | Apply a changed value to mod state |
+| on_item_activated | tab_key, item_key | Handle row activation |
+| on_button_clicked | tab_key, item_key | Perform a button action |
+| reset_defaults | tab_key | Restore one tab, or all tabs when tab_key is null |
+| on_save_config | entries, entry_count | Persist supplied settings snapshot |
+| on_custom_row_enter, exit, render, input | tab_key, item_key, payload | Interactive custom row callbacks |
 
-Keep callback functions and their user_data valid throughout registration and while callbacks are active. Treat values delivered to an event callback as borrowed for that call, and copy data needed afterward.
+set_item_callbacks attaches per-key handlers (on_button and on_activated) independently of tab registration. When using the Latest C++ SDK, chain .OnClick or .OnChange directly on individual items. Choose a single handler per user action so one click never duplicates the effect.
 
-Perform drawing and editor operations in host render callbacks. Registration, refresh requests, and other management operations can originate on workers. Synchronize mod state shared between callbacks and worker tasks.
+<!-- sdk-tabs:start -->
 
-unregister_mod removes the registration and its overlay, custom page, dialog, and visible item state. Perform feature cleanup while callbacks and render access are available, then unregister and finish active work before releasing the mod.
+#### Latest C++ SDK (Recommended)
+
+```cpp
+// Attach per-item action and change handlers safely using lambdas.
+void WireItemCallbacks(crimson::App& app, crimson::Setting<bool>& enabled) {
+    auto sec = app.Tab("General", "General").Section("Main", "Main");
+    sec.Toggle("Enabled", "Enable feature", enabled)
+       .OnBoolChange([&app](bool value) {
+           app.LogInfo(value ? "Enabled" : "Disabled");
+       });
+    sec.Button("RunScan", "Scan now", "Scan", [&app]() {
+        app.Toast("Scan started.");
+    });
+}
+```
+
+#### Legacy 1.1.0 C++ SDK
+
+```cpp
+static void OnRunScanButton(const char*, const char*, void* user) {
+    auto* mod = static_cast<crimson::Mod*>(user);
+    if (mod) mod->ShowToast("Scan started.");
+}
+
+void AttachItemHandlersLegacy(crimson::Mod& mod) {
+    CrimsonItemCallbacks cb{};
+    cb.on_button = &OnRunScanButton;
+    cb.button_user_data = &mod;
+    mod.SetItemCallbacks("RunScan", &cb);
+}
+```
+
+#### C API
+
+```c
+static void OnRunScanButtonC(const char* mod_id, const char* item_key, void* user) {
+    (void)mod_id; (void)item_key; (void)user;
+    // Perform action once when RunScan is clicked.
+}
+
+void AttachItemHandlersC(const CrimsonModMenuApiV1* api) {
+    if (!api || !api->set_item_callbacks) return;
+    CrimsonItemCallbacks cb = {0};
+    cb.on_button = OnRunScanButtonC;
+    api->set_item_callbacks("example_mod", "RunScan", &cb);
+}
+```
+
+<!-- sdk-tabs:end -->
+
+## Lifetime & threads
+
+Callbacks run under a 2000 millisecond default timeout watchdog; keep handlers fast and offload file or network I O to workers. Never wait inside a callback for an unregistering thread. unregister_mod removes active overlays, custom pages, dialogs, and visible state; finish active workers before unloading. See [Callback timeouts](Callback-Timeouts.md) and [Safety](Safety.md).

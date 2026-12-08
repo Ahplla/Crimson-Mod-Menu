@@ -1,6 +1,6 @@
 # API Index
 
-On Windows x64, the current v1 table is 792 bytes and contains api_version, struct_size, and 98 operations. The original 200 byte prefix remains supported. [Versions](Versions.md#compatible-table-prefixes) lists the appended members and their size boundaries. Return values of int generally use 1 for success and 0 for an unsuccessful request. State queries, text sizes, handles, and bitmasks have the specific meanings listed here.
+On Windows x64, the current v1 table is 960 bytes and contains api_version, struct_size, and 119 operations. The original 200 byte prefix remains supported. [Versions](Versions.md#compatible-table-prefixes) lists the appended members and their size boundaries. Return values of int generally use 1 for success and 0 for an unsuccessful request. State queries, text sizes, handles, and bitmasks have the specific meanings listed here.
 
 ## Function table
 
@@ -104,6 +104,27 @@ On Windows x64, the current v1 table is 792 bytes and contains api_version, stru
 | file_delete | int | const char* mod_id, const char* relative | Remove a file, success when it is gone afterwards |
 | file_exists | int | const char* mod_id, const char* relative | Report whether a relative path currently exists |
 | file_import_legacy | int | const char* mod_id, const char* source_path, const char* target_relative, int overwrite | Copy a legacy file into the module folder, keeping an existing target when overwrite is 0 |
+| file_copy | int | const char* mod_id, const char* source_relative, const char* target_relative, int overwrite | Copy a complete file within the mod's managed folder; see [Managed files](Managed-Files.md) |
+| ini_parse | CrimsonIniHandle | const void* data, uint32_t bytes | Parse a UTF-8, UTF-8 BOM, or UTF-16LE INI buffer into a host-managed document; 0 on failure |
+| ini_release | void | CrimsonIniHandle document | Release a handle allocated by ini_parse |
+| ini_get | int64_t | CrimsonIniHandle document, const char* section, const char* key, char* output, uint32_t capacity | Read a value from an INI document, returning required byte length including terminator or -1 |
+| ini_visit | int | CrimsonIniHandle document, CrimsonIniVisitFn visitor, void* context | Enumerate every key in an INI document |
+| ini_set | int | CrimsonIniHandle document, const char* section, const char* key, const char* value | Set or update a key inside an INI document while preserving comments |
+| ini_append | int | CrimsonIniHandle document, const char* text_utf8, uint32_t bytes | Append raw INI text to a document handle |
+| ini_copy_text | int64_t | CrimsonIniHandle document, char* output, uint32_t capacity | Serialize an INI document back to UTF-8 |
+| ini_update | int | const char* mod_id, const char* relative, const char* template_utf8, uint32_t template_bytes, CrimsonIniUpdateFn update, void* context | Perform a comment-preserving transactional INI update with atomic replacement |
+| memory_is_readable | int | const void* address, size_t bytes | Check whether an address range is committed and readable |
+| memory_is_executable | int | const void* address | Check whether an address resides in an executable memory page |
+| read_mod_log | int | const char* mod_id, const char* file_name_utf8, uint32_t max_tail_bytes, char* output, uint32_t capacity, uint32_t* out_bytes, uint64_t* out_revision | Read the tail of a mod's log on a worker thread |
+| visit_mod_logs | int | const char* mod_id, CrimsonModLogVisitFn visitor, void* context | Enumerate rotated log files owned by mod_id, newest first |
+| read_key_down | int | uint32_t virtual_key | Sample physical keyboard state bypassing menu input suppression |
+| read_gamepad | int | uint32_t controller_index, CrimsonGamepadState* state | Sample physical controller state bypassing menu input suppression |
+| memory_query | int | const void* address, CrimsonMemoryRegion* region | Query committed memory region bounds and access flags |
+| memory_read | int | const void* source, void* destination, size_t bytes | Safely copy committed memory without altering page protections |
+| windows_hook_install | void* | const char* mod_id, int32_t hook_id, void* callback, uint32_t thread_id | Install a Windows thread message or low-level input hook owned by mod_id |
+| windows_hook_remove | int | const char* mod_id, void* handle | Remove a hook created by windows_hook_install |
+| scan_imports | int | const char* module_name, CrimsonImportVisitFn visitor, void* context | Enumerate imported modules and symbols for a loaded PE64 module |
+| prepare_hook_memory | int | const char* module_name | Reserve nearby hook trampoline memory once for module_name |
 
 Use CRIMSON_API_HAS to check an operation against the returned table size before calling it. [Versions](Versions.md) explains shorter version 1 tables and ownership.
 

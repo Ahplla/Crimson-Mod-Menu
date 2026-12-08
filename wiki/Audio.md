@@ -1,12 +1,10 @@
 # Menu Audio
 
-Crimson Mod Menu includes native game UI sounds for list navigation, changing settings, tab selection, buttons, confirmations, cancellation, and opening or closing the complete menu. Sound follows the accepted interaction while animation frames stay silent. Hovering and scrolling the main settings list remain silent. Ordinary dialogs open and close silently; their confirmation, cancellation, and supported scroll actions provide feedback. Completed hold confirmations use the tick sound.
+Crimson Mod Menu includes native game UI sounds for list navigation, changing settings, tab selection, buttons, confirmations, cancellation, and opening or closing the complete menu. Menu Sound Volume controls both menu sounds and sounds requested by participating mods on a 0 through 100 scale.
 
-Menu Sound Volume controls menu sounds and sounds requested by participating mods. It accepts 0 through 100, defaults to 100, and is saved as Volume in the Audio configuration section. Zero mutes these sounds. This volume is independent of the game's volume settings. Native cue gain, pitch, and layered subtab playback are preserved; the game's live master effects and mixer settings can make its final output sound different.
+## Audio readiness
 
-## Audio operations
-
-Audio belongs to CrimsonModMenuApiV1. Connect through CrimsonModMenu_GetApi once, then check CRIMSON_API_HAS for the audio members you need. Client::HasAudio checks playback support and Client::IsAudioAvailable checks output readiness. The API and registration ABI versions remain 1.
+Audio belongs to CrimsonModMenuApiV1. Connect once, then check Client::HasAudio for playback support and Client::IsAudioAvailable for output device readiness. Device readiness can change at any time, so handle a false return without blocking the player action.
 
 | Operation | Parameters | Result |
 | --- | --- | --- |
@@ -15,13 +13,39 @@ Audio belongs to CrimsonModMenuApiV1. Connect through CrimsonModMenu_GetApi once
 | play_ui_event | const char* event_name, float volume | 1 if accepted, otherwise 0 |
 | ui_sound_event_name | uint32_t sound | Host owned read only event name, or null for an invalid sound |
 
-Sound must be a catalogue value below CRIMSON_SOUND_COUNT. Volume must be finite and within 0 through 1. It multiplies the native cue gain and Menu Sound Volume. Names are case sensitive and select the catalogue events below. The name none is an additional alias for silence. Unknown names, null names, invalid sound IDs, and invalid volumes return 0.
+<!-- sdk-tabs:start -->
 
-Acceptance means the request was accepted, not that sound has already reached a speaker. Device readiness can change after a query. A busy or unavailable output returns 0; handle that result without blocking the player's action or repeatedly retrying in the same frame. Silent cues and requests with volume zero return 1 without requiring an audio device. After a device becomes available again, future requests can resume.
+#### Latest C++ SDK (Recommended)
 
-## Catalogue
+```cpp
+// Query audio capability and device readiness through App::Client().
+bool CanPlayMenuAudio(crimson::App& app) {
+    return app.Client().HasAudio() && app.Client().IsAudioAvailable();
+}
+```
 
-All enum names use the CRIMSON_SOUND_ prefix.
+#### Legacy 1.1.0 C++ SDK
+
+```cpp
+bool CanPlayMenuAudioLegacy(crimson::Client& client) {
+    return client.HasAudio() && client.IsAudioAvailable();
+}
+```
+
+#### C API
+
+```c
+int CanPlayMenuAudioC(const CrimsonModMenuApiV1* api) {
+    if (!api || !CRIMSON_API_HAS(*api, audio_is_available)) return 0;
+    return api->audio_is_available() != 0;
+}
+```
+
+<!-- sdk-tabs:end -->
+
+## Catalogue & custom event playback
+
+All enum names use the CRIMSON_SOUND_ prefix. Volume must be finite and within 0 through 1, scaling the native cue gain and Menu Sound Volume.
 
 | Enum suffix | Native event | Intended feedback |
 | --- | --- | --- |
@@ -40,48 +64,48 @@ All enum names use the CRIMSON_SOUND_ prefix.
 | MODAL_CLOSE | ui__modal_message__close | Explicit custom feedback |
 | SILENT | ui__button__qte__mute | Intentional silence |
 
-MODAL_OPEN and MODAL_CLOSE are available for explicit mod requests. Ordinary host dialogs use their native silent opening and closing behavior.
+<!-- sdk-tabs:start -->
 
-## C++ usage
-
-Client::Connect obtains every capability through the main table. HasAudio checks playback support; IsAudioAvailable checks current output readiness. Api exposes the table. PlayUiSound accepts either a CrimsonUiSound or an event name, with an optional volume defaulting to 1.0f. PlaySound remains available for existing integrations. Custom pages and custom rows own their feedback; standard host controls already provide their own sounds.
-
-This example assumes the SDK declarations are in scope. The mod supplies its initialization, configuration, and callback lifecycle. All methods run on one mod owned thread; marshal callbacks to that thread if they arrive elsewhere.
+#### Latest C++ SDK (Recommended)
 
 ```cpp
-class ActionFeedback {
-public:
-    bool Initialize(HMODULE host, bool savedEnabled) {
-        enabled_ = savedEnabled;
-        return client_.Connect(host) && client_.HasAudio();
+// Play a catalogue sound cue or named event once after an accepted custom UI action.
+void PlayCustomFeedback(crimson::App& app, bool confirmed) {
+    if (confirmed) {
+        app.Client().PlayUiSound(CRIMSON_SOUND_CONFIRM, 0.75f);
+    } else {
+        app.Client().PlayUiSound("ui__button__click__x", 0.75f);
     }
-
-    void SetEnabled(bool enabled) { enabled_ = enabled; }
-    bool Enabled() const { return enabled_; }
-
-    bool CustomActionCompleted() const {
-        if (!enabled_) return true;
-        return client_.PlayUiSound(CRIMSON_SOUND_CONFIRM, 0.7f);
-    }
-
-    void Shutdown() { client_ = {}; }
-
-private:
-    crimson::Client client_;
-    bool enabled_ = true;
-};
+}
 ```
 
-During initialization outside DllMain, load and validate the mod's saved preference, using true if absent, and pass it to Initialize. If negotiation fails, keep the mod usable with audio disabled or retry negotiation during a later normal lifecycle step. Invoke CustomActionCompleted once after a custom action succeeds. Treat false as unavailable feedback; the completed gameplay action remains successful.
+#### Legacy 1.1.0 C++ SDK
 
-When the preference changes, call SetEnabled and persist Enabled through the mod's save handler. Write a complete temporary file beside the destination, verify the write, and replace the destination atomically. Preserve the last valid file if saving fails and report the failure through the mod's normal status mechanism.
+```cpp
+void PlayCustomFeedbackLegacy(crimson::Client& client, bool confirmed) {
+    if (confirmed) {
+        client.PlayUiSound(CRIMSON_SOUND_CONFIRM, 0.75f);
+    } else {
+        client.PlayUiSound(CRIMSON_SOUND_CANCEL, 0.75f);
+    }
+}
+```
 
-The mod owns this object and any callback user data. Keep them alive throughout every callback, and copy borrowed callback values before retaining them. Audio calls retain neither the event name nor other mod data after returning. ui_sound_event_name returns host owned storage: copy it if long term ownership is needed, and never free or modify the returned pointer.
+#### C API
 
-Before Shutdown, disable or unregister callbacks and wait for running callbacks and worker calls to finish. Then clear the client and release mod state. Concurrently clearing a table while another thread calls it is a data race; using a copied function pointer after host unload can crash. Keep the host loaded throughout every call, serialize lifecycle changes with callers, and acquire a fresh table after host reload. Never call audio initialization or playback from DllMain. Request feedback from input or action callbacks once per accepted event.
+```c
+void PlayCustomFeedbackC(const CrimsonModMenuApiV1* api, int confirmed) {
+    if (!api) return;
+    if (confirmed && CRIMSON_API_HAS(*api, play_ui_sound)) {
+        api->play_ui_sound(CRIMSON_SOUND_CONFIRM, 0.75f);
+    } else if (!confirmed && CRIMSON_API_HAS(*api, play_ui_event)) {
+        api->play_ui_event("ui__button__click__x", 0.75f);
+    }
+}
+```
 
-## Troubleshooting
+<!-- sdk-tabs:end -->
 
-If feedback is silent, check Menu Sound Volume, the Windows output device and application mixer, main table capability checks and audio_is_available. A connected host can temporarily have no usable output device. The host automatically retries device initialization. audio_is_available reports device readiness even when Menu Sound Volume is zero.
+## Ownership & troubleshooting
 
-See [Configuration](Configuration.md), [C++ helpers](Cpp.md), and [Safety](Safety.md) for related settings and lifecycle guidance.
+ui_sound_event_name returns host owned read only storage valid until host unload; never free or modify it. Request audio playback outside DllMain and stop callers before clearing the client or unloading the host. If playback is silent, check Menu Sound Volume, the Windows mixer, and audio_is_available. See [Configuration](Configuration.md) and [Safety](Safety.md).

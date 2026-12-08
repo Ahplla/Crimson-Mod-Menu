@@ -4,15 +4,7 @@ Use draw_text_utf8 or draw_text_wide for labels and informational text. Use a te
 
 ## Text drawing
 
-Both draw functions return an integer result and accept the same layout parameters. A positive result indicates a successful drawing request. The text parameter is const char* encoded as UTF 8 for draw_text_utf8, and const wchar_t* for draw_text_wide.
-
-| Parameter | Meaning |
-| --- | --- |
-| d2d1_render_target | Current target supplied by a host render callback |
-| text_utf8 or text_wide | Text to draw |
-| x, y | Top left of the text region |
-| width, height | Positive size of the region |
-| params | Optional CrimsonDrawTextParams pointer |
+Both draw functions accept the target, text string, position, bounds, and optional CrimsonDrawTextParams. A positive result indicates a successful drawing request.
 
 | CrimsonDrawTextParams field | Meaning |
 | --- | --- |
@@ -25,9 +17,60 @@ Both draw functions return an integer result and accept the same layout paramete
 
 Use [Fonts](Fonts.md) when applying a font picker choice or working directly with game font collections.
 
-## Editor operations
+<!-- sdk-tabs:start -->
 
-All editor operations belong on the host render callback thread. Interactive focus is available within custom pages and rows.
+#### Latest C++ SDK (Recommended)
+
+```cpp
+// Draw shadowed gold header text using the active game font policy.
+void DrawGoldHeader(crimson::App& app, void* d2dTarget) {
+    CrimsonColorRGBA gold = {235, 210, 145, 255};
+    CrimsonDrawTextParams params{};
+    params.font_size = 20.0f;
+    params.color = &gold;
+    params.shadowed = 1;
+    params.text_alignment = 1;
+    params.paragraph_alignment = 1;
+    app.Client().DrawOverlayText(d2dTarget, "Custom Page Ready", 40.0f, 40.0f, 320.0f, 44.0f, &params);
+}
+```
+
+#### Legacy 1.1.0 C++ SDK
+
+```cpp
+void DrawGoldHeaderLegacy(crimson::Client& client, void* d2dTarget) {
+    CrimsonColorRGBA gold = {235, 210, 145, 255};
+    CrimsonDrawTextParams params{};
+    params.font_size = 20.0f;
+    params.color = &gold;
+    params.shadowed = 1;
+    params.text_alignment = 1;
+    params.paragraph_alignment = 1;
+    client.DrawOverlayText(d2dTarget, "Custom Page Ready", 40.0f, 40.0f, 320.0f, 44.0f, &params);
+}
+```
+
+#### C API
+
+```c
+void DrawGoldHeaderC(const CrimsonModMenuApiV1* api, void* d2d_target) {
+    if (!api || !CRIMSON_API_HAS(*api, draw_text_utf8)) return;
+    CrimsonColorRGBA gold = {235, 210, 145, 255};
+    CrimsonDrawTextParams params = {0};
+    params.font_size = 20.0f;
+    params.color = &gold;
+    params.shadowed = 1;
+    params.text_alignment = 1;
+    params.paragraph_alignment = 1;
+    api->draw_text_utf8(d2d_target, "Custom Page Ready", 40.0f, 40.0f, 320.0f, 44.0f, &params);
+}
+```
+
+<!-- sdk-tabs:end -->
+
+## Editor operations & lifecycle
+
+All editor operations run on the host render callback thread. Interactive focus is available within custom pages and rows.
 
 | Function | Parameters | Result |
 | --- | --- | --- |
@@ -35,38 +78,20 @@ All editor operations belong on the host render callback thread. Interactive foc
 | destroy_text_editor | editor | Releases the handle |
 | default_text_editor_style | style | Fills a CrimsonTextEditorStyle descriptor |
 | draw_text_editor | editor, d2d1_render_target, x, y, width, height, style | Bitmask of CrimsonTextEditorResult |
-| get_text_editor_text | editor, buffer, capacity | Required UTF 8 byte count including the terminator, or 0 for an invalid handle |
-| set_text_editor_text | editor, text_utf8 | 1 when the text is accepted, otherwise 0 |
-| focus_text_editor | editor | 1 when focus is requested for a valid handle, otherwise 0 |
+| get_text_editor_text | editor, buffer, capacity | Required UTF 8 byte count including terminator, or 0 |
+| set_text_editor_text | editor, text_utf8 | 1 when accepted, otherwise 0 |
+| focus_text_editor | editor | 1 when focus is requested, otherwise 0 |
 
-max_bytes must be positive and limits the text payload. A null initial_utf8 starts with empty text. multiline equal to zero selects a single line editor; a positive value permits line breaks.
-
-draw_text_editor requires a valid handle, target, and positive dimensions. Pass null style to use the editor's current default styling. Call focus_text_editor before drawing when the page should start in editing mode.
-
-## Read text safely
-
-First call get_text_editor_text with a null buffer and capacity zero. Allocate the returned size, then call again with that buffer and capacity. The returned size includes the terminating zero byte. A buffer with sufficient capacity receives the complete text and terminator. A smaller buffer remains unchanged while the required size is returned.
-
-set_text_editor_text replaces text within the editor's byte budget and resets edit history and scroll state. Use it to load a different document or explicitly restore a value.
-
-## Edit results
-
-| Flag | Value | Meaning |
+| Edit result flag | Value | Meaning |
 | --- | --- | --- |
 | CRIMSON_EDITOR_CHANGED | 1 | Text changed |
 | CRIMSON_EDITOR_COMMITTED | 2 | The user confirmed the edit |
-| CRIMSON_EDITOR_CANCELLED | 4 | The edit was cancelled and the focus entry value restored |
+| CRIMSON_EDITOR_CANCELLED | 4 | The edit was cancelled and previous focus text restored |
 | CRIMSON_EDITOR_FOCUSED | 8 | The editor currently has focus |
 
-Treat the result as a bitmask. A draw can report both CHANGED and FOCUSED, for example. Read text on COMMITTED when the mod applies values after confirmation, or on CHANGED when it offers a live preview.
-
-## CrimsonTextEditorStyle
-
-Initialize the style with default_text_editor_style, then override the fields you need.
-
-| Field | Default | Purpose |
+| CrimsonTextEditorStyle field | Default | Purpose |
 | --- | --- | --- |
-| font_family | Null | Follow the current game language font; a family name selects that font |
+| font_family | Null | Follow game font; a family name selects that font |
 | font_size | 24 | Text size |
 | padding | 12 | Inner spacing |
 | border_width | 1 | Border thickness |
@@ -76,12 +101,81 @@ Initialize the style with default_text_editor_style, then override the fields yo
 | selection_color | RGBA 241, 148, 8, 89 | Selection highlight |
 | caret_color | RGBA 241, 148, 8, 255 | Text cursor |
 
-An alpha value of zero makes the relevant background or border transparent for custom surrounding artwork.
+<!-- sdk-tabs:start -->
+
+#### Latest C++ SDK (Recommended)
+
+```cpp
+// Manage an RAII crimson::TextEditor inside an App custom page.
+void OpenNoteEditorPage(crimson::App& app, std::string& savedNote) {
+    auto editor = std::make_shared<std::unique_ptr<crimson::TextEditor>>();
+    app.OpenPage(
+        "note_editor",
+        [&app, editor](const CrimsonCustomRenderContext& ctx) {
+            if (!*editor) {
+                *editor = std::make_unique<crimson::TextEditor>(app.Client(), "Initial note", 2048, true);
+                (*editor)->Focus();
+            }
+            CrimsonTextEditorStyle style = crimson::TextEditor::DefaultStyle(app.Client());
+            const uint32_t state = (*editor)->Draw(
+                ctx.d2d1_render_target,
+                ctx.left + 24.0f, ctx.top + 64.0f,
+                (ctx.right - ctx.left) - 48.0f, 180.0f,
+                &style);
+            if (state & CRIMSON_EDITOR_COMMITTED) {
+                app.ClosePage();
+            }
+        },
+        {},
+        {},
+        [editor, &savedNote]() {
+            if (*editor) {
+                savedNote = (*editor)->GetText();
+                editor->reset();
+            }
+        });
+}
+```
+
+#### Legacy 1.1.0 C++ SDK
+
+```cpp
+// Legacy 1.1.0 SDK provides the same crimson::TextEditor RAII class taking crimson::Client.
+void RenderLegacyEditor(crimson::Client& client, crimson::TextEditor& editor, const CrimsonCustomRenderContext& ctx) {
+    const uint32_t state = editor.Draw(
+        ctx.d2d1_render_target,
+        ctx.left + 24.0f, ctx.top + 64.0f,
+        360.0f, 44.0f);
+    if (state & CRIMSON_EDITOR_COMMITTED) {
+        const std::string accepted = editor.GetText();
+        (void)accepted;
+    }
+    (void)client;
+}
+```
+
+#### C API
+
+```c
+// Create, draw, read with two-pass sizing, and destroy a C editor handle.
+void DrawAndDestroyEditorC(const CrimsonModMenuApiV1* api, void* d2d_target, char* out_buf, uint32_t out_cap) {
+    if (!api || !CRIMSON_API_HAS(*api, create_text_editor)) return;
+    CrimsonTextEditorHandle ed = api->create_text_editor("Note", 1024, 0);
+    if (!ed) return;
+    api->focus_text_editor(ed);
+    uint32_t flags = api->draw_text_editor(ed, d2d_target, 60.0f, 120.0f, 400.0f, 48.0f, NULL);
+    if ((flags & CRIMSON_EDITOR_COMMITTED) && out_buf && out_cap > 0) {
+        uint32_t required = api->get_text_editor_text(ed, NULL, 0);
+        if (required > 0 && required <= out_cap) {
+            api->get_text_editor_text(ed, out_buf, out_cap);
+        }
+    }
+    api->destroy_text_editor(ed);
+}
+```
+
+<!-- sdk-tabs:end -->
 
 ## Editing features
 
-Editors support selection, clipboard operations, undo, redo, word navigation, line navigation, mouse selection, and scrolling. Single line confirmation uses Enter or Tab; multiline confirmation uses Ctrl+Enter. Multiline input normalizes line endings, and single line pasted line breaks become spaces.
-
-The host supplies input method composition and candidate handling. The virtual keyboard reduces the available page region automatically, so derive the editor rectangle from the current context each frame.
-
-Create the editor in page entry or another appropriate render callback, draw it while active, and destroy it during render thread cleanup. See [Examples](Examples.md) for a complete page lifecycle.
+Editors support selection, clipboard operations, undo, redo, word navigation, line navigation, mouse selection, and scrolling. Single line confirmation uses Enter or Tab; multiline confirmation uses Ctrl+Enter. The host supplies input method composition and candidate handling, and shrinks the available page region when the virtual keyboard opens.

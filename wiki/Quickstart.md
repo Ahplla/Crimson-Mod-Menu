@@ -1,70 +1,347 @@
-# API Quickstart
+﻿# API Quickstart
 
-The API uses a C compatible function table. A mod can call this table directly or use the [C++ client](Cpp.md). Both approaches use API version 1 and the same registered mod state.
+Crimson Mod Menu uses a C compatible function table alongside a header-only C++ SDK. New C++ mods should use the Latest C++ SDK (crimson::App, crimson::Setting, and crimson::ModRunner), which encapsulates memory safety, callback lifetime draining, thread synchronization, C++ exception containment, value clamping, host persistence, rotated logging, and multi-mod safe hooks automatically. Existing mods built on the Legacy 1.1.0 C++ SDK (crimson::Client and crimson::Mod) or the pure C API continue to work without modification.
 
-For BSX Lua scripts, [BSX Lua Integration](BSX-Lua.md) describes the recommended shared UI and settings service route, a Safe tier panel example, and optional direct Native FFI calls.
+For BSX Lua scripts, see [BSX Lua Integration](BSX-Lua.md) and [BSX Lua SDK](BSX-Lua-SDK.md).
 
-The public SDK uses the MIT License. Independent mods can use their own license, including proprietary terms.
+The public SDK uses the MIT License. Independent mods keep their own license, including proprietary terms.
 
-## 1. Connect to the host
+## 0. Download and install the SDK
 
-Wait until CrimsonModMenu.asi is loaded, then resolve CrimsonModMenu_GetApi. Perform this work during normal mod initialization after the module loader has completed its callbacks. Optionally, C++ mods can call crimson::RequireHost from the [C++ client](Cpp.md) to wait for the host and show a localized installation or ASI loader prompt if CrimsonModMenu.asi is missing or not loaded.
+1. Obtain the five public header files from the Crimson Mod Menu release package or repository include folder:
+   1. crimson_mod_menu.hpp (header-only C++17+ SDK containing crimson::App, crimson::Setting, crimson::ModRunner, RAII wrappers, crimson::Client, and crimson::Mod)
+   2. crimson_mod_menu_api.h (C ABI v1 table CrimsonModMenuApiV1, registration descriptors, controls, logging, scanner, and hook contracts)
+   3. crimson_mod_menu_api_query.h (module lookup and CrimsonModMenu_GetApi query helpers)
+   4. crimson_mod_menu_enable_api.h (mod enable switch helpers)
+   5. crimson_mod_menu_version.h (host product version constants)
+2. Copy those headers into your mod project's include directory and add that directory to your compiler include path. Pure C projects omit crimson_mod_menu.hpp.
+3. Do not link against a .lib file. Your mod compiles as a Windows x64 .asi or .dll and resolves CrimsonModMenu.asi at runtime.
+4. For runtime testing, place CrimsonModMenu.asi and your built mod .asi in the game's bin64 folder.
 
-| Argument | Value |
-| --- | --- |
-| api_version | CRIMSON_MOD_MENU_API_VERSION_1, equal to 1 |
-| out_api | Writable storage for CrimsonModMenuApiV1 |
-| out_size | sizeof(CrimsonModMenuApiV1) |
+| Build target | Language standard | Required header | Runtime dependency |
+| --- | --- | --- | --- |
+| Latest C++ SDK (Recommended) | C++17 or C++20, Windows x64 | crimson_mod_menu.hpp | CrimsonModMenu.asi |
+| Legacy 1.1.0 C++ SDK | C++17 or C++20, Windows x64 | crimson_mod_menu.hpp | CrimsonModMenu.asi |
+| Pure C API | C11 or newer, Windows x64 | crimson_mod_menu_api.h | CrimsonModMenu.asi |
 
-A result of 1 supplies the table and reports its copied size in struct_size. Zero initialize the table, validate API version 1 and the complete member prefix described in [Versions](Versions.md), then use CRIMSON_API_HAS for any feature you require. The C++ Client performs validation during Connect. A result of 0 leaves the destination unchanged; verify the version, destination and capacity. Retry connection after a delayed host load.
+## 1. Connect, configure services, and register
 
-Keep the table while the host remains loaded. Acquire a fresh table after the host reloads.
+Wait until CrimsonModMenu.asi is loaded outside DllMain. Never sleep or block inside DllMain because the Windows loader lock prevents other plugins from loading.
 
-## 2. Enable managed logging and host persistence
+<!-- sdk-tabs:start -->
 
-Before registering UI or hooks, opt into Crimson Mod Menu's managed runtime services so you do not need to write custom INI parsers or log file rotators:
+#### Latest C++ SDK (Recommended)
 
-1. Call configure_mod_log (or mod.ConfigureLog(5, CRIMSON_LOG_INFO)) to configure rotated logging inside CrimsonModMenu\<mod_id> using the host timestamp format, keeping 5 files by default or any custom count up to 100. You can also call log_mod_message directly without configuring first to use the defaults.
-2. Call enable_host_persistence (or mod.EnableHostPersistence()) so the host automatically saves and restores your mod's settings under CrimsonModMenu\<mod_id>. Read saved startup values with get_stored_value (or mod.GetStoredValue).
+```cpp
+#include "crimson_mod_menu.hpp"
+#include <string>
 
-See [Managed logging](Logging.md) and [Host persistence](Host-Persistence.md) for all options. If you need a custom INI layout later, see [External INI workflow](External-INI.md).
+// Thread-safe setting containers: safe to read on any game thread while the menu edits them.
+crimson::Setting<bool> g_enabled{true};
+crimson::Setting<float> g_multiplier{1.5f};
 
-## 3. Register your mod and expose settings
+// App owns Client, Mod, descriptor lifetimes, exception guards, and callback draining.
+crimson::App g_app("example_mod", "Example Mod", "1.0.0", "Your Name");
+crimson::ModRunner g_runner;
 
-Initialize CrimsonModRegistration with zero values, then populate the identity, size, and callbacks.
+void StartModWorker(const std::atomic<bool>& stop_requested) {
+    // Enable host-managed log rotation and automatic INI persistence before Start.
+    g_app.Description("Example mod powered by the Latest C++ SDK.")
+         .EnableLogging(5, CRIMSON_LOG_INFO)
+         .EnablePersistence();
 
-| Field | Example value or role |
-| --- | --- |
-| abi_version | CRIMSON_MOD_SETTINGS_ABI_VERSION, equal to 1 |
-| struct_size | sizeof(CrimsonModRegistration) |
-| mod_id | example_mod |
-| fallback_name | Example Mod |
-| mod_version | 1.0.0 |
-| mod_author | Your display name |
-| user_data | Your persistent mod state |
-| get_tabs | Supplies the settings tabs |
-| get_tab_content | Supplies each tab's sections and settings |
-| on_setting_changed | Applies values to the mod's working state |
-| on_save_config | Optional when using host persistence; receives saved snapshot |
+    auto sec = g_app.Tab("General", "General").Section("Main", "Main Settings");
+    sec.Toggle("Enabled", "Enable feature", g_enabled)
+       .Description("Toggle the mod behavior immediately.")
+       .Radial()
+       .OnBoolChange([](bool on) {
+           g_app.LogInfo(on ? "Feature enabled" : "Feature disabled", "settings");
+       });
+    sec.Slider("Multiplier", "Effect scale", g_multiplier, 0.25f, 5.0f, 0.25f, "%.2fx");
 
-Call register_mod with the registration descriptor. A result of 1 means the host accepted it. Return a positive result from each successful query callback and keep returned arrays and strings in persistent mod-owned storage while the host consumes the response. [Registration](Registration.md) and [Controls](Controls.md) cover all metadata and control types.
+    // Waits for CrimsonModMenu.asi outside DllMain, prompts if missing, restores saved INI, and registers.
+    if (!g_app.RequireAndStart(crimson::v1::kHostWaitDefault, &stop_requested)) return;
+    g_app.LogInfo("Example Mod started", "lifecycle");
+}
 
-## 4. Install multi-mod safe hooks with the scanner
+BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID reserved) {
+    if (reason == DLL_PROCESS_ATTACH) {
+        g_runner.Attach(module, &StartModWorker);
+    } else if (reason == DLL_PROCESS_DETACH) {
+        g_runner.Detach(reserved);
+        if (reserved == nullptr) g_app.Stop();
+    }
+    return TRUE;
+}
+```
 
-When your mod hooks a game function or virtual table slot, route hooks through Crimson Mod Menu's unified scanner and managed hook engine:
+#### Legacy 1.1.0 C++ SDK
 
-1. Describe the target with CrimsonScanRequest (IDA pattern with wildcards and pipe alternatives, or raw bytes and mask) and set CRIMSON_SCAN_REQUIRE_UNIQUE and CRIMSON_SCAN_REQUIRE_FUNCTION_START so updates fail closed on missing or ambiguous targets.
-2. Describe the detour with CrimsonHookRequest and set CRIMSON_HOOK_AUTO_DISABLE_WITH_MOD so turning the mod off in the menu automatically pauses its hooks.
-3. Call scan_and_install_hook (or mod.ScanAndInstallHook). Multiple mods hooking the same function are chained automatically and can unload in any order without breaking each other.
+```cpp
+#include "crimson_mod_menu.hpp"
+#include <atomic>
+#include <string>
+#include <thread>
 
-See [Hooks and memory scanning](Hooks-and-Scanning.md) for export hooks, RTTI vtable hooks, batch transactions, priorities, and chain diagnostics.
+static crimson::Client g_client;
+static crimson::Mod g_mod(g_client, "example_mod");
+static std::atomic<bool> g_enabled{true};
+static std::atomic<float> g_multiplier{1.5f};
+static std::thread g_worker;
 
-## 5. Apply changes and verify
+static int GetTabs(const char*, CrimsonModTabList* out, void*) {
+    static const CrimsonModTabDescriptor kTabs[] = { { "General", "General" } };
+    out->tabs = kTabs;
+    out->tab_count = 1;
+    return 1;
+}
 
-When the player changes a setting, on_setting_changed receives the tab key, item key, and new CrimsonSettingValue. Update your working state, log key milestones via log_mod_message, and keep get_tab_content aligned with your current state.
+static int GetTabContent(const char*, const char*, CrimsonModTabContent* out, void*) {
+    static thread_local CrimsonModSettingItem items[2];
+    static thread_local CrimsonModSection sections[1];
+    items[0] = crimson::Toggle("Enabled", "Enable feature", true);
+    items[0].current_value = crimson::Value(g_enabled.load());
+    items[1] = crimson::Slider("Multiplier", "Effect scale", 1.5f, 0.25f, 5.0f, 0.25f, "%.2fx");
+    items[1].current_value = crimson::Value(g_multiplier.load());
+    sections[0] = { "Main", "Main Settings", items, 2 };
+    out->sections = sections;
+    out->section_count = 1;
+    return 1;
+}
 
-Open the menu, select your mod, change the setting, save, and restart the game. Confirm that host persistence restores the saved value, that your log file appears inside CrimsonModMenu\<mod_id>, and that disabling the mod in the mod list cleanly pauses hooks flagged with CRIMSON_HOOK_AUTO_DISABLE_WITH_MOD.
+static void OnSettingChanged(const char*, const char* key, const CrimsonSettingValue* val, void*) {
+    if (!key || !val) return;
+    if (std::string_view(key) == "Enabled" && val->type == CRIMSON_VALUE_BOOL) {
+        g_enabled.store(val->bool_val != 0);
+    } else if (std::string_view(key) == "Multiplier" && val->type == CRIMSON_VALUE_FLOAT) {
+        g_multiplier.store(val->float_val);
+    }
+}
 
-## 6. Finish the lifetime cleanly
+void InitLegacyMod() {
+    if (!crimson::RequireHost("Example Mod")) return;
+    if (!g_client.Connect()) return;
 
-Close active custom pages and dialogs while their callbacks remain valid. Destroy text editors on the render callback thread. Stop new host calls and call unregister_mod (or mod.Unregister()), which automatically removes all managed hooks and flushes and closes the mod's managed log before you release state or unload.
+    g_mod.ConfigureLog(5, CRIMSON_LOG_INFO);
+    g_mod.EnableHostPersistence();
+
+    CrimsonSettingValue stored{};
+    std::string text;
+    if (g_mod.GetStoredValue("General", "Enabled", stored, text) && stored.type == CRIMSON_VALUE_BOOL) {
+        g_enabled.store(stored.bool_val != 0);
+    }
+    if (g_mod.GetStoredValue("General", "Multiplier", stored, text) && stored.type == CRIMSON_VALUE_FLOAT) {
+        g_multiplier.store(stored.float_val);
+    }
+
+    CrimsonModRegistration reg{};
+    reg.fallback_name = "Example Mod";
+    reg.mod_version = "1.0.0";
+    reg.mod_author = "Your Name";
+    reg.get_tabs = &GetTabs;
+    reg.get_tab_content = &GetTabContent;
+    reg.on_setting_changed = &OnSettingChanged;
+    g_mod.Register(reg);
+}
+```
+
+#### C API
+
+```c
+#include "crimson_mod_menu_api.h"
+#include "crimson_mod_menu_api_query.h"
+#include <string.h>
+
+static CrimsonModMenuApiV1 g_api;
+static volatile long g_enabled = 1;
+static float g_multiplier = 1.5f;
+
+static int GetTabs(const char* lang, CrimsonModTabList* out, void* user) {
+    static const CrimsonModTabDescriptor kTabs[] = { { "General", "General" } };
+    (void)lang;
+    (void)user;
+    if (!out) return 0;
+    out->tabs = kTabs;
+    out->tab_count = 1;
+    return 1;
+}
+
+static int GetTabContent(const char* tab, const char* lang, CrimsonModTabContent* out, void* user) {
+    static CrimsonModSettingItem items[2];
+    static CrimsonModSection sections[1];
+    (void)tab;
+    (void)lang;
+    (void)user;
+    if (!out) return 0;
+    memset(items, 0, sizeof(items));
+    items[0].key = "Enabled";
+    items[0].title = "Enable feature";
+    items[0].control_type = CRIMSON_CONTROL_TOGGLE;
+    items[0].default_value.type = CRIMSON_VALUE_BOOL;
+    items[0].default_value.bool_val = 1;
+    items[0].current_value.type = CRIMSON_VALUE_BOOL;
+    items[0].current_value.bool_val = (uint8_t)(g_enabled != 0);
+
+    items[1].key = "Multiplier";
+    items[1].title = "Effect scale";
+    items[1].control_type = CRIMSON_CONTROL_SLIDER;
+    items[1].default_value.type = CRIMSON_VALUE_FLOAT;
+    items[1].default_value.float_val = 1.5f;
+    items[1].current_value.type = CRIMSON_VALUE_FLOAT;
+    items[1].current_value.float_val = g_multiplier;
+    items[1].constraints.min_value = 0.25f;
+    items[1].constraints.max_value = 5.0f;
+    items[1].constraints.step = 0.25f;
+    items[1].constraints.value_format = "%.2fx";
+
+    sections[0].key = "Main";
+    sections[0].title = "Main Settings";
+    sections[0].items = items;
+    sections[0].item_count = 2;
+    out->sections = sections;
+    out->section_count = 1;
+    return 1;
+}
+
+static void OnSettingChanged(const char* tab, const char* key, const CrimsonSettingValue* val, void* user) {
+    (void)tab;
+    (void)user;
+    if (!key || !val) return;
+    if (strcmp(key, "Enabled") == 0 && val->type == CRIMSON_VALUE_BOOL) {
+        g_enabled = val->bool_val ? 1 : 0;
+    } else if (strcmp(key, "Multiplier") == 0 && val->type == CRIMSON_VALUE_FLOAT) {
+        g_multiplier = val->float_val;
+    }
+}
+
+int StartModC(void) {
+    HMODULE host = GetModuleHandleW(L"CrimsonModMenu.asi");
+    if (!host) return 0;
+    CrimsonModMenuGetApiFn get_api = (CrimsonModMenuGetApiFn)GetProcAddress(host, "CrimsonModMenu_GetApi");
+    if (!get_api) return 0;
+    memset(&g_api, 0, sizeof(g_api));
+    if (!get_api(CRIMSON_MOD_MENU_API_VERSION_1, &g_api, sizeof(g_api))) return 0;
+    if (CRIMSON_API_HAS(g_api, configure_mod_log)) {
+        CrimsonModLogConfig log_cfg = { sizeof(log_cfg), 5, CRIMSON_LOG_INFO, CRIMSON_MOD_LOG_DEFAULT };
+        g_api.configure_mod_log("example_mod", &log_cfg);
+    }
+    if (CRIMSON_API_HAS(g_api, enable_host_persistence)) {
+        g_api.enable_host_persistence("example_mod", CRIMSON_HOST_PERSISTENCE_DEFAULT);
+    }
+
+    CrimsonModRegistration reg;
+    memset(&reg, 0, sizeof(reg));
+    reg.abi_version = CRIMSON_MOD_SETTINGS_ABI_VERSION;
+    reg.struct_size = sizeof(reg);
+    reg.mod_id = "example_mod";
+    reg.fallback_name = "Example Mod";
+    reg.mod_version = "1.0.0";
+    reg.mod_author = "Your Name";
+    reg.get_tabs = &GetTabs;
+    reg.get_tab_content = &GetTabContent;
+    reg.on_setting_changed = &OnSettingChanged;
+    return g_api.register_mod(&reg);
+}
+```
+
+<!-- sdk-tabs:end -->
+
+## 2. Install multi-mod safe hooks
+
+Route function hooks through Crimson Mod Menu's unified scanner and managed hook engine so multiple mods hooking the same function chain safely and pause automatically when disabled by the player.
+
+<!-- sdk-tabs:start -->
+
+#### Latest C++ SDK (Recommended)
+
+```cpp
+// Scan uniquely by IDA signature and install a managed hook that pauses when the mod is disabled.
+using TickFn = void(*)(void*, float);
+TickFn g_orig_tick = nullptr;
+
+void DetourTick(void* self, float dt) {
+    if (g_enabled.Get() && g_app.IsEnabled()) {
+        // Apply gameplay modification safely.
+    }
+    if (g_orig_tick) g_orig_tick(self, dt);
+}
+
+void InstallGameplayHook() {
+    g_app.ScanAndHook("48 89 5C 24 ?? 57 48 83 EC 20", &DetourTick, &g_orig_tick, "example_tick");
+}
+```
+
+#### Legacy 1.1.0 C++ SDK
+
+```cpp
+using TickFn = void(*)(void*, float);
+static TickFn g_orig_tick = nullptr;
+static CrimsonHookHandle g_hook = 0;
+
+void DetourTick(void* self, float dt) {
+    if (g_enabled.load() && g_mod.IsEnabled()) {
+        // Apply gameplay modification.
+    }
+    if (g_orig_tick) g_orig_tick(self, dt);
+}
+
+void InstallGameplayHookLegacy() {
+    CrimsonScanRequest scan{};
+    scan.struct_size = sizeof(scan);
+    scan.scope = CRIMSON_SCAN_SCOPE_EXECUTABLE;
+    scan.pattern_ida = "48 89 5C 24 ?? 57 48 83 EC 20";
+    scan.flags = CRIMSON_SCAN_REQUIRE_UNIQUE | CRIMSON_SCAN_REQUIRE_FUNCTION_START;
+
+    CrimsonHookRequest hook{};
+    hook.struct_size = sizeof(hook);
+    hook.hook_name = "example_tick";
+    hook.detour = reinterpret_cast<void*>(&DetourTick);
+    hook.original_out = reinterpret_cast<void**>(&g_orig_tick);
+    hook.flags = CRIMSON_HOOK_AUTO_DISABLE_WITH_MOD;
+
+    g_hook = g_mod.ScanAndInstallHook(scan, hook);
+}
+```
+
+#### C API
+
+```c
+typedef void (*TickFn)(void*, float);
+static TickFn g_orig_tick = NULL;
+static CrimsonHookHandle g_hook = 0;
+
+static void DetourTick(void* self, float dt) {
+    if (g_enabled && g_api.is_mod_enabled("example_mod")) {
+        // Apply gameplay modification.
+    }
+    if (g_orig_tick) g_orig_tick(self, dt);
+}
+
+void InstallGameplayHookC(void) {
+    if (!CRIMSON_API_HAS(g_api, scan_and_install_hook)) return;
+    CrimsonScanRequest scan;
+    memset(&scan, 0, sizeof(scan));
+    scan.struct_size = sizeof(scan);
+    scan.scope = CRIMSON_SCAN_SCOPE_EXECUTABLE;
+    scan.pattern_ida = "48 89 5C 24 ?? 57 48 83 EC 20";
+    scan.flags = CRIMSON_SCAN_REQUIRE_UNIQUE | CRIMSON_SCAN_REQUIRE_FUNCTION_START;
+
+    CrimsonHookRequest hook;
+    memset(&hook, 0, sizeof(hook));
+    hook.struct_size = sizeof(hook);
+    hook.hook_name = "example_tick";
+    hook.detour = (void*)&DetourTick;
+    hook.original_out = (void**)&g_orig_tick;
+    hook.flags = CRIMSON_HOOK_AUTO_DISABLE_WITH_MOD;
+
+    g_hook = g_api.scan_and_install_hook("example_mod", &scan, &hook, NULL);
+}
+```
+
+<!-- sdk-tabs:end -->
+
+## 3. Verify and shut down cleanly
+
+1. Open the menu in game with F5 or LB + View, select your mod, change a setting, save, and restart the game. Confirm host persistence restores the saved value and your rotated log file appears in CrimsonModMenu\<mod_id>.
+2. Toggle your mod off in the mod list and verify that hooks flagged with CRIMSON_HOOK_AUTO_DISABLE_WITH_MOD pause cleanly.
+3. On unload, stop new host work and unregister. With crimson::App, calling g_app.Stop() automatically drains in-flight callbacks, unregisters the mod, removes managed hooks and hotkeys, and flushes managed logs.

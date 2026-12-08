@@ -476,6 +476,132 @@
     .pagination-item a:hover .pagination-item-title {
       color: var(--cd-underline) !important;
     }
+
+    /* 统一 API 切换滑块样式（Latest C++ SDK、Legacy 1.1.0 C++ SDK 与 C API） */
+    /* Unified API switcher slider styling (Latest C++ SDK, Legacy 1.1.0 C++ SDK, and C API) */
+    .cd-sdk-global-bar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin: 1em 0 1.4em;
+      padding: 10px 14px;
+      background-color: var(--cd-well);
+      border: 1px solid var(--cd-border);
+      border-left: 3px solid var(--cd-gold);
+    }
+
+    .cd-sdk-global-copy {
+      font-size: 0.9em;
+      color: var(--cd-white-soft);
+    }
+
+    .cd-sdk-global-copy strong {
+      color: var(--cd-gold);
+    }
+
+    .cd-sdk-tabs {
+      margin: 1em 0 1.5em;
+      border: 1px solid var(--cd-border);
+      background-color: var(--cd-well);
+    }
+
+    .cd-sdk-track {
+      position: relative;
+      display: inline-grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      width: 100%;
+      background-color: var(--cd-slot);
+      border-bottom: 1px solid var(--cd-border);
+      padding: 4px;
+      gap: 4px;
+      box-sizing: border-box;
+    }
+
+    .cd-sdk-global-bar .cd-sdk-track {
+      width: auto;
+      min-width: 420px;
+      max-width: 100%;
+      border: 1px solid var(--cd-border);
+    }
+
+    .cd-sdk-slider-thumb {
+      position: absolute;
+      top: 4px;
+      bottom: 4px;
+      left: 4px;
+      width: calc((100% - 16px) / 3);
+      background-color: var(--cd-active);
+      border: 1px solid var(--cd-gold);
+      transition: transform 0.22s cubic-bezier(0.22, 1, 0.36, 1);
+      pointer-events: none;
+      box-sizing: border-box;
+    }
+
+    .cd-sdk-track[data-active-index="0"] .cd-sdk-slider-thumb {
+      transform: translateX(0%);
+    }
+
+    .cd-sdk-track[data-active-index="1"] .cd-sdk-slider-thumb {
+      transform: translateX(calc(100% + 4px));
+    }
+
+    .cd-sdk-track[data-active-index="2"] .cd-sdk-slider-thumb {
+      transform: translateX(calc(200% + 8px));
+    }
+
+    .cd-sdk-tab-btn {
+      position: relative;
+      z-index: 1;
+      appearance: none;
+      border: none;
+      background: transparent;
+      color: var(--cd-white-soft);
+      font-family: var(--font-family);
+      font-size: 0.84em;
+      font-weight: 600;
+      padding: 7px 10px;
+      cursor: pointer;
+      text-align: center;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      transition: color 0.16s ease;
+    }
+
+    .cd-sdk-tab-btn:hover {
+      color: var(--cd-gold);
+    }
+
+    .cd-sdk-tab-btn[aria-selected="true"] {
+      color: var(--cd-beige);
+    }
+
+    .cd-sdk-panel {
+      display: none;
+      padding: 0 12px 10px;
+    }
+
+    .cd-sdk-panel.is-active {
+      display: block;
+    }
+
+    .cd-sdk-panel pre {
+      margin-top: 10px !important;
+      margin-bottom: 6px !important;
+    }
+
+    @media (max-width: 640px) {
+      .cd-sdk-global-bar .cd-sdk-track {
+        width: 100%;
+        min-width: 0;
+      }
+      .cd-sdk-tab-btn {
+        font-size: 0.76em;
+        padding: 6px 4px;
+      }
+    }
   </style>
 </head>
 <body>
@@ -571,8 +697,178 @@
               applyTheme(document.documentElement.getAttribute('data-theme') === 'dark' ? 'light' : 'dark', true);
             });
           }
+          // 将 <!-- sdk-tabs:start --> 与 <!-- sdk-tabs:end --> 之间的三档示例渲染为联动滑块选项卡
+          // Render three-tier SDK example groups bounded by sdk-tabs comments as synchronized slider tabs
+          function setupSdkTabs() {
+            const CD_SDK_KEY = 'cd-sdk-tier';
+            const TIERS = ['latest', 'legacy', 'c'];
+            const LABELS = [
+              'Latest C++ SDK (Recommended)',
+              'Legacy 1.1.0 C++ SDK',
+              'C API'
+            ];
+
+            function getSavedTier() {
+              try {
+                const v = localStorage.getItem(CD_SDK_KEY);
+                return TIERS.indexOf(v) >= 0 ? v : 'latest';
+              } catch (e) {
+                return 'latest';
+              }
+            }
+
+            function classifyHeading(text) {
+              const t = (text || '').toLowerCase();
+              if (t.indexOf('legacy') >= 0 || t.indexOf('1.1.0') >= 0 || t.indexOf('client') >= 0) return 'legacy';
+              if (t === 'c api' || t.indexOf('c abi') >= 0 || t.indexOf('pure c') >= 0) return 'c';
+              return 'latest';
+            }
+
+            function applyTier(tier, persist) {
+              const idx = Math.max(0, TIERS.indexOf(tier));
+              if (persist) {
+                try { localStorage.setItem(CD_SDK_KEY, TIERS[idx]); } catch (e) {}
+              }
+              document.querySelectorAll('.cd-sdk-track').forEach(function (track) {
+                track.setAttribute('data-active-index', String(idx));
+                track.querySelectorAll('.cd-sdk-tab-btn').forEach(function (btn, bIdx) {
+                  btn.setAttribute('aria-selected', bIdx === idx ? 'true' : 'false');
+                });
+              });
+              document.querySelectorAll('.cd-sdk-tabs').forEach(function (box) {
+                box.querySelectorAll('.cd-sdk-panel').forEach(function (panel) {
+                  panel.classList.toggle('is-active', panel.getAttribute('data-tier') === TIERS[idx]);
+                });
+              });
+            }
+
+            function makeTrack(initialIdx) {
+              const track = document.createElement('div');
+              track.className = 'cd-sdk-track';
+              track.setAttribute('role', 'tablist');
+              track.setAttribute('data-active-index', String(initialIdx));
+              const thumb = document.createElement('span');
+              thumb.className = 'cd-sdk-slider-thumb';
+              thumb.setAttribute('aria-hidden', 'true');
+              track.appendChild(thumb);
+              TIERS.forEach(function (tier, idx) {
+                const btn = document.createElement('button');
+                btn.type = 'button';
+                btn.className = 'cd-sdk-tab-btn';
+                btn.textContent = LABELS[idx];
+                btn.setAttribute('role', 'tab');
+                btn.setAttribute('aria-selected', idx === initialIdx ? 'true' : 'false');
+                btn.addEventListener('click', function () {
+                  applyTier(tier, true);
+                });
+                track.appendChild(btn);
+              });
+              return track;
+            }
+
+            const root = document.querySelector('.markdown-section');
+            if (!root) return;
+
+            // 若 Markdown 将独立注释包进了仅含该注释及空白的 <p>，先将其提升回父容器避免阻断兄弟遍历
+            // Unwrap sole-comment <p> wrappers (ignoring surrounding whitespace) before sibling traversal
+            root.querySelectorAll('p').forEach(function (p) {
+              let commentNode = null;
+              let nonWsOther = false;
+              p.childNodes.forEach(function (ch) {
+                if (ch.nodeType === Node.COMMENT_NODE) {
+                  if (commentNode) nonWsOther = true;
+                  commentNode = ch;
+                } else if (ch.nodeType !== Node.TEXT_NODE || ch.nodeValue.trim() !== '') {
+                  nonWsOther = true;
+                }
+              });
+              if (commentNode && !nonWsOther) {
+                const text = (commentNode.nodeValue || '').trim();
+                if (text === 'sdk-tabs:start' || text === 'sdk-tabs:end') {
+                  p.parentNode.insertBefore(commentNode, p);
+                  p.parentNode.removeChild(p);
+                }
+              }
+            });
+
+            const walker = document.createTreeWalker(root, NodeFilter.SHOW_COMMENT, null);
+            const starts = [];
+            let node;
+            while ((node = walker.nextNode())) {
+              if (node.nodeValue && node.nodeValue.trim() === 'sdk-tabs:start') {
+                starts.push(node);
+              }
+            }
+            if (starts.length === 0) return;
+
+            const initialTier = getSavedTier();
+            const initialIdx = Math.max(0, TIERS.indexOf(initialTier));
+
+            starts.forEach(function (startComment) {
+              const parent = startComment.parentNode;
+              if (!parent) return;
+              const collected = [];
+              let cur = startComment.nextSibling;
+              let endComment = null;
+              while (cur) {
+                if (cur.nodeType === Node.COMMENT_NODE && cur.nodeValue && cur.nodeValue.trim() === 'sdk-tabs:end') {
+                  endComment = cur;
+                  break;
+                }
+                collected.push(cur);
+                cur = cur.nextSibling;
+              }
+              if (!endComment) return;
+
+              const container = document.createElement('div');
+              container.className = 'cd-sdk-tabs';
+              container.appendChild(makeTrack(initialIdx));
+
+              const panelsByTier = {};
+              let currentPanel = null;
+              collected.forEach(function (el) {
+                if (el.nodeType === Node.ELEMENT_NODE && /^H[34]$/.test(el.tagName)) {
+                  const tier = classifyHeading(el.textContent);
+                  currentPanel = document.createElement('div');
+                  currentPanel.className = 'cd-sdk-panel' + (tier === initialTier ? ' is-active' : '');
+                  currentPanel.setAttribute('data-tier', tier);
+                  panelsByTier[tier] = currentPanel;
+                  container.appendChild(currentPanel);
+                  if (el.parentNode) el.parentNode.removeChild(el);
+                } else if (currentPanel) {
+                  currentPanel.appendChild(el);
+                } else if (el.parentNode) {
+                  el.parentNode.removeChild(el);
+                }
+              });
+
+              parent.insertBefore(container, startComment);
+              parent.removeChild(startComment);
+              parent.removeChild(endComment);
+            });
+
+            if (!root.querySelector('.cd-sdk-global-bar')) {
+              const bar = document.createElement('div');
+              bar.className = 'cd-sdk-global-bar';
+              const copy = document.createElement('div');
+              copy.className = 'cd-sdk-global-copy';
+              copy.innerHTML = '<strong>API Style</strong>: Latest C++ SDK wraps thread safety, memory safety, persistence, and teardown barriers automatically.';
+              bar.appendChild(copy);
+              bar.appendChild(makeTrack(initialIdx));
+              const h1 = root.querySelector('h1');
+              if (h1 && h1.nextSibling) {
+                root.insertBefore(bar, h1.nextSibling);
+              } else {
+                root.insertBefore(bar, root.firstChild);
+              }
+            }
+          }
+
           hook.mounted(mountBrandBar);
-          hook.doneEach(mountBrandBar);
+          hook.doneEach(function () {
+            mountBrandBar();
+            setupSdkTabs();
+          });
         }
       ]
     };

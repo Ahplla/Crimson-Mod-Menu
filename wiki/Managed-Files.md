@@ -1,6 +1,6 @@
 # Managed Files
 
-Modules may keep their own files beside their settings. Every registered module owns one folder inside the CrimsonModMenu folder, which sits in the game's Bin64 folder next to the game executable and CrimsonModMenu.asi. That folder holds the module's stored settings, its managed logs, and any other file the module creates, so a player can back up or remove one module's data without touching the others.
+Modules may keep their own files beside their settings. Every registered module owns one folder inside the CrimsonModMenu folder, which sits in the game's Bin64 folder next to CrimsonModMenu.asi. That folder holds the module's stored settings, its managed logs, and any data files the module creates.
 
 | Item | Location |
 | --- | --- |
@@ -9,61 +9,171 @@ Modules may keep their own files beside their settings. Every registered module 
 | Managed logs | Bin64\CrimsonModMenu\<mod_id>\<mod_id>-YYYYMMDD-HHMMSS-mmm.log |
 | Module files | Bin64\CrimsonModMenu\<mod_id>\<any>.* |
 
-The folder is named after the host file without its extension, so a host installed as CrimsonModMenu.asi owns Bin64\CrimsonModMenu. A complete example for a module whose identifier is example_mod:
-
-| Item | Full path |
-| --- | --- |
-| Module folder | ...\Crimson Desert\bin64\CrimsonModMenu\example_mod |
-| Stored settings | ...\Crimson Desert\bin64\CrimsonModMenu\example_mod\example_mod.ini |
-| Managed logs | ...\Crimson Desert\bin64\CrimsonModMenu\example_mod\example_mod-20260214-093015-118.log |
-| Module files | ...\Crimson Desert\bin64\CrimsonModMenu\example_mod\data\catalog.json |
-
-Read the root as the folder that contains CrimsonModMenu.asi, not the folder that contains the module's own file. A module deployed into a separate ASI sub folder still writes into the host's folder, so the path follows the host installation. Move the host and its folder together, because a host in another directory starts a new tree.
+Relative paths are the only accepted form. Absolute paths, drive letters and parent segments are rejected, so a module stays strictly inside its own folder. Nested relative paths such as data\catalog.json create intermediate folders automatically.
 
 ## The host itself
 
-Crimson Mod Menu appears in its own module list and keeps its files in the same layout, under the folder named after its module file:
+Crimson Mod Menu uses the same layout under Bin64\CrimsonModMenu\CrimsonModMenu for CrimsonModMenu.ini, session logs, and crash reports.
 
-| Item | Location |
-| --- | --- |
-| Host folder | Bin64\CrimsonModMenu\CrimsonModMenu |
-| Host settings | Bin64\CrimsonModMenu\CrimsonModMenu\CrimsonModMenu.ini |
-| Host session logs | Bin64\CrimsonModMenu\CrimsonModMenu\CrimsonModMenu-YYYYMMDD-HHMMSSZ.log |
-| Crash report | Bin64\CrimsonModMenu\CrimsonModMenu\CrimsonModMenu-crash.log |
+## Directory queries & whole-file helpers
 
-A configuration file, session logs and crash reports found beside the module are moved into this folder on the next start through the same managed import the SDK offers, and a file that already exists in the folder always wins. A file whose name is already taken stays at the old location instead of being overwritten, so nothing a player already has is lost.
+get_mod_data_dir returns the module folder in UTF-8 and creates it when missing. get_mod_file_path resolves a relative path inside that folder. In C++, App and Mod provide ReadModFile, WriteModFile, FileExists, RemoveModFile, CopyModFile, and ImportLegacyFile on top of atomic temp-file replacement.
 
-## Directory and path queries
+<!-- sdk-tabs:start -->
 
-get_mod_data_dir returns the module folder in UTF-8 and creates it when missing. get_mod_file_path resolves a relative path inside that folder and returns the absolute path. Both take the module identifier, an output buffer and its capacity, and return 1 on success.
+#### Latest C++ SDK (Recommended)
 
-Relative paths are the only accepted form. Absolute paths, drive letters and parent segments are rejected, so a module cannot reach outside its own folder. Nested relative paths such as data\catalog.json are allowed and their intermediate folders are created on demand.
+```cpp
+// Atomically save and reload a module-scoped JSON or text file with App helpers.
+void SaveAndReadModPayload(crimson::App& app) {
+    app.WriteModFile("data/presets.json", "{\"preset\":\"default\"}\n");
 
-## Streaming access
+    std::string loaded;
+    if (app.FileExists("data/presets.json") && app.ReadModFile("data/presets.json", loaded)) {
+        app.LogInfo("Loaded presets.json from managed folder.");
+    }
+}
+```
 
-file_open takes the module identifier, a relative path and a combination of CRIMSON_FILE_READ, CRIMSON_FILE_WRITE, CRIMSON_FILE_APPEND, CRIMSON_FILE_CREATE and CRIMSON_FILE_TRUNCATE. It returns a handle, or 0 when the request is invalid or the file cannot be opened.
+#### Legacy 1.1.0 C++ SDK
+
+```cpp
+void SaveAndReadModPayloadLegacy(crimson::Mod& mod) {
+    mod.WriteModFile("data/presets.json", "{\"preset\":\"default\"}\n");
+    std::string loaded;
+    mod.ReadModFile("data/presets.json", loaded);
+}
+```
+
+#### C API
+
+```c
+void QueryModFolderC(const CrimsonModMenuApiV1* api, char* path_buf, uint32_t cap) {
+    if (!api || !CRIMSON_API_HAS(*api, get_mod_file_path)) return;
+    api->get_mod_file_path("example_mod", "data/presets.json", path_buf, cap);
+}
+```
+
+<!-- sdk-tabs:end -->
+
+## Streaming access & atomic replacement
+
+file_open accepts CRIMSON_FILE_READ, CRIMSON_FILE_WRITE, CRIMSON_FILE_APPEND, CRIMSON_FILE_CREATE and CRIMSON_FILE_TRUNCATE, returning a handle or zero on error. crimson::ManagedFile wraps file handles with RAII closing on scope exit.
 
 | Operation | Behaviour |
 | --- | --- |
-| file_read | Reads up to the requested byte count, returns the count read or -1 |
-| file_write | Writes up to the requested byte count, returns the count written or -1 |
-| file_seek | Moves the position using a 64-bit offset and a standard origin |
-| file_size | Returns the total size in bytes, or -1 |
+| file_read | Reads up to the requested byte count, returns count read or -1 |
+| file_write | Writes up to the requested byte count, returns count written or -1 |
+| file_seek | Moves position using a 64-bit offset and standard origin |
+| file_size | Returns total size in bytes, or -1 |
 | file_flush | Forces buffered content to disk, returns 1 on success |
-| file_close | Releases the handle; safe to call with 0 |
+| file_close | Releases handle; safe to call with null |
 
-Reads and writes are chunked, so a large file never has to sit in memory at once. Loop over file_read or file_write until the requested byte count is satisfied and treat a shorter result as the end of the transfer.
+Write new content to a temporary relative path, close the handle, and call file_replace to swap atomically onto the final name so a crash never leaves a half-written file.
 
-## Atomic replacement
+<!-- sdk-tabs:start -->
 
-file_replace swaps a finished temporary file onto its final name on the same volume. Write the new content to a temporary relative path, close the handle, then call file_replace with the temporary path and the target path. A player who closes the game during a save therefore keeps either the old file or the new one, never a half-written mixture.
+#### Latest C++ SDK (Recommended)
 
-file_delete removes a file and returns 1 when it is gone afterwards, including the case where it was already absent. file_exists reports whether a relative path currently exists, which is useful before deciding between a fresh write and keeping what is already there.
+```cpp
+// Stream a large payload via RAII ManagedFile, close before replacing, and swap atomically.
+bool WriteLargeBinarySafe(crimson::App& app, const void* bytes, uint32_t size) {
+    {
+        crimson::ManagedFile temp(
+            app.Client(),
+            "example_mod",
+            "data/cache.tmp",
+            CRIMSON_FILE_WRITE | CRIMSON_FILE_CREATE | CRIMSON_FILE_TRUNCATE);
+        if (!temp) return false;
+        if (temp.Write(bytes, size) != static_cast<int64_t>(size) || !temp.Flush()) {
+            return false;
+        }
+    } // Destructor closes temp handle before replacement on Windows
+    return CRIMSON_API_HAS(app.Client().Api(), file_replace) &&
+           app.Client().Api().file_replace("example_mod", "data/cache.tmp", "data/cache.bin") != 0;
+}
+```
 
-## Lifetime and failure handling
+#### Legacy 1.1.0 C++ SDK
 
-Keep the module folder name stable: it derives from the module identifier, so renaming the identifier later makes existing player data appear missing. Close every handle before shutting down and before replacing the file it points at, because Windows refuses to replace an open file. All operations return 0 or -1 instead of raising, so a failure can be logged and retried without unwinding the caller.
+```cpp
+bool WriteLargeBinaryLegacy(crimson::Client& client, const void* bytes, uint32_t size) {
+    const auto& api = client.Api();
+    if (!CRIMSON_API_HAS(api, file_open) || !CRIMSON_API_HAS(api, file_replace)) return false;
+    CrimsonFileHandle h = api.file_open("example_mod", "data/cache.tmp",
+                                        CRIMSON_FILE_WRITE | CRIMSON_FILE_CREATE | CRIMSON_FILE_TRUNCATE);
+    if (!h) return false;
+    const int64_t written = api.file_write(h, bytes, size);
+    api.file_flush(h);
+    api.file_close(h);
+    if (written != static_cast<int64_t>(size)) return false;
+    return api.file_replace("example_mod", "data/cache.tmp", "data/cache.bin") != 0;
+}
+```
 
-Host persistence and managed logging already use this layout. A module that only needs stored settings and rotated logs does not have to call these operations at all.
+#### C API
 
-See [Logging](Logging.md) and [Host persistence](Host-Persistence.md) for the managed facilities built on the same folder.
+```c
+int WriteLargeBinaryC(const CrimsonModMenuApiV1* api, const void* bytes, uint32_t size) {
+    if (!api || !CRIMSON_API_HAS(*api, file_open) || !CRIMSON_API_HAS(*api, file_replace)) return 0;
+    CrimsonFileHandle h = api->file_open("example_mod", "data/cache.tmp",
+                                         CRIMSON_FILE_WRITE | CRIMSON_FILE_CREATE | CRIMSON_FILE_TRUNCATE);
+    if (!h) return 0;
+    int64_t written = api->file_write(h, bytes, size);
+    api->file_flush(h);
+    api->file_close(h);
+    if (written != (int64_t)size) return 0;
+    return api->file_replace("example_mod", "data/cache.tmp", "data/cache.bin") != 0;
+}
+```
+
+<!-- sdk-tabs:end -->
+
+## INI document helper
+
+crimson::IniDocument provides RAII parsing, comment-preserving key updates, and serialization backed by the host ini_parse, ini_get, ini_set, ini_append, ini_copy_text, and ini_release functions.
+
+<!-- sdk-tabs:start -->
+
+#### Latest C++ SDK (Recommended)
+
+```cpp
+// Parse, read, update, and serialize a structured INI payload safely with IniDocument.
+std::string UpdateProfileIni(crimson::App& app, std::string_view existingText) {
+    crimson::IniDocument doc(app.Client(), existingText);
+    if (!doc) return {};
+    std::string mode;
+    doc.Get("General", "Mode", mode);
+    doc.Set("General", "Mode", "Fast");
+    return doc.CopyText();
+}
+```
+
+#### Legacy 1.1.0 C++ SDK
+
+```cpp
+std::string UpdateProfileIniLegacy(crimson::Client& client, std::string_view existingText) {
+    crimson::IniDocument doc(client, existingText);
+    if (!doc) return {};
+    doc.Set("General", "Mode", "Fast");
+    return doc.CopyText();
+}
+```
+
+#### C API
+
+```c
+void UpdateProfileIniC(const CrimsonModMenuApiV1* api, const char* text, uint32_t len) {
+    if (!api || !CRIMSON_API_HAS(*api, ini_parse)) return;
+    CrimsonIniHandle h = api->ini_parse(text, len);
+    if (!h) return;
+    api->ini_set(h, "General", "Mode", "Fast");
+    api->ini_release(h);
+}
+```
+
+<!-- sdk-tabs:end -->
+
+## Lifetime & failure handling
+
+Keep mod_id stable across releases because the managed directory derives from it. Always close handles before replacing files or unregistering. Host persistence and managed logging already use this layout automatically. See [Logging](Logging.md) and [Host persistence](Host-Persistence.md).
