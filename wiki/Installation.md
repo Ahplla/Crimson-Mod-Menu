@@ -9,7 +9,7 @@ The menu supports Direct3D 12 and Direct3D 11 presentation. Overlay render callb
 ## Install
 
 1. Close Crimson Desert.
-2. Download CrimsonModMenu.asi from [Nexus Mods](https://www.nexusmods.com/crimsondesert/mods/4701) or [GitHub Releases](https://github.com/dofo7777/Crimson-Mod-Menu/releases).
+2. Download CrimsonModMenu.asi from [Nexus Mods](https://www.nexusmods.com/crimsondesert/mods/4701).
 3. Open the game's installation directory and locate bin64.
 4. Place CrimsonModMenu.asi in bin64, following your ASI loader's loading instructions.
 5. Install the compatible mods you want to use according to their installation instructions.
