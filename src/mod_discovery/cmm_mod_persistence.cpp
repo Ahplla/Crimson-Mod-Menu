@@ -141,6 +141,15 @@ struct StoredDocument {
         std::erase_if(lines, [&](const StoredLine& l) { return l.section == section; });
     }
 
+    // 删除指定小节下的键值行，同时保留小节标题与注释行。
+    // Remove key-value lines in the given section while preserving its header and comment lines.
+    void ClearSectionEntries(std::string_view section) {
+        if (section.empty()) return;
+        std::erase_if(lines, [&](const StoredLine& l) {
+            return l.kind == StoredLine::Kind::KeyValue && Equal(l.section, section);
+        });
+    }
+
     std::string Serialize() const {
         std::string out;
         for (const auto& l : lines) {
@@ -991,6 +1000,73 @@ std::int64_t ModIniCopyText(CrimsonIniHandle handle, char* output, std::uint32_t
     if (!document) return -1;
     std::lock_guard<std::recursive_mutex> lock(document->mutex);
     return CopyIniString(document->document.Serialize(), output, capacity);
+}
+
+int ModIniClearSectionEntries(CrimsonIniHandle handle, const char* section) {
+    const auto document = FindIni(handle);
+    if (!document || !document->writable || !IniNameValid(section)) return 0;
+    std::lock_guard<std::recursive_mutex> lock(document->mutex);
+    document->document.ClearSectionEntries(section);
+    return 1;
+}
+
+ModIniReadStatus ModIniReadFileUtf8(const std::wstring& path, std::uint64_t max_bytes, bool allow_ansi_fallback, std::string* out_utf8) {
+    if (!out_utf8 || path.empty()) return ModIniReadStatus::Failed;
+    out_utf8->clear();
+    HANDLE file = INVALID_HANDLE_VALUE;
+    // 文件被编辑器或杀毒软件短暂独占时重试（最多约 200ms）
+    // Retry briefly when an editor or AV scanner holds the file exclusively (~200 ms max)
+    for (int attempt = 0;; ++attempt) {
+        file = CreateFileW(path.c_str(), GENERIC_READ,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (file != INVALID_HANDLE_VALUE) break;
+        const DWORD err = GetLastError();
+        if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) return ModIniReadStatus::Missing;
+        if ((err != ERROR_SHARING_VIOLATION && err != ERROR_LOCK_VIOLATION) || attempt >= 4) {
+            return ModIniReadStatus::Failed;
+        }
+        Sleep(50);
+    }
+    struct CloseFile { HANDLE value; ~CloseFile() { CloseHandle(value); } } close{file};
+    LARGE_INTEGER size{};
+    const std::uint64_t limit = max_bytes ? std::min(max_bytes, kMaxStoredFileBytes) : kMaxStoredFileBytes;
+    if (!GetFileSizeEx(file, &size) || size.QuadPart < 0 ||
+        static_cast<std::uint64_t>(size.QuadPart) > limit) {
+        return ModIniReadStatus::Failed;
+    }
+    std::string raw(static_cast<std::size_t>(size.QuadPart), '\0');
+    std::size_t total = 0;
+    while (total < raw.size()) {
+        const DWORD req = static_cast<DWORD>(std::min<std::size_t>(raw.size() - total, std::numeric_limits<DWORD>::max()));
+        DWORD read = 0;
+        if (!ReadFile(file, raw.data() + total, req, &read, nullptr) || read == 0) return ModIniReadStatus::Failed;
+        total += read;
+    }
+    if (DecodeIniBytes(raw.data(), static_cast<std::uint32_t>(raw.size()), out_utf8)) {
+        return ModIniReadStatus::Ok;
+    }
+    if (!allow_ansi_fallback || raw.empty()) return ModIniReadStatus::Failed;
+    // 不是合法 UTF-8 或 UTF-16LE 时，按系统 ANSI 代码页回退解码
+    // Fall back to the system ANSI code page when the bytes are neither UTF-8 nor UTF-16LE
+    const auto* bytes = reinterpret_cast<const unsigned char*>(raw.data());
+    if (raw.size() >= 2 && bytes[0] == 0xff && bytes[1] == 0xfe) return ModIniReadStatus::Failed;
+    const std::size_t offset = (raw.size() >= 3 && bytes[0] == 0xef && bytes[1] == 0xbb && bytes[2] == 0xbf) ? 3 : 0;
+    if (offset == raw.size()) { out_utf8->clear(); return ModIniReadStatus::Ok; }
+    const int wideLen = MultiByteToWideChar(CP_ACP, 0, raw.data() + offset, static_cast<int>(raw.size() - offset), nullptr, 0);
+    if (wideLen <= 0) return ModIniReadStatus::Failed;
+    std::wstring wide(static_cast<std::size_t>(wideLen), L'\0');
+    MultiByteToWideChar(CP_ACP, 0, raw.data() + offset, static_cast<int>(raw.size() - offset), wide.data(), wideLen);
+    const int utf8Len = WideCharToMultiByte(CP_UTF8, 0, wide.data(), wideLen, nullptr, 0, nullptr, nullptr);
+    if (utf8Len <= 0) return ModIniReadStatus::Failed;
+    out_utf8->resize(static_cast<std::size_t>(utf8Len));
+    WideCharToMultiByte(CP_UTF8, 0, wide.data(), wideLen, out_utf8->data(), utf8Len, nullptr, nullptr);
+    return ModIniReadStatus::Ok;
+}
+
+bool ModIniWriteFileAtomically(const std::wstring& path, const std::string& content) {
+    if (path.empty()) return false;
+    return WriteFileAtomically(path, content);
 }
 
 int ModIniUpdate(const char* mod_id, const char* relative, const char* template_utf8,

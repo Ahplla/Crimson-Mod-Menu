@@ -103,6 +103,16 @@ int ModIniVisit(CrimsonIniHandle handle, CrimsonIniVisitFn visit, void* context)
 int ModIniSet(CrimsonIniHandle handle, const char* section, const char* key, const char* value);
 int ModIniAppend(CrimsonIniHandle handle, const char* text, std::uint32_t bytes);
 std::int64_t ModIniCopyText(CrimsonIniHandle handle, char* output, std::uint32_t capacity);
+// 删除指定小节下的全部键值行，同时保留小节标题与注释行
+// Remove all key-value lines in the specified section while preserving its header and comment lines
+int ModIniClearSectionEntries(CrimsonIniHandle handle, const char* section);
+// 读取文件并解码为 UTF-8：区分不存在、读取成功与读取失败（存在但不可读或超限）
+// Read a file and decode it to UTF-8: distinguish missing, loaded and failed (existing but unreadable or oversized)
+enum class ModIniReadStatus { Ok, Missing, Failed };
+ModIniReadStatus ModIniReadFileUtf8(const std::wstring& path, std::uint64_t max_bytes, bool allow_ansi_fallback, std::string* out_utf8);
+// 通过共享原子写盘事务将完整文本写入指定路径（先写 .tmp 再替换）
+// Write complete text to the given path via the shared atomic write transaction (.tmp then replace)
+bool ModIniWriteFileAtomically(const std::wstring& path, const std::string& content);
 // 返回 -1 为现有编码无效、0 为操作失败、1 为未变化、2 为已提交；只有 output 可修改，空回调原子恢复模板。
 // Return -1 for invalid existing encoding, 0 on failure, 1 when unchanged or 2 after commit; only output is writable, and a null callback atomically restores the template.
 int ModIniUpdate(const char* mod_id, const char* relative, const char* template_utf8,
