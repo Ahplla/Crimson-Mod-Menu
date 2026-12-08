@@ -81,3 +81,9 @@ log_mod_message enqueues formatted lines onto a bounded background writer so ren
 ## Performance diagnostics & crash capture
 
 With [Diagnostics Performance](Configuration.md) enabled, the host appends diag_window, diag_usage, and diag_overlay metrics to its session log in Bin64\CrimsonModMenu\CrimsonModMenu, alongside CrimsonModMenu-crash.log when an unhandled fault occurs.
+
+## Session module inventory
+
+Each Crimson Mod Menu session creates CrimsonModMenu-modules-YYYYMMDD-HHMMSS-mmmZ.log beside CrimsonModMenu.asi in the game Bin64 folder. The startup snapshot records the game executable, game file version, process identifier, and every loaded DLL, ASI, and EXE with its full path, image base, and image size. Windows loader notifications then append later module loads and reloads with UTC timestamps.
+
+The Diagnostics tab shows the current inventory path under Module inventory. Export support logs includes this inventory with the host and mod session logs. The inventory writer uses its own background thread and does not call the host asynchronous logger from a loader notification.

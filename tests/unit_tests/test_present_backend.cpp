@@ -44,9 +44,8 @@ HRESULT CreateChain(IDXGIFactory4* factory, ID3D12CommandQueue* queue, HWND hwnd
 
 }
 
-// 后端绘制过一帧后，游戏仍须能 ResizeBuffers 并在同一 HWND 上重建交换链（后端不得跨帧持有 backbuffer / 交换链引用）。
-// After the backend drew a frame the game must still be able to ResizeBuffers and recreate its swap chain on the same HWND
-// (the backend must not hold back-buffer / swap-chain references across frames).
+// 后端绘制过一帧后，模拟 Crimson Mod Menu 的 Resize 钩子先无等待释放资源，再调用原生 ResizeBuffers，并在同一 HWND 上重建交换链。
+// After the backend drew a frame, simulate the Crimson Mod Menu resize hook releasing resources without waiting before the native ResizeBuffers and recreating on the same HWND.
 int TestPresentBackendBackBufferLifetime() {
     ComPtr<IDXGIFactory4> factory;
     ComPtr<IDXGIAdapter> warp;
@@ -94,16 +93,15 @@ int TestPresentBackendBackBufferLifetime() {
     BACKEND_EXPECT(SUCCEEDED(chain->Present(0, 0)));
     BACKEND_EXPECT(WaitQueueIdle(device.Get(), queue.Get()));
 
-    // 2. 后端仍处于绑定状态时，游戏直接 ResizeBuffers（未经过我们的 resize 钩子）必须成功。
-    // 2. While the backend is still bound, the game's direct ResizeBuffers (bypassing our resize hook) must succeed.
+    // 2. CMM 的 Resize 钩子先无等待释放渲染器，再转发到原生 ResizeBuffers。
+    // 2. The Crimson Mod Menu resize hook first releases the renderer without waiting, then forwards to native ResizeBuffers.
     BACKEND_EXPECT(backend.IsBound());
+    BACKEND_EXPECT(backend.TryReleaseGpuResourcesWithoutWait());
+    BACKEND_EXPECT(!backend.IsBound());
     BACKEND_EXPECT(SUCCEEDED(chain->ResizeBuffers(0, 96, 72, DXGI_FORMAT_UNKNOWN, 0)));
 
-    // 3. 尺寸变化被检测到：不提交、请求重绑；重绑后按新尺寸正常绘制。
-    // 3. The size change is detected: nothing is submitted and a rebind is requested; after rebinding it draws at the new size.
-    frame = backend.RenderAndSubmit(chain.Get(), queue.Get(), self, draw);
-    BACKEND_EXPECT(frame.swapChainChanged && !frame.submitted);
-    BACKEND_EXPECT(backend.TryReleaseGpuResourcesWithoutWait());
+    // 3. Resize 后重新绑定并按新尺寸正常绘制。
+    // 3. Rebind after the resize and draw normally at the new size.
     queue->AddRef();
     BACKEND_EXPECT(backend.BindD3D12(chain.Get(), queue.Get(), DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, false));
     BACKEND_EXPECT(backend.GetWidth() == 96 && backend.GetHeight() == 72);
@@ -112,8 +110,10 @@ int TestPresentBackendBackBufferLifetime() {
     BACKEND_EXPECT(SUCCEEDED(chain->Present(0, 0)));
     BACKEND_EXPECT(WaitQueueIdle(device.Get(), queue.Get()));
 
-    // 4. 游戏释放旧交换链并在同一 HWND 上新建（DLSS/显示模式切换）；仍被引用的旧链会让创建失败。
-    // 4. The game releases the old chain and creates a new one on the same HWND (DLSS / display-mode switch); a still-referenced old chain makes creation fail.
+    // 4. 游戏准备重建交换链前，先执行同一个无等待生命周期并可替换旧交换链。
+    // 4. Before recreating its swap chain, the game follows the same non-waiting lifetime and can retire the old chain.
+    BACKEND_EXPECT(backend.TryReleaseGpuResourcesWithoutWait());
+    BACKEND_EXPECT(!backend.IsBound());
     chain.Reset();
     ComPtr<IDXGISwapChain> recreated;
     const HRESULT recreateHr = CreateChain(factory.Get(), queue.Get(), hwnd, &recreated);

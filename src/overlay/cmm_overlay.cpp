@@ -10,6 +10,7 @@
 #include "hook/cmm_managed_hooks.h"
 #include "../bridge/cmm_i18n.h"
 #include "../core/cmm_log.h"
+#include "../core/cmm_loaded_modules.h"
 #include "../core/cmm_diagnostics.h"
 #include "../core/cmm_environment.h"
 #include "audio/cmm_ui_audio.h"
@@ -158,6 +159,7 @@ void Overlay::WorkerLoop() {
         const HANDLE moduleEvent = hook::DxgiPresentHookEngine::Instance().ModuleNotificationEvent();
         if (moduleEvent) waitHandles[handleCount++] = moduleEvent;
         const DWORD waitRes = WaitForMultipleObjects(handleCount, waitHandles, FALSE, m_useComposition ? 16 : 250);
+        LoadedModuleBackgroundTick();
         if (waitRes == WAIT_OBJECT_0) {
             break;
         }
@@ -441,6 +443,8 @@ bool Overlay::Start(HMODULE selfModule) {
 // Stop the overlay: runs only once, then stops the thread, input subsystem, Present hook, and font loader in order
 bool Overlay::Stop() {
     if (m_stopping.exchange(true, std::memory_order_acq_rel)) return m_stopSafe.load(std::memory_order_acquire);
+    m_isClosing.store(false, std::memory_order_release);
+    m_openRequested.store(false, std::memory_order_release);
     OverlayInput::Instance().SetShuttingDown(true);
     if (m_stopEvent) SetEvent(m_stopEvent);
     if (m_workerThread) {

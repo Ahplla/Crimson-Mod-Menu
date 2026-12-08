@@ -5,6 +5,7 @@
 #include "cmm_function_hooks.h"
 #include "cmm_method_hook_pool.h"
 #include "../../core/cmm_log.h"
+#include "../../core/cmm_loaded_modules.h"
 #include "../../core/cmm_com_release.h"
 
 #include <MinHook.h>
@@ -390,6 +391,7 @@ HMODULE g_streamlineRetained = nullptr;
 std::mutex g_bootstrapMutex;
 
 void NTAPI OnModuleLoaded(ULONG reason, const ModuleNotificationData* data, void*) {
+    cmm::OnLoadedModuleNotification(reason, data);
     if (reason != 1 || !data || !data->baseName || !data->baseName->Buffer) return;
     const auto matches = [&](const wchar_t* expected, std::size_t expectedLen) {
         if (data->baseName->Length != expectedLen * sizeof(wchar_t)) return false;
@@ -414,6 +416,9 @@ void StartModuleNotifications() {
     const auto subscribe = reinterpret_cast<RegisterNotificationFn>(GetProcAddress(ntdll, "LdrRegisterDllNotification"));
     g_unregisterNotification = reinterpret_cast<UnregisterNotificationFn>(GetProcAddress(ntdll, "LdrUnregisterDllNotification"));
     g_signalModuleEvent = reinterpret_cast<SignalEventFn>(GetProcAddress(ntdll, "NtSetEvent"));
+    // 菜单可能晚于游戏初始化加载，先捕获最终库存再安装持续加载通知
+    // The menu may load after game initialization, so capture the final inventory before installing continuing load notifications
+    cmm::CaptureLoadedModuleStartup();
     if (!subscribe || !g_unregisterNotification || !g_signalModuleEvent) return;
     g_moduleWake = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     if (g_moduleWake && subscribe(0, &OnModuleLoaded, nullptr, &g_moduleNotification) < 0) {

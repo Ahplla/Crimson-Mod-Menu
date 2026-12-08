@@ -76,6 +76,7 @@ set(CMM_CORE_SOURCES
     src/api/cmm_api_v2.cpp
     src/audio/cmm_ui_audio.cpp
     src/core/cmm_log.cpp
+    src/core/cmm_loaded_modules.cpp
     src/core/cmm_log_export.cpp
     src/core/cmm_diagnostics.cpp
     src/core/cmm_environment.cpp
@@ -102,7 +103,8 @@ set(CMM_CORE_SOURCES
     src/overlay/cmm_tsf_ime.cpp
     src/overlay/hook/cmm_function_hooks.cpp
     src/overlay/hook/cmm_managed_hooks.cpp
-    src/overlay/hook/cmm_present_backend.cpp
+    src/overlay/hook/cmm_present_compositor.cpp
+    src/overlay/cmm_present_batch.cpp
     src/overlay/hook/cmm_dxgi_present_hook.cpp
     src/overlay/ui/cmm_ui_theme.cpp
     src/overlay/ui/cmm_ui_font_preview.cpp
@@ -117,7 +119,8 @@ set(CMM_CORE_SOURCES
     src/overlay/ui/cmm_text_editor_api.cpp
     src/overlay/cmm_overlay_renderer.cpp
     src/overlay/cmm_overlay.cpp
-    src/overlay/cmm_dcomp_backend.cpp
+    src/overlay/cmm_dcomp_device.cpp
+    src/overlay/cmm_dcomp_render_target.cpp
     src/resources/cmm_resources.rc
 )
 

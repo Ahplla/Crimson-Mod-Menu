@@ -7,12 +7,21 @@
 #include <d3d12.h>
 #include <dwrite.h>
 #include <dxgi1_4.h>
+#include <dxgi1_6.h>
 
 #include <array>
 #include <atomic>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <mutex>
+#include <vector>
+
+namespace cmm::cr_output {
+// 前向声明 CMM 的预乘 BGRA 层描述。
+// Forward-declare the CMM premultiplied BGRA layer description.
+struct FullscreenLayer;
+} // namespace cmm::cr_output
 
 // 本文件：PresentBackend 渲染后端声明 —— D3D12 原生命令列表合成、D3D11 兼容路径与软件 D2D DIB 回退，覆盖 SDR/scRGB/HDR10
 // This file: declares the PresentBackend render backend — native D3D12 command-list compositing, the D3D11 compatibility path, and the software D2D DIB fallback, covering SDR/scRGB/HDR10.
@@ -47,22 +56,24 @@ bool QueueMatchesSwapChainDevice(IDXGISwapChain* swapChain, ID3D12CommandQueue* 
 // Zero D3D11On12 and zero third-party proxy-device conflicts; full support for SDR sRGB / scRGB / HDR10 PQ (Full & Studio)
 class PresentBackend {
 public:
-    // 后台缓冲与帧槽上限（魔法数字 8：DXGI 交换链最多 8 个 backbuffer，帧槽与之对齐）
-    // Back-buffer and frame-slot cap (magic number 8: a DXGI swap chain has at most 8 back buffers; frame slots are aligned with that)
-    static constexpr std::size_t kMaxBackBuffers = 8;
-    static constexpr std::size_t kFrameSlots     = 8;
+    // 后台缓冲与帧槽上限与 Crimson Route 的 16 槽资源环一致。
+    // The back-buffer and frame-slot caps match the Crimson Route 16-slot resource ring.
+    static constexpr std::size_t kMaxBackBuffers = 16;
+    static constexpr std::size_t kFrameSlots     = 16;
     // 帧槽全部占用时的等待上限，超时后放弃本帧以避免拖动游戏线程（适当放宽以兼容帧生成队列深度）
     // Upper bound for waiting when every frame slot is busy; the frame is abandoned on timeout so the game thread is not dragged (relaxed slightly for frame-generation queue depth)
     static constexpr DWORD       kSlotBusyWaitMilliseconds = 8;
 
-    PresentBackend() = default;
-    ~PresentBackend() { ReleaseAll(); }
+    PresentBackend();
+    ~PresentBackend();
 
     PresentBackend(const PresentBackend&) = delete;
     PresentBackend& operator=(const PresentBackend&) = delete;
 
     // 尝试无等待释放 GPU 资源（用于 ResizeBuffers 回调内，绝不阻塞游戏线程）
     // Try to release GPU resources without waiting (used inside the ResizeBuffers callback; never blocks the game thread)
+    // 成功时解除交换链绑定并销毁交换链相关的 GPU 资源，下一帧按当前描述重新绑定。
+    // On success this unbinds the swap chain and destroys swap-chain GPU resources so the next frame rebinds from the current description.
     // 预热跨交换链共享的 D2D 与 DWrite 工厂以及合成着色器字节码（可在后台线程调用，减少首次打开菜单卡顿）
     // Prewarm swap-chain-independent D2D and DWrite factories plus composite shader blobs (safe on a background thread to avoid first-open hitches)
     void PrewarmSharedResources();
@@ -90,8 +101,8 @@ public:
     // 确保软件 D2D DIB 渲染目标就绪
     // Ensure the software D2D DIB render target is ready
     bool EnsureSoftwareDib(HMODULE selfModule);
-    // 尝试初始化硬件 GPU D2D 渲染目标（独立 D3D11 + 共享纹理直通 D3D12，失败时自动回退软件 DIB）
-    // Try to initialize a hardware GPU D2D target (standalone D3D11 + shared-texture passthrough to D3D12; falls back to the software DIB on failure)
+    // 确保 Crimson Route D2D 合成资源就绪，绘制内容仍使用 CMM 软件字体的预乘 BGRA 层。
+    // Ensure the Crimson Route D2D compositor resources are ready while drawing CMM premultiplied BGRA layers from software fonts.
     bool EnsureGpuD2dTarget(HMODULE selfModule);
 
     // 渲染一帧并提交至当前交换链 backbuffer；返回绘制结果与是否保持打开
@@ -119,7 +130,11 @@ public:
     // 颜色通知线程只读取已发布的绑定状态，不访问正在重建的渲染资源。
     // The color notification thread only reads published bind state, never resources being rebuilt.
     bool MatchesBoundColorSpace(IDXGISwapChain* chain, DXGI_COLOR_SPACE_TYPE color) const noexcept {
-        return m_colorSpaceChain.load(std::memory_order_acquire) == chain &&
+        const std::uint64_t binding =
+            m_bindingGeneration.load(std::memory_order_acquire);
+        return binding != 0 &&
+            m_colorSpaceChain.load(std::memory_order_acquire) == chain &&
+            m_colorSpaceGeneration.load(std::memory_order_acquire) == binding &&
             m_boundColorSpace.load(std::memory_order_acquire) == static_cast<int>(color);
     }
     bool IsD3D12() const noexcept { return m_isD3D12; }
@@ -136,6 +151,26 @@ public:
     float GetPaperWhiteNits() const noexcept { return m_sdrWhiteNits; }
 
 private:
+    struct OutputState;
+    // 初始化 Crimson Route 的交换链代际、RTV 缓存、命令环和 D3D12 私有合成器。
+    // Initialize the Crimson Route swap-chain generation, RTV cache, command ring and D3D12 private compositor.
+    bool InitializeD3D12DeviceResources();
+    // 记录 Crimson Route 的 BGRA 上传和透明合成命令。
+    // Record the Crimson Route BGRA upload and transparent compositing commands.
+    bool RecordD3D12Output(ID3D12GraphicsCommandList* list, std::size_t frame,
+                           UINT backBufferIndex, ID3D12Resource* target,
+                           D3D12_CPU_DESCRIPTOR_HANDLE rtv,
+                           D3D12_CPU_DESCRIPTOR_HANDLE srgbRtv);
+    // 将 CMM DIB 上传到 D3D11 私有层，不改动游戏 immediate context 的资源绑定。
+    // Upload CMM DIBs to D3D11 private layers without changing game immediate-context bindings.
+    HRESULT UploadD3D11Layers(ID3D11DeviceContext* context,
+                              const cr_output::FullscreenLayer& main,
+                              const std::uint8_t* navigationPixels,
+                              UINT navigationWidth, UINT navigationHeight,
+                              UINT navigationStride);
+    // 比较 CMM 逐行输出，并只标记真正变化的保守矩形。
+    // Compare CMM row output and mark only conservative rectangles that really changed.
+    void UpdatePreparedContent(bool* changed, bool* fullFrameChanged);
     // 释放软件 DIB 资源
     // Release the software DIB resources
     void ReleaseSoftwareDib();
@@ -175,6 +210,12 @@ private:
     // 仅作身份比较，不持有引用：持有交换链引用会阻止游戏销毁并重建它（DLSS/显示模式切换）
     // Identity comparison only, no reference held: holding one would stop the game from destroying and recreating it (DLSS / display-mode switch)
     IDXGISwapChain*       m_swapChain = nullptr;
+    // 交换链绑定代次：颜色通知线程用该原子值确认世代未发生变化。
+    // Swap-chain binding generation used by the color-notification thread to confirm the generation is unchanged.
+    std::atomic<std::uint64_t> m_bindingGeneration{0};
+    // 颜色空间通知对应的精确交换链绑定代次。
+    // Exact swap-chain binding generation associated with the published color space.
+    std::atomic<std::uint64_t> m_colorSpaceGeneration{0};
     HWND                  m_hwnd = nullptr;
     UINT                  m_width = 0;
     UINT                  m_height = 0;
@@ -202,74 +243,14 @@ private:
     HGDIOBJ               m_dibPrevObj = nullptr;
     std::uint8_t*         m_dibPixels = nullptr;
     UINT                  m_dibStride = 0;
-
-    // 硬件 GPU D2D 资源（独立 D3D11 设备 + 共享纹理）
-    // Hardware GPU D2D resources (standalone D3D11 device + shared texture)
-    bool                  m_gpuOverlayAttempted = false;
-    bool                  m_gpuOverlayActive = false;
-    ID3D11Device*         m_gpuD3d11Device = nullptr;
-    ID3D11DeviceContext*  m_gpuD3d11Ctx = nullptr;
-    ID3D11Texture2D*      m_gpuD3d11Tex = nullptr;
-    // 共享 fence 在 GPU 队列间交接纹理，避免 CPU 轮询和跨帧读写竞争。
-    // Shared fences hand textures between GPU queues without CPU polling or cross-frame read/write races.
-    ID3D11DeviceContext4* m_gpuContext4 = nullptr;
-    ID3D11Fence*         m_gpuFence11 = nullptr;
-    ID3D12Fence*         m_gpuFence12 = nullptr;
-    UINT64               m_gpuFenceValue = 0, m_gpuWriteDone = 0, m_gpuReadDone = 0;
-    ID2D1RenderTarget*    m_gpuD2dTarget = nullptr;
-
-    // D3D12 资源
-    // D3D12 resources
+    // 游戏 D3D12 设备与提交队列；backbuffer RTV、命令环和 fence 由 OutputState 持有。
+    // Game D3D12 device and submission queue; OutputState owns backbuffer RTVs, command rings and fences.
     ID3D12Device*               m_d3d12Device = nullptr;
     ID3D12CommandQueue*         m_d3d12Queue = nullptr;
-    ID3D12DescriptorHeap*       m_rtvHeap = nullptr;
-    UINT                        m_rtvStride = 0;
-    // 不跨帧持有 backbuffer：每帧 GetBuffer、重写 RTV、提交后立即释放，否则 ResizeBuffers/重建交换链会失败
-    // No back buffer is held across frames: each frame GetBuffer, rewrite the RTV and release right after submission; otherwise ResizeBuffers / swap-chain recreation fails
-    ID3D12RootSignature*        m_rootSig = nullptr;
-    ID3D12PipelineState*        m_psoBlend = nullptr;
-    ID3D12PipelineState*        m_psoOverwrite = nullptr;
-    ID3D12DescriptorHeap*       m_srvHeap = nullptr;
-    UINT                        m_srvStride = 0;
-    ID3D12Resource*             m_overlayTex = nullptr;
-    D3D12_RESOURCE_STATES       m_overlayTexState = D3D12_RESOURCE_STATE_COPY_DEST;
-    ID3D12Resource*             m_sceneTex = nullptr;
-    D3D12_RESOURCE_STATES       m_sceneTexState = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
-    UINT                        m_uploadRowPitch = 0;
-    // 每帧槽的命令分配器/命令列表/上传缓冲（环形复用，避免每帧分配）
-    // Per-frame-slot command allocators/lists/upload buffers (ring-reused to avoid per-frame allocation)
-    std::array<ID3D12CommandAllocator*, kFrameSlots>    m_allocators{};
-    std::array<ID3D12GraphicsCommandList*, kFrameSlots> m_cmdLists{};
-    std::array<ID3D12Resource*, kFrameSlots>            m_uploadBuffers{};
-    std::array<std::uint8_t*, kFrameSlots>              m_uploadMapped{};
-    std::array<UINT64, kFrameSlots>                     m_slotFenceValues{};
-    ID3D12Fence*                m_fence = nullptr;
-    HANDLE                      m_fenceEvent = nullptr;
-    UINT64                      m_nextFenceValue = 0;
-    std::size_t                 m_nextSlot = 0;
 
-    // D3D11 资源
-    // D3D11 resources
-    ID3D11Device*             m_d3d11Device = nullptr;
-    ID3D11DeviceContext*      m_d3d11Ctx = nullptr;
-    // 独立延迟上下文录制合成；执行时恢复游戏立即上下文的完整状态。
-    // Record composition on a private deferred context and restore the entire game context on execution.
-    ID3D11DeviceContext* m_d3d11DrawCtx = nullptr;
-    // 单线程设备不能创建延迟上下文，改用完整上下文状态交换。
-    // Single-threaded devices cannot create deferred contexts, so use complete context-state swapping instead.
-    ID3D11DeviceContext1* m_d3d11StateCtx = nullptr;
-    ID3DDeviceContextState* m_d3d11PrivateState = nullptr;
-    ID3D11Texture2D*          m_d3d11OverlayTex = nullptr;
-    ID3D11ShaderResourceView* m_d3d11OverlaySrv = nullptr;
-    ID3D11Texture2D*          m_d3d11SceneTex = nullptr;
-    ID3D11ShaderResourceView* m_d3d11SceneSrv = nullptr;
-    ID3D11VertexShader*       m_d3d11Vs = nullptr;
-    ID3D11PixelShader*        m_d3d11Ps = nullptr;
-    ID3D11Buffer*             m_d3d11Cb = nullptr;
-    ID3D11BlendState*         m_d3d11Blend = nullptr;
-    ID3D11BlendState*         m_d3d11Overwrite = nullptr;
-    ID3D11RasterizerState*    m_d3d11Raster = nullptr;
-    ID3D11SamplerState*       m_d3d11Sampler = nullptr;
+    // Crimson Route GPU 输出生命周期与共享 D2D 资源。
+    // Crimson Route GPU output lifecycle and shared D2D resources.
+    std::unique_ptr<OutputState> m_output;
 };
 
 } // namespace cmm::hook
