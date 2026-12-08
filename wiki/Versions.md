@@ -4,7 +4,7 @@
 
 | Version dimension | Value | Meaning |
 | --- | --- | --- |
-| Product version | 1.3.0 | Crimson Mod Menu product identity covered by this edition |
+| Product version | 1.4.0 | Crimson Mod Menu product identity covered by this edition |
 | API version | 1 | The single function table obtained through CrimsonModMenu_GetApi |
 | Registration ABI version | 1 | Value supplied in CrimsonModRegistration.abi_version |
 | Function table | CrimsonModMenuApiV1 | 119 operations covering public mod features (960 bytes on Windows x64) |
