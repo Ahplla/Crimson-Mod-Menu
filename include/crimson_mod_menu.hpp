@@ -6,15 +6,26 @@
 // v1 的纯数据构造与绑定辅助函数，不依赖宿主导出解析。
 // Pure v1 data builders and binding helpers, independent of host export resolution.
 #include <windows.h>
+#include <unknwn.h>
 #include <xinput.h>
+#include <atomic>
 #include <charconv>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdint>
+#include <deque>
+#include <exception>
+#include <functional>
+#include <initializer_list>
+#include <limits>
+#include <memory>
+#include <mutex>
 #include <string>
 #include <string_view>
-#include <limits>
+#include <unordered_map>
+#include <vector>
 
 namespace crimson {
 
@@ -691,6 +702,12 @@ inline bool HasEnableSwitch(HMODULE host = detail::HostModule()) {
 class Client {
 public:
     bool Connect(HMODULE host = detail::HostModule()) { return LoadApi(api_,host); }
+    // 等待宿主加载并连接（不可在 DllMain 中调用）
+    // Wait for the host to load and connect (never call inside DllMain)
+    inline bool WaitAndConnect(std::chrono::milliseconds timeout = std::chrono::milliseconds{15000});
+    // 等待宿主、未就绪时提示玩家并连接（不可在 DllMain 中调用）
+    // Wait for the host, prompt the player if missing or unloaded, and connect (never call inside DllMain)
+    inline bool RequireAndConnect(const char* mod_name, std::chrono::milliseconds timeout = std::chrono::milliseconds{15000});
     bool HasEnableSwitch() const { return CRIMSON_API_HAS(api_, is_mod_enabled) && CRIMSON_API_HAS(api_, set_enabled_listener); }
     explicit operator bool() const noexcept { return api_.register_mod != nullptr; }
     const CrimsonModMenuApiV1& Api() const noexcept { return api_; }
@@ -777,6 +794,50 @@ public:
     bool GetHookDiagnostics(CrimsonHookDiagnostics& out_diag) const {
         out_diag.struct_size = sizeof(out_diag);
         return CRIMSON_API_HAS(api_, get_hook_diagnostics) && api_.get_hook_diagnostics(&out_diag) != 0;
+    }
+
+    // 宿主语言、叠加层帧信息、安全内存访问与物理输入辅助方法
+    // Host language, overlay frame info, safe memory access and physical input helpers
+    std::string ActiveLanguage() const {
+        if (!CRIMSON_API_HAS(api_, copy_active_language)) return {};
+        char buf[64]{};
+        return api_.copy_active_language(buf, sizeof(buf)) != 0 ? std::string(buf) : std::string{};
+    }
+    int OverlayState(const char* mod_id, const char* layer_id) const {
+        return CRIMSON_API_HAS(api_, overlay_state) ? api_.overlay_state(mod_id, layer_id) : 0;
+    }
+    uint64_t GameFontRevision() const {
+        return CRIMSON_API_HAS(api_, game_font_revision) ? api_.game_font_revision() : 0;
+    }
+    bool GetOverlayFrameInfo(CrimsonOverlayFrameInfo& out_info) const {
+        out_info = {};
+        out_info.struct_size = sizeof(out_info);
+        return CRIMSON_API_HAS(api_, get_overlay_frame_info) && api_.get_overlay_frame_info(&out_info) != 0;
+    }
+    bool IsMemoryReadable(const void* address, size_t bytes) const {
+        return CRIMSON_API_HAS(api_, memory_is_readable) && api_.memory_is_readable(address, bytes) != 0;
+    }
+    bool IsMemoryExecutable(const void* address) const {
+        return CRIMSON_API_HAS(api_, memory_is_executable) && api_.memory_is_executable(address) != 0;
+    }
+    bool QueryMemory(const void* address, CrimsonMemoryRegion& out_region) const {
+        out_region = {};
+        out_region.struct_size = sizeof(out_region);
+        return CRIMSON_API_HAS(api_, memory_query) && api_.memory_query(address, &out_region) != 0;
+    }
+    template <class T>
+    bool ReadMemory(const void* source, T& out_value) const {
+        return CRIMSON_API_HAS(api_, memory_read) && api_.memory_read(source, &out_value, sizeof(T)) != 0;
+    }
+    bool IsKeyDown(uint32_t virtual_key) const {
+        return CRIMSON_API_HAS(api_, read_key_down) && api_.read_key_down(virtual_key) != 0;
+    }
+    bool ReadGamepad(uint32_t controller_index, CrimsonGamepadState& out_state) const {
+        out_state = {};
+        return CRIMSON_API_HAS(api_, read_gamepad) && api_.read_gamepad(controller_index, &out_state) != 0;
+    }
+    bool PrepareHookMemory(const char* module_name = nullptr) const {
+        return CRIMSON_API_HAS(api_, prepare_hook_memory) && api_.prepare_hook_memory(module_name) != 0;
     }
 private:
     CrimsonModMenuApiV1 api_{};
@@ -1081,6 +1142,189 @@ public:
     }
     bool RemoveAllHooks() const {
         return CRIMSON_API_HAS(Api(), remove_mod_hooks) && Api().remove_mod_hooks(id_.c_str()) != 0;
+    }
+
+    // 带类型检查的持久化读取辅助方法（无需手动管理 CrimsonSettingValue 与字符串缓冲）
+    // Typed persistence read helpers (no manual CrimsonSettingValue or string buffer boilerplate)
+    bool GetStoredBool(const char* tab, const char* item, bool fallback = false) const {
+        CrimsonSettingValue v{};
+        std::string text;
+        return GetStoredValue(tab, item, v, text) && v.type == CRIMSON_VALUE_BOOL ? (v.bool_val != 0) : fallback;
+    }
+    int GetStoredInt(const char* tab, const char* item, int fallback = 0) const {
+        CrimsonSettingValue v{};
+        std::string text;
+        return GetStoredValue(tab, item, v, text) && v.type == CRIMSON_VALUE_INT ? v.int_val : fallback;
+    }
+    float GetStoredFloat(const char* tab, const char* item, float fallback = 0.0f) const {
+        CrimsonSettingValue v{};
+        std::string text;
+        return GetStoredValue(tab, item, v, text) && v.type == CRIMSON_VALUE_FLOAT ? v.float_val : fallback;
+    }
+    std::string GetStoredString(const char* tab, const char* item, std::string fallback = {}) const {
+        CrimsonSettingValue v{};
+        std::string text;
+        return GetStoredValue(tab, item, v, text) && v.type == CRIMSON_VALUE_STRING ? text : fallback;
+    }
+    CrimsonColorRGBA GetStoredColor(const char* tab, const char* item,
+                                    CrimsonColorRGBA fallback = {255, 255, 255, 255}) const {
+        CrimsonSettingValue v{};
+        std::string text;
+        return GetStoredValue(tab, item, v, text) && v.type == CRIMSON_VALUE_COLOR ? v.color_val : fallback;
+    }
+
+    // 简化 Toast 与确认弹窗提交（有标题或副标题时自动选择 PANEL 样式）
+    // Simplified Toast and dialog helpers (automatically selects PANEL style when title or subtitle is non-empty)
+    CrimsonToastHandle ShowToast(const char* message, const char* title = nullptr,
+                                 uint32_t style = UINT32_MAX, uint32_t duration_ms = 3000,
+                                 const char* subtitle = nullptr) const {
+        CrimsonToast toast = CrimsonToastDefaults();
+        const bool has_header = (title && *title) || (subtitle && *subtitle);
+        toast.style = (style == UINT32_MAX) ? (has_header ? CRIMSON_TOAST_PANEL : CRIMSON_TOAST_SHORT) : style;
+        toast.title = has_header ? title : nullptr;
+        toast.subtitle = (toast.style != CRIMSON_TOAST_SHORT && subtitle && *subtitle) ? subtitle : nullptr;
+        toast.message = message;
+        if (duration_ms > 0) toast.duration_ms = duration_ms;
+        return ShowToast(toast);
+    }
+    CrimsonDialogHandle ShowMessage(const char* title, const char* message,
+                                    const char* yes_text = nullptr, const char* no_text = nullptr,
+                                    CrimsonDialogResultFn on_result = nullptr, void* user_data = nullptr,
+                                    uint32_t yes_hold_ms = 0, uint32_t no_hold_ms = 0) const {
+        CrimsonDialogOptions opts{};
+        opts.title = title;
+        opts.message = message;
+        opts.yes_text = yes_text;
+        opts.no_text = no_text;
+        opts.yes_hold_ms = yes_hold_ms;
+        opts.no_hold_ms = no_hold_ms;
+        opts.on_result = on_result;
+        opts.user_data = user_data;
+        return ShowDialog(opts);
+    }
+
+    // 带函数指针类型的托管 Hook 安装模板（省去手动填充结构与 void* 强转）
+    // Typed managed Hook installation templates (avoids manual struct setup and void* casts)
+    template <class Fn>
+    CrimsonHookHandle InstallHookT(void* target, Fn detour, Fn* original_out,
+                                   const char* hook_name = nullptr, int32_t priority = 0,
+                                   uint32_t flags = CRIMSON_HOOK_AUTO_DISABLE_WITH_MOD) const {
+        return InstallHook(target, reinterpret_cast<void*>(detour), reinterpret_cast<void**>(original_out),
+                           hook_name, priority, flags);
+    }
+    template <class Fn>
+    CrimsonHookHandle InstallExportHookT(const char* module_name, const char* proc_name,
+                                         Fn detour, Fn* original_out,
+                                         const char* hook_name = nullptr, int32_t priority = 0,
+                                         uint32_t flags = CRIMSON_HOOK_AUTO_DISABLE_WITH_MOD) const {
+        return InstallExportHook(module_name, proc_name, reinterpret_cast<void*>(detour),
+                                 reinterpret_cast<void**>(original_out), hook_name, priority, flags);
+    }
+    template <class Fn>
+    CrimsonHookHandle ScanAndInstallHookT(const char* pattern_ida, Fn detour, Fn* original_out,
+                                          const char* hook_name = nullptr, const char* module_name = nullptr,
+                                          int32_t result_offset = 0, int32_t priority = 0,
+                                          uint32_t scan_flags = CRIMSON_SCAN_REQUIRE_UNIQUE | CRIMSON_SCAN_REQUIRE_FUNCTION_START,
+                                          uint32_t hook_flags = CRIMSON_HOOK_AUTO_DISABLE_WITH_MOD,
+                                          CrimsonScanResult* out_scan = nullptr) const {
+        CrimsonScanRequest scan{};
+        scan.struct_size = sizeof(scan);
+        scan.module_name = module_name;
+        scan.scope = CRIMSON_SCAN_SCOPE_EXECUTABLE;
+        scan.pattern_ida = pattern_ida;
+        scan.result_offset = result_offset;
+        scan.flags = scan_flags;
+
+        CrimsonHookRequest hook{};
+        hook.struct_size = sizeof(hook);
+        hook.hook_name = hook_name;
+        hook.detour = reinterpret_cast<void*>(detour);
+        hook.original_out = reinterpret_cast<void**>(original_out);
+        hook.priority = priority;
+        hook.flags = hook_flags;
+        return ScanAndInstallHook(scan, hook, out_scan);
+    }
+
+    // 托管模组文件辅助方法（统一使用命名空间相对路径与原子替换写入）
+    // Host-managed mod file helpers (relative namespace paths and atomic write-and-replace)
+    std::string DataDir() const {
+        if (!CRIMSON_API_HAS(Api(), get_mod_data_dir)) return {};
+        char buf[1024]{};
+        return Api().get_mod_data_dir(id_.c_str(), buf, sizeof(buf)) != 0 ? std::string(buf) : std::string{};
+    }
+    std::string FilePath(const char* relative) const {
+        if (!CRIMSON_API_HAS(Api(), get_mod_file_path) || !relative) return {};
+        char buf[1024]{};
+        return Api().get_mod_file_path(id_.c_str(), relative, buf, sizeof(buf)) != 0 ? std::string(buf) : std::string{};
+    }
+    bool FileExists(const char* relative) const {
+        return CRIMSON_API_HAS(Api(), file_exists) && relative && Api().file_exists(id_.c_str(), relative) != 0;
+    }
+    bool ReadModFile(const char* relative, std::string& out_data) const {
+        out_data.clear();
+        if (!CRIMSON_API_HAS(Api(), file_open) || !CRIMSON_API_HAS(Api(), file_read) ||
+            !CRIMSON_API_HAS(Api(), file_size) || !CRIMSON_API_HAS(Api(), file_close) || !relative) {
+            return false;
+        }
+        CrimsonFileHandle h = Api().file_open(id_.c_str(), relative, CRIMSON_FILE_READ);
+        if (!h) return false;
+        const int64_t size = Api().file_size(h);
+        if (size < 0 || size > 64LL * 1024 * 1024) {
+            Api().file_close(h);
+            return false;
+        }
+        out_data.resize(static_cast<size_t>(size));
+        size_t offset = 0;
+        bool ok = true;
+        while (offset < out_data.size()) {
+            const size_t rem = out_data.size() - offset;
+            const uint32_t chunk = rem > 65536u ? 65536u : static_cast<uint32_t>(rem);
+            const int64_t got = Api().file_read(h, out_data.data() + offset, chunk);
+            if (got <= 0) { ok = false; break; }
+            offset += static_cast<size_t>(got);
+        }
+        Api().file_close(h);
+        if (!ok) out_data.clear();
+        return ok;
+    }
+    bool WriteModFile(const char* relative, std::string_view data) const {
+        if (!CRIMSON_API_HAS(Api(), file_open) || !CRIMSON_API_HAS(Api(), file_write) ||
+            !CRIMSON_API_HAS(Api(), file_flush) || !CRIMSON_API_HAS(Api(), file_close) ||
+            !CRIMSON_API_HAS(Api(), file_replace) || !relative || !*relative) {
+            return false;
+        }
+        const std::string tmp = std::string(relative) + ".pending";
+        CrimsonFileHandle h = Api().file_open(
+            id_.c_str(), tmp.c_str(),
+            CRIMSON_FILE_WRITE | CRIMSON_FILE_CREATE | CRIMSON_FILE_TRUNCATE);
+        if (!h) return false;
+        size_t offset = 0;
+        bool ok = true;
+        while (offset < data.size()) {
+            const size_t rem = data.size() - offset;
+            const uint32_t chunk = rem > 65536u ? 65536u : static_cast<uint32_t>(rem);
+            const int64_t wrote = Api().file_write(h, data.data() + offset, chunk);
+            if (wrote <= 0) { ok = false; break; }
+            offset += static_cast<size_t>(wrote);
+        }
+        if (ok) ok = Api().file_flush(h) != 0;
+        Api().file_close(h);
+        if (!ok) {
+            if (CRIMSON_API_HAS(Api(), file_delete)) Api().file_delete(id_.c_str(), tmp.c_str());
+            return false;
+        }
+        return Api().file_replace(id_.c_str(), tmp.c_str(), relative) != 0;
+    }
+    bool RemoveModFile(const char* relative) const {
+        return CRIMSON_API_HAS(Api(), file_delete) && relative && Api().file_delete(id_.c_str(), relative) != 0;
+    }
+    bool CopyModFile(const char* source_relative, const char* target_relative, bool overwrite = false) const {
+        return CRIMSON_API_HAS(Api(), file_copy) && source_relative && target_relative &&
+               Api().file_copy(id_.c_str(), source_relative, target_relative, overwrite ? 1 : 0) != 0;
+    }
+    bool ImportLegacyFile(const char* source_path, const char* target_relative, bool overwrite = false) const {
+        return CRIMSON_API_HAS(Api(), file_import_legacy) && source_path && target_relative &&
+               Api().file_import_legacy(id_.c_str(), source_path, target_relative, overwrite ? 1 : 0) != 0;
     }
 private:
     const CrimsonModMenuApiV1& Api() const { return client_.Api(); }
@@ -1396,16 +1640,19 @@ inline bool IsInstalled() {
     return IsHostLoaded() || detail::HostFileExistsIn(detail::ProcessDirectory());
 }
 
-// 等待宿主加载，超时返回 false；默认 15 秒，间隔 50 毫秒。
-// Wait for the host to load and return false on timeout, using 15 seconds by default and a 50 millisecond interval.
+// 等待宿主加载，超时或收到取消信号返回 false；默认 15 秒，间隔 50 毫秒。
+// Wait for the host to load and return false on timeout or cancellation, using 15 seconds by default and a 50 millisecond interval.
 // 只能在模块加载回调之外的线程调用，DllMain 里占用加载器锁会等不到宿主。
 // Call this outside the module load callback only: holding the loader lock inside DllMain prevents the host from ever appearing.
-inline bool WaitForHost(std::chrono::milliseconds timeout = kHostWaitDefault) {
+inline bool WaitForHost(std::chrono::milliseconds timeout = kHostWaitDefault,
+                        const std::atomic<bool>* cancel = nullptr) {
     if (IsHostLoaded()) return true;
+    if (cancel && cancel->load(std::memory_order_acquire)) return false;
     if (timeout.count() <= 0) return false;
     const ULONGLONG deadline = GetTickCount64() + static_cast<ULONGLONG>(timeout.count());
     for (;;) {
         if (IsHostLoaded()) return true;
+        if (cancel && cancel->load(std::memory_order_acquire)) return false;
         const ULONGLONG now = GetTickCount64();
         if (now >= deadline) return false;
         const ULONGLONG remaining = deadline - now;
@@ -1424,20 +1671,3409 @@ inline std::string DetectSystemLanguage() {
 // Self check entry point: wait for the host first, then show the prompt that matches the installation state, returning false so the mod stops loading.
 // 未安装时提示安装并附下载页；已安装但没加载时提示检查 ASI 加载器，两种情况的「是」都会打开下载页。
 // The prompt asks for installation with the download page when absent, and asks to check the ASI loader when installed but not loaded; yes opens the download page in both cases.
-inline bool RequireHost(const char* mod_name, std::chrono::milliseconds timeout = kHostWaitDefault) {
-    if (WaitForHost(timeout)) return true;
+inline bool RequireHost(const char* mod_name, std::chrono::milliseconds timeout = kHostWaitDefault,
+                        const std::atomic<bool>* cancel = nullptr) {
+    if (WaitForHost(timeout, cancel)) return true;
+    if (cancel && cancel->load(std::memory_order_acquire)) return false;
     const bool installed = IsInstalled();
     const auto& text = detail::TextForSystem(installed ? detail::kRequirementUnloaded : detail::kRequirementMissing);
     if (detail::ShowRequirement(text, mod_name)) detail::OpenRequirementPage();
     return false;
 }
 
+inline bool Client::WaitAndConnect(std::chrono::milliseconds timeout) {
+    return WaitForHost(timeout) && Connect();
+}
+
+inline bool Client::RequireAndConnect(const char* mod_name, std::chrono::milliseconds timeout) {
+    return RequireHost(mod_name, timeout) && Connect();
+}
+
+// 声明式高层模组封装：自动托管连接、持久化恢复、回调分发、重置、放弃、本地化、提示与安全挂钩。
+// Declarative high-level mod wrapper: handles connection, persistence restore, callback dispatch, reset, discard, localization, tooltips and safe hooking.
+// 与 Client / Mod 完全兼容并存，现有模组升级头文件无需修改任何代码。
+// Fully additive alongside Client and Mod; existing mods need zero code changes when updating this header.
+#pragma push_macro("min")
+#pragma push_macro("max")
+#undef min
+#undef max
+
+// 回调异常边界辅助：捕获全部 C++ 异常，防止异常跨过 C ABI 边界导致游戏崩溃。
+// Callback exception guards: contain all C++ exceptions so they never cross the C ABI boundary and crash the game.
+template <class Operation>
+inline int GuardQuery(std::atomic<bool>& failed, Operation&& operation) noexcept {
+    try {
+        return operation();
+    } catch (...) {
+        failed.store(true, std::memory_order_release);
+        return 0;
+    }
+}
+
+template <class Operation>
+inline void GuardEvent(std::atomic<bool>& failed, Operation&& operation) noexcept {
+    try {
+        operation();
+    } catch (...) {
+        failed.store(true, std::memory_order_release);
+    }
+}
+
+// 拥有完整字符串所有权的保存记录，可安全移交后台线程而无悬空指针风险。
+// Deep-copied save record owning its strings, safe to hand to worker threads without dangling pointers.
+struct OwnedConfigEntry {
+    std::string tab;
+    std::string item;
+    CrimsonSettingValue value{};
+    std::string text;
+
+    static OwnedConfigEntry FromC(const CrimsonModConfigEntry& entry) {
+        OwnedConfigEntry owned{};
+        owned.tab = entry.tab_key ? entry.tab_key : "";
+        owned.item = entry.item_key ? entry.item_key : "";
+        owned.value = entry.value;
+        if (entry.value.type == CRIMSON_VALUE_STRING) {
+            owned.text = entry.value.str_val ? entry.value.str_val : "";
+            owned.value.str_val = nullptr;
+        }
+        return owned;
+    }
+};
+
+// 线程安全的设置值容器：标量使用原子操作，字符串与颜色使用互斥锁快照，消除游戏线程与菜单回调的数据竞争。
+// Thread-safe setting container: atomics for scalars and mutex snapshots for strings and colors, eliminating data races between gameplay and menu threads.
+template <class T>
+class Setting {
+public:
+    Setting() = default;
+    explicit Setting(T initial) : value_(std::move(initial)) {}
+    Setting(const Setting&) = delete;
+    Setting& operator=(const Setting&) = delete;
+
+    T Get() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return value_;
+    }
+    void Set(T next) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        value_ = std::move(next);
+    }
+    operator T() const { return Get(); }
+    Setting& operator=(T next) {
+        Set(std::move(next));
+        return *this;
+    }
+
+private:
+    mutable std::mutex mutex_;
+    T value_{};
+};
+
+template <>
+class Setting<bool> {
+public:
+    Setting() = default;
+    explicit Setting(bool initial) noexcept : value_(initial) {}
+    Setting(const Setting&) = delete;
+    Setting& operator=(const Setting&) = delete;
+    bool Get() const noexcept { return value_.load(std::memory_order_acquire); }
+    void Set(bool next) noexcept { value_.store(next, std::memory_order_release); }
+    operator bool() const noexcept { return Get(); }
+    Setting& operator=(bool next) noexcept { Set(next); return *this; }
+private:
+    std::atomic<bool> value_{false};
+};
+
+template <>
+class Setting<int> {
+public:
+    Setting() = default;
+    explicit Setting(int initial) noexcept : value_(initial) {}
+    Setting(const Setting&) = delete;
+    Setting& operator=(const Setting&) = delete;
+    int Get() const noexcept { return value_.load(std::memory_order_acquire); }
+    void Set(int next) noexcept { value_.store(next, std::memory_order_release); }
+    operator int() const noexcept { return Get(); }
+    Setting& operator=(int next) noexcept { Set(next); return *this; }
+private:
+    std::atomic<int> value_{0};
+};
+
+template <>
+class Setting<float> {
+public:
+    Setting() = default;
+    explicit Setting(float initial) noexcept : value_(initial) {}
+    Setting(const Setting&) = delete;
+    Setting& operator=(const Setting&) = delete;
+    float Get() const noexcept { return value_.load(std::memory_order_acquire); }
+    void Set(float next) noexcept { value_.store(next, std::memory_order_release); }
+    operator float() const noexcept { return Get(); }
+    Setting& operator=(float next) noexcept { Set(next); return *this; }
+private:
+    std::atomic<float> value_{0.0f};
+};
+
+// 游戏字体集合的 RAII 封装：自动跟踪字体版本号、失败保留旧字体、析构自动 Release COM 引用。
+// RAII wrapper for owned game font collections: tracks font revision, keeps prior valid font on failure, and auto-releases COM refs.
+class OwnedFont {
+public:
+    OwnedFont() = default;
+    ~OwnedFont() { Reset(); }
+    OwnedFont(const OwnedFont&) = delete;
+    OwnedFont& operator=(const OwnedFont&) = delete;
+    OwnedFont(OwnedFont&& other) noexcept
+        : family_(std::move(other.family_))
+        , collection_(std::exchange(other.collection_, nullptr))
+        , revision_(std::exchange(other.revision_, 0)) {}
+    OwnedFont& operator=(OwnedFont&& other) noexcept {
+        if (this != &other) {
+            Reset();
+            family_ = std::move(other.family_);
+            collection_ = std::exchange(other.collection_, nullptr);
+            revision_ = std::exchange(other.revision_, 0);
+        }
+        return *this;
+    }
+
+    // 仅在宿主字体版本号变化时重新复制；复制失败时保留当前有效字体。
+    // Re-copy only when the host font revision changes; preserves the previous valid font on failure.
+    bool Refresh(const Client& client) {
+        const auto& api = client.Api();
+        if (!CRIMSON_API_HAS(api, copy_game_font)) return false;
+        const uint64_t rev = CRIMSON_API_HAS(api, game_font_revision) ? api.game_font_revision() : 0;
+        if (collection_ && rev != 0 && rev == revision_) return true;
+        wchar_t name[256]{};
+        void* raw = nullptr;
+        if (!api.copy_game_font(name, 256, &raw) || !raw) return false;
+        Reset();
+        family_ = name;
+        collection_ = static_cast<IUnknown*>(raw);
+        revision_ = rev;
+        return true;
+    }
+
+    void Reset() noexcept {
+        if (collection_) {
+            collection_->Release();
+            collection_ = nullptr;
+        }
+        family_.clear();
+        revision_ = 0;
+    }
+
+    explicit operator bool() const noexcept { return collection_ != nullptr; }
+    const std::wstring& Family() const noexcept { return family_; }
+    void* RawCollection() const noexcept { return collection_; }
+    uint64_t Revision() const noexcept { return revision_; }
+
+private:
+    std::wstring family_;
+    IUnknown* collection_ = nullptr;
+    uint64_t revision_ = 0;
+};
+
+// 宿主托管流式文件的 RAII 封装：移动语义唯一所有权，析构自动关闭句柄。
+// RAII wrapper for host-managed streaming files: move-only ownership with automatic close on destruction.
+class ManagedFile {
+public:
+    ManagedFile() = default;
+    ManagedFile(const Client& client, const char* mod_id, const char* relative, uint32_t mode) : api_(client.Api()) {
+        if (CRIMSON_API_HAS(api_, file_open) && mod_id && relative) {
+            handle_ = api_.file_open(mod_id, relative, mode);
+        }
+    }
+    ~ManagedFile() { Close(); }
+    ManagedFile(const ManagedFile&) = delete;
+    ManagedFile& operator=(const ManagedFile&) = delete;
+    ManagedFile(ManagedFile&& other) noexcept
+        : api_(other.api_), handle_(std::exchange(other.handle_, nullptr)) {}
+    ManagedFile& operator=(ManagedFile&& other) noexcept {
+        if (this != &other) {
+            Close();
+            api_ = other.api_;
+            handle_ = std::exchange(other.handle_, nullptr);
+        }
+        return *this;
+    }
+
+    explicit operator bool() const noexcept { return handle_ != nullptr; }
+    int64_t Read(void* buffer, uint32_t bytes) const {
+        return handle_ && CRIMSON_API_HAS(api_, file_read) ? api_.file_read(handle_, buffer, bytes) : -1;
+    }
+    int64_t Write(const void* buffer, uint32_t bytes) const {
+        return handle_ && CRIMSON_API_HAS(api_, file_write) ? api_.file_write(handle_, buffer, bytes) : -1;
+    }
+    bool Seek(int64_t offset, int origin) const {
+        return handle_ && CRIMSON_API_HAS(api_, file_seek) && api_.file_seek(handle_, offset, origin) != 0;
+    }
+    int64_t Size() const {
+        return handle_ && CRIMSON_API_HAS(api_, file_size) ? api_.file_size(handle_) : -1;
+    }
+    bool Flush() const {
+        return handle_ && CRIMSON_API_HAS(api_, file_flush) && api_.file_flush(handle_) != 0;
+    }
+    void Close() noexcept {
+        if (handle_ && CRIMSON_API_HAS(api_, file_close)) {
+            api_.file_close(std::exchange(handle_, nullptr));
+        } else {
+            handle_ = nullptr;
+        }
+    }
+
+private:
+    CrimsonModMenuApiV1 api_{};
+    CrimsonFileHandle handle_ = nullptr;
+};
+
+// 宿主托管 INI 文档的 RAII 封装：自动管理 ini_release，提供类型化读写与文本导出。
+// RAII wrapper for host-managed INI documents: owns ini_release automatically with typed string access.
+class IniDocument {
+public:
+    IniDocument() = default;
+    IniDocument(const Client& client, std::string_view text) : api_(client.Api()) {
+        if (CRIMSON_API_HAS(api_, ini_parse) && text.size() <= UINT32_MAX) {
+            handle_ = api_.ini_parse(text.data(), static_cast<uint32_t>(text.size()));
+        }
+    }
+    ~IniDocument() { Reset(); }
+    IniDocument(const IniDocument&) = delete;
+    IniDocument& operator=(const IniDocument&) = delete;
+    IniDocument(IniDocument&& other) noexcept
+        : api_(other.api_), handle_(std::exchange(other.handle_, 0)) {}
+    IniDocument& operator=(IniDocument&& other) noexcept {
+        if (this != &other) {
+            Reset();
+            api_ = other.api_;
+            handle_ = std::exchange(other.handle_, 0);
+        }
+        return *this;
+    }
+
+    explicit operator bool() const noexcept { return handle_ != 0; }
+    bool Get(const char* section, const char* key, std::string& out) const {
+        out.clear();
+        if (!handle_ || !CRIMSON_API_HAS(api_, ini_get)) return false;
+        const int64_t required = api_.ini_get(handle_, section, key, nullptr, 0);
+        if (required <= 0 || required > 16LL * 1024 * 1024) return false;
+        out.resize(static_cast<size_t>(required));
+        if (api_.ini_get(handle_, section, key, out.data(), static_cast<uint32_t>(required)) != required) {
+            out.clear();
+            return false;
+        }
+        if (!out.empty() && out.back() == '\0') out.pop_back();
+        return true;
+    }
+    bool Set(const char* section, const char* key, const char* value) const {
+        return handle_ && CRIMSON_API_HAS(api_, ini_set) && api_.ini_set(handle_, section, key, value) != 0;
+    }
+    bool Append(std::string_view text) const {
+        return handle_ && CRIMSON_API_HAS(api_, ini_append) && text.size() <= UINT32_MAX &&
+               api_.ini_append(handle_, text.data(), static_cast<uint32_t>(text.size())) != 0;
+    }
+    std::string CopyText() const {
+        if (!handle_ || !CRIMSON_API_HAS(api_, ini_copy_text)) return {};
+        const int64_t required = api_.ini_copy_text(handle_, nullptr, 0);
+        if (required <= 1 || required > 64LL * 1024 * 1024) return {};
+        std::string out(static_cast<size_t>(required), '\0');
+        if (api_.ini_copy_text(handle_, out.data(), static_cast<uint32_t>(required)) != required) return {};
+        if (!out.empty() && out.back() == '\0') out.pop_back();
+        return out;
+    }
+    void Reset() noexcept {
+        if (handle_ && CRIMSON_API_HAS(api_, ini_release)) {
+            api_.ini_release(std::exchange(handle_, 0));
+        } else {
+            handle_ = 0;
+        }
+    }
+
+private:
+    CrimsonModMenuApiV1 api_{};
+    CrimsonIniHandle handle_ = 0;
+};
+
+// 托管 Hook 句柄的 RAII 封装：移动唯一所有权，析构自动卸载（也可 Release 交由 Mod::Unregister 统一清理）。
+// RAII wrapper for a managed Hook handle: move-only ownership with auto-remove on destruction (or Release to let Mod::Unregister clean up).
+class ScopedHook {
+public:
+    ScopedHook() = default;
+    ScopedHook(const Mod& mod, CrimsonHookHandle handle) : mod_(&mod), handle_(handle) {}
+    ~ScopedHook() { Reset(); }
+    ScopedHook(const ScopedHook&) = delete;
+    ScopedHook& operator=(const ScopedHook&) = delete;
+    ScopedHook(ScopedHook&& other) noexcept
+        : mod_(std::exchange(other.mod_, nullptr)), handle_(std::exchange(other.handle_, 0)) {}
+    ScopedHook& operator=(ScopedHook&& other) noexcept {
+        if (this != &other) {
+            Reset();
+            mod_ = std::exchange(other.mod_, nullptr);
+            handle_ = std::exchange(other.handle_, 0);
+        }
+        return *this;
+    }
+
+    explicit operator bool() const noexcept { return mod_ != nullptr && handle_ != 0; }
+    CrimsonHookHandle Handle() const noexcept { return handle_; }
+    bool Enable() const { return mod_ && handle_ && mod_->EnableHook(handle_); }
+    bool Disable() const { return mod_ && handle_ && mod_->DisableHook(handle_); }
+    bool SetPriority(int32_t priority) const { return mod_ && handle_ && mod_->SetHookPriority(handle_, priority); }
+    CrimsonHookHandle Release() noexcept { mod_ = nullptr; return std::exchange(handle_, 0); }
+    void Reset() noexcept {
+        if (mod_ && handle_) {
+            try { mod_->RemoveHook(handle_); } catch (...) {}
+        }
+        mod_ = nullptr;
+        handle_ = 0;
+    }
+
+private:
+    const Mod* mod_ = nullptr;
+    CrimsonHookHandle handle_ = 0;
+};
+
+// DllMain 加载器锁安全启动器：使用 Win32 CreateThread 与模块引用计数避免在 DllMain 中死锁或提前卸载。
+// Loader-lock-safe DllMain bootstrapper: uses Win32 CreateThread and a module reference count to avoid DllMain deadlocks and premature unloads.
+class ModRunner {
+public:
+    using WorkerFn = void (*)(const std::atomic<bool>& stop_requested);
+
+    ModRunner() = default;
+    ModRunner(const ModRunner&) = delete;
+    ModRunner& operator=(const ModRunner&) = delete;
+
+    // 在 DLL_PROCESS_ATTACH 中调用：禁用线程通知、增加模块引用并启动后台工作线程。
+    // Call inside DLL_PROCESS_ATTACH: disables thread notifications, adds a module reference and starts the worker thread.
+    bool Attach(HMODULE self_module, WorkerFn worker) noexcept {
+        if (!self_module || !worker) return false;
+        DisableThreadLibraryCalls(self_module);
+        stop_requested_.store(false, std::memory_order_release);
+        HMODULE held = nullptr;
+        if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                                reinterpret_cast<LPCWSTR>(self_module), &held) || !held) {
+            return false;
+        }
+        auto* ctx = new (std::nothrow) ThreadContext{this, held, worker};
+        if (!ctx) {
+            FreeLibrary(held);
+            return false;
+        }
+        HANDLE thread = CreateThread(nullptr, 0, &ModRunner::ThreadEntry, ctx, 0, nullptr);
+        if (!thread) {
+            delete ctx;
+            FreeLibrary(held);
+            return false;
+        }
+        CloseHandle(thread);
+        return true;
+    }
+
+    // 在 DLL_PROCESS_DETACH 中调用：仅发取消信号，不在加载器锁内等待线程。
+    // Call inside DLL_PROCESS_DETACH: signals cancellation without blocking or joining under the loader lock.
+    void Detach(LPVOID reserved) noexcept {
+        stop_requested_.store(true, std::memory_order_release);
+        (void)reserved;
+    }
+
+    const std::atomic<bool>& StopFlag() const noexcept { return stop_requested_; }
+    bool IsStopping() const noexcept { return stop_requested_.load(std::memory_order_acquire); }
+
+private:
+    struct ThreadContext {
+        ModRunner* runner;
+        HMODULE held_module;
+        WorkerFn worker;
+    };
+
+    static DWORD WINAPI ThreadEntry(LPVOID param) noexcept {
+        auto* ctx = static_cast<ThreadContext*>(param);
+        HMODULE held = ctx->held_module;
+        WorkerFn fn = ctx->worker;
+        const std::atomic<bool>& stop_flag = ctx->runner->stop_requested_;
+        delete ctx;
+        try {
+            fn(stop_flag);
+        } catch (...) {}
+        // 线程退出时原子释放自身持有的模块引用，避免运行中被卸载。
+        // Atomically release the worker's module reference on exit so the DLL cannot unmap underneath it.
+        FreeLibraryAndExitThread(held, 0);
+    }
+
+    std::atomic<bool> stop_requested_{false};
+};
+
+class App {
+public:
+    struct TabData;
+    struct SectionData;
+    struct ItemData;
+    class TabBuilder;
+    class SectionBuilder;
+    class ItemBuilder;
+
+    App(std::string mod_id, std::string fallback_name,
+        std::string mod_version = "1.0.0", std::string mod_author = "")
+        : mod_(client_, mod_id)
+        , id_(std::move(mod_id))
+        , fallback_name_(std::move(fallback_name))
+        , version_(std::move(mod_version))
+        , author_(std::move(mod_author)) {}
+
+    App(const App&) = delete;
+    App& operator=(const App&) = delete;
+    // 析构不主动调用宿主，与 Mod 生命周期约束保持一致；卸载前请显式调用 Stop()。
+    // Destruction never calls the host, matching Mod lifetime rules; call Stop() explicitly before unloading.
+    ~App() = default;
+
+    // 模组基础信息与多语言配置
+    // Mod metadata and localization configuration
+    App& Description(std::string description) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        description_ = std::move(description);
+        return *this;
+    }
+    App& LocalizedInfo(std::string lang_code, std::string name, std::string description = {}) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        localized_info_[NormalizeLang(lang_code)] = LocalizedPair{std::move(name), std::move(description)};
+        return *this;
+    }
+    App& Homepage(std::string url, std::string title = {}, std::string summary = {}) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        has_homepage_ = !title.empty() || !summary.empty();
+        has_homepage_callback_ = has_homepage_ || !url.empty();
+        homepage_url_ = std::move(url);
+        homepage_title_ = std::move(title);
+        homepage_summary_ = std::move(summary);
+        return *this;
+    }
+    App& LocalizedHomepage(std::string lang_code, std::string title, std::string summary) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        has_homepage_ = true;
+        has_homepage_callback_ = true;
+        localized_homepage_[NormalizeLang(lang_code)] = LocalizedPair{std::move(title), std::move(summary)};
+        return *this;
+    }
+
+    // 开启托管日志与托管持久化（Start 时自动配置并加载已保存的设置值）
+    // Enable managed logging and host persistence (configured and restored automatically on Start)
+    App& EnableLogging(uint32_t max_files = 5, CrimsonLogLevel min_level = CRIMSON_LOG_INFO,
+                       uint32_t flags = CRIMSON_MOD_LOG_DEFAULT) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto_logging_ = true;
+        log_max_files_ = max_files;
+        log_min_level_ = min_level;
+        log_flags_ = flags;
+        return *this;
+    }
+    App& EnablePersistence(uint32_t flags = CRIMSON_HOST_PERSISTENCE_DEFAULT) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto_persistence_ = true;
+        persistence_flags_ = flags;
+        return *this;
+    }
+
+    // 全局生命周期事件回调（支持捕获上下文的 lambda）
+    // Global lifecycle callbacks (supports capturing lambdas)
+    App& OnSave(std::function<void()> callback) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        on_save_ = std::move(callback);
+        return *this;
+    }
+    // 接收深拷贝后拥有字符串所有权的保存记录，可安全移交后台线程。
+    // Receive deep-copied save entries owning their strings, safe to move onto worker threads.
+    App& OnSaveEntries(std::function<void(const std::vector<OwnedConfigEntry>&)> callback) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        on_save_entries_ = std::move(callback);
+        return *this;
+    }
+    App& OnReset(std::function<void(const char*)> callback) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        on_reset_ = std::move(callback);
+        return *this;
+    }
+    App& OnEnabledChanged(std::function<void(bool)> callback, uint32_t flags = CRIMSON_MOD_ENABLE_DEFAULT) {
+        bool apply_now = false;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            on_enabled_changed_ = std::move(callback);
+            enabled_listener_flags_ = flags;
+            apply_now = started_;
+        }
+        if (apply_now) {
+            mod_.SetEnabledListener(on_enabled_changed_ ? &App::CallbackEnabledChanged : nullptr, this, flags);
+        }
+        return *this;
+    }
+
+    // 声明页签（同名页签重复调用会复用已有页签）
+    // Declare a tab (calling again with the same key reuses the existing tab)
+    TabBuilder Tab(std::string key, std::string title);
+
+    // 启动模组：连接宿主、配置托管日志、启用并加载托管持久化、注册模组并应用附加属性。
+    // Start the mod: connect to host, configure managed logging, enable and restore host persistence, register the mod and apply extra properties.
+    bool Start(HMODULE host = nullptr) {
+        if (id_.empty()) return false;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (started_) return true;
+        }
+        stopping_.store(false, std::memory_order_release);
+        if (!client_.Connect(host ? host : detail::HostModule())) return false;
+
+        bool do_log = false;
+        uint32_t log_files = 5;
+        CrimsonLogLevel log_level = CRIMSON_LOG_INFO;
+        uint32_t log_flags = CRIMSON_MOD_LOG_DEFAULT;
+        bool do_persist = false;
+        uint32_t persist_flags = CRIMSON_HOST_PERSISTENCE_DEFAULT;
+        bool has_hp = false;
+        bool has_hp_cb = false;
+        std::string fallback_name;
+        std::string version;
+        std::string author;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            do_log = auto_logging_;
+            log_files = log_max_files_;
+            log_level = log_min_level_;
+            log_flags = log_flags_;
+            do_persist = auto_persistence_;
+            persist_flags = persistence_flags_;
+            has_hp = has_homepage_;
+            has_hp_cb = has_homepage_callback_;
+            fallback_name = fallback_name_;
+            version = version_;
+            author = author_;
+        }
+
+        if (do_log) mod_.ConfigureLog(log_files, log_level, log_flags);
+        if (do_persist) {
+            mod_.EnableHostPersistence(persist_flags);
+            RestoreAllPersistedValues();
+        } else {
+            SnapshotSavedValues();
+        }
+
+        CrimsonModRegistration reg{};
+        reg.fallback_name = fallback_name.c_str();
+        reg.mod_version = version.empty() ? nullptr : version.c_str();
+        reg.mod_author = author.empty() ? nullptr : author.c_str();
+        reg.has_homepage = has_hp ? 1u : 0u;
+        reg.user_data = this;
+        reg.get_mod_info = &App::CallbackGetModInfo;
+        reg.get_tabs = &App::CallbackGetTabs;
+        reg.get_tab_content = &App::CallbackGetTabContent;
+        reg.get_homepage = has_hp_cb ? &App::CallbackGetHomepage : nullptr;
+        reg.on_setting_changed = &App::CallbackOnSettingChanged;
+        reg.on_item_activated = &App::CallbackOnItemActivated;
+        reg.on_button_clicked = &App::CallbackOnButtonClicked;
+        reg.reset_defaults = &App::CallbackResetDefaults;
+        reg.on_save_config = &App::CallbackOnSaveConfig;
+        reg.on_custom_row_enter = &App::CallbackCustomRowEnter;
+        reg.on_custom_row_exit = &App::CallbackCustomRowExit;
+        reg.on_custom_row_render = &App::CallbackCustomRowRender;
+        reg.on_custom_row_input = &App::CallbackCustomRowInput;
+
+        if (!mod_.Register(reg)) return false;
+
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            started_ = true;
+        }
+
+        mod_.SetDiscardCallback(&App::CallbackDiscard, this);
+        ApplyPostRegisterState();
+        return true;
+    }
+
+    // 等待宿主加载后启动（不可在 DllMain 中调用，支持取消标志提前退出）
+    // Wait for the host to load, then start (never call inside DllMain; supports early exit via cancel flag)
+    bool WaitAndStart(std::chrono::milliseconds timeout = kHostWaitDefault,
+                      const std::atomic<bool>* cancel = nullptr) {
+        return WaitForHost(timeout, cancel) && (!cancel || !cancel->load(std::memory_order_acquire)) && Start();
+    }
+
+    // 等待宿主、未就绪时自动提示玩家下载或检查加载器，成功后启动（不可在 DllMain 中调用，支持取消标志）
+    // Wait for the host, prompt the player if absent or unloaded, and start on success (never call inside DllMain; supports cancel flag)
+    bool RequireAndStart(std::chrono::milliseconds timeout = kHostWaitDefault,
+                         const std::atomic<bool>* cancel = nullptr) {
+        std::string name;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            name = fallback_name_;
+        }
+        return RequireHost(name.c_str(), timeout, cancel) && (!cancel || !cancel->load(std::memory_order_acquire)) && Start();
+    }
+
+    // 停止模组：拒绝新回调、注销模组、等待所有在途回调自然退出（重入时不死锁），再清理待处理回调令牌。
+    // Stop the mod: reject new callbacks, unregister, drain all in-flight callbacks (without deadlocking if re-entrant), then release tokens.
+    void Stop() {
+        stopping_.store(true, std::memory_order_release);
+        bool was_started = false;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            was_started = started_;
+            started_ = false;
+        }
+        if (was_started) {
+            mod_.Unregister();
+        }
+        if (CallbackDepth() == 0) {
+            std::unique_lock<std::mutex> drain_lock(drain_mutex_);
+            drain_cv_.wait(drain_lock, [this] { return active_callbacks_.load(std::memory_order_acquire) == 0; });
+        }
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            dialog_tokens_.clear();
+            input_dialog_tokens_.clear();
+            hotkey_tokens_.clear();
+            overlay_tokens_.clear();
+            page_token_.reset();
+        }
+        stopping_.store(false, std::memory_order_release);
+    }
+
+    // 回调异常诊断接口：异常被 SDK 自动隔离在模组边界内，可通过此接口查询与清除。
+    // Callback exception diagnostics: exceptions are contained inside the mod boundary and inspectable here.
+    bool HasCallbackError() const noexcept { return callback_error_.load(std::memory_order_acquire); }
+    std::string LastCallbackError() const {
+        std::lock_guard<std::mutex> lock(error_mutex_);
+        return last_callback_error_;
+    }
+    void ClearCallbackError() {
+        callback_error_.store(false, std::memory_order_release);
+        std::lock_guard<std::mutex> lock(error_mutex_);
+        last_callback_error_.clear();
+    }
+
+    bool IsStarted() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return started_;
+    }
+    bool IsEnabled() const { return mod_.IsEnabled(); }
+    crimson::v1::Client& Client() noexcept { return client_; }
+    const crimson::v1::Client& Client() const noexcept { return client_; }
+    crimson::v1::Mod& Mod() noexcept { return mod_; }
+    const crimson::v1::Mod& Mod() const noexcept { return mod_; }
+
+    // 线程安全地读取与更新设置值
+    // Thread-safe setting value getters and setters
+    bool GetBool(const char* tab_key, const char* item_key, bool fallback = false) const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const auto* item = FindItemLocked(tab_key, item_key);
+        return item ? ReadBoolLocked(*item) : fallback;
+    }
+    int GetInt(const char* tab_key, const char* item_key, int fallback = 0) const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const auto* item = FindItemLocked(tab_key, item_key);
+        return item ? ReadIntLocked(*item) : fallback;
+    }
+    float GetFloat(const char* tab_key, const char* item_key, float fallback = 0.0f) const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const auto* item = FindItemLocked(tab_key, item_key);
+        return item ? ReadFloatLocked(*item) : fallback;
+    }
+    std::string GetString(const char* tab_key, const char* item_key, std::string fallback = {}) const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const auto* item = FindItemLocked(tab_key, item_key);
+        return item ? ReadStringLocked(*item) : fallback;
+    }
+    CrimsonColorRGBA GetColor(const char* tab_key, const char* item_key,
+                              CrimsonColorRGBA fallback = {255, 255, 255, 255}) const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const auto* item = FindItemLocked(tab_key, item_key);
+        return item ? ReadColorLocked(*item) : fallback;
+    }
+
+    bool SetBool(const char* tab_key, const char* item_key, bool value, bool refresh_ui = true) {
+        return SetValueImpl(tab_key, item_key, Value(value), refresh_ui);
+    }
+    bool SetInt(const char* tab_key, const char* item_key, int value, bool refresh_ui = true) {
+        return SetValueImpl(tab_key, item_key, Value(value), refresh_ui);
+    }
+    bool SetFloat(const char* tab_key, const char* item_key, float value, bool refresh_ui = true) {
+        return SetValueImpl(tab_key, item_key, Value(value), refresh_ui);
+    }
+    bool SetString(const char* tab_key, const char* item_key, const char* value, bool refresh_ui = true) {
+        return SetValueImpl(tab_key, item_key, Value(value ? value : ""), refresh_ui);
+    }
+    bool SetColor(const char* tab_key, const char* item_key, CrimsonColorRGBA value, bool refresh_ui = true) {
+        return SetValueImpl(tab_key, item_key, Value(value), refresh_ui);
+    }
+    bool Refresh(const char* tab_key = nullptr) const { return mod_.Refresh(tab_key); }
+    bool SetSectionVisible(const char* tab_key, const char* section_key, bool visible) const {
+        return mod_.SetSectionVisible(tab_key, section_key, visible);
+    }
+    bool ScrollTab(const char* tab_key, CrimsonTabScrollMode mode, float offset = 0.0f) const {
+        return mod_.ScrollTab(tab_key, mode, offset);
+    }
+    bool GetTabScroll(const char* tab_key, CrimsonTabScrollState& out_state) const {
+        return mod_.GetTabScroll(tab_key, out_state);
+    }
+    std::vector<CrimsonVisibleItemInfo> GetVisibleItems() const {
+        uint32_t total = 0;
+        if (!mod_.GetVisibleItems(nullptr, 0, &total) || total == 0) return {};
+        std::vector<CrimsonVisibleItemInfo> items(total);
+        if (!mod_.GetVisibleItems(items.data(), total, &total)) return {};
+        if (total < items.size()) items.resize(total);
+        return items;
+    }
+
+    // 实时更新进度条、状态徽章、表格、图表与轮盘状态（无需重建整个页签模板）
+    // Live-update progress bars, status badges, tables, charts and radial states without manual C descriptor plumbing
+    bool UpdateProgressBar(const char* tab_key, const char* item_key, float value,
+                           std::string overlay_text = {}, int32_t tone = -1) {
+        std::string key_copy, title_copy, desc_copy, overlay_copy;
+        float def_val = 0.0f, cur_val = 0.0f, min_v = 0.0f, max_v = 100.0f;
+        int32_t status_tone = 0;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            auto* item = FindItemLocked(tab_key, item_key);
+            if (!item || item->control_type != CRIMSON_CONTROL_PROGRESS_BAR) return false;
+            WriteValueLocked(*item, Value(value));
+            if (!overlay_text.empty()) item->overlay_text = std::move(overlay_text);
+            if (tone >= 0) item->status_tone = tone;
+            if (!started_) return true;
+            key_copy = item->key;
+            title_copy = item->title;
+            desc_copy = item->description;
+            overlay_copy = item->overlay_text;
+            def_val = item->float_default;
+            cur_val = ReadFloatLocked(*item);
+            min_v = item->min_value;
+            max_v = item->max_value;
+            status_tone = item->status_tone;
+        }
+        CrimsonModSettingItem updated{};
+        updated.key = key_copy.c_str();
+        updated.title = title_copy.c_str();
+        updated.description = desc_copy.empty() ? nullptr : desc_copy.c_str();
+        updated.control_type = CRIMSON_CONTROL_PROGRESS_BAR;
+        updated.default_value = Value(def_val);
+        updated.current_value = Value(cur_val);
+        updated.constraints.min_value = min_v;
+        updated.constraints.max_value = max_v;
+        updated.constraints.status_tone = status_tone;
+        updated.constraints.overlay_text = overlay_copy.empty() ? nullptr : overlay_copy.c_str();
+        updated.read_only = 1;
+        return mod_.UpdateItem(tab_key, updated);
+    }
+    bool UpdateStatusBadge(const char* tab_key, const char* item_key, std::string value, int32_t tone = -1) {
+        std::string key_copy, title_copy, desc_copy, def_copy, cur_copy, overlay_copy;
+        int32_t status_tone = 0;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            auto* item = FindItemLocked(tab_key, item_key);
+            if (!item || item->control_type != CRIMSON_CONTROL_STATUS_BADGE) return false;
+            WriteValueLocked(*item, Value(value.c_str()));
+            if (tone >= 0) item->status_tone = tone;
+            if (!started_) return true;
+            key_copy = item->key;
+            title_copy = item->title;
+            desc_copy = item->description;
+            def_copy = item->str_default;
+            cur_copy = ReadStringLocked(*item);
+            overlay_copy = item->overlay_text;
+            status_tone = item->status_tone;
+        }
+        CrimsonModSettingItem updated{};
+        updated.key = key_copy.c_str();
+        updated.title = title_copy.c_str();
+        updated.description = desc_copy.empty() ? nullptr : desc_copy.c_str();
+        updated.control_type = CRIMSON_CONTROL_STATUS_BADGE;
+        updated.default_value = Value(def_copy.c_str());
+        updated.current_value = Value(cur_copy.c_str());
+        updated.constraints.status_tone = status_tone;
+        updated.constraints.overlay_text = overlay_copy.empty() ? nullptr : overlay_copy.c_str();
+        updated.read_only = 1;
+        return mod_.UpdateItem(tab_key, updated);
+    }
+    bool UpdateTable(const char* tab_key, const char* item_key,
+                     std::vector<std::string> headers,
+                     std::vector<std::vector<std::string>> rows) {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            auto* item = FindItemLocked(tab_key, item_key);
+            if (!item || item->control_type != CRIMSON_CONTROL_TABLE) return false;
+            item->table_headers = std::move(headers);
+            item->table_rows = std::move(rows);
+            if (!started_) return true;
+        }
+        return mod_.Refresh(tab_key);
+    }
+    bool SetTableCellStyles(const char* tab_key, const char* item_key,
+                            const std::vector<CrimsonTableCellStyle>& styles) const {
+        return mod_.SetTableCellStyles(tab_key, item_key, styles.empty() ? nullptr : styles.data(),
+                                       static_cast<uint32_t>(styles.size()));
+    }
+    bool PushChartSample(const char* tab_key, const char* item_key, uint32_t series_index, float value) const {
+        return mod_.PushChartSample(tab_key, item_key, series_index, value);
+    }
+    bool UpdateRadialToggle(const char* tab_key, const char* item_key, bool active,
+                            const char* status_text = nullptr) const {
+        return mod_.SetItemRadialToggleState(tab_key, item_key, active, status_text);
+    }
+    bool UpdateRadialMultiState(const char* tab_key, const char* item_key, int32_t active_state,
+                                int32_t is_active = -1, const char* status_text = nullptr) const {
+        return mod_.SetItemRadialMultiStateIndex(tab_key, item_key, active_state, is_active, status_text);
+    }
+
+    // 便捷日志、Toast、弹窗与带 lambda 回调的输入/知识弹窗
+    // Convenient logging, Toast, dialog and lambda-based input / knowledge popup helpers
+    bool LogTrace(const char* msg, const char* category = nullptr) const { return mod_.LogTrace(msg, category); }
+    bool LogDebug(const char* msg, const char* category = nullptr) const { return mod_.LogDebug(msg, category); }
+    bool LogInfo(const char* msg, const char* category = nullptr) const { return mod_.LogInfo(msg, category); }
+    bool LogWarn(const char* msg, const char* category = nullptr) const { return mod_.LogWarn(msg, category); }
+    bool LogError(const char* msg, const char* category = nullptr) const { return mod_.LogError(msg, category); }
+
+    CrimsonToastHandle Toast(const char* message, const char* title = nullptr,
+                             uint32_t style = UINT32_MAX, uint32_t duration_ms = 3000,
+                             const char* subtitle = nullptr) const {
+        return mod_.ShowToast(message, title, style, duration_ms, subtitle);
+    }
+    bool CancelToast(CrimsonToastHandle handle) const { return mod_.CancelToast(handle); }
+    bool UpdateToast(CrimsonToastHandle handle, const CrimsonToast& toast) const { return mod_.UpdateToast(handle, toast); }
+    bool DismissToast(CrimsonToastHandle handle) const { return mod_.DismissToast(handle); }
+    bool CloseDialog(CrimsonDialogHandle handle) const { return mod_.CloseDialog(handle); }
+
+    CrimsonDialogHandle ShowKnowledgePopup(const char* category, const char* title, const char* message,
+                                           std::function<void(CrimsonDialogResult)> on_result = {},
+                                           const char* close_text = nullptr,
+                                           const CrimsonKnowledgePopupImage* image = nullptr) {
+        DialogToken* raw_token = nullptr;
+        if (on_result) {
+            auto token = std::make_unique<DialogToken>();
+            token->app = this;
+            token->callback = std::move(on_result);
+            raw_token = token.get();
+            std::lock_guard<std::mutex> lock(mutex_);
+            dialog_tokens_[raw_token] = std::move(token);
+        }
+        CrimsonKnowledgePopup popup{};
+        popup.struct_size = sizeof(popup);
+        popup.category = category;
+        popup.title = title;
+        popup.message = message;
+        popup.close_text = close_text;
+        popup.image = image;
+        popup.on_result = raw_token ? &App::CallbackDialogResult : nullptr;
+        popup.user_data = raw_token;
+        const CrimsonDialogHandle handle = mod_.ShowKnowledgePopup(popup);
+        if (!handle && raw_token) {
+            std::lock_guard<std::mutex> lock(mutex_);
+            dialog_tokens_.erase(raw_token);
+        }
+        return handle;
+    }
+
+    // 自定义页面与游戏叠加层快捷封装（自带异常边界与回调排空保护）
+    // Custom page and game overlay shortcuts with automatic exception containment and callback draining
+    bool OpenPage(const char* page_id,
+                  std::function<void(const CrimsonCustomRenderContext&)> on_render,
+                  std::function<bool(const CrimsonCustomInputEvent&)> on_input = {},
+                  std::function<void()> on_enter = {},
+                  std::function<void()> on_exit = {},
+                  bool transparent = false) {
+        if (!page_id || !*page_id || !on_render) return false;
+        auto token = std::make_unique<CustomPageToken>();
+        token->app = this;
+        token->on_render = std::move(on_render);
+        token->on_input = std::move(on_input);
+        token->on_enter = std::move(on_enter);
+        token->on_exit = std::move(on_exit);
+        CustomPageToken* raw = token.get();
+        std::unique_ptr<CustomPageToken> previous;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            previous = std::move(page_token_);
+            page_token_ = std::move(token);
+        }
+        CrimsonCustomPageOptions opts{};
+        opts.struct_size = sizeof(opts);
+        opts.flags = transparent ? CRIMSON_PAGE_TRANSPARENT : CRIMSON_PAGE_DEFAULT;
+        opts.user_data = raw;
+        opts.callbacks.on_enter = &App::CallbackPageEnter;
+        opts.callbacks.on_render = &App::CallbackPageRender;
+        opts.callbacks.on_input = &App::CallbackPageInput;
+        opts.callbacks.on_exit = &App::CallbackPageExit;
+        if (CRIMSON_API_HAS(client_.Api(), open_custom_page_ex)) {
+            return mod_.OpenPage(page_id, opts);
+        }
+        return mod_.OpenPage(page_id, opts.callbacks, raw);
+    }
+    bool ClosePage() const { return mod_.ClosePage(); }
+
+    bool SetOverlay(std::string layer_id, std::string display_name,
+                    std::function<void(const CrimsonOverlayRenderContext&)> on_render,
+                    int32_t z_order = 0, bool enabled = true) {
+        if (layer_id.empty() || !on_render) return false;
+        auto token = std::make_unique<OverlayToken>();
+        token->app = this;
+        token->on_render = std::move(on_render);
+        OverlayToken* raw = token.get();
+        std::unique_ptr<OverlayToken> retired;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            auto& slot = overlay_tokens_[layer_id];
+            retired = std::move(slot);
+            slot = std::move(token);
+        }
+        CrimsonOverlayLayer cfg{};
+        cfg.fields = CRIMSON_OVERLAY_ALL;
+        cfg.display_name = display_name.empty() ? layer_id.c_str() : display_name.c_str();
+        cfg.on_render = &App::CallbackOverlayRender;
+        cfg.user_data = raw;
+        cfg.z_order = z_order;
+        cfg.enabled = enabled ? 1 : 0;
+        return mod_.SetOverlay(layer_id.c_str(), &cfg);
+    }
+    bool SetOverlayEnabled(const char* layer_id, bool enabled) const {
+        CrimsonOverlayLayer cfg{};
+        cfg.fields = CRIMSON_OVERLAY_ENABLED;
+        cfg.enabled = enabled ? 1 : 0;
+        return mod_.SetOverlay(layer_id, &cfg);
+    }
+    bool RemoveOverlay(const char* layer_id) {
+        const bool ok = mod_.SetOverlay(layer_id, nullptr);
+        if (layer_id) {
+            std::lock_guard<std::mutex> lock(mutex_);
+            overlay_tokens_.erase(layer_id);
+        }
+        return ok;
+    }
+
+    CrimsonDialogHandle ShowDialog(const char* title, const char* message,
+                                   std::function<void(CrimsonDialogResult)> on_result = {},
+                                   const char* yes_text = nullptr, const char* no_text = nullptr,
+                                   uint32_t yes_hold_ms = 0, uint32_t no_hold_ms = 0) {
+        DialogToken* raw_token = nullptr;
+        if (on_result) {
+            auto token = std::make_unique<DialogToken>();
+            token->app = this;
+            token->callback = std::move(on_result);
+            raw_token = token.get();
+            std::lock_guard<std::mutex> lock(mutex_);
+            dialog_tokens_[raw_token] = std::move(token);
+        }
+        const CrimsonDialogHandle handle = mod_.ShowMessage(
+            title, message, yes_text, no_text,
+            raw_token ? &App::CallbackDialogResult : nullptr, raw_token, yes_hold_ms, no_hold_ms);
+        if (!handle && raw_token) {
+            std::lock_guard<std::mutex> lock(mutex_);
+            dialog_tokens_.erase(raw_token);
+        }
+        return handle;
+    }
+
+    CrimsonDialogHandle ShowInputDialog(const char* title, const char* initial_text,
+                                        std::function<void(CrimsonDialogResult, const std::string&)> on_result,
+                                        uint32_t max_bytes = 256, bool multiline = false) {
+        InputDialogToken* raw_token = nullptr;
+        if (on_result) {
+            auto token = std::make_unique<InputDialogToken>();
+            token->app = this;
+            token->callback = std::move(on_result);
+            raw_token = token.get();
+            std::lock_guard<std::mutex> lock(mutex_);
+            input_dialog_tokens_[raw_token] = std::move(token);
+        }
+        CrimsonInputDialogOptions opts{};
+        opts.struct_size = sizeof(opts);
+        opts.title = title;
+        opts.initial_text = initial_text ? initial_text : "";
+        opts.max_bytes = max_bytes;
+        opts.on_result = raw_token ? &App::CallbackInputDialogResult : nullptr;
+        opts.user_data = raw_token;
+        const CrimsonDialogHandle handle = multiline ? mod_.ShowMultilineInputDialog(opts) : mod_.ShowInputDialog(opts);
+        if (!handle && raw_token) {
+            std::lock_guard<std::mutex> lock(mutex_);
+            input_dialog_tokens_.erase(raw_token);
+        }
+        return handle;
+    }
+
+    // 带 lambda 的热键监听（Start 前调用会在 Start 时自动注册）
+    // Lambda-based hotkey listeners (calling before Start registers them automatically on Start)
+    bool OnHotkey(std::string hotkey_id, std::string binding, std::function<void(const CrimsonHotkeyEvent&)> callback) {
+        if (hotkey_id.empty() || !callback) return false;
+        HotkeyToken* raw_token = nullptr;
+        std::unique_ptr<HotkeyToken> retired_token;
+        bool started = false;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            auto token = std::make_unique<HotkeyToken>();
+            token->app = this;
+            token->id = hotkey_id;
+            token->binding = std::move(binding);
+            token->callback = std::move(callback);
+            raw_token = token.get();
+            auto& slot = hotkey_tokens_[hotkey_id];
+            retired_token = std::move(slot);
+            slot = std::move(token);
+            started = started_;
+        }
+        // 在宿主完成替换并同步旧回调后再释放 retired_token。
+        // Keep retired_token alive until the host replaces the listener and drains any active callback.
+        return started ? mod_.ListenHotkey(raw_token->id.c_str(), raw_token->binding.c_str(), &App::CallbackHotkey, raw_token) : true;
+    }
+
+    bool OnItemHotkey(std::string hotkey_id, std::string tab_key, std::string item_key,
+                      std::function<void(const CrimsonHotkeyEvent&)> callback) {
+        if (hotkey_id.empty() || !callback) return false;
+        HotkeyToken* raw_token = nullptr;
+        std::unique_ptr<HotkeyToken> retired_token;
+        bool started = false;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            auto token = std::make_unique<HotkeyToken>();
+            token->app = this;
+            token->id = hotkey_id;
+            token->tab_key = std::move(tab_key);
+            token->item_key = std::move(item_key);
+            token->callback = std::move(callback);
+            raw_token = token.get();
+            auto& slot = hotkey_tokens_[hotkey_id];
+            retired_token = std::move(slot);
+            slot = std::move(token);
+            started = started_;
+        }
+        return started
+            ? mod_.ListenItemHotkey(raw_token->id.c_str(), raw_token->tab_key.c_str(), raw_token->item_key.c_str(),
+                                    &App::CallbackHotkey, raw_token)
+            : true;
+    }
+
+    // 带类型的托管 Hook 快捷方法（自动随模组启停，并在 Stop 时由宿主统一清理）
+    // Typed managed Hook shortcuts (auto-disable with mod and cleaned up automatically on Stop)
+    template <class Fn>
+    CrimsonHookHandle ScanAndHook(const char* pattern_ida, Fn detour, Fn* original_out,
+                                  const char* hook_name = nullptr, const char* module_name = nullptr,
+                                  int32_t result_offset = 0, int32_t priority = 0,
+                                  uint32_t scan_flags = CRIMSON_SCAN_REQUIRE_UNIQUE | CRIMSON_SCAN_REQUIRE_FUNCTION_START,
+                                  uint32_t hook_flags = CRIMSON_HOOK_AUTO_DISABLE_WITH_MOD,
+                                  CrimsonScanResult* out_scan = nullptr) const {
+        return mod_.ScanAndInstallHookT(pattern_ida, detour, original_out, hook_name, module_name,
+                                        result_offset, priority, scan_flags, hook_flags, out_scan);
+    }
+    template <class Fn>
+    CrimsonHookHandle InstallHook(void* target, Fn detour, Fn* original_out,
+                                  const char* hook_name = nullptr, int32_t priority = 0,
+                                  uint32_t flags = CRIMSON_HOOK_AUTO_DISABLE_WITH_MOD) const {
+        return mod_.InstallHookT(target, detour, original_out, hook_name, priority, flags);
+    }
+    template <class Fn>
+    CrimsonHookHandle InstallExportHook(const char* module_name, const char* proc_name,
+                                        Fn detour, Fn* original_out,
+                                        const char* hook_name = nullptr, int32_t priority = 0,
+                                        uint32_t flags = CRIMSON_HOOK_AUTO_DISABLE_WITH_MOD) const {
+        return mod_.InstallExportHookT(module_name, proc_name, detour, original_out, hook_name, priority, flags);
+    }
+
+    // 托管文件快捷转发
+    // Managed file shortcut forwarders
+    std::string DataDir() const { return mod_.DataDir(); }
+    bool FileExists(const char* relative) const { return mod_.FileExists(relative); }
+    bool ReadModFile(const char* relative, std::string& out_data) const { return mod_.ReadModFile(relative, out_data); }
+    bool WriteModFile(const char* relative, std::string_view data) const { return mod_.WriteModFile(relative, data); }
+    bool RemoveModFile(const char* relative) const { return mod_.RemoveModFile(relative); }
+
+    struct LocalizedPair {
+        std::string first;
+        std::string second;
+    };
+
+    struct ItemData {
+        std::string key;
+        std::string title;
+        std::string description;
+        std::unordered_map<std::string, std::string> localized_titles;
+        std::unordered_map<std::string, std::string> localized_descriptions;
+
+        CrimsonControlType control_type = CRIMSON_CONTROL_TOGGLE;
+        CrimsonSettingValueType value_type = CRIMSON_VALUE_NONE;
+
+        bool bool_default = false;
+        bool bool_val = false;
+        bool bool_saved = false;
+        int int_default = 0;
+        int int_val = 0;
+        int int_saved = 0;
+        float float_default = 0.0f;
+        float float_val = 0.0f;
+        float float_saved = 0.0f;
+        std::string str_default;
+        std::string str_val;
+        std::string str_saved;
+        CrimsonColorRGBA color_default{255, 255, 255, 255};
+        CrimsonColorRGBA color_val{255, 255, 255, 255};
+        CrimsonColorRGBA color_saved{255, 255, 255, 255};
+
+        float min_value = 0.0f;
+        float max_value = 1.0f;
+        float step = 0.05f;
+        bool is_integer = false;
+        std::string value_format;
+        std::string placeholder;
+        std::string button_text;
+        uint32_t max_length = 0;
+        float custom_height = 0.0f;
+        int32_t order_index = 0;
+        int32_t order_total = 0;
+        std::string confirm_title;
+        std::string confirm_message;
+        std::string confirm_yes_text;
+        std::string confirm_no_text;
+        int32_t status_tone = CRIMSON_STATUS_NEUTRAL;
+        std::string overlay_text;
+        std::vector<std::string> options;
+        std::vector<std::string> table_headers;
+        std::vector<std::vector<std::string>> table_rows;
+        uint8_t file_dialog_mode = CRIMSON_FILE_OPEN;
+        uint8_t confirm_overwrite = 0;
+        std::string file_filter;
+        std::string initial_directory;
+        bool read_only = false;
+        bool requires_restart = false;
+        bool use_raw_template = false;
+        CrimsonModSettingItem raw_template{};
+
+        std::string tooltip;
+        std::unordered_map<std::string, std::string> localized_tooltips;
+        bool has_radial = false;
+        uint32_t radial_flags = CRIMSON_RADIAL_DEFAULT;
+        bool has_radial_toggle = false;
+        std::string radial_off_label;
+        std::string radial_on_label;
+        bool has_radial_multi = false;
+        std::vector<std::string> radial_states;
+        int32_t radial_active_state = 0;
+        int32_t radial_is_active = -1;
+        bool has_presentation = false;
+        uint32_t presentation_flags = 0;
+        bool has_binding_filter = false;
+        uint32_t binding_categories = CRIMSON_BIND_ALL;
+        std::vector<uint32_t> binding_allow;
+        std::vector<uint32_t> binding_deny;
+        bool has_icon = false;
+        uint32_t icon_width = 0;
+        uint32_t icon_height = 0;
+        std::vector<uint8_t> icon_pixels;
+        std::vector<CrimsonTableCellStyle> cell_styles;
+        struct ChartSeriesOwned {
+            std::string label;
+            std::vector<float> values;
+            uint32_t capacity = CRIMSON_CHART_DEFAULT_POINTS;
+            CrimsonColorRGBA color{};
+        };
+        bool has_chart = false;
+        uint32_t chart_kind = CRIMSON_CHART_LINE;
+        uint32_t chart_flags = 0;
+        uint32_t chart_height_rows = CRIMSON_CHART_DEFAULT_HEIGHT_ROWS;
+        float chart_y_min = 0.0f;
+        float chart_y_max = 100.0f;
+        std::string chart_format;
+        std::vector<ChartSeriesOwned> chart_series;
+
+        bool* bound_bool = nullptr;
+        std::atomic<bool>* bound_atomic_bool = nullptr;
+        Setting<bool>* bound_setting_bool = nullptr;
+        int* bound_int = nullptr;
+        std::atomic<int>* bound_atomic_int = nullptr;
+        Setting<int>* bound_setting_int = nullptr;
+        float* bound_float = nullptr;
+        std::atomic<float>* bound_atomic_float = nullptr;
+        Setting<float>* bound_setting_float = nullptr;
+        std::string* bound_string = nullptr;
+        Setting<std::string>* bound_setting_string = nullptr;
+        CrimsonColorRGBA* bound_color = nullptr;
+        Setting<CrimsonColorRGBA>* bound_setting_color = nullptr;
+
+        std::function<void(const CrimsonSettingValue&)> on_change;
+        std::function<void()> on_click;
+        std::function<void()> on_enter;
+        std::function<void()> on_exit;
+        std::function<void(const CrimsonCustomRenderContext&)> on_render;
+        std::function<bool(const CrimsonCustomInputEvent&)> on_input;
+    };
+
+    struct SectionData {
+        std::string key;
+        std::string title;
+        std::unordered_map<std::string, std::string> localized_titles;
+        std::deque<ItemData> items;
+    };
+
+    struct TabActionData {
+        std::string key;
+        std::string label;
+        uint32_t keyboard_vk = 0;
+        uint32_t gamepad_button = 0;
+        bool enabled = true;
+        std::function<void()> on_click;
+    };
+
+    struct TabData {
+        std::string key;
+        std::string title;
+        std::unordered_map<std::string, std::string> localized_titles;
+        std::deque<SectionData> sections;
+        std::vector<TabActionData> actions;
+        bool managed = false;
+    };
+
+    class ItemBuilder {
+    public:
+        ItemBuilder(App& app, TabData& tab, ItemData& item) : app_(app), tab_(tab), item_(item) {}
+
+        ItemBuilder& Description(std::string desc) {
+            std::lock_guard<std::mutex> lock(app_.mutex_);
+            item_.description = std::move(desc);
+            return *this;
+        }
+        ItemBuilder& Localized(std::string lang_code, std::string title, std::string desc = {}) {
+            std::lock_guard<std::mutex> lock(app_.mutex_);
+            const std::string norm = NormalizeLang(lang_code);
+            if (!title.empty()) item_.localized_titles[norm] = std::move(title);
+            if (!desc.empty()) item_.localized_descriptions[norm] = std::move(desc);
+            return *this;
+        }
+        ItemBuilder& Tooltip(std::string text) {
+            std::lock_guard<std::mutex> lock(app_.mutex_);
+            item_.tooltip = std::move(text);
+            return *this;
+        }
+        ItemBuilder& LocalizedTooltip(std::string lang_code, std::string text) {
+            std::lock_guard<std::mutex> lock(app_.mutex_);
+            item_.localized_tooltips[NormalizeLang(lang_code)] = std::move(text);
+            return *this;
+        }
+        ItemBuilder& RequiresRestart(bool required = true) {
+            std::lock_guard<std::mutex> lock(app_.mutex_);
+            item_.requires_restart = required;
+            return *this;
+        }
+        ItemBuilder& ReadOnly(bool read_only = true) {
+            std::lock_guard<std::mutex> lock(app_.mutex_);
+            item_.read_only = read_only;
+            return *this;
+        }
+        ItemBuilder& Radial(uint32_t flags = CRIMSON_RADIAL_DEFAULT) {
+            std::lock_guard<std::mutex> lock(app_.mutex_);
+            item_.has_radial = true;
+            item_.radial_flags = flags;
+            return *this;
+        }
+        ItemBuilder& RadialToggle(std::string off_label = {}, std::string on_label = {},
+                                  uint32_t flags = CRIMSON_RADIAL_DEFAULT) {
+            std::lock_guard<std::mutex> lock(app_.mutex_);
+            item_.has_radial_toggle = true;
+            item_.radial_flags = flags;
+            item_.radial_off_label = std::move(off_label);
+            item_.radial_on_label = std::move(on_label);
+            return *this;
+        }
+        ItemBuilder& Presentation(uint32_t flags) {
+            std::lock_guard<std::mutex> lock(app_.mutex_);
+            item_.has_presentation = true;
+            item_.presentation_flags = flags;
+            return *this;
+        }
+        ItemBuilder& Placeholder(std::string text) {
+            std::lock_guard<std::mutex> lock(app_.mutex_);
+            item_.placeholder = std::move(text);
+            return *this;
+        }
+        ItemBuilder& Confirm(std::string message, std::string title = {},
+                             std::string yes_text = {}, std::string no_text = {}) {
+            std::lock_guard<std::mutex> lock(app_.mutex_);
+            item_.confirm_message = std::move(message);
+            item_.confirm_title = std::move(title);
+            item_.confirm_yes_text = std::move(yes_text);
+            item_.confirm_no_text = std::move(no_text);
+            return *this;
+        }
+        ItemBuilder& Tone(CrimsonStatusTone tone) {
+            std::lock_guard<std::mutex> lock(app_.mutex_);
+            item_.status_tone = static_cast<int32_t>(tone);
+            return *this;
+        }
+        ItemBuilder& OverlayText(std::string text) {
+            std::lock_guard<std::mutex> lock(app_.mutex_);
+            item_.overlay_text = std::move(text);
+            return *this;
+        }
+        ItemBuilder& RadialMultiState(std::vector<std::string> states, int32_t active_state = 0,
+                                      uint32_t flags = CRIMSON_RADIAL_DEFAULT, int32_t is_active = -1) {
+            std::lock_guard<std::mutex> lock(app_.mutex_);
+            item_.has_radial_multi = true;
+            item_.radial_states = std::move(states);
+            item_.radial_active_state = active_state;
+            item_.radial_flags = flags;
+            item_.radial_is_active = is_active;
+            return *this;
+        }
+        ItemBuilder& BindingFilter(uint32_t categories,
+                                   std::vector<uint32_t> allow_codes = {},
+                                   std::vector<uint32_t> deny_codes = {}) {
+            std::lock_guard<std::mutex> lock(app_.mutex_);
+            item_.has_binding_filter = true;
+            item_.binding_categories = categories;
+            item_.binding_allow = std::move(allow_codes);
+            item_.binding_deny = std::move(deny_codes);
+            return *this;
+        }
+        ItemBuilder& Icon(uint32_t width, uint32_t height, std::vector<uint8_t> pixels_rgba8) {
+            std::lock_guard<std::mutex> lock(app_.mutex_);
+            if (width > 0 && width <= 256 && height > 0 && height <= 256 &&
+                pixels_rgba8.size() >= static_cast<size_t>(width) * height * 4u) {
+                item_.has_icon = true;
+                item_.icon_width = width;
+                item_.icon_height = height;
+                item_.icon_pixels = std::move(pixels_rgba8);
+            }
+            return *this;
+        }
+        ItemBuilder& CellStyles(std::vector<CrimsonTableCellStyle> styles) {
+            std::lock_guard<std::mutex> lock(app_.mutex_);
+            item_.cell_styles = std::move(styles);
+            return *this;
+        }
+        ItemBuilder& Chart(CrimsonChartKind kind,
+                           std::vector<ItemData::ChartSeriesOwned> series,
+                           uint32_t height_rows = CRIMSON_CHART_DEFAULT_HEIGHT_ROWS,
+                           std::string value_format = {},
+                           float y_min = 0.0f, float y_max = 100.0f,
+                           uint32_t flags = 0) {
+            std::lock_guard<std::mutex> lock(app_.mutex_);
+            item_.has_chart = true;
+            item_.chart_kind = static_cast<uint32_t>(kind);
+            item_.chart_series = std::move(series);
+            item_.chart_height_rows = height_rows;
+            item_.chart_format = std::move(value_format);
+            item_.chart_y_min = y_min;
+            item_.chart_y_max = y_max;
+            item_.chart_flags = flags;
+            return *this;
+        }
+        ItemBuilder& OnEnter(std::function<void()> cb) {
+            std::lock_guard<std::mutex> lock(app_.mutex_);
+            item_.on_enter = std::move(cb);
+            return *this;
+        }
+        ItemBuilder& OnExit(std::function<void()> cb) {
+            std::lock_guard<std::mutex> lock(app_.mutex_);
+            item_.on_exit = std::move(cb);
+            return *this;
+        }
+        ItemBuilder& OnRender(std::function<void(const CrimsonCustomRenderContext&)> cb) {
+            std::lock_guard<std::mutex> lock(app_.mutex_);
+            item_.on_render = std::move(cb);
+            return *this;
+        }
+        ItemBuilder& OnInput(std::function<bool(const CrimsonCustomInputEvent&)> cb) {
+            std::lock_guard<std::mutex> lock(app_.mutex_);
+            item_.on_input = std::move(cb);
+            return *this;
+        }
+        ItemBuilder& OnChange(std::function<void(const CrimsonSettingValue&)> cb) {
+            std::lock_guard<std::mutex> lock(app_.mutex_);
+            item_.on_change = std::move(cb);
+            return *this;
+        }
+        ItemBuilder& OnBoolChange(std::function<void(bool)> cb) {
+            return OnChange([fn = std::move(cb)](const CrimsonSettingValue& v) {
+                if (v.type == CRIMSON_VALUE_BOOL && fn) fn(v.bool_val != 0);
+            });
+        }
+        ItemBuilder& OnIntChange(std::function<void(int)> cb) {
+            return OnChange([fn = std::move(cb)](const CrimsonSettingValue& v) {
+                if (v.type == CRIMSON_VALUE_INT && fn) fn(v.int_val);
+            });
+        }
+        ItemBuilder& OnFloatChange(std::function<void(float)> cb) {
+            return OnChange([fn = std::move(cb)](const CrimsonSettingValue& v) {
+                if (v.type == CRIMSON_VALUE_FLOAT && fn) fn(v.float_val);
+            });
+        }
+        ItemBuilder& OnStringChange(std::function<void(const std::string&)> cb) {
+            return OnChange([fn = std::move(cb)](const CrimsonSettingValue& v) {
+                if (v.type == CRIMSON_VALUE_STRING && fn) fn(v.str_val ? std::string(v.str_val) : std::string{});
+            });
+        }
+        ItemBuilder& OnColorChange(std::function<void(CrimsonColorRGBA)> cb) {
+            return OnChange([fn = std::move(cb)](const CrimsonSettingValue& v) {
+                if (v.type == CRIMSON_VALUE_COLOR && fn) fn(v.color_val);
+            });
+        }
+        ItemBuilder& OnClick(std::function<void()> cb) {
+            std::lock_guard<std::mutex> lock(app_.mutex_);
+            item_.on_click = std::move(cb);
+            return *this;
+        }
+        ItemBuilder& Hotkey(std::string hotkey_id, std::function<void(const CrimsonHotkeyEvent&)> cb) {
+            std::string tab_key;
+            std::string item_key;
+            {
+                std::lock_guard<std::mutex> lock(app_.mutex_);
+                tab_key = tab_.key;
+                item_key = item_.key;
+            }
+            app_.OnItemHotkey(std::move(hotkey_id), std::move(tab_key), std::move(item_key), std::move(cb));
+            return *this;
+        }
+
+    private:
+        App& app_;
+        TabData& tab_;
+        ItemData& item_;
+    };
+
+    class SectionBuilder {
+    public:
+        SectionBuilder(App& app, TabData& tab, SectionData& section) : app_(app), tab_(tab), section_(section) {}
+
+        SectionBuilder& Localized(std::string lang_code, std::string title) {
+            std::lock_guard<std::mutex> lock(app_.mutex_);
+            section_.localized_titles[NormalizeLang(lang_code)] = std::move(title);
+            return *this;
+        }
+
+        // 布尔开关：支持 SDK 托管值、bool&、std::atomic<bool>& 或 Setting<bool>&
+        // Toggle: supports SDK-owned value, bool&, std::atomic<bool>&, or Setting<bool>&
+        ItemBuilder Toggle(std::string key, std::string title, const bool& default_val) {
+            auto& it = AddItem(std::move(key), std::move(title), CRIMSON_CONTROL_TOGGLE, CRIMSON_VALUE_BOOL);
+            it.bool_default = it.bool_val = it.bool_saved = default_val;
+            return ItemBuilder(app_, tab_, it);
+        }
+        ItemBuilder Toggle(std::string key, std::string title, bool& bound) {
+            auto b = Toggle(std::move(key), std::move(title), static_cast<const bool&>(bound));
+            std::lock_guard<std::mutex> lock(app_.mutex_);
+            section_.items.back().bound_bool = &bound;
+            return b;
+        }
+        ItemBuilder Toggle(std::string key, std::string title, std::atomic<bool>& bound) {
+            const bool init = bound.load();
+            auto b = Toggle(std::move(key), std::move(title), init);
+            std::lock_guard<std::mutex> lock(app_.mutex_);
+            section_.items.back().bound_atomic_bool = &bound;
+            return b;
+        }
+        ItemBuilder Toggle(std::string key, std::string title, Setting<bool>& bound) {
+            const bool init = bound.Get();
+            auto b = Toggle(std::move(key), std::move(title), init);
+            std::lock_guard<std::mutex> lock(app_.mutex_);
+            section_.items.back().bound_setting_bool = &bound;
+            return b;
+        }
+
+        // 浮点滑块：支持 SDK 托管值、float&、std::atomic<float>& 或 Setting<float>&
+        // Float slider: supports SDK-owned value, float&, std::atomic<float>&, or Setting<float>&
+        ItemBuilder Slider(std::string key, std::string title, const float& default_val,
+                           float min_v, float max_v, float step = 0.05f, std::string fmt = "%.2f") {
+            auto& it = AddItem(std::move(key), std::move(title), CRIMSON_CONTROL_SLIDER, CRIMSON_VALUE_FLOAT);
+            it.float_default = it.float_val = it.float_saved = default_val;
+            it.min_value = min_v;
+            it.max_value = max_v;
+            it.step = step;
+            it.value_format = std::move(fmt);
+            return ItemBuilder(app_, tab_, it);
+        }
+        ItemBuilder Slider(std::string key, std::string title, float& bound,
+                           float min_v, float max_v, float step = 0.05f, std::string fmt = "%.2f") {
+            auto b = Slider(std::move(key), std::move(title), static_cast<const float&>(bound), min_v, max_v, step, std::move(fmt));
+            std::lock_guard<std::mutex> lock(app_.mutex_);
+            section_.items.back().bound_float = &bound;
+            return b;
+        }
+        ItemBuilder Slider(std::string key, std::string title, std::atomic<float>& bound,
+                           float min_v, float max_v, float step = 0.05f, std::string fmt = "%.2f") {
+            const float init = bound.load();
+            auto b = Slider(std::move(key), std::move(title), init, min_v, max_v, step, std::move(fmt));
+            std::lock_guard<std::mutex> lock(app_.mutex_);
+            section_.items.back().bound_atomic_float = &bound;
+            return b;
+        }
+        ItemBuilder Slider(std::string key, std::string title, Setting<float>& bound,
+                           float min_v, float max_v, float step = 0.05f, std::string fmt = "%.2f") {
+            const float init = bound.Get();
+            auto b = Slider(std::move(key), std::move(title), init, min_v, max_v, step, std::move(fmt));
+            std::lock_guard<std::mutex> lock(app_.mutex_);
+            section_.items.back().bound_setting_float = &bound;
+            return b;
+        }
+
+        // 整数滑块：支持 SDK 托管值、int&、std::atomic<int>& 或 Setting<int>&
+        // Integer slider: supports SDK-owned value, int&, std::atomic<int>&, or Setting<int>&
+        ItemBuilder IntSlider(std::string key, std::string title, const int& default_val,
+                              int min_v, int max_v, int step = 1, std::string fmt = "%d") {
+            auto& it = AddItem(std::move(key), std::move(title), CRIMSON_CONTROL_SLIDER, CRIMSON_VALUE_INT);
+            it.int_default = it.int_val = it.int_saved = default_val;
+            it.min_value = static_cast<float>(min_v);
+            it.max_value = static_cast<float>(max_v);
+            it.step = static_cast<float>(step);
+            it.is_integer = true;
+            it.value_format = std::move(fmt);
+            return ItemBuilder(app_, tab_, it);
+        }
+        ItemBuilder IntSlider(std::string key, std::string title, int& bound,
+                              int min_v, int max_v, int step = 1, std::string fmt = "%d") {
+            auto b = IntSlider(std::move(key), std::move(title), static_cast<const int&>(bound), min_v, max_v, step, std::move(fmt));
+            std::lock_guard<std::mutex> lock(app_.mutex_);
+            section_.items.back().bound_int = &bound;
+            return b;
+        }
+        ItemBuilder IntSlider(std::string key, std::string title, std::atomic<int>& bound,
+                              int min_v, int max_v, int step = 1, std::string fmt = "%d") {
+            const int init = bound.load();
+            auto b = IntSlider(std::move(key), std::move(title), init, min_v, max_v, step, std::move(fmt));
+            std::lock_guard<std::mutex> lock(app_.mutex_);
+            section_.items.back().bound_atomic_int = &bound;
+            return b;
+        }
+        ItemBuilder IntSlider(std::string key, std::string title, Setting<int>& bound,
+                              int min_v, int max_v, int step = 1, std::string fmt = "%d") {
+            const int init = bound.Get();
+            auto b = IntSlider(std::move(key), std::move(title), init, min_v, max_v, step, std::move(fmt));
+            std::lock_guard<std::mutex> lock(app_.mutex_);
+            section_.items.back().bound_setting_int = &bound;
+            return b;
+        }
+
+        // 数字输入框（浮点与整数重载）
+        // Numeric input (float and integer overloads)
+        ItemBuilder Number(std::string key, std::string title, const float& default_val,
+                           float min_v, float max_v, float step = 1.0f, std::string fmt = "%.2f") {
+            auto& it = AddItem(std::move(key), std::move(title), CRIMSON_CONTROL_NUMBER, CRIMSON_VALUE_FLOAT);
+            it.float_default = it.float_val = it.float_saved = default_val;
+            it.min_value = min_v;
+            it.max_value = max_v;
+            it.step = step;
+            it.value_format = std::move(fmt);
+            return ItemBuilder(app_, tab_, it);
+        }
+        ItemBuilder Number(std::string key, std::string title, float& bound,
+                           float min_v, float max_v, float step = 1.0f, std::string fmt = "%.2f") {
+            auto b = Number(std::move(key), std::move(title), static_cast<const float&>(bound), min_v, max_v, step, std::move(fmt));
+            std::lock_guard<std::mutex> lock(app_.mutex_);
+            section_.items.back().bound_float = &bound;
+            return b;
+        }
+        ItemBuilder Number(std::string key, std::string title, Setting<float>& bound,
+                           float min_v, float max_v, float step = 1.0f, std::string fmt = "%.2f") {
+            const float init = bound.Get();
+            auto b = Number(std::move(key), std::move(title), init, min_v, max_v, step, std::move(fmt));
+            std::lock_guard<std::mutex> lock(app_.mutex_);
+            section_.items.back().bound_setting_float = &bound;
+            return b;
+        }
+        ItemBuilder IntNumber(std::string key, std::string title, const int& default_val,
+                              int min_v, int max_v, int step = 1, std::string fmt = "%d") {
+            auto& it = AddItem(std::move(key), std::move(title), CRIMSON_CONTROL_NUMBER, CRIMSON_VALUE_INT);
+            it.int_default = it.int_val = it.int_saved = default_val;
+            it.min_value = static_cast<float>(min_v);
+            it.max_value = static_cast<float>(max_v);
+            it.step = static_cast<float>(step);
+            it.is_integer = true;
+            it.value_format = std::move(fmt);
+            return ItemBuilder(app_, tab_, it);
+        }
+        ItemBuilder IntNumber(std::string key, std::string title, int& bound,
+                              int min_v, int max_v, int step = 1, std::string fmt = "%d") {
+            auto b = IntNumber(std::move(key), std::move(title), static_cast<const int&>(bound), min_v, max_v, step, std::move(fmt));
+            std::lock_guard<std::mutex> lock(app_.mutex_);
+            section_.items.back().bound_int = &bound;
+            return b;
+        }
+        ItemBuilder IntNumber(std::string key, std::string title, Setting<int>& bound,
+                              int min_v, int max_v, int step = 1, std::string fmt = "%d") {
+            const int init = bound.Get();
+            auto b = IntNumber(std::move(key), std::move(title), init, min_v, max_v, step, std::move(fmt));
+            std::lock_guard<std::mutex> lock(app_.mutex_);
+            section_.items.back().bound_setting_int = &bound;
+            return b;
+        }
+
+        // 下拉枚举（直接传入选项列表）
+        // Dropdown (pass option labels inline)
+        ItemBuilder Dropdown(std::string key, std::string title, const int& default_idx, std::vector<std::string> options) {
+            auto& it = AddItem(std::move(key), std::move(title), CRIMSON_CONTROL_DROPDOWN, CRIMSON_VALUE_INT);
+            it.int_default = it.int_val = it.int_saved = default_idx;
+            it.options = std::move(options);
+            return ItemBuilder(app_, tab_, it);
+        }
+        ItemBuilder Dropdown(std::string key, std::string title, int& bound, std::vector<std::string> options) {
+            auto b = Dropdown(std::move(key), std::move(title), static_cast<const int&>(bound), std::move(options));
+            std::lock_guard<std::mutex> lock(app_.mutex_);
+            section_.items.back().bound_int = &bound;
+            return b;
+        }
+        ItemBuilder Dropdown(std::string key, std::string title, std::atomic<int>& bound, std::vector<std::string> options) {
+            const int init = bound.load();
+            auto b = Dropdown(std::move(key), std::move(title), init, std::move(options));
+            std::lock_guard<std::mutex> lock(app_.mutex_);
+            section_.items.back().bound_atomic_int = &bound;
+            return b;
+        }
+        ItemBuilder Dropdown(std::string key, std::string title, Setting<int>& bound, std::vector<std::string> options) {
+            const int init = bound.Get();
+            auto b = Dropdown(std::move(key), std::move(title), init, std::move(options));
+            std::lock_guard<std::mutex> lock(app_.mutex_);
+            section_.items.back().bound_setting_int = &bound;
+            return b;
+        }
+
+        // 枚举加动作按钮
+        // Enum with action button
+        ItemBuilder EnumButton(std::string key, std::string title, const int& default_idx, std::vector<std::string> options,
+                               std::string button_text = "Apply", std::function<void()> on_click = {}) {
+            auto& it = AddItem(std::move(key), std::move(title), CRIMSON_CONTROL_ENUM_BUTTON, CRIMSON_VALUE_INT);
+            it.int_default = it.int_val = it.int_saved = default_idx;
+            it.options = std::move(options);
+            it.button_text = std::move(button_text);
+            it.on_click = std::move(on_click);
+            return ItemBuilder(app_, tab_, it);
+        }
+        ItemBuilder EnumButton(std::string key, std::string title, int& bound, std::vector<std::string> options,
+                               std::string button_text = "Apply", std::function<void()> on_click = {}) {
+            auto b = EnumButton(std::move(key), std::move(title), static_cast<const int&>(bound), std::move(options),
+                                std::move(button_text), std::move(on_click));
+            std::lock_guard<std::mutex> lock(app_.mutex_);
+            section_.items.back().bound_int = &bound;
+            return b;
+        }
+        ItemBuilder EnumButton(std::string key, std::string title, Setting<int>& bound, std::vector<std::string> options,
+                               std::string button_text = "Apply", std::function<void()> on_click = {}) {
+            const int init = bound.Get();
+            auto b = EnumButton(std::move(key), std::move(title), init, std::move(options),
+                                std::move(button_text), std::move(on_click));
+            std::lock_guard<std::mutex> lock(app_.mutex_);
+            section_.items.back().bound_setting_int = &bound;
+            return b;
+        }
+
+        // 多选位掩码控件（INT 位掩码）
+        // Multi-select bitmask control (INT bitmask)
+        ItemBuilder MultiSelect(std::string key, std::string title, const int& default_mask,
+                                std::vector<std::string> options) {
+            auto& it = AddItem(std::move(key), std::move(title), CRIMSON_CONTROL_MULTI_SELECT, CRIMSON_VALUE_INT);
+            it.int_default = it.int_val = it.int_saved = default_mask;
+            it.options = std::move(options);
+            return ItemBuilder(app_, tab_, it);
+        }
+        ItemBuilder MultiSelect(std::string key, std::string title, int& bound, std::vector<std::string> options) {
+            auto b = MultiSelect(std::move(key), std::move(title), static_cast<const int&>(bound), std::move(options));
+            std::lock_guard<std::mutex> lock(app_.mutex_);
+            section_.items.back().bound_int = &bound;
+            return b;
+        }
+        ItemBuilder MultiSelect(std::string key, std::string title, std::atomic<int>& bound, std::vector<std::string> options) {
+            const int init = bound.load();
+            auto b = MultiSelect(std::move(key), std::move(title), init, std::move(options));
+            std::lock_guard<std::mutex> lock(app_.mutex_);
+            section_.items.back().bound_atomic_int = &bound;
+            return b;
+        }
+        ItemBuilder MultiSelect(std::string key, std::string title, Setting<int>& bound, std::vector<std::string> options) {
+            const int init = bound.Get();
+            auto b = MultiSelect(std::move(key), std::move(title), init, std::move(options));
+            std::lock_guard<std::mutex> lock(app_.mutex_);
+            section_.items.back().bound_setting_int = &bound;
+            return b;
+        }
+
+        // 范围双滑块（STRING "low,high" 格式）
+        // Dual-thumb range slider (STRING "low,high" format)
+        ItemBuilder RangeSlider(std::string key, std::string title, const std::string& default_range,
+                                float min_v, float max_v, float step = 1.0f,
+                                bool is_int = false, std::string fmt = {}) {
+            auto& it = AddItem(std::move(key), std::move(title), CRIMSON_CONTROL_RANGE_SLIDER, CRIMSON_VALUE_STRING);
+            it.str_default = it.str_val = it.str_saved = default_range;
+            it.min_value = min_v;
+            it.max_value = max_v;
+            it.step = step;
+            it.is_integer = is_int;
+            it.value_format = fmt.empty() ? (is_int ? "%d" : "%.2f") : std::move(fmt);
+            return ItemBuilder(app_, tab_, it);
+        }
+        ItemBuilder RangeSlider(std::string key, std::string title, std::string& bound,
+                                float min_v, float max_v, float step = 1.0f,
+                                bool is_int = false, std::string fmt = {}) {
+            auto b = RangeSlider(std::move(key), std::move(title), static_cast<const std::string&>(bound),
+                                 min_v, max_v, step, is_int, std::move(fmt));
+            std::lock_guard<std::mutex> lock(app_.mutex_);
+            section_.items.back().bound_string = &bound;
+            return b;
+        }
+        ItemBuilder RangeSlider(std::string key, std::string title, Setting<std::string>& bound,
+                                float min_v, float max_v, float step = 1.0f,
+                                bool is_int = false, std::string fmt = {}) {
+            const std::string init = bound.Get();
+            auto b = RangeSlider(std::move(key), std::move(title), init, min_v, max_v, step, is_int, std::move(fmt));
+            std::lock_guard<std::mutex> lock(app_.mutex_);
+            section_.items.back().bound_setting_string = &bound;
+            return b;
+        }
+        ItemBuilder RangeSlider(std::string key, std::string title, float default_low, float default_high,
+                                float min_v, float max_v, float step = 1.0f,
+                                bool is_int = false, std::string fmt = {}) {
+            return RangeSlider(std::move(key), std::move(title),
+                               FormatRangeValue(default_low, default_high, is_int),
+                               min_v, max_v, step, is_int, std::move(fmt));
+        }
+
+        // 动作按钮
+        // Action button
+        ItemBuilder Button(std::string key, std::string title, std::string button_text = "Run",
+                           std::function<void()> on_click = {}) {
+            auto& it = AddItem(std::move(key), std::move(title), CRIMSON_CONTROL_BUTTON, CRIMSON_VALUE_NONE);
+            it.button_text = std::move(button_text);
+            it.on_click = std::move(on_click);
+            return ItemBuilder(app_, tab_, it);
+        }
+
+        // 单行与多行文本输入
+        // Single-line and multiline text input
+        ItemBuilder Text(std::string key, std::string title, const std::string& default_val = {}, uint32_t max_len = 64) {
+            auto& it = AddItem(std::move(key), std::move(title), CRIMSON_CONTROL_TEXT, CRIMSON_VALUE_STRING);
+            it.str_default = it.str_val = it.str_saved = default_val;
+            it.max_length = max_len;
+            return ItemBuilder(app_, tab_, it);
+        }
+        ItemBuilder Text(std::string key, std::string title, std::string& bound, uint32_t max_len = 64) {
+            auto b = Text(std::move(key), std::move(title), static_cast<const std::string&>(bound), max_len);
+            std::lock_guard<std::mutex> lock(app_.mutex_);
+            section_.items.back().bound_string = &bound;
+            return b;
+        }
+        ItemBuilder Text(std::string key, std::string title, Setting<std::string>& bound, uint32_t max_len = 64) {
+            const std::string init = bound.Get();
+            auto b = Text(std::move(key), std::move(title), init, max_len);
+            std::lock_guard<std::mutex> lock(app_.mutex_);
+            section_.items.back().bound_setting_string = &bound;
+            return b;
+        }
+        ItemBuilder MultilineText(std::string key, std::string title, const std::string& default_val = {}, uint32_t max_len = 512) {
+            auto& it = AddItem(std::move(key), std::move(title), CRIMSON_CONTROL_MULTILINE_TEXT, CRIMSON_VALUE_STRING);
+            it.str_default = it.str_val = it.str_saved = default_val;
+            it.max_length = max_len;
+            return ItemBuilder(app_, tab_, it);
+        }
+        ItemBuilder MultilineText(std::string key, std::string title, std::string& bound, uint32_t max_len = 512) {
+            auto b = MultilineText(std::move(key), std::move(title), static_cast<const std::string&>(bound), max_len);
+            std::lock_guard<std::mutex> lock(app_.mutex_);
+            section_.items.back().bound_string = &bound;
+            return b;
+        }
+        ItemBuilder MultilineText(std::string key, std::string title, Setting<std::string>& bound, uint32_t max_len = 512) {
+            const std::string init = bound.Get();
+            auto b = MultilineText(std::move(key), std::move(title), init, max_len);
+            std::lock_guard<std::mutex> lock(app_.mutex_);
+            section_.items.back().bound_setting_string = &bound;
+            return b;
+        }
+
+        // 日期、时间与按键绑定
+        // Date, time, keyboard and gamepad bindings
+        ItemBuilder Date(std::string key, std::string title, const std::string& default_val = "2026-01-01") {
+            auto& it = AddItem(std::move(key), std::move(title), CRIMSON_CONTROL_DATE, CRIMSON_VALUE_STRING);
+            it.str_default = it.str_val = it.str_saved = default_val;
+            it.max_length = 10;
+            return ItemBuilder(app_, tab_, it);
+        }
+        ItemBuilder Date(std::string key, std::string title, std::string& bound) {
+            auto b = Date(std::move(key), std::move(title), static_cast<const std::string&>(bound));
+            std::lock_guard<std::mutex> lock(app_.mutex_);
+            section_.items.back().bound_string = &bound;
+            return b;
+        }
+        ItemBuilder Date(std::string key, std::string title, Setting<std::string>& bound) {
+            const std::string init = bound.Get();
+            auto b = Date(std::move(key), std::move(title), init);
+            std::lock_guard<std::mutex> lock(app_.mutex_);
+            section_.items.back().bound_setting_string = &bound;
+            return b;
+        }
+        ItemBuilder Time(std::string key, std::string title, const std::string& default_val = "12:00:00") {
+            auto& it = AddItem(std::move(key), std::move(title), CRIMSON_CONTROL_TIME, CRIMSON_VALUE_STRING);
+            it.str_default = it.str_val = it.str_saved = default_val;
+            it.max_length = 8;
+            return ItemBuilder(app_, tab_, it);
+        }
+        ItemBuilder Time(std::string key, std::string title, std::string& bound) {
+            auto b = Time(std::move(key), std::move(title), static_cast<const std::string&>(bound));
+            std::lock_guard<std::mutex> lock(app_.mutex_);
+            section_.items.back().bound_string = &bound;
+            return b;
+        }
+        ItemBuilder Time(std::string key, std::string title, Setting<std::string>& bound) {
+            const std::string init = bound.Get();
+            auto b = Time(std::move(key), std::move(title), init);
+            std::lock_guard<std::mutex> lock(app_.mutex_);
+            section_.items.back().bound_setting_string = &bound;
+            return b;
+        }
+        ItemBuilder Keybind(std::string key, std::string title, const std::string& default_val = {}) {
+            auto& it = AddItem(std::move(key), std::move(title), CRIMSON_CONTROL_KEYBIND, CRIMSON_VALUE_STRING);
+            it.str_default = it.str_val = it.str_saved = default_val;
+            return ItemBuilder(app_, tab_, it);
+        }
+        ItemBuilder Keybind(std::string key, std::string title, std::string& bound) {
+            auto b = Keybind(std::move(key), std::move(title), static_cast<const std::string&>(bound));
+            std::lock_guard<std::mutex> lock(app_.mutex_);
+            section_.items.back().bound_string = &bound;
+            return b;
+        }
+        ItemBuilder Keybind(std::string key, std::string title, Setting<std::string>& bound) {
+            const std::string init = bound.Get();
+            auto b = Keybind(std::move(key), std::move(title), init);
+            std::lock_guard<std::mutex> lock(app_.mutex_);
+            section_.items.back().bound_setting_string = &bound;
+            return b;
+        }
+        ItemBuilder GamepadBind(std::string key, std::string title, const std::string& default_val = {}) {
+            auto& it = AddItem(std::move(key), std::move(title), CRIMSON_CONTROL_GAMEPAD_BIND, CRIMSON_VALUE_STRING);
+            it.str_default = it.str_val = it.str_saved = default_val;
+            return ItemBuilder(app_, tab_, it);
+        }
+        ItemBuilder GamepadBind(std::string key, std::string title, std::string& bound) {
+            auto b = GamepadBind(std::move(key), std::move(title), static_cast<const std::string&>(bound));
+            std::lock_guard<std::mutex> lock(app_.mutex_);
+            section_.items.back().bound_string = &bound;
+            return b;
+        }
+        ItemBuilder GamepadBind(std::string key, std::string title, Setting<std::string>& bound) {
+            const std::string init = bound.Get();
+            auto b = GamepadBind(std::move(key), std::move(title), init);
+            std::lock_guard<std::mutex> lock(app_.mutex_);
+            section_.items.back().bound_setting_string = &bound;
+            return b;
+        }
+
+        // 文件浏览 / 文件夹选择 / 文件保存控件与字体选择器
+        // File path picker (open, folder, save) and font picker
+        ItemBuilder FilePath(std::string key, std::string title, CrimsonFileDialogMode mode,
+                             const std::string& default_path = {}, std::string filter = {},
+                             std::string initial_dir = {}, uint8_t confirm_overwrite = 0) {
+            auto& it = AddItem(std::move(key), std::move(title), CRIMSON_CONTROL_FILE_PATH, CRIMSON_VALUE_STRING);
+            it.str_default = it.str_val = it.str_saved = default_path;
+            it.file_dialog_mode = static_cast<uint8_t>(mode);
+            it.confirm_overwrite = confirm_overwrite;
+            it.file_filter = std::move(filter);
+            it.initial_directory = std::move(initial_dir);
+            return ItemBuilder(app_, tab_, it);
+        }
+        ItemBuilder FilePath(std::string key, std::string title, CrimsonFileDialogMode mode,
+                             std::string& bound, std::string filter = {},
+                             std::string initial_dir = {}, uint8_t confirm_overwrite = 0) {
+            auto b = FilePath(std::move(key), std::move(title), mode, static_cast<const std::string&>(bound),
+                              std::move(filter), std::move(initial_dir), confirm_overwrite);
+            std::lock_guard<std::mutex> lock(app_.mutex_);
+            section_.items.back().bound_string = &bound;
+            return b;
+        }
+        ItemBuilder FilePath(std::string key, std::string title, CrimsonFileDialogMode mode,
+                             Setting<std::string>& bound, std::string filter = {},
+                             std::string initial_dir = {}, uint8_t confirm_overwrite = 0) {
+            const std::string init = bound.Get();
+            auto b = FilePath(std::move(key), std::move(title), mode, init,
+                              std::move(filter), std::move(initial_dir), confirm_overwrite);
+            std::lock_guard<std::mutex> lock(app_.mutex_);
+            section_.items.back().bound_setting_string = &bound;
+            return b;
+        }
+        ItemBuilder OpenFile(std::string key, std::string title, const std::string& default_path = {},
+                             std::string filter = {}, std::string initial_dir = {}) {
+            return FilePath(std::move(key), std::move(title), CRIMSON_FILE_OPEN, default_path,
+                            std::move(filter), std::move(initial_dir));
+        }
+        ItemBuilder OpenFile(std::string key, std::string title, Setting<std::string>& bound,
+                             std::string filter = {}, std::string initial_dir = {}) {
+            return FilePath(std::move(key), std::move(title), CRIMSON_FILE_OPEN, bound,
+                            std::move(filter), std::move(initial_dir));
+        }
+        ItemBuilder SelectFolder(std::string key, std::string title, const std::string& default_dir = {},
+                                 std::string initial_dir = {}) {
+            return FilePath(std::move(key), std::move(title), CRIMSON_FILE_SELECT_FOLDER, default_dir,
+                            {}, std::move(initial_dir));
+        }
+        ItemBuilder SelectFolder(std::string key, std::string title, Setting<std::string>& bound,
+                                 std::string initial_dir = {}) {
+            return FilePath(std::move(key), std::move(title), CRIMSON_FILE_SELECT_FOLDER, bound,
+                            {}, std::move(initial_dir));
+        }
+        ItemBuilder SaveFile(std::string key, std::string title, const std::string& default_path = {},
+                             std::string filter = {}, std::string initial_dir = {}, uint8_t confirm_overwrite = 0) {
+            return FilePath(std::move(key), std::move(title), CRIMSON_FILE_SAVE, default_path,
+                            std::move(filter), std::move(initial_dir), confirm_overwrite);
+        }
+        ItemBuilder SaveFile(std::string key, std::string title, Setting<std::string>& bound,
+                             std::string filter = {}, std::string initial_dir = {}, uint8_t confirm_overwrite = 0) {
+            return FilePath(std::move(key), std::move(title), CRIMSON_FILE_SAVE, bound,
+                            std::move(filter), std::move(initial_dir), confirm_overwrite);
+        }
+
+        ItemBuilder Font(std::string key, std::string title, const std::string& default_font = "Auto",
+                         bool include_game_font = true) {
+            auto& it = AddItem(std::move(key), std::move(title), CRIMSON_CONTROL_FONT, CRIMSON_VALUE_STRING);
+            it.str_default = it.str_val = it.str_saved = default_font;
+            if (include_game_font) it.options = {"Game"};
+            return ItemBuilder(app_, tab_, it);
+        }
+        ItemBuilder Font(std::string key, std::string title, std::string& bound, bool include_game_font = true) {
+            auto b = Font(std::move(key), std::move(title), static_cast<const std::string&>(bound), include_game_font);
+            std::lock_guard<std::mutex> lock(app_.mutex_);
+            section_.items.back().bound_string = &bound;
+            return b;
+        }
+        ItemBuilder Font(std::string key, std::string title, Setting<std::string>& bound, bool include_game_font = true) {
+            const std::string init = bound.Get();
+            auto b = Font(std::move(key), std::move(title), init, include_game_font);
+            std::lock_guard<std::mutex> lock(app_.mutex_);
+            section_.items.back().bound_setting_string = &bound;
+            return b;
+        }
+
+        // RGBA 与 RGB 颜色选择
+        // RGBA and RGB color pickers
+        ItemBuilder Color(std::string key, std::string title, const CrimsonColorRGBA& default_val) {
+            auto& it = AddItem(std::move(key), std::move(title), CRIMSON_CONTROL_COLOR, CRIMSON_VALUE_COLOR);
+            it.color_default = it.color_val = it.color_saved = default_val;
+            return ItemBuilder(app_, tab_, it);
+        }
+        ItemBuilder Color(std::string key, std::string title, CrimsonColorRGBA& bound) {
+            auto b = Color(std::move(key), std::move(title), static_cast<const CrimsonColorRGBA&>(bound));
+            std::lock_guard<std::mutex> lock(app_.mutex_);
+            section_.items.back().bound_color = &bound;
+            return b;
+        }
+        ItemBuilder Color(std::string key, std::string title, Setting<CrimsonColorRGBA>& bound) {
+            const CrimsonColorRGBA init = bound.Get();
+            auto b = Color(std::move(key), std::move(title), init);
+            std::lock_guard<std::mutex> lock(app_.mutex_);
+            section_.items.back().bound_setting_color = &bound;
+            return b;
+        }
+        ItemBuilder ColorRgb(std::string key, std::string title, const CrimsonColorRGBA& default_val) {
+            CrimsonColorRGBA opaque = default_val;
+            opaque.a = 255;
+            auto& it = AddItem(std::move(key), std::move(title), CRIMSON_CONTROL_COLOR_RGB, CRIMSON_VALUE_COLOR);
+            it.color_default = it.color_val = it.color_saved = opaque;
+            return ItemBuilder(app_, tab_, it);
+        }
+        ItemBuilder ColorRgb(std::string key, std::string title, CrimsonColorRGBA& bound) {
+            bound.a = 255;
+            auto b = ColorRgb(std::move(key), std::move(title), static_cast<const CrimsonColorRGBA&>(bound));
+            std::lock_guard<std::mutex> lock(app_.mutex_);
+            section_.items.back().bound_color = &bound;
+            return b;
+        }
+        ItemBuilder ColorRgb(std::string key, std::string title, Setting<CrimsonColorRGBA>& bound) {
+            CrimsonColorRGBA init = bound.Get();
+            init.a = 255;
+            auto b = ColorRgb(std::move(key), std::move(title), init);
+            std::lock_guard<std::mutex> lock(app_.mutex_);
+            section_.items.back().bound_setting_color = &bound;
+            return b;
+        }
+
+        // 只读说明块、进度条、状态徽章、表格、排序项、自绘行、空动作行与任意原生控件模板
+        // Read-only long text, progress bar, status badge, table, reorder item, custom row, empty row and arbitrary raw template
+        ItemBuilder LongText(std::string key, std::string title, std::string body) {
+            auto& it = AddItem(std::move(key), std::move(title), CRIMSON_CONTROL_LONG_TEXT, CRIMSON_VALUE_NONE);
+            it.description = std::move(body);
+            it.read_only = true;
+            return ItemBuilder(app_, tab_, it);
+        }
+        ItemBuilder ProgressBar(std::string key, std::string title, const float& default_val,
+                                float min_v = 0.0f, float max_v = 100.0f,
+                                std::string overlay_text = {},
+                                CrimsonStatusTone tone = CRIMSON_STATUS_OK) {
+            auto& it = AddItem(std::move(key), std::move(title), CRIMSON_CONTROL_PROGRESS_BAR, CRIMSON_VALUE_FLOAT);
+            it.float_default = it.float_val = it.float_saved = default_val;
+            it.min_value = min_v;
+            it.max_value = max_v;
+            it.overlay_text = std::move(overlay_text);
+            it.status_tone = static_cast<int32_t>(tone);
+            it.read_only = true;
+            return ItemBuilder(app_, tab_, it);
+        }
+        ItemBuilder ProgressBar(std::string key, std::string title, Setting<float>& bound,
+                                float min_v = 0.0f, float max_v = 100.0f,
+                                std::string overlay_text = {},
+                                CrimsonStatusTone tone = CRIMSON_STATUS_OK) {
+            const float init = bound.Get();
+            auto b = ProgressBar(std::move(key), std::move(title), init, min_v, max_v, std::move(overlay_text), tone);
+            std::lock_guard<std::mutex> lock(app_.mutex_);
+            section_.items.back().bound_setting_float = &bound;
+            return b;
+        }
+        ItemBuilder StatusBadge(std::string key, std::string title, std::string value,
+                                CrimsonStatusTone tone = CRIMSON_STATUS_NEUTRAL) {
+            auto& it = AddItem(std::move(key), std::move(title), CRIMSON_CONTROL_STATUS_BADGE, CRIMSON_VALUE_STRING);
+            it.str_default = it.str_val = it.str_saved = std::move(value);
+            it.status_tone = static_cast<int32_t>(tone);
+            it.read_only = true;
+            return ItemBuilder(app_, tab_, it);
+        }
+        ItemBuilder Table(std::string key, std::string title,
+                          std::vector<std::string> headers,
+                          std::vector<std::vector<std::string>> rows) {
+            auto& it = AddItem(std::move(key), std::move(title), CRIMSON_CONTROL_TABLE, CRIMSON_VALUE_NONE);
+            it.table_headers = std::move(headers);
+            it.table_rows = std::move(rows);
+            it.read_only = true;
+            return ItemBuilder(app_, tab_, it);
+        }
+        ItemBuilder ReorderItem(std::string key, std::string title, const bool& enabled,
+                                int32_t order_index, int32_t order_total) {
+            auto& it = AddItem(std::move(key), std::move(title), CRIMSON_CONTROL_REORDER_ITEM, CRIMSON_VALUE_BOOL);
+            it.bool_default = it.bool_val = it.bool_saved = enabled;
+            it.order_index = order_index;
+            it.order_total = order_total;
+            return ItemBuilder(app_, tab_, it);
+        }
+        ItemBuilder ReorderItem(std::string key, std::string title, bool& bound,
+                                int32_t order_index, int32_t order_total) {
+            auto b = ReorderItem(std::move(key), std::move(title), static_cast<const bool&>(bound), order_index, order_total);
+            std::lock_guard<std::mutex> lock(app_.mutex_);
+            section_.items.back().bound_bool = &bound;
+            return b;
+        }
+        ItemBuilder ReorderItem(std::string key, std::string title, Setting<bool>& bound,
+                                int32_t order_index, int32_t order_total) {
+            const bool init = bound.Get();
+            auto b = ReorderItem(std::move(key), std::move(title), init, order_index, order_total);
+            std::lock_guard<std::mutex> lock(app_.mutex_);
+            section_.items.back().bound_setting_bool = &bound;
+            return b;
+        }
+        ItemBuilder CustomRow(std::string key, std::string title, float height = 64.0f, bool focusable = false) {
+            auto& it = AddItem(std::move(key), std::move(title), CRIMSON_CONTROL_CUSTOM_ROW, CRIMSON_VALUE_NONE);
+            it.custom_height = height;
+            it.read_only = !focusable;
+            return ItemBuilder(app_, tab_, it);
+        }
+        ItemBuilder EmptyRow(std::string key, std::string title, std::function<void()> on_click = {}) {
+            auto& it = AddItem(std::move(key), std::move(title), CRIMSON_CONTROL_EMPTY_ROW, CRIMSON_VALUE_NONE);
+            it.on_click = std::move(on_click);
+            return ItemBuilder(app_, tab_, it);
+        }
+        ItemBuilder Item(const CrimsonModSettingItem& raw_item) {
+            auto& it = AddItem(raw_item.key ? raw_item.key : "", raw_item.title ? raw_item.title : "",
+                               raw_item.control_type, raw_item.current_value.type);
+            it.use_raw_template = true;
+            it.raw_template = raw_item;
+            it.description = raw_item.description ? raw_item.description : "";
+            it.read_only = raw_item.read_only != 0;
+            it.requires_restart = raw_item.requires_restart != 0;
+            it.bool_default = it.bool_val = it.bool_saved = raw_item.default_value.bool_val != 0;
+            it.int_default = it.int_val = it.int_saved = raw_item.default_value.int_val;
+            it.float_default = it.float_val = it.float_saved = raw_item.default_value.float_val;
+            if (raw_item.default_value.type == CRIMSON_VALUE_STRING && raw_item.default_value.str_val) {
+                it.str_default = it.str_val = it.str_saved = raw_item.default_value.str_val;
+            }
+            it.color_default = it.color_val = it.color_saved = raw_item.default_value.color_val;
+            if (raw_item.current_value.type == CRIMSON_VALUE_BOOL) it.bool_val = it.bool_saved = raw_item.current_value.bool_val != 0;
+            if (raw_item.current_value.type == CRIMSON_VALUE_INT) it.int_val = it.int_saved = raw_item.current_value.int_val;
+            if (raw_item.current_value.type == CRIMSON_VALUE_FLOAT) it.float_val = it.float_saved = raw_item.current_value.float_val;
+            if (raw_item.current_value.type == CRIMSON_VALUE_STRING && raw_item.current_value.str_val) {
+                it.str_val = it.str_saved = raw_item.current_value.str_val;
+            }
+            if (raw_item.current_value.type == CRIMSON_VALUE_COLOR) it.color_val = it.color_saved = raw_item.current_value.color_val;
+            return ItemBuilder(app_, tab_, it);
+        }
+
+    private:
+        ItemData& AddItem(std::string key, std::string title, CrimsonControlType ctrl, CrimsonSettingValueType vtype) {
+            std::lock_guard<std::mutex> lock(app_.mutex_);
+            section_.items.emplace_back();
+            auto& it = section_.items.back();
+            it.key = std::move(key);
+            it.title = std::move(title);
+            it.control_type = ctrl;
+            it.value_type = vtype;
+            return it;
+        }
+        App& app_;
+        TabData& tab_;
+        SectionData& section_;
+    };
+
+    class TabBuilder {
+    public:
+        TabBuilder(App& app, TabData& tab) : app_(app), tab_(tab) {}
+
+        TabBuilder& Localized(std::string lang_code, std::string title) {
+            std::lock_guard<std::mutex> lock(app_.mutex_);
+            tab_.localized_titles[NormalizeLang(lang_code)] = std::move(title);
+            return *this;
+        }
+        TabBuilder& Managed(bool managed = true) {
+            std::lock_guard<std::mutex> lock(app_.mutex_);
+            tab_.managed = managed;
+            return *this;
+        }
+        TabBuilder& Action(std::string key, std::string label, uint32_t keyboard_vk = 0,
+                           uint32_t gamepad_button = 0, std::function<void()> on_click = {},
+                           bool enabled = true) {
+            std::lock_guard<std::mutex> lock(app_.mutex_);
+            TabActionData act{};
+            act.key = std::move(key);
+            act.label = std::move(label);
+            act.keyboard_vk = keyboard_vk;
+            act.gamepad_button = gamepad_button;
+            act.enabled = enabled;
+            act.on_click = std::move(on_click);
+            tab_.actions.push_back(std::move(act));
+            return *this;
+        }
+        SectionBuilder Section(std::string key, std::string title) {
+            std::lock_guard<std::mutex> lock(app_.mutex_);
+            for (auto& existing : tab_.sections) {
+                if (existing.key == key) return SectionBuilder(app_, tab_, existing);
+            }
+            tab_.sections.emplace_back();
+            auto& sec = tab_.sections.back();
+            sec.key = std::move(key);
+            sec.title = std::move(title);
+            return SectionBuilder(app_, tab_, sec);
+        }
+
+    private:
+        App& app_;
+        TabData& tab_;
+    };
+
+private:
+    struct DialogToken {
+        App* app = nullptr;
+        std::function<void(CrimsonDialogResult)> callback;
+    };
+    struct InputDialogToken {
+        App* app = nullptr;
+        std::function<void(CrimsonDialogResult, const std::string&)> callback;
+    };
+    struct HotkeyToken {
+        App* app = nullptr;
+        std::string id;
+        std::string binding;
+        std::string tab_key;
+        std::string item_key;
+        std::function<void(const CrimsonHotkeyEvent&)> callback;
+    };
+    struct OverlayToken {
+        App* app = nullptr;
+        std::function<void(const CrimsonOverlayRenderContext&)> on_render;
+    };
+    struct CustomPageToken {
+        App* app = nullptr;
+        std::function<void()> on_enter;
+        std::function<void(const CrimsonCustomRenderContext&)> on_render;
+        std::function<bool(const CrimsonCustomInputEvent&)> on_input;
+        std::function<void()> on_exit;
+    };
+
+    // 跟踪当前线程回调嵌套深度，避免 Stop() 在回调内被重入调用时死锁。
+    // Track per-thread callback nesting depth so Stop() never deadlocks if called re-entrantly from a callback.
+    static int& CallbackDepth() noexcept {
+        static thread_local int depth = 0;
+        return depth;
+    }
+
+    // 在途回调屏障守卫：进入回调前检查 stopping_，退出时递减计数并唤醒等待排空的 Stop()。
+    // In-flight callback barrier: rejects entry when stopping_ is set, decrements on exit and wakes Stop() waiting to drain.
+    struct CallbackScope {
+        App* app = nullptr;
+        bool active = false;
+        explicit CallbackScope(App* owner) noexcept : app(owner) {
+            if (!app) return;
+            app->active_callbacks_.fetch_add(1, std::memory_order_acq_rel);
+            if (app->stopping_.load(std::memory_order_acquire)) {
+                Release();
+                return;
+            }
+            ++CallbackDepth();
+            active = true;
+        }
+        ~CallbackScope() {
+            if (!active) return;
+            --CallbackDepth();
+            Release();
+        }
+        void Release() noexcept {
+            if (app->active_callbacks_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                std::lock_guard<std::mutex> lock(app->drain_mutex_);
+                app->drain_cv_.notify_all();
+            }
+            app = nullptr;
+            active = false;
+        }
+        explicit operator bool() const noexcept { return active; }
+    };
+
+    void RecordCallbackError(const char* detail) noexcept {
+        callback_error_.store(true, std::memory_order_release);
+        try {
+            {
+                std::lock_guard<std::mutex> lock(error_mutex_);
+                last_callback_error_ = detail ? detail : "unknown callback exception";
+            }
+            mod_.LogError(detail ? detail : "unknown callback exception", "sdk_callback");
+        } catch (...) {}
+    }
+
+    static std::string NormalizeLang(std::string_view code) {
+        std::string out;
+        out.reserve(code.size());
+        for (char c : code) {
+            if (c >= 'A' && c <= 'Z') c = static_cast<char>(c + ('a' - 'A'));
+            out.push_back(c == '_' ? '-' : c);
+        }
+        if (out == "zh-cn") return "zho-cn";
+        if (out == "zh-tw") return "zho-tw";
+        return out;
+    }
+
+    static const std::string& PickLocalized(const std::unordered_map<std::string, std::string>& table,
+                                            const char* lang_code, const std::string& fallback) {
+        if (!lang_code || !*lang_code || table.empty()) return fallback;
+        const auto it = table.find(NormalizeLang(lang_code));
+        return (it != table.end() && !it->second.empty()) ? it->second : fallback;
+    }
+
+    static bool ReadBoolLocked(const ItemData& item) {
+        if (item.bound_setting_bool) return item.bound_setting_bool->Get();
+        if (item.bound_atomic_bool) return item.bound_atomic_bool->load();
+        if (item.bound_bool) return *item.bound_bool;
+        return item.bool_val;
+    }
+    static int ReadIntLocked(const ItemData& item) {
+        if (item.bound_setting_int) return item.bound_setting_int->Get();
+        if (item.bound_atomic_int) return item.bound_atomic_int->load();
+        if (item.bound_int) return *item.bound_int;
+        return item.int_val;
+    }
+    static float ReadFloatLocked(const ItemData& item) {
+        if (item.bound_setting_float) return item.bound_setting_float->Get();
+        if (item.bound_atomic_float) return item.bound_atomic_float->load();
+        if (item.bound_float) return *item.bound_float;
+        return item.float_val;
+    }
+    static std::string ReadStringLocked(const ItemData& item) {
+        if (item.bound_setting_string) return item.bound_setting_string->Get();
+        if (item.bound_string) return *item.bound_string;
+        return item.str_val;
+    }
+    static CrimsonColorRGBA ReadColorLocked(const ItemData& item) {
+        if (item.bound_setting_color) return item.bound_setting_color->Get();
+        if (item.bound_color) return *item.bound_color;
+        return item.color_val;
+    }
+
+    static void WriteValueLocked(ItemData& item, const CrimsonSettingValue& val) {
+        if (item.value_type == CRIMSON_VALUE_BOOL && val.type == CRIMSON_VALUE_BOOL) {
+            const bool b = val.bool_val != 0;
+            item.bool_val = b;
+            if (item.bound_setting_bool) item.bound_setting_bool->Set(b);
+            if (item.bound_atomic_bool) item.bound_atomic_bool->store(b);
+            if (item.bound_bool) *item.bound_bool = b;
+        } else if (item.value_type == CRIMSON_VALUE_INT && val.type == CRIMSON_VALUE_INT) {
+            int v = val.int_val;
+            if ((item.control_type == CRIMSON_CONTROL_DROPDOWN || item.control_type == CRIMSON_CONTROL_ENUM_BUTTON) &&
+                !item.options.empty()) {
+                const int max_idx = static_cast<int>(item.options.size()) - 1;
+                if (v < 0) v = 0;
+                if (v > max_idx) v = max_idx;
+            } else if ((item.control_type == CRIMSON_CONTROL_SLIDER || item.control_type == CRIMSON_CONTROL_NUMBER) &&
+                       item.is_integer && item.min_value <= item.max_value) {
+                const int lo = static_cast<int>(item.min_value);
+                const int hi = static_cast<int>(item.max_value);
+                if (v < lo) v = lo;
+                if (v > hi) v = hi;
+            }
+            item.int_val = v;
+            if (item.bound_setting_int) item.bound_setting_int->Set(v);
+            if (item.bound_atomic_int) item.bound_atomic_int->store(v);
+            if (item.bound_int) *item.bound_int = v;
+        } else if (item.value_type == CRIMSON_VALUE_FLOAT && val.type == CRIMSON_VALUE_FLOAT) {
+            if (!std::isfinite(val.float_val)) return;
+            float v = val.float_val;
+            if ((item.control_type == CRIMSON_CONTROL_SLIDER || item.control_type == CRIMSON_CONTROL_NUMBER) &&
+                item.min_value <= item.max_value) {
+                if (v < item.min_value) v = item.min_value;
+                if (v > item.max_value) v = item.max_value;
+            }
+            item.float_val = v;
+            if (item.bound_setting_float) item.bound_setting_float->Set(v);
+            if (item.bound_atomic_float) item.bound_atomic_float->store(v);
+            if (item.bound_float) *item.bound_float = v;
+        } else if (item.value_type == CRIMSON_VALUE_STRING && val.type == CRIMSON_VALUE_STRING) {
+            std::string s = val.str_val ? val.str_val : "";
+            if (item.max_length > 0 && s.size() > item.max_length) s.resize(item.max_length);
+            item.str_val = s;
+            if (item.bound_setting_string) item.bound_setting_string->Set(s);
+            if (item.bound_string) *item.bound_string = s;
+        } else if (item.value_type == CRIMSON_VALUE_COLOR && val.type == CRIMSON_VALUE_COLOR) {
+            CrimsonColorRGBA c = val.color_val;
+            if (item.control_type == CRIMSON_CONTROL_COLOR_RGB) c.a = 255;
+            item.color_val = c;
+            if (item.bound_setting_color) item.bound_setting_color->Set(c);
+            if (item.bound_color) *item.bound_color = c;
+        }
+    }
+
+    static CrimsonSettingValue CurrentValueForCallbackLocked(const ItemData& item, std::string& str_storage) {
+        switch (item.value_type) {
+            case CRIMSON_VALUE_BOOL: return Value(ReadBoolLocked(item));
+            case CRIMSON_VALUE_INT: return Value(ReadIntLocked(item));
+            case CRIMSON_VALUE_FLOAT: return Value(ReadFloatLocked(item));
+            case CRIMSON_VALUE_STRING:
+                str_storage = ReadStringLocked(item);
+                return Value(str_storage.c_str());
+            case CRIMSON_VALUE_COLOR: return Value(ReadColorLocked(item));
+            default: return {};
+        }
+    }
+
+    static void ResetItemLocked(ItemData& item) {
+        switch (item.value_type) {
+            case CRIMSON_VALUE_BOOL: WriteValueLocked(item, Value(item.bool_default)); break;
+            case CRIMSON_VALUE_INT: WriteValueLocked(item, Value(item.int_default)); break;
+            case CRIMSON_VALUE_FLOAT: WriteValueLocked(item, Value(item.float_default)); break;
+            case CRIMSON_VALUE_STRING: WriteValueLocked(item, Value(item.str_default.c_str())); break;
+            case CRIMSON_VALUE_COLOR: WriteValueLocked(item, Value(item.color_default)); break;
+            default: break;
+        }
+    }
+
+    static void SnapshotItemSavedLocked(ItemData& item) {
+        item.bool_saved = ReadBoolLocked(item);
+        item.int_saved = ReadIntLocked(item);
+        item.float_saved = ReadFloatLocked(item);
+        item.str_saved = ReadStringLocked(item);
+        item.color_saved = ReadColorLocked(item);
+    }
+
+    static void RestoreItemSavedLocked(ItemData& item) {
+        switch (item.value_type) {
+            case CRIMSON_VALUE_BOOL: WriteValueLocked(item, Value(item.bool_saved)); break;
+            case CRIMSON_VALUE_INT: WriteValueLocked(item, Value(item.int_saved)); break;
+            case CRIMSON_VALUE_FLOAT: WriteValueLocked(item, Value(item.float_saved)); break;
+            case CRIMSON_VALUE_STRING: WriteValueLocked(item, Value(item.str_saved.c_str())); break;
+            case CRIMSON_VALUE_COLOR: WriteValueLocked(item, Value(item.color_saved)); break;
+            default: break;
+        }
+    }
+
+    ItemData* FindItemLocked(const char* tab_key, const char* item_key) {
+        if (!tab_key || !item_key) return nullptr;
+        for (auto& tab : tabs_) {
+            if (tab.key != tab_key) continue;
+            for (auto& sec : tab.sections) {
+                for (auto& item : sec.items) {
+                    if (item.key == item_key) return &item;
+                }
+            }
+        }
+        return nullptr;
+    }
+
+    const ItemData* FindItemLocked(const char* tab_key, const char* item_key) const {
+        if (!tab_key || !item_key) return nullptr;
+        for (const auto& tab : tabs_) {
+            if (tab.key != tab_key) continue;
+            for (const auto& sec : tab.sections) {
+                for (const auto& item : sec.items) {
+                    if (item.key == item_key) return &item;
+                }
+            }
+        }
+        return nullptr;
+    }
+
+    bool SetValueImpl(const char* tab_key, const char* item_key, const CrimsonSettingValue& val, bool refresh_ui) {
+        bool started = false;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            auto* item = FindItemLocked(tab_key, item_key);
+            if (!item) return false;
+            WriteValueLocked(*item, val);
+            started = started_;
+        }
+        if (refresh_ui && started) mod_.Refresh(tab_key);
+        return true;
+    }
+
+    void SnapshotSavedValues() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        for (auto& tab : tabs_) {
+            for (auto& sec : tab.sections) {
+                for (auto& item : sec.items) SnapshotItemSavedLocked(item);
+            }
+        }
+    }
+
+    void RestoreAllPersistedValues() {
+        std::vector<std::pair<std::string, std::string>> keys;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            for (const auto& tab : tabs_) {
+                for (const auto& sec : tab.sections) {
+                    for (const auto& item : sec.items) {
+                        if (item.value_type != CRIMSON_VALUE_NONE) keys.emplace_back(tab.key, item.key);
+                    }
+                }
+            }
+        }
+        for (const auto& kv : keys) {
+            CrimsonSettingValue stored{};
+            std::string text;
+            if (mod_.GetStoredValue(kv.first.c_str(), kv.second.c_str(), stored, text)) {
+                std::lock_guard<std::mutex> lock(mutex_);
+                if (auto* item = FindItemLocked(kv.first.c_str(), kv.second.c_str())) {
+                    WriteValueLocked(*item, stored);
+                }
+            }
+        }
+        SnapshotSavedValues();
+    }
+
+    void ApplyPostRegisterState() {
+        const std::string lang = client_.ActiveLanguage();
+        struct PostItem {
+            std::string tab;
+            std::string key;
+            std::string tooltip;
+            bool has_radial = false;
+            uint32_t radial_flags = 0;
+            bool has_radial_toggle = false;
+            bool active = false;
+            std::string off_label;
+            std::string on_label;
+            bool has_radial_multi = false;
+            std::vector<std::string> radial_states;
+            int32_t radial_active_state = 0;
+            int32_t radial_is_active = -1;
+            bool has_presentation = false;
+            uint32_t presentation_flags = 0;
+            bool has_binding_filter = false;
+            uint32_t binding_categories = CRIMSON_BIND_ALL;
+            std::vector<uint32_t> binding_allow;
+            std::vector<uint32_t> binding_deny;
+            bool has_icon = false;
+            uint32_t icon_width = 0;
+            uint32_t icon_height = 0;
+            std::vector<uint8_t> icon_pixels;
+            std::vector<CrimsonTableCellStyle> cell_styles;
+            bool has_chart = false;
+            uint32_t chart_kind = 0;
+            uint32_t chart_flags = 0;
+            uint32_t chart_height_rows = 3;
+            float chart_y_min = 0.0f;
+            float chart_y_max = 100.0f;
+            std::string chart_format;
+            std::vector<ItemData::ChartSeriesOwned> chart_series;
+        };
+        struct PostTabActions {
+            std::string tab;
+            std::vector<TabActionData> actions;
+        };
+        std::vector<std::pair<std::string, bool>> managed_tabs;
+        std::vector<PostTabActions> tab_actions;
+        std::vector<PostItem> post_items;
+        std::vector<HotkeyToken*> hotkeys;
+        bool has_enabled_cb = false;
+        uint32_t enabled_flags = CRIMSON_MOD_ENABLE_DEFAULT;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            for (const auto& tab : tabs_) {
+                if (tab.managed) managed_tabs.emplace_back(tab.key, true);
+                if (!tab.actions.empty()) tab_actions.push_back(PostTabActions{tab.key, tab.actions});
+                for (const auto& sec : tab.sections) {
+                    for (const auto& item : sec.items) {
+                        const std::string& tip = PickLocalized(item.localized_tooltips, lang.c_str(), item.tooltip);
+                        if (!tip.empty() || item.has_radial || item.has_radial_toggle || item.has_radial_multi ||
+                            item.has_presentation || item.has_binding_filter || item.has_icon ||
+                            !item.cell_styles.empty() || item.has_chart) {
+                            PostItem pi{};
+                            pi.tab = tab.key;
+                            pi.key = item.key;
+                            pi.tooltip = tip;
+                            pi.has_radial = item.has_radial;
+                            pi.radial_flags = item.radial_flags;
+                            pi.has_radial_toggle = item.has_radial_toggle;
+                            pi.active = ReadBoolLocked(item);
+                            pi.off_label = item.radial_off_label;
+                            pi.on_label = item.radial_on_label;
+                            pi.has_radial_multi = item.has_radial_multi;
+                            pi.radial_states = item.radial_states;
+                            pi.radial_active_state = item.radial_active_state;
+                            pi.radial_is_active = item.radial_is_active;
+                            pi.has_presentation = item.has_presentation;
+                            pi.presentation_flags = item.presentation_flags;
+                            pi.has_binding_filter = item.has_binding_filter;
+                            pi.binding_categories = item.binding_categories;
+                            pi.binding_allow = item.binding_allow;
+                            pi.binding_deny = item.binding_deny;
+                            pi.has_icon = item.has_icon;
+                            pi.icon_width = item.icon_width;
+                            pi.icon_height = item.icon_height;
+                            pi.icon_pixels = item.icon_pixels;
+                            pi.cell_styles = item.cell_styles;
+                            pi.has_chart = item.has_chart;
+                            pi.chart_kind = item.chart_kind;
+                            pi.chart_flags = item.chart_flags;
+                            pi.chart_height_rows = item.chart_height_rows;
+                            pi.chart_y_min = item.chart_y_min;
+                            pi.chart_y_max = item.chart_y_max;
+                            pi.chart_format = item.chart_format;
+                            pi.chart_series = item.chart_series;
+                            post_items.push_back(std::move(pi));
+                        }
+                    }
+                }
+            }
+            for (const auto& kv : hotkey_tokens_) hotkeys.push_back(kv.second.get());
+            has_enabled_cb = static_cast<bool>(on_enabled_changed_);
+            enabled_flags = enabled_listener_flags_;
+        }
+
+        for (const auto& mt : managed_tabs) mod_.SetTabManaged(mt.first.c_str(), mt.second);
+        for (const auto& ta : tab_actions) {
+            std::vector<CrimsonTabAction> native_actions;
+            native_actions.reserve(ta.actions.size());
+            for (const auto& a : ta.actions) {
+                CrimsonTabAction ca{};
+                ca.key = a.key.c_str();
+                ca.label = a.label.c_str();
+                ca.keyboard_vk = a.keyboard_vk;
+                ca.gamepad_button = a.gamepad_button;
+                ca.enabled = a.enabled ? 1 : 0;
+                native_actions.push_back(ca);
+            }
+            mod_.SetTabActions(ta.tab.c_str(), native_actions.data(), static_cast<uint32_t>(native_actions.size()));
+        }
+        for (const auto& pi : post_items) {
+            if (!pi.tooltip.empty()) mod_.SetItemTooltip(pi.tab.c_str(), pi.key.c_str(), pi.tooltip.c_str());
+            if (pi.has_radial_multi && !pi.radial_states.empty()) {
+                std::vector<const char*> ptrs;
+                ptrs.reserve(pi.radial_states.size());
+                for (const auto& s : pi.radial_states) ptrs.push_back(s.c_str());
+                mod_.SetItemRadialMultiState(pi.tab.c_str(), pi.key.c_str(), ptrs.data(),
+                                             static_cast<uint32_t>(ptrs.size()),
+                                             pi.radial_active_state, pi.radial_flags, pi.radial_is_active);
+            } else if (pi.has_radial_toggle) {
+                mod_.SetItemRadialToggle(pi.tab.c_str(), pi.key.c_str(), pi.active, pi.radial_flags,
+                                         pi.off_label.empty() ? nullptr : pi.off_label.c_str(),
+                                         pi.on_label.empty() ? nullptr : pi.on_label.c_str());
+            } else if (pi.has_radial) {
+                mod_.SetItemRadial(pi.tab.c_str(), pi.key.c_str(), pi.radial_flags);
+            }
+            if (pi.has_presentation) mod_.SetItemPresentation(pi.tab.c_str(), pi.key.c_str(), pi.presentation_flags);
+            if (pi.has_binding_filter) {
+                CrimsonBindingFilter filter{};
+                filter.struct_size = sizeof(filter);
+                filter.categories = pi.binding_categories;
+                filter.allow_codes = pi.binding_allow.empty() ? nullptr : pi.binding_allow.data();
+                filter.allow_count = static_cast<uint32_t>(pi.binding_allow.size());
+                filter.deny_codes = pi.binding_deny.empty() ? nullptr : pi.binding_deny.data();
+                filter.deny_count = static_cast<uint32_t>(pi.binding_deny.size());
+                mod_.SetBindingFilter(pi.tab.c_str(), pi.key.c_str(), &filter);
+            }
+            if (pi.has_icon && !pi.icon_pixels.empty()) {
+                CrimsonItemIcon icon{};
+                icon.struct_size = sizeof(icon);
+                icon.width = pi.icon_width;
+                icon.height = pi.icon_height;
+                icon.stride_bytes = pi.icon_width * 4u;
+                icon.pixels_rgba8 = pi.icon_pixels.data();
+                icon.byte_count = pi.icon_pixels.size();
+                mod_.SetItemIcon(pi.tab.c_str(), pi.key.c_str(), &icon);
+            }
+            if (!pi.cell_styles.empty()) {
+                mod_.SetTableCellStyles(pi.tab.c_str(), pi.key.c_str(), pi.cell_styles.data(),
+                                        static_cast<uint32_t>(pi.cell_styles.size()));
+            }
+            if (pi.has_chart && !pi.chart_series.empty()) {
+                std::vector<CrimsonChartSeries> series;
+                series.reserve(pi.chart_series.size());
+                for (const auto& s : pi.chart_series) {
+                    CrimsonChartSeries cs{};
+                    cs.label = s.label.c_str();
+                    cs.values = s.values.empty() ? nullptr : s.values.data();
+                    cs.value_count = static_cast<uint32_t>(s.values.size());
+                    cs.capacity = s.capacity;
+                    cs.color = s.color;
+                    series.push_back(cs);
+                }
+                CrimsonChart chart{};
+                chart.struct_size = sizeof(chart);
+                chart.kind = pi.chart_kind;
+                chart.flags = pi.chart_flags;
+                chart.height_rows = pi.chart_height_rows;
+                chart.y_min = pi.chart_y_min;
+                chart.y_max = pi.chart_y_max;
+                chart.value_format = pi.chart_format.empty() ? nullptr : pi.chart_format.c_str();
+                chart.series = series.data();
+                chart.series_count = static_cast<uint32_t>(series.size());
+                mod_.SetItemChart(pi.tab.c_str(), pi.key.c_str(), &chart);
+            }
+        }
+        for (auto* hk : hotkeys) {
+            if (!hk->tab_key.empty() && !hk->item_key.empty()) {
+                mod_.ListenItemHotkey(hk->id.c_str(), hk->tab_key.c_str(), hk->item_key.c_str(), &App::CallbackHotkey, hk);
+            } else {
+                mod_.ListenHotkey(hk->id.c_str(), hk->binding.c_str(), &App::CallbackHotkey, hk);
+            }
+        }
+        if (has_enabled_cb) {
+            mod_.SetEnabledListener(&App::CallbackEnabledChanged, this, enabled_flags);
+        }
+    }
+
+    static int CallbackGetModInfo(const char* lang_code, CrimsonModInfo* out_info, void* user_data) noexcept {
+        if (!out_info || !user_data) return 0;
+        auto* self = static_cast<App*>(user_data);
+        CallbackScope scope(self);
+        if (!scope) return 0;
+        try {
+            static thread_local std::string s_name;
+            static thread_local std::string s_desc;
+            std::lock_guard<std::mutex> lock(self->mutex_);
+            s_name = self->fallback_name_;
+            s_desc = self->description_;
+            if (lang_code && *lang_code) {
+                const auto it = self->localized_info_.find(NormalizeLang(lang_code));
+                if (it != self->localized_info_.end()) {
+                    if (!it->second.first.empty()) s_name = it->second.first;
+                    if (!it->second.second.empty()) s_desc = it->second.second;
+                }
+            }
+            out_info->mod_name = s_name.c_str();
+            out_info->mod_description = s_desc.empty() ? nullptr : s_desc.c_str();
+            return 1;
+        } catch (const std::exception& e) {
+            self->RecordCallbackError(e.what());
+            return 0;
+        } catch (...) {
+            self->RecordCallbackError("unknown exception in get_mod_info");
+            return 0;
+        }
+    }
+
+    static int CallbackGetHomepage(const char* lang_code, CrimsonModHomepage* out_hp, void* user_data) noexcept {
+        if (!out_hp || !user_data) return 0;
+        auto* self = static_cast<App*>(user_data);
+        CallbackScope scope(self);
+        if (!scope) return 0;
+        try {
+            static thread_local std::string s_title;
+            static thread_local std::string s_summary;
+            static thread_local std::string s_url;
+            std::lock_guard<std::mutex> lock(self->mutex_);
+            s_title = self->homepage_title_;
+            s_summary = self->homepage_summary_;
+            s_url = self->homepage_url_;
+            if (lang_code && *lang_code) {
+                const auto it = self->localized_homepage_.find(NormalizeLang(lang_code));
+                if (it != self->localized_homepage_.end()) {
+                    if (!it->second.first.empty()) s_title = it->second.first;
+                    if (!it->second.second.empty()) s_summary = it->second.second;
+                }
+            }
+            out_hp->title = s_title.empty() ? nullptr : s_title.c_str();
+            out_hp->summary = s_summary.empty() ? nullptr : s_summary.c_str();
+            out_hp->url = s_url.empty() ? nullptr : s_url.c_str();
+            return 1;
+        } catch (const std::exception& e) {
+            self->RecordCallbackError(e.what());
+            return 0;
+        } catch (...) {
+            self->RecordCallbackError("unknown exception in get_homepage");
+            return 0;
+        }
+    }
+
+    static int CallbackGetTabs(const char* lang_code, CrimsonModTabList* out_tabs, void* user_data) noexcept {
+        if (!out_tabs || !user_data) return 0;
+        auto* self = static_cast<App*>(user_data);
+        CallbackScope scope(self);
+        if (!scope) return 0;
+        try {
+            static thread_local std::deque<std::string> s_strings;
+            static thread_local std::vector<CrimsonModTabDescriptor> s_tabs;
+            s_strings.clear();
+            s_tabs.clear();
+            std::lock_guard<std::mutex> lock(self->mutex_);
+            for (const auto& tab : self->tabs_) {
+                const char* key_ptr = s_strings.emplace_back(tab.key).c_str();
+                const char* title_ptr = s_strings.emplace_back(PickLocalized(tab.localized_titles, lang_code, tab.title)).c_str();
+                s_tabs.push_back(CrimsonModTabDescriptor{key_ptr, title_ptr});
+            }
+            out_tabs->tabs = s_tabs.empty() ? nullptr : s_tabs.data();
+            out_tabs->tab_count = static_cast<uint32_t>(s_tabs.size());
+            return 1;
+        } catch (const std::exception& e) {
+            self->RecordCallbackError(e.what());
+            return 0;
+        } catch (...) {
+            self->RecordCallbackError("unknown exception in get_tabs");
+            return 0;
+        }
+    }
+
+    static int CallbackGetTabContent(const char* tab_key, const char* lang_code,
+                                     CrimsonModTabContent* out_content, void* user_data) noexcept {
+        if (!tab_key || !out_content || !user_data) return 0;
+        auto* self = static_cast<App*>(user_data);
+        CallbackScope scope(self);
+        if (!scope) return 0;
+        try {
+            static thread_local std::deque<std::string> s_strings;
+            static thread_local std::deque<std::vector<const char*>> s_option_lists;
+            static thread_local std::deque<std::vector<CrimsonModSettingItem>> s_section_items;
+            static thread_local std::vector<CrimsonModSection> s_sections;
+            s_strings.clear();
+            s_option_lists.clear();
+            s_section_items.clear();
+            s_sections.clear();
+
+            auto store_str = [&](const std::string& str) -> const char* {
+                return s_strings.emplace_back(str).c_str();
+            };
+
+            std::lock_guard<std::mutex> lock(self->mutex_);
+            const TabData* target_tab = nullptr;
+            for (const auto& tab : self->tabs_) {
+                if (tab.key == tab_key) { target_tab = &tab; break; }
+            }
+            if (!target_tab) return 0;
+
+            for (const auto& sec : target_tab->sections) {
+                auto& built_items = s_section_items.emplace_back();
+                built_items.reserve(sec.items.size());
+                for (const auto& item : sec.items) {
+                    CrimsonModSettingItem desc = item.use_raw_template ? item.raw_template : CrimsonModSettingItem{};
+                    desc.key = store_str(item.key);
+                    desc.title = store_str(PickLocalized(item.localized_titles, lang_code, item.title));
+                    const std::string& resolved_desc = PickLocalized(item.localized_descriptions, lang_code, item.description);
+                    desc.description = resolved_desc.empty() ? nullptr : store_str(resolved_desc);
+                    desc.control_type = item.control_type;
+                    desc.read_only = item.read_only ? 1u : 0u;
+                    desc.requires_restart = item.requires_restart ? 1u : 0u;
+
+                    if (!item.use_raw_template) {
+                        desc.constraints.min_value = item.min_value;
+                        desc.constraints.max_value = item.max_value;
+                        desc.constraints.step = item.step;
+                        desc.constraints.is_integer = item.is_integer ? 1 : 0;
+                        desc.constraints.value_format = item.value_format.empty() ? nullptr : store_str(item.value_format);
+                        desc.constraints.placeholder = item.placeholder.empty() ? nullptr : store_str(item.placeholder);
+                        desc.constraints.button_text = item.button_text.empty() ? nullptr : store_str(item.button_text);
+                        desc.constraints.max_length = item.max_length;
+                        desc.constraints.custom_height = item.custom_height;
+                        desc.constraints.order_index = item.order_index;
+                        desc.constraints.order_total = item.order_total;
+                        desc.constraints.confirm_title = item.confirm_title.empty() ? nullptr : store_str(item.confirm_title);
+                        desc.constraints.confirm_message = item.confirm_message.empty() ? nullptr : store_str(item.confirm_message);
+                        desc.constraints.confirm_yes_text = item.confirm_yes_text.empty() ? nullptr : store_str(item.confirm_yes_text);
+                        desc.constraints.confirm_no_text = item.confirm_no_text.empty() ? nullptr : store_str(item.confirm_no_text);
+                        desc.constraints.status_tone = item.status_tone;
+                        desc.constraints.overlay_text = item.overlay_text.empty() ? nullptr : store_str(item.overlay_text);
+                        desc.constraints.file_dialog_mode = item.file_dialog_mode;
+                        desc.constraints.confirm_overwrite = item.confirm_overwrite;
+                        desc.constraints.file_filter = item.file_filter.empty() ? nullptr : store_str(item.file_filter);
+                        desc.constraints.initial_directory = item.initial_directory.empty() ? nullptr : store_str(item.initial_directory);
+                        if (!item.options.empty()) {
+                            auto& opts = s_option_lists.emplace_back();
+                            opts.reserve(item.options.size());
+                            for (const auto& opt : item.options) opts.push_back(store_str(opt));
+                            desc.constraints.options = opts.data();
+                            desc.constraints.option_count = static_cast<uint32_t>(opts.size());
+                        }
+                        if (!item.table_headers.empty()) {
+                            auto& hdrs = s_option_lists.emplace_back();
+                            hdrs.reserve(item.table_headers.size());
+                            for (const auto& h : item.table_headers) hdrs.push_back(store_str(h));
+                            desc.constraints.table_headers = hdrs.data();
+                            desc.constraints.table_column_count = static_cast<uint32_t>(hdrs.size());
+                            if (!item.table_rows.empty()) {
+                                auto& cells = s_option_lists.emplace_back();
+                                const size_t cols = item.table_headers.size();
+                                cells.reserve(item.table_rows.size() * cols);
+                                for (const auto& row : item.table_rows) {
+                                    for (size_t c = 0; c < cols; ++c) {
+                                        cells.push_back(c < row.size() ? store_str(row[c]) : store_str(""));
+                                    }
+                                }
+                                desc.constraints.table_cells = cells.data();
+                                desc.constraints.table_row_count = static_cast<uint32_t>(item.table_rows.size());
+                            }
+                        }
+                    }
+
+                    switch (item.value_type) {
+                        case CRIMSON_VALUE_BOOL:
+                            desc.default_value = Value(item.bool_default);
+                            desc.current_value = Value(ReadBoolLocked(item));
+                            break;
+                        case CRIMSON_VALUE_INT:
+                            desc.default_value = Value(item.int_default);
+                            desc.current_value = Value(ReadIntLocked(item));
+                            break;
+                        case CRIMSON_VALUE_FLOAT:
+                            desc.default_value = Value(item.float_default);
+                            desc.current_value = Value(ReadFloatLocked(item));
+                            break;
+                        case CRIMSON_VALUE_STRING:
+                            desc.default_value = Value(store_str(item.str_default));
+                            desc.current_value = Value(store_str(ReadStringLocked(item)));
+                            break;
+                        case CRIMSON_VALUE_COLOR:
+                            desc.default_value = Value(item.color_default);
+                            desc.current_value = Value(ReadColorLocked(item));
+                            break;
+                        default:
+                            break;
+                    }
+                    built_items.push_back(desc);
+                }
+
+                CrimsonModSection sec_desc{};
+                sec_desc.key = store_str(sec.key);
+                sec_desc.title = store_str(PickLocalized(sec.localized_titles, lang_code, sec.title));
+                sec_desc.items = built_items.empty() ? nullptr : built_items.data();
+                sec_desc.item_count = static_cast<uint32_t>(built_items.size());
+                s_sections.push_back(sec_desc);
+            }
+
+            out_content->sections = s_sections.empty() ? nullptr : s_sections.data();
+            out_content->section_count = static_cast<uint32_t>(s_sections.size());
+            return 1;
+        } catch (const std::exception& e) {
+            self->RecordCallbackError(e.what());
+            return 0;
+        } catch (...) {
+            self->RecordCallbackError("unknown exception in get_tab_content");
+            return 0;
+        }
+    }
+
+    static void CallbackOnSettingChanged(const char* tab_key, const char* item_key,
+                                         const CrimsonSettingValue* new_value, void* user_data) noexcept {
+        if (!tab_key || !item_key || !new_value || !user_data) return;
+        auto* self = static_cast<App*>(user_data);
+        CallbackScope scope(self);
+        if (!scope) return;
+        try {
+            std::function<void(const CrimsonSettingValue&)> cb;
+            CrimsonSettingValue sanitized{};
+            std::string str_copy;
+            {
+                std::lock_guard<std::mutex> lock(self->mutex_);
+                if (auto* item = self->FindItemLocked(tab_key, item_key)) {
+                    WriteValueLocked(*item, *new_value);
+                    sanitized = CurrentValueForCallbackLocked(*item, str_copy);
+                    cb = item->on_change;
+                }
+            }
+            if (sanitized.type == CRIMSON_VALUE_STRING) sanitized.str_val = str_copy.c_str();
+            if (cb) cb(sanitized);
+        } catch (const std::exception& e) {
+            self->RecordCallbackError(e.what());
+        } catch (...) {
+            self->RecordCallbackError("unknown exception in on_setting_changed");
+        }
+    }
+
+    static void CallbackOnButtonClicked(const char* tab_key, const char* item_key, void* user_data) noexcept {
+        if (!tab_key || !item_key || !user_data) return;
+        auto* self = static_cast<App*>(user_data);
+        CallbackScope scope(self);
+        if (!scope) return;
+        try {
+            std::function<void()> cb;
+            {
+                std::lock_guard<std::mutex> lock(self->mutex_);
+                if (auto* item = self->FindItemLocked(tab_key, item_key)) {
+                    cb = item->on_click;
+                } else {
+                    for (const auto& tab : self->tabs_) {
+                        if (tab.key != tab_key) continue;
+                        for (const auto& act : tab.actions) {
+                            if (act.key == item_key) { cb = act.on_click; break; }
+                        }
+                    }
+                }
+            }
+            if (cb) cb();
+        } catch (const std::exception& e) {
+            self->RecordCallbackError(e.what());
+        } catch (...) {
+            self->RecordCallbackError("unknown exception in on_button_clicked");
+        }
+    }
+
+    static void CallbackOnItemActivated(const char* tab_key, const char* item_key, void* user_data) noexcept {
+        if (!tab_key || !item_key || !user_data) return;
+        auto* self = static_cast<App*>(user_data);
+        CallbackScope scope(self);
+        if (!scope) return;
+        try {
+            std::function<void()> cb;
+            {
+                std::lock_guard<std::mutex> lock(self->mutex_);
+                if (auto* item = self->FindItemLocked(tab_key, item_key)) {
+                    // 仅对 EMPTY_ROW 触发，避免 BUTTON / ENUM_BUTTON 与 on_button_clicked 重复触发。
+                    // Only fire for EMPTY_ROW so BUTTON and ENUM_BUTTON do not double-fire with on_button_clicked.
+                    if (item->control_type == CRIMSON_CONTROL_EMPTY_ROW) cb = item->on_click;
+                }
+            }
+            if (cb) cb();
+        } catch (const std::exception& e) {
+            self->RecordCallbackError(e.what());
+        } catch (...) {
+            self->RecordCallbackError("unknown exception in on_item_activated");
+        }
+    }
+
+    static void CallbackResetDefaults(const char* tab_key, void* user_data) noexcept {
+        if (!user_data) return;
+        auto* self = static_cast<App*>(user_data);
+        CallbackScope scope(self);
+        if (!scope) return;
+        try {
+            struct PendingNotify {
+                std::function<void(const CrimsonSettingValue&)> cb;
+                CrimsonSettingValue val{};
+                std::string str_storage;
+            };
+            std::vector<PendingNotify> notifies;
+            std::function<void(const char*)> on_reset;
+            {
+                std::lock_guard<std::mutex> lock(self->mutex_);
+                on_reset = self->on_reset_;
+                for (auto& tab : self->tabs_) {
+                    if (tab_key && *tab_key && tab.key != tab_key) continue;
+                    for (auto& sec : tab.sections) {
+                        for (auto& item : sec.items) {
+                            ResetItemLocked(item);
+                            if (item.on_change && item.value_type != CRIMSON_VALUE_NONE) {
+                                PendingNotify n{};
+                                n.cb = item.on_change;
+                                n.val = CurrentValueForCallbackLocked(item, n.str_storage);
+                                notifies.push_back(std::move(n));
+                            }
+                        }
+                    }
+                }
+            }
+            for (auto& n : notifies) {
+                if (n.val.type == CRIMSON_VALUE_STRING) n.val.str_val = n.str_storage.c_str();
+                n.cb(n.val);
+            }
+            if (on_reset) on_reset(tab_key);
+        } catch (const std::exception& e) {
+            self->RecordCallbackError(e.what());
+        } catch (...) {
+            self->RecordCallbackError("unknown exception in reset_defaults");
+        }
+    }
+
+    static void CallbackOnSaveConfig(const CrimsonModConfigEntry* entries, uint32_t count, void* user_data) noexcept {
+        if (!user_data) return;
+        auto* self = static_cast<App*>(user_data);
+        CallbackScope scope(self);
+        if (!scope) return;
+        try {
+            std::function<void()> on_save;
+            std::function<void(const std::vector<OwnedConfigEntry>&)> on_save_entries;
+            std::vector<OwnedConfigEntry> owned_entries;
+            {
+                std::lock_guard<std::mutex> lock(self->mutex_);
+                if (self->on_save_entries_ && entries && count > 0) {
+                    owned_entries.reserve(count);
+                    for (uint32_t i = 0; i < count; ++i) owned_entries.push_back(OwnedConfigEntry::FromC(entries[i]));
+                }
+                for (uint32_t i = 0; entries && i < count; ++i) {
+                    if (auto* item = self->FindItemLocked(entries[i].tab_key, entries[i].item_key)) {
+                        WriteValueLocked(*item, entries[i].value);
+                        SnapshotItemSavedLocked(*item);
+                    }
+                }
+                for (auto& tab : self->tabs_) {
+                    for (auto& sec : tab.sections) {
+                        for (auto& item : sec.items) SnapshotItemSavedLocked(item);
+                    }
+                }
+                on_save = self->on_save_;
+                on_save_entries = self->on_save_entries_;
+            }
+            if (on_save_entries) on_save_entries(owned_entries);
+            if (on_save) on_save();
+        } catch (const std::exception& e) {
+            self->RecordCallbackError(e.what());
+        } catch (...) {
+            self->RecordCallbackError("unknown exception in on_save_config");
+        }
+    }
+
+    static int CallbackDiscard(const char* const* tab_keys, uint32_t tab_count, void* user_data) noexcept {
+        if (!user_data) return 0;
+        auto* self = static_cast<App*>(user_data);
+        CallbackScope scope(self);
+        if (!scope) return 0;
+        try {
+            struct PendingNotify {
+                std::function<void(const CrimsonSettingValue&)> cb;
+                CrimsonSettingValue val{};
+                std::string str_storage;
+            };
+            std::vector<PendingNotify> notifies;
+            {
+                std::lock_guard<std::mutex> lock(self->mutex_);
+                auto matches_tab = [&](const std::string& key) {
+                    if (!tab_keys || tab_count == 0) return true;
+                    for (uint32_t i = 0; i < tab_count; ++i) {
+                        if (tab_keys[i] && key == tab_keys[i]) return true;
+                    }
+                    return false;
+                };
+                for (auto& tab : self->tabs_) {
+                    if (!matches_tab(tab.key)) continue;
+                    for (auto& sec : tab.sections) {
+                        for (auto& item : sec.items) {
+                            RestoreItemSavedLocked(item);
+                            if (item.on_change && item.value_type != CRIMSON_VALUE_NONE) {
+                                PendingNotify n{};
+                                n.cb = item.on_change;
+                                n.val = CurrentValueForCallbackLocked(item, n.str_storage);
+                                notifies.push_back(std::move(n));
+                            }
+                        }
+                    }
+                }
+            }
+            for (auto& n : notifies) {
+                if (n.val.type == CRIMSON_VALUE_STRING) n.val.str_val = n.str_storage.c_str();
+                n.cb(n.val);
+            }
+            return 1;
+        } catch (const std::exception& e) {
+            self->RecordCallbackError(e.what());
+            return 0;
+        } catch (...) {
+            self->RecordCallbackError("unknown exception in discard");
+            return 0;
+        }
+    }
+
+    static void CallbackEnabledChanged(void* user_data, int enabled) noexcept {
+        if (!user_data) return;
+        auto* self = static_cast<App*>(user_data);
+        CallbackScope scope(self);
+        if (!scope) return;
+        try {
+            std::function<void(bool)> cb;
+            {
+                std::lock_guard<std::mutex> lock(self->mutex_);
+                cb = self->on_enabled_changed_;
+            }
+            if (cb) cb(enabled != 0);
+        } catch (const std::exception& e) {
+            self->RecordCallbackError(e.what());
+        } catch (...) {
+            self->RecordCallbackError("unknown exception in on_enabled_changed");
+        }
+    }
+
+    static void CallbackDialogResult(CrimsonDialogHandle, CrimsonDialogResult result, void* user_data) noexcept {
+        if (!user_data) return;
+        auto* raw = static_cast<DialogToken*>(user_data);
+        auto* self = raw->app;
+        CallbackScope scope(self);
+        if (!scope) return;
+        try {
+            std::unique_ptr<DialogToken> owned;
+            {
+                std::lock_guard<std::mutex> lock(self->mutex_);
+                auto it = self->dialog_tokens_.find(raw);
+                if (it == self->dialog_tokens_.end()) return;
+                owned = std::move(it->second);
+                self->dialog_tokens_.erase(it);
+            }
+            if (owned && owned->callback) owned->callback(result);
+        } catch (const std::exception& e) {
+            self->RecordCallbackError(e.what());
+        } catch (...) {
+            self->RecordCallbackError("unknown exception in dialog callback");
+        }
+    }
+
+    static void CallbackInputDialogResult(CrimsonDialogHandle, CrimsonDialogResult result,
+                                          const char* text, void* user_data) noexcept {
+        if (!user_data) return;
+        auto* raw = static_cast<InputDialogToken*>(user_data);
+        auto* self = raw->app;
+        CallbackScope scope(self);
+        if (!scope) return;
+        try {
+            std::unique_ptr<InputDialogToken> owned;
+            {
+                std::lock_guard<std::mutex> lock(self->mutex_);
+                auto it = self->input_dialog_tokens_.find(raw);
+                if (it == self->input_dialog_tokens_.end()) return;
+                owned = std::move(it->second);
+                self->input_dialog_tokens_.erase(it);
+            }
+            if (owned && owned->callback) owned->callback(result, text ? std::string(text) : std::string{});
+        } catch (const std::exception& e) {
+            self->RecordCallbackError(e.what());
+        } catch (...) {
+            self->RecordCallbackError("unknown exception in input dialog callback");
+        }
+    }
+
+    static void CallbackHotkey(const CrimsonHotkeyEvent* event, void* user_data) noexcept {
+        if (!event || !user_data) return;
+        auto* token = static_cast<HotkeyToken*>(user_data);
+        auto* self = token->app;
+        CallbackScope scope(self);
+        if (!scope) return;
+        try {
+            if (token->callback) token->callback(*event);
+        } catch (const std::exception& e) {
+            if (self) self->RecordCallbackError(e.what());
+        } catch (...) {
+            if (self) self->RecordCallbackError("unknown exception in hotkey callback");
+        }
+    }
+
+    static void CallbackCustomRowEnter(const char* tab_key, const char* item_key, void* user_data) noexcept {
+        if (!tab_key || !item_key || !user_data) return;
+        auto* self = static_cast<App*>(user_data);
+        CallbackScope scope(self);
+        if (!scope) return;
+        try {
+            std::function<void()> cb;
+            {
+                std::lock_guard<std::mutex> lock(self->mutex_);
+                if (auto* item = self->FindItemLocked(tab_key, item_key)) cb = item->on_enter;
+            }
+            if (cb) cb();
+        } catch (const std::exception& e) {
+            self->RecordCallbackError(e.what());
+        } catch (...) {
+            self->RecordCallbackError("unknown exception in on_custom_row_enter");
+        }
+    }
+    static void CallbackCustomRowExit(const char* tab_key, const char* item_key, void* user_data) noexcept {
+        if (!tab_key || !item_key || !user_data) return;
+        auto* self = static_cast<App*>(user_data);
+        CallbackScope scope(self);
+        if (!scope) return;
+        try {
+            std::function<void()> cb;
+            {
+                std::lock_guard<std::mutex> lock(self->mutex_);
+                if (auto* item = self->FindItemLocked(tab_key, item_key)) cb = item->on_exit;
+            }
+            if (cb) cb();
+        } catch (const std::exception& e) {
+            self->RecordCallbackError(e.what());
+        } catch (...) {
+            self->RecordCallbackError("unknown exception in on_custom_row_exit");
+        }
+    }
+    static void CallbackCustomRowRender(const char* tab_key, const char* item_key,
+                                        const CrimsonCustomRenderContext* ctx, void* user_data) noexcept {
+        if (!tab_key || !item_key || !ctx || !user_data) return;
+        auto* self = static_cast<App*>(user_data);
+        CallbackScope scope(self);
+        if (!scope) return;
+        try {
+            std::function<void(const CrimsonCustomRenderContext&)> cb;
+            {
+                std::lock_guard<std::mutex> lock(self->mutex_);
+                if (auto* item = self->FindItemLocked(tab_key, item_key)) cb = item->on_render;
+            }
+            if (cb) cb(*ctx);
+        } catch (const std::exception& e) {
+            self->RecordCallbackError(e.what());
+        } catch (...) {
+            self->RecordCallbackError("unknown exception in on_custom_row_render");
+        }
+    }
+    static int CallbackCustomRowInput(const char* tab_key, const char* item_key,
+                                      const CrimsonCustomInputEvent* ev, void* user_data) noexcept {
+        if (!tab_key || !item_key || !ev || !user_data) return 0;
+        auto* self = static_cast<App*>(user_data);
+        CallbackScope scope(self);
+        if (!scope) return 0;
+        try {
+            std::function<bool(const CrimsonCustomInputEvent&)> cb;
+            {
+                std::lock_guard<std::mutex> lock(self->mutex_);
+                if (auto* item = self->FindItemLocked(tab_key, item_key)) cb = item->on_input;
+            }
+            return (cb && cb(*ev)) ? 1 : 0;
+        } catch (const std::exception& e) {
+            self->RecordCallbackError(e.what());
+            return 0;
+        } catch (...) {
+            self->RecordCallbackError("unknown exception in on_custom_row_input");
+            return 0;
+        }
+    }
+    static void CallbackPageEnter(const char*, void* user_data) noexcept {
+        if (!user_data) return;
+        auto* token = static_cast<CustomPageToken*>(user_data);
+        auto* self = token->app;
+        CallbackScope scope(self);
+        if (!scope) return;
+        try {
+            if (token->on_enter) token->on_enter();
+        } catch (const std::exception& e) {
+            if (self) self->RecordCallbackError(e.what());
+        } catch (...) {
+            if (self) self->RecordCallbackError("unknown exception in custom_page.on_enter");
+        }
+    }
+    static void CallbackPageRender(const char*, const CrimsonCustomRenderContext* ctx, void* user_data) noexcept {
+        if (!ctx || !user_data) return;
+        auto* token = static_cast<CustomPageToken*>(user_data);
+        auto* self = token->app;
+        CallbackScope scope(self);
+        if (!scope) return;
+        try {
+            if (token->on_render) token->on_render(*ctx);
+        } catch (const std::exception& e) {
+            if (self) self->RecordCallbackError(e.what());
+        } catch (...) {
+            if (self) self->RecordCallbackError("unknown exception in custom_page.on_render");
+        }
+    }
+    static int CallbackPageInput(const char*, const CrimsonCustomInputEvent* ev, void* user_data) noexcept {
+        if (!ev || !user_data) return 0;
+        auto* token = static_cast<CustomPageToken*>(user_data);
+        auto* self = token->app;
+        CallbackScope scope(self);
+        if (!scope) return 0;
+        try {
+            return (token->on_input && token->on_input(*ev)) ? 1 : 0;
+        } catch (const std::exception& e) {
+            if (self) self->RecordCallbackError(e.what());
+            return 0;
+        } catch (...) {
+            if (self) self->RecordCallbackError("unknown exception in custom_page.on_input");
+            return 0;
+        }
+    }
+    static void CallbackPageExit(const char*, void* user_data) noexcept {
+        if (!user_data) return;
+        auto* token = static_cast<CustomPageToken*>(user_data);
+        auto* self = token->app;
+        CallbackScope scope(self);
+        if (!scope) return;
+        try {
+            if (token->on_exit) token->on_exit();
+        } catch (const std::exception& e) {
+            if (self) self->RecordCallbackError(e.what());
+        } catch (...) {
+            if (self) self->RecordCallbackError("unknown exception in custom_page.on_exit");
+        }
+    }
+    static void CallbackOverlayRender(const char*, const CrimsonOverlayRenderContext* ctx, void* user_data) noexcept {
+        if (!ctx || !user_data) return;
+        auto* token = static_cast<OverlayToken*>(user_data);
+        auto* self = token->app;
+        CallbackScope scope(self);
+        if (!scope) return;
+        try {
+            if (token->on_render) token->on_render(*ctx);
+        } catch (const std::exception& e) {
+            if (self) self->RecordCallbackError(e.what());
+        } catch (...) {
+            if (self) self->RecordCallbackError("unknown exception in overlay.on_render");
+        }
+    }
+
+    crimson::v1::Client client_;
+    crimson::v1::Mod mod_;
+    std::string id_;
+    std::string fallback_name_;
+    std::string version_;
+    std::string author_;
+    std::string description_;
+    std::unordered_map<std::string, LocalizedPair> localized_info_;
+
+    bool has_homepage_ = false;
+    bool has_homepage_callback_ = false;
+    std::string homepage_url_;
+    std::string homepage_title_;
+    std::string homepage_summary_;
+    std::unordered_map<std::string, LocalizedPair> localized_homepage_;
+
+    bool auto_logging_ = false;
+    uint32_t log_max_files_ = 5;
+    CrimsonLogLevel log_min_level_ = CRIMSON_LOG_INFO;
+    uint32_t log_flags_ = CRIMSON_MOD_LOG_DEFAULT;
+    bool auto_persistence_ = false;
+    uint32_t persistence_flags_ = CRIMSON_HOST_PERSISTENCE_DEFAULT;
+
+    mutable std::mutex mutex_;
+    bool started_ = false;
+    std::atomic<bool> stopping_{false};
+    std::atomic<uint32_t> active_callbacks_{0};
+    std::mutex drain_mutex_;
+    std::condition_variable drain_cv_;
+    std::atomic<bool> callback_error_{false};
+    mutable std::mutex error_mutex_;
+    std::string last_callback_error_;
+    std::deque<TabData> tabs_;
+    std::function<void()> on_save_;
+    std::function<void(const std::vector<OwnedConfigEntry>&)> on_save_entries_;
+    std::function<void(const char*)> on_reset_;
+    std::function<void(bool)> on_enabled_changed_;
+    uint32_t enabled_listener_flags_ = CRIMSON_MOD_ENABLE_DEFAULT;
+    std::unordered_map<DialogToken*, std::unique_ptr<DialogToken>> dialog_tokens_;
+    std::unordered_map<InputDialogToken*, std::unique_ptr<InputDialogToken>> input_dialog_tokens_;
+    std::unordered_map<std::string, std::unique_ptr<HotkeyToken>> hotkey_tokens_;
+    std::unordered_map<std::string, std::unique_ptr<OverlayToken>> overlay_tokens_;
+    std::unique_ptr<CustomPageToken> page_token_;
+};
+
+inline App::TabBuilder App::Tab(std::string key, std::string title) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (auto& existing : tabs_) {
+        if (existing.key == key) return TabBuilder(*this, existing);
+    }
+    tabs_.emplace_back();
+    auto& tab = tabs_.back();
+    tab.key = std::move(key);
+    tab.title = std::move(title);
+    return TabBuilder(*this, tab);
+}
+
+#pragma pop_macro("max")
+#pragma pop_macro("min")
+
 } // namespace crimson::v1
 
 namespace crimson {
+using v1::App;
 using v1::Client;
 using v1::Mod;
 using v1::TextEditor;
+using v1::Setting;
+using v1::OwnedConfigEntry;
+using v1::OwnedFont;
+using v1::ManagedFile;
+using v1::IniDocument;
+using v1::ScopedHook;
+using v1::ModRunner;
+using v1::GuardQuery;
+using v1::GuardEvent;
 using v1::LoadApi;
 using v1::EnableHostPersistence;
 using v1::GetStoredValue;

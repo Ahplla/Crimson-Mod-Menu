@@ -3200,6 +3200,7 @@ int TestQueryGenerations();
 int TestFileBrowserBackgroundIo();
 int TestSdkCompatibility();
 int TestSdkCompatibilityAnsi();
+int TestSdkApp();
 int TestGameFontFallbacks();
 int TestRadialMenu();
 int TestRadialFavorites();
@@ -3226,6 +3227,7 @@ int main() {
         return result;
     }
     if (TestSdkCompatibility() != 0 || TestSdkCompatibilityAnsi() != 0 || TestGameFontFallbacks() != 0) return 1;
+    if (RunPreparedTest(TestSdkApp) != 0) return 1;
     if (std::getenv("CMM_TEST_IME_ONLY")) {
         cmm::InstallCrashHandler();
         const int result = RunPreparedTest(TestImeTextStore) != 0 ? 1 : RunPreparedTest(TestVirtualInputQueue);

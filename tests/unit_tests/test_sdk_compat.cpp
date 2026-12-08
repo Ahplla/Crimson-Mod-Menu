@@ -21,6 +21,12 @@ int TestSdkCompatibility() {
     SDK_EXPECT(!client.PlaySound(CRIMSON_SOUND_DEFAULT));
     SDK_EXPECT(!client.DrawOverlayText(nullptr, "text", 0, 0, 1, 1));
     SDK_EXPECT(!client.DrawText(nullptr, L"text", 0, 0, 1, 1));
+    // 验证高层声明式 crimson::App 在完整 Windows 宏环境下可正常构造与声明控件。
+    // Verify declarative crimson::App constructs and declares controls cleanly under full Windows macros.
+    crimson::App compat_app("compat_test_mod", "Compat Test Mod");
+    bool compat_flag = true;
+    compat_app.Tab("General", "General").Section("Main", "Main").Toggle("Enabled", "Enable", compat_flag);
+    SDK_EXPECT(compat_app.GetBool("General", "Enabled") == true);
     const auto previousMode = _configthreadlocale(_ENABLE_PER_THREAD_LOCALE);
     const std::string previousLocale = std::setlocale(LC_NUMERIC, nullptr);
     struct Restore {

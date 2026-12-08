@@ -4,128 +4,208 @@ Crimson Mod Menu includes an abstract PE64 memory and signature scanner paired w
 
 ## Why use host-managed hooks
 
-When two independent mods hook the same target address directly with raw MinHook, the second hook fails with an already-created error or chains fragile trampolines that crash if the first mod unloads early.
+When two independent mods hook the same target address directly with raw MinHook, the second hook fails or builds fragile trampolines that break when the first mod unloads. Crimson Mod Menu owns one underlying hook per target through an atomic W^X relay chain, giving each participant a stable original pointer that survives enable, disable, priority reorder, and unload in any order.
 
-Crimson Mod Menu owns one underlying hook per target address through its own hooking engine and links every mod's detour through an atomic W^X relay chain. Each mod receives a stable original function pointer that stays valid for the hook's lifetime. Mods can enable, disable, reprioritize, or remove hooks in any order while preserving other participants registered through this manager. When the official CDAL runtime is loaded, Crimson Mod Menu optionally uses CDAL's read-only inspection exports (cdal_read_original for original-byte pattern scanning and instruction resolution, plus cdal_hook_count and cdal_hook_at for multi-hook conflict diagnostics and CRIMSON_HOOK_REJECT_PREEXISTING_DETOUR). On teardown, if the entry bytes no longer match what Crimson Mod Menu wrote or CDAL has an active hook at that target, teardown retains the relay as a pass-through instead of overwriting the newer entry jump; see [BSX Lua integration](BSX-Lua.md#native-hook-coexistence).
-
-## Abstract memory and signature scanner
+## Abstract memory & signature scanner
 
 All scanner operations fail closed when a module, section, pattern, function boundary, or RTTI class is missing or ambiguous.
 
 | Operation | Purpose |
 | --- | --- |
-| scan_module_info | Query base address, image size, section count, and exception directory presence for a loaded module |
-| scan_pattern | Scan executable, read-only, writable, named sections, or an explicit address range using IDA patterns or raw bytes and masks |
-| scan_resolve | Resolve RIP-relative addresses, relative branches, .pdata function boundaries, direct call relationships, immediate captures, and section classes |
-| scan_rtti_vtable | Locate a unique MSVC x64 RTTI vtable by decorated class name and resolve a slot by index or target function |
+| scan_module_info | Query base address, image size, section count, and exception directory presence |
+| scan_pattern | Scan executable, read-only, writable, named sections, or an address range via IDA pattern |
+| scan_resolve | Resolve RIP-relative targets, rel32 branches, .pdata function ranges, calls, and immediates |
+| scan_rtti_vtable | Locate a unique MSVC x64 RTTI vtable by decorated name and resolve a slot |
 
-### Pattern syntax and scan flags
+IDA patterns support ?? and ? byte wildcards, C? and ?C nibble wildcards, and pipe-separated alternatives (patternA | patternB). When CRIMSON_SCAN_REQUIRE_UNIQUE is set, scanning fails closed unless exactly one unique match exists.
 
-IDA patterns support byte wildcards (?? or ?), nibble wildcards (C? or ?C), and pipe-separated alternatives (patternA | patternB). When CRIMSON_SCAN_REQUIRE_UNIQUE is set, the scanner accepts the first alternative with exactly one match and returns CRIMSON_SCAN_STATUS_NOT_UNIQUE if multiple matches exist.
-
-| Flag | Effect |
+| Resolution kind | Behavior |
 | --- | --- |
-| CRIMSON_SCAN_REQUIRE_UNIQUE | Fail closed unless the winning pattern matches exactly once |
-| CRIMSON_SCAN_REQUIRE_FUNCTION_START | Verify the resolved address matches a .pdata function start |
-| CRIMSON_SCAN_CONTAINING_FUNCTION | Resolve the .pdata function start that contains the matched instruction |
-
-### Resolution kinds
-
-| Kind | Behavior |
-| --- | --- |
-| CRIMSON_RESOLVE_RIP_RELATIVE | Read signed 32-bit displacement at disp_offset and compute address + instruction_size + disp |
-| CRIMSON_RESOLVE_REL32_BRANCH | Verify expected_opcode (such as 0xE8 or 0xE9) and follow a 5-byte relative branch |
+| CRIMSON_RESOLVE_RIP_RELATIVE | Resolve address + instruction_size + int32 displacement at disp_offset |
+| CRIMSON_RESOLVE_REL32_BRANCH | Verify expected_opcode and follow a 5-byte relative branch |
 | CRIMSON_RESOLVE_CONTAINING_FUNCTION | Return the .pdata [begin, end) range containing address |
-| CRIMSON_RESOLVE_FUNCTION_RANGE | Verify address is a .pdata function start and return [begin, end) |
-| CRIMSON_RESOLVE_CALLS_FUNCTION | Verify the function at address contains a direct E8 call to secondary_address |
-| CRIMSON_RESOLVE_CAPTURE_U8 / U16 / U32 / I32 / U64 | Safely read an unsigned or signed immediate or offset at address + disp_offset |
-| CRIMSON_RESOLVE_IS_WRITABLE_DATA | Verify address lies in a writable, non-executable data section |
-| CRIMSON_RESOLVE_IS_EXECUTABLE | Verify address lies in an executable code section |
-| CRIMSON_RESOLVE_IS_READABLE_DATA | Verify address lies in a readable non-executable data section |
-| CRIMSON_RESOLVE_IS_RTTI_LOCATOR | Verify address is a valid MSVC x64 CompleteObjectLocator inside the image |
-| CRIMSON_RESOLVE_UNIQUE_POINTER_SLOT | Locate a unique writable or read-only pointer slot referencing address and report the match count in captured_value |
-| CRIMSON_RESOLVE_POINTER_INDEX | Ensure the image pointer-slot index is built for subsequent readable data and slot queries |
-| CRIMSON_RESOLVE_NEXT_FUNCTION | Return the next .pdata function entry at or after address |
-| CRIMSON_RESOLVE_SECTION_RANGE | Return the address range and characteristics of the PE section indexed by disp_offset |
-| CRIMSON_RESOLVE_RELATIVE_CALLS | Count direct E8 rel32 calls targeting address inside executable sections and .pdata function bounds, returning captured_value as the count and resolved_address when unique |
+| CRIMSON_RESOLVE_FUNCTION_RANGE | Verify .pdata function start and return [begin, end) |
+| CRIMSON_RESOLVE_CAPTURE_U8 through U64 | Read unsigned or signed immediate or offset at address + disp_offset |
 
-## Managed hook operations
+<!-- sdk-tabs:start -->
+
+#### Latest C++ SDK (Recommended)
+
+```cpp
+// Locate a unique signature and resolve a RIP-relative pointer in two fail-closed steps.
+void* FindGlobalState(crimson::App& app) {
+    CrimsonScanResult scan{};
+    void* instr = app.Client().ScanUniqueCode("48 8B 05 ?? ?? ?? ?? 48 85 C0", nullptr, 0, 0, &scan);
+    if (!instr) return nullptr;
+
+    CrimsonScanResolveRequest resReq{};
+    resReq.struct_size = sizeof(resReq);
+    resReq.kind = CRIMSON_RESOLVE_RIP_RELATIVE;
+    resReq.address = instr;
+    resReq.disp_offset = 3;
+    resReq.instruction_size = 7;
+
+    CrimsonScanResolveResult res{};
+    return app.Client().ScanResolve(resReq, res) ? res.resolved_address : nullptr;
+}
+```
+
+#### Legacy 1.1.0 C++ SDK
+
+```cpp
+void* FindGlobalStateLegacy(const crimson::Client& client) {
+    return client.ScanUniqueCode("48 8B 05 ?? ?? ?? ?? 48 85 C0");
+}
+```
+
+#### C API
+
+```c
+void* FindGlobalStateC(const CrimsonModMenuApiV1* api) {
+    if (!api || !CRIMSON_API_HAS(*api, scan_pattern)) return NULL;
+    CrimsonScanRequest req = {0};
+    req.struct_size = sizeof(req);
+    req.scope = CRIMSON_SCAN_SCOPE_EXECUTABLE;
+    req.pattern_ida = "48 8B 05 ?? ?? ?? ?? 48 85 C0";
+    req.flags = CRIMSON_SCAN_REQUIRE_UNIQUE;
+    CrimsonScanResult res = {0};
+    res.struct_size = sizeof(res);
+    return api->scan_pattern(&req, &res) ? res.match_address : NULL;
+}
+```
+
+<!-- sdk-tabs:end -->
+
+## Managed hook installation & ScopedHook
 
 | Operation | Purpose |
 | --- | --- |
 | install_hook | Install a single inline or virtual table slot hook into the target chain |
-| install_hooks | Install a batch of hooks transactionally, rolling back the entire batch on any failure |
+| install_hooks | Install a batch of hooks transactionally, rolling back on any failure |
 | install_export_hook | Resolve a module export by name and install a managed hook |
-| install_rtti_vtable_hook | Locate an MSVC x64 RTTI vtable slot and install a multi-mod virtual table hook in one call |
-| scan_and_install_hook | Run a CrimsonScanRequest and install a managed hook on the resolved address in one fail-closed call |
-| enable_hook / disable_hook | Toggle a single hook without tearing down the chain |
-| set_hooks_enabled | Batch enable or disable specific handles or every hook owned by the mod |
-| set_hook_priority | Change execution order at runtime (higher priority runs outermost) and atomically relink |
-| remove_hook / remove_mod_hooks | Remove one hook or every hook owned by a mod; restores the original target when the last hook leaves |
+| install_rtti_vtable_hook | Locate an MSVC x64 RTTI vtable slot and hook it in one call |
+| scan_and_install_hook | Run a CrimsonScanRequest and hook the resolved function start atomically |
+| enable_hook, disable_hook | Toggle a single hook without tearing down the chain |
+| set_hook_priority | Reorder relay chain at runtime (higher priority runs outermost) |
+| remove_hook, remove_mod_hooks | Remove hooks and restore original bytes when the last hook leaves |
 
-### Hook flags
-
-| Flag | Effect |
+| Hook flag | Effect |
 | --- | --- |
-| CRIMSON_HOOK_CREATE_DISABLED | Install the hook in a disabled state until enable_hook is called |
-| CRIMSON_HOOK_VTABLE_SLOT | Hook a virtual table pointer slot directly for C++ virtual method detours |
-| CRIMSON_HOOK_REJECT_PREEXISTING_DETOUR | Fail closed if a non-host detour is already present at the target entry |
-| CRIMSON_HOOK_ALLOW_NON_EXECUTABLE_TARGET | Allow custom non-standard targets outside committed execute pages |
-| CRIMSON_HOOK_AUTO_DISABLE_WITH_MOD | Automatically pause the hook when the player disables the mod in Crimson Mod Menu and resume it when re-enabled |
+| CRIMSON_HOOK_CREATE_DISABLED | Install disabled until explicitly enabled |
+| CRIMSON_HOOK_VTABLE_SLOT | Hook a virtual table pointer slot directly |
+| CRIMSON_HOOK_REJECT_PREEXISTING_DETOUR | Fail closed if a non-host detour exists at entry |
+| CRIMSON_HOOK_AUTO_DISABLE_WITH_MOD | Pause automatically when the mod is disabled in the menu |
 
-## Diagnostics and multi-hook inspection
+<!-- sdk-tabs:start -->
 
-Mods and diagnostic tools can inspect single hooks, per-target multi-mod chains, per-mod hooks, process-wide hooks, and pre-existing external detours:
-
-| Operation | Purpose |
-| --- | --- |
-| get_hook_info | Return target, detour, relay trampoline, priority, flags, enabled state, chain_depth, chain_index, target_module, owner_mod_id, and hook_name |
-| list_target_hooks | Enumerate every managed hook attached to a target address in execution order |
-| list_mod_hooks | Enumerate hooks owned by a specific mod, or every managed hook in the process when mod_id is NULL |
-| inspect_target_detour | Decode an existing entry jump (E9, EB, FF 25, mov rax jmp rax, mov r10 or r11 jmp) and report destination and module |
-| get_hook_diagnostics | Return process-wide counts: total_hooks, enabled_hooks, total_targets, shared_targets, max_chain_depth, inline_targets, vtable_targets, preexisting_detour_targets, and last error stage |
-
-## Example: scan and install a multi-mod safe hook
+#### Latest C++ SDK (Recommended)
 
 ```cpp
-#include "crimson_mod_menu.hpp"
-
-using TargetUpdateFn = void(*)(void* self, float dt);
-TargetUpdateFn g_orig_update = nullptr;
-CrimsonHookHandle g_update_hook = 0;
+// Scan, validate function-start uniqueness, and bind hook lifecycle to the mod.
+using UpdateFn = void(*)(void* self, float dt);
+UpdateFn g_origUpdate = nullptr;
 
 void DetourUpdate(void* self, float dt) {
-    // Call the next hook in the chain or the original function.
-    g_orig_update(self, dt);
+    if (g_origUpdate) g_origUpdate(self, dt);
 }
 
-bool InstallUpdateHook(const crimson::Mod& mod) {
-    CrimsonScanRequest scan{};
-    scan.struct_size = sizeof(scan);
-    scan.scope = CRIMSON_SCAN_SCOPE_EXECUTABLE;
-    scan.pattern_ida = "48 89 5C 24 ?? 57 48 83 EC 20 0F 28 F1";
-    scan.flags = CRIMSON_SCAN_REQUIRE_UNIQUE | CRIMSON_SCAN_REQUIRE_FUNCTION_START;
-
-    CrimsonHookRequest hook{};
-    hook.struct_size = sizeof(hook);
-    hook.hook_name = "gameplay_update";
-    hook.detour = reinterpret_cast<void*>(&DetourUpdate);
-    hook.original_out = reinterpret_cast<void**>(&g_orig_update);
-    hook.priority = 0;
-    hook.flags = CRIMSON_HOOK_AUTO_DISABLE_WITH_MOD;
-
-    CrimsonScanResult result{};
-    result.struct_size = sizeof(result);
-    g_update_hook = mod.ScanAndInstallHook(scan, hook, &result);
-    if (!g_update_hook) {
-        mod.LogWarn("Signature did not match uniquely; feature stayed disabled", "hooks");
+bool InstallGameplayHook(crimson::App& app) {
+    const CrimsonHookHandle h = app.ScanAndHook(
+        "48 89 5C 24 ?? 57 48 83 EC 20",
+        &DetourUpdate,
+        &g_origUpdate,
+        "gameplay_update");
+    if (!h) {
+        app.LogWarn("Signature did not resolve cleanly.", "hooks");
         return false;
     }
-    mod.LogInfo("Installed managed update hook", "hooks");
-    return true;
+    return true; // Cleaned up automatically on App::Stop()
 }
 ```
 
-## Cleanup and safety
+#### Legacy 1.1.0 C++ SDK
 
-Calling unregister_mod automatically removes every managed hook owned by that mod. Mods that unload dynamically should still call RemoveAllHooks or Unregister before freeing detour code and ensure no threads remain inside detour bodies. On older host builds the managed helpers report the missing capability by returning a zero handle or false.
+```cpp
+// ScopedHook removes the managed hook automatically on scope exit if cleanup runs early.
+crimson::ScopedHook InstallGameplayHookLegacy(const crimson::Mod& mod) {
+    CrimsonHookHandle h = 0;
+    CrimsonScanRequest scan{};
+    scan.struct_size = sizeof(scan);
+    scan.scope = CRIMSON_SCAN_SCOPE_EXECUTABLE;
+    scan.pattern_ida = "48 89 5C 24 ?? 57 48 83 EC 20";
+    scan.flags = CRIMSON_SCAN_REQUIRE_UNIQUE | CRIMSON_SCAN_REQUIRE_FUNCTION_START;
+    CrimsonHookRequest req{};
+    req.struct_size = sizeof(req);
+    req.hook_name = "gameplay_update";
+    req.detour = reinterpret_cast<void*>(&DetourUpdate);
+    req.original_out = reinterpret_cast<void**>(&g_origUpdate);
+    req.flags = CRIMSON_HOOK_AUTO_DISABLE_WITH_MOD;
+    h = mod.ScanAndInstallHook(scan, req);
+    return crimson::ScopedHook(mod, h);
+}
+```
+
+#### C API
+
+```c
+CrimsonHookHandle InstallGameplayHookC(const CrimsonModMenuApiV1* api) {
+    if (!api || !CRIMSON_API_HAS(*api, scan_and_install_hook)) return 0;
+    CrimsonScanRequest scan = {0};
+    scan.struct_size = sizeof(scan);
+    scan.scope = CRIMSON_SCAN_SCOPE_EXECUTABLE;
+    scan.pattern_ida = "48 89 5C 24 ?? 57 48 83 EC 20";
+    scan.flags = CRIMSON_SCAN_REQUIRE_UNIQUE | CRIMSON_SCAN_REQUIRE_FUNCTION_START;
+
+    CrimsonHookRequest hook = {0};
+    hook.struct_size = sizeof(hook);
+    hook.hook_name = "gameplay_update";
+    hook.detour = (void*)&DetourUpdate;
+    hook.original_out = (void**)&g_origUpdate;
+    hook.flags = CRIMSON_HOOK_AUTO_DISABLE_WITH_MOD;
+    return api->scan_and_install_hook("example_mod", &scan, &hook, NULL);
+}
+```
+
+<!-- sdk-tabs:end -->
+
+## Diagnostics & multi-hook inspection
+
+Mods can inspect chain depth, priorities, and external pre-existing detours through get_hook_info, list_target_hooks, list_mod_hooks, inspect_target_detour, and get_hook_diagnostics.
+
+<!-- sdk-tabs:start -->
+
+#### Latest C++ SDK (Recommended)
+
+```cpp
+// Check whether an external hook already sits at target before installing.
+bool HasExternalDetour(crimson::App& app, const void* target) {
+    CrimsonDetourInfo detour{};
+    return app.Client().InspectTargetDetour(target, detour) && detour.has_detour != 0;
+}
+```
+
+#### Legacy 1.1.0 C++ SDK
+
+```cpp
+bool HasExternalDetourLegacy(const crimson::Client& client, const void* target) {
+    CrimsonDetourInfo detour{};
+    return client.InspectTargetDetour(target, detour) && detour.has_detour != 0;
+}
+```
+
+#### C API
+
+```c
+int HasExternalDetourC(const CrimsonModMenuApiV1* api, const void* target) {
+    if (!api || !CRIMSON_API_HAS(*api, inspect_target_detour)) return 0;
+    CrimsonDetourInfo detour = {0};
+    detour.struct_size = sizeof(detour);
+    return api->inspect_target_detour(target, &detour) && detour.has_detour != 0;
+}
+```
+
+<!-- sdk-tabs:end -->
+
+## Cleanup & safety
+
+Unregistering a mod removes all of its managed hooks cleanly. Before freeing code pages during dynamic unload, call Stop() or Unregister and confirm no thread remains inside any detour body.

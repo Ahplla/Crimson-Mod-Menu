@@ -1,189 +1,267 @@
 # C++ Client and Helpers
 
-The C++ API offers Client, Mod, and TextEditor in crimson::v1. The names crimson::Client, crimson::Mod, crimson::TextEditor, and crimson::LoadApi select the same v1 interface.
+The header-only C++ SDK provides two compatible layers inside crimson::v1 (re-exported in crimson). All existing mods written against the 1.1.0 layer (crimson::Client and crimson::Mod) continue to compile and run with zero code changes when updating the headers.
 
-## Connection
+## Downloading and installing the C++ SDK
 
-LoadApi takes a CrimsonModMenuApiV1 reference and an optional host module handle. It returns true after validating every advertised member of a version 1 table. A failed attempt clears its output and supports a later retry.
+1. Copy all five header files into your mod project's include directory:
+   1. crimson_mod_menu.hpp
+   2. crimson_mod_menu_api.h
+   3. crimson_mod_menu_api_query.h
+   4. crimson_mod_menu_enable_api.h
+   5. crimson_mod_menu_version.h
+2. Add that include directory to your CMake or Visual Studio project and compile with C++17 or C++20 on Windows x64.
+3. Include "crimson_mod_menu.hpp" in your mod source files. Do not link any .lib file; the SDK discovers CrimsonModMenu.asi at runtime.
 
-Client::Connect accepts an optional HMODULE. It negotiates once for all features. A connected Client exposes its table through Api and converts to true; an older host can leave later capabilities unavailable. Keep the Client alive longer than Mod objects that reference it. Passing an explicit HMODULE selects that host for all Mod methods, including enable queries and listeners. Enable helpers use the negotiated table without another module lookup. Shorter hosts lacking these members report HasEnableSwitch false, IsEnabled true and SetEnabledListener false.
+## Why use the Latest C++ SDK
 
-| Client operation | Purpose |
-| --- | --- |
-| Connect(host) | Negotiate the API with the chosen or default host |
-| Api() | Access the negotiated CrimsonModMenuApiV1 |
-| HasEnableSwitch() | Check enable queries and listeners on the connected table |
-| HasHotkeys() | Check hotkey capabilities in the main table |
-| HasAudio() | Check audio capabilities in the main table |
-| IsAudioAvailable() | Check current audio output readiness |
-| PlayUiSound(sound, volume) | Request a catalogue sound by enum or event name, with volume defaulting to 1.0f |
-| RefreshMods() | Refresh the mod list metadata |
-| IsMenuOpen() | Query menu visibility |
-| DrawOverlayText(target, text, x, y, width, height, params) | Draw UTF 8 or wide text according to the overload |
+| Safety or convenience concern | Legacy 1.1.0 C++ SDK (Client, Mod) | Latest C++ SDK (App, Setting, ModRunner) |
+| --- | --- | --- |
+| Thread-safe setting storage | Mod manages std::atomic or std::mutex manually | crimson::Setting<T> uses atomics for scalars and mutex snapshots for strings & colors |
+| Descriptor & string lifetimes | Mod maintains thread_local arrays and string pools | Managed automatically inside App query callbacks |
+| Unload & callback races | Mod implements its own barrier and worker join | App::Stop() rejects new entries and drains in-flight callbacks; ModRunner retains module reference count |
+| DllMain loader lock | Mod spawns threads and tracks cancellation manually | ModRunner::Attach & ModRunner::Detach handle Win32 thread creation, cancellation, and FreeLibraryAndExitThread |
+| C++ exceptions at C ABI boundary | Mod wraps each callback manually | App catches all exceptions inside every callback and records diagnostics via HasCallbackError() |
+| Persistence & discard snapshots | Mod restores values via GetStoredValue and handles SetDiscardCallback | EnablePersistence() restores all settings on Start() and restores saved snapshots automatically on discard |
+| Out-of-range & NaN values | Mod validates incoming values manually | Clamped or rejected automatically before updating bound state |
+| COM & handle ownership | Mod calls Release, file_close, ini_release, RemoveHook manually | OwnedFont, ManagedFile, IniDocument, and ScopedHook provide move-only RAII cleanup |
 
-PlaySound and DrawText remain available as compatibility aliases. Prefer PlayUiSound and DrawOverlayText in new integrations to avoid Windows macro name collisions.
+## Latest C++ SDK reference (App, Setting, ModRunner, RAII)
 
-## Waiting for the host and detecting an installation
+### crimson::ModRunner and crimson::Setting<T>
 
-Two questions look alike and must stay separate. Installation asks whether CrimsonModMenu.asi exists beside the game executable. Loading asks whether the host module is present in the process right now. A mod can be installed and not loaded, and the module handle alone cannot tell that state apart from a missing installation.
+ModRunner bootstraps your initialization worker outside the Windows DllMain loader lock and holds a module reference until the worker exits. Setting<T> binds directly to App controls and supports concurrent reads and writes from any game thread.
 
-| Operation | Result and default |
-| --- | --- |
-| IsHostLoaded | True while the host module is present in the process; no file access |
-| IsInstalled | True when the module is loaded, or when CrimsonModMenu.asi exists beside the game executable |
-| WaitForHost | Polls for the host and returns true on load; 15 seconds by default, or the budget you pass |
-| RequireHost | Waits, then shows the prompt that matches the installation state, and returns false so the caller stops loading |
-| kHostWaitDefault | 15 seconds, the budget used by WaitForHost and RequireHost |
-| kHostWaitPoll | 50 milliseconds between polls |
+| Type | Purpose | Key operations |
+| --- | --- | --- |
+| crimson::ModRunner | Loader-lock-safe DllMain launcher | Attach(module, worker), Detach(reserved), StopFlag(), IsStopping() |
+| crimson::Setting<T> | Thread-safe setting variable (bool, int, float, std::string, CrimsonColorRGBA) | Get(), Set(value), implicit conversion to T, assignment = |
+| crimson::OwnedConfigEntry | Deep copy of CrimsonModConfigEntry for worker queues | OwnedConfigEntry::FromC(entry) |
+| crimson::OwnedFont | RAII game font collection | Refresh(client), Reset(), Family(), RawCollection(), Revision() |
+| crimson::ManagedFile | RAII host-managed streaming file | Read, Write, Seek, Size, Flush, Close |
+| crimson::IniDocument | RAII host-managed INI parser & editor | Get, Set, Append, CopyText, Reset |
+| crimson::ScopedHook | RAII managed hook handle | Enable(), Disable(), SetPriority(), Release(), Reset() |
+| crimson::GuardQuery, crimson::GuardEvent | Exception isolation for raw C callbacks | GuardQuery(failed_flag, fn), GuardEvent(failed_flag, fn) |
 
-Fifteen seconds is chosen from measured loading, not from a guess. Enumerating 2000 ASI files takes about 30 milliseconds, so listing is never the bottleneck. Loading them takes 5.5 seconds once the files are cached, about 2.75 milliseconds each, and 194 seconds on first touch, about 97 milliseconds each, because every new file is inspected before it maps. A game also needs at least a minute to reach a usable state, so a mod that gives up after 15 seconds is early rather than late: by then the host either loaded or the installation is wrong. Pass a larger budget when your deployment is unusually heavy.
+<!-- sdk-tabs:start -->
 
-Call these operations outside the module load callback. Inside DllMain the loader lock is held, so the host cannot finish loading while you sleep and the wait simply ends in the timeout. Start a worker thread after loading completes, or wait from the first callback the host invokes.
-
-RequireHost is optional. Mods that require Crimson Mod Menu can call RequireHost to display the built-in prompt and stop loading, while mods with optional menu support or custom error handling can call WaitForHost or Client::Connect directly instead.
-
-RequireHost covers both failure states. Without an installation it asks the player to install Crimson Mod Menu. With an installation that never loaded it asks the player to check the ASI loader. Both prompts use the system interface language, cover English, Simplified Chinese, Traditional Chinese, Korean, Japanese, German, French, Spanish for Spain, Spanish for Mexico, Portuguese for Brazil, Russian, Italian, Polish, Turkish, and Arabic, and append the English copy on non English systems. Neither prompt reads a configuration file, and Yes opens the Nexus Mods page.
+#### Latest C++ SDK (Recommended)
 
 ```cpp
-#include <chrono>
-#include "crimson_mod_menu.hpp"
+// Use Setting<T> for lock-free gameplay reads and ModRunner for loader-lock-safe startup.
+crimson::Setting<bool> g_active{true};
+crimson::Setting<float> g_multiplier{1.5f};
+crimson::ModRunner g_runner;
 
-bool StartMod()
-{
-    if (!crimson::RequireHost("Crimson Example Mod")) return false;
-    crimson::Client client;
-    if (!client.Connect()) return false;
-    return RegisterControls(client);
-}
-
-bool StartModWithLongerWait()
-{
-    if (!crimson::WaitForHost(std::chrono::milliseconds(30000)))
-    {
-        const bool installed = crimson::IsInstalled();
-        LogStartupProblem(installed ? "installed but not loaded" : "not installed");
-        return false;
-    }
-    return true;
+void GameplayHookTick() {
+    if (!g_active.Get()) return;
+    const float scale = g_multiplier.Get();
+    (void)scale;
 }
 ```
 
-The example assumes the SDK declarations are in scope. Keep the calling thread free while waiting, and never retry in a loop that blocks rendering.
+#### Legacy 1.1.0 C++ SDK
 
-## Mod
+```cpp
+// With Legacy 1.1.0 C++ SDK, maintain atomic or mutex-protected state manually.
+static std::atomic<bool> g_activeLegacy{true};
+static std::atomic<float> g_multiplierLegacy{1.5f};
 
-[Audio](Audio.md) documents native sounds and their playback lifetime. Access all operations through Client::Api or the convenience methods; audio uses the same connection as settings.
+void GameplayHookTickLegacy() {
+    if (!g_activeLegacy.load(std::memory_order_acquire)) return;
+    const float scale = g_multiplierLegacy.load(std::memory_order_acquire);
+    (void)scale;
+}
+```
 
-Construct Mod with a Client reference and a stable identity string. Each method supplies that identity automatically.
+#### C API
+
+```c
+// In C, synchronize shared settings explicitly with SRWLOCK or interlocked operations.
+static volatile long g_activeC = 1;
+
+void GameplayHookTickC(void) {
+    if (!InterlockedCompareExchange(&g_activeC, 1, 1)) return;
+}
+```
+
+<!-- sdk-tabs:end -->
+
+### crimson::App lifecycle and configuration
+
+| Method | Parameters and purpose |
+| --- | --- |
+| App(mod_id, fallback_name, version, author) | Construct mod controller owning Client and Mod |
+| Description(text) | Set default mod description |
+| LocalizedInfo(lang, name, desc) | Register localized mod name and description |
+| Homepage(url, title, summary) | Configure optional homepage tab and external URL |
+| LocalizedHomepage(lang, title, summary) | Register localized homepage title and summary |
+| EnableLogging(max_files, min_level, flags) | Configure rotated host-format logging on Start() |
+| EnablePersistence(flags) | Enable host INI saving and restore all saved values on Start() |
+| OnSave(cb) | Invoked after settings save; OnSaveEntries(cb) receives std::vector<OwnedConfigEntry> |
+| OnReset(cb) | Invoked after defaults are restored for a tab or all tabs |
+| OnEnabledChanged(cb, flags) | Listen for player enable switch changes |
+| Tab(key, title) | Declare or reuse a tab and return a TabBuilder |
+| Start(host) | Connect, configure logging, restore persistence, register mod, and apply item options |
+| WaitAndStart(timeout, cancel) | Wait outside DllMain for host load and start |
+| RequireAndStart(timeout, cancel) | Wait, show localized missing-host dialog if needed, and start |
+| Stop() | Signal stopping, unregister (cleaning hooks, hotkeys, logs), and drain in-flight callbacks |
+| HasCallbackError(), LastCallbackError(), ClearCallbackError() | Inspect exceptions contained at callback boundaries |
+
+### TabBuilder, SectionBuilder, and ItemBuilder
+
+TabBuilder provides Localized(lang, title), Managed(bool), Action(key, label, vk, gamepad_btn, on_click, enabled), and Section(key, title).
+
+SectionBuilder provides Localized(lang, title) and declarative constructors for all 25 control types:
+
+| Builder method | Control type | Supported value bindings |
+| --- | --- | --- |
+| Toggle(key, title, binding_or_default) | CRIMSON_CONTROL_TOGGLE | bool, bool&, std::atomic<bool>&, Setting<bool>& |
+| Slider(key, title, binding_or_default, min, max, step, fmt) | CRIMSON_CONTROL_SLIDER (float) | float, float&, std::atomic<float>&, Setting<float>& |
+| IntSlider(key, title, binding_or_default, min, max, step, fmt) | CRIMSON_CONTROL_SLIDER (int) | int, int&, std::atomic<int>&, Setting<int>& |
+| Number, IntNumber | CRIMSON_CONTROL_NUMBER | float or int, raw ref, Setting<T>& |
+| Dropdown(key, title, binding_or_default, options) | CRIMSON_CONTROL_DROPDOWN | int, int&, std::atomic<int>&, Setting<int>& |
+| EnumButton(key, title, binding_or_default, options, btn, on_click) | CRIMSON_CONTROL_ENUM_BUTTON | int, int&, Setting<int>& |
+| Button(key, title, btn_text, on_click) | CRIMSON_CONTROL_BUTTON | Action callback |
+| Text, MultilineText | CRIMSON_CONTROL_TEXT, CRIMSON_CONTROL_MULTILINE_TEXT | std::string, std::string&, Setting<std::string>& |
+| Date, Time | CRIMSON_CONTROL_DATE, CRIMSON_CONTROL_TIME | std::string, std::string&, Setting<std::string>& |
+| Keybind, GamepadBind | CRIMSON_CONTROL_KEYBIND, CRIMSON_CONTROL_GAMEPAD_BIND | std::string, std::string&, Setting<std::string>& |
+| Color, ColorRgb | CRIMSON_CONTROL_COLOR, CRIMSON_CONTROL_COLOR_RGB | CrimsonColorRGBA, ref, Setting<CrimsonColorRGBA>& |
+| MultiSelect(key, title, binding_or_default, options) | CRIMSON_CONTROL_MULTI_SELECT | int, int&, std::atomic<int>&, Setting<int>& |
+| RangeSlider(key, title, binding_or_default, min, max, step, is_int, fmt) | CRIMSON_CONTROL_RANGE_SLIDER | std::string, std::string&, Setting<std::string>&, or (low, high) |
+| ProgressBar(key, title, binding_or_default, min, max, overlay, tone) | CRIMSON_CONTROL_PROGRESS_BAR | float, Setting<float>& |
+| StatusBadge(key, title, value, tone) | CRIMSON_CONTROL_STATUS_BADGE | Static or live-updated via UpdateStatusBadge |
+| Table(key, title, headers, rows) | CRIMSON_CONTROL_TABLE | Updated via UpdateTable and SetTableCellStyles |
+| FilePath, OpenFile, SelectFolder, SaveFile | CRIMSON_CONTROL_FILE_PATH | std::string, std::string&, Setting<std::string>& |
+| Font(key, title, binding_or_default, include_game_font) | CRIMSON_CONTROL_FONT | std::string, std::string&, Setting<std::string>& |
+| ReorderItem(key, title, binding_or_default, index, total) | CRIMSON_CONTROL_REORDER_ITEM | bool, bool&, Setting<bool>& |
+| CustomRow(key, title, height, focusable) | CRIMSON_CONTROL_CUSTOM_ROW | OnEnter, OnExit, OnRender, OnInput |
+| LongText, EmptyRow, Item(raw_item) | LONG_TEXT, EMPTY_ROW, or custom descriptor | Read-only text, activation row, or raw C struct |
+
+ItemBuilder chains .Description(), .Localized(lang, title, desc), .Tooltip(), .LocalizedTooltip(lang, text), .RequiresRestart(), .ReadOnly(), .Placeholder(), .Confirm(msg, title, yes, no), .Tone(), .OverlayText(), .Radial(flags), .RadialToggle(...), .RadialMultiState(...), .Presentation(flags), .BindingFilter(...), .Icon(...), .CellStyles(...), .Chart(...), .OnChange(...), .OnBoolChange(...), .OnIntChange(...), .OnFloatChange(...), .OnStringChange(...), .OnColorChange(...), .OnClick(...), .Hotkey(id, cb), .OnEnter(...), .OnExit(...), .OnRender(...), and .OnInput(...).
+
+### Runtime App operations
+
+| Category | Methods |
+| --- | --- |
+| Values and UI updates | GetBool, GetInt, GetFloat, GetString, GetColor, SetBool, SetInt, SetFloat, SetString, SetColor, Refresh, SetSectionVisible, ScrollTab, GetTabScroll, GetVisibleItems, UpdateProgressBar, UpdateStatusBadge, UpdateTable, SetTableCellStyles, PushChartSample, UpdateRadialToggle, UpdateRadialMultiState |
+| Dialogs and Toasts | Toast, CancelToast, UpdateToast, DismissToast, ShowDialog, ShowInputDialog, ShowKnowledgePopup, CloseDialog |
+| Pages and overlays | OpenPage, ClosePage, SetOverlay, SetOverlayEnabled, RemoveOverlay |
+| Hotkeys and hooks | OnHotkey, OnItemHotkey, ScanAndHook, InstallHook, InstallExportHook |
+| Managed files and logs | DataDir, FileExists, ReadModFile, WriteModFile, RemoveModFile, LogTrace, LogDebug, LogInfo, LogWarn, LogError |
+
+## Legacy 1.1.0 C++ SDK (Client, Mod, TextEditor)
+
+Mods written against crimson::Client and crimson::Mod continue to work without modification. LoadApi validates every advertised member of a version 1 table, and Client negotiates once and shares the table across Mod and TextEditor.
+
+| Client operation | Purpose |
+| --- | --- |
+| Connect(host), WaitAndConnect(timeout), RequireAndConnect(name, timeout) | Negotiate the API with the chosen or default host |
+| Api() | Access the negotiated CrimsonModMenuApiV1 |
+| HasEnableSwitch(), HasHotkeys(), HasAudio(), IsAudioAvailable() | Query optional capabilities on the connected table |
+| PlayUiSound(sound, volume) | Request a catalogue sound by enum or event name, with volume defaulting to 1.0f |
+| RefreshMods(), IsMenuOpen() | Refresh mod metadata or query menu visibility |
+| DrawOverlayText(target, text, x, y, width, height, params) | Draw UTF-8 or wide text according to the overload |
+| ActiveLanguage(), OverlayState(mod_id, layer_id), GameFontRevision(), GetOverlayFrameInfo(out) | Query active language, overlay state, font revision, and frame timing |
+| IsMemoryReadable, IsMemoryExecutable, QueryMemory, ReadMemory | Inspect and read process memory safely |
+| IsKeyDown, ReadGamepad, PrepareHookMemory | Read physical input and reserve nearby hook trampoline memory |
+| ScanModuleInfo, ScanPattern, ScanUniqueCode, ScanResolve, ScanRttiVtable | Scan modules, resolve RIP-relative targets, and look up RTTI vtables |
+| GetHookInfo, ListTargetHooks, ListModHooks, InspectTargetDetour, GetHookDiagnostics | Inspect managed hooks and multi-mod chains |
+
+PlaySound and DrawText remain available as compatibility aliases. Prefer PlayUiSound and DrawOverlayText in new integrations to avoid Windows macro name collisions.
+
+### Waiting for the host and detecting an installation
+
+| Operation | Result and default |
+| --- | --- |
+| IsHostLoaded() | True while CrimsonModMenu.asi is loaded in the process; no file access |
+| IsInstalled() | True when loaded, or when CrimsonModMenu.asi exists beside the game executable |
+| WaitForHost(timeout, cancel) | Polls for the host and returns true on load; 15 seconds by default, cancellable via std::atomic<bool> |
+| RequireHost(mod_name, timeout, cancel) | Waits, shows a localized prompt if missing or unloaded, and returns false so the caller stops loading |
+| kHostWaitDefault, kHostWaitPoll | 15 seconds total budget and 50 milliseconds between polls |
+
+Call these operations outside DllMain. Inside DllMain, holding the Windows loader lock prevents CrimsonModMenu.asi from finishing initialization.
+
+<!-- sdk-tabs:start -->
+
+#### Latest C++ SDK (Recommended)
+
+```cpp
+#include "crimson_mod_menu.hpp"
+
+crimson::App g_app("example_mod", "Crimson Example Mod");
+crimson::ModRunner g_runner;
+
+void ModEntry(const std::atomic<bool>& stop_requested) {
+    g_app.EnablePersistence().EnableLogging();
+    g_app.Tab("Main", "Main").Section("Core", "Core").Toggle("On", "Enable", true);
+    if (!g_app.RequireAndStart(crimson::v1::kHostWaitDefault, &stop_requested)) return;
+}
+```
+
+#### Legacy 1.1.0 C++ SDK
+
+```cpp
+#include "crimson_mod_menu.hpp"
+
+bool StartLegacyMod(crimson::Client& client, crimson::Mod& mod) {
+    if (!crimson::RequireHost("Crimson Example Mod")) return false;
+    if (!client.Connect()) return false;
+    mod.ConfigureLog(5, CRIMSON_LOG_INFO);
+    mod.EnableHostPersistence();
+    CrimsonModRegistration reg{};
+    reg.fallback_name = "Crimson Example Mod";
+    return mod.Register(reg);
+}
+```
+
+#### C API
+
+```c
+#include "crimson_mod_menu_api.h"
+#include "crimson_mod_menu_api_query.h"
+
+int StartCMod(CrimsonModMenuApiV1* out_api) {
+    HMODULE host = GetModuleHandleW(L"CrimsonModMenu.asi");
+    if (!host) return 0;
+    CrimsonModMenuGetApiFn get_api = (CrimsonModMenuGetApiFn)GetProcAddress(host, "CrimsonModMenu_GetApi");
+    if (!get_api || !get_api(CRIMSON_MOD_MENU_API_VERSION_1, out_api, sizeof(*out_api))) return 0;
+    CrimsonModRegistration reg = {0};
+    reg.abi_version = CRIMSON_MOD_SETTINGS_ABI_VERSION;
+    reg.struct_size = sizeof(reg);
+    reg.mod_id = "example_mod";
+    reg.fallback_name = "Crimson Example Mod";
+    return out_api->register_mod(&reg);
+}
+```
+
+<!-- sdk-tabs:end -->
+
+### crimson::Mod methods
 
 | Operation | Parameters | Purpose |
 | --- | --- | --- |
-| Register | registration, optional | Set the ABI, structure size, and identity, then register |
-| Unregister | None | Remove the registration explicitly |
-| Refresh | tab, scope | Refresh the mod or a chosen tab |
-| SetTabContent | tab, content | Replace or invalidate tab content |
-| UpdateItem | tab, item, optional target_key | Replace a loaded item |
-| SetSectionVisible | tab, section, visible | Change loaded section visibility |
-| SetBindingFilter | tab, item, filter | Set or clear a binding policy |
-| SetItemCallbacks | item, callbacks | Replace independent item handlers |
-| SetTabActions | tab, actions, count | Replace the tab's page actions |
-| IsEnabled | None | Query this mod through the connected table; unavailable capability defaults to enabled |
-| SetEnabledListener | callback, user, optional flags | Listen for enable changes using the same host connection |
-| SetDiscardCallback | callback, optional user | Restore owned saved state when the native Discard action runs; null removes the callback |
-| SetTabManaged | tab, managed | Choose mod owned saving for a tab |
-| SetItemPresentation | tab, item, flags | Configure a row's presentation |
-| SetItemIcon | tab, item, icon | Set or clear an ordinary row icon |
-| SetTableCellStyles | tab, item, styles, count | Replace table cell text colors |
-| SetItemChart | tab, item, chart | Set, replace or remove a chart |
-| PushChartSample | tab, item, series, value | Append a chart sample |
-| ListenHotkey | id, binding, callback, optional user | Watch one binding |
-| ListenHotkeys | id, bindings, count, callback, optional user | Watch keyboard and controller alternatives |
-| ListenItemHotkey | id, tab, item, callback, optional user | Follow a binding setting automatically |
-| SetHotkeyListener | id, descriptor | Replace the complete listener configuration |
-| SetHotkeyEnabled | id, enabled | Pause or resume a listener |
-| RemoveHotkeyListener | id | Remove a listener and synchronize with its callback |
-| SetOverlay | layer, config | Create, update, or remove an overlay |
-| OpenPage | page, callbacks, optional user | Open a custom page |
-| OpenPage | page, options | Open a custom page with CrimsonCustomPageOptions, including a transparent background |
-| ClosePage | None | Close this mod's page |
-| GetVisibleItems | items, capacity, total | Query visible settings |
-| ShowDialog | options | Return a dialog handle |
-| ShowInputDialog | options | Open a single line input dialog with an owned initial value |
-| ShowMultilineInputDialog | options | Open a multiline input dialog with an owned initial value |
-| ShowKnowledgePopup | popup | Return a handle for a knowledge panel popup |
-| CloseDialog | dialog | Cancel an owned dialog |
-| ShowToast | toast | Submit a notification and return its handle |
-| CancelToast | handle | Remove an owned Toast immediately |
-| UpdateToast | handle, toast | Replace a queued or visible Toast and restart its display timing |
-| DismissToast | handle | Remove a queued Toast or start the visible Toast's exit |
-| EnableHostPersistence | flags, default 0 | Enable saving by the host |
-| GetStoredValue | tab, item, value, text | Copy a stored value into caller owned state |
+| Register, Unregister | registration or none | Set ABI, structure size, and identity, then register or remove explicitly |
+| Refresh, SetTabContent, UpdateItem, SetSectionVisible | tab, scope, content, item, visible | Refresh or replace loaded tab state and visibility |
+| ScrollTab, GetTabScroll, GetVisibleItems | tab, mode, offset, state, items | Programmatic scroll control and visible row layout queries |
+| SetBindingFilter, SetItemCallbacks, SetTabActions, SetTabManaged | tab, item, filter, callbacks, actions, managed | Configure binding restrictions, per-item handlers, bar actions, and managed saving |
+| SetItemPresentation, SetItemIcon, SetItemTooltip | tab, item, flags, icon, text | Configure action row layout, leading RGBA8 icons, and hover tooltips |
+| SetItemRadial, SetItemRadialOptions, SetItemRadialToggle, SetItemRadialMultiState, SetItemRadialState | tab, item, options, state | Configure quick wheel visibility, toggle or multi-state presentation, and live state |
+| SetTableCellStyles, SetItemChart, PushChartSample | tab, item, styles, chart, series, value | Color table cells and attach or stream chart controls |
+| IsEnabled, SetEnabledListener, SetDiscardCallback | callback, user, flags | Query enable state and listen for enable or discard events |
+| ListenHotkey, ListenHotkeys, ListenItemHotkey, SetHotkeyListener, SetHotkeyEnabled, RemoveHotkeyListener | id, binding, tab, item, callback, enabled | Manage keyboard and gamepad hotkey listeners |
+| SetOverlay, OpenPage, ClosePage | layer, config, page, callbacks, options | Manage overlay layers and third-level custom pages |
+| ShowDialog, ShowInputDialog, ShowMultilineInputDialog, ShowKnowledgePopup, CloseDialog | options, popup, dialog | Display native dialogs, text input prompts, and knowledge popups |
+| ShowToast, ShowToast(msg, title, ...), CancelToast, UpdateToast, DismissToast | toast or message strings, handle | Submit, update, dismiss, or cancel Toast notifications |
+| EnableHostPersistence, GetStoredValue, GetStoredBool, GetStoredInt, GetStoredFloat, GetStoredString, GetStoredColor | flags, tab, item, fallback | Enable host saving and read stored startup values |
+| ConfigureLog, Log, LogTrace, LogDebug, LogInfo, LogWarn, LogError, FlushLog, GetLogPath | max_files, min_level, message, category | Write rotated logs in host format |
+| InstallHook, InstallHookT, InstallHooks, InstallExportHook, InstallExportHookT, InstallRttiVtableHook, ScanAndInstallHook, ScanAndInstallHookT, EnableHook, DisableHook, SetHooksEnabled, SetHookPriority, RemoveHook, RemoveAllHooks | request, handle, priority, enabled | Install and manage multi-mod safe hooks |
+| DataDir, FilePath, FileExists, ReadModFile, WriteModFile, RemoveModFile, CopyModFile, ImportLegacyFile | relative, data, source, target | Manage mod-owned files inside CrimsonModMenu\<mod_id> |
 
-Register and Unregister are explicit lifetime operations. Arrange Unregister before mod state is destroyed. Refresh with a populated tab and the default scope selects CRIMSON_REFRESH_TAB automatically.
+### crimson::TextEditor
 
-[Hotkey listeners](Hotkeys.md) documents binding syntax, event data, threading and usage examples. Its operations use the same main table.
+Construct TextEditor with Client, initial text, max_bytes, and multiline. Defaults are empty text, 4096 bytes, and single-line editing. The object owns its handle, supports moves, and releases the handle on destruction. Construct, draw, and destroy editors on the render callback thread while the host remains loaded. See [Text and Editors](Text.md).
 
-## TextEditor
+### Pure descriptor builders and binding helpers
 
-Construct TextEditor with Client, initial text, max_bytes, and multiline. Defaults are empty text, 4096 bytes, and single line editing. The object owns its handle, supports moves, and releases the handle when destroyed.
-
-Draw returns editor result flags. GetText returns an owned std::string. SetText replaces the content. Focus requests focus. DefaultStyle takes a Client and returns a populated CrimsonTextEditorStyle.
-
-Construct, use, move with care, and destroy editors on the render callback thread while the host remains loaded. [Text](Text.md) describes the underlying semantics.
-
-## Setting helpers
-
-All helpers below belong to crimson. They produce API values or descriptors; the mod retains the storage referenced by descriptor pointers.
-
-| Helper | Purpose and important defaults |
-| --- | --- |
-| Value | Create STRING, INT, FLOAT, BOOL, or COLOR from the corresponding argument |
-| Item | Create a descriptor from kind, key, title, and optional value |
-| RequiresRestart(item, required = true) | Return a descriptor with the restart notice property set; see [Settings](Settings.md#settings-that-require-a-restart) |
-| Toggle | Boolean setting |
-| Slider | Floating slider, default step 0.05 and format %.2f |
-| IntSlider | Integer slider, default step 1 and format %d |
-| Number | Numeric editor with range, step, is_int, and optional format |
-| Dropdown | Option selection from a fixed array of labels |
-| EnumButton | Option selection with an action label, default Apply |
-| Button | Action row, default label Run |
-| Text | Single line setting, default capacity 64 |
-| MultilineText | Multiline setting, default capacity 512 |
-| Date | Date string, default 2026-01-01 |
-| Time | Time string, default 12:00:00 |
-| Keybind | Keyboard assignment, default empty |
-| GamepadBind | Controller assignment, default empty |
-| Color | RGBA setting |
-| ColorRgb | RGB setting with opaque alpha |
-| LongText | Descriptive row |
-| CustomRow | Custom content, default height 64 and display-only; pass true as the final focusable argument for input |
-| EmptyRow | Activation or spacing row |
-| ReorderItem | Enabled value plus order index and total |
-
-Use Item followed by explicit constraints for additional controls such as tables, file paths, fonts, and ranges. Helpers initialize default_value and current_value from the supplied initial value; update current_value when the saved state differs.
-
-## Binding and range helpers
-
-| Helper | Purpose |
-| --- | --- |
-| Binding | Stores gamepad, code, and modifiers |
-| ParseBinding | Parse text into Binding, with a gamepad selector |
-| SerializeBinding | Produce a readable binding string |
-| PadButtons | Convert XINPUT_GAMEPAD input into the supported button and trigger mask |
-| Matches | Compare a parsed binding with current modifiers, key state, and controller buttons |
-| FormatRangeValue | Produce the low,high range string |
-| ParseRangeValue | Read the two endpoints from a range string |
-
-Keep strings returned by formatting or serialization alive while a descriptor points to their contents. [Safety](Safety.md) gives examples of ownership and thread mistakes to avoid.
-
-## Managed logging, scanner, and hook wrappers
-
-The C++ Client and Mod classes expose checked wrappers (using CRIMSON_API_HAS internally) for host-managed runtime services:
-
-| Owner | Methods | Purpose |
-| --- | --- | --- |
-| Mod | ConfigureLog, Log, LogTrace, LogDebug, LogInfo, LogWarn, LogError, FlushLog, GetLogPath | Write rotated mod logs in host format; see [Managed logging](Logging.md) |
-| Client | ScanModuleInfo, ScanPattern, ScanUniqueCode, ScanResolve, ScanRttiVtable | Scan loaded modules, resolve RIP-relative or .pdata bounds, and query RTTI vtables |
-| Mod | InstallHook, InstallHooks, InstallExportHook, InstallRttiVtableHook, ScanAndInstallHook | Install multi-mod safe inline, export, virtual table, or scan-driven hooks |
-| Mod | EnableHook, DisableHook, SetHooksEnabled, SetHookPriority, RemoveHook, RemoveAllHooks | Control hook state, chain priority, and cleanup |
-| Client | GetHookInfo, ListTargetHooks, ListModHooks, InspectTargetDetour, GetHookDiagnostics | Inspect single hooks, multi-mod target chains, pre-existing detours, and global diagnostics |
+All descriptor builders belong to crimson: Value, Item, RequiresRestart, Toggle, Slider, IntSlider, Number, Dropdown, EnumButton, Button, Text, MultilineText, Date, Time, Keybind, GamepadBind, Color, ColorRgb, LongText, CustomRow, EmptyRow, and ReorderItem. Binding and range helpers include Binding, ParseBinding, SerializeBinding, PadButtons, Matches, FormatRangeValue, and ParseRangeValue.

@@ -9,94 +9,138 @@ The wheel contains shortcuts you choose. A new configuration starts empty. Regis
 3. Navigate the mod list. Use Add to Wheel to add the highlighted mod, or enter the mod and navigate its tabs to a supported control.
 4. Use Add to Wheel on that control. Selection mode adds the shortcut without changing the control's value.
 
-The normal mod menu also offers Add to Wheel for eligible selections (automatically switching to Remove from Wheel when the focused item is already on the wheel). Keyboard users can press T. Controller users can press View. Repeated additions keep one copy, and pressing T or View again removes it. Shortcuts retain their order across restarts.
+The normal mod menu also offers Add to Wheel for eligible selections (automatically switching to Remove from Wheel when the focused item is already on the wheel). Keyboard users can press T and controller users press View. Delete remains assigned to clearing searches.
 
-Mod authors choose which controls can appear in the wheel. Controls restricted to the wheel are available in the selection flow. A control excluded from the wheel cannot be added.
+## Open & navigate
 
-Select a shortcut on the outer wheel and use Remove, T on the keyboard or Y on the controller, to remove it. The keyboard key matches the mod menu, where T also toggles a wheel entry: with an entry highlighted the wheel removes it, and with nothing highlighted the same key opens the full menu to add one. Delete on the keyboard no longer removes wheel entries and stays assigned to clearing searches. Removing a shortcut preserves the mod and its setting value.
-
-## Open and navigate
-
-The default trigger is F6, or RB + View. Change these bindings or disable the wheel on Crimson Mod Menu's General page. The full menu shortcut remains F5, or LB + View. Input returns to the game after the closing animation completes.
-
-Point at a mod shortcut and release the trigger to open its controls. The mod wheel then stays open for adjustment. You can also enter a mod while holding the trigger, point at a control, and release to operate it once and close. Releasing over an empty slot closes the wheel without changing a setting. A direct control shortcut operates once when the trigger is released.
+The default trigger is F6, or RB + View. Change these bindings or disable the wheel on Crimson Mod Menu's General page. Point at a mod shortcut and release the trigger to open its controls, or point directly at a control shortcut and release to operate it once.
 
 | Action | Keyboard and mouse | Xbox style controller |
 | --- | --- | --- |
 | Highlight | Mouse inside the wheel, Up or Down | Either stick, D-pad Up or Down |
 | Activate | Left click, F or Enter | A |
 | Previous or next page | Q or E, page prompts | LB or RB |
-| Adjust the highlighted control | A or D, mouse wheel | D-pad Left or Right, LT or RT |
-| Move forward or backward (outer wheel) | Z or C | Not bound |
+| Adjust highlighted control | A or D, mouse wheel | D-pad Left or Right, LT or RT |
+| Move slot (outer wheel) | Z or C | Not bound |
 | Return | Right click or Esc | B |
-| Close from the outer wheel | Esc or the trigger again | B or the trigger again |
-
-The left and right arrow keys take no part in the wheel. A and D adjust the highlighted control and share the combined Adjust prompt used by the settings menu. Z and C move the highlighted shortcut, and the mouse wheel adjusts the same control. On a controller the direction pad and triggers adjust while the stick selects slots.
-
-Paging always changes pages, including when an adjustable control is highlighted. Moving a stick selects a slot without also changing its value. The stick keeps the highlighted slot when centered. After a page or level changes, move the pointer before selecting another control.
-
-## Controls
-
-| Control | Activation | Adjustment |
-| --- | --- | --- |
-| Toggle | Switch ON or OFF | A or D, the mouse wheel, or the controller's directions and triggers switch state; two dots identify the current state |
-| Button | Run its callback; can optionally present ON & OFF or multi-state status | None |
-| Keybind or gamepad bind | Trigger bound hotkey listeners | None |
-| Dropdown | Select the next option | A or D, the mouse wheel, or the controller's directions and triggers move to the previous or next option |
-| Enum button | Run its button callback for the current option | A or D, the mouse wheel, or the controller's directions and triggers change the option without running the button |
-| Slider or number | Increase by one step | A or D, the mouse wheel, or the controller's directions and triggers adjust within the bounds, or drag the visible slider |
-
-Sliders retain their declared range and step. Option indicators show the current group of up to ten choices, keeping large option lists inside the control. The center displays the selected name, value and description (up to two lines, truncated with ... if longer). An optional item image uses the same image provided for that control in the full menu.
-
-Activation moves a highlighted control forward by one step. A dropdown wraps from its last option back to its first. A slider or number advances by one step, holds at its maximum, and returns to its minimum only once it is already at that maximum. An enum button runs its button callback for the current option without changing the option, so its options change through the adjustment inputs.
-
-## Saving
-
-Discrete changes in the wheel save immediately without requiring a separate save confirmation prompt, and a slider drag saves once when it ends. Saving does not activate the highlighted control or change the arrangement of slots.
-
-Tabs that manage their own configuration retain their existing saving responsibilities. Restart notices follow the same rules as the full menu.
+| Close from outer wheel | Esc or trigger again | B or trigger again |
 
 ## Eligible controls
 
-The wheel operates toggles, buttons, keybinds, gamepad binds, dropdowns, enum buttons, sliders and number fields. Hidden controls, hidden sections, read only controls, empty option lists and buttons requiring confirmation remain unavailable. Text editing, colors, tables, files, fonts and custom controls remain accessible through the full menu. A mod shortcut opens its currently eligible controls.
+| Control | Activation | Adjustment |
+| --- | --- | --- |
+| Toggle | Switch ON or OFF | A or D, wheel, or directions switch state |
+| Button | Run callback; optional toggle or multi-state status | None |
+| Keybind or gamepad bind | Trigger bound hotkey listeners | None |
+| Dropdown | Select next option | A or D, wheel, or directions step options |
+| Enum button | Run button callback for current option | A or D, wheel, or directions change option |
+| Slider or number | Increase by one step | A or D, wheel, or directions adjust within bounds |
 
-Unavailable shortcuts remain stored so a temporarily missing mod can return with its original shortcut. The wheel checks the mod, tab and item identity again before applying a change. A removed or newly restricted target cannot accidentally operate a different setting.
+Hidden controls, hidden sections, read only controls, empty option lists and buttons requiring confirmation stay excluded from the wheel.
 
-## Control placement for mod authors
+## Placement flags for mod authors
 
-Use Mod::SetItemRadial. It reaches set_item_radial inside the single version 1 function table that Client::Connect negotiates. Each call applies independently to one tab and item of the mod. Product version, API version and registration ABI are separate; this option does not require a registration ABI change.
+Use placement flags to pin priority controls first, hide secondary controls from the wheel, or expose quick-only controls solely inside the wheel.
 
 | Flag | Value | Behavior |
 | --- | --- | --- |
-| CRIMSON_RADIAL_DEFAULT | 0 | The control appears in the menu and is eligible for user selected wheel shortcuts |
-| CRIMSON_RADIAL_HIDE | 1 | The control appears only in the menu |
-| CRIMSON_RADIAL_PIN | 2 | Put the control ahead of unpinned controls inside an added mod shortcut |
-| CRIMSON_RADIAL_ONLY | 4 | An eligible control appears only in the wheel and in the Add selection flow |
+| CRIMSON_RADIAL_DEFAULT | 0 | Appears in both menu and Add selection flow |
+| CRIMSON_RADIAL_HIDE | 1 | Appears only in the menu |
+| CRIMSON_RADIAL_PIN | 2 | Ordered ahead of unpinned controls inside a mod wheel |
+| CRIMSON_RADIAL_ONLY | 4 | Appears only in the wheel and Add selection flow |
 
-PIN can accompany HIDE or ONLY. HIDE and ONLY together are invalid. Controls the wheel cannot operate keep their menu fallback when marked ONLY. Changing placement grants eligibility; it never adds a shortcut automatically.
+PIN can combine with HIDE or ONLY. HIDE and ONLY together are invalid.
 
-No capability check is needed before the call: the client returns false when an older host omits the operation. Hosts without this member retain ordinary menu access. A host with the member can still reject a flag it does not support, so check the return value. False means invalid identifiers, unsupported or conflicting flags, or an unregistered mod; true means accepted. The host copies the identifiers before returning. Placement can be set after registration and before content loads, survives content refreshes and ends when the mod unregisters.
+<!-- sdk-tabs:start -->
 
-The following helper is intended for a mod that has already connected its client and registered its controls:
+#### Latest C++ SDK (Recommended)
 
 ```cpp
-#include "crimson_mod_menu.hpp"
-
-crimson::Client client;
-crimson::Mod mod(client, "my_mod");
-
-bool ConfigureControlPlacement() {
-    if (!mod.SetItemRadial("general", "enabled", CRIMSON_RADIAL_DEFAULT)) return false;
-    if (!mod.SetItemRadial("general", "diagnostics", CRIMSON_RADIAL_HIDE)) return false;
-    if (!mod.SetItemRadial("general", "quick_action", CRIMSON_RADIAL_ONLY)) return false;
-    return true;
+// Pin a primary toggle at the front of the wheel and keep diagnostics menu-only.
+void ConfigureRadialPlacement(crimson::App& app, crimson::Setting<bool>& enabled) {
+    auto sec = app.Tab("General", "General").Section("Main", "Main");
+    sec.Toggle("Enabled", "Enable mod", enabled).Radial(CRIMSON_RADIAL_PIN);
+    sec.StatusBadge("Diagnostics", "Diagnostics", "OK").Radial(CRIMSON_RADIAL_HIDE);
 }
 ```
 
-## Stateful buttons and hotkey controls
+#### Legacy 1.1.0 C++ SDK
 
-Buttons, keybinds and gamepad binds can be presented as ON & OFF switches or multi-state controls on the wheel using Mod::SetItemRadialOptions, and updated from any thread with Mod::SetItemRadialState. Mod::SetItemRadialToggle and Mod::SetItemRadialMultiState configure the common cases directly.
+```cpp
+bool ConfigureRadialPlacementLegacy(crimson::Mod& mod) {
+    return mod.SetItemRadial("General", "Enabled", CRIMSON_RADIAL_PIN) &&
+           mod.SetItemRadial("General", "Diagnostics", CRIMSON_RADIAL_HIDE);
+}
+```
 
-Use CRIMSON_RADIAL_STATE_TOGGLE to render ON & OFF (or two custom labels) with two selection dots and sector highlight, or CRIMSON_RADIAL_STATE_MULTI with a state label array to render the active state label and selection dots. Call Mod::SetItemRadialState whenever your mod's underlying state changes to update the active index, sector highlight override or status label without rebuilding tabs. Mod::SetItemRadialToggleState and Mod::SetItemRadialMultiStateIndex cover the toggle and multi-state cases. Pass nullptr to Mod::SetItemRadialOptions to restore default native display.
+#### C API
 
-The mod still owns initialization, callback state, configuration loading and saving, and cleanup. Load persisted values before exposing controls, keep callback data alive through unregistration, and perform state changes and error handling in the same callbacks used by the full menu. Registration must succeed before this helper runs. On failure, retain ordinary access and report the unavailable placement to the user through the mod's normal diagnostics. Unregister and wait for callbacks to finish before releasing state or unloading. See [Quickstart](Quickstart.md) for the complete integration workflow.
+```c
+void ConfigureRadialPlacementC(const CrimsonModMenuApiV1* api) {
+    if (!api || !CRIMSON_API_HAS(*api, set_item_radial)) return;
+    api->set_item_radial("example_mod", "General", "Enabled", CRIMSON_RADIAL_PIN);
+    api->set_item_radial("example_mod", "General", "Diagnostics", CRIMSON_RADIAL_HIDE);
+}
+```
+
+<!-- sdk-tabs:end -->
+
+## Stateful buttons & live updates
+
+Buttons, keybinds and gamepad binds can render on the wheel as ON & OFF toggles (CRIMSON_RADIAL_STATE_TOGGLE) or multi-state cyclers (CRIMSON_RADIAL_STATE_MULTI). Use UpdateRadialToggle or UpdateRadialMultiState whenever underlying mod state changes outside menu input so the wheel reflects the new active indicator immediately.
+
+<!-- sdk-tabs:start -->
+
+#### Latest C++ SDK (Recommended)
+
+```cpp
+// Present a button as a multi-state wheel selector and sync its state at runtime.
+void ConfigureStatefulRadialButton(crimson::App& app, int& modeIndex) {
+    app.Tab("General", "General")
+       .Section("Combat", "Combat")
+       .Button("ModeBtn", "Combat Mode", "Cycle", [&app, &modeIndex]() {
+           modeIndex = (modeIndex + 1) % 3;
+           app.UpdateRadialMultiState("General", "ModeBtn", modeIndex);
+       })
+       .RadialMultiState({"Balanced", "Aggressive", "Stealth"}, modeIndex, CRIMSON_RADIAL_ONLY);
+}
+```
+
+#### Legacy 1.1.0 C++ SDK
+
+```cpp
+void ConfigureStatefulRadialButtonLegacy(crimson::Mod& mod, int nextMode) {
+    const char* states[] = { "Balanced", "Aggressive", "Stealth" };
+    mod.SetItemRadialMultiState("General", "ModeBtn", states, 3, 0, CRIMSON_RADIAL_ONLY);
+    mod.SetItemRadialMultiStateIndex("General", "ModeBtn", nextMode);
+}
+```
+
+#### C API
+
+```c
+void ConfigureStatefulRadialButtonC(const CrimsonModMenuApiV1* api, int next_mode) {
+    if (!api) return;
+    if (CRIMSON_API_HAS(*api, set_item_radial_options)) {
+        const char* states[] = { "Balanced", "Aggressive", "Stealth" };
+        CrimsonRadialItemOptions opts = {0};
+        opts.struct_size = sizeof(opts);
+        opts.flags = CRIMSON_RADIAL_ONLY;
+        opts.state_mode = CRIMSON_RADIAL_STATE_MULTI;
+        opts.states = states;
+        opts.state_count = 3;
+        opts.active_state = next_mode;
+        opts.is_active = -1;
+        api->set_item_radial_options("example_mod", "General", "ModeBtn", &opts);
+    }
+    if (CRIMSON_API_HAS(*api, set_item_radial_state)) {
+        api->set_item_radial_state("example_mod", "General", "ModeBtn", -1, next_mode, NULL);
+    }
+}
+```
+
+<!-- sdk-tabs:end -->
+
+## Saving
+
+Discrete changes in the wheel save immediately without requiring a separate save prompt, and a slider drag saves once when it ends. Coordinate radial state cleanup cleanly on unregister. See [Quickstart](Quickstart.md).
