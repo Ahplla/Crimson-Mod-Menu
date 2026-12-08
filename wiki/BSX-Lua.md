@@ -10,12 +10,12 @@ Install official CDAL and BSX packages separately, including BSX.Lua.dll and its
 
 1. Install official [CDAL](https://www.nexusmods.com/crimsondesert/mods/4659) and [BSX Lua](https://www.nexusmods.com/crimsondesert/mods/4660).
 2. Install the preview CrimsonModMenu.asi in the game's bin64 directory.
-3. Place each Lua mod in its own folder beneath BSX/scripts, with script.json and main.lua.
+3. Place each Lua mod in its own folder beneath BSX\scripts, with script.json and main.lua.
 4. Start the game. Eligible panels and settings appear as ordinary mods in Crimson Mod Menu.
 
 The damage example additionally requires Changes approval and [Lua] ServerCommands=1 in BSX.Lua.dll.ini. Follow the official BSX approval workflow for the installed folder. Editing the SDK or script changes the approval digest; editing top-level settings.ini does not. The example selects Lua API 4 and needs no Native permission.
 
-Product versions, Lua API levels, BSX service versions, the Crimson Mod Menu API version and the registration ABI are independent. BSX.Lua.UI/5 does not require lua_api 5. Crimson Mod Menu continues using its single CrimsonModMenuApiV1 table: this preview has 98 operations, 792 bytes on Windows x64, with API version 1. [Versions](Versions.md) documents compatible prefixes.
+Product versions, Lua API levels, BSX service versions, the Crimson Mod Menu API version and the registration ABI are independent. BSX.Lua.UI/5 does not require lua_api 5. Crimson Mod Menu continues using its single CrimsonModMenuApiV1 table: this preview has 119 operations, 960 bytes on Windows x64, with API version 1. [Versions](Versions.md) documents compatible prefixes.
 
 ## Display and controls
 
@@ -45,7 +45,7 @@ Nested sections, tabs and tables become readable rows. Custom drawing, images, H
 | --- | --- |
 | BSX.Lua.UI/5 | snapshot supplies panels; submit_action queues actions for FRAME; copy_list_items supplies complete listbox options |
 | BSX.Lua.Settings/1 | list_entries inspects settings.ini; set_entry atomically updates an entry while preserving other keys and comments |
-| BSX.Status/1 | Reports loaded scripts, including those without a panel; script entries identify folders as scripts/<folder> |
+| BSX.Status/1 | Reports loaded scripts, including those without a panel; script entries identify folders as scripts\<folder> |
 | BSX.ExternalMenu.State/1 | Optional external-menu capture coordination supplied by a BSX plugin |
 | BSX.Lua.Console/1 | BSX-plugin access to console operations such as :reload; unavailable through standalone lookup |
 
@@ -67,7 +67,7 @@ Save only through the script's ownership path or the atomic settings service. Re
 
 ## Input coordination and native lifetime
 
-BSX.ExternalMenu.State/1 uses bsx_overlay_state_service_v1 with an is_open callback. When CrimsonModMenu.asi detects an existing BSX/plugins directory at startup, it verifies and extracts the embedded companion BSX plugin (CrimsonModMenu.BsxBridge.dll) in memory and writes it atomically into BSX/plugins without creating BSX folders when BSX is absent. The companion plugin queries CrimsonModMenu_GetApi from CrimsonModMenu.asi and publishes the open state cleanly: it prefers the built-in BSX.ExternalMenu.Host/1 service (register_external_menu and unregister_external_menu) so BSX owns the proxy and drains cross-thread is_open calls during teardown, and falls back to raw register_service when running on older BSX builds.
+BSX.ExternalMenu.State/1 uses bsx_overlay_state_service_v1 with an is_open callback. When CrimsonModMenu.asi detects an existing BSX\plugins directory at startup, it verifies and extracts the embedded companion BSX plugin (CrimsonModMenu.BsxBridge.dll) in memory and writes it atomically into BSX\plugins without creating BSX folders when BSX is absent. The companion plugin queries CrimsonModMenu_GetApi from CrimsonModMenu.asi and publishes the open state cleanly: it prefers the built-in BSX.ExternalMenu.Host/1 service (register_external_menu and unregister_external_menu) so BSX owns the proxy and drains cross-thread is_open calls during teardown, and falls back to raw register_service when running on older BSX builds.
 
 If BSX was installed without restarting or the companion plugin could not be overwritten while loaded, CrimsonModMenu.asi still functions through read-only bsx_get_service lookup and updates the companion plugin on the next launch.
 
@@ -98,7 +98,7 @@ When the official CDAL runtime is loaded, Crimson Mod Menu optionally probes CDA
 | INI changes wait until restart | HotReload=0 requires console reload or restart |
 | Damage helper refuses | Changes approval, current static-file digest, ServerCommands=1 and a ready game world |
 | Changes disappear after restart | Use the script's Save button and check its result |
-| Lua captures input while the menu is open | Confirm BSX/plugins/CrimsonModMenu.BsxBridge.dll was installed and loaded after restart |
+| Lua captures input while the menu is open | Confirm BSX\plugins\CrimsonModMenu.BsxBridge.dll was installed and loaded after restart |
 
 ## Licenses
 

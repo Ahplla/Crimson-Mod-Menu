@@ -2,9 +2,9 @@
 
 A Toast is a notification submitted explicitly by a mod. It can appear during gameplay with the menu closed and captures no keyboard, mouse or controller input. Use it for short results such as a saved preset or a completed action. Use [Dialogs](Dialogs.md) when a player must answer a question.
 
-All Toast operations belong to the version 1 function table that the C++ Client negotiates during Connect, and each one has a Mod method. A rejection returns zero from ShowToast and false from UpdateToast, DismissToast and CancelToast, so no capability check is required. The API and registration ABI versions remain 1.
+All Toast operations belong to the version 1 function table that the C++ Client negotiates during Connect, and each one has a Mod and App method. A rejection returns zero from ShowToast and false from UpdateToast, DismissToast and CancelToast, so no capability check is required. The API and registration ABI versions remain 1.
 
-## Styles and timing
+## Styles & timing
 
 | Style | Value | Content and placement |
 | --- | --- | --- |
@@ -12,29 +12,74 @@ All Toast operations belong to the version 1 function table that the C++ Client 
 | CRIMSON_TOAST_PANEL | 1 | A panel toward the upper left, with a game ink label, wrapping body text and an optional title |
 | CRIMSON_TOAST_EVENT | 2 | An event notification toward the upper left, with an ink backdrop, an optional gold title, an optional subtitle and wrapping white body text |
 
-These styles adapt game notification materials and motion for mod messages. EVENT follows the game's live expedition event notification, with a 24 pixel gold title and 19 pixel white body at the reference display scale. It presents the live expedition notification style with compact overlay styling and viewport scaling. Its backdrop reveals itself with the game ink spread parameters, retimed to the mod's entrance, hold and exit durations. The host scales it with the viewport; pixel level material effects are approximated.
-
-Choose a compact message that remains useful when the game is moving behind it. Short messages remain on one line; long text can be clipped by the viewport. PANEL and EVENT support multiple lines and have a bounded visible area, so split a long explanation into an ordinary settings description or custom page.
-
-CrimsonToastDefaults initializes a short Toast with 3,000 milliseconds of visible hold time and 500 milliseconds each for entrance and exit. Both transitions are enabled by default. Mods can set their own timings; zero skips the corresponding transition. The whole default lifetime is 4 seconds after the notification first starts rendering. Waiting in the queue does not consume that lifetime.
+CrimsonToastDefaults initializes a short Toast with 3,000 milliseconds of visible hold time and 500 milliseconds each for entrance and exit. Both transitions are enabled by default. Mods can set their own timings; zero skips the corresponding transition.
 
 | CrimsonToast field | Contract |
 | --- | --- |
-| struct_size | sizeof(CrimsonToast), or CRIMSON_TOAST_BYTES_V1 for a descriptor that declares only the original fields |
+| struct_size | sizeof(CrimsonToast), or CRIMSON_TOAST_BYTES_V1 for a descriptor without subtitle |
 | style | CRIMSON_TOAST_SHORT, CRIMSON_TOAST_PANEL or CRIMSON_TOAST_EVENT |
-| title | Optional UTF 8 title, up to CRIMSON_TOAST_MAX_TITLE_BYTES (256) excluding the terminator; empty for SHORT; no tabs or line breaks |
-| subtitle | Optional UTF 8 subtitle, up to CRIMSON_TOAST_MAX_SUBTITLE_BYTES (256) excluding the terminator; PANEL and EVENT only; no tabs or line breaks |
-| message | Required nonempty UTF 8 text, up to CRIMSON_TOAST_MAX_TEXT_BYTES (1,024) excluding the terminator; SHORT rejects tabs and line breaks |
+| title | Optional UTF 8 title, up to CRIMSON_TOAST_MAX_TITLE_BYTES (256); empty for SHORT |
+| subtitle | Optional UTF 8 subtitle, up to CRIMSON_TOAST_MAX_SUBTITLE_BYTES (256); PANEL and EVENT only |
+| message | Required nonempty UTF 8 text, up to CRIMSON_TOAST_MAX_TEXT_BYTES (1,024); SHORT rejects tabs and line breaks |
 | duration_ms | Hold duration from 1 through 60,000 milliseconds |
 | fade_in_ms | Entrance duration from 0 through 60,000 milliseconds |
 | fade_out_ms | Exit duration from 0 through 60,000 milliseconds |
 | reserved | Zero |
 
-The subtitle is placed directly under the title, before the body text. The title and the subtitle are both optional: an empty title reserves no line and the remaining text moves up. Toasts carry no icon, so the event style uses the full notification width for its text and scales the rule under it by the same ratio. A descriptor that declares only CRIMSON_TOAST_BYTES_V1 is treated as carrying no subtitle.
+Text must be null terminated, readable and unchanged throughout a call. The host copies the text and scalar options before returning. Localize the text before submission; existing notifications keep the text submitted with them.
 
-Text must be null terminated, readable and unchanged throughout a call. The host copies the text and scalar options before returning. A temporary string or descriptor may be released after the call completes. Other control characters are rejected. Localize the text before submission; existing notifications keep the text submitted with them.
+<!-- sdk-tabs:start -->
 
-## Operations and queue
+#### Latest C++ SDK (Recommended)
+
+```cpp
+// Submit Short, Panel, or Event style Toasts directly from crimson::App.
+CrimsonToastHandle NotifyCompletion(crimson::App& app) {
+    // Short centered single line (default style and 3000 ms duration)
+    app.Toast("Configuration saved.");
+
+    // Event banner with gold title and subtitle
+    return app.Toast(
+        "All managed hooks passed validation.",
+        "Diagnostics Complete",
+        CRIMSON_TOAST_EVENT,
+        4000,
+        "Zero conflicts found");
+}
+```
+
+#### Legacy 1.1.0 C++ SDK
+
+```cpp
+CrimsonToastHandle NotifyCompletionLegacy(crimson::Mod& mod) {
+    auto toast = CrimsonToastDefaults();
+    toast.style = CRIMSON_TOAST_EVENT;
+    toast.title = "Diagnostics Complete";
+    toast.subtitle = "Zero conflicts found";
+    toast.message = "All managed hooks passed validation.";
+    toast.duration_ms = 4000;
+    return mod.ShowToast(toast);
+}
+```
+
+#### C API
+
+```c
+CrimsonToastHandle NotifyCompletionC(const CrimsonModMenuApiV1* api) {
+    if (!api || !CRIMSON_API_HAS(*api, show_toast)) return 0;
+    CrimsonToast toast = CrimsonToastDefaults();
+    toast.style = CRIMSON_TOAST_EVENT;
+    toast.title = "Diagnostics Complete";
+    toast.subtitle = "Zero conflicts found";
+    toast.message = "All managed hooks passed validation.";
+    toast.duration_ms = 4000;
+    return api->show_toast("example_mod", &toast);
+}
+```
+
+<!-- sdk-tabs:end -->
+
+## Operations & queue updates
 
 | Member | Parameters | Result |
 | --- | --- | --- |
@@ -43,81 +88,73 @@ Text must be null terminated, readable and unchanged throughout a call. The host
 | dismiss_toast | mod_id, handle | 1 requests removal of an owned notification, otherwise 0 |
 | cancel_toast | mod_id, handle | 1 removes an owned notification immediately, otherwise 0 |
 
-Register the mod before submitting notifications. Up to CRIMSON_TOAST_MAX_PER_MOD (eight) notifications per mod and CRIMSON_TOAST_MAX_TOTAL (32) overall may be retained, including the currently visible notification. The host displays one at a time in submission order. A full queue, invalid options or an unregistered owner rejects a new submission; record the result in mod status or skip redundant feedback within the current frame.
+Register the mod before submitting notifications. Up to CRIMSON_TOAST_MAX_PER_MOD (8) notifications per mod and CRIMSON_TOAST_MAX_TOTAL (32) overall may be retained. UpdateToast replaces the message and options of a queued or active Toast and restarts its timing on the next rendered frame. DismissToast fades out an active Toast cleanly or removes a queued Toast; CancelToast removes it immediately.
 
-Mod::UpdateToast replaces the message and options of a queued or active Toast and restarts its timing on the next rendered frame. A rejected update keeps the previous request. An update after dismissal has been requested is rejected. Mod::DismissToast immediately removes a queued Toast; for the active Toast it begins the configured exit from its current visual state on the next rendered frame. Mod::CancelToast removes either kind immediately. Handles belong to their submitting mod; another mod cannot update, dismiss or cancel them. An expired or already removed handle returns false.
+In General, Mod Notifications, turning Show Mod Notifications off clears active and queued Toasts and rejects new submissions. See [Configuration](Configuration.md).
 
-In General, Mod Notifications, the Show Mod Notifications toggle controls the host setting Notifications, Enabled, which defaults to true. Turning it off clears active and queued Toasts and rejects new submissions and updates. Re-enabling it permits future submissions; cleared notifications do not return. See [Configuration](Configuration.md).
+<!-- sdk-tabs:start -->
 
-Unregistering or replacing a mod's registration clears its notifications. Notifications do not invoke callbacks, play a sound automatically or save configuration. They are transient; do not persist their handles across sessions or registration changes.
-
-## C++ example
-
-The following example assumes the public SDK declarations are available. Run its methods on one lifecycle thread outside DllMain. The application supplies configuration loading and saving, and marshals any worker completion or host callback onto that thread before calling Completed.
+#### Latest C++ SDK (Recommended)
 
 ```cpp
-struct NotificationPreferences {
-    bool enabled = true;
-    uint32_t holdMs = 3000;
-    uint32_t entranceMs = 500;
-    uint32_t exitMs = 500;
-};
-
-class CompletionNotices {
-public:
-    CompletionNotices() : mod_(client_, "completion_notices") {}
-
-    bool Start(HMODULE host, const NotificationPreferences& saved) {
-        if (registered_ || !Valid(saved) || !client_.Connect(host)) return false;
-        preferences_ = saved;
-        registered_ = mod_.Register();
-        return registered_;
+// Update a live progress toast in place, or fade it out early.
+void RefreshProgressToast(crimson::App& app, CrimsonToastHandle handle, bool finished) {
+    if (!handle) return;
+    if (finished) {
+        app.DismissToast(handle);
+        return;
     }
-
-    bool Completed(const std::string& localizedMessage) {
-        if (!registered_) return false;
-        if (!preferences_.enabled) return true;
-        auto toast = CrimsonToastDefaults();
-        toast.message = localizedMessage.c_str();
-        toast.duration_ms = preferences_.holdMs;
-        toast.fade_in_ms = preferences_.entranceMs;
-        toast.fade_out_ms = preferences_.exitMs;
-        return mod_.ShowToast(toast) != 0;
-    }
-
-    bool SetPreferences(const NotificationPreferences& next,
-                        bool (*save)(const NotificationPreferences&)) {
-        if (!Valid(next) || !save || !save(next)) return false;
-        preferences_ = next;
-        return true;
-    }
-
-    bool Stop() {
-        if (registered_ && !mod_.Unregister()) return false;
-        registered_ = false;
-        return true;
-    }
-
-private:
-    static bool Valid(const NotificationPreferences& value) {
-        return value.holdMs >= 1 && value.holdMs <= 60000 &&
-               value.entranceMs <= 60000 && value.exitMs <= 60000;
-    }
-    crimson::Client client_;
-    crimson::Mod mod_;
-    NotificationPreferences preferences_;
-    bool registered_ = false;
-};
+    CrimsonToast next = CrimsonToastDefaults();
+    next.style = CRIMSON_TOAST_PANEL;
+    next.title = "Asset Scan";
+    next.message = "Verifying archive checksums...";
+    next.duration_ms = 5000;
+    app.UpdateToast(handle, next);
+}
 ```
 
-Load saved preferences into an owned NotificationPreferences before Start, using validated defaults if no file exists. Implement save by writing the complete configuration to a temporary file, checking the write and replacing the previous file only after success. SetPreferences keeps the existing in-memory values when saving fails. Handle false results outside the render callback without interrupting a completed gameplay action.
+#### Legacy 1.1.0 C++ SDK
 
-For a titled message, set style to CRIMSON_TOAST_PANEL or CRIMSON_TOAST_EVENT and supply an optional title plus a concise body. Add a subtitle when the title needs a short second line. Changing only style preserves the default 500 millisecond entrance and exit; mods can override either duration. All styles use the same CrimsonToast descriptor and operations. An older host can support Toast operations while rejecting a newer style, so check the submission result and use SHORT or PANEL as a fallback when appropriate.
+```cpp
+void RefreshProgressToastLegacy(crimson::Mod& mod, CrimsonToastHandle handle, bool finished) {
+    if (!handle) return;
+    if (finished) {
+        mod.DismissToast(handle);
+        return;
+    }
+    CrimsonToast next = CrimsonToastDefaults();
+    next.style = CRIMSON_TOAST_PANEL;
+    next.title = "Asset Scan";
+    next.message = "Verifying archive checksums...";
+    next.duration_ms = 5000;
+    mod.UpdateToast(handle, next);
+}
+```
 
-Retain a returned handle only when the mod needs to update or dismiss that notification; Mod::UpdateToast, Mod::DismissToast and Mod::CancelToast report a rejected request through their result. Completion callbacks own no notification storage after submission because the host copies it.
+#### C API
 
-## Lifetime and thread responsibilities
+```c
+void RefreshProgressToastC(const CrimsonModMenuApiV1* api, CrimsonToastHandle handle, int finished) {
+    if (!api || !handle) return;
+    if (finished) {
+        if (CRIMSON_API_HAS(*api, dismiss_toast)) {
+            api->dismiss_toast("example_mod", handle);
+        }
+        return;
+    }
+    if (CRIMSON_API_HAS(*api, update_toast)) {
+        CrimsonToast next = CrimsonToastDefaults();
+        next.style = CRIMSON_TOAST_PANEL;
+        next.title = "Asset Scan";
+        next.message = "Verifying archive checksums...";
+        next.duration_ms = 5000;
+        api->update_toast("example_mod", handle, &next);
+    }
+}
+```
 
-Toast operations may run on ordinary threads, including host callbacks, while the host and mod registration remain valid. Never call them from DllMain. Coordinate shutdown with producers: stop or join workers first, unregister while mod callback state still exists, then release that state and the host reference. A submission racing with unregister can fail; a client call made after host unload can execute freed memory.
+<!-- sdk-tabs:end -->
 
-Passing a pointer to a destroyed or concurrently modified string is unsafe even though the host copies it. Build the message in owned storage, serialize changes to that storage during the call, and release it after the result returns. The example uses one lifecycle thread for precisely that ownership boundary.
+## Lifetime & thread responsibilities
+
+Toast operations may run on ordinary threads, including host callbacks, while the host and mod registration remain valid. Never call them from DllMain. Coordinate shutdown with producers: stop or join workers first, unregister while mod callback state still exists, then release that state and the host reference.

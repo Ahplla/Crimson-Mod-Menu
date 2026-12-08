@@ -1,127 +1,246 @@
 # Settings Model
 
-Settings form a hierarchy of tabs, sections, and items. The mod supplies localized presentation and current values through query callbacks. Stable keys connect those descriptions to events and saved data.
+Settings form a hierarchy of tabs, sections, and items. The mod supplies localized presentation and current values through query callbacks or declarative builders. Stable keys connect those descriptions to events and saved data.
 
-## Tabs and sections
+## Tabs & sections
 
 | Type | Fields | Meaning |
 | --- | --- | --- |
 | CrimsonModTabDescriptor | key, title | Stable tab identity and localized label |
-| CrimsonModTabList | tabs, tab_count | Array of tab descriptors and its element count |
+| CrimsonModTabList | tabs, tab_count | Array of tab descriptors and element count |
 | CrimsonModTabContent | sections, section_count | Array of sections for one tab |
-| CrimsonModSection | key, title | Section identity and localized heading |
-| CrimsonModSection | items, item_count | Array of setting items and its element count |
-| CrimsonModSection | collapsible | 1 enables folding; 0 keeps the section expanded |
-| CrimsonModSection | default_collapsed | 1 starts a collapsible section folded |
-| CrimsonModSection | sec_reserved | Two bytes initialized to zero |
+| CrimsonModSection | key, title, items, item_count, collapsible, default_collapsed | Section layout and items array |
 
-Provide a valid array whenever its count is positive. Keep item keys unique within a tab, including items in different sections. A tab can contain up to 16,384 setting items (CRIMSON_TAB_MAX_ITEMS) across at most 16,384 sections. Content exceeding these limits is rejected. Each table counts as one setting item; its data rows and cells have separate [table limits](Controls.md#tables).
+Keep item keys unique within a tab. Each tab supports up to 16,384 setting items across up to 16,384 sections. Use concise ASCII keys without equals, brackets, semicolons, hashes, or line breaks, and place localized display text in title fields.
 
-Use concise stable keys such as General, Display, and OverlayEnabled. Item keys accept up to 256 characters. For predictable persistence, use letters, digits, underscores, and periods with trimmed boundaries. Localized titles belong in title fields.
+<!-- sdk-tabs:start -->
 
-## CrimsonModSettingItem
+#### Latest C++ SDK (Recommended)
+
+```cpp
+// Organize settings into named tabs and sections with stable keys and localized headings.
+void BuildTabAndSections(crimson::App& app, crimson::Setting<bool>& enabled, crimson::Setting<float>& scale) {
+    auto tab = app.Tab("General", "General").Localized("ger", "Allgemein");
+
+    auto core = tab.Section("Core", "Core Settings").Localized("ger", "Grundeinstellungen");
+    core.Toggle("Enabled", "Enable mod", enabled);
+
+    auto visual = tab.Section("Visuals", "Visual Tuning");
+    visual.Slider("Scale", "Overlay scale", scale, 0.5f, 2.0f, 0.05f, "%.2f");
+}
+```
+
+#### Legacy 1.1.0 C++ SDK
+
+```cpp
+int BuildTabContentLegacy(const char*, const char*, CrimsonModTabContent* out, void*) {
+    static thread_local CrimsonModSettingItem items[2];
+    static thread_local CrimsonModSection sections[2];
+    items[0] = crimson::Toggle("Enabled", "Enable mod", true);
+    items[1] = crimson::Slider("Scale", "Overlay scale", 1.0f, 0.5f, 2.0f, 0.05f);
+    sections[0] = { "Core", "Core Settings", &items[0], 1, 1, 0 };
+    sections[1] = { "Visuals", "Visual Tuning", &items[1], 1, 1, 1 };
+    out->sections = sections;
+    out->section_count = 2;
+    return 1;
+}
+```
+
+#### C API
+
+```c
+int BuildTabContentC(const char* tab, const char* lang, CrimsonModTabContent* out, void* user) {
+    static CrimsonModSettingItem item;
+    static CrimsonModSection section;
+    (void)tab; (void)lang; (void)user;
+    memset(&item, 0, sizeof(item));
+    item.key = "Enabled";
+    item.title = "Enable mod";
+    item.control_type = CRIMSON_CONTROL_TOGGLE;
+    item.default_value.type = CRIMSON_VALUE_BOOL;
+    item.default_value.bool_val = 1;
+    item.current_value = item.default_value;
+
+    memset(&section, 0, sizeof(section));
+    section.key = "Core";
+    section.title = "Core Settings";
+    section.items = &item;
+    section.item_count = 1;
+    section.collapsible = 1;
+    out->sections = &section;
+    out->section_count = 1;
+    return 1;
+}
+```
+
+<!-- sdk-tabs:end -->
+
+## CrimsonModSettingItem & CrimsonSettingValue
 
 | Field | Meaning |
 | --- | --- |
 | key | Stable item identity |
-| title | Localized row title, with the item key as the default display |
-| description | Localized detail text, also used as the body of LONG_TEXT |
+| title | Localized row title |
+| description | Localized detail text, or body of LONG_TEXT |
 | control_type | A CrimsonControlType value from [Controls](Controls.md) |
 | default_value | Value used for restoring defaults |
-| current_value | Current mod value; CRIMSON_VALUE_NONE selects default_value during content ingestion |
-| constraints | CrimsonSettingConstraints describing the control's behavior |
-| read_only | 1 makes the item informational and excludes it from ordinary reset and save processing |
-| hidden | 1 removes the item from display and focus navigation |
-| requires_restart | 1 requests a restart notice after saving a changed value; 0 is the default |
-| reserved | Legacy storage shared with requires_restart; zero initialize the descriptor before setting the flag |
-
-Initialize every descriptor with zero values, then populate the fields relevant to the selected control. Provide valid initial and default values as well as valid values in later updates.
-
-## CrimsonSettingValue
-
-A value consists of a type tag and one matching payload. Use the payload associated with that tag.
+| current_value | Current mod value; CRIMSON_VALUE_NONE selects default_value on load |
+| constraints | Control-specific bounds, options, or formatting |
+| read_only, hidden, requires_restart | Row flags (0 or 1) |
 
 | Type tag | Numeric value | Payload | Meaning |
 | --- | --- | --- | --- |
 | CRIMSON_VALUE_NONE | 0 | Empty | Action or unspecified value |
-| CRIMSON_VALUE_BOOL | 1 | bool_val | uint8_t, normally 0 or 1 |
+| CRIMSON_VALUE_BOOL | 1 | bool_val | uint8_t boolean |
 | CRIMSON_VALUE_INT | 2 | int_val | Signed 32 bit integer |
 | CRIMSON_VALUE_FLOAT | 3 | float_val | Single precision number |
-| CRIMSON_VALUE_STRING | 4 | str_val | Pointer to text encoded as UTF 8 |
-| CRIMSON_VALUE_COLOR | 5 | color_val | CrimsonColorRGBA |
-
-CrimsonColorRGBA contains r, g, b, and a as uint8_t components, each from 0 to 255. Alpha 0 is transparent and alpha 255 is opaque.
+| CRIMSON_VALUE_STRING | 4 | str_val | Pointer to UTF 8 text |
+| CRIMSON_VALUE_COLOR | 5 | color_val | CrimsonColorRGBA (r, g, b, a) |
 
 ## Change events
 
-on_setting_changed receives tab_key, item_key, a pointer to the new CrimsonSettingValue, and user_data. Check both keys and the type tag before applying the payload. Keep a complete configuration in mod owned state, then serve current_value from that state when content is requested again.
+on_setting_changed receives tab_key, item_key, new_value, and user_data. Check keys and type tag before updating mod state. With crimson::App, bound crimson::Setting<T> variables update automatically with bounds clamping and exception containment, and typed .OnBoolChange, .OnIntChange, .OnFloatChange, .OnStringChange, or .OnColorChange handlers run cleanly when needed.
 
-Immediate menu changes and persistent storage are distinct stages. A mod can preview gameplay behavior immediately, retain working values, and commit them when saving.
+<!-- sdk-tabs:start -->
 
-## Saving
+#### Latest C++ SDK (Recommended)
 
-on_save_config receives entries, entry_count, and user_data. Each CrimsonModConfigEntry contains tab_key, item_key, and value. The supplied data is valid for the callback's duration.
+```cpp
+// React to a typed change while App updates bound Setting<T> automatically.
+void BindTypedChangeHandler(crimson::App::SectionBuilder& sec, crimson::Setting<float>& fovScale) {
+    sec.Slider("FovScale", "Field of view scale", fovScale, 0.5f, 1.5f, 0.05f)
+       .OnFloatChange([](float nextValue) {
+           // Apply live camera preview safely; bound setting already clamped to [0.5, 1.5]
+           (void)nextValue;
+       });
+}
+```
 
-The snapshot includes eligible settings from currently loaded tabs. Eligible items are writable settings with persistent values. Buttons, empty rows, descriptive text, custom rows, and items marked read_only are excluded. Hidden writable settings in loaded tabs can still participate.
+#### Legacy 1.1.0 C++ SDK
 
-Merge the supplied entries into your complete working configuration, then persist that complete configuration, including changes already made by reset_defaults. This preserves settings belonging to tabs the player has yet to visit. Copy the snapshot before passing it to a background save task.
+```cpp
+void OnSettingChangedLegacy(const char* tab, const char* key, const CrimsonSettingValue* val, void* user) {
+    auto* scale = static_cast<std::atomic<float>*>(user);
+    if (!tab || !key || !val || val->type != CRIMSON_VALUE_FLOAT) return;
+    if (std::strcmp(tab, "General") == 0 && std::strcmp(key, "FovScale") == 0) {
+        scale->store(val->float_val, std::memory_order_release);
+    }
+}
+```
 
-The callback returns void. Provide any desired save status or error feedback through a status item or [dialog](Dialogs.md).
+#### C API
 
-To let the host do this work instead, enable [host persistence](Host-Persistence.md). The host then merges and stores the values itself, applies them when tabs load, and lets the mod read them at startup; on_save_config becomes optional.
+```c
+void OnSettingChangedC(const char* tab, const char* key, const CrimsonSettingValue* val, void* user) {
+    float* out_scale = (float*)user;
+    if (!tab || !key || !val || val->type != CRIMSON_VALUE_FLOAT) return;
+    if (strcmp(tab, "General") == 0 && strcmp(key, "FovScale") == 0) {
+        *out_scale = val->float_val;
+    }
+}
+```
+
+<!-- sdk-tabs:end -->
+
+## Saving & host persistence
+
+on_save_config receives entries, entry_count, and user_data for writable items on loaded tabs, excluding read_only and button rows. Copy entries and merge into complete working state before saving to preserve unloaded tabs, or enable [Host persistence](Host-Persistence.md) so the host writes and reloads INI state automatically.
 
 ## Settings that require a restart
 
-Set requires_restart to 1 on any writable setting whose saved value takes effect after restarting the game. The host shows a localized Restart Required dialog naming the mod after its save callback completes. The message reads, “Settings saved. Some changes will take effect after restarting the game.” Close dismisses the notice. Manual saving, saving before leaving, and AutoSave use the same behavior.
+Set requires_restart to 1 on any writable setting whose saved value takes effect after restarting the game. The host displays a localized Restart Required dialog once saved changes include at least one marked setting.
 
-Only marked values edited through the menu participate. Saving unchanged values, returning to the previous saved value before saving, and discarding edits produce no new notice. Restoring defaults can produce a notice when it changes a marked value. A pending notice is shared by the mod's affected settings. Read only items and tabs with mod managed saving are excluded; a mod with its own save workflow should provide its own [dialog](Dialogs.md).
+<!-- sdk-tabs:start -->
 
-The flag is available in both C and C++. Zero initialize CrimsonModSettingItem, fill its usual fields, then assign item.requires_restart = 1. C++ can also wrap any setting helper:
+#### Latest C++ SDK (Recommended)
 
 ```cpp
-auto item = crimson::RequiresRestart(
-    crimson::Toggle("StartupCache", "Enable startup cache", false));
+crimson::Setting<bool> g_startupCache{false};
+
+void BuildRestartSetting(crimson::App& app) {
+    app.Tab("General", "General")
+       .Section("System", "System")
+       .Toggle("StartupCache", "Enable startup cache", g_startupCache)
+       .RequiresRestart();
+}
 ```
 
-The mod author loads the saved configuration during initialization and keeps separate working and active values. Set current_value from the working value when supplying content. In on_setting_changed, validate the keys and value type, copy the new value into owned working state, and keep the active value until the next game restart. In on_save_config, merge and persist the supplied values with error handling; copy callback data before scheduling background work. The notice means the save callback returned normally, so the mod remains responsible for reporting disk errors or later asynchronous failures. [Examples](Examples.md) and [Safety](Safety.md) describe persistence and callback ownership. Stop callbacks and workers before unregistering and releasing state during cleanup.
+#### Legacy 1.1.0 C++ SDK
 
-This property is additive within API v1 and registration ABI 1. Existing descriptors initialized to zero keep their previous behavior. Earlier hosts ignore the property, so include essential restart instructions in the setting description when supporting them. The host displays the notice, the player restarts the game, and the mod applies the saved values during initialization.
+```cpp
+CrimsonModSettingItem MakeRestartSettingLegacy() {
+    return crimson::RequiresRestart(
+        crimson::Toggle("StartupCache", "Enable startup cache", false));
+}
+```
 
-## Restoring defaults
+#### C API
 
-Supply reset_defaults to restore the mod's working values for the requested tab. A null tab_key represents all ordinary tabs. When some tabs use mod managed saving, a global reset calls reset_defaults separately for each ordinary tab and skips managed tabs. Reset can therefore affect tabs whose content has never loaded. Keep the query response consistent with the restored state.
+```c
+CrimsonModSettingItem MakeRestartSettingC(void) {
+    CrimsonModSettingItem item = {0};
+    item.key = "StartupCache";
+    item.title = "Enable startup cache";
+    item.control_type = CRIMSON_CONTROL_TOGGLE;
+    item.default_value.type = CRIMSON_VALUE_BOOL;
+    item.default_value.bool_val = 0;
+    item.current_value = item.default_value;
+    item.requires_restart = 1;
+    return item;
+}
+```
 
-Reset changes the working configuration and marks changes pending; it does not itself write the mod's INI. The next save snapshot can omit reset values from unloaded tabs. Persist the complete working configuration after merging the supplied entries, or an unloaded tab can silently retain an old saved value. Keep a separate last successfully saved configuration so Discard can reverse a reset as well as ordinary edits.
+<!-- sdk-tabs:end -->
 
-When reset_defaults is omitted, the host restores eligible loaded items to their default_value and sends corresponding on_setting_changed notifications. Mark informational content read_only to keep reset behavior focused on editable settings.
+## Restoring defaults & discarding changes
 
-## Refreshing presentation
+reset_defaults restores working values for a single tab or all ordinary tabs (when tab_key is null). set_discard_callback restores working memory from the last saved snapshot when the player chooses Discard, returning 1 on success. When using crimson::App, both default restoration and Discard rollback of saved snapshots happen automatically.
 
-Use refresh when the next content query should rebuild a view. Use update_item to replace an existing loaded item, and update_tab_content to supply complete replacement content for a known tab. [Updates](Updates.md) explains the timing and scope of each operation.
+<!-- sdk-tabs:start -->
 
-## Discarding changes
+#### Latest C++ SDK (Recommended)
 
-Without a discard callback, the native Discard action clears the menu's pending changes and reloads ordinary tab content. It does not restore a mod's own variables or INI. A live value still held by the mod can therefore appear again when the tab reloads. Host persistence reapplies its own saved values when content loads; mods with their own files should supply the callback below or own their Apply and Discard workflow.
+```cpp
+// App automatically snapshots saved values on Save & Start and restores them on Discard.
+void ConfigureAutoDiscard(crimson::App& app, crimson::Setting<int>& strength) {
+    app.EnablePersistence();
+    app.Tab("General", "General")
+       .Section("Main", "Main")
+       .IntSlider("Strength", "Strength", strength, 0, 10);
+    app.OnReset([&app](const char* tab) {
+        app.LogInfo(tab ? "Reset single tab defaults" : "Reset all defaults");
+    });
+}
+```
 
-set_discard_callback takes mod_id, callback and user_data. Register it after registering the mod and before editing. It returns 1 when installed, replaced or removed; zero means an invalid identity, an unregistered mod or an unusable callback. Pass a null callback to remove it. Replacing the mod registration clears this callback, so install it again after re-registration. Content refresh retains it.
+#### Legacy 1.1.0 C++ SDK
 
-| Callback argument | Meaning |
-| --- | --- |
-| tab_keys | Borrowed array of ordinary tab identities, including tabs whose content has not loaded; excludes the homepage and mod managed tabs |
-| tab_count | Number of identities in the array |
-| user_data | Owned state supplied when installing the callback |
-| Return | Exactly 1 after restoring all supplied tabs; other values report failure |
+```cpp
+static int OnDiscardLegacy(const char* const* tabs, uint32_t count, void* user) {
+    (void)tabs; (void)count; (void)user;
+    // Restore working state from saved snapshot for each tab and return 1.
+    return 1;
+}
 
-The callback runs once on the render thread when native Discard processes pending changes, before ordinary content is invalidated. Restore only the supplied tabs from the last successfully saved configuration and reapply their live effects. Copy any borrowed data needed later. Keep this callback short and use an in-memory saved snapshot; file reads and writes belong on a worker.
+bool RegisterDiscardLegacy(crimson::Mod& mod, void* state) {
+    return mod.SetDiscardCallback(&OnDiscardLegacy, state);
+}
+```
 
-Success clears the pending state and refreshes ordinary tabs. Failure, an exception or a callback timeout keeps pending changes and leaves the player in the detail page. Report failure through your own status or dialog. Return failure before modifying state when restoration cannot complete, so a partial rollback does not leave inconsistent values. A discard with no pending changes does not call the callback. Recursive discard of the same mod is rejected.
+#### C API
 
-Removing or replacing this callback and unregistering from outside callbacks wait for a currently executing discard callback. Never wait inside it for a worker that is doing one of those operations. Keep state and module lifetime valid until removal completes; other callback types still need their own [shutdown coordination](Safety.md). Never unload from a callback.
+```c
+static int OnDiscardC(const char* const* tabs, uint32_t count, void* user) {
+    (void)tabs; (void)count; (void)user;
+    return 1;
+}
 
-Check CRIMSON_API_HAS(api, set_discard_callback) before depending on this behavior. The C++ equivalent is Mod::SetDiscardCallback(callback, user). This member preserves API v1 and registration ABI v1.
+int RegisterDiscardC(const CrimsonModMenuApiV1* api, void* state) {
+    if (!api || !CRIMSON_API_HAS(*api, set_discard_callback)) return 0;
+    return api->set_discard_callback("example_mod", &OnDiscardC, state);
+}
+```
 
-## Explicit Apply and Discard
+<!-- sdk-tabs:end -->
 
-For a workflow that requires successful disk persistence before declaring changes saved, use set_tab_managed immediately after registration. Maintain a complete saved configuration and a separate draft, and implement explicit Apply and Discard through [tab actions](Actions-and-Layout.md#tabs-managed-by-the-mod) or standalone button rows. Apply validates the draft and queues an owned configuration for atomic INI replacement. Advance the saved snapshot only after the write succeeds; show failures and keep the draft available for retry. Discard restores the draft and any preview effects from the saved snapshot. Stop new requests and drain the worker before releasing state.
-
-Managed tabs continue to receive on_setting_changed, but stay outside native Save, Reset and Discard handling. The new discard callback receives only ordinary tabs. AutoSave commits ordinary changes as they occur, so later Discard restores the most recent successful save. A void on_save_config callback is a save request, not an acknowledgement of asynchronous disk success; the mod reports failures and owns that distinction. See [External INI workflow](External-INI.md) for a complete state and callback example.
+For explicit mod-owned Apply and Discard bars outside host Save handling, enable SetTabManaged on the tab and follow [External INI workflow](External-INI.md).

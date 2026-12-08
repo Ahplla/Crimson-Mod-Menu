@@ -12,6 +12,19 @@ Browse registered mods, adjust settings, assign keyboard and gamepad bindings, e
 
 The default menu shortcut is F5. On an Xbox style controller, hold LB and press View. The menu supports keyboard, mouse, and gamepad navigation, with prompts that follow the active input device. Hold F6, or RB + View, for the [radial quick menu](Radial-Menu.md), which changes common mod settings from a wheel without opening the full menu.
 
+## Getting the SDK and choosing an API style
+
+Players install only the runtime plugin CrimsonModMenu.asi into the game's bin64 directory. Mod authors choose one of three integration paths depending on their project language and migration stage:
+
+| Integration path | Required files for your mod project | Recommendation |
+| --- | --- | --- |
+| Latest C++ SDK | All five headers from the public include package: crimson_mod_menu.hpp, crimson_mod_menu_api.h, crimson_mod_menu_api_query.h, crimson_mod_menu_enable_api.h, and crimson_mod_menu_version.h | Recommended for all new C++ mods; encapsulates thread safety, memory safety, callback exception containment, teardown barriers, RAII handles, host persistence, logging, and managed hooks |
+| Legacy 1.1.0 C++ SDK | The same five headers from the public include package, using crimson::Client and crimson::Mod directly | Fully supported with zero code changes when upgrading an existing mod |
+| C API | Four C headers: crimson_mod_menu_api.h, crimson_mod_menu_api_query.h, crimson_mod_menu_enable_api.h, and crimson_mod_menu_version.h | Best for pure C projects or custom FFI bindings |
+| BSX Lua SDK | crimson_menu.lua copied into your script's lib folder | Best for BSX Lua scripts |
+
+Code examples across this documentation include an interactive switcher bar so you can compare the Latest C++ SDK, Legacy 1.1.0 C++ SDK, and C API side by side. See [API Quickstart](Quickstart.md) and [C++ Client and Helpers](Cpp.md) for step-by-step setup instructions.
+
 ## Reading order
 
 ### Part 1: Player guide

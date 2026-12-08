@@ -1,131 +1,135 @@
 # Safe API Integration
 
-An in process mod shares the game's address space and threads. A stale pointer, invalid ABI call, or teardown race can crash the game. A blocking callback can interrupt frame delivery. The following cases deserve explicit attention when implementing an integration.
+An in process mod shares the game's address space and threads. A stale pointer, invalid ABI call, or teardown race can crash the game. A blocking callback can interrupt frame delivery. Mods built with crimson::App, crimson::Setting, crimson::ModRunner, crimson::OwnedFont, crimson::ManagedFile, crimson::IniDocument, and crimson::ScopedHook inherit automatic lifetime management, callback exception containment, active-callback draining on Stop(), thread-safe value storage, and bounds clamping. Integrations using crimson::Client, crimson::Mod, or CrimsonModMenuApiV1 directly should apply each pattern below explicitly.
 
 ## Callback data lifetime
 
-Returning pointers to local arrays or a temporary string creates dangling pointers as the callback returns. Copying a CrimsonModConfigEntry also copies its string pointers, so a shallow copy remains borrowed data.
+Returning pointers to local arrays or temporary strings creates dangling pointers when a callback returns. Copying a raw CrimsonModConfigEntry copies its char pointers without owning the string bytes. Keep query storage alive until consumed, and convert config entries to owned strings before passing them to worker threads.
 
-Use persistent or thread local response storage for query callbacks. For queued work, copy keys and string values into owned strings before returning from the event callback.
+<!-- sdk-tabs:start -->
 
-This conversion creates an owned save record. Call it while the callback arguments are valid, then put the result into a synchronized worker queue.
+#### Latest C++ SDK (Recommended)
 
 ```cpp
-#include <string>
-
-struct OwnedEntry {
-    std::string tab;
-    std::string item;
-    CrimsonSettingValue value{};
-    std::string text;
-};
-
-OwnedEntry CopyEntry(const CrimsonModConfigEntry& entry) {
-    OwnedEntry owned;
-    owned.tab = entry.tab_key ? entry.tab_key : "";
-    owned.item = entry.item_key ? entry.item_key : "";
-    owned.value = entry.value;
-    if (entry.value.type == CRIMSON_VALUE_STRING) {
-        owned.text = entry.value.str_val ? entry.value.str_val : "";
-        owned.value.str_val = nullptr;
-    }
-    return owned;
+// App::OnSaveEntries delivers deep-copied OwnedConfigEntry records safe to move to workers.
+void QueueSaveEntriesSafely(crimson::App& app) {
+    app.OnSaveEntries([](std::vector<crimson::OwnedConfigEntry> entries) {
+        // Every entry owns entry.tab, entry.item, and entry.text as std::string.
+        for (const auto& entry : entries) {
+            (void)entry;
+        }
+    });
 }
 ```
 
-For a STRING record, the worker reads OwnedEntry.text. This design remains valid when the record moves within a container.
+#### Legacy 1.1.0 C++ SDK
 
-## Unload races
+```cpp
+// Convert raw CrimsonModConfigEntry records to self-contained OwnedConfigEntry objects before queueing.
+std::vector<crimson::OwnedConfigEntry> CloneEntriesLegacy(const CrimsonModConfigEntry* entries, uint32_t count) {
+    std::vector<crimson::OwnedConfigEntry> out;
+    out.reserve(count);
+    for (uint32_t i = 0; i < count; ++i) {
+        out.push_back(crimson::OwnedConfigEntry::FromC(entries[i]));
+    }
+    return out;
+}
+```
 
-Mod::Unregister removes future registration access and associated state. A callback already dispatched can still be active. Immediately destroying user_data or unloading its module can turn that callback into a use after free.
+#### C API
 
-Use a lifecycle coordinator that retains the module and callback state through in flight work. Stop new producers, close interactive features while their exit callbacks are available, destroy editors on the render thread, unregister, and release state after a callback completion barrier. Join workers before module unload.
+```c
+// Copy keys and string values out of borrowed CrimsonModConfigEntry descriptors before returning.
+void CloneEntryStringsC(const CrimsonModConfigEntry* entry, char* tab_dst, char* item_dst, size_t cap) {
+    if (!entry || !tab_dst || !item_dst || cap == 0) return;
+    snprintf(tab_dst, cap, "%s", entry->tab_key ? entry->tab_key : "");
+    snprintf(item_dst, cap, "%s", entry->item_key ? entry->item_key : "");
+}
+```
 
-A delay of a fixed number of milliseconds is an unreliable substitute for completion. The public API provides registration removal, while your module loader coordinates any callback completion barrier. A loader without an established completion barrier can retain the mod module and callback state for the remaining host lifetime.
+<!-- sdk-tabs:end -->
+
+## Loader callbacks & shutdown coordination
+
+Registration, thread joins, graphics setup, and waiting inside DllMain can deadlock under the Windows loader lock. Immediately freeing callback state while another thread is inside a host callback causes use-after-free crashes. Start background setup on a worker with module reference holding, signal shutdown cleanly, and unregister and drain active callbacks before releasing state.
+
+<!-- sdk-tabs:start -->
+
+#### Latest C++ SDK (Recommended)
+
+```cpp
+// ModRunner holds a module reference across the background worker and signals stop safely from DllMain.
+crimson::ModRunner g_runner;
+crimson::App g_app("example_mod", "Example Mod");
+
+void WorkerMain(const std::atomic<bool>& stopRequested) {
+    crimson::Client client;
+    if (!crimson::WaitForHost(nullptr, crimson::kHostWaitDefault, &stopRequested)) return;
+    if (!g_app.Start()) return;
+    while (!stopRequested.load(std::memory_order_acquire)) {
+        Sleep(100);
+    }
+    // Stop() unregisters, removes managed hooks, and drains all active callbacks safely.
+    g_app.Stop();
+}
+
+BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID reserved) {
+    if (reason == DLL_PROCESS_ATTACH) return g_runner.Attach(module, &WorkerMain) ? TRUE : FALSE;
+    if (reason == DLL_PROCESS_DETACH) g_runner.Detach(reserved);
+    return TRUE;
+}
+```
+
+#### Legacy 1.1.0 C++ SDK
+
+```cpp
+// Guard every raw callback boundary against exceptions and unregister before destroying state.
+void ShutdownLegacy(crimson::Mod& mod, std::atomic<bool>& workersStopped) {
+    workersStopped.store(true, std::memory_order_release);
+    mod.Unregister();
+}
+```
+
+#### C API
+
+```c
+// Remove listeners and hooks or unregister before freeing mod callback state.
+void ShutdownModC(const CrimsonModMenuApiV1* api) {
+    if (api && api->unregister_mod) {
+        api->unregister_mod("example_mod");
+    }
+}
+```
+
+<!-- sdk-tabs:end -->
 
 ## Callback timeouts
 
-The host can detect a callback that exceeds its configured time limit and disable subsequent callbacks for that mod during the session. The callback already executing still owns its thread until it returns. A time limit therefore provides detection and containment of future calls; cooperative completion remains the mod's responsibility.
-
-Keep work bounded, move lengthy operations onto workers, and provide worker cancellation where appropriate. A blocked renderer can remain blocked after a timeout. [Callback timeouts](Callback-Timeouts.md) describes the observable behavior and recovery steps.
-
-## Loader callbacks
-
-Registration, thread joins, graphics setup, and blocking work inside DllMain can deadlock under the Windows loader lock. Schedule integration work through the mod's ordinary initialization and lifecycle paths after loader callbacks complete.
+The host detects callbacks exceeding its configured time limit and disables subsequent callbacks for that mod during the session. Keep callbacks short and offload disk or network work to worker threads. See [Callback timeouts](Callback-Timeouts.md).
 
 ## Render thread requirements
 
-Creating, reading, drawing, focusing, or destroying a text editor from a worker races the editor's render state. Keep the complete editor lifecycle in host render callbacks. Workers can send owned requests to that thread.
-
-Retaining a frame's render target for later drawing risks using an expired target or the wrong thread. Draw inside the callback that supplied it. Restore any transform, clipping, or other target state changed by custom drawing.
-
-Disk writes, network requests, and waiting for workers inside render or input callbacks can stall the game. Copy the necessary data and queue the longer operation.
+Create, read, draw, focus, and destroy text editors strictly inside host render callbacks. Never cache a frame's ID2D1RenderTarget beyond the callback that supplied it, and restore modified render target state before returning.
 
 ## Concurrent state
 
-An atomic flag protects that flag. It does not make an adjacent std::string, vector, or descriptor thread safe. Use a mutex around complete shared state or publish immutable owned snapshots.
+An atomic flag protects only that flag, not adjacent std::string or vector fields. In the Latest C++ SDK, crimson::Setting<T> handles synchronization automatically across bool, int, float, std::string, and CrimsonColorRGBA. When using manual locks, release mod mutexes before calling back into the host to avoid lock-order inversions with render-thread callbacks.
 
-Keep locks brief and release mod locks before calling back into the host when another callback could need the same lock. A thread waiting for a renderer while holding a renderer dependent mutex creates a deadlock risk.
+## ABI & exception boundaries
 
-## ABI and function pointer validation
+Client::Connect checks ABI version, struct_size, and every function table entry. Keep C++ exceptions contained inside the mod at every callback boundary. crimson::App wraps every registered callback automatically and records any caught exception via HasCallbackError and LastCallbackError; legacy C++ registrations can wrap callbacks with crimson::GuardQuery and crimson::GuardEvent.
 
-Calling a table after failed negotiation, using a mismatched layout, or retaining it after host unload can jump through invalid addresses. Client::Connect requests the exact version, verifies the result, version, and structure size, and validates every advertised operation, so a connected client is safe to call. Standard Windows x64 alignment is part of the contract.
+## Persistence & COM ownership
 
-Use the declared callback signatures and calling convention. A cast that hides a different parameter list can corrupt arguments or execution state. The C++ Client validates every advertised member of the version 1 table during connection and clears unavailable tail members. An operation that an older host omits reports false or zero through its Mod method, so check the returned result instead of calling an unchecked function pointer.
-
-## Exceptions at callback boundaries
-
-Keep C++ exceptions inside the mod. An allocation, filesystem operation, or custom handler can throw even when its ordinary result is Boolean. A catch boundary can record an owned error indicator and return an appropriate API result.
-
-```cpp
-#include <atomic>
-
-template<class Operation>
-int GuardQuery(std::atomic<bool>& failed, Operation&& operation) noexcept {
-    try {
-        return operation();
-    } catch (...) {
-        failed.store(true);
-        return 0;
-    }
-}
-
-template<class Operation>
-void GuardEvent(std::atomic<bool>& failed, Operation&& operation) noexcept {
-    try {
-        operation();
-    } catch (...) {
-        failed.store(true);
-    }
-}
-```
-
-Apply this pattern to the body of each callback that invokes fallible C++ operations, including Mod and Client calls that allocate. Report the failure later through a stable diagnostic path. Exception containment complements valid pointers, synchronization, and correct resource ownership.
-
-## Persistence and file operations
-
-Treat a file picker result as a selected destination. The mod still validates the complete path and performs the actual operation. A destination can change between selection and writing, so check access and replacement policy when opening it.
-
-Truncating a path can select a different destination. Use the complete validated path and adequate capacity. A direct partial write to the only copy of a configuration can destroy the last valid configuration. Write a temporary file in the same directory, check all write results, then replace the destination after success. Keep a backup when the mod's data warrants recovery.
-
-Saving only the supplied loaded tab entries as the entire configuration can discard settings from other tabs. Merge entries into complete owned state before persistence. A void save callback is a request boundary; the mod reports its own write result.
-
-## COM and text ownership
-
-A borrowed render context collection belongs to the callback. A collection obtained through the client with the copy_game_font operation carries a reference owned by the caller. Releasing a borrowed pointer can invalidate the host's resource; omitting the release of an owned reference leaks resources.
-
-Pair each owned reference with one release and destroy related text formats before host teardown. Preserve the prior valid font until a replacement copy succeeds.
+Write updated configuration files to a temporary path in the same folder, verify writes and flush, then atomically replace the destination. Release only owned COM references acquired from copy_game_font (or use crimson::OwnedFont), never borrowed font_collection pointers in render contexts.
 
 ## Duplicate side effects
 
-One button can generate activation, a button callback, an independent item callback, and a NONE value notification. Performing the same file write or gameplay action in several of them duplicates the effect. Assign the effect to one handler and use the remaining notifications for distinct purposes.
+One button can trigger activation, a button callback, and an independent item handler. Bind a gameplay action to one handler only.
 
 ## Validation checklist
 
-1. Connect after host loading and retry failed negotiation safely.
-2. Exercise query callbacks repeatedly, including language changes and content refreshes.
-3. Save after visiting only one tab and confirm other settings remain intact.
-4. Test write failure and the player's retry path.
-5. Open and close editors and dialogs while background work completes.
-6. Exercise teardown during an active render callback with the lifecycle coordinator retaining state.
-7. Verify every owned handle and COM reference is released on its required thread.
+1. Connect outside DllMain and test delayed host startup.
+2. Exercise language switching, tab refreshes, Save, Reset, and Discard.
+3. Verify settings edited on one tab do not discard settings on unloaded tabs.
+4. Test unload and shutdown while dialogs, overlays, or background workers are active.

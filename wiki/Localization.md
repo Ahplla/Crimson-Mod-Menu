@@ -23,37 +23,103 @@ The host passes lang_code to content query callbacks. Return titles, description
 | tur | Turkish |
 | ara | Arabic |
 
-Auto is a configuration choice. Content queries receive the resolved active language. The host recognizes common aliases such as en and en-US, while the canonical code for English is eng.
+Auto is a configuration choice; content queries receive the resolved canonical language such as eng, zho-cn, or ger. Keep mod_id, tab keys, section keys, item keys, and option ordering stable across languages so persisted values retain their exact meaning.
 
-## Read the current menu language
+## Localized mod info, tabs, & items
 
-copy_active_language belongs to CrimsonModMenuApiV1. Check CRIMSON_API_HAS(api, copy_active_language) after connecting. It lets a mod's separate settings window and overlays follow the menu language even before its settings page is opened.
+In the Latest C++ SDK, LocalizedInfo, LocalizedHomepage, TabBuilder::Localized, and ItemBuilder::Localized store per-language translations that are resolved automatically whenever the menu language switches. In legacy or C integrations, switch on lang_code inside get_mod_info, get_tabs, and get_tab_content using UTF-8 strings backed by stable storage.
+
+<!-- sdk-tabs:start -->
+
+#### Latest C++ SDK (Recommended)
+
+```cpp
+// Register per-language mod name, tab title, and item labels cleanly in crimson::App.
+void ConfigureTranslations(crimson::App& app, crimson::Setting<bool>& enabled) {
+    app.Description("Improves combat telegraph visibility.")
+       .LocalizedInfo("ger", "Kampf-Anzeige", "Verbessert die Sichtbarkeit von Angriffssignalen.");
+
+    auto tab = app.Tab("General", "General").Localized("ger", "Allgemein");
+    tab.Section("Main", "Main")
+       .Toggle("Enabled", "Enable indicator", enabled)
+       .Description("Turns the telegraph indicator on or off.")
+       .Localized("ger", "Anzeige aktivieren", "Schaltet die Anzeige ein oder aus.");
+}
+```
+
+#### Legacy 1.1.0 C++ SDK
+
+```cpp
+int GetTabsLocalizedLegacy(const char* lang, CrimsonModTabList* out, void*) {
+    const bool de = lang && std::strcmp(lang, "ger") == 0;
+    static thread_local CrimsonModTabDescriptor tab;
+    tab.tab_key = "General";
+    tab.tab_title = de ? "Allgemein" : "General";
+    out->tabs = &tab;
+    out->tab_count = 1;
+    return 1;
+}
+```
+
+#### C API
+
+```c
+int GetTabsLocalizedC(const char* lang, CrimsonModTabList* out, void* user) {
+    const int de = lang && strcmp(lang, "ger") == 0;
+    static CrimsonModTabDescriptor tab;
+    (void)user;
+    tab.tab_key = "General";
+    tab.tab_title = de ? "Allgemein" : "General";
+    out->tabs = &tab;
+    out->tab_count = 1;
+    return 1;
+}
+```
+
+<!-- sdk-tabs:end -->
+
+## Reading the current menu language
+
+copy_active_language belongs to CrimsonModMenuApiV1 and copies the resolved active language into a caller buffer so standalone overlays or worker notifications can match menu language before the settings page is opened.
 
 | Parameter or result | Meaning |
 | --- | --- |
 | code | Caller owned char buffer for the resolved language code |
-| capacity | Buffer capacity in bytes, including the null terminator; 32 bytes covers all current codes |
-| 1 | Success; code contains a null terminated canonical language code from the table above |
-| 0 | Invalid buffer, insufficient capacity, or unavailable language; retain the previous successful value or the mod's own language selection |
+| capacity | Buffer capacity in bytes, including terminator; 32 bytes covers all current codes |
+| 1 | Success; code contains a null terminated canonical language code |
+| 0 | Invalid buffer, insufficient capacity, or unavailable language |
 
-Poll from a worker when language synchronization is needed. Copy the result into mod owned state and refresh localized content when it changes. Hide or ignore the mod's language selector only after a successful read. Keep the host loaded for the call, and stop polling before releasing its module reference. Content callbacks continue to use their supplied lang_code. Mods without a translation for that code should apply their documented fallback language.
+<!-- sdk-tabs:start -->
 
-## Stable identifiers
+#### Latest C++ SDK (Recommended)
 
-Keep mod_id, tab keys, section keys, item keys, page IDs, and layer IDs stable. Translate display fields such as title, description, mod_name, and option labels. Keep option ordering stable across languages so an integer selection retains its meaning.
+```cpp
+// Query the active menu language with a fallback string.
+std::string GetMenuLanguage(crimson::App& app) {
+    return app.Client().ActiveLanguage("eng");
+}
+```
 
-For example, an item can always use OverlayEnabled as its key while its title changes with lang_code. Persist the key and value, and generate the display text when queried.
+#### Legacy 1.1.0 C++ SDK
 
-## Encoding and storage
+```cpp
+std::string GetMenuLanguageLegacy(crimson::Client& client) {
+    return client.ActiveLanguage("eng");
+}
+```
 
-Public const char* text fields use UTF 8. Wide drawing and font family fields use wchar_t text. Retain localized strings and arrays in stable storage through the host's response consumption.
+#### C API
 
-Choose an explicit fallback language for translations your mod has yet to provide. English is a suitable default for this workflow.
+```c
+void CopyMenuLanguageC(const CrimsonModMenuApiV1* api, char* out_buf, uint32_t cap) {
+    if (!api || !CRIMSON_API_HAS(*api, copy_active_language) || !api->copy_active_language(out_buf, cap)) {
+        // Retain the previous valid language or default to eng
+    }
+}
+```
 
-## Font changes
+<!-- sdk-tabs:end -->
 
-The default text drawing functions follow the game language font. Mods that retain their own game font formats can check game_font_revision and replace their font state after the revision changes.
+## Encoding & fonts
 
-## Author checks
-
-Test the same setting in more than one language, check long labels and option text, and confirm that saved values keep their meaning. Text capacity should account for UTF 8 byte length. Custom pages should measure text dynamically from the current draw region and active language.
+Public const char* text fields use UTF-8. Wide drawing and font family fields use wchar_t text. Retain localized strings in stable storage until the host copies callback results. Mods retaining DirectWrite font state can watch game_font_revision and re-copy fonts after language changes. See [Fonts](Fonts.md).

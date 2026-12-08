@@ -13,22 +13,83 @@ Custom pages provide a complete interactive view. Custom rows place mod drawing 
 
 The operation returns 1 when accepted and 0 otherwise. A registered mod can open a page directly. When the menu is closed, the request opens the menu on a following frame. The active page is presented within the menu's navigation and input context.
 
-## Page callbacks
+close_custom_page takes mod_id and returns 1 when it closes the matching active page. Use your own mod_id for ordinary cleanup.
+
+<!-- sdk-tabs:start -->
+
+#### Latest C++ SDK (Recommended)
+
+```cpp
+// Open a custom full page with automatic callback exception containment and close handling.
+void OpenInspectorPage(crimson::App& app) {
+    app.OpenPage(
+        "inspector_page",
+        [&app](const CrimsonCustomRenderContext& ctx) {
+            app.Client().DrawOverlayText(
+                ctx.d2d1_render_target,
+                "Press Back to return",
+                ctx.left + 24.0f, ctx.top + 24.0f,
+                380.0f, 36.0f);
+        },
+        [&app](const CrimsonCustomInputEvent& ev) {
+            if (ev.kind == CRIMSON_INPUT_ACTION && ev.action == CRIMSON_NAV_BACK) {
+                app.ClosePage();
+                return true;
+            }
+            return false;
+        });
+}
+```
+
+#### Legacy 1.1.0 C++ SDK
+
+```cpp
+static int OnLegacyPageInput(const CrimsonCustomInputEvent* ev, void* user) {
+    auto* mod = static_cast<crimson::Mod*>(user);
+    if (ev && ev->kind == CRIMSON_INPUT_ACTION && ev->action == CRIMSON_NAV_BACK && mod) {
+        mod->ClosePage();
+        return 1;
+    }
+    return 0;
+}
+
+bool OpenInspectorPageLegacy(crimson::Mod& mod, CrimsonModCustomPageCallbacks callbacks) {
+    callbacks.on_input = &OnLegacyPageInput;
+    return mod.OpenPage("inspector_page", callbacks, &mod);
+}
+```
+
+#### C API
+
+```c
+static int OnPageInputC(const CrimsonCustomInputEvent* ev, void* user) {
+    const CrimsonModMenuApiV1* api = (const CrimsonModMenuApiV1*)user;
+    if (ev && ev->kind == CRIMSON_INPUT_ACTION && ev->action == CRIMSON_NAV_BACK && api && api->close_custom_page) {
+        api->close_custom_page("com.example.preview");
+        return 1;
+    }
+    return 0;
+}
+
+int OpenInspectorPageC(const CrimsonModMenuApiV1* api, CrimsonModCustomPageCallbacks cb) {
+    if (!api || !CRIMSON_API_HAS(*api, open_custom_page)) return 0;
+    cb.on_input = OnPageInputC;
+    return api->open_custom_page("com.example.preview", "inspector_page", &cb, (void*)api);
+}
+```
+
+<!-- sdk-tabs:end -->
+
+## Page callbacks & render context
 
 | Member | Arguments before user_data | Purpose |
 | --- | --- | --- |
 | on_enter | page_id | Initialize interactive page state on entry |
 | on_render | page_id, ctx | Draw the page each frame |
-| on_input | page_id, ev | Return a positive result when consuming the event, or 0 for host handling |
+| on_input | page_id, ev | Return positive when consuming the event, or 0 for host handling |
 | on_exit | page_id | Release page state on exit |
 
-Page entry and exit execute on the render thread as the host processes the page transition. Worker threads can request page changes. Keep callbacks and user_data valid until the transition and active callbacks finish.
-
-close_custom_page takes mod_id and returns 1 when it closes the matching active page. A null or empty mod_id requests closure of the current page regardless of owner. Use your own mod_id for ordinary cleanup.
-
-## CrimsonCustomRenderContext
-
-| Field | Meaning |
+| CrimsonCustomRenderContext field | Meaning |
 | --- | --- |
 | d2d1_render_target | Borrowed ID2D1RenderTarget pointer for the current draw |
 | dwrite_factory | Borrowed IDWriteFactory pointer |
@@ -43,19 +104,61 @@ Derive layout from the provided region each frame. The available region can chan
 
 ## Custom rows
 
-Expose a CRIMSON_CONTROL_CUSTOM_ROW item with constraints.custom_height. Supply on_custom_row_enter, on_custom_row_exit, on_custom_row_render, and on_custom_row_input in the mod registration as needed.
+Expose a CRIMSON_CONTROL_CUSTOM_ROW item with constraints.custom_height. Supply custom row enter, exit, render, and input callbacks. Set read_only to 1 for a display-only row, or 0 for an interactive focusable row.
 
-Row callbacks receive tab_key and item_key before the context or event. Use those keys to select the row's state. Change custom_height through update_item when the row's content expands or collapses.
+An interactive selected row receives normalized Up, Down, Left, Right, Activate, Back and Reset actions before ordinary list navigation. Return nonzero to consume an action and zero to allow host handling.
 
-Set read_only to 1 for a display-only row. It is drawn and contributes to the page's scroll range, while focus, input, enter and exit callbacks are skipped. Its render context reports focused and hovered as zero. Keyboard and gamepad navigation can scroll through a large display block or a page containing only display blocks without selecting them.
+<!-- sdk-tabs:start -->
 
-Set read_only to 0 for an interactive row. The C++ helper is CustomRow(key, title, height = 64.0f, desc = nullptr, focusable = false). Pass true as the final argument for interactive content. Existing helper calls default to display-only behavior; existing C descriptors retain their declared read_only value.
+#### Latest C++ SDK (Recommended)
 
-An interactive selected row receives normalized Up, Down, Left, Right, Activate, Back and Reset actions before the corresponding ordinary page behavior. Return nonzero to consume an action and zero to allow host handling. Explicit page shortcuts retain their normal precedence. The menu toggle, normally F5, and tab changes remain available. A selected interactive row has a Select keyguide; clicking it sends the same Activate action as the keyboard or gamepad. Custom rows alone do not add Save or Restore defaults guides.
+```cpp
+// Register an interactive inline custom row with per-row render and input handlers.
+void AddInteractiveRow(crimson::App::SectionBuilder& sec, int& cursor) {
+    sec.CustomRow("MiniSelector", "Interactive Selector", 84.0f, true)
+       .Description("Draws a custom inline selector inside the settings list.")
+       .OnRender([](const CrimsonCustomRenderContext& ctx) {
+           (void)ctx;
+       })
+       .OnInput([&cursor](const CrimsonCustomInputEvent& ev) {
+           if (ev.kind == CRIMSON_INPUT_ACTION && ev.action == CRIMSON_NAV_RIGHT) {
+               ++cursor;
+               return true;
+           }
+           return false;
+       });
+}
+```
 
-A direct left click sends CRIMSON_INPUT_MOUSE_DOWN with mouse_button equal to 1 and virtual mouse coordinates. When the callback returns zero, the host follows with a normalized Activate action. Handle the mouse event and return nonzero when coordinates determine the action, so that the fallback does not execute it again. Direction and activation events are delivered once. The mouse wheel continues scrolling the list. A focused interactive row receives exit when focus leaves, the tab changes or the menu closes.
+#### Legacy 1.1.0 C++ SDK
 
-Keep interaction state in the mod's owned model and initialize it before publishing the row. Rendering and input callbacks must stay short; queue persistence and decoding on a worker. Only consume navigation while the row needs it, and return zero for Back when the player is ready to leave. Stop worker updates before unregistering, retain callback state until unregister returns, and release drawing resources when their render target changes. See [Examples](Examples.md) for a complete input callback.
+```cpp
+CrimsonModSettingItem MakeInteractiveRowLegacy() {
+    return crimson::CustomRow(
+        "MiniSelector",
+        "Interactive Selector",
+        84.0f,
+        "Draws a custom inline selector inside the settings list.",
+        true);
+}
+```
+
+#### C API
+
+```c
+CrimsonModSettingItem MakeInteractiveRowC(void) {
+    CrimsonModSettingItem item = {0};
+    item.key = "MiniSelector";
+    item.title = "Interactive Selector";
+    item.description = "Draws a custom inline selector inside the settings list.";
+    item.control_type = CRIMSON_CONTROL_CUSTOM_ROW;
+    item.constraints.custom_height = 84.0f;
+    item.read_only = 0; // Set to 0 so enter, render, input, and exit callbacks run
+    return item;
+}
+```
+
+<!-- sdk-tabs:end -->
 
 ## Input events
 
@@ -74,8 +177,6 @@ CrimsonCustomInputEvent identifies its payload through kind. action contains a n
 | CRIMSON_INPUT_GAMEPAD_BUTTON | 8 | key_code |
 | CRIMSON_INPUT_GAMEPAD_AXIS | 9 | axis_lx, axis_ly |
 
-key_code uses a Win32 virtual key or XInput mask according to the event. char_code carries the character value. mouse_button is 0 for unspecified, 1 for left, 2 for right, and 3 for middle. Stick axes range from negative 1 to positive 1.
-
 | Navigation value | Numeric value | Meaning |
 | --- | --- | --- |
 | CRIMSON_NAV_NONE | 0 | Unspecified action |
@@ -92,35 +193,110 @@ key_code uses a Win32 virtual key or XInput mask according to the event. char_co
 
 ## Visible settings
 
-get_visible_items takes mod_id, out_items, max_count, and out_total_count. A positive result indicates a valid query. A different active mod or an empty visible list produces a total of zero.
+get_visible_items reports currently visible rows in virtual 1080p coordinates along with focus and hover state. Query the count first or use App::GetVisibleItems in the Latest C++ SDK.
 
-Query the count using a null out_items and zero max_count, then provide an array of CrimsonVisibleItemInfo for up to max_count entries. out_total_count reports the full current total. Each entry contains tab_key, item_key, top, bottom, is_focused, is_hovered, and two reserved bytes.
+<!-- sdk-tabs:start -->
 
-The geometry uses virtual 1080p coordinates. top, bottom, is_focused, and is_hovered are a copy of the frame that was queried; call again for newer layout. is_hovered marks the first focusable row under the mouse pointer.
+#### Latest C++ SDK (Recommended)
 
-The tab_key and item_key strings are owned by the menu and are read-only. They remain valid after the call returns, across later frames, and on any thread, until your mod_id is unregistered; the same key returns the same pointer each time. Copy them if you need them after unregistering.
+```cpp
+// Query visible settings rows and their virtual 1080p bounds.
+void InspectVisibleRows(crimson::App& app) {
+    const std::vector<CrimsonVisibleItemInfo> visible = app.GetVisibleItems();
+    for (const auto& row : visible) {
+        if (row.is_focused) {
+            // row.tab_key, row.item_key, row.top, and row.bottom are ready to use
+        }
+    }
+}
+```
 
-See [Examples](Examples.md) for an editor page with complete entry, rendering, and exit callbacks.
+#### Legacy 1.1.0 C++ SDK
+
+```cpp
+void InspectVisibleRowsLegacy(crimson::Mod& mod) {
+    uint32_t total = 0;
+    if (!mod.GetVisibleItems(nullptr, 0, &total) || total == 0) return;
+    std::vector<CrimsonVisibleItemInfo> items(total);
+    mod.GetVisibleItems(items.data(), total, &total);
+}
+```
+
+#### C API
+
+```c
+void InspectVisibleRowsC(const CrimsonModMenuApiV1* api, CrimsonVisibleItemInfo* buf, uint32_t cap) {
+    if (!api || !CRIMSON_API_HAS(*api, get_visible_items)) return;
+    uint32_t total = 0;
+    if (api->get_visible_items("com.example.preview", buf, cap, &total)) {
+        (void)total;
+    }
+}
+```
+
+<!-- sdk-tabs:end -->
 
 ## Transparent third level pages
 
-open_custom_page_ex takes mod_id, page_id and a CrimsonCustomPageOptions pointer. Set struct_size to sizeof(CrimsonCustomPageOptions), flags to CRIMSON_PAGE_TRANSPARENT, callbacks to the usual CrimsonModCustomPageCallbacks and user_data to your owned page state. The host copies the descriptor. Unsupported flag bits or an incorrect size reject the request with zero. A successful request returns 1.
+open_custom_page_ex accepts CrimsonCustomPageOptions with CRIMSON_PAGE_TRANSPARENT to remove the menu's full-screen background and page sheet so the game scene remains visible behind undrawn areas. Navigation, text editors, and dialogs keep working.
 
-CRIMSON_PAGE_TRANSPARENT removes the menu's full-screen background and the custom page's background sheet. The game remains visible behind areas the mod leaves undrawn. Navigation, the Back guide, input capture, text editors and modal dialogs continue to work. Mod drawing retains control over its own opacity. Use CRIMSON_PAGE_DEFAULT for ordinary menu presentation; open_custom_page retains its original behavior.
+<!-- sdk-tabs:start -->
 
-Check CRIMSON_API_HAS(api, open_custom_page_ex) before using this capability. The C++ equivalent is Mod::OpenPage(pageId, options). The existing close_custom_page and Mod::ClosePage operations close either page type.
+#### Latest C++ SDK (Recommended)
 
 ```cpp
-bool OpenTransparentPage(crimson::Mod& mod,
-                         const CrimsonModCustomPageCallbacks& callbacks,
-                         void* ownedPageState) {
+// Open a transparent third-level page by passing true as the transparent flag.
+void OpenHudPreviewPage(crimson::App& app) {
+    app.OpenPage(
+        "hud_preview",
+        [](const CrimsonCustomRenderContext& ctx) {
+            // Game scene remains visible behind undrawn areas
+            (void)ctx;
+        },
+        [&app](const CrimsonCustomInputEvent& ev) {
+            if (ev.kind == CRIMSON_INPUT_ACTION && ev.action == CRIMSON_NAV_BACK) {
+                app.ClosePage();
+                return true;
+            }
+            return false;
+        },
+        {},
+        {},
+        true);
+}
+```
+
+#### Legacy 1.1.0 C++ SDK
+
+```cpp
+bool OpenTransparentPageLegacy(crimson::Mod& mod,
+                               const CrimsonModCustomPageCallbacks& callbacks,
+                               void* ownedPageState) {
     CrimsonCustomPageOptions options{};
     options.struct_size = sizeof(options);
     options.flags = CRIMSON_PAGE_TRANSPARENT;
     options.callbacks = callbacks;
     options.user_data = ownedPageState;
-    return mod.OpenPage("preview", options);
+    return mod.OpenPage("hud_preview", options);
 }
 ```
 
-Initialize page state before this call, after registering the mod and loading any configuration. Supply callbacks using the lifecycle example in [Examples](Examples.md). Keep state alive through on_exit and unregister, restore borrowed rendering state before returning from on_render, and save page changes through your own worker or setting callbacks. On a false return, keep the previous page and report the unavailable feature. Stop producers, close the page and unregister before releasing callback state or unloading.
+#### C API
+
+```c
+int OpenTransparentPageC(const CrimsonModMenuApiV1* api,
+                         const CrimsonModCustomPageCallbacks* callbacks,
+                         void* user_data) {
+    if (!api || !CRIMSON_API_HAS(*api, open_custom_page_ex) || !callbacks) return 0;
+    CrimsonCustomPageOptions opts = {0};
+    opts.struct_size = sizeof(opts);
+    opts.flags = CRIMSON_PAGE_TRANSPARENT;
+    opts.callbacks = *callbacks;
+    opts.user_data = user_data;
+    return api->open_custom_page_ex("com.example.preview", "hud_preview", &opts);
+}
+```
+
+<!-- sdk-tabs:end -->
+
+Initialize page state before calling OpenPage, keep callback state alive through on_exit and unregister, restore borrowed rendering state before returning from on_render, and stop producers before releasing state.

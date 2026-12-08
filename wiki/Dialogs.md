@@ -21,13 +21,9 @@ The host supports up to 64 outstanding requests and pending results in total. Re
 
 Strings are copied when the request is accepted. Keep the callback and user_data valid until completion or owner cleanup. Empty button labels use the host's localized labels.
 
-## Hold behavior
+## Hold behavior & results
 
 A duration of zero selects ordinary click behavior. A positive duration requires holding the corresponding action for that many milliseconds. Keyboard, mouse, and gamepad input support this behavior. Esc and controller B use the alternative button's duration.
-
-For example, an operation that replaces a saved profile can use yes_text Replace, no_text Keep, yes_hold_ms 1000, and no_hold_ms 0.
-
-## Results
 
 CrimsonDialogResultFn receives dialog, result, and user_data. The host dispatches the result once on the render thread while the owner remains registered.
 
@@ -39,11 +35,116 @@ CrimsonDialogResultFn receives dialog, result, and user_data. The host dispatche
 
 Keep the result callback brief. Copy the decision into mod state or queue longer work for a worker.
 
+<!-- sdk-tabs:start -->
+
+#### Latest C++ SDK (Recommended)
+
+```cpp
+// Open a confirmation dialog requiring a 1000 ms hold on Confirm.
+CrimsonDialogHandle ConfirmReplaceProfile(crimson::App& app) {
+    return app.ShowDialog(
+        "Replace Profile",
+        "Hold Confirm to overwrite the active profile.",
+        [&app](CrimsonDialogResult result) {
+            if (result == CRIMSON_DIALOG_YES) {
+                app.Toast("Profile replaced.");
+            }
+        },
+        "Replace",
+        "Keep",
+        1000,
+        0);
+}
+```
+
+#### Legacy 1.1.0 C++ SDK
+
+```cpp
+static void OnReplaceResultLegacy(CrimsonDialogHandle, CrimsonDialogResult res, void* user) {
+    auto* mod = static_cast<crimson::Mod*>(user);
+    if (res == CRIMSON_DIALOG_YES && mod) {
+        mod->ShowToast("Profile replaced.");
+    }
+}
+
+CrimsonDialogHandle ConfirmReplaceProfileLegacy(crimson::Mod& mod) {
+    CrimsonDialogOptions opts{};
+    opts.title = "Replace Profile";
+    opts.message = "Hold Confirm to overwrite the active profile.";
+    opts.yes_text = "Replace";
+    opts.no_text = "Keep";
+    opts.yes_hold_ms = 1000;
+    opts.on_result = &OnReplaceResultLegacy;
+    opts.user_data = &mod;
+    return mod.ShowDialog(opts);
+}
+```
+
+#### C API
+
+```c
+static void OnReplaceResultC(CrimsonDialogHandle dlg, CrimsonDialogResult res, void* user) {
+    (void)dlg; (void)user;
+    if (res == CRIMSON_DIALOG_YES) {
+        // Apply confirmation.
+    }
+}
+
+CrimsonDialogHandle ConfirmReplaceProfileC(const CrimsonModMenuApiV1* api) {
+    if (!api || !api->show_dialog) return 0;
+    CrimsonDialogOptions opts = {0};
+    opts.title = "Replace Profile";
+    opts.message = "Hold Confirm to overwrite the active profile.";
+    opts.yes_text = "Replace";
+    opts.no_text = "Keep";
+    opts.yes_hold_ms = 1000;
+    opts.on_result = OnReplaceResultC;
+    return api->show_dialog("example_mod", &opts);
+}
+```
+
+<!-- sdk-tabs:end -->
+
 ## close_dialog
 
 close_dialog accepts mod_id and dialog. It returns 1 when an outstanding request belonging to that owner is cancelled, otherwise 0. Cancellation queues CRIMSON_DIALOG_CANCELLED for render thread delivery.
 
 Removing a mod also clears its dialog requests and queued results. Complete callback dependent cleanup while the owner remains registered.
+
+<!-- sdk-tabs:start -->
+
+#### Latest C++ SDK (Recommended)
+
+```cpp
+// Cancel an active or queued dialog cleanly when a task times out.
+void CancelPendingDialog(crimson::App& app, CrimsonDialogHandle handle) {
+    if (handle != 0) {
+        app.CloseDialog(handle);
+    }
+}
+```
+
+#### Legacy 1.1.0 C++ SDK
+
+```cpp
+void CancelPendingDialogLegacy(crimson::Mod& mod, CrimsonDialogHandle handle) {
+    if (handle != 0) {
+        mod.CloseDialog(handle);
+    }
+}
+```
+
+#### C API
+
+```c
+void CancelPendingDialogC(const CrimsonModMenuApiV1* api, CrimsonDialogHandle handle) {
+    if (api && api->close_dialog && handle != 0) {
+        api->close_dialog("example_mod", handle);
+    }
+}
+```
+
+<!-- sdk-tabs:end -->
 
 ## show_knowledge_popup
 
@@ -63,25 +164,75 @@ Knowledge popups share the dialog queue with show_dialog, so the two together ho
 
 Strings and image pixels are copied when the request is accepted, so the caller may release both immediately. Dismissal reports CRIMSON_DIALOG_NO, and close_dialog reports CRIMSON_DIALOG_CANCELLED.
 
-## Popup images
+### Popup images
 
 A knowledge image is raw RGBA8, not a texture or a file path. CrimsonKnowledgePopupImage carries width, height, stride_bytes, pixels_rgba8 and byte_count, and requires struct_size equal to its own size. Width and height are 1 to CRIMSON_KNOWLEDGE_IMAGE_MAX_EDGE, which is 512. A rejected image rejects the whole request, so a mod that ships a malformed buffer should fall back to a popup without an image.
 
-The host fits the image inside the panel's 330 pixel slot while keeping its aspect ratio and fades the top and bottom ten pixels, which matches how the game presents its own knowledge art. A square image fills the slot; a wide or tall image leaves space above and below or left and right.
+The host fits the image inside the panel's 330 pixel slot while keeping its aspect ratio and fades the top and bottom ten pixels, which matches how the game presents its own knowledge art. Behind the slot the host draws the same ink wash, noise circle and thin noise rules the game uses.
 
-Behind the slot the host draws the same ink wash, noise circle and two thin noise rules the game uses, so a mod image sits cleanly inside the native frame. Nothing extra is required from the mod: pass the pixels and the decoration follows. Popups without an image skip that decoration and shrink to the text.
+<!-- sdk-tabs:start -->
 
-An image only exists while its popup is open; the host releases it after the popup fades out. Rebuilding the same pixels for a repeated call is unnecessary work, so keep the buffer in mod state and pass it again while the entry can be reopened.
+#### Latest C++ SDK (Recommended)
+
+```cpp
+// Show a codex style knowledge popup with an optional RGBA8 illustration.
+CrimsonDialogHandle ShowGuidePopup(crimson::App& app, const std::vector<uint8_t>& rgba128) {
+    CrimsonKnowledgePopupImage img{};
+    img.struct_size = sizeof(img);
+    img.width = 128;
+    img.height = 128;
+    img.stride_bytes = 128 * 4;
+    img.pixels_rgba8 = rgba128.data();
+    img.byte_count = static_cast<uint32_t>(rgba128.size());
+
+    return app.ShowKnowledgePopup(
+        "Field Guide",
+        "Managed Hook Safety",
+        "Managed hooks chain safely across independent mods.",
+        {},
+        "Close",
+        rgba128.empty() ? nullptr : &img);
+}
+```
+
+#### Legacy 1.1.0 C++ SDK
+
+```cpp
+CrimsonDialogHandle ShowGuidePopupLegacy(crimson::Mod& mod) {
+    CrimsonKnowledgePopup popup{};
+    popup.struct_size = sizeof(popup);
+    popup.category = "Field Guide";
+    popup.title = "Managed Hook Safety";
+    popup.message = "Managed hooks chain safely across independent mods.";
+    popup.close_text = "Close";
+    return mod.ShowKnowledgePopup(popup);
+}
+```
+
+#### C API
+
+```c
+CrimsonDialogHandle ShowGuidePopupC(const CrimsonModMenuApiV1* api) {
+    if (!api || !CRIMSON_API_HAS(*api, show_knowledge_popup)) return 0;
+    CrimsonKnowledgePopup popup = {0};
+    popup.struct_size = sizeof(popup);
+    popup.category = "Field Guide";
+    popup.title = "Managed Hook Safety";
+    popup.message = "Managed hooks chain safely across independent mods.";
+    popup.close_text = "Close";
+    return api->show_knowledge_popup("example_mod", &popup);
+}
+```
+
+<!-- sdk-tabs:end -->
 
 ## Choosing a dialog API
 
 Use a BUTTON item's confirm_message for confirmation attached to a settings action. Use show_dialog for requests triggered elsewhere, such as a background operation finishing or a mod shortcut opening a choice. Use show_knowledge_popup for lore, codex entries and item descriptions framed as the game's own knowledge panel.
 
-See [Examples](Examples.md) for a dialog with hold confirmation and an owned result flag.
-
 ## Single line and multiline input
 
-ShowInputDialog and ShowMultilineInputDialog take a CrimsonInputDialogOptions reference on a registered mod. Both return a nonzero CrimsonDialogHandle when accepted, or zero for an invalid descriptor, an unavailable owner, a disabled mod, a full dialog queue or an older host without the capability. These operations share API version 1 and registration ABI version 1 with other menu features.
+ShowInputDialog and ShowMultilineInputDialog take a CrimsonInputDialogOptions descriptor on a registered mod. Both return a nonzero CrimsonDialogHandle when accepted, or zero for an invalid descriptor, an unavailable owner, a disabled mod, a full dialog queue or an older host without the capability. These operations share API version 1 and registration ABI version 1 with other menu features.
 
 | Field | Meaning |
 | --- | --- |
@@ -93,78 +244,72 @@ ShowInputDialog and ShowMultilineInputDialog take a CrimsonInputDialogOptions re
 | on_result | Optional CrimsonInputDialogResultFn callback |
 | user_data | Mod-owned state retained until callback completion or unregister |
 
-The editor normalizes line endings. A single line replaces newlines with spaces; multiline retains newlines. Tabs become spaces, unsupported control characters and invalid UTF-8 are removed, and oversized input is truncated at complete character boundaries. The same limit applies to initial text, typing and pasted content. An empty confirmed value is valid.
+The editor normalizes line endings. A single line replaces newlines with spaces; multiline retains newlines. Tabs become spaces, unsupported control characters and invalid UTF-8 are removed, and oversized input is truncated at complete character boundaries. An empty confirmed value is valid.
 
-The dialog opens independently of the menu and shares its bounded queue with other dialogs. It supports keyboard editing, selection, clipboard operations, undo, redo, Chinese input methods and the controller keyboard. Enter confirms a single line; Enter inserts a newline in multiline mode, where Tab confirms. Tab also confirms a single line. Escape cancels after input method handling. The visible Confirm and Cancel guides provide mouse and controller actions.
+The result callback receives dialog, result, text and user_data on the render thread. CRIMSON_DIALOG_YES supplies accepted UTF-8 text. CRIMSON_DIALOG_NO represents player cancellation and supplies a null text pointer.
 
-The result callback receives dialog, result, text and user_data on the render thread. CRIMSON_DIALOG_YES supplies accepted UTF-8 text. CRIMSON_DIALOG_NO represents player cancellation and supplies a null text pointer. close_dialog cancels an active or queued request with CRIMSON_DIALOG_CANCELLED and a null pointer. Unregister removes pending callbacks. Copy accepted text before returning: retaining the callback pointer and reading it later accesses expired data.
+<!-- sdk-tabs:start -->
 
-The dialog collects text. The mod decides how to validate, apply and save it. Keep file writes on a worker, send owned copies to that worker and report persistence failures. A callback can submit another dialog; keep callbacks short and avoid waiting for a new result inside one. When submitting from a worker, synchronize shared state because the result may arrive before the submitting thread resumes. Stop producers before unregistering outside callbacks. Unregister waits for an active dialog result callback, so the callback must never wait for a worker that is unregistering. Release dialog state after unregister returns. Never unload the mod from its callback.
-
-### C++ example
-
-This example loads the initial value before initialization. Call Open and read Failed on the render thread, such as from a mod button callback. The supplied save function must enqueue an owned string for atomic file replacement on a worker and report later disk failures through the mod's normal status UI. For example, accepting two-line text joined by a newline in multiline mode queues both lines verbatim.
+#### Latest C++ SDK (Recommended)
 
 ```cpp
-#include "crimson_mod_menu.hpp"
-#include <string>
-#include <utility>
-
-class NotePrompt {
-    crimson::Client client_;
-    crimson::Mod mod_{client_, "note_prompt"};
-    std::string text_;
-    void (*enqueueSave_)(std::string) = nullptr;
-    CrimsonDialogHandle pending_ = 0;
-    bool registered_ = false;
-    bool failed_ = false;
-
-    static void Result(CrimsonDialogHandle, CrimsonDialogResult result,
-                       const char* text, void* user) noexcept {
-        auto& self = *static_cast<NotePrompt*>(user);
-        self.pending_ = 0;
-        if (result != CRIMSON_DIALOG_YES || !text) return;
-        try {
-            self.text_ = text;
-            self.enqueueSave_(self.text_);
-        } catch (...) {
-            self.failed_ = true;
-        }
-    }
-
-public:
-    bool Initialize(std::string loadedText, void (*enqueueSave)(std::string)) {
-        if (!enqueueSave || !client_.Connect()) return false;
-        text_ = std::move(loadedText);
-        enqueueSave_ = enqueueSave;
-        registered_ = mod_.Register();
-        return registered_;
-    }
-
-    bool Open(bool multiline) {
-        if (!registered_ || pending_) return false;
-        CrimsonInputDialogOptions options{};
-        options.struct_size = sizeof(options);
-        options.title = "Edit note";
-        options.initial_text = text_.c_str();
-        options.max_bytes = multiline ? 4096 : 128;
-        options.on_result = &Result;
-        options.user_data = this;
-        pending_ = multiline ? mod_.ShowMultilineInputDialog(options)
-                             : mod_.ShowInputDialog(options);
-        failed_ = pending_ == 0;
-        return pending_ != 0;
-    }
-
-    bool Failed() const { return failed_; }
-
-    bool Shutdown() {
-        if (registered_ && !mod_.Unregister()) return false;
-        registered_ = false;
-        pending_ = 0;
-        return true;
-    }
-};
+// Prompt for multiline notes with owned std::string delivery in Latest C++ SDK.
+CrimsonDialogHandle EditNotePrompt(crimson::App& app, const std::string& initial) {
+    return app.ShowInputDialog(
+        "Edit Note",
+        initial.c_str(),
+        [&app](CrimsonDialogResult res, const std::string& accepted) {
+            if (res == CRIMSON_DIALOG_YES) {
+                app.LogInfo(accepted.c_str(), "notes");
+            }
+        },
+        4096,
+        true);
+}
 ```
 
-Call Initialize outside DllMain after loading configuration and starting the save worker. Handle false by keeping the feature unavailable and allowing a later initialization attempt. During shutdown, stop new Open requests, call Shutdown outside callbacks, drain and stop the save worker, and finally destroy the NotePrompt object. Keep the host module loaded until cleanup finishes. See [Safety](Safety.md) and [Configuration](Configuration.md).
+#### Legacy 1.1.0 C++ SDK
+
+```cpp
+static void OnInputDoneLegacy(CrimsonDialogHandle, CrimsonDialogResult res, const char* text, void*) {
+    if (res == CRIMSON_DIALOG_YES && text) {
+        // Copy text before returning; the pointer expires after the callback returns.
+    }
+}
+
+CrimsonDialogHandle EditNotePromptLegacy(crimson::Mod& mod, const char* initial) {
+    CrimsonInputDialogOptions opts{};
+    opts.struct_size = sizeof(opts);
+    opts.title = "Edit Note";
+    opts.initial_text = initial;
+    opts.max_bytes = 4096;
+    opts.on_result = &OnInputDoneLegacy;
+    return mod.ShowMultilineInputDialog(opts);
+}
+```
+
+#### C API
+
+```c
+static void OnInputDoneC(CrimsonDialogHandle dlg, CrimsonDialogResult res, const char* text, void* user) {
+    (void)dlg; (void)user;
+    if (res == CRIMSON_DIALOG_YES && text) {
+        // Copy accepted UTF-8 text immediately.
+    }
+}
+
+CrimsonDialogHandle EditNotePromptC(const CrimsonModMenuApiV1* api, const char* initial) {
+    if (!api || !CRIMSON_API_HAS(*api, show_multiline_input_dialog)) return 0;
+    CrimsonInputDialogOptions opts = {0};
+    opts.struct_size = sizeof(opts);
+    opts.title = "Edit Note";
+    opts.initial_text = initial;
+    opts.max_bytes = 4096;
+    opts.on_result = OnInputDoneC;
+    return api->show_multiline_input_dialog("example_mod", &opts);
+}
+```
+
+<!-- sdk-tabs:end -->
+
+The dialog collects text. Keep file writes on a worker, send owned copies to that worker and report persistence failures. Stop producers before unregistering outside callbacks. Unregister waits for an active dialog result callback, so the callback must never wait for a worker that is unregistering. See [Safety](Safety.md) and [Configuration](Configuration.md).

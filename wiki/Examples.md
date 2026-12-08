@@ -22,9 +22,72 @@ These purpose written examples use the same MIT License as the rest of the proje
 
 The menu handles presentation, persistence, rotated logs, and hook chaining. The mod owns the gameplay behavior represented by each setting.
 
-## Recommended starter: host persistence, managed logging, and multi-mod safe hooks
+## Recommended starter: three integration styles side by side
 
-Start with this pattern for new mods. Host persistence eliminates manual INI file parsing, managed logging creates rotated logs inside each mod's own CrimsonModMenu\<mod_id> folder, and ScanAndInstallHook safely chains multiple mods on the same target while pausing automatically when the player disables the mod.
+crimson::App, crimson::Setting, and crimson::ModRunner are recommended for new C++ mods because they encapsulate thread-safe value access, host persistence, rotated logging, callback exception isolation, callback draining on Stop, and loader-lock-safe worker management automatically. Legacy 1.1.0 C++ and C starters remain fully supported.
+
+For focused examples per control or feature, see [Controls](Controls.md), [Settings](Settings.md), [Bindings](Bindings.md), [Hotkey Listeners](Hotkeys.md), [Dialogs](Dialogs.md), [Toasts](Toasts.md), [Charts](Charts.md), [Overlays](Overlays.md), and [Pages](Pages.md).
+
+<!-- sdk-tabs:start -->
+
+#### Latest C++ SDK (Recommended)
+
+```cpp
+#include "crimson_mod_menu.hpp"
+#include <string>
+
+namespace {
+
+crimson::Setting<bool> g_enabled{true};
+crimson::Setting<float> g_scale{1.5f};
+crimson::App g_app("managed_starter", "Managed Starter", "1.0.0", "Example Author");
+crimson::ModRunner g_runner;
+
+using TickFn = void(*)(void*, float);
+TickFn g_orig_tick = nullptr;
+
+void DetourTick(void* self, float dt) {
+    if (g_enabled.Get() && g_app.IsEnabled()) {
+        // Apply gameplay logic safely.
+    }
+    if (g_orig_tick) g_orig_tick(self, dt);
+}
+
+void RunStarter(const std::atomic<bool>& stop_requested) {
+    g_app.Description("Managed starter mod using crimson::App.")
+         .LocalizedInfo("zho-cn", "Managed Starter Mod (ZH-CN)", "Uses crimson::App for automatic registration and persistence.")
+         .EnableLogging(5, CRIMSON_LOG_INFO)
+         .EnablePersistence();
+
+    auto sec = g_app.Tab("General", "General").Section("General", "General");
+    sec.Toggle("Enabled", "Enable feature", g_enabled)
+       .Description("Stored automatically by Crimson Mod Menu.")
+       .Radial()
+       .OnBoolChange([](bool on) {
+           g_app.LogInfo(on ? "Feature enabled" : "Feature disabled", "settings");
+       });
+    sec.Slider("Scale", "Scale", g_scale, 0.25f, 5.0f, 0.25f, "%.2fx");
+
+    if (!g_app.RequireAndStart(crimson::v1::kHostWaitDefault, &stop_requested)) return;
+
+    g_app.ScanAndHook("48 89 5C 24 ?? 57 48 83 EC 20", &DetourTick, &g_orig_tick, "starter_tick");
+    g_app.LogInfo("ManagedStarter ready", "lifecycle");
+}
+
+} // namespace
+
+BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID reserved) {
+    if (reason == DLL_PROCESS_ATTACH) {
+        g_runner.Attach(module, &RunStarter);
+    } else if (reason == DLL_PROCESS_DETACH) {
+        g_runner.Detach(reserved);
+        if (reserved == nullptr) g_app.Stop();
+    }
+    return TRUE;
+}
+```
+
+#### Legacy 1.1.0 C++ SDK
 
 ```cpp
 #include "crimson_mod_menu.hpp"
@@ -34,22 +97,17 @@ Start with this pattern for new mods. Host persistence eliminates manual INI fil
 class ManagedStarterMod {
 public:
     bool Start() {
-        // One connection covers registration, logging, persistence and hooks.
         if (!client_.Connect()) return false;
-
-        // Keep 5 rotated log files by default in host format.
         mod_.ConfigureLog(5, CRIMSON_LOG_INFO);
         mod_.LogInfo("Starting ManagedStarterMod", "lifecycle");
-
-        // Restore saved settings from host persistence before registering tabs.
         mod_.EnableHostPersistence();
+
         CrimsonSettingValue stored{};
         std::string text;
         if (mod_.GetStoredValue("General", "Enabled", stored, text) && stored.type == CRIMSON_VALUE_BOOL) {
             enabled_.store(stored.bool_val != 0);
         }
 
-        // Register supplies the ABI, the structure size and the mod identity.
         CrimsonModRegistration reg{};
         reg.fallback_name = "Managed Starter";
         reg.mod_version = "1.0.0";
@@ -58,79 +116,103 @@ public:
         reg.get_tabs = GetTabs;
         reg.get_tab_content = GetContent;
         reg.on_setting_changed = Changed;
-        if (!mod_.Register(reg)) {
-            mod_.LogError("Registration failed", "lifecycle");
-            return false;
-        }
-
-        CrimsonScanRequest scan{};
-        scan.struct_size = sizeof(scan);
-        scan.scope = CRIMSON_SCAN_SCOPE_EXECUTABLE;
-        scan.pattern_ida = "48 89 5C 24 ?? 57 48 83 EC 20";
-        scan.flags = CRIMSON_SCAN_REQUIRE_UNIQUE | CRIMSON_SCAN_REQUIRE_FUNCTION_START;
-
-        CrimsonHookRequest hook{};
-        hook.struct_size = sizeof(hook);
-        hook.hook_name = "starter_tick";
-        hook.detour = reinterpret_cast<void*>(&DetourTick);
-        hook.original_out = reinterpret_cast<void**>(&orig_tick_);
-        hook.flags = CRIMSON_HOOK_AUTO_DISABLE_WITH_MOD;
-
-        CrimsonScanResult scan_res{};
-        hook_ = mod_.ScanAndInstallHook(scan, hook, &scan_res);
-        if (!hook_) {
-            mod_.LogWarn("Optional tick signature did not match uniquely; running without hook", "hooks");
-        }
-        return true;
+        return mod_.Register(reg);
     }
 
     void Stop() {
-        mod_.LogInfo("Stopping ManagedStarterMod", "lifecycle");
-        // Unregister removes managed hooks and flushes managed logs cleanly.
         mod_.Unregister();
-        hook_ = 0;
     }
 
 private:
-    using TickFn = void(*)(void*, float);
-    static void DetourTick(void* self, float dt) {
-        if (enabled_.load()) {
-            // Apply gameplay logic safely.
-        }
-        orig_tick_(self, dt);
-    }
-
     static int GetTabs(const char*, CrimsonModTabList* out, void*) {
         static const CrimsonModTabDescriptor kTabs[] = { { "General", "General" } };
         out->tabs = kTabs;
         out->tab_count = 1;
         return 1;
     }
-
     static int GetContent(const char*, const char*, CrimsonModTabContent* out, void*) {
         static CrimsonModSettingItem items[1];
-        items[0] = crimson::Toggle("Enabled", "Enable feature", true, "Stored by the host under CrimsonModMenu\<mod_id>.");
+        items[0] = crimson::Toggle("Enabled", "Enable feature", true);
         items[0].current_value = crimson::Value(enabled_.load());
         static CrimsonModSection sections[] = { { "General", "General", items, 1 } };
         out->sections = sections;
         out->section_count = 1;
         return 1;
     }
-
     static void Changed(const char*, const char* item, const CrimsonSettingValue* val, void*) {
-        if (std::string_view(item) == "Enabled" && val && val->type == CRIMSON_VALUE_BOOL) {
+        if (item && std::string_view(item) == "Enabled" && val && val->type == CRIMSON_VALUE_BOOL) {
             enabled_.store(val->bool_val != 0);
-            static_cast<void>(val);
         }
     }
 
     crimson::Client client_;
     crimson::Mod mod_{client_, "managed_starter"};
-    CrimsonHookHandle hook_ = 0;
-    static inline TickFn orig_tick_ = nullptr;
     static inline std::atomic<bool> enabled_{true};
 };
 ```
+
+#### C API
+
+```c
+#include "crimson_mod_menu_api.h"
+#include "crimson_mod_menu_api_query.h"
+#include <string.h>
+
+static volatile long g_enabled = 1;
+
+static int GetTabsC(const char* lang, CrimsonModTabList* out, void* user) {
+    static const CrimsonModTabDescriptor kTabs[] = { { "General", "General" } };
+    (void)lang; (void)user;
+    out->tabs = kTabs;
+    out->tab_count = 1;
+    return 1;
+}
+
+static int GetContentC(const char* tab, const char* lang, CrimsonModTabContent* out, void* user) {
+    static CrimsonModSettingItem item;
+    static CrimsonModSection section;
+    (void)tab; (void)lang; (void)user;
+    memset(&item, 0, sizeof(item));
+    item.key = "Enabled";
+    item.title = "Enable feature";
+    item.control_type = CRIMSON_CONTROL_TOGGLE;
+    item.default_value.type = CRIMSON_VALUE_BOOL;
+    item.default_value.bool_val = 1;
+    item.current_value.type = CRIMSON_VALUE_BOOL;
+    item.current_value.bool_val = g_enabled ? 1 : 0;
+
+    memset(&section, 0, sizeof(section));
+    section.key = "General";
+    section.title = "General";
+    section.items = &item;
+    section.item_count = 1;
+    out->sections = &section;
+    out->section_count = 1;
+    return 1;
+}
+
+static void OnChangedC(const char* tab, const char* item, const CrimsonSettingValue* val, void* user) {
+    (void)tab; (void)user;
+    if (item && strcmp(item, "Enabled") == 0 && val && val->type == CRIMSON_VALUE_BOOL) {
+        g_enabled = val->bool_val ? 1 : 0;
+    }
+}
+
+int StartStarterC(const CrimsonModMenuApiV1* api) {
+    CrimsonModRegistration reg;
+    memset(&reg, 0, sizeof(reg));
+    reg.abi_version = CRIMSON_MOD_SETTINGS_ABI_VERSION;
+    reg.struct_size = sizeof(reg);
+    reg.mod_id = "managed_starter";
+    reg.fallback_name = "Managed Starter";
+    reg.get_tabs = GetTabsC;
+    reg.get_tab_content = GetContentC;
+    reg.on_setting_changed = OnChangedC;
+    return api && api->register_mod ? api->register_mod(&reg) : 0;
+}
+```
+
+<!-- sdk-tabs:end -->
 
 ## Example 1. Custom external INI workflow (for custom file formats)
 
