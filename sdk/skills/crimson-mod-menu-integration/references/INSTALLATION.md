@@ -1,18 +1,18 @@
-# Skill Installation & Probe Usage
+# Integration Prompt & Probe Usage
 
-## Installing the Skill
+## Using the Integration Prompt
 
-Copy the sdk/skills/crimson-mod-menu-integration folder from the Crimson Mod Menu repository into your AI coding assistant's skills directory:
+Download the sdk/skills/crimson-mod-menu-integration folder from the Crimson Mod Menu repository. Start a conversation in an AI coding assistant that can read the local Windows files you provide, add the target mod project and the downloaded integration folder to that conversation, then send this instruction:
 
-1. Claude Code: ~/.claude/skills/crimson-mod-menu-integration (user wide), or .claude/skills/crimson-mod-menu-integration inside a mod project.
-2. Codex: $CODEX_HOME/skills/crimson-mod-menu-integration (or ~/.codex/skills/crimson-mod-menu-integration when CODEX_HOME is unset).
-3. Antigravity & Gemini: ~/.gemini/antigravity/skills/crimson-mod-menu-integration (or .agent/skills/crimson-mod-menu-integration inside a workspace).
+```text
+Follow the Crimson Mod Menu integration instructions in:
+A:\path\to\Crimson-Mod-Menu\sdk\skills\crimson-mod-menu-integration\SKILL.md
+and:
+A:\path\to\Crimson-Mod-Menu\sdk\skills\crimson-mod-menu-integration\references\MIGRATION_GUIDE.md
+Integrate this mod with Crimson Mod Menu, validate it locally for Windows x64, and report any remaining runtime tests.
+```
 
-### Prompt Only Setup (Without Installing the Skill Folder)
-
-If your assistant or environment does not load skill folders, copy sdk/skills/crimson-mod-menu-integration/SKILL.md and sdk/skills/crimson-mod-menu-integration/references/MIGRATION_GUIDE.md into your system prompt, CLAUDE.md, AGENTS.md, or paste them directly at the start of your prompt alongside the target repository URL https://github.com/dofo7777/Crimson-Mod-Menu.
-
-Then open your mod project and invoke /crimson-mod-menu-integration (Claude Code) or $crimson-mod-menu-integration (Codex & Antigravity), or ask the assistant to follow the crimson-mod-menu-integration skill.
+Replace the Windows path with the location of your Crimson Mod Menu checkout. Ask the assistant to follow the prompt for every integration task in that conversation.
 
 ## Running the Local ABI Probe
 
