@@ -1,4 +1,4 @@
-﻿# API Quickstart
+# API Quickstart
 
 Crimson Mod Menu uses a C compatible function table alongside a header-only C++ SDK. New C++ mods should use the Latest C++ SDK (crimson::App, crimson::Setting, and crimson::ModRunner), which encapsulates memory safety, callback lifetime draining, thread synchronization, C++ exception containment, value clamping, host persistence, rotated logging, and multi-mod safe hooks automatically. Existing mods built on the Legacy 1.1.0 C++ SDK (crimson::Client and crimson::Mod) or the pure C API continue to work without modification.
 
@@ -6,23 +6,24 @@ For BSX Lua scripts, see [BSX Lua Integration](BSX-Lua.md) and [BSX Lua SDK](BSX
 
 The public SDK uses the MIT License. Independent mods keep their own license, including proprietary terms.
 
-## 0. Download and install the SDK
+## 0. Download & install the SDK from GitHub
 
-1. Obtain the five public header files from the Crimson Mod Menu release package or repository include folder:
-   1. crimson_mod_menu.hpp (header-only C++17+ SDK containing crimson::App, crimson::Setting, crimson::ModRunner, RAII wrappers, crimson::Client, and crimson::Mod)
-   2. crimson_mod_menu_api.h (C ABI v1 table CrimsonModMenuApiV1, registration descriptors, controls, logging, scanner, and hook contracts)
-   3. crimson_mod_menu_api_query.h (module lookup and CrimsonModMenu_GetApi query helpers)
-   4. crimson_mod_menu_enable_api.h (mod enable switch helpers)
-   5. crimson_mod_menu_version.h (host product version constants)
-2. Copy those headers into your mod project's include directory and add that directory to your compiler include path. Pure C projects omit crimson_mod_menu.hpp.
-3. Do not link against a .lib file. Your mod compiles as a Windows x64 .asi or .dll and resolves CrimsonModMenu.asi at runtime.
-4. For runtime testing, place CrimsonModMenu.asi and your built mod .asi in the game's bin64 folder.
+1. Clone the [Crimson Mod Menu GitHub repository](https://github.com/dofo7777/Crimson-Mod-Menu) or download the five header files directly from the [include folder on GitHub](https://github.com/dofo7777/Crimson-Mod-Menu/tree/master/include):
+   1. [crimson_mod_menu.hpp](https://github.com/dofo7777/Crimson-Mod-Menu/blob/master/include/crimson_mod_menu.hpp) (header-only C++17+ SDK containing crimson::App, crimson::Setting, crimson::ModRunner, RAII wrappers, crimson::Client, and crimson::Mod)
+   2. [crimson_mod_menu_api.h](https://github.com/dofo7777/Crimson-Mod-Menu/blob/master/include/crimson_mod_menu_api.h) (C ABI v1 table CrimsonModMenuApiV1, registration descriptors, controls, logging, scanner, and hook contracts)
+   3. [crimson_mod_menu_api_query.h](https://github.com/dofo7777/Crimson-Mod-Menu/blob/master/include/crimson_mod_menu_api_query.h) (module lookup and CrimsonModMenu_GetApi query helpers)
+   4. [crimson_mod_menu_enable_api.h](https://github.com/dofo7777/Crimson-Mod-Menu/blob/master/include/crimson_mod_menu_enable_api.h) (mod enable switch helpers)
+   5. [crimson_mod_menu_version.h](https://github.com/dofo7777/Crimson-Mod-Menu/blob/master/include/crimson_mod_menu_version.h) (host product version constants)
+2. Copy those downloaded files into your mod project's include folder (for example, your_mod\include) and add that folder to your compiler include path. Pure C projects omit crimson_mod_menu.hpp.
+3. Do not link against any .lib file. Your mod compiles as a Windows x64 .asi or .dll and resolves CrimsonModMenu.asi dynamically at runtime.
+4. For runtime testing, download CrimsonModMenu.asi from [GitHub Releases](https://github.com/dofo7777/Crimson-Mod-Menu/releases) or [Nexus Mods](https://www.nexusmods.com/crimsondesert/mods/4701), and place both CrimsonModMenu.asi and your built mod .asi inside Crimson Desert\bin64.
+5. Complete minimal starter project files are available in the [starter_mod folder on GitHub](https://github.com/dofo7777/Crimson-Mod-Menu/tree/master/examples/cpp/starter_mod).
 
-| Build target | Language standard | Required header | Runtime dependency |
+| Build target | Language standard | Required files from include folder | Runtime dependency |
 | --- | --- | --- | --- |
-| Latest C++ SDK (Recommended) | C++17 or C++20, Windows x64 | crimson_mod_menu.hpp | CrimsonModMenu.asi |
-| Legacy 1.1.0 C++ SDK | C++17 or C++20, Windows x64 | crimson_mod_menu.hpp | CrimsonModMenu.asi |
-| Pure C API | C11 or newer, Windows x64 | crimson_mod_menu_api.h | CrimsonModMenu.asi |
+| Latest C++ SDK (Recommended) | C++17 or C++20, Windows x64 | crimson_mod_menu.hpp plus the 4 .h headers | CrimsonModMenu.asi |
+| Legacy 1.1.0 C++ SDK | C++17 or C++20, Windows x64 | crimson_mod_menu.hpp plus the 4 .h headers | CrimsonModMenu.asi |
+| Pure C API | C11 or newer, Windows x64 | 4 .h headers (no .hpp required) | CrimsonModMenu.asi |
 
 ## 1. Connect, configure services, and register
 

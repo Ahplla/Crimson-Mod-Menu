@@ -2,9 +2,9 @@
 
 The Crimson Mod Menu Lua SDK wraps ordinary bsx.ui.mcm configuration, value validation, failure reporting and owned resource cleanup. It works in BSX independently of Crimson Mod Menu. The [BSX Lua integration](BSX-Lua.md) presents its standard panels automatically when the preview menu is installed.
 
-## Installing the module
+## Downloading & installing the module from GitHub
 
-Place crimson_menu.lua in the script's lib folder and load it with require("lib.crimson_menu"). BSX supports modules within the script folder; no FFI is needed. Include the module when approving a Changes script, because its static files contribute to the approval digest. Select Lua API 4 or newer and declare the capabilities used by the mod.
+Download [crimson_menu.lua](https://github.com/dofo7777/Crimson-Mod-Menu/blob/master/sdk/bsx_lua/crimson_menu.lua) directly from the [sdk bsx_lua folder on GitHub](https://github.com/dofo7777/Crimson-Mod-Menu/tree/master/sdk/bsx_lua) (inside the [Crimson Mod Menu GitHub repository](https://github.com/dofo7777/Crimson-Mod-Menu)). Place crimson_menu.lua inside your BSX script's lib folder and load it with require("lib.crimson_menu"). A complete working damage multiplier mod is available in the [damage_multiplier folder on GitHub](https://github.com/dofo7777/Crimson-Mod-Menu/tree/master/examples/bsx_lua/damage_multiplier). BSX supports modules within the script folder; no FFI is needed. Include the module when approving a Changes script, because its static files contribute to the approval digest. Select Lua API 4 or newer and declare the capabilities used by the mod.
 
 ## Menu options
 

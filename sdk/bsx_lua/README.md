@@ -1,6 +1,6 @@
 # Crimson Mod Menu Lua SDK
 
-Copy crimson_menu.lua into your BSX Lua script's lib folder, then use require("lib.crimson_menu"). This independent MIT module wraps standard BSX MCM, validation, error reporting and cleanup. Existing MCM scripts also work with the native adapter without adopting it.
+Download `crimson_menu.lua` from the `sdk/bsx_lua/` folder on GitHub (https://github.com/dofo7777/Crimson-Mod-Menu/tree/master/sdk/bsx_lua) and copy it into your BSX Lua script's `lib/` folder, then load it with `require("lib.crimson_menu")`. This independent MIT module wraps standard BSX MCM, validation, error reporting and cleanup. Existing MCM scripts also work with the native adapter without adopting it.
 
 The [SDK guide](../../wiki/BSX-Lua-SDK.md) documents options, methods and a complete usage example. The [integration guide](../../wiki/BSX-Lua.md) explains compatibility and limitations.
 
