@@ -13,6 +13,8 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <mutex>
+#include <unordered_map>
 #include <vector>
 
 namespace cmm {
@@ -51,6 +53,49 @@ int AtlasResourceId(AtlasId id) {
     const auto index = static_cast<std::size_t>(id);
     return index < kAtlasResourceIdCount ? kAtlasResourceIds[index] : 0;
 }
+
+// 已解码的预乘 BGRA WebP 图集缓存：跨渲染目标重建保留，避免重绑时重复 CPU 解码
+// Decoded premultiplied-BGRA WebP atlas cache: retained across render-target rebuilds to avoid repeated CPU decoding on rebinds
+struct DecodedWebpCache {
+    std::mutex mutex;
+    std::unordered_map<int, ui::UiTexturePixels> atlases;
+};
+
+DecodedWebpCache& WebpCache() {
+    static auto* cache = new DecodedWebpCache;
+    return *cache;
+}
+
+bool DecodeAndCacheWebpResource(HMODULE mod, int resourceId, ui::UiTexturePixels* outPixels) {
+    {
+        auto& cache = WebpCache();
+        std::lock_guard<std::mutex> lock(cache.mutex);
+        if (const auto it = cache.atlases.find(resourceId); it != cache.atlases.end()) {
+            if (outPixels) *outPixels = it->second;
+            return true;
+        }
+    }
+    const HRSRC hRes = FindResourceW(mod, MAKEINTRESOURCEW(resourceId), RT_RCDATA);
+    if (!hRes) return false;
+    const HGLOBAL hLoaded = LoadResource(mod, hRes);
+    if (!hLoaded) return false;
+    const DWORD size = SizeofResource(mod, hRes);
+    const void* pData = LockResource(hLoaded);
+    if (!pData || size == 0 || !ui::IsWebpImage(pData, size)) return false;
+    ui::UiTexturePixels decoded;
+    if (!ui::DecodeWebpBgra(pData, size, decoded.width, decoded.height, decoded.bgra) ||
+        !decoded.width || !decoded.height) {
+        return false;
+    }
+    ui::PremultiplyBgra(decoded.bgra);
+    {
+        auto& cache = WebpCache();
+        std::lock_guard<std::mutex> lock(cache.mutex);
+        cache.atlases.try_emplace(resourceId, decoded);
+    }
+    if (outPixels) *outPixels = std::move(decoded);
+    return true;
+}
 }
 
 // 单例访问
@@ -58,6 +103,23 @@ int AtlasResourceId(AtlasId id) {
 OverlayAssets& OverlayAssets::Instance() {
     static auto* s_instance = new OverlayAssets;
     return *s_instance;
+}
+
+// 在后台线程预先解码全部内嵌 WebP 图集，避免首次打开或重绑时在 Present 线程解码
+// Pre-decode all embedded WebP atlases on a background thread so first open or rebinds never decode on the Present thread
+void OverlayAssets::PrewarmWebpResources(HMODULE module) {
+    HMODULE mod = module;
+    if (!mod) {
+        GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            reinterpret_cast<LPCWSTR>(&OverlayAssets::Instance),
+            &mod
+        );
+    }
+    if (!mod) return;
+    for (int resourceId : kAtlasResourceIds) {
+        (void)DecodeAndCacheWebpResource(mod, resourceId, nullptr);
+    }
 }
 
 // 从模块 RCDATA 资源加载图片并解码为 D2D 位图（WIC 管线：内存流、解码器、32bppPBGRA 转换、D2D 位图）
@@ -108,26 +170,24 @@ ID2D1Bitmap* OverlayAssets::LoadBitmapFromResource(ID2D1RenderTarget* dc, HMODUL
         return nullptr;
     }
 
-    // 内嵌素材为 WebP（WIC 不识该格式），直接由 libwebp 解成预乘 BGRA 后建位图。
-    // Embedded assets are WebP (WIC cannot read it): decode with libwebp into premultiplied BGRA, then build the bitmap.
+    // 内嵌素材为 WebP（WIC 不识该格式），优先复用预解码缓存，未命中时由 libwebp 解成预乘 BGRA 并缓存。
+    // Embedded assets are WebP (WIC cannot read it): reuse the pre-decoded cache when available, otherwise decode with libwebp into premultiplied BGRA and cache it.
     if (ui::IsWebpImage(pData, size)) {
-        std::uint32_t width = 0;
-        std::uint32_t height = 0;
-        std::vector<std::uint8_t> pixels;
-        if (!ui::DecodeWebpBgra(pData, size, width, height, pixels) || !width || !height) {
+        ui::UiTexturePixels cached;
+        if (!DecodeAndCacheWebpResource(mod, resourceId, &cached) || !cached.width || !cached.height) {
             LogWarn("WebP decode failed for resource %d", resourceId);
             return nullptr;
         }
-        ui::PremultiplyBgra(pixels);
         const auto props = D2D1::BitmapProperties(
             D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
         ID2D1Bitmap* bitmap = nullptr;
-        const HRESULT webpResult = dc->CreateBitmap(D2D1::SizeU(width, height), pixels.data(), width * 4, props, &bitmap);
+        const HRESULT webpResult = dc->CreateBitmap(D2D1::SizeU(cached.width, cached.height),
+                                                    cached.bgra.data(), cached.width * 4, props, &bitmap);
         if (FAILED(webpResult) || !bitmap) {
             LogWarn("CreateBitmap from WebP failed: 0x%08X", webpResult);
             return nullptr;
         }
-        LogInfo("Loaded atlas resource %d successfully (%ux%u, webp)", resourceId, width, height);
+        LogInfo("Loaded atlas resource %d successfully (%ux%u, webp)", resourceId, cached.width, cached.height);
         return bitmap;
     }
 

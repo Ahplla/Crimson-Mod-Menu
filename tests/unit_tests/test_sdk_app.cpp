@@ -47,7 +47,7 @@ int TestSdkApp() {
     int resets = 0;
 
     {
-        crimson::App app("sdk_app_test", "SDK App Test", "1.2.0", "Test Author");
+        crimson::App app("sdk_app_test", "SDK App Test", "1.3.0", "Test Author");
         app.Description("English description")
            .LocalizedInfo("zho-cn", "SDK 应用测试", "中文描述")
            .Homepage("https://example.com/", "Home", "English summary")
@@ -244,7 +244,7 @@ int TestSdkApp() {
         std::string restored_label = "Alpha";
         CrimsonColorRGBA restored_tint{10, 20, 30, 255};
 
-        crimson::App app2("sdk_app_test", "SDK App Test", "1.2.0", "Test Author");
+        crimson::App app2("sdk_app_test", "SDK App Test", "1.3.0", "Test Author");
         app2.EnablePersistence();
         auto sec2 = app2.Tab("General", "General").Section("Main", "Main");
         sec2.Toggle("Enabled", "Enable", restored_enabled);

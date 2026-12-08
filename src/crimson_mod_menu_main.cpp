@@ -2098,14 +2098,16 @@ void RegisterMenu() {
         cmm::ChartStore::Instance().Push(kSelfModId, "Diagnostics", key, 0, milliseconds);
     });
 
-    // 占用曲线的采样：只在菜单打开且诊断页可见时按秒推送内存/显存与 CPU/GPU，其余时间不读性能计数器。
-    // Usage curve sampling: memory/VRAM and CPU/GPU are pushed once per second only while the menu is open on the
-    // diagnostics page, so the performance counters stay idle the rest of the time.
+    // 占用曲线的采样：只在菜单打开且诊断页可见时按秒触发后台异步采样并读取缓存推送，绝不在渲染线程阻塞执行 PDH 查询。
+    // Usage curve sampling: only while the menu is open on the diagnostics page, trigger async background sampling and push cached snapshots so the render thread never blocks on PDH queries.
     cmm::Diagnostics::Instance().SetUsageSink([] {
         if (!cmm::Overlay::Instance().IsOpen() ||
             !cmm::ModRegistry::Instance().IsTabVisible(kSelfModId, "Diagnostics")) return;
+        cmm::RequestLiveMetricsSample();
+        cmm::LiveMemoryUsage memory{};
+        cmm::LiveUsage usage{};
+        if (!cmm::ReadCachedLiveMetrics(&memory, &usage)) return;
         auto& charts = cmm::ChartStore::Instance();
-        const auto& memory = cmm::GetLiveMemoryUsage();
         // 图表轴为 GiB，因此 MiB 读数在这里换算，避免把大数字塞进曲线标签。
         // The chart axis is GiB, so MiB readings are converted here instead of pushing huge numbers into the labels.
         constexpr float kMibPerGib = 1024.0f;
@@ -2117,7 +2119,6 @@ void RegisterMenu() {
                     static_cast<float>(memory.process_ram_used_mib) / kMibPerGib);
         charts.Push(kSelfModId, "Diagnostics", "Diagnostics.MemoryChart", 3,
                     static_cast<float>(memory.process_vram_used_mib) / kMibPerGib);
-        const auto& usage = cmm::GetLiveUsage();
         if (usage.cpu_available)
             charts.Push(kSelfModId, "Diagnostics", "Diagnostics.UsageChart", 0, usage.cpu_percent);
         if (usage.gpu_available)

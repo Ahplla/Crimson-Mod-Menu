@@ -2,6 +2,7 @@
 #include "cmm_font_loader.h"
 #include "cmm_key_icons.h"
 #include "cmm_overlay_input.h"
+#include "cmm_overlay_assets.h"
 #include "cmm_overlay_renderer.h"
 #include "hook/cmm_dxgi_present_hook.h"
 #include "hook/cmm_function_hooks.h"
@@ -10,6 +11,7 @@
 #include "../bridge/cmm_i18n.h"
 #include "../core/cmm_log.h"
 #include "../core/cmm_diagnostics.h"
+#include "../core/cmm_environment.h"
 #include "audio/cmm_ui_audio.h"
 #include "core/cmm_game_session.h"
 
@@ -131,6 +133,11 @@ DWORD WINAPI Overlay::WorkerThreadEntry(void* param) {
 // 后台线程主循环：监听游戏选项目录文件变更（零轮询热同步语言），并维护后加载的 Streamline 与游戏窗口句柄
 // Background loop: watches the game option directory for file-change events (zero-poll language sync) and maintains late-loaded Streamline & game window handle
 void Overlay::WorkerLoop() {
+    // 后台线程预热共享渲染工厂、合成着色器与静态环境快照，避免首次打开菜单或诊断页时卡顿
+    // Prewarm shared render factories, composite shaders and static environment snapshot on the worker thread to prevent first-open hitches
+    if (!m_useComposition) hook::DxgiPresentHookEngine::Instance().Prewarm();
+    OverlayAssets::Instance().PrewarmWebpResources(m_selfModule);
+    (void)GetEnvironmentSnapshot();
     InitializeGameSession();
     HANDLE dirWatch = INVALID_HANDLE_VALUE;
     const std::wstring optDir = I18nManager::ResolveGameOptionDirectory();
@@ -169,6 +176,7 @@ void Overlay::WorkerLoop() {
         }
         if (m_useComposition) m_composition.Tick();
         else hook::DxgiPresentHookEngine::Instance().PollLateLoadedStreamline();
+        OverlayInput::Instance().PollLateLoadedInputHooks();
         HWND captured = m_useComposition ? m_composition.GameWindow() : hook::DxgiPresentHookEngine::Instance().GetCapturedGameWindow();
         if (captured && IsWindow(captured)) {
             m_gameWindow.store(captured, std::memory_order_release);
@@ -210,7 +218,12 @@ bool Overlay::Start(HMODULE selfModule) {
             m_gameWindow.store(gameHwnd, std::memory_order_release);
             OverlayInput::Instance().AttachToWindow(gameHwnd);
         }
-        if (m_openRequested.exchange(false, std::memory_order_acq_rel) && !IsOpen()) Open();
+        // 仅当可见游戏窗口已附加且交换链钩子可呈现时才允许打开菜单，防止启动过早打开导致输入被吞而菜单无法绘制
+        // Allow opening only after a visible game window is attached and swap-chain hooks can render, preventing early-boot opens from swallowing input without rendering
+        const bool readyToOpen = gameHwnd && IsWindow(gameHwnd) && IsWindowVisible(gameHwnd) && !IsIconic(gameHwnd) &&
+            (m_useComposition || hook::DxgiPresentHookEngine::Instance().IsSwapChainHooked()) &&
+            OverlayInput::Instance().GetAttachedWindow() == gameHwnd;
+        if (readyToOpen && m_openRequested.exchange(false, std::memory_order_acq_rel) && !IsOpen()) Open();
         PrepareDialogs();
         OverlayInput::Instance().UpdateFrame();
         // 诊断页占用曲线：每秒一次，页面不可见时回调自行跳过，不进入采样。
@@ -220,32 +233,35 @@ bool Overlay::Start(HMODULE selfModule) {
             !OverlayRenderer::Instance().Controller().HasDialogVisual() && !IsRadialVisible()) {
             const ULONGLONG now = GetTickCount64();
             if (m_radialHoldPending) {
-                if (m_radialOpenHold.Update(OverlayInput::Instance().IsRadialTriggerHeld(), false, now, 300)) {
+                if (readyToOpen && m_radialOpenHold.Update(OverlayInput::Instance().IsRadialTriggerHeld(), false, now, 300)) {
                     m_radialHoldPending = false;
                     m_radialPromptDisappearTick = 0;
                     OpenRadial();
-                } else if (!m_radialOpenHold.running) {
+                } else if (!readyToOpen || !m_radialOpenHold.running) {
+                    m_radialOpenHold.Cancel();
                     m_radialHoldPending = false;
-                    m_radialPromptDisappearTick = now;
+                    m_radialPromptDisappearTick = readyToOpen ? now : 0;
                 }
             } else {
                 const auto acts = OverlayInput::Instance().ConsumePendingActions();
-                for (OverlayAction a : acts) {
-                    // 关闭后 200ms 内忽略残余 ToggleOpen，防止刚关又弹回。
-                    // Ignore residual ToggleOpen within 200 ms after closing to prevent close-then-reopen bounce.
-                    if (a == OverlayAction::ToggleOpen && (now - m_lastToggleTick >= 200)) {
-                        Open();
-                        break;
-                    }
-                    // 轮盘只在完整菜单关闭、游戏窗口在前台时由触发键长按打开（前台已在输入采样中检查）。
-                    // The radial opens from holding its trigger only while the full menu is closed and the game is foreground (checked during input sampling).
-                    if (a == OverlayAction::RadialTrigger) {
-                        m_radialHoldPending = true;
-                        m_radialPromptAppearTick = now;
-                        m_radialPromptDisappearTick = 0;
-                        m_radialOpenHold.Cancel();
-                        m_radialOpenHold.Update(true, true, now, 300);
-                        break;
+                if (readyToOpen) {
+                    for (OverlayAction a : acts) {
+                        // 关闭后 200ms 内忽略残余 ToggleOpen，防止刚关又弹回。
+                        // Ignore residual ToggleOpen within 200 ms after closing to prevent close-then-reopen bounce.
+                        if (a == OverlayAction::ToggleOpen && (now - m_lastToggleTick >= 200)) {
+                            Open();
+                            break;
+                        }
+                        // 轮盘只在完整菜单关闭、游戏窗口在前台时由触发键长按打开（前台已在输入采样中检查）。
+                        // The radial opens from holding its trigger only while the full menu is closed and the game is foreground (checked during input sampling).
+                        if (a == OverlayAction::RadialTrigger) {
+                            m_radialHoldPending = true;
+                            m_radialPromptAppearTick = now;
+                            m_radialPromptDisappearTick = 0;
+                            m_radialOpenHold.Cancel();
+                            m_radialOpenHold.Update(true, true, now, 300);
+                            break;
+                        }
                     }
                 }
             }

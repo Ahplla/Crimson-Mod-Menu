@@ -212,6 +212,9 @@ static_assert(std::size(kXInputDlls) == XInputTrampolineTable::kSlots);
 // Mutex guarding g_xinputModuleHooks plus the list of hooked modules (install/uninstall only; the hook call path never takes it)
 std::mutex g_xinputHookMutex;
 std::vector<XInputModuleHook> g_xinputModuleHooks;
+// 已尝试安装过内联钩子的模块句柄快照，避免打开菜单时每帧加锁检查
+// Snapshot of module handles already processed for inline hooks so open-menu frames avoid locking every frame
+std::array<std::atomic<HMODULE>, XInputTrampolineTable::kSlots> g_xinputObservedHandles{};
 // 逐模块跳板与在途计数；未连接槽的降频轮询门
 // Per-module trampolines with in-flight counting; poll gate for disconnected slots
 XInputTrampolineTable g_xinputTrampolines;
@@ -293,6 +296,9 @@ void InstallXInputInlineHooks() {
             cmm::LogInfo("Installed XInput inline hooks on %ls (state=%d, stateEx=%d)",
                          dllName, pState != nullptr ? 1 : 0, (pStateEx && pStateEx != pState) ? 1 : 0);
         }
+        // 无论安装成功与否都记录该模块句柄，避免失败槽位在后续轮询中重复触发 MinHook 扫描
+        // Record the module handle regardless of install outcome so a failing slot never retries MinHook scans repeatedly
+        g_xinputObservedHandles[slot].store(mod, std::memory_order_release);
     }
 }
 
@@ -323,6 +329,7 @@ void UninstallXInputInlineHooks() {
     }
     if (!toRemove.empty() && !cmm::hook::RemoveFunctionHooks(toRemove)) return;
     std::erase_if(g_xinputModuleHooks, [](const XInputModuleHook& h) { return !h.retired; });
+    for (auto& observed : g_xinputObservedHandles) observed.store(nullptr, std::memory_order_release);
 }
 
 // 读取真实手柄状态（绕过我们自己的 Hook，供菜单内部使用）；未连接的槽每秒只重试一次
@@ -2646,15 +2653,24 @@ void OverlayInput::UpdateCursorFallback() {
     }
 }
 
+void OverlayInput::PollLateLoadedInputHooks() {
+    if (m_shuttingDown.load(std::memory_order_acquire)) return;
+    if (!m_attachedHwnd.load(std::memory_order_acquire)) return;
+    bool needsInstall = false;
+    for (std::size_t slot = 0; slot < std::size(kXInputDlls); ++slot) {
+        if (HMODULE mod = GetModuleHandleW(kXInputDlls[slot]);
+            mod && mod != g_xinputObservedHandles[slot].load(std::memory_order_acquire)) {
+            needsInstall = true;
+            break;
+        }
+    }
+    if (needsInstall) InstallXInputInlineHooks();
+}
+
 // 每帧轮询手柄：菜单内把输入翻译成菜单动作，菜单外只响应开关组合键
 // Poll the gamepad every frame: translate input into menu actions while the menu is open, only watch the toggle combo while closed
 void OverlayInput::UpdateGamepad() {
     if (m_virtualGamepadActive) return;
-    if (m_menuOpen.load(std::memory_order_acquire)) {
-        // 菜单打开时确保 XInput 内联 Hook 在位
-        // Ensure the XInput inline hooks are in place while the menu is open
-        InstallXInputInlineHooks();
-    }
     XINPUT_STATE state{};
     DWORD dwResult = ERROR_DEVICE_NOT_CONNECTED;
     // XInput 最多支持 4 个用户

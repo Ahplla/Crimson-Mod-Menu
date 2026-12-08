@@ -222,6 +222,9 @@ public:
     // 恢复原 WndProc 并解除子类化
     // Restore the original WndProc and remove the subclass
     void DetachFromWindow();
+    // 在后台线程检查并补装后加载的 XInput 内联钩子，避免在 Present 渲染线程触发 MinHook 扫描
+    // Poll and install late-loaded XInput inline hooks on a background thread so MinHook scans never stall the Present render thread
+    void PollLateLoadedInputHooks();
     bool IsSafeToUnload();
     // 关闭开始后拒绝 AttachToWindow（Present 线程仍可能每帧请求附加）
     // Refuse AttachToWindow once shutdown has started (the Present thread may still request an attach every frame)
