@@ -2,7 +2,7 @@
 
 #include "cmm_dcomp_render_target.h"
 #include "cmm_overlay_input.h"
-#include "hook/cmm_dxgi_present_hook.h"
+#include "cmm_overlay_renderer.h"
 
 #include <d2d1_1.h>
 #include <d3d11.h>
@@ -21,7 +21,7 @@ namespace {
 
 using Microsoft::WRL::ComPtr;
 
-constexpr wchar_t kOverlayHostClassName[] = L"CrimsonRoute.IndependentOverlayHost";
+constexpr wchar_t kOverlayHostClassName[] = L"CrimsonModMenu.IndependentOverlayHost";
 
 template <typename Interface>
 void ReleaseOverlayCom(Interface** value) {
@@ -44,6 +44,38 @@ bool RectVisible(HWND game) {
     RECT client{};
     return game && IsWindow(game) && IsWindowVisible(game) && !IsIconic(game) &&
            GetClientRect(game, &client) && client.right > 0 && client.bottom > 0;
+}
+
+bool InvokeCompositionRender(const hook::PresentRenderCallback& render, ID2D1DeviceContext* dc,
+                             UINT width, UINT height) {
+    __try {
+        render(dc, static_cast<float>(width), static_cast<float>(height));
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+HWND FindGameWindow() {
+    struct Candidate { HWND window{}; std::int64_t area{}; } best;
+    EnumWindows([](HWND window, LPARAM data) -> BOOL {
+        DWORD pid = 0;
+        GetWindowThreadProcessId(window, &pid);
+        if (pid != GetCurrentProcessId() || GetWindow(window, GW_OWNER) ||
+            (GetWindowLongPtrW(window, GWL_EXSTYLE) & (WS_EX_TOOLWINDOW | WS_EX_LAYERED)) ||
+            !RectVisible(window)) return TRUE;
+        wchar_t className[256]{};
+        GetClassNameW(window, className, 256);
+        if (!_wcsicmp(className, L"ConsoleWindowClass") || !_wcsicmp(className, L"TransmogOverlay"))
+            return TRUE;
+        RECT client{};
+        if (!GetClientRect(window, &client)) return TRUE;
+        auto& best = *reinterpret_cast<Candidate*>(data);
+        auto area = std::int64_t(client.right) * client.bottom;
+        if (area > best.area) best = {window, area};
+        return TRUE;
+    }, reinterpret_cast<LPARAM>(&best));
+    return best.window;
 }
 
 } // namespace
@@ -82,6 +114,7 @@ struct DcompBackend::Impl {
     ComPtr<IDCompositionTarget> compositionTarget;
     ComPtr<IDCompositionVisual2> compositionVisual;
     ComPtr<IDCompositionSurface> compositionSurface;
+    bool rendererReady = false;
     bool surfaceHasContent = false;
     bool clearAfterResize = false;
 
@@ -96,6 +129,8 @@ struct DcompBackend::Impl {
     // 按 CR 的后端销毁顺序释放 DComp、D2D 与 D3D11 设备。
     // Release DComp, D2D and D3D11 devices in the Crimson Route backend teardown order.
     void ReleaseDeviceOnly() {
+        if (rendererReady) OverlayRenderer::Instance().Release();
+        rendererReady = false;
         cr_output::ClearDcompTarget();
         if (d2dContext) {
             d2dContext->SetTarget(nullptr);
@@ -276,6 +311,11 @@ struct DcompBackend::Impl {
             ReleaseDeviceOnly();
             return false;
         }
+        rendererReady = OverlayRenderer::Instance().Initialize(d2dContext.Get(), writeFactory.Get(), module);
+        if (!rendererReady) {
+            ReleaseDeviceOnly();
+            return false;
+        }
         ++generation;
         if (generation == 0) ++generation;
         published.generation.store(generation, std::memory_order_release);
@@ -287,16 +327,17 @@ struct DcompBackend::Impl {
 
     // 在 DComp surface 的 BeginDraw 与 EndDraw 之间桥接 CMM 绘制回调。
     // Bridge the CMM draw callback between the DComp surface BeginDraw and EndDraw calls.
-    bool Render(HWND gameWindow, UINT requestedWidth, UINT requestedHeight) {
+    bool Render(HWND gameWindow, UINT requestedWidth, UINT requestedHeight, bool shouldDraw) {
+        const bool resize = width != requestedWidth || height != requestedHeight;
         if (!EnsureWindow(gameWindow, static_cast<int>(requestedWidth),
                           static_cast<int>(requestedHeight))) {
             return false;
         }
-        if ((width != requestedWidth || height != requestedHeight) &&
+        if (resize &&
             !CreateSurface(requestedWidth, requestedHeight)) {
             return false;
         }
-        if (!surfaceHasContent && !clearAfterResize) return true;
+        if (!shouldDraw && !surfaceHasContent && !clearAfterResize) return true;
         ID2D1DeviceContext* updateContext = nullptr;
         POINT offset{};
         HRESULT result = compositionSurface->BeginDraw(
@@ -313,32 +354,42 @@ struct DcompBackend::Impl {
             updateContext = nullptr;
             return endResult;
         };
-        cr_output::PublishDcompTarget(
-            updateContext, writeFactory.Get(), window,
-            published.generation.load(std::memory_order_acquire));
-        updateContext->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-        updateContext->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
-        updateContext->SetTransform(D2D1::Matrix3x2F::Translation(
-            static_cast<float>(offset.x), static_cast<float>(offset.y)));
         updateContext->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
-        bool keepOpen = true;
         bool painted = true;
-        if (render) {
-            __try {
-                keepOpen = render(updateContext, static_cast<float>(requestedWidth),
-                                  static_cast<float>(requestedHeight));
-            } __except (EXCEPTION_EXECUTE_HANDLER) {
-                painted = false;
+        if (shouldDraw && render) {
+            // CMM and SDK consumers set absolute transforms. Apply a surface atlas
+            // offset after their drawing so their coordinates stay window-relative.
+            const bool translated = offset.x != 0 || offset.y != 0;
+            ComPtr<ID2D1CommandList> commands;
+            auto* dc = translated ? d2dContext.Get() : updateContext;
+            if (translated) {
+                painted = SUCCEEDED(dc->CreateCommandList(&commands));
+                if (painted) {
+                    dc->SetTarget(commands.Get());
+                    dc->BeginDraw();
+                }
+            }
+            if (painted) {
+                cr_output::PublishDcompTarget(dc, writeFactory.Get(), window,
+                    published.generation.load(std::memory_order_acquire));
+                dc->SetTransform(D2D1::Matrix3x2F::Identity());
+                dc->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                dc->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+                painted = InvokeCompositionRender(render, dc, requestedWidth, requestedHeight);
+                if (translated) {
+                    const HRESULT draw = dc->EndDraw();
+                    dc->SetTarget(nullptr);
+                    painted = painted && SUCCEEDED(draw) && SUCCEEDED(commands->Close());
+                    if (painted) {
+                        updateContext->SetTransform(D2D1::Matrix3x2F::Translation(
+                            static_cast<float>(offset.x), static_cast<float>(offset.y)));
+                        updateContext->DrawImage(commands.Get());
+                    }
+                }
             }
         }
         result = endDraw();
-        if (!painted) {
-            cr_output::ClearDcompTarget();
-            return false;
-        }
-        // 菜单关闭由 Overlay 的既有回调处理，DComp 后端只绘制现有菜单状态。
-        // Existing Overlay callbacks handle menu closure; this DComp backend only draws the current menu state.
-        (void)keepOpen;
+        if (!painted) return false;
         if (FAILED(result)) {
             cr_output::ClearDcompTarget();
             if (result == D2DERR_RECREATE_TARGET) {
@@ -351,7 +402,7 @@ struct DcompBackend::Impl {
             cr_output::ClearDcompTarget();
             return false;
         }
-        surfaceHasContent = true;
+        surfaceHasContent = shouldDraw;
         clearAfterResize = false;
         return true;
     }
@@ -385,11 +436,19 @@ void DcompBackend::Configure(HMODULE module, std::function<bool(HWND)> prepare,
 
 void DcompBackend::Tick() {
     auto& impl = *m_impl;
+    MSG message{};
+    while (impl.window && PeekMessageW(&message, impl.window, 0, 0, PM_REMOVE)) {
+        TranslateMessage(&message);
+        DispatchMessageW(&message);
+    }
     const ULONGLONG now = GetTickCount64();
     if (!impl.game || !IsWindow(impl.game) || !RectVisible(impl.game)) {
+        OverlayInput::Instance().SetMenuOpen(false);
         if (now < impl.nextDiscovery) return;
         impl.nextDiscovery = now + 250;
-        impl.game = hook::DxgiPresentHookEngine::Instance().GetCapturedGameWindow();
+        const HWND candidate = FindGameWindow();
+        if (candidate != impl.game) impl.Release();
+        impl.game = candidate;
         if (!RectVisible(impl.game)) {
             impl.game = nullptr;
             impl.published.gameWindow.store(nullptr, std::memory_order_release);
@@ -398,7 +457,6 @@ void DcompBackend::Tick() {
         impl.published.gameWindow.store(impl.game, std::memory_order_release);
     }
     if (now < impl.retryAfter) return;
-    const bool shouldDraw = impl.prepare ? impl.prepare(impl.game) : false;
     RECT client{};
     if (!GetClientRect(impl.game, &client) || client.right <= 0 || client.bottom <= 0)
         return;
@@ -413,9 +471,11 @@ void DcompBackend::Tick() {
         impl.retryAfter = now + 1000;
         return;
     }
-    if (shouldDraw &&
-        !impl.Render(impl.game, static_cast<UINT>(client.right),
-                     static_cast<UINT>(client.bottom))) {
+    const bool shouldDraw = impl.prepare && impl.prepare(impl.game);
+    if (!impl.Render(impl.game, static_cast<UINT>(client.right),
+                     static_cast<UINT>(client.bottom), shouldDraw)) {
+        OverlayInput::Instance().SetMenuOpen(false);
+        impl.Release();
         impl.retryAfter = now + 250;
     }
 }
