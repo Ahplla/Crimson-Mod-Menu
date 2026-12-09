@@ -867,14 +867,16 @@ bool PresentBackend::RecordD3D12Output(
                           static_cast<LONG>(m_height)};
     const auto* clips = &output.visibleBounds;
     constexpr std::size_t clipCount = 1;
+    // Upload preserves window coordinates. The clip restricts drawing only.
+    constexpr bool sourceScreenAligned = true;
     const bool mainDrawn = directSrgb
         ? output.native.RecordRegionsDirectSrgb(
               list, frame, 0, srgbRtv, static_cast<int>(m_width),
-              static_cast<int>(m_height), clips, clipCount, color, false, false)
+              static_cast<int>(m_height), clips, clipCount, color, false, sourceScreenAligned)
         : output.native.RecordRegions(
               list, frame, 0, target, rtv,
               static_cast<int>(m_width), static_cast<int>(m_height),
-              clips, clipCount, color, false, false);
+              clips, clipCount, color, false, sourceScreenAligned);
     if (!mainDrawn) return false;
     if (output.preparedNavigationRevision != 0) {
         const bool navigationDrawn = directSrgb
