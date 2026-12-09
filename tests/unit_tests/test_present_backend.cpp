@@ -1,10 +1,12 @@
 #include "overlay/hook/cmm_present_backend.h"
+#include "overlay/cmm_overlay_renderer.h"
 
 #include <d3d12.h>
 #include <dxgi1_4.h>
 #include <wrl/client.h>
 
 #include <cstdio>
+#include <utility>
 
 #define BACKEND_EXPECT(condition) do { if (!(condition)) { \
     std::fprintf(stderr, "Present backend lifetime failed: %s (%d)\n", #condition, __LINE__); return 1; \
@@ -42,10 +44,96 @@ HRESULT CreateChain(IDXGIFactory4* factory, ID3D12CommandQueue* queue, HWND hwnd
     return hr;
 }
 
+int VerifyRoutePixels(ID3D12Device* device, ID3D12CommandQueue* queue, IDXGISwapChain* chain,
+                      cmm::hook::PresentBackend& backend, HMODULE module) {
+    ComPtr<IDXGISwapChain3> chain3;
+    ComPtr<ID3D12Resource> buffer, readback;
+    BACKEND_EXPECT(SUCCEEDED(chain->QueryInterface(IID_PPV_ARGS(&chain3))));
+    BACKEND_EXPECT(SUCCEEDED(chain->GetBuffer(chain3->GetCurrentBackBufferIndex(), IID_PPV_ARGS(&buffer))));
+    const auto desc = buffer->GetDesc();
+    BACKEND_EXPECT(desc.Width == 64 && desc.Height == 48 && desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM);
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT layout{};
+    UINT64 bytes = 0;
+    device->GetCopyableFootprints(&desc, 0, 1, 0, &layout, nullptr, nullptr, &bytes);
+    D3D12_HEAP_PROPERTIES heap{};
+    heap.Type = D3D12_HEAP_TYPE_READBACK;
+    D3D12_RESOURCE_DESC staging{};
+    staging.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    staging.Width = bytes;
+    staging.Height = staging.DepthOrArraySize = staging.MipLevels = staging.SampleDesc.Count = 1;
+    staging.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    BACKEND_EXPECT(SUCCEEDED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &staging,
+        D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&readback))));
+    ComPtr<ID3D12CommandAllocator> allocator;
+    ComPtr<ID3D12GraphicsCommandList> list;
+    BACKEND_EXPECT(SUCCEEDED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocator))));
+    BACKEND_EXPECT(SUCCEEDED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.Get(),
+        nullptr, IID_PPV_ARGS(&list))));
+    D3D12_RESOURCE_BARRIER barrier{};
+    barrier.Transition = { buffer.Get(), 0, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_SOURCE };
+    list->ResourceBarrier(1, &barrier);
+    D3D12_TEXTURE_COPY_LOCATION dst{}, src{};
+    dst.pResource = readback.Get();
+    dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+    dst.PlacedFootprint = layout;
+    src.pResource = buffer.Get();
+    src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+    std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
+    list->ResourceBarrier(1, &barrier);
+    BACKEND_EXPECT(SUCCEEDED(list->Close()));
+
+    struct Segment { int left, right, y; };
+    for (const Segment route : { Segment{21, 43, 24}, Segment{-9, 8, 17}, Segment{0, 3, 0} }) {
+        auto frame = backend.RenderAndSubmit(chain, queue, module, [](ID2D1RenderTarget* rt, float, float) {
+            rt->Clear(D2D1::ColorF(D2D1::ColorF::Black));
+            return true;
+        });
+        BACKEND_EXPECT(frame.submitted);
+        frame = backend.RenderAndSubmit(chain, queue, module, [route](ID2D1RenderTarget* rt, float, float) {
+            rt->Clear(D2D1::ColorF(0, 0, 0, 0));
+            ComPtr<ID2D1SolidColorBrush> brush;
+            if (FAILED(rt->CreateSolidColorBrush(D2D1::ColorF(D2D1::ColorF::White), &brush))) return false;
+            rt->FillRectangle(D2D1::RectF(static_cast<float>(route.left), static_cast<float>(route.y),
+                static_cast<float>(route.right), static_cast<float>(route.y + 1)), brush.Get());
+            return true;
+        });
+        BACKEND_EXPECT(frame.submitted);
+        ID3D12CommandList* copies[] = { list.Get() };
+        queue->ExecuteCommandLists(1, copies);
+        BACKEND_EXPECT(WaitQueueIdle(device, queue));
+        void* mapped = nullptr;
+        BACKEND_EXPECT(SUCCEEDED(readback->Map(0, nullptr, &mapped)));
+        bool matches = true;
+        for (int y = 0; y < 48 && matches; ++y) {
+            const auto* row = static_cast<const BYTE*>(mapped) + layout.Offset + y * layout.Footprint.RowPitch;
+            for (int x = 0; x < 64; ++x) {
+                const int expected = y == route.y && x >= route.left && x < route.right ? 255 : 0;
+                const auto* pixel = row + x * 4;
+                if (pixel[0] != expected || pixel[1] != expected || pixel[2] != expected) {
+                    std::fprintf(stderr, "route y=%d pixel (%d,%d) expected %d, got %u,%u,%u\n",
+                        route.y, x, y, expected, pixel[0], pixel[1], pixel[2]);
+                    matches = false;
+                    break;
+                }
+            }
+        }
+        D3D12_RANGE noWrites{};
+        readback->Unmap(0, &noWrites);
+        BACKEND_EXPECT(matches);
+    }
+    return 0;
 }
 
-// 后端绘制过一帧后，模拟 Crimson Mod Menu 的 Resize 钩子先无等待释放资源，再调用原生 ResizeBuffers，并在同一 HWND 上重建交换链。
-// After the backend drew a frame, simulate the Crimson Mod Menu resize hook releasing resources without waiting before the native ResizeBuffers and recreating on the same HWND.
+
+}
+
+static int TestQueueSwitch(cmm::hook::PresentBackend& backend, IDXGISwapChain* chain,
+                           ID3D12Device* device, ID3D12CommandQueue* first);
+
+// 后端绘制过一帧后，游戏仍须能 ResizeBuffers 并在同一 HWND 上重建交换链（后端不得跨帧持有 backbuffer / 交换链引用）。
+// After the backend drew a frame the game must still be able to ResizeBuffers and recreate its swap chain on the same HWND
+// (the backend must not hold back-buffer / swap-chain references across frames).
 int TestPresentBackendBackBufferLifetime() {
     ComPtr<IDXGIFactory4> factory;
     ComPtr<IDXGIAdapter> warp;
@@ -77,8 +165,19 @@ int TestPresentBackendBackBufferLifetime() {
         return 0;
     }
 
-    const cmm::hook::PresentRenderCallback draw = [](ID2D1RenderTarget* target, float, float) {
+    int drawCount = 0;
+    const cmm::hook::PresentRenderCallback draw = [&drawCount](ID2D1RenderTarget* target, float, float) {
+        ++drawCount;
+        const auto factory = cmm::OverlayRenderer::Instance().GetDWriteFactory();
+        ComPtr<IDWriteTextFormat> format;
+        ComPtr<ID2D1SolidColorBrush> brush;
+        if (!factory || FAILED(factory->CreateTextFormat(
+                L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL, 12.0f, L"en-us", &format)) ||
+            FAILED(target->CreateSolidColorBrush(D2D1::ColorF(D2D1::ColorF::White), &brush)))
+            return false;
         target->Clear(D2D1::ColorF(0.2f, 0.4f, 0.6f, 0.5f));
+        target->DrawText(L"Menu", 4, format.Get(), D2D1::RectF(0, 0, 64, 48), brush.Get());
         return true;
     };
     const HMODULE self = GetModuleHandleW(nullptr);
@@ -88,20 +187,51 @@ int TestPresentBackendBackBufferLifetime() {
     // 1. Bind and draw one frame, then Present and flush the queue like the game does.
     queue->AddRef();
     BACKEND_EXPECT(backend.BindD3D12(chain.Get(), queue.Get(), DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, false));
+    const auto identity = cmm::hook::CanonicalComIdentityToken(chain.Get());
+    BACKEND_EXPECT(!backend.RefreshBoundColorSpace(identity, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, true));
+    BACKEND_EXPECT(!backend.RefreshBoundColorSpace(identity + 1, DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709, true));
+    BACKEND_EXPECT(backend.RefreshBoundColorSpace(identity, DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709, true));
+    BACKEND_EXPECT(backend.GetColorMode() == 1);
+    BACKEND_EXPECT(backend.RefreshBoundColorSpace(identity, DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020, true));
+    BACKEND_EXPECT(backend.GetColorMode() == 2);
+    BACKEND_EXPECT(backend.RefreshBoundColorSpace(identity, DXGI_COLOR_SPACE_RGB_STUDIO_G2084_NONE_P2020, true));
+    BACKEND_EXPECT(!backend.RefreshBoundColorSpace(identity, DXGI_COLOR_SPACE_RGB_STUDIO_G2084_NONE_P2020, true));
+    BACKEND_EXPECT(backend.RefreshBoundColorSpace(identity, DXGI_COLOR_SPACE_CUSTOM, false));
+    BACKEND_EXPECT(backend.IsBound() && backend.GetColorMode() == 0);
+    BACKEND_EXPECT(VerifyRoutePixels(device.Get(), queue.Get(), chain.Get(), backend, self) == 0);
     auto frame = backend.RenderAndSubmit(chain.Get(), queue.Get(), self, draw);
     BACKEND_EXPECT(frame.submitted && frame.keepOpen);
     BACKEND_EXPECT(SUCCEEDED(chain->Present(0, 0)));
+    for (int expected = 2; expected <= 5; ++expected) {
+        frame = backend.RenderAndSubmit(chain.Get(), queue.Get(), self, draw);
+        BACKEND_EXPECT(drawCount == expected && frame.submitted && frame.keepOpen);
+        BACKEND_EXPECT(SUCCEEDED(chain->Present(0, 0)));
+    }
     BACKEND_EXPECT(WaitQueueIdle(device.Get(), queue.Get()));
 
-    // 2. CMM 的 Resize 钩子先无等待释放渲染器，再转发到原生 ResizeBuffers。
-    // 2. The Crimson Mod Menu resize hook first releases the renderer without waiting, then forwards to native ResizeBuffers.
+    // 帧生成路径在每个底层呈现上重用已绘制的菜单，绘制回调只执行一次。
+    // The frame generation path reuses one menu draw across multiple underlying presents.
+    frame = backend.RenderOverlayOnly(self, draw);
+    BACKEND_EXPECT(frame.keepOpen && frame.submitted && drawCount == 6);
+    for (int present = 0; present < 2; ++present) {
+        frame = backend.SubmitPreparedOverlay(chain.Get(), queue.Get());
+        BACKEND_EXPECT(frame.submitted && drawCount == 6);
+        BACKEND_EXPECT(SUCCEEDED(chain->Present(0, 0)));
+    }
+    BACKEND_EXPECT(WaitQueueIdle(device.Get(), queue.Get()));
+
+    BACKEND_EXPECT(TestQueueSwitch(backend, chain.Get(), device.Get(), queue.Get()) == 0);
+
+    // 2. 后端仍处于绑定状态时，游戏直接 ResizeBuffers（未经过我们的 resize 钩子）必须成功。
+    // 2. While the backend is still bound, the game's direct ResizeBuffers (bypassing our resize hook) must succeed.
     BACKEND_EXPECT(backend.IsBound());
-    BACKEND_EXPECT(backend.TryReleaseGpuResourcesWithoutWait());
-    BACKEND_EXPECT(!backend.IsBound());
     BACKEND_EXPECT(SUCCEEDED(chain->ResizeBuffers(0, 96, 72, DXGI_FORMAT_UNKNOWN, 0)));
 
-    // 3. Resize 后重新绑定并按新尺寸正常绘制。
-    // 3. Rebind after the resize and draw normally at the new size.
+    // 3. 尺寸变化被检测到：不提交、请求重绑；重绑后按新尺寸正常绘制。
+    // 3. The size change is detected: nothing is submitted and a rebind is requested; after rebinding it draws at the new size.
+    frame = backend.RenderAndSubmit(chain.Get(), queue.Get(), self, draw);
+    BACKEND_EXPECT(frame.swapChainChanged && !frame.submitted);
+    BACKEND_EXPECT(backend.TryReleaseGpuResourcesWithoutWait());
     queue->AddRef();
     BACKEND_EXPECT(backend.BindD3D12(chain.Get(), queue.Get(), DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, false));
     BACKEND_EXPECT(backend.GetWidth() == 96 && backend.GetHeight() == 72);
@@ -110,10 +240,8 @@ int TestPresentBackendBackBufferLifetime() {
     BACKEND_EXPECT(SUCCEEDED(chain->Present(0, 0)));
     BACKEND_EXPECT(WaitQueueIdle(device.Get(), queue.Get()));
 
-    // 4. 游戏准备重建交换链前，先执行同一个无等待生命周期并可替换旧交换链。
-    // 4. Before recreating its swap chain, the game follows the same non-waiting lifetime and can retire the old chain.
-    BACKEND_EXPECT(backend.TryReleaseGpuResourcesWithoutWait());
-    BACKEND_EXPECT(!backend.IsBound());
+    // 4. 游戏释放旧交换链并在同一 HWND 上新建（DLSS/显示模式切换）；仍被引用的旧链会让创建失败。
+    // 4. The game releases the old chain and creates a new one on the same HWND (DLSS / display-mode switch); a still-referenced old chain makes creation fail.
     chain.Reset();
     ComPtr<IDXGISwapChain> recreated;
     const HRESULT recreateHr = CreateChain(factory.Get(), queue.Get(), hwnd, &recreated);
@@ -123,5 +251,54 @@ int TestPresentBackendBackBufferLifetime() {
     BACKEND_EXPECT(WaitQueueIdle(device.Get(), queue.Get()));
     backend.ReleaseAll();
     std::printf("[PASS] TestPresentBackendBackBufferLifetime\n");
+    return 0;
+}
+
+static int TestQueueSwitch(cmm::hook::PresentBackend& backend, IDXGISwapChain* chain,
+                           ID3D12Device* device, ID3D12CommandQueue* first) {
+    ComPtr<ID3D12CommandQueue> second;
+    const auto desc = first->GetDesc();
+    BACKEND_EXPECT(SUCCEEDED(device->CreateCommandQueue(&desc, IID_PPV_ARGS(&second))));
+    BACKEND_EXPECT(WaitQueueIdle(device, second.Get()));
+    ComPtr<IDXGISwapChain3> chain3;
+    BACKEND_EXPECT(SUCCEEDED(chain->QueryInterface(IID_PPV_ARGS(&chain3))));
+    UINT nodeMasks[] = {1, 1};
+    IUnknown* queues[] = {first, second.Get()};
+    BACKEND_EXPECT(SUCCEEDED(chain3->ResizeBuffers1(2, 64, 48, DXGI_FORMAT_UNKNOWN, 0, nodeMasks, queues)));
+    BACKEND_EXPECT(chain3->GetCurrentBackBufferIndex() == 0);
+    ComPtr<ID3D12Fence> gate;
+    ComPtr<ID3D12Fence> done;
+    BACKEND_EXPECT(SUCCEEDED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&gate))));
+    BACKEND_EXPECT(SUCCEEDED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&done))));
+    struct Event {
+        HANDLE handle = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        ~Event() { if (handle) CloseHandle(handle); }
+    } event;
+    BACKEND_EXPECT(event.handle);
+    BACKEND_EXPECT(SUCCEEDED(done->SetEventOnCompletion(1, event.handle)));
+    BACKEND_EXPECT(SUCCEEDED(first->Wait(gate.Get(), 1)));
+    struct OpenGate {
+        ID3D12Fence* gate;
+        ~OpenGate() { gate->Signal(1); }
+    } unblockOnExit{gate.Get()};
+
+    // 第一条队列暂停，两条队列都合成已准备好的同一帧，第二条队列必须等第一条完成。
+    // Stall the first queue, submit the same prepared frame to both and verify the second cannot overtake the first.
+    BACKEND_EXPECT(backend.SubmitPreparedOverlay(chain, first).submitted);
+    BACKEND_EXPECT(SUCCEEDED(chain->Present(0, 0)));
+    BACKEND_EXPECT(chain3->GetCurrentBackBufferIndex() == 1);
+    BACKEND_EXPECT(backend.SubmitPreparedOverlay(chain, second.Get()).submitted);
+    BACKEND_EXPECT(SUCCEEDED(second->Signal(done.Get(), 1)));
+    BACKEND_EXPECT(WaitForSingleObject(event.handle, 100) == WAIT_TIMEOUT);
+    BACKEND_EXPECT(!backend.TryReleaseGpuResourcesWithoutWait());
+    backend.ReleaseAll();
+    BACKEND_EXPECT(backend.IsBound());
+    BACKEND_EXPECT(done->GetCompletedValue() == 0);
+    BACKEND_EXPECT(SUCCEEDED(gate->Signal(1)));
+    BACKEND_EXPECT(WaitForSingleObject(event.handle, 5000) == WAIT_OBJECT_0);
+    BACKEND_EXPECT(done->GetCompletedValue() == 1);
+    queues[1] = first;
+    BACKEND_EXPECT(SUCCEEDED(chain3->ResizeBuffers1(2, 64, 48, DXGI_FORMAT_UNKNOWN, 0, nodeMasks, queues)));
+    std::printf("[PASS] TestQueueSwitch\n");
     return 0;
 }

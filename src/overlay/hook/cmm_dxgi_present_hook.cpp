@@ -352,6 +352,12 @@ std::atomic<PresentRendererResizeState> g_presentRendererResizeState{
     PresentRendererResizeState::Idle};
 std::atomic<HWND> g_overlayGameWindow{nullptr};
 std::atomic<ULONGLONG> g_rendererRetryAfterTick{0};
+
+void RequestPresentRebind() {
+    PresentRendererResizeState expected = PresentRendererResizeState::Idle;
+    g_presentRendererResizeState.compare_exchange_strong(
+        expected, PresentRendererResizeState::RebindAfterSuccess, std::memory_order_acq_rel);
+}
 std::atomic<bool> g_firstCaptureLogged{false};
 
 // 最近一帧的呈现统计：帧序号单调递增，QPC 在原 Present 之前读取，帧间隔用于帧率显示
@@ -436,7 +442,7 @@ void StopModuleNotifications() {
 
 // SetColorSpace1 记录的颜色空间提示：目标交换链、颜色空间值与有效标志
 // Color-space hint recorded from SetColorSpace1: target swap chain, color-space value, and validity flag
-std::atomic<IDXGISwapChain*> g_presentColorSpaceHintSwapChain{nullptr};
+std::uintptr_t g_presentColorSpaceHintIdentity = 0;
 std::atomic<int> g_presentColorSpaceHint{
     DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709};
 std::atomic<int> g_presentColorSpaceHintValid{0};
@@ -544,6 +550,7 @@ CreateDxgiFactory2Fn g_originalCreateStreamlineDxgiFactory2 = nullptr;
     // 识别交换链角色：应用边界交换链执行输入准备与 D2D 绘制；若存在独立的帧生成底层真实交换链，则在真实呈现边界上将共享叠加层纹理合成到每一帧（真实帧与插帧），彻底消除帧生成插帧时的 UI 闪烁
     // Classify swap-chain role: the application-boundary swap chain runs input preparation and D2D drawing; when a distinct frame-generation underlying real swap chain is present, composite the shared overlay texture on its present boundary onto every frame (real and generated) to eliminate FG UI flicker
     const auto swapChainIdentity = CanonicalComIdentityToken(swapChain);
+    std::uintptr_t pairedAppIdentity = 0;
     bool isNativePostFgSwapChain = false;
     IDXGISwapChain* pairedNativeSwapChain = nullptr;
     std::uintptr_t pairedNativeIdentity = 0;
@@ -557,6 +564,7 @@ CreateDxgiFactory2Fn g_originalCreateStreamlineDxgiFactory2 = nullptr;
                 capture.nativeSwapChainIdentity == swapChainIdentity &&
                 capture.appSwapChainIdentity != swapChainIdentity) {
                 isNativePostFgSwapChain = true;
+                pairedAppIdentity = capture.appSwapChainIdentity;
                 if (capture.nativeCommandQueue &&
                     QueueMatchesSwapChainDevice(swapChain, capture.nativeCommandQueue)) {
                     pairedNativeQueue = capture.nativeCommandQueue;
@@ -620,8 +628,8 @@ CreateDxgiFactory2Fn g_originalCreateStreamlineDxgiFactory2 = nullptr;
         if (!g_backend.IsBound() || g_backend.GetBoundSwapChain() != swapChain) {
             const bool hintValid =
                 g_presentColorSpaceHintValid.load(std::memory_order_acquire) != 0 &&
-                (g_presentColorSpaceHintSwapChain.load(std::memory_order_acquire) == swapChain ||
-                 g_presentColorSpaceHintSwapChain.load(std::memory_order_acquire) != nullptr);
+                (g_presentColorSpaceHintIdentity == swapChainIdentity ||
+                 (pairedAppIdentity && g_presentColorSpaceHintIdentity == pairedAppIdentity));
             const auto hintCs = static_cast<DXGI_COLOR_SPACE_TYPE>(
                 g_presentColorSpaceHint.load(std::memory_order_acquire));
             pairedNativeQueue->AddRef();
@@ -630,11 +638,9 @@ CreateDxgiFactory2Fn g_originalCreateStreamlineDxgiFactory2 = nullptr;
             }
         }
         const auto res = g_backend.SubmitPreparedOverlay(swapChain, pairedNativeQueue);
-        if (res.swapChainChanged) {
-            PresentRendererResizeState expected = PresentRendererResizeState::Idle;
-            g_presentRendererResizeState.compare_exchange_strong(
-                expected, PresentRendererResizeState::RebindAfterSuccess,
-                std::memory_order_acq_rel);
+        if (res.swapChainChanged || g_backend.IsGpuSubmitFailed()) {
+            g_postFgOverlayReady.store(false, std::memory_order_release);
+            RequestPresentRebind();
         }
         return;
     }
@@ -709,8 +715,8 @@ CreateDxgiFactory2Fn g_originalCreateStreamlineDxgiFactory2 = nullptr;
         if (!g_backend.IsBound() || g_backend.GetBoundSwapChain() != pairedNativeSwapChain) {
             const bool hintValid =
                 g_presentColorSpaceHintValid.load(std::memory_order_acquire) != 0 &&
-                (g_presentColorSpaceHintSwapChain.load(std::memory_order_acquire) == swapChain ||
-                 g_presentColorSpaceHintSwapChain.load(std::memory_order_acquire) == pairedNativeSwapChain);
+                (g_presentColorSpaceHintIdentity == swapChainIdentity ||
+                 g_presentColorSpaceHintIdentity == pairedNativeIdentity);
             const auto hintCs = static_cast<DXGI_COLOR_SPACE_TYPE>(
                 g_presentColorSpaceHint.load(std::memory_order_acquire));
             pairedNativeQueue->AddRef();
@@ -721,7 +727,11 @@ CreateDxgiFactory2Fn g_originalCreateStreamlineDxgiFactory2 = nullptr;
             }
         }
         const auto res = g_backend.RenderOverlayOnly(g_selfModule, g_renderCb);
-        if (!res.keepOpen) {
+        if (g_backend.IsGpuSubmitFailed()) {
+            g_postFgOverlayReady.store(false, std::memory_order_release);
+            RequestPresentRebind();
+            g_rendererRetryAfterTick.store(now + 250, std::memory_order_relaxed);
+        } else if (!res.keepOpen) {
             g_postFgOverlayReady.store(false, std::memory_order_release);
             if (g_closeCb) g_closeCb();
         } else if (res.recreateTarget) {
@@ -739,8 +749,7 @@ CreateDxgiFactory2Fn g_originalCreateStreamlineDxgiFactory2 = nullptr;
     if (!g_backend.IsBound() || g_backend.GetBoundSwapChain() != swapChain) {
         const bool hintValid =
             g_presentColorSpaceHintValid.load(std::memory_order_acquire) != 0 &&
-            g_presentColorSpaceHintSwapChain.load(std::memory_order_acquire) ==
-                swapChain;
+            g_presentColorSpaceHintIdentity == swapChainIdentity;
         const auto hintCs = static_cast<DXGI_COLOR_SPACE_TYPE>(
             g_presentColorSpaceHint.load(std::memory_order_acquire));
 
@@ -767,13 +776,10 @@ CreateDxgiFactory2Fn g_originalCreateStreamlineDxgiFactory2 = nullptr;
                                                g_selfModule, g_renderCb);
     SafeRelease(&frameQueue);
 
-    if (res.swapChainChanged) {
-// 交换链描述已变（未被钩住的 resize 等）：下一帧释放并重新绑定
-// The swap-chain desc changed (e.g. an untracked resize): release and rebind on the next frame
-        PresentRendererResizeState expected = PresentRendererResizeState::Idle;
-        g_presentRendererResizeState.compare_exchange_strong(
-            expected, PresentRendererResizeState::RebindAfterSuccess,
-            std::memory_order_acq_rel);
+    if (res.swapChainChanged || g_backend.IsGpuSubmitFailed()) {
+        RequestPresentRebind();
+        if (g_backend.IsGpuSubmitFailed())
+            g_rendererRetryAfterTick.store(now + 250, std::memory_order_relaxed);
     } else if (!res.keepOpen && g_closeCb) {
         g_closeCb();
 // 渲染目标被重建：冷却 250ms 后重试绑定
@@ -852,8 +858,8 @@ HRESULT STDMETHODCALLTYPE Present1Hook(DxgiPresent1Fn original, IDXGISwapChain1*
     return CallPresentWithOverlay(original, swapChain, syncInterval, flags, parameters);
 }
 
-// IDXGISwapChain3::SetColorSpace1 钩子：记录成功请求，颜色状态实际改变时才为已绑定链安排重绑。
-// IDXGISwapChain3::SetColorSpace1 hook: record successful requests and rebind the bound chain only when its color state changes.
+// IDXGISwapChain3::SetColorSpace1 钩子：记录成功请求，原地更新已绑定链的颜色状态。
+// IDXGISwapChain3::SetColorSpace1 hook: record successful requests and refresh the bound chain in place.
 HRESULT STDMETHODCALLTYPE SetColorSpace1Hook(DxgiSetColorSpaceFn original,
     IDXGISwapChain3* swapChain, DXGI_COLOR_SPACE_TYPE colorSpace) {
     ScopedRuntimeHookCall hookCall;
@@ -862,24 +868,23 @@ HRESULT STDMETHODCALLTYPE SetColorSpace1Hook(DxgiSetColorSpaceFn original,
         std::lock_guard renderLock(g_overlayRenderMutex);
         if (GetSwapChainWindow(swapChain) != g_overlayGameWindow.load(std::memory_order_acquire)) return result;
         const bool supported = IsSupportedPresentColorSpace(colorSpace);
-        const bool sameChain = g_presentColorSpaceHintSwapChain.load(std::memory_order_acquire) == swapChain;
-        const bool wasSupported = g_presentColorSpaceHintValid.load(std::memory_order_acquire) != 0;
-        const bool hintChanged = !sameChain || wasSupported != supported ||
-            (supported && g_presentColorSpaceHint.load(std::memory_order_acquire) != static_cast<int>(colorSpace));
-        // 首次颜色通知也可能等于绑定时从缓冲格式推断的实际状态。
-        // The first color notification may also match the effective state inferred from the buffer format at bind time.
-        const bool changed = supported ? !g_backend.MatchesBoundColorSpace(swapChain, colorSpace) : hintChanged;
-        // 切回前台时可能重复设置原有颜色空间；同值通知保留纹理、字体和命令槽，避免空帧。
-        // Returning to the foreground may repeat the current color space; keep textures, fonts and command slots on identical notifications to avoid blank frames.
-        // 失败请求不会改变 DXGI 状态，也不应覆盖之前已接受的提示。
-        // Failed requests do not change DXGI state and must not overwrite the previously accepted hint.
-        g_presentColorSpaceHintSwapChain.store(swapChain, std::memory_order_release);
+        const auto identity = CanonicalComIdentityToken(swapChain);
+        auto nativeIdentity = identity;
+        {
+            std::lock_guard captureLock(g_capturedD3D12QueueMutex);
+            for (const auto& capture : g_capturedD3D12Queues) {
+                if (identity && capture.appSwapChainIdentity == identity && capture.nativeSwapChainIdentity) {
+                    nativeIdentity = capture.nativeSwapChainIdentity;
+                    break;
+                }
+            }
+        }
+        g_presentColorSpaceHintIdentity = identity;
         g_presentColorSpaceHint.store(static_cast<int>(colorSpace), std::memory_order_release);
         g_presentColorSpaceHintValid.store(supported ? 1 : 0, std::memory_order_release);
-        if (changed && SameCanonicalComIdentity(g_backend.GetBoundSwapChain(), swapChain)) {
-            g_presentRendererResizeState.store(
-                PresentRendererResizeState::RebindAfterSuccess,
-                std::memory_order_release);
+        if (g_backend.RefreshBoundColorSpace(identity, colorSpace, supported) ||
+            (nativeIdentity != identity && g_backend.RefreshBoundColorSpace(nativeIdentity, colorSpace, supported))) {
+            g_postFgOverlayReady.store(false, std::memory_order_release);
         }
     }
     return result;
@@ -1626,7 +1631,7 @@ DxgiPresentHookEngine& DxgiPresentHookEngine::Instance() {
 bool DxgiPresentHookEngine::Start(HMODULE selfModule,
                                   PresentFramePrepareCallback prepareCb,
                                   PresentRenderCallback renderCb,
-                                  PresentRequestCloseCallback closeCb) {
+                                  PresentRequestCloseCallback closeCb, bool allowWindowDiscovery) {
     g_selfModule = selfModule;
     g_prepareCb = std::move(prepareCb);
     g_renderCb = std::move(renderCb);
@@ -1656,7 +1661,7 @@ bool DxgiPresentHookEngine::Start(HMODULE selfModule,
     }
 
     StartModuleNotifications();
-    return InstallDxgiFactoryExportHooks();
+    return InstallDxgiFactoryExportHooks() || allowWindowDiscovery;
 }
 
 // 轮询晚加载的 Streamline：导出或 factory 方法尚缺时，在同一模块句柄上按冷却时间补装
@@ -1669,10 +1674,6 @@ void DxgiPresentHookEngine::PollLateLoadedStreamline() {
     const HMODULE streamline = GetModuleHandleW(L"sl.interposer.dll");
     const std::uint32_t dxgiExports = g_dxgiExportHookStatusMask.load(
         std::memory_order_acquire);
-    if (dxgi && dxgiExports == 0) {
-        (void)InstallDxgiFactoryExportHooks(false);
-        return;
-    }
     if (streamline && streamline != g_streamlineExportHookAttemptModule.load(
                                         std::memory_order_acquire)) {
         (void)InstallDxgiFactoryExportHooks(false);
@@ -1689,7 +1690,7 @@ void DxgiPresentHookEngine::PollLateLoadedStreamline() {
         std::memory_order_acquire);
     const bool delayedProbeReady =
         now - g_engineStartTick.load(std::memory_order_acquire) >= 2000;
-    if ((streamline && exports == 0) ||
+    if ((dxgi && dxgiExports == 0) || (streamline && exports == 0) ||
         (delayedProbeReady && factory == 0 &&
          g_dxgiSwapChainHookStatusMask.load(std::memory_order_acquire) == 0)) {
         (void)InstallDxgiFactoryExportHooks(delayedProbeReady);
@@ -1880,7 +1881,7 @@ bool DxgiPresentHookEngine::Stop() {
                                               std::memory_order_release);
     g_streamlineUnavailableLoggedMask.store(0, std::memory_order_release);
     g_dxgiFactoryMethodHookStatusMask.store(0, std::memory_order_release);
-    g_presentColorSpaceHintSwapChain.store(nullptr, std::memory_order_release);
+    g_presentColorSpaceHintIdentity = 0;
     g_presentColorSpaceHint.store(DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
                                   std::memory_order_release);
     g_presentColorSpaceHintValid.store(0, std::memory_order_release);

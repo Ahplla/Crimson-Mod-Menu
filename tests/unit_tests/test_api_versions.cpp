@@ -234,6 +234,7 @@ int TestApiClientNegotiation() {
     MISSING_MEMBER(windows_hook_remove);
     MISSING_MEMBER(scan_imports);
     MISSING_MEMBER(prepare_hook_memory);
+    MISSING_MEMBER(get_overlay_backend);
 #undef MISSING_MEMBER
     // 每个历史前缀只校验所覆盖的字段，尾部清零；显式模块的启停操作只使用其返回表。
     // Historical prefixes validate covered fields and clear the tail; explicit modules use only enable operations from their returned table.
@@ -242,6 +243,8 @@ int TestApiClientNegotiation() {
         configure(&prefix, 5);
         API_EXPECT(client.Connect(fixture.module) && client.Api().struct_size == size);
         API_EXPECT(client.HasEnableSwitch() == (size >= 448));
+        API_EXPECT(client.Api().get_overlay_backend == (size >= 968 ? source.get_overlay_backend : nullptr));
+        if (size < 968) API_EXPECT(client.GetOverlayBackend() == CRIMSON_OVERLAY_BACKEND_UNKNOWN);
         API_EXPECT(client.Api().file_copy == (size >= 800 ? source.file_copy : nullptr));
         API_EXPECT(client.Api().ini_update == (size >= 864 ? source.ini_update : nullptr));
         API_EXPECT(client.Api().prepare_hook_memory == (size >= 960 ? source.prepare_hook_memory : nullptr));
@@ -249,8 +252,10 @@ int TestApiClientNegotiation() {
     auto selected = source;
     selected.is_mod_enabled = [](const char*) -> int { return 0; };
     selected.set_enabled_listener = [](const char*, CrimsonModEnabledChangedFn, void*, uint32_t flags) -> int { return flags == 1; };
+    selected.get_overlay_backend = [] { return CRIMSON_OVERLAY_BACKEND_DIRECT_COMPOSITION; };
     configure(&selected, 5);
     API_EXPECT(client.Connect(fixture.module) && client.HasEnableSwitch());
+    API_EXPECT(client.GetOverlayBackend() == CRIMSON_OVERLAY_BACKEND_DIRECT_COMPOSITION);
     crimson::Mod selectedMod(client, "selected_host");
     API_EXPECT(!selectedMod.IsEnabled() && selectedMod.SetEnabledListener(nullptr, nullptr, 1));
     API_EXPECT(!selectedMod.SetEnabledListener(nullptr, nullptr, 0));

@@ -2,6 +2,57 @@
 
 Overlay layers draw mod content over the game scene. They can remain active while the settings menu is closed. The settings menu appears above mod layers.
 
+## Which backend draws my layer?
+
+Crimson Mod Menu automatically presents registered layers through the backend selected for the running game. Existing mods keep the same registration, callback and binary. Use the Direct2D target supplied in each render callback for both Present and DirectComposition. Treat the target as borrowed for that callback. The player setting applies to the host menu and its registered layers. Overlays rendered independently by other applications use their own settings.
+
+A diagnostic panel can optionally report the current backend by calling get_overlay_backend on the negotiated CrimsonModMenuApiV1 table. It takes no parameters and returns a value that the caller owns. It can be queried from any thread while the host is loaded. A saved renderer change takes effect after the next game restart.
+
+| Result | Meaning |
+| --- | --- |
+| CRIMSON_OVERLAY_BACKEND_UNKNOWN | The host has yet to select a backend or has released it. A later query can report the selection. |
+| CRIMSON_OVERLAY_BACKEND_PRESENT | The host composites registered layers at presentation. |
+| CRIMSON_OVERLAY_BACKEND_DIRECT_COMPOSITION | The host presents registered layers through DirectComposition. |
+
+Use these helpers to show a backend label after mod initialization. Drawing can continue with the callback target whenever the backend is unknown or the query is unavailable.
+
+<!-- sdk-tabs:start -->
+
+#### Latest C++ SDK (Recommended)
+
+```cpp
+const char* OverlayBackendLabel(const crimson::App& app) {
+    switch (app.Client().GetOverlayBackend()) {
+        case CRIMSON_OVERLAY_BACKEND_PRESENT: return "Present";
+        case CRIMSON_OVERLAY_BACKEND_DIRECT_COMPOSITION: return "DirectComposition";
+        default: return "Unknown";
+    }
+}
+```
+
+#### Legacy 1.1.0 C++ SDK
+
+```cpp
+const char* OverlayBackendLabel(const crimson::Client&) {
+    return "Unavailable";
+}
+```
+
+#### C API
+
+```c
+static const char* OverlayBackendLabel(const CrimsonModMenuApiV1* api) {
+    if (!api || !CRIMSON_API_HAS(*api, get_overlay_backend)) return "Unavailable";
+    switch (api->get_overlay_backend()) {
+        case CRIMSON_OVERLAY_BACKEND_PRESENT: return "Present";
+        case CRIMSON_OVERLAY_BACKEND_DIRECT_COMPOSITION: return "DirectComposition";
+        default: return "Unknown";
+    }
+}
+```
+
+<!-- sdk-tabs:end -->
+
 ## Creating & updating overlay layers
 
 set_overlay_layer takes mod_id, layer_id, and layer, a pointer to CrimsonOverlayLayer. The owner must be registered. A result of 1 means the request succeeded; 0 indicates an invalid request or an unavailable target. Passing a null layer removes the named layer.

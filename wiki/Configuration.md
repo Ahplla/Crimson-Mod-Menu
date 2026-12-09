@@ -2,10 +2,22 @@
 
 CrimsonModMenu.ini lives in Bin64\CrimsonModMenu\CrimsonModMenu, the folder of the host module. The menu reads it during initialization and persists its own settings as they change. Close the game before editing the file manually, then restart to load the edited values.
 
+## Switching the overlay renderer
+
+Present is the default. If the menu or a registered overlay fails to display correctly with Present, open Crimson Mod Menu, select General, then Configuration & Saving. Set the overlay renderer to DirectComposition, save and restart the game.
+
+If the menu is invisible, exit the game and open CrimsonModMenu.ini at the location above. Set Renderer in the Rendering section as shown below. Add the section only if it is missing. Save and restart the game. To restore the default, set Renderer to Present.
+
+```ini
+[Rendering]
+Renderer=DirectComposition
+```
+
 ## Options
 
 | Section | Key | Default | Meaning |
 | --- | --- | --- | --- |
+| Rendering | Renderer | Present | Output backend for the menu and registered overlays. Select Present or DirectComposition and restart the game. |
 | Localization | Language | Auto | Follow the game's language, with the Windows language as a fallback |
 | Input | ToggleKey | F5 | Keyboard shortcut used to toggle the menu |
 | Input | GamepadToggle | Back,LeftShoulder | Controller combination for opening and closing the menu |
