@@ -187,6 +187,8 @@ void PruneModLogFiles(const std::wstring& modDir, const std::wstring& modPrefix,
     std::vector<std::wstring> files;
     do {
         if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) continue;
+        const std::wstring_view name(fd.cFileName);
+        if (name.starts_with(modPrefix + L"-crash-") || name == modPrefix + L"-crash.log") continue;
         files.push_back(modDir + L"\\" + fd.cFileName);
     } while (FindNextFileW(find, &fd));
     FindClose(find);

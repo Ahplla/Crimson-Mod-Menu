@@ -292,7 +292,9 @@ void PruneOldLogFiles(const std::wstring& basePath, const std::wstring& currentP
     std::vector<std::wstring> logs;
     do {
         if ((data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) {
-            logs.push_back(dir + data.cFileName);
+            const auto path = dir + data.cFileName;
+            if (!path.starts_with(basePath + L"-crash-") && path != basePath + L"-crash.log")
+                logs.push_back(path);
         }
     } while (FindNextFileW(search, &data));
     FindClose(search);
@@ -848,8 +850,8 @@ void InstallCrashHandler(HWND (*gameWindow)()) {
         std::lock_guard<std::mutex> lock(g_log_mutex);
         basePath = g_log_base_path;
     }
-    if (!thread_dump::Start(basePath.c_str(), gameWindow)) LogWarn("Thread stack minidumps unavailable");
     crash_capture::install(basePath.empty() ? nullptr : basePath.c_str());
+    if (!thread_dump::Start(basePath.c_str(), gameWindow)) LogWarn("Thread stack minidumps unavailable");
     if (!g_filter_installed) {
         g_filter_installed = true;
         g_prev_filter = SetUnhandledExceptionFilter(UnhandledCrashFilter);

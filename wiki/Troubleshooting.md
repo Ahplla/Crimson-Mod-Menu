@@ -20,11 +20,15 @@
 
 Look beside the session log for a .dmp file with the same process ID as the crash log. Crimson Mod Menu saves a separate snapshot for the first severe exception it observes, an unhandled exception, and a mod callback that the watchdog finds still running past its time limit. A first-chance exception can be handled by the game and play can continue. For a crash, use the unhandled snapshot when available. For a stalled callback, use the callback-timeout snapshot.
 
-With Record performance diagnostics and Diagnostic Logging enabled, Crimson Mod Menu checks the game window from a background thread. After two seconds of consecutive missed responses it saves a window-hang report and a matching .dmp beside the session log. The report lists the window thread ID, the Windows wait chain when available, and the observed duration when the window responds again. Each separate incident has its own timestamp. A responsive window can still display a stalled frame, so this check only detects stalls in window message processing.
+In General, open the diagnostics section and adjust Reports kept per type to keep between one and five reports per type across game sessions. The default is five. First-chance dumps, unhandled exception dumps, callback timeout dumps, window hang reports, and per-session crash logs each have their own count. The log and dump for one window hang count together. Older reports are removed at startup, after a capture, and when you lower the limit.
+
+With Record performance diagnostics and Diagnostic Logging enabled, Crimson Mod Menu checks the game window from a background thread. After five seconds of consecutive missed responses it saves a window-hang report and a matching .dmp beside the session log. The report lists the window thread ID, the Windows wait chain when available, and the observed duration when the window responds again. Each separate incident has its own timestamp. A responsive window can still display a stalled frame, so this check only detects stalls in window message processing.
 
 On Windows, if the game stays frozen and there is no corresponding snapshot, open Task Manager while the game is still frozen. Under Details, right-click CrimsonDesert.exe and create a memory dump. Task Manager displays the file location.
 
-In WinDbg, open the dump and run the following command to display the captured thread stacks. Matching symbols provide more detailed function names. The log export contains text logs. Share a memory dump separately with a trusted recipient, since thread stacks can contain private data.
+In General, choose Export support package to save a ZIP on your Desktop. It includes all .ini, .log, .logs and .dmp files in the Crimson Mod Menu folder and its subfolders, with their relative paths preserved. Share the package with a trusted recipient since configurations and thread stacks can contain private data.
+
+In WinDbg, open the dump and run the following command to display the captured thread stacks. Matching symbols provide more detailed function names.
 
 ```
 ~* kb
