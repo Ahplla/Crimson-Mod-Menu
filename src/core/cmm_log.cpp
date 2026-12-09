@@ -663,6 +663,7 @@ LONG WINAPI VectoredCrashHandler(EXCEPTION_POINTERS* ep) {
 // 未处理异常过滤器：写完报告后链式调用先前的过滤器
 // Unhandled-exception filter: write the report, then chain to the previous filter
 LONG WINAPI UnhandledCrashFilter(EXCEPTION_POINTERS* ep) {
+    thread_dump::OnException(ep, true);
     WriteCrashReport("Crash", "UNHANDLED", ep);
     return g_prev_filter ? g_prev_filter(ep) : EXCEPTION_CONTINUE_SEARCH;
 }
@@ -782,7 +783,7 @@ void SetLoggingEnabled(bool enabled) {
     if (g_log_wake_event) SetEvent(g_log_wake_event);
 }
 
-bool IsLoggingEnabled() noexcept {
+bool IsHostLoggingEnabled() noexcept {
     return g_logging_enabled.load(std::memory_order_acquire);
 }
 
@@ -841,12 +842,13 @@ void LogGameWindow(HWND window, const char* reason) {
 
 // 安装崩溃处理：先安装 CrimsonRaster 风格的预打开 VEH 捕获器，再替换未处理异常过滤器（两者都幂等）
 // Install crash handlers: install the CrimsonRaster-style pre-opened VEH capture first, then replace the unhandled-exception filter (both idempotent)
-void InstallCrashHandler() {
+void InstallCrashHandler(HWND (*gameWindow)()) {
     std::wstring basePath;
     {
         std::lock_guard<std::mutex> lock(g_log_mutex);
         basePath = g_log_base_path;
     }
+    if (!thread_dump::Start(basePath.c_str(), gameWindow)) LogWarn("Thread stack minidumps unavailable");
     crash_capture::install(basePath.empty() ? nullptr : basePath.c_str());
     if (!g_filter_installed) {
         g_filter_installed = true;
@@ -856,13 +858,14 @@ void InstallCrashHandler() {
 
 // 卸载崩溃处理：卸载 VEH 捕获器并恢复先前的未处理异常过滤器
 // Uninstall crash handlers: uninstall the VEH capture and restore the previous unhandled-exception filter
-void UninstallCrashHandler() {
+bool UninstallCrashHandler() {
     crash_capture::uninstall();
     if (g_filter_installed) {
         g_filter_installed = false;
         SetUnhandledExceptionFilter(g_prev_filter);
         g_prev_filter = nullptr;
     }
+    return thread_dump::Stop();
 }
 
 // 可变参数日志接口：INFO 级别

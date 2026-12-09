@@ -46,6 +46,7 @@ void Diagnostics::SetEnabled(bool enabled) {
     ResetWindowLocked();
     m_presented_frames.store(0, std::memory_order_relaxed);
     m_last_aggregate_tick.store(0, std::memory_order_relaxed);
+    m_settingsGeneration.fetch_add(1, std::memory_order_release);
     m_enabled.store(enabled, std::memory_order_release);
 }
 
