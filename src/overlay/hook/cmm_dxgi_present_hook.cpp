@@ -603,7 +603,8 @@ CreateDxgiFactory2Fn g_originalCreateStreamlineDxgiFactory2 = nullptr;
                 PresentRendererResizeState::Idle) {
             return;
         }
-        std::lock_guard<std::mutex> lock(g_overlayRenderMutex);
+        std::unique_lock lock(g_overlayRenderMutex, std::try_to_lock);
+        if (!lock.owns_lock()) return;
         if (g_resizeInProgress.load(std::memory_order_acquire) != 0) return;
         const PresentRendererResizeState resizeState =
             g_presentRendererResizeState.load(std::memory_order_acquire);
@@ -868,19 +869,11 @@ HRESULT STDMETHODCALLTYPE SetColorSpace1Hook(DxgiSetColorSpaceFn original,
             (supported && g_presentColorSpaceHint.load(std::memory_order_acquire) != static_cast<int>(colorSpace));
         // 首次颜色通知也可能等于绑定时从缓冲格式推断的实际状态。
         // The first color notification may also match the effective state inferred from the buffer format at bind time.
-        const bool changed = supported ? !g_backend.MatchesBoundColorSpace(swapChain, colorSpace) : hintChanged;
-        // 切回前台时可能重复设置原有颜色空间；同值通知保留纹理、字体和命令槽，避免空帧。
-        // Returning to the foreground may repeat the current color space; keep textures, fonts and command slots on identical notifications to avoid blank frames.
-        // 失败请求不会改变 DXGI 状态，也不应覆盖之前已接受的提示。
-        // Failed requests do not change DXGI state and must not overwrite the previously accepted hint.
         g_presentColorSpaceHintSwapChain.store(swapChain, std::memory_order_release);
         g_presentColorSpaceHint.store(static_cast<int>(colorSpace), std::memory_order_release);
         g_presentColorSpaceHintValid.store(supported ? 1 : 0, std::memory_order_release);
-        if (changed && SameCanonicalComIdentity(g_backend.GetBoundSwapChain(), swapChain)) {
-            g_presentRendererResizeState.store(
-                PresentRendererResizeState::RebindAfterSuccess,
-                std::memory_order_release);
-        }
+        if ((supported || hintChanged) && g_backend.RefreshBoundColorSpace(swapChain, colorSpace, supported))
+            g_postFgOverlayReady.store(false, std::memory_order_release);
     }
     return result;
 }
