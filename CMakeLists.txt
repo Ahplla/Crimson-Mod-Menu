@@ -76,6 +76,7 @@ set(CMM_CORE_SOURCES
     src/api/cmm_api_v2.cpp
     src/audio/cmm_ui_audio.cpp
     src/core/cmm_log.cpp
+    src/core/cmm_thread_dump.cpp
     src/core/cmm_loaded_modules.cpp
     src/core/cmm_log_export.cpp
     src/core/cmm_diagnostics.cpp

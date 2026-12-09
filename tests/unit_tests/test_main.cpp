@@ -3203,6 +3203,7 @@ int TestGameFontFallbacks();
 int TestRadialMenu();
 int TestRadialFavorites();
 int TestDiagnostics();
+int TestThreadDump();
 int TestManagedFiles();
 
 int RunPreparedTest(int (*test)()) {
@@ -3211,6 +3212,7 @@ int RunPreparedTest(int (*test)()) {
 }
 
 int main() {
+    if (std::getenv("CMM_TEST_THREAD_DUMP_ONLY")) return TestThreadDump();
     if (std::getenv("CMM_TEST_PRESENT_ONLY")) {
         if (RunPreparedTest(TestPresentBackendBackBufferLifetime) != 0) return 1;
         return 0;
@@ -3316,6 +3318,7 @@ int main() {
     if (RunPreparedTest(TestControlRefinements) != 0) return 1;
     if (RunPreparedTest(TestChartControl) != 0) return 1;
     if (RunPreparedTest(TestDiagnostics) != 0) return 1;
+    if (TestThreadDump() != 0) return 1;
     if (RunPreparedTest(TestManagedFiles) != 0) return 1;
     if (RunPreparedTest(TestToasts) != 0) return 1;
     if (RunPreparedTest(TestRowTooltips) != 0) return 1;

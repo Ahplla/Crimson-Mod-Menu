@@ -1255,9 +1255,10 @@ int SelfGetTabContent(const char* tab_key, const char* lang_code, CrimsonModTabC
         // [GameHTML] settingsview.html:338 SettingEnumSlider presents the backend in its own enum row.
         const auto& rendererI18n = cmm::I18nManager::Instance();
         const char* rendererLanguage = lang_code ? lang_code : "";
-        static thread_local std::string rendererTitle, presentLabel, dcompLabel;
+        static thread_local std::string rendererTitle, rendererDescription, presentLabel, dcompLabel;
         static thread_local const char* rendererOptions[2];
         rendererTitle = rendererI18n.GetTextForLanguage(rendererLanguage, "cmm_renderer_title");
+        rendererDescription = rendererI18n.GetTextForLanguage(rendererLanguage, "cmm_renderer_description");
         presentLabel = rendererI18n.GetTextForLanguage(rendererLanguage, "cmm_renderer_present");
         dcompLabel = rendererI18n.GetTextForLanguage(rendererLanguage, "cmm_renderer_dcomp");
         rendererOptions[0] = presentLabel.c_str();
@@ -1265,6 +1266,7 @@ int SelfGetTabContent(const char* tab_key, const char* lang_code, CrimsonModTabC
         s_persist_items[3] = crimson::RequiresRestart(crimson::Dropdown("Rendering.Renderer",
             rendererTitle.c_str(),
             0, rendererOptions));
+        s_persist_items[3].description = rendererDescription.c_str();
         s_persist_items[3].current_value = crimson::Value(static_cast<int>(cfg.renderer));
         s_sections[3] = {
             "sec_self_persistence",
@@ -2179,7 +2181,7 @@ void RegisterMenu() {
 DWORD WINAPI RunMenu(void*) {
     cmm::InitLog(g_self_module);
     cmm::InitializeLoadedModuleLog(g_self_module);
-    cmm::InstallCrashHandler();
+    cmm::InstallCrashHandler([] { return cmm::Overlay::Instance().GetGameWindow(); });
     if (!cmm::StartCallbackWatchdog()) {
         cmm::LogWarn("Callback watchdog unavailable; elapsed time will only be checked when callbacks return");
     }
@@ -2234,7 +2236,12 @@ DWORD WINAPI RunMenu(void*) {
     cmm::scanner::ResetScannerCaches();
     cmm::ModLogStore::Instance().Shutdown();
     cmm::ShutdownLoadedModuleLog();
-    cmm::UninstallCrashHandler();
+    if (!cmm::UninstallCrashHandler()) {
+        cmm::LogError("crash_dump_worker_pending=1; self_pin_retained=1");
+        g_worker_exit_code.store(1, std::memory_order_release);
+        g_worker_finished.store(true, std::memory_order_release);
+        ExitThread(1);
+    }
     cmm::ShutdownLog();
     // 与 CrimsonRoute 对齐：在线程内发布完成状态，自保持引用由显式关闭入口释放
     // Align with CrimsonRoute: publish completion on the worker and release the self-pin from the explicit close path
