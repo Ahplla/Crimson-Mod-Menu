@@ -25,6 +25,10 @@ public:
     // Stop the hooks and the background thread and release related resources
     bool Stop();
 
+    CrimsonOverlayBackend GetOverlayBackend() const noexcept {
+        return m_backend.load(std::memory_order_acquire);
+    }
+
     // 菜单开启/关闭状态控制
     // Menu open/close state control
     bool IsOpen() const noexcept { return m_isOpen.load(std::memory_order_acquire); }
@@ -77,7 +81,8 @@ private:
     // 自身模块句柄（用于定位嵌入资源）
     // Handle of this module (used to locate embedded resources)
     HMODULE            m_selfModule = nullptr;
-    bool               m_useComposition = false;
+    std::atomic<CrimsonOverlayBackend> m_backend{CRIMSON_OVERLAY_BACKEND_UNKNOWN};
+    bool UsesComposition() const noexcept { return GetOverlayBackend() == CRIMSON_OVERLAY_BACKEND_DIRECT_COMPOSITION; }
     DcompBackend       m_composition;
     // 后台维护线程句柄
     // Background maintenance thread handle

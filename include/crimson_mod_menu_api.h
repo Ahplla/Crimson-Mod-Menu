@@ -1729,6 +1729,14 @@ typedef struct CrimsonMemoryRegion {
 // Import names live only during the callback; ordinal imports have a null symbol, and returning 0 stops enumeration.
 typedef int (*CrimsonImportVisitFn)(const char* import_module, const char* symbol, uint16_t ordinal, void** slot, void* context);
 
+// 注册图层的宿主输出后端；两种后端都向模组提供 Direct2D 绘制目标。
+// Host output backend for registered layers. Both backends provide a Direct2D render target.
+typedef enum CrimsonOverlayBackend {
+    CRIMSON_OVERLAY_BACKEND_UNKNOWN = 0,
+    CRIMSON_OVERLAY_BACKEND_PRESENT = 1,
+    CRIMSON_OVERLAY_BACKEND_DIRECT_COMPOSITION = 2
+} CrimsonOverlayBackend;
+
 typedef struct CrimsonModMenuApiV1 {
     uint32_t api_version;
     uint32_t struct_size;
@@ -1921,6 +1929,9 @@ typedef struct CrimsonModMenuApiV1 {
     // 为模块附近预留 Hook 跳板空间；同一映像重复调用不会重复占用，失败不改变现有 Hook。
     // Reserve nearby hook trampoline space once per image; failure does not change existing hooks.
     int (*prepare_hook_memory)(const char* module_name);
+    // 返回本次运行选择的宿主后端；启动前或释放后返回 UNKNOWN，可从任意线程查询。
+    // Return the host backend selected for this run, or UNKNOWN before selection and after release. Callable on any thread.
+    CrimsonOverlayBackend (*get_overlay_backend)(void);
 } CrimsonModMenuApiV1;
 
 #define CRIMSON_MOD_MENU_API_V1_BASE_SIZE ((uint32_t)offsetof(CrimsonModMenuApiV1, set_tab_actions))

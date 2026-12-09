@@ -627,6 +627,12 @@ void HostConfigStore::UpdateUiSoundVolume(unsigned percent) {
     audio::SetVolume(percent * 0.01f);
 }
 
+void HostConfigStore::UpdateRenderer(OverlayRendererMode renderer) {
+    if (renderer != OverlayRendererMode::Present && renderer != OverlayRendererMode::DirectComposition) return;
+    std::lock_guard lock(g_cfg_mutex);
+    g_cfg.renderer = renderer;
+}
+
 void HostConfigStore::UpdateMenuBackground(MenuBackgroundMode mode) {
     if (mode != MenuBackgroundMode::Automatic && mode != MenuBackgroundMode::Menu && mode != MenuBackgroundMode::Gameplay) return;
     std::lock_guard<std::mutex> lock(g_cfg_mutex);

@@ -5,6 +5,7 @@
 | Symptom | Checks and next action |
 | --- | --- |
 | F5 has no visible effect | Check that the ASI loader loads CrimsonModMenu.asi, confirm the configured ToggleKey, and focus the game window |
+| The menu or registered layers fail to display with the default Present renderer | Select DirectComposition, save and restart the game. If the menu is invisible, change Renderer in CrimsonModMenu.ini while the game is closed. [Renderer settings](Configuration.md#switching-the-overlay-renderer) |
 | A mod is absent from the list | Confirm that its plugin loaded and that the mod supports registration with this menu |
 | A setting returns after restarting | Use Save, then check the participating mod's configuration location and write access |
 | A controller combination behaves differently | Review GamepadToggle and use canonical names such as Back and LeftShoulder |

@@ -3,6 +3,8 @@
 
 Crimson Mod Menu brings mod settings, host managed persistence, managed logging, multi mod safe hooking, memory scanning, radial shortcuts, custom pages, and game overlays into Crimson Desert through a versioned C API and header only C++ SDK.
 
+If the default Present renderer does not display the menu correctly, select DirectComposition in General, Configuration & Saving, then save and restart the game. If the menu is invisible, the same setting is available in CrimsonModMenu.ini. [Renderer settings](wiki/Configuration.md#switching-the-overlay-renderer)
+
 ## SDK files to download and how to install
 
 Players and mod authors install different files:

@@ -1,6 +1,6 @@
 # API Index
 
-On Windows x64, the current v1 table is 960 bytes and contains api_version, struct_size, and 119 operations. The original 200 byte prefix remains supported. [Versions](Versions.md#compatible-table-prefixes) lists the appended members and their size boundaries. Return values of int generally use 1 for success and 0 for an unsuccessful request. State queries, text sizes, handles, and bitmasks have the specific meanings listed here.
+On Windows x64, the current v1 table is 968 bytes and contains api_version, struct_size, and 120 operations. The original 200 byte prefix remains supported. [Versions](Versions.md#compatible-table-prefixes) lists the appended members and their size boundaries. Return values of int generally use 1 for success and 0 for an unsuccessful request. State queries, text sizes, handles, and bitmasks have the specific meanings listed here.
 
 ## Function table
 
@@ -125,6 +125,7 @@ On Windows x64, the current v1 table is 960 bytes and contains api_version, stru
 | windows_hook_remove | int | const char* mod_id, void* handle | Remove a hook created by windows_hook_install |
 | scan_imports | int | const char* module_name, CrimsonImportVisitFn visitor, void* context | Enumerate imported modules and symbols for a loaded PE64 module |
 | prepare_hook_memory | int | const char* module_name | Reserve nearby hook trampoline memory once for module_name |
+| get_overlay_backend | CrimsonOverlayBackend | None | Optional query for the running host overlay backend. [Overlay layers](Overlays.md#which-backend-draws-my-layer) |
 
 Use CRIMSON_API_HAS to check an operation against the returned table size before calling it. [Versions](Versions.md) explains shorter version 1 tables and ownership.
 
