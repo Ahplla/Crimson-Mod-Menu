@@ -129,14 +129,8 @@ public:
     bool IsBound() const noexcept { return m_bound; }
     // 颜色通知线程只读取已发布的绑定状态，不访问正在重建的渲染资源。
     // The color notification thread only reads published bind state, never resources being rebuilt.
-    bool MatchesBoundColorSpace(IDXGISwapChain* chain, DXGI_COLOR_SPACE_TYPE color) const noexcept {
-        const std::uint64_t binding =
-            m_bindingGeneration.load(std::memory_order_acquire);
-        return binding != 0 &&
-            m_colorSpaceChain.load(std::memory_order_acquire) == chain &&
-            m_colorSpaceGeneration.load(std::memory_order_acquire) == binding &&
-            m_boundColorSpace.load(std::memory_order_acquire) == static_cast<int>(color);
-    }
+    // Called with the render lock held, after DXGI accepts a notification.
+    bool RefreshBoundColorSpace(IDXGISwapChain* chain, DXGI_COLOR_SPACE_TYPE color, bool supported);
     bool IsD3D12() const noexcept { return m_isD3D12; }
     IDXGISwapChain* GetBoundSwapChain() const noexcept { return m_swapChain; }
     HWND GetBoundWindow() const noexcept { return m_hwnd; }
@@ -158,7 +152,7 @@ private:
     // 记录 Crimson Route 的 BGRA 上传和透明合成命令。
     // Record the Crimson Route BGRA upload and transparent compositing commands.
     bool RecordD3D12Output(ID3D12GraphicsCommandList* list, std::size_t frame,
-                           UINT backBufferIndex, ID3D12Resource* target,
+                           ID3D12Resource* target,
                            D3D12_CPU_DESCRIPTOR_HANDLE rtv,
                            D3D12_CPU_DESCRIPTOR_HANDLE srgbRtv);
     // 将 CMM DIB 上传到 D3D11 私有层，不改动游戏 immediate context 的资源绑定。
@@ -170,7 +164,7 @@ private:
                               UINT navigationStride);
     // 比较 CMM 逐行输出，并只标记真正变化的保守矩形。
     // Compare CMM row output and mark only conservative rectangles that really changed.
-    void UpdatePreparedContent(bool* changed, bool* fullFrameChanged);
+    void UpdatePreparedContent();
     // 释放软件 DIB 资源
     // Release the software DIB resources
     void ReleaseSoftwareDib();
@@ -204,18 +198,12 @@ private:
     // 绑定状态
     // Bind state
     bool                  m_bound = false;
-    std::atomic<IDXGISwapChain*> m_colorSpaceChain{nullptr};
+    std::uintptr_t m_boundChainIdentity = 0;
     std::atomic<int> m_boundColorSpace{-1};
     bool                  m_isD3D12 = false;
     // 仅作身份比较，不持有引用：持有交换链引用会阻止游戏销毁并重建它（DLSS/显示模式切换）
     // Identity comparison only, no reference held: holding one would stop the game from destroying and recreating it (DLSS / display-mode switch)
     IDXGISwapChain*       m_swapChain = nullptr;
-    // 交换链绑定代次：颜色通知线程用该原子值确认世代未发生变化。
-    // Swap-chain binding generation used by the color-notification thread to confirm the generation is unchanged.
-    std::atomic<std::uint64_t> m_bindingGeneration{0};
-    // 颜色空间通知对应的精确交换链绑定代次。
-    // Exact swap-chain binding generation associated with the published color space.
-    std::atomic<std::uint64_t> m_colorSpaceGeneration{0};
     HWND                  m_hwnd = nullptr;
     UINT                  m_width = 0;
     UINT                  m_height = 0;
