@@ -71,19 +71,34 @@ size_t ReadLog(void* context, mz_uint64 offset, void* data, size_t size) {
     return read;
 }
 
-bool AddLog(mz_zip_archive& zip, const fs::path& path, const std::u8string& name) {
+bool IsSupportFile(const fs::path& path) {
+    const auto extension = path.extension();
+    for (const auto* supported : {L".ini", L".log", L".logs", L".dmp"}) {
+        if (_wcsicmp(extension.c_str(), supported) == 0) return true;
+    }
+    return false;
+}
+
+enum class AddResult { Added, Vanished, Failed };
+
+AddResult AddSupportFile(mz_zip_archive& zip, const fs::path& path, const std::u8string& name) {
     File source{CreateFileW(path.c_str(), GENERIC_READ,
         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
         FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_SEQUENTIAL_SCAN, nullptr)};
     BY_HANDLE_FILE_INFORMATION info{};
-    if (!source || !GetFileInformationByHandle(source.handle, &info) ||
+    if (!source) {
+        const DWORD error = GetLastError();
+        return error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND ? AddResult::Vanished : AddResult::Failed;
+    }
+    if (!GetFileInformationByHandle(source.handle, &info) ||
         (info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)))
-        return false;
+        return AddResult::Failed;
 
     LogReader reader{source.handle, (static_cast<mz_uint64>(info.nFileSizeHigh) << 32) | info.nFileSizeLow};
     constexpr mz_uint flags = MZ_BEST_SPEED | MZ_ZIP_FLAG_WRITE_HEADER_SET_SIZE;
-    return mz_zip_writer_add_read_buf_callback(&zip, reinterpret_cast<const char*>(name.c_str()),
+    const bool added = mz_zip_writer_add_read_buf_callback(&zip, reinterpret_cast<const char*>(name.c_str()),
         ReadLog, &reader, reader.length, nullptr, nullptr, 0, flags, nullptr, 0, nullptr, 0) && !reader.failed;
+    return added ? AddResult::Added : AddResult::Failed;
 }
 
 } // namespace
@@ -115,7 +130,7 @@ LogExportResult WriteLogArchive(const fs::path& root, const fs::path& destinatio
                 it.disable_recursion_pending();
                 continue;
             }
-            if ((attributes & FILE_ATTRIBUTE_DIRECTORY) || _wcsicmp(path.extension().c_str(), L".log") != 0)
+            if ((attributes & FILE_ATTRIBUTE_DIRECTORY) || !IsSupportFile(path))
                 continue;
 
             if (!temp.owned) {
@@ -125,16 +140,13 @@ LogExportResult WriteLogArchive(const fs::path& root, const fs::path& destinatio
                 temp.owned = true;
                 temp.zip.m_pWrite = WriteZip;
                 temp.zip.m_pIO_opaque = &temp;
-                if (!mz_zip_writer_init_v2(&temp.zip, 0, 0)) return LogExportResult::Failed;
+                if (!mz_zip_writer_init_v2(&temp.zip, 0, MZ_ZIP_FLAG_WRITE_ZIP64)) return LogExportResult::Failed;
             }
 
-            if (!AddLog(temp.zip, path, path.lexically_relative(root).generic_u8string())) {
-                const DWORD err = GetLastError();
-                if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) continue;
+            if (AddSupportFile(temp.zip, path, path.lexically_relative(root).generic_u8string()) == AddResult::Failed)
                 return LogExportResult::Failed;
-            }
         }
-        if (!temp.owned) return LogExportResult::Empty;
+        if (!temp.owned || !mz_zip_reader_get_num_files(&temp.zip)) return LogExportResult::Empty;
         if (!mz_zip_writer_finalize_archive(&temp.zip) || !FlushFileBuffers(temp.file.handle) ||
             !temp.file.Close() || !MoveFileW(temp.path.c_str(), destination.c_str()))
             return LogExportResult::Failed;

@@ -399,6 +399,12 @@ HostConfig HostConfigStore::Load() {
             if (TryGetConfigValue(doc.value, "Diagnostics", "Performance", &val)) {
                 loaded.diagnostics_enabled = ParseBoolValue(val, true);
             }
+            if (TryGetConfigValue(doc.value, "Diagnostics", "CrashReportsPerType", &val)) {
+                int limit = 0;
+                const auto parsed = std::from_chars(val.data(), val.data() + val.size(), limit);
+                if (parsed.ec == std::errc{} && parsed.ptr == val.data() + val.size())
+                    loaded.crash_reports_per_type = std::clamp(limit, 1, thread_dump::kMaxReportsPerType);
+            }
             if (TryGetConfigValue(doc.value, "Diagnostics", "PeriodSeconds", &val)) {
                 unsigned seconds = 60;
                 const auto parsed = std::from_chars(val.data(), val.data() + val.size(), seconds);
@@ -454,6 +460,7 @@ HostConfig HostConfigStore::Load() {
         audio::SetVolume(loaded.ui_sound_volume * 0.01f);
         SetCallbackTimeoutMs(loaded.callback_timeout_ms);
         Diagnostics::Instance().SetEnabled(loaded.diagnostics_enabled);
+        thread_dump::SetRetentionLimit(loaded.crash_reports_per_type);
         Diagnostics::Instance().SetPeriodSeconds(loaded.diagnostics_period_seconds);
         g_gamepad_icon_style.store(loaded.gamepad_icon_style, std::memory_order_relaxed);
         g_cfg_dirty.store(false, std::memory_order_release);
@@ -584,6 +591,12 @@ void HostConfigStore::UpdateDiagnosticsPeriodSeconds(unsigned seconds) {
     Diagnostics::Instance().SetPeriodSeconds(seconds);
 }
 
+void HostConfigStore::UpdateCrashReportsPerType(int limit) {
+    std::lock_guard lock(g_cfg_mutex);
+    g_cfg.crash_reports_per_type = std::clamp(limit, 1, thread_dump::kMaxReportsPerType);
+    thread_dump::SetRetentionLimit(g_cfg.crash_reports_per_type);
+}
+
 void HostConfigStore::UpdateToastsEnabled(bool enabled) {
     {
         std::lock_guard lock(g_cfg_mutex);
@@ -676,6 +689,7 @@ void HostConfigStore::ResetDefaults() {
     auto radialEntries = std::move(g_cfg.radial_entries);
     g_cfg = HostConfig{};
     Diagnostics::Instance().SetEnabled(g_cfg.diagnostics_enabled);
+    thread_dump::SetRetentionLimit(g_cfg.crash_reports_per_type);
     Diagnostics::Instance().SetPeriodSeconds(g_cfg.diagnostics_period_seconds);
     g_toasts_enabled.store(g_cfg.toasts_enabled,std::memory_order_release);
     g_cfg.mod_enabled = std::move(modEnabled);
@@ -778,6 +792,7 @@ bool HostConfigStore::WriteConfigFile(const std::wstring& path, const HostConfig
     SetConfigValue(doc.value, "General", "AutoSave", cfg.auto_save ? "true" : "false");
     SetConfigValue(doc.value, "Diagnostics", "Logging", cfg.logging_enabled ? "true" : "false");
     SetConfigValue(doc.value, "Diagnostics", "Performance", cfg.diagnostics_enabled ? "true" : "false");
+    SetConfigValue(doc.value, "Diagnostics", "CrashReportsPerType", std::to_string(cfg.crash_reports_per_type));
     SetConfigValue(doc.value, "Diagnostics", "PeriodSeconds", std::to_string(cfg.diagnostics_period_seconds));
     SetConfigValue(doc.value, "Notifications", "Enabled", cfg.toasts_enabled ? "true" : "false");
     SetConfigValue(doc.value, "Safety", "CallbackTimeoutMs", std::to_string(cfg.callback_timeout_ms));

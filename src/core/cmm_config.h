@@ -1,5 +1,7 @@
 #pragma once
 
+#include "cmm_thread_dump.h"
+
 // 文件用途：宿主自身配置（CrimsonModMenu.ini）的声明与异步存取接口
 // File purpose: declarations and async access interface for the host's own config (CrimsonModMenu.ini)
 
@@ -69,6 +71,7 @@ struct HostConfig {
     bool        diagnostics_enabled = true;
     // 诊断聚合写盘周期，默认 60 秒，允许 10 到 600 秒。
     // Aggregation period for diagnostics output, 60 seconds by default, valid from 10 through 600 seconds
+    int         crash_reports_per_type = thread_dump::kMaxReportsPerType;
     unsigned    diagnostics_period_seconds = 60;
     bool        logging_enabled   = true;        // 是否启用诊断日志文件输出（可在菜单或 INI 中关闭）
                                                  // Whether diagnostic log file output is enabled (can be disabled in menu or INI)
@@ -133,6 +136,7 @@ public:
     // 性能诊断开关与聚合周期；关闭时立刻停止采样
     // Performance diagnostics switch and aggregation period; disabling stops sampling immediately
     void UpdateDiagnosticsEnabled(bool enabled);
+    void UpdateCrashReportsPerType(int limit);
     void UpdateDiagnosticsPeriodSeconds(unsigned seconds);
     bool ToastsEnabled() const noexcept;
     void UpdateAutoSave(bool enabled);
