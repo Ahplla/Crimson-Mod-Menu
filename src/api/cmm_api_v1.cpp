@@ -710,6 +710,7 @@ const CrimsonModMenuApiV1 kApiV1 = {
     [](const char* module) {
         return cmm::api::Guarded("PrepareHookMemory", 0, [&] { return cmm::hook::PrepareModuleHookMemory(module) ? 1 : 0; });
     },
+    []() { return cmm::Overlay::Instance().GetOverlayBackend(); },
 };
 }
 

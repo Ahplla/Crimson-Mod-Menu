@@ -1057,7 +1057,7 @@ int SelfGetTabContent(const char* tab_key, const char* lang_code, CrimsonModTabC
         static thread_local std::string s_radial_key;
         static thread_local std::string s_radial_pad;
         static thread_local CrimsonModSettingItem s_radial_items[3];
-        static thread_local CrimsonModSettingItem s_persist_items[3];
+        static thread_local CrimsonModSettingItem s_persist_items[4];
         static thread_local CrimsonModSettingItem s_test_items[3];
         static thread_local CrimsonModSettingItem s_toast_items[1];
         static thread_local CrimsonModSettingItem s_diag_items[3];
@@ -1251,11 +1251,26 @@ int SelfGetTabContent(const char* tab_key, const char* lang_code, CrimsonModTabC
             s_radial_items,
             3
         };
+        // [GameHTML] settingsview.html:338 SettingEnumSlider 将后端显示为独立的枚举行。
+        // [GameHTML] settingsview.html:338 SettingEnumSlider presents the backend in its own enum row.
+        const auto& rendererI18n = cmm::I18nManager::Instance();
+        const char* rendererLanguage = lang_code ? lang_code : "";
+        static thread_local std::string rendererTitle, presentLabel, dcompLabel;
+        static thread_local const char* rendererOptions[2];
+        rendererTitle = rendererI18n.GetTextForLanguage(rendererLanguage, "cmm_renderer_title");
+        presentLabel = rendererI18n.GetTextForLanguage(rendererLanguage, "cmm_renderer_present");
+        dcompLabel = rendererI18n.GetTextForLanguage(rendererLanguage, "cmm_renderer_dcomp");
+        rendererOptions[0] = presentLabel.c_str();
+        rendererOptions[1] = dcompLabel.c_str();
+        s_persist_items[3] = crimson::RequiresRestart(crimson::Dropdown("Rendering.Renderer",
+            rendererTitle.c_str(),
+            0, rendererOptions));
+        s_persist_items[3].current_value = crimson::Value(static_cast<int>(cfg.renderer));
         s_sections[3] = {
             "sec_self_persistence",
             PickByLang(lang_code, kSelfSecPersistence, std::size(kSelfSecPersistence), "Configuration & Saving"),
             s_persist_items,
-            3
+            static_cast<uint32_t>(std::size(s_persist_items))
         };
         s_sections[4] = {
             "sec_self_testing",
@@ -1884,6 +1899,10 @@ void SelfOnSettingChanged(const char*, const char* key, const CrimsonSettingValu
     if (!key || !val) return;
     if (val->type == CRIMSON_VALUE_INT) {
         auto& config = cmm::HostConfigStore::Instance();
+        if (std::strcmp(key, "Rendering.Renderer") == 0) {
+            config.UpdateRenderer(static_cast<cmm::OverlayRendererMode>(val->int_val));
+            return;
+        }
         if (std::strcmp(key,"Appearance.MenuBackground")==0) { config.UpdateMenuBackground(static_cast<cmm::MenuBackgroundMode>(val->int_val)); return; }
         if (std::strcmp(key,"Appearance.MenuBackgroundOpacity")==0) { config.UpdateMenuBackgroundOpacity(static_cast<unsigned>(val->int_val)); return; }
         if (std::strcmp(key,"Appearance.RadialBackgroundOpacity")==0) { config.UpdateRadialBackgroundOpacity(static_cast<unsigned>(val->int_val)); return; }

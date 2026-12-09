@@ -631,8 +631,9 @@ inline bool LoadApi(CrimsonModMenuApiV1& out, HMODULE host = detail::HostModule(
     CMM_REQUIRE_ADVERTISED(windows_hook_remove);
     CMM_REQUIRE_ADVERTISED(scan_imports);
     CMM_REQUIRE_ADVERTISED(prepare_hook_memory);
+    CMM_REQUIRE_ADVERTISED(get_overlay_backend);
 #undef CMM_REQUIRE_ADVERTISED
-    static_assert(offsetof(CrimsonModMenuApiV1, prepare_hook_memory) + sizeof(api.prepare_hook_memory) == sizeof(api),
+    static_assert(offsetof(CrimsonModMenuApiV1, get_overlay_backend) + sizeof(api.get_overlay_backend) == sizeof(api),
                   "Update LoadApi validation when extending CrimsonModMenuApiV1");
     std::memset(reinterpret_cast<unsigned char*>(&api)+api.struct_size,0,sizeof(api)-api.struct_size);
     out = api;
@@ -808,6 +809,9 @@ public:
     }
     uint64_t GameFontRevision() const {
         return CRIMSON_API_HAS(api_, game_font_revision) ? api_.game_font_revision() : 0;
+    }
+    CrimsonOverlayBackend GetOverlayBackend() const {
+        return CRIMSON_API_HAS(api_, get_overlay_backend) ? api_.get_overlay_backend() : CRIMSON_OVERLAY_BACKEND_UNKNOWN;
     }
     bool GetOverlayFrameInfo(CrimsonOverlayFrameInfo& out_info) const {
         out_info = {};

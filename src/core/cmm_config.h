@@ -138,6 +138,7 @@ public:
     void UpdateAutoSave(bool enabled);
     void UpdateLoggingEnabled(bool enabled);
     void UpdateUiSoundVolume(unsigned percent);
+    void UpdateRenderer(OverlayRendererMode renderer);
     void UpdateMenuBackground(MenuBackgroundMode mode);
     void UpdateMenuBackgroundOpacity(unsigned percent);
     void UpdateRadialBackgroundOpacity(unsigned percent);

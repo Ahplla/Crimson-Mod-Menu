@@ -28,6 +28,9 @@ public:
     // 在宿主工作线程维护 Crimson Route 独立透明窗口与内容。
     // Maintain the Crimson Route independent transparent window and content on the host worker.
     void Tick();
+    // 在下一次合成更新前派发宿主线程消息，同时等待停止和维护事件。
+    // Dispatch host thread messages while waiting for stop and maintenance events before the next composition tick.
+    static DWORD WaitForWorkerEvents(DWORD count, const HANDLE* events, DWORD timeoutMs);
     // 释放 Crimson Route DirectComposition 设备、surface 和窗口。
     // Release the Crimson Route DirectComposition device, surface and window.
     void Release();
@@ -36,6 +39,7 @@ public:
     HWND GameWindow() const noexcept;
 
 private:
+    void Tick(HWND captured, bool allowDiscovery);
     bool Create(HWND game, UINT width, UINT height);
     struct Impl;
     std::unique_ptr<Impl> m_impl;

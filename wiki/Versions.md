@@ -7,7 +7,7 @@
 | Product version | 1.4.0 | Crimson Mod Menu product identity covered by this edition |
 | API version | 1 | The single function table obtained through CrimsonModMenu_GetApi |
 | Registration ABI version | 1 | Value supplied in CrimsonModRegistration.abi_version |
-| Function table | CrimsonModMenuApiV1 | 119 operations covering public mod features (960 bytes on Windows x64) |
+| Function table | CrimsonModMenuApiV1 | 120 operations covering public mod features (968 bytes on Windows x64) |
 
 These dimensions are separate. A participating mod also has its own mod_version string. Settings, overlays, audio, hotkeys, fonts, charts, Toasts, radial menus, host persistence, managed logging, memory scanning, and multi-mod hooks all share the same unified version 1 table.
 
@@ -38,7 +38,7 @@ Crimson Mod Menu handles shared runtime infrastructure cleanly so you can focus 
 
 The entry point accepts uint32_t api_version, void* out_api and uint32_t out_size, and returns int. Resolve it using CrimsonModMenuGetApiFn. Zero the destination before requesting CRIMSON_MOD_MENU_API_VERSION_1 and sizeof(CrimsonModMenuApiV1).
 
-Success returns 1. api_version is 1 and struct_size reports the number of bytes copied. On Windows x64, the full current table is 960 bytes. The original 24 operations occupy a 200 byte prefix, which remains accepted. Shorter tables contain complete members from the start of the same table. Capacity from 200 to 959 bytes must end on an eight byte member boundary. A capacity of at least 960 bytes receives the current complete table, leaving any additional tail space unchanged.
+Success returns 1. api_version is 1 and struct_size reports the number of bytes copied. On Windows x64, the full current table is 968 bytes. The original 24 operations occupy a 200 byte prefix, which remains accepted. Shorter tables contain complete members from the start of the same table. Capacity from 200 to 967 bytes must end on an eight byte member boundary. A capacity of at least 968 bytes receives the current complete table, leaving any additional tail space unchanged.
 
 An unsupported version, null destination, capacity below 200 bytes or incomplete member boundary returns 0 and leaves the destination unchanged. Use the result only after successful negotiation and validation. Keep all returned pointers valid by keeping the host loaded.
 
@@ -120,6 +120,7 @@ The first 384 bytes contain 47 operations, ending with dismiss_toast. Later capa
 | windows_hook_remove | 936 | 944 | 117 |
 | scan_imports | 944 | 952 | 118 |
 | prepare_hook_memory | 952 | 960 | 119 |
+| get_overlay_backend | 960 | 968 | 120 |
 
 The previous 792 byte table remains a valid prefix through file_import_legacy. Use the returned struct_size and CRIMSON_API_HAS to check each capability before calling it.
 

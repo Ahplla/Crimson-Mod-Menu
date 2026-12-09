@@ -64,9 +64,22 @@ struct BuiltinL10nRow {
     std::array<const char*, 15> texts;
 };
 
+constexpr auto SameText(const char* text) {
+    std::array<const char*, kGameLangs.size()> translations{};
+    translations.fill(text);
+    return translations;
+}
+
 // 内置多语言文案总表：菜单 UI 用到的全部键
 // Master table of built-in localized strings for every key used by the menu UI
 constexpr BuiltinL10nRow kBuiltinRows[] = {
+    { "cmm_renderer_title", {
+        "Overlay renderer (restart required)", "叠加层渲染后端（需要重启游戏）", "疊加層算繪後端（需要重新啟動遊戲）", "오버레이 렌더러 (게임 재시작 필요)", "オーバーレイ描画方式（ゲームの再起動が必要）",
+        "Overlay-Renderer (Neustart erforderlich)", "Rendu de la superposition (redémarrage requis)", "Renderizado de superposición (requiere reinicio)", "Renderizado de superposición (requiere reinicio)", "Renderização da sobreposição (requer reinício)",
+        "Рендерер оверлея (требуется перезапуск)", "Rendering overlay (riavvio richiesto)", "Renderer nakładki (wymaga ponownego uruchomienia)", "Katman işleyicisi (yeniden başlatma gerekir)", "عارض التراكب (يتطلب إعادة تشغيل اللعبة)"
+    } },
+    { "cmm_renderer_present", SameText("Present") },
+    { "cmm_renderer_dcomp", SameText("DirectComposition") },
     { "cmm_font_auto", { "Automatic", "自动", "自動", "자동", "自動", "Automatisch", "Automatique", "Automática", "Automática", "Automática", "Автоматически", "Automatico", "Automatycznie", "Otomatik", "تلقائي" } },
     { "cmm_font_game", { "Game font", "游戏字体", "遊戲字型", "게임 글꼴", "ゲームのフォント", "Spielschrift", "Police du jeu", "Fuente del juego", "Fuente del juego", "Fonte do jogo", "Шрифт игры", "Carattere del gioco", "Czcionka gry", "Oyun yazı tipi", "خط اللعبة" } },
     { "cmm_font_search", { "Search fonts", "搜索字体", "搜尋字型", "글꼴 검색", "フォントを検索", "Schriftarten suchen", "Rechercher une police", "Buscar fuentes", "Buscar fuentes", "Buscar fontes", "Поиск шрифтов", "Cerca caratteri", "Szukaj czcionek", "Yazı tipi ara", "البحث عن الخطوط" } },

@@ -16,7 +16,12 @@ int TestTabScroll() {
     { std::ofstream file(path); file << "[Rendering]\nRenderer=DirectComposition\n"; }
     config.SetPath(path.wstring());
     SCROLL_CHECK(config.Load().renderer == cmm::OverlayRendererMode::DirectComposition);
-    config.UpdateLanguageOverride("eng");
+    config.UpdateRenderer(cmm::OverlayRendererMode::Present);
+    config.RequestAsyncSave();
+    SCROLL_CHECK(config.FlushPendingSave());
+    SCROLL_CHECK(config.Load().renderer == cmm::OverlayRendererMode::Present);
+    config.UpdateRenderer(cmm::OverlayRendererMode::DirectComposition);
+    config.RequestAsyncSave();
     SCROLL_CHECK(config.FlushPendingSave());
     SCROLL_CHECK(config.Load().renderer == cmm::OverlayRendererMode::DirectComposition);
     { std::ofstream file(path); file << "[Rendering]\nRenderer=Unknown\n"; }

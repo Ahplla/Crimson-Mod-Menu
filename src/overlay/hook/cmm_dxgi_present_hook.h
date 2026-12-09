@@ -31,8 +31,8 @@ using PresentRequestCloseCallback = std::function<void()>;
 // - D3D12 DIRECT queue and canonical COM identity validation (prevents OptiScaler/Streamline side-chain mismatches)
 // - 非阻塞 ResizeBuffers / ResizeBuffers1 状态机 + 逐缓冲 presentation queue 捕获
 // - Non-blocking ResizeBuffers / ResizeBuffers1 state machine + per-buffer presentation queue capture
-// - SetColorSpace1 色彩空间校验与延迟重绑
-// - SetColorSpace1 color-space validation and deferred rebinding
+// - SetColorSpace1 色彩空间校验与原地更新
+// - SetColorSpace1 color-space validation and in-place updates
 // - 消费者到提供者逆序安全卸载 + ScopedRuntimeHookCall 在途排空
 // - Safe reverse-order (consumer to provider) unhooking + ScopedRuntimeHookCall in-flight drain
 class DxgiPresentHookEngine {
@@ -46,7 +46,7 @@ public:
     bool Start(HMODULE selfModule,
                PresentFramePrepareCallback prepareCb,
                PresentRenderCallback renderCb,
-               PresentRequestCloseCallback closeCb);
+               PresentRequestCloseCallback closeCb, bool allowWindowDiscovery = false);
     // 卸载全部钩子并释放捕获状态
     // Remove all hooks and release captured state
     bool Stop();

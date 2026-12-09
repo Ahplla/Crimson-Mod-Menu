@@ -22,6 +22,8 @@ int TestApiFromC(void) {
     CrimsonTextEditorHandle editor;
     char text[32] = {0};
     if (!CrimsonModMenu_GetApi(1, &api, sizeof(api))) return 1;
+    if (!CRIMSON_API_HAS(api, get_overlay_backend) ||
+        api.get_overlay_backend() != CRIMSON_OVERLAY_BACKEND_UNKNOWN) return 1;
     if (!CRIMSON_API_HAS(api,ui_sound_event_name) || !api.ui_sound_event_name(CRIMSON_SOUND_CONFIRM) ||
         !api.play_ui_sound(CRIMSON_SOUND_SILENT,1.0f)) return 1;
     reg.abi_version = 1;
