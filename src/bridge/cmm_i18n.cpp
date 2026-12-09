@@ -78,6 +78,23 @@ constexpr BuiltinL10nRow kBuiltinRows[] = {
         "Overlay-Renderer (Neustart erforderlich)", "Rendu de la superposition (redémarrage requis)", "Renderizado de superposición (requiere reinicio)", "Renderizado de superposición (requiere reinicio)", "Renderização da sobreposição (requer reinício)",
         "Рендерер оверлея (требуется перезапуск)", "Rendering overlay (riavvio richiesto)", "Renderer nakładki (wymaga ponownego uruchomienia)", "Katman işleyicisi (yeniden başlatma gerekir)", "عارض التراكب (يتطلب إعادة تشغيل اللعبة)"
     } },
+    { "cmm_renderer_description", {
+        "Present is the default. If the menu or a mod overlay does not display correctly, select DirectComposition. Save your changes and restart the game.",
+        "默认使用 Present。如果菜单或模组叠加层显示异常，可以切换到 DirectComposition。保存设置后，重启游戏即可生效。",
+        "預設使用 Present。如果選單或模組疊加層顯示異常，可以切換至 DirectComposition。儲存設定後，重新啟動遊戲即可生效。",
+        "기본값은 Present입니다. 메뉴나 모드 오버레이가 제대로 표시되지 않으면 DirectComposition을 선택하세요. 설정을 저장한 뒤 게임을 다시 시작하세요.",
+        "初期設定は Present です。メニューや MOD のオーバーレイが正しく表示されない場合は、DirectComposition に切り替えてください。設定を保存してゲームを再起動すると反映されます。",
+        "Standardmäßig wird Present verwendet. Falls das Menü oder ein Mod-Overlay fehlerhaft angezeigt wird, wähle DirectComposition. Speichere die Einstellungen und starte das Spiel neu.",
+        "Present est utilisé par défaut. Si le menu ou la superposition d’un mod s’affiche mal, sélectionnez DirectComposition. Enregistrez les réglages et redémarrez le jeu.",
+        "La opción predeterminada es Present. Si el menú o la superposición de un mod no se muestra correctamente, selecciona DirectComposition. Guarda los cambios y reinicia el juego.",
+        "La opción predeterminada es Present. Si el menú o la superposición de un mod no se muestra correctamente, selecciona DirectComposition. Guarda los cambios y reinicia el juego.",
+        "Present é a opção padrão. Se o menu ou a sobreposição de um mod não aparecer corretamente, selecione DirectComposition. Salve as alterações e reinicie o jogo.",
+        "По умолчанию используется Present. Если меню или оверлей мода отображается некорректно, выберите DirectComposition. Сохраните настройки и перезапустите игру.",
+        "Present è l’opzione predefinita. Se il menu o la sovrimpressione di una mod non viene visualizzato correttamente, seleziona DirectComposition. Salva le modifiche e riavvia il gioco.",
+        "Domyślnie używany jest Present. Jeśli menu lub nakładka moda wyświetla się nieprawidłowo, wybierz DirectComposition. Zapisz ustawienia i uruchom grę ponownie.",
+        "Varsayılan seçenek Present'tir. Menü veya bir modun katmanı düzgün görüntülenmiyorsa DirectComposition'ı seçin. Ayarları kaydedip oyunu yeniden başlatın.",
+        "الخيار الافتراضي هو Present. إذا لم تظهر القائمة أو طبقة أحد التعديلات بشكل صحيح، فاختر DirectComposition. احفظ الإعدادات ثم أعد تشغيل اللعبة."
+    } },
     { "cmm_renderer_present", SameText("Present") },
     { "cmm_renderer_dcomp", SameText("DirectComposition") },
     { "cmm_font_auto", { "Automatic", "自动", "自動", "자동", "自動", "Automatisch", "Automatique", "Automática", "Automática", "Automática", "Автоматически", "Automatico", "Automatycznie", "Otomatik", "تلقائي" } },

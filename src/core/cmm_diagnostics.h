@@ -49,6 +49,7 @@ public:
     // The switch and period are synchronized from the host config; the period is in seconds
     void SetEnabled(bool enabled);
     bool Enabled() const noexcept;
+    unsigned SettingsGeneration() const noexcept { return m_settingsGeneration.load(std::memory_order_acquire); }
     void SetPeriodSeconds(unsigned seconds);
     unsigned PeriodSeconds() const noexcept;
 
@@ -110,6 +111,7 @@ private:
     void ResetWindowLocked();
 
     mutable std::mutex m_mutex;
+    std::atomic<unsigned> m_settingsGeneration{0};
     std::atomic<bool> m_enabled{false};
     std::atomic<unsigned> m_period_seconds{60};
     std::atomic<std::uint64_t> m_presented_frames{0};

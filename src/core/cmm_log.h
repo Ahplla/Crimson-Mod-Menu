@@ -29,14 +29,14 @@ std::wstring GetLogFilePath();
 // 运行时启用或关闭诊断日志输出（关闭时清空待写队列并停止写入文件）
 // Enable or disable diagnostic logging at runtime (disabling clears pending lines and stops file writes)
 void SetLoggingEnabled(bool enabled);
-bool IsLoggingEnabled() noexcept;
+bool IsHostLoggingEnabled() noexcept;
 
 // 安装未处理异常崩溃处理器（生成崩溃转储/日志）
 // Install the unhandled-exception crash handler (dump/log on crash)
-void InstallCrashHandler();
+void InstallCrashHandler(HWND (*gameWindow)() = nullptr);
 // 卸载崩溃处理器
 // Uninstall the crash handler
-void UninstallCrashHandler();
+bool UninstallCrashHandler();
 
 // 可变参数日志接口：普通信息
 // printf-style log helper: info level

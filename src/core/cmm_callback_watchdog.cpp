@@ -1,5 +1,6 @@
 #include "cmm_callback_watchdog.h"
 #include "cmm_log.h"
+#include "cmm_thread_dump.h"
 
 #include <atomic>
 #include <mutex>
@@ -77,6 +78,7 @@ struct CallbackWatchAccess {
                 }
             }
             if (!report.modId) return;
+            thread_dump::OnCallbackTimeout(report.threadId);
             ReportTimeout(report);
         }
     }

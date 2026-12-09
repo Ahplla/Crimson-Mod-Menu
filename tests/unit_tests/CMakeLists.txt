@@ -47,6 +47,7 @@ add_executable(cmm_unit_tests
     test_control_refinements.cpp
     test_chart_control.cpp
     test_diagnostics.cpp
+    test_thread_dump.cpp
     test_toasts.cpp
     test_tooltips.cpp
     test_close_escape.cpp
@@ -65,6 +66,7 @@ add_executable(cmm_unit_tests
     ${CMAKE_SOURCE_DIR}/minhook/src/trampoline.c
     ${CMAKE_SOURCE_DIR}/minhook/src/hde/hde64.c
     ${CMAKE_SOURCE_DIR}/src/core/cmm_log.cpp
+    ${CMAKE_SOURCE_DIR}/src/core/cmm_thread_dump.cpp
     ${CMAKE_SOURCE_DIR}/src/core/cmm_loaded_modules.cpp
     ${CMAKE_SOURCE_DIR}/src/core/cmm_diagnostics.cpp
     ${CMAKE_SOURCE_DIR}/src/core/cmm_environment.cpp
@@ -128,6 +130,7 @@ target_include_directories(cmm_unit_tests PRIVATE
 # 链接与宿主相同的系统库
 # Link the same system libraries as the host
 target_link_libraries(cmm_unit_tests PRIVATE
+    dbghelp
     cmm_libwebpdecoder
     cmm_stb_vorbis
     d3d12

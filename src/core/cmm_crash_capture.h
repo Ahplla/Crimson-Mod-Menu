@@ -14,6 +14,7 @@
 #include <cstdio>
 #include <cstring>
 #include <cwchar>
+#include "cmm_thread_dump.h"
 
 namespace cmm::crash_capture {
 
@@ -86,6 +87,7 @@ inline LONG CALLBACK observe(EXCEPTION_POINTERS* pointers) {
     }
     if (InterlockedCompareExchange(&writing, 1, 0)) return EXCEPTION_CONTINUE_SEARCH;
     const auto count = InterlockedIncrement(&exceptions);
+    if (count == 1) thread_dump::OnException(pointers, false);
     if (count <= 8) {
         SYSTEMTIME time{};
         GetLocalTime(&time);
