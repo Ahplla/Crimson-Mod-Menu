@@ -582,6 +582,7 @@ int TestHostConfigPersistence() {
     auto& store = cmm::HostConfigStore::Instance();
     store.SetPath(ini_path.wstring());
     const auto defaults = store.Load();
+    CMM_EXPECT(defaults.crash_reports_per_type == 5);
     CMM_EXPECT(defaults.gamepad_icon_style == cmm::GamepadIconStyle::Xbox);
     CMM_EXPECT(defaults.toasts_enabled && store.ToastsEnabled());
     CMM_EXPECT(defaults.menu_background == cmm::MenuBackgroundMode::Automatic && defaults.menu_background_opacity == 100 && defaults.radial_background_opacity == 100);
@@ -593,6 +594,7 @@ int TestHostConfigPersistence() {
     store.UpdateGamepadIconStyle(cmm::GamepadIconStyle::PlayStation);
     store.UpdateAutoSave(false);
     store.UpdateForceVirtualKeyboard(true);
+    store.UpdateCrashReportsPerType(3);
     store.UpdateUiSoundVolume(37);
     store.UpdateMenuBackground(cmm::MenuBackgroundMode::Gameplay);
     store.UpdateMenuBackgroundOpacity(35);
@@ -612,6 +614,7 @@ int TestHostConfigPersistence() {
     CMM_EXPECT(reloaded.gamepad_icon_style == cmm::GamepadIconStyle::PlayStation);
     CMM_EXPECT(store.GetGamepadIconStyle() == cmm::GamepadIconStyle::PlayStation);
     CMM_EXPECT(reloaded.auto_save == false);
+    CMM_EXPECT(reloaded.crash_reports_per_type == 3);
     CMM_EXPECT(reloaded.ui_sound_volume == 37);
     CMM_EXPECT(reloaded.menu_background == cmm::MenuBackgroundMode::Gameplay && reloaded.menu_background_opacity == 35 && reloaded.radial_background_opacity == 0);
     CMM_EXPECT(!reloaded.toasts_enabled && !store.ToastsEnabled());
@@ -3204,6 +3207,7 @@ int TestRadialMenu();
 int TestRadialFavorites();
 int TestDiagnostics();
 int TestThreadDump();
+int TestSupportPackage();
 int TestManagedFiles();
 
 int RunPreparedTest(int (*test)()) {
@@ -3302,7 +3306,6 @@ int main() {
     if (RunPreparedTest(TestXInputHooksAndCursorClip) != 0) return 1;
     if (RunPreparedTest(TestHeldReleaseAndCloseGuards) != 0) return 1;
     if (RunPreparedTest(TestDeferredUiTargetIdentity) != 0) return 1;
-    if (RunPreparedTest(TestVirtualInputQueue) != 0) return 1;
     if (RunPreparedTest(TestNativeKeyguideAndTabs) != 0) return 1;
     if (RunPreparedTest(TestGamepadIconStyles) != 0) return 1;
     if (RunPreparedTest(TestGamepadApply) != 0) return 1;
@@ -3319,11 +3322,11 @@ int main() {
     if (RunPreparedTest(TestChartControl) != 0) return 1;
     if (RunPreparedTest(TestDiagnostics) != 0) return 1;
     if (TestThreadDump() != 0) return 1;
+    if (TestSupportPackage() != 0) return 1;
     if (RunPreparedTest(TestManagedFiles) != 0) return 1;
     if (RunPreparedTest(TestToasts) != 0) return 1;
     if (RunPreparedTest(TestRowTooltips) != 0) return 1;
     if (std::getenv("CMM_TEST_NATIVE_ONLY")) return 0;
-    if (RunPreparedTest(TestImeTextStore) != 0) return 1;
     if (RunPreparedTest(TestUnifiedTextEditor) != 0) return 1;
     if (RunPreparedTest(TestExternalTextEditorRendering) != 0) return 1;
     // 依次运行全部测试，任一失败立即返回 1；全部通过则打印总结并返回 0

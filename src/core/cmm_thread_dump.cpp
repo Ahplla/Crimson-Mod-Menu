@@ -7,6 +7,12 @@
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <filesystem>
+#include <map>
+#include <vector>
 
 namespace cmm::thread_dump {
 namespace {
@@ -31,6 +37,93 @@ decltype(&MiniDumpWriteDump) writeDump = nullptr;
 
 WindowProvider gameWindow = nullptr;
 std::wstring hangPrefix;
+std::filesystem::path retentionBase;
+HANDLE retentionEvent = nullptr;
+std::atomic<int> retentionLimit{kMaxReportsPerType};
+
+bool ValidHangStamp(std::wstring_view stamp) {
+    if (stamp.size() != 20 || stamp.back() != L'Z') return false;
+    for (size_t i = 0; i < 19; ++i) {
+        if (i == 8 || i == 15) {
+            if (stamp[i] != L'-') return false;
+        } else if (stamp[i] < L'0' || stamp[i] > L'9') return false;
+    }
+    return true;
+}
+
+enum { WindowHang = Count, SessionCrashLog, ReportTypeCount };
+
+int ReportType(std::wstring_view stem, std::wstring_view extension) {
+    const auto endPid = stem.find_first_not_of(L"0123456789");
+    if (stem.empty() || endPid == 0) return -1;
+    if (endPid == stem.npos) return extension == L".log" ? SessionCrashLog : -1;
+    if (stem[endPid] != L'-') return -1;
+    stem.remove_prefix(endPid + 1);
+    if (extension == L".dmp") {
+        for (int i = 0; i < Count; ++i)
+            if (stem == suffix[i]) return i;
+    }
+    constexpr std::wstring_view hang = L"window-hang-";
+    if ((extension == L".log" || extension == L".dmp") && stem.starts_with(hang) &&
+        ValidHangStamp(stem.substr(hang.size()))) return WindowHang;
+    return -1;
+}
+
+struct RetainedReport {
+    ULONGLONG modified = 0;
+    std::vector<std::wstring> files;
+};
+
+ULONGLONG retryPruneAt = 0;
+
+void PruneReports() noexcept {
+    retryPruneAt = 0;
+    try {
+        const auto dir = retentionBase.parent_path();
+        const auto prefix = retentionBase.filename().wstring() + L"-crash-";
+        WIN32_FIND_DATAW entry{};
+        const auto pattern = dir / (prefix + L"*");
+        struct Search {
+            HANDLE handle;
+            ~Search() { if (handle != INVALID_HANDLE_VALUE) FindClose(handle); }
+        } search{FindFirstFileW(pattern.c_str(), &entry)};
+        if (search.handle == INVALID_HANDLE_VALUE) return;
+        std::array<std::map<std::wstring, RetainedReport>, ReportTypeCount> groups;
+        do {
+            if (entry.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) continue;
+            const std::wstring_view name(entry.cFileName);
+            const auto dot = name.rfind(L'.');
+            if (!name.starts_with(prefix) || dot == name.npos || dot <= prefix.size()) continue;
+            const auto stem = name.substr(prefix.size(), dot - prefix.size());
+            const int type = ReportType(stem, name.substr(dot));
+            if (type < 0) continue;
+            auto& report = groups[type][std::wstring(stem)];
+            const auto& ft = entry.ftLastWriteTime;
+            const auto modified = (static_cast<ULONGLONG>(ft.dwHighDateTime) << 32) | ft.dwLowDateTime;
+            report.modified = (std::max)(report.modified, modified);
+            report.files.push_back((dir / entry.cFileName).wstring());
+        } while (FindNextFileW(search.handle, &entry));
+        if (GetLastError() != ERROR_NO_MORE_FILES) return;
+        const auto limit = static_cast<size_t>(retentionLimit.load());
+        for (const auto& group : groups) {
+            if (group.size() <= limit) continue;
+            std::vector<const RetainedReport*> newest;
+            for (const auto& [stem, report] : group) newest.push_back(&report);
+            std::stable_sort(newest.begin(), newest.end(), [](auto a, auto b) {
+                return a->modified > b->modified;
+            });
+            for (size_t i = limit; i < newest.size(); ++i)
+                for (const auto& file : newest[i]->files) {
+                    if (!DeleteFileW(file.c_str()) && GetLastError() != ERROR_FILE_NOT_FOUND)
+                        retryPruneAt = GetTickCount64() + 60000;
+                }
+        }
+    } catch (...) {
+        // 内存不足时保留报告，下次清理时重试。
+        // Preserve reports under memory pressure and retry on the next cleanup.
+        retryPruneAt = GetTickCount64() + 60000;
+    }
+}
 
 struct WindowEpisode {
     HWND window = nullptr;
@@ -156,8 +249,9 @@ void ProbeWindow(WindowEpisode& episode) {
     if (responded) {
         if (episode.reported) {
             FILE* log = nullptr;
-            if (!_wfopen_s(&log, episode.logPath.c_str(), L"ab")) {
-                std::fprintf(log, "window_responding observed_duration_ms=%llu\n", end - episode.since);
+            if (!_wfopen_s(&log, episode.logPath.c_str(), L"r+b")) {
+                if (!_fseeki64(log, 0, SEEK_END))
+                    std::fprintf(log, "window_responding observed_duration_ms=%llu\n", end - episode.since);
                 std::fclose(log);
             }
         }
@@ -173,18 +267,25 @@ void ProbeWindow(WindowEpisode& episode) {
     if (!episode.reported && (!episode.since || start - episode.lastProbe > 1000 || end - start > 1000))
         episode.since = end - start > 1000 ? end : start;
     episode.lastProbe = end;
-    if (!episode.reported && end - episode.since >= 2000) {
+    if (!episode.reported && end - episode.since >= 5000) {
         episode.reported = true;
         CaptureWindowHang(episode, end - episode.since);
+        PruneReports();
     }
 }
 
 DWORD WINAPI WriteRequests(void*) {
     WindowEpisode episode;
-    HANDLE events[] = {stopEvent, requests[Unhandled].ready, requests[FirstChance].ready, requests[CallbackTimeout].ready};
+    HANDLE events[] = {stopEvent, requests[Unhandled].ready, requests[FirstChance].ready, requests[CallbackTimeout].ready, retentionEvent};
     for (;;) {
-        const DWORD wait = WaitForMultipleObjects(1 + Count, events, FALSE, gameWindow ? 250 : INFINITE);
+        const DWORD timeout = gameWindow ? 250 : (retryPruneAt ? 60000 : INFINITE);
+        const DWORD wait = WaitForMultipleObjects(2 + Count, events, FALSE, timeout);
+        if (wait == WAIT_OBJECT_0 + 1 + Count) {
+            PruneReports();
+            continue;
+        }
         if (wait == WAIT_TIMEOUT) {
+            if (retryPruneAt && GetTickCount64() >= retryPruneAt) PruneReports();
             try {
                 ProbeWindow(episode);
             } catch (...) {
@@ -201,6 +302,7 @@ DWORD WINAPI WriteRequests(void*) {
         sprintf_s(note, "trigger=%ls thread_id=%lu", suffix[kind], req.tid);
         SaveDump(req.path, req.temp, note, kind == CallbackTimeout ? nullptr : &info, MOVEFILE_REPLACE_EXISTING);
         SetEvent(req.done);
+        PruneReports();
     }
 }
 
@@ -210,6 +312,9 @@ void ReleaseResources() {
     workerId = 0;
     gameWindow = nullptr;
     hangPrefix.clear();
+    retentionBase.clear();
+    if (retentionEvent) CloseHandle(retentionEvent);
+    retentionEvent = nullptr;
     if (stopEvent) CloseHandle(stopEvent);
     stopEvent = nullptr;
     for (auto& req : requests) {
@@ -243,15 +348,24 @@ void Submit(Kind kind, DWORD tid, EXCEPTION_POINTERS* ep) {
 }
 }
 
+void SetRetentionLimit(int limit) {
+    AcquireSRWLockShared(&lifetime);
+    retentionLimit.store(std::clamp(limit, 1, kMaxReportsPerType));
+    if (retentionEvent) SetEvent(retentionEvent);
+    ReleaseSRWLockShared(&lifetime);
+}
+
 bool Start(const wchar_t* logBase, WindowProvider window) {
     AcquireSRWLockExclusive(&lifetime);
     if (!worker) {
         dbghelp = LoadLibraryExW(L"dbghelp.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
         if (dbghelp) writeDump = reinterpret_cast<decltype(writeDump)>(GetProcAddress(dbghelp, "MiniDumpWriteDump"));
         stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-        bool ready = stopEvent && (writeDump || window);
+        retentionEvent = CreateEventW(nullptr, FALSE, TRUE, nullptr);
+        bool ready = stopEvent && retentionEvent && (writeDump || window);
         try {
-            const auto prefix = std::wstring(logBase && *logBase ? logBase : L"CrimsonModMenu") +
+            retentionBase = logBase && *logBase ? logBase : L"CrimsonModMenu";
+            const auto prefix = retentionBase.wstring() +
                                 L"-crash-" + std::to_wstring(GetCurrentProcessId()) + L"-";
             hangPrefix = prefix + L"window-hang-";
             gameWindow = window;

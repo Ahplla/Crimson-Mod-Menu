@@ -37,6 +37,7 @@ Renderer=DirectComposition
 | Safety | CallbackTimeoutMs | 2000 | Elapsed time limit in milliseconds for a mod callback; 0 disables monitoring, 100 through 60000 are accepted |
 | Mods | mod_id | 1 | Written when the player toggles a mod in the mod list; 0 keeps that mod disabled, see [Enabling mods](Enabling-Mods.md) |
 | Diagnostics | Performance | true | Sample frame pacing, every mod overlay callback, and the memory and utilisation readings; disabling removes all sampling from the frame path |
+| Diagnostics | CrashReportsPerType | 5 | Number of recent reports to keep for each diagnostic report type across game sessions, from 1 to 5 |
 | Diagnostics | PeriodSeconds | 60 | Aggregation window in seconds, 10 through 600; one summary plus one memory and utilisation sample plus one line per overlay layer is written to the host log per window |
 
 Use true or false for Boolean options. Use the exact section and key names shown above. Language choices and canonical values appear in [Localization](Localization.md).
@@ -79,7 +80,7 @@ The RadialEntries section stores up to 1024 shortcuts in their selected order. A
 
 Record performance diagnostics on the General tab writes Performance, and the Diagnostics tab then appears directly before About. Turning the switch off hides that tab again, so the menu keeps only what is actually being recorded. The aggregation period slider sits beside that switch on the same General section and writes PeriodSeconds. Because the menu and the INI hold the same values, using the menu and editing the file by hand are equivalent. Diagnostics are on by default, and the memory and utilisation curves on the Diagnostics tab refresh once per second while it is visible; with the switch off the frame path reads one atomic flag and never samples, so disabling it costs nothing.
 
-With this option and Diagnostic Logging enabled, a game window that stops responding for two seconds triggers a wait chain report and a thread stack snapshot. See [Crash and freeze reports](Troubleshooting.md#crash-and-freeze-reports).
+With this option and Diagnostic Logging enabled, a game window that stops responding for five seconds triggers a wait chain report and a thread stack snapshot. See [Crash and freeze reports](Troubleshooting.md#crash-and-freeze-reports).
 
 Measured frame pacing feeds two charts on the Diagnostics tab, frame rate and frame time, which keep filling while the menu is closed. Each aggregation window also writes a summary to the host session log, described in [Managed logging](Logging.md).
 

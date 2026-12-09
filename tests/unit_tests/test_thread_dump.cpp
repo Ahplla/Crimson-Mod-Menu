@@ -124,12 +124,12 @@ int VerifyWindowWatchdog(const std::wstring& prefix) {
     pumpMessages = false;
     Sleep(1000);
     diag.SetEnabled(false);
-    Sleep(2200);
+    Sleep(5200);
     DUMP_CHECK(files(L".log").empty() && files(L".dmp").empty());
     diag.SetEnabled(true);
     for (size_t incident = 1; incident <= 2; ++incident) {
         pumpMessages = false;
-        DUMP_CHECK(Until([&] { return files(L".dmp").size() == incident; }));
+        DUMP_CHECK(Until([&] { return files(L".dmp").size() == incident; }, 15000));
         Sleep(2200);
         DUMP_CHECK(files(L".log").size() == incident && files(L".dmp").size() == incident);
         pumpMessages = true;
@@ -139,6 +139,8 @@ int VerifyWindowWatchdog(const std::wstring& prefix) {
                 const std::string log{std::istreambuf_iterator<char>(input), {}};
                 const auto owner = "thread pid=" + std::to_string(GetCurrentProcessId()) +
                                    " tid=" + std::to_string(GetCurrentThreadId()) + " ";
+                const auto elapsed = log.find("elapsed_ms=");
+                if (elapsed == std::string::npos || std::stoull(log.substr(elapsed + 11)) < 5000) return false;
                 if (log.find("window_responding observed_duration_ms=") == std::string::npos ||
                     log.find("type=mutex") == std::string::npos || log.find(owner) == std::string::npos ||
                     log.find("minidump_win32_error=0") == std::string::npos) return false;
@@ -152,6 +154,52 @@ int VerifyWindowWatchdog(const std::wstring& prefix) {
     for (const auto* ext : {L".log", L".dmp"}) {
         for (const auto& path : files(ext)) std::filesystem::remove(path);
     }
+    return 0;
+}
+}
+
+namespace {
+int VerifyReportRetention(const std::wstring& base) {
+    struct Cleanup {
+        std::vector<std::filesystem::path> files;
+        ~Cleanup() {
+            cmm::thread_dump::Stop();
+            cmm::thread_dump::SetRetentionLimit(5);
+            for (const auto& path : files) DeleteFileW(path.c_str());
+        }
+    } cleanup;
+    std::vector<std::vector<std::filesystem::path>> sessions;
+    for (int i = 1; i <= 6; ++i) {
+        const auto prefix = base + L"-crash-" + std::to_wstring(i);
+        auto& files = sessions.emplace_back();
+        for (const auto* suffix : {L".log", L"-unhandled.dmp", L"-first-chance.dmp", L"-callback-timeout.dmp",
+                                   L"-window-hang-20260201-104500-000Z.log", L"-window-hang-20260201-104500-000Z.dmp"}) {
+            const std::filesystem::path path(prefix + suffix);
+            cleanup.files.push_back(path);
+            DUMP_CHECK(std::ofstream(path).put('x'));
+            std::filesystem::last_write_time(path, std::filesystem::file_time_type::clock::now() - std::chrono::hours(7-i));
+            files.push_back(path);
+        }
+    }
+    const std::filesystem::path ini(base + L"-crash-1-unhandled.ini");
+    cleanup.files.push_back(ini);
+    DUMP_CHECK(std::ofstream(ini, std::ios::binary) << "[Player]\nCustom=42\n");
+    const std::filesystem::path temporary(base + L"-crash-1-unhandled.dmp.tmp");
+    cleanup.files.push_back(temporary);
+    DUMP_CHECK(std::ofstream(temporary).put('x'));
+    auto retained = [&](size_t limit) {
+        for (size_t i = 0; i < sessions.size(); ++i)
+            for (const auto& path : sessions[i])
+                if (std::filesystem::exists(path) != (i + limit >= sessions.size())) return false;
+        std::ifstream input(ini, std::ios::binary);
+        const std::string contents{std::istreambuf_iterator<char>(input), {}};
+        return std::filesystem::exists(temporary) && contents == "[Player]\nCustom=42\n";
+    };
+    cmm::thread_dump::SetRetentionLimit(5);
+    DUMP_CHECK(cmm::thread_dump::Start(base.c_str()));
+    DUMP_CHECK(Until([&] { return retained(5); }));
+    cmm::thread_dump::SetRetentionLimit(2);
+    DUMP_CHECK(Until([&] { return retained(2); }));
     return 0;
 }
 }
@@ -170,6 +218,7 @@ int TestThreadDump() {
             DeleteFileW(base);
         }
     } cleanup{base, prefix};
+    DUMP_CHECK(VerifyReportRetention(base) == 0);
     DUMP_CHECK(cmm::thread_dump::Start(base, [] { return probeWindow.load(); }));
     std::jthread peer([](std::stop_token token) { while (!token.stop_requested()) Sleep(10); });
     const DWORD peerId = GetThreadId(peer.native_handle());
