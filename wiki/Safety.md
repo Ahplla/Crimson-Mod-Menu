@@ -105,7 +105,7 @@ void ShutdownModC(const CrimsonModMenuApiV1* api) {
 
 ## Callback timeouts
 
-The host detects callbacks exceeding its configured time limit and disables subsequent callbacks for that mod during the session. Keep callbacks short and offload disk or network work to worker threads. See [Callback timeouts](Callback-Timeouts.md).
+The host detects callbacks exceeding its configured time limit, keeps calling the mod, and stops only after 5 timed-out calls during the session. Keep callbacks short and offload disk or network work to worker threads. See [Callback timeouts](Callback-Timeouts.md).
 
 ## Render thread requirements
 
