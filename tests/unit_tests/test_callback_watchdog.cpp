@@ -131,6 +131,17 @@ void Spin(const char*, const CrimsonOverlayRenderContext*, void* user) {
     while (!state.release.load() && GetTickCount64() - started < 5000) YieldProcessor();
     state.returned.store(true);
 }
+
+// 首次超时不再停用模组，这里额外制造 kCallbackTimeoutRetryLimit 次超时把重试次数用尽。
+// The first timeout no longer disables a mod; make kCallbackTimeoutRetryLimit further timed-out calls to exhaust its retries.
+void ExhaustTimeoutRetries(const char* modId) {
+    for (std::uint32_t i = 0; i < cmm::kCallbackTimeoutRetryLimit; ++i) {
+        cmm::CallbackWatchScope scope(modId, "retry_burn", 0);
+        if (!scope) return;
+        Sleep(140);
+        scope.Finish();
+    }
+}
 }
 
 int TestCallbackWatchdog() {
@@ -143,8 +154,8 @@ int TestCallbackWatchdog() {
     WATCH_EXPECT(healthy.calls == 1 && healthy.thread == GetCurrentThreadId());
     WATCH_EXPECT(!cmm::AreModCallbacksDisabled("watch_healthy"));
 
-    // 无后台计时器时也在返回处检查超时，并使同模组其他回调失效。
-    // Even without a background timer, check elapsed time at return and block other callbacks of the same mod.
+    // 无后台计时器时也在返回处检查超时；首次超时只失效本次结果，继续调用直到用尽重试次数。
+    // Even without a background timer, check elapsed time at return; a single timeout only invalidates that call while retries remain.
     CallState slow{0, 0, 140};
     int saves = 0;
     CrimsonModRegistration reg{};
@@ -152,6 +163,8 @@ int TestCallbackWatchdog() {
     reg.on_save_config = [](const CrimsonModConfigEntry*, std::uint32_t, void* user) { ++*static_cast<int*>(user); };
     WATCH_EXPECT(Register("watch_slow", reg) && Overlay("watch_slow", Draw, &slow));
     registry.RenderOverlayLayers({});
+    WATCH_EXPECT(!cmm::AreModCallbacksDisabled("watch_slow") && slow.calls == 1);
+    ExhaustTimeoutRetries("watch_slow");
     WATCH_EXPECT(cmm::AreModCallbacksDisabled("watch_slow"));
     registry.RenderOverlayLayers({});
     WATCH_EXPECT(slow.calls == 1 && healthy.calls == 3);
@@ -170,8 +183,10 @@ int TestCallbackWatchdog() {
     };
     WATCH_EXPECT(Register("watch_query", reg));
     registry.EnsureModListInfoLoaded("eng");
-    WATCH_EXPECT(cmm::AreModCallbacksDisabled("watch_query"));
+    WATCH_EXPECT(!cmm::AreModCallbacksDisabled("watch_query"));
     WATCH_EXPECT(registry.GetModsSnapshot()[2].mod_name != "late response");
+    ExhaustTimeoutRetries("watch_query");
+    WATCH_EXPECT(cmm::AreModCallbacksDisabled("watch_query"));
 
     reg = {};
     reg.get_tabs = [](const char*, CrimsonModTabList*, void*) -> int {
@@ -189,6 +204,8 @@ int TestCallbackWatchdog() {
     const auto dialog = registry.ShowDialog("watch_dialog", options);
     WATCH_EXPECT(dialog && registry.CompleteDialog(dialog, CRIMSON_DIALOG_YES));
     registry.DispatchDialogResults();
+    WATCH_EXPECT(!cmm::AreModCallbacksDisabled("watch_dialog"));
+    ExhaustTimeoutRetries("watch_dialog");
     WATCH_EXPECT(cmm::AreModCallbacksDisabled("watch_dialog"));
 
     // 关闭监测允许慢调用，但已经停用的模组仍保持停用。
@@ -206,6 +223,8 @@ int TestCallbackWatchdog() {
     reg.on_save_config = [](const CrimsonModConfigEntry*, std::uint32_t, void*) { Sleep(140); };
     WATCH_EXPECT(Register("watch_save", reg));
     WATCH_EXPECT(!registry.SaveMod(0));
+    WATCH_EXPECT(!cmm::AreModCallbacksDisabled("watch_save") && registry.GetModsSnapshot()[0].has_unsaved_changes);
+    ExhaustTimeoutRetries("watch_save");
     WATCH_EXPECT(cmm::AreModCallbacksDisabled("watch_save") && registry.GetModsSnapshot()[0].has_unsaved_changes);
 
     WATCH_EXPECT(Register("watch_page"));
@@ -218,6 +237,8 @@ int TestCallbackWatchdog() {
     };
     WATCH_EXPECT(registry.OpenCustomPage("watch_page", "page", &callbacks, &inputs));
     registry.RenderCustomPage({});
+    WATCH_EXPECT(!cmm::AreModCallbacksDisabled("watch_page"));
+    ExhaustTimeoutRetries("watch_page");
     WATCH_EXPECT(cmm::AreModCallbacksDisabled("watch_page"));
     WATCH_EXPECT(!registry.DispatchCustomPageInput({}) && inputs == 0);
     WATCH_EXPECT(registry.CloseCustomPage("watch_page"));
@@ -229,6 +250,8 @@ int TestCallbackWatchdog() {
     };
     WATCH_EXPECT(Register("watch_row", reg));
     WATCH_EXPECT(!registry.DispatchCustomRowInput("watch_row", "tab", "item", {}));
+    WATCH_EXPECT(!cmm::AreModCallbacksDisabled("watch_row"));
+    ExhaustTimeoutRetries("watch_row");
     WATCH_EXPECT(cmm::AreModCallbacksDisabled("watch_row"));
     registry.Clear();
 
@@ -240,15 +263,22 @@ int TestCallbackWatchdog() {
     WATCH_EXPECT(Register("watch_blocked") && Overlay("watch_blocked", Spin, &blocked));
     blocked.thread = std::thread([&] { registry.RenderOverlayLayers({}); });
     WATCH_EXPECT(Await([&] { return blocked.entered.load(); }));
-    WATCH_EXPECT(Await([&] { return cmm::AreModCallbacksDisabled("watch_blocked"); }));
-    WATCH_EXPECT(!blocked.returned.load());
-    registry.RenderOverlayLayers({});
-    WATCH_EXPECT(!blocked.returned.load());
+    // 首次超时仍允许后续回调，累计到重试上限才停用。
+    // The first timeout still allows later calls; the mod is disabled only at the retry limit.
+    WATCH_EXPECT(Await([&] { return cmm::GetModCallbackTimeoutsForTests("watch_blocked") >= 1; }));
+    WATCH_EXPECT(!blocked.returned.load() && !cmm::AreModCallbacksDisabled("watch_blocked"));
     cmm::StopCallbackWatchdog();
     WATCH_EXPECT(!blocked.returned.load());
     blocked.release.store(true);
     blocked.thread.join();
     WATCH_EXPECT(blocked.returned.load());
+    ExhaustTimeoutRetries("watch_blocked");
+    WATCH_EXPECT(cmm::AreModCallbacksDisabled("watch_blocked"));
+    // 停用后不再进入该模组的绘制回调。
+    // A quarantined mod no longer receives overlay calls.
+    blocked.entered.store(false);
+    registry.RenderOverlayLayers({});
+    WATCH_EXPECT(!blocked.entered.load());
     WATCH_EXPECT(cmm::StartCallbackWatchdog());
     cmm::StopCallbackWatchdog();
 
