@@ -60,6 +60,64 @@ void AddTabBarActionsC(const CrimsonModMenuApiV1* api) {
 
 <!-- sdk-tabs:end -->
 
+## Key hints
+
+set_mod_key_hints publishes the keys your mod listens to and lets the host draw them with its own keyguide buttons, so a mod never imitates the bar with custom text. Register the mod first. Each call replaces the mod's complete list, at most CRIMSON_KEY_HINT_MAX_COUNT entries, which is 8, and a zero count or a null pointer clears it.
+
+| CrimsonKeyHint field | Meaning |
+| --- | --- |
+| key | Stable hint identity, unique within the list |
+| label | Localized action label, 1 to CRIMSON_KEY_HINT_MAX_LABEL_BYTES (256) UTF 8 bytes |
+| keyboard_vk | One Windows virtual key code up to 255, or zero to omit the keyboard binding |
+| gamepad_button | One XInput digital button bit, or zero to omit the gamepad binding |
+
+Each entry needs at least one input, and a repeated key or a repeated binding in the same list is rejected. Strings are copied, so the caller's buffers can be freed immediately, and the list survives until it is replaced or the mod unregisters. A rejected call returns 0 and leaves the previous list untouched. Entries of a disabled mod are never drawn.
+
+The hints appear in one place only: the bottom keyguide bar of your mod's own third-level page. That bar is one row of inline boxes, the same way the menu lays out its own bar: Esc is the first box of the row and the entries you publish follow it to the right, in the order you published them. The row is anchored to the right edge, so it reads left to right ending at the screen edge, and it wraps onto a second row when the entries no longer fit. Nothing is drawn in the world while the menu is closed, so a hint never covers the game's own prompts and never sits on screen permanently. Publish the list from the page enter callback and clear it from the page exit callback.
+
+Hints are display only and bind nothing, so list exactly the inputs your page really reacts to. A third-level page receives navigation actions and mouse events rather than raw keyboard keys, so keys such as R or the paging keys reach a hotkey or a settings row, not the page.
+
+<!-- sdk-tabs:start -->
+
+#### Latest C++ SDK (Recommended)
+
+```cpp
+// Publish the hints the page reacts to when it opens and clear them when it closes.
+void PublishPageHints(crimson::Mod& mod) {
+    mod.SetKeyHints({
+        {"prev", "Previous", VK_LEFT, XINPUT_GAMEPAD_DPAD_LEFT},
+        {"next", "Next", VK_RIGHT, XINPUT_GAMEPAD_DPAD_RIGHT},
+        {"focus", "Select", VK_UP, XINPUT_GAMEPAD_DPAD_UP},
+        {"take", "Confirm", VK_RETURN, XINPUT_GAMEPAD_A},
+    });
+}
+
+void ClearPageHints(crimson::Mod& mod) {
+    mod.ClearKeyHints();
+}
+```
+
+#### C API
+
+```c
+void PublishPageHintsC(const CrimsonModMenuApiV1* api, const char* mod_id, int page_open) {
+    if (!api || !CRIMSON_API_HAS(*api, set_mod_key_hints)) return;
+    if (!page_open) {
+        api->set_mod_key_hints(mod_id, NULL, 0);
+        return;
+    }
+    const CrimsonKeyHint hints[] = {
+        { "prev", "Previous", VK_LEFT, XINPUT_GAMEPAD_DPAD_LEFT },
+        { "next", "Next", VK_RIGHT, XINPUT_GAMEPAD_DPAD_RIGHT },
+        { "focus", "Select", VK_UP, XINPUT_GAMEPAD_DPAD_UP },
+        { "take", "Confirm", VK_RETURN, XINPUT_GAMEPAD_A },
+    };
+    api->set_mod_key_hints(mod_id, hints, 4);
+}
+```
+
+<!-- sdk-tabs:end -->
+
 ## Tabs managed by the mod
 
 set_tab_managed declares that the mod owns a tab's editing, persistence, and confirmation flow. Values still reach change callbacks normally, while host auto-save, unsaved markers, default Save or Reset guides, host export, and Discard skip the tab. Use this for search filters, browsers, or custom editors.

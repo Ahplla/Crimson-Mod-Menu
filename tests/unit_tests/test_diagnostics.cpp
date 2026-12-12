@@ -10,6 +10,7 @@
 #include <windows.h>
 
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <string>
@@ -391,7 +392,39 @@ int TestManagedFileLegacyImport() {
 // End the anonymous namespace.
 }
 
+// 旧版帧信息大小：到 frame_seconds 为止，加上尾部的对齐填充
+// The older frame info size: up to frame_seconds, plus the trailing alignment padding
+constexpr std::uint32_t kOlderFrameInfoSize = 40u;
+static_assert(offsetof(CrimsonOverlayFrameInfo, frames_per_interval) + sizeof(std::uint32_t) == kOlderFrameInfoSize);
+
+// 帧信息结构只追加字段：旧大小照旧成功且读不到新字段，新大小能读到插帧倍数，过小的大小被拒绝
+// The frame info structure only appends fields: the older size still succeeds and cannot read the new fields, the
+// newer size reads the frame generation multiplier, and a size below the first fields is refused
+int TestOverlayFrameInfoCompatibility() {
+    const auto& api = TestApi();
+    DIAG_CHECK(api.get_overlay_frame_info != nullptr);
+    // 旧调用方按旧大小调用：成功返回，追加的 flags 不被写入
+    // An older caller passes the older size: it succeeds and the appended flags stay untouched
+    CrimsonOverlayFrameInfo older{};
+    older.struct_size = kOlderFrameInfoSize;
+    older.flags = 0xFFFFFFFFu;
+    DIAG_CHECK(api.get_overlay_frame_info(&older) == 1);
+    DIAG_CHECK(older.flags == 0xFFFFFFFFu);
+    CrimsonOverlayFrameInfo info{};
+    info.struct_size = sizeof(info);
+    DIAG_CHECK(api.get_overlay_frame_info(&info) == 1);
+    // 没有帧生成层时倍数至少是 1，绝不会是 0
+    // Without a frame generation layer the multiplier is at least 1, never 0
+    DIAG_CHECK(info.frames_per_interval >= 1u);
+    CrimsonOverlayFrameInfo truncated{};
+    truncated.struct_size = 8;
+    DIAG_CHECK(api.get_overlay_frame_info(&truncated) == 0);
+    DIAG_CHECK(api.get_overlay_frame_info(nullptr) == 0);
+    return 0;
+}
+
 int TestDiagnostics() {
+    if (TestOverlayFrameInfoCompatibility() != 0) return 1;
     if (TestDiagnosticsDisabledIsFree() != 0) return 1;
     if (TestDiagnosticsFrameWindow() != 0) return 1;
     if (TestDiagnosticsOverlayWindow() != 0) return 1;

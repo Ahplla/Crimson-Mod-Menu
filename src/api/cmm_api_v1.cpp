@@ -8,6 +8,7 @@
 #include "core/cmm_log.h"
 #include "core/cmm_mod_log.h"
 #include "core/cmm_memory_scanner.h"
+#include "overlay/hook/cmm_frame_depth.h"
 #include "overlay/hook/cmm_managed_hooks.h"
 #include "overlay/hook/cmm_function_hooks.h"
 #include "overlay/hook/cmm_dxgi_present_hook.h"
@@ -17,6 +18,8 @@
 #include "overlay/ui/cmm_external_text_editor.h"
 #include "overlay/cmm_font_loader.h"
 #include "mod_discovery/cmm_mod_persistence.h"
+
+#include <cstddef>
 #include "mod_discovery/cmm_charts.h"
 #include "bridge/cmm_i18n.h"
 #include <cstring>
@@ -168,21 +171,31 @@ int SetOverlayLayer(const char* mod_id, const char* layer_id, const CrimsonOverl
     return cmm::api::Guarded("SetOverlayLayer", 0, [&] { return (mod_id && layer_id && cmm::ModRegistry::Instance().SetOverlayLayer(mod_id, layer_id, layer)) ? 1 : 0; });
 }
 
-// 查询最近一个呈现帧的序号与呈现时刻，调用方必须先把 struct_size 填成本结构大小
-// Query the latest presented frame index and present timing, the caller must set struct_size to this structure's size first
+// 查询最近一个呈现帧的序号与呈现时刻；struct_size 只需覆盖到 frame_seconds，新字段按实际大小决定是否写入
+// Query the latest presented frame index and present timing; struct_size only has to cover up to frame_seconds and
+// the newer fields are written only when the caller has room for them
 int GetOverlayFrameInfo(CrimsonOverlayFrameInfo* out_info) {
     return cmm::api::Guarded("GetOverlayFrameInfo", 0, [&] {
-        if (!out_info || out_info->struct_size < sizeof(CrimsonOverlayFrameInfo)) return 0;
+        // 旧版调用方按旧结构大小传入，仍然成功返回，只是读不到新增字段
+        // Older callers pass the older structure size and still succeed, they simply cannot read the new fields
+        constexpr std::uint32_t kBaseSize = static_cast<std::uint32_t>(offsetof(CrimsonOverlayFrameInfo, frames_per_interval));
+        if (!out_info || out_info->struct_size < kBaseSize) return 0;
         std::uint64_t frameIndex = 0;
         std::int64_t presentQpc = 0;
         double qpcFrequency = 0.0;
         float frameSeconds = 0.0f;
-        cmm::hook::DxgiPresentHookEngine::Instance().GetFrameStats(
-            &frameIndex, &presentQpc, &qpcFrequency, &frameSeconds);
+        auto& engine = cmm::hook::DxgiPresentHookEngine::Instance();
+        engine.GetFrameStats(&frameIndex, &presentQpc, &qpcFrequency, &frameSeconds);
         out_info->frame_index = frameIndex;
         out_info->present_qpc = presentQpc;
         out_info->qpc_frequency = qpcFrequency;
         out_info->frame_seconds = frameSeconds;
+        if (out_info->struct_size >= kBaseSize + sizeof(std::uint32_t)) {
+            out_info->frames_per_interval = engine.GetFramesPerInterval();
+        }
+        if (out_info->struct_size >= kBaseSize + 2 * sizeof(std::uint32_t)) {
+            out_info->flags = engine.IsFrameGenerationActive() ? CRIMSON_OVERLAY_FRAME_FLAG_FRAME_GENERATION : 0u;
+        }
         return 1;
     });
 }
@@ -290,6 +303,36 @@ CrimsonDialogHandle ShowKnowledgePopup(const char* mod_id, const CrimsonKnowledg
 int SetTabActions(const char* mod, const char* tab, const CrimsonTabAction* actions, uint32_t count) {
     if (!mod || !tab) return 0;
     try { return cmm::ModRegistry::Instance().SetTabActions(mod, tab, actions, count); } catch (...) { return 0; }
+}
+int SetModKeyHints(const char* mod, const CrimsonKeyHint* hints, uint32_t count) {
+    if (!mod) return 0;
+    try { return cmm::ModRegistry::Instance().SetModKeyHints(mod, hints, count); } catch (...) { return 0; }
+}
+// 深度抓取：默认不装钩子，只有模组请求后才装；注销时注册表会自动撤销
+// Depth capture: no hook by default, installed only after a mod asks, and the registry withdraws on unregister
+int RequestFrameDepth(const char* mod, int enable) {
+    if (!mod) return 0;
+    try {
+        return enable ? cmm::frame_depth::Request(mod) : (cmm::frame_depth::Release(mod), 1);
+    } catch (...) { return 0; }
+}
+int GetFrameDepthInfo(const char* mod, CrimsonFrameDepthInfo* out) {
+    if (!mod || !out || out->struct_size != sizeof(CrimsonFrameDepthInfo)) return 0;
+    try {
+        // 没有请求过深度的模组拿不到任何信息，避免模组之间互相窥探
+        // A mod that never asked for depth gets nothing, so mods cannot peek at each other
+        if (!cmm::frame_depth::RequestedBy(mod)) return 0;
+        const auto info = cmm::frame_depth::GetInfo();
+        out->width = info.width;
+        out->height = info.height;
+        out->captures = info.captures;
+        out->valid = info.valid ? 1 : 0;
+        out->reserved[0] = out->reserved[1] = out->reserved[2] = 0;
+        return 1;
+    } catch (...) { return 0; }
+}
+float SampleFrameDepth(float pixel_x, float pixel_y) {
+    try { return cmm::frame_depth::SampleDepth(pixel_x, pixel_y); } catch (...) { return -1.0f; }
 }
 int SetTabManaged(const char* mod, const char* tab, int managed) {
     if (!mod || !tab) return 0;
@@ -711,6 +754,10 @@ const CrimsonModMenuApiV1 kApiV1 = {
         return cmm::api::Guarded("PrepareHookMemory", 0, [&] { return cmm::hook::PrepareModuleHookMemory(module) ? 1 : 0; });
     },
     []() { return cmm::Overlay::Instance().GetOverlayBackend(); },
+    &SetModKeyHints,
+    &RequestFrameDepth,
+    &GetFrameDepthInfo,
+    &SampleFrameDepth,
 };
 }
 

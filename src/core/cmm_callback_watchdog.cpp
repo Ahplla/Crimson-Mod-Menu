@@ -10,17 +10,20 @@ namespace cmm {
 
 struct CallbackWatchState {
     const std::string* modId = nullptr;
-    // 累计超时次数；超过重试上限才停用该模组。
-    // Accumulated timeout count; the mod is disabled only once it exceeds the retry limit.
+    // 累计超时次数，首次超时同样计入；达到上限才停用该模组。
+    // Accumulated timeout count including the first timeout; the mod is disabled only once the limit is reached.
     std::uint32_t timeouts = 0;
+    // 单次调用持续不返回时的补发转储次数，用于测试与诊断。
+    // Count of stall dumps re-emitted while a single call stays running, used by tests and diagnostics.
+    std::uint32_t stalls = 0;
     bool disabled = false;
 };
 
 namespace {
 std::mutex g_watchMutex;
 std::atomic<std::uint32_t> g_timeoutMs{kDefaultCallbackTimeoutMs};
-// 达到重试上限后停用状态保持到宿主卸载，重新注册或关闭超时选项都不能重启该模组。
-// Once the retry limit is reached the quarantine lasts until host unload; registration and disabling timeouts cannot restart the mod.
+// 达到累计超时上限后停用状态保持到宿主卸载，重新注册或关闭超时选项都不能重启该模组。
+// Once the accumulated timeout limit is reached the quarantine lasts until host unload; registration and disabling timeouts cannot restart the mod.
 std::unordered_map<std::string, CallbackWatchState> g_states;
 CallbackWatchScope* g_active = nullptr;
 PTP_TIMER g_timer = nullptr;
@@ -49,24 +52,35 @@ struct TimeoutReport {
     std::uint32_t limit = 0;
     std::uint32_t timeouts = 0;
     bool quarantined = false;
+    // 同一次调用持续越过下一个阈值时只补发转储，不改变隔离状态。
+    // Set when one call passes the next threshold: only a dump is re-emitted and the quarantine state stays unchanged.
+    bool stalled = false;
 };
 
 void ReportTimeout(const TimeoutReport& report) {
     if (!report.modId) return;
-    // 未达重试上限时说明剩余次数，达到上限后才报告停用。
-    // Report the remaining retries until the limit, and the quarantine once it is reached.
+    // 未达上限时说明已用次数，达到上限后才报告停用。
+    // Report how many timeouts are used until the limit, and the quarantine once it is reached.
     if (report.quarantined) {
         LogError("Mod callback timeout: mod=%s callback=%s address=%p thread=%lu elapsed=%llu ms limit=%u ms; "
-                 "retry limit reached after %u timed-out call(s); future callbacks disabled until restart; "
+                 "timeout limit reached at %u timed-out call(s); future callbacks disabled until restart; "
                  "active callback is not interrupted and may still block its thread",
                  report.modId->c_str(), report.name ? report.name : "unknown", reinterpret_cast<void*>(report.address),
                  report.threadId, report.elapsed, report.limit, report.timeouts);
         return;
     }
+    if (report.stalled) {
+        LogError("Mod callback still running past its timeout: mod=%s callback=%s address=%p thread=%lu elapsed=%llu ms limit=%u ms; "
+                 "thread stack dump covers the callback thread while polling is active; "
+                 "the call is not interrupted and may still block its thread",
+                 report.modId->c_str(), report.name ? report.name : "unknown", reinterpret_cast<void*>(report.address),
+                 report.threadId, report.elapsed, report.limit);
+        return;
+    }
     LogError("Mod callback timeout: mod=%s callback=%s address=%p thread=%lu elapsed=%llu ms limit=%u ms; "
-             "callbacks continue (timed out %u of %u retries); active callback is not interrupted and may still block its thread",
+             "callbacks continue (timed out %u of %u allowed); active callback is not interrupted and may still block its thread",
              report.modId->c_str(), report.name ? report.name : "unknown", reinterpret_cast<void*>(report.address),
-             report.threadId, report.elapsed, report.limit, report.timeouts, kCallbackTimeoutRetryLimit);
+             report.threadId, report.elapsed, report.limit, report.timeouts, kCallbackTimeoutQuarantineLimit);
 }
 }
 
@@ -75,15 +89,28 @@ struct CallbackWatchAccess {
     // Access records only in short critical sections; mod execution, logging and registry locks stay outside them.
     static TimeoutReport Expire(CallbackWatchScope& scope, ULONGLONG now) {
         const auto elapsed = scope.m_elapsed + (scope.m_paused || now < scope.m_started ? 0 : now - scope.m_started);
-        // 同一次调用只在首次越限时计一次，避免轮询重复消耗重试次数。
-        // Count a single timeout per call at its first overrun so polling cannot consume extra retries.
-        if (!scope.m_limit || scope.m_state->disabled || scope.m_timedOut || elapsed < scope.m_limit) return {};
-        scope.m_timedOut = true;
-        const auto timeouts = ++scope.m_state->timeouts;
-        const bool quarantined = timeouts > kCallbackTimeoutRetryLimit;
-        if (quarantined) scope.m_state->disabled = true;
+        if (!scope.m_limit || scope.m_state->disabled || elapsed < scope.m_limit) return {};
+        if (!scope.m_timedOut) {
+            // 同一次调用只在首次越限时计一次，避免轮询重复计数。
+            // Count a single timeout per call at its first overrun so polling cannot double count it.
+            scope.m_timedOut = true;
+            scope.m_stalledSteps = 1;
+            const auto timeouts = ++scope.m_state->timeouts;
+            const bool quarantined = timeouts >= kCallbackTimeoutQuarantineLimit;
+            if (quarantined) scope.m_state->disabled = true;
+            return {scope.m_state->modId, scope.m_name, scope.m_address,
+                    scope.m_threadId, elapsed, scope.m_limit, timeouts, quarantined, false};
+        }
+        // 单次调用持续不返回时按阈值的整数倍补发转储，让卡死现场和 1.4.0 一样可诊断，但仍不隔离该模组。
+        // A single call that stays running re-emits a dump per further multiple of the limit, keeping a hung callback as diagnosable as it was in 1.4.0 without quarantining the mod.
+        if (scope.m_stallDumps >= kCallbackTimeoutStallDumpLimit) return {};
+        const auto steps = static_cast<std::uint32_t>(elapsed / scope.m_limit);
+        if (steps <= scope.m_stalledSteps) return {};
+        scope.m_stalledSteps = steps;
+        ++scope.m_stallDumps;
+        ++scope.m_state->stalls;
         return {scope.m_state->modId, scope.m_name, scope.m_address,
-                scope.m_threadId, elapsed, scope.m_limit, timeouts, quarantined};
+                scope.m_threadId, elapsed, scope.m_limit, scope.m_state->timeouts, false, true};
     }
 
     static void CALLBACK Poll(PTP_CALLBACK_INSTANCE, void*, PTP_TIMER) {
@@ -98,9 +125,9 @@ struct CallbackWatchAccess {
                 }
             }
             if (!report.modId) return;
-            // 线程栈转储只在最终停用时生成，重试期间的超时仅记录耗时，避免重复转储淹没日志。
-            // Dump the thread stack only on the final quarantine; retried timeouts just record the elapsed time.
-            if (report.quarantined) thread_dump::OnCallbackTimeout(report.threadId);
+            // 线程栈转储只在最终停用或单次调用持续卡死时生成，其余超时仅记录耗时，避免重复转储淹没日志。
+            // Dump the thread stack only on the final quarantine or while one call stays running; other timeouts just record the elapsed time.
+            if (report.quarantined || report.stalled) thread_dump::OnCallbackTimeout(report.threadId);
             ReportTimeout(report);
         }
     }
@@ -113,6 +140,11 @@ std::uint32_t GetModCallbackTimeoutsForTests(const std::string& modId) {
     std::lock_guard lock(g_watchMutex);
     const auto found = g_states.find(modId);
     return found == g_states.end() ? 0 : found->second.timeouts;
+}
+std::uint32_t GetModCallbackStallsForTests(const std::string& modId) {
+    std::lock_guard lock(g_watchMutex);
+    const auto found = g_states.find(modId);
+    return found == g_states.end() ? 0 : found->second.stalls;
 }
 #endif
 
@@ -203,8 +235,8 @@ bool CallbackWatchScope::Finish() {
             m_parent->m_paused = false;
         }
         g_threadScope = m_parent;
-        // 本次超时调用的结果仍按失败处理；后续调用在未达重试上限前继续。
-        // The timed-out call still reports failure; later calls continue until the retry limit is reached.
+        // 本次超时调用的结果仍按失败处理；后续调用在未达累计上限前继续。
+        // The timed-out call still reports failure; later calls continue until the accumulated limit is reached.
         m_allowed = !m_state->disabled && !m_timedOut;
         if (m_previous) m_previous->m_next = m_next;
         else g_active = m_next;

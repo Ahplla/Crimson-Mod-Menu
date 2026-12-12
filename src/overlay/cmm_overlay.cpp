@@ -325,7 +325,9 @@ bool Overlay::Start(HMODULE selfModule) {
             m_radialPromptAlpha = 0.0f;
         }
         // 只要菜单打开、正在播放关闭淡出动画，或有已启用的游戏叠加层，就需要进入渲染管线
+        // 模组按键提示只画在菜单第三层页面的提示条里，因此不参与这里的门控
         // Enter the render pipeline whenever the menu is open, fading out, or any game overlay layer is enabled
+        // Mod key hints only ride the menu's own third-level keyguide bar, so they do not gate rendering here
         return IsOpen() || IsClosing() || IsRadialVisible() || m_radialHoldPending || m_radialPromptAlpha > 0.001f || ModRegistry::Instance().HasToastWork() || ModRegistry::Instance().HasEnabledOverlayLayers() || ModRegistry::Instance().HasDialogWork() || OverlayRenderer::Instance().Controller().HasDialogVisual();
     };
 

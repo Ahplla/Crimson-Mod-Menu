@@ -632,8 +632,12 @@ inline bool LoadApi(CrimsonModMenuApiV1& out, HMODULE host = detail::HostModule(
     CMM_REQUIRE_ADVERTISED(scan_imports);
     CMM_REQUIRE_ADVERTISED(prepare_hook_memory);
     CMM_REQUIRE_ADVERTISED(get_overlay_backend);
+    CMM_REQUIRE_ADVERTISED(set_mod_key_hints);
+    CMM_REQUIRE_ADVERTISED(request_frame_depth);
+    CMM_REQUIRE_ADVERTISED(get_frame_depth_info);
+    CMM_REQUIRE_ADVERTISED(sample_frame_depth);
 #undef CMM_REQUIRE_ADVERTISED
-    static_assert(offsetof(CrimsonModMenuApiV1, get_overlay_backend) + sizeof(api.get_overlay_backend) == sizeof(api),
+    static_assert(offsetof(CrimsonModMenuApiV1, sample_frame_depth) + sizeof(api.sample_frame_depth) == sizeof(api),
                   "Update LoadApi validation when extending CrimsonModMenuApiV1");
     std::memset(reinterpret_cast<unsigned char*>(&api)+api.struct_size,0,sizeof(api)-api.struct_size);
     out = api;
@@ -847,8 +851,21 @@ private:
     CrimsonModMenuApiV1 api_{};
 };
 
+// 一条模组按键提示：宿主把它画进该模组第三层页面底部自己的按键提示条，排在 Esc 右边。
+// key 是稳定标识，label 由模组本地化，键盘或手柄至少给一个；空列表清除全部提示。
+// One mod key hint: the host draws it in the mod's own third-level keyguide bar, to the right of the Esc box.
+// key is a stable id, label is localized by the mod, and one of the two inputs is required; an empty list
+// clears every hint.
+struct KeyHint {
+    std::string key;
+    std::string label;
+    uint32_t virtual_key = 0;
+    uint32_t gamepad_button = 0;
+};
+
 // Client 必须比 Mod 活得更久；显式注册与注销，析构不调用宿主。
 // Client must outlive Mod; registration and removal are explicit and destruction never calls the host.
+
 class Mod {
 public:
     Mod(const Client& client, std::string id) : client_(client), id_(std::move(id)) {}
@@ -1024,6 +1041,37 @@ public:
     // 启停状态由宿主保存；旧版宿主或缺省返回行为按未禁用处理。
     // The host stores the enable state; older hosts or failures report an enabled mod.
     bool IsEnabled() const { return !CRIMSON_API_HAS(Api(), is_mod_enabled) || Api().is_mod_enabled(id_.c_str()) != 0; }
+    // 模组按键提示：交给宿主的按键提示条绘制，只出现在本模组自己的第三层页面，排在 Esc 右边
+    // Mod key hints: handed to the host's keyguide bar, only on this mod's own third-level page, right of Esc
+    bool SetKeyHints(const std::vector<KeyHint>& hints) const {
+        if (!CRIMSON_API_HAS(Api(), set_mod_key_hints)) return false;
+        std::vector<CrimsonKeyHint> wire;
+        wire.reserve(hints.size());
+        for (const auto& hint : hints) {
+            wire.push_back({hint.key.c_str(), hint.label.c_str(), hint.virtual_key, hint.gamepad_button});
+        }
+        return Api().set_mod_key_hints(id_.c_str(), wire.empty() ? nullptr : wire.data(),
+                                       static_cast<uint32_t>(wire.size())) != 0;
+    }
+    bool ClearKeyHints() const { return SetKeyHints({}); }
+    // 深度抓取：请求后宿主的深度钩子才会安装，撤销或注销即卸下
+    // Depth capture: the host installs its depth hooks only after a request, and withdraws or unregisters remove them
+    bool RequestFrameDepth(bool enabled) const {
+        return CRIMSON_API_HAS(Api(), request_frame_depth) &&
+               Api().request_frame_depth(id_.c_str(), enabled ? 1 : 0) != 0;
+    }
+    // 读取深度帧信息：没有请求过深度时返回 false
+    // Read depth frame info; false when the mod never asked for depth
+    bool GetFrameDepthInfo(CrimsonFrameDepthInfo& out) const {
+        out = {};
+        out.struct_size = sizeof(out);
+        return CRIMSON_API_HAS(Api(), get_frame_depth_info) && Api().get_frame_depth_info(id_.c_str(), &out) != 0;
+    }
+    // 按屏幕像素坐标取样：返回 0..1 设备深度，无数据时为负
+    // Sample one screen pixel: 0..1 device depth, negative when unavailable
+    float SampleFrameDepth(float pixel_x, float pixel_y) const {
+        return CRIMSON_API_HAS(Api(), sample_frame_depth) ? Api().sample_frame_depth(pixel_x, pixel_y) : -1.0f;
+    }
     bool SetEnabledListener(CrimsonModEnabledChangedFn fn, void* user_data,
                             uint32_t flags = CRIMSON_MOD_ENABLE_DEFAULT) const {
         return CRIMSON_API_HAS(Api(), set_enabled_listener) && Api().set_enabled_listener(id_.c_str(), fn, user_data, flags) != 0;
@@ -1185,7 +1233,9 @@ public:
         CrimsonToast toast = CrimsonToastDefaults();
         const bool has_header = (title && *title) || (subtitle && *subtitle);
         toast.style = (style == UINT32_MAX) ? (has_header ? CRIMSON_TOAST_PANEL : CRIMSON_TOAST_SHORT) : style;
-        toast.title = has_header ? title : nullptr;
+        // SHORT 风格带标题会被宿主静默作废：标题与副标题一样按风格裁剪
+        // A SHORT toast with a title is silently discarded by the host: trim the title like the subtitle by style
+        toast.title = (toast.style != CRIMSON_TOAST_SHORT && title && *title) ? title : nullptr;
         toast.subtitle = (toast.style != CRIMSON_TOAST_SHORT && subtitle && *subtitle) ? subtitle : nullptr;
         toast.message = message;
         if (duration_ms > 0) toast.duration_ms = duration_ms;
@@ -2038,6 +2088,7 @@ private:
 
 // DllMain 加载器锁安全启动器：使用 Win32 CreateThread 与模块引用计数避免在 DllMain 中死锁或提前卸载。
 // Loader-lock-safe DllMain bootstrapper: uses Win32 CreateThread and a module reference count to avoid DllMain deadlocks and premature unloads.
+
 class ModRunner {
 public:
     using WorkerFn = void (*)(const std::atomic<bool>& stop_requested);
@@ -2355,6 +2406,21 @@ public:
         return started_;
     }
     bool IsEnabled() const { return mod_.IsEnabled(); }
+    // 模组按键提示：宿主按键提示条绘制，只出现在本模组自己的第三层页面，排在 Esc 右边
+    // Mod key hints: drawn by the host's keyguide bar, only on this mod's own third-level page, right of Esc
+    bool SetKeyHints(const std::vector<KeyHint>& hints) const { return mod_.SetKeyHints(hints); }
+    bool ClearKeyHints() const { return mod_.ClearKeyHints(); }
+    // 深度抓取：默认不装钩子，请求后才装
+    // Depth capture: no hook by default, installed only after a request
+    bool RequestFrameDepth(bool enabled) const { return mod_.RequestFrameDepth(enabled); }
+    bool GetFrameDepthInfo(CrimsonFrameDepthInfo& out) const { return mod_.GetFrameDepthInfo(out); }
+    float SampleFrameDepth(float pixel_x, float pixel_y) const {
+        return mod_.SampleFrameDepth(pixel_x, pixel_y);
+    }
+    // 呈现帧信息：宿主开着帧生成层时 frames_per_interval 大于 1，叠加层纹理会被贴到插帧上
+    // Present frame info: frames_per_interval is above 1 while a frame generation layer is on, which means the
+    // overlay texture is repeated on generated frames
+    bool GetOverlayFrameInfo(CrimsonOverlayFrameInfo& out_info) const { return client_.GetOverlayFrameInfo(out_info); }
     crimson::v1::Client& Client() noexcept { return client_; }
     const crimson::v1::Client& Client() const noexcept { return client_; }
     crimson::v1::Mod& Mod() noexcept { return mod_; }
@@ -5069,6 +5135,7 @@ using v1::App;
 using v1::Client;
 using v1::Mod;
 using v1::TextEditor;
+using v1::KeyHint;
 using v1::Setting;
 using v1::OwnedConfigEntry;
 using v1::OwnedFont;

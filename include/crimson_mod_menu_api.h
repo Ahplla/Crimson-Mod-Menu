@@ -880,7 +880,22 @@ typedef struct CrimsonOverlayFrameInfo {
     // 距上一帧 Present 的间隔秒数，无法测量时为 0
     // Seconds since the previous Present, 0 when it cannot be measured
     float frame_seconds;
+    // 一次真实帧被显示成几次：1 表示没有插帧，2 表示每个真实帧后面插一帧，依此类推。
+    // 该字段与后面的 flags 只在新版结构大小传进来时才写入，旧版调用方仍按原大小读取，不受影响。
+    // How many times one real frame is displayed: 1 means no generated frames, 2 means one inserted frame after
+    // every real frame, and so on. This and the flags below are written only when the caller passes the newer
+    // structure size, so older callers keep reading the fields they know.
+    uint32_t frames_per_interval;
+    // 标志位：CRIMSON_OVERLAY_FRAME_FLAG_FRAME_GENERATION 置位表示宿主正把叠加层合成到帧生成层的真实交换链上，
+    // 也就是插帧帧会复用同一张叠加层纹理。
+    // Flags: CRIMSON_OVERLAY_FRAME_FLAG_FRAME_GENERATION is set while the host composites layers onto the frame
+    // generation layer's real swap chain, which means generated frames reuse one overlay texture.
+    uint32_t flags;
 } CrimsonOverlayFrameInfo;
+
+// 帧信息标志位：宿主正在帧生成层的真实交换链上合成叠加层
+// Frame info flag: the host composites layers on the frame generation layer's real swap chain
+#define CRIMSON_OVERLAY_FRAME_FLAG_FRAME_GENERATION 0x1u
 
 // 文件访问模式位：可组合，写入与追加自动获得写权限
 // File access mode bits: combinable, write and append imply write access
@@ -1041,6 +1056,65 @@ typedef enum CrimsonItemPresentation {
 } CrimsonItemPresentation;
 
 typedef int (*CrimsonModMenuSetTabActionsFn)(const char*, const char*, const CrimsonTabAction*, uint32_t);
+// 模组按键提示：宿主用自己的按键提示条绘制，只出现在该模组自己的第三层页面底部。
+// 那条提示条是一行流式盒子：Esc 是第一格，模组提示按发布顺序依次排在它右边。
+// 页面不打开就没有这条提示条可画，世界内也不显示，所以提示不会常驻，也不会和游戏原生的交互提示重叠。
+// 与页签操作同一套形状：key 是稳定标识，label 是模组已本地化的文字，keyboard_vk 与 gamepad_button 至少给一个。
+// 提示只用于展示，不绑定输入，因此不像页签操作那样排除方向键等按键。
+// Mod key hints: the host draws them with its own keyguide bar, and only on the bottom bar of that mod's
+// own third-level page. That bar is one row of inline boxes: Esc is the first box and the mod hints follow
+// it to the right in published order. With no page open there is no bar to draw on and nothing appears in
+// the world, so the hints never sit permanently on screen or collide with the game's own prompts.
+// Same shape as tab actions: key is a stable id, label is text the mod already localized, and at least one of
+// keyboard_vk or gamepad_button must be set. Hints are display only and bind no input, so keys such as the
+// arrow keys are not rejected the way tab actions reject them.
+typedef struct CrimsonKeyHint {
+    const char* key;
+    const char* label;
+    uint32_t keyboard_vk;
+    uint32_t gamepad_button;
+} CrimsonKeyHint;
+
+// 最多八项（页签操作是每页四项，这里每个模组只有一份，所以翻倍），label 不超过 256 字节；
+// key 必须唯一，重复的标识或按键会被拒绝。提示条放不下时宿主自动换行，与宿主自己的提示一致。
+// At most eight entries (tab actions cap at four per tab; this is one list per mod, so the cap doubles) with
+// labels of at most 256 bytes; keys must be unique and a repeated id or binding is rejected. The bar wraps
+// onto another row when it runs out of width, exactly as the host's own hints do.
+#define CRIMSON_KEY_HINT_MAX_COUNT 8u
+#define CRIMSON_KEY_HINT_MAX_LABEL_BYTES 256u
+
+// count 为零或 hints 为空指针时清除该模组的全部提示；模组注销或被禁用时宿主一并清除。
+// A zero count or a null hints pointer clears every hint of the mod; unregistering or disabling the mod clears them too.
+typedef int (*CrimsonModMenuSetKeyHintsFn)(const char*, const CrimsonKeyHint*, uint32_t);
+
+// 深度抓取开关：enable 为 1 请求、0 撤销；模组注销时宿主自动撤销。成功返回 1。
+// Depth capture switch: 1 requests and 0 withdraws; unregistering the mod withdraws automatically. Returns 1 on success.
+typedef int (*CrimsonModMenuRequestFrameDepthFn)(const char*, int enable);
+// 深度帧信息；调用前把 struct_size 填成 sizeof(CrimsonFrameDepthInfo)。
+// Depth frame info; set struct_size to sizeof(CrimsonFrameDepthInfo) before calling.
+typedef struct CrimsonFrameDepthInfo {
+    uint32_t struct_size;
+    // 深度图宽度（与游戏后台缓冲一致）
+    // Depth image width, matching the game's back buffer
+    uint32_t width;
+    // 深度图高度
+    // Depth image height
+    uint32_t height;
+    // 已完成的抓取次数，可用来判断是否拿到新数据
+    // Completed capture count, usable to tell whether fresh data arrived
+    uint32_t captures;
+    // 1 表示当前有可用的一帧深度
+    // 1 means one usable frame of depth is available
+    uint8_t  valid;
+    uint8_t  reserved[3];
+} CrimsonFrameDepthInfo;
+// 读取深度帧信息：该模组没有请求过深度时返回 0。
+// Read depth frame info; returns 0 when the mod never asked for depth.
+typedef int (*CrimsonModMenuGetFrameDepthInfoFn)(const char*, CrimsonFrameDepthInfo*);
+// 按屏幕像素坐标取样：返回 0..1 的设备深度，无效时返回负值。反向 Z 等解释方式由模组自行决定。
+// Sample one screen pixel: returns 0..1 device depth, or a negative value when unavailable. Interpreting
+// reversed Z or the near plane is up to the mod.
+typedef float (*CrimsonModMenuSampleFrameDepthFn)(float pixel_x, float pixel_y);
 typedef int (*CrimsonModMenuSetItemPresentationFn)(const char*, const char*, const char*, uint32_t);
 // 普通设置行的图标使用从上到下、非预乘的 RGBA8；宿主在返回前复制像素，传空指针清除。
 // Ordinary setting-row icons use top-down straight RGBA8; the host copies pixels before returning, and a null descriptor clears the icon.
@@ -1932,6 +2006,26 @@ typedef struct CrimsonModMenuApiV1 {
     // 返回本次运行选择的宿主后端；启动前或释放后返回 UNKNOWN，可从任意线程查询。
     // Return the host backend selected for this run, or UNKNOWN before selection and after release. Callable on any thread.
     CrimsonOverlayBackend (*get_overlay_backend)(void);
+    // 模组按键提示：最多八项，宿主把它画进该模组第三层页面自己的按键提示条，按发布顺序排在 Esc 右边，
+    // 模组因此不必自绘按键文字；页面关闭或模组注销、被禁用时提示随之消失。
+    // Mod key hints: at most eight, drawn by the host in the mod's own third-level keyguide bar to the right of
+    // the Esc box in published order, so a mod never has to draw the key legend itself; they disappear with the
+    // page, the unregistration or the disabling of the mod.
+    CrimsonModMenuSetKeyHintsFn set_mod_key_hints;
+    // 深度抓取请求：默认关闭，宿主不安装任何深度钩子；第一个请求到达后才装上，最后一个撤销时全部卸下。
+    // 目前只支持 32 位浮点深度（D32_FLOAT），其他格式宿主会明确记录不支持，取样一律返回负值。
+    // Depth capture request: off by default and the host installs no depth hook; the first request installs them
+    // and the last withdrawal removes them. Only 32-bit float depth (D32_FLOAT) is supported today, other
+    // formats are logged as unsupported and every sample reports a negative value.
+    CrimsonModMenuRequestFrameDepthFn request_frame_depth;
+    // 读取最近一帧深度的尺寸与有效性；该模组没有请求过深度时返回 0 且不写结构。
+    // Read the size and validity of the latest depth frame; returns 0 without touching the struct when the mod
+    // never asked for depth.
+    CrimsonModMenuGetFrameDepthInfoFn get_frame_depth_info;
+    // 按屏幕像素坐标取样，返回 0..1 的设备深度；越界、没有数据或不支持时返回负值。
+    // Sample one screen pixel and return 0..1 device depth; out of range, no data or unsupported formats return
+    // a negative value.
+    CrimsonModMenuSampleFrameDepthFn sample_frame_depth;
 } CrimsonModMenuApiV1;
 
 #define CRIMSON_MOD_MENU_API_V1_BASE_SIZE ((uint32_t)offsetof(CrimsonModMenuApiV1, set_tab_actions))

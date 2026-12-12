@@ -89,6 +89,13 @@ public:
     // Query the latest present statistics: frame index, QPC read before Present, clock frequency and frame interval in seconds
     void GetFrameStats(std::uint64_t* out_frame_index, std::int64_t* out_present_qpc,
                        double* out_qpc_frequency, float* out_frame_seconds) const noexcept;
+    // 一个真实帧被显示成的次数：1 表示没有插帧，2 表示插了一帧，依此类推
+    // How many times one real frame is displayed: 1 means no generated frames, 2 means one inserted frame, and so on
+    std::uint32_t GetFramesPerInterval() const noexcept;
+    // 宿主是否正在帧生成层的真实交换链上合成叠加层，也就是插帧帧会复用同一张叠加层纹理
+    // Whether the host composites layers on the frame generation layer's real swap chain, so generated frames
+    // reuse one overlay texture
+    bool IsFrameGenerationActive() const noexcept;
 
     // 呈现后端当前绑定状态，供诊断页展示渲染路径与后台缓冲规格
     // Current present-backend binding, used by the diagnostics page for the render path and back-buffer size

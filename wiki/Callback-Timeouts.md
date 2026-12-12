@@ -7,13 +7,14 @@ The menu monitors the elapsed time of callbacks it invokes. The default limit is
 | Situation | Result |
 | --- | --- |
 | A callback completes within the limit | Normal callback behavior continues |
-| A callback reaches the limit while still running | A session log entry identifies the mod, callback, thread, elapsed time, limit, and how many of the 5 retries are used; the mod keeps receiving callbacks |
-| The same mod times out again | Each timed-out call counts toward the retry limit; the retried calls still run |
-| A mod reaches the retry limit of 5 timed-out calls | The log entry adds the retry-limit notice, a thread stack dump is written, and later callbacks for that mod are skipped |
-| A timed out query or input callback eventually returns | The result of that call is treated as unsuccessful; the next call is still made while retries remain |
-| A save callback times out or is skipped after the retry limit | Saving reports failure and the pending changes state remains |
-| The same mod registers again during the session | Its callbacks stay skipped only if the retry limit was already reached |
-| The game restarts | The retry counter and the skipped state are cleared |
+| A callback reaches the limit while still running | A session log entry identifies the mod, callback, thread, elapsed time, limit, and how many of the 5 timed-out calls have occurred; the mod keeps receiving callbacks |
+| The same mod times out again | Each timed-out call counts toward the total of 5, and the first timeout is included; the later calls still run |
+| A call keeps running past its limit | Each further multiple of the limit writes another thread stack dump for that thread, up to 5 dumps per call, while the mod keeps receiving callbacks |
+| A mod reaches 5 timed-out calls | The log entry adds the timeout-limit notice, a thread stack dump is written, and later callbacks for that mod are skipped |
+| A timed out query or input callback eventually returns | The result of that call is treated as unsuccessful; the next call is still made while fewer than 5 calls have timed out |
+| A save callback times out or is skipped after reaching 5 timed-out calls | Saving reports failure and the pending changes state remains |
+| The same mod registers again during the session | Its callbacks stay skipped only if 5 timed-out calls were already reached |
+| The game restarts | The timeout counter and the skipped state are cleared |
 
 The limit applies to metadata and settings queries, settings events, item handlers, custom rows, custom pages, overlay drawing, and dialog results. Detection checks active callbacks approximately every 50 milliseconds and checks elapsed time when a callback returns. Scheduling delays can increase detection latency. Callbacks continue to run on their original calling thread.
 

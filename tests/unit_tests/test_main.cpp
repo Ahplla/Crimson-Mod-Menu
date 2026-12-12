@@ -3196,6 +3196,7 @@ int TestUiAudioDevice();
 int TestPresentBackendBackBufferLifetime();
 int TestNativeInputIsolation();
 int TestTabScroll();
+int TestModKeyHints();
 int TestDcompBackend();
 int TestQueryGenerations();
 int TestFileBrowserBackgroundIo();
@@ -3278,6 +3279,7 @@ int main() {
     if (RunPreparedTest(TestHostPersistence) != 0) return 1;
     if (RunPreparedTest(TestManagedServices) != 0) return 1;
     if (RunPreparedTest(TestTabScroll) != 0) return 1;
+    if (RunPreparedTest(TestModKeyHints) != 0) return 1;
     if (RunPreparedTest(TestDcompBackend) != 0) return 1;
     if (RunPreparedTest(TestQueryGenerations) != 0) return 1;
     if (RunPreparedTest(TestFileBrowserBackgroundIo) != 0) return 1;

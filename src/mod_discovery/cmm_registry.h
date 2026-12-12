@@ -80,6 +80,14 @@ struct TabAction {
     bool enabled = false;
 };
 
+// 模组注册的一条按键提示：只用于展示，宿主用自己那套按键按钮画进第三层页面的提示条，排在 Esc 右边
+// One key hint a mod registered: display only, drawn with the host's own keyguide buttons in the third-level
+// page bar, to the right of the Esc box
+struct KeyHint {
+    std::string key, label;
+    std::uint32_t keyboard_vk = 0, gamepad_button = 0;
+};
+
 // 拥有字符串所有权的设置值（C ABI 值结构的宿主侧持久化副本）
 // Owned setting value: host-side persistent copy of the C ABI value struct (owns its strings)
 struct OwnedSettingValue {
@@ -364,6 +372,9 @@ struct RegisteredMod {
     std::unordered_map<std::string,BindingFilter> binding_filters;
     std::unordered_map<std::string, std::vector<CrimsonTableCellStyle>> table_cell_styles;
     std::unordered_map<std::string, std::vector<TabAction>> tab_actions;
+    // 模组按键提示，整份替换；空表示不显示任何提示
+    // Mod key hints, replaced as a whole; empty means no hints are drawn
+    std::vector<KeyHint> key_hints;
     std::unordered_map<std::string, TabScroll> tab_scroll;
     std::unordered_set<std::string> managed_tabs;
     std::unordered_map<std::string, std::uint32_t> item_presentations;
@@ -572,6 +583,14 @@ struct RegisteredOverlayLayer {
 class ModRegistry {
 public:
     bool SetTabActions(const std::string& mod_id, const std::string& tab, const CrimsonTabAction* actions, std::uint32_t count);
+    // 设置模组按键提示：最多 CRIMSON_KEY_HINT_MAX_COUNT 项，count 为零清除
+    // Set the mod's key hints: at most CRIMSON_KEY_HINT_MAX_COUNT entries and a zero count clears them
+    bool SetModKeyHints(const std::string& mod_id, const CrimsonKeyHint* hints, std::uint32_t count);
+    // 取该模组当前生效的按键提示；模组不存在或被禁用时返回空
+    // 只有该模组自己的第三层页面打开时，宿主才把这些提示画进底部按键提示条
+    // The mod's effective key hints; empty when the mod is missing or disabled
+    // The host draws them in the bottom keyguide bar only while that mod's own third-level page is open
+    std::vector<KeyHint> GetModKeyHints(const std::string& mod_id) const;
     bool SetTabManaged(const std::string& mod_id, const std::string& tab, bool managed);
     std::vector<TabAction> GetTabActions(const std::string& mod_id, const std::string& tab) const;
     bool ScrollTab(const std::string& mod_id, const std::string& tab, CrimsonTabScrollMode mode, float offset);
