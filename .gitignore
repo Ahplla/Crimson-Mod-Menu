@@ -10,3 +10,4 @@ src/resources/audio/README.md
 src/resources/audio/manifest.json
 scripts/install-optiscaler.ps1
 examples/cdghost/
+examples/cdmessages/

@@ -61,6 +61,22 @@ int TestAwakeAndNestedTiming() {
         cmm::PollCallbackWatchdogForTests();
         WATCH_EXPECT(host.Finish() && !cmm::AreModCallbacksDisabled("CrimsonModMenu"));
     }
+    {
+        // 单次调用持续不返回时按阈值整数倍补发转储，但始终不隔离该模组。
+        // A call that stays running re-emits a dump per multiple of the limit while the mod is never quarantined.
+        cmm::CallbackWatchScope stalled("watch_stalled", "stalled", 0);
+        simulatedAwakeMs += 140;
+        cmm::PollCallbackWatchdogForTests();
+        WATCH_EXPECT(cmm::GetModCallbackTimeoutsForTests("watch_stalled") == 1);
+        WATCH_EXPECT(cmm::GetModCallbackStallsForTests("watch_stalled") == 0);
+        simulatedAwakeMs += 120;
+        cmm::PollCallbackWatchdogForTests();
+        WATCH_EXPECT(cmm::GetModCallbackStallsForTests("watch_stalled") == 1);
+        WATCH_EXPECT(!cmm::AreModCallbacksDisabled("watch_stalled"));
+        // 超出阈值的调用自身仍按失败处理。
+        // The call that ran past its limit still reports failure.
+        WATCH_EXPECT(!stalled.Finish());
+    }
     return 0;
 }
 
@@ -132,10 +148,10 @@ void Spin(const char*, const CrimsonOverlayRenderContext*, void* user) {
     state.returned.store(true);
 }
 
-// 首次超时不再停用模组，这里额外制造 kCallbackTimeoutRetryLimit 次超时把重试次数用尽。
-// The first timeout no longer disables a mod; make kCallbackTimeoutRetryLimit further timed-out calls to exhaust its retries.
+// 首次超时同样计入累计次数，这里把剩余次数用尽，达到上限的那次调用之后模组被停用。
+// The first timeout counts toward the limit; these calls use the remainder so the mod is disabled once the limit is reached.
 void ExhaustTimeoutRetries(const char* modId) {
-    for (std::uint32_t i = 0; i < cmm::kCallbackTimeoutRetryLimit; ++i) {
+    for (std::uint32_t i = 0; i < cmm::kCallbackTimeoutQuarantineLimit; ++i) {
         cmm::CallbackWatchScope scope(modId, "retry_burn", 0);
         if (!scope) return;
         Sleep(140);
@@ -147,6 +163,25 @@ void ExhaustTimeoutRetries(const char* modId) {
 int TestCallbackWatchdog() {
     WatchdogFixture fixture;
     WATCH_EXPECT(TestAwakeAndNestedTiming() == 0);
+    // 停用必须落在同一模组累计第 5 次超时上，首次超时同样计入，此前四次仍允许继续回调。
+    // Quarantine must land on the fifth accumulated timeout of one mod, the first timeout included, while the earlier four still allow callbacks.
+    for (std::uint32_t i = 1; i <= cmm::kCallbackTimeoutQuarantineLimit; ++i) {
+        cmm::CallbackWatchScope countScope("watch_count", "count_limit", 0);
+        WATCH_EXPECT(static_cast<bool>(countScope));
+        Sleep(140);
+        // 超时的那次调用本身按失败处理，与是否已达上限无关。
+        // The timed-out call itself reports failure whether or not the limit is reached.
+        WATCH_EXPECT(!countScope.Finish());
+        const bool quarantined = cmm::AreModCallbacksDisabled("watch_count");
+        WATCH_EXPECT(cmm::GetModCallbackTimeoutsForTests("watch_count") == i);
+        WATCH_EXPECT(quarantined == (i == cmm::kCallbackTimeoutQuarantineLimit));
+    }
+    // 停用之后不再创建监视记录，等效于该模组不再收到回调。
+    // Once quarantined no watch record is created, so the mod receives no further callbacks.
+    {
+        cmm::CallbackWatchScope afterQuarantine("watch_count", "count_limit", 0);
+        WATCH_EXPECT(!afterQuarantine);
+    }
     auto& registry = cmm::ModRegistry::Instance();
     CallState healthy;
     WATCH_EXPECT(Register("watch_healthy") && Overlay("watch_healthy", Draw, &healthy));
@@ -154,8 +189,8 @@ int TestCallbackWatchdog() {
     WATCH_EXPECT(healthy.calls == 1 && healthy.thread == GetCurrentThreadId());
     WATCH_EXPECT(!cmm::AreModCallbacksDisabled("watch_healthy"));
 
-    // 无后台计时器时也在返回处检查超时；首次超时只失效本次结果，继续调用直到用尽重试次数。
-    // Even without a background timer, check elapsed time at return; a single timeout only invalidates that call while retries remain.
+    // 无后台计时器时也在返回处检查超时；首次超时只失效本次结果，继续调用直到累计达到超时上限。
+    // Even without a background timer, check elapsed time at return; a single timeout only invalidates that call while the accumulated limit is not reached.
     CallState slow{0, 0, 140};
     int saves = 0;
     CrimsonModRegistration reg{};
@@ -263,8 +298,8 @@ int TestCallbackWatchdog() {
     WATCH_EXPECT(Register("watch_blocked") && Overlay("watch_blocked", Spin, &blocked));
     blocked.thread = std::thread([&] { registry.RenderOverlayLayers({}); });
     WATCH_EXPECT(Await([&] { return blocked.entered.load(); }));
-    // 首次超时仍允许后续回调，累计到重试上限才停用。
-    // The first timeout still allows later calls; the mod is disabled only at the retry limit.
+    // 首次超时仍允许后续回调，累计达到超时上限（含首次）才停用。
+    // The first timeout still allows later calls; the mod is disabled only at the accumulated limit, first timeout included.
     WATCH_EXPECT(Await([&] { return cmm::GetModCallbackTimeoutsForTests("watch_blocked") >= 1; }));
     WATCH_EXPECT(!blocked.returned.load() && !cmm::AreModCallbacksDisabled("watch_blocked"));
     cmm::StopCallbackWatchdog();

@@ -3097,11 +3097,23 @@ void UiController::ComputeLayout(const ViewportMetrics& vp, InputDevice dev, con
             m_model.keyguides.push_back({ kSel.first, kSel.second, m_model.fileBrowser.editingFileName ? lblSave : lblConfirm, OverlayAction::Activate, {} });
             m_model.keyguides.push_back({ kBck.first, kBck.second, lblCancel, OverlayAction::BackOrClose, {} });
         }
-    } else if (ModRegistry::Instance().GetActiveCustomPage().active) {
-        // 第三层页面始终常驻显示返回/ESC 按键提示与操作引导
-        // Third-level page always displays the Back/ESC keyguide persistently
+    } else if (const auto page = ModRegistry::Instance().GetActiveCustomPage(); page.active) {
+        // 第三层页面：这条提示条就是一行流式盒子，Esc 是这一行的第一格，页面所属模组把自己的按键提示
+        // 依次追加在它右边（最多 CRIMSON_KEY_HINT_MAX_COUNT 项），顺序与模组发布列表的顺序相同。
+        // Third-level page: this bar is one row of inline boxes, Esc is the first box of that row, and the mod
+        // that owns the page appends its own hints to the right of it, at most CRIMSON_KEY_HINT_MAX_COUNT
+        // entries, in the order the mod published them.
         const auto kBck = makeKey(VK_ESCAPE, 13);
         m_model.keyguides.push_back({ kBck.first, kBck.second, lblBack, OverlayAction::BackOrClose, {} });
+        for (const auto& hint : ModRegistry::Instance().GetModKeyHints(page.mod_id)) {
+            const auto code = pad ? hint.gamepad_button : hint.keyboard_vk;
+            if (!code) continue;
+            unsigned bit = 0;
+            if (pad) while (bit < 16 && !(code & (1u << bit))) ++bit;
+            const auto icon = makeKey(hint.keyboard_vk, bit);
+            m_model.keyguides.push_back(
+                {icon.first, icon.second, Utf8ToWide(hint.label), OverlayAction::None, {}});
+        }
     } else if (!m_model.inDetail) {
         // 一级模组列表：选择 = F / X，搜索 = V / RS，关闭 = Esc / B
         // Level 1 mod list: Select = F / X, Search = V / RS, Close = Esc / B

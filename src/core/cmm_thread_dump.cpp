@@ -271,14 +271,16 @@ void WriteThreadLine(FILE* log, DWORD tid, const std::vector<ModuleRange>& modul
     }
     std::uintptr_t owner = 0, top = 0;
     const void* start = ThreadStartAddress(query, thread);
+    // 栈窗口缓冲在挂起线程之前就分配在本帧栈上：被挂起的线程可能正持有进程堆锁，挂起期间任何堆分配都会死锁。
+    // The stack window lives on this frame and exists before the suspend: a suspended thread may hold the process heap lock, so any heap allocation inside the suspend window deadlocks.
+    constexpr std::size_t kWindow = 2048;
+    std::array<unsigned char, kWindow> bytes{};
     if (SuspendThread(thread) != static_cast<DWORD>(-1)) {
         CONTEXT context{};
         context.ContextFlags = CONTEXT_CONTROL;
         const std::uintptr_t stackBase = ThreadStackBase(query, thread);
         if (GetThreadContext(thread, &context) && stackBase > static_cast<std::uintptr_t>(context.Rsp)) {
-            constexpr std::size_t kWindow = 2048;
             const std::size_t window = (std::min)(kWindow, static_cast<std::size_t>(stackBase - static_cast<std::uintptr_t>(context.Rsp)));
-            std::vector<unsigned char> bytes(window);
             SIZE_T read = 0;
             if (ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(stackBase - window), bytes.data(), window, &read) &&
                 read >= sizeof(std::uint64_t)) {
@@ -625,19 +627,34 @@ void Submit(Kind kind, DWORD tid, EXCEPTION_POINTERS* ep) {
 }
 }
 
+namespace {
+
+// 忽略大小写比较且不做堆分配：这些判断发生在其他线程被挂起期间。
+// Case-insensitive comparison with no heap allocation; these checks run while other threads are suspended.
+bool EqualsIgnoreCase(std::wstring_view left, std::wstring_view right) {
+    if (left.size() != right.size()) return false;
+    for (std::size_t i = 0; i < left.size(); ++i) {
+        if (std::towlower(left[i]) != std::towlower(right[i])) return false;
+    }
+    return true;
+}
+
+bool StartsWithIgnoreCase(std::wstring_view text, std::wstring_view prefix) {
+    return text.size() >= prefix.size() && EqualsIgnoreCase(text.substr(0, prefix.size()), prefix);
+}
+
+} // namespace
+
 bool IsThreadStartModule(std::wstring_view name) {
     // 线程启动链固定经过 ntdll、kernel32 与 CRT 运行时，真正的归属模块在其上层。
     // The thread start chain always runs through ntdll, kernel32 and the CRT runtime, and the real owner module sits above them.
     static constexpr std::wstring_view kExact[] = {
         L"ntdll.dll", L"kernel32.dll", L"kernelbase.dll", L"ucrtbase.dll",
         L"msvcp_win.dll", L"msvcrt.dll", L"vcruntime140.dll"};
-    std::wstring lowered;
-    lowered.reserve(name.size());
-    for (const wchar_t character : name) lowered.push_back(static_cast<wchar_t>(std::towlower(character)));
     for (const auto candidate : kExact) {
-        if (lowered == candidate) return true;
+        if (EqualsIgnoreCase(name, candidate)) return true;
     }
-    return lowered.starts_with(L"msvcp140") || lowered.starts_with(L"vcruntime140");
+    return StartsWithIgnoreCase(name, L"msvcp140") || StartsWithIgnoreCase(name, L"vcruntime140");
 }
 
 void SetRetentionLimit(int limit) {
