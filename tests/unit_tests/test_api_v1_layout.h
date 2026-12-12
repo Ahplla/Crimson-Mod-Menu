@@ -2,6 +2,13 @@
 #include "crimson_mod_menu_api.h"
 
 static_assert(sizeof(void*) == 8);
+// 帧信息结构只追加字段：旧调用方按旧大小读取，新字段位于尾部
+// The frame info structure only appends fields: older callers keep the older size and the new fields sit at the end
+static_assert(sizeof(CrimsonOverlayFrameInfo) == 48);
+static_assert(offsetof(CrimsonOverlayFrameInfo, frame_seconds) == 32);
+static_assert(offsetof(CrimsonOverlayFrameInfo, frames_per_interval) == 36);
+static_assert(offsetof(CrimsonOverlayFrameInfo, flags) == 40);
+static_assert(CRIMSON_OVERLAY_FRAME_FLAG_FRAME_GENERATION == 1u);
 static_assert(sizeof(CrimsonColorRGBA) == 4);
 static_assert(alignof(CrimsonColorRGBA) == 1);
 static_assert(offsetof(CrimsonColorRGBA, r) == 0);
@@ -275,7 +282,7 @@ static_assert(CRIMSON_EDITOR_FOCUSED == 8);
 
 // 当前 v1 的 Win64 布局；新增成员追加到表尾并保留既有前缀。
 // Current v1 Win64 layout; append members at the tail and preserve existing prefixes.
-static_assert(sizeof(CrimsonModMenuApiV1) == 968);
+static_assert(sizeof(CrimsonModMenuApiV1) == 1000);
 static_assert(offsetof(CrimsonModMenuApiV1, scroll_tab) == 472);
 static_assert(offsetof(CrimsonModMenuApiV1, get_tab_scroll) == 480);
 static_assert(offsetof(CrimsonModMenuApiV1, configure_mod_log) == 488);
@@ -338,6 +345,23 @@ static_assert(offsetof(CrimsonModMenuApiV1, windows_hook_remove) == 936);
 static_assert(offsetof(CrimsonModMenuApiV1, scan_imports) == 944);
 static_assert(offsetof(CrimsonModMenuApiV1, prepare_hook_memory) == 952);
 static_assert(offsetof(CrimsonModMenuApiV1, get_overlay_backend) == 960);
+// 模组按键提示与深度抓取都追加在表尾；提示由宿主按键提示条画在 Esc 右边，深度钩子只有模组请求时才装。
+// Mod key hints and depth capture are both appended at the table tail; the host keyguide bar draws hints to
+// the right of Esc and depth hooks are installed only when a mod asks.
+static_assert(offsetof(CrimsonModMenuApiV1, set_mod_key_hints) == 968);
+static_assert(offsetof(CrimsonModMenuApiV1, request_frame_depth) == 976);
+static_assert(offsetof(CrimsonModMenuApiV1, get_frame_depth_info) == 984);
+static_assert(offsetof(CrimsonModMenuApiV1, sample_frame_depth) == 992);
+static_assert(sizeof(CrimsonFrameDepthInfo) == 20);
+static_assert(offsetof(CrimsonFrameDepthInfo, width) == 4);
+static_assert(offsetof(CrimsonFrameDepthInfo, captures) == 12);
+static_assert(offsetof(CrimsonFrameDepthInfo, valid) == 16);
+static_assert(sizeof(CrimsonKeyHint) == 24);
+static_assert(alignof(CrimsonKeyHint) == 8);
+static_assert(offsetof(CrimsonKeyHint, key) == 0);
+static_assert(offsetof(CrimsonKeyHint, label) == 8);
+static_assert(offsetof(CrimsonKeyHint, keyboard_vk) == 16);
+static_assert(offsetof(CrimsonKeyHint, gamepad_button) == 20);
 static_assert(sizeof(CrimsonTabScrollState) == 20);
 static_assert(alignof(CrimsonModMenuApiV1) == 8);
 static_assert(offsetof(CrimsonModMenuApiV1, api_version) == 0);

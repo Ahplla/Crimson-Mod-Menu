@@ -173,6 +173,19 @@ The host advances frame_index for each presented frame and captures present_qpc 
 | present_qpc | Performance counter read before this frame's Present call |
 | qpc_frequency | Clock frequency for converting counter deltas into seconds |
 | frame_seconds | Interval since previous Present, zero when unavailable |
+| frames_per_interval | How many times one real frame is displayed, so 1 means no generated frames |
+| flags | CRIMSON_OVERLAY_FRAME_FLAG_FRAME_GENERATION is set while generated frames are being composited |
+
+The last two fields sit at the end of the structure, so they are written only when the caller passes a struct_size
+that covers them. A caller compiled against the shorter structure keeps working and simply cannot read them.
+
+A frame generation layer presents the same game frame more than once: one real frame followed by the frames it
+generates in between. frames_per_interval reports how often the real swap chain presented between two
+application presents, which is exactly that count, and the flag reports whether those generated frames carry the
+overlay. A layer that draws world markers uses both to decide how much it should lag its camera: with a count of
+1 nothing is generated and no compensation is needed, while a count above 1 means the drawn markers are repeated
+on frames whose camera sits between the two real frames, so a camera halfway between the last and the current
+frame keeps the error around half a frame instead of a whole one.
 
 <!-- sdk-tabs:start -->
 
@@ -211,6 +224,111 @@ void LogFrameTimingC(const CrimsonModMenuApiV1* api) {
     if (api->get_overlay_frame_info(&info)) {
         (void)info.frame_index;
     }
+}
+```
+
+<!-- sdk-tabs:end -->
+
+## Device depth for occlusion
+
+Registered layers are composited on top of the finished frame and carry no depth buffer, so a layer that draws
+world markers cannot tell by itself whether a marker stands in front of or behind a wall. A mod can ask the host
+to capture the depth buffer of the game's own frames and then sample that depth under any screen position.
+
+Capture is off by default and nothing about it runs until a mod asks for it. Its rules:
+
+| Call | Behaviour |
+| --- | --- |
+| request_frame_depth(mod_id, 1) | Requests capture for that mod. Returns 1 when the host accepted and 0 when it cannot capture in this game. |
+| request_frame_depth(mod_id, 0) | Withdraws the request. Capture stops once no mod holds one. Unregistering or disabling a mod withdraws automatically. |
+| get_frame_depth_info(mod_id, out) | Fills width, height, captures and valid. Returns 0 when that mod never requested capture. |
+| sample_frame_depth(pixel_x, pixel_y) | Returns the raw device depth in 0 to 1 for one pixel of the presented buffer, or a negative value when it is unavailable. |
+
+| CrimsonFrameDepthInfo field | Meaning |
+| --- | --- |
+| struct_size | Set to sizeof(CrimsonFrameDepthInfo) before the call |
+| width, height | Size of the captured depth image, matching the game's back buffer |
+| captures | Number of completed captures, usable to tell whether fresh data arrived |
+| valid | 1 while the sampled data belongs to a completed capture, 0 while a copy is still in flight |
+
+A copy takes at most one capture every 100 ms, so valid flickers to 0 briefly at most ten times a second. Sampling
+costs one array read per pixel and can be done for every marker the layer draws. The host only captures when the
+game exposes a depth target it recognises; when it does not, request_frame_depth returns 0 and sampling keeps
+returning a negative value, so a layer has to fall back to drawing without occlusion.
+
+Depth arrives as the raw device value. Whatever the mod does with it stays its own decision: a reversed-Z
+projection turns a depth into metres by dividing the game's near plane by it, a standard projection needs both
+the near and far planes, and how far in front of a marker something must be before the marker counts as hidden is
+a tolerance the mod picks. Request capture when the player enables your occlusion setting, withdraw it when the
+setting is turned off, and treat a negative sample as "no data" rather than as "visible".
+
+<!-- sdk-tabs:start -->
+
+#### Latest C++ SDK (Recommended)
+
+```cpp
+// Hide a marker when a closer surface sits in front of it.
+struct OcclusionState {
+    bool requested = false;
+    float near_plane = 0.1f;
+    float tolerance = 0.5f;
+};
+
+bool UpdateOcclusion(crimson::App& app, OcclusionState& state, bool enabled) {
+    // Requesting and releasing happen only on a change, never per frame.
+    if (enabled != state.requested) {
+        if (!app.RequestFrameDepth(enabled)) return false;
+        state.requested = enabled;
+    }
+    return enabled;
+}
+
+bool MarkerIsHidden(crimson::App& app, const OcclusionState& state, float screen_x, float screen_y,
+                    float marker_distance) {
+    if (!state.requested) return false;
+    CrimsonFrameDepthInfo info{};
+    if (!app.GetFrameDepthInfo(info) || !info.valid) return false;
+    const float depth = app.SampleFrameDepth(screen_x, screen_y);
+    if (depth <= 0.0f) return false;
+    return (state.near_plane / depth) + state.tolerance < marker_distance;
+}
+
+// Release the request during shutdown, before the mod unregisters.
+void ReleaseOcclusion(crimson::App& app, OcclusionState& state) {
+    if (!state.requested) return;
+    app.RequestFrameDepth(false);
+    state.requested = false;
+}
+```
+
+#### Legacy 1.1.0 C++ SDK
+
+```cpp
+// The same calls through the negotiated table.
+bool MarkerIsHiddenLegacy(crimson::Client& client, const char* mod_id, float screen_x, float screen_y,
+                          float marker_distance) {
+    const CrimsonModMenuApiV1* api = client.Api();
+    if (!api || !CRIMSON_API_HAS(*api, sample_frame_depth)) return false;
+    CrimsonFrameDepthInfo info = {0};
+    info.struct_size = sizeof(info);
+    if (!api->get_frame_depth_info(mod_id, &info) || !info.valid) return false;
+    const float depth = api->sample_frame_depth(screen_x, screen_y);
+    return depth > 0.0f && (0.1f / depth) + 0.5f < marker_distance;
+}
+```
+
+#### C API
+
+```c
+int MarkerIsHiddenC(const CrimsonModMenuApiV1* api, const char* mod_id, float screen_x, float screen_y,
+                    float marker_distance) {
+    if (!api || !CRIMSON_API_HAS(*api, sample_frame_depth)) return 0;
+    CrimsonFrameDepthInfo info = {0};
+    info.struct_size = sizeof(info);
+    if (!api->get_frame_depth_info(mod_id, &info) || !info.valid) return 0;
+    const float depth = api->sample_frame_depth(screen_x, screen_y);
+    if (depth <= 0.0f) return 0;
+    return (0.1f / depth) + 0.5f < marker_distance;
 }
 ```
 

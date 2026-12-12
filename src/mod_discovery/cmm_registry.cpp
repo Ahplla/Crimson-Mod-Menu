@@ -6,6 +6,7 @@
 #include "cmm_registry.h"
 #include "cmm_mod_persistence.h"
 #include "../core/cmm_mod_log.h"
+#include "../overlay/hook/cmm_frame_depth.h"
 #include "../overlay/hook/cmm_managed_hooks.h"
 #include "crimson_mod_menu.hpp"
 #include "../bridge/cmm_i18n.h"
@@ -746,6 +747,9 @@ bool ModRegistry::UnregisterMod(const std::string& mod_id) {
     ChartStore::Instance().RemoveMod(mod_id);
     ModLogStore::Instance().CloseMod(mod_id);
     hook::ManagedHookManager::Instance().RemoveModHooks(mod_id);
+    // 注销即撤销深度请求：最后一个请求撤销后钩子会被卸下
+    // Unregistering withdraws the depth request; the hooks come off with the last withdrawal
+    frame_depth::Release(mod_id);
     RemoveToastsLocked(&mod_id);
     if (m_custom_page.active && m_custom_page.mod_id == mod_id) {
         released.push_back(std::move(m_custom_page.callbackModule));
@@ -1090,6 +1094,39 @@ bool ModRegistry::SetTabActions(const std::string& mod_id, const std::string& ta
         return true;
     }
     return false;
+}
+
+bool ModRegistry::SetModKeyHints(const std::string& mod_id, const CrimsonKeyHint* hints, std::uint32_t count) {
+    if (!SafeModId(mod_id) || count > CRIMSON_KEY_HINT_MAX_COUNT || (count && !hints)) return false;
+    std::vector<KeyHint> copy;
+    copy.reserve(count);
+    for (std::uint32_t i = 0; i < count; ++i) {
+        const auto& hint = hints[i];
+        if (!hint.key || !SafeIniName(hint.key) || !hint.label || !*hint.label ||
+            strnlen(hint.label, CRIMSON_KEY_HINT_MAX_LABEL_BYTES + 1) > CRIMSON_KEY_HINT_MAX_LABEL_BYTES ||
+            (!hint.keyboard_vk && !hint.gamepad_button) || hint.keyboard_vk > 255) return false;
+        for (const auto& other : copy)
+            if (other.key == hint.key || (hint.keyboard_vk && other.keyboard_vk == hint.keyboard_vk) ||
+                (hint.gamepad_button && other.gamepad_button == hint.gamepad_button)) return false;
+        copy.push_back({hint.key, hint.label, hint.keyboard_vk, hint.gamepad_button});
+    }
+    std::lock_guard<std::mutex> lock(m_mutex);
+    for (auto& mod : m_mods) if (mod.mod_id == mod_id) {
+        mod.key_hints = std::move(copy);
+        ++m_revision;
+        return true;
+    }
+    return false;
+}
+
+std::vector<KeyHint> ModRegistry::GetModKeyHints(const std::string& mod_id) const {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    for (const auto& mod : m_mods) {
+        if (mod.mod_id != mod_id) continue;
+        if (ModDisabledLocked(mod.mod_id)) return {};
+        return mod.key_hints;
+    }
+    return {};
 }
 
 bool ModRegistry::ScrollTab(const std::string& mod_id, const std::string& tab, CrimsonTabScrollMode mode, float offset) {

@@ -102,6 +102,7 @@ set(CMM_CORE_SOURCES
     src/overlay/cmm_overlay_input.cpp
     src/overlay/cmm_tsf_ime.cpp
     src/overlay/hook/cmm_function_hooks.cpp
+    src/overlay/hook/cmm_frame_depth.cpp
     src/overlay/hook/cmm_managed_hooks.cpp
     src/overlay/hook/cmm_present_compositor.cpp
     src/overlay/cmm_present_batch.cpp
@@ -216,5 +217,6 @@ add_subdirectory(examples/cpp/starter_mod)
 # 深红幽灵示例模组与格式单元测试
 # Crimson Ghost example mod and its format unit tests
 add_subdirectory(examples/cdghost)
+add_subdirectory(examples/cdmessages)
 add_subdirectory(tests/unit_tests)
 add_dependencies(cmm_unit_tests cmm_generated_headers)

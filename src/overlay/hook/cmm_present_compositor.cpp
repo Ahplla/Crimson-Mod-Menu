@@ -1,5 +1,6 @@
 // Crimson Mod Menu - Present 合成后端实现：D3D12/D3D11 交换链钩子的 overlay GPU 合成路径
 // Crimson Mod Menu - present compositing backend implementation: the overlay GPU path for the D3D12/D3D11 swap-chain hook
+#include "cmm_frame_depth.h"
 #include "cmm_present_backend.h"
 #include "../cmm_overlay_renderer.h"
 #include "../../core/cmm_log.h"
@@ -457,6 +458,10 @@ void PresentBackend::ReleaseGpuD2dTarget() {
     SafeRelease(&m_gpuFence12);
     m_gpuFenceValue = m_gpuWriteDone = m_gpuReadDone = 0;
     SafeRelease(&m_gpuD3d11Tex);
+    // 共享叠加层纹理由这条链拥有，链释放时必须一并释放；否则重建时会直接覆盖指针并泄漏整张共享纹理。
+    // The chain owns the shared overlay texture and must release it; otherwise a rebuild overwrites the pointer and leaks the whole shared texture.
+    SafeRelease(&m_overlayTex);
+    m_overlayTexState = D3D12_RESOURCE_STATE_COMMON;
     SafeRelease(&m_gpuD3d11Ctx);
     SafeRelease(&m_gpuD3d11Device);
     m_gpuOverlayActive = false;
@@ -876,6 +881,9 @@ bool PresentBackend::BindD3D12(IDXGISwapChain* swapChain, ID3D12CommandQueue* di
     // 复用链时共享叠加层纹理已存在（由 GPU D2D 链持有），不能再建一张普通纹理覆盖它
     // When the chain is reused the shared overlay texture already exists (owned by the GPU D2D chain), so no plain texture may overwrite it
     if (!reuseGpuD2d) {
+        // 走普通纹理前先清掉可能残留的共享纹理指针，CreateCommittedResource 不会释放旧资源。
+        // Clear any leftover shared texture pointer before the plain texture; CreateCommittedResource never releases the old resource.
+        SafeRelease(&m_overlayTex);
         if (FAILED(m_d3d12Device->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &texDesc,
                                                           D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
                                                           __uuidof(ID3D12Resource), reinterpret_cast<void**>(&m_overlayTex)))) {
@@ -1162,6 +1170,18 @@ bool PresentBackend::SubmitD3D12(IDXGISwapChain* swapChain, ID3D12CommandQueue* 
     auto* list = m_cmdLists[slot];
     if (FAILED(alloc->Reset()) || FAILED(list->Reset(alloc, nullptr))) return false;
 
+    // 深度抓取：只有模组请求过才走这条分支，默认连一次判断都省掉
+    // Depth capture: this branch runs only after a mod asked for depth; by default not even the check costs
+    // anything beyond one empty set lookup
+    bool depthCopyThisFrame = false;
+    if (frame_depth::Active()) {
+        frame_depth::PrepareCapture(m_d3d12Device, m_width, m_height);
+        if (frame_depth::WantsCapture() && frame_depth::IntervalElapsed()) {
+            frame_depth::EmitCopy(list);
+            depthCopyThisFrame = true;
+        }
+    }
+
     // 资源状态屏障辅助 lambda：状态相同则跳过，避免冗余屏障
     // Resource-state barrier helper lambda: skips no-op transitions to avoid redundant barriers
     auto barrier = [&](ID3D12Resource* res, D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after) {
@@ -1272,6 +1292,9 @@ bool PresentBackend::SubmitD3D12(IDXGISwapChain* swapChain, ID3D12CommandQueue* 
     // Even when texture handoff fails, record a verifiable retirement point for submitted commands.
     const UINT64 val = ++m_nextFenceValue;
     const HRESULT completionSignal = activeQueue->Signal(m_fence, val);
+    // 深度拷贝与本帧一起被这条完成栅栏覆盖，登记后模组只读已完成的帧
+    // The depth copy is covered by this completion fence, so a mod only ever reads a finished frame
+    if (depthCopyThisFrame) frame_depth::RegisterCopy(activeQueue, m_fence, val);
     m_completionSignalPending = FAILED(completionSignal);
     m_slotFenceValues[slot] = val;
     m_nextSlot = (slot + 1) % kFrameSlots;
