@@ -2207,9 +2207,39 @@ void RegisterMenu() {
     }
 }
 
+// 只认游戏进程：ASI 加载器会把同目录模块一并注入 Crashpad 等子进程，只有真正的游戏 EXE 才允许
+// 创建日志、扫描模块或安装钩子，否则辅助进程里会多出一整套宿主。
+// Only the game process counts: an ASI loader injects neighbouring modules into Crashpad and similar helper
+// processes as well, and only the real game EXE may create logs, scan modules or install hooks.
+constexpr wchar_t kGameExeName[] = L"CrimsonDesert.exe";
+
+// 测试与诊断需要在不叫游戏名的进程里驱动宿主；只有显式设置这个变量才放行
+// Tests and diagnostics need to drive the host from a process with another name, so an explicit variable lets
+// them through and nothing else does
+constexpr wchar_t kAllowNonGameProcessVar[] = L"CMM_ALLOW_NON_GAME_PROCESS";
+
+bool InsideGameProcess() {
+    if (GetEnvironmentVariableW(kAllowNonGameProcessVar, nullptr, 0) > 0) return true;
+    std::array<wchar_t, 32768> path{};
+    const DWORD length = GetModuleFileNameW(nullptr, path.data(), static_cast<DWORD>(path.size()));
+    if (length == 0 || length >= path.size()) return false;
+    const wchar_t* name = path.data();
+    for (const wchar_t* cursor = path.data(); *cursor; ++cursor) {
+        if (*cursor == L'\\' || *cursor == L'/') name = cursor + 1;
+    }
+    return _wcsicmp(name, kGameExeName) == 0;
+}
+
 // 后台工作线程：安装崩溃处理与日志系统，注册菜单后进入事件循环
 // Background worker thread: install the crash handler and logging, register the menu, then run the event loop
 DWORD WINAPI RunMenu(void*) {
+    // 不是游戏进程：立即结束初始化线程，日志、崩溃处理、钩子与扫描一概不碰
+    // Not the game process: end the initialization thread at once, touching no log, crash handler, hook or scan
+    if (!InsideGameProcess()) {
+        g_worker_exit_code.store(0, std::memory_order_release);
+        g_worker_finished.store(true, std::memory_order_release);
+        return 0;
+    }
     cmm::InitLog(g_self_module);
     cmm::InstallCrashHandler([] { return cmm::Overlay::Instance().GetGameWindow(); });
     if (!cmm::StartCallbackWatchdog()) {
