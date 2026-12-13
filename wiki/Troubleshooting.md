@@ -52,6 +52,7 @@ In WinDbg, open the dump and run the following command to display the captured t
 | Dialog creation returns 0 | Check registration, populated message, and outstanding request capacity |
 | Game font copy returns 0 | Keep a valid font meanwhile and retry with sufficient family capacity when font state is ready |
 | A callback crashes during teardown | Review state ownership, active callbacks, render cleanup, and unload ordering in [Safety](Safety.md) |
+| No menu, log, or hook appears at all | Crimson Mod Menu initializes only inside the game executable. Some ASI loaders also inject the modules into helper processes such as crash reporters, and the host stays dormant there by design, so look for the log of the game process rather than of a helper |
 | A scan or hook fails to install | Verify pattern uniqueness, .pdata function boundaries, and inspect existing hooks via list_target_hooks, inspect_target_detour, and get_hook_diagnostics in [Hooks and Memory Scanning](Hooks-and-Scanning.md) |
 
 ## Useful diagnostic information
