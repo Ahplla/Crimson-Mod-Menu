@@ -3217,6 +3217,10 @@ int RunPreparedTest(int (*test)()) {
 }
 
 int main() {
+    // 单测进程不叫游戏名，宿主入口默认会拒绝初始化；这里显式放行，让窗口看门狗等真实初始化路径仍可被测
+    // The test process is not the game, so the host entry refuses by default; allow it so real initialization
+    // paths such as the window watchdog stay covered
+    SetEnvironmentVariableW(L"CMM_ALLOW_NON_GAME_PROCESS", L"1");
     if (std::getenv("CMM_TEST_THREAD_DUMP_ONLY")) return TestThreadDump();
     if (std::getenv("CMM_TEST_PRESENT_ONLY")) {
         if (RunPreparedTest(TestPresentBackendBackBufferLifetime) != 0) return 1;
