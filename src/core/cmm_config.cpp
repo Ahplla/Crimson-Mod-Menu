@@ -381,7 +381,8 @@ HostConfig HostConfigStore::Load() {
                 loaded.auto_save = ParseBoolValue(val, false);
             }
             if (TryGetConfigValue(doc.value, "Diagnostics", "ToggleProbe", &val))
-                loaded.toggle_probe = ParseBoolValue(val, false);
+                loaded.toggle_probe = AsciiCaseInsensitiveEquals(TrimUtf8(val), "auto") ? ProbeMode::Auto :
+                    (ParseBoolValue(val, false) ? ProbeMode::Startup : ProbeMode::Off);
             if (TryGetConfigValue(doc.value, "Diagnostics", "Logging", &val)) {
                 loaded.logging_enabled = ParseBoolValue(val, true);
             }
