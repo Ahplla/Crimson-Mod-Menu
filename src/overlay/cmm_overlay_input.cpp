@@ -978,11 +978,16 @@ void OverlayInput::AttachToWindow(HWND gameHwnd) {
     if (m_attachedHwnd.load(std::memory_order_acquire) == gameHwnd) return;
 
     if (GetWindowLongPtrW(gameHwnd, GWLP_WNDPROC) == reinterpret_cast<LONG_PTR>(&SubclassWndProc) &&
-        !FindSubclass(gameHwnd)) return;
+        !FindSubclass(gameHwnd)) {
+        trace::attachState = "missing_record";
+        return;
+    }
+    ++trace::attaches;
 
     // 先摘掉旧窗口
     // Detach the previous window first
     DetachFromWindow();
+    trace::attachState = "attempting";
 
     SubclassRecord* record = nullptr;
     {
@@ -1034,6 +1039,7 @@ void OverlayInput::AttachToWindow(HWND gameHwnd) {
         LogGameWindow(gameHwnd, "attach");
     }
 
+    trace::attachState = attached ? "attached" : "failed";
     InstallGameInputSuppression();
 }
 
@@ -1053,6 +1059,7 @@ void OverlayInput::DetachFromWindow() {
     // Unpublish the window before closing the menu: closing then posts no async restore messages (after unhooking they
     // would land in the game's WndProc); they run synchronously below instead
     HWND hwnd = m_attachedHwnd.exchange(nullptr, std::memory_order_acq_rel);
+    if (hwnd) trace::attachState = "detached";
     SetMenuOpen(false);
     if (IsTextEditing()) SetTextEditing(false, false);
     if (hwnd && IsWindow(hwnd)) {
@@ -1182,6 +1189,7 @@ void OverlayInput::Reset() {
     m_editModifiers.store(0);
     ClearTextShortcutGuards();
     m_holdPad.store(0);
+    for (size_t n = 0; n < m_pendingActions.size(); ++n) trace::Result(m_attempts[n], "reset");
     m_pendingActions.clear();
     m_shortcutPressCount = 0;
     m_mouseState.clickEffect = {};
@@ -1227,21 +1235,28 @@ unsigned OverlayInput::HeldActionSources(OverlayAction action) const noexcept {
     return ((m_holdKeys.load() & key) ? 1u : 0u) | ((m_holdPad.load() & pad) ? 2u : 0u);
 }
 
-void OverlayInput::PushAction(OverlayAction action) {
+void OverlayInput::PushAction(OverlayAction action, const char* source) {
     if (action == OverlayAction::None) return;
     std::lock_guard<std::mutex> lock(m_mutex);
     // 32 为动作队列软上限
     // 32 is the soft cap of the action queue
-    if (m_pendingActions.size() < 32u) {
+    const auto attempt = action == OverlayAction::ToggleOpen ? trace::Begin(source) : trace::Attempt{};
+    if (m_pendingActions.size() < m_attempts.size()) {
+        m_attempts[m_pendingActions.size()] = attempt;
         m_pendingActions.push_back(action);
-    }
+        trace::Result(attempt, "queued");
+    } else trace::Result(attempt, "queue_full");
 }
 
 // 取出并清空全部待处理动作
 // Drain and clear all pending actions
-std::vector<OverlayAction> OverlayInput::ConsumePendingActions() {
+std::vector<OverlayAction> OverlayInput::ConsumePendingActions(trace::Batch* attempts) {
     std::lock_guard<std::mutex> lock(m_mutex);
     std::vector<OverlayAction> out;
+    for (size_t n = 0; n < m_pendingActions.size(); ++n) {
+        if (attempts) (*attempts)[n] = m_attempts[n];
+        trace::Result(m_attempts[n], attempts ? "consumed" : "routed_to_ui");
+    }
     out.swap(m_pendingActions);
     return out;
 }
@@ -1264,6 +1279,8 @@ OverlayAction OverlayInput::ConsumePendingAction() {
     std::lock_guard<std::mutex> lock(m_mutex);
     if (m_pendingActions.empty()) return OverlayAction::None;
     const OverlayAction first = m_pendingActions.front();
+    trace::Result(m_attempts[0], "routed_to_ui");
+    for (size_t n = 1; n < m_pendingActions.size(); ++n) m_attempts[n - 1] = m_attempts[n];
     m_pendingActions.erase(m_pendingActions.begin());
     return first;
 }
@@ -1857,6 +1874,8 @@ LRESULT CALLBACK OverlayInput::SubclassWndProc(HWND hwnd, UINT msg, WPARAM wPara
     // Auto-repeats and the release of a closing toggle key are swallowed too, until a fresh press after release.
     if (!self.IsMenuOpen() && wParam != VK_ESCAPE && wParam == g_closeToggleGuard.Key() &&
         g_closeToggleGuard.SuppressMessage(msg, wParam, lParam, GetTickCount64(), ReadPhysicalKeyDown(static_cast<UINT>(wParam)))) {
+        if ((msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) && !(lParam & (1LL << 30)))
+            trace::Record("ToggleFilter: source=wndproc reason=close_guard");
         return 0;
     }
 
@@ -1867,6 +1886,9 @@ LRESULT CALLBACK OverlayInput::SubclassWndProc(HWND hwnd, UINT msg, WPARAM wPara
         // bit 30 marks key auto-repeat; ignore repeats
         // 文本编辑时，会输入字符的开关键（如 M）交给输入框，不关闭菜单。
         // While editing text, a toggle key that types a character (such as M) goes to the text field and does not close the menu.
+        if (lParam & (1LL << 30)) ++trace::repeats;
+        else if (self.IsCapturingKeybind() || self.ToggleBindingTypesText())
+            trace::Record("ToggleFilter: source=wndproc reason=%s", self.IsCapturingKeybind() ? "capturing" : "editing");
         if ((lParam & (1LL << 30)) == 0 && !self.IsCapturingKeybind() && !self.ToggleBindingTypesText()) {
             const ULONGLONG now = GetTickCount64();
             self.m_lastWndProcToggleTick.store(now, std::memory_order_release);
@@ -1874,8 +1896,8 @@ LRESULT CALLBACK OverlayInput::SubclassWndProc(HWND hwnd, UINT msg, WPARAM wPara
             // Skip if fallback polling already dispatched ToggleOpen within 120 ms
             if (now - self.m_lastPollToggleTick.load(std::memory_order_acquire) > 120) {
                 self.SetActiveDevice(InputDevice::KeyboardMouse);
-                self.PushAction(OverlayAction::ToggleOpen);
-            }
+                self.PushAction(OverlayAction::ToggleOpen, "wndproc");
+            } else ++trace::duplicates;
             return 0;
         }
     }
@@ -2163,6 +2185,7 @@ bool OverlayInput::HandleWin32Message(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
         m_holdPad.store(0);
         std::lock_guard<std::mutex> lock(m_mutex);
         m_mouseState.leftDown = false;
+        for (size_t n = 0; n < m_pendingActions.size(); ++n) trace::Result(m_attempts[n], "focus_lost");
         m_pendingActions.clear();
         m_shortcutPressCount = 0;
         m_mouseState.clickEffect = {};
@@ -2501,7 +2524,7 @@ bool OverlayInput::HandleWin32Message(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                 const ULONGLONG now = GetTickCount64();
                 m_lastWndProcToggleTick.store(now, std::memory_order_release);
                 if (!isRepeat && (now - m_lastPollToggleTick.load(std::memory_order_acquire) > 120)) {
-                    PushAction(OverlayAction::ToggleOpen);
+                    PushAction(OverlayAction::ToggleOpen, "window_message");
                 }
                 return true;
             }
@@ -2751,7 +2774,9 @@ void OverlayInput::UpdateGamepad() {
         m_prevGamepadButtons = state.Gamepad.wButtons;
         m_prevLeftTrigger = state.Gamepad.bLeftTrigger;
         m_prevRightTrigger = state.Gamepad.bRightTrigger;
-        m_prevToggleComboDown = padMask != 0u && (crimson::PadButtons(state.Gamepad) & padMask) == padMask;
+        const bool held = padMask != 0u && (crimson::PadButtons(state.Gamepad) & padMask) == padMask;
+        if (held && !m_prevToggleComboDown) trace::Record("ToggleFilter: source=gamepad reason=background");
+        m_prevToggleComboDown = held;
         m_lastNavDir = 0;
         m_navHoldStartTick = 0;
         m_lastNavRepeatTick = 0;
@@ -2812,10 +2837,13 @@ void OverlayInput::ProcessGamepadState(const XINPUT_STATE& state) {
         m_radialStickX.store(std::clamp(right ? rx : lx, -1.0f, 1.0f), std::memory_order_release);
         m_radialStickY.store(std::clamp(right ? ry : ly, -1.0f, 1.0f), std::memory_order_release);
     }
+    if (toggleComboDown && !m_prevToggleComboDown && (IsCapturingKeybind() ||
+        (attached && GetForegroundWindow() != attached)))
+        trace::Result(trace::Begin("gamepad"), IsCapturingKeybind() ? "capturing" : "background");
     if (toggleComboDown && !m_prevToggleComboDown && (!attached || GetForegroundWindow() == attached) &&
         !m_capturingKeybind.load(std::memory_order_acquire)) {
         m_activeDevice.store(InputDevice::Gamepad, std::memory_order_release);
-        PushAction(OverlayAction::ToggleOpen);
+        PushAction(OverlayAction::ToggleOpen, "gamepad");
         m_prevToggleComboDown = true;
         m_prevGamepadButtons = buttons;
         m_prevLeftTrigger = state.Gamepad.bLeftTrigger;
@@ -3028,6 +3056,12 @@ void OverlayInput::SetToggleBindings(std::string_view keyBinding, std::string_vi
     } else if (padBinding.empty()) {
         m_togglePadMask.store(0u, std::memory_order_release);
     }
+    if (IsHostLoggingEnabled()) {
+        const auto key = m_toggleKeyCode.load(), mods = m_toggleKeyMods.load(), mask = m_togglePadMask.load();
+        trace::Record("ToggleBinding: key=%s pad=%s vk=%u mods=%u gamepad_mask=%u",
+                      crimson::SerializeBinding({false, key, mods}).c_str(),
+                      crimson::SerializeBinding({true, mask}).c_str(), key, mods, mask);
+    }
 }
 
 // 无 Ctrl/Alt 的字符键开关绑定在文本编辑时会输入字符（功能键、修饰键组合仍可开关菜单）
@@ -3118,7 +3152,43 @@ void OverlayInput::ProcessRadialKeyState(bool keyDown, bool foreground) {
 
 // 每帧更新：全局热键检测（未附加窗口或被其他 ASI 截获时也能可靠开关）、ESC 延迟兜底、光标兜底与手柄轮询
 // Per-frame update: global hotkey detection (works even without WndProc or if another ASI intercepts it), delayed ESC fallback, cursor fallback and gamepad polling
+// Worker-only observation. Never inject actions or advance the normal gamepad poll gate.
+void OverlayInput::ProbeToggle(HWND window) {
+    if (!window || GetForegroundWindow() != window || !IsHostLoggingEnabled()) {
+        m_probeKey = m_probePad = false;
+        return;
+    }
+    ++trace::probeSamples;
+    const auto key = m_toggleKeyCode.load(), mask = m_togglePadMask.load();
+    bool pressed = false;
+    if (key && ReadPhysicalKeyDown(key)) {
+        const unsigned mods = (key != VK_CONTROL && ReadPhysicalKeyDown(VK_CONTROL) ? 1u : 0u) |
+                              (key != VK_MENU && ReadPhysicalKeyDown(VK_MENU) ? 2u : 0u) |
+                              (key != VK_SHIFT && ReadPhysicalKeyDown(VK_SHIFT) ? 4u : 0u);
+        pressed = mods == m_toggleKeyMods.load();
+    }
+    bool pad = false;
+    if (mask) {
+        NativeInputBypass bypass;
+        for (DWORD n = 0; n < XUSER_MAX_COUNT && !pad; ++n) {
+            XINPUT_STATE state{};
+            DWORD result = ERROR_DEVICE_NOT_CONNECTED;
+            if (!g_xinputTrampolines.CallFirstState(n, &state, &result)) result = ::XInputGetState(n, &state);
+            if (result == ERROR_SUCCESS) {
+                pad = (crimson::PadButtons(state.Gamepad) & mask) == mask;
+                break;
+            }
+        }
+    }
+    if (pressed && !m_probeKey) trace::Record("ToggleProbe: source=keyboard vk=%u mods=%u", key, m_toggleKeyMods.load());
+    if (pad && !m_probePad) trace::Record("ToggleProbe: source=gamepad mask=%u", mask);
+    m_probeKey = pressed;
+    m_probePad = pad;
+}
+
 void OverlayInput::UpdateFrame() {
+    ++trace::polls;
+    trace::lastPoll = GetTickCount64();
     // 物理键轮询必须绕过自身输入屏蔽，防止经由其他模组 Hook 链折返时被 HookGetAsyncKeyState 吞掉而造成长按闪烁。
     // Physical key polling must bypass our own input suppression so a chained third-party hook cannot route back into HookGetAsyncKeyState and cause hold flickering.
     NativeInputBypass bypass;
@@ -3150,8 +3220,11 @@ void OverlayInput::UpdateFrame() {
     if (code != VK_CONTROL && (readKey(VK_CONTROL) & 0x8000)) mods |= 1u;
     if (code != VK_MENU && (readKey(VK_MENU) & 0x8000)) mods |= 2u;
     if (code != VK_SHIFT && (readKey(VK_SHIFT) & 0x8000)) mods |= 4u;
-    const bool toggleKeyDown = code != 0u && (readKey(static_cast<int>(code)) & 0x8000) != 0 &&
-        mods == m_toggleKeyMods.load(std::memory_order_acquire);
+    const bool primaryDown = code != 0u && (readKey(static_cast<int>(code)) & 0x8000) != 0;
+    const bool toggleKeyDown = primaryDown && mods == m_toggleKeyMods.load(std::memory_order_acquire);
+    if (primaryDown && !m_tracePrimaryDown && !toggleKeyDown && attached && fgMatches && !IsTextEditing())
+        trace::Record("ToggleFilter: source=poll reason=modifiers");
+    m_tracePrimaryDown = primaryDown;
 
     // 录制快捷键期间不响应开关热键；文本编辑时会输入字符的开关键也不兜底触发，且按住到编辑结束也不补发。
     // Consume the press used by the picker, even after capture completes. Do not replay it after release.
@@ -3159,6 +3232,9 @@ void OverlayInput::UpdateFrame() {
     const bool capturedPress = m_capturedKeyboardPress.Blocks(code, [readKey](unsigned vk) {
         return (readKey(static_cast<int>(vk)) & 0x8000) != 0;
     });
+    if (toggleKeyDown && !m_prevF5Down && fgMatches &&
+        (capturing || capturedPress || ToggleBindingTypesText()))
+        trace::Result(trace::Begin("poll"), capturing ? "capturing" : capturedPress ? "captured_press" : "editing");
     if (capturing || capturedPress || ToggleBindingTypesText()) {
         m_prevF5Down = toggleKeyDown;
         m_toggleFallbackFired = toggleKeyDown;
@@ -3173,7 +3249,7 @@ void OverlayInput::UpdateFrame() {
                 m_toggleFallbackFired = true;
                 m_lastPollToggleTick.store(now, std::memory_order_release);
                 m_activeDevice.store(InputDevice::KeyboardMouse, std::memory_order_release);
-                PushAction(OverlayAction::ToggleOpen);
+                PushAction(OverlayAction::ToggleOpen, "poll");
             }
         } else if (keyDown && attached && !m_toggleFallbackFired && fgMatches && (now - m_toggleRisingTick >= 35)) {
             const ULONGLONG lastWndToggle = m_lastWndProcToggleTick.load(std::memory_order_acquire);
@@ -3181,9 +3257,12 @@ void OverlayInput::UpdateFrame() {
                 m_toggleFallbackFired = true;
                 m_lastPollToggleTick.store(now, std::memory_order_release);
                 m_activeDevice.store(InputDevice::KeyboardMouse, std::memory_order_release);
-                PushAction(OverlayAction::ToggleOpen);
+                PushAction(OverlayAction::ToggleOpen, "poll");
             }
         } else if (!keyDown) {
+            if (m_prevF5Down && !m_toggleFallbackFired && attached && fgMatches &&
+                m_lastWndProcToggleTick.load() < m_toggleRisingTick)
+                trace::Record("ToggleFilter: source=poll reason=released_before_fallback");
             m_toggleFallbackFired = false;
         }
         m_prevF5Down = keyDown;

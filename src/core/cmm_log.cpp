@@ -753,7 +753,18 @@ std::mutex g_module_notification_mutex;
 std::atomic<bool> g_module_accepting{false};
 std::atomic<bool> g_module_active{false};
 std::atomic<bool> g_module_initialized{false};
-std::atomic<bool> g_module_dropped{false};
+std::atomic<unsigned> g_duplicates{}, g_tableFull{}, g_queueFull{}, g_inventoryErrors{};
+std::atomic<ULONGLONG> g_inventoryReportAt{};
+
+void ReportInventoryLoss() {
+    const auto duplicates = g_duplicates.exchange(0);
+    const auto table = g_tableFull.exchange(0);
+    const auto queue = g_queueFull.exchange(0);
+    const auto errors = g_inventoryErrors.exchange(0);
+    if (duplicates || table || queue || errors)
+        LogInfo("ModuleInventory: duplicates=%u table_full=%u queue_full=%u errors=%u",
+                duplicates, table, queue, errors);
+}
 void* g_module_notification = nullptr;
 UnregisterModuleNotificationFn g_module_unregister = nullptr;
 // 路径索引只用于区分首次加载与卸载后的重新加载
@@ -806,7 +817,7 @@ std::wstring ModuleNameOf(std::wstring_view path) {
 bool HasTrackedModuleExtension(std::wstring_view path) {
     const std::wstring name = ModuleWideLower(ModuleNameOf(path));
     return name.ends_with(L".dll") || name.ends_with(L".asi") ||
-           name.ends_with(L".exe");
+           name.ends_with(L".exe") || name.ends_with(L".addon64");
 }
 
 std::wstring_view ModuleKindOf(std::wstring_view path) {
@@ -814,7 +825,19 @@ std::wstring_view ModuleKindOf(std::wstring_view path) {
     if (name.ends_with(L".dll")) return L"DLL";
     if (name.ends_with(L".asi")) return L"ASI";
     if (name.ends_with(L".exe")) return L"EXE";
+    if (name.ends_with(L".addon64")) return L"ADDON64";
     return L"IMAGE";
+}
+
+// Query metadata outside the loader notification, only for overlay-relevant images.
+std::string OverlayModuleDetails(std::wstring_view path) {
+    const auto name = ModuleWideLower(ModuleNameOf(path));
+    if (!name.ends_with(L".addon64") && name != L"dxgi.dll" && !name.ends_with(L".asi")) return {};
+    static const auto game = ModuleWideLower(std::filesystem::path(ModuleFilePath(nullptr)).parent_path().wstring());
+    static const auto system = ModuleWideLower(std::filesystem::path(ModuleFilePath(GetModuleHandleW(L"kernel32.dll"))).parent_path().wstring());
+    const auto dir = ModuleWideLower(std::filesystem::path(path).parent_path().wstring());
+    return std::string("; origin=") + (dir == game ? "game" : dir == system ? "system" : "other") +
+           "; version=" + ReadFileVersion(std::wstring(path));
 }
 
 bool ReadModulePath(const UNICODE_STRING* value, std::wstring* output) {
@@ -846,11 +869,11 @@ bool ClaimModulePath(std::wstring_view path) {
     std::unique_lock<std::mutex> lock(g_module_known_mutex, std::try_to_lock);
     if (!lock.owns_lock()) return true;
     if (g_module_known_paths.contains(key)) {
-        g_module_dropped.store(true, std::memory_order_release);
+        ++g_duplicates;
         return false;
     }
     if (g_module_known_paths.size() >= kMaximumKnownModulePaths) {
-        g_module_dropped.store(true, std::memory_order_release);
+        ++g_tableFull;
         return false;
     }
     g_module_known_paths.insert(std::move(key));
@@ -898,7 +921,7 @@ void QueueModuleEvent(const ModuleNotificationData& data) noexcept {
             std::lock_guard<std::mutex> lock(g_module_state_mutex);
             if (!g_module_accepting.load(std::memory_order_acquire)) return;
             if (g_module_events.size() >= kMaximumModuleEvents) {
-                g_module_dropped.store(true, std::memory_order_release);
+                ++g_queueFull;
                 ForgetModulePath(path);
                 return;
             }
@@ -907,7 +930,7 @@ void QueueModuleEvent(const ModuleNotificationData& data) noexcept {
             } catch (...) {
                 // 记录失败时撤销占位，稍后重新加载仍可被记录
                 // Undo the claim on failure so a later reload can still be recorded
-                g_module_dropped.store(true, std::memory_order_release);
+                ++g_inventoryErrors;
                 ForgetModulePath(path);
                 return;
             }
@@ -916,7 +939,7 @@ void QueueModuleEvent(const ModuleNotificationData& data) noexcept {
     } catch (...) {
         // 分配失败不能从加载器通知越过宿主边界
         // An allocation failure must not cross the host boundary from the loader notification
-        g_module_dropped.store(true, std::memory_order_release);
+        ++g_inventoryErrors;
     }
 }
 
@@ -961,15 +984,11 @@ DWORD WINAPI ModuleInventoryWriter(void*) noexcept {
             const std::string line =
                 "LoadedModule: name=" + ModuleText(ModuleNameOf(path)) +
                 "; path=" + ModuleText(path) +
-                "; kind=" + ModuleText(ModuleKindOf(path)) +
+                "; kind=" + ModuleText(ModuleKindOf(path)) + OverlayModuleDetails(path) +
                 "; base=" + ModuleHex(event.base) +
                 "; image_size=" + ModuleHex(event.image_size) +
                 "; loader_flags=" + ModuleHex(event.loader_flags);
             LogInfo("%s", line.c_str());
-        }
-        if (g_module_dropped.exchange(false, std::memory_order_acq_rel)) {
-            LogWarn("ModuleInventory: dropped=1; "
-                    "reason=duplicate_queue_full_or_table_full");
         }
         batch.clear();
     }
@@ -1103,17 +1122,18 @@ void WriteModuleSnapshot() {
         std::filesystem::path(game_path).parent_path().wstring();
     LogInfo("ModuleInventory: game_executable=%s; install_path=%s; "
             "game_version=%s; PID=%lu; module_count=%zu; "
-            "extensions=DLL,ASI,EXE",
+            "extensions=DLL,ASI,EXE,ADDON64; process=%s",
             ModuleText(game_path).c_str(), ModuleText(install).c_str(),
             ModuleText(ReadGameImageVersion(game_path)).c_str(),
-            GetCurrentProcessId(), modules.size());
+            GetCurrentProcessId(), modules.size(),
+            ModuleWideLower(ModuleNameOf(game_path)) == L"crimsondesert.exe" ? "game" : "other");
     for (std::size_t index = 0; index < modules.size(); ++index) {
         const auto& module = modules[index];
         const std::string line =
             "LoadedModule: index=" + std::to_string(index) +
             "; name=" + ModuleText(module.name) +
             "; path=" + ModuleText(module.path) +
-            "; kind=" + ModuleText(ModuleKindOf(module.path)) +
+            "; kind=" + ModuleText(ModuleKindOf(module.path)) + OverlayModuleDetails(module.path) +
             "; base=" + ModuleHex(module.base) +
             "; image_size=" + ModuleHex(module.image_size);
         LogInfo("%s", line.c_str());
@@ -1122,7 +1142,7 @@ void WriteModuleSnapshot() {
         std::lock_guard<std::mutex> lock(g_module_state_mutex);
         g_module_events.clear();
     }
-    g_module_dropped.store(false, std::memory_order_release);
+    g_inventoryReportAt = GetTickCount64() + 15000;
     {
         std::lock_guard<std::mutex> lock(g_module_known_mutex);
         g_module_known_paths.clear();
@@ -1130,15 +1150,15 @@ void WriteModuleSnapshot() {
             g_module_known_paths.insert(ModuleWideLower(module.path));
         }
     }
+    // Publish the running state before the writer checks its exit predicate.
+    g_module_accepting.store(true, std::memory_order_release);
     g_module_thread = CreateThread(nullptr, 0, ModuleInventoryWriter,
         nullptr, 0, nullptr);
     if (!g_module_thread) {
+        g_module_accepting.store(false, std::memory_order_release);
         g_module_initialized.store(false, std::memory_order_release);
         return;
     }
-    // 快照完成后才启用写线程，避免队列为空时线程提前退出
-    // Enable the writer only after the snapshot so an empty queue cannot stop it early
-    g_module_accepting.store(true, std::memory_order_release);
     g_module_wake_condition.notify_all();
     const bool notifications_ready = StartModuleNotifications();
     LogInfo("ModuleInventory: host=CrimsonModMenu.asi; version=%s; "
@@ -1149,6 +1169,14 @@ void WriteModuleSnapshot() {
 
 } // 匿名命名空间在此结束
 // English: end of anonymous namespace
+
+#ifdef CMM_UNIT_TESTS
+bool TestAddonInventoryFilter() {
+    return HasTrackedModuleExtension(L"Example.AddOn64") &&
+           ModuleKindOf(L"Example.addon64") == L"ADDON64" &&
+           !HasTrackedModuleExtension(L"Example.addon64.disabled");
+}
+#endif
 
 // 初始化日志：按 DLL 路径生成带 UTC 时间戳的日志文件名，清理旧日志并启动写线程
 // Init logging: derive a UTC-timestamped log file name from the DLL path, prune old logs and start the writer thread
@@ -1276,6 +1304,11 @@ void OnModuleLoadNotification(std::uint32_t reason,
 // 补发写线程唤醒信号，供日志导出前刷新待写记录
 // Resend the writer wake signal so pending records flush before a log export
 void ModuleInventoryTick() {
+    const auto now = GetTickCount64();
+    if (now >= g_inventoryReportAt.load()) {
+        g_inventoryReportAt = now + 60000;
+        ReportInventoryLoss();
+    }
     g_module_wake_condition.notify_all();
 }
 
@@ -1311,7 +1344,7 @@ void ShutdownModuleInventory() {
     }
     g_module_active.store(false, std::memory_order_release);
     g_module_initialized.store(false, std::memory_order_release);
-    g_module_dropped.store(false, std::memory_order_release);
+    ReportInventoryLoss();
 }
 
 void SetLoggingEnabled(bool enabled) {
