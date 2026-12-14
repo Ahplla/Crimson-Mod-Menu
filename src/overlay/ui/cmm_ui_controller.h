@@ -312,6 +312,17 @@ private:
     // The current slider drag changed a value; auto-save is pending until the drag ends
     bool m_sliderDragSavePending = false;
     std::string m_customPageKey;
+    struct PageNavigation {
+        bool inDetail = false;
+        std::string modId;
+        std::string tabKey;
+        std::size_t selectedRow = 0;
+        float scroll = 0.0f;
+    };
+    PageNavigation m_pageNavigation;
+    bool SelectPageTab(const std::string& modId, const std::string& tabKey, const std::string& langCode);
+    void SyncHostControlsPage(const ActiveCustomPage& page, const std::string& langCode);
+    bool LeaveHostControlsPage(bool closeMenu);
     float m_frameSeconds = 0;
 };
 

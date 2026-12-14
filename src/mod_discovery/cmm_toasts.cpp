@@ -46,9 +46,12 @@ CrimsonToastHandle ModRegistry::ShowToast(const std::string& mod_id, const Crims
     if (!request) return 0;
     std::lock_guard lock(m_mutex);
     if (!HostConfigStore::Instance().ToastsEnabled() || std::none_of(m_mods.begin(), m_mods.end(), [&](const auto& mod) { return mod.mod_id == mod_id; }) ||
-        m_toasts.size() >= CRIMSON_TOAST_MAX_TOTAL ||
-        std::count_if(m_toasts.begin(), m_toasts.end(), [&](const auto& t) { return t->mod_id == mod_id; }) >= CRIMSON_TOAST_MAX_PER_MOD ||
         m_nextToastHandle == std::numeric_limits<CrimsonToastHandle>::max()) return 0;
+    // 覆盖模式：新通知立即替换当前正在显示或待显示的通知，避免多条通知排队阻塞。
+    // Overwrite mode: replace any active or pending toast immediately so new notifications never queue behind old ones.
+    RemoveToastsLocked(nullptr);
+    m_startedToast = 0;
+    m_toastDismissing = false;
     request->handle = ++m_nextToastHandle;
     m_toasts.push_back(request);
     return request->handle;

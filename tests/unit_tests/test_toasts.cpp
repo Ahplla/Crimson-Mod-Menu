@@ -98,9 +98,11 @@ int TestToastRequests() {
     toast=CrimsonToastDefaults(); toast.message="Next";
     const auto second=api.show_toast(reg.mod_id,&toast);
     TOAST_CHECK(second && second!=first);
-    TOAST_CHECK(registry.GetToastFrame(13999).request->handle==first);
-    frame=registry.GetToastFrame(14000);
-    TOAST_CHECK(frame.request->handle==second && frame.elapsed_ms==0);
+    // 覆盖模式：新通知立即取消并替换上一条通知。
+    // Overwrite mode: a newer notification immediately cancels and replaces the prior one.
+    TOAST_CHECK(frame.request->cancelled.load());
+    frame=registry.GetToastFrame(10050);
+    TOAST_CHECK(frame.request && frame.request->handle==second && frame.elapsed_ms==0);
     TOAST_CHECK(!api.cancel_toast("another_mod",second) && !api.cancel_toast(nullptr,second));
     TOAST_CHECK(api.cancel_toast(reg.mod_id,second) && frame.request->cancelled.load());
     TOAST_CHECK(!registry.HasToastWork() && !api.cancel_toast(reg.mod_id,second));
@@ -116,12 +118,12 @@ int TestToastRequests() {
     TOAST_CHECK(previousGeneration && api.register_mod(&reg));
     TOAST_CHECK(previousGeneration->cancelled.load() && !registry.HasToastWork());
 
-    // 更新替换宿主副本并重新计时，排队顺序保留，旧快照立即失效。
-    // Updating replaces the owned copy and restarts timing while retaining queue order and invalidating old snapshots.
+    // 覆盖模式下后提交的通知立即取代旧通知，更新替换当前通知并重新计时，旧快照立即失效。
+    // In overwrite mode a newer submission replaces the previous one immediately; updating replaces the active copy and restarts timing while invalidating old snapshots.
     toast=CrimsonToastDefaults(); toast.message="Loading";
+    const auto replaced=api.show_toast(reg.mod_id,&toast);
     const auto updating=api.show_toast(reg.mod_id,&toast);
-    const auto queued=api.show_toast(reg.mod_id,&toast);
-    TOAST_CHECK(updating && queued);
+    TOAST_CHECK(replaced && updating && !api.cancel_toast(reg.mod_id,replaced));
     auto beforeUpdate=registry.GetToastFrame(21010).request;
     toast.message="Complete";
     TOAST_CHECK(!api.update_toast("foreign",updating,&toast));
@@ -130,14 +132,10 @@ int TestToastRequests() {
     TOAST_CHECK(beforeUpdate->cancelled.load());
     frame=registry.GetToastFrame(21510);
     TOAST_CHECK(frame.request->handle==updating && frame.request->message=="Complete" && frame.elapsed_ms==0);
-    TOAST_CHECK(api.update_toast(reg.mod_id,queued,&toast));
-    TOAST_CHECK(registry.GetToastFrame(21511).request->handle==updating);
 
-    // 排队通知直接移除；已显示通知冻结当前阶段并淡出，重复关闭不会重新开始倒计时。
-    // Dismiss queued notifications immediately; visible ones freeze their phase and fade, with repeated dismissal retaining the same deadline.
+    // 已显示通知冻结当前阶段并淡出，重复关闭不会重新开始倒计时。
+    // Dismissing a visible notification freezes its phase and fades, with repeated dismissal retaining the same deadline.
     TOAST_CHECK(!api.dismiss_toast("foreign",updating));
-    TOAST_CHECK(api.dismiss_toast(reg.mod_id,queued));
-    TOAST_CHECK(!api.cancel_toast(reg.mod_id,queued));
     TOAST_CHECK(registry.GetToastFrame(22010).elapsed_ms==500);
     TOAST_CHECK(api.dismiss_toast(reg.mod_id,updating));
     frame=registry.GetToastFrame(22010);
@@ -163,8 +161,8 @@ int TestToastRequests() {
     cmm::HostConfigStore::Instance().UpdateToastsEnabled(true);
     TOAST_CHECK(!registry.HasToastWork());
 
-    // 并发提交遵守每模组上限，非零句柄全局唯一；注销后不残留请求。
-    // Concurrent submissions obey the per-mod limit, produce globally unique nonzero handles and leave no requests after unregistering.
+    // 并发覆盖提交产生全局唯一非零句柄，只保留最新一条；注销后不残留请求。
+    // Concurrent overwriting submissions produce globally unique nonzero handles with only the latest kept, leaving no requests after unregistering.
     std::vector<CrimsonToastHandle> accepted;
     std::mutex acceptedMutex;
     std::array<std::jthread,4> workers;
@@ -175,28 +173,24 @@ int TestToastRequests() {
         }
     });
     for (auto& worker : workers) worker.join();
-    TOAST_CHECK(accepted.size()==CRIMSON_TOAST_MAX_PER_MOD);
+    TOAST_CHECK(accepted.size()==64);
     TOAST_CHECK(std::set<CrimsonToastHandle>(accepted.begin(),accepted.end()).size()==accepted.size());
     auto outstanding=registry.GetToastFrame(22000).request;
     TOAST_CHECK(outstanding && api.unregister_mod(reg.mod_id));
     TOAST_CHECK(outstanding->cancelled.load() && !registry.HasToastWork() && !api.show_toast(reg.mod_id,&toast));
 
-    // 全局队列有界；取消一项后可继续提交，不挤掉已接受的请求。
-    // The global queue is bounded; cancelling frees a slot without evicting accepted requests.
+    // 多模组提交时后提交者同样直接覆盖当前通知。
+    // Submissions across multiple mods likewise overwrite the active toast immediately.
     std::array<const char*,5> ids{"toast_0","toast_1","toast_2","toast_3","toast_4"};
-    CrimsonToastHandle cancelled=0;
+    CrimsonToastHandle latest=0;
     for (size_t i=0;i<ids.size();++i) {
         auto registration=Registration(ids[i]);
         TOAST_CHECK(api.register_mod(&registration));
-        if (i==4) break;
-        for (unsigned j=0;j<CRIMSON_TOAST_MAX_PER_MOD;++j) {
-            const auto handle=api.show_toast(ids[i],&toast);
-            TOAST_CHECK(handle);
-            if (i==0 && j==0) cancelled=handle;
-        }
+        latest=api.show_toast(ids[i],&toast);
+        TOAST_CHECK(latest);
     }
-    TOAST_CHECK(!api.show_toast(ids.back(),&toast));
-    TOAST_CHECK(api.cancel_toast(ids[0],cancelled) && api.show_toast(ids.back(),&toast));
+    TOAST_CHECK(registry.GetToastFrame(22500).request->handle==latest);
+    TOAST_CHECK(api.cancel_toast(ids.back(),latest) && !registry.HasToastWork());
     registry.Clear();
 
     // 退出与提交竞争时，注册表锁保证注销完成后不存在旧代 Toast。

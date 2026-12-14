@@ -135,6 +135,21 @@ ID2D1Bitmap* AcquireRowIconBitmap(const RenderContext& ctx, const DisplayRow& ro
     return row.icon_bitmap.Get();
 }
 
+SpriteId RowFunctionSprite(CrimsonFunctionIcon icon) {
+    // [GameHTML] keyguide.thtml:49-63 的功能图标槽，沿用菜单已加载的功能图集映射。
+    // [GameHTML] keyguide.thtml:49-63 uses the function-icon slot and the menu's existing atlas mappings.
+    switch (icon) {
+        case CRIMSON_FUNCTION_ICON_BACK: return SpriteId::Function_Back;
+        case CRIMSON_FUNCTION_ICON_FORWARD: return SpriteId::Function_Forward;
+        case CRIMSON_FUNCTION_ICON_CONFIRM: return SpriteId::Function_Confirm;
+        case CRIMSON_FUNCTION_ICON_CANCEL: return SpriteId::Function_Cancel;
+        case CRIMSON_FUNCTION_ICON_FILE: return SpriteId::Function_File;
+        case CRIMSON_FUNCTION_ICON_KEYBOARD: return SpriteId::Function_Keyboard;
+        case CRIMSON_FUNCTION_ICON_CLEAR: return SpriteId::Function_Clear;
+        default: return SpriteId::None;
+    }
+}
+
 // [GameHTML] selection.thtml:173-176 CommonItemSelector max-item-by-page=10；[GameCSS] selection.css:22-28 原生圆点按当前十项分组显示。
 // [GameHTML] selection.thtml:173-176 CommonItemSelector max-item-by-page=10; [GameCSS] selection.css:22-28 native dots display the current group of ten.
 void DrawPaginationDots(const RenderContext& ctx, float centerX, float dotY,
@@ -759,8 +774,11 @@ void RenderSettingRow(const RenderContext& ctx, std::size_t index, const Display
     const bool below = (row.item.presentation & CRIMSON_PRESENTATION_DESCRIPTION_BELOW) != 0;
     const float titleRight = actionRow ? row.bounds.right - 15.0f : row.controlBounds.left - 16.0f;
     const bool hasIcon = row.HasLeadingIcon();
-    if (hasIcon) DrawLeadingIcon(ctx, row.bounds, SpriteId::None,
-        AcquireRowIconBitmap(ctx, row), row.item.icon.get());
+    if (hasIcon) {
+        const auto sprite = RowFunctionSprite(row.item.icon->function);
+        if (sprite != SpriteId::None) DrawLeadingIcon(ctx, row.bounds, sprite);
+        else DrawLeadingIcon(ctx, row.bounds, SpriteId::None, AcquireRowIconBitmap(ctx, row), row.item.icon.get());
+    }
     const D2D1_RECT_F titleRect = D2D1::RectF(row.bounds.left + row.TitleTextInset(), row.bounds.top + (below ? 10.0f : 0.0f),
         titleRight, below ? row.bounds.top + 10.0f + row.presentation_title_height : row.bounds.bottom);
     // [GameCSS] cdcommon_font.css:26 .font-text-minor-white：进度条与状态标题使用正常白色，只读属性仍由输入逻辑处理。
@@ -1469,6 +1487,14 @@ void RenderChromeAndTabbar(const RenderContext& ctx) {
     ctx.theme->DrawHorizontalFadeLine(ctx.dc, vp.DescLeft() - 35.0f, Layout::kDecoVerTop,
                                       std::min(570.0f, vp.DecoVerX() - (vp.DescLeft() - 35.0f) + 25.0f), 1.0f,
                                       D2D1::ColorF(246.0f / 255.0f, 240.0f / 255.0f, 240.0f / 255.0f, 0.085f));
+
+    if (ctx.model->hostControlsPage) {
+        // [GameHTML] subsettingsview.html:120-131 第三层沿用设置布局，只显示当前页签。
+        // [GameHTML] subsettingsview.html:120-131 the child view shares the settings layout and shows only its own tab.
+        const auto tab = ctx.model->activeTabIndex;
+        if (tab < ctx.model->tabs.size()) RenderTabHeader(ctx, ctx.model->tabs[tab], tab);
+        return;
+    }
 
     // tabbar.thtml:152 active-only-from-input-source="GamePad"：仅手柄模式显示 LT/RT，键鼠不显示 Q/E
     // tabbar.thtml:152 active-only-from-input-source="GamePad": LT/RT shown only in gamepad mode; Q/E not shown for keyboard/mouse

@@ -1348,10 +1348,15 @@ bool IsItemVisibleInMenu(const RegisteredItem& item) noexcept {
     return !item.hidden && (!(item.radial_flags & CRIMSON_RADIAL_ONLY) || !IsRadialControlSupported(item));
 }
 
-bool ModRegistry::SetItemIcon(const std::string& mod_id, const std::string& tab, const std::string& key, const CrimsonItemIcon* input) {
+bool ModRegistry::SetItemIcon(const std::string& mod_id, const std::string& tab, const std::string& key, const CrimsonItemIcon* input,
+                             CrimsonFunctionIcon function) {
     if (!SafeModId(mod_id) || !SafeIniName(tab) || !SafeIniName(key)) return false;
+    if (function < CRIMSON_FUNCTION_ICON_NONE || function > CRIMSON_FUNCTION_ICON_CLEAR) return false;
     std::shared_ptr<ItemIcon> owned;
-    if (input) {
+    if (function != CRIMSON_FUNCTION_ICON_NONE) {
+        owned = std::make_shared<ItemIcon>();
+        owned->function = function;
+    } else if (input) {
         if (input->struct_size != sizeof(CrimsonItemIcon) || !input->pixels_rgba8 ||
             !input->width || !input->height || input->width > 256u || input->height > 256u ||
             input->stride_bytes < input->width * 4u) return false;
@@ -1387,7 +1392,8 @@ bool ModRegistry::SetItemIcon(const std::string& mod_id, const std::string& tab,
         if (owned && ((old == mod.item_icons.end() && mod.item_icons.size() >= 4096u) ||
             mod.item_icon_bytes - previousBytes + nextBytes > 32u * 1024u * 1024u)) return false;
         if (owned && old != mod.item_icons.end() && old->second->width == owned->width &&
-            old->second->height == owned->height && old->second->bgra_with_shadow == owned->bgra_with_shadow) return true;
+            old->second->height == owned->height && old->second->function == owned->function &&
+            old->second->bgra_with_shadow == owned->bgra_with_shadow) return true;
         if (owned) mod.item_icons[id] = owned;
         else if (old != mod.item_icons.end()) mod.item_icons.erase(old);
         else return true;
@@ -2396,7 +2402,10 @@ bool ModRegistry::DispatchCustomRowInput(const std::string& mod_id, const std::s
 // 打开第三层自定义页面；若已有页面处于激活状态，先触发其 on_exit
 // Open a third-level custom page; if another page is active, fire its on_exit first
 bool ModRegistry::OpenCustomPage(const std::string& mod_id, const std::string& page_id, const CrimsonModCustomPageCallbacks* callbacks, void* user_data, std::uint32_t flags) {
-    if (mod_id.empty() || page_id.empty() || !callbacks || (flags & ~CRIMSON_PAGE_TRANSPARENT)) return false;
+    if (mod_id.empty() || page_id.empty() || !callbacks ||
+        (flags != CRIMSON_PAGE_DEFAULT && flags != CRIMSON_PAGE_TRANSPARENT && flags != CRIMSON_PAGE_HOST_CONTROLS)) return false;
+    const bool hostControls = flags == CRIMSON_PAGE_HOST_CONTROLS;
+    if (hostControls && (callbacks->on_render || callbacks->on_input || callbacks->on_enter || callbacks->on_exit)) return false;
     ActiveCustomPage prev;
     {
         std::lock_guard<std::mutex> lock(m_mutex);
@@ -2408,6 +2417,7 @@ bool ModRegistry::OpenCustomPage(const std::string& mod_id, const std::string& p
         }
         if (!mod_exists) return false;
         prev = m_custom_page;
+        const bool returnToGame = hostControls && (prev.UsesHostControls() ? prev.return_to_game : !Overlay::Instance().IsOpen());
         if (prev.entered && m_custom_page_thread != GetCurrentThreadId()) {
             m_pending_page_exits.push_back(prev);
             prev = {};
@@ -2420,6 +2430,7 @@ bool ModRegistry::OpenCustomPage(const std::string& mod_id, const std::string& p
         m_custom_page.callbackModule = RetainCallbackModule(callbacks->on_render);
         m_custom_page.user_data = user_data;
         m_custom_page.entered = false;
+        m_custom_page.return_to_game = returnToGame;
         ++m_revision;
     }
     // 旧页面已进入过，切换前先回调它的 on_exit
@@ -2769,7 +2780,9 @@ void ModRegistry::RenderOverlayLayers(const CrimsonOverlayRenderContext& ctx) {
         // 被玩家禁用的模组的图层不绘制；图层自身的启用状态保持不变。
         // Layers of mods the player disabled are not drawn; each layer's own enabled state stays unchanged.
         std::lock_guard<std::mutex> lock(m_mutex);
-        std::erase_if(layers, [&](const RegisteredOverlayLayer& l) { return ModDisabledLocked(l.mod_id); });
+        std::erase_if(layers, [&](const RegisteredOverlayLayer& l) {
+            return !l.enabled || !l.render_fn || ModDisabledLocked(l.mod_id);
+        });
     }
     LARGE_INTEGER qpcFrequency{};
     const bool measure = Diagnostics::Instance().Enabled() && QueryPerformanceFrequency(&qpcFrequency) != 0 &&

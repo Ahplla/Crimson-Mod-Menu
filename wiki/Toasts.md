@@ -88,7 +88,7 @@ CrimsonToastHandle NotifyCompletionC(const CrimsonModMenuApiV1* api) {
 | dismiss_toast | mod_id, handle | 1 requests removal of an owned notification, otherwise 0 |
 | cancel_toast | mod_id, handle | 1 removes an owned notification immediately, otherwise 0 |
 
-Register the mod before submitting notifications. Up to CRIMSON_TOAST_MAX_PER_MOD (8) notifications per mod and CRIMSON_TOAST_MAX_TOTAL (32) overall may be retained. UpdateToast replaces the message and options of a queued or active Toast and restarts its timing on the next rendered frame. DismissToast fades out an active Toast cleanly or removes a queued Toast; CancelToast removes it immediately.
+Register the mod before submitting notifications. Crimson Mod Menu uses overwrite mode: submitting a new Toast cancels and replaces any active notification immediately so rapid updates never back up in a queue. UpdateToast replaces the message and options of the active Toast and restarts its timing on the next rendered frame. DismissToast fades out an active Toast cleanly; CancelToast removes it immediately.
 
 In General, Mod Notifications, turning Show Mod Notifications off clears active and queued Toasts and rejects new submissions. See [Configuration](Configuration.md).
 

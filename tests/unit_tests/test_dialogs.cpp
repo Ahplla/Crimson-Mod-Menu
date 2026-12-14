@@ -567,7 +567,7 @@ int TestModDialogs() {
     pageOptions.flags = CRIMSON_PAGE_TRANSPARENT;
     pageOptions.callbacks = callbacks;
     pageOptions.user_data = &pageInputs;
-    auto badPage = pageOptions; badPage.flags = 2;
+    auto badPage = pageOptions; badPage.flags = 4;
     DIALOG_CHECK(!mod.OpenPage("transparent", badPage));
     badPage = pageOptions; --badPage.struct_size;
     DIALOG_CHECK(!mod.OpenPage("transparent", badPage));
@@ -592,6 +592,54 @@ int TestModDialogs() {
     DIALOG_CHECK(registry.GetActiveCustomPage().flags == CRIMSON_PAGE_DEFAULT);
     DIALOG_CHECK(SUCCEEDED(bitmap->CopyPixels(&probe,4,4,pixel)) && pixel[3] > 0);
     DIALOG_CHECK(mod.ClosePage());
+
+    // 原生第三层使用注册的按钮、文本输入与菜单返回行为。
+    // The native third level uses registered buttons, text inputs and the menu's Back action.
+    crimson::Mod controls(client, "dialog_controls");
+    CrimsonModRegistration controlsRegistration{};
+    controlsRegistration.fallback_name = "Page controls";
+    controlsRegistration.get_tabs = [](const char*, CrimsonModTabList* out, void*) -> int {
+        static const CrimsonModTabDescriptor tabs[] = {{"native", "Native controls"}};
+        *out = {tabs, 1};
+        return 1;
+    };
+    controlsRegistration.get_tab_content = [](const char*, const char*, CrimsonModTabContent* out, void*) -> int {
+        static const CrimsonModSettingItem items[] = {
+            crimson::Button("apply", "Apply", "Apply"), crimson::Text("entry", "Entry", "Draft")};
+        static const CrimsonModSection section = [] {
+            CrimsonModSection value{};
+            value.key = "content";
+            value.title = "Contents";
+            value.items = items;
+            value.item_count = 2;
+            return value;
+        }();
+        *out = {&section, 1};
+        return 1;
+    };
+    DIALOG_CHECK(controls.Register(controlsRegistration));
+    DIALOG_CHECK(controls.SetItemFunctionIcon("native", "apply", CRIMSON_FUNCTION_ICON_CONFIRM));
+    CrimsonCustomPageOptions nativePage{};
+    nativePage.struct_size = sizeof(nativePage);
+    nativePage.flags = CRIMSON_PAGE_HOST_CONTROLS;
+    DIALOG_CHECK(controls.OpenPage("native", nativePage) && render());
+    const auto& nativeModel = controller.GetModelForTests();
+    DIALOG_CHECK(nativeModel.hostControlsPage && nativeModel.activeModId == "dialog_controls");
+    DIALOG_CHECK(std::any_of(nativeModel.rows.begin(), nativeModel.rows.end(), [](const auto& row) {
+        return row.kind == ui::RowKind::Button && row.item.icon && row.item.icon->function == CRIMSON_FUNCTION_ICON_CONFIRM;
+    }));
+    DIALOG_CHECK(std::any_of(nativeModel.rows.begin(), nativeModel.rows.end(), [](const auto& row) {
+        return row.kind == ui::RowKind::Text && row.item.key == "entry";
+    }));
+    input.HandleWin32Message(nullptr, WM_KEYDOWN, VK_ESCAPE, 0);
+    DIALOG_CHECK(render() && !registry.GetActiveCustomPage().active);
+    input.HandleWin32Message(nullptr, WM_KEYUP, VK_ESCAPE, 0);
+    DIALOG_CHECK(render() && !controller.GetModelForTests().hostControlsPage && overlay.IsOpen());
+    DIALOG_CHECK(controls.Unregister());
+    // 返回键先结束文本编辑再退出页面，排空它留下的事件，避免影响后面的文本编辑器测试
+    // Back leaves text editing before it leaves the page, so drain the event it queued before later editor tests run
+    input.SetTextEditing(false);
+    input.ConsumeTextEditEvents();
 
     // 直接核对真实渲染结果：背景百分比不改变控件，零值完全透明，半值降低覆盖率。
     // Verify actual rendered backgrounds: zero is transparent and half strength reduces coverage independently of controls.

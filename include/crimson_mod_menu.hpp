@@ -636,8 +636,9 @@ inline bool LoadApi(CrimsonModMenuApiV1& out, HMODULE host = detail::HostModule(
     CMM_REQUIRE_ADVERTISED(request_frame_depth);
     CMM_REQUIRE_ADVERTISED(get_frame_depth_info);
     CMM_REQUIRE_ADVERTISED(sample_frame_depth);
+    CMM_REQUIRE_ADVERTISED(set_item_function_icon);
 #undef CMM_REQUIRE_ADVERTISED
-    static_assert(offsetof(CrimsonModMenuApiV1, sample_frame_depth) + sizeof(api.sample_frame_depth) == sizeof(api),
+    static_assert(offsetof(CrimsonModMenuApiV1, set_item_function_icon) + sizeof(api.set_item_function_icon) == sizeof(api),
                   "Update LoadApi validation when extending CrimsonModMenuApiV1");
     std::memset(reinterpret_cast<unsigned char*>(&api)+api.struct_size,0,sizeof(api)-api.struct_size);
     out = api;
@@ -973,6 +974,9 @@ public:
     }
     bool SetItemIcon(const char* tab, const char* item, const CrimsonItemIcon* icon) const {
         return Api().set_item_icon && Api().set_item_icon(id_.c_str(),tab,item,icon);
+    }
+    bool SetItemFunctionIcon(const char* tab, const char* item, CrimsonFunctionIcon icon) const {
+        return CRIMSON_API_HAS(Api(), set_item_function_icon) && Api().set_item_function_icon(id_.c_str(), tab, item, icon) != 0;
     }
     // 空指针或空串清除该行的提示，宿主在返回前复制文本。
     // A null pointer or empty string clears the row's tooltip, and the host copies the text before returning.
@@ -2576,6 +2580,9 @@ public:
         return mod_.SetTableCellStyles(tab_key, item_key, styles.empty() ? nullptr : styles.data(),
                                        static_cast<uint32_t>(styles.size()));
     }
+    bool SetItemFunctionIcon(const char* tab_key, const char* item_key, CrimsonFunctionIcon icon) const {
+        return mod_.SetItemFunctionIcon(tab_key, item_key, icon);
+    }
     bool PushChartSample(const char* tab_key, const char* item_key, uint32_t series_index, float value) const {
         return mod_.PushChartSample(tab_key, item_key, series_index, value);
     }
@@ -2672,6 +2679,12 @@ public:
         return mod_.OpenPage(page_id, opts.callbacks, raw);
     }
     bool ClosePage() const { return mod_.ClosePage(); }
+    bool OpenControlsPage(const char* tab_key) const {
+        CrimsonCustomPageOptions options{};
+        options.struct_size = sizeof(options);
+        options.flags = CRIMSON_PAGE_HOST_CONTROLS;
+        return mod_.OpenPage(tab_key, options);
+    }
 
     bool SetOverlay(std::string layer_id, std::string display_name,
                     std::function<void(const CrimsonOverlayRenderContext&)> on_render,

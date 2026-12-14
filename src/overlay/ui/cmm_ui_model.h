@@ -621,6 +621,7 @@ struct UiModel {
     // 从轮盘进入的添加模式沿用完整菜单导航，控件只用于选择快捷入口。
     // Add mode entered from the wheel uses full-menu navigation and controls only select shortcuts.
     bool                            radialSelection = false;
+    bool                            hostControlsPage = false;
     std::string                     activeModId;
     std::string                     activeModName;
     std::string                     activeModVersion;
