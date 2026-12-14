@@ -2,6 +2,7 @@
 
 #include <windows.h>
 #include <atomic>
+#include <cstdint>
 #include "cmm_dcomp_backend.h"
 #include "ui/cmm_ui_widgets.h"
 
@@ -103,6 +104,18 @@ private:
     // 捕获到的游戏窗口
     // Captured game window
     std::atomic<HWND>  m_gameWindow{nullptr};
+    // 每帧准备回调的累计调用次数，后台线程用它判断准备回调是否真的被执行
+    // Cumulative per-frame prepare calls; the worker uses it to tell whether the prepare callback ever runs
+    std::atomic<std::uint64_t> m_prepareCalls{0};
+    // 打开请求被丢弃时的最近一次日志节拍，用于限频（0 表示尚未记录）
+    // Tick of the latest dropped open-request log, used for rate limiting (0 means nothing logged yet)
+    ULONGLONG          m_lastDroppedOpenTick = 0;
+    // 准备回调缺席告警是否已经发出，保证每次会话最多记录一次
+    // Whether the missing prepare-callback warning was emitted, so each session logs it at most once
+    bool               m_prepareAbsentLogged = false;
+    // 常驻打开请求被丢弃是否已经记录，避免未消费的请求每帧刷屏
+    // Whether a persistently dropped open request was already logged, so an unconsumed request cannot spam
+    bool               m_requestDroppedLogged = false;
     // 上次切换开关的 GetTickCount64 节拍，用于防抖
     // Tick count of the last toggle, used for debouncing
     ULONGLONG          m_lastToggleTick = 0;
