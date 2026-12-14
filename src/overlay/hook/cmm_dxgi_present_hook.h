@@ -119,6 +119,7 @@ private:
 // 仅供单元测试：直接驱动捕获表与游戏窗口锁定规则，无需 GPU
 // Unit tests only: drive the capture table and the game-window latch rule directly, without a GPU
 namespace testing {
+bool CheckSwapChainHookCache();
 bool ShouldReplaceOverlayGameWindow(HWND latched, HWND candidate, bool candidateCaptured);
 // 检查交换链钩子组合是否足以同时呈现和 resize
 // Check whether a swap-chain hook combination supports both presenting and resizing

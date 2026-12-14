@@ -1,5 +1,6 @@
 #include "overlay/hook/cmm_present_backend.h"
 #include "overlay/cmm_overlay_renderer.h"
+#include "overlay/hook/cmm_dxgi_present_hook.h"
 
 #include <d3d12.h>
 #include <dxgi1_4.h>
@@ -135,6 +136,7 @@ static int TestQueueSwitch(cmm::hook::PresentBackend& backend, IDXGISwapChain* c
 // After the backend drew a frame the game must still be able to ResizeBuffers and recreate its swap chain on the same HWND
 // (the backend must not hold back-buffer / swap-chain references across frames).
 int TestPresentBackendBackBufferLifetime() {
+    BACKEND_EXPECT(cmm::hook::testing::CheckSwapChainHookCache());
     ComPtr<IDXGIFactory4> factory;
     ComPtr<IDXGIAdapter> warp;
     ComPtr<ID3D12Device> device;
