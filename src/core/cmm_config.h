@@ -19,6 +19,7 @@ namespace cmm {
 enum class GamepadIconStyle { Xbox, PlayStation };
 enum class MenuBackgroundMode { Automatic, Menu, Gameplay };
 enum class OverlayRendererMode { Present, DirectComposition };
+enum class ProbeMode { Auto, Off, Startup };
 
 // 稳定收藏身份；整个模组和单个控件分别作为独立快捷入口。
 // Stable favorite identity; whole mods and individual controls form separate shortcuts.
@@ -73,7 +74,7 @@ struct HostConfig {
     // Aggregation period for diagnostics output, 60 seconds by default, valid from 10 through 600 seconds
     int         crash_reports_per_type = thread_dump::kMaxReportsPerType;
     unsigned    diagnostics_period_seconds = 60;
-    bool        toggle_probe = false;
+    ProbeMode toggle_probe = ProbeMode::Auto;
     const char* toggle_source = "default";
     const char* pad_source = "default";
     bool        logging_enabled   = true;        // 是否启用诊断日志文件输出（可在菜单或 INI 中关闭）
