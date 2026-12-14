@@ -490,9 +490,6 @@ bool PresentBackend::EnsureGpuD2dTarget(HMODULE selfModule) {
     if (m_swapChain && FAILED(m_swapChain->GetParent(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&factory)))) {
         factory = nullptr;
     }
-    if (!factory) {
-        CreateDXGIFactory1(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&factory));
-    }
     if (factory) {
         for (UINT i = 0;; ++i) {
             IDXGIAdapter1* cand = nullptr;

@@ -6,6 +6,7 @@
 #include "cmm_method_hook_pool.h"
 #include "../../core/cmm_log.h"
 #include "../../core/cmm_com_release.h"
+#include "../../core/cmm_dxgi_module.h"
 
 #include <MinHook.h>
 #include <wrl/client.h>
@@ -401,6 +402,8 @@ void* g_moduleNotification = nullptr;
 UnregisterNotificationFn g_unregisterNotification = nullptr;
 SignalEventFn g_signalModuleEvent = nullptr;
 HMODULE g_streamlineRetained = nullptr;
+HMODULE g_dxgiRetained = nullptr;
+bool g_nativeProbeAllowed = false;
 std::mutex g_bootstrapMutex;
 
 void NTAPI OnModuleLoaded(ULONG reason, const ModuleNotificationData* data, void*) {
@@ -1511,7 +1514,20 @@ HRESULT WINAPI CreateDxgiFactory2ExportHook(UINT flags, REFIID iid, void** facto
 bool InstallDxgiFactoryExportHooks(bool allowDelayedNativeProbe = false) {
     std::lock_guard bootstrapLock(g_bootstrapMutex);
     if (!IsRuntimeHooksActive()) return false;
-    const HMODULE dxgi = GetModuleHandleW(L"dxgi.dll");
+    if (!g_dxgiRetained) {
+        g_dxgiRetained = dxgi::RetainDxgi(true);
+        const bool application = g_dxgiRetained != nullptr;
+        if (!application) g_dxgiRetained = dxgi::RetainDxgi(false);
+        if (g_dxgiRetained) {
+            const FARPROC entry = GetProcAddress(g_dxgiRetained, "CreateDXGIFactory1");
+            FunctionEntryDetour detour{};
+            g_nativeProbeAllowed = !application && entry &&
+                !DecodeFunctionEntryDetour(reinterpret_cast<const std::uint8_t*>(entry), &detour);
+            LogInfo("dxgi_source=%s; delayed_native_probe=%d",
+                    application ? "application" : "system", g_nativeProbeAllowed ? 1 : 0);
+        }
+    }
+    const HMODULE dxgi = g_dxgiRetained;
 
     const FARPROC create0 = dxgi ? GetProcAddress(dxgi, "CreateDXGIFactory") : nullptr;
     const FARPROC create1 = dxgi ? GetProcAddress(dxgi, "CreateDXGIFactory1") : nullptr;
@@ -1522,7 +1538,9 @@ bool InstallDxgiFactoryExportHooks(bool allowDelayedNativeProbe = false) {
     const auto install = [](FunctionHook* hook, FARPROC target,
                             void* replacement, PVOID* original) {
         if (!target) return false;
-        if (IsFunctionHookInstalled(hook)) return true;
+        const auto state = GetFunctionHookTargetState(hook, reinterpret_cast<void*>(target));
+        if (state != FunctionHookTargetState::NotInstalled)
+            return state == FunctionHookTargetState::Matching;
         return InstallFunctionHooks(
             {{hook, reinterpret_cast<void*>(target), replacement, original}});
     };
@@ -1609,7 +1627,7 @@ bool InstallDxgiFactoryExportHooks(bool allowDelayedNativeProbe = false) {
 
     // 仅在延迟回退阶段且工厂方法仍未被游戏调用捕获时，直接经保存的原函数探测原生 DXGI 工厂（绝不重入外部代理或提前调用 Streamline）
     // Only during the delayed fallback when the game has not yet triggered our export hooks, probe via the saved original DXGI function (never re-entering proxy hooks or calling Streamline early)
-    if (allowDelayedNativeProbe &&
+    if (allowDelayedNativeProbe && g_nativeProbeAllowed && create1Installed &&
         g_dxgiFactoryMethodHookStatusMask.load(std::memory_order_acquire) == 0 &&
         g_dxgiSwapChainHookStatusMask.load(std::memory_order_acquire) == 0 &&
         g_originalCreateDxgiFactory1) {
@@ -1623,7 +1641,7 @@ bool InstallDxgiFactoryExportHooks(bool allowDelayedNativeProbe = false) {
         }
     }
 
-    LogInfo("DXGI Present bootstrap hooks installed (dxgi_mask=0x%x, "
+    if (dxgi || streamline) LogInfo("DXGI Present bootstrap hooks installed (dxgi_mask=0x%x, "
             "streamline_mask=0x%x, factory_method_mask=0x%x)",
             exportMask, streamlineExportMask,
             g_dxgiFactoryMethodHookStatusMask.load(std::memory_order_acquire));
@@ -1687,7 +1705,6 @@ HANDLE DxgiPresentHookEngine::ModuleNotificationEvent() const noexcept { return 
 
 void DxgiPresentHookEngine::PollLateLoadedStreamline() {
     if (!IsRuntimeHooksActive()) return;
-    const HMODULE dxgi = GetModuleHandleW(L"dxgi.dll");
     const HMODULE streamline = GetModuleHandleW(L"sl.interposer.dll");
     const std::uint32_t dxgiExports = g_dxgiExportHookStatusMask.load(
         std::memory_order_acquire);
@@ -1707,7 +1724,7 @@ void DxgiPresentHookEngine::PollLateLoadedStreamline() {
         std::memory_order_acquire);
     const bool delayedProbeReady =
         now - g_engineStartTick.load(std::memory_order_acquire) >= 2000;
-    if ((dxgi && dxgiExports == 0) || (streamline && exports == 0) ||
+    if (dxgiExports == 0 || (streamline && exports == 0) ||
         (delayedProbeReady && factory == 0 &&
          g_dxgiSwapChainHookStatusMask.load(std::memory_order_acquire) == 0)) {
         (void)InstallDxgiFactoryExportHooks(delayedProbeReady);
@@ -1922,6 +1939,8 @@ bool DxgiPresentHookEngine::Stop() {
     SetRuntimeHooksTeardownState(kRuntimeHooksTornDown);
 
     if (g_streamlineRetained) { FreeLibrary(g_streamlineRetained); g_streamlineRetained = nullptr; }
+    if (g_dxgiRetained) { FreeLibrary(g_dxgiRetained); g_dxgiRetained = nullptr; }
+    g_nativeProbeAllowed = false;
     return true;
 }
 
