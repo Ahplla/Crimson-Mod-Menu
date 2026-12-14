@@ -457,10 +457,12 @@ void PresentBackend::ReleaseGpuD2dTarget() {
     SafeRelease(&m_gpuFence12);
     m_gpuFenceValue = m_gpuWriteDone = m_gpuReadDone = 0;
     SafeRelease(&m_gpuD3d11Tex);
-    // 共享叠加层纹理由这条链拥有，链释放时必须一并释放；否则重建时会直接覆盖指针并泄漏整张共享纹理。
-    // The chain owns the shared overlay texture and must release it; otherwise a rebuild overwrites the pointer and leaks the whole shared texture.
-    SafeRelease(&m_overlayTex);
-    m_overlayTexState = D3D12_RESOURCE_STATE_COMMON;
+    // 共享纹理接管前，m_overlayTex 仍是软件路径的上传目标。
+    // Until the shared texture takes over, the software path owns the upload destination.
+    if (m_gpuOverlayActive) {
+        SafeRelease(&m_overlayTex);
+        m_overlayTexState = D3D12_RESOURCE_STATE_COMMON;
+    }
     SafeRelease(&m_gpuD3d11Ctx);
     SafeRelease(&m_gpuD3d11Device);
     m_gpuOverlayActive = false;
@@ -1097,6 +1099,11 @@ bool PresentBackend::BindD3D11(IDXGISwapChain* swapChain,
 bool PresentBackend::SubmitD3D12(IDXGISwapChain* swapChain, ID3D12CommandQueue* queueOverride) {
     ID3D12CommandQueue* activeQueue = queueOverride ? queueOverride : m_d3d12Queue;
     if (!m_d3d12Device || !activeQueue || !m_fence) return false;
+    if (!m_overlayTex || !m_srvHeap) {
+        m_gpuSubmitFailed.store(true, std::memory_order_release);
+        LogError("D3D12 overlay texture or descriptor heap unavailable; requesting rebind");
+        return false;
+    }
     if (m_gpuSubmitFailed.load(std::memory_order_acquire)) return false;
     // 设备被移除则永久失败关闭（fail-closed），避免继续向坏设备提交命令
     // If the device was removed, fail closed permanently instead of submitting to a dead device
