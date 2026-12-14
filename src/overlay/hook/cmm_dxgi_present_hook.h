@@ -46,7 +46,8 @@ public:
     bool Start(HMODULE selfModule,
                PresentFramePrepareCallback prepareCb,
                PresentRenderCallback renderCb,
-               PresentRequestCloseCallback closeCb, bool allowWindowDiscovery = false);
+               PresentRequestCloseCallback closeCb, bool allowWindowDiscovery = false,
+               bool isolateComposition = false);
     // 卸载全部钩子并释放捕获状态
     // Remove all hooks and release captured state
     bool Stop();
