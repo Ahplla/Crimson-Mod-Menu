@@ -7,6 +7,7 @@
 
 #include <windows.h>
 #include <dxgi1_4.h>
+#include "cmm_dxgi_module.h"
 #include <psapi.h>
 #include <winternl.h>
 
@@ -529,12 +530,12 @@ void LogStartupEnvironment() {
     // 枚举 DXGI 适配器，挑选独显中 VRAM 最大的一个保存下来供采样使用
     // Enumerate DXGI adapters and keep the discrete one with the most VRAM for later sampling
     IDXGIFactory1* factory = nullptr;
-    if (SUCCEEDED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&factory))) && factory) {
+    if (SUCCEEDED(dxgi::CreateDiagnosticFactory(&factory)) && factory) {
         SIZE_T bestMem = 0;
         IDXGIAdapter3* bestAdapter = nullptr;
         for (UINT idx = 0;; ++idx) {
             IDXGIAdapter1* adp = nullptr;
-            if (factory->EnumAdapters1(idx, &adp) == DXGI_ERROR_NOT_FOUND) break;
+            if (factory->EnumAdapters1(idx, &adp) != S_OK) break;
             if (!adp) continue;
             DXGI_ADAPTER_DESC1 desc{};
             if (SUCCEEDED(adp->GetDesc1(&desc))) {
