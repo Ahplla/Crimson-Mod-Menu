@@ -127,8 +127,10 @@ void ResetCapturedSwapChains();
 void RegisterCapturedSwapChain(std::uintptr_t identity, HWND outputWindow);
 std::size_t CountCapturedSwapChainsForWindow(HWND outputWindow);
 void StoreResizePresentQueues(std::uintptr_t identity, bool valid, unsigned bufferCount);
-// 返回 -1=无记录，0=使用创建期队列，1=使用逐缓冲队列
-// Returns -1 = no record, 0 = creation queue in use, 1 = per-back-buffer queues in use
+bool CheckNativeQueue(IDXGISwapChain3* chain, ID3D12CommandQueue* initial,
+                      IUnknown* const* queues, ID3D12CommandQueue* expected);
+// -1 无记录，0 创建期队列，1 逐缓冲队列，2 等待有效队列
+// -1 missing, 0 creation queue, 1 per-buffer queues, 2 waiting for a valid queue
 int CapturedPresentQueueOverride(std::uintptr_t identity);
 } // namespace testing
 #endif
