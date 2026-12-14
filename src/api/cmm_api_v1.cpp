@@ -13,6 +13,7 @@
 #include "overlay/hook/cmm_function_hooks.h"
 #include "overlay/hook/cmm_dxgi_present_hook.h"
 #include "overlay/cmm_overlay.h"
+#include "overlay/cmm_overlay_renderer.h"
 #include "overlay/cmm_overlay_input.h"
 #include "overlay/cmm_overlay_text.h"
 #include "overlay/ui/cmm_external_text_editor.h"
@@ -758,6 +759,11 @@ const CrimsonModMenuApiV1 kApiV1 = {
     &RequestFrameDepth,
     &GetFrameDepthInfo,
     &SampleFrameDepth,
+    [](const char* mod, const char* tab, const char* item, CrimsonFunctionIcon icon) {
+        return cmm::api::Guarded("SetItemFunctionIcon", 0, [&] {
+            return mod && tab && item && cmm::ModRegistry::Instance().SetItemIcon(mod, tab, item, nullptr, icon) ? 1 : 0;
+        });
+    },
 };
 }
 
