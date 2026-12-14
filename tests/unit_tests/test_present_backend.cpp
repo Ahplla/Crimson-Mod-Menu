@@ -3,6 +3,7 @@
 #include "overlay/cmm_overlay_renderer.h"
 #include "overlay/hook/cmm_dxgi_present_hook.h"
 
+#include "core/cmm_dxgi_module.h"
 #include <d3d12.h>
 #include <dxgi1_4.h>
 #include <wrl/client.h>
@@ -138,6 +139,9 @@ static int TestQueueSwitch(cmm::hook::PresentBackend& backend, IDXGISwapChain* c
 // (the backend must not hold back-buffer / swap-chain references across frames).
 int TestPresentBackendBackBufferLifetime() {
     BACKEND_EXPECT(cmm::hook::testing::CheckSwapChainHookCache());
+    ComPtr<IDXGIFactory1> diagnostic;
+    BACKEND_EXPECT(SUCCEEDED(cmm::dxgi::CreateDiagnosticFactory(&diagnostic)) && diagnostic);
+    diagnostic.Reset();
     ComPtr<IDXGIFactory4> factory;
     ComPtr<IDXGIAdapter> warp;
     ComPtr<ID3D12Device> device;

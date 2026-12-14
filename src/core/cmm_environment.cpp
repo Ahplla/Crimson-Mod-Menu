@@ -3,6 +3,7 @@
 
 #include <windows.h>
 #include <dxgi1_4.h>
+#include "cmm_dxgi_module.h"
 #include <pdh.h>
 #include <pdhmsg.h>
 #include <psapi.h>
@@ -64,11 +65,11 @@ std::string ReadWindowsVersion() {
 // Preferred adapter: skip software devices and keep the one with the most VRAM
 void ReadAdapter(std::string* model, std::uint64_t* vram_mib) {
     IDXGIFactory1* factory = nullptr;
-    if (FAILED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&factory))) || !factory) return;
+    if (FAILED(dxgi::CreateDiagnosticFactory(&factory)) || !factory) return;
     std::uint64_t best = 0;
     for (UINT index = 0;; ++index) {
         IDXGIAdapter1* adapter = nullptr;
-        if (factory->EnumAdapters1(index, &adapter) == DXGI_ERROR_NOT_FOUND) break;
+        if (factory->EnumAdapters1(index, &adapter) != S_OK) break;
         if (!adapter) continue;
         DXGI_ADAPTER_DESC1 desc{};
         if (SUCCEEDED(adapter->GetDesc1(&desc)) && (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) == 0) {
