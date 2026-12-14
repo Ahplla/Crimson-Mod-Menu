@@ -1,4 +1,4 @@
-[size=5]Crimson Mod Menu 1.5.0[/size]
+[size=5]Crimson Mod Menu 1.6.0[/size]
 
 [b]Problem Reports[/b]
 
@@ -6,6 +6,24 @@ Report issues and feedback on GitHub Issues: [url=https://github.com/dofo7777/Cr
 Official Discord server: [url=https://discord.gg/ddgbFyhcxB]https://discord.gg/ddgbFyhcxB[/url]
 
 [size=5][b]Changelog[/b][/size]
+
+[size=4][b]1.6.0 - 2026-12-14[/b][/size]
+
+[b]Added[/b]
+
+[list]
+[*]Added on-demand depth capture (request_frame_depth, get_frame_depth_info, sample_frame_depth) and frame generation adaptivity for overlays.
+[*]Added mod key hints (set_mod_key_hints) for custom third-level pages.
+[*]Added set_item_function_icon and CrimsonFunctionIcon to reuse built-in menu function icons on setting rows.
+[*]Added CRIMSON_PAGE_HOST_CONTROLS (OpenControlsPage) to populate a third-level page using registered tab controls managed by the host.
+[/list]
+
+[b]Changed[/b]
+
+[list]
+[*]Changed Toast notifications to overwrite mode so a new Toast immediately replaces any active or pending Toast instead of queuing.
+[*]Restricted host initialization to the game executable (CrimsonDesert.exe), filtered disabled or null overlay layers before rendering, and included function icons in SetItemIcon deduplication.
+[/list]
 
 [size=4][b]1.5.0 - 2026-12-11[/b][/size]
 

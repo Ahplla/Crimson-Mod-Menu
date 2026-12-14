@@ -236,6 +236,14 @@ void InspectVisibleRowsC(const CrimsonModMenuApiV1* api, CrimsonVisibleItemInfo*
 
 <!-- sdk-tabs:end -->
 
+## Third level pages with menu controls
+
+Register a tab with the rows the page needs, including any text fields and standalone buttons. Pass its key to open_custom_page_ex with CRIMSON_PAGE_HOST_CONTROLS. Set the options size and leave the custom callbacks empty. Crimson Mod Menu renders the registered rows, loads their content on demand and routes input through its usual controls. The flag is mutually exclusive with CRIMSON_PAGE_TRANSPARENT.
+
+OpenControlsPage in the C++ App wrapper builds these options. A return of zero means the request was rejected. A return of one means it was accepted for rendering. The tab must still be available when the page opens. Back restores the previous menu page or returns to gameplay if the menu was closed when the request started. Use a managed tab for transient text such as unsent comments that should stay out of the settings store.
+
+The optional set_item_function_icon operation gives a registered row a CrimsonFunctionIcon from the shared menu atlas. Check it with CRIMSON_API_HAS. Passing CRIMSON_FUNCTION_ICON_NONE removes the icon. The C++ App method is SetItemFunctionIcon. Other row actions and sounds keep their regular settings behavior.
+
 ## Transparent third level pages
 
 open_custom_page_ex accepts CrimsonCustomPageOptions with CRIMSON_PAGE_TRANSPARENT to remove the menu's full-screen background and page sheet so the game scene remains visible behind undrawn areas. Navigation, text editors, and dialogs keep working.

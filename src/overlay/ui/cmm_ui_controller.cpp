@@ -131,7 +131,7 @@ bool UiController::ProcessTabActions(std::vector<OverlayAction>& actions, MouseS
     const auto presses = input.ConsumeShortcutPresses();
     if (m_model.radialSelection || !m_model.inDetail || m_model.isEditingText || m_model.capturingRowIndex != SIZE_MAX ||
         m_model.savePrompt.active || m_model.confirmModal.active || m_model.fileBrowser.active ||
-        m_model.multilineModal.active || m_model.search.active || ModRegistry::Instance().GetActiveCustomPage().active ||
+        m_model.multilineModal.active || m_model.search.active || ModRegistry::Instance().GetActiveCustomPage().UsesCustomCanvas() ||
         m_model.activeTabIndex >= m_model.tabs.size()) return false;
     // 接管保存的页签自行管理编辑状态，宿主默认保存和恢复不得修改模组草稿。
     // Tabs that own Save manage their editing state; host Save and Reset must not modify the mod's draft.
@@ -349,6 +349,59 @@ void UiController::RebuildModel(const std::string& langCode) {
     m_model.Rebuild(langCode);
     if (rowEdit && m_model.editingRowIndex == SIZE_MAX) CancelTextEdit();
     if (capturing && m_model.capturingRowIndex == SIZE_MAX) OverlayInput::Instance().CancelKeybindCapture();
+}
+
+bool UiController::SelectPageTab(const std::string& modId, const std::string& tabKey, const std::string& langCode) {
+    auto& registry = ModRegistry::Instance();
+    RegisteredMod mod;
+    std::size_t index = 0;
+    if (!registry.GetModSnapshot(modId, index, mod) || !mod.enabled) return false;
+    registry.EnsureModTabsLoaded(index, langCode);
+    if (!registry.GetModSnapshot(modId, index, mod) || !mod.enabled) return false;
+    const auto tab = std::find_if(mod.tabs.begin(), mod.tabs.end(), [&](const auto& entry) { return entry.key == tabKey; });
+    if (tab == mod.tabs.end()) return false;
+    m_model.inDetail = true;
+    m_model.activeModId = modId;
+    m_model.activeModIndex = index;
+    m_model.activeTabIndex = static_cast<std::size_t>(tab - mod.tabs.begin());
+    m_model.selectedRowIndex = 0;
+    m_model.scrollOffset = m_model.targetScrollOffset = 0.0f;
+    m_model.tabs.clear();
+    m_model.lastBuild = {};
+    return true;
+}
+
+void UiController::SyncHostControlsPage(const ActiveCustomPage& page, const std::string& langCode) {
+    if (page.UsesHostControls()) {
+        if (!m_model.hostControlsPage) {
+            m_pageNavigation = {m_model.inDetail, m_model.activeModId,
+                m_model.inDetail && m_model.activeTabIndex < m_model.tabs.size()
+                    ? m_model.tabs[m_model.activeTabIndex].tab_key : std::string{},
+                m_model.selectedRowIndex, m_model.targetScrollOffset};
+        }
+        if (SelectPageTab(page.mod_id, page.page_id, langCode)) {
+            m_model.hostControlsPage = true;
+            return;
+        }
+        ModRegistry::Instance().CloseCustomPage(page.mod_id);
+    }
+    if (!m_model.hostControlsPage) return;
+    m_model.hostControlsPage = false;
+    if (!m_pageNavigation.inDetail || !SelectPageTab(m_pageNavigation.modId, m_pageNavigation.tabKey, langCode)) {
+        ReturnToModListDirect();
+    }
+    m_model.selectedRowIndex = m_pageNavigation.selectedRow;
+    m_model.scrollOffset = m_model.targetScrollOffset = m_pageNavigation.scroll;
+    m_model.lastBuild = {};
+    m_pageNavigation = {};
+}
+
+bool UiController::LeaveHostControlsPage(bool closeMenu) {
+    auto& registry = ModRegistry::Instance();
+    const auto page = registry.GetActiveCustomPage();
+    if (!page.UsesHostControls()) return true;
+    registry.CloseCustomPage(page.mod_id);
+    return !(closeMenu || page.return_to_game);
 }
 
 // 强制直接从详情页返回模组列表（不触发弹窗，供保存/丢弃后调用）
@@ -2649,7 +2702,7 @@ void UiController::ComputeLayout(const ViewportMetrics& vp, InputDevice dev, con
     // [GameHTML] settingsview.html:261 #SettingContainer 的跟随滚动；先测量新增正文，再应用模组请求及用户位置。
     // [GameHTML] settingsview.html:261 #SettingContainer follow scrolling: measure new content before applying mod requests and user position.
     const bool tabScrollVisible = m_model.inDetail && !m_model.isClosing && !m_model.search.active &&
-        m_model.activeTabIndex < m_model.tabs.size() && !ModRegistry::Instance().GetActiveCustomPage().active;
+        m_model.activeTabIndex < m_model.tabs.size() && !ModRegistry::Instance().GetActiveCustomPage().UsesCustomCanvas();
     ModRegistry::Instance().ResolveTabScroll(tabScrollVisible ? m_model.activeModId : std::string{},
         tabScrollVisible ? m_model.tabs[m_model.activeTabIndex].tab_key : std::string{}, listHeight, maxScroll,
         m_model.tabScrollIdentity, m_model.scrollOffset, m_model.targetScrollOffset);
@@ -3097,7 +3150,7 @@ void UiController::ComputeLayout(const ViewportMetrics& vp, InputDevice dev, con
             m_model.keyguides.push_back({ kSel.first, kSel.second, m_model.fileBrowser.editingFileName ? lblSave : lblConfirm, OverlayAction::Activate, {} });
             m_model.keyguides.push_back({ kBck.first, kBck.second, lblCancel, OverlayAction::BackOrClose, {} });
         }
-    } else if (const auto page = ModRegistry::Instance().GetActiveCustomPage(); page.active) {
+    } else if (const auto page = ModRegistry::Instance().GetActiveCustomPage(); page.UsesCustomCanvas()) {
         // 第三层页面：这条提示条就是一行流式盒子，Esc 是这一行的第一格，页面所属模组把自己的按键提示
         // 依次追加在它右边（最多 CRIMSON_KEY_HINT_MAX_COUNT 项），顺序与模组发布列表的顺序相同。
         // Third-level page: this bar is one row of inline boxes, Esc is the first box of that row, and the mod
@@ -3217,11 +3270,17 @@ void UiController::ComputeLayout(const ViewportMetrics& vp, InputDevice dev, con
                     break;
             }
         }
-        m_model.keyguides.push_back({ kSch.first, kSch.second, lblSearch, OverlayAction::Search, {} });
-        addHomepageGuide();
-        m_model.keyguides.push_back({ kRes.first, kRes.second, lblRestore, OverlayAction::ResetDefault, {} });
-        m_model.keyguides.push_back({ kSav.first, kSav.second, lblSave, OverlayAction::SaveSettings, {} });
-        m_model.keyguides.push_back({ kBck.first, kBck.second, lblBack, OverlayAction::BackOrClose, {} });
+        if (m_model.hostControlsPage) {
+            // [GameHTML] keyguide.thtml:49-63 使用原有按键提示盒，返回排在控件动作前。
+            // [GameHTML] keyguide.thtml:49-63 reuses the existing keyguide boxes, with Back before control actions.
+            m_model.keyguides.insert(m_model.keyguides.begin(), { kBck.first, kBck.second, lblBack, OverlayAction::BackOrClose, {} });
+        } else {
+            m_model.keyguides.push_back({ kSch.first, kSch.second, lblSearch, OverlayAction::Search, {} });
+            addHomepageGuide();
+            m_model.keyguides.push_back({ kRes.first, kRes.second, lblRestore, OverlayAction::ResetDefault, {} });
+            m_model.keyguides.push_back({ kSav.first, kSav.second, lblSave, OverlayAction::SaveSettings, {} });
+            m_model.keyguides.push_back({ kBck.first, kBck.second, lblBack, OverlayAction::BackOrClose, {} });
+        }
     }
 
     // [GameHTML] settingsview.html:196-231 KeyGuide：收藏是独立的原生底栏按键，不改变设置行结构。
@@ -3256,7 +3315,7 @@ void UiController::ComputeLayout(const ViewportMetrics& vp, InputDevice dev, con
 
     const bool actionPage = !m_model.radialSelection && m_model.inDetail && !m_model.isEditingText && m_model.capturingRowIndex == SIZE_MAX &&
         !m_model.savePrompt.active && !m_model.confirmModal.active && !m_model.fileBrowser.active &&
-        !m_model.search.active && !ModRegistry::Instance().GetActiveCustomPage().active;
+        !m_model.search.active && !ModRegistry::Instance().GetActiveCustomPage().UsesCustomCanvas();
     if (actionPage) {
         const bool editable = std::any_of(m_model.rows.begin(), m_model.rows.end(), [](const auto& row) {
             return !row.item.read_only && row.kind != RowKind::Section && row.kind != RowKind::Button &&
@@ -3271,6 +3330,7 @@ void UiController::ComputeLayout(const ViewportMetrics& vp, InputDevice dev, con
             const auto code = pad ? action.gamepad_button : action.keyboard_vk;
             if (!code) continue;
             const auto standard = ShortcutDefaultAction(code, pad);
+            if (m_model.hostControlsPage && standard == OverlayAction::BackOrClose) continue;
             if (standard != OverlayAction::None) std::erase_if(m_model.keyguides, [&](const auto& guide) { return guide.action == standard; });
             unsigned bit = 0;
             if (pad) while (bit < 16 && !(code & (1u << bit))) ++bit;
@@ -3278,7 +3338,10 @@ void UiController::ComputeLayout(const ViewportMetrics& vp, InputDevice dev, con
             KeyguideButton guide{icon.first, icon.second, Utf8ToWide(action.label), OverlayAction::None, {}};
             guide.tab_action = action.key;
             guide.keyboard_vk = action.keyboard_vk; guide.gamepad_button = action.gamepad_button;
-            m_model.keyguides.insert(m_model.keyguides.begin(), std::move(guide));
+            // [GameHTML] keyguide.thtml:49-63 第三层沿用原生按键盒，页签动作追加到返回的右侧。
+            // [GameHTML] keyguide.thtml:49-63 shares the native boxes. Third-level actions follow Back in reading order.
+            const auto insertion = m_model.keyguides.begin() + (m_model.hostControlsPage && !m_model.keyguides.empty() ? 1 : 0);
+            m_model.keyguides.insert(insertion, std::move(guide));
         }
     }
 
@@ -3472,7 +3535,7 @@ bool UiController::ProcessInputs(const ViewportMetrics& vp, const std::vector<Ov
     const bool capturing = m_model.capturingRowIndex != SIZE_MAX;
     const auto entry = m_model.fileBrowser.selectedEntry;
     const auto drive = m_model.fileBrowser.currentDriveIndex;
-    const bool custom = ModRegistry::Instance().GetActiveCustomPage().active;
+    const bool custom = ModRegistry::Instance().GetActiveCustomPage().UsesCustomCanvas();
     bool back = std::find(actions.begin(), actions.end(), OverlayAction::BackOrClose) != actions.end();
     if (mouse.valid && mouse.leftClicked) for (const auto& guide : m_model.keyguides)
         if (guide.action == OverlayAction::BackOrClose && Widgets::HitTestKeyguide(guide,mouse.x,mouse.y)) back = true;
@@ -3825,7 +3888,7 @@ bool UiController::ProcessInputsCore(const ViewportMetrics& vp, const std::vecto
     // Prioritize save-prompt modal inputs (blocks all underlying interactions; supports L/R focus, Activate, and direct button hotkeys)
     // 第三层完全自绘页面输入转发：处理返回/关闭或将输入事件派发给 Mod
     // Forward inputs to the third-level custom page: handle Back/close or dispatch input events to the mod
-    if (ModRegistry::Instance().GetActiveCustomPage().active) {
+    if (ModRegistry::Instance().GetActiveCustomPage().UsesCustomCanvas()) {
         for (OverlayAction act : actions) {
             if (act == OverlayAction::BackOrClose) {
                 ModRegistry::Instance().CloseCustomPage();
@@ -3888,6 +3951,13 @@ bool UiController::ProcessInputsCore(const ViewportMetrics& vp, const std::vecto
     }
 
     for (OverlayAction act : actions) {
+        if (m_model.hostControlsPage) {
+            if (act == OverlayAction::BackOrClose) return LeaveHostControlsPage(false);
+            if (act == OverlayAction::ToggleOpen) return LeaveHostControlsPage(true);
+            if (act == OverlayAction::PrevTab || act == OverlayAction::NextTab || act == OverlayAction::Search ||
+                act == OverlayAction::SaveSettings || act == OverlayAction::ResetDefault || act == OverlayAction::RadialAdd ||
+                act == OverlayAction::EditPath || act == OverlayAction::OpenModHomepage) continue;
+        }
         if (act == OverlayAction::RadialAdd || act == OverlayAction::EditPath) {
             AddFocusedToRadial();
             return true;
@@ -4002,7 +4072,7 @@ bool UiController::ProcessInputsCore(const ViewportMetrics& vp, const std::vecto
     // The highlight border always stays on the active item (keyboard/gamepad nav or click); mouse hover only drives the row diagonal sweep.
 
     if (mouse.leftClicked) {
-        if (m_model.inDetail && m_model.tabs.size() > 1u) {
+        if (m_model.inDetail && !m_model.hostControlsPage && m_model.tabs.size() > 1u) {
             if (PointInRect(mouse.x, mouse.y, m_model.prevTabGuideBounds)) {
                 m_model.activeTabIndex = (m_model.activeTabIndex == 0) ? (m_model.tabs.size() - 1) : (m_model.activeTabIndex - 1);
                 m_model.selectedRowIndex = 0;
@@ -4051,6 +4121,7 @@ bool UiController::ProcessInputsCore(const ViewportMetrics& vp, const std::vecto
             if (Widgets::HitTestKeyguide(kg,mouse.x,mouse.y)) {
                 if (kg.action == OverlayAction::RadialAdd) { AddFocusedToRadial(); return true; }
                 if (kg.action == OverlayAction::BackOrClose) {
+                    if (m_model.hostControlsPage) return LeaveHostControlsPage(false);
                     if (DispatchFocusedCustomRowAction(kg.action)) return true;
                     if (m_model.inDetail) { ReturnToModList(); return true; }
                     if (m_model.radialSelection) { m_radialReturnRequested = true; return true; }
@@ -4291,10 +4362,11 @@ bool UiController::RenderFrame(ID2D1RenderTarget* dc, float screenWidth, float s
     const bool wasEditing = m_model.isEditingText;
     ModRegistry::Instance().EnsureCustomPageEntered();
     const auto customPage = ModRegistry::Instance().GetActiveCustomPage();
-    const std::string pageKey = customPage.active ? customPage.mod_id + "\n" + customPage.page_id : "";
+    const std::string pageKey = customPage.active ? std::to_string(customPage.flags) + "\n" + customPage.mod_id + "\n" + customPage.page_id : "";
     if (pageKey != m_customPageKey) {
         CancelTextEdit();
         m_model.savePrompt.active = m_model.confirmModal.active = m_model.fileBrowser.active = false;
+        SyncHostControlsPage(customPage, currentLanguage);
         m_customPageKey = pageKey;
     }
     RebuildModel(currentLanguage);
@@ -4388,7 +4460,7 @@ bool UiController::RenderFrame(ID2D1RenderTarget* dc, float screenWidth, float s
     }
     if (!m_model.isClosing && !inputBlocked && !m_model.isEditingText && m_model.capturingRowIndex == SIZE_MAX &&
         !m_model.savePrompt.active && !m_model.confirmModal.active && !m_model.fileBrowser.active && !m_model.search.active &&
-        !ModRegistry::Instance().GetActiveCustomPage().active && curHover != SIZE_MAX && curHover < m_model.rows.size() &&
+        !ModRegistry::Instance().GetActiveCustomPage().UsesCustomCanvas() && curHover != SIZE_MAX && curHover < m_model.rows.size() &&
         m_model.rows[curHover].kind == RowKind::CustomRow && virtualMouse.moved) {
         // 鼠标在自绘行上方移动：实时向模组分发坐标与移动事件
         // Mouse moved over custom row: dispatch coordinates and move event to the mod in real time
@@ -4516,7 +4588,7 @@ bool UiController::RenderFrame(ID2D1RenderTarget* dc, float screenWidth, float s
     bool modalFading = false;
     for (const auto& exit : m_modalExits) modalFading = modalFading || exit.model != nullptr;
     UpdateRowTooltip(vp, dev, virtualMouse, hadActions,
-        inputBlocked || closeRequested || modalFading || ModRegistry::Instance().GetActiveCustomPage().active, nowTick);
+        inputBlocked || closeRequested || modalFading || ModRegistry::Instance().GetActiveCustomPage().UsesCustomCanvas(), nowTick);
 
     RenderContext ctx{};
     ctx.dc = dc;
@@ -4605,7 +4677,7 @@ bool UiController::RenderFrame(ID2D1RenderTarget* dc, float screenWidth, float s
     // [GameHTML] keyguide.thtml:49-63: editing footer guides belong to the active editor and retain their own hover and input.
     auto footerContext=ctx;
     footerContext.keyguidesInteractive=footerInteractive;
-    if (ModRegistry::Instance().GetActiveCustomPage().active) {
+    if (ModRegistry::Instance().GetActiveCustomPage().UsesCustomCanvas()) {
         // 第三层页面处于激活状态：仅渲染自绘页面与底部按键提示
         // Third-level page is active: render custom page and bottom keyguide only
         Widgets::RenderCustomPage(baseContext);

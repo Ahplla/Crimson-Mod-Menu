@@ -956,7 +956,10 @@ typedef struct CrimsonInputDialogOptions {
 // Transparent pages omit the host full-screen backdrop and page sheet while retaining back navigation and modal input isolation.
 typedef enum CrimsonCustomPageFlags {
     CRIMSON_PAGE_DEFAULT = 0,
-    CRIMSON_PAGE_TRANSPARENT = 1
+    CRIMSON_PAGE_TRANSPARENT = 1,
+    // 使用已注册页签的控件填充第三层，page_id 为页签键，宿主处理绘制和输入。
+    // Populate the third level from a registered tab. page_id is the tab key and the host handles rendering and input.
+    CRIMSON_PAGE_HOST_CONTROLS = 2
 } CrimsonCustomPageFlags;
 typedef struct CrimsonCustomPageOptions {
     uint32_t struct_size;
@@ -1129,6 +1132,18 @@ typedef struct CrimsonItemIcon {
     uint64_t byte_count;
 } CrimsonItemIcon;
 typedef int (*CrimsonModMenuSetItemIconFn)(const char*, const char*, const char*, const CrimsonItemIcon*);
+// 控件行使用菜单已有的功能图标；None 清除图标。
+// Use an existing menu function icon on the row. None clears the icon.
+typedef enum CrimsonFunctionIcon {
+    CRIMSON_FUNCTION_ICON_NONE = 0,
+    CRIMSON_FUNCTION_ICON_BACK,
+    CRIMSON_FUNCTION_ICON_FORWARD,
+    CRIMSON_FUNCTION_ICON_CONFIRM,
+    CRIMSON_FUNCTION_ICON_CANCEL,
+    CRIMSON_FUNCTION_ICON_FILE,
+    CRIMSON_FUNCTION_ICON_KEYBOARD,
+    CRIMSON_FUNCTION_ICON_CLEAR
+} CrimsonFunctionIcon;
 // 设置行悬停提示为不超过 CRIMSON_ITEM_TOOLTIP_MAX_BYTES 字节的 UTF-8 文本；宿主在返回前复制，空指针或空串清除。
 // Setting-row tooltips are UTF-8 text of at most CRIMSON_ITEM_TOOLTIP_MAX_BYTES bytes; the host copies it before returning, and null or empty clears it.
 // 每个模组最多保留 CRIMSON_ITEM_TOOLTIP_MAX_COUNT 个提示；提示在内容刷新和语言切换后保留，需由模组按新语言重新设置。
@@ -2026,6 +2041,7 @@ typedef struct CrimsonModMenuApiV1 {
     // Sample one screen pixel and return 0..1 device depth; out of range, no data or unsupported formats return
     // a negative value.
     CrimsonModMenuSampleFrameDepthFn sample_frame_depth;
+    int (*set_item_function_icon)(const char* mod_id, const char* tab_key, const char* item_key, CrimsonFunctionIcon icon);
 } CrimsonModMenuApiV1;
 
 #define CRIMSON_MOD_MENU_API_V1_BASE_SIZE ((uint32_t)offsetof(CrimsonModMenuApiV1, set_tab_actions))

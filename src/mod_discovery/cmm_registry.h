@@ -131,6 +131,7 @@ struct RestartSettingChange {
 struct ItemIcon {
     std::uint32_t width = 0, height = 0;
     std::vector<std::uint8_t> bgra_with_shadow;
+    CrimsonFunctionIcon function = CRIMSON_FUNCTION_ICON_NONE;
 };
 
 // 轮盘条目配置与运行时状态（跨页签重载保留，注销时清除）。
@@ -524,6 +525,10 @@ struct ActiveCustomPage {
     // on_enter 是否已调用
     // Whether on_enter has been called
     bool                         entered = false;
+    bool                         return_to_game = false;
+
+    bool UsesHostControls() const noexcept { return active && (flags & CRIMSON_PAGE_HOST_CONTROLS); }
+    bool UsesCustomCanvas() const noexcept { return active && !UsesHostControls(); }
 };
 
 // 屏幕上一个可见配置项的记录（虚拟 1080p 坐标）
@@ -609,7 +614,8 @@ public:
     // 从轮盘或菜单触发绑定到指定设置项的热键监听。
     // Trigger hotkey listeners bound to the specified setting item from the radial wheel or menu.
     bool TriggerItemHotkey(const std::string& mod_id, const std::string& tab_key, const std::string& item_key);
-    bool SetItemIcon(const std::string& mod_id, const std::string& tab, const std::string& item, const CrimsonItemIcon* icon);
+    bool SetItemIcon(const std::string& mod_id, const std::string& tab, const std::string& item, const CrimsonItemIcon* icon,
+                     CrimsonFunctionIcon function = CRIMSON_FUNCTION_ICON_NONE);
     // 图表数据保存在 ChartStore；仅当行高或图表存在性改变时增加版本。
     // Chart data lives in ChartStore; the revision increases only when the row height or chart presence changes.
     CrimsonToastHandle ShowToast(const std::string& mod_id, const CrimsonToast* toast);
