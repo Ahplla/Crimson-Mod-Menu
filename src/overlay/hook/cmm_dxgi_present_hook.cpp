@@ -68,7 +68,13 @@ Interface* TryUnwrapStreamlineNativeInterface(Interface* incoming) {
 // 捕获表与逐缓冲队列数组的容量上限
 // Capacity limits for the capture table and the per-back-buffer queue array
 constexpr std::size_t kMaxCapturedQueues = 8;
-constexpr std::size_t kMaxPresentQueues = 8;
+constexpr std::size_t kMaxPresentQueues = DXGI_MAX_SWAP_CHAIN_BUFFERS;
+
+struct ResizeQueues {
+    bool observed = false;
+    UINT count = 0;
+    std::array<Microsoft::WRL::ComPtr<ID3D12CommandQueue>, kMaxPresentQueues> buffers{};
+};
 
 // 单条交换链的捕获记录：app/native/hook 三个身份、输出窗口与 D3D12 命令队列（创建期队列或逐缓冲队列）
 // Capture record for one swap chain: app/native/hook identities, output window, and the D3D12 command queue(s)
@@ -84,30 +90,15 @@ struct CapturedD3D12Queue {
     // 帧生成代理底层真实交换链对应的 DIRECT 队列（用于后置合成，避免在游戏主队列上误操作底层后缓冲）
     // DIRECT command queue belonging to the frame-generation proxy's underlying real swap chain (used for post-FG compositing without touching its back buffers on the game queue)
     ID3D12CommandQueue* nativeCommandQueue = nullptr;
-    bool presentQueueOverrideObserved = false;
-    UINT presentQueueCount = 0;
-    std::array<ID3D12CommandQueue*, kMaxPresentQueues> presentQueues{};
+    ResizeQueues appResize;
+    ResizeQueues nativeResize;
+
+    ResizeQueues* ForChain(std::uintptr_t identity) {
+        if (!identity) return nullptr;
+        if (identity == appSwapChainIdentity || identity == hookSwapChainIdentity) return &appResize;
+        return identity == nativeSwapChainIdentity ? &nativeResize : nullptr;
+    }
 };
-
-// 释放并清空逐缓冲 present 队列数组
-// Release and clear the per-back-buffer present queue array
-void ReleaseCapturedPresentQueues(CapturedD3D12Queue* captured) {
-    if (!captured) return;
-    for (auto*& queue : captured->presentQueues) SafeRelease(&queue);
-    captured->presentQueueCount = 0;
-}
-
-// 用规范化 COM 身份令牌判断 incoming 是否匹配捕获记录中的任一交换链
-// Check via the canonical COM identity token whether `incoming` matches any swap chain in the record
-bool CapturedSwapChainMatches(const CapturedD3D12Queue& captured,
-                              IUnknown* incoming) {
-    if (!incoming) return false;
-    const std::uintptr_t identity = CanonicalComIdentityToken(incoming);
-    return identity != 0 &&
-        (captured.appSwapChainIdentity == identity ||
-         captured.nativeSwapChainIdentity == identity ||
-         captured.hookSwapChainIdentity == identity);
-}
 
 // 保护捕获表的互斥锁、环形槽位数组与下一个写入槽位下标
 // Mutex guarding the capture table, the ring-buffer slot array, and the next write slot index
@@ -115,72 +106,32 @@ std::mutex g_capturedD3D12QueueMutex;
 std::array<CapturedD3D12Queue, kMaxCapturedQueues> g_capturedD3D12Queues{};
 std::size_t g_nextCapturedD3D12QueueSlot = 0;
 
-// 为交换链挑选 present 队列：观察到逐缓冲覆盖时按当前后缓冲索引取队列，否则回退到创建期队列；返回前 AddRef
-// Pick the present queue: use the per-back-buffer queue at the current back-buffer index when observed, else fall back to the creation-time queue; AddRef before returning
-ID3D12CommandQueue* AcquireCapturedQueueForSwapChain(
-    const CapturedD3D12Queue& captured, IDXGISwapChain* swapChain) {
-    if (!swapChain) return nullptr;
-    ID3D12CommandQueue* queue = nullptr;
-    if (captured.presentQueueOverrideObserved) {
-        IDXGISwapChain3* swapChain3 = nullptr;
-        if (FAILED(swapChain->QueryInterface(
-                __uuidof(IDXGISwapChain3),
-                reinterpret_cast<void**>(&swapChain3))) ||
-            !swapChain3) {
-            return nullptr;
-        }
-        const UINT index = swapChain3->GetCurrentBackBufferIndex();
-        swapChain3->Release();
-        if (index >= captured.presentQueueCount ||
-            index >= captured.presentQueues.size()) {
-            return nullptr;
-        }
-        queue = captured.presentQueues[index];
-    } else {
-        queue = captured.commandQueue;
-    }
-    if (!queue || !QueueMatchesSwapChainDevice(swapChain, queue))
-        return nullptr;
-    queue->AddRef();
-    return queue;
-}
-
-// 先按交换链身份查找捕获的 present 队列；身份不可用时按输出窗口做“唯一命中”回退
-// Find the captured present queue by swap-chain identity first; fall back to a unique output-window match when identity is unavailable
+// 应用链与内部链的 ResizeBuffers1 队列相互独立。不能按窗口猜测队列。
+// Resolve the presenting chain by identity. A proxy can share its window with a different queue.
 ID3D12CommandQueue* FindCapturedPresentQueue(IDXGISwapChain* swapChain) {
     if (!swapChain) return nullptr;
-    const std::uintptr_t identity = CanonicalComIdentityToken(swapChain);
-    if (identity == 0) return nullptr;
-    std::unique_lock<std::mutex> lock(g_capturedD3D12QueueMutex,
-                                      std::try_to_lock);
-    if (!lock.owns_lock()) return nullptr;
-
-// 第一遍：按身份令牌精确匹配
-// Pass 1: exact match on the identity token
-    for (const CapturedD3D12Queue& captured : g_capturedD3D12Queues) {
-        if (captured.appSwapChainIdentity == identity ||
-            captured.nativeSwapChainIdentity == identity ||
-            captured.hookSwapChainIdentity == identity) {
-            return AcquireCapturedQueueForSwapChain(captured, swapChain);
+    const auto identity = CanonicalComIdentityToken(swapChain);
+    Microsoft::WRL::ComPtr<IDXGISwapChain3> chain3;
+    const UINT index = SUCCEEDED(swapChain->QueryInterface(IID_PPV_ARGS(&chain3))) && chain3
+        ? chain3->GetCurrentBackBufferIndex() : UINT_MAX;
+    Microsoft::WRL::ComPtr<ID3D12CommandQueue> queue;
+    {
+        std::unique_lock lock(g_capturedD3D12QueueMutex, std::try_to_lock);
+        if (!lock.owns_lock()) return nullptr;
+        for (auto& captured : g_capturedD3D12Queues) {
+            const auto* resize = captured.ForChain(identity);
+            if (!resize) continue;
+            if (resize->observed) {
+                if (index >= resize->count) return nullptr;
+                queue = resize->buffers[index];
+            } else {
+                queue = resize == &captured.nativeResize ? captured.nativeCommandQueue : captured.commandQueue;
+            }
+            break;
         }
     }
-    const HWND window = GetSwapChainWindow(swapChain);
-    ID3D12CommandQueue* uniqueFallback = nullptr;
-// 第二遍：按窗口回退，要求唯一命中，多候选则放弃
-// Pass 2: window-based fallback requiring a unique hit; ambiguous matches are rejected
-    for (const CapturedD3D12Queue& captured : g_capturedD3D12Queues) {
-        if (!window || captured.outputWindow != window) continue;
-        ID3D12CommandQueue* candidate =
-            AcquireCapturedQueueForSwapChain(captured, swapChain);
-        if (!candidate) continue;
-        if (uniqueFallback) {
-            candidate->Release();
-            uniqueFallback->Release();
-            return nullptr;
-        }
-        uniqueFallback = candidate;
-    }
-    return uniqueFallback;
+    if (!queue || !QueueMatchesSwapChainDevice(swapChain, queue.Get())) return nullptr;
+    return queue.Detach();
 }
 
 // 释放一条捕获记录持有的队列引用并清空该槽位
@@ -189,7 +140,6 @@ void ClearCapturedD3D12Queue(CapturedD3D12Queue* captured) {
     if (!captured) return;
     SafeRelease(&captured->commandQueue);
     SafeRelease(&captured->nativeCommandQueue);
-    ReleaseCapturedPresentQueues(captured);
     *captured = {};
 }
 
@@ -235,21 +185,17 @@ CapturedD3D12Queue* ClaimCapturedD3D12QueueSlotLocked(
     return destination;
 }
 
-// 写入 resize 后的逐缓冲队列（调用方持锁）：空集或无效集视为“无覆盖”，回退到创建期队列，而不是永远找不到队列
-// Store the per-back-buffer queues after a resize (caller holds the lock): an empty or invalid set means "no override" and falls back to the creation queue instead of finding no queue forever
-void StoreResizePresentQueuesLocked(
-    CapturedD3D12Queue* captured, bool valid, UINT bufferCount,
-    std::array<ID3D12CommandQueue*, kMaxPresentQueues>& verified) {
-    if (!captured) return;
-    ReleaseCapturedPresentQueues(captured);
-    valid = valid && bufferCount != 0 && bufferCount <= verified.size();
-    captured->presentQueueOverrideObserved = valid;
-    if (!valid) return;
-    captured->presentQueueCount = bufferCount;
-    for (UINT index = 0; index < bufferCount; ++index) {
-        captured->presentQueues[index] = verified[index];
-        verified[index] = nullptr;
+// 验证失败时保留“已替换”状态，避免回退到旧队列。
+// An invalid replacement must suppress submission until a valid resize or recapture.
+bool StoreResizePresentQueues(std::uintptr_t identity, ResizeQueues next) {
+    std::lock_guard lock(g_capturedD3D12QueueMutex);
+    for (auto& captured : g_capturedD3D12Queues) {
+        if (auto* state = captured.ForChain(identity)) {
+            std::swap(*state, next);
+            return true;
+        }
     }
+    return false;
 }
 
 // 判断输出窗口是否属于某条已捕获的 D3D12 游戏交换链；拿不到锁时保守返回 false
@@ -572,11 +518,7 @@ CreateDxgiFactory2Fn g_originalCreateStreamlineDxgiFactory2 = nullptr;
                 capture.appSwapChainIdentity != swapChainIdentity) {
                 isNativePostFgSwapChain = true;
                 pairedAppIdentity = capture.appSwapChainIdentity;
-                if (capture.nativeCommandQueue &&
-                    QueueMatchesSwapChainDevice(swapChain, capture.nativeCommandQueue)) {
-                    pairedNativeQueue = capture.nativeCommandQueue;
-                    pairedNativeQueue->AddRef();
-                }
+                if (!capture.nativeCommandQueue && !capture.nativeResize.observed) return;
                 break;
             }
             if (capture.outputWindow == gameWindow && capture.appSwapChainIdentity != 0) {
@@ -605,7 +547,6 @@ CreateDxgiFactory2Fn g_originalCreateStreamlineDxgiFactory2 = nullptr;
     // 帧生成底层真实交换链呈现路径：只做轻量 D3D12 纹理合成，不运行 g_prepareCb、模组回调或帧率统计
     // Frame-generation underlying real swap-chain present path: lightweight D3D12 texture composite only, never running g_prepareCb, mod callbacks or frame stats
     if (isNativePostFgSwapChain) {
-        if (!pairedNativeQueue) return;
         g_postFgNativeSwapChainIdentity.store(swapChainIdentity, std::memory_order_release);
         g_postFgNativePresentTick.store(GetTickCount64(), std::memory_order_release);
         // 每出现一次真实交换链呈现就 +1，应用链呈现时结算成一个区间内的显示次数
@@ -635,6 +576,8 @@ CreateDxgiFactory2Fn g_originalCreateStreamlineDxgiFactory2 = nullptr;
             }
         }
         if (!g_postFgOverlayReady.load(std::memory_order_acquire)) return;
+        pairedNativeQueue = FindCapturedPresentQueue(swapChain);
+        if (!pairedNativeQueue) return;
         if (!g_backend.CanSubmitOn(swapChain)) {
             const bool hintValid =
                 g_presentColorSpaceHintValid.load(std::memory_order_acquire) != 0 &&
@@ -762,6 +705,7 @@ CreateDxgiFactory2Fn g_originalCreateStreamlineDxgiFactory2 = nullptr;
 
     g_postFgOverlayReady.store(false, std::memory_order_release);
     ID3D12CommandQueue* frameQueue = FindCapturedPresentQueue(swapChain);
+    if (!frameQueue && g_backend.IsD3D12() && g_backend.CanSubmitOn(swapChain)) return;
 
     if (!g_backend.CanSubmitOn(swapChain)) {
         const bool hintValid =
@@ -947,9 +891,10 @@ bool TryReleasePresentRendererBeforeResize(IDXGISwapChain* swapChain) {
 // After ResizeBuffers1 succeeds, capture the per-back-buffer present queues: QI each to ID3D12CommandQueue, unwrap Streamline, verify DIRECT type and device match
 void CaptureResizePresentQueues(IDXGISwapChain3* swapChain, UINT bufferCount,
                                 IUnknown* const* presentQueues) {
-    if (!swapChain || !presentQueues || bufferCount == 0) return;
-    std::array<ID3D12CommandQueue*, kMaxPresentQueues> verified{};
-    bool valid = bufferCount <= verified.size();
+    if (!swapChain) return;
+    ResizeQueues next;
+    next.observed = true;
+    bool valid = presentQueues && bufferCount && bufferCount <= next.buffers.size();
     // 逐个校验 present 队列，任一失败则整组作废
     // Validate each present queue; any failure invalidates the whole set
     for (UINT index = 0; valid && index < bufferCount; ++index) {
@@ -973,44 +918,18 @@ void CaptureResizePresentQueues(IDXGISwapChain3* swapChain, UINT bufferCount,
             valid = false;
             break;
         }
-        verified[index] = queue;
+        next.buffers[index].Attach(queue);
     }
-    if (!valid) {
-        for (auto*& queue : verified) SafeRelease(&queue);
-    }
-
-    bool matched = false;
-    {
-        std::lock_guard<std::mutex> lock(g_capturedD3D12QueueMutex);
-        for (CapturedD3D12Queue& captured : g_capturedD3D12Queues) {
-            if (!CapturedSwapChainMatches(captured, swapChain)) continue;
-            matched = true;
-            StoreResizePresentQueuesLocked(&captured, valid, bufferCount,
-                                           verified);
-            break;
-        }
-    }
-    for (auto*& queue : verified) SafeRelease(&queue);
-    if (matched) {
-        LogInfo("resize_buffers1_present_queues=%s; requested_count=%u; "
-                "captured_count=%u; fallback_to_creation_queue=%d",
-                valid ? "updated" : "unusable", bufferCount,
-                valid ? bufferCount : 0u, valid ? 0 : 1);
+    if (valid) next.count = bufferCount;
+    else next.buffers = {};
+    if (StoreResizePresentQueues(CanonicalComIdentityToken(swapChain), std::move(next))) {
+        LogInfo("resize_buffers1_present_queues=%s; requested_count=%u; captured_count=%u; skip_submit=%d",
+                valid ? "updated" : "unusable", bufferCount, valid ? bufferCount : 0u, valid ? 0 : 1);
     }
 }
 
-// 普通 ResizeBuffers 成功后，D3D12 交换链回到创建期队列：清除 ResizeBuffers1 留下的逐缓冲覆盖
-// After a successful plain ResizeBuffers a D3D12 swap chain is back on its creation queue: drop the per-back-buffer override left by ResizeBuffers1
 void ResetResizePresentQueues(IDXGISwapChain* swapChain) {
-    if (!swapChain) return;
-    std::array<ID3D12CommandQueue*, kMaxPresentQueues> none{};
-    std::lock_guard<std::mutex> lock(g_capturedD3D12QueueMutex);
-    for (CapturedD3D12Queue& captured : g_capturedD3D12Queues) {
-        if (!CapturedSwapChainMatches(captured, swapChain)) continue;
-        if (captured.presentQueueOverrideObserved)
-            StoreResizePresentQueuesLocked(&captured, false, 0, none);
-        break;
-    }
+    if (swapChain) StoreResizePresentQueues(CanonicalComIdentityToken(swapChain), {});
 }
 
 // IDXGISwapChain::ResizeBuffers 钩子：调用前后维护非阻塞 resize 状态机
@@ -1059,7 +978,7 @@ HRESULT STDMETHODCALLTYPE ResizeBuffers1Hook(DxgiResizeBuffers1Fn original,
         ? original(swapChain, bufferCount, width, height, format, flags,
                    nodeMasks, presentQueues)
         : E_FAIL;
-    if (SUCCEEDED(result) && presentQueues && bufferCount != 0) {
+    if (SUCCEEDED(result) && presentQueues) {
         CaptureResizePresentQueues(swapChain, bufferCount, presentQueues);
     }
     StorePresentResizeResult(tracked, result);
@@ -1266,10 +1185,7 @@ bool CapturePresentSwapChain(IUnknown* device, IDXGISwapChain* swapChain,
         CapturedD3D12Queue* destination = ClaimCapturedD3D12QueueSlotLocked(
             appSwapChainIdentity, nativeSwapChainIdentity,
             hookSwapChainIdentity, captureWindow);
-        SafeRelease(&destination->commandQueue);
-        SafeRelease(&destination->nativeCommandQueue);
-        ReleaseCapturedPresentQueues(destination);
-        destination->presentQueueOverrideObserved = false;
+        ClearCapturedD3D12Queue(destination);
         destination->appSwapChain = swapChain;
         destination->nativeSwapChain = effectiveNativeSwapChain;
         destination->hookSwapChain = hookSwapChain;
@@ -1891,10 +1807,7 @@ bool DxgiPresentHookEngine::Stop() {
     {
         std::lock_guard<std::mutex> lock(g_capturedD3D12QueueMutex);
         for (CapturedD3D12Queue& captured : g_capturedD3D12Queues) {
-            SafeRelease(&captured.commandQueue);
-            SafeRelease(&captured.nativeCommandQueue);
-            ReleaseCapturedPresentQueues(&captured);
-            captured = {};
+            ClearCapturedD3D12Queue(&captured);
         }
     }
 
@@ -1978,15 +1891,35 @@ std::size_t CountCapturedSwapChainsForWindow(HWND outputWindow) {
 // Test entry: simulate ResizeBuffers1 storing per-back-buffer queues (null queue placeholders)
 void StoreResizePresentQueues(std::uintptr_t identity, bool valid,
                               unsigned bufferCount) {
-    std::array<ID3D12CommandQueue*, kMaxPresentQueues> verified{};
-    std::lock_guard<std::mutex> lock(g_capturedD3D12QueueMutex);
-    for (CapturedD3D12Queue& captured : g_capturedD3D12Queues) {
-        if (identity == 0 || captured.appSwapChainIdentity != identity)
-            continue;
-        StoreResizePresentQueuesLocked(&captured, valid, bufferCount,
-                                       verified);
-        return;
+    ResizeQueues next;
+    next.observed = true;
+    if (valid && bufferCount <= next.buffers.size()) next.count = bufferCount;
+    cmm::hook::StoreResizePresentQueues(identity, std::move(next));
+}
+
+bool CheckNativeQueue(IDXGISwapChain3* chain, ID3D12CommandQueue* initial,
+                      IUnknown* const* queues, ID3D12CommandQueue* expected) {
+    const auto identity = CanonicalComIdentityToken(chain);
+    ResetCapturedSwapChains();
+    {
+        std::lock_guard lock(g_capturedD3D12QueueMutex);
+        auto& pair = g_capturedD3D12Queues[0];
+        pair.appSwapChainIdentity = 1;
+        pair.nativeSwapChainIdentity = identity;
+        pair.nativeCommandQueue = initial;
+        initial->AddRef();
     }
+    CaptureResizePresentQueues(chain, 2, queues);
+    StoreResizePresentQueues(1, false, 2);
+    auto* selected = FindCapturedPresentQueue(chain);
+    const bool matches = selected == expected;
+    SafeRelease(&selected);
+    ResetResizePresentQueues(chain);
+    selected = FindCapturedPresentQueue(chain);
+    const bool restored = selected == initial;
+    SafeRelease(&selected);
+    ResetCapturedSwapChains();
+    return matches && restored;
 }
 
 // 测试入口：读取记录当前使用的队列来源
@@ -1995,7 +1928,7 @@ int CapturedPresentQueueOverride(std::uintptr_t identity) {
     std::lock_guard<std::mutex> lock(g_capturedD3D12QueueMutex);
     for (const CapturedD3D12Queue& captured : g_capturedD3D12Queues) {
         if (identity != 0 && captured.appSwapChainIdentity == identity)
-            return captured.presentQueueOverrideObserved ? 1 : 0;
+            return !captured.appResize.observed ? 0 : (captured.appResize.count ? 1 : 2);
     }
     return -1;
 }
