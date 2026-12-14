@@ -135,13 +135,15 @@ bool ParseBoolValue(std::string_view v, bool fallback) {
 
 // 校验按键绑定字符串：必须能解析且手柄标志匹配，否则返回 fallback
 // Validate a key-binding string: it must parse and match the expected gamepad flag, otherwise return fallback
-std::string SanitizeKeyBinding(std::string_view raw, bool expectGamepad, const char* fallback) {
+std::string SanitizeKeyBinding(std::string_view raw, bool expectGamepad, const char* fallback, const char** source = nullptr) {
     const std::string t = TrimUtf8(raw);
+    if (source) *source = "ini";
     if (t.empty()) return {};
     crimson::Binding b{};
     if (crimson::ParseBinding(t, b, expectGamepad)) {
         return crimson::SerializeBinding(b);
     }
+    if (source) *source = "invalid_fallback";
     return fallback;
 }
 
@@ -328,10 +330,10 @@ HostConfig HostConfigStore::Load() {
                 }
             }
             if (TryGetConfigValue(doc.value, "Input", "ToggleKey", &val)) {
-                loaded.toggle_key = SanitizeKeyBinding(val, false, "F5");
+                loaded.toggle_key = SanitizeKeyBinding(val, false, "F5", &loaded.toggle_source);
             }
             if (TryGetConfigValue(doc.value, "Input", "GamepadToggle", &val)) {
-                loaded.gamepad_toggle = SanitizeKeyBinding(val, true, "Back,LeftShoulder");
+                loaded.gamepad_toggle = SanitizeKeyBinding(val, true, "Back,LeftShoulder", &loaded.pad_source);
             }
             if (TryGetConfigValue(doc.value, "Radial", "Enabled", &val)) {
                 loaded.radial_enabled = ParseBoolValue(val, true);
@@ -378,6 +380,8 @@ HostConfig HostConfigStore::Load() {
             if (TryGetConfigValue(doc.value, "General", "AutoSave", &val)) {
                 loaded.auto_save = ParseBoolValue(val, false);
             }
+            if (TryGetConfigValue(doc.value, "Diagnostics", "ToggleProbe", &val))
+                loaded.toggle_probe = ParseBoolValue(val, false);
             if (TryGetConfigValue(doc.value, "Diagnostics", "Logging", &val)) {
                 loaded.logging_enabled = ParseBoolValue(val, true);
             }

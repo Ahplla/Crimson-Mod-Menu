@@ -39,14 +39,15 @@ bool Overlay::BlocksModHotkeys() const {
 
 // 打开菜单：置位标志并同步通知输入与渲染器
 // Open the menu: set the flag and notify the input and renderer subsystems
-void Overlay::Open() {
+void Overlay::Open(trace::Attempt attempt) {
+    trace::Opened(attempt);
     m_openRequested.store(false, std::memory_order_release);
     m_lastToggleTick = GetTickCount64();
     m_isClosing.store(false, std::memory_order_release);
     m_isOpen.store(true, std::memory_order_release);
     OverlayInput::Instance().SetMenuOpen(true);
     OverlayRenderer::Instance().NotifyOpened();
-    LogInfo("Present Mod Menu opened");
+    LogInfo("%s Mod Menu opened", UsesComposition() ? "DirectComposition" : "Present");
 }
 
 // 开始关闭菜单：淡出完成前继续隔离输入，结束后由关闭键守卫吞掉剩余 Esc 周期。
@@ -55,9 +56,10 @@ void Overlay::Close() {
     const bool wasOpen = m_isOpen.exchange(false, std::memory_order_acq_rel);
     m_lastToggleTick = GetTickCount64();
     if (wasOpen) {
+        trace::Finish(trace::pending.load(), "closed_before_submit");
         m_isClosing.store(true, std::memory_order_release);
         OverlayRenderer::Instance().NotifyClosing();
-        LogInfo("Present Mod Menu closing");
+        LogInfo("%s Mod Menu closing", UsesComposition() ? "DirectComposition" : "Present");
     }
 }
 
@@ -66,7 +68,7 @@ void Overlay::Close() {
 void Overlay::FinishClose() {
     m_isClosing.store(false, std::memory_order_release);
     OverlayInput::Instance().SetMenuOpen(IsOpen() || IsRadialVisible() || ModRegistry::Instance().GetActiveDialog() != nullptr || OverlayRenderer::Instance().Controller().HasDialogVisual());
-    LogInfo("Present Mod Menu closed");
+    LogInfo("%s Mod Menu closed", UsesComposition() ? "DirectComposition" : "Present");
 }
 
 // 切换菜单开关；250ms 内的重复触发会被忽略（防抖）
@@ -166,6 +168,14 @@ void Overlay::WorkerLoop() {
             FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_FILE_NAME);
     }
 
+    trace::Monitor monitor;
+    const auto initial = HostConfigStore::Instance().GetSnapshot();
+    const auto probeUntil = GetTickCount64() + (initial.toggle_probe ? 180000 : 0);
+    LogInfo("OverlayConfig: backend=%s key=%s pad=%s key_source=%s pad_source=%s probe_seconds=%d build=%s %s",
+            UsesComposition() ? "DirectComposition" : "Present", initial.toggle_key.c_str(),
+            initial.gamepad_toggle.c_str(), initial.toggle_source, initial.pad_source,
+            initial.toggle_probe ? 180 : 0, __DATE__, __TIME__);
+    ULONGLONG nextProbe = 0;
     ULONGLONG nextCompositionTick = GetTickCount64();
     for (;;) {
         HANDLE waitHandles[3] = {m_stopEvent};
@@ -178,7 +188,7 @@ void Overlay::WorkerLoop() {
         const DWORD frameWait = nextCompositionTick > now ? static_cast<DWORD>(nextCompositionTick - now) : 0;
         const DWORD waitRes = UsesComposition()
             ? DcompBackend::WaitForWorkerEvents(handleCount, waitHandles, frameWait)
-            : WaitForMultipleObjects(handleCount, waitHandles, FALSE, 250);
+            : WaitForMultipleObjects(handleCount, waitHandles, FALSE, now < probeUntil ? 32 : 250);
         ModuleInventoryTick();
         if (waitRes == WAIT_OBJECT_0) {
             break;
@@ -204,16 +214,28 @@ void Overlay::WorkerLoop() {
             const ULONGLONG start = GetTickCount64();
             if (start >= nextCompositionTick) {
                 nextCompositionTick = start + 16;
+                ++trace::compositionTicks;
                 m_composition.Tick();
             }
         }
         OverlayInput::Instance().PollLateLoadedInputHooks();
         HWND captured = UsesComposition() ? m_composition.GameWindow() : hook::DxgiPresentHookEngine::Instance().GetCapturedGameWindow();
+        auto& input = OverlayInput::Instance();
+        monitor.Update(UsesComposition(), GetGameSessionState() == GameSessionState::Playing,
+                       captured, input.GetAttachedWindow());
+        if (now < probeUntil && now >= nextProbe) {
+            nextProbe = now + 30;
+            HWND candidate = GetForegroundWindow();
+            DWORD pid = 0;
+            if (candidate) GetWindowThreadProcessId(candidate, &pid);
+            input.ProbeToggle(pid == GetCurrentProcessId() ? candidate : nullptr);
+        }
         if (UsesComposition() || (captured && IsWindow(captured))) {
             m_gameWindow.store(captured, std::memory_order_release);
         }
     }
 
+    trace::Flush();
     if (UsesComposition()) m_composition.Release();
     if (dirWatch != INVALID_HANDLE_VALUE) {
         FindCloseChangeNotification(dirWatch);
@@ -236,6 +258,8 @@ bool Overlay::Start(HMODULE selfModule) {
     // 每帧准备回调：附加输入、消费待处理动作，返回 true 表示本帧需要绘制菜单
     // Per-frame prepare callback: attaches input, consumes pending actions, returns true when the menu should be drawn this frame
     hook::PresentFramePrepareCallback prepareCb = [this](HWND gameHwnd) -> bool {
+        ++trace::prepares;
+        trace::preparing = gameHwnd;
         if (m_stopping.load(std::memory_order_acquire)) return false;
         // 性能诊断采样：关闭时只读一次原子量，不做任何统计
         // Performance diagnostics sampling: a disabled run performs one atomic read and no sampling
@@ -253,9 +277,10 @@ bool Overlay::Start(HMODULE selfModule) {
         }
         // 仅当可见游戏窗口已附加且交换链钩子可呈现时才允许打开菜单，防止启动过早打开导致输入被吞而菜单无法绘制
         // Allow opening only after a visible game window is attached and swap-chain hooks can render, preventing early-boot opens from swallowing input without rendering
-        const bool readyToOpen = gameHwnd && IsWindow(gameHwnd) && IsWindowVisible(gameHwnd) && !IsIconic(gameHwnd) &&
-            (UsesComposition() || hook::DxgiPresentHookEngine::Instance().IsSwapChainHooked()) &&
-            OverlayInput::Instance().GetAttachedWindow() == gameHwnd;
+        const auto blocker = trace::Blocker(gameHwnd && IsWindow(gameHwnd), IsWindowVisible(gameHwnd),
+            IsIconic(gameHwnd), UsesComposition() || hook::DxgiPresentHookEngine::Instance().IsSwapChainHooked(),
+            OverlayInput::Instance().GetAttachedWindow() == gameHwnd);
+        const bool readyToOpen = !blocker;
         if (readyToOpen && m_openRequested.exchange(false, std::memory_order_acq_rel) && !IsOpen()) Open();
         PrepareDialogs();
         OverlayInput::Instance().UpdateFrame();
@@ -276,14 +301,22 @@ bool Overlay::Start(HMODULE selfModule) {
                     m_radialPromptDisappearTick = readyToOpen ? now : 0;
                 }
             } else {
-                const auto acts = OverlayInput::Instance().ConsumePendingActions();
-                if (readyToOpen) {
-                    for (OverlayAction a : acts) {
+                trace::Batch attempts;
+                const auto acts = OverlayInput::Instance().ConsumePendingActions(&attempts);
+                bool handled = false;
+                for (size_t n = 0; n < acts.size(); ++n) {
+                    const auto a = acts[n];
+                    if (blocker || handled) {
+                        trace::Result(attempts[n], blocker ? blocker : "earlier_action");
+                    } else {
                         // 关闭后 200ms 内忽略残余 ToggleOpen，防止刚关又弹回。
                         // Ignore residual ToggleOpen within 200 ms after closing to prevent close-then-reopen bounce.
-                        if (a == OverlayAction::ToggleOpen && (now - m_lastToggleTick >= 200)) {
-                            Open();
-                            break;
+                        if (a == OverlayAction::ToggleOpen) {
+                            if (now - m_lastToggleTick < 200) trace::Result(attempts[n], "close_guard");
+                            else {
+                                Open(attempts[n]);
+                                handled = true;
+                            }
                         }
                         // 轮盘只在完整菜单关闭、游戏窗口在前台时由触发键长按打开（前台已在输入采样中检查）。
                         // The radial opens from holding its trigger only while the full menu is closed and the game is foreground (checked during input sampling).
@@ -293,7 +326,7 @@ bool Overlay::Start(HMODULE selfModule) {
                             m_radialPromptDisappearTick = 0;
                             m_radialOpenHold.Cancel();
                             m_radialOpenHold.Update(true, true, now, 300);
-                            break;
+                            handled = true;
                         }
                     }
                 }
@@ -326,6 +359,8 @@ bool Overlay::Start(HMODULE selfModule) {
         }
         // 只要菜单打开、正在播放关闭淡出动画，或有已启用的游戏叠加层，就需要进入渲染管线
         // Enter the render pipeline whenever the menu is open, fading out, or any game overlay layer is enabled
+        ++trace::prepared;
+        trace::lastPrepare = GetTickCount64();
         return IsOpen() || IsClosing() || IsRadialVisible() || m_radialHoldPending || m_radialPromptAlpha > 0.001f || ModRegistry::Instance().HasToastWork() || ModRegistry::Instance().HasEnabledOverlayLayers() || ModRegistry::Instance().HasDialogWork() || OverlayRenderer::Instance().Controller().HasDialogVisual();
     };
 
@@ -364,7 +399,9 @@ bool Overlay::Start(HMODULE selfModule) {
         // 若菜单处于打开或关闭淡出状态，在最上层绘制模组菜单 UI
         // If the menu is open or fading out, render the Mod Menu UI on the topmost layer
         if (IsOpen() || IsClosing()) {
+            const auto attempt = trace::pending.load();
             const bool keep = OverlayRenderer::Instance().RenderFrame(dc, width, height, lang);
+            if (keep && IsOpen()) trace::Drawn(attempt);
             if (OverlayRenderer::Instance().Controller().ConsumeRadialReturnRequest()) {
                 Close();
                 OpenRadial();

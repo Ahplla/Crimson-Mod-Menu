@@ -2,6 +2,7 @@
 // DXGI Present 钩子引擎实现：钩住 factory 导出与 swap chain vtable，捕获游戏交换链并在 Present 时渲染叠加层
 // DXGI Present hook engine: hooks factory exports and swap-chain vtables, captures the game swap chain, and renders the overlay during Present
 #include "cmm_dxgi_present_hook.h"
+#include "../cmm_overlay_trace.h"
 #include "cmm_function_hooks.h"
 #include "cmm_method_hook_pool.h"
 #include "../../core/cmm_log.h"
@@ -517,7 +518,7 @@ CreateDxgiFactory2Fn g_originalCreateStreamlineDxgiFactory2 = nullptr;
 // ===== Core Present rendering and non-blocking resize-state upkeep =====
 // 在游戏 Present 之前渲染叠加层：按需绑定后端（D3D12 优先、D3D11 回退）并提交渲染
 // Render the overlay before the game's Present: bind the backend on demand (D3D12 first, D3D11 fallback) and submit
- void RenderPresentOverlay(IDXGISwapChain* swapChain, UINT flags) {
+ void RenderPresentOverlay(IDXGISwapChain* swapChain, UINT flags, trace::Tick& submitted) {
     if (!swapChain || (flags & DXGI_PRESENT_TEST) != 0 ||
         !IsRuntimeHooksActive() ||
         g_resizeInProgress.load(std::memory_order_acquire) != 0) {
@@ -544,7 +545,11 @@ CreateDxgiFactory2Fn g_originalCreateStreamlineDxgiFactory2 = nullptr;
     }
 
     const HWND gameWindow = g_overlayGameWindow.load(std::memory_order_acquire);
-    if (!gameWindow || swapChainWindow != gameWindow) return;
+    trace::presented = swapChainWindow;
+    if (!gameWindow || swapChainWindow != gameWindow) {
+        ++trace::wrongChain;
+        return;
+    }
 
     // 识别交换链角色：应用边界交换链执行输入准备与 D2D 绘制；若存在独立的帧生成底层真实交换链，则在真实呈现边界上将共享叠加层纹理合成到每一帧（真实帧与插帧），彻底消除帧生成插帧时的 UI 闪烁
     // Classify swap-chain role: the application-boundary swap chain runs input preparation and D2D drawing; when a distinct frame-generation underlying real swap chain is present, composite the shared overlay texture on its present boundary onto every frame (real and generated) to eliminate FG UI flicker
@@ -587,7 +592,10 @@ CreateDxgiFactory2Fn g_originalCreateStreamlineDxgiFactory2 = nullptr;
                 }
             }
         }
-        if (!isNativePostFgSwapChain && hasWindowCapture && !matchedAppChain) return;
+        if (!isNativePostFgSwapChain && hasWindowCapture && !matchedAppChain) {
+            ++trace::wrongChain;
+            return;
+        }
     }
     struct ReleasePairedQueue {
         ID3D12CommandQueue*& q;
@@ -597,6 +605,7 @@ CreateDxgiFactory2Fn g_originalCreateStreamlineDxgiFactory2 = nullptr;
     // 帧生成底层真实交换链呈现路径：只做轻量 D3D12 纹理合成，不运行 g_prepareCb、模组回调或帧率统计
     // Frame-generation underlying real swap-chain present path: lightweight D3D12 texture composite only, never running g_prepareCb, mod callbacks or frame stats
     if (isNativePostFgSwapChain) {
+        ++trace::native;
         if (!pairedNativeQueue) return;
         g_postFgNativeSwapChainIdentity.store(swapChainIdentity, std::memory_order_release);
         g_postFgNativePresentTick.store(GetTickCount64(), std::memory_order_release);
@@ -633,10 +642,13 @@ CreateDxgiFactory2Fn g_originalCreateStreamlineDxgiFactory2 = nullptr;
                 g_presentColorSpaceHint.load(std::memory_order_acquire));
             pairedNativeQueue->AddRef();
             if (!g_backend.BindD3D12(swapChain, pairedNativeQueue, hintCs, hintValid)) {
+                trace::Failed("native_bind");
                 return;
             }
         }
+        const auto id = trace::postFg.load();
         const auto res = g_backend.SubmitPreparedOverlay(swapChain, pairedNativeQueue);
+        if (trace::Submitted(id, res.submitted, "post_fg_submit")) submitted = id;
         if (res.swapChainChanged || g_backend.IsGpuSubmitFailed()) {
             g_postFgOverlayReady.store(false, std::memory_order_release);
             RequestPresentRebind();
@@ -656,7 +668,10 @@ CreateDxgiFactory2Fn g_originalCreateStreamlineDxgiFactory2 = nullptr;
     }
 
     std::unique_lock<std::mutex> lock(g_overlayRenderMutex, std::try_to_lock);
-    if (!lock.owns_lock()) return;
+    if (!lock.owns_lock()) {
+        trace::Failed("render_busy");
+        return;
+    }
     // 只有通过窗口与代理筛选的呈现入口才发布帧信息；回调读取的是同一完整快照。
     // Only a present passing window and proxy filters publishes frame data; callbacks read one coherent snapshot.
     LARGE_INTEGER presentTime{}, frequency{};
@@ -720,12 +735,16 @@ CreateDxgiFactory2Fn g_originalCreateStreamlineDxgiFactory2 = nullptr;
                 g_presentColorSpaceHint.load(std::memory_order_acquire));
             pairedNativeQueue->AddRef();
             if (!g_backend.BindD3D12(pairedNativeSwapChain, pairedNativeQueue, hintCs, hintValid)) {
+                trace::Failed("post_fg_bind");
                 g_postFgOverlayReady.store(false, std::memory_order_release);
                 g_rendererRetryAfterTick.store(now + 1000, std::memory_order_relaxed);
                 return;
             }
         }
+        const auto id = trace::pending.load();
         const auto res = g_backend.RenderOverlayOnly(g_selfModule, g_renderCb);
+        if (res.submitted) trace::postFg = id;
+        else trace::Failed("post_fg_prepare");
         if (g_backend.IsGpuSubmitFailed()) {
             g_postFgOverlayReady.store(false, std::memory_order_release);
             RequestPresentRebind();
@@ -764,6 +783,7 @@ CreateDxgiFactory2Fn g_originalCreateStreamlineDxgiFactory2 = nullptr;
 // 两种后端都绑定失败：冷却 1000ms 后再试，避免逐帧重试
 // Both backends failed to bind: cool down for 1000ms before retrying to avoid per-frame retries
         if (!bound) {
+            trace::Failed("bind_d3d");
             SafeRelease(&frameQueue);
             g_rendererRetryAfterTick.store(now + 1000,
                                            std::memory_order_relaxed);
@@ -771,8 +791,10 @@ CreateDxgiFactory2Fn g_originalCreateStreamlineDxgiFactory2 = nullptr;
         }
     }
 
+    const auto id = trace::pending.load();
     const auto res = g_backend.RenderAndSubmit(swapChain, frameQueue,
                                                g_selfModule, g_renderCb);
+    if (trace::Submitted(id, res.submitted, "present_submit")) submitted = id;
     SafeRelease(&frameQueue);
 
     if (res.swapChainChanged || g_backend.IsGpuSubmitFailed()) {
@@ -795,8 +817,14 @@ CreateDxgiFactory2Fn g_originalCreateStreamlineDxgiFactory2 = nullptr;
 template <typename Fn, typename SwapChain, typename... Extra>
 HRESULT CallPresentWithOverlay(Fn original, SwapChain* swapChain, UINT syncInterval, UINT flags, Extra... extra) {
     const auto identity = swapChain ? CanonicalComIdentityToken(swapChain) : 0;
+    if constexpr (sizeof...(Extra) == 0) ++trace::present;
+    else ++trace::present1;
+    if (flags & DXGI_PRESENT_TEST) ++trace::tests;
+    else trace::lastPresent = GetTickCount64();
+    if (g_resizeInProgress.load(std::memory_order_acquire)) ++trace::resizing;
     if (g_presentHookDepth >= 4 ||
         (identity != 0 && identity == g_activePresentSwapChainIdentity)) {
+        ++trace::recursive;
         return original ? original(swapChain, syncInterval, flags, extra...) : E_FAIL;
     }
     const auto previousIdentity = g_activePresentSwapChainIdentity;
@@ -809,8 +837,9 @@ HRESULT CallPresentWithOverlay(Fn original, SwapChain* swapChain, UINT syncInter
             g_activePresentSwapChainIdentity = prev;
         }
     } resetPresent{previousIdentity};
+    trace::Tick submitted = 0;
     if ((flags & DXGI_PRESENT_TEST) == 0) {
-        try { RenderPresentOverlay(swapChain, flags); } catch (...) {}
+        try { RenderPresentOverlay(swapChain, flags, submitted); } catch (...) { trace::Exception("present_overlay"); }
     }
     // 仅当当前交换链尚未具备完整可绘制钩子或切换到新交换链时才补装，避免已就绪后每秒冻结全部线程重试可选入口（防止干扰帧生成异步呈现线程）
     // Complete hooks only when drawable hooks are still missing or the swap chain changed, avoiding per-second thread freezes retrying optional entries on frame-generation wrapper swap chains
@@ -840,7 +869,9 @@ HRESULT CallPresentWithOverlay(Fn original, SwapChain* swapChain, UINT syncInter
             }
         }
     }
-    return original ? original(swapChain, syncInterval, flags, extra...) : E_FAIL;
+    const HRESULT result = original ? original(swapChain, syncInterval, flags, extra...) : E_FAIL;
+    if (submitted) trace::Record("MenuFirstFrame: id=%llu present_hr=0x%08lx", submitted, result);
+    return result;
 }
 
 // 各入口独立记录在途调用，原函数由对应池槽传入。

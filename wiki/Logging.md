@@ -82,8 +82,18 @@ log_mod_message enqueues formatted lines onto a bounded background writer so ren
 
 With [Diagnostics Performance](Configuration.md) enabled, the host appends diag_window, diag_usage, and diag_overlay metrics to its session log in Bin64\CrimsonModMenu\CrimsonModMenu, alongside CrimsonModMenu-crash.log when an unhandled fault occurs.
 
+## Overlay diagnostics
+
+Use the session for the game executable. Check OverlayConfig for the selected renderer, keyboard shortcut, controller combination and any fallback from invalid settings. ToggleBinding records changes to the effective virtual key, modifiers and controller mask. With logging enabled, follow the same id through ToggleInput, ToggleAction and MenuFirstFrame. The trace uses a bounded queue. Its tick_ms field records when each event occurred. OverlayTrace reports lost events.
+
+- A queued action may be rejected if the window is hidden, minimized or detached, or the swap chain is unavailable. A routed_to_ui result sends the action to the active UI.
+- A drawn frame still needs a successful submission. Check present_submit or post_fg_submit and the return code of the game presentation, or dcomp_commit for DirectComposition. These events cannot establish that the frame was visible.
+- OverlayHealth reports cumulative counts and window changes. Compare Present calls, frame preparation and input polls. The worker warns after 15 seconds of sustained input unavailability during play and after five seconds without the first menu submission. It shares the worker with DirectComposition, so a blocked worker can also delay diagnostics.
+
+For an unresponsive shortcut, close the game and set Logging=true and ToggleProbe=true in the existing [Diagnostics] section of CrimsonModMenu.ini. Restart, focus the game and try the configured shortcut during the first three minutes. The worker samples the keyboard binding and first connected controller independently of frame preparation. ToggleProbe only observes the configured shortcuts and never opens the menu. Brief taps can fall between samples. Remove ToggleProbe or set it to false after collecting the log. Each restart with the option enabled starts another sampling period.
+
 ## Session module inventory
 
-Every session records the loaded module inventory directly in its session log, as ModuleInventory and LoadedModule entries. The snapshot row names the game executable, the install path, the game file version, the process identifier, and the module count. One LoadedModule row follows for each loaded DLL, ASI, and EXE with its name, full path, kind, image base, and image size. Windows loader notifications then append later module loads and reloads with UTC timestamps and loader flags. No separate inventory file exists, so the managed folder holds only the session logs, the crash reports, and the configuration.
+Every session records the loaded module inventory directly in its session log, as ModuleInventory and LoadedModule entries. The snapshot row names the game executable, the install path, the game file version, the process identifier, and the module count. One LoadedModule row follows for each loaded DLL, ASI, EXE, and ADDON64 with its name, full path, kind, image base, and image size. Windows loader notifications then append later module loads and reloads with UTC timestamps and loader flags. No separate inventory file exists, so the managed folder holds only the session logs, the crash reports, and the configuration.
 
 The Diagnostics tab no longer lists a separate inventory path because the records live in the session log shown there. Export support logs includes that log with the host and mod session logs. The inventory writer uses its own background thread, so a loader notification never calls the asynchronous logger from inside the loader callback.

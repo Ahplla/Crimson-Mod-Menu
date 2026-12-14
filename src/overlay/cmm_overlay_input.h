@@ -9,6 +9,7 @@
 
 #include <atomic>
 #include <array>
+#include "cmm_overlay_trace.h"
 #include <cstdint>
 #include <mutex>
 #include <string>
@@ -263,7 +264,8 @@ public:
 
     // 取出并清空本帧累积的待处理动作队列
     // Drain and clear the pending action queue accumulated this frame
-    std::vector<OverlayAction> ConsumePendingActions();
+    std::vector<OverlayAction> ConsumePendingActions(trace::Batch* attempts = nullptr);
+    void ProbeToggle(HWND window);
     // 待处理的菜单开关优先于模组热键，避免打开菜单的同一次按键穿透。
     // Pending menu toggles take priority over mod hotkeys so the press opening the menu cannot leak through.
     bool HasPendingMenuToggle() const;
@@ -407,7 +409,7 @@ private:
     static LRESULT CALLBACK SubclassWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
     // 压入一个待处理动作（线程安全）
     // Push a pending action (thread-safe)
-    void PushAction(OverlayAction action);
+    void PushAction(OverlayAction action, const char* source = "ui");
     // 轮询 XInput 手柄状态并翻译为动作
     // Poll XInput gamepad state and translate it into actions
     void UpdateGamepad();
@@ -518,6 +520,8 @@ private:
     // 受互斥锁保护的待消费队列与状态
     // Pending queues and state protected by the mutex
     std::vector<OverlayAction>   m_pendingActions;
+    trace::Batch m_attempts{};
+    bool m_probeKey{}, m_probePad{}, m_tracePrimaryDown{};
     // 输入回调使用固定队列，只有渲染端消费时复制事件。
     // Input callbacks use a fixed queue; events are copied only by the rendering consumer.
     std::array<ShortcutPress, 32> m_shortcutPresses{};

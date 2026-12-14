@@ -61,6 +61,8 @@ bool WaitForTestFonts() {
 }
 
 
+namespace cmm { bool TestAddonInventoryFilter(); }
+
 namespace {
 
 // 仅用于 CMM_DUMP_FRAMES=1 时把无头渲染帧导出为 PNG（stored-deflate，便于人工目检 UI）
@@ -494,6 +496,72 @@ int TestModDiscoveryUiAndCallbacks() {
 
 // 验证可读名称、设备歧义、修饰键位与完整录制范围的无损往返。
 // Verify readable names, device ambiguity, modifier bits and lossless round trips across the capture range.
+int TestOverlayTrace() {
+    CMM_EXPECT(cmm::TestAddonInventoryFilter());
+    using namespace cmm::trace;
+    Watch watch;
+    CMM_EXPECT(watch.Update(100, true) == 0);
+    CMM_EXPECT(watch.Update(15099, true) == 0);
+    CMM_EXPECT(watch.Update(15100, true) == 1);
+    CMM_EXPECT(watch.Update(20000, true) == 0);
+    CMM_EXPECT(watch.Update(20001, false) == -1);
+    CMM_EXPECT(!Blocker(true, true, false, true, true));
+    CMM_EXPECT(std::string_view(Blocker(true, true, false, true, false)) == "window_not_attached");
+    CMM_EXPECT(std::string_view(Blocker(true, true, false, false, true)) == "swap_chain_unavailable");
+    CMM_EXPECT(std::string_view(Blocker(true, true, true, true, true)) == "minimized");
+    CMM_EXPECT(std::string_view(Blocker(true, false, false, true, true)) == "hidden");
+    CMM_EXPECT(std::string_view(Blocker(false, false, false, true, true)) == "invalid_window");
+
+    auto& input = cmm::OverlayInput::Instance();
+    input.Reset();
+    input.SetToggleBindings("F9", "Start,Y");
+    input.HandleWin32Message(nullptr, WM_KEYDOWN, VK_F5, 0);
+    CMM_EXPECT(!input.HasPendingMenuToggle());
+    input.ConsumePendingActions();
+    input.HandleWin32Message(nullptr, WM_KEYDOWN, VK_F9, 0);
+    input.HandleWin32Message(nullptr, WM_KEYDOWN, VK_F9, 1LL << 30);
+    Batch batch{};
+    auto keys = input.ConsumePendingActions(&batch);
+    CMM_EXPECT(keys.size() == 1 && keys[0] == cmm::OverlayAction::ToggleOpen && batch[0].id);
+    const auto first = batch[0];
+    input.HandleWin32Message(nullptr, WM_KEYDOWN, VK_F9, 0);
+    input.HandleWin32Message(nullptr, WM_KILLFOCUS, 0, 0);
+    CMM_EXPECT(!input.HasPendingMenuToggle());
+    Opened(first);
+    Submitted(first.id, true, "other_layer");
+    CMM_EXPECT(pending == first.id);
+    Drawn(first.id);
+    Submitted(first.id, false, "present_submit");
+    CMM_EXPECT(pending == first.id && failed == first.id);
+    Submitted(first.id, true, "present_submit");
+    CMM_EXPECT(pending == 0);
+
+    XINPUT_GAMEPAD pad{};
+    pad.wButtons = XINPUT_GAMEPAD_START | XINPUT_GAMEPAD_Y;
+    input.SetVirtualGamepadState(pad);
+    input.SetVirtualGamepadState(pad);
+    keys = input.ConsumePendingActions(&batch);
+    CMM_EXPECT(keys.size() == 1 && keys[0] == cmm::OverlayAction::ToggleOpen && batch[0].id > first.id);
+    Opened(batch[0]);
+    Drawn(batch[0].id);
+    Submitted(first.id, true, "stale");
+    CMM_EXPECT(pending == batch[0].id);
+    Submitted(batch[0].id, true, "dcomp_commit");
+    CMM_EXPECT(pending == 0);
+    input.SetVirtualGamepadState({});
+    input.SetToggleBindings("", "");
+    input.HandleWin32Message(nullptr, WM_KEYDOWN, VK_F9, 0);
+    CMM_EXPECT(!input.HasPendingMenuToggle() && !input.GetTogglePadMask());
+    input.Reset();
+    input.SetToggleBindings("F5", "Back,LeftShoulder");
+    Monitor monitor;
+    monitor.Update(false, true, nullptr, nullptr);
+    monitor.Update(true, false, nullptr, nullptr);
+    Flush();
+    std::printf("[PASS] TestOverlayTrace\n");
+    return 0;
+}
+
 int TestReadableBindings() {
     struct Case { const char* text; bool gamepad; unsigned code, modifiers; const char* canonical; };
     const Case cases[] = {
@@ -582,6 +650,7 @@ int TestHostConfigPersistence() {
     auto& store = cmm::HostConfigStore::Instance();
     store.SetPath(ini_path.wstring());
     const auto defaults = store.Load();
+    CMM_EXPECT(!defaults.toggle_probe);
     CMM_EXPECT(defaults.crash_reports_per_type == 5);
     CMM_EXPECT(defaults.gamepad_icon_style == cmm::GamepadIconStyle::Xbox);
     CMM_EXPECT(defaults.toasts_enabled && store.ToastsEnabled());
@@ -660,10 +729,12 @@ int TestHostConfigPersistence() {
     for (const auto& test : bindings) {
         {
             std::ofstream file(ini_path, std::ios::binary | std::ios::trunc);
-            file << "[Input]\nToggleKey=" << test.keyboard << "\nGamepadToggle=" << test.gamepad << '\n';
+            file << "[Diagnostics]\nToggleProbe=true\n[Input]\nToggleKey=" << test.keyboard << "\nGamepadToggle=" << test.gamepad << '\n';
             CMM_EXPECT(file.good());
         }
         const auto loaded = store.Load();
+        CMM_EXPECT(loaded.toggle_probe);
+        CMM_EXPECT(std::string_view(loaded.toggle_source) == (loaded.toggle_key == "F5" ? "invalid_fallback" : "ini"));
         CMM_EXPECT(loaded.toggle_key == test.savedKeyboard && loaded.gamepad_toggle == test.savedGamepad);
         cmm::OverlayInput::Instance().SetToggleBindings(loaded.toggle_key, loaded.gamepad_toggle);
         if (loaded.toggle_key == "A") CMM_EXPECT(cmm::OverlayInput::Instance().MatchesToggleKey('A'));
@@ -3249,6 +3320,12 @@ int main() {
         return RunPreparedTest(TestModDialogs);
     }
     if (std::getenv("CMM_TEST_AUDIO_DEVICE")) return RunPreparedTest(TestUiAudioDevice);
+    if (std::getenv("CMM_TEST_OVERLAY_TRACE")) {
+        cmm::SetLoggingEnabled(true);
+        if (TestOverlayTrace() != 0) return 1;
+        if (TestReadableBindings() != 0) return 1;
+        return TestHostConfigPersistence();
+    }
     if (std::getenv("CMM_TEST_HOTKEYS_ONLY")) {
         if (RunPreparedTest(TestApiVersionNegotiation) != 0) return 1;
         if (RunPreparedTest(TestApiClientNegotiation) != 0) return 1;
