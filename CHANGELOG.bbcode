@@ -9,21 +9,20 @@ Official Discord server: [url=https://discord.gg/ddgbFyhcxB]https://discord.gg/d
 
 [size=4][b]1.6.0 - 2026-12-14[/b][/size]
 
-[b]Added[/b]
+[b]Graphics compatibility and stability[/b]
 
 [list]
-[*]Added frame generation adaptivity for overlays.
-[*]Added mod key hints (set_mod_key_hints) for custom third-level pages.
-[*]Added set_item_function_icon and CrimsonFunctionIcon to reuse built-in menu function icons on setting rows.
-[*]Added CRIMSON_PAGE_HOST_CONTROLS (OpenControlsPage) to populate a third-level page using registered tab controls managed by the host.
+[*]Improved startup compatibility with graphics mods that load a local dxgi.dll, including ReShade with RenoDX.
+[*]Fixed a potential crash when hardware overlay setup fails and the menu falls back to software rendering.
+[*]Fixed how the menu selects the rendering queue after the game resizes or replaces its frame buffers, including setups with Frame Generation.
+[*]Reduced repeated graphics hook checks when the game switches between swap chains.
+[*]Added an optional DirectComposition compatibility mode. To try it, set Renderer=DirectComposition and IsolateDirectComposition=true under [Rendering] in CrimsonModMenu.ini, then restart the game. This skips the menu's DXGI and Streamline hooks and disables Present timing and Frame Generation statistics.
+[*]Present remains the default. No configuration changes are required.
 [/list]
 
-[b]Changed[/b]
+[b]Acknowledgements[/b]
 
-[list]
-[*]Changed Toast notifications to overwrite mode so a new Toast immediately replaces any active or pending Toast instead of queuing.
-[*]Restricted host initialization to the game executable (CrimsonDesert.exe), filtered disabled or null overlay layers before rendering, and included function icons in SetItemIcon deduplication.
-[/list]
+Special thanks to the following users for providing logs and reporting issues: garmasword, junior232, Pio, rspn670, Shaphallow, TheForking, Xxh.
 
 [size=4][b]1.5.0 - 2026-12-11[/b][/size]
 
