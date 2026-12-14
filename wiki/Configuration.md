@@ -13,6 +13,8 @@ If the menu is invisible, exit the game and open CrimsonModMenu.ini at the locat
 Renderer=DirectComposition
 ```
 
+If another graphics tool conflicts with DXGI hooks, try adding IsolateDirectComposition=true under [Rendering] with Renderer=DirectComposition. Restart the game. This skips the menu's DXGI and Streamline hooks and finds the game window by enumeration. Present timing and frame generation statistics are unavailable in this mode. Set the option to false to restore normal window capture. Present ignores this option.
+
 ## Options
 
 | Section | Key | Default | Meaning |

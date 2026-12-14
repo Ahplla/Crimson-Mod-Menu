@@ -246,7 +246,8 @@ void Overlay::WorkerLoop() {
 // Install the Present hook and start the background thread; returns whether everything succeeded
 bool Overlay::Start(HMODULE selfModule) {
     m_selfModule = selfModule;
-    m_backend.store(HostConfigStore::Instance().GetSnapshot().renderer == OverlayRendererMode::DirectComposition
+    const auto config = HostConfigStore::Instance().GetSnapshot();
+    m_backend.store(config.renderer == OverlayRendererMode::DirectComposition
                         ? CRIMSON_OVERLAY_BACKEND_DIRECT_COMPOSITION : CRIMSON_OVERLAY_BACKEND_PRESENT,
                     std::memory_order_release);
     m_stopping.store(false, std::memory_order_release);
@@ -512,7 +513,8 @@ bool Overlay::Start(HMODULE selfModule) {
     // 独立合成优先使用 DXGI 提供的游戏窗口，也可通过工作线程自行查找。
     // Independent composition prefers the DXGI game window and can discover it on its own worker.
     if (!hook::DxgiPresentHookEngine::Instance().Start(selfModule, std::move(prepareCb), std::move(renderCb),
-                                                        std::move(closeCb), UsesComposition())) {
+                                                        std::move(closeCb), UsesComposition(),
+                                                        config.isolate_direct_composition)) {
         m_backend.store(CRIMSON_OVERLAY_BACKEND_UNKNOWN, std::memory_order_release);
         audio::Shutdown();
         return false;

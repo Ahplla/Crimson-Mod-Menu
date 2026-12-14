@@ -33,6 +33,7 @@ struct HostConfig {
     // 后端只在启动时读取；后备模式使用独立硬件表面，不安装游戏图形钩子。
     // Read the backend only at startup; fallback uses an independent hardware surface without installing game graphics hooks.
     OverlayRendererMode renderer = OverlayRendererMode::Present;
+    bool isolate_direct_composition = false;
     // 不透明度是原生背景强度的百分比；自动模式只切换背景，不覆盖玩家保存的值。
     // Opacity is a percentage of the native backdrop strength; automatic mode switches backgrounds without overwriting saved values.
     MenuBackgroundMode menu_background = MenuBackgroundMode::Automatic;

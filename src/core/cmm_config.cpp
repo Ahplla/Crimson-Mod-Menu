@@ -363,6 +363,9 @@ HostConfig HostConfigStore::Load() {
                 loaded.renderer = AsciiCaseInsensitiveEquals(TrimUtf8(val), "DirectComposition")
                     ? OverlayRendererMode::DirectComposition : OverlayRendererMode::Present;
             }
+            if (TryGetConfigValue(doc.value, "Rendering", "IsolateDirectComposition", &val)) {
+                loaded.isolate_direct_composition = ParseBoolValue(val, false);
+            }
             if (TryGetConfigValue(doc.value, "Input", "ForceGamepadUI", &val)) {
                 loaded.force_gamepad_ui = ParseBoolValue(val, false);
             }
@@ -756,6 +759,7 @@ bool HostConfigStore::WriteConfigFile(const std::wstring& path, const HostConfig
     // 只更新宿主自己管理的键，文件中其余内容保持原样
     // Only the host-owned keys are updated; everything else in the file is left untouched
     SetConfigValue(doc.value, "Localization", "Language", cfg.language_override);
+    SetConfigValue(doc.value, "Rendering", "IsolateDirectComposition", cfg.isolate_direct_composition ? "true" : "false");
     SetConfigValue(doc.value, "Rendering", "Renderer", cfg.renderer == OverlayRendererMode::DirectComposition ? "DirectComposition" : "Present");
     SetConfigValue(doc.value, "Audio", "Volume", std::to_string(cfg.ui_sound_volume));
     SetConfigValue(doc.value, "Appearance", "MenuBackground", cfg.menu_background == MenuBackgroundMode::Gameplay ? "Gameplay" :

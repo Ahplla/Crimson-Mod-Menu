@@ -445,6 +445,7 @@ std::atomic<std::uintptr_t> g_postFgNativeSwapChainIdentity{0};
 std::atomic<bool> g_postFgOverlayReady{false};
 // 启动时间戳：用于延迟后的只读原生工厂回退探测，避免在 OptiScaler 或 Streamline 初始化之前抢先改写工厂虚表
 // Startup timestamp: gates the delayed native-only factory fallback probe so we never patch factory vtables ahead of OptiScaler or Streamline
+std::atomic<bool> g_isolatedComposition{false};
 std::atomic<ULONGLONG> g_engineStartTick{0};
 
 // ===== 函数指针与 FunctionHook 槽（对齐 CrimsonRoute） =====
@@ -1556,7 +1557,8 @@ DxgiPresentHookEngine& DxgiPresentHookEngine::Instance() {
 bool DxgiPresentHookEngine::Start(HMODULE selfModule,
                                   PresentFramePrepareCallback prepareCb,
                                   PresentRenderCallback renderCb,
-                                  PresentRequestCloseCallback closeCb, bool allowWindowDiscovery) {
+                                  PresentRequestCloseCallback closeCb, bool allowWindowDiscovery,
+                                  bool isolateComposition) {
     g_selfModule = selfModule;
     g_prepareCb = std::move(prepareCb);
     g_renderCb = std::move(renderCb);
@@ -1586,6 +1588,12 @@ bool DxgiPresentHookEngine::Start(HMODULE selfModule,
         return false;
     }
 
+    const bool isolated = allowWindowDiscovery && isolateComposition;
+    g_isolatedComposition.store(isolated, std::memory_order_release);
+    if (isolated) {
+        LogInfo("direct_composition_isolated=1; dxgi_hooks=off; window_source=EnumWindows");
+        return true;
+    }
     StartModuleNotifications();
     return InstallDxgiFactoryExportHooks() || allowWindowDiscovery;
 }
@@ -1595,6 +1603,7 @@ bool DxgiPresentHookEngine::Start(HMODULE selfModule,
 HANDLE DxgiPresentHookEngine::ModuleNotificationEvent() const noexcept { return g_moduleWake; }
 
 void DxgiPresentHookEngine::PollLateLoadedStreamline() {
+    if (g_isolatedComposition.load(std::memory_order_acquire)) return;
     if (!IsRuntimeHooksActive()) return;
     const HMODULE streamline = GetModuleHandleW(L"sl.interposer.dll");
     const std::uint32_t dxgiExports = g_dxgiExportHookStatusMask.load(
