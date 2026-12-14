@@ -7,7 +7,7 @@
 | Product version | 1.6.0 | Crimson Mod Menu product identity covered by this edition |
 | API version | 1 | The single function table obtained through CrimsonModMenu_GetApi |
 | Registration ABI version | 1 | Value supplied in CrimsonModRegistration.abi_version |
-| Function table | CrimsonModMenuApiV1 | 125 operations covering public mod features (1008 bytes on Windows x64) |
+| Function table | CrimsonModMenuApiV1 | 122 operations covering public mod features (984 bytes on Windows x64) |
 
 These dimensions are separate. A participating mod also has its own mod_version string. Settings, overlays, audio, hotkeys, fonts, charts, Toasts, radial menus, host persistence, managed logging, memory scanning, and multi-mod hooks all share the same unified version 1 table.
 
@@ -122,10 +122,7 @@ The first 384 bytes contain 47 operations, ending with dismiss_toast. Later capa
 | prepare_hook_memory | 952 | 960 | 119 |
 | get_overlay_backend | 960 | 968 | 120 |
 | set_mod_key_hints | 968 | 976 | 121 |
-| request_frame_depth | 976 | 984 | 122 |
-| get_frame_depth_info | 984 | 992 | 123 |
-| sample_frame_depth | 992 | 1000 | 124 |
-| set_item_function_icon | 1000 | 1008 | 125 |
+| set_item_function_icon | 976 | 984 | 122 |
 
 The previous 792 byte table remains a valid prefix through file_import_legacy. Use the returned struct_size and CRIMSON_API_HAS to check each capability before calling it.
 

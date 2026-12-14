@@ -2,7 +2,6 @@
 // DXGI Present 钩子引擎实现：钩住 factory 导出与 swap chain vtable，捕获游戏交换链并在 Present 时渲染叠加层
 // DXGI Present hook engine: hooks factory exports and swap-chain vtables, captures the game swap chain, and renders the overlay during Present
 #include "cmm_dxgi_present_hook.h"
-#include "cmm_frame_depth.h"
 #include "cmm_function_hooks.h"
 #include "cmm_method_hook_pool.h"
 #include "../../core/cmm_log.h"
@@ -554,19 +553,6 @@ CreateDxgiFactory2Fn g_originalCreateStreamlineDxgiFactory2 = nullptr;
 
     const HWND gameWindow = g_overlayGameWindow.load(std::memory_order_acquire);
     if (!gameWindow || swapChainWindow != gameWindow) return;
-
-    // 深度抓取钩子按需安装：没有模组请求时这里只做一次空表查询，装上以后才跟踪深度资源
-    // Depth capture hooks are installed on demand: with no request this is one empty-set lookup, and only
-    // after a request do we start tracking depth resources
-    if (frame_depth::Active()) {
-        ID3D12Device* depthDevice = nullptr;
-        if (SUCCEEDED(swapChain->GetDevice(__uuidof(ID3D12Device),
-                                           reinterpret_cast<void**>(&depthDevice))) &&
-            depthDevice) {
-            frame_depth::EnsureInstalled(depthDevice);
-            depthDevice->Release();
-        }
-    }
 
     // 识别交换链角色：应用边界交换链执行输入准备与 D2D 绘制；若存在独立的帧生成底层真实交换链，则在真实呈现边界上将共享叠加层纹理合成到每一帧（真实帧与插帧），彻底消除帧生成插帧时的 UI 闪烁
     // Classify swap-chain role: the application-boundary swap chain runs input preparation and D2D drawing; when a distinct frame-generation underlying real swap chain is present, composite the shared overlay texture on its present boundary onto every frame (real and generated) to eliminate FG UI flicker

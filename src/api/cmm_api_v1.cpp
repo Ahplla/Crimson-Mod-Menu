@@ -8,7 +8,6 @@
 #include "core/cmm_log.h"
 #include "core/cmm_mod_log.h"
 #include "core/cmm_memory_scanner.h"
-#include "overlay/hook/cmm_frame_depth.h"
 #include "overlay/hook/cmm_managed_hooks.h"
 #include "overlay/hook/cmm_function_hooks.h"
 #include "overlay/hook/cmm_dxgi_present_hook.h"
@@ -308,32 +307,6 @@ int SetTabActions(const char* mod, const char* tab, const CrimsonTabAction* acti
 int SetModKeyHints(const char* mod, const CrimsonKeyHint* hints, uint32_t count) {
     if (!mod) return 0;
     try { return cmm::ModRegistry::Instance().SetModKeyHints(mod, hints, count); } catch (...) { return 0; }
-}
-// 深度抓取：默认不装钩子，只有模组请求后才装；注销时注册表会自动撤销
-// Depth capture: no hook by default, installed only after a mod asks, and the registry withdraws on unregister
-int RequestFrameDepth(const char* mod, int enable) {
-    if (!mod) return 0;
-    try {
-        return enable ? cmm::frame_depth::Request(mod) : (cmm::frame_depth::Release(mod), 1);
-    } catch (...) { return 0; }
-}
-int GetFrameDepthInfo(const char* mod, CrimsonFrameDepthInfo* out) {
-    if (!mod || !out || out->struct_size != sizeof(CrimsonFrameDepthInfo)) return 0;
-    try {
-        // 没有请求过深度的模组拿不到任何信息，避免模组之间互相窥探
-        // A mod that never asked for depth gets nothing, so mods cannot peek at each other
-        if (!cmm::frame_depth::RequestedBy(mod)) return 0;
-        const auto info = cmm::frame_depth::GetInfo();
-        out->width = info.width;
-        out->height = info.height;
-        out->captures = info.captures;
-        out->valid = info.valid ? 1 : 0;
-        out->reserved[0] = out->reserved[1] = out->reserved[2] = 0;
-        return 1;
-    } catch (...) { return 0; }
-}
-float SampleFrameDepth(float pixel_x, float pixel_y) {
-    try { return cmm::frame_depth::SampleDepth(pixel_x, pixel_y); } catch (...) { return -1.0f; }
 }
 int SetTabManaged(const char* mod, const char* tab, int managed) {
     if (!mod || !tab) return 0;
@@ -756,9 +729,6 @@ const CrimsonModMenuApiV1 kApiV1 = {
     },
     []() { return cmm::Overlay::Instance().GetOverlayBackend(); },
     &SetModKeyHints,
-    &RequestFrameDepth,
-    &GetFrameDepthInfo,
-    &SampleFrameDepth,
     [](const char* mod, const char* tab, const char* item, CrimsonFunctionIcon icon) {
         return cmm::api::Guarded("SetItemFunctionIcon", 0, [&] {
             return mod && tab && item && cmm::ModRegistry::Instance().SetItemIcon(mod, tab, item, nullptr, icon) ? 1 : 0;

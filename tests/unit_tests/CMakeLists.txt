@@ -96,7 +96,6 @@ add_executable(cmm_unit_tests
     ${CMAKE_SOURCE_DIR}/src/overlay/hook/cmm_present_compositor.cpp
     ${CMAKE_SOURCE_DIR}/src/overlay/cmm_present_batch.cpp
     ${CMAKE_SOURCE_DIR}/src/overlay/hook/cmm_function_hooks.cpp
-    ${CMAKE_SOURCE_DIR}/src/overlay/hook/cmm_frame_depth.cpp
     ${CMAKE_SOURCE_DIR}/src/overlay/hook/cmm_managed_hooks.cpp
     ${CMAKE_SOURCE_DIR}/src/overlay/hook/cmm_dxgi_present_hook.cpp
     ${CMAKE_SOURCE_DIR}/src/overlay/hook/cmm_hook_diagnostics.cpp
