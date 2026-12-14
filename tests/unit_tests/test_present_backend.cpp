@@ -1,4 +1,5 @@
 #include "overlay/hook/cmm_present_backend.h"
+#include "overlay/hook/cmm_dxgi_present_hook.h"
 #include "overlay/cmm_overlay_renderer.h"
 
 #include <d3d12.h>
@@ -285,6 +286,9 @@ static int TestQueueSwitch(cmm::hook::PresentBackend& backend, IDXGISwapChain* c
     IUnknown* queues[] = {first, second.Get()};
     BACKEND_EXPECT(SUCCEEDED(chain3->ResizeBuffers1(2, 64, 48, DXGI_FORMAT_UNKNOWN, 0, nodeMasks, queues)));
     BACKEND_EXPECT(chain3->GetCurrentBackBufferIndex() == 0);
+    IUnknown* invalid[] = {first, nullptr};
+    BACKEND_EXPECT(cmm::hook::testing::CheckNativeQueue(chain3.Get(), first, invalid, nullptr));
+    BACKEND_EXPECT(cmm::hook::testing::CheckNativeQueue(chain3.Get(), second.Get(), queues, first));
     ComPtr<ID3D12Fence> gate;
     ComPtr<ID3D12Fence> done;
     BACKEND_EXPECT(SUCCEEDED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&gate))));
@@ -306,6 +310,7 @@ static int TestQueueSwitch(cmm::hook::PresentBackend& backend, IDXGISwapChain* c
     BACKEND_EXPECT(backend.SubmitPreparedOverlay(chain, first).submitted);
     BACKEND_EXPECT(SUCCEEDED(chain->Present(0, 0)));
     BACKEND_EXPECT(chain3->GetCurrentBackBufferIndex() == 1);
+    BACKEND_EXPECT(cmm::hook::testing::CheckNativeQueue(chain3.Get(), first, queues, second.Get()));
     BACKEND_EXPECT(backend.SubmitPreparedOverlay(chain, second.Get()).submitted);
     BACKEND_EXPECT(SUCCEEDED(second->Signal(done.Get(), 1)));
     BACKEND_EXPECT(WaitForSingleObject(event.handle, 100) == WAIT_TIMEOUT);
