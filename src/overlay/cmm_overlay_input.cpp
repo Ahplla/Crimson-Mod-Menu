@@ -966,19 +966,46 @@ bool OverlayInput::IsSafeToUnload() {
     return g_iatSlots.empty() && g_xinputModuleHooks.empty();
 }
 
+// 拒绝附加窗口时的最近一次日志节拍，用于把每次会话的刷屏压到每五秒一条
+// Tick of the latest refusal log, rate-limiting the per-frame spam to one line every five seconds
+std::atomic<ULONGLONG> g_lastAttachRefusedTick{0};
+
+// 记录一次被拒绝的窗口附加：原本静默的提前返回是"热键毫无反应"最难定位的分支
+// Record a refused window attach: an otherwise silent early return is the hardest branch to diagnose for
+// "the hotkey does nothing"
+static void LogAttachRefused(HWND gameHwnd, const char* reason) {
+    const ULONGLONG now = GetTickCount64();
+    const ULONGLONG last = g_lastAttachRefusedTick.load(std::memory_order_relaxed);
+    if (last != 0 && now - last < 5000) return;
+    g_lastAttachRefusedTick.store(now, std::memory_order_relaxed);
+    LogInfo("input_attach_refused=1; reason=%s; window=0x%p; valid=%d; visible=%d",
+            reason, static_cast<void*>(gameHwnd),
+            (gameHwnd && IsWindow(gameHwnd)) ? 1 : 0,
+            (gameHwnd && IsWindowVisible(gameHwnd)) ? 1 : 0);
+}
+
 // 把游戏窗口子类化，并安装输入屏蔽
 // Subclass the game window and install input suppression
 void OverlayInput::AttachToWindow(HWND gameHwnd) {
-    if (!gameHwnd || !IsWindow(gameHwnd)) return;
+    if (!gameHwnd || !IsWindow(gameHwnd)) {
+        LogAttachRefused(gameHwnd, "invalid_window");
+        return;
+    }
     // 关闭已开始：不再子类化
     // Shutdown has started: never subclass again
-    if (m_shuttingDown.load(std::memory_order_acquire)) return;
+    if (m_shuttingDown.load(std::memory_order_acquire)) {
+        LogAttachRefused(gameHwnd, "shutting_down");
+        return;
+    }
     // 已附加到同一窗口则直接返回
     // Already attached to this window
     if (m_attachedHwnd.load(std::memory_order_acquire) == gameHwnd) return;
 
     if (GetWindowLongPtrW(gameHwnd, GWLP_WNDPROC) == reinterpret_cast<LONG_PTR>(&SubclassWndProc) &&
-        !FindSubclass(gameHwnd)) return;
+        !FindSubclass(gameHwnd)) {
+        LogAttachRefused(gameHwnd, "wndproc_already_installed");
+        return;
+    }
 
     // 先摘掉旧窗口
     // Detach the previous window first

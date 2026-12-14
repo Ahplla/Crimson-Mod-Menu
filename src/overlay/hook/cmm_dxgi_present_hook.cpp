@@ -428,6 +428,9 @@ std::atomic<int> g_presentColorSpaceHintValid{0};
 // Per-swap-chain Present re-entry guard and nesting depth (allows an outer application swap chain to invoke an inner real swap chain's Present on the same thread for post-FG compositing, blocking only same-swap-chain re-entry such as Present1 calling Present)
 thread_local std::uintptr_t g_activePresentSwapChainIdentity = 0;
 thread_local int g_presentHookDepth = 0;
+// Present 入口累计调用次数：宿主用它判断我们的钩子是否真的进入了调用链
+// Cumulative Present entry count: the host uses it to tell whether our hook really enters the call chain
+std::atomic<std::uint64_t> g_presentEntryCount{0};
 std::atomic<bool> g_postFgLogged{false};
 // CreateSwapChain 嵌套深度与内层代理交换链身份：帧生成层（OptiScaler、FSR3 FG、XeFG、Streamline）在游戏 CreateSwapChain 内创建的底层真交换链由内层路径识别并跳过捕获
 // CreateSwapChain nesting depth and inner proxy swap-chain identity: underlying real swap chains created inside an outer CreateSwapChain by frame-generation layers (OptiScaler, FSR3 FG, XeFG, Streamline) are identified and skipped from capture
@@ -780,6 +783,7 @@ CreateDxgiFactory2Fn g_originalCreateStreamlineDxgiFactory2 = nullptr;
 // Share rendering between Present entries while retaining each hook slot's original function and exception-safe reentry reset.
 template <typename Fn, typename SwapChain, typename... Extra>
 HRESULT CallPresentWithOverlay(Fn original, SwapChain* swapChain, UINT syncInterval, UINT flags, Extra... extra) {
+    g_presentEntryCount.fetch_add(1, std::memory_order_relaxed);
     const auto identity = swapChain ? CanonicalComIdentityToken(swapChain) : 0;
     if (g_presentHookDepth >= 4 ||
         (identity != 0 && identity == g_activePresentSwapChainIdentity)) {
@@ -1690,6 +1694,13 @@ void DxgiPresentHookEngine::GetFrameStats(std::uint64_t* out_frame_index, std::i
 // layers on the frame generation layer's real swap chain
 std::uint32_t DxgiPresentHookEngine::GetFramesPerInterval() const noexcept {
     return g_framesPerInterval.load(std::memory_order_relaxed);
+}
+
+// 读取 Present 入口累计调用次数：为 0 表示我们的钩子从未进入调用链，非 0 而准备回调未执行表示内部提前返回
+// Read the cumulative Present entry count: zero means our hook never entered the chain, while a non-zero count
+// with no prepare-callback run means the overlay path returned early inside
+std::uint64_t DxgiPresentHookEngine::GetPresentEntryCount() const noexcept {
+    return g_presentEntryCount.load(std::memory_order_relaxed);
 }
 
 bool DxgiPresentHookEngine::IsFrameGenerationActive() const noexcept {
