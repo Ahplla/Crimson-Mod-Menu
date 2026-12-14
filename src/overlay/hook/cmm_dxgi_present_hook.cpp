@@ -287,11 +287,32 @@ PresentRequestCloseCallback g_closeCb;
 // Forward-declare the swap-chain installation entry so the Present path can complete hooks on demand.
 bool InstallRealSwapChainHooks(IDXGISwapChain* swapChain, bool forceRetry);
 
-// 当前交换链的钩子所有者，以及缺失入口的补装冷却时间
-// Current swap-chain hook owner, plus retry cooldowns for missing entries
-std::atomic<IDXGISwapChain*> g_lastSwapChainHookTarget{nullptr};
-std::atomic<ULONGLONG> g_swapChainHookRetryAfterTick{0};
-std::atomic<ULONGLONG> g_missingPresentHookRetryAfterTick{0};
+// 每条交换链独立记录安装结果。创建时强制刷新，热路径只读取当前对象的虚表指针。
+// Cache per chain and vtable. Factory captures always refresh even when an address is reused.
+struct SwapChainHookCache {
+    struct Entry {
+        IDXGISwapChain* chain = nullptr;
+        const void* table = nullptr;
+        bool drawable = false;
+        ULONGLONG retryAfter = 0;
+    };
+    std::array<Entry, kMaxCapturedQueues * 2> entries{};
+    std::size_t next = 0;
+
+    Entry* Find(IDXGISwapChain* chain, const void* table) {
+        for (auto& entry : entries) {
+            if (entry.chain == chain && entry.table == table) return &entry;
+        }
+        return nullptr;
+    }
+
+    void Record(IDXGISwapChain* chain, const void* table, bool drawable, ULONGLONG now) {
+        auto* entry = Find(chain, table);
+        if (!entry) entry = &entries[next++ % entries.size()];
+        *entry = {chain, table, drawable, drawable ? 0 : now + 1000};
+    }
+};
+SwapChainHookCache g_chainHooks; // g_gameSwapChainHookMutex
 std::atomic<int> g_resizeInProgress{0};
 std::atomic<PresentRendererResizeState> g_presentRendererResizeState{
     PresentRendererResizeState::Idle};
@@ -774,33 +795,8 @@ HRESULT CallPresentWithOverlay(Fn original, SwapChain* swapChain, UINT syncInter
     if ((flags & DXGI_PRESENT_TEST) == 0) {
         try { RenderPresentOverlay(swapChain, flags); } catch (...) {}
     }
-    // 仅当当前交换链尚未具备完整可绘制钩子或切换到新交换链时才补装，避免已就绪后每秒冻结全部线程重试可选入口（防止干扰帧生成异步呈现线程）
-    // Complete hooks only when drawable hooks are still missing or the swap chain changed, avoiding per-second thread freezes retrying optional entries on frame-generation wrapper swap chains
     if ((flags & DXGI_PRESENT_TEST) == 0) {
-        const ULONGLONG now = GetTickCount64();
-        const std::uint32_t mask =
-            g_dxgiSwapChainHookStatusMask.load(std::memory_order_acquire);
-        const bool sameOwner =
-            swapChain == g_lastSwapChainHookTarget.load(std::memory_order_acquire);
-        if ((!HasDrawableSwapChainHooks(mask) || !sameOwner) &&
-            now >= g_missingPresentHookRetryAfterTick.load(
-                        std::memory_order_acquire)) {
-            const std::uint32_t previousMask = sameOwner ? mask : 0u;
-            if (previousMask == 0) {
-                g_swapChainHookRetryAfterTick.store(0,
-                                                    std::memory_order_release);
-            }
-            (void)InstallRealSwapChainHooks(swapChain, true);
-            const std::uint32_t installedMask =
-                g_dxgiSwapChainHookStatusMask.load(std::memory_order_acquire);
-            if (installedMask != previousMask) {
-                g_missingPresentHookRetryAfterTick.store(
-                    0, std::memory_order_release);
-            } else {
-                g_missingPresentHookRetryAfterTick.store(
-                    now + 1000, std::memory_order_release);
-            }
-        }
+        (void)InstallRealSwapChainHooks(swapChain, false);
     }
     return original ? original(swapChain, syncInterval, flags, extra...) : E_FAIL;
 }
@@ -1007,14 +1003,9 @@ bool PublishSwapChainHook(IDXGISwapChain* swapChain,
     g_dxgiSwapChainHookStatusMask.fetch_or(hookBits, std::memory_order_acq_rel);
     const std::uint32_t publishedMask = (mask & ~replacedBits) | hookBits;
     if ((mask & hookBits) == hookBits) return true;
-    if (g_lastSwapChainHookTarget.load(std::memory_order_acquire) !=
-        swapChain) {
-        g_lastSwapChainHookTarget.store(swapChain, std::memory_order_release);
-        LogInfo("swap_chain_hook_owner=1; mask=0x%x", publishedMask);
-    }
+    LogInfo("swap_chain_hook_owner=1; mask=0x%x", publishedMask);
     if (!HasDrawableSwapChainHooks(mask) &&
         HasDrawableSwapChainHooks(publishedMask)) {
-        g_swapChainHookRetryAfterTick.store(0, std::memory_order_release);
         LogInfo("swap_chain_hooks_available=1; mask=0x%x", publishedMask);
     }
     return true;
@@ -1022,25 +1013,16 @@ bool PublishSwapChainHook(IDXGISwapChain* swapChain,
 
 bool InstallRealSwapChainHooks(IDXGISwapChain* swapChain, bool forceRetry) {
     if (!swapChain || !IsRuntimeHooksActive()) return false;
-    std::lock_guard lock(g_gameSwapChainHookMutex);
-    // 已发布完整可用入口的交换链直接复用，捕获失败后的重试仍可补齐可选入口
-    // A swap chain with complete drawable entries is reused; retries after capture failure may still complete optional entries
-    if (g_lastSwapChainHookTarget.load(std::memory_order_acquire) ==
-            swapChain &&
-        HasDrawableSwapChainHooks(
-            g_dxgiSwapChainHookStatusMask.load(std::memory_order_acquire)) &&
-        !forceRetry) {
-        return HasDrawableSwapChainHooks(
-            g_dxgiSwapChainHookStatusMask.load(std::memory_order_acquire));
-    }
-    // 首次捕获及不完整入口的补装受冷却限制，Present 或捕获触发的强制补装不受限制
-    // Cooldown limits initial capture and incomplete-entry retries; Present or capture-triggered forced retries bypass it
-    const std::uint32_t mask =
-        g_dxgiSwapChainHookStatusMask.load(std::memory_order_acquire);
-    if (!forceRetry &&
-        GetTickCount64() <
-            g_swapChainHookRetryAfterTick.load(std::memory_order_acquire)) {
-        return HasDrawableSwapChainHooks(mask);
+    std::unique_lock lock(g_gameSwapChainHookMutex, std::defer_lock);
+    if (forceRetry) lock.lock();
+    else if (!lock.try_lock()) return false;
+    if (!IsRuntimeHooksActive()) return false;
+    const void* table = nullptr;
+    std::memcpy(&table, swapChain, sizeof(table));
+    if (!forceRetry) {
+        if (auto* known = g_chainHooks.Find(swapChain, table)) {
+            if (known->drawable || GetTickCount64() < known->retryAfter) return known->drawable;
+        }
     }
     Microsoft::WRL::ComPtr<IDXGISwapChain1> chain1;
     Microsoft::WRL::ComPtr<IDXGISwapChain3> chain3;
@@ -1086,12 +1068,7 @@ bool InstallRealSwapChainHooks(IDXGISwapChain* swapChain, bool forceRetry) {
     }
     const std::uint32_t finalMask = installedBits;
     (void)PublishSwapChainHook(swapChain, finalMask, replacedBits);
-    if (HasDrawableSwapChainHooks(finalMask)) {
-        g_swapChainHookRetryAfterTick.store(0, std::memory_order_release);
-    } else {
-        g_swapChainHookRetryAfterTick.store(GetTickCount64() + 250,
-                                            std::memory_order_release);
-    }
+    g_chainHooks.Record(swapChain, table, HasDrawableSwapChainHooks(finalMask), GetTickCount64());
     return HasDrawableSwapChainHooks(finalMask);
 }
 
@@ -1153,20 +1130,13 @@ bool CapturePresentSwapChain(IUnknown* device, IDXGISwapChain* swapChain,
         }
     } else if (nativeSwapChain && nativeSwapChainIdentity != 0 &&
                nativeSwapChainIdentity != appSwapChainIdentity) {
-        (void)InstallRealSwapChainHooks(nativeSwapChain, false);
+        (void)InstallRealSwapChainHooks(nativeSwapChain, true);
         if (QueueMatchesSwapChainDevice(nativeSwapChain, queue)) {
             effectiveNativeQueue = queue;
             effectiveNativeQueue->AddRef();
         }
     }
-    const bool hooksAvailable =
-        InstallRealSwapChainHooks(
-            hookSwapChain,
-            g_lastSwapChainHookTarget.load(std::memory_order_acquire) !=
-                    hookSwapChain ||
-                !HasDrawableSwapChainHooks(
-                    g_dxgiSwapChainHookStatusMask.load(
-                        std::memory_order_acquire)));
+    const bool hooksAvailable = InstallRealSwapChainHooks(hookSwapChain, true);
     const std::uintptr_t hookSwapChainIdentity =
         CanonicalComIdentityToken(hookSwapChain);
     if (!hooksAvailable) {
@@ -1278,7 +1248,7 @@ void HandleCreatedSwapChain(const ScopedCreateSwapChainDepth& depth,
                     innerQueue->Release();
                 }
             }
-            (void)InstallRealSwapChainHooks(swapChain, false);
+            (void)InstallRealSwapChainHooks(swapChain, true);
         }
         return;
     }
@@ -1575,9 +1545,6 @@ bool DxgiPresentHookEngine::Start(HMODULE selfModule,
     g_rendererRetryAfterTick.store(0, std::memory_order_release);
     g_dxgiFactoryMethodHookStatusMask.store(0, std::memory_order_release);
     g_dxgiSwapChainHookStatusMask.store(0, std::memory_order_release);
-    g_lastSwapChainHookTarget.store(nullptr, std::memory_order_release);
-    g_swapChainHookRetryAfterTick.store(0, std::memory_order_release);
-    g_missingPresentHookRetryAfterTick.store(0, std::memory_order_release);
     g_streamlineFactoryRetryAfterTick.store(0, std::memory_order_release);
     g_streamlineUnavailableLoggedMask.store(0, std::memory_order_release);
     g_postFgNativePresentTick.store(0, std::memory_order_release);
@@ -1585,6 +1552,10 @@ bool DxgiPresentHookEngine::Start(HMODULE selfModule,
     g_postFgOverlayReady.store(false, std::memory_order_release);
     g_postFgLogged.store(false, std::memory_order_release);
     g_engineStartTick.store(GetTickCount64(), std::memory_order_release);
+    {
+        std::lock_guard lock(g_gameSwapChainHookMutex);
+        g_chainHooks = {};
+    }
     SetRuntimeHooksTeardownState(kRuntimeHooksActive);
 
     const MH_STATUS mhInit = MH_Initialize();
@@ -1728,9 +1699,6 @@ bool DxgiPresentHookEngine::Stop() {
     if (GetRuntimeHooksTeardownState() != kRuntimeHooksActive) return GetRuntimeHooksTeardownState() == kRuntimeHooksTornDown;
 
     g_dxgiSwapChainHookStatusMask.store(0, std::memory_order_release);
-    g_lastSwapChainHookTarget.store(nullptr, std::memory_order_release);
-    g_swapChainHookRetryAfterTick.store(0, std::memory_order_release);
-    g_missingPresentHookRetryAfterTick.store(0, std::memory_order_release);
     g_streamlineFactoryRetryAfterTick.store(0, std::memory_order_release);
     g_presentRendererResizeState.store(PresentRendererResizeState::Idle,
                                        std::memory_order_release);
@@ -1840,6 +1808,22 @@ bool DxgiPresentHookEngine::Stop() {
 
 #ifdef CMM_UNIT_TESTS
 namespace testing {
+
+bool CheckSwapChainHookCache() {
+    SwapChainHookCache cache;
+    auto* outer = reinterpret_cast<IDXGISwapChain*>(1);
+    auto* inner = reinterpret_cast<IDXGISwapChain*>(2);
+    cache.Record(outer, outer, true, 0);
+    cache.Record(inner, outer, true, 0);
+    for (int i = 0; i < 10000; ++i) {
+        const auto* hit = cache.Find(i % 2 ? outer : inner, outer);
+        if (!hit || !hit->drawable) return false;
+    }
+    if (cache.Find(inner, inner)) return false;
+    cache.Record(inner, outer, false, 10);
+    const auto* retry = cache.Find(inner, outer);
+    return retry && !retry->drawable && retry->retryAfter == 1010 && cache.Find(outer, outer)->drawable;
+}
 
 // 测试入口：转发到内部的交换链钩子组合判定
 // Test entry: forwards to the internal swap-chain hook combination predicate
