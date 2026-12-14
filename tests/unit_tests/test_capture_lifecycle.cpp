@@ -83,16 +83,16 @@ int TestCaptureLifecycle() {
     CAPTURE_EXPECT(t::CapturedPresentQueueOverride(0x4000) == 0);
     CAPTURE_EXPECT(t::CapturedPresentQueueOverride(0x2000) == 0);
 
-    // ResizeBuffers1：有效队列集启用逐缓冲覆盖；无效集或空集回退到创建期队列，而不是永远没有队列
-    // ResizeBuffers1: a valid queue set enables the per-back-buffer override; an invalid or empty set falls back to the creation queue instead of no queue forever
+    // 无法验证新队列时，不得继续使用旧队列。
+    // An unverified replacement must never reactivate the original queue.
     t::StoreResizePresentQueues(0x2000, true, 3);
     CAPTURE_EXPECT(t::CapturedPresentQueueOverride(0x2000) == 1);
     t::StoreResizePresentQueues(0x2000, false, 3);
-    CAPTURE_EXPECT(t::CapturedPresentQueueOverride(0x2000) == 0);
+    CAPTURE_EXPECT(t::CapturedPresentQueueOverride(0x2000) == 2);
     t::StoreResizePresentQueues(0x2000, true, 0);
-    CAPTURE_EXPECT(t::CapturedPresentQueueOverride(0x2000) == 0);
-    t::StoreResizePresentQueues(0x2000, true, 9);
-    CAPTURE_EXPECT(t::CapturedPresentQueueOverride(0x2000) == 0);
+    CAPTURE_EXPECT(t::CapturedPresentQueueOverride(0x2000) == 2);
+    t::StoreResizePresentQueues(0x2000, true, 17);
+    CAPTURE_EXPECT(t::CapturedPresentQueueOverride(0x2000) == 2);
 
     t::ResetCapturedSwapChains();
     CAPTURE_EXPECT(t::CountCapturedSwapChainsForWindow(game) == 0);
