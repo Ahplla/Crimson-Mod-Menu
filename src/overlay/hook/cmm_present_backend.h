@@ -97,6 +97,16 @@ public:
     // 尝试初始化硬件 GPU D2D 渲染目标（独立 D3D11 + 共享纹理直通 D3D12，失败时自动回退软件 DIB）
     // Try to initialize a hardware GPU D2D target (standalone D3D11 + shared-texture passthrough to D3D12; falls back to the software DIB on failure)
     bool EnsureGpuD2dTarget(HMODULE selfModule);
+#ifdef CMM_UNIT_TESTS
+    bool SimulateFailedGpuInit() {
+        if (m_gpuOverlayActive || !m_overlayTex) return false;
+        auto* destination = m_overlayTex;
+        const auto state = m_overlayTexState;
+        ReleaseGpuD2dTarget();
+        m_gpuOverlayAttempted = true;
+        return m_overlayTex == destination && m_overlayTexState == state;
+    }
+#endif
 
     // 渲染一帧并提交至当前交换链 backbuffer；返回绘制结果与是否保持打开
     // Render one frame and submit it to the current swap-chain back buffer; returns the draw result and whether to stay open

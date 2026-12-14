@@ -267,6 +267,16 @@ int TestPresentBackendBackBufferLifetime() {
     if (FAILED(recreateHr)) std::fprintf(stderr, "recreate hr=0x%08X\n", static_cast<unsigned>(recreateHr));
     BACKEND_EXPECT(SUCCEEDED(recreateHr) && recreated);
 
+    // GPU 初始化失败后，软件路径仍能提交。
+    // A failed GPU target setup must leave the software upload path usable.
+    cmm::hook::PresentBackend fallback;
+    queue->AddRef();
+    BACKEND_EXPECT(fallback.BindD3D12(recreated.Get(), queue.Get(), DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, false));
+    BACKEND_EXPECT(fallback.SimulateFailedGpuInit());
+    BACKEND_EXPECT(fallback.RenderAndSubmit(recreated.Get(), queue.Get(), self, draw).submitted);
+    BACKEND_EXPECT(WaitQueueIdle(device.Get(), queue.Get()));
+    fallback.ReleaseAll();
+
     BACKEND_EXPECT(WaitQueueIdle(device.Get(), queue.Get()));
     backend.ReleaseAll();
     std::printf("[PASS] TestPresentBackendBackBufferLifetime\n");
