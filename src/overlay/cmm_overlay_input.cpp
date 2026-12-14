@@ -2783,7 +2783,7 @@ void OverlayInput::UpdateGamepad() {
         return;
     }
 
-    ProcessGamepadState(state);
+    ProcessGamepadState(state, true);
 }
 
 #ifdef CMM_UNIT_TESTS
@@ -2798,10 +2798,10 @@ void OverlayInput::SetVirtualGamepadState(const XINPUT_GAMEPAD& gamepad) {
     if (!active && !m_virtualGamepadActive) return;
     m_virtualGamepadActive = active;
     XINPUT_STATE state{}; state.Gamepad = gamepad;
-    ProcessGamepadState(state);
+    ProcessGamepadState(state, false);
 }
 
-void OverlayInput::ProcessGamepadState(const XINPUT_STATE& state) {
+void OverlayInput::ProcessGamepadState(const XINPUT_STATE& state, bool physical) {
     const WORD buttons = state.Gamepad.wButtons;
     const HWND attached = GetAttachedWindow();
     m_holdPad.store(!attached || GetForegroundWindow() == attached ? buttons : 0);
@@ -2815,6 +2815,9 @@ void OverlayInput::ProcessGamepadState(const XINPUT_STATE& state) {
     // 组合键全部按下才算开关组合
     // The whole toggle combo must be held
     const bool toggleComboDown = (padMask != 0u) && ((curPadBits & padMask) == padMask);
+    if (physical) trace::lastPadRead.store(now, std::memory_order_relaxed);
+    if (toggleComboDown && !m_prevToggleComboDown)
+        trace::Record("ToggleObserved: source=gamepad physical=%d", int(physical));
 
     // 轮盘组合键：全部按住才算按下，与菜单开关组合相同时让位给菜单开关。
     // Radial combo: pressed only while fully held; yields to the menu toggle when both use the same combo.
@@ -3170,10 +3173,15 @@ void OverlayInput::ProbeToggle(HWND window) {
     bool pad = false;
     if (mask) {
         NativeInputBypass bypass;
+        // Keep probe retries independent of the normal input path.
+        static XInputDisconnectedPollGate retry;
+        const auto now = GetTickCount64();
         for (DWORD n = 0; n < XUSER_MAX_COUNT && !pad; ++n) {
+            if (!retry.ShouldPoll(n, now)) continue;
             XINPUT_STATE state{};
             DWORD result = ERROR_DEVICE_NOT_CONNECTED;
             if (!g_xinputTrampolines.CallFirstState(n, &state, &result)) result = ::XInputGetState(n, &state);
+            retry.Record(n, result, now);
             if (result == ERROR_SUCCESS) {
                 pad = (crimson::PadButtons(state.Gamepad) & mask) == mask;
                 break;
@@ -3222,6 +3230,9 @@ void OverlayInput::UpdateFrame() {
     if (code != VK_SHIFT && (readKey(VK_SHIFT) & 0x8000)) mods |= 4u;
     const bool primaryDown = code != 0u && (readKey(static_cast<int>(code)) & 0x8000) != 0;
     const bool toggleKeyDown = primaryDown && mods == m_toggleKeyMods.load(std::memory_order_acquire);
+    if (code) trace::lastKeyRead.store(now, std::memory_order_relaxed);
+    if (toggleKeyDown && !m_prevF5Down && attached && fgMatches && !IsTextEditing())
+        trace::Record("ToggleObserved: source=poll");
     if (primaryDown && !m_tracePrimaryDown && !toggleKeyDown && attached && fgMatches && !IsTextEditing())
         trace::Record("ToggleFilter: source=poll reason=modifiers");
     m_tracePrimaryDown = primaryDown;

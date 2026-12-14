@@ -36,7 +36,7 @@ Renderer=DirectComposition
 | Appearance | RadialBackgroundOpacity | 100 | Percentage of the native radial backdrop strength, 0 through 100 |
 | Safety | CallbackTimeoutMs | 2000 | Elapsed time limit in milliseconds for a mod callback; 0 disables monitoring, 100 through 60000 are accepted |
 | Mods | mod_id | 1 | Written when the player toggles a mod in the mod list; 0 keeps that mod disabled, see [Enabling mods](Enabling-Mods.md) |
-| Diagnostics | ToggleProbe | false | Sample only the configured menu shortcuts for up to 180 seconds after startup while the game has focus. Requires logging and a restart. See [overlay diagnostics](Logging.md#overlay-diagnostics). |
+| Diagnostics | ToggleProbe | auto | Sample configured shortcuts while focused for up to 180 seconds after an input timeout. Use true for startup sampling or false to disable. Requires logging and a restart. See [overlay diagnostics](Logging.md#overlay-diagnostics). |
 | Diagnostics | Performance | true | Sample frame pacing, every mod overlay callback, and the memory and utilisation readings; disabling stops these performance samples |
 | Diagnostics | CrashReportsPerType | 5 | Number of recent reports to keep for each diagnostic report type across game sessions, from 1 to 5 |
 | Diagnostics | PeriodSeconds | 60 | Aggregation window in seconds, 10 through 600; one summary plus one memory and utilisation sample plus one line per overlay layer is written to the host log per window |

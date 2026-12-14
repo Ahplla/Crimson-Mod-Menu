@@ -170,11 +170,14 @@ void Overlay::WorkerLoop() {
 
     trace::Monitor monitor;
     const auto initial = HostConfigStore::Instance().GetSnapshot();
-    const auto probeUntil = GetTickCount64() + (initial.toggle_probe ? 180000 : 0);
-    LogInfo("OverlayConfig: backend=%s key=%s pad=%s key_source=%s pad_source=%s probe_seconds=%d build=%s %s",
+    trace::ProbeWindow probe(initial.toggle_probe, GetTickCount64());
+    bool sampling = false;
+    bool observing = false;
+    LogInfo("OverlayConfig: backend=%s key=%s pad=%s key_source=%s pad_source=%s probe_mode=%s probe_seconds=%d build=%s %s",
             UsesComposition() ? "DirectComposition" : "Present", initial.toggle_key.c_str(),
             initial.gamepad_toggle.c_str(), initial.toggle_source, initial.pad_source,
-            initial.toggle_probe ? 180 : 0, __DATE__, __TIME__);
+            probe.mode == ProbeMode::Auto ? "auto" : probe.mode == ProbeMode::Startup ? "startup" : "off",
+            probe.mode == ProbeMode::Off ? 0 : 180, __DATE__, __TIME__);
     ULONGLONG nextProbe = 0;
     ULONGLONG nextCompositionTick = GetTickCount64();
     for (;;) {
@@ -188,7 +191,7 @@ void Overlay::WorkerLoop() {
         const DWORD frameWait = nextCompositionTick > now ? static_cast<DWORD>(nextCompositionTick - now) : 0;
         const DWORD waitRes = UsesComposition()
             ? DcompBackend::WaitForWorkerEvents(handleCount, waitHandles, frameWait)
-            : WaitForMultipleObjects(handleCount, waitHandles, FALSE, now < probeUntil ? 32 : 250);
+            : WaitForMultipleObjects(handleCount, waitHandles, FALSE, sampling ? 32 : 250);
         ModuleInventoryTick();
         if (waitRes == WAIT_OBJECT_0) {
             break;
@@ -223,12 +226,22 @@ void Overlay::WorkerLoop() {
         auto& input = OverlayInput::Instance();
         monitor.Update(UsesComposition(), GetGameSessionState() == GameSessionState::Playing,
                        captured, input.GetAttachedWindow());
-        if (now < probeUntil && now >= nextProbe) {
-            nextProbe = now + 30;
+        const auto tick = GetTickCount64();
+        const bool active = probe.Update(tick, monitor.watch.warned, IsOpen(), IsHostLoggingEnabled());
+        if (active != observing) {
+            LogInfo("ToggleProbe: active=%d input_timeout=%d", int(active), int(monitor.watch.warned));
+            observing = active;
+        }
+        if (!active && sampling) {
+            input.ProbeToggle(nullptr);
+            sampling = false;
+        } else if (active && tick >= nextProbe) {
+            nextProbe = tick + 30;
             HWND candidate = GetForegroundWindow();
             DWORD pid = 0;
             if (candidate) GetWindowThreadProcessId(candidate, &pid);
-            input.ProbeToggle(pid == GetCurrentProcessId() ? candidate : nullptr);
+            sampling = pid == GetCurrentProcessId();
+            input.ProbeToggle(sampling ? candidate : nullptr);
         }
         if (UsesComposition() || (captured && IsWindow(captured))) {
             m_gameWindow.store(captured, std::memory_order_release);

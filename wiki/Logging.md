@@ -90,7 +90,11 @@ Use the session for the game executable. Check OverlayConfig for the selected re
 - A drawn frame still needs a successful submission. Check present_submit or post_fg_submit and the return code of the game presentation, or dcomp_commit for DirectComposition. These events cannot establish that the frame was visible.
 - OverlayHealth reports cumulative counts and window changes. Compare Present calls, frame preparation and input polls. The worker warns after 15 seconds of sustained input unavailability during play and after five seconds without the first menu submission. It shares the worker with DirectComposition, so a blocked worker can also delay diagnostics.
 
-For an unresponsive shortcut, close the game and set Logging=true and ToggleProbe=true in the existing [Diagnostics] section of CrimsonModMenu.ini. Restart, focus the game and try the configured shortcut during the first three minutes. The worker samples the keyboard binding and first connected controller independently of frame preparation. ToggleProbe only observes the configured shortcuts and never opens the menu. Brief taps can fall between samples. Remove ToggleProbe or set it to false after collecting the log. Each restart with the option enabled starts another sampling period.
+ToggleObserved marks a matching shortcut from normal polling before action filtering. A window message can arrive first or catch a shorter press. Check ToggleFilter and ToggleAction for rejection reasons. OverlayHealth shows the last keyboard poll and successful foreground physical controller read as tick timestamps in milliseconds (zero means no sample yet). A read does not imply a press.
+
+With logging enabled, the default ToggleProbe=auto starts independent sampling only after input_timeout during play. Keep the game in focus and try the shortcut again. Sampling stops on recovery, menu opening or after 180 seconds per continuous timeout. OverlayConfig reports the mode and time limit. Look for ToggleProbe active=1 and increasing probe_samples to confirm activity. Brief taps can fall between samples. The probe checks the configured keyboard shortcut and first connected controller without opening the menu.
+
+To disable sampling, set ToggleProbe=false under [Diagnostics]. For early startup issues, ToggleProbe=true starts a three-minute window when the overlay starts. Restart after changing this setting.
 
 ## Session module inventory
 

@@ -499,6 +499,25 @@ int TestModDiscoveryUiAndCallbacks() {
 int TestOverlayTrace() {
     CMM_EXPECT(cmm::TestAddonInventoryFilter());
     using namespace cmm::trace;
+    using cmm::ProbeMode;
+    ProbeWindow probe(ProbeMode::Auto, 100);
+    CMM_EXPECT(!probe.Update(300000, false, false, true));
+    CMM_EXPECT(!probe.Update(300001, true, false, false));
+    CMM_EXPECT(probe.Update(300002, true, false, true));
+    CMM_EXPECT(probe.Update(480001, true, false, true));
+    CMM_EXPECT(!probe.Update(480002, true, false, true));
+    CMM_EXPECT(!probe.Update(500000, true, false, true));
+    CMM_EXPECT(!probe.Update(500001, false, false, true));
+    CMM_EXPECT(probe.Update(520000, true, false, true));
+    CMM_EXPECT(!probe.Update(520001, true, true, true));
+    CMM_EXPECT(!probe.Update(520002, true, false, true));
+    CMM_EXPECT(!probe.Update(520003, false, false, true));
+    CMM_EXPECT(probe.Update(540000, true, false, true));
+    CMM_EXPECT(!probe.Update(540001, false, false, true));
+    ProbeWindow off(ProbeMode::Off, 100), startup(ProbeMode::Startup, 100);
+    CMM_EXPECT(!off.Update(20000, true, false, true));
+    CMM_EXPECT(startup.Update(100, false, false, true));
+    CMM_EXPECT(!startup.Update(180100, false, false, true));
     Watch watch;
     CMM_EXPECT(watch.Update(100, true) == 0);
     CMM_EXPECT(watch.Update(15099, true) == 0);
@@ -547,6 +566,7 @@ int TestOverlayTrace() {
     Submitted(first.id, true, "stale");
     CMM_EXPECT(pending == batch[0].id);
     Submitted(batch[0].id, true, "dcomp_commit");
+    CMM_EXPECT(lastPadRead.load() == 0);
     CMM_EXPECT(pending == 0);
     input.SetVirtualGamepadState({});
     input.SetToggleBindings("", "");
@@ -650,7 +670,7 @@ int TestHostConfigPersistence() {
     auto& store = cmm::HostConfigStore::Instance();
     store.SetPath(ini_path.wstring());
     const auto defaults = store.Load();
-    CMM_EXPECT(!defaults.toggle_probe);
+    CMM_EXPECT(defaults.toggle_probe == cmm::ProbeMode::Auto);
     CMM_EXPECT(defaults.crash_reports_per_type == 5);
     CMM_EXPECT(defaults.gamepad_icon_style == cmm::GamepadIconStyle::Xbox);
     CMM_EXPECT(defaults.toasts_enabled && store.ToastsEnabled());
@@ -726,6 +746,12 @@ int TestHostConfigPersistence() {
         {"Key:1+65", "Pad:4096", "F5", "Back,LeftShoulder"},
         {"Ctrl++A", "A,A", "F5", "Back,LeftShoulder"},
     };
+    for (const char* value : {"auto", "false", "invalid"}) {
+        std::ofstream(ini_path, std::ios::binary | std::ios::trunc) << "[Diagnostics]\nToggleProbe=" << value << '\n';
+        const auto expected = std::string_view(value) == "auto" ? cmm::ProbeMode::Auto : cmm::ProbeMode::Off;
+        CMM_EXPECT(store.Load().toggle_probe == expected);
+        CMM_EXPECT(store.SaveNow() && store.Load().toggle_probe == expected);
+    }
     for (const auto& test : bindings) {
         {
             std::ofstream file(ini_path, std::ios::binary | std::ios::trunc);
@@ -733,7 +759,7 @@ int TestHostConfigPersistence() {
             CMM_EXPECT(file.good());
         }
         const auto loaded = store.Load();
-        CMM_EXPECT(loaded.toggle_probe);
+        CMM_EXPECT(loaded.toggle_probe == cmm::ProbeMode::Startup);
         CMM_EXPECT(std::string_view(loaded.toggle_source) == (loaded.toggle_key == "F5" ? "invalid_fallback" : "ini"));
         CMM_EXPECT(loaded.toggle_key == test.savedKeyboard && loaded.gamepad_toggle == test.savedGamepad);
         cmm::OverlayInput::Instance().SetToggleBindings(loaded.toggle_key, loaded.gamepad_toggle);
@@ -3323,6 +3349,8 @@ int main() {
     if (std::getenv("CMM_TEST_OVERLAY_TRACE")) {
         cmm::SetLoggingEnabled(true);
         if (TestOverlayTrace() != 0) return 1;
+        if (RunPreparedTest(TestXInputHooksAndCursorClip) != 0) return 1;
+        CMM_EXPECT(cmm::trace::lastPadRead.load() != 0);
         if (TestReadableBindings() != 0) return 1;
         return TestHostConfigPersistence();
     }

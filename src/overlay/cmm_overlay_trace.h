@@ -1,6 +1,7 @@
 #pragma once
 
 #include "../core/cmm_log.h"
+#include "../core/cmm_config.h"
 #include <Windows.h>
 #include <atomic>
 #include <array>
@@ -46,7 +47,7 @@ struct Attempt {
 using Batch = std::array<Attempt, 32>;
 inline std::atomic<Tick> sequence{}, present{}, present1{}, tests{}, recursive{}, resizing{},
     wrongChain{}, native{}, prepares{}, prepared{}, polls{}, lastPrepare{}, lastPoll{},
-    lastPresent{}, exceptions{}, compositionTicks{}, attaches{}, probeSamples{};
+    lastPresent{}, exceptions{}, compositionTicks{}, attaches{}, probeSamples{}, lastKeyRead{}, lastPadRead{};
 inline std::atomic<HWND> presented{}, preparing{};
 inline std::atomic<const char*> attachState{"not_attempted"};
 inline std::atomic<Tick> pending{}, openedAt{}, drawn{}, failed{}, postFg{};
@@ -125,6 +126,27 @@ struct Watch {
 };
 inline Tick Age(Tick now, Tick then) { return then && now >= then ? now - then : 0; }
 
+// Allow one bounded observation window per continuous input timeout.
+struct ProbeWindow {
+    ProbeMode mode;
+    Tick until{};
+    bool triggered{};
+    ProbeWindow(ProbeMode policy, Tick now) : mode(policy), until(policy == ProbeMode::Startup ? now + 180000 : 0) {}
+    bool Update(Tick now, bool timedOut, bool menuOpen, bool logging) {
+        if (mode == ProbeMode::Auto) {
+            if (!timedOut) {
+                triggered = false;
+                until = 0;
+            } else if (!triggered && logging) {
+                triggered = true;
+                until = now + 180000;
+            }
+            if (menuOpen) until = 0;
+        }
+        return logging && now < until;
+    }
+};
+
 struct Monitor {
     Watch watch;
     HWND capture{}, attached{}, display{}, prep{};
@@ -161,13 +183,15 @@ struct Monitor {
                 "attached=%p foreground=%d visible=%d minimized=%d attach_attempts=%llu attach=%s "
                 "present=%llu present1=%llu tests=%llu recursive=%llu resizing=%llu wrong_chain=%llu "
                 "native=%llu composition_ticks=%llu prepare=%llu prepared=%llu polls=%llu "
-                "present_age_ms=%llu prepare_age_ms=%llu poll_age_ms=%llu exceptions=%llu probe_samples=%llu repeats=%u duplicates=%u",
+                "present_age_ms=%llu prepare_age_ms=%llu poll_age_ms=%llu exceptions=%llu probe_samples=%llu repeats=%u duplicates=%u "
+                "last_key_read_ms=%llu last_pad_read_ms=%llu",
                 composition ? "DirectComposition" : "Present", int(playing), window, shown, target, bound,
                 int(fg), int(IsWindowVisible(window)), int(IsIconic(window)), attaches.load(), attachState.load(),
                 present.load(), present1.load(), tests.load(), recursive.load(), resizing.load(),
                 wrongChain.load(), native.load(), compositionTicks.load(), prepares.load(), prepared.load(),
                 polls.load(), Age(now,lastPresent), Age(now,lastPrepare), Age(now,poll), exceptions.load(),
-                probeSamples.load(), repeats.load(), duplicates.load());
+                probeSamples.load(), repeats.load(), duplicates.load(),
+                lastKeyRead.load(std::memory_order_relaxed), lastPadRead.load(std::memory_order_relaxed));
     }
 };
 } // namespace cmm::trace

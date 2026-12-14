@@ -413,7 +413,7 @@ private:
     // 轮询 XInput 手柄状态并翻译为动作
     // Poll XInput gamepad state and translate it into actions
     void UpdateGamepad();
-    void ProcessGamepadState(const XINPUT_STATE& state);
+    void ProcessGamepadState(const XINPUT_STATE& state, bool physical);
     // 写入录制结果并结束按键录制
     // Store the capture result and end keybind capture
     void FinishKeybindCapture(KeybindCaptureResult result);
