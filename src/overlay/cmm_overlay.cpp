@@ -1,5 +1,6 @@
 #include "cmm_overlay.h"
 
+#include <algorithm>
 #include <utility>
 #include "cmm_font_loader.h"
 #include "cmm_key_icons.h"
@@ -167,6 +168,9 @@ void Overlay::WorkerLoop() {
     }
 
     ULONGLONG nextCompositionTick = GetTickCount64();
+    // 后台线程启动节拍：准备回调缺席告警以它为基准计算等待时间
+    // Worker start tick: the missing prepare-callback warning measures its wait from here
+    const ULONGLONG workerStartTick = GetTickCount64();
     for (;;) {
         HANDLE waitHandles[3] = {m_stopEvent};
         DWORD handleCount = 1;
@@ -200,6 +204,24 @@ void Overlay::WorkerLoop() {
         // 状态变化时补一条 Hook 快照日志，覆盖交换链捕获与输入钩子的后加载
         // Emit a hook snapshot log whenever state changes, covering swap-chain capture and late-loaded input hooks
         hook::TickHookDiagnostics(BuildHookDiagnosticsContext(!UsesComposition()));
+        // 每次会话只报一次：可绘制钩子已就绪但准备回调从未执行，说明我们的 Present 钩子没有进入调用链
+        // Reported once per session: drawable hooks are ready yet the prepare callback never ran, so our Present
+        // hook is absent from the call chain
+        if (!m_prepareAbsentLogged && now - workerStartTick >= 20000 &&
+            (UsesComposition() || hook::DxgiPresentHookEngine::Instance().IsSwapChainHooked()) &&
+            m_prepareCalls.load(std::memory_order_relaxed) == 0) {
+            m_prepareAbsentLogged = true;
+            const HWND latched = m_gameWindow.load(std::memory_order_acquire);
+            LogInfo("prepare_callback_absent=1; elapsed_ms=%llu; present_entries=%llu; "
+                    "latched_window=0x%p; valid=%d; visible=%d; iconic=%d",
+                    static_cast<unsigned long long>(now - workerStartTick),
+                    static_cast<unsigned long long>(
+                        hook::DxgiPresentHookEngine::Instance().GetPresentEntryCount()),
+                    static_cast<void*>(latched),
+                    (latched && IsWindow(latched)) ? 1 : 0,
+                    (latched && IsWindowVisible(latched)) ? 1 : 0,
+                    (latched && IsIconic(latched)) ? 1 : 0);
+        }
         if (UsesComposition()) {
             const ULONGLONG start = GetTickCount64();
             if (start >= nextCompositionTick) {
@@ -237,6 +259,7 @@ bool Overlay::Start(HMODULE selfModule) {
     // Per-frame prepare callback: attaches input, consumes pending actions, returns true when the menu should be drawn this frame
     hook::PresentFramePrepareCallback prepareCb = [this](HWND gameHwnd) -> bool {
         if (m_stopping.load(std::memory_order_acquire)) return false;
+        m_prepareCalls.fetch_add(1, std::memory_order_relaxed);
         // 性能诊断采样：关闭时只读一次原子量，不做任何统计
         // Performance diagnostics sampling: a disabled run performs one atomic read and no sampling
         if (Diagnostics::Instance().Enabled()) {
@@ -257,6 +280,28 @@ bool Overlay::Start(HMODULE selfModule) {
             (UsesComposition() || hook::DxgiPresentHookEngine::Instance().IsSwapChainHooked()) &&
             OverlayInput::Instance().GetAttachedWindow() == gameHwnd;
         if (readyToOpen && m_openRequested.exchange(false, std::memory_order_acq_rel) && !IsOpen()) Open();
+        // 就绪判定失败时补一行限频原因，把"按了热键没反应"变成可诊断的日志
+        // Emit one rate-limited reason line when readiness fails, turning "the hotkey did nothing" into a diagnosable entry
+        const auto logDroppedOpen = [this, gameHwnd](const char* source) {
+            const ULONGLONG tick = GetTickCount64();
+            if (tick - m_lastDroppedOpenTick < 5000) return;
+            m_lastDroppedOpenTick = tick;
+            const bool renderable = UsesComposition() ||
+                hook::DxgiPresentHookEngine::Instance().IsSwapChainHooked();
+            LogInfo("open_dropped=1; source=%s; window=0x%p; valid=%d; visible=%d; iconic=%d; "
+                    "swap_chain_hooked=%d; attached=%d",
+                    source, static_cast<void*>(gameHwnd),
+                    (gameHwnd && IsWindow(gameHwnd)) ? 1 : 0,
+                    (gameHwnd && IsWindowVisible(gameHwnd)) ? 1 : 0,
+                    (gameHwnd && IsIconic(gameHwnd)) ? 1 : 0,
+                    renderable ? 1 : 0,
+                    (OverlayInput::Instance().GetAttachedWindow() == gameHwnd) ? 1 : 0);
+        };
+        if (!readyToOpen && !IsOpen() && !m_requestDroppedLogged &&
+            m_openRequested.load(std::memory_order_acquire)) {
+            m_requestDroppedLogged = true;
+            logDroppedOpen("request");
+        }
         PrepareDialogs();
         OverlayInput::Instance().UpdateFrame();
         // 诊断页占用曲线：每秒一次，页面不可见时回调自行跳过，不进入采样。
@@ -277,6 +322,11 @@ bool Overlay::Start(HMODULE selfModule) {
                 }
             } else {
                 const auto acts = OverlayInput::Instance().ConsumePendingActions();
+                // 热键动作因未就绪被丢弃时同样记录原因，覆盖"按了开关热键却毫无反应"的场景
+                // Record the same reason when hotkey actions are discarded for readiness, covering "the toggle key did nothing"
+                if (!readyToOpen && std::find(acts.begin(), acts.end(), OverlayAction::ToggleOpen) != acts.end()) {
+                    logDroppedOpen("hotkey");
+                }
                 if (readyToOpen) {
                     for (OverlayAction a : acts) {
                         // 关闭后 200ms 内忽略残余 ToggleOpen，防止刚关又弹回。

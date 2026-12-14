@@ -79,6 +79,11 @@ public:
     // Bitmask of hooked swap-chain methods (diagnostics)
     std::uint32_t GetSwapChainHookMask() const noexcept;
 
+    // Present 入口累计调用次数，用于区分"我们的 Present 钩子不在链上"与"钩子已调用但在内部提前返回"
+    // Cumulative Present entry count, used to separate "our Present hook is not in the chain" from
+    // "the hook ran and returned early inside"
+    std::uint64_t GetPresentEntryCount() const noexcept;
+
     // 获取当前色彩模式：0=SDR, 1=scRGB (FP16), 2=HDR10_PQ (10-bit)
     // Get current color mode: 0=SDR, 1=scRGB (FP16), 2=HDR10_PQ (10-bit)
     int GetColorMode() const noexcept;
