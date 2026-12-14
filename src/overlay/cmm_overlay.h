@@ -1,4 +1,5 @@
 #pragma once
+#include "cmm_overlay_trace.h"
 
 #include <windows.h>
 #include <atomic>
@@ -38,7 +39,7 @@ public:
     bool BlocksModHotkeys() const;
     // 打开菜单
     // Open the menu
-    void Open();
+    void Open(trace::Attempt attempt = {});
     // 模组从任意线程请求显示页面，实际打开在下一次 Present 上完成。
     // Mods may request a page from any thread; opening occurs on the next Present.
     void RequestOpen() noexcept { m_openRequested.store(true, std::memory_order_release); }

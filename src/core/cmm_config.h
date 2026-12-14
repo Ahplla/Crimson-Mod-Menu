@@ -73,6 +73,9 @@ struct HostConfig {
     // Aggregation period for diagnostics output, 60 seconds by default, valid from 10 through 600 seconds
     int         crash_reports_per_type = thread_dump::kMaxReportsPerType;
     unsigned    diagnostics_period_seconds = 60;
+    bool        toggle_probe = false;
+    const char* toggle_source = "default";
+    const char* pad_source = "default";
     bool        logging_enabled   = true;        // 是否启用诊断日志文件输出（可在菜单或 INI 中关闭）
                                                  // Whether diagnostic log file output is enabled (can be disabled in menu or INI)
     bool        force_gamepad_ui  = false;       // 强制使用手柄风格 UI（键鼠用户也可预览手柄图标与虚拟键盘）

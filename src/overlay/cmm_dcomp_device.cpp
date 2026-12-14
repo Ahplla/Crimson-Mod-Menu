@@ -1,6 +1,7 @@
 #include "cmm_dcomp_device.h"
 
 #include "cmm_dcomp_render_target.h"
+#include "cmm_overlay_trace.h"
 #include "cmm_overlay_input.h"
 #include "cmm_overlay_renderer.h"
 #include "hook/cmm_dxgi_present_hook.h"
@@ -348,6 +349,7 @@ struct DcompBackend::Impl {
                                static_cast<float>(requestedHeight));
             return true;
         } __except (EXCEPTION_EXECUTE_HANDLER) {
+            trace::Exception("dcomp_draw");
             return false;
         }
     }
@@ -365,6 +367,7 @@ struct DcompBackend::Impl {
         }
         published.gameWindow.store(gameWindow, std::memory_order_release);
         const bool shouldDraw = prepare && prepare(gameWindow);
+        const auto attempt = trace::pending.load();
         if (!shouldDraw && !surfaceHasContent && !clearAfterResize) return true;
         HRESULT result = S_OK;
         if (shouldDraw) {
@@ -380,6 +383,7 @@ struct DcompBackend::Impl {
             result = d2dContext->EndDraw();
             d2dContext->SetTarget(nullptr);
             if (FAILED(result)) {
+                trace::Failed("dcomp_draw", result);
                 ReleaseDeviceOnly();
                 return false;
             }
@@ -389,6 +393,7 @@ struct DcompBackend::Impl {
         POINT offset{};
         result = compositionSurface->BeginDraw(nullptr, IID_PPV_ARGS(&updateContext), &offset);
         if (FAILED(result)) {
+            trace::Failed("dcomp_begin_surface", result);
             ReleaseDeviceOnly();
             return false;
         }
@@ -403,14 +408,17 @@ struct DcompBackend::Impl {
         }
         result = compositionSurface->EndDraw();
         if (FAILED(result)) {
+            trace::Failed("dcomp_end_surface", result);
             ReleaseDeviceOnly();
             return false;
         }
         result = compositionDevice->Commit();
         if (FAILED(result)) {
+            trace::Failed("dcomp_commit", result);
             ReleaseDeviceOnly();
             return false;
         }
+        if (shouldDraw) trace::Submitted(attempt, true, "dcomp_commit");
         surfaceHasContent = shouldDraw;
         clearAfterResize = false;
         return true;
