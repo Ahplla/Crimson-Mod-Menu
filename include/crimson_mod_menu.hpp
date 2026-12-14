@@ -633,9 +633,6 @@ inline bool LoadApi(CrimsonModMenuApiV1& out, HMODULE host = detail::HostModule(
     CMM_REQUIRE_ADVERTISED(prepare_hook_memory);
     CMM_REQUIRE_ADVERTISED(get_overlay_backend);
     CMM_REQUIRE_ADVERTISED(set_mod_key_hints);
-    CMM_REQUIRE_ADVERTISED(request_frame_depth);
-    CMM_REQUIRE_ADVERTISED(get_frame_depth_info);
-    CMM_REQUIRE_ADVERTISED(sample_frame_depth);
     CMM_REQUIRE_ADVERTISED(set_item_function_icon);
 #undef CMM_REQUIRE_ADVERTISED
     static_assert(offsetof(CrimsonModMenuApiV1, set_item_function_icon) + sizeof(api.set_item_function_icon) == sizeof(api),
@@ -1058,24 +1055,6 @@ public:
                                        static_cast<uint32_t>(wire.size())) != 0;
     }
     bool ClearKeyHints() const { return SetKeyHints({}); }
-    // 深度抓取：请求后宿主的深度钩子才会安装，撤销或注销即卸下
-    // Depth capture: the host installs its depth hooks only after a request, and withdraws or unregisters remove them
-    bool RequestFrameDepth(bool enabled) const {
-        return CRIMSON_API_HAS(Api(), request_frame_depth) &&
-               Api().request_frame_depth(id_.c_str(), enabled ? 1 : 0) != 0;
-    }
-    // 读取深度帧信息：没有请求过深度时返回 false
-    // Read depth frame info; false when the mod never asked for depth
-    bool GetFrameDepthInfo(CrimsonFrameDepthInfo& out) const {
-        out = {};
-        out.struct_size = sizeof(out);
-        return CRIMSON_API_HAS(Api(), get_frame_depth_info) && Api().get_frame_depth_info(id_.c_str(), &out) != 0;
-    }
-    // 按屏幕像素坐标取样：返回 0..1 设备深度，无数据时为负
-    // Sample one screen pixel: 0..1 device depth, negative when unavailable
-    float SampleFrameDepth(float pixel_x, float pixel_y) const {
-        return CRIMSON_API_HAS(Api(), sample_frame_depth) ? Api().sample_frame_depth(pixel_x, pixel_y) : -1.0f;
-    }
     bool SetEnabledListener(CrimsonModEnabledChangedFn fn, void* user_data,
                             uint32_t flags = CRIMSON_MOD_ENABLE_DEFAULT) const {
         return CRIMSON_API_HAS(Api(), set_enabled_listener) && Api().set_enabled_listener(id_.c_str(), fn, user_data, flags) != 0;
@@ -2414,13 +2393,6 @@ public:
     // Mod key hints: drawn by the host's keyguide bar, only on this mod's own third-level page, right of Esc
     bool SetKeyHints(const std::vector<KeyHint>& hints) const { return mod_.SetKeyHints(hints); }
     bool ClearKeyHints() const { return mod_.ClearKeyHints(); }
-    // 深度抓取：默认不装钩子，请求后才装
-    // Depth capture: no hook by default, installed only after a request
-    bool RequestFrameDepth(bool enabled) const { return mod_.RequestFrameDepth(enabled); }
-    bool GetFrameDepthInfo(CrimsonFrameDepthInfo& out) const { return mod_.GetFrameDepthInfo(out); }
-    float SampleFrameDepth(float pixel_x, float pixel_y) const {
-        return mod_.SampleFrameDepth(pixel_x, pixel_y);
-    }
     // 呈现帧信息：宿主开着帧生成层时 frames_per_interval 大于 1，叠加层纹理会被贴到插帧上
     // Present frame info: frames_per_interval is above 1 while a frame generation layer is on, which means the
     // overlay texture is repeated on generated frames

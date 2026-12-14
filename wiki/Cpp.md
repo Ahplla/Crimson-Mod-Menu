@@ -148,7 +148,6 @@ ItemBuilder chains .Description(), .Localized(lang, title, desc), .Tooltip(), .L
 | Dialogs and Toasts | Toast, CancelToast, UpdateToast, DismissToast, ShowDialog, ShowInputDialog, ShowKnowledgePopup, CloseDialog |
 | Pages and overlays | OpenPage, ClosePage, SetOverlay, SetOverlayEnabled, RemoveOverlay |
 | Hotkeys and hooks | OnHotkey, OnItemHotkey, ScanAndHook, InstallHook, InstallExportHook |
-| Depth capture | RequestFrameDepth, GetFrameDepthInfo, SampleFrameDepth |
 | Managed files and logs | DataDir, FileExists, ReadModFile, WriteModFile, RemoveModFile, LogTrace, LogDebug, LogInfo, LogWarn, LogError |
 
 ## Legacy 1.1.0 C++ SDK (Client, Mod, TextEditor)

@@ -6,7 +6,6 @@
 #include "cmm_registry.h"
 #include "cmm_mod_persistence.h"
 #include "../core/cmm_mod_log.h"
-#include "../overlay/hook/cmm_frame_depth.h"
 #include "../overlay/hook/cmm_managed_hooks.h"
 #include "crimson_mod_menu.hpp"
 #include "../bridge/cmm_i18n.h"
@@ -747,9 +746,6 @@ bool ModRegistry::UnregisterMod(const std::string& mod_id) {
     ChartStore::Instance().RemoveMod(mod_id);
     ModLogStore::Instance().CloseMod(mod_id);
     hook::ManagedHookManager::Instance().RemoveModHooks(mod_id);
-    // 注销即撤销深度请求：最后一个请求撤销后钩子会被卸下
-    // Unregistering withdraws the depth request; the hooks come off with the last withdrawal
-    frame_depth::Release(mod_id);
     RemoveToastsLocked(&mod_id);
     if (m_custom_page.active && m_custom_page.mod_id == mod_id) {
         released.push_back(std::move(m_custom_page.callbackModule));
