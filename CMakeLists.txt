@@ -102,7 +102,6 @@ set(CMM_CORE_SOURCES
     src/overlay/cmm_overlay_input.cpp
     src/overlay/cmm_tsf_ime.cpp
     src/overlay/hook/cmm_function_hooks.cpp
-    src/overlay/hook/cmm_frame_depth.cpp
     src/overlay/hook/cmm_managed_hooks.cpp
     src/overlay/hook/cmm_present_compositor.cpp
     src/overlay/cmm_present_batch.cpp

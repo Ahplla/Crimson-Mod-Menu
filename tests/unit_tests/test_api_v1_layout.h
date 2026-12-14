@@ -282,7 +282,7 @@ static_assert(CRIMSON_EDITOR_FOCUSED == 8);
 
 // 当前 v1 的 Win64 布局；新增成员追加到表尾并保留既有前缀。
 // Current v1 Win64 layout; append members at the tail and preserve existing prefixes.
-static_assert(sizeof(CrimsonModMenuApiV1) == 1008);
+static_assert(sizeof(CrimsonModMenuApiV1) == 984);
 static_assert(offsetof(CrimsonModMenuApiV1, scroll_tab) == 472);
 static_assert(offsetof(CrimsonModMenuApiV1, get_tab_scroll) == 480);
 static_assert(offsetof(CrimsonModMenuApiV1, configure_mod_log) == 488);
@@ -345,18 +345,10 @@ static_assert(offsetof(CrimsonModMenuApiV1, windows_hook_remove) == 936);
 static_assert(offsetof(CrimsonModMenuApiV1, scan_imports) == 944);
 static_assert(offsetof(CrimsonModMenuApiV1, prepare_hook_memory) == 952);
 static_assert(offsetof(CrimsonModMenuApiV1, get_overlay_backend) == 960);
-// 模组按键提示与深度抓取都追加在表尾；提示由宿主按键提示条画在 Esc 右边，深度钩子只有模组请求时才装。
-// Mod key hints and depth capture are both appended at the table tail; the host keyguide bar draws hints to
-// the right of Esc and depth hooks are installed only when a mod asks.
+// 模组按键提示追加在表尾；提示由宿主按键提示条画在 Esc 右边。
+// Mod key hints are appended at the table tail; the host keyguide bar draws hints to the right of Esc.
 static_assert(offsetof(CrimsonModMenuApiV1, set_mod_key_hints) == 968);
-static_assert(offsetof(CrimsonModMenuApiV1, request_frame_depth) == 976);
-static_assert(offsetof(CrimsonModMenuApiV1, get_frame_depth_info) == 984);
-static_assert(offsetof(CrimsonModMenuApiV1, sample_frame_depth) == 992);
-static_assert(offsetof(CrimsonModMenuApiV1, set_item_function_icon) == 1000);
-static_assert(sizeof(CrimsonFrameDepthInfo) == 20);
-static_assert(offsetof(CrimsonFrameDepthInfo, width) == 4);
-static_assert(offsetof(CrimsonFrameDepthInfo, captures) == 12);
-static_assert(offsetof(CrimsonFrameDepthInfo, valid) == 16);
+static_assert(offsetof(CrimsonModMenuApiV1, set_item_function_icon) == 976);
 static_assert(sizeof(CrimsonKeyHint) == 24);
 static_assert(alignof(CrimsonKeyHint) == 8);
 static_assert(offsetof(CrimsonKeyHint, key) == 0);

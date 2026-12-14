@@ -1090,34 +1090,6 @@ typedef struct CrimsonKeyHint {
 // A zero count or a null hints pointer clears every hint of the mod; unregistering or disabling the mod clears them too.
 typedef int (*CrimsonModMenuSetKeyHintsFn)(const char*, const CrimsonKeyHint*, uint32_t);
 
-// 深度抓取开关：enable 为 1 请求、0 撤销；模组注销时宿主自动撤销。成功返回 1。
-// Depth capture switch: 1 requests and 0 withdraws; unregistering the mod withdraws automatically. Returns 1 on success.
-typedef int (*CrimsonModMenuRequestFrameDepthFn)(const char*, int enable);
-// 深度帧信息；调用前把 struct_size 填成 sizeof(CrimsonFrameDepthInfo)。
-// Depth frame info; set struct_size to sizeof(CrimsonFrameDepthInfo) before calling.
-typedef struct CrimsonFrameDepthInfo {
-    uint32_t struct_size;
-    // 深度图宽度（与游戏后台缓冲一致）
-    // Depth image width, matching the game's back buffer
-    uint32_t width;
-    // 深度图高度
-    // Depth image height
-    uint32_t height;
-    // 已完成的抓取次数，可用来判断是否拿到新数据
-    // Completed capture count, usable to tell whether fresh data arrived
-    uint32_t captures;
-    // 1 表示当前有可用的一帧深度
-    // 1 means one usable frame of depth is available
-    uint8_t  valid;
-    uint8_t  reserved[3];
-} CrimsonFrameDepthInfo;
-// 读取深度帧信息：该模组没有请求过深度时返回 0。
-// Read depth frame info; returns 0 when the mod never asked for depth.
-typedef int (*CrimsonModMenuGetFrameDepthInfoFn)(const char*, CrimsonFrameDepthInfo*);
-// 按屏幕像素坐标取样：返回 0..1 的设备深度，无效时返回负值。反向 Z 等解释方式由模组自行决定。
-// Sample one screen pixel: returns 0..1 device depth, or a negative value when unavailable. Interpreting
-// reversed Z or the near plane is up to the mod.
-typedef float (*CrimsonModMenuSampleFrameDepthFn)(float pixel_x, float pixel_y);
 typedef int (*CrimsonModMenuSetItemPresentationFn)(const char*, const char*, const char*, uint32_t);
 // 普通设置行的图标使用从上到下、非预乘的 RGBA8；宿主在返回前复制像素，传空指针清除。
 // Ordinary setting-row icons use top-down straight RGBA8; the host copies pixels before returning, and a null descriptor clears the icon.
@@ -2027,20 +1999,6 @@ typedef struct CrimsonModMenuApiV1 {
     // the Esc box in published order, so a mod never has to draw the key legend itself; they disappear with the
     // page, the unregistration or the disabling of the mod.
     CrimsonModMenuSetKeyHintsFn set_mod_key_hints;
-    // 深度抓取请求：默认关闭，宿主不安装任何深度钩子；第一个请求到达后才装上，最后一个撤销时全部卸下。
-    // 目前只支持 32 位浮点深度（D32_FLOAT），其他格式宿主会明确记录不支持，取样一律返回负值。
-    // Depth capture request: off by default and the host installs no depth hook; the first request installs them
-    // and the last withdrawal removes them. Only 32-bit float depth (D32_FLOAT) is supported today, other
-    // formats are logged as unsupported and every sample reports a negative value.
-    CrimsonModMenuRequestFrameDepthFn request_frame_depth;
-    // 读取最近一帧深度的尺寸与有效性；该模组没有请求过深度时返回 0 且不写结构。
-    // Read the size and validity of the latest depth frame; returns 0 without touching the struct when the mod
-    // never asked for depth.
-    CrimsonModMenuGetFrameDepthInfoFn get_frame_depth_info;
-    // 按屏幕像素坐标取样，返回 0..1 的设备深度；越界、没有数据或不支持时返回负值。
-    // Sample one screen pixel and return 0..1 device depth; out of range, no data or unsupported formats return
-    // a negative value.
-    CrimsonModMenuSampleFrameDepthFn sample_frame_depth;
     int (*set_item_function_icon)(const char* mod_id, const char* tab_key, const char* item_key, CrimsonFunctionIcon icon);
 } CrimsonModMenuApiV1;
 
