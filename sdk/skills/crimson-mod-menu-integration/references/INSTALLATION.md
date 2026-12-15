@@ -22,6 +22,6 @@ From the crimson-mod-menu-integration skill folder in PowerShell, point -SdkRoot
 .\scripts\Validate-Integration.ps1 -SdkRoot 'C:\path\to\Crimson-Mod-Menu'
 ```
 
-Requirements: Windows, PowerShell 5.1 or later, CMake 3.25+, and a Visual Studio x64 C++ toolchain. Pass -Generator to select a specific Visual Studio generator, or -CheckOnly to verify the public entry headers without building.
+Requirements: Windows, PowerShell 5.1 or later, CMake 3.25+, and a Visual Studio x64 C++ toolchain. Pass -Generator to select a specific Visual Studio generator, or -CheckOnly to verify the public entry headers and the required enable API header without building.
 
-The probe compiles the integration templates and loads a synthetic CrimsonModMenu.asi fixture to exercise API negotiation, older prefixes, malformed tables, registration, and settings callbacks. When tests/unit_tests/test_api_v1_layout.h is present in -SdkRoot, it also validates upstream x64 struct layout assertions. Always test the built Release x64 .asi against a real Crimson Mod Menu host in game to verify full capabilities, INI I O, and gameplay behavior.
+The probe compiles the integration templates and loads a synthetic CrimsonModMenu.asi fixture to exercise API negotiation, older prefixes, malformed tables, registration, and settings callbacks. The full fixture covers all 984 bytes of the 1.6.0 API v1 table, including the overlay backend, key hints and function icon operations. When tests/unit_tests/test_api_v1_layout.h is present in -SdkRoot, it also validates upstream x64 struct layout assertions. Always test the built Release x64 .asi against a real Crimson Mod Menu host in game to verify full capabilities, INI I O, and gameplay behavior.
