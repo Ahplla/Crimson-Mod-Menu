@@ -223,6 +223,11 @@ typedef struct CrimsonBindingFilter {
     uint32_t deny_count;
 } CrimsonBindingFilter;
 
+// 大型下拉列表的 UTF-8 字节总数不含结尾的空字符。此限制不改变 v1 布局。
+// Large dropdowns only. Total UTF-8 label bytes exclude NUL terminators. No v1 layout change.
+#define CRIMSON_DROPDOWN_MAX_OPTIONS 16384u
+#define CRIMSON_DROPDOWN_MAX_LABEL_BYTES (2u * 1024u * 1024u)
+
 // 控件约束
 // Control constraints
 typedef struct CrimsonSettingConstraints {
@@ -246,8 +251,10 @@ typedef struct CrimsonSettingConstraints {
     // Enum options (for DROPDOWN or ENUM_BUTTON)
     const char* const* options;     // 已按当前 lang_code 本地化的 UTF-8 选项数组
                                     // UTF-8 option array already localized for the current lang_code
-    // 选项数量
-    // Option count
+    // DROPDOWN 超过 256 项时使用可搜索列表，回调仍返回原始的零基下标。
+    // Above 256 entries DROPDOWN opens a searchable list. Values remain original zero-based indices.
+    // 旧宿主和其他控件仍以 256 项为限。大列表的上限见 CRIMSON_DROPDOWN_MAX_OPTIONS。
+    // Older hosts and other controls retain the 256 limit. See CRIMSON_DROPDOWN_MAX_OPTIONS.
     uint32_t           option_count;
 
     // 文本约束（用于 TEXT 与 MULTILINE_TEXT）

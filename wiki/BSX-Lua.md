@@ -19,7 +19,7 @@ Product versions, Lua API levels, BSX service versions, the Crimson Mod Menu API
 
 ## Display and controls
 
-Each script becomes one mod, and its first six eligible panels become individual tabs. Remaining panels share a More panels tab, respecting the host's seven-tab limit. Loaded scripts with settings.ini entries and no eligible panel receive a Settings tab. Lists exceeding the host's 256-option limit display a notice directing the player to BSX Overlay.
+Each script becomes one mod, and its first six eligible panels become individual tabs. Remaining panels share a More panels tab, respecting the host's seven-tab limit. Loaded scripts with settings.ini entries and no eligible panel receive a Settings tab. Complete BSX Lua UI v5 lists can use the [searchable picker](Usage.md#search) above 256 options. The service limits listboxes to 2,048 items and 128 KiB of list data. An unselected list can also show a leading None entry. Selecting a result still submits its original zero-based BSX index.
 
 | BSX content | Crimson Mod Menu presentation |
 | --- | --- |

@@ -260,9 +260,9 @@ private:
     // Jump to the selected result in the search modal (mod or tab/item) and close the modal
     void JumpToSearchResult(std::size_t resultIndex);
     void ClearSearchQuery();
-    // 字体搜索与设置搜索共用清空语义，清空时保留编辑会话和输入法保护。
-    // Font and settings searches share clear semantics, preserving the editing session and IME protection.
-    void ClearFontSearch();
+    // 选择器搜索与设置搜索共用清空语义，清空时保留编辑会话和输入法保护。
+    // Picker and settings searches share clear semantics, preserving the editing session and IME protection.
+    void ClearBrowserSearch();
     void CaptureModalExit(unsigned id);
     void CloseFileBrowser();
     // [GameHTML] modalmessage.thtml:18-26：盘符弹窗沿用共用退出快照与淡出。
