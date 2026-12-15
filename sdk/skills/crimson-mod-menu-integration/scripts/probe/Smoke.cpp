@@ -43,13 +43,13 @@ void CheckSettings(const CrimsonModRegistration& reg, const IniToggle& settings,
             reg.reset_defaults && reg.on_save_config);
     CrimsonModTabList tabs{};
     Require(reg.get_tabs("por-br", &tabs, reg.user_data) == 1);
-    Require(tabs.tab_count == 1 && std::strcmp(tabs.tabs[0].title, "Settings") == 0);
+    Require(tabs.tab_count == 1 && std::strcmp(tabs.tabs[0].title, "Geral") == 0);
     Require(std::strcmp(tabs.tabs[0].key, "General") == 0);
     CrimsonModTabContent pt{};
     Require(reg.get_tab_content("General", "por-br", &pt, reg.user_data) == 1);
     Require(pt.section_count == 1 && pt.sections[0].item_count == 1);
     const auto& alternate = pt.sections[0].items[0];
-    Require(std::strcmp(alternate.title, "Show the overlay") == 0);
+    Require(std::strcmp(alternate.title, "Mostrar sobreposição") == 0);
     Require(alternate.current_value.bool_val == 0 && alternate.default_value.bool_val == 1);
 
     const auto on = crimson::Value(true);

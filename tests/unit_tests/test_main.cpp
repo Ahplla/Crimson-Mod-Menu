@@ -3205,6 +3205,7 @@ int TestFileBrowserBackgroundIo();
 int TestSdkCompatibility();
 int TestSdkCompatibilityAnsi();
 int TestSdkApp();
+int TestSdkLocalization();
 int TestGameFontFallbacks();
 int TestRadialMenu();
 int TestRadialFavorites();
@@ -3223,6 +3224,10 @@ int main() {
     // The test process is not the game, so the host entry refuses by default; allow it so real initialization
     // paths such as the window watchdog stay covered
     SetEnvironmentVariableW(L"CMM_ALLOW_NON_GAME_PROCESS", L"1");
+    if (std::getenv("CMM_TEST_LOCALIZATION_ONLY")) {
+        if (TestGameLanguageDetection() || TestSdkLocalization()) return 1;
+        return TestSdkApp();
+    }
     if (std::getenv("CMM_TEST_THREAD_DUMP_ONLY")) return TestThreadDump();
     if (std::getenv("CMM_TEST_PRESENT_ONLY")) {
         if (RunPreparedTest(TestPresentBackendBackBufferLifetime) != 0) return 1;
@@ -3242,6 +3247,7 @@ int main() {
         return result;
     }
     if (TestSdkCompatibility() != 0 || TestSdkCompatibilityAnsi() != 0 || TestGameFontFallbacks() != 0) return 1;
+    if (RunPreparedTest(TestSdkLocalization) != 0) return 1;
     if (RunPreparedTest(TestSdkApp) != 0) return 1;
     if (std::getenv("CMM_TEST_IME_ONLY")) {
         cmm::InstallCrashHandler();

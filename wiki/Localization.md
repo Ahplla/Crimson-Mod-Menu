@@ -23,11 +23,17 @@ The host passes lang_code to content query callbacks. Return titles, description
 | tur | Turkish |
 | ara | Arabic |
 
-Auto is a configuration choice; content queries receive the resolved canonical language such as eng, zho-cn, or ger. Keep mod_id, tab keys, section keys, item keys, and option ordering stable across languages so persisted values retain their exact meaning.
+Auto is a host preference. Callbacks receive the resolved canonical code. Keep mod IDs, tab, section and item keys, and option order stable across languages.
 
 ## Localized mod info, tabs, & items
 
-In the Latest C++ SDK, LocalizedInfo, LocalizedHomepage, TabBuilder::Localized, and ItemBuilder::Localized store per-language translations that are resolved automatically whenever the menu language switches. In legacy or C integrations, switch on lang_code inside get_mod_info, get_tabs, and get_tab_content using UTF-8 strings backed by stable storage.
+Prefer the canonical codes above or the constants in crimson::language. The current C++ header shares the host's code aliases. For example, pt-BR maps to por-br, deu to ger, fra to fre, zh-CN to zho-cn and zh-TW to zho-tw. es-ES and es-MX select spa-es and spa-mx respectively. Matching ignores ASCII case, surrounding spaces and tabs, and treats underscores as hyphens. Native display names and Auto resolution belong to the host.
+
+For each field, App checks the nonempty canonical translation first, then aliases in the order in crimson::language::Languages, then the original text. Registration order between an alias and a canonical key makes no difference. Unknown codes remain separate from eng. Rebuild mods that embed the previous C++ header to get this behavior.
+
+LocalizedOptions supplies labels for Dropdown, EnumButton and MultiSelect. Pass one nonempty label per original option, in the same order. Invalid lists are ignored. Without a matching list the entire original list is used. The title, selection index, bit mask and saved values are independent of these labels. LocalizedTooltip follows the queried tab language on hosts with set_item_tooltip.
+
+With older headers or custom C callbacks, handle lang_code in get_mod_info, get_homepage, get_tabs and get_tab_content. Supply the matching constraints.options array yourself and keep its strings and pointers valid until the host copies them.
 
 <!-- sdk-tabs:start -->
 
@@ -40,10 +46,14 @@ void ConfigureTranslations(crimson::App& app, crimson::Setting<bool>& enabled) {
        .LocalizedInfo("ger", "Kampf-Anzeige", "Verbessert die Sichtbarkeit von Angriffssignalen.");
 
     auto tab = app.Tab("General", "General").Localized("ger", "Allgemein");
-    tab.Section("Main", "Main")
-       .Toggle("Enabled", "Enable indicator", enabled)
+    auto main = tab.Section("Main", "Main").Localized("ger", "Hauptmenü");
+    main.Toggle("Enabled", "Enable indicator", enabled)
        .Description("Turns the telegraph indicator on or off.")
        .Localized("ger", "Anzeige aktivieren", "Schaltet die Anzeige ein oder aus.");
+
+    main.Dropdown("Color", "Color", 0, {"Blue", "Green"})
+        .Localized(crimson::language::BrazilianPortuguese, "Cor")
+        .LocalizedOptions(crimson::language::BrazilianPortuguese, {"Azul", "Verde"});
 }
 ```
 
@@ -52,10 +62,9 @@ void ConfigureTranslations(crimson::App& app, crimson::Setting<bool>& enabled) {
 ```cpp
 int GetTabsLocalizedLegacy(const char* lang, CrimsonModTabList* out, void*) {
     const bool de = lang && std::strcmp(lang, "ger") == 0;
-    static thread_local CrimsonModTabDescriptor tab;
-    tab.tab_key = "General";
-    tab.tab_title = de ? "Allgemein" : "General";
-    out->tabs = &tab;
+    static const CrimsonModTabDescriptor tabs[] = {{"General", "General"}, {"General", "Allgemein"}};
+    if (!out) return 0;
+    out->tabs = &tabs[de ? 1 : 0];
     out->tab_count = 1;
     return 1;
 }
@@ -66,11 +75,10 @@ int GetTabsLocalizedLegacy(const char* lang, CrimsonModTabList* out, void*) {
 ```c
 int GetTabsLocalizedC(const char* lang, CrimsonModTabList* out, void* user) {
     const int de = lang && strcmp(lang, "ger") == 0;
-    static CrimsonModTabDescriptor tab;
+    static const CrimsonModTabDescriptor tabs[] = {{"General", "General"}, {"General", "Allgemein"}};
     (void)user;
-    tab.tab_key = "General";
-    tab.tab_title = de ? "Allgemein" : "General";
-    out->tabs = &tab;
+    if (!out) return 0;
+    out->tabs = &tabs[de ? 1 : 0];
     out->tab_count = 1;
     return 1;
 }
@@ -96,7 +104,8 @@ copy_active_language belongs to CrimsonModMenuApiV1 and copies the resolved acti
 ```cpp
 // Query the active menu language with a fallback string.
 std::string GetMenuLanguage(crimson::App& app) {
-    return app.Client().ActiveLanguage("eng");
+    auto code = app.Client().ActiveLanguage();
+    return code.empty() ? "eng" : code;
 }
 ```
 
@@ -104,17 +113,19 @@ std::string GetMenuLanguage(crimson::App& app) {
 
 ```cpp
 std::string GetMenuLanguageLegacy(crimson::Client& client) {
-    return client.ActiveLanguage("eng");
+    const auto& api = client.Api();
+    char code[32]{};
+    if (CRIMSON_API_HAS(api, copy_active_language) && api.copy_active_language(code, sizeof(code)))
+        return code;
+    return "eng";
 }
 ```
 
 #### C API
 
 ```c
-void CopyMenuLanguageC(const CrimsonModMenuApiV1* api, char* out_buf, uint32_t cap) {
-    if (!api || !CRIMSON_API_HAS(*api, copy_active_language) || !api->copy_active_language(out_buf, cap)) {
-        // Retain the previous valid language or default to eng
-    }
+int CopyMenuLanguageC(const CrimsonModMenuApiV1* api, char* out_buf, uint32_t cap) {
+    return api && CRIMSON_API_HAS(*api, copy_active_language) && api->copy_active_language(out_buf, cap);
 }
 ```
 

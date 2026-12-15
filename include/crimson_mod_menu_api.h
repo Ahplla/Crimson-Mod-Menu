@@ -483,8 +483,8 @@ typedef struct CrimsonCustomRenderContext {
     int         hovered;
     int         input_device;               // 输入设备：0 为键鼠，1 为手柄。
                                             // 0 = KeyboardMouse, 1 = Gamepad
-    // 当前语言代码（如 "zh-CN"）
-    // Current language code (e.g. "zh-CN")
+    // 当前语言代码（如 "zho-cn"）
+    // Current language code (e.g. "zho-cn")
     const char* lang_code;
 } CrimsonCustomRenderContext;
 

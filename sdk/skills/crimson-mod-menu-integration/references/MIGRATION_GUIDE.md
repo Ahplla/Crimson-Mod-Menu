@@ -4,7 +4,7 @@ Use [OPTION_MAP.md](../assets/OPTION_MAP.md) to inventory every setting, hotkey,
 
 ## Migrating from INIMETA or INI Master
 
-1. Remove retired INIMETA or INI Master metadata, build steps, and obsolete assets from the active mod project.
+1. Preserve existing translations and option order before removing retired metadata, build steps, and obsolete assets.
 2. Preserve Win32 version resources and existing INI paths, keys, defaults, and text encoding when users or external tools rely on them.
 3. Decide between host managed persistence and a mod owned INI:
    1. Host managed persistence (recommended for new or ordinary mods): call EnableHostPersistence (or crimson::App::EnablePersistence) and read stored values before registering. When importing settings from a legacy INI, validate every imported value and keep the original INI as a backup for rollback.

@@ -29,6 +29,73 @@
 
 namespace crimson {
 
+// 宿主和 SDK 共用的语言代码。Auto 和系统语言检测由宿主处理。
+// Shared by the host and SDK. Auto and locale detection belong to the host.
+namespace language {
+inline constexpr char English[] = "eng";
+inline constexpr char SimplifiedChinese[] = "zho-cn";
+inline constexpr char TraditionalChinese[] = "zho-tw";
+inline constexpr char Korean[] = "kor";
+inline constexpr char Japanese[] = "jpn";
+inline constexpr char German[] = "ger";
+inline constexpr char French[] = "fre";
+inline constexpr char SpanishSpain[] = "spa-es";
+inline constexpr char SpanishMexico[] = "spa-mx";
+inline constexpr char BrazilianPortuguese[] = "por-br";
+inline constexpr char Russian[] = "rus";
+inline constexpr char Italian[] = "ita";
+inline constexpr char Polish[] = "pol";
+inline constexpr char Turkish[] = "tur";
+inline constexpr char Arabic[] = "ara";
+
+struct Entry {
+    const char* code;
+    const char* aliases[10];
+};
+
+inline constexpr Entry Languages[] = {
+    {English, {"en", "en-us", "en-gb", "english"}},
+    {SimplifiedChinese, {"zh", "zh-cn", "zh-hans", "zh-sg", "chs", "cn", "schinese", "simplifiedchinese"}},
+    {TraditionalChinese, {"zh-tw", "zh-hk", "zh-mo", "zh-hant", "cht", "tw", "tchinese", "traditionalchinese"}},
+    {Korean, {"ko", "ko-kr", "kr", "korean", "koreana"}},
+    {Japanese, {"ja", "ja-jp", "jp", "japanese"}},
+    {German, {"de", "de-de", "deu", "german"}},
+    {French, {"fr", "fr-fr", "fra", "french"}},
+    {SpanishSpain, {"es", "es-es", "spanish"}},
+    {SpanishMexico, {"es-mx", "es-419", "latam"}},
+    {BrazilianPortuguese, {"pt", "pt-br", "pt-pt", "brazilian", "brazilianportuguese", "portuguese"}},
+    {Russian, {"ru", "ru-ru", "russian"}},
+    {Italian, {"it", "it-it", "italian"}},
+    {Polish, {"pl", "pl-pl", "polish"}},
+    {Turkish, {"tr", "tr-tr", "turkish"}},
+    {Arabic, {"ar", "ar-sa", "arabic"}},
+};
+
+inline std::string Normalize(std::string_view code) {
+    while (!code.empty() && (code.front() == ' ' || code.front() == '\t')) code.remove_prefix(1);
+    while (!code.empty() && (code.back() == ' ' || code.back() == '\t')) code.remove_suffix(1);
+    std::string out(code);
+    for (char& c : out) {
+        if (c == '_') c = '-';
+        else if (c >= 'A' && c <= 'Z') c = static_cast<char>(c + ('a' - 'A'));
+    }
+    return out;
+}
+
+inline const Entry* Find(std::string_view normalized) {
+    for (const auto& entry : Languages)
+        if (normalized == entry.code) return &entry;
+    for (const auto& entry : Languages) {
+        for (const auto* alias : entry.aliases) {
+            if (!alias) break;
+            if (normalized == alias) return &entry;
+        }
+    }
+    return nullptr;
+}
+} // namespace language
+
+
 // 构造字符串值
 // Build a string setting value
 inline CrimsonSettingValue Value(const char* text) { CrimsonSettingValue v{}; v.type = CRIMSON_VALUE_STRING; v.str_val = text; return v; }
@@ -2141,6 +2208,19 @@ private:
 };
 
 class App {
+    // 先查规范代码，再依次查别名，与注册顺序无关。
+    // Keep registrations separate so canonical text wins regardless of registration order.
+    struct Locale {
+        std::string key;
+        const language::Entry* entry = nullptr;
+
+        Locale() = default;
+        explicit Locale(const char* code)
+            : key(language::Normalize(code ? code : "")), entry(language::Find(key)) {
+            if (entry) key = entry->code;
+        }
+    };
+
 public:
     struct TabData;
     struct SectionData;
@@ -2172,7 +2252,9 @@ public:
     }
     App& LocalizedInfo(std::string lang_code, std::string name, std::string description = {}) {
         std::lock_guard<std::mutex> lock(mutex_);
-        localized_info_[NormalizeLang(lang_code)] = LocalizedPair{std::move(name), std::move(description)};
+        const auto key = language::Normalize(lang_code);
+        localized_info_name_[key] = std::move(name);
+        localized_info_description_[key] = std::move(description);
         return *this;
     }
     App& Homepage(std::string url, std::string title = {}, std::string summary = {}) {
@@ -2188,7 +2270,9 @@ public:
         std::lock_guard<std::mutex> lock(mutex_);
         has_homepage_ = true;
         has_homepage_callback_ = true;
-        localized_homepage_[NormalizeLang(lang_code)] = LocalizedPair{std::move(title), std::move(summary)};
+        const auto key = language::Normalize(lang_code);
+        localized_homepage_title_[key] = std::move(title);
+        localized_homepage_summary_[key] = std::move(summary);
         return *this;
     }
 
@@ -2474,15 +2558,17 @@ public:
         int32_t status_tone = 0;
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            auto* item = FindItemLocked(tab_key, item_key);
+            const TabData* tab = nullptr;
+            auto* item = FindItemLocked(tab_key, item_key, &tab);
             if (!item || item->control_type != CRIMSON_CONTROL_PROGRESS_BAR) return false;
             WriteValueLocked(*item, Value(value));
             if (!overlay_text.empty()) item->overlay_text = std::move(overlay_text);
             if (tone >= 0) item->status_tone = tone;
             if (!started_) return true;
             key_copy = item->key;
-            title_copy = item->title;
-            desc_copy = item->description;
+            const auto& locale = tab->content_language;
+            title_copy = PickLocalized(item->localized_titles, locale, item->title);
+            desc_copy = PickLocalized(item->localized_descriptions, locale, item->description);
             overlay_copy = item->overlay_text;
             def_val = item->float_default;
             cur_val = ReadFloatLocked(*item);
@@ -2509,14 +2595,16 @@ public:
         int32_t status_tone = 0;
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            auto* item = FindItemLocked(tab_key, item_key);
+            const TabData* tab = nullptr;
+            auto* item = FindItemLocked(tab_key, item_key, &tab);
             if (!item || item->control_type != CRIMSON_CONTROL_STATUS_BADGE) return false;
             WriteValueLocked(*item, Value(value.c_str()));
             if (tone >= 0) item->status_tone = tone;
             if (!started_) return true;
             key_copy = item->key;
-            title_copy = item->title;
-            desc_copy = item->description;
+            const auto& locale = tab->content_language;
+            title_copy = PickLocalized(item->localized_titles, locale, item->title);
+            desc_copy = PickLocalized(item->localized_descriptions, locale, item->description);
             def_copy = item->str_default;
             cur_copy = ReadStringLocked(*item);
             overlay_copy = item->overlay_text;
@@ -2949,6 +3037,7 @@ public:
         std::function<void()> on_exit;
         std::function<void(const CrimsonCustomRenderContext&)> on_render;
         std::function<bool(const CrimsonCustomInputEvent&)> on_input;
+        std::unordered_map<std::string, std::vector<std::string>> localized_options;
     };
 
     struct SectionData {
@@ -2974,6 +3063,7 @@ public:
         std::deque<SectionData> sections;
         std::vector<TabActionData> actions;
         bool managed = false;
+        Locale content_language;
     };
 
     class ItemBuilder {
@@ -2987,9 +3077,20 @@ public:
         }
         ItemBuilder& Localized(std::string lang_code, std::string title, std::string desc = {}) {
             std::lock_guard<std::mutex> lock(app_.mutex_);
-            const std::string norm = NormalizeLang(lang_code);
+            const std::string norm = language::Normalize(lang_code);
             if (!title.empty()) item_.localized_titles[norm] = std::move(title);
             if (!desc.empty()) item_.localized_descriptions[norm] = std::move(desc);
+            return *this;
+        }
+        // 只替换显示文本，保留原有索引和位掩码。
+        // Replace labels only. Indices and bit positions always refer to the original list.
+        ItemBuilder& LocalizedOptions(std::string lang_code, std::vector<std::string> labels) {
+            std::lock_guard<std::mutex> lock(app_.mutex_);
+            if (item_.control_type != CRIMSON_CONTROL_DROPDOWN && item_.control_type != CRIMSON_CONTROL_ENUM_BUTTON &&
+                item_.control_type != CRIMSON_CONTROL_MULTI_SELECT) return *this;
+            if (labels.size() != item_.options.size()) return *this;
+            for (const auto& label : labels) if (label.empty()) return *this;
+            item_.localized_options[language::Normalize(lang_code)] = std::move(labels);
             return *this;
         }
         ItemBuilder& Tooltip(std::string text) {
@@ -2999,7 +3100,7 @@ public:
         }
         ItemBuilder& LocalizedTooltip(std::string lang_code, std::string text) {
             std::lock_guard<std::mutex> lock(app_.mutex_);
-            item_.localized_tooltips[NormalizeLang(lang_code)] = std::move(text);
+            item_.localized_tooltips[language::Normalize(lang_code)] = std::move(text);
             return *this;
         }
         ItemBuilder& RequiresRestart(bool required = true) {
@@ -3189,7 +3290,7 @@ public:
 
         SectionBuilder& Localized(std::string lang_code, std::string title) {
             std::lock_guard<std::mutex> lock(app_.mutex_);
-            section_.localized_titles[NormalizeLang(lang_code)] = std::move(title);
+            section_.localized_titles[language::Normalize(lang_code)] = std::move(title);
             return *this;
         }
 
@@ -3860,7 +3961,7 @@ public:
 
         TabBuilder& Localized(std::string lang_code, std::string title) {
             std::lock_guard<std::mutex> lock(app_.mutex_);
-            tab_.localized_titles[NormalizeLang(lang_code)] = std::move(title);
+            tab_.localized_titles[language::Normalize(lang_code)] = std::move(title);
             return *this;
         }
         TabBuilder& Managed(bool managed = true) {
@@ -3977,23 +4078,20 @@ private:
         } catch (...) {}
     }
 
-    static std::string NormalizeLang(std::string_view code) {
-        std::string out;
-        out.reserve(code.size());
-        for (char c : code) {
-            if (c >= 'A' && c <= 'Z') c = static_cast<char>(c + ('a' - 'A'));
-            out.push_back(c == '_' ? '-' : c);
+    template<class T>
+    static const T& PickLocalized(const std::unordered_map<std::string, T>& table,
+                                  const Locale& locale, const T& fallback) {
+        if (table.empty() || locale.key.empty()) return fallback;
+        const auto it = table.find(locale.key);
+        if (it != table.end() && !it->second.empty()) return it->second;
+        if (locale.entry) {
+            for (const auto* alias : locale.entry->aliases) {
+                if (!alias) break;
+                const auto alt = table.find(alias);
+                if (alt != table.end() && !alt->second.empty()) return alt->second;
+            }
         }
-        if (out == "zh-cn") return "zho-cn";
-        if (out == "zh-tw") return "zho-tw";
-        return out;
-    }
-
-    static const std::string& PickLocalized(const std::unordered_map<std::string, std::string>& table,
-                                            const char* lang_code, const std::string& fallback) {
-        if (!lang_code || !*lang_code || table.empty()) return fallback;
-        const auto it = table.find(NormalizeLang(lang_code));
-        return (it != table.end() && !it->second.empty()) ? it->second : fallback;
+        return fallback;
     }
 
     static bool ReadBoolLocked(const ItemData& item) {
@@ -4120,10 +4218,11 @@ private:
         }
     }
 
-    ItemData* FindItemLocked(const char* tab_key, const char* item_key) {
+    ItemData* FindItemLocked(const char* tab_key, const char* item_key, const TabData** owner = nullptr) {
         if (!tab_key || !item_key) return nullptr;
         for (auto& tab : tabs_) {
             if (tab.key != tab_key) continue;
+            if (owner) *owner = &tab;
             for (auto& sec : tab.sections) {
                 for (auto& item : sec.items) {
                     if (item.key == item_key) return &item;
@@ -4194,7 +4293,7 @@ private:
     }
 
     void ApplyPostRegisterState() {
-        const std::string lang = client_.ActiveLanguage();
+        const Locale locale(client_.ActiveLanguage().c_str());
         struct PostItem {
             std::string tab;
             std::string key;
@@ -4246,7 +4345,7 @@ private:
                 if (!tab.actions.empty()) tab_actions.push_back(PostTabActions{tab.key, tab.actions});
                 for (const auto& sec : tab.sections) {
                     for (const auto& item : sec.items) {
-                        const std::string& tip = PickLocalized(item.localized_tooltips, lang.c_str(), item.tooltip);
+                        const std::string& tip = PickLocalized(item.localized_tooltips, locale, item.tooltip);
                         if (!tip.empty() || item.has_radial || item.has_radial_toggle || item.has_radial_multi ||
                             item.has_presentation || item.has_binding_filter || item.has_icon ||
                             !item.cell_styles.empty() || item.has_chart) {
@@ -4395,15 +4494,9 @@ private:
             static thread_local std::string s_name;
             static thread_local std::string s_desc;
             std::lock_guard<std::mutex> lock(self->mutex_);
-            s_name = self->fallback_name_;
-            s_desc = self->description_;
-            if (lang_code && *lang_code) {
-                const auto it = self->localized_info_.find(NormalizeLang(lang_code));
-                if (it != self->localized_info_.end()) {
-                    if (!it->second.first.empty()) s_name = it->second.first;
-                    if (!it->second.second.empty()) s_desc = it->second.second;
-                }
-            }
+            const Locale locale(lang_code);
+            s_name = PickLocalized(self->localized_info_name_, locale, self->fallback_name_);
+            s_desc = PickLocalized(self->localized_info_description_, locale, self->description_);
             out_info->mod_name = s_name.c_str();
             out_info->mod_description = s_desc.empty() ? nullptr : s_desc.c_str();
             return 1;
@@ -4426,16 +4519,10 @@ private:
             static thread_local std::string s_summary;
             static thread_local std::string s_url;
             std::lock_guard<std::mutex> lock(self->mutex_);
-            s_title = self->homepage_title_;
-            s_summary = self->homepage_summary_;
+            const Locale locale(lang_code);
+            s_title = PickLocalized(self->localized_homepage_title_, locale, self->homepage_title_);
+            s_summary = PickLocalized(self->localized_homepage_summary_, locale, self->homepage_summary_);
             s_url = self->homepage_url_;
-            if (lang_code && *lang_code) {
-                const auto it = self->localized_homepage_.find(NormalizeLang(lang_code));
-                if (it != self->localized_homepage_.end()) {
-                    if (!it->second.first.empty()) s_title = it->second.first;
-                    if (!it->second.second.empty()) s_summary = it->second.second;
-                }
-            }
             out_hp->title = s_title.empty() ? nullptr : s_title.c_str();
             out_hp->summary = s_summary.empty() ? nullptr : s_summary.c_str();
             out_hp->url = s_url.empty() ? nullptr : s_url.c_str();
@@ -4459,10 +4546,11 @@ private:
             static thread_local std::vector<CrimsonModTabDescriptor> s_tabs;
             s_strings.clear();
             s_tabs.clear();
+            const Locale locale(lang_code);
             std::lock_guard<std::mutex> lock(self->mutex_);
             for (const auto& tab : self->tabs_) {
                 const char* key_ptr = s_strings.emplace_back(tab.key).c_str();
-                const char* title_ptr = s_strings.emplace_back(PickLocalized(tab.localized_titles, lang_code, tab.title)).c_str();
+                const char* title_ptr = s_strings.emplace_back(PickLocalized(tab.localized_titles, locale, tab.title)).c_str();
                 s_tabs.push_back(CrimsonModTabDescriptor{key_ptr, title_ptr});
             }
             out_tabs->tabs = s_tabs.empty() ? nullptr : s_tabs.data();
@@ -4497,9 +4585,11 @@ private:
                 return s_strings.emplace_back(str).c_str();
             };
 
-            std::lock_guard<std::mutex> lock(self->mutex_);
-            const TabData* target_tab = nullptr;
-            for (const auto& tab : self->tabs_) {
+            const Locale locale(lang_code);
+            std::vector<std::pair<std::string, std::string>> tooltips;
+            std::unique_lock<std::mutex> lock(self->mutex_);
+            TabData* target_tab = nullptr;
+            for (auto& tab : self->tabs_) {
                 if (tab.key == tab_key) { target_tab = &tab; break; }
             }
             if (!target_tab) return 0;
@@ -4510,8 +4600,10 @@ private:
                 for (const auto& item : sec.items) {
                     CrimsonModSettingItem desc = item.use_raw_template ? item.raw_template : CrimsonModSettingItem{};
                     desc.key = store_str(item.key);
-                    desc.title = store_str(PickLocalized(item.localized_titles, lang_code, item.title));
-                    const std::string& resolved_desc = PickLocalized(item.localized_descriptions, lang_code, item.description);
+                    if (!item.localized_tooltips.empty())
+                        tooltips.emplace_back(item.key, PickLocalized(item.localized_tooltips, locale, item.tooltip));
+                    desc.title = store_str(PickLocalized(item.localized_titles, locale, item.title));
+                    const std::string& resolved_desc = PickLocalized(item.localized_descriptions, locale, item.description);
                     desc.description = resolved_desc.empty() ? nullptr : store_str(resolved_desc);
                     desc.control_type = item.control_type;
                     desc.read_only = item.read_only ? 1u : 0u;
@@ -4541,8 +4633,9 @@ private:
                         desc.constraints.initial_directory = item.initial_directory.empty() ? nullptr : store_str(item.initial_directory);
                         if (!item.options.empty()) {
                             auto& opts = s_option_lists.emplace_back();
-                            opts.reserve(item.options.size());
-                            for (const auto& opt : item.options) opts.push_back(store_str(opt));
+                            const auto& labels = PickLocalized(item.localized_options, locale, item.options);
+                            opts.reserve(labels.size());
+                            for (const auto& opt : labels) opts.push_back(store_str(opt));
                             desc.constraints.options = opts.data();
                             desc.constraints.option_count = static_cast<uint32_t>(opts.size());
                         }
@@ -4596,11 +4689,18 @@ private:
 
                 CrimsonModSection sec_desc{};
                 sec_desc.key = store_str(sec.key);
-                sec_desc.title = store_str(PickLocalized(sec.localized_titles, lang_code, sec.title));
+                sec_desc.title = store_str(PickLocalized(sec.localized_titles, locale, sec.title));
                 sec_desc.items = built_items.empty() ? nullptr : built_items.data();
                 sec_desc.item_count = static_cast<uint32_t>(built_items.size());
                 s_sections.push_back(sec_desc);
             }
+
+            target_tab->content_language = locale;
+            lock.unlock();
+            // 提示通过独立 API 更新，调用宿主时不能持有 SDK 锁。
+            // Tooltips use a separate API. Never call the host while holding the SDK mutex.
+            for (const auto& tip : tooltips)
+                self->mod_.SetItemTooltip(tab_key, tip.first.c_str(), tip.second.c_str());
 
             out_content->sections = s_sections.empty() ? nullptr : s_sections.data();
             out_content->section_count = static_cast<uint32_t>(s_sections.size());
@@ -5060,14 +5160,16 @@ private:
     std::string version_;
     std::string author_;
     std::string description_;
-    std::unordered_map<std::string, LocalizedPair> localized_info_;
+    std::unordered_map<std::string, std::string> localized_info_name_;
+    std::unordered_map<std::string, std::string> localized_info_description_;
 
     bool has_homepage_ = false;
     bool has_homepage_callback_ = false;
     std::string homepage_url_;
     std::string homepage_title_;
     std::string homepage_summary_;
-    std::unordered_map<std::string, LocalizedPair> localized_homepage_;
+    std::unordered_map<std::string, std::string> localized_homepage_title_;
+    std::unordered_map<std::string, std::string> localized_homepage_summary_;
 
     bool auto_logging_ = false;
     uint32_t log_max_files_ = 5;

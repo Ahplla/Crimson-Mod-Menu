@@ -1,6 +1,7 @@
 // Crimson Mod Menu 内置国际化（i18n）实现：语言代码规范化、系统语言解析与内置多语言文案表
 // Crimson Mod Menu built-in i18n implementation: language-code normalization, system-locale resolution, and the built-in localization table
 #include "cmm_i18n.h"
+#include "crimson_mod_menu.hpp"
 
 #include <windows.h>
 
@@ -15,47 +16,37 @@ namespace cmm {
 // Anonymous namespace: internal data and helpers visible only in this translation unit
 namespace {
 
-// 规范化语言代码：去掉首尾空白、'_' 转 '-'、ASCII 转小写
-// Normalize a language code: trim blanks, map '_' to '-', lowercase ASCII
-std::string NormalizeLang(std::string_view code) {
-    while (!code.empty() && (code.front() == ' ' || code.front() == '\t')) code.remove_prefix(1);
-    while (!code.empty() && (code.back() == ' ' || code.back() == '\t')) code.remove_suffix(1);
-    std::string out(code);
-    for (char& c : out) {
-        if (c == '_') c = '-';
-        else c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    }
-    return out;
-}
+namespace lang = crimson::language;
 
 // 菜单可选的 16 种语言（含 Auto）：code 为规范代码，native_name 为母语名称
 // The 16 selectable languages (including Auto): code is the canonical code, native_name the endonym
 constexpr std::array<LanguageDescriptor, 16> kSupportedLanguages = {{
     { "Auto",   "Auto" },
-    { "zho-cn", "简体中文" },
-    { "zho-tw", "繁體中文" },
-    { "eng",    "English" },
-    { "kor",    "한국어" },
-    { "jpn",    "日本語" },
-    { "ger",    "Deutsch" },
-    { "fre",    "Français" },
-    { "spa-es", "Español (España)" },
-    { "spa-mx", "Español (México)" },
-    { "por-br", "Português (Brasil)" },
-    { "rus",    "Русский" },
-    { "ita",    "Italiano" },
-    { "pol",    "Polski" },
-    { "tur",    "Türkçe" },
-    { "ara",    "العربية" }
+    { lang::SimplifiedChinese,    "简体中文" },
+    { lang::TraditionalChinese,   "繁體中文" },
+    { lang::English,              "English" },
+    { lang::Korean,               "한국어" },
+    { lang::Japanese,             "日本語" },
+    { lang::German,               "Deutsch" },
+    { lang::French,               "Français" },
+    { lang::SpanishSpain,         "Español (España)" },
+    { lang::SpanishMexico,        "Español (México)" },
+    { lang::BrazilianPortuguese,  "Português (Brasil)" },
+    { lang::Russian,              "Русский" },
+    { lang::Italian,              "Italiano" },
+    { lang::Polish,               "Polski" },
+    { lang::Turkish,              "Türkçe" },
+    { lang::Arabic,               "العربية" }
 }};
 
 // 游戏支持的全部 15 种语言代码（顺序与 kBuiltinRows 各行的语言列一一对应）
 // All 15 language codes supported by the game (order matches the per-language columns of kBuiltinRows)
-constexpr std::array<const char*, 15> kGameLangs = {
-    "eng", "zho-cn", "zho-tw", "kor", "jpn",
-    "ger", "fre", "spa-es", "spa-mx", "por-br",
-    "rus", "ita", "pol", "tur", "ara"
-};
+constexpr auto kGameLangs = [] {
+    std::array<const char*, std::size(lang::Languages)> codes{};
+    for (std::size_t i = 0; i < codes.size(); ++i) codes[i] = lang::Languages[i].code;
+    return codes;
+}();
+static_assert(kGameLangs.size() == 15);
 
 // 一行内置文案：key + 按 kGameLangs 顺序排列的 15 种语言文本（第 0 列同时用作 "default"）
 // One built-in string row: key + 15 texts ordered like kGameLangs (column 0 doubles as "default")
@@ -885,45 +876,13 @@ const std::array<LanguageDescriptor, 16>& I18nManager::GetSupportedLanguages() {
 // 把语言代码/别名/母语名映射为 kSupportedLanguages 的下标（无法识别时返回 0 = Auto）
 // Map a language code/alias/native name to an index into kSupportedLanguages (unrecognized -> 0 = Auto)
 int I18nManager::FindLanguageOptionIndex(std::string_view codeOrName) {
-    const std::string norm = NormalizeLang(codeOrName);
-    // 依次匹配各种别名：auto、ISO 639-1/2、BCP-35、游戏内代码、Steam 语言名与英文全称等
-    // Match aliases in turn: auto, ISO 639-1/2, BCP-35, in-game codes, Steam language names, and English full names
-    if (norm.empty() || norm == "auto" || norm == "automatic" || norm == "default" || norm == "system") return 0;
-    if (norm == "zh" || norm == "zh-cn" || norm == "zh-hans" || norm == "zh-sg" || norm == "zho-cn" || norm == "chs" || norm == "cn" || norm == "schinese" || norm == "simplifiedchinese") return 1;
-    if (norm == "zh-tw" || norm == "zh-hk" || norm == "zh-mo" || norm == "zh-hant" || norm == "zho-tw" || norm == "cht" || norm == "tw" || norm == "tchinese" || norm == "traditionalchinese") return 2;
-    if (norm == "en" || norm == "en-us" || norm == "en-gb" || norm == "eng" || norm == "english") return 3;
-    if (norm == "ko" || norm == "ko-kr" || norm == "kr" || norm == "kor" || norm == "korean" || norm == "koreana") return 4;
-    if (norm == "ja" || norm == "ja-jp" || norm == "jp" || norm == "jpn" || norm == "japanese") return 5;
-    if (norm == "de" || norm == "de-de" || norm == "ger" || norm == "deu" || norm == "german") return 6;
-    if (norm == "fr" || norm == "fr-fr" || norm == "fre" || norm == "fra" || norm == "french") return 7;
-    if (norm == "es" || norm == "es-es" || norm == "spa-es" || norm == "spanish") return 8;
-    if (norm == "es-mx" || norm == "es-419" || norm == "spa-mx" || norm == "latam") return 9;
-    if (norm == "pt" || norm == "pt-br" || norm == "pt-pt" || norm == "por-br" || norm == "brazilian" || norm == "brazilianportuguese" || norm == "portuguese") return 10;
-    if (norm == "ru" || norm == "ru-ru" || norm == "rus" || norm == "russian") return 11;
-    if (norm == "it" || norm == "it-it" || norm == "ita" || norm == "italian") return 12;
-    if (norm == "pl" || norm == "pl-pl" || norm == "pol" || norm == "polish") return 13;
-    if (norm == "tr" || norm == "tr-tr" || norm == "tur" || norm == "turkish") return 14;
-    if (norm == "ar" || norm == "ar-sa" || norm == "ara" || norm == "arabic") return 15;
-
-    // 也允许直接传入 "Auto" 的某个本地化显示名
-    // Also accept a localized display name of "Auto" itself
-    for (const auto& row : kBuiltinRows) {
-        if (std::strcmp(row.key, "cmm_lang_auto") == 0) {
-            for (const char* t : row.texts) {
-                if (t && codeOrName == t) return 0;
-            }
-            break;
-        }
-    }
-
-    // 最后按规范代码或母语名精确匹配
-    // Finally match exactly by canonical code or native name
-    for (std::size_t i = 0; i < kSupportedLanguages.size(); ++i) {
-        if (norm == NormalizeLang(kSupportedLanguages[i].code) || codeOrName == kSupportedLanguages[i].native_name) {
+    const auto* language = lang::Find(lang::Normalize(codeOrName));
+    for (std::size_t i = 1; i < kSupportedLanguages.size(); ++i) {
+        const auto& option = kSupportedLanguages[i];
+        if ((language && std::string_view(language->code) == option.code) || codeOrName == option.native_name)
             return static_cast<int>(i);
-        }
     }
-    return 0;
+    return 0; // Auto, including localized Auto labels and unknown input.
 }
 
 // 按代码/名称查找语言描述符（内部委托给 FindLanguageOptionIndex）

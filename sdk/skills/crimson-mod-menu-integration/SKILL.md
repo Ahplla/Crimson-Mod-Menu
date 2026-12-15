@@ -33,3 +33,11 @@ Open only the references relevant to the task. Paths in the table below are rela
 6. Verify locally: build changed native code for Windows x64, run [Validate-Integration.ps1](scripts/Validate-Integration.ps1) against the target SDK when negotiation, ABI, or template behavior changes, and verify edited settings, Save, Discard, Reset, and restart persistence in game.
 
 See [Integration Prompt and Probe Usage](references/INSTALLATION.md) for prompt setup and local probe commands.
+
+## Localizing mod settings
+
+Preserve existing translations and fallback text. Use the canonical codes in wiki/Localization.md (for example, por-br for pt-BR) and the resolved lang_code from each callback. Keep setting IDs and option indices stable across languages.
+
+When available, use ItemBuilder::LocalizedOptions for complete label lists in the original order. With older headers or custom C callbacks, supply localized constraints.options in get_tab_content. Fall back to the original list if a translation is incomplete.
+
+For a small change, check the affected labels and fallback. A full language sweep is optional and most useful for a migration or a change to shared lookup logic.
