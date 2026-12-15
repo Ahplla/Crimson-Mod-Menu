@@ -267,6 +267,41 @@ int TestSdkApp() {
         app2.Stop();
     }
 
+    for (bool use_host : {true, false}) {
+        registry.Clear();
+        store.Clear();
+        const char* id = use_host ? "sdk_save_host" : "sdk_save_callback";
+        crimson::Setting<bool> active{true};
+        int saved = 0;
+        bool reject = false;
+        crimson::App app(id, "Save failure");
+        if (use_host) app.EnablePersistence();
+        app.OnSave([&] {
+            if (reject) throw std::runtime_error("write failed");
+            ++saved;
+        });
+        app.Tab("general", "General").Section("main", "Main").Toggle("active", "Active", active);
+        APP_EXPECT(app.Start(GetModuleHandleW(nullptr)));
+        registry.EnsureModTabsLoaded(0, "eng");
+        registry.EnsureTabContentLoaded(0, 0, "eng");
+        APP_EXPECT(registry.SaveMod(0) && saved == 1);
+        auto edit = [&] {
+            return registry.ApplySettingChange(id, "general", "active", OwnedSettingValue::FromC(crimson::Value(false)));
+        };
+        APP_EXPECT(edit() && !active.Get());
+        const auto temporary = std::filesystem::path(store.PathFor(id) + L".tmp");
+        if (use_host) APP_EXPECT(std::filesystem::create_directory(temporary, ec));
+        else reject = true;
+        APP_EXPECT(!registry.SaveMod(0) && registry.HasUnsavedChanges(0));
+        APP_EXPECT(saved == 1 && app.HasCallbackError() == !use_host);
+        APP_EXPECT(registry.DiscardModChanges(0) && active.Get());
+        if (use_host) APP_EXPECT(std::filesystem::remove(temporary, ec));
+        reject = false;
+        registry.EnsureTabContentLoaded(0, 0, "eng");
+        APP_EXPECT(edit() && registry.SaveMod(0) && saved == 2 && !registry.HasUnsavedChanges(0));
+        app.Stop();
+    }
+
     registry.Clear();
     store.Clear();
     std::filesystem::remove_all(dir, ec);
