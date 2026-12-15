@@ -2498,10 +2498,12 @@ int TestNewControlsAndFileBrowser() {
     s_st = {};
     // 独立临时目录验证覆盖流程，不允许测试触及用户文件。
     // An isolated temporary directory verifies overwrite flows without touching user files.
+    // 用规范路径创建测试目录，避免比较时受 TEMP 短路径或大小写影响。
+    // Typed paths are canonicalized. Start with the same spelling even if TEMP uses a short name or different case.
     struct FileFixture {
         std::filesystem::path directory;
         ~FileFixture() { std::error_code ec; std::filesystem::remove_all(directory, ec); }
-    } fixture{std::filesystem::temp_directory_path() / (L"cmm-browser-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64()))};
+    } fixture{std::filesystem::canonical(std::filesystem::temp_directory_path()) / (L"cmm-browser-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64()))};
     std::filesystem::create_directories(fixture.directory / L"folder");
     const auto existingFile = fixture.directory / L"已有文件.txt";
     std::ofstream(existingFile) << "preserve until confirmed";
