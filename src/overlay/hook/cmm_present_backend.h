@@ -94,8 +94,11 @@ public:
     // 确保软件 D2D DIB 渲染目标就绪
     // Ensure the software D2D DIB render target is ready
     bool EnsureSoftwareDib(HMODULE selfModule);
-    // 尝试初始化硬件 GPU D2D 渲染目标（独立 D3D11 + 共享纹理直通 D3D12，失败时自动回退软件 DIB）
-    // Try to initialize a hardware GPU D2D target (standalone D3D11 + shared-texture passthrough to D3D12; falls back to the software DIB on failure)
+    // 尝试为 D3D11 交换链初始化同设备硬件 GPU D2D 渲染目标，失败时回退软件 DIB
+    // Try to initialize a same-device hardware GPU D2D target for a D3D11 swap chain; fall back to software DIB on failure
+    bool EnsureD3D11GpuD2dTarget(HMODULE selfModule);
+    // 尝试初始化硬件 GPU D2D 渲染目标（优先共享纹理直通 D3D12，共享失败时改用异步 Staging 回读，最后回退软件 DIB）
+    // Try to initialize a hardware GPU D2D target (prefer shared texture passthrough to D3D12, fall back to async staging readback, then software DIB)
     bool EnsureGpuD2dTarget(HMODULE selfModule);
 #ifdef CMM_UNIT_TESTS
     bool SimulateFailedGpuInit() {
@@ -157,6 +160,7 @@ private:
     // 释放硬件 GPU D2D 目标资源
     // Release the hardware GPU D2D target resources
     void ReleaseGpuD2dTarget();
+    bool EnsureD3D12UploadBuffer(std::size_t slot);
     // 释放 GPU 资源；preserveGpuD2d 为真时保留 D3D11 设备、共享纹理、D2D 目标与图集缓存，供紧随其后的重绑复用
     // Release GPU resources; when preserveGpuD2d is set, keep the D3D11 device, shared textures, D2D target and atlas cache for the rebind that follows
     void ReleaseGpuResourcesInternal(bool waitForGpu, bool preserveGpuD2d);
@@ -203,6 +207,7 @@ private:
     // GPU 提交是否失败（失败后暂停读写，直到安全重绑）
     // Whether GPU submission failed (suspends reads and writes until a safe rebind)
     std::atomic<bool>     m_gpuSubmitFailed{false};
+    bool                  m_gpuD2dTargetInvalid = false;
 
     // 软件 D2D DIB 资源
     // Software D2D DIB resources
@@ -225,6 +230,18 @@ private:
     ID3D11Device*         m_gpuD3d11Device = nullptr;
     ID3D11DeviceContext*  m_gpuD3d11Ctx = nullptr;
     ID3D11Texture2D*      m_gpuD3d11Tex = nullptr;
+    // 跨设备共享句柄不可用时（如 Linux Proton），用 D3D11 硬件 D2D 加双缓冲 Staging 异步回读替代软件 DIB
+    // When cross-device shared handles are unavailable (e.g. Linux Proton), use D3D11 hardware D2D with
+    // double-buffered async staging readback instead of the CPU software DIB
+    bool                          m_gpuStagingMode = false;
+    std::array<ID3D11Texture2D*, 2> m_gpuStagingTex{};
+    std::size_t                   m_gpuStagingIndex = 0;
+    std::array<bool, 2>           m_gpuStagingPending{};
+    std::vector<std::uint8_t>     m_gpuStagingPixels;
+    // 上传代次：仅当 CPU 像素缓冲有新内容时才重新上传到 m_overlayTex，避免帧生成/重复提交时反复整屏拷贝
+    // Upload generation: only re-upload into m_overlayTex when CPU pixels changed, avoiding full-screen copies on repeated submits
+    std::uint64_t                 m_uploadGeneration = 0;
+    std::uint64_t                 m_overlayTexUploadedGeneration = 0;
     // 共享 fence 在 GPU 队列间交接纹理，避免 CPU 轮询和跨帧读写竞争。
     // Shared fences hand textures between GPU queues without CPU polling or cross-frame read/write races.
     ID3D11DeviceContext4* m_gpuContext4 = nullptr;
