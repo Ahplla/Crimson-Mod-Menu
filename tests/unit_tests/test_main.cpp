@@ -1,6 +1,7 @@
 // Crimson Mod Menu 单元测试入口：覆盖模组发现/注册契约、宿主配置持久化、会话日志、精灵图集、字体解析、输入状态机、视口缩放与无头渲染回归
 // Crimson Mod Menu unit-test entry point: covers the mod discovery/registration contract, host config persistence, session log, sprite atlas, font resolution, input state machine, viewport scaling and headless rendering regression
 #include "test_api_access.h"
+#include "test_keyboard_state.h"
 #include "crimson_mod_menu.hpp"
 #include "core/cmm_config.h"
 #include "core/cmm_log.h"
@@ -688,8 +689,17 @@ int TestHostConfigPersistence() {
         }
         const auto loaded = store.Load();
         CMM_EXPECT(loaded.toggle_key == test.savedKeyboard && loaded.gamepad_toggle == test.savedGamepad);
-        cmm::OverlayInput::Instance().SetToggleBindings(loaded.toggle_key, loaded.gamepad_toggle);
-        if (loaded.toggle_key == "A") CMM_EXPECT(cmm::OverlayInput::Instance().MatchesToggleKey('A'));
+        auto& input = cmm::OverlayInput::Instance();
+        input.SetToggleBindings(loaded.toggle_key, loaded.gamepad_toggle);
+        if (loaded.toggle_key == "A" || loaded.toggle_key == "Ctrl+A") {
+            cmm::test::ScopedKeyboardState keyboard;
+            CMM_EXPECT(keyboard.SetModifiers(0));
+            CMM_EXPECT(input.MatchesToggleKey('A') == (loaded.toggle_key == "A"));
+            CMM_EXPECT(keyboard.SetModifiers(MOD_CONTROL));
+            CMM_EXPECT(input.MatchesToggleKey('A') == (loaded.toggle_key == "Ctrl+A"));
+            CMM_EXPECT(keyboard.SetModifiers(MOD_CONTROL | MOD_SHIFT));
+            CMM_EXPECT(!input.MatchesToggleKey('A'));
+        }
         CMM_EXPECT(store.SaveNow());
         std::ifstream file(ini_path, std::ios::binary);
         const std::string content((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
