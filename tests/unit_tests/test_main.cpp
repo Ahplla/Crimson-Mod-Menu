@@ -684,6 +684,62 @@ int TestHostConfigPersistence() {
     store.UpdateGamepadIconStyle(cmm::GamepadIconStyle::PlayStation);
     store.ResetDefaults();
     CMM_EXPECT(store.GetGamepadIconStyle() == cmm::GamepadIconStyle::Xbox);
+    CMM_EXPECT(store.SaveNow());
+    auto read_config = [&] {
+        std::ifstream file(ini_path, std::ios::binary);
+        return std::string(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
+    };
+
+    // An unrelated save must not commit the menu's live preview.
+    store.BeginMenuEdit();
+    store.UpdateUiSoundVolume(27);
+    store.UpdateGamepadIconStyle(cmm::GamepadIconStyle::PlayStation);
+    store.UpdateModEnabled("other", false);
+    CMM_EXPECT(store.AddRadialEntry({"other", "tab", "item"}));
+    CMM_EXPECT(store.FlushPendingSave() && read_config().find("Volume=100") != std::string::npos);
+    CMM_EXPECT(store.GetSnapshot().ui_sound_volume == 27);
+    CMM_EXPECT(store.DiscardMenuEdits() && store.GetSnapshot().ui_sound_volume == 100);
+    CMM_EXPECT(store.GetGamepadIconStyle() == cmm::GamepadIconStyle::Xbox);
+    CMM_EXPECT(store.SaveNow() && store.Load().ui_sound_volume == 100);
+    CMM_EXPECT(!store.IsModEnabled("other") && store.HasRadialEntry({"other", "tab", "item"}));
+
+    // Delay the worker, change the preview again and fail the first atomic write.
+    store.BeginMenuEdit();
+    store.UpdateUiSoundVolume(41);
+    store.RequestMenuSave();
+    store.BeginMenuEdit();
+    store.UpdateUiSoundVolume(62);
+    CMM_EXPECT(store.TakeMenuSaveResult() == cmm::MenuSaveResult::None);
+    const auto temporary = std::filesystem::path(ini_path.wstring() + L".tmp");
+    CMM_EXPECT(std::filesystem::create_directory(temporary, ec));
+    CMM_EXPECT(!store.FlushPendingSave() && store.MenuSaveFailed());
+    CMM_EXPECT(store.TakeMenuSaveResult() == cmm::MenuSaveResult::Failed);
+    CMM_EXPECT(read_config().find("Volume=100") != std::string::npos);
+    CMM_EXPECT(std::filesystem::remove(temporary, ec));
+    CMM_EXPECT(store.FlushPendingSave() && !store.MenuSaveFailed());
+    CMM_EXPECT(store.TakeMenuSaveResult() == cmm::MenuSaveResult::Saved);
+    CMM_EXPECT(store.GetSnapshot().ui_sound_volume == 62 && read_config().find("Volume=41") != std::string::npos);
+    CMM_EXPECT(store.DiscardMenuEdits() && store.GetSnapshot().ui_sound_volume == 41);
+
+    // Discard cancels an outstanding retry. Oversized files must stay readable.
+    store.BeginMenuEdit();
+    store.UpdateUiSoundVolume(8);
+    store.RequestMenuSave();
+    CMM_EXPECT(std::filesystem::create_directory(temporary, ec));
+    CMM_EXPECT(!store.FlushPendingSave());
+    CMM_EXPECT(store.DiscardMenuEdits() && !store.MenuSaveFailed());
+    CMM_EXPECT(std::filesystem::remove(temporary, ec));
+    CMM_EXPECT(store.FlushPendingSave() && store.Load().ui_sound_volume == 41);
+    const auto before_large_write = read_config();
+    for (int i = 0; i < 300; ++i) {
+        CMM_EXPECT(store.AddRadialEntry({"other", std::string(500, 't'), std::to_string(i) + std::string(500, 'k')}));
+    }
+    CMM_EXPECT(!store.SaveNow() && read_config() == before_large_write);
+    CMM_EXPECT(store.Load().radial_entries.size() == 1);
+    CMM_EXPECT(store.RemoveRadialEntry({"other", "tab", "item"}));
+    store.UpdateModEnabled("other", true);
+    store.ResetDefaults();
+    CMM_EXPECT(store.SaveNow());
     std::filesystem::remove(ini_path, ec);
     store.UpdateForceVirtualKeyboard(false);
     std::printf("[PASS] TestHostConfigPersistence\n");

@@ -9,6 +9,7 @@
 #include <array>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 
 namespace cmm::ui {
 struct RestartRequiredTestAccess {
@@ -16,6 +17,7 @@ struct RestartRequiredTestAccess {
     static void AutoSave(UiController& c) { c.AutoSaveActiveMod(); }
     static void SaveAll(UiController& c) { c.SaveAllModsSilent(); }
     static bool Leave(UiController& c, int choice) { return c.ExecuteSavePromptChoice(choice); }
+    static bool Poll(UiController& c) { return c.ProcessInputsCore({}, {}, {}, "eng"); }
 };
 }
 
@@ -162,7 +164,8 @@ int TestRestartRequired() {
     RESTART_CHECK(change("startup", crimson::Value(true)));
     state.fail = true;
     RestartRequiredTestAccess::Save(controller);
-    RESTART_CHECK(model.statusBanner.empty() && !registry.GetActiveDialog());
+    const auto failure = I18nManager::Instance().GetText("cmm_status_save_failed", "Could not save settings. Please try again.");
+    RESTART_CHECK(model.statusBanner == failure && !registry.GetActiveDialog());
     state.fail = false;
     RestartRequiredTestAccess::Save(controller);
     RESTART_CHECK(dismiss());
@@ -202,6 +205,37 @@ int TestRestartRequired() {
     RESTART_CHECK(i18n.GetTextForLanguage("zho-cn", "cmm_restart_title") == "需要重启");
     RESTART_CHECK(i18n.GetTextForLanguage("eng", "cmm_restart_saved").find("restarting the game") != std::string::npos);
     registry.Clear();
+    // The host's own prompt must stay open until the worker acknowledges the write.
+    auto& store = HostConfigStore::Instance();
+    const auto old_path = store.GetPath();
+    const auto ini = std::filesystem::temp_directory_path() /
+        (L"cmm-menu-save-" + std::to_wstring(GetCurrentProcessId()) + L".ini");
+    const auto temporary = std::filesystem::path(ini.wstring() + L".tmp");
+    store.SetPath(ini.wstring());
+    reg.mod_id = kHostModId;
+    reg.on_save_config = [](const CrimsonModConfigEntry*, uint32_t, void*) {
+        HostConfigStore::Instance().RequestMenuSave();
+    };
+    RESTART_CHECK(registry.RegisterMod(&reg));
+    model.activeModId = kHostModId;
+    model.savePrompt.active = true;
+    model.savePrompt.exitTarget = SavePromptExitTarget::CloseMenu;
+    model.statusBanner.clear();
+    store.BeginMenuEdit();
+    RESTART_CHECK(RestartRequiredTestAccess::Leave(controller, 0));
+    RESTART_CHECK(RestartRequiredTestAccess::Poll(controller) && model.savePrompt.active && model.statusBanner.empty());
+    RESTART_CHECK(std::filesystem::create_directory(temporary));
+    RESTART_CHECK(!store.FlushPendingSave());
+    RESTART_CHECK(RestartRequiredTestAccess::Poll(controller) && model.savePrompt.active && model.savePrompt.saveFailed);
+    RESTART_CHECK(model.statusBanner == failure && registry.HasUnsavedChanges(0));
+    RESTART_CHECK(std::filesystem::remove(temporary));
+    RESTART_CHECK(RestartRequiredTestAccess::Leave(controller, 0));
+    RESTART_CHECK(store.FlushPendingSave());
+    RESTART_CHECK(!RestartRequiredTestAccess::Poll(controller) && !model.savePrompt.active);
+    RESTART_CHECK(!registry.HasUnsavedChanges(0));
+    registry.Clear();
+    store.SetPath(old_path);
+    std::filesystem::remove(ini);
     std::printf("[PASS] TestRestartRequired\n");
     return 0;
 }

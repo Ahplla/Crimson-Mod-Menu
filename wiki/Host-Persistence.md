@@ -16,6 +16,14 @@ Every tab becomes one section header and every writable setting becomes one key=
 
 Writes happen atomically through a temporary file and swap, preserving comments and keys from unloaded tabs.
 
+## Failed writes and Discard
+
+If the host cannot replace a mod INI, it leaves the edits pending and skips the save callback. Discard restores the last successful snapshot. A successful host write still precedes the mod callback, so a failed callback cannot undo a file the host has already written.
+
+The C++ SDK catches exceptions from `OnSave` and `OnSaveEntries` and records them in `LastCallbackError()`. On a host that exports `CrimsonModMenu_ReportSaveFailure`, it also reports failure to the active save. This optional function takes the registration's `void* user_data` and must run on the callback thread before the callback returns. Older hosts cannot receive this signal through the original void callback.
+
+The built-in menu previews settings immediately. Enabled mods and radial favorites save independently. The menu confirms an explicit save after the worker writes the requested version, and keeps any newer edits separate. A failed write gets up to two retries at five-second intervals. Discard cancels a queued retry.
+
 ## Enabling & startup restore
 
 In the Latest C++ SDK, calling EnablePersistence() on crimson::App reads stored values during Start(), restores every bound crimson::Setting<T> before UI opens, snapshots them for Discard, and bounds-checks stored numbers. In the Legacy 1.1.0 C++ SDK or C API, call EnableHostPersistence before Register and read stored values via GetStoredBool, GetStoredInt, GetStoredFloat, GetStoredString, GetStoredColor, or get_stored_value.
