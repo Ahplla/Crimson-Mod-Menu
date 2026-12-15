@@ -299,7 +299,6 @@ private:
     ID2D1Bitmap* m_dialogImage = nullptr;
     // 视图状态模型
     // View state model
-    bool m_hostSavePromptPending = false;
     bool m_hostSaveBannerPending = false;
     UiModel         m_model;
     RadialMenu      m_radial;

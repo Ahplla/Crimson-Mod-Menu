@@ -22,7 +22,9 @@ If the host cannot replace a mod INI, it leaves the edits pending and skips the 
 
 The C++ SDK catches exceptions from OnSave and OnSaveEntries and records them in LastCallbackError(). When the API table includes report_save_failure, the SDK also keeps the save pending. C mods that handle their own persistence can check CRIMSON_API_HAS and call report_save_failure with the registration's user_data from the on_save_config thread before the callback returns. On older hosts, use your mod's own status or log to report a failed write.
 
-The built-in menu previews settings immediately. Enabled mods and radial favorites save independently. The menu confirms an explicit save after the worker writes the requested version, and keeps any newer edits separate. A failed write gets up to two retries at five-second intervals. Discard cancels a queued retry.
+The built-in menu previews settings immediately. Enabled mods and radial favorites save independently. The menu confirms a save after the worker writes the requested version. A renderer change triggers a restart notice only after a successful write, even if the menu has already closed.
+
+After a failed write, the worker retries up to twice at five-second intervals. If a retry succeeds, the menu clears the error and completes the requested exit unless you made newer edits. Cancel keeps the menu open and lets the retry continue. Discard cancels a queued retry and restores the last saved settings.
 
 ## Enabling & startup restore
 
