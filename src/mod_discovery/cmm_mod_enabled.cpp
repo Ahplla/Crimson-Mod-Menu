@@ -40,7 +40,9 @@ bool ModRegistry::IsModEnabled(const std::string& mod_id) const {
     if (!CanDisableMod(mod_id)) return true;
     {
         std::lock_guard<std::mutex> lock(m_mutex);
-        for (const auto& mod : m_mods) if (mod.mod_id == mod_id) return mod.enabled;
+        if (!m_storedEnableStatesPending) {
+            for (const auto& mod : m_mods) if (mod.mod_id == mod_id) return mod.enabled;
+        }
     }
     return HostConfigStore::Instance().IsModEnabled(mod_id);
 }

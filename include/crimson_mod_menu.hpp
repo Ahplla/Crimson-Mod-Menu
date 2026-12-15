@@ -702,8 +702,13 @@ inline bool LoadApi(CrimsonModMenuApiV1& out, HMODULE host = detail::HostModule(
     CMM_REQUIRE_ADVERTISED(set_mod_key_hints);
     CMM_REQUIRE_ADVERTISED(set_item_function_icon);
     CMM_REQUIRE_ADVERTISED(report_save_failure);
+    CMM_REQUIRE_ADVERTISED(is_input_captured);
+    CMM_REQUIRE_ADVERTISED(register_mod_owned);
+    CMM_REQUIRE_ADVERTISED(unregister_mod_owned);
+    CMM_REQUIRE_ADVERTISED(open_custom_page_owned);
+    CMM_REQUIRE_ADVERTISED(set_overlay_layer_owned);
 #undef CMM_REQUIRE_ADVERTISED
-    static_assert(offsetof(CrimsonModMenuApiV1, report_save_failure) + sizeof(api.report_save_failure) == sizeof(api),
+    static_assert(offsetof(CrimsonModMenuApiV1, set_overlay_layer_owned) + sizeof(api.set_overlay_layer_owned) == sizeof(api),
                   "Update LoadApi validation when extending CrimsonModMenuApiV1");
     std::memset(reinterpret_cast<unsigned char*>(&api)+api.struct_size,0,sizeof(api)-api.struct_size);
     out = api;
@@ -941,6 +946,16 @@ public:
         return Api().register_mod && Api().register_mod(&registration);
     }
     bool Unregister() const { return Api().unregister_mod && Api().unregister_mod(id_.c_str()); }
+    uint64_t RegisterOwned(CrimsonModRegistration registration, uint64_t owner = 0) const {
+        if (!CRIMSON_API_HAS(Api(), register_mod_owned)) return 0;
+        registration.abi_version = CRIMSON_MOD_SETTINGS_ABI_VERSION;
+        registration.struct_size = sizeof(registration);
+        registration.mod_id = id_.c_str();
+        return Api().register_mod_owned(&registration, owner);
+    }
+    bool UnregisterOwned(uint64_t owner) const {
+        return owner && CRIMSON_API_HAS(Api(), unregister_mod_owned) && Api().unregister_mod_owned(id_.c_str(), owner);
+    }
     bool Refresh(const char* tab = nullptr, CrimsonRefreshScope scope = CRIMSON_REFRESH_MOD) const {
         if (tab && *tab && scope == CRIMSON_REFRESH_MOD) scope = CRIMSON_REFRESH_TAB;
         return Api().refresh && Api().refresh(id_.c_str(), tab, scope);
@@ -2335,12 +2350,17 @@ public:
     // Start the mod: connect to host, configure managed logging, enable and restore host persistence, register the mod and apply extra properties.
     bool Start(HMODULE host = nullptr) {
         if (id_.empty()) return false;
+        std::unique_lock lifecycle(lifecycle_mutex_, std::try_to_lock);
+        if (!lifecycle) return false;
         {
             std::lock_guard<std::mutex> lock(mutex_);
             if (started_) return true;
         }
-        stopping_.store(false, std::memory_order_release);
         if (!client_.Connect(host ? host : detail::HostModule())) return false;
+        const auto& api = client_.Api();
+        const bool owned = CRIMSON_API_HAS(api, register_mod_owned) && CRIMSON_API_HAS(api, unregister_mod_owned);
+        auto gate = std::make_shared<CallbackGate>();
+        gate->app = this;
 
         bool do_log = false;
         uint32_t log_files = 5;
@@ -2368,12 +2388,10 @@ public:
             author = author_;
         }
 
-        if (do_log) mod_.ConfigureLog(log_files, log_level, log_flags);
-        if (do_persist) {
-            mod_.EnableHostPersistence(persist_flags);
-            RestoreAllPersistedValues();
-        } else {
-            SnapshotSavedValues();
+        if (!owned) {
+            if (do_log) mod_.ConfigureLog(log_files, log_level, log_flags);
+            if (do_persist && mod_.EnableHostPersistence(persist_flags)) RestoreAllPersistedValues();
+            else SnapshotSavedValues();
         }
 
         CrimsonModRegistration reg{};
@@ -2396,15 +2414,27 @@ public:
         reg.on_custom_row_render = &App::CallbackCustomRowRender;
         reg.on_custom_row_input = &App::CallbackCustomRowInput;
 
-        if (!mod_.Register(reg)) return false;
+        stopping_.store(owned, std::memory_order_release);
+        if (owned) {
+            owner_ = mod_.RegisterOwned(reg);
+            if (!owner_) return false;
+            if (do_log) mod_.ConfigureLog(log_files, log_level, log_flags);
+            if (do_persist && mod_.EnableHostPersistence(persist_flags)) RestoreAllPersistedValues();
+            else SnapshotSavedValues();
+        } else if (!mod_.Register(reg)) {
+            return false;
+        }
 
         {
             std::lock_guard<std::mutex> lock(mutex_);
+            callback_gate_ = std::move(gate);
             started_ = true;
         }
 
         mod_.SetDiscardCallback(&App::CallbackDiscard, this);
         ApplyPostRegisterState();
+        stopping_.store(false, std::memory_order_release);
+        if (owned) mod_.Refresh();
         return true;
     }
 
@@ -2427,32 +2457,12 @@ public:
         return RequireHost(name.c_str(), timeout, cancel) && (!cancel || !cancel->load(std::memory_order_acquire)) && Start();
     }
 
-    // 停止模组：拒绝新回调、注销模组、等待所有在途回调自然退出（重入时不死锁），再清理待处理回调令牌。
-    // Stop the mod: reject new callbacks, unregister, drain all in-flight callbacks (without deadlocking if re-entrant), then release tokens.
-    void Stop() {
-        stopping_.store(true, std::memory_order_release);
-        bool was_started = false;
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            was_started = started_;
-            started_ = false;
-        }
-        if (was_started) {
-            mod_.Unregister();
-        }
-        if (CallbackDepth() == 0) {
-            std::unique_lock<std::mutex> drain_lock(drain_mutex_);
-            drain_cv_.wait(drain_lock, [this] { return active_callbacks_.load(std::memory_order_acquire) == 0; });
-        }
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            dialog_tokens_.clear();
-            input_dialog_tokens_.clear();
-            overlay_tokens_.clear();
-            page_token_.reset();
-        }
-        stopping_.store(false, std::memory_order_release);
-    }
+    // 在回调与加载器锁之外停止，返回成功后才能卸载。失败时保留状态以供重试。
+    // Stop outside callbacks and the loader lock. A successful result permits unload; failure leaves state ready for retry.
+    bool TryStop() { return StopInternal(true); }
+    // 兼容入口：回调内调用也继续注销，只是不在回调线程上等待排空。
+    // Compatibility entry point: keep unregistering even inside a callback, without draining on the callback thread.
+    void Stop() { (void)StopInternal(false); }
 
     // 回调异常诊断接口：异常被 SDK 自动隔离在模组边界内，可通过此接口查询与清除。
     // Callback exception diagnostics: exceptions are contained inside the mod boundary and inspectable here.
@@ -2711,19 +2721,17 @@ public:
                   std::function<void()> on_exit = {},
                   bool transparent = false) {
         if (!page_id || !*page_id || !on_render) return false;
-        auto token = std::make_unique<CustomPageToken>();
-        token->app = this;
+        auto token = MakeRetainedToken<CustomPageToken>();
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            token->gate = callback_gate_;
+        }
+        if (!token->gate) return false;
         token->on_render = std::move(on_render);
         token->on_input = std::move(on_input);
         token->on_enter = std::move(on_enter);
         token->on_exit = std::move(on_exit);
         CustomPageToken* raw = token.get();
-        std::unique_ptr<CustomPageToken> previous;
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            previous = std::move(page_token_);
-            page_token_ = std::move(token);
-        }
         CrimsonCustomPageOptions opts{};
         opts.struct_size = sizeof(opts);
         opts.flags = transparent ? CRIMSON_PAGE_TRANSPARENT : CRIMSON_PAGE_DEFAULT;
@@ -2732,10 +2740,18 @@ public:
         opts.callbacks.on_render = &App::CallbackPageRender;
         opts.callbacks.on_input = &App::CallbackPageInput;
         opts.callbacks.on_exit = &App::CallbackPageExit;
-        if (CRIMSON_API_HAS(client_.Api(), open_custom_page_ex)) {
-            return mod_.OpenPage(page_id, opts);
+        const auto& api = client_.Api();
+        if (CRIMSON_API_HAS(api, open_custom_page_owned)) {
+            const auto lifetime = CallbackLifetimeFor<CustomPageToken>();
+            return api.open_custom_page_owned(id_.c_str(), page_id, &opts, &lifetime) != 0;
         }
-        return mod_.OpenPage(page_id, opts.callbacks, raw);
+        const bool opened = CRIMSON_API_HAS(api, open_custom_page_ex) ? mod_.OpenPage(page_id, opts)
+            : mod_.OpenPage(page_id, opts.callbacks, raw);
+        if (opened) {
+            std::lock_guard<std::mutex> lock(mutex_);
+            legacy_tokens_.push_back(std::move(token));
+        }
+        return opened;
     }
     bool ClosePage() const { return mod_.ClosePage(); }
     bool OpenControlsPage(const char* tab_key) const {
@@ -2749,25 +2765,29 @@ public:
                     std::function<void(const CrimsonOverlayRenderContext&)> on_render,
                     int32_t z_order = 0, bool enabled = true) {
         if (layer_id.empty() || !on_render) return false;
-        auto token = std::make_unique<OverlayToken>();
-        token->app = this;
-        token->on_render = std::move(on_render);
-        OverlayToken* raw = token.get();
-        std::unique_ptr<OverlayToken> retired;
+        auto token = MakeRetainedToken<OverlayToken>();
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            auto& slot = overlay_tokens_[layer_id];
-            retired = std::move(slot);
-            slot = std::move(token);
+            token->gate = callback_gate_;
         }
+        if (!token->gate) return false;
+        token->on_render = std::move(on_render);
         CrimsonOverlayLayer cfg{};
         cfg.fields = CRIMSON_OVERLAY_ALL;
         cfg.display_name = display_name.empty() ? layer_id.c_str() : display_name.c_str();
         cfg.on_render = &App::CallbackOverlayRender;
-        cfg.user_data = raw;
+        cfg.user_data = token.get();
         cfg.z_order = z_order;
         cfg.enabled = enabled ? 1 : 0;
-        return mod_.SetOverlay(layer_id.c_str(), &cfg);
+        const auto& api = client_.Api();
+        if (CRIMSON_API_HAS(api, set_overlay_layer_owned)) {
+            const auto lifetime = CallbackLifetimeFor<OverlayToken>();
+            return api.set_overlay_layer_owned(id_.c_str(), layer_id.c_str(), &cfg, &lifetime) != 0;
+        }
+        if (!mod_.SetOverlay(layer_id.c_str(), &cfg)) return false;
+        std::lock_guard<std::mutex> lock(mutex_);
+        legacy_tokens_.push_back(std::move(token));
+        return true;
     }
     bool SetOverlayEnabled(const char* layer_id, bool enabled) const {
         CrimsonOverlayLayer cfg{};
@@ -2776,12 +2796,7 @@ public:
         return mod_.SetOverlay(layer_id, &cfg);
     }
     bool RemoveOverlay(const char* layer_id) {
-        const bool ok = mod_.SetOverlay(layer_id, nullptr);
-        if (layer_id) {
-            std::lock_guard<std::mutex> lock(mutex_);
-            overlay_tokens_.erase(layer_id);
-        }
-        return ok;
+        return mod_.SetOverlay(layer_id, nullptr);
     }
 
     CrimsonDialogHandle ShowDialog(const char* title, const char* message,
@@ -4024,17 +4039,78 @@ private:
         return ok;
     }
 
-    struct OverlayToken {
+    struct CallbackGate {
+        std::mutex mutex;
         App* app = nullptr;
+    };
+    struct RetainedToken {
+        std::atomic<unsigned> references{1};
+        std::shared_ptr<CallbackGate> gate;
+    };
+    struct OverlayToken : RetainedToken {
         std::function<void(const CrimsonOverlayRenderContext&)> on_render;
     };
-    struct CustomPageToken {
-        App* app = nullptr;
+    struct CustomPageToken : RetainedToken {
         std::function<void()> on_enter;
         std::function<void(const CrimsonCustomRenderContext&)> on_render;
         std::function<bool(const CrimsonCustomInputEvent&)> on_input;
         std::function<void()> on_exit;
     };
+
+    template<class Token>
+    static CrimsonCallbackLifetime CallbackLifetimeFor() {
+        return {
+            [](void* data) { static_cast<Token*>(data)->references.fetch_add(1, std::memory_order_relaxed); },
+            [](void* data) {
+                auto* token = static_cast<Token*>(data);
+                if (token->references.fetch_sub(1, std::memory_order_acq_rel) == 1) delete token;
+            }
+        };
+    }
+
+    template<class Token>
+    static std::shared_ptr<Token> MakeRetainedToken() {
+        return {new Token(), CallbackLifetimeFor<Token>().release};
+    }
+
+    // 停止的共用实现。refuse_inside_callback 为真时拒绝在回调内停止，让调用方在回调结束后重试。
+    // Shared stop implementation. When refuse_inside_callback is set, a call from inside a callback is refused so the caller retries afterwards.
+    bool StopInternal(bool refuse_inside_callback) {
+        if (refuse_inside_callback && CallbackDepth() != 0) return false;
+        std::unique_lock lifecycle(lifecycle_mutex_, std::try_to_lock);
+        if (!lifecycle) return false;
+        std::shared_ptr<CallbackGate> gate;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (!started_) return true;
+            gate = callback_gate_;
+        }
+        stopping_.store(true, std::memory_order_release);
+        if (!(owner_ ? mod_.UnregisterOwned(owner_) : mod_.Unregister())) {
+            stopping_.store(false, std::memory_order_release);
+            return false;
+        }
+        owner_ = 0;
+        if (gate) {
+            std::lock_guard lock(gate->mutex);
+            gate->app = nullptr;
+        }
+        // 回调内不能等待自己所在的线程，宿主的注销结果已保证不会再派发新回调。
+        // A callback thread must not wait for itself; the unregister result already guarantees no new callback is dispatched.
+        if (CallbackDepth() == 0) {
+            std::unique_lock<std::mutex> drain_lock(drain_mutex_);
+            drain_cv_.wait(drain_lock, [this] { return active_callbacks_.load(std::memory_order_acquire) == 0; });
+        }
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            started_ = false;
+            callback_gate_.reset();
+            dialog_tokens_.clear();
+            input_dialog_tokens_.clear();
+            legacy_tokens_.clear();
+        }
+        return true;
+    }
 
     // 跟踪当前线程回调嵌套深度，避免 Stop() 在回调内被重入调用时死锁。
     // Track per-thread callback nesting depth so Stop() never deadlocks if called re-entrantly from a callback.
@@ -4048,7 +4124,14 @@ private:
     struct CallbackScope {
         App* app = nullptr;
         bool active = false;
-        explicit CallbackScope(App* owner) noexcept : app(owner) {
+        explicit CallbackScope(App* owner) noexcept { Enter(owner); }
+        explicit CallbackScope(const std::shared_ptr<CallbackGate>& gate) noexcept {
+            if (!gate) return;
+            std::lock_guard lock(gate->mutex);
+            Enter(gate->app);
+        }
+        void Enter(App* owner) noexcept {
+            app = owner;
             if (!app) return;
             app->active_callbacks_.fetch_add(1, std::memory_order_acq_rel);
             if (app->stopping_.load(std::memory_order_acquire)) {
@@ -4279,6 +4362,7 @@ private:
         {
             std::lock_guard<std::mutex> lock(mutex_);
             for (const auto& tab : tabs_) {
+                if (tab.managed) continue;
                 for (const auto& sec : tab.sections) {
                     for (const auto& item : sec.items) {
                         if (item.value_type != CRIMSON_VALUE_NONE) keys.emplace_back(tab.key, item.key);
@@ -5099,76 +5183,73 @@ private:
             return 0;
         }
     }
+    // 令牌持有 gate，宿主句柄失效后回调直接退出，不再访问已停止的 App。
+    // The token holds the gate, so callbacks exit immediately after the host clears it instead of touching a stopped App.
     static void CallbackPageEnter(const char*, void* user_data) noexcept {
         if (!user_data) return;
         auto* token = static_cast<CustomPageToken*>(user_data);
-        auto* self = token->app;
-        CallbackScope scope(self);
+        CallbackScope scope(token->gate);
         if (!scope) return;
         try {
             if (token->on_enter) token->on_enter();
         } catch (const std::exception& e) {
-            if (self) self->RecordCallbackError(e.what());
+            scope.app->RecordCallbackError(e.what());
         } catch (...) {
-            if (self) self->RecordCallbackError("unknown exception in custom_page.on_enter");
+            scope.app->RecordCallbackError("unknown exception in custom_page.on_enter");
         }
     }
     static void CallbackPageRender(const char*, const CrimsonCustomRenderContext* ctx, void* user_data) noexcept {
         if (!ctx || !user_data) return;
         auto* token = static_cast<CustomPageToken*>(user_data);
-        auto* self = token->app;
-        CallbackScope scope(self);
+        CallbackScope scope(token->gate);
         if (!scope) return;
         try {
             if (token->on_render) token->on_render(*ctx);
         } catch (const std::exception& e) {
-            if (self) self->RecordCallbackError(e.what());
+            scope.app->RecordCallbackError(e.what());
         } catch (...) {
-            if (self) self->RecordCallbackError("unknown exception in custom_page.on_render");
+            scope.app->RecordCallbackError("unknown exception in custom_page.on_render");
         }
     }
     static int CallbackPageInput(const char*, const CrimsonCustomInputEvent* ev, void* user_data) noexcept {
         if (!ev || !user_data) return 0;
         auto* token = static_cast<CustomPageToken*>(user_data);
-        auto* self = token->app;
-        CallbackScope scope(self);
+        CallbackScope scope(token->gate);
         if (!scope) return 0;
         try {
             return (token->on_input && token->on_input(*ev)) ? 1 : 0;
         } catch (const std::exception& e) {
-            if (self) self->RecordCallbackError(e.what());
+            scope.app->RecordCallbackError(e.what());
             return 0;
         } catch (...) {
-            if (self) self->RecordCallbackError("unknown exception in custom_page.on_input");
+            scope.app->RecordCallbackError("unknown exception in custom_page.on_input");
             return 0;
         }
     }
     static void CallbackPageExit(const char*, void* user_data) noexcept {
         if (!user_data) return;
         auto* token = static_cast<CustomPageToken*>(user_data);
-        auto* self = token->app;
-        CallbackScope scope(self);
+        CallbackScope scope(token->gate);
         if (!scope) return;
         try {
             if (token->on_exit) token->on_exit();
         } catch (const std::exception& e) {
-            if (self) self->RecordCallbackError(e.what());
+            scope.app->RecordCallbackError(e.what());
         } catch (...) {
-            if (self) self->RecordCallbackError("unknown exception in custom_page.on_exit");
+            scope.app->RecordCallbackError("unknown exception in custom_page.on_exit");
         }
     }
     static void CallbackOverlayRender(const char*, const CrimsonOverlayRenderContext* ctx, void* user_data) noexcept {
         if (!ctx || !user_data) return;
         auto* token = static_cast<OverlayToken*>(user_data);
-        auto* self = token->app;
-        CallbackScope scope(self);
+        CallbackScope scope(token->gate);
         if (!scope) return;
         try {
             if (token->on_render) token->on_render(*ctx);
         } catch (const std::exception& e) {
-            if (self) self->RecordCallbackError(e.what());
+            scope.app->RecordCallbackError(e.what());
         } catch (...) {
-            if (self) self->RecordCallbackError("unknown exception in overlay.on_render");
+            scope.app->RecordCallbackError("unknown exception in overlay.on_render");
         }
     }
 
@@ -5215,8 +5296,18 @@ private:
     std::unordered_map<DialogToken*, std::unique_ptr<DialogToken>> dialog_tokens_;
     std::unordered_map<InputDialogToken*, std::unique_ptr<InputDialogToken>> input_dialog_tokens_;
     std::unordered_map<std::string, HotkeySlot> hotkey_tokens_;
-    std::unordered_map<std::string, std::unique_ptr<OverlayToken>> overlay_tokens_;
-    std::unique_ptr<CustomPageToken> page_token_;
+    // 注册句柄为零时走旧版无主注册路径。
+    // A zero registration handle means the legacy ownerless path.
+    uint64_t owner_ = 0;
+    // 串行化启动与停止，重复调用直接失败而不阻塞调用线程。
+    // Serialize start and stop; a concurrent call fails instead of blocking the caller.
+    std::mutex lifecycle_mutex_;
+    // 回调数据与在途回调共用同一门闸，停止后回调立即退出。
+    // Callback data and in-flight callbacks share one gate, so callbacks exit once it is cleared.
+    std::shared_ptr<CallbackGate> callback_gate_;
+    // 旧宿主只接受裸指针，令牌因此由模组保留到停止为止。
+    // Hosts without callback lifetimes take a raw pointer, so the mod keeps the token until stop.
+    std::vector<std::shared_ptr<RetainedToken>> legacy_tokens_;
 };
 
 inline App::TabBuilder App::Tab(std::string key, std::string title) {

@@ -1,6 +1,6 @@
 # API Index
 
-On Windows x64, the current v1 table is 968 bytes and contains api_version, struct_size, and 120 operations. The original 200 byte prefix remains supported. [Versions](Versions.md#compatible-table-prefixes) lists the appended members and their size boundaries. Return values of int generally use 1 for success and 0 for an unsuccessful request. State queries, text sizes, handles, and bitmasks have the specific meanings listed here.
+On Windows x64, the current v1 table is 1032 bytes and contains api_version, struct_size, and 128 operations. The original 200 byte prefix remains supported. [Versions](Versions.md#compatible-table-prefixes) lists the appended members and their size boundaries. Return values of int generally use 1 for success and 0 for an unsuccessful request. State queries, text sizes, handles, and bitmasks have the specific meanings listed here.
 
 ## Function table
 
@@ -128,6 +128,11 @@ On Windows x64, the current v1 table is 968 bytes and contains api_version, stru
 | scan_imports | int | const char* module_name, CrimsonImportVisitFn visitor, void* context | Enumerate imported modules and symbols for a loaded PE64 module |
 | prepare_hook_memory | int | const char* module_name | Reserve nearby hook trampoline memory once for module_name |
 | get_overlay_backend | CrimsonOverlayBackend | None | Optional query for the running host overlay backend. [Overlay layers](Overlays.md#which-backend-draws-my-layer) |
+| is_input_captured | int state | None | 1 while the host is capturing game input, including the main menu, the radial quick menu, standalone dialogs and the closing transition. [Enabling mods](Enabling-Mods.md) |
+| register_mod_owned | uint64_t owner | const CrimsonModRegistration* reg, uint64_t owner | Create a registration with a zero owner handle or update it with the returned handle. [Registration](Registration.md#registration-ownership) |
+| unregister_mod_owned | int | const char* mod_id, uint64_t owner | End one owned registration, failing when the handle does not match. [Registration](Registration.md#registration-ownership) |
+| open_custom_page_owned | int | const char* mod_id, const char* page_id, const CrimsonCustomPageOptions* options, const CrimsonCallbackLifetime* lifetime | Open a custom page and let the host hold one user data reference. [Pages](Pages.md) |
+| set_overlay_layer_owned | int | const char* mod_id, const char* layer_id, const CrimsonOverlayLayer* layer, const CrimsonCallbackLifetime* lifetime | Set an overlay layer and let the host hold one user data reference. [Overlays](Overlays.md) |
 
 Use CRIMSON_API_HAS to check an operation against the returned table size before calling it. [Versions](Versions.md) explains shorter version 1 tables and ownership.
 

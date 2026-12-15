@@ -392,6 +392,7 @@ struct DiscardHandler {
 // 已注册模组的完整宿主侧状态（信息与页签均懒加载，回调原样保存）
 // Full host-side state of a registered mod (info and tabs are lazy-loaded, callbacks kept as-is)
 struct RegisteredMod {
+    std::uint64_t owner_handle = 0;
     // 查询代次在注册、失效、推送与查询提交时更新，拒绝锁外回调返回的过期结果。
     // Advance the query generation on registration, invalidation, pushes and commits to reject stale unlocked callback results.
     std::uint64_t load_revision = 0;
@@ -548,6 +549,7 @@ struct RegisteredMod {
 struct ActiveCustomPage {
     std::uint32_t flags = CRIMSON_PAGE_DEFAULT;
     std::shared_ptr<void> callbackModule;
+    std::shared_ptr<void> callbackData;
     // 是否有激活的页面
     // Whether a page is active
     bool                         active = false;
@@ -622,6 +624,12 @@ struct RegisteredOverlayLayer {
     // 绘制快照持有回调模块直到本帧结束。
     // Render snapshots retain the callback module through the end of the frame.
     std::shared_ptr<void> callbackModule;
+    std::shared_ptr<void> callbackData;
+    std::shared_ptr<std::atomic<bool>> callbackActive;
+
+    void CancelCallback() const noexcept {
+        if (callbackActive) callbackActive->store(false, std::memory_order_release);
+    }
 };
 
 // 线程安全的模组注册与按需懒加载中心（单例）
@@ -681,10 +689,10 @@ public:
 
     // 注册（或更新）一个模组
     // Register (or update) a mod
-    bool RegisterMod(const CrimsonModRegistration* reg);
+    bool RegisterMod(const CrimsonModRegistration* reg, std::uint64_t* owner = nullptr);
     // 按 mod_id 注销模组
     // Unregister a mod by mod_id
-    bool UnregisterMod(const std::string& mod_id);
+    bool UnregisterMod(const std::string& mod_id, std::uint64_t owner = 0);
 
     // 按需懒加载接口（在 UI 打开/切换页签/切换语言时调用）
     // Lazy-loading interface (called when the UI opens, switches tabs or changes language)
@@ -819,7 +827,8 @@ public:
     // Third-level custom page lifecycle
     // 打开自定义页面
     // Open a custom page
-    bool OpenCustomPage(const std::string& mod_id, const std::string& page_id, const CrimsonModCustomPageCallbacks* callbacks, void* user_data, std::uint32_t flags = CRIMSON_PAGE_DEFAULT);
+    bool OpenCustomPage(const std::string& mod_id, const std::string& page_id, const CrimsonModCustomPageCallbacks* callbacks,
+                        void* user_data, std::uint32_t flags = CRIMSON_PAGE_DEFAULT, std::shared_ptr<void> callback_data = {});
     // 关闭当前模组的自定义页面（若为空字符串则无条件关闭）
     // Close the current mod's custom page (unconditionally closed if mod_id is empty)
     bool CloseCustomPage(const std::string& mod_id = "");
@@ -852,7 +861,8 @@ public:
     // Game overlay layers (sorted by z_order; the Mod Menu itself always stays on top)
     // 使用掩码原子新建或更新叠加层，空指针删除。
     // Atomically create or patch an overlay with a field mask; null removes it.
-    bool SetOverlayLayer(const std::string& mod_id, const std::string& layer_id, const CrimsonOverlayLayer* layer);
+    bool SetOverlayLayer(const std::string& mod_id, const std::string& layer_id, const CrimsonOverlayLayer* layer,
+                         std::shared_ptr<void> callback_data = {});
     // 注册叠加层
     // Register an overlay layer
     bool RegisterOverlayLayer(const std::string& mod_id, const std::string& layer_id, const std::string& display_name,

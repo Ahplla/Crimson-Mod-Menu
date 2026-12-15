@@ -35,6 +35,7 @@ public:
     void Clear();
 
     bool Enable(const std::string& mod_id, std::uint32_t flags);
+    void EndRegistration(const std::string& mod_id);
     bool IsEnabled(const std::string& mod_id) const;
 
     // 读取单个或整个页签的已存储值；文件缺失或无法读取时为空。

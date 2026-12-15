@@ -39,6 +39,7 @@ add_executable(cmm_unit_tests
     test_mod_homepage.cpp
     test_visible_items.cpp
     test_mod_enabled.cpp
+    test_mod_lifecycle.cpp
     test_font_preview.cpp
     test_row_material.cpp
     test_texture_integrity.cpp

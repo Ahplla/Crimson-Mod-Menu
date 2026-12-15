@@ -975,6 +975,15 @@ typedef struct CrimsonCustomPageOptions {
     void* user_data;
 } CrimsonCustomPageOptions;
 
+// 宿主在接收回调时取得一份 user_data 引用，并在最后一个快照或排队回调结束后释放。
+// The host retains one user_data reference when accepting callbacks and releases it after the last snapshot or queued callback.
+// 两个函数都必须可跨线程调用，并由调用方持有初始引用直到注册调用返回。
+// Both functions must be thread-safe. The caller holds its initial reference until the registration call returns.
+typedef struct CrimsonCallbackLifetime {
+    void (*retain)(void* user_data);
+    void (*release)(void* user_data);
+} CrimsonCallbackLifetime;
+
 // 玩家可在模组列表中统一启停模组；宿主停止绘制其叠加层、派发其热键并隐藏其设置，模组自身负责停止游戏内效果。
 // Players switch mods in the list; the host stops overlays, hotkeys and settings, while each mod stops its own gameplay effects.
 enum CrimsonModEnableFlags {
@@ -2003,6 +2012,17 @@ typedef struct CrimsonModMenuApiV1 {
     // 保存失败时，在 on_save_config 返回前从同一线程传入注册时的 user_data。其他调用会被忽略。
     // On save failure, pass the registration's user_data on the same thread before on_save_config returns. Other calls are ignored.
     void (*report_save_failure)(void* user_data);
+    // 查询宿主是否正在捕获游戏输入，包括轮盘和弹窗。
+    // Query whether the host is capturing game input, including the wheel and dialogs.
+    int (*is_input_captured)(void);
+    // owner 为零时申请新注册；更新时传入原句柄。返回零表示失败。
+    // Pass zero to create a registration or its existing owner handle to update it. Zero is failure.
+    uint64_t (*register_mod_owned)(const CrimsonModRegistration* reg, uint64_t owner);
+    int (*unregister_mod_owned)(const char* mod_id, uint64_t owner);
+    int (*open_custom_page_owned)(const char* mod_id, const char* page_id, const CrimsonCustomPageOptions* options,
+                                  const CrimsonCallbackLifetime* lifetime);
+    int (*set_overlay_layer_owned)(const char* mod_id, const char* layer_id, const CrimsonOverlayLayer* layer,
+                                   const CrimsonCallbackLifetime* lifetime);
 } CrimsonModMenuApiV1;
 
 #define CRIMSON_MOD_MENU_API_V1_BASE_SIZE ((uint32_t)offsetof(CrimsonModMenuApiV1, set_tab_actions))

@@ -110,7 +110,7 @@ public:
 
     // 移除指定模组注册的全部托管 Hook（在 ModRegistry::UnregisterMod 中自动调用）
     // Remove all managed hooks owned by the specified mod (called automatically by ModRegistry::UnregisterMod)
-    void RemoveModHooks(const std::string& mod_id);
+    bool RemoveModHooks(const std::string& mod_id);
 
     // 宿主关闭时恢复全部目标入口，失败返回 false；已发布跳板保留至进程退出。
     // Restore all targets at shutdown, returning false on failure; published trampolines survive until process exit.

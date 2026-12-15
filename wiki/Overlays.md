@@ -266,3 +266,31 @@ int ShouldPrepareHudC(const CrimsonModMenuApiV1* api) {
 ## Lifetime
 
 Keep the render callback and user_data alive while the layer is registered and during an active draw. In the Latest C++ SDK, App::Stop drains active callbacks and unregisters owned layers cleanly. With the Legacy C++ SDK or C API, remove the layer and finish active callbacks before releasing state.
+
+set_overlay_layer_owned improves on that rule for reference counted state. It accepts CrimsonOverlayLayer together with a CrimsonCallbackLifetime holding retain and release functions. The host takes one reference before accepting the layer and returns it after the last frame snapshot or queued callback that still refers to the state has finished, so replacement, removal and shutdown never leave a draw reading freed memory. Both functions must be thread safe, and the caller keeps its own reference until the call returns.
+
+```c
+static void RetainLayerState(void* user_data) {
+    LayerState* state = (LayerState*)user_data;
+    atomic_fetch_add(&state->references, 1);
+}
+
+static void ReleaseLayerState(void* user_data) {
+    LayerState* state = (LayerState*)user_data;
+    if (atomic_fetch_sub(&state->references, 1) == 1) FreeLayerState(state);
+}
+
+int InstallOwnedHudLayer(const CrimsonModMenuApiV1* api, LayerState* state) {
+    if (!api || !CRIMSON_API_HAS(*api, set_overlay_layer_owned)) return 0;
+    CrimsonOverlayLayer layer = {0};
+    layer.fields = CRIMSON_OVERLAY_CONTENT | CRIMSON_OVERLAY_ORDER;
+    layer.display_name = "HUD Clock";
+    layer.on_render = RenderHud;
+    layer.user_data = state;
+    layer.z_order = 10;
+    CrimsonCallbackLifetime lifetime = { RetainLayerState, ReleaseLayerState };
+    return api->set_overlay_layer_owned("com.example.hud", "hud_clock", &layer, &lifetime);
+}
+```
+
+After the call returns, the caller may drop its own reference at any time; the host keeps the state alive as long as its snapshots need it. A failed call takes no reference, so the state is still the caller's to release.

@@ -3389,6 +3389,8 @@ int TestManagedServices();
 int TestRebuildCost();
 int BenchmarkRebuildCost();
 int TestModEnabler();
+int TestModRegistrationOwnership();
+int TestModStartupStateAndInputCapture();
 int TestCallbackWatchdog();
 int TestCallbackTimeoutConfig();
 int TestHotkeyListeners();
@@ -3527,6 +3529,8 @@ int main() {
     if (RunPreparedTest(TestSliderDragAutoSave) != 0) return 1;
     if (RunPreparedTest(TestModHomepage) != 0) return 1;
     if (RunPreparedTest(TestModEnabler) != 0) return 1;
+    if (RunPreparedTest(TestModRegistrationOwnership) != 0) return 1;
+    if (RunPreparedTest(TestModStartupStateAndInputCapture) != 0) return 1;
     if (RunPreparedTest(TestVisibleItemsLifetime) != 0) return 1;
     if (RunPreparedTest(TestBackgroundFontPreview) != 0) return 1;
     if (RunPreparedTest(TestNativeRowMaterial) != 0) return 1;
