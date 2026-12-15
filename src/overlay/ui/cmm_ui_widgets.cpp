@@ -2787,7 +2787,7 @@ void RenderFileBrowserModal(const RenderContext& ctx) {
     // [GameCSS] settingsview.css:40-44 #SettingControlArrowLeft：返回图标保留原生颜色；按用户要求，盘符仅通过快捷键打开。
     // [GameCSS] settingsview.css:40-44 #SettingControlArrowLeft: retain native back-icon colors; drives open only by shortcut as requested.
     const bool upHover = ctx.mouseValid && PointInRect(ctx.mouseX, ctx.mouseY, fb.upBtnBounds);
-    DrawFunctionIcon(ctx, SpriteId::Function_Back, fb.upBtnBounds, upHover, !fb.fontPicker && !fb.canGoParent);
+    DrawFunctionIcon(ctx, SpriteId::Function_Back, fb.upBtnBounds, upHover, !fb.UsesSearch() && !fb.canGoParent);
 
     // [GameCSS] templatecommon.css:2994 .builtin_editbox.modal-message-input-text：透明背景、四边宽度为零；路径保留共用编辑与 IME。
     // [GameCSS] templatecommon.css:2994 .builtin_editbox.modal-message-input-text: transparent background and zero border widths; retain shared path editing and IME.
@@ -2795,8 +2795,8 @@ void RenderFileBrowserModal(const RenderContext& ctx) {
         DrawUnifiedTextField(ctx, fb.pathTextBounds, ctx.model->Editor().text, ctx.model->Editor().caret, ctx.model->Editor().anchor, false, nullptr);
     } else {
         ctx.dc->PushAxisAlignedClip(fb.pathTextBounds, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-        const auto searchLabel = Utf8ToWide(I18nManager::Instance().GetText("cmm_font_search"));
-        ctx.theme->DrawTextShadowed(ctx.dc, fb.fontPicker && fb.currentDir.empty() ? searchLabel : Utf8ToWide(fb.currentDir), ctx.theme->FormatValueLeft(), fb.pathTextBounds, ctx.theme->White());
+        const auto searchLabel = Utf8ToWide(I18nManager::Instance().GetText(fb.IsDropdown() ? "cmm_key_search" : "cmm_font_search"));
+        ctx.theme->DrawTextShadowed(ctx.dc, fb.UsesSearch() && fb.currentDir.empty() ? searchLabel : Utf8ToWide(fb.currentDir), ctx.theme->FormatValueLeft(), fb.pathTextBounds, ctx.theme->White());
         ctx.dc->PopAxisAlignedClip();
     }
     ctx.theme->DrawHorizontalFadeLine(ctx.dc, Layout::kListLeft, fb.upBtnBounds.bottom + 10.0f, Layout::kListWidth, 1.0f,
@@ -2807,14 +2807,28 @@ void RenderFileBrowserModal(const RenderContext& ctx) {
     const D2D1_RECT_F& lb = fb.listBounds;
     ctx.dc->PushAxisAlignedClip(D2D1::RectF(lb.left - 8.0f, lb.top, lb.right + 20.0f, lb.bottom),
                                 D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-    for (std::size_t i = 0; i < fb.entries.size(); ++i) {
-        const auto& e = fb.entries[i];
-        if (e.bounds.bottom <= lb.top || e.bounds.top >= lb.bottom) continue;
+    const auto [first, end] = fb.VisibleRange();
+    for (std::size_t i = first; i < end; ++i) {
+        const auto bounds = fb.EntryBounds(i);
+        if (bounds.bottom <= lb.top || bounds.top >= lb.bottom) continue;
         const bool sel = (i == fb.selectedEntry);
-        const bool hov = PointInRect(ctx.mouseX, ctx.mouseY, e.bounds);
+        const bool hov = PointInRect(ctx.mouseX, ctx.mouseY, bounds);
         DisplayRow fakeRow{};
-        fakeRow.bounds = e.bounds;
+        fakeRow.bounds = bounds;
         RenderRowBackground(ctx, fakeRow, sel, hov);
+
+        // 保留原始序号用于区分同名选项。勾号标记打开时的值，焦点表示待确认的选择。
+        // Show original positions to distinguish duplicate labels. The check marks the original value and focus marks the pending choice.
+        if (fb.IsDropdown()) {
+            const auto index = fb.matches[i];
+            if (index == fb.currentOption) DrawLeadingIcon(ctx, bounds, SpriteId::Checkbox_Check);
+            const auto name = D2D1::RectF(bounds.left + RowIconLayout::kTextInset, bounds.top, bounds.right - 160.0f, bounds.bottom);
+            const auto tag = D2D1::RectF(name.right + 8.0f, bounds.top, bounds.right - 36.0f, bounds.bottom);
+            ctx.theme->DrawTextShadowed(ctx.dc, Utf8ToWide(fb.EntryName(i)), ctx.theme->FormatItem(), name, ctx.theme->White());
+            ctx.theme->DrawTextShadowed(ctx.dc, std::to_wstring(index + 1), ctx.theme->FormatVersion(), tag, ctx.theme->TextDim());
+            continue;
+        }
+        const auto& e = fb.entries[i];
 
         // [GameCSS] settingsview.css:64 的 25px 留白与 15px 间隔、templatecommon.css:364 的 27px 图标与普通模组行完全共用。
         // [GameCSS] settingsview.css:64 provides 25px inset and 15px spacing; templatecommon.css:364 supplies the same 27px icon used by ordinary mod rows.
@@ -2873,9 +2887,11 @@ void RenderFileBrowserModal(const RenderContext& ctx) {
                                       D2D1::ColorF(249.0f / 255.0f, 213.0f / 255.0f, 152.0f / 255.0f, 0.42f));
 
     std::string detailInfo = fb.currentDir;
-    if (fb.selectedEntry < fb.entries.size()) {
-        detailInfo += "\n\n" + fb.entries[fb.selectedEntry].name_utf8;
+    if (fb.IsDropdown()) {
+        detailInfo = std::to_string(fb.matches.size()) + " / " + std::to_string(fb.dropdown.size());
+        if (fb.matches.empty()) detailInfo += "\n\n" + I18nManager::Instance().GetText("cmm_val_empty", "(Empty)");
     }
+    if (fb.selectedEntry < fb.EntryCount()) detailInfo += "\n\n" + fb.EntryName(fb.selectedEntry);
     if (!fb.filter_utf8.empty() && fb.mode != CRIMSON_FILE_SELECT_FOLDER) {
         detailInfo += "\n\n" + I18nManager::Instance().GetText("cmm_file_filter", "File types") + ": " + fb.filter_utf8;
     }
@@ -2899,7 +2915,7 @@ void RenderFileBrowserModal(const RenderContext& ctx) {
         DrawFontPreview(fb.fontPreview, ctx.dc, std::move(request), infoR, ctx.frozen);
     } else ctx.theme->DrawTextShadowed(ctx.dc, Utf8ToWide(detailInfo), ctx.theme->FormatDescBody(), infoR, ctx.theme->White());
 
-    if (!fb.fontPicker && fb.fileNameBounds.right > fb.fileNameBounds.left) {
+    if (!fb.UsesSearch() && fb.fileNameBounds.right > fb.fileNameBounds.left) {
         const D2D1_RECT_F& fnR = fb.fileNameBounds;
         const std::wstring fnLabel = Utf8ToWide(I18nManager::Instance().GetText("cmm_file_name", "File Name"));
         DrawNativeInputWell(ctx, fnR, fb.editingFileName);
