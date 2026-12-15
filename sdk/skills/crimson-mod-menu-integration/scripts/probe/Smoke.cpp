@@ -11,6 +11,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <source_location>
+#include <tuple>
 
 namespace {
 
@@ -37,19 +38,64 @@ void RecordSave(bool value, void* context) noexcept {
     request.value = value;
 }
 
+void CheckLanguages(const CrimsonModRegistration& reg, bool enabled) {
+    struct Expected { const char *code, *tab, *section, *item, *help; };
+    constexpr Expected expected[] = {
+        {"eng", "General", "Display", "Show overlay", "Show the overlay in gameplay."},
+        {"zho-cn", "常规", "显示", "显示叠加层", "在游戏过程中显示叠加层。"},
+        {"zho-tw", "一般", "顯示", "顯示浮層", "在遊戲中顯示浮層。"},
+        {"kor", "일반", "화면", "오버레이 표시", "게임 중 오버레이를 표시합니다."},
+        {"jpn", "一般", "表示", "オーバーレイを表示", "ゲーム中にオーバーレイを表示します。"},
+        {"ger", "Allgemein", "Anzeige", "Overlay anzeigen", "Zeigt das Overlay im Spiel an."},
+        {"fre", "Général", "Affichage", "Afficher la superposition", "Affiche la superposition pendant le jeu."},
+        {"spa-es", "General", "Pantalla", "Mostrar superposición", "Muestra la superposición durante la partida."},
+        {"spa-mx", "General", "Pantalla", "Mostrar la superposición", "Muestra la superposición durante el juego."},
+        {"por-br", "Geral", "Exibição", "Mostrar sobreposição", "Exibe a sobreposição durante o jogo."},
+        {"rus", "Общие", "Экран", "Показывать оверлей", "Показывает оверлей во время игры."},
+        {"ita", "Generale", "Schermo", "Mostra overlay", "Mostra l'overlay durante il gioco."},
+        {"pol", "Ogólne", "Ekran", "Pokaż nakładkę", "Wyświetla nakładkę podczas gry."},
+        {"tur", "Genel", "Görüntü", "Katmanı göster", "Oyun sırasında katmanı gösterir."},
+        {"ara", "عام", "العرض", "إظهار التراكب", "يعرض التراكب أثناء اللعب."},
+    };
+    auto query = [&](const char* code, const Expected& e) {
+        CrimsonModTabList tabs{};
+        CrimsonModTabContent content{};
+        Require(reg.get_tabs(code, &tabs, reg.user_data) == 1);
+        Require(tabs.tab_count == 1 && tabs.tabs);
+        Require(std::strcmp(tabs.tabs[0].key, "General") == 0);
+        Require(std::strcmp(tabs.tabs[0].title, e.tab) == 0);
+        Require(reg.get_tab_content("General", code, &content, reg.user_data) == 1);
+        Require(content.section_count == 1 && content.sections);
+        const auto& section = content.sections[0];
+        Require(std::strcmp(section.key, "Display") == 0);
+        Require(std::strcmp(section.title, e.section) == 0);
+        Require(section.item_count == 1 && section.items);
+        const auto& item = section.items[0];
+        Require(std::strcmp(item.key, "OverlayEnabled") == 0);
+        Require(std::strcmp(item.title, e.item) == 0);
+        Require(std::strcmp(item.description, e.help) == 0);
+        Require(item.current_value.bool_val == static_cast<unsigned char>(enabled) && item.default_value.bool_val == 1);
+    };
+    for (const auto& e : expected) query(e.code, e);
+    for (const char* code : {"unsupported", "", static_cast<const char*>(nullptr)})
+        query(code, expected[0]);
+    for (const auto& e : expected) query(e.code, e);
+}
+
 void CheckSettings(const CrimsonModRegistration& reg, const IniToggle& settings,
                    SaveRequest& request) {
     Require(reg.get_tabs && reg.get_tab_content && reg.on_setting_changed &&
             reg.reset_defaults && reg.on_save_config);
+    CheckLanguages(reg, false);
     CrimsonModTabList tabs{};
     Require(reg.get_tabs("por-br", &tabs, reg.user_data) == 1);
-    Require(tabs.tab_count == 1 && std::strcmp(tabs.tabs[0].title, "Settings") == 0);
+    Require(tabs.tab_count == 1 && std::strcmp(tabs.tabs[0].title, "Geral") == 0);
     Require(std::strcmp(tabs.tabs[0].key, "General") == 0);
     CrimsonModTabContent pt{};
     Require(reg.get_tab_content("General", "por-br", &pt, reg.user_data) == 1);
     Require(pt.section_count == 1 && pt.sections[0].item_count == 1);
     const auto& alternate = pt.sections[0].items[0];
-    Require(std::strcmp(alternate.title, "Show the overlay") == 0);
+    Require(std::strcmp(alternate.title, "Mostrar sobreposição") == 0);
     Require(alternate.current_value.bool_val == 0 && alternate.default_value.bool_val == 1);
 
     const auto on = crimson::Value(true);
@@ -64,6 +110,7 @@ void CheckSettings(const CrimsonModRegistration& reg, const IniToggle& settings,
     reg.on_setting_changed("General", "OverlayEnabled", &on, reg.user_data);
     Require(settings.Working() && request.count == 0);
 
+    CheckLanguages(reg, true);
     CrimsonModTabContent fallback{};
     Require(reg.get_tab_content("General", "unsupported", &fallback, reg.user_data) == 1);
     const auto& english = fallback.sections[0].items[0];
@@ -149,11 +196,26 @@ int wmain(int argc, wchar_t** argv) {
     Require(CRIMSON_API_HAS(api, file_import_legacy) && !CRIMSON_API_HAS(api, file_copy));
     Require(!CRIMSON_API_HAS(api, ini_update) && !api.ini_update && !api.prepare_hook_memory);
 
+    // Test each new capability at the last prefix that excludes it.
+    for (const auto& tail : {
+        std::tuple{960u, FixtureMode::Prefix960, FixtureMode::NullBackend},
+        std::tuple{968u, FixtureMode::Prefix968, FixtureMode::NullKeyHints},
+        std::tuple{976u, FixtureMode::Prefix976, FixtureMode::NullFunctionIcon}}) {
+        const auto [size, prefix, malformed] = tail;
+        if (sizeof(api) <= size) continue;
+        set_mode(prefix);
+        Require(Connect(fixture, api) == ConnectResult::Ready && api.struct_size == size);
+        Require(CRIMSON_API_HAS(api, prepare_hook_memory));
+        set_mode(malformed);
+        Require(Connect(fixture, api) == ConnectResult::ApiUnavailable && api.struct_size == 0);
+    }
+
     SaveRequest request;
     IniToggle settings(false, RecordSave, &request);
     const auto reg = settings.Registration("cmm_template_probe", "Probe", "0.1", "Fixture");
     set_mode(FixtureMode::Full);
     Require(Connect(fixture, api) == ConnectResult::Ready);
+    Require(api.struct_size == sizeof(api));
     auto invalid_reg = reg;
     ++invalid_reg.abi_version;
     Require(api.register_mod(&invalid_reg) == 0 && get_registration() == nullptr);

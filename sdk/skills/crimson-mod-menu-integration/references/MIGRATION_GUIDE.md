@@ -2,6 +2,8 @@
 
 Use [OPTION_MAP.md](../assets/OPTION_MAP.md) to inventory every setting, hotkey, default, range, and gameplay application point before writing integration code. Give actions one callback and hotkeys one event producer, and preserve existing standalone fallback behavior.
 
+Before removing metadata or converting JSON, capture the original translations and option order per [Localization checks](LOCALIZATION.md).
+
 ## Migrating from INIMETA or INI Master
 
 1. Remove retired INIMETA or INI Master metadata, build steps, and obsolete assets from the active mod project.
@@ -27,3 +29,4 @@ Use [OPTION_MAP.md](../assets/OPTION_MAP.md) to inventory every setting, hotkey,
 
 1. Check Edit, Apply, Save, Discard, Reset Defaults (single tab and global), and game restart persistence.
 2. Test missing, malformed, or read only INI files, unmapped keys, locale switching with fallback, hotkey rebinding without double triggering, and mod enable & disable toggling.
+3. Compare the migrated mod against the independent language baseline using [Verify-Localization.py](../scripts/Verify-Localization.py). Investigate missing or changed translations before declaring parity.
