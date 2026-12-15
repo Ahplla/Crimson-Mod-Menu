@@ -1,4 +1,4 @@
-# 文件用途：将玩家默认配置模板转换为编译期嵌入字节数组（对齐 CrimsonRoute 机制）
+﻿# 文件用途：将玩家默认配置模板转换为编译期嵌入字节数组（对齐 CrimsonRoute 机制）
 # File purpose: converts the default player config template into an embedded compile-time byte array (aligned with CrimsonRoute)
 [CmdletBinding()]
 param(
