@@ -6,6 +6,7 @@ namespace cmm::test {
 
 // 仅替换绑定检查读取的按键状态，提前返回时也会恢复之前的读取方式。
 // Provide known modifier keys without changing Windows keyboard state.
+// 即使断言提前退出，也恢复之前的状态读取器。
 // Restore the previous reader even if an assertion returns early.
 class ScopedKeyboardState {
 public:

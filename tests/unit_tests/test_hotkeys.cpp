@@ -328,6 +328,7 @@ int TestHotkeyListeners() {
     HOTKEY_CHECK(worker.calls.load() >= 1 && worker.ok.load());
     input.keys[VK_F6] = true; sample(); HOTKEY_CHECK(events.count == 1 && events.item == "key");
     HOTKEY_CHECK(workerMod.Unregister() && !registry.HasHotkeyListeners());
+    // 替换失败时保留原 SDK 令牌的所有权，旧绑定仍可触发。
     // A failed replacement leaves the original SDK token owned and the old binding live.
     crimson::App app("hotkey_sdk", "Hotkey SDK");
     auto marker = std::make_shared<int>(0);

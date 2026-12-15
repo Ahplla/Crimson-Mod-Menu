@@ -86,6 +86,7 @@ struct Adapter::Impl {
             if (row->item.control_type == CRIMSON_CONTROL_DROPDOWN) {
                 const auto count = static_cast<std::int32_t>(row->labels.size());
                 if (value->int_val < 0 || value->int_val >= count) return;
+                // 下一个快照可能添加或移除开头的 "None" 选项。
                 // The next snapshot may add or remove the leading "None" option.
                 action.option_offset = row->option_offset;
                 action.option_label = row->labels[value->int_val];
@@ -117,6 +118,7 @@ struct Adapter::Impl {
     static void Changed(const char* tab, const char* key, const CrimsonSettingValue* value, void* context) {
         auto* script = static_cast<Script*>(context);
         try {
+            // 宿主在 on_button_clicked 后发送 NONE，仅由按钮回调将点击加入队列。
             // The host sends NONE after on_button_clicked. Only the button callback queues a click.
             if (script && value && value->type != CRIMSON_VALUE_NONE)
                 Enqueue(*script, tab, key, value);
@@ -174,7 +176,8 @@ struct Adapter::Impl {
                 }
             }
             if (!accepted) Report(script, "Action was refused or the provider is unavailable; restoring the published value.");
-            // Rebuild on the next poll. The current model may already be visible to readers.
+            // 下一次轮询时重建，因为读取方可能已看到当前模型。
+            // Rebuild on the next poll because readers may already see the current model.
             if (!stopped.load() && script.active.load()) script.force = true;
         }
         for (auto& [_, script] : scripts) {

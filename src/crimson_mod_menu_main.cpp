@@ -2281,6 +2281,7 @@ DWORD WINAPI RunMenu(void*) {
             // Save event received: flush the pending config save immediately
             if (res == WAIT_OBJECT_0 + 1) retries = 3;
             if (retries && (res == WAIT_OBJECT_0 + 1 || res == WAIT_TIMEOUT)) {
+                // 首次尝试后沿用五秒定时器，最多重试两次。
                 // Initial attempt plus up to two retries on the existing five-second timer.
                 --retries;
                 if (cmm::HostConfigStore::Instance().FlushPendingSave()) retries = 0;

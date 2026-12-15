@@ -917,11 +917,10 @@ private:
     CrimsonModMenuApiV1 api_{};
 };
 
-// 一条模组按键提示：宿主把它画进该模组第三层页面底部自己的按键提示条，排在 Esc 右边。
+// 一条模组按键提示：宿主将其绘制在模组第三层页面底部，排在返回提示之前。
+// One mod key hint: the host draws it in the mod's third-level footer before the Back guide.
 // key 是稳定标识，label 由模组本地化，键盘或手柄至少给一个；空列表清除全部提示。
-// One mod key hint: the host draws it in the mod's own third-level keyguide bar, to the right of the Esc box.
-// key is a stable id, label is localized by the mod, and one of the two inputs is required; an empty list
-// clears every hint.
+// Use a stable key, a label localized by the mod, and at least one input. An empty list clears the hints.
 struct KeyHint {
     std::string key;
     std::string label;
@@ -1110,8 +1109,8 @@ public:
     // 启停状态由宿主保存；旧版宿主或缺省返回行为按未禁用处理。
     // The host stores the enable state; older hosts or failures report an enabled mod.
     bool IsEnabled() const { return !CRIMSON_API_HAS(Api(), is_mod_enabled) || Api().is_mod_enabled(id_.c_str()) != 0; }
-    // 模组按键提示：交给宿主的按键提示条绘制，只出现在本模组自己的第三层页面，排在 Esc 右边
-    // Mod key hints: handed to the host's keyguide bar, only on this mod's own third-level page, right of Esc
+    // 宿主将模组按键提示绘制在该模组第三层页面底部，排在返回提示之前。
+    // The host draws the mod's key hints in its third-level footer before the Back guide.
     bool SetKeyHints(const std::vector<KeyHint>& hints) const {
         if (!CRIMSON_API_HAS(Api(), set_mod_key_hints)) return false;
         std::vector<CrimsonKeyHint> wire;
@@ -2473,8 +2472,8 @@ public:
         return started_;
     }
     bool IsEnabled() const { return mod_.IsEnabled(); }
-    // 模组按键提示：宿主按键提示条绘制，只出现在本模组自己的第三层页面，排在 Esc 右边
-    // Mod key hints: drawn by the host's keyguide bar, only on this mod's own third-level page, right of Esc
+    // 宿主将模组按键提示绘制在该模组第三层页面底部，排在返回提示之前。
+    // The host draws the mod's key hints in its third-level footer before the Back guide.
     bool SetKeyHints(const std::vector<KeyHint>& hints) const { return mod_.SetKeyHints(hints); }
     bool ClearKeyHints() const { return mod_.ClearKeyHints(); }
     // 呈现帧信息：宿主开着帧生成层时 frames_per_interval 大于 1，叠加层纹理会被贴到插帧上
@@ -4009,7 +4008,8 @@ private:
             slot.updating = true;
         }
 
-        // Do not hold the app mutex across a call that can wait for a callback.
+        // 调用可能等待回调时，先释放应用互斥锁。
+        // Release the app mutex before a call that can wait for a callback.
         const bool ok = token->item_key.empty()
             ? mod_.ListenHotkey(token->id.c_str(), token->binding.c_str(), &App::CallbackHotkey, token.get())
             : mod_.ListenItemHotkey(token->id.c_str(), token->tab_key.c_str(), token->item_key.c_str(),
@@ -5012,6 +5012,7 @@ private:
         CallbackScope scope(self);
         if (!scope) return;
         try {
+            // 回调执行时可以替换自己的注册项。
             // The callback may replace its own registration while executing.
             auto hold = token->shared_from_this();
             if (hold->callback) hold->callback(*event);

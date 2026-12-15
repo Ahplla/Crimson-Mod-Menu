@@ -685,6 +685,7 @@ void HostConfigStore::UpdateModEnabled(const std::string& mod_id, bool enabled) 
     g_cfg.mod_enabled[mod_id] = enabled;
 }
 
+// 这两类数据独立于菜单设置页保存。
 // These two collections are committed independently of the menu settings page.
 static void ApplyMenuValuesLocked(HostConfig values) {
     auto modEnabled = std::move(g_cfg.mod_enabled);
@@ -723,7 +724,8 @@ void HostConfigStore::RequestMenuSave() {
 }
 
 bool HostConfigStore::DiscardMenuEdits() {
-    // Don't wait on file I/O on the render thread or race an in-flight replacement.
+    // 渲染线程不等待文件操作，也不与正在执行的文件替换抢占。
+    // Avoid waiting for file I/O on the render thread or racing an in-flight replacement.
     std::unique_lock writer(g_writer, std::try_to_lock);
     if (!writer) return false;
     std::lock_guard lock(g_cfg_mutex);
@@ -785,7 +787,8 @@ bool HostConfigStore::FlushPendingSave() {
     if (path != g_cfg_path) return ok;
     if (!ok) g_cfg_dirty = true;
     if (menu && ok && g_committed_menu) {
-        // A later edit must stay a preview even if an older write just succeeded.
+        // 较早的写入成功后，较新的编辑仍保持预览状态。
+        // A later edit remains a preview when an older write succeeds.
         if (g_edit_revision == revision && request == g_request) g_committed_menu.reset();
         else g_committed_menu = std::move(snap);
     }

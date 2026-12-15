@@ -82,9 +82,8 @@ struct TabAction {
     bool enabled = false;
 };
 
-// 模组注册的一条按键提示：只用于展示，宿主用自己那套按键按钮画进第三层页面的提示条，排在 Esc 右边
-// One key hint a mod registered: display only, drawn with the host's own keyguide buttons in the third-level
-// page bar, to the right of the Esc box
+// 模组注册的展示提示，宿主将其绘制在第三层页面的返回提示之前。
+// A display hint registered by a mod, drawn before the third-level page's Back guide.
 struct KeyHint {
     std::string key, label;
     std::uint32_t keyboard_vk = 0, gamepad_button = 0;
@@ -457,6 +456,7 @@ struct RegisteredMod {
     // 是否有未保存的修改
     // Whether there are unsaved changes
     bool                         has_unsaved_changes = false;
+    // 页签失效或本地化页签列表替换时，保留各页签的编辑标记。
     // Edited tabs survive invalidation and replacement of the localized tab list.
     std::unordered_set<std::string> edited_tabs;
     std::uint64_t registration_id = 0;

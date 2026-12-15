@@ -167,6 +167,7 @@ public:
     // Request the background thread to persist immediately (non-blocking)
     void RequestAsyncSave();
 
+    // 菜单编辑即时预览，提交由工作线程写入明确保存的快照。
     // Menu edits are live previews until the worker commits their explicit snapshot.
     void BeginMenuEdit();
     void RequestMenuSave();

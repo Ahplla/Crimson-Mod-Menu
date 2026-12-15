@@ -99,6 +99,7 @@ int VerifyWindowWatchdog(const std::wstring& prefix) {
                 if (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) DispatchMessageW(&msg);
                 Sleep(5);
             } else {
+                // 持续等待同一把互斥锁，供看门狗采样。
                 // Keep one continuous mutex wait for the watchdog to sample.
                 std::lock_guard wait(blocker);
             }
@@ -128,6 +129,7 @@ int VerifyWindowWatchdog(const std::wstring& prefix) {
     DUMP_CHECK(pingCount == 0);
     cmm::SetLoggingEnabled(true);
     DUMP_CHECK(Until([] { return pingCount.load() > 0; }));
+    // 在 ui 之后声明，确保提前返回时先解除窗口阻塞再等待线程。
     // Declared after ui so an early return unblocks the window before joining.
     std::unique_lock stalled(blocker);
     pumpMessages = false;
@@ -145,8 +147,10 @@ int VerifyWindowWatchdog(const std::wstring& prefix) {
         const auto beforeResume = pingCount.load();
         pumpMessages = true;
         stalled.unlock();
-        // The watchdog appends the recovery record between the first successful
-        // ping and the next one. Opening the log earlier can block its exclusive open.
+        // 看门狗在首次成功响应和下次请求之间追加恢复记录。
+        // The watchdog appends the recovery record between the first successful ping and the next one.
+        // 过早打开日志会阻碍看门狗独占打开文件。
+        // Opening the log earlier can block its exclusive open.
         DUMP_CHECK(Until([&] { return pingCount.load() >= beforeResume + 2; }));
         const auto reports = files(L".log");
         DUMP_CHECK(reports.size() == incident);
