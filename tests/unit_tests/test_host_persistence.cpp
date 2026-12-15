@@ -322,12 +322,14 @@ int TestHostPersistence() {
     PERSIST_CHECK(registry.SaveMod(0) && state.saves == 1);
     PERSIST_CHECK(ReadAll(file).find("count=i:9") != std::string::npos);
 
+    // 模组刷新可能在编辑后、下一帧渲染前使页签失效。
     // A client refresh can invalidate a tab between the edit and the next render pass.
     PERSIST_CHECK(change("count", crimson::Value(6)));
     PERSIST_CHECK(registry.RefreshTab(kModId, "general"));
     PERSIST_CHECK(registry.SaveMod(0) && !registry.HasUnsavedChanges(0));
     PERSIST_CHECK(ReadAll(file).find("count=i:6") != std::string::npos);
 
+    // 切换语言会替换页签列表，重新加载失败时保留编辑。
     // A language change replaces the tab list. Keep the edit pending if reload fails.
     PERSIST_CHECK(change("count", crimson::Value(8)));
     registry.EnsureModTabsLoaded(0, "zho-cn");

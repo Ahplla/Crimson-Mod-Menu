@@ -149,6 +149,7 @@ int main() {
     adapter.Poll(Lookup); CHECK(actions == beforeListChange);
     panel.widgets[2].list_version = 7;
     adapter.Poll(Lookup);
+    // InteractWithItem 会为每个按钮额外发送 NONE 变更，仍应各保留一次点击。
     // InteractWithItem also sends a NONE change for each button. Preserve both clicks once each.
     const auto click = [&] {
         reg.on_button_clicked(tab.c_str(), buttonKey.c_str(), reg.user_data);
@@ -166,6 +167,7 @@ int main() {
     adapter.Poll(Lookup);
     CHECK((delivered == std::vector<std::uint64_t>{11, 12, 11}) && !lastBool);
 
+    // 占位项变化时保留显示快照中选定的提供方索引。
     // Keep the provider index selected in the displayed snapshot across a sentinel change.
     panel.widgets[2].int_value = -1;
     adapter.Poll(Lookup);
@@ -180,6 +182,7 @@ int main() {
     adapter.Poll(Lookup);
     CHECK(actions == count + 2 && lastInt == 1);
 
+    // 快照改变且队列中有点击时，只发布一次描述符。
     // A changed snapshot plus a queued click must publish its descriptors only once.
     panel.widgets[0].bool_value = !panel.widgets[0].bool_value;
     const auto publishes = refreshes;
@@ -211,7 +214,12 @@ int main() {
     available = false; adapter.Poll(Lookup); CHECK(registrations.empty());
     CHECK(!reg.get_tabs("eng", &tabs, reg.user_data));
     available = true; validVersion = true; adapter.Poll(Lookup); CHECK(registrations.size() == 2);
-    largeList = true; panel.widgets[2].list_count = 258; adapter.Poll(Lookup);
+    // 大列表用例先选中第一项，再单独验证未选中时的占位项。
+    // Start with the first item selected, then verify the large list's unselected sentinel separately.
+    largeList = true;
+    panel.widgets[2].int_value = 0;
+    panel.widgets[2].list_count = 258;
+    adapter.Poll(Lookup);
     CHECK(reg.get_tab_content(tab.c_str(), "eng", &content, reg.user_data));
     CHECK(content.sections[0].items[2].control_type == CRIMSON_CONTROL_LONG_TEXT &&
         content.sections[0].items[2].constraints.option_count == 0);
@@ -233,6 +241,7 @@ int main() {
     adapter.Poll(Lookup);
     CHECK(reg.get_tabs("eng", &tabs, reg.user_data) && tabs.tab_count == 7);
     CHECK(reg.get_tab_content("more_panels", "eng", &content, reg.user_data) && content.sections[0].item_count == 10);
+    // 控件类型变化后，第二个页签也需要注册新的键。
     // The second tab also needs its new key registered after a widget changes kind.
     const std::string second = tabs.tabs[1].key;
     radial.clear();
