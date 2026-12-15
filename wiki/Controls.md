@@ -138,7 +138,13 @@ CrimsonModSettingItem MakeIntSliderC(int current_val) {
 
 ## Dropdown (2)
 
-Single choice list storing zero-based CRIMSON_VALUE_INT option index. Localization must preserve option order so stored indices keep their meaning.
+A dropdown stores a zero-based `CRIMSON_VALUE_INT` index. Keep option order stable when localizing the labels. The row arrows still cycle through the complete list.
+
+For 257 through 16,384 options, activating the row opens a [searchable picker](Usage.md#search). Pass the same localized `options` array and `option_count` as for a short list. The host owns a copy of the labels and shares it between menu snapshots. It draws only the visible rows. Filtering never changes the index delivered to `on_setting_changed` or `on_save_config`. Duplicate labels can represent different choices.
+
+Large lists require non-null labels and valid default and current indices. `CRIMSON_DROPDOWN_MAX_OPTIONS` limits the count. The combined UTF-8 label data is limited to 2 MiB excluding NUL terminators (`CRIMSON_DROPDOWN_MAX_LABEL_BYTES`). An invalid list is rejected as a whole. If the list changes while open, reopen the picker to select from the new list.
+
+The settings ABI remains v1. Hosts through 1.6.0 reject counts above 256. Keep a smaller fallback or require a host supporting large dropdowns when publishing a mod. Enum buttons, multi-select masks and other controls retain their existing limits.
 
 <!-- sdk-tabs:start -->
 

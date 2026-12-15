@@ -128,22 +128,26 @@ std::unique_ptr<Page> ConvertPanel(const bsx_lua_ui_panel_v5& panel,
                     }
                 }
             }
-            if (row.labels.size() > 256) {
-                row.labels.clear(); row.text = "More than 256 options; use this control in BSX Overlay";
+            if (row.labels.size() > BSX_LUA_UI_V5_MAX_LIST_ITEMS) {
+                row.labels.clear(); row.text = "List exceeds the BSX service limit";
             } else if (!row.labels.empty() && (widget.kind != BSX_LUA_UI_LISTBOX || row.labels.size() == widget.list_count)) {
                 // BSX C 接口的下拉与列表使用 0 基索引，未选中时为 -1；无有效选项时插入前置占位项避免显示原始 -1。
                 // BSX C combo and listbox widgets use 0-based indices with -1 when unselected; prepend a sentinel when unselected instead of showing raw -1.
                 std::int32_t selected = widget.int_value;
                 const auto count = static_cast<std::int32_t>(row.labels.size());
                 if (selected < 0 || selected >= count) {
-                    if (row.labels.size() < 256) {
-                        row.labels.insert(row.labels.begin(), "None");
-                        row.option_offset = 1;
-                    }
+                    static_assert(BSX_LUA_UI_V5_MAX_LIST_ITEMS < CRIMSON_DROPDOWN_MAX_OPTIONS);
+                    row.labels.insert(row.labels.begin(), "None");
+                    row.option_offset = 1;
                     selected = 0;
                 }
                 row.item = crimson::Item(CRIMSON_CONTROL_DROPDOWN, nullptr, nullptr, crimson::Value(selected));
-            } else row.text = "Options are unavailable; waiting for a complete snapshot";
+            } else {
+                // 不完整的列表只提供提示，不能把选项附在只读文本上。
+                // A partial list is a message only. Never attach a large option array to a text row.
+                row.labels.clear();
+                row.text = "Options are unavailable; waiting for a complete snapshot";
+            }
             break;
         }
         case BSX_LUA_UI_INPUT_TEXT: case BSX_LUA_UI_HOTKEY:

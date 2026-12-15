@@ -303,6 +303,8 @@ void UiController::NotifyOpened() {
     m_model.savePrompt = {};
     m_model.confirmModal = {};
     m_model.fileBrowser.active = false;
+    m_model.fileBrowser.dropdown.clear();
+    m_model.fileBrowser.matches.clear();
     m_model.fileBrowser.editingFileName = false;
     m_model.fileBrowser.isDraggingScrollbar = false;
     m_model.search.active = false;
@@ -581,10 +583,21 @@ void UiController::OpenFileBrowserForRow(const DisplayRow& row) {
 
     fb.drives.clear();
     fb.fontPicker = row.item.control_type == CRIMSON_CONTROL_FONT;
-    fb.allowGameFont = std::find(row.item.options.begin(), row.item.options.end(), "Game") != row.item.options.end();
+    fb.dropdown.clear();
+    fb.matches.clear();
+    fb.allowGameFont = fb.fontPicker && std::find(row.item.options.begin(), row.item.options.end(), "Game") != row.item.options.end();
     fb.fontSearch.clear();
     fb.fontPreview = {};
     fb.fontCatalogApplied = false;
+    if (row.item.HasOptionPicker()) {
+        fb.dropdown = row.item.options;
+        fb.currentOption = static_cast<std::uint32_t>(row.item.current_value.int_val);
+        fb.currentDir.clear();
+        fb.filter_utf8.clear();
+        fb.mode = CRIMSON_FILE_OPEN;
+        fb.FilterOptions({});
+        return;
+    }
     if (fb.fontPicker) {
         InitializeSystemFonts();
         fb.fontCatalog = GetSystemFontCatalog();
@@ -613,6 +626,10 @@ void UiController::RefreshFileBrowserEntries() {
     fb.scrollOffset = 0.0f;
     fb.targetScrollOffset = 0.0f;
     fb.isDraggingScrollbar = false;
+    if (fb.IsDropdown()) {
+        fb.FilterOptions(fb.currentDir);
+        return;
+    }
     if (fb.fontPicker) {
         const auto add = [&](std::string name, std::string value) {
             std::string lower = name, query = fb.fontSearch;
@@ -651,7 +668,7 @@ void UiController::QueueFileBrowserIO(FileBrowserRequest request) {
 
 void UiController::PollFileBrowserIO() {
     auto& fb = m_model.fileBrowser;
-    if (!fb.active || fb.fontPicker) { fb.ioRequest.reset(); fb.ioTask.reset(); return; }
+    if (!fb.active || fb.UsesSearch()) { fb.ioRequest.reset(); fb.ioTask.reset(); return; }
     if (fb.ioRequest) {
         if (IsBackgroundLaneBusy(BackgroundLane::FileBrowser)) return;
         fb.ioTask = SubmitBackgroundTask<FileBrowserResult>(BackgroundLane::FileBrowser, BackgroundApartment::Mta,
@@ -715,6 +732,19 @@ void UiController::CommitFileBrowserSelection() {
 
     if (!fb.confirmation.approved) { fb.confirmation.requested=true; return; }
     fb.confirmation.approved=false;
+    if (fb.IsDropdown()) {
+        if (fb.selectedEntry >= fb.matches.size()) return;
+        const auto choice = fb.matches[fb.selectedEntry];
+        if (choice != fb.currentOption) {
+            OwnedSettingValue value;
+            value.type = CRIMSON_VALUE_INT;
+            value.int_val = static_cast<std::int32_t>(choice);
+            if (ModRegistry::Instance().ApplySettingChange(fb.targetModId, fb.targetTabKey, fb.targetItemKey,
+                                                          value, &fb.dropdown)) AutoSaveActiveMod();
+        }
+        CloseFileBrowser();
+        return;
+    }
     if (fb.fontPicker) {
         if (fb.selectedEntry < fb.entries.size()) CommitFileBrowserPath(fb.entries[fb.selectedEntry].full_path_utf8);
         return;
@@ -745,7 +775,7 @@ void UiController::BeginFileNameEdit() {
 // Paths and filenames share editing sessions, selection, scrolling and IME; directory navigation never submits a file selection.
 void UiController::BeginFileBrowserTextEdit(bool path) {
     auto& fb = m_model.fileBrowser;
-    if (fb.fontPicker && !path) return;
+    if (fb.UsesSearch() && !path) return;
     if (!fb.active || (!path && fb.mode == CRIMSON_FILE_SELECT_FOLDER)) return;
     fb.driveMenuOpen = false;
     fb.ioRequest.reset();
@@ -789,9 +819,9 @@ void UiController::BeginTextEdit(std::string text, std::size_t rowIndex, bool mu
 
 void UiController::CommitFileBrowserDirectory() {
     auto& fb = m_model.fileBrowser;
-    if (fb.fontPicker) {
-        fb.fontSearch = m_model.Editor().text;
-        fb.currentDir = fb.fontSearch;
+    if (fb.UsesSearch()) {
+        fb.currentDir = m_model.Editor().text;
+        if (fb.fontPicker) fb.fontSearch = fb.currentDir;
         CancelTextEdit(); RefreshFileBrowserEntries(); return;
     }
     auto text = m_model.Editor().text;
@@ -886,6 +916,8 @@ void UiController::CloseFileBrowser() {
     CloseDriveMenu();
     if (m_model.fileBrowser.active) CaptureModalExit(5);
     m_model.fileBrowser.active=false;
+    m_model.fileBrowser.dropdown.clear();
+    m_model.fileBrowser.matches.clear();
     m_model.fileBrowser.ioRequest.reset();
     m_model.fileBrowser.ioTask.reset();
     m_model.fileBrowser.editingFileName=false;
@@ -897,9 +929,9 @@ void UiController::CloseDriveMenu() {
     m_model.fileBrowser.driveMenuOpen = false;
 }
 
-void UiController::ClearFontSearch() {
+void UiController::ClearBrowserSearch() {
     auto& fb = m_model.fileBrowser;
-    if (!fb.active || !fb.fontPicker || m_model.imeActive || m_model.imeCandidates.visible) return;
+    if (!fb.active || !fb.UsesSearch() || m_model.imeActive || m_model.imeCandidates.visible) return;
     if (fb.editingPath) {
         m_model.Editor().SelectAll();
         m_model.Editor().EraseSelection();
@@ -1631,10 +1663,11 @@ bool UiController::HandleVirtualGamepadClick(const MouseState& mouse, std::vecto
 void UiController::ProcessTextEditInput(const ViewportMetrics& vp, const std::vector<OverlayAction>& actions, const MouseState& mouse) {
     // 编辑长度上限：优先取设置项自身的 max_length，否则多行 1024、单行 128
     // Edit length cap: prefer the item's own max_length, else 1024 for multiline, 128 for single-line
-    const std::size_t maxLen = m_model.inputDialog ? m_model.inputDialogMaxBytes : m_model.fileBrowser.editingPath ? 131072u : m_model.externalEditor ? m_model.externalEditor->maxBytes : (m_model.editingRowIndex < m_model.rows.size() &&
-                                m_model.rows[m_model.editingRowIndex].item.max_length > 0)
-                                   ? m_model.rows[m_model.editingRowIndex].item.max_length
-                                   : (m_model.editingMultiline ? 1024u : 128u);
+    const std::size_t maxLen = m_model.inputDialog ? m_model.inputDialogMaxBytes :
+        m_model.fileBrowser.editingPath ? (m_model.fileBrowser.IsDropdown() ? 128u : 131072u) :
+        m_model.externalEditor ? m_model.externalEditor->maxBytes :
+        m_model.editingRowIndex < m_model.rows.size() && m_model.rows[m_model.editingRowIndex].item.max_length > 0
+            ? m_model.rows[m_model.editingRowIndex].item.max_length : (m_model.editingMultiline ? 1024u : 128u);
 
     // 候选命中来自上一张已显示的帧；先记录它，再读取 IME 更新，避免点击落入底层编辑框。
     // Candidate bounds belong to the displayed frame; capture the hit before reading IME updates so clicks cannot reach the editor below.
@@ -1658,7 +1691,7 @@ void UiController::ProcessTextEditInput(const ViewportMetrics& vp, const std::ve
             case TextKeyAction::Backspace: editor.Erase(true, ke.ctrlHeld); break;
             case TextKeyAction::Delete:
                 if (m_model.search.active) ClearSearchQuery();
-                else if (m_model.fileBrowser.active && m_model.fileBrowser.fontPicker && m_model.fileBrowser.editingPath) ClearFontSearch();
+                else if (m_model.fileBrowser.active && m_model.fileBrowser.UsesSearch() && m_model.fileBrowser.editingPath) ClearBrowserSearch();
                 else editor.Erase(false, ke.ctrlHeld);
                 break;
             case TextKeyAction::MoveLeft: editor.MoveHorizontal(true, ke.shiftHeld, ke.ctrlHeld); break;
@@ -1715,8 +1748,8 @@ void UiController::ProcessTextEditInput(const ViewportMetrics& vp, const std::ve
     // Gamepad drives the virtual keyboard (auto-opens if a gamepad nav/activate action arrives while editing)
     for (OverlayAction act : actions) {
         if (m_model.search.active && act==OverlayAction::ResetDefault) { ClearSearchQuery(); continue; }
-        if (m_model.fileBrowser.active && m_model.fileBrowser.fontPicker &&
-            (act == OverlayAction::ResetDefault || act == OverlayAction::ClearSearch)) { ClearFontSearch(); continue; }
+        if (m_model.fileBrowser.active && m_model.fileBrowser.UsesSearch() &&
+            (act == OverlayAction::ResetDefault || act == OverlayAction::ClearSearch)) { ClearBrowserSearch(); continue; }
         if (!m_model.virtualKeyboard.active &&
             (act == OverlayAction::NavUp || act == OverlayAction::NavDown ||
              act == OverlayAction::NavLeft || act == OverlayAction::NavRight ||
@@ -1893,7 +1926,7 @@ void UiController::ProcessTextEditInput(const ViewportMetrics& vp, const std::ve
         // Modals and ordinary fields share footer routing so outside-click handling cannot swallow cancel or newline actions.
         for (const auto& guide : m_model.keyguides) {
             if (!Widgets::HitTestKeyguide(guide,mouse.x,mouse.y)) continue;
-            if (guide.action == OverlayAction::ClearSearch) ClearFontSearch();
+            if (guide.action == OverlayAction::ClearSearch) ClearBrowserSearch();
             else if (guide.label == lblNewline) InsertTextAtCaret("\n", maxLen);
             else if (guide.action == OverlayAction::BackOrClose) CancelTextEdit();
             else if (guide.action == OverlayAction::Activate || guide.action == OverlayAction::SaveSettings) CommitTextEdit();
@@ -1967,7 +2000,7 @@ void UiController::ProcessTextEditInput(const ViewportMetrics& vp, const std::ve
             auto& fb = m_model.fileBrowser;
             const bool path = fb.editingPath;
             const bool hitPath = PointInRect(mouse.x, mouse.y, fb.pathBounds);
-            const bool hitName = !fb.fontPicker && fb.mode != CRIMSON_FILE_SELECT_FOLDER && PointInRect(mouse.x, mouse.y, fb.fileNameBounds);
+            const bool hitName = !fb.UsesSearch() && fb.mode != CRIMSON_FILE_SELECT_FOLDER && PointInRect(mouse.x, mouse.y, fb.fileNameBounds);
             if (hitPath || hitName) {
                 if (path != hitPath) {
                     if (!path) fb.fileNameBuffer = m_model.Editor().text;
@@ -1985,6 +2018,9 @@ void UiController::ProcessTextEditInput(const ViewportMetrics& vp, const std::ve
             // 点击空白仅结束编辑；只有保存动作才提交路径与触发覆盖确认。
             // Clicking outside only ends editing; only a save action submits the path and triggers overwrite confirmation.
             if (!path) fb.fileNameBuffer = m_model.Editor().text;
+            // 点击实时结果时保留屏幕上的筛选条件，避免下一帧重新定位到原选择。
+            // Preserve the displayed filter when a click leaves the editor for a live result.
+            if (fb.IsDropdown()) fb.currentDir = fb.optionQuery;
             CancelTextEdit();
             if (path) ProcessInputs(vp, {}, mouse, "");
             return;
@@ -2391,9 +2427,15 @@ void UiController::ActivateRow(DisplayRow& row, bool dispatchCustomInput) {
             AutoSaveActiveMod();
             break;
 
+        case RowKind::Dropdown:
+            if (row.item.HasOptionPicker()) {
+                NotifyRowActivated(m_model, row);
+                OpenFileBrowserForRow(row);
+                break;
+            }
+            [[fallthrough]];
         case RowKind::Toggle:
         case RowKind::EmptyRow:
-        case RowKind::Dropdown:
         case RowKind::ReorderItem:
             if (row.item.key.starts_with("Overlay.Layer:")) {
                 const auto rest = row.item.key.substr(14);
@@ -2502,6 +2544,10 @@ void UiController::ActivateRow(DisplayRow& row, bool dispatchCustomInput) {
 // Compute the full frame layout: tab bar, row list (with viewport culling), scrollbar and bottom keyguide bar bounds
 void UiController::ComputeLayout(const ViewportMetrics& vp, InputDevice dev, const std::string& langCode) {
     auto& browser = m_model.fileBrowser;
+    if (browser.active && browser.IsDropdown()) {
+        const auto& query = browser.editingPath ? m_model.Editor().text : browser.currentDir;
+        if (browser.optionQuery != query) browser.FilterOptions(query);
+    }
     if (browser.active && browser.fontPicker && !browser.fontCatalogApplied) {
         if (!browser.fontCatalog) { InitializeSystemFonts(); browser.fontCatalog = GetSystemFontCatalog(); }
         if (browser.fontCatalog && browser.fontCatalog->Get()) {
@@ -2924,9 +2970,9 @@ void UiController::ComputeLayout(const ViewportMetrics& vp, InputDevice dev, con
         // [GameCSS] cdcommon.css:88-92 .builtin_editbox; requested editable path retains the filename field's 14px horizontal and 2px vertical insets.
         fb.pathBounds = {fb.upBtnBounds.right + 16.0f, headerTop, Layout::kListLeft + Layout::kListWidth, headerTop + headerH};
         fb.pathTextBounds = {fb.pathBounds.left + 14.0f, headerTop + 2.0f, fb.pathBounds.right - 14.0f, fb.pathBounds.bottom - 2.0f};
-        const std::filesystem::path directory(fb.fontPicker ? std::wstring{} : Utf8ToWide(fb.currentDir));
+        const std::filesystem::path directory(fb.UsesSearch() ? std::wstring{} : Utf8ToWide(fb.currentDir));
         fb.canGoParent = directory.has_parent_path() && directory.parent_path() != directory;
-        if (fb.fontPicker) fb.canGoParent = false;
+        if (fb.UsesSearch()) fb.canGoParent = false;
         // [GameCSS] templatecommon.css:2849,2865,2972：居中弹窗、60px 标题及操作区；按用户要求复用搜索的 780px 宽度和 520px 最大高度。
         // [GameCSS] templatecommon.css:2849,2865,2972: centered modal with 60px title and action areas; share search's 780px width and 520px maximum height as requested.
         const float driveStride = Layout::kRowHeight + Layout::kRowGap;
@@ -2952,15 +2998,13 @@ void UiController::ComputeLayout(const ViewportMetrics& vp, InputDevice dev, con
         fb.listBounds = D2D1::RectF(Layout::kListLeft, listTop, Layout::kListLeft + Layout::kListWidth, listBottom);
         const float itemH = Layout::kRowHeight;
         const float itemStride = itemH + Layout::kRowGap;
-        const float totalH = static_cast<float>(fb.entries.size()) * itemStride;
+        const float totalH = static_cast<float>(fb.EntryCount()) * itemStride;
         const float maxFbScroll = std::max(0.0f, totalH - listHeight);
         fb.targetScrollOffset = std::clamp(fb.targetScrollOffset, 0.0f, maxFbScroll);
         fb.scrollOffset = std::clamp(fb.scrollOffset, 0.0f, maxFbScroll);
-        float ey = std::floor(fb.listBounds.top - fb.scrollOffset);
-        for (auto& e : fb.entries) {
-            e.bounds = D2D1::RectF(fb.listBounds.left, ey, fb.listBounds.right, ey + itemH);
-            ey += itemStride;
-        }
+        // 下拉列表无需创建文件行，绘制和命中时再计算可见行的位置。
+        // Dropdowns never allocate file entries. Drawing and hit testing compute only the visible bounds.
+        for (std::size_t i = 0; i < fb.entries.size(); ++i) fb.entries[i].bounds = fb.EntryBounds(i);
 
         if (totalH > listHeight) {
             const float thumbH = std::max(44.0f, std::floor(listHeight * (listHeight / totalH)));
@@ -2980,7 +3024,7 @@ void UiController::ComputeLayout(const ViewportMetrics& vp, InputDevice dev, con
         const float dLeft = vp.DescLeft();
         const float dW = Layout::kDescWidth;
         const float dRight = dLeft + dW;
-        const bool showFileName = !fb.fontPicker && fb.mode != CRIMSON_FILE_SELECT_FOLDER;
+        const bool showFileName = !fb.UsesSearch() && fb.mode != CRIMSON_FILE_SELECT_FOLDER;
         const float btnW = std::floor((dW - 16.0f) * 0.5f);
         const float btnY = listBottom - Layout::kKeyguideBarH;
         fb.confirmBtnBounds = {dLeft, btnY, dLeft + btnW, listBottom};
@@ -3082,10 +3126,10 @@ void UiController::ComputeLayout(const ViewportMetrics& vp, InputDevice dev, con
         } else {
             if (!m_model.isEditingText) {
                 const auto search = makeKey('V', 7);
-                const auto searchLabel = Utf8ToWide(I18nManager::Instance().GetText(
-                    fb.fontPicker ? "cmm_font_search" : "cmm_file_drives", fb.fontPicker ? "Search Fonts" : "Drives"));
+                const auto searchLabel = Utf8ToWide(I18nManager::Instance().GetText(fb.IsDropdown() ? "cmm_key_search" :
+                    fb.fontPicker ? "cmm_font_search" : "cmm_file_drives"));
                 m_model.keyguides.push_back({search.first, search.second, searchLabel, OverlayAction::Search, {}});
-                if (!fb.fontPicker) {
+                if (!fb.UsesSearch()) {
                     const auto parent = makeKey('A', 2), path = makeKey('T', 6), select = makeKey('F', 14);
                     m_model.keyguides.push_back({parent.first, parent.second,
                         Utf8ToWide(I18nManager::Instance().GetText("cmm_key_parent", "Parent Folder")), OverlayAction::NavLeft, {}});
@@ -3104,15 +3148,15 @@ void UiController::ComputeLayout(const ViewportMetrics& vp, InputDevice dev, con
                     Utf8ToWide(I18nManager::Instance().GetText("cmm_vk_input", "Input")), OverlayAction::None, {}});
                 m_model.keyguides.push_back({backspace.first, backspace.second,
                     Utf8ToWide(I18nManager::Instance().GetText("cmm_vk_backspace", "Backspace")), OverlayAction::None, {}});
-                if (!fb.fontPicker) {
+                if (!fb.UsesSearch()) {
                     const auto shift = makeKey(VK_SHIFT, 15);
                     m_model.keyguides.push_back({shift.first, shift.second,
                         Utf8ToWide(I18nManager::Instance().GetText("cmm_vk_shift", "Shift")), OverlayAction::None, {}});
                 }
             }
-            // [GameHTML] keyguide.thtml:49-63 #KeyGuideButtonIcon：字体搜索与 V 搜索共用 Del、手柄 Y 及可点击清空提示。
-            // [GameHTML] keyguide.thtml:49-63 #KeyGuideButtonIcon: font search shares Del, gamepad Y and a clickable clear guide with V search.
-            if (fb.fontPicker) {
+            // [GameHTML] keyguide.thtml:49-63 #KeyGuideButtonIcon：选择器搜索与 V 搜索共用 Del、手柄 Y 及可点击清空提示。
+            // [GameHTML] keyguide.thtml:49-63 #KeyGuideButtonIcon: picker search shares Del, gamepad Y and a clickable clear guide with V search.
+            if (fb.UsesSearch()) {
                 const auto clear = makeKey(VK_DELETE, 15);
                 m_model.keyguides.push_back({clear.first, clear.second, lblClear, OverlayAction::ClearSearch, {}});
             }
@@ -3216,6 +3260,8 @@ void UiController::ComputeLayout(const ViewportMetrics& vp, InputDevice dev, con
                 case RowKind::Toggle:
                 case RowKind::Dropdown:
                     m_model.keyguides.push_back({ lrSp.atlas, lrSp.rect, lblAdjust, OverlayAction::None, {} });
+                    if (row.item.HasOptionPicker())
+                        m_model.keyguides.push_back({ kSel.first, kSel.second, lblSelect, OverlayAction::Activate, {} });
                     break;
                 case RowKind::Slider:
                 case RowKind::ColorChannel:
@@ -3671,7 +3717,7 @@ bool UiController::ProcessInputsCore(const ViewportMetrics& vp, const std::vecto
         auto& fb = m_model.fileBrowser;
         const float itemStride = Layout::kRowHeight + Layout::kRowGap;
         const float listH = std::max(40.0f, fb.listBounds.bottom - fb.listBounds.top);
-        const float totalH = static_cast<float>(fb.entries.size()) * itemStride;
+        const float totalH = static_cast<float>(fb.EntryCount()) * itemStride;
         const float maxFbScroll = std::max(0.0f, totalH - listH);
 
         auto scrollFbIntoView = [&]() {
@@ -3684,7 +3730,7 @@ bool UiController::ProcessInputsCore(const ViewportMetrics& vp, const std::vecto
             // [GameHTML] settingsview.html:217：扩展文件页复用原生设置的选择反馈。
             // [GameHTML] settingsview.html:217: the extended file page reuses native settings selection feedback.
             audio::Play(CRIMSON_SOUND_DEFAULT);
-            if (fb.fontPicker) { BeginFileBrowserTextEdit(true); m_model.Editor().SelectAll(); return; }
+            if (fb.UsesSearch()) { BeginFileBrowserTextEdit(true); m_model.Editor().SelectAll(); return; }
             if (fb.drives.empty()) return;
             m_modalExits[6] = {};
             fb.driveMenuOpen = true;
@@ -3739,7 +3785,7 @@ bool UiController::ProcessInputsCore(const ViewportMetrics& vp, const std::vecto
             return true;
         }
         auto goParentDir = [&]() {
-            if (fb.fontPicker) { CloseFileBrowser(); return; }
+            if (fb.UsesSearch()) { CloseFileBrowser(); return; }
             std::filesystem::path p(Utf8ToWide(fb.currentDir));
             if (p.has_parent_path() && p.parent_path() != p) {
                 fb.currentDir = WideToUtf8(p.parent_path().c_str());
@@ -3747,7 +3793,8 @@ bool UiController::ProcessInputsCore(const ViewportMetrics& vp, const std::vecto
             }
         };
         auto activateEntry = [&](std::size_t idx) {
-            if (idx >= fb.entries.size()) return;
+            if (idx >= fb.EntryCount()) return;
+            if (fb.IsDropdown()) { fb.selectedEntry = idx; return; }
             // [GameHTML] settingsview.html:217：文件列表激活沿用设置列表选择声。
             // [GameHTML] settingsview.html:217: file list activation reuses settings list selection feedback.
             audio::Play(CRIMSON_SOUND_DEFAULT);
@@ -3771,7 +3818,7 @@ bool UiController::ProcessInputsCore(const ViewportMetrics& vp, const std::vecto
                     scrollFbIntoView();
                     break;
                 case OverlayAction::NavDown:
-                    if (fb.selectedEntry + 1 < fb.entries.size()) ++fb.selectedEntry;
+                    if (fb.selectedEntry + 1 < fb.EntryCount()) ++fb.selectedEntry;
                     scrollFbIntoView();
                     break;
                 case OverlayAction::NavLeft:
@@ -3783,11 +3830,11 @@ bool UiController::ProcessInputsCore(const ViewportMetrics& vp, const std::vecto
                     openDriveMenu();
                     return true;
                 case OverlayAction::ResetDefault:
-                    if (fb.fontPicker) ClearFontSearch();
+                    if (fb.UsesSearch()) ClearBrowserSearch();
                     else BeginFileNameEdit();
                     return true;
                 case OverlayAction::ClearSearch:
-                    ClearFontSearch();
+                    ClearBrowserSearch();
                     return true;
                 // L3 在文件浏览器仍编辑路径；H 不触发文件操作。
                 // L3 still edits the path in the file browser; H does not trigger a file action.
@@ -3799,7 +3846,7 @@ bool UiController::ProcessInputsCore(const ViewportMetrics& vp, const std::vecto
                     m_model.Editor().SelectAll();
                     return true;
                 case OverlayAction::Activate:
-                    if (fb.selectedEntry < fb.entries.size()) {
+                    if (fb.selectedEntry < fb.EntryCount()) {
                         activateEntry(fb.selectedEntry);
                     }
                     return true;
@@ -3852,7 +3899,7 @@ bool UiController::ProcessInputsCore(const ViewportMetrics& vp, const std::vecto
                         if (kg.action == OverlayAction::BackOrClose) { CloseFileBrowser(); return true; }
                         if (kg.action == OverlayAction::SaveSettings) { CommitFileBrowserSelection(); return true; }
                         if (kg.action == OverlayAction::Search) { openDriveMenu(); return true; }
-                        if (kg.action == OverlayAction::ClearSearch) { ClearFontSearch(); return true; }
+                        if (kg.action == OverlayAction::ClearSearch) { ClearBrowserSearch(); return true; }
                         if (kg.action == OverlayAction::ResetDefault) { BeginFileNameEdit(); return true; }
                         if (kg.action == OverlayAction::EditPath) { BeginFileBrowserTextEdit(true); m_model.Editor().SelectAll(); return true; }
                         if (kg.action == OverlayAction::NavLeft) { goParentDir(); return true; }
@@ -3867,9 +3914,10 @@ bool UiController::ProcessInputsCore(const ViewportMetrics& vp, const std::vecto
                     return true;
                 }
                 if (PointInRect(mouse.x, mouse.y, fb.listBounds)) {
-                    for (std::size_t i = 0; i < fb.entries.size(); ++i) {
-                        if (PointInRect(mouse.x, mouse.y, fb.entries[i].bounds)) {
-                            if (fb.entries[i].is_dir) {
+                    const auto [first, end] = fb.VisibleRange();
+                    for (std::size_t i = first; i < end; ++i) {
+                        if (PointInRect(mouse.x, mouse.y, fb.EntryBounds(i))) {
+                            if (fb.IsDropdown() || fb.entries[i].is_dir) {
                                 activateEntry(i);
                             } else {
                                 fb.selectedEntry = i;

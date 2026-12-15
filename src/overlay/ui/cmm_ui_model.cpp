@@ -39,6 +39,38 @@ bool ContainsCaseInsensitive(std::string_view haystack, std::string_view needle)
 
 } // namespace
 
+void FileBrowserModal::FilterOptions(const std::string& query) {
+    if (!IsDropdown()) return;
+    optionQuery = query;
+    matches.clear();
+    matches.reserve(dropdown.size());
+    selectedEntry = 0;
+    for (std::size_t i = 0; i < dropdown.size(); ++i) {
+        if (!ContainsCaseInsensitive(dropdown[i], query)) continue;
+        if (i == currentOption) selectedEntry = matches.size();
+        matches.push_back(static_cast<std::uint32_t>(i));
+    }
+    const float stride = Layout::kRowHeight + Layout::kRowGap;
+    scrollOffset = targetScrollOffset = selectedEntry > 1 ? (selectedEntry - 1) * stride : 0.0f;
+    isDraggingScrollbar = false;
+    confirmation = {};
+}
+
+// 绘制和鼠标命中使用相同的半开区间，包括两端部分可见的行。
+// Drawing and hit testing share a half-open range, including partially visible rows at both edges.
+std::pair<std::size_t, std::size_t> FileBrowserModal::VisibleRange() const {
+    const float stride = Layout::kRowHeight + Layout::kRowGap;
+    const float top = std::floor(listBounds.top - scrollOffset);
+    const auto first = static_cast<std::size_t>(std::max(0.0f, std::floor((listBounds.top - top) / stride)));
+    const auto end = static_cast<std::size_t>(std::max(0.0f, std::ceil((listBounds.bottom - top) / stride)));
+    return {std::min(first, EntryCount()), std::min(end, EntryCount())};
+}
+
+D2D1_RECT_F FileBrowserModal::EntryBounds(std::size_t index) const {
+    const float y = std::floor(listBounds.top - scrollOffset) + index * (Layout::kRowHeight + Layout::kRowGap);
+    return D2D1::RectF(listBounds.left, y, listBounds.right, y + Layout::kRowHeight);
+}
+
 // UTF-8 转宽字符串（供 DirectWrite 绘制使用）
 // Convert UTF-8 to a wide string (for DirectWrite rendering)
 std::wstring Utf8ToWide(const std::string& u8) {

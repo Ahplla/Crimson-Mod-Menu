@@ -49,6 +49,12 @@ Some settings take effect after restarting the game. When a mod marks these sett
 
 Use V or Ctrl+F where the search action is available. Enter the setting or mod name you want to locate, then navigate the matching results. The current search prompt offers a clear action to restore the full list.
 
+For dropdowns with more than 256 choices, activate the row with F, Enter, X on a controller or a click. The picker opens at the current choice. Left and Right on the setting row still cycle through options.
+
+1. Click the search box, press V or click the right stick. Type part of a name to narrow the results. English letters match regardless of case. Other characters match exactly.
+2. Press Enter to finish typing or click a result. The number beside each result shows its position in the full list, starting at 1. Delete or Y clears the filter.
+3. Highlight the choice and hold Select (Space or A) to apply it. Esc or B backs out of the editor or picker. The mod's usual save settings still apply.
+
 ## Capture a binding
 
 Activate a keyboard or gamepad binding and press the desired input or combination. Keyboard bindings accept the categories permitted by the mod. Gamepad bindings use controller inputs. Esc cancels capture; Delete or Backspace clears the binding.
