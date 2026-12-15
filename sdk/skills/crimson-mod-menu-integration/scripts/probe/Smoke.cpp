@@ -155,7 +155,12 @@ int wmain(int argc, wchar_t** argv) {
         std::tuple{960u, FixtureMode::Prefix960, FixtureMode::NullBackend},
         std::tuple{968u, FixtureMode::Prefix968, FixtureMode::NullKeyHints},
         std::tuple{976u, FixtureMode::Prefix976, FixtureMode::NullFunctionIcon},
-        std::tuple{984u, FixtureMode::Prefix984, FixtureMode::NullSaveFailure}}) {
+        std::tuple{984u, FixtureMode::Prefix984, FixtureMode::NullSaveFailure},
+        std::tuple{992u, FixtureMode::Prefix992, FixtureMode::NullIsInputCaptured},
+        std::tuple{1000u, FixtureMode::Prefix1000, FixtureMode::NullRegisterModOwned},
+        std::tuple{1008u, FixtureMode::Prefix1008, FixtureMode::NullUnregisterModOwned},
+        std::tuple{1016u, FixtureMode::Prefix1016, FixtureMode::NullOpenCustomPageOwned},
+        std::tuple{1024u, FixtureMode::Prefix1024, FixtureMode::NullSetOverlayLayerOwned}}) {
         const auto [size, prefix, malformed] = tail;
         if (sizeof(api) <= size) continue;
         set_mode(prefix);
