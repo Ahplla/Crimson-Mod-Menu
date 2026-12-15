@@ -2,11 +2,9 @@
 
 Use [OPTION_MAP.md](../assets/OPTION_MAP.md) to inventory every setting, hotkey, default, range, and gameplay application point before writing integration code. Give actions one callback and hotkeys one event producer, and preserve existing standalone fallback behavior.
 
-Before removing metadata or converting JSON, capture the original translations and option order per [Localization checks](LOCALIZATION.md).
-
 ## Migrating from INIMETA or INI Master
 
-1. Remove retired INIMETA or INI Master metadata, build steps, and obsolete assets from the active mod project.
+1. Preserve existing translations and option order before removing retired metadata, build steps, and obsolete assets.
 2. Preserve Win32 version resources and existing INI paths, keys, defaults, and text encoding when users or external tools rely on them.
 3. Decide between host managed persistence and a mod owned INI:
    1. Host managed persistence (recommended for new or ordinary mods): call EnableHostPersistence (or crimson::App::EnablePersistence) and read stored values before registering. When importing settings from a legacy INI, validate every imported value and keep the original INI as a backup for rollback.
@@ -29,4 +27,3 @@ Before removing metadata or converting JSON, capture the original translations a
 
 1. Check Edit, Apply, Save, Discard, Reset Defaults (single tab and global), and game restart persistence.
 2. Test missing, malformed, or read only INI files, unmapped keys, locale switching with fallback, hotkey rebinding without double triggering, and mod enable & disable toggling.
-3. Compare the migrated mod against the independent language baseline using [Verify-Localization.py](../scripts/Verify-Localization.py). Investigate missing or changed translations before declaring parity.

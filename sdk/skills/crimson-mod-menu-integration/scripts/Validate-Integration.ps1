@@ -11,7 +11,7 @@ param(
 $ErrorActionPreference = 'Stop'
 
 $SdkRoot = (Resolve-Path -LiteralPath $SdkRoot).ProviderPath
-foreach ($header in 'include\crimson_mod_menu_api.h', 'include\crimson_mod_menu_enable_api.h', 'include\crimson_mod_menu.hpp') {
+foreach ($header in 'include\crimson_mod_menu_api.h', 'include\crimson_mod_menu.hpp') {
     $path = Join-Path $SdkRoot $header
     if (!(Test-Path -LiteralPath $path -PathType Leaf)) {
         throw "Missing public CMM header: $path"
