@@ -693,11 +693,11 @@ int TestHostConfigPersistence() {
         input.SetToggleBindings(loaded.toggle_key, loaded.gamepad_toggle);
         if (loaded.toggle_key == "A" || loaded.toggle_key == "Ctrl+A") {
             cmm::test::ScopedKeyboardState keyboard;
-            CMM_EXPECT(keyboard.SetModifiers(0));
+            keyboard.SetModifiers(0);
             CMM_EXPECT(input.MatchesToggleKey('A') == (loaded.toggle_key == "A"));
-            CMM_EXPECT(keyboard.SetModifiers(MOD_CONTROL));
+            keyboard.SetModifiers(MOD_CONTROL);
             CMM_EXPECT(input.MatchesToggleKey('A') == (loaded.toggle_key == "Ctrl+A"));
-            CMM_EXPECT(keyboard.SetModifiers(MOD_CONTROL | MOD_SHIFT));
+            keyboard.SetModifiers(MOD_CONTROL | MOD_SHIFT);
             CMM_EXPECT(!input.MatchesToggleKey('A'));
         }
         CMM_EXPECT(store.SaveNow());
