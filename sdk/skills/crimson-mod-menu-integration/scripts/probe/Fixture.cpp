@@ -165,6 +165,16 @@ Api MakeTable() {
         if (mode != FixtureMode::NullFunctionIcon) api.set_item_function_icon = Stub(api.set_item_function_icon);
     if constexpr (requires { api.report_save_failure; })
         if (mode != FixtureMode::NullSaveFailure) api.report_save_failure = Stub(api.report_save_failure);
+    if constexpr (requires { api.is_input_captured; })
+        if (mode != FixtureMode::NullIsInputCaptured) api.is_input_captured = Stub(api.is_input_captured);
+    if constexpr (requires { api.register_mod_owned; })
+        if (mode != FixtureMode::NullRegisterModOwned) api.register_mod_owned = Stub(api.register_mod_owned);
+    if constexpr (requires { api.unregister_mod_owned; })
+        if (mode != FixtureMode::NullUnregisterModOwned) api.unregister_mod_owned = Stub(api.unregister_mod_owned);
+    if constexpr (requires { api.open_custom_page_owned; })
+        if (mode != FixtureMode::NullOpenCustomPageOwned) api.open_custom_page_owned = Stub(api.open_custom_page_owned);
+    if constexpr (requires { api.set_overlay_layer_owned; })
+        if (mode != FixtureMode::NullSetOverlayLayerOwned) api.set_overlay_layer_owned = Stub(api.set_overlay_layer_owned);
     return api;
 }
 
@@ -197,6 +207,11 @@ extern "C" int CrimsonModMenu_GetApi(uint32_t version, void* out,
     case FixtureMode::Prefix968: provided = 968; break;
     case FixtureMode::Prefix976: provided = 976; break;
     case FixtureMode::Prefix984: provided = 984; break;
+    case FixtureMode::Prefix992: provided = 992; break;
+    case FixtureMode::Prefix1000: provided = 1000; break;
+    case FixtureMode::Prefix1008: provided = 1008; break;
+    case FixtureMode::Prefix1016: provided = 1016; break;
+    case FixtureMode::Prefix1024: provided = 1024; break;
     case FixtureMode::WrongVersion: api.api_version = version + 1; break;
     case FixtureMode::NullBaseMember: api.close_dialog = nullptr; break;
     case FixtureMode::NullOldTailMember: api.dismiss_toast = nullptr; break;
