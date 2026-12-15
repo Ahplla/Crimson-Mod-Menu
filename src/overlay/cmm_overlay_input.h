@@ -256,6 +256,10 @@ public:
     // Tests replace the physical pad read (nullptr restores it) and drive one gamepad poll on its own
     static void SetXInputReaderForTests(DWORD (WINAPI* reader)(DWORD, XINPUT_STATE*));
     void UpdateGamepadForTests() { UpdateGamepad(); }
+    // 仅在本线程的快捷键匹配中替换修饰键读取，传入 nullptr 恢复系统读取。
+    // Override modifier reads for this thread's binding checks only. nullptr restores GetKeyState.
+    using BindingKeyState = std::array<bool, 256>;
+    static const BindingKeyState* SetBindingKeyStateForTests(const BindingKeyState* keys) noexcept;
 #endif
     // 处理一条 Win32 消息；返回 true 表示已消费该消息
     // Handle one Win32 message; returns true when the message was consumed

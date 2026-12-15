@@ -871,10 +871,10 @@ int TestRadialMenu() {
     {
         cmm::test::ScopedKeyboardState keyboard;
         for (const auto modifier : {MOD_CONTROL, MOD_SHIFT, MOD_ALT}) {
-            RADIAL_CHECK(keyboard.SetModifiers(modifier));
+            keyboard.SetModifiers(modifier);
             RADIAL_CHECK(!input.MatchesRadialKey(VK_F6) && !input.MatchesToggleKey(VK_F5));
         }
-        RADIAL_CHECK(keyboard.SetModifiers(0));
+        keyboard.SetModifiers(0);
         RADIAL_CHECK(input.MatchesRadialKey(VK_F6) && !input.MatchesRadialKey(VK_F5) && !input.MatchesToggleKey(VK_F6));
         input.SetRadialBindings("F5", "Back,LeftShoulder");
         RADIAL_CHECK(!input.MatchesRadialKey(VK_F5) && input.MatchesToggleKey(VK_F5));
