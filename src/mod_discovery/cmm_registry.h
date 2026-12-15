@@ -31,6 +31,7 @@ namespace cmm {
 // The host's own mod id: the entry it registers, its managed folder, ini and logs are all named after it
 inline constexpr char kHostModId[] = "CrimsonModMenu";
 inline constexpr wchar_t kHostModWide[] = L"CrimsonModMenu";
+inline constexpr char kHostRendererKey[] = "Rendering.Renderer";
 
 
 // 弹窗拥有提交文本；队列只共享不可变请求，结果在渲染线程分发。
@@ -788,6 +789,9 @@ public:
     // Save the mod's config (fires the save callbacks)
     bool SaveMod(std::size_t mod_index, const char* expected_mod = nullptr);
     static void ReportSaveFailure(void* user_data) noexcept;
+    // 工作线程成功写入新的渲染器设置并释放配置锁后调用。
+    // Called after the worker has persisted a changed renderer, outside the config locks.
+    void NotifyHostRendererSaved();
     // 放弃未保存的修改
     // Discard unsaved changes
     bool DiscardModChanges(std::size_t mod_index, const char* expected_mod = nullptr);
@@ -941,6 +945,7 @@ private:
     // 在持锁状态下查询模组是否被玩家禁用（未注册视为未禁用）。
     // Query under the lock whether the player disabled a mod (unregistered counts as not disabled).
     bool ModDisabledLocked(const std::string& mod_id) const;
+    void QueueRestartNoticeLocked(const RegisteredMod& mod, std::shared_ptr<DialogRequest> notice);
     // 应用一次生效状态变化；返回是否实际变化。
     // Apply one effective-state change; returns whether it actually changed.
     bool ApplyModEnabled(const std::string& mod_id, bool enabled, bool player_toggle);

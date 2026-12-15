@@ -74,6 +74,10 @@ bool SameSettingValue(const OwnedSettingValue& a, const OwnedSettingValue& b) {
 // 在首次编辑前复制基线，使改回原值、内容刷新和字符串生命周期均得到正确处理。
 // Copy the baseline before the first edit to handle reverted values, content refreshes and string lifetimes.
 void RememberRestartBaseline(RegisteredMod& mod, const std::string& tab, const RegisteredItem& item) {
+    // 宿主渲染器异步保存。比较实际写入的配置，让重试和被替换的请求共用同一基准。
+    // The host renderer is committed asynchronously. Compare the actual INI snapshots
+    // in FlushPendingSave so retries and superseded requests share the same baseline.
+    if (mod.mod_id == kHostModId && item.key == kHostRendererKey) return;
     if (item.requires_restart && !item.read_only && item.current_value.type != CRIMSON_VALUE_NONE &&
         !mod.managed_tabs.contains(tab)) {
         auto [change, inserted] = mod.restart_baselines.try_emplace(tab + "\n" + item.key,
@@ -2092,11 +2096,44 @@ bool ModRegistry::ResetToDefaults(std::size_t mod_index, int tab_index, const ch
     return true;
 }
 
+// 在注册表锁外获取翻译。工作线程与同步保存共用对话框队列，菜单关闭后仍可提示。
+// Localize outside the registry lock. The worker and synchronous mod saves share
+// the same dialog queue, even when the menu has already closed.
+static std::shared_ptr<DialogRequest> MakeRestartNotice(const std::string& mod_id) {
+    auto notice = std::make_shared<DialogRequest>();
+    notice->mod_id = mod_id;
+    notice->restart_notice = true;
+    notice->title = I18nManager::Instance().GetText("cmm_restart_title", "Restart Required");
+    notice->message = I18nManager::Instance().GetText("cmm_restart_saved",
+        "Settings saved. Some changes will take effect after restarting the game.");
+    notice->yes_text = I18nManager::Instance().GetText("cmm_key_close", "Close");
+    return notice;
+}
+
+void ModRegistry::QueueRestartNoticeLocked(const RegisteredMod& mod, std::shared_ptr<DialogRequest> notice) {
+    if (!m_next_dialog || std::any_of(m_dialogs.begin(), m_dialogs.end(), [&](const auto& dialog) {
+        return dialog->restart_notice && dialog->mod_id == mod.mod_id;
+    })) return;
+    const auto& name = mod.mod_name.empty() ? mod.fallback_name : mod.mod_name;
+    notice->message = (name.empty() ? mod.mod_id : name) + " " + notice->message;
+    notice->handle = m_next_dialog++;
+    m_dialogs.push_back(std::move(notice));
+}
+
+void ModRegistry::NotifyHostRendererSaved() {
+    auto notice = MakeRestartNotice(kHostModId);
+    std::lock_guard lock(m_mutex);
+    for (const auto& mod : m_mods) if (mod.mod_id == kHostModId) {
+        QueueRestartNoticeLocked(mod, std::move(notice));
+        ++m_revision;
+        return;
+    }
+}
+
 // 保存 Mod：导出已加载普通页签的可保存条目，模组负责合并完整配置。
 // Save the mod: export eligible values from loaded ordinary tabs; the mod merges its complete configuration.
 bool ModRegistry::SaveMod(std::size_t mod_index, const char* expected_mod) {
     std::string mod_id;
-    std::string mod_name;
     CrimsonModSaveConfigFn save_cfg_fn = nullptr;
     void* user_data = nullptr;
     std::shared_ptr<void> callbackModule;
@@ -2164,8 +2201,6 @@ bool ModRegistry::SaveMod(std::size_t mod_index, const char* expected_mod) {
         persist = ModPersistenceStore::Instance().IsEnabled(mod_id);
         if (!save_cfg_fn && !persist) return false;
         cleared_tabs.assign(mod.persist_reset_tabs.begin(), mod.persist_reset_tabs.end());
-        mod_name = mod.mod_name.empty() ? mod.fallback_name : mod.mod_name;
-        if (mod_name.empty()) mod_name = mod_id;
         user_data = mod.user_data;
         callbackModule = mod.callbackModule;
         // 先清除已有修改标记，保留回调中产生的新修改；失败时恢复标记。
@@ -2222,16 +2257,7 @@ bool ModRegistry::SaveMod(std::size_t mod_index, const char* expected_mod) {
         completed = InvokeModCallback(mod_id, "on_save_config", SafeInvokeSaveConfig, save_cfg_fn,
             c_entries.empty() ? nullptr : c_entries.data(), static_cast<std::uint32_t>(c_entries.size()), user_data);
     }
-    std::shared_ptr<DialogRequest> notice;
-    if (completed && requires_restart) {
-        notice = std::make_shared<DialogRequest>();
-        notice->mod_id = mod_id;
-        notice->restart_notice = true;
-        notice->title = I18nManager::Instance().GetText("cmm_restart_title", "Restart Required");
-        notice->message = mod_name + " " + I18nManager::Instance().GetText("cmm_restart_saved",
-            "Settings saved. Some changes will take effect after restarting the game.");
-        notice->yes_text = I18nManager::Instance().GetText("cmm_key_close", "Close");
-    }
+    auto notice = completed && requires_restart ? MakeRestartNotice(mod_id) : nullptr;
     {
         std::lock_guard<std::mutex> lock(m_mutex);
         for (auto& mod : m_mods) if (mod.registration_id == registration_id) {
@@ -2248,14 +2274,7 @@ bool ModRegistry::SaveMod(std::size_t mod_index, const char* expected_mod) {
                     if (baseline->second.revision == entry.restart_revision) mod.restart_baselines.erase(baseline);
                     else baseline->second.baseline = entry.val;
                 }
-                // 每个模组最多排队一条重启通知，关闭菜单后的保存也能显示。
-                // Queue at most one restart notice per mod, including saves as the menu closes.
-                if (notice && m_next_dialog && std::none_of(m_dialogs.begin(), m_dialogs.end(), [&](const auto& dialog) {
-                    return dialog->restart_notice && dialog->mod_id == mod_id;
-                })) {
-                    notice->handle = m_next_dialog++;
-                    m_dialogs.push_back(std::move(notice));
-                }
+                if (notice) QueueRestartNoticeLocked(mod, std::move(notice));
             }
             ++m_revision;
             break;

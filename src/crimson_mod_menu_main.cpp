@@ -1295,7 +1295,7 @@ int SelfGetTabContent(const char* tab_key, const char* lang_code, CrimsonModTabC
         dcompLabel = rendererI18n.GetTextForLanguage(rendererLanguage, "cmm_renderer_dcomp");
         rendererOptions[0] = presentLabel.c_str();
         rendererOptions[1] = dcompLabel.c_str();
-        s_persist_items[3] = crimson::RequiresRestart(crimson::Dropdown("Rendering.Renderer",
+        s_persist_items[3] = crimson::RequiresRestart(crimson::Dropdown(cmm::kHostRendererKey,
             rendererTitle.c_str(),
             0, rendererOptions));
         s_persist_items[3].description = rendererDescription.c_str();
@@ -1931,7 +1931,7 @@ void SelfOnSettingChanged(const char*, const char* key, const CrimsonSettingValu
     if (std::strncmp(key, "Overlay.", 8) != 0) cmm::HostConfigStore::Instance().BeginMenuEdit();
     if (val->type == CRIMSON_VALUE_INT) {
         auto& config = cmm::HostConfigStore::Instance();
-        if (std::strcmp(key, "Rendering.Renderer") == 0) {
+        if (std::strcmp(key, cmm::kHostRendererKey) == 0) {
             config.UpdateRenderer(static_cast<cmm::OverlayRendererMode>(val->int_val));
             return;
         }

@@ -7,6 +7,7 @@
 #include <cstring>
 #include <cstdio>
 #include <filesystem>
+#include <stdexcept>
 #include <thread>
 
 #define API_EXPECT(condition) do { if (!(condition)) { std::printf("[FAIL] %s:%d: %s\n", __FILE__, __LINE__, #condition); return 1; } } while (false)
@@ -273,6 +274,21 @@ int TestApiClientNegotiation() {
         crimson::Mod oldMod(client,"old_host");
         API_EXPECT(!client.HasEnableSwitch() && oldMod.IsEnabled() && !oldMod.SetEnabledListener(nullptr, nullptr));
         API_EXPECT(!oldMod.SetDiscardCallback(nullptr));
+
+        // 旧版宿主仍可正常保存。若回调抛出异常，SDK 会记录错误，但旧版宿主无法获知失败。
+        // A v1 host without report_save_failure still supports ordinary saves.
+        // The SDK records a callback exception even though the old host cannot see it.
+        API_EXPECT(!CRIMSON_API_HAS(client.Api(), report_save_failure));
+        auto& registry = cmm::ModRegistry::Instance();
+        const auto index = registry.GetModCount();
+        int saves = 0;
+        crimson::App app("legacy_save", "Legacy save");
+        app.OnSave([&] { if (++saves == 2) throw std::runtime_error("legacy save failed"); });
+        API_EXPECT(app.Start(fixture.module));
+        API_EXPECT(registry.SaveMod(index, "legacy_save") && saves == 1 && !app.HasCallbackError());
+        API_EXPECT(registry.SaveMod(index, "legacy_save") && saves == 2 && app.HasCallbackError());
+        app.Stop();
+        API_EXPECT(registry.GetModCount() == index);
         CrimsonToast toast=CrimsonToastDefaults(); toast.message="unavailable";
         API_EXPECT(!oldMod.ShowToast(toast) && !oldMod.EnableHostPersistence() && !oldMod.UpdateToast(1,toast) && !oldMod.DismissToast(1));
     }
