@@ -32,12 +32,11 @@ auto Stub(Result (*)(Args...)) {
     };
 }
 
-CrimsonModMenuApiV1 MakeTable() {
-    CrimsonModMenuApiV1 api{};
+template<class Api>
+Api MakeTable() {
+    Api api{};
     api.api_version = CRIMSON_MOD_MENU_API_VERSION_1;
-    // Advertise only the prefix for which this host supplies implementations.
-    api.struct_size = offsetof(CrimsonModMenuApiV1, prepare_hook_memory) +
-                      sizeof(api.prepare_hook_memory);
+    api.struct_size = sizeof(api);
     api.register_mod = &Register;
     api.unregister_mod = &Unregister;
     api.set_binding_filter = Stub(api.set_binding_filter);
@@ -157,6 +156,13 @@ CrimsonModMenuApiV1 MakeTable() {
     api.windows_hook_remove = Stub(api.windows_hook_remove);
     api.scan_imports = Stub(api.scan_imports);
     api.prepare_hook_memory = Stub(api.prepare_hook_memory);
+    // Older SDKs end at prepare_hook_memory or get_overlay_backend.
+    if constexpr (requires { api.get_overlay_backend; })
+        if (mode != FixtureMode::NullBackend) api.get_overlay_backend = Stub(api.get_overlay_backend);
+    if constexpr (requires { api.set_mod_key_hints; })
+        if (mode != FixtureMode::NullKeyHints) api.set_mod_key_hints = Stub(api.set_mod_key_hints);
+    if constexpr (requires { api.set_item_function_icon; })
+        if (mode != FixtureMode::NullFunctionIcon) api.set_item_function_icon = Stub(api.set_item_function_icon);
     return api;
 }
 
@@ -176,7 +182,7 @@ extern "C" int CrimsonModMenu_GetApi(uint32_t version, void* out,
     if (mode == FixtureMode::QueryRejected || version != CRIMSON_MOD_MENU_API_VERSION_1 ||
         !out || capacity < base) return 0;
 
-    auto api = MakeTable();
+    auto api = MakeTable<CrimsonModMenuApiV1>();
     uint32_t provided = api.struct_size;
     switch (mode) {
     case FixtureMode::Prefix200: provided = base; break;
@@ -185,6 +191,9 @@ extern "C" int CrimsonModMenu_GetApi(uint32_t version, void* out,
     case FixtureMode::Prefix488: provided = offsetof(CrimsonModMenuApiV1, configure_mod_log); break;
     case FixtureMode::Prefix680: provided = offsetof(CrimsonModMenuApiV1, get_overlay_frame_info); break;
     case FixtureMode::Prefix792: provided = offsetof(CrimsonModMenuApiV1, file_copy); break;
+    case FixtureMode::Prefix960: provided = 960; break;
+    case FixtureMode::Prefix968: provided = 968; break;
+    case FixtureMode::Prefix976: provided = 976; break;
     case FixtureMode::WrongVersion: api.api_version = version + 1; break;
     case FixtureMode::NullBaseMember: api.close_dialog = nullptr; break;
     case FixtureMode::NullOldTailMember: api.dismiss_toast = nullptr; break;
@@ -198,6 +207,7 @@ extern "C" int CrimsonModMenu_GetApi(uint32_t version, void* out,
     case FixtureMode::NullLastUnchecked: api.prepare_hook_memory = nullptr; break;
     default: break;
     }
+    if (provided > sizeof(api)) return 0;
     const uint32_t copied = std::min(provided, capacity);
     if ((copied - base) % sizeof(void*) != 0) return 0;
 
