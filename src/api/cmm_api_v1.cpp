@@ -43,13 +43,29 @@ int Register(const CrimsonModRegistration* reg) {
 
 // C API：注销 Mod
 // C API: unregister a mod
-int Unregister(const char* mod_id) {
+int UnregisterRegistration(const char* mod_id, std::uint64_t owner) {
     if (!mod_id || !mod_id[0]) return 0;
     return cmm::api::Guarded("Unregister", 0, [&] {
-        const bool ok = cmm::ModRegistry::Instance().UnregisterMod(mod_id);
+        if (!cmm::ModRegistry::Instance().UnregisterMod(mod_id, owner)) return 0;
         cmm::hook::ManagedHookManager::Instance().ReleaseRetiredWindowsHooks(mod_id);
-        if (ok) cmm::LogInfo("Unregistered mod id='%s'", mod_id);
-        return ok ? 1 : 0;
+        cmm::LogInfo("Unregistered mod id='%s'", mod_id);
+        return 1;
+    });
+}
+
+int Unregister(const char* mod_id) { return UnregisterRegistration(mod_id, 0); }
+
+// 将用户数据和执行释放函数的模块保留到最后一个宿主快照退出。
+// Keep the callback context and the module containing its release function through the last host snapshot.
+std::shared_ptr<void> RetainCallbackData(void* data, const CrimsonCallbackLifetime* lifetime) {
+    if (!data || !lifetime || !lifetime->retain || !lifetime->release) return {};
+    HMODULE releaseModule = nullptr;
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                            reinterpret_cast<LPCWSTR>(lifetime->release), &releaseModule)) return {};
+    std::shared_ptr<void> module(releaseModule, [](void* value) { FreeLibrary(static_cast<HMODULE>(value)); });
+    lifetime->retain(data);
+    return std::shared_ptr<void>(data, [release = lifetime->release, module = std::move(module)](void* value) {
+        release(value);
     });
 }
 
@@ -629,8 +645,7 @@ const CrimsonModMenuApiV1 kApiV1 = {
     [](const char* mod) {
         return cmm::api::Guarded("RemoveModHooks", 0, [&] {
             if (!mod || !cmm::SafeModId(mod)) return 0;
-            cmm::hook::ManagedHookManager::Instance().RemoveModHooks(mod);
-            return 1;
+            return cmm::hook::ManagedHookManager::Instance().RemoveModHooks(mod) ? 1 : 0;
         });
     },
     [](CrimsonHookHandle handle, CrimsonHookInfo* out_info) {
@@ -735,6 +750,32 @@ const CrimsonModMenuApiV1 kApiV1 = {
         });
     },
     &cmm::ModRegistry::ReportSaveFailure,
+    // 输入捕获沿用宿主热键隔离边界，覆盖主菜单、轮盘、独立弹窗与关闭过渡。
+    // Input capture reuses the host hotkey isolation boundary, covering the main menu, the radial, standalone dialogs and close transitions.
+    [] { return cmm::Overlay::Instance().BlocksModHotkeys() ? 1 : 0; },
+    [](const CrimsonModRegistration* reg, uint64_t owner) {
+        return cmm::api::Guarded("RegisterModOwned", uint64_t{}, [&]() -> uint64_t {
+            if (!cmm::ModRegistry::Instance().RegisterMod(reg, &owner)) return 0;
+            cmm::LogInfo("Registered mod id='%s'", reg->mod_id);
+            return owner;
+        });
+    },
+    [](const char* mod, uint64_t owner) { return owner ? UnregisterRegistration(mod, owner) : 0; },
+    [](const char* mod, const char* page, const CrimsonCustomPageOptions* options, const CrimsonCallbackLifetime* lifetime) {
+        return cmm::api::Guarded("OpenCustomPageOwned", 0, [&] {
+            if (!mod || !page || !options || options->struct_size != sizeof(*options)) return 0;
+            auto data = RetainCallbackData(options->user_data, lifetime);
+            return data && cmm::ModRegistry::Instance().OpenCustomPage(
+                mod, page, &options->callbacks, options->user_data, options->flags, std::move(data)) ? 1 : 0;
+        });
+    },
+    [](const char* mod, const char* id, const CrimsonOverlayLayer* layer, const CrimsonCallbackLifetime* lifetime) {
+        return cmm::api::Guarded("SetOverlayLayerOwned", 0, [&] {
+            if (!mod || !id || !layer || !(layer->fields & CRIMSON_OVERLAY_CONTENT)) return 0;
+            auto data = RetainCallbackData(layer->user_data, lifetime);
+            return data && cmm::ModRegistry::Instance().SetOverlayLayer(mod, id, layer, std::move(data)) ? 1 : 0;
+        });
+    },
 };
 }
 

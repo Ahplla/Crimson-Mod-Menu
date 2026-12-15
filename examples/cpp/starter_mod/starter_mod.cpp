@@ -101,11 +101,16 @@ void RunStarterMod(const std::atomic<bool>& stop_requested) {
 // 使用 crimson::ModRunner 在加载器锁之外安全启动，避免 DllMain 死锁或运行中被卸载。
 // Use crimson::ModRunner to bootstrap outside the loader lock, avoiding DllMain deadlocks and premature unloads.
 BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID reserved) {
+    // 显式卸载前先要求宿主确认停止；回调仍在途时保留模块引用，绝不静默卸载。
+    // Require host confirmation before an explicit unload; keep a module reference while callbacks are in flight instead of unloading silently.
     if (reason == DLL_PROCESS_ATTACH) {
         g_runner.Attach(module, &RunStarterMod);
     } else if (reason == DLL_PROCESS_DETACH) {
         g_runner.Detach(reserved);
-        if (reserved == nullptr) g_app.Stop();
+        if (reserved == nullptr && !g_app.TryStop()) {
+            HMODULE held = nullptr;
+            GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, reinterpret_cast<LPCWSTR>(module), &held);
+        }
     }
     return TRUE;
 }
