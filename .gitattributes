@@ -4,3 +4,6 @@
 # GitHub Actions runs run scripts inside Linux containers, so workflow files must use LF.
 .github/workflows/*.yml text eol=lf
 .github/workflows/*.yaml text eol=lf
+
+# Preserve upstream bytes checked by src/integrations/bsx_lua/dependencies.cmake.
+third_party/cdal/** -text
