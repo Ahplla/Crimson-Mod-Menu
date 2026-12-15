@@ -7,6 +7,7 @@
 #include "core/cmm_mod_log.h"
 #include "overlay/hook/cmm_managed_hooks.h"
 #include "mod_discovery/cmm_registry.h"
+#include "mod_discovery/cmm_mod_persistence.h"
 #include "mod_discovery/cmm_control_values.h"
 #include "bridge/cmm_i18n.h"
 #include "overlay/cmm_sprite_catalog.h"
@@ -142,6 +143,26 @@ void DumpDibAsPng(const char* path, const void* bgra, int w, int h) {
 void DummyOverlayRender(const char* /*layer_id*/, const CrimsonOverlayRenderContext* /*ctx*/, void* /*user_data*/) {
 }
 
+// 使用独立存档，避免上一次运行保存的设置影响示例模组的初始状态。
+// Each sample load needs its own settings, including when rerunning the same binary.
+struct SampleSettings {
+    cmm::ModPersistenceStore& store = cmm::ModPersistenceStore::Instance();
+    const std::wstring previous = store.GetDirectory();
+    const std::filesystem::path directory = std::filesystem::temp_directory_path() /
+        (L"cmm-sample-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64()));
+    const bool created = std::filesystem::create_directory(directory);
+
+    SampleSettings() {
+        if (created) store.SetDirectory(directory.wstring());
+    }
+    ~SampleSettings() {
+        if (!created) return;
+        store.SetDirectory(previous);
+        std::error_code ec;
+        std::filesystem::remove_all(directory, ec);
+    }
+};
+
 // 当前 SDK 要求先停止模组工作并显式注销，再释放加载句柄；查询快照可以延长代码模块的实际存活期。
 // The current SDK requires stopping mod work and explicitly unregistering before releasing the load handle; query snapshots may extend the code module's lifetime.
 bool UnloadSampleMod(HMODULE module) {
@@ -160,6 +181,8 @@ int TestModDiscoveryUiAndCallbacks() {
     size_t slash = path.find_last_of(L"\\/");
     std::wstring sample_path = (slash != std::wstring::npos ? path.substr(0, slash + 1) : L"") + L"sample_mod.asi";
 
+    SampleSettings settings;
+    CMM_EXPECT(settings.created);
     HMODULE sample_mod = LoadLibraryW(sample_path.c_str());
     CMM_EXPECT(sample_mod != nullptr);
 
@@ -1666,6 +1689,8 @@ int TestOverlayTwoLevelNavigationAndMouseHitTest() {
     std::wstring path(exe_dir);
     size_t slash = path.find_last_of(L"\\/");
     std::wstring sample_path = (slash != std::wstring::npos ? path.substr(0, slash + 1) : L"") + L"sample_mod.asi";
+    SampleSettings settings;
+    CMM_EXPECT(settings.created);
     HMODULE sample_mod = LoadLibraryW(sample_path.c_str());
     CMM_EXPECT(sample_mod != nullptr);
     for (int wait = 0; wait < 50 && cmm::ModRegistry::Instance().GetModCount() == 0; ++wait) {
@@ -1814,6 +1839,8 @@ int TestReproGameFontRenderFrame() {
     std::wstring path(exe_dir);
     size_t slash = path.find_last_of(L"\\/");
     std::wstring sample_path = (slash != std::wstring::npos ? path.substr(0, slash + 1) : L"") + L"sample_mod.asi";
+    SampleSettings settings;
+    CMM_EXPECT(settings.created);
     HMODULE sample_mod = LoadLibraryW(sample_path.c_str());
     CMM_EXPECT(sample_mod != nullptr);
     for (int wait = 0; wait < 50 && cmm::ModRegistry::Instance().GetModCount() == 0; ++wait) {
@@ -2069,6 +2096,8 @@ int TestSavePromptModalHotkeysAndEscBack() {
     std::wstring path(exe_dir);
     size_t slash = path.find_last_of(L"\\/");
     std::wstring sample_path = (slash != std::wstring::npos ? path.substr(0, slash + 1) : L"") + L"sample_mod.asi";
+    SampleSettings settings;
+    CMM_EXPECT(settings.created);
     HMODULE sample_mod = LoadLibraryW(sample_path.c_str());
     CMM_EXPECT(sample_mod != nullptr);
     for (int wait = 0; wait < 50 && cmm::ModRegistry::Instance().GetModCount() == 0; ++wait) Sleep(20);
