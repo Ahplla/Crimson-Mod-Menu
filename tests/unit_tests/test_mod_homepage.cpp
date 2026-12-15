@@ -139,6 +139,9 @@ int TestModHomepage() {
     ModHomepageTestAccess::Launcher(controller, RecordOpen);
     auto& model = controller.TestModel();
     model.Rebuild("eng");
+    const auto linkedIt = std::find_if(model.rows.begin(), model.rows.end(), [](const auto& r) { return r.mod_id == "linked"; });
+    HOME_CHECK(linkedIt != model.rows.end());
+    model.selectedRowIndex = static_cast<std::size_t>(linkedIt - model.rows.begin());
     HOME_CHECK(linked.calls == 0);
     ModHomepageTestAccess::Layout(controller);
     auto guide = [&]() {
@@ -179,7 +182,8 @@ int TestModHomepage() {
     input.SetVirtualGamepadState(pad);
     HOME_CHECK(input.ConsumePendingActions().empty());
     input.SetVirtualGamepadState({});
-    for (std::size_t row : {1u, 2u, 3u}) {
+    for (std::size_t row = 0; row < model.rows.size(); ++row) {
+        if (model.rows[row].mod_id == "linked") continue;
         model.selectedRowIndex = row;
         ModHomepageTestAccess::Layout(controller);
         HOME_CHECK(guide() == model.keyguides.end());
