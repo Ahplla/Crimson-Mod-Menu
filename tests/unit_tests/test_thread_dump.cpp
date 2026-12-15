@@ -6,6 +6,7 @@
 #include <fstream>
 #include <iterator>
 #include <thread>
+#include <mutex>
 #include <atomic>
 #include "core/cmm_diagnostics.h"
 #include "core/cmm_log.h"
@@ -77,8 +78,10 @@ int VerifyWindowWatchdog(const std::wstring& prefix) {
     pumpMessages = true;
     pingCount = 0;
     struct OwnedMutex {
-        HANDLE handle = CreateMutexW(nullptr, TRUE, nullptr);
-        ~OwnedMutex() { if (handle) { ReleaseMutex(handle); CloseHandle(handle); } }
+        HANDLE handle = CreateMutexW(nullptr, FALSE, nullptr);
+        void lock() { WaitForSingleObject(handle, INFINITE); }
+        void unlock() { ReleaseMutex(handle); }
+        ~OwnedMutex() { if (handle) CloseHandle(handle); }
     } blocker;
     DUMP_CHECK(blocker.handle != nullptr);
     std::jthread ui([&blocker](std::stop_token stop) {
@@ -96,7 +99,8 @@ int VerifyWindowWatchdog(const std::wstring& prefix) {
                 if (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) DispatchMessageW(&msg);
                 Sleep(5);
             } else {
-                WaitForSingleObject(blocker.handle, 400);
+                // Keep one continuous mutex wait for the watchdog to sample.
+                std::lock_guard wait(blocker);
             }
         }
         probeWindow = nullptr;
@@ -124,6 +128,8 @@ int VerifyWindowWatchdog(const std::wstring& prefix) {
     DUMP_CHECK(pingCount == 0);
     cmm::SetLoggingEnabled(true);
     DUMP_CHECK(Until([] { return pingCount.load() > 0; }));
+    // Declared after ui so an early return unblocks the window before joining.
+    std::unique_lock stalled(blocker);
     pumpMessages = false;
     Sleep(1000);
     diag.SetEnabled(false);
@@ -131,31 +137,38 @@ int VerifyWindowWatchdog(const std::wstring& prefix) {
     DUMP_CHECK(files(L".log").empty() && files(L".dmp").empty());
     diag.SetEnabled(true);
     for (size_t incident = 1; incident <= 2; ++incident) {
+        if (!stalled.owns_lock()) stalled.lock();
         pumpMessages = false;
         DUMP_CHECK(Until([&] { return files(L".dmp").size() == incident; }, 15000));
         Sleep(2200);
         DUMP_CHECK(files(L".log").size() == incident && files(L".dmp").size() == incident);
+        const auto beforeResume = pingCount.load();
         pumpMessages = true;
-        DUMP_CHECK(Until([&] {
-            for (const auto& path : files(L".log")) {
-                std::ifstream input(path);
-                const std::string log{std::istreambuf_iterator<char>(input), {}};
-                const auto owner = "thread pid=" + std::to_string(GetCurrentProcessId()) +
-                                   " tid=" + std::to_string(GetCurrentThreadId()) + " ";
-                const auto elapsed = log.find("elapsed_ms=");
-                if (elapsed == std::string::npos || std::stoull(log.substr(elapsed + 11)) < 5000) return false;
-                if (log.find("window_responding observed_duration_ms=") == std::string::npos ||
-                    log.find("type=mutex") == std::string::npos || log.find(owner) == std::string::npos ||
-                    log.find("minidump_win32_error=0") == std::string::npos) return false;
-                // 线程归属必须解析到本测试程序，卡顿结束后的 CPU 账目必须存在。
-                // The thread ownership must resolve to this test executable, and the CPU ledger must exist after the stall.
-                if (log.find("threads_begin count=") == std::string::npos ||
-                    log.find("thread tid=") == std::string::npos ||
-                    log.find("owner=" + executable + "+0x") == std::string::npos ||
-                    log.find("cpu_during_stall elapsed_ms=") == std::string::npos) return false;
-            }
-            return true;
-        }));
+        stalled.unlock();
+        // The watchdog appends the recovery record between the first successful
+        // ping and the next one. Opening the log earlier can block its exclusive open.
+        DUMP_CHECK(Until([&] { return pingCount.load() >= beforeResume + 2; }));
+        const auto reports = files(L".log");
+        DUMP_CHECK(reports.size() == incident);
+        for (const auto& path : reports) {
+            std::ifstream input(path);
+            DUMP_CHECK(input.good());
+            const std::string log{std::istreambuf_iterator<char>(input), {}};
+            const auto owner = "thread pid=" + std::to_string(GetCurrentProcessId()) +
+                               " tid=" + std::to_string(GetCurrentThreadId()) + " ";
+            const auto elapsed = log.find("elapsed_ms=");
+            DUMP_CHECK(elapsed != std::string::npos && std::stoull(log.substr(elapsed + 11)) >= 5000);
+            DUMP_CHECK(log.find("window_responding observed_duration_ms=") != std::string::npos);
+            DUMP_CHECK(log.find("type=mutex") != std::string::npos);
+            DUMP_CHECK(log.find(owner) != std::string::npos);
+            DUMP_CHECK(log.find("minidump_win32_error=0") != std::string::npos);
+            // 线程归属必须解析到本测试程序，卡顿结束后的 CPU 账目必须存在。
+            // The thread ownership must resolve to this test executable, and the CPU ledger must exist after the stall.
+            DUMP_CHECK(log.find("threads_begin count=") != std::string::npos);
+            DUMP_CHECK(log.find("thread tid=") != std::string::npos);
+            DUMP_CHECK(log.find("owner=" + executable + "+0x") != std::string::npos);
+            DUMP_CHECK(log.find("cpu_during_stall elapsed_ms=") != std::string::npos);
+        }
     }
     const DWORD uiTid = GetThreadId(ui.native_handle());
     for (const auto& path : files(L".dmp")) DUMP_CHECK(VerifyDump(path, uiTid, nullptr));
