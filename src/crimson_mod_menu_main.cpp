@@ -1834,7 +1834,7 @@ int SelfGetTabContent(const char* tab_key, const char* lang_code, CrimsonModTabC
         s_about_body = std::format(
             "{}\n\n"
             "{}: v{}\n"
-            "{}: dofo7777, Daebak, Ahplla\n"
+            "{}: dofo7777, Daebak, Ahplla, Ratrider\n"
             "{}\n"
             "{}: {}\n"
             "{}: {}\n"
@@ -2150,7 +2150,7 @@ void RegisterMenu() {
     reg.mod_id = kSelfModId;
     reg.fallback_name = kSelfModName;
     reg.mod_version = CRIMSON_MOD_MENU_VERSION_STRING;
-    reg.mod_author = "dofo7777, Daebak, Ahplla";
+    reg.mod_author = "dofo7777, Daebak, Ahplla, Ratrider";
     reg.has_homepage = 0;
     reg.get_mod_info = &SelfGetModInfo;
     reg.get_tabs = &SelfGetTabs;

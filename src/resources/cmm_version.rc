@@ -27,7 +27,7 @@ BEGIN
             VALUE "FileDescription", "In-game mod menu for Crimson Desert"
             VALUE "FileVersion", CRIMSON_MOD_MENU_VERSION_STRING ".0"
             VALUE "InternalName", "CrimsonModMenu"
-            VALUE "LegalCopyright", "Copyright (c) 2026 dofo7777"
+            VALUE "LegalCopyright", "Copyright (c) 2026 dofo7777, Daebak, Ahplla, Ratrider"
             VALUE "OriginalFilename", "CrimsonModMenu.asi"
             VALUE "ProductName", "Crimson Mod Menu"
             VALUE "ProductVersion", CRIMSON_MOD_MENU_VERSION_STRING
