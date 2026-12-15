@@ -429,11 +429,26 @@ bool ParseSingleItem(const CrimsonModSettingItem& c_item, RegisteredItem& item) 
     item.is_integer = (c_item.constraints.is_integer != 0);
     item.value_format = SafeStr(c_item.constraints.value_format);
     item.options.clear();
-    if (c_item.constraints.option_count > 256) return false;
-    if (c_item.constraints.options && c_item.constraints.option_count > 0) {
-        for (std::uint32_t o = 0; o < c_item.constraints.option_count; ++o) {
-            item.options.push_back(SafeStr(c_item.constraints.options[o]));
+    const auto count = c_item.constraints.option_count;
+    const auto labels = c_item.constraints.options;
+    const bool large = count > kInlineOptionLimit;
+    if (large && (item.control_type != CRIMSON_CONTROL_DROPDOWN || !labels ||
+                  count > CRIMSON_DROPDOWN_MAX_OPTIONS)) return false;
+    if (labels && count) {
+        OptionLabels::List owned;
+        owned.reserve(count);
+        std::size_t remaining = CRIMSON_DROPDOWN_MAX_LABEL_BYTES;
+        for (std::uint32_t i = 0; i < count; ++i) {
+            if (large) {
+                if (!labels[i]) return false;
+                const auto bytes = strnlen(labels[i], remaining + 1);
+                if (bytes > remaining) return false;
+                remaining -= bytes;
+                owned.emplace_back(labels[i], bytes);
+            } else owned.push_back(SafeStr(labels[i]));
         }
+        item.options = OptionLabels(std::move(owned));
+        if (large && (!ValidValue(item, item.default_value) || !ValidValue(item, item.current_value))) return false;
     }
     // 文件路径不能套用普通文本的 64 字节上限，否则已确认的目标会被截断到另一条路径。
     // File paths must not inherit the 64-byte text default, which would truncate a confirmed destination into a different path.
@@ -1584,7 +1599,8 @@ std::uint64_t ModRegistry::GetRevision() const {
 bool ModRegistry::ApplySettingChange(const std::string& mod_id,
                                      const std::string& tab_key,
                                      const std::string& item_key,
-                                     const OwnedSettingValue& new_value) {
+                                     const OwnedSettingValue& new_value,
+                                     const OptionLabels* expected_options) {
     CrimsonModOnSettingChangedFn fn = nullptr;
     void* user_data = nullptr;
     std::shared_ptr<void> callbackModule;
@@ -1599,6 +1615,10 @@ bool ModRegistry::ApplySettingChange(const std::string& mod_id,
                 for (auto& sec : tab.sections) {
                     for (auto& item : sec.items) {
                         if (item.key == item_key) {
+                            // 选择期间选项可能被重新排列。锁内核对目标和列表后才能提交原始下标。
+                            // A refresh can reorder options while the picker is open. Check the target under the same lock as the write.
+                            if (expected_options && (!mod.enabled || sec.hidden || item.hidden || !item.HasOptionPicker() ||
+                                                     item.options != *expected_options)) return false;
                             // 只读项或非法值直接拒绝
                             // Reject read-only items or invalid values
                             if (item.read_only || !ValidValue(item, new_value) || !AllowedBinding(mod,tab.key,item,new_value.str_val)) return false;

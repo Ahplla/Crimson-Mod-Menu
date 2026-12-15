@@ -211,10 +211,22 @@ int main() {
     available = false; adapter.Poll(Lookup); CHECK(registrations.empty());
     CHECK(!reg.get_tabs("eng", &tabs, reg.user_data));
     available = true; validVersion = true; adapter.Poll(Lookup); CHECK(registrations.size() == 2);
-    largeList = true; panel.widgets[2].list_count = 257; adapter.Poll(Lookup);
+    largeList = true; panel.widgets[2].list_count = 258; adapter.Poll(Lookup);
     CHECK(reg.get_tab_content(tab.c_str(), "eng", &content, reg.user_data));
     CHECK(content.sections[0].items[2].control_type == CRIMSON_CONTROL_LONG_TEXT &&
         content.sections[0].items[2].constraints.option_count == 0);
+    panel.widgets[2].list_count = 257; adapter.Poll(Lookup);
+    CHECK(reg.get_tab_content(tab.c_str(), "eng", &content, reg.user_data));
+    CHECK(content.sections[0].items[2].control_type == CRIMSON_CONTROL_DROPDOWN &&
+        content.sections[0].items[2].constraints.option_count == 257);
+    panel.widgets[2].int_value = -1; adapter.Poll(Lookup);
+    CHECK(reg.get_tab_content(tab.c_str(), "eng", &content, reg.user_data));
+    const auto& large = content.sections[0].items[2];
+    CHECK(large.constraints.option_count == 258 && std::string(large.constraints.options[257]) == "256");
+    value = crimson::Value(257);
+    reg.on_setting_changed(tab.c_str(), large.key, &value, reg.user_data);
+    adapter.Poll(Lookup); CHECK(lastWidget == 13 && lastInt == 256);
+    panel.widgets[2].int_value = 0;
     largeList = false; panel.widgets[2].list_count = 2;
     panels.resize(8);
     for (std::size_t i = 1; i < panels.size(); ++i) { panels[i] = panels[0]; panels[i].panel_id += i; }
