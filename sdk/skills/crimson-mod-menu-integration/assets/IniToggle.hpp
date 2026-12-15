@@ -1,6 +1,9 @@
 #pragma once
 
+#include <array>
 #include <atomic>
+#include <iterator>
+#include <utility>
 #include <cstring>
 
 #include <crimson_mod_menu.hpp>
@@ -44,30 +47,34 @@ private:
     static constexpr bool kDefault = true;
 
     struct Labels {
+        const char* code;
         const char* tab;
         const char* section;
         const char* item;
         const char* description;
     };
 
-    static constexpr Labels kEnglish{"General", "Display", "Show overlay",
-                                     "Show the overlay in gameplay."};
-    // Distinct labels demonstrate localized responses without shipping translations.
-    static constexpr Labels kAlternate{"Settings", "Visuals", "Show the overlay",
-                                       "Displays the overlay during gameplay."};
+    // Canonical CMM codes. Keep the English fallback first.
+    static constexpr Labels labelsByCode[] = {
+        {"eng", "General", "Display", "Show overlay", "Show the overlay in gameplay."},
+        {"zho-cn", "常规", "显示", "显示叠加层", "在游戏过程中显示叠加层。"},
+        {"zho-tw", "一般", "顯示", "顯示浮層", "在遊戲中顯示浮層。"},
+        {"kor", "일반", "화면", "오버레이 표시", "게임 중 오버레이를 표시합니다."},
+        {"jpn", "一般", "表示", "オーバーレイを表示", "ゲーム中にオーバーレイを表示します。"},
+        {"ger", "Allgemein", "Anzeige", "Overlay anzeigen", "Zeigt das Overlay im Spiel an."},
+        {"fre", "Général", "Affichage", "Afficher la superposition", "Affiche la superposition pendant le jeu."},
+        {"spa-es", "General", "Pantalla", "Mostrar superposición", "Muestra la superposición durante la partida."},
+        {"spa-mx", "General", "Pantalla", "Mostrar la superposición", "Muestra la superposición durante el juego."},
+        {"por-br", "Geral", "Exibição", "Mostrar sobreposição", "Exibe a sobreposição durante o jogo."},
+        {"rus", "Общие", "Экран", "Показывать оверлей", "Показывает оверлей во время игры."},
+        {"ita", "Generale", "Schermo", "Mostra overlay", "Mostra l'overlay durante il gioco."},
+        {"pol", "Ogólne", "Ekran", "Pokaż nakładkę", "Wyświetla nakładkę podczas gry."},
+        {"tur", "Genel", "Görüntü", "Katmanı göster", "Oyun sırasında katmanı gösterir."},
+        {"ara", "عام", "العرض", "إظهار التراكب", "يعرض التراكب أثناء اللعب."},
+    };
 
     static bool Equals(const char* actual, const char* expected) noexcept {
         return actual && std::strcmp(actual, expected) == 0;
-    }
-
-    static bool UsesAlternateLabels(const char* lang) noexcept { return Equals(lang, "por-br"); }
-
-    static int GetTabs(const char* lang, CrimsonModTabList* out, void*) noexcept {
-        if (!out) return 0;
-        static constexpr CrimsonModTabDescriptor en{kTab, kEnglish.tab};
-        static constexpr CrimsonModTabDescriptor pt{kTab, kAlternate.tab};
-        *out = {UsesAlternateLabels(lang) ? &pt : &en, 1};
-        return 1;
     }
 
     static CrimsonModSettingItem Item(const Labels& labels, bool enabled) noexcept {
@@ -77,23 +84,42 @@ private:
         return item;
     }
 
+    // Build in place. Each section points into its own immutable page.
+    struct Page {
+        const char* code;
+        CrimsonModTabDescriptor tab;
+        CrimsonModSettingItem items[2];
+        CrimsonModSection sections[2];
+
+        explicit Page(const Labels& text) noexcept
+            : code(text.code), tab{kTab, text.tab},
+              items{Item(text, false), Item(text, true)},
+              sections{{"Display", text.section, &items[0], 1, 0, 0, {}},
+                       {"Display", text.section, &items[1], 1, 0, 0, {}}} {}
+        Page(const Page&) = delete;
+        Page& operator=(const Page&) = delete;
+    };
+
+    static const Page& Lookup(const char* lang) noexcept {
+        static const auto pages = []<std::size_t... I>(std::index_sequence<I...>) {
+            return std::array<Page, sizeof...(I)>{Page(labelsByCode[I])...};
+        }(std::make_index_sequence<std::size(labelsByCode)>{});
+        for (const auto& page : pages)
+            if (Equals(lang, page.code)) return page;
+        return pages.front();
+    }
+
+    static int GetTabs(const char* lang, CrimsonModTabList* out, void*) noexcept {
+        if (!out) return 0;
+        *out = {&Lookup(lang).tab, 1};
+        return 1;
+    }
+
     static int GetContent(const char* tab, const char* lang, CrimsonModTabContent* out,
                           void* user) noexcept {
         if (!out || !user || !Equals(tab, kTab)) return 0;
-
-        // Immutable snapshots remain valid even if another query runs concurrently.
-        static const CrimsonModSettingItem en_items[] = {Item(kEnglish, false), Item(kEnglish, true)};
-        static const CrimsonModSettingItem pt_items[] = {Item(kAlternate, false), Item(kAlternate, true)};
-        static const CrimsonModSection en_sections[] = {
-            {"Display", kEnglish.section, &en_items[0], 1, 0, 0, {}},
-            {"Display", kEnglish.section, &en_items[1], 1, 0, 0, {}},
-        };
-        static const CrimsonModSection pt_sections[] = {
-            {"Display", kAlternate.section, &pt_items[0], 1, 0, 0, {}},
-            {"Display", kAlternate.section, &pt_items[1], 1, 0, 0, {}},
-        };
-        const auto& sections = UsesAlternateLabels(lang) ? pt_sections : en_sections;
-        *out = {&sections[static_cast<int>(static_cast<IniToggle*>(user)->Working())], 1};
+        const auto enabled = static_cast<IniToggle*>(user)->Working();
+        *out = {&Lookup(lang).sections[static_cast<int>(enabled)], 1};
         return 1;
     }
 

@@ -138,7 +138,7 @@ SectionBuilder provides Localized(lang, title) and declarative constructors for 
 | CustomRow(key, title, height, focusable) | CRIMSON_CONTROL_CUSTOM_ROW | OnEnter, OnExit, OnRender, OnInput |
 | LongText, EmptyRow, Item(raw_item) | LONG_TEXT, EMPTY_ROW, or custom descriptor | Read-only text, activation row, or raw C struct |
 
-ItemBuilder chains .Description(), .Localized(lang, title, desc), .Tooltip(), .LocalizedTooltip(lang, text), .RequiresRestart(), .ReadOnly(), .Placeholder(), .Confirm(msg, title, yes, no), .Tone(), .OverlayText(), .Radial(flags), .RadialToggle(...), .RadialMultiState(...), .Presentation(flags), .BindingFilter(...), .Icon(...), .CellStyles(...), .Chart(...), .OnChange(...), .OnBoolChange(...), .OnIntChange(...), .OnFloatChange(...), .OnStringChange(...), .OnColorChange(...), .OnClick(...), .Hotkey(id, cb), .OnEnter(...), .OnExit(...), .OnRender(...), and .OnInput(...).
+ItemBuilder chains .Description(), .Localized(lang, title, desc), [.LocalizedOptions(lang, labels)](Localization.md), .Tooltip(), .LocalizedTooltip(lang, text), .RequiresRestart(), .ReadOnly(), .Placeholder(), .Confirm(msg, title, yes, no), .Tone(), .OverlayText(), .Radial(flags), .RadialToggle(...), .RadialMultiState(...), .Presentation(flags), .BindingFilter(...), .Icon(...), .CellStyles(...), .Chart(...), .OnChange(...), .OnBoolChange(...), .OnIntChange(...), .OnFloatChange(...), .OnStringChange(...), .OnColorChange(...), .OnClick(...), .Hotkey(id, cb), .OnEnter(...), .OnExit(...), .OnRender(...), and .OnInput(...).
 
 ### Runtime App operations
 
