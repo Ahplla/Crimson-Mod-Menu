@@ -42,6 +42,7 @@ struct PersistState {
     CrimsonModSection section{};
     std::map<std::string, int> notified;
     int saves = 0, resets = 0;
+    bool fail_load = false;
     PersistState() {
         general[8].read_only = 1;
         ResetValues();
@@ -104,6 +105,7 @@ bool Register(bool with_save, bool with_reset) {
     };
     reg.get_tab_content = [](const char* tab, const char*, CrimsonModTabContent* out, void* user) -> int {
         auto& s = *static_cast<PersistState*>(user);
+        if (s.fail_load) return 0;
         if (std::strcmp(tab, "general") == 0) {
             for (std::size_t i = 0; i < kGeneral; ++i) s.general[i].current_value = s.general_values[i].ToC();
             s.section = {"main", "Main", s.general.data(), static_cast<uint32_t>(kGeneral)};
@@ -319,6 +321,22 @@ int TestHostPersistence() {
     PERSIST_CHECK(change("count", crimson::Value(9)));
     PERSIST_CHECK(registry.SaveMod(0) && state.saves == 1);
     PERSIST_CHECK(ReadAll(file).find("count=i:9") != std::string::npos);
+
+    // A client refresh can invalidate a tab between the edit and the next render pass.
+    PERSIST_CHECK(change("count", crimson::Value(6)));
+    PERSIST_CHECK(registry.RefreshTab(kModId, "general"));
+    PERSIST_CHECK(registry.SaveMod(0) && !registry.HasUnsavedChanges(0));
+    PERSIST_CHECK(ReadAll(file).find("count=i:6") != std::string::npos);
+
+    // A language change replaces the tab list. Keep the edit pending if reload fails.
+    PERSIST_CHECK(change("count", crimson::Value(8)));
+    registry.EnsureModTabsLoaded(0, "zho-cn");
+    state.fail_load = true;
+    PERSIST_CHECK(!registry.SaveMod(0) && registry.HasUnsavedChanges(0));
+    PERSIST_CHECK(state.saves == 2 && ReadAll(file).find("count=i:6") != std::string::npos);
+    state.fail_load = false;
+    PERSIST_CHECK(registry.SaveMod(0) && !registry.HasUnsavedChanges(0));
+    PERSIST_CHECK(state.saves == 3 && ReadAll(file).find("count=i:8") != std::string::npos);
 
     // 对控件无效的存储值（越界、选项外、类型不符、单行文本换行、非法绑定）被忽略。
     // Stored values invalid for the control (out of range, missing option, wrong type, newline in single-line text, bad binding) are ignored.
