@@ -260,6 +260,10 @@ public:
     // Override modifier reads for this thread's binding checks only. nullptr restores GetKeyState.
     using BindingKeyState = std::array<bool, 256>;
     static const BindingKeyState* SetBindingKeyStateForTests(const BindingKeyState* keys) noexcept;
+    // 仅替换本线程的队列按键样本，不影响物理按键或快捷键匹配的测试状态。
+    // Supply queued key samples on this thread only. Physical and binding test states are separate.
+    using QueuedKeyState = std::array<BYTE, 256>;
+    static const QueuedKeyState* SetQueuedKeyStateForTests(const QueuedKeyState* keys) noexcept;
 #endif
     // 处理一条 Win32 消息；返回 true 表示已消费该消息
     // Handle one Win32 message; returns true when the message was consumed

@@ -225,6 +225,7 @@ constexpr DWORD kXInputHookDrainTimeoutMs = 500;
 #ifdef CMM_UNIT_TESTS
 std::atomic<XInputGetStateFn> g_testXInputReader{nullptr};
 thread_local const OverlayInput::BindingKeyState* g_testBindingKeys = nullptr;
+thread_local const OverlayInput::QueuedKeyState* g_testQueuedKeys = nullptr;
 #endif
 
 // 内联 Hook：只转发到本模块（Slot）自己的跳板，菜单打开时清零手柄状态
@@ -512,6 +513,26 @@ struct NativeInputCall {
     ~NativeInputCall() { g_nativeHookCalls.fetch_sub(1); }
 };
 
+#ifdef CMM_UNIT_TESTS
+// 仅替换两个队列读取的原始样本，保留真实的调用方判断和输入过滤。
+// Substitute only the raw queued key samples. Caller selection and filtering still run normally.
+template<auto Filter, class R, class... Args>
+R SampleQueuedKeysForTests(R result, Args...) { return result; }
+
+template<>
+SHORT SampleQueuedKeysForTests<&HookGetKeyState>(SHORT result, int key) {
+    if (static_cast<unsigned>(key) >= g_testQueuedKeys->size()) return result;
+    const BYTE state = (*g_testQueuedKeys)[key];
+    return static_cast<SHORT>(((state & 0x80) << 8) | (state & 1));
+}
+
+template<>
+BOOL SampleQueuedKeysForTests<&HookGetKeyboardState>(BOOL result, PBYTE keys) {
+    if (result) std::copy(g_testQueuedKeys->begin(), g_testQueuedKeys->end(), keys);
+    return result;
+}
+#endif
+
 template<auto Filter, class R, class... Args>
 struct NativeInputHook {
     using Fn = R(WINAPI*)(Args...);
@@ -523,7 +544,11 @@ struct NativeInputHook {
         const bool accepting = g_nativeHooksAccepting.load();
         if (!accepting || g_nativeInputBypass || (caller >= g_inputHostBegin && caller < g_inputHostEnd)) {
             NativeInputBypass bypass;
-            return (accepting ? trampoline : target)(args...);
+            const R result = (accepting ? trampoline : target)(args...);
+#ifdef CMM_UNIT_TESTS
+            if (accepting && g_testQueuedKeys) return SampleQueuedKeysForTests<Filter>(result, args...);
+#endif
+            return result;
         }
         NativeInputBypass bypass;
         return Filter(args...);
@@ -2796,6 +2821,10 @@ void OverlayInput::SetXInputReaderForTests(DWORD (WINAPI* reader)(DWORD, XINPUT_
 
 const OverlayInput::BindingKeyState* OverlayInput::SetBindingKeyStateForTests(const BindingKeyState* keys) noexcept {
     return std::exchange(g_testBindingKeys, keys);
+}
+
+const OverlayInput::QueuedKeyState* OverlayInput::SetQueuedKeyStateForTests(const QueuedKeyState* keys) noexcept {
+    return std::exchange(g_testQueuedKeys, keys);
 }
 #endif
 
