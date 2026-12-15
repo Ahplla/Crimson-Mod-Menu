@@ -1,4 +1,4 @@
-# 文件用途：将许可与第三方声明转换为编译期嵌入字节数组
+﻿# 文件用途：将许可与第三方声明转换为编译期嵌入字节数组
 # File purpose: convert license and third-party notices into an embedded byte array
 [CmdletBinding()]
 param(
