@@ -282,7 +282,7 @@ static_assert(CRIMSON_EDITOR_FOCUSED == 8);
 
 // 当前 v1 的 Win64 布局；新增成员追加到表尾并保留既有前缀。
 // Current v1 Win64 layout; append members at the tail and preserve existing prefixes.
-static_assert(sizeof(CrimsonModMenuApiV1) == 984);
+static_assert(sizeof(CrimsonModMenuApiV1) == 992);
 static_assert(offsetof(CrimsonModMenuApiV1, scroll_tab) == 472);
 static_assert(offsetof(CrimsonModMenuApiV1, get_tab_scroll) == 480);
 static_assert(offsetof(CrimsonModMenuApiV1, configure_mod_log) == 488);
@@ -349,6 +349,7 @@ static_assert(offsetof(CrimsonModMenuApiV1, get_overlay_backend) == 960);
 // Mod key hints are appended at the table tail; the host keyguide bar draws hints to the right of Esc.
 static_assert(offsetof(CrimsonModMenuApiV1, set_mod_key_hints) == 968);
 static_assert(offsetof(CrimsonModMenuApiV1, set_item_function_icon) == 976);
+static_assert(offsetof(CrimsonModMenuApiV1, report_save_failure) == 984);
 static_assert(sizeof(CrimsonKeyHint) == 24);
 static_assert(alignof(CrimsonKeyHint) == 8);
 static_assert(offsetof(CrimsonKeyHint, key) == 0);

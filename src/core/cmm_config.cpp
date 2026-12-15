@@ -19,6 +19,7 @@
 #include <cstring>
 #include <limits>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -31,6 +32,11 @@ namespace {
 std::mutex        g_cfg_mutex;
 std::wstring      g_cfg_path;
 HostConfig        g_cfg{};
+std::mutex g_writer;
+std::optional<HostConfig> g_committed_menu, g_queued_menu;
+std::uint64_t g_edit_revision{}, g_queued_revision{}, g_request{};
+std::atomic<bool> g_menu_failed{};
+std::atomic<MenuSaveResult> g_menu_result{MenuSaveResult::None};
 std::atomic<std::uint64_t> g_radial_revision{1};
 std::atomic<GamepadIconStyle> g_gamepad_icon_style{GamepadIconStyle::Xbox};
 std::atomic<bool> g_cfg_dirty{false};
@@ -263,6 +269,11 @@ HostConfigStore& HostConfigStore::Instance() {
 void HostConfigStore::SetPath(std::wstring path) {
     std::lock_guard<std::mutex> lock(g_cfg_mutex);
     g_cfg_path = std::move(path);
+    g_committed_menu.reset();
+    g_queued_menu.reset();
+    ++g_request;
+    g_menu_failed = false;
+    g_menu_result = MenuSaveResult::None;
 }
 
 // 默认 INI 路径固定为托管目录 CrimsonModMenu\<宿主 id>\<宿主 id>.ini，托管目录不可用时保持空路径且不落盘
@@ -443,6 +454,11 @@ HostConfig HostConfigStore::Load() {
     {
         std::lock_guard<std::mutex> lock(g_cfg_mutex);
         g_cfg = loaded;
+        g_committed_menu.reset();
+        g_queued_menu.reset();
+        ++g_request;
+        g_menu_failed = false;
+        g_menu_result = MenuSaveResult::None;
         g_radial_revision.fetch_add(1, std::memory_order_release);
         g_toasts_enabled.store(loaded.toasts_enabled,std::memory_order_release);
         audio::SetVolume(loaded.ui_sound_volume * 0.01f);
@@ -669,13 +685,11 @@ void HostConfigStore::UpdateModEnabled(const std::string& mod_id, bool enabled) 
     g_cfg.mod_enabled[mod_id] = enabled;
 }
 
-// 配置重置为默认值
-// Reset the config to defaults
-void HostConfigStore::ResetDefaults() {
-    std::lock_guard<std::mutex> lock(g_cfg_mutex);
+// These two collections are committed independently of the menu settings page.
+static void ApplyMenuValuesLocked(HostConfig values) {
     auto modEnabled = std::move(g_cfg.mod_enabled);
     auto radialEntries = std::move(g_cfg.radial_entries);
-    g_cfg = HostConfig{};
+    g_cfg = std::move(values);
     Diagnostics::Instance().SetEnabled(g_cfg.diagnostics_enabled);
     thread_dump::SetRetentionLimit(g_cfg.crash_reports_per_type);
     Diagnostics::Instance().SetPeriodSeconds(g_cfg.diagnostics_period_seconds);
@@ -685,6 +699,48 @@ void HostConfigStore::ResetDefaults() {
     audio::SetVolume(g_cfg.ui_sound_volume * 0.01f);
     SetCallbackTimeoutMs(g_cfg.callback_timeout_ms);
     g_gamepad_icon_style.store(g_cfg.gamepad_icon_style, std::memory_order_relaxed);
+}
+
+void HostConfigStore::ResetDefaults() {
+    std::lock_guard lock(g_cfg_mutex);
+    ApplyMenuValuesLocked(HostConfig{});
+}
+
+void HostConfigStore::BeginMenuEdit() {
+    std::lock_guard lock(g_cfg_mutex);
+    if (!g_committed_menu) g_committed_menu = g_cfg;
+    ++g_edit_revision;
+}
+
+void HostConfigStore::RequestMenuSave() {
+    std::lock_guard lock(g_cfg_mutex);
+    g_queued_menu = g_cfg;
+    g_queued_revision = g_edit_revision;
+    ++g_request;
+    g_menu_result = MenuSaveResult::None;
+    g_cfg_dirty = true;
+    if (g_wake_event) SetEvent(g_wake_event);
+}
+
+bool HostConfigStore::DiscardMenuEdits() {
+    // Don't wait on file I/O on the render thread or race an in-flight replacement.
+    std::unique_lock writer(g_writer, std::try_to_lock);
+    if (!writer) return false;
+    std::lock_guard lock(g_cfg_mutex);
+    if (g_committed_menu) ApplyMenuValuesLocked(std::move(*g_committed_menu));
+    g_committed_menu.reset();
+    g_queued_menu.reset();
+    g_menu_result = MenuSaveResult::None;
+    g_menu_failed = false;
+    return true;
+}
+
+bool HostConfigStore::MenuSaveFailed() const noexcept {
+    return g_menu_failed.load();
+}
+
+MenuSaveResult HostConfigStore::TakeMenuSaveResult() noexcept {
+    return g_menu_result.exchange(MenuSaveResult::None);
 }
 
 // 获取当前配置快照（加锁）
@@ -697,32 +753,46 @@ HostConfig HostConfigStore::GetSnapshot() const {
 // 标记脏数据并唤醒保存线程，由后台异步落盘
 // Mark dirty and wake the saver thread so the save happens asynchronously in the background
 void HostConfigStore::RequestAsyncSave() {
-    g_cfg_dirty.store(true, std::memory_order_release);
-    HANDLE wake = nullptr;
-    {
-        std::lock_guard<std::mutex> lock(g_cfg_mutex);
-        wake = g_wake_event;
-    }
-    if (wake) SetEvent(wake);
+    std::lock_guard lock(g_cfg_mutex);
+    g_cfg_dirty = true;
+    if (g_wake_event) SetEvent(g_wake_event);
 }
 
-// 如有待保存数据则立即写盘；写失败会重新标记为脏
-// Flush the pending save to disk now; re-mark dirty when the write fails
 bool HostConfigStore::FlushPendingSave() {
-    if (!g_cfg_dirty.exchange(false, std::memory_order_acq_rel)) {
-        return true;
-    }
+    std::lock_guard writer(g_writer);
     std::wstring path;
     HostConfig snap;
+    bool menu = false;
+    std::uint64_t request = 0, revision = 0;
     {
-        std::lock_guard<std::mutex> lock(g_cfg_mutex);
+        std::lock_guard lock(g_cfg_mutex);
+        if (!g_cfg_dirty.exchange(false)) return true;
         path = g_cfg_path;
-        snap = g_cfg;
+        request = g_request;
+        revision = g_queued_revision;
+        menu = g_queued_menu.has_value();
+        if (menu || g_committed_menu) {
+            snap = menu ? *g_queued_menu : *g_committed_menu;
+            snap.mod_enabled = g_cfg.mod_enabled;
+            snap.radial_entries = g_cfg.radial_entries;
+        } else {
+            snap = g_cfg;
+        }
     }
-    if (path.empty()) return false;
-    const bool ok = WriteConfigFile(path, snap);
-    if (!ok) {
-        g_cfg_dirty.store(true, std::memory_order_release);
+
+    const bool ok = !path.empty() && WriteConfigFile(path, snap);
+    std::lock_guard lock(g_cfg_mutex);
+    if (path != g_cfg_path) return ok;
+    if (!ok) g_cfg_dirty = true;
+    if (menu && ok && g_committed_menu) {
+        // A later edit must stay a preview even if an older write just succeeded.
+        if (g_edit_revision == revision && request == g_request) g_committed_menu.reset();
+        else g_committed_menu = std::move(snap);
+    }
+    if (menu && request == g_request) {
+        if (ok) g_queued_menu.reset();
+        g_menu_failed = !ok;
+        g_menu_result = ok ? MenuSaveResult::Saved : MenuSaveResult::Failed;
     }
     return ok;
 }
@@ -789,7 +859,12 @@ bool HostConfigStore::WriteConfigFile(const std::wstring& path, const HostConfig
         SetConfigValue(doc.value, "Mods", mod_id.c_str(), enabled ? "1" : "0");
 
     std::string content;
-    if (!CopyIniDocumentText(doc.value, &content) || !ModIniWriteFileAtomically(path, content)) {
+    if (!CopyIniDocumentText(doc.value, &content)) return false;
+    if (content.size() > kMaxHostConfigBytes) {
+        LogWarn("HostConfigStore: config exceeds the read limit, preserving the previous file");
+        return false;
+    }
+    if (!ModIniWriteFileAtomically(path, content)) {
         LogWarn("HostConfigStore: atomic config replace failed (err=%lu)", GetLastError());
         return false;
     }

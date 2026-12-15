@@ -734,6 +734,7 @@ const CrimsonModMenuApiV1 kApiV1 = {
             return mod && tab && item && cmm::ModRegistry::Instance().SetItemIcon(mod, tab, item, nullptr, icon) ? 1 : 0;
         });
     },
+    &cmm::ModRegistry::ReportSaveFailure,
 };
 }
 
