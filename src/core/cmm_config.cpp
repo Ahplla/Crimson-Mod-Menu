@@ -788,7 +788,7 @@ void HostConfigStore::RequestAsyncSave() {
 }
 
 bool HostConfigStore::FlushPendingSave() {
-    std::lock_guard writer(g_writer);
+    std::unique_lock writer(g_writer);
     std::wstring path;
     HostConfig snap;
     bool menu = false;
@@ -810,8 +810,11 @@ bool HostConfigStore::FlushPendingSave() {
     }
 
     const bool ok = !path.empty() && WriteConfigFile(path, snap);
-    std::lock_guard lock(g_cfg_mutex);
+    std::unique_lock lock(g_cfg_mutex);
     if (path != g_cfg_path) return ok;
+    // 仅当本次写入成功且渲染器发生变化时才需要提示重启。
+    // The renderer only requires a restart if the successful write changed it.
+    const bool rendererChanged = menu && ok && g_committed_menu && g_committed_menu->renderer != snap.renderer;
     if (!ok) g_cfg_dirty = true;
     if (menu && ok && g_committed_menu) {
         // 较早的写入成功后，较新的编辑仍保持预览状态。
@@ -824,6 +827,9 @@ bool HostConfigStore::FlushPendingSave() {
         g_menu_failed = !ok;
         g_menu_result = ok ? MenuSaveResult::Saved : MenuSaveResult::Failed;
     }
+    lock.unlock();
+    writer.unlock();
+    if (rendererChanged) ModRegistry::Instance().NotifyHostRendererSaved();
     return ok;
 }
 
