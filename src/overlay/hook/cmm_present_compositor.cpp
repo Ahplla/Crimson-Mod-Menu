@@ -255,7 +255,7 @@ void PresentBackend::ReleaseGpuResourcesInternal(bool waitForGpu, bool preserveG
     m_boundColorSpace.store(-1, std::memory_order_release);
     // 保留链时不同步释放 D2D 目标，重绑后继续复用，避免重新创建设备与解码全部图集
     // With a preserved chain the D2D target is not released here; the rebind keeps using it instead of recreating devices and decoding every atlas
-    const bool keepGpuD2d = preserveGpuD2d && m_gpuOverlayActive && m_gpuD2dTarget;
+    const bool keepGpuD2d = preserveGpuD2d && m_gpuOverlayActive && m_gpuD2dTarget && !m_gpuD2dTargetInvalid;
     if (!keepGpuD2d) ReleaseGpuD2dTarget();
     ReleaseSoftwareDib();
 
@@ -272,7 +272,10 @@ void PresentBackend::ReleaseGpuResourcesInternal(bool waitForGpu, bool preserveG
     SafeRelease(&m_sceneTex);
     // 保留链时共享叠加层纹理属于 D2D 链，跨重绑继续使用；场景纹理始终按当前格式重建
     // With a preserved chain the shared overlay texture belongs to the D2D chain and survives the rebind; the scene texture is always rebuilt for the current format
-    if (!keepGpuD2d) SafeRelease(&m_overlayTex);
+    if (!keepGpuD2d || m_gpuStagingMode) {
+        SafeRelease(&m_overlayTex);
+        m_overlayTexUploadedGeneration = 0;
+    }
     SafeRelease(&m_srvHeap);
     SafeRelease(&m_psoOverwrite);
     SafeRelease(&m_psoBlend);
@@ -391,6 +394,23 @@ void PresentBackend::PrewarmSharedResources() {
     SafeRelease(&ps);
 }
 
+// 按行距拷贝像素缓冲：源行距与目标行距一致时合并为单次整块拷贝，减少循环调用开销
+// Copy pixel rows between buffers: coalesce into a single memcpy when source and destination pitches match
+static void CopyImageRows(std::uint8_t* dst, std::size_t dstPitch,
+                          const std::uint8_t* src, std::size_t srcPitch,
+                          std::size_t rowBytes, UINT height) noexcept {
+    if (!dst || !src || rowBytes == 0 || height == 0) return;
+    if (dstPitch == srcPitch && dstPitch == rowBytes) {
+        std::memcpy(dst, src, static_cast<std::size_t>(height) * rowBytes);
+        return;
+    }
+    for (UINT row = 0; row < height; ++row) {
+        std::memcpy(dst + static_cast<std::size_t>(row) * dstPitch,
+                    src + static_cast<std::size_t>(row) * srcPitch,
+                    rowBytes);
+    }
+}
+
 static DXGI_COLOR_SPACE_TYPE EffectiveColorSpace(DXGI_FORMAT fmt, DXGI_COLOR_SPACE_TYPE hintedColorSpace,
                                                  bool colorSpaceHintValid) {
     // 默认 SDR sRGB；优先采用钩子探测到的受支持颜色空间，其次按缓冲格式推断
@@ -448,6 +468,7 @@ void PresentBackend::ConfigureColorSpace(DXGI_FORMAT fmt, HWND wnd,
 // 释放硬件 GPU D2D 渲染目标及其独立 D3D11 设备/共享纹理，并复位启用标志
 // Release the hardware GPU D2D target together with its dedicated D3D11 device/shared texture, and reset the active flags
 void PresentBackend::ReleaseGpuD2dTarget() {
+    m_gpuD2dTargetInvalid = false;
     if (m_gpuD2dTarget) {
         OverlayRenderer::Instance().Release();
         SafeRelease(&m_gpuD2dTarget);
@@ -457,16 +478,67 @@ void PresentBackend::ReleaseGpuD2dTarget() {
     SafeRelease(&m_gpuFence12);
     m_gpuFenceValue = m_gpuWriteDone = m_gpuReadDone = 0;
     SafeRelease(&m_gpuD3d11Tex);
-    // 共享纹理接管前，m_overlayTex 仍是软件路径的上传目标。
-    // Until the shared texture takes over, the software path owns the upload destination.
-    if (m_gpuOverlayActive) {
+    for (auto& staging : m_gpuStagingTex) SafeRelease(&staging);
+    m_gpuStagingPending = {};
+    m_gpuStagingIndex = 0;
+    m_gpuStagingPixels.clear();
+    m_uploadGeneration = 0;
+    m_overlayTexUploadedGeneration = 0;
+    // 共享纹理接管前，m_overlayTex 仍是上传目标；Staging 回读模式同样由 D3D12 上传目标接管。
+    // Until the shared texture takes over, the upload path owns m_overlayTex; staging readback mode also keeps it.
+    if (m_gpuOverlayActive && !m_gpuStagingMode) {
         SafeRelease(&m_overlayTex);
         m_overlayTexState = D3D12_RESOURCE_STATE_COMMON;
     }
+    m_gpuStagingMode = false;
     SafeRelease(&m_gpuD3d11Ctx);
     SafeRelease(&m_gpuD3d11Device);
     m_gpuOverlayActive = false;
     m_gpuOverlayAttempted = false;
+}
+
+// 为 D3D11 交换链初始化同设备硬件 GPU D2D 目标：失败时把 overlay 纹理切回 DYNAMIC 并回退软件 DIB
+// Initialize a same-device hardware GPU D2D target for a D3D11 swap chain; recreate overlay as DYNAMIC and fall back to software DIB on failure
+bool PresentBackend::EnsureD3D11GpuD2dTarget(HMODULE selfModule) {
+    if (m_gpuOverlayActive && m_gpuD2dTarget) return true;
+    if (m_isD3D12 || !m_d3d11Device || !m_d3d11OverlayTex || m_width == 0 || m_height == 0) return false;
+    if (m_gpuOverlayAttempted) return false;
+    m_gpuOverlayAttempted = true;
+    if (!EnsureSharedFactories()) return false;
+
+    IDXGISurface* dxgiSurface = nullptr;
+    HRESULT hr = m_d3d11OverlayTex->QueryInterface(__uuidof(IDXGISurface), reinterpret_cast<void**>(&dxgiSurface));
+    if (SUCCEEDED(hr) && dxgiSurface) {
+        const D2D1_RENDER_TARGET_PROPERTIES props = D2D1::RenderTargetProperties(
+            D2D1_RENDER_TARGET_TYPE_HARDWARE,
+            D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
+            96.0f, 96.0f);
+        hr = m_d2dFactory->CreateDxgiSurfaceRenderTarget(dxgiSurface, &props, &m_gpuD2dTarget);
+        dxgiSurface->Release();
+    }
+    if (SUCCEEDED(hr) && m_gpuD2dTarget) {
+        m_gpuD2dTarget->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        m_gpuD2dTarget->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+        OverlayRenderer::Instance().Initialize(m_gpuD2dTarget, m_dwriteFactory, selfModule);
+        m_gpuOverlayActive = true;
+        LogInfo("D3D11 GPU D2D overlay target initialized (%ux%u)", m_width, m_height);
+        return true;
+    }
+
+    SafeRelease(&m_gpuD2dTarget);
+    // 设备缺少 BGRA_SUPPORT 时重建为 DYNAMIC CPU 可写纹理，交由软件 DIB 路径填充
+    // When the device lacks BGRA_SUPPORT, recreate the overlay texture as DYNAMIC CPU-writable for software DIB fallback
+    SafeRelease(&m_d3d11OverlaySrv);
+    SafeRelease(&m_d3d11OverlayTex);
+    D3D11_TEXTURE2D_DESC td{};
+    td.Width = m_width; td.Height = m_height; td.MipLevels = 1; td.ArraySize = 1;
+    td.Format = DXGI_FORMAT_B8G8R8A8_UNORM; td.SampleDesc.Count = 1;
+    td.Usage = D3D11_USAGE_DYNAMIC; td.BindFlags = D3D11_BIND_SHADER_RESOURCE; td.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+    if (SUCCEEDED(m_d3d11Device->CreateTexture2D(&td, nullptr, &m_d3d11OverlayTex)) && m_d3d11OverlayTex) {
+        m_d3d11Device->CreateShaderResourceView(m_d3d11OverlayTex, nullptr, &m_d3d11OverlaySrv);
+    }
+    LogWarn("D3D11 GPU D2D init skipped (hr=0x%08X); falling back to software DIB", static_cast<unsigned>(hr));
+    return false;
 }
 
 // 尝试初始化硬件 GPU D2D 渲染目标：独立 D3D11 设备渲染到共享纹理，D3D12 侧直接采样合成
@@ -507,21 +579,30 @@ bool PresentBackend::EnsureGpuD2dTarget(HMODULE selfModule) {
         }
         factory->Release();
     }
-    if (!matchedAdapter) {
-        LogWarn("GPU D2D init skipped: matching DXGI adapter not found; falling back to software DIB");
-        return false;
-    }
-
-    // 在匹配到的适配器上创建设备级 D3D11 设备（BGRA 支持供 D2D 使用），特性级别优先 11_1
-    // Create a device-level D3D11 device on the matched adapter (BGRA support for D2D), preferring feature level 11_1
+    // 在匹配到的适配器上创建设备级 D3D11 设备（BGRA 支持供 D2D 使用），特性级别优先 11_1；
+    // 若跨层 LUID 未命中（如 Proton），回退到默认硬件适配器供异步 Staging 回读路径使用
+    // Create a device-level D3D11 device on the matched adapter (BGRA support for D2D), preferring feature level 11_1;
+    // if LUID matching fails (e.g. Proton), fall back to the default hardware adapter for async staging readback
     static constexpr D3D_FEATURE_LEVEL kLevels[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0 };
     D3D_FEATURE_LEVEL gotLevel = D3D_FEATURE_LEVEL_11_0;
-    HRESULT hr = D3D11CreateDevice(
-        matchedAdapter, D3D_DRIVER_TYPE_UNKNOWN, nullptr,
-        D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-        kLevels, 2, D3D11_SDK_VERSION,
-        &m_gpuD3d11Device, &gotLevel, &m_gpuD3d11Ctx);
-    matchedAdapter->Release();
+    HRESULT hr = E_FAIL;
+    if (matchedAdapter) {
+        hr = D3D11CreateDevice(
+            matchedAdapter, D3D_DRIVER_TYPE_UNKNOWN, nullptr,
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            kLevels, 2, D3D11_SDK_VERSION,
+            &m_gpuD3d11Device, &gotLevel, &m_gpuD3d11Ctx);
+        matchedAdapter->Release();
+        matchedAdapter = nullptr;
+    }
+    bool allowSharedHandle = SUCCEEDED(hr) && m_gpuD3d11Device && m_gpuD3d11Ctx;
+    if (!allowSharedHandle) {
+        hr = D3D11CreateDevice(
+            nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            kLevels, 2, D3D11_SDK_VERSION,
+            &m_gpuD3d11Device, &gotLevel, &m_gpuD3d11Ctx);
+    }
     if (FAILED(hr) || !m_gpuD3d11Device || !m_gpuD3d11Ctx) {
         LogWarn("GPU D2D init skipped: D3D11CreateDevice failed (hr=0x%08X); falling back to software DIB",
                 static_cast<unsigned>(hr));
@@ -539,48 +620,69 @@ bool PresentBackend::EnsureGpuD2dTarget(HMODULE selfModule) {
     td.SampleDesc.Count = 1;
     td.Usage = D3D11_USAGE_DEFAULT;
     td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
-    // NT 共享句柄标志：纹理可跨 D3D11/D3D12 设备共享
-    // NT shared-handle flags: the texture can be shared across the D3D11 and D3D12 devices
-    td.MiscFlags = D3D11_RESOURCE_MISC_SHARED_NTHANDLE | D3D11_RESOURCE_MISC_SHARED;
-    hr = m_gpuD3d11Device->CreateTexture2D(&td, nullptr, &m_gpuD3d11Tex);
-    if (FAILED(hr) || !m_gpuD3d11Tex) {
-        LogWarn("GPU D2D init skipped: CreateTexture2D shared failed (hr=0x%08X)", static_cast<unsigned>(hr));
-        ReleaseGpuD2dTarget();
-        m_gpuOverlayAttempted = true;
-        return false;
-    }
-
-    IDXGIResource1* dxgiRes = nullptr;
-    HANDLE sharedHandle = nullptr;
-    if (SUCCEEDED(m_gpuD3d11Tex->QueryInterface(__uuidof(IDXGIResource1), reinterpret_cast<void**>(&dxgiRes))) && dxgiRes) {
-        hr = dxgiRes->CreateSharedHandle(nullptr, GENERIC_ALL, nullptr, &sharedHandle);
-        dxgiRes->Release();
-    } else {
-        hr = E_NOINTERFACE;
-    }
-    if (FAILED(hr) || !sharedHandle) {
-        LogWarn("GPU D2D init skipped: CreateSharedHandle failed (hr=0x%08X)", static_cast<unsigned>(hr));
-        ReleaseGpuD2dTarget();
-        m_gpuOverlayAttempted = true;
-        return false;
-    }
-
-    // 在 D3D12 设备上打开同一共享句柄，得到可在合成命令中采样的 D3D12 纹理
-    // Open the same shared handle on the D3D12 device to obtain the texture sampled by the composite pass
     ID3D12Resource* sharedD3d12Tex = nullptr;
-    hr = m_d3d12Device->OpenSharedHandle(sharedHandle, __uuidof(ID3D12Resource), reinterpret_cast<void**>(&sharedD3d12Tex));
-    CloseHandle(sharedHandle);
-    if (FAILED(hr) || !sharedD3d12Tex) {
-        LogWarn("GPU D2D init skipped: D3D12 OpenSharedHandle failed (hr=0x%08X)", static_cast<unsigned>(hr));
-        ReleaseGpuD2dTarget();
-        m_gpuOverlayAttempted = true;
-        return false;
+    if (allowSharedHandle) {
+        // NT 共享句柄标志：纹理可跨 D3D11/D3D12 设备共享
+        // NT shared-handle flags: the texture can be shared across the D3D11 and D3D12 devices
+        td.MiscFlags = D3D11_RESOURCE_MISC_SHARED_NTHANDLE | D3D11_RESOURCE_MISC_SHARED;
+        hr = m_gpuD3d11Device->CreateTexture2D(&td, nullptr, &m_gpuD3d11Tex);
+        if (SUCCEEDED(hr) && m_gpuD3d11Tex) {
+            IDXGIResource1* dxgiRes = nullptr;
+            HANDLE sharedHandle = nullptr;
+            if (SUCCEEDED(m_gpuD3d11Tex->QueryInterface(__uuidof(IDXGIResource1), reinterpret_cast<void**>(&dxgiRes))) && dxgiRes) {
+                hr = dxgiRes->CreateSharedHandle(nullptr, GENERIC_ALL, nullptr, &sharedHandle);
+                dxgiRes->Release();
+            } else {
+                hr = E_NOINTERFACE;
+            }
+            if (SUCCEEDED(hr) && sharedHandle) {
+                hr = m_d3d12Device->OpenSharedHandle(sharedHandle, __uuidof(ID3D12Resource), reinterpret_cast<void**>(&sharedD3d12Tex));
+                CloseHandle(sharedHandle);
+            }
+        }
+        if (FAILED(hr) || !sharedD3d12Tex) {
+            LogWarn("GPU D2D shared texture unavailable (hr=0x%08X); trying D3D11 async staging readback",
+                    static_cast<unsigned>(hr));
+            SafeRelease(&sharedD3d12Tex);
+            SafeRelease(&m_gpuD3d11Tex);
+        }
+    }
+
+    // 共享纹理不可用时（例如 Linux Proton 下 DXVK 与 VKD3D-Proton），改用非共享 D3D11 纹理 + 双缓冲 Staging 异步回读
+    // When shared textures are unavailable (e.g. DXVK and VKD3D-Proton on Linux Proton), use a non-shared D3D11 texture with double-buffered async staging readback
+    if (!sharedD3d12Tex) {
+        td.MiscFlags = 0;
+        hr = m_gpuD3d11Device->CreateTexture2D(&td, nullptr, &m_gpuD3d11Tex);
+        if (FAILED(hr) || !m_gpuD3d11Tex) {
+            LogWarn("GPU D2D init skipped: CreateTexture2D failed (hr=0x%08X)", static_cast<unsigned>(hr));
+            ReleaseGpuD2dTarget();
+            m_gpuOverlayAttempted = true;
+            return false;
+        }
+        D3D11_TEXTURE2D_DESC sd = td;
+        sd.Usage = D3D11_USAGE_STAGING;
+        sd.BindFlags = 0;
+        sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        for (auto& staging : m_gpuStagingTex) {
+            hr = m_gpuD3d11Device->CreateTexture2D(&sd, nullptr, &staging);
+            if (FAILED(hr) || !staging) break;
+        }
+        if (FAILED(hr) || !m_gpuStagingTex[0] || !m_gpuStagingTex[1]) {
+            LogWarn("GPU D2D staging init skipped (hr=0x%08X)", static_cast<unsigned>(hr));
+            ReleaseGpuD2dTarget();
+            m_gpuOverlayAttempted = true;
+            return false;
+        }
+        m_gpuStagingMode = true;
+        m_gpuStagingIndex = 0;
+        m_gpuStagingPending = {};
+        m_gpuStagingPixels.assign(static_cast<std::size_t>(m_width) * m_height * 4u, 0);
     }
 
     IDXGISurface* dxgiSurface = nullptr;
     hr = m_gpuD3d11Tex->QueryInterface(__uuidof(IDXGISurface), reinterpret_cast<void**>(&dxgiSurface));
     if (FAILED(hr) || !dxgiSurface) {
-        sharedD3d12Tex->Release();
+        SafeRelease(&sharedD3d12Tex);
         ReleaseGpuD2dTarget();
         m_gpuOverlayAttempted = true;
         return false;
@@ -596,42 +698,46 @@ bool PresentBackend::EnsureGpuD2dTarget(HMODULE selfModule) {
     dxgiSurface->Release();
     if (FAILED(hr) || !m_gpuD2dTarget) {
         LogWarn("GPU D2D init skipped: CreateDxgiSurfaceRenderTarget failed (hr=0x%08X)", static_cast<unsigned>(hr));
-        sharedD3d12Tex->Release();
+        SafeRelease(&sharedD3d12Tex);
         ReleaseGpuD2dTarget();
         m_gpuOverlayAttempted = true;
         return false;
     }
 
-    // D3D11/12 共享 fence：绘制完成后允许合成，合成完成后才允许下一帧覆盖纹理。
-    // Shared D3D11/12 fence: allow composition after drawing and the next texture write only after composition completes.
-    ID3D11Device5* device5 = nullptr;
-    HANDLE fenceHandle = nullptr;
-    hr = m_gpuD3d11Device->QueryInterface(IID_PPV_ARGS(&device5));
-    if (SUCCEEDED(hr)) hr = m_gpuD3d11Ctx->QueryInterface(IID_PPV_ARGS(&m_gpuContext4));
-    if (SUCCEEDED(hr)) hr = m_d3d12Device->CreateFence(0, D3D12_FENCE_FLAG_SHARED, IID_PPV_ARGS(&m_gpuFence12));
-    if (SUCCEEDED(hr)) hr = m_d3d12Device->CreateSharedHandle(m_gpuFence12, nullptr, GENERIC_ALL, nullptr, &fenceHandle);
-    if (SUCCEEDED(hr)) hr = device5->OpenSharedFence(fenceHandle, IID_PPV_ARGS(&m_gpuFence11));
-    if (fenceHandle) CloseHandle(fenceHandle);
-    SafeRelease(&device5);
-    if (FAILED(hr)) {
-        LogWarn("GPU D2D shared fence initialization failed (hr=0x%08X)", static_cast<unsigned>(hr));
-        sharedD3d12Tex->Release();
-        ReleaseGpuD2dTarget();
-        m_gpuOverlayAttempted = true;
-        return false;
-    }
+    if (sharedD3d12Tex) {
+        // D3D11/12 共享 fence：绘制完成后允许合成，合成完成后才允许下一帧覆盖纹理；
+        // 若跨层不支持共享 fence（如 Wine/Proton），保留零拷贝共享纹理并退化为 Flush 同步。
+        // Shared D3D11/12 fence: allow composition after drawing and next write after composition;
+        // if shared fences are unsupported (e.g. Wine/Proton), keep the zero-copy shared texture with Flush sync.
+        ID3D11Device5* device5 = nullptr;
+        HANDLE fenceHandle = nullptr;
+        HRESULT fenceHr = m_gpuD3d11Device->QueryInterface(IID_PPV_ARGS(&device5));
+        if (SUCCEEDED(fenceHr)) fenceHr = m_gpuD3d11Ctx->QueryInterface(IID_PPV_ARGS(&m_gpuContext4));
+        if (SUCCEEDED(fenceHr)) fenceHr = m_d3d12Device->CreateFence(0, D3D12_FENCE_FLAG_SHARED, IID_PPV_ARGS(&m_gpuFence12));
+        if (SUCCEEDED(fenceHr)) fenceHr = m_d3d12Device->CreateSharedHandle(m_gpuFence12, nullptr, GENERIC_ALL, nullptr, &fenceHandle);
+        if (SUCCEEDED(fenceHr)) fenceHr = device5->OpenSharedFence(fenceHandle, IID_PPV_ARGS(&m_gpuFence11));
+        if (fenceHandle) CloseHandle(fenceHandle);
+        SafeRelease(&device5);
+        if (FAILED(fenceHr)) {
+            SafeRelease(&m_gpuContext4);
+            SafeRelease(&m_gpuFence11);
+            SafeRelease(&m_gpuFence12);
+            LogWarn("GPU D2D shared fence unavailable (hr=0x%08X); using Flush sync with shared texture",
+                    static_cast<unsigned>(fenceHr));
+        }
 
-    // 接管共享纹理作为 D3D12 overlay 纹理，并在 SRV 堆首槽创建着色器资源视图
-    // Take ownership of the shared texture as the D3D12 overlay texture and create its SRV in slot 0 of the SRV heap
-    SafeRelease(&m_overlayTex);
-    m_overlayTex = sharedD3d12Tex;
-    m_overlayTexState = D3D12_RESOURCE_STATE_COMMON;
-    D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
-    srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-    srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-    srv.Texture2D.MipLevels = 1;
-    srv.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
-    m_d3d12Device->CreateShaderResourceView(m_overlayTex, &srv, m_srvHeap->GetCPUDescriptorHandleForHeapStart());
+        // 接管共享纹理作为 D3D12 overlay 纹理，并在 SRV 堆首槽创建着色器资源视图
+        // Take ownership of the shared texture as the D3D12 overlay texture and create its SRV in slot 0 of the SRV heap
+        SafeRelease(&m_overlayTex);
+        m_overlayTex = sharedD3d12Tex;
+        m_overlayTexState = D3D12_RESOURCE_STATE_COMMON;
+        D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
+        srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        srv.Texture2D.MipLevels = 1;
+        srv.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        m_d3d12Device->CreateShaderResourceView(m_overlayTex, &srv, m_srvHeap->GetCPUDescriptorHandleForHeapStart());
+    }
 
     m_gpuD2dTarget->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
     m_gpuD2dTarget->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
@@ -644,7 +750,8 @@ bool PresentBackend::EnsureGpuD2dTarget(HMODULE selfModule) {
     m_gpuD2dWidth = m_width;
     m_gpuD2dHeight = m_height;
     m_gpuD2dFormat = m_format;
-    LogInfo("GPU D2D overlay target initialized (hardware D3D11 shared texture -> D3D12 %ux%u); init_ms=%llu",
+    LogInfo("GPU D2D overlay target initialized (%s -> D3D12 %ux%u); init_ms=%llu",
+            m_gpuStagingMode ? "hardware D3D11 + async staging" : "hardware D3D11 shared texture",
             m_width, m_height, static_cast<unsigned long long>(GetTickCount64() - initStartTick));
     return true;
 }
@@ -918,31 +1025,15 @@ bool PresentBackend::BindD3D12(IDXGISwapChain* swapChain, ID3D12CommandQueue* di
     srv1.ptr += m_srvStride;
     m_d3d12Device->CreateShaderResourceView(m_sceneTex, &srv, srv1);
 
-    // 4. 逐帧命令分配器、命令列表、上传缓冲区与 Fence
-    // 4. Per-frame command allocators, command lists, upload buffers and the fence
+    // 4. 逐帧命令分配器、命令列表与 Fence；实际上传时再分配缓冲区。
+    // 4. Per-frame command allocators, command lists and fence. Allocate upload buffers on demand.
     // 上传行距按 D3D12_TEXTURE_DATA_PITCH_ALIGNMENT（256 字节）向上对齐
     // The upload row pitch is rounded up to D3D12_TEXTURE_DATA_PITCH_ALIGNMENT (256 bytes)
     m_uploadRowPitch = (m_width * 4u + D3D12_TEXTURE_DATA_PITCH_ALIGNMENT - 1u) & ~(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT - 1u);
-    const UINT64 uploadBytes = static_cast<UINT64>(m_uploadRowPitch) * m_height;
-    D3D12_HEAP_PROPERTIES upHeap{};
-    upHeap.Type = D3D12_HEAP_TYPE_UPLOAD;
-    D3D12_RESOURCE_DESC upDesc{};
-    upDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-    upDesc.Width = uploadBytes;
-    upDesc.Height = 1;
-    upDesc.DepthOrArraySize = 1;
-    upDesc.MipLevels = 1;
-    upDesc.SampleDesc.Count = 1;
-    upDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-
-    // 每个帧槽一套 allocator + command list + 持久映射的上传缓冲，命令列表创建后立即 Close 待复用
-    // Each frame slot gets one allocator + command list + persistently mapped upload buffer; the list is closed right after creation, ready for Reset
     for (std::size_t i = 0; i < kFrameSlots; ++i) {
         if (FAILED(m_d3d12Device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, __uuidof(ID3D12CommandAllocator), reinterpret_cast<void**>(&m_allocators[i]))) ||
             FAILED(m_d3d12Device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, m_allocators[i], nullptr, __uuidof(ID3D12GraphicsCommandList), reinterpret_cast<void**>(&m_cmdLists[i]))) ||
-            FAILED(m_cmdLists[i]->Close()) ||
-            FAILED(m_d3d12Device->CreateCommittedResource(&upHeap, D3D12_HEAP_FLAG_NONE, &upDesc, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, __uuidof(ID3D12Resource), reinterpret_cast<void**>(&m_uploadBuffers[i]))) ||
-            FAILED(m_uploadBuffers[i]->Map(0, nullptr, reinterpret_cast<void**>(&m_uploadMapped[i])))) {
+            FAILED(m_cmdLists[i]->Close())) {
             ReleaseGpuResources(false);
             return false;
         }
@@ -961,6 +1052,31 @@ bool PresentBackend::BindD3D12(IDXGISwapChain* swapChain, ID3D12CommandQueue* di
     LogInfo("Present backend bound (D3D12): %ux%u buffers=%u format=%u hdr_mode=%.0f white=%.1f; bind_ms=%llu; gpu_d2d_reused=%d",
             m_width, m_height, m_bufferCount, static_cast<unsigned>(m_format), m_colorMode.load(), m_sdrWhiteNits.load(),
             static_cast<unsigned long long>(GetTickCount64() - bindStartTick), reuseGpuD2d ? 1 : 0);
+    return true;
+}
+
+bool PresentBackend::EnsureD3D12UploadBuffer(std::size_t slot) {
+    if (m_uploadMapped[slot]) return true;
+    D3D12_HEAP_PROPERTIES heap{};
+    heap.Type = D3D12_HEAP_TYPE_UPLOAD;
+    D3D12_RESOURCE_DESC desc{};
+    desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    desc.Width = static_cast<UINT64>(m_uploadRowPitch) * m_height;
+    desc.Height = 1;
+    desc.DepthOrArraySize = 1;
+    desc.MipLevels = 1;
+    desc.SampleDesc.Count = 1;
+    desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    auto& buffer = m_uploadBuffers[slot];
+    if (FAILED(m_d3d12Device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+                                                      D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&buffer)))) {
+        return false;
+    }
+    const D3D12_RANGE readRange{0, 0};
+    if (FAILED(buffer->Map(0, &readRange, reinterpret_cast<void**>(&m_uploadMapped[slot])))) {
+        SafeRelease(&buffer);
+        return false;
+    }
     return true;
 }
 
@@ -1043,12 +1159,12 @@ bool PresentBackend::BindD3D11(IDXGISwapChain* swapChain,
     D3D11_BUFFER_DESC cbDesc{ 16, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0 };
     if (SUCCEEDED(hr)) hr = m_d3d11Device->CreateBuffer(&cbDesc, nullptr, &m_d3d11Cb);
 
-    // overlay 纹理：动态用法 + CPU 写，每帧由软件 DIB 内容拷贝填充
-    // Overlay texture: dynamic usage with CPU write, filled from the software DIB each frame
+    // overlay 纹理：优先创建 DEFAULT + RENDER_TARGET + SHADER_RESOURCE 供硬件 D2D 直绘，失败时由 EnsureD3D11GpuD2dTarget 切回 DYNAMIC
+    // Overlay texture: prefer DEFAULT + RENDER_TARGET + SHADER_RESOURCE for direct hardware D2D; EnsureD3D11GpuD2dTarget falls back to DYNAMIC if needed
     D3D11_TEXTURE2D_DESC td{};
     td.Width = m_width; td.Height = m_height; td.MipLevels = 1; td.ArraySize = 1;
     td.Format = DXGI_FORMAT_B8G8R8A8_UNORM; td.SampleDesc.Count = 1;
-    td.Usage = D3D11_USAGE_DYNAMIC; td.BindFlags = D3D11_BIND_SHADER_RESOURCE; td.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+    td.Usage = D3D11_USAGE_DEFAULT; td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
     if (SUCCEEDED(hr)) hr = m_d3d11Device->CreateTexture2D(&td, nullptr, &m_d3d11OverlayTex);
     if (SUCCEEDED(hr)) hr = m_d3d11Device->CreateShaderResourceView(m_d3d11OverlayTex, nullptr, &m_d3d11OverlaySrv);
 
@@ -1159,14 +1275,15 @@ bool PresentBackend::SubmitD3D12(IDXGISwapChain* swapChain, ID3D12CommandQueue* 
     if (FAILED(swapChain->GetBuffer(bbIndex, __uuidof(ID3D12Resource), reinterpret_cast<void**>(&bbRef.p))) || !bbRef.p)
         return false;
 
-    // 软件 DIB 路径：把 DIB 像素逐行拷进持久映射的上传缓冲（行距按 256 字节对齐）
-    // Software DIB path: copy the DIB pixels row by row into the persistently mapped upload buffer (rows pitched to 256-byte alignment)
-    if (!m_gpuOverlayActive) {
-        for (UINT row = 0; row < m_height; ++row) {
-            std::memcpy(m_uploadMapped[slot] + static_cast<std::size_t>(row) * m_uploadRowPitch,
-                        m_dibPixels + static_cast<std::size_t>(row) * m_dibStride,
-                        m_dibStride);
-        }
+    const bool useSharedTex = m_gpuOverlayActive && !m_gpuStagingMode;
+    const bool needsUpload = !useSharedTex && (m_uploadGeneration == 0 || m_overlayTexUploadedGeneration != m_uploadGeneration);
+    // 上传路径（软件 DIB 或 D3D11 异步 Staging 回读）：仅在像素代次变化时拷贝到上传缓冲（行距按 256 字节对齐）
+    // Upload path (software DIB or D3D11 async staging readback): copy to upload buffer only when the pixel generation changed (256-byte pitched rows)
+    if (needsUpload) {
+        const std::uint8_t* srcPixels = m_gpuStagingMode ? m_gpuStagingPixels.data() : m_dibPixels;
+        const UINT srcStride = m_gpuStagingMode ? (m_width * 4u) : m_dibStride;
+        if (!srcPixels || !EnsureD3D12UploadBuffer(slot)) return false;
+        CopyImageRows(m_uploadMapped[slot], m_uploadRowPitch, srcPixels, srcStride, srcStride, m_height);
     }
 
     auto* alloc = m_allocators[slot];
@@ -1183,7 +1300,7 @@ bool PresentBackend::SubmitD3D12(IDXGISwapChain* swapChain, ID3D12CommandQueue* 
         list->ResourceBarrier(1, &b);
     };
 
-    if (!m_gpuOverlayActive) {
+    if (needsUpload) {
         barrier(m_overlayTex, m_overlayTexState, D3D12_RESOURCE_STATE_COPY_DEST);
         D3D12_TEXTURE_COPY_LOCATION srcLoc{};
         srcLoc.pResource = m_uploadBuffers[slot];
@@ -1196,6 +1313,7 @@ bool PresentBackend::SubmitD3D12(IDXGISwapChain* swapChain, ID3D12CommandQueue* 
         list->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, nullptr);
         barrier(m_overlayTex, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
         m_overlayTexState = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+        m_overlayTexUploadedGeneration = m_uploadGeneration;
     } else {
         barrier(m_overlayTex, m_overlayTexState, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
         m_overlayTexState = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
@@ -1249,7 +1367,7 @@ bool PresentBackend::SubmitD3D12(IDXGISwapChain* swapChain, ID3D12CommandQueue* 
     // Fullscreen triangle without a vertex buffer (the 3 vertices are generated from SV_VertexID in the VS)
     list->DrawInstanced(3, 1, 0, 0);
 
-    if (m_gpuOverlayActive) {
+    if (useSharedTex) {
         barrier(m_overlayTex, m_overlayTexState, D3D12_RESOURCE_STATE_COMMON);
         m_overlayTexState = D3D12_RESOURCE_STATE_COMMON;
     }
@@ -1260,7 +1378,7 @@ bool PresentBackend::SubmitD3D12(IDXGISwapChain* swapChain, ID3D12CommandQueue* 
     // The previous queue's completion signal protects the shared overlay, scene texture and command slots.
     if (FAILED(list->Close()) ||
         (queueChanged && completed < m_nextFenceValue && FAILED(activeQueue->Wait(m_fence, m_nextFenceValue))) ||
-        (m_gpuOverlayActive && FAILED(activeQueue->Wait(m_gpuFence12, m_gpuWriteDone)))) {
+        (useSharedTex && m_gpuFence12 && FAILED(activeQueue->Wait(m_gpuFence12, m_gpuWriteDone)))) {
         m_gpuSubmitFailed.store(true, std::memory_order_release);
         return false;
     }
@@ -1274,7 +1392,7 @@ bool PresentBackend::SubmitD3D12(IDXGISwapChain* swapChain, ID3D12CommandQueue* 
     }
 
     HRESULT readSignal = S_OK;
-    if (m_gpuOverlayActive) {
+    if (useSharedTex && m_gpuFence12) {
         const auto readDone = ++m_gpuFenceValue;
         readSignal = activeQueue->Signal(m_gpuFence12, readDone);
         if (SUCCEEDED(readSignal)) m_gpuReadDone = readDone;
@@ -1329,19 +1447,19 @@ bool PresentBackend::SubmitD3D11(IDXGISwapChain* swapChain) {
     } restore{m_d3d11StateCtx};
     if (m_d3d11StateCtx) m_d3d11StateCtx->SwapDeviceContextState(m_d3d11PrivateState, &restore.previous);
 
-    // WRITE_DISCARD 映射动态纹理，逐行拷贝 DIB 像素（注意目标行距是 mapped.RowPitch）
-    // Map the dynamic texture with WRITE_DISCARD and copy the DIB row by row (note the destination pitch is mapped.RowPitch)
-    D3D11_MAPPED_SUBRESOURCE mapped{};
-    if (FAILED(m_d3d11DrawCtx->Map(m_d3d11OverlayTex, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
-        rtv->Release();
-        bb->Release();
-        return false;
+    // 仅软件 DIB 回退路径需要把 CPU 像素拷入动态纹理；硬件 D3D11 D2D 路径已直接绘制到 m_d3d11OverlayTex
+    // Only the software DIB fallback copies CPU pixels into the dynamic texture; hardware D3D11 D2D draws straight into m_d3d11OverlayTex
+    if (!m_gpuOverlayActive) {
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        if (!m_dibPixels || FAILED(m_d3d11DrawCtx->Map(m_d3d11OverlayTex, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
+            rtv->Release();
+            bb->Release();
+            return false;
+        }
+        CopyImageRows(static_cast<std::uint8_t*>(mapped.pData), mapped.RowPitch,
+                      m_dibPixels, m_dibStride, m_dibStride, m_height);
+        m_d3d11DrawCtx->Unmap(m_d3d11OverlayTex, 0);
     }
-    for (UINT row = 0; row < m_height; ++row) {
-        std::memcpy(static_cast<std::uint8_t*>(mapped.pData) + static_cast<std::size_t>(row) * mapped.RowPitch,
-                    m_dibPixels + static_cast<std::size_t>(row) * m_dibStride, m_dibStride);
-    }
-    m_d3d11DrawCtx->Unmap(m_d3d11OverlayTex, 0);
 
     const bool hdrPq = (m_colorMode > 1.5f);
     // HDR PQ：先把后台缓冲拷进场景纹理，着色器内完成 PQ 合成后覆盖写回
@@ -1434,16 +1552,18 @@ PresentBackend::FrameResult PresentBackend::RenderOverlayOnly(
     if (!m_bound || !renderCb || IsGpuSubmitFailed()) return res;
 
     ID2D1RenderTarget* activeTarget = nullptr;
-    // D3D12 路径优先尝试硬件 GPU D2D 目标；失败或非 D3D12 时回退软件 DIB
-    // The D3D12 path tries the hardware GPU D2D target first; otherwise fall back to the software DIB
-    if (m_isD3D12 && EnsureGpuD2dTarget(selfModule)) {
+    // 优先使用硬件 GPU D2D 目标（D3D12 走共享纹理或异步 Staging 回读，D3D11 直接绘制到交换链同设备纹理）；失败时回退软件 DIB
+    // Prefer the hardware GPU D2D target (shared texture or async staging on D3D12, direct same-device texture on D3D11); fall back to software DIB on failure
+    const bool gpuReady = m_isD3D12 ? EnsureGpuD2dTarget(selfModule) : EnsureD3D11GpuD2dTarget(selfModule);
+    if (gpuReady) {
         activeTarget = m_gpuD2dTarget;
     } else {
         if (!EnsureSoftwareDib(selfModule)) return res;
         activeTarget = m_d2dTarget;
     }
 
-    if (m_gpuOverlayActive && FAILED(m_gpuContext4->Wait(m_gpuFence11, m_gpuReadDone))) {
+    if (m_gpuOverlayActive && !m_gpuStagingMode && m_gpuContext4 && m_gpuFence11 &&
+        FAILED(m_gpuContext4->Wait(m_gpuFence11, m_gpuReadDone))) {
         m_gpuSubmitFailed.store(true, std::memory_order_release);
         return res;
     }
@@ -1451,7 +1571,6 @@ PresentBackend::FrameResult PresentBackend::RenderOverlayOnly(
     res.keepOpen = renderCb(activeTarget, static_cast<float>(m_width), static_cast<float>(m_height));
     const HRESULT hr = activeTarget->EndDraw();
 
-    if (!res.keepOpen) return res;
     if (FAILED(hr)) {
         // D2DERR_RECREATE_TARGET：设备丢失等原因导致目标失效，标记重建并释放旧目标
         // D2DERR_RECREATE_TARGET: the target was lost (e.g. device lost); flag a rebuild and release the old target
@@ -1460,6 +1579,7 @@ PresentBackend::FrameResult PresentBackend::RenderOverlayOnly(
             if (m_gpuOverlayActive) {
                 // 在旧命令退出前保留共享资源与描述符，由下一次重绑回收。
                 // Keep shared resources and descriptors until outstanding commands retire on the next rebind.
+                m_gpuD2dTargetInvalid = true;
                 m_gpuSubmitFailed.store(true, std::memory_order_release);
             } else {
                 ReleaseSoftwareDib();
@@ -1467,14 +1587,43 @@ PresentBackend::FrameResult PresentBackend::RenderOverlayOnly(
         }
         return res;
     }
+    if (!res.keepOpen) return res;
 
     if (m_gpuOverlayActive) {
-        m_gpuWriteDone = ++m_gpuFenceValue;
-        if (FAILED(m_gpuContext4->Signal(m_gpuFence11, m_gpuWriteDone))) {
-            m_gpuSubmitFailed.store(true, std::memory_order_release);
-            return res;
+        if (m_gpuStagingMode) {
+            // 异步双缓冲 Staging 回读：先发起本帧拷贝，再无阻塞读取上一帧的 Staging 纹理，避免在 Linux/Proton 下阻塞主线程
+            // Async double-buffered staging readback: queue this frame's copy, then non-blockingly map the previous staging slot to avoid stalling on Linux/Proton
+            const std::size_t writeIdx = m_gpuStagingIndex;
+            const std::size_t readIdx = 1u - writeIdx;
+            m_gpuD3d11Ctx->CopyResource(m_gpuStagingTex[writeIdx], m_gpuD3d11Tex);
+            m_gpuStagingPending[writeIdx] = true;
+            m_gpuStagingIndex = readIdx;
+            if (m_gpuStagingPending[readIdx]) {
+                D3D11_MAPPED_SUBRESOURCE mapped{};
+                const HRESULT mapHr = m_gpuD3d11Ctx->Map(m_gpuStagingTex[readIdx], 0, D3D11_MAP_READ,
+                                                         D3D11_MAP_FLAG_DO_NOT_WAIT, &mapped);
+                if (SUCCEEDED(mapHr) && mapped.pData) {
+                    const std::size_t rowBytes = static_cast<std::size_t>(m_width) * 4u;
+                    CopyImageRows(m_gpuStagingPixels.data(), rowBytes,
+                                  static_cast<const std::uint8_t*>(mapped.pData), mapped.RowPitch,
+                                  rowBytes, m_height);
+                    m_gpuD3d11Ctx->Unmap(m_gpuStagingTex[readIdx], 0);
+                    m_gpuStagingPending[readIdx] = false;
+                    ++m_uploadGeneration;
+                }
+            }
+        } else if (m_isD3D12) {
+            if (m_gpuContext4 && m_gpuFence11) {
+                m_gpuWriteDone = ++m_gpuFenceValue;
+                if (FAILED(m_gpuContext4->Signal(m_gpuFence11, m_gpuWriteDone))) {
+                    m_gpuSubmitFailed.store(true, std::memory_order_release);
+                    return res;
+                }
+            }
+            m_gpuD3d11Ctx->Flush();
         }
-        m_gpuD3d11Ctx->Flush();
+    } else {
+        ++m_uploadGeneration;
     }
 
     res.submitted = true;
@@ -1493,7 +1642,7 @@ PresentBackend::FrameResult PresentBackend::SubmitPreparedOverlay(
         res.swapChainChanged = true;
         return res;
     }
-    if (m_isD3D12 && !m_gpuOverlayActive && !m_dibPixels) return res;
+    if (m_isD3D12 && (!m_gpuOverlayActive || m_gpuStagingMode) && !m_dibPixels && m_gpuStagingPixels.empty()) return res;
     res.submitted = m_isD3D12 ? SubmitD3D12(swapChain, perFrameQueue) : SubmitD3D11(swapChain);
     return res;
 }
