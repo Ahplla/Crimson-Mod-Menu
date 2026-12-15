@@ -181,6 +181,8 @@ std::string FormatKeybindDisplay(const std::string& raw, bool gamepad) {
             return label;
         }
         if (b.code == VK_APPS) return label + "Menu";
+        // GetKeyNameTextW cannot distinguish Pause (E1 1D) from right Ctrl (E0 1D) here.
+        if (b.code == VK_PAUSE) return label + crimson::binding_detail::KeyName(b.code);
         wchar_t keyName[80]{};
         // 虚拟键码 -> 扩展扫描码，供 GetKeyNameTextW 取本地化键名
         // Virtual-key code -> extended scan code, for GetKeyNameTextW to fetch the localized key name
