@@ -1,12 +1,14 @@
 // Crimson Mod Menu 单元测试入口：覆盖模组发现/注册契约、宿主配置持久化、会话日志、精灵图集、字体解析、输入状态机、视口缩放与无头渲染回归
 // Crimson Mod Menu unit-test entry point: covers the mod discovery/registration contract, host config persistence, session log, sprite atlas, font resolution, input state machine, viewport scaling and headless rendering regression
 #include "test_api_access.h"
+#include "test_keyboard_state.h"
 #include "crimson_mod_menu.hpp"
 #include "core/cmm_config.h"
 #include "core/cmm_log.h"
 #include "core/cmm_mod_log.h"
 #include "overlay/hook/cmm_managed_hooks.h"
 #include "mod_discovery/cmm_registry.h"
+#include "mod_discovery/cmm_mod_persistence.h"
 #include "mod_discovery/cmm_control_values.h"
 #include "bridge/cmm_i18n.h"
 #include "overlay/cmm_sprite_catalog.h"
@@ -142,6 +144,26 @@ void DumpDibAsPng(const char* path, const void* bgra, int w, int h) {
 void DummyOverlayRender(const char* /*layer_id*/, const CrimsonOverlayRenderContext* /*ctx*/, void* /*user_data*/) {
 }
 
+// 使用独立存档，避免上一次运行保存的设置影响示例模组的初始状态。
+// Each sample load needs its own settings, including when rerunning the same binary.
+struct SampleSettings {
+    cmm::ModPersistenceStore& store = cmm::ModPersistenceStore::Instance();
+    const std::wstring previous = store.GetDirectory();
+    const std::filesystem::path directory = std::filesystem::temp_directory_path() /
+        (L"cmm-sample-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64()));
+    const bool created = std::filesystem::create_directory(directory);
+
+    SampleSettings() {
+        if (created) store.SetDirectory(directory.wstring());
+    }
+    ~SampleSettings() {
+        if (!created) return;
+        store.SetDirectory(previous);
+        std::error_code ec;
+        std::filesystem::remove_all(directory, ec);
+    }
+};
+
 // 当前 SDK 要求先停止模组工作并显式注销，再释放加载句柄；查询快照可以延长代码模块的实际存活期。
 // The current SDK requires stopping mod work and explicitly unregistering before releasing the load handle; query snapshots may extend the code module's lifetime.
 bool UnloadSampleMod(HMODULE module) {
@@ -160,6 +182,8 @@ int TestModDiscoveryUiAndCallbacks() {
     size_t slash = path.find_last_of(L"\\/");
     std::wstring sample_path = (slash != std::wstring::npos ? path.substr(0, slash + 1) : L"") + L"sample_mod.asi";
 
+    SampleSettings settings;
+    CMM_EXPECT(settings.created);
     HMODULE sample_mod = LoadLibraryW(sample_path.c_str());
     CMM_EXPECT(sample_mod != nullptr);
 
@@ -667,8 +691,17 @@ int TestHostConfigPersistence() {
         }
         const auto loaded = store.Load();
         CMM_EXPECT(loaded.toggle_key == test.savedKeyboard && loaded.gamepad_toggle == test.savedGamepad);
-        cmm::OverlayInput::Instance().SetToggleBindings(loaded.toggle_key, loaded.gamepad_toggle);
-        if (loaded.toggle_key == "A") CMM_EXPECT(cmm::OverlayInput::Instance().MatchesToggleKey('A'));
+        auto& input = cmm::OverlayInput::Instance();
+        input.SetToggleBindings(loaded.toggle_key, loaded.gamepad_toggle);
+        if (loaded.toggle_key == "A" || loaded.toggle_key == "Ctrl+A") {
+            cmm::test::ScopedKeyboardState keyboard;
+            keyboard.SetModifiers(0);
+            CMM_EXPECT(input.MatchesToggleKey('A') == (loaded.toggle_key == "A"));
+            keyboard.SetModifiers(MOD_CONTROL);
+            CMM_EXPECT(input.MatchesToggleKey('A') == (loaded.toggle_key == "Ctrl+A"));
+            keyboard.SetModifiers(MOD_CONTROL | MOD_SHIFT);
+            CMM_EXPECT(!input.MatchesToggleKey('A'));
+        }
         CMM_EXPECT(store.SaveNow());
         std::ifstream file(ini_path, std::ios::binary);
         const std::string content((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
@@ -1668,6 +1701,8 @@ int TestOverlayTwoLevelNavigationAndMouseHitTest() {
     std::wstring path(exe_dir);
     size_t slash = path.find_last_of(L"\\/");
     std::wstring sample_path = (slash != std::wstring::npos ? path.substr(0, slash + 1) : L"") + L"sample_mod.asi";
+    SampleSettings settings;
+    CMM_EXPECT(settings.created);
     HMODULE sample_mod = LoadLibraryW(sample_path.c_str());
     CMM_EXPECT(sample_mod != nullptr);
     for (int wait = 0; wait < 50 && cmm::ModRegistry::Instance().GetModCount() == 0; ++wait) {
@@ -1816,6 +1851,8 @@ int TestReproGameFontRenderFrame() {
     std::wstring path(exe_dir);
     size_t slash = path.find_last_of(L"\\/");
     std::wstring sample_path = (slash != std::wstring::npos ? path.substr(0, slash + 1) : L"") + L"sample_mod.asi";
+    SampleSettings settings;
+    CMM_EXPECT(settings.created);
     HMODULE sample_mod = LoadLibraryW(sample_path.c_str());
     CMM_EXPECT(sample_mod != nullptr);
     for (int wait = 0; wait < 50 && cmm::ModRegistry::Instance().GetModCount() == 0; ++wait) {
@@ -2071,6 +2108,8 @@ int TestSavePromptModalHotkeysAndEscBack() {
     std::wstring path(exe_dir);
     size_t slash = path.find_last_of(L"\\/");
     std::wstring sample_path = (slash != std::wstring::npos ? path.substr(0, slash + 1) : L"") + L"sample_mod.asi";
+    SampleSettings settings;
+    CMM_EXPECT(settings.created);
     HMODULE sample_mod = LoadLibraryW(sample_path.c_str());
     CMM_EXPECT(sample_mod != nullptr);
     for (int wait = 0; wait < 50 && cmm::ModRegistry::Instance().GetModCount() == 0; ++wait) Sleep(20);
@@ -2500,10 +2539,12 @@ int TestNewControlsAndFileBrowser() {
     s_st = {};
     // 独立临时目录验证覆盖流程，不允许测试触及用户文件。
     // An isolated temporary directory verifies overwrite flows without touching user files.
+    // 用规范路径创建测试目录，避免比较时受 TEMP 短路径或大小写影响。
+    // Typed paths are canonicalized. Start with the same spelling even if TEMP uses a short name or different case.
     struct FileFixture {
         std::filesystem::path directory;
         ~FileFixture() { std::error_code ec; std::filesystem::remove_all(directory, ec); }
-    } fixture{std::filesystem::temp_directory_path() / (L"cmm-browser-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64()))};
+    } fixture{std::filesystem::canonical(std::filesystem::temp_directory_path()) / (L"cmm-browser-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64()))};
     std::filesystem::create_directories(fixture.directory / L"folder");
     const auto existingFile = fixture.directory / L"已有文件.txt";
     std::ofstream(existingFile) << "preserve until confirmed";
