@@ -547,6 +547,8 @@ int TestReadableBindings() {
     CMM_EXPECT(binding.gamepad && binding.code == 0x3f3ff);
     CMM_EXPECT(crimson::SerializeBinding({}).empty());
     CMM_EXPECT(cmm::ui::FormatKeybindDisplay("Apps") == "Menu");
+    CMM_EXPECT(cmm::ui::FormatKeybindDisplay("Pause") == "Pause");
+    CMM_EXPECT(cmm::ui::FormatKeybindDisplay("Shift+Pause") == "Shift + Pause");
     struct IconCase { unsigned vk; wchar_t legend; unsigned atlasVk; };
     const IconCase icons[] = {
         {VK_OEM_6, L'[', VK_OEM_4},
