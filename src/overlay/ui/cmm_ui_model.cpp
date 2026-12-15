@@ -14,20 +14,71 @@ namespace cmm::ui {
 
 namespace {
 
+// 折叠单个 ASCII 大写字母为小写（不依赖区域设置）
+// Fold a single ASCII uppercase letter to lowercase (locale-independent)
+unsigned char LowerAscii(unsigned char c) noexcept {
+    return (c >= 'A' && c <= 'Z') ? static_cast<unsigned char>(c + 32) : c;
+}
+
+// 解析模组在列表中的展示名称
+// Resolve the display name shown for a mod in the list
+std::string_view ResolveModDisplayName(const RegisteredMod& mod) noexcept {
+    if (!mod.mod_name.empty()) return mod.mod_name;
+    if (!mod.fallback_name.empty()) return mod.fallback_name;
+    return mod.mod_id;
+}
+
+// 自然排序比较（0-9 在 A-Z 前，ASCII 不区分大小写，连续数字按数值比较）
+// Natural sort comparator (0-9 before A-Z, ASCII case-insensitive, numeric runs compared by value)
+int CompareModNamesNatural(std::string_view a, std::string_view b) noexcept {
+    std::size_t ia = 0;
+    std::size_t ib = 0;
+    const auto isDigit = [](unsigned char c) noexcept { return c >= '0' && c <= '9'; };
+    while (ia < a.size() && ib < b.size()) {
+        const auto ca = static_cast<unsigned char>(a[ia]);
+        const auto cb = static_cast<unsigned char>(b[ib]);
+        if (isDigit(ca) && isDigit(cb)) {
+            const std::size_t startA = ia;
+            const std::size_t startB = ib;
+            while (ia < a.size() && isDigit(static_cast<unsigned char>(a[ia]))) ++ia;
+            while (ib < b.size() && isDigit(static_cast<unsigned char>(b[ib]))) ++ib;
+            std::size_t sigA = startA;
+            std::size_t sigB = startB;
+            while (sigA < ia && a[sigA] == '0') ++sigA;
+            while (sigB < ib && b[sigB] == '0') ++sigB;
+            const std::size_t lenSigA = ia - sigA;
+            const std::size_t lenSigB = ib - sigB;
+            if (lenSigA != lenSigB) return lenSigA < lenSigB ? -1 : 1;
+            for (std::size_t k = 0; k < lenSigA; ++k) {
+                if (a[sigA + k] != b[sigB + k]) return a[sigA + k] < b[sigB + k] ? -1 : 1;
+            }
+            const std::size_t lenA = ia - startA;
+            const std::size_t lenB = ib - startB;
+            if (lenA != lenB) return lenA < lenB ? -1 : 1;
+            continue;
+        }
+        const unsigned char la = LowerAscii(ca);
+        const unsigned char lb = LowerAscii(cb);
+        if (la != lb) return la < lb ? -1 : 1;
+        ++ia;
+        ++ib;
+    }
+    if (ia != a.size()) return 1;
+    if (ib != b.size()) return -1;
+    return 0;
+}
+
 // 不区分大小写的 UTF-8 子串匹配（ASCII 折叠小写，非 ASCII 按原字节匹配）
 // Case-insensitive UTF-8 substring match (ASCII folded to lowercase, non-ASCII matched verbatim)
 bool ContainsCaseInsensitive(std::string_view haystack, std::string_view needle) {
     if (needle.empty()) return true;
     if (haystack.size() < needle.size()) return false;
-    auto lowerAscii = [](unsigned char c) -> unsigned char {
-        return (c >= 'A' && c <= 'Z') ? static_cast<unsigned char>(c + 32) : c;
-    };
     const std::size_t limit = haystack.size() - needle.size();
     for (std::size_t i = 0; i <= limit; ++i) {
         bool match = true;
         for (std::size_t j = 0; j < needle.size(); ++j) {
-            if (lowerAscii(static_cast<unsigned char>(haystack[i + j])) !=
-                lowerAscii(static_cast<unsigned char>(needle[j]))) {
+            if (LowerAscii(static_cast<unsigned char>(haystack[i + j])) !=
+                LowerAscii(static_cast<unsigned char>(needle[j]))) {
                 match = false;
                 break;
             }
@@ -492,20 +543,32 @@ void UiModel::Rebuild(const std::string& langCode) {
         tabs.push_back(std::move(rootTab));
         activeTabIndex = 0;
 
-        // 宿主固定置顶；显示顺序与注册索引分离，避免点选后打开错误模组。
-        // Pin the host first while retaining registry indices so selection opens the correct mod.
+        // 宿主固定置顶，其余模组按显示名称自然排序（0-9 在 A-Z 前，不区分大小写）；
+        // 保留注册表索引 row.mod_index，避免点选后打开错误模组。
+        // Pin the host first and sort remaining mods naturally by display name (0-9 before A-Z, case-insensitive);
+        // keep registry index row.mod_index so selection opens the right mod.
         std::vector<std::size_t> modOrder;
         modOrder.reserve(mods.size());
         const auto host = std::find_if(mods.begin(), mods.end(), [](const auto& mod) { return mod.mod_id == "CrimsonModMenu"; });
         if (host != mods.end()) modOrder.push_back(static_cast<std::size_t>(host - mods.begin()));
+        const std::size_t sortBegin = modOrder.size();
         for (std::size_t mi = 0; mi < mods.size(); ++mi)
             if (mods[mi].mod_id != "CrimsonModMenu") modOrder.push_back(mi);
+        std::stable_sort(modOrder.begin() + static_cast<std::ptrdiff_t>(sortBegin), modOrder.end(),
+                         [&](std::size_t leftIdx, std::size_t rightIdx) {
+                             const auto& leftMod = mods[leftIdx];
+                             const auto& rightMod = mods[rightIdx];
+                             const int cmp = CompareModNamesNatural(
+                                 ResolveModDisplayName(leftMod), ResolveModDisplayName(rightMod));
+                             if (cmp != 0) return cmp < 0;
+                             return CompareModNamesNatural(leftMod.mod_id, rightMod.mod_id) < 0;
+                         });
 
         // 每个模组一行：名称 + 描述，副标题为版本号与作者
         // One row per mod: name + description, subtitle with version and author
         for (const auto mi : modOrder) {
             const auto& mod = mods[mi];
-            const std::string displayName = !mod.mod_name.empty() ? mod.mod_name : (!mod.fallback_name.empty() ? mod.fallback_name : mod.mod_id);
+            const std::string displayName(ResolveModDisplayName(mod));
             DisplayRow row;
             row.kind = RowKind::ModHeader;
             row.mod_id = mod.mod_id;
@@ -530,7 +593,7 @@ void UiModel::Rebuild(const std::string& langCode) {
             search.results.clear();
             for (const auto mi : modOrder) {
                 const auto& mod = mods[mi];
-                const std::string displayName = !mod.mod_name.empty() ? mod.mod_name : (!mod.fallback_name.empty() ? mod.fallback_name : mod.mod_id);
+                const std::string displayName(ResolveModDisplayName(mod));
                 if (!search.query.empty() &&
                     !ContainsCaseInsensitive(displayName, search.query) &&
                     !ContainsCaseInsensitive(mod.mod_id, search.query) &&

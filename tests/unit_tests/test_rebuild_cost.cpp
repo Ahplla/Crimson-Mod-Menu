@@ -152,7 +152,7 @@ int TestRebuildCost() {
     // The list view uses metadata only and still lists both mods with their display names.
     UiModel list;
     list.Rebuild("eng");
-    REBUILD_CHECK(list.rows.size() == 2 && list.rows[0].title_utf8 == "Rebuild Table" && list.rows[1].title_utf8 == "Rebuild Progress");
+    REBUILD_CHECK(list.rows.size() == 2 && list.rows[0].title_utf8 == "Rebuild Progress" && list.rows[1].title_utf8 == "Rebuild Table");
 
     // 表格测量在其他条目变化时沿用，表格内容变化时丢弃。
     // Table measurements survive changes to other items and are dropped when the table content changes.

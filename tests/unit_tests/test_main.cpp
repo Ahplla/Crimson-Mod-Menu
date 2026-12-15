@@ -512,6 +512,36 @@ int TestModDiscoveryUiAndCallbacks() {
     CMM_EXPECT(cmm::ModRegistry::Instance().GetModCount() == 0);
     CMM_EXPECT(!registry.GetActiveDialog() && !registry.HasEnabledOverlayLayers());
     CMM_EXPECT(GetModuleHandleW(sample_path.c_str()) == nullptr);
+
+    // 验证一级模组列表排序：宿主置顶，其余模组按显示名称自然排序（0-9 在 A-Z 前，不区分大小写）
+    // Verify Level 1 mod list sorting: host pinned first, remaining mods sorted naturally by display name (0-9 before A-Z, case-insensitive)
+    {
+        auto regMod = [](const char* id, const char* name) {
+            CrimsonModRegistration reg{};
+            reg.abi_version = CRIMSON_MOD_SETTINGS_ABI_VERSION;
+            reg.struct_size = sizeof(reg);
+            reg.mod_id = id;
+            reg.fallback_name = name;
+            return TestApi().register_mod(&reg) != 0;
+        };
+        CMM_EXPECT(regMod("mod_bravo", "Bravo Mod"));
+        CMM_EXPECT(regMod("mod_10x", "10x Loot"));
+        CMM_EXPECT(regMod("mod_alpha", "alpha mod"));
+        CMM_EXPECT(regMod("mod_2x", "2x Loot"));
+        CMM_EXPECT(regMod("CrimsonModMenu", "Crimson Mod Menu"));
+        cmm::ui::UiModel sortModel;
+        sortModel.Rebuild("eng");
+        CMM_EXPECT(sortModel.rows.size() == 5);
+        CMM_EXPECT(sortModel.rows[0].mod_id == "CrimsonModMenu");
+        CMM_EXPECT(sortModel.rows[1].mod_id == "mod_2x");
+        CMM_EXPECT(sortModel.rows[2].mod_id == "mod_10x");
+        CMM_EXPECT(sortModel.rows[3].mod_id == "mod_alpha");
+        CMM_EXPECT(sortModel.rows[4].mod_id == "mod_bravo");
+        for (const char* id : {"mod_bravo", "mod_10x", "mod_alpha", "mod_2x", "CrimsonModMenu"}) {
+            CMM_EXPECT(TestApi().unregister_mod(id) != 0);
+        }
+    }
+
     std::printf("[PASS] TestModDiscoveryUiAndCallbacks\n");
     return 0;
 }
