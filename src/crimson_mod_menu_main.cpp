@@ -1928,6 +1928,7 @@ void SelfCustomRowExit(const char* tab_key, const char* item_key, void*) {
 // Host callback: propagate setting changes to the config store and the input system
 void SelfOnSettingChanged(const char*, const char* key, const CrimsonSettingValue* val, void*) {
     if (!key || !val) return;
+    if (std::strncmp(key, "Overlay.", 8) != 0) cmm::HostConfigStore::Instance().BeginMenuEdit();
     if (val->type == CRIMSON_VALUE_INT) {
         auto& config = cmm::HostConfigStore::Instance();
         if (std::strcmp(key, "Rendering.Renderer") == 0) {
@@ -2098,6 +2099,7 @@ void SelfOnButtonClicked(const char* tab_key, const char* key, void*) {
 // Host callback: reset the General page to the default configuration
 void SelfResetDefaults(const char* tab_key, void*) {
     if (!tab_key || std::strcmp(tab_key, "General") == 0) {
+        cmm::HostConfigStore::Instance().BeginMenuEdit();
         cmm::HostConfigStore::Instance().ResetDefaults();
         cmm::SetLoggingEnabled(cmm::HostConfigStore::Instance().GetSnapshot().logging_enabled);
         ApplySelfLanguageIndex(0);
@@ -2110,7 +2112,19 @@ void SelfResetDefaults(const char* tab_key, void*) {
 // 宿主回调：批量接收配置条目并请求异步写盘
 // Host callback: bulk-receive config entries and request async disk write
 void SelfSaveConfig(const CrimsonModConfigEntry*, std::uint32_t, void*) {
-    cmm::HostConfigStore::Instance().RequestAsyncSave();
+    cmm::HostConfigStore::Instance().RequestMenuSave();
+}
+
+int SelfDiscardConfig(const char* const*, std::uint32_t, void*) {
+    auto& store = cmm::HostConfigStore::Instance();
+    if (!store.DiscardMenuEdits()) return 0;
+    const auto cfg = store.GetSnapshot();
+    cmm::SetLoggingEnabled(cfg.logging_enabled);
+    ApplySelfLanguageIndex(cmm::I18nManager::FindLanguageOptionIndex(cfg.language_override));
+    SyncInputBindingsFromConfig(cfg);
+    cmm::ModRegistry::Instance().RefreshModList();
+    cmm::ModRegistry::Instance().RefreshTab(kSelfModId, "");
+    return 1;
 }
 
 // 注册宿主模组：加载配置、应用语言与热键、注册回调，然后启动叠加层
@@ -2149,7 +2163,8 @@ void RegisterMenu() {
     reg.on_button_clicked = &SelfOnButtonClicked;
     reg.reset_defaults = &SelfResetDefaults;
     reg.on_save_config = &SelfSaveConfig;
-    cmm::ModRegistry::Instance().RegisterMod(&reg);
+    if (cmm::ModRegistry::Instance().RegisterMod(&reg))
+        cmm::ModRegistry::Instance().SetDiscardCallback(kSelfModId, &SelfDiscardConfig, nullptr);
 
     // 性能诊断的图表采样：直接写进诊断页的两条曲线；菜单关闭时渲染线程仍会推送，曲线因此保持连续。
     // Chart sink for performance diagnostics: writes straight into the two Diagnostics-page curves; the render thread keeps pushing while the menu is closed, so the curves stay continuous.
@@ -2252,6 +2267,7 @@ DWORD WINAPI RunMenu(void*) {
         RegisterMenu();
         cmm::bsx_lua::Start();
         HANDLE wait_handles[2] = { g_stop_event, g_save_event };
+        unsigned retries = 0;
         ULONGLONG last_sample = GetTickCount64();
         cmm::SampleLog();
         // 事件循环：响应停止事件与保存唤醒事件，并周期性采样性能日志
@@ -2263,8 +2279,11 @@ DWORD WINAPI RunMenu(void*) {
             if (res == WAIT_OBJECT_0) break;
             // 收到保存事件：立即冲刷待保存的配置
             // Save event received: flush the pending config save immediately
-            if (res == WAIT_OBJECT_0 + 1) {
-                cmm::HostConfigStore::Instance().FlushPendingSave();
+            if (res == WAIT_OBJECT_0 + 1) retries = 3;
+            if (retries && (res == WAIT_OBJECT_0 + 1 || res == WAIT_TIMEOUT)) {
+                // Initial attempt plus up to two retries on the existing five-second timer.
+                --retries;
+                if (cmm::HostConfigStore::Instance().FlushPendingSave()) retries = 0;
             }
             const ULONGLONG now = GetTickCount64();
             // 距上次采样已达 60000ms（60 秒）：写一条性能采样日志

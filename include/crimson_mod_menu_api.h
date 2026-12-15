@@ -2007,6 +2007,9 @@ typedef struct CrimsonModMenuApiV1 {
     // page, the unregistration or the disabling of the mod.
     CrimsonModMenuSetKeyHintsFn set_mod_key_hints;
     int (*set_item_function_icon)(const char* mod_id, const char* tab_key, const char* item_key, CrimsonFunctionIcon icon);
+    // 保存失败时，在 on_save_config 返回前从同一线程传入注册时的 user_data。其他调用会被忽略。
+    // On save failure, pass the registration's user_data on the same thread before on_save_config returns. Other calls are ignored.
+    void (*report_save_failure)(void* user_data);
 } CrimsonModMenuApiV1;
 
 #define CRIMSON_MOD_MENU_API_V1_BASE_SIZE ((uint32_t)offsetof(CrimsonModMenuApiV1, set_tab_actions))

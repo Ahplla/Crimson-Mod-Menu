@@ -317,6 +317,8 @@ void UiController::NotifyOpened() {
 // 菜单关闭时调用：记录关闭淡出动画起始节拍（若已在淡出中则保持当前进度，避免重复触发导致闪烁）
 // Called when the menu begins closing: record the close fade-out start tick (idempotent if already closing so progress never resets)
 void UiController::NotifyClosing() {
+    m_hostSavePromptPending = false;
+    m_hostSaveBannerPending = false;
     ModRegistry::Instance().ResolveTabScroll({}, {}, 0, 0, m_model.tabScrollIdentity,
         m_model.scrollOffset, m_model.targetScrollOffset);
     if (!m_model.focusedCustomRowItemKey.empty()) {
@@ -452,8 +454,11 @@ void UiController::ReturnToModList() {
 void UiController::AutoSaveActiveMod() {
     if (!m_model.inDetail || m_model.tabManaged) return;
     if (!HostConfigStore::Instance().GetSnapshot().auto_save) return;
-    ModRegistry::Instance().SaveMod(m_model.activeModIndex, m_model.activeModId.c_str());
-    HostConfigStore::Instance().RequestAsyncSave();
+    if (!ModRegistry::Instance().SaveMod(m_model.activeModIndex, m_model.activeModId.c_str())) {
+        m_model.SetStatusBanner(I18nManager::Instance().GetText("cmm_status_save_failed", "Could not save settings. Please try again."));
+        return;
+    }
+    if (m_model.activeModId != kHostModId) HostConfigStore::Instance().RequestAsyncSave();
 }
 
 // 结束滑块拖动：拖动期间不逐帧保存，松开、取消或关闭时按需自动保存一次
@@ -496,6 +501,12 @@ bool UiController::ExecuteSavePromptChoice(int choice) {
             m_model.savePrompt.pendingChoice = -1;
             m_model.savePrompt.saveFailed = true;
             m_model.SetStatusBanner(I18nManager::Instance().GetText("cmm_status_save_failed", "Could not save settings. Please try again."));
+            return true;
+        }
+        if (m_model.activeModId == kHostModId) {
+            m_hostSavePromptPending = true;
+            m_model.savePrompt.pendingChoice = -1;
+            m_model.savePrompt.saveFailed = false;
             return true;
         }
         CaptureModalExit(1);
@@ -2119,7 +2130,14 @@ void UiController::SaveCurrentMod(const std::string& langCode) {
     // [GameHTML] settingsview.html:222 #OptionPresetKeyguideApplySet trigger-sound。
     // [GameHTML] settingsview.html:222 #OptionPresetKeyguideApplySet trigger-sound.
     audio::Play(CRIMSON_SOUND_DEFAULT);
-    if (!ModRegistry::Instance().SaveMod(m_model.activeModIndex, m_model.activeModId.c_str())) return;
+    if (!ModRegistry::Instance().SaveMod(m_model.activeModIndex, m_model.activeModId.c_str())) {
+        m_model.SetStatusBanner(I18nManager::Instance().GetText("cmm_status_save_failed", "Could not save settings. Please try again."));
+        return;
+    }
+    if (m_model.activeModId == kHostModId) {
+        m_hostSaveBannerPending = true;
+        return;
+    }
     HostConfigStore::Instance().RequestAsyncSave();
     m_model.SetStatusBanner(I18nManager::Instance().GetText("cmm_status_saved", "Settings saved."));
 }
@@ -3611,6 +3629,33 @@ bool UiController::ProcessInputs(const ViewportMetrics& vp, const std::vector<Ov
 
 bool UiController::ProcessInputsCore(const ViewportMetrics& vp, const std::vector<OverlayAction>& actions,
                                      const MouseState& mouse, const std::string& langCode) {
+    // 保持宿主的保存提示打开，直到后台线程返回写入结果。
+    // Keep the host save prompt open until the worker reports the write result.
+    const auto result = HostConfigStore::Instance().TakeMenuSaveResult();
+    if (result == MenuSaveResult::Failed) {
+        if (m_hostSavePromptPending) {
+            m_model.savePrompt.pendingChoice = -1;
+            m_model.savePrompt.saveFailed = true;
+        }
+        m_hostSavePromptPending = m_hostSaveBannerPending = false;
+        m_model.SetStatusBanner(I18nManager::Instance().GetText("cmm_status_save_failed", "Could not save settings. Please try again."));
+        return true;
+    }
+    if (m_hostSavePromptPending) {
+        if (result == MenuSaveResult::None) return true;
+        m_hostSavePromptPending = m_hostSaveBannerPending = false;
+        if (m_model.savePrompt.active && m_model.activeModId == kHostModId) {
+            CaptureModalExit(1);
+            m_model.savePrompt.active = false;
+            if (m_model.savePrompt.exitTarget == SavePromptExitTarget::CloseMenu) return false;
+            ReturnToModListDirect();
+        }
+        return true;
+    }
+    if (m_hostSaveBannerPending && result == MenuSaveResult::Saved) {
+        m_hostSaveBannerPending = false;
+        m_model.SetStatusBanner(I18nManager::Instance().GetText("cmm_status_saved", "Settings saved."));
+    }
     // Alt+F4 请求：无论菜单停在哪一层都关闭菜单并把退出序列交还游戏，未保存修改仍先经过保存提示。
     // Alt+F4 request: close the menu from any level and hand the quit sequence back to the game; unsaved changes still
     // go through the save prompt first.

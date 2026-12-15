@@ -36,6 +36,7 @@ On Windows x64, the current v1 table is 968 bytes and contains api_version, stru
 | show_knowledge_popup | CrimsonDialogHandle | const char* mod_id, const CrimsonKnowledgePopup* popup | [Dialogs](Dialogs.md) |
 | set_tab_actions | int | const char* mod_id, const char* tab_key, const CrimsonTabAction* actions, uint32_t count | [Actions and layout](Actions-and-Layout.md) |
 | set_mod_key_hints | int | const char* mod_id, const CrimsonKeyHint* hints, uint32_t count | [Actions and layout](Actions-and-Layout.md#key-hints) |
+| report_save_failure | void | void* user_data | [Host persistence](Host-Persistence.md#failed-writes-and-discard) |
 | is_mod_enabled | int state | const char* mod_id | [Enabling mods](Enabling-Mods.md) |
 | set_enabled_listener | int | const char* mod_id, CrimsonModEnabledChangedFn on_changed, void* user_data, uint32_t flags | [Enabling mods](Enabling-Mods.md) |
 | set_discard_callback | int | const char* mod_id, CrimsonModDiscardChangesFn callback, void* user_data | [Discarding changes](Settings.md#discarding-changes) |

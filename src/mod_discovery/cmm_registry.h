@@ -779,6 +779,7 @@ public:
     // 保存模组配置（触发保存回调）
     // Save the mod's config (fires the save callbacks)
     bool SaveMod(std::size_t mod_index, const char* expected_mod = nullptr);
+    static void ReportSaveFailure(void* user_data) noexcept;
     // 放弃未保存的修改
     // Discard unsaved changes
     bool DiscardModChanges(std::size_t mod_index, const char* expected_mod = nullptr);

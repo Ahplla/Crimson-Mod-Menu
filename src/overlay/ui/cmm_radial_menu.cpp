@@ -713,8 +713,11 @@ void RadialMenu::FinishDrag() {
     const auto mods = registry.GetModsSnapshot();
     const auto mi = FindMod(mods, m_dragSlice.mod_id);
     if (mi != SIZE_MAX && !mods[mi].managed_tabs.contains(m_dragSlice.tab_key)) {
-        registry.SaveMod(mi, m_dragSlice.mod_id.c_str());
-        HostConfigStore::Instance().RequestAsyncSave();
+        if (!registry.SaveMod(mi, m_dragSlice.mod_id.c_str())) {
+            audio::Play(CRIMSON_SOUND_CANCEL);
+            return;
+        }
+        if (m_dragSlice.mod_id != kHostModId) HostConfigStore::Instance().RequestAsyncSave();
     }
 }
 
@@ -758,8 +761,11 @@ bool RadialMenu::ApplyItem(const RadialSlice& slice, int direction) {
     // 轮盘切换/调节后立即保存，不弹出或提示保存确认。
     // Save immediately after toggling or adjusting in the wheel without a save confirmation prompt.
     if (!mods[mi].managed_tabs.contains(slice.tab_key)) {
-        registry.SaveMod(mi, slice.mod_id.c_str());
-        HostConfigStore::Instance().RequestAsyncSave();
+        if (!registry.SaveMod(mi, slice.mod_id.c_str())) {
+            m_dirty = true;
+            return false;
+        }
+        if (slice.mod_id != kHostModId) HostConfigStore::Instance().RequestAsyncSave();
     }
     return true;
 }
