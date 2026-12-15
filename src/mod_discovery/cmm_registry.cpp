@@ -680,7 +680,7 @@ bool ModRegistry::RegisterMod(const CrimsonModRegistration* reg) {
     mod.enabled = !CanDisableMod(mod.mod_id) || HostConfigStore::Instance().IsModEnabled(mod.mod_id);
 
     std::lock_guard<std::mutex> lock(m_mutex);
-    mod.load_revision = ++m_nextLoadRevision;
+    mod.registration_id = mod.load_revision = ++m_nextLoadRevision;
     bool replaced = false;
     for (auto& existing : m_mods) {
         if (existing.mod_id == mod.mod_id) {
@@ -1611,7 +1611,7 @@ bool ModRegistry::ApplySettingChange(const std::string& mod_id,
                                     callback_value.color_val = item.current_value.color_val;
                                 }
                             }
-                            if (!mod.managed_tabs.contains(tab.key)) mod.has_unsaved_changes = true;
+                            mod.MarkEdited(tab.key);
                             ++m_revision;
                             fn = mod.on_setting_changed;
                             user_data = mod.user_data;
@@ -1812,7 +1812,7 @@ bool ModRegistry::InteractWithItem(std::size_t mod_index,
         // 有值变化时标记未保存
         // Mark unsaved changes when the value changed
         if (value_changed) {
-            if (!mod.managed_tabs.contains(tab_key)) mod.has_unsaved_changes = true;
+            mod.MarkEdited(tab_key);
             ++m_revision;
         }
         updated = item.current_value;
@@ -1906,7 +1906,7 @@ bool ModRegistry::SetItemTextValue(std::size_t mod_index,
         RememberRestartBaseline(mod, tab_key, item);
         item.current_value.type = CRIMSON_VALUE_STRING;
         item.current_value.str_val = new_text.substr(0, item.max_length);
-        if (!mod.managed_tabs.contains(tab_key)) mod.has_unsaved_changes = true;
+        mod.MarkEdited(tab_key);
         ++m_revision;
         updated = item.current_value;
         item_key = item.key;
@@ -1990,7 +1990,7 @@ bool ModRegistry::ResetToDefaults(std::size_t mod_index, int tab_index, const ch
                     // Restore the current value from the default value
                     RememberRestartBaseline(mod, mod.tabs[t].key, item);
                     item.current_value = item.default_value;
-                    mod.has_unsaved_changes = true;
+                    mod.MarkEdited(mod.tabs[t].key);
                     ++m_revision;
                     // 没有 reset_defaults 时先记录兜底变更，稍后逐条通知
                     // Without reset_defaults, record fallback changes here to notify them one by one later
@@ -2042,11 +2042,50 @@ bool ModRegistry::SaveMod(std::size_t mod_index, const char* expected_mod) {
     bool requires_restart = false;
     bool persist = false;
     std::vector<std::string> cleared_tabs;
+    std::unordered_set<std::string> saving_tabs;
+    std::uint64_t registration_id = 0;
+
+    // Rebuild only edited tabs invalidated since the last frame. A callback can change
+    // the registry, so resolve by key again and never hold the registry lock across it.
+    std::vector<std::string> reload;
+    {
+        std::lock_guard lock(m_mutex);
+        if (mod_index >= m_mods.size()) return false;
+        const auto& mod = m_mods[mod_index];
+        if (expected_mod && mod.mod_id != expected_mod) return false;
+        registration_id = mod.registration_id;
+        for (const auto& tab : mod.tabs) {
+            if (!tab.content_loaded && mod.edited_tabs.contains(tab.key) &&
+                !mod.managed_tabs.contains(tab.key) && !mod.persist_reset_tabs.contains(tab.key))
+                reload.push_back(tab.key);
+        }
+    }
+    for (const auto& key : reload) {
+        std::size_t index = 0;
+        std::string language;
+        {
+            std::lock_guard lock(m_mutex);
+            if (mod_index >= m_mods.size() || m_mods[mod_index].registration_id != registration_id) return false;
+            const auto& mod = m_mods[mod_index];
+            while (index < mod.tabs.size() && mod.tabs[index].key != key) ++index;
+            if (index == mod.tabs.size()) return false;
+            language = mod.tabs_lang_code;
+        }
+        EnsureTabContentLoaded(mod_index, index, language);
+    }
 
     {
         std::lock_guard<std::mutex> lock(m_mutex);
         if (mod_index >= m_mods.size()) return false;
         auto& mod = m_mods[mod_index];
+        if (mod.registration_id != registration_id) return false;
+        // A failed callback, a missing tab or a second invalidation must not acknowledge the edit.
+        for (const auto& key : mod.edited_tabs) {
+            if (mod.managed_tabs.contains(key) || mod.persist_reset_tabs.contains(key)) continue;
+            if (std::none_of(mod.tabs.begin(), mod.tabs.end(), [&](const RegisteredTab& tab) {
+                    return tab.key == key && tab.content_loaded && !tab.is_homepage;
+                })) return false;
+        }
         mod_id = mod.mod_id;
         save_cfg_fn = mod.on_save_config;
         if (expected_mod && mod_id != expected_mod) return false;
@@ -2061,6 +2100,7 @@ bool ModRegistry::SaveMod(std::size_t mod_index, const char* expected_mod) {
         callbackModule = mod.callbackModule;
         // 先清除已有修改标记，保留回调中产生的新修改；失败时恢复标记。
         // Clear previous edits while preserving edits made inside the callback; restore the flag on failure.
+        saving_tabs.swap(mod.edited_tabs);
         mod.has_unsaved_changes = false;
         ++m_revision;
 
@@ -2124,10 +2164,10 @@ bool ModRegistry::SaveMod(std::size_t mod_index, const char* expected_mod) {
     }
     {
         std::lock_guard<std::mutex> lock(m_mutex);
-        for (auto& mod : m_mods) if (mod.mod_id == mod_id &&
-            !mod.callbackModule.owner_before(callbackModule) && !callbackModule.owner_before(mod.callbackModule)) {
+        for (auto& mod : m_mods) if (mod.registration_id == registration_id) {
             if (persisted) for (const auto& tab : cleared_tabs) mod.persist_reset_tabs.erase(tab);
             if (!completed) {
+                mod.edited_tabs.merge(saving_tabs);
                 mod.has_unsaved_changes = true;
             } else {
                 // 只确认已交给保存回调的快照；回调中再次编辑的值留待下次保存比较。
@@ -2220,6 +2260,7 @@ bool ModRegistry::DiscardModChanges(std::size_t mod_index, const char* expected_
         mod.discarding = false;
         if (!restored) return false;
         mod.has_unsaved_changes = false;
+        mod.edited_tabs.clear();
         mod.restart_baselines.clear();
         mod.persist_applied_tabs.clear();
         mod.persist_reset_tabs.clear();
