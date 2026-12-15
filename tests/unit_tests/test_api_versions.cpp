@@ -17,6 +17,9 @@ int TestApiVersionNegotiation() {
     CrimsonModMenuApiV1 api{};
     API_EXPECT(CrimsonModMenu_GetApi(1, &api, sizeof(api)));
     API_EXPECT(api.api_version == 1 && api.struct_size == sizeof(api));
+    // 已移除的帧信息查询保留槽位并恒返回 0，后续成员的偏移因此保持不变
+    // The removed frame-info query keeps its slot and always returns 0, so later member offsets stay unchanged
+    API_EXPECT(api.get_overlay_frame_info && api.get_overlay_frame_info(nullptr) == 0);
     std::array<unsigned char, sizeof(api) + 16> buffer;
     buffer.fill(0xa5);
     const auto original = buffer;

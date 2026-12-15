@@ -888,11 +888,6 @@ public:
     CrimsonOverlayBackend GetOverlayBackend() const {
         return CRIMSON_API_HAS(api_, get_overlay_backend) ? api_.get_overlay_backend() : CRIMSON_OVERLAY_BACKEND_UNKNOWN;
     }
-    bool GetOverlayFrameInfo(CrimsonOverlayFrameInfo& out_info) const {
-        out_info = {};
-        out_info.struct_size = sizeof(out_info);
-        return CRIMSON_API_HAS(api_, get_overlay_frame_info) && api_.get_overlay_frame_info(&out_info) != 0;
-    }
     bool IsMemoryReadable(const void* address, size_t bytes) const {
         return CRIMSON_API_HAS(api_, memory_is_readable) && api_.memory_is_readable(address, bytes) != 0;
     }
@@ -2486,10 +2481,6 @@ public:
     // The host draws the mod's key hints in its third-level footer before the Back guide.
     bool SetKeyHints(const std::vector<KeyHint>& hints) const { return mod_.SetKeyHints(hints); }
     bool ClearKeyHints() const { return mod_.ClearKeyHints(); }
-    // 呈现帧信息：宿主开着帧生成层时 frames_per_interval 大于 1，叠加层纹理会被贴到插帧上
-    // Present frame info: frames_per_interval is above 1 while a frame generation layer is on, which means the
-    // overlay texture is repeated on generated frames
-    bool GetOverlayFrameInfo(CrimsonOverlayFrameInfo& out_info) const { return client_.GetOverlayFrameInfo(out_info); }
     crimson::v1::Client& Client() noexcept { return client_; }
     const crimson::v1::Client& Client() const noexcept { return client_; }
     crimson::v1::Mod& Mod() noexcept { return mod_; }

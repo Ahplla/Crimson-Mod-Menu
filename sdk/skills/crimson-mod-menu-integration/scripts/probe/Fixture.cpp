@@ -121,6 +121,8 @@ Api MakeTable() {
     api.inspect_target_detour = Stub(api.inspect_target_detour);
     api.list_mod_hooks = Stub(api.list_mod_hooks);
     api.get_hook_diagnostics = Stub(api.get_hook_diagnostics);
+    // 已移除的帧信息查询：槽位仍在且恒返回 0，桩函数默认返回 0 正好一致
+    // Removed frame-info query: the slot remains and always returns 0, which the stub default already matches
     api.get_overlay_frame_info = Stub(api.get_overlay_frame_info);
     api.get_mod_data_dir = Stub(api.get_mod_data_dir);
     api.get_mod_file_path = Stub(api.get_mod_file_path);
@@ -165,6 +167,16 @@ Api MakeTable() {
         if (mode != FixtureMode::NullFunctionIcon) api.set_item_function_icon = Stub(api.set_item_function_icon);
     if constexpr (requires { api.report_save_failure; })
         if (mode != FixtureMode::NullSaveFailure) api.report_save_failure = Stub(api.report_save_failure);
+    if constexpr (requires { api.is_input_captured; })
+        api.is_input_captured = Stub(api.is_input_captured);
+    if constexpr (requires { api.register_mod_owned; })
+        api.register_mod_owned = Stub(api.register_mod_owned);
+    if constexpr (requires { api.unregister_mod_owned; })
+        api.unregister_mod_owned = Stub(api.unregister_mod_owned);
+    if constexpr (requires { api.open_custom_page_owned; })
+        api.open_custom_page_owned = Stub(api.open_custom_page_owned);
+    if constexpr (requires { api.set_overlay_layer_owned; })
+        api.set_overlay_layer_owned = Stub(api.set_overlay_layer_owned);
     return api;
 }
 

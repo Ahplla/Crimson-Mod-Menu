@@ -40,6 +40,12 @@ std::atomic<bool> g_menu_failed{};
 std::atomic<MenuSaveResult> g_menu_result{MenuSaveResult::None};
 std::atomic<std::uint64_t> g_radial_revision{1};
 std::atomic<GamepadIconStyle> g_gamepad_icon_style{GamepadIconStyle::Xbox};
+// 紧凑性能叠加层的实时快照：渲染线程逐帧读取这些原子量，不触碰配置锁。
+// Live compact overlay snapshot: the render thread reads these atomics every frame and never touches the config lock.
+std::atomic<bool>     g_compact_overlay_enabled{false};
+std::atomic<unsigned> g_compact_overlay_opacity{62};
+std::atomic<unsigned> g_compact_overlay_rgb{0x000000u};
+std::atomic<unsigned> g_compact_overlay_corner{0};
 std::atomic<bool> g_cfg_dirty{false};
 std::atomic<bool> g_toasts_enabled{true};
 HANDLE            g_wake_event = nullptr;
@@ -138,6 +144,27 @@ bool ParseBoolValue(std::string_view v, bool fallback) {
         return false;
     }
     return fallback;
+}
+
+// 解析六位 RGB 颜色配置值，允许前导 # 或 0x；长度或字符非法时返回 false
+// Parse a six-digit RGB colour value with an optional leading # or 0x; returns false on a bad length or character
+bool ParseRgbHexValue(std::string_view v, unsigned* out) {
+    if (!out) return false;
+    std::string t = TrimUtf8(v);
+    if (!t.empty() && t.front() == '#') t.erase(0, 1);
+    if (t.size() > 2 && t[0] == '0' && (t[1] == 'x' || t[1] == 'X')) t.erase(0, 2);
+    if (t.size() != 6) return false;
+    unsigned value = 0;
+    for (const char c : t) {
+        unsigned digit = 0;
+        if (c >= '0' && c <= '9') digit = static_cast<unsigned>(c - '0');
+        else if (c >= 'a' && c <= 'f') digit = static_cast<unsigned>(c - 'a') + 10u;
+        else if (c >= 'A' && c <= 'F') digit = static_cast<unsigned>(c - 'A') + 10u;
+        else return false;
+        value = value * 16u + digit;
+    }
+    *out = value;
+    return true;
 }
 
 // 校验按键绑定字符串：必须能解析且手柄标志匹配，否则返回 fallback
@@ -436,6 +463,25 @@ HostConfig HostConfigStore::Load() {
                 if (parsed.ec == std::errc{} && parsed.ptr == val.data() + val.size() && seconds >= 10 && seconds <= 600)
                     loaded.diagnostics_period_seconds = seconds;
             }
+            if (TryGetConfigValue(doc.value, "Diagnostics", "CompactOverlay", &val)) {
+                loaded.compact_overlay = ParseBoolValue(val, false);
+            }
+            if (TryGetConfigValue(doc.value, "Diagnostics", "CompactOverlayOpacity", &val)) {
+                unsigned percent = 62;
+                const auto parsed = std::from_chars(val.data(), val.data() + val.size(), percent);
+                if (parsed.ec == std::errc{} && parsed.ptr == val.data() + val.size())
+                    loaded.compact_overlay_opacity = std::clamp(percent, 20u, 100u);
+            }
+            if (TryGetConfigValue(doc.value, "Diagnostics", "CompactOverlayColor", &val)) {
+                unsigned rgb = 0;
+                if (ParseRgbHexValue(val, &rgb)) loaded.compact_overlay_rgb = rgb;
+            }
+            if (TryGetConfigValue(doc.value, "Diagnostics", "CompactOverlayCorner", &val)) {
+                unsigned corner = 0;
+                const auto parsed = std::from_chars(val.data(), val.data() + val.size(), corner);
+                if (parsed.ec == std::errc{} && parsed.ptr == val.data() + val.size() && corner <= 3)
+                    loaded.compact_overlay_corner = corner;
+            }
             if (TryGetConfigValue(doc.value, "Audio", "Volume", &val)) {
                 unsigned percent = 100;
                 const auto parsed = std::from_chars(val.data(), val.data() + val.size(), percent);
@@ -492,6 +538,10 @@ HostConfig HostConfigStore::Load() {
         thread_dump::SetRetentionLimit(loaded.crash_reports_per_type);
         Diagnostics::Instance().SetPeriodSeconds(loaded.diagnostics_period_seconds);
         g_gamepad_icon_style.store(loaded.gamepad_icon_style, std::memory_order_relaxed);
+        g_compact_overlay_enabled.store(loaded.compact_overlay, std::memory_order_relaxed);
+        g_compact_overlay_opacity.store(loaded.compact_overlay_opacity, std::memory_order_relaxed);
+        g_compact_overlay_rgb.store(loaded.compact_overlay_rgb, std::memory_order_relaxed);
+        g_compact_overlay_corner.store(loaded.compact_overlay_corner, std::memory_order_relaxed);
         g_cfg_dirty.store(false, std::memory_order_release);
     }
     return loaded;
@@ -608,6 +658,60 @@ void HostConfigStore::UpdateDiagnosticsEnabled(bool enabled) {
         g_cfg.diagnostics_enabled = enabled;
     }
     Diagnostics::Instance().SetEnabled(enabled);
+}
+
+// 紧凑性能叠加层的开关：只重写原子快照，渲染线程下一帧即可读到
+// Compact overlay switch: it only rewrites the atomic snapshot, so the render thread sees it on the next frame
+void HostConfigStore::UpdateCompactOverlayEnabled(bool enabled) {
+    {
+        std::lock_guard lock(g_cfg_mutex);
+        g_cfg.compact_overlay = enabled;
+    }
+    g_compact_overlay_enabled.store(enabled, std::memory_order_release);
+}
+
+// 背景不透明度百分比，收敛到 20 到 100，保证任何档位都还能看清数字
+// Background opacity percent, clamped to 20 through 100 so the digits stay readable at every step
+void HostConfigStore::UpdateCompactOverlayOpacity(unsigned percent) {
+    const unsigned clamped = std::clamp(percent, 20u, 100u);
+    {
+        std::lock_guard lock(g_cfg_mutex);
+        g_cfg.compact_overlay_opacity = clamped;
+    }
+    g_compact_overlay_opacity.store(clamped, std::memory_order_release);
+}
+
+// 背景颜色只接受 24 位 RGB，超出范围的值直接忽略
+// The background colour only accepts 24-bit RGB, anything above that range is ignored
+void HostConfigStore::UpdateCompactOverlayColor(unsigned rgb) {
+    if (rgb > 0xFFFFFFu) return;
+    {
+        std::lock_guard lock(g_cfg_mutex);
+        g_cfg.compact_overlay_rgb = rgb;
+    }
+    g_compact_overlay_rgb.store(rgb, std::memory_order_release);
+}
+
+// 显示角落只接受 0 到 3，其余取值忽略，避免绘制阶段再纠正
+// The display corner only accepts 0 through 3 so the draw stage never has to correct it
+void HostConfigStore::UpdateCompactOverlayCorner(unsigned corner) {
+    if (corner > 3) return;
+    {
+        std::lock_guard lock(g_cfg_mutex);
+        g_cfg.compact_overlay_corner = corner;
+    }
+    g_compact_overlay_corner.store(corner, std::memory_order_release);
+}
+
+// 读取紧凑性能叠加层的绘制参数，全部来自无锁原子快照
+// Read the compact overlay draw parameters, all taken from the lock-free atomic snapshot
+CompactOverlaySettings HostConfigStore::GetCompactOverlaySettings() const noexcept {
+    CompactOverlaySettings settings;
+    settings.enabled = g_compact_overlay_enabled.load(std::memory_order_relaxed);
+    settings.opacity_percent = g_compact_overlay_opacity.load(std::memory_order_relaxed);
+    settings.rgb = g_compact_overlay_rgb.load(std::memory_order_relaxed);
+    settings.corner = g_compact_overlay_corner.load(std::memory_order_relaxed);
+    return settings;
 }
 
 // 更新聚合周期，范围由诊断模块统一收敛到 10 到 600 秒
@@ -727,6 +831,10 @@ static void ApplyMenuValuesLocked(HostConfig values) {
     audio::SetVolume(g_cfg.ui_sound_volume * 0.01f);
     SetCallbackTimeoutMs(g_cfg.callback_timeout_ms);
     g_gamepad_icon_style.store(g_cfg.gamepad_icon_style, std::memory_order_relaxed);
+    g_compact_overlay_enabled.store(g_cfg.compact_overlay, std::memory_order_relaxed);
+    g_compact_overlay_opacity.store(g_cfg.compact_overlay_opacity, std::memory_order_relaxed);
+    g_compact_overlay_rgb.store(g_cfg.compact_overlay_rgb, std::memory_order_relaxed);
+    g_compact_overlay_corner.store(g_cfg.compact_overlay_corner, std::memory_order_relaxed);
 }
 
 void HostConfigStore::ResetDefaults() {
@@ -889,6 +997,14 @@ bool HostConfigStore::WriteConfigFile(const std::wstring& path, const HostConfig
     SetConfigValue(doc.value, "Diagnostics", "Performance", cfg.diagnostics_enabled ? "true" : "false");
     SetConfigValue(doc.value, "Diagnostics", "CrashReportsPerType", std::to_string(cfg.crash_reports_per_type));
     SetConfigValue(doc.value, "Diagnostics", "PeriodSeconds", std::to_string(cfg.diagnostics_period_seconds));
+    SetConfigValue(doc.value, "Diagnostics", "CompactOverlay", cfg.compact_overlay ? "true" : "false");
+    SetConfigValue(doc.value, "Diagnostics", "CompactOverlayOpacity", std::to_string(cfg.compact_overlay_opacity));
+    {
+        char rgb_hex[8]{};
+        std::snprintf(rgb_hex, sizeof(rgb_hex), "%06X", cfg.compact_overlay_rgb & 0xFFFFFFu);
+        SetConfigValue(doc.value, "Diagnostics", "CompactOverlayColor", rgb_hex);
+    }
+    SetConfigValue(doc.value, "Diagnostics", "CompactOverlayCorner", std::to_string(cfg.compact_overlay_corner));
     SetConfigValue(doc.value, "Notifications", "Enabled", cfg.toasts_enabled ? "true" : "false");
     SetConfigValue(doc.value, "Safety", "CallbackTimeoutMs", std::to_string(cfg.callback_timeout_ms));
     for (const auto& [mod_id, enabled] : cfg.mod_enabled)

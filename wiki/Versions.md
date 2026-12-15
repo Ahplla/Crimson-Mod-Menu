@@ -85,7 +85,7 @@ The first 384 bytes contain 47 operations, ending with dismiss_toast. Later capa
 | inspect_target_detour | 656 | 664 | 82 |
 | list_mod_hooks | 664 | 672 | 83 |
 | get_hook_diagnostics | 672 | 680 | 84 |
-| get_overlay_frame_info | 680 | 688 | 85 |
+| get_overlay_frame_info (retired) | 680 | 688 | 85 |
 | get_mod_data_dir | 688 | 696 | 86 |
 | get_mod_file_path | 696 | 704 | 87 |
 | file_open | 704 | 712 | 88 |
@@ -131,6 +131,8 @@ The first 384 bytes contain 47 operations, ending with dismiss_toast. Later capa
 | set_overlay_layer_owned | 1024 | 1032 | 128 |
 
 The previous 992 byte table remains a valid prefix through report_save_failure, and the 792 byte prefix remains valid through file_import_legacy. Use the returned struct_size and CRIMSON_API_HAS to check each capability before calling it.
+
+The retired frame information query keeps its byte range so every later member offset stays identical. The slot remains callable and always returns 0, so a mod built against an earlier build keeps loading and simply receives no timing.
 
 ## Capability checks
 
