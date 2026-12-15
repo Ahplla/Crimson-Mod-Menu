@@ -328,6 +328,37 @@ int TestHotkeyListeners() {
     HOTKEY_CHECK(worker.calls.load() >= 1 && worker.ok.load());
     input.keys[VK_F6] = true; sample(); HOTKEY_CHECK(events.count == 1 && events.item == "key");
     HOTKEY_CHECK(workerMod.Unregister() && !registry.HasHotkeyListeners());
+    // A failed replacement leaves the original SDK token owned and the old binding live.
+    crimson::App app("hotkey_sdk", "Hotkey SDK");
+    auto marker = std::make_shared<int>(0);
+    std::weak_ptr<int> old = marker;
+    int fired = 0, items = 0, replacement = 0;
+    bool survived = false, rebound = false;
+    HOTKEY_CHECK(app.OnHotkey("plain", "F8", [&, marker](const CrimsonHotkeyEvent&) {
+        if (++fired == 2) {
+            rebound = app.OnHotkey("plain", "F9", [&](const CrimsonHotkeyEvent&) { ++replacement; });
+            survived = !old.expired();
+        }
+    }));
+    marker.reset();
+    HOTKEY_CHECK(app.OnItemHotkey("item", "settings", "key", [&](const CrimsonHotkeyEvent&) { ++items; }));
+    HOTKEY_CHECK(app.Start(GetModuleHandleW(nullptr)));
+    HOTKEY_CHECK(!app.OnHotkey("plain", "NotAValidBinding", [](const CrimsonHotkeyEvent&) {}));
+    HOTKEY_CHECK(!old.expired());
+    HOTKEY_CHECK(!app.OnItemHotkey("item", "settings", "", [](const CrimsonHotkeyEvent&) {}));
+    auto press = [&](int key) { release(); input.keys[key] = true; sample(); };
+    press(VK_F8);
+    HOTKEY_CHECK(fired == 1 && registry.TriggerItemHotkey("hotkey_sdk", "settings", "key") && items == 1);
+    app.Stop();
+    HOTKEY_CHECK(!registry.HasHotkeyListeners());
+    HOTKEY_CHECK(app.Start(GetModuleHandleW(nullptr)));
+    press(VK_F8);
+    HOTKEY_CHECK(fired == 2 && rebound && survived && old.expired());
+    HOTKEY_CHECK(registry.TriggerItemHotkey("hotkey_sdk", "settings", "key") && items == 2);
+    press(VK_F9);
+    HOTKEY_CHECK(replacement == 1);
+    app.Stop();
+    HOTKEY_CHECK(!registry.HasHotkeyListeners());
     std::puts("[PASS] TestHotkeyListeners");
     return 0;
 #undef HOTKEY_CHECK
