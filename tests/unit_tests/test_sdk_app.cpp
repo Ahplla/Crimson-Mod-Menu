@@ -1,6 +1,7 @@
 // 验证高层声明式 SDK（crimson::App）以及 Client / Mod 新增辅助接口的完整行为。
 // Verify the declarative high-level SDK (crimson::App) and new Client / Mod helper methods end-to-end.
 #include "crimson_mod_menu.hpp"
+#include "bridge/cmm_i18n.h"
 #include "mod_discovery/cmm_registry.h"
 #include "mod_discovery/cmm_mod_persistence.h"
 
@@ -14,6 +15,87 @@
 #include <string>
 
 #define APP_EXPECT(x) do { if (!(x)) { std::printf("[FAIL] TestSdkApp:%d: %s\n", __LINE__, #x); return 1; } } while (false)
+
+int TestSdkLocalization() {
+    using namespace cmm;
+    auto& registry = ModRegistry::Instance();
+    registry.Clear();
+
+    for (const auto& entry : crimson::language::Languages) {
+        for (const char* alias : entry.aliases) {
+            if (!alias) break;
+            APP_EXPECT(I18nManager::CanonicalizeLanguageCode(alias) == entry.code);
+        }
+    }
+
+    crimson::App app("sdk_locale", "Name");
+    app.Description("Description").LocalizedInfo("PT_BR", "Nome", "Detalhes")
+       .LocalizedInfo("por-br", "Nome oficial")
+       .Homepage("https://example.com/", "Home", "Summary")
+       .LocalizedHomepage("pt-br", "Início", "Resumo");
+    auto tab = app.Tab("General", "General").Localized(" por_BR ", "Geral").Localized("pt-br", "Alias");
+    auto section = tab.Section("Display", "Display").Localized("pt-BR", "Tela");
+    auto color = section.Dropdown("Color", "Color", 1, {"Blue", "Green"});
+    color.Localized("PT_br", "Cor", "Ajuda").Localized("unknown", "Other")
+         .Localized("eng", "Colour").Localized("deu", "Farbe").Localized("fra", "Couleur")
+         .Localized("zh-cn", "颜色").Localized("zh-tw", "顏色")
+         .Localized("es-ES", "España").Localized("es-419", "México")
+         .LocalizedTooltip("pt", "Dica")
+         .LocalizedOptions("pt-br", {"Azul", "Verde"})
+         .LocalizedOptions("de", {"Blau"}).LocalizedOptions("fr", {"Bleu", ""});
+    section.EnumButton("Mode", "Mode", 0, {"A", "B"})
+           .LocalizedOptions("por-br", {"Um", "Dois"}).LocalizedOptions("pt", {"X", "Y"});
+    section.MultiSelect("Flags", "Flags", 2, {"A", "B"}).LocalizedOptions("pt", {"OK", "OK"});
+    section.ProgressBar("Progress", "Progress", 1.0f, 0.0f, 100.0f).Localized("pt", "Progresso", "Barra");
+    section.StatusBadge("State", "State", "OK").Localized("pt", "Estado", "Atual");
+    APP_EXPECT(app.Start(GetModuleHandleW(nullptr)));
+
+    struct Case { const char* alias; const char* code; const char* title; };
+    for (const auto& test : {
+        Case{"EN_us", "eng", "Colour"}, {"zh-Hans", "zho-cn", "颜色"}, {"zh-HK", "zho-tw", "顏色"},
+        {"ko", "kor", "Color"}, {"ja", "jpn", "Color"}, {"de", "ger", "Farbe"}, {"fr", "fre", "Couleur"},
+        {"es", "spa-es", "España"}, {"es_MX", "spa-mx", "México"}, {" PT_br ", "por-br", "Cor"},
+        {"ru", "rus", "Color"}, {"it", "ita", "Color"}, {"pl", "pol", "Color"}, {"tr", "tur", "Color"},
+        {"ar", "ara", "Color"}, {"brazilian", "por-br", "Cor"}}) {
+        APP_EXPECT(I18nManager::CanonicalizeLanguageCode(test.alias) == test.code);
+        APP_EXPECT(I18nManager::CanonicalizeLanguageCode(test.code) == test.code);
+        registry.EnsureModListInfoLoaded(test.code);
+        registry.EnsureModTabsLoaded(0, test.code);
+        registry.EnsureTabContentLoaded(0, 1, test.code);
+        const bool pt = std::string_view(test.code) == crimson::language::BrazilianPortuguese;
+        if (pt) {
+            APP_EXPECT(app.UpdateProgressBar("General", "Progress", 25.0f));
+            APP_EXPECT(app.UpdateStatusBadge("General", "State", "OK"));
+        }
+        RegisteredMod mod;
+        APP_EXPECT(registry.GetModSnapshot(0, mod) && mod.tabs.size() == 2);
+        APP_EXPECT(mod.tabs[1].sections.size() == 1);
+        const auto& display = mod.tabs[1].sections[0];
+        const auto& items = display.items;
+        APP_EXPECT(items.size() == 5 && items[0].key == "Color" && items[0].title == test.title);
+        APP_EXPECT(items[0].default_value.int_val == 1 && items[0].current_value.int_val == 1);
+        APP_EXPECT(items[0].options.size() == 2 && items[0].options[0] == (pt ? "Azul" : "Blue"));
+        APP_EXPECT(items[0].options[1] == (pt ? "Verde" : "Green"));
+        APP_EXPECT(items[0].tooltip == (pt ? "Dica" : ""));
+        if (pt) {
+            APP_EXPECT(mod.mod_name == "Nome oficial" && mod.mod_description == "Detalhes");
+            APP_EXPECT(mod.tabs[0].title == "Início" && mod.tabs[1].title == "Geral");
+            APP_EXPECT(display.title == "Tela" && items[0].description == "Ajuda");
+            APP_EXPECT(items[1].options == std::vector<std::string>({"Um", "Dois"}));
+            APP_EXPECT(items[2].options == std::vector<std::string>({"OK", "OK"}));
+            APP_EXPECT(items[2].current_value.int_val == 2);
+            APP_EXPECT(items[3].title == "Progresso" && items[3].description == "Barra");
+            APP_EXPECT(items[4].title == "Estado" && items[4].description == "Atual");
+        }
+    }
+    APP_EXPECT(I18nManager::CanonicalizeLanguageCode("unknown") == "Auto");
+    APP_EXPECT(I18nManager::CanonicalizeLanguageCode("Deutsch") == "ger");
+    APP_EXPECT(I18nManager::CanonicalizeLanguageCode("system") == "Auto");
+    app.Stop();
+    registry.Clear();
+    std::printf("[PASS] TestSdkLocalization\n");
+    return 0;
+}
 
 int TestSdkApp() {
     using namespace cmm;
@@ -76,7 +158,8 @@ int TestSdkApp() {
         sec.Slider("Scale", "Scale", scale, 0.25f, 5.0f, 0.25f, "%.2fx")
            .RequiresRestart();
 
-        sec.Dropdown("Mode", "Mode", mode, {"Low", "Mid", "High"});
+        sec.Dropdown("Mode", "Mode", mode, {"Low", "Mid", "High"})
+           .LocalizedOptions("zh-cn", {"低", "中", "高"});
         sec.Text("Label", "Label", label, 64);
         sec.Color("Tint", "Tint", tint);
         sec.IntSlider("OwnedCount", "Owned Count", 7, 0, 100);
@@ -170,6 +253,7 @@ int TestSdkApp() {
         // 保存到宿主持久化并校验 OnSave 与深拷贝 OnSaveEntries 回调。
         // Save to host persistence and verify OnSave and deep-copied OnSaveEntries callbacks.
         APP_EXPECT(registry.SaveMod(0));
+        APP_EXPECT(registry.ApplySettingChange("sdk_app_test", "General", "Mode", OwnedSettingValue::FromC(crimson::Value(1))));
         APP_EXPECT(saves == 1 && saved_entry_count > 0);
 
         // 修改后触发放弃，确认自动还原到上次保存快照。
@@ -177,10 +261,21 @@ int TestSdkApp() {
         APP_EXPECT(registry.ApplySettingChange("sdk_app_test", "General", "OwnedCount", OwnedSettingValue::FromC(crimson::Value(99))));
         APP_EXPECT(app.GetInt("General", "OwnedCount") == 99);
         APP_EXPECT(registry.DiscardModChanges(0));
+        APP_EXPECT(mode.Get() == 2);
         APP_EXPECT(app.GetInt("General", "OwnedCount") == 42);
         // 放弃修改后由界面重新加载页签内容，验证快照恢复后 UpdateProgressBar 等实时更新接口仍可用。
         // Reload tab content after discard as the UI does, verifying live updates like UpdateProgressBar work afterward.
         registry.EnsureTabContentLoaded(0, 1, "en");
+        APP_EXPECT(registry.GetModSnapshot(0, mods[0]));
+        APP_EXPECT(mods[0].tabs.size() == 2 && mods[0].tabs[1].sections.size() == 1);
+        APP_EXPECT(mods[0].tabs[1].sections[0].items.size() > 2);
+        APP_EXPECT(mods[0].tabs[1].sections[0].items[2].options == std::vector<std::string>({"Low", "Mid", "High"}));
+        registry.EnsureTabContentLoaded(0, 1, "zho-cn");
+        APP_EXPECT(registry.GetModSnapshot(0, mods[0]));
+        APP_EXPECT(mods[0].tabs.size() == 2 && mods[0].tabs[1].sections.size() == 1);
+        APP_EXPECT(mods[0].tabs[1].sections[0].items.size() > 2);
+        APP_EXPECT(mods[0].tabs[1].sections[0].items[2].options == std::vector<std::string>({"低", "中", "高"}));
+        APP_EXPECT(mode.Get() == 2);
 
         // 校验恢复默认值。
         // Verify reset to defaults.
