@@ -19,6 +19,7 @@ std::map<std::string, CrimsonModRegistration> registrations;
 std::vector<bsx_lua_ui_panel_v5> panels;
 unsigned actions{}, writes{}, refreshes{}, managed{}, reports{};
 std::uint64_t lastWidget{};
+std::vector<std::uint64_t> delivered;
 bool lastBool{};
 std::int32_t lastInt{};
 bool available = true, validVersion = true, refuseWrites = false, largeList = false;
@@ -31,6 +32,7 @@ std::size_t Snapshot(void*, bsx_lua_ui_panel_v5* out, std::size_t count) {
     return panels.size();
 }
 int Action(void*, std::uint64_t, std::uint64_t widget, std::uint32_t, std::uint8_t boolean, float, std::int32_t intVal, const char* text, const float*) {
+    delivered.push_back(widget);
     ++actions; lastWidget = widget; lastBool = boolean != 0; lastInt = intVal; lastText = text ? text : ""; return 1;
 }
 int Items(void*, std::uint64_t, std::uint64_t, std::uint32_t* version, char* out, std::size_t capacity, std::size_t* bytes) {
@@ -146,6 +148,47 @@ int main() {
     const auto beforeListChange = actions; panel.widgets[2].list_version = 8;
     adapter.Poll(Lookup); CHECK(actions == beforeListChange);
     panel.widgets[2].list_version = 7;
+    adapter.Poll(Lookup);
+    // InteractWithItem also sends a NONE change for each button. Preserve both clicks once each.
+    const auto click = [&] {
+        reg.on_button_clicked(tab.c_str(), buttonKey.c_str(), reg.user_data);
+        CrimsonSettingValue none{};
+        none.type = CRIMSON_VALUE_NONE;
+        reg.on_setting_changed(tab.c_str(), buttonKey.c_str(), &none, reg.user_data);
+    };
+    delivered.clear();
+    click(); click(); adapter.Poll(Lookup);
+    CHECK((delivered == std::vector<std::uint64_t>{12, 12}));
+    delivered.clear();
+    value = crimson::Value(true); reg.on_setting_changed(tab.c_str(), toggleKey.c_str(), &value, reg.user_data);
+    click();
+    value = crimson::Value(false); reg.on_setting_changed(tab.c_str(), toggleKey.c_str(), &value, reg.user_data);
+    adapter.Poll(Lookup);
+    CHECK((delivered == std::vector<std::uint64_t>{11, 12, 11}) && !lastBool);
+
+    // Keep the provider index selected in the displayed snapshot across a sentinel change.
+    panel.widgets[2].int_value = -1;
+    adapter.Poll(Lookup);
+    value = crimson::Value(1);
+    auto count = actions;
+    reg.on_setting_changed(tab.c_str(), listKey.c_str(), &value, reg.user_data);
+    panel.widgets[2].int_value = 0;
+    adapter.Poll(Lookup);
+    CHECK(actions == count + 1 && lastWidget == 13 && lastInt == 0);
+    reg.on_setting_changed(tab.c_str(), listKey.c_str(), &value, reg.user_data);
+    panel.widgets[2].int_value = -1;
+    adapter.Poll(Lookup);
+    CHECK(actions == count + 2 && lastInt == 1);
+
+    // A changed snapshot plus a queued click must publish its descriptors only once.
+    panel.widgets[0].bool_value = !panel.widgets[0].bool_value;
+    const auto publishes = refreshes;
+    click();
+    adapter.Poll(Lookup);
+    CHECK(refreshes == publishes + 1);
+    adapter.Poll(Lookup);
+    CHECK(refreshes == publishes + 2);
+
     const auto previous = actions; panel.panel_id = 20; panel.widgets[0].widget_id = 21;
     adapter.Poll(Lookup); CHECK(actions == previous);
     CHECK(reg.get_tabs("eng", &tabs, reg.user_data) && tab == tabs.tabs[0].key);
@@ -178,6 +221,19 @@ int main() {
     adapter.Poll(Lookup);
     CHECK(reg.get_tabs("eng", &tabs, reg.user_data) && tabs.tab_count == 7);
     CHECK(reg.get_tab_content("more_panels", "eng", &content, reg.user_data) && content.sections[0].item_count == 10);
+    // The second tab also needs its new key registered after a widget changes kind.
+    const std::string second = tabs.tabs[1].key;
+    radial.clear();
+    panels[1].widgets[0].kind = BSX_LUA_UI_INPUT_TEXT;
+    adapter.Poll(Lookup);
+    CHECK(reg.get_tab_content(second.c_str(), "eng", &content, reg.user_data));
+    const auto changedKey = second + "\n" + content.sections[0].items[0].key;
+    CHECK(radial.count(changedKey) && radial.at(changedKey) == CRIMSON_RADIAL_HIDE);
+    const auto beforeOverflow = actions;
+    const auto beforeReports = reports;
+    for (unsigned i = 0; i < 257; ++i) click();
+    adapter.Poll(Lookup);
+    CHECK(actions == beforeOverflow + 256 && reports == beforeReports + 1);
     adapter.Stop(); CHECK(registrations.empty());
     reg.on_setting_changed(tab.c_str(), toggleKey.c_str(), &value, reg.user_data);
     reg.on_button_clicked(tab.c_str(), buttonKey.c_str(), reg.user_data);
