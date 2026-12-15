@@ -2364,7 +2364,6 @@ public:
             std::lock_guard<std::mutex> lock(mutex_);
             dialog_tokens_.clear();
             input_dialog_tokens_.clear();
-            hotkey_tokens_.clear();
             overlay_tokens_.clear();
             page_token_.reset();
         }
@@ -2747,55 +2746,28 @@ public:
         return handle;
     }
 
-    // 带 lambda 的热键监听（Start 前调用会在 Start 时自动注册）
-    // Lambda-based hotkey listeners (calling before Start registers them automatically on Start)
+    // 监听声明跨 Stop/Start 保留。宿主拒绝替换时保留原回调。
+    // Declarations survive Stop/Start. A rejected replacement keeps the previous callback.
     bool OnHotkey(std::string hotkey_id, std::string binding, std::function<void(const CrimsonHotkeyEvent&)> callback) {
         if (hotkey_id.empty() || !callback) return false;
-        HotkeyToken* raw_token = nullptr;
-        std::unique_ptr<HotkeyToken> retired_token;
-        bool started = false;
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            auto token = std::make_unique<HotkeyToken>();
-            token->app = this;
-            token->id = hotkey_id;
-            token->binding = std::move(binding);
-            token->callback = std::move(callback);
-            raw_token = token.get();
-            auto& slot = hotkey_tokens_[hotkey_id];
-            retired_token = std::move(slot);
-            slot = std::move(token);
-            started = started_;
-        }
-        // 在宿主完成替换并同步旧回调后再释放 retired_token。
-        // Keep retired_token alive until the host replaces the listener and drains any active callback.
-        return started ? mod_.ListenHotkey(raw_token->id.c_str(), raw_token->binding.c_str(), &App::CallbackHotkey, raw_token) : true;
+        auto token = std::make_shared<HotkeyToken>();
+        token->app = this;
+        token->id = std::move(hotkey_id);
+        token->binding = std::move(binding);
+        token->callback = std::move(callback);
+        return InstallHotkey(std::move(token));
     }
 
     bool OnItemHotkey(std::string hotkey_id, std::string tab_key, std::string item_key,
                       std::function<void(const CrimsonHotkeyEvent&)> callback) {
-        if (hotkey_id.empty() || !callback) return false;
-        HotkeyToken* raw_token = nullptr;
-        std::unique_ptr<HotkeyToken> retired_token;
-        bool started = false;
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            auto token = std::make_unique<HotkeyToken>();
-            token->app = this;
-            token->id = hotkey_id;
-            token->tab_key = std::move(tab_key);
-            token->item_key = std::move(item_key);
-            token->callback = std::move(callback);
-            raw_token = token.get();
-            auto& slot = hotkey_tokens_[hotkey_id];
-            retired_token = std::move(slot);
-            slot = std::move(token);
-            started = started_;
-        }
-        return started
-            ? mod_.ListenItemHotkey(raw_token->id.c_str(), raw_token->tab_key.c_str(), raw_token->item_key.c_str(),
-                                    &App::CallbackHotkey, raw_token)
-            : true;
+        if (hotkey_id.empty() || tab_key.empty() || item_key.empty() || !callback) return false;
+        auto token = std::make_shared<HotkeyToken>();
+        token->app = this;
+        token->id = std::move(hotkey_id);
+        token->tab_key = std::move(tab_key);
+        token->item_key = std::move(item_key);
+        token->callback = std::move(callback);
+        return InstallHotkey(std::move(token));
     }
 
     // 带类型的托管 Hook 快捷方法（自动随模组启停，并在 Stop 时由宿主统一清理）
@@ -3908,7 +3880,7 @@ private:
         App* app = nullptr;
         std::function<void(CrimsonDialogResult, const std::string&)> callback;
     };
-    struct HotkeyToken {
+    struct HotkeyToken : std::enable_shared_from_this<HotkeyToken> {
         App* app = nullptr;
         std::string id;
         std::string binding;
@@ -3916,6 +3888,40 @@ private:
         std::string item_key;
         std::function<void(const CrimsonHotkeyEvent&)> callback;
     };
+    struct HotkeySlot {
+        std::shared_ptr<HotkeyToken> current;
+        bool updating = false;
+    };
+
+    bool InstallHotkey(std::shared_ptr<HotkeyToken> token, bool restore = false) {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            auto& slot = hotkey_tokens_[token->id];
+            // 同一 ID 更新中不能等待。宿主可能正等待回调返回。
+            // Never wait on a competing update. The host may be draining this callback.
+            if (slot.updating || (restore && slot.current != token)) return false;
+            if (!started_) {
+                slot.current.swap(token);
+                return true;
+            }
+            slot.updating = true;
+        }
+
+        // Do not hold the app mutex across a call that can wait for a callback.
+        const bool ok = token->item_key.empty()
+            ? mod_.ListenHotkey(token->id.c_str(), token->binding.c_str(), &App::CallbackHotkey, token.get())
+            : mod_.ListenItemHotkey(token->id.c_str(), token->tab_key.c_str(), token->item_key.c_str(),
+                                    &App::CallbackHotkey, token.get());
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            auto& slot = hotkey_tokens_.at(token->id);
+            slot.updating = false;
+            if (ok) slot.current.swap(token);
+            else if (!slot.current) hotkey_tokens_.erase(token->id);
+        }
+        return ok;
+    }
+
     struct OverlayToken {
         App* app = nullptr;
         std::function<void(const CrimsonOverlayRenderContext&)> on_render;
@@ -4236,7 +4242,7 @@ private:
         std::vector<std::pair<std::string, bool>> managed_tabs;
         std::vector<PostTabActions> tab_actions;
         std::vector<PostItem> post_items;
-        std::vector<HotkeyToken*> hotkeys;
+        std::vector<std::shared_ptr<HotkeyToken>> hotkeys;
         bool has_enabled_cb = false;
         uint32_t enabled_flags = CRIMSON_MOD_ENABLE_DEFAULT;
         {
@@ -4288,7 +4294,7 @@ private:
                     }
                 }
             }
-            for (const auto& kv : hotkey_tokens_) hotkeys.push_back(kv.second.get());
+            for (const auto& kv : hotkey_tokens_) if (kv.second.current) hotkeys.push_back(kv.second.current);
             has_enabled_cb = static_cast<bool>(on_enabled_changed_);
             enabled_flags = enabled_listener_flags_;
         }
@@ -4374,13 +4380,7 @@ private:
                 mod_.SetItemChart(pi.tab.c_str(), pi.key.c_str(), &chart);
             }
         }
-        for (auto* hk : hotkeys) {
-            if (!hk->tab_key.empty() && !hk->item_key.empty()) {
-                mod_.ListenItemHotkey(hk->id.c_str(), hk->tab_key.c_str(), hk->item_key.c_str(), &App::CallbackHotkey, hk);
-            } else {
-                mod_.ListenHotkey(hk->id.c_str(), hk->binding.c_str(), &App::CallbackHotkey, hk);
-            }
-        }
+        for (auto& hk : hotkeys) InstallHotkey(std::move(hk), true);
         if (has_enabled_cb) {
             mod_.SetEnabledListener(&App::CallbackEnabledChanged, this, enabled_flags);
         }
@@ -4896,7 +4896,9 @@ private:
         CallbackScope scope(self);
         if (!scope) return;
         try {
-            if (token->callback) token->callback(*event);
+            // The callback may replace its own registration while executing.
+            auto hold = token->shared_from_this();
+            if (hold->callback) hold->callback(*event);
         } catch (const std::exception& e) {
             if (self) self->RecordCallbackError(e.what());
         } catch (...) {
@@ -5093,7 +5095,7 @@ private:
     uint32_t enabled_listener_flags_ = CRIMSON_MOD_ENABLE_DEFAULT;
     std::unordered_map<DialogToken*, std::unique_ptr<DialogToken>> dialog_tokens_;
     std::unordered_map<InputDialogToken*, std::unique_ptr<InputDialogToken>> input_dialog_tokens_;
-    std::unordered_map<std::string, std::unique_ptr<HotkeyToken>> hotkey_tokens_;
+    std::unordered_map<std::string, HotkeySlot> hotkey_tokens_;
     std::unordered_map<std::string, std::unique_ptr<OverlayToken>> overlay_tokens_;
     std::unique_ptr<CustomPageToken> page_token_;
 };
