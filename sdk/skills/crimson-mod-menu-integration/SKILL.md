@@ -21,6 +21,7 @@ Open only the references relevant to the task. Paths in the table below are rela
 | Registration, controls, and safety | wiki/Registration.md, wiki/Settings.md, wiki/Controls.md, wiki/Safety.md, tests/sample_mod/sample_mod.cpp |
 | Persistence, files, and logging | wiki/Host-Persistence.md, wiki/External-INI.md, wiki/Managed-Files.md, wiki/Logging.md |
 | Input, localization, and enable state | wiki/Bindings.md, wiki/Hotkeys.md, wiki/Localization.md, wiki/Enabling-Mods.md, include/crimson_mod_menu_enable_api.h |
+| Overlay backend, key hints and function icons | wiki/Overlays.md, wiki/Actions-and-Layout.md, wiki/Pages.md |
 | Hooks and memory scanning | wiki/Hooks-and-Scanning.md, wiki/Callback-Timeouts.md |
 
 ## Core Rules

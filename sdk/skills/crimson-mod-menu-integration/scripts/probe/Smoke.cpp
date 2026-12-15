@@ -11,6 +11,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <source_location>
+#include <tuple>
 
 namespace {
 
@@ -149,11 +150,26 @@ int wmain(int argc, wchar_t** argv) {
     Require(CRIMSON_API_HAS(api, file_import_legacy) && !CRIMSON_API_HAS(api, file_copy));
     Require(!CRIMSON_API_HAS(api, ini_update) && !api.ini_update && !api.prepare_hook_memory);
 
+    // Test each new capability at the last prefix that excludes it.
+    for (const auto& tail : {
+        std::tuple{960u, FixtureMode::Prefix960, FixtureMode::NullBackend},
+        std::tuple{968u, FixtureMode::Prefix968, FixtureMode::NullKeyHints},
+        std::tuple{976u, FixtureMode::Prefix976, FixtureMode::NullFunctionIcon}}) {
+        const auto [size, prefix, malformed] = tail;
+        if (sizeof(api) <= size) continue;
+        set_mode(prefix);
+        Require(Connect(fixture, api) == ConnectResult::Ready && api.struct_size == size);
+        Require(CRIMSON_API_HAS(api, prepare_hook_memory));
+        set_mode(malformed);
+        Require(Connect(fixture, api) == ConnectResult::ApiUnavailable && api.struct_size == 0);
+    }
+
     SaveRequest request;
     IniToggle settings(false, RecordSave, &request);
     const auto reg = settings.Registration("cmm_template_probe", "Probe", "0.1", "Fixture");
     set_mode(FixtureMode::Full);
     Require(Connect(fixture, api) == ConnectResult::Ready);
+    Require(api.struct_size == sizeof(api));
     auto invalid_reg = reg;
     ++invalid_reg.abi_version;
     Require(api.register_mod(&invalid_reg) == 0 && get_registration() == nullptr);
