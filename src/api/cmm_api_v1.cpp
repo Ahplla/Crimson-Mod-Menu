@@ -187,33 +187,10 @@ int SetOverlayLayer(const char* mod_id, const char* layer_id, const CrimsonOverl
     return cmm::api::Guarded("SetOverlayLayer", 0, [&] { return (mod_id && layer_id && cmm::ModRegistry::Instance().SetOverlayLayer(mod_id, layer_id, layer)) ? 1 : 0; });
 }
 
-// 查询最近一个呈现帧的序号与呈现时刻；struct_size 只需覆盖到 frame_seconds，新字段按实际大小决定是否写入
-// Query the latest presented frame index and present timing; struct_size only has to cover up to frame_seconds and
-// the newer fields are written only when the caller has room for them
-int GetOverlayFrameInfo(CrimsonOverlayFrameInfo* out_info) {
-    return cmm::api::Guarded("GetOverlayFrameInfo", 0, [&] {
-        // 旧版调用方按旧结构大小传入，仍然成功返回，只是读不到新增字段
-        // Older callers pass the older structure size and still succeed, they simply cannot read the new fields
-        constexpr std::uint32_t kBaseSize = static_cast<std::uint32_t>(offsetof(CrimsonOverlayFrameInfo, frames_per_interval));
-        if (!out_info || out_info->struct_size < kBaseSize) return 0;
-        std::uint64_t frameIndex = 0;
-        std::int64_t presentQpc = 0;
-        double qpcFrequency = 0.0;
-        float frameSeconds = 0.0f;
-        auto& engine = cmm::hook::DxgiPresentHookEngine::Instance();
-        engine.GetFrameStats(&frameIndex, &presentQpc, &qpcFrequency, &frameSeconds);
-        out_info->frame_index = frameIndex;
-        out_info->present_qpc = presentQpc;
-        out_info->qpc_frequency = qpcFrequency;
-        out_info->frame_seconds = frameSeconds;
-        if (out_info->struct_size >= kBaseSize + sizeof(std::uint32_t)) {
-            out_info->frames_per_interval = engine.GetFramesPerInterval();
-        }
-        if (out_info->struct_size >= kBaseSize + 2 * sizeof(std::uint32_t)) {
-            out_info->flags = engine.IsFrameGenerationActive() ? CRIMSON_OVERLAY_FRAME_FLAG_FRAME_GENERATION : 0u;
-        }
-        return 1;
-    });
+// 已移除的帧信息查询：保留槽位并恒返回 0，使后面所有成员的偏移保持不变
+// Retired frame-info query: the slot stays and always returns 0 so every later member keeps its offset
+int GetOverlayFrameInfo(void*) {
+    return cmm::api::Guarded("GetOverlayFrameInfo", 0, [] { return 0; });
 }
 // 宽字符路径转 UTF-8，容量不足返回 0
 // Convert a wide path to UTF-8, returning 0 when the buffer is too small
@@ -673,6 +650,8 @@ const CrimsonModMenuApiV1 kApiV1 = {
             return cmm::hook::ManagedHookManager::Instance().GetDiagnostics(out_diag) ? 1 : 0;
         });
     },
+    // 已移除的帧信息查询：槽位恒返回 0，只为保持后续成员偏移不变
+    // Retired frame-info query: the slot always returns 0 only so later members keep their offsets
     &GetOverlayFrameInfo,
     &GetModDataDir,
     &GetModFilePath,

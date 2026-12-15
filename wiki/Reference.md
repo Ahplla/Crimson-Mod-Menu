@@ -92,7 +92,6 @@ On Windows x64, the current v1 table is 1032 bytes and contains api_version, str
 | inspect_target_detour | int | const void* target, CrimsonDetourInfo* out_info | Decode a pre-existing entry jump and target module; see [Hooks and memory scanning](Hooks-and-Scanning.md) |
 | list_mod_hooks | int | const char* mod_id, CrimsonHookInfo* out_infos, uint32_t max_count, uint32_t* out_total_count | Enumerate hooks owned by one mod or all mods when mod_id is NULL; see [Hooks and memory scanning](Hooks-and-Scanning.md) |
 | get_hook_diagnostics | int | CrimsonHookDiagnostics* out_diag | Query process-wide multi-hook counts, max chain depth, and last error; see [Hooks and memory scanning](Hooks-and-Scanning.md) |
-| get_overlay_frame_info | int | CrimsonOverlayFrameInfo* out_info | Query the latest presented frame index, present timing and frame interval; see [Overlays](Overlays.md) |
 | get_mod_data_dir | int | const char* mod_id, char* out_path, uint32_t capacity | Query the module folder in UTF-8, creating it when missing; see [Managed files](Managed-Files.md) |
 | get_mod_file_path | int | const char* mod_id, const char* relative, char* out_path, uint32_t capacity | Resolve a relative path inside the module folder; absolute paths, drive letters and parent segments are rejected |
 | file_open | CrimsonFileHandle | const char* mod_id, const char* relative, uint32_t mode | Open a streaming handle with CrimsonFileMode bits; 0 means failure |
