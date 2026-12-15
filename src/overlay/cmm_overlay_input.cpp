@@ -224,6 +224,7 @@ XInputDisconnectedPollGate g_xinputPollGate;
 constexpr DWORD kXInputHookDrainTimeoutMs = 500;
 #ifdef CMM_UNIT_TESTS
 std::atomic<XInputGetStateFn> g_testXInputReader{nullptr};
+thread_local const OverlayInput::BindingKeyState* g_testBindingKeys = nullptr;
 #endif
 
 // 内联 Hook：只转发到本模块（Slot）自己的跳板，菜单打开时清零手柄状态
@@ -2792,6 +2793,10 @@ void OverlayInput::UpdateGamepad() {
 void OverlayInput::SetXInputReaderForTests(DWORD (WINAPI* reader)(DWORD, XINPUT_STATE*)) {
     g_testXInputReader.store(reader, std::memory_order_release);
 }
+
+const OverlayInput::BindingKeyState* OverlayInput::SetBindingKeyStateForTests(const BindingKeyState* keys) noexcept {
+    return std::exchange(g_testBindingKeys, keys);
+}
 #endif
 
 void OverlayInput::SetVirtualGamepadState(const XINPUT_GAMEPAD& gamepad) {
@@ -3066,6 +3071,22 @@ bool OverlayInput::ToggleBindingTypesText() const noexcept {
         (code >= VK_NUMPAD0 && code <= VK_DIVIDE) || IsKeyboardPunctuationKey(code);
 }
 
+static std::uint32_t ReadBindingModifiers(UINT mainKey) noexcept {
+    const auto down = [](UINT key) {
+#ifdef CMM_UNIT_TESTS
+        if (g_testBindingKeys) return (*g_testBindingKeys)[key];
+#endif
+        return (::GetKeyState(key) & 0x8000) != 0;
+    };
+    // 当前修饰键掩码：1=Ctrl，2=Alt，4=Shift（排除被作为主键触发的修饰键本身）
+    // Current modifier mask: 1=Ctrl, 2=Alt, 4=Shift (exclude the modifier being triggered as main key)
+    std::uint32_t modifiers = 0;
+    if (mainKey != VK_CONTROL && down(VK_CONTROL)) modifiers |= 1u;
+    if (mainKey != VK_MENU && down(VK_MENU)) modifiers |= 2u;
+    if (mainKey != VK_SHIFT && down(VK_SHIFT)) modifiers |= 4u;
+    return modifiers;
+}
+
 // 判断按键是否匹配当前开关热键（键码与修饰键掩码须完全一致）
 // Check whether vk matches the toggle hotkey (key code and modifier mask must match exactly)
 bool OverlayInput::MatchesToggleKey(UINT vk) const noexcept {
@@ -3080,15 +3101,9 @@ bool OverlayInput::MatchesToggleKey(UINT vk) const noexcept {
     if (normVk != code) return false;
 
     const std::uint32_t reqMods = m_toggleKeyMods.load(std::memory_order_acquire);
-    // 当前修饰键掩码：1=Ctrl，2=Alt，4=Shift（排除被作为主键触发的修饰键本身）
-    // Current modifier mask: 1=Ctrl, 2=Alt, 4=Shift (exclude the modifier being triggered as main key)
-    std::uint32_t curMods = 0u;
-    if (normVk != VK_CONTROL && (::GetKeyState(VK_CONTROL) & 0x8000) != 0) curMods |= 1u;
-    if (normVk != VK_MENU && (::GetKeyState(VK_MENU) & 0x8000) != 0) curMods |= 2u;
-    if (normVk != VK_SHIFT && (::GetKeyState(VK_SHIFT) & 0x8000) != 0) curMods |= 4u;
     // 须与要求完全一致（多按了修饰键也不算匹配）
     // Must match exactly (extra modifiers don't count as a match)
-    return curMods == reqMods;
+    return ReadBindingModifiers(normVk) == reqMods;
 }
 
 // 设置轮盘快捷菜单绑定；空串或无法解析的绑定表示该侧不触发。
@@ -3117,11 +3132,7 @@ bool OverlayInput::MatchesRadialKey(UINT vk) const noexcept {
     if (normVk != code) return false;
     const std::uint32_t reqMods = m_radialKeyMods.load(std::memory_order_acquire);
     if (code == m_toggleKeyCode.load(std::memory_order_acquire) && reqMods == m_toggleKeyMods.load(std::memory_order_acquire)) return false;
-    std::uint32_t curMods = 0u;
-    if (normVk != VK_CONTROL && (::GetKeyState(VK_CONTROL) & 0x8000) != 0) curMods |= 1u;
-    if (normVk != VK_MENU && (::GetKeyState(VK_MENU) & 0x8000) != 0) curMods |= 2u;
-    if (normVk != VK_SHIFT && (::GetKeyState(VK_SHIFT) & 0x8000) != 0) curMods |= 4u;
-    return curMods == reqMods;
+    return ReadBindingModifiers(normVk) == reqMods;
 }
 
 // 只有完整菜单与弹窗都未占用输入（或轮盘本身已打开）时，触发键上升沿才产生动作。

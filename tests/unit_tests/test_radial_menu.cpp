@@ -2,6 +2,7 @@
 // Radial quick menu: direction selection, paging/back state machine, control filtering, registry-driven changes, trigger and input isolation, and offscreen preview rendering.
 #include "crimson_mod_menu.hpp"
 #include "test_api_access.h"
+#include "test_keyboard_state.h"
 #include "mod_discovery/cmm_registry.h"
 #include "overlay/ui/cmm_radial_menu.h"
 #include "overlay/ui/cmm_ui_controller.h"
@@ -867,11 +868,19 @@ int TestRadialMenu() {
     RADIAL_CHECK(pendingRadial() == 0);
     input.CancelKeybindCapture();
     input.ProcessRadialKeyState(false, true);
-    RADIAL_CHECK(input.MatchesRadialKey(VK_F6) && !input.MatchesRadialKey(VK_F5) && !input.MatchesToggleKey(VK_F6));
-    input.SetRadialBindings("F5", "Back,LeftShoulder");
-    RADIAL_CHECK(!input.MatchesRadialKey(VK_F5) && input.MatchesToggleKey(VK_F5));
-    input.SetRadialBindings("", "");
-    RADIAL_CHECK(!input.MatchesRadialKey(VK_F6) && input.GetRadialPadMask() == 0);
+    {
+        cmm::test::ScopedKeyboardState keyboard;
+        for (const auto modifier : {MOD_CONTROL, MOD_SHIFT, MOD_ALT}) {
+            keyboard.SetModifiers(modifier);
+            RADIAL_CHECK(!input.MatchesRadialKey(VK_F6) && !input.MatchesToggleKey(VK_F5));
+        }
+        keyboard.SetModifiers(0);
+        RADIAL_CHECK(input.MatchesRadialKey(VK_F6) && !input.MatchesRadialKey(VK_F5) && !input.MatchesToggleKey(VK_F6));
+        input.SetRadialBindings("F5", "Back,LeftShoulder");
+        RADIAL_CHECK(!input.MatchesRadialKey(VK_F5) && input.MatchesToggleKey(VK_F5));
+        input.SetRadialBindings("", "");
+        RADIAL_CHECK(!input.MatchesRadialKey(VK_F6) && input.GetRadialPadMask() == 0);
+    }
     input.SetRadialBindings("F6", "LeftShoulder,RightShoulder");
     if (!input.GetAttachedWindow()) {
         XINPUT_GAMEPAD pad{};
