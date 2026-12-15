@@ -1067,17 +1067,13 @@ typedef enum CrimsonItemPresentation {
 
 typedef int (*CrimsonModMenuSetTabActionsFn)(const char*, const char*, const CrimsonTabAction*, uint32_t);
 // 模组按键提示：宿主用自己的按键提示条绘制，只出现在该模组自己的第三层页面底部。
-// 那条提示条是一行流式盒子：Esc 是第一格，模组提示按发布顺序依次排在它右边。
-// 页面不打开就没有这条提示条可画，世界内也不显示，所以提示不会常驻，也不会和游戏原生的交互提示重叠。
-// 与页签操作同一套形状：key 是稳定标识，label 是模组已本地化的文字，keyboard_vk 与 gamepad_button 至少给一个。
-// 提示只用于展示，不绑定输入，因此不像页签操作那样排除方向键等按键。
-// Mod key hints: the host draws them with its own keyguide bar, and only on the bottom bar of that mod's
-// own third-level page. That bar is one row of inline boxes: Esc is the first box and the mod hints follow
-// it to the right in published order. With no page open there is no bar to draw on and nothing appears in
-// the world, so the hints never sit permanently on screen or collide with the game's own prompts.
-// Same shape as tab actions: key is a stable id, label is text the mod already localized, and at least one of
-// keyboard_vk or gamepad_button must be set. Hints are display only and bind no input, so keys such as the
-// arrow keys are not rejected the way tab actions reject them.
+// The host draws mod key hints in the footer of the mod's own third-level page.
+// 模组提示按发布顺序排列，宿主的 Esc 与手柄返回提示收尾，且每种设备只显示一个返回提示。
+// Mod hints appear in published order, followed by one native Back guide for the current input device.
+// key 是稳定标识，label 是模组已本地化的文字，keyboard_vk 与 gamepad_button 至少提供一个。
+// Use a stable key, a localized label, and at least one of keyboard_vk and gamepad_button.
+// 提示仅用于展示，可以包含方向键等导航输入。
+// Hints are display only and can include navigation inputs such as arrow keys.
 typedef struct CrimsonKeyHint {
     const char* key;
     const char* label;
@@ -2000,11 +1996,8 @@ typedef struct CrimsonModMenuApiV1 {
     // 返回本次运行选择的宿主后端；启动前或释放后返回 UNKNOWN，可从任意线程查询。
     // Return the host backend selected for this run, or UNKNOWN before selection and after release. Callable on any thread.
     CrimsonOverlayBackend (*get_overlay_backend)(void);
-    // 模组按键提示：最多八项，宿主把它画进该模组第三层页面自己的按键提示条，按发布顺序排在 Esc 右边，
-    // 模组因此不必自绘按键文字；页面关闭或模组注销、被禁用时提示随之消失。
-    // Mod key hints: at most eight, drawn by the host in the mod's own third-level keyguide bar to the right of
-    // the Esc box in published order, so a mod never has to draw the key legend itself; they disappear with the
-    // page, the unregistration or the disabling of the mod.
+    // 第三层页面最多显示八个模组提示，按发布顺序排列，宿主的返回提示固定在最后。
+    // A third-level page shows up to eight mod hints in published order, followed by the native Back guide.
     CrimsonModMenuSetKeyHintsFn set_mod_key_hints;
     int (*set_item_function_icon)(const char* mod_id, const char* tab_key, const char* item_key, CrimsonFunctionIcon icon);
     // 保存失败时，在 on_save_config 返回前从同一线程传入注册时的 user_data。其他调用会被忽略。

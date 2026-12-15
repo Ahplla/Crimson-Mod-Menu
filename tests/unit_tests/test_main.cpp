@@ -725,6 +725,7 @@ int TestHostConfigPersistence() {
         return std::string(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
     };
 
+    // 保存其他数据时，菜单预览应保持未提交状态。
     // An unrelated save must not commit the menu's live preview.
     store.BeginMenuEdit();
     store.UpdateUiSoundVolume(27);
@@ -738,6 +739,7 @@ int TestHostConfigPersistence() {
     CMM_EXPECT(store.SaveNow() && store.Load().ui_sound_volume == 100);
     CMM_EXPECT(!store.IsModEnabled("other") && store.HasRadialEntry({"other", "tab", "item"}));
 
+    // 延迟工作线程，再次更改预览，并模拟第一次原子写入失败。
     // Delay the worker, change the preview again and fail the first atomic write.
     store.BeginMenuEdit();
     store.UpdateUiSoundVolume(41);
@@ -756,6 +758,7 @@ int TestHostConfigPersistence() {
     CMM_EXPECT(store.GetSnapshot().ui_sound_volume == 62 && read_config().find("Volume=41") != std::string::npos);
     CMM_EXPECT(store.DiscardMenuEdits() && store.GetSnapshot().ui_sound_volume == 41);
 
+    // 放弃会取消等待中的重试，超限文件仍应可读。
     // Discard cancels an outstanding retry. Oversized files must stay readable.
     store.BeginMenuEdit();
     store.UpdateUiSoundVolume(8);

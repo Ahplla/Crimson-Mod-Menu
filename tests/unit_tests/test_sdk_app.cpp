@@ -81,8 +81,8 @@ int TestSdkLocalization() {
             APP_EXPECT(mod.mod_name == "Nome oficial" && mod.mod_description == "Detalhes");
             APP_EXPECT(mod.tabs[0].title == "Início" && mod.tabs[1].title == "Geral");
             APP_EXPECT(display.title == "Tela" && items[0].description == "Ajuda");
-            APP_EXPECT(items[1].options == std::vector<std::string>({"Um", "Dois"}));
-            APP_EXPECT(items[2].options == std::vector<std::string>({"OK", "OK"}));
+            APP_EXPECT(items[1].options == (OptionLabels{"Um", "Dois"}));
+            APP_EXPECT(items[2].options == (OptionLabels{"OK", "OK"}));
             APP_EXPECT(items[2].current_value.int_val == 2);
             APP_EXPECT(items[3].title == "Progresso" && items[3].description == "Barra");
             APP_EXPECT(items[4].title == "Estado" && items[4].description == "Atual");
@@ -269,12 +269,12 @@ int TestSdkApp() {
         APP_EXPECT(registry.GetModSnapshot(0, mods[0]));
         APP_EXPECT(mods[0].tabs.size() == 2 && mods[0].tabs[1].sections.size() == 1);
         APP_EXPECT(mods[0].tabs[1].sections[0].items.size() > 2);
-        APP_EXPECT(mods[0].tabs[1].sections[0].items[2].options == std::vector<std::string>({"Low", "Mid", "High"}));
+        APP_EXPECT(mods[0].tabs[1].sections[0].items[2].options == (OptionLabels{"Low", "Mid", "High"}));
         registry.EnsureTabContentLoaded(0, 1, "zho-cn");
         APP_EXPECT(registry.GetModSnapshot(0, mods[0]));
         APP_EXPECT(mods[0].tabs.size() == 2 && mods[0].tabs[1].sections.size() == 1);
         APP_EXPECT(mods[0].tabs[1].sections[0].items.size() > 2);
-        APP_EXPECT(mods[0].tabs[1].sections[0].items[2].options == std::vector<std::string>({"低", "中", "高"}));
+        APP_EXPECT(mods[0].tabs[1].sections[0].items[2].options == (OptionLabels{"低", "中", "高"}));
         APP_EXPECT(mode.Get() == 2);
 
         // 校验恢复默认值。

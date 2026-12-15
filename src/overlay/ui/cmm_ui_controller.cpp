@@ -3213,22 +3213,19 @@ void UiController::ComputeLayout(const ViewportMetrics& vp, InputDevice dev, con
             m_model.keyguides.push_back({ kBck.first, kBck.second, lblCancel, OverlayAction::BackOrClose, {} });
         }
     } else if (const auto page = ModRegistry::Instance().GetActiveCustomPage(); page.UsesCustomCanvas()) {
-        // 第三层页面：这条提示条就是一行流式盒子，Esc 是这一行的第一格，页面所属模组把自己的按键提示
-        // 依次追加在它右边（最多 CRIMSON_KEY_HINT_MAX_COUNT 项），顺序与模组发布列表的顺序相同。
-        // Third-level page: this bar is one row of inline boxes, Esc is the first box of that row, and the mod
-        // that owns the page appends its own hints to the right of it, at most CRIMSON_KEY_HINT_MAX_COUNT
-        // entries, in the order the mod published them.
-        const auto kBck = makeKey(VK_ESCAPE, 13);
-        m_model.keyguides.push_back({ kBck.first, kBck.second, lblBack, OverlayAction::BackOrClose, {} });
+        // [GameHTML] subsettingsview.html:128-140 #OptionPresetKeyguideCloseSet：模组提示保留发布顺序，原生返回提示收尾。
+        // [GameHTML] subsettingsview.html:128-140 #OptionPresetKeyguideCloseSet: keep mod hints in published order and end with the native Back guide.
         for (const auto& hint : ModRegistry::Instance().GetModKeyHints(page.mod_id)) {
             const auto code = pad ? hint.gamepad_button : hint.keyboard_vk;
-            if (!code) continue;
+            if (!code || ShortcutDefaultAction(code, pad) == OverlayAction::BackOrClose) continue;
             unsigned bit = 0;
             if (pad) while (bit < 16 && !(code & (1u << bit))) ++bit;
             const auto icon = makeKey(hint.keyboard_vk, bit);
             m_model.keyguides.push_back(
                 {icon.first, icon.second, Utf8ToWide(hint.label), OverlayAction::None, {}});
         }
+        const auto kBck = makeKey(VK_ESCAPE, 13);
+        m_model.keyguides.push_back({ kBck.first, kBck.second, lblBack, OverlayAction::BackOrClose, {} });
     } else if (!m_model.inDetail) {
         // 一级模组列表：选择 = F / X，搜索 = V / RS，关闭 = Esc / B
         // Level 1 mod list: Select = F / X, Search = V / RS, Close = Esc / B
@@ -3334,17 +3331,15 @@ void UiController::ComputeLayout(const ViewportMetrics& vp, InputDevice dev, con
                     break;
             }
         }
-        if (m_model.hostControlsPage) {
-            // [GameHTML] keyguide.thtml:49-63 使用原有按键提示盒，返回排在控件动作前。
-            // [GameHTML] keyguide.thtml:49-63 reuses the existing keyguide boxes, with Back before control actions.
-            m_model.keyguides.insert(m_model.keyguides.begin(), { kBck.first, kBck.second, lblBack, OverlayAction::BackOrClose, {} });
-        } else {
+        if (!m_model.hostControlsPage) {
             m_model.keyguides.push_back({ kSch.first, kSch.second, lblSearch, OverlayAction::Search, {} });
             addHomepageGuide();
             m_model.keyguides.push_back({ kRes.first, kRes.second, lblRestore, OverlayAction::ResetDefault, {} });
             m_model.keyguides.push_back({ kSav.first, kSav.second, lblSave, OverlayAction::SaveSettings, {} });
-            m_model.keyguides.push_back({ kBck.first, kBck.second, lblBack, OverlayAction::BackOrClose, {} });
         }
+        // [GameHTML] subsettingsview.html:128-140 #OptionPresetKeyguideCloseSet：普通设置和宿主控件页均以返回提示收尾。
+        // [GameHTML] subsettingsview.html:128-140 #OptionPresetKeyguideCloseSet: both settings and host controls end with the Back guide.
+        m_model.keyguides.push_back({ kBck.first, kBck.second, lblBack, OverlayAction::BackOrClose, {} });
     }
 
     // [GameHTML] settingsview.html:196-231 KeyGuide：收藏是独立的原生底栏按键，不改变设置行结构。
@@ -3402,9 +3397,9 @@ void UiController::ComputeLayout(const ViewportMetrics& vp, InputDevice dev, con
             KeyguideButton guide{icon.first, icon.second, Utf8ToWide(action.label), OverlayAction::None, {}};
             guide.tab_action = action.key;
             guide.keyboard_vk = action.keyboard_vk; guide.gamepad_button = action.gamepad_button;
-            // [GameHTML] keyguide.thtml:49-63 第三层沿用原生按键盒，页签动作追加到返回的右侧。
-            // [GameHTML] keyguide.thtml:49-63 shares the native boxes. Third-level actions follow Back in reading order.
-            const auto insertion = m_model.keyguides.begin() + (m_model.hostControlsPage && !m_model.keyguides.empty() ? 1 : 0);
+            // [GameHTML] settingsview.html:205-229 #OptionPresetKeyguideCloseSet：自定义返回提示也排在其他操作之后。
+            // [GameHTML] settingsview.html:205-229 #OptionPresetKeyguideCloseSet: a custom Back guide also follows the other actions.
+            const auto insertion = standard == OverlayAction::BackOrClose ? m_model.keyguides.end() : m_model.keyguides.begin();
             m_model.keyguides.insert(insertion, std::move(guide));
         }
     }

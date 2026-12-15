@@ -2817,15 +2817,17 @@ void RenderFileBrowserModal(const RenderContext& ctx) {
         fakeRow.bounds = bounds;
         RenderRowBackground(ctx, fakeRow, sel, hov);
 
-        // 保留原始序号用于区分同名选项。勾号标记打开时的值，焦点表示待确认的选择。
-        // Show original positions to distinguish duplicate labels. The check marks the original value and focus marks the pending choice.
+        // [GameCSS] settingsview.css:64 与 templatecommon.css:364：选择器共用条目文字留白和图标槽，沿用文件列表的右侧信息栏。
+        // [GameCSS] settingsview.css:64 and templatecommon.css:364: the picker shares row insets and icon slots, with the file list's trailing metadata column.
+        const auto nameBounds = D2D1::RectF(bounds.left + RowIconLayout::kTextInset, bounds.top, bounds.right - 160.0f, bounds.bottom);
+        const auto tagBounds = D2D1::RectF(bounds.right - 150.0f, bounds.top, bounds.right - 48.0f, bounds.bottom);
         if (fb.IsDropdown()) {
+            // [GameHTML] selection.thtml:50 #CheckboxSelectedIcon 与 settingsview.html:47 #VersionWrap：已选项沿用勾选图标，原始序号沿用 15px 附属文字。
+            // [GameHTML] selection.thtml:50 #CheckboxSelectedIcon and settingsview.html:47 #VersionWrap: use the check icon for the current value and 15px metadata for the option index.
             const auto index = fb.matches[i];
             if (index == fb.currentOption) DrawLeadingIcon(ctx, bounds, SpriteId::Checkbox_Check);
-            const auto name = D2D1::RectF(bounds.left + RowIconLayout::kTextInset, bounds.top, bounds.right - 160.0f, bounds.bottom);
-            const auto tag = D2D1::RectF(name.right + 8.0f, bounds.top, bounds.right - 36.0f, bounds.bottom);
-            ctx.theme->DrawTextShadowed(ctx.dc, Utf8ToWide(fb.EntryName(i)), ctx.theme->FormatItem(), name, ctx.theme->White());
-            ctx.theme->DrawTextShadowed(ctx.dc, std::to_wstring(index + 1), ctx.theme->FormatVersion(), tag, ctx.theme->TextDim());
+            ctx.theme->DrawTextShadowed(ctx.dc, Utf8ToWide(fb.EntryName(i)), ctx.theme->FormatItem(), nameBounds, ctx.theme->White());
+            ctx.theme->DrawTextShadowed(ctx.dc, std::to_wstring(index + 1), ctx.theme->FormatVersion(), tagBounds, ctx.theme->TextDim());
             continue;
         }
         const auto& e = fb.entries[i];
@@ -2833,10 +2835,9 @@ void RenderFileBrowserModal(const RenderContext& ctx) {
         // [GameCSS] settingsview.css:64 的 25px 留白与 15px 间隔、templatecommon.css:364 的 27px 图标与普通模组行完全共用。
         // [GameCSS] settingsview.css:64 provides 25px inset and 15px spacing; templatecommon.css:364 supplies the same 27px icon used by ordinary mod rows.
         DrawLeadingIcon(ctx, e.bounds, fb.fontPicker ? SpriteId::Function_Font : e.is_dir ? SpriteId::Function_Folder : SpriteId::Function_File);
-        const D2D1_RECT_F er = D2D1::RectF(e.bounds.left + RowIconLayout::kTextInset, e.bounds.top, e.bounds.right - 160.0f, e.bounds.bottom);
         // 用户要求文件夹与文件同色；[GameCSS] cdcommon_font.css:10 .font-text-main 的 #f6f0f0。
         // The user requests identical folder/file colors; [GameCSS] cdcommon_font.css:10 .font-text-main uses #f6f0f0.
-        ctx.theme->DrawTextShadowed(ctx.dc, Utf8ToWide(e.name_utf8), ctx.theme->FormatItem(), er, ctx.theme->White());
+        ctx.theme->DrawTextShadowed(ctx.dc, Utf8ToWide(e.name_utf8), ctx.theme->FormatItem(), nameBounds, ctx.theme->White());
 
         std::wstring metaTag;
         if (e.is_dir) {
@@ -2849,8 +2850,7 @@ void RenderFileBrowserModal(const RenderContext& ctx) {
                 metaTag = Utf8ToWide(ext);
             }
         }
-        const D2D1_RECT_F tagR = D2D1::RectF(e.bounds.right - 150.0f, e.bounds.top, e.bounds.right - 48.0f, e.bounds.bottom);
-        ctx.theme->DrawTextShadowed(ctx.dc, metaTag, ctx.theme->FormatVersion(), tagR, ctx.theme->TextDim());
+        ctx.theme->DrawTextShadowed(ctx.dc, metaTag, ctx.theme->FormatVersion(), tagBounds, ctx.theme->TextDim());
         if (e.is_dir) {
             const float cy = (e.bounds.top + e.bounds.bottom) * 0.5f;
             const D2D1_RECT_F arrR = D2D1::RectF(e.bounds.right - 36.0f, cy - 14.0f, e.bounds.right - 16.0f, cy + 14.0f);
@@ -2888,7 +2888,7 @@ void RenderFileBrowserModal(const RenderContext& ctx) {
 
     std::string detailInfo = fb.currentDir;
     if (fb.IsDropdown()) {
-        detailInfo = std::to_string(fb.matches.size()) + " / " + std::to_string(fb.dropdown.size());
+        detailInfo = std::to_string(fb.matches.size()) + " : " + std::to_string(fb.dropdown.size());
         if (fb.matches.empty()) detailInfo += "\n\n" + I18nManager::Instance().GetText("cmm_val_empty", "(Empty)");
     }
     if (fb.selectedEntry < fb.EntryCount()) detailInfo += "\n\n" + fb.EntryName(fb.selectedEntry);

@@ -205,6 +205,7 @@ int TestRestartRequired() {
     RESTART_CHECK(i18n.GetTextForLanguage("zho-cn", "cmm_restart_title") == "需要重启");
     RESTART_CHECK(i18n.GetTextForLanguage("eng", "cmm_restart_saved").find("restarting the game") != std::string::npos);
     registry.Clear();
+    // 宿主保存提示保持打开，直到工作线程确认写入。
     // The host's own prompt must stay open until the worker acknowledges the write.
     auto& store = HostConfigStore::Instance();
     const auto old_path = store.GetPath();

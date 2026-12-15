@@ -31,6 +31,7 @@ struct NativeInputTestAccess {
     static void Process(UiController& c, std::vector<OverlayAction>& a, MouseState& m, ULONGLONG t) { c.ProcessHoldInputs(a,m,t); }
     static void Search(UiController& c) { c.OpenSearchModal(); }
     static void Layout(UiController& c, InputDevice dev) { c.ComputeLayout(ComputeViewportMetrics(1920,1080),dev,"eng"); }
+    static void SyncPage(UiController& c, const ActiveCustomPage& page) { c.SyncHostControlsPage(page,"eng"); }
     static void Theme(UiController& c, ID2D1RenderTarget* dc, IDWriteFactory* dw) { c.m_theme.EnsureResources(dc,dw,GetModuleHandleW(nullptr),"eng"); }
     static void SearchInput(UiController& c, std::vector<OverlayAction> a={}, MouseState m={}) { c.ProcessTextEditInput(ComputeViewportMetrics(1920,1080),a,m); }
     static const UiModel* Exit(UiController& c, unsigned id) { return c.m_modalExits[id].model.get(); }
@@ -180,6 +181,31 @@ int TestGamepadApply() {
         APPLY_CHECK(bar.pendingChoice == 0);
         pad(0); model.confirmModal = {}; model.savePrompt = {};
     }
+    // [GameHTML] subsettingsview.html:128-140 #OptionPresetKeyguideCloseSet：验证自绘页、宿主控件页与自定义返回提示均在最右侧。
+    // [GameHTML] subsettingsview.html:128-140 #OptionPresetKeyguideCloseSet: verify rightmost Back placement on both page types and for a custom Back action.
+    const CrimsonTabAction footerActions[] = {custom, {"return", "Custom Back", VK_ESCAPE, XINPUT_GAMEPAD_B, 1}};
+    APPLY_CHECK(registry.SetTabActions(reg.mod_id, "settings", footerActions, 2));
+    layout();
+    APPLY_CHECK(!model.keyguides.empty() && model.keyguides.back().tab_action == "return");
+    const CrimsonKeyHint hints[] = {
+        {"one", "First", 'K', XINPUT_GAMEPAD_X}, {"two", "Second", 'J', XINPUT_GAMEPAD_Y},
+        {"duplicate", "Duplicate Back", VK_ESCAPE, XINPUT_GAMEPAD_B}
+    };
+    APPLY_CHECK(registry.SetModKeyHints(reg.mod_id, hints, 3));
+    const CrimsonModCustomPageCallbacks pageCallbacks{};
+    APPLY_CHECK(registry.OpenCustomPage(reg.mod_id, "canvas", &pageCallbacks, nullptr));
+    for (const auto device : {InputDevice::KeyboardMouse, InputDevice::Gamepad}) {
+        NativeInputTestAccess::Layout(controller, device);
+        APPLY_CHECK(model.keyguides.size() == 3 && model.keyguides[0].label == L"First" && model.keyguides[1].label == L"Second");
+        APPLY_CHECK(model.keyguides.back().action == OverlayAction::BackOrClose);
+        APPLY_CHECK(model.keyguides.back().bounds.right > model.keyguides[1].bounds.right);
+    }
+    APPLY_CHECK(registry.OpenCustomPage(reg.mod_id, "settings", &pageCallbacks, nullptr, CRIMSON_PAGE_HOST_CONTROLS));
+    NativeInputTestAccess::SyncPage(controller, registry.GetActiveCustomPage());
+    layout();
+    APPLY_CHECK(model.hostControlsPage && model.keyguides.size() > 1);
+    APPLY_CHECK(model.keyguides.back().action == OverlayAction::BackOrClose);
+    APPLY_CHECK(registry.CloseCustomPage(reg.mod_id));
     input.Reset(); input.SetMenuOpen(true); input.SetTextEditing(true);
     pad(XINPUT_GAMEPAD_A);
     APPLY_CHECK(input.ConsumePendingActions() == std::vector<OverlayAction>{OverlayAction::Activate});
