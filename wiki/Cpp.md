@@ -162,7 +162,7 @@ Mods written against crimson::Client and crimson::Mod continue to work without m
 | PlayUiSound(sound, volume) | Request a catalogue sound by enum or event name, with volume defaulting to 1.0f |
 | RefreshMods(), IsMenuOpen() | Refresh mod metadata or query menu visibility |
 | DrawOverlayText(target, text, x, y, width, height, params) | Draw UTF-8 or wide text according to the overload |
-| ActiveLanguage(), OverlayState(mod_id, layer_id), GameFontRevision(), GetOverlayFrameInfo(out) | Query active language, overlay state, font revision, and frame timing |
+| ActiveLanguage(), OverlayState(mod_id, layer_id), GameFontRevision() | Query active language, overlay state, and font revision |
 | IsMemoryReadable, IsMemoryExecutable, QueryMemory, ReadMemory | Inspect and read process memory safely |
 | IsKeyDown, ReadGamepad, PrepareHookMemory | Read physical input and reserve nearby hook trampoline memory |
 | ScanModuleInfo, ScanPattern, ScanUniqueCode, ScanResolve, ScanRttiVtable | Scan modules, resolve RIP-relative targets, and look up RTTI vtables |

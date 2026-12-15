@@ -112,6 +112,7 @@ set(CMM_CORE_SOURCES
     src/overlay/ui/cmm_ui_fourway.cpp
     src/overlay/ui/cmm_ui_model.cpp
     src/overlay/ui/cmm_ui_widgets.cpp
+    src/overlay/ui/cmm_ui_hud.cpp
     src/overlay/ui/cmm_ui_chart.cpp
     src/overlay/ui/cmm_ui_toast.cpp
     src/overlay/ui/cmm_ui_controller.cpp

@@ -106,6 +106,7 @@ add_executable(cmm_unit_tests
     ${CMAKE_SOURCE_DIR}/src/overlay/ui/cmm_ui_model.cpp
     ${CMAKE_SOURCE_DIR}/src/overlay/ui/cmm_ui_widgets.cpp
     ${CMAKE_SOURCE_DIR}/src/overlay/ui/cmm_ui_chart.cpp
+    ${CMAKE_SOURCE_DIR}/src/overlay/ui/cmm_ui_hud.cpp
     ${CMAKE_SOURCE_DIR}/src/overlay/ui/cmm_ui_toast.cpp
     ${CMAKE_SOURCE_DIR}/src/overlay/ui/cmm_ui_controller.cpp
     ${CMAKE_SOURCE_DIR}/src/overlay/ui/cmm_ui_dialog.cpp

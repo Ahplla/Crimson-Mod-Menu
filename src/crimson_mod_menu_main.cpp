@@ -451,6 +451,96 @@ const LangText kSelfDiagMsChart[] = {
     { "pol", "Czas klatki" }, { "tur", "Kare süresi" }, { "ara", "زمن الإطار" }
 };
 
+// 紧凑性能叠加层的开关与其说明：开关只影响绘制与采样，其它诊断数据照旧记录
+// The compact overlay switch and its description: it only gates drawing and sampling while the other diagnostics keep recording
+const LangText kSelfHudEnable[] = {
+    { "eng", "Compact performance overlay" }, { "zho-cn", "紧凑性能叠加层" }, { "zho-tw", "精簡效能疊加層" },
+    { "kor", "간소 성능 오버레이" }, { "jpn", "コンパクト性能オーバーレイ" }, { "ger", "Kompactes Leistungs-Overlay" },
+    { "fre", "Superposition de performance compacte" }, { "spa-es", "Superposición de rendimiento compacta" },
+    { "spa-mx", "Superposición de rendimiento compacta" }, { "por-br", "Sobreposição de desempenho compacta" },
+    { "rus", "Компактный оверлей производительности" }, { "ita", "Sovrapposizione prestazioni compatta" },
+    { "pol", "Kompaktowa nakładka wydajności" }, { "tur", "Kompakt performans katmanı" },
+    { "ara", "طبقة أداء مدمجة" }
+};
+const LangText kSelfHudEnableDesc[] = {
+    { "eng", "Draws the diagnostics overlay in a screen corner; no cost while diagnostics are off." },
+    { "zho-cn", "在屏幕角落绘制诊断叠加层，诊断关闭时没有任何开销。" },
+    { "zho-tw", "在螢幕角落繪製診斷疊加層，診斷關閉時沒有任何開銷。" },
+    { "kor", "화면 모서리에 진단 오버레이를 그립니다. 진단이 꺼져 있으면 어떤 비용도 없습니다." },
+    { "jpn", "画面の隅に診断オーバーレイを描画します。診断が無効なら負荷はありません。" },
+    { "ger", "Zeichnet das Diagnose-Overlay in einer Bildschirmecke; bei ausgeschalteter Diagnose ohne Kosten." },
+    { "fre", "Affiche la superposition de diagnostic dans un coin de l'écran ; aucun coût quand le diagnostic est désactivé." },
+    { "spa-es", "Dibuja la superposición de diagnóstico en una esquina; sin coste con el diagnóstico desactivado." },
+    { "spa-mx", "Dibuja la superposición de diagnóstico en una esquina; sin coste con el diagnóstico desactivado." },
+    { "por-br", "Desenha a sobreposição de diagnóstico num canto da tela; sem custo com o diagnóstico desativado." },
+    { "rus", "Рисует диагностический оверлей в углу экрана; при выключенной диагностике без затрат." },
+    { "ita", "Disegna la sovrapposizione diagnostica in un angolo dello schermo; nessun costo con la diagnostica disattivata." },
+    { "pol", "Rysuje nakładkę diagnostyczną w rogu ekranu; przy wyłączonej diagnostyce bez kosztu." },
+    { "tur", "Tanılama katmanını ekranın bir köşesine çizer; tanılama kapalıyken maliyeti yoktur." },
+    { "ara", "يرسم طبقة التشخيص في زاوية الشاشة، دون أي كلفة عند إيقاف التشخيص." }
+};
+// 叠加层的显示角落与四个选项
+// The overlay's display corner and its four choices
+const LangText kSelfHudCorner[] = {
+    { "eng", "Overlay corner" }, { "zho-cn", "叠加层角落" }, { "zho-tw", "疊加層角落" },
+    { "kor", "오버레이 모서리" }, { "jpn", "オーバーレイの位置" }, { "ger", "Ecke der Anzeige" },
+    { "fre", "Coin de la superposition" }, { "spa-es", "Esquina de la superposición" },
+    { "spa-mx", "Esquina de la superposición" }, { "por-br", "Canto da sobreposição" },
+    { "rus", "Угол оверлея" }, { "ita", "Angolo della sovrapposizione" },
+    { "pol", "Róg nakładki" }, { "tur", "Katman köşesi" }, { "ara", "زاوية الطبقة" }
+};
+const LangText kSelfHudCornerTopLeft[] = {
+    { "eng", "Top left" }, { "zho-cn", "左上" }, { "zho-tw", "左上" },
+    { "kor", "왼쪽 위" }, { "jpn", "左上" }, { "ger", "Oben links" },
+    { "fre", "En haut à gauche" }, { "spa-es", "Arriba izquierda" }, { "spa-mx", "Arriba izquierda" },
+    { "por-br", "Canto superior esquerdo" }, { "rus", "Слева сверху" }, { "ita", "In alto a sinistra" },
+    { "pol", "Lewy górny" }, { "tur", "Sol üst" }, { "ara", "أعلى اليسار" }
+};
+const LangText kSelfHudCornerTopRight[] = {
+    { "eng", "Top right" }, { "zho-cn", "右上" }, { "zho-tw", "右上" },
+    { "kor", "오른쪽 위" }, { "jpn", "右上" }, { "ger", "Oben rechts" },
+    { "fre", "En haut à droite" }, { "spa-es", "Arriba derecha" }, { "spa-mx", "Arriba derecha" },
+    { "por-br", "Canto superior direito" }, { "rus", "Справа сверху" }, { "ita", "In alto a destra" },
+    { "pol", "Prawy górny" }, { "tur", "Sağ üst" }, { "ara", "أعلى اليمين" }
+};
+const LangText kSelfHudCornerBottomLeft[] = {
+    { "eng", "Bottom left" }, { "zho-cn", "左下" }, { "zho-tw", "左下" },
+    { "kor", "왼쪽 아래" }, { "jpn", "左下" }, { "ger", "Unten links" },
+    { "fre", "En bas à gauche" }, { "spa-es", "Abajo izquierda" }, { "spa-mx", "Abajo izquierda" },
+    { "por-br", "Canto inferior esquerdo" }, { "rus", "Слева снизу" }, { "ita", "In basso a sinistra" },
+    { "pol", "Lewy dolny" }, { "tur", "Sol alt" }, { "ara", "أسفل اليسار" }
+};
+const LangText kSelfHudCornerBottomRight[] = {
+    { "eng", "Bottom right" }, { "zho-cn", "右下" }, { "zho-tw", "右下" },
+    { "kor", "오른쪽 아래" }, { "jpn", "右下" }, { "ger", "Unten rechts" },
+    { "fre", "En bas à droite" }, { "spa-es", "Abajo derecha" }, { "spa-mx", "Abajo derecha" },
+    { "por-br", "Canto inferior direito" }, { "rus", "Справа снизу" }, { "ita", "In basso a destra" },
+    { "pol", "Prawy dolny" }, { "tur", "Sağ alt" }, { "ara", "أسفل اليمين" }
+};
+// 叠加层背景的不透明度与颜色
+// The overlay backdrop's opacity and colour
+const LangText kSelfHudOpacity[] = {
+    { "eng", "Overlay opacity" }, { "zho-cn", "叠加层不透明度" }, { "zho-tw", "疊加層不透明度" },
+    { "kor", "오버레이 불투명도" }, { "jpn", "オーバーレイの不透明度" }, { "ger", "Deckkraft der Anzeige" },
+    { "fre", "Opacité de la superposition" }, { "spa-es", "Opacidad de la superposición" },
+    { "spa-mx", "Opacidad de la superposición" }, { "por-br", "Opacidade da sobreposição" },
+    { "rus", "Непрозрачность оверлея" }, { "ita", "Opacità della sovrapposizione" },
+    { "pol", "Krycie nakładki" }, { "tur", "Katman opaklığı" }, { "ara", "عتامة الطبقة" }
+};
+const LangText kSelfHudColor[] = {
+    { "eng", "Overlay colour" }, { "zho-cn", "叠加层颜色" }, { "zho-tw", "疊加層顏色" },
+    { "kor", "오버레이 색상" }, { "jpn", "オーバーレイの色" }, { "ger", "Farbe der Anzeige" },
+    { "fre", "Couleur de la superposition" }, { "spa-es", "Color de la superposición" },
+    { "spa-mx", "Color de la superposición" }, { "por-br", "Cor da sobreposição" },
+    { "rus", "Цвет оверлея" }, { "ita", "Colore della sovrapposizione" },
+    { "pol", "Kolor nakładki" }, { "tur", "Katman rengi" }, { "ara", "لون الطبقة" }
+};
+
+// 诊断页宿主自身菜单 UI 的耗时行标题：产品名不翻译，所有语言共用同一个字符串
+// Title for the host's own menu UI cost row on the diagnostics page; the product name is never translated, so every
+// language shares one string
+constexpr const char* kSelfDiagHostTitle = "Crimson Mod Menu (host)";
+
 // 诊断页没有可绘制图层的提示：与叠加层管理页的提示区分，不暗示可以在本页管理图层
 // Hint used when the diagnostics page has no layer to plot; unlike the overlay page it never implies management
 const LangText kSelfDiagNoLayers[] = {
@@ -1092,7 +1182,7 @@ int SelfGetTabContent(const char* tab_key, const char* lang_code, CrimsonModTabC
         static thread_local CrimsonModSettingItem s_persist_items[4];
         static thread_local CrimsonModSettingItem s_test_items[3];
         static thread_local CrimsonModSettingItem s_toast_items[1];
-        static thread_local CrimsonModSettingItem s_diag_items[4];
+        static thread_local CrimsonModSettingItem s_diag_items[8];
         static thread_local CrimsonModSection s_sections[8];
         static thread_local CrimsonModSettingItem s_appearance_items[3];
 
@@ -1439,7 +1529,37 @@ int SelfGetTabContent(const char* tab_key, const char* lang_code, CrimsonModTabC
             PickByLang(lang_code, kReportLimitDesc, std::size(kReportLimitDesc), kReportLimitDesc[0].text));
         s_diag_items[2].current_value = crimson::Value(cfg.crash_reports_per_type);
         const auto& exportText = GetLogExportText(lang_code ? lang_code : "eng");
-        s_diag_items[3] = crimson::Button("Diagnostics.ExportLogs", exportText.title,
+        // 紧凑性能叠加层：开关、角落、透明度与底色四行，开关关闭时不绘制也不采样。
+        // The compact performance overlay takes four rows (switch, corner, opacity, colour); a closed switch neither draws nor samples.
+        s_diag_items[3] = crimson::Toggle(
+            "Diagnostics.CompactOverlay",
+            PickByLang(lang_code, kSelfHudEnable, std::size(kSelfHudEnable), kSelfHudEnable[0].text),
+            false,
+            PickByLang(lang_code, kSelfHudEnableDesc, std::size(kSelfHudEnableDesc), kSelfHudEnableDesc[0].text));
+        s_diag_items[3].current_value = crimson::Value(cfg.compact_overlay);
+        static const char* hudCorners[4]{};
+        hudCorners[0] = PickByLang(lang_code, kSelfHudCornerTopLeft, std::size(kSelfHudCornerTopLeft), kSelfHudCornerTopLeft[0].text);
+        hudCorners[1] = PickByLang(lang_code, kSelfHudCornerTopRight, std::size(kSelfHudCornerTopRight), kSelfHudCornerTopRight[0].text);
+        hudCorners[2] = PickByLang(lang_code, kSelfHudCornerBottomLeft, std::size(kSelfHudCornerBottomLeft), kSelfHudCornerBottomLeft[0].text);
+        hudCorners[3] = PickByLang(lang_code, kSelfHudCornerBottomRight, std::size(kSelfHudCornerBottomRight), kSelfHudCornerBottomRight[0].text);
+        s_diag_items[4] = crimson::Item(CRIMSON_CONTROL_DROPDOWN, "Diagnostics.CompactOverlayCorner",
+            PickByLang(lang_code, kSelfHudCorner, std::size(kSelfHudCorner), kSelfHudCorner[0].text), crimson::Value(0));
+        s_diag_items[4].constraints.options = hudCorners;
+        s_diag_items[4].constraints.option_count = 4;
+        s_diag_items[4].current_value = crimson::Value(static_cast<int>(cfg.compact_overlay_corner));
+        s_diag_items[5] = crimson::IntSlider("Diagnostics.CompactOverlayOpacity",
+            PickByLang(lang_code, kSelfHudOpacity, std::size(kSelfHudOpacity), kSelfHudOpacity[0].text), 62, 20, 100, 1, "%d%%");
+        s_diag_items[5].current_value = crimson::Value(static_cast<int>(cfg.compact_overlay_opacity));
+        s_diag_items[6] = crimson::ColorRgb("Diagnostics.CompactOverlayColor",
+            PickByLang(lang_code, kSelfHudColor, std::size(kSelfHudColor), kSelfHudColor[0].text),
+            static_cast<std::uint8_t>((cfg.compact_overlay_rgb >> 16) & 0xFFu),
+            static_cast<std::uint8_t>((cfg.compact_overlay_rgb >> 8) & 0xFFu),
+            static_cast<std::uint8_t>(cfg.compact_overlay_rgb & 0xFFu));
+        s_diag_items[6].current_value = crimson::Value(CrimsonColorRGBA{
+            static_cast<std::uint8_t>((cfg.compact_overlay_rgb >> 16) & 0xFFu),
+            static_cast<std::uint8_t>((cfg.compact_overlay_rgb >> 8) & 0xFFu),
+            static_cast<std::uint8_t>(cfg.compact_overlay_rgb & 0xFFu), 255});
+        s_diag_items[7] = crimson::Button("Diagnostics.ExportLogs", exportText.title,
             exportText.button, exportText.description);
         s_sections[7] = {
             "sec_self_diagnostics",
@@ -1649,16 +1769,14 @@ int SelfGetTabContent(const char* tab_key, const char* lang_code, CrimsonModTabC
         s_layer_items.reserve(registeredLayers.size() + 1);
         s_layer_keys.reserve(registeredLayers.size() + 1);
         s_layer_titles.reserve(registeredLayers.size() + 1);
-        for (const auto& registered : registeredLayers) {
-            if (!registered.enabled) continue;
-            const auto& layer = registered;
-            s_layer_keys.push_back("Diagnostics.Layer:" + layer.mod_id + ":" + layer.layer_id);
-            s_layer_titles.push_back(layer.display_name.empty()
-                ? layer.mod_id + " & " + layer.layer_id
-                : layer.display_name + " [" + layer.mod_id + "]");
+        // 宿主自身菜单 UI 也占一行：它不是注册图层，但只有和模组层并排才看得出菜单本身的开销。
+        // The host menu UI gets its own row: it is not a registered layer, yet its cost only means something next to the mod layers.
+        const auto appendLayerRow = [&](const std::string& mod_id, const std::string& layer_id, const std::string& title) {
+            s_layer_keys.push_back("Diagnostics.Layer:" + mod_id + ":" + layer_id);
+            s_layer_titles.push_back(title);
             const std::string& chart_key = s_layer_keys.back();
             if (!charts.Find(kSelfModId, "Diagnostics", chart_key)) {
-                s_layer_series.label = layer.layer_id.c_str();
+                s_layer_series.label = layer_id.c_str();
                 s_layer_series.capacity = 120;
                 s_layer_chart.struct_size = sizeof(CrimsonChart);
                 s_layer_chart.kind = CRIMSON_CHART_AREA;
@@ -1672,10 +1790,18 @@ int SelfGetTabContent(const char* tab_key, const char* lang_code, CrimsonModTabC
                 charts.Set(kSelfModId, "Diagnostics", chart_key, &s_layer_chart, layer_layout_changed);
             }
             s_layer_items.push_back(crimson::LongText(chart_key.c_str(), s_layer_titles.back().c_str(), ""));
+        };
+        appendLayerRow(cmm::kHostModId, "host", kSelfDiagHostTitle);
+        for (const auto& registered : registeredLayers) {
+            if (!registered.enabled) continue;
+            appendLayerRow(registered.mod_id, registered.layer_id,
+                registered.display_name.empty()
+                    ? registered.mod_id + " & " + registered.layer_id
+                    : registered.display_name + " [" + registered.mod_id + "]");
         }
-        if (s_layer_items.empty()) {
-            // 没有叠加层时不画空图，只留一行说明
-            // With no overlay layers there is nothing to plot, so a single line explains the empty section
+        if (drawnLayerCount == 0) {
+            // 只有宿主行时补一行说明：模组侧确实没有可画的叠加层，而不是图表坏掉了
+            // With only the host row present, one extra line explains that no mod layer is drawn rather than the chart being broken
             static thread_local CrimsonModSettingItem s_empty_item;
             s_empty_item = crimson::LongText(
                 "Diagnostics.NoLayers",
@@ -2007,6 +2133,18 @@ void SelfOnSettingChanged(const char*, const char* key, const CrimsonSettingValu
         cmm::HostConfigStore::Instance().UpdateCrashReportsPerType(val->int_val);
     } else if (std::strcmp(key, "Diagnostics.PeriodSeconds") == 0 && val->type == CRIMSON_VALUE_INT) {
         cmm::HostConfigStore::Instance().UpdateDiagnosticsPeriodSeconds(static_cast<unsigned>(val->int_val));
+    // 紧凑性能叠加层：开关、角落、透明度与底色写回配置，下一帧即生效
+    // Compact performance overlay: switch, corner, opacity and colour go straight to the config and apply next frame
+    } else if (std::strcmp(key, "Diagnostics.CompactOverlay") == 0 && val->type == CRIMSON_VALUE_BOOL) {
+        cmm::HostConfigStore::Instance().UpdateCompactOverlayEnabled(val->bool_val != 0);
+    } else if (std::strcmp(key, "Diagnostics.CompactOverlayCorner") == 0 && val->type == CRIMSON_VALUE_INT) {
+        cmm::HostConfigStore::Instance().UpdateCompactOverlayCorner(static_cast<unsigned>(val->int_val));
+    } else if (std::strcmp(key, "Diagnostics.CompactOverlayOpacity") == 0 && val->type == CRIMSON_VALUE_INT) {
+        cmm::HostConfigStore::Instance().UpdateCompactOverlayOpacity(static_cast<unsigned>(val->int_val));
+    } else if (std::strcmp(key, "Diagnostics.CompactOverlayColor") == 0 && val->type == CRIMSON_VALUE_COLOR) {
+        const auto& color = val->color_val;
+        cmm::HostConfigStore::Instance().UpdateCompactOverlayColor(
+            (static_cast<unsigned>(color.r) << 16) | (static_cast<unsigned>(color.g) << 8) | color.b);
     // 叠加层开关与排序：原生排序控件组响应
     // Overlay toggle and order: native reorder control group response
     } else if (std::strncmp(key, "Overlay.Layer:", 14) == 0 && val->type == CRIMSON_VALUE_BOOL) {

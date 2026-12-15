@@ -74,6 +74,18 @@ struct HostConfig {
     // Aggregation period for diagnostics output, 60 seconds by default, valid from 10 through 600 seconds
     int         crash_reports_per_type = thread_dump::kMaxReportsPerType;
     unsigned    diagnostics_period_seconds = 60;
+    // 紧凑性能叠加层默认关闭；开关只控制绘制与采样，不影响其它诊断数据。
+    // The compact performance overlay starts off; its switch only gates drawing and sampling, never the other diagnostics.
+    bool        compact_overlay = false;
+    // 背景不透明度百分比，20 到 100，默认 62。
+    // Background opacity percent, 20 through 100, defaulting to 62.
+    unsigned    compact_overlay_opacity = 62;
+    // 背景颜色，只用 RGB；透明度由上一项控制。
+    // Background colour in plain RGB; the opacity above carries the alpha.
+    unsigned    compact_overlay_rgb = 0x000000u;
+    // 显示角落：0 左上、1 右上、2 左下、3 右下，与屏幕边缘固定留 5 像素。
+    // Display corner: 0 top left, 1 top right, 2 bottom left, 3 bottom right, keeping a fixed 5-pixel screen edge.
+    unsigned    compact_overlay_corner = 0;
     bool        logging_enabled   = true;        // 是否启用诊断日志文件输出（可在菜单或 INI 中关闭）
                                                  // Whether diagnostic log file output is enabled (can be disabled in menu or INI)
     bool        force_gamepad_ui  = false;       // 强制使用手柄风格 UI（键鼠用户也可预览手柄图标与虚拟键盘）
@@ -91,6 +103,16 @@ struct HostConfig {
 // 配置仓库单例：内存快照 + 后台线程异步落盘
 // Config store singleton: in-memory snapshot plus background-thread async persistence
 enum class MenuSaveResult { None, Saved, Failed };
+
+// 紧凑性能叠加层的绘制参数：渲染线程每帧读取，全部是标量，不加锁也不复制容器。
+// Draw parameters for the compact performance overlay: read every frame by the render thread as plain scalars, with no
+// locking and no container copies.
+struct CompactOverlaySettings {
+    bool     enabled = false;
+    unsigned opacity_percent = 62;
+    unsigned rgb = 0x000000u;
+    unsigned corner = 0;
+};
 
 class HostConfigStore {
 public:
@@ -141,6 +163,17 @@ public:
     void UpdateDiagnosticsEnabled(bool enabled);
     void UpdateCrashReportsPerType(int limit);
     void UpdateDiagnosticsPeriodSeconds(unsigned seconds);
+    // 紧凑性能叠加层的开关与外观：只写原子快照，菜单条目改动后下一帧立即生效。
+    // Compact overlay switch and appearance: they only rewrite an atomic snapshot, so a menu edit takes effect next frame.
+    void UpdateCompactOverlayEnabled(bool enabled);
+    void UpdateCompactOverlayOpacity(unsigned percent);
+    void UpdateCompactOverlayColor(unsigned rgb);
+    // 显示角落只接受 0 到 3，其余取值忽略。
+    // The display corner only accepts 0 through 3, anything else is ignored.
+    void UpdateCompactOverlayCorner(unsigned corner);
+    // 读取紧凑性能叠加层参数，供渲染线程决定是否绘制与如何绘制。
+    // Read the compact overlay parameters so the render thread can decide whether and how to draw it.
+    CompactOverlaySettings GetCompactOverlaySettings() const noexcept;
     bool ToastsEnabled() const noexcept;
     void UpdateAutoSave(bool enabled);
     void UpdateLoggingEnabled(bool enabled);

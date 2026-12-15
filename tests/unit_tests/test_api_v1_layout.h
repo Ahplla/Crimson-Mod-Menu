@@ -2,13 +2,6 @@
 #include "crimson_mod_menu_api.h"
 
 static_assert(sizeof(void*) == 8);
-// 帧信息结构只追加字段：旧调用方按旧大小读取，新字段位于尾部
-// The frame info structure only appends fields: older callers keep the older size and the new fields sit at the end
-static_assert(sizeof(CrimsonOverlayFrameInfo) == 48);
-static_assert(offsetof(CrimsonOverlayFrameInfo, frame_seconds) == 32);
-static_assert(offsetof(CrimsonOverlayFrameInfo, frames_per_interval) == 36);
-static_assert(offsetof(CrimsonOverlayFrameInfo, flags) == 40);
-static_assert(CRIMSON_OVERLAY_FRAME_FLAG_FRAME_GENERATION == 1u);
 static_assert(sizeof(CrimsonColorRGBA) == 4);
 static_assert(alignof(CrimsonColorRGBA) == 1);
 static_assert(offsetof(CrimsonColorRGBA, r) == 0);
@@ -309,6 +302,8 @@ static_assert(offsetof(CrimsonModMenuApiV1, list_target_hooks) == 648);
 static_assert(offsetof(CrimsonModMenuApiV1, inspect_target_detour) == 656);
 static_assert(offsetof(CrimsonModMenuApiV1, list_mod_hooks) == 664);
 static_assert(offsetof(CrimsonModMenuApiV1, get_hook_diagnostics) == 672);
+// 已移除的帧信息查询保留原槽位，后面的成员偏移因此保持不变
+// The removed frame-info query keeps its original slot, so every later member offset stays unchanged
 static_assert(offsetof(CrimsonModMenuApiV1, get_overlay_frame_info) == 680);
 static_assert(offsetof(CrimsonModMenuApiV1, get_mod_data_dir) == 688);
 static_assert(offsetof(CrimsonModMenuApiV1, get_mod_file_path) == 696);

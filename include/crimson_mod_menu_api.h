@@ -869,41 +869,6 @@ typedef struct CrimsonOverlayLayer {
     int enabled;
 } CrimsonOverlayLayer;
 
-// 叠加层帧信息：宿主每个呈现帧填写一次，模组据此把自身的绘制与游戏内容对齐到同一帧。
-// Overlay frame information: the host fills this once per presented frame so a mod can align its own drawing with game content in the same frame.
-// 调用前把 struct_size 填成 sizeof(CrimsonOverlayFrameInfo)。
-// Set struct_size to sizeof(CrimsonOverlayFrameInfo) before calling.
-typedef struct CrimsonOverlayFrameInfo {
-    uint32_t struct_size;
-    // 宿主呈现帧序号，单调递增，同一个值表示同一帧
-    // Monotonic host presented frame index, an equal value means the same frame
-    uint64_t frame_index;
-    // 本帧调用 Present 之前读取的 QPC 值
-    // QueryPerformanceCounter value read before this frame's Present call
-    int64_t present_qpc;
-    // QPC 时钟频率，用于把 QPC 差值换算成秒
-    // QPC clock frequency, used to convert QPC deltas into seconds
-    double qpc_frequency;
-    // 距上一帧 Present 的间隔秒数，无法测量时为 0
-    // Seconds since the previous Present, 0 when it cannot be measured
-    float frame_seconds;
-    // 一次真实帧被显示成几次：1 表示没有插帧，2 表示每个真实帧后面插一帧，依此类推。
-    // 该字段与后面的 flags 只在新版结构大小传进来时才写入，旧版调用方仍按原大小读取，不受影响。
-    // How many times one real frame is displayed: 1 means no generated frames, 2 means one inserted frame after
-    // every real frame, and so on. This and the flags below are written only when the caller passes the newer
-    // structure size, so older callers keep reading the fields they know.
-    uint32_t frames_per_interval;
-    // 标志位：CRIMSON_OVERLAY_FRAME_FLAG_FRAME_GENERATION 置位表示宿主正把叠加层合成到帧生成层的真实交换链上，
-    // 也就是插帧帧会复用同一张叠加层纹理。
-    // Flags: CRIMSON_OVERLAY_FRAME_FLAG_FRAME_GENERATION is set while the host composites layers onto the frame
-    // generation layer's real swap chain, which means generated frames reuse one overlay texture.
-    uint32_t flags;
-} CrimsonOverlayFrameInfo;
-
-// 帧信息标志位：宿主正在帧生成层的真实交换链上合成叠加层
-// Frame info flag: the host composites layers on the frame generation layer's real swap chain
-#define CRIMSON_OVERLAY_FRAME_FLAG_FRAME_GENERATION 0x1u
-
 // 文件访问模式位：可组合，写入与追加自动获得写权限
 // File access mode bits: combinable, write and append imply write access
 typedef enum CrimsonFileMode {
@@ -1931,9 +1896,9 @@ typedef struct CrimsonModMenuApiV1 {
     // Enumerate managed hooks for one mod (or all mods when mod_id==NULL) and query global multi-hook diagnostics
     int (*list_mod_hooks)(const char* mod_id, CrimsonHookInfo* out_infos, uint32_t max_count, uint32_t* out_total_count);
     int (*get_hook_diagnostics)(CrimsonHookDiagnostics* out_diag);
-    // 查询最近一个呈现帧的序号与呈现时刻，供模组在回调之外对齐内容或统计帧率
-    // Query the latest presented frame index and present timing so a mod can align content or measure the frame rate outside a callback
-    int (*get_overlay_frame_info)(CrimsonOverlayFrameInfo* out_info);
+    // 已移除的帧信息查询：保留槽位只为让后面所有成员偏移保持不变，调用恒返回 0。
+    // Retired frame-info query: the slot stays only so every later member keeps its offset, and the call always returns 0.
+    int (*get_overlay_frame_info)(void* out_info);
     // 取得模组数据目录，宿主负责创建；每个模组的 ini、日志与其它文件同处这一层
     // Get the mod data folder, created by the host; one mod's ini, logs and other files share this level
     int (*get_mod_data_dir)(const char* mod_id, char* out_path, uint32_t capacity);

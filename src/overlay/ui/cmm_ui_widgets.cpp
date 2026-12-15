@@ -800,8 +800,10 @@ void RenderSettingRow(const RenderContext& ctx, std::size_t index, const Display
     // Right-side control area (width: 400px)
     switch (row.kind) {
         case RowKind::ModHeader: {
-            const std::wstring sub = Utf8ToWide(row.subtitle_utf8);
+            // 副标题（版本 & 作者）先按右栏可用宽度收窄，超长名单补三个点，不会压到右侧箭头。
+            // The subtitle (version & authors) is narrowed to the right column's available width first, ending in a three-dot suffix instead of reaching the right arrow.
             const D2D1_RECT_F vr = D2D1::RectF(row.controlBounds.left + 16.0f, row.bounds.top, row.rightArrowBounds.left - 12.0f, row.bounds.bottom);
+            const std::wstring sub = FitSingleLineText(ctx, Utf8ToWide(row.subtitle_utf8), ctx.theme->FormatValue(), vr.right - vr.left);
             ctx.theme->DrawTextShadowed(ctx.dc, sub, ctx.theme->FormatValue(), vr,
                 focused ? ctx.theme->Gold() : (row.mod_disabled ? ctx.theme->Disabled() : ctx.theme->TextDim()));
             // [GameCSS] cdcommon_font.css:43-45 & selection.css:23：标题后沿用状态徽章的无框语义文字与带黑边圆点，标出禁用与待重启。

@@ -7,6 +7,7 @@
 #include "cmm_overlay_input.h"
 #include "cmm_overlay_assets.h"
 #include "cmm_overlay_renderer.h"
+#include "ui/cmm_ui_hud.h"
 #include "hook/cmm_dxgi_present_hook.h"
 #include "hook/cmm_hook_diagnostics.h"
 #include "hook/cmm_function_hooks.h"
@@ -379,13 +380,21 @@ bool Overlay::Start(HMODULE selfModule) {
         // 模组按键提示只画在菜单第三层页面的提示条里，因此不参与这里的门控
         // Enter the render pipeline whenever the menu is open, fading out, or any game overlay layer is enabled
         // Mod key hints only ride the menu's own third-level keyguide bar, so they do not gate rendering here
-        return IsOpen() || IsClosing() || IsRadialVisible() || m_radialHoldPending || m_radialPromptAlpha > 0.001f || ModRegistry::Instance().HasToastWork() || ModRegistry::Instance().HasEnabledOverlayLayers() || ModRegistry::Instance().HasDialogWork() || OverlayRenderer::Instance().Controller().HasDialogVisual();
+        // 紧凑性能叠加层始终显示，因此它单独就能让渲染管线保持运转
+        // The compact performance overlay is always visible, so it alone keeps the render pipeline running
+        return IsOpen() || IsClosing() || IsRadialVisible() || m_radialHoldPending || m_radialPromptAlpha > 0.001f || ModRegistry::Instance().HasToastWork() || ModRegistry::Instance().HasEnabledOverlayLayers() || ModRegistry::Instance().HasDialogWork() || OverlayRenderer::Instance().Controller().HasDialogVisual() || ui::CompactPerformanceOverlayEnabled();
     };
 
     // 渲染回调：每帧先清屏为全透明（避免关闭菜单后叠加层仍激活时残留菜单旧帧），再绘制游戏叠加层与菜单 UI
     // Render callback: clear to transparent every frame first (prevents frozen menu frame when overlay layers remain active after closing), then render overlays and menu UI
     hook::PresentRenderCallback renderCb = [this](ID2D1RenderTarget* dc, float width, float height) -> bool {
         if (!dc) return true;
+        // 宿主自身绘制耗时：与模组层并排进诊断，先取整段时钟，收尾时扣掉模组回调占用的时长。
+        // Host draw cost: sampled alongside the mod layers, timing the whole callback first and subtracting the mod callbacks at the end.
+        LARGE_INTEGER qpcFrequency{}, hostStart{}, modStart{}, modEnd{}, hostEnd{};
+        const bool measureHost = Diagnostics::Instance().Enabled() && QueryPerformanceFrequency(&qpcFrequency) != 0 &&
+                                 qpcFrequency.QuadPart > 0;
+        if (measureHost) QueryPerformanceCounter(&hostStart);
         // 仅轮询后台字体任务完成状态，不阻塞渲染（就绪前先使用系统兜底字体，就绪后自动切换为游戏字体）。
         // Poll the background font task without blocking rendering (use system fallback fonts until ready, then switch automatically).
         (void)FontLoader::Instance().IsReady();
@@ -412,7 +421,9 @@ bool Overlay::Start(HMODULE selfModule) {
         // Resolve first (a language switch rebuilds the collection), then fetch it and hold a reference for the layer callbacks
         const auto fontCollection = FontLoader::Instance().GetFontCollection();
         oCtx.font_collection = fontCollection.Get();
+        if (measureHost) QueryPerformanceCounter(&modStart);
         ModRegistry::Instance().RenderOverlayLayers(oCtx);
+        if (measureHost) QueryPerformanceCounter(&modEnd);
 
         // 若菜单处于打开或关闭淡出状态，在最上层绘制模组菜单 UI
         // If the menu is open or fading out, render the Mod Menu UI on the topmost layer
@@ -497,7 +508,20 @@ bool Overlay::Start(HMODULE selfModule) {
             OverlayInput::Instance().SetMenuOpen(true);
             OverlayRenderer::Instance().Controller().RenderDialog(dc, width, height, lang);
         }
+        // 紧凑性能叠加层画在最后：它高于模组层、菜单与独立弹窗，任何时候都读得到数字。
+        // The compact performance overlay is drawn last so it sits above mod layers, the menu and standalone dialogs and
+        // stays readable at all times.
+        ui::RenderCompactPerformanceOverlay(dc, OverlayRenderer::Instance().GetDWriteFactory(), width, height);
 
+        // 扣掉模组回调之后的剩余时长才是菜单、轮盘、提示条与独立弹窗自身的开销。
+        // What remains after subtracting the mod callbacks is the menu, radial, prompt and standalone dialog cost.
+        if (measureHost) {
+            QueryPerformanceCounter(&hostEnd);
+            const std::int64_t total = hostEnd.QuadPart - hostStart.QuadPart;
+            const std::int64_t mods = modEnd.QuadPart - modStart.QuadPart;
+            Diagnostics::Instance().RecordOverlayCallback(kHostModId, "host", total > mods ? total - mods : 0,
+                                                          qpcFrequency.QuadPart);
+        }
         return true;
     };
 
@@ -566,6 +590,7 @@ bool Overlay::Stop() {
     // Clear radial state and its input flag with the host so a later injection never inherits stale entries.
     OverlayRenderer::Instance().Controller().Radial().Reset();
     OverlayInput::Instance().SetRadialActive(false);
+    ui::ReleaseCompactPerformanceOverlayResources();
     OverlayRenderer::Instance().Release();
     FontLoader::Instance().Shutdown();
     audio::Shutdown();

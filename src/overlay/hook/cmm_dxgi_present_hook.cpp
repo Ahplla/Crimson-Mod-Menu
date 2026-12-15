@@ -331,14 +331,6 @@ std::atomic<bool> g_firstCaptureLogged{false};
 // Latest present statistics: the frame index increases monotonically, the QPC is read before the original Present and the interval feeds the frame-rate display
 FrameStats g_frameStats;
 
-// 帧生成自适应：统计两次应用链呈现之间底层真实交换链呈现了几次，也就是一个真实帧被显示成几次。
-// 帧生成层会把同一个真实帧连同若干插帧一起送到真实交换链，所以这个比值直接给出插帧倍数，不需要额外钩子。
-// Frame generation adaptivity: count how often the underlying real swap chain presents between two application
-// presents, which is how many times one real frame is displayed. A frame generation layer sends one real frame
-// plus its inserted frames to the real swap chain, so the ratio gives the multiplier without any extra hook.
-std::atomic<std::uint32_t> g_postFgNativePresentCount{0};
-std::atomic<std::uint32_t> g_framesPerInterval{1};
-
 // 各层钩子安装状态掩码（位含义见各安装处注释）
 // Per-layer hook installation status masks (bit meanings documented at the install sites)
 std::atomic<std::uint32_t> g_dxgiExportHookStatusMask{0};
@@ -577,9 +569,6 @@ CreateDxgiFactory2Fn g_originalCreateStreamlineDxgiFactory2 = nullptr;
     if (isNativePostFgSwapChain) {
         g_postFgNativeSwapChainIdentity.store(swapChainIdentity, std::memory_order_release);
         g_postFgNativePresentTick.store(GetTickCount64(), std::memory_order_release);
-        // 每出现一次真实交换链呈现就 +1，应用链呈现时结算成一个区间内的显示次数
-        // Count one real swap-chain present here and settle the count per interval on the application present
-        g_postFgNativePresentCount.fetch_add(1, std::memory_order_relaxed);
         if (!HasDrawableSwapChainHooks(
                 g_dxgiSwapChainHookStatusMask.load(std::memory_order_acquire)) ||
             IsIconic(gameWindow)) {
@@ -645,13 +634,6 @@ CreateDxgiFactory2Fn g_originalCreateStreamlineDxgiFactory2 = nullptr;
     if (QueryPerformanceCounter(&presentTime) && QueryPerformanceFrequency(&frequency)) {
         g_frameStats.Record(swapChainIdentity, reinterpret_cast<std::uintptr_t>(swapChainWindow),
                             reinterpret_cast<std::uintptr_t>(gameWindow), false, presentTime.QuadPart, frequency.QuadPart);
-    }
-    // 结算本区间的显示次数：没有帧生成层时真实交换链就是应用链，计数为 0，按 1 处理
-    // Settle the display count of this interval: without a frame generation layer the real swap chain is the
-    // application chain and the count stays 0, which reads as 1
-    {
-        const std::uint32_t nativePresents = g_postFgNativePresentCount.exchange(0, std::memory_order_relaxed);
-        g_framesPerInterval.store(nativePresents > 0 ? nativePresents : 1u, std::memory_order_relaxed);
     }
     const PresentRendererResizeState resizeStateBeforeLock =
         g_presentRendererResizeState.load(std::memory_order_acquire);
@@ -1698,22 +1680,11 @@ void DxgiPresentHookEngine::GetFrameStats(std::uint64_t* out_frame_index, std::i
     if (out_frame_seconds) *out_frame_seconds = frame.seconds;
 }
 
-// 读取帧生成状态：一次真实帧被显示成的次数，以及宿主是否正在帧生成层的真实交换链上合成叠加层
-// Read the frame generation state: how many times one real frame is displayed, and whether the host composites
-// layers on the frame generation layer's real swap chain
-std::uint32_t DxgiPresentHookEngine::GetFramesPerInterval() const noexcept {
-    return g_framesPerInterval.load(std::memory_order_relaxed);
-}
-
 // 读取 Present 入口累计调用次数：为 0 表示我们的钩子从未进入调用链，非 0 而准备回调未执行表示内部提前返回
 // Read the cumulative Present entry count: zero means our hook never entered the chain, while a non-zero count
 // with no prepare-callback run means the overlay path returned early inside
 std::uint64_t DxgiPresentHookEngine::GetPresentEntryCount() const noexcept {
     return g_presentEntryCount.load(std::memory_order_relaxed);
-}
-
-bool DxgiPresentHookEngine::IsFrameGenerationActive() const noexcept {
-    return g_postFgNativeSwapChainIdentity.load(std::memory_order_acquire) != 0;
 }
 
 // 读取呈现后端绑定状态：只读取发布会话的标量，不触碰正在重建的 GPU 资源
