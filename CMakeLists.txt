@@ -213,12 +213,15 @@ endforeach()
 set_property(SOURCE "${CMM_RESOURCE_SCRIPT}" APPEND PROPERTY OBJECT_DEPENDS ${CMM_TEXTURE_RESOURCES})
 add_subdirectory(tests/sample_mod)
 add_subdirectory(examples/cpp/starter_mod)
-# 可选示例不随公共仓库分发。
-# Local examples are optional in public checkouts.
-foreach(example IN ITEMS cdghost cdmessages)
-    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/examples/${example}/CMakeLists.txt")
-        add_subdirectory(examples/${example})
-    endif()
-endforeach()
+# 本地示例需要显式开启，且仅构建可用的示例目录。
+# Local examples are opt-in, and only available example directories are built.
+option(CMM_BUILD_LOCAL_EXAMPLES "Build optional local example mods when present" OFF)
+if(CMM_BUILD_LOCAL_EXAMPLES)
+    foreach(example IN ITEMS cdghost cdmessages)
+        if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/examples/${example}/CMakeLists.txt")
+            add_subdirectory(examples/${example})
+        endif()
+    endforeach()
+endif()
 add_subdirectory(tests/unit_tests)
 add_dependencies(cmm_unit_tests cmm_generated_headers)
