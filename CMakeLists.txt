@@ -213,9 +213,12 @@ endforeach()
 set_property(SOURCE "${CMM_RESOURCE_SCRIPT}" APPEND PROPERTY OBJECT_DEPENDS ${CMM_TEXTURE_RESOURCES})
 add_subdirectory(tests/sample_mod)
 add_subdirectory(examples/cpp/starter_mod)
-# 深红幽灵示例模组与格式单元测试
-# Crimson Ghost example mod and its format unit tests
-add_subdirectory(examples/cdghost)
-add_subdirectory(examples/cdmessages)
+# 可选示例不随公共仓库分发。
+# Local examples are optional in public checkouts.
+foreach(example IN ITEMS cdghost cdmessages)
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/examples/${example}/CMakeLists.txt")
+        add_subdirectory(examples/${example})
+    endif()
+endforeach()
 add_subdirectory(tests/unit_tests)
 add_dependencies(cmm_unit_tests cmm_generated_headers)

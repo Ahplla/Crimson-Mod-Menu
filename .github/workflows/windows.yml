@@ -1,0 +1,41 @@
+name: Windows build and tests
+
+on:
+  pull_request:
+  push:
+    branches: [master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    runs-on: windows-2022
+    strategy:
+      fail-fast: false
+      matrix:
+        autocrlf: ['true', 'false']
+    env:
+      GIT_CONFIG_COUNT: '1'
+      GIT_CONFIG_KEY_0: core.autocrlf
+      GIT_CONFIG_VALUE_0: ${{ matrix.autocrlf }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build x64 Release and run both native suites
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (!$vs) { throw 'MSVC was not found' }
+          & "$vs\Common7\Tools\Launch-VsDevShell.ps1" -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
+          cmake -S . -B build/native -G Ninja -DCMAKE_BUILD_TYPE=Release
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cmake --build build/native --parallel 4
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & .\build\native\bin\cmm_unit_tests.exe
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & .\build\native\bin\cmm_bsx_tests.exe
+          exit $LASTEXITCODE
