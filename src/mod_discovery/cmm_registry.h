@@ -11,6 +11,8 @@
 
 #include <cstdint>
 #include <deque>
+#include <initializer_list>
+#include <utility>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -145,6 +147,34 @@ struct RadialItemConfig {
     bool operator==(const RadialItemConfig&) const = default;
 };
 
+// 注册表、行快照和选择器共享不可变选项。内容相同的更新仍视为未改变。
+// Registry, row snapshots and pickers share immutable labels. Compare by value for no-op updates.
+class OptionLabels {
+public:
+    using List = std::vector<std::string>;
+    OptionLabels() = default;
+    OptionLabels(std::initializer_list<std::string> labels) : OptionLabels(List(labels)) {}
+    explicit OptionLabels(List labels) : data_(std::make_shared<const List>(std::move(labels))) {}
+    void clear() { data_.reset(); }
+    std::size_t size() const { return data_ ? data_->size() : 0; }
+    bool empty() const { return size() == 0; }
+    const std::string& operator[](std::size_t index) const { return (*data_)[index]; }
+    auto begin() const { return values().begin(); }
+    auto end() const { return values().end(); }
+    bool operator==(const OptionLabels& other) const {
+        return data_ == other.data_ || values() == other.values();
+    }
+
+private:
+    const List& values() const {
+        static const List empty;
+        return data_ ? *data_ : empty;
+    }
+    std::shared_ptr<const List> data_;
+};
+
+inline constexpr std::size_t kInlineOptionLimit = 256;
+
 // 已注册的单个设置项（宿主侧持久化副本，含约束与可见性状态）
 // A registered setting item (host-side persistent copy, including constraints and visibility state)
 struct RegisteredItem {
@@ -197,7 +227,10 @@ struct RegisteredItem {
     std::string              value_format;
     // 枚举选项
     // Enum options
-    std::vector<std::string> options;
+    OptionLabels             options;
+    bool HasOptionPicker() const {
+        return control_type == CRIMSON_CONTROL_DROPDOWN && options.size() > kInlineOptionLimit;
+    }
     // 文本最大长度，默认 64
     // Max text length, default 64
     std::uint32_t            max_length = 64;
@@ -709,7 +742,8 @@ public:
     bool ApplySettingChange(const std::string& mod_id,
                             const std::string& tab_key,
                             const std::string& item_key,
-                            const OwnedSettingValue& new_value);
+                            const OwnedSettingValue& new_value,
+                            const OptionLabels* expected_options = nullptr);
 
     // 交互（delta_direction: 0 激活/确认, -1 减少/上一项, +1 增加/下一项）
     // Interact with an item (delta_direction: 0 = activate/confirm, -1 = decrease/previous, +1 = increase/next)

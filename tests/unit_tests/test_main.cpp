@@ -2510,7 +2510,7 @@ int TestNewControlsAndFileBrowser() {
     CMM_EXPECT(cmm::ValidValue(multiItem, multiValue));
     multiValue.int_val = 1;
     CMM_EXPECT(!cmm::ValidValue(multiItem, multiValue));
-    multiItem.options.resize(32, "Option");
+    multiItem.options = cmm::OptionLabels(cmm::OptionLabels::List(32, "Option"));
     multiValue.int_val = INT32_MIN;
     CMM_EXPECT(cmm::ValidValue(multiItem, multiValue));
     multiValue.int_val = -1;
@@ -2528,6 +2528,7 @@ int TestNewControlsAndFileBrowser() {
         int btnClicks = 0;
         int multiMask = 5;
         int savedMultiMask = -1;
+        int track = 0, trackChanges = 0, savedTrack = -1;
         std::string rangeVal = "15,65";
         std::string notes = "Line1\nLine2";
         std::string filePath;
@@ -2566,7 +2567,7 @@ int TestNewControlsAndFileBrowser() {
         static const char* kMultiOpts[] = { "OptA", "OptB", "OptC" };
         static const char* kHeaders[] = { "Col1", "Col2" };
         static const char* kCells[] = { "Row1A", "Row1B", "Row2A", "Row2B" };
-        static CrimsonModSettingItem items[8];
+        static CrimsonModSettingItem items[9];
         static CrimsonModSection secs[2];
 
         items[0] = crimson::Button("Adv.ConfirmBtn", "Danger Action", "Run", "Needs confirmation");
@@ -2639,9 +2640,11 @@ int TestNewControlsAndFileBrowser() {
 
         items[7] = crimson::MultilineText("Adv.Notes", "Multiline Notes", "Line1\nLine2", 512, "Multiline");
         items[7].current_value = crimson::Value(s_st.notes.c_str());
+        static const char* tracks[] = {"First", "Second"};
+        items[8] = crimson::Dropdown("Adv.Track", "Music", 0, tracks);
 
         secs[0] = { "sec_main", "Main Controls", items, 7, 0, 0, {0, 0} };
-        secs[1] = { "sec_fold", "Folded Section", items + 7, 1, 1, 1, {0, 0} };
+        secs[1] = { "sec_fold", "Folded Section", items + 7, 2, 1, 1, {0, 0} };
         out->sections = secs;
         out->section_count = 2;
         return 1;
@@ -2652,6 +2655,7 @@ int TestNewControlsAndFileBrowser() {
     reg.on_setting_changed = [](const char*, const char* key, const CrimsonSettingValue* val, void*) {
         if (std::strcmp(key, "Adv.Multi") == 0 && val->type == CRIMSON_VALUE_INT) s_st.multiMask = val->int_val;
         else if (std::strcmp(key, "Adv.Range") == 0 && val->type == CRIMSON_VALUE_STRING && val->str_val) s_st.rangeVal = val->str_val;
+        else if (std::strcmp(key, "Adv.Track") == 0 && val->type == CRIMSON_VALUE_INT) { s_st.track = val->int_val; ++s_st.trackChanges; }
         else if (std::strcmp(key, "Adv.Notes") == 0 && val->type == CRIMSON_VALUE_STRING && val->str_val) s_st.notes = val->str_val;
         else if (std::strcmp(key, "Adv.File") == 0 && val->type == CRIMSON_VALUE_STRING && val->str_val) { s_st.filePath = val->str_val; ++s_st.fileChanges; }
     };
@@ -2659,6 +2663,8 @@ int TestNewControlsAndFileBrowser() {
         for (std::uint32_t i = 0; i < count; ++i)
             if (std::strcmp(entries[i].item_key, "Adv.Multi") == 0 && entries[i].value.type == CRIMSON_VALUE_INT)
                 s_st.savedMultiMask = entries[i].value.int_val;
+            else if (std::strcmp(entries[i].item_key, "Adv.Track") == 0 && entries[i].value.type == CRIMSON_VALUE_INT)
+                s_st.savedTrack = entries[i].value.int_val;
     };
     CMM_EXPECT(registry.RegisterMod(&reg));
 
@@ -3135,6 +3141,71 @@ int TestNewControlsAndFileBrowser() {
     CMM_EXPECT(cancelGuide!=model.keyguides.end() && click(cancelGuide->bounds));
     CMM_EXPECT(renderOnce() == true);
     CMM_EXPECT(input.IsTextEditing() == false);
+
+    // 在真实离屏渲染路径测试大列表，复用文件和字体选择器的输入、滚动和长按确认。
+    // Exercise a large dropdown through the off-screen renderer, including search, scrolling and held confirmation.
+    CMM_EXPECT(press('S') && model.rows[model.selectedRowIndex].item.key == "Adv.Track");
+    std::vector<std::string> names;
+    for (unsigned i = 0; i < CRIMSON_DROPDOWN_MAX_OPTIONS; ++i) names.push_back("Track " + std::to_string(i + 1));
+    names[509] = names[8191] = "Snowfall 雪";
+    std::vector<const char*> options;
+    for (const auto& name : names) options.push_back(name.c_str());
+    auto track = crimson::Item(CRIMSON_CONTROL_DROPDOWN, "Adv.Track", "Music", crimson::Value(0));
+    track.constraints.options = options.data();
+    auto updateTrack = [&](std::uint32_t count) {
+        track.constraints.option_count = count;
+        return registry.UpdateItem("test_adv_mod", "tab_adv", "Adv.Track", track);
+    };
+    const auto& picker = model.fileBrowser;
+    CMM_EXPECT(updateTrack(256) && renderOnce());
+    CMM_EXPECT(press('F') && !picker.active && s_st.track == 1 && s_st.trackChanges == 1);
+    CMM_EXPECT(updateTrack(257));
+    track.control_type = CRIMSON_CONTROL_ENUM_BUTTON;
+    CMM_EXPECT(!updateTrack(257));
+    track.control_type = CRIMSON_CONTROL_DROPDOWN;
+    CMM_EXPECT(!updateTrack(CRIMSON_DROPDOWN_MAX_OPTIONS + 1));
+    options[256] = nullptr;
+    CMM_EXPECT(!updateTrack(257));
+    const std::string oversized(CRIMSON_DROPDOWN_MAX_LABEL_BYTES, 'x');
+    options[256] = oversized.c_str();
+    CMM_EXPECT(!updateTrack(257));
+    options[256] = names[256].c_str();
+    track.current_value = crimson::Value(257);
+    CMM_EXPECT(!updateTrack(257));
+    track.current_value = crimson::Value(16000);
+    CMM_EXPECT(updateTrack(CRIMSON_DROPDOWN_MAX_OPTIONS) && renderOnce());
+    CMM_EXPECT(press('F') && picker.active && picker.IsDropdown() && !picker.fontPicker);
+    CMM_EXPECT(renderOnce() && picker.entries.empty() && picker.EntryCount() == CRIMSON_DROPDOWN_MAX_OPTIONS);
+    const auto [first, end] = picker.VisibleRange();
+    CMM_EXPECT(first <= 16000 && end > 16000 && end - first < 32);
+    CMM_EXPECT(&picker.dropdown[0] == &model.rows[model.selectedRowIndex].item.options[0]);
+    CMM_EXPECT(picker.selectedEntry == 16000 && !picker.ioRequest && !picker.ioTask);
+    dump("dropdown-open.png");
+    CMM_EXPECT(press('V') && input.IsTextEditing() && replacePath(L"not a track"));
+    CMM_EXPECT(renderOnce() && picker.EntryCount() == 0 && press(VK_RETURN));
+    CMM_EXPECT(holdFileKey(VK_SPACE) && picker.active && s_st.trackChanges == 1);
+    CMM_EXPECT(press(VK_DELETE) && picker.EntryCount() == CRIMSON_DROPDOWN_MAX_OPTIONS);
+    CMM_EXPECT(press('V') && replacePath(L"FALL 雪") && renderOnce() && picker.EntryCount() == 2);
+    CMM_EXPECT(click(picker.EntryBounds(1)) && renderOnce() && !input.IsTextEditing());
+    CMM_EXPECT(picker.EntryCount() == 2 && picker.selectedEntry == 1);
+    dump("dropdown-filtered.png");
+    CMM_EXPECT(holdFileKey(VK_SPACE) && !picker.active && s_st.trackChanges == 2 && s_st.track == 8191);
+    CMM_EXPECT(registry.SaveMod(0) && s_st.savedTrack == 8191);
+    CMM_EXPECT(renderOnce() && press('F') && picker.selectedEntry == 8191);
+    XINPUT_GAMEPAD searchPad{};
+    searchPad.wButtons = XINPUT_GAMEPAD_RIGHT_THUMB;
+    input.SetVirtualGamepadState(searchPad);
+    CMM_EXPECT(renderOnce() && picker.editingPath && model.virtualKeyboard.active);
+    input.SetVirtualGamepadState({});
+    CMM_EXPECT(renderOnce() && press(VK_ESCAPE) && !input.IsTextEditing());
+    CMM_EXPECT(press(VK_UP) && press(VK_ESCAPE) && !picker.active && s_st.trackChanges == 2);
+    // 列表发生变化时不能把旧下标写入新选项。
+    // A changed catalog must not receive the old selection.
+    CMM_EXPECT(press('F') && press(VK_DOWN));
+    std::swap(options[1], options[8192]);
+    CMM_EXPECT(updateTrack(CRIMSON_DROPDOWN_MAX_OPTIONS) && renderOnce());
+    CMM_EXPECT(holdFileKey(VK_SPACE) && !picker.active && s_st.trackChanges == 2);
+    std::printf("[PASS] SearchableDropdown\n");
 
     ctrl.Release();
     registry.Clear();

@@ -522,6 +522,22 @@ struct FileBrowserModal {
     // Each request owns its result; navigation or closure drops the handle without waiting for old system calls.
     std::optional<FileBrowserRequest> ioRequest;
     BackgroundTask<FileBrowserResult> ioTask;
+    // 筛选结果仅保存原始下标。可见行按需计算，选项文字与注册表快照共享。
+    // Filter results are original indices. Visible rows borrow text from the immutable registry snapshot.
+    OptionLabels dropdown;
+    std::vector<std::uint32_t> matches;
+    std::uint32_t currentOption = 0;
+    std::string optionQuery;
+    bool IsDropdown() const { return !dropdown.empty(); }
+    bool UsesSearch() const { return fontPicker || IsDropdown(); }
+    std::size_t EntryCount() const { return IsDropdown() ? matches.size() : entries.size(); }
+    const std::string& EntryName(std::size_t index) const {
+        return IsDropdown() ? dropdown[matches[index]] : entries[index].name_utf8;
+    }
+    void FilterOptions(const std::string& query);
+    std::pair<std::size_t, std::size_t> VisibleRange() const;
+    D2D1_RECT_F EntryBounds(std::size_t index) const;
+
     bool fontPicker = false;
     bool allowGameFont = false;
     std::string fontSearch;
