@@ -16,8 +16,8 @@ struct BridgeState {
 
 BridgeState g_state{};
 
-// 仅在 CrimsonModMenu.asi 已加载时查询统一 API 的 is_menu_open，绝不触发额外初始化或重入 BSX
-// Query is_menu_open from the unified API only while CrimsonModMenu.asi is loaded without initializing or reentering BSX
+// 查询统一 API 中的输入捕获状态，兼容只公开主菜单状态的旧宿主。
+// Query input capture from the unified API, with compatibility for hosts that only expose main menu visibility.
 uint8_t QueryExternalMenuOpen(void*) {
     const HMODULE hostModule = GetModuleHandleW(L"CrimsonModMenu.asi");
     if (!hostModule) return 0u;
@@ -25,11 +25,9 @@ uint8_t QueryExternalMenuOpen(void*) {
         GetProcAddress(hostModule, "CrimsonModMenu_GetApi"));
     if (!getApi) return 0u;
     CrimsonModMenuApiV1 api{};
-    if (!getApi(CRIMSON_MOD_MENU_API_VERSION_1, &api, sizeof(api)) ||
-        !CRIMSON_API_HAS(api, is_menu_open)) {
-        return 0u;
-    }
-    return api.is_menu_open() ? 1u : 0u;
+    if (!getApi(CRIMSON_MOD_MENU_API_VERSION_1, &api, sizeof(api))) return 0u;
+    if (CRIMSON_API_HAS(api, is_input_captured)) return api.is_input_captured() ? 1u : 0u;
+    return CRIMSON_API_HAS(api, is_menu_open) && api.is_menu_open() ? 1u : 0u;
 }
 
 bsx_overlay_state_service_v1 g_fallback_service{

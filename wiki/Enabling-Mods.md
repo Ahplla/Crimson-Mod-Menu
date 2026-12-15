@@ -28,7 +28,7 @@ The host cannot stop code a mod runs independently (such as direct threads or cu
 
 ## Checking initial enabled state
 
-is_mod_enabled reports whether mod_id is currently enabled (1) or disabled (0). For an unregistered mod_id it returns the persisted choice so mods can skip startup initialization before registering.
+is_mod_enabled reports whether mod_id is currently enabled (1) or disabled (0). For an unregistered mod_id it returns the persisted choice so mods can skip startup initialization before registering. The stored choices are read on the first such query, so a mod that registers during startup already sees the player's saved choice instead of a default enabled state that would change one frame later. A registration adopted at startup keeps the stored choice for the whole session, and re-registering after the player changed it adopts the new one.
 
 | Operation | Return | Parameters | Purpose |
 | --- | --- | --- | --- |
@@ -70,6 +70,20 @@ int CheckEnabledC(const CrimsonModMenuApiV1* api) {
 ```
 
 <!-- sdk-tabs:end -->
+
+## Detecting host input capture
+
+is_input_captured reports whether Crimson Mod Menu currently owns game input. It returns 1 while the settings menu is open, while the radial quick menu is visible, while one of the host's dialogs is waiting for an answer, and during the closing transition before the menu releases input. It returns 0 once the mod list, wheel and dialogs are all closed.
+
+Use it instead of tracking menu state on your own. A mod that handles raw input, runs a scripted UI, or drives a third party menu should stop consuming input while the query returns 1, so two input owners never act on the same device state in one frame. is_menu_open remains available for integrations that only need the settings menu state.
+
+```c
+int ShouldConsumeInput(const CrimsonModMenuApiV1* api) {
+    if (!api) return 0;
+    if (CRIMSON_API_HAS(*api, is_input_captured)) return api->is_input_captured() ? 0 : 1;
+    return api->is_menu_open ? (api->is_menu_open() ? 0 : 1) : 1;
+}
+```
 
 ## Runtime change listener & restart policy
 

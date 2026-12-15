@@ -204,6 +204,24 @@ void AttachItemHandlersC(const CrimsonModMenuApiV1* api) {
 
 <!-- sdk-tabs:end -->
 
+## Registration ownership
+
+register_mod and unregister_mod identify a mod by mod_id alone. Two mods that load in the same process and use the same identifier therefore act on one registration, and the later unload removes the entry the earlier mod still expects.
+
+register_mod_owned and unregister_mod_owned add an explicit owner handle. Pass zero as the owner to create a registration; the call returns a non-zero handle that belongs to the caller. Pass that handle back to update the same registration, and pass it to unregister_mod_owned to end it. A mismatched handle is refused, so a stale or foreign identifier never removes another mod's registration.
+
+| Call | Owner argument | Result |
+| --- | --- | --- |
+| register_mod_owned | 0 | Creates or replaces the mod's own registration and returns a new handle |
+| register_mod_owned | Existing handle | Updates that registration and returns the same handle |
+| register_mod_owned | Foreign handle | Refused, returns 0 |
+| unregister_mod_owned | Matching handle | Removes the registration, returns 1 |
+| unregister_mod_owned | Zero or foreign handle | Refused, returns 0, registration stays active |
+
+An owned registration cannot be taken over through register_mod with the same identifier, and a registration created through register_mod cannot be claimed by register_mod_owned. Identical identifiers that differ only in letter case are refused as well, because one file system cannot store both. The host identifier CrimsonModMenu is reserved.
+
+Keep the handle for the whole lifetime of the mod and stop with a result you can inspect: a successful stop confirms the host no longer dispatches this mod's callbacks, and a failed stop means at least one callback or hook removal did not finish, so retry before unloading the module. A retry after the obstacle clears performs the cleanup exactly once.
+
 ## Lifetime & threads
 
-Callbacks run under a 2000 millisecond default timeout watchdog; keep handlers fast and offload file or network I O to workers. Never wait inside a callback for an unregistering thread. unregister_mod removes active overlays, custom pages, dialogs, and visible state; finish active workers before unloading. See [Callback timeouts](Callback-Timeouts.md) and [Safety](Safety.md).
+Callbacks run under a 2000 millisecond default timeout watchdog; keep handlers fast and offload file or network I O to workers. Never wait inside a callback for an unregistering thread. unregister_mod and unregister_mod_owned remove active overlays, custom pages, dialogs, and visible state; finish active workers before unloading. A removal that cannot finish leaves the registration in place so it can be retried, and the call then returns 0. See [Callback timeouts](Callback-Timeouts.md) and [Safety](Safety.md).

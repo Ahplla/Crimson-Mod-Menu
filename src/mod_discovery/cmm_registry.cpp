@@ -22,6 +22,7 @@
 #include <cstdio>
 #include <format>
 #include <set>
+#include <string_view>
 
 namespace cmm {
 // 回调离开注册表锁后仍持有代码所在模块；不等待渲染线程，也不永久固定模块。
@@ -42,6 +43,16 @@ namespace {
 // Safely convert a C string to std::string; nullptr yields an empty string
 std::string SafeStr(const char* s) {
     return s ? std::string(s) : std::string();
+}
+
+// 按 ASCII 大小写不敏感比较模组 ID，避免同一文件系统上出现指向同一文件的重复 ID。
+// Compare mod IDs case-insensitively in ASCII so one file system cannot hold two IDs pointing at the same file.
+bool IdEqualsIgnoreCase(std::string_view a, std::string_view b) {
+    if (a.size() != b.size()) return false;
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        if (std::tolower(static_cast<unsigned char>(a[i])) != std::tolower(static_cast<unsigned char>(b[i]))) return false;
+    }
+    return true;
 }
 
 // 只比较活动值字段，忽略联合体转换留下的无关数据。
@@ -651,6 +662,7 @@ void ModRegistry::Clear() {
     mods.swap(m_mods);
     m_storedEnableStatesPending = false;
     layers.swap(m_overlay_layers);
+    for (const auto& layer : layers) layer.CancelCallback();
     ChartStore::Instance().Clear();
     RemoveToastsLocked(nullptr);
     m_dialogs.clear();
@@ -664,7 +676,7 @@ void ModRegistry::Clear() {
 
 // 注册（或同名替换）一个 Mod；先校验 ABI 版本与 mod_id 合法性
 // Register (or replace) a mod after validating its ABI version and mod_id
-bool ModRegistry::RegisterMod(const CrimsonModRegistration* reg) {
+bool ModRegistry::RegisterMod(const CrimsonModRegistration* reg, std::uint64_t* owner) {
     if (!reg) return false;
     // ABI 不匹配直接拒绝，避免结构体布局被误读
     // Reject on ABI mismatch so the struct layout is never misinterpreted
@@ -710,10 +722,21 @@ bool ModRegistry::RegisterMod(const CrimsonModRegistration* reg) {
     mod.enabled = !CanDisableMod(mod.mod_id) || HostConfigStore::Instance().IsModEnabled(mod.mod_id);
 
     std::lock_guard<std::mutex> lock(m_mutex);
+    if (mod.mod_id != kHostModId && IdEqualsIgnoreCase(mod.mod_id, kHostModId)) return false;
+    if (std::any_of(m_mods.begin(), m_mods.end(), [&](const auto& entry) {
+            return entry.mod_id != mod.mod_id && IdEqualsIgnoreCase(entry.mod_id, mod.mod_id);
+        })) return false;
     mod.registration_id = mod.load_revision = ++m_nextLoadRevision;
     bool replaced = false;
     for (auto& existing : m_mods) {
         if (existing.mod_id == mod.mod_id) {
+            if (owner) {
+                if (*owner == 0 || *owner != existing.owner_handle) return false;
+                mod.owner_handle = *owner;
+            } else if (existing.owner_handle || existing.user_data != mod.user_data ||
+                       existing.callbackModule != mod.callbackModule) {
+                return false;
+            }
             RemoveHotkeysLocked(&mod.mod_id, released);
             // 同名重注册时保留已登记的按钮/激活回调
             // Preserve previously registered button/activated handlers on re-registration
@@ -739,6 +762,11 @@ bool ModRegistry::RegisterMod(const CrimsonModRegistration* reg) {
         }
     }
     if (!replaced) {
+        if (owner) {
+            if (*owner) return false;
+            mod.owner_handle = mod.registration_id;
+            *owner = mod.owner_handle;
+        }
         m_mods.push_back(std::move(mod));
     }
     ++m_revision;
@@ -747,38 +775,45 @@ bool ModRegistry::RegisterMod(const CrimsonModRegistration* reg) {
 
 // 注销 Mod，并级联清理其叠加层、自定义页面与可见项快照
 // Unregister a mod and cascade-clean its overlay layers, custom page and visible-item snapshot
-bool ModRegistry::UnregisterMod(const std::string& mod_id) {
+bool ModRegistry::UnregisterMod(const std::string& mod_id, std::uint64_t owner) {
     // 移除的记录在解锁后析构；最后一个模块引用若在锁内释放，DLL_PROCESS_DETACH 会在宿主锁内运行。
     // Removed records are destroyed after unlocking; dropping the last module reference under the locks would run DLL_PROCESS_DETACH there.
     std::vector<std::shared_ptr<void>> released;
+    std::vector<RegisteredOverlayLayer> retired_layers;
+    std::vector<ActiveCustomPage> retired_pages;
+    RegisteredMod retired_mod;
     std::lock_guard serial(m_hotkey_mutex);
-    std::lock_guard<std::mutex> lock(m_mutex);
+    std::unique_lock lock(m_mutex);
+    const auto active = std::find_if(m_mods.begin(), m_mods.end(), [&](const auto& mod) {
+        return mod.mod_id == mod_id;
+    });
+    if (active == m_mods.end() || active->owner_handle != owner) return false;
+    // 先完成卸钩，失败时保留注册与回调状态以供重试。
+    // Remove hooks first and retain the registration and callback state on failure for retry.
+    lock.unlock();
+    if (!hook::ManagedHookManager::Instance().RemoveModHooks(mod_id)) return false;
+    lock.lock();
     RemoveHotkeysLocked(&mod_id, released);
-    const auto prev = m_mods.size();
     std::erase_if(m_dialogs, [&](const auto& d) { return d->mod_id == mod_id; });
     std::erase_if(m_dialog_results, [&](const auto& d) { return d.first->mod_id == mod_id; });
-    std::erase_if(m_mods, [&](RegisteredMod& m) {
-        if (m.mod_id != mod_id) return false;
-        released.push_back(std::move(m.callbackModule));
-        released.push_back(std::move(m.discard_handler));
-        return true;
-    });
+    retired_mod = std::move(*active);
+    m_mods.erase(active);
     std::erase_if(m_overlay_layers, [&](RegisteredOverlayLayer& l) {
         if (l.mod_id != mod_id) return false;
-        released.push_back(std::move(l.callbackModule));
+        l.CancelCallback();
+        retired_layers.push_back(std::move(l));
         return true;
     });
     std::erase_if(m_pending_page_exits, [&](ActiveCustomPage& page) {
         if (page.mod_id != mod_id) return false;
-        released.push_back(std::move(page.callbackModule));
+        retired_pages.push_back(std::move(page));
         return true;
     });
     ChartStore::Instance().RemoveMod(mod_id);
     ModLogStore::Instance().CloseMod(mod_id);
-    hook::ManagedHookManager::Instance().RemoveModHooks(mod_id);
     RemoveToastsLocked(&mod_id);
     if (m_custom_page.active && m_custom_page.mod_id == mod_id) {
-        released.push_back(std::move(m_custom_page.callbackModule));
+        retired_pages.push_back(std::move(m_custom_page));
         m_custom_page = {};
     }
     if (m_visible_items_mod_id == mod_id) {
@@ -786,11 +821,10 @@ bool ModRegistry::UnregisterMod(const std::string& mod_id) {
         m_visible_items.clear();
     }
     m_visible_key_pool.erase(mod_id);
-    if (m_mods.size() != prev) {
-        ++m_revision;
-        return true;
-    }
-    return false;
+    ++m_revision;
+    lock.unlock();
+    ModPersistenceStore::Instance().EndRegistration(mod_id);
+    return true;
 }
 
 // 按需加载 Mod 列表展示所需的名称/描述（按语言缓存，避免重复调用 Mod）
@@ -2476,7 +2510,8 @@ bool ModRegistry::DispatchCustomRowInput(const std::string& mod_id, const std::s
 
 // 打开第三层自定义页面；若已有页面处于激活状态，先触发其 on_exit
 // Open a third-level custom page; if another page is active, fire its on_exit first
-bool ModRegistry::OpenCustomPage(const std::string& mod_id, const std::string& page_id, const CrimsonModCustomPageCallbacks* callbacks, void* user_data, std::uint32_t flags) {
+bool ModRegistry::OpenCustomPage(const std::string& mod_id, const std::string& page_id, const CrimsonModCustomPageCallbacks* callbacks,
+                                 void* user_data, std::uint32_t flags, std::shared_ptr<void> callback_data) {
     if (mod_id.empty() || page_id.empty() || !callbacks ||
         (flags != CRIMSON_PAGE_DEFAULT && flags != CRIMSON_PAGE_TRANSPARENT && flags != CRIMSON_PAGE_HOST_CONTROLS)) return false;
     const bool hostControls = flags == CRIMSON_PAGE_HOST_CONTROLS;
@@ -2504,6 +2539,7 @@ bool ModRegistry::OpenCustomPage(const std::string& mod_id, const std::string& p
         m_custom_page.callbacks = *callbacks;
         m_custom_page.callbackModule = RetainCallbackModule(callbacks->on_render);
         m_custom_page.user_data = user_data;
+        m_custom_page.callbackData = std::move(callback_data);
         m_custom_page.entered = false;
         m_custom_page.return_to_game = returnToGame;
         ++m_revision;
@@ -2664,11 +2700,16 @@ void ModRegistry::InvalidateHostOverlaysTabLocked() {
 
 // 按字段掩码原子配置，启用状态无需先注册再单独关闭。
 // Configure atomically by field mask so initial enablement needs no separate follow-up call.
-bool ModRegistry::SetOverlayLayer(const std::string& mod_id, const std::string& layer_id, const CrimsonOverlayLayer* layer) {
+bool ModRegistry::SetOverlayLayer(const std::string& mod_id, const std::string& layer_id, const CrimsonOverlayLayer* layer,
+                                  std::shared_ptr<void> callback_data) {
     if (mod_id.empty() || layer_id.empty()) return false;
     if (!layer) return UnregisterOverlayLayer(mod_id, layer_id);
     if (!layer->fields || (layer->fields & ~CRIMSON_OVERLAY_ALL) ||
         ((layer->fields & CRIMSON_OVERLAY_CONTENT) && !layer->on_render)) return false;
+    const bool update_callback = (layer->fields & CRIMSON_OVERLAY_CONTENT) != 0;
+    auto callback_active = update_callback ? std::make_shared<std::atomic<bool>>(true) : nullptr;
+    auto module = update_callback ? RetainCallbackModule(layer->on_render) : nullptr;
+    std::shared_ptr<void> retired_module, retired_data;
     std::lock_guard<std::mutex> lock(m_mutex);
     if (std::none_of(m_mods.begin(), m_mods.end(), [&](const auto& m) { return m.mod_id == mod_id; })) return false;
     auto it = std::find_if(m_overlay_layers.begin(), m_overlay_layers.end(), [&](const auto& l) { return l.mod_id == mod_id && l.layer_id == layer_id; });
@@ -2677,9 +2718,12 @@ bool ModRegistry::SetOverlayLayer(const std::string& mod_id, const std::string& 
         m_overlay_layers.push_back({mod_id, layer_id, layer_id, 0, true, nullptr, nullptr});
         it = std::prev(m_overlay_layers.end());
     }
-    if (layer->fields & CRIMSON_OVERLAY_CONTENT) {
+    if (update_callback) {
         it->display_name = layer->display_name ? layer->display_name : layer_id;
-        it->callbackModule = RetainCallbackModule(layer->on_render);
+        it->CancelCallback();
+        retired_module = std::exchange(it->callbackModule, std::move(module));
+        retired_data = std::exchange(it->callbackData, std::move(callback_data));
+        it->callbackActive = std::move(callback_active);
         it->render_fn = layer->on_render;
         it->user_data = layer->user_data;
     }
@@ -2701,53 +2745,30 @@ int ModRegistry::OverlayState(const std::string& mod_id, const std::string& laye
 // Register (or update) an overlay layer; the same mod_id+layer_id overwrites the old entry
 bool ModRegistry::RegisterOverlayLayer(const std::string& mod_id, const std::string& layer_id, const std::string& display_name,
                                        std::int32_t z_order, CrimsonModOverlayRenderFn render_fn, void* user_data) {
-    // 缺少关键参数（mod_id/layer_id 为空或无渲染回调）直接拒绝
-    // Reject when key parameters are missing (empty ids or no render callback)
-    if (mod_id.empty() || layer_id.empty() || !render_fn) return false;
-    std::lock_guard<std::mutex> lock(m_mutex);
-    // 已存在则原地更新
-    // Update in place when the layer already exists
-    for (auto& l : m_overlay_layers) {
-        if (l.mod_id == mod_id && l.layer_id == layer_id) {
-            l.display_name = display_name.empty() ? layer_id : display_name;
-            l.z_order = z_order;
-            l.render_fn = render_fn;
-            l.callbackModule = RetainCallbackModule(render_fn);
-            l.user_data = user_data;
-            InvalidateHostOverlaysTabLocked();
-            ++m_revision;
-            return true;
-        }
-    }
-    m_overlay_layers.push_back({
-        mod_id,
-        layer_id,
-        display_name.empty() ? layer_id : display_name,
-        z_order,
-        true,
-        render_fn,
-        user_data,
-        RetainCallbackModule(render_fn)
-    });
-    InvalidateHostOverlaysTabLocked();
-    ++m_revision;
-    return true;
+    CrimsonOverlayLayer layer{};
+    layer.fields = CRIMSON_OVERLAY_CONTENT | CRIMSON_OVERLAY_ORDER;
+    layer.display_name = display_name.empty() ? nullptr : display_name.c_str();
+    layer.on_render = render_fn;
+    layer.user_data = user_data;
+    layer.z_order = z_order;
+    return SetOverlayLayer(mod_id, layer_id, &layer);
 }
 
 // 注销指定的叠加层
 // Unregister the given overlay layer
 bool ModRegistry::UnregisterOverlayLayer(const std::string& mod_id, const std::string& layer_id) {
+    RegisteredOverlayLayer retired;
     std::lock_guard<std::mutex> lock(m_mutex);
-    const auto prev = m_overlay_layers.size();
-    std::erase_if(m_overlay_layers, [&](const RegisteredOverlayLayer& l) {
+    const auto layer = std::find_if(m_overlay_layers.begin(), m_overlay_layers.end(), [&](const auto& l) {
         return l.mod_id == mod_id && l.layer_id == layer_id;
     });
-    if (m_overlay_layers.size() != prev) {
-        InvalidateHostOverlaysTabLocked();
-        ++m_revision;
-        return true;
-    }
-    return false;
+    if (layer == m_overlay_layers.end()) return false;
+    layer->CancelCallback();
+    retired = std::move(*layer);
+    m_overlay_layers.erase(layer);
+    InvalidateHostOverlaysTabLocked();
+    ++m_revision;
+    return true;
 }
 
 // 修改叠加层的 z 序
@@ -2865,7 +2886,7 @@ void ModRegistry::RenderOverlayLayers(const CrimsonOverlayRenderContext& ctx) {
     for (const auto& l : layers) {
         // 跳过禁用或没有渲染回调的层
         // Skip disabled layers or layers without a render callback
-        if (!l.enabled || !l.render_fn) continue;
+        if (!l.enabled || !l.render_fn || (l.callbackActive && !l.callbackActive->load(std::memory_order_acquire))) continue;
         // 只在诊断开启时取时钟，关闭时渲染循环不增加额外开销
         // Read the clock only while diagnostics are enabled so a disabled run adds no render-loop cost
         LARGE_INTEGER started{};

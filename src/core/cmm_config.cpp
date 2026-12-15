@@ -32,6 +32,7 @@ namespace {
 std::mutex        g_cfg_mutex;
 std::wstring      g_cfg_path;
 HostConfig        g_cfg{};
+bool              g_mod_choices_loaded = false;
 std::mutex g_writer;
 std::optional<HostConfig> g_committed_menu, g_queued_menu;
 std::uint64_t g_edit_revision{}, g_queued_revision{}, g_request{};
@@ -240,6 +241,29 @@ std::vector<std::pair<std::string, std::string>> CollectSectionEntries(CrimsonIn
     return ctx.entries;
 }
 
+// 读取启停选择，供启动查询与完整配置加载共用。
+// Read enable choices for both startup queries and the full configuration load.
+auto ReadModChoices(CrimsonIniHandle doc) {
+    decltype(g_cfg.mod_enabled) choices;
+    for (const auto& [key, value] : CollectSectionEntries(doc, "Mods")) {
+        if (!key.empty()) choices[key] = ParseBoolValue(value, true);
+    }
+    return choices;
+}
+
+// 调用方持有配置锁，由首个查询发布启停选择，无需等待渲染线程或写入默认配置。
+// With the configuration lock held, publish enable choices on first use without a render dispatch or writing defaults.
+void EnsureModChoicesLocked() {
+    if (g_mod_choices_loaded) return;
+    const auto path = g_cfg_path.empty() ? ModPersistenceStore::Instance().PathFor("CrimsonModMenu") : g_cfg_path;
+    std::string text;
+    if (!path.empty() && ModIniReadFileUtf8(path, kMaxHostConfigBytes, true, &text) == ModIniReadStatus::Ok) {
+        const ScopedIniHandle doc(ModIniParse(text.data(), static_cast<std::uint32_t>(text.size())));
+        if (doc.value) g_cfg.mod_enabled = ReadModChoices(doc.value);
+    }
+    g_mod_choices_loaded = true;
+}
+
 // 将托管 INI 文档序列化为完整 UTF-8 文本
 // Serialize a managed INI document into complete UTF-8 text
 bool CopyIniDocumentText(CrimsonIniHandle doc, std::string* out) {
@@ -269,6 +293,8 @@ HostConfigStore& HostConfigStore::Instance() {
 void HostConfigStore::SetPath(std::wstring path) {
     std::lock_guard<std::mutex> lock(g_cfg_mutex);
     g_cfg_path = std::move(path);
+    g_cfg.mod_enabled.clear();
+    g_mod_choices_loaded = false;
     g_committed_menu.reset();
     g_queued_menu.reset();
     ++g_request;
@@ -429,9 +455,7 @@ HostConfig HostConfigStore::Load() {
                     if (parsed.ec == std::errc{} && parsed.ptr == val.data() + val.size() && percent <= 100) *entry.second = percent;
                 }
             }
-            for (const auto& [key, value] : CollectSectionEntries(doc.value, "Mods")) {
-                if (!key.empty()) loaded.mod_enabled[key] = ParseBoolValue(value, true);
-            }
+            loaded.mod_enabled = ReadModChoices(doc.value);
             if (TryGetConfigValue(doc.value, "Safety", "CallbackTimeoutMs", &val)) {
                 std::uint32_t timeout = 0;
                 const auto parsed = std::from_chars(val.data(), val.data() + val.size(), timeout);
@@ -454,6 +478,7 @@ HostConfig HostConfigStore::Load() {
     {
         std::lock_guard<std::mutex> lock(g_cfg_mutex);
         g_cfg = loaded;
+        g_mod_choices_loaded = true;
         g_committed_menu.reset();
         g_queued_menu.reset();
         ++g_request;
@@ -675,6 +700,7 @@ void HostConfigStore::UpdateVirtualGamepadOverlay(bool enabled) {
 
 bool HostConfigStore::IsModEnabled(const std::string& mod_id) const {
     std::lock_guard<std::mutex> lock(g_cfg_mutex);
+    EnsureModChoicesLocked();
     const auto found = g_cfg.mod_enabled.find(mod_id);
     return found == g_cfg.mod_enabled.end() || found->second;
 }
@@ -682,6 +708,7 @@ bool HostConfigStore::IsModEnabled(const std::string& mod_id) const {
 void HostConfigStore::UpdateModEnabled(const std::string& mod_id, bool enabled) {
     if (mod_id.empty()) return;
     std::lock_guard<std::mutex> lock(g_cfg_mutex);
+    EnsureModChoicesLocked();
     g_cfg.mod_enabled[mod_id] = enabled;
 }
 

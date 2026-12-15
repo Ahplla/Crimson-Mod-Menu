@@ -491,6 +491,13 @@ bool ModPersistenceStore::IsEnabled(const std::string& mod_id) const {
     return m_enabled.contains(mod_id);
 }
 
+void ModPersistenceStore::EndRegistration(const std::string& mod_id) {
+    std::lock_guard cacheLock(m_mutex);
+    std::lock_guard enabledLock(m_enabled_mutex);
+    m_enabled.erase(mod_id);
+    m_cache.erase(mod_id);
+}
+
 ModPersistenceStore::CachedFile& ModPersistenceStore::LoadLocked(const std::string& mod_id) {
     auto& slot = m_cache[mod_id];
     if (slot) return *slot;

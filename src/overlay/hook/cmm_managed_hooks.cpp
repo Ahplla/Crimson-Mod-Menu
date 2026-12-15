@@ -944,23 +944,23 @@ void ManagedHookManager::SyncModEnabledState(const std::string& mod_id, bool mod
     }
 }
 
-void ManagedHookManager::RemoveModHooks(const std::string& mod_id) {
-    if (mod_id.empty()) return;
+bool ManagedHookManager::RemoveModHooks(const std::string& mod_id) {
+    if (mod_id.empty()) return false;
     auto& st = State();
     std::lock_guard<std::mutex> lock(st.mutex);
     std::vector<CrimsonHookHandle> toRemove;
     for (const auto& [h, node] : st.handles) {
         if (node->mod_id == mod_id) toRemove.push_back(h);
     }
-    for (CrimsonHookHandle h : toRemove) {
-        st.RemoveLocked(mod_id.c_str(), h);
-    }
+    bool removed = true;
+    for (CrimsonHookHandle h : toRemove)
+        if (!st.RemoveLocked(mod_id.c_str(), h)) removed = false;
     for (auto it = st.windows_hooks.begin(); it != st.windows_hooks.end();) {
         const auto current = it++;
-        if (current->second->mod_id == mod_id) {
-            st.RemoveWindowsHookLocked(mod_id.c_str(), current->first, true);
-        }
+        if (current->second->mod_id == mod_id && !st.RemoveWindowsHookLocked(mod_id.c_str(), current->first, true))
+            removed = false;
     }
+    return removed;
 }
 
 bool ManagedHookManager::Shutdown() {
