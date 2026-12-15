@@ -439,6 +439,7 @@ struct KnowledgePanelLayout {
 
 struct SavePromptModal : ModalActionBar {
     bool saveFailed = false;
+    bool hostSavePending = false;
     bool                 active = false;
     SavePromptExitTarget exitTarget = SavePromptExitTarget::ReturnToModList;
     // 选中的按钮：0 = Save, 1 = Discard, 2 = Cancel

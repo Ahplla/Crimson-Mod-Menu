@@ -16,6 +16,7 @@ struct RestartRequiredTestAccess {
     static void Save(UiController& c) { c.SaveCurrentMod("eng"); }
     static void AutoSave(UiController& c) { c.AutoSaveActiveMod(); }
     static void SaveAll(UiController& c) { c.SaveAllModsSilent(); }
+    static bool Close(UiController& c) { return c.RequestCloseMenu(); }
     static bool Leave(UiController& c, int choice) { return c.ExecuteSavePromptChoice(choice); }
     static bool Poll(UiController& c) { return c.ProcessInputsCore({}, {}, {}, "eng"); }
 };
@@ -205,38 +206,165 @@ int TestRestartRequired() {
     RESTART_CHECK(i18n.GetTextForLanguage("zho-cn", "cmm_restart_title") == "需要重启");
     RESTART_CHECK(i18n.GetTextForLanguage("eng", "cmm_restart_saved").find("restarting the game") != std::string::npos);
     registry.Clear();
-    // 宿主保存提示保持打开，直到工作线程确认写入。
-    // The host's own prompt must stay open until the worker acknowledges the write.
+    // 逐次触发实际的宿主配置写入，无需等待计时器。
+    // Drive the real host store one worker attempt at a time, without sleeps.
+    namespace fs = std::filesystem;
     auto& store = HostConfigStore::Instance();
-    const auto old_path = store.GetPath();
-    const auto ini = std::filesystem::temp_directory_path() /
-        (L"cmm-menu-save-" + std::to_wstring(GetCurrentProcessId()) + L".ini");
-    const auto temporary = std::filesystem::path(ini.wstring() + L".tmp");
+    const auto dir = fs::temp_directory_path() / (L"cmm-menu-save-" +
+        std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64()));
+    RESTART_CHECK(fs::create_directory(dir));
+    struct Cleanup {
+        HostConfigStore& store;
+        fs::path dir;
+        std::wstring oldPath;
+        OverlayRendererMode oldRenderer;
+        bool oldAutoSave;
+        ~Cleanup() {
+            ModRegistry::Instance().Clear();
+            store.SetPath(oldPath);
+            store.UpdateRenderer(oldRenderer);
+            store.UpdateAutoSave(oldAutoSave);
+            std::error_code ec;
+            fs::remove_all(dir, ec);
+        }
+    } cleanup{store, dir, store.GetPath(), store.GetSnapshot().renderer, oldAutoSave};
+    const auto ini = dir / L"host.ini";
+    const auto temporary = dir / L"host.ini.tmp";
     store.SetPath(ini.wstring());
+    store.UpdateAutoSave(false);
+    store.UpdateRenderer(OverlayRendererMode::Present);
+    RESTART_CHECK(store.SaveNow());
     reg.mod_id = kHostModId;
+    reg.get_tab_content = [](const char*, const char*, CrimsonModTabContent* out, void*) -> int {
+        static const char* names[] = {"Present", "DirectComposition"};
+        static auto item = crimson::RequiresRestart(crimson::Dropdown(kHostRendererKey, "Renderer", 0, names));
+        item.current_value = crimson::Value(static_cast<int>(HostConfigStore::Instance().GetSnapshot().renderer));
+        static CrimsonModSection section{"settings", "Settings", &item, 1};
+        out->sections = &section;
+        out->section_count = 1;
+        return 1;
+    };
+    reg.on_setting_changed = [](const char*, const char*, const CrimsonSettingValue* value, void*) {
+        auto& config = HostConfigStore::Instance();
+        config.BeginMenuEdit();
+        config.UpdateRenderer(static_cast<OverlayRendererMode>(value->int_val));
+    };
     reg.on_save_config = [](const CrimsonModConfigEntry*, uint32_t, void*) {
         HostConfigStore::Instance().RequestMenuSave();
     };
     RESTART_CHECK(registry.RegisterMod(&reg));
+    RESTART_CHECK(registry.SetDiscardCallback(kHostModId, [](const char* const*, uint32_t, void*) -> int {
+        return HostConfigStore::Instance().DiscardMenuEdits() ? 1 : 0;
+    }, nullptr));
+    auto renderer = [&](OverlayRendererMode mode) {
+        registry.EnsureModTabsLoaded(0, "eng");
+        registry.EnsureTabContentLoaded(0, 0, "eng");
+        return change(kHostRendererKey, crimson::Value(static_cast<int>(mode)));
+    };
+    auto prompt = [&](SavePromptExitTarget target) {
+        model.inDetail = true;
+        model.statusBanner.clear();
+        if (target == SavePromptExitTarget::CloseMenu) RestartRequiredTestAccess::Close(controller);
+        else controller.ReturnToModList();
+        return model.savePrompt.active && model.savePrompt.exitTarget == target &&
+            RestartRequiredTestAccess::Leave(controller, 0);
+    };
+    auto poll = [&] { return RestartRequiredTestAccess::Poll(controller); };
+    const auto saved = i18n.GetText("cmm_status_saved", "Settings saved.");
+    const auto present = OverlayRendererMode::Present;
+    const auto composition = OverlayRendererMode::DirectComposition;
+
     model.activeModId = kHostModId;
-    model.savePrompt.active = true;
-    model.savePrompt.exitTarget = SavePromptExitTarget::CloseMenu;
-    model.statusBanner.clear();
-    store.BeginMenuEdit();
-    RESTART_CHECK(RestartRequiredTestAccess::Leave(controller, 0));
-    RESTART_CHECK(RestartRequiredTestAccess::Poll(controller) && model.savePrompt.active && model.statusBanner.empty());
-    RESTART_CHECK(std::filesystem::create_directory(temporary));
-    RESTART_CHECK(!store.FlushPendingSave());
-    RESTART_CHECK(RestartRequiredTestAccess::Poll(controller) && model.savePrompt.active && model.savePrompt.saveFailed);
-    RESTART_CHECK(model.statusBanner == failure && registry.HasUnsavedChanges(0));
-    RESTART_CHECK(std::filesystem::remove(temporary));
-    RESTART_CHECK(RestartRequiredTestAccess::Leave(controller, 0));
-    RESTART_CHECK(store.FlushPendingSave());
-    RESTART_CHECK(!RestartRequiredTestAccess::Poll(controller) && !model.savePrompt.active);
-    RESTART_CHECK(!registry.HasUnsavedChanges(0));
-    registry.Clear();
-    store.SetPath(old_path);
-    std::filesystem::remove(ini);
+    // 渲染器更改加入队列后，只有写入成功才提示重启。
+    // A queued renderer change must not announce success until the write succeeds.
+    RESTART_CHECK(renderer(composition) && prompt(SavePromptExitTarget::CloseMenu));
+    RESTART_CHECK(poll() && model.savePrompt.active && model.statusBanner.empty() && !registry.GetActiveDialog());
+    RESTART_CHECK(fs::create_directory(temporary));
+    RESTART_CHECK(!store.FlushPendingSave() && poll() && !registry.GetActiveDialog());
+    RESTART_CHECK(model.savePrompt.active && model.savePrompt.saveFailed && model.statusBanner == failure);
+    RESTART_CHECK(registry.HasUnsavedChanges(0));
+    RESTART_CHECK(!store.FlushPendingSave() && poll() && !registry.GetActiveDialog());
+    RESTART_CHECK(fs::remove(temporary));
+    // 自动重试，无需再次点击保存。
+    // Automatic retry, without another Save click.
+    RESTART_CHECK(store.FlushPendingSave() && dismiss());
+    RESTART_CHECK(!poll() && !model.savePrompt.active && !model.savePrompt.saveFailed);
+    RESTART_CHECK(!registry.HasUnsavedChanges(0) && model.statusBanner == saved);
+    RESTART_CHECK(store.Load().renderer == composition && !registry.GetActiveDialog());
+
+    // 写入失败后仍可放弃修改，同时取消重试和重启提示。
+    // Discard remains interactive after a failure and cancels both the retry and the notice.
+    RESTART_CHECK(renderer(present) && prompt(SavePromptExitTarget::ReturnToModList));
+    RESTART_CHECK(fs::create_directory(temporary) && !store.FlushPendingSave() && poll());
+    model.savePrompt.pendingChoice = 1;
+    RESTART_CHECK(poll() && !model.inDetail && !model.savePrompt.active && !registry.HasUnsavedChanges(0));
+    RESTART_CHECK(fs::remove(temporary) && store.FlushPendingSave() && !registry.GetActiveDialog());
+    RESTART_CHECK(store.Load().renderer == composition);
+
+    // 在写入前切回原渲染器，无需提示重启。
+    // Replacing a queued save with the original renderer needs no restart.
+    model.inDetail = true;
+    RESTART_CHECK(renderer(present));
+    RestartRequiredTestAccess::Save(controller);
+    RESTART_CHECK(renderer(composition));
+    RestartRequiredTestAccess::Save(controller);
+    RESTART_CHECK(store.FlushPendingSave() && poll() && !registry.GetActiveDialog());
+    RESTART_CHECK(model.statusBanner == saved && store.Load().renderer == composition);
+
+    // 单独保存的状态提示也应在重试成功后更新。
+    // The standalone Save banner must recover on a retry too.
+    RESTART_CHECK(renderer(present));
+    RestartRequiredTestAccess::Save(controller);
+    RESTART_CHECK(fs::create_directory(temporary) && !store.FlushPendingSave() && poll());
+    RESTART_CHECK(model.statusBanner == failure && !registry.GetActiveDialog());
+    RESTART_CHECK(fs::remove(temporary) && store.FlushPendingSave() && poll() && dismiss());
+    RESTART_CHECK(model.statusBanner == saved && store.Load().renderer == present);
+
+    // 手动重试成功后仍应返回模组列表。
+    // A manual retry still honors Return to list.
+    RESTART_CHECK(renderer(composition) && prompt(SavePromptExitTarget::ReturnToModList));
+    RESTART_CHECK(fs::create_directory(temporary) && !store.FlushPendingSave() && poll());
+    RESTART_CHECK(fs::remove(temporary) && RestartRequiredTestAccess::Leave(controller, 0));
+    RESTART_CHECK(poll() && model.savePrompt.active && !registry.GetActiveDialog());
+    RESTART_CHECK(store.FlushPendingSave() && poll() && !model.inDetail && dismiss());
+
+    // 取消后留在当前页面，后续重试成功时不能关闭新的编辑会话。
+    // Cancel abandons the exit intent. A late retry must not close a new editing session.
+    RESTART_CHECK(renderer(present) && prompt(SavePromptExitTarget::CloseMenu));
+    RESTART_CHECK(fs::create_directory(temporary) && !store.FlushPendingSave() && poll());
+    model.savePrompt.pendingChoice = 2;
+    RESTART_CHECK(poll() && !model.savePrompt.active && model.inDetail);
+    RESTART_CHECK(fs::remove(temporary) && store.FlushPendingSave() && poll() && dismiss());
+    RESTART_CHECK(model.inDetail && model.statusBanner == saved);
+
+    // 旧请求重试成功时，保留其后的未保存修改。
+    // A newer edit remains pending when an older write succeeds on retry.
+    RESTART_CHECK(renderer(composition) && prompt(SavePromptExitTarget::ReturnToModList));
+    RESTART_CHECK(fs::create_directory(temporary) && !store.FlushPendingSave() && poll());
+    RESTART_CHECK(renderer(present) && fs::remove(temporary) && store.FlushPendingSave() && poll() && dismiss());
+    RESTART_CHECK(model.inDetail && model.savePrompt.active && !model.savePrompt.saveFailed);
+    RESTART_CHECK(model.statusBanner.empty() && registry.HasUnsavedChanges(0) && store.GetSnapshot().renderer == present);
+    model.savePrompt.pendingChoice = 1;
+    RESTART_CHECK(poll() && !model.inDetail && store.GetSnapshot().renderer == composition);
+
+    // 单独保存失败后请求关闭，重试成功时无需再次点击。
+    // A close request made after a standalone failure needs no extra click on recovery.
+    model.inDetail = true;
+    RESTART_CHECK(renderer(present));
+    RestartRequiredTestAccess::Save(controller);
+    RESTART_CHECK(fs::create_directory(temporary) && !store.FlushPendingSave() && poll());
+    RESTART_CHECK(RestartRequiredTestAccess::Close(controller) && model.savePrompt.active);
+    RESTART_CHECK(fs::remove(temporary) && store.FlushPendingSave() && dismiss());
+    RESTART_CHECK(!poll() && !model.savePrompt.active && model.statusBanner == saved);
+
+    // 菜单关闭后仍可提示重启，但不能再次执行之前的退出请求。
+    // A closed menu can still receive a restart notice, but cannot replay a stale exit.
+    RESTART_CHECK(renderer(composition) && prompt(SavePromptExitTarget::CloseMenu));
+    controller.NotifyClosing();
+    RESTART_CHECK(!registry.GetActiveDialog() && store.FlushPendingSave() && dismiss());
+    controller.NotifyOpened();
+    RESTART_CHECK(poll() && !model.savePrompt.active && !registry.GetActiveDialog());
+    RESTART_CHECK(store.Load().renderer == composition);
     std::printf("[PASS] TestRestartRequired\n");
     return 0;
 }
