@@ -163,6 +163,8 @@ Api MakeTable() {
         if (mode != FixtureMode::NullKeyHints) api.set_mod_key_hints = Stub(api.set_mod_key_hints);
     if constexpr (requires { api.set_item_function_icon; })
         if (mode != FixtureMode::NullFunctionIcon) api.set_item_function_icon = Stub(api.set_item_function_icon);
+    if constexpr (requires { api.report_save_failure; })
+        if (mode != FixtureMode::NullSaveFailure) api.report_save_failure = Stub(api.report_save_failure);
     return api;
 }
 
@@ -194,6 +196,7 @@ extern "C" int CrimsonModMenu_GetApi(uint32_t version, void* out,
     case FixtureMode::Prefix960: provided = 960; break;
     case FixtureMode::Prefix968: provided = 968; break;
     case FixtureMode::Prefix976: provided = 976; break;
+    case FixtureMode::Prefix984: provided = 984; break;
     case FixtureMode::WrongVersion: api.api_version = version + 1; break;
     case FixtureMode::NullBaseMember: api.close_dialog = nullptr; break;
     case FixtureMode::NullOldTailMember: api.dismiss_toast = nullptr; break;

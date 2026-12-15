@@ -154,7 +154,8 @@ int wmain(int argc, wchar_t** argv) {
     for (const auto& tail : {
         std::tuple{960u, FixtureMode::Prefix960, FixtureMode::NullBackend},
         std::tuple{968u, FixtureMode::Prefix968, FixtureMode::NullKeyHints},
-        std::tuple{976u, FixtureMode::Prefix976, FixtureMode::NullFunctionIcon}}) {
+        std::tuple{976u, FixtureMode::Prefix976, FixtureMode::NullFunctionIcon},
+        std::tuple{984u, FixtureMode::Prefix984, FixtureMode::NullSaveFailure}}) {
         const auto [size, prefix, malformed] = tail;
         if (sizeof(api) <= size) continue;
         set_mode(prefix);

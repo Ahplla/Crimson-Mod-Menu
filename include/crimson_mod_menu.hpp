@@ -701,8 +701,9 @@ inline bool LoadApi(CrimsonModMenuApiV1& out, HMODULE host = detail::HostModule(
     CMM_REQUIRE_ADVERTISED(get_overlay_backend);
     CMM_REQUIRE_ADVERTISED(set_mod_key_hints);
     CMM_REQUIRE_ADVERTISED(set_item_function_icon);
+    CMM_REQUIRE_ADVERTISED(report_save_failure);
 #undef CMM_REQUIRE_ADVERTISED
-    static_assert(offsetof(CrimsonModMenuApiV1, set_item_function_icon) + sizeof(api.set_item_function_icon) == sizeof(api),
+    static_assert(offsetof(CrimsonModMenuApiV1, report_save_failure) + sizeof(api.report_save_failure) == sizeof(api),
                   "Update LoadApi validation when extending CrimsonModMenuApiV1");
     std::memset(reinterpret_cast<unsigned char*>(&api)+api.struct_size,0,sizeof(api)-api.struct_size);
     out = api;
@@ -4853,12 +4854,6 @@ private:
                 for (uint32_t i = 0; entries && i < count; ++i) {
                     if (auto* item = self->FindItemLocked(entries[i].tab_key, entries[i].item_key)) {
                         WriteValueLocked(*item, entries[i].value);
-                        SnapshotItemSavedLocked(*item);
-                    }
-                }
-                for (auto& tab : self->tabs_) {
-                    for (auto& sec : tab.sections) {
-                        for (auto& item : sec.items) SnapshotItemSavedLocked(item);
                     }
                 }
                 on_save = self->on_save_;
@@ -4866,9 +4861,30 @@ private:
             }
             if (on_save_entries) on_save_entries(owned_entries);
             if (on_save) on_save();
+
+            // 仅确认提交的快照，因为回调可以产生新的编辑。
+            // Commit the submitted snapshot only because a callback can start a new edit.
+            std::lock_guard<std::mutex> lock(self->mutex_);
+            for (uint32_t i = 0; entries && i < count; ++i) {
+                auto* item = self->FindItemLocked(entries[i].tab_key, entries[i].item_key);
+                const auto& value = entries[i].value;
+                if (!item || item->value_type != value.type) continue;
+                switch (value.type) {
+                case CRIMSON_VALUE_BOOL: item->bool_saved = value.bool_val != 0; break;
+                case CRIMSON_VALUE_INT: item->int_saved = value.int_val; break;
+                case CRIMSON_VALUE_FLOAT: item->float_saved = value.float_val; break;
+                case CRIMSON_VALUE_STRING: item->str_saved = value.str_val ? value.str_val : ""; break;
+                case CRIMSON_VALUE_COLOR: item->color_saved = value.color_val; break;
+                default: break;
+                }
+            }
         } catch (const std::exception& e) {
+            const auto& api = self->client_.Api();
+            if (CRIMSON_API_HAS(api, report_save_failure)) api.report_save_failure(self);
             self->RecordCallbackError(e.what());
         } catch (...) {
+            const auto& api = self->client_.Api();
+            if (CRIMSON_API_HAS(api, report_save_failure)) api.report_save_failure(self);
             self->RecordCallbackError("unknown exception in on_save_config");
         }
     }

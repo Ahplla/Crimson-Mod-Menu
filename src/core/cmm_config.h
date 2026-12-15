@@ -90,6 +90,8 @@ struct HostConfig {
 
 // 配置仓库单例：内存快照 + 后台线程异步落盘
 // Config store singleton: in-memory snapshot plus background-thread async persistence
+enum class MenuSaveResult { None, Saved, Failed };
+
 class HostConfigStore {
 public:
     static HostConfigStore& Instance();
@@ -164,6 +166,13 @@ public:
     // 请求后台线程立即落盘（非阻塞）
     // Request the background thread to persist immediately (non-blocking)
     void RequestAsyncSave();
+
+    // Menu edits are live previews until the worker commits their explicit snapshot.
+    void BeginMenuEdit();
+    void RequestMenuSave();
+    bool DiscardMenuEdits();
+    bool MenuSaveFailed() const noexcept;
+    MenuSaveResult TakeMenuSaveResult() noexcept;
 
     // 由后台工作线程定期/唤醒后执行实际原子写盘
     // Perform the actual atomic write, called by the background worker periodically or after wake-up

@@ -235,6 +235,7 @@ int TestApiClientNegotiation() {
     MISSING_MEMBER(scan_imports);
     MISSING_MEMBER(prepare_hook_memory);
     MISSING_MEMBER(get_overlay_backend);
+    MISSING_MEMBER(report_save_failure);
 #undef MISSING_MEMBER
     // 每个历史前缀只校验所覆盖的字段，尾部清零；显式模块的启停操作只使用其返回表。
     // Historical prefixes validate covered fields and clear the tail; explicit modules use only enable operations from their returned table.
@@ -248,6 +249,7 @@ int TestApiClientNegotiation() {
         API_EXPECT(client.Api().file_copy == (size >= 800 ? source.file_copy : nullptr));
         API_EXPECT(client.Api().ini_update == (size >= 864 ? source.ini_update : nullptr));
         API_EXPECT(client.Api().prepare_hook_memory == (size >= 960 ? source.prepare_hook_memory : nullptr));
+        API_EXPECT(CRIMSON_API_HAS(client.Api(), report_save_failure) == (size >= 992));
     }
     auto selected = source;
     selected.is_mod_enabled = [](const char*) -> int { return 0; };
