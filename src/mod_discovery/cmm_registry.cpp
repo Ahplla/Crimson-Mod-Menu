@@ -230,15 +230,27 @@ void SafeInvokeResetDefaults(CrimsonModResetDefaultsFn fn, const char* tab_key, 
 
 // 安全调用 on_save_config 批量保存回调
 // Safely invoke the on_save_config bulk-save callback
+// A v1 save callback returns void. Keep an optional failure report scoped to this
+// invocation, including nested saves, without changing the existing API tables.
+struct SaveInvocation {
+    void* user_data;
+    bool failed;
+};
+thread_local SaveInvocation* active_save = nullptr;
+
 bool SafeInvokeSaveConfig(CrimsonModSaveConfigFn fn, const CrimsonModConfigEntry* entries, std::uint32_t count, void* user_data) noexcept {
     if (!fn) return false;
+    SaveInvocation current{user_data, false};
+    auto* previous = active_save;
+    active_save = &current;
     __try {
         fn(entries, count, user_data);
-        return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
+        current.failed = true;
         LogError("Mod on_save_config raised an exception");
-        return false;
     }
+    active_save = previous;
+    return !current.failed;
 }
 
 // 安全调用自绘行 on_custom_row_enter
@@ -564,6 +576,10 @@ std::string LocalizedHomepageTabTitle(const std::string& lang_code) {
 }
 
 } // 匿名命名空间结束
+
+extern "C" CRIMSON_HOST_API void CrimsonModMenu_ReportSaveFailure(void* user_data) {
+    if (active_save && active_save->user_data == user_data) active_save->failed = true;
+}
 // End of anonymous namespace
 
 // 把 C ABI 的 CrimsonSettingValue 深拷贝为持有 std::string 所有权的 OwnedSettingValue
@@ -2108,9 +2124,9 @@ bool ModRegistry::SaveMod(std::size_t mod_index, const char* expected_mod) {
         persisted = ModPersistenceStore::Instance().Save(mod_id, stored, cleared_tabs);
     }
     bool completed = !persist || persisted;
-    if (save_cfg_fn) {
+    if (completed && save_cfg_fn) {
         completed = InvokeModCallback(mod_id, "on_save_config", SafeInvokeSaveConfig, save_cfg_fn,
-            c_entries.empty() ? nullptr : c_entries.data(), static_cast<std::uint32_t>(c_entries.size()), user_data) && completed;
+            c_entries.empty() ? nullptr : c_entries.data(), static_cast<std::uint32_t>(c_entries.size()), user_data);
     }
     std::shared_ptr<DialogRequest> notice;
     if (completed && requires_restart) {
@@ -2193,7 +2209,8 @@ bool ModRegistry::DiscardModChanges(std::size_t mod_index, const char* expected_
         auto& mod = m_mods[mod_index];
         if ((expected_mod && mod.mod_id != expected_mod) || mod.discarding) return false;
         mod_id = mod.mod_id;
-        handler = mod.has_unsaved_changes ? mod.discard_handler : nullptr;
+        const bool menu_failed = mod_id == kHostModId && HostConfigStore::Instance().MenuSaveFailed();
+        if (mod.has_unsaved_changes || menu_failed) handler = mod.discard_handler;
         for (const auto& tab : mod.tabs)
             if (!tab.is_homepage && !mod.managed_tabs.contains(tab.key)) tabs.push_back(tab.key);
     }
@@ -2241,7 +2258,8 @@ bool ModRegistry::DiscardModChanges(std::size_t mod_index, const char* expected_
 bool ModRegistry::HasUnsavedChanges(std::size_t mod_index) const {
     std::lock_guard<std::mutex> lock(m_mutex);
     if (mod_index >= m_mods.size()) return false;
-    return m_mods[mod_index].has_unsaved_changes;
+    const auto& mod = m_mods[mod_index];
+    return mod.has_unsaved_changes || (mod.mod_id == kHostModId && HostConfigStore::Instance().MenuSaveFailed());
 }
 
 // 使指定 Mod 的页签列表失效，下次访问时重新向 Mod 拉取

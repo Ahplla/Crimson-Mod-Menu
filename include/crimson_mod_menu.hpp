@@ -2256,7 +2256,10 @@ public:
             if (started_) return true;
         }
         stopping_.store(false, std::memory_order_release);
-        if (!client_.Connect(host ? host : detail::HostModule())) return false;
+        const auto host_module = host ? host : detail::HostModule();
+        if (!client_.Connect(host_module)) return false;
+        report_save_failure_ = reinterpret_cast<ReportSaveFailureFn>(
+            GetProcAddress(host_module, "CrimsonModMenu_ReportSaveFailure"));
 
         bool do_log = false;
         uint32_t log_files = 5;
@@ -4753,12 +4756,6 @@ private:
                 for (uint32_t i = 0; entries && i < count; ++i) {
                     if (auto* item = self->FindItemLocked(entries[i].tab_key, entries[i].item_key)) {
                         WriteValueLocked(*item, entries[i].value);
-                        SnapshotItemSavedLocked(*item);
-                    }
-                }
-                for (auto& tab : self->tabs_) {
-                    for (auto& sec : tab.sections) {
-                        for (auto& item : sec.items) SnapshotItemSavedLocked(item);
                     }
                 }
                 on_save = self->on_save_;
@@ -4766,9 +4763,27 @@ private:
             }
             if (on_save_entries) on_save_entries(owned_entries);
             if (on_save) on_save();
+
+            // Commit the submitted snapshot only. A callback can start a new edit.
+            std::lock_guard<std::mutex> lock(self->mutex_);
+            for (uint32_t i = 0; entries && i < count; ++i) {
+                auto* item = self->FindItemLocked(entries[i].tab_key, entries[i].item_key);
+                const auto& value = entries[i].value;
+                if (!item || item->value_type != value.type) continue;
+                switch (value.type) {
+                case CRIMSON_VALUE_BOOL: item->bool_saved = value.bool_val != 0; break;
+                case CRIMSON_VALUE_INT: item->int_saved = value.int_val; break;
+                case CRIMSON_VALUE_FLOAT: item->float_saved = value.float_val; break;
+                case CRIMSON_VALUE_STRING: item->str_saved = value.str_val ? value.str_val : ""; break;
+                case CRIMSON_VALUE_COLOR: item->color_saved = value.color_val; break;
+                default: break;
+                }
+            }
         } catch (const std::exception& e) {
+            if (self->report_save_failure_) self->report_save_failure_(self);
             self->RecordCallbackError(e.what());
         } catch (...) {
+            if (self->report_save_failure_) self->report_save_failure_(self);
             self->RecordCallbackError("unknown exception in on_save_config");
         }
     }
@@ -5086,6 +5101,8 @@ private:
     mutable std::mutex error_mutex_;
     std::string last_callback_error_;
     std::deque<TabData> tabs_;
+    using ReportSaveFailureFn = void (*)(void*);
+    ReportSaveFailureFn report_save_failure_ = nullptr;
     std::function<void()> on_save_;
     std::function<void(const std::vector<OwnedConfigEntry>&)> on_save_entries_;
     std::function<void(const char*)> on_reset_;
