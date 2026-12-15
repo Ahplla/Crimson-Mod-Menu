@@ -424,6 +424,14 @@ struct RegisteredMod {
     // 是否有未保存的修改
     // Whether there are unsaved changes
     bool                         has_unsaved_changes = false;
+    // Edited tabs survive invalidation and replacement of the localized tab list.
+    std::unordered_set<std::string> edited_tabs;
+    std::uint64_t registration_id = 0;
+    void MarkEdited(const std::string& key) {
+        if (managed_tabs.contains(key)) return;
+        edited_tabs.insert(key);
+        has_unsaved_changes = true;
+    }
     // 按页签与设置键保留修改前的值；刷新内容不会抹去尚未保存的重启需求。
     // Keep values before edits by tab and item key; content refreshes preserve pending restart requirements.
     std::unordered_map<std::string, RestartSettingChange> restart_baselines;
