@@ -2,10 +2,36 @@
 
 #include "crimson_mod_menu_api.h"
 #include <cstdint>
+#include <atomic>
 
 namespace cmm::rendering { class GpuDrawBatch; }
 
 namespace cmm::api {
+// “只记录一次”的日志按原因分开：一个原因的一行不会抑制另一个原因的一行。生产环境是每原因每进程一行，
+// 单元测试下守卫可复位并带计数，因此每个原因在每个用例里都可观察。
+// “Log once” messages are kept apart by reason: one reason's line never suppresses another's. Production emits one
+// line per reason per process; under unit tests the guards are resettable and counted, so every reason is
+// observable in every test case.
+enum class StateLogReason : unsigned {
+    ResidentImageLimit,          // create_image 达到登记上限 / create_image hit the registration ceiling
+    ResidentImageNoBatch,        // 接收器没有实例批次，放不下常驻图像 / the sink has no instance batch
+    ResidentImageUnknownTarget,  // 直通目标上标识未登记 / identity not registered on the direct target
+    ResidentImageUnknownProvider,// 提供者查询时标识未登记 / identity unknown when the provider is asked
+    OffscreenNeedsBatch,         // 命名离屏表面需要实例批次 / named offscreen surfaces need the instance batch
+    LayerFiltersMalformed,       // 畸形滤镜链被整条丢弃 / a malformed filter chain was dropped whole
+    Count
+};
+
+#ifdef CMM_UNIT_TESTS
+// 仅单元测试：每个原因独立的守卫、发出的总行数与最近一次的原因；ResetStateLogs 在每个用例前调用。
+// Unit tests only: one guard per reason, the total number of lines emitted and the most recent reason; call
+// ResetStateLogs() before each case.
+extern std::atomic<unsigned> stateLogGuard[static_cast<unsigned>(StateLogReason::Count)];
+extern std::atomic<unsigned> stateLogEntries;
+extern std::atomic<unsigned> stateLogLastReason;
+void ResetStateLogs();
+#endif
+
 // 只在当前线程的绘制回调中借用目标，嵌套调用退出后恢复。
 // Borrow the target only during a render callback on this thread and restore nested scopes.
 inline thread_local void* drawTarget = nullptr;
