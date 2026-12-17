@@ -3,6 +3,8 @@
 #include "crimson_mod_menu_api.h"
 #include <cstdint>
 
+namespace cmm::rendering { class GpuDrawBatch; }
+
 namespace cmm::api {
 // 只在当前线程的绘制回调中借用目标，嵌套调用退出后恢复。
 // Borrow the target only during a render callback on this thread and restore nested scopes.
@@ -13,6 +15,14 @@ inline thread_local void* drawTarget = nullptr;
 struct DrawSink {
     void* context = nullptr;
     bool (*append)(void*, const CrimsonDrawCommand*, uint32_t) = nullptr;
+    // 接收器背后的实例批次（可选）。适配器只通过这个字段挂常驻图像提供者，绝不从 context 猜类型：
+    // context 可以是任意对象（测试里就是一个 int），按批次类型转换它会写坏调用方的栈。
+    // 为空表示这个接收器没有图集位置，含 CRIMSON_DRAW_IMAGE 的批次因此整批返回 0 并记录一条日志。
+    // The instance batch behind this sink, if any. The adapter attaches the resident image provider through this
+    // field only and never guesses a type from context: context may be any object (an int in a test), and casting
+    // it to a batch would write through the caller's stack. Null means the sink has no atlas room, so a batch
+    // containing CRIMSON_DRAW_IMAGE returns 0 with one logged line.
+    cmm::rendering::GpuDrawBatch* batch = nullptr;
 };
 inline thread_local DrawSink drawSink;
 

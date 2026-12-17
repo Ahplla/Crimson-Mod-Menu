@@ -55,11 +55,25 @@ bool HostOffersGameFrame() {
 #ifdef CMM_UNIT_TESTS
     cmm::api::gameFrameRefusals.fetch_add(1, std::memory_order_relaxed);
 #endif
-    static std::atomic_flag logged = ATOMIC_FLAG_INIT;
-    if (!logged.test_and_set(std::memory_order_relaxed)) {
+    // 只留一行日志。单元测试下用可复位的原子标志做守卫并计数，否则函数局部静态标志会被第一个用例永久置位，
+    // ResetGameFrameCounters 清不掉它，后面的用例再也观察不到这一行；gameFrameLogEntries 也因此从未被递增。
+    // One log line only. Under unit tests the guard is the resettable atomic and the emission is counted, because a
+    // function-local static flag stays set after the first case and ResetGameFrameCounters cannot clear it, which
+    // also left gameFrameLogEntries permanently zero.
+    bool firstRefusal = false;
 #ifdef CMM_UNIT_TESTS
-        cmm::api::gameFrameRefusalLogged.store(true, std::memory_order_relaxed);
+    bool expected = false;
+    firstRefusal = cmm::api::gameFrameRefusalLogged.compare_exchange_strong(expected, true,
+                                                                            std::memory_order_relaxed);
+    if (firstRefusal) {
+        cmm::api::gameFrameLogEntries.fetch_add(1, std::memory_order_relaxed);
+        cmm::api::gameFrameLogEmitted.store(true, std::memory_order_relaxed);
+    }
+#else
+    static std::atomic_flag logged = ATOMIC_FLAG_INIT;
+    firstRefusal = !logged.test_and_set(std::memory_order_relaxed);
 #endif
+    if (firstRefusal) {
         cmm::LogInfo("overlay_game_frame_sampler_unavailable=1; backend=%d; fallback=caller",
                      static_cast<int>(backend));
     }
@@ -877,13 +891,12 @@ int SubmitDrawCommands(const CrimsonDrawCommand* commands, uint32_t count) {
     // The GPU sink accepts only commands the instance batch can express; unsupported commands reject atomically
     // before any instance is appended.
     if (sink.append) {
-        // 常驻图像的像素由本适配器持有，接收器的 context 就是实例批次：先把提供者挂上去，
-        // kind 27 才能在批次的图集里登记一次、之后每帧只发一条命令。
-        // The adapter owns the resident pixels and the sink context is the instance batch, so the provider is
-        // attached first: kind 27 then registers once in the batch atlas and costs one command per frame after.
-        auto* batch = static_cast<cmm::rendering::GpuDrawBatch*>(sink.context);
-        if (batch) {
-            batch->SetImageProvider(&cmm::api::LookupResidentImage, nullptr);
+        // 常驻图像的像素由本适配器持有：接收器显式声明自己背后的实例批次，适配器只通过该字段挂提供者，
+        // 绝不把 context 当成批次（context 可以是任意对象）。
+        // The adapter owns the resident pixels: the sink declares its instance batch explicitly and the provider is
+        // attached through that field only, never by treating context as a batch (context may be any object).
+        if (sink.batch) {
+            sink.batch->SetImageProvider(&cmm::api::LookupResidentImage, nullptr);
         } else if (ContainsResidentImage(commands, count)) {
             // 没有实例批次就没有图集位置：整批失败并只记录一条，调用方据此回落到原始像素。
             // Without an instance batch there is no atlas room, so the batch fails with one recorded line and the
