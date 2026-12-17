@@ -262,18 +262,41 @@ void Surface::FillRectangleBitmap(const Rect& rect, Brush* brush) {
     const auto bounds = TransformRect(rect);
     if (bounds.Empty() || tileWidth < 1.0f || tileHeight < 1.0f) return;
     const Rect* clip = Clips();
+    if (clip && clip->Empty()) return;
     const float offsetX = std::fmod(transform.dx, tileWidth);
     const float offsetY = std::fmod(transform.dy, tileHeight);
     const float startX = bounds.left + offsetX - (offsetX > 0.0f ? tileWidth : 0.0f);
     const float startY = bounds.top + offsetY - (offsetY > 0.0f ? tileHeight : 0.0f);
-    const Rect source{0.0f, 0.0f, float(bitmap->GetWidth()), float(bitmap->GetHeight())};
+    const float bmpWidth = float(bitmap->GetWidth());
+    const float bmpHeight = float(bitmap->GetHeight());
     for (float y = startY; y < bounds.bottom; y += tileHeight) {
         for (float x = startX; x < bounds.right; x += tileWidth) {
-            if (x + tileWidth <= bounds.left || y + tileHeight <= bounds.top) continue;
-            FillBitmap(bitmap, {x, y, x + tileWidth, y + tileHeight}, source, Faded(*brush));
+            // 每个瓦片先与填充目标和活动裁剪求交，源矩形按相同比例裁剪以保持 1:1 采样；否则 3px 高的
+            // 填充会整块画出 128px 瓦片，溢出到轨道之外并盖住空轨。
+            // Intersect every tile with the fill destination and the active clip, clamping the source rect
+            // by the same proportion so sampling stays 1:1; otherwise a 3px-tall fill paints whole 128px
+            // tiles, spilling far outside the track and covering the empty gauge.
+            const float left = (std::max)(x, bounds.left);
+            const float top = (std::max)(y, bounds.top);
+            float right = (std::min)(x + tileWidth, bounds.right);
+            float bottom = (std::min)(y + tileHeight, bounds.bottom);
+            float emitLeft = left;
+            float emitTop = top;
+            if (clip) {
+                emitLeft = (std::max)(left, clip->left);
+                emitTop = (std::max)(top, clip->top);
+                right = (std::min)(right, clip->right);
+                bottom = (std::min)(bottom, clip->bottom);
+            }
+            if (right <= emitLeft || bottom <= emitTop) continue;
+            const Rect tileSource{
+                (emitLeft - x) / tileWidth * bmpWidth,
+                (emitTop - y) / tileHeight * bmpHeight,
+                (right - x) / tileWidth * bmpWidth,
+                (bottom - y) / tileHeight * bmpHeight};
+            FillBitmap(bitmap, {emitLeft, emitTop, right, bottom}, tileSource, Faded(*brush));
         }
     }
-    (void)clip;
 }
 
 Rect Surface::TransformRect(const Rect& rect) const {
