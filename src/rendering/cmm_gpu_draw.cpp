@@ -502,6 +502,99 @@ float4 PS(Vertex input) : SV_TARGET {
 }
 )hlsl";
 
+// 滤镜着色器：整屏三角形在层表面与滤镜暂存表面之间搬运像素。三种模式共用一段代码：
+// 模式 0 是沿给定方向的高斯累加（可分离两遍模糊的每一遍），模式 1 用模糊后的 alpha 画出投影，
+// 模式 2 复制并套 4x5 颜色矩阵。自己的内容用镜像采样，因此层边界外不会拉出硬边。
+// The filter shader: a fullscreen triangle moves pixels between a layer surface and filter scratch. One body
+// serves three modes: mode 0 accumulates a Gaussian along one direction (each pass of the separable blur),
+// mode 1 paints a drop shadow from the blurred alpha, and mode 2 copies through the 4x5 colour matrix. Own
+// content samples with mirror addressing, so a layer boundary never smears a hard edge.
+constexpr char kFilterShader[] = R"hlsl(
+Texture2D<float4> source : register(t0);
+SamplerState clampSampler : register(s0);
+SamplerState mirrorSampler : register(s1);
+cbuffer Filter : register(b0) {
+    float4 dst;         // xy 目标区域左上角像素，zw 目标区域宽高
+    float4 src;         // xy 源区域左上角像素，zw 源区域宽高
+    float4 params;      // x 模式，y 采样步数，z sigma，w 保留
+    float4 dir;         // xy 采样方向，zw 保留
+    float4 tint;        // 投影颜色，直通 alpha
+    float4 size;        // xy 源纹理尺寸，zw 目标纹理尺寸
+    float4 offset;      // xy 投影偏移像素，zw 保留
+    float4 matrix[5];   // 4x5 颜色矩阵，行主序，最后一行是加性偏移
+};
+struct VertexOut {
+    float4 position : SV_POSITION;
+};
+VertexOut VSFilter(uint vertex : SV_VertexID) {
+    // 整屏三角形：三次顶点调用覆盖整个目标，不需要顶点缓冲。
+    // Fullscreen triangle: three vertex calls cover the whole target with no vertex buffer.
+    float2 corner = float2((vertex << 1) & 2, vertex & 2);
+    VertexOut output;
+    output.position = float4(corner * float2(2, -2) + float2(-1, 1), 0, 1);
+    return output;
+}
+float4 PSFilter(VertexOut input) : SV_TARGET {
+    // 目标像素换算回目标区域的 0..1，再映射到源区域的像素与纹理坐标。
+    // The target pixel maps back to 0..1 inside the destination region and then to the source region's pixels
+    // and texture coordinates.
+    float2 local = (input.position.xy - dst.xy) / max(dst.zw, float2(1, 1));
+    float2 uv = (src.xy + local * src.zw) / max(size.xy, float2(1, 1));
+    int mode = (int)params.x;
+    if (mode == 1) {
+        // 投影：只取模糊后的 alpha，颜色由 tint 决定，输出预乘。
+        // Drop shadow: only the blurred alpha is read, the colour comes from tint and the result is premultiplied.
+        float coverage = source.Sample(mirrorSampler, uv).a;
+        return float4(tint.rgb * tint.a * coverage, tint.a * coverage);
+    }
+    if (mode == 2) {
+        // 颜色分级：直通颜色乘 4x5 矩阵后重新预乘。
+        // Colour grading: the straight colour goes through the 4x5 matrix and is premultiplied again.
+        float4 texel = source.Sample(mirrorSampler, uv);
+        float4 straight = float4(texel.rgb / max(texel.a, 0.00001), texel.a);
+        float4 graded = float4(dot(straight, matrix[0]), dot(straight, matrix[1]),
+                               dot(straight, matrix[2]), dot(straight, matrix[3])) + matrix[4];
+        graded.rgb = saturate(graded.rgb);
+        graded.a = saturate(graded.a);
+        return float4(graded.rgb * graded.a, graded.a);
+    }
+    // 可分离高斯：权重按 sigma 在着色器内计算，步数由质量旋钮决定，两端镜像取样。
+    // Separable Gaussian: weights follow sigma inside the shader, the tap count comes from the quality knob and
+    // both ends sample with mirror addressing.
+    float sigma = max(params.z, 0.0001);
+    float taps = params.y;
+    float2 step = dir.xy / max(size.xy, float2(1, 1));
+    float weightSum = 0;
+    float4 sum = 0;
+    for (int i = -16; i <= 16; ++i) {
+        if (abs(i) > taps) continue;
+        float weight = exp(-(i * i) / (2 * sigma * sigma));
+        sum += source.Sample(mirrorSampler, uv + step * i) * weight;
+        weightSum += weight;
+    }
+    return sum / max(weightSum, 0.0001);
+}
+)hlsl";
+
+// 滤镜与实例着色器分开编译，互不影响字节码缓存。
+// Filter and instance shaders compile separately so neither disturbs the other bytecode cache.
+bool FilterShaders(ComPtr<ID3DBlob>& vertex, ComPtr<ID3DBlob>& pixel) {
+    static std::once_flag once;
+    static ComPtr<ID3DBlob> cachedVertex, cachedPixel;
+    std::call_once(once, [] {
+        if (FAILED(D3DCompile(kFilterShader, sizeof(kFilterShader)-1, nullptr, nullptr, nullptr,
+                             "VSFilter", "vs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &cachedVertex, nullptr)) ||
+            FAILED(D3DCompile(kFilterShader, sizeof(kFilterShader)-1, nullptr, nullptr, nullptr,
+                             "PSFilter", "ps_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &cachedPixel, nullptr))) {
+            cachedVertex.Reset();
+            cachedPixel.Reset();
+        }
+    });
+    vertex = cachedVertex;
+    pixel = cachedPixel;
+    return vertex && pixel;
+}
+
 // 同一组字节码供两个后端与所有设备复用。
 // Reuse one set of shader bytecode across both backends and all devices.
 bool DrawShaders(ComPtr<ID3DBlob>& vertex, ComPtr<ID3DBlob>& pixel) {
@@ -1272,12 +1365,14 @@ bool GpuDrawBatch::UiQuadCorners(std::uint64_t id, const Point& topLeft, const P
     const float v0 = (float(region.y) + (std::max)(0.0f, source.top)) / UiAtlasHeight;
     const float u1 = (float(region.x) + (std::min)(float(region.width), source.right)) / UiAtlasWidth;
     const float v1 = (float(region.y) + (std::min)(float(region.height), source.bottom)) / UiAtlasHeight;
-    // bounds 只记录四角的包围框，供裁剪与统计使用；几何来自角点与基底。
-    // bounds records only the corner bounding box for clipping and bookkeeping; the geometry comes from the corners
-    // and the basis.
-    const float left = (std::min)((std::min)(topLeft.x, topRight.x), (std::min)(bottomRight.x, bottomLeft.x));
+    // bounds 的左上角必须是四边形的原点角：着色器按 bounds.xy + u*basis.xy + v*basis.zw 摆顶点，
+    // 写入包围框左上角会把整个平行四边形平移错位。右下角仍记录四角的包围框，供裁剪与统计使用。
+    // bounds' top-left must be the quad's origin corner: the shader places vertices as
+    // bounds.xy + u*basis.xy + v*basis.zw, and writing the bounding box's corner instead shifts the whole
+    // parallelogram. The bottom-right stays the corner bounding box for clipping and bookkeeping.
+    const float left = topLeft.x;
+    const float top = topLeft.y;
     const float right = (std::max)((std::max)(topLeft.x, topRight.x), (std::max)(bottomRight.x, bottomLeft.x));
-    const float top = (std::min)((std::min)(topLeft.y, topRight.y), (std::min)(bottomRight.y, bottomLeft.y));
     const float bottom = (std::max)((std::max)(topLeft.y, topRight.y), (std::max)(bottomRight.y, bottomLeft.y));
     Instance instance{{left, top, right, bottom},
         {tint.r / 255.f, tint.g / 255.f, tint.b / 255.f, tint.a / 255.f},
@@ -1371,6 +1466,13 @@ bool GpuDraw11::Initialize(ID3D11Device* device) {
     D3D11_SHADER_RESOURCE_VIEW_DESC srv{};
     srv.Format = DXGI_FORMAT_UNKNOWN;
     srv.ViewDimension = D3D11_SRV_DIMENSION_BUFFER;
+    buffer.ByteWidth = sizeof(GpuDrawBatch::Instance) * GpuDrawBatch::MaxInstances;
+    buffer.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    buffer.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;
+    buffer.StructureByteStride = sizeof(GpuDrawBatch::Instance);
+    if (FAILED(device->CreateBuffer(&buffer, nullptr, &ready.instances_))) return false;
+    srv.Buffer.NumElements = GpuDrawBatch::MaxInstances;
+    if (FAILED(device->CreateShaderResourceView(ready.instances_.Get(), &srv, &ready.instancesSrv_))) return false;
     D3D11_BUFFER_DESC structured{};
     structured.ByteWidth = sizeof(GpuDrawBatch::ClipDescriptor) * CRIMSON_DRAW_MAX_COMMANDS;
     structured.Usage = D3D11_USAGE_DYNAMIC;
@@ -1437,6 +1539,12 @@ bool GpuDraw11::Initialize(ID3D11Device* device) {
             D3D11_COLOR_WRITE_ENABLE_ALL};
         if (FAILED(device->CreateBlendState(&blend, &ready.blends_[i]))) return false;
     }
+    // 覆盖状态：滤镜通行的内部重写步骤关闭混合，直接写目标区域。
+    // Overwrite state: a filter pass's internal rewrite step disables blending and writes its region directly.
+    D3D11_BLEND_DESC overwrite{};
+    overwrite.RenderTarget[0] = {TRUE, D3D11_BLEND_ONE, D3D11_BLEND_ZERO, D3D11_BLEND_OP_ADD,
+        D3D11_BLEND_ONE, D3D11_BLEND_ZERO, D3D11_BLEND_OP_ADD, D3D11_COLOR_WRITE_ENABLE_ALL};
+    if (FAILED(device->CreateBlendState(&overwrite, &ready.overwrite_))) return false;
     D3D11_RASTERIZER_DESC raster{};
     raster.FillMode = D3D11_FILL_SOLID;
     raster.CullMode = D3D11_CULL_NONE;
@@ -1475,6 +1583,207 @@ bool GpuDraw11::EnsureUiAtlas() {
     if (FAILED(device_->CreateTexture2D(&desc, nullptr, &atlas)) ||
         FAILED(device_->CreateShaderResourceView(atlas.Get(), nullptr, &uiAtlasSrv_))) return false;
     uiAtlas_ = std::move(atlas);
+    return true;
+}
+
+bool GpuDraw11::EnsureFilterTarget(unsigned depth, unsigned slot, unsigned width, unsigned height,
+                                   DXGI_FORMAT format) {
+    if (slot > 1 || depth >= CRIMSON_MAX_LAYER_DEPTH) return false;
+    auto& targets = filterTargets_[slot];
+    if (targets.size() < CRIMSON_MAX_LAYER_DEPTH) targets.resize(CRIMSON_MAX_LAYER_DEPTH);
+    auto& target = targets[depth];
+    if (target.texture && target.width == width && target.height == height && target.format == format) return true;
+    target = {};
+    D3D11_TEXTURE2D_DESC desc{};
+    desc.Width = width;
+    desc.Height = height;
+    desc.MipLevels = desc.ArraySize = 1;
+    desc.Format = format;
+    desc.SampleDesc.Count = 1;
+    desc.Usage = D3D11_USAGE_DEFAULT;
+    desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+    ComPtr<ID3D11Texture2D> texture;
+    if (FAILED(device_->CreateTexture2D(&desc, nullptr, &texture)) ||
+        FAILED(device_->CreateRenderTargetView(texture.Get(), nullptr, &target.rtv)) ||
+        FAILED(device_->CreateShaderResourceView(texture.Get(), nullptr, &target.srv))) return false;
+    target.width = width;
+    target.height = height;
+    target.format = format;
+    target.texture = std::move(texture);
+    return true;
+}
+
+// 一遍滤镜：先解绑采样槽、清空目标区域，再用普通预乘混合写入。
+// 清空后叠加与直接覆盖等价，因此既不需要额外的混合状态，也不会把上一帧的残留混进来。
+// One filter pass: unbind the sample slot, clear the destination region, then write with ordinary
+// premultiplied blending. Over a cleared target that is equivalent to an overwrite, so no extra blend state
+// is needed and no previous frame's leftovers mix in.
+bool GpuDraw11::FilterPass(ID3D11DeviceContext* context, ID3D11RenderTargetView* destination,
+                           ID3D11ShaderResourceView* source, const FilterConstants& constants,
+                           const D3D11_RECT& region, FilterMode mode, bool blend) {
+    if (!context || !destination || !source) return false;
+    ID3D11ShaderResourceView* none[2]{};
+    context->PSSetShaderResources(0, 2, none);
+    context->OMSetRenderTargets(1, &destination, nullptr);
+    // 内部重写步骤关闭混合，直接覆盖目标区域；投影步骤按预乘 alpha 叠在父目标上。
+    // Internal rewrite steps disable blending and overwrite the region; the shadow step blends over the parent
+    // target with premultiplied alpha.
+    context->OMSetBlendState(blend ? blends_[0].Get() : overwrite_.Get(), nullptr, UINT_MAX);
+    context->RSSetState(raster_.Get());
+    const D3D11_VIEWPORT viewport{static_cast<float>(region.left), static_cast<float>(region.top),
+        static_cast<float>(region.right - region.left), static_cast<float>(region.bottom - region.top), 0.f, 1.f};
+    context->RSSetViewports(1, &viewport);
+    context->UpdateSubresource(filterConstants_.Get(), 0, nullptr, &constants, 0, 0);
+    auto* constantsBuffer = filterConstants_.Get();
+    (void)mode;
+    context->IASetInputLayout(nullptr);
+    context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    context->VSSetShader(filterVs_.Get(), nullptr, 0);
+    context->VSSetConstantBuffers(0, 1, &constantsBuffer);
+    context->PSSetShader(filterPs_.Get(), nullptr, 0);
+    context->PSSetConstantBuffers(0, 1, &constantsBuffer);
+    ID3D11ShaderResourceView* resources[1]{source};
+    context->PSSetShaderResources(0, 1, resources);
+    ID3D11SamplerState* samplers[2]{sampler_.Get(), mirrorSampler_.Get()};
+    context->PSSetSamplers(0, 2, samplers);
+    context->Draw(3, 0);
+    context->PSSetShaderResources(0, 1, none);
+    return true;
+}
+
+// 层的滤镜链：有效区域取层范围与设备边界相交，按 3 sigma 与投影偏移膨胀；
+// 模糊在两遍可分离通行里完成，步数由质量旋钮决定。
+// A layer's filter chain: the effective region is the layer bounds intersected with the device bounds and
+// inflated by 3 sigma plus the shadow offset; the blur runs as two separable passes whose tap count comes from
+// the quality knob.
+bool GpuDraw11::ApplyLayerFilters(ID3D11DeviceContext* context, unsigned depth,
+                                  const GpuDrawBatch::LayerOperation& layer, unsigned width, unsigned height,
+                                  DXGI_FORMAT format, ID3D11RenderTargetView* destination) {
+    if (!layer.layer.filter_count || depth >= layerTargets_.size() || !layerTargets_[depth].texture) return true;
+    const unsigned count = layer.layer.filter_count < layer.filters.size()
+        ? layer.layer.filter_count : static_cast<unsigned>(layer.filters.size());
+    if (!count) return true;
+    float sigma = 0.f, offsetX = 0.f, offsetY = 0.f;
+    unsigned taps = 0;
+    bool blur = false;
+    for (unsigned i = 0; i < count; ++i) {
+        const auto& filter = layer.filters[i];
+        if (filter.kind == CRIMSON_LAYER_BLUR || filter.kind == CRIMSON_LAYER_SHADOW) {
+            sigma = (std::max)(sigma, filter.radius * 0.5f);
+            const float quality = std::clamp(filter.quality, 0.f, 1.f);
+            taps = (std::max)(taps, (std::min)(2u + static_cast<unsigned>(std::lround(quality * 10.f)), 16u));
+            blur = blur || filter.kind == CRIMSON_LAYER_BLUR;
+        }
+        if (filter.kind == CRIMSON_LAYER_SHADOW) {
+            offsetX = (std::max)(offsetX, std::fabs(filter.offset[0]));
+            offsetY = (std::max)(offsetY, std::fabs(filter.offset[1]));
+        }
+    }
+    // 膨胀与裁剪：范围与设备边界相交，再按 3 sigma 与投影偏移扩张。
+    // Inflation and clamping: the bounds intersect the device bounds and then grow by 3 sigma plus the offset.
+    float left = (std::max)(layer.layer.left - (3.f * sigma + offsetX + 1.f), 0.f);
+    float top = (std::max)(layer.layer.top - (3.f * sigma + offsetY + 1.f), 0.f);
+    float right = (std::min)(layer.layer.right + 3.f * sigma + offsetX + 1.f, float(width));
+    float bottom = (std::min)(layer.layer.bottom + 3.f * sigma + offsetY + 1.f, float(height));
+    if (right <= left || bottom <= top) return true;
+    const D3D11_RECT region{static_cast<LONG>(std::floor(left)), static_cast<LONG>(std::floor(top)),
+        static_cast<LONG>(std::ceil(right)), static_cast<LONG>(std::ceil(bottom))};
+    auto& layerTarget = layerTargets_[depth];
+    if (!EnsureFilterTarget(depth, 0, width, height, format) ||
+        !EnsureFilterTarget(depth, 1, width, height, format)) return false;
+    // 通行常量：目标与源区域取同一块有效区域，纹理尺寸取整张目标，因此任何矩形都能复用同一段着色器。
+    // Pass constants: destination and source share the effective region and the texture sizes are the whole
+    // target, so any rectangle reuses the same shader body.
+    FilterConstants constants{};
+    constants.dst[0] = constants.src[0] = float(region.left);
+    constants.dst[1] = constants.src[1] = float(region.top);
+    constants.dst[2] = constants.src[2] = float(region.right - region.left);
+    constants.dst[3] = constants.src[3] = float(region.bottom - region.top);
+    constants.size[0] = constants.size[2] = float(width);
+    constants.size[1] = constants.size[3] = float(height);
+    constants.params[1] = float(taps);
+    constants.params[2] = sigma;
+    // 一次可分离模糊：水平写暂存 0，垂直写回 inpaintTarget（调用方给出目标）。
+    // One separable blur: horizontal into scratch 0 and vertical back into the caller's destination surface.
+    const auto blurInto = [&](ID3D11ShaderResourceView* source, ID3D11RenderTargetView* horizontal,
+                              ID3D11ShaderResourceView* horizontalSrv, ID3D11RenderTargetView* vertical) {
+        FilterConstants h = constants;
+        h.params[0] = float(static_cast<unsigned>(FilterMode::Blur));
+        h.dir[0] = 1.f;
+        h.dir[1] = 0.f;
+        if (!FilterPass(context, horizontal, source, h, region, FilterMode::Blur, false)) return false;
+        FilterConstants v = constants;
+        v.params[0] = float(static_cast<unsigned>(FilterMode::Blur));
+        v.dir[0] = 0.f;
+        v.dir[1] = 1.f;
+        return FilterPass(context, vertical, horizontalSrv, v, region, FilterMode::Blur, false);
+    };
+    // 一条颜色矩阵通行：先分级进暂存 0，再原样拷回层表面，因为读写的永远是两张不同表面。
+    // One colour-matrix pass: grade into scratch 0 and copy back into the layer surface, since source and
+    // destination always stay two different surfaces.
+    const auto gradeLayer = [&](const float* matrix) {
+        FilterConstants graded = constants;
+        graded.params[0] = float(static_cast<unsigned>(FilterMode::Grade));
+        for (unsigned row = 0; row < 5; ++row)
+            for (unsigned column = 0; column < 4; ++column) graded.matrix[row][column] = matrix[row * 4 + column];
+        if (!FilterPass(context, filterTargets_[0][depth].rtv.Get(), layerTarget.srv.Get(), graded, region,
+                        FilterMode::Grade, false)) return false;
+        FilterConstants copy{};
+        copy.dst[0] = copy.src[0] = constants.dst[0];
+        copy.dst[1] = copy.src[1] = constants.dst[1];
+        copy.dst[2] = copy.src[2] = constants.dst[2];
+        copy.dst[3] = copy.src[3] = constants.dst[3];
+        copy.size[0] = copy.size[2] = constants.size[0];
+        copy.size[1] = copy.size[3] = constants.size[1];
+        copy.params[0] = float(static_cast<unsigned>(FilterMode::Grade));
+        for (unsigned i = 0; i < 4; ++i) copy.matrix[i][i] = 1.f;
+        return FilterPass(context, layerTarget.rtv.Get(), filterTargets_[0][depth].srv.Get(), copy, region,
+                          FilterMode::Grade, false);
+    };
+    // 按滤镜链的声明次序执行：模糊作用在层内容上，投影用同一段模糊的 alpha 落在父目标上，
+    // 因此它自然位于随后的合成之下；颜色矩阵与着色最后修正层内容。
+    // Run the chain in its declared order: the blur works on the layer content, the shadow paints the same
+    // blurred alpha into the parent target so it lands beneath the later composite, and the colour matrix and
+    // tint finally grade the layer content.
+    for (unsigned i = 0; i < count; ++i) {
+        const auto& filter = layer.filters[i];
+        if (filter.kind == CRIMSON_LAYER_BLUR) {
+            if (sigma <= 0.01f) continue;
+            if (!blurInto(layerTarget.srv.Get(), filterTargets_[0][depth].rtv.Get(),
+                          filterTargets_[0][depth].srv.Get(), layerTarget.rtv.Get())) return false;
+        } else if (filter.kind == CRIMSON_LAYER_SHADOW) {
+            if (sigma <= 0.01f) continue;
+            // 投影：先把（可能已经模糊的）层内容再模糊两遍到暂存 1，再把 tint 化的 alpha 画进父目标。
+            // Shadow: blur the (possibly already blurred) layer content into scratch 1 and paint the tinted
+            // alpha into the parent target.
+            if (!EnsureFilterTarget(depth, 1, width, height, format)) return false;
+            if (!blurInto(layerTarget.srv.Get(), filterTargets_[0][depth].rtv.Get(),
+                          filterTargets_[0][depth].srv.Get(), filterTargets_[1][depth].rtv.Get())) return false;
+            FilterConstants shadow = constants;
+            shadow.params[0] = float(static_cast<unsigned>(FilterMode::Shadow));
+            shadow.offset[0] = filter.offset[0];
+            shadow.offset[1] = filter.offset[1];
+            const float alpha = std::clamp(filter.color.a * (1.f + filter.spread), 0.f, 1.f);
+            shadow.tint[0] = filter.color.r;
+            shadow.tint[1] = filter.color.g;
+            shadow.tint[2] = filter.color.b;
+            shadow.tint[3] = alpha;
+            if (!FilterPass(context, destination, filterTargets_[1][depth].srv.Get(), shadow, region,
+                            FilterMode::Shadow, true)) return false;
+        } else if (filter.kind == CRIMSON_LAYER_COLOR_MATRIX) {
+            if (!gradeLayer(filter.matrix)) return false;
+        } else if (filter.kind == CRIMSON_LAYER_TINT) {
+            // 着色折进同一份颜色矩阵：按颜色缩放前三个颜色列。
+            // Tint folds into the same colour matrix by scaling the first three colour columns.
+            float tint[20]{};
+            tint[0] = filter.color.r;
+            tint[5] = filter.color.g;
+            tint[10] = filter.color.b;
+            tint[15] = filter.color.a;
+            if (!gradeLayer(tint)) return false;
+        }
+    }
+    (void)blur;
     return true;
 }
 
@@ -1556,6 +1865,9 @@ bool GpuDraw11::Record(ID3D11DeviceContext* context, ID3D11RenderTargetView* tar
         compositeInstances[index] = static_cast<unsigned>(geometry.size());
         geometry.push_back(composite);
     }
+    const D3D11_BOX instanceRange{0, 0, 0,
+        static_cast<UINT>(geometry.size() * sizeof(GpuDrawBatch::Instance)), 1, 1};
+    context->UpdateSubresource(instances_.Get(), 0, &instanceRange, geometry.data(), 0, 0);
     const bool uploadImages = imageStart < GpuDrawBatch::AtlasHeight;
     const bool uploadGlyphs = glyphRows && (uploadedGlyphRevision_ != batch.GlyphRevision() || glyphRows > uploadedGlyphRows_);
     if (uploadImages || uploadGlyphs) {
@@ -1579,6 +1891,7 @@ bool GpuDraw11::Record(ID3D11DeviceContext* context, ID3D11RenderTargetView* tar
     const float constants[]{float(width), float(height), sdrWhiteNits, 0.f};
     context->UpdateSubresource(constants_.Get(), 0, nullptr, constants, 0, 0);
     auto* constantsBuffer = constants_.Get();
+    auto* instances = instancesSrv_.Get();
     auto* sampler = sampler_.Get();
     auto* uiAtlas = uiAtlasSrv_.Get();
     const D3D11_VIEWPORT viewport{0, 0, float(width), float(height), 0, 1};
@@ -1607,27 +1920,30 @@ bool GpuDraw11::Record(ID3D11DeviceContext* context, ID3D11RenderTargetView* tar
             unsigned count = 1;
             while (first + count < last &&
                    static_cast<unsigned>(geometry[first + count].params[3]) == mode) ++count;
-            if (drawUploadCursor == drawUploads_.size()) drawUploads_.emplace_back();
-            auto& upload = drawUploads_[drawUploadCursor++];
-            if (upload.capacity < count) {
-                upload = {};
-                D3D11_BUFFER_DESC uploadDesc{};
-                uploadDesc.ByteWidth = sizeof(GpuDrawBatch::Instance) * count;
-                uploadDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-                uploadDesc.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;
-                uploadDesc.StructureByteStride = sizeof(GpuDrawBatch::Instance);
-                D3D11_SHADER_RESOURCE_VIEW_DESC uploadView{};
-                uploadView.Format = DXGI_FORMAT_UNKNOWN;
-                uploadView.ViewDimension = D3D11_SRV_DIMENSION_BUFFER;
-                uploadView.Buffer.NumElements = count;
-                if (FAILED(device_->CreateBuffer(&uploadDesc, nullptr, &upload.buffer)) ||
-                    FAILED(device_->CreateShaderResourceView(upload.buffer.Get(), &uploadView, &upload.view))) return false;
-                upload.capacity = count;
+            ID3D11ShaderResourceView* localInstances = instances;
+            if (first != 0) {
+                if (drawUploadCursor == drawUploads_.size()) drawUploads_.emplace_back();
+                auto& upload = drawUploads_[drawUploadCursor++];
+                if (upload.capacity < count) {
+                    upload = {};
+                    D3D11_BUFFER_DESC uploadDesc{};
+                    uploadDesc.ByteWidth = sizeof(GpuDrawBatch::Instance) * count;
+                    uploadDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+                    uploadDesc.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;
+                    uploadDesc.StructureByteStride = sizeof(GpuDrawBatch::Instance);
+                    D3D11_SHADER_RESOURCE_VIEW_DESC uploadView{};
+                    uploadView.Format = DXGI_FORMAT_UNKNOWN;
+                    uploadView.ViewDimension = D3D11_SRV_DIMENSION_BUFFER;
+                    uploadView.Buffer.NumElements = count;
+                    if (FAILED(device_->CreateBuffer(&uploadDesc, nullptr, &upload.buffer)) ||
+                        FAILED(device_->CreateShaderResourceView(upload.buffer.Get(), &uploadView, &upload.view))) return false;
+                    upload.capacity = count;
+                }
+                const D3D11_BOX uploadRange{0, 0, 0,
+                    static_cast<UINT>(std::size_t(count) * sizeof(GpuDrawBatch::Instance)), 1, 1};
+                context->UpdateSubresource(upload.buffer.Get(), 0, &uploadRange, geometry.data() + first, 0, 0);
+                localInstances = upload.view.Get();
             }
-            const D3D11_BOX uploadRange{0, 0, 0,
-                static_cast<UINT>(std::size_t(count) * sizeof(GpuDrawBatch::Instance)), 1, 1};
-            context->UpdateSubresource(upload.buffer.Get(), 0, &uploadRange, geometry.data() + first, 0, 0);
-            ID3D11ShaderResourceView* localInstances = upload.view.Get();
             context->VSSetShaderResources(0, 1, &localInstances);
             drawResources[0] = localInstances;
             context->PSSetShaderResources(0, 5, drawResources);
@@ -1654,6 +1970,10 @@ bool GpuDraw11::Record(ID3D11DeviceContext* context, ID3D11RenderTargetView* tar
             context->ClearRenderTargetView(offscreenRtv.Get(), clear);
             if (!renderSegment(op + 1, layer.endOperationIndex, layer.instanceIndex,
                                layer.endInstanceIndex, offscreenRtv.Get(), depth + 1)) return false;
+            // 内容画完、合成之前跑滤镜链；投影直接落在父目标上，因此位于内容之下。
+            // The filter chain runs after the content and before the composite; the shadow lands straight in
+            // the parent target and therefore sits beneath the content.
+            if (!ApplyLayerFilters(context, depth, layer, width, height, layerFormat, destination)) return false;
             const unsigned composite = compositeInstances[op];
             if (!drawRange(composite, composite + 1, destination, layerTargets_[depth].srv.Get())) return false;
             cursor = layer.endInstanceIndex;
@@ -1752,15 +2072,67 @@ bool GpuDraw12::Initialize(ID3D12Device* device, DXGI_FORMAT format, unsigned sl
         if (FAILED(device->CreateGraphicsPipelineState(&state, IID_PPV_ARGS(&ready.blendPipelines_[i]))))
             return false;
     }
+    // 滤镜根签名：192 字节常量加两张采样纹理，采样器 s0 夹取、s1 镜像，与 D3D11 一一对应。
+    // The filter root signature: 192 bytes of constants plus two sampled textures, clamp at s0 and mirror at
+    // s1, matching D3D11 one to one.
+    D3D12_DESCRIPTOR_RANGE filterRange{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 2, 0, 0, 0};
+    D3D12_ROOT_PARAMETER filterParams[2]{};
+    filterParams[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+    filterParams[0].Constants = {0, 0, sizeof(FilterConstants) / 4};
+    filterParams[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    filterParams[1].DescriptorTable = {1, &filterRange};
+    filterParams[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+    D3D12_STATIC_SAMPLER_DESC filterSamplers[2]{};
+    for (unsigned i = 0; i < 2; ++i) {
+        filterSamplers[i].Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
+        filterSamplers[i].AddressU = filterSamplers[i].AddressV = filterSamplers[i].AddressW =
+            i == 0 ? D3D12_TEXTURE_ADDRESS_MODE_CLAMP : D3D12_TEXTURE_ADDRESS_MODE_MIRROR;
+        filterSamplers[i].MaxAnisotropy = 1;
+        filterSamplers[i].ComparisonFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+        filterSamplers[i].MaxLOD = D3D12_FLOAT32_MAX;
+        filterSamplers[i].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+    }
+    const D3D12_ROOT_SIGNATURE_DESC filterRootDesc{2, filterParams, 2, filterSamplers,
+        D3D12_ROOT_SIGNATURE_FLAG_NONE};
+    ComPtr<ID3DBlob> filterBlob, filterError, filterVs, filterPs;
+    if (FAILED(D3D12SerializeRootSignature(&filterRootDesc, D3D_ROOT_SIGNATURE_VERSION_1, &filterBlob,
+                                          &filterError))) return false;
+    if (FAILED(device->CreateRootSignature(0, filterBlob->GetBufferPointer(), filterBlob->GetBufferSize(),
+                                          IID_PPV_ARGS(&ready.filterRoot_)))) return false;
+    if (!FilterShaders(filterVs, filterPs)) return false;
+    for (unsigned i = 0; i < 2; ++i) {
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC filterState{};
+        filterState.pRootSignature = ready.filterRoot_.Get();
+        filterState.VS = {filterVs->GetBufferPointer(), filterVs->GetBufferSize()};
+        filterState.PS = {filterPs->GetBufferPointer(), filterPs->GetBufferSize()};
+        filterState.BlendState.RenderTarget[0] = i == 0
+            ? D3D12_RENDER_TARGET_BLEND_DESC{TRUE, FALSE, D3D12_BLEND_ONE, D3D12_BLEND_ZERO, D3D12_BLEND_OP_ADD,
+                D3D12_BLEND_ONE, D3D12_BLEND_ZERO, D3D12_BLEND_OP_ADD, D3D12_LOGIC_OP_NOOP,
+                D3D12_COLOR_WRITE_ENABLE_ALL}
+            : D3D12_RENDER_TARGET_BLEND_DESC{TRUE, FALSE, D3D12_BLEND_ONE, D3D12_BLEND_INV_SRC_ALPHA,
+                D3D12_BLEND_OP_ADD, D3D12_BLEND_ONE, D3D12_BLEND_INV_SRC_ALPHA, D3D12_BLEND_OP_ADD,
+                D3D12_LOGIC_OP_NOOP, D3D12_COLOR_WRITE_ENABLE_ALL};
+        filterState.SampleMask = UINT_MAX;
+        filterState.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+        filterState.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+        filterState.RasterizerState.DepthClipEnable = TRUE;
+        filterState.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+        filterState.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+        filterState.NumRenderTargets = 1;
+        filterState.RTVFormats[0] = targetFormat_;
+        filterState.SampleDesc.Count = 1;
+        if (FAILED(device->CreateGraphicsPipelineState(&filterState,
+                                                      IID_PPV_ARGS(&ready.filterPipelines_[i])))) return false;
+    }
     // 图层资源视图按帧槽与嵌套深度隔离，避免在仍被 GPU 使用的帧槽之间覆盖描述符。
     // Layer SRVs are isolated by frame slot and nesting depth so descriptors are not overwritten while a slot is in flight.
     const D3D12_DESCRIPTOR_HEAP_DESC desc{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-                                         slots * 3 + 1 + slots * CRIMSON_MAX_LAYER_DEPTH,
+                                         slots * 3 + 1 + slots * CRIMSON_MAX_LAYER_DEPTH * 3,
                                          D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
     if (FAILED(device->CreateDescriptorHeap(&desc, IID_PPV_ARGS(&ready.descriptors_)))) return false;
     ready.descriptorSize_ = device->GetDescriptorHandleIncrementSize(desc.Type);
     const D3D12_DESCRIPTOR_HEAP_DESC rtvDesc{D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
-                                             slots * CRIMSON_MAX_LAYER_DEPTH,
+                                             slots * CRIMSON_MAX_LAYER_DEPTH * 3,
                                              D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0};
     if (FAILED(device->CreateDescriptorHeap(&rtvDesc, IID_PPV_ARGS(&ready.layerRtvs_)))) return false;
     ready.frames_.resize(slots);
@@ -1816,6 +2188,226 @@ bool GpuDraw12::EnsureFrame(Frame& frame, unsigned slot, bool useAtlas) {
     structuredView.Buffer.StructureByteStride = sizeof(Point);
     clipHandle.ptr += size_t(descriptorSize_);
     device_->CreateShaderResourceView(frame.clipPathVertices.Get(), &structuredView, clipHandle);
+    return true;
+}
+
+unsigned GpuDraw12::LayerSrvIndex(unsigned slot, unsigned depth) const noexcept {
+    return static_cast<unsigned>(frames_.size()) * 3 + 1 + slot * CRIMSON_MAX_LAYER_DEPTH + depth;
+}
+
+unsigned GpuDraw12::FilterSrvIndex(unsigned slot, unsigned depth, unsigned which) const noexcept {
+    const unsigned base = static_cast<unsigned>(frames_.size()) * 3 + 1 +
+        static_cast<unsigned>(frames_.size()) * CRIMSON_MAX_LAYER_DEPTH;
+    return base + (slot * CRIMSON_MAX_LAYER_DEPTH + depth) * 2 + which;
+}
+
+unsigned GpuDraw12::FilterRtvIndex(unsigned slot, unsigned depth, unsigned which) const noexcept {
+    const unsigned base = static_cast<unsigned>(frames_.size()) * CRIMSON_MAX_LAYER_DEPTH;
+    return base + (slot * CRIMSON_MAX_LAYER_DEPTH + depth) * 2 + which;
+}
+
+D3D12_CPU_DESCRIPTOR_HANDLE GpuDraw12::LayerRtv(unsigned slot, unsigned depth) const noexcept {
+    auto handle = layerRtvs_->GetCPUDescriptorHandleForHeapStart();
+    handle.ptr += size_t(slot * CRIMSON_MAX_LAYER_DEPTH + depth) *
+        device_->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+    return handle;
+}
+
+D3D12_CPU_DESCRIPTOR_HANDLE GpuDraw12::FilterRtv(unsigned slot, unsigned depth, unsigned which) const noexcept {
+    auto handle = layerRtvs_->GetCPUDescriptorHandleForHeapStart();
+    handle.ptr += size_t(FilterRtvIndex(slot, depth, which)) *
+        device_->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+    return handle;
+}
+
+D3D12_GPU_DESCRIPTOR_HANDLE GpuDraw12::SrvTable(unsigned index) const noexcept {
+    auto handle = descriptors_->GetGPUDescriptorHandleForHeapStart();
+    handle.ptr += size_t(index) * descriptorSize_;
+    return handle;
+}
+
+bool GpuDraw12::EnsureFilterTarget(Frame& frame, unsigned slot, unsigned depth, unsigned which, unsigned width,
+                                   unsigned height) {
+    if (slot >= frames_.size() || depth >= CRIMSON_MAX_LAYER_DEPTH || which > 1 || !width || !height) return false;
+    auto& targets = frame.filterTargets[which];
+    if (targets.size() < CRIMSON_MAX_LAYER_DEPTH) targets.resize(CRIMSON_MAX_LAYER_DEPTH);
+    auto& target = targets[depth];
+    if (target.texture && target.width == width && target.height == height) return true;
+    target = {};
+    D3D12_HEAP_PROPERTIES heap{};
+    heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+    heap.CreationNodeMask = heap.VisibleNodeMask = 1;
+    D3D12_RESOURCE_DESC description{};
+    description.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    description.Width = width;
+    description.Height = height;
+    description.DepthOrArraySize = 1;
+    description.MipLevels = 1;
+    description.Format = targetFormat_;
+    description.SampleDesc.Count = 1;
+    description.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+    const D3D12_CLEAR_VALUE clear{targetFormat_, {0, 0, 0, 0}};
+    if (FAILED(device_->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &description,
+        D3D12_RESOURCE_STATE_RENDER_TARGET, &clear, IID_PPV_ARGS(&target.texture)))) return false;
+    target.width = width;
+    target.height = height;
+    target.state = D3D12_RESOURCE_STATE_RENDER_TARGET;
+    D3D12_SHADER_RESOURCE_VIEW_DESC view{};
+    view.Format = targetFormat_;
+    view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+    view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    view.Texture2D.MipLevels = 1;
+    auto srv = descriptors_->GetCPUDescriptorHandleForHeapStart();
+    srv.ptr += size_t(FilterSrvIndex(slot, depth, which)) * descriptorSize_;
+    device_->CreateShaderResourceView(target.texture.Get(), &view, srv);
+    device_->CreateRenderTargetView(target.texture.Get(), nullptr, FilterRtv(slot, depth, which));
+    return true;
+}
+
+void GpuDraw12::FilterPass(ID3D12GraphicsCommandList* list, D3D12_CPU_DESCRIPTOR_HANDLE rtv, unsigned srvIndex,
+                           const FilterConstants& constants, const RECT& region, bool blend) {
+    list->SetGraphicsRootSignature(filterRoot_.Get());
+    list->SetPipelineState(filterPipelines_[blend ? 1 : 0].Get());
+    list->SetGraphicsRoot32BitConstants(0, sizeof(FilterConstants) / 4, &constants, 0);
+    list->SetGraphicsRootDescriptorTable(1, SrvTable(srvIndex));
+    const D3D12_VIEWPORT viewport{static_cast<float>(region.left), static_cast<float>(region.top),
+        static_cast<float>(region.right - region.left), static_cast<float>(region.bottom - region.top), 0.f, 1.f};
+    list->RSSetViewports(1, &viewport);
+    list->RSSetScissorRects(1, &region);
+    list->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
+    list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    list->DrawInstanced(3, 1, 0, 0);
+}
+
+// 层的滤镜链：与 D3D11 同一套次序与同一份常量，因此两个后端产出同样的像素。
+// 每一遍之前把读的一侧切到采样状态、写的一侧切到渲染目标状态；离开函数时层表面回到渲染目标状态，
+// 让调用方随后那次渲染目标到采样状态的迁移始终成立。
+// A layer's filter chain: the same order and the same constants as D3D11, so both backends produce the same
+// pixels. Before every pass the read side becomes a sampled resource and the write side a render target; on
+// return the layer surface is back in the render target state so the caller's following transition to a
+// sampled resource always holds.
+bool GpuDraw12::ApplyLayerFilters(ID3D12GraphicsCommandList* list, Frame& frame, unsigned slot, unsigned depth,
+                                  const GpuDrawBatch::LayerOperation& layer, unsigned width, unsigned height,
+                                  D3D12_CPU_DESCRIPTOR_HANDLE destination) {
+    if (!list || !layer.layer.filter_count || depth >= CRIMSON_MAX_LAYER_DEPTH) return true;
+    const unsigned total = layer.layer.filter_count < layer.filters.size()
+        ? layer.layer.filter_count : static_cast<unsigned>(layer.filters.size());
+    if (!total || frame.filterTargets[0].size() < CRIMSON_MAX_LAYER_DEPTH ||
+        !frame.layerTargets[depth].texture) return true;
+    if (!EnsureFilterTarget(frame, slot, depth, 0, width, height) ||
+        !EnsureFilterTarget(frame, slot, depth, 1, width, height)) return false;
+    auto& content = frame.layerTargets[depth];
+    auto& scratch0 = frame.filterTargets[0][depth];
+    auto& scratch1 = frame.filterTargets[1][depth];
+    float sigma = 0.f, offsetX = 0.f, offsetY = 0.f;
+    unsigned taps = 0;
+    for (unsigned i = 0; i < total; ++i) {
+        const auto& filter = layer.filters[i];
+        if (filter.kind == CRIMSON_LAYER_BLUR || filter.kind == CRIMSON_LAYER_SHADOW) {
+            sigma = (std::max)(sigma, filter.radius * 0.5f);
+            const float quality = std::clamp(filter.quality, 0.f, 1.f);
+            taps = (std::max)(taps, (std::min)(2u + static_cast<unsigned>(std::lround(quality * 10.f)), 16u));
+        }
+        if (filter.kind == CRIMSON_LAYER_SHADOW) {
+            offsetX = (std::max)(offsetX, std::fabs(filter.offset[0]));
+            offsetY = (std::max)(offsetY, std::fabs(filter.offset[1]));
+        }
+    }
+    const float left = (std::max)(layer.layer.left - (3.f * sigma + offsetX + 1.f), 0.f);
+    const float top = (std::max)(layer.layer.top - (3.f * sigma + offsetY + 1.f), 0.f);
+    const float right = (std::min)(layer.layer.right + 3.f * sigma + offsetX + 1.f, float(width));
+    const float bottom = (std::min)(layer.layer.bottom + 3.f * sigma + offsetY + 1.f, float(height));
+    if (right <= left || bottom <= top) return true;
+    const RECT region{static_cast<LONG>(std::floor(left)), static_cast<LONG>(std::floor(top)),
+        static_cast<LONG>(std::ceil(right)), static_cast<LONG>(std::ceil(bottom))};
+    FilterConstants constants{};
+    constants.dst[0] = constants.src[0] = float(region.left);
+    constants.dst[1] = constants.src[1] = float(region.top);
+    constants.dst[2] = constants.src[2] = float(region.right - region.left);
+    constants.dst[3] = constants.src[3] = float(region.bottom - region.top);
+    constants.size[0] = constants.size[2] = float(width);
+    constants.size[1] = constants.size[3] = float(height);
+    constants.params[1] = float(taps);
+    constants.params[2] = sigma;
+    const auto sampled = [&](Frame::LayerTarget& target) {
+        if (target.state == D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE) return;
+        Transition(list, target.texture.Get(), target.state, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        target.state = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+    };
+    const auto target = [&](Frame::LayerTarget& surface) {
+        if (surface.state == D3D12_RESOURCE_STATE_RENDER_TARGET) return;
+        Transition(list, surface.texture.Get(), surface.state, D3D12_RESOURCE_STATE_RENDER_TARGET);
+        surface.state = D3D12_RESOURCE_STATE_RENDER_TARGET;
+    };
+    const unsigned contentSrv = LayerSrvIndex(slot, depth);
+    const unsigned scratch0Srv = FilterSrvIndex(slot, depth, 0);
+    const unsigned scratch1Srv = FilterSrvIndex(slot, depth, 1);
+    // 两遍可分离模糊：水平进暂存 0，垂直写出到调用方指定的表面。
+    // Two separable passes: horizontal into scratch 0 and vertical into the caller's surface.
+    const auto blurInto = [&](D3D12_CPU_DESCRIPTOR_HANDLE finalRtv, Frame::LayerTarget& finalSurface) {
+        FilterConstants horizontal = constants;
+        horizontal.dir[0] = 1.f;
+        horizontal.dir[1] = 0.f;
+        sampled(content);
+        target(scratch0);
+        FilterPass(list, FilterRtv(slot, depth, 0), contentSrv, horizontal, region, false);
+        FilterConstants vertical = constants;
+        vertical.dir[0] = 0.f;
+        vertical.dir[1] = 1.f;
+        sampled(scratch0);
+        target(finalSurface);
+        FilterPass(list, finalRtv, scratch0Srv, vertical, region, false);
+    };
+    // 一条颜色矩阵通行：分级进暂存 0，再原样拷回层表面。
+    // One colour-matrix pass: grade into scratch 0 and copy back into the layer surface.
+    const auto gradeInto = [&](const float* matrix) {
+        FilterConstants graded = constants;
+        graded.params[0] = float(static_cast<unsigned>(FilterMode::Grade));
+        for (unsigned row = 0; row < 5; ++row)
+            for (unsigned column = 0; column < 4; ++column) graded.matrix[row][column] = matrix[row * 4 + column];
+        sampled(content);
+        target(scratch0);
+        FilterPass(list, FilterRtv(slot, depth, 0), contentSrv, graded, region, false);
+        FilterConstants copy = constants;
+        copy.params[0] = float(static_cast<unsigned>(FilterMode::Grade));
+        for (unsigned i = 0; i < 4; ++i) copy.matrix[i][i] = 1.f;
+        sampled(scratch0);
+        target(content);
+        FilterPass(list, LayerRtv(slot, depth), scratch0Srv, copy, region, false);
+    };
+    for (unsigned i = 0; i < total; ++i) {
+        const auto& filter = layer.filters[i];
+        if (filter.kind == CRIMSON_LAYER_BLUR) {
+            if (sigma <= 0.01f) continue;
+            blurInto(LayerRtv(slot, depth), content);
+        } else if (filter.kind == CRIMSON_LAYER_SHADOW) {
+            if (sigma <= 0.01f) continue;
+            blurInto(FilterRtv(slot, depth, 1), scratch1);
+            FilterConstants shadow = constants;
+            shadow.params[0] = float(static_cast<unsigned>(FilterMode::Shadow));
+            shadow.offset[0] = filter.offset[0];
+            shadow.offset[1] = filter.offset[1];
+            const float alpha = std::clamp(filter.color.a * (1.f + filter.spread), 0.f, 1.f);
+            shadow.tint[0] = filter.color.r;
+            shadow.tint[1] = filter.color.g;
+            shadow.tint[2] = filter.color.b;
+            shadow.tint[3] = alpha;
+            sampled(scratch1);
+            FilterPass(list, destination, scratch1Srv, shadow, region, true);
+        } else if (filter.kind == CRIMSON_LAYER_COLOR_MATRIX) {
+            gradeInto(filter.matrix);
+        } else if (filter.kind == CRIMSON_LAYER_TINT) {
+            float tint[20]{};
+            tint[0] = filter.color.r;
+            tint[5] = filter.color.g;
+            tint[10] = filter.color.b;
+            tint[15] = filter.color.a;
+            gradeInto(tint);
+        }
+    }
+    // 离开时层表面必须是渲染目标状态，调用方随后的迁移才成立。
+    // The layer surface must leave in the render target state for the caller's following transition to hold.
+    target(content);
     return true;
 }
 
@@ -2095,6 +2687,10 @@ bool GpuDraw12::Record(ID3D12GraphicsCommandList* list, unsigned slot, D3D12_CPU
             list->ClearRenderTargetView(rtv, clear, 0, nullptr);
             if (!renderSegment(op + 1, layer.endOperationIndex, layer.instanceIndex,
                                layer.endInstanceIndex, rtv, depth + 1)) return false;
+            // 内容画完、合成之前跑滤镜链；投影写进父目标，因此位于随后的合成之下。
+            // The filter chain runs after the content and before the composite; the shadow writes into the
+            // parent target and therefore sits beneath the later composite.
+            if (!ApplyLayerFilters(list, frame, slot, depth, layer, width, height, destination)) return false;
             Transition(list, frame.layerTargets[depth].texture.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET,
                        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
             frame.layerTargets[depth].state = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;

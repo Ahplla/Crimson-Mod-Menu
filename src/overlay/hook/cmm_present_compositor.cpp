@@ -987,7 +987,16 @@ bool PresentBackend::SubmitD3D12(IDXGISwapChain* swapChain, ID3D12CommandQueue* 
         } else {
             barrier(backBuffer, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET);
         }
+        // 提交审计：本帧到底画了没有内容。现在路径从不清屏，因此"清干净了却没画"
+        // 这种情况只能出现在透明合成面的擦除请求上，审计会把它记下来。
+        // Submit audit: whether this frame drew any content. The present path never clears, so a "cleared but nothing
+        // drawn" frame can only come from an explicit erase request on the transparent composition surface, which the
+        // audit records.
+        const bool hasInstances = !nativeBatch->Instances().empty();
+        ++m_audit.frames;
+        if (hasInstances) ++m_audit.drawnFrames; else ++m_audit.emptyFrames;
         if (clearTarget) {
+            if (!hasInstances) ++m_audit.clearedWithoutInstances;
             constexpr float transparent[4]{};
             list->ClearRenderTargetView(rtv, transparent, 0, nullptr);
         }
@@ -1129,6 +1138,10 @@ bool PresentBackend::SubmitD3D11(IDXGISwapChain* swapChain, const rendering::Gpu
         // The game-frame copy is recorded before the menu draw: the same recording copies the whole frame first,
         // so this frame's back buffer is captured with no latency.
         if (m_copyGameFrame && m_gameFrameTexture11) m_d3d11DrawCtx->CopyResource(m_gameFrameTexture11, bb);
+        // D3D11 路径从不清屏，因此只需记录本帧是否真的画了实例。
+        // The D3D11 path never clears, so the audit only records whether this frame really drew instances.
+        ++m_audit.frames;
+        if (!nativeBatch->Instances().empty()) ++m_audit.drawnFrames; else ++m_audit.emptyFrames;
         const float white = m_colorMode > .5f ? m_sdrWhiteNits.load() : 0.f;
         if (!m_nativeDraw11.Record(m_d3d11DrawCtx, rtv, m_width, m_height, *nativeBatch, white)) {
             rtv->Release();
@@ -1217,21 +1230,31 @@ bool PresentBackend::EnsureOverlayPipeline(HMODULE selfModule) {
     const bool drawReady = [this] {
         return m_isD3D12 ? m_nativeDraw12.Ready() : m_nativeDraw11.Ready();
     }();
-    if (m_overlayPipelineAttempted) return drawReady;
-    m_overlayPipelineAttempted = true;
+    if (drawReady) {
+        m_overlayPipelineWarned = false;
+        return true;
+    }
     // 渲染器门面每次绑定只初始化一次；绘制目标改为逐帧传入，不再持有 Direct2D 目标与 DirectWrite 工厂。
     // The renderer facade is initialized once per binding; the drawing target now arrives per frame instead of
     // being a Direct2D target plus DirectWrite factory owned by the backend.
-    (void)OverlayRenderer::Instance().Initialize(selfModule);
-    // 紧凑性能叠加层可能已经先建好绘制对象，此时直接复用
-    // The compact performance overlay may have created the draw objects first, in which case they are reused
-    if (drawReady) return true;
+    if (!m_overlayPipelineAttempted) {
+        m_overlayPipelineAttempted = true;
+        (void)OverlayRenderer::Instance().Initialize(selfModule);
+    }
+    // 初始化失败不锁定：下一帧继续重试。
+    // 否则一次瞬时失败（刚重定、刚恢复窗口那一帧最容易发生）会让叠加层一直消失到下一次重绑。
+    // A failed initialization is not latched: the next frame retries. Otherwise one transient failure (most likely
+    // on the frame right after a rebind or a window restore) would keep the overlay off screen until the next rebind.
     const bool ready = m_isD3D12 ? m_nativeDraw12.Initialize(m_d3d12Device, m_format, kFrameSlots)
                                  : m_nativeDraw11.Initialize(m_d3d11Device);
     if (!ready) {
-        LogWarn("Native overlay drawing unavailable (D3D%d); overlay frame dropped", m_isD3D12 ? 12 : 11);
+        if (!m_overlayPipelineWarned) {
+            m_overlayPipelineWarned = true;
+            LogWarn("Native overlay drawing unavailable (D3D%d); retrying next frame", m_isD3D12 ? 12 : 11);
+        }
         return false;
     }
+    m_overlayPipelineWarned = false;
     LogInfo("Native overlay drawing ready (D3D%d)", m_isD3D12 ? 12 : 11);
     return true;
 }
@@ -1244,10 +1267,6 @@ PresentBackend::FrameResult PresentBackend::RenderOverlayOnly(
     FrameResult res{};
     if (!m_bound || !renderCb || m_width == 0 || m_height == 0 || IsGpuSubmitFailed()) return res;
 
-    // 先作废上一帧的批次：本帧录制失败或菜单关闭时，呈现线程不会重画上一帧的实例
-    // Retire the previous frame's batch first: when this frame records nothing or the menu closes, the present
-    // thread never redraws the previous frame's instances
-    m_overlayBatchPending = false;
     m_copyGameFrame = false;
 
     // 字体按游戏字体策略取当前语言的回退栈，第一个字面用于度量
@@ -1256,6 +1275,23 @@ PresentBackend::FrameResult PresentBackend::RenderOverlayOnly(
         cmm::FontStackCache::Instance().Get(cmm::I18nManager::Instance().GetActiveLanguage());
     if (!fonts || fonts->Size() == 0) return res;
     if (!EnsureOverlayPipeline(selfModule)) return res;
+#ifdef CMM_UNIT_TESTS
+    // 仅测试：注入一次“回调之前的录制失败”，用来验证上一帧内容保底。
+    // Test only: inject one pre-callback record failure to verify the retained-content fallback.
+    if (m_testRecordFailure) {
+        m_testRecordFailure = false;
+        return res;
+    }
+#endif
+
+    // 只有到这里本帧才一定会重新录制，因此到这一刻才作废上一帧的批次：
+    // 字体栈尚未就绪或绘制对象初始化失败时保留上一帧内容，呈现线程照旧提交它，
+    // 屏幕保住叠加层而不是整帧丢失（菜单关闭时回调仍会执行，批次按本帧内容重新录制）。
+    // Only from here is this frame certain to record, so only now is the previous frame's batch retired: while the
+    // font stack is not ready or the draw objects fail to initialize, the previous content is kept and the present
+    // thread still submits it, so the overlay stays on screen instead of vanishing for the frame (when the menu
+    // closes the callback still runs and re-records the batch for this frame).
+    m_overlayBatchPending = false;
 
     // 游戏画面副本：上一帧解析器声明的需求决定本帧是否拷贝，决策不扫描层表、也不给本帧增加延迟；
     // 副本在提交时先于菜单绘制录制，因此它就是本帧内容（拷完再画，没有延迟，也绝不回读 CPU）。
@@ -1339,7 +1375,10 @@ bool PresentBackend::SubmitNativeHud(IDXGISwapChain* swapChain, ID3D12CommandQue
     const bool measure = Diagnostics::Instance().Enabled() && QueryPerformanceFrequency(&frequency) &&
                          frequency.QuadPart > 0 && QueryPerformanceCounter(&start);
     auto* font = ui::GetCompactHudFont();
-    if (!font && !clearTarget) return true;
+    // 字体尚未就绪时本帧没有可画的内容：如实报告“没有提交”，而不是声称已提交却什么都没画。
+    // With no font there is nothing to draw this frame: report "nothing submitted" honestly instead of claiming a
+    // submission that drew nothing.
+    if (!font && !clearTarget) return false;
     if (!m_nativeHudAttempted) {
         m_nativeHudAttempted = true;
         const bool ready = m_isD3D12 ? m_nativeDraw12.Initialize(m_d3d12Device, m_format, kFrameSlots)
@@ -1358,7 +1397,7 @@ bool PresentBackend::SubmitNativeHud(IDXGISwapChain* swapChain, ID3D12CommandQue
         ui::RenderCompactPerformanceOverlay(api, static_cast<float>(m_width), static_cast<float>(m_height), font);
     }
     if (!m_nativeHudBatch.AcceptedAll()) return false;
-    if (m_nativeHudBatch.Instances().empty() && !clearTarget) return true;
+    if (m_nativeHudBatch.Instances().empty() && !clearTarget) return false;
     const bool submitted = m_isD3D12 ? SubmitD3D12(swapChain, queue, &m_nativeHudBatch, clearTarget)
                                      : SubmitD3D11(swapChain, &m_nativeHudBatch);
     if (submitted && measure) {
@@ -1390,15 +1429,30 @@ PresentBackend::FrameResult PresentBackend::RenderAndSubmit(
         res.submitted = true;
         return res;
     }
-    if (nativeHudOnlyFrame && m_colorMode < 1.5f && SubmitNativeHud(swapChain, perFrameQueue)) {
+    if (nativeHudOnlyFrame && m_colorMode < 1.5f) {
+        // 只有紧凑性能叠加层需要绘制：真的画上去了才算已提交，字体未就绪时不谎报。
+        // Only the compact performance overlay wants to draw: report submitted only when it really drew, and never
+        // claim a submission while the font is not ready.
         res.keepOpen = true;
-        res.submitted = true;
+        res.submitted = SubmitNativeHud(swapChain, perFrameQueue);
         return res;
     }
     res = RenderOverlayOnly(selfModule, renderCb);
-    if (!res.keepOpen || res.recreateTarget || !res.submitted) {
+    if (!res.keepOpen || res.recreateTarget) {
         res.submitted = false;
         return res;
+    }
+    if (!res.submitted) {
+        // 本帧没有录制成功，但上一帧的内容还在：照样把它画上去，屏幕保住叠加层而不是整帧消失。
+        // 代价：这几帧的界面是冻结的，动画不前进；没有任何可复用内容时才真的丢帧。
+        // This frame recorded nothing, but the previous content is still retained: draw it anyway so the screen keeps
+        // the overlay instead of losing it. The price is that the UI is frozen on those frames and animations do not
+        // advance; only when nothing is retained at all does the frame really go out without the overlay.
+        if (!m_overlayBatchPending || m_overlayBatch.Instances().empty()) {
+            res.submitted = false;
+            return res;
+        }
+        ++m_audit.retainedFrames;
     }
 
     // 叠加层内容就在刚录制好的批次里，原生绘制路径直接提交它（不再有可合成的叠加层纹理）

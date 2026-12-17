@@ -1,6 +1,6 @@
 # Text Drawing and Editors
 
-Use submit_draw_commands for labels and informational text. Use a text editor for selectable, editable content within a custom menu page or row. A 1.1.0 integration reaches the same commands through draw_text_utf8, draw_text_wide or crimson::Client::DrawOverlayText, which are deprecated but still callable.
+Use submit_draw_commands for labels and informational text. Use a text editor for selectable, editable content within a custom menu page or row. The 1.1.0 spelling crimson::Client::DrawOverlayText still compiles and forwards to a text command, while the raw draw_text_utf8 and draw_text_wide slots are retired stubs that return zero, so only the wrapper is a usable 1.1.0 route today.
 
 ## Text drawing
 

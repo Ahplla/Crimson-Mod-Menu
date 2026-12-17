@@ -168,6 +168,24 @@ public:
     // accessor keeps an empty handle.
     bool SupportsGameFrameCapture() const noexcept;
 
+    // 提交审计：逐帧记录提交是否真的画了内容。回归测试据此断言没有绘制内容的帧既不清屏也不空提交。
+    // Submit audit: records per frame whether the submission really drew content. The regression test asserts from it
+    // that a frame without drawn content neither clears the target nor submits empty.
+    struct SubmitAudit {
+        unsigned frames = 0;                   // 走到提交的帧数 / frames reaching submission
+        unsigned drawnFrames = 0;              // 真正画上实例的帧数 / frames that drew instances
+        unsigned emptyFrames = 0;              // 没有任何实例的帧数 / frames submitted without instances
+        unsigned clearedWithoutInstances = 0;  // 清屏却没有实例的帧数 / frames cleared without instances
+        unsigned retainedFrames = 0;           // 录制失败、复用上一帧内容的帧数 / frames that reused the previous content
+    };
+#ifdef CMM_UNIT_TESTS
+    SubmitAudit AuditSnapshot() const noexcept { return m_audit; }
+    void ResetAudit() noexcept { m_audit = {}; }
+    // 仅测试：让下一次录制在调用回调之前失败，用来验证“上一帧内容保底”。
+    // Test only: make the next record fail before the callback runs, to verify the retained-content fallback.
+    void SimulateRecordFailureOnce() noexcept { m_testRecordFailure = true; }
+#endif
+
     bool IsBound() const noexcept { return m_bound; }
     bool RefreshBoundColorSpace(std::uintptr_t chainIdentity, DXGI_COLOR_SPACE_TYPE color, bool supported);
     bool IsD3D12() const noexcept { return m_isD3D12; }
@@ -330,6 +348,15 @@ private:
     ID3D11Texture2D*          m_gameFrameTexture11 = nullptr;
     bool                      m_gameFrameDemand = false;
     bool                      m_copyGameFrame = false;
+    // 提交审计（回归测试读取）；与仅测试使用的录制失败注入。
+    // The submit audit (read by the regression test) and the test-only record-failure injection.
+    SubmitAudit               m_audit;
+    // 绘制对象初始化失败后只记一次日志，成功时复位。
+    // A failed draw-object initialization logs once per failure streak and resets on success.
+    bool                      m_overlayPipelineWarned = false;
+#ifdef CMM_UNIT_TESTS
+    bool                      m_testRecordFailure = false;
+#endif
 };
 
 } // namespace cmm::hook

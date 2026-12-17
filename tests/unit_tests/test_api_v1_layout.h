@@ -273,12 +273,25 @@ static_assert(CRIMSON_EDITOR_COMMITTED == 2);
 static_assert(CRIMSON_EDITOR_CANCELLED == 4);
 static_assert(CRIMSON_EDITOR_FOCUSED == 8);
 
-// 当前 v1 的 Win64 布局；新增成员追加到表尾并保留既有前缀。
-// Current v1 Win64 layout; append members at the tail and preserve existing prefixes.
-static_assert(sizeof(CrimsonModMenuApiV1) == 1072);
+// 当前 v1 的 Win64 布局。表尾追加成员不会移动任何既有偏移，因此下面的早期、中部与末段偏移都是稳定契约；
+// 会增长的只有总大小，每次表尾追加后要同步这里的 sizeof 与新成员的偏移。
+// Current v1 Win64 layout. Appending at the tail never moves an existing offset, so the early, middle and
+// late offsets below are the stable contract; only the total size grows, and every tail append updates the
+// sizeof here together with the new member's offset.
+static_assert(offsetof(CrimsonModMenuApiV1, api_version) == 0);
+static_assert(offsetof(CrimsonModMenuApiV1, register_mod) == 8);
+static_assert(sizeof(CrimsonModMenuApiV1) == 1088);
+static_assert(offsetof(CrimsonModMenuApiV1, get_overlay_backend) == 960);
 static_assert(offsetof(CrimsonModMenuApiV1, submit_draw_commands) == 1032);
 static_assert(offsetof(CrimsonModMenuApiV1, set_draw_layer) == 1056);
 static_assert(offsetof(CrimsonModMenuApiV1, measure_text) == 1064);
+// 末个成员决定总大小：任何新的表尾追加都会让这条断言失败，从而要求同时更新上面的 sizeof。
+// The last member decides the total size: any new tail append fails this assertion and so forces the
+// sizeof above to be updated with it.
+static_assert(offsetof(CrimsonModMenuApiV1, create_image) == 1072);
+static_assert(offsetof(CrimsonModMenuApiV1, destroy_image) == 1080);
+static_assert(offsetof(CrimsonModMenuApiV1, destroy_image) + sizeof(CrimsonModMenuApiV1::destroy_image) ==
+              sizeof(CrimsonModMenuApiV1));
 static_assert(offsetof(CrimsonModMenuApiV1, scroll_tab) == 472);
 static_assert(offsetof(CrimsonModMenuApiV1, get_tab_scroll) == 480);
 static_assert(offsetof(CrimsonModMenuApiV1, configure_mod_log) == 488);

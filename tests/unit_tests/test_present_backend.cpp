@@ -333,3 +333,184 @@ static int TestQueueSwitch(cmm::hook::PresentBackend& backend, IDXGISwapChain* c
     std::printf("[PASS] TestQueueSwitch\n");
     return 0;
 }
+
+namespace {
+
+// 把当前后台缓冲拷进回读堆并检查整屏像素，用来判断“这一帧到达屏幕时长什么样”。
+// Copy the current back buffer into a readback heap and check every pixel: this is what the frame shows when it reaches
+// the screen.
+bool BackBufferFilled(ID3D12Device* device, ID3D12CommandQueue* queue, IDXGISwapChain* chain,
+                      BYTE wantB, BYTE wantG, BYTE wantR) {
+    ComPtr<IDXGISwapChain3> chain3;
+    if (FAILED(chain->QueryInterface(IID_PPV_ARGS(&chain3))) || !chain3) return false;
+    ComPtr<ID3D12Resource> buffer, readback;
+    if (FAILED(chain->GetBuffer(chain3->GetCurrentBackBufferIndex(), IID_PPV_ARGS(&buffer)))) return false;
+    const auto desc = buffer->GetDesc();
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT layout{};
+    UINT64 bytes = 0;
+    device->GetCopyableFootprints(&desc, 0, 1, 0, &layout, nullptr, nullptr, &bytes);
+    D3D12_HEAP_PROPERTIES heap{};
+    heap.Type = D3D12_HEAP_TYPE_READBACK;
+    D3D12_RESOURCE_DESC staging{};
+    staging.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    staging.Width = bytes;
+    staging.Height = staging.DepthOrArraySize = staging.MipLevels = staging.SampleDesc.Count = 1;
+    staging.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &staging,
+            D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&readback)))) return false;
+    ComPtr<ID3D12CommandAllocator> allocator;
+    ComPtr<ID3D12GraphicsCommandList> list;
+    if (FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocator)))) return false;
+    if (FAILED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.Get(), nullptr,
+            IID_PPV_ARGS(&list)))) return false;
+    D3D12_RESOURCE_BARRIER barrier{};
+    barrier.Transition = { buffer.Get(), 0, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_SOURCE };
+    list->ResourceBarrier(1, &barrier);
+    D3D12_TEXTURE_COPY_LOCATION dst{}, src{};
+    dst.pResource = readback.Get();
+    dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+    dst.PlacedFootprint = layout;
+    src.pResource = buffer.Get();
+    src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+    std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
+    list->ResourceBarrier(1, &barrier);
+    if (FAILED(list->Close())) return false;
+    ID3D12CommandList* copies[] = { list.Get() };
+    queue->ExecuteCommandLists(1, copies);
+    if (!WaitQueueIdle(device, queue)) return false;
+    void* mapped = nullptr;
+    if (FAILED(readback->Map(0, nullptr, &mapped))) return false;
+    bool filled = true;
+    for (UINT y = 0; y < desc.Height && filled; ++y) {
+        const auto* row = static_cast<const BYTE*>(mapped) + layout.Offset + y * layout.Footprint.RowPitch;
+        for (UINT x = 0; x < desc.Width; ++x) {
+            const auto* pixel = row + x * 4;
+            if (pixel[0] != wantB || pixel[1] != wantG || pixel[2] != wantR) {
+                std::fprintf(stderr, "overlay pixel (%u,%u) expected %u,%u,%u got %u,%u,%u\n",
+                    x, y, wantB, wantG, wantR, pixel[0], pixel[1], pixel[2]);
+                filled = false;
+                break;
+            }
+        }
+    }
+    D3D12_RANGE noWrites{};
+    readback->Unmap(0, &noWrites);
+    return filled;
+}
+
+}
+
+// 前后台切换会在两帧之间发生重绑或改尺寸。本回归测试不需要真实窗口就模拟这段序列，断言：
+// 变化后的那一帧仍然带着叠加层实例，并且没有任何到达屏幕的帧是“清了屏却没有实例”。
+// A foreground/background switch rebinds or resizes between two frames. This regression simulates that sequence without a
+// real window and asserts that the frame after the change still carries overlay instances and that no frame reaching the
+// screen clears the target with an empty batch.
+int TestPresentOverlaySurvivesRebind() {
+    ComPtr<IDXGIFactory4> factory;
+    ComPtr<IDXGIAdapter> warp;
+    ComPtr<ID3D12Device> device;
+    ComPtr<ID3D12CommandQueue> queue;
+    if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))) ||
+        FAILED(factory->EnumWarpAdapter(IID_PPV_ARGS(&warp))) ||
+        FAILED(D3D12CreateDevice(warp.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device)))) {
+        std::printf("[SKIP] present overlay rebind: no D3D12 WARP device\n");
+        return 0;
+    }
+    D3D12_COMMAND_QUEUE_DESC queueDesc{};
+    queueDesc.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+    BACKEND_EXPECT(SUCCEEDED(device->CreateCommandQueue(&queueDesc, IID_PPV_ARGS(&queue))));
+
+    WNDCLASSW windowClass{};
+    windowClass.lpfnWndProc = DefWindowProcW;
+    windowClass.hInstance = GetModuleHandleW(nullptr);
+    windowClass.lpszClassName = L"CmmPresentOverlayRebindTest";
+    RegisterClassW(&windowClass);
+    const HWND hwnd = CreateWindowExW(0, windowClass.lpszClassName, L"", WS_OVERLAPPEDWINDOW, 0, 0, 64, 48,
+                                      nullptr, nullptr, windowClass.hInstance, nullptr);
+    BACKEND_EXPECT(hwnd != nullptr);
+    struct WindowScope { HWND h; ~WindowScope() { DestroyWindow(h); } } windowScope{hwnd};
+
+    ComPtr<IDXGISwapChain> chain;
+    if (FAILED(CreateChain(factory.Get(), queue.Get(), hwnd, &chain)) || !chain) {
+        std::printf("[SKIP] present overlay rebind: swap chain creation unavailable\n");
+        return 0;
+    }
+
+    // 菜单画一整屏不透明白色：整屏像素就是“叠加层占了这一帧”的证据（清屏不会写穿到后台缓冲，只有填充矩形会）。
+    // The menu paints a full-screen opaque white fill, so the whole buffer proves the overlay owns this frame (a clear
+    // does not write through to the back buffer, only a filled rectangle does).
+    const cmm::hook::PresentRenderCallback paintWhite = [](cmm::gfx::Surface* target, float w, float h) {
+        cmm::gfx::Brush* raw = nullptr;
+        if (!target->CreateSolidColorBrush(cmm::gfx::MakeColor(1, 1, 1, 1), &raw)) return false;
+        cmm::gfx::BrushHolder brush(raw);
+        target->FillRectangle(cmm::gfx::MakeRect(0, 0, w, h), brush.get());
+        return true;
+    };
+    // 仅作探针：保底帧不得重新录制，所以这个红色回调一次都不该跑。
+    // A probe only: the retained frame must not re-record, so this red callback must never run.
+    const cmm::hook::PresentRenderCallback paintRed = [](cmm::gfx::Surface* target, float w, float h) {
+        cmm::gfx::Brush* raw = nullptr;
+        if (!target->CreateSolidColorBrush(cmm::gfx::MakeColor(1, 0, 0, 1), &raw)) return false;
+        cmm::gfx::BrushHolder brush(raw);
+        target->FillRectangle(cmm::gfx::MakeRect(0, 0, w, h), brush.get());
+        return true;
+    };
+
+    const HMODULE self = GetModuleHandleW(nullptr);
+    cmm::hook::PresentBackend backend;
+    backend.ResetAudit();
+
+    // 1. 第一帧：绘制并呈现，屏幕上确有叠加层。
+    // 1. First frame: draw and present, the overlay really is on screen.
+    queue->AddRef();
+    BACKEND_EXPECT(backend.BindD3D12(chain.Get(), queue.Get(), DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, false));
+    auto frame = backend.RenderAndSubmit(chain.Get(), queue.Get(), self, paintWhite);
+    BACKEND_EXPECT(frame.submitted && frame.keepOpen);
+    BACKEND_EXPECT(BackBufferFilled(device.Get(), queue.Get(), chain.Get(), 255, 255, 255));
+    BACKEND_EXPECT(SUCCEEDED(chain->Present(0, 0)));
+    BACKEND_EXPECT(WaitQueueIdle(device.Get(), queue.Get()));
+
+    // 2. 窗口重新激活：尺寸变化 + 释放 GPU 资源 + 同帧重绑（钩子在 CanSubmitOn 失败时的顺序），
+    //    然后立刻画同一帧：变化后的帧必须真的带上叠加层，而不是被推到下一帧。
+    // 2. The window comes back: a size change, the GPU resources released and a rebind in the same frame (the order the
+    //    hook uses when CanSubmitOn fails), then the same frame draws. The frame after the change must really carry the
+    //    overlay instead of being deferred to the next frame.
+    BACKEND_EXPECT(SUCCEEDED(chain->ResizeBuffers(0, 96, 72, DXGI_FORMAT_UNKNOWN, 0)));
+    BACKEND_EXPECT(backend.TryReleaseGpuResourcesWithoutWait());
+    queue->AddRef();
+    BACKEND_EXPECT(backend.BindD3D12(chain.Get(), queue.Get(), DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, false));
+    BACKEND_EXPECT(backend.GetWidth() == 96 && backend.GetHeight() == 72);
+    frame = backend.RenderAndSubmit(chain.Get(), queue.Get(), self, paintWhite);
+    BACKEND_EXPECT(frame.submitted && !frame.swapChainChanged);
+    BACKEND_EXPECT(BackBufferFilled(device.Get(), queue.Get(), chain.Get(), 255, 255, 255));
+    BACKEND_EXPECT(SUCCEEDED(chain->Present(0, 0)));
+    BACKEND_EXPECT(WaitQueueIdle(device.Get(), queue.Get()));
+
+    // 3. 审计：两帧都真的画了实例，没有空提交，也没有“清了屏却没有实例”的帧。
+    // 3. Audit: both frames really drew instances, with no empty submission and no frame that cleared without instances.
+    auto audit = backend.AuditSnapshot();
+    BACKEND_EXPECT(audit.frames >= 2 && audit.drawnFrames >= 2);
+    BACKEND_EXPECT(audit.emptyFrames == 0);
+    BACKEND_EXPECT(audit.clearedWithoutInstances == 0);
+    BACKEND_EXPECT(audit.retainedFrames == 0);
+
+    // 4. 恢复后的某一帧录制失败（字体栈或绘制对象还没就绪）：屏幕必须保住上一帧的叠加层，
+    //    而不是清空后什么都不画。红色回调一次都不应该跑，像素仍是白色。
+    // 4. A frame after the restore fails to record (font stack or draw objects not ready yet): the screen must keep the
+    //    previous overlay instead of clearing and drawing nothing. The red callback must never run; pixels stay white.
+    backend.SimulateRecordFailureOnce();
+    frame = backend.RenderAndSubmit(chain.Get(), queue.Get(), self, paintRed);
+    BACKEND_EXPECT(frame.submitted && frame.keepOpen);
+    audit = backend.AuditSnapshot();
+    BACKEND_EXPECT(audit.retainedFrames == 1);
+    BACKEND_EXPECT(audit.emptyFrames == 0);
+    BACKEND_EXPECT(audit.clearedWithoutInstances == 0);
+    BACKEND_EXPECT(BackBufferFilled(device.Get(), queue.Get(), chain.Get(), 255, 255, 255));
+    BACKEND_EXPECT(SUCCEEDED(chain->Present(0, 0)));
+    BACKEND_EXPECT(WaitQueueIdle(device.Get(), queue.Get()));
+
+    backend.ReleaseAll();
+    std::printf("[PASS] TestPresentOverlaySurvivesRebind\n");
+    return 0;
+}

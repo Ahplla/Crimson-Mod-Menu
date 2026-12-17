@@ -31,6 +31,7 @@
   * [22. Updates](Updates.md)
   * [23. Custom Pages and Rows](Pages.md)
   * [24. Overlays](Overlays.md)
+    * [Drawing API](Drawing-API.md)
   * [25. Text and Editors](Text.md)
   * [26. Fonts](Fonts.md)
   * [27. Audio](Audio.md)
