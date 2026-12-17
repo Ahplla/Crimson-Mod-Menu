@@ -189,13 +189,19 @@ public:
     rendering::TextStyle& Style() noexcept { return style_; }
     // 独立的字体栈用于字体预览等显式选择字体的场景；为空时跟随绘制目标的栈。
     // An explicit font stack serves font previews that choose a face themselves; empty follows the surface stack.
-    void SetFonts(rendering::FontStack* value) noexcept { stack_ = value; }
-    rendering::FontStack* Fonts() const noexcept { return stack_; }
+    // 栈按引用持有：字体缓存失效只让缓存放弃自己那份，样式与已排好的视图仍然安全。
+    // The stack is held by reference: a font-cache invalidation only drops the cache's share, so styles and laid-out
+    // views stay safe.
+    void SetFonts(std::shared_ptr<rendering::FontStack> value) noexcept { stack_ = value; }
+    rendering::FontStack* Fonts() const noexcept { return stack_.get(); }
+    // 栈的共享引用，供排版视图沿用；空表示跟随绘制目标的栈。
+    // The shared stack reference reused by created layouts; empty means the layout follows the surface stack.
+    const std::shared_ptr<rendering::FontStack>& FontsHolder() const noexcept { return stack_; }
 
 private:
     friend class Surface;
     rendering::TextStyle style_{};
-    rendering::FontStack* stack_ = nullptr;
+    std::shared_ptr<rendering::FontStack> stack_;
 };
 
 // 已排版文本；度量与命中测试沿用 TextLayout 的 UTF-16 口径。
@@ -213,12 +219,21 @@ public:
         return layout_.HitTestRange(start, length, out);
     }
     std::uint32_t GetLineCount() const noexcept { return layout_.Metrics().lineCount; }
+    // 排版用的源文本：公共文字命令按字符串重新排版，因此这里留一份。
+    // The source text the layout was built from: a public text command lays the string out again, so it is kept here.
+    const std::wstring& Source() const noexcept { return source_; }
     const rendering::TextLayout& Layout() const noexcept { return layout_; }
 
 private:
     friend class Surface;
     TextLayoutView() = default;
     rendering::TextLayout layout_{};
+    // 排版用的源文本：公共文字命令按字符串重新排版，因此这里留一份。
+    // The source text the layout was built from: a public text command lays the string out again, so it is kept here.
+    std::wstring source_{};
+    // 排版所用的字体栈；视图持有引用，缓存失效后已排好的结果仍能安全绘制。
+    // The font stack the layout was built with; holding it keeps a laid-out view safe after a cache invalidation.
+    std::shared_ptr<rendering::FontStack> stack_;
 };
 
 // 公共命令路径的覆盖统计：一个页面切换到公共命令后，宿主可以逐项报告发出了多少命令、
@@ -244,6 +259,9 @@ struct PublicRouteStats {
     // 文字缺口：公共文字命令自带按行排版，与宿主的排版器不是同一套结果。
     // Text gaps: a public text command lays lines out itself, which is not the host layout's result.
     unsigned gapText = 0;
+    // 已走公共文字命令的条数与文字缺口条数。
+    // How many draws went through the public text command and how many text gaps there were.
+    unsigned texts = 0;
     // 图形缺口：描边宽度为零、圆角超过半宽半高、闭合折线与旋转变换。
     // Shape gaps: a zero stroke width, a radius above half the shorter side, a closed polyline and a rotated
     // transform.
@@ -329,6 +347,12 @@ public:
     // Submit public draw commands: host code that already thinks in public commands takes the same Append, and a
     // test can drive both paths against one batch. The result is the batch's accepted flag, as Append returns it.
     bool Submit(const CrimsonDrawCommand* commands, unsigned count);
+    // 常驻图像提供者：公共命令 CRIMSON_DRAW_IMAGE 只携带身份，批次第一次遇到某个身份时来这里取像素。
+    // 宿主在装好登记表之后调用一次即可，之后每帧的常驻图像命令不再传输像素。
+    // Resident image provider: the public CRIMSON_DRAW_IMAGE command carries an identity only, and the batch asks
+    // here for the pixels the first time it meets one. The host installs it once next to its registry, and resident
+    // image commands stop moving pixels afterwards.
+    void SetImageProvider(rendering::GpuDrawBatch::ImageProvider provider, void* context);
 
     // 公共命令路径：打开后本绘制目标的绘制调用改为发出公共命令，与模组走同一条提交入口与同一份实例列表。
     // 表达不了的调用按缺口计数并回退到私有发射，因此外观不变；统计由调用方持有，便于逐页核对覆盖范围。
@@ -344,6 +368,11 @@ public:
     // route, so a problem reverts the recording style with one call.
     static void SetPublicRouteEnabled(bool enabled) noexcept;
     static bool PublicRouteEnabled() noexcept;
+    // 文字路径开关：打开后文字也走公共文字命令，逐行自行排版；默认关闭，先由测试量出与宿主排版的差。
+    // Text route switch: when open, text also goes through the public text command, which lays lines out itself. It
+    // defaults to off so a test measures the delta against the host layout first.
+    static void SetPublicRouteText(bool enabled) noexcept;
+    static bool PublicRouteText() noexcept;
     // 当前统计；未打开公共命令路径时返回全零的静态对象。
     // The active counters, or a zeroed static object while the public route is closed.
     const PublicRouteStats& RouteStats() const noexcept;
@@ -379,6 +408,15 @@ public:
     // 兼容 Direct2D 的图层调用形状：不透明度取参数，图层句柄可忽略。
     // Compatible with the Direct2D layer call shape: opacity comes from the argument and the handle may be null.
     void PushLayer(float opacity, Layer*) { PushLayer(opacity); }
+    // 后端拿不到滤镜时怎么办，由调用点显式选择，因此没有默认值。
+    // What a backend does when it cannot run the filters, chosen explicitly at the call site, hence no default.
+    enum class LayerFallback { DrawUnfiltered, Skip };
+    // 带滤镜的图层：范围与滤镜一起进入实例批次，模糊、投影与颜色矩阵由记录器执行；不透明度栈的语义与
+    // 无滤镜重载完全一致。
+    // A filtered layer: bounds and filters enter the instance batch together and the recorder runs the blur, the
+    // drop shadow and the colour matrix; the opacity stack keeps exactly the plain overload's behaviour.
+    void PushLayer(const Rect& bounds, float opacity, const CrimsonLayerFilter* filters, unsigned filterCount,
+                   LayerFallback fallback);
     void PopLayer();
 
 private:
@@ -408,6 +446,7 @@ private:
     bool RoutePath(const Point* points, unsigned count, const Color& color, float stroke, bool closed, bool fill);
     // 状态命令：裁剪栈就是公共命令里的裁剪状态，弹栈时恢复上一层。
     // State commands: the clip stack is the public clip state and popping restores the previous level.
+    bool RouteText(const Point& origin, const TextLayoutView* layout, const Color& color, int decoration);
     bool RoutePushClip(const Rect& rect);
     bool RoutePushEllipseClip(const Rect& rect);
     void RoutePopClip();
@@ -422,6 +461,13 @@ private:
     std::vector<Rect> clips_;
     std::vector<bool> ellipseClips_;
     std::vector<float> layers_;
+    // 每层的作用域：0 只压不透明度（旧形状），1 记了公共图层命令，2 记了裁剪。
+    // Per-layer scope: 0 pushed opacity only (the old shape), 1 recorded a public layer command, 2 recorded a clip.
+    std::vector<unsigned char> layerScopes_;
+    // 已经记下的公共图层层数，用于在层深上限处退回纯不透明度，而不是让整批被拒。
+    // Public layer depth already recorded, so hitting the depth limit falls back to plain opacity instead of
+    // letting the batch reject everything.
+    unsigned layerDepth_ = 0;
     float opacity_ = 1.0f;
     // 公共命令路径开关与统计；统计对象由调用方持有，缺省落在绘制目标自己身上。
     // Public route switch and counters; the caller owns the counter object and it defaults to the target's own.

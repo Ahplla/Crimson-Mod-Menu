@@ -1,5 +1,7 @@
 #include "cmm_gfx.h"
 
+#include "core/cmm_log.h"
+
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -311,6 +313,10 @@ bool Surface::Submit(const CrimsonDrawCommand* commands, unsigned count) {
     return batch_->Append(commands, count);
 }
 
+void Surface::SetImageProvider(rendering::GpuDrawBatch::ImageProvider provider, void* context) {
+    if (batch_) batch_->SetImageProvider(provider, context);
+}
+
 // 公共命令路径的兼容开关；原子量让诊断线程也能读取而不影响帧线程。
 // The compatibility switch for the public route; an atomic lets a diagnostic thread read it without disturbing the
 // frame thread.
@@ -322,6 +328,67 @@ void Surface::SetPublicRouteEnabled(bool enabled) noexcept {
 
 bool Surface::PublicRouteEnabled() noexcept {
     return g_publicRouteEnabled.load(std::memory_order_relaxed);
+}
+
+// 文字路径开关；默认关闭，公共文字命令逐行自行排版，与宿主排版器的结果并不逐点相同。
+// The text route switch; it defaults to off because the public text command lays lines out itself and its result is
+// not point-for-point identical to the host layout engine's.
+std::atomic<bool> g_publicRouteText{false};
+
+void Surface::SetPublicRouteText(bool enabled) noexcept {
+    g_publicRouteText.store(enabled, std::memory_order_relaxed);
+}
+
+bool Surface::PublicRouteText() noexcept {
+    return g_publicRouteText.load(std::memory_order_relaxed);
+}
+
+// 公共文字命令的发射器：把已排版的文本重新交给公共文字命令，由它按行排版。
+// 返回真表示这次绘制已经由公共命令发出，返回假表示命令集表达不了，调用方回退到私有排版发射。
+// Emitter for the public text command: it hands the already laid-out text back to the public text command, which lays
+// the lines out itself. A true result means the draw went out as a command and a false result means the command set
+// cannot express it, so the caller falls back to the private layout emitter.
+bool Surface::RouteText(const Point& origin, const TextLayoutView* layout, const Color& color, int decoration) {
+    if (!layout || layout->Source().empty()) {
+        CountGap(&PublicRouteStats::gapText);
+        return false;
+    }
+    // 公共文字命令只认一个矩形与一个字号，因此包围框取宿主排版的度量。
+    // The public text command takes one box and one font size, so the box comes from the host layout's metrics.
+    const auto& metrics = layout->GetMetrics();
+    const float width = metrics.width > 0.0f ? metrics.width : layout->Layout().Size();
+    const float height = metrics.height > 0.0f ? metrics.height : layout->Layout().Size();
+    if (width <= 0.0f || height <= 0.0f) {
+        CountGap(&PublicRouteStats::gapText);
+        return false;
+    }
+    const auto packed = Pack(color, opacity_);
+    CrimsonDrawTextParams style{};
+    style.font_size = layout->Layout().Size();
+    style.color = &packed;
+    // 装饰位 1 是 2px 阴影加正文，公共命令的 shadowed 与之对应；其余装饰位没有对应表达。
+    // Decoration bit 1 is the 2px shadow plus body and matches the command's shadowed flag; other bits have no
+    // equivalent.
+    if (decoration & ~1) {
+        CountGap(&PublicRouteStats::gapText);
+        return false;
+    }
+    style.shadowed = (decoration & 1) ? 1 : 0;
+    CrimsonDrawCommand command{};
+    command.kind = CRIMSON_DRAW_TEXT_WIDE;
+    command.left = origin.x + metrics.left;
+    command.top = origin.y + metrics.top;
+    command.right = command.left + width;
+    command.bottom = command.top + height;
+    command.color = packed;
+    command.wide = layout->Source().c_str();
+    command.text_style = &style;
+    if (routeStats_) {
+        ++routeStats_->commands;
+        ++routeStats_->texts;
+    }
+    Submit(&command, 1);
+    return true;
 }
 
 // 公共命令路径的开关与统计。页面自行持有统计对象，逐帧从零开始，因此每帧的数字只描述这一页。
@@ -749,7 +816,11 @@ void Surface::FillBitmap(Bitmap* bitmap, const Rect& destination, const Rect& so
 TextLayoutView* Surface::CreateTextLayout(std::wstring_view text, TextFormat* format, float maxWidth,
                                           float maxHeight) {
     if (!format) return nullptr;
-    rendering::FontStack* stack = format->Fonts() ? format->Fonts() : fonts_;
+    // 样式带栈时连同引用一起沿用；样式没有栈才退回绘制目标的栈（借用本帧的栈）。
+    // When the style carries a stack, inherit the reference with it; only a style without one falls back to the
+    // surface stack, which is borrowed for this frame.
+    const auto holder = format->FontsHolder();
+    rendering::FontStack* stack = holder ? holder.get() : fonts_;
     if (!stack || !stack->Size()) return nullptr;
     auto* view = new (std::nothrow) TextLayoutView;
     if (!view) return nullptr;
@@ -757,6 +828,12 @@ TextLayoutView* Surface::CreateTextLayout(std::wstring_view text, TextFormat* fo
         delete view;
         return nullptr;
     }
+    // 记住源文本：打开文字公共路径时，公共文字命令要按字符串重新排版。
+    // Keep the source text: with the public text route open, the public text command lays the string out again.
+    view->source_.assign(text);
+    // 视图持有字体栈引用，因此缓存失效后已排好的文字仍能安全绘制。
+    // The view holds the stack reference, so laid-out text still draws safely after a cache invalidation.
+    view->stack_ = holder;
     return view;
 }
 
@@ -772,11 +849,13 @@ void Surface::DrawText(std::wstring_view text, TextFormat* format, const Rect& b
 
 void Surface::DrawTextLayout(const Point& origin, TextLayoutView* layout, Brush* brush, int decoration) {
     if (!batch_ || !layout || !brush) return;
-    // 公共命令路径：文字缺口 —— 公共文字命令自己按行排版，与宿主的排版器不是同一套结果，
-    // 因此文字继续按私有排版发射，外观看不出差别。
-    // Public route: a text gap — a public text command lays lines out itself, which is not the host layout's result,
-    // so text keeps the private emitter and looks exactly the same.
-    if (publicRoute_) CountGap(&PublicRouteStats::gapText);
+    // 公共命令路径：文字路径打开时先交给公共文字命令，由它按行排版；关着或表达不了才按私有排版发射。
+    // 两种结果并不逐点相同，因此默认关闭，由测试量出差值后再决定。
+    // Public route: with the text route open the draw goes to the public text command, which lays the lines out
+    // itself; with it closed, or when the command cannot express the draw, the private layout emitter keeps it. The
+    // two results are not point-for-point identical, so it stays off until a test has measured the delta.
+    if (publicRoute_ && PublicRouteText() && RouteText(origin, layout, brush->GetColor(), decoration)) return;
+    if (publicRoute_ && !PublicRouteText()) CountGap(&PublicRouteStats::gapText);
     const auto color = Pack(brush->GetColor(), opacity_);
     const Rect clip = Clips() ? *Clips() : Rect{0.0f, 0.0f, float(width_), float(height_)};
     // 文字按逻辑坐标排版，绘制时按当前变换的缩放在设备像素栅格化。
@@ -869,13 +948,92 @@ void Surface::PopAxisAlignedClip() {
 
 void Surface::PushLayer(float opacity) {
     layers_.push_back(opacity_);
+    layerScopes_.push_back(0);
     opacity_ *= std::clamp(opacity, 0.0f, 1.0f);
+}
+
+// 带滤镜的图层：把范围和滤镜记录成公共图层命令，真实工作（模糊、投影、颜色矩阵）落在记录器里。
+// 记录失败或后端做不到时，这里已经按调用点声明的回退方式给出了可解释的结果，而不是丢掉整帧。
+// A filtered layer records its bounds and filters as a public layer command and the real work — blur, drop
+// shadow, colour matrix — happens in the recorder. Where that cannot happen, the fallback named at the call site
+// already describes the result, so a whole frame is never lost.
+void Surface::PushLayer(const Rect& bounds, float opacity, const CrimsonLayerFilter* filters,
+                        unsigned filterCount, LayerFallback fallback) {
+    const float alpha = std::clamp(opacity, 0.0f, 1.0f);
+    const unsigned count = filters ? (std::min)(filterCount, static_cast<unsigned>(CRIMSON_MAX_LAYER_FILTERS)) : 0u;
+    // 层深已达上限时退回旧形状：裁剪加不透明度；此时公开图层命令会让整批被拒，代价远大于少一层滤镜。
+    // Past the depth limit the call falls back to the old shape, a clip plus an opacity push: a public layer
+    // command here would make the batch reject everything, which costs far more than one missing filter.
+    const bool tooDeep = layerDepth_ >= static_cast<unsigned>(CRIMSON_MAX_LAYER_DEPTH);
+    if (!batch_ || bounds.Empty() || tooDeep) {
+        if (tooDeep) {
+            static std::atomic<bool> warned{false};
+            if (!warned.exchange(true, std::memory_order_relaxed))
+                cmm::LogError("Crimson Mod Menu: layer nesting passed %u; the layer kept its clip and opacity "
+                              "but the filters were not applied.", CRIMSON_MAX_LAYER_DEPTH);
+        }
+        // 跳过整层时用空裁剪：框内内容不产生任何实例，与整层不画等价。
+        // Skipping the layer uses an empty clip: the content emits no instance, which is the same as not drawing it.
+        PushAxisAlignedClip(fallback == LayerFallback::Skip
+                                ? Rect{bounds.left, bounds.top, bounds.left, bounds.top}
+                                : bounds);
+        layers_.push_back(opacity_);
+        layerScopes_.push_back(2);
+        opacity_ *= alpha;
+        return;
+    }
+    const Rect device = TransformRect(bounds);
+    CrimsonLayerEffect effect{};
+    effect.struct_size = sizeof(effect);
+    effect.left = device.left;
+    effect.top = device.top;
+    effect.right = device.right;
+    effect.bottom = device.bottom;
+    effect.opacity = alpha;
+    effect.filter_count = count;
+    effect.filters = count ? filters : nullptr;
+    effect.include_game_frame = 0;
+    CrimsonDrawPaint paint{};
+    paint.struct_size = sizeof(paint);
+    paint.layer = &effect;
+    // 回退方式随命令下发：位 1 让后端在无法执行滤镜时跳过该层，而不是不带滤镜画出来。
+    // The fallback travels with the command: bit 1 asks the backend to skip the layer when it cannot run the
+    // filters instead of drawing it unfiltered.
+    if (fallback == LayerFallback::Skip) paint.flags |= CRIMSON_PAINT_LAYER_SKIP_FALLBACK;
+    CrimsonDrawCommand command{};
+    command.kind = CRIMSON_DRAW_LAYER_BEGIN;
+    command.left = device.left;
+    command.top = device.top;
+    command.right = device.right;
+    command.bottom = device.bottom;
+    command.paint = &paint;
+    // 图层命令的收起由 PopLayer 负责；即使记录被拒，栈的配对也保持一致。
+    // PopLayer closes the layer command; the stack stays paired even when the batch refuses the record.
+    if (routeStats_) ++routeStats_->clips;
+    Submit(&command, 1);
+    layers_.push_back(opacity_);
+    layerScopes_.push_back(1);
+    opacity_ *= alpha;
+    ++layerDepth_;
 }
 
 void Surface::PopLayer() {
     if (layers_.empty()) return;
+    unsigned char scope = 0;
+    if (!layerScopes_.empty()) {
+        scope = layerScopes_.back();
+        layerScopes_.pop_back();
+    }
     opacity_ = layers_.back();
     layers_.pop_back();
+    if (scope == 1) {
+        CrimsonDrawCommand command{};
+        command.kind = CRIMSON_DRAW_LAYER_END;
+        Submit(&command, 1);
+        if (layerDepth_) --layerDepth_;
+    } else if (scope == 2) {
+        PopAxisAlignedClip();
+    }
 }
 
 TextFormatHolder CreateTextFormat() { return TextFormatHolder(new (std::nothrow) TextFormat); }

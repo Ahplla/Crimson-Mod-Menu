@@ -114,6 +114,14 @@ public:
         BlendMode blend = BlendMode::Normal;
         CrimsonLayerEffect layer{};
         std::vector<CrimsonLayerFilter> filters;
+        // 调用点声明的回退：后端无法执行滤镜时跳过整层，而不是不带滤镜绘制。
+        // The caller's declared fallback: skip the whole layer when the backend cannot run its filters instead
+        // of drawing it unfiltered.
+        bool skipWhenUnsupported = false;
+        // 滤镜链超过声明上限时保留图层本身，但按无滤镜绘制，并由记录器报一次原因。
+        // A chain past the declared cap keeps the layer but draws it unfiltered, with the reason logged once by
+        // the recorder.
+        bool filtersRejected = false;
     };
 
     void Begin(NativeFont* font);
@@ -188,6 +196,17 @@ public:
     // tint multiplies before compositing.
     bool UiQuad(std::uint64_t id, float left, float top, float right, float bottom,
                 const Rect& source, CrimsonColorRGBA tint, const Rect& clip);
+    // 常驻图像提供者：把 CRIMSON_DRAW_IMAGE 的标识映射到像素、尺寸、行距与版本。
+    // 只有首次用到某个标识时才向提供者索取像素，之后每帧只发一条命令，因此不会重复上传。
+    // The resident image provider maps a CRIMSON_DRAW_IMAGE identity to pixels, size, stride and revision. The
+    // pixels are fetched only the first time an identity is used, so later frames cost one command and no
+    // upload.
+    using ImageProvider = bool (*)(void* context, std::uint64_t id, const std::uint8_t** pixels,
+                                  unsigned* width, unsigned* height, unsigned* stride, std::uint64_t* revision);
+    void SetImageProvider(ImageProvider provider, void* context) noexcept {
+        imageProvider_ = provider;
+        imageContext_ = context;
+    }
     // 旋转后的界面位图：四个角按真实位置给出（左上、右上、右下、左下），uv 由角点插值，
     // 贴图块与 UiQuad 完全相同；任意平行四边形都成立，旋转图片与四边形映射因此共用同一条路径。
     // A rotated UI bitmap: the four corners arrive in their real places (top-left, top-right, bottom-right,
@@ -217,6 +236,9 @@ private:
     bool AddShape(const CrimsonDrawCommand& command);
     bool AddText(const CrimsonDrawCommand& command);
     bool AddImage(const CrimsonDrawCommand& command);
+    // 常驻图像命令：首次按标识注册，随后用同一块图集发射一个界面四边形。
+    // A resident image command: register by identity on first use, then emit one UI quad from that atlas block.
+    bool AddResidentImage(const CrimsonDrawCommand& command);
     bool AddMesh(const CrimsonDrawCommand& command);
     // 渐变命令转向 Gradient 发射器；不加新实例类型，着色器 kind 5 保持不变。
     // Gradient commands forward to the Gradient emitter; no new instance kind, and shader kind 5 stays unchanged.
@@ -236,6 +258,8 @@ private:
     const FontStack* fonts_ = nullptr;
     std::unordered_map<std::uint64_t, CachedGlyph> glyphs_;
     std::vector<PositionedGlyph> shaped_;
+    ImageProvider imageProvider_ = nullptr;
+    void* imageContext_ = nullptr;
     std::vector<Instance> instances_;
     std::vector<LayerOperation> layerOperations_;
     std::vector<std::uint32_t> layerOperationStack_;

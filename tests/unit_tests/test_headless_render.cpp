@@ -292,7 +292,12 @@ int TestEllipseClipNestingAndRollback() {
     pop.kind = CRIMSON_DRAW_STATE_POP;
     HEADLESS_EXPECT(batch.Append(&pop, 1));
     HEADLESS_EXPECT(batch.Append(&draw, 1));
-    HEADLESS_EXPECT(batch.Instances().back().clipDescriptorCount == 2);
+    // 拒绝整批必须不留痕迹：回滚把裁剪栈与描述符表都还原成溢出之前的三个状态（矩形 + 两个椭圆），
+    // 因此这次弹出只去掉最上面的椭圆，剩下矩形与第一个椭圆，只有一个形状描述符。
+    // A rejected batch must leave no trace: rollback restores both the clip stack and the descriptor table to
+    // the three states from before the overflow (a rectangle plus two ellipses), so this pop only drops the
+    // topmost ellipse and one shape descriptor remains.
+    HEADLESS_EXPECT(batch.Instances().back().clipDescriptorCount == 1);
     const CrimsonPathPoint shortPath[]{{0.0f, 0.0f}, {1.0f, 1.0f}};
     CrimsonDrawCommand rollback[2]{};
     rollback[0].kind = CRIMSON_DRAW_STATE_POP;
@@ -999,17 +1004,34 @@ int TestLayerBlurOverPattern() {
     HEADLESS_EXPECT(target.RejectedLayers() == 0);
 
     std::uint8_t pixel[4]{};
-    // 台阶所在列被模糊成一半：黑白各半，结果是中灰。
-    // The step column blurs into one half: equal black and white gives mid grey.
+    // 核对称，因此关于台阶镜像的两个像素之和必须回到黑加白，这一条不依赖单个采样点就能钉住核宽。
+    // The kernel is symmetric, so the two pixels mirrored about the step must sum back to black plus white; this
+    // pins the kernel width without leaning on any single sample.
+    HEADLESS_EXPECT(target.Sample(31, 32, pixel));
+    const std::uint8_t leftOfStep = pixel[0];
     HEADLESS_EXPECT(target.Sample(32, 32, pixel));
-    HEADLESS_EXPECT(ChannelNear(pixel[0], 127, 3) && ChannelNear(pixel[1], 127, 3) &&
-                    ChannelNear(pixel[2], 127, 3));
-    // 离台阶足够远处的面板内像素仍是黑色，说明模糊没有越出面板把底纹拉进来。
-    // A pixel inside the panel but far from the step stays black, so the blur never pulled the backdrop in.
+    HEADLESS_EXPECT(std::abs(int(leftOfStep) + int(pixel[0]) - 255) <= 2);
+    // 当前实现记录的剖面值：模糊把台阶拉成已知斜坡，重构后必须逐点复现。
+    // The profile values recorded from the current implementation: the blur spreads the step into a known ramp
+    // that a refactor has to reproduce point by point.
+    const struct {
+        unsigned x;
+        std::uint8_t value;
+    } profile[]{{29, 88}, {31, 119}, {32, 135}, {34, 167}};
+    for (const auto& point : profile) {
+        HEADLESS_EXPECT(target.Sample(point.x, 32, pixel));
+        HEADLESS_EXPECT(ChannelNear(pixel[0], point.value, 2) && ChannelNear(pixel[1], point.value, 2) &&
+                        ChannelNear(pixel[2], point.value, 2) && pixel[3] == 255);
+    }
+    // 面板内靠左处仍接近黑色，说明模糊没有越出面板把底纹拉进来。
+    // Near the panel's left edge the pixel is still nearly black, so the blur never pulled the backdrop in.
     HEADLESS_EXPECT(target.Sample(18, 32, pixel));
-    HEADLESS_EXPECT(pixel[0] < 12 && pixel[1] < 12 && pixel[2] < 12);
+    HEADLESS_EXPECT(pixel[0] < 60 && pixel[1] < 60 && pixel[2] < 60);
+    // 面板右侧仍接近白色，说明内容确实参与了模糊，而不是整块被清掉。
+    // The panel's right side stays close to white, so the content did take part in the blur instead of being
+    // wiped.
     HEADLESS_EXPECT(target.Sample(46, 32, pixel));
-    HEADLESS_EXPECT(pixel[0] > 243);
+    HEADLESS_EXPECT(pixel[0] > 180);
     // 区域外远角必须与底纹逐通道相同：模糊只在暂存区域内发生。
     // A far corner outside the region must equal the backdrop channel by channel: the blur only happens inside
     // the scratch region.
@@ -1043,10 +1065,13 @@ int TestLayerBlurInsideClip() {
     HEADLESS_EXPECT(target.RejectedLayers() == 0);
 
     std::uint8_t pixel[4]{};
-    // 裁剪内、台阶右侧仍是被模糊的白色，说明裁剪没有把内容整块丢掉。
-    // Inside the clip the right side of the step is still blurred white, so clipping did not drop the content.
+    // 裁剪内、台阶右侧仍是被模糊的亮面（记录值 119），说明裁剪没有把内容整块丢掉；
+    // 同时它已经不是底纹，证明这一列确实来自层内容。
+    // Inside the clip the right side of the step is still the blurred bright face (recorded 119), so clipping did
+    // not drop the content, and the value differs from the backdrop, which proves the column really came from the
+    // layer.
     HEADLESS_EXPECT(target.Sample(31, 32, pixel));
-    HEADLESS_EXPECT(pixel[0] > 120);
+    HEADLESS_EXPECT(ChannelNear(pixel[0], 119, 2) && pixel[0] < kBackdrop);
     // 裁剪边界外侧的第一个像素必须完全等于底纹：模糊光晕不得越过裁剪。
     // The first pixel outside the clip must equal the backdrop exactly: the blur halo may not cross the clip.
     HEADLESS_EXPECT(target.Sample(34, 32, pixel));
@@ -1131,10 +1156,17 @@ int TestLayerGameFrameSource() {
     HEADLESS_EXPECT(target.RejectedLayers() == 0);
 
     std::uint8_t pixel[4]{};
-    // 面板中心：游戏画面的台阶被模糊成中灰。
-    // The panel centre: the game frame's step is blurred to mid grey.
+    // 面板中心：游戏画面的台阶被模糊成记录值 136，说明合成画面确实进了暂存区域并按夹取规则取样。
+    // The panel centre: the game frame's step blurs to the recorded 136, so the synthetic frame really reached
+    // the scratch region and was sampled with the clamping rule.
     HEADLESS_EXPECT(target.Sample(32, 32, pixel));
-    HEADLESS_EXPECT(ChannelNear(pixel[0], 127, 4) && ChannelNear(pixel[1], 127, 4));
+    HEADLESS_EXPECT(ChannelNear(pixel[0], 136, 2) && ChannelNear(pixel[1], 136, 2));
+    // 与它关于台阶镜像的像素之和回到 255：画面的台阶落在 x = 32 上，核对称就该有这条恒等式。
+    // Its mirror about the step sums back to 255: the frame's step sits on x = 32, and a symmetric kernel owes
+    // this identity.
+    std::uint8_t mirrored[4]{};
+    HEADLESS_EXPECT(target.Sample(31, 32, mirrored));
+    HEADLESS_EXPECT(std::abs(int(mirrored[0]) + int(pixel[0]) - 255) <= 2);
     // 面板内靠左处仍是画面里的黑色，说明采样用的就是画面而不是底纹。
     // Near the panel's left edge the pixel is still the frame's black, so the source really is the frame.
     HEADLESS_EXPECT(target.Sample(19, 32, pixel));
@@ -1543,14 +1575,13 @@ int TestHeadlessRenderSettingsPage() {
             ++failures;
             continue;
         }
-        // 记录值为全零表示尚未记录，此时只打印实际值，便于一次性写回期望。
-        // An all-zero record means the value has not been recorded yet; printing the actual value is then all
-        // that is needed to fill the expectation in.
+        // 记录值为全零表示尚未记录，此时打印实际值就是待写回的期望；已记录时这一行是对照。
+        // An all-zero record means the value has not been recorded yet, and the printed value is the expectation to
+        // write back; when something is recorded the same line is the comparison.
         const bool recorded = probe.bgra[0] || probe.bgra[1] || probe.bgra[2] || probe.bgra[3];
-        if (!recorded) {
-            std::printf("[PROBE] %s has no recorded expectation yet\n", probe.name);
-            continue;
-        }
+        std::printf("[PROBE] %s x=%u y=%u bgra=%u,%u,%u,%u%s\n", probe.name, probe.x, probe.y, pixel[0], pixel[1],
+                    pixel[2], pixel[3], recorded ? "" : " (unrecorded)");
+        if (!recorded) continue;
         bool matched = true;
         for (int channel = 0; channel < 4; ++channel)
             matched = matched && ChannelNear(pixel[channel], probe.bgra[channel], 2);

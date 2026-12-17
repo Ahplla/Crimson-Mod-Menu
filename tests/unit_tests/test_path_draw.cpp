@@ -157,6 +157,30 @@ bool Verify(const char* name, const std::vector<std::uint8_t>& pixels, std::init
     return ok;
 }
 
+// 常驻图像提供者：批次第一次遇到某个身份时来取像素，之后只按身份复用图集块，不再传输。
+// Resident image provider: the batch asks for pixels the first time it meets an identity and afterwards reuses the
+// atlas block by identity alone, so nothing travels again.
+struct ResidentProvider {
+    std::vector<std::uint8_t> pixels;
+    std::uint64_t knownId = 0;
+    // 取像素次数：用来证明第二次使用同一个身份时提供者不再被询问。
+    // How often pixels were fetched: it proves a second use of the same identity never asks the provider again.
+    std::uint64_t* asks = nullptr;
+
+    static bool Fetch(void* context, std::uint64_t id, const std::uint8_t** pixels, unsigned* width,
+                      unsigned* height, unsigned* stride, std::uint64_t* revision) {
+        auto& self = *static_cast<ResidentProvider*>(context);
+        if (!self.knownId || id != self.knownId || self.pixels.empty()) return false;
+        if (self.asks) ++*self.asks;
+        *pixels = self.pixels.data();
+        *width = 4;
+        *height = 4;
+        *stride = 16;
+        *revision = 1;
+        return true;
+    }
+};
+
 BrushHolder White(Surface& surface) {
     Brush* raw = nullptr;
     if (!surface.CreateSolidColorBrush({1.0f, 1.0f, 1.0f, 1.0f}, &raw) || !raw) return {};
@@ -337,6 +361,65 @@ int TestPathDraw() {
         record.surface.FillPath(triangle, 3, white.get());
         CMM_EXPECT(gpu.Run(record.batch, second));
         CMM_EXPECT(first == second);
+    }
+
+    // 6. 常驻图像命令（CRIMSON_DRAW_IMAGE = 27）：批次汇点按身份向提供者取一次像素，随后只发一个四边形实例，
+    //    因此每帧没有像素上传；未知身份按 ABI 让整批失败，而不是画个空方块。
+    // 6. The resident image command (CRIMSON_DRAW_IMAGE = 27): the batch sink fetches pixels from the provider once
+    //    per identity and then emits a single quad instance, so no pixels travel per frame; an unknown identity fails
+    //    the whole batch as the ABI documents instead of drawing an empty box.
+    {
+        ResidentProvider provider;
+        provider.knownId = 41;
+        provider.pixels.assign(4 * 16, 0);
+        for (unsigned y = 0; y < 4; ++y)
+            for (unsigned x = 0; x < 4; ++x) {
+                auto* pixel = provider.pixels.data() + (std::size_t(y) * 4 + x) * 4;
+                pixel[2] = 255; // 预乘红：B=0、G=0、R=255、A=255
+                pixel[3] = 255;
+            }
+        CrimsonDrawCommand image{};
+        image.kind = CRIMSON_DRAW_IMAGE;
+        image.image_id = provider.knownId;
+        image.left = 20.0f;
+        image.top = 20.0f;
+        image.right = 44.0f;
+        image.bottom = 44.0f;
+        image.tint = {255, 255, 255, 255};
+        image.image_opacity = 1.0f;
+        // 没有提供者时身份无法解析：整批失败，且不留下半个实例。
+        // With no provider the identity cannot resolve: the batch fails and no half instance is left behind.
+        record.Begin();
+        CMM_EXPECT(!record.batch.Append(&image, 1));
+        CMM_EXPECT(record.Instances().empty());
+        record.batch.SetImageProvider(&ResidentProvider::Fetch, &provider);
+        record.Begin();
+        CMM_EXPECT(record.batch.Append(&image, 1));
+        CMM_EXPECT(record.Instances().size() == 1);
+        const auto& resident = record.Instances()[0];
+        CMM_EXPECT(cmm::test::Near(resident.params[0], 6.0f));
+        CMM_EXPECT(cmm::test::Near(resident.bounds[0], 20.0f) && cmm::test::Near(resident.bounds[1], 20.0f) &&
+                   cmm::test::Near(resident.bounds[2], 44.0f) && cmm::test::Near(resident.bounds[3], 44.0f));
+        CMM_EXPECT(cmm::test::Near(resident.color[3], 1.0f));
+        std::vector<std::uint8_t> pixels;
+        CMM_EXPECT(gpu.Run(record.batch, pixels));
+        CMM_EXPECT(Verify("resident image", pixels, {{32, 32, true, 2, true}, {12, 12, false}, {52, 52, false}}));
+        // 第二次使用同一个身份：不再问提供者，仍是一条命令一个实例。
+        // Second use of the same identity: the provider is not asked again and one command still yields one instance.
+        std::uint64_t asks = 0;
+        provider.asks = &asks;
+        record.Begin();
+        CMM_EXPECT(record.batch.Append(&image, 1));
+        CMM_EXPECT(asks == 0 && record.Instances().size() == 1);
+        // 不透明度为零：实例仍然记录，但 alpha 归零，因此不画出任何像素（与直通目标的口径一致）。
+        // Zero opacity: the instance is still recorded, but its alpha is zero, so it paints nothing — matching the
+        // direct-target path.
+        image.image_opacity = 0.0f;
+        record.Begin();
+        CMM_EXPECT(record.batch.Append(&image, 1));
+        CMM_EXPECT(record.Instances().size() == 1);
+        CMM_EXPECT(cmm::test::Near(record.Instances()[0].color[3], 0.0f));
+        record.batch.SetImageProvider(nullptr, nullptr);
     }
 
     std::printf("[PASS] TestPathDraw\n");

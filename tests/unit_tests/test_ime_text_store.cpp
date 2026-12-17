@@ -2,6 +2,7 @@
 #include "overlay/cmm_overlay_input.h"
 #include "overlay/cmm_ime_candidates.h"
 #include "overlay/ui/cmm_ui_theme.h"
+#include "overlay/cmm_font_stack.h"
 #include <wrl/client.h>
 #include <cstdio>
 #include <vector>
@@ -121,7 +122,18 @@ int TestImeTextStore() {
     // Verify thread-safe value-font measurement and snapshot access do not self-deadlock or race.
     IME_EXPECT(theme.HasValueFormatThreadSafe());
     float measuredWidth = 0.0f;
-    IME_EXPECT(theme.MeasureValueTextWidthThreadSafe(L"测试候选", 1000.0f, measuredWidth) && measuredWidth > 0.0f);
+    // 测量走绘制目标自己的排版器，字形来自语言字体栈：先用拉丁文本核对返回值与宽度，
+    // 再在字体栈确实解析得到中文字形时核对候选文本的宽度，避免把机器字体差异当成回归。
+    // Measurement runs through the drawing target's own layout, with glyphs from the language font stack: first
+    // check the return value and width on Latin text, then check the candidate text's width only when the stack
+    // really resolves a Chinese glyph, so a machine font difference never reads as a regression.
+    IME_EXPECT(theme.MeasureValueTextWidthThreadSafe(L"candidate", 1000.0f, measuredWidth) && measuredWidth > 0.0f);
+    if (auto* stack = cmm::FontStackCache::Instance().Get("eng")) {
+        unsigned fontIndex = 0;
+        std::uint32_t glyphIndex = 0;
+        if (stack->Resolve(0x6D4Bu, fontIndex, glyphIndex))
+            IME_EXPECT(theme.MeasureValueTextWidthThreadSafe(L"测试候选", 1000.0f, measuredWidth) && measuredWidth > 0.0f);
+    }
     {
         auto& imeMgr = cmm::TsfImeManager::Instance();
         imeMgr.ClearSnapshot();

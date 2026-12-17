@@ -1,5 +1,7 @@
 #include "cmm_gpu_draw.h"
 
+#include "core/cmm_log.h"
+
 #include <d3dcompiler.h>
 
 #include <algorithm>
@@ -24,6 +26,33 @@ constexpr unsigned kUiAtlasPitch = GpuDrawBatch::UiAtlasWidth * 4;
 std::uint64_t NextGlyphRevision() {
     static std::atomic<std::uint64_t> revision{0};
     return 1 + revision.fetch_add(1, std::memory_order_relaxed);
+}
+
+// 图层退化的原因。每个原因每会话只报一次：一层跑不了滤镜不该逐帧刷屏，但也不能一声不响。
+// Why a layer degraded. Each reason is reported once per session: a layer that cannot run its filters must not
+// flood the log every frame, and must not stay silent either.
+enum class LayerDegrade : unsigned { GameFrame = 0, LayerTarget = 1, FilterChain = 2, Count = 3 };
+
+void LogLayerDegrade(LayerDegrade reason) {
+    static std::atomic<bool> reported[static_cast<unsigned>(LayerDegrade::Count)]{};
+    const auto index = static_cast<unsigned>(reason);
+    if (index >= static_cast<unsigned>(LayerDegrade::Count) ||
+        reported[index].exchange(true, std::memory_order_relaxed)) return;
+    switch (reason) {
+        case LayerDegrade::GameFrame:
+            cmm::LogError("Crimson Mod Menu: a layer asked for the game frame, but this path has no readable frame "
+                          "copy to sample; the layer was drawn without it.");
+            break;
+        case LayerDegrade::LayerTarget:
+            cmm::LogError("Crimson Mod Menu: no offscreen target was available for a layer; the layer was drawn "
+                          "without its filters and without its own opacity composite.");
+            break;
+        case LayerDegrade::FilterChain:
+            cmm::LogError("Crimson Mod Menu: the layer filter chain could not run; the layer was drawn "
+                          "unfiltered.");
+            break;
+        default: break;
+    }
 }
 
 bool Valid(const CrimsonDrawCommand& command) {
@@ -57,8 +86,12 @@ bool Valid(const CrimsonDrawCommand& command) {
     const bool clipPath = command.kind == CRIMSON_DRAW_STATE_CLIP_PATH;
     const bool popState = command.kind == CRIMSON_DRAW_STATE_POP;
     const bool layerState = command.kind == CRIMSON_DRAW_LAYER_BEGIN || command.kind == CRIMSON_DRAW_LAYER_END;
+    // 常驻图像不带像素，只带宿主登记的身份；源矩形可以退化（表示整图），包围框仍须非空。
+    // A resident image carries no pixels, only a host-registered identity; its source box may collapse (meaning the
+    // whole image) while the destination box still has to be non-empty.
+    const bool residentImage = command.kind == CRIMSON_DRAW_IMAGE;
     if (!((command.kind >= CRIMSON_DRAW_TEXT_UTF8 && command.kind <= CRIMSON_DRAW_PATH_STROKE) ||
-          command.kind == CRIMSON_DRAW_MESH || clipState || clipPath ||
+          command.kind == CRIMSON_DRAW_MESH || residentImage || clipState || clipPath ||
           popState || layerState) ||
         !std::isfinite(command.left) || !std::isfinite(command.top) ||
         !std::isfinite(command.right) || !std::isfinite(command.bottom) ||
@@ -117,6 +150,14 @@ bool Valid(const CrimsonDrawCommand& command) {
                 return false;
         }
         return true;
+    }
+    if (residentImage) {
+        // 身份为零无法解析，不透明度与源矩形必须是有限值；不透明度按约定收敛到 0..1，不因此拒绝整批。
+        // A zero identity cannot resolve, and the opacity and source box must be finite; the opacity is clamped to
+        // 0..1 as documented rather than rejecting the batch over it.
+        if (!command.image_id || !std::isfinite(command.image_opacity) ||
+            !std::isfinite(command.source_left) || !std::isfinite(command.source_top) ||
+            !std::isfinite(command.source_right) || !std::isfinite(command.source_bottom)) return false;
     }
     if (command.kind != CRIMSON_DRAW_LINE && !(command.left < command.right && command.top < command.bottom))
         return false;
@@ -753,6 +794,47 @@ bool GpuDrawBatch::AddImage(const CrimsonDrawCommand& command) {
     return true;
 }
 
+bool GpuDrawBatch::AddResidentImage(const CrimsonDrawCommand& command) {
+    if (!command.image_id) return false;
+    const auto found = images_.find(command.image_id);
+    if (found == images_.end()) {
+        // 首次使用：向提供者要像素并登记一次；提供者缺失或标识未知都让整批失败，而不是画个空框。
+        // First use: fetch the pixels and register once; a missing provider or an unknown identity fails the
+        // whole batch instead of drawing an empty box.
+        if (!imageProvider_) return false;
+        const std::uint8_t* pixels = nullptr;
+        unsigned width = 0, height = 0, stride = 0;
+        std::uint64_t revision = 0;
+        if (!imageProvider_(imageContext_, command.image_id, &pixels, &width, &height, &stride, &revision))
+            return false;
+        if (!AddUiBitmap(command.image_id, pixels, width, height, stride, revision)) return false;
+    }
+    // 源矩形为空表示整张图像；图集块尺寸来自登记结果，因此不需要再问一次。
+    // An empty source box means the whole image, and the atlas block's size comes from the registration, so
+    // nothing is asked twice.
+    const auto registered = images_.find(command.image_id);
+    if (registered == images_.end()) return false;
+    Rect source{command.source_left, command.source_top, command.source_right, command.source_bottom};
+    if (!(source.right > source.left) || !(source.bottom > source.top))
+        source = {0.0f, 0.0f, float(registered->second.region.width), float(registered->second.region.height)};
+    // 不透明度乘进 tint 的 alpha，tint.a 为零表示不着色 —— 与直通目标那条路径的口径逐字一致，
+    // 因此同一条命令走批次与走 Surface 得到同一个实例颜色。
+    // Opacity multiplies into the tint's alpha and a zero tint.a means no tint — the same rule as the direct-target
+    // path, so one command produces the same instance colour through the batch and through the Surface.
+    const auto channel = [](std::uint8_t value) { return value / 255.0f; };
+    const bool tinted = command.tint.a != 0;
+    const float opacity = std::clamp(command.image_opacity, 0.0f, 1.0f);
+    const float alpha = (tinted ? channel(command.tint.a) : 1.0f) * opacity;
+    const auto pack = [](float value) {
+        return static_cast<std::uint8_t>(std::lround(std::clamp(value, 0.0f, 1.0f) * 255.0f));
+    };
+    const CrimsonColorRGBA tint{pack(tinted ? channel(command.tint.r) : 1.0f),
+                                pack(tinted ? channel(command.tint.g) : 1.0f),
+                                pack(tinted ? channel(command.tint.b) : 1.0f), pack(alpha)};
+    const Rect clip{};
+    return UiQuad(command.image_id, command.left, command.top, command.right, command.bottom, source, tint, clip);
+}
+
 bool GpuDrawBatch::AddMesh(const CrimsonDrawCommand& command) {
     Region region{};
     allocatingImage_ = true;
@@ -1153,10 +1235,24 @@ bool GpuDrawBatch::Append(const CrimsonDrawCommand* commands, std::uint32_t coun
             operation.layer = *c.paint->layer;
             if (c.paint && CRIMSON_PAINT_HAS(c.paint, blend_mode))
                 operation.blend = static_cast<BlendMode>(c.paint->blend_mode);
+            // 调用点的回退声明随 paint 的位 1 一起到达，记录器据此决定无法过滤时是跳过还是照画。
+            // The call site's fallback arrives as paint bit 1, which tells the recorder whether to skip or to
+            // draw the layer when the filters cannot run.
+            operation.skipWhenUnsupported = CRIMSON_PAINT_HAS(c.paint, flags) &&
+                (c.paint->flags & CRIMSON_PAINT_LAYER_SKIP_FALLBACK) != 0;
             if (operation.layer.filter_count) {
+                const unsigned declared = operation.layer.filter_count;
                 operation.filters.assign(operation.layer.filters,
-                    operation.layer.filters + operation.layer.filter_count);
+                    operation.layer.filters + declared);
                 operation.layer.filters = operation.filters.data();
+                // 超过声明上限的滤镜链保留图层，但不执行滤镜：记录器按无滤镜合成并报一次原因。
+                // A chain past the declared cap keeps the layer but runs no filter: the recorder composites it
+                // unfiltered and reports the reason once.
+                if (declared > CRIMSON_MAX_LAYER_FILTERS) {
+                    operation.filtersRejected = true;
+                    operation.layer.filter_count = 0;
+                    operation.layer.filters = nullptr;
+                }
             } else {
                 operation.layer.filters = nullptr;
             }
@@ -1210,6 +1306,7 @@ bool GpuDrawBatch::Append(const CrimsonDrawCommand* commands, std::uint32_t coun
         const size_t first = instances_.size();
         if (!(c.kind == CRIMSON_DRAW_FILL_RECT_GRADIENT ? AddGradient(c) :
               c.kind == CRIMSON_DRAW_BGRA ? AddImage(c) :
+              c.kind == CRIMSON_DRAW_IMAGE ? AddResidentImage(c) :
               c.kind == CRIMSON_DRAW_PATH_FILL || c.kind == CRIMSON_DRAW_PATH_STROKE ? AddPath(c) :
               c.kind == CRIMSON_DRAW_MESH ? AddMesh(c) :
               c.kind <= CRIMSON_DRAW_TEXT_WIDE ? AddText(c) : AddShape(c))) {
@@ -1963,8 +2060,22 @@ bool GpuDraw11::Record(ID3D11DeviceContext* context, ID3D11RenderTargetView* tar
             if (layer.kind != CRIMSON_DRAW_LAYER_BEGIN || layer.endOperationIndex >= opLast ||
                 layer.endOperationIndex <= op) return false;
             if (!drawRange(cursor, layer.instanceIndex, destination, useUiAtlas ? uiAtlasSrv_.Get() : nullptr)) return false;
-            if (layer.layer.filter_count || layer.layer.include_game_frame ||
-                !EnsureLayerTarget(depth, width, height, layerFormat)) return false;
+            if (layer.filtersRejected) LogLayerDegrade(LayerDegrade::FilterChain);
+            // 合成需要离屏目标；游戏画面还额外需要一张可读的帧拷贝，而本机路径尚未把它接到图层采样器上。
+            // 两者都取不到时不再拒掉整批：内容直接画进父目标，并只报一次原因。
+            // Compositing needs an offscreen target; the game frame additionally needs a readable frame copy that
+            // this path has not wired to the layer sampler yet. Neither failing drops the batch any more: the
+            // content goes straight into the parent target and the reason is logged once.
+            const bool wantsGameFrame = layer.layer.include_game_frame != 0;
+            if (wantsGameFrame || !EnsureLayerTarget(depth, width, height, layerFormat)) {
+                LogLayerDegrade(wantsGameFrame ? LayerDegrade::GameFrame : LayerDegrade::LayerTarget);
+                if (!layer.skipWhenUnsupported &&
+                    !drawRange(cursor, layer.endInstanceIndex, destination,
+                               useUiAtlas ? uiAtlasSrv_.Get() : nullptr)) return false;
+                cursor = layer.endInstanceIndex;
+                op = layer.endOperationIndex + 1;
+                continue;
+            }
             const float clear[4]{};
             auto offscreenRtv = layerTargets_[depth].rtv;
             context->ClearRenderTargetView(offscreenRtv.Get(), clear);
@@ -1973,7 +2084,11 @@ bool GpuDraw11::Record(ID3D11DeviceContext* context, ID3D11RenderTargetView* tar
             // 内容画完、合成之前跑滤镜链；投影直接落在父目标上，因此位于内容之下。
             // The filter chain runs after the content and before the composite; the shadow lands straight in
             // the parent target and therefore sits beneath the content.
-            if (!ApplyLayerFilters(context, depth, layer, width, height, layerFormat, destination)) return false;
+            // 滤镜链中途失败时保留已经画好的层内容：合成照常进行，只是不带剩下的滤镜。
+            // A failure inside the chain keeps the layer content already drawn: the composite still happens,
+            // just without the remaining filters.
+            if (!ApplyLayerFilters(context, depth, layer, width, height, layerFormat, destination))
+                LogLayerDegrade(LayerDegrade::FilterChain);
             const unsigned composite = compositeInstances[op];
             if (!drawRange(composite, composite + 1, destination, layerTargets_[depth].srv.Get())) return false;
             cursor = layer.endInstanceIndex;
@@ -2675,8 +2790,19 @@ bool GpuDraw12::Record(ID3D12GraphicsCommandList* list, unsigned slot, D3D12_CPU
             if (layer.kind != CRIMSON_DRAW_LAYER_BEGIN || layer.endOperationIndex >= opLast ||
                 layer.endOperationIndex <= op) return false;
             drawRange(cursor, layer.instanceIndex, destination, uiSrv(), uiAtlas_ != nullptr);
-            if (layer.layer.filter_count || layer.layer.include_game_frame ||
-                !EnsureLayerTarget(frame, slot, depth, width, height)) return false;
+            if (layer.filtersRejected) LogLayerDegrade(LayerDegrade::FilterChain);
+            // 与 D3D11 同一套退化规则：取不到离屏目标或帧拷贝时不再拒掉整批，内容直接画进父目标。
+            // The same degrade rules as D3D11: a missing offscreen target or frame copy no longer drops the
+            // batch and the content goes straight into the parent target.
+            const bool wantsGameFrame = layer.layer.include_game_frame != 0;
+            if (wantsGameFrame || !EnsureLayerTarget(frame, slot, depth, width, height)) {
+                LogLayerDegrade(wantsGameFrame ? LayerDegrade::GameFrame : LayerDegrade::LayerTarget);
+                if (!layer.skipWhenUnsupported)
+                    drawRange(cursor, layer.endInstanceIndex, destination, uiSrv(), uiAtlas_ != nullptr);
+                cursor = layer.endInstanceIndex;
+                op = layer.endOperationIndex + 1;
+                continue;
+            }
             if (frame.layerTargets[depth].state != D3D12_RESOURCE_STATE_RENDER_TARGET) {
                 Transition(list, frame.layerTargets[depth].texture.Get(), frame.layerTargets[depth].state,
                            D3D12_RESOURCE_STATE_RENDER_TARGET);
@@ -2690,7 +2816,11 @@ bool GpuDraw12::Record(ID3D12GraphicsCommandList* list, unsigned slot, D3D12_CPU
             // 内容画完、合成之前跑滤镜链；投影写进父目标，因此位于随后的合成之下。
             // The filter chain runs after the content and before the composite; the shadow writes into the
             // parent target and therefore sits beneath the later composite.
-            if (!ApplyLayerFilters(list, frame, slot, depth, layer, width, height, destination)) return false;
+            // 与 D3D11 一致：滤镜链中途失败时保留层内容，合成照常进行，只是不带剩下的滤镜。
+            // Same as D3D11: a mid-chain failure keeps the layer content and the composite still happens,
+            // just without the remaining filters.
+            if (!ApplyLayerFilters(list, frame, slot, depth, layer, width, height, destination))
+                LogLayerDegrade(LayerDegrade::FilterChain);
             Transition(list, frame.layerTargets[depth].texture.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET,
                        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
             frame.layerTargets[depth].state = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;

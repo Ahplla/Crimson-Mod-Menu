@@ -15,14 +15,15 @@ The SDK collects commands and submits them through the existing CrimsonModMenuAp
 
 | Capability | Current behavior |
 | --- | --- |
-| Text, lines, rectangles, rounded rectangles, ellipses, BGRA images, polygon paths and indexed textured meshes | Supported by the GPU batch. Mesh triangles interpolate vertex colors and UVs. Text uses the active game-language font stack and then installed font fallback. |
+| Text, lines, rectangles, rounded rectangles, ellipses, BGRA images and polygon paths | Supported by both routes. Text uses the active game-language font stack and then installed font fallback. |
 | Rectangular, elliptical and polygon clip scopes | Both GPU routes support eight combined nested scopes, including up to four polygon paths with at most 32 vertices each. Ellipse and polygon edges receive one pixel antialiasing. |
 | Affine transform and opacity scopes | Transform scopes are accepted only by the Surface callback. The Surface callback applies opacity per primitive; the GPU batch rejects transform and opacity scopes. |
 | Two-stop linear gradient | Supported by the Surface callback and GPU batch. |
 | Radial and conic gradients, repeat and mirror tiling | The GPU batch implements these modes through the paint parameters. |
 | Normal, Multiply, Screen, Add, DstOut, DstIn and SrcIn blending | Applied by the GPU command batch when supplied through CrimsonDrawPaint. |
-| Layer bounds and opacity | The Surface callback clips the bounded area and applies opacity per primitive. The GPU batch rejects layer scopes. |
-| Layer filter chains, including blur, shadow, tint, noise and color matrix | Descriptors are declared, but filtered layers are rejected by the command consumer. |
+| Layer bounds and opacity | Both routes accept layer scopes. The Surface callback clips the bounded area and applies opacity per primitive, and the GPU batch isolates the content offscreen and composites it back. |
+| Indexed textured meshes | The drawer builds them, but the host command consumer refuses the mesh command, so a submission that carries one returns zero. |
+| Layer filter chains, including blur, shadow, tint, noise and color matrix | Descriptors are declared and accepted by the command consumer. The GPU renderers refuse a batch that carries a filtered layer, and the Surface route draws the layer without filters and logs once. |
 | Game-frame backdrop sampling | Rejected by all current hosts because no game-frame sampler is connected to the drawing API. |
 | Named offscreen surfaces and drawing a stored surface back as an image | Not implemented. These commands are rejected. Pixel readback is unavailable. |
 

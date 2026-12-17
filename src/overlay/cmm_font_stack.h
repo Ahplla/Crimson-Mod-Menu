@@ -21,9 +21,11 @@ class FontStackCache {
 public:
     static FontStackCache& Instance();
 
-    // 返回当前语言可用的字体栈；语言或字体修订变化前指针保持有效。
-    // Returns the stack for the language; the pointer stays valid until the language or font revision changes.
-    rendering::FontStack* Get(const std::string& language);
+    // 返回当前语言可用的字体栈。返回值持有引用：缓存失效或语言切换只会让缓存放弃自己那份，
+    // 仍持有它的格式与已排好的视图照旧安全绘制。
+    // Returns the stack for the language. The result owns a reference: an invalidation or language switch only
+    // drops the cache's share, so formats and laid-out views that still hold one keep drawing safely.
+    std::shared_ptr<rendering::FontStack> Get(const std::string& language);
     // 字体或语言变化后丢弃缓存，下一次取用时重建。
     // Drop the cache after a font or language change so the next read rebuilds it.
     void Invalidate();
@@ -40,7 +42,9 @@ private:
         // FontLoader owns the archive bytes; keep a reference so the font data stays valid.
         std::vector<std::shared_ptr<const std::vector<std::uint8_t>>> sources;
         std::vector<std::shared_ptr<rendering::NativeFont>> faces;
-        rendering::FontStack stack;
+        // 字体栈本身也按引用共享：缓存淘汰只释放这一份，调用方持有的仍有效。
+        // The stack itself is shared by reference: eviction only releases this share and holders stay valid.
+        std::shared_ptr<rendering::FontStack> stack;
     };
 
     mutable std::mutex mutex_;

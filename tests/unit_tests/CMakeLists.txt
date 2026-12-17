@@ -54,6 +54,7 @@ add_executable(cmm_unit_tests
     cmm_headless_render.cpp
     test_headless_render.cpp
     test_gpu_layer_pixels.cpp
+    test_layer_filter_pixels.cpp
     test_path_draw.cpp
     test_public_page_route.cpp
     test_api_gfx_parity.cpp

@@ -55,10 +55,10 @@ int DrawTextWideEx(
 
     // 字体族留空时由绘制目标按菜单同一套顺序选字：游戏当前语言字体优先，系统字体兜底。
     // An empty family lets the drawing target apply the menu order: game fonts for the current language first, system fonts last.
-    rendering::FontStack custom;
+    auto custom = std::make_shared<rendering::FontStack>();
     if (params && params->custom_font_family && params->custom_font_family[0] != L'\0') {
         if (auto face = OpenInstalledFont(params->custom_font_family))
-            custom.Add(std::shared_ptr<rendering::NativeFont>(std::move(face)));
+            custom->Add(std::shared_ptr<rendering::NativeFont>(std::move(face)));
     }
 
     gfx::TextFormatHolder format = gfx::CreateTextFormat();
@@ -76,7 +76,7 @@ int DrawTextWideEx(
     }
     format->SetParagraphAlignment(valign);
     format->SetWordWrapping(gfx::TextWrap::Wrap);
-    if (custom.Size() > 0) format->SetFonts(&custom);
+    if (custom->Size() > 0) format->SetFonts(custom);
 
     gfx::TextLayoutHolder layout(dc->CreateTextLayout(std::wstring_view(text_wide), format.get(), width, height));
     if (!layout) return 0;

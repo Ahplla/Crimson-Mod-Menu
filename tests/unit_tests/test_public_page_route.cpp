@@ -55,12 +55,18 @@ bool SameInstances(const std::vector<Instance>& left, const std::vector<Instance
     }
     for (std::size_t i = 0; i < left.size(); ++i) {
         if (std::memcmp(&left[i], &right[i], sizeof(Instance)) == 0) continue;
-        char buffer[224]{};
-        std::snprintf(buffer, sizeof(buffer),
-                      "instance %zu differs: bounds %.3f %.3f %.3f %.3f vs %.3f %.3f %.3f %.3f, kind %.1f vs %.1f",
-                      i, left[i].bounds[0], left[i].bounds[1], left[i].bounds[2], left[i].bounds[3],
-                      right[i].bounds[0], right[i].bounds[1], right[i].bounds[2], right[i].bounds[3],
-                      left[i].params[0], right[i].params[0]);
+        char buffer[4096]{};
+        int used = std::snprintf(buffer, sizeof(buffer), "instance %zu differs:", i);
+        // 逐浮点字段打印，任何新加的实例字段都会出现在这里。
+        // Print every float field so any field the instance gains shows up here.
+        const float* leftFields = reinterpret_cast<const float*>(&left[i]);
+        const float* rightFields = reinterpret_cast<const float*>(&right[i]);
+        const std::size_t floatCount = sizeof(Instance) / sizeof(float);
+        for (std::size_t f = 0; f < floatCount && used > 0 && std::size_t(used) < sizeof(buffer); ++f) {
+            if (leftFields[f] == rightFields[f]) continue;
+            used += std::snprintf(buffer + used, sizeof(buffer) - std::size_t(used), " [f%zu] %.4f/%.4f",
+                                  f, double(leftFields[f]), double(rightFields[f]));
+        }
         why = buffer;
         return false;
     }
@@ -104,6 +110,8 @@ struct PageFixture {
     bool Build(float scrollOffset) {
         using namespace cmm::ui;
         record.Attach(1920, 1080);
+        second.Attach(1920, 1080);
+        third.Attach(1920, 1080);
         viewport = ComputeViewportMetrics(1920.0f, 1080.0f);
         if (!controller.Initialize(&record.surface, GetModuleHandleW(nullptr))) return false;
         controller.GetTheme().EnsureResources(&record.surface, GetModuleHandleW(nullptr), "eng");
@@ -178,19 +186,26 @@ struct PageFixture {
         return true;
     }
 
-    // 按当前兼容开关渲染一帧，取出实例列表与像素。
-    // Render one frame under the current compatibility switch and return its instances and pixels.
-    bool Render(std::vector<Instance>& instances, std::vector<std::uint8_t>& pixels) {
-        cmm::test::HeadlessTarget target;
-        target.Resize(1920, 1080);
-        target.Clear(0, 0, 0, 0);
-        record.Begin();
-        record.surface.Clear({0, 0, 0, 0});
-        cmm::ui::Widgets::RenderSettingList(ctx);
-        instances = record.Instances();
-        if (!record.batch.AcceptedAll()) return false;
-        if (!target.Draw(record.batch)) return false;
-        pixels = target.Pixels();
+    // 每一遍渲染各自持有批次与图集：第二遍不会命中第一遍留下的图集位置，比较因此公平。
+    // Each pass owns its batch and atlases, so the second pass cannot inherit atlas positions from the first and the
+    // comparison stays fair.
+    cmm::test::GfxRecord second;
+    cmm::test::GfxRecord third;
+
+    bool Render(cmm::test::GfxRecord& target, std::vector<Instance>& instances,
+                std::vector<std::uint8_t>& pixels) {
+        cmm::test::HeadlessTarget headless;
+        headless.Resize(1920, 1080);
+        headless.Clear(0, 0, 0, 0);
+        target.Begin();
+        target.surface.Clear({0, 0, 0, 0});
+        auto frame = ctx;
+        frame.dc = &target.surface;
+        cmm::ui::Widgets::RenderSettingList(frame);
+        instances = target.Instances();
+        if (!target.batch.AcceptedAll()) return false;
+        if (!headless.Draw(target.batch)) return false;
+        pixels = headless.Pixels();
         return true;
     }
 };
@@ -209,47 +224,66 @@ int CheckScenario(const char* label, float scrollOffset) {
     PageFixture fixture;
     PAGE_EXPECT(fixture.Build(scrollOffset));
 
-    // 关闭兼容开关时页面回到纯私有发射，这就是改动前的记录。
-    // With the compatibility switch off the page records entirely through the private emitter, which is the record
-    // before this change.
+    // 第一段：关闭公共路径，得到改动前的记录与像素。
+    // First pass: public route closed, giving the record and pixels from before this change.
     cmm::gfx::Surface::SetPublicRouteEnabled(false);
+    cmm::gfx::Surface::SetPublicRouteText(false);
     std::vector<Instance> privateInstances;
     std::vector<std::uint8_t> privatePixels;
-    PAGE_EXPECT(fixture.Render(privateInstances, privatePixels));
-    PAGE_EXPECT(!fixture.record.surface.PublicRouteActive());
+    PAGE_EXPECT(fixture.Render(fixture.record, privateInstances, privatePixels));
 
-    // 打开后同一页发出公共命令；位图与文字按缺口计数并仍按私有路径发射。
-    // With it on the same page emits public commands while bitmaps and text count gaps and keep the private emitter.
+    // 第二段：图形与裁剪走公共命令，位图与文字仍是缺口，按私有路径发射。
+    // Second pass: shapes and clips travel as public commands while bitmaps and text stay gaps on the private path.
     cmm::gfx::Surface::SetPublicRouteEnabled(true);
+    cmm::gfx::Surface::SetPublicRouteText(false);
     std::vector<Instance> routedInstances;
     std::vector<std::uint8_t> routedPixels;
-    PAGE_EXPECT(fixture.Render(routedInstances, routedPixels));
-    PAGE_EXPECT(!fixture.record.surface.PublicRouteActive());
-
+    PAGE_EXPECT(fixture.Render(fixture.second, routedInstances, routedPixels));
     const auto stats = cmm::ui::Widgets::SettingListRouteStats();
     ReportCoverage(label, stats, routedInstances.size());
-    // 公共命令必须真的发出去了，否则这次比较没有意义。
-    // Public commands must actually go out, otherwise the comparison proves nothing.
     PAGE_EXPECT(stats.commands > 0);
     PAGE_EXPECT(stats.shapes > 0);
-    // 页面在裁剪作用域内绘制，压入与弹出都要走公共裁剪状态。
-    // The page draws inside a clip scope, so both the push and the pop must travel as public clip state.
     PAGE_EXPECT(stats.clips >= 2);
-    // 位图与文字是已记录的缺口，必须被统计到。
-    // Bitmaps and text are recorded gaps and must be counted.
     PAGE_EXPECT(stats.gapBitmap > 0);
     PAGE_EXPECT(stats.gapText > 0);
 
     std::string why;
     if (!SameInstances(privateInstances, routedInstances, why)) {
-        std::fprintf(stderr, "[FAIL] %s: instance diff (%s)\n", label, why.c_str());
+        std::fprintf(stderr, "[FAIL] %s: instance diff (%s)
+", label, why.c_str());
         return 1;
     }
-    const auto diff = ComparePixels(privatePixels, routedPixels);
-    std::printf("[DIFF] %s: %zu of %zu pixels differ, max channel delta %u\n", label, diff.differing, diff.total,
-                diff.maxDelta);
-    PAGE_EXPECT(diff.differing == 0 && diff.maxDelta == 0);
-    std::printf("[PASS] PublicPageRoute %s\n", label);
+    const auto routedDiff = ComparePixels(privatePixels, routedPixels);
+    std::printf("[DIFF] %s: shapes+clips public -> %zu of %zu pixels differ, max channel delta %u
+", label,
+                routedDiff.differing, routedDiff.total, routedDiff.maxDelta);
+    PAGE_EXPECT(routedDiff.differing == 0 && routedDiff.maxDelta == 0);
+
+    // 第三段：文字也交给公共文字命令，量出与宿主排版引擎的差；这一段只报告，不改默认。
+    // Third pass: text also goes to the public text command so the delta against the host layout engine is measured.
+    // This pass only reports; it does not change the default.
+    cmm::gfx::Surface::SetPublicRouteText(true);
+    std::vector<Instance> textInstances;
+    std::vector<std::uint8_t> textPixels;
+    PAGE_EXPECT(fixture.Render(fixture.third, textInstances, textPixels));
+    const auto textStats = cmm::ui::Widgets::SettingListRouteStats();
+    ReportCoverage(label, textStats, textInstances.size());
+    PAGE_EXPECT(textStats.texts > 0);
+    const auto textDiff = ComparePixels(privatePixels, textPixels);
+    std::string textWhy;
+    const bool textSame = SameInstances(privateInstances, textInstances, textWhy);
+    std::printf("[TEXT] %s: text public -> %zu of %zu pixels differ, max channel delta %u, instances %s
+", label,
+                textDiff.differing, textDiff.total, textDiff.maxDelta, textSame ? "identical" : "differ");
+    if (!textSame) std::printf("[TEXT] %s: first instance difference: %s
+", label, textWhy.c_str());
+    // 一像素以内才算可以接受；超过就明确记录，并且默认仍然关闭文字公共路径。
+    // Within one channel step is the bar; anything above it is recorded and the text route stays off by default.
+    std::printf("[TEXT] %s: verdict %s
+", label, textDiff.maxDelta <= 1 ? "within one pixel step" : "drifts");
+    cmm::gfx::Surface::SetPublicRouteText(false);
+    std::printf("[PASS] PublicPageRoute %s
+", label);
     return 0;
 }
 

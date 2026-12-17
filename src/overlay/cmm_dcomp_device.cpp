@@ -523,10 +523,13 @@ struct DcompBackend::Impl {
         if (shouldDraw) {
             // 绘制目标与字体栈每帧重新绑定；批次在提交前后只属于本帧。
             // The drawing target and font stack are rebound per frame; the batch belongs to this frame only.
-            rendering::FontStack* fonts = FontStackCache::Instance().Get(
+            // 本帧持有字体栈引用：语言切换或字体重载淘汰缓存时，本帧正在绘制的栈仍然有效。
+            // This frame holds a font-stack reference, so a language switch or font reload evicting the cache entry
+            // cannot free the stack this frame is drawing with.
+            const auto fonts = FontStackCache::Instance().Get(
                 I18nManager::Instance().GetActiveLanguage());
             batch.Begin(nullptr);
-            drawingTarget.Attach(&batch, fonts, requestedWidth, requestedHeight);
+            drawingTarget.Attach(&batch, fonts.get(), requestedWidth, requestedHeight);
             cr_output::PublishDcompTarget(&drawingTarget, window, generation);
             painted = DrawLayers(requestedWidth, requestedHeight);
             cr_output::ClearDcompTarget();

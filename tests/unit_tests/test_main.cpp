@@ -3128,6 +3128,7 @@ int TestPublicPageRoute();
 int TestApiGfxParity();
 int TestHeadlessRender();
 int TestGpuLayerPixels();
+int TestLayerFilterPixels();
 int RunHeadlessPageDump(int argc, char** argv);
 int TestToasts();
 int TestRowTooltips();
@@ -3207,6 +3208,7 @@ int main(int argc, char** argv) {
     if (std::getenv("CMM_TEST_TEXT_LAYOUT_ONLY")) return TestTextLayout();
     if (TestBlendCpuHeadlessReferencePixels() != 0) return 1;
     if (TestGpuLayerPixels() != 0) return 1;
+    if (TestLayerFilterPixels() != 0) return 1;
     if (std::getenv("CMM_TEST_GFX_ONLY")) return TestGfxSurface();
     // 只跑公共命令路径的页面验证，先于整条链执行
     // Run only the public route page verification before the long chain

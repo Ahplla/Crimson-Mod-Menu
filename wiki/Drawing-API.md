@@ -21,7 +21,8 @@ Declared is not the same as working. Where a command or a parameter exists in th
 | Rectangles, ellipses, circles, polygons, triangles, quads | Rect, Ellipse, Circle, Polygon, Triangle, Quad | Not available | Rectangle and ellipse kinds, plus path fills for polygons |
 | Path steps, MoveTo through Close | PathBuilder | Not available, point arrays only | Not available, finished vertex lists only |
 | Images, crop and tint | Image overloads, RoundedImage | Not available | CRIMSON_DRAW_BGRA with a source box and tint |
-| Quad mapping | ImageQuad | Not available | CRIMSON_DRAW_MESH, refused by a Direct2D target |
+| Resident images | ResidentImage, Client::CreateImage | Not available | create_image, CRIMSON_DRAW_IMAGE, destroy_image |
+| Quad mapping | ImageQuad | Not available | CRIMSON_DRAW_MESH, refused on both routes |
 | Clip, transform, opacity | Clip, ClipEllipse, ClipPath, Transform, Opacity | Not available | CRIMSON_DRAW_STATE_CLIP, CLIP_ELLIPSE, CLIP_PATH, TRANSFORM, OPACITY, POP |
 | Layer filters | Layer with a filter chain | Not available | CRIMSON_DRAW_LAYER_BEGIN with filters |
 | Game frame layer | GameFrameLayer | Not available | CRIMSON_OVERLAY_GAME_FRAME |
@@ -34,11 +35,11 @@ These operations are declared and validated, and then refused by the current hos
 
 | Request | What the host does | What the caller observes |
 | --- | --- | --- |
-| A layer with one or more filters | Refuses the whole batch before drawing anything | submit_draw_commands returns 0, Flush returns false, the batch is cleared |
-| A layer that requests the game frame | Refuses the layer for every backend, and logs once per process | set_draw_layer returns 0, or the batch returns 0 for a layer scope |
+| A layer with one or more filters | Accepts the submission, then the GPU renderers refuse the batch that carries it, while the Surface route draws the layer without filters | submit_draw_commands returns success and nothing from that batch is drawn on the GPU routes; the Surface route keeps the bounds and the group opacity |
+| A layer that requests the game frame | Refuses it on every backend, and the registration route also logs once per process | set_draw_layer returns 0, or the batch returns 0 for a layer scope without a log line |
 | Offscreen begin and end | Refuses the command, no reusable surface is created or kept | The batch returns 0 |
 | Surface region sampling | Refuses the command, no named surface, backdrop sample or pixel readback exists | The batch returns 0 |
-| A mesh command on a Direct2D target | Refuses the whole batch, a mesh needs the GPU instance batch | The batch returns 0, so draw a plain image instead |
+| A mesh command | Refuses the whole batch on both routes, mesh needs the GPU instance batch | The batch returns 0, so draw a plain image instead |
 | A gradient paint or a non-normal blend mode on a Direct2D target | Refuses the whole batch, those paint fields belong to the GPU instance batch | The batch returns 0 |
 
 ## Style parameters, not calls
@@ -544,7 +545,9 @@ int AddPaths(const CrimsonModMenuApiV1* api) {
 
 An image command draws premultiplied BGRA8 pixels into a destination box. The pixel pointer, the width, the height, the stride and the byte count describe the source, and the stride must cover the width, four bytes per pixel. The source box crops the image: left, top, right and bottom in source pixels, where an all zero or degenerate box takes the whole image. A tint multiplies the image, and a zero tint alpha means no tinting at all.
 
-Quad mapping places the image on four arbitrary corners with per corner texture coordinates, and it travels to the host as a mesh command. A mesh carries up to 1024 vertices and its indices are consumed before the call returns. The GPU instance batch accepts the mesh kind, and a Direct2D drawing target refuses the whole batch that contains one, so a mod that draws through a Direct2D target falls back to a plain image.
+Quad mapping places the image on four arbitrary corners with per corner texture coordinates, and it travels to the host as a mesh command. A mesh carries up to 1024 vertices and its indices are consumed before the call returns. The GPU instance batch accepts the mesh kind, and a Direct2D drawing target refuses the whole batch that carries one, so a mod that draws through a Direct2D target falls back to a plain image.
+
+A bitmap command carries the full pixel block on every submission, so the host uploads it into its atlas again for each frame. That suits a one-off image and wastes work on artwork redrawn every frame, which is what resident images are for. create_image uploads the pixels once and returns an identity; the CRIMSON_DRAW_IMAGE kind then draws that identity without pixels attached, carrying the source box, the multiply tint and an opacity clamped to 0 through 1. Register a given image once, keep the identity for the session, and release it with destroy_image. A released or unknown identity, a source box outside the image, or an opacity outside the range makes the whole batch return 0. The latest C++ SDK wraps the pair in ResidentImage, which registers in its constructor and releases in its destructor.
 
 Rounded image corners are unsupported. The image command carries no corner radius, and a radius written on a bitmap command is ignored, so there is no rounded image operation in any tier. The only route is a closed polygon clip scope wrapped around the image, which the C++ helper RoundedImage builds from four quarter circles, and a host that predates polygon clipping refuses that batch in full.
 
@@ -568,6 +571,19 @@ bool AddImages(crimson::DrawList& batch, const crimson::Surface& sprite) {
     const bool rounded = batch.RoundedImage({200, 200}, {360, 280}, sprite, 12.0f);
     return mapped && rounded;
 }
+
+// Register the pixels once, then draw the identity every frame with a source box and an opacity.
+crimson::ResidentImage RegisterBadge(crimson::Client& client, const std::vector<uint8_t>& pixels,
+                                     uint32_t width, uint32_t height) {
+    return client.CreateImage(pixels.data(), width, height, width * 4u, width * height * 4u);
+}
+
+void AddBadge(crimson::DrawList& batch, const crimson::ResidentImage& badge, uint32_t width,
+              uint32_t height) {
+    const CrimsonColorRGBA tint{255, 255, 255, 255};
+    const crimson::Point far{float(width), float(height)};
+    batch.Image({200, 400}, {360, 460}, badge, {0, 0}, far, tint, 0.8f);
+}
 ```
 
 #### Legacy 1.1.0 C++ SDK
@@ -575,7 +591,7 @@ bool AddImages(crimson::DrawList& batch, const crimson::Surface& sprite) {
 ```cpp
 #include <crimson_mod_menu.hpp>
 
-// 1.1.0 has no image, crop, tint, quad mapping or rounded image call. The render context target
+// 1.1.0 has no image, crop, tint, quad mapping, resident image or rounded image call. The render context target
 // was the only pixel route, and it is null on a command layer, so this guard draws nothing.
 static void DrawImage(const CrimsonOverlayRenderContext* ctx, void* user_data) {
     (void)user_data;
@@ -645,6 +661,38 @@ int SubmitQuad(const CrimsonModMenuApiV1* api, const uint8_t* pixels,
     command.mesh_index_count = 6;
     /* A Direct2D drawing target refuses this batch; draw a plain image there instead. */
     return api->submit_draw_commands(&command, 1);
+}
+
+/* Upload once, draw the identity each frame, release it on unload. */
+uint64_t RegisterImage(const CrimsonModMenuApiV1* api, const uint8_t* pixels,
+                       uint32_t width, uint32_t height) {
+    if (!api || !pixels || !width || !height) return 0;
+    if (!CRIMSON_API_HAS(*api, create_image)) return 0;
+    return api->create_image(pixels, width, height, width * 4u, width * height * 4u);
+}
+
+int AddResidentImage(const CrimsonModMenuApiV1* api, uint64_t image_id) {
+    const CrimsonColorRGBA tint = {255, 255, 255, 255};
+    CrimsonDrawCommand command = {0};
+    if (!api || !image_id) return 0;
+    if (!CRIMSON_API_HAS(*api, submit_draw_commands)) return 0;
+    command.kind = CRIMSON_DRAW_IMAGE;
+    command.left = 200.0f;
+    command.top = 400.0f;
+    command.right = 360.0f;
+    command.bottom = 460.0f;
+    command.image_id = image_id;
+    command.image_opacity = 0.8f;
+    command.source_left = 0.0f;
+    command.source_top = 0.0f;
+    command.source_right = 64.0f;
+    command.source_bottom = 64.0f;
+    command.tint = tint;
+    return api->submit_draw_commands(&command, 1);
+}
+
+void ReleaseImage(const CrimsonModMenuApiV1* api, uint64_t image_id) {
+    if (api && image_id && CRIMSON_API_HAS(*api, destroy_image)) api->destroy_image(image_id);
 }
 ```
 
@@ -754,7 +802,7 @@ int AddScopedContent(const CrimsonModMenuApiV1* api) {
 
 A layer scope isolates its content offscreen, applies bounds clipping and one group opacity, and optionally a filter chain. Filters belong to the layer alone: blur, shadow, colour matrix, tint and noise appear in CrimsonLayerFilter and never as a draw kind, and up to three filters are allowed by the interface.
 
-Any layer that carries at least one filter is refused by the current host. A chain longer than three filters is refused even earlier, before anything is recorded, and the scope reports itself inactive. Within the limit the builder records the layer and the batch fails at submission: submit_draw_commands returns 0, Flush returns false, the batch is cleared, and nothing in it is drawn. The same refusal applies to a layer that requests the game frame, and there the layer call itself returns 0 before any callback lifetime is taken. So a mod that needs a filtered panel must draw it unfiltered and keep the bounds and the group opacity, which work.
+A chain longer than three filters is refused before anything is recorded, and the scope reports itself inactive. A layer that carries one to three filters is accepted by the command consumer: the GPU renderers refuse the batch that contains it, so nothing from that batch is drawn, and the Surface route draws the layer without filters and writes one log line. The same refusal applies to a layer that requests the game frame, and there the layer call itself returns 0 before any callback lifetime is taken. So a mod that needs a filtered panel must draw it unfiltered and keep the bounds and the group opacity, which work.
 
 Local CPU filters are a different feature: the Surface helper offers blur, drop shadow, colour matrix, pattern tiling, masking and Porter Duff compositing on its own pixel buffer, and those run on the CPU when the mod calls them. They are not layer filters and they never reach the host.
 
@@ -772,7 +820,7 @@ bool AddLayerWithFilter(crimson::DrawList& batch, crimson::Client& client) {
         batch.Rect({40, 40}, {340, 180}, {{69, 223, 184, 255}, 0.0f}, 8.0f);
     }
     if (client.Submit(batch)) return true;
-    // The host refused the filtered layer, so nothing was drawn and the batch is already cleared.
+    // The GPU renderers refuse a filtered layer, so nothing from this batch is drawn.
     auto layer = batch.Layer({20, 20}, {360, 200}, 0.6f, {});
     batch.Rect({40, 40}, {340, 180}, {{69, 223, 184, 255}, 0.0f}, 8.0f);
     return client.Submit(batch);

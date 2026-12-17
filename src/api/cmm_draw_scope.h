@@ -1,6 +1,7 @@
 #pragma once
 
 #include "crimson_mod_menu_api.h"
+#include <cstdint>
 
 namespace cmm::api {
 // 只在当前线程的绘制回调中借用目标，嵌套调用退出后恢复。
