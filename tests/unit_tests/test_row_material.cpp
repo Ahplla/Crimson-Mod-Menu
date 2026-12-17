@@ -198,7 +198,14 @@ int TestNativeRowMaterial() {
             ROW_CHECK(render(kinds[layer],.37f,0,0));
             ROW_CHECK(assets.NativeSurfaceBuildCount() == built);
             ROW_CHECK(record.Instances().size() == 1);
-            ROW_CHECK(std::abs(record.Instances().front().color[3] - .37f) < .001f);
+            // 记录的 tint alpha 是 8 位通道：Pack 取 lround(0.37*255)=94，UiQuad 存 94/255，
+            // 所以派生期望是 94/255 而不是浮点 0.37（量化误差 0.00137 已经超过旧的 .001 容差）。
+            // The recorded tint alpha is an 8-bit channel: Pack rounds 0.37*255 to 94 and UiQuad stores 94/255,
+            // so the derived expectation is 94/255 rather than the float 0.37 (the quantization error 0.00137
+            // already exceeds the old .001 tolerance). The print keeps the actual value visible on failure.
+            std::printf("[ROW] opacity .37 -> recorded alpha %.6f, derived 94/255 = %.6f\n",
+                        record.Instances().front().color[3], 94.0f / 255.0f);
+            ROW_CHECK(std::abs(record.Instances().front().color[3] - 94.0f / 255.0f) < 1e-6f);
             ROW_CHECK(record.Instances().front().texture[0] == instance.texture[0] &&
                       record.Instances().front().texture[1] == instance.texture[1]);
         }
@@ -213,7 +220,17 @@ int TestNativeRowMaterial() {
         }
         ROW_CHECK(record.Instances().size() == 24 * kinds.size());
         ROW_CHECK(assets.NativeSurfaceBuildCount() == warmBuilds);
-        for (const auto& quad : record.Instances()) ROW_CHECK(std::abs(quad.color[3] - .5f) < .001f);
+        // 与上面的 .37 同类：不透明度 .5 经 Pack 量化到 8 位 alpha（lround(0.5*255)=lround(127.5)=128，
+        // 半值远离零舍入），UiQuad 存 128/255=0.501961，与 0.5 相差 0.00196，旧的 .001 容差永远无法成立。
+        // Same class as the .37 case above: opacity .5 is quantised to an 8-bit alpha by Pack
+        // (lround(0.5*255)=lround(127.5)=128, halves round away from zero), and UiQuad stores
+        // 128/255=0.501961, which differs from 0.5 by 0.00196 — the old .001 tolerance could never hold.
+        for (const auto& quad : record.Instances()) {
+            if (std::abs(quad.color[3] - 128.0f / 255.0f) >= 1e-6f)
+                std::printf("[ROW] opacity .5 -> recorded alpha %.6f, derived 128/255 = %.6f\n",
+                            quad.color[3], 128.0f / 255.0f);
+            ROW_CHECK(std::abs(quad.color[3] - 128.0f / 255.0f) < 1e-6f);
+        }
 
         // 菜单的小按钮复用行材质；窄宽度适配不能因渐变量化失败而把三层全部变透明。
         // Small menu buttons reuse row materials; narrow-width adaptation must not make the layers transparent when gradient quantization is unsupported.

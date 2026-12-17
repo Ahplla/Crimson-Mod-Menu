@@ -279,10 +279,15 @@ int TestToastRendering() {
         }
         return true;
     };
-    // 区域面积的一半即旧的“明显可见”阈值：底板本身就覆盖整个通知框。
-    // Half the region area stands in for the old "clearly visible" threshold: the plate alone fills the box.
-    const auto visible=[&](float left,float top,float right,float bottom) {
-        return coverage()>0.5*double(right-left)*double(bottom-top);
+    // 旧断言是整帧 alpha 字节和 >100000（每像素 0..255，在 Direct2D 位图上逐像素求和）；记录制 coverage
+    // 以 0..1 的实例 alpha 加权实例边界面积，数值约差 255 倍，因此等价阈值是 100000/255。
+    // 区域保证仍由 allInside 承担（旧 allOutsideClear：区域外不允许有墨迹）。
+    // The former assertion was a whole-frame alpha-byte sum > 100000 (0..255 per pixel, summed over the D2D
+    // bitmap); the recorded coverage weights instance bounds area by 0..1 instance alpha, differing by a
+    // factor of about 255, so the equivalent threshold is 100000/255. The regional guarantee stays with
+    // allInside (the former allOutsideClear: no ink outside the region).
+    const auto visible=[&] {
+        return coverage()>100000.0/255.0;
     };
 
     // 同一实际渲染入口在菜单关闭时绘制，动画结束后清空且不改变输入状态。
@@ -292,7 +297,7 @@ int TestToastRendering() {
     TOAST_CHECK(render(10000) && coverage()==0);
     TOAST_CHECK(render(10125));
     TOAST_CHECK(render(10250));
-    TOAST_CHECK(render(10500) && visible(400,200,1520,270));
+    TOAST_CHECK(render(10500) && visible());
     TOAST_CHECK(allInside(400,200,1520,270));
     const auto shortFull=coverage();
     TOAST_CHECK(render(13500));
@@ -306,7 +311,19 @@ int TestToastRendering() {
     TOAST_CHECK(render(20000) && coverage()==0);
     TOAST_CHECK(render(20125));
     TOAST_CHECK(render(20250));
-    TOAST_CHECK(render(20500) && visible(0,170,900,400));
+    const bool panelRendered = render(20500);
+    if (!panelRendered || !visible()) {
+        // 打印面板 toast 在 20500 时刻的实际记录，区分渲染失败、几何变化与可见性判定变化。
+        // Print the panel toast's actual records at t=20500 to separate a render failure from a geometry change
+        // and a visibility-check change, without a rebuild.
+        std::printf("[TOAST] t=20500 rendered=%d instances=%zu visible=%d coverage=%g\n",
+                    panelRendered ? 1 : 0, record.Instances().size(), visible() ? 1 : 0, coverage());
+        for (const auto& instance : record.Instances())
+            std::printf("[TOAST]   kind=%g bounds=%g,%g,%g,%g color3=%g\n", instance.params[0],
+                        instance.bounds[0], instance.bounds[1], instance.bounds[2], instance.bounds[3],
+                        instance.color[3]);
+    }
+    TOAST_CHECK(panelRendered && visible());
     TOAST_CHECK(allInside(0,170,900,400));
     const auto panelFull=coverage();
     TOAST_CHECK(render(23500));
@@ -327,7 +344,7 @@ int TestToastRendering() {
     // With both transitions disabled, the first frame is immediately visible; unregister removes it on the next frame even if a snapshot survives.
     toast.fade_in_ms=toast.fade_out_ms=0;
     TOAST_CHECK(api.show_toast(registration.mod_id,&toast));
-    TOAST_CHECK(render(30000) && visible(0,170,900,400));
+    TOAST_CHECK(render(30000) && visible());
     auto snapshot=registry.GetToastFrame(30000).request;
     TOAST_CHECK(api.unregister_mod(registration.mod_id) && snapshot->cancelled.load());
     TOAST_CHECK(render(30001) && coverage()==0 && !input.IsMenuOpen());

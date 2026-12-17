@@ -6,6 +6,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstring>
+#include <limits>
 #include <mutex>
 #include <new>
 #include <unordered_map>
@@ -49,6 +50,18 @@ bool HostImageProvider(void*, std::uint64_t id, const std::uint8_t** pixels, uns
     *revision = bitmap->GetRevision();
     return true;
 }
+
+// 画刷不透明度在发射前折进颜色的 alpha：公共命令与私有实例因此看到同一个值，
+// 两条路径不会再出现‘公共路淡、私有路全强度’的差别。
+// The brush opacity folds into the colour's alpha before emission, so the public command and the private
+// instance see the same value and the two routes can no longer disagree.
+Color Faded(const Color& color, float brushOpacity) {
+    Color faded = color;
+    faded.a = std::clamp(faded.a, 0.0f, 1.0f) * std::clamp(brushOpacity, 0.0f, 1.0f);
+    return faded;
+}
+
+Color Faded(const Brush& brush) { return Faded(brush.GetColor(), brush.GetOpacity()); }
 
 CrimsonColorRGBA Pack(const Color& color, float opacity) {
     const auto channel = [](float value) {
@@ -173,7 +186,16 @@ bool Surface::CreateLinearGradientBrush(const Color& start, const Color& end, co
 
 bool Surface::CreateBitmapFromPixels(const std::uint8_t* pixels, unsigned width, unsigned height, unsigned stride,
                                      Bitmap** out) const {
-    if (!out || !pixels || !width || !height || stride < width * 4u) return false;
+    if (!out || !pixels || !width || !height) return false;
+    // 乘法先提升到 64 位再比较：width * 4u 在 32 位无符号下会先溢出，让超大宽度绕过检查，
+    // 随后的 resize 与 memcpy 却按真实尺寸计算，因而越界。
+    // Widen before multiplying: width * 4u overflows in 32-bit unsigned and would let an huge width past
+    // the check, while the resize and memcpy below use the real size and run out of bounds.
+    const std::uint64_t rowBytes = std::uint64_t(width) * 4u;
+    const std::uint64_t maxSize = std::numeric_limits<std::size_t>::max();
+    if (rowBytes > maxSize || std::uint64_t(height) > maxSize / rowBytes) return false;
+    if (std::uint64_t(stride) > maxSize / std::uint64_t(height)) return false;
+    if (std::uint64_t(stride) < rowBytes) return false;
     // 单调递增的身份，保证图集登记与地址复用无关。
     // A monotonic identity keeps atlas registration independent of address reuse.
     static std::atomic<std::uint64_t> s_nextBitmapId{1};
@@ -226,7 +248,7 @@ bool Surface::CreateLayer(Layer** out) const {
 
 void Surface::FillOpacityMask(Bitmap* bitmap, Brush* brush, int, const Rect& destination, const Rect& source) {
     if (!brush) return;
-    FillBitmap(bitmap, destination, source, brush->GetColor());
+    FillBitmap(bitmap, destination, source, Faded(*brush));
 }
 
 // 位图填充：画刷带位图时按画刷变换平铺，否则绘制单张图。
@@ -248,7 +270,7 @@ void Surface::FillRectangleBitmap(const Rect& rect, Brush* brush) {
     for (float y = startY; y < bounds.bottom; y += tileHeight) {
         for (float x = startX; x < bounds.right; x += tileWidth) {
             if (x + tileWidth <= bounds.left || y + tileHeight <= bounds.top) continue;
-            FillBitmap(bitmap, {x, y, x + tileWidth, y + tileHeight}, source, brush->GetColor());
+            FillBitmap(bitmap, {x, y, x + tileWidth, y + tileHeight}, source, Faded(*brush));
         }
     }
     (void)clip;
@@ -334,12 +356,12 @@ void Surface::FillPath(const Point* points, unsigned count, Brush* brush) {
     // 公共命令路径：点集先变换到设备空间，再由公共路径命令走同一套三角化。
     // Public route: the point list is transformed into device space and the public path command runs the same
     // triangulation.
-    if (publicRoute_ && RoutePath(points, count, brush->GetColor(), 0.0f, false, true)) return;
+    if (publicRoute_ && RoutePath(points, count, Faded(*brush), 0.0f, false, true)) return;
     // 先变换再三角化：旋转、缩放后的路径按设备坐标一角一角地铺开。
     // Transform first, triangulate second, so a rotated or scaled path lays out corner by corner in device space.
     std::vector<Point> device(count);
     for (unsigned i = 0; i < count; ++i) device[i] = transform_.Apply(points[i].x, points[i].y);
-    batch_->FillPath(device.data(), count, Pack(brush->GetColor(), opacity_), clip);
+    batch_->FillPath(device.data(), count, Pack(Faded(*brush), opacity_), clip);
 }
 
 void Surface::DrawPath(const Point* points, unsigned count, Brush* brush, float stroke, bool closed) {
@@ -349,10 +371,10 @@ void Surface::DrawPath(const Point* points, unsigned count, Brush* brush, float 
     // 公共命令路径：描边路径走公共折线描边；闭合折线没有公共参数，计缺口后回退。
     // Public route: a stroke path goes out as the public polyline stroke; a closed polyline has no public parameter,
     // so it counts a gap and falls back.
-    if (publicRoute_ && RoutePath(points, count, brush->GetColor(), stroke, closed, false)) return;
+    if (publicRoute_ && RoutePath(points, count, Faded(*brush), stroke, closed, false)) return;
     std::vector<Point> device(count);
     for (unsigned i = 0; i < count; ++i) device[i] = transform_.Apply(points[i].x, points[i].y);
-    batch_->StrokePath(device.data(), count, Pack(brush->GetColor(), opacity_), stroke, closed, clip);
+    batch_->StrokePath(device.data(), count, Pack(Faded(*brush), opacity_), stroke, closed, clip);
 }
 
 bool Surface::Submit(const CrimsonDrawCommand* commands, unsigned count) {
@@ -686,11 +708,11 @@ bool Surface::RouteFillRectangle(const Rect& rect, Brush* brush) {
         // CRIMSON_DRAW_IMAGE or stays on the private path.
         return false;
     }
-    if (!brush->IsGradient()) return RouteShape(rect, brush->GetColor(), 0.0f, 0.0f, 0.0f, Clips());
+    if (!brush->IsGradient()) return RouteShape(rect, Faded(*brush), 0.0f, 0.0f, 0.0f, Clips());
     const auto& stops = brush->Stops();
     // 少于两个停靠点的渐变画刷等价于起点到终点色的线性渐变。
     // A gradient brush with fewer than two stops equals the two-stop span from its start colour to its end colour.
-    if (stops.size() < 2) return RouteGradient(rect, brush->GetColor(), brush->EndColor(), brush->Vertical());
+    if (stops.size() < 2) return RouteGradient(rect, Faded(*brush), Faded(brush->EndColor(), brush->GetOpacity()), brush->Vertical());
     // 多段渐变：与私有路径一样逐段线性插值，每段一条公共渐变命令。
     // A multi-stop gradient interpolates span by span like the private path, one public gradient command per span.
     const auto bounds = TransformRect(rect);
@@ -715,8 +737,8 @@ bool Surface::RouteFillRectangle(const Rect& rect, Brush* brush) {
         command.top = part.top;
         command.right = part.right;
         command.bottom = part.bottom;
-        command.color = Pack(stops[i].color, opacity_);
-        command.color_secondary = Pack(stops[i + 1].color, opacity_);
+        command.color = Pack(Faded(stops[i].color, brush->GetOpacity()), opacity_);
+        command.color_secondary = Pack(Faded(stops[i + 1].color, brush->GetOpacity()), opacity_);
         command.gradient_vertical = vertical ? 1.0f : 0.0f;
         if (routeStats_) {
             ++routeStats_->commands;
@@ -859,43 +881,43 @@ void Surface::FillRectangle(const Rect& rect, Brush* brush) {
                 }
                 if (part.Empty()) continue;
                 batch_->Gradient(part.left, part.top, part.right, part.bottom,
-                                 Pack(stops[i].color, opacity_), Pack(stops[i + 1].color, opacity_), vertical);
+                                 Pack(Faded(stops[i].color, brush->GetOpacity()), opacity_), Pack(Faded(stops[i + 1].color, brush->GetOpacity()), opacity_), vertical);
             }
             return;
         }
-        FillGradient(rect, brush->GetColor(), brush->EndColor(), brush->Vertical());
+        FillGradient(rect, Faded(*brush), Faded(brush->EndColor(), brush->GetOpacity()), brush->Vertical());
         return;
     }
-    Emit(rect, brush->GetColor(), 0.0f, 0.0f, 0.0f, Clips());
+    Emit(rect, Faded(*brush), 0.0f, 0.0f, 0.0f, Clips());
 }
 
 void Surface::DrawRectangle(const Rect& rect, Brush* brush, float stroke) {
     if (!brush) return;
-    Emit(rect, brush->GetColor(), 0.0f, stroke, 0.0f, Clips());
+    Emit(rect, Faded(*brush), 0.0f, stroke, 0.0f, Clips());
 }
 
 void Surface::FillRoundedRectangle(const RoundedRect& shape, Brush* brush) {
     if (!brush) return;
-    Emit(shape.rect, brush->GetColor(), 0.0f, 0.0f, shape.radiusX, Clips());
+    Emit(shape.rect, Faded(*brush), 0.0f, 0.0f, shape.radiusX, Clips());
 }
 
 void Surface::DrawRoundedRectangle(const RoundedRect& shape, Brush* brush, float stroke) {
     if (!brush) return;
-    Emit(shape.rect, brush->GetColor(), 0.0f, stroke, shape.radiusX, Clips());
+    Emit(shape.rect, Faded(*brush), 0.0f, stroke, shape.radiusX, Clips());
 }
 
 void Surface::FillEllipse(const Ellipse& shape, Brush* brush) {
     if (!brush) return;
     const Rect bounds{shape.center.x - shape.radiusX, shape.center.y - shape.radiusY,
                       shape.center.x + shape.radiusX, shape.center.y + shape.radiusY};
-    Emit(bounds, brush->GetColor(), 1.0f, 0.0f, 0.0f, Clips());
+    Emit(bounds, Faded(*brush), 1.0f, 0.0f, 0.0f, Clips());
 }
 
 void Surface::DrawEllipse(const Ellipse& shape, Brush* brush, float stroke) {
     if (!brush) return;
     const Rect bounds{shape.center.x - shape.radiusX, shape.center.y - shape.radiusY,
                       shape.center.x + shape.radiusX, shape.center.y + shape.radiusY};
-    Emit(bounds, brush->GetColor(), 1.0f, stroke, 0.0f, Clips());
+    Emit(bounds, Faded(*brush), 1.0f, stroke, 0.0f, Clips());
 }
 
 void Surface::DrawLine(const Point& from, const Point& to, Brush* brush, float stroke) {
@@ -904,8 +926,8 @@ void Surface::DrawLine(const Point& from, const Point& to, Brush* brush, float s
     const Point b = transform_.Apply(to.x, to.y);
     // 公共命令路径：两端点已落在设备空间，公共直线命令用同样的两点作包围框。
     // Public route: the endpoints already sit in device space and the public line command reuses them as its box.
-    if (publicRoute_ && RouteLine(a, b, brush->GetColor(), stroke)) return;
-    batch_->Shape({a.x, a.y, b.x, b.y}, Pack(brush->GetColor(), opacity_), 2.0f, stroke, 0.0f, Clips());
+    if (publicRoute_ && RouteLine(a, b, Faded(*brush), stroke)) return;
+    batch_->Shape({a.x, a.y, b.x, b.y}, Pack(Faded(*brush), opacity_), 2.0f, stroke, 0.0f, Clips());
 }
 
 void Surface::FillGradient(const Rect& rect, const Color& start, const Color& end, bool vertical) {
@@ -997,9 +1019,9 @@ void Surface::DrawTextLayout(const Point& origin, TextLayoutView* layout, Brush*
     // Public route: with the text route open the draw goes to the public text command, which lays the lines out
     // itself; with it closed, or when the command cannot express the draw, the private layout emitter keeps it. The
     // two results are not point-for-point identical, so it stays off until a test has measured the delta.
-    if (publicRoute_ && PublicRouteText() && RouteText(origin, layout, brush->GetColor(), decoration)) return;
+    if (publicRoute_ && PublicRouteText() && RouteText(origin, layout, Faded(*brush), decoration)) return;
     if (publicRoute_ && !PublicRouteText()) CountGap(&PublicRouteStats::gapText);
-    const auto color = Pack(brush->GetColor(), opacity_);
+    const auto color = Pack(Faded(*brush), opacity_);
     const Rect clip = Clips() ? *Clips() : Rect{0.0f, 0.0f, float(width_), float(height_)};
     // 文字按逻辑坐标排版，绘制时按当前变换的缩放在设备像素栅格化。
     // Text lays out in logical coordinates and rasterizes in device pixels at the transform's scale.
