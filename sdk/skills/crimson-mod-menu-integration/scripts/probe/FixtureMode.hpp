@@ -21,6 +21,7 @@ enum class FixtureMode {
     Prefix1040,
     Prefix1048,
     Prefix1056,
+    Prefix1064,
     NullBackend,
     NullKeyHints,
     NullFunctionIcon,
@@ -50,4 +51,5 @@ enum class FixtureMode {
     NullDrawEditor,
     NullGetFontInfo,
     NullSetDrawLayer,
+    NullMeasureText,
 };

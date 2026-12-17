@@ -31,11 +31,17 @@ bool Valid(const CrimsonDrawCommand& command) {
     // exempt from the increasing-width-and-height rule.
     const bool strokePath = command.kind == CRIMSON_DRAW_PATH_STROKE;
     const bool fillPath = command.kind == CRIMSON_DRAW_PATH_FILL;
-    if (!(command.kind >= CRIMSON_DRAW_TEXT_UTF8 && command.kind <= CRIMSON_DRAW_PATH_STROKE) ||
+    // 裁剪状态只借用包围框描述裁剪区域，也可以退化为空框表示把内容全部裁掉。
+    // The clip state only borrows the box as its region and may collapse to an empty box, which hides everything.
+    const bool clipState = command.kind == CRIMSON_DRAW_STATE_CLIP;
+    const bool popState = command.kind == CRIMSON_DRAW_STATE_POP;
+    if (!((command.kind >= CRIMSON_DRAW_TEXT_UTF8 && command.kind <= CRIMSON_DRAW_PATH_STROKE) || clipState ||
+          popState) ||
         !std::isfinite(command.left) || !std::isfinite(command.top) ||
         !std::isfinite(command.right) || !std::isfinite(command.bottom) ||
         !std::isfinite(command.stroke_width) || command.stroke_width < 0 ||
         !std::isfinite(command.radius) || command.radius < 0) return false;
+    if (clipState || popState) return true;
     if (fillPath || strokePath) {
         // 空指针、零点数与超过上限的点数一律拒绝，避免按不可信长度读取。
         // Reject a null list, a zero count and any count above the cap so nothing reads an untrusted length.
@@ -57,11 +63,12 @@ bool Valid(const CrimsonDrawCommand& command) {
 // a fan in the caller instead of losing the shape.
 constexpr float kCrossEpsilon = 1.0e-6f;
 
-// 批次内部的路径点数上限：ABI 命令另有 CRIMSON_DRAW_MAX_PATH_POINTS 的 256 点约束，
-// 而宿主自己的路径（展平后的圆弧与图表折线）只受三角化的 O(n²) 成本约束。
-// Internal point cap for the batch: ABI commands keep their own 256-point CRIMSON_DRAW_MAX_PATH_POINTS limit, while
-// the host's own paths (flattened arcs, chart polylines) are bounded only by the O(n²) triangulation cost.
-constexpr unsigned kMaxBatchPathPoints = 4096u;
+// 简单性判定是 O(n²)：点数很大时跳过它，耳切卡住后同样退化到扇形，
+// 于是 MaxPathPoints 的 4096 点也不会拖慢一帧。
+// The simplicity test is O(n²): above this size it is skipped and a stalled ear clip still degrades to a fan, so a
+// 4096-point path never stalls a frame.
+constexpr unsigned kSimpleTestLimit = 512u;
+constexpr unsigned kMaxBatchPathPoints = GpuDrawBatch::MaxPathPoints;
 
 float Cross(const Point& a, const Point& b, const Point& c) noexcept {
     return (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
@@ -168,6 +175,10 @@ struct Instance {
     float4 params;
     float4 uvRect;
     float4 clip;
+    // 旋转位图的 UV 基底：xy 第一条边向量，zw 第二条边向量，原点为 bounds.xy；全零表示轴对齐。
+    // UV basis of a rotated bitmap: xy is the first edge vector and zw the second, with the origin in bounds.xy;
+    // all zero means axis-aligned.
+    float4 uvBasis;
 };
 StructuredBuffer<Instance> instances : register(t0);
 Texture2D<float4> atlas : register(t1);
@@ -203,6 +214,11 @@ Vertex VS(uint vertex : SV_VertexID, uint id : SV_InstanceID) {
     } else if (kind < 2) {
         float pad = 1.0 + item.params.y * 0.5;
         position += lerp(-pad, pad, uv);
+    } else if (kind == 6 && (dot(item.uvBasis.xy, item.uvBasis.xy) + dot(item.uvBasis.zw, item.uvBasis.zw)) > 0) {
+        // 旋转位图：每个角取原点加两条边向量的组合，各自带自己的 uv，旋转与错切都精确。
+        // A rotated bitmap: each corner is the origin plus a combination of the two edge vectors, so every corner
+        // carries its own uv and rotation and shear are exact.
+        position = item.bounds.xy + uv.x * item.uvBasis.xy + uv.y * item.uvBasis.zw;
     }
     Vertex output;
     output.position = float4(position / size * float2(2, -2) + float2(-1, 1), 0, 1);
@@ -244,7 +260,22 @@ float4 PS(Vertex input) : SV_TARGET {
         return float4(color.rgb * color.a, color.a);
     }
     if (kind == 6) {
-        float2 t = (p - item.bounds.xy) / (item.bounds.zw - item.bounds.xy);
+        float2 basisU = item.uvBasis.xy;
+        float2 basisV = item.uvBasis.zw;
+        float2 t;
+        if (dot(basisU, basisU) + dot(basisV, basisV) > 0) {
+            // 旋转位图：解出角点坐标 (u,v)，越出 [0,1] 的像素不画，与轴对齐位图的硬边一致。
+            // A rotated bitmap solves its corner coordinates (u,v); anything outside [0,1] is dropped, matching the
+            // hard edge of an axis-aligned bitmap.
+            float2 d = p - item.bounds.xy;
+            float determinant = basisU.x * basisV.y - basisU.y * basisV.x;
+            if (abs(determinant) < 0.000001) discard;
+            t = float2((d.x * basisV.y - d.y * basisV.x) / determinant,
+                       (basisU.x * d.y - basisU.y * d.x) / determinant);
+            if (any(t < 0) || any(t > 1)) discard;
+        } else {
+            t = (p - item.bounds.xy) / (item.bounds.zw - item.bounds.xy);
+        }
         float4 texel = uiAtlas.Sample(sampler0, lerp(item.uvRect.xy, item.uvRect.zw, t));
         color = float4(texel.rgb / max(texel.a, 0.00001) * item.color.rgb, texel.a * item.color.a);
         if (white > 0) color.rgb = LinearSrgb(color.rgb) * (white / 80.0);
@@ -255,6 +286,20 @@ float4 PS(Vertex input) : SV_TARGET {
         float t = item.params.z > 0.5
             ? saturate((p.y - item.bounds.y) / max(span.y, 0.0001))
             : saturate((p.x - item.bounds.x) / max(span.x, 0.0001));
+        const float mode = item.uvBasis.x;
+        const float2 uv = (p - item.bounds.xy) / max(span, float2(0.0001, 0.0001));
+        const float angle = item.uvBasis.y;
+        const float2 direction = float2(cos(angle), sin(angle));
+        if (mode == 1) t = 0.5 + dot(uv - 0.5, direction) / (abs(direction.x) + abs(direction.y));
+        else if (mode == 2) t = length(uv - 0.5) * 2;
+        else if (mode == 3) t = frac((atan2(uv.y - 0.5, uv.x - 0.5) - angle) / 6.283185307);
+        if (abs(item.uvBasis.z) > 0) {
+            const float scale = abs(item.uvBasis.z);
+            t = t * scale + item.uvBasis.w;
+            t = item.uvBasis.z < 0 ? 1 - abs(frac(t * 0.5) * 2 - 1) : frac(t);
+        } else {
+            t = saturate(t + item.uvBasis.w);
+        }
         color = lerp(item.color, item.uvRect, t);
     } else if (kind >= 3) {
         float2 t = (p - item.bounds.xy) / (item.bounds.zw - item.bounds.xy);
@@ -351,10 +396,16 @@ void GpuDrawBatch::Begin(NativeFont* font) {
         glyphX_ = glyphY_ = glyphRowHeight_ = 0;
     }
     instances_.clear();
+    // 混合模式每帧回到默认值，避免上一帧的模式泄漏到本帧。
+    // The blend mode returns to its default every frame so a previous frame's mode never leaks into this one.
+    blend_ = BlendMode::Normal;
     imageX_ = imageRowHeight_ = 0;
     imageY_ = AtlasHeight;
     glyphRows_ = 0;
     acceptedAll_ = true;
+    // 每帧从空裁剪栈开始；页面在帧内向内压入并在结束前弹出。
+    // Every frame starts with an empty clip stack; a page pushes within the frame and pops before it ends.
+    clipStates_.clear();
 }
 
 bool GpuDrawBatch::Allocate(unsigned width, unsigned height, Region& region) {
@@ -403,6 +454,10 @@ void GpuDrawBatch::Quad(float left, float top, float right, float bottom, Crimso
             instance.clip[3] = clip->bottom;
         }
     }
+    // 混合模式随实例携带，落在参数块唯一空闲的第四个 float 上，实例布局不变。
+    // The blend mode rides with the instance in the parameter block's only unused fourth float, so the layout
+    // does not change.
+    instance.params[3] = float(static_cast<std::uint32_t>(blend_));
     instances_.push_back(instance);
 }
 
@@ -440,8 +495,28 @@ bool GpuDrawBatch::AddImage(const CrimsonDrawCommand& command) {
 // Gradient commands reuse the existing Gradient emitter, taking bounds from the command and the second stop and
 // axis from the appended fields.
 bool GpuDrawBatch::AddGradient(const CrimsonDrawCommand& command) {
-    return Gradient(command.left, command.top, command.right, command.bottom,
-                    command.color, command.color_secondary, command.gradient_vertical != 0.f);
+    const auto* paint = command.paint;
+    const bool configured = paint && paint->struct_size >= offsetof(CrimsonDrawPaint, layer);
+    if (configured && (paint->gradient_mode < CRIMSON_GRADIENT_AXIS ||
+        paint->gradient_mode > CRIMSON_GRADIENT_CONIC ||
+        paint->gradient_tiling < CRIMSON_GRADIENT_CLAMP || paint->gradient_tiling > CRIMSON_GRADIENT_MIRROR ||
+        !std::isfinite(paint->gradient_angle) || !std::isfinite(paint->gradient_repeat_scale) ||
+        !std::isfinite(paint->gradient_repeat_offset))) return false;
+
+    const auto start = instances_.size();
+    if (!Gradient(command.left, command.top, command.right, command.bottom,
+                  command.color, command.color_secondary, command.gradient_vertical != 0.f)) return false;
+    if (!configured || instances_.size() == start) return true;
+
+    auto& parameters = instances_.back().uvBasis;
+    parameters[0] = float(paint->gradient_mode);
+    parameters[1] = std::remainder(paint->gradient_angle, 6.283185307f);
+    if (paint->gradient_tiling != CRIMSON_GRADIENT_CLAMP) {
+        const float scale = paint->gradient_repeat_scale > 0 ? paint->gradient_repeat_scale : 1.f;
+        parameters[2] = paint->gradient_tiling == CRIMSON_GRADIENT_MIRROR ? -scale : scale;
+    }
+    parameters[3] = paint->gradient_repeat_offset;
+    return true;
 }
 
 // 路径命令：校验已在 Valid 完成，这里只把 ABI 点集搬进本地数组后走与宿主相同的展开发射。
@@ -482,6 +557,10 @@ bool GpuDrawBatch::Triangle(const Point& p0, const Point& p1, const Point& p2, C
         instance.clip[2] = clip->right;
         instance.clip[3] = clip->bottom;
     }
+    // 混合模式随实例携带，落在参数块唯一空闲的第四个 float 上，实例布局不变。
+    // The blend mode rides with the instance in the parameter block's only unused fourth float, so the layout
+    // does not change.
+    instance.params[3] = float(static_cast<std::uint32_t>(blend_));
     instances_.push_back(instance);
     return true;
 }
@@ -500,6 +579,16 @@ bool GpuDrawBatch::FillPath(const Point* points, unsigned count, CrimsonColorRGB
             if (!Triangle(points[0], points[i], points[i + 1], color, clip)) return false;
         return true;
     };
+    if (count > kSimpleTestLimit) {
+        // 大路径只做耳切；卡住时同样退化到扇形，把 O(n²) 的简单性判定挡在帧预算之外。
+        // A large path is ear clipped alone; a stall still degrades to the fan, keeping the O(n²) simplicity test off
+        // the frame budget.
+        const auto large = EarClip(points, count);
+        if (large.empty()) return emitFan();
+        for (std::size_t i = 0; i + 2 < large.size(); i += 3)
+            if (!Triangle(points[large[i]], points[large[i + 1]], points[large[i + 2]], color, clip)) return false;
+        return true;
+    }
     if (!SimplePolygon(points, count)) return emitFan();
     const auto triangles = EarClip(points, count);
     if (triangles.empty()) return emitFan();
@@ -633,19 +722,67 @@ bool GpuDrawBatch::TextLine(std::string_view text, const CrimsonDrawCommand& com
     return true;
 }
 
+// 给刚追加的实例盖当前裁剪框：自身没有裁剪框的直接取当前框，已有裁剪框的取两者的交集。
+// 着色器只在 clip.z 大于 clip.x 时裁剪，因此零框等于不裁剪，而空框天然把内容全部丢掉。
+// Stamp the active clip box onto the instances just appended: one without a box of its own takes the active box and
+// one that already has a box takes the intersection. The shader clips only while clip.z is above clip.x, so a zero box
+// means no clipping and an empty box hides its content by construction.
+void GpuDrawBatch::ApplyClipState(std::size_t first) {
+    if (clipStates_.empty()) return;
+    const Rect& clip = clipStates_.back();
+    for (std::size_t i = first; i < instances_.size(); ++i) {
+        auto& instance = instances_[i];
+        const bool own = instance.clip[2] > instance.clip[0] && instance.clip[3] > instance.clip[1];
+        instance.clip[0] = own ? (std::max)(instance.clip[0], clip.left) : clip.left;
+        instance.clip[1] = own ? (std::max)(instance.clip[1], clip.top) : clip.top;
+        instance.clip[2] = own ? (std::min)(instance.clip[2], clip.right) : clip.right;
+        instance.clip[3] = own ? (std::min)(instance.clip[3], clip.bottom) : clip.bottom;
+    }
+}
+
 bool GpuDrawBatch::Append(const CrimsonDrawCommand* commands, std::uint32_t count) {
     if (!commands || !count || count > CRIMSON_DRAW_MAX_COMMANDS) return acceptedAll_ = false;
     const size_t begin = instances_.size();
+    const size_t clipBegin = clipStates_.size();
     for (std::uint32_t i = 0; i < count; ++i) {
         const auto& c = commands[i];
-        if (!Valid(c) || instances_.size() >= MaxInstances ||
-            !(c.kind == CRIMSON_DRAW_FILL_RECT_GRADIENT ? AddGradient(c) :
+        if (!Valid(c) || instances_.size() >= MaxInstances) {
+            instances_.resize(begin);
+            clipStates_.resize(clipBegin);
+            return acceptedAll_ = false;
+        }
+        // 裁剪状态不产生实例，只改变其后的绘制；空栈上的弹出被忽略，与头文件说明一致。
+        // The clip state produces no instance and only affects the drawing that follows; a pop on an empty stack is
+        // ignored, as the header documents.
+        if (c.kind == CRIMSON_DRAW_STATE_CLIP) {
+            const Rect box{c.left, c.top, c.right, c.bottom};
+            if (clipStates_.empty()) {
+                clipStates_.push_back(box);
+            } else {
+                const Rect& previous = clipStates_.back();
+                clipStates_.push_back(Rect{(std::max)(previous.left, box.left), (std::max)(previous.top, box.top),
+                                           (std::min)(previous.right, box.right), (std::min)(previous.bottom, box.bottom)});
+            }
+            continue;
+        }
+        if (c.kind == CRIMSON_DRAW_STATE_POP) {
+            if (!clipStates_.empty()) clipStates_.pop_back();
+            continue;
+        }
+        // 空裁剪把框内内容全部裁掉：命令本身合法，但没有像素落在框内，因此不产生实例。
+        // An empty clip hides everything inside it: the command is valid but no pixel lands inside the box, so it
+        // produces no instance.
+        if (!clipStates_.empty() && clipStates_.back().Empty()) continue;
+        const size_t first = instances_.size();
+        if (!(c.kind == CRIMSON_DRAW_FILL_RECT_GRADIENT ? AddGradient(c) :
               c.kind == CRIMSON_DRAW_BGRA ? AddImage(c) :
               c.kind == CRIMSON_DRAW_PATH_FILL || c.kind == CRIMSON_DRAW_PATH_STROKE ? AddPath(c) :
               c.kind <= CRIMSON_DRAW_TEXT_WIDE ? AddText(c) : AddShape(c))) {
             instances_.resize(begin);
+            clipStates_.resize(clipBegin);
             return acceptedAll_ = false;
         }
+        ApplyClipState(first);
     }
     return true;
 }
@@ -660,6 +797,10 @@ bool GpuDrawBatch::Gradient(float left, float top, float right, float bottom,
         {start.r / 255.f, start.g / 255.f, start.b / 255.f, start.a / 255.f},
         {5.f, 0.f, vertical ? 1.f : 0.f, 0.f},
         {end.r / 255.f, end.g / 255.f, end.b / 255.f, end.a / 255.f}, {}};
+    // 混合模式随实例携带，落在参数块唯一空闲的第四个 float 上，实例布局不变。
+    // The blend mode rides with the instance in the parameter block's only unused fourth float, so the layout
+    // does not change.
+    instance.params[3] = float(static_cast<std::uint32_t>(blend_));
     instances_.push_back(instance);
     return true;
 }
@@ -718,7 +859,57 @@ bool GpuDrawBatch::UiQuad(std::uint64_t id, float left, float top, float right, 
         {tint.r / 255.f, tint.g / 255.f, tint.b / 255.f, tint.a / 255.f},
         {6.f, 0.f, 0.f, 0.f},
         {u0, v0, u1, v1},
-        {clip.left, clip.top, clip.right, clip.bottom}};
+        {clip.left, clip.top, clip.right, clip.bottom},
+        {}};
+    // 混合模式随实例携带，落在参数块唯一空闲的第四个 float 上，实例布局不变。
+    // The blend mode rides with the instance in the parameter block's only unused fourth float, so the layout
+    // does not change.
+    instance.params[3] = float(static_cast<std::uint32_t>(blend_));
+    instances_.push_back(instance);
+    return true;
+}
+
+// 旋转位图：四个角按真实位置给出，实例携带从角点出发的两条边向量，着色器据此前推与反解 uv。
+// 贴图块与 UiQuad 完全一致，因此同一张位图在旋转前后取到同样的像素。
+// A rotated bitmap takes its four real corners; the instance carries the two edge vectors from the corner, and the
+// shader both places vertices and solves uv from them. The atlas block matches UiQuad exactly, so one bitmap reads
+// the same texels before and after a rotation.
+bool GpuDrawBatch::UiQuadCorners(std::uint64_t id, const Point& topLeft, const Point& topRight,
+                                 const Point& bottomRight, const Point& bottomLeft, const Rect& source,
+                                 CrimsonColorRGBA tint, const Rect& clip) {
+    const Point* corners[4]{&topLeft, &topRight, &bottomRight, &bottomLeft};
+    for (const Point* corner : corners)
+        if (!std::isfinite(corner->x) || !std::isfinite(corner->y)) return acceptedAll_ = false;
+    const auto found = images_.find(id);
+    if (found == images_.end()) return false;
+    // 退化四边形（零边或两边共线）覆盖不到像素，直接跳过。
+    // A degenerate quad — a zero edge or two collinear edges — covers no pixels, so it is skipped.
+    const float ux = topRight.x - topLeft.x, uy = topRight.y - topLeft.y;
+    const float vx = bottomLeft.x - topLeft.x, vy = bottomLeft.y - topLeft.y;
+    if (std::fabs(ux * vy - uy * vx) <= 1.0e-6f) return true;
+    if (instances_.size() >= MaxInstances) return acceptedAll_ = false;
+    const auto& region = found->second.region;
+    const float u0 = (float(region.x) + (std::max)(0.0f, source.left)) / UiAtlasWidth;
+    const float v0 = (float(region.y) + (std::max)(0.0f, source.top)) / UiAtlasHeight;
+    const float u1 = (float(region.x) + (std::min)(float(region.width), source.right)) / UiAtlasWidth;
+    const float v1 = (float(region.y) + (std::min)(float(region.height), source.bottom)) / UiAtlasHeight;
+    // bounds 只记录四角的包围框，供裁剪与统计使用；几何来自角点与基底。
+    // bounds records only the corner bounding box for clipping and bookkeeping; the geometry comes from the corners
+    // and the basis.
+    const float left = (std::min)((std::min)(topLeft.x, topRight.x), (std::min)(bottomRight.x, bottomLeft.x));
+    const float right = (std::max)((std::max)(topLeft.x, topRight.x), (std::max)(bottomRight.x, bottomLeft.x));
+    const float top = (std::min)((std::min)(topLeft.y, topRight.y), (std::min)(bottomRight.y, bottomLeft.y));
+    const float bottom = (std::max)((std::max)(topLeft.y, topRight.y), (std::max)(bottomRight.y, bottomLeft.y));
+    Instance instance{{left, top, right, bottom},
+        {tint.r / 255.f, tint.g / 255.f, tint.b / 255.f, tint.a / 255.f},
+        {6.f, 0.f, 0.f, 0.f},
+        {u0, v0, u1, v1},
+        {clip.left, clip.top, clip.right, clip.bottom},
+        {ux, uy, vx, vy}};
+    // 混合模式随实例携带，落在参数块唯一空闲的第四个 float 上，实例布局不变。
+    // The blend mode rides with the instance in the parameter block's only unused fourth float, so the layout
+    // does not change.
+    instance.params[3] = float(static_cast<std::uint32_t>(blend_));
     instances_.push_back(instance);
     return true;
 }
@@ -814,10 +1005,31 @@ bool GpuDraw11::Initialize(ID3D11Device* device) {
     sampler.ComparisonFunc = D3D11_COMPARISON_ALWAYS;
     sampler.MaxLOD = D3D11_FLOAT32_MAX;
     if (FAILED(device->CreateSamplerState(&sampler, &ready.sampler_))) return false;
-    D3D11_BLEND_DESC blend{};
-    blend.RenderTarget[0] = {TRUE, D3D11_BLEND_ONE, D3D11_BLEND_INV_SRC_ALPHA, D3D11_BLEND_OP_ADD,
-        D3D11_BLEND_ONE, D3D11_BLEND_INV_SRC_ALPHA, D3D11_BLEND_OP_ADD, D3D11_COLOR_WRITE_ENABLE_ALL};
-    if (FAILED(device->CreateBlendState(&blend, &ready.blend_))) return false;
+    // 七种混合模式：颜色与 alpha 使用同一组运算，全部按预乘 alpha 计算。
+    // 加色刻意让 alpha 也相加，发光才会在透明目标上留下痕迹；
+    // 挖孔、模板与模板内绘制把源项置零或改用目标 alpha，因此不需要读取目标的着色器分支。
+    // Seven blend modes with colour and alpha sharing one op, all on premultiplied alpha. Add deliberately
+    // accumulates alpha too so a glow leaves a trace on a transparent target, while the cut-out, stencil and
+    // draw-inside-stencil modes zero the source term or switch to destination alpha, so no shader branch has
+    // to read the destination.
+    struct BlendPair {
+        D3D11_BLEND source, destination, sourceAlpha, destinationAlpha;
+    };
+    static const BlendPair kModes[kBlendModeCount] = {
+        {D3D11_BLEND_ONE, D3D11_BLEND_INV_SRC_ALPHA, D3D11_BLEND_ONE, D3D11_BLEND_INV_SRC_ALPHA},
+        {D3D11_BLEND_DEST_COLOR, D3D11_BLEND_INV_SRC_ALPHA, D3D11_BLEND_ONE, D3D11_BLEND_INV_SRC_ALPHA},
+        {D3D11_BLEND_ONE, D3D11_BLEND_INV_SRC_COLOR, D3D11_BLEND_ONE, D3D11_BLEND_INV_SRC_ALPHA},
+        {D3D11_BLEND_ONE, D3D11_BLEND_ONE, D3D11_BLEND_ONE, D3D11_BLEND_ONE},
+        {D3D11_BLEND_ZERO, D3D11_BLEND_INV_SRC_ALPHA, D3D11_BLEND_ZERO, D3D11_BLEND_INV_SRC_ALPHA},
+        {D3D11_BLEND_ZERO, D3D11_BLEND_SRC_ALPHA, D3D11_BLEND_ZERO, D3D11_BLEND_SRC_ALPHA},
+        {D3D11_BLEND_DEST_ALPHA, D3D11_BLEND_ZERO, D3D11_BLEND_DEST_ALPHA, D3D11_BLEND_ZERO}};
+    for (unsigned i = 0; i < kBlendModeCount; ++i) {
+        D3D11_BLEND_DESC blend{};
+        blend.RenderTarget[0] = {TRUE, kModes[i].source, kModes[i].destination, D3D11_BLEND_OP_ADD,
+            kModes[i].sourceAlpha, kModes[i].destinationAlpha, D3D11_BLEND_OP_ADD,
+            D3D11_COLOR_WRITE_ENABLE_ALL};
+        if (FAILED(device->CreateBlendState(&blend, &ready.blends_[i]))) return false;
+    }
     D3D11_RASTERIZER_DESC raster{};
     raster.FillMode = D3D11_FILL_SOLID;
     raster.CullMode = D3D11_CULL_NONE;
@@ -904,7 +1116,7 @@ bool GpuDraw11::Record(ID3D11DeviceContext* context, ID3D11RenderTargetView* tar
     const D3D11_VIEWPORT viewport{0, 0, float(width), float(height), 0, 1};
     context->RSSetViewports(1, &viewport);
     context->RSSetState(raster_.Get());
-    context->OMSetBlendState(blend_.Get(), nullptr, UINT_MAX);
+    context->OMSetBlendState(blends_[0].Get(), nullptr, UINT_MAX);
     context->OMSetRenderTargets(1, &target, nullptr);
     context->IASetInputLayout(nullptr);
     context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
@@ -917,7 +1129,22 @@ bool GpuDraw11::Record(ID3D11DeviceContext* context, ID3D11RenderTargetView* tar
     // Bind t2 only when the UI atlas exists; the other paths keep the original two resources.
     context->PSSetShaderResources(0, uiAtlas ? 3 : 2, resources);
     context->PSSetSamplers(0, 1, &sampler);
-    context->DrawInstanced(6, static_cast<UINT>(batch.Instances().size()), 0, 0);
+    // 按混合模式分组提交：相邻实例默认同模式，因此一段连续界面仍然只占一次绘制调用，
+    // 每次模式变化只多一次调用；起始实例位置让每段直接落在自己的实例上。
+    // Submit in blend groups: adjacent instances share a mode by default, so a continuous stretch of UI still
+    // costs one draw call and each mode change costs exactly one more; the start instance location makes every
+    // group read its own instances.
+    const auto& geometry = batch.Instances();
+    unsigned first = 0;
+    while (first < geometry.size()) {
+        const unsigned mode = static_cast<unsigned>(geometry[first].params[3]);
+        unsigned count = 1;
+        while (first + count < geometry.size() &&
+               static_cast<unsigned>(geometry[first + count].params[3]) == mode) ++count;
+        context->OMSetBlendState(blends_[mode < kBlendModeCount ? mode : 0].Get(), nullptr, UINT_MAX);
+        context->DrawInstanced(6, static_cast<UINT>(count), 0, first);
+        first += count;
+    }
     ID3D11ShaderResourceView* empty[3]{};
     context->VSSetShaderResources(0, 1, empty);
     context->PSSetShaderResources(0, 3, empty);
@@ -973,7 +1200,27 @@ bool GpuDraw12::Initialize(ID3D12Device* device, DXGI_FORMAT format, unsigned sl
     state.NumRenderTargets = 1;
     state.RTVFormats[0] = format;
     state.SampleDesc.Count = 1;
-    if (FAILED(device->CreateGraphicsPipelineState(&state, IID_PPV_ARGS(&ready.pipeline_)))) return false;
+    // 七种混合模式与 D3D11 的因子表逐项一致，因此两个后端产出同样的像素。
+    // Seven blend modes matching the D3D11 factor table entry for entry, so both backends produce the same
+    // pixels.
+    struct BlendFactors {
+        D3D12_BLEND source, destination, sourceAlpha, destinationAlpha;
+    };
+    static const BlendFactors kModes[kBlendModeCount] = {
+        {D3D12_BLEND_ONE, D3D12_BLEND_INV_SRC_ALPHA, D3D12_BLEND_ONE, D3D12_BLEND_INV_SRC_ALPHA},
+        {D3D12_BLEND_DEST_COLOR, D3D12_BLEND_INV_SRC_ALPHA, D3D12_BLEND_ONE, D3D12_BLEND_INV_SRC_ALPHA},
+        {D3D12_BLEND_ONE, D3D12_BLEND_INV_SRC_COLOR, D3D12_BLEND_ONE, D3D12_BLEND_INV_SRC_ALPHA},
+        {D3D12_BLEND_ONE, D3D12_BLEND_ONE, D3D12_BLEND_ONE, D3D12_BLEND_ONE},
+        {D3D12_BLEND_ZERO, D3D12_BLEND_INV_SRC_ALPHA, D3D12_BLEND_ZERO, D3D12_BLEND_INV_SRC_ALPHA},
+        {D3D12_BLEND_ZERO, D3D12_BLEND_SRC_ALPHA, D3D12_BLEND_ZERO, D3D12_BLEND_SRC_ALPHA},
+        {D3D12_BLEND_DEST_ALPHA, D3D12_BLEND_ZERO, D3D12_BLEND_DEST_ALPHA, D3D12_BLEND_ZERO}};
+    for (unsigned i = 0; i < kBlendModeCount; ++i) {
+        state.BlendState.RenderTarget[0] = {TRUE, FALSE, kModes[i].source, kModes[i].destination,
+            D3D12_BLEND_OP_ADD, kModes[i].sourceAlpha, kModes[i].destinationAlpha, D3D12_BLEND_OP_ADD,
+            D3D12_LOGIC_OP_NOOP, D3D12_COLOR_WRITE_ENABLE_ALL};
+        if (FAILED(device->CreateGraphicsPipelineState(&state, IID_PPV_ARGS(&ready.blendPipelines_[i]))))
+            return false;
+    }
     // 描述符堆比帧槽多一格，最后一格固定为共享界面图集。
     // The descriptor heap has one entry more than the frame slots; the last one holds the shared UI atlas.
     const D3D12_DESCRIPTOR_HEAP_DESC desc{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, slots + 1,
@@ -1135,7 +1382,7 @@ bool GpuDraw12::Record(ID3D12GraphicsCommandList* list, unsigned slot, D3D12_CPU
     const float constants[]{float(width), float(height), sdrWhiteNits, 0.f};
     list->SetDescriptorHeaps(1, &heap);
     list->SetGraphicsRootSignature(root_.Get());
-    list->SetPipelineState(pipeline_.Get());
+    list->SetPipelineState(blendPipelines_[0].Get());
     list->SetGraphicsRootShaderResourceView(0, frame.instances->GetGPUVirtualAddress());
     list->SetGraphicsRootDescriptorTable(1, srv);
     list->SetGraphicsRoot32BitConstants(2, 4, constants, 0);
@@ -1150,7 +1397,20 @@ bool GpuDraw12::Record(ID3D12GraphicsCommandList* list, unsigned slot, D3D12_CPU
     list->RSSetViewports(1, &viewport);
     list->RSSetScissorRects(1, &clip);
     list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-    list->DrawInstanced(6, static_cast<UINT>(batch.Instances().size()), 0, 0);
+    // 与 D3D11 相同的分组规则：一段连续同模式的实例一次绘制，模式变化时换管线。
+    // The same grouping rule as D3D11: one draw for a continuous stretch of equal mode and a pipeline swap on
+    // every mode change.
+    const auto& geometry = batch.Instances();
+    unsigned first = 0;
+    while (first < geometry.size()) {
+        const unsigned mode = static_cast<unsigned>(geometry[first].params[3]);
+        unsigned count = 1;
+        while (first + count < geometry.size() &&
+               static_cast<unsigned>(geometry[first + count].params[3]) == mode) ++count;
+        list->SetPipelineState(blendPipelines_[mode < kBlendModeCount ? mode : 0].Get());
+        list->DrawInstanced(6, static_cast<UINT>(count), 0, first);
+        first += count;
+    }
     return true;
 }
 

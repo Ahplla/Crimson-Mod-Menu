@@ -12,7 +12,7 @@ Players and mod authors install different files:
 1. Runtime plugin for players: Download CrimsonModMenu.asi from [Nexus Mods](https://www.nexusmods.com/crimsondesert/mods/4701) and place it in Crimson Desert\bin64\CrimsonModMenu.asi alongside your ASI loader.
 2. Header only C++ SDK for C++ mod authors (recommended): Clone the [Crimson Mod Menu GitHub repository](https://github.com/dofo7777/Crimson-Mod-Menu) or download the five core header files directly from the [include folder on GitHub](https://github.com/dofo7777/Crimson-Mod-Menu/tree/master/include) (crimson_mod_menu.hpp, crimson_mod_menu_api.h, crimson_mod_menu_api_query.h, crimson_mod_menu_enable_api.h, crimson_mod_menu_version.h) into your mod project's include folder, add that folder to your compiler include path, and include crimson_mod_menu.hpp. No .lib or static import library is needed; the SDK resolves CrimsonModMenu.asi at runtime.
 
-The C++ SDK includes drawing batches, reusable images and effects. See [drawing layers](wiki/Overlays.md).
+The main C++ SDK header includes drawing batches, text measurement and reusable images. Command layers work with Present and DirectComposition. See [drawing layers](wiki/Overlays.md).
 
 3. Pure C ABI headers for C mods: Download crimson_mod_menu_api.h, crimson_mod_menu_api_query.h, crimson_mod_menu_enable_api.h, and crimson_mod_menu_version.h from the [include folder on GitHub](https://github.com/dofo7777/Crimson-Mod-Menu/tree/master/include) and include crimson_mod_menu_api.h.
 4. BSX Lua SDK: Download crimson_menu.lua from the [sdk bsx_lua folder on GitHub](https://github.com/dofo7777/Crimson-Mod-Menu/tree/master/sdk/bsx_lua), place it in scripts\<your_mod>\lib\crimson_menu.lua, and load it with require("lib.crimson_menu").

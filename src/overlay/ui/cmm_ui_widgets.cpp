@@ -1566,7 +1566,25 @@ void RenderChromeAndTabbar(const RenderContext& ctx) {
 
 // 渲染设置列表：裁剪到列表区域后逐行绘制，内容超出时绘制滚动条轨道与滑块
 // Renders the setting list: draws each row clipped to the list area, plus scrollbar track/thumb when content overflows
+// 设置列表页最近一帧的公共命令统计；每帧从零开始，只有这一页写入。
+// Public command counters of the settings list page for the latest frame; they start from zero every frame and only
+// this page writes them.
+namespace {
+gfx::PublicRouteStats g_settingListRouteStats;
+}
+
+const gfx::PublicRouteStats& SettingListRouteStats() {
+    return g_settingListRouteStats;
+}
+
 void RenderSettingList(const RenderContext& ctx) {
+    // 公共命令路径：本页的绘制改为发出公共命令，与模组走同一条提交入口与同一份实例列表。
+    // Public command route: this page emits public commands through the same submission entry and instance list a mod
+    // uses.
+    // 表达不了的位图与文字按缺口计数后仍走私有发射，因此外观不变；作用域结束即恢复。
+    // Bitmaps and text that no public command expresses are counted as gaps and keep the private emitter, so the look
+    // never changes, and the private path resumes when the scope ends.
+    gfx::PublicRouteScope publicRoute(ctx.dc, &g_settingListRouteStats);
     const auto& vp = ctx.viewport;
     const gfx::Rect clip = gfx::MakeRect(Layout::kListLeft - 8.0f, vp.ListTop(),
                                          Layout::kListLeft + Layout::kListWidth + 20.0f, vp.ListTop() + ctx.model->visibleListHeight);

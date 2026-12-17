@@ -1,6 +1,7 @@
 #pragma once
 
 #include <windows.h>
+#include "crimson_mod_menu_api.h"
 #include "rendering/cmm_gfx.h"
 #include <d3d11.h>
 #include <d3d11_4.h>
@@ -23,6 +24,32 @@ namespace cmm::hook {
 // 渲染回调：由 Present 钩子提供硬件绘制目标，返回 false 表示请求关闭菜单
 // Render callback: invoked by the Present hook with a hardware drawing target; returning false requests closing the menu
 using PresentRenderCallback = std::function<bool(gfx::Surface* dc, float width, float height)>;
+
+// 游戏画面副本：宿主自有纹理，供带模糊的层采样；只给宿主层解析器读，绝不交给模组。
+// 句柄按后端分开，解析器按当前后端取用，另一侧保持空指针。
+// The game-frame copy: a host-owned texture that blurred layers sample. It is readable only by the host's layer
+// resolver and is never handed to a mod. The handles are per backend, so the resolver takes the one that matches
+// the active backend and the other stays null.
+struct GameFrameTexture {
+    // D3D12 后端：可读副本资源与它当前所处的资源状态
+    // D3D12 backend: the readable copy resource and the state it currently sits in
+    ID3D12Resource*       d3d12 = nullptr;
+    D3D12_RESOURCE_STATES d3d12State = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+    // D3D11 后端：可读副本的着色器资源视图
+    // D3D11 backend: the shader resource view of the readable copy
+    ID3D11ShaderResourceView* d3d11 = nullptr;
+    unsigned    width = 0;
+    unsigned    height = 0;
+    DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+    bool Ready() const noexcept { return d3d12 != nullptr || d3d11 != nullptr; }
+};
+
+// 游戏画面副本能力：只有被钩住的 D3D12/D3D11 呈现路径握着游戏交换链，也才谈得上在绘制前拷一帧下来。
+// DirectComposition 路径为假；DirectComposition 隔离态同样为假，因为隔离窗口完全脱离游戏交换链。
+// Game-frame copy capability: only the hooked D3D12/D3D11 present path owns the game swap chain, so only there can
+// a frame be copied before drawing. It is false under DirectComposition, and false in the isolated DirectComposition
+// mode as well, because the isolated window is detached from the game swap chain entirely.
+bool SupportsGameFrameCapture(CrimsonOverlayBackend backend) noexcept;
 
 // 判断是否为支持的颜色空间（对齐 CrimsonRoute IsSupportedPresentColorSpace）
 // Whether the color space is supported (aligned with CrimsonRoute IsSupportedPresentColorSpace)
@@ -114,6 +141,33 @@ public:
     // Composite the pending overlay batch onto the given swap chain's current back buffer (called on the frame-generation present thread without touching mod callbacks)
     FrameResult SubmitPreparedOverlay(IDXGISwapChain* swapChain, ID3D12CommandQueue* perFrameQueue);
 
+    // 游戏画面副本（供带模糊的层采样）。副本在菜单绘制之前从本帧后台缓冲整帧拷入宿主自有纹理，
+    // 因此内容就是当前帧、没有延迟，也绝不回读 CPU；没有层声明需求时不拷贝，也不创建纹理。
+    // The game-frame copy (sampled by blurred layers). Before the menu draws, the whole current back buffer is
+    // copied into a host-owned texture, so the content is this frame with no latency and never comes back to the
+    // CPU. Nothing is copied, and no texture is created, while no layer declares the demand.
+
+    // 层解析器每帧声明是否至少有一层声明 include_game_frame；后端把它缓存成下一帧的拷贝决策，
+    // 因此决策不扫描层表，也不给本帧增加延迟。声明在决策之后到达，只影响下一帧；
+    // 读过即清空，因此没有需求时下一帧不再拷贝。
+    // The layer resolver declares each frame whether any enabled layer declared include_game_frame; the backend
+    // caches it as the next frame's copy decision, so the decision never walks the layer table and adds no latency
+    // to this frame. The declaration arrives after the decision and only affects the next frame, and it is cleared
+    // when read, so the copy stops by itself once nothing asks for it.
+    void DeclareGameFrameDemand(bool wanted) noexcept { m_gameFrameDemand = wanted; }
+    // 本帧是否真的拷贝了游戏画面副本；解析器据此决定本帧能否采样背景，绝不能凭空假定可用。
+    // Whether the game-frame copy was really taken this frame; the resolver decides from it whether sampling the
+    // background is possible this frame and must never assume availability.
+    bool GameFrameCopyAvailable() const noexcept { return m_copyGameFrame && m_gameFrameSource.Ready(); }
+    // 宿主自有纹理句柄：只给宿主层解析器读取，绝不交给模组（模组只能通过解析后的层参数间接使用副本）。
+    // The host-owned texture handle: readable only by the host's layer resolver and never handed to a mod, which
+    // can only reach the copy indirectly through the resolved layer parameters.
+    const GameFrameTexture& GameFrameSource() const noexcept { return m_gameFrameSource; }
+    // 本后端此刻能否提供副本（已绑定且设备可用）；不具备时访问器保持空句柄。
+    // Whether this backend can provide the copy right now (bound with a usable device); when it cannot, the
+    // accessor keeps an empty handle.
+    bool SupportsGameFrameCapture() const noexcept;
+
     bool IsBound() const noexcept { return m_bound; }
     bool RefreshBoundColorSpace(std::uintptr_t chainIdentity, DXGI_COLOR_SPACE_TYPE color, bool supported);
     bool IsD3D12() const noexcept { return m_isD3D12; }
@@ -136,6 +190,13 @@ private:
     // 首次录制叠加层时初始化渲染器门面与原生绘制对象；失败后不再逐帧重试
     // Initialize the renderer facade and the native draw objects on the first overlay record; no per-frame retry after a failure
     bool EnsureOverlayPipeline(HMODULE selfModule);
+    // 按当前帧尺寸与后台缓冲格式创建宿主自有的游戏画面副本；首次需要时才创建，绝不回读 CPU
+    // Create the host-owned game-frame copy at the current frame size and back-buffer format; created lazily on
+    // first need and never read back to the CPU
+    bool EnsureGameFrameTexture();
+    // 释放副本纹理、视图与句柄
+    // Release the copy texture, its view and the handles
+    void ReleaseGameFrameTexture();
     // 释放 GPU 资源（waitForGpu=true 仅用于卸载阶段等待 GPU 空闲）
     // Release GPU resources (waitForGpu=true only during unload, when waiting for the GPU to go idle)
     void ReleaseGpuResourcesInternal(bool waitForGpu);
@@ -259,6 +320,16 @@ private:
     ID3D11BlendState*         m_d3d11Overwrite = nullptr;
     ID3D11RasterizerState*    m_d3d11Raster = nullptr;
     ID3D11SamplerState*       m_d3d11Sampler = nullptr;
+
+    // 游戏画面副本：宿主自有纹理 + 上一帧的需求缓存 + 本帧的拷贝决定。
+    // 需求缓存让拷贝决策不扫描层表；纹理与格式随绑定重建，没有需求时不创建也不拷贝。
+    // The game-frame copy: the host-owned texture, the previous frame's cached demand and this frame's copy
+    // decision. The cache keeps the decision from walking the layer table, the texture and format follow the
+    // binding, and nothing is created or copied while nothing asks for it.
+    GameFrameTexture          m_gameFrameSource;
+    ID3D11Texture2D*          m_gameFrameTexture11 = nullptr;
+    bool                      m_gameFrameDemand = false;
+    bool                      m_copyGameFrame = false;
 };
 
 } // namespace cmm::hook

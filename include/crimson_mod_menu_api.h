@@ -875,7 +875,9 @@ typedef enum CrimsonOverlayFields {
     // The layer needs the host game frame: only the Present backend can supply it and DirectComposition refuses
     // the layer. The bit rides in the existing mask, so no struct member grows.
     CRIMSON_OVERLAY_GAME_FRAME = 8,
-    CRIMSON_OVERLAY_ALL = 15
+    // 常规更新集合。游戏帧访问仍须独立声明。
+    // Ordinary update fields. Game frame access remains expressly opt-in.
+    CRIMSON_OVERLAY_ALL = 7
 } CrimsonOverlayFields;
 
 typedef struct CrimsonOverlayLayer {
@@ -1944,7 +1946,7 @@ typedef struct CrimsonLayerEffect {
     uint32_t filter_count;
     const CrimsonLayerFilter* filters;
     // 0 只采样已经画好的内容，永不会失败；1 同时采样游戏画面，可能失败。
-    // 0 samples already drawn content only and never fails; 1 also samples the game frame and can fail.
+    // 0 requests only previously drawn content; 1 also requests the game frame.
     int32_t include_game_frame;
 } CrimsonLayerEffect;
 

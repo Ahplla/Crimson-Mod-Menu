@@ -1,6 +1,6 @@
 # Per-function API Reference
 
-Every public Crimson Mod Menu operation lives in one version 1 table. CrimsonModMenuApiV1 carries api_version, struct_size and 132 function slots, which is 1064 bytes on Windows x64. This page documents each slot once, in the order the members appear in the table, grouped into the areas listed in the [table of contents](#table-of-contents). Every section states the exact declared signature of the slot, the matching crimson:: helper, parameter limits, return and older-host behaviour, ownership rules, a short C example that calls the slot through the table, and the equivalent C++ snippet where a wrapper exists.
+Every public Crimson Mod Menu operation lives in one version 1 table. CrimsonModMenuApiV1 carries api_version, struct_size and 133 function slots, which is 1072 bytes on Windows x64. This page documents each slot once, in the order the members appear in the table, grouped into the areas listed in the [table of contents](#table-of-contents). Every section states the exact declared signature of the slot, the matching crimson:: helper, parameter limits, return and older-host behaviour, ownership rules, a short C example that calls the slot through the table, and the equivalent C++ snippet where a wrapper exists.
 
 ## How to read a section
 
@@ -75,7 +75,8 @@ Rows follow the section order below; the # column is the slot position in the ta
 | Overlays and drawing | 128 | set_overlay_layer_owned | None | Retired stub; pass the lifetime to set_draw_layer |
 | Overlays and drawing | 129 | submit_draw_commands | `Client::Submit`, `DrawList::Flush` | Draw a batch of primitive commands during a callback |
 | Overlays and drawing | 130 | draw_editor | `TextEditor::Draw` | Draw a text editor inside the current callback |
-| Overlays and drawing | 132 | set_draw_layer | `Client::SetLayer`, `App::SetOverlay` | Add, update or remove a drawing layer |
+| Overlays and drawing | 132 | set_draw_layer | Client::SetLayer, App::SetOverlay | Add, update or remove a drawing layer |
+| Overlays and drawing | 133 | measure_text | Client::MeasureText | Measure host text layout |
 | Charts | 36 | set_item_chart | `Mod::SetItemChart`, `ItemBuilder::Chart` | Attach a chart to a LONG_TEXT row |
 | Charts | 37 | push_chart_sample | `Mod::PushChartSample`, `App::PushChartSample` | Append one sample to a chart series |
 | Toasts | 38 | show_toast | `Mod::ShowToast`, `App::Toast` | Queue a notification that needs no input |
@@ -1845,13 +1846,11 @@ int (*submit_draw_commands)(const CrimsonDrawCommand* commands, uint32_t count);
 
 C++ wrapper: crimson::Client::Submit(const CrimsonDrawCommand*, uint32_t), Client::Submit(DrawList&), crimson::DrawList
 
-Purpose: Draws a batch of primitive commands inside a render callback: text, lines, rectangles, rounded rectangles, ellipses, two-stop gradient fills and BGRA images. The host consumes the batch synchronously and in order.
+Purpose. Draw a batch in a command layer, custom row or custom page callback. Commands include text, paths, shapes, gradients, images and applicable drawing states.
 
-Parameters: an array of 1 to CRIMSON_DRAW_MAX_COMMANDS (32768) CrimsonDrawCommand entries and the count. A line uses left, top through right, bottom; other shapes use the bounding box; stroke_width is the outline thickness with 0 meaning one unit; radius applies to rounded rectangles; text commands set utf8 or wide and an optional text_style; CRIMSON_DRAW_BGRA sets pixels, pixel_width, pixel_height, stride and byte_count for premultiplied BGRA8 with at least four bytes per pixel; CRIMSON_DRAW_FILL_RECT_GRADIENT sets color as the first stop, the trailing color_secondary as the second stop and the trailing gradient_vertical to a nonzero value for a top to bottom fade or 0 for a left to right fade. Every other kind leaves both trailing fields zero. Non-finite coordinates, an inverted box, a radius below 0 and incomplete image fields are rejected.
+Pass an array of zero initialized CrimsonDrawCommand entries and a count from 1 through CRIMSON_DRAW_MAX_COMMANDS. Use the current SDK and a matching drawing host for this array. Use physical pixels in an overlay and the callback's virtual coordinates in a custom row or page.
 
-Gradient kind: CRIMSON_DRAW_FILL_RECT_GRADIENT (11) was appended after CRIMSON_DRAW_BGRA without renumbering, and its two fields were appended after byte_count, so no existing field changed size or meaning. A mod must be rebuilt against the current header to name the kind; an older host ends its range check at CRIMSON_DRAW_BGRA and rejects the batch with 0, which is the signal to fall back to CRIMSON_DRAW_FILL_RECT. The two-stop fill needs no Direct2D brush: the GPU backends emit the same instance kind their own fade bands use, and the Direct2D compatibility target draws an equivalent linear gradient brush.
-
-Returns: 1 when the batch was accepted, 0 outside a drawing callback, for a null array, for more than 32768 commands, or for an invalid command. A rendering failure can still happen after earlier commands drew. Every version 1 host provides this slot, so a rebuilt mod never needs the retired text slots.
+The host consumes commands in order. A return of 1 means the batch was accepted. A return of 0 can indicate an invalid command, unavailable operation or a call outside a draw callback. Some execution failures can occur after earlier commands drew. A drawing slot can be available even when an individual effect is unavailable. Check [command kinds and scopes](Overlays.md#submitting-commands) for the supported operations.
 
 Ownership: every pointer in the batch - text, text parameters, pixels - is borrowed for the duration of the call only. Nothing may be released before the call returns and nothing is retained after it.
 
@@ -1982,6 +1981,26 @@ See also: [Registering a layer](Overlays.md#registering-a-layer), [Lifetime](Ove
 ## 7. Charts
 
 Charts attach to a CRIMSON_CONTROL_LONG_TEXT row that is already registered. The host draws the chart in place of the row body and keeps the ring buffers, so a mod streams samples instead of rebuilding rows. On a host without these slots the row still shows its title and description text. See [Charts](Charts.md).
+
+
+### 133. measure_text
+
+```c
+int (*measure_text)(const char* utf8, const wchar_t* wide, const CrimsonDrawTextParams* params,
+                    float max_width, float max_height, CrimsonTextMetrics* out);
+```
+
+Measure the host layout inside or outside a draw callback. Set just one text pointer. params may be null. A nonpositive width or height leaves that axis unconstrained. Initialize out->struct_size to sizeof(CrimsonTextMetrics). A successful call writes the width, height and line count. Check CRIMSON_API_HAS before using the slot. Text and style are borrowed until the call returns.
+
+```c
+CrimsonTextMetrics metrics = {0};
+metrics.struct_size = sizeof(metrics);
+if (CRIMSON_API_HAS(*api, measure_text)) {
+    api->measure_text("Navigation active", NULL, NULL, 280.0f, 0.0f, &metrics);
+}
+```
+
+The matching C++ overloads are Client::MeasureText for UTF-8 and wide text. See [text measurement](Fonts.md#measuring-text).
 
 ### 36. set_item_chart
 

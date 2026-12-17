@@ -2732,7 +2732,7 @@ bool ModRegistry::SetOverlayLayer(const std::string& mod_id, const std::string& 
                                   std::shared_ptr<void> callback_data, CrimsonPresentFn present) {
     if (mod_id.empty() || layer_id.empty()) return false;
     if (!layer) return UnregisterOverlayLayer(mod_id, layer_id);
-    if (!layer->fields || (layer->fields & ~CRIMSON_OVERLAY_ALL) ||
+    if (!layer->fields || (layer->fields & ~(CRIMSON_OVERLAY_ALL | CRIMSON_OVERLAY_GAME_FRAME)) ||
         ((layer->fields & CRIMSON_OVERLAY_CONTENT) && !layer->on_render && !present)) return false;
     const bool update_callback = (layer->fields & CRIMSON_OVERLAY_CONTENT) != 0;
     auto callback_active = update_callback ? std::make_shared<std::atomic<bool>>(true) : nullptr;

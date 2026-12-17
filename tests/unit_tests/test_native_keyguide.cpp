@@ -1,3 +1,5 @@
+#include "test_gfx_record.h"
+#include "cmm_headless_render.h"
 #include "overlay/ui/cmm_ui_controller.h"
 #include "overlay/ui/cmm_ui_native_motion.h"
 #include "overlay/ui/cmm_ui_native_opacity.h"
@@ -32,7 +34,7 @@ struct NativeInputTestAccess {
     static void Search(UiController& c) { c.OpenSearchModal(); }
     static void Layout(UiController& c, InputDevice dev) { c.ComputeLayout(ComputeViewportMetrics(1920,1080),dev,"eng"); }
     static void SyncPage(UiController& c, const ActiveCustomPage& page) { c.SyncHostControlsPage(page,"eng"); }
-    static void Theme(UiController& c, ID2D1RenderTarget* dc, IDWriteFactory* dw) { c.m_theme.EnsureResources(dc,dw,GetModuleHandleW(nullptr),"eng"); }
+    static void Theme(UiController& c, gfx::Surface* dc) { c.m_theme.EnsureResources(dc,GetModuleHandleW(nullptr),"eng"); }
     static void SearchInput(UiController& c, std::vector<OverlayAction> a={}, MouseState m={}) { c.ProcessTextEditInput(ComputeViewportMetrics(1920,1080),a,m); }
     static const UiModel* Exit(UiController& c, unsigned id) { return c.m_modalExits[id].model.get(); }
     static void Close(UiController& c, unsigned id) {
@@ -378,7 +380,7 @@ int TestGamepadIconStyles() {
         STYLE_CHECK(GetSpriteInfo(SpriteId::Pad_LeftStick).rect.left == (playstation ? 165 : 657));
         STYLE_CHECK(GetSpriteInfo(SpriteId::Pad_RightStick).rect.left == (playstation ? 575 : 411));
         ModalActionBar bar;
-        D2D1_RECT_F bounds{};
+        cmm::gfx::Rect bounds{};
         Widgets::LayoutMessageModal(theme, ComputeViewportMetrics(1920,1080), InputDevice::Gamepad,
             bar, bounds, "Preview", {"Confirm", "Cancel"}, false);
         STYLE_CHECK(bar.keyguides.size() == 2 && bar.keyguides[0].iconSrc.left == confirm.x && bar.keyguides[1].iconSrc.left == back.x);
@@ -510,33 +512,35 @@ int TestNativeKeyguideAndTabs() {
     model.savePrompt={};input.Reset();
 
     CoInitializeEx(nullptr,COINIT_MULTITHREADED);
-    ComPtr<IWICImagingFactory> wic;
-    ComPtr<IWICBitmap> bitmap;
-    ComPtr<ID2D1Factory> factory;
-    ComPtr<ID2D1RenderTarget> target;
-    NATIVE_CHECK(SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory,nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&wic))));
-    NATIVE_CHECK(SUCCEEDED(wic->CreateBitmap(320,200,GUID_WICPixelFormat32bppPBGRA,WICBitmapCacheOnLoad,&bitmap)));
-    NATIVE_CHECK(SUCCEEDED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED,factory.GetAddressOf())));
-    const auto props=D2D1::RenderTargetProperties(D2D1_RENDER_TARGET_TYPE_SOFTWARE,D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM,D2D1_ALPHA_MODE_PREMULTIPLIED));
-    NATIVE_CHECK(SUCCEEDED(factory->CreateWicBitmapRenderTarget(bitmap.Get(),props,&target)));
+    test::GfxRecord record;
+    record.Attach(320,200);
+    auto* target = &record.surface;
+    test::HeadlessTarget frame;
+    frame.Resize(320,200);
+    auto capture = [&](std::vector<BYTE>& pixels) {
+        frame.Clear(0,0,0,0);
+        if (!frame.Draw(record.batch)) return false;
+        pixels = frame.Pixels();
+        return true;
+    };
     auto& assets=OverlayAssets::Instance();
-    NATIVE_CHECK(assets.LoadResources(target.Get(),GetModuleHandleW(nullptr)));
+    NATIVE_CHECK(assets.LoadResources(target,GetModuleHandleW(nullptr)));
     using Surface=OverlayAssets::NativeGlow;
     // [GameCSS] keyguide.css:319、tabbar.css:75：小数缩放不得采到复用缓存外的旧纹理，辉光与细线都须保持一致。
     // [GameCSS] keyguide.css:319, tabbar.css:75: fractional scaling must not sample stale pixels outside reused glow/line surfaces.
     for (const auto surface : {Surface::Keyguide, Surface::TabFocusLine}) {
         std::vector<BYTE> before(320*200*4), after(before.size());
         const auto draw = [&](std::vector<BYTE>& pixels) {
-            target->BeginDraw(); target->Clear(D2D1::ColorF(0,0,0,0));
-            target->SetTransform(D2D1::Matrix3x2F::Scale(1.25f,1.25f));
-            assets.DrawNativeGlow(target.Get(),surface,{20.3f,20.3f,180.8f,surface==Surface::Keyguide ? 60.3f : 21.3f},1);
-            target->SetTransform(D2D1::Matrix3x2F::Identity());
-            return SUCCEEDED(target->EndDraw()) && SUCCEEDED(bitmap->CopyPixels(nullptr,320*4,UINT(pixels.size()),pixels.data()));
+            record.Begin(); target->Clear(cmm::gfx::MakeColor(0,0,0,0));
+            target->SetTransform(cmm::rendering::Matrix::Scale(1.25f,1.25f));
+            assets.DrawNativeGlow(target,surface,{20.3f,20.3f,180.8f,surface==Surface::Keyguide ? 60.3f : 21.3f},1);
+            target->SetTransform(cmm::rendering::Matrix{});
+            return capture(pixels);
         };
         NATIVE_CHECK(draw(before));
-        target->BeginDraw();
-        for (int i=0;i<32;++i) assets.DrawNativeGlow(target.Get(),Surface::TabFocusLine,{0,0,260.0f+i,80},1);
-        NATIVE_CHECK(SUCCEEDED(target->EndDraw()));
+        record.Begin();
+        for (int i=0;i<32;++i) assets.DrawNativeGlow(target,Surface::TabFocusLine,{0,0,260.0f+i,80},1);
+        NATIVE_CHECK(record.batch.AcceptedAll());
         NATIVE_CHECK(draw(after));
         if (std::getenv("CMM_DUMP_FRAMES")) {
             for (int i=0;i<2;++i) {
@@ -551,18 +555,18 @@ int TestNativeKeyguideAndTabs() {
     }
     const Surface kinds[]{Surface::TabFocus,Surface::TabLight,Surface::TabLine,Surface::TabHoverLine,Surface::TabFocusLine,
         Surface::ModalBackground,Surface::ModalLine,Surface::ModalLine,Surface::ModalDotsTop,Surface::ModalDotsBottom};
-    const D2D1_RECT_F rects[]{{0,0,160,40},{0,0,240,160},{0,0,160,1},{0,0,160,1},{0,0,160,1},
+    const cmm::gfx::Rect rects[]{{0,0,160,40},{0,0,240,160},{0,0,160,1},{0,0,160,1},{0,0,160,1},
         {0,0,1100,170},{0,0,1100,1},{0,0,1050,1},{0,0,700,2},{0,0,450,2}};
     // 稳定组件第二次绘制不应重建材质，缓存命中前后的真实像素必须一致。
     // Stable components must not recompose on the second draw, and cache hits must preserve actual pixels.
     std::vector<BYTE> coldPixels(320*200*4),warmPixels(coldPixels.size());
     std::uint64_t warmBuilds=0;
     for (int pass=0;pass<2;++pass) {
-        target->BeginDraw();target->Clear(D2D1::ColorF(0,0,0,0));
-        for (int i=0;i<10;++i) assets.DrawNativeGlow(target.Get(),kinds[i],rects[i],.5f);
-        NATIVE_CHECK(SUCCEEDED(target->EndDraw()));
+        record.Begin();target->Clear(cmm::gfx::MakeColor(0,0,0,0));
+        for (int i=0;i<10;++i) assets.DrawNativeGlow(target,kinds[i],rects[i],.5f);
+        NATIVE_CHECK(record.batch.AcceptedAll());
         auto& pixels=pass ? warmPixels : coldPixels;
-        NATIVE_CHECK(SUCCEEDED(bitmap->CopyPixels(nullptr,320*4,UINT(pixels.size()),pixels.data())));
+        NATIVE_CHECK(capture(pixels));
         if (!pass) warmBuilds=assets.NativeSurfaceBuildCount();
         else NATIVE_CHECK(assets.NativeSurfaceBuildCount()==warmBuilds && warmPixels==coldPixels);
     }
@@ -570,16 +574,16 @@ int TestNativeKeyguideAndTabs() {
         // 测量页签、弹窗、动态按键并存时的 CPU 合成；不把离线软件目标用时当作游戏帧率。
         // Measure CPU composition with tabs, a modal and animated keyguide together; offline software timings are not game frame rates.
         assets.ReleaseResources();
-        NATIVE_CHECK(assets.LoadResources(target.Get(),GetModuleHandleW(nullptr)));
+        NATIVE_CHECK(assets.LoadResources(target,GetModuleHandleW(nullptr)));
         const auto before=assets.NativeSurfaceBuildCount();
         double cpuMs=0;
         for (int frame=0;frame<120;++frame) {
-            target->BeginDraw();
+            record.Begin();
             const auto start=std::chrono::steady_clock::now();
-            for (int i=0;i<10;++i) assets.DrawNativeGlow(target.Get(),kinds[i],rects[i],.5f);
-            assets.DrawNativeGlow(target.Get(),Surface::Keyguide,{0,0,50.0f+frame,40},.8f,frame*.5f);
+            for (int i=0;i<10;++i) assets.DrawNativeGlow(target,kinds[i],rects[i],.5f);
+            assets.DrawNativeGlow(target,Surface::Keyguide,{0,0,50.0f+frame,40},.8f,frame*.5f);
             cpuMs+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
-            NATIVE_CHECK(SUCCEEDED(target->EndDraw()));
+            NATIVE_CHECK(record.batch.AcceptedAll());
         }
         std::printf("[BENCH] native surfaces: 120 frames, %llu compositions, %.3f ms CPU submission, %.3f ms/frame\n",
             static_cast<unsigned long long>(assets.NativeSurfaceBuildCount()-before),cpuMs,cpuMs/120);
@@ -588,11 +592,11 @@ int TestNativeKeyguideAndTabs() {
     std::vector<BYTE> empty(320*200*4), partial(empty.size()), full(empty.size());
     for (bool pad : {false,true}) {
         for (int frame=0; frame<3; ++frame) {
-            target->BeginDraw(); target->Clear(D2D1::ColorF(0,0,0,0));
-            assets.DrawKeyProgress(target.Get(),{40,40,120,120},pad,frame==0 ? 0.0f : frame==1 ? .25f : 1.0f);
-            NATIVE_CHECK(SUCCEEDED(target->EndDraw()));
+            record.Begin(); target->Clear(cmm::gfx::MakeColor(0,0,0,0));
+            assets.DrawKeyProgress(target,{40,40,120,120},pad,frame==0 ? 0.0f : frame==1 ? .25f : 1.0f);
+            NATIVE_CHECK(record.batch.AcceptedAll());
             auto& pixels=frame==0 ? empty : frame==1 ? partial : full;
-            NATIVE_CHECK(SUCCEEDED(bitmap->CopyPixels(nullptr,320*4,UINT(pixels.size()),pixels.data())));
+            NATIVE_CHECK(capture(pixels));
         }
         unsigned changed=0, outside=0, fullChanged=0;
         for (int y=0;y<160;++y) for (int x=0;x<160;++x) {
@@ -602,12 +606,12 @@ int TestNativeKeyguideAndTabs() {
         }
         NATIVE_CHECK(changed>50 && outside<10 && fullChanged>changed*3);
     }
-    target->BeginDraw(); target->Clear(D2D1::ColorF(0,0,0,0));
-    assets.DrawNativeGlow(target.Get(),OverlayAssets::NativeGlow::Keyguide,{20,20,280,60},.8f);
-    assets.DrawNativeGlow(target.Get(),OverlayAssets::NativeGlow::TabFocus,{30,80,230,130},.05f);
-    assets.DrawNativeGlow(target.Get(),OverlayAssets::NativeGlow::TabLight,{30,40,270,190},.04f);
-    NATIVE_CHECK(SUCCEEDED(target->EndDraw()));
-    NATIVE_CHECK(SUCCEEDED(bitmap->CopyPixels(nullptr,320*4,UINT(partial.size()),partial.data())));
+    record.Begin(); target->Clear(cmm::gfx::MakeColor(0,0,0,0));
+    assets.DrawNativeGlow(target,OverlayAssets::NativeGlow::Keyguide,{20,20,280,60},.8f);
+    assets.DrawNativeGlow(target,OverlayAssets::NativeGlow::TabFocus,{30,80,230,130},.05f);
+    assets.DrawNativeGlow(target,OverlayAssets::NativeGlow::TabLight,{30,40,270,190},.04f);
+    NATIVE_CHECK(record.batch.AcceptedAll());
+    NATIVE_CHECK(capture(partial));
     unsigned bright=0;
     for (int y=20;y<60;++y) for(int x=20;x<280;++x) {
         const auto p=(y*320+x)*4;
@@ -617,20 +621,18 @@ int TestNativeKeyguideAndTabs() {
     {
         // [GameHTML] keyguide.thtml:40-46：验证真实按钮在空闲、悬停、松开时均不留计时底圈，按下零进度即显示。
         // [GameHTML] keyguide.thtml:40-46: verify the actual button has no idle, hover or released timer ring, and shows it immediately at zero progress on press.
-        ComPtr<IDWriteFactory> dwrite;
-        NATIVE_CHECK(SUCCEEDED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED,__uuidof(IDWriteFactory),reinterpret_cast<IUnknown**>(dwrite.GetAddressOf()))));
         UiTheme theme;
-        theme.EnsureResources(target.Get(),dwrite.Get(),GetModuleHandleW(nullptr),"eng");
+        theme.EnsureResources(target,GetModuleHandleW(nullptr),"eng");
         RenderContext ctx;
-        ctx.dc=target.Get();ctx.dwrite=dwrite.Get();ctx.theme=&theme;
+        ctx.dc=target;ctx.theme=&theme;
         for (bool pad : {false,true}) {
             const auto icon=GetSpriteInfo(pad ? SpriteId::Pad_Y : SpriteId::Key_R);
             KeyguideButton button;
             button.iconAtlas=icon.atlas;button.iconSrc=icon.rect;button.bounds={40,40,200,80};
             const auto render=[&](std::vector<BYTE>& pixels) {
-                target->BeginDraw();target->Clear(D2D1::ColorF(0,0,0,0));
+                record.Begin();target->Clear(cmm::gfx::MakeColor(0,0,0,0));
                 Widgets::RenderKeyguideButton(ctx,button);
-                return SUCCEEDED(target->EndDraw()) && SUCCEEDED(bitmap->CopyPixels(nullptr,320*4,UINT(pixels.size()),pixels.data()));
+                return capture(pixels);
             };
             ctx.mouseValid=false;
             NATIVE_CHECK(render(empty));
@@ -663,10 +665,10 @@ int TestNativeKeyguideAndTabs() {
         // [GameCSS] keyguide.css:319、templatecommon.css:2975：40px、44px、60px 操作槽应生成相同完整下划线。
         // [GameCSS] keyguide.css:319, templatecommon.css:2975: 40px, 44px and 60px action slots must produce the same complete underline.
         for (const float height : {40.0f,44.0f,60.0f}) {
-            target->BeginDraw();target->Clear(D2D1::ColorF(0,0,0,0));
+            record.Begin();target->Clear(cmm::gfx::MakeColor(0,0,0,0));
             Widgets::DrawKeyguideHighlight(ctx,{40,60-height*.5f,200,60+height*.5f},1);
-            NATIVE_CHECK(SUCCEEDED(target->EndDraw()));
-            NATIVE_CHECK(SUCCEEDED(bitmap->CopyPixels(nullptr,320*4,UINT(partial.size()),partial.data())));
+            NATIVE_CHECK(record.batch.AcceptedAll());
+            NATIVE_CHECK(capture(partial));
             if (height==40) full=partial;
             else NATIVE_CHECK(partial==full);
         }
@@ -675,7 +677,7 @@ int TestNativeKeyguideAndTabs() {
         NATIVE_CHECK(underlinePixels>20);
         {
             UiController layoutController;
-            NativeInputTestAccess::Theme(layoutController,target.Get(),dwrite.Get());
+            NativeInputTestAccess::Theme(layoutController,target);
             auto& layoutModel=NativeInputTestAccess::Model(layoutController);
             for (bool file : {false,true}) for (auto dev : {InputDevice::KeyboardMouse,InputDevice::Gamepad}) {
                 layoutModel.multilineModal.active=!file;layoutModel.fileBrowser.active=file;
@@ -717,13 +719,12 @@ int TestNativeKeyguideAndTabs() {
         {
             const std::string message = "Crimson FastLoad 设置已保存，部分更改将在重启游戏后生效。";
             ModalActionBar notice;
-            D2D1_RECT_F bounds{};
+            cmm::gfx::Rect bounds{};
             Widgets::LayoutMessageModal(theme, ComputeViewportMetrics(1920,1080), InputDevice::KeyboardMouse,
                 notice, bounds, message, {"Close"}, false, true);
-            ComPtr<IDWriteTextLayout> layout;
-            layout.Attach(theme.AcquireTextLayout(Utf8ToWide(message), theme.FormatModalBody(), notice.messageWidth, 300));
-            DWRITE_TEXT_METRICS metrics{};
-            NATIVE_CHECK(layout && SUCCEEDED(layout->GetMetrics(&metrics)) && metrics.lineCount == 1);
+            gfx::TextLayoutHolder layout(theme.AcquireTextLayout(Utf8ToWide(message), theme.FormatModalBody(),
+                                                                 notice.messageWidth, 300));
+            NATIVE_CHECK(layout && layout->GetMetrics().lineCount == 1);
         }
         // 紧凑候选条首项贴合背景，并将鼠标命中交给窗口线程；点击不提交或关闭底层编辑器。
         // The compact strip starts flush with its first item and routes clicks to the window thread without committing or closing the editor.
@@ -732,9 +733,9 @@ int TestNativeKeyguideAndTabs() {
         model.imeCandidates.visible=true;model.imeCandidates.candidates={"i","another"};
         model.imeCandidates.totalCount=2;
         model.imeCaretDesignX=50;model.imeCaretDesignY=25;model.imeCaretDesignH=20;
-        target->BeginDraw();target->Clear(D2D1::ColorF(0,0,0,0));
+        record.Begin();target->Clear(cmm::gfx::MakeColor(0,0,0,0));
         Widgets::RenderImeCandidatePopup(ctx);
-        NATIVE_CHECK(SUCCEEDED(target->EndDraw()));
+        NATIVE_CHECK(record.batch.AcceptedAll());
         NATIVE_CHECK(model.imeCandidateHits.size()==2);
         const auto hit=model.imeCandidateHits[0].first;
         NATIVE_CHECK(hit.bottom-hit.top==30);
@@ -747,7 +748,7 @@ int TestNativeKeyguideAndTabs() {
         NATIVE_CHECK(std::fabs(secondHit.left-hit.left-popupItems[0].width-popupGap)<.01f);
         NATIVE_CHECK(std::fabs(secondHit.right-secondHit.left-popupItems[1].width)<.01f);
         NATIVE_CHECK(popupItems[0].width<popupItems[1].width);
-        NATIVE_CHECK(SUCCEEDED(bitmap->CopyPixels(nullptr,320*4,UINT(partial.size()),partial.data())));
+        NATIVE_CHECK(capture(partial));
         const int hx=int(hit.left),hy=int(hit.top);
         // 词框本身可选中，文字与选中背景的 8px 留白不影响命中范围。
         // The full word box is selectable; its 8px text inset does not reduce the hit area.
@@ -756,10 +757,10 @@ int TestNativeKeyguideAndTabs() {
         // 页数变化不能再影响候选宽度或像素；长词优先，后续候选只在完整放得下时显示。
         // Page counts must no longer affect candidate widths or pixels; long entries take priority and later candidates appear only when they fit completely.
         model.imeCandidates.pageCount=33;
-        target->BeginDraw();target->Clear(D2D1::ColorF(0,0,0,0));
+        record.Begin();target->Clear(cmm::gfx::MakeColor(0,0,0,0));
         Widgets::RenderImeCandidatePopup(ctx);
-        NATIVE_CHECK(SUCCEEDED(target->EndDraw()));
-        NATIVE_CHECK(SUCCEEDED(bitmap->CopyPixels(nullptr,320*4,UINT(full.size()),full.data())) && full==partial);
+        NATIVE_CHECK(record.batch.AcceptedAll());
+        NATIVE_CHECK(capture(full) && full==partial);
         ImeCandidateSnapshot lengths{};lengths.visible=true;lengths.pageStart=9;
         lengths.candidates={std::string(65,'W'),"i","short"};
         auto sized=Widgets::LayoutImeCandidates(theme,lengths,1800,true);
@@ -810,8 +811,8 @@ int TestNativeKeyguideAndTabs() {
             // Clear and close use real deletion events, gamepad and mouse routes; exit snapshots must retain the previous text.
             TsfImeManager::Instance().SetImmFallbackSnapshot({});
             UiController searchController;
-            searchController.Initialize(target.Get(),dwrite.Get(),GetModuleHandleW(nullptr));
-            NativeInputTestAccess::Theme(searchController,target.Get(),dwrite.Get());
+            searchController.Initialize(target,GetModuleHandleW(nullptr));
+            NativeInputTestAccess::Theme(searchController,target);
             auto& searchModel=searchController.TestModel();
             NativeInputTestAccess::Search(searchController);
             NativeInputTestAccess::Layout(searchController,InputDevice::KeyboardMouse);
@@ -859,9 +860,9 @@ int TestNativeKeyguideAndTabs() {
             NATIVE_CHECK(NativeInputTestAccess::Exit(searchController,4)->Editor().text=="unsaved\ntext");
             NATIVE_CHECK(NativeInputTestAccess::Exit(searchController,5)->fileBrowser.currentDir=="C:\\");
             NativeInputTestAccess::Expire(searchController);
-            target->BeginDraw();
-            NATIVE_CHECK(searchController.RenderFrame(target.Get(),1920,1080,"eng"));
-            NATIVE_CHECK(SUCCEEDED(target->EndDraw()));
+            record.Begin();
+            NATIVE_CHECK(searchController.RenderFrame(target,1920,1080,"eng"));
+            NATIVE_CHECK(record.batch.AcceptedAll());
             for (unsigned id=1;id<=5;++id) NATIVE_CHECK(!NativeInputTestAccess::Exit(searchController,id));
             input.Reset();input.SetTextEditing(false);
         }
@@ -870,20 +871,18 @@ int TestNativeKeyguideAndTabs() {
     if (std::getenv("CMM_DUMP_FRAMES")) {
         // 导出实际共用组件的离线预览；不将该图当作游戏实机截图。
         // Export an offline preview of the actual shared components, not a live game capture.
-        target.Reset(); bitmap.Reset();
-        NATIVE_CHECK(SUCCEEDED(wic->CreateBitmap(1280,760,GUID_WICPixelFormat32bppPBGRA,WICBitmapCacheOnLoad,&bitmap)));
-        NATIVE_CHECK(SUCCEEDED(factory->CreateWicBitmapRenderTarget(bitmap.Get(),props,&target)));
-        ComPtr<IDWriteFactory> dwrite;
-        NATIVE_CHECK(SUCCEEDED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED,__uuidof(IDWriteFactory),reinterpret_cast<IUnknown**>(dwrite.GetAddressOf()))));
+        test::GfxRecord previewRecord;
+        previewRecord.Attach(1280,760);
+        auto* target = &previewRecord.surface;
         FontLoader::Instance().Initialize(nullptr,L"C:/Program Files (x86)/Steam/steamapps/common/Crimson Desert");
         UiTheme theme;
-        theme.EnsureResources(target.Get(),dwrite.Get(),GetModuleHandleW(nullptr),"zho-cn");
+        theme.EnsureResources(target,GetModuleHandleW(nullptr),"zho-cn");
         RenderContext ctx;
         UiModel preview;
         preview.activeTabIndex=0;
-        ctx.dc=target.Get();ctx.dwrite=dwrite.Get();ctx.theme=&theme;ctx.model=&preview;
+        ctx.dc=target;ctx.theme=&theme;ctx.model=&preview;
         ctx.tabInProgress=1;ctx.tabLightPulse=.2f;ctx.tabHoverAlpha=1;
-        target->BeginDraw(); target->Clear(D2D1::ColorF(.10f,.11f,.12f,1));
+        previewRecord.Begin(); target->Clear(cmm::gfx::MakeColor(.10f,.11f,.12f,1));
         TabItem tab;tab.display_title="常规";tab.bounds={85,97,245,118};
         Widgets::RenderTabHeader(ctx,tab,0);
         tab.display_title="画面";tab.bounds={245,97,405,118};
@@ -924,22 +923,17 @@ int TestNativeKeyguideAndTabs() {
         preview.imeCaretDesignX=100;preview.imeCaretDesignY=620;preview.imeCaretDesignH=20;
         ctx.viewport=ComputeViewportMetrics(1280,760);ctx.viewport.viewW=1280;ctx.viewport.viewH=760;
         Widgets::RenderImeCandidatePopup(ctx);
-        NATIVE_CHECK(SUCCEEDED(target->EndDraw()));
+        NATIVE_CHECK(previewRecord.batch.AcceptedAll());
         const auto directory=std::filesystem::current_path()/L"build";
         std::filesystem::create_directories(directory);
         const auto filename=directory/L"native-modal-ime-preview.png";
-        ComPtr<IWICStream> stream;ComPtr<IWICBitmapEncoder> encoder;ComPtr<IWICBitmapFrameEncode> frame;
-        NATIVE_CHECK(SUCCEEDED(wic->CreateStream(&stream)));
-        NATIVE_CHECK(SUCCEEDED(stream->InitializeFromFilename(filename.c_str(),GENERIC_WRITE)));
-        NATIVE_CHECK(SUCCEEDED(wic->CreateEncoder(GUID_ContainerFormatPng,nullptr,&encoder)));
-        NATIVE_CHECK(SUCCEEDED(encoder->Initialize(stream.Get(),WICBitmapEncoderNoCache)));
-        NATIVE_CHECK(SUCCEEDED(encoder->CreateNewFrame(&frame,nullptr)));
-        NATIVE_CHECK(SUCCEEDED(frame->Initialize(nullptr)));
-        NATIVE_CHECK(SUCCEEDED(frame->WriteSource(bitmap.Get(),nullptr)));
-        NATIVE_CHECK(SUCCEEDED(frame->Commit()) && SUCCEEDED(encoder->Commit()));
-        frame.Reset();encoder.Reset();stream.Reset();theme.Release();FontLoader::Instance().Shutdown();
+        test::HeadlessTarget previewFrame;
+        previewFrame.Resize(1280,760);
+        NATIVE_CHECK(previewFrame.Draw(previewRecord.batch));
+        NATIVE_CHECK(test::WritePng(filename.string().c_str(), previewFrame.Pixels().data(), 1280, 760));
+        theme.Release(); FontLoader::Instance().Shutdown();
     }
-    assets.ReleaseResources(); target.Reset(); bitmap.Reset(); factory.Reset(); wic.Reset();
+    assets.ReleaseResources();
     CoUninitialize();
     std::printf("[PASS] TestNativeKeyguideAndTabs\n");
 #undef NATIVE_CHECK

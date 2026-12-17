@@ -1,15 +1,22 @@
 #include "cmm_headless_render.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 
 // 本文件：无设备的参考光栅器实现 —— 逐个实例复刻 cmm_gpu_draw.cpp 里那段 HLSL 的顶点与像素逻辑，
-// 覆盖率用解析距离计算，因此结果与着色器的边缘处理一致，只有纹理亚像素过滤与光栅化归属规则属于近似。
+// 覆盖率用解析距离计算；图层解析路径复刻暂存区域、两遍可分离模糊、投影与按层不透明度合成，
+// 并遵守四条边缘与采样规则：自有内容镜像、游戏画面源夹取、区域与裁剪及设备求交、全程预乘。
+// 与硬件之间的差别只出现在纹理亚像素过滤、光栅化归属规则与中间缓冲的 8 位取整上。
 // This file: the device-less reference rasterizer — for every instance it repeats the vertex and pixel logic of
-// the HLSL in cmm_gpu_draw.cpp, deriving coverage from an analytic distance so the edge treatment matches the
-// shaders. Only texture sub-texel filtering and the rasterizer fill rule are approximations.
+// the HLSL in cmm_gpu_draw.cpp with coverage derived from an analytic distance, and the layer resolution path
+// repeats the scratch region, the two-pass separable blur, the drop shadow and composition at the layer's
+// opacity while keeping four edge and sampling rules: mirroring for own content, clamping for a game-frame
+// source, intersecting the region with the clip and the device, and staying premultiplied throughout. The
+// differences from the hardware are confined to texture sub-texel filtering, the rasterizer fill rule and the
+// 8-bit rounding of intermediate buffers.
 
 namespace cmm::test {
 namespace {
@@ -25,11 +32,35 @@ constexpr unsigned kUiAtlasHeight = GpuDrawBatch::UiAtlasHeight;
 // The hard-coded half texel from the shader; kind 3 uses it to keep UV inside the atlas block.
 constexpr float kHalfTexel = 0.5f / 2048.0f;
 
+// 与宿主一致的滤镜链上限。
+// The filter chain cap, matching the host's.
+constexpr unsigned kMaxLayerFilters = 3;
+
 struct Rgba {
     float r = 0.0f;
     float g = 0.0f;
     float b = 0.0f;
     float a = 0.0f;
+};
+
+// 可写的预乘 BGRA 画布视图：暂存区域只覆盖有效区域，因此带上设备坐标原点。
+// A writable premultiplied BGRA canvas view: a scratch region covers only the effective area, so it carries a
+// device coordinate origin.
+struct SurfaceView {
+    std::uint8_t* pixels = nullptr;
+    unsigned width = 0;
+    unsigned height = 0;
+    float originX = 0.0f;
+    float originY = 0.0f;
+};
+
+// 只读的预乘 BGRA 表面：线性过滤采样，寻址规则由调用方给出。
+// A read-only premultiplied BGRA surface sampled with linear filtering, with the addressing rule from the
+// caller.
+struct SampleSurface {
+    const std::uint8_t* pixels = nullptr;
+    unsigned width = 0;
+    unsigned height = 0;
 };
 
 float Lerp(float left, float right, float t) noexcept { return left + (right - left) * t; }
@@ -41,46 +72,66 @@ std::uint8_t Quantize(float value) noexcept {
     return static_cast<std::uint8_t>(scaled);
 }
 
-// 线性过滤 + CLAMP 寻址：与 D3D11_FILTER_MIN_MAG_MIP_LINEAR 搭配 TEXTURE_ADDRESS_CLAMP 的结果一致。
-// 图集是预乘 BGRA，因此返回的分量顺序与着色器的 float4 相同，只是取 texel 时做了 BGRA 到 RGBA 的重排。
-// Linear filtering with CLAMP addressing, matching D3D11_FILTER_MIN_MAG_MIP_LINEAR with TEXTURE_ADDRESS_CLAMP.
-// The atlas is premultiplied BGRA, so the returned channels line up with the shader's float4 while the texel
-// fetch performs the BGRA to RGBA swizzle.
-Rgba SampleLinear(const std::vector<std::uint8_t>& texture, unsigned width, unsigned height, float u,
-                  float v) noexcept {
+// 索引按边缘规则映射：镜像把越界下标折回画面内，夹取则贴住边缘像素。
+// Map an index through the edge rule: mirroring folds an out-of-range index back inside and clamping sticks to
+// the edge pixel.
+long EdgeIndex(long value, long size, EdgeRule rule) noexcept {
+    if (size <= 0) return 0;
+    if (rule == EdgeRule::Clamp) return std::clamp(value, 0L, size - 1);
+    if (size == 1) return 0;
+    const long period = 2 * size;
+    long folded = value % period;
+    if (folded < 0) folded += period;
+    return folded < size ? folded : period - 1 - folded;
+}
+
+// 读取一个纹素；越界下标按边缘规则折叠。通道顺序为蓝绿红 alpha（预乘）。
+// Read one texel, folding an out-of-range index through the edge rule. Channels are premultiplied blue, green,
+// red and alpha.
+Rgba FetchTexel(const SampleSurface& surface, long x, long y, EdgeRule rule) noexcept {
     Rgba texel{};
-    if (texture.empty() || !width || !height) return texel;
+    if (!surface.pixels || !surface.width || !surface.height) return texel;
+    const long cx = EdgeIndex(x, static_cast<long>(surface.width), rule);
+    const long cy = EdgeIndex(y, static_cast<long>(surface.height), rule);
+    const auto* source =
+        surface.pixels + (static_cast<std::size_t>(cy) * surface.width + static_cast<std::size_t>(cx)) * 4;
+    texel.b = float(source[0]) / 255.0f;
+    texel.g = float(source[1]) / 255.0f;
+    texel.r = float(source[2]) / 255.0f;
+    texel.a = float(source[3]) / 255.0f;
+    return texel;
+}
+
+// 线性过滤采样：与 D3D11_FILTER_MIN_MAG_MIP_LINEAR 一致，寻址规则由调用方给出。
+// Linear filtered sampling matching D3D11_FILTER_MIN_MAG_MIP_LINEAR, with the addressing rule from the caller.
+Rgba SampleLinear(const SampleSurface& surface, float u, float v, EdgeRule rule) noexcept {
+    Rgba texel{};
+    if (!surface.pixels || !surface.width || !surface.height) return texel;
     // D3D 的过滤坐标：uv 乘以尺寸再减半像素得到纹素空间坐标。
     // D3D filtering coordinates: multiply uv by the size and subtract half a texel to reach texel space.
-    const float fx = u * float(width) - 0.5f;
-    const float fy = v * float(height) - 0.5f;
+    const float fx = u * float(surface.width) - 0.5f;
+    const float fy = v * float(surface.height) - 0.5f;
     const float baseX = std::floor(fx);
     const float baseY = std::floor(fy);
     const float tx = fx - baseX;
     const float ty = fy - baseY;
-    const auto fetch = [&](long x, long y, int channel) {
-        const auto cx = std::clamp(x, 0L, static_cast<long>(width) - 1);
-        const auto cy = std::clamp(y, 0L, static_cast<long>(height) - 1);
-        return float(texture[(static_cast<std::size_t>(cy) * width + static_cast<std::size_t>(cx)) * 4 +
-                             static_cast<std::size_t>(channel)]) / 255.0f;
-    };
     const auto x0 = static_cast<long>(baseX);
-    const auto x1 = x0 + 1;
     const auto y0 = static_cast<long>(baseY);
-    const auto y1 = y0 + 1;
-    // 通道 0 是蓝、1 是绿、2 是红、3 是 alpha。
-    // Channels are 0 blue, 1 green, 2 red and 3 alpha.
-    float sample[4]{};
-    for (int channel = 0; channel < 4; ++channel) {
-        const float top = Lerp(fetch(x0, y0, channel), fetch(x1, y0, channel), tx);
-        const float bottom = Lerp(fetch(x0, y1, channel), fetch(x1, y1, channel), tx);
-        sample[channel] = Lerp(top, bottom, ty);
-    }
-    texel.b = sample[0];
-    texel.g = sample[1];
-    texel.r = sample[2];
-    texel.a = sample[3];
+    const Rgba topLeft = FetchTexel(surface, x0, y0, rule);
+    const Rgba topRight = FetchTexel(surface, x0 + 1, y0, rule);
+    const Rgba bottomLeft = FetchTexel(surface, x0, y0 + 1, rule);
+    const Rgba bottomRight = FetchTexel(surface, x0 + 1, y0 + 1, rule);
+    texel.b = Lerp(Lerp(topLeft.b, topRight.b, tx), Lerp(bottomLeft.b, bottomRight.b, tx), ty);
+    texel.g = Lerp(Lerp(topLeft.g, topRight.g, tx), Lerp(bottomLeft.g, bottomRight.g, tx), ty);
+    texel.r = Lerp(Lerp(topLeft.r, topRight.r, tx), Lerp(bottomLeft.r, bottomRight.r, tx), ty);
+    texel.a = Lerp(Lerp(topLeft.a, topRight.a, tx), Lerp(bottomLeft.a, bottomRight.a, tx), ty);
     return texel;
+}
+
+// 图集与界面图集的采样表面；图集是预乘 BGRA。
+// Sampling surfaces for the atlases; both are premultiplied BGRA.
+SampleSurface FromTexture(const std::vector<std::uint8_t>& texture, unsigned width, unsigned height) {
+    return SampleSurface{texture.data(), width, height};
 }
 
 // 顶点阶段：四个象限角按照着色器的 uv 约定换算成设备坐标，kind 2 与 kind 0/1 的外扩也在这里完成。
@@ -120,7 +171,7 @@ void QuadCorners(const GpuDrawBatch::Instance& item, float cornersX[4], float co
         }
         return;
     }
-    // 图像、字形、渐变与界面位图不做外扩：像素中心落在包围框内才着色，与着色器一样是硬边。
+    // 图像、字形、渐变与界面位图都不做外扩：像素中心落在包围框内才着色，与着色器一样是硬边。
     // Images, glyphs, gradients and UI bitmaps are not padded: a pixel is shaded only when its centre falls
     // inside the box, which is the shader's hard edge.
     for (int i = 0; i < 4; ++i) {
@@ -130,10 +181,10 @@ void QuadCorners(const GpuDrawBatch::Instance& item, float cornersX[4], float co
 }
 
 // 光栅化归属：像素中心落在凸多边形内才算覆盖，落在边上时按 D3D 的左上规则只归属一侧，
-// 于是两个共享对角线的三角形不会把同一像素混合两次。这是与硬件之间唯一可能逐像素不同的地方。
+// 于是两个共享对角线的三角形不会把同一像素混合两次。这是与硬件之间可能逐像素不同的地方之一。
 // Rasterization ownership: a pixel is covered when its centre lies inside the convex polygon, and a centre on
 // an edge follows D3D's top-left rule so two triangles sharing a diagonal never blend one pixel twice. This is
-// the only place where the output can differ from the hardware pixel by pixel.
+// one of the places where the output can differ from the hardware pixel by pixel.
 bool InsideConvex(const float* px, const float* py, unsigned count, float x, float y) noexcept {
     // 有向面积定方向；退化多边形覆盖不到像素。
     // The signed area fixes the direction; a degenerate polygon covers no pixel.
@@ -169,37 +220,33 @@ float LinearSrgb(float value) noexcept {
     return std::pow((value + 0.055f) / 1.055f, 2.4f);
 }
 
-} // namespace
+// 一次绘制所需的全部只读资源：字形图集、界面图集、合成游戏画面与白点。
+// Every read-only resource one draw needs: the glyph atlas, the UI atlas, the synthetic game frame and the white
+// point.
+struct FrameSources {
+    SampleSurface atlas{};
+    SampleSurface uiAtlas{};
+    const HeadlessTarget::Canvas* background = nullptr;
+    float white = 0.0f;
+};
 
-void HeadlessTarget::Resize(unsigned width, unsigned height) {
-    width_ = width;
-    height_ = height;
-    pixels_.assign(static_cast<std::size_t>(width) * height * 4, 0);
-}
-
-void HeadlessTarget::Clear(std::uint8_t b, std::uint8_t g, std::uint8_t r, std::uint8_t a) {
-    for (std::size_t i = 0; i + 3 < pixels_.size(); i += 4) {
-        pixels_[i] = b;
-        pixels_[i + 1] = g;
-        pixels_[i + 2] = r;
-        pixels_[i + 3] = a;
-    }
-}
-
-bool HeadlessTarget::Sample(unsigned x, unsigned y, std::uint8_t out[4]) const {
-    if (!out || x >= width_ || y >= height_) return false;
-    const auto offset = (static_cast<std::size_t>(y) * width_ + x) * 4;
-    std::memcpy(out, pixels_.data() + offset, 4);
-    return true;
-}
-
-bool HeadlessTarget::Draw(const rendering::GpuDrawBatch& batch, float sdrWhiteNits) {
-    if (!width_ || !height_ || pixels_.empty()) return false;
-    const auto& atlas = batch.Atlas();
-    const auto& uiAtlas = batch.UiAtlas();
-    const float white = sdrWhiteNits;
-    for (const auto& item : batch.Instances()) {
+// 把一段实例画进画布；画布可以是主目标，也可以是只覆盖有效区域的暂存区域。
+// Draw one stretch of instances into a canvas that is either the main target or a scratch region covering only
+// the effective area.
+void DrawInstances(const SurfaceView& canvas, const std::vector<GpuDrawBatch::Instance>& instances, unsigned first,
+                   unsigned count, const FrameSources& sources, unsigned& skipped) {
+    if (!canvas.pixels || !canvas.width || !canvas.height) return;
+    for (unsigned index = first; index < first + count && index < instances.size(); ++index) {
+        const auto& item = instances[index];
         const float kind = item.params[0];
+        // 只复刻 kind 0 至 kind 7；着色器日后新增的类型整条跳过并计数，绝不按相邻分支猜着色。
+        // Only kinds 0 to 7 are reproduced; a kind the shader grows later is skipped and counted instead of being
+        // shaded through a neighbouring branch.
+        if (!(kind == 0.0f || kind == 1.0f || kind == 2.0f || kind == 3.0f || kind == 4.0f || kind == 5.0f ||
+              kind == 6.0f || kind == 7.0f)) {
+            ++skipped;
+            continue;
+        }
         const float stroke = item.params[1];
         const float radius = item.params[2];
         // 裁剪：着色器只在右边界大于左边界时判定，且用像素中心与裁剪框比较。
@@ -242,17 +289,34 @@ bool HeadlessTarget::Draw(const rendering::GpuDrawBatch& batch, float sdrWhiteNi
                 }
                 color.a *= coverage;
             } else if (kind == 6.0f) {
-                // 常驻界面位图：按目标框归一化取 uv，反预乘后乘着色，alpha 取纹理 alpha 乘着色 alpha。
-                // A resident UI bitmap: normalised uv over the destination box, un-premultiplied then tinted,
-                // with the texture alpha multiplied into the tint alpha.
-                const float spanX = item.bounds[2] - item.bounds[0];
-                const float spanY = item.bounds[3] - item.bounds[1];
-                if (std::fabs(spanX) <= 1.0e-6f || std::fabs(spanY) <= 1.0e-6f) return false;
-                const float tx = (x - item.bounds[0]) / spanX;
-                const float ty = (y - item.bounds[1]) / spanY;
-                const auto texel = SampleLinear(uiAtlas, kUiAtlasWidth, kUiAtlasHeight,
-                                                Lerp(item.texture[0], item.texture[2], tx),
-                                                Lerp(item.texture[1], item.texture[3], ty));
+                // 常驻界面位图：轴对齐时按目标框归一化取 uv；带基底时按平行四边形反解角点坐标。
+                // A resident UI bitmap: an axis-aligned one normalises uv over the destination box, while one with
+                // a basis inverts the parallelogram to recover the corner coordinates.
+                float tx = 0.0f;
+                float ty = 0.0f;
+                const float basisUx = item.uvBasis[0];
+                const float basisUy = item.uvBasis[1];
+                const float basisVx = item.uvBasis[2];
+                const float basisVy = item.uvBasis[3];
+                if (basisUx * basisUx + basisUy * basisUy + basisVx * basisVx + basisVy * basisVy > 0.0f) {
+                    // 与着色器一致：用 2x2 仿射的逆解出 (u,v)，越出 0..1 的像素不画。
+                    // As in the shader: invert the 2x2 affine to solve (u,v) and drop anything outside 0..1.
+                    const float dx = x - item.bounds[0];
+                    const float dy = y - item.bounds[1];
+                    const float determinant = basisUx * basisVy - basisUy * basisVx;
+                    if (std::fabs(determinant) < 0.000001f) return false;
+                    tx = (dx * basisVy - dy * basisVx) / determinant;
+                    ty = (basisUx * dy - basisUy * dx) / determinant;
+                    if (tx < 0.0f || tx > 1.0f || ty < 0.0f || ty > 1.0f) return false;
+                } else {
+                    const float spanX = item.bounds[2] - item.bounds[0];
+                    const float spanY = item.bounds[3] - item.bounds[1];
+                    if (std::fabs(spanX) <= 1.0e-6f || std::fabs(spanY) <= 1.0e-6f) return false;
+                    tx = (x - item.bounds[0]) / spanX;
+                    ty = (y - item.bounds[1]) / spanY;
+                }
+                const auto texel = SampleLinear(sources.uiAtlas, Lerp(item.texture[0], item.texture[2], tx),
+                                                Lerp(item.texture[1], item.texture[3], ty), EdgeRule::Clamp);
                 const float alpha = (std::max)(texel.a, 0.00001f);
                 color.r = texel.r / alpha * item.color[0];
                 color.g = texel.g / alpha * item.color[1];
@@ -285,7 +349,7 @@ bool HeadlessTarget::Draw(const rendering::GpuDrawBatch& batch, float sdrWhiteNi
                     u = std::clamp(u, item.texture[0] + kHalfTexel, item.texture[2] - kHalfTexel);
                     v = std::clamp(v, item.texture[1] + kHalfTexel, item.texture[3] - kHalfTexel);
                 }
-                const auto texel = SampleLinear(atlas, kAtlasWidth, kAtlasHeight, u, v);
+                const auto texel = SampleLinear(sources.atlas, u, v, EdgeRule::Clamp);
                 if (kind == 4.0f) {
                     color.a *= texel.a;
                 } else {
@@ -333,10 +397,10 @@ bool HeadlessTarget::Draw(const rendering::GpuDrawBatch& batch, float sdrWhiteNi
                 }
                 color.a *= Saturate(0.5f - (stroke > 0.0f ? std::fabs(distance) - stroke * 0.5f : distance));
             }
-            if (white > 0.0f) {
+            if (sources.white > 0.0f) {
                 // HDR 白点映射与着色器一致：先转线性再按白点缩放。
                 // HDR white-point mapping as in the shader: convert to linear first, then scale by the white level.
-                const float scale = white / 80.0f;
+                const float scale = sources.white / 80.0f;
                 color.r = LinearSrgb(color.r) * scale;
                 color.g = LinearSrgb(color.g) * scale;
                 color.b = LinearSrgb(color.b) * scale;
@@ -353,7 +417,7 @@ bool HeadlessTarget::Draw(const rendering::GpuDrawBatch& batch, float sdrWhiteNi
         // 源色叠加到目标：dst = src + dst * (1 - srcA)，与 ONE / INV_SRC_ALPHA 混合状态一致。
         // Source over destination: dst = src + dst * (1 - srcA), matching the ONE / INV_SRC_ALPHA blend state.
         const auto blend = [&](unsigned x, unsigned y, const Rgba& source) {
-            auto* pixel = pixels_.data() + (static_cast<std::size_t>(y) * width_ + x) * 4;
+            auto* pixel = canvas.pixels + (static_cast<std::size_t>(y) * canvas.width + x) * 4;
             const float inverse = 1.0f - std::clamp(source.a, 0.0f, 1.0f);
             pixel[0] = Quantize(source.b + float(pixel[0]) / 255.0f * inverse);
             pixel[1] = Quantize(source.g + float(pixel[1]) / 255.0f * inverse);
@@ -361,70 +425,439 @@ bool HeadlessTarget::Draw(const rendering::GpuDrawBatch& batch, float sdrWhiteNi
             pixel[3] = Quantize(source.a + float(pixel[3]) / 255.0f * inverse);
         };
 
+        float cornersX[4]{};
+        float cornersY[4]{};
+        float minX = 0.0f, maxX = 0.0f, minY = 0.0f, maxY = 0.0f;
+        unsigned vertices = 4;
         if (kind == 7.0f) {
             // 三角形图元：第二个三角形在顶点阶段退化成一个点，因此只有第一个三角形覆盖像素。
             // Triangle primitive: the second triangle of six vertex calls collapses to a single point, so only
             // the first triangle covers pixels.
-            const float px[3]{item.bounds[0], item.bounds[2], item.params[1]};
-            const float py[3]{item.bounds[1], item.bounds[3], item.params[2]};
-            const float minX = (std::min)(px[0], (std::min)(px[1], px[2]));
-            const float maxX = (std::max)(px[0], (std::max)(px[1], px[2]));
-            const float minY = (std::min)(py[0], (std::min)(py[1], py[2]));
-            const float maxY = (std::max)(py[0], (std::max)(py[1], py[2]));
-            const auto firstX = std::clamp(static_cast<long>(std::floor(minX)), 0L,
-                                           static_cast<long>(width_) - 1);
-            const auto lastX = std::clamp(static_cast<long>(std::ceil(maxX)), 0L,
-                                          static_cast<long>(width_) - 1);
-            const auto firstY = std::clamp(static_cast<long>(std::floor(minY)), 0L,
-                                           static_cast<long>(height_) - 1);
-            const auto lastY = std::clamp(static_cast<long>(std::ceil(maxY)), 0L,
-                                          static_cast<long>(height_) - 1);
-            for (long y = firstY; y <= lastY; ++y) {
-                for (long x = firstX; x <= lastX; ++x) {
-                    const float centreX = float(x) + 0.5f;
-                    const float centreY = float(y) + 0.5f;
-                    if (clipped && (centreX < item.clip[0] || centreY < item.clip[1] ||
-                                    centreX >= item.clip[2] || centreY >= item.clip[3])) continue;
-                    if (!InsideConvex(px, py, 3, centreX, centreY)) continue;
-                    Rgba source{};
-                    if (!shade(centreX, centreY, source)) continue;
-                    blend(static_cast<unsigned>(x), static_cast<unsigned>(y), source);
-                }
+            cornersX[0] = item.bounds[0];
+            cornersY[0] = item.bounds[1];
+            cornersX[1] = item.bounds[2];
+            cornersY[1] = item.bounds[3];
+            cornersX[2] = item.params[1];
+            cornersY[2] = item.params[2];
+            minX = (std::min)(cornersX[0], (std::min)(cornersX[1], cornersX[2]));
+            maxX = (std::max)(cornersX[0], (std::max)(cornersX[1], cornersX[2]));
+            minY = (std::min)(cornersY[0], (std::min)(cornersY[1], cornersY[2]));
+            maxY = (std::max)(cornersY[0], (std::max)(cornersY[1], cornersY[2]));
+            vertices = 3;
+        } else if (kind == 6.0f && (item.uvBasis[0] * item.uvBasis[0] + item.uvBasis[1] * item.uvBasis[1] +
+                                    item.uvBasis[2] * item.uvBasis[2] + item.uvBasis[3] * item.uvBasis[3]) > 0.0f) {
+            // 旋转位图的顶点阶段：每个角是原点加两条边向量的组合，因此旋转与错切都精确。
+            // The vertex stage of a rotated bitmap: every corner is the origin plus a combination of the two edge
+            // vectors, so rotation and shear are exact.
+            cornersX[0] = item.bounds[0];
+            cornersY[0] = item.bounds[1];
+            cornersX[1] = item.bounds[0] + item.uvBasis[0];
+            cornersY[1] = item.bounds[1] + item.uvBasis[1];
+            cornersX[2] = item.bounds[0] + item.uvBasis[0] + item.uvBasis[2];
+            cornersY[2] = item.bounds[1] + item.uvBasis[1] + item.uvBasis[3];
+            cornersX[3] = item.bounds[0] + item.uvBasis[2];
+            cornersY[3] = item.bounds[1] + item.uvBasis[3];
+            minX = (std::min)((std::min)(cornersX[0], cornersX[1]), (std::min)(cornersX[2], cornersX[3]));
+            maxX = (std::max)((std::max)(cornersX[0], cornersX[1]), (std::max)(cornersX[2], cornersX[3]));
+            minY = (std::min)((std::min)(cornersY[0], cornersY[1]), (std::min)(cornersY[2], cornersY[3]));
+            maxY = (std::max)((std::max)(cornersY[0], cornersY[1]), (std::max)(cornersY[2], cornersY[3]));
+        } else {
+            QuadCorners(item, cornersX, cornersY);
+            minX = cornersX[0];
+            maxX = cornersX[0];
+            minY = cornersY[0];
+            maxY = cornersY[0];
+            for (int i = 1; i < 4; ++i) {
+                minX = (std::min)(minX, cornersX[i]);
+                maxX = (std::max)(maxX, cornersX[i]);
+                minY = (std::min)(minY, cornersY[i]);
+                maxY = (std::max)(maxY, cornersY[i]);
             }
-            continue;
         }
-
-        float cornersX[4]{};
-        float cornersY[4]{};
-        QuadCorners(item, cornersX, cornersY);
-        float minX = cornersX[0];
-        float maxX = cornersX[0];
-        float minY = cornersY[0];
-        float maxY = cornersY[0];
-        for (int i = 1; i < 4; ++i) {
-            minX = (std::min)(minX, cornersX[i]);
-            maxX = (std::max)(maxX, cornersX[i]);
-            minY = (std::min)(minY, cornersY[i]);
-            maxY = (std::max)(maxY, cornersY[i]);
-        }
-        const auto firstX = std::clamp(static_cast<long>(std::floor(minX)), 0L, static_cast<long>(width_) - 1);
-        const auto lastX = std::clamp(static_cast<long>(std::ceil(maxX)), 0L, static_cast<long>(width_) - 1);
-        const auto firstY = std::clamp(static_cast<long>(std::floor(minY)), 0L, static_cast<long>(height_) - 1);
-        const auto lastY = std::clamp(static_cast<long>(std::ceil(maxY)), 0L, static_cast<long>(height_) - 1);
-        if (maxX < 0.0f || maxY < 0.0f || minX > float(width_) || minY > float(height_)) continue;
+        // 覆盖循环：设备坐标用于着色与裁剪，画布坐标用于写入，两者只差画布原点。
+        // The coverage loop: device coordinates drive shading and clipping while canvas coordinates drive the
+        // store, and the two differ only by the canvas origin.
+        const long firstX = (std::max)(static_cast<long>(std::floor(minX - canvas.originX)), 0L);
+        const long lastX = (std::min)(static_cast<long>(std::ceil(maxX - canvas.originX)),
+                                      static_cast<long>(canvas.width) - 1);
+        const long firstY = (std::max)(static_cast<long>(std::floor(minY - canvas.originY)), 0L);
+        const long lastY = (std::min)(static_cast<long>(std::ceil(maxY - canvas.originY)),
+                                      static_cast<long>(canvas.height) - 1);
+        if (lastX < firstX || lastY < firstY) continue;
         for (long y = firstY; y <= lastY; ++y) {
             for (long x = firstX; x <= lastX; ++x) {
-                const float centreX = float(x) + 0.5f;
-                const float centreY = float(y) + 0.5f;
+                const float centreX = float(x) + canvas.originX + 0.5f;
+                const float centreY = float(y) + canvas.originY + 0.5f;
                 if (clipped && (centreX < item.clip[0] || centreY < item.clip[1] ||
                                 centreX >= item.clip[2] || centreY >= item.clip[3])) continue;
-                if (!InsideConvex(cornersX, cornersY, 4, centreX, centreY)) continue;
+                if (!InsideConvex(cornersX, cornersY, vertices, centreX, centreY)) continue;
                 Rgba source{};
                 if (!shade(centreX, centreY, source)) continue;
                 blend(static_cast<unsigned>(x), static_cast<unsigned>(y), source);
             }
         }
     }
+}
+
+// 高斯核：半径取 3 sigma，权重按 sigma = blurRadius * 0.5 计算，与宿主的计划一致。
+// The Gaussian kernel: the radius is 3 sigma with sigma = blurRadius * 0.5, matching the host's plan.
+std::vector<float> GaussianKernel(float sigma) {
+    std::vector<float> kernel;
+    if (!(sigma > 0.0f)) return kernel;
+    const int taps = (std::max)(1, static_cast<int>(std::ceil(3.0f * sigma)));
+    kernel.resize(static_cast<std::size_t>(taps) * 2 + 1);
+    float total = 0.0f;
+    for (int i = -taps; i <= taps; ++i) {
+        const float weight = std::exp(-float(i * i) / (2.0f * sigma * sigma));
+        kernel[static_cast<std::size_t>(i + taps)] = weight;
+        total += weight;
+    }
+    for (auto& weight : kernel) weight /= total;
+    return kernel;
+}
+
+// 两遍可分离模糊：先横向再一次纵向，中间结果与生产一致地停在 8 位预乘缓冲上。
+// Two-pass separable blur: horizontal first and vertical second, with the intermediate result stopping at the
+// 8-bit premultiplied buffer just as production does.
+void BlurCanvas(HeadlessTarget::Canvas& canvas, float blurRadius, EdgeRule rule) {
+    const std::vector<float> kernel = GaussianKernel(blurRadius * 0.5f);
+    if (kernel.empty() || !canvas.width || !canvas.height) return;
+    const int taps = static_cast<int>(kernel.size() / 2);
+    const SampleSurface source{canvas.pixels.data(), canvas.width, canvas.height};
+    std::vector<std::uint8_t> horizontal(canvas.pixels.size(), 0);
+    const SampleSurface intermediate{horizontal.data(), canvas.width, canvas.height};
+    for (long y = 0; y < static_cast<long>(canvas.height); ++y) {
+        for (long x = 0; x < static_cast<long>(canvas.width); ++x) {
+            float b = 0.0f, g = 0.0f, r = 0.0f, a = 0.0f;
+            for (int t = -taps; t <= taps; ++t) {
+                const float weight = kernel[static_cast<std::size_t>(t + taps)];
+                const Rgba texel = FetchTexel(source, x + t, y, rule);
+                b += texel.b * weight;
+                g += texel.g * weight;
+                r += texel.r * weight;
+                a += texel.a * weight;
+            }
+            auto* pixel = horizontal.data() + (static_cast<std::size_t>(y) * canvas.width + x) * 4;
+            pixel[0] = Quantize(b);
+            pixel[1] = Quantize(g);
+            pixel[2] = Quantize(r);
+            pixel[3] = Quantize(a);
+        }
+    }
+    for (long y = 0; y < static_cast<long>(canvas.height); ++y) {
+        for (long x = 0; x < static_cast<long>(canvas.width); ++x) {
+            float b = 0.0f, g = 0.0f, r = 0.0f, a = 0.0f;
+            for (int t = -taps; t <= taps; ++t) {
+                const float weight = kernel[static_cast<std::size_t>(t + taps)];
+                const Rgba texel = FetchTexel(intermediate, x, y + t, rule);
+                b += texel.b * weight;
+                g += texel.g * weight;
+                r += texel.r * weight;
+                a += texel.a * weight;
+            }
+            auto* pixel = canvas.pixels.data() + (static_cast<std::size_t>(y) * canvas.width + x) * 4;
+            pixel[0] = Quantize(b);
+            pixel[1] = Quantize(g);
+            pixel[2] = Quantize(r);
+            pixel[3] = Quantize(a);
+        }
+    }
+}
+
+// 双线性读取画布上的一个位置（像素中心在 i + 0.5），用于把投影按小数偏移取样。
+// Bilinear read of one canvas position (pixel centres sit at i + 0.5), used to sample the shadow at a fractional
+// offset.
+Rgba FetchBilinear(const HeadlessTarget::Canvas& canvas, float x, float y) noexcept {
+    Rgba texel{};
+    if (!canvas.width || !canvas.height || canvas.pixels.empty()) return texel;
+    const SampleSurface surface{canvas.pixels.data(), canvas.width, canvas.height};
+    const float fx = x - 0.5f;
+    const float fy = y - 0.5f;
+    const float baseX = std::floor(fx);
+    const float baseY = std::floor(fy);
+    const float tx = fx - baseX;
+    const float ty = fy - baseY;
+    const auto x0 = static_cast<long>(baseX);
+    const auto y0 = static_cast<long>(baseY);
+    const Rgba topLeft = FetchTexel(surface, x0, y0, EdgeRule::Clamp);
+    const Rgba topRight = FetchTexel(surface, x0 + 1, y0, EdgeRule::Clamp);
+    const Rgba bottomLeft = FetchTexel(surface, x0, y0 + 1, EdgeRule::Clamp);
+    const Rgba bottomRight = FetchTexel(surface, x0 + 1, y0 + 1, EdgeRule::Clamp);
+    texel.b = Lerp(Lerp(topLeft.b, topRight.b, tx), Lerp(bottomLeft.b, bottomRight.b, tx), ty);
+    texel.g = Lerp(Lerp(topLeft.g, topRight.g, tx), Lerp(bottomLeft.g, bottomRight.g, tx), ty);
+    texel.r = Lerp(Lerp(topLeft.r, topRight.r, tx), Lerp(bottomLeft.r, bottomRight.r, tx), ty);
+    texel.a = Lerp(Lerp(topLeft.a, topRight.a, tx), Lerp(bottomLeft.a, bottomRight.a, tx), ty);
+    return texel;
+}
+
+// 投影：把内容的 alpha 模糊后按投影色预乘，再按偏移放置；结果作为一层垫在内容之下。
+// Drop shadow: blur the content's alpha, premultiply it by the shadow colour and shift it by the offset; the
+// result is laid under the content.
+void BuildShadow(const HeadlessTarget::Canvas& content, HeadlessTarget::Canvas& shadow, float blurRadius,
+                 float offsetX, float offsetY, const float color[4], EdgeRule rule) {
+    // 只保留 alpha 通道再模糊，颜色由投影色给出。
+    // Keep only the alpha channel through the blur and take the colour from the shadow tint.
+    HeadlessTarget::Canvas alpha = content;
+    for (std::size_t i = 0; i + 3 < alpha.pixels.size(); i += 4) {
+        alpha.pixels[i] = 0;
+        alpha.pixels[i + 1] = 0;
+        alpha.pixels[i + 2] = 0;
+    }
+    BlurCanvas(alpha, blurRadius, rule);
+    shadow.pixels.assign(content.pixels.size(), 0);
+    shadow.width = content.width;
+    shadow.height = content.height;
+    shadow.originX = content.originX;
+    shadow.originY = content.originY;
+    const float tintAlpha = Saturate(color[3]);
+    for (unsigned y = 0; y < shadow.height; ++y) {
+        for (unsigned x = 0; x < shadow.width; ++x) {
+            // 偏移落在采样坐标上，因此小数偏移会被双线性插值，而不是取整。
+            // The offset lands on the sampling coordinate, so a fractional offset is interpolated instead of
+            // rounded.
+            const Rgba blurred = FetchBilinear(alpha, float(x) + 0.5f - offsetX, float(y) + 0.5f - offsetY);
+            const float alphaAt = blurred.a * tintAlpha;
+            auto* pixel = shadow.pixels.data() + (static_cast<std::size_t>(y) * shadow.width + x) * 4;
+            pixel[0] = Quantize(Saturate(color[2]) * alphaAt);
+            pixel[1] = Quantize(Saturate(color[1]) * alphaAt);
+            pixel[2] = Quantize(Saturate(color[0]) * alphaAt);
+            pixel[3] = Quantize(alphaAt);
+        }
+    }
+}
+
+// 把内容画在投影之上：投影在下，内容在上，两者都在层的暂存区域内。
+// Lay the content over the shadow: the shadow below and the content above, both inside the layer's scratch
+// region.
+void MergeShadow(HeadlessTarget::Canvas& canvas, const HeadlessTarget::Canvas& shadow) {
+    for (std::size_t i = 0; i + 3 < canvas.pixels.size(); i += 4) {
+        const float inverse = 1.0f - float(canvas.pixels[i + 3]) / 255.0f;
+        for (int channel = 0; channel < 4; ++channel)
+            canvas.pixels[i + channel] = Quantize(float(canvas.pixels[i + channel]) / 255.0f +
+                                                 float(shadow.pixels[i + channel]) / 255.0f * inverse);
+    }
+}
+
+// 把一层合成回父画布：区域内逐像素取 src = canvas * 层不透明度，再按预乘 source-over 叠加。
+// 区域是设备坐标，已与裁剪和设备边界求交；这里再相交一次，保证绝不出界。
+// Composite one layer back onto its parent canvas: inside the region every pixel becomes src = canvas * layer
+// opacity and lands through a premultiplied source-over. The region is in device coordinates and already
+// intersected with the clip and the device, and the intersection is applied once more here so nothing escapes.
+void CompositeLayer(const SurfaceView& destination, const HeadlessTarget::Canvas& source, float left, float top,
+                    float right, float bottom, float opacity) {
+    const float alpha = Saturate(opacity);
+    if (!(alpha > 0.0f) || !source.width || !source.height || !destination.pixels) return;
+    const long firstX = (std::max)(static_cast<long>(std::floor(left)), 0L);
+    const long lastX = (std::min)(static_cast<long>(std::ceil(right)), static_cast<long>(destination.width));
+    const long firstY = (std::max)(static_cast<long>(std::floor(top)), 0L);
+    const long lastY = (std::min)(static_cast<long>(std::ceil(bottom)), static_cast<long>(destination.height));
+    for (long y = firstY; y < lastY; ++y) {
+        const long sourceY = y - static_cast<long>(source.originY);
+        if (sourceY < 0 || sourceY >= static_cast<long>(source.height)) continue;
+        for (long x = firstX; x < lastX; ++x) {
+            const long sourceX = x - static_cast<long>(source.originX);
+            if (sourceX < 0 || sourceX >= static_cast<long>(source.width)) continue;
+            const auto* sourcePixel =
+                source.pixels.data() + (static_cast<std::size_t>(sourceY) * source.width + sourceX) * 4;
+            auto* pixel = destination.pixels +
+                          (static_cast<std::size_t>(y - static_cast<long>(destination.originY)) *
+                               destination.width +
+                           static_cast<std::size_t>(x - static_cast<long>(destination.originX))) *
+                              4;
+            const float sourceAlpha = float(sourcePixel[3]) / 255.0f * alpha;
+            const float inverse = 1.0f - sourceAlpha;
+            pixel[0] = Quantize(float(sourcePixel[0]) / 255.0f * alpha + float(pixel[0]) / 255.0f * inverse);
+            pixel[1] = Quantize(float(sourcePixel[1]) / 255.0f * alpha + float(pixel[1]) / 255.0f * inverse);
+            pixel[2] = Quantize(float(sourcePixel[2]) / 255.0f * alpha + float(pixel[2]) / 255.0f * inverse);
+            pixel[3] = Quantize(sourceAlpha + float(pixel[3]) / 255.0f * inverse);
+        }
+    }
+}
+
+} // namespace
+
+void HeadlessTarget::ResetCanvas(Canvas& canvas, unsigned width, unsigned height, float originX, float originY) {
+    canvas.pixels.assign(static_cast<std::size_t>(width) * height * 4, 0);
+    canvas.width = width;
+    canvas.height = height;
+    canvas.originX = originX;
+    canvas.originY = originY;
+}
+
+void HeadlessTarget::Resize(unsigned width, unsigned height) {
+    width_ = width;
+    height_ = height;
+    skippedInstances_ = 0;
+    rejectedLayers_ = 0;
+    pixels_.assign(static_cast<std::size_t>(width) * height * 4, 0);
+}
+
+void HeadlessTarget::Clear(std::uint8_t b, std::uint8_t g, std::uint8_t r, std::uint8_t a) {
+    for (std::size_t i = 0; i + 3 < pixels_.size(); i += 4) {
+        pixels_[i] = b;
+        pixels_[i + 1] = g;
+        pixels_[i + 2] = r;
+        pixels_[i + 3] = a;
+    }
+}
+
+bool HeadlessTarget::Sample(unsigned x, unsigned y, std::uint8_t out[4]) const {
+    if (!out || x >= width_ || y >= height_) return false;
+    const auto offset = (static_cast<std::size_t>(y) * width_ + x) * 4;
+    std::memcpy(out, pixels_.data() + offset, 4);
+    return true;
+}
+
+bool HeadlessTarget::Draw(const rendering::GpuDrawBatch& batch, float sdrWhiteNits) {
+    return Draw(batch, {}, nullptr, sdrWhiteNits);
+}
+
+bool HeadlessTarget::Draw(const rendering::GpuDrawBatch& batch, const std::vector<LayerSpec>& layers,
+                          const HeadlessTarget* gameFrame, float sdrWhiteNits) {
+    if (!width_ || !height_ || pixels_.empty()) return false;
+    FrameSources sources;
+    sources.atlas = FromTexture(batch.Atlas(), kAtlasWidth, kAtlasHeight);
+    sources.uiAtlas = FromTexture(batch.UiAtlas(), kUiAtlasWidth, kUiAtlasHeight);
+    sources.white = sdrWhiteNits;
+
+    // 合成游戏画面：只在调用方确实提供时可用，声明 includeGameFrame 的层读它。
+    // The synthetic game frame is available only when the caller supplies it; a layer declaring includeGameFrame
+    // reads it.
+    Canvas background;
+    if (gameFrame && gameFrame->Width() && gameFrame->Height()) {
+        background.pixels = gameFrame->Pixels();
+        background.width = gameFrame->Width();
+        background.height = gameFrame->Height();
+        sources.background = &background;
+    }
+
+    const auto& instances = batch.Instances();
+    const auto viewOf = [](const Canvas& canvas) {
+        return SurfaceView{const_cast<std::uint8_t*>(canvas.pixels.data()), canvas.width, canvas.height,
+                           canvas.originX, canvas.originY};
+    };
+    const SurfaceView target{pixels_.data(), width_, height_, 0.0f, 0.0f};
+    unsigned cursor = 0;
+    float layerArea = 0.0f;
+    const float budget = float(width_) * float(height_);
+
+    for (const auto& layer : layers) {
+        // 层区间之前的内容直接画进目标。
+        // Content before the layer's range draws straight into the target.
+        if (layer.first > cursor) {
+            DrawInstances(target, instances, cursor, layer.first - cursor, sources, skippedInstances_);
+            cursor = layer.first;
+        }
+        // 有效区域 = 范围 ∩ 裁剪 ∩ 设备，再按 3 sigma 与投影偏移的绝对值膨胀。
+        // Effective region = bounds intersected with the clip and the device bounds, then inflated by 3 sigma
+        // plus the absolute shadow offset.
+        float left = layer.bounds.left;
+        float top = layer.bounds.top;
+        float right = layer.bounds.right;
+        float bottom = layer.bounds.bottom;
+        const bool clipped = layer.clip.right > layer.clip.left && layer.clip.bottom > layer.clip.top;
+        if (clipped) {
+            left = (std::max)(left, layer.clip.left);
+            top = (std::max)(top, layer.clip.top);
+            right = (std::min)(right, layer.clip.right);
+            bottom = (std::min)(bottom, layer.clip.bottom);
+        }
+        float sigma = 0.0f;
+        float shadowSpan = 0.0f;
+        const unsigned filterCount = (std::min)(layer.filterCount, kMaxLayerFilters);
+        for (unsigned i = 0; i < filterCount; ++i) {
+            const auto& filter = layer.filters[i];
+            sigma = (std::max)(sigma, filter.radius * 0.5f);
+            if (filter.kind == LayerFilter::Kind::Shadow) {
+                shadowSpan = (std::max)(shadowSpan, (std::max)(std::fabs(filter.offset[0]),
+                                                               std::fabs(filter.offset[1])));
+            }
+        }
+        // 合成范围是膨胀前的有效区域：模糊要拿到区域外的样本，但合成绝不能越过裁剪，
+        // 否则被裁剪的行会出现糊到行外的光晕。窗口因此分成两份：临时区域按半径膨胀，合成只用内容框。
+        // The composite box is the effective region before inflation: the blur needs samples from outside the
+        // box, but the composite must never cross the clip, or a clipped row would bleed a halo outside itself.
+        // The window is therefore kept twice: the scratch region is inflated by the radius and the composite
+        // only covers the content box.
+        const float contentLeft = left;
+        const float contentTop = top;
+        const float contentRight = right;
+        const float contentBottom = bottom;
+        const float pad = 3.0f * sigma + shadowSpan + 1.0f;
+        left = std::clamp(left - pad, 0.0f, float(width_));
+        top = std::clamp(top - pad, 0.0f, float(height_));
+        right = std::clamp(right + pad, 0.0f, float(width_));
+        bottom = std::clamp(bottom + pad, 0.0f, float(height_));
+        if (right <= left || bottom <= top || contentRight <= contentLeft || contentBottom <= contentTop) {
+            cursor = layer.first + layer.count;
+            continue;
+        }
+        // 拒绝：声明了游戏画面却没有可用画面，或本帧层面积超过一屏等效。
+        // 被拒绝的层不做滤镜，按回退画法直接画在目标上。
+        // Rejection: the game frame was declared without a usable copy, or the frame's layer area exceeds one
+        // full-screen equivalent. A rejected layer draws unfiltered straight onto the target.
+        const float area = (contentRight - contentLeft) * (contentBottom - contentTop);
+        const bool rejectedReason = (layer.includeGameFrame && !sources.background) ||
+                                    layerArea + area > budget;
+        if (rejectedReason) {
+            ++rejectedLayers_;
+            DrawInstances(target, instances, layer.first, layer.count, sources, skippedInstances_);
+            cursor = layer.first + layer.count;
+            continue;
+        }
+        layerArea += area;
+
+        // 暂存区域只覆盖有效区域，因此原点带进画布。
+        // The scratch region covers only the effective area, so its origin is carried in the canvas.
+        Canvas scratch;
+        ResetCanvas(scratch, static_cast<unsigned>(right - left), static_cast<unsigned>(bottom - top), left, top);
+        // 声明了游戏画面的层以合成游戏画面为底，并按夹取规则取样：画面之外没有内容。
+        // A layer that declares the game frame starts from the synthetic frame, sampled with clamping because
+        // there is nothing beyond the frame.
+        if (layer.includeGameFrame && sources.background) {
+            const SampleSurface frame{sources.background->pixels.data(), sources.background->width,
+                                      sources.background->height};
+            for (unsigned y = 0; y < scratch.height; ++y) {
+                for (unsigned x = 0; x < scratch.width; ++x) {
+                    const float u = (scratch.originX + float(x) + 0.5f) /
+                                    float((std::max)(frame.width, 1u));
+                    const float v = (scratch.originY + float(y) + 0.5f) /
+                                    float((std::max)(frame.height, 1u));
+                    const Rgba texel = SampleLinear(frame, u, v, EdgeRule::Clamp);
+                    auto* pixel = scratch.pixels.data() +
+                                  (static_cast<std::size_t>(y) * scratch.width + x) * 4;
+                    pixel[0] = Quantize(texel.b);
+                    pixel[1] = Quantize(texel.g);
+                    pixel[2] = Quantize(texel.r);
+                    pixel[3] = Quantize(texel.a);
+                }
+            }
+        }
+        DrawInstances(viewOf(scratch), instances, layer.first, layer.count, sources, skippedInstances_);
+
+        // 滤镜链按声明次序执行；边缘规则跟随层的来源：自有内容镜像，游戏画面源夹取。
+        // The filter chain runs in declared order and the edge rule follows the layer's source: mirrored for its
+        // own content and clamped for the game frame.
+        const EdgeRule rule = layer.includeGameFrame ? EdgeRule::Clamp : EdgeRule::Mirror;
+        for (unsigned i = 0; i < filterCount; ++i) {
+            const auto& filter = layer.filters[i];
+            if (filter.kind == LayerFilter::Kind::Blur) {
+                BlurCanvas(scratch, filter.radius, rule);
+            } else {
+                Canvas shadow;
+                BuildShadow(scratch, shadow, filter.radius, filter.offset[0], filter.offset[1], filter.color,
+                            rule);
+                MergeShadow(scratch, shadow);
+            }
+        }
+        CompositeLayer(target, scratch, contentLeft, contentTop, contentRight, contentBottom, layer.opacity);
+        cursor = layer.first + layer.count;
+    }
+    // 层描述之后的剩余实例照常画进目标。
+    // Whatever follows the described layers draws into the target as usual.
+    if (cursor < instances.size())
+        DrawInstances(target, instances, cursor, static_cast<unsigned>(instances.size()) - cursor, sources,
+                      skippedInstances_);
     return true;
 }
 
@@ -475,8 +908,9 @@ bool WritePng(const char* path, const std::uint8_t* bgra, unsigned width, unsign
                 // Un-premultiply: viewers treat a PNG as straight alpha, so premultiplied values would read dark.
                 const unsigned alpha = pixel[3];
                 for (auto& channel : straight)
-                    channel = alpha ? static_cast<std::uint8_t>((std::min)(255u, (channel * 255u + alpha / 2u) / alpha))
-                                    : 0;
+                    channel = alpha
+                        ? static_cast<std::uint8_t>((std::min)(255u, (channel * 255u + alpha / 2u) / alpha))
+                        : 0;
             }
             raw.push_back(straight[0]);
             raw.push_back(straight[1]);
@@ -520,15 +954,15 @@ bool WritePng(const char* path, const std::uint8_t* bgra, unsigned width, unsign
     header[5] = static_cast<std::uint8_t>((height >> 16) & 0xFFu);
     header[6] = static_cast<std::uint8_t>((height >> 8) & 0xFFu);
     header[7] = static_cast<std::uint8_t>(height & 0xFFu);
-    header[8] = 8;    // 位深
+    header[8] = 8;   // 位深
     // Bit depth
-    header[9] = 6;    // 颜色类型：RGBA
+    header[9] = 6;   // 颜色类型：RGBA
     // Colour type: RGBA
-    header[10] = 0;   // 压缩方法：deflate
+    header[10] = 0;  // 压缩方法：deflate
     // Compression method: deflate
-    header[11] = 0;   // 滤波方法：自适应
+    header[11] = 0;  // 滤波方法：自适应
     // Filter method: adaptive
-    header[12] = 0;   // 交错：无
+    header[12] = 0;  // 交错：无
     // Interlacing: none
     AppendChunk(png, "IHDR", header, sizeof(header));
     AppendChunk(png, "IDAT", zlib.data(), zlib.size());
@@ -542,152 +976,3 @@ bool WritePng(const char* path, const std::uint8_t* bgra, unsigned width, unsign
 }
 
 } // namespace cmm::test
-bool HeadlessTarget::Draw(const rendering::GpuDrawBatch& batch, const std::vector<LayerGate>& gates,
-                          const HeadlessTarget* gameFrame, float sdrWhiteNits) {
-    if (!width_ || !height_ || pixels_.empty()) return false;
-    if (named_.size() != rendering::SurfaceCount) named_.assign(rendering::SurfaceCount, Canvas{});
-
-    FrameSources sources;
-    sources.atlas = FromTexture(batch.Atlas(), kAtlasWidth, kAtlasHeight);
-    sources.uiAtlas = FromTexture(batch.UiAtlas(), kUiAtlasWidth, kUiAtlasHeight);
-    sources.named = &named_;
-    sources.white = sdrWhiteNits;
-
-    // 合成游戏画面：只在调用方确实提供时可用，声明了 includeGameFrame 的层与采样 @background 的实例都读它。
-    // The synthetic game frame is available only when the caller supplies it; a layer declaring includeGameFrame
-    // and an instance sampling @background both read it.
-    Canvas background;
-    if (gameFrame && gameFrame->Width() && gameFrame->Height()) {
-        background.pixels = gameFrame->Pixels();
-        background.width = gameFrame->Width();
-        background.height = gameFrame->Height();
-        sources.background = &background;
-    }
-
-    SurfaceView target{pixels_.data(), width_, height_, 0.0f, 0.0f};
-    const auto& instances = batch.Instances();
-    const auto& runs = batch.Runs();
-    const auto viewOf = [](Canvas& canvas) {
-        return SurfaceView{canvas.pixels.data(), canvas.width, canvas.height, canvas.originX, canvas.originY};
-    };
-
-    // 没有分段记录的批次（例如只有实例的旧录制）按整批直接绘制。
-    // A batch with no runs, such as a bare instance list, draws straight through in instance order.
-    if (runs.empty()) {
-        DrawInstances(target, instances, 0, static_cast<unsigned>(instances.size()), sources,
-                      rendering::SurfaceNoSource, skippedInstances_);
-        return true;
-    }
-
-    // 层入栈时建立暂存区域，出栈时按滤镜链与不透明度合成回父目标。
-    // A layer push opens its scratch region and the pop composites it back onto the parent through the filter
-    // chain and the layer opacity.
-    struct OpenLayer {
-        unsigned layer = 0;
-        Canvas canvas;
-        float region[4]{};
-        const LayerGate* gate = nullptr;
-    };
-    std::vector<OpenLayer> open;
-    const auto gateFor = [&gates](unsigned layer) -> const LayerGate* {
-        for (const auto& gate : gates)
-            if (gate.layer == layer) return &gate;
-        return nullptr;
-    };
-
-    for (const auto& run : runs) {
-        if (run.kind == GpuDrawBatch::Run::Kind::Clear) {
-            // 清屏分段：空区域表示整张表面，颜色为直通 alpha，落到缓冲上要预乘。
-            // A clear run: an empty region means the whole surface and the colour is straight alpha, which is
-            // premultiplied on the way into the buffer.
-            Canvas* canvas = nullptr;
-            if (run.target == rendering::SurfaceTarget) {
-                for (std::size_t i = 0; i + 3 < pixels_.size(); i += 4) {
-                    pixels_[i] = Quantize(run.color[2]);
-                    pixels_[i + 1] = Quantize(run.color[1]);
-                    pixels_[i + 2] = Quantize(run.color[0]);
-                    pixels_[i + 3] = Quantize(run.color[3]);
-                }
-                continue;
-            }
-            if (run.target < named_.size()) {
-                canvas = &named_[run.target];
-                if (canvas->pixels.empty()) ResetCanvas(*canvas, width_, height_, 0.0f, 0.0f);
-                std::fill(canvas->pixels.begin(), canvas->pixels.end(), 0);
-                const std::uint8_t b = Quantize(run.color[2]);
-                const std::uint8_t g = Quantize(run.color[1]);
-                const std::uint8_t r = Quantize(run.color[0]);
-                const std::uint8_t a = Quantize(run.color[3]);
-                for (std::size_t i = 0; i + 3 < canvas->pixels.size(); i += 4) {
-                    canvas->pixels[i] = b;
-                    canvas->pixels[i + 1] = g;
-                    canvas->pixels[i + 2] = r;
-                    canvas->pixels[i + 3] = a;
-                }
-            }
-            continue;
-        }
-        if (run.kind == GpuDrawBatch::Run::Kind::LayerPush) {
-            OpenLayer layer;
-            layer.layer = run.layer;
-            layer.gate = gateFor(run.layer);
-            // 有效区域在录制期已与裁剪求交并按半径膨胀，这里只再与设备边界求交。
-            // The effective region was already intersected with the clip and inflated by the radius while
-            // recording, so only the device bounds are applied here.
-            layer.region[0] = std::clamp(std::floor(run.region[0]), 0.0f, float(width_));
-            layer.region[1] = std::clamp(std::floor(run.region[1]), 0.0f, float(height_));
-            layer.region[2] = std::clamp(std::ceil(run.region[2]), 0.0f, float(width_));
-            layer.region[3] = std::clamp(std::ceil(run.region[3]), 0.0f, float(height_));
-            const auto layerWidth = static_cast<unsigned>((std::max)(layer.region[2] - layer.region[0], 0.0f));
-            const auto layerHeight = static_cast<unsigned>((std::max)(layer.region[3] - layer.region[1], 0.0f));
-            ResetCanvas(layer.canvas, layerWidth, layerHeight, layer.region[0], layer.region[1]);
-            // 声明了游戏画面的层以合成游戏画面为底：这一层就是画面局部被滤镜处理的结果。
-            // A layer that declares the game frame starts from the synthetic game frame, so the layer is the
-            // locally filtered game image.
-            if (layer.gate && layer.gate->params.includeGameFrame && sources.background) {
-                for (unsigned y = 0; y < layer.canvas.height; ++y) {
-                    for (unsigned x = 0; x < layer.canvas.width; ++x) {
-                        const float u = (layer.canvas.originX + float(x) + 0.5f) /
-                                        float((std::max)(sources.background->width, 1u));
-                        const float v = (layer.canvas.originY + float(y) + 0.5f) /
-                                        float((std::max)(sources.background->height, 1u));
-                        const Rgba texel = SampleLinear(
-                            SampleSurface{sources.background->pixels.data(), sources.background->width,
-                                          sources.background->height},
-                            u, v, EdgeRule::Clamp);
-                        auto* pixel = layer.canvas.pixels.data() +
-                                      (static_cast<std::size_t>(y) * layer.canvas.width + x) * 4;
-                        pixel[0] = Quantize(texel.b);
-                        pixel[1] = Quantize(texel.g);
-                        pixel[2] = Quantize(texel.r);
-                        pixel[3] = Quantize(texel.a);
-                    }
-                }
-            }
-            open.push_back(std::move(layer));
-            continue;
-        }
-        if (run.kind == GpuDrawBatch::Run::Kind::LayerPop) {
-            if (open.empty()) continue;
-            OpenLayer layer = std::move(open.back());
-            open.pop_back();
-            SurfaceView parent = open.empty() ? target : viewOf(open.back().canvas);
-            // 没有层描述的层按无滤镜直通合成，并计入未解析计数，避免把缺滤镜的图像当成基准。
-            // A layer without a description composites straight through and counts as unresolved, so an image
-            // missing its filter chain is never mistaken for a baseline.
-            if (!layer.gate) {
-                ++unresolvedLayers_;
-                CompositeLayer(parent, layer.canvas, layer.region[0], layer.region[1], layer.region[2],
-                               layer.region[3], 1.0f);
-                continue;
-            }
-            // 边缘规则跟随层的来源：自有内容用镜像，游戏画面源用夹取。
-            // The edge rule follows the layer's source: mirrored for its own content and clamped for the game
-            // frame.
-            const EdgeRule rule = layer.gate->params.includeGameFrame ? EdgeRule::Clamp : EdgeRule::Mirror;
-            for (unsigned i = 0; i < layer.gate->params.filterCount; ++i) {
-                const auto& filter = layer.gate->params.filters[i];
-                if (filter.kind == rendering::LayerFilterKind::Blur) {
-                    BlurCanvas(layer.canvas, filter.radius, rule);
-                } else if (filter.kind == rendering::LayerFilterKind::Shadow) {
-                    Canvas

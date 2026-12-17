@@ -135,6 +135,10 @@ namespace Widgets {
     // 绘制左侧设置列表（含滚动条）
     // Draw the left settings list (including the scrollbar)
     void RenderSettingList(const RenderContext& ctx);
+    // 设置列表页最近一帧的公共命令覆盖统计：页面的绘制走公共命令后，测试与诊断读它核对覆盖与缺口。
+    // Public command coverage of the settings list page for the latest frame, read by tests and diagnostics to check
+    // coverage and gaps once the page draws through public commands.
+    const gfx::PublicRouteStats& SettingListRouteStats();
     // 绘制右侧说明面板
     // Draw the right description panel
     void RenderDetailsPanel(const RenderContext& ctx);

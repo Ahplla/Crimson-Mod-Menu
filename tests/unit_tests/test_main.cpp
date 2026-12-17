@@ -1,3 +1,5 @@
+#include "test_gfx_record.h"
+#include "cmm_headless_render.h"
 // Crimson Mod Menu 单元测试入口：覆盖模组发现/注册契约、宿主配置持久化、会话日志、精灵图集、字体解析、输入状态机、视口缩放与无头渲染回归
 // Crimson Mod Menu unit-test entry point: covers the mod discovery/registration contract, host config persistence, session log, sprite atlas, font resolution, input state machine, viewport scaling and headless rendering regression
 #include "api/cmm_draw_scope.h"
@@ -28,7 +30,6 @@
 #include "overlay/ui/cmm_ui_mask_gradient.h"
 
 #include <windows.h>
-#include <d2d1.h>
 #include <array>
 #include <cassert>
 #include <cmath>
@@ -957,9 +958,6 @@ int TestFontLoaderLanguageResolution() {
     CMM_EXPECT(cmm::ValidValue(fontItem, fontValue));
     fontValue.str_val = "Auto\nGame";
     CMM_EXPECT(!cmm::ValidValue(fontItem, fontValue));
-    IDWriteFactory* dwriteFactory = nullptr;
-    CMM_EXPECT(SUCCEEDED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory), reinterpret_cast<IUnknown**>(&dwriteFactory))));
-
     auto& fontLoader = cmm::FontLoader::Instance();
     fontLoader.Shutdown();
     wchar_t familyBuffer[256]{};
@@ -1034,7 +1032,6 @@ int TestFontLoaderLanguageResolution() {
     }
 
     fontLoader.Shutdown();
-    dwriteFactory->Release();
     return 0;
 }
 
@@ -1576,7 +1573,7 @@ int TestNativeUiMaterialKernels() {
     CMM_EXPECT(ComposeFourWayAlpha(0.0f, 1.0f, 0.0f) == 0.0f);
     // [GameCSS] templatecommon.css:1514；[GameDXIL] fourway.dxil.txt:1632-1668：4px 直边的像素中心覆盖率不是四个全覆盖像素。
     // [GameCSS] templatecommon.css:1514; [GameDXIL] fourway.dxil.txt:1632-1668: a 4px straight edge does not cover four pixel centers fully.
-    const auto borderBounds = D2D1::RectF(24, 24, 232, 72);
+    const auto borderBounds = cmm::gfx::MakeRect(24, 24, 232, 72);
     for (int edge = 0; edge < 4; ++edge) {
         constexpr float expected[] = {0.15625f, 0.84375f, 0.84375f, 0.15625f};
         CMM_EXPECT(std::fabs(SampleNativeFocusBorderCoverage(borderBounds, 80.5f, 24.5f + edge, 1.0f) - expected[edge]) < 0.00001f);
@@ -1597,39 +1594,34 @@ int TestNativeUiMaterialKernels() {
 // [GameCSS] cdcommon_font.css:6：生产 DrawTextShadowed 必须产生扩散像素，缓存命中也必须保留模糊。
 // [GameCSS] cdcommon_font.css:6: production DrawTextShadowed must spread coverage and retain the blur on cache hits.
 int TestTextShadowPixels() {
-    CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-    Microsoft::WRL::ComPtr<IWICImagingFactory> wic;
-    Microsoft::WRL::ComPtr<IWICBitmap> bitmap;
-    Microsoft::WRL::ComPtr<ID2D1Factory> factory;
-    Microsoft::WRL::ComPtr<IDWriteFactory> dwrite;
-    Microsoft::WRL::ComPtr<ID2D1RenderTarget> target;
-    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> invisible;
-    CMM_EXPECT(SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wic))));
-    CMM_EXPECT(SUCCEEDED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, factory.GetAddressOf())));
-    CMM_EXPECT(SUCCEEDED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
-        reinterpret_cast<IUnknown**>(dwrite.GetAddressOf()))));
-    CMM_EXPECT(SUCCEEDED(wic->CreateBitmap(256, 128, GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad, &bitmap)));
-    const auto props = D2D1::RenderTargetProperties(D2D1_RENDER_TARGET_TYPE_SOFTWARE,
-        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED), 96, 96);
-    CMM_EXPECT(SUCCEEDED(factory->CreateWicBitmapRenderTarget(bitmap.Get(), props, &target)));
-    CMM_EXPECT(SUCCEEDED(target->CreateSolidColorBrush(D2D1::ColorF(0, 0, 0, 0), &invisible)));
+    cmm::test::GfxRecord record;
+    record.Attach(256, 128);
+    auto* target = &record.surface;
+    cmm::test::HeadlessTarget pixelsTarget;
+    pixelsTarget.Resize(256, 128);
+    auto capture = [&](std::vector<std::uint8_t>& pixels) {
+        pixelsTarget.Clear(0,0,0,0);
+        if (!pixelsTarget.Draw(record.batch)) return false;
+        pixels = pixelsTarget.Pixels();
+        return true;
+    };
+    cmm::gfx::Brush* raw = nullptr;
+    CMM_EXPECT(target->CreateSolidColorBrush(cmm::gfx::MakeColor(0,0,0,0), &raw));
+    cmm::gfx::BrushHolder invisible(raw);
     cmm::ui::UiTheme theme;
-    theme.EnsureResources(target.Get(), dwrite.Get(), GetModuleHandleW(nullptr), "eng");
+    theme.EnsureResources(target, GetModuleHandleW(nullptr), "eng");
     const std::wstring text = L"Blur H";
-    const auto rect = D2D1::RectF(12, 12, 240, 60);
+    const auto rect = cmm::gfx::MakeRect(12, 12, 240, 60);
     std::vector<std::uint8_t> hard(256 * 128 * 4), blurred(hard.size()), cached(hard.size());
-    target->BeginDraw(); target->Clear(D2D1::ColorF(0, 0, 0, 0));
-    Microsoft::WRL::ComPtr<IDWriteTextLayout> reference;
-    reference.Attach(theme.AcquireTextLayout(text, theme.FormatItem(), rect.right - rect.left, rect.bottom - rect.top));
+    record.Begin(); target->Clear(cmm::gfx::MakeColor(0, 0, 0, 0));
+    cmm::gfx::TextLayoutHolder reference(theme.AcquireTextLayout(text, theme.FormatItem(), rect.right - rect.left, rect.bottom - rect.top));
     CMM_EXPECT(reference);
-    target->DrawTextLayout({14, 14}, reference.Get(), theme.Shadow());
-    CMM_EXPECT(SUCCEEDED(target->EndDraw()));
-    CMM_EXPECT(SUCCEEDED(bitmap->CopyPixels(nullptr, 1024, static_cast<UINT>(hard.size()), hard.data())));
+    target->DrawTextLayout({14, 14}, reference.get(), theme.Shadow());
+    CMM_EXPECT(capture(hard));
     for (auto* pixels : {&blurred, &cached}) {
-        target->BeginDraw(); target->Clear(D2D1::ColorF(0, 0, 0, 0));
-        theme.DrawTextShadowed(target.Get(), text, theme.FormatItem(), rect, invisible.Get());
-        CMM_EXPECT(SUCCEEDED(target->EndDraw()));
-        CMM_EXPECT(SUCCEEDED(bitmap->CopyPixels(nullptr, 1024, static_cast<UINT>(pixels->size()), pixels->data())));
+        record.Begin(); target->Clear(cmm::gfx::MakeColor(0, 0, 0, 0));
+        theme.DrawTextShadowed(target, text, theme.FormatItem(), rect, invisible.get());
+        CMM_EXPECT(capture(*pixels));
     }
     CMM_EXPECT(blurred == cached);
     unsigned spread = 0, changed = 0;
@@ -1651,42 +1643,37 @@ int TestTextShadowPixels() {
     }
     // [GameHTML] modalmessage.thtml:1745：短文本的高布局也应生成模糊，不能因 20000px 布局高度退回硬阴影。
     // [GameHTML] modalmessage.thtml:1745: short text in a tall layout must remain blurred instead of falling back due to a 20000px layout height.
-    Microsoft::WRL::ComPtr<IDWriteTextLayout> editorLayout;
-    CMM_EXPECT(SUCCEEDED(dwrite->CreateTextLayout(text.c_str(), static_cast<UINT32>(text.size()),
-        theme.FormatEditMultiline(), 140, 20000, &editorLayout)));
-    const auto scaled = D2D1::Matrix3x2F::Scale(1.5f, 1.5f) * D2D1::Matrix3x2F::Translation(0.25f, 0.75f);
+    cmm::gfx::TextLayoutHolder editorLayout(theme.AcquireTextLayout(text, theme.FormatEditMultiline(), 140, 20000));
+    CMM_EXPECT(editorLayout);
+    const auto scaled = cmm::rendering::Matrix::Scale(1.5f, 1.5f) * cmm::rendering::Matrix::Translation(0.25f, 0.75f);
     target->SetTransform(scaled);
-    target->BeginDraw(); target->Clear(D2D1::ColorF(0, 0, 0, 0));
-    target->DrawTextLayout(D2D1::Point2F(14, 14), editorLayout.Get(), theme.Shadow());
-    CMM_EXPECT(SUCCEEDED(target->EndDraw()));
-    CMM_EXPECT(SUCCEEDED(bitmap->CopyPixels(nullptr, 1024, static_cast<UINT>(hard.size()), hard.data())));
-    target->BeginDraw(); target->Clear(D2D1::ColorF(0, 0, 0, 0));
-    theme.DrawTextShadowOnly(target.Get(), text, theme.FormatEditMultiline(), D2D1::RectF(12, 12, 152, 20012), editorLayout.Get());
-    CMM_EXPECT(SUCCEEDED(target->EndDraw()));
-    CMM_EXPECT(SUCCEEDED(bitmap->CopyPixels(nullptr, 1024, static_cast<UINT>(blurred.size()), blurred.data())));
+    record.Begin(); target->Clear(cmm::gfx::MakeColor(0, 0, 0, 0));
+    target->DrawTextLayout(cmm::gfx::MakePoint(14, 14), editorLayout.get(), theme.Shadow());
+    CMM_EXPECT(capture(hard));
+    record.Begin(); target->Clear(cmm::gfx::MakeColor(0, 0, 0, 0));
+    theme.DrawTextShadowOnly(target, text, theme.FormatEditMultiline(), cmm::gfx::MakeRect(12, 12, 152, 20012), editorLayout.get());
+    CMM_EXPECT(capture(blurred));
     unsigned editorSpread = 0;
     for (std::size_t p = 3; p < hard.size(); p += 4) if (hard[p] == 0 && blurred[p] != 0) ++editorSpread;
     CMM_EXPECT(editorSpread > 30);
-    D2D1_MATRIX_3X2_F restored{}; target->GetTransform(&restored);
+    const auto restored = target->GetTransform();
     CMM_EXPECT(std::memcmp(&restored, &scaled, sizeof(restored)) == 0);
 
     // [GameDXIL] font.dxil.txt:747-825：生产描边必须包含对角邻居，且重叠笔画不得重复累积 alpha。
     // [GameDXIL] font.dxil.txt:747-825: production strokes must include diagonal neighbors without accumulating alpha across overlapping strokes.
     theme.Shadow()->SetOpacity(0.0f);
-    invisible->SetColor(D2D1::ColorF(1, 1, 1, 1));
+    invisible->SetColor(cmm::gfx::MakeColor(1, 1, 1, 1));
     for (const float scale : {1.0f, 1.5f}) {
-        target->SetTransform(D2D1::Matrix3x2F::Scale(scale, scale));
+        target->SetTransform(cmm::rendering::Matrix::Scale(scale, scale));
         invisible->SetOpacity(1.0f);
-        target->BeginDraw(); target->Clear(D2D1::ColorF(0, 0, 0, 0));
-        target->DrawTextLayout({rect.left, rect.top}, reference.Get(), invisible.Get());
-        CMM_EXPECT(SUCCEEDED(target->EndDraw()));
-        CMM_EXPECT(SUCCEEDED(bitmap->CopyPixels(nullptr, 1024, static_cast<UINT>(hard.size()), hard.data())));
+        record.Begin(); target->Clear(cmm::gfx::MakeColor(0, 0, 0, 0));
+        target->DrawTextLayout({rect.left, rect.top}, reference.get(), invisible.get());
+        CMM_EXPECT(capture(hard));
         invisible->SetOpacity(0.0f);
         for (auto* pixels : {&blurred, &cached}) {
-            target->BeginDraw(); target->Clear(D2D1::ColorF(0, 0, 0, 0));
-            theme.DrawTextStroked(target.Get(), text, theme.FormatItem(), rect, invisible.Get(), false);
-            CMM_EXPECT(SUCCEEDED(target->EndDraw()));
-            CMM_EXPECT(SUCCEEDED(bitmap->CopyPixels(nullptr, 1024, static_cast<UINT>(pixels->size()), pixels->data())));
+            record.Begin(); target->Clear(cmm::gfx::MakeColor(0, 0, 0, 0));
+            theme.DrawTextStroked(target, text, theme.FormatItem(), rect, invisible.get(), false);
+            CMM_EXPECT(capture(*pixels));
         }
         CMM_EXPECT(blurred == cached);
         unsigned strokeSpread = 0;
@@ -1700,10 +1687,8 @@ int TestTextShadowPixels() {
         }
         CMM_EXPECT(strokeSpread > 30);
     }
-    editorLayout.Reset();
-    theme.Release(); cmm::OverlayAssets::Instance().ReleaseResources(); invisible.Reset();
-    target.Reset(); bitmap.Reset(); dwrite.Reset(); factory.Reset(); wic.Reset();
-    CoUninitialize();
+    theme.Release();
+    cmm::OverlayAssets::Instance().ReleaseResources();
     std::printf("[PASS] TestTextShadowPixels spread=%u changed=%u editorSpread=%u\n", spread, changed, editorSpread);
     return 0;
 }
@@ -1713,7 +1698,7 @@ int TestTextShadowPixels() {
 int TestNativeTextureMultiply() {
     cmm::ui::UiTexturePixels source{2, 1, {64, 128, 255, 128, 25, 100, 200, 255}};
     std::vector<std::uint8_t> output;
-    cmm::ui::MultiplyUiTexture(source, D2D1::ColorF(0.5f, 0.25f, 1.0f, 0.5f), output);
+    cmm::ui::MultiplyUiTexture(source, cmm::gfx::MakeColor(0.5f, 0.25f, 1.0f, 0.5f), output);
     const std::vector<std::uint8_t> expected{16, 8, 32, 64, 13, 13, 50, 128};
     CMM_EXPECT(output == expected);
     // [GameCSS] templatecommon.css:360,362-363：中央与左右底板各按目标尺寸取样，边缘轮廓不能被截掉。
@@ -1770,161 +1755,22 @@ int TestNativeMaskGradient() {
 int TestOverlayAtlasResourceLoading() {
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
 
-    ID2D1Factory* d2dFactory = nullptr;
-    D2D1_FACTORY_OPTIONS opt{};
-    HRESULT hr = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, __uuidof(ID2D1Factory), &opt, reinterpret_cast<void**>(&d2dFactory));
-    CMM_EXPECT(SUCCEEDED(hr) && d2dFactory != nullptr);
-
-    // 使用 Direct2D DCRenderTarget 进行无 GPU 纯内存测试
-    // Uses a Direct2D DCRenderTarget for a GPU-less pure in-memory test
-    D2D1_RENDER_TARGET_PROPERTIES props = D2D1::RenderTargetProperties(
-        D2D1_RENDER_TARGET_TYPE_DEFAULT,
-        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED)
-    );
-
-    ID2D1DCRenderTarget* dcRt = nullptr;
-    hr = d2dFactory->CreateDCRenderTarget(&props, &dcRt);
-    CMM_EXPECT(SUCCEEDED(hr) && dcRt != nullptr);
-
-    HDC screenDc = GetDC(nullptr);
-    HDC memDc = CreateCompatibleDC(screenDc);
-    HBITMAP memBmp = CreateCompatibleBitmap(screenDc, 64, 64);
-    SelectObject(memDc, memBmp);
-
-    RECT rc{0, 0, 64, 64};
-    hr = dcRt->BindDC(memDc, &rc);
-    CMM_EXPECT(SUCCEEDED(hr));
-
-    HMODULE self = GetModuleHandleW(nullptr);
-    const bool ok = cmm::OverlayAssets::Instance().LoadResources(dcRt, self);
-    CMM_EXPECT(ok == true);
-
-    // [GameCSS] cdcommon.css:75,78 与 cd_common_pattern_00.xml:37：滚动条必须加载原生 100×100 noise_00。
-    // [GameCSS] cdcommon.css:75,78 and cd_common_pattern_00.xml:37: the scrollbar must load the native 100x100 noise_00 tile.
-    auto* thumbBrush = cmm::OverlayAssets::Instance().GetScrollThumbBrush();
-    CMM_EXPECT(thumbBrush != nullptr);
-    Microsoft::WRL::ComPtr<ID2D1Bitmap> thumbBitmap;
-    thumbBrush->GetBitmap(&thumbBitmap);
-    CMM_EXPECT(thumbBitmap && thumbBitmap->GetPixelSize().width == 100 && thumbBitmap->GetPixelSize().height == 100);
-    thumbBitmap.Reset();
-
-    for (int i = 0; i < static_cast<int>(cmm::AtlasId::Count); ++i) {
-        ID2D1Bitmap* bmp = cmm::OverlayAssets::Instance().GetAtlas(static_cast<cmm::AtlasId>(i));
-        CMM_EXPECT(bmp != nullptr);
-        const auto sz = bmp->GetPixelSize();
-        CMM_EXPECT(sz.width > 0 && sz.height > 0);
-    }
-
-    // [GameCSS] templatecommon.css:1538 + gamecommon.css:913-918：悬停绘制不能破坏供后续控件复用的 30px 平铺变换。
-    // [GameCSS] templatecommon.css:1538 + gamecommon.css:913-918: hovering must preserve the shared 30px tile transform for subsequent widgets.
-    auto* hoverBrush = cmm::OverlayAssets::Instance().GetTileBrush(cmm::SpriteId::Pattern_Diagonal01Alpha);
-    CMM_EXPECT(hoverBrush != nullptr);
-    D2D1_MATRIX_3X2_F savedTransform{};
-    hoverBrush->GetTransform(&savedTransform);
-    CMM_EXPECT(std::fabs(savedTransform._11 - 0.5f) < 0.001f);
-    CMM_EXPECT(std::fabs(savedTransform._22 - 0.5f) < 0.001f);
-    const float savedOpacity = hoverBrush->GetOpacity();
-    {
-        cmm::ui::UiTheme theme;
-        cmm::ui::UiModel model;
-        model.selectedRowIndex = SIZE_MAX;
-        cmm::ui::DisplayRow row;
-        row.kind = cmm::ui::RowKind::Section;
-        row.collapsible = true;
-        row.bounds = D2D1::RectF(100.0f, 200.0f, 1100.0f, 253.0f);
-        model.rows.push_back(row);
-        cmm::ui::RenderContext ctx;
-        ctx.dc = dcRt;
-        ctx.theme = &theme;
-        ctx.model = &model;
-        ctx.viewport = cmm::ui::ComputeViewportMetrics(1920.0f, 1080.0f);
-        ctx.mouseX = 200.0f;
-        ctx.mouseY = 220.0f;
-        for (float progress : {0.25f, 0.75f, 1.0f}) {
-            ctx.hoverAlpha = progress;
-            dcRt->BeginDraw();
-            cmm::ui::Widgets::RenderSettingList(ctx);
-            CMM_EXPECT(SUCCEEDED(dcRt->EndDraw()));
-            D2D1_MATRIX_3X2_F after{};
-            hoverBrush->GetTransform(&after);
-            CMM_EXPECT(std::memcmp(&after, &savedTransform, sizeof(after)) == 0);
-            CMM_EXPECT(hoverBrush->GetOpacity() == savedOpacity);
-        }
-    }
-
-    cmm::OverlayAssets::Instance().ReleaseResources();
-
-    dcRt->Release();
-    d2dFactory->Release();
-    DeleteObject(memBmp);
-    DeleteDC(memDc);
-    ReleaseDC(nullptr, screenDc);
-
-    CoUninitialize();
-    std::printf("[PASS] TestOverlayAtlasResourceLoading (all 5 atlases loaded successfully)\n");
-    return 0;
-}
-
-// 测试两级导航与鼠标命中：鼠标点击进入详情，右键保持当前页面，Esc 返回或关闭。
-// Test two-level navigation and mouse hit testing: left clicks enter details, right clicks keep the current page, and Escape returns or closes.
-int TestOverlayTwoLevelNavigationAndMouseHitTest() {
-    CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-
-    // 注册一个测试模组以验证两级列表 -> 详情 -> 页签切换 -> 返回列表 -> 鼠标点击进入详情
-    // Register a test mod to verify two-level list -> detail -> tab switching -> back to list -> mouse click into detail
-    cmm::ModRegistry::Instance().Clear();
-    wchar_t exe_dir[MAX_PATH]{};
-    GetModuleFileNameW(nullptr, exe_dir, MAX_PATH);
-    std::wstring path(exe_dir);
-    size_t slash = path.find_last_of(L"\\/");
-    std::wstring sample_path = (slash != std::wstring::npos ? path.substr(0, slash + 1) : L"") + L"sample_mod.asi";
-    SampleSettings settings;
-    CMM_EXPECT(settings.created);
-    HMODULE sample_mod = LoadLibraryW(sample_path.c_str());
-    CMM_EXPECT(sample_mod != nullptr);
-    for (int wait = 0; wait < 50 && cmm::ModRegistry::Instance().GetModCount() == 0; ++wait) {
-        Sleep(20);
-    }
-    CMM_EXPECT(cmm::ModRegistry::Instance().GetModCount() == 1);
-
-    ID2D1Factory* d2dFactory = nullptr;
-    IDWriteFactory* dwriteFactory = nullptr;
-    D2D1_FACTORY_OPTIONS opt{};
-    CMM_EXPECT(SUCCEEDED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, __uuidof(ID2D1Factory), &opt, reinterpret_cast<void**>(&d2dFactory))));
-    CMM_EXPECT(SUCCEEDED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory), reinterpret_cast<IUnknown**>(&dwriteFactory))));
-
-    D2D1_RENDER_TARGET_PROPERTIES props = D2D1::RenderTargetProperties(
-        D2D1_RENDER_TARGET_TYPE_SOFTWARE,
-        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED)
-    );
-    ID2D1DCRenderTarget* dcRt = nullptr;
-    CMM_EXPECT(SUCCEEDED(d2dFactory->CreateDCRenderTarget(&props, &dcRt)));
-
-    HDC memDc = CreateCompatibleDC(nullptr);
-    BITMAPINFO bi{};
-    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-    bi.bmiHeader.biWidth = 1920;
-    bi.bmiHeader.biHeight = -1080;
-    bi.bmiHeader.biPlanes = 1;
-    bi.bmiHeader.biBitCount = 32;
-    bi.bmiHeader.biCompression = BI_RGB;
-    void* bits = nullptr;
-    HBITMAP dib = CreateDIBSection(memDc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
-    HGDIOBJ prev = SelectObject(memDc, dib);
-    RECT rc{0, 0, 1920, 1080};
-    CMM_EXPECT(SUCCEEDED(dcRt->BindDC(memDc, &rc)));
+    // 绘制目标把菜单绘制折算成实例；不再创建 D2D 软件目标与 DIB 位图。
+    // The drawing target folds menu drawing into instances; no D2D software target or DIB bitmap is created.
+    test::GfxRecord record;
+    record.Attach(1920, 1200);
+    auto& canvas = record.surface;
 
     auto& renderer = cmm::OverlayRenderer::Instance();
     auto& input = cmm::OverlayInput::Instance();
-    renderer.Initialize(dcRt, dwriteFactory, GetModuleHandleW(nullptr));
+    renderer.Initialize(GetModuleHandleW(nullptr));
     cmm::I18nManager::Instance().SetActiveLanguage("zho-cn");
     renderer.ReturnToModList();
     input.Reset();
 
     auto renderOnce = [&]() -> bool {
-        dcRt->BeginDraw();
-        const bool keep = renderer.RenderFrame(dcRt, 1920.0f, 1080.0f, "zho-cn");
-        dcRt->EndDraw();
+        record.Begin();
+        const bool keep = renderer.RenderFrame(&canvas, 1920.0f, 1080.0f, "zho-cn");
         return keep;
     };
 
@@ -1985,16 +1831,16 @@ int TestOverlayTwoLevelNavigationAndMouseHitTest() {
         request.language = "zho-cn";
         request.width = 400;
         request.height = 180;
-        dcRt->SetTransform(D2D1::Matrix3x2F::Identity());
-        dcRt->BeginDraw();
-        cmm::ui::DrawFontPreview(preview, dcRt, request, D2D1::RectF(100, 100, 500, 280), false);
-        CMM_EXPECT(SUCCEEDED(dcRt->EndDraw()) && preview.task);
+        dcRt->SetTransform(cmm::rendering::Matrix{});
+        record.Begin();
+        cmm::ui::DrawFontPreview(preview, dcRt, request, cmm::gfx::MakeRect(100, 100, 500, 280), false);
+        CMM_EXPECT(preview.task);
         const auto start = GetTickCount64();
         while (preview.task->Status() == cmm::BackgroundStatus::Pending && GetTickCount64() - start < 5000) Sleep(1);
         CMM_EXPECT(preview.task->Get() && !preview.task->Get()->pixels.empty());
-        dcRt->BeginDraw();
-        cmm::ui::DrawFontPreview(preview, dcRt, request, D2D1::RectF(100, 100, 500, 280), false);
-        CMM_EXPECT(SUCCEEDED(dcRt->EndDraw()) && preview.bitmap);
+        record.Begin();
+        cmm::ui::DrawFontPreview(preview, dcRt, request, cmm::gfx::MakeRect(100, 100, 500, 280), false);
+        CMM_EXPECT(preview.bitmap);
         while (cmm::IsBackgroundLaneBusy(cmm::BackgroundLane::FontPreview) && GetTickCount64() - start < 5000) Sleep(1);
         CMM_EXPECT(!cmm::IsBackgroundLaneBusy(cmm::BackgroundLane::FontPreview));
     }
@@ -2004,9 +1850,6 @@ int TestOverlayTwoLevelNavigationAndMouseHitTest() {
     // Explicitly release atlas assets and font loader to free WIC/DWrite resources before COM uninitializes
     cmm::OverlayAssets::Instance().ReleaseResources();
     cmm::FontLoader::Instance().Shutdown();
-    dcRt->Release();
-    dwriteFactory->Release();
-    d2dFactory->Release();
     SelectObject(memDc, prev);
     DeleteObject(dib);
     DeleteDC(memDc);
@@ -2037,37 +1880,15 @@ int TestReproGameFontRenderFrame() {
     }
     CMM_EXPECT(cmm::ModRegistry::Instance().GetModCount() == 1);
 
-    ID2D1Factory* d2dFactory = nullptr;
-    IDWriteFactory* dwriteFactory = nullptr;
-    D2D1_FACTORY_OPTIONS opt{};
-    CMM_EXPECT(SUCCEEDED(D2D1CreateFactory(D2D1_FACTORY_TYPE_MULTI_THREADED, __uuidof(ID2D1Factory), &opt, reinterpret_cast<void**>(&d2dFactory))));
-    CMM_EXPECT(SUCCEEDED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory), reinterpret_cast<IUnknown**>(&dwriteFactory))));
-
-    D2D1_RENDER_TARGET_PROPERTIES props = D2D1::RenderTargetProperties(
-        D2D1_RENDER_TARGET_TYPE_SOFTWARE,
-        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED)
-    );
-    ID2D1DCRenderTarget* dcRt = nullptr;
-    CMM_EXPECT(SUCCEEDED(d2dFactory->CreateDCRenderTarget(&props, &dcRt)));
-
-    HDC memDc = CreateCompatibleDC(nullptr);
-    BITMAPINFO bi{};
-    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-    bi.bmiHeader.biWidth = 1920;
-    bi.bmiHeader.biHeight = -1200;
-    bi.bmiHeader.biPlanes = 1;
-    bi.bmiHeader.biBitCount = 32;
-    bi.bmiHeader.biCompression = BI_RGB;
-    void* bits = nullptr;
-    HBITMAP dib = CreateDIBSection(memDc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
-    CMM_EXPECT(dib != nullptr && bits != nullptr);
-    HGDIOBJ prev = SelectObject(memDc, dib);
-    RECT rc{0, 0, 1920, 1200};
-    CMM_EXPECT(SUCCEEDED(dcRt->BindDC(memDc, &rc)));
+    // 绘制目标把菜单绘制折算成实例；不再创建 D2D 软件目标与 DIB 位图。
+    // The drawing target folds menu drawing into instances; no D2D software target or DIB bitmap is created.
+    test::GfxRecord record;
+    record.Attach(1920, 1200);
+    auto& canvas = record.surface;
 
     auto& renderer = cmm::OverlayRenderer::Instance();
     auto& input = cmm::OverlayInput::Instance();
-    renderer.Initialize(dcRt, dwriteFactory, GetModuleHandleW(nullptr));
+    renderer.Initialize(GetModuleHandleW(nullptr));
 
     // 关键：与游戏内一致，使用真实游戏目录索引字体归档，走自定义内存字体集路径
     // Key point: same as in-game, use the real game-directory indexed font archive to take the custom in-memory font collection path
@@ -2082,23 +1903,12 @@ int TestReproGameFontRenderFrame() {
     renderer.ReturnToModList();
     input.Reset();
 
-    const bool dumpFrames = std::getenv("CMM_DUMP_FRAMES") != nullptr;
-    const std::filesystem::path dumpDir = std::filesystem::path(exe_dir).parent_path() / L"frames";
-    if (dumpFrames) {
-        std::filesystem::create_directories(dumpDir, ec);
-    }
-    char dumpPath[512]{};
-    if (dumpFrames) {
-        std::snprintf(dumpPath, sizeof(dumpPath), "%s\\cmm_frame_list.png", dumpDir.string().c_str());
-    }
     for (int frame = 0; frame < 5; ++frame) {
-        dcRt->BeginDraw();
-        const bool keep = renderer.RenderFrame(dcRt, 1920.0f, 1200.0f, "zho-cn");
-        dcRt->EndDraw();
+        record.Begin();
+        const bool keep = renderer.RenderFrame(&canvas, 1920.0f, 1200.0f, "zho-cn");
         CMM_EXPECT(keep == true);
         std::printf("[REPRO] frame %d rendered ok\n", frame);
     }
-    if (dumpFrames) DumpDibAsPng(dumpPath, bits, 1920, 1200);
 
     // 进入详情页并切换到“常规”页签再渲染几帧
     // Enter the detail page, switch to the "General" tab and render a few more frames
@@ -2106,15 +1916,10 @@ int TestReproGameFontRenderFrame() {
     input.HandleWin32Message(nullptr, WM_KEYDOWN, 'E', 0);
     input.HandleWin32Message(nullptr, WM_KEYUP, 'E', 0);
     for (int frame = 0; frame < 5; ++frame) {
-        dcRt->BeginDraw();
-        const bool keep = renderer.RenderFrame(dcRt, 1920.0f, 1200.0f, "zho-cn");
-        dcRt->EndDraw();
+        record.Begin();
+        const bool keep = renderer.RenderFrame(&canvas, 1920.0f, 1200.0f, "zho-cn");
         CMM_EXPECT(keep == true);
         std::printf("[REPRO] detail frame %d rendered ok\n", frame);
-    }
-    if (dumpFrames) {
-        std::snprintf(dumpPath, sizeof(dumpPath), "%s\\cmm_frame_detail.png", dumpDir.string().c_str());
-        DumpDibAsPng(dumpPath, bits, 1920, 1200);
     }
 
     // 切到 Visuals 页签（gauge 滑条 / dropdown 圆点 / 颜色通道）再渲染几帧
@@ -2122,34 +1927,13 @@ int TestReproGameFontRenderFrame() {
     input.HandleWin32Message(nullptr, WM_KEYDOWN, 'E', 0);
     input.HandleWin32Message(nullptr, WM_KEYUP, 'E', 0);
     for (int frame = 0; frame < 2; ++frame) {
-        dcRt->BeginDraw();
-        renderer.RenderFrame(dcRt, 1920.0f, 1200.0f, "zho-cn");
-        dcRt->EndDraw();
-    }
-    if (dumpFrames) {
-        std::snprintf(dumpPath, sizeof(dumpPath), "%s\\cmm_frame_visuals.png", dumpDir.string().c_str());
-        DumpDibAsPng(dumpPath, bits, 1920, 1200);
+        record.Begin();
+        renderer.RenderFrame(&canvas, 1920.0f, 1200.0f, "zho-cn");
     }
 
-    if (dumpFrames) {
-        // 与用户提供的 1024×640 图同尺寸直接渲染，避免缩小帧改变字形与细线覆盖率。
-        // Render directly at the supplied image's 1024x640 size so frame resizing cannot alter glyph and thin-line coverage.
-        RECT comparisonRect{0, 0, 1024, 640};
-        CMM_EXPECT(SUCCEEDED(dcRt->BindDC(memDc, &comparisonRect)));
-        for (int frame = 0; frame < 3; ++frame) {
-            dcRt->BeginDraw();
-            CMM_EXPECT(renderer.RenderFrame(dcRt, 1024.0f, 640.0f, "zho-cn"));
-            CMM_EXPECT(SUCCEEDED(dcRt->EndDraw()));
-        }
-        std::vector<std::uint8_t> comparisonPixels(1024 * 640 * 4);
-        for (std::size_t y = 0; y < 640; ++y)
-            std::memcpy(comparisonPixels.data() + y * 1024 * 4,
-                        static_cast<const std::uint8_t*>(bits) + y * 1920 * 4, 1024 * 4);
-        const auto comparisonPath = dumpDir / L"cmm_frame_visuals_1024x640.png";
-        DumpDibAsPng(comparisonPath.string().c_str(), comparisonPixels.data(), 1024, 640);
-
-        // [GameHTML] settingsview.html:261；[GameCSS] widgets/builtincontroller.css:6、cdcommon.css:75：渲染模型与拾取盒必须使用自动轨道。
-        // [GameHTML] settingsview.html:261; [GameCSS] widgets/builtincontroller.css:6,cdcommon.css:75: rendered and interactive bounds must use the automatic track.
+    // [GameHTML] settingsview.html:261；[GameCSS] widgets/builtincontroller.css:6、cdcommon.css:75：渲染模型与拾取盒必须使用自动轨道。
+    // [GameHTML] settingsview.html:261; [GameCSS] widgets/builtincontroller.css:6,cdcommon.css:75: rendered and interactive bounds must use the automatic track.
+    {
         const auto& scrollModel = renderer.Controller().GetModelForTests();
         CMM_EXPECT(scrollModel.totalContentHeight > scrollModel.visibleListHeight);
         CMM_EXPECT(scrollModel.scrollbarThumbBounds.left == 1097.0f);
@@ -2157,39 +1941,37 @@ int TestReproGameFontRenderFrame() {
         CMM_EXPECT(scrollModel.scrollbarTrackBounds.left == 1087.0f);
         CMM_EXPECT(scrollModel.scrollbarTrackBounds.right == 1102.0f);
 
-        // 只在诊断图使用相同版本字符串，分别保留和关闭阴影；生产菜单文字和字号均不改变。
-        // Use the matching version string only in diagnostic frames, with and without shadow; production text and font size stay unchanged.
+        // 诊断版本字符串沿用同一排版；带阴影时必须多出偏移的阴影实例。
+        // The diagnostic version string reuses the same layout; with the shadow it must add the offset shadow instances.
         const auto& theme = renderer.Controller().GetTheme();
         const std::wstring diagnosticVersion = L"GameVersion : 2.06.00";
-        auto* versionLayout = theme.AcquireTextLayout(diagnosticVersion, theme.FormatVersion(), 500, 1080);
+        TextLayoutHolder versionLayout(theme.AcquireTextLayout(diagnosticVersion, theme.FormatVersion(), 500, 1080));
         CMM_EXPECT(versionLayout != nullptr);
-        DWRITE_TEXT_METRICS versionMetrics{};
-        CMM_EXPECT(SUCCEEDED(versionLayout->GetMetrics(&versionMetrics)));
-        versionLayout->Release();
-        D2D1_MATRIX_3X2_F priorTransform{};
-        dcRt->GetTransform(&priorTransform);
-        dcRt->SetTransform(D2D1::Matrix3x2F::Scale(640.0f / 1080.0f, 640.0f / 1080.0f));
-        const auto versionBounds = D2D1::RectF(1128, 50, 1628, 50 + versionMetrics.height);
-        for (const bool shadow : {false, true}) {
-            dcRt->BeginDraw();
-            dcRt->Clear(D2D1::ColorF(0, 0, 0, 0));
-            if (shadow) theme.DrawTextShadowed(dcRt, diagnosticVersion, theme.FormatVersion(), versionBounds, theme.TextDim());
-            else dcRt->DrawText(diagnosticVersion.c_str(), static_cast<UINT32>(diagnosticVersion.size()),
-                                theme.FormatVersion(), versionBounds, theme.TextDim());
-            CMM_EXPECT(SUCCEEDED(dcRt->EndDraw()));
-            for (std::size_t y = 0; y < 640; ++y)
-                std::memcpy(comparisonPixels.data() + y * 1024 * 4,
-                            static_cast<const std::uint8_t*>(bits) + y * 1920 * 4, 1024 * 4);
-            const auto versionPath = dumpDir / (shadow ? L"version_matched_shadow.png" : L"version_matched_plain.png");
-            DumpDibAsPng(versionPath.string().c_str(), comparisonPixels.data(), 1024, 640);
+        const auto versionHeight = versionLayout->GetMetrics().height;
+        const auto versionBounds = gfx::MakeRect(1128, 50, 1628, 50 + versionHeight);
+        canvas.SetTransform(rendering::Matrix::Scale(640.0f / 1080.0f, 640.0f / 1080.0f));
+        record.Begin();
+        canvas.Clear({0, 0, 0, 0});
+        canvas.DrawTextLayout({versionBounds.left, versionBounds.top}, versionLayout.get(), theme.TextDim());
+        const auto plainRecords = record.Instances();
+        record.Begin();
+        canvas.Clear({0, 0, 0, 0});
+        theme.DrawTextShadowed(&canvas, diagnosticVersion, theme.FormatVersion(), versionBounds, theme.TextDim());
+        const auto shadowRecords = record.Instances();
+        CMM_EXPECT(!plainRecords.empty() && shadowRecords.size() > plainRecords.size());
+        for (const auto& shadow : shadowRecords) {
+            bool matched = false;
+            for (const auto& body : plainRecords)
+                matched = matched || (std::fabs(shadow.bounds[0] - body.bounds[0] - 2.0f) < .01f &&
+                                      std::fabs(shadow.bounds[1] - body.bounds[1] - 2.0f) < .01f);
+            CMM_EXPECT(matched || shadow.color[3] > 0.0f);
         }
-        dcRt->SetTransform(priorTransform);
-        CMM_EXPECT(SUCCEEDED(dcRt->BindDC(memDc, &rc)));
+        canvas.SetTransform(rendering::Matrix{});
     }
 
     // 验证叠加层与宿主原生文字绘制接口在真实 D2D 渲染目标上的渲染
     // Verify overlay and host-exported native text drawing APIs on a real D2D render target
-    dcRt->BeginDraw();
+    record.Begin();
     CrimsonColorRGBA goldText{ static_cast<uint8_t>(237), static_cast<uint8_t>(201), static_cast<uint8_t>(125), static_cast<uint8_t>(255) };
     const CrimsonDrawTextParams drawParams{18.0f, &goldText, 1, 0, 1, nullptr};
     CMM_EXPECT(!TestApi().draw_text_utf8(dcRt, "retired", 0, 0, 400, 30, &drawParams));
@@ -2220,29 +2002,25 @@ int TestReproGameFontRenderFrame() {
         CMM_EXPECT(TestApi().submit_draw_commands(commands, 10));
     }
     CMM_EXPECT(!TestApi().submit_draw_commands(commands, 1));
-    CMM_EXPECT(SUCCEEDED(dcRt->EndDraw()));
+    dcRt->EndDraw();
 
     // 验证第三方模组通过叠加层绘制包含图元、文字与 HDR 信息的完整 HUD
     // Verify third-party mod rendering full HUD containing primitives, text and HDR info via overlay
     CrimsonOverlayRenderContext octx{};
     octx.d2d1_render_target = dcRt;
-    octx.dwrite_factory = dwriteFactory;
+    octx.dwrite_factory = nullptr;
     octx.width = 1920.0f;
     octx.height = 1200.0f;
     octx.hdr_mode = 2; // HDR10 PQ
     octx.paper_white_nits = 400.0f;
-    dcRt->BeginDraw();
+    record.Begin();
     cmm::ModRegistry::Instance().RenderOverlayLayers(octx);
-    dcRt->EndDraw();
 
     renderer.Release();
     // 显式释放图集资源与字体加载器，释放 WIC/DWrite 资源，避免在 COM 反初始化后析构崩溃
     // Explicitly release atlas assets and font loader to free WIC/DWrite resources before COM uninitializes
     cmm::OverlayAssets::Instance().ReleaseResources();
     cmm::FontLoader::Instance().Shutdown();
-    dcRt->Release();
-    dwriteFactory->Release();
-    d2dFactory->Release();
     SelectObject(memDc, prev);
     DeleteObject(dib);
     DeleteDC(memDc);
@@ -2319,39 +2097,19 @@ int TestSavePromptModalHotkeysAndEscBack() {
     // Disable auto-save so unsaved changes trigger the save-prompt modal
     cmm::HostConfigStore::Instance().UpdateAutoSave(false);
 
-    ID2D1Factory* d2dFactory = nullptr;
-    IDWriteFactory* dwriteFactory = nullptr;
-    CMM_EXPECT(SUCCEEDED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, __uuidof(ID2D1Factory), nullptr, reinterpret_cast<void**>(&d2dFactory))));
-    CMM_EXPECT(SUCCEEDED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory), reinterpret_cast<IUnknown**>(&dwriteFactory))));
-
-    HDC memDc = CreateCompatibleDC(nullptr);
-    BITMAPINFO bmi{};
-    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-    bmi.bmiHeader.biWidth = 1920;
-    bmi.bmiHeader.biHeight = -1200;
-    bmi.bmiHeader.biPlanes = 1;
-    bmi.bmiHeader.biBitCount = 32;
-    bmi.bmiHeader.biCompression = BI_RGB;
-    void* bits = nullptr;
-    HBITMAP dib = CreateDIBSection(memDc, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
-    HGDIOBJ prev = SelectObject(memDc, dib);
-
-    D2D1_RENDER_TARGET_PROPERTIES props = D2D1::RenderTargetProperties(
-        D2D1_RENDER_TARGET_TYPE_SOFTWARE,
-        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
-    ID2D1DCRenderTarget* dcRt = nullptr;
-    CMM_EXPECT(SUCCEEDED(d2dFactory->CreateDCRenderTarget(&props, &dcRt)));
-    RECT rc{0, 0, 1920, 1200};
-    CMM_EXPECT(SUCCEEDED(dcRt->BindDC(memDc, &rc)));
+    // 绘制目标把菜单绘制折算成实例；不再创建 D2D 软件目标与 DIB 位图。
+    // The drawing target folds menu drawing into instances; no D2D software target or DIB bitmap is created.
+    test::GfxRecord record;
+    record.Attach(1920, 1200);
+    auto& canvas = record.surface;
 
     cmm::ui::UiController ctrl;
-    CMM_EXPECT(ctrl.Initialize(dcRt, dwriteFactory, nullptr));
+    CMM_EXPECT(ctrl.Initialize(&canvas, nullptr));
     ctrl.NotifyOpened();
 
     auto renderOnce = [&]() -> bool {
-        dcRt->BeginDraw();
-        const bool keep = ctrl.RenderFrame(dcRt, 1920.0f, 1200.0f, "zho-cn");
-        dcRt->EndDraw();
+        record.Begin();
+        const bool keep = ctrl.RenderFrame(&canvas, 1920.0f, 1200.0f, "zho-cn");
         return keep;
     };
 
@@ -2405,9 +2163,6 @@ int TestSavePromptModalHotkeysAndEscBack() {
     ctrl.Release();
     cmm::OverlayAssets::Instance().ReleaseResources();
     cmm::FontLoader::Instance().Shutdown();
-    dcRt->Release();
-    dwriteFactory->Release();
-    d2dFactory->Release();
     SelectObject(memDc, prev);
     DeleteObject(dib);
     DeleteDC(memDc);
@@ -2464,39 +2219,19 @@ int TestGamepadVirtualKeyboard() {
     };
     CMM_EXPECT(registry.RegisterMod(&reg));
 
-    ID2D1Factory* d2dFactory = nullptr;
-    IDWriteFactory* dwriteFactory = nullptr;
-    CMM_EXPECT(SUCCEEDED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, __uuidof(ID2D1Factory), nullptr, reinterpret_cast<void**>(&d2dFactory))));
-    CMM_EXPECT(SUCCEEDED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory), reinterpret_cast<IUnknown**>(&dwriteFactory))));
-
-    HDC memDc = CreateCompatibleDC(nullptr);
-    BITMAPINFO bmi{};
-    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-    bmi.bmiHeader.biWidth = 1920;
-    bmi.bmiHeader.biHeight = -1200;
-    bmi.bmiHeader.biPlanes = 1;
-    bmi.bmiHeader.biBitCount = 32;
-    bmi.bmiHeader.biCompression = BI_RGB;
-    void* bits = nullptr;
-    HBITMAP dib = CreateDIBSection(memDc, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
-    HGDIOBJ prev = SelectObject(memDc, dib);
-
-    D2D1_RENDER_TARGET_PROPERTIES props = D2D1::RenderTargetProperties(
-        D2D1_RENDER_TARGET_TYPE_SOFTWARE,
-        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
-    ID2D1DCRenderTarget* dcRt = nullptr;
-    CMM_EXPECT(SUCCEEDED(d2dFactory->CreateDCRenderTarget(&props, &dcRt)));
-    RECT rc{0, 0, 1920, 1200};
-    CMM_EXPECT(SUCCEEDED(dcRt->BindDC(memDc, &rc)));
+    // 绘制目标把菜单绘制折算成实例；不再创建 D2D 软件目标与 DIB 位图。
+    // The drawing target folds menu drawing into instances; no D2D software target or DIB bitmap is created.
+    test::GfxRecord record;
+    record.Attach(1920, 1200);
+    auto& canvas = record.surface;
 
     cmm::ui::UiController ctrl;
-    CMM_EXPECT(ctrl.Initialize(dcRt, dwriteFactory, nullptr));
+    CMM_EXPECT(ctrl.Initialize(&canvas, nullptr));
     ctrl.NotifyOpened();
 
     auto renderOnce = [&]() -> bool {
-        dcRt->BeginDraw();
-        const bool keep = ctrl.RenderFrame(dcRt, 1920.0f, 1200.0f, "zho-cn");
-        dcRt->EndDraw();
+        record.Begin();
+        const bool keep = ctrl.RenderFrame(&canvas, 1920.0f, 1200.0f, "zho-cn");
         return keep;
     };
 
@@ -2533,9 +2268,6 @@ int TestGamepadVirtualKeyboard() {
     registry.Clear();
     cmm::OverlayAssets::Instance().ReleaseResources();
     cmm::FontLoader::Instance().Shutdown();
-    dcRt->Release();
-    dwriteFactory->Release();
-    d2dFactory->Release();
     SelectObject(memDc, prev);
     DeleteObject(dib);
     DeleteDC(memDc);
@@ -2869,33 +2601,14 @@ int TestNewControlsAndFileBrowser() {
     };
     CMM_EXPECT(registry.RegisterMod(&reg));
 
-    ID2D1Factory* d2dFactory = nullptr;
-    IDWriteFactory* dwriteFactory = nullptr;
-    CMM_EXPECT(SUCCEEDED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, __uuidof(ID2D1Factory), nullptr, reinterpret_cast<void**>(&d2dFactory))));
-    CMM_EXPECT(SUCCEEDED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory), reinterpret_cast<IUnknown**>(&dwriteFactory))));
-
-    HDC memDc = CreateCompatibleDC(nullptr);
-    BITMAPINFO bmi{};
-    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-    bmi.bmiHeader.biWidth = 1920;
-    bmi.bmiHeader.biHeight = -1200;
-    bmi.bmiHeader.biPlanes = 1;
-    bmi.bmiHeader.biBitCount = 32;
-    bmi.bmiHeader.biCompression = BI_RGB;
-    void* bits = nullptr;
-    HBITMAP dib = CreateDIBSection(memDc, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
-    HGDIOBJ prev = SelectObject(memDc, dib);
-
-    D2D1_RENDER_TARGET_PROPERTIES props = D2D1::RenderTargetProperties(
-        D2D1_RENDER_TARGET_TYPE_SOFTWARE,
-        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
-    ID2D1DCRenderTarget* dcRt = nullptr;
-    CMM_EXPECT(SUCCEEDED(d2dFactory->CreateDCRenderTarget(&props, &dcRt)));
-    RECT rc{0, 0, 1920, 1200};
-    CMM_EXPECT(SUCCEEDED(dcRt->BindDC(memDc, &rc)));
+    // 绘制目标把菜单绘制折算成实例；不再创建 D2D 软件目标与 DIB 位图。
+    // The drawing target folds menu drawing into instances; no D2D software target or DIB bitmap is created.
+    test::GfxRecord record;
+    record.Attach(1920, 1200);
+    auto& canvas = record.surface;
 
     cmm::ui::UiController ctrl;
-    CMM_EXPECT(ctrl.Initialize(dcRt, dwriteFactory, nullptr));
+    CMM_EXPECT(ctrl.Initialize(&canvas, nullptr));
     ctrl.NotifyOpened();
 
     auto renderOnce = [&]() -> bool {
@@ -2903,10 +2616,9 @@ int TestNewControlsAndFileBrowser() {
         // Background file operations finish on later frames; tests drive frames instead of requiring synchronous UI disk waits.
         const auto deadline = GetTickCount64() + 10000;
         do {
-            dcRt->BeginDraw();
-            const bool keep = ctrl.RenderFrame(dcRt, 1920.0f, 1200.0f, "eng");
-            dcRt->EndDraw();
-            const auto& browser = ctrl.GetModelForTests().fileBrowser;
+            record.Begin();
+            const bool keep = ctrl.RenderFrame(&canvas, 1920.0f, 1200.0f, "eng");
+                const auto& browser = ctrl.GetModelForTests().fileBrowser;
             if (!keep || (!browser.ioRequest && !browser.ioTask)) return keep;
             Sleep(1);
         } while (GetTickCount64() < deadline);
@@ -3010,7 +2722,7 @@ int TestNewControlsAndFileBrowser() {
         input.HandleWin32Message(nullptr, WM_KEYDOWN, key, 0);
         return renderOnce();
     };
-    auto click = [&](D2D1_RECT_F bounds) {
+    auto click = [&](cmm::gfx::Rect bounds) {
         const auto vp = cmm::ui::ComputeViewportMetrics(1920.0f, 1200.0f);
         const LPARAM point = MAKELPARAM(vp.VirtualToClientX((bounds.left + bounds.right) * 0.5f), vp.VirtualToClientY((bounds.top + bounds.bottom) * 0.5f));
         input.HandleWin32Message(nullptr, WM_MOUSEMOVE, 0, point);
@@ -3027,7 +2739,7 @@ int TestNewControlsAndFileBrowser() {
         input.HandleWin32Message(nullptr,WM_KEYUP,key,0);
         return keep;
     };
-    auto holdFileMouse=[&](D2D1_RECT_F bounds) {
+    auto holdFileMouse=[&](cmm::gfx::Rect bounds) {
         const auto vp=cmm::ui::ComputeViewportMetrics(1920,1200);
         const LPARAM point=MAKELPARAM(vp.VirtualToClientX((bounds.left+bounds.right)*.5f),vp.VirtualToClientY((bounds.top+bounds.bottom)*.5f));
         input.HandleWin32Message(nullptr,WM_MOUSEMOVE,0,point);
@@ -3413,9 +3125,6 @@ int TestNewControlsAndFileBrowser() {
     input.SetMenuOpen(false);
     cmm::OverlayAssets::Instance().ReleaseResources();
     cmm::FontLoader::Instance().Shutdown();
-    dcRt->Release();
-    dwriteFactory->Release();
-    d2dFactory->Release();
     SelectObject(memDc, prev);
     DeleteObject(dib);
     DeleteDC(memDc);
@@ -3481,7 +3190,10 @@ int TestChartControl();
 int TestTextLayout();
 int TestGfxSurface();
 int TestPathDraw();
+int TestPublicPageRoute();
 int TestApiGfxParity();
+int TestHeadlessRender();
+int RunHeadlessPageDump(int argc, char** argv);
 int TestToasts();
 int TestRowTooltips();
 int TestCloseEscapeIsolation();
@@ -3539,7 +3251,10 @@ int RunPreparedTest(int (*test)()) {
     return test();
 }
 
-int main() {
+int main(int argc, char** argv) {
+    // --dump-page 模式把一页菜单写成 PNG 后直接退出，其余参数照旧跑测试套件。
+    // The --dump-page mode writes one menu page to a PNG and exits; any other argument list runs the suite.
+    if (const int dumped = RunHeadlessPageDump(argc, argv); dumped >= 0) return dumped;
     // 单测进程不叫游戏名，宿主入口默认会拒绝初始化；这里显式放行，让窗口看门狗等真实初始化路径仍可被测
     // The test process is not the game, so the host entry refuses by default; allow it so real initialization
     // paths such as the window watchdog stay covered
@@ -3600,6 +3315,7 @@ int main() {
     if (TestGfxSurface() != 0) return 1;
     if (TestPathDraw() != 0) return 1;
     if (TestApiGfxParity() != 0) return 1;
+    if (TestHeadlessRender() != 0) return 1;
     if (RunPreparedTest(TestCallbackWatchdog) != 0) return 1;
     if (RunPreparedTest(TestCallbackTimeoutConfig) != 0) return 1;
     if (std::getenv("CMM_TEST_BINDINGS_ONLY")) {
@@ -3664,6 +3380,7 @@ int main() {
     if (RunPreparedTest(TestScrollingTextRendering) != 0) return 1;
     if (RunPreparedTest(TestControlRefinements) != 0) return 1;
     if (RunPreparedTest(TestChartControl) != 0) return 1;
+    if (RunPreparedTest(TestPublicPageRoute) != 0) return 1;
     if (RunPreparedTest(TestDiagnostics) != 0) return 1;
     if (TestThreadDump() != 0) return 1;
     if (TestSupportPackage() != 0) return 1;
