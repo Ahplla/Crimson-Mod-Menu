@@ -1792,8 +1792,11 @@ typedef struct CrimsonMemoryRegion {
 // Import names live only during the callback; ordinal imports have a null symbol, and returning 0 stops enumeration.
 typedef int (*CrimsonImportVisitFn)(const char* import_module, const char* symbol, uint16_t ordinal, void** slot, void* context);
 
-// 注册图层的宿主输出后端；两种后端都向模组提供 Direct2D 绘制目标。
-// Host output backend for registered layers. Both backends provide a Direct2D render target.
+// 注册图层的宿主输出后端；它决定合成走哪条交换链路径，与模组拿到的绘制目标无关 ——
+// 模组拿到的是录制式绘制目标（顶点与实例批次），不再有 Direct2D 渲染目标。
+// Host output backend for registered layers. It selects the swap-chain composition route, not the drawing target a
+// mod receives: mods draw through the recording target (vertex and instance batches), and no Direct2D render target
+// is involved.
 typedef enum CrimsonOverlayBackend {
     CRIMSON_OVERLAY_BACKEND_UNKNOWN = 0,
     CRIMSON_OVERLAY_BACKEND_PRESENT = 1,
@@ -1848,14 +1851,24 @@ typedef enum CrimsonDrawKind {
     // 文本编辑器：用既有编辑器句柄绘制，不新建生命周期。
     // Text editor: draws through an existing editor handle with no second lifetime.
     CRIMSON_DRAW_EDITOR = 18,
-    // 图层表面：Surface 回调只实现边界裁剪与逐图元 alpha 乘算；GPU 命令接收器拒绝此类型，滤镜当前不可用。
-    // Layer surface: Surface callbacks apply bounds clipping and per-primitive alpha only; the GPU command sink rejects this kind and filters are unavailable.
+    // 图层作用域：两条路径都接受，都不因滤镜而拒绝整批。
+    // A layer scope: both drawing routes accept it and neither refuses the batch over its filters.
+    // 实例批次把图层边界渲染进离屏目标，并在同一处合成滤镜（模糊、投影、色彩矩阵、着色与噪点）；D3D11 与
+    // D3D12 都已接入。直通绘制目标通过它自己的带滤镜压栈执行同样的滤镜；执行不了时按不带滤镜绘制
+    // （paint.flags 位 1 置位时改为跳过该层），而不是拒绝整批，宿主尽力记录一条日志。
+    // The instance batch renders the layer bounds into an offscreen target and composites the filters there (blur,
+    // shadow, colour matrix, tint and noise) on D3D11 and D3D12 alike. A direct drawing target runs the same filters
+    // through its filtered layer push, and where it cannot, draws the layer unfiltered (or skips it when paint.flags
+    // bit 1 asks for that) rather than refusing the batch; the host logs one line where it can.
     // 滤镜只属于图层：模糊不是绘制类型，也不是单条命令的参数。
     // Filters belong to the layer alone: blur is neither a draw kind nor a single-command parameter.
-    // 设计上最多支持 CRIMSON_MAX_LAYER_DEPTH 层与 CRIMSON_MAX_LAYER_FILTERS 条滤镜；当前宿主拒绝带滤镜的图层。
-    // The design permits CRIMSON_MAX_LAYER_DEPTH layers and CRIMSON_MAX_LAYER_FILTERS filters; the current host rejects filtered layers.
-    // include_game_frame 非零会请求游戏帧底图；当前所有宿主都拒绝该请求，调用方必须改用自己的兜底内容。
-    // A nonzero include_game_frame requests the game frame as a backdrop; every current host rejects it, so the caller must use its own fallback.
+    // 上限：CRIMSON_MAX_LAYER_DEPTH 层嵌套与 CRIMSON_MAX_LAYER_FILTERS 条滤镜；超过任一项整批返回 0。
+    // Caps: CRIMSON_MAX_LAYER_DEPTH nested layers and CRIMSON_MAX_LAYER_FILTERS filters; exceeding either returns 0.
+    // include_game_frame 非零会请求游戏帧底图；当前没有后端把交换链拷贝接进图层采样器，因此含该请求的整批
+    // 返回 0，两条路径共用同一个判断并各只记录一次日志；调用方必须改用自己的兜底内容。
+    // A nonzero include_game_frame requests the game frame as a backdrop; no backend connects the swap-chain copy to
+    // the layer sampler yet, so such a batch returns 0, both routes share the one check and each logs once, and the
+    // caller must use its own fallback.
     CRIMSON_DRAW_LAYER_BEGIN = 19,
     // 结束最近的图层；没有打开的图层时整批返回 0。
     // Ends the innermost layer; with no open layer the whole batch returns 0.
@@ -1870,6 +1883,14 @@ typedef enum CrimsonDrawKind {
     // 表面采样占位类型；当前宿主拒绝此命令，不支持命名离屏表面、背景采样或像素回读。
     // Reserved surface sampling kind; the current host rejects it and does not support named offscreen surfaces, backdrop sampling or pixel readback.
     CRIMSON_DRAW_SURFACE_REGION = 23,
+    // Mesh：带逐角 uv 与逐角颜色的三角网，只在实例批次里存在（也就是 GPU 那条路径）。直通绘制目标没有
+    // 三角发射器，含此类型的整批返回 0 —— 需要网格时在宿主上走实例批次，或改用 PATH_FILL 加位图。
+    // Mesh: a triangle mesh with per-corner uv and per-corner colour, expressible only in the instance batch (the GPU
+    // route). A direct drawing target has no triangle emitter, so a batch containing this kind returns 0; draw meshes
+    // through the instance batch, or use PATH_FILL plus a bitmap instead.
+    // 顶点与索引只在同步提交期间借用；每角 uv 由实例的 uv 基址编码，一个三角形一个 u。
+    // Vertices and indices are borrowed during synchronous submission only; per-corner uv is encoded in the
+    // instance's uv basis, one triangle at a time.
     CRIMSON_DRAW_MESH = 24,
     // GPU 椭圆裁剪作用域；边界框定义椭圆，使用 CRIMSON_DRAW_STATE_POP 退出。
     // GPU ellipse clip scope; its bounds define the ellipse and CRIMSON_DRAW_STATE_POP exits the scope.
@@ -1920,6 +1941,13 @@ typedef enum CrimsonDrawKind {
 // Maximum vertices in one polygon clip; exceeding it rejects the full batch.
 #define CRIMSON_DRAW_MAX_CLIP_PATH_POINTS 32u
 #define CRIMSON_MAX_LAYER_FILTERS 3u
+// 图层滤镜暂存的设计预算（2048x2048 RGBA8，约 16 MiB）。宿主当前不据此拒绝任何图层：滤镜目标按图层
+// 实际尺寸分配，因此比这个预算更大的图层会按原尺寸滤镜，占用与其面积成正比；需要封顶时由调用方自己限制
+// 图层边界。
+// Design budget for the layer filter scratch (2048x2048 RGBA8, about 16 MiB). The host does not refuse any layer on
+// account of it: filter targets are allocated at the layer's real size, so a layer larger than this budget is
+// filtered at full size and costs memory proportional to its area. A caller that needs a ceiling clamps its own
+// layer bounds.
 #define CRIMSON_LAYER_SCRATCH_BYTES (2048u * 2048u * 4u)
 #define CRIMSON_DRAW_MAX_PATH_POINTS 1024u
 // 模糊在图层边界外的取样方式。
@@ -2035,8 +2063,11 @@ typedef struct CrimsonDrawPaint {
     float gradient_angle;
     float gradient_repeat_scale;
     float gradient_repeat_offset;
-    // 图层描述，只由 CRIMSON_DRAW_LAYER_BEGIN 读取；当前仅 Surface 回调接受无滤镜图层。
-    // The layer descriptor is read only by CRIMSON_DRAW_LAYER_BEGIN; Surface callbacks currently accept unfiltered layers only.
+    // 图层描述，只由 CRIMSON_DRAW_LAYER_BEGIN 读取；滤镜在两条路径上都执行，取不到滤镜能力的绘制目标
+    // 按不带滤镜绘制（或按 flags 位 1 跳过该层），而不是拒绝整批。
+    // The layer descriptor is read only by CRIMSON_DRAW_LAYER_BEGIN; its filters run on both routes, and a drawing
+    // target without filter support draws the layer unfiltered (or skips it when flags bit 1 is set) instead of
+    // refusing the batch.
     const CrimsonLayerEffect* layer;
     // 命名表面：离屏作用域与表面区域读取。宿主名称集合为 "@aux"、"@aux2" 与只读的 "@background"。
     // The named surface, read by the offscreen scope and the surface region. The host name set is "@aux",
@@ -2049,8 +2080,10 @@ typedef struct CrimsonDrawPaint {
     // 绕目标区域中心的逆旋转角，弧度，用于旋转缩略图与镜像反射。
     // Counter-rotation about the destination centre in radians, for rotated thumbnails and reflections.
     float surface_rotation;
-    // 标志位：位 0 表示离屏作用域开始时按 color 清屏。
-    // Flags: bit 0 clears the offscreen surface to color when the scope begins.
+    // 标志位：位 0 表示离屏作用域开始时按 color 清屏；位 1 只由图层命令读取，表示后端无法执行滤镜时
+    // 跳过该层，而不是不带滤镜绘制。
+    // Flags: bit 0 clears the offscreen surface to color when the scope begins; bit 1 is read only by the layer
+    // command and asks it to skip the layer when the backend cannot run its filters rather than draw it unfiltered.
     uint32_t flags;
     // 非零值启用两色渐变；适用于填充图形与路径描边。
     // A nonzero value enables a two-stop gradient for filled shapes and stroked paths.
@@ -2060,6 +2093,9 @@ typedef struct CrimsonDrawPaint {
 // 离屏作用域清屏标志。
 // The offscreen scope clear flag.
 #define CRIMSON_PAINT_CLEAR 1u
+// 图层命令的回退标志：位 1 让后端在无法执行滤镜时跳过该层。
+// The layer command's fallback flag: bit 1 skips the layer when the backend cannot run its filters.
+#define CRIMSON_PAINT_LAYER_SKIP_FALLBACK 2u
 
 // 先检查字段边界再读成员，适用于较短或较早的参数块。
 // Check the field boundary before reading a member, including shorter or older paint blocks.

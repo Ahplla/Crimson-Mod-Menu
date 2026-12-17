@@ -473,7 +473,12 @@ bool ValidPathCommand(const CrimsonDrawCommand& c) {
 // Mod drawing state: the layers really pushed on the drawing target plus the parent transform of every
 // transform layer.
 struct ModDrawState {
-    enum class Kind : unsigned char { Clip, EllipseClip, PathClip, Transform, Opacity, Layer };
+    // FilteredLayer 与 Layer 的区别只有收起方式：带滤镜的图层自己拥有边界，不能再压一层裁剪，
+    // 否则投影与模糊在边界外的部分会被裁掉；不带滤镜的图层沿用“裁剪 + 不透明度”两层。
+    // FilteredLayer differs from Layer only in how it closes: a filtered layer owns its bounds, so no extra clip is
+    // pushed (that would crop the shadow and blur outside the bounds), while a plain layer keeps the pair of a clip
+    // and an opacity push.
+    enum class Kind : unsigned char { Clip, EllipseClip, PathClip, Transform, Opacity, Layer, FilteredLayer };
     cmm::gfx::Surface* target = nullptr;
     cmm::gfx::Matrix transform{};
     std::vector<cmm::gfx::Matrix> parents;
@@ -491,7 +496,7 @@ void StatePush(ModDrawState::Kind kind) { modDrawState.kinds.push_back(kind); }
 int StateLayerDepth() {
     int depth = 0;
     for (const auto kind : modDrawState.kinds)
-        if (kind == ModDrawState::Kind::Layer) ++depth;
+        if (kind == ModDrawState::Kind::Layer || kind == ModDrawState::Kind::FilteredLayer) ++depth;
     return depth;
 }
 
@@ -509,6 +514,11 @@ bool StatePop(cmm::gfx::Surface* target) {
     } else if (kind == ModDrawState::Kind::Layer) {
         target->PopLayer();
         target->PopAxisAlignedClip();
+    } else if (kind == ModDrawState::Kind::FilteredLayer) {
+        // 带滤镜的图层没有额外裁剪：PopLayer 自己按图层作用域收起，投影因此在边界外仍然可见。
+        // A filtered layer has no extra clip: PopLayer closes its own layer scope, so the shadow stays visible
+        // outside the bounds.
+        target->PopLayer();
     } else if (!modDrawState.parents.empty()) {
         modDrawState.transform = modDrawState.parents.back();
         modDrawState.parents.pop_back();
@@ -546,15 +556,15 @@ bool ValidLayerBegin(const CrimsonDrawCommand& c) {
             !std::isfinite(filter.amount) || filter.amount < 0.0f || filter.amount > 1.0f) return false;
         for (float value : filter.matrix) if (!std::isfinite(value)) return false;
     }
-    // 游戏画面：当前没有任何后端把交换链拷贝接进图层采样器，因此声明了它一律拒绝整批，
-    // 调用方据此改用兜底内容，而不是拿到一张空白的底。
-    // Game frame: no backend connects the swap-chain copy to the layer sampler yet, so declaring it rejects the
-    // whole batch and the caller falls back instead of receiving a blank backdrop.
-    if (layer->include_game_frame) return false;
-    // 滤镜：D3D11 已实现两趟模糊、投影与色彩矩阵，D3D12 尚未接入；不支持的后端按不带滤镜的方式
-    // 绘制并只记录一次，因此这里不再拒绝整批。
-    // Filters: D3D11 runs the two-pass blur, shadow and colour matrix while D3D12 is not wired yet; an
-    // unsupporting backend draws the layer without them and logs once, so the batch is not refused here.
+    // 游戏画面：与注册路线共用同一个判断，因此计数与那一条日志在两条路径上都成立，不会有一条悄悄返回。
+    // Game frame: the same helper the registration route uses, so the refusal counter and the single log line hold
+    // on both routes instead of one of them returning silently.
+    if (layer->include_game_frame && !HostOffersGameFrame()) return false;
+    // 滤镜：D3D11 与 D3D12 都实现了图层滤镜（模糊、投影、色彩矩阵、着色与噪点），因此这里不拒绝整批；
+    // 取不到滤镜能力的绘制目标按不带滤镜绘制并只记录一次。
+    // Filters: both D3D11 and D3D12 implement the layer filters (blur, shadow, colour matrix, tint and noise), so
+    // the batch is not refused here; a drawing target without filter support draws the layer unfiltered and logs
+    // once.
     return StateLayerDepth() < static_cast<int>(CRIMSON_MAX_LAYER_DEPTH);
 }
 
@@ -921,16 +931,33 @@ int SubmitDrawCommands(const CrimsonDrawCommand* commands, uint32_t count) {
         }
         if (c.kind == CRIMSON_DRAW_LAYER_BEGIN) {
             const auto& layer = *c.paint->layer;
-            // 滤镜链与游戏画面需要合成器表面；本后端取不到，因此按不带滤镜的方式画：仍然裁剪并压入不透明度。
-            // The filter chain and the game frame need the compositor surface, which this backend cannot reach, so
-            // the layer draws unfiltered: it still clips and pushes its opacity.
-            if (layer.filter_count || layer.include_game_frame) {
-                StateLogOnce("Crimson Mod Menu: layer filters and the game frame are unavailable on this drawing"
-                             " target; the layer was drawn without them.");
+            const auto bounds = cmm::gfx::MakeRect(layer.left, layer.top, layer.right, layer.bottom);
+            const float opacity = std::clamp(layer.opacity, 0.0f, 1.0f);
+            // 带滤镜的图层把范围与滤镜一起交给绘制目标，由目标执行滤镜；取不到滤镜能力的后端按不带滤镜绘制，
+            // 因此内容永远不会被跳过，整批也永远不会因为滤镜被拒绝。图层自己拥有边界，因此这里不再额外压裁剪，
+            // 否则投影与模糊在边界外的部分会被裁掉。
+            // A filtered layer hands its bounds and filters to the drawing target, which runs them; a backend without
+            // filter support draws the layer unfiltered, so content is never skipped and the batch is never refused
+            // over filters. The layer owns its bounds, so no extra clip is pushed here — that would crop the shadow
+            // and blur outside them.
+            // 游戏画面在验证阶段就被拦下（与注册路线同一个判断），因此这里没有第二种能力缺口。
+            // The game frame is refused during validation (the same check the registration route uses), so no second
+            // capability gap reaches this point.
+            if (layer.filter_count && layer.filters) {
+                // paint.flags 位 1 要求后端无法执行滤镜时跳过该层；没有这一位就按不带滤镜绘制。
+                // Bit 1 of paint.flags asks the backend to skip the layer when it cannot run the filters; without
+                // that bit the layer is drawn unfiltered.
+                const bool skip = c.paint && CRIMSON_PAINT_HAS(c.paint, flags) &&
+                                  (c.paint->flags & CRIMSON_PAINT_LAYER_SKIP_FALLBACK);
+                target->PushLayer(bounds, opacity, layer.filters, layer.filter_count,
+                                  skip ? cmm::gfx::Surface::LayerFallback::Skip
+                                       : cmm::gfx::Surface::LayerFallback::DrawUnfiltered);
+                StatePush(ModDrawState::Kind::FilteredLayer);
+            } else {
+                target->PushAxisAlignedClip(bounds);
+                target->PushLayer(opacity);
+                StatePush(ModDrawState::Kind::Layer);
             }
-            target->PushAxisAlignedClip(cmm::gfx::MakeRect(layer.left, layer.top, layer.right, layer.bottom));
-            target->PushLayer(std::clamp(layer.opacity, 0.0f, 1.0f));
-            StatePush(ModDrawState::Kind::Layer);
             continue;
         }
         if (c.kind == CRIMSON_DRAW_LAYER_END) {
