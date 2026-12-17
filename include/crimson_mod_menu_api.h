@@ -1830,11 +1830,11 @@ typedef enum CrimsonDrawKind {
     CRIMSON_DRAW_FILL_RECT_GRADIENT = 11,
     CRIMSON_DRAW_PATH_FILL = 12,
     CRIMSON_DRAW_PATH_STROKE = 13,
-    // 状态与图层类型追加在路径类型之后：既有值不重编号，旧宿主在 CRIMSON_DRAW_PATH_STROKE 处结束范围检查，
-    // 遇到 14 至 20 会拒绝该命令、整批返回 0，调用方据此回退到不带状态的分段绘制。
-    // State and layer kinds append after the path kinds: existing values keep their numbers and an older host ends
-    // its range check at CRIMSON_DRAW_PATH_STROKE, rejecting 14 to 20 for the whole batch, which tells the caller
-    // to draw the same content without state.
+    // 状态、图层与图像类型追加在路径类型之后：既有值不重编号，旧宿主在 CRIMSON_DRAW_PATH_STROKE 处结束范围检查，
+    // 遇到 14 至 CRIMSON_DRAW_KIND_MAX 会拒绝该命令、整批返回 0，调用方据此回退到不带状态的分段绘制。
+    // State, layer and image kinds append after the path kinds: existing values keep their numbers and an older host
+    // ends its range check at CRIMSON_DRAW_PATH_STROKE, rejecting 14 through CRIMSON_DRAW_KIND_MAX for the whole
+    // batch, which tells the caller to draw the same content without state.
     // 状态：与当前裁剪相交的裁剪盒，由 CRIMSON_DRAW_STATE_POP 弹出。
     // State: a clip box intersected with the active clip, popped by CRIMSON_DRAW_STATE_POP.
     CRIMSON_DRAW_STATE_CLIP = 14,
