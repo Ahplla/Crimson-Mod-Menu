@@ -563,6 +563,12 @@ private:
     std::atomic<ToggleSource>    m_toggleSource{ToggleSource::None};
     std::atomic<ULONGLONG>       m_lastWndProcEscTick{0};
     std::atomic<ULONGLONG>       m_lastPollEscTick{0};
+    // 窗口消息已经派发了本次 ESC 按下，轮询在同一次按下里不再补发，直到松键才复位。
+    // 与 m_toggleSource 是同一套所有权思路：时间戳比较在慢帧下会把同一次按下算成两次。
+    // The window message already dispatched this ESC press, so polling does not fire again until the key is
+    // released. It is the same ownership idea as m_toggleSource: comparing timestamps counts one press twice
+    // when a frame is slow.
+    std::atomic<bool>            m_escClaimedByWindow{false};
     bool                         m_prevToggleComboDown = false;
     // 菜单开关绑定：键盘虚拟键码 + 修饰键
     // Menu toggle binding: keyboard VK code + modifiers
