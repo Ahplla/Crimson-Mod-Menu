@@ -580,7 +580,14 @@ bool ValidStateSequence(const CrimsonDrawCommand* commands, uint32_t count,
                 commands[i].kind != CRIMSON_DRAW_STATE_CLIP_PATH &&
                 commands[i].kind != CRIMSON_DRAW_IMAGE &&
                 !(gpuSink && (commands[i].kind == CRIMSON_DRAW_LAYER_BEGIN ||
-                              commands[i].kind == CRIMSON_DRAW_LAYER_END))) return false;
+                              commands[i].kind == CRIMSON_DRAW_LAYER_END ||
+                              // 实例批次已实现变换与不透明度状态（GpuDrawBatch::ApplyState），
+                              // 因此 GPU 汇点不再把这两种基本状态命令整批拒之门外。
+                              // The instance batch now implements the transform and opacity states
+                              // (GpuDrawBatch::ApplyState), so the GPU sink no longer refuses these two basic state
+                              // commands for the whole batch.
+                              commands[i].kind == CRIMSON_DRAW_STATE_TRANSFORM ||
+                              commands[i].kind == CRIMSON_DRAW_STATE_OPACITY))) return false;
         }
         return true;
     }

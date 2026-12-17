@@ -169,10 +169,10 @@ int MeasureTextWideEx(const wchar_t* text_wide, const CrimsonDrawTextParams* par
     if (size >= offsetof(CrimsonTextMetrics, line_count) + sizeof(out->line_count)) out->line_count = 0;
     if (!text_wide || text_wide[0] == L'\0') return 0;
 
-    rendering::FontStack custom;
+    auto custom = std::make_shared<rendering::FontStack>();
     if (params && params->custom_font_family && params->custom_font_family[0] != L'\0') {
         if (auto face = OpenInstalledFont(params->custom_font_family))
-            custom.Add(std::shared_ptr<rendering::NativeFont>(std::move(face)));
+            custom->Add(std::shared_ptr<rendering::NativeFont>(std::move(face)));
     }
     gfx::TextFormatHolder format = gfx::CreateTextFormat();
     if (!format) return 0;
@@ -192,8 +192,8 @@ int MeasureTextWideEx(const wchar_t* text_wide, const CrimsonDrawTextParams* par
     format->SetWordWrapping(gfx::TextWrap::Wrap);
     // 绘制时字体栈由绘制目标提供；度量没有目标，因此显式取当前语言的菜单字体栈。
     // A drawing target supplies the stack while drawing; measuring has none, so take the menu stack explicitly.
-    if (custom.Size() > 0) {
-        format->SetFonts(&custom);
+    if (custom->Size() > 0) {
+        format->SetFonts(custom);
     } else {
         format->SetFonts(FontStackCache::Instance().Get(I18nManager::Instance().GetActiveLanguage()));
     }

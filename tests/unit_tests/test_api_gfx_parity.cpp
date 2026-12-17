@@ -479,6 +479,40 @@ int TestApiGfxParity() {
                     "exists only on the command path, and DrawBitmap is the closest call\n");
     }
 
+    // 15. CRIMSON_DRAW_STATE_OPACITY → Surface::PushLayer(float)：两条路线的规则本来就相同 —— 压栈相乘、
+    //     弹出还原、乘进颜色 alpha —— 因此嵌套两次 0.5 后两边记录的实例必须一致（alpha 0.25）。
+    //     这同时钉住了它与画刷不透明度的复合：画刷先把自己的 alpha 打包进颜色，状态再乘一次，乘法可交换。
+    // 15. CRIMSON_DRAW_STATE_OPACITY against Surface::PushLayer(float): both routes already share the rule — pushes
+    //     multiply, pops restore, and it multiplies into the colour alpha — so after two nested pushes of 0.5 both
+    //     sides must record identical instances (alpha 0.25). This also pins how it composes with brush opacity: the
+    //     brush packs its own alpha into the colour first and the state multiplies afterwards, and multiplication
+    //     commutes.
+    {
+        CrimsonDrawCommand state[3]{};
+        state[0].kind = CRIMSON_DRAW_STATE_OPACITY;
+        state[0].state[0] = 0.5f;
+        state[1].kind = CRIMSON_DRAW_STATE_OPACITY;
+        state[1].state[0] = 0.5f;
+        state[2].kind = CRIMSON_DRAW_FILL_RECT;
+        state[2].left = 10.0f; state[2].top = 12.0f; state[2].right = 70.0f; state[2].bottom = 52.0f;
+        state[2].color = {255, 255, 255, 255};
+        commands.Begin();
+        surface.Begin();
+        CMM_EXPECT(commands.batch.Append(state, 3));
+        surface.surface.PushLayer(0.5f);
+        surface.surface.PushLayer(0.5f);
+        BrushHolder whiteBrush = MakeBrush(surface.surface, Color{1.0f, 1.0f, 1.0f, 1.0f});
+        CMM_EXPECT(whiteBrush != nullptr);
+        surface.surface.FillRectangle(cmm::gfx::MakeRect(10.0f, 12.0f, 70.0f, 52.0f), whiteBrush.get());
+        surface.surface.PopLayer();
+        surface.surface.PopLayer();
+        CMM_EXPECT(compare("CRIMSON_DRAW_STATE_OPACITY"));
+        CMM_EXPECT(cmm::test::Near(commands.Instances()[0].color[3], 0.25f));
+        CMM_EXPECT(cmm::test::Near(surface.Instances()[0].color[3], 0.25f));
+        CMM_EXPECT(cmm::test::Near(commands.batch.CurrentOpacity(), 0.25f));
+        CMM_EXPECT(cmm::test::Near(surface.surface.GetOpacity(), 0.25f));
+    }
+
     std::printf("[PASS] TestApiGfxParity\n");
     return 0;
 }

@@ -4,6 +4,8 @@
 
 #include <d3dcompiler.h>
 
+#include <cstdio>
+
 #include <algorithm>
 #include <atomic>
 #include <mutex>
@@ -90,9 +92,15 @@ bool Valid(const CrimsonDrawCommand& command) {
     // A resident image carries no pixels, only a host-registered identity; its source box may collapse (meaning the
     // whole image) while the destination box still has to be non-empty.
     const bool residentImage = command.kind == CRIMSON_DRAW_IMAGE;
+    // 变换与不透明度是状态命令：不产生实例，却改变其后每条命令的几何与 alpha，因此必须被批次接受，
+    // 否则模组在提交里压一次变换就整批归零。
+    // Transform and opacity are state commands: they emit no instance but change the geometry and alpha of every
+    // following command, so the batch must accept them — otherwise one pushed transform zeroes the whole batch.
+    const bool transformState = command.kind == CRIMSON_DRAW_STATE_TRANSFORM;
+    const bool opacityState = command.kind == CRIMSON_DRAW_STATE_OPACITY;
     if (!((command.kind >= CRIMSON_DRAW_TEXT_UTF8 && command.kind <= CRIMSON_DRAW_PATH_STROKE) ||
-          command.kind == CRIMSON_DRAW_MESH || residentImage || clipState || clipPath ||
-          popState || layerState) ||
+          command.kind == CRIMSON_DRAW_MESH || residentImage || transformState || opacityState ||
+          clipState || clipPath || popState || layerState) ||
         !std::isfinite(command.left) || !std::isfinite(command.top) ||
         !std::isfinite(command.right) || !std::isfinite(command.bottom) ||
         !std::isfinite(command.stroke_width) || command.stroke_width < 0 ||
@@ -121,6 +129,15 @@ bool Valid(const CrimsonDrawCommand& command) {
         if (!std::isfinite(twiceArea) || std::fabs(twiceArea) <= 1.0e-6f) return false;
         return true;
     }
+    if (transformState) {
+        // 六个参数都必须有限；奇异矩阵不拒绝，它只是让几何塌缩，与绘制目标的口径一致。
+        // All six parameters must be finite; a singular matrix is not refused, it merely collapses geometry, matching
+        // the drawing target.
+        for (int k = 0; k < 6; ++k)
+            if (!std::isfinite(command.state[k])) return false;
+        return true;
+    }
+    if (opacityState) return std::isfinite(command.state[0]);
     if (clipState || popState || command.kind == CRIMSON_DRAW_LAYER_END) return true;
     if (command.kind == CRIMSON_DRAW_LAYER_BEGIN) return command.paint && command.paint->layer;
     if (command.kind == CRIMSON_DRAW_MESH) {
@@ -562,7 +579,7 @@ cbuffer Filter : register(b0) {
     float4 tint;        // 投影颜色，直通 alpha
     float4 size;        // xy 源纹理尺寸，zw 目标纹理尺寸
     float4 offset;      // xy 投影偏移像素，zw 保留
-    float4 matrix[5];   // 4x5 颜色矩阵，行主序，最后一行是加性偏移
+    float4 colorMatrix[5];   // 4x5 颜色矩阵，行主序，最后一行是加性偏移
 };
 struct VertexOut {
     float4 position : SV_POSITION;
@@ -593,8 +610,8 @@ float4 PSFilter(VertexOut input) : SV_TARGET {
         // Colour grading: the straight colour goes through the 4x5 matrix and is premultiplied again.
         float4 texel = source.Sample(mirrorSampler, uv);
         float4 straight = float4(texel.rgb / max(texel.a, 0.00001), texel.a);
-        float4 graded = float4(dot(straight, matrix[0]), dot(straight, matrix[1]),
-                               dot(straight, matrix[2]), dot(straight, matrix[3])) + matrix[4];
+        float4 graded = float4(dot(straight, colorMatrix[0]), dot(straight, colorMatrix[1]),
+                               dot(straight, colorMatrix[2]), dot(straight, colorMatrix[3])) + colorMatrix[4];
         graded.rgb = saturate(graded.rgb);
         graded.a = saturate(graded.a);
         return float4(graded.rgb * graded.a, graded.a);
@@ -623,10 +640,20 @@ bool FilterShaders(ComPtr<ID3DBlob>& vertex, ComPtr<ID3DBlob>& pixel) {
     static std::once_flag once;
     static ComPtr<ID3DBlob> cachedVertex, cachedPixel;
     std::call_once(once, [] {
-        if (FAILED(D3DCompile(kFilterShader, sizeof(kFilterShader)-1, nullptr, nullptr, nullptr,
-                             "VSFilter", "vs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &cachedVertex, nullptr)) ||
-            FAILED(D3DCompile(kFilterShader, sizeof(kFilterShader)-1, nullptr, nullptr, nullptr,
-                             "PSFilter", "ps_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &cachedPixel, nullptr))) {
+        ComPtr<ID3DBlob> vertexError, pixelError;
+        HRESULT vertexHr = D3DCompile(kFilterShader, sizeof(kFilterShader)-1, nullptr, nullptr, nullptr,
+                                      "VSFilter", "vs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &cachedVertex,
+                                      &vertexError);
+        HRESULT pixelHr = D3DCompile(kFilterShader, sizeof(kFilterShader)-1, nullptr, nullptr, nullptr,
+                                     "PSFilter", "ps_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &cachedPixel,
+                                     &pixelError);
+        if (FAILED(vertexHr) && vertexError)
+            std::fprintf(stderr, "[FilterShaders] VS: %s\n",
+                         static_cast<const char*>(vertexError->GetBufferPointer()));
+        if (FAILED(pixelHr) && pixelError)
+            std::fprintf(stderr, "[FilterShaders] PS: %s\n",
+                         static_cast<const char*>(pixelError->GetBufferPointer()));
+        if (FAILED(vertexHr) || FAILED(pixelHr)) {
             cachedVertex.Reset();
             cachedPixel.Reset();
         }
@@ -709,6 +736,11 @@ void GpuDrawBatch::Begin(NativeFont* font) {
     clipStates_.clear();
     clipDescriptors_.clear();
     clipPathVertices_.clear();
+    // 变换与不透明度同样每帧复位，否则上一帧模组忘记的弹栈会泄漏进本帧。
+    // Transform and opacity reset every frame too, so a push a mod forgot to pop last frame cannot leak into this one.
+    transform_ = Matrix{};
+    opacity_ = 1.0f;
+    stateStack_.clear();
 }
 
 bool GpuDrawBatch::Allocate(unsigned width, unsigned height, Region& region) {
@@ -1100,6 +1132,140 @@ bool GpuDrawBatch::TextLine(std::string_view text, const CrimsonDrawCommand& com
     return true;
 }
 
+// 把当前变换与不透明度烘进本条命令新发射的实例：不透明度只乘 alpha（实例存的是直色，预乘在着色器输出时做），
+// 变换改写几何本身。规则与绘制目标 Surface::Emit/EmitRotated 的口径对齐：
+//  - 纯平移：直接平移几何，不换实例类型，因此未旋转的菜单记录的实例与今天逐字节相同；
+//  - 三角形（kind 7/8）：三个顶点逐个变换；线段（kind 2）：两个端点逐个变换，线宽保持，与 DrawLine 一致；
+//  - 位图四边形（kind 6）：原点与两条边向量一起变换，贴图跟着角点走，而不是被压成轴对齐包围框；
+//  - 旋转下的实心矩形（kind 0，无描边无圆角）：改成两个三角形，与 EmitRotated 完全相同；
+//  - 椭圆、圆角、渐变与字形图集位图在旋转下仍取四个角的包围框，与今天一致（记录为已知限制）。
+// Bake the active transform and opacity into the instances this command just emitted: opacity only multiplies alpha
+// (instances hold straight colour, and premultiplication happens at shader output), and the transform rewrites the
+// geometry itself. The rules follow Surface::Emit/EmitRotated so both routes agree:
+//  - pure translation: translate the geometry, no instance type changes, so unrotated menus record byte-identical
+//    instances to today;
+//  - triangles (kind 7/8): transform the three vertices; segments (kind 2): transform both endpoints and keep the
+//    width, matching DrawLine;
+//  - bitmap quads (kind 6): transform the origin together with the two edge vectors, so the texture follows the
+//    corners instead of collapsing into an axis-aligned box;
+//  - a solid rectangle under rotation (kind 0, no stroke, no rounding): becomes two triangles, exactly as EmitRotated;
+//  - ellipses, rounded rects, gradients and glyph-atlas bitmaps keep the bbox of the four transformed corners under
+//    rotation, as today (recorded as a known limitation).
+void GpuDrawBatch::ApplyState(std::size_t first) {
+    if (opacity_ >= 1.0f && transform_.IsIdentity()) return;
+    const bool rotated = HasRotation(transform_);
+    const bool linearIdentity = transform_.m11 == 1.0f && transform_.m12 == 0.0f &&
+                                transform_.m21 == 0.0f && transform_.m22 == 1.0f;
+    const std::size_t end = instances_.size();
+    const auto boxOf = [this](float left, float top, float right, float bottom) {
+        const Point a = transform_.Apply(left, top);
+        const Point b = transform_.Apply(right, top);
+        const Point c = transform_.Apply(right, bottom);
+        const Point d = transform_.Apply(left, bottom);
+        return Rect{(std::min)((std::min)(a.x, b.x), (std::min)(c.x, d.x)),
+                    (std::min)((std::min)(a.y, b.y), (std::min)(c.y, d.y)),
+                    (std::max)((std::max)(a.x, b.x), (std::max)(c.x, d.x)),
+                    (std::max)((std::max)(a.y, b.y), (std::max)(c.y, d.y))};
+    };
+    for (std::size_t index = first; index < end; ++index) {
+        auto& instance = instances_[index];
+        if (opacity_ < 1.0f) instance.color[3] *= opacity_;
+        if (transform_.IsIdentity()) continue;
+        const float kind = instance.params[0];
+        if (linearIdentity) {
+            // 纯平移：不换类型，只平移。
+            // Pure translation: no type change, only a shift.
+            const float dx = transform_.dx, dy = transform_.dy;
+            instance.bounds[0] += dx; instance.bounds[1] += dy;
+            instance.bounds[2] += dx; instance.bounds[3] += dy;
+            if (kind == 7.f || kind == 8.f) {
+                instance.params[1] += dx;
+                instance.params[2] += dy;
+            }
+            // 渐变取色范围同样跟随平移，否则渐变会留在变换前的位置。
+            // The gradient's sampling range follows the translation too, or the gradient would stay where it was
+            // before the transform.
+            if (instance.gradientEnabled != 0) {
+                instance.gradientBounds[0] += dx; instance.gradientBounds[1] += dy;
+                instance.gradientBounds[2] += dx; instance.gradientBounds[3] += dy;
+            }
+            continue;
+        }
+        if (kind == 7.f || kind == 8.f) {
+            const Point p0 = transform_.Apply(instance.bounds[0], instance.bounds[1]);
+            const Point p1 = transform_.Apply(instance.bounds[2], instance.bounds[3]);
+            const Point p2 = transform_.Apply(instance.params[1], instance.params[2]);
+            instance.bounds[0] = p0.x; instance.bounds[1] = p0.y;
+            instance.bounds[2] = p1.x; instance.bounds[3] = p1.y;
+            instance.params[1] = p2.x; instance.params[2] = p2.y;
+            continue;
+        }
+        if (kind == 2.f) {
+            const Point a = transform_.Apply(instance.bounds[0], instance.bounds[1]);
+            const Point b = transform_.Apply(instance.bounds[2], instance.bounds[3]);
+            instance.bounds[0] = a.x; instance.bounds[1] = a.y;
+            instance.bounds[2] = b.x; instance.bounds[3] = b.y;
+            continue;
+        }
+        if (kind == 6.f) {
+            // 位图四边形：两条边向量随线性部分一起变换，贴图因此精确跟随旋转与缩放。
+            // A bitmap quad: both edge vectors transform with the linear part, so the texture follows rotation and
+            // scale exactly.
+            float ux = instance.uvBasis[0], uy = instance.uvBasis[1];
+            float vx = instance.uvBasis[2], vy = instance.uvBasis[3];
+            if (ux * ux + uy * uy + vx * vx + vy * vy <= 0.0f) {
+                ux = instance.bounds[2] - instance.bounds[0];
+                uy = 0.0f;
+                vx = 0.0f;
+                vy = instance.bounds[3] - instance.bounds[1];
+            }
+            const Point origin = transform_.Apply(instance.bounds[0], instance.bounds[1]);
+            const Point endU = transform_.Apply(instance.bounds[0] + ux, instance.bounds[1] + uy);
+            const Point endV = transform_.Apply(instance.bounds[0] + vx, instance.bounds[1] + vy);
+            instance.uvBasis[0] = endU.x - origin.x; instance.uvBasis[1] = endU.y - origin.y;
+            instance.uvBasis[2] = endV.x - origin.x; instance.uvBasis[3] = endV.y - origin.y;
+            // 四角包围框供裁剪与统计；bounds.xy 必须保持原点角，着色器按它摆顶点。
+            // The corner bbox is for clipping and bookkeeping; bounds.xy must stay the origin corner, because the
+            // shader places vertices from it.
+            const float cornerX[4]{origin.x, endU.x, endV.x, endU.x + instance.uvBasis[2]};
+            const float cornerY[4]{origin.y, endU.y, endV.y, endU.y + instance.uvBasis[3]};
+            instance.bounds[0] = origin.x; instance.bounds[1] = origin.y;
+            instance.bounds[2] = (std::max)((std::max)(cornerX[0], cornerX[1]), (std::max)(cornerX[2], cornerX[3]));
+            instance.bounds[3] = (std::max)((std::max)(cornerY[0], cornerY[1]), (std::max)(cornerY[2], cornerY[3]));
+            continue;
+        }
+        if (rotated && kind == 0.0f && instance.params[1] <= 0.0f && instance.params[2] <= 0.5f) {
+            // 旋转下的实心矩形：改成两个三角形，与 EmitRotated 的「纯矩形走两个三角形」同一条规则。
+            // A solid rectangle under rotation becomes two triangles, the same rule EmitRotated uses.
+            const float left = instance.bounds[0], top = instance.bounds[1];
+            const float right = instance.bounds[2], bottom = instance.bounds[3];
+            const Point p0 = transform_.Apply(left, top);
+            const Point p1 = transform_.Apply(right, top);
+            const Point p2 = transform_.Apply(right, bottom);
+            const Point p3 = transform_.Apply(left, bottom);
+            const Instance original = instance;
+            const auto triangle = [&original](const Point& a, const Point& b, const Point& c) {
+                Instance out = original;
+                out.bounds[0] = a.x; out.bounds[1] = a.y;
+                out.bounds[2] = b.x; out.bounds[3] = b.y;
+                out.params[0] = 7.f; out.params[1] = c.x; out.params[2] = c.y;
+                out.texture[0] = out.texture[1] = out.texture[2] = out.texture[3] = 0.0f;
+                out.uvBasis[0] = out.uvBasis[1] = out.uvBasis[2] = out.uvBasis[3] = 0.0f;
+                return out;
+            };
+            instance = triangle(p0, p1, p2);
+            instances_.push_back(triangle(p0, p2, p3));
+            continue;
+        }
+        // 其余类型（椭圆、圆角、渐变、字形图集位图）：四个角变换后取包围框，与今天一致。
+        // Everything else (ellipses, rounded rects, gradients, glyph-atlas bitmaps) keeps the bbox of the four
+        // transformed corners, as today.
+        const Rect box = boxOf(instance.bounds[0], instance.bounds[1], instance.bounds[2], instance.bounds[3]);
+        instance.bounds[0] = box.left; instance.bounds[1] = box.top;
+        instance.bounds[2] = box.right; instance.bounds[3] = box.bottom;
+    }
+}
+
 // 将矩形裁剪交集与共享椭圆及路径描述符索引写入新增实例。
 // Stamp the rectangular intersection and shared ellipse and path descriptor indices into newly appended instances.
 // 空矩形交集会丢弃全部像素，形状遮罩由着色器执行并保留约一像素的边缘覆盖率。
@@ -1137,6 +1303,28 @@ bool GpuDrawBatch::Append(const CrimsonDrawCommand* commands, std::uint32_t coun
     // 保存完整裁剪状态：失败回滚时必须恢复本次命令弹出的旧状态，单纯 resize 无法复原它们。
     // Keep a full clip snapshot: rollback must restore prior states popped by this command batch, which resize alone cannot do.
     const auto clipSnapshot = clipStates_;
+    // 状态栈、当前变换与当前不透明度同样整批快照：命令批失败时一起回卷，成功时保留给后续命令。
+    // The state stack, active transform and active opacity are snapshotted per batch as well: rolled back together
+    // on failure, and kept for the commands that follow on success.
+    const auto stateSnapshot = stateStack_;
+    const Matrix transformSnapshot = transform_;
+    const float opacitySnapshot = opacity_;
+    // 失败即回卷的守卫：Append 任何一处返回假都会恢复上面三个状态，避免一半变换留在本帧。
+    // A guard that reverts on failure: any false return from Append restores the three states above, so no half
+    // applied transform is left in the frame.
+    struct StateRevert {
+        GpuDrawBatch* batch;
+        std::vector<StateEntry> stack;
+        Matrix transform;
+        float opacity;
+        bool commit = false;
+        ~StateRevert() {
+            if (commit) return;
+            batch->stateStack_ = std::move(stack);
+            batch->transform_ = transform;
+            batch->opacity_ = opacity;
+        }
+    } revert{this, stateSnapshot, transformSnapshot, opacitySnapshot};
     const auto descriptorCount = clipDescriptors_.size();
     const auto layerStackSnapshot = layerOperationStack_;
     for (std::uint32_t i = 0; i < count; ++i) {
@@ -1196,6 +1384,7 @@ bool GpuDrawBatch::Append(const CrimsonDrawCommand* commands, std::uint32_t coun
                 const auto descriptorIndex = static_cast<std::uint32_t>(clipDescriptors_.size());
                 clipDescriptors_.push_back(descriptor);
                 clipStates_.push_back(ClipState{box, descriptorIndex, c.path_point_count});
+                stateStack_.push_back(StateEntry{});
             } else if (c.kind == CRIMSON_DRAW_STATE_CLIP_ELLIPSE) {
                 if (clipDescriptors_.size() >= CRIMSON_DRAW_MAX_COMMANDS) {
                     instances_.resize(begin);
@@ -1210,13 +1399,45 @@ bool GpuDrawBatch::Append(const CrimsonDrawCommand* commands, std::uint32_t coun
                 const auto descriptorIndex = static_cast<std::uint32_t>(clipDescriptors_.size());
                 clipDescriptors_.push_back(descriptor);
                 clipStates_.push_back(ClipState{box, descriptorIndex, 0u});
+                stateStack_.push_back(StateEntry{});
             } else {
                 clipStates_.push_back(ClipState{box});
+                stateStack_.push_back(StateEntry{});
             }
             continue;
         }
+        // 变换与不透明度：压栈后修改当前值，STATE_POP 按条目种类还原。复合顺序与绘制目标一致：
+        // 子变换先作用于几何，因此左乘当前变换；不透明度压栈相乘，嵌套自然叠乘。
+        // Transform and opacity: push, then modify the active value; STATE_POP restores by entry kind. The compose
+        // order matches the drawing target: the child transform acts on geometry first, so it multiplies on the
+        // left of the current one; opacity multiplies on push, so nesting compounds.
+        if (c.kind == CRIMSON_DRAW_STATE_TRANSFORM || c.kind == CRIMSON_DRAW_STATE_OPACITY) {
+            StateEntry entry;
+            if (c.kind == CRIMSON_DRAW_STATE_TRANSFORM) {
+                entry.kind = StateEntry::Kind::Transform;
+                entry.transform = transform_;
+                const Matrix pushed{c.state[0], c.state[1], c.state[2], c.state[3], c.state[4], c.state[5]};
+                transform_ = pushed * transform_;
+            } else {
+                entry.kind = StateEntry::Kind::Opacity;
+                entry.opacity = opacity_;
+                opacity_ *= std::clamp(c.state[0], 0.0f, 1.0f);
+            }
+            stateStack_.push_back(entry);
+            continue;
+        }
         if (c.kind == CRIMSON_DRAW_STATE_POP) {
-            if (!clipStates_.empty()) clipStates_.pop_back();
+            if (!stateStack_.empty()) {
+                const StateEntry entry = stateStack_.back();
+                stateStack_.pop_back();
+                if (entry.kind == StateEntry::Kind::Transform) transform_ = entry.transform;
+                else if (entry.kind == StateEntry::Kind::Opacity) opacity_ = entry.opacity;
+                else if (!clipStates_.empty()) clipStates_.pop_back();
+            } else if (!clipStates_.empty()) {
+                // 兼容旧记录：状态栈为空时仍按原来的规则弹裁剪。
+                // Compatibility with older recordings: an empty state stack still pops a clip, as before.
+                clipStates_.pop_back();
+            }
             continue;
         }
         if (c.kind == CRIMSON_DRAW_LAYER_BEGIN) {
@@ -1276,6 +1497,7 @@ bool GpuDrawBatch::Append(const CrimsonDrawCommand* commands, std::uint32_t coun
                 layerBounds.bottom = (std::min)(layerBounds.bottom, clipStates_.back().bounds.bottom);
             }
             clipStates_.push_back(ClipState{layerBounds});
+            stateStack_.push_back(StateEntry{});
             continue;
         }
         if (c.kind == CRIMSON_DRAW_LAYER_END) {
@@ -1297,6 +1519,9 @@ bool GpuDrawBatch::Append(const CrimsonDrawCommand* commands, std::uint32_t coun
             layerOperations_.push_back(std::move(operation));
             layerOperationStack_.pop_back();
             if (!clipStates_.empty()) clipStates_.pop_back();
+            // 图层压入的裁剪条目与状态栈条目成对出现，图层结束时一起弹出。
+            // The clip entry a layer pushed and its state-stack entry come in pairs, so a layer end pops both.
+            if (!stateStack_.empty() && stateStack_.back().kind == StateEntry::Kind::Clip) stateStack_.pop_back();
             continue;
         }
         // 空裁剪把框内内容全部裁掉：命令本身合法，但没有像素落在框内，因此不产生实例。
@@ -1346,8 +1571,12 @@ bool GpuDrawBatch::Append(const CrimsonDrawCommand* commands, std::uint32_t coun
                 instance.color2[3] = channel(c.color_secondary.a);
             }
         }
+        // 状态在发射之后烘进本条命令的实例：不透明度乘进 alpha，变换改写角点。
+        // The state is baked after emission: opacity multiplies into alpha and the transform rewrites the corners.
+        ApplyState(first);
         ApplyClipState(first);
     }
+    revert.commit = true;
     return true;
 }
 
@@ -1647,6 +1876,28 @@ bool GpuDraw11::Initialize(ID3D11Device* device) {
     raster.CullMode = D3D11_CULL_NONE;
     raster.DepthClipEnable = TRUE;
     if (FAILED(device->CreateRasterizerState(&raster, &ready.raster_))) return false;
+    // 滤镜通行需要的着色器、常量缓冲与镜像采样器；与 D3D12 共用同一份 HLSL 源码，因此两边编译的是同一个程序。
+    // 这些资源此前只在 FilterPass 里被使用、从未创建，D3D11 的滤镜链因此从未真正执行过。
+    // The shaders, constant buffer and mirror sampler the filter passes need, compiled from the same HLSL
+    // source the D3D12 path uses. These were only ever read in FilterPass and never created, so the D3D11
+    // filter chain had never actually run.
+    ComPtr<ID3DBlob> filterVertex, filterPixel;
+    if (!FilterShaders(filterVertex, filterPixel)) return false;
+    if (FAILED(device->CreateVertexShader(filterVertex->GetBufferPointer(), filterVertex->GetBufferSize(),
+                                          nullptr, &ready.filterVs_)) ||
+        FAILED(device->CreatePixelShader(filterPixel->GetBufferPointer(), filterPixel->GetBufferSize(),
+                                         nullptr, &ready.filterPs_))) return false;
+    D3D11_BUFFER_DESC filterBuffer{};
+    filterBuffer.ByteWidth = sizeof(FilterConstants);
+    filterBuffer.Usage = D3D11_USAGE_DEFAULT;
+    filterBuffer.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+    if (FAILED(device->CreateBuffer(&filterBuffer, nullptr, &ready.filterConstants_))) return false;
+    D3D11_SAMPLER_DESC mirror{};
+    mirror.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
+    mirror.AddressU = mirror.AddressV = mirror.AddressW = D3D11_TEXTURE_ADDRESS_MIRROR;
+    mirror.ComparisonFunc = D3D11_COMPARISON_ALWAYS;
+    mirror.MaxLOD = D3D11_FLOAT32_MAX;
+    if (FAILED(device->CreateSamplerState(&mirror, &ready.mirrorSampler_))) return false;
     *this = std::move(ready);
     return true;
 }
@@ -2105,10 +2356,21 @@ bool GpuDraw11::Record(ID3D11DeviceContext* context, ID3D11RenderTargetView* tar
     return true;
 }
 
+// 临时诊断（A 项）：逐个调用打印 HRESULT，找出 Initialize 在 WARP 上失败的步骤，定位后删除。
+// TEMPORARY DIAGNOSTIC (item A): print the HRESULT of each call to name the step that fails under WARP.
+// Deleted once the failing call is named.
+void ProbeInit(const char* call, HRESULT hr) {
+    std::fprintf(stderr, "[GpuDraw12::Initialize] %s -> 0x%08lX\n", call,
+                 static_cast<unsigned long>(hr));
+    std::fflush(stderr);
+}
+
 bool GpuDraw12::Initialize(ID3D12Device* device, DXGI_FORMAT format, unsigned slots) {
     if (!device || !slots || slots > 16 || Ready()) return false;
+    std::fprintf(stderr, "[GpuDraw12::Initialize] format=%d slots=%u\n", int(format), slots);
+    std::fflush(stderr);
     ComPtr<ID3DBlob> vs, ps, signature;
-    if (!DrawShaders(vs, ps)) return false;
+    if (!DrawShaders(vs, ps)) { ProbeInit("DrawShaders", E_FAIL); return false; }
     D3D12_DESCRIPTOR_RANGE range{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 1, 0, 0};
     // 第四个根参数暴露 t2，让像素着色器采样常驻界面图集。
     // The fourth root parameter exposes t2 so the pixel shader can sample the resident UI atlas.
@@ -2136,13 +2398,18 @@ bool GpuDraw12::Initialize(ID3D12Device* device, DXGI_FORMAT format, unsigned sl
     sampler.MaxLOD = D3D12_FLOAT32_MAX;
     sampler.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
     const D3D12_ROOT_SIGNATURE_DESC rootDesc{5, params, 1, &sampler, D3D12_ROOT_SIGNATURE_FLAG_NONE};
-    if (FAILED(D3D12SerializeRootSignature(&rootDesc, D3D_ROOT_SIGNATURE_VERSION_1, &signature, nullptr))) return false;
+    HRESULT probeRootSerialize = D3D12SerializeRootSignature(&rootDesc, D3D_ROOT_SIGNATURE_VERSION_1, &signature,
+                                                             nullptr);
+    ProbeInit("D3D12SerializeRootSignature(main)", probeRootSerialize);
+    if (FAILED(probeRootSerialize)) return false;
 
     GpuDraw12 ready;
     ready.device_ = device;
     ready.targetFormat_ = format;
-    if (FAILED(device->CreateRootSignature(0, signature->GetBufferPointer(), signature->GetBufferSize(),
-                                          IID_PPV_ARGS(&ready.root_)))) return false;
+    HRESULT probeCreateRoot = device->CreateRootSignature(0, signature->GetBufferPointer(),
+                                                          signature->GetBufferSize(), IID_PPV_ARGS(&ready.root_));
+    ProbeInit("CreateRootSignature(main)", probeCreateRoot);
+    if (FAILED(probeCreateRoot)) return false;
     D3D12_GRAPHICS_PIPELINE_STATE_DESC state{};
     state.pRootSignature = ready.root_.Get();
     state.VS = {vs->GetBufferPointer(), vs->GetBufferSize()};
@@ -2184,8 +2451,14 @@ bool GpuDraw12::Initialize(ID3D12Device* device, DXGI_FORMAT format, unsigned sl
         state.BlendState.RenderTarget[0] = {TRUE, FALSE, kModes[i].source, kModes[i].destination,
             D3D12_BLEND_OP_ADD, kModes[i].sourceAlpha, kModes[i].destinationAlpha, D3D12_BLEND_OP_ADD,
             D3D12_LOGIC_OP_NOOP, D3D12_COLOR_WRITE_ENABLE_ALL};
-        if (FAILED(device->CreateGraphicsPipelineState(&state, IID_PPV_ARGS(&ready.blendPipelines_[i]))))
+        const HRESULT probeBlend = device->CreateGraphicsPipelineState(&state,
+                                                                      IID_PPV_ARGS(&ready.blendPipelines_[i]));
+        if (FAILED(probeBlend)) {
+            char label[64];
+            std::snprintf(label, sizeof(label), "CreateGraphicsPipelineState(blend %u)", i);
+            ProbeInit(label, probeBlend);
             return false;
+        }
     }
     // 滤镜根签名：192 字节常量加两张采样纹理，采样器 s0 夹取、s1 镜像，与 D3D11 一一对应。
     // The filter root signature: 192 bytes of constants plus two sampled textures, clamp at s0 and mirror at
@@ -2199,6 +2472,11 @@ bool GpuDraw12::Initialize(ID3D12Device* device, DXGI_FORMAT format, unsigned sl
     filterParams[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
     D3D12_STATIC_SAMPLER_DESC filterSamplers[2]{};
     for (unsigned i = 0; i < 2; ++i) {
+        // 采样器寄存器必须与着色器一致：s0 夹取、s1 镜像；两个采样器都留在默认的 s0 会让根签名序列化以
+        // E_INVALIDARG 失败，整个 Initialize 因此从未成功过。
+        // The sampler registers must match the shader, s0 clamp and s1 mirror; leaving both on the default s0
+        // makes root signature serialization fail with E_INVALIDARG, so Initialize never succeeded at all.
+        filterSamplers[i].ShaderRegister = i;
         filterSamplers[i].Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
         filterSamplers[i].AddressU = filterSamplers[i].AddressV = filterSamplers[i].AddressW =
             i == 0 ? D3D12_TEXTURE_ADDRESS_MODE_CLAMP : D3D12_TEXTURE_ADDRESS_MODE_MIRROR;
@@ -2210,11 +2488,16 @@ bool GpuDraw12::Initialize(ID3D12Device* device, DXGI_FORMAT format, unsigned sl
     const D3D12_ROOT_SIGNATURE_DESC filterRootDesc{2, filterParams, 2, filterSamplers,
         D3D12_ROOT_SIGNATURE_FLAG_NONE};
     ComPtr<ID3DBlob> filterBlob, filterError, filterVs, filterPs;
-    if (FAILED(D3D12SerializeRootSignature(&filterRootDesc, D3D_ROOT_SIGNATURE_VERSION_1, &filterBlob,
-                                          &filterError))) return false;
-    if (FAILED(device->CreateRootSignature(0, filterBlob->GetBufferPointer(), filterBlob->GetBufferSize(),
-                                          IID_PPV_ARGS(&ready.filterRoot_)))) return false;
-    if (!FilterShaders(filterVs, filterPs)) return false;
+    const HRESULT probeFilterSerialize = D3D12SerializeRootSignature(&filterRootDesc, D3D_ROOT_SIGNATURE_VERSION_1,
+                                                                     &filterBlob, &filterError);
+    ProbeInit("D3D12SerializeRootSignature(filter)", probeFilterSerialize);
+    if (FAILED(probeFilterSerialize)) return false;
+    const HRESULT probeFilterRoot = device->CreateRootSignature(0, filterBlob->GetBufferPointer(),
+                                                               filterBlob->GetBufferSize(),
+                                                               IID_PPV_ARGS(&ready.filterRoot_));
+    ProbeInit("CreateRootSignature(filter)", probeFilterRoot);
+    if (FAILED(probeFilterRoot)) return false;
+    if (!FilterShaders(filterVs, filterPs)) { ProbeInit("FilterShaders", E_FAIL); return false; }
     for (unsigned i = 0; i < 2; ++i) {
         D3D12_GRAPHICS_PIPELINE_STATE_DESC filterState{};
         filterState.pRootSignature = ready.filterRoot_.Get();
@@ -2234,22 +2517,39 @@ bool GpuDraw12::Initialize(ID3D12Device* device, DXGI_FORMAT format, unsigned sl
         filterState.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_ALWAYS;
         filterState.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
         filterState.NumRenderTargets = 1;
-        filterState.RTVFormats[0] = targetFormat_;
+        // 取初始化参数而非 targetFormat_ 成员：此时成员仍是默认值 DXGI_FORMAT_UNKNOWN，真实驱动会以
+        // E_INVALIDARG 拒绝这样的 PSO。
+        // Take the initialization parameter rather than the targetFormat_ member: the member is still its
+        // default DXGI_FORMAT_UNKNOWN here and a real driver rejects such a PSO with E_INVALIDARG.
+        filterState.RTVFormats[0] = format;
         filterState.SampleDesc.Count = 1;
-        if (FAILED(device->CreateGraphicsPipelineState(&filterState,
-                                                      IID_PPV_ARGS(&ready.filterPipelines_[i])))) return false;
+        std::fprintf(stderr, "[GpuDraw12::Initialize] filterState.RTVFormats[0]=%d targetFormat_ member=%d "
+                             "parameter=%d\n", int(filterState.RTVFormats[0]), int(targetFormat_), int(format));
+        std::fflush(stderr);
+        const HRESULT probeFilterPso = device->CreateGraphicsPipelineState(
+            &filterState, IID_PPV_ARGS(&ready.filterPipelines_[i]));
+        if (FAILED(probeFilterPso)) {
+            char label[64];
+            std::snprintf(label, sizeof(label), "CreateGraphicsPipelineState(filter %u)", i);
+            ProbeInit(label, probeFilterPso);
+            return false;
+        }
     }
     // 图层资源视图按帧槽与嵌套深度隔离，避免在仍被 GPU 使用的帧槽之间覆盖描述符。
     // Layer SRVs are isolated by frame slot and nesting depth so descriptors are not overwritten while a slot is in flight.
     const D3D12_DESCRIPTOR_HEAP_DESC desc{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
                                          slots * 3 + 1 + slots * CRIMSON_MAX_LAYER_DEPTH * 3,
                                          D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
-    if (FAILED(device->CreateDescriptorHeap(&desc, IID_PPV_ARGS(&ready.descriptors_)))) return false;
+    const HRESULT probeSrvHeap = device->CreateDescriptorHeap(&desc, IID_PPV_ARGS(&ready.descriptors_));
+    ProbeInit("CreateDescriptorHeap(srv)", probeSrvHeap);
+    if (FAILED(probeSrvHeap)) return false;
     ready.descriptorSize_ = device->GetDescriptorHandleIncrementSize(desc.Type);
     const D3D12_DESCRIPTOR_HEAP_DESC rtvDesc{D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
                                              slots * CRIMSON_MAX_LAYER_DEPTH * 3,
                                              D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0};
-    if (FAILED(device->CreateDescriptorHeap(&rtvDesc, IID_PPV_ARGS(&ready.layerRtvs_)))) return false;
+    const HRESULT probeRtvHeap = device->CreateDescriptorHeap(&rtvDesc, IID_PPV_ARGS(&ready.layerRtvs_));
+    ProbeInit("CreateDescriptorHeap(rtv)", probeRtvHeap);
+    if (FAILED(probeRtvHeap)) return false;
     ready.frames_.resize(slots);
     *this = std::move(ready);
     return true;

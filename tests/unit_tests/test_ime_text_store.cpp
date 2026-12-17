@@ -128,7 +128,7 @@ int TestImeTextStore() {
     // check the return value and width on Latin text, then check the candidate text's width only when the stack
     // really resolves a Chinese glyph, so a machine font difference never reads as a regression.
     IME_EXPECT(theme.MeasureValueTextWidthThreadSafe(L"candidate", 1000.0f, measuredWidth) && measuredWidth > 0.0f);
-    if (auto* stack = cmm::FontStackCache::Instance().Get("eng")) {
+    if (const auto stack = cmm::FontStackCache::Instance().Get("eng")) {
         unsigned fontIndex = 0;
         std::uint32_t glyphIndex = 0;
         if (stack->Resolve(0x6D4Bu, fontIndex, glyphIndex))

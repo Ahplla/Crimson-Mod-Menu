@@ -213,9 +213,9 @@ struct PageFixture {
 // 一页的公共命令覆盖报告；每次比较都打印数字，失败时看到的是同一个数。
 // The public coverage report for one page; every comparison prints the numbers, and a failure shows the same ones.
 void ReportCoverage(const char* label, const cmm::gfx::PublicRouteStats& stats, std::size_t instances) {
-    std::printf("[ROUTE] %s: commands=%u shapes=%u clips=%u gaps=%u (bitmap=%u text=%u shape=%u) instances=%zu\n",
-                label, stats.commands, stats.shapes, stats.clips, stats.gaps, stats.gapBitmap, stats.gapText,
-                stats.gapShape, instances);
+    std::printf("[ROUTE] %s: commands=%u shapes=%u images=%u texts=%u clips=%u gaps=%u (bitmap=%u text=%u shape=%u) instances=%zu\n",
+                label, stats.commands, stats.shapes, stats.images, stats.texts, stats.clips, stats.gaps,
+                stats.gapBitmap, stats.gapText, stats.gapShape, instances);
 }
 
 // 一个场景：滚动量不同，裁剪对内容的作用也不同。
@@ -231,6 +231,13 @@ int CheckScenario(const char* label, float scrollOffset) {
     std::vector<Instance> privateInstances;
     std::vector<std::uint8_t> privatePixels;
     PAGE_EXPECT(fixture.Render(fixture.record, privateInstances, privatePixels));
+    // 私有路径不经过提供者，因此这里的计数应为 0；第二段的增量才是登记发生的次数。
+    // The private path never consults the provider, so this count should be zero; the increment in the second pass is
+    // how many registrations actually happened.
+    const auto callsAfterPrivate = cmm::gfx::Surface::ImageProviderCalls();
+    std::printf("[IMAGE] %s: provider calls after private pass=%llu\n", label,
+                (unsigned long long)callsAfterPrivate);
+    const auto callsBeforeRouted = callsAfterPrivate;
 
     // 第二段：图形与裁剪走公共命令，位图与文字仍是缺口，按私有路径发射。
     // Second pass: shapes and clips travel as public commands while bitmaps and text stay gaps on the private path.
@@ -244,20 +251,41 @@ int CheckScenario(const char* label, float scrollOffset) {
     PAGE_EXPECT(stats.commands > 0);
     PAGE_EXPECT(stats.shapes > 0);
     PAGE_EXPECT(stats.clips >= 2);
-    PAGE_EXPECT(stats.gapBitmap > 0);
+    // 位图现在走常驻图像命令，因此断言图像命令真的发出了；仍留在私有路径的位图只报告不硬性要求。
+    // Bitmaps now travel as resident image commands, so assert those commands really went out; bitmaps still on the
+    // private path are reported, not asserted.
+    PAGE_EXPECT(stats.images > 0);
     PAGE_EXPECT(stats.gapText > 0);
 
     std::string why;
     if (!SameInstances(privateInstances, routedInstances, why)) {
-        std::fprintf(stderr, "[FAIL] %s: instance diff (%s)
-", label, why.c_str());
+        std::fprintf(stderr, "[FAIL] %s: instance diff (%s)\n", label, why.c_str());
         return 1;
     }
     const auto routedDiff = ComparePixels(privatePixels, routedPixels);
-    std::printf("[DIFF] %s: shapes+clips public -> %zu of %zu pixels differ, max channel delta %u
-", label,
+    std::printf("[DIFF] %s: shapes+clips public -> %zu of %zu pixels differ, max channel delta %u\n", label,
                 routedDiff.differing, routedDiff.total, routedDiff.maxDelta);
     PAGE_EXPECT(routedDiff.differing == 0 && routedDiff.maxDelta == 0);
+
+    // 提供者调用计数：第一帧登记，第二帧不应再索取像素，实例也应与第一帧逐字节相同。
+    // 这就是“登记一次，之后每帧一条命令”的证据，而不是从批次代码里读出来的断言。
+    // Provider invocation count: the first frame registers, the second must not ask for pixels again and its
+    // instances must match the first frame byte for byte. That is the evidence for "registered once, then one command
+    // per frame" instead of a claim read out of the batch code.
+    const auto callsAfterFirst = cmm::gfx::Surface::ImageProviderCalls();
+    std::vector<Instance> secondFrameInstances;
+    std::vector<std::uint8_t> secondFramePixels;
+    PAGE_EXPECT(fixture.Render(fixture.second, secondFrameInstances, secondFramePixels));
+    const auto callsAfterSecond = cmm::gfx::Surface::ImageProviderCalls();
+    std::string frameWhy;
+    const bool frameSame = SameInstances(routedInstances, secondFrameInstances, frameWhy);
+    std::printf("[IMAGE] %s: provider calls first routed frame=%llu second frame=%llu, instances %zu vs %zu %s\n", label,
+                (unsigned long long)(callsAfterFirst - callsBeforeRouted),
+                (unsigned long long)(callsAfterSecond - callsAfterFirst),
+                routedInstances.size(), secondFrameInstances.size(), frameSame ? "identical" : "differ");
+    if (!frameSame) std::printf("[IMAGE] %s: second frame difference: %s\n", label, frameWhy.c_str());
+    PAGE_EXPECT(callsAfterSecond == callsAfterFirst);
+    PAGE_EXPECT(frameSame);
 
     // 第三段：文字也交给公共文字命令，量出与宿主排版引擎的差；这一段只报告，不改默认。
     // Third pass: text also goes to the public text command so the delta against the host layout engine is measured.
@@ -272,18 +300,14 @@ int CheckScenario(const char* label, float scrollOffset) {
     const auto textDiff = ComparePixels(privatePixels, textPixels);
     std::string textWhy;
     const bool textSame = SameInstances(privateInstances, textInstances, textWhy);
-    std::printf("[TEXT] %s: text public -> %zu of %zu pixels differ, max channel delta %u, instances %s
-", label,
+    std::printf("[TEXT] %s: text public -> %zu of %zu pixels differ, max channel delta %u, instances %s\n", label,
                 textDiff.differing, textDiff.total, textDiff.maxDelta, textSame ? "identical" : "differ");
-    if (!textSame) std::printf("[TEXT] %s: first instance difference: %s
-", label, textWhy.c_str());
+    if (!textSame) std::printf("[TEXT] %s: first instance difference: %s\n", label, textWhy.c_str());
     // 一像素以内才算可以接受；超过就明确记录，并且默认仍然关闭文字公共路径。
     // Within one channel step is the bar; anything above it is recorded and the text route stays off by default.
-    std::printf("[TEXT] %s: verdict %s
-", label, textDiff.maxDelta <= 1 ? "within one pixel step" : "drifts");
+    std::printf("[TEXT] %s: verdict %s\n", label, textDiff.maxDelta <= 1 ? "within one pixel step" : "drifts");
     cmm::gfx::Surface::SetPublicRouteText(false);
-    std::printf("[PASS] PublicPageRoute %s
-", label);
+    std::printf("[PASS] PublicPageRoute %s\n", label);
     return 0;
 }
 
