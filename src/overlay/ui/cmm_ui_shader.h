@@ -3,7 +3,7 @@
 #include "../cmm_overlay_assets.h"
 #include "cmm_ui_theme.h"
 
-#include <d2d1_1.h>
+#include "rendering/cmm_gfx.h"
 #include <algorithm>
 #include <cmath>
 
@@ -33,10 +33,10 @@ struct InkSpreadParams {
 
 // 绘制全屏水墨渐隐背景（MainMenuDimmed + UIMaterialNewInkEffectParameters + OverNoise 颗粒层）
 // Draw the full-screen ink backdrop (MainMenuDimmed + UIMaterialNewInkEffectParameters + OverNoise grain pass)
-inline void DrawInkSpreadBackdrop(ID2D1RenderTarget* dc,
+inline void DrawInkSpreadBackdrop(gfx::Surface* dc,
                                   const UiTheme* theme,
                                   OverlayAssets& assets,
-                                  const D2D1_RECT_F& full,
+                                  const gfx::Rect& full,
                                   float openAlpha,
                                   const InkSpreadParams& ink) {
     if (!dc || !theme) return;
@@ -45,7 +45,7 @@ inline void DrawInkSpreadBackdrop(ID2D1RenderTarget* dc,
 
     // 1. 底层暗灰幕（#151618, opacity: 0.84 * alpha，对齐实机背景 RGB(23,24,26)）
     // 1. Dark base veil (#151618, opacity: 0.84 * alpha, matching live game backdrop RGB(23,24,26))
-    if (auto* baseVeil = theme->BrushByColor(D2D1::ColorF(0x15 / 255.0f, 0x16 / 255.0f, 0x18 / 255.0f, 0.84f * alpha))) {
+    if (auto* baseVeil = theme->BrushByColor(gfx::MakeColor(0x15 / 255.0f, 0x16 / 255.0f, 0x18 / 255.0f, 0.84f * alpha))) {
         dc->FillRectangle(full, baseVeil);
     }
 
@@ -69,21 +69,21 @@ inline void DrawInkSpreadBackdrop(ID2D1RenderTarget* dc,
 
 // [GameCSS] templatecommon.css:1514,1685 与 gamecommon.css:949-960：专用四向噪声按屏幕坐标扣减 4px 金边覆盖率。
 // [GameCSS] templatecommon.css:1514,1685 and gamecommon.css:949-960: subtract dedicated four-way screen noise from 4px gold-border coverage.
-inline void DrawFocusedBorder4Way(ID2D1RenderTarget* dc,
+inline void DrawFocusedBorder4Way(gfx::Surface* dc,
                                   const UiTheme* theme,
                                   OverlayAssets& assets,
-                                  const D2D1_RECT_F& rowBounds,
+                                  const gfx::Rect& rowBounds,
                                   float borderAlpha,
                                   const FourWayMaskParams& params) {
     if (!dc || !theme || borderAlpha <= 0.0f) return;
     if (!assets.DrawFourWayBorder(dc, rowBounds, std::clamp(borderAlpha, 0.0f, 1.0f), params)) {
         // [GameCSS] templatecommon.css:1514：素材或目标失败时保留 4px/#f9d598 焦点提示；此回退不含颗粒。
         // [GameCSS] templatecommon.css:1514: preserve the 4px/#f9d598 focus cue on asset or target failure; this fallback has no grain.
-        if (auto* gold = theme->BrushByColor(D2D1::ColorF(249.0f / 255.0f, 213.0f / 255.0f, 152.0f / 255.0f,
+        if (auto* gold = theme->BrushByColor(gfx::MakeColor(249.0f / 255.0f, 213.0f / 255.0f, 152.0f / 255.0f,
                                                        std::clamp(borderAlpha, 0.0f, 1.0f)))) {
-            const auto center = D2D1::RectF(rowBounds.left + 2.0f, rowBounds.top + 2.0f,
+            const auto center = gfx::MakeRect(rowBounds.left + 2.0f, rowBounds.top + 2.0f,
                                            rowBounds.right - 2.0f, rowBounds.bottom - 2.0f);
-            dc->DrawRoundedRectangle(D2D1::RoundedRect(center, 1.0f, 1.0f), gold, 4.0f);
+            dc->DrawRoundedRectangle(gfx::MakeRoundedRect(center, 1.0f, 1.0f), gold, 4.0f);
         }
     }
 }

@@ -275,7 +275,9 @@ static_assert(CRIMSON_EDITOR_FOCUSED == 8);
 
 // 当前 v1 的 Win64 布局；新增成员追加到表尾并保留既有前缀。
 // Current v1 Win64 layout; append members at the tail and preserve existing prefixes.
-static_assert(sizeof(CrimsonModMenuApiV1) == 1032);
+static_assert(sizeof(CrimsonModMenuApiV1) == 1064);
+static_assert(offsetof(CrimsonModMenuApiV1, submit_draw_commands) == 1032);
+static_assert(offsetof(CrimsonModMenuApiV1, set_draw_layer) == 1056);
 static_assert(offsetof(CrimsonModMenuApiV1, scroll_tab) == 472);
 static_assert(offsetof(CrimsonModMenuApiV1, get_tab_scroll) == 480);
 static_assert(offsetof(CrimsonModMenuApiV1, configure_mod_log) == 488);

@@ -1,7 +1,7 @@
 #pragma once
 
-#include <d2d1_1.h>
-#include <dwrite.h>
+#include "rendering/cmm_gfx.h"
+#include "rendering/cmm_gfx.h"
 #include <windows.h>
 
 #include <cmath>
@@ -136,16 +136,16 @@ namespace Layout {
     // [GameHTML] settingsview.html:35,261 uses overflow-y:scroll; widgets/builtincontroller.thtml:9-10 nests the thumb inside the automatic track.
     // [GameCSS] widgets/builtincontroller.css:6 的轨道 right:0、width:13；cdcommon.css:75 的滑块 right:-2、width:5。
     // [GameCSS] widgets/builtincontroller.css:6 sets track right:0,width:13; cdcommon.css:75 sets thumb right:-2,width:5.
-    inline D2D1_RECT_F SettingsScrollTrack(const D2D1_RECT_F& list) noexcept {
-        return D2D1::RectF(list.right - 13.0f, list.top, list.right, list.bottom);
+    inline gfx::Rect SettingsScrollTrack(const gfx::Rect& list) noexcept {
+        return gfx::MakeRect(list.right - 13.0f, list.top, list.right, list.bottom);
     }
-    inline D2D1_RECT_F SettingsScrollThumb(const D2D1_RECT_F& track, float top, float height) noexcept {
-        return D2D1::RectF(track.right + 2.0f - 5.0f, top, track.right + 2.0f, top + height);
+    inline gfx::Rect SettingsScrollThumb(const gfx::Rect& track, float top, float height) noexcept {
+        return gfx::MakeRect(track.right + 2.0f - 5.0f, top, track.right + 2.0f, top + height);
     }
     // 拾取范围包含轨道及伸出父框的滑块，视觉盒与输入共同使用上述原生几何。
     // The hit area includes the track and protruding thumb; rendering and input share the native geometry above.
-    inline D2D1_RECT_F SettingsScrollHitBounds(const D2D1_RECT_F& track) noexcept {
-        return D2D1::RectF(track.left, track.top, track.right + 2.0f, track.bottom);
+    inline gfx::Rect SettingsScrollHitBounds(const gfx::Rect& track) noexcept {
+        return gfx::MakeRect(track.left, track.top, track.right + 2.0f, track.bottom);
     }
 
     constexpr float kDesignW         = 1920.0f;
@@ -212,7 +212,7 @@ namespace Layout {
 
     // [GameCSS] cdcommon.css:362-371,385-392 按具体键种匹配宽键规则，不能从图集裁剪框比例推导 CSS 尺寸。
     // [GameCSS] cdcommon.css:362-371,385-392 select wide-key rules by key identity, not by the atlas crop aspect ratio.
-    inline BottomKeyguideIconMetrics ComputeBottomKeyguideIconMetrics(bool keyboardAtlas, const D2D1_RECT_F& src) noexcept {
+    inline BottomKeyguideIconMetrics ComputeBottomKeyguideIconMetrics(bool keyboardAtlas, const gfx::Rect& src) noexcept {
         if (keyboardAtlas) {
             constexpr unsigned wideKeys[] = {
                 VK_CONTROL, VK_LCONTROL, VK_RCONTROL, VK_MENU, VK_SHIFT, VK_LSHIFT, VK_RSHIFT,
@@ -241,8 +241,8 @@ namespace Layout {
     }
 } // namespace Layout
 
-// 游戏原生配色与预创建 D2D/DWrite 主题资源（零逐帧分配）
-// Game-native palette and pre-created D2D/DWrite theme resources (zero per-frame allocation)
+// 游戏原生配色与预创建的绘制资源（零逐帧分配）
+// Game-native palette and pre-created drawing resources (zero per-frame allocation)
 class UiTheme {
 
 public:
@@ -254,170 +254,169 @@ public:
 
     // 确保画刷与文本格式就绪（语言切换时重建文本格式）
     // Ensure brushes and text formats are ready (text formats rebuilt on language change)
-    void EnsureResources(ID2D1RenderTarget* dc, IDWriteFactory* dwriteFactory,
-                         HMODULE selfModule, const std::string& langCode);
+    void EnsureResources(gfx::Surface* dc, HMODULE selfModule, const std::string& langCode);
     // 释放全部画刷与文本格式
     // Release all brushes and text formats
     void Release();
 
     // [GameCSS] cdcommon_font.css:10 .font-text-main：后台预览复用原有白色正文与阴影核，使用独立绘图资源。
     // [GameCSS] cdcommon_font.css:10 .font-text-main: background previews reuse the existing white text and shadow kernel with independent drawing resources.
-    static bool DrawIsolatedPreviewText(ID2D1RenderTarget* dc, IDWriteFactory* factory,
-                                       IDWriteTextFormat* format, const std::wstring& text, const D2D1_RECT_F& bounds);
+    static bool DrawIsolatedPreviewText(gfx::Surface* dc, gfx::TextFormat* format,
+                                       const std::wstring& text, const gfx::Rect& bounds);
 
     // 绘制带阴影的文本
     // Draw text with a drop shadow
-    void DrawTextShadowed(ID2D1RenderTarget* dc, const std::wstring& text,
-                          IDWriteTextFormat* fmt, const D2D1_RECT_F& rect, ID2D1Brush* fg) const;
+    void DrawTextShadowed(gfx::Surface* dc, const std::wstring& text,
+                          gfx::TextFormat* fmt, const gfx::Rect& rect, gfx::Brush* fg) const;
 
     // [GameHTML] modalmessage.thtml:1745 输入框引用 font-text-minor-white；只绘制阴影，可复用已有编辑布局。
     // [GameHTML] modalmessage.thtml:1745 inputs use font-text-minor-white; draw only the shadow and optionally reuse an existing edit layout.
-    void DrawTextShadowOnly(ID2D1RenderTarget* dc, const std::wstring& text,
-                            IDWriteTextFormat* fmt, const D2D1_RECT_F& rect,
-                            IDWriteTextLayout* layout = nullptr) const;
+    void DrawTextShadowOnly(gfx::Surface* dc, const std::wstring& text,
+                            gfx::TextFormat* fmt, const gfx::Rect& rect,
+                            gfx::TextLayoutView* layout = nullptr) const;
 
     // [GameHTML] keyguide.thtml:63 继承 font-text-sub-white 的 2px 阴影；shadow3 仅保留旧调用接口兼容性。
     // [GameHTML] keyguide.thtml:63 inherits the 2px shadow from font-text-sub-white; shadow3 only preserves compatibility with existing callers.
-    void DrawTextStroked(ID2D1RenderTarget* dc, const std::wstring& text,
-                         IDWriteTextFormat* fmt, const D2D1_RECT_F& rect,
-                         ID2D1Brush* fg, bool shadow3, float strokeAlpha = 102.0f / 255.0f) const;
+    void DrawTextStroked(gfx::Surface* dc, const std::wstring& text,
+                         gfx::TextFormat* fmt, const gfx::Rect& rect,
+                         gfx::Brush* fg, bool shadow3, float strokeAlpha = 102.0f / 255.0f) const;
     // [GameCSS] templatecommon.css:366 .interaction-keyguide-text：25px 行高、#f6f0f0 正文与 1px 黑色描边。
     // [GameCSS] templatecommon.css:366 .interaction-keyguide-text: 25px line height, #f6f0f0 text and a 1px black stroke.
-    void DrawInteractionKeyguideText(ID2D1RenderTarget* dc, const std::wstring& text,
-                                     const D2D1_RECT_F& rect, bool stroked = true) const;
+    void DrawInteractionKeyguideText(gfx::Surface* dc, const std::wstring& text,
+                                     const gfx::Rect& rect, bool stroked = true) const;
 
     // 测量文本宽度（受 maxWidth 限制）
     // Measure text width (clamped by maxWidth)
     // 缓存排版供绘制、度量和命中共用；返回的引用由调用方 Release。
     // Share cached layouts across drawing, measurement and hit testing; callers Release the returned reference.
-    IDWriteTextLayout* AcquireTextLayout(const std::wstring& text, IDWriteTextFormat* format, float width, float height) const;
+    gfx::TextLayoutView* AcquireTextLayout(const std::wstring& text, gfx::TextFormat* format, float width, float height) const;
 #ifdef CMM_UNIT_TESTS
     struct CacheCounters { uint64_t maskHits=0, maskMisses=0, layoutHits=0, layoutMisses=0, scratchPixels=0, glyphPixels=0; double rasterMs=0, filterMs=0, uploadMs=0; };
     mutable CacheCounters cacheCounters;
 #endif
-    float MeasureTextWidth(const std::wstring& text, IDWriteTextFormat* fmt, float maxWidth = 1000.0f) const;
+    float MeasureTextWidth(const std::wstring& text, gfx::TextFormat* fmt, float maxWidth = 1000.0f) const;
 
     // 绘制水平渐隐线（中心色向两端透明）
     // Draw a horizontal fade line (center color fading to transparent at both ends)
-    void DrawHorizontalFadeLine(ID2D1RenderTarget* dc, float x, float y, float width,
-                                float height, const D2D1_COLOR_F& centerColor) const;
+    void DrawHorizontalFadeLine(gfx::Surface* dc, float x, float y, float width,
+                                float height, const gfx::Color& centerColor) const;
     // 绘制垂直渐隐线（顶色向下透明）
     // Draw a vertical fade line (top color fading downward to transparent)
-    void DrawVerticalFadeLine(ID2D1RenderTarget* dc, float x, float y, float width,
-                              float height, const D2D1_COLOR_F& topColor) const;
+    void DrawVerticalFadeLine(gfx::Surface* dc, float x, float y, float width,
+                              float height, const gfx::Color& topColor) const;
 
 
     // 画刷访问器
     // Brush accessors
     // 金色主色画刷（#f9d598）
     // Primary gold brush (#f9d598)
-    ID2D1SolidColorBrush* Gold() const noexcept          { return m_goldBrush; }
+    gfx::Brush* Gold() const noexcept          { return m_goldBrush; }
     // 黄色强调画刷（#ffd292）
     // Yellow accent brush (#ffd292)
-    ID2D1SolidColorBrush* Yellow() const noexcept        { return m_yellowBrush; }
+    gfx::Brush* Yellow() const noexcept        { return m_yellowBrush; }
     // 页签下划线画刷（#ffd871）
     // Tab underline brush (#ffd871)
-    ID2D1SolidColorBrush* TabUnderline() const noexcept  { return m_tabUnderlineBrush; }
+    gfx::Brush* TabUnderline() const noexcept  { return m_tabUnderlineBrush; }
     // 米色画刷（#ffe7c2）
     // Beige brush (#ffe7c2)
-    ID2D1SolidColorBrush* Beige() const noexcept         { return m_beigeBrush; }
+    gfx::Brush* Beige() const noexcept         { return m_beigeBrush; }
     // 暗金色画刷（#f9d598 45%）
     // Dim gold brush (#f9d598 @ 45%)
-    ID2D1SolidColorBrush* GoldDim() const noexcept       { return m_goldDimBrush; }
+    gfx::Brush* GoldDim() const noexcept       { return m_goldDimBrush; }
     // 聚焦微光底刷（#f9d598 8%）
     // Focus wash brush (#f9d598 @ 8%)
-    ID2D1SolidColorBrush* FocusWash() const noexcept     { return m_focusWashBrush; }
+    gfx::Brush* FocusWash() const noexcept     { return m_focusWashBrush; }
     // 主白色画刷（#f6f0f0）
     // Main white brush (#f6f0f0)
-    ID2D1SolidColorBrush* White() const noexcept         { return m_whiteBrush; }
+    gfx::Brush* White() const noexcept         { return m_whiteBrush; }
     // 柔白画刷（#f6f0f0 70%）
     // Soft white brush (#f6f0f0 @ 70%)
-    ID2D1SolidColorBrush* WhiteSoft() const noexcept     { return m_whiteSoftBrush; }
+    gfx::Brush* WhiteSoft() const noexcept     { return m_whiteSoftBrush; }
     // 柔白画刷别名
     // Soft white brush alias
-    ID2D1SolidColorBrush* WhiteDim() const noexcept      { return m_whiteSoftBrush; }
+    gfx::Brush* WhiteDim() const noexcept      { return m_whiteSoftBrush; }
     // 纯白色画刷（#ffffff）
     // Pure white brush (#ffffff)
-    ID2D1SolidColorBrush* PureWhite() const noexcept     { return m_pureWhiteBrush; }
+    gfx::Brush* PureWhite() const noexcept     { return m_pureWhiteBrush; }
     // 核心阴影画刷（#181818）
     // Core shadow brush (#181818)
-    ID2D1SolidColorBrush* Shadow() const noexcept        { return m_shadowBrush; }
+    gfx::Brush* Shadow() const noexcept        { return m_shadowBrush; }
     // 柔边光晕画刷（#181818）
     // Soft edge halo brush (#181818)
-    ID2D1SolidColorBrush* ShadowSoft() const noexcept    { return m_shadowSoftBrush; }
+    gfx::Brush* ShadowSoft() const noexcept    { return m_shadowSoftBrush; }
     // 描边黑画刷（#000000 45%）
     // Stroke black brush (#000000 @ 45%)
-    ID2D1SolidColorBrush* Stroke() const noexcept        { return m_strokeBrush; }
+    gfx::Brush* Stroke() const noexcept        { return m_strokeBrush; }
     // 次级文本灰画刷（#acacac）
     // Secondary text gray brush (#acacac)
-    ID2D1SolidColorBrush* TextDim() const noexcept       { return m_textDimBrush; }
+    gfx::Brush* TextDim() const noexcept       { return m_textDimBrush; }
     // 圆点灰画刷（#9e9e9e）
     // Dot gray brush (#9e9e9e)
-    ID2D1SolidColorBrush* DotGray() const noexcept       { return m_dotGrayBrush; }
+    gfx::Brush* DotGray() const noexcept       { return m_dotGrayBrush; }
     // 禁用灰画刷（#515151）
     // Disabled gray brush (#515151)
-    ID2D1SolidColorBrush* Disabled() const noexcept      { return m_disabledBrush; }
+    gfx::Brush* Disabled() const noexcept      { return m_disabledBrush; }
     // 全屏暗色背景遮罩画刷（#171717 96%）
     // Full-screen dark backdrop overlay brush (#171717 @ 96%)
-    ID2D1SolidColorBrush* Backdrop() const noexcept      { return m_backdropBrush; }
+    gfx::Brush* Backdrop() const noexcept      { return m_backdropBrush; }
     // 插槽背景画刷（#252423 65%）
     // Slot background brush (#252423 @ 65%)
-    ID2D1SolidColorBrush* SlotBg() const noexcept        { return m_slotBgBrush; }
+    gfx::Brush* SlotBg() const noexcept        { return m_slotBgBrush; }
     // 轨道背景画刷（#1c1b1a 88%）
     // Track background brush (#1c1b1a @ 88%)
-    ID2D1SolidColorBrush* TrackBg() const noexcept       { return m_trackBgBrush; }
+    gfx::Brush* TrackBg() const noexcept       { return m_trackBgBrush; }
     // 装饰线画刷（#f6f0f0 24%）
     // Deco line brush (#f6f0f0 @ 24%)
-    ID2D1SolidColorBrush* DecoLine() const noexcept      { return m_decoLineBrush; }
+    gfx::Brush* DecoLine() const noexcept      { return m_decoLineBrush; }
     // [GameCSS] itemquickslotview2.css:326 #ItemSignalText.cpp-select color #ffd9a8：轮盘聚焦扇区标签色。
     // [GameCSS] itemquickslotview2.css:326 #ItemSignalText.cpp-select color #ffd9a8: the label colour of the focused wheel segment.
-    ID2D1SolidColorBrush* SliceFocus() const noexcept    { return m_sliceFocusBrush; }
+    gfx::Brush* SliceFocus() const noexcept    { return m_sliceFocusBrush; }
     // 滚动条轨道画刷
     // Scrollbar track brush
-    ID2D1SolidColorBrush* ScrollTrack() const noexcept   { return m_scrollTrackBrush; }
+    gfx::Brush* ScrollTrack() const noexcept   { return m_scrollTrackBrush; }
     // 量规边框画刷（#6c6c6c）
     // Gauge border brush (#6c6c6c)
-    ID2D1SolidColorBrush* GaugeBorder() const noexcept   { return m_gaugeBorderBrush; }
+    gfx::Brush* GaugeBorder() const noexcept   { return m_gaugeBorderBrush; }
     // 量规填充画刷（#f3f0e1）
     // Gauge fill brush (#f3f0e1)
-    ID2D1SolidColorBrush* GaugeFill() const noexcept     { return m_gaugeFillBrush; }
+    gfx::Brush* GaugeFill() const noexcept     { return m_gaugeFillBrush; }
     // 量规槽底画刷（#101010）
     // Gauge trough background brush (#101010)
-    ID2D1SolidColorBrush* GaugeBack() const noexcept     { return m_gaugeBackBrush; }
+    gfx::Brush* GaugeBack() const noexcept     { return m_gaugeBackBrush; }
     // 编辑框背景画刷（#353535）
     // Edit box background brush (#353535)
-    ID2D1SolidColorBrush* EditBg() const noexcept        { return m_editBgBrush; }
+    gfx::Brush* EditBg() const noexcept        { return m_editBgBrush; }
     // 编辑框边框画刷（#535353）
     // Edit box border brush (#535353)
-    ID2D1SolidColorBrush* EditBorder() const noexcept    { return m_editBorderBrush; }
+    gfx::Brush* EditBorder() const noexcept    { return m_editBorderBrush; }
     // 编辑框文字画刷（#c8c8c8）
     // Edit box text brush (#c8c8c8)
-    ID2D1SolidColorBrush* EditText() const noexcept      { return m_editTextBrush; }
+    gfx::Brush* EditText() const noexcept      { return m_editTextBrush; }
     // 编辑选区高亮画刷（#f19408 35%）
     // Edit selection highlight brush (#f19408 @ 35%)
-    ID2D1SolidColorBrush* EditSelection() const noexcept { return m_editSelBrush; }
+    gfx::Brush* EditSelection() const noexcept { return m_editSelBrush; }
     // 橙色强调画刷（#f19408）
     // Orange accent brush (#f19408)
-    ID2D1SolidColorBrush* Orange() const noexcept        { return m_orangeBrush; }
+    gfx::Brush* Orange() const noexcept        { return m_orangeBrush; }
     // 只读遮罩画刷（#171717 65%）
     // Read-only dim overlay brush (#171717 @ 65%)
-    ID2D1SolidColorBrush* DimOverlay() const noexcept    { return m_dimOverlayBrush; }
+    gfx::Brush* DimOverlay() const noexcept    { return m_dimOverlayBrush; }
     // 调色板画刷
     // Color swatch brush
-    ID2D1SolidColorBrush* Swatch() const noexcept        { return m_swatchBrush; }
-    ID2D1SolidColorBrush* BorderDark() const noexcept    { return m_borderDarkBrush; }   // 聚焦边框暗金颗粒
+    gfx::Brush* Swatch() const noexcept        { return m_swatchBrush; }
+    gfx::Brush* BorderDark() const noexcept    { return m_borderDarkBrush; }   // 聚焦边框暗金颗粒
                                                                                 // Dark-gold grain of the focused border
-    ID2D1SolidColorBrush* BorderBright() const noexcept  { return m_borderBrightBrush; } // 聚焦边框亮金高光颗粒
+    gfx::Brush* BorderBright() const noexcept  { return m_borderBrightBrush; } // 聚焦边框亮金高光颗粒
                                                                                 // Bright-gold highlight grain of the focused border
-    ID2D1SolidColorBrush* FocusInk() const noexcept      { return m_focusInkBrush; }     // #eed6a6 聚焦水墨光晕
+    gfx::Brush* FocusInk() const noexcept      { return m_focusInkBrush; }     // #eed6a6 聚焦水墨光晕
                                                                                 // #eed6a6 focused ink glow
-    ID2D1SolidColorBrush* HoverDiagTint() const noexcept { return m_hoverDiagTintBrush; }// #f1e9da 悬停斜纹着色
+    gfx::Brush* HoverDiagTint() const noexcept { return m_hoverDiagTintBrush; }// #f1e9da 悬停斜纹着色
                                                                                 // #f1e9da hover diagonal tint
-    ID2D1SolidColorBrush* PureBlack() const noexcept     { return m_pureBlackBrush; }    // #000000 分页点外框
+    gfx::Brush* PureBlack() const noexcept     { return m_pureBlackBrush; }    // #000000 分页点外框
                                                                                 // #000000 outline of the page dot
     // 复用 swatch 调色画刷设置指定颜色（避免逐帧临时分配画刷）
     // Reuse the swatch brush with the given color (avoids per-frame temporary allocations)
-    ID2D1SolidColorBrush* BrushByColor(const D2D1_COLOR_F& color) const noexcept {
+    gfx::Brush* BrushByColor(const gfx::Color& color) const noexcept {
         if (m_swatchBrush) {
             m_swatchBrush->SetColor(color);
             return m_swatchBrush;
@@ -427,177 +426,160 @@ public:
 
     // 底部渐隐渐变画刷（按指定起止 Y 生成）
     // Bottom-fade gradient brush (generated for the given start and end Y)
-    ID2D1LinearGradientBrush* BottomFadeBrush(float startY, float bottomY) const noexcept;
+    gfx::Brush* BottomFadeBrush(float startY, float bottomY) const noexcept;
     // 底部渐隐渐变画刷兼容重载（默认 145px 高渐变带）
     // Bottom-fade gradient brush compatibility overload (defaults to 145px height band)
-    ID2D1LinearGradientBrush* BottomFadeBrush(float bottomY) const noexcept;
+    gfx::Brush* BottomFadeBrush(float bottomY) const noexcept;
 
     // 文本格式访问器
     // Text-format accessors
-    IDWriteFactory*    DWriteFactory() const noexcept      { return m_dwriteFactory; }
-    // 获取 DWrite 工厂别名（兼容性访问）
-    // Get DWrite factory alias (compatibility accessor)
-    IDWriteFactory*    GetDWriteFactory() const noexcept   { return m_dwriteFactory; }
-    IDWriteTextFormat* FormatTab() const noexcept          { return m_formatTab; }
-    IDWriteTextFormat* FormatSection() const noexcept      { return m_formatSection; }
-    IDWriteTextFormat* FormatItem() const noexcept         { return m_formatItem; }
-    IDWriteTextFormat* FormatValue() const noexcept        { return m_formatValue; }
-    IDWriteTextFormat* FormatValueLeft() const noexcept    { return m_formatValueLeft; }
+    gfx::TextFormat* FormatTab() const noexcept          { return m_formatTab; }
+    gfx::TextFormat* FormatSection() const noexcept      { return m_formatSection; }
+    gfx::TextFormat* FormatItem() const noexcept         { return m_formatItem; }
+    gfx::TextFormat* FormatValue() const noexcept        { return m_formatValue; }
+    gfx::TextFormat* FormatValueLeft() const noexcept    { return m_formatValueLeft; }
     // 线程安全检查值字体与 DirectWrite 工厂是否就绪，供窗口线程使用。
     // Thread-safely check whether the value font and DirectWrite factory are ready for window-thread callers.
     bool HasValueFormatThreadSafe() const;
     // 线程安全地按当前值字体测量单行文本宽度，不触碰渲染线程独占的布局缓存。
     // Thread-safely measure single-line text width with the current value font without touching the render-thread layout cache.
     bool MeasureValueTextWidthThreadSafe(const std::wstring& text, float maxWidth, float& outWidth) const;
-    IDWriteTextFormat* FormatTable() const noexcept        { return m_formatTable; }
+    gfx::TextFormat* FormatTable() const noexcept        { return m_formatTable; }
     std::uint64_t TextFormatRevision() const noexcept      { return m_textFormatRevision; }
-    IDWriteTextFormat* FormatDescTitle() const noexcept    { return m_formatDescTitle; }
-    IDWriteTextFormat* FormatDescBody() const noexcept     { return m_formatDescBody; }
-    IDWriteTextFormat* FormatToastShort() const noexcept { return m_formatToastShort; }
-    IDWriteTextFormat* FormatToastPanel() const noexcept { return m_formatToastPanel; }
-    IDWriteTextFormat* FormatToastTitle() const noexcept { return m_formatToastTitle; }
-    IDWriteTextFormat* FormatToastEventTitle() const noexcept { return m_formatToastEventTitle; }
-    IDWriteTextFormat* FormatToastEventBody() const noexcept { return m_formatToastEventBody; }
-    IDWriteTextFormat* FormatChartCaption() const noexcept { return m_formatChartCaption; }
-    IDWriteTextFormat* FormatSmall() const noexcept        { return m_formatSmall; }
-    IDWriteTextFormat* FormatVersion() const noexcept      { return m_formatVersion; }
+    gfx::TextFormat* FormatDescTitle() const noexcept    { return m_formatDescTitle; }
+    gfx::TextFormat* FormatDescBody() const noexcept     { return m_formatDescBody; }
+    gfx::TextFormat* FormatToastShort() const noexcept { return m_formatToastShort; }
+    gfx::TextFormat* FormatToastPanel() const noexcept { return m_formatToastPanel; }
+    gfx::TextFormat* FormatToastTitle() const noexcept { return m_formatToastTitle; }
+    gfx::TextFormat* FormatToastEventTitle() const noexcept { return m_formatToastEventTitle; }
+    gfx::TextFormat* FormatToastEventBody() const noexcept { return m_formatToastEventBody; }
+    gfx::TextFormat* FormatChartCaption() const noexcept { return m_formatChartCaption; }
+    gfx::TextFormat* FormatSmall() const noexcept        { return m_formatSmall; }
+    gfx::TextFormat* FormatVersion() const noexcept      { return m_formatVersion; }
     // [GameCSS] knowledgepanel2.css:174 #KnowledgeInfoDiscriptionText 的 15px 米色正文。
     // [GameCSS] knowledgepanel2.css:174 15px beige body of #KnowledgeInfoDiscriptionText.
-    IDWriteTextFormat* FormatKnowledgeBody() const noexcept { return m_formatKnowledgeBody; }
-    IDWriteTextFormat* FormatKeyguide() const noexcept     { return m_formatKeyguide; }
+    gfx::TextFormat* FormatKnowledgeBody() const noexcept { return m_formatKnowledgeBody; }
+    gfx::TextFormat* FormatKeyguide() const noexcept     { return m_formatKeyguide; }
     // [GameCSS] templatecommon.css:366：交互气泡的 23px 字形盒与 25px 行高。
     // [GameCSS] templatecommon.css:366: 23px glyph box and 25px line height for interaction bubbles.
-    IDWriteTextFormat* FormatInteractionKeyguide() const noexcept { return m_formatInteractionKeyguide; }
-    IDWriteTextFormat* FormatModalTitle() const noexcept   { return m_formatModalTitle; }
-    IDWriteTextFormat* FormatModalBody() const noexcept    { return m_formatModalBody; }
-    IDWriteTextFormat* FormatEdit() const noexcept         { return m_formatEdit; }
-    IDWriteTextFormat* FormatEditMultiline() const noexcept{ return m_formatEditMultiline; }
+    gfx::TextFormat* FormatInteractionKeyguide() const noexcept { return m_formatInteractionKeyguide; }
+    gfx::TextFormat* FormatModalTitle() const noexcept   { return m_formatModalTitle; }
+    gfx::TextFormat* FormatModalBody() const noexcept    { return m_formatModalBody; }
+    gfx::TextFormat* FormatEdit() const noexcept         { return m_formatEdit; }
+    gfx::TextFormat* FormatEditMultiline() const noexcept{ return m_formatEditMultiline; }
 
 private:
-    // [GameCSS] cdcommon_font.css:6-45 text-shadow:2px 2px 1px #181818；缓存原生九点核过滤后的文字阴影。
-    // [GameCSS] cdcommon_font.css:6-45 text-shadow:2px 2px 1px #181818; cache text shadows filtered with the native nine-tap kernel.
-    struct TextShadowCache;
-    mutable TextShadowCache* m_textShadowCache = nullptr;
-    // [GameCSS] templatecommon.css:366 text-stroke:1px #00000066；描边与阴影复用覆盖率表面及有界缓存。
-    // [GameCSS] templatecommon.css:366 text-stroke:1px #00000066; stroke and shadow reuse the coverage surface and bounded cache.
-    bool DrawCachedTextMask(ID2D1RenderTarget* dc, const std::wstring& text,
-                            IDWriteTextFormat* fmt, const D2D1_RECT_F& rect,
-                            IDWriteTextLayout* existingLayout = nullptr,
-                            bool stroke = false, float fillColorAlpha = 1.0f) const;
-    void ReleaseTextShadows();
+    // [GameCSS] cdcommon_font.css:6-45 的阴影与 templatecommon.css:366 的描边由绘制目标按字形覆盖率生成，
+    // 主题不再维护离屏遮罩缓存。
+    // [GameCSS] cdcommon_font.css:6-45 shadows and templatecommon.css:366 strokes are produced by the drawing
+    // target from glyph coverage, so the theme no longer keeps an off-screen mask cache.
 
     // 创建全部纯色/渐变画刷
     // Create all solid/gradient brushes
-    void CreateBrushes(ID2D1RenderTarget* dc);
+    void CreateBrushes(gfx::Surface* dc);
     // 释放全部画刷
     // Release all brushes
     void ReleaseBrushes();
     // 按语言创建文本格式（字体族随游戏内置字体切换）
     // Create text formats for the given language (font family follows the in-game font)
-    void CreateTextFormats(IDWriteFactory* dwriteFactory, const std::string& langCode);
+    void CreateTextFormats(const std::string& langCode);
     // 释放全部文本格式
     // Release all text formats
     void ReleaseTextFormats();
 
-    ID2D1RenderTarget*      m_dc = nullptr;
-    IDWriteFactory*         m_dwriteFactory = nullptr;
-    IDWriteRenderingParams* m_textRenderingParams = nullptr;
+    gfx::Surface*      m_dc = nullptr;
 
-    ID2D1SolidColorBrush* m_goldBrush = nullptr;
-    ID2D1SolidColorBrush* m_yellowBrush = nullptr;
-    ID2D1SolidColorBrush* m_tabUnderlineBrush = nullptr;
-    ID2D1SolidColorBrush* m_beigeBrush = nullptr;
-    ID2D1SolidColorBrush* m_goldDimBrush = nullptr;
-    ID2D1SolidColorBrush* m_focusWashBrush = nullptr;
-    ID2D1SolidColorBrush* m_whiteBrush = nullptr;
-    ID2D1SolidColorBrush* m_whiteSoftBrush = nullptr;
-    ID2D1SolidColorBrush* m_pureWhiteBrush = nullptr;
-    ID2D1SolidColorBrush* m_shadowBrush = nullptr;
-    ID2D1SolidColorBrush* m_shadowSoftBrush = nullptr;
-    ID2D1SolidColorBrush* m_strokeBrush = nullptr;
-    ID2D1SolidColorBrush* m_textDimBrush = nullptr;
-    ID2D1SolidColorBrush* m_dotGrayBrush = nullptr;
-    ID2D1SolidColorBrush* m_disabledBrush = nullptr;
-    ID2D1SolidColorBrush* m_backdropBrush = nullptr;
-    ID2D1SolidColorBrush* m_slotBgBrush = nullptr;
-    ID2D1SolidColorBrush* m_trackBgBrush = nullptr;
-    ID2D1SolidColorBrush* m_decoLineBrush = nullptr;
-    ID2D1SolidColorBrush* m_sliceFocusBrush = nullptr;
-    ID2D1SolidColorBrush* m_scrollTrackBrush = nullptr;
-    ID2D1SolidColorBrush* m_gaugeBorderBrush = nullptr;
-    ID2D1SolidColorBrush* m_gaugeFillBrush = nullptr;
-    ID2D1SolidColorBrush* m_gaugeBackBrush = nullptr;
-    ID2D1SolidColorBrush* m_editBgBrush = nullptr;
-    ID2D1SolidColorBrush* m_editBorderBrush = nullptr;
-    ID2D1SolidColorBrush* m_editTextBrush = nullptr;
-    ID2D1SolidColorBrush* m_editSelBrush = nullptr;
-    ID2D1SolidColorBrush* m_lineBrush = nullptr;
-    ID2D1SolidColorBrush* m_orangeBrush = nullptr;
-    ID2D1SolidColorBrush* m_dimOverlayBrush = nullptr;
-    ID2D1SolidColorBrush* m_swatchBrush = nullptr;
-    ID2D1SolidColorBrush* m_borderDarkBrush = nullptr;
-    ID2D1SolidColorBrush* m_borderBrightBrush = nullptr;
-    ID2D1SolidColorBrush* m_focusInkBrush = nullptr;
-    ID2D1SolidColorBrush* m_hoverDiagTintBrush = nullptr;
-    ID2D1SolidColorBrush* m_pureBlackBrush = nullptr;
+    gfx::Brush* m_goldBrush = nullptr;
+    gfx::Brush* m_yellowBrush = nullptr;
+    gfx::Brush* m_tabUnderlineBrush = nullptr;
+    gfx::Brush* m_beigeBrush = nullptr;
+    gfx::Brush* m_goldDimBrush = nullptr;
+    gfx::Brush* m_focusWashBrush = nullptr;
+    gfx::Brush* m_whiteBrush = nullptr;
+    gfx::Brush* m_whiteSoftBrush = nullptr;
+    gfx::Brush* m_pureWhiteBrush = nullptr;
+    gfx::Brush* m_shadowBrush = nullptr;
+    gfx::Brush* m_shadowSoftBrush = nullptr;
+    gfx::Brush* m_strokeBrush = nullptr;
+    gfx::Brush* m_textDimBrush = nullptr;
+    gfx::Brush* m_dotGrayBrush = nullptr;
+    gfx::Brush* m_disabledBrush = nullptr;
+    gfx::Brush* m_backdropBrush = nullptr;
+    gfx::Brush* m_slotBgBrush = nullptr;
+    gfx::Brush* m_trackBgBrush = nullptr;
+    gfx::Brush* m_decoLineBrush = nullptr;
+    gfx::Brush* m_sliceFocusBrush = nullptr;
+    gfx::Brush* m_scrollTrackBrush = nullptr;
+    gfx::Brush* m_gaugeBorderBrush = nullptr;
+    gfx::Brush* m_gaugeFillBrush = nullptr;
+    gfx::Brush* m_gaugeBackBrush = nullptr;
+    gfx::Brush* m_editBgBrush = nullptr;
+    gfx::Brush* m_editBorderBrush = nullptr;
+    gfx::Brush* m_editTextBrush = nullptr;
+    gfx::Brush* m_editSelBrush = nullptr;
+    gfx::Brush* m_lineBrush = nullptr;
+    gfx::Brush* m_orangeBrush = nullptr;
+    gfx::Brush* m_dimOverlayBrush = nullptr;
+    gfx::Brush* m_swatchBrush = nullptr;
+    gfx::Brush* m_borderDarkBrush = nullptr;
+    gfx::Brush* m_borderBrightBrush = nullptr;
+    gfx::Brush* m_focusInkBrush = nullptr;
+    gfx::Brush* m_hoverDiagTintBrush = nullptr;
+    gfx::Brush* m_pureBlackBrush = nullptr;
 
-    ID2D1LinearGradientBrush* m_bottomFadeBrush = nullptr;
+    gfx::Brush* m_bottomFadeBrush = nullptr;
 
-    IDWriteTextFormat*    m_formatTab = nullptr;
-    IDWriteTextFormat*    m_formatSection = nullptr;
-    IDWriteTextFormat*    m_formatItem = nullptr;
-    IDWriteTextFormat*    m_formatValue = nullptr;
-    IDWriteTextFormat*    m_formatValueLeft = nullptr;
-    IDWriteTextFormat*    m_formatTable = nullptr;
+    gfx::TextFormat*    m_formatTab = nullptr;
+    gfx::TextFormat*    m_formatSection = nullptr;
+    gfx::TextFormat*    m_formatItem = nullptr;
+    gfx::TextFormat*    m_formatValue = nullptr;
+    gfx::TextFormat*    m_formatValueLeft = nullptr;
+    gfx::TextFormat*    m_formatTable = nullptr;
     std::uint64_t        m_textFormatRevision = 0;
-    IDWriteTextFormat*    m_formatDescTitle = nullptr;
-    IDWriteTextFormat*    m_formatDescBody = nullptr;
-    IDWriteTextFormat* m_formatToastShort = nullptr;
-    IDWriteTextFormat* m_formatToastPanel = nullptr;
-    IDWriteTextFormat* m_formatToastTitle = nullptr;
-    IDWriteTextFormat* m_formatToastEventTitle = nullptr;
-    IDWriteTextFormat* m_formatToastEventBody = nullptr;
-    IDWriteTextFormat* m_formatChartCaption = nullptr;
-    IDWriteTextFormat*    m_formatSmall = nullptr;
-    IDWriteTextFormat*    m_formatVersion = nullptr;
-    IDWriteTextFormat*    m_formatKnowledgeBody = nullptr;
-    IDWriteTextFormat*    m_formatKeyguide = nullptr;
+    gfx::TextFormat*    m_formatDescTitle = nullptr;
+    gfx::TextFormat*    m_formatDescBody = nullptr;
+    gfx::TextFormat* m_formatToastShort = nullptr;
+    gfx::TextFormat* m_formatToastPanel = nullptr;
+    gfx::TextFormat* m_formatToastTitle = nullptr;
+    gfx::TextFormat* m_formatToastEventTitle = nullptr;
+    gfx::TextFormat* m_formatToastEventBody = nullptr;
+    gfx::TextFormat* m_formatChartCaption = nullptr;
+    gfx::TextFormat*    m_formatSmall = nullptr;
+    gfx::TextFormat*    m_formatVersion = nullptr;
+    gfx::TextFormat*    m_formatKnowledgeBody = nullptr;
+    gfx::TextFormat*    m_formatKeyguide = nullptr;
     // [GameCSS] templatecommon.css:366：交互提示使用独立的 23px 字形盒，完整保留 25px 行高。
     // [GameCSS] templatecommon.css:366: interaction prompts use a separate 23px glyph box with the full 25px line height.
-    IDWriteTextFormat*    m_formatInteractionKeyguide = nullptr;
-    IDWriteTextFormat*    m_formatModalTitle = nullptr;
-    IDWriteTextFormat*    m_formatModalBody = nullptr;
-    IDWriteTextFormat*    m_formatEdit = nullptr;
-    IDWriteTextFormat*    m_formatEditMultiline = nullptr;
+    gfx::TextFormat*    m_formatInteractionKeyguide = nullptr;
+    gfx::TextFormat*    m_formatModalTitle = nullptr;
+    gfx::TextFormat*    m_formatModalBody = nullptr;
+    gfx::TextFormat*    m_formatEdit = nullptr;
+    gfx::TextFormat*    m_formatEditMultiline = nullptr;
     // 窗口线程与渲染线程共享的值字体快照及互斥锁，防止跨线程释放与缓存竞争。
     // Shared value-font snapshot and mutex for window and render threads to prevent cross-thread release and cache races.
-    mutable std::mutex                             m_valueFormatMutex;
-    Microsoft::WRL::ComPtr<IDWriteFactory>         m_threadSafeDwriteFactory;
-    Microsoft::WRL::ComPtr<IDWriteTextFormat>      m_threadSafeValueLeft;
+    mutable std::mutex     m_valueFormatMutex;
+    gfx::TextFormat*       m_threadSafeValueLeft = nullptr;
 
     // 上次应用的语言与字体（用于检测语言/字体集变化）
     // Last applied language and font (used to detect language/font-collection changes)
     struct LayoutEntry {
         std::wstring text;
-        Microsoft::WRL::ComPtr<IDWriteTextFormat> format;
-        Microsoft::WRL::ComPtr<IDWriteTextLayout> layout;
-        float width, height;
-        DWRITE_TEXT_ALIGNMENT align;
-        DWRITE_PARAGRAPH_ALIGNMENT paragraph;
-        DWRITE_WORD_WRAPPING wrap;
-        bool hasMetrics = false;
-        DWRITE_OVERHANG_METRICS overhang{};
-        DWRITE_TEXT_METRICS metrics{};
+        gfx::TextFormat* format = nullptr;
+        gfx::TextLayoutView* layout = nullptr;
+        float width = 0.0f, height = 0.0f;
+        gfx::TextAlign align = gfx::TextAlign::Leading;
+        gfx::ParagraphAlign paragraph = gfx::ParagraphAlign::Near;
+        gfx::TextWrap wrap = gfx::TextWrap::Wrap;
     };
     // 布局缓存键；text 指向链表节点内的字符串（节点地址稳定）。
     // Layout cache key; text views the string inside the list node (node addresses are stable).
     struct LayoutKey {
         std::wstring_view text;
-        IDWriteTextFormat* format;
+        gfx::TextFormat* format;
         float width, height;
-        DWRITE_TEXT_ALIGNMENT align;
-        DWRITE_PARAGRAPH_ALIGNMENT paragraph;
-        DWRITE_WORD_WRAPPING wrap;
+        gfx::TextAlign align;
+        gfx::ParagraphAlign paragraph;
+        gfx::TextWrap wrap;
         bool operator==(const LayoutKey&) const = default;
     };
     struct LayoutKeyHash { std::size_t operator()(const LayoutKey& key) const noexcept; };
@@ -607,8 +589,10 @@ private:
     mutable std::unordered_map<LayoutKey, std::list<LayoutEntry>::iterator, LayoutKeyHash> m_layoutIndex;
     void ClearLayoutCache() const { m_layoutIndex.clear(); m_layouts.clear(); }
     std::string           m_lastLangCode;
+    // 上次应用的游戏字体修订；变化时重建文本格式。
+    // Game-font revision last applied; text formats rebuild when it changes.
+    std::uint64_t         m_fontRevision = 0;
     std::wstring          m_currentFontFamily;
-    IDWriteFontCollection* m_lastFontCollection = nullptr;
 };
 
 } // namespace cmm::ui

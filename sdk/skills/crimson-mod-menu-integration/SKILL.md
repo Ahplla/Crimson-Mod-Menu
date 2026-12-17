@@ -31,9 +31,9 @@ Open only the references relevant to the task. Paths in the table below are rela
 3. Support standalone fallback when appropriate: if CrimsonModMenu.asi is absent or incompatible and the mod supports standalone mode, fall back cleanly without crashing.
 4. Keep callbacks fast and exception safe: catch all C++ exceptions at the ABI boundary, defer heavy gameplay or disk I O off UI & render callbacks, and drain or stop callbacks before freeing state on shutdown (unregister_mod, never CrimsonModMenu_Shutdown).
 5. Choose the right persistence model: prefer host managed persistence (EnableHostPersistence & GetStoredValue) for new mods; use mod owned INI + set_discard_callback (or crimson::App::OnSaveEntries) only when preserving an existing INI path, comments, or external editing contract.
-6. Verify locally: build changed native code for Windows x64, run [Validate-Integration.ps1](scripts/Validate-Integration.ps1) against the target SDK when negotiation, ABI, or template behavior changes, and verify edited settings, Save, Discard, Reset, and restart persistence in game.
+6. Verify locally: build changed native code for Windows x64, run [Validate-Integration.ps1](scripts/Validate-Integration.ps1) against the target SDK when negotiation, ABI, drawing, or template behavior changes, and verify edited settings, Save, Discard, Reset, and restart persistence in game.
 
-See [Integration Prompt and Probe Usage](references/INSTALLATION.md) for prompt setup and local probe commands.
+The offline probe checks drawing on new hosts, drawing capability discovery on shorter API tables, callable retired slots and callback cleanup. Use a game run to verify actual rendering. See [Integration Prompt and Probe Usage](references/INSTALLATION.md) for prompt setup and local probe commands.
 
 ## Localizing mod settings
 
@@ -42,3 +42,12 @@ Preserve existing translations and fallback text. Use the canonical codes in wik
 When available, use ItemBuilder::LocalizedOptions for complete label lists in the original order. With older headers or custom C callbacks, supply localized constraints.options in get_tab_content. Fall back to the original list if a translation is incomplete.
 
 For a small change, check the affected labels and fallback. A full language sweep is optional and most useful for a migration or a change to shared lookup logic.
+
+
+## Drawing compatibility
+
+Check set_draw_layer and submit_draw_commands before registering a command overlay. Use Client::Text, Client::Submit and the target free TextEditor::Draw overload. Use get_font_info for copied family metadata. Keep text, image memory and styles valid through submission. The retired drawing functions still have addresses and return zero, so check the replacement functions directly. The main crimson_mod_menu.hpp header provides reusable surfaces for prepared images. See [drawing layers](../../../wiki/Overlays.md).
+
+Use crimson::DrawList for batched shapes, curves, text and images. Prepare reusable crimson::Surface images, meshes and filters outside the draw callback. Pass the batch to Client::Submit and keep input buffers alive until it returns. See [drawing, effects and compatibility](../../../wiki/Overlays.md).
+
+For independent plots, set CRIMSON_CHART_SPLIT_SERIES on a chart with up to four series. For independent scales leave both fixed bound flags clear. For percentage panels set both limits explicitly to 0 and 100. Preserve the original series order. Retry with the split flag cleared when supporting older hosts. See [charts](../../../wiki/Charts.md).

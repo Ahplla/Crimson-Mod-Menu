@@ -44,3 +44,5 @@
   * [33. Safety](Safety.md)
   * [34. Versions and Compatibility](Versions.md)
   * [35. API Reference](Reference.md)
+  * [36. Per-Function API Reference](ApiReference.md)
+  * [37. Rendering Backends](Rendering.md)

@@ -71,7 +71,7 @@ int BenchmarkMenuScrolling() {
     MENU_CHECK(SUCCEEDED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED,factory.GetAddressOf())));
     MENU_CHECK(SUCCEEDED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED,__uuidof(IDWriteFactory),reinterpret_cast<IUnknown**>(dwrite.GetAddressOf()))));
     if (const auto gameRoot=std::getenv("CMM_BENCH_GAME_ROOT"))
-        MENU_CHECK(FontLoader::Instance().Initialize(GetModuleHandleW(nullptr),dwrite.Get(),gameRoot));
+        MENU_CHECK(FontLoader::Instance().Initialize(GetModuleHandleW(nullptr),gameRoot));
     for (const UINT height : {1080u,1200u}) {
         D3D11_TEXTURE2D_DESC td{};
         td.Width=1920;td.Height=height;td.MipLevels=td.ArraySize=1;

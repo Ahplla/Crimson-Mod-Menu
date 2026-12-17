@@ -18,8 +18,8 @@ Players download only CrimsonModMenu.asi from [Nexus Mods](https://www.nexusmods
 
 | Integration path | Exact GitHub source files to download | Recommendation |
 | --- | --- | --- |
-| Latest C++ SDK | All five headers from the [include folder on GitHub](https://github.com/dofo7777/Crimson-Mod-Menu/tree/master/include): [crimson_mod_menu.hpp](https://github.com/dofo7777/Crimson-Mod-Menu/blob/master/include/crimson_mod_menu.hpp), [crimson_mod_menu_api.h](https://github.com/dofo7777/Crimson-Mod-Menu/blob/master/include/crimson_mod_menu_api.h), [crimson_mod_menu_api_query.h](https://github.com/dofo7777/Crimson-Mod-Menu/blob/master/include/crimson_mod_menu_api_query.h), [crimson_mod_menu_enable_api.h](https://github.com/dofo7777/Crimson-Mod-Menu/blob/master/include/crimson_mod_menu_enable_api.h), and [crimson_mod_menu_version.h](https://github.com/dofo7777/Crimson-Mod-Menu/blob/master/include/crimson_mod_menu_version.h) | Recommended for all new C++ mods; encapsulates thread safety, memory safety, callback exception containment, teardown barriers, RAII handles, host persistence, logging, and managed hooks |
-| Legacy 1.1.0 C++ SDK | The same five headers from the [include folder on GitHub](https://github.com/dofo7777/Crimson-Mod-Menu/tree/master/include), using crimson::Client and crimson::Mod | Fully supported with zero code changes when upgrading an existing mod |
+| Latest C++ SDK | crimson_mod_menu.hpp, crimson_mod_menu_api.h, crimson_mod_menu_api_query.h, crimson_mod_menu_enable_api.h and crimson_mod_menu_version.h. Drawing helpers are included in crimson_mod_menu.hpp. | Provides typed settings, persistence, callback lifetime management and drawing batches. |
+| Legacy 1.1.0 C++ SDK | crimson::Client and crimson::Mod remain available. | Existing settings and registration remain compatible. Migrate [retired drawing calls](Overlays.md#compatibility). |
 | C API | Four C headers from the [include folder on GitHub](https://github.com/dofo7777/Crimson-Mod-Menu/tree/master/include): [crimson_mod_menu_api.h](https://github.com/dofo7777/Crimson-Mod-Menu/blob/master/include/crimson_mod_menu_api.h), [crimson_mod_menu_api_query.h](https://github.com/dofo7777/Crimson-Mod-Menu/blob/master/include/crimson_mod_menu_api_query.h), [crimson_mod_menu_enable_api.h](https://github.com/dofo7777/Crimson-Mod-Menu/blob/master/include/crimson_mod_menu_enable_api.h), and [crimson_mod_menu_version.h](https://github.com/dofo7777/Crimson-Mod-Menu/blob/master/include/crimson_mod_menu_version.h) | Best for pure C projects or custom FFI bindings |
 | BSX Lua SDK | [crimson_menu.lua](https://github.com/dofo7777/Crimson-Mod-Menu/blob/master/sdk/bsx_lua/crimson_menu.lua) from the [sdk bsx_lua folder on GitHub](https://github.com/dofo7777/Crimson-Mod-Menu/tree/master/sdk/bsx_lua), placed into your script's lib folder | Best for BSX Lua scripts |
 
@@ -83,7 +83,7 @@ Build complete native-style settings pages, keybindings, hotkeys, quick wheel en
 | 18 | [Tooltips](Tooltips.md) | Short hover and focus hints on setting rows, limits, and languages |
 | 19 | [Toasts](Toasts.md) | Mod initiated notifications, styles, timing, and cleanup |
 | 20 | [Dialogs](Dialogs.md) | Confirmation, input, and knowledge popups with result callbacks |
-| 21 | [Charts](Charts.md) | Line, area, and bar charts on settings rows with streamed samples |
+| 21 | [Charts](Charts.md) | Shared charts and up to four independent plots with streamed samples |
 
 ### Part 4: High customization and extensions
 
@@ -93,7 +93,7 @@ Extend beyond standard settings with live updates, custom pages, overlays, typog
 | --- | --- | --- |
 | 22 | [Updates](Updates.md) | Refresh scopes, content replacement, scroll control, and visibility |
 | 23 | [Custom Pages and Rows](Pages.md) | Custom pages, custom rows, input events, and visible items |
-| 24 | [Overlays](Overlays.md) and [Managed files](Managed-Files.md) | Layer registration, ordering, drawing, display context, and per-mod file hosting |
+| 24 | [Overlays](Overlays.md) and [Managed files](Managed-Files.md) | Drawing commands, native layers, reusable images, effects and per mod file hosting |
 | 25 | [Text and Editors](Text.md) | Text drawing, interactive editors, styling, and edit results |
 | 26 | [Fonts](Fonts.md) | Font selection and game font operations |
 | 27 | [Audio](Audio.md) | Native menu sounds, volume, playback operations, and lifetime |

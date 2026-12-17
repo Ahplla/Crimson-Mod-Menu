@@ -1,3 +1,4 @@
+#include "api/cmm_draw_scope.h"
 // Crimson Mod Menu 模组注册中心实现：Mod 注册/注销、页签与设置项的按需懒加载、设置变更分发、自定义页面/自绘行/叠加层生命周期
 // Crimson Mod Menu mod-registry implementation: mod registration, lazy loading of tabs/items, setting-change dispatch, custom page/row/overlay lifecycles
 #include "cmm_control_values.h"
@@ -342,6 +343,12 @@ void SafeInvokeCustomPageExit(void (*fn)(const char*, void*), const char* page_i
 
 // 安全调用叠加层 render_fn
 // Safely invoke an overlay layer's render_fn
+void SafeInvokePresent(CrimsonPresentFn fn, const char* id, const CrimsonPresentFrame* frame, void* user) noexcept {
+    __try { fn(id, frame, user); } __except (EXCEPTION_EXECUTE_HANDLER) {
+        LogError("Present layer failed for %s", id);
+    }
+}
+
 void SafeInvokeOverlayRender(CrimsonModOverlayRenderFn fn, const char* layer_id, const CrimsonOverlayRenderContext* ctx, void* user_data) noexcept {
     if (!fn) return;
     __try { fn(layer_id, ctx, user_data); } __except (EXCEPTION_EXECUTE_HANDLER) {
@@ -2509,6 +2516,7 @@ void ModRegistry::RenderCustomRow(const std::string& mod_id, const std::string& 
             if (m.mod_id == mod_id) { fn = m.on_custom_row_render; ud = m.user_data; callbackModule = m.callbackModule; break; }
         }
     }
+    cmm::api::DrawScope drawScope(ctx.d2d1_render_target);
     if (fn) InvokeModCallback(mod_id, "on_custom_row_render", SafeInvokeCustomRowRender, fn, tab_key.c_str(), item_key.c_str(), &ctx, ud);
 }
 
@@ -2638,6 +2646,7 @@ void ModRegistry::RenderCustomPage(const CrimsonCustomRenderContext& ctx) {
     EnsureCustomPageEntered();
     ActiveCustomPage cp = GetActiveCustomPage();
     if (cp.active && cp.callbacks.on_render) {
+        cmm::api::DrawScope drawScope(ctx.d2d1_render_target);
         InvokeModCallback(cp.mod_id, "custom_page.on_render", SafeInvokeCustomPageRender, cp.callbacks.on_render, cp.page_id.c_str(), &ctx, cp.user_data);
     }
 }
@@ -2720,14 +2729,14 @@ void ModRegistry::InvalidateHostOverlaysTabLocked() {
 // 按字段掩码原子配置，启用状态无需先注册再单独关闭。
 // Configure atomically by field mask so initial enablement needs no separate follow-up call.
 bool ModRegistry::SetOverlayLayer(const std::string& mod_id, const std::string& layer_id, const CrimsonOverlayLayer* layer,
-                                  std::shared_ptr<void> callback_data) {
+                                  std::shared_ptr<void> callback_data, CrimsonPresentFn present) {
     if (mod_id.empty() || layer_id.empty()) return false;
     if (!layer) return UnregisterOverlayLayer(mod_id, layer_id);
     if (!layer->fields || (layer->fields & ~CRIMSON_OVERLAY_ALL) ||
-        ((layer->fields & CRIMSON_OVERLAY_CONTENT) && !layer->on_render)) return false;
+        ((layer->fields & CRIMSON_OVERLAY_CONTENT) && !layer->on_render && !present)) return false;
     const bool update_callback = (layer->fields & CRIMSON_OVERLAY_CONTENT) != 0;
     auto callback_active = update_callback ? std::make_shared<std::atomic<bool>>(true) : nullptr;
-    auto module = update_callback ? RetainCallbackModule(layer->on_render) : nullptr;
+    auto module = present ? RetainCallbackModule(present) : update_callback ? RetainCallbackModule(layer->on_render) : nullptr;
     std::shared_ptr<void> retired_module, retired_data;
     std::lock_guard<std::mutex> lock(m_mutex);
     if (std::none_of(m_mods.begin(), m_mods.end(), [&](const auto& m) { return m.mod_id == mod_id; })) return false;
@@ -2744,6 +2753,7 @@ bool ModRegistry::SetOverlayLayer(const std::string& mod_id, const std::string& 
         retired_data = std::exchange(it->callbackData, std::move(callback_data));
         it->callbackActive = std::move(callback_active);
         it->render_fn = layer->on_render;
+        it->present = present;
         it->user_data = layer->user_data;
     }
     if (layer->fields & CRIMSON_OVERLAY_ORDER) it->z_order = layer->z_order;
@@ -2879,6 +2889,31 @@ std::vector<RegisteredOverlayLayer> ModRegistry::GetOverlayLayersSnapshot() cons
 
 // 是否存在已启用且带渲染回调的叠加层（用于决定是否渲染叠加层）
 // Whether any enabled layer with a render callback exists (decides whether overlays are rendered)
+bool ModRegistry::HasPresentLayers() const {
+    std::lock_guard lock(m_mutex);
+    return std::any_of(m_overlay_layers.begin(), m_overlay_layers.end(), [](const auto& l) { return l.present != nullptr; });
+}
+
+void ModRegistry::RenderPresentLayers(const CrimsonPresentFrame& frame) {
+    auto layers = GetOverlayLayersSnapshot();
+    {
+        std::lock_guard lock(m_mutex);
+        std::erase_if(layers, [&](const auto& l) {
+            return !l.present || (!frame.before_resize && (!l.enabled || ModDisabledLocked(l.mod_id)));
+        });
+    }
+    for (const auto& l : layers) {
+        if (l.callbackActive && !l.callbackActive->load(std::memory_order_acquire)) continue;
+        LARGE_INTEGER start{}, end{}, frequency{};
+        const bool measure = !frame.before_resize && Diagnostics::Instance().Enabled() &&
+                             QueryPerformanceFrequency(&frequency) && QueryPerformanceCounter(&start);
+        InvokeModCallback(l.mod_id, "overlay.present", SafeInvokePresent, l.present, l.layer_id.c_str(), &frame, l.user_data);
+        if (measure && QueryPerformanceCounter(&end))
+            Diagnostics::Instance().RecordOverlayCallback(l.mod_id.c_str(), l.layer_id.c_str(),
+                end.QuadPart - start.QuadPart, frequency.QuadPart);
+    }
+}
+
 bool ModRegistry::HasEnabledOverlayLayers() const {
     std::lock_guard<std::mutex> lock(m_mutex);
     for (const auto& l : m_overlay_layers) {
@@ -2899,6 +2934,12 @@ void ModRegistry::RenderOverlayLayers(const CrimsonOverlayRenderContext& ctx) {
             return !l.enabled || !l.render_fn || ModDisabledLocked(l.mod_id);
         });
     }
+    // 命令层只接收元数据，旧图形指针仅在内部作用域使用。
+    // Command layers receive metadata. Legacy graphics pointers stay within the internal draw scope.
+    auto frame = ctx;
+    frame.d2d1_render_target = nullptr;
+    frame.dwrite_factory = nullptr;
+    frame.font_collection = nullptr;
     LARGE_INTEGER qpcFrequency{};
     const bool measure = Diagnostics::Instance().Enabled() && QueryPerformanceFrequency(&qpcFrequency) != 0 &&
                          qpcFrequency.QuadPart > 0;
@@ -2910,7 +2951,8 @@ void ModRegistry::RenderOverlayLayers(const CrimsonOverlayRenderContext& ctx) {
         // Read the clock only while diagnostics are enabled so a disabled run adds no render-loop cost
         LARGE_INTEGER started{};
         if (measure) QueryPerformanceCounter(&started);
-        InvokeModCallback(l.mod_id, "overlay.on_render", SafeInvokeOverlayRender, l.render_fn, l.layer_id.c_str(), &ctx, l.user_data);
+        cmm::api::DrawScope drawScope(ctx.d2d1_render_target);
+        InvokeModCallback(l.mod_id, "overlay.on_render", SafeInvokeOverlayRender, l.render_fn, l.layer_id.c_str(), &frame, l.user_data);
         if (measure) {
             LARGE_INTEGER finished{};
             QueryPerformanceCounter(&finished);

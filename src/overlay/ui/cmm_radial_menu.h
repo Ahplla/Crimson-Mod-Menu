@@ -5,8 +5,8 @@
 #include "../cmm_overlay_input.h"
 #include "../../mod_discovery/cmm_registry.h"
 
-#include <d2d1_1.h>
-#include <dwrite.h>
+#include "rendering/cmm_gfx.h"
+#include "rendering/cmm_gfx.h"
 #include <windows.h>
 #include <wrl/client.h>
 
@@ -87,9 +87,9 @@ public:
     static constexpr float kCursorPointSize = 12.0f;
     static constexpr float kCursorTipSize = 25.0f;
     struct CursorGeometry {
-        D2D1_RECT_F line;
-        D2D1_RECT_F point;
-        D2D1_RECT_F tip;
+        gfx::Rect line;
+        gfx::Rect point;
+        gfx::Rect tip;
     };
     // [GameHTML] itemquickslotview2.html:123-135；itemquickslotview2.css:383-395：快速轮盘专属的 170px 紧凑提示区。
     // [GameHTML] itemquickslotview2.html:123-135; itemquickslotview2.css:383-395: the wheel's native 170px compact guide area.
@@ -196,7 +196,7 @@ public:
     // 推进一帧状态机；返回 false 表示淡出已结束、轮盘不再可见。
     // Advance the state machine by one frame; returns false once the fade-out finished and the radial is hidden.
     bool Update(const RadialInput& input, const std::string& lang, const ViewportMetrics& vp, ULONGLONG now);
-    void Render(ID2D1RenderTarget* dc, const UiTheme& theme, IDWriteFactory* dwrite, const ViewportMetrics& vp,
+    void Render(gfx::Surface* dc, const UiTheme& theme, const ViewportMetrics& vp,
                 const std::string& lang, ULONGLONG now);
     void ReleaseResources();
 
@@ -233,10 +233,10 @@ private:
     void Dispatch(OverlayAction action, const std::string& lang, ULONGLONG now);
     void ResetPointer() noexcept;
     std::string SliceIdentity(int index) const;
-    void EnsureFormats(IDWriteFactory* dwrite, const std::string& lang);
-    std::wstring Ellipsize(const UiTheme& theme, const std::string& text, IDWriteTextFormat* format, float maxWidth);
-    std::wstring WrapTwoLines(IDWriteFactory* dwrite, const std::string& text, IDWriteTextFormat* format, float maxWidth);
-    std::wstring WrapMaxLines(IDWriteFactory* dwrite, const std::string& text, IDWriteTextFormat* format, float maxWidth,
+    void EnsureFormats(const std::string& lang);
+    std::wstring Ellipsize(const UiTheme& theme, const std::string& text, gfx::TextFormat* format, float maxWidth);
+    std::wstring WrapTwoLines(const UiTheme& theme, const std::string& text, gfx::TextFormat* format, float maxWidth);
+    std::wstring WrapMaxLines(const UiTheme& theme, const std::string& text, gfx::TextFormat* format, float maxWidth,
                               std::uint32_t maxLines, const wchar_t* ellipsis);
     // 方向到已占用的格：空格与死区返回 -1。
     // Direction to an occupied slot: empty slots and the deadzone return -1.
@@ -299,23 +299,22 @@ private:
 
     // 绘制资源：文字格式按语言与字体缓存。
     // Render resources: text formats cached per language and font.
-    Microsoft::WRL::ComPtr<IDWriteTextFormat> m_fmtTitle;
-    Microsoft::WRL::ComPtr<IDWriteTextFormat> m_fmtTitleWrap;
-    Microsoft::WRL::ComPtr<IDWriteTextFormat> m_fmtTitleBottom;
-    Microsoft::WRL::ComPtr<IDWriteTextFormat> m_fmtValue;
-    Microsoft::WRL::ComPtr<IDWriteTextFormat> m_fmtCenterTitle;
-    Microsoft::WRL::ComPtr<IDWriteTextFormat> m_fmtCenterBody;
-    Microsoft::WRL::ComPtr<IDWriteTextFormat> m_fmtHeader;
+    Microsoft::WRL::ComPtr<gfx::TextFormat> m_fmtTitle;
+    Microsoft::WRL::ComPtr<gfx::TextFormat> m_fmtTitleWrap;
+    Microsoft::WRL::ComPtr<gfx::TextFormat> m_fmtTitleBottom;
+    Microsoft::WRL::ComPtr<gfx::TextFormat> m_fmtValue;
+    Microsoft::WRL::ComPtr<gfx::TextFormat> m_fmtCenterTitle;
+    Microsoft::WRL::ComPtr<gfx::TextFormat> m_fmtCenterBody;
+    Microsoft::WRL::ComPtr<gfx::TextFormat> m_fmtHeader;
     std::string m_fmtLang;
     std::wstring m_fmtFamily;
-    IDWriteFontCollection* m_fmtCollection = nullptr;
     std::unordered_map<std::wstring, std::wstring> m_ellipsized;
     struct CachedIcon {
         std::shared_ptr<const ItemIcon> source;
-        Microsoft::WRL::ComPtr<ID2D1Bitmap> bitmap;
+        Microsoft::WRL::ComPtr<gfx::Bitmap> bitmap;
     };
     std::unordered_map<const ItemIcon*, CachedIcon> m_icons;
-    ID2D1RenderTarget* m_iconTarget = nullptr;
+    gfx::Surface* m_iconTarget = nullptr;
 };
 
 } // namespace cmm::ui

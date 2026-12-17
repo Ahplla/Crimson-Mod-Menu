@@ -48,6 +48,8 @@ add_executable(cmm_unit_tests
     test_rebuild_cost.cpp
     test_control_refinements.cpp
     test_chart_control.cpp
+    test_text_layout.cpp
+    test_gfx_surface.cpp
     test_diagnostics.cpp
     test_thread_dump.cpp
     test_support_package.cpp
@@ -91,6 +93,7 @@ add_executable(cmm_unit_tests
     ${CMAKE_SOURCE_DIR}/src/bridge/cmm_i18n.cpp
     ${CMAKE_SOURCE_DIR}/src/overlay/cmm_overlay_assets.cpp
     ${CMAKE_SOURCE_DIR}/src/overlay/cmm_font_loader.cpp
+    ${CMAKE_SOURCE_DIR}/src/overlay/cmm_font_stack.cpp
     ${CMAKE_SOURCE_DIR}/src/overlay/cmm_system_fonts.cpp
     ${CMAKE_SOURCE_DIR}/src/overlay/cmm_overlay_input.cpp
     ${CMAKE_SOURCE_DIR}/src/overlay/cmm_tsf_ime.cpp
@@ -114,6 +117,9 @@ add_executable(cmm_unit_tests
     ${CMAKE_SOURCE_DIR}/src/overlay/ui/cmm_text_editor_api.cpp
     ${CMAKE_SOURCE_DIR}/src/overlay/cmm_overlay_renderer.cpp
     ${CMAKE_SOURCE_DIR}/src/overlay/cmm_overlay.cpp
+    ${CMAKE_SOURCE_DIR}/src/rendering/cmm_gfx.cpp
+    ${CMAKE_SOURCE_DIR}/src/rendering/cmm_gpu_draw.cpp
+    ${CMAKE_SOURCE_DIR}/src/rendering/cmm_native_composition.cpp
     ${CMAKE_SOURCE_DIR}/src/overlay/cmm_dcomp_device.cpp
     ${CMAKE_SOURCE_DIR}/src/overlay/cmm_dcomp_render_target.cpp
     ${CMAKE_SOURCE_DIR}/src/resources/cmm_resources.rc
@@ -135,6 +141,7 @@ target_include_directories(cmm_unit_tests PRIVATE
 # 链接与宿主相同的系统库
 # Link the same system libraries as the host
 target_link_libraries(cmm_unit_tests PRIVATE
+    cmm_native_text
     dbghelp
     cmm_miniz
     cmm_libwebpdecoder

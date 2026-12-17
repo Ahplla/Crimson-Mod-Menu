@@ -1,5 +1,12 @@
 #pragma once
 #include "crimson_mod_menu_api.h"
+#if defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable: 4996)
+#elif defined(__GNUC__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+#endif
 // 兼容旧导出声明；当前 C++ 操作全部使用连接的统一函数表。
 // Preserve legacy declarations; current C++ operations all use the connected unified table.
 #include "crimson_mod_menu_enable_api.h"
@@ -8,6 +15,8 @@
 #include <windows.h>
 #include <unknwn.h>
 #include <xinput.h>
+#include <algorithm>
+#include <array>
 #include <atomic>
 #include <charconv>
 #include <chrono>
@@ -22,12 +31,352 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <unordered_map>
 #include <vector>
+#include <type_traits>
 
 namespace crimson {
+
+// 批量绘制与离屏图像辅助工具。
+// Drawing batches and offscreen image helpers.
+enum class Blend { Clear, Src, Dst, SrcOver, DstOver, SrcIn, DstIn, SrcOut, DstOut,
+                   SrcAtop, DstAtop, Xor, Multiply, Screen, Add };
+enum class Gradient { Linear, Radial, Conic };
+struct Point { float x, y; };
+struct Vertex {
+    Point position;
+    CrimsonColorRGBA color{255,255,255,255};
+    Point uv{};
+};
+enum class Tile { Clamp, Repeat, Mirror };
+
+// 离屏图像持有预乘 BGRA 像素，可在工作线程预计算并在绘制时借用。
+// An offscreen image owns premultiplied BGRA pixels. Prepare it on a worker and borrow it during drawing.
+class Surface {
+    using Pixel = std::array<float, 4>;
+    int w_, h_;
+    std::vector<uint8_t> bytes_;
+    static float Unit(float x) { return x > 0 ? (std::min)(x, 1.f) : 0.f; }
+    static Pixel Color(CrimsonColorRGBA c) {
+        const float a = c.a / 255.f;
+        return {c.b * a / 255.f, c.g * a / 255.f, c.r * a / 255.f, a};
+    }
+    Pixel Read(int x, int y) const {
+        if (x < 0 || y < 0 || x >= w_ || y >= h_) return {};
+        const auto* p = bytes_.data() + 4 * (y * w_ + x);
+        return {p[0] / 255.f, p[1] / 255.f, p[2] / 255.f, p[3] / 255.f};
+    }
+    void Put(int x, int y, Pixel p) {
+        auto* dst = bytes_.data() + 4 * (y * w_ + x);
+        for (int i = 0; i < 4; ++i) dst[i] = uint8_t(Unit((std::min)(p[i], p[3])) * 255.f + .5f);
+    }
+    static Pixel Composite(Pixel s, Pixel d, Blend mode) {
+        const float a = s[3], b = d[3];
+        float fs = 1, fd = 1-a;
+        switch (mode) {
+        case Blend::Clear: return {};
+        case Blend::Src: return s;
+        case Blend::Dst: return d;
+        case Blend::SrcOver: break;
+        case Blend::DstOver: fs=1-b; fd=1; break;
+        case Blend::SrcIn: fs=b; fd=0; break;
+        case Blend::DstIn: fs=0; fd=a; break;
+        case Blend::SrcOut: fs=1-b; fd=0; break;
+        case Blend::DstOut: fs=0; fd=1-a; break;
+        case Blend::SrcAtop: fs=b; fd=1-a; break;
+        case Blend::DstAtop: fs=1-b; fd=a; break;
+        case Blend::Xor: fs=1-b; fd=1-a; break;
+        case Blend::Add: fd=1; break;
+        case Blend::Multiply:
+        case Blend::Screen:
+            for (int i=0; i<3; ++i)
+                s[i] = mode == Blend::Multiply ? s[i]*(1-b) + d[i]*(1-a) + s[i]*d[i]
+                                             : s[i]+d[i]-s[i]*d[i];
+            s[3] = a+b-a*b;
+            return s;
+        }
+        for (int i=0; i<4; ++i) s[i] = s[i]*fs+d[i]*fd;
+        return s;
+    }
+    static float Wrap(float t, Tile mode) {
+        if (mode == Tile::Clamp) return Unit(t);
+        if (mode == Tile::Repeat) return t-std::floor(t);
+        return 1-std::abs(t-2*std::floor(t*.5f)-1);
+    }
+public:
+    Surface(int width, int height) : w_(width), h_(height) {
+        if (width <= 0 || height <= 0 || int64_t(width)*height > 16777216)
+            throw std::invalid_argument("Invalid surface dimensions");
+        bytes_.resize(size_t(w_)*h_*4);
+    }
+    int Width() const { return w_; }
+    int Height() const { return h_; }
+    uint8_t* Data() { return bytes_.data(); }
+    const uint8_t* Data() const { return bytes_.data(); }
+    CrimsonDrawCommand Image(float x, float y, float width, float height) const & {
+        CrimsonDrawCommand c{};
+        c.kind=CRIMSON_DRAW_BGRA; c.left=x; c.top=y; c.right=x+width; c.bottom=y+height;
+        c.pixels=Data(); c.pixel_width=w_; c.pixel_height=h_; c.stride=4*w_;
+        c.byte_count=static_cast<uint32_t>(bytes_.size());
+        return c;
+    }
+    CrimsonDrawCommand Image(float, float, float, float) const && = delete;
+    void Clear(CrimsonColorRGBA color = {}) {
+        const auto p = Color(color);
+        for (int y=0; y<h_; ++y) for (int x=0; x<w_; ++x) Put(x,y,p);
+    }
+    void Layer(const Surface& source, int left=0, int top=0, Blend mode=Blend::SrcOver, float opacity=1) {
+        if (&source == this) { Layer(Surface(source), left, top, mode, opacity); return; }
+        for (int y=(std::max)(0,top); y<h_ && int64_t(y)-top<source.h_; ++y)
+            for (int x=(std::max)(0,left); x<w_ && int64_t(x)-left<source.w_; ++x) {
+                auto p=source.Read(x-left,y-top);
+                for (auto& v:p) v*=Unit(opacity);
+                Put(x,y,Composite(p,Read(x,y),mode));
+            }
+    }
+    // 在像素中心按重心坐标插值，采用左上边规则，避免共享边重复混合。
+    // Interpolate at pixel centers with the top-left rule to avoid double blending shared edges.
+    bool Mesh(const Vertex* vertices, size_t count, const uint32_t* indices, size_t indexCount,
+              const Surface* texture=nullptr, Blend mode=Blend::SrcOver) {
+        if (!vertices || !indices || !indexCount || indexCount%3) return false;
+        for (size_t i=0; i<indexCount; ++i) {
+            if (indices[i]>=count) return false;
+            const auto& v=vertices[indices[i]];
+            if (!std::isfinite(v.position.x) || !std::isfinite(v.position.y) ||
+                !std::isfinite(v.uv.x) || !std::isfinite(v.uv.y)) return false;
+        }
+        if (texture==this) {
+            const Surface copy(*this);
+            return Mesh(vertices,count,indices,indexCount,&copy,mode);
+        }
+        const auto edge=[](Point a,Point b,double x,double y) {
+            return (double(b.x)-a.x)*(y-a.y)-(double(b.y)-a.y)*(x-a.x);
+        };
+        const auto inside=[](Point a,Point b,double v) {
+            return v>0 || (v==0 && (b.y<a.y || (a.y==b.y && b.x>a.x)));
+        };
+        for (size_t n=0; n<indexCount; n+=3) {
+            Vertex a=vertices[indices[n]], b=vertices[indices[n+1]], c=vertices[indices[n+2]];
+            double area=edge(a.position,b.position,c.position.x,c.position.y);
+            if (area==0) continue;
+            if (area<0) { std::swap(b,c); area=-area; }
+            const Point p=a.position,q=b.position,r=c.position;
+            const auto ca=Color(a.color),cb=Color(b.color),cc=Color(c.color);
+            const int x0=int(std::clamp((std::min)({p.x,q.x,r.x}),0.f,float(w_)));
+            const int y0=int(std::clamp((std::min)({p.y,q.y,r.y}),0.f,float(h_)));
+            const int x1=int(std::ceil(std::clamp((std::max)({p.x,q.x,r.x}),0.f,float(w_))));
+            const int y1=int(std::ceil(std::clamp((std::max)({p.y,q.y,r.y}),0.f,float(h_))));
+            for (int y=y0; y<y1; ++y) for (int x=x0; x<x1; ++x) {
+                const double u=edge(q,r,x+.5,y+.5),v=edge(r,p,x+.5,y+.5),w=edge(p,q,x+.5,y+.5);
+                if (!inside(q,r,u) || !inside(r,p,v) || !inside(p,q,w)) continue;
+                const auto mix=[&](float s,float t,float z){ return float((s*u+t*v+z*w)/area); };
+                Pixel value{};
+                for (int k=0;k<4;++k) value[k]=mix(ca[k],cb[k],cc[k]);
+                if (texture) {
+                    const int tx=(std::min)(texture->w_-1,int(Unit(mix(a.uv.x,b.uv.x,c.uv.x))*float(texture->w_)));
+                    const int ty=(std::min)(texture->h_-1,int(Unit(mix(a.uv.y,b.uv.y,c.uv.y))*float(texture->h_)));
+                    const auto sample=texture->Read(tx,ty);
+                    for (int k=0;k<4;++k) value[k]*=sample[k];
+                }
+                Put(x,y,Composite(value,Read(x,y),mode));
+            }
+        }
+        return true;
+    }
+    void Pattern(const Surface& tile, Tile mode=Tile::Repeat) {
+        for (int y=0; y<h_; ++y) for (int x=0; x<w_; ++x) {
+            const int u=(std::min)(tile.w_-1,int(Wrap((float(x)+.5f)/float(tile.w_),mode)*float(tile.w_)));
+            const int v=(std::min)(tile.h_-1,int(Wrap((float(y)+.5f)/float(tile.h_),mode)*float(tile.h_)));
+            Put(x,y,tile.Read(u,v));
+        }
+    }
+    // 起点与终点定义方向或半径。描边宽度为零时填充整个圆角框。
+    // Endpoints specify direction or radius. A zero stroke fills the entire rounded box.
+    void GradientRect(Gradient kind, CrimsonColorRGBA start, CrimsonColorRGBA end,
+                      float x0, float y0, float x1, float y1, float radius=0, float stroke=0,
+                      Tile mode=Tile::Clamp) {
+        const float dx=x1-x0, dy=y1-y0, len=std::hypot(dx,dy);
+        if (!std::isfinite(len) || len<=0) throw std::invalid_argument("Invalid gradient axis");
+        const float hw=float(w_)*.5f, hh=float(h_)*.5f;
+        radius=std::clamp(radius,0.f,(std::min)(hw,hh));
+        const auto a=Color(start), b=Color(end);
+        const float angle=std::atan2(dy,dx);
+        for (int y=0; y<h_; ++y) for (int x=0; x<w_; ++x) {
+            const float px=float(x)+.5f, py=float(y)+.5f;
+            const float qx=std::abs(px-hw)-hw+radius, qy=std::abs(py-hh)-hh+radius;
+            const float distance=std::hypot((std::max)(qx,0.f),(std::max)(qy,0.f))+
+                (std::min)((std::max)(qx,qy),0.f)-radius;
+            const float coverage=Unit(.5f-distance)*(stroke>0 ? Unit(.5f+distance+stroke) : 1.f);
+            float t=((px-x0)*dx+(py-y0)*dy)/(len*len);
+            if (kind==Gradient::Radial) t=std::hypot(px-x0,py-y0)/len;
+            if (kind==Gradient::Conic) t=Wrap((std::atan2(py-y0,px-x0)-angle)/6.283185307f,Tile::Repeat);
+            t=Wrap(t,mode);
+            Pixel p{};
+            for (int i=0; i<4; ++i) p[i]=(a[i]+(b[i]-a[i])*t)*coverage;
+            Put(x,y,Composite(p,Read(x,y),Blend::SrcOver));
+        }
+    }
+    void GaussianBlur(float sigma) {
+        if (!std::isfinite(sigma) || sigma<0 || sigma>64) throw std::invalid_argument("Invalid blur sigma");
+        if (sigma<.01f) return;
+        const int r=int(std::ceil(3*sigma));
+        std::vector<float> weights(2*r+1);
+        float total=0;
+        for (int i=-r; i<=r; ++i) total+=(weights[i+r]=std::exp(-float(i*i)/(2*sigma*sigma)));
+        for (auto& weight:weights) weight/=total;
+        Surface tmp(w_,h_);
+        for (int pass=0; pass<2; ++pass) {
+            for (int y=0; y<h_; ++y) for (int x=0; x<w_; ++x) {
+                Pixel p{};
+                for (int i=-r; i<=r; ++i) {
+                    const auto sample=Read(std::clamp(x+(pass?0:i),0,w_-1),std::clamp(y+(pass?i:0),0,h_-1));
+                    for (int j=0; j<4; ++j) p[j]+=sample[j]*weights[i+r];
+                }
+                tmp.Put(x,y,p);
+            }
+            bytes_.swap(tmp.bytes_);
+        }
+    }
+    void BackdropBlur(const Surface& background, int left, int top, float sigma) {
+        if (left<0 || top<0 || left>background.w_-w_ || top>background.h_-h_)
+            throw std::out_of_range("Invalid backdrop region");
+        Surface sample(w_,h_);
+        for (int y=0;y<h_;++y) for (int x=0;x<w_;++x) sample.Put(x,y,background.Read(left+x,top+y));
+        sample.GaussianBlur(sigma);
+        Layer(sample,0,0,Blend::DstOver);
+    }
+    void DropShadow(int dx, int dy, float sigma, CrimsonColorRGBA color) {
+        Surface shadow(*this);
+        const auto tint=Color(color);
+        for (int y=0;y<h_;++y) for (int x=0;x<w_;++x) {
+            auto p=tint;
+            const float alpha=Read(x,y)[3];
+            for (auto& v:p) v*=alpha;
+            shadow.Put(x,y,p);
+        }
+        shadow.GaussianBlur(sigma);
+        Layer(shadow,dx,dy,Blend::DstOver);
+    }
+    void ColorMatrix(const std::array<float,20>& matrix) {
+        for (int y=0; y<h_; ++y) for (int x=0; x<w_; ++x) {
+            const auto p=Read(x,y);
+            float v[4]={0,0,0,p[3]};
+            if (p[3]>0) for (int i=0;i<3;++i) v[i]=p[2-i]/p[3];
+            float out[4]{};
+            for (int i=0;i<4;++i) {
+                float value=matrix[i*5+4];
+                for (int j=0;j<4;++j) value+=matrix[i*5+j]*v[j];
+                out[i]=Unit(value);
+            }
+            Put(x,y,{out[2]*out[3],out[1]*out[3],out[0]*out[3],out[3]});
+        }
+    }
+};
+
+struct Paint {
+    CrimsonColorRGBA color;
+    float stroke = 0;
+};
+
+// 批次借用调用方的文字、样式与图片，提交前保持它们有效。
+// A batch borrows text, styles and images. Keep them alive through submission.
+class DrawList {
+    std::vector<CrimsonDrawCommand> commands_;
+    CrimsonDrawCommand& Add(CrimsonDrawKind kind, Point a, Point b) {
+        auto& c=commands_.emplace_back();
+        c.kind=kind; c.left=a.x; c.top=a.y; c.right=b.x; c.bottom=b.y;
+        return c;
+    }
+public:
+    void Clear() { commands_.clear(); }
+    size_t Size() const { return commands_.size(); }
+    void Line(Point a, Point b, Paint paint) {
+        auto& c=Add(CRIMSON_DRAW_LINE,a,b);
+        c.color=paint.color; c.stroke_width=paint.stroke;
+    }
+    void Polyline(const Point* points, size_t count, Paint paint, bool closed=false) {
+        if (!points || count < 2) return;
+        for (size_t i=1; i<count; ++i) Line(points[i-1],points[i],paint);
+        if (closed && count>2) Line(points[count-1],points[0],paint);
+    }
+    // 曲线复用直线批次，分段上限与单次提交上限一致。
+    // Curves reuse line batches with the same segment limit as a single submission.
+    template<class Evaluate>
+    void Curve(Evaluate evaluate, Paint paint, unsigned segments=24) {
+        segments=std::clamp(segments,1u,unsigned(CRIMSON_DRAW_MAX_COMMANDS));
+        Point prev=evaluate(0.f);
+        for (unsigned i=1;i<=segments;++i) {
+            const Point next=evaluate(float(i)/float(segments));
+            Line(prev,next,paint);
+            prev=next;
+        }
+    }
+    void Arc(Point center, float radius, float start, float end, Paint paint, unsigned segments=24) {
+        Curve([=](float t) {
+            const float angle=start+(end-start)*t;
+            return Point{center.x+radius*std::cos(angle),center.y+radius*std::sin(angle)};
+        },paint,segments);
+    }
+    void Bezier(Point a, Point b, Point c, Point d, Paint paint, unsigned segments=24) {
+        Curve([=](float t) {
+            const float s=1-t;
+            return Point{s*s*s*a.x+3*s*s*t*b.x+3*s*t*t*c.x+t*t*t*d.x,
+                         s*s*s*a.y+3*s*s*t*b.y+3*s*t*t*c.y+t*t*t*d.y};
+        },paint,segments);
+    }
+    void Bezier(Point a, Point b, Point c, Paint paint, unsigned segments=24) {
+        Curve([=](float t) {
+            const float s=1-t;
+            return Point{s*s*a.x+2*s*t*b.x+t*t*c.x,s*s*a.y+2*s*t*b.y+t*t*c.y};
+        },paint,segments);
+    }
+    void Rect(Point a, Point b, Paint paint, float radius=0) {
+        auto& c=Add(radius>0 ? (paint.stroke>0 ? CRIMSON_DRAW_ROUNDED_RECT : CRIMSON_DRAW_FILL_ROUNDED_RECT)
+                             : (paint.stroke>0 ? CRIMSON_DRAW_RECT : CRIMSON_DRAW_FILL_RECT),a,b);
+        c.color=paint.color; c.stroke_width=paint.stroke; c.radius=radius;
+    }
+    void Ellipse(Point center, float rx, float ry, Paint paint) {
+        auto& c=Add(paint.stroke>0 ? CRIMSON_DRAW_ELLIPSE : CRIMSON_DRAW_FILL_ELLIPSE,
+                    {center.x-rx,center.y-ry},{center.x+rx,center.y+ry});
+        c.color=paint.color; c.stroke_width=paint.stroke;
+    }
+    // 双色线性渐变矩形：vertical 为真时自顶向底从 first 过渡到 second，否则自左向右。
+    // 需要重新编译才能使用新类型；旧宿主拒绝时 Flush 返回 false。
+    // Two-stop linear gradient rectangle: vertical fades from first to second top to bottom, otherwise left to right.
+    // Requires a rebuild; an older host rejects the kind and Flush returns false.
+    void Gradient(Point a, Point b, CrimsonColorRGBA first, CrimsonColorRGBA second, bool vertical=true) {
+        auto& c=Add(CRIMSON_DRAW_FILL_RECT_GRADIENT,a,b);
+        c.color=first; c.color_secondary=second; c.gradient_vertical=vertical ? 1.f : 0.f;
+    }
+    void Text(Point a, Point b, const char* value, const CrimsonDrawTextParams* style=nullptr) {
+        auto& c=Add(CRIMSON_DRAW_TEXT_UTF8,a,b);
+        c.utf8=value; c.text_style=style;
+    }
+    void Text(Point a, Point b, const wchar_t* value, const CrimsonDrawTextParams* style=nullptr) {
+        auto& c=Add(CRIMSON_DRAW_TEXT_WIDE,a,b);
+        c.wide=value; c.text_style=style;
+    }
+    void Image(Point a, Point b, const Surface& image) {
+        commands_.push_back(image.Image(a.x,a.y,b.x-a.x,b.y-a.y));
+    }
+    void Image(Point,Point,Surface&&) = delete;
+    bool Flush(const CrimsonModMenuApiV1& api) {
+        if (!CRIMSON_API_HAS(api, submit_draw_commands)) return false;
+        for (size_t start=0; start<commands_.size(); start+=CRIMSON_DRAW_MAX_COMMANDS) {
+            const auto count=(std::min)(size_t(CRIMSON_DRAW_MAX_COMMANDS),commands_.size()-start);
+            if (!api.submit_draw_commands(commands_.data()+start,static_cast<uint32_t>(count))) {
+                Clear();
+                return false;
+            }
+        }
+        Clear();
+        return true;
+    }
+};
+
 
 // 宿主和 SDK 共用的语言代码。Auto 和系统语言检测由宿主处理。
 // Shared by the host and SDK. Auto and locale detection belong to the host.
@@ -707,8 +1056,12 @@ inline bool LoadApi(CrimsonModMenuApiV1& out, HMODULE host = detail::HostModule(
     CMM_REQUIRE_ADVERTISED(unregister_mod_owned);
     CMM_REQUIRE_ADVERTISED(open_custom_page_owned);
     CMM_REQUIRE_ADVERTISED(set_overlay_layer_owned);
+    CMM_REQUIRE_ADVERTISED(submit_draw_commands);
+    CMM_REQUIRE_ADVERTISED(draw_editor);
+    CMM_REQUIRE_ADVERTISED(get_font_info);
+    CMM_REQUIRE_ADVERTISED(set_draw_layer);
 #undef CMM_REQUIRE_ADVERTISED
-    static_assert(offsetof(CrimsonModMenuApiV1, set_overlay_layer_owned) + sizeof(api.set_overlay_layer_owned) == sizeof(api),
+    static_assert(offsetof(CrimsonModMenuApiV1, set_draw_layer) + sizeof(api.set_draw_layer) == sizeof(api),
                   "Update LoadApi validation when extending CrimsonModMenuApiV1");
     std::memset(reinterpret_cast<unsigned char*>(&api)+api.struct_size,0,sizeof(api)-api.struct_size);
     out = api;
@@ -798,14 +1151,42 @@ public:
     }
     bool RefreshMods() const { return api_.refresh && api_.refresh(nullptr, nullptr, CRIMSON_REFRESH_MOD_LIST); }
     bool IsMenuOpen() const { return api_.is_menu_open && api_.is_menu_open(); }
+    bool Submit(const CrimsonDrawCommand* commands, uint32_t count) const {
+        return CRIMSON_API_HAS(api_, submit_draw_commands) && api_.submit_draw_commands(commands, count);
+    }
+    bool Submit(DrawList& batch) const { return batch.Flush(api_); }
+    template<class Char>
+    bool Text(const Char* text, float x, float y, float width, float height, const CrimsonDrawTextParams* style = nullptr) const {
+        CrimsonDrawCommand cmd{};
+        if constexpr (std::is_same_v<Char, char>) {
+            cmd.kind = CRIMSON_DRAW_TEXT_UTF8;
+            cmd.utf8 = text;
+        } else {
+            cmd.kind = CRIMSON_DRAW_TEXT_WIDE;
+            cmd.wide = text;
+        }
+        cmd.left = x; cmd.top = y; cmd.right = x + width; cmd.bottom = y + height;
+        cmd.text_style = style;
+        return Submit(&cmd, 1);
+    }
+    bool SetLayer(const char* mod, const char* id, const CrimsonDrawLayer& layer) const {
+        return CRIMSON_API_HAS(api_, set_draw_layer) && api_.set_draw_layer(mod, id, &layer);
+    }
+    bool RemoveLayer(const char* mod, const char* id) const {
+        return CRIMSON_API_HAS(api_, set_draw_layer) && api_.set_draw_layer(mod, id, nullptr);
+    }
     // 坐标参数接受 int 与 float，调用点的整数不再隐式收窄而触发 C4244。
     // The coordinate parameters accept int and float, so integer call sites no longer narrow implicitly and trigger C4244.
     template<class X,class Y,class W,class H>
-    bool DrawOverlayText(void* target, const char* text, X x, Y y, W w, H h, const CrimsonDrawTextParams* params = nullptr) const {
+    [[deprecated("Use Text without a render target")]] bool DrawOverlayText(void* target, const char* text, X x, Y y, W w, H h, const CrimsonDrawTextParams* params = nullptr) const {
+        if (CRIMSON_API_HAS(api_, submit_draw_commands))
+            return Text(text, static_cast<float>(x), static_cast<float>(y), static_cast<float>(w), static_cast<float>(h), params);
         return api_.draw_text_utf8 && api_.draw_text_utf8(target, text, static_cast<float>(x), static_cast<float>(y), static_cast<float>(w), static_cast<float>(h), params);
     }
     template<class X,class Y,class W,class H>
-    bool DrawOverlayText(void* target, const wchar_t* text, X x, Y y, W w, H h, const CrimsonDrawTextParams* params = nullptr) const {
+    [[deprecated("Use Text without a render target")]] bool DrawOverlayText(void* target, const wchar_t* text, X x, Y y, W w, H h, const CrimsonDrawTextParams* params = nullptr) const {
+        if (CRIMSON_API_HAS(api_, submit_draw_commands))
+            return Text(text, static_cast<float>(x), static_cast<float>(y), static_cast<float>(w), static_cast<float>(h), params);
         return api_.draw_text_wide && api_.draw_text_wide(target, text, static_cast<float>(x), static_cast<float>(y), static_cast<float>(w), static_cast<float>(h), params);
     }
     // 兼容旧名称以及 Windows 宏展开后的名称，新代码使用上面的无冲突方法。
@@ -813,9 +1194,9 @@ public:
     template<class... Args> bool PlaySound(Args&&... args) const { return PlayUiSound(std::forward<Args>(args)...); }
     template<class... Args> bool PlaySoundA(Args&&... args) const { return PlayUiSound(std::forward<Args>(args)...); }
     template<class... Args> bool PlaySoundW(Args&&... args) const { return PlayUiSound(std::forward<Args>(args)...); }
-    template<class... Args> bool DrawText(Args&&... args) const { return DrawOverlayText(std::forward<Args>(args)...); }
-    template<class... Args> bool DrawTextA(Args&&... args) const { return DrawOverlayText(std::forward<Args>(args)...); }
-    template<class... Args> bool DrawTextW(Args&&... args) const { return DrawOverlayText(std::forward<Args>(args)...); }
+    template<class... Args> [[deprecated("Use Text")]] bool DrawText(Args&&... args) const { return DrawOverlayText(std::forward<Args>(args)...); }
+    template<class... Args> [[deprecated("Use Text")]] bool DrawTextA(Args&&... args) const { return DrawOverlayText(std::forward<Args>(args)...); }
+    template<class... Args> [[deprecated("Use Text")]] bool DrawTextW(Args&&... args) const { return DrawOverlayText(std::forward<Args>(args)...); }
 
     // 抽象内存与签名扫描辅助方法
     // Abstract memory and signature scanner helpers
@@ -882,7 +1263,12 @@ public:
     int OverlayState(const char* mod_id, const char* layer_id) const {
         return CRIMSON_API_HAS(api_, overlay_state) ? api_.overlay_state(mod_id, layer_id) : 0;
     }
-    uint64_t GameFontRevision() const {
+    bool FontInfo(CrimsonFontInfo& info) const {
+        info = {};
+        info.struct_size = sizeof(info);
+        return CRIMSON_API_HAS(api_, get_font_info) && api_.get_font_info(&info);
+    }
+    [[deprecated("Use FontInfo")]] uint64_t GameFontRevision() const {
         return CRIMSON_API_HAS(api_, game_font_revision) ? api_.game_font_revision() : 0;
     }
     CrimsonOverlayBackend GetOverlayBackend() const {
@@ -1090,6 +1476,10 @@ public:
     }
     bool RemoveHotkeyListener(const char* id) const { return SetHotkeyListener(id, nullptr); }
     bool SetOverlay(const char* layer, const CrimsonOverlayLayer* config) const {
+        if (CRIMSON_API_HAS(Api(), set_draw_layer)) {
+            const CrimsonDrawLayer draw{sizeof(CrimsonDrawLayer), config ? *config : CrimsonOverlayLayer{}, nullptr, nullptr};
+            return Api().set_draw_layer(id_.c_str(), layer, config ? &draw : nullptr) != 0;
+        }
         return Api().set_overlay_layer && Api().set_overlay_layer(id_.c_str(), layer, config);
     }
     bool OpenPage(const char* page, const CrimsonModCustomPageCallbacks& callbacks, void* user = nullptr) const {
@@ -1461,7 +1851,11 @@ public:
         if (this != &other) { Reset(); api_ = other.api_; handle_ = std::exchange(other.handle_, 0); }
         return *this;
     }
-    uint32_t Draw(void* target, float x, float y, float w, float h, const CrimsonTextEditorStyle* style = nullptr) {
+    uint32_t Draw(float x, float y, float w, float h, const CrimsonTextEditorStyle* style = nullptr) {
+        return handle_ && CRIMSON_API_HAS(api_, draw_editor) ? api_.draw_editor(handle_, x, y, w, h, style) : 0;
+    }
+    [[deprecated("Use Draw without a render target")]] uint32_t Draw(void* target, float x, float y, float w, float h, const CrimsonTextEditorStyle* style = nullptr) {
+        if (handle_ && CRIMSON_API_HAS(api_, draw_editor)) return api_.draw_editor(handle_, x, y, w, h, style);
         return handle_ ? api_.draw_text_editor(handle_, target, x, y, w, h, style) : 0;
     }
     std::string GetText() const {
@@ -1952,7 +2346,7 @@ public:
 
     // 仅在宿主字体版本号变化时重新复制；复制失败时保留当前有效字体。
     // Re-copy only when the host font revision changes; preserves the previous valid font on failure.
-    bool Refresh(const Client& client) {
+    [[deprecated("Use Client::FontInfo")]] bool Refresh(const Client& client) {
         const auto& api = client.Api();
         if (!CRIMSON_API_HAS(api, copy_game_font)) return false;
         const uint64_t rev = CRIMSON_API_HAS(api, game_font_revision) ? api.game_font_revision() : 0;
@@ -2771,6 +3165,11 @@ public:
         cfg.z_order = z_order;
         cfg.enabled = enabled ? 1 : 0;
         const auto& api = client_.Api();
+        if (CRIMSON_API_HAS(api, set_draw_layer)) {
+            const auto lifetime = CallbackLifetimeFor<OverlayToken>();
+            const CrimsonDrawLayer draw{sizeof(CrimsonDrawLayer), cfg, nullptr, &lifetime};
+            return api.set_draw_layer(id_.c_str(), layer_id.c_str(), &draw) != 0;
+        }
         if (CRIMSON_API_HAS(api, set_overlay_layer_owned)) {
             const auto lifetime = CallbackLifetimeFor<OverlayToken>();
             return api.set_overlay_layer_owned(id_.c_str(), layer_id.c_str(), &cfg, &lifetime) != 0;
@@ -5342,3 +5741,9 @@ using v1::WaitForHost;
 using v1::DetectSystemLanguage;
 using v1::RequireHost;
 }
+
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#elif defined(__GNUC__)
+#pragma GCC diagnostic pop
+#endif

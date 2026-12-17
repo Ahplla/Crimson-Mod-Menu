@@ -2,6 +2,8 @@
 
 The font picker communicates a selection to the mod. The mod applies that selection to its own drawing or text formats.
 
+The host builds the installed font list and preview asynchronously. Select a font from the list to preview its glyphs. The preview can take a moment to appear after changing families or display scale. The built-in performance panel follows the current game language font and uses an installed font when the game font is unavailable.
+
 ## Font picker control
 
 | Value | Meaning |
@@ -63,74 +65,77 @@ CrimsonModSettingItem MakeFontSettingC(const char* current_font) {
 
 <!-- sdk-tabs:end -->
 
-## Host text drawing & fallback policy
+## Host text, font changes and fallback
 
-CrimsonDrawTextParams.custom_font_family accepts a wide family name, where null follows the game font. While game font preparation runs in the background, copy_game_font and host text drawing return 0 so mods retry cleanly on the next render frame. When an explicit family omits glyphs, the host cascades across game fonts and Windows system fallbacks before drawing missing glyph boxes.
+Leave custom_font_family null to follow the active game font policy. Pass a wide family name for an explicit selection. Font selection settings keep their existing values. When an explicit family omits glyphs, the host cascades across game fonts and Windows system fallbacks before drawing missing glyph boxes.
 
-## Tracking game font changes
+Call get_font_info with a zero initialized CrimsonFontInfo whose struct_size equals sizeof(CrimsonFontInfo). Success returns 1 and supplies a copied family name and revision. It returns 0 for a null pointer, a struct_size below sizeof(CrimsonFontInfo), a game family that is not available yet, or a revision that changed during the read. While game font preparation runs in the background the family is not available, so a mod retries cleanly on the next render frame and keeps the family it already had.
 
-copy_game_font returns the active game family name and an owned AddRef IDWriteFontCollection reference. game_font_revision increments whenever font loading or language changes affect the loaded game font. crimson::OwnedFont tracks revision changes automatically and releases the previous COM reference safely on destruction or replacement.
-
-| Parameter | Meaning |
+| CrimsonFontInfo field | Meaning |
 | --- | --- |
-| family | Writable wchar_t array |
-| family_capacity | Array capacity in wchar_t elements, including terminator |
-| collection | Address of a void* receiving an AddRef IDWriteFontCollection |
+| struct_size | sizeof(CrimsonFontInfo) on entry |
+| revision | Increments whenever font loading or language changes affect the loaded game font |
+| family | Copied game family name in a writable wchar_t array of 256 elements |
+
+Refresh cached text when revision changes. The caller owns the result and has no font object to release.
+
+```cpp
+bool ReadFont(const CrimsonModMenuApiV1& api, CrimsonFontInfo& current) {
+    CrimsonFontInfo next{};
+    next.struct_size = sizeof(next);
+    if (!CRIMSON_API_HAS(api, get_font_info) || !api.get_font_info(&next)) return false;
+    current = next;
+    return true;
+}
+```
+
+The samples below show the same read for each SDK revision. The third one is the only form that talks to the table directly.
 
 <!-- sdk-tabs:start -->
 
 #### Latest C++ SDK (Recommended)
 
 ```cpp
-// OwnedFont polls GameFontRevision, re-copies only on change, and releases COM references on destruction.
-void SyncGameFont(crimson::App& app, crimson::OwnedFont& cachedFont) {
-    if (cachedFont.Refresh(app.Client())) {
-        const std::wstring& family = cachedFont.Family();
-        void* collection = cachedFont.RawCollection();
-        (void)family;
-        (void)collection;
-    }
+// Client::FontInfo fills a CrimsonFontInfo; re-copy only when the revision changes.
+bool SyncGameFont(crimson::App& app, CrimsonFontInfo& cached) {
+    CrimsonFontInfo next{};
+    if (!app.Client().FontInfo(next)) return false;
+    if (cached.revision != next.revision) cached = next;
+    return true;
 }
 ```
 
 #### Legacy 1.1.0 C++ SDK
 
 ```cpp
-// Track revision manually and release the previous AddRef IDWriteFontCollection before replacing.
-void SyncGameFontLegacy(crimson::Client& client, uint64_t& lastRevision, IUnknown*& ownedCollection) {
-    const auto& api = client.Api();
-    if (!CRIMSON_API_HAS(api, copy_game_font)) return;
-    const uint64_t rev = client.GameFontRevision();
-    if (ownedCollection && rev != 0 && rev == lastRevision) return;
-
-    wchar_t family[256] = {};
-    void* raw = nullptr;
-    if (api.copy_game_font(family, 256, &raw) && raw) {
-        if (ownedCollection) ownedCollection->Release();
-        ownedCollection = static_cast<IUnknown*>(raw);
-        lastRevision = rev;
-    }
+// The 1.1.0 wrapper is crimson::OwnedFont. Refresh is deprecated and needs a host that still
+// exposes copy_game_font, so a current host reports no font and the mod keeps its last family.
+void SyncGameFontLegacy(crimson::Client& client, crimson::OwnedFont& owned) {
+    if (!owned.Refresh(client)) return;
+    const std::wstring& family = owned.Family();
+    void* collection = owned.RawCollection();
+    (void)family;
+    (void)collection;
 }
 ```
 
 #### C API
 
 ```c
-// Copy the active game font collection in C and release its COM reference when finished.
-void CopyAndReleaseFontC(const CrimsonModMenuApiV1* api) {
-    if (!api || !CRIMSON_API_HAS(*api, copy_game_font)) return;
-    uint64_t rev = CRIMSON_API_HAS(*api, game_font_revision) ? api->game_font_revision() : 0;
-    wchar_t family[256] = {0};
-    void* raw_collection = NULL;
-    if (api->copy_game_font(family, 256, &raw_collection) && raw_collection) {
-        ((IUnknown*)raw_collection)->lpVtbl->Release((IUnknown*)raw_collection);
-    }
-    (void)rev;
+int ReadFontC(const CrimsonModMenuApiV1* api, CrimsonFontInfo* out_info) {
+    CrimsonFontInfo next = {0};
+    if (!api || !out_info || !CRIMSON_API_HAS(*api, get_font_info)) return 0;
+    next.struct_size = sizeof(CrimsonFontInfo);
+    if (!api->get_font_info(&next)) return 0;
+    *out_info = next;
+    return 1;
 }
 ```
 
 <!-- sdk-tabs:end -->
 
-## Borrowed & owned collections
+## Borrowed and owned fonts
 
-font_collection in CrimsonOverlayRenderContext is borrowed for that callback only. The collection returned by copy_game_font is owned through its added reference. Apply the matching lifetime rule when creating DirectWrite text formats.
+font_family_name in CrimsonOverlayRenderContext is borrowed for that callback only. A command layer receives a null font_collection and no Direct2D target, so a mod that needs an IDWriteFontCollection builds one from CrimsonFontInfo.family with its own IDWriteFactory. On a host that still hands font_collection to a native layer, that pointer is borrowed for the callback and must not be released. The retired copy_game_font returned an owned AddRef reference instead, which the caller released with IUnknown::Release; crimson::OwnedFont still does that for a 1.1.0 integration. Apply the matching lifetime rule when creating DirectWrite text formats.
+
+For new work, use get_font_info. See [drawing compatibility](Overlays.md#compatibility) for the retired font operations.

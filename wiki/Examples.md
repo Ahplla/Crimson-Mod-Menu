@@ -24,7 +24,7 @@ The menu handles presentation, persistence, rotated logs, and hook chaining. The
 
 ## Recommended starter: three integration styles side by side
 
-crimson::App, crimson::Setting, and crimson::ModRunner are recommended for new C++ mods because they encapsulate thread-safe value access, host persistence, rotated logging, callback exception isolation, callback draining on Stop, and loader-lock-safe worker management automatically. Legacy 1.1.0 C++ and C starters remain fully supported.
+crimson::App, crimson::Setting, and crimson::ModRunner are recommended for new C++ mods because they encapsulate thread-safe value access, host persistence, rotated logging, callback exception isolation, callback draining on Stop, and loader-lock-safe worker management automatically. Legacy 1.1.0 C++ and C starters remain fully supported. Existing C++ and C settings integrations can continue using the same registration calls. For drawing, use [command batches](Overlays.md#submitting-commands) and [independent chart panels](Charts.md).
 
 For focused examples per control or feature, see [Controls](Controls.md), [Settings](Settings.md), [Bindings](Bindings.md), [Hotkey Listeners](Hotkeys.md), [Dialogs](Dialogs.md), [Toasts](Toasts.md), [Charts](Charts.md), [Overlays](Overlays.md), and [Pages](Pages.md).
 
@@ -451,7 +451,7 @@ void DrawHud(const char*, const CrimsonOverlayRenderContext* ctx, void* user) {
     style.font_size = 22;
     style.color = &color;
     style.shadowed = 1;
-    state.client.DrawOverlayText(ctx->d2d1_render_target, "Example HUD ready",
+    state.client.Text("Example HUD ready",
                                 32, 32, 400, 48, &style);
 }
 
@@ -479,6 +479,10 @@ void RemoveHud(HudState& state) {
 ```
 
 Each layer call reports its own result, so no capability check is needed: a host without overlay support returns false and the example continues without a HUD. Connect the client once before drawing begins. RemoveHud starts layer cleanup; retain HudState until active drawing has finished.
+
+This is the crimson::Client and crimson::Mod variant of [registering a layer](Overlays.md#registering-a-layer); the crimson::App variant needs no CrimsonOverlayLayer, and the C variant fills a CrimsonDrawLayer. Text is submitted through the client, so an unchanged 1.1.0 source that passes ctx->d2d1_render_target to DrawOverlayText compiles and draws the same text. That Direct2D pointer is deprecated and null on a command layer.
+
+Drawing commands also work in a custom row or custom page render callback. Use the virtual coordinates in its render context. Submit before the callback returns, keep any borrowed text and image data alive through submission and handle a failed result. Include only crimson_mod_menu.hpp in mod code to use Client, DrawList and Surface. See [Drawing layers](Overlays.md#submitting-commands).
 
 ## Example 3. A custom page with an editor
 
@@ -510,8 +514,7 @@ void NotesRender(const char*, const CrimsonCustomRenderContext* ctx, void* user)
     auto& page = *static_cast<NotesPage*>(user);
     if (!ctx || !page.editor) return;
     const CrimsonTextEditorStyle style = crimson::TextEditor::DefaultStyle(page.client);
-    const uint32_t result = page.editor->Draw(ctx->d2d1_render_target,
-        ctx->left, ctx->top, ctx->right - ctx->left, ctx->bottom - ctx->top, &style);
+    const uint32_t result = page.editor->Draw(ctx->left, ctx->top, ctx->right - ctx->left, ctx->bottom - ctx->top, &style);
     if (result & CRIMSON_EDITOR_COMMITTED) {
         // An empty committed read keeps the previous text.
         std::string text = page.editor->GetText();
@@ -608,7 +611,20 @@ The author handles Font and ExportPath in on_setting_changed, copies their strin
 
 ## Example 6. Game font ownership
 
-Use this object on one thread with a loaded host. Connect keeps the connected client and reports false when that client does not offer the two font operations. Those operations have no dedicated wrapper, so Refresh calls them through the negotiated table. Refresh retains the previous font until a replacement succeeds. A successful copy owns one collection reference, released by Reset or destruction.
+Use this object on one thread with a loaded host. Two variants exist. The first reads copied metadata and is the current form. The second is the 1.1.0 ownership wrapper, which keeps an AddRef IDWriteFontCollection and still works on a host that exposes copy_game_font.
+
+Store the copied metadata in mod state and invalidate layout caches when the revision changes.
+
+```cpp
+bool RefreshFont(crimson::Client& client, CrimsonFontInfo& saved) {
+    CrimsonFontInfo next{};
+    if (!client.FontInfo(next)) return false;
+    saved = next;
+    return true;
+}
+```
+
+The 1.1.0 form connects once and reports false when the client does not offer the two font operations. Refresh retains the previous font until a replacement succeeds. A successful copy owns one collection reference, released by Reset or destruction. copy_game_font and game_font_revision are retired slots: on a current host the copy clears the family and collection outputs and returns 0, so Refresh reports false and the mod keeps its last family. See [Fonts](Fonts.md) for the metadata read that replaces it.
 
 ```cpp
 #include <dwrite.h>
@@ -626,9 +642,9 @@ public:
         collection_ = nullptr;
         family_.clear();
         observed_ = (std::numeric_limits<uint64_t>::max)();
-        // The two font operations have no wrapper, so inspect the negotiated table.
+        // The two font operations have no wrapper here, so inspect the negotiated table.
         const auto& api = client.Api();
-        if (!api.copy_game_font || !api.game_font_revision) return false;
+        if (!CRIMSON_API_HAS(api, copy_game_font) || !CRIMSON_API_HAS(api, game_font_revision)) return false;
         client_ = &client;
         return true;
     }
@@ -723,7 +739,7 @@ void DrawCounterRow(const char*, const char* item,
     auto& state = *static_cast<CounterRow*>(user);
     char label[64]{};
     sprintf_s(label, "Activations: %d", state.count);
-    state.client.DrawOverlayText(ctx->d2d1_render_target, label,
+    state.client.Text(label,
         ctx->left, ctx->top, ctx->right - ctx->left,
         ctx->bottom - ctx->top, nullptr);
 }

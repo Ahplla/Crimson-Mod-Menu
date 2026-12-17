@@ -1722,20 +1722,18 @@ int SelfGetTabContent(const char* tab_key, const char* lang_code, CrimsonModTabC
             s_memory_series[3].capacity = 120;
             s_memory_chart.struct_size = sizeof(CrimsonChart);
             s_memory_chart.kind = CRIMSON_CHART_LINE;
-            s_memory_chart.flags = CRIMSON_CHART_FIXED_Y_MIN;
-            // 图例从两条增到四条，行高随之加一，避免图表区被压成细条。
-            // The legend grew from two entries to four, so the row gets one more line to keep the plot from collapsing.
+            s_memory_chart.flags = CRIMSON_CHART_SPLIT_SERIES;
+            // [GameCSS] settingsview.css:60 .setting-button-item-wrap 按四个标准行容纳独立图表。
+            // [GameCSS] settingsview.css:60 .setting-button-item-wrap supplies four standard row heights for independent plots.
             s_memory_chart.height_rows = 4;
-            s_memory_chart.y_min = 0.0f;
             s_memory_chart.value_format = "%.1f GiB";
             s_memory_chart.series = s_memory_series;
             s_memory_chart.series_count = 4;
             charts.Set(kSelfModId, "Diagnostics", "Diagnostics.MemoryChart", &s_memory_chart, layout_changed);
         }
         if (!charts.Find(kSelfModId, "Diagnostics", "Diagnostics.UsageChart")) {
-            // 四条曲线：整机 CPU 与 GPU，加上游戏进程自己的 CPU 与 GPU（进程 CPU 已按核心数折算成整机比例）。
-            // Four series: machine-wide CPU and GPU plus the game process's own shares (its CPU is scaled to the whole
-            // machine, so both CPU curves share one axis).
+            // 每列独立展示整机或游戏进程的处理器使用率。
+            // Each plot shows machine or game process utilization independently.
             s_usage_series[0].label = "CPU";
             s_usage_series[0].capacity = 120;
             s_usage_series[1].label = "GPU";
@@ -1746,7 +1744,7 @@ int SelfGetTabContent(const char* tab_key, const char* lang_code, CrimsonModTabC
             s_usage_series[3].capacity = 120;
             s_usage_chart.struct_size = sizeof(CrimsonChart);
             s_usage_chart.kind = CRIMSON_CHART_LINE;
-            s_usage_chart.flags = CRIMSON_CHART_FIXED_Y_MIN | CRIMSON_CHART_FIXED_Y_MAX;
+            s_usage_chart.flags = CRIMSON_CHART_FIXED_Y_MIN | CRIMSON_CHART_FIXED_Y_MAX | CRIMSON_CHART_SPLIT_SERIES;
             s_usage_chart.height_rows = 4;
             s_usage_chart.y_min = 0.0f;
             s_usage_chart.y_max = 100.0f;

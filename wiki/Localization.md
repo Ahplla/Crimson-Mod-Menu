@@ -133,4 +133,4 @@ int CopyMenuLanguageC(const CrimsonModMenuApiV1* api, char* out_buf, uint32_t ca
 
 ## Encoding & fonts
 
-Public const char* text fields use UTF-8. Wide drawing and font family fields use wchar_t text. Retain localized strings in stable storage until the host copies callback results. Mods retaining DirectWrite font state can watch game_font_revision and re-copy fonts after language changes. See [Fonts](Fonts.md).
+Public const char* text fields use UTF-8. Wide drawing and font family fields use wchar_t text. Retain localized strings in stable storage until the host copies callback results. Use get_font_info to check for a revised family after language changes. See [Fonts](Fonts.md).

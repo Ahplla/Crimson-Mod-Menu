@@ -1,5 +1,6 @@
 // Crimson Mod Menu 单元测试入口：覆盖模组发现/注册契约、宿主配置持久化、会话日志、精灵图集、字体解析、输入状态机、视口缩放与无头渲染回归
 // Crimson Mod Menu unit-test entry point: covers the mod discovery/registration contract, host config persistence, session log, sprite atlas, font resolution, input state machine, viewport scaling and headless rendering regression
+#include "api/cmm_draw_scope.h"
 #include "test_api_access.h"
 #include "test_keyboard_state.h"
 #include "crimson_mod_menu.hpp"
@@ -19,6 +20,7 @@
 #include "overlay/cmm_overlay.h"
 #include "overlay/cmm_overlay_renderer.h"
 #include "overlay/ui/cmm_ui_widgets.h"
+#include "overlay/ui/cmm_ui_hud.h"
 #include "overlay/ui/cmm_ui_fourway.h"
 #include "overlay/ui/cmm_ui_text_shadow.h"
 #include "overlay/ui/cmm_ui_text_stroke.h"
@@ -935,8 +937,8 @@ int TestOverlaySpriteCatalog() {
     return 0;
 }
 
-// 测试字体加载器的语言回退：有游戏字体归档时走内存字体集，否则走系统字体回退，两种路径均需解析出中/英字体族
-// Tests font loader language fallback: uses the in-memory game font collection when the game font archive exists, otherwise falls back to system fonts; both paths must resolve zh/en font families
+// 测试字体加载器的语言回退：有游戏字体归档时走归档字体字节，否则走系统字体回退，两种路径均需解析出中/英字体族
+// Tests font loader language fallback: uses the archived game font bytes when the game font archive exists, otherwise falls back to system fonts; both paths must resolve zh/en font families
 int TestFontLoaderLanguageResolution() {
     for (const auto& language : cmm::I18nManager::GetSupportedLanguages()) {
         if (std::strcmp(language.code, "Auto") == 0) continue;
@@ -959,9 +961,6 @@ int TestFontLoaderLanguageResolution() {
     CMM_EXPECT(SUCCEEDED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory), reinterpret_cast<IUnknown**>(&dwriteFactory))));
 
     auto& fontLoader = cmm::FontLoader::Instance();
-    // 字体集必须以持有引用的方式返回，语言切换重建时调用方的指针不会悬空
-    // The collection must be returned as an owning reference so a rebuild on a language switch cannot dangle the caller's pointer
-    static_assert(std::is_same_v<decltype(fontLoader.GetFontCollection()), Microsoft::WRL::ComPtr<IDWriteFontCollection>>);
     fontLoader.Shutdown();
     wchar_t familyBuffer[256]{};
     void* collection = nullptr;
@@ -971,31 +970,60 @@ int TestFontLoaderLanguageResolution() {
     const std::filesystem::path gameRoot(L"C:\\Program Files (x86)\\Steam\\steamapps\\common\\Crimson Desert");
     std::error_code ec;
     if (std::filesystem::is_regular_file(gameRoot / L"0012\\0.pamt", ec)) {
-        fontLoader.Initialize(nullptr, dwriteFactory, gameRoot);
+        fontLoader.Initialize(nullptr, gameRoot);
         CMM_EXPECT(WaitForTestFonts());
         const std::wstring zhoCnFont = fontLoader.ResolveFontFamilyForLanguage("zho-cn");
-        // 切换语言前取得的字体集在重建后仍由调用方持有且可用
-        // A collection fetched before a language switch stays held and usable after the rebuild
-        const auto zhoCnCollection = fontLoader.GetFontCollection();
-        CMM_EXPECT(zhoCnCollection != nullptr);
+        // 切换语言前取得的字体字节快照在语言切换后仍由调用方持有且可用
+        // Byte snapshots taken before a language switch stay held and usable after the switch
+        const auto zhoCnSources = fontLoader.GetGameFontSources("zho-cn");
+        CMM_EXPECT(!zhoCnSources.empty());
         const std::wstring engFont = fontLoader.ResolveFontFamilyForLanguage("eng");
         CMM_EXPECT(!zhoCnFont.empty());
         CMM_EXPECT(!engFont.empty());
         CMM_EXPECT(fontLoader.GetLoadedGameFontCount() >= 2u);
-        CMM_EXPECT(fontLoader.GetFontCollection() == zhoCnCollection);
-        UINT32 heldIndex = 0;
-        BOOL heldExists = FALSE;
-        CMM_EXPECT(SUCCEEDED(zhoCnCollection->FindFamilyName(zhoCnFont.c_str(), &heldIndex, &heldExists)) && heldExists);
-        CMM_EXPECT(fontLoader.GetFontCollection() != nullptr);
+        CMM_EXPECT(fontLoader.GetGameFontSources("zho-cn") == zhoCnSources);
+        CMM_EXPECT(zhoCnSources.front() && !zhoCnSources.front()->empty());
+        CMM_EXPECT(cmm::rendering::NativeFont::Open(*zhoCnSources.front()) != nullptr);
         CMM_EXPECT(fontLoader.GameFontRevision() > revision);
+        // 字体集已随 DirectWrite 依赖移除，旧槽位保持空指针，族名照常复制
+        // The collection went away with the DirectWrite dependency; the legacy slot stays null and the family name is copied as before
         CMM_EXPECT(!fontLoader.CopyGameFont(familyBuffer, 1, &collection) && collection == nullptr);
         CMM_EXPECT(fontLoader.CopyGameFont(familyBuffer, 256, &collection));
-        CMM_EXPECT(engFont == familyBuffer && collection != nullptr);
-        static_cast<IDWriteFontCollection*>(collection)->Release();
+        CMM_EXPECT(engFont == familyBuffer && collection == nullptr);
+
+        // 验证性能面板切换语言后仍选用归档字体，匹配字形编号与字宽。
+        // Verify that the performance panel uses the matching archive face after a language change.
+        auto& i18n = cmm::I18nManager::Instance();
+        const auto savedLanguage = i18n.GetActiveLanguage();
+        i18n.SetManualLanguageOverride("Auto");
+        const auto verifyHudFont = [&](const char* language) {
+            i18n.SetActiveLanguage(language);
+            std::wstring family;
+            std::vector<std::uint8_t> bytes;
+            if (!fontLoader.CopyGameFontBytes(family, bytes, language)) return false;
+            auto expected = cmm::rendering::NativeFont::Open(std::move(bytes));
+            std::vector<cmm::rendering::PositionedGlyph> wanted, observed;
+            const std::string_view label = "FPS 123";
+            if (!expected || !expected->ShapeLine(label, 18, wanted) || wanted.empty()) return false;
+            const auto start = GetTickCount64();
+            do {
+                auto* current = cmm::ui::GetCompactHudFont();
+                if (current && current->ShapeLine(label, 18, observed) && observed.size() == wanted.size() &&
+                    std::equal(observed.begin(), observed.end(), wanted.begin(), [](const auto& left, const auto& right) {
+                        return left.index == right.index && left.advance == right.advance;
+                    })) return true;
+                Sleep(10);
+            } while (GetTickCount64() - start < 5000);
+            return false;
+        };
+        const bool matchedHud = verifyHudFont("eng") && verifyHudFont("zho-cn");
+        i18n.SetActiveLanguage(savedLanguage);
+        cmm::ui::ReleaseCompactPerformanceOverlayResources();
+        CMM_EXPECT(matchedHud);
         std::printf("[PASS] TestFontLoaderLanguageResolution (in-memory PAMT/PAZ loaded: zho-cn=%ls, eng=%ls, count=%zu)\n",
                     zhoCnFont.c_str(), engFont.c_str(), fontLoader.GetLoadedGameFontCount());
     } else {
-        fontLoader.Initialize(nullptr, dwriteFactory);
+        fontLoader.Initialize(nullptr);
         CMM_EXPECT(WaitForTestFonts());
         const std::wstring zhoCnFont = fontLoader.ResolveFontFamilyForLanguage("zho-cn");
         const std::wstring engFont = fontLoader.ResolveFontFamilyForLanguage("eng");
@@ -1534,8 +1562,10 @@ int TestTextShadowPixels() {
     const auto rect = D2D1::RectF(12, 12, 240, 60);
     std::vector<std::uint8_t> hard(256 * 128 * 4), blurred(hard.size()), cached(hard.size());
     target->BeginDraw(); target->Clear(D2D1::ColorF(0, 0, 0, 0));
-    target->DrawText(text.c_str(), static_cast<UINT32>(text.size()), theme.FormatItem(),
-        D2D1::RectF(14, 14, 242, 62), theme.Shadow());
+    Microsoft::WRL::ComPtr<IDWriteTextLayout> reference;
+    reference.Attach(theme.AcquireTextLayout(text, theme.FormatItem(), rect.right - rect.left, rect.bottom - rect.top));
+    CMM_EXPECT(reference);
+    target->DrawTextLayout({14, 14}, reference.Get(), theme.Shadow());
     CMM_EXPECT(SUCCEEDED(target->EndDraw()));
     CMM_EXPECT(SUCCEEDED(bitmap->CopyPixels(nullptr, 1024, static_cast<UINT>(hard.size()), hard.data())));
     for (auto* pixels : {&blurred, &cached}) {
@@ -1553,6 +1583,7 @@ int TestTextShadowPixels() {
         hardMass += hard[p]; blurredMass += blurred[p];
     }
     CMM_EXPECT(spread > 30 && changed > 100 && hardMass > 1000);
+    std::printf("Shadow alpha mass: hard=%.0f blurred=%.0f\n", hardMass, blurredMass);
     CMM_EXPECT(std::fabs(blurredMass - hardMass) / hardMass < 0.03);
     if (std::getenv("CMM_DUMP_FRAMES")) {
         wchar_t executable[MAX_PATH]{}; GetModuleFileNameW(nullptr, executable, MAX_PATH);
@@ -1590,7 +1621,7 @@ int TestTextShadowPixels() {
         target->SetTransform(D2D1::Matrix3x2F::Scale(scale, scale));
         invisible->SetOpacity(1.0f);
         target->BeginDraw(); target->Clear(D2D1::ColorF(0, 0, 0, 0));
-        target->DrawText(text.c_str(), static_cast<UINT32>(text.size()), theme.FormatItem(), rect, invisible.Get());
+        target->DrawTextLayout({rect.left, rect.top}, reference.Get(), invisible.Get());
         CMM_EXPECT(SUCCEEDED(target->EndDraw()));
         CMM_EXPECT(SUCCEEDED(bitmap->CopyPixels(nullptr, 1024, static_cast<UINT>(hard.size()), hard.data())));
         invisible->SetOpacity(0.0f);
@@ -1986,7 +2017,7 @@ int TestReproGameFontRenderFrame() {
     const std::filesystem::path gameRoot(L"C:\\Program Files (x86)\\Steam\\steamapps\\common\\Crimson Desert");
     std::error_code ec;
     if (std::filesystem::is_regular_file(gameRoot / L"0012\\0.pamt", ec)) {
-        cmm::FontLoader::Instance().Initialize(nullptr, dwriteFactory, gameRoot);
+        cmm::FontLoader::Instance().Initialize(nullptr, gameRoot);
         CMM_EXPECT(WaitForTestFonts());
     }
 
@@ -2104,11 +2135,35 @@ int TestReproGameFontRenderFrame() {
     dcRt->BeginDraw();
     CrimsonColorRGBA goldText{ static_cast<uint8_t>(237), static_cast<uint8_t>(201), static_cast<uint8_t>(125), static_cast<uint8_t>(255) };
     const CrimsonDrawTextParams drawParams{18.0f, &goldText, 1, 0, 1, nullptr};
-    const int utf8Ok = TestApi().draw_text_utf8(dcRt, "Overlay Text Render Test", 100.0f, 100.0f, 400.0f, 30.0f, &drawParams);
-    const int wideOk = TestApi().draw_text_wide(dcRt, L"宽字符叠加层文字测试 (带原生 2px 阴影)", 100.0f, 140.0f, 400.0f, 30.0f, &drawParams);
-    dcRt->EndDraw();
-    CMM_EXPECT(utf8Ok == 1);
-    CMM_EXPECT(wideOk == 1);
+    CMM_EXPECT(!TestApi().draw_text_utf8(dcRt, "retired", 0, 0, 400, 30, &drawParams));
+    CMM_EXPECT(!TestApi().draw_text_wide(dcRt, L"retired", 0, 0, 400, 30, &drawParams));
+    CrimsonDrawCommand commands[10]{};
+    const uint8_t pixel[]{0, 0, 255, 255};
+    for (int i = 0; i < 10; ++i) {
+        auto& command = commands[i];
+        command.kind = static_cast<CrimsonDrawKind>(i + 1);
+        command.left = 100; command.top = 100.f + i * 40.f;
+        command.right = 500; command.bottom = command.top + 30;
+        command.utf8 = "Overlay Text Render Test";
+        command.wide = L"宽字符叠加层文字测试";
+        command.text_style = &drawParams;
+        command.color = goldText;
+        command.radius = 4;
+        command.pixels = pixel;
+        command.pixel_width = command.pixel_height = 1;
+        command.stride = command.byte_count = 4;
+    }
+    CMM_EXPECT(!TestApi().submit_draw_commands(commands, 10));
+    {
+        cmm::api::DrawScope scope(dcRt);
+        CMM_EXPECT(!TestApi().submit_draw_commands(commands, CRIMSON_DRAW_MAX_COMMANDS + 1));
+        commands[9].byte_count = 3;
+        CMM_EXPECT(!TestApi().submit_draw_commands(commands, 10));
+        commands[9].byte_count = 4;
+        CMM_EXPECT(TestApi().submit_draw_commands(commands, 10));
+    }
+    CMM_EXPECT(!TestApi().submit_draw_commands(commands, 1));
+    CMM_EXPECT(SUCCEEDED(dcRt->EndDraw()));
 
     // 验证第三方模组通过叠加层绘制包含图元、文字与 HDR 信息的完整 HUD
     // Verify third-party mod rendering full HUD containing primitives, text and HDR info via overlay
@@ -3366,6 +3421,8 @@ int TestScrollingTextRendering();
 int BenchmarkMenuScrolling();
 int TestControlRefinements();
 int TestChartControl();
+int TestTextLayout();
+int TestGfxSurface();
 int TestToasts();
 int TestRowTooltips();
 int TestCloseEscapeIsolation();
@@ -3403,6 +3460,7 @@ int TestNativeInputIsolation();
 int TestTabScroll();
 int TestModKeyHints();
 int TestDcompBackend();
+int TestNativeComposition();
 int TestQueryGenerations();
 int TestFileBrowserBackgroundIo();
 int TestSdkCompatibility();
@@ -3431,11 +3489,15 @@ int main() {
         if (TestGameLanguageDetection() || TestSdkLocalization()) return 1;
         return TestSdkApp();
     }
+    if (std::getenv("CMM_TEST_TEXT_LAYOUT_ONLY")) return TestTextLayout();
+    if (std::getenv("CMM_TEST_GFX_ONLY")) return TestGfxSurface();
     if (std::getenv("CMM_TEST_THREAD_DUMP_ONLY")) return TestThreadDump();
+    if (std::getenv("CMM_TEST_NATIVE_COMPOSITION_ONLY")) return TestNativeComposition();
     if (std::getenv("CMM_TEST_PRESENT_ONLY")) {
         if (RunPreparedTest(TestPresentBackendBackBufferLifetime) != 0) return 1;
         return 0;
     }
+    if (std::getenv("CMM_TEST_SHADOW_ONLY")) return RunPreparedTest(TestTextShadowPixels);
     if (std::getenv("CMM_TEST_RGB_ONLY")) return TestRgbColorControl();
     if (std::getenv("CMM_TEST_WNDPROC_RAW")) {
         if (TestSdkCompatibility() != 0 || TestSdkCompatibilityAnsi() != 0 ||
@@ -3475,6 +3537,8 @@ int main() {
     if (std::getenv("CMM_BENCH_MENU")) return BenchmarkMenuScrolling();
     if (std::getenv("CMM_BENCH_RENDER")) return RunPreparedTest(TestScrollingTextRendering);
     if (std::getenv("CMM_BENCH_REBUILD")) return BenchmarkRebuildCost();
+    if (TestTextLayout() != 0) return 1;
+    if (TestGfxSurface() != 0) return 1;
     if (RunPreparedTest(TestCallbackWatchdog) != 0) return 1;
     if (RunPreparedTest(TestCallbackTimeoutConfig) != 0) return 1;
     if (std::getenv("CMM_TEST_BINDINGS_ONLY")) {

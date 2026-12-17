@@ -1,9 +1,14 @@
 #include "cmm_ui_hud.h"
+#include "crimson_mod_menu.hpp"
 
 #include "core/cmm_config.h"
 #include "core/cmm_diagnostics.h"
 #include "core/cmm_environment.h"
 #include "mod_discovery/cmm_registry.h"
+#include "bridge/cmm_i18n.h"
+#include "core/cmm_background_task.h"
+#include "overlay/cmm_font_loader.h"
+#include "overlay/cmm_system_fonts.h"
 
 #include <algorithm>
 #include <cmath>
@@ -13,7 +18,7 @@
 
 // 本文件：紧凑性能叠加层实现 —— 250 毫秒刷新一次读数，逐帧只用已缓存的字形宽度绘制
 // This file: implements the compact performance overlay — readings refresh every 250 milliseconds and each frame only
-// draws with the cached glyph advance
+// draws with the cached text advances
 //
 // [Design] 外观为设计和功能需要：这是宿主自己的诊断读数面板，游戏内没有对应的黑色小面板或等宽字形排版，
 // 因此配色只锚定 [GameCSS] cdcommon_font.css:10 .font-text-main 的 #f6f0f0 文字色，黑底与透明度由玩家设置。
@@ -23,6 +28,18 @@
 
 namespace cmm::ui {
 namespace {
+
+struct HudFontCache {
+    BackgroundTask<std::shared_ptr<rendering::NativeFont>> pending;
+    std::shared_ptr<rendering::NativeFont> font;
+    std::string requestedLanguage;
+    std::string loadedLanguage;
+    std::uint64_t requestedRevision = 0;
+    std::uint64_t loadedRevision = 0;
+    std::uint64_t nextPoll = 0;
+};
+
+thread_local HudFontCache g_font;
 
 // 读数刷新周期：250 毫秒足够稳定，也让逐帧工作只剩绘制
 // Reading refresh period: 250 milliseconds is steady enough while leaving only drawing to each frame
@@ -52,23 +69,14 @@ struct HudSpan {
 
 using HudRow = std::vector<HudSpan>;
 
-// 绘制缓存：目标、工厂或字号变化时整体重建，其余帧只画不建
-// Draw cache: rebuilt as a whole when the target, factory or font size changes, and only used otherwise
+// [GameCSS] cdcommon_font.css:10 .font-text-main 提供正文色，诊断面板沿用当前游戏语言字体。
+// [GameCSS] cdcommon_font.css:10 .font-text-main supplies the text color for the diagnostic readout.
 struct HudResources {
-    ID2D1RenderTarget* target = nullptr;
-    IDWriteFactory* dwrite = nullptr;
-    IDWriteTextFormat* format = nullptr;
-    ID2D1SolidColorBrush* text = nullptr;
-    ID2D1SolidColorBrush* label = nullptr;
-    ID2D1SolidColorBrush* box = nullptr;
-    ID2D1SolidColorBrush* edge = nullptr;
-    float fontPx = 0.0f;
-    float advance = 0.0f;
-    float lineHeight = 0.0f;
-    float padding = 0.0f;
-    float radius = 0.0f;
-    unsigned boxRgb = 0xFFFFFFFFu;
-    unsigned boxOpacity = 0xFFFFFFFFu;
+    float fontPx{}, lineHeight{}, padding{}, radius{}, textWidth{};
+    const rendering::NativeFont* measuredWith = nullptr;
+    std::vector<float> advances;
+    std::vector<rendering::PositionedGlyph> glyphs;
+    crimson::DrawList draw;
 };
 
 HudResources g_res;
@@ -77,21 +85,11 @@ HudResources g_res;
 // Reading cache: rebuilds the row data only when the refresh period elapses
 struct HudFrame {
     std::vector<HudRow> rows;
+    std::vector<float> fps;
     std::uint64_t lastRefresh = 0;
 };
 
 HudFrame g_frame;
-
-// UTF-8 转宽字符串，供 DirectWrite 绘制使用
-// Convert UTF-8 to a wide string for DirectWrite
-std::wstring Utf8ToWide(const std::string& u8) {
-    if (u8.empty()) return {};
-    const int n = MultiByteToWideChar(CP_UTF8, 0, u8.c_str(), static_cast<int>(u8.size()), nullptr, 0);
-    if (n <= 0) return {};
-    std::wstring out(static_cast<std::size_t>(n), L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, u8.c_str(), static_cast<int>(u8.size()), out.data(), n);
-    return out;
-}
 
 // 定点格式化：避免把精度差异留给流格式化的全局状态
 // Fixed-point formatting so precision never depends on stream global state
@@ -128,6 +126,10 @@ std::string ShortenName(const std::string& name) {
 void BuildRows() {
     FrameTimingSummary frame{};
     Diagnostics::Instance().SnapshotFrame(&frame);
+    if (std::isfinite(frame.average_fps) && frame.average_fps > 0) {
+        if (g_frame.fps.size() == 120) g_frame.fps.erase(g_frame.fps.begin());
+        g_frame.fps.push_back(static_cast<float>(frame.average_fps));
+    }
     std::vector<OverlayLayerTiming> layers;
     Diagnostics::Instance().SnapshotOverlay(&layers);
 
@@ -250,128 +252,110 @@ void BuildRows() {
     }
 }
 
-// 计算 10 个等宽字符的推进量，用于逐段定位；等宽字体的单字符宽度恒定
-// Measure the advance of ten fixed-width glyphs for run placement; a monospace face has one constant character width
-float MeasureAdvance(ID2D1RenderTarget* dc, IDWriteFactory* dwrite, IDWriteTextFormat* format) {
-    if (!dc || !dwrite || !format) return 0.0f;
-    IDWriteTextLayout* layout = nullptr;
-    if (FAILED(dwrite->CreateTextLayout(L"0000000000", 10, format, 4096.0f, 64.0f, &layout)) || !layout) return 0.0f;
-    DWRITE_TEXT_METRICS metrics{};
-    const HRESULT measured = layout->GetMetrics(&metrics);
-    layout->Release();
-    if (FAILED(measured) || metrics.width <= 0.0f) return 0.0f;
-    return metrics.width / 10.0f;
-}
-
-// 释放全部缓存对象，供重建与停止共用
-// Release every cached object, shared by rebuilding and shutdown
-void ReleaseResources() {
-    if (g_res.format) { g_res.format->Release(); g_res.format = nullptr; }
-    if (g_res.text) { g_res.text->Release(); g_res.text = nullptr; }
-    if (g_res.label) { g_res.label->Release(); g_res.label = nullptr; }
-    if (g_res.box) { g_res.box->Release(); g_res.box = nullptr; }
-    if (g_res.edge) { g_res.edge->Release(); g_res.edge = nullptr; }
-    g_res.target = nullptr;
-    g_res.dwrite = nullptr;
-    g_res.fontPx = 0.0f;
-    g_res.advance = 0.0f;
-    g_res.lineHeight = 0.0f;
-    g_res.padding = 0.0f;
-    g_res.radius = 0.0f;
-    g_res.boxRgb = 0xFFFFFFFFu;
-    g_res.boxOpacity = 0xFFFFFFFFu;
-}
-
-// 准备绘制资源：目标、工厂或字号变化时整体重建
-// Prepare draw resources, rebuilding everything when the target, factory or font size changes
-bool EnsureResources(ID2D1RenderTarget* dc, IDWriteFactory* dwrite, float screenHeight) {
-    if (!dc || !dwrite) return false;
-    const float scale = std::clamp(screenHeight / 1080.0f, 1.0f, kMaxFontScale);
-    const float fontPx = std::round(kBaseFontPx * scale);
-    const bool reusable = g_res.format && g_res.text && g_res.label && g_res.target == dc &&
-                          g_res.dwrite == dwrite && g_res.fontPx == fontPx && g_res.advance > 0.0f;
-    if (reusable) return true;
-    ReleaseResources();
-
-    IDWriteTextFormat* format = nullptr;
-    if (FAILED(dwrite->CreateTextFormat(L"Consolas", nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL,
-                                        DWRITE_FONT_STRETCH_NORMAL, fontPx, L"", &format)) ||
-        !format) {
-        return false;
-    }
-    format->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-    format->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
-    format->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
-    const float advance = MeasureAdvance(dc, dwrite, format);
-    if (advance <= 0.0f) {
-        format->Release();
-        return false;
-    }
-    g_res.format = format;
-    g_res.advance = advance;
-    g_res.fontPx = fontPx;
-    g_res.lineHeight = std::round(fontPx * kLineHeightPerFontPx);
-    g_res.padding = std::round(fontPx * kPaddingPerFontPx);
-    g_res.radius = std::max(2.0f, std::round(fontPx * kRadiusPerFontPx));
-    g_res.target = dc;
-    g_res.dwrite = dwrite;
-    // 正文白与说明灰：与面板其余文字一致，透明度只作用在底板
-    // Body white and caption grey match the rest of the panel, and transparency only affects the backdrop
-    dc->CreateSolidColorBrush(D2D1::ColorF(0xF6F0F0), &g_res.text);
-    dc->CreateSolidColorBrush(D2D1::ColorF(0x969690), &g_res.label);
-    dc->CreateSolidColorBrush(D2D1::ColorF(0xFFFFFF, 0.16f), &g_res.edge);
-    return g_res.text && g_res.label && g_res.edge;
-}
-
 }  // 结束匿名命名空间。
    // End the anonymous namespace.
+
+rendering::NativeFont* GetCompactHudFont() {
+    const auto now = GetTickCount64();
+    const auto language = I18nManager::Instance().GetActiveLanguage();
+    if (g_font.pending && g_font.pending->Status() != BackgroundStatus::Pending) {
+        if (const auto* result = g_font.pending->Get(); result && *result) {
+            g_font.font = *result;
+            g_font.loadedLanguage = g_font.requestedLanguage;
+            g_font.loadedRevision = g_font.requestedRevision;
+        } else {
+            g_font.nextPoll = now + 1000;
+        }
+        g_font.pending.reset();
+    }
+    auto current = [&]() { return g_font.loadedLanguage == language ? g_font.font.get() : nullptr; };
+    if (now < g_font.nextPoll || g_font.pending) return current();
+    g_font.nextPoll = now + kRefreshIntervalMs;
+
+    auto& loader = FontLoader::Instance();
+    if (!loader.IsReady()) return current();
+    const auto revision = loader.GameFontRevision();
+    if (current() && revision == g_font.loadedRevision) return current();
+
+    // 先等归档索引就绪，再在后台解析当前语言的字体。只有游戏字体不可用才查已安装字体。
+    // Wait for the game catalog, then parse the current-language font in the background. Look up installed fonts only if no game font is usable.
+    auto task = SubmitBackgroundTask<std::shared_ptr<rendering::NativeFont>>(
+        BackgroundLane::GameFont, BackgroundApartment::Mta, [language] {
+            auto& loader = FontLoader::Instance();
+            for (const auto& bytes : loader.GetGameFontSources(language)) {
+                if (auto native = rendering::NativeFont::Open(*bytes))
+                    return std::shared_ptr<rendering::NativeFont>(std::move(native));
+            }
+            if (auto native = OpenInstalledFont(loader.GetFallbackFontFamily(language)))
+                return std::shared_ptr<rendering::NativeFont>(std::move(native));
+            if (auto native = OpenInstalledFont(L"Segoe UI"))
+                return std::shared_ptr<rendering::NativeFont>(std::move(native));
+            return std::shared_ptr<rendering::NativeFont>(OpenInstalledFont({}));
+        });
+    if (task) {
+        g_font.requestedLanguage = language;
+        g_font.requestedRevision = revision;
+        g_font.pending = std::move(task);
+    }
+    return current();
+}
 
 bool CompactPerformanceOverlayEnabled() noexcept {
     if (!Diagnostics::Instance().Enabled()) return false;
     return HostConfigStore::Instance().GetCompactOverlaySettings().enabled;
 }
 
-void RenderCompactPerformanceOverlay(ID2D1RenderTarget* dc, IDWriteFactory* dwrite, float screenWidth, float screenHeight) {
-    if (!dc || !dwrite) return;
+void RenderCompactPerformanceOverlay(const CrimsonModMenuApiV1& api, float screenWidth, float screenHeight,
+                                     rendering::NativeFont* measurementFont) {
+    if (!CRIMSON_API_HAS(api, submit_draw_commands)) return;
     const auto settings = HostConfigStore::Instance().GetCompactOverlaySettings();
     if (!settings.enabled || !Diagnostics::Instance().Enabled()) return;
-    if (!EnsureResources(dc, dwrite, screenHeight)) return;
+    // [GameCSS] cdcommon_font.css:10 .font-text-main 的文字色不随面板透明度变化。
+    // [GameCSS] cdcommon_font.css:10 .font-text-main keeps its color independent of panel opacity.
+    const float fontPx = std::round(kBaseFontPx * std::clamp(screenHeight / 1080.f, 1.f, kMaxFontScale));
+    if (!measurementFont) measurementFont = GetCompactHudFont();
+    if (!measurementFont) return;
+    bool remeasure = measurementFont != g_res.measuredWith || fontPx != g_res.fontPx;
+    if (fontPx != g_res.fontPx) {
+        g_res.fontPx = fontPx;
+        g_res.lineHeight = std::round(fontPx * kLineHeightPerFontPx);
+        g_res.padding = std::round(fontPx * kPaddingPerFontPx);
+        g_res.radius = std::max(2.f, std::round(fontPx * kRadiusPerFontPx));
+    }
 
     const std::uint64_t now = GetTickCount64();
     if (g_frame.lastRefresh == 0 || now - g_frame.lastRefresh >= kRefreshIntervalMs) {
         g_frame.lastRefresh = now;
         BuildRows();
         RequestLiveMetricsSample();
+        remeasure = true;
     }
     if (g_frame.rows.empty()) return;
 
-    // 底板颜色与透明度变化时重建画刷，其余帧复用
-    // The backdrop brush is rebuilt when the colour or opacity changes and reused otherwise
-    const unsigned opacity = std::clamp(settings.opacity_percent, 20u, 100u);
-    if (!g_res.box || g_res.boxRgb != settings.rgb || g_res.boxOpacity != opacity) {
-        if (g_res.box) {
-            g_res.box->Release();
-            g_res.box = nullptr;
+    // [GameCSS] cdcommon_font.css:10 .font-text-main 使用当前语言字体。按实际字宽定位同一行的不同颜色。
+    // [GameCSS] cdcommon_font.css:10 .font-text-main uses the language font. Position colored spans by their measured width.
+    if (remeasure) {
+        g_res.measuredWith = measurementFont;
+        g_res.advances.clear();
+        g_res.textWidth = 0.f;
+        for (const auto& row : g_frame.rows) {
+            float rowWidth = 0.f;
+            for (const auto& span : row) {
+                float advance = fontPx * .6f * static_cast<float>(span.text.size());
+                if (measurementFont && measurementFont->ShapeLine(span.text, fontPx, g_res.glyphs)) {
+                    advance = 0.f;
+                    for (const auto& glyph : g_res.glyphs) advance += glyph.advance;
+                }
+                advance = (std::max)(0.f, advance);
+                rowWidth += advance;
+                g_res.advances.push_back(advance);
+            }
+            g_res.textWidth = (std::max)(g_res.textWidth, rowWidth);
         }
-        const float red = static_cast<float>((settings.rgb >> 16) & 0xFFu) / 255.0f;
-        const float green = static_cast<float>((settings.rgb >> 8) & 0xFFu) / 255.0f;
-        const float blue = static_cast<float>(settings.rgb & 0xFFu) / 255.0f;
-        const float alpha = static_cast<float>(opacity) / 100.0f;
-        dc->CreateSolidColorBrush(D2D1::ColorF(red, green, blue, alpha), &g_res.box);
-        g_res.boxRgb = settings.rgb;
-        g_res.boxOpacity = opacity;
-        if (!g_res.box) return;
     }
-
-    std::size_t maxChars = 0;
-    for (const auto& row : g_frame.rows) {
-        std::size_t chars = 0;
-        for (const auto& span : row) chars += span.text.size();
-        maxChars = std::max(maxChars, chars);
-    }
-    const float boxWidth = std::round(2.0f * g_res.padding + static_cast<float>(maxChars) * g_res.advance);
+    const float boxWidth = std::round(2.f * g_res.padding + g_res.textWidth);
     const float boxHeight = std::round(2.0f * g_res.padding +
-                                       static_cast<float>(g_frame.rows.size()) * g_res.lineHeight);
+                                       static_cast<float>(g_frame.rows.size() + 2) * g_res.lineHeight);
     // 四角定位：与屏幕边缘固定留 5 个设备像素，越界时整体回收到屏幕内
     // Corner placement: a fixed 5 device-pixel gap from the screen edge, pulled back inside on overflow
     constexpr float kScreenInset = 5.0f;
@@ -380,35 +364,54 @@ void RenderCompactPerformanceOverlay(ID2D1RenderTarget* dc, IDWriteFactory* dwri
     if (settings.corner == 1 || settings.corner == 3) left = std::max(0.0f, screenWidth - boxWidth - kScreenInset);
     if (settings.corner >= 2) top = std::max(0.0f, screenHeight - boxHeight - kScreenInset);
 
-    dc->SetTransform(D2D1::Matrix3x2F::Identity());
-    const D2D1_ROUNDED_RECT backdrop =
-        D2D1::RoundedRect(D2D1::RectF(left, top, left + boxWidth, top + boxHeight), g_res.radius, g_res.radius);
-    dc->FillRoundedRectangle(backdrop, g_res.box);
-    dc->DrawRoundedRectangle(backdrop, g_res.edge, 1.0f);
+    auto& draw = g_res.draw;
+    draw.Clear();
+    const CrimsonColorRGBA panelColor{uint8_t(settings.rgb >> 16), uint8_t(settings.rgb >> 8), uint8_t(settings.rgb),
+        uint8_t((std::clamp(settings.opacity_percent, 20u, 100u) * 255u + 50u) / 100u)};
+    const crimson::Point panelStart{left, top}, panelEnd{left + boxWidth, top + boxHeight};
+    draw.Rect(panelStart, panelEnd, {panelColor}, g_res.radius);
+    draw.Rect(panelStart, panelEnd, {{255, 255, 255, 41}, 1.f}, g_res.radius);
 
+    // [GameCSS] cdcommon_font.css:10 .font-text-main 的字体由宿主统一选择。
+    // [GameCSS] cdcommon_font.css:10 .font-text-main lets the host select the font for all text commands.
+    const CrimsonColorRGBA white{246, 240, 240, 255}, grey{150, 150, 144, 255};
+    const CrimsonDrawTextParams value{fontPx, &white, 0, 0, 0, nullptr};
+    const CrimsonDrawTextParams label{fontPx, &grey, 0, 0, 0, nullptr};
     float y = top + g_res.padding;
+    size_t advanceIndex = 0;
     for (const auto& row : g_frame.rows) {
         float x = left + g_res.padding;
         for (const auto& span : row) {
+            const float advance = g_res.advances[advanceIndex++];
             if (span.text.empty()) continue;
-            const auto wide = Utf8ToWide(span.text);
-            if (!wide.empty()) {
-                const D2D1_RECT_F bounds =
-                    D2D1::RectF(x, y, x + static_cast<float>(wide.size()) * g_res.advance + g_res.advance * 2.0f,
-                                y + g_res.lineHeight + g_res.fontPx);
-                ID2D1SolidColorBrush* brush = span.value ? g_res.text : g_res.label;
-                dc->DrawText(wide.c_str(), static_cast<UINT32>(wide.size()), g_res.format, bounds, brush,
-                             D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
-            }
-            x += static_cast<float>(span.text.size()) * g_res.advance;
+            draw.Text({x, y}, {x + advance + fontPx, y + g_res.lineHeight + fontPx},
+                      span.text.c_str(), span.value ? &value : &label);
+            x += advance;
         }
         y += g_res.lineHeight;
     }
+    // [GameCSS] cdcommon_font.css:10 .font-text-main 锚定读数，白色帧率折线是用户要求的诊断扩展。
+    // [GameCSS] cdcommon_font.css:10 .font-text-main anchors the readout. The white FPS trace is a requested diagnostic addition.
+    if (g_frame.fps.size() >= 2) {
+        const auto [lo, hi] = std::minmax_element(g_frame.fps.begin(), g_frame.fps.end());
+        const float range = std::max(1.f, *hi - *lo);
+        const float center = (*hi + *lo) * .5f;
+        const float step = (boxWidth - 2 * g_res.padding) / 119.f;
+        const auto heightAt = [&](float fps) { return y + g_res.lineHeight * (1.f - 1.8f * (fps - center) / range); };
+        for (size_t i = 1; i < g_frame.fps.size(); ++i) {
+            const float x = left + boxWidth - g_res.padding - step * static_cast<float>(g_frame.fps.size() - i - 1);
+            draw.Line({x - step, heightAt(g_frame.fps[i-1])}, {x, heightAt(g_frame.fps[i])},
+                      {{255,255,255,255}, 1.f});
+        }
+    }
+    draw.Flush(api);
 }
 
 void ReleaseCompactPerformanceOverlayResources() noexcept {
-    ReleaseResources();
+    g_res = {};
+    g_font = {};
     g_frame.rows.clear();
+    g_frame.fps.clear();
     g_frame.lastRefresh = 0;
 }
 

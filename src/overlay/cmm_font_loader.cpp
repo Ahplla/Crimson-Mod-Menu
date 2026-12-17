@@ -1,10 +1,10 @@
-// Crimson Mod Menu 游戏内嵌字体加载器：解析游戏 .pamt/.paz 归档，把 ui/fonts 字体注册为内存字体（DWrite + GDI）
-// Crimson Mod Menu in-game font loader: parses the game's .pamt/.paz archives and registers ui/fonts fonts as in-memory fonts (DWrite + GDI)
+// Crimson Mod Menu 游戏内嵌字体加载器：解析游戏 .pamt/.paz 归档，把 ui/fonts 字体注册为 GDI 私有内存字体并解析族名
+// Crimson Mod Menu in-game font loader: parses the game's .pamt/.paz archives, registers ui/fonts fonts as GDI private memory fonts and resolves their family names
 #include "cmm_font_loader.h"
+#include "rendering/cmm_native_text.h"
 #include "../core/cmm_log.h"
 #include "../core/cmm_background_task.h"
 #include "../bridge/cmm_i18n.h"
-#include "../core/cmm_com_release.h"
 
 #include <algorithm>
 #include <cctype>
@@ -12,7 +12,6 @@
 #include <fstream>
 #include <limits>
 #include <string_view>
-#include <stdexcept>
 
 // std::filesystem 别名
 // Alias for std::filesystem
@@ -339,17 +338,15 @@ bool ReadFileBounded(const fs::path& path, std::size_t maxBytes, std::vector<std
 } // namespace 匿名命名空间结束
 // anonymous namespace end
 
-// 工作对象独占归档和加载器；发布的快照拥有字体集合与字节，不借用工作线程状态。
-// The worker owns archives and loaders; published snapshots own collections and bytes instead of borrowing worker state.
+// 工作对象独占归档和加载器；发布的快照拥有字体字节，不借用工作线程状态。
+// The worker owns archives and loaders; published snapshots own the font bytes instead of borrowing worker state.
 struct FontLoader::AsyncState {
     struct Snapshot {
         std::wstring family;
-        Microsoft::WRL::ComPtr<IDWriteFontFallback> fallback;
-        std::shared_ptr<const std::vector<std::uint8_t>> bytes;
+        FontLoader::GameFontSources sources;
     };
     struct Catalog {
         std::shared_ptr<FontLoader> owner;
-        Microsoft::WRL::ComPtr<IDWriteFontCollection> collection;
         std::unordered_map<std::string, Snapshot> languages;
         std::vector<std::string> order;
         std::size_t count = 0;
@@ -381,10 +378,7 @@ void FontLoader::PollFontTask() {
             } priorityGuard;
             auto owner = std::shared_ptr<FontLoader>(new FontLoader, [](FontLoader* value) { delete value; });
             auto& worker = *owner;
-            Microsoft::WRL::ComPtr<IDWriteFactory> factory;
-            if (FAILED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_ISOLATED, __uuidof(IDWriteFactory),
-                    reinterpret_cast<IUnknown**>(factory.GetAddressOf())))) throw std::runtime_error("DWrite factory unavailable");
-            worker.InitializeWorker(nullptr, factory.Get(), root);
+            worker.InitializeWorker(nullptr, root);
             AsyncState::Catalog catalog;
             catalog.owner = owner;
             // 当前语言优先，其他游戏语言按稳定顺序补字；自动纳入归档里新增的 Basefont 语言。
@@ -418,12 +412,7 @@ void FontLoader::PollFontTask() {
                     }
                 }
             }
-            worker.RebuildDWriteFontCollection();
-            catalog.collection = worker.m_fontCollection;
             catalog.count = worker.m_loadedFonts.size();
-            if (!catalog.collection) resources.clear();
-            Microsoft::WRL::ComPtr<IDWriteFactory2> factory2;
-            factory.As(&factory2);
             for (const auto& code : keys) {
                 AsyncState::Snapshot snapshot;
                 std::vector<std::wstring> families;
@@ -431,31 +420,14 @@ void FontLoader::PollFontTask() {
                     const auto found = resources.find(language);
                     if (found == resources.end()) return;
                     const auto& font = worker.m_loadedFonts.at(found->second);
-                    if (families.empty()) {
-                        snapshot.family = font.familyName;
-                        snapshot.bytes = std::make_shared<const std::vector<std::uint8_t>>(font.ttfBytes);
-                    }
-                    if (std::find(families.begin(), families.end(), font.familyName) == families.end()) families.push_back(font.familyName);
+                    if (std::find(families.begin(), families.end(), font.familyName) != families.end()) return;
+                    if (families.empty()) snapshot.family = font.familyName;
+                    families.push_back(font.familyName);
+                    snapshot.sources.emplace_back(owner, &font.ttfBytes);
                 };
                 addFamily(code);
                 for (const auto& language : catalog.order) addFamily(language);
                 if (families.empty()) snapshot.family = worker.GetFallbackFontFamily(code);
-                if (factory2) {
-                    Microsoft::WRL::ComPtr<IDWriteFontFallbackBuilder> builder;
-                    if (SUCCEEDED(factory2->CreateFontFallbackBuilder(&builder))) {
-                        std::vector<const wchar_t*> names;
-                        for (const auto& family : families) names.push_back(family.c_str());
-                        const DWRITE_UNICODE_RANGE range{0, 0x10ffff};
-                        if (!names.empty()) builder->AddMapping(&range, 1, names.data(), static_cast<UINT32>(names.size()), catalog.collection.Get());
-                        Microsoft::WRL::ComPtr<IDWriteFontFallback> system;
-                        if (SUCCEEDED(factory2->GetSystemFontFallback(&system))) builder->AddMappings(system.Get());
-                        // 所有游戏与系统映射之后，使用 Windows 默认界面字体作最终兜底。
-                        // After all game and system mappings, use the Windows default UI family as the final fallback.
-                        const wchar_t* defaultFamily = L"Segoe UI";
-                        builder->AddMapping(&range, 1, &defaultFamily, 1);
-                        builder->CreateFontFallback(&snapshot.fallback);
-                    }
-                }
                 catalog.languages.emplace(code, std::move(snapshot));
             }
             LogInfo("Game font catalog ready: fonts=%zu language_profiles=%zu", catalog.count, catalog.languages.size());
@@ -463,7 +435,7 @@ void FontLoader::PollFontTask() {
         });
 }
 
-bool FontLoader::Initialize(HMODULE, IDWriteFactory*, const std::filesystem::path& root) {
+bool FontLoader::Initialize(HMODULE, const std::filesystem::path& root) {
     std::lock_guard lock(m_mutex);
     if (!m_async || (!root.empty() && root != m_async->root)) {
         auto next = std::make_shared<AsyncState>();
@@ -498,55 +470,49 @@ std::wstring FontLoader::ResolveFontFamilyForLanguage(const std::string& languag
     return found == languages.end() ? GetFallbackFontFamily(code) : found->second.family;
 }
 
-Microsoft::WRL::ComPtr<IDWriteFontFallback> FontLoader::GetFontFallback(const std::string& language) const {
-    std::lock_guard lock(m_mutex);
-    if (!m_async || !m_async->catalog) return {};
-    const auto& languages = m_async->catalog->languages;
-    auto found = languages.find(language.empty() ? m_async->language : LowerAscii(language));
-    if (found == languages.end()) found = languages.find("");
-    return found == languages.end() ? nullptr : found->second.fallback;
-}
-
-void FontLoader::ApplyFontFallback(IDWriteTextFormat* format) const {
-    if (!format) return;
-    Microsoft::WRL::ComPtr<IDWriteTextFormat1> extended;
-    const auto fallback = GetFontFallback();
-    if (fallback && SUCCEEDED(format->QueryInterface(IID_PPV_ARGS(&extended)))) extended->SetFontFallback(fallback.Get());
-}
-
 // 单例访问
 // Singleton access
 bool FontLoader::CopyGameFont(wchar_t* family, uint32_t capacity, void** collection) const {
     if (!collection) return false;
+    // 字体集已随 DirectWrite 依赖移除，旧槽位始终为空指针。
+    // The collection went away with the DirectWrite dependency, so the legacy slot is always null.
     *collection = nullptr;
     if (!family || !capacity) return false;
     family[0] = 0;
     std::unique_lock<std::mutex> lock(m_mutex, std::try_to_lock);
     if (!lock.owns_lock() || !m_async) return false;
-    if (!m_async->catalog || !m_async->catalog->collection) return false;
+    if (!m_async->catalog) return false;
     const auto& languages = m_async->catalog->languages;
     auto found = languages.find(m_async->language);
     if (found == languages.end()) found = languages.find("");
     if (found == languages.end()) return false;
     const auto& snapshot = found->second;
-    if (!snapshot.bytes || snapshot.family.empty() || snapshot.family.size() >= capacity) return false;
+    if (snapshot.sources.empty() || snapshot.family.empty() || snapshot.family.size() >= capacity) return false;
     std::copy(snapshot.family.begin(), snapshot.family.end(), family);
     family[snapshot.family.size()] = 0;
-    m_async->catalog->collection.CopyTo(reinterpret_cast<IDWriteFontCollection**>(collection));
     return true;
 }
 
 bool FontLoader::CopyGameFontBytes(std::wstring& family, std::vector<std::uint8_t>& bytes, const std::string& language) const {
-    std::unique_lock lock(m_mutex, std::try_to_lock);
-    if (!lock.owns_lock() || !m_async) return false;
+    std::lock_guard lock(m_mutex);
+    if (!m_async) return false;
     if (!m_async->catalog) return false;
     const auto& languages = m_async->catalog->languages;
     auto found = languages.find(language.empty() ? m_async->language : LowerAscii(language));
     if (found == languages.end()) found = languages.find("");
-    if (found == languages.end() || !found->second.bytes) return false;
+    if (found == languages.end() || found->second.sources.empty()) return false;
     family = found->second.family;
-    bytes = *found->second.bytes;
+    bytes = *found->second.sources.front();
     return true;
+}
+
+FontLoader::GameFontSources FontLoader::GetGameFontSources(const std::string& language) const {
+    std::lock_guard lock(m_mutex);
+    if (!m_async || !m_async->catalog) return {};
+    const auto& languages = m_async->catalog->languages;
+    auto found = languages.find(language.empty() ? m_async->language : LowerAscii(language));
+    if (found == languages.end()) found = languages.find("");
+    return found == languages.end() ? GameFontSources{} : found->second.sources;
 }
 
 FontLoader& FontLoader::Instance() {
@@ -554,35 +520,15 @@ FontLoader& FontLoader::Instance() {
     return *s_instance;
 }
 
-// 初始化字体加载器：注册 DirectWrite 内存字体加载器，定位游戏根目录并索引字体归档
-// Initialize the font loader: register the DirectWrite in-memory font loader, locate the game root, and index the font archives
-bool FontLoader::InitializeWorker(HMODULE selfModule, IDWriteFactory* dwriteFactory, const std::filesystem::path& gameRootOverride) {
+// 初始化字体加载器：定位游戏根目录并索引字体归档
+// Initialize the font loader: locate the game root and index the font archives
+bool FontLoader::InitializeWorker(HMODULE selfModule, const std::filesystem::path& gameRootOverride) {
     (void)selfModule;
     std::lock_guard<std::mutex> lock(m_mutex);
 
-    // 升级到 IDWriteFactory5 并注册内存字体文件加载器（幂等，只执行一次）
-    // Upgrade to IDWriteFactory5 and register the in-memory font file loader (idempotent, runs once)
-    if (dwriteFactory && !m_dwriteFactory5) {
-        if (SUCCEEDED(dwriteFactory->QueryInterface(__uuidof(IDWriteFactory5),
-                                                    reinterpret_cast<void**>(&m_dwriteFactory5))) &&
-            m_dwriteFactory5) {
-            if (SUCCEEDED(m_dwriteFactory5->CreateInMemoryFontFileLoader(&m_memFontLoader)) &&
-                m_memFontLoader) {
-                if (SUCCEEDED(m_dwriteFactory5->RegisterFontFileLoader(m_memFontLoader))) {
-                    m_loaderRegistered = true;
-                } else {
-                    SafeRelease(&m_memFontLoader);
-                }
-            }
-        }
-    }
-
-    // 已初始化且未给定新的游戏根目录：仅在需要时重建字体集合后直接返回
-    // Already initialized with no new game root: rebuild the font collection if needed, then return
+    // 已初始化且未给定新的游戏根目录：归档索引已就绪，直接返回
+    // Already initialized with no new game root: the archive index is ready, so return early
     if (m_initialized && gameRootOverride.empty()) {
-        if (!m_loadedFonts.empty() && !m_fontCollection) {
-            RebuildDWriteFontCollection();
-        }
         return true;
     }
 
@@ -614,26 +560,18 @@ bool FontLoader::InitializeWorker(HMODULE selfModule, IDWriteFactory* dwriteFact
 
     IndexGameFontArchives();
     m_initialized = true;
-    LogInfo("FontLoader initialized: game_root=%ls indexed_fonts=%zu dwrite5=%d",
-            m_gameRoot.c_str(), m_archiveEntries.size(), m_loaderRegistered ? 1 : 0);
+    LogInfo("FontLoader initialized: game_root=%ls indexed_fonts=%zu",
+            m_gameRoot.c_str(), m_archiveEntries.size());
     return true;
 }
 
-// 关闭加载器：释放自有 DWrite 引用、移除 GDI 内存字体、清空索引与缓存。
-// Shut down the loader: release owned DWrite references, remove GDI memory fonts and clear indexes and caches.
+// 关闭加载器：移除 GDI 内存字体、清空索引与缓存。
+// Shut down the loader: remove GDI memory fonts and clear indexes and caches.
 void FontLoader::Shutdown() {
     std::lock_guard<std::mutex> lock(m_mutex);
     // 撤销发布端引用即可；在途任务持有独立工作对象，旧结果不会进入新的会话。
     // Drop publication references; in-flight tasks own independent workers and cannot publish into a new session.
     m_async.reset();
-    SafeRelease(&m_fontCollection);
-    // 独立工厂持有原生内存加载器，字体集合也持有工厂；由最后一个 COM 引用释放注册。
-    // The isolated factory owns its native loader and font collections retain the factory; the last COM reference releases registration.
-    // 提前注销会使模组仍持有的集合无法创建字体面。
-    // Early unregistration would prevent collections still held by mods from creating font faces.
-    m_loaderRegistered = false;
-    SafeRelease(&m_memFontLoader);
-    SafeRelease(&m_dwriteFactory5);
 
     for (auto& [key, font] : m_loadedFonts) {
         if (font.gdiFontHandle) {
@@ -861,8 +799,8 @@ bool FontLoader::LoadFontFromArchive(const std::string& resourcePath,
     return false;
 }
 
-// 把一份 TTF 字节注册为内存字体：DWrite 内存加载器解析字体族名，同时注册 GDI 私有字体
-// Register a TTF blob as an in-memory font: the DWrite memory loader resolves the family name and a GDI private font is added too
+// 把一份 TTF 字节注册为内存字体：字体名称表解析族名，同时注册 GDI 私有内存字体
+// Register a TTF blob as an in-memory font: the font's name table resolves the family and a GDI private memory font is added too
 bool FontLoader::RegisterMemoryFont(const std::string& cacheKey,
                                     std::vector<std::uint8_t>&& ttfBytes,
                                     std::wstring* outFamily) {
@@ -873,56 +811,18 @@ bool FontLoader::RegisterMemoryFont(const std::string& cacheKey,
     LoadedMemoryFont font;
     font.ttfBytes = std::move(ttfBytes);
 
-    // 1. 通过 DirectWrite 内存加载器解析真实字体族名，零磁盘写入
-    // 1. Resolve the real font family name via the DirectWrite in-memory loader (zero disk writes)
-    if (m_dwriteFactory5 && m_memFontLoader && m_loaderRegistered) {
-        IDWriteFontFile* fontFile = nullptr;
-        HRESULT hr = m_memFontLoader->CreateInMemoryFontFileReference(
-            m_dwriteFactory5,
-            font.ttfBytes.data(),
-            static_cast<UINT32>(font.ttfBytes.size()),
-            nullptr,
-            &fontFile
-        );
-        if (SUCCEEDED(hr) && fontFile) {
-            BOOL isSupported = FALSE;
-            DWRITE_FONT_FILE_TYPE fileType = DWRITE_FONT_FILE_TYPE_UNKNOWN;
-            DWRITE_FONT_FACE_TYPE faceType = DWRITE_FONT_FACE_TYPE_UNKNOWN;
-            UINT32 faceCount = 0;
-            if (SUCCEEDED(fontFile->Analyze(&isSupported, &fileType, &faceType, &faceCount)) &&
-                isSupported && faceCount > 0) {
-                IDWriteFontFace3* face3 = nullptr;
-                IDWriteFontFaceReference* faceRef = nullptr;
-                if (SUCCEEDED(m_dwriteFactory5->CreateFontFaceReference(fontFile, 0, DWRITE_FONT_SIMULATIONS_NONE, &faceRef)) &&
-                    faceRef) {
-                    if (SUCCEEDED(faceRef->CreateFontFace(&face3)) && face3) {
-                        IDWriteLocalizedStrings* names = nullptr;
-                        if (SUCCEEDED(face3->GetFamilyNames(&names)) && names && names->GetCount() > 0) {
-                            UINT32 idx = 0;
-                            BOOL exists = FALSE;
-                            // 优先取 en-us 语言名；找不到则退回第 0 个
-                            // Prefer the en-us locale name; fall back to index 0 if absent
-                            if (FAILED(names->FindLocaleName(L"en-us", &idx, &exists)) || !exists) {
-                                idx = 0;
-                            }
-                            UINT32 len = 0;
-                            if (SUCCEEDED(names->GetStringLength(idx, &len)) && len > 0) {
-                                std::wstring fam(len + 1u, L'\0');
-                                if (SUCCEEDED(names->GetString(idx, fam.data(), len + 1u))) {
-                                    fam.resize(len);
-                                    font.familyName = std::move(fam);
-                                }
-                            }
-                            names->Release();
-                        }
-                        face3->Release();
-                    }
-                    faceRef->Release();
-                }
-            }
-            fontFile->Release();
+    // 1. 通过原生文本层的 FreeType 名称表解析真实字体族名，零磁盘写入，优先常规字面
+    // 1. Resolve the real family name through the native text layer's FreeType name table (regular face first), zero disk writes
+    const auto faces = rendering::NativeFont::Describe(font.ttfBytes);
+    std::wstring family;
+    for (const auto& face : faces) {
+        if (face.regular) {
+            family = face.family;
+            break;
         }
     }
+    if (family.empty() && !faces.empty()) family = faces.front().family;
+    font.familyName = std::move(family);
 
     // 未能识别字体族时不注册 GDI 句柄，避免失败重试覆盖旧句柄。
     // Do not register a GDI handle without a resolved family, preventing failed retries from replacing leaked handles.
@@ -947,52 +847,6 @@ bool FontLoader::RegisterMemoryFont(const std::string& cacheKey,
     if (outFamily) *outFamily = font.familyName;
     m_loadedFonts[cacheKey] = std::move(font);
     return true;
-}
-
-// 用所有已加载的内存字体重建 DirectWrite 字体集合（先释放旧集合）
-// Rebuild the DirectWrite font collection from all loaded in-memory fonts (releasing the old one first)
-void FontLoader::RebuildDWriteFontCollection() {
-    SafeRelease(&m_fontCollection);
-    if (!m_dwriteFactory5 || !m_memFontLoader || !m_loaderRegistered || m_loadedFonts.empty()) {
-        return;
-    }
-
-    IDWriteFontSetBuilder1* builder = nullptr;
-    if (FAILED(m_dwriteFactory5->CreateFontSetBuilder(&builder)) || !builder) {
-        return;
-    }
-
-    bool anyAdded = false;
-    for (const auto& [key, font] : m_loadedFonts) {
-        IDWriteFontFile* fontFile = nullptr;
-        if (SUCCEEDED(m_memFontLoader->CreateInMemoryFontFileReference(
-                m_dwriteFactory5,
-                font.ttfBytes.data(),
-                static_cast<UINT32>(font.ttfBytes.size()),
-                nullptr,
-                &fontFile)) && fontFile) {
-            if (SUCCEEDED(builder->AddFontFile(fontFile))) {
-                anyAdded = true;
-            }
-            fontFile->Release();
-        }
-    }
-
-    if (anyAdded) {
-        IDWriteFontSet* fontSet = nullptr;
-        if (SUCCEEDED(builder->CreateFontSet(&fontSet)) && fontSet) {
-            m_dwriteFactory5->CreateFontCollectionFromFontSet(fontSet, &m_fontCollection);
-            fontSet->Release();
-        }
-    }
-    builder->Release();
-}
-
-// 获取当前的 DWrite 字体集合（可能为空）
-// Get the current DWrite font collection (may be null)
-Microsoft::WRL::ComPtr<IDWriteFontCollection> FontLoader::GetFontCollection() const {
-    std::lock_guard<std::mutex> lock(m_mutex);
-    return m_async && m_async->catalog ? m_async->catalog->collection : nullptr;
 }
 
 // 已注册为内存字体的数量

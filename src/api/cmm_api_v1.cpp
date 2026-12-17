@@ -1,3 +1,7 @@
+#include <atomic>
+#include "cmm_draw_scope.h"
+#include "rendering/cmm_gfx.h"
+#include <cmath>
 // v1 适配器只通过函数表对外暴露操作；内部状态由共享服务管理。
 // The v1 adapter exposes operations only through its table; shared services own internal state.
 #include "crimson_mod_menu_api.h"
@@ -135,9 +139,6 @@ void DefaultTextEditorStyle(CrimsonTextEditorStyle* style) {
     cmm::api::GuardedVoid("DefaultTextEditorStyle", [&] { cmm::ui::DefaultTextEditorStyle(style); });
 }
 
-uint32_t DrawTextEditor(CrimsonTextEditorHandle editor, void* d2d1_render_target, float x, float y, float width, float height, const CrimsonTextEditorStyle* style) {
-    return cmm::api::Guarded("DrawTextEditor", uint32_t{0}, [&] { return cmm::ui::DrawTextEditor(editor, d2d1_render_target, x, y, width, height, style); });
-}
 
 uint32_t GetTextEditorText(CrimsonTextEditorHandle editor, char* buffer, uint32_t capacity) {
     return cmm::api::Guarded("GetTextEditorText", uint32_t{0}, [&] { return cmm::ui::GetTextEditorText(editor, buffer, capacity); });
@@ -151,13 +152,7 @@ int FocusTextEditor(CrimsonTextEditorHandle editor) {
     return cmm::api::Guarded("FocusTextEditor", 0, [&] { return cmm::ui::FocusTextEditor(editor); });
 }
 
-int DrawTextUtf8(void* d2d1_render_target, const char* text_utf8, float x, float y, float width, float height, const CrimsonDrawTextParams* params) {
-    return cmm::api::Guarded("DrawTextUtf8", 0, [&] { return cmm::DrawTextUtf8Ex(d2d1_render_target, text_utf8, x, y, width, height, params); });
-}
 
-int DrawTextWide(void* d2d1_render_target, const wchar_t* text_wide, float x, float y, float width, float height, const CrimsonDrawTextParams* params) {
-    return cmm::api::Guarded("DrawTextWide", 0, [&] { return cmm::DrawTextWideEx(d2d1_render_target, text_wide, x, y, width, height, params); });
-}
 
 int RefreshImpl(const char* mod_id, const char* tab_key, CrimsonRefreshScope scope) {
     auto& registry = cmm::ModRegistry::Instance();
@@ -183,8 +178,12 @@ int SetItemCallbacks(const char* mod_id, const char* item_key, const CrimsonItem
     return cmm::api::Guarded("SetItemCallbacks", 0, [&] { return (mod_id && item_key && cmm::ModRegistry::Instance().SetItemCallbacks(mod_id, item_key, callbacks)) ? 1 : 0; });
 }
 
-int SetOverlayLayer(const char* mod_id, const char* layer_id, const CrimsonOverlayLayer* layer) {
-    return cmm::api::Guarded("SetOverlayLayer", 0, [&] { return (mod_id && layer_id && cmm::ModRegistry::Instance().SetOverlayLayer(mod_id, layer_id, layer)) ? 1 : 0; });
+template<int Slot>
+int RetiredDraw(const char* name) {
+    static std::atomic_flag logged = ATOMIC_FLAG_INIT;
+    if (!logged.test_and_set(std::memory_order_relaxed))
+        cmm::LogError("Deprecated drawing API %s is unavailable. Rebuild the mod with the current Crimson Mod Menu SDK.", name);
+    return 0;
 }
 
 // 已移除的帧信息查询：保留槽位并恒返回 0，使后面所有成员的偏移保持不变
@@ -406,14 +405,6 @@ int OverlayState(const char* mod_id, const char* layer_id) {
     return cmm::api::Guarded("OverlayState", 0, [&] { return cmm::ModRegistry::Instance().OverlayState(mod_id, layer_id); });
 }
 
-int CopyGameFont(wchar_t* family, uint32_t capacity, void** collection) {
-    if (collection) *collection = nullptr;
-    if (family && capacity) family[0] = 0;
-    return cmm::api::Guarded("CopyGameFont",0,[&] { return cmm::FontLoader::Instance().CopyGameFont(family,capacity,collection) ? 1 : 0; });
-}
-uint64_t GameFontRevision(void) {
-    return cmm::api::Guarded("GameFontRevision",uint64_t{},[&] { return cmm::FontLoader::Instance().GameFontRevision(); });
-}
 
 
 CrimsonToastHandle ShowToast(const char* mod, const CrimsonToast* toast) {
@@ -423,6 +414,76 @@ CrimsonToastHandle ShowToast(const char* mod, const CrimsonToast* toast) {
 int CancelToast(const char* mod, CrimsonToastHandle handle) {
     if (!mod || !handle) return 0;
     try { return cmm::ModRegistry::Instance().CancelToast(mod, handle) ? 1 : 0; } catch (...) { return 0; }
+}
+
+int SubmitDrawCommands(const CrimsonDrawCommand* commands, uint32_t count) {
+    auto* target = static_cast<gfx::Surface*>(cmm::api::drawTarget);
+    const auto sink = cmm::api::drawSink;
+    if ((!sink.append && !target) || !commands || !count || count > CRIMSON_DRAW_MAX_COMMANDS) return 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        const auto& c = commands[i];
+        if (c.kind < CRIMSON_DRAW_TEXT_UTF8 || c.kind > CRIMSON_DRAW_FILL_RECT_GRADIENT ||
+            !std::isfinite(c.left) || !std::isfinite(c.top) || !std::isfinite(c.right) || !std::isfinite(c.bottom) ||
+            !std::isfinite(c.stroke_width) || !std::isfinite(c.radius) || c.radius < 0 ||
+            (c.kind != CRIMSON_DRAW_LINE && (c.right <= c.left || c.bottom <= c.top)) ||
+            (c.kind == CRIMSON_DRAW_TEXT_UTF8 && !c.utf8) || (c.kind == CRIMSON_DRAW_TEXT_WIDE && !c.wide)) return 0;
+        if (c.kind == CRIMSON_DRAW_BGRA && (!c.pixels || !c.pixel_width || !c.pixel_height ||
+            c.pixel_width * 4ull > c.stride || uint64_t(c.stride) * c.pixel_height > c.byte_count)) return 0;
+    }
+    if (sink.append) return sink.append(sink.context, commands, count);
+    Microsoft::WRL::ComPtr<gfx::Brush> brush;
+    for (uint32_t i = 0; i < count; ++i) {
+        const auto& c = commands[i];
+        const auto rect = gfx::MakeRect(c.left, c.top, c.right, c.bottom);
+        const float w = c.right - c.left, h = c.bottom - c.top;
+        if (c.kind == CRIMSON_DRAW_TEXT_UTF8 || c.kind == CRIMSON_DRAW_TEXT_WIDE) {
+            const int result = c.kind == CRIMSON_DRAW_TEXT_UTF8
+                ? cmm::DrawTextUtf8Ex(target, c.utf8, c.left, c.top, w, h, c.text_style)
+                : cmm::DrawTextWideEx(target, c.wide, c.left, c.top, w, h, c.text_style);
+            if (!result) return 0;
+            continue;
+        }
+        if (c.kind == CRIMSON_DRAW_BGRA) {
+            Microsoft::WRL::ComPtr<gfx::Bitmap> bitmap;
+            // 预乘 BGRA 像素直接注册为位图，随后按目的大小绘制。
+            // Premultiplied BGRA pixels register straight as a bitmap and are then drawn into the destination rect.
+            if (!target->CreateBitmapFromPixels(c.pixels, c.pixel_width, c.pixel_height, c.stride, &bitmap)) return 0;
+            target->DrawBitmap(bitmap.Get(), rect);
+            continue;
+        }
+        const auto color = gfx::MakeColor(c.color.r / 255.f, c.color.g / 255.f, c.color.b / 255.f, c.color.a / 255.f);
+        // 直接目标路径没有 GPU 实例批次，用等价的线性渐变画刷绘制双色矩形。
+        // The direct-target path has no GPU instance batch, so draw the two-stop rectangle with an equivalent brush.
+        if (c.kind == CRIMSON_DRAW_FILL_RECT_GRADIENT) {
+            const auto stop = [](CrimsonColorRGBA value) {
+                return gfx::MakeColor(value.r / 255.f, value.g / 255.f, value.b / 255.f, value.a / 255.f);
+            };
+            Microsoft::WRL::ComPtr<gfx::Brush> gradient;
+            // 端点与 GPU 路径一致：gradient_vertical 非零沿垂直方向，零沿水平方向。
+            // The endpoints match the GPU path: a nonzero gradient_vertical fades down, zero across.
+            const auto from = gfx::MakePoint(c.left, c.top);
+            const auto to = c.gradient_vertical != 0.f ? gfx::MakePoint(c.left, c.bottom) : gfx::MakePoint(c.right, c.top);
+            if (!target->CreateLinearGradientBrush(stop(c.color), stop(c.color_secondary), from, to, &gradient)) return 0;
+            target->FillRectangle(rect, gradient.Get());
+            continue;
+        }
+        if (!brush && FAILED(target->CreateSolidColorBrush(color, &brush))) return 0;
+        brush->SetColor(color);
+        const auto round = gfx::MakeRoundedRect(rect, c.radius, c.radius);
+        const auto ellipse = gfx::MakeEllipse(gfx::MakePoint(c.left + w * .5f, c.top + h * .5f), w * .5f, h * .5f);
+        const float stroke = c.stroke_width > 0 ? c.stroke_width : 1.f;
+        switch (c.kind) {
+        case CRIMSON_DRAW_LINE: target->DrawLine({c.left, c.top}, {c.right, c.bottom}, brush.Get(), stroke); break;
+        case CRIMSON_DRAW_RECT: target->DrawRectangle(rect, brush.Get(), stroke); break;
+        case CRIMSON_DRAW_FILL_RECT: target->FillRectangle(rect, brush.Get()); break;
+        case CRIMSON_DRAW_ROUNDED_RECT: target->DrawRoundedRectangle(round, brush.Get(), stroke); break;
+        case CRIMSON_DRAW_FILL_ROUNDED_RECT: target->FillRoundedRectangle(round, brush.Get()); break;
+        case CRIMSON_DRAW_ELLIPSE: target->DrawEllipse(ellipse, brush.Get(), stroke); break;
+        case CRIMSON_DRAW_FILL_ELLIPSE: target->FillEllipse(ellipse, brush.Get()); break;
+        default: return 0;
+        }
+    }
+    return 1;
 }
 
 const CrimsonModMenuApiV1 kApiV1 = {
@@ -435,7 +496,7 @@ const CrimsonModMenuApiV1 kApiV1 = {
     &CreateTextEditor,
     &DestroyTextEditor,
     &DefaultTextEditorStyle,
-    &DrawTextEditor,
+    [](CrimsonTextEditorHandle, void*, float, float, float, float, const CrimsonTextEditorStyle*) -> uint32_t { return RetiredDraw<0>("draw_text_editor"); },
     &GetTextEditorText,
     &SetTextEditorText,
     &FocusTextEditor,
@@ -445,11 +506,11 @@ const CrimsonModMenuApiV1 kApiV1 = {
     &CloseCustomPage,
     &GetVisibleItems,
     &IsMenuOpen,
-    &DrawTextUtf8,
-    &DrawTextWide,
+    [](void*, const char*, float, float, float, float, const CrimsonDrawTextParams*) { return RetiredDraw<1>("draw_text_utf8"); },
+    [](void*, const wchar_t*, float, float, float, float, const CrimsonDrawTextParams*) { return RetiredDraw<2>("draw_text_wide"); },
     &Refresh,
     &SetItemCallbacks,
-    &SetOverlayLayer,
+    [](const char*, const char*, const CrimsonOverlayLayer*) { return RetiredDraw<3>("set_overlay_layer"); },
     &ShowDialog,
     &CloseDialog,
     &SetTabActions,
@@ -459,8 +520,12 @@ const CrimsonModMenuApiV1 kApiV1 = {
     &SetTableCellStyles,
     &CopyActiveLanguage,
     &OverlayState,
-    &CopyGameFont,
-    &GameFontRevision,
+    [](wchar_t* family, uint32_t size, void** collection) {
+        if (family && size) *family = 0;
+        if (collection) *collection = nullptr;
+        return RetiredDraw<4>("copy_game_font");
+    },
+    []() -> uint64_t { return RetiredDraw<5>("game_font_revision"); },
     &EnableHostPersistence,
     &GetStoredValue,
     &SetItemChart,
@@ -748,11 +813,43 @@ const CrimsonModMenuApiV1 kApiV1 = {
                 mod, page, &options->callbacks, options->user_data, options->flags, std::move(data)) ? 1 : 0;
         });
     },
-    [](const char* mod, const char* id, const CrimsonOverlayLayer* layer, const CrimsonCallbackLifetime* lifetime) {
-        return cmm::api::Guarded("SetOverlayLayerOwned", 0, [&] {
-            if (!mod || !id || !layer || !(layer->fields & CRIMSON_OVERLAY_CONTENT)) return 0;
-            auto data = RetainCallbackData(layer->user_data, lifetime);
-            return data && cmm::ModRegistry::Instance().SetOverlayLayer(mod, id, layer, std::move(data)) ? 1 : 0;
+    [](const char*, const char*, const CrimsonOverlayLayer*, const CrimsonCallbackLifetime*) { return RetiredDraw<6>("set_overlay_layer_owned"); },
+    [](const CrimsonDrawCommand* commands, uint32_t count) {
+        return cmm::api::Guarded("SubmitDrawCommands", 0, [&] { return SubmitDrawCommands(commands, count); });
+    },
+    [](CrimsonTextEditorHandle editor, float x, float y, float width, float height, const CrimsonTextEditorStyle* style) {
+        return cmm::api::Guarded("DrawEditor", uint32_t{}, [&] {
+            return cmm::api::drawTarget ? cmm::ui::DrawTextEditor(editor, cmm::api::drawTarget, x, y, width, height, style) : 0u;
+        });
+    },
+    [](CrimsonFontInfo* info) {
+        return cmm::api::Guarded("GetFontInfo", 0, [&] {
+            if (!info || info->struct_size < sizeof(*info)) return 0;
+            auto& fonts = cmm::FontLoader::Instance();
+            const auto revision = fonts.GameFontRevision();
+            const auto family = fonts.ResolveFontFamilyForLanguage(cmm::I18nManager::Instance().GetActiveLanguage());
+            if (family.empty() || family.size() >= std::size(info->family) || revision != fonts.GameFontRevision()) return 0;
+            info->revision = revision;
+            std::copy_n(family.c_str(), family.size() + 1, info->family);
+            return 1;
+        });
+    },
+    [](const char* mod, const char* id, const CrimsonDrawLayer* config) {
+        return cmm::api::Guarded("SetDrawLayer", 0, [&] {
+            if (!mod || !id) return 0;
+            auto& registry = cmm::ModRegistry::Instance();
+            if (!config) return registry.UnregisterOverlayLayer(mod, id) ? 1 : 0;
+            if (config->struct_size < sizeof(*config)) return 0;
+            const auto& layer = config->layer;
+            const bool content = (layer.fields & CRIMSON_OVERLAY_CONTENT) != 0;
+            if (content && (!!config->present == !!layer.on_render)) return 0;
+            if (!content && (config->present || config->lifetime)) return 0;
+            std::shared_ptr<void> data;
+            if (config->lifetime) {
+                data = RetainCallbackData(layer.user_data, config->lifetime);
+                if (!data) return 0;
+            }
+            return registry.SetOverlayLayer(mod, id, &layer, std::move(data), config->present) ? 1 : 0;
         });
     },
 };

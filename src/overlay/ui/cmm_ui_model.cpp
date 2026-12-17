@@ -117,13 +117,13 @@ std::pair<std::size_t, std::size_t> FileBrowserModal::VisibleRange() const {
     return {std::min(first, EntryCount()), std::min(end, EntryCount())};
 }
 
-D2D1_RECT_F FileBrowserModal::EntryBounds(std::size_t index) const {
+gfx::Rect FileBrowserModal::EntryBounds(std::size_t index) const {
     const float y = std::floor(listBounds.top - scrollOffset) + index * (Layout::kRowHeight + Layout::kRowGap);
-    return D2D1::RectF(listBounds.left, y, listBounds.right, y + Layout::kRowHeight);
+    return gfx::MakeRect(listBounds.left, y, listBounds.right, y + Layout::kRowHeight);
 }
 
-// UTF-8 转宽字符串（供 DirectWrite 绘制使用）
-// Convert UTF-8 to a wide string (for DirectWrite rendering)
+// UTF-8 转宽字符串（供排版与绘制使用）
+// Convert UTF-8 to a wide string (for layout and rendering)
 std::wstring Utf8ToWide(const std::string& u8) {
     if (u8.empty()) return {};
     const int n = MultiByteToWideChar(CP_UTF8, 0, u8.c_str(), static_cast<int>(u8.size()), nullptr, 0);
@@ -178,7 +178,7 @@ std::size_t NextUtf8Boundary(const std::string& s, std::size_t pos) noexcept {
 
 // 点是否在矩形内（1920x1080 设计坐标系命中测试，要求矩形非退化）
 // Point-in-rect hit test in the 1920x1080 design space (rect must be non-degenerate)
-bool PointInRect(float px, float py, const D2D1_RECT_F& r) noexcept {
+bool PointInRect(float px, float py, const gfx::Rect& r) noexcept {
     return r.right > r.left && r.bottom > r.top &&
            px >= r.left && px <= r.right && py >= r.top && py <= r.bottom;
 }

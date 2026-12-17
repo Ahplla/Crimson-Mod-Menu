@@ -16,6 +16,14 @@
 | Game appears as a font option in one mod only | Each mod enables that picker choice according to its font support |
 | An overlay is hidden | Check its enabled state in overlay settings and any visibility option supplied by the mod |
 
+## A menu fails to open with Present
+
+Confirm that the game can create a hardware drawing target. If the session log reports that the menu target is unavailable, set Renderer to DirectComposition in CrimsonModMenu.ini, then restart. A software bitmap fallback is unavailable. See [Renderer settings](Configuration.md#switching-the-overlay-renderer).
+
+## Frame rate on Wine and Proton
+
+Enable Record performance diagnostics and compare the same view with the menu closed and open. Keep the game, Proton version, resolution and HDR settings fixed. A slow mod layer appears in its own diagnostics chart. The host chart covers menu and dialog rendering. Include both readings and the renderer selection when reporting a slowdown. For drawing failures, check whether the mod reports missing drawing capabilities or uses one of the retired calls. Record the screen mode, HDR state and whether frame generation was active. The same comparison on Windows and Proton helps isolate platform-specific stalls. See [Drawing compatibility](Overlays.md#compatibility).
+
 ## Crash and freeze reports
 
 Look beside the session log for a .dmp file with the same process ID as the crash log. Crimson Mod Menu saves a separate snapshot for the first severe exception it observes, an unhandled exception, and a mod callback that the watchdog finds still running past its time limit. A first-chance exception can be handled by the game and play can continue. For a crash, use the unhandled snapshot when available. For a stalled callback, use the callback-timeout snapshot.

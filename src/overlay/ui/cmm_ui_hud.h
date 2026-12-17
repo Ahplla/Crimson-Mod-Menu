@@ -1,8 +1,8 @@
 #pragma once
 
 #include <windows.h>
-#include <d2d1.h>
-#include <dwrite.h>
+#include "crimson_mod_menu_api.h"
+#include "rendering/cmm_native_text.h"
 
 // 本文件：紧凑性能叠加层声明 —— 常驻屏幕左上角的小型性能读数面板，由诊断页开关启停
 // This file: declares the compact performance overlay — a small always-on performance readout pinned to the top left,
@@ -14,14 +14,15 @@ namespace cmm::ui {
 // Whether it is enabled: the render gate and the drawing share one atomic snapshot, so a disabled overlay neither draws
 // nor samples
 bool CompactPerformanceOverlayEnabled() noexcept;
+// 首选当前游戏语言字体，游戏字体不可用时才读取系统字体。
+// Prefer the current game's language font. Read installed fonts only if no game font is available.
+rendering::NativeFont* GetCompactHudFont();
 
-// 绘制紧凑性能叠加层：使用叠加层自己的 D2D 目标与 DirectWrite 工厂，按设备像素绘制在左上角
-// Draw the compact performance overlay with the overlay's own D2D target and DirectWrite factory, anchored to the top
-// left corner in device pixels
-void RenderCompactPerformanceOverlay(ID2D1RenderTarget* dc, IDWriteFactory* dwrite, float screenWidth, float screenHeight);
+// 使用统一绘制命令提交性能面板。
+// Submit the performance panel through the shared drawing commands.
+void RenderCompactPerformanceOverlay(const CrimsonModMenuApiV1& api, float screenWidth, float screenHeight,
+                                     rendering::NativeFont* measurementFont = nullptr);
 
-// 释放缓存资源：叠加层停止或渲染目标销毁前调用，避免继续持有已释放的 D2D 对象
-// Release cached resources before the overlay stops or a render target is destroyed, so no released D2D object is kept
 void ReleaseCompactPerformanceOverlayResources() noexcept;
 
 // 结束 cmm::ui 命名空间。

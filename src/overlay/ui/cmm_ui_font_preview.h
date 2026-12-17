@@ -1,6 +1,6 @@
 #pragma once
 #include "../../core/cmm_background_task.h"
-#include <d2d1.h>
+#include "rendering/cmm_gfx.h"
 #include <wrl/client.h>
 #include <cstdint>
 #include <string>
@@ -30,13 +30,13 @@ struct FontPreviewPixels {
 struct FontPreviewState {
     FontPreviewRequest request;
     BackgroundTask<FontPreviewPixels> task;
-    Microsoft::WRL::ComPtr<ID2D1Bitmap> bitmap;
-    ID2D1RenderTarget* target = nullptr;
+    Microsoft::WRL::ComPtr<gfx::Bitmap> bitmap;
+    gfx::Surface* target = nullptr;
     bool uploadAttempted = false;
 };
 
-void DrawFontPreview(FontPreviewState& state, ID2D1RenderTarget* dc,
-                     FontPreviewRequest request, const D2D1_RECT_F& bounds, bool frozen);
+void DrawFontPreview(FontPreviewState& state, gfx::Surface* dc,
+                     FontPreviewRequest request, const gfx::Rect& bounds, bool frozen);
 
 #ifdef CMM_UNIT_TESTS
 // 替换耗时后端以验证阻塞与过期结果；生产路径完整执行字体解析和光栅化。

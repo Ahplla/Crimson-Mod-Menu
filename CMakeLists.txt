@@ -58,6 +58,8 @@ endif()
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 set(CMAKE_LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 
+include(cmake/NativeText.cmake)
+
 # MinHook 钩子库源码
 # MinHook hooking library sources
 set(MINHOOK_SOURCES
@@ -98,6 +100,7 @@ set(CMM_CORE_SOURCES
     src/bridge/cmm_i18n.cpp
     src/overlay/cmm_overlay_assets.cpp
     src/overlay/cmm_font_loader.cpp
+    src/overlay/cmm_font_stack.cpp
     src/overlay/cmm_system_fonts.cpp
     src/overlay/cmm_overlay_input.cpp
     src/overlay/cmm_tsf_ime.cpp
@@ -121,6 +124,9 @@ set(CMM_CORE_SOURCES
     src/overlay/ui/cmm_text_editor_api.cpp
     src/overlay/cmm_overlay_renderer.cpp
     src/overlay/cmm_overlay.cpp
+    src/rendering/cmm_gfx.cpp
+    src/rendering/cmm_gpu_draw.cpp
+    src/rendering/cmm_native_composition.cpp
     src/overlay/cmm_dcomp_device.cpp
     src/overlay/cmm_dcomp_render_target.cpp
     src/resources/cmm_resources.rc
@@ -155,6 +161,7 @@ target_include_directories(CrimsonModMenu PRIVATE
 # 链接 DirectX / 图形 / 输入 / 系统相关库
 # Link DirectX, graphics, input and system libraries
 target_link_libraries(CrimsonModMenu PRIVATE
+    cmm_native_text
     cmm_miniz
     cmm_libwebpdecoder
     cmm_stb_vorbis
@@ -172,7 +179,6 @@ target_link_libraries(CrimsonModMenu PRIVATE
     version
     psapi
     pdh
-    gdi32
     user32
     imm32
     ole32

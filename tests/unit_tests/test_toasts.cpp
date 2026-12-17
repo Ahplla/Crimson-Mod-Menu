@@ -276,7 +276,7 @@ int TestToastRendering() {
         TOAST_CHECK(std::filesystem::exists(gameRoot/L"0012"/L"0.pamt"));
         auto& fonts=FontLoader::Instance();
         fonts.Shutdown();
-        TOAST_CHECK(fonts.Initialize(nullptr,dwrite.Get(),gameRoot));
+        TOAST_CHECK(fonts.Initialize(nullptr,gameRoot));
         const auto started=GetTickCount64();
         while (!fonts.IsReady() && GetTickCount64()-started<15000) Sleep(1);
         TOAST_CHECK(fonts.IsReady());

@@ -4,7 +4,7 @@
 #include "ui/cmm_ui_fourway.h"
 #include "ui/cmm_ui_texture.h"
 
-#include <d2d1_1.h>
+#include "rendering/cmm_gfx.h"
 #include <wincodec.h>
 #include <windows.h>
 #include <array>
@@ -24,7 +24,7 @@ public:
 
     // 从模块资源加载全部图集与平铺块
     // Load all atlases and tile blocks from module resources
-    bool LoadResources(ID2D1RenderTarget* dc, HMODULE module);
+    bool LoadResources(gfx::Surface* dc, HMODULE module);
     // 在后台线程预解码全部 WebP 图集像素，避免首次打开或重绑渲染目标时在 Present 线程解码
     // Pre-decode all WebP atlas pixels on a background thread so first open or render-target rebinds never decode on the Present thread
     void PrewarmWebpResources(HMODULE module);
@@ -34,65 +34,65 @@ public:
 
     // 绘制整张精灵到目标矩形
     // Draw a full sprite into the destination rectangle
-    void DrawSprite(ID2D1RenderTarget* dc, SpriteId id, const D2D1_RECT_F& dest, float opacity = 1.0f);
+    void DrawSprite(gfx::Surface* dc, SpriteId id, const gfx::Rect& dest, float opacity = 1.0f);
     // 绘制图集中指定源区域到目标矩形
     // Draw a source region of an atlas into the destination rectangle
-    void DrawAtlasRegion(ID2D1RenderTarget* dc, AtlasId atlas, const D2D1_RECT_F& src, const D2D1_RECT_F& dest, float opacity = 1.0f);
+    void DrawAtlasRegion(gfx::Surface* dc, AtlasId atlas, const gfx::Rect& src, const gfx::Rect& dest, float opacity = 1.0f);
     // [GameCSS] keyguide.css:336 .keyguide-icon：图标统一乘 #f6f0f0，计时器仍使用原始图集。
     // [GameCSS] keyguide.css:336 .keyguide-icon: multiply icons by #f6f0f0 while timers retain the original atlases.
-    void DrawKeyIconRegion(ID2D1RenderTarget* dc, AtlasId atlas, const D2D1_RECT_F& src, const D2D1_RECT_F& dest, float opacity = 1.0f);
+    void DrawKeyIconRegion(gfx::Surface* dc, AtlasId atlas, const gfx::Rect& src, const gfx::Rect& dest, float opacity = 1.0f);
     // 平铺绘制某个精灵填满目标矩形
     // Tile a sprite to fill the destination rectangle
-    void DrawTiled(ID2D1RenderTarget* dc, SpriteId tile, const D2D1_RECT_F& dest, float opacity = 1.0f);
+    void DrawTiled(gfx::Surface* dc, SpriteId tile, const gfx::Rect& dest, float opacity = 1.0f);
     // 以指定画刷对精灵做染色绘制
     // Draw a sprite tinted with the given brush
-    void DrawSpriteTinted(ID2D1RenderTarget* dc, SpriteId id, const D2D1_RECT_F& dest, ID2D1Brush* tint);
+    void DrawSpriteTinted(gfx::Surface* dc, SpriteId id, const gfx::Rect& dest, gfx::Brush* tint);
 
     // [GameCSS] itemquickslotview2.css:474 .radial-cursor-line：background-repeat: repeat-x，background-size: 270px 9px。
     // [GameCSS] itemquickslotview2.css:474 .radial-cursor-line: background-repeat: repeat-x and background-size: 270px 9px.
     // 按自然宽度裁切位图首段，用于游戏里横向平铺的指针线；naturalWidth <= 0 时绘制整张位图。
     // Crop the bitmap's head to the given natural width for the game's tiled pointer line; naturalWidth <= 0 draws it whole.
-    void DrawBitmapHead(ID2D1RenderTarget* dc, ID2D1Bitmap* bitmap, const D2D1_RECT_F& dest,
+    void DrawBitmapHead(gfx::Surface* dc, gfx::Bitmap* bitmap, const gfx::Rect& dest,
                         float naturalWidth = 0.0f, float opacity = 1.0f);
 
     // [GameHTML] itemquickslotview2.html:55-57；[GameCSS] cdcommon.css:9,109：轮盘专用噪点暗角，透明度参数来自视图动画轨道。
     // [GameHTML] itemquickslotview2.html:55-57; [GameCSS] cdcommon.css:9,109: wheel noise vignette, with opacity supplied by the view animation track.
-    void DrawRadialBackdrop(ID2D1RenderTarget* dc, const D2D1_RECT_F& bounds, float opacity);
+    void DrawRadialBackdrop(gfx::Surface* dc, const gfx::Rect& bounds, float opacity);
     // [GameCSS] templatecommon.css:1907,1912,1918：标题独立于环体缩放，背景与符文分别使用其动画透明度。
     // [GameCSS] templatecommon.css:1907,1912,1918: the header stays independent of wheel scaling; background and runes use their separate animation opacities.
-    void DrawRadialHeaderChrome(ID2D1RenderTarget* dc, D2D1_POINT_2F center, float opacity, float runeOpacity);
+    void DrawRadialHeaderChrome(gfx::Surface* dc, gfx::Point center, float opacity, float runeOpacity);
     // [GameHTML] keyguide.thtml:571-573,593-595；[GameCSS] templatecommon.css:355-363：
     // [GameHTML] keyguide.thtml:571-573,593-595; [GameCSS] templatecommon.css:355-363:
     // 普通与聚焦态使用中央 02 及两侧 01、03，按下态隐藏中央并绘制独立的 04、06 两侧底板。
     // normal and focus use center 02 and sides 01 & 03; pressed hides center and draws separate 04 & 06 sides.
-    void DrawInteractionBubble(ID2D1RenderTarget* dc, const D2D1_RECT_F& centerPlate,
-                               const D2D1_RECT_F& leftPlate, const D2D1_RECT_F& rightPlate, bool trigger, bool focus);
+    void DrawInteractionBubble(gfx::Surface* dc, const gfx::Rect& centerPlate,
+                               const gfx::Rect& leftPlate, const gfx::Rect& rightPlate, bool trigger, bool focus);
     // [GameCSS] itemquickslotview2.css:152-154：选中底板、圆环与光晕按各自尺寸和时间动画绘制。
     // [GameCSS] itemquickslotview2.css:152-154: draw the checked plate, ring and light at their own sizes and animation times.
     // [GameHTML] itemquickslotview2.html:285-291：焦点位于 180×54px HeaderTextWrap 内。
     // [GameHTML] itemquickslotview2.html:285-291: focus layers sit inside the 180x54px HeaderTextWrap.
-    void DrawRadialHeaderFocus(ID2D1RenderTarget* dc, float centerX, float textBottom, ULONGLONG elapsed);
+    void DrawRadialHeaderFocus(gfx::Surface* dc, float centerX, float textBottom, ULONGLONG elapsed);
 
     // 绘制进度仪表（填充/边框/背景三色画刷）
     // Draw a progress gauge (fill/border/back brushes)
-    void DrawGauge(ID2D1RenderTarget* dc, const D2D1_RECT_F& dest, float progress,
-                   ID2D1SolidColorBrush* fillBrush, ID2D1SolidColorBrush* borderBrush, ID2D1SolidColorBrush* backBrush,
+    void DrawGauge(gfx::Surface* dc, const gfx::Rect& dest, float progress,
+                   gfx::Brush* fillBrush, gfx::Brush* borderBrush, gfx::Brush* backBrush,
                    float rangeStart = 0.0f, bool dualThumb = false);
 
     // 按图集枚举取位图；越界时返回 nullptr
     // Get a bitmap by atlas enum; returns nullptr when out of range
-    ID2D1Bitmap* GetAtlas(AtlasId id) const {
+    gfx::Bitmap* GetAtlas(AtlasId id) const {
         const auto idx = static_cast<std::size_t>(id);
         return idx < m_atlases.size() ? m_atlases[idx] : nullptr;
     }
 
     // 页签激活斜纹暖金画刷（tabbar.css .sub-tabbar-header-focus-bg: diagonal_01_alpha × #ffe7c4, 35px）
     // Tab-active diagonal warm-gold brush (tabbar.css .sub-tabbar-header-focus-bg: diagonal_01_alpha × #ffe7c4, 35px)
-    ID2D1BitmapBrush* GetTabGlowBrush() const { return m_tabGlowBrush; }
+    gfx::Brush* GetTabGlowBrush() const { return m_tabGlowBrush; }
 
     // [GameCSS] templatecommon.css:1685、gamecommon.css:949：原生四向材质按覆盖率扣减，并缓存上传结果。
     // [GameCSS] templatecommon.css:1685, gamecommon.css:949: subtract the native four-way material from coverage and cache the uploaded result.
-    bool DrawFourWayBorder(ID2D1RenderTarget* dc, const D2D1_RECT_F& bounds, float opacity,
+    bool DrawFourWayBorder(gfx::Surface* dc, const gfx::Rect& bounds, float opacity,
                           const ui::shader::FourWayMaskParams& params) {
         return m_fourWayBorder.Draw(dc, bounds, opacity, params);
     }
@@ -101,36 +101,36 @@ public:
 
     // 滚动条颗粒画刷（对齐 cdcommon.css:75 .builtin-vscroll-thumb）
     // Scrollbar thumb grain brush (aligned with cdcommon.css:75 .builtin-vscroll-thumb)
-    ID2D1BitmapBrush* GetScrollThumbBrush() const { return m_scrollThumbBrush; }
+    gfx::Brush* GetScrollThumbBrush() const { return m_scrollThumbBrush; }
 
     // 真实 RGB 通道提取的噪点颗粒画刷（用于 OverNoise / 聚焦行内颗粒）
     // True RGB-channel-extracted noise grain brush (for OverNoise / focused-row grain)
-    ID2D1BitmapBrush* GetNoiseGrainBrush() const { return m_noiseGrainBrush; }
+    gfx::Brush* GetNoiseGrainBrush() const { return m_noiseGrainBrush; }
 
     // 获取预创建平铺画刷（如 Pattern_Diagonal01Alpha 等）
     // Get pre-created tile brush (e.g. Pattern_Diagonal01Alpha)
-    ID2D1BitmapBrush* GetTileBrush(SpriteId id) const;
+    gfx::Brush* GetTileBrush(SpriteId id) const;
     // [GameCSS] knowledgepanel2.css:163 .knowledge-info-image-ink-bg：水墨底（底图 × #d4d4d4，alpha 取自水墨遮罩）。
     // [GameCSS] knowledgepanel2.css:163 .knowledge-info-image-ink-bg: ink plate (base image x #d4d4d4 with the ink mask alpha).
-    ID2D1Bitmap* KnowledgeInkPlate() const { return m_knowledgeInkPlate; }
+    gfx::Bitmap* KnowledgeInkPlate() const { return m_knowledgeInkPlate; }
     // [GameCSS] knowledgepanel2.css:188、templatecommon.css:588：圆噪点装饰（noise_02 × 遮罩，10% 不透明度）。
     // [GameCSS] knowledgepanel2.css:188, templatecommon.css:588: noise circle (noise_02 x mask at 10% opacity).
-    ID2D1Bitmap* KnowledgeNoiseCircle() const { return m_knowledgeNoiseCircle; }
+    gfx::Bitmap* KnowledgeNoiseCircle() const { return m_knowledgeNoiseCircle; }
     // [GameCSS] knowledgepanel2.css:191、templatecommon.css:587：横向装饰线（噪点 × #f6f0f0、5%，两端 100px 渐隐）。
     // [GameCSS] knowledgepanel2.css:191, templatecommon.css:587: horizontal deco line (noise x #f6f0f0 at 5%, 100px fade at both ends).
-    ID2D1Bitmap* KnowledgeDecoLineHorizontal() const { return m_knowledgeDecoLineHorizontal; }
+    gfx::Bitmap* KnowledgeDecoLineHorizontal() const { return m_knowledgeDecoLineHorizontal; }
     // [GameCSS] templatecommon.css:589：纵向装饰线（噪点 × #f6f0f0、5%，上下 50px 渐隐）。
     // [GameCSS] templatecommon.css:589: vertical deco line (noise x #f6f0f0 at 5%, 50px fade at both ends).
-    ID2D1Bitmap* KnowledgeDecoLineVertical() const { return m_knowledgeDecoLineVertical; }
+    gfx::Bitmap* KnowledgeDecoLineVertical() const { return m_knowledgeDecoLineVertical; }
     // [GameCSS] knowledgepanel2.css:192：无图变体的左侧竖装饰线（同上，1×180px、上下 50px 渐隐）。
     // [GameCSS] knowledgepanel2.css:192: left vertical line of the image-less variant (same rules, 1x180px with a 50px fade at both ends).
-    ID2D1Bitmap* KnowledgeDecoLineVerticalShort() const { return m_knowledgeDecoLineVerticalShort; }
+    gfx::Bitmap* KnowledgeDecoLineVerticalShort() const { return m_knowledgeDecoLineVerticalShort; }
     // [GameCSS] itemquickslotview2.css:474-477：轮盘指针的线身、中心点、尖端与命中箭头，按 #c0a778 正片叠底预合成。
     // [GameCSS] itemquickslotview2.css:474-477: radial pointer line, center dot, tip and hit arrow, precomposed with the #c0a778 multiply.
-    ID2D1Bitmap* RadialCursorLine() const { return m_radialCursorLine; }
-    ID2D1Bitmap* RadialCursorPoint() const { return m_radialCursorPoint; }
-    ID2D1Bitmap* RadialCursorTip() const { return m_radialCursorTip; }
-    ID2D1Bitmap* RadialCursorArrow() const { return m_radialCursorArrow; }
+    gfx::Bitmap* RadialCursorLine() const { return m_radialCursorLine; }
+    gfx::Bitmap* RadialCursorPoint() const { return m_radialCursorPoint; }
+    gfx::Bitmap* RadialCursorTip() const { return m_radialCursorTip; }
+    gfx::Bitmap* RadialCursorArrow() const { return m_radialCursorArrow; }
     enum class NativeGlow { Keyguide, TabHover, TabFocus, TabLight, TabLine, TabHoverLine, TabFocusLine, ModalBackground, ModalLine, ModalDotsTop, ModalDotsBottom,
         // [GameCSS] itemquickslotview2.css:59 轮盘中心线：250x1 噪点线、mask-gradient-width 100px（与弹窗装饰线的 200px 不同）。
         // [GameCSS] itemquickslotview2.css:59 wheel center rule: a 250x1 noise line with mask-gradient-width 100px (unlike the modal rule's 200px).
@@ -143,10 +143,10 @@ public:
     // [GameCSS] keyguide.css:319、tabbar.css:68,77,80：复用原始纹理合成和缓存，保留 RGB、mask 与 multiply。
     // [GameCSS] keyguide.css:319, tabbar.css:68,77,80: share original texture composition and caching, preserving RGB, masks and multiply.
     std::uint64_t NativeSurfaceBuildCount() const { return m_nativeSurfaceBuilds; }
-    void DrawNativeGlow(ID2D1RenderTarget* dc, NativeGlow kind, const D2D1_RECT_F& bounds, float opacity, float maskOffsetX = 0);
+    void DrawNativeGlow(gfx::Surface* dc, NativeGlow kind, const gfx::Rect& bounds, float opacity, float maskOffsetX = 0);
     // [GameHTML] keyguide.thtml:53-54；[GameCSS] keyguide.css:360-375：按键外围 120% 顺时针计时器。
     // [GameHTML] keyguide.thtml:53-54; [GameCSS] keyguide.css:360-375: clockwise hold timer at 120% of the key icon.
-    void DrawKeyProgress(ID2D1RenderTarget* dc, const D2D1_RECT_F& icon, bool pad, float progress);
+    void DrawKeyProgress(gfx::Surface* dc, const gfx::Rect& icon, bool pad, float progress);
 
 private:
     OverlayAssets() = default;
@@ -154,28 +154,28 @@ private:
 
     // 从模块 RC 资源解码加载一张位图
     // Decode and load one bitmap from a module RC resource
-    ID2D1Bitmap* LoadBitmapFromResource(ID2D1RenderTarget* dc, HMODULE module, int resourceId);
+    gfx::Bitmap* LoadBitmapFromResource(gfx::Surface* dc, HMODULE module, int resourceId);
     // 由图集源区域创建平铺位图
     // Create a tile bitmap from an atlas source region
-    ID2D1Bitmap* CreateTileBitmap(ID2D1RenderTarget* dc, AtlasId atlas, const D2D1_RECT_F& src);
+    gfx::Bitmap* CreateTileBitmap(gfx::Surface* dc, AtlasId atlas, const gfx::Rect& src);
     // 由图集源区域创建染色平铺位图
     // Create a tinted tile bitmap from an atlas source region
-    ID2D1Bitmap* CreateTintedTileBitmap(ID2D1RenderTarget* dc, AtlasId atlas, const D2D1_RECT_F& src, D2D1_COLOR_F tint);
+    gfx::Bitmap* CreateTintedTileBitmap(gfx::Surface* dc, AtlasId atlas, const gfx::Rect& src, gfx::Color tint);
     // [GameCSS] knowledgepanel2.css:174：把底图按 multiply 合成到不透明底色，生成整块可平铺材质。
     // [GameCSS] knowledgepanel2.css:174: multiply the tile into an opaque base color and produce a fully tileable block.
-    ID2D1Bitmap* CreateBaseTileBitmap(ID2D1RenderTarget* dc, AtlasId atlas, const D2D1_RECT_F& src, D2D1_COLOR_F base);
+    gfx::Bitmap* CreateBaseTileBitmap(gfx::Surface* dc, AtlasId atlas, const gfx::Rect& src, gfx::Color base);
     // [GameCSS] knowledgepanel2.css:163,188、templatecommon.css:587-589：按遮罩、不透明度、multiply 底色与边缘渐隐合成预乘材质。
     // [GameCSS] knowledgepanel2.css:163,188, templatecommon.css:587-589: compose a premultiplied material from mask, opacity, multiply tint and edge fades.
     // [GameCSS] itemquickslotview2.css:474-477：任意图集精灵按 multiply 染色后生成独立位图（指针四件套使用）。
     // [GameCSS] itemquickslotview2.css:474-477: build a standalone bitmap from any atlas sprite multiplied by a tint (used by the four pointer parts).
-    ID2D1Bitmap* CreateSpriteMultiplyBitmap(ID2D1RenderTarget* dc, SpriteId sprite, D2D1_COLOR_F tint);
-    ID2D1Bitmap* CreateMaskedMaterial(ID2D1RenderTarget* dc, const SpriteInfo& source, bool tile,
-                                      const SpriteInfo* mask, float opacity, const D2D1_COLOR_F* tint,
+    gfx::Bitmap* CreateSpriteMultiplyBitmap(gfx::Surface* dc, SpriteId sprite, gfx::Color tint);
+    gfx::Bitmap* CreateMaskedMaterial(gfx::Surface* dc, const SpriteInfo& source, bool tile,
+                                      const SpriteInfo* mask, float opacity, const gfx::Color* tint,
                                       float fadeX, float fadeY, UINT width, UINT height);
 
     // 图集位图表（下标与 AtlasId 一一对应）
     // Atlas bitmap table (indexed 1:1 by AtlasId)
-    std::array<ID2D1Bitmap*, static_cast<std::size_t>(AtlasId::Count)> m_atlases{};
+    std::array<gfx::Bitmap*, static_cast<std::size_t>(AtlasId::Count)> m_atlases{};
     // 平铺位图槽数量（魔法数字 6：背景/遮罩/斜纹等常用平铺块数量）
     // Tile slot count (magic number 6: number of frequently used tile blocks such as backgrounds/masks/diagonals)
     // 平铺位图槽数量（魔法数字 8：背景/遮罩/斜纹/知识弹窗材质等常用平铺块数量）
@@ -183,47 +183,47 @@ private:
     static constexpr std::size_t kTileSlotCount = 8;
     // 平铺位图槽
     // Tile bitmap slots
-    std::array<ID2D1Bitmap*, kTileSlotCount> m_tiles{};
+    std::array<gfx::Bitmap*, kTileSlotCount> m_tiles{};
     // 平铺画刷槽
     // Tile brush slots
-    std::array<ID2D1BitmapBrush*, kTileSlotCount> m_tileBrushes{};
+    std::array<gfx::Brush*, kTileSlotCount> m_tileBrushes{};
     // [GameCSS] knowledgepanel2.css:163,188、templatecommon.css:587-589：知识弹窗的合成材质。
     // [GameCSS] knowledgepanel2.css:163,188, templatecommon.css:587-589: composed knowledge popup materials.
-    ID2D1Bitmap* m_knowledgeInkPlate = nullptr;
-    ID2D1Bitmap* m_knowledgeNoiseCircle = nullptr;
-    ID2D1Bitmap* m_knowledgeDecoLineHorizontal = nullptr;
-    ID2D1Bitmap* m_knowledgeDecoLineVertical = nullptr;
-    ID2D1Bitmap* m_knowledgeDecoLineVerticalShort = nullptr;
-    ID2D1Bitmap* m_radialCursorLine = nullptr;
-    ID2D1Bitmap* m_radialCursorPoint = nullptr;
-    ID2D1Bitmap* m_radialCursorTip = nullptr;
-    ID2D1Bitmap* m_radialCursorArrow = nullptr;
+    gfx::Bitmap* m_knowledgeInkPlate = nullptr;
+    gfx::Bitmap* m_knowledgeNoiseCircle = nullptr;
+    gfx::Bitmap* m_knowledgeDecoLineHorizontal = nullptr;
+    gfx::Bitmap* m_knowledgeDecoLineVertical = nullptr;
+    gfx::Bitmap* m_knowledgeDecoLineVerticalShort = nullptr;
+    gfx::Bitmap* m_radialCursorLine = nullptr;
+    gfx::Bitmap* m_radialCursorPoint = nullptr;
+    gfx::Bitmap* m_radialCursorTip = nullptr;
+    gfx::Bitmap* m_radialCursorArrow = nullptr;
     // 按层缓存普通与按下底板，默认、聚焦和按下分别选择对应纹理。
     // Cache normal and pressed layers separately; default, focus and pressed select their matching textures.
-    std::array<std::array<ID2D1Bitmap*, 3>, 2> m_interactionBubble{};
+    std::array<std::array<gfx::Bitmap*, 3>, 2> m_interactionBubble{};
     // 按下态的两侧原图位图与普通态分开缓存。
     // Pressed-side original bitmaps are cached separately from the normal state.
-    std::array<ID2D1Bitmap*, 2> m_interactionBubbleTrigger{};
+    std::array<gfx::Bitmap*, 2> m_interactionBubbleTrigger{};
     std::array<ui::UiTexturePixels, 3> m_interactionBubbleSides{};
     std::array<ui::UiTexturePixels, 2> m_interactionBubbleTriggerSides{};
     ui::UiTexturePixels m_interactionBubbleCenter;
     // 页签辉光平铺位图
     // Tab-glow tile bitmap
-    ID2D1Bitmap* m_tabGlowTile = nullptr;
+    gfx::Bitmap* m_tabGlowTile = nullptr;
     // 页签辉光平铺画刷
     // Tab-glow tile brush
-    ID2D1BitmapBrush* m_tabGlowBrush = nullptr;
+    gfx::Brush* m_tabGlowBrush = nullptr;
     // [GameCSS] gamecommon.css:949-960：四向专用噪声与聚焦边框缓存，不复用 Pattern_Noise01。
     // [GameCSS] gamecommon.css:949-960: dedicated four-way noise and focus-border cache, independent of Pattern_Noise01.
     ui::shader::FourWayBorderRenderer m_fourWayBorder;
     // 滚动条颗粒平铺位图与画刷
     // Scrollbar thumb grain tile bitmap and brush
-    ID2D1Bitmap* m_scrollThumbTile = nullptr;
-    ID2D1BitmapBrush* m_scrollThumbBrush = nullptr;
+    gfx::Bitmap* m_scrollThumbTile = nullptr;
+    gfx::Brush* m_scrollThumbBrush = nullptr;
     // 真实噪点颗粒平铺位图与画刷
     // True noise grain tile bitmap and brush
-    ID2D1Bitmap* m_noiseGrainTile = nullptr;
-    ID2D1BitmapBrush* m_noiseGrainBrush = nullptr;
+    gfx::Bitmap* m_noiseGrainTile = nullptr;
+    gfx::Brush* m_noiseGrainBrush = nullptr;
     // WIC 图像工厂（用于解码 PNG 资源）
     // WIC imaging factory (used to decode PNG resources)
     IWICImagingFactory* m_wicFactory = nullptr;
@@ -232,7 +232,7 @@ private:
     HMODULE m_resourceModule = nullptr;
     std::array<ui::UiTexturePixels, 24> m_nativeGlowPixels;
     struct GlowCache {
-        ID2D1Bitmap* bitmap = nullptr;
+        gfx::Bitmap* bitmap = nullptr;
         NativeGlow kind = NativeGlow::Keyguide;
         UINT width = 0, height = 0;
         UINT capacityWidth = 0, capacityHeight = 0;
@@ -243,12 +243,12 @@ private:
     std::size_t m_nextGlowCache = 0;
     std::uint64_t m_nativeSurfaceBuilds = 0;
     std::vector<std::uint8_t> m_nativeGlowScratch;
-    ID2D1Layer* m_progressLayer = nullptr;
+    gfx::Layer* m_progressLayer = nullptr;
     std::array<ID2D1PathGeometry*, 360> m_progressWedges{};
-    std::array<ID2D1Bitmap*, 2> m_keyIconAtlases{};
+    std::array<gfx::Bitmap*, 2> m_keyIconAtlases{};
     // 记录已加载的渲染目标指针
     // Render target pointer for the currently loaded resources
-    ID2D1RenderTarget*  m_loadedDc = nullptr;
+    gfx::Surface*  m_loadedDc = nullptr;
     // 是否已完成资源加载
     // Whether resources have been loaded
     bool m_initialized = false;

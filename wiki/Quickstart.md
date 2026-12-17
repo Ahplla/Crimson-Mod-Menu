@@ -8,12 +8,15 @@ The public SDK uses the MIT License. Independent mods keep their own license, in
 
 ## 0. Download & install the SDK from GitHub
 
-1. Clone the [Crimson Mod Menu GitHub repository](https://github.com/dofo7777/Crimson-Mod-Menu) or download the five header files directly from the [include folder on GitHub](https://github.com/dofo7777/Crimson-Mod-Menu/tree/master/include):
+1. Clone the [Crimson Mod Menu GitHub repository](https://github.com/dofo7777/Crimson-Mod-Menu) or download the five core header files directly from the [include folder on GitHub](https://github.com/dofo7777/Crimson-Mod-Menu/tree/master/include):
    1. [crimson_mod_menu.hpp](https://github.com/dofo7777/Crimson-Mod-Menu/blob/master/include/crimson_mod_menu.hpp) (header-only C++17+ SDK containing crimson::App, crimson::Setting, crimson::ModRunner, RAII wrappers, crimson::Client, and crimson::Mod)
    2. [crimson_mod_menu_api.h](https://github.com/dofo7777/Crimson-Mod-Menu/blob/master/include/crimson_mod_menu_api.h) (C ABI v1 table CrimsonModMenuApiV1, registration descriptors, controls, logging, scanner, and hook contracts)
    3. [crimson_mod_menu_api_query.h](https://github.com/dofo7777/Crimson-Mod-Menu/blob/master/include/crimson_mod_menu_api_query.h) (module lookup and CrimsonModMenu_GetApi query helpers)
    4. [crimson_mod_menu_enable_api.h](https://github.com/dofo7777/Crimson-Mod-Menu/blob/master/include/crimson_mod_menu_enable_api.h) (mod enable switch helpers)
    5. [crimson_mod_menu_version.h](https://github.com/dofo7777/Crimson-Mod-Menu/blob/master/include/crimson_mod_menu_version.h) (host product version constants)
+
+The C++ SDK includes drawing batches, reusable images and effects. See [drawing layers](Overlays.md).
+
 2. Copy those downloaded files into your mod project's include folder (for example, your_mod\include) and add that folder to your compiler include path. Pure C projects omit crimson_mod_menu.hpp.
 3. Do not link against any .lib file. Your mod compiles as a Windows x64 .asi or .dll and resolves CrimsonModMenu.asi dynamically at runtime.
 4. For runtime testing, download CrimsonModMenu.asi from [Nexus Mods](https://www.nexusmods.com/crimsondesert/mods/4701), and place both CrimsonModMenu.asi and your built mod .asi inside Crimson Desert\bin64.

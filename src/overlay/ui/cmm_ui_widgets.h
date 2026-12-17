@@ -5,7 +5,7 @@
 #include "cmm_ui_click_effect.h"
 #include "../cmm_overlay_input.h"
 
-#include <d2d1_1.h>
+#include "rendering/cmm_gfx.h"
 #include <string>
 
 // 本文件：Widgets 组件化绘制声明 —— 每帧由 UiController 构建 RenderContext 后调用各组件绘制函数
@@ -16,8 +16,11 @@ namespace cmm::ui {
 // 组件化绘制上下文（每帧由 UiController 构建）
 // Component render context (built every frame by UiController)
 struct RenderContext {
-    ID2D1RenderTarget* dc = nullptr;
-    IDWriteFactory*    dwrite = nullptr;
+    gfx::Surface* dc = nullptr;
+    // 旧字体工厂槽位：绘制目标自带字体栈与排版，不再接受外部工厂，仅保留空槽位供既有调用方赋值。
+    // Legacy text-factory slot: the drawing target owns its font stack and layout, so no external factory is
+    // accepted; the opaque slot stays only for existing callers that still assign it.
+    void*              dwrite = nullptr;
     const UiTheme*     theme = nullptr;
     const UiModel*     model = nullptr;
     ViewportMetrics    viewport{};
@@ -40,7 +43,7 @@ struct RenderContext {
     ULONGLONG          frameTick = 0;
     const MouseClickEffect* clickEffect = nullptr;
     const CrimsonTextEditorStyle* editStyle = nullptr;
-    IDWriteTextFormat* editFormat = nullptr;
+    gfx::TextFormat* editFormat = nullptr;
     // 焦点脉冲与焦点线透明度
     // Focus pulse and focus-line alpha
     float              focusPulse = 0.0f;
@@ -74,7 +77,7 @@ namespace Widgets {
     void RenderTabHeader(const RenderContext& ctx, const TabItem& tab, std::size_t index);
     // [GameCSS] keyguide.css:316-329：底栏及弹窗共用按键高光。
     // [GameCSS] keyguide.css:316-329: keyguide highlight shared by the footer and modals.
-    void DrawKeyguideHighlight(const RenderContext& ctx, const D2D1_RECT_F& bounds, float anim);
+    void DrawKeyguideHighlight(const RenderContext& ctx, const gfx::Rect& bounds, float anim);
     // [GameHTML] keyguide.thtml:40-63：共用按钮组件负责计时器显隐、图标、文字与高光。
     // [GameHTML] keyguide.thtml:40-63: the shared button component owns timer visibility, icon, label and highlight.
     void RenderKeyguideButton(const RenderContext& ctx, const KeyguideButton& keyguide, bool focused = false);
@@ -88,24 +91,24 @@ namespace Widgets {
         const std::vector<OverlayAction>& actions, const MouseState& mouse, bool selected=false, bool saveAlias=false);
     bool UpdateKeyguideHold(KeyguideButton& key, HoldGesture& hold, const KeyguideInputState& input, bool interrupted, ULONGLONG now);
     float MeasureKeyguideButton(const UiTheme& theme, const KeyguideButton& keyguide);
-    void LayoutKeyguideButton(const UiTheme& theme, KeyguideButton& key, const D2D1_RECT_F& area);
+    void LayoutKeyguideButton(const UiTheme& theme, KeyguideButton& key, const gfx::Rect& area);
     // [GameCSS] templatecommon.css:519,2972,2975,2978：内容命中区排除外边距，双按键使用 40px 高度及 25px 间距。
     // [GameCSS] templatecommon.css:519,2972,2975,2978: content hit bounds exclude margins; button pairs use a 40px height and 25px gap.
-    D2D1_RECT_F KeyguideContentBounds(const KeyguideButton& key);
+    gfx::Rect KeyguideContentBounds(const KeyguideButton& key);
     bool HitTestKeyguide(const KeyguideButton& key, float x, float y);
-    void LayoutKeyguidePair(const UiTheme& theme, KeyguideButton& first, KeyguideButton& second, const D2D1_RECT_F& area);
+    void LayoutKeyguidePair(const UiTheme& theme, KeyguideButton& first, KeyguideButton& second, const gfx::Rect& area);
     // [GameCSS] keyguide.css:316-329 .keyguide-hover：菜单和独立弹窗共用悬停目标、导航焦点与 150ms 展开。
     // [GameCSS] keyguide.css:316-329 .keyguide-hover: menu and standalone dialogs share hover targets, navigation focus and the 150ms reveal.
     void UpdateModalKeyguideFocus(ModalActionBar& bar, const std::vector<OverlayAction>& actions, const MouseState& mouse);
     int ModalKeyguideHighlightIndex(const ModalActionBar& bar, const MouseState& mouse);
     float UpdateKeyguideHighlight(int target, ULONGLONG now, int& previous, ULONGLONG& started);
-    void LayoutModalKeyguides(const UiTheme& theme, ModalActionBar& actions, const D2D1_RECT_F& panel);
+    void LayoutModalKeyguides(const UiTheme& theme, ModalActionBar& actions, const gfx::Rect& panel);
     // [GameHTML] modalmessage.thtml:28-60：复用标题、正文、双按钮结构及原生布局。
     // [GameHTML] modalmessage.thtml:28-60: reuse the title, body, two-button structure and native layout.
     void LayoutMessageModal(UiTheme& theme, const ViewportMetrics& vp, InputDevice dev,
-        ModalActionBar& bar, D2D1_RECT_F& panel, const std::string& message,
+        ModalActionBar& bar, gfx::Rect& panel, const std::string& message,
         const std::vector<std::string>& labels, bool savePrompt, bool preferSingleLine = false);
-    void RenderMessageModal(const RenderContext& ctx, const ModalActionBar& actions, const D2D1_RECT_F& panel,
+    void RenderMessageModal(const RenderContext& ctx, const ModalActionBar& actions, const gfx::Rect& panel,
         const std::wstring& title, const std::wstring& message);
     // [GameHTML] knowledgepanel2.html:386-424；[GameCSS] knowledgepanel2.css:158-196：知识弹窗面板与关闭按键组。
     // [GameHTML] knowledgepanel2.html:386-424; [GameCSS] knowledgepanel2.css:158-196: knowledge popup panel and its dismissal keyguide.
@@ -116,7 +119,7 @@ namespace Widgets {
     // [GameHTML] knowledgepanel2.html:397-424：绘制标题牌、分类、描述牌与图片，并复用弹窗按键组。
     // [GameHTML] knowledgepanel2.html:397-424: draw the title plaque, category, description plaque and image, reusing the modal keyguides.
     void RenderKnowledgePanel(const RenderContext& ctx, const ModalActionBar& bar,
-        const KnowledgePanelLayout& layout, ID2D1Bitmap* image, const std::wstring& category,
+        const KnowledgePanelLayout& layout, gfx::Bitmap* image, const std::wstring& category,
         const std::wstring& title, const std::wstring& message);
     void RenderModalBackdrop(const RenderContext& ctx, float alpha);
     void RenderExternalTextEditor(const RenderContext& ctx, const ExternalTextEditor& editor);
@@ -164,7 +167,7 @@ namespace Widgets {
     void RenderImeCandidatePopup(const RenderContext& ctx);
     // 绘制设置行提示：鼠标模式贴近光标，焦点模式贴靠焦点行，始终限制在可见视口内。
     // Draw the setting-row tooltip: near the cursor in pointer mode, attached to the focused row in focus mode, always kept inside the visible viewport.
-    D2D1_RECT_F LayoutRowTooltip(const RenderContext& ctx, float textWidth, float textHeight);
+    gfx::Rect LayoutRowTooltip(const RenderContext& ctx, float textWidth, float textHeight);
     void RenderRowTooltip(const RenderContext& ctx);
     // 候选按实际字宽排布；浮窗与虚拟键盘共用同一套可见范围计算。
     // 候选使用实测文字宽度，并共用可见范围布局。

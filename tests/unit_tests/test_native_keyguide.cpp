@@ -875,7 +875,7 @@ int TestNativeKeyguideAndTabs() {
         NATIVE_CHECK(SUCCEEDED(factory->CreateWicBitmapRenderTarget(bitmap.Get(),props,&target)));
         ComPtr<IDWriteFactory> dwrite;
         NATIVE_CHECK(SUCCEEDED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED,__uuidof(IDWriteFactory),reinterpret_cast<IUnknown**>(dwrite.GetAddressOf()))));
-        FontLoader::Instance().Initialize(nullptr,dwrite.Get(),L"C:/Program Files (x86)/Steam/steamapps/common/Crimson Desert");
+        FontLoader::Instance().Initialize(nullptr,L"C:/Program Files (x86)/Steam/steamapps/common/Crimson Desert");
         UiTheme theme;
         theme.EnsureResources(target.Get(),dwrite.Get(),GetModuleHandleW(nullptr),"zho-cn");
         RenderContext ctx;

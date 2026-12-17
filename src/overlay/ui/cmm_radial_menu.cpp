@@ -5,6 +5,7 @@
 #include "cmm_ui_widgets.h"
 #include "cmm_ui_native_opacity.h"
 #include "../cmm_font_loader.h"
+#include "../cmm_font_stack.h"
 #include "../cmm_key_icons.h"
 #include "../cmm_overlay.h"
 #include "../cmm_overlay_assets.h"
@@ -93,8 +94,29 @@ float SelectKeyframeOffset(float t, int direction) noexcept {
     return t < .7f ? start + (-.03f - start) * OutQuad(t / .7f) : -.03f + .03f * OutQuad((t - .7f) / .3f);
 }
 
-D2D1_POINT_2F Polar(float radius, float angle) noexcept {
-    return D2D1::Point2F(radius * std::sin(angle), -radius * std::cos(angle));
+gfx::Point Polar(float radius, float angle) noexcept {
+    return gfx::MakePoint(radius * std::sin(angle), -radius * std::cos(angle));
+}
+
+// 绘制目标的矩阵只有平移与以原点为中心的整体缩放，扇区与指针需要的旋转、绕点缩放就地构造，
+// 排布与 Direct2D 的 Matrix3x2F::Rotation / Scale(…, center) 一致（行向量约定：A * B 表示先 A 后 B）。
+// The drawing target's matrix only offers translation and origin scaling, so the rotation and centred scale
+// the sectors and the pointer need are built here with the same layout as Matrix3x2F::Rotation / Scale(…, center)
+// (row-vector convention: A * B applies A first).
+gfx::Matrix RotateDegrees(float degrees) noexcept {
+    const float radians = degrees * (std::numbers::pi_v<float> / 180.0f);
+    const float cosine = std::cos(radians), sine = std::sin(radians);
+    gfx::Matrix result{};
+    result.m11 = cosine;
+    result.m12 = sine;
+    result.m21 = -sine;
+    result.m22 = cosine;
+    return result;
+}
+
+gfx::Matrix ScaleAbout(float scaleX, float scaleY, gfx::Point center) noexcept {
+    return gfx::Matrix::Translation(-center.x, -center.y) * gfx::Matrix::Scale(scaleX, scaleY) *
+        gfx::Matrix::Translation(center.x, center.y);
 }
 
 // 以锁外快照定位条目下标；返回 false 表示目标已不存在。
@@ -1085,36 +1107,34 @@ void RadialMenu::ReleaseResources() {
     m_fmtHeader.Reset();
     m_fmtLang.clear();
     m_fmtFamily.clear();
-    m_fmtCollection = nullptr;
     m_ellipsized.clear();
 }
 
-// 使用菜单同一字体族与游戏字体集创建居中文字格式，语言或字体变化时重建。
-// Create centered text formats from the menu's font family and game font collection, rebuilding on language or font changes.
-void RadialMenu::EnsureFormats(IDWriteFactory* dwrite, const std::string& lang) {
-    if (!dwrite) return;
+// 使用菜单同一字体族创建居中文字格式，语言或字体变化时重建。
+// Create centered text formats from the menu's font family, rebuilding on language or font changes.
+void RadialMenu::EnsureFormats(const std::string& lang) {
     std::wstring family = FontLoader::Instance().ResolveFontFamilyForLanguage(lang);
     if (family.empty()) family = FontLoader::Instance().GetFallbackFontFamily(lang);
-    // 字体集由加载器以 ComPtr 持有，这里只借用原始指针做族名查找与变化检测。
-    // The loader owns the collection through a ComPtr; borrow the raw pointer for family lookups and change detection.
-    const auto collectionRef = FontLoader::Instance().GetFontCollection();
-    IDWriteFontCollection* collection = collectionRef.Get();
-    if (m_fmtTitle && m_fmtLang == lang && m_fmtFamily == family && m_fmtCollection == collection) return;
+    if (m_fmtTitle && m_fmtLang == lang && m_fmtFamily == family) return;
     m_fmtTitle.Reset(); m_fmtValue.Reset(); m_fmtCenterTitle.Reset(); m_fmtCenterBody.Reset(); m_fmtHeader.Reset();
     m_ellipsized.clear();
-    m_fmtLang = lang; m_fmtFamily = family; m_fmtCollection = collection;
-    IDWriteFontCollection* use = nullptr;
-    if (collection) {
-        UINT32 index = 0;
-        BOOL exists = FALSE;
-        if (SUCCEEDED(collection->FindFamilyName(family.c_str(), &index, &exists)) && exists) use = collection;
-    }
-    const auto make = [&](float size, bool wrap, Microsoft::WRL::ComPtr<IDWriteTextFormat>& out) {
-        if (FAILED(dwrite->CreateTextFormat(family.c_str(), use, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL,
-                                            DWRITE_FONT_STRETCH_NORMAL, size, L"", &out)) || !out) return;
-        out->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-        out->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-        out->SetWordWrapping(wrap ? DWRITE_WORD_WRAPPING_WRAP : DWRITE_WORD_WRAPPING_NO_WRAP);
+    m_fmtLang = lang; m_fmtFamily = family;
+    // 选字体交给语言字体栈：格式只引用栈，不再持有或探测字体集。
+    // Face selection belongs to the language font stack: formats reference the stack instead of owning or probing a collection.
+    rendering::FontStack* fonts = FontStackCache::Instance().Get(lang);
+    if (!fonts || !fonts->Size()) return;
+    const auto make = [&](float size, bool wrap, Microsoft::WRL::ComPtr<gfx::TextFormat>& out) {
+        gfx::TextFormatHolder format = gfx::CreateTextFormat();
+        if (!format) return;
+        format->SetFontSize(size);
+        format->SetTextAlignment(gfx::TextAlign::Center);
+        format->SetParagraphAlignment(gfx::ParagraphAlign::Center);
+        format->SetWordWrapping(wrap ? gfx::TextWrap::Wrap : gfx::TextWrap::None);
+        format->SetFonts(fonts);
+        // 替换前先释放旧格式，与直接写入工厂输出的引用计数语义一致。
+        // Release the previous format first so the reference count matches a direct factory write.
+        out.Reset();
+        out.Attach(format.release());
     };
     // [GameCSS] cdcommon_font.css:26,34：扇区标签 19px，数值与说明 17px；itemquickslotview2.css:58 中心提示名 28px。
     // [GameCSS] cdcommon_font.css:26,34: slice labels at 19px, values and captions at 17px; itemquickslotview2.css:58 puts the center tooltip name at 28px.
@@ -1122,11 +1142,11 @@ void RadialMenu::EnsureFormats(IDWriteFactory* dwrite, const std::string& lang) 
     // 设计需要：无图标扇区使用 19px 居中两行换行标签（虽然与游戏单行底对齐不同，但因无图标属于预期设计）。
     // Intentional design: icon-less slots use 19px two-line wrapped labels (differs from the game's icon-centric single-line layout by design).
     make(19.0f, true, m_fmtTitleWrap);
-    if (m_fmtTitleWrap) m_fmtTitleWrap->SetWordWrapping(DWRITE_WORD_WRAPPING_EMERGENCY_BREAK);
+    if (m_fmtTitleWrap) m_fmtTitleWrap->SetWordWrapping(gfx::TextWrap::EmergencyBreak);
     make(19.0f, true, m_fmtTitleBottom);
     if (m_fmtTitleBottom) {
-        m_fmtTitleBottom->SetWordWrapping(DWRITE_WORD_WRAPPING_EMERGENCY_BREAK);
-        m_fmtTitleBottom->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+        m_fmtTitleBottom->SetWordWrapping(gfx::TextWrap::EmergencyBreak);
+        m_fmtTitleBottom->SetParagraphAlignment(gfx::ParagraphAlign::Near);
     }
     make(17.0f, false, m_fmtValue);
     make(28.0f, true, m_fmtCenterTitle);
@@ -1136,16 +1156,16 @@ void RadialMenu::EnsureFormats(IDWriteFactory* dwrite, const std::string& lang) 
     make(18.0f, false, m_fmtHeader);
 }
 
-std::wstring RadialMenu::WrapTwoLines(IDWriteFactory* dwrite, const std::string& text, IDWriteTextFormat* format, float maxWidth) {
-    return WrapMaxLines(dwrite, text, format, maxWidth, 2u, L"…");
+std::wstring RadialMenu::WrapTwoLines(const UiTheme& theme, const std::string& text, gfx::TextFormat* format, float maxWidth) {
+    return WrapMaxLines(theme, text, format, maxWidth, 2u, L"…");
 }
 
 // 最多 N 行换行：在 maxWidth 内超出 maxLines 行时截断并加省略号，结果按文本、宽度与行数缓存。
 // Wrap up to N lines: truncate with an ellipsis when exceeding maxLines within maxWidth, cached by text, width and line cap.
-std::wstring RadialMenu::WrapMaxLines(IDWriteFactory* dwrite, const std::string& text, IDWriteTextFormat* format,
+std::wstring RadialMenu::WrapMaxLines(const UiTheme& theme, const std::string& text, gfx::TextFormat* format,
                                       float maxWidth, std::uint32_t maxLines, const wchar_t* ellipsis) {
     std::wstring wide = Utf8ToWide(text);
-    if (wide.empty() || !dwrite || !format) return wide;
+    if (wide.empty() || !format) return wide;
     const wchar_t* suffix = ellipsis ? ellipsis : L"...";
     std::wstring key = wide;
     key += L'\x1f';
@@ -1155,12 +1175,11 @@ std::wstring RadialMenu::WrapMaxLines(IDWriteFactory* dwrite, const std::string&
     key += suffix;
     if (const auto found = m_ellipsized.find(key); found != m_ellipsized.end()) return found->second;
     const auto fitsLines = [&](const std::wstring& candidate) -> bool {
-        Microsoft::WRL::ComPtr<IDWriteTextLayout> layout;
-        if (FAILED(dwrite->CreateTextLayout(candidate.c_str(), static_cast<UINT32>(candidate.size()),
-                                            format, maxWidth, 1000.0f, &layout)) || !layout) return true;
-        DWRITE_TEXT_METRICS metrics{};
-        if (FAILED(layout->GetMetrics(&metrics))) return true;
-        return metrics.lineCount <= maxLines;
+        // 复用主题的排版缓存取行数；排版失败时按单行处理，与旧行为一致。
+        // Reuse the theme's layout cache for the line count; a failed layout counts as one line, as before.
+        gfx::TextLayoutHolder layout(theme.AcquireTextLayout(candidate, format, maxWidth, 1000.0f));
+        if (!layout) return true;
+        return layout->GetMetrics().lineCount <= maxLines;
     };
     std::wstring result = wide;
     if (!fitsLines(wide)) {
@@ -1180,7 +1199,7 @@ std::wstring RadialMenu::WrapMaxLines(IDWriteFactory* dwrite, const std::string&
 
 // 超出宽度时截断并加省略号，结果按文本与宽度缓存。
 // Truncate with an ellipsis when too wide, caching the result by text and width.
-std::wstring RadialMenu::Ellipsize(const UiTheme& theme, const std::string& text, IDWriteTextFormat* format, float maxWidth) {
+std::wstring RadialMenu::Ellipsize(const UiTheme& theme, const std::string& text, gfx::TextFormat* format, float maxWidth) {
     std::wstring wide = Utf8ToWide(text);
     if (wide.empty() || !format) return wide;
     std::wstring key = wide;
@@ -1224,7 +1243,9 @@ void RadialMenu::LayoutGuides(const UiTheme& theme, const ViewportMetrics& vp, c
     const auto addSprite = [&](const SpriteInfo& sprite, const std::string& label) {
         KeyguideButton guide;
         guide.iconAtlas = sprite.atlas;
-        guide.iconSrc = sprite.rect;
+        // 精灵目录的源矩形仍是平台矩形类型，此处按四边取值转为绘制目标的矩形。
+        // The sprite catalog's source rect is still a platform rect, so map its edges onto the drawing target's rect.
+        guide.iconSrc = gfx::MakeRect(sprite.rect.left, sprite.rect.top, sprite.rect.right, sprite.rect.bottom);
         guide.label = Utf8ToWide(label);
         guide.radialCompact = true;
         m_guides.push_back(std::move(guide));
@@ -1280,35 +1301,32 @@ void RadialMenu::LayoutGuides(const UiTheme& theme, const ViewportMetrics& vp, c
     }
 }
 
-void RadialMenu::Render(ID2D1RenderTarget* dc, const UiTheme& theme, IDWriteFactory* dwrite, const ViewportMetrics& vp,
+void RadialMenu::Render(gfx::Surface* dc, const UiTheme& theme, const ViewportMetrics& vp,
                         const std::string& lang, ULONGLONG now) {
     if (!dc || !IsVisible()) return;
-    EnsureFormats(dwrite, lang);
+    EnsureFormats(lang);
     UpdateTooltip(now);
     if (m_iconTarget != dc) { m_icons.clear(); m_iconTarget = dc; }
     LayoutGuides(theme, vp, lang);
-    D2D1_MATRIX_3X2_F previous{};
-    dc->GetTransform(&previous);
+    const gfx::Matrix previous = dc->GetTransform();
     const auto previousAntialias = dc->GetAntialiasMode();
-    const auto base = D2D1::Matrix3x2F::Scale(vp.scale, vp.scale) * D2D1::Matrix3x2F::Translation(vp.originX, vp.originY);
+    const auto base = gfx::Matrix::Scale(vp.scale, vp.scale) * gfx::Matrix::Translation(vp.originX, vp.originY);
     const float cx = vp.viewW * 0.5f, cy = vp.viewH * 0.5f;
     const float rootAlpha = DimAlpha(now), alpha = Alpha(now) * rootAlpha;
     const float scale = BoxScale(now);
-    const auto wheel = D2D1::Matrix3x2F::Scale(scale, scale) * D2D1::Matrix3x2F::Translation(cx, cy) * base;
+    const auto wheel = gfx::Matrix::Scale(scale, scale) * gfx::Matrix::Translation(cx, cy) * base;
     auto& assets = OverlayAssets::Instance();
     dc->SetTransform(base);
-    dc->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+    dc->SetAntialiasMode(false);
     // [GameHTML] itemquickslotview2.html:37-41 #MainMenuDimmed：原生噪点暗角独立于轮盘缩放。
     // [GameHTML] itemquickslotview2.html:37-41 #MainMenuDimmed: the native noise vignette is independent of wheel scaling.
     assets.DrawRadialBackdrop(dc, {-vp.originX / vp.scale, -vp.originY / vp.scale,
         vp.viewW + vp.originX / vp.scale, vp.viewH + vp.originY / vp.scale},
         rootAlpha * HostConfigStore::Instance().GetSnapshot().radial_background_opacity * .01f);
     const auto beginGroup = [&](float opacity) {
-        D2D1_LAYER_PARAMETERS layer{};
-        layer.contentBounds = D2D1::InfiniteRect();
-        layer.maskAntialiasMode = D2D1_ANTIALIAS_MODE_PER_PRIMITIVE;
-        layer.opacity = std::clamp(opacity, 0.0f, 1.0f);
-        dc->PushLayer(layer, nullptr);
+        // 绘制目标的图层只接受不透明度，全屏内容范围由当前裁剪覆盖。
+        // The drawing target's layer takes the opacity alone; the full-screen content range is implied by the clip.
+        dc->PushLayer(std::clamp(opacity, 0.0f, 1.0f));
     };
     if (alpha > 0.0f) {
         const bool fading = alpha < 0.999f;
@@ -1329,12 +1347,12 @@ void RadialMenu::Render(ID2D1RenderTarget* dc, const UiTheme& theme, IDWriteFact
             const bool hovered = occupied && static_cast<int>(i) == m_hovered;
             // [GameCSS] itemquickslotview2.css:176-200：未装备槽只有环底，选中态底板与悬停金边为独立图层。
             // [GameCSS] itemquickslotview2.css:176-200: idle slots use the ring base; the selected plate and hover rim are separate layers.
-            dc->SetTransform(D2D1::Matrix3x2F::Rotation(45.0f * i) * wheel);
+            dc->SetTransform(RotateDegrees(45.0f * static_cast<float>(i)) * wheel);
             if (occupied && m_slices[i].checked)
                 assets.DrawSprite(dc, SpriteId::Quickslot_Segment, {-116, -kSlotRadius - 82.5f, 116, -kSlotRadius + 82.5f});
             if (hovered && focusAlpha > 0) {
-                dc->SetTransform(D2D1::Matrix3x2F::Scale(focusScale, focusScale, {0, -kSlotRadius}) *
-                    D2D1::Matrix3x2F::Rotation(45.0f * i) * wheel);
+                dc->SetTransform(ScaleAbout(focusScale, focusScale, {0, -kSlotRadius}) *
+                    RotateDegrees(45.0f * static_cast<float>(i)) * wheel);
                 assets.DrawSprite(dc, SpriteId::Quickslot_SegmentFocus, {-116, -kSlotRadius - 76, 116, -kSlotRadius + 76}, focusAlpha);
             }
             dc->SetTransform(wheel);
@@ -1352,8 +1370,9 @@ void RadialMenu::Render(ID2D1RenderTarget* dc, const UiTheme& theme, IDWriteFact
                 if (!cached.bitmap) {
                     cached.source = slice.icon;
                     const auto& icon = *slice.icon;
-                    const auto props = D2D1::BitmapProperties(D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED), 96, 96);
-                    dc->CreateBitmap(D2D1::SizeU(icon.width * 2u, icon.height), icon.bgra_with_shadow.data(), icon.width * 8u, &props, &cached.bitmap);
+                    // 位图含右侧阴影列，因此宽度为图标两倍而跨距为图标宽度八字节。
+                    // The bitmap carries the shadow column, so it is twice the icon width while the pitch is eight bytes per icon pixel.
+                    dc->CreateBitmap(icon.width * 2u, icon.height, icon.bgra_with_shadow.data(), icon.width * 8u, &cached.bitmap);
                 }
                 if (cached.bitmap) {
                     // 设计需要：带图标扇区为下方最多两行标题留出不重叠空间，图标收紧至 64px 并上移至 center.y - 12，
@@ -1367,8 +1386,8 @@ void RadialMenu::Render(ID2D1RenderTarget* dc, const UiTheme& theme, IDWriteFact
                     const float offset = changing ? 64.0f * SelectKeyframeOffset(t, m_valueDirection) : 0.0f;
                     const float iconCenterY = center.y - 12.0f;
                     dc->DrawBitmap(cached.bitmap.Get(), {center.x + offset - w / 2, iconCenterY - h / 2, center.x + offset + w / 2, iconCenterY + h / 2},
-                        changing ? shader::NativeTextureOpacity(SelectKeyframeAlpha(t)) : 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
-                        {0, 0, static_cast<float>(slice.icon->width), static_cast<float>(slice.icon->height)});
+                        {0, 0, static_cast<float>(slice.icon->width), static_cast<float>(slice.icon->height)},
+                        changing ? shader::NativeTextureOpacity(SelectKeyframeAlpha(t)) : 1.0f);
                 }
                 // [GameCSS] itemquickslotview2.css:398 .quickslot-item-selector：圆点位于图标上方（center.y - 50），与 64px 图标(-44..+20)无重叠。
                 // [GameCSS] itemquickslotview2.css:398 .quickslot-item-selector: dots sit above the icon at center.y - 50 without overlapping the 64px icon (-44..+20).
@@ -1379,24 +1398,24 @@ void RadialMenu::Render(ID2D1RenderTarget* dc, const UiTheme& theme, IDWriteFact
                     slice.control == CRIMSON_CONTROL_TOGGLE ? (slice.checked ? 1 : 0) : static_cast<int>(slice.optionIndex));
                 // 设计需要：带图标时标题位于图标下方(+24..+72)，使用与无图标扇区相同的 136px 最多两行换行策略，且完全落在扇区边界内。
                 // Intentional design: place the two-line wrapped title below the icon (+24..+72) with the same 136px wrap rule, staying inside the wedge bounds.
-                const auto titleRect = D2D1::RectF(center.x - 68, center.y + 24, center.x + 68, center.y + 72);
-                theme.DrawTextShadowed(dc, WrapTwoLines(dwrite, slice.title, m_fmtTitleBottom.Get(), 136), m_fmtTitleBottom.Get(), titleRect,
+                const auto titleRect = gfx::MakeRect(center.x - 68, center.y + 24, center.x + 68, center.y + 72);
+                theme.DrawTextShadowed(dc, WrapTwoLines(theme, slice.title, m_fmtTitleBottom.Get(), 136), m_fmtTitleBottom.Get(), titleRect,
                     hovered ? theme.SliceFocus() : theme.White());
             } else if (slice.kind == RadialSliceKind::Mod) {
                 // 设计需要：模组扇区没有图标，且刻意不叠加默认类别箭头，
                 // 因此将标题移至扇区中心并支持最多两行换行；虽然与游戏底部单行位置不同，但是预期设计。
                 // Intentional design: mod slices have no icons and intentionally omit the default category arrow,
                 // so the title is centered in the slice with up to two wrapped lines; this differs from the game's bottom single-line layout by design.
-                const auto titleRect = D2D1::RectF(center.x - 68, center.y - 26, center.x + 68, center.y + 26);
-                theme.DrawTextShadowed(dc, WrapTwoLines(dwrite, slice.title, m_fmtTitleWrap.Get(), 136), m_fmtTitleWrap.Get(), titleRect,
+                const auto titleRect = gfx::MakeRect(center.x - 68, center.y - 26, center.x + 68, center.y + 26);
+                theme.DrawTextShadowed(dc, WrapTwoLines(theme, slice.title, m_fmtTitleWrap.Get(), 136), m_fmtTitleWrap.Get(), titleRect,
                     hovered ? theme.SliceFocus() : theme.White());
             } else {
                 // 设计需要：无图标控件扇区没有预留图标区，故按“上方最多两行标题 + 下方数值与控件”居中排布；
                 // 虽然与游戏原生给图标留位的底标题布局不同，但是预期设计。
                 // Intentional design: icon-less control slices reserve no icon area, so they stack a two-line title above
                 // the value and control centered in the slice; this differs from the game's icon-centric layout by design.
-                const auto titleRect = D2D1::RectF(center.x - 68, center.y - 50, center.x + 68, center.y + 2);
-                theme.DrawTextShadowed(dc, WrapTwoLines(dwrite, slice.title, m_fmtTitleWrap.Get(), 136), m_fmtTitleWrap.Get(), titleRect,
+                const auto titleRect = gfx::MakeRect(center.x - 68, center.y - 50, center.x + 68, center.y + 2);
+                theme.DrawTextShadowed(dc, WrapTwoLines(theme, slice.title, m_fmtTitleWrap.Get(), 136), m_fmtTitleWrap.Get(), titleRect,
                     hovered ? theme.SliceFocus() : theme.White());
                 // [GameCSS] selection.css:14、cdcommon_font.css:26：选项与数值居中，17px字幕不随悬停缩放。
                 // [GameCSS] selection.css:14 and cdcommon_font.css:26: centered options and values, with static 17px captions during hover.
@@ -1427,7 +1446,7 @@ void RadialMenu::Render(ID2D1RenderTarget* dc, const UiTheme& theme, IDWriteFact
             // [GameCSS] itemquickslotview2.css:474-477：线、尖端、中心点各自使用真实盒与贴图尺寸。
             // [GameCSS] itemquickslotview2.css:474-477: line, tip and center use their native boxes and image sizes.
             const CursorGeometry cursor = CursorLayout(length);
-            dc->SetTransform(D2D1::Matrix3x2F::Rotation(std::atan2(m_cursorY, m_cursorX) * 180 / std::numbers::pi_v<float>) * wheel);
+            dc->SetTransform(RotateDegrees(std::atan2(m_cursorY, m_cursorX) * 180 / std::numbers::pi_v<float>) * wheel);
             // [GameCSS] itemquickslotview2.css:474 线宽 9px，background-size 270px 9px，background-repeat:repeat-x。
             // [GameCSS] itemquickslotview2.css:474 line height 9px, background-size 270px 9px and background-repeat:repeat-x.
             assets.DrawBitmapHead(dc, assets.RadialCursorLine(), cursor.line, kCursorLineTileWidth);
@@ -1444,11 +1463,11 @@ void RadialMenu::Render(ID2D1RenderTarget* dc, const UiTheme& theme, IDWriteFact
         if (tooltipAlpha > 0) {
             const bool tooltipFading = tooltipAlpha < .999f;
             if (tooltipFading) beginGroup(tooltipAlpha);
-            dc->PushAxisAlignedClip({-135, -140, 135, 140}, D2D1_ANTIALIAS_MODE_ALIASED);
+            dc->PushAxisAlignedClip({-135, -140, 135, 140});
             theme.DrawTextShadowed(dc, Utf8ToWide(m_tooltipSlice.title), m_fmtCenterTitle.Get(), {-135, -88, 135, -12}, theme.White());
             assets.DrawNativeGlow(dc, OverlayAssets::NativeGlow::ItemTooltipLine, {-125, 17, 125, 18}, shader::NativeTextureOpacity(.05f));
             theme.DrawTextShadowed(dc, Utf8ToWide(m_tooltipSlice.value), m_fmtCenterBody.Get(), {-125, 25, 125, 50}, theme.White());
-            if (!m_tooltipSlice.detail.empty()) theme.DrawTextShadowed(dc, WrapMaxLines(dwrite, m_tooltipSlice.detail, m_fmtCenterBody.Get(), 250.0f, 2u, L"..."), m_fmtCenterBody.Get(), {-125, 55, 125, 125}, theme.TextDim());
+            if (!m_tooltipSlice.detail.empty()) theme.DrawTextShadowed(dc, WrapMaxLines(theme, m_tooltipSlice.detail, m_fmtCenterBody.Get(), 250.0f, 2u, L"..."), m_fmtCenterBody.Get(), {-125, 55, 125, 125}, theme.TextDim());
             dc->PopAxisAlignedClip();
             if (tooltipFading) dc->PopLayer();
         }
@@ -1462,7 +1481,7 @@ void RadialMenu::Render(ID2D1RenderTarget* dc, const UiTheme& theme, IDWriteFact
         const float rune = m_closing ? 1.0f : Ramp(now > m_openTick ? now - m_openTick : 0, 217, [](float t) { return t; });
         assets.DrawRadialHeaderChrome(dc, {cx, cy}, 1.0f, rune);
         const std::string heading = m_level == 2 ? m_modTitle : I18nManager::Instance().GetText("cmm_radial_title", "Quick Menu");
-        IDWriteTextFormat* headerFmt = m_fmtHeader ? m_fmtHeader.Get() : m_fmtCenterTitle.Get();
+        gfx::TextFormat* headerFmt = m_fmtHeader ? m_fmtHeader.Get() : m_fmtCenterTitle.Get();
         // [GameCSS] templatecommon.css:1882,1911：标题位于轮盘上方 380px 安全区，避免与 12 点钟扇区重叠。
         // [GameCSS] templatecommon.css:1882,1911: the header sits in the 380px safe zone above the wheel without overlapping the 12 o'clock sector.
         theme.DrawTextShadowed(dc, Ellipsize(theme, heading, headerFmt, 430), headerFmt,
@@ -1500,10 +1519,10 @@ void RadialMenu::Render(ID2D1RenderTarget* dc, const UiTheme& theme, IDWriteFact
 
 // 每帧绘制轮盘：收集与菜单相同的输入快照（独立弹窗占用时跳过），推进状态机后绘制轮盘与光标。
 // Per-frame radial pass: gather the same input snapshot as the menu (skipped while a standalone dialog owns input), advance the state machine, then draw the wheel and cursor.
-bool UiController::RenderRadial(ID2D1RenderTarget* dc, float screenWidth, float screenHeight, const std::string& language) {
+bool UiController::RenderRadial(gfx::Surface* dc, float screenWidth, float screenHeight, const std::string& language) {
     if (!m_radial.IsVisible()) return false;
     if (!dc || screenWidth <= 0.0f || screenHeight <= 0.0f) return true;
-    m_theme.EnsureResources(dc, m_dwriteFactory, m_selfModule, language);
+    m_theme.EnsureResources(dc, m_selfModule, language);
     auto& input = OverlayInput::Instance();
     float clientW = screenWidth, clientH = screenHeight;
     RECT client{};
@@ -1538,7 +1557,7 @@ bool UiController::RenderRadial(ID2D1RenderTarget* dc, float screenWidth, float 
     }
     const bool visible = m_radial.Update(frame, language, vp, now);
     if (!visible) return false;
-    m_radial.Render(dc, m_theme, m_dwriteFactory, vp, language, now);
+    m_radial.Render(dc, m_theme, vp, language, now);
     if (m_radial.IsOpen() && !frame.blocked && frame.mouse.valid) {
         // [GameHTML] gamecursorscreenwidget.css:1：光标最后绘制，并传入鼠标点击特效。
         // [GameHTML] gamecursorscreenwidget.css:1: the cursor is drawn last, together with the mouse click effect.
@@ -1554,9 +1573,8 @@ bool UiController::RenderRadial(ID2D1RenderTarget* dc, float screenWidth, float 
         ctx.mouseY = frame.mouse.y;
         ctx.frameTick = now;
         ctx.clickEffect = &m_clickEffect;
-        D2D1_MATRIX_3X2_F previous{};
-        dc->GetTransform(&previous);
-        dc->SetTransform(D2D1::Matrix3x2F::Scale(vp.scale, vp.scale) * D2D1::Matrix3x2F::Translation(vp.originX, vp.originY));
+        const gfx::Matrix previous = dc->GetTransform();
+        dc->SetTransform(gfx::Matrix::Scale(vp.scale, vp.scale) * gfx::Matrix::Translation(vp.originX, vp.originY));
         Widgets::RenderMouseClickEffect(ctx);
         Widgets::RenderCursor(ctx);
         dc->SetTransform(previous);

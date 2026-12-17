@@ -15,6 +15,8 @@ Renderer=DirectComposition
 
 If another graphics tool conflicts with DXGI hooks, try adding IsolateDirectComposition=true under [Rendering] with Renderer=DirectComposition. Restart the game. This skips the menu's DXGI and Streamline hooks and finds the game window by enumeration. Present timing and frame generation statistics are unavailable in this mode. Set the option to false to restore normal window capture. Present ignores this option.
 
+Both renderer selections remain available. If Present cannot open a hardware drawing target for the menu, use DirectComposition and restart the game. The menu has no software bitmap fallback.
+
 ## Options
 
 | Section | Key | Default | Meaning |
@@ -83,6 +85,8 @@ The RadialEntries section stores up to 1024 shortcuts in their selected order. A
 Record performance diagnostics on the General tab writes Performance, and the Diagnostics tab then appears directly before About. Turning the switch off hides that tab again, so the menu keeps only what is actually being recorded. The aggregation period slider sits beside that switch on the same General section and writes PeriodSeconds. Because the menu and the INI hold the same values, using the menu and editing the file by hand are equivalent. Diagnostics are on by default, and the memory and utilisation curves on the Diagnostics tab refresh once per second while it is visible; with the switch off the frame path reads one atomic flag and never samples, so disabling it costs nothing.
 
 With this option and Diagnostic Logging enabled, a game window that stops responding for five seconds triggers a wait chain report and a thread stack snapshot. See [Crash and freeze reports](Troubleshooting.md#crash-and-freeze-reports).
+
+The [Diagnostics tab](Usage.md#read-performance-diagnostics) groups memory and utilisation into four plots each. Memory limits adjust independently. Utilisation stays between 0% and 100%. The compact overlay includes a white frame rate trace. These display choices require no additional INI keys.
 
 Measured frame pacing feeds two charts on the Diagnostics tab, frame rate and frame time, which keep filling while the menu is closed. Each aggregation window also writes a summary to the host session log, described in [Managed logging](Logging.md).
 
