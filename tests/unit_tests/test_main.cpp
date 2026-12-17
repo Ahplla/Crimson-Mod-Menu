@@ -1657,9 +1657,7 @@ int TestTextShadowPixels() {
             if (ux >= 0 && uy >= 0 && alphaAt(plain, ux, uy) != 0) ++offsetInk; else ++strayInk;
         }
     }
-    std::printf("Shadow mass: plain=%.0f decorated=%.0f offsetInk=%u strayInk=%u
-",
-                plainMass, decoratedMass, offsetInk, strayInk);
+    std::printf("Shadow mass: plain=%.0f decorated=%.0f offsetInk=%u strayInk=%u\n", plainMass, decoratedMass, offsetInk, strayInk);
     CMM_EXPECT(plainMass > 1000.0);
     CMM_EXPECT(decoratedMass > plainMass);
     CMM_EXPECT(offsetInk > 20);
@@ -1701,16 +1699,13 @@ int TestTextShadowPixels() {
             if (diagonal) ++diagonalCovered;
         }
     }
-    std::printf("Stroke ink: outside=%u diagonal=%u
-", strokeOutside, diagonalCovered);
+    std::printf("Stroke ink: outside=%u diagonal=%u\n", strokeOutside, diagonalCovered);
     CMM_EXPECT(strokeOutside > 20);
     CMM_EXPECT(diagonalCovered > 20);
 
     theme.Release();
     cmm::OverlayAssets::Instance().ReleaseResources();
-    std::printf("[PASS] TestTextShadowPixels offsetInk=%u strokeOutside=%u diagonal=%u
-",
-                offsetInk, strokeOutside, diagonalCovered);
+    std::printf("[PASS] TestTextShadowPixels offsetInk=%u strokeOutside=%u diagonal=%u\n", offsetInk, strokeOutside, diagonalCovered);
     return 0;
 }
 
