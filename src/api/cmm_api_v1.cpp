@@ -76,11 +76,16 @@ bool HostOffersGameFrame() {
     bool firstRefusal = false;
 #ifdef CMM_UNIT_TESTS
     bool expected = false;
+    // 与 StateLogOnce 相同的序：守卫 acq_rel、失败序 acquire，之后写的计数用 acq_rel / release，
+    // 因此看到守卫已置位的线程也看得到这些计数。
+    // Same ordering as StateLogOnce: acq_rel guard with an acquire failure ordering, and the counters written
+    // afterwards use acq_rel / release, so a thread that observes the guard set also observes the counters.
     firstRefusal = cmm::api::gameFrameRefusalLogged.compare_exchange_strong(expected, true,
-                                                                            std::memory_order_relaxed);
+                                                                            std::memory_order_acq_rel,
+                                                                            std::memory_order_acquire);
     if (firstRefusal) {
-        cmm::api::gameFrameLogEntries.fetch_add(1, std::memory_order_relaxed);
-        cmm::api::gameFrameLogEmitted.store(true, std::memory_order_relaxed);
+        cmm::api::gameFrameLogEntries.fetch_add(1, std::memory_order_acq_rel);
+        cmm::api::gameFrameLogEmitted.store(true, std::memory_order_release);
     }
 #else
     static std::atomic_flag logged = ATOMIC_FLAG_INIT;
@@ -530,12 +535,13 @@ void StateLogOnce(cmm::api::StateLogReason reason, const char* text) {
     auto& guard = guards[index];
 #endif
     unsigned expected = 0;
-    // acq_rel 而不是 relaxed：看到守卫已置位的线程也应当看到随后写的计数。
-    // acq_rel rather than relaxed, so a thread that observes the guard set also observes the counters written after.
-    if (!guard.compare_exchange_strong(expected, 1, std::memory_order_acq_rel)) return;
+    // acq_rel 而不是 relaxed：看到守卫已置位的线程也应当看到随后写的计数；失败序显式取 acquire。
+    // acq_rel rather than relaxed, so a thread that observes the guard set also observes the counters written
+    // after; the failure ordering is spelled out as acquire.
+    if (!guard.compare_exchange_strong(expected, 1, std::memory_order_acq_rel, std::memory_order_acquire)) return;
 #ifdef CMM_UNIT_TESTS
-    cmm::api::stateLogEntries.fetch_add(1, std::memory_order_relaxed);
-    cmm::api::stateLogLastReason.store(index, std::memory_order_relaxed);
+    cmm::api::stateLogEntries.fetch_add(1, std::memory_order_acq_rel);
+    cmm::api::stateLogLastReason.store(index, std::memory_order_release);
 #endif
     cmm::LogError("%s", text);
 }
