@@ -1876,7 +1876,24 @@ typedef enum CrimsonDrawKind {
     CRIMSON_DRAW_STATE_CLIP_ELLIPSE = 25,
     // GPU 闭合多边形裁剪作用域；path_points 提供顶点，使用 CRIMSON_DRAW_STATE_POP 退出。
     // GPU closed polygon clip scope; path_points supplies its vertices and CRIMSON_DRAW_STATE_POP exits the scope.
-    CRIMSON_DRAW_STATE_CLIP_PATH = 26
+    CRIMSON_DRAW_STATE_CLIP_PATH = 26,
+    // 常驻图像：按宿主登记的图像标识绘制，不携带像素，因此不会重传。
+    // A resident image drawn by its host-side identity. It carries no pixels, so nothing is re-uploaded.
+    // 与 CRIMSON_DRAW_BGRA 的区别是唯一需要记住的一点：
+    // CRIMSON_DRAW_BGRA 每次提交都带着完整像素，宿主每一帧都要把它重新上传进图集，因此只适合一次性小图；
+    // CRIMSON_DRAW_IMAGE 只在 create_image 时上传一次，之后每帧只有一条命令，适合行材质这类反复绘制的图像。
+    // The one difference worth remembering: CRIMSON_DRAW_BGRA carries the full pixel block on every submission, so
+    // the host re-uploads it into the atlas every frame and it suits one-off small images only, while
+    // CRIMSON_DRAW_IMAGE uploads once in create_image and costs one command per frame afterwards, which is what
+    // repeatedly drawn artwork such as row materials needs.
+    // 图像标识取 create_image 的返回值，由 destroy_image 释放；使用已释放的标识整批返回 0。
+    // The identity comes from create_image and is released by destroy_image; a released identity makes the whole
+    // batch return 0.
+    // 源矩形取 source_left/top/right/bottom（退化取整图），乘算色取 tint（tint.a 为零不着色），
+    // 不透明度取 image_opacity（收敛到 0..1）。
+    // The source box is source_left/top/right/bottom with a degenerate box taking the whole image, the multiply
+    // tint is tint (a zero tint.a means no tint) and the opacity is image_opacity, clamped to 0..1.
+    CRIMSON_DRAW_IMAGE = 27
 } CrimsonDrawKind;
 
 #define CRIMSON_DRAW_MAX_COMMANDS 32768u
@@ -1884,7 +1901,7 @@ typedef enum CrimsonDrawKind {
 // Maximum point count for one path command; a larger list makes the host reject the whole batch and return 0.
 // 绘制类型范围检查上界，必须与当前枚举的最后一个值保持一致。
 // Upper bound for draw-kind validation, kept in sync with the final current enum value.
-#define CRIMSON_DRAW_KIND_MAX CRIMSON_DRAW_STATE_CLIP_PATH
+#define CRIMSON_DRAW_KIND_MAX CRIMSON_DRAW_IMAGE
 #define CRIMSON_MAX_LAYER_DEPTH 8u
 #define CRIMSON_MAX_CLIP_DEPTH 8u
 #define CRIMSON_MAX_CLIP_PATH_DEPTH 4u
@@ -2104,6 +2121,13 @@ typedef struct CrimsonDrawCommand {
     uint32_t mesh_vertex_count;
     const uint32_t* mesh_indices;
     uint32_t mesh_index_count;
+    // 常驻图像标识（CRIMSON_DRAW_IMAGE）：create_image 的返回值，其他类型保持为零。
+    // Resident image identity (CRIMSON_DRAW_IMAGE): the value returned by create_image; every other kind keeps it
+    // zero.
+    uint64_t image_id;
+    // 常驻图像的不透明度（CRIMSON_DRAW_IMAGE），收敛到 0..1；其他类型保持为零。
+    // Opacity of the resident image (CRIMSON_DRAW_IMAGE), clamped to 0..1; every other kind keeps it zero.
+    float image_opacity;
 } CrimsonDrawCommand;
 
 // C 侧调用示例：一条圆头折线描边与一条三角形填充走同一次提交。
@@ -2408,6 +2432,22 @@ typedef struct CrimsonModMenuApiV1 {
     // The caller fills out->struct_size and the host writes only the covered fields; 1 means success.
     int (*measure_text)(const char* utf8, const wchar_t* wide, const CrimsonDrawTextParams* params,
                         float max_width, float max_height, CrimsonTextMetrics* out);
+    // 登记一张常驻图像，只在此处上传像素；返回非零标识，失败返回零。
+    // Register a resident image; pixels are uploaded here and nowhere else. Returns a nonzero identity, zero on
+    // failure.
+    // 像素为预乘 BGRA8，stride 至少为 width*4，byte_count 覆盖全部行；宿主复制像素，返回后调用方可释放缓冲区。
+    // The pixels are premultiplied BGRA8 with stride at least width*4 and byte_count covering every row; the host
+    // copies them, so the caller may free its buffer when the call returns.
+    // 标识在 destroy_image 之前一直有效并跨帧复用；同一张图应登记一次，而不是每帧重登。
+    // The identity stays valid until destroy_image and is reused across frames; register a given image once rather
+    // than every frame.
+    // 与 CRIMSON_DRAW_BGRA 的区别：那条命令每帧重传像素，这条只在登记时上传一次。
+    // The difference from CRIMSON_DRAW_BGRA: that command re-sends pixels every frame while this one uploads once.
+    uint64_t (*create_image)(const uint8_t* pixels, uint32_t width, uint32_t height, uint32_t stride,
+                             uint32_t byte_count);
+    // 释放一张常驻图像；未知或已释放的标识被忽略。
+    // Release a resident image; an unknown or already released identity is ignored.
+    void (*destroy_image)(uint64_t image_id);
 } CrimsonModMenuApiV1;
 #undef CRIMSON_RETIRED_DRAW
 
