@@ -310,7 +310,7 @@ int RemoveNavigation(const CrimsonModMenuApiV1* api, const char* mod_id) {
 
 ## Submitting commands
 
-Call submit_draw_commands or Client::Submit inside a command layer, custom page or custom row draw callback. Pass an array of 1 to CRIMSON_DRAW_MAX_COMMANDS (32768) zero initialized CrimsonDrawCommand entries. Use the drawing command layout for the target host. An oversized batch is rejected as a whole; do not split state scopes across batches. The host consumes commands synchronously in order. The GPU batch applies Normal, Multiply, Screen, Add, DstOut, DstIn and SrcIn blend modes from CrimsonDrawPaint. It also applies axis, radial and conic two stop gradients with clamp, repeat and mirror tiling. The C API supports indexed GPU mesh commands. The C++ DrawList wrapper does not yet expose that command kind. The Surface route supports clip, affine transform, per primitive opacity, and bounded layers with clip and per primitive opacity. Keep all referenced text, parameters and pixels valid until return. A rejected batch returns 0. A rendering failure may occur after earlier commands drew.
+Call submit_draw_commands or Client::Submit inside a command layer, custom page or custom row draw callback. Pass an array of 1 to CRIMSON_DRAW_MAX_COMMANDS (32768) zero initialized CrimsonDrawCommand entries. Use the drawing command layout for the target host. An oversized batch is rejected as a whole; do not split state scopes across batches. The host consumes commands synchronously in order. The GPU batch applies Normal, Multiply, Screen, Add, DstOut, DstIn and SrcIn blend modes from CrimsonDrawPaint. It also applies axis, radial and conic two stop gradients with clamp, repeat and mirror tiling. C and C++ support indexed GPU meshes with per vertex color and UV interpolation. The Surface route supports clip, affine transform, per primitive opacity, and bounded layers with clip and per primitive opacity. Keep all referenced text, parameters and pixels valid until return. A rejected batch returns 0. A rendering failure may occur after earlier commands drew.
 
 | Kind | Inputs |
 | --- | --- |
@@ -320,6 +320,7 @@ Call submit_draw_commands or Client::Submit inside a command layer, custom page 
 | CRIMSON_DRAW_ROUNDED_RECT, CRIMSON_DRAW_FILL_ROUNDED_RECT | Bounding box, color and corner radius |
 | CRIMSON_DRAW_ELLIPSE, CRIMSON_DRAW_FILL_ELLIPSE | Bounding box and color. A square makes a circle |
 | CRIMSON_DRAW_BGRA | Bounding box, pixels, pixel_width, pixel_height, stride and byte_count |
+| CRIMSON_DRAW_MESH | Indexed mesh vertices with position, straight RGBA color and normalized UV, plus a BGRA8 texture |
 | CRIMSON_DRAW_FILL_RECT_GRADIENT | Bounding box, color as the first stop, color_secondary as the second stop and gradient_vertical for the axis |
 | CRIMSON_DRAW_PATH_FILL, CRIMSON_DRAW_PATH_STROKE | path_points and path_point_count, with at most 1024 points. Set color and the stroke width when outlining |
 | CRIMSON_DRAW_STATE_CLIP, CRIMSON_DRAW_STATE_TRANSFORM, CRIMSON_DRAW_STATE_OPACITY | Clip bounds, six affine values or the opacity in state[0], respectively |
@@ -530,6 +531,8 @@ int SubmitPanel(const CrimsonModMenuApiV1* api) {
 DrawList::Arc accepts a center, radius, start and end angles in radians, Paint and a segment count. For connected paths, use DrawList::Path(start), then LineTo, ArcTo and BezierTo. MoveTo starts a new contour and replaces the pending contour. Close connects the final point to the start. Fill and Stroke emit the accumulated points. Positive angles turn clockwise with screen Y increasing downwards. DrawList::Bezier takes three points for a quadratic curve or four for a cubic curve, followed by Paint and an optional segment count. DrawList::Curve accepts a callable that maps a parameter from 0 to 1 to a Point. Each segment adds one line command. The default is 24 segments. Counts are clamped to 1 through 4096.
 
 Surface::Mesh draws indexed triangles into an owned image. Each Vertex supplies a pixel position, RGBA tint and normalized texture coordinates. The optional texture uses nearest sampling with coordinates clamped to its edges. The default blend is SrcOver. Vertices and indices are consumed before return. Either winding is accepted. Degenerate triangles have no effect. Invalid indices, incomplete triangles and nonfinite positions or texture coordinates return false before drawing.
+
+DrawList::Mesh submits indexed triangles to the GPU command batch. Each vertex supplies a position, straight RGBA color and normalized UV. The supplied texture uses premultiplied BGRA8 and is sampled with linear filtering. The draw list copies vertex and index arrays; keep the image pixels alive until Flush returns. Empty textures, out of range indices and nonfinite geometry are rejected.
 
 The tier samples mirror an image. Prepare the result when the source changes, keep it alive while submitting Image and release it after the final callback. Check the return value before using the result. A curve is a run of line commands, so a tier without the DrawList helper emits those lines itself and a tier without a mesh helper submits the pixels it prepared.
 

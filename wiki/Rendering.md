@@ -15,8 +15,9 @@ The SDK collects commands and submits them through the existing CrimsonModMenuAp
 
 | Capability | Current behavior |
 | --- | --- |
-| Text, lines, rectangles, rounded rectangles, ellipses, BGRA images and polygon paths | Supported by the GPU batch. Text uses the active game-language font stack and then installed font fallback. |
-| Clip, affine transform and opacity scopes | The GPU batch and Surface callback support clipping. Transform scopes are accepted only by the Surface callback. The Surface callback applies opacity per primitive; the GPU batch rejects transform and opacity scopes. |
+| Text, lines, rectangles, rounded rectangles, ellipses, BGRA images, polygon paths and indexed textured meshes | Supported by the GPU batch. Mesh triangles interpolate vertex colors and UVs. Text uses the active game-language font stack and then installed font fallback. |
+| Rectangular, elliptical and polygon clip scopes | Both GPU routes support eight combined nested scopes, including up to four polygon paths with at most 32 vertices each. Ellipse and polygon edges receive one pixel antialiasing. |
+| Affine transform and opacity scopes | Transform scopes are accepted only by the Surface callback. The Surface callback applies opacity per primitive; the GPU batch rejects transform and opacity scopes. |
 | Two-stop linear gradient | Supported by the Surface callback and GPU batch. |
 | Radial and conic gradients, repeat and mirror tiling | The GPU batch implements these modes through the paint parameters. |
 | Normal, Multiply, Screen, Add, DstOut, DstIn and SrcIn blending | Applied by the GPU command batch when supplied through CrimsonDrawPaint. |

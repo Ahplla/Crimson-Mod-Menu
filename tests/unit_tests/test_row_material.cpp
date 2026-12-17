@@ -1,5 +1,6 @@
 #include "overlay/cmm_overlay_assets.h"
 #include "overlay/ui/cmm_ui_texture.h"
+#include "overlay/ui/cmm_ui_webp.h"
 #include "resources/cmm_resource_ids.h"
 #include "test_gfx_record.h"
 

@@ -3,7 +3,6 @@
 #include "rendering/cmm_native_composition.h"
 #include "rendering/cmm_gpu_draw.h"
 #include "overlay/cmm_system_fonts.h"
-#include <d2d1_1.h>
 #include <wrl/client.h>
 
 #include <cstdio>

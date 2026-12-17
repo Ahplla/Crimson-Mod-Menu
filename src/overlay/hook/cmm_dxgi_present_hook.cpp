@@ -520,8 +520,8 @@ CreateDxgiFactory2Fn g_originalCreateStreamlineDxgiFactory2 = nullptr;
     const HWND gameWindow = g_overlayGameWindow.load(std::memory_order_acquire);
     if (!gameWindow || swapChainWindow != gameWindow) return;
 
-    // 识别交换链角色：应用边界交换链执行输入准备与 D2D 绘制；若存在独立的帧生成底层真实交换链，则在真实呈现边界上将共享叠加层纹理合成到每一帧（真实帧与插帧），彻底消除帧生成插帧时的 UI 闪烁
-    // Classify swap-chain role: the application-boundary swap chain runs input preparation and D2D drawing; when a distinct frame-generation underlying real swap chain is present, composite the shared overlay texture on its present boundary onto every frame (real and generated) to eliminate FG UI flicker
+    // 识别交换链角色：应用边界交换链执行输入准备与 GPU 命令绘制；若存在独立的帧生成底层真实交换链，则在真实呈现边界上将叠加层合成到每一帧（真实帧与插帧），消除帧生成时的 UI 闪烁。
+    // Classify swap-chain roles: the application boundary prepares input and records GPU commands; when frame generation exposes a distinct real swap chain, composite the overlay at its present boundary onto real and generated frames.
     const auto swapChainIdentity = CanonicalComIdentityToken(swapChain);
     std::uintptr_t pairedAppIdentity = 0;
     bool isNativePostFgSwapChain = false;
@@ -1626,8 +1626,8 @@ bool DxgiPresentHookEngine::IsSwapChainHooked() const noexcept {
         g_dxgiSwapChainHookStatusMask.load(std::memory_order_acquire));
 }
 
-// 预热共享 D2D 与 DWrite 工厂及合成着色器，避免首次打开菜单时卡顿
-// Prewarm shared D2D and DWrite factories plus composite shaders to avoid first-open hitches
+// 预热共享 GPU 绘制资源与合成着色器，避免首次打开菜单时卡顿。
+// Prewarm shared GPU drawing resources and composite shaders to avoid first-open hitches.
 void DxgiPresentHookEngine::Prewarm() noexcept {
     g_backend.PrewarmSharedResources();
 }

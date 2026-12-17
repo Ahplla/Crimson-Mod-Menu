@@ -79,15 +79,7 @@ Call get_font_info with a zero initialized CrimsonFontInfo whose struct_size equ
 
 Refresh cached text when revision changes. The caller owns the result and has no font object to release.
 
-```cpp
-bool ReadFont(const CrimsonModMenuApiV1& api, CrimsonFontInfo& current) {
-    CrimsonFontInfo next{};
-    next.struct_size = sizeof(next);
-    if (!CRIMSON_API_HAS(api, get_font_info) || !api.get_font_info(&next)) return false;
-    current = next;
-    return true;
-}
-```
+
 
 The samples below show the same read for each SDK revision. The third one is the only form that talks to the table directly.
 
@@ -108,14 +100,14 @@ bool SyncGameFont(crimson::App& app, CrimsonFontInfo& cached) {
 #### Legacy 1.1.0 C++ SDK
 
 ```cpp
-// The 1.1.0 wrapper is crimson::OwnedFont. Refresh is deprecated and needs a host that still
-// exposes copy_game_font, so a current host reports no font and the mod keeps its last family.
-void SyncGameFontLegacy(crimson::Client& client, crimson::OwnedFont& owned) {
-    if (!owned.Refresh(client)) return;
-    const std::wstring& family = owned.Family();
-    void* collection = owned.RawCollection();
-    (void)family;
-    (void)collection;
+// The legacy client reads the same current font information member from the API v1 table.
+bool SyncGameFontLegacy(const crimson::Client& client, CrimsonFontInfo& cached) {
+    const auto& api = client.Api();
+    CrimsonFontInfo next{};
+    next.struct_size = sizeof(next);
+    if (!CRIMSON_API_HAS(api, get_font_info) || !api.get_font_info(&next)) return false;
+    if (cached.revision != next.revision) cached = next;
+    return true;
 }
 ```
 
@@ -134,24 +126,16 @@ int ReadFontC(const CrimsonModMenuApiV1* api, CrimsonFontInfo* out_info) {
 
 <!-- sdk-tabs:end -->
 
-## Borrowed and owned fonts
+## Font information lifetime
 
-font_family_name in CrimsonOverlayRenderContext is borrowed for that callback only. A command layer receives a null font_collection and no Direct2D target, so a mod that needs an IDWriteFontCollection builds one from CrimsonFontInfo.family with its own IDWriteFactory. On a host that still hands font_collection to a native layer, that pointer is borrowed for the callback and must not be released. The retired copy_game_font returned an owned AddRef reference instead, which the caller released with IUnknown::Release; crimson::OwnedFont still does that for a 1.1.0 integration. Apply the matching lifetime rule when creating DirectWrite text formats.
+Use get_font_info to obtain a copied game font family name and revision. Keep the copied name in mod owned storage. The retired copy_game_font and game_font_revision slots remain callable only for binary compatibility and return failure on current hosts. Previously compiled calls receive a rate limited diagnostic. Recompiling source that uses retired calls produces a deprecation warning. The render context legacy font fields remain null; no DirectWrite factory, collection, or target is exposed.
 
-For new work, use get_font_info. See [drawing compatibility](Overlays.md#compatibility) for the retired font operations.
+For the current game font policy, see [Text](Text.md#text-drawing) and [Drawing API](Drawing-API.md#drawing-text).
 
 ## Measuring text
 
 Client::MeasureText queries the host's layout without a draw callback. Initialize CrimsonTextMetrics::struct_size and pass exactly one UTF-8 or wide string. Optional styling selects the same font policy as the draw command. Width and height limits of zero or less leave the corresponding axis unconstrained. The result reports the width, height and line count. Check the return value before reading the result.
 
-```cpp
-#include <crimson_mod_menu.hpp>
-
-bool MeasureCaption(const crimson::Client& client, CrimsonTextMetrics& metrics) {
-    metrics = {};
-    metrics.struct_size = sizeof(metrics);
-    return client.MeasureText("Navigation active", nullptr, 280, 0, &metrics);
-}
-```
+See [Drawing API](Drawing-API.md#drawing-text) for the three versioned MeasureText examples.
 
 An older host can omit measure_text. Use a fallback layout such as a fixed width panel. Font metadata remains available through get_font_info on hosts supporting that operation.

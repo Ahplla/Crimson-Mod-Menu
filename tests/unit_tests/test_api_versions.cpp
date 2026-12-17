@@ -1,7 +1,9 @@
 // 覆盖版本边界、客户端重试和合并后的真实业务操作。
 // Cover version boundaries, client retry and consolidated business operations.
 #include "crimson_mod_menu.hpp"
+#include "test_api_access.h"
 #include "test_api_v1_layout.h"
+#include "test_gfx_record.h"
 #include "mod_discovery/cmm_registry.h"
 #include <array>
 #include <cstring>
@@ -12,6 +14,40 @@
 
 #define API_EXPECT(condition) do { if (!(condition)) { std::printf("[FAIL] %s:%d: %s\n", __FILE__, __LINE__, #condition); return 1; } } while (false)
 extern "C" int TestApiFromC(void);
+
+namespace {
+struct OverlayDrawProbe {
+    int calls = 0;
+    bool legacySlotsNull = false;
+    bool submitted = false;
+};
+
+// 绘制回调验证旧图形槽位为空时，宿主内部目标仍能接收公共绘制命令。
+// Verify the host's internal target still accepts public draw commands while the legacy graphics slots stay null.
+void DrawOverlayProbe(const char*, const CrimsonOverlayRenderContext* context, void* userData) {
+    auto* probe = static_cast<OverlayDrawProbe*>(userData);
+    if (!probe || !context) return;
+    ++probe->calls;
+    probe->legacySlotsNull = !context->d2d1_render_target && !context->dwrite_factory && !context->font_collection;
+    const CrimsonPathPoint clipPoints[]{{4.0f, 5.0f}, {24.0f, 5.0f}, {14.0f, 25.0f}};
+    CrimsonDrawCommand commands[5]{};
+    commands[0].kind = CRIMSON_DRAW_STATE_CLIP_ELLIPSE;
+    commands[0].left = 4.0f; commands[0].top = 5.0f;
+    commands[0].right = 24.0f; commands[0].bottom = 25.0f;
+    commands[1].kind = CRIMSON_DRAW_STATE_CLIP_PATH;
+    commands[1].left = 4.0f; commands[1].top = 5.0f;
+    commands[1].right = 24.0f; commands[1].bottom = 25.0f;
+    commands[1].path_points = clipPoints;
+    commands[1].path_point_count = 3;
+    commands[2].kind = CRIMSON_DRAW_FILL_RECT;
+    commands[2].left = 0.0f; commands[2].top = 0.0f;
+    commands[2].right = 32.0f; commands[2].bottom = 32.0f;
+    commands[2].color = CrimsonColorRGBA{255, 0, 0, 255};
+    commands[3].kind = CRIMSON_DRAW_STATE_POP;
+    commands[4].kind = CRIMSON_DRAW_STATE_POP;
+    probe->submitted = TestApi().submit_draw_commands(commands, 5) != 0;
+}
+} // namespace
 
 int TestApiVersionNegotiation() {
     CrimsonModMenuApiV1 api{};
@@ -359,6 +395,22 @@ int TestApiOperations() {
     registry.RenderOverlayLayers(frame);
     API_EXPECT(draws == 1);
     API_EXPECT(registry.OverlayState("api_ops", "hud") == 2);
+
+    cmm::test::GfxRecord record;
+    record.Attach(64, 64);
+    record.Begin();
+    OverlayDrawProbe drawProbe{};
+    API_EXPECT(registry.RegisterOverlayLayer("api_ops", "gpu_draw_test", "GPU draw test", 0,
+                                             &DrawOverlayProbe, &drawProbe));
+    CrimsonOverlayRenderContext commandFrame{};
+    commandFrame.width = 64.0f;
+    commandFrame.height = 64.0f;
+    registry.RenderOverlayLayers(commandFrame, &record.surface);
+    API_EXPECT(drawProbe.calls == 1 && drawProbe.legacySlotsNull && drawProbe.submitted);
+    API_EXPECT(record.Instances().size() == 1 && record.Instances()[0].clipDescriptorCount == 2);
+    API_EXPECT(record.surface.ClipDepth() == 0);
+    API_EXPECT(registry.UnregisterOverlayLayer("api_ops", "gpu_draw_test"));
+
     layer.fields = CRIMSON_OVERLAY_ORDER;
     layer.z_order = -12;
     API_EXPECT(mod.SetOverlay("hud", &layer));

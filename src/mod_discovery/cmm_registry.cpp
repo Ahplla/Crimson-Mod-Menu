@@ -2506,7 +2506,7 @@ void ModRegistry::NotifyCustomRowExit(const std::string& mod_id, const std::stri
 
 // 请求 Mod 绘制某个自绘行
 // Ask the mod to render a custom row
-void ModRegistry::RenderCustomRow(const std::string& mod_id, const std::string& tab_key, const std::string& item_key, const CrimsonCustomRenderContext& ctx) {
+void ModRegistry::RenderCustomRow(const std::string& mod_id, const std::string& tab_key, const std::string& item_key, const CrimsonCustomRenderContext& ctx, void* drawingTarget) {
     std::shared_ptr<void> callbackModule;
     CrimsonModCustomRowRenderFn fn = nullptr;
     void* ud = nullptr;
@@ -2516,7 +2516,7 @@ void ModRegistry::RenderCustomRow(const std::string& mod_id, const std::string& 
             if (m.mod_id == mod_id) { fn = m.on_custom_row_render; ud = m.user_data; callbackModule = m.callbackModule; break; }
         }
     }
-    cmm::api::DrawScope drawScope(ctx.d2d1_render_target);
+    cmm::api::DrawScope drawScope(drawingTarget ? drawingTarget : ctx.d2d1_render_target);
     if (fn) InvokeModCallback(mod_id, "on_custom_row_render", SafeInvokeCustomRowRender, fn, tab_key.c_str(), item_key.c_str(), &ctx, ud);
 }
 
@@ -2642,11 +2642,11 @@ void ModRegistry::EnsureCustomPageEntered() {
 
 // 渲染当前自定义页面（先确保已进入）
 // Render the active custom page (ensuring it has been entered first)
-void ModRegistry::RenderCustomPage(const CrimsonCustomRenderContext& ctx) {
+void ModRegistry::RenderCustomPage(const CrimsonCustomRenderContext& ctx, void* drawingTarget) {
     EnsureCustomPageEntered();
     ActiveCustomPage cp = GetActiveCustomPage();
     if (cp.active && cp.callbacks.on_render) {
-        cmm::api::DrawScope drawScope(ctx.d2d1_render_target);
+        cmm::api::DrawScope drawScope(drawingTarget ? drawingTarget : ctx.d2d1_render_target);
         InvokeModCallback(cp.mod_id, "custom_page.on_render", SafeInvokeCustomPageRender, cp.callbacks.on_render, cp.page_id.c_str(), &ctx, cp.user_data);
     }
 }
@@ -2924,7 +2924,7 @@ bool ModRegistry::HasEnabledOverlayLayers() const {
 
 // 按 z_order 依次渲染所有已启用的叠加层
 // Render all enabled overlay layers in z_order
-void ModRegistry::RenderOverlayLayers(const CrimsonOverlayRenderContext& ctx) {
+void ModRegistry::RenderOverlayLayers(const CrimsonOverlayRenderContext& ctx, void* drawingTarget) {
     auto layers = GetOverlayLayersSnapshot();
     {
         // 被玩家禁用的模组的图层不绘制；图层自身的启用状态保持不变。
@@ -2951,7 +2951,9 @@ void ModRegistry::RenderOverlayLayers(const CrimsonOverlayRenderContext& ctx) {
         // Read the clock only while diagnostics are enabled so a disabled run adds no render-loop cost
         LARGE_INTEGER started{};
         if (measure) QueryPerformanceCounter(&started);
-        cmm::api::DrawScope drawScope(ctx.d2d1_render_target);
+        // 旧图形槽位始终保持空指针；宿主仅在内部作用域借出当前 GPU 绘制目标。
+        // The legacy graphics field stays null; the host borrows the current GPU drawing target only inside this internal scope.
+        cmm::api::DrawScope drawScope(drawingTarget ? drawingTarget : ctx.d2d1_render_target);
         InvokeModCallback(l.mod_id, "overlay.on_render", SafeInvokeOverlayRender, l.render_fn, l.layer_id.c_str(), &frame, l.user_data);
         if (measure) {
             LARGE_INTEGER finished{};

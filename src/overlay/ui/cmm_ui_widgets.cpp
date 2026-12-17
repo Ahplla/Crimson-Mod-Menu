@@ -777,7 +777,7 @@ void RenderSettingRow(const RenderContext& ctx, std::size_t index, const Display
         const std::string curTabKey = (ctx.model->activeTabIndex < ctx.model->tabs.size())
             ? ctx.model->tabs[ctx.model->activeTabIndex].tab_key : "";
         CrimsonCustomRenderContext crCtx{};
-        crCtx.d2d1_render_target = ctx.dc;
+        crCtx.d2d1_render_target = nullptr;
         // 绘制目标自带字体栈与排版，自绘行不再需要独立字体工厂。
         // The drawing target owns its font stack and layout, so custom rows need no separate text factory.
         crCtx.dwrite_factory = nullptr;
@@ -792,7 +792,7 @@ void RenderSettingRow(const RenderContext& ctx, std::size_t index, const Display
         crCtx.input_device = (ctx.device == InputDevice::Gamepad ? 1 : 0);
         crCtx.lang_code = ctx.langCode.c_str();
 
-        ModRegistry::Instance().RenderCustomRow(row.mod_id, curTabKey, row.item.key, crCtx);
+        ModRegistry::Instance().RenderCustomRow(row.mod_id, curTabKey, row.item.key, crCtx, ctx.dc);
         return;
     }
 
@@ -1407,9 +1407,9 @@ void RenderBackdrop(const RenderContext& ctx, float screenW, float screenH) {
     auto& assets = OverlayAssets::Instance();
     const auto config = HostConfigStore::Instance().GetSnapshot();
     // [GameHTML] settingsview.html:49 #MainMenuDimmed.setting-mask-image：mask-image:none，background-color:#171717，opacity:0.8。
-    // 直接在 D2D UNORM 表面以 0.8 线性混合，避免对 0.8 再做 sRGB 编码导致 0.906 过暗；自动模式下仅根据原生 UIManager 菜单视图是否打开切换深浅背景。
+    // 直接在 UNORM 目标以 0.8 线性混合，避免对 0.8 再做 sRGB 编码导致 0.906 过暗；自动模式下仅根据原生 UIManager 菜单视图是否打开切换深浅背景。
     // [GameHTML] settingsview.html:49 #MainMenuDimmed.setting-mask-image: mask-image:none, #171717, opacity:0.8.
-    // Blend at 0.8 directly on the D2D UNORM surface instead of sRGB-encoding 0.8 to 0.906 (which made gameplay too dark); Automatic mode switches purely based on whether a native UIManager menu view is open.
+    // Blend at 0.8 directly on the UNORM target instead of sRGB-encoding 0.8 to 0.906 (which made gameplay too dark); Automatic mode switches purely based on whether a native UIManager menu view is open.
     const float alpha = ctx.openAlpha * config.menu_background_opacity * .01f;
     const bool useGameplayBackdrop =
         config.menu_background == MenuBackgroundMode::Gameplay ||
@@ -1946,7 +1946,7 @@ void RenderCustomPage(const RenderContext& ctx) {
         0.95f);
 
     CrimsonCustomRenderContext crCtx{};
-    crCtx.d2d1_render_target = ctx.dc;
+    crCtx.d2d1_render_target = nullptr;
     // 绘制目标自带字体栈与排版，自绘页面不再需要独立字体工厂。
     // The drawing target owns its font stack and layout, so custom pages need no separate text factory.
     crCtx.dwrite_factory = nullptr;
@@ -1961,7 +1961,7 @@ void RenderCustomPage(const RenderContext& ctx) {
     crCtx.input_device = (ctx.device == InputDevice::Gamepad ? 1 : 0);
     crCtx.lang_code = ctx.langCode.c_str();
 
-    ModRegistry::Instance().RenderCustomPage(crCtx);
+    ModRegistry::Instance().RenderCustomPage(crCtx, ctx.dc);
 }
 
 // 绘制游戏原生 ModalMessageView 宽幅横带模态底板（对齐 modalmessage.thtml + templatecommon.css:2849-2968，零逐帧 COM 分配）

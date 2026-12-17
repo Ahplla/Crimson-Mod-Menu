@@ -33,6 +33,7 @@ enum class BlendMode : std::uint32_t {
                   // Destination times source alpha, for stencils
     SrcIn,        // 源乘以目标 alpha，用于在模板内绘制
                   // Source times destination alpha, for drawing inside a stencil
+    Clear, Src, Dst, DstOver, SrcOut, SrcAtop, DstAtop, Xor,
     Count
 };
 constexpr unsigned kBlendModeCount = static_cast<unsigned>(BlendMode::Count);
@@ -48,6 +49,7 @@ public:
     static constexpr unsigned UiAtlasWidth = 2048;
     static constexpr unsigned UiAtlasHeight = 2048;
     static constexpr unsigned MaxInstances = 131072;
+    static constexpr unsigned MaxClipPathVertices = CRIMSON_DRAW_MAX_COMMANDS * CRIMSON_DRAW_MAX_CLIP_PATH_POINTS;
     // 内部路径点数上限：批次与绘制目标共用这一个数，高于 ABI 的 CRIMSON_DRAW_MAX_PATH_POINTS(1024)。
     // The internal path point cap, shared by the batch and the drawing target, above the ABI's
     // CRIMSON_DRAW_MAX_PATH_POINTS (1024).
@@ -65,6 +67,35 @@ public:
         // with the origin in bounds.xy. All zero means unrotated, and the shader keeps the original axis-aligned
         // rectangle path, so axis-aligned bitmaps stay pixel-identical.
         float uvBasis[4];
+        float color1[4];
+        float color2[4];
+        float meshUv0[2];
+        float meshUv1[2];
+        float meshUv2[2];
+        float gradientBounds[4];
+        float gradientAxis;
+        float gradientTiling;
+        float gradientScale;
+        float gradientOffset;
+        std::uint32_t gradientEnabled;
+        std::uint32_t clipDescriptorIndices[CRIMSON_MAX_CLIP_DEPTH];
+        std::uint32_t clipDescriptorCount;
+    };
+    struct ClipDescriptor {
+        float bounds[4];
+        std::uint32_t kind;
+        std::uint32_t pathOffset;
+        std::uint32_t pathCount;
+        std::uint32_t reserved;
+    };
+    struct LayerOperation {
+        std::uint32_t kind = 0;
+        std::uint32_t instanceIndex = 0;
+        std::uint32_t endOperationIndex = 0xffffffffu;
+        std::uint32_t endInstanceIndex = 0;
+        BlendMode blend = BlendMode::Normal;
+        CrimsonLayerEffect layer{};
+        std::vector<CrimsonLayerFilter> filters;
     };
 
     void Begin(NativeFont* font);
@@ -94,6 +125,7 @@ public:
     bool Shape(const Rect& bounds, CrimsonColorRGBA color, float kind, float stroke, float radius,
                const Rect* clip) {
         if (instances_.size() >= MaxInstances) return acceptedAll_ = false;
+        const std::size_t first = instances_.size();
         CrimsonDrawCommand command{};
         command.left = bounds.left;
         command.top = bounds.top;
@@ -107,6 +139,7 @@ public:
             instance.clip[2] = clip->right;
             instance.clip[3] = clip->bottom;
         }
+        ApplyClipState(first);
         return true;
     }
     // 三角形图元（kind 7）：顶点不按包围框语义解释，而是逐点存放 —— p0 占用 bounds 的左上、
@@ -145,10 +178,13 @@ public:
     bool UiQuadCorners(std::uint64_t id, const Point& topLeft, const Point& topRight, const Point& bottomRight,
                        const Point& bottomLeft, const Rect& source, CrimsonColorRGBA tint, const Rect& clip);
     const std::vector<std::uint8_t>& UiAtlas() const noexcept { return uiAtlas_; }
+    const std::vector<ClipDescriptor>& ClipDescriptors() const noexcept { return clipDescriptors_; }
+    const std::vector<Point>& ClipPathVertices() const noexcept { return clipPathVertices_; }
     // 界面图集内容版本；上传端只在版本变化时重传。
     // Revision of the UI atlas contents; the upload path only re-sends on change.
     std::uint64_t UiRevision() const noexcept { return uiRevision_; }
     const std::vector<Instance>& Instances() const noexcept { return instances_; }
+    const std::vector<LayerOperation>& LayerOperations() const noexcept { return layerOperations_; }
     const std::vector<std::uint8_t>& Atlas() const noexcept { return atlas_; }
     unsigned GlyphRows() const noexcept { return glyphRows_; }
     std::uint64_t GlyphRevision() const noexcept { return glyphRevision_; }
@@ -163,6 +199,7 @@ private:
     bool AddShape(const CrimsonDrawCommand& command);
     bool AddText(const CrimsonDrawCommand& command);
     bool AddImage(const CrimsonDrawCommand& command);
+    bool AddMesh(const CrimsonDrawCommand& command);
     // 渐变命令转向 Gradient 发射器；不加新实例类型，着色器 kind 5 保持不变。
     // Gradient commands forward to the Gradient emitter; no new instance kind, and shader kind 5 stays unchanged.
     bool AddGradient(const CrimsonDrawCommand& command);
@@ -182,6 +219,8 @@ private:
     std::unordered_map<std::uint64_t, CachedGlyph> glyphs_;
     std::vector<PositionedGlyph> shaped_;
     std::vector<Instance> instances_;
+    std::vector<LayerOperation> layerOperations_;
+    std::vector<std::uint32_t> layerOperationStack_;
     // 当前混合模式，随每个实例写进 params[3]。
     // The current blend mode, written into params[3] of every instance.
     BlendMode blend_ = BlendMode::Normal;
@@ -196,12 +235,14 @@ private:
     std::uint64_t uiRevision_ = 0;
     bool allocatingImage_ = false;
     bool acceptedAll_ = true;
-    // 裁剪状态栈：按压入顺序相交，弹出时恢复；Begin 清空，跨 Append 调用保留，因此一次提交可以分成几段。
-    // The clip state stack: boxes intersect in push order and restore on pop. Begin clears it and Append keeps it
-    // across calls, so one submission may be split into several.
-    std::vector<Rect> clipStates_;
-    // 给新追加的实例盖当前裁剪框；已有自身裁剪框的实例取两者的交集。
-    // Stamp the active clip box onto the instances appended from first, intersecting any clip an instance already has.
+    // 裁剪状态栈保存矩形交集与共享椭圆及路径描述符；Begin 清空，跨 Append 调用保留。
+    // The clip stack keeps rectangular intersections and shared ellipse and path descriptors; Begin clears it and Append preserves it.
+    struct ClipState { Rect bounds; std::uint32_t descriptor = 0xffffffffu; std::uint32_t pathCount = 0; };
+    std::vector<ClipState> clipStates_;
+    std::vector<ClipDescriptor> clipDescriptors_;
+    std::vector<Point> clipPathVertices_;
+    // 将矩形交集与共享形状裁剪描述符索引写入新实例。
+    // Stamp the rectangular intersection and shared shape clip descriptor indices into the new instances.
     void ApplyClipState(std::size_t first);
 };
 
@@ -215,6 +256,25 @@ public:
     bool Ready() const noexcept { return vs_ != nullptr; }
 
 private:
+    struct LayerTarget {
+        Microsoft::WRL::ComPtr<ID3D11Texture2D> texture;
+        Microsoft::WRL::ComPtr<ID3D11RenderTargetView> rtv;
+        Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> srv;
+        unsigned width = 0;
+        unsigned height = 0;
+        DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+    };
+    struct DrawView {
+        Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> view;
+        unsigned first = 0xffffffffu;
+        unsigned count = 0;
+    };
+    struct DrawUpload {
+        Microsoft::WRL::ComPtr<ID3D11Buffer> buffer;
+        Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> view;
+        unsigned capacity = 0;
+    };
+    bool EnsureLayerTarget(unsigned depth, unsigned width, unsigned height, DXGI_FORMAT format);
     bool EnsureAtlas();
     // 常驻界面图集；仅在内容版本变化时整体重传。
     // Resident UI atlas, re-sent as a whole only when its contents change.
@@ -222,9 +282,11 @@ private:
     Microsoft::WRL::ComPtr<ID3D11Device> device_;
     Microsoft::WRL::ComPtr<ID3D11VertexShader> vs_;
     Microsoft::WRL::ComPtr<ID3D11PixelShader> ps_;
-    Microsoft::WRL::ComPtr<ID3D11Buffer> instances_;
     Microsoft::WRL::ComPtr<ID3D11Buffer> constants_;
-    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> instancesSrv_;
+    Microsoft::WRL::ComPtr<ID3D11Buffer> clipDescriptors_;
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> clipDescriptorsSrv_;
+    Microsoft::WRL::ComPtr<ID3D11Buffer> clipPathVertices_;
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> clipPathVerticesSrv_;
     Microsoft::WRL::ComPtr<ID3D11Texture2D> atlas_;
     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> atlasSrv_;
     Microsoft::WRL::ComPtr<ID3D11Texture2D> uiAtlas_;
@@ -235,6 +297,9 @@ private:
     // switched per group of instances.
     Microsoft::WRL::ComPtr<ID3D11BlendState> blends_[kBlendModeCount];
     Microsoft::WRL::ComPtr<ID3D11RasterizerState> raster_;
+    std::vector<LayerTarget> layerTargets_;
+    std::vector<DrawView> drawViews_;
+    std::vector<DrawUpload> drawUploads_;
     std::uint64_t uploadedGlyphRevision_ = 0;
     unsigned uploadedGlyphRows_ = 0;
     std::uint64_t uploadedUiRevision_ = 0;
@@ -251,24 +316,37 @@ public:
 
 private:
     struct Frame {
+        struct LayerTarget {
+            Microsoft::WRL::ComPtr<ID3D12Resource> texture;
+            unsigned width = 0;
+            unsigned height = 0;
+            D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_COMMON;
+        };
         Microsoft::WRL::ComPtr<ID3D12Resource> instances;
         Microsoft::WRL::ComPtr<ID3D12Resource> upload;
         Microsoft::WRL::ComPtr<ID3D12Resource> atlas;
+        Microsoft::WRL::ComPtr<ID3D12Resource> clipPathVertices;
+        Microsoft::WRL::ComPtr<ID3D12Resource> clipDescriptors;
+        unsigned clipPathCapacity = 0;
         bool initialized = false;
         std::uint64_t uploadedGlyphRevision = 0;
         unsigned uploadedGlyphRows = 0;
+        std::vector<LayerTarget> layerTargets;
     };
     bool EnsureFrame(Frame& frame, unsigned slot, bool useAtlas);
+    bool EnsureLayerTarget(Frame& frame, unsigned slot, unsigned depth, unsigned width, unsigned height);
     // 常驻界面图集由所有帧槽共享，上传受内容版本约束。
     // The resident UI atlas is shared by all frame slots and uploads are gated by its content revision.
     bool EnsureUiAtlas(ID3D12GraphicsCommandList* list, const GpuDrawBatch& batch);
     Microsoft::WRL::ComPtr<ID3D12Device> device_;
+    DXGI_FORMAT targetFormat_ = DXGI_FORMAT_UNKNOWN;
     Microsoft::WRL::ComPtr<ID3D12RootSignature> root_;
     // 每种混合模式一条管线：管线状态不可变，模式变化只能换管线，因此七条常驻。
     // One pipeline per blend mode: pipeline states are immutable and a mode change can only swap pipelines,
     // so seven of them stay resident.
     Microsoft::WRL::ComPtr<ID3D12PipelineState> blendPipelines_[kBlendModeCount];
     Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> descriptors_;
+    Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> layerRtvs_;
     unsigned descriptorSize_ = 0;
     Microsoft::WRL::ComPtr<ID3D12Resource> uiAtlas_;
     Microsoft::WRL::ComPtr<ID3D12Resource> uiUpload_;

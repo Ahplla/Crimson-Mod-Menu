@@ -73,26 +73,9 @@ void DrawGoldHeaderC(const CrimsonModMenuApiV1* api) {
 
 <!-- sdk-tabs:end -->
 
-### Older text drawing calls
+### Retired drawing compatibility
 
-A 1.1.0 source used a Direct2D target for direct drawing. The legacy target field is now always null, and the old direct drawing table slots are empty compatibility stubs that return failure. Recompiling alone does not preserve drawing through those retired calls. Move C and C++ integrations to submit_draw_commands or the current DrawList API. The example below illustrates the old call shape only; it no longer draws.
-
-```cpp
-// Legacy call shape for migration reference only. The current target field is null and this call does not draw.
-void DrawGoldHeaderWithTarget(crimson::Client& client, void* d2d_target,
-                              const CrimsonDrawTextParams& params) {
-    client.DrawOverlayText(d2d_target, "Custom Page Ready",
-                           40.0f, 40.0f, 320.0f, 44.0f, &params);
-}
-```
-
-```c
-// 1.1.0 C source. draw_text_utf8 is a retired slot: the check passes, the call returns zero.
-if (CRIMSON_API_HAS(*api, draw_text_utf8)) {
-    api->draw_text_utf8(d2d_target, "Custom Page Ready",
-                        40.0f, 40.0f, 320.0f, 44.0f, &params);
-}
-```
+Legacy drawing slots remain callable in previously compiled modules for binary compatibility. The host returns failure and reports it at a rate limited interval. Recompiling old source also produces deprecation warnings. These slots do not draw; use the versioned command examples above. The legacy render target fields remain null.
 
 ## Editor operations & lifecycle
 
@@ -166,8 +149,7 @@ void OpenNoteEditorPage(crimson::App& app, std::string& savedNote) {
 
 ```cpp
 // Legacy 1.1.0 SDK provides the same crimson::TextEditor RAII class taking crimson::Client.
-// An unchanged 1.1.0 source passes ctx.d2d1_render_target as the first argument; that overload is
-// deprecated and ignores the pointer, so both spellings submit the same draw_editor call.
+// The older overload is deprecated and forwards to the active draw_editor command path.
 void RenderLegacyEditor(crimson::Client& client, crimson::TextEditor& editor, const CrimsonCustomRenderContext& ctx) {
     const uint32_t state = editor.Draw(ctx.left + 24.0f, ctx.top + 64.0f,
         360.0f, 44.0f);
@@ -183,8 +165,7 @@ void RenderLegacyEditor(crimson::Client& client, crimson::TextEditor& editor, co
 
 ```c
 // Create, draw, read with two-pass sizing, and destroy a C editor handle.
-// A 1.1.0 C source calls draw_text_editor(ed, d2d_target, ...) instead; that slot is retired and
-// returns zero, so the editor would never draw. Use draw_editor.
+// Retired editor drawing slots return zero; use draw_editor through the same API table.
 void DrawAndDestroyEditorC(const CrimsonModMenuApiV1* api, char* out_buf, uint32_t out_cap) {
     if (!api || !CRIMSON_API_HAS(*api, create_text_editor)) return;
     CrimsonTextEditorHandle ed = api->create_text_editor("Note", 1024, 0);

@@ -57,8 +57,8 @@ struct PlotMapping {
     float Y(double value) const {
         const double t = (value - range.lo) / (range.hi - range.lo);
         const double y = plot.bottom - t * (plot.bottom - plot.top);
-        // 夹紧到绘图区附近，避免超大值产生 D2D 无法处理的坐标；超出部分由裁剪隐藏。
-        // Clamp near the plot so huge values never produce coordinates D2D cannot handle; clipping hides the excess.
+        // 夹紧到绘图区附近，避免超大值产生无效 GPU 坐标；超出部分由裁剪隐藏。
+        // Clamp near the plot to prevent huge values from producing invalid GPU coordinates; clipping hides the excess.
         return static_cast<float>(std::clamp(y, static_cast<double>(plot.top) - 64.0, static_cast<double>(plot.bottom) + 64.0));
     }
 };

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "cmm_overlay_assets.h"
+#include "api/cmm_draw_scope.h"
 #include "ui/cmm_ui_native_opacity.h"
 #include "crimson_mod_menu_api.h"
 
@@ -158,7 +159,7 @@ inline int Input(const CrimsonCustomInputEvent& event) {
 }
 
 inline void Render(const CrimsonCustomRenderContext& context) {
-    auto* dc = static_cast<gfx::Surface*>(context.d2d1_render_target);
+    auto* dc = static_cast<gfx::Surface*>(cmm::api::drawTarget);
     if (!dc) return;
     if (!context.focused) StopPlaying();
     // [GameCSS] settingsview.css:64 的 25px 左缩进及 15px 右留白；三等分仅用于用户要求的拼图玩法。

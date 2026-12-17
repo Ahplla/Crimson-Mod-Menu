@@ -87,6 +87,7 @@ void Surface::Attach(rendering::GpuDrawBatch* batch, rendering::FontStack* fonts
     transform_ = {};
     aliased_ = false;
     clips_.clear();
+    ellipseClips_.clear();
     layers_.clear();
     opacity_ = 1.0f;
     if (batch_) batch_->SetFonts(fonts);
@@ -96,6 +97,7 @@ void Surface::Detach() {
     batch_ = nullptr;
     fonts_ = nullptr;
     clips_.clear();
+    ellipseClips_.clear();
     layers_.clear();
     opacity_ = 1.0f;
 }
@@ -585,7 +587,7 @@ bool Surface::RoutePath(const Point* points, unsigned count, const Color& color,
 // 裁剪栈：公共命令里的裁剪状态与私有 clips_ 栈同步压入弹出，因此回退绘制与公共命令看到同一个裁剪框。
 // The clip stack: the public clip state is pushed and popped together with the private clips_ stack, so a fallback
 // draw and the public commands see the same box.
-void Surface::RoutePushClip(const Rect& rect) {
+bool Surface::RoutePushClip(const Rect& rect) {
     const auto bounds = TransformRect(rect);
     CrimsonDrawCommand command{};
     command.kind = CRIMSON_DRAW_STATE_CLIP;
@@ -594,7 +596,7 @@ void Surface::RoutePushClip(const Rect& rect) {
     command.right = bounds.right;
     command.bottom = bounds.bottom;
     if (routeStats_) ++routeStats_->clips;
-    Submit(&command, 1);
+    return Submit(&command, 1);
 }
 
 void Surface::RoutePopClip() {
@@ -602,6 +604,18 @@ void Surface::RoutePopClip() {
     command.kind = CRIMSON_DRAW_STATE_POP;
     if (routeStats_) ++routeStats_->clips;
     Submit(&command, 1);
+}
+
+bool Surface::RoutePushEllipseClip(const Rect& rect) {
+    const auto bounds = TransformRect(rect);
+    CrimsonDrawCommand command{};
+    command.kind = CRIMSON_DRAW_STATE_CLIP_ELLIPSE;
+    command.left = bounds.left;
+    command.top = bounds.top;
+    command.right = bounds.right;
+    command.bottom = bounds.bottom;
+    if (routeStats_) ++routeStats_->clips;
+    return Submit(&command, 1);
 }
 
 void Surface::FillRectangle(const Rect& rect, Brush* brush) {
@@ -776,14 +790,81 @@ void Surface::PushAxisAlignedClip(const Rect& rect) {
     // 公共命令路径：裁剪同时压入公共裁剪状态，回退绘制与公共命令因此看到同一个裁剪框。
     // Public route: the clip also pushes the public clip state, so a fallback draw and the public commands see the
     // same box.
-    if (publicRoute_) RoutePushClip(rect);
+    bool accepted = false;
+    if (clips_.size() < static_cast<std::size_t>(CRIMSON_MAX_CLIP_DEPTH) && publicRoute_)
+        accepted = RoutePushClip(rect);
+    else if (clips_.size() < static_cast<std::size_t>(CRIMSON_MAX_CLIP_DEPTH)) {
+        CrimsonDrawCommand command{};
+        command.kind = CRIMSON_DRAW_STATE_CLIP;
+        const auto bounds = TransformRect(rect);
+        command.left = bounds.left; command.top = bounds.top;
+        command.right = bounds.right; command.bottom = bounds.bottom;
+        if (batch_) accepted = batch_->Append(&command, 1);
+    }
     const Rect bounds = TransformRect(rect);
     clips_.push_back(clips_.empty() ? bounds : Intersect(clips_.back(), bounds));
+    ellipseClips_.push_back(accepted);
+}
+
+bool Surface::PushEllipseClip(const Rect& rect) {
+    if (!batch_ || clips_.size() >= static_cast<std::size_t>(CRIMSON_MAX_CLIP_DEPTH)) return false;
+    if (!std::isfinite(rect.left) || !std::isfinite(rect.top) || !std::isfinite(rect.right) ||
+        !std::isfinite(rect.bottom) || rect.right <= rect.left || rect.bottom <= rect.top) return false;
+    const Rect bounds = TransformRect(rect);
+    if (!std::isfinite(bounds.left) || !std::isfinite(bounds.top) || !std::isfinite(bounds.right) ||
+        !std::isfinite(bounds.bottom) || bounds.Empty()) return false;
+    if (publicRoute_) {
+        if (!RoutePushEllipseClip(rect)) return false;
+    } else {
+        CrimsonDrawCommand command{};
+        command.kind = CRIMSON_DRAW_STATE_CLIP_ELLIPSE;
+        command.left = bounds.left; command.top = bounds.top;
+        command.right = bounds.right; command.bottom = bounds.bottom;
+        if (!batch_->Append(&command, 1)) return false;
+    }
+    clips_.push_back(clips_.empty() ? bounds : Intersect(clips_.back(), bounds));
+    ellipseClips_.push_back(true);
+    return true;
+}
+
+bool Surface::PushPathClip(const CrimsonPathPoint* points, unsigned count, const Rect& bounds) {
+    if (!batch_ || !points || count < 3 || count > CRIMSON_DRAW_MAX_CLIP_PATH_POINTS ||
+        clips_.size() >= static_cast<std::size_t>(CRIMSON_MAX_CLIP_DEPTH)) return false;
+    if (!std::isfinite(bounds.left) || !std::isfinite(bounds.top) || !std::isfinite(bounds.right) ||
+        !std::isfinite(bounds.bottom) || bounds.right <= bounds.left || bounds.bottom <= bounds.top) return false;
+    CrimsonDrawCommand command{};
+    command.kind = CRIMSON_DRAW_STATE_CLIP_PATH;
+    const Rect deviceBounds = TransformRect(bounds);
+    command.left = deviceBounds.left; command.top = deviceBounds.top;
+    command.right = deviceBounds.right; command.bottom = deviceBounds.bottom;
+    std::vector<CrimsonPathPoint> devicePoints;
+    devicePoints.reserve(count);
+    for (unsigned i = 0; i < count; ++i) {
+        const Point point = transform_.Apply(points[i].x, points[i].y);
+        if (!std::isfinite(point.x) || !std::isfinite(point.y)) return false;
+        devicePoints.push_back({point.x, point.y});
+    }
+    command.path_points = devicePoints.data();
+    command.path_point_count = count;
+    if (publicRoute_) {
+        if (routeStats_) ++routeStats_->clips;
+        if (!Submit(&command, 1)) return false;
+    } else if (!batch_->Append(&command, 1)) return false;
+    clips_.push_back(clips_.empty() ? deviceBounds : Intersect(clips_.back(), deviceBounds));
+    ellipseClips_.push_back(true);
+    return true;
 }
 
 void Surface::PopAxisAlignedClip() {
-    if (publicRoute_) RoutePopClip();
+    const bool pushed = !ellipseClips_.empty() && ellipseClips_.back();
+    if (publicRoute_ && pushed) RoutePopClip();
+    else if (!publicRoute_ && batch_ && pushed) {
+        CrimsonDrawCommand command{};
+        command.kind = CRIMSON_DRAW_STATE_POP;
+        batch_->Append(&command, 1);
+    }
     if (!clips_.empty()) clips_.pop_back();
+    if (!ellipseClips_.empty()) ellipseClips_.pop_back();
 }
 
 void Surface::PushLayer(float opacity) {

@@ -195,6 +195,8 @@ int TestRadialMenu() {
         test::GfxRecord record;
         record.Attach(160,40);
         auto* target = &record.surface;
+        auto& assets = cmm::OverlayAssets::Instance();
+        RADIAL_CHECK(assets.LoadResources(target, GetModuleHandleW(nullptr)));
         test::HeadlessTarget frame;
         frame.Resize(160,40);
         const cmm::gfx::Rect center{45, 6, 115, 33};

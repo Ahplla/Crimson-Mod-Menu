@@ -147,14 +147,24 @@ int VerifyOwnershipAndLifetime() {
     int events = 0;
     CrimsonDrawLayer native{};
     native.struct_size = sizeof(native);
-    native.layer.fields = CRIMSON_OVERLAY_CONTENT;
+    native.layer.fields = CRIMSON_OVERLAY_CONTENT | CRIMSON_OVERLAY_ENABLED;
     native.layer.user_data = &events;
+    native.layer.enabled = 1;
+    native.layer.on_render = [](const char*, const CrimsonOverlayRenderContext*, void* data) {
+        auto& value = *static_cast<int*>(data);
+        value = value == 1 ? 3 : 5;
+    };
     native.present = [](const char*, const CrimsonPresentFrame* f, void* data) {
-        *static_cast<int*>(data) |= f->before_resize ? 2 : 1;
+        auto& value = *static_cast<int*>(data);
+        value = f->before_resize ? (value | 2) : 1;
     };
     LIFE_EXPECT(api.set_draw_layer("life_pages", "native", &native));
     registry.RenderPresentLayers({sizeof(CrimsonPresentFrame), 0, nullptr, nullptr});
     LIFE_EXPECT(events == 1);
+    // 一帧先更新 Present 内容，再调用同一图层的命令绘制回调。
+    // One frame updates Present content first, then invokes the command draw callback on the same layer.
+    registry.RenderOverlayLayers({});
+    LIFE_EXPECT(events == 3);
     LIFE_EXPECT(registry.SetOverlayLayerEnabled("life_pages", "native", false));
     registry.RenderPresentLayers({sizeof(CrimsonPresentFrame), 1, nullptr, nullptr});
     LIFE_EXPECT(events == 3);

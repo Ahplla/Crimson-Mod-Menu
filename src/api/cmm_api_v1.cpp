@@ -41,14 +41,10 @@ std::atomic<bool> gameFrameRefusalLogged{false};
 
 namespace {
 
-// 游戏画面只在 Present 后端可得：DirectComposition 的任何配置都不把宿主呈现后端绑到游戏交换链上，
-// 因此这里只看后端，不看隔离开关。拒绝时整批返回 0，调用方按声明契约改用兜底内容。
-// The game frame is available on the Present backend only: no DirectComposition configuration binds the
-// host present backend to the game's swap chain, so this reads the backend and never the isolation flag.
-// A refusal returns 0 for the whole batch, and the caller falls back as the declaration contract states.
+// 交换链拷贝尚未接入图层采样器，因此当前没有任何后端能提供可供模组使用的游戏帧纹理。
+// The swap-chain copy is not connected to a layer sampler yet, so no backend currently exposes a game-frame texture to mods.
 bool HostOffersGameFrame() {
     const auto backend = cmm::Overlay::Instance().GetOverlayBackend();
-    if (backend == CRIMSON_OVERLAY_BACKEND_PRESENT) return true;
 #ifdef CMM_UNIT_TESTS
     cmm::api::gameFrameRefusals.fetch_add(1, std::memory_order_relaxed);
 #endif
@@ -57,7 +53,7 @@ bool HostOffersGameFrame() {
 #ifdef CMM_UNIT_TESTS
         cmm::api::gameFrameRefusalLogged.store(true, std::memory_order_relaxed);
 #endif
-        cmm::LogInfo("overlay_game_frame_unavailable=1; backend=%d; fallback=caller",
+        cmm::LogInfo("overlay_game_frame_sampler_unavailable=1; backend=%d; fallback=caller",
                      static_cast<int>(backend));
     }
     return false;
@@ -470,7 +466,7 @@ bool ValidPathCommand(const CrimsonDrawCommand& c) {
 // Mod drawing state: the layers really pushed on the drawing target plus the parent transform of every
 // transform layer.
 struct ModDrawState {
-    enum class Kind : unsigned char { Clip, Transform, Opacity, Layer };
+    enum class Kind : unsigned char { Clip, EllipseClip, PathClip, Transform, Opacity, Layer };
     cmm::gfx::Surface* target = nullptr;
     cmm::gfx::Matrix transform{};
     std::vector<cmm::gfx::Matrix> parents;
@@ -498,7 +494,8 @@ bool StatePop(cmm::gfx::Surface* target) {
     if (!target || modDrawState.kinds.empty()) return false;
     const auto kind = modDrawState.kinds.back();
     modDrawState.kinds.pop_back();
-    if (kind == ModDrawState::Kind::Clip) {
+    if (kind == ModDrawState::Kind::Clip || kind == ModDrawState::Kind::EllipseClip ||
+        kind == ModDrawState::Kind::PathClip) {
         target->PopAxisAlignedClip();
     } else if (kind == ModDrawState::Kind::Opacity) {
         target->PopLayer();
@@ -525,16 +522,96 @@ bool ValidLayerBegin(const CrimsonDrawCommand& c) {
         return false;
     if (layer->filter_count > CRIMSON_MAX_LAYER_FILTERS) return false;
     if (layer->filter_count && !layer->filters) return false;
+    if (!std::isfinite(layer->left) || !std::isfinite(layer->top) ||
+        !std::isfinite(layer->right) || !std::isfinite(layer->bottom) ||
+        layer->right <= layer->left || layer->bottom <= layer->top ||
+        !std::isfinite(layer->opacity) || layer->opacity < 0.0f || layer->opacity > 1.0f) return false;
     for (uint32_t i = 0; i < layer->filter_count; ++i) {
-        if (layer->filters[i].struct_size < offsetof(CrimsonLayerFilter, kind) + sizeof(layer->filters[i].kind))
-            return false;
+        const auto& filter = layer->filters[i];
+        if (filter.struct_size < sizeof(CrimsonLayerFilter) ||
+            filter.kind < CRIMSON_LAYER_BLUR || filter.kind > CRIMSON_LAYER_NOISE ||
+            !std::isfinite(filter.radius) || filter.radius < 0.0f ||
+            !std::isfinite(filter.quality) || filter.quality < 0.0f || filter.quality > 1.0f ||
+            filter.edge < CRIMSON_BLUR_EDGE_CLAMP || filter.edge > CRIMSON_BLUR_EDGE_WRAP ||
+            !std::isfinite(filter.offset[0]) || !std::isfinite(filter.offset[1]) ||
+            !std::isfinite(filter.spread) || filter.spread < 0.0f ||
+            !std::isfinite(filter.matrix_amount) || filter.matrix_amount < 0.0f || filter.matrix_amount > 1.0f ||
+            !std::isfinite(filter.amount) || filter.amount < 0.0f || filter.amount > 1.0f) return false;
+        for (float value : filter.matrix) if (!std::isfinite(value)) return false;
     }
-    if (!std::isfinite(layer->opacity)) return false;
     // 声明了游戏画面而宿主后端给不出时整批拒绝，调用方据此使用兜底内容。
     // The layer declares the game frame and this backend cannot provide one: refuse the batch so the
     // caller falls back to its own content.
-    if (layer->include_game_frame && !HostOffersGameFrame()) return false;
+    if (layer->filter_count || layer->include_game_frame) return false;
     return StateLayerDepth() < static_cast<int>(CRIMSON_MAX_LAYER_DEPTH);
+}
+
+// 整批预演状态栈，避免后半段命令失败时前半段已经落到目标上。
+// Simulate the state stack for the whole batch so an invalid tail never leaves a partially drawn prefix.
+bool ValidStateSequence(const CrimsonDrawCommand* commands, uint32_t count,
+                        const std::vector<ModDrawState::Kind>& initial, bool surfaceTarget,
+                        unsigned surfaceClipDepth, bool gpuSink) {
+    if (!surfaceTarget) {
+        for (uint32_t i = 0; i < count; ++i) {
+            if (commands[i].kind > CRIMSON_DRAW_STATE_POP && commands[i].kind != CRIMSON_DRAW_MESH &&
+                commands[i].kind != CRIMSON_DRAW_STATE_CLIP_ELLIPSE &&
+                commands[i].kind != CRIMSON_DRAW_STATE_CLIP_PATH &&
+                !(gpuSink && (commands[i].kind == CRIMSON_DRAW_LAYER_BEGIN ||
+                              commands[i].kind == CRIMSON_DRAW_LAYER_END))) return false;
+        }
+        return true;
+    }
+    auto stack = initial;
+    const auto countClipStates = [](const std::vector<ModDrawState::Kind>& values) {
+        return static_cast<unsigned>(std::count_if(values.begin(), values.end(), [](ModDrawState::Kind state) {
+            return state == ModDrawState::Kind::Clip || state == ModDrawState::Kind::EllipseClip ||
+                   state == ModDrawState::Kind::PathClip;
+        }));
+    };
+    const unsigned initialApiClipDepth = countClipStates(initial);
+    const unsigned baseClipDepth = surfaceClipDepth >= initialApiClipDepth
+        ? surfaceClipDepth - initialApiClipDepth : 0u;
+    for (uint32_t i = 0; i < count; ++i) {
+        const auto kind = commands[i].kind;
+        if (kind == CRIMSON_DRAW_STATE_CLIP || kind == CRIMSON_DRAW_STATE_CLIP_ELLIPSE ||
+            kind == CRIMSON_DRAW_STATE_CLIP_PATH) {
+            if (kind == CRIMSON_DRAW_STATE_CLIP_ELLIPSE &&
+                (commands[i].right <= commands[i].left || commands[i].bottom <= commands[i].top)) return false;
+            if (kind == CRIMSON_DRAW_STATE_CLIP_PATH &&
+                (!commands[i].path_points || commands[i].path_point_count < 3 ||
+                 commands[i].path_point_count > CRIMSON_DRAW_MAX_CLIP_PATH_POINTS ||
+                 commands[i].right <= commands[i].left || commands[i].bottom <= commands[i].top)) return false;
+            const int clipDepth = static_cast<int>(std::count_if(stack.begin(), stack.end(), [](ModDrawState::Kind state) {
+                return state == ModDrawState::Kind::Clip || state == ModDrawState::Kind::EllipseClip ||
+                       state == ModDrawState::Kind::PathClip;
+            }));
+            if (baseClipDepth + static_cast<unsigned>(clipDepth) >= CRIMSON_MAX_CLIP_DEPTH)
+                return false;
+            if (kind == CRIMSON_DRAW_STATE_CLIP_PATH &&
+                std::count_if(stack.begin(), stack.end(), [](ModDrawState::Kind state) {
+                    return state == ModDrawState::Kind::PathClip;
+                }) >= static_cast<std::ptrdiff_t>(CRIMSON_MAX_CLIP_PATH_DEPTH)) return false;
+            stack.push_back(kind == CRIMSON_DRAW_STATE_CLIP_ELLIPSE ? ModDrawState::Kind::EllipseClip :
+                (kind == CRIMSON_DRAW_STATE_CLIP_PATH ? ModDrawState::Kind::PathClip : ModDrawState::Kind::Clip));
+        }
+        else if (kind == CRIMSON_DRAW_STATE_TRANSFORM) stack.push_back(ModDrawState::Kind::Transform);
+        else if (kind == CRIMSON_DRAW_STATE_OPACITY) stack.push_back(ModDrawState::Kind::Opacity);
+        else if (kind == CRIMSON_DRAW_LAYER_BEGIN) {
+            if (static_cast<int>(std::count(stack.begin(), stack.end(), ModDrawState::Kind::Layer)) >=
+                static_cast<int>(CRIMSON_MAX_LAYER_DEPTH)) return false;
+            stack.push_back(ModDrawState::Kind::Layer);
+        } else if (kind == CRIMSON_DRAW_LAYER_END) {
+            if (stack.empty() || stack.back() != ModDrawState::Kind::Layer) return false;
+            stack.pop_back();
+        } else if (kind == CRIMSON_DRAW_STATE_POP) {
+            if (stack.empty() || stack.back() == ModDrawState::Kind::Layer) return false;
+            stack.pop_back();
+        } else if (kind == CRIMSON_DRAW_OFFSCREEN_BEGIN || kind == CRIMSON_DRAW_OFFSCREEN_END ||
+                   kind == CRIMSON_DRAW_SURFACE_REGION || kind == CRIMSON_DRAW_MESH) {
+            return false;
+        }
+    }
+    return true;
 }
 
 // 绘制作用域进入与退出：登记目标并在退出时回卷模组没有弹出的层。
@@ -575,7 +652,8 @@ int SubmitDrawCommands(const CrimsonDrawCommand* commands, uint32_t count) {
         const bool noBox = fromPoints || c.kind == CRIMSON_DRAW_LINE ||
             c.kind == CRIMSON_DRAW_STATE_TRANSFORM || c.kind == CRIMSON_DRAW_STATE_OPACITY ||
             c.kind == CRIMSON_DRAW_STATE_POP || c.kind == CRIMSON_DRAW_LAYER_END ||
-            c.kind == CRIMSON_DRAW_OFFSCREEN_BEGIN || c.kind == CRIMSON_DRAW_OFFSCREEN_END;
+            c.kind == CRIMSON_DRAW_OFFSCREEN_BEGIN || c.kind == CRIMSON_DRAW_OFFSCREEN_END ||
+            c.kind == CRIMSON_DRAW_MESH;
         if (!noBox && (c.right <= c.left || c.bottom <= c.top)) return 0;
         if ((c.kind == CRIMSON_DRAW_TEXT_UTF8 && !c.utf8) || (c.kind == CRIMSON_DRAW_TEXT_WIDE && !c.wide)) return 0;
         if (c.kind == CRIMSON_DRAW_BGRA) {
@@ -588,7 +666,66 @@ int SubmitDrawCommands(const CrimsonDrawCommand* commands, uint32_t count) {
                     c.source_bottom > float(c.pixel_height)) return 0;
             }
         }
+        if (c.kind == CRIMSON_DRAW_MESH) {
+            if (!c.mesh_vertices || !c.mesh_indices || c.mesh_vertex_count < 3 ||
+                c.mesh_vertex_count > CRIMSON_DRAW_MAX_PATH_POINTS || !c.mesh_index_count ||
+                c.mesh_index_count % 3 || c.mesh_index_count > CRIMSON_DRAW_MAX_PATH_POINTS * 3u ||
+                !c.pixels || !c.pixel_width || !c.pixel_height || uint64_t(c.pixel_width) * 4 > c.stride ||
+                uint64_t(c.stride) * c.pixel_height > c.byte_count) return 0;
+            for (uint32_t v = 0; v < c.mesh_vertex_count; ++v) {
+                const auto& vertex = c.mesh_vertices[v];
+                if (!std::isfinite(vertex.x) || !std::isfinite(vertex.y) ||
+                    !std::isfinite(vertex.u) || !std::isfinite(vertex.v) ||
+                    vertex.u < 0 || vertex.u > 1 || vertex.v < 0 || vertex.v > 1) return 0;
+            }
+            for (uint32_t index = 0; index < c.mesh_index_count; ++index)
+                if (c.mesh_indices[index] >= c.mesh_vertex_count) return 0;
+        }
         if (fromPoints && !ValidPathCommand(c)) return 0;
+        if (c.kind == CRIMSON_DRAW_STATE_CLIP_PATH) {
+            if (!c.path_points || c.path_point_count < 3 ||
+                c.path_point_count > CRIMSON_DRAW_MAX_CLIP_PATH_POINTS) return 0;
+            float left = c.path_points[0].x, right = left, top = c.path_points[0].y, bottom = top;
+            float twiceArea = 0.0f;
+            for (uint32_t point = 0; point < c.path_point_count; ++point) {
+                const auto& vertex = c.path_points[point];
+                if (!std::isfinite(vertex.x) || !std::isfinite(vertex.y)) return 0;
+                const auto& next = c.path_points[(point + 1) % c.path_point_count];
+                twiceArea += vertex.x * next.y - vertex.y * next.x;
+                left = (std::min)(left, vertex.x); right = (std::max)(right, vertex.x);
+                top = (std::min)(top, vertex.y); bottom = (std::max)(bottom, vertex.y);
+            }
+            if (c.left > left || c.top > top || c.right < right || c.bottom < bottom ||
+                !std::isfinite(twiceArea) || std::fabs(twiceArea) <= 1.0e-6f) return 0;
+        }
+        if (c.paint) {
+            if (c.paint->struct_size < offsetof(CrimsonDrawPaint, blend_mode) + sizeof(c.paint->blend_mode))
+                return 0;
+            if (c.paint->blend_mode < CRIMSON_BLEND_NORMAL || c.paint->blend_mode > CRIMSON_BLEND_MAX) return 0;
+            if (!sink.append && c.paint->blend_mode != CRIMSON_BLEND_NORMAL) return 0;
+            if (CRIMSON_PAINT_HAS(c.paint, gradient_enabled) && c.paint->gradient_enabled) {
+                const bool gradientShape = c.kind == CRIMSON_DRAW_LINE || c.kind == CRIMSON_DRAW_RECT ||
+                    c.kind == CRIMSON_DRAW_ROUNDED_RECT || c.kind == CRIMSON_DRAW_FILL_RECT ||
+                    c.kind == CRIMSON_DRAW_FILL_ROUNDED_RECT || c.kind == CRIMSON_DRAW_ELLIPSE ||
+                    c.kind == CRIMSON_DRAW_FILL_ELLIPSE || c.kind == CRIMSON_DRAW_PATH_FILL ||
+                    c.kind == CRIMSON_DRAW_PATH_STROKE;
+                if (!sink.append || !gradientShape ||
+                    c.paint->gradient_mode < CRIMSON_GRADIENT_AXIS ||
+                    c.paint->gradient_mode > CRIMSON_GRADIENT_CONIC ||
+                    c.paint->gradient_tiling < CRIMSON_GRADIENT_CLAMP ||
+                    c.paint->gradient_tiling > CRIMSON_GRADIENT_MIRROR ||
+                    !std::isfinite(c.paint->gradient_angle) ||
+                    !std::isfinite(c.paint->gradient_repeat_scale) ||
+                    c.paint->gradient_repeat_scale < 0.0f ||
+                    !std::isfinite(c.paint->gradient_repeat_offset)) return 0;
+            }
+            if (c.kind == CRIMSON_DRAW_FILL_RECT_GRADIENT) {
+                if (c.paint->struct_size < offsetof(CrimsonDrawPaint, gradient_tiling) +
+                                           sizeof(c.paint->gradient_tiling)) return 0;
+                if (!sink.append && (c.paint->gradient_mode != CRIMSON_GRADIENT_AXIS ||
+                                     c.paint->gradient_tiling != CRIMSON_GRADIENT_CLAMP)) return 0;
+            }
+        }
         if (c.kind == CRIMSON_DRAW_STATE_TRANSFORM) {
             for (int k = 0; k < 6; ++k)
                 if (!std::isfinite(c.state[k])) return 0;
@@ -597,18 +734,12 @@ int SubmitDrawCommands(const CrimsonDrawCommand* commands, uint32_t count) {
         if (c.kind == CRIMSON_DRAW_EDITOR && !c.editor) return 0;
         if (c.kind == CRIMSON_DRAW_LAYER_BEGIN && !ValidLayerBegin(c)) return 0;
     }
-    // 实例批次能处理裁剪状态 14 与 15，变换、组不透明度、编辑器与图层类型尚在它之外：
-    // 后者整批拒绝并只记录一次，调用方据此回退。
-    // The instance batch handles clip states 14 and 15; transform, group opacity, editor and layer kinds are still
-    // outside it, so those reject the whole batch with one log entry and the caller falls back.
+    if (!ValidStateSequence(commands, count, modDrawState.kinds, target != nullptr,
+                            target ? static_cast<unsigned>(target->ClipDepth()) : 0u, sink.append != nullptr)) return 0;
+    // GPU sink 目前只接受实例批次实际能表达的命令；不支持的命令在任何实例追加前整批拒绝。
+    // The GPU sink accepts only commands the instance batch can express; unsupported commands reject atomically
+    // before any instance is appended.
     if (sink.append) {
-        for (uint32_t i = 0; i < count; ++i) {
-            if (commands[i].kind > CRIMSON_DRAW_STATE_POP) {
-                StateLogOnce("Crimson Mod Menu: transform, opacity, editor and layer commands need a newer host;"
-                             " the batch was rejected, so draw them from a render callback and keep a fallback.");
-                return 0;
-            }
-        }
         return sink.append(sink.context, commands, count);
     }
     Microsoft::WRL::ComPtr<cmm::gfx::Brush> brush;
@@ -621,6 +752,16 @@ int SubmitDrawCommands(const CrimsonDrawCommand* commands, uint32_t count) {
         // State and layer kinds come first: they change no colour and need no brush.
         if (c.kind == CRIMSON_DRAW_STATE_CLIP) {
             target->PushAxisAlignedClip(rect);
+            StatePush(ModDrawState::Kind::EllipseClip);
+            continue;
+        }
+        if (c.kind == CRIMSON_DRAW_STATE_CLIP_ELLIPSE) {
+            if (!target->PushEllipseClip(rect)) return 0;
+            StatePush(ModDrawState::Kind::PathClip);
+            continue;
+        }
+        if (c.kind == CRIMSON_DRAW_STATE_CLIP_PATH) {
+            if (!target->PushPathClip(c.path_points, c.path_point_count, rect)) return 0;
             StatePush(ModDrawState::Kind::Clip);
             continue;
         }
@@ -1122,7 +1263,9 @@ const CrimsonModMenuApiV1 kApiV1 = {
             if (config->struct_size < sizeof(*config)) return 0;
             const auto& layer = config->layer;
             const bool content = (layer.fields & CRIMSON_OVERLAY_CONTENT) != 0;
-            if (content && (!!config->present == !!layer.on_render)) return 0;
+            // 同一内容图层可以同时更新游戏帧并绘制叠加命令；至少要提供一个内容回调。
+            // One content layer may update the game frame and draw overlay commands; it must provide at least one content callback.
+            if (content && !config->present && !layer.on_render) return 0;
             if (!content && (config->present || config->lifetime)) return 0;
             // 图层自己声明需要游戏画面时，后端给不出就拒绝注册，调用方据此走回退；
             // 拒绝发生在保留生命周期引用之前。

@@ -98,7 +98,7 @@ int DrawTextWideEx(
 // 内部服务：在叠加层上使用游戏原生字体绘制宽字符文本（可选带 2px #181818 原生阴影）
 // Internal service: draw wide-character text using the game's native font (optionally with 2px #181818 native shadow)
 int DrawTextWide(
-    void* d2d1_render_target,
+    void* surface,
     const wchar_t* text_wide,
     float x,
     float y,
@@ -113,13 +113,13 @@ int DrawTextWide(
     p.shadowed = shadowed;
     p.text_alignment = 0;
     p.paragraph_alignment = 1;
-    return DrawTextWideEx(d2d1_render_target, text_wide, x, y, width, height, &p);
+    return DrawTextWideEx(surface, text_wide, x, y, width, height, &p);
 }
 
 // 内部服务：通过扩展参数在叠加层上绘制 UTF-8 文本（支持自定义字号、颜色、原生阴影开关、对齐方式与字体族）
 // Internal service: draw UTF-8 text via extended parameters (supports size, color, shadow toggle, alignment, and font family)
 int DrawTextUtf8Ex(
-    void* d2d1_render_target,
+    void* surface,
     const char* text_utf8,
     float x,
     float y,
@@ -131,13 +131,13 @@ int DrawTextUtf8Ex(
     if (len <= 1) return 0;
     std::wstring ws(static_cast<std::size_t>(len - 1), L'\0');
     MultiByteToWideChar(CP_UTF8, 0, text_utf8, -1, ws.data(), len);
-    return DrawTextWideEx(d2d1_render_target, ws.c_str(), x, y, width, height, params);
+    return DrawTextWideEx(surface, ws.c_str(), x, y, width, height, params);
 }
 
 // 内部服务：在叠加层上使用游戏原生字体绘制 UTF-8 文本（可选带 2px #181818 原生阴影）
 // Internal service: draw UTF-8 text using the game's native font (optionally with 2px #181818 native shadow)
 int DrawTextUtf8(
-    void* d2d1_render_target,
+    void* surface,
     const char* text_utf8,
     float x,
     float y,
@@ -152,7 +152,7 @@ int DrawTextUtf8(
     p.shadowed = shadowed;
     p.text_alignment = 0;
     p.paragraph_alignment = 1;
-    return DrawTextUtf8Ex(d2d1_render_target, text_utf8, x, y, width, height, &p);
+    return DrawTextUtf8Ex(surface, text_utf8, x, y, width, height, &p);
 }
 
 // 内部服务：精确度量文字。参数推导与绘制一致，且不依赖绘制目标，因此可在回调之外调用。

@@ -7,6 +7,7 @@
 #include <mutex>
 #include <cmath>
 #include <cstring>
+#include <functional>
 #include <iterator>
 #include <string>
 #include <utility>
@@ -26,6 +27,24 @@ std::uint64_t NextGlyphRevision() {
 }
 
 bool Valid(const CrimsonDrawCommand& command) {
+    if (command.paint && CRIMSON_PAINT_HAS(command.paint, blend_mode) &&
+        (command.paint->blend_mode < CRIMSON_BLEND_NORMAL || command.paint->blend_mode > CRIMSON_BLEND_MAX))
+        return false;
+    if (command.paint && CRIMSON_PAINT_HAS(command.paint, gradient_enabled) && command.paint->gradient_enabled) {
+        const bool gradientShape = command.kind == CRIMSON_DRAW_LINE || command.kind == CRIMSON_DRAW_RECT ||
+            command.kind == CRIMSON_DRAW_ROUNDED_RECT || command.kind == CRIMSON_DRAW_FILL_RECT ||
+            command.kind == CRIMSON_DRAW_FILL_ROUNDED_RECT || command.kind == CRIMSON_DRAW_ELLIPSE ||
+            command.kind == CRIMSON_DRAW_FILL_ELLIPSE || command.kind == CRIMSON_DRAW_PATH_FILL ||
+            command.kind == CRIMSON_DRAW_PATH_STROKE;
+        if (!gradientShape || !CRIMSON_PAINT_HAS(command.paint, gradient_repeat_offset) ||
+            command.paint->gradient_mode < CRIMSON_GRADIENT_AXIS ||
+            command.paint->gradient_mode > CRIMSON_GRADIENT_CONIC ||
+            command.paint->gradient_tiling < CRIMSON_GRADIENT_CLAMP ||
+            command.paint->gradient_tiling > CRIMSON_GRADIENT_MIRROR ||
+            !std::isfinite(command.paint->gradient_angle) ||
+            !std::isfinite(command.paint->gradient_repeat_scale) || command.paint->gradient_repeat_scale < 0 ||
+            !std::isfinite(command.paint->gradient_repeat_offset)) return false;
+    }
     // 路径类型的几何在尾字段里，包围框只描述范围并允许退化，因此与直线一样不受宽高递增约束。
     // Path kinds carry their geometry in the trailing fields and their box may collapse, so like a line they are
     // exempt from the increasing-width-and-height rule.
@@ -33,15 +52,60 @@ bool Valid(const CrimsonDrawCommand& command) {
     const bool fillPath = command.kind == CRIMSON_DRAW_PATH_FILL;
     // 裁剪状态只借用包围框描述裁剪区域，也可以退化为空框表示把内容全部裁掉。
     // The clip state only borrows the box as its region and may collapse to an empty box, which hides everything.
-    const bool clipState = command.kind == CRIMSON_DRAW_STATE_CLIP;
+    const bool clipState = command.kind == CRIMSON_DRAW_STATE_CLIP ||
+                           command.kind == CRIMSON_DRAW_STATE_CLIP_ELLIPSE;
+    const bool clipPath = command.kind == CRIMSON_DRAW_STATE_CLIP_PATH;
     const bool popState = command.kind == CRIMSON_DRAW_STATE_POP;
-    if (!((command.kind >= CRIMSON_DRAW_TEXT_UTF8 && command.kind <= CRIMSON_DRAW_PATH_STROKE) || clipState ||
-          popState) ||
+    const bool layerState = command.kind == CRIMSON_DRAW_LAYER_BEGIN || command.kind == CRIMSON_DRAW_LAYER_END;
+    if (!((command.kind >= CRIMSON_DRAW_TEXT_UTF8 && command.kind <= CRIMSON_DRAW_PATH_STROKE) ||
+          command.kind == CRIMSON_DRAW_MESH || clipState || clipPath ||
+          popState || layerState) ||
         !std::isfinite(command.left) || !std::isfinite(command.top) ||
         !std::isfinite(command.right) || !std::isfinite(command.bottom) ||
         !std::isfinite(command.stroke_width) || command.stroke_width < 0 ||
         !std::isfinite(command.radius) || command.radius < 0) return false;
-    if (clipState || popState) return true;
+    if (command.kind == CRIMSON_DRAW_STATE_CLIP_ELLIPSE &&
+        (command.right <= command.left || command.bottom <= command.top)) return false;
+    if (clipPath) {
+        if (!command.path_points || command.path_point_count < 3 ||
+            command.path_point_count > CRIMSON_DRAW_MAX_CLIP_PATH_POINTS ||
+            command.right <= command.left || command.bottom <= command.top) return false;
+        float left = command.path_points[0].x, right = left;
+        float top = command.path_points[0].y, bottom = top;
+        float twiceArea = 0.0f;
+        for (std::uint32_t i = 0; i < command.path_point_count; ++i)
+            if (!std::isfinite(command.path_points[i].x) || !std::isfinite(command.path_points[i].y)) return false;
+            else {
+                const auto& next = command.path_points[(i + 1) % command.path_point_count];
+                twiceArea += command.path_points[i].x * next.y - command.path_points[i].y * next.x;
+                left = (std::min)(left, command.path_points[i].x);
+                right = (std::max)(right, command.path_points[i].x);
+                top = (std::min)(top, command.path_points[i].y);
+                bottom = (std::max)(bottom, command.path_points[i].y);
+            }
+        if (command.left > left || command.top > top || command.right < right || command.bottom < bottom)
+            return false;
+        if (!std::isfinite(twiceArea) || std::fabs(twiceArea) <= 1.0e-6f) return false;
+        return true;
+    }
+    if (clipState || popState || command.kind == CRIMSON_DRAW_LAYER_END) return true;
+    if (command.kind == CRIMSON_DRAW_LAYER_BEGIN) return command.paint && command.paint->layer;
+    if (command.kind == CRIMSON_DRAW_MESH) {
+        if (!command.mesh_vertices || !command.mesh_indices || command.mesh_vertex_count < 3 ||
+            !command.mesh_index_count || command.mesh_index_count % 3 ||
+            command.mesh_vertex_count > CRIMSON_DRAW_MAX_PATH_POINTS ||
+            command.mesh_index_count > CRIMSON_DRAW_MAX_PATH_POINTS * 3u || !command.pixels ||
+            !command.pixel_width || !command.pixel_height || uint64_t(command.pixel_width) * 4 > command.stride ||
+            uint64_t(command.stride) * command.pixel_height > command.byte_count) return false;
+        for (unsigned i = 0; i < command.mesh_vertex_count; ++i) {
+            const auto& v = command.mesh_vertices[i];
+            if (!std::isfinite(v.x) || !std::isfinite(v.y) || !std::isfinite(v.u) || !std::isfinite(v.v) ||
+                v.u < 0 || v.u > 1 || v.v < 0 || v.v > 1) return false;
+        }
+        for (unsigned i = 0; i < command.mesh_index_count; ++i)
+            if (command.mesh_indices[i] >= command.mesh_vertex_count) return false;
+        return true;
+    }
     if (fillPath || strokePath) {
         // 空指针、零点数与超过上限的点数一律拒绝，避免按不可信长度读取。
         // Reject a null list, a zero count and any count above the cap so nothing reads an untrusted length.
@@ -54,7 +118,17 @@ bool Valid(const CrimsonDrawCommand& command) {
         }
         return true;
     }
-    return command.kind == CRIMSON_DRAW_LINE || (command.left < command.right && command.top < command.bottom);
+    if (command.kind != CRIMSON_DRAW_LINE && !(command.left < command.right && command.top < command.bottom))
+        return false;
+    if (command.kind == CRIMSON_DRAW_FILL_RECT_GRADIENT && command.paint &&
+        CRIMSON_PAINT_HAS(command.paint, gradient_repeat_offset)) {
+        const auto* paint = command.paint;
+        if (paint->gradient_mode < CRIMSON_GRADIENT_AXIS || paint->gradient_mode > CRIMSON_GRADIENT_CONIC ||
+            paint->gradient_tiling < CRIMSON_GRADIENT_CLAMP || paint->gradient_tiling > CRIMSON_GRADIENT_MIRROR ||
+            !std::isfinite(paint->gradient_angle) || !std::isfinite(paint->gradient_repeat_scale) ||
+            paint->gradient_repeat_scale < 0.0f || !std::isfinite(paint->gradient_repeat_offset)) return false;
+    }
+    return true;
 }
 
 // ---- 多边形三角化 ----
@@ -179,10 +253,32 @@ struct Instance {
     // UV basis of a rotated bitmap: xy is the first edge vector and zw the second, with the origin in bounds.xy;
     // all zero means axis-aligned.
     float4 uvBasis;
+    float4 color1;
+    float4 color2;
+    float2 meshUv0;
+    float2 meshUv1;
+    float2 meshUv2;
+    float4 gradientBounds;
+    float gradientAxis;
+    float gradientTiling;
+    float gradientScale;
+    float gradientOffset;
+    uint gradientEnabled;
+    uint clipDescriptorIndices[8];
+    uint clipDescriptorCount;
+};
+struct ClipDescriptor {
+    float4 bounds;
+    uint kind;
+    uint pathOffset;
+    uint pathCount;
+    uint reserved;
 };
 StructuredBuffer<Instance> instances : register(t0);
 Texture2D<float4> atlas : register(t1);
 Texture2D<float4> uiAtlas : register(t2);
+StructuredBuffer<ClipDescriptor> clipDescriptors : register(t3);
+StructuredBuffer<float2> clipPathVertices : register(t4);
 SamplerState sampler0 : register(s0);
 cbuffer Frame : register(b0) { float2 size; float white; float pad; };
 struct Vertex {
@@ -203,7 +299,7 @@ Vertex VS(uint vertex : SV_VertexID, uint id : SV_InstanceID) {
         float2 perpendicular = float2(-axis.y, axis.x);
         float pad = item.params.y * 0.5 + 1;
         position = start + axis * lerp(-pad, length0 + pad, uv.x) + perpendicular * lerp(-pad, pad, uv.y);
-    } else if (kind == 7) {
+    } else if (kind == 7 || kind == 8) {
         // 三角形：三个顶点直接来自实例（p0=bounding.xy、p1=bounding.zw、p2=params.yz）；
         // 六次顶点调用里的第二个三角形退化成一个点，保证同一像素只被混合一次。
         // Triangle: the three vertices come straight from the instance (p0=bounds.xy, p1=bounds.zw,
@@ -228,13 +324,57 @@ Vertex VS(uint vertex : SV_VertexID, uint id : SV_InstanceID) {
 float3 LinearSrgb(float3 value) {
     return lerp(pow((value + 0.055) / 1.055, 2.4), value / 12.92, step(value, 0.04045));
 }
+float GradientAmount(float2 p, float4 bounds, float mode, float angle, float axis) {
+    float2 span = max(bounds.zw - bounds.xy, float2(0.0001, 0.0001));
+    float2 uv = (p - bounds.xy) / span;
+    if (mode == 0) return axis > 0.5 ? saturate(uv.y) : saturate(uv.x);
+    float2 direction = float2(cos(angle), sin(angle));
+    if (mode == 1) return 0.5 + dot(uv - 0.5, direction) / (abs(direction.x) + abs(direction.y));
+    if (mode == 2) return length(uv - 0.5) * 2;
+    return frac((atan2(uv.y - 0.5, uv.x - 0.5) - angle) / 6.283185307);
+}
+float TileGradient(float t, float tiling, float scale, float offset) {
+    if (tiling == 0) return saturate(t + offset);
+    t = t * (scale > 0 ? scale : 1) + offset;
+    return tiling == 2 ? 1 - abs(frac(t * 0.5) * 2 - 1) : frac(t);
+}
 float4 PS(Vertex input) : SV_TARGET {
     Instance item = instances[input.shapeId];
     float kind = item.params.x;
     float2 p = input.position.xy;
     if (item.clip.z > item.clip.x && (any(p < item.clip.xy) || any(p >= item.clip.zw))) discard;
+    float shapeClipCoverage = 1.0;
+    for (uint clipIndex = 0; clipIndex < item.clipDescriptorCount; ++clipIndex) {
+        ClipDescriptor descriptor = clipDescriptors[item.clipDescriptorIndices[clipIndex]];
+        if (descriptor.kind == 1) {
+            float2 radius = (descriptor.bounds.zw - descriptor.bounds.xy) * 0.5;
+            float2 normalized = (p - (descriptor.bounds.xy + radius)) / max(radius, float2(0.0001, 0.0001));
+            float distanceToEdge = (length(normalized) - 1.0) * min(radius.x, radius.y);
+            if (distanceToEdge > 0.5) discard;
+            shapeClipCoverage *= saturate(0.5 - distanceToEdge);
+            continue;
+        }
+        const uint start = descriptor.pathOffset;
+        const uint vertexCount = descriptor.pathCount;
+        bool inside = false;
+        float distanceSquared = 3.402823466e+38;
+        for (uint vertexIndex = 0, previous = vertexCount - 1; vertexIndex < vertexCount; previous = vertexIndex++) {
+            float2 a = clipPathVertices[start + previous];
+            float2 b = clipPathVertices[start + vertexIndex];
+            float2 segment = b - a;
+            float segmentLength = max(dot(segment, segment), 0.000001);
+            float t = saturate(dot(p - a, segment) / segmentLength);
+            float2 delta = p - (a + t * segment);
+            distanceSquared = min(distanceSquared, dot(delta, delta));
+            if ((a.y > p.y) != (b.y > p.y) && p.x < (b.x-a.x) * (p.y-a.y) / (b.y-a.y) + a.x)
+                inside = !inside;
+        }
+        float signedDistance = (inside ? -1.0 : 1.0) * sqrt(distanceSquared);
+        if (signedDistance > 0.5) discard;
+        shapeClipCoverage *= saturate(0.5 - signedDistance);
+    }
     float4 color = item.color;
-    if (kind == 7) {
+    if (kind == 7 || kind == 8) {
         // 三角形：重心坐标内测 —— 三条边的有向距离取最小者即内部深度（负值在外部），
         // 1 像素解析抗锯齿把深度换算成覆盖率，输出保持预乘，裁剪与白点映射与其他类型一致。
         // Triangle: a barycentric inside test. The smallest signed edge distance is the interior depth, negative
@@ -255,8 +395,25 @@ float4 PS(Vertex input) : SV_TARGET {
             float d2 = (ca.x * (p.y - c.y) - ca.y * (p.x - c.x)) * orientation / max(length(ca), 0.0001);
             coverage = saturate(0.5 + min(d0, min(d1, d2)));
         }
-        color.a *= coverage;
+        if (kind == 8 && coverage > 0) {
+            float w1 = ((p.x-a.x)*(c.y-a.y) - (p.y-a.y)*(c.x-a.x)) / twiceArea;
+            float w2 = ((b.x-a.x)*(p.y-a.y) - (b.y-a.y)*(p.x-a.x)) / twiceArea;
+            float w0 = 1.0 - w1 - w2;
+            float4 vertexColor = item.color*w0 + item.color1*w1 + item.color2*w2;
+            float2 uv = item.meshUv0*w0 + item.meshUv1*w1 + item.meshUv2*w2;
+            float4 texel = atlas.Sample(sampler0, uv);
+            color.a = texel.a * vertexColor.a * coverage;
+            color.rgb = texel.rgb / max(texel.a, 0.00001) * vertexColor.rgb;
+        } else if (kind == 7 && item.gradientEnabled != 0) {
+            float t = GradientAmount(p, item.gradientBounds, item.uvBasis.x, item.uvBasis.y, item.gradientAxis);
+            t = TileGradient(t, item.gradientTiling, item.gradientScale, item.gradientOffset);
+            color = lerp(item.color, item.color2, t);
+            color.a *= coverage;
+        } else {
+            color.a *= coverage;
+        }
         if (white > 0) color.rgb = LinearSrgb(color.rgb) * (white / 80.0);
+        color.a *= shapeClipCoverage;
         return float4(color.rgb * color.a, color.a);
     }
     if (kind == 6) {
@@ -279,6 +436,7 @@ float4 PS(Vertex input) : SV_TARGET {
         float4 texel = uiAtlas.Sample(sampler0, lerp(item.uvRect.xy, item.uvRect.zw, t));
         color = float4(texel.rgb / max(texel.a, 0.00001) * item.color.rgb, texel.a * item.color.a);
         if (white > 0) color.rgb = LinearSrgb(color.rgb) * (white / 80.0);
+        color.a *= shapeClipCoverage;
         return float4(color.rgb * color.a, color.a);
     }
     if (kind == 5) {
@@ -330,9 +488,16 @@ float4 PS(Vertex input) : SV_TARGET {
                 distance0 = length(max(q, 0)) + min(max(q.x, q.y), 0) - radius;
             }
         }
-        color.a *= saturate(0.5 - (stroke > 0 ? abs(distance0) - stroke * 0.5 : distance0));
+        float coverage = saturate(0.5 - (stroke > 0 ? abs(distance0) - stroke * 0.5 : distance0));
+        if (item.gradientEnabled != 0) {
+            float t = GradientAmount(p, item.gradientBounds, item.uvBasis.x, item.uvBasis.y, item.gradientAxis);
+            t = TileGradient(t, item.gradientTiling, item.gradientScale, item.gradientOffset);
+            color = lerp(item.color, item.color2, t);
+        }
+        color.a *= coverage;
     }
     if (white > 0) color.rgb = LinearSrgb(color.rgb) * (white / 80.0);
+    color.a *= shapeClipCoverage;
     return float4(color.rgb * color.a, color.a);
 }
 )hlsl";
@@ -396,6 +561,8 @@ void GpuDrawBatch::Begin(NativeFont* font) {
         glyphX_ = glyphY_ = glyphRowHeight_ = 0;
     }
     instances_.clear();
+    layerOperations_.clear();
+    layerOperationStack_.clear();
     // 混合模式每帧回到默认值，避免上一帧的模式泄漏到本帧。
     // The blend mode returns to its default every frame so a previous frame's mode never leaks into this one.
     blend_ = BlendMode::Normal;
@@ -406,6 +573,8 @@ void GpuDrawBatch::Begin(NativeFont* font) {
     // 每帧从空裁剪栈开始；页面在帧内向内压入并在结束前弹出。
     // Every frame starts with an empty clip stack; a page pushes within the frame and pops before it ends.
     clipStates_.clear();
+    clipDescriptors_.clear();
+    clipPathVertices_.clear();
 }
 
 bool GpuDrawBatch::Allocate(unsigned width, unsigned height, Region& region) {
@@ -491,17 +660,49 @@ bool GpuDrawBatch::AddImage(const CrimsonDrawCommand& command) {
     return true;
 }
 
+bool GpuDrawBatch::AddMesh(const CrimsonDrawCommand& command) {
+    Region region{};
+    allocatingImage_ = true;
+    const bool allocated = Allocate(command.pixel_width, command.pixel_height, region);
+    allocatingImage_ = false;
+    if (!allocated) return false;
+    for (unsigned y = 0; y < command.pixel_height; ++y)
+        std::memcpy(atlas_.data() + size_t(region.y + y) * kAtlasPitch + region.x * 4,
+                    command.pixels + size_t(y) * command.stride, size_t(command.pixel_width) * 4);
+    for (unsigned i = 0; i < command.mesh_index_count; i += 3) {
+        const auto& a = command.mesh_vertices[command.mesh_indices[i]];
+        const auto& b = command.mesh_vertices[command.mesh_indices[i + 1]];
+        const auto& c = command.mesh_vertices[command.mesh_indices[i + 2]];
+        const Point p0{a.x, a.y}, p1{b.x, b.y}, p2{c.x, c.y};
+        const size_t first = instances_.size();
+        if (!Triangle(p0, p1, p2, a.color, nullptr)) return false;
+        if (instances_.size() == first) continue;
+        auto& instance = instances_.back();
+        instance.params[0] = 8.f;
+        instance.color1[0] = b.color.r / 255.f; instance.color1[1] = b.color.g / 255.f;
+        instance.color1[2] = b.color.b / 255.f; instance.color1[3] = b.color.a / 255.f;
+        instance.color2[0] = c.color.r / 255.f; instance.color2[1] = c.color.g / 255.f;
+        instance.color2[2] = c.color.b / 255.f; instance.color2[3] = c.color.a / 255.f;
+        const auto uv = [&](float u, float v, float* out) {
+            out[0] = (float(region.x) + 0.5f + u * float(region.width - 1)) / float(AtlasWidth);
+            out[1] = (float(region.y) + 0.5f + v * float(region.height - 1)) / float(AtlasHeight);
+        };
+        uv(a.u, a.v, instance.meshUv0); uv(b.u, b.v, instance.meshUv1); uv(c.u, c.v, instance.meshUv2);
+    }
+    return true;
+}
+
 // 渐变命令复用既有 Gradient 发射器：包围框取命令边界，色标与轴向取追加字段。
 // Gradient commands reuse the existing Gradient emitter, taking bounds from the command and the second stop and
 // axis from the appended fields.
 bool GpuDrawBatch::AddGradient(const CrimsonDrawCommand& command) {
     const auto* paint = command.paint;
-    const bool configured = paint && paint->struct_size >= offsetof(CrimsonDrawPaint, layer);
+    const bool configured = paint && CRIMSON_PAINT_HAS(paint, gradient_repeat_offset);
     if (configured && (paint->gradient_mode < CRIMSON_GRADIENT_AXIS ||
         paint->gradient_mode > CRIMSON_GRADIENT_CONIC ||
         paint->gradient_tiling < CRIMSON_GRADIENT_CLAMP || paint->gradient_tiling > CRIMSON_GRADIENT_MIRROR ||
         !std::isfinite(paint->gradient_angle) || !std::isfinite(paint->gradient_repeat_scale) ||
-        !std::isfinite(paint->gradient_repeat_offset))) return false;
+        !std::isfinite(paint->gradient_repeat_offset) || paint->gradient_repeat_scale < 0.0f)) return false;
 
     const auto start = instances_.size();
     if (!Gradient(command.left, command.top, command.right, command.bottom,
@@ -548,6 +749,7 @@ bool GpuDrawBatch::Triangle(const Point& p0, const Point& p1, const Point& p2, C
     // triangulation output is therefore free.
     if (std::fabs((p1.x - p0.x) * (p2.y - p0.y) - (p1.y - p0.y) * (p2.x - p0.x)) <= kCrossEpsilon) return true;
     if (instances_.size() >= MaxInstances) return acceptedAll_ = false;
+    const std::size_t first = instances_.size();
     Instance instance{{p0.x, p0.y, p1.x, p1.y},
         {color.r / 255.f, color.g / 255.f, color.b / 255.f, color.a / 255.f},
         {7.f, p2.x, p2.y, 0.f}, {}, {}};
@@ -562,6 +764,7 @@ bool GpuDrawBatch::Triangle(const Point& p0, const Point& p1, const Point& p2, C
     // does not change.
     instance.params[3] = float(static_cast<std::uint32_t>(blend_));
     instances_.push_back(instance);
+    ApplyClipState(first);
     return true;
 }
 
@@ -722,14 +925,23 @@ bool GpuDrawBatch::TextLine(std::string_view text, const CrimsonDrawCommand& com
     return true;
 }
 
-// 给刚追加的实例盖当前裁剪框：自身没有裁剪框的直接取当前框，已有裁剪框的取两者的交集。
-// 着色器只在 clip.z 大于 clip.x 时裁剪，因此零框等于不裁剪，而空框天然把内容全部丢掉。
-// Stamp the active clip box onto the instances just appended: one without a box of its own takes the active box and
-// one that already has a box takes the intersection. The shader clips only while clip.z is above clip.x, so a zero box
-// means no clipping and an empty box hides its content by construction.
+// 将矩形裁剪交集与共享椭圆及路径描述符索引写入新增实例。
+// Stamp the rectangular intersection and shared ellipse and path descriptor indices into newly appended instances.
+// 空矩形交集会丢弃全部像素，形状遮罩由着色器执行并保留约一像素的边缘覆盖率。
+// An empty rectangular intersection discards every pixel; the shader applies shape masks with about one pixel of edge coverage.
 void GpuDrawBatch::ApplyClipState(std::size_t first) {
     if (clipStates_.empty()) return;
-    const Rect& clip = clipStates_.back();
+    Rect clip = clipStates_.front().bounds;
+    for (std::size_t i = 1; i < clipStates_.size(); ++i) {
+        const auto& box = clipStates_[i].bounds;
+        clip = Rect{(std::max)(clip.left, box.left), (std::max)(clip.top, box.top),
+                    (std::min)(clip.right, box.right), (std::min)(clip.bottom, box.bottom)};
+    }
+    std::uint32_t descriptorIndices[CRIMSON_MAX_CLIP_DEPTH]{};
+    unsigned descriptorCount = 0;
+    for (const auto& state : clipStates_)
+        if (state.descriptor != 0xffffffffu && descriptorCount < CRIMSON_MAX_CLIP_DEPTH)
+            descriptorIndices[descriptorCount++] = state.descriptor;
     for (std::size_t i = first; i < instances_.size(); ++i) {
         auto& instance = instances_[i];
         const bool own = instance.clip[2] > instance.clip[0] && instance.clip[3] > instance.clip[1];
@@ -737,31 +949,94 @@ void GpuDrawBatch::ApplyClipState(std::size_t first) {
         instance.clip[1] = own ? (std::max)(instance.clip[1], clip.top) : clip.top;
         instance.clip[2] = own ? (std::min)(instance.clip[2], clip.right) : clip.right;
         instance.clip[3] = own ? (std::min)(instance.clip[3], clip.bottom) : clip.bottom;
+        instance.clipDescriptorCount = descriptorCount;
+        for (unsigned j = 0; j < descriptorCount; ++j) instance.clipDescriptorIndices[j] = descriptorIndices[j];
     }
 }
 
 bool GpuDrawBatch::Append(const CrimsonDrawCommand* commands, std::uint32_t count) {
     if (!commands || !count || count > CRIMSON_DRAW_MAX_COMMANDS) return acceptedAll_ = false;
     const size_t begin = instances_.size();
-    const size_t clipBegin = clipStates_.size();
+    const size_t operationBegin = layerOperations_.size();
+    const size_t pathVertexBegin = clipPathVertices_.size();
+    // 保存完整裁剪状态：失败回滚时必须恢复本次命令弹出的旧状态，单纯 resize 无法复原它们。
+    // Keep a full clip snapshot: rollback must restore prior states popped by this command batch, which resize alone cannot do.
+    const auto clipSnapshot = clipStates_;
+    const auto descriptorCount = clipDescriptors_.size();
+    const auto layerStackSnapshot = layerOperationStack_;
     for (std::uint32_t i = 0; i < count; ++i) {
         const auto& c = commands[i];
         if (!Valid(c) || instances_.size() >= MaxInstances) {
             instances_.resize(begin);
-            clipStates_.resize(clipBegin);
+            layerOperations_.resize(operationBegin);
+            layerOperationStack_ = layerStackSnapshot;
+            clipDescriptors_.resize(descriptorCount);
+            clipPathVertices_.resize(pathVertexBegin);
+            clipStates_ = clipSnapshot;
             return acceptedAll_ = false;
         }
         // 裁剪状态不产生实例，只改变其后的绘制；空栈上的弹出被忽略，与头文件说明一致。
         // The clip state produces no instance and only affects the drawing that follows; a pop on an empty stack is
         // ignored, as the header documents.
-        if (c.kind == CRIMSON_DRAW_STATE_CLIP) {
+        if (c.kind == CRIMSON_DRAW_STATE_CLIP || c.kind == CRIMSON_DRAW_STATE_CLIP_ELLIPSE ||
+            c.kind == CRIMSON_DRAW_STATE_CLIP_PATH) {
+            if (clipStates_.size() >= static_cast<std::size_t>(CRIMSON_MAX_CLIP_DEPTH)) {
+                instances_.resize(begin);
+                layerOperations_.resize(operationBegin);
+                layerOperationStack_ = layerStackSnapshot;
+                clipDescriptors_.resize(descriptorCount);
+                clipPathVertices_.resize(pathVertexBegin);
+                clipStates_ = clipSnapshot;
+                return acceptedAll_ = false;
+            }
             const Rect box{c.left, c.top, c.right, c.bottom};
-            if (clipStates_.empty()) {
-                clipStates_.push_back(box);
+            if (c.kind == CRIMSON_DRAW_STATE_CLIP_PATH) {
+                const auto pathDepth = std::count_if(clipStates_.begin(), clipStates_.end(),
+                    [](const ClipState& state) { return state.pathCount != 0; });
+                if (pathDepth >= static_cast<std::ptrdiff_t>(CRIMSON_MAX_CLIP_PATH_DEPTH) ||
+                    clipPathVertices_.size() + c.path_point_count > MaxClipPathVertices) {
+                    instances_.resize(begin);
+                    layerOperations_.resize(operationBegin);
+                    layerOperationStack_ = layerStackSnapshot;
+                    clipDescriptors_.resize(descriptorCount);
+                    clipPathVertices_.resize(pathVertexBegin);
+                    clipStates_ = clipSnapshot;
+                    return acceptedAll_ = false;
+                }
+                if (clipDescriptors_.size() >= CRIMSON_DRAW_MAX_COMMANDS) {
+                    instances_.resize(begin);
+                    layerOperations_.resize(operationBegin);
+                    layerOperationStack_ = layerStackSnapshot;
+                    clipDescriptors_.resize(descriptorCount);
+                    clipPathVertices_.resize(pathVertexBegin);
+                    clipStates_ = clipSnapshot;
+                    return acceptedAll_ = false;
+                }
+                const auto offset = static_cast<std::uint32_t>(clipPathVertices_.size());
+                clipPathVertices_.reserve(clipPathVertices_.size() + c.path_point_count);
+                for (std::uint32_t point = 0; point < c.path_point_count; ++point)
+                    clipPathVertices_.push_back({c.path_points[point].x, c.path_points[point].y});
+                ClipDescriptor descriptor{{box.left, box.top, box.right, box.bottom}, 2u, offset,
+                                          c.path_point_count, 0u};
+                const auto descriptorIndex = static_cast<std::uint32_t>(clipDescriptors_.size());
+                clipDescriptors_.push_back(descriptor);
+                clipStates_.push_back(ClipState{box, descriptorIndex, c.path_point_count});
+            } else if (c.kind == CRIMSON_DRAW_STATE_CLIP_ELLIPSE) {
+                if (clipDescriptors_.size() >= CRIMSON_DRAW_MAX_COMMANDS) {
+                    instances_.resize(begin);
+                    layerOperations_.resize(operationBegin);
+                    layerOperationStack_ = layerStackSnapshot;
+                    clipDescriptors_.resize(descriptorCount);
+                    clipPathVertices_.resize(pathVertexBegin);
+                    clipStates_ = clipSnapshot;
+                    return acceptedAll_ = false;
+                }
+                ClipDescriptor descriptor{{box.left, box.top, box.right, box.bottom}, 1u, 0u, 0u, 0u};
+                const auto descriptorIndex = static_cast<std::uint32_t>(clipDescriptors_.size());
+                clipDescriptors_.push_back(descriptor);
+                clipStates_.push_back(ClipState{box, descriptorIndex, 0u});
             } else {
-                const Rect& previous = clipStates_.back();
-                clipStates_.push_back(Rect{(std::max)(previous.left, box.left), (std::max)(previous.top, box.top),
-                                           (std::min)(previous.right, box.right), (std::min)(previous.bottom, box.bottom)});
+                clipStates_.push_back(ClipState{box});
             }
             continue;
         }
@@ -769,18 +1044,117 @@ bool GpuDrawBatch::Append(const CrimsonDrawCommand* commands, std::uint32_t coun
             if (!clipStates_.empty()) clipStates_.pop_back();
             continue;
         }
+        if (c.kind == CRIMSON_DRAW_LAYER_BEGIN) {
+            if (!c.paint || !c.paint->layer || layerOperationStack_.size() >= CRIMSON_MAX_LAYER_DEPTH) {
+                instances_.resize(begin);
+                layerOperations_.resize(operationBegin);
+                layerOperationStack_ = layerStackSnapshot;
+                clipDescriptors_.resize(descriptorCount);
+                clipPathVertices_.resize(pathVertexBegin);
+                clipStates_ = clipSnapshot;
+                return acceptedAll_ = false;
+            }
+            LayerOperation operation{};
+            operation.kind = CRIMSON_DRAW_LAYER_BEGIN;
+            operation.instanceIndex = static_cast<std::uint32_t>(instances_.size());
+            operation.layer = *c.paint->layer;
+            if (c.paint && CRIMSON_PAINT_HAS(c.paint, blend_mode))
+                operation.blend = static_cast<BlendMode>(c.paint->blend_mode);
+            if (operation.layer.filter_count) {
+                operation.filters.assign(operation.layer.filters,
+                    operation.layer.filters + operation.layer.filter_count);
+                operation.layer.filters = operation.filters.data();
+            } else {
+                operation.layer.filters = nullptr;
+            }
+            layerOperations_.push_back(std::move(operation));
+            layerOperationStack_.push_back(static_cast<std::uint32_t>(layerOperations_.size() - 1));
+            if (clipStates_.size() >= static_cast<std::size_t>(CRIMSON_MAX_CLIP_DEPTH)) {
+                instances_.resize(begin);
+                layerOperations_.resize(operationBegin);
+                layerOperationStack_ = layerStackSnapshot;
+                clipDescriptors_.resize(descriptorCount);
+                clipPathVertices_.resize(pathVertexBegin);
+                clipStates_ = clipSnapshot;
+                return acceptedAll_ = false;
+            }
+            const auto& effect = layerOperations_.back().layer;
+            Rect layerBounds{effect.left, effect.top, effect.right, effect.bottom};
+            if (!clipStates_.empty()) {
+                layerBounds.left = (std::max)(layerBounds.left, clipStates_.back().bounds.left);
+                layerBounds.top = (std::max)(layerBounds.top, clipStates_.back().bounds.top);
+                layerBounds.right = (std::min)(layerBounds.right, clipStates_.back().bounds.right);
+                layerBounds.bottom = (std::min)(layerBounds.bottom, clipStates_.back().bounds.bottom);
+            }
+            clipStates_.push_back(ClipState{layerBounds});
+            continue;
+        }
+        if (c.kind == CRIMSON_DRAW_LAYER_END) {
+            if (layerOperationStack_.empty()) {
+                instances_.resize(begin);
+                layerOperations_.resize(operationBegin);
+                layerOperationStack_ = layerStackSnapshot;
+                clipDescriptors_.resize(descriptorCount);
+                clipPathVertices_.resize(pathVertexBegin);
+                clipStates_ = clipSnapshot;
+                return acceptedAll_ = false;
+            }
+            LayerOperation operation{};
+            operation.kind = CRIMSON_DRAW_LAYER_END;
+            operation.instanceIndex = static_cast<std::uint32_t>(instances_.size());
+            const auto beginOperation = layerOperationStack_.back();
+            layerOperations_[beginOperation].endOperationIndex = static_cast<std::uint32_t>(layerOperations_.size());
+            layerOperations_[beginOperation].endInstanceIndex = operation.instanceIndex;
+            layerOperations_.push_back(std::move(operation));
+            layerOperationStack_.pop_back();
+            if (!clipStates_.empty()) clipStates_.pop_back();
+            continue;
+        }
         // 空裁剪把框内内容全部裁掉：命令本身合法，但没有像素落在框内，因此不产生实例。
         // An empty clip hides everything inside it: the command is valid but no pixel lands inside the box, so it
         // produces no instance.
-        if (!clipStates_.empty() && clipStates_.back().Empty()) continue;
+        if (!clipStates_.empty() && clipStates_.back().bounds.Empty()) continue;
         const size_t first = instances_.size();
         if (!(c.kind == CRIMSON_DRAW_FILL_RECT_GRADIENT ? AddGradient(c) :
               c.kind == CRIMSON_DRAW_BGRA ? AddImage(c) :
               c.kind == CRIMSON_DRAW_PATH_FILL || c.kind == CRIMSON_DRAW_PATH_STROKE ? AddPath(c) :
+              c.kind == CRIMSON_DRAW_MESH ? AddMesh(c) :
               c.kind <= CRIMSON_DRAW_TEXT_WIDE ? AddText(c) : AddShape(c))) {
             instances_.resize(begin);
-            clipStates_.resize(clipBegin);
+            layerOperations_.resize(operationBegin);
+            layerOperationStack_ = layerStackSnapshot;
+            clipDescriptors_.resize(descriptorCount);
+            clipPathVertices_.resize(pathVertexBegin);
+            clipStates_ = clipSnapshot;
             return acceptedAll_ = false;
+        }
+        // 混合模式作用于本条命令新发射的全部实例，旧 paint 结构缺少该字段时仍沿用常规覆盖。
+        // Apply the blend mode to every instance emitted by this command; an older paint block without the field keeps normal source-over.
+        if (c.paint && CRIMSON_PAINT_HAS(c.paint, blend_mode)) {
+            const float mode = float(c.paint->blend_mode);
+            for (size_t instance = first; instance < instances_.size(); ++instance)
+                instances_[instance].params[3] = mode;
+        }
+        if (c.kind != CRIMSON_DRAW_FILL_RECT_GRADIENT && c.paint &&
+            CRIMSON_PAINT_HAS(c.paint, gradient_enabled) && c.paint->gradient_enabled) {
+            const auto* paint = c.paint;
+            const auto channel = [](std::uint8_t value) { return float(value) / 255.0f; };
+            for (size_t index = first; index < instances_.size(); ++index) {
+                auto& instance = instances_[index];
+                instance.gradientEnabled = 1;
+                instance.gradientBounds[0] = c.left; instance.gradientBounds[1] = c.top;
+                instance.gradientBounds[2] = c.right; instance.gradientBounds[3] = c.bottom;
+                instance.gradientAxis = c.gradient_vertical;
+                instance.gradientTiling = float(paint->gradient_tiling);
+                instance.gradientScale = paint->gradient_repeat_scale;
+                instance.gradientOffset = paint->gradient_repeat_offset;
+                instance.uvBasis[0] = float(paint->gradient_mode);
+                instance.uvBasis[1] = std::remainder(paint->gradient_angle, 6.283185307f);
+                instance.color2[0] = channel(c.color_secondary.r);
+                instance.color2[1] = channel(c.color_secondary.g);
+                instance.color2[2] = channel(c.color_secondary.b);
+                instance.color2[3] = channel(c.color_secondary.a);
+            }
         }
         ApplyClipState(first);
     }
@@ -793,6 +1167,7 @@ bool GpuDrawBatch::Gradient(float left, float top, float right, float bottom,
         return acceptedAll_ = false;
     if (right <= left || bottom <= top) return true;
     if (instances_.size() >= MaxInstances) return acceptedAll_ = false;
+    const std::size_t first = instances_.size();
     Instance instance{{left, top, right, bottom},
         {start.r / 255.f, start.g / 255.f, start.b / 255.f, start.a / 255.f},
         {5.f, 0.f, vertical ? 1.f : 0.f, 0.f},
@@ -802,6 +1177,7 @@ bool GpuDrawBatch::Gradient(float left, float top, float right, float bottom,
     // does not change.
     instance.params[3] = float(static_cast<std::uint32_t>(blend_));
     instances_.push_back(instance);
+    ApplyClipState(first);
     return true;
 }
 
@@ -850,6 +1226,7 @@ bool GpuDrawBatch::UiQuad(std::uint64_t id, float left, float top, float right, 
     const auto found = images_.find(id);
     if (found == images_.end()) return false;
     if (instances_.size() >= MaxInstances) return acceptedAll_ = false;
+    const std::size_t first = instances_.size();
     const auto& region = found->second.region;
     const float u0 = (float(region.x) + (std::max)(0.0f, source.left)) / UiAtlasWidth;
     const float v0 = (float(region.y) + (std::max)(0.0f, source.top)) / UiAtlasHeight;
@@ -866,6 +1243,7 @@ bool GpuDrawBatch::UiQuad(std::uint64_t id, float left, float top, float right, 
     // does not change.
     instance.params[3] = float(static_cast<std::uint32_t>(blend_));
     instances_.push_back(instance);
+    ApplyClipState(first);
     return true;
 }
 
@@ -888,6 +1266,7 @@ bool GpuDrawBatch::UiQuadCorners(std::uint64_t id, const Point& topLeft, const P
     const float vx = bottomLeft.x - topLeft.x, vy = bottomLeft.y - topLeft.y;
     if (std::fabs(ux * vy - uy * vx) <= 1.0e-6f) return true;
     if (instances_.size() >= MaxInstances) return acceptedAll_ = false;
+    const std::size_t first = instances_.size();
     const auto& region = found->second.region;
     const float u0 = (float(region.x) + (std::max)(0.0f, source.left)) / UiAtlasWidth;
     const float v0 = (float(region.y) + (std::max)(0.0f, source.top)) / UiAtlasHeight;
@@ -911,6 +1290,7 @@ bool GpuDrawBatch::UiQuadCorners(std::uint64_t id, const Point& topLeft, const P
     // does not change.
     instance.params[3] = float(static_cast<std::uint32_t>(blend_));
     instances_.push_back(instance);
+    ApplyClipState(first);
     return true;
 }
 
@@ -920,6 +1300,7 @@ bool GpuDrawBatch::AddLayout(const TextLayout& layout, float originX, float orig
     if (!std::isfinite(scale) || scale <= 0.f || scale > 16.f) return false;
     const float size = layout.Size() * scale;
     if (!std::isfinite(size) || size < 1.f || size > 512.f) return false;
+    const std::size_t first = instances_.size();
     // 阴影与描边复用同一份排版，只改变偏移与颜色；描边按四向平移叠加。
     // Shadow and stroke reuse one layout and only change the offset and colour; the stroke layers four shifted copies.
     static constexpr float kShadow[1][2] = {{2.0f, 2.0f}};
@@ -966,14 +1347,16 @@ bool GpuDrawBatch::AddLayout(const TextLayout& layout, float originX, float orig
     // Decoration bits: 1 shadow, 2 stroke, 4 shadow only; drawn as shadow, stroke, body.
     const CrimsonColorRGBA shadow{24, 24, 24, color.a};
     if ((decoration & 1) && !emit(kShadow[0][0], kShadow[0][1], shadow)) return false;
-    if (decoration & 4) return true;
+    if (decoration & 4) { ApplyClipState(first); return true; }
     if (decoration & 2) {
         const CrimsonColorRGBA stroke{0, 0, 0, std::uint8_t(102)};
         for (const auto& offset : kStroke) {
             if (!emit(offset[0], offset[1], stroke)) return false;
         }
     }
-    return emit(0.0f, 0.0f, color);
+    if (!emit(0.0f, 0.0f, color)) return false;
+    ApplyClipState(first);
+    return true;
 }
 
 bool GpuDraw11::Initialize(ID3D11Device* device) {
@@ -985,16 +1368,32 @@ bool GpuDraw11::Initialize(ID3D11Device* device) {
     if (FAILED(device->CreateVertexShader(vertex->GetBufferPointer(), vertex->GetBufferSize(), nullptr, &ready.vs_)) ||
         FAILED(device->CreatePixelShader(pixel->GetBufferPointer(), pixel->GetBufferSize(), nullptr, &ready.ps_))) return false;
     D3D11_BUFFER_DESC buffer{};
-    buffer.ByteWidth = sizeof(GpuDrawBatch::Instance) * GpuDrawBatch::MaxInstances;
-    buffer.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-    buffer.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;
-    buffer.StructureByteStride = sizeof(GpuDrawBatch::Instance);
-    if (FAILED(device->CreateBuffer(&buffer, nullptr, &ready.instances_))) return false;
     D3D11_SHADER_RESOURCE_VIEW_DESC srv{};
     srv.Format = DXGI_FORMAT_UNKNOWN;
     srv.ViewDimension = D3D11_SRV_DIMENSION_BUFFER;
-    srv.Buffer.NumElements = GpuDrawBatch::MaxInstances;
-    if (FAILED(device->CreateShaderResourceView(ready.instances_.Get(), &srv, &ready.instancesSrv_))) return false;
+    D3D11_BUFFER_DESC structured{};
+    structured.ByteWidth = sizeof(GpuDrawBatch::ClipDescriptor) * CRIMSON_DRAW_MAX_COMMANDS;
+    structured.Usage = D3D11_USAGE_DYNAMIC;
+    structured.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    structured.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+    structured.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;
+    structured.StructureByteStride = sizeof(GpuDrawBatch::ClipDescriptor);
+    if (FAILED(device->CreateBuffer(&structured, nullptr, &ready.clipDescriptors_))) return false;
+    srv = {};
+    srv.Format = DXGI_FORMAT_UNKNOWN;
+    srv.ViewDimension = D3D11_SRV_DIMENSION_BUFFER;
+    srv.Buffer.NumElements = CRIMSON_DRAW_MAX_COMMANDS;
+    if (FAILED(device->CreateShaderResourceView(ready.clipDescriptors_.Get(), &srv,
+                                                &ready.clipDescriptorsSrv_))) return false;
+    structured.ByteWidth = sizeof(Point) * GpuDrawBatch::MaxClipPathVertices;
+    structured.StructureByteStride = sizeof(Point);
+    if (FAILED(device->CreateBuffer(&structured, nullptr, &ready.clipPathVertices_))) return false;
+    srv = {};
+    srv.Format = DXGI_FORMAT_UNKNOWN;
+    srv.ViewDimension = D3D11_SRV_DIMENSION_BUFFER;
+    srv.Buffer.NumElements = GpuDrawBatch::MaxClipPathVertices;
+    if (FAILED(device->CreateShaderResourceView(ready.clipPathVertices_.Get(), &srv,
+                                                &ready.clipPathVerticesSrv_))) return false;
     buffer = {};
     buffer.ByteWidth = 16;
     buffer.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
@@ -1005,10 +1404,10 @@ bool GpuDraw11::Initialize(ID3D11Device* device) {
     sampler.ComparisonFunc = D3D11_COMPARISON_ALWAYS;
     sampler.MaxLOD = D3D11_FLOAT32_MAX;
     if (FAILED(device->CreateSamplerState(&sampler, &ready.sampler_))) return false;
-    // 七种混合模式：颜色与 alpha 使用同一组运算，全部按预乘 alpha 计算。
+    // 十五种混合模式：颜色与 alpha 使用同一组运算，全部按预乘 alpha 计算。
     // 加色刻意让 alpha 也相加，发光才会在透明目标上留下痕迹；
     // 挖孔、模板与模板内绘制把源项置零或改用目标 alpha，因此不需要读取目标的着色器分支。
-    // Seven blend modes with colour and alpha sharing one op, all on premultiplied alpha. Add deliberately
+    // Fifteen blend modes with colour and alpha sharing one op, all on premultiplied alpha. Add deliberately
     // accumulates alpha too so a glow leaves a trace on a transparent target, while the cut-out, stencil and
     // draw-inside-stencil modes zero the source term or switch to destination alpha, so no shader branch has
     // to read the destination.
@@ -1022,7 +1421,15 @@ bool GpuDraw11::Initialize(ID3D11Device* device) {
         {D3D11_BLEND_ONE, D3D11_BLEND_ONE, D3D11_BLEND_ONE, D3D11_BLEND_ONE},
         {D3D11_BLEND_ZERO, D3D11_BLEND_INV_SRC_ALPHA, D3D11_BLEND_ZERO, D3D11_BLEND_INV_SRC_ALPHA},
         {D3D11_BLEND_ZERO, D3D11_BLEND_SRC_ALPHA, D3D11_BLEND_ZERO, D3D11_BLEND_SRC_ALPHA},
-        {D3D11_BLEND_DEST_ALPHA, D3D11_BLEND_ZERO, D3D11_BLEND_DEST_ALPHA, D3D11_BLEND_ZERO}};
+        {D3D11_BLEND_DEST_ALPHA, D3D11_BLEND_ZERO, D3D11_BLEND_DEST_ALPHA, D3D11_BLEND_ZERO},
+        {D3D11_BLEND_ZERO, D3D11_BLEND_ZERO, D3D11_BLEND_ZERO, D3D11_BLEND_ZERO},
+        {D3D11_BLEND_ONE, D3D11_BLEND_ZERO, D3D11_BLEND_ONE, D3D11_BLEND_ZERO},
+        {D3D11_BLEND_ZERO, D3D11_BLEND_ONE, D3D11_BLEND_ZERO, D3D11_BLEND_ONE},
+        {D3D11_BLEND_INV_DEST_ALPHA, D3D11_BLEND_ONE, D3D11_BLEND_INV_DEST_ALPHA, D3D11_BLEND_ONE},
+        {D3D11_BLEND_INV_DEST_ALPHA, D3D11_BLEND_ZERO, D3D11_BLEND_INV_DEST_ALPHA, D3D11_BLEND_ZERO},
+        {D3D11_BLEND_DEST_ALPHA, D3D11_BLEND_INV_SRC_ALPHA, D3D11_BLEND_DEST_ALPHA, D3D11_BLEND_INV_SRC_ALPHA},
+        {D3D11_BLEND_INV_DEST_ALPHA, D3D11_BLEND_SRC_ALPHA, D3D11_BLEND_INV_DEST_ALPHA, D3D11_BLEND_SRC_ALPHA},
+        {D3D11_BLEND_INV_DEST_ALPHA, D3D11_BLEND_INV_SRC_ALPHA, D3D11_BLEND_INV_DEST_ALPHA, D3D11_BLEND_INV_SRC_ALPHA}};
     for (unsigned i = 0; i < kBlendModeCount; ++i) {
         D3D11_BLEND_DESC blend{};
         blend.RenderTarget[0] = {TRUE, kModes[i].source, kModes[i].destination, D3D11_BLEND_OP_ADD,
@@ -1071,6 +1478,34 @@ bool GpuDraw11::EnsureUiAtlas() {
     return true;
 }
 
+bool GpuDraw11::EnsureLayerTarget(unsigned depth, unsigned width, unsigned height, DXGI_FORMAT format) {
+    if (depth >= CRIMSON_MAX_LAYER_DEPTH || !width || !height) return false;
+    if (format == DXGI_FORMAT_UNKNOWN) format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    if (layerTargets_.size() < CRIMSON_MAX_LAYER_DEPTH) layerTargets_.resize(CRIMSON_MAX_LAYER_DEPTH);
+    auto& target = layerTargets_[depth];
+    if (target.texture && target.width == width && target.height == height && target.format == format) return true;
+    target = {};
+    D3D11_TEXTURE2D_DESC desc{};
+    desc.Width = width;
+    desc.Height = height;
+    desc.MipLevels = 1;
+    desc.ArraySize = 1;
+    desc.Format = format;
+    desc.SampleDesc.Count = 1;
+    desc.Usage = D3D11_USAGE_DEFAULT;
+    desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+    if (FAILED(device_->CreateTexture2D(&desc, nullptr, &target.texture)) ||
+        FAILED(device_->CreateRenderTargetView(target.texture.Get(), nullptr, &target.rtv)) ||
+        FAILED(device_->CreateShaderResourceView(target.texture.Get(), nullptr, &target.srv))) {
+        target = {};
+        return false;
+    }
+    target.width = width;
+    target.height = height;
+    target.format = format;
+    return true;
+}
+
 bool GpuDraw11::Record(ID3D11DeviceContext* context, ID3D11RenderTargetView* target,
                        unsigned width, unsigned height, const GpuDrawBatch& batch, float sdrWhiteNits) {
     if (!Ready() || !context || !target || !width || !height || !batch.AcceptedAll()) return false;
@@ -1078,14 +1513,49 @@ bool GpuDraw11::Record(ID3D11DeviceContext* context, ID3D11RenderTargetView* tar
     const unsigned glyphRows = batch.GlyphRows();
     const unsigned imageStart = batch.ImageFirstRow();
     const bool useAtlas = glyphRows || imageStart < GpuDrawBatch::AtlasHeight;
+    if (!batch.ClipDescriptors().empty()) {
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        if (FAILED(context->Map(clipDescriptors_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) return false;
+        std::memcpy(mapped.pData, batch.ClipDescriptors().data(),
+                    batch.ClipDescriptors().size() * sizeof(GpuDrawBatch::ClipDescriptor));
+        context->Unmap(clipDescriptors_.Get(), 0);
+    }
+    if (!batch.ClipPathVertices().empty()) {
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        if (FAILED(context->Map(clipPathVertices_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) return false;
+        std::memcpy(mapped.pData, batch.ClipPathVertices().data(),
+                    batch.ClipPathVertices().size() * sizeof(Point));
+        context->Unmap(clipPathVertices_.Get(), 0);
+    }
     if (useAtlas && !EnsureAtlas()) return false;
     // 界面图集常驻：纹理按需创建，内容仅在版本变化时整体重传。
     // The UI atlas is resident: the texture is created on demand and content is re-sent only on a revision change.
     const bool useUiAtlas = !batch.UiAtlas().empty();
     if (useUiAtlas && !EnsureUiAtlas()) return false;
-    const D3D11_BOX bufferRange{0, 0, 0,
-        static_cast<UINT>(batch.Instances().size() * sizeof(GpuDrawBatch::Instance)), 1, 1};
-    context->UpdateSubresource(instances_.Get(), 0, &bufferRange, batch.Instances().data(), 0, 0);
+    const auto& operations = batch.LayerOperations();
+    D3D11_RENDER_TARGET_VIEW_DESC targetView{};
+    target->GetDesc(&targetView);
+    const DXGI_FORMAT layerFormat = targetView.Format;
+    std::vector<GpuDrawBatch::Instance> geometry = batch.Instances();
+    std::vector<unsigned> compositeInstances(operations.size(), 0xffffffffu);
+    for (unsigned index = 0; index < operations.size(); ++index) {
+        const auto& operation = operations[index];
+        if (operation.kind != CRIMSON_DRAW_LAYER_BEGIN) continue;
+        if (geometry.size() >= GpuDrawBatch::MaxInstances) return false;
+        GpuDrawBatch::Instance composite{};
+        composite.bounds[0] = (std::max)(0.0f, operation.layer.left);
+        composite.bounds[1] = (std::max)(0.0f, operation.layer.top);
+        composite.bounds[2] = (std::min)(float(width), operation.layer.right);
+        composite.bounds[3] = (std::min)(float(height), operation.layer.bottom);
+        composite.color[0] = composite.color[1] = composite.color[2] = 1.0f;
+        composite.color[3] = operation.layer.opacity;
+        composite.params[0] = 6.0f;
+        composite.params[3] = static_cast<float>(operation.blend);
+        composite.texture[0] = composite.texture[1] = 0.0f;
+        composite.texture[2] = composite.texture[3] = 1.0f;
+        compositeInstances[index] = static_cast<unsigned>(geometry.size());
+        geometry.push_back(composite);
+    }
     const bool uploadImages = imageStart < GpuDrawBatch::AtlasHeight;
     const bool uploadGlyphs = glyphRows && (uploadedGlyphRevision_ != batch.GlyphRevision() || glyphRows > uploadedGlyphRows_);
     if (uploadImages || uploadGlyphs) {
@@ -1109,10 +1579,8 @@ bool GpuDraw11::Record(ID3D11DeviceContext* context, ID3D11RenderTargetView* tar
     const float constants[]{float(width), float(height), sdrWhiteNits, 0.f};
     context->UpdateSubresource(constants_.Get(), 0, nullptr, constants, 0, 0);
     auto* constantsBuffer = constants_.Get();
-    auto* instances = instancesSrv_.Get();
     auto* sampler = sampler_.Get();
     auto* uiAtlas = uiAtlasSrv_.Get();
-    ID3D11ShaderResourceView* resources[]{instances, atlasSrv_.Get(), uiAtlas};
     const D3D11_VIEWPORT viewport{0, 0, float(width), float(height), 0, 1};
     context->RSSetViewports(1, &viewport);
     context->RSSetState(raster_.Get());
@@ -1122,32 +1590,83 @@ bool GpuDraw11::Record(ID3D11DeviceContext* context, ID3D11RenderTargetView* tar
     context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     context->VSSetShader(vs_.Get(), nullptr, 0);
     context->VSSetConstantBuffers(0, 1, &constantsBuffer);
-    context->VSSetShaderResources(0, 1, &instances);
     context->PSSetShader(ps_.Get(), nullptr, 0);
     context->PSSetConstantBuffers(0, 1, &constantsBuffer);
     // t2 只在界面图集存在时绑定，其余路径保持原来的两张资源。
     // Bind t2 only when the UI atlas exists; the other paths keep the original two resources.
-    context->PSSetShaderResources(0, uiAtlas ? 3 : 2, resources);
     context->PSSetSamplers(0, 1, &sampler);
-    // 按混合模式分组提交：相邻实例默认同模式，因此一段连续界面仍然只占一次绘制调用，
-    // 每次模式变化只多一次调用；起始实例位置让每段直接落在自己的实例上。
-    // Submit in blend groups: adjacent instances share a mode by default, so a continuous stretch of UI still
-    // costs one draw call and each mode change costs exactly one more; the start instance location makes every
-    // group read its own instances.
-    const auto& geometry = batch.Instances();
-    unsigned first = 0;
-    while (first < geometry.size()) {
-        const unsigned mode = static_cast<unsigned>(geometry[first].params[3]);
-        unsigned count = 1;
-        while (first + count < geometry.size() &&
-               static_cast<unsigned>(geometry[first + count].params[3]) == mode) ++count;
-        context->OMSetBlendState(blends_[mode < kBlendModeCount ? mode : 0].Get(), nullptr, UINT_MAX);
-        context->DrawInstanced(6, static_cast<UINT>(count), 0, first);
-        first += count;
-    }
-    ID3D11ShaderResourceView* empty[3]{};
+    std::size_t drawUploadCursor = 0;
+    const auto drawRange = [&](unsigned first, unsigned last, ID3D11RenderTargetView* destination,
+                               ID3D11ShaderResourceView* texture) -> bool {
+        if (last <= first) return true;
+        context->OMSetRenderTargets(1, &destination, nullptr);
+        ID3D11ShaderResourceView* drawResources[]{nullptr, atlasSrv_.Get(), texture,
+                                                 clipDescriptorsSrv_.Get(), clipPathVerticesSrv_.Get()};
+        while (first < last) {
+            const unsigned mode = static_cast<unsigned>(geometry[first].params[3]);
+            unsigned count = 1;
+            while (first + count < last &&
+                   static_cast<unsigned>(geometry[first + count].params[3]) == mode) ++count;
+            if (drawUploadCursor == drawUploads_.size()) drawUploads_.emplace_back();
+            auto& upload = drawUploads_[drawUploadCursor++];
+            if (upload.capacity < count) {
+                upload = {};
+                D3D11_BUFFER_DESC uploadDesc{};
+                uploadDesc.ByteWidth = sizeof(GpuDrawBatch::Instance) * count;
+                uploadDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+                uploadDesc.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;
+                uploadDesc.StructureByteStride = sizeof(GpuDrawBatch::Instance);
+                D3D11_SHADER_RESOURCE_VIEW_DESC uploadView{};
+                uploadView.Format = DXGI_FORMAT_UNKNOWN;
+                uploadView.ViewDimension = D3D11_SRV_DIMENSION_BUFFER;
+                uploadView.Buffer.NumElements = count;
+                if (FAILED(device_->CreateBuffer(&uploadDesc, nullptr, &upload.buffer)) ||
+                    FAILED(device_->CreateShaderResourceView(upload.buffer.Get(), &uploadView, &upload.view))) return false;
+                upload.capacity = count;
+            }
+            const D3D11_BOX uploadRange{0, 0, 0,
+                static_cast<UINT>(std::size_t(count) * sizeof(GpuDrawBatch::Instance)), 1, 1};
+            context->UpdateSubresource(upload.buffer.Get(), 0, &uploadRange, geometry.data() + first, 0, 0);
+            ID3D11ShaderResourceView* localInstances = upload.view.Get();
+            context->VSSetShaderResources(0, 1, &localInstances);
+            drawResources[0] = localInstances;
+            context->PSSetShaderResources(0, 5, drawResources);
+            context->OMSetBlendState(blends_[mode < kBlendModeCount ? mode : 0].Get(), nullptr, UINT_MAX);
+            context->DrawInstanced(6, count, 0, 0);
+            first += count;
+        }
+        return true;
+    };
+    std::function<bool(unsigned, unsigned, unsigned, unsigned, ID3D11RenderTargetView*, unsigned)> renderSegment;
+    renderSegment = [&](unsigned opFirst, unsigned opLast, unsigned instanceFirst, unsigned instanceLast,
+                        ID3D11RenderTargetView* destination, unsigned depth) {
+        unsigned cursor = instanceFirst;
+        unsigned op = opFirst;
+        while (op < opLast) {
+            const auto& layer = operations[op];
+            if (layer.kind != CRIMSON_DRAW_LAYER_BEGIN || layer.endOperationIndex >= opLast ||
+                layer.endOperationIndex <= op) return false;
+            if (!drawRange(cursor, layer.instanceIndex, destination, useUiAtlas ? uiAtlasSrv_.Get() : nullptr)) return false;
+            if (layer.layer.filter_count || layer.layer.include_game_frame ||
+                !EnsureLayerTarget(depth, width, height, layerFormat)) return false;
+            const float clear[4]{};
+            auto offscreenRtv = layerTargets_[depth].rtv;
+            context->ClearRenderTargetView(offscreenRtv.Get(), clear);
+            if (!renderSegment(op + 1, layer.endOperationIndex, layer.instanceIndex,
+                               layer.endInstanceIndex, offscreenRtv.Get(), depth + 1)) return false;
+            const unsigned composite = compositeInstances[op];
+            if (!drawRange(composite, composite + 1, destination, layerTargets_[depth].srv.Get())) return false;
+            cursor = layer.endInstanceIndex;
+            op = layer.endOperationIndex + 1;
+        }
+        if (!drawRange(cursor, instanceLast, destination, useUiAtlas ? uiAtlasSrv_.Get() : nullptr)) return false;
+        return true;
+    };
+    if (!renderSegment(0, static_cast<unsigned>(operations.size()), 0,
+                       static_cast<unsigned>(batch.Instances().size()), target, 0)) return false;
+    ID3D11ShaderResourceView* empty[5]{};
     context->VSSetShaderResources(0, 1, empty);
-    context->PSSetShaderResources(0, 3, empty);
+    context->PSSetShaderResources(0, 5, empty);
     return true;
 }
 
@@ -1159,7 +1678,8 @@ bool GpuDraw12::Initialize(ID3D12Device* device, DXGI_FORMAT format, unsigned sl
     // 第四个根参数暴露 t2，让像素着色器采样常驻界面图集。
     // The fourth root parameter exposes t2 so the pixel shader can sample the resident UI atlas.
     D3D12_DESCRIPTOR_RANGE uiRange{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 2, 0, 0};
-    D3D12_ROOT_PARAMETER params[4]{};
+    D3D12_DESCRIPTOR_RANGE clipRange{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 2, 3, 0, 0};
+    D3D12_ROOT_PARAMETER params[5]{};
     params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
     params[0].Descriptor = {0, 0};
     params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
@@ -1170,6 +1690,9 @@ bool GpuDraw12::Initialize(ID3D12Device* device, DXGI_FORMAT format, unsigned sl
     params[3].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
     params[3].DescriptorTable = {1, &uiRange};
     params[3].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+    params[4].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    params[4].DescriptorTable = {1, &clipRange};
+    params[4].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
     D3D12_STATIC_SAMPLER_DESC sampler{};
     sampler.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
     sampler.AddressU = sampler.AddressV = sampler.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
@@ -1177,11 +1700,12 @@ bool GpuDraw12::Initialize(ID3D12Device* device, DXGI_FORMAT format, unsigned sl
     sampler.ComparisonFunc = D3D12_COMPARISON_FUNC_ALWAYS;
     sampler.MaxLOD = D3D12_FLOAT32_MAX;
     sampler.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
-    const D3D12_ROOT_SIGNATURE_DESC rootDesc{4, params, 1, &sampler, D3D12_ROOT_SIGNATURE_FLAG_NONE};
+    const D3D12_ROOT_SIGNATURE_DESC rootDesc{5, params, 1, &sampler, D3D12_ROOT_SIGNATURE_FLAG_NONE};
     if (FAILED(D3D12SerializeRootSignature(&rootDesc, D3D_ROOT_SIGNATURE_VERSION_1, &signature, nullptr))) return false;
 
     GpuDraw12 ready;
     ready.device_ = device;
+    ready.targetFormat_ = format;
     if (FAILED(device->CreateRootSignature(0, signature->GetBufferPointer(), signature->GetBufferSize(),
                                           IID_PPV_ARGS(&ready.root_)))) return false;
     D3D12_GRAPHICS_PIPELINE_STATE_DESC state{};
@@ -1200,9 +1724,8 @@ bool GpuDraw12::Initialize(ID3D12Device* device, DXGI_FORMAT format, unsigned sl
     state.NumRenderTargets = 1;
     state.RTVFormats[0] = format;
     state.SampleDesc.Count = 1;
-    // 七种混合模式与 D3D11 的因子表逐项一致，因此两个后端产出同样的像素。
-    // Seven blend modes matching the D3D11 factor table entry for entry, so both backends produce the same
-    // pixels.
+    // 十五种混合模式与 D3D11 的因子表逐项一致，因此两个后端产出同样的像素。
+    // All fifteen blend modes match the D3D11 factor table entry for entry, so both backends produce the same pixels.
     struct BlendFactors {
         D3D12_BLEND source, destination, sourceAlpha, destinationAlpha;
     };
@@ -1213,7 +1736,15 @@ bool GpuDraw12::Initialize(ID3D12Device* device, DXGI_FORMAT format, unsigned sl
         {D3D12_BLEND_ONE, D3D12_BLEND_ONE, D3D12_BLEND_ONE, D3D12_BLEND_ONE},
         {D3D12_BLEND_ZERO, D3D12_BLEND_INV_SRC_ALPHA, D3D12_BLEND_ZERO, D3D12_BLEND_INV_SRC_ALPHA},
         {D3D12_BLEND_ZERO, D3D12_BLEND_SRC_ALPHA, D3D12_BLEND_ZERO, D3D12_BLEND_SRC_ALPHA},
-        {D3D12_BLEND_DEST_ALPHA, D3D12_BLEND_ZERO, D3D12_BLEND_DEST_ALPHA, D3D12_BLEND_ZERO}};
+        {D3D12_BLEND_DEST_ALPHA, D3D12_BLEND_ZERO, D3D12_BLEND_DEST_ALPHA, D3D12_BLEND_ZERO},
+        {D3D12_BLEND_ZERO, D3D12_BLEND_ZERO, D3D12_BLEND_ZERO, D3D12_BLEND_ZERO},
+        {D3D12_BLEND_ONE, D3D12_BLEND_ZERO, D3D12_BLEND_ONE, D3D12_BLEND_ZERO},
+        {D3D12_BLEND_ZERO, D3D12_BLEND_ONE, D3D12_BLEND_ZERO, D3D12_BLEND_ONE},
+        {D3D12_BLEND_INV_DEST_ALPHA, D3D12_BLEND_ONE, D3D12_BLEND_INV_DEST_ALPHA, D3D12_BLEND_ONE},
+        {D3D12_BLEND_INV_DEST_ALPHA, D3D12_BLEND_ZERO, D3D12_BLEND_INV_DEST_ALPHA, D3D12_BLEND_ZERO},
+        {D3D12_BLEND_DEST_ALPHA, D3D12_BLEND_INV_SRC_ALPHA, D3D12_BLEND_DEST_ALPHA, D3D12_BLEND_INV_SRC_ALPHA},
+        {D3D12_BLEND_INV_DEST_ALPHA, D3D12_BLEND_SRC_ALPHA, D3D12_BLEND_INV_DEST_ALPHA, D3D12_BLEND_SRC_ALPHA},
+        {D3D12_BLEND_INV_DEST_ALPHA, D3D12_BLEND_INV_SRC_ALPHA, D3D12_BLEND_INV_DEST_ALPHA, D3D12_BLEND_INV_SRC_ALPHA}};
     for (unsigned i = 0; i < kBlendModeCount; ++i) {
         state.BlendState.RenderTarget[0] = {TRUE, FALSE, kModes[i].source, kModes[i].destination,
             D3D12_BLEND_OP_ADD, kModes[i].sourceAlpha, kModes[i].destinationAlpha, D3D12_BLEND_OP_ADD,
@@ -1221,12 +1752,17 @@ bool GpuDraw12::Initialize(ID3D12Device* device, DXGI_FORMAT format, unsigned sl
         if (FAILED(device->CreateGraphicsPipelineState(&state, IID_PPV_ARGS(&ready.blendPipelines_[i]))))
             return false;
     }
-    // 描述符堆比帧槽多一格，最后一格固定为共享界面图集。
-    // The descriptor heap has one entry more than the frame slots; the last one holds the shared UI atlas.
-    const D3D12_DESCRIPTOR_HEAP_DESC desc{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, slots + 1,
+    // 图层资源视图按帧槽与嵌套深度隔离，避免在仍被 GPU 使用的帧槽之间覆盖描述符。
+    // Layer SRVs are isolated by frame slot and nesting depth so descriptors are not overwritten while a slot is in flight.
+    const D3D12_DESCRIPTOR_HEAP_DESC desc{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                                         slots * 3 + 1 + slots * CRIMSON_MAX_LAYER_DEPTH,
                                          D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
     if (FAILED(device->CreateDescriptorHeap(&desc, IID_PPV_ARGS(&ready.descriptors_)))) return false;
     ready.descriptorSize_ = device->GetDescriptorHandleIncrementSize(desc.Type);
+    const D3D12_DESCRIPTOR_HEAP_DESC rtvDesc{D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+                                             slots * CRIMSON_MAX_LAYER_DEPTH,
+                                             D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0};
+    if (FAILED(device->CreateDescriptorHeap(&rtvDesc, IID_PPV_ARGS(&ready.layerRtvs_)))) return false;
     ready.frames_.resize(slots);
     *this = std::move(ready);
     return true;
@@ -1237,6 +1773,12 @@ bool GpuDraw12::EnsureFrame(Frame& frame, unsigned slot, bool useAtlas) {
                                    frame.instances.GetAddressOf())) return false;
     if (useAtlas && !frame.upload &&
         !Buffer(device_.Get(), size_t(kAtlasPitch) * GpuDrawBatch::AtlasHeight, frame.upload.GetAddressOf())) return false;
+    if (!frame.clipDescriptors &&
+        !Buffer(device_.Get(), sizeof(GpuDrawBatch::ClipDescriptor) * CRIMSON_DRAW_MAX_COMMANDS,
+                frame.clipDescriptors.GetAddressOf())) return false;
+    if (!frame.clipPathVertices &&
+        !Buffer(device_.Get(), sizeof(Point), frame.clipPathVertices.GetAddressOf())) return false;
+    if (!frame.clipPathCapacity) frame.clipPathCapacity = 1;
     // 图集纹理常驻：即使本帧只有渐变或纯色实例，描述符也必须指向有效资源。
     // Keep the atlas resident: the descriptor must reference a live resource even on gradient-only frames.
     if (!frame.atlas) {
@@ -1254,13 +1796,67 @@ bool GpuDraw12::EnsureFrame(Frame& frame, unsigned slot, bool useAtlas) {
             D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&frame.atlas)))) return false;
     }
     auto handle = descriptors_->GetCPUDescriptorHandleForHeapStart();
-    handle.ptr += slot * size_t(descriptorSize_);
+    handle.ptr += slot * 3 * size_t(descriptorSize_);
     D3D12_SHADER_RESOURCE_VIEW_DESC view{};
     view.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
     view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
     view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
     view.Texture2D.MipLevels = 1;
     device_->CreateShaderResourceView(frame.atlas.Get(), &view, handle);
+    D3D12_SHADER_RESOURCE_VIEW_DESC structuredView{};
+    structuredView.Format = DXGI_FORMAT_UNKNOWN;
+    structuredView.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+    structuredView.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    structuredView.Buffer.NumElements = CRIMSON_DRAW_MAX_COMMANDS;
+    structuredView.Buffer.StructureByteStride = sizeof(GpuDrawBatch::ClipDescriptor);
+    auto clipHandle = descriptors_->GetCPUDescriptorHandleForHeapStart();
+    clipHandle.ptr += (slot * 3 + 1) * size_t(descriptorSize_);
+    device_->CreateShaderResourceView(frame.clipDescriptors.Get(), &structuredView, clipHandle);
+    structuredView.Buffer.NumElements = frame.clipPathCapacity;
+    structuredView.Buffer.StructureByteStride = sizeof(Point);
+    clipHandle.ptr += size_t(descriptorSize_);
+    device_->CreateShaderResourceView(frame.clipPathVertices.Get(), &structuredView, clipHandle);
+    return true;
+}
+
+bool GpuDraw12::EnsureLayerTarget(Frame& frame, unsigned slot, unsigned depth, unsigned width, unsigned height) {
+    if (slot >= frames_.size() || depth >= CRIMSON_MAX_LAYER_DEPTH || !width || !height) return false;
+    if (frame.layerTargets.size() < CRIMSON_MAX_LAYER_DEPTH) frame.layerTargets.resize(CRIMSON_MAX_LAYER_DEPTH);
+    auto& target = frame.layerTargets[depth];
+    if (!target.texture || target.width != width || target.height != height) {
+        target = {};
+        D3D12_HEAP_PROPERTIES heap{};
+        heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+        heap.CreationNodeMask = heap.VisibleNodeMask = 1;
+        D3D12_RESOURCE_DESC desc{};
+        desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        desc.Width = width;
+        desc.Height = height;
+        desc.DepthOrArraySize = 1;
+        desc.MipLevels = 1;
+        desc.Format = targetFormat_;
+        desc.SampleDesc.Count = 1;
+        desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+        desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+        const D3D12_CLEAR_VALUE clear{targetFormat_, {0, 0, 0, 0}};
+        if (FAILED(device_->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+            D3D12_RESOURCE_STATE_RENDER_TARGET, &clear, IID_PPV_ARGS(&target.texture)))) return false;
+        target.width = width;
+        target.height = height;
+        target.state = D3D12_RESOURCE_STATE_RENDER_TARGET;
+        auto srv = descriptors_->GetCPUDescriptorHandleForHeapStart();
+        srv.ptr += (frames_.size() * 3 + 1 + slot * CRIMSON_MAX_LAYER_DEPTH + depth) * size_t(descriptorSize_);
+        D3D12_SHADER_RESOURCE_VIEW_DESC view{};
+        view.Format = targetFormat_;
+        view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        view.Texture2D.MipLevels = 1;
+        device_->CreateShaderResourceView(target.texture.Get(), &view, srv);
+        auto rtv = layerRtvs_->GetCPUDescriptorHandleForHeapStart();
+        rtv.ptr += (slot * CRIMSON_MAX_LAYER_DEPTH + depth) *
+            size_t(device_->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV));
+        device_->CreateRenderTargetView(target.texture.Get(), nullptr, rtv);
+    }
     return true;
 }
 
@@ -1287,7 +1883,7 @@ bool GpuDraw12::EnsureUiAtlas(ID3D12GraphicsCommandList* list, const GpuDrawBatc
         // 描述符写在帧槽之后，帧槽索引因此保持不变。
         // The descriptor sits after the frame slots, so their indices stay unchanged.
         auto handle = descriptors_->GetCPUDescriptorHandleForHeapStart();
-        handle.ptr += frames_.size() * size_t(descriptorSize_);
+        handle.ptr += frames_.size() * 3 * size_t(descriptorSize_);
         D3D12_SHADER_RESOURCE_VIEW_DESC view{};
         view.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
         view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
@@ -1324,20 +1920,73 @@ bool GpuDraw12::Record(ID3D12GraphicsCommandList* list, unsigned slot, D3D12_CPU
     if (!Ready() || !list || slot >= frames_.size() || !width || !height || !batch.AcceptedAll()) return false;
     if (batch.Instances().empty()) return true;
     auto& frame = frames_[slot];
+    const auto& operations = batch.LayerOperations();
+    std::vector<GpuDrawBatch::Instance> geometry = batch.Instances();
+    std::vector<unsigned> compositeInstances(operations.size(), 0xffffffffu);
+    for (unsigned index = 0; index < operations.size(); ++index) {
+        const auto& operation = operations[index];
+        if (operation.kind != CRIMSON_DRAW_LAYER_BEGIN) continue;
+        if (geometry.size() >= GpuDrawBatch::MaxInstances) return false;
+        GpuDrawBatch::Instance composite{};
+        composite.bounds[0] = (std::max)(0.0f, operation.layer.left);
+        composite.bounds[1] = (std::max)(0.0f, operation.layer.top);
+        composite.bounds[2] = (std::min)(float(width), operation.layer.right);
+        composite.bounds[3] = (std::min)(float(height), operation.layer.bottom);
+        composite.color[0] = composite.color[1] = composite.color[2] = 1.0f;
+        composite.color[3] = operation.layer.opacity;
+        composite.params[0] = 6.0f;
+        composite.params[3] = static_cast<float>(operation.blend);
+        composite.texture[0] = composite.texture[1] = 0.0f;
+        composite.texture[2] = composite.texture[3] = 1.0f;
+        compositeInstances[index] = static_cast<unsigned>(geometry.size());
+        geometry.push_back(composite);
+    }
     const unsigned glyphRows = batch.GlyphRows();
     const unsigned imageStart = batch.ImageFirstRow();
     const bool useAtlas = glyphRows || imageStart < GpuDrawBatch::AtlasHeight;
     if (!EnsureFrame(frame, slot, useAtlas)) return false;
+    if (batch.ClipPathVertices().size() > frame.clipPathCapacity) {
+        unsigned capacity = frame.clipPathCapacity;
+        while (capacity < batch.ClipPathVertices().size())
+            capacity = (std::min)(GpuDrawBatch::MaxClipPathVertices, capacity * 2u);
+        Microsoft::WRL::ComPtr<ID3D12Resource> grown;
+        if (!Buffer(device_.Get(), size_t(sizeof(Point)) * capacity, grown.GetAddressOf())) return false;
+        frame.clipPathVertices = std::move(grown);
+        frame.clipPathCapacity = capacity;
+        D3D12_SHADER_RESOURCE_VIEW_DESC view{};
+        view.Format = DXGI_FORMAT_UNKNOWN;
+        view.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+        view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        view.Buffer.NumElements = frame.clipPathCapacity;
+        view.Buffer.StructureByteStride = sizeof(Point);
+        auto handle = descriptors_->GetCPUDescriptorHandleForHeapStart();
+        handle.ptr += (slot * 3 + 2) * size_t(descriptorSize_);
+        device_->CreateShaderResourceView(frame.clipPathVertices.Get(), &view, handle);
+    }
     // 共享界面图集在所有帧槽之间复用，仅在本批次的界面内容变化时重传。
     // The shared UI atlas is reused by every frame slot and only re-sent when this batch's UI content changes.
     if (!batch.UiAtlas().empty() && !EnsureUiAtlas(list, batch)) return false;
     void* mapped = nullptr;
     const D3D12_RANGE noRead{};
-    const size_t instanceBytes = batch.Instances().size() * sizeof(GpuDrawBatch::Instance);
+    const size_t instanceBytes = geometry.size() * sizeof(GpuDrawBatch::Instance);
     if (FAILED(frame.instances->Map(0, &noRead, &mapped))) return false;
-    std::memcpy(mapped, batch.Instances().data(), instanceBytes);
+    std::memcpy(mapped, geometry.data(), instanceBytes);
     const D3D12_RANGE instancesWritten{0, instanceBytes};
     frame.instances->Unmap(0, &instancesWritten);
+    if (!batch.ClipDescriptors().empty()) {
+        if (FAILED(frame.clipDescriptors->Map(0, &noRead, &mapped))) return false;
+        const size_t bytes = batch.ClipDescriptors().size() * sizeof(GpuDrawBatch::ClipDescriptor);
+        std::memcpy(mapped, batch.ClipDescriptors().data(), bytes);
+        const D3D12_RANGE written{0, bytes};
+        frame.clipDescriptors->Unmap(0, &written);
+    }
+    if (!batch.ClipPathVertices().empty()) {
+        if (FAILED(frame.clipPathVertices->Map(0, &noRead, &mapped))) return false;
+        const size_t bytes = batch.ClipPathVertices().size() * sizeof(Point);
+        std::memcpy(mapped, batch.ClipPathVertices().data(), bytes);
+        const D3D12_RANGE written{0, bytes};
+        frame.clipPathVertices->Unmap(0, &written);
+    }
     const unsigned uploadGlyphRows = glyphRows &&
         (frame.uploadedGlyphRevision != batch.GlyphRevision() || glyphRows > frame.uploadedGlyphRows)
         ? glyphRows : 0;
@@ -1376,7 +2025,7 @@ bool GpuDraw12::Record(ID3D12GraphicsCommandList* list, unsigned slot, D3D12_CPU
     }
     auto heap = descriptors_.Get();
     auto srv = heap->GetGPUDescriptorHandleForHeapStart();
-    srv.ptr += slot * size_t(descriptorSize_);
+    srv.ptr += slot * 3 * size_t(descriptorSize_);
     const D3D12_VIEWPORT viewport{0, 0, float(width), float(height), 0, 1};
     const D3D12_RECT clip{0, 0, LONG(width), LONG(height)};
     const float constants[]{float(width), float(height), sdrWhiteNits, 0.f};
@@ -1386,32 +2035,79 @@ bool GpuDraw12::Record(ID3D12GraphicsCommandList* list, unsigned slot, D3D12_CPU
     list->SetGraphicsRootShaderResourceView(0, frame.instances->GetGPUVirtualAddress());
     list->SetGraphicsRootDescriptorTable(1, srv);
     list->SetGraphicsRoot32BitConstants(2, 4, constants, 0);
-    // 界面图集存在时绑定最后一项描述符；其余实例类型不访问 t2。
-    // Bind the last descriptor entry once the UI atlas exists; the other instance kinds never touch t2.
-    if (uiAtlas_) {
-        auto uiSrv = heap->GetGPUDescriptorHandleForHeapStart();
-        uiSrv.ptr += frames_.size() * size_t(descriptorSize_);
-        list->SetGraphicsRootDescriptorTable(3, uiSrv);
-    }
-    list->OMSetRenderTargets(1, &target, FALSE, nullptr);
+    auto clipSrv = heap->GetGPUDescriptorHandleForHeapStart();
+    clipSrv.ptr += (slot * 3 + 1) * size_t(descriptorSize_);
+    list->SetGraphicsRootDescriptorTable(4, clipSrv);
+    const auto uiSrv = [&] {
+        auto handle = heap->GetGPUDescriptorHandleForHeapStart();
+        handle.ptr += frames_.size() * 3 * size_t(descriptorSize_);
+        return handle;
+    };
     list->RSSetViewports(1, &viewport);
     list->RSSetScissorRects(1, &clip);
     list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-    // 与 D3D11 相同的分组规则：一段连续同模式的实例一次绘制，模式变化时换管线。
-    // The same grouping rule as D3D11: one draw for a continuous stretch of equal mode and a pipeline swap on
-    // every mode change.
-    const auto& geometry = batch.Instances();
-    unsigned first = 0;
-    while (first < geometry.size()) {
-        const unsigned mode = static_cast<unsigned>(geometry[first].params[3]);
-        unsigned count = 1;
-        while (first + count < geometry.size() &&
-               static_cast<unsigned>(geometry[first + count].params[3]) == mode) ++count;
-        list->SetPipelineState(blendPipelines_[mode < kBlendModeCount ? mode : 0].Get());
-        list->DrawInstanced(6, static_cast<UINT>(count), 0, first);
-        first += count;
-    }
-    return true;
+    const auto drawRange = [&](unsigned first, unsigned last, D3D12_CPU_DESCRIPTOR_HANDLE destination,
+                               D3D12_GPU_DESCRIPTOR_HANDLE texture, bool bindTexture) {
+        if (last <= first) return;
+        list->OMSetRenderTargets(1, &destination, FALSE, nullptr);
+        if (bindTexture) list->SetGraphicsRootDescriptorTable(3, texture);
+        while (first < last) {
+            const unsigned mode = static_cast<unsigned>(geometry[first].params[3]);
+            unsigned count = 1;
+            while (first + count < last && static_cast<unsigned>(geometry[first + count].params[3]) == mode) ++count;
+            list->SetPipelineState(blendPipelines_[mode < kBlendModeCount ? mode : 0].Get());
+            list->SetGraphicsRootShaderResourceView(
+                0, frame.instances->GetGPUVirtualAddress() + std::uint64_t(first) * sizeof(GpuDrawBatch::Instance));
+            list->DrawInstanced(6, count, 0, 0);
+            first += count;
+        }
+    };
+    const auto layerSrv = [&](unsigned depth) {
+        auto handle = heap->GetGPUDescriptorHandleForHeapStart();
+        handle.ptr += (frames_.size() * 3 + 1 + slot * CRIMSON_MAX_LAYER_DEPTH + depth) * size_t(descriptorSize_);
+        return handle;
+    };
+    const auto layerRtv = [&](unsigned depth) {
+        auto handle = layerRtvs_->GetCPUDescriptorHandleForHeapStart();
+        const auto increment = device_->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+        handle.ptr += (slot * CRIMSON_MAX_LAYER_DEPTH + depth) * size_t(increment);
+        return handle;
+    };
+    std::function<bool(unsigned, unsigned, unsigned, unsigned, D3D12_CPU_DESCRIPTOR_HANDLE, unsigned)> renderSegment;
+    renderSegment = [&](unsigned opFirst, unsigned opLast, unsigned instanceFirst, unsigned instanceLast,
+                        D3D12_CPU_DESCRIPTOR_HANDLE destination, unsigned depth) {
+        unsigned cursor = instanceFirst;
+        unsigned op = opFirst;
+        while (op < opLast) {
+            const auto& layer = operations[op];
+            if (layer.kind != CRIMSON_DRAW_LAYER_BEGIN || layer.endOperationIndex >= opLast ||
+                layer.endOperationIndex <= op) return false;
+            drawRange(cursor, layer.instanceIndex, destination, uiSrv(), uiAtlas_ != nullptr);
+            if (layer.layer.filter_count || layer.layer.include_game_frame ||
+                !EnsureLayerTarget(frame, slot, depth, width, height)) return false;
+            if (frame.layerTargets[depth].state != D3D12_RESOURCE_STATE_RENDER_TARGET) {
+                Transition(list, frame.layerTargets[depth].texture.Get(), frame.layerTargets[depth].state,
+                           D3D12_RESOURCE_STATE_RENDER_TARGET);
+                frame.layerTargets[depth].state = D3D12_RESOURCE_STATE_RENDER_TARGET;
+            }
+            const auto rtv = layerRtv(depth);
+            const float clear[4]{};
+            list->ClearRenderTargetView(rtv, clear, 0, nullptr);
+            if (!renderSegment(op + 1, layer.endOperationIndex, layer.instanceIndex,
+                               layer.endInstanceIndex, rtv, depth + 1)) return false;
+            Transition(list, frame.layerTargets[depth].texture.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET,
+                       D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+            frame.layerTargets[depth].state = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+            const unsigned composite = compositeInstances[op];
+            drawRange(composite, composite + 1, destination, layerSrv(depth), true);
+            cursor = layer.endInstanceIndex;
+            op = layer.endOperationIndex + 1;
+        }
+        drawRange(cursor, instanceLast, destination, uiSrv(), uiAtlas_ != nullptr);
+        return true;
+    };
+    return renderSegment(0, static_cast<unsigned>(operations.size()), 0,
+                         static_cast<unsigned>(batch.Instances().size()), target, 0);
 }
 
 }
