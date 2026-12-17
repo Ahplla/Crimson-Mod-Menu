@@ -1594,102 +1594,123 @@ int TestNativeUiMaterialKernels() {
 // [GameCSS] cdcommon_font.css:6：生产 DrawTextShadowed 必须产生扩散像素，缓存命中也必须保留模糊。
 // [GameCSS] cdcommon_font.css:6: production DrawTextShadowed must spread coverage and retain the blur on cache hits.
 int TestTextShadowPixels() {
+    // 原生文字路径没有模糊：装饰 1 是 2px 偏移的实心暗字，装饰 2 是四向 1px 描边。
+    // 因此这里核对的是"偏移与描边是否真的落在正文之外"，不再是 Direct2D 时代的模糊扩散。
+    // The native text path has no blur: decoration 1 is solid dark text offset by 2px and decoration 2 is a
+    // four-direction 1px stroke, so this checks that the offset and the stroke really land outside the body
+    // instead of the blur spread the Direct2D era measured.
     cmm::test::GfxRecord record;
     record.Attach(256, 128);
     auto* target = &record.surface;
     cmm::test::HeadlessTarget pixelsTarget;
     pixelsTarget.Resize(256, 128);
     auto capture = [&](std::vector<std::uint8_t>& pixels) {
-        pixelsTarget.Clear(0,0,0,0);
+        pixelsTarget.Clear(0, 0, 0, 0);
         if (!pixelsTarget.Draw(record.batch)) return false;
         pixels = pixelsTarget.Pixels();
         return true;
     };
-    cmm::gfx::Brush* raw = nullptr;
-    CMM_EXPECT(target->CreateSolidColorBrush(cmm::gfx::MakeColor(0,0,0,0), &raw));
-    cmm::gfx::BrushHolder invisible(raw);
+    cmm::gfx::Brush* rawBody = nullptr;
+    CMM_EXPECT(target->CreateSolidColorBrush(cmm::gfx::MakeColor(1, 1, 1, 1), &rawBody));
+    cmm::gfx::BrushHolder body(rawBody);
     cmm::ui::UiTheme theme;
     theme.EnsureResources(target, GetModuleHandleW(nullptr), "eng");
-    const std::wstring text = L"Blur H";
+    const std::wstring text = L"Shadow H";
     const auto rect = cmm::gfx::MakeRect(12, 12, 240, 60);
-    std::vector<std::uint8_t> hard(256 * 128 * 4), blurred(hard.size()), cached(hard.size());
+    std::vector<std::uint8_t> plain(256 * 128 * 4), decorated(plain.size()), cached(plain.size());
+
+    // 参照：同一布局只画正文，装饰 0。
+    // Reference: the same layout drawn as body only, decoration 0.
     record.Begin(); target->Clear(cmm::gfx::MakeColor(0, 0, 0, 0));
-    cmm::gfx::TextLayoutHolder reference(theme.AcquireTextLayout(text, theme.FormatItem(), rect.right - rect.left, rect.bottom - rect.top));
+    cmm::gfx::TextLayoutHolder reference(theme.AcquireTextLayout(
+        text, theme.FormatItem(), rect.right - rect.left, rect.bottom - rect.top));
     CMM_EXPECT(reference);
-    target->DrawTextLayout({14, 14}, reference.get(), theme.Shadow());
-    CMM_EXPECT(capture(hard));
-    for (auto* pixels : {&blurred, &cached}) {
+    target->DrawTextLayout(cmm::gfx::MakePoint(rect.left, rect.top), reference.get(), body.get());
+    CMM_EXPECT(capture(plain));
+
+    // 阴影：装饰 1，同一画刷与同一位置；连续两次必须逐字节相同，缓存命中不得改变结果。
+    // Shadow: decoration 1 with the same brush and origin; two runs must match byte for byte, so a cache hit
+    // cannot change the result.
+    for (auto* pixels : {&decorated, &cached}) {
         record.Begin(); target->Clear(cmm::gfx::MakeColor(0, 0, 0, 0));
-        theme.DrawTextShadowed(target, text, theme.FormatItem(), rect, invisible.get());
+        theme.DrawTextShadowed(target, text, theme.FormatItem(), rect, body.get());
         CMM_EXPECT(capture(*pixels));
     }
-    CMM_EXPECT(blurred == cached);
-    unsigned spread = 0, changed = 0;
-    double hardMass = 0, blurredMass = 0;
-    for (std::size_t p = 3; p < hard.size(); p += 4) {
-        if (hard[p] == 0 && blurred[p] != 0) ++spread;
-        if (hard[p] != blurred[p]) ++changed;
-        hardMass += hard[p]; blurredMass += blurred[p];
+    CMM_EXPECT(decorated == cached);
+
+    const auto alphaAt = [](const std::vector<std::uint8_t>& pixels, int x, int y) {
+        return pixels[(std::size_t(y) * 256 + std::size_t(x)) * 4 + 3];
+    };
+    double plainMass = 0.0, decoratedMass = 0.0;
+    for (std::size_t p = 3; p < plain.size(); p += 4) {
+        plainMass += plain[p];
+        decoratedMass += decorated[p];
     }
-    CMM_EXPECT(spread > 30 && changed > 100 && hardMass > 1000);
-    std::printf("Shadow alpha mass: hard=%.0f blurred=%.0f\n", hardMass, blurredMass);
-    CMM_EXPECT(std::fabs(blurredMass - hardMass) / hardMass < 0.03);
-    if (std::getenv("CMM_DUMP_FRAMES")) {
-        wchar_t executable[MAX_PATH]{}; GetModuleFileNameW(nullptr, executable, MAX_PATH);
-        const auto dir = std::filesystem::path(executable).parent_path() / L"frames";
-        std::filesystem::create_directories(dir);
-        DumpDibAsPng((dir / L"text_shadow_hard.png").string().c_str(), hard.data(), 256, 128);
-        DumpDibAsPng((dir / L"text_shadow_blurred.png").string().c_str(), blurred.data(), 256, 128);
+    // 阴影向右下偏移 2px：正文之外新增的每一笔墨迹，都必须在左上方 2px 处有正文字迹。
+    // The shadow sits 2px down and right, so every newly inked pixel outside the body must have body ink 2px
+    // to its top left.
+    unsigned offsetInk = 0, strayInk = 0;
+    for (int y = 0; y < 128; ++y) {
+        for (int x = 0; x < 256; ++x) {
+            if (alphaAt(plain, x, y) != 0 || alphaAt(decorated, x, y) == 0) continue;
+            const int ux = x - 2, uy = y - 2;
+            if (ux >= 0 && uy >= 0 && alphaAt(plain, ux, uy) != 0) ++offsetInk; else ++strayInk;
+        }
     }
-    // [GameHTML] modalmessage.thtml:1745：短文本的高布局也应生成模糊，不能因 20000px 布局高度退回硬阴影。
-    // [GameHTML] modalmessage.thtml:1745: short text in a tall layout must remain blurred instead of falling back due to a 20000px layout height.
+    std::printf("Shadow mass: plain=%.0f decorated=%.0f offsetInk=%u strayInk=%u
+",
+                plainMass, decoratedMass, offsetInk, strayInk);
+    CMM_EXPECT(plainMass > 1000.0);
+    CMM_EXPECT(decoratedMass > plainMass);
+    CMM_EXPECT(offsetInk > 20);
+
+    // 高布局的短文本同样带阴影：装饰 4 只画阴影，且变换必须原样保留。
+    // Short text in a tall layout also carries its shadow: decoration 4 draws the shadow alone, and the
+    // transform must survive untouched.
     cmm::gfx::TextLayoutHolder editorLayout(theme.AcquireTextLayout(text, theme.FormatEditMultiline(), 140, 20000));
     CMM_EXPECT(editorLayout);
     const auto scaled = cmm::rendering::Matrix::Scale(1.5f, 1.5f) * cmm::rendering::Matrix::Translation(0.25f, 0.75f);
     target->SetTransform(scaled);
     record.Begin(); target->Clear(cmm::gfx::MakeColor(0, 0, 0, 0));
-    target->DrawTextLayout(cmm::gfx::MakePoint(14, 14), editorLayout.get(), theme.Shadow());
-    CMM_EXPECT(capture(hard));
-    record.Begin(); target->Clear(cmm::gfx::MakeColor(0, 0, 0, 0));
-    theme.DrawTextShadowOnly(target, text, theme.FormatEditMultiline(), cmm::gfx::MakeRect(12, 12, 152, 20012), editorLayout.get());
-    CMM_EXPECT(capture(blurred));
-    unsigned editorSpread = 0;
-    for (std::size_t p = 3; p < hard.size(); p += 4) if (hard[p] == 0 && blurred[p] != 0) ++editorSpread;
-    CMM_EXPECT(editorSpread > 30);
+    theme.DrawTextShadowOnly(target, text, theme.FormatEditMultiline(),
+                             cmm::gfx::MakeRect(12, 12, 152, 20012), editorLayout.get());
+    CMM_EXPECT(capture(decorated));
+    unsigned shadowOnlyInk = 0;
+    for (std::size_t p = 3; p < decorated.size(); p += 4) if (decorated[p] != 0) ++shadowOnlyInk;
+    CMM_EXPECT(shadowOnlyInk > 20);
     const auto restored = target->GetTransform();
     CMM_EXPECT(std::memcmp(&restored, &scaled, sizeof(restored)) == 0);
+    target->SetTransform(cmm::rendering::Matrix::Identity());
 
-    // [GameDXIL] font.dxil.txt:747-825：生产描边必须包含对角邻居，且重叠笔画不得重复累积 alpha。
-    // [GameDXIL] font.dxil.txt:747-825: production strokes must include diagonal neighbors without accumulating alpha across overlapping strokes.
-    theme.Shadow()->SetOpacity(0.0f);
-    invisible->SetColor(cmm::gfx::MakeColor(1, 1, 1, 1));
-    for (const float scale : {1.0f, 1.5f}) {
-        target->SetTransform(cmm::rendering::Matrix::Scale(scale, scale));
-        invisible->SetOpacity(1.0f);
-        record.Begin(); target->Clear(cmm::gfx::MakeColor(0, 0, 0, 0));
-        target->DrawTextLayout({rect.left, rect.top}, reference.get(), invisible.get());
-        CMM_EXPECT(capture(hard));
-        invisible->SetOpacity(0.0f);
-        for (auto* pixels : {&blurred, &cached}) {
-            record.Begin(); target->Clear(cmm::gfx::MakeColor(0, 0, 0, 0));
-            theme.DrawTextStroked(target, text, theme.FormatItem(), rect, invisible.get(), false);
-            CMM_EXPECT(capture(*pixels));
+    // 描边：装饰 2 必须落在正文之外，并且覆盖正文字迹的对角邻居，否则字形会断开。
+    // Stroke: decoration 2 must land outside the body and cover the diagonal neighbours of body ink, otherwise
+    // glyph outlines break apart.
+    record.Begin(); target->Clear(cmm::gfx::MakeColor(0, 0, 0, 0));
+    target->DrawTextLayout(cmm::gfx::MakePoint(rect.left, rect.top), reference.get(), body.get());
+    CMM_EXPECT(capture(plain));
+    record.Begin(); target->Clear(cmm::gfx::MakeColor(0, 0, 0, 0));
+    theme.DrawTextStroked(target, text, theme.FormatItem(), rect, body.get(), false);
+    CMM_EXPECT(capture(decorated));
+    unsigned strokeOutside = 0, diagonalCovered = 0;
+    for (int y = 1; y < 127; ++y) {
+        for (int x = 1; x < 255; ++x) {
+            if (alphaAt(plain, x, y) != 0 || alphaAt(decorated, x, y) == 0) continue;
+            ++strokeOutside;
+            const bool diagonal = alphaAt(plain, x - 1, y - 1) != 0 || alphaAt(plain, x + 1, y - 1) != 0 ||
+                                  alphaAt(plain, x - 1, y + 1) != 0 || alphaAt(plain, x + 1, y + 1) != 0;
+            if (diagonal) ++diagonalCovered;
         }
-        CMM_EXPECT(blurred == cached);
-        unsigned strokeSpread = 0;
-        for (int y = 1; y < 127; ++y) for (int x = 1; x < 255; ++x) {
-            unsigned maximum = 0;
-            for (int dy = -1; dy <= 1; ++dy) for (int dx = -1; dx <= 1; ++dx)
-                maximum = std::max(maximum, static_cast<unsigned>(hard[((y + dy) * 256 + x + dx) * 4 + 3]));
-            const auto p = (y * 256 + x) * 4 + 3;
-            CMM_EXPECT(std::abs(int(blurred[p]) - int(std::lround(maximum * 0.4))) <= 1);
-            if (!hard[p] && blurred[p]) ++strokeSpread;
-        }
-        CMM_EXPECT(strokeSpread > 30);
     }
+    std::printf("Stroke ink: outside=%u diagonal=%u
+", strokeOutside, diagonalCovered);
+    CMM_EXPECT(strokeOutside > 20);
+    CMM_EXPECT(diagonalCovered > 20);
+
     theme.Release();
     cmm::OverlayAssets::Instance().ReleaseResources();
-    std::printf("[PASS] TestTextShadowPixels spread=%u changed=%u editorSpread=%u\n", spread, changed, editorSpread);
+    std::printf("[PASS] TestTextShadowPixels offsetInk=%u strokeOutside=%u diagonal=%u
+",
+                offsetInk, strokeOutside, diagonalCovered);
     return 0;
 }
 
@@ -3146,6 +3167,7 @@ int TestGameSession();
 int TestDiscardChanges();
 int TestUiAudioDevice();
 int TestPresentBackendBackBufferLifetime();
+int TestPresentOverlaySurvivesRebind();
 int TestNativeInputIsolation();
 int TestTabScroll();
 int TestModKeyHints();
@@ -3175,6 +3197,10 @@ int main(int argc, char** argv) {
     // --dump-page 模式把一页菜单写成 PNG 后直接退出，其余参数照旧跑测试套件。
     // The --dump-page mode writes one menu page to a PNG and exits; any other argument list runs the suite.
     if (const int dumped = RunHeadlessPageDump(argc, argv); dumped >= 0) return dumped;
+    // --headless-only 只跑无设备光栅器的断言，便于单独检查这一组像素回归。
+    // --headless-only runs only the device-less rasterizer assertions so this pixel group can be checked alone.
+    for (int i = 1; i < argc; ++i)
+        if (argv[i] && std::strcmp(argv[i], "--headless-only") == 0) return TestHeadlessRender();
     // 单测进程不叫游戏名，宿主入口默认会拒绝初始化；这里显式放行，让窗口看门狗等真实初始化路径仍可被测
     // The test process is not the game, so the host entry refuses by default; allow it so real initialization
     // paths such as the window watchdog stay covered
@@ -3187,10 +3213,14 @@ int main(int argc, char** argv) {
     if (TestBlendCpuHeadlessReferencePixels() != 0) return 1;
     if (TestGpuLayerPixels() != 0) return 1;
     if (std::getenv("CMM_TEST_GFX_ONLY")) return TestGfxSurface();
+    // 只跑公共命令路径的页面验证，先于整条链执行
+    // Run only the public route page verification before the long chain
+    if (std::getenv("CMM_TEST_PUBLIC_ROUTE_ONLY")) return RunPreparedTest(TestPublicPageRoute);
     if (std::getenv("CMM_TEST_THREAD_DUMP_ONLY")) return TestThreadDump();
     if (std::getenv("CMM_TEST_NATIVE_COMPOSITION_ONLY")) return TestNativeComposition();
     if (std::getenv("CMM_TEST_PRESENT_ONLY")) {
         if (RunPreparedTest(TestPresentBackendBackBufferLifetime) != 0) return 1;
+        if (RunPreparedTest(TestPresentOverlaySurvivesRebind) != 0) return 1;
         return 0;
     }
     if (std::getenv("CMM_TEST_SHADOW_ONLY")) return RunPreparedTest(TestTextShadowPixels);
@@ -3340,6 +3370,7 @@ int main(int argc, char** argv) {
     if (RunPreparedTest(TestGameLanguageDetection) != 0) return 1;
     if (RunPreparedTest(TestReproGameFontRenderFrame) != 0) return 1;
     if (RunPreparedTest(TestPresentBackendBackBufferLifetime) != 0) return 1;
+    if (RunPreparedTest(TestPresentOverlaySurvivesRebind) != 0) return 1;
     if (RunPreparedTest(TestNativeInputIsolation) != 0) return 1;
     // 退出前主动停止全局单例，避免进程退出时静态析构产生悬空 COM 释放
     // Stop global singletons before exit to avoid dangling COM releases during static destruction

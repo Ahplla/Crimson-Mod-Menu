@@ -920,6 +920,31 @@ bool HeadlessTarget::Draw(const rendering::GpuDrawBatch& batch, const std::vecto
         const float contentTop = top;
         const float contentRight = right;
         const float contentBottom = bottom;
+        // 投影必然落在内容框之外：合成框按每个投影滤镜的偏移与 3 sigma 扩张，再与裁剪求交。
+        // 纯模糊层的合成框保持内容框，因此被裁剪的行仍不会糊到行外。
+        // A shadow necessarily falls outside the content box, so the composite box grows by each shadow filter's
+        // offset plus 3 sigma and then meets the clip. A blur-only layer keeps the content box, so a clipped row
+        // still cannot smear outside itself.
+        float compositeLeft = contentLeft;
+        float compositeTop = contentTop;
+        float compositeRight = contentRight;
+        float compositeBottom = contentBottom;
+        for (unsigned i = 0; i < filterCount; ++i) {
+            const auto& filter = layer.filters[i];
+            if (filter.kind != LayerFilter::Kind::Shadow) continue;
+            const float extent = filter.radius * 1.5f + 1.0f;
+            compositeLeft = (std::min)(compositeLeft, contentLeft - extent - (std::max)(0.0f, -filter.offset[0]));
+            compositeTop = (std::min)(compositeTop, contentTop - extent - (std::max)(0.0f, -filter.offset[1]));
+            compositeRight = (std::max)(compositeRight, contentRight + extent + (std::max)(0.0f, filter.offset[0]));
+            compositeBottom =
+                (std::max)(compositeBottom, contentBottom + extent + (std::max)(0.0f, filter.offset[1]));
+        }
+        if (clipped) {
+            compositeLeft = (std::max)(compositeLeft, layer.clip.left);
+            compositeTop = (std::max)(compositeTop, layer.clip.top);
+            compositeRight = (std::min)(compositeRight, layer.clip.right);
+            compositeBottom = (std::min)(compositeBottom, layer.clip.bottom);
+        }
         const float pad = 3.0f * sigma + shadowSpan + 1.0f;
         left = std::clamp(left - pad, 0.0f, float(width_));
         top = std::clamp(top - pad, 0.0f, float(height_));
@@ -989,7 +1014,8 @@ bool HeadlessTarget::Draw(const rendering::GpuDrawBatch& batch, const std::vecto
                 MergeShadow(scratch, shadow);
             }
         }
-        CompositeLayer(target, scratch, contentLeft, contentTop, contentRight, contentBottom, layer.opacity);
+        CompositeLayer(target, scratch, compositeLeft, compositeTop, compositeRight, compositeBottom,
+                       layer.opacity);
         cursor = layer.first + layer.count;
     }
     // 层描述之后的剩余实例照常画进目标。

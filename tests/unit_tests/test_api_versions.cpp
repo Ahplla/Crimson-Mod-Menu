@@ -4,13 +4,26 @@
 #include "test_api_access.h"
 #include "test_api_v1_layout.h"
 #include "test_gfx_record.h"
+#include "api/cmm_draw_scope.h"
 #include "mod_discovery/cmm_registry.h"
 #include <array>
+#include <atomic>
 #include <cstring>
 #include <cstdio>
 #include <filesystem>
 #include <stdexcept>
 #include <thread>
+
+// 拒绝计数与那一行日志由实现侧暴露，便于把"只记一次"当成可断言的规则。
+// The refusal counts and the single log line are exposed by the implementation so "logged once" stays an
+// assertable rule rather than an observability hope.
+namespace cmm::api {
+extern std::atomic<unsigned> gameFrameRefusals;
+extern std::atomic<unsigned> gameFrameLogEntries;
+extern std::atomic<bool> gameFrameRefusalLogged;
+extern std::atomic<bool> gameFrameLogEmitted;
+extern std::atomic<int> gameFrameBackendOverride;
+} // namespace cmm::api
 
 #define API_EXPECT(condition) do { if (!(condition)) { std::printf("[FAIL] %s:%d: %s\n", __FILE__, __LINE__, #condition); return 1; } } while (false)
 extern "C" int TestApiFromC(void);
@@ -46,6 +59,63 @@ void DrawOverlayProbe(const char*, const CrimsonOverlayRenderContext* context, v
     commands[3].kind = CRIMSON_DRAW_STATE_POP;
     commands[4].kind = CRIMSON_DRAW_STATE_POP;
     probe->submitted = TestApi().submit_draw_commands(commands, 5) != 0;
+}
+
+// 游戏画面声明的观测值：拒绝次数、日志行数与日志标志。
+// Observable state of a game-frame declaration: refusals, log lines and the log flag.
+struct GameFrameCounters {
+    unsigned refusals = 0;
+    unsigned logEntries = 0;
+    bool loggedFlag = false;
+};
+
+GameFrameCounters ReadGameFrameCounters() {
+    return {cmm::api::gameFrameRefusals.load(), cmm::api::gameFrameLogEntries.load(),
+            cmm::api::gameFrameRefusalLogged.load()};
+}
+
+// 每个用例前清零，避免用例顺序决定结果。
+// Clear before every case so test order never decides the outcome.
+void ResetGameFrameCounters() {
+    cmm::api::gameFrameRefusals.store(0);
+    cmm::api::gameFrameLogEntries.store(0);
+    cmm::api::gameFrameRefusalLogged.store(false);
+    cmm::api::gameFrameLogEmitted.store(false);
+}
+
+// 声明游戏画面的图层描述：内容是必填项，回调二选一。
+// A layer descriptor that declares the game frame: content is required and exactly one callback is set.
+CrimsonDrawLayer GameFrameLayer() {
+    CrimsonDrawLayer draw{};
+    draw.struct_size = sizeof(draw);
+    draw.layer.fields = CRIMSON_OVERLAY_CONTENT | CRIMSON_OVERLAY_GAME_FRAME;
+    draw.layer.on_render = [](const char*, const CrimsonOverlayRenderContext*, void*) {};
+    return draw;
+}
+
+// 声明游戏画面的图层命令：BEGIN 携带 paint->layer，END 收尾。
+// Layer commands declaring the game frame: BEGIN carries paint->layer and END closes it.
+void GameFrameLayerCommands(CrimsonDrawCommand (&commands)[2], CrimsonDrawPaint& paint, CrimsonLayerEffect& effect) {
+    effect = {};
+    effect.struct_size = sizeof(effect);
+    effect.left = 0.0f;
+    effect.top = 0.0f;
+    effect.right = 64.0f;
+    effect.bottom = 64.0f;
+    effect.opacity = 1.0f;
+    effect.include_game_frame = 1;
+    paint = {};
+    paint.struct_size = sizeof(paint);
+    paint.layer = &effect;
+    commands[0] = {};
+    commands[0].kind = CRIMSON_DRAW_LAYER_BEGIN;
+    commands[0].left = 0.0f;
+    commands[0].top = 0.0f;
+    commands[0].right = 64.0f;
+    commands[0].bottom = 64.0f;
+    commands[0].paint = &paint;
+    commands[1] = {};
+    commands[1].kind = CRIMSON_DRAW_LAYER_END;
 }
 } // namespace
 
@@ -352,6 +422,98 @@ int TestApiClientNegotiation() {
     return 0;
 }
 
+// 游戏画面声明：宿主给不出画面时，注册与批量两条路线都必须拒绝，并且只留一行日志。
+// Game-frame declaration: when the host cannot supply a frame, both the registration and the batch route
+// must refuse, and only one log line may be written.
+int TestGameFrameDeclaration() {
+    auto& registry = cmm::ModRegistry::Instance();
+    crimson::Client client;
+    API_EXPECT(client.Connect());
+    crimson::Mod mod(client, "game_frame_probe");
+    CrimsonModRegistration registration{};
+    API_EXPECT(mod.Register(registration));
+    auto& api = client.Api();
+
+    const CrimsonDrawLayer draw = GameFrameLayer();
+    CrimsonDrawCommand commands[2]{};
+    CrimsonDrawPaint paint{};
+    CrimsonLayerEffect effect{};
+    GameFrameLayerCommands(commands, paint, effect);
+    int appended = 0;
+    const auto sink = cmm::api::DrawSink{&appended, [](void* context, const CrimsonDrawCommand*, uint32_t count) {
+        *static_cast<int*>(context) += static_cast<int>(count);
+        return true;
+    }};
+
+    // 注册路线：声明后设置调用被拒，图层不进入注册表，计数加一并留下唯一一行日志。
+    // Registration route: the setting call is refused, the layer never enters the registry, the refusal is
+    // counted and the single log line is written.
+    cmm::api::gameFrameBackendOverride.store(CRIMSON_OVERLAY_BACKEND_DIRECT_COMPOSITION);
+    ResetGameFrameCounters();
+    API_EXPECT(api.set_draw_layer("game_frame_probe", "declared", &draw) == 0);
+    auto counters = ReadGameFrameCounters();
+    API_EXPECT(counters.refusals == 1 && counters.logEntries == 1 && counters.loggedFlag);
+    API_EXPECT(registry.OverlayState("game_frame_probe", "declared") == 0);
+    // 第二次只增加计数，不再写第二行日志。
+    // A second attempt only raises the count and writes no second line.
+    API_EXPECT(api.set_draw_layer("game_frame_probe", "declared", &draw) == 0);
+    counters = ReadGameFrameCounters();
+    API_EXPECT(counters.refusals == 2 && counters.logEntries == 1 && counters.loggedFlag);
+
+    // 批量路线：声明游戏画面的图层把整批命令拦下，绘制接收器一次都没收到命令。
+    // Batch route: a layer that declares the game frame stops the whole batch, so the drawing sink receives
+    // nothing.
+    {
+        const cmm::api::GpuDrawScope scope(sink);
+        API_EXPECT(api.submit_draw_commands(commands, 2) == 0);
+        API_EXPECT(appended == 0);
+        // 对照：同一图层不声明游戏画面时整批通过，证明拒绝只来自声明本身。
+        // Control: the same layer without the declaration passes, proving the refusal comes from the
+        // declaration alone.
+        effect.include_game_frame = 0;
+        API_EXPECT(api.submit_draw_commands(commands, 2) != 0);
+        API_EXPECT(appended == 2);
+        effect.include_game_frame = 1;
+        appended = 0;
+        API_EXPECT(api.submit_draw_commands(commands, 2) == 0 && appended == 0);
+    }
+    // 批量路线属于分辨率层校验，不经过拒绝计数，因此计数保持注册路线的两次。
+    // The batch route rejects in the layer resolver rather than through the refusal counters, so the count
+    // stays where the registration route left it.
+    counters = ReadGameFrameCounters();
+    API_EXPECT(counters.refusals == 2 && counters.logEntries == 1);
+
+    // Present 后端：宿主仍未把交换链拷贝接到图层采样器，因此两条路线今天同样拒绝；
+    // 采样器接通后，这里应改为成功并且计数归零，这也是该用例唯一需要改动的地方。
+    // Present backend: the host still has no swap-chain copy wired to the layer sampler, so both routes
+    // refuse today. Once the sampler is connected this case becomes a success with the counters left at
+    // zero, and that is the only edit this case needs.
+    cmm::api::gameFrameBackendOverride.store(CRIMSON_OVERLAY_BACKEND_PRESENT);
+    ResetGameFrameCounters();
+    API_EXPECT(api.set_draw_layer("game_frame_probe", "declared", &draw) == 0);
+    counters = ReadGameFrameCounters();
+    API_EXPECT(counters.refusals == 1 && counters.logEntries == 1 && counters.loggedFlag);
+    {
+        const cmm::api::GpuDrawScope scope(sink);
+        API_EXPECT(api.submit_draw_commands(commands, 2) == 0);
+        API_EXPECT(appended == 0);
+    }
+
+    // 后端未选定时与缺少画面等价：UNKNOWN 也不能通过。
+    // An unselected backend equals a missing frame: UNKNOWN must not pass either.
+    cmm::api::gameFrameBackendOverride.store(CRIMSON_OVERLAY_BACKEND_UNKNOWN);
+    ResetGameFrameCounters();
+    API_EXPECT(api.set_draw_layer("game_frame_probe", "declared", &draw) == 0);
+    counters = ReadGameFrameCounters();
+    API_EXPECT(counters.refusals == 1 && counters.logEntries == 1);
+
+    cmm::api::gameFrameBackendOverride.store(-1);
+    ResetGameFrameCounters();
+    API_EXPECT(mod.Unregister());
+    std::printf("[PASS] TestGameFrameDeclaration\n");
+    return 0;
+}
+
 int TestApiOperations() {
     auto& registry = cmm::ModRegistry::Instance();
     registry.Clear();
@@ -426,6 +588,7 @@ int TestApiOperations() {
     API_EXPECT(mod.SetItemCallbacks("button", nullptr));
     API_EXPECT(mod.Unregister());
     API_EXPECT(!mod.SetItemCallbacks("button", &callbacks));
+    API_EXPECT(TestGameFrameDeclaration() == 0);
     registry.Clear();
     std::printf("[PASS] TestApiOperations\n");
     return 0;

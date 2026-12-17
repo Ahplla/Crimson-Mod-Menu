@@ -13,6 +13,24 @@
 
 namespace cmm::rendering {
 
+// 滤镜常量：两个后端共用同一份打包，字段次序与滤镜着色器的 b0 一一对应。
+// Filter constants: one packing shared by both backends, matching the filter shader's b0 field order.
+struct FilterConstants {
+    float dst[4];        // xy 目标区域左上角像素，zw 目标区域宽高
+    float src[4];        // xy 源区域左上角像素，zw 源区域宽高
+    float params[4];     // x 模式，y 采样步数，z sigma，w 保留
+    float dir[4];        // xy 采样方向，zw 保留
+    float tint[4];       // 投影颜色，直通 alpha
+    float size[4];       // xy 源纹理尺寸，zw 目标纹理尺寸
+    float offset[4];     // xy 投影偏移像素，zw 保留
+    float matrix[5][4];  // 4x5 颜色矩阵，行主序，最后一行是加性偏移
+};
+static_assert(sizeof(FilterConstants) == 12 * 16, "filter constants must match the HLSL block");
+
+// 滤镜模式：与滤镜着色器的分支一一对应。
+// Filter modes, one to one with the filter shader's branches.
+enum class FilterMode : std::uint32_t { Blur = 0, Shadow = 1, Grade = 2 };
+
 // 混合模式：作为绘制参数随实例携带，落在实例参数块里唯一空闲的第四个 float，
 // 因此实例布局不变。模式在录制期随实例分组，提交时每种连续模式一次绘制调用。
 // Blend mode: carried as a drawing parameter on each instance in the parameter block's only unused fourth
@@ -275,6 +293,22 @@ private:
         unsigned capacity = 0;
     };
     bool EnsureLayerTarget(unsigned depth, unsigned width, unsigned height, DXGI_FORMAT format);
+    // 滤镜暂存表面：每层两张，供可分离模糊来回倒手；与层表面同尺寸同格式并跨帧复用。
+    // Filter scratch surfaces: two per layer so the separable blur can ping-pong; same size and format as the
+    // layer surface and reused across frames.
+    bool EnsureFilterTarget(unsigned depth, unsigned slot, unsigned width, unsigned height, DXGI_FORMAT format);
+    // 一遍整屏滤镜：模糊、投影或带颜色矩阵的复制，目标与源永远是两张不同表面。
+    // One fullscreen filter pass: blur, shadow, or a copy through the colour matrix, with destination and
+    // source always two different surfaces.
+    bool FilterPass(ID3D11DeviceContext* context, ID3D11RenderTargetView* destination,
+                    ID3D11ShaderResourceView* source, const FilterConstants& constants,
+                    const D3D11_RECT& region, FilterMode mode, bool blend);
+    // 按层的滤镜链依次执行：可分离模糊、投影、颜色矩阵，投影直接画进父目标以便落在内容之下。
+    // Runs the layer's filter chain in order: separable blur, drop shadow, colour matrix; the shadow draws
+    // straight into the parent target so it lands beneath the composite.
+    bool ApplyLayerFilters(ID3D11DeviceContext* context, unsigned depth,
+                           const GpuDrawBatch::LayerOperation& layer, unsigned width, unsigned height,
+                           DXGI_FORMAT format, ID3D11RenderTargetView* destination);
     bool EnsureAtlas();
     // 常驻界面图集；仅在内容版本变化时整体重传。
     // Resident UI atlas, re-sent as a whole only when its contents change.
@@ -282,7 +316,9 @@ private:
     Microsoft::WRL::ComPtr<ID3D11Device> device_;
     Microsoft::WRL::ComPtr<ID3D11VertexShader> vs_;
     Microsoft::WRL::ComPtr<ID3D11PixelShader> ps_;
+    Microsoft::WRL::ComPtr<ID3D11Buffer> instances_;
     Microsoft::WRL::ComPtr<ID3D11Buffer> constants_;
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> instancesSrv_;
     Microsoft::WRL::ComPtr<ID3D11Buffer> clipDescriptors_;
     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> clipDescriptorsSrv_;
     Microsoft::WRL::ComPtr<ID3D11Buffer> clipPathVertices_;
@@ -297,7 +333,20 @@ private:
     // switched per group of instances.
     Microsoft::WRL::ComPtr<ID3D11BlendState> blends_[kBlendModeCount];
     Microsoft::WRL::ComPtr<ID3D11RasterizerState> raster_;
+    // 内部重写用的覆盖混合状态：滤镜通行写目标区域时不与本帧已有内容混合。
+    // The overwrite blend state for internal rewrites: a filter pass writes its region without blending into
+    // what is already there.
+    Microsoft::WRL::ComPtr<ID3D11BlendState> overwrite_;
     std::vector<LayerTarget> layerTargets_;
+    // 每层两张滤镜暂存表面。
+    // Two filter scratch surfaces per layer.
+    std::vector<LayerTarget> filterTargets_[2];
+    Microsoft::WRL::ComPtr<ID3D11VertexShader> filterVs_;
+    Microsoft::WRL::ComPtr<ID3D11PixelShader> filterPs_;
+    Microsoft::WRL::ComPtr<ID3D11Buffer> filterConstants_;
+    // 镜像采样只服务于自己的内容，游戏画面纹理继续用夹取采样。
+    // Mirror sampling serves own content only; a game-frame texture keeps clamp sampling.
+    Microsoft::WRL::ComPtr<ID3D11SamplerState> mirrorSampler_;
     std::vector<DrawView> drawViews_;
     std::vector<DrawUpload> drawUploads_;
     std::uint64_t uploadedGlyphRevision_ = 0;
@@ -322,6 +371,10 @@ private:
             unsigned height = 0;
             D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_COMMON;
         };
+        // 滤镜暂存：每层两张，按帧槽与嵌套深度隔离，与 D3D11 一样跨帧复用。
+        // Filter scratch: two per layer, isolated by frame slot and nesting depth and reused across frames
+        // exactly as on D3D11.
+        std::vector<LayerTarget> filterTargets[2];
         Microsoft::WRL::ComPtr<ID3D12Resource> instances;
         Microsoft::WRL::ComPtr<ID3D12Resource> upload;
         Microsoft::WRL::ComPtr<ID3D12Resource> atlas;
@@ -335,6 +388,22 @@ private:
     };
     bool EnsureFrame(Frame& frame, unsigned slot, bool useAtlas);
     bool EnsureLayerTarget(Frame& frame, unsigned slot, unsigned depth, unsigned width, unsigned height);
+    bool EnsureFilterTarget(Frame& frame, unsigned slot, unsigned depth, unsigned which, unsigned width,
+                            unsigned height);
+    // 描述符下标：每层两张滤镜暂存表面的采样与渲染目标槽位排在全部层表面之后，既有下标因此不变。
+    // Descriptor indices: the two scratch surfaces of every layer sit after all layer surfaces, so existing
+    // indices are unchanged.
+    unsigned FilterSrvIndex(unsigned slot, unsigned depth, unsigned which) const noexcept;
+    unsigned FilterRtvIndex(unsigned slot, unsigned depth, unsigned which) const noexcept;
+    D3D12_CPU_DESCRIPTOR_HANDLE LayerRtv(unsigned slot, unsigned depth) const noexcept;
+    D3D12_CPU_DESCRIPTOR_HANDLE FilterRtv(unsigned slot, unsigned depth, unsigned which) const noexcept;
+    unsigned LayerSrvIndex(unsigned slot, unsigned depth) const noexcept;
+    D3D12_GPU_DESCRIPTOR_HANDLE SrvTable(unsigned index) const noexcept;
+    void FilterPass(ID3D12GraphicsCommandList* list, D3D12_CPU_DESCRIPTOR_HANDLE rtv, unsigned srvIndex,
+                    const FilterConstants& constants, const RECT& region, bool blend);
+    bool ApplyLayerFilters(ID3D12GraphicsCommandList* list, Frame& frame, unsigned slot, unsigned depth,
+                           const GpuDrawBatch::LayerOperation& layer, unsigned width, unsigned height,
+                           D3D12_CPU_DESCRIPTOR_HANDLE destination);
     // 常驻界面图集由所有帧槽共享，上传受内容版本约束。
     // The resident UI atlas is shared by all frame slots and uploads are gated by its content revision.
     bool EnsureUiAtlas(ID3D12GraphicsCommandList* list, const GpuDrawBatch& batch);
@@ -347,6 +416,11 @@ private:
     Microsoft::WRL::ComPtr<ID3D12PipelineState> blendPipelines_[kBlendModeCount];
     Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> descriptors_;
     Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> layerRtvs_;
+    // 滤镜通行的根签名与两条管线：第 0 条关闭混合供内部重写，第 1 条按预乘 alpha 叠加投影。
+    // The filter pass root signature and two pipelines: entry 0 disables blending for internal rewrites and
+    // entry 1 blends the shadow with premultiplied alpha.
+    Microsoft::WRL::ComPtr<ID3D12RootSignature> filterRoot_;
+    Microsoft::WRL::ComPtr<ID3D12PipelineState> filterPipelines_[2];
     unsigned descriptorSize_ = 0;
     Microsoft::WRL::ComPtr<ID3D12Resource> uiAtlas_;
     Microsoft::WRL::ComPtr<ID3D12Resource> uiUpload_;
