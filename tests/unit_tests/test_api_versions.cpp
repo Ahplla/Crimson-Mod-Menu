@@ -4,10 +4,13 @@
 #include "test_api_access.h"
 #include "test_api_v1_layout.h"
 #include "test_gfx_record.h"
+#include "cmm_headless_render.h"
 #include "api/cmm_draw_scope.h"
 #include "mod_discovery/cmm_registry.h"
 #include <array>
 #include <atomic>
+#include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <cstdio>
 #include <filesystem>
@@ -514,7 +517,368 @@ int TestGameFrameDeclaration() {
     return 0;
 }
 
+namespace {
+
+using cmm::rendering::GpuDrawBatch;
+
+// 像素比较：预乘 BGRA，允许 ±1 的取整差。
+// Pixel comparison in premultiplied BGRA with a ±1 rounding tolerance.
+bool PixelNear(const std::uint8_t* pixel, int blue, int green, int red, int alpha) {
+    return std::abs(int(pixel[0]) - blue) <= 1 && std::abs(int(pixel[1]) - green) <= 1 &&
+           std::abs(int(pixel[2]) - red) <= 1 && std::abs(int(pixel[3]) - alpha) <= 1;
+}
+
+CrimsonDrawCommand FillRect(float left, float top, float right, float bottom, CrimsonColorRGBA color) {
+    CrimsonDrawCommand command{};
+    command.kind = CRIMSON_DRAW_FILL_RECT;
+    command.left = left;
+    command.top = top;
+    command.right = right;
+    command.bottom = bottom;
+    command.color = color;
+    return command;
+}
+
+// 图层命令：paint 携带图层描述，滤镜链在同步提交期间借用。
+// A layer command: the paint carries the layer descriptor and the filter chain is borrowed during submission.
+void SetLayer(CrimsonDrawCommand& command, CrimsonDrawPaint& paint, CrimsonLayerEffect& layer,
+              const CrimsonLayerFilter* filters, unsigned filterCount, float left, float top, float right,
+              float bottom, float opacity) {
+    layer = {};
+    layer.struct_size = sizeof(layer);
+    layer.left = left;
+    layer.top = top;
+    layer.right = right;
+    layer.bottom = bottom;
+    layer.opacity = opacity;
+    layer.filter_count = filterCount;
+    layer.filters = filters;
+    paint = {};
+    paint.struct_size = sizeof(paint);
+    paint.layer = &layer;
+    command = {};
+    command.kind = CRIMSON_DRAW_LAYER_BEGIN;
+    command.left = left;
+    command.top = top;
+    command.right = right;
+    command.bottom = bottom;
+    command.paint = &paint;
+}
+
+} // namespace
+
+// 近期落地的绘制能力：已知背景上的混合模式、双色渐变与形状渐变、裁剪进入与弹出、带滤镜与不带滤镜的
+// 图层路径，以及带逐顶点颜色的 mesh。断言只读录制出来的实例列表与采样像素，不读内部对象。
+// Recently landed drawing capabilities: blend modes over a known background, the two-stop gradient and the
+// shape gradient, clip entry and pop, the layer path with and without filters, and a mesh with per-vertex
+// colour. Assertions read the recorded instance list and sampled pixels only, never internal objects.
+int TestDrawStateRecords() {
+    // 混合模式：录制侧核对模式落在本条命令新发射的实例上，像素侧与预乘加色公式对齐。
+    // Blend modes: check the mode carried by this command's new instances while recording, then compare
+    // pixels with the premultiplied additive formula.
+    {
+        GpuDrawBatch batch;
+        batch.Begin(nullptr);
+        CrimsonDrawPaint additive{};
+        additive.struct_size = sizeof(additive);
+        additive.blend_mode = CRIMSON_BLEND_ADD;
+        const CrimsonDrawCommand commands[] = {
+            FillRect(0.0f, 0.0f, 8.0f, 8.0f, CrimsonColorRGBA{0, 0, 128, 255}),
+            FillRect(0.0f, 0.0f, 8.0f, 8.0f, CrimsonColorRGBA{0, 32, 0, 128}),
+        };
+        CrimsonDrawCommand glow = commands[1];
+        glow.paint = &additive;
+        const CrimsonDrawCommand pair[] = {commands[0], glow};
+        API_EXPECT(batch.Append(pair, 2) && batch.AcceptedAll());
+        API_EXPECT(batch.Instances().size() == 2);
+        API_EXPECT(batch.Instances()[0].params[3] == 0.0f && batch.Instances()[1].params[3] == 3.0f);
+        cmm::test::HeadlessTarget target;
+        target.Resize(8, 8);
+        std::uint8_t pixel[4]{};
+        API_EXPECT(target.Draw(batch) && target.Sample(4, 4, pixel));
+        // 加色：源与目标逐通道相加，alpha 收敛到 255。
+        // Additive: source and destination add per channel, and alpha saturates at 255.
+        API_EXPECT(PixelNear(pixel, 128, 32, 0, 255));
+    }
+
+    // 双色渐变：一条命令录成一个 kind 5 实例，两个色标分别落在 color 与 texture 里。
+    // Two-stop gradient: one command records one kind 5 instance, with the two stops in color and texture.
+    {
+        GpuDrawBatch batch;
+        batch.Begin(nullptr);
+        CrimsonDrawCommand gradient{};
+        gradient.kind = CRIMSON_DRAW_FILL_RECT_GRADIENT;
+        gradient.left = 0.0f;
+        gradient.top = 0.0f;
+        gradient.right = 16.0f;
+        gradient.bottom = 8.0f;
+        gradient.color = CrimsonColorRGBA{255, 0, 0, 255};
+        gradient.color_secondary = CrimsonColorRGBA{0, 0, 255, 255};
+        API_EXPECT(batch.Append(&gradient, 1) && batch.AcceptedAll());
+        API_EXPECT(batch.Instances().size() == 1);
+        const auto& instance = batch.Instances().front();
+        API_EXPECT(instance.params[0] == 5.0f && instance.params[2] == 0.0f);
+        API_EXPECT(cmm::test::Near(instance.color[0], 1.0f) && cmm::test::Near(instance.color[3], 1.0f));
+        API_EXPECT(cmm::test::Near(instance.texture[2], 1.0f) && cmm::test::Near(instance.texture[0], 0.0f));
+        cmm::test::HeadlessTarget target;
+        target.Resize(16, 8);
+        std::uint8_t left[4]{}, middle[4]{}, right[4]{};
+        API_EXPECT(target.Draw(batch));
+        API_EXPECT(target.Sample(1, 4, left) && target.Sample(8, 4, middle) && target.Sample(14, 4, right));
+        API_EXPECT(left[2] > middle[2] && middle[2] > right[2]);
+        API_EXPECT(left[0] < middle[0] && middle[0] < right[0]);
+        API_EXPECT(middle[2] >= 100 && middle[2] <= 160 && middle[0] >= 100 && middle[0] <= 160);
+        // 垂直渐变只换轴向，颜色与实例形状不变。
+        // The vertical gradient only swaps the axis; colour and instance shape stay the same.
+        gradient.gradient_vertical = 1.0f;
+        batch.Begin(nullptr);
+        API_EXPECT(batch.Append(&gradient, 1) && batch.Instances().size() == 1);
+        API_EXPECT(batch.Instances().front().params[2] == 1.0f);
+    }
+
+    // 形状渐变：paint 打开两色渐变后，填充椭圆的实例带上端点色、包围盒与渐变模式。
+    // 参考光栅器没有形状渐变分支，因此这一条只核对录制结果，不采样像素。
+    // Shape gradient: with the two-stop gradient enabled in paint, the filled ellipse's instance carries the
+    // second stop, the gradient box and the mode. The reference rasterizer has no shape-gradient branch, so
+    // this case checks the recording only and samples no pixels.
+    {
+        GpuDrawBatch batch;
+        batch.Begin(nullptr);
+        CrimsonDrawPaint paint{};
+        paint.struct_size = sizeof(paint);
+        paint.gradient_enabled = 1;
+        paint.gradient_mode = CRIMSON_GRADIENT_LINEAR;
+        paint.gradient_tiling = CRIMSON_GRADIENT_REPEAT;
+        paint.gradient_repeat_scale = 2.0f;
+        CrimsonDrawCommand ellipse{};
+        ellipse.kind = CRIMSON_DRAW_FILL_ELLIPSE;
+        ellipse.left = 8.0f;
+        ellipse.top = 8.0f;
+        ellipse.right = 40.0f;
+        ellipse.bottom = 40.0f;
+        ellipse.color = CrimsonColorRGBA{255, 255, 255, 255};
+        ellipse.color_secondary = CrimsonColorRGBA{0, 0, 0, 255};
+        ellipse.paint = &paint;
+        API_EXPECT(batch.Append(&ellipse, 1) && batch.AcceptedAll());
+        API_EXPECT(batch.Instances().size() == 1);
+        const auto& instance = batch.Instances().front();
+        API_EXPECT(instance.params[0] == 1.0f);
+        API_EXPECT(instance.gradientEnabled == 1);
+        API_EXPECT(cmm::test::Near(instance.gradientBounds[0], 8.0f) &&
+                   cmm::test::Near(instance.gradientBounds[3], 40.0f));
+        API_EXPECT(cmm::test::Near(instance.color2[0], 0.0f) && cmm::test::Near(instance.color2[3], 1.0f));
+        API_EXPECT(cmm::test::Near(instance.uvBasis[0], 1.0f));
+        API_EXPECT(cmm::test::Near(instance.gradientScale, 2.0f));
+        // 形状以外的类型不接受形状渐变：整批拒绝，没有实例留下。
+        // Kinds outside the shape set refuse the shape gradient: the whole batch is rejected and no instance
+        // stays behind.
+        GpuDrawBatch textBatch;
+        textBatch.Begin(nullptr);
+        CrimsonDrawCommand text{};
+        text.kind = CRIMSON_DRAW_TEXT_UTF8;
+        text.left = 0.0f;
+        text.top = 0.0f;
+        text.right = 32.0f;
+        text.bottom = 32.0f;
+        text.utf8 = "gradient text";
+        text.color = CrimsonColorRGBA{255, 255, 255, 255};
+        text.paint = &paint;
+        API_EXPECT(!textBatch.Append(&text, 1) && !textBatch.AcceptedAll() && textBatch.Instances().empty());
+    }
+
+    // 裁剪进入与弹出：进入时实例带上裁剪框，弹出后回到不裁剪；椭圆裁剪额外占用一个描述符。
+    // Clip entry and pop: an instance carries the clip box while the clip is pushed and returns to unclipped
+    // after the pop; an ellipse clip also spends one descriptor.
+    {
+        GpuDrawBatch batch;
+        batch.Begin(nullptr);
+        CrimsonDrawCommand commands[4]{};
+        commands[0].kind = CRIMSON_DRAW_STATE_CLIP;
+        commands[0].left = 4.0f;
+        commands[0].top = 4.0f;
+        commands[0].right = 60.0f;
+        commands[0].bottom = 60.0f;
+        commands[1] = FillRect(0.0f, 0.0f, 64.0f, 64.0f, CrimsonColorRGBA{255, 255, 255, 255});
+        commands[2].kind = CRIMSON_DRAW_STATE_POP;
+        commands[3] = FillRect(0.0f, 0.0f, 8.0f, 8.0f, CrimsonColorRGBA{255, 255, 255, 255});
+        API_EXPECT(batch.Append(commands, 4) && batch.AcceptedAll());
+        API_EXPECT(batch.Instances().size() == 2);
+        const auto& clipped = batch.Instances()[0];
+        const auto& unclipped = batch.Instances()[1];
+        API_EXPECT(cmm::test::Near(clipped.clip[0], 4.0f) && cmm::test::Near(clipped.clip[2], 60.0f));
+        API_EXPECT(unclipped.clip[0] == 0.0f && unclipped.clip[2] == 0.0f);
+        API_EXPECT(clipped.clipDescriptorCount == 0 && unclipped.clipDescriptorCount == 0);
+        cmm::test::HeadlessTarget target;
+        target.Resize(64, 64);
+        std::uint8_t pixel[4]{};
+        API_EXPECT(target.Draw(batch));
+        API_EXPECT(target.Sample(30, 30, pixel) && pixel[3] == 255);
+        API_EXPECT(target.Sample(62, 62, pixel) && pixel[3] == 0);
+        API_EXPECT(target.Sample(2, 2, pixel) && pixel[3] == 255);
+
+        // 嵌套：矩形裁剪之后进入椭圆裁剪，矩形交集与唯一描述符都落在实例上。
+        // Nesting: an ellipse clip inside a rectangle clip leaves the intersection and the single descriptor
+        // on the instance.
+        GpuDrawBatch nested;
+        nested.Begin(nullptr);
+        CrimsonDrawCommand nestedCommands[3]{};
+        nestedCommands[0].kind = CRIMSON_DRAW_STATE_CLIP;
+        nestedCommands[0].left = 4.0f;
+        nestedCommands[0].top = 4.0f;
+        nestedCommands[0].right = 60.0f;
+        nestedCommands[0].bottom = 60.0f;
+        nestedCommands[1].kind = CRIMSON_DRAW_STATE_CLIP_ELLIPSE;
+        nestedCommands[1].left = 8.0f;
+        nestedCommands[1].top = 8.0f;
+        nestedCommands[1].right = 56.0f;
+        nestedCommands[1].bottom = 56.0f;
+        nestedCommands[2] = FillRect(0.0f, 0.0f, 64.0f, 64.0f, CrimsonColorRGBA{255, 255, 255, 255});
+        API_EXPECT(nested.Append(nestedCommands, 3) && nested.Instances().size() == 1);
+        API_EXPECT(nested.Instances()[0].clipDescriptorCount == 1);
+        API_EXPECT(cmm::test::Near(nested.Instances()[0].clip[0], 8.0f) &&
+                   cmm::test::Near(nested.Instances()[0].clip[3], 56.0f));
+        API_EXPECT(nested.ClipDescriptors().size() == 1 && nested.ClipDescriptors()[0].kind == 1);
+        // 两次弹出清空裁剪栈，之后的绘制回到不裁剪。
+        // Two pops empty the clip stack, so the drawing that follows returns to unclipped.
+        CrimsonDrawCommand extraPop[3]{};
+        extraPop[0].kind = CRIMSON_DRAW_STATE_POP;
+        extraPop[1].kind = CRIMSON_DRAW_STATE_POP;
+        extraPop[2] = FillRect(0.0f, 0.0f, 64.0f, 64.0f, CrimsonColorRGBA{255, 255, 255, 255});
+        API_EXPECT(nested.Append(extraPop, 3));
+        API_EXPECT(nested.Instances().back().clip[0] == 0.0f && nested.Instances().back().clip[2] == 0.0f);
+    }
+
+    // 图层路径：不带滤镜的图层只记录范围与不透明度，带滤镜的图层把滤镜链一起录下来；
+    // 参考光栅器按同一份滤镜链把覆盖扩散到内容框之外，没有滤镜时内容框外保持空白。
+    // The layer path: an unfiltered layer records its bounds and opacity, a filtered layer records the filter
+    // chain too. The reference rasterizer spreads coverage beyond the content box along that chain, while the
+    // unfiltered case stays empty outside the content.
+    {
+        GpuDrawBatch plain;
+        plain.Begin(nullptr);
+        CrimsonDrawCommand begin{};
+        CrimsonDrawPaint plainPaint{};
+        CrimsonLayerEffect plainLayer{};
+        SetLayer(begin, plainPaint, plainLayer, nullptr, 0, 8.0f, 8.0f, 24.0f, 24.0f, 0.5f);
+        CrimsonDrawCommand content = FillRect(12.0f, 12.0f, 20.0f, 20.0f, CrimsonColorRGBA{255, 255, 255, 255});
+        CrimsonDrawCommand end{};
+        end.kind = CRIMSON_DRAW_LAYER_END;
+        const CrimsonDrawCommand plainCommands[] = {begin, content, end};
+        API_EXPECT(plain.Append(plainCommands, 3) && plain.AcceptedAll());
+        API_EXPECT(plain.LayerOperations().size() == 1);
+        API_EXPECT(plain.LayerOperations()[0].filters.empty());
+        API_EXPECT(cmm::test::Near(plain.LayerOperations()[0].layer.opacity, 0.5f));
+        API_EXPECT(plain.LayerOperations()[0].layer.include_game_frame == 0);
+        API_EXPECT(plain.Instances().size() == 1);
+
+        GpuDrawBatch filtered;
+        filtered.Begin(nullptr);
+        CrimsonLayerFilter filters[2]{};
+        filters[0].struct_size = sizeof(filters[0]);
+        filters[0].kind = CRIMSON_LAYER_BLUR;
+        filters[0].radius = 6.0f;
+        filters[0].quality = 0.5f;
+        filters[0].edge = CRIMSON_BLUR_EDGE_CLAMP;
+        filters[1].struct_size = sizeof(filters[1]);
+        filters[1].kind = CRIMSON_LAYER_SHADOW;
+        filters[1].radius = 3.0f;
+        filters[1].offset[0] = 2.0f;
+        filters[1].offset[1] = -1.0f;
+        filters[1].color = CrimsonColorRGBA{0, 0, 0, 128};
+        CrimsonDrawCommand filteredBegin{};
+        CrimsonDrawPaint filteredPaint{};
+        CrimsonLayerEffect filteredLayer{};
+        SetLayer(filteredBegin, filteredPaint, filteredLayer, filters, 2, 8.0f, 8.0f, 24.0f, 24.0f, 1.0f);
+        const CrimsonDrawCommand filteredCommands[] = {filteredBegin, content, end};
+        API_EXPECT(filtered.Append(filteredCommands, 3) && filtered.AcceptedAll());
+        API_EXPECT(filtered.LayerOperations().size() == 1);
+        const auto& operations = filtered.LayerOperations().front();
+        API_EXPECT(operations.filters.size() == 2 && operations.layer.filter_count == 2);
+        API_EXPECT(operations.filters[0].kind == CRIMSON_LAYER_BLUR &&
+                   cmm::test::Near(operations.filters[0].radius, 6.0f));
+        API_EXPECT(operations.filters[1].kind == CRIMSON_LAYER_SHADOW &&
+                   cmm::test::Near(operations.filters[1].offset[0], 2.0f));
+
+        cmm::test::LayerSpec spec;
+        spec.first = 0;
+        spec.count = 1;
+        spec.bounds = {8.0f, 8.0f, 24.0f, 24.0f};
+        spec.opacity = 1.0f;
+        std::uint8_t pixel[4]{};
+        cmm::test::HeadlessTarget sharp;
+        sharp.Resize(32, 32);
+        const std::vector<cmm::test::LayerSpec> plainLayers{spec};
+        API_EXPECT(sharp.Draw(plain, plainLayers, nullptr) && sharp.RejectedLayers() == 0);
+        API_EXPECT(sharp.Sample(10, 16, pixel) && pixel[3] == 0);
+        API_EXPECT(sharp.Sample(16, 16, pixel) && pixel[3] == 255);
+        cmm::test::LayerSpec blurred = spec;
+        blurred.filterCount = 1;
+        blurred.filters[0].kind = cmm::test::LayerFilter::Kind::Blur;
+        blurred.filters[0].radius = 6.0f;
+        cmm::test::HeadlessTarget soft;
+        soft.Resize(32, 32);
+        const std::vector<cmm::test::LayerSpec> blurredLayers{blurred};
+        API_EXPECT(soft.Draw(plain, blurredLayers, nullptr) && soft.RejectedLayers() == 0);
+        API_EXPECT(soft.Sample(10, 16, pixel) && pixel[3] > 0);
+        API_EXPECT(soft.Sample(16, 16, pixel) && pixel[3] > 0 && pixel[3] <= 255);
+    }
+
+    // Mesh：每个三角形录成一个 kind 8 实例，逐顶点颜色落在 color、color1、color2 里。
+    // Mesh: each triangle records one kind 8 instance, with the per-vertex colours in color, color1 and color2.
+    {
+        const std::uint8_t texels[16] = {255, 255, 255, 255, 255, 255, 255, 255,
+                                         255, 255, 255, 255, 255, 255, 255, 255};
+        const CrimsonDrawMeshVertex vertices[3] = {
+            {0.0f, 0.0f, CrimsonColorRGBA{255, 0, 0, 255}, 0.0f, 0.0f},
+            {16.0f, 0.0f, CrimsonColorRGBA{0, 255, 0, 255}, 1.0f, 0.0f},
+            {0.0f, 16.0f, CrimsonColorRGBA{0, 0, 255, 255}, 0.0f, 1.0f},
+        };
+        const std::uint32_t indices[3] = {0, 1, 2};
+        CrimsonDrawCommand mesh{};
+        mesh.kind = CRIMSON_DRAW_MESH;
+        mesh.left = 0.0f;
+        mesh.top = 0.0f;
+        mesh.right = 16.0f;
+        mesh.bottom = 16.0f;
+        mesh.pixels = texels;
+        mesh.pixel_width = 2;
+        mesh.pixel_height = 2;
+        mesh.stride = 8;
+        mesh.byte_count = 16;
+        mesh.mesh_vertices = vertices;
+        mesh.mesh_vertex_count = 3;
+        mesh.mesh_indices = indices;
+        mesh.mesh_index_count = 3;
+        GpuDrawBatch batch;
+        batch.Begin(nullptr);
+        API_EXPECT(batch.Append(&mesh, 1) && batch.AcceptedAll());
+        API_EXPECT(batch.Instances().size() == 1);
+        const auto& instance = batch.Instances().front();
+        API_EXPECT(instance.params[0] == 8.0f);
+        API_EXPECT(cmm::test::Near(instance.color[0], 1.0f) && cmm::test::Near(instance.color[1], 0.0f));
+        API_EXPECT(cmm::test::Near(instance.color1[1], 1.0f) && cmm::test::Near(instance.color1[0], 0.0f));
+        API_EXPECT(cmm::test::Near(instance.color2[2], 1.0f) && cmm::test::Near(instance.color2[0], 0.0f));
+        cmm::test::HeadlessTarget target;
+        target.Resize(16, 16);
+        std::uint8_t nearFirst[4]{}, nearSecond[4]{}, nearThird[4]{};
+        API_EXPECT(target.Draw(batch));
+        API_EXPECT(target.Sample(2, 1, nearFirst) && target.Sample(13, 1, nearSecond) &&
+                   target.Sample(1, 13, nearThird));
+        API_EXPECT(nearFirst[2] > 150 && nearFirst[1] < 60 && nearFirst[0] < 60);
+        API_EXPECT(nearSecond[1] > 200 && nearSecond[2] < 60 && nearSecond[0] < 60);
+        API_EXPECT(nearThird[0] > 200 && nearThird[2] < 60 && nearThird[1] < 60);
+    }
+
+    std::printf("[PASS] TestDrawStateRecords\n");
+    return 0;
+}
+
 int TestApiOperations() {
+    // 公共绘制入口的两个用例在这里串起来：声明拒绝与录制状态覆盖，共享运行器无需改动。
+    // Both public drawing cases chain here — the declaration refusal and the recorded-state coverage — so the
+    // shared runner needs no edit.
+    if (TestGameFrameDeclaration() != 0) return 1;
+    if (TestDrawStateRecords() != 0) return 1;
     auto& registry = cmm::ModRegistry::Instance();
     registry.Clear();
     crimson::Client client;

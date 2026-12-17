@@ -27,15 +27,16 @@ FontStackCache& FontStackCache::Instance() {
     return *s_instance;
 }
 
-rendering::FontStack* FontStackCache::Get(const std::string& language) {
+std::shared_ptr<rendering::FontStack> FontStackCache::Get(const std::string& language) {
     auto& loader = FontLoader::Instance();
     const auto revision = loader.GameFontRevision();
     std::lock_guard<std::mutex> lock(mutex_);
-    if (entry_ && entry_->revision == revision && entry_->language == language) return &entry_->stack;
+    if (entry_ && entry_->revision == revision && entry_->language == language) return entry_->stack;
 
     auto entry = std::make_unique<Entry>();
     entry->revision = revision;
     entry->language = language;
+    entry->stack = std::make_shared<rendering::FontStack>();
     // 归档字节由加载器共享持有，缓存保留一份以维持字形数据有效。
     // The loader shares the archive bytes; the cache keeps a reference so glyph data stays valid.
     entry->sources = loader.GetGameFontSources(language);
@@ -62,9 +63,11 @@ rendering::FontStack* FontStackCache::Get(const std::string& language) {
             entry->faces.push_back(std::shared_ptr<rendering::NativeFont>(std::move(font)));
     }
 
-    for (const auto& face : entry->faces) entry->stack.Add(face);
+    for (const auto& face : entry->faces) entry->stack->Add(face);
     entry_ = std::move(entry);
-    return &entry_->stack;
+    // 返回共享引用：本次淘汰旧条目时，正在使用旧栈的调用方仍然安全。
+    // Return the shared reference: evicting the previous entry stays safe for callers still using the old stack.
+    return entry_->stack;
 }
 
 void FontStackCache::Invalidate() {

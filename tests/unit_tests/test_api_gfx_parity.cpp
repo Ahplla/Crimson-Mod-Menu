@@ -12,6 +12,8 @@
 #include <cstdio>
 #include <cstdint>
 #include <string>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
 // 断言宏：条件不成立时打印表达式与文件行号，并使当前测试函数返回 1（失败）
@@ -114,6 +116,30 @@ struct Palette {
     CrimsonColorRGBA command{64, 128, 192, 224};
     Color brush{64.0f / 255.0f, 128.0f / 255.0f, 192.0f / 255.0f, 224.0f / 255.0f};
 };
+
+// 常驻图像调用的检测器：宿主侧目前没有这个调用，所以检测结果是 false；一旦有人给 Surface 加上它，
+// 第 14 条用例的 static_assert 会立刻失败，提醒把缺口改成真正的对齐比较，而不是继续保留缺口说明。
+// Detector for a resident-image call: the host side has none today, so the detection is false; as soon as somebody
+// adds the call to Surface, the static_assert in case 14 fails and asks for the gap notice to become a real parity
+// comparison instead.
+template <class T, class = void>
+struct HasResidentImage : std::false_type {};
+template <class T>
+struct HasResidentImage<T, std::void_t<decltype(std::declval<T&>().DrawImage(
+    std::declval<std::uint64_t>(), cmm::gfx::MakeRect(0.0f, 0.0f, 1.0f, 1.0f)))>> : std::true_type {};
+
+// 常驻图像提供者：只认一个 1×1 的预乘红像素，把公共命令的常驻图像路径驱动起来。
+// Resident image provider: it serves a single 1x1 premultiplied red pixel so the public resident-image path runs.
+bool ProvideResidentImage(void* context, std::uint64_t id, const std::uint8_t** pixels, unsigned* width,
+                          unsigned* height, unsigned* stride, std::uint64_t* revision) {
+    if (!context || !id) return false;
+    *pixels = static_cast<const std::uint8_t*>(context);
+    *width = 1;
+    *height = 1;
+    *stride = 4;
+    *revision = 1;
+    return true;
+}
 
 } // namespace
 
@@ -399,6 +425,58 @@ int TestApiGfxParity() {
                                kColorEpsilon);
             }
         }
+    }
+
+    // 14. CRIMSON_DRAW_IMAGE（常驻图像）：公共命令由批次汇点按身份向提供者取一次像素，随后发一个 kind 6
+    //     四边形；宿主侧没有对应的常驻图像调用 —— Surface 只能按 gfx 位图身份绘制，与 create_image 的身份
+    //     不在同一个号段。这里不静默跳过：编译期检测把缺口钉住，语义最接近的 DrawBitmap 则断言几何与颜色
+    //     一致、图集块不同，证明只有身份来源不同。
+    // 14. CRIMSON_DRAW_IMAGE (resident image): the public command makes the batch sink fetch pixels once per
+    //     identity and emit one kind 6 quad, while the host side has no resident-image call — Surface can only draw
+    //     by gfx bitmap identity, which lives in a different id space than create_image. Nothing is skipped
+    //     silently: a compile-time check pins the gap, and the closest call, DrawBitmap, is asserted to record the
+    //     same geometry and colour with a different atlas block, proving identity is the only difference.
+    {
+        static_assert(!HasResidentImage<cmm::gfx::Surface>::value,
+                      "Surface gained a resident-image call: turn this gap notice into a parity comparison");
+        const std::uint8_t texel[4]{0, 0, 255, 255};   // 预乘红 / premultiplied red
+        CrimsonDrawCommand command{};
+        command.kind = CRIMSON_DRAW_IMAGE;
+        command.image_id = 9001;
+        command.left = 10.0f; command.top = 12.0f; command.right = 42.0f; command.bottom = 44.0f;
+        command.tint = {255, 255, 255, 255};
+        command.image_opacity = 1.0f;
+        commands.Begin();
+        commands.batch.SetImageProvider(&ProvideResidentImage, const_cast<std::uint8_t*>(texel));
+        CMM_EXPECT(recordCommand(command));
+        commands.batch.SetImageProvider(nullptr, nullptr);
+        surface.Begin();
+        Bitmap* raw = nullptr;
+        CMM_EXPECT(surface.surface.CreateBitmapFromPixels(texel, 1, 1, 4, &raw));
+        BitmapHolder bitmap(raw);
+        surface.surface.DrawBitmap(bitmap.get(), cmm::gfx::MakeRect(10.0f, 12.0f, 42.0f, 44.0f));
+        CMM_EXPECT(commands.Instances().size() == 1 && surface.Instances().size() == 1);
+        const auto& resident = commands.Instances()[0];
+        const auto& drawn = surface.Instances()[0];
+        for (int i = 0; i < 4; ++i)
+            CMM_EXPECT(std::fabs(resident.bounds[i] - drawn.bounds[i]) <= kGeometryEpsilon);
+        for (int i = 0; i < 4; ++i)
+            CMM_EXPECT(std::fabs(resident.color[i] - drawn.color[i]) <= kColorEpsilon);
+        // 两条路径都落到界面图集上的四边形（kind 6），但图集块来自各自的注册表，因此 uv 矩形必须不同。
+        // 相邻图集块在 uv 上只差一个纹素（1/2048 = 0.000488），所以这里用半纹素容差判定“不同”，
+        // 而不是复用几何容差 0.001 —— 后者比一个纹素还大，会把真正的区别当成相同。
+        // Both paths land on a quad in the UI atlas (kind 6), yet each atlas block comes from its own registry, so
+        // the uv rectangles must differ. Neighbouring atlas blocks differ by one texel in uv (1/2048 = 0.000488), so
+        // "different" is judged against half a texel rather than the 0.001 geometry tolerance, which is larger than a
+        // texel and would call a real difference identical.
+        CMM_EXPECT(cmm::test::Near(resident.params[0], 6.0f) && cmm::test::Near(drawn.params[0], 6.0f));
+        constexpr float kHalfTexel = 0.5f / 2048.0f;
+        bool differentBlock = false;
+        for (int i = 0; i < 4; ++i)
+            differentBlock = differentBlock || std::fabs(resident.texture[i] - drawn.texture[i]) > kHalfTexel;
+        CMM_EXPECT(differentBlock);
+        std::printf("[NOTE] TestApiGfxParity: the host has no resident-image Surface call — CRIMSON_DRAW_IMAGE "
+                    "exists only on the command path, and DrawBitmap is the closest call\n");
     }
 
     std::printf("[PASS] TestApiGfxParity\n");

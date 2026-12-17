@@ -1269,9 +1269,12 @@ PresentBackend::FrameResult PresentBackend::RenderOverlayOnly(
 
     m_copyGameFrame = false;
 
-    // 字体按游戏字体策略取当前语言的回退栈，第一个字面用于度量
-    // Fonts follow the game font policy: the fallback stack of the active language, whose first face measures text
-    rendering::FontStack* fonts =
+    // 字体按游戏字体策略取当前语言的回退栈，第一个字面用于度量；
+    // 缓存按共享所有权返回，本帧持有它，语言切换也不会在录制中途释放。
+    // Fonts follow the game font policy: the fallback stack of the active language, whose first face measures text.
+    // The cache hands the stack out with shared ownership; this frame holds it, so a language switch cannot release it
+    // halfway through recording.
+    const std::shared_ptr<rendering::FontStack> fonts =
         cmm::FontStackCache::Instance().Get(cmm::I18nManager::Instance().GetActiveLanguage());
     if (!fonts || fonts->Size() == 0) return res;
     if (!EnsureOverlayPipeline(selfModule)) return res;
@@ -1308,10 +1311,10 @@ PresentBackend::FrameResult PresentBackend::RenderOverlayOnly(
     // Begin clears the previous frame's instances and rewinds the atlas cursors (glyph and UI atlases stay
     // resident), so every frame records from scratch and no stale instance survives
     m_overlayBatch.Begin(fonts->Font(0));
-    m_overlayBatch.SetFonts(fonts);
+    m_overlayBatch.SetFonts(fonts.get());
     const float width = static_cast<float>(m_width);
     const float height = static_cast<float>(m_height);
-    m_overlaySurface.Attach(&m_overlayBatch, fonts, m_width, m_height);
+    m_overlaySurface.Attach(&m_overlayBatch, fonts.get(), m_width, m_height);
     res.keepOpen = renderCb(&m_overlaySurface, width, height);
     m_overlaySurface.Detach();
 
