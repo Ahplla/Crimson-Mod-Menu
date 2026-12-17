@@ -795,6 +795,13 @@ bool GpuDraw12::Initialize(ID3D12Device* device, DXGI_FORMAT format, unsigned sl
     state.RTVFormats[0] = format;
     state.SampleDesc.Count = 1;
     if (FAILED(device->CreateGraphicsPipelineState(&state, IID_PPV_ARGS(&ready.pipeline_)))) return false;
+    // SetColorSpace1 can switch to PQ without resizing. Keep both target formats ready.
+    if (format == DXGI_FORMAT_B8G8R8A8_UNORM) {
+        ready.overlayPipeline_ = ready.pipeline_;
+    } else {
+        state.RTVFormats[0] = DXGI_FORMAT_B8G8R8A8_UNORM;
+        if (FAILED(device->CreateGraphicsPipelineState(&state, IID_PPV_ARGS(&ready.overlayPipeline_)))) return false;
+    }
     // 描述符堆比帧槽多一格，最后一格固定为共享界面图集。
     // The descriptor heap has one entry more than the frame slots; the last one holds the shared UI atlas.
     const D3D12_DESCRIPTOR_HEAP_DESC desc{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, slots + 1,
@@ -895,7 +902,8 @@ bool GpuDraw12::EnsureUiAtlas(ID3D12GraphicsCommandList* list, Frame& frame, con
 }
 
 bool GpuDraw12::Record(ID3D12GraphicsCommandList* list, unsigned slot, D3D12_CPU_DESCRIPTOR_HANDLE target,
-                       unsigned width, unsigned height, const GpuDrawBatch& batch, float sdrWhiteNits) {
+                       unsigned width, unsigned height, const GpuDrawBatch& batch, float sdrWhiteNits,
+                       bool overlayTarget) {
     if (!Ready() || !list || slot >= frames_.size() || !width || !height || !batch.AcceptedAll()) return false;
     if (batch.Instances().empty()) return true;
     auto& frame = frames_[slot];
@@ -957,7 +965,7 @@ bool GpuDraw12::Record(ID3D12GraphicsCommandList* list, unsigned slot, D3D12_CPU
     const float constants[]{float(width), float(height), sdrWhiteNits, 0.f};
     list->SetDescriptorHeaps(1, &heap);
     list->SetGraphicsRootSignature(root_.Get());
-    list->SetPipelineState(pipeline_.Get());
+    list->SetPipelineState(overlayTarget ? overlayPipeline_.Get() : pipeline_.Get());
     list->SetGraphicsRootShaderResourceView(0, frame.instances->GetGPUVirtualAddress());
     list->SetGraphicsRootDescriptorTable(1, srv);
     list->SetGraphicsRoot32BitConstants(2, 4, constants, 0);

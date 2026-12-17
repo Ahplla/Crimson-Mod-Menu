@@ -179,7 +179,8 @@ class GpuDraw12 {
 public:
     bool Initialize(ID3D12Device* device, DXGI_FORMAT format, unsigned slots);
     bool Record(ID3D12GraphicsCommandList* list, unsigned slot, D3D12_CPU_DESCRIPTOR_HANDLE target,
-                unsigned width, unsigned height, const GpuDrawBatch& batch, float sdrWhiteNits = 0.f);
+                unsigned width, unsigned height, const GpuDrawBatch& batch, float sdrWhiteNits = 0.f,
+                bool overlayTarget = false);
     bool Ready() const noexcept { return pipeline_ != nullptr; }
 
 private:
@@ -198,7 +199,7 @@ private:
     bool EnsureUiAtlas(ID3D12GraphicsCommandList* list, Frame& frame, const GpuDrawBatch& batch);
     Microsoft::WRL::ComPtr<ID3D12Device> device_;
     Microsoft::WRL::ComPtr<ID3D12RootSignature> root_;
-    Microsoft::WRL::ComPtr<ID3D12PipelineState> pipeline_;
+    Microsoft::WRL::ComPtr<ID3D12PipelineState> pipeline_, overlayPipeline_;
     Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> descriptors_;
     unsigned descriptorSize_ = 0;
     Microsoft::WRL::ComPtr<ID3D12Resource> uiAtlas_;

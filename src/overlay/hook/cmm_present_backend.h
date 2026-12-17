@@ -158,10 +158,10 @@ private:
     // 通过 D3D12 命令队列提交当前帧
     // Submit the current frame through a D3D12 command queue
     bool SubmitD3D12(IDXGISwapChain* swapChain, ID3D12CommandQueue* queueOverride,
-                     const rendering::GpuDrawBatch* nativeBatch = nullptr, bool clearTarget = false);
+                     const rendering::GpuDrawBatch& nativeBatch, bool clearTarget = false);
     // 通过 D3D11 设备上下文提交当前帧
     // Submit the current frame through a D3D11 device context
-    bool SubmitD3D11(IDXGISwapChain* swapChain, const rendering::GpuDrawBatch* nativeBatch = nullptr);
+    bool SubmitD3D11(IDXGISwapChain* swapChain, const rendering::GpuDrawBatch& nativeBatch);
     // 交换链当前描述是否仍与绑定状态一致
     // Whether the swap chain's current desc still matches the bound state
     bool SwapChainMatchesBinding(IDXGISwapChain* swapChain) const;
@@ -233,7 +233,6 @@ private:
     // 不跨帧持有 backbuffer：每帧 GetBuffer、重写 RTV、提交后立即释放，否则 ResizeBuffers/重建交换链会失败
     // No back buffer is held across frames: each frame GetBuffer, rewrite the RTV and release right after submission; otherwise ResizeBuffers / swap-chain recreation fails
     ID3D12RootSignature*        m_rootSig = nullptr;
-    ID3D12PipelineState*        m_psoBlend = nullptr;
     ID3D12PipelineState*        m_psoOverwrite = nullptr;
     ID3D12DescriptorHeap*       m_srvHeap = nullptr;
     UINT                        m_srvStride = 0;
@@ -264,6 +263,7 @@ private:
     // Single-threaded devices cannot create deferred contexts, so use complete context-state swapping instead.
     ID3D11DeviceContext1* m_d3d11StateCtx = nullptr;
     ID3DDeviceContextState* m_d3d11PrivateState = nullptr;
+    ID3D11RenderTargetView*   m_d3d11OverlayRtv = nullptr;
     ID3D11Texture2D*          m_d3d11OverlayTex = nullptr;
     ID3D11ShaderResourceView* m_d3d11OverlaySrv = nullptr;
     ID3D11Texture2D*          m_d3d11SceneTex = nullptr;
@@ -271,7 +271,6 @@ private:
     ID3D11VertexShader*       m_d3d11Vs = nullptr;
     ID3D11PixelShader*        m_d3d11Ps = nullptr;
     ID3D11Buffer*             m_d3d11Cb = nullptr;
-    ID3D11BlendState*         m_d3d11Blend = nullptr;
     ID3D11BlendState*         m_d3d11Overwrite = nullptr;
     ID3D11RasterizerState*    m_d3d11Raster = nullptr;
     ID3D11SamplerState*       m_d3d11Sampler = nullptr;
