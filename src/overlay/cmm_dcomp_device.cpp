@@ -27,6 +27,48 @@ namespace {
 
 using Microsoft::WRL::ComPtr;
 
+// 合成交换链的颜色空间：按缓冲格式显式选定，不依赖驱动或 DWM 的默认值。
+// 判断与 hooked D3D12/D3D11 路径的 EffectiveColorSpace 一致，但只作用于本文件自己的合成链。
+// The composition swap chain's colour space, chosen explicitly from the buffer format instead of trusting the
+// driver or DWM default. The decisions match EffectiveColorSpace on the hooked D3D12/D3D11 paths and apply only
+// to the composition chain owned here.
+struct CompositionColorSpace {
+    DXGI_COLOR_SPACE_TYPE value = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+    // 线性 scRGB：提交前必须按 SDR 白点做一次线性缩放；sRGB 与 PQ 都不能再乘。
+    // Linear scRGB, which needs exactly one linear scale by the SDR white point at submit; sRGB and PQ must not.
+    bool linearScRgb = false;
+};
+
+// FP16 合成链的参考白点；只有线性 scRGB 分支使用它，今天创建的 BGRA8 链永远走 sRGB。
+// The reference white for an FP16 composition chain; only the linear scRGB branch uses it, because the BGRA8
+// chain created today always takes sRGB.
+constexpr float kCompositionSdrWhiteNits = 200.0f;
+
+CompositionColorSpace PickCompositionColorSpace(DXGI_FORMAT format) noexcept {
+    CompositionColorSpace chosen{};
+    switch (format) {
+        case DXGI_FORMAT_R16G16B16A16_FLOAT:
+            // FP16 缓冲是线性 scRGB：由着色器按白点缩放，颜色值本身不带编码。
+            // An FP16 buffer is linear scRGB: the shader scales by the white point and the values carry no encoding.
+            chosen.value = DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709;
+            chosen.linearScRgb = true;
+            break;
+        case DXGI_FORMAT_R10G10B10A2_UNORM:
+            // 10bit 缓冲按 HDR10 PQ 全范围标注，内容必须已是 PQ 编码值。
+            // A 10-bit buffer is tagged HDR10 PQ full range, so its content must already be PQ encoded.
+            chosen.value = DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+            chosen.linearScRgb = false;
+            break;
+        default:
+            // 8bit BGRA 就是 SDR sRGB，也就是本路径实际创建的格式。
+            // An 8-bit BGRA buffer is SDR sRGB, which is the format this path actually creates.
+            chosen.value = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+            chosen.linearScRgb = false;
+            break;
+    }
+    return chosen;
+}
+
 constexpr wchar_t kOverlayHostClassName[] = L"CrimsonModMenu.IndependentOverlayHost";
 
 template <typename Interface>
@@ -129,6 +171,10 @@ struct DcompBackend::Impl {
     // 合成交换链取代旧的 DComp surface：DirectComposition 只消费 DXGI 后台缓冲。
     // The composition swap chain replaces the old DComp surface: DirectComposition consumes the DXGI back buffer.
     ComPtr<IDXGISwapChain1> compositionSwapChain;
+    // 本代合成链选定的颜色空间：创建与重建时写入，提交时按它决定是否换算。
+    // The colour space chosen for this composition chain generation: written on create and resize, and read
+    // at submit to decide whether a conversion applies.
+    CompositionColorSpace compositionColorSpace{};
     // 记录式绘制目标：界面绘制先折成实例批次，再由 GPU 提交器一次画进后台缓冲。
     // The recording drawing target: UI drawing folds into an instance batch that the GPU submitter draws in one call.
     gfx::Surface drawingTarget;
@@ -315,6 +361,17 @@ struct DcompBackend::Impl {
         desc.AlphaMode = DXGI_ALPHA_MODE_PREMULTIPLIED;
         ComPtr<IDXGISwapChain1> chain;
         result = factory->CreateSwapChainForComposition(d3d11Device.Get(), &desc, nullptr, &chain);
+        // 显式标注合成链的颜色空间：BGRA8 即 SDR sRGB。以前没有这一步，标注取决于驱动与 DWM 的默认值，
+        // 与 hooked 路径各自选定的颜色空间没有一致性保证。
+        // Tag the composition chain's colour space explicitly: BGRA8 means SDR sRGB. Without this step the tag
+        // depended on the driver and DWM defaults, with no consistency guarantee against the hooked paths.
+        if (SUCCEEDED(result)) {
+            compositionColorSpace = PickCompositionColorSpace(desc.Format);
+            ComPtr<IDXGISwapChain3> chain3;
+            if (SUCCEEDED(chain.As(&chain3)) && chain3) {
+                if (FAILED(chain3->SetColorSpace1(compositionColorSpace.value))) result = E_FAIL;
+            }
+        }
         if (SUCCEEDED(result)) result = compositionVisual->SetContent(chain.Get());
         if (SUCCEEDED(result)) result = compositionDevice->Commit();
         if (FAILED(result)) return false;
@@ -480,7 +537,11 @@ struct DcompBackend::Impl {
                 backBuffer->Release();
                 return false;
             }
-            if (!gpuDraw.Record(d3d11Context.Get(), target, requestedWidth, requestedHeight, batch)) {
+            // 提交前按选定颜色空间做且只做一次换算：线性 scRGB 按 SDR 白点缩放，sRGB 与 PQ 保持原值。
+            // Exactly one conversion at submit, chosen by the tagged colour space: linear scRGB scales by the
+            // SDR white point, while sRGB and PQ keep their values.
+            const float white = compositionColorSpace.linearScRgb ? kCompositionSdrWhiteNits : 0.0f;
+            if (!gpuDraw.Record(d3d11Context.Get(), target, requestedWidth, requestedHeight, batch, white)) {
                 d3d11Context->OMSetRenderTargets(0, nullptr, nullptr);
                 target->Release();
                 backBuffer->Release();

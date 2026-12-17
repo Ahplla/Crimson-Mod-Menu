@@ -226,11 +226,11 @@ int TestPathDraw() {
     // 3. Rotated rectangle: a 45-degree square becomes a diamond, while the bounding box would also fill its corners.
     {
         record.Begin();
-        // 组合顺序与公共矩阵一致：先平移到居中，再旋转，最后移到目标中心。
-        // Composition matches the shared matrix: centre the square first, rotate it, then move it to the target's
-        // centre.
-        record.surface.SetTransform(Matrix::Translation(32.0f, 32.0f) * Matrix::Rotation(45.0f) *
-            Matrix::Translation(-10.0f, -10.0f));
+        // 公共矩阵的 A * B 先应用 A：因此先居中正方形，再旋转，最后移到目标中心。
+        // The shared matrix applies A first in A * B, so the square is centred first, rotated next and moved to
+        // the target centre last.
+        record.surface.SetTransform(Matrix::Translation(-10.0f, -10.0f) * Matrix::Rotation(45.0f) *
+            Matrix::Translation(32.0f, 32.0f));
         record.surface.FillRectangle(cmm::gfx::MakeRect(0.0f, 0.0f, 20.0f, 20.0f), white.get());
         record.surface.SetTransform(Matrix::Identity());
         // 旋转矩形走两个三角形，不再是一个轴对齐矩形实例。
@@ -287,8 +287,10 @@ int TestPathDraw() {
         CMM_EXPECT(record.surface.CreateBitmapFromPixels(texels.data(), 8, 8, 8 * 4, &rawBitmap));
         BitmapHolder bitmap(rawBitmap);
         record.Begin();
-        record.surface.SetTransform(Matrix::Translation(32.0f, 32.0f) * Matrix::Rotation(45.0f) *
-            Matrix::Translation(-10.0f, -10.0f));
+        // 公共矩阵的 A * B 先应用 A：先居中位图，再旋转，最后移到目标中心。
+        // The shared matrix applies A first in A * B: centre the bitmap, rotate it, then move it to the centre.
+        record.surface.SetTransform(Matrix::Translation(-10.0f, -10.0f) * Matrix::Rotation(45.0f) *
+            Matrix::Translation(32.0f, 32.0f));
         record.surface.DrawBitmap(bitmap.get(), cmm::gfx::MakeRect(0.0f, 0.0f, 20.0f, 20.0f));
         record.surface.SetTransform(Matrix::Identity());
         // 旋转位图仍是一个界面位图实例，但携带真实 UV 基底：两条 20px 边旋转 45° 后各 14.142px。
@@ -301,6 +303,15 @@ int TestPathDraw() {
         CMM_EXPECT(cmm::test::Near(sprite.uvBasis[1], 14.142f));
         CMM_EXPECT(cmm::test::Near(sprite.uvBasis[2], -14.142f));
         CMM_EXPECT(cmm::test::Near(sprite.uvBasis[3], 14.142f));
+        // bounds 的左上角是四边形的原点角（着色器按 bounds.xy + u*basis.xy + v*basis.zw 摆顶点），
+        // 写入包围框左上角会让整个平行四边形平移错位，这条断言正是为那次回归加的。
+        // bounds' top-left is the quad's origin corner, because the shader places vertices as
+        // bounds.xy + u*basis.xy + v*basis.zw; writing the bounding box corner shifts the whole parallelogram, and
+        // this assertion exists because of exactly that regression.
+        CMM_EXPECT(cmm::test::Near(sprite.bounds[0], 32.0f));
+        CMM_EXPECT(cmm::test::Near(sprite.bounds[1], 17.858f));
+        CMM_EXPECT(cmm::test::Near(sprite.bounds[2], 46.142f));
+        CMM_EXPECT(cmm::test::Near(sprite.bounds[3], 46.142f));
         // 采样点沿 TL→BR 对角线：左上取到红半（R 高、G 低），右下取到绿半；菱形之外与包围框角落都为空。
         // Samples along the TL-to-BR diagonal: the up-left pixel reads the red half, the down-right pixel the green
         // half, and both the outside of the diamond and its bounding-box corner stay empty.
