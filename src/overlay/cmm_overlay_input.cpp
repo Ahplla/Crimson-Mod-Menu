@@ -2554,9 +2554,11 @@ bool OverlayInput::HandleWin32Message(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                 case VK_ESCAPE: {
                     const ULONGLONG now = GetTickCount64();
                     m_lastWndProcEscTick.store(now, std::memory_order_release);
-                    if (!isRepeat && (now - m_lastPollEscTick.load(std::memory_order_acquire) > 120)) {
-                        PushAction(OverlayAction::BackOrClose);
-                    }
+                    // 本次按下归窗口消息所有：轮询不再按时间戳补发，慢帧里同一次按下只会退一级。
+                    // This press belongs to the window message; polling no longer re-fires on a timestamp, so one
+                    // press steps back exactly one level even when a frame is slow.
+                    m_escClaimedByWindow.store(true, std::memory_order_release);
+                    if (!isRepeat) PushAction(OverlayAction::BackOrClose);
                     return true;
                 }
                 case VK_UP:
@@ -3273,8 +3275,9 @@ void OverlayInput::UpdateFrame() {
             m_escRisingTick = now;
             m_escFallbackFired = false;
         } else if (escDown && !m_escFallbackFired && fgMatches && (now - m_escRisingTick >= 35)) {
-            const ULONGLONG lastWndEsc = m_lastWndProcEscTick.load(std::memory_order_acquire);
-            if (lastWndEsc < m_escRisingTick) {
+            // 窗口消息已经处理过本次按下时不再补发；所有权保留到松键为止。
+            // Skip the fallback once the window message handled this press; the claim holds until release.
+            if (!m_escClaimedByWindow.load(std::memory_order_acquire)) {
                 m_escFallbackFired = true;
                 m_lastPollEscTick.store(now, std::memory_order_release);
                 m_activeDevice.store(InputDevice::KeyboardMouse, std::memory_order_release);
@@ -3282,6 +3285,7 @@ void OverlayInput::UpdateFrame() {
             }
         } else if (!escDown) {
             m_escFallbackFired = false;
+            m_escClaimedByWindow.store(false, std::memory_order_release);
         }
         m_prevEscDown = escDown;
     } else {
