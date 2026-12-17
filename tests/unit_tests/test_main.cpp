@@ -1088,8 +1088,65 @@ int TestOverlayInputStateMachine() {
     input.SetToggleBindings("F5", "Back,LeftShoulder");
     input.Reset();
 
-    input.HandleWin32Message(nullptr, WM_KEYDOWN, VK_F5, 0);
-    CMM_EXPECT(input.ConsumePendingAction() == cmm::OverlayAction::ToggleOpen);
+    {
+        cmm::test::ScopedKeyboardState keyboard;
+        using cmm::OverlayAction;
+        const auto poll = [&](bool down, ULONGLONG ms) {
+            input.ProcessToggleKeyState(down, true, true, ms);
+        };
+        const auto press = [&] { input.HandleWin32Message(nullptr, WM_KEYDOWN, VK_F5, 1); };
+        // 窗口消息先到，随后打开菜单清空队列。慢帧中按住按键不得再次触发。
+        // WndProc arrives before the first sample. Opening resets the queue while F5 is still down.
+        press();
+        poll(true, 10);
+        CMM_EXPECT(input.ConsumePendingAction() == OverlayAction::ToggleOpen);
+        input.Reset();
+        poll(true, 340);
+        input.HandleWin32Message(nullptr, WM_KEYDOWN, VK_F5, (1LL << 30) | 1);
+        CMM_EXPECT(input.ConsumePendingAction() == OverlayAction::None);
+        poll(false, 350);
+
+        // 轮询等待窗口消息，超时后只派发一次。迟到的按键消息不得关闭菜单。
+        // Polling wins after the grace period. A late keydown must not close the menu.
+        poll(true, 400);
+        poll(true, 434);
+        CMM_EXPECT(input.ConsumePendingAction() == OverlayAction::None);
+        poll(true, 435);
+        CMM_EXPECT(input.ConsumePendingAction() == OverlayAction::ToggleOpen);
+        input.Reset();
+        poll(true, 765);
+        press();
+        CMM_EXPECT(input.ConsumePendingAction() == OverlayAction::None);
+        poll(false, 800);
+
+        // 两帧之间松开并再次按下应生效。
+        // A fresh press still works if release and repress both happen between frames.
+        input.ProcessToggleKeyState(true, false, true, 900);
+        CMM_EXPECT(input.ConsumePendingAction() == OverlayAction::ToggleOpen);
+        input.HandleWin32Message(nullptr, WM_KEYUP, VK_F5, (3LL << 30) | 1);
+        press();
+        CMM_EXPECT(input.ConsumePendingAction() == OverlayAction::ToggleOpen);
+        poll(false, 950);
+
+        // 切回前台时仍按住的按键不能触发。
+        // Returning to the foreground must not turn a held key into a press.
+        input.ProcessToggleKeyState(true, true, false, 1000);
+        poll(true, 1330);
+        CMM_EXPECT(input.ConsumePendingAction() == OverlayAction::None);
+        poll(false, 1350);
+
+        // Reproduce the 1,619 ms delay observed on Proton, then close with a new press.
+        press();
+        poll(true, 1400);
+        CMM_EXPECT(input.ConsumePendingAction() == OverlayAction::ToggleOpen);
+        input.Reset();
+        poll(true, 3019);
+        CMM_EXPECT(input.ConsumePendingAction() == OverlayAction::None);
+        poll(false, 3020);
+        press();
+        CMM_EXPECT(input.ConsumePendingAction() == OverlayAction::ToggleOpen);
+        poll(false, 3021);
+    }
 
     // Esc 为逐级返回键（不再使用 Backspace 作为返回键）；重按 auto-repeat 须被忽略
     // Esc is the hierarchical Back key (Backspace is no longer mapped to Back); key auto-repeat must be ignored
