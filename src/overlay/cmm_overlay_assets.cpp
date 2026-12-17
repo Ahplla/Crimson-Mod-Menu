@@ -1135,8 +1135,28 @@ void OverlayAssets::DrawNativeGlow(gfx::Surface* dc, NativeGlow kind, const gfx:
             for (int c=0; c<4; ++c) m_nativeGlowScratch[(std::size_t(y+1)*uploadWidth+x+1)*4+c] =
                 std::uint8_t(std::lround(std::clamp(color[c]*mask,0.0f,1.0f)*255));
         }
-        // 位图与内容等大，线性采样的边缘环绕由绘制目标自身收边，不再需要复制一圈边缘像素。
-        // The bitmap matches its content, and the drawing target clamps edges for linear sampling, so no pixel ring is duplicated.
+        // 把内容最外圈像素复制进 1px 边环。线性采样在四边形边缘可能读到环内纹素（目标缩放或小数偏移时，
+        // D3D 与无头光栅器都会），环因此必须是钳制等效的有效像素，而不是上次合成留下的残留——否则边缘
+        // 像素取决于合成历史。先填内容行的左右环列，再整行复制顶底环（含四角）。
+        // Duplicate the outermost content pixels into the 1px ring. Linear sampling at the quad edge can read
+        // ring texels (when the destination is scaled or fractionally offset, in both the D3D sampler and the
+        // headless rasterizer), so the ring must hold clamp-equivalent valid pixels instead of residue from
+        // the previous composition — otherwise edge pixels depend on composition history. Fill the left/right
+        // ring columns of the content rows first, then copy the top/bottom ring rows whole (corners included).
+        for (UINT y = 1; y <= height; ++y) {
+            std::memcpy(&m_nativeGlowScratch[(std::size_t(y) * uploadWidth) * 4],
+                        &m_nativeGlowScratch[(std::size_t(y) * uploadWidth + 1) * 4], 4);
+            std::memcpy(&m_nativeGlowScratch[(std::size_t(y) * uploadWidth + uploadWidth - 1) * 4],
+                        &m_nativeGlowScratch[(std::size_t(y) * uploadWidth + width) * 4], 4);
+        }
+        std::memcpy(&m_nativeGlowScratch[0], &m_nativeGlowScratch[std::size_t(uploadWidth) * 4],
+                    std::size_t(uploadWidth) * 4);
+        std::memcpy(&m_nativeGlowScratch[std::size_t(uploadHeight - 1) * uploadWidth * 4],
+                    &m_nativeGlowScratch[std::size_t(height) * uploadWidth * 4],
+                    std::size_t(uploadWidth) * 4);
+        // 位图比内容多一圈环，环内是复制的边缘像素：任何读到环的采样都等同于边缘钳制，与合成历史无关。
+        // The bitmap carries one ring around its content, and the ring holds duplicated edge pixels: any
+        // sample that reads the ring sees exactly edge clamping, independent of composition history.
         if (!RegisterBitmap(dc, m_nativeGlowScratch, uploadWidth, uploadHeight, &cache->bitmap) || !cache->bitmap) {
             cache->width=0;
             return;

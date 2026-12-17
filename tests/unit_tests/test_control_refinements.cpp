@@ -273,10 +273,30 @@ int TestControlRefinements() {
     CONTROL_CHECK(draw(0, low) && draw(1, high));
     const auto& row = model.rows[1];
     const float trackTop = std::floor(row.bounds.top + (row.row_height - Layout::kGaugeHeight) * .5f);
-    CONTROL_CHECK(sameRecords(regionInstances(low, row.sliderTrackBounds.left - 6, trackTop - 7,
-                                              row.sliderTrackBounds.right + 6, trackTop + 12),
-                              regionInstances(high, row.sliderTrackBounds.left - 6, trackTop - 7,
-                                              row.sliderTrackBounds.right + 6, trackTop + 12)));
+    const auto lowTrack = regionInstances(low, row.sliderTrackBounds.left - 6, trackTop - 7,
+                                          row.sliderTrackBounds.right + 6, trackTop + 12);
+    const auto highTrack = regionInstances(high, row.sliderTrackBounds.left - 6, trackTop - 7,
+                                           row.sliderTrackBounds.right + 6, trackTop + 12);
+    if (!sameRecords(lowTrack, highTrack)) {
+        // 打印首个不一致的实例字段，区分“活动拇指改变轨道绘制”的产品变化与记录格式变化。
+        // Print the first differing instance field to separate a product change in track drawing from a recording
+        // format change, without a rebuild.
+        const size_t n = (std::min)(lowTrack.size(), highTrack.size());
+        std::printf("[REFINE] track instances low=%zu high=%zu\n", lowTrack.size(), highTrack.size());
+        for (size_t i = 0; i < n; ++i) {
+            const auto& a = lowTrack[i];
+            const auto& b = highTrack[i];
+            if (std::memcmp(&a, &b, sizeof(Instance)) == 0) continue;
+            std::printf("[REFINE] first diff index=%zu low bounds=%g,%g,%g,%g params=%g,%g,%g color=%g,%g,%g,%g\n",
+                        i, a.bounds[0], a.bounds[1], a.bounds[2], a.bounds[3],
+                        a.params[0], a.params[1], a.params[2], a.color[0], a.color[1], a.color[2], a.color[3]);
+            std::printf("[REFINE] first diff index=%zu high bounds=%g,%g,%g,%g params=%g,%g,%g color=%g,%g,%g,%g\n",
+                        i, b.bounds[0], b.bounds[1], b.bounds[2], b.bounds[3],
+                        b.params[0], b.params[1], b.params[2], b.color[0], b.color[1], b.color[2], b.color[3]);
+            break;
+        }
+    }
+    CONTROL_CHECK(sameRecords(lowTrack, highTrack));
     CONTROL_CHECK(!sameRecords(low, high));
 
     // 通过公开接口验证空位显式开启、图标移除和内容刷新，再用真实排版及绘制比较文字区域。
@@ -338,6 +358,7 @@ int TestControlRefinements() {
         ControlRefinementTestAccess::Layout(controller, vp);
         const float iconHeight = model.rows[0].row_height;
         const float titleHeight = model.rows[0].presentation_title_height;
+        const float lowInset = model.rows[0].TitleTextInset();
         CONTROL_CHECK(titleHeight > controller.GetTheme().FormatTable()->GetFontSize() * 2);
         CONTROL_CHECK(draw(0, low));
         model.rows[0].item.icon.reset();
@@ -350,10 +371,32 @@ int TestControlRefinements() {
         CONTROL_CHECK(draw(0, high) && !sameRecords(low, high));
         // 文字区域必须完全一致：图标槽的变化只允许出现在图标列。
         // The text area must stay identical: the icon-slot change may only reach the icon column.
-        CONTROL_CHECK(sameRecords(regionInstances(low, blank.bounds.left + blank.TitleTextInset(), blank.bounds.top,
-                                                  blank.bounds.right, std::min(400.0f, blank.bounds.bottom)),
-                                  regionInstances(high, blank.bounds.left + blank.TitleTextInset(), blank.bounds.top,
-                                                  blank.bounds.right, std::min(400.0f, blank.bounds.bottom))));
+        const auto lowText = regionInstances(low, blank.bounds.left + blank.TitleTextInset(), blank.bounds.top,
+                                             blank.bounds.right, std::min(400.0f, blank.bounds.bottom));
+        const auto highText = regionInstances(high, blank.bounds.left + blank.TitleTextInset(), blank.bounds.top,
+                                              blank.bounds.right, std::min(400.0f, blank.bounds.bottom));
+        if (!sameRecords(lowText, highText)) {
+            // 打印区域实例数、两侧文字起点与首个不一致实例，区分产品排版变化与记录格式变化。
+            // Print the region instance counts, both text insets and the first differing instance to separate a
+            // product layout change from a recording-format change without a rebuild.
+            std::printf("[REFINE] text region low=%zu high=%zu inset low=%g high=%g row=%g,%g,%g,%g\n",
+                        lowText.size(), highText.size(), lowInset, blank.TitleTextInset(),
+                        blank.bounds.left, blank.bounds.top, blank.bounds.right, blank.bounds.bottom);
+            const size_t n = (std::min)(lowText.size(), highText.size());
+            for (size_t i = 0; i < n; ++i) {
+                const auto& a = lowText[i];
+                const auto& b = highText[i];
+                if (std::memcmp(&a, &b, sizeof(Instance)) == 0) continue;
+                std::printf("[REFINE] text first diff index=%zu low bounds=%g,%g,%g,%g params=%g,%g,%g color=%g,%g,%g,%g\n",
+                            i, a.bounds[0], a.bounds[1], a.bounds[2], a.bounds[3],
+                            a.params[0], a.params[1], a.params[2], a.color[0], a.color[1], a.color[2], a.color[3]);
+                std::printf("[REFINE] text first diff index=%zu high bounds=%g,%g,%g,%g params=%g,%g,%g color=%g,%g,%g,%g\n",
+                            i, b.bounds[0], b.bounds[1], b.bounds[2], b.bounds[3],
+                            b.params[0], b.params[1], b.params[2], b.color[0], b.color[1], b.color[2], b.color[3]);
+                break;
+            }
+        }
+        CONTROL_CHECK(sameRecords(lowText, highText));
         model.rows[0].item.presentation &= ~CRIMSON_PRESENTATION_RESERVE_ICON_SPACE;
         model.rows[0].height_computed = false;
         ControlRefinementTestAccess::Layout(controller, vp);

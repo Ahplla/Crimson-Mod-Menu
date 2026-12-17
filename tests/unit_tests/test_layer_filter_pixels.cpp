@@ -7,6 +7,7 @@
 #include <dxgi1_4.h>
 #include <wrl/client.h>
 
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -17,6 +18,14 @@
 // matrix, with D3D11 and D3D12 compared pixel for pixel. Two hand-written pass chains are exactly where drift
 // hides, so the cross-backend comparison is the assertion that matters; the per-backend samples state what the
 // effect did on its own.
+//
+// 几何的取法让每个断言都能从高斯函数推出，而不是拟合实测值：方块 32x32，模糊 sigma 4，
+// 因此中心距每条边 4 sigma，归一化核之下应当接近不透明；距边 2 像素的采样点处于过渡带；
+// 图层范围之外的点合成从不触碰，必须严格为零。
+// The geometry is chosen so every assertion follows from the Gaussian instead of being fitted to a measurement:
+// a 32x32 square blurred with sigma 4 puts the centre 4 sigma from every edge, so the normalized kernel leaves it
+// near opaque; a sample 2 px outside an edge sits in the transition band; and a point outside the layer bounds is
+// never touched by the composite and must stay exactly zero.
 
 #define CMM_EXPECT_FILTER(condition) do { \
     if (!(condition)) { \
@@ -31,16 +40,21 @@ using Microsoft::WRL::ComPtr;
 using cmm::rendering::GpuDraw11;
 using cmm::rendering::GpuDraw12;
 using cmm::rendering::GpuDrawBatch;
+using cmm::rendering::Rect;
 
 constexpr unsigned kSize = 64;
 constexpr unsigned kPixels = kSize * kSize * 4;
 
-// 已知形状：16x16 不透明白方块，位于图层内部的 (24,24)。
-// The known shape: a 16x16 opaque white square at (24,24) inside the layer.
-constexpr float kSquareLeft = 24.0f;
-constexpr float kSquareTop = 24.0f;
-constexpr float kSquareRight = 40.0f;
-constexpr float kSquareBottom = 40.0f;
+// 已知形状：32x32 不透明白方块，中心 (32,32)，图层范围 (4,4)-(60,60)。
+// The known shape: a 32x32 opaque white square centred at (32,32) inside layer bounds (4,4)-(60,60).
+constexpr float kSquareLeft = 16.0f;
+constexpr float kSquareTop = 16.0f;
+constexpr float kSquareRight = 48.0f;
+constexpr float kSquareBottom = 48.0f;
+constexpr float kLayerLeft = 4.0f;
+constexpr float kLayerTop = 4.0f;
+constexpr float kLayerRight = 60.0f;
+constexpr float kLayerBottom = 60.0f;
 
 const CrimsonColorRGBA kWhite{255, 255, 255, 255};
 
@@ -103,6 +117,11 @@ struct Target12 {
     ComPtr<ID3D12Resource> readback;
     GpuDraw12 renderer;
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
+    // 每帧递增的围栏值：重复使用同一个值会让 SetEventOnCompletion 立即返回，
+    // 读回的就是上一帧的像素而不是本帧的。
+    // A fence value that increments every frame: reusing one value makes SetEventOnCompletion return
+    // immediately, so the readback would return the previous frame's pixels instead of this frame's.
+    UINT64 fenceValue = 0;
 
     bool Initialize() {
         ComPtr<IDXGIFactory4> factory;
@@ -117,6 +136,10 @@ struct Target12 {
             return false;
         if (FAILED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.Get(), nullptr,
                                              IID_PPV_ARGS(&list)))) return false;
+        // 创建出的命令列表处于记录状态，必须先关闭，否则第一次 Render 里的 allocator->Reset 会失败。
+        // A freshly created command list is in the recording state and must be closed, otherwise the first
+        // Render's allocator->Reset fails.
+        if (FAILED(list->Close())) return false;
         if (FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)))) return false;
         D3D12_DESCRIPTOR_HEAP_DESC heapDesc{};
         heapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
@@ -180,8 +203,9 @@ struct Target12 {
         if (FAILED(list->Close())) return false;
         ID3D12CommandList* const lists[]{list.Get()};
         queue->ExecuteCommandLists(1, lists);
-        if (FAILED(queue->Signal(fence.Get(), 1))) return false;
-        if (FAILED(fence->SetEventOnCompletion(1, nullptr))) return false;
+        ++fenceValue;
+        if (FAILED(queue->Signal(fence.Get(), fenceValue))) return false;
+        if (FAILED(fence->SetEventOnCompletion(fenceValue, nullptr))) return false;
         void* mapped = nullptr;
         const D3D12_RANGE readRange{0, static_cast<size_t>(footprint.Footprint.RowPitch) * kSize};
         if (FAILED(readback->Map(0, &readRange, &mapped))) return false;
@@ -198,7 +222,7 @@ struct Target12 {
 
 // ---------------------------------------------------------------- batch builders
 
-// BGRA 目标上的一个像素；返回 b、g、r、a。
+// BGRA 目标上的一个像素：b、g、r、a。
 // One pixel on the BGRA target: b, g, r, a.
 struct Sample {
     int blue = 0, green = 0, red = 0, alpha = 0;
@@ -217,6 +241,54 @@ Sample At(const std::vector<std::uint8_t>& pixels, unsigned x, unsigned y) {
     return Sample{pixel[0], pixel[1], pixel[2], pixel[3]};
 }
 
+// 生成一张纯色 BGRA 图，alpha 为 255（预乘下与直通相同）。
+// Build a solid BGRA image with alpha 255 (identical premultiplied and straight).
+void SolidImage(std::vector<std::uint8_t>& buffer, unsigned width, unsigned height, std::uint8_t b,
+                std::uint8_t g, std::uint8_t r) {
+    buffer.assign(size_t(width) * height * 4, 0);
+    for (size_t i = 0; i < buffer.size(); i += 4) {
+        buffer[i] = b;
+        buffer[i + 1] = g;
+        buffer[i + 2] = r;
+        buffer[i + 3] = 255;
+    }
+}
+
+// 常驻图像提供者桩：按登记的标识返回纯色图，供命令级退化测试使用。
+// Resident image provider stub: returns a solid image per registered identity, for the command-level
+// degradation test.
+// 自适应瓦片：宽高各取图集一半，四张恰好装满整个图集，第五张必定分配失败。
+// Adaptive tiles: half the atlas in each dimension, so four exactly fill it and a fifth must fail.
+constexpr unsigned kTileWidth = GpuDrawBatch::UiAtlasWidth / 2;
+constexpr unsigned kTileHeight = GpuDrawBatch::UiAtlasHeight / 2;
+
+struct StubProvider {
+    std::uint64_t ids[8]{};
+    const std::vector<std::uint8_t>* pixels[8]{};
+    unsigned count = 0;
+
+    void Add(std::uint64_t id, const std::vector<std::uint8_t>& buffer) {
+        ids[count] = id;
+        pixels[count] = &buffer;
+        ++count;
+    }
+
+    static bool Fetch(void* context, std::uint64_t id, const std::uint8_t** pixels, unsigned* width,
+                      unsigned* height, unsigned* stride, std::uint64_t* revision) {
+        const auto* self = static_cast<const StubProvider*>(context);
+        for (unsigned i = 0; i < self->count; ++i) {
+            if (self->ids[i] != id) continue;
+            *pixels = self->pixels[i]->data();
+            *width = kTileWidth;
+            *height = kTileHeight;
+            *stride = kTileWidth * 4;
+            *revision = 1;
+            return true;
+        }
+        return false;
+    }
+};
+
 CrimsonLayerFilter Filter(int kind) {
     CrimsonLayerFilter filter{};
     filter.struct_size = sizeof(filter);
@@ -228,16 +300,16 @@ CrimsonLayerFilter Filter(int kind) {
     return filter;
 }
 
-// 一个图层：范围、滤镜链、内部画一个已知方块。
+// 一个图层：范围、滤镜链、内部画已知方块。
 // One layer: bounds, filter chain and the known square drawn inside it.
-bool BuildLayer(GpuDrawBatch& batch, float right, float bottom, const CrimsonLayerFilter* filters,
-                unsigned filterCount, float opacity = 1.0f, bool skipFallback = false, float squareRight = kSquareRight) {
+bool BuildLayer(GpuDrawBatch& batch, const CrimsonLayerFilter* filters, unsigned filterCount,
+                float opacity = 1.0f, bool skipFallback = false) {
     CrimsonLayerEffect layer{};
     layer.struct_size = sizeof(layer);
-    layer.left = 4.0f;
-    layer.top = 4.0f;
-    layer.right = right;
-    layer.bottom = bottom;
+    layer.left = kLayerLeft;
+    layer.top = kLayerTop;
+    layer.right = kLayerRight;
+    layer.bottom = kLayerBottom;
     layer.opacity = opacity;
     layer.filter_count = filterCount;
     layer.filters = filterCount ? filters : nullptr;
@@ -250,15 +322,15 @@ bool BuildLayer(GpuDrawBatch& batch, float right, float bottom, const CrimsonLay
 
     CrimsonDrawCommand commands[3]{};
     commands[0].kind = CRIMSON_DRAW_LAYER_BEGIN;
-    commands[0].left = layer.left;
-    commands[0].top = layer.top;
-    commands[0].right = layer.right;
-    commands[0].bottom = layer.bottom;
+    commands[0].left = kLayerLeft;
+    commands[0].top = kLayerTop;
+    commands[0].right = kLayerRight;
+    commands[0].bottom = kLayerBottom;
     commands[0].paint = &paint;
     commands[1].kind = CRIMSON_DRAW_FILL_RECT;
     commands[1].left = kSquareLeft;
     commands[1].top = kSquareTop;
-    commands[1].right = squareRight;
+    commands[1].right = kSquareRight;
     commands[1].bottom = kSquareBottom;
     commands[1].color = kWhite;
     commands[2].kind = CRIMSON_DRAW_LAYER_END;
@@ -267,9 +339,9 @@ bool BuildLayer(GpuDrawBatch& batch, float right, float bottom, const CrimsonLay
 
 bool BuildBlur(GpuDrawBatch& batch) {
     CrimsonLayerFilter blur = Filter(CRIMSON_LAYER_BLUR);
-    blur.radius = 8.0f;
+    blur.radius = 8.0f;   // sigma = radius * 0.5 = 4
     blur.quality = 0.5f;
-    return BuildLayer(batch, 56.0f, 56.0f, &blur, 1);
+    return BuildLayer(batch, &blur, 1);
 }
 
 bool BuildShadow(GpuDrawBatch& batch) {
@@ -279,13 +351,14 @@ bool BuildShadow(GpuDrawBatch& batch) {
     shadow.offset[0] = 8.0f;
     shadow.offset[1] = 0.0f;
     shadow.color = {0, 0, 0, 191};
-    return BuildLayer(batch, 56.0f, 56.0f, &shadow, 1);
+    return BuildLayer(batch, &shadow, 1);
 }
 
-bool BuildGrade(GpuDrawBatch& batch) {
+bool BuildGrade(GpuDrawBatch& batch, float amount = 1.0f) {
     CrimsonLayerFilter grade = Filter(CRIMSON_LAYER_COLOR_MATRIX);
-    // 红色通道归零，绿蓝恒等，最后一行是加性偏移。
-    // Red goes to zero, green and blue stay identity, and the last row is the additive offset.
+    grade.matrix_amount = amount;
+    // 红色通道归零，绿蓝与 alpha 恒等，最后一行是加性偏移（全零）。
+    // Red goes to zero, green, blue and alpha stay identity, and the last row is the additive offset (all zero).
     const float matrix[20] = {
         0.0f, 0.0f, 0.0f, 0.0f,
         0.0f, 1.0f, 0.0f, 0.0f,
@@ -293,7 +366,7 @@ bool BuildGrade(GpuDrawBatch& batch) {
         0.0f, 0.0f, 0.0f, 1.0f,
         0.0f, 0.0f, 0.0f, 0.0f};
     std::memcpy(grade.matrix, matrix, sizeof(matrix));
-    return BuildLayer(batch, 56.0f, 56.0f, &grade, 1);
+    return BuildLayer(batch, &grade, 1);
 }
 
 // 被拒的滤镜链：四条滤镜超过声明的上限，图层保留但按无滤镜绘制。
@@ -305,16 +378,58 @@ bool BuildRejected(GpuDrawBatch& batch) {
         filter.radius = 8.0f;
         filter.quality = 0.5f;
     }
-    return BuildLayer(batch, 56.0f, 56.0f, filters, 4);
+    return BuildLayer(batch, filters, 4);
 }
 
 bool BuildSkip(GpuDrawBatch& batch) {
     CrimsonLayerFilter blur = Filter(CRIMSON_LAYER_BLUR);
     blur.radius = 8.0f;
     // 回退声明为跳过：拿不到离屏目标时整层不画，绝不画成不带滤镜的样子。
-    // The fallback is Skip: with no offscreen target the whole layer draws nothing rather than drawing
-    // unfiltered.
-    return BuildLayer(batch, 56.0f, 56.0f, &blur, 1, 1.0f, true);
+    // The fallback is Skip: with no offscreen target the whole layer draws nothing rather than drawing unfiltered.
+    return BuildLayer(batch, &blur, 1, 1.0f, true);
+}
+
+// 边缘取样模式：方块贴着设备左边界（列 0..2），图层范围覆盖整宽，因此模糊抽样会越过纹理左边界。
+// 采样点 (1,32) 处三种模式可区分：夹取对每个越界抽样都重复白色边缘像素（最亮），镜像只在前几步
+// 反射回方块（居中），重复绕到右侧空白（最暗）。
+// Edge sampling modes: the square sits flush against the left device edge (columns 0..2) and the layer
+// spans the full width, so blur taps cross the left texture boundary. At the sample point (1,32) the
+// three modes are distinguishable: clamp repeats the white edge texel for every out-of-range tap
+// (brightest), mirror reflects back into the square only for the first few taps (middle), wrap wraps
+// to the empty right side (darkest).
+bool BuildEdge(GpuDrawBatch& batch, int edge) {
+    CrimsonLayerFilter blur = Filter(CRIMSON_LAYER_BLUR);
+    blur.radius = 8.0f;   // sigma = 4
+    blur.quality = 1.0f;  // taps = 12
+    blur.edge = edge;
+    CrimsonLayerEffect layer{};
+    layer.struct_size = sizeof(layer);
+    layer.left = 0.0f;
+    layer.top = 24.0f;
+    layer.right = float(kSize);
+    layer.bottom = 40.0f;
+    layer.opacity = 1.0f;
+    layer.filter_count = 1;
+    layer.filters = &blur;
+    layer.include_game_frame = 0;
+    CrimsonDrawPaint paint{};
+    paint.struct_size = sizeof(paint);
+    paint.layer = &layer;
+    CrimsonDrawCommand commands[3]{};
+    commands[0].kind = CRIMSON_DRAW_LAYER_BEGIN;
+    commands[0].left = layer.left;
+    commands[0].top = layer.top;
+    commands[0].right = layer.right;
+    commands[0].bottom = layer.bottom;
+    commands[0].paint = &paint;
+    commands[1].kind = CRIMSON_DRAW_FILL_RECT;
+    commands[1].left = 0.0f;
+    commands[1].top = 30.0f;
+    commands[1].right = 3.0f;
+    commands[1].bottom = 34.0f;
+    commands[1].color = kWhite;
+    commands[2].kind = CRIMSON_DRAW_LAYER_END;
+    return batch.Append(commands, 3);
 }
 
 // ---------------------------------------------------------------- comparisons
@@ -358,7 +473,7 @@ int RunBoth(const char* label, const GpuDrawBatch& batch, Target11& target11, Ta
         std::fprintf(stderr, "%s: D3D12 record failed\n", label);
         return 1;
     }
-    if (check(pixels11) != 0 || check(pixels12) != 0) return 1;
+    if (check(pixels11, "D3D11") != 0 || check(pixels12, "D3D12") != 0) return 1;
     return CompareBackends(pixels11, pixels12, label);
 }
 
@@ -376,8 +491,11 @@ int TestLayerFilterPixels() {
         return 0;
     }
 
-    // ---- 模糊：方块中心保持不透明，边缘外出现过渡，远处必须仍然为空。
-    // ---- Blur: the centre stays opaque, a gradient appears outside the edge and the far field stays empty.
+    // ---- 模糊：中心距每条边 4 sigma，归一化核之下接近不透明；距边 2 像素处于过渡带；
+    //      图层范围之外合成从不触碰，必须严格为零。
+    // ---- Blur: the centre is 4 sigma from every edge and stays near opaque under the normalized kernel; a sample
+    // 2 px outside an edge sits in the transition band; outside the layer bounds the composite never touches and
+    // the pixel must stay exactly zero.
     {
         GpuDrawBatch batch;
         batch.Begin(nullptr);
@@ -386,104 +504,124 @@ int TestLayerFilterPixels() {
         CMM_EXPECT_FILTER(batch.LayerOperations()[0].layer.filter_count == 1);
         CMM_EXPECT_FILTER(batch.LayerOperations()[0].filters.size() == 1);
         const int result = RunBoth("blur", batch, target11, target12,
-            [](const std::vector<std::uint8_t>& pixels) {
+            [](const std::vector<std::uint8_t>& pixels, const char* backend) {
                 const auto centre = At(pixels, 32, 32);
-                const auto leftEdge = At(pixels, 22, 32);
-                const auto topEdge = At(pixels, 32, 20);
-                const auto farCorner = At(pixels, 6, 6);
+                const auto leftEdge = At(pixels, 14, 32);
+                const auto topEdge = At(pixels, 32, 14);
+                const auto outside = At(pixels, 2, 2);
                 if (centre.alpha < 240) {
-                    std::fprintf(stderr, "blur: centre alpha %d should stay near opaque\n", centre.alpha);
+                    std::fprintf(stderr, "blur/%s: centre alpha %d should stay near opaque (4 sigma from every edge)\n",
+                                 backend, centre.alpha);
                     return 1;
                 }
-                if (leftEdge.alpha <= 0 || leftEdge.alpha >= 240) {
-                    std::fprintf(stderr, "blur: 2 px left of the edge alpha %d should be a partial edge\n",
-                                 leftEdge.alpha);
+                if (leftEdge.alpha <= 0 || leftEdge.alpha >= centre.alpha) {
+                    std::fprintf(stderr, "blur/%s: 2 px outside the left edge alpha %d should be a partial edge below the centre %d\n",
+                                 backend, leftEdge.alpha, centre.alpha);
                     return 1;
                 }
-                if (topEdge.alpha <= 0 || topEdge.alpha >= 240) {
-                    std::fprintf(stderr, "blur: 4 px above the edge alpha %d should be a partial edge\n",
-                                 topEdge.alpha);
+                if (topEdge.alpha <= 0 || topEdge.alpha >= centre.alpha) {
+                    std::fprintf(stderr, "blur/%s: 2 px above the top edge alpha %d should be a partial edge below the centre %d\n",
+                                 backend, topEdge.alpha, centre.alpha);
                     return 1;
                 }
-                if (farCorner.alpha != 0) {
-                    std::fprintf(stderr, "blur: far corner alpha %d should be zero\n", farCorner.alpha);
+                if (outside.alpha != 0) {
+                    std::fprintf(stderr, "blur/%s: alpha %d outside the layer bounds should be zero\n",
+                                 backend, outside.alpha);
                     return 1;
                 }
+                std::printf("[blur/%s] centre=%d leftEdge=%d topEdge=%d outside=%d\n", backend,
+                            centre.alpha, leftEdge.alpha, topEdge.alpha, outside.alpha);
                 return 0;
             });
         if (result != 0) return 1;
     }
 
-    // ---- 投影：偏移方向出现近黑的过渡，方块本体仍然是白色，远处为空。
-    // ---- Drop shadow: a near-black gradient appears in the offset direction, the square stays white and the
-    // far field stays empty.
+    // ---- 投影：偏移方向出现近黑的阴影带，反方向 3 sigma 之外应当几乎为零，方块本体仍是白色。
+    // ---- Drop shadow: a near-black band appears in the offset direction, the opposite side 3 sigma away stays
+    // nearly zero, and the square itself remains white.
     {
         GpuDrawBatch batch;
         batch.Begin(nullptr);
         CMM_EXPECT_FILTER(BuildShadow(batch));
         const int result = RunBoth("shadow", batch, target11, target12,
-            [](const std::vector<std::uint8_t>& pixels) {
+            [](const std::vector<std::uint8_t>& pixels, const char* backend) {
                 const auto centre = At(pixels, 32, 32);
-                const auto offsetBand = At(pixels, 46, 32);
-                const auto farCorner = At(pixels, 2, 2);
+                const auto band = At(pixels, 52, 32);
+                const auto opposite = At(pixels, 12, 32);
+                const auto outside = At(pixels, 2, 2);
                 if (centre.alpha < 240 || centre.red < 240) {
-                    std::fprintf(stderr, "shadow: centre %d/%d should stay opaque white\n", centre.red,
-                                 centre.alpha);
+                    std::fprintf(stderr, "shadow/%s: centre red %d alpha %d should stay opaque white\n",
+                                 backend, centre.red, centre.alpha);
                     return 1;
                 }
-                if (offsetBand.alpha <= 0) {
-                    std::fprintf(stderr, "shadow: offset band alpha %d should be visible\n", offsetBand.alpha);
+                if (band.alpha <= 40) {
+                    std::fprintf(stderr, "shadow/%s: offset band alpha %d should be clearly visible\n",
+                                 backend, band.alpha);
                     return 1;
                 }
-                if (offsetBand.red > 16 || offsetBand.green > 16 || offsetBand.blue > 16) {
-                    std::fprintf(stderr, "shadow: offset band %d/%d/%d should be near black\n", offsetBand.red,
-                                 offsetBand.green, offsetBand.blue);
+                if (band.red > 16 || band.green > 16 || band.blue > 16) {
+                    std::fprintf(stderr, "shadow/%s: offset band %d/%d/%d should be near black\n", backend,
+                                 band.red, band.green, band.blue);
                     return 1;
                 }
-                if (offsetBand.alpha > centre.alpha) {
-                    std::fprintf(stderr, "shadow: band alpha %d should stay below the content alpha %d\n",
-                                 offsetBand.alpha, centre.alpha);
+                if (opposite.alpha > 8) {
+                    std::fprintf(stderr, "shadow/%s: opposite side alpha %d should be nearly zero 3 sigma away\n",
+                                 backend, opposite.alpha);
                     return 1;
                 }
-                if (farCorner.alpha != 0) {
-                    std::fprintf(stderr, "shadow: far corner alpha %d should be zero\n", farCorner.alpha);
+                if (outside.alpha != 0) {
+                    std::fprintf(stderr, "shadow/%s: alpha %d outside the layer bounds should be zero\n",
+                                 backend, outside.alpha);
                     return 1;
                 }
+                std::printf("[shadow/%s] centre=%d/%d band=%d/%d/%d/%d opposite=%d outside=%d\n", backend,
+                            centre.red, centre.alpha, band.red, band.green, band.blue, band.alpha,
+                            opposite.alpha, outside.alpha);
                 return 0;
             });
         if (result != 0) return 1;
     }
 
-    // ---- 颜色矩阵：红色通道归零，绿蓝保持，方块外为空。
-    // ---- Colour matrix: red goes to zero, green and blue stay, and outside the square stays empty.
+    // ---- 颜色矩阵：红色通道归零，绿蓝与 alpha 保持，方块之外仍为空。
+    // ---- Colour matrix: red goes to zero, green, blue and alpha stay, and outside the square stays empty.
     {
         GpuDrawBatch batch;
         batch.Begin(nullptr);
         CMM_EXPECT_FILTER(BuildGrade(batch));
         const int result = RunBoth("grade", batch, target11, target12,
-            [](const std::vector<std::uint8_t>& pixels) {
+            [](const std::vector<std::uint8_t>& pixels, const char* backend) {
                 const auto centre = At(pixels, 32, 32);
-                const auto outside = At(pixels, 8, 8);
+                const auto inside = At(pixels, 8, 8);
+                const auto outside = At(pixels, 2, 2);
                 if (centre.red > 2) {
-                    std::fprintf(stderr, "grade: centre red %d should be zero\n", centre.red);
+                    std::fprintf(stderr, "grade/%s: centre red %d should be zero\n", backend, centre.red);
                     return 1;
                 }
                 if (centre.green < 250 || centre.blue < 250 || centre.alpha < 250) {
-                    std::fprintf(stderr, "grade: centre %d/%d/%d should keep green, blue and alpha\n",
+                    std::fprintf(stderr, "grade/%s: centre %d/%d/%d should keep green, blue and alpha\n", backend,
                                  centre.green, centre.blue, centre.alpha);
                     return 1;
                 }
-                if (outside.alpha != 0) {
-                    std::fprintf(stderr, "grade: outside alpha %d should be zero\n", outside.alpha);
+                if (inside.alpha != 0) {
+                    std::fprintf(stderr, "grade/%s: alpha %d inside the layer but outside the square should be zero\n",
+                                 backend, inside.alpha);
                     return 1;
                 }
+                if (outside.alpha != 0) {
+                    std::fprintf(stderr, "grade/%s: alpha %d outside the layer bounds should be zero\n",
+                                 backend, outside.alpha);
+                    return 1;
+                }
+                std::printf("[grade/%s] centre=%d/%d/%d/%d inside=%d outside=%d\n", backend,
+                            centre.red, centre.green, centre.blue, centre.alpha, inside.alpha, outside.alpha);
                 return 0;
             });
         if (result != 0) return 1;
     }
 
-    // ---- 被拒的滤镜链：图层照画但不带滤镜，边缘必须是硬的，并且没有任何模糊溢出。
-    // ---- Rejected chain: the layer still draws, without filters, so the edge stays hard and nothing bleeds.
+    // ---- 被拒的滤镜链：图层照画但不带滤镜，边缘必须是硬的，一像素外严格为零。
+    // ---- Rejected chain: the layer still draws, without filters, so the edge stays hard and one pixel outside is
+    // exactly zero.
     {
         GpuDrawBatch batch;
         batch.Begin(nullptr);
@@ -491,27 +629,151 @@ int TestLayerFilterPixels() {
         CMM_EXPECT_FILTER(batch.LayerOperations()[0].filtersRejected);
         CMM_EXPECT_FILTER(batch.LayerOperations()[0].layer.filter_count == 0);
         const int result = RunBoth("rejected", batch, target11, target12,
-            [](const std::vector<std::uint8_t>& pixels) {
+            [](const std::vector<std::uint8_t>& pixels, const char* backend) {
                 const auto inside = At(pixels, 32, 32);
-                const auto hardEdge = At(pixels, 23, 32);
+                const auto hardEdge = At(pixels, 15, 32);
                 if (inside.alpha < 250) {
-                    std::fprintf(stderr, "rejected: inside alpha %d should stay opaque\n", inside.alpha);
+                    std::fprintf(stderr, "rejected/%s: inside alpha %d should stay opaque\n", backend, inside.alpha);
                     return 1;
                 }
                 if (hardEdge.alpha != 0) {
-                    std::fprintf(stderr, "rejected: alpha %d one pixel outside the square should be zero\n",
-                                 hardEdge.alpha);
+                    std::fprintf(stderr, "rejected/%s: alpha %d one pixel outside the square should be zero\n",
+                                 backend, hardEdge.alpha);
                     return 1;
                 }
+                std::printf("[rejected/%s] inside=%d hardEdge=%d\n", backend, inside.alpha, hardEdge.alpha);
                 return 0;
             });
         if (result != 0) return 1;
     }
 
-    // ---- 跳过的回退：图层带滤镜但不允许退化，公开声明只能在批次层表达，这里断言命令被接受、
-    //      图层被记录，并且滤镜参数确实随命令到达批次。
-    // ---- Skip fallback: the layer carries filters and refuses to degrade; the public declaration only exists at
-    // the batch level, so assert the command is accepted, the layer is recorded and the filter arrives.
+    // ---- matrix_amount 为 0 的颜色矩阵必须完全不改色：与未过滤一致，证明链路真正写入了 params.w，
+    //      否则着色器读到的永远是 0，分级就会静默成为无操作。
+    // ---- A colour matrix with matrix_amount 0 must leave the colour untouched, identical to unfiltered.
+    // That proves the chain really writes params.w; otherwise the shader would always read 0 and grading
+    // would silently become a no-op.
+    {
+        GpuDrawBatch batch;
+        batch.Begin(nullptr);
+        CMM_EXPECT_FILTER(BuildGrade(batch, 0.0f));
+        const int result = RunBoth("grade_amount0", batch, target11, target12,
+            [](const std::vector<std::uint8_t>& pixels, const char* backend) {
+                const auto centre = At(pixels, 32, 32);
+                const auto inside = At(pixels, 8, 8);
+                if (centre.red < 250 || centre.green < 250 || centre.blue < 250 || centre.alpha < 250) {
+                    std::fprintf(stderr, "grade_amount0/%s: centre %d/%d/%d/%d should stay opaque white\n",
+                                 backend, centre.red, centre.green, centre.blue, centre.alpha);
+                    return 1;
+                }
+                if (inside.alpha != 0) {
+                    std::fprintf(stderr, "grade_amount0/%s: alpha %d inside the layer but outside the square should be zero\n",
+                                 backend, inside.alpha);
+                    return 1;
+                }
+                std::printf("[grade_amount0/%s] centre=%d/%d/%d/%d inside=%d\n", backend,
+                            centre.red, centre.green, centre.blue, centre.alpha, inside.alpha);
+                return 0;
+            });
+        if (result != 0) return 1;
+    }
+
+    // ---- 边缘取样模式：同一形状分别以夹取、镜像、重复运行。采样点 (1,32) 紧贴左边界，模糊抽样越过
+    //      纹理边界，三种模式必须两两可分（夹取最亮、镜像居中、重复最暗），否则 offset.z 没有真正被写入。
+    // ---- Edge sampling modes: the same shape runs as clamp, mirror and wrap. The sample point (1,32)
+    // hugs the left boundary, so blur taps cross the texture edge and the three modes must be pairwise
+    // separated (clamp brightest, mirror middle, wrap darkest); otherwise offset.z is not really written.
+    {
+        const int edges[3]{CRIMSON_BLUR_EDGE_CLAMP, CRIMSON_BLUR_EDGE_MIRROR, CRIMSON_BLUR_EDGE_WRAP};
+        const char* names[3]{"clamp", "mirror", "wrap"};
+        int alpha11[3]{};
+        int alpha12[3]{};
+        for (unsigned e = 0; e < 3; ++e) {
+            GpuDrawBatch batch;
+            batch.Begin(nullptr);
+            CMM_EXPECT_FILTER(BuildEdge(batch, edges[e]));
+            std::vector<std::uint8_t> pixels11, pixels12;
+            if (!target11.Render(batch, pixels11) || !target12.Render(batch, pixels12)) {
+                std::fprintf(stderr, "edge/%s: record failed\n", names[e]);
+                return 1;
+            }
+            if (CompareBackends(pixels11, pixels12, names[e]) != 0) return 1;
+            alpha11[e] = At(pixels11, 1, 32).alpha;
+            alpha12[e] = At(pixels12, 1, 32).alpha;
+            std::printf("[edge/%s] D3D11 alpha=%d D3D12 alpha=%d\n", names[e], alpha11[e], alpha12[e]);
+        }
+        for (unsigned backend = 0; backend < 2; ++backend) {
+            const int* alphas = backend == 0 ? alpha11 : alpha12;
+            const char* name = backend == 0 ? "D3D11" : "D3D12";
+            if (alphas[2] <= 0) {
+                std::fprintf(stderr, "edge/%s: wrap alpha %d should be above zero, the blur did run\n",
+                             name, alphas[2]);
+                return 1;
+            }
+            if (alphas[0] < alphas[1] + 8 || alphas[1] < alphas[2] + 8) {
+                std::fprintf(stderr, "edge/%s: clamp %d, mirror %d, wrap %d should be strictly separated "
+                                     "(clamp > mirror > wrap) by at least 8\n", name, alphas[0], alphas[1],
+                             alphas[2]);
+                return 1;
+            }
+        }
+    }
+
+    // ---- 越界的 edge 必须大声拒绝：Append 标记滤镜链被拒并记录独立原因，图层按无滤镜绘制（硬边）。
+    // ---- An out-of-range edge is refused loudly: Append marks the chain rejected with a distinct reason
+    // and the layer draws unfiltered (hard edge).
+    {
+        GpuDrawBatch batch;
+        batch.Begin(nullptr);
+        CrimsonLayerFilter blur = Filter(CRIMSON_LAYER_BLUR);
+        blur.radius = 8.0f;
+        blur.quality = 0.5f;
+        blur.edge = 99;
+        CMM_EXPECT_FILTER(BuildLayer(batch, &blur, 1));
+        CMM_EXPECT_FILTER(batch.LayerOperations()[0].filtersRejected);
+        CMM_EXPECT_FILTER(batch.LayerOperations()[0].filtersMalformed);
+        CMM_EXPECT_FILTER(batch.LayerOperations()[0].layer.filter_count == 0);
+        const int result = RunBoth("bad_edge", batch, target11, target12,
+            [](const std::vector<std::uint8_t>& pixels, const char* backend) {
+                const auto inside = At(pixels, 32, 32);
+                const auto hardEdge = At(pixels, 15, 32);
+                if (inside.alpha < 250) {
+                    std::fprintf(stderr, "bad_edge/%s: inside alpha %d should stay opaque\n", backend,
+                                 inside.alpha);
+                    return 1;
+                }
+                if (hardEdge.alpha != 0) {
+                    std::fprintf(stderr, "bad_edge/%s: alpha %d one pixel outside the square should be zero (unfiltered)\n",
+                                 backend, hardEdge.alpha);
+                    return 1;
+                }
+                std::printf("[bad_edge/%s] inside=%d hardEdge=%d\n", backend, inside.alpha, hardEdge.alpha);
+                return 0;
+            });
+        if (result != 0) return 1;
+    }
+
+    // ---- 旧版短结构：struct_size 止于 edge 之前，edge 与 matrix_amount 取历史默认值（镜像、1），
+    //      宿主不越界读，旧调用方行为不变。
+    // ---- An older short struct: struct_size stops before edge, so edge and matrix_amount take the
+    // historical defaults (mirror, 1); the host reads nothing out of bounds and old callers keep their
+    // behaviour.
+    {
+        GpuDrawBatch batch;
+        batch.Begin(nullptr);
+        CrimsonLayerFilter blur = Filter(CRIMSON_LAYER_BLUR);
+        blur.radius = 8.0f;
+        blur.quality = 0.5f;
+        blur.struct_size = offsetof(CrimsonLayerFilter, edge);
+        CMM_EXPECT_FILTER(BuildLayer(batch, &blur, 1));
+        CMM_EXPECT_FILTER(!batch.LayerOperations()[0].filtersRejected);
+        CMM_EXPECT_FILTER(batch.LayerOperations()[0].filters.size() == 1);
+        CMM_EXPECT_FILTER(batch.LayerOperations()[0].filters[0].edge == CRIMSON_BLUR_EDGE_MIRROR);
+        CMM_EXPECT_FILTER(batch.LayerOperations()[0].filters[0].matrix_amount == 1.0f);
+    }
+
+    // ---- 跳过的回退：图层带滤镜但不允许退化，断言命令被接受、图层被记录，且回退标志随命令到达批次。
+    // ---- Skip fallback: the layer carries filters and refuses to degrade; assert the command is accepted, the
+    // layer is recorded and the fallback flag reaches the batch with the command.
     {
         GpuDrawBatch batch;
         batch.Begin(nullptr);
@@ -538,7 +800,7 @@ int TestLayerFilterPixels() {
         CrimsonLayerFilter blur = Filter(CRIMSON_LAYER_BLUR);
         blur.radius = 8.0f;
         blur.quality = 0.5f;
-        surface.PushLayer(cmm::gfx::MakeRect(4.0f, 4.0f, 56.0f, 56.0f), 1.0f, &blur, 1,
+        surface.PushLayer(cmm::gfx::MakeRect(kLayerLeft, kLayerTop, kLayerRight, kLayerBottom), 1.0f, &blur, 1,
                           cmm::gfx::Surface::LayerFallback::DrawUnfiltered);
         surface.FillRectangle(cmm::gfx::MakeRect(kSquareLeft, kSquareTop, kSquareRight, kSquareBottom), white.get());
         surface.PopLayer();
@@ -548,18 +810,20 @@ int TestLayerFilterPixels() {
         CMM_EXPECT_FILTER(batch.LayerOperations()[0].filters.size() == 1);
         CMM_EXPECT_FILTER(batch.LayerOperations()[0].filters[0].kind == CRIMSON_LAYER_BLUR);
         const int result = RunBoth("surface", batch, target11, target12,
-            [](const std::vector<std::uint8_t>& pixels) {
+            [](const std::vector<std::uint8_t>& pixels, const char* backend) {
                 const auto centre = At(pixels, 32, 32);
-                const auto blurredEdge = At(pixels, 22, 32);
+                const auto blurredEdge = At(pixels, 14, 32);
                 if (centre.alpha < 240) {
-                    std::fprintf(stderr, "surface: centre alpha %d should stay near opaque\n", centre.alpha);
+                    std::fprintf(stderr, "surface/%s: centre alpha %d should stay near opaque\n", backend,
+                                 centre.alpha);
                     return 1;
                 }
-                if (blurredEdge.alpha <= 0 || blurredEdge.alpha >= 240) {
-                    std::fprintf(stderr, "surface: edge alpha %d should show the blur reaching past the shape\n",
-                                 blurredEdge.alpha);
+                if (blurredEdge.alpha <= 0 || blurredEdge.alpha >= centre.alpha) {
+                    std::fprintf(stderr, "surface/%s: edge alpha %d should show the blur reaching past the shape\n",
+                                 backend, blurredEdge.alpha);
                     return 1;
                 }
+                std::printf("[surface/%s] centre=%d edge=%d\n", backend, centre.alpha, blurredEdge.alpha);
                 return 0;
             });
         if (result != 0) return 1;
@@ -577,6 +841,183 @@ int TestLayerFilterPixels() {
         surface.PushLayer(0.5f);
         surface.PopLayer();
         CMM_EXPECT_FILTER(batch.LayerOperations().empty());
+    }
+
+    // ---- 界面图集满时的中帧重排（回归）：四张各占图集一半宽高的纯色图恰好装满整个界面图集，
+    //      第五张必定分配失败。旧实现在失败时中帧清空并重排图集，本帧早先发射的四边形会采样被清零或
+    //      重分配的空间（行背景消失）；现在重排挂到帧边界，早先的四边形必须保持原像素，放不下的图像
+    //      只跳过这一条命令。
+    // ---- Mid-frame repack on a full UI atlas (regression): four solid images each half the atlas in
+    // both dimensions exactly fill it, so a fifth must fail allocation. The old implementation cleared and
+    // repacked the atlas mid-frame, making quads emitted earlier this frame sample zeroed or reassigned
+    // space (vanished row backgrounds). The repack is now deferred to the frame boundary: earlier quads
+    // must keep their pixels and the image that did not fit is skipped as a single command.
+    {
+        const std::uint64_t kIdA = 0xA11, kIdB = 0xB22, kIdC = 0xC33, kIdD = 0xD44, kIdE = 0xE55;
+        std::vector<std::uint8_t> pixA, pixB, pixC, pixD, pixE;
+        SolidImage(pixA, kTileWidth, kTileHeight, 0, 0, 255);     // red
+        SolidImage(pixB, kTileWidth, kTileHeight, 0, 255, 0);     // green
+        SolidImage(pixC, kTileWidth, kTileHeight, 255, 0, 0);     // blue
+        SolidImage(pixD, kTileWidth, kTileHeight, 0, 255, 255);   // yellow
+        SolidImage(pixE, kTileWidth, kTileHeight, 255, 0, 255);   // magenta
+        const Rect whole{0.0f, 0.0f, float(kTileWidth), float(kTileHeight)};
+
+        GpuDrawBatch batch;
+        batch.Begin(nullptr);
+        CMM_EXPECT_FILTER(batch.AddUiBitmap(kIdA, pixA.data(), kTileWidth, kTileHeight, kTileWidth * 4, 1));
+        CMM_EXPECT_FILTER(batch.UiQuad(kIdA, 0.0f, 0.0f, 16.0f, 16.0f, whole, kWhite, Rect{}));
+        CMM_EXPECT_FILTER(batch.AddUiBitmap(kIdB, pixB.data(), kTileWidth, kTileHeight, kTileWidth * 4, 1));
+        CMM_EXPECT_FILTER(batch.UiQuad(kIdB, 16.0f, 0.0f, 32.0f, 16.0f, whole, kWhite, Rect{}));
+        CMM_EXPECT_FILTER(batch.AddUiBitmap(kIdC, pixC.data(), kTileWidth, kTileHeight, kTileWidth * 4, 1));
+        CMM_EXPECT_FILTER(batch.UiQuad(kIdC, 0.0f, 16.0f, 16.0f, 32.0f, whole, kWhite, Rect{}));
+        CMM_EXPECT_FILTER(batch.AddUiBitmap(kIdD, pixD.data(), kTileWidth, kTileHeight, kTileWidth * 4, 1));
+        CMM_EXPECT_FILTER(batch.UiQuad(kIdD, 16.0f, 16.0f, 32.0f, 32.0f, whole, kWhite, Rect{}));
+        // 四张恰好装满：第五张必须失败，且不得清空或移动已经登记的内容。
+        // Four exactly fill the atlas: the fifth must fail without clearing or moving what is registered.
+        CMM_EXPECT_FILTER(!batch.AddUiBitmap(kIdE, pixE.data(), kTileWidth, kTileHeight, kTileWidth * 4, 1));
+        const size_t mark = batch.Instances().size();
+        CMM_EXPECT_FILTER(batch.UiQuad(kIdA, 0.0f, 0.0f, 16.0f, 16.0f, whole, kWhite, Rect{}));
+        CMM_EXPECT_FILTER(batch.Instances().size() == mark + 1);
+        // 两次 A 四边形的 uv 必须逐位相同：登记既没有被清空也没有被移动。
+        // Both A quads must carry byte-identical uv: the registration was neither cleared nor moved.
+        CMM_EXPECT_FILTER(std::memcmp(&batch.Instances()[0].texture[0],
+                                     &batch.Instances()[mark].texture[0], sizeof(float) * 4) == 0);
+        // E 登记失败，按标识取四边形必须报告找不到，而不是画出空框。
+        // E failed to register, so looking up its quad must report the missing identity, not draw an
+        // empty box.
+        CMM_EXPECT_FILTER(!batch.UiQuad(kIdE, 32.0f, 0.0f, 48.0f, 16.0f, whole, kWhite, Rect{}));
+
+        const auto checkColors = [](const std::vector<std::uint8_t>& pixels, const char* backend,
+                                    const char* label) {
+            const auto a = At(pixels, 8, 8);
+            const auto b = At(pixels, 24, 8);
+            const auto c = At(pixels, 8, 24);
+            const auto d = At(pixels, 24, 24);
+            const auto e = At(pixels, 40, 8);
+            if (a.red < 250 || a.green > 5 || a.blue > 5 || a.alpha < 250) {
+                std::fprintf(stderr, "%s/%s: A %d/%d/%d/%d should stay red; a mid-frame repack would "
+                                     "have made it sample reassigned space\n", label, backend, a.red,
+                             a.green, a.blue, a.alpha);
+                return 1;
+            }
+            if (b.green < 250 || b.red > 5 || b.blue > 5 || b.alpha < 250) {
+                std::fprintf(stderr, "%s/%s: B %d/%d/%d/%d should stay green\n", label, backend,
+                             b.red, b.green, b.blue, b.alpha);
+                return 1;
+            }
+            if (c.blue < 250 || c.red > 5 || c.green > 5 || c.alpha < 250) {
+                std::fprintf(stderr, "%s/%s: C %d/%d/%d/%d should stay blue\n", label, backend,
+                             c.red, c.green, c.blue, c.alpha);
+                return 1;
+            }
+            if (d.red < 250 || d.green < 250 || d.blue > 5 || d.alpha < 250) {
+                std::fprintf(stderr, "%s/%s: D %d/%d/%d/%d should stay yellow\n", label, backend,
+                             d.red, d.green, d.blue, d.alpha);
+                return 1;
+            }
+            if (e.alpha != 0) {
+                std::fprintf(stderr, "%s/%s: E alpha %d should be zero, the image that did not fit was "
+                                     "skipped\n", label, backend, e.alpha);
+                return 1;
+            }
+            std::printf("[%s/%s] A=%d/%d/%d/%d B=%d/%d/%d/%d C=%d/%d/%d/%d D=%d/%d/%d/%d E=%d\n",
+                        label, backend, a.red, a.green, a.blue, a.alpha, b.red, b.green, b.blue,
+                        b.alpha, c.red, c.green, c.blue, c.alpha, d.red, d.green, d.blue, d.alpha,
+                        e.alpha);
+            return 0;
+        };
+        const int result = RunBoth("ui_atlas_full", batch, target11, target12,
+            [&](const std::vector<std::uint8_t>& pixels, const char* backend) {
+                return checkColors(pixels, backend, "ui_atlas_full");
+            });
+        if (result != 0) return 1;
+
+        // 帧边界重排：Begin() 执行挂起的重排，登记表清空，之后按需重新登记，像素必须与第一帧相同。
+        // Boundary repack: Begin() runs the pending repack, the registry is dropped, identities
+        // re-register on demand, and the pixels must match the first frame.
+        batch.Begin(nullptr);
+        CMM_EXPECT_FILTER(!batch.UiQuad(kIdA, 0.0f, 0.0f, 16.0f, 16.0f, whole, kWhite, Rect{}));
+        CMM_EXPECT_FILTER(batch.AddUiBitmap(kIdA, pixA.data(), kTileWidth, kTileHeight, kTileWidth * 4, 1));
+        CMM_EXPECT_FILTER(batch.AddUiBitmap(kIdB, pixB.data(), kTileWidth, kTileHeight, kTileWidth * 4, 1));
+        CMM_EXPECT_FILTER(batch.AddUiBitmap(kIdC, pixC.data(), kTileWidth, kTileHeight, kTileWidth * 4, 1));
+        CMM_EXPECT_FILTER(batch.AddUiBitmap(kIdD, pixD.data(), kTileWidth, kTileHeight, kTileWidth * 4, 1));
+        CMM_EXPECT_FILTER(batch.UiQuad(kIdA, 0.0f, 0.0f, 16.0f, 16.0f, whole, kWhite, Rect{}));
+        CMM_EXPECT_FILTER(batch.UiQuad(kIdB, 16.0f, 0.0f, 32.0f, 16.0f, whole, kWhite, Rect{}));
+        CMM_EXPECT_FILTER(batch.UiQuad(kIdC, 0.0f, 16.0f, 16.0f, 32.0f, whole, kWhite, Rect{}));
+        CMM_EXPECT_FILTER(batch.UiQuad(kIdD, 16.0f, 16.0f, 32.0f, 32.0f, whole, kWhite, Rect{}));
+        const int repackResult = RunBoth("ui_atlas_repack", batch, target11, target12,
+            [&](const std::vector<std::uint8_t>& pixels, const char* backend) {
+                return checkColors(pixels, backend, "ui_atlas_repack");
+            });
+        if (repackResult != 0) return 1;
+    }
+
+    // ---- 命令级退化：通过 Append 提交常驻图像命令，放不下的那一条只被跳过，整批仍被接受，已登记的
+    //      图像照常绘制。
+    // ---- Command-level degradation: resident image commands submitted through Append skip only the
+    // command that did not fit; the batch is still accepted and registered images draw normally.
+    {
+        const std::uint64_t kIdA = 0xA11, kIdB = 0xB22, kIdC = 0xC33, kIdD = 0xD44, kIdE = 0xE55;
+        std::vector<std::uint8_t> pixA, pixB, pixC, pixD, pixE;
+        SolidImage(pixA, kTileWidth, kTileHeight, 0, 0, 255);
+        SolidImage(pixB, kTileWidth, kTileHeight, 0, 255, 0);
+        SolidImage(pixC, kTileWidth, kTileHeight, 255, 0, 0);
+        SolidImage(pixD, kTileWidth, kTileHeight, 0, 255, 255);
+        SolidImage(pixE, kTileWidth, kTileHeight, 255, 0, 255);
+
+        GpuDrawBatch batch;
+        batch.Begin(nullptr);
+        // 直接登记装满图集，A 也在其中；随后的命令里 A 命中登记表，E 触发分配失败。
+        // Pre-fill the atlas by direct registration including A; in the commands below A hits the
+        // registry and E triggers the allocation failure.
+        CMM_EXPECT_FILTER(batch.AddUiBitmap(kIdA, pixA.data(), kTileWidth, kTileHeight, kTileWidth * 4, 1));
+        CMM_EXPECT_FILTER(batch.AddUiBitmap(kIdB, pixB.data(), kTileWidth, kTileHeight, kTileWidth * 4, 1));
+        CMM_EXPECT_FILTER(batch.AddUiBitmap(kIdC, pixC.data(), kTileWidth, kTileHeight, kTileWidth * 4, 1));
+        CMM_EXPECT_FILTER(batch.AddUiBitmap(kIdD, pixD.data(), kTileWidth, kTileHeight, kTileWidth * 4, 1));
+        StubProvider provider;
+        provider.Add(kIdA, pixA);
+        provider.Add(kIdE, pixE);
+        batch.SetImageProvider(&StubProvider::Fetch, &provider);
+
+        CrimsonDrawCommand commands[2]{};
+        commands[0].kind = CRIMSON_DRAW_IMAGE;
+        commands[0].image_id = kIdA;
+        commands[0].left = 0.0f;
+        commands[0].top = 0.0f;
+        commands[0].right = 16.0f;
+        commands[0].bottom = 16.0f;
+        commands[0].image_opacity = 1.0f;
+        commands[1].kind = CRIMSON_DRAW_IMAGE;
+        commands[1].image_id = kIdE;
+        commands[1].left = 32.0f;
+        commands[1].top = 0.0f;
+        commands[1].right = 48.0f;
+        commands[1].bottom = 16.0f;
+        commands[1].image_opacity = 1.0f;
+        // 整批必须被接受：E 只跳过自己这一条，而不是拒掉整批。
+        // The batch must be accepted: E skips only itself instead of refusing the whole batch.
+        CMM_EXPECT_FILTER(batch.Append(commands, 2));
+        CMM_EXPECT_FILTER(batch.AcceptedAll());
+        CMM_EXPECT_FILTER(batch.Instances().size() == 1);
+        const int result = RunBoth("ui_atlas_command", batch, target11, target12,
+            [](const std::vector<std::uint8_t>& pixels, const char* backend) {
+                const auto a = At(pixels, 8, 8);
+                const auto e = At(pixels, 40, 8);
+                if (a.red < 250 || a.alpha < 250) {
+                    std::fprintf(stderr, "ui_atlas_command/%s: A %d/%d/%d/%d should draw red\n",
+                                 backend, a.red, a.green, a.blue, a.alpha);
+                    return 1;
+                }
+                if (e.alpha != 0) {
+                    std::fprintf(stderr, "ui_atlas_command/%s: E alpha %d should be zero, skipped\n",
+                                 backend, e.alpha);
+                    return 1;
+                }
+                std::printf("[ui_atlas_command/%s] A=%d/%d/%d/%d E=%d\n", backend, a.red, a.green,
+                            a.blue, a.alpha, e.alpha);
+                return 0;
+            });
+        if (result != 0) return 1;
     }
 
     std::printf("[PASS] TestLayerFilterPixels\n");

@@ -470,21 +470,32 @@ int TestGameFrameDeclaration() {
         const cmm::api::GpuDrawScope scope(sink);
         API_EXPECT(api.submit_draw_commands(commands, 2) == 0);
         API_EXPECT(appended == 0);
+        // 批量路线与注册路线共用同一个拒绝辅助函数，因此计数是累计的：注册路线留下 2，这里第一次拒绝到 3。
+        // 日志仍然只有一行，这正是跨路线要验证的性质，所以此处刻意不清零计数器。
+        // The batch route shares the same refusal helper as the registration route, so the count is cumulative:
+        // the registration route left 2 and this first refusal makes 3. The log is still a single line, which is
+        // exactly the cross-route property under test, so the counters are deliberately not reset here.
+        counters = ReadGameFrameCounters();
+        API_EXPECT(counters.refusals == 3 && counters.logEntries == 1);
         // 对照：同一图层不声明游戏画面时整批通过，证明拒绝只来自声明本身。
         // Control: the same layer without the declaration passes, proving the refusal comes from the
         // declaration alone.
         effect.include_game_frame = 0;
         API_EXPECT(api.submit_draw_commands(commands, 2) != 0);
         API_EXPECT(appended == 2);
+        // 对照组不声明游戏画面，校验在读取辅助函数之前就短路，计数不动。
+        // The control declares no game frame, so validation short-circuits before the helper and the count holds.
+        counters = ReadGameFrameCounters();
+        API_EXPECT(counters.refusals == 3 && counters.logEntries == 1);
         effect.include_game_frame = 1;
         appended = 0;
         API_EXPECT(api.submit_draw_commands(commands, 2) == 0 && appended == 0);
     }
-    // 批量路线属于分辨率层校验，不经过拒绝计数，因此计数保持注册路线的两次。
-    // The batch route rejects in the layer resolver rather than through the refusal counters, so the count
-    // stays where the registration route left it.
+    // 两条路线共用拒绝辅助函数，所以注册路线的 2 加批量路线的两次拒绝等于 4，而整份用例自始至终只有一行日志。
+    // Both routes share the refusal helper, so the registration route's 2 plus the batch route's two refusals makes
+    // 4, and the whole case still produces exactly one log line.
     counters = ReadGameFrameCounters();
-    API_EXPECT(counters.refusals == 2 && counters.logEntries == 1);
+    API_EXPECT(counters.refusals == 4 && counters.logEntries == 1 && counters.loggedFlag);
 
     // Present 后端：宿主仍未把交换链拷贝接到图层采样器，因此两条路线今天同样拒绝；
     // 采样器接通后，这里应改为成功并且计数归零，这也是该用例唯一需要改动的地方。
@@ -526,6 +537,15 @@ using cmm::rendering::GpuDrawBatch;
 bool PixelNear(const std::uint8_t* pixel, int blue, int green, int red, int alpha) {
     return std::abs(int(pixel[0]) - blue) <= 1 && std::abs(int(pixel[1]) - green) <= 1 &&
            std::abs(int(pixel[2]) - red) <= 1 && std::abs(int(pixel[3]) - alpha) <= 1;
+}
+
+// 采样并打印实际像素，失败时无需重新构建即可诊断。
+// Sample and print the actual pixel, so a failure is diagnosable without a rebuild cycle.
+bool SamplePrinted(cmm::test::HeadlessTarget& target, unsigned x, unsigned y, std::uint8_t out[4],
+                   const char* what) {
+    if (!target.Sample(x, y, out)) return false;
+    std::printf("[PIXEL] %s (%u,%u) bgra=%u,%u,%u,%u\n", what, x, y, out[0], out[1], out[2], out[3]);
+    return true;
 }
 
 CrimsonDrawCommand FillRect(float left, float top, float right, float bottom, CrimsonColorRGBA color) {
@@ -592,13 +612,21 @@ int TestDrawStateRecords() {
         API_EXPECT(batch.Append(pair, 2) && batch.AcceptedAll());
         API_EXPECT(batch.Instances().size() == 2);
         API_EXPECT(batch.Instances()[0].params[3] == 0.0f && batch.Instances()[1].params[3] == 3.0f);
+        // 录制的实例保存直通颜色，预乘发生在着色器输出（cmm_gpu_draw.cpp 的 float4(color.rgb * color.a, color.a)），
+        // 因此绿色记录为 32/255 而不是预乘后的 16/255。
+        // Recorded instances hold straight colour and premultiplication happens at shader output, so the green
+        // channel is recorded as 32/255 rather than the premultiplied 16/255.
+        API_EXPECT(cmm::test::Near(batch.Instances()[1].color[1], 32.0f / 255.0f));
         cmm::test::HeadlessTarget target;
         target.Resize(8, 8);
         std::uint8_t pixel[4]{};
-        API_EXPECT(target.Draw(batch) && target.Sample(4, 4, pixel));
-        // 加色：源与目标逐通道相加，alpha 收敛到 255。
-        // Additive: source and destination add per channel, and alpha saturates at 255.
-        API_EXPECT(PixelNear(pixel, 128, 32, 0, 255));
+        API_EXPECT(target.Draw(batch) && SamplePrinted(target, 4, 4, pixel, "additive over known background"));
+        // 命令颜色是直通 alpha，混合在预乘值上进行：源绿 32 在 alpha 128/255 下预乘为 32*128/255 = 16，
+        // 再与目标的绿色 0 相加；蓝色保持 128，alpha 相加后收敛到 255。
+        // Command colours are straight alpha and blending runs on premultiplied values: the source green 32 at
+        // alpha 128/255 premultiplies to 32*128/255 = 16 and adds to the destination's 0; blue stays 128 and the
+        // summed alpha saturates at 255.
+        API_EXPECT(PixelNear(pixel, 128, 16, 0, 255));
     }
 
     // 双色渐变：一条命令录成一个 kind 5 实例，两个色标分别落在 color 与 texture 里。
@@ -624,7 +652,9 @@ int TestDrawStateRecords() {
         target.Resize(16, 8);
         std::uint8_t left[4]{}, middle[4]{}, right[4]{};
         API_EXPECT(target.Draw(batch));
-        API_EXPECT(target.Sample(1, 4, left) && target.Sample(8, 4, middle) && target.Sample(14, 4, right));
+        API_EXPECT(SamplePrinted(target, 1, 4, left, "gradient left") &&
+                   SamplePrinted(target, 8, 4, middle, "gradient middle") &&
+                   SamplePrinted(target, 14, 4, right, "gradient right"));
         API_EXPECT(left[2] > middle[2] && middle[2] > right[2]);
         API_EXPECT(left[0] < middle[0] && middle[0] < right[0]);
         API_EXPECT(middle[2] >= 100 && middle[2] <= 160 && middle[0] >= 100 && middle[0] <= 160);
@@ -712,9 +742,9 @@ int TestDrawStateRecords() {
         target.Resize(64, 64);
         std::uint8_t pixel[4]{};
         API_EXPECT(target.Draw(batch));
-        API_EXPECT(target.Sample(30, 30, pixel) && pixel[3] == 255);
-        API_EXPECT(target.Sample(62, 62, pixel) && pixel[3] == 0);
-        API_EXPECT(target.Sample(2, 2, pixel) && pixel[3] == 255);
+        API_EXPECT(SamplePrinted(target, 30, 30, pixel, "clip inside") && pixel[3] == 255);
+        API_EXPECT(SamplePrinted(target, 62, 62, pixel, "clip outside") && pixel[3] == 0);
+        API_EXPECT(SamplePrinted(target, 2, 2, pixel, "clip popped") && pixel[3] == 255);
 
         // 嵌套：矩形裁剪之后进入椭圆裁剪，矩形交集与唯一描述符都落在实例上。
         // Nesting: an ellipse clip inside a rectangle clip leaves the intersection and the single descriptor
@@ -765,7 +795,14 @@ int TestDrawStateRecords() {
         end.kind = CRIMSON_DRAW_LAYER_END;
         const CrimsonDrawCommand plainCommands[] = {begin, content, end};
         API_EXPECT(plain.Append(plainCommands, 3) && plain.AcceptedAll());
-        API_EXPECT(plain.LayerOperations().size() == 1);
+        // 每层记录两条操作：LAYER_BEGIN 与 LAYER_END 各一条，BEGIN 上回填 endOperationIndex 与 endInstanceIndex。
+        // One layer records two operations, one for LAYER_BEGIN and one for LAYER_END, with the begin operation
+        // back-filled with endOperationIndex and endInstanceIndex (cmm_gpu_draw.cpp 的 LAYER_END 分支)。
+        API_EXPECT(plain.LayerOperations().size() == 2);
+        API_EXPECT(plain.LayerOperations()[0].kind == CRIMSON_DRAW_LAYER_BEGIN &&
+                   plain.LayerOperations()[1].kind == CRIMSON_DRAW_LAYER_END);
+        API_EXPECT(plain.LayerOperations()[0].endOperationIndex == 1 &&
+                   plain.LayerOperations()[0].endInstanceIndex == 1);
         API_EXPECT(plain.LayerOperations()[0].filters.empty());
         API_EXPECT(cmm::test::Near(plain.LayerOperations()[0].layer.opacity, 0.5f));
         API_EXPECT(plain.LayerOperations()[0].layer.include_game_frame == 0);
@@ -791,8 +828,12 @@ int TestDrawStateRecords() {
         SetLayer(filteredBegin, filteredPaint, filteredLayer, filters, 2, 8.0f, 8.0f, 24.0f, 24.0f, 1.0f);
         const CrimsonDrawCommand filteredCommands[] = {filteredBegin, content, end};
         API_EXPECT(filtered.Append(filteredCommands, 3) && filtered.AcceptedAll());
-        API_EXPECT(filtered.LayerOperations().size() == 1);
+        // 同样的两条操作规则：BEGIN 携带滤镜链，END 只标记结束位置。
+        // Same two-operation rule: BEGIN carries the filter chain, END only marks the end position.
+        API_EXPECT(filtered.LayerOperations().size() == 2);
+        API_EXPECT(filtered.LayerOperations()[1].kind == CRIMSON_DRAW_LAYER_END);
         const auto& operations = filtered.LayerOperations().front();
+        API_EXPECT(operations.kind == CRIMSON_DRAW_LAYER_BEGIN);
         API_EXPECT(operations.filters.size() == 2 && operations.layer.filter_count == 2);
         API_EXPECT(operations.filters[0].kind == CRIMSON_LAYER_BLUR &&
                    cmm::test::Near(operations.filters[0].radius, 6.0f));
@@ -803,14 +844,19 @@ int TestDrawStateRecords() {
         spec.first = 0;
         spec.count = 1;
         spec.bounds = {8.0f, 8.0f, 24.0f, 24.0f};
-        spec.opacity = 1.0f;
+        // 与录制下来的图层取同一不透明度，让像素结果同时核对录制值：内容不透明白 255 乘 0.5 得 127.5，
+        // Quantize 四舍五入为 128，四个通道如此。
+        // Same opacity as the recorded layer, so the pixels also check the recorded value: opaque white content
+        // 255 times 0.5 is 127.5, which Quantize rounds to 128 in all four channels.
+        spec.opacity = 0.5f;
         std::uint8_t pixel[4]{};
         cmm::test::HeadlessTarget sharp;
         sharp.Resize(32, 32);
         const std::vector<cmm::test::LayerSpec> plainLayers{spec};
         API_EXPECT(sharp.Draw(plain, plainLayers, nullptr) && sharp.RejectedLayers() == 0);
-        API_EXPECT(sharp.Sample(10, 16, pixel) && pixel[3] == 0);
-        API_EXPECT(sharp.Sample(16, 16, pixel) && pixel[3] == 255);
+        API_EXPECT(SamplePrinted(sharp, 10, 16, pixel, "layer unfiltered outside content") && pixel[3] == 0);
+        API_EXPECT(SamplePrinted(sharp, 16, 16, pixel, "layer unfiltered inside content") &&
+                   PixelNear(pixel, 128, 128, 128, 128));
         cmm::test::LayerSpec blurred = spec;
         blurred.filterCount = 1;
         blurred.filters[0].kind = cmm::test::LayerFilter::Kind::Blur;
@@ -819,8 +865,8 @@ int TestDrawStateRecords() {
         soft.Resize(32, 32);
         const std::vector<cmm::test::LayerSpec> blurredLayers{blurred};
         API_EXPECT(soft.Draw(plain, blurredLayers, nullptr) && soft.RejectedLayers() == 0);
-        API_EXPECT(soft.Sample(10, 16, pixel) && pixel[3] > 0);
-        API_EXPECT(soft.Sample(16, 16, pixel) && pixel[3] > 0 && pixel[3] <= 255);
+        API_EXPECT(SamplePrinted(soft, 10, 16, pixel, "layer blurred outside content") && pixel[3] > 0);
+        API_EXPECT(SamplePrinted(soft, 16, 16, pixel, "layer blurred inside content") && pixel[3] > 0);
     }
 
     // Mesh：每个三角形录成一个 kind 8 实例，逐顶点颜色落在 color、color1、color2 里。
@@ -862,8 +908,9 @@ int TestDrawStateRecords() {
         target.Resize(16, 16);
         std::uint8_t nearFirst[4]{}, nearSecond[4]{}, nearThird[4]{};
         API_EXPECT(target.Draw(batch));
-        API_EXPECT(target.Sample(2, 1, nearFirst) && target.Sample(13, 1, nearSecond) &&
-                   target.Sample(1, 13, nearThird));
+        API_EXPECT(SamplePrinted(target, 2, 1, nearFirst, "mesh near first vertex") &&
+                   SamplePrinted(target, 13, 1, nearSecond, "mesh near second vertex") &&
+                   SamplePrinted(target, 1, 13, nearThird, "mesh near third vertex"));
         API_EXPECT(nearFirst[2] > 150 && nearFirst[1] < 60 && nearFirst[0] < 60);
         API_EXPECT(nearSecond[1] > 200 && nearSecond[2] < 60 && nearSecond[0] < 60);
         API_EXPECT(nearThird[0] > 200 && nearThird[2] < 60 && nearThird[1] < 60);
@@ -941,7 +988,22 @@ int TestApiOperations() {
     layer.z_order = -12;
     API_EXPECT(mod.SetOverlay("hud", &layer));
     registry.RenderOverlayLayers({});
-    API_EXPECT(draws == 2);
+    // 期望值推导为 3 而不是 2：宿主在帧副本中把三个旧图形槽位清空（cmm_registry.cpp:2939-2942），
+    // 所以“三槽位全空”计数器在每次包含已启用 hud 层的渲染中都会递增（首次渲染即便传入 targetMarker
+    // 也因宿主清空而计数，上述 draws==1 即证明）；RenderOverlayLayers 对每个已启用层无条件调用回调
+    // （2946-2957），而仅含 ORDER/ENABLED 的 SetOverlay 不会替换 render_fn（fields 门控，2737、2749-2758）。
+    // 三次渲染依次为：首次旧帧渲染 → 1；中间的 GPU 探针帧渲染（hud 仍启用，回调同样被触发）→ 2；
+    // 本次顺序变更渲染 → 3。移植时漏算了中间那次 GPU 探针渲染也会触发 hud 回调。
+    // Derived expectation is 3, not 2: the host nulls the three legacy slots in its frame copy
+    // (cmm_registry.cpp:2939-2942), so the "all slots null" counter increments on every render that
+    // includes the enabled hud layer (the first render counted even though targetMarker was passed,
+    // which is what the draws==1 above proves); RenderOverlayLayers invokes every enabled layer
+    // unconditionally (2946-2957), and an ORDER/ENABLED-only SetOverlay does not replace render_fn
+    // (fields-gated, 2737, 2749-2758). The three renders are: first legacy frame → 1; the intermediate
+    // GPU-probe frame (hud still enabled, its callback fires too) → 2; this order-change render → 3.
+    // The port forgot that the intermediate GPU-probe render also fires the hud callback.
+    std::printf("[API] draws=%d after the order-change render (derived expectation 3)\n", draws);
+    API_EXPECT(draws == 3);
     API_EXPECT(!mod.SetOverlay("missing", &layer));
     API_EXPECT(mod.SetOverlay("hud", nullptr) && !registry.HasEnabledOverlayLayers());
     API_EXPECT(registry.OverlayState("api_ops", "hud") == 0);

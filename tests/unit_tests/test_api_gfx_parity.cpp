@@ -504,13 +504,18 @@ int TestApiGfxParity() {
         BrushHolder whiteBrush = MakeBrush(surface.surface, Color{1.0f, 1.0f, 1.0f, 1.0f});
         CMM_EXPECT(whiteBrush != nullptr);
         surface.surface.FillRectangle(cmm::gfx::MakeRect(10.0f, 12.0f, 70.0f, 52.0f), whiteBrush.get());
+        // 压栈期间的不透明度必须先读再弹出：PopLayer 会把 opacity_ 还原成压栈前的值，
+        // 弹出之后再断言 0.25 就是错的，两边路线在此处并不对称（批次一侧从未弹出）。
+        // Read the pushed opacity before popping: PopLayer restores opacity_ to its pre-push value, so asserting
+        // 0.25 after the pops is simply wrong, and the two routes are not symmetric here (the batch side never popped).
+        CMM_EXPECT(cmm::test::Near(surface.surface.GetOpacity(), 0.25f));
         surface.surface.PopLayer();
         surface.surface.PopLayer();
+        CMM_EXPECT(cmm::test::Near(surface.surface.GetOpacity(), 1.0f));
         CMM_EXPECT(compare("CRIMSON_DRAW_STATE_OPACITY"));
         CMM_EXPECT(cmm::test::Near(commands.Instances()[0].color[3], 0.25f));
         CMM_EXPECT(cmm::test::Near(surface.Instances()[0].color[3], 0.25f));
         CMM_EXPECT(cmm::test::Near(commands.batch.CurrentOpacity(), 0.25f));
-        CMM_EXPECT(cmm::test::Near(surface.surface.GetOpacity(), 0.25f));
     }
 
     std::printf("[PASS] TestApiGfxParity\n");

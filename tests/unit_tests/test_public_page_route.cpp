@@ -245,6 +245,12 @@ int CheckScenario(const char* label, float scrollOffset) {
     cmm::gfx::Surface::SetPublicRouteText(false);
     std::vector<Instance> routedInstances;
     std::vector<std::uint8_t> routedPixels;
+    // 图集修订快照：修订增量与提供者调用增量之差，就是“没有经由提供者发生的登记”——
+    // 清空重排每次额外 +1（src/rendering/cmm_gpu_draw.cpp:1691），私有回退登记也只加修订不调提供者。
+    // Ui atlas revision snapshot: the gap between the revision delta and the provider-call delta counts
+    // registrations that did not come through the provider — each repack adds an extra +1
+    // (src/rendering/cmm_gpu_draw.cpp:1691), and a private-path fallback registration bumps the revision only.
+    const auto revisionBeforeRouted = fixture.second.batch.UiRevision();
     PAGE_EXPECT(fixture.Render(fixture.second, routedInstances, routedPixels));
     const auto stats = cmm::ui::Widgets::SettingListRouteStats();
     ReportCoverage(label, stats, routedInstances.size());
@@ -273,18 +279,66 @@ int CheckScenario(const char* label, float scrollOffset) {
     // instances must match the first frame byte for byte. That is the evidence for "registered once, then one command
     // per frame" instead of a claim read out of the batch code.
     const auto callsAfterFirst = cmm::gfx::Surface::ImageProviderCalls();
+    const auto revisionAfterFirst = fixture.second.batch.UiRevision();
     std::vector<Instance> secondFrameInstances;
     std::vector<std::uint8_t> secondFramePixels;
     PAGE_EXPECT(fixture.Render(fixture.second, secondFrameInstances, secondFramePixels));
     const auto callsAfterSecond = cmm::gfx::Surface::ImageProviderCalls();
+    const auto revisionAfterSecond = fixture.second.batch.UiRevision();
     std::string frameWhy;
     const bool frameSame = SameInstances(routedInstances, secondFrameInstances, frameWhy);
     std::printf("[IMAGE] %s: provider calls first routed frame=%llu second frame=%llu, instances %zu vs %zu %s\n", label,
                 (unsigned long long)(callsAfterFirst - callsBeforeRouted),
                 (unsigned long long)(callsAfterSecond - callsAfterFirst),
                 routedInstances.size(), secondFrameInstances.size(), frameSame ? "identical" : "differ");
+    // 修订增量与提供者调用增量要分开读：帧边界重排在 Begin 里给修订 +1（cmm_gpu_draw.cpp 的 uiRepackPending_ 分支），
+    // 而一次被跳过的登记（图集满）给调用 +1 却不给修订——两者在“修订减调用”里会互相抵消，所以该差值不能单独证明没有重排。
+    // Read the revision delta and the provider-call delta separately: a boundary repack adds +1 to the revision inside
+    // Begin()'s uiRepackPending_ branch, while a skipped registration (atlas full) adds +1 to calls and nothing to the
+    // revision — the two cancel in "revision minus calls", so that difference alone cannot prove no repack happened.
+    std::printf("[IMAGE] %s: ui revision delta first=%llu second=%llu, revision minus provider calls first=%lld second=%lld\n",
+                label,
+                (unsigned long long)(revisionAfterFirst - revisionBeforeRouted),
+                (unsigned long long)(revisionAfterSecond - revisionAfterFirst),
+                (long long)((revisionAfterFirst - revisionBeforeRouted) - (callsAfterFirst - callsBeforeRouted)),
+                (long long)((revisionAfterSecond - revisionAfterFirst) - (callsAfterSecond - callsAfterFirst)));
     if (!frameSame) std::printf("[IMAGE] %s: second frame difference: %s\n", label, frameWhy.c_str());
-    PAGE_EXPECT(callsAfterSecond == callsAfterFirst);
+
+    // 属性重述（代替原来的 callsAfterSecond == callsAfterFirst）：
+    // (1) 第一帧画的每一条图像都必须真正登记进图集——每次提供者调用都要换来一次修订 +1；
+    // (2) 第二帧不得再向提供者索取任何像素，修订也不得移动（不重登记、不帧边界重排）；
+    // (3) 两帧实例逐字节相同（上面的 frameSame）。
+    // 页面在两帧之间不创建任何位图：行图标按 (行, 绘制面) 缓存（AcquireRowIconBitmap），主题与图集资源只在
+    // Build 里加载一次，设置列表路径上没有逐帧 CreateBitmap——所以第二帧的任何提供者调用都必然是对第一帧
+    // 已登记标识的重取，而不是新标识首次出现。
+    // Restated property (replacing the bare callsAfterSecond == callsAfterFirst):
+    // (1) every image frame 1 draws must actually register — each provider call must buy one revision +1;
+    // (2) frame 2 must not ask the provider for anything and must not move the revision (no re-registration,
+    //     no boundary repack);
+    // (3) both frames' instances are byte-identical (frameSame above).
+    // The page creates no bitmaps between the two frames: row icons are cached per (row, target) in
+    // AcquireRowIconBitmap, theme and atlas resources load once in Build, and the settings path has no
+    // per-frame CreateBitmap — so any frame-2 provider call is necessarily a re-fetch of a frame-1 identity.
+    const auto callsFirst = callsAfterFirst - callsBeforeRouted;
+    const auto revisionFirst = revisionAfterFirst - revisionBeforeRouted;
+    const auto callsSecond = callsAfterSecond - callsAfterFirst;
+    const auto revisionSecond = revisionAfterSecond - revisionAfterFirst;
+    // 调用多于修订增量意味着有登记失败（图集满→跳过并挂起帧边界重排）。此时第二帧的重取是设计行为，
+    // 但同时意味着页面放不进 2048×2048 的界面图集——这是产品缺口，必须在这里失败，不能静默放行。
+    // 私有回退登记只给修订加、不调提供者，所以 revision >= calls 仍成立；该检查在“跳过数 > 私有登记数”
+    // 时必然抓到跳过。
+    // More calls than revision delta means a registration failed (atlas full -> skip, boundary repack pended).
+    // The frame-2 re-fetch is then designed behaviour, but it also means the page does not fit the 2048x2048 UI
+    // atlas — a product gap that must fail here instead of passing silently. Private-path fallback registrations
+    // only add revision without calling the provider, so revision >= calls still holds; the check catches any
+    // skip whenever skips outnumber private registrations.
+    std::printf("[IMAGE] %s: frame1 calls=%llu revision=%llu fit=%s, frame2 calls=%llu revision=%llu\n", label,
+                (unsigned long long)callsFirst, (unsigned long long)revisionFirst,
+                revisionFirst >= callsFirst ? "yes" : "NO",
+                (unsigned long long)callsSecond, (unsigned long long)revisionSecond);
+    PAGE_EXPECT(revisionFirst >= callsFirst);
+    PAGE_EXPECT(callsSecond == 0);
+    PAGE_EXPECT(revisionSecond == 0);
     PAGE_EXPECT(frameSame);
 
     // 第三段：文字也交给公共文字命令，量出与宿主排版引擎的差；这一段只报告，不改默认。

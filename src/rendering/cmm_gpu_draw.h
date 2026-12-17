@@ -62,9 +62,15 @@ class GpuDrawBatch {
 public:
     static constexpr unsigned AtlasWidth = 2048;
     static constexpr unsigned AtlasHeight = 2048;
-    // 界面位图独立于字形图集常驻，跨帧不重传；2048 足以容纳四张 1024 图集。
-    // UI bitmaps live in their own resident atlas so they are not re-uploaded per frame; 2048 holds four 1024 atlases.
-    static constexpr unsigned UiAtlasWidth = 2048;
+    // 界面位图独立于字形图集常驻，跨帧不重传。宽度加倍到 4096（宽而矮，32MB）：实测最重页面（24 行设置页）
+    // 一个干净通行的需求为 17.23MB，2048x2048 的 16MB 每帧溢出一条登记；32MB 给出 1.86 倍余量，
+    // 每行可并排两张 1024 游戏图集，并吸收宿主长生命周期批次里跨页面的累积。4096² 的 64MB 无实测依据。
+    // UI bitmaps live in their own resident atlas so they are not re-uploaded per frame. Width doubled to
+    // 4096 (wide-but-short, 32MB): the measured heaviest page (24-row settings) needs 17.23MB in one clean
+    // pass, so 2048x2048 (16MB) overflowed one registration every frame; 32MB gives 1.86x headroom, fits two
+    // 1024 game atlases side by side per row, and absorbs cross-page accumulation in the host's long-lived
+    // batch. 4096x4096 (64MB) has no measured justification.
+    static constexpr unsigned UiAtlasWidth = 4096;
     static constexpr unsigned UiAtlasHeight = 2048;
     static constexpr unsigned MaxInstances = 131072;
     static constexpr unsigned MaxClipPathVertices = CRIMSON_DRAW_MAX_COMMANDS * CRIMSON_DRAW_MAX_CLIP_PATH_POINTS;
@@ -122,6 +128,10 @@ public:
         // A chain past the declared cap keeps the layer but draws it unfiltered, with the reason logged once by
         // the recorder.
         bool filtersRejected = false;
+        // 滤镜声明本身不合法（struct_size 越界或 edge 超出 CrimsonBlurEdge）：记录器报独立的原因。
+        // The filter declaration itself was malformed (struct_size out of range or edge outside
+        // CrimsonBlurEdge): the recorder reports a distinct reason.
+        bool filtersMalformed = false;
     };
 
     void Begin(NativeFont* font);
@@ -232,6 +242,12 @@ public:
     // 界面图集内容版本；上传端只在版本变化时重传。
     // Revision of the UI atlas contents; the upload path only re-sends on change.
     std::uint64_t UiRevision() const noexcept { return uiRevision_; }
+    // 容量测量：自上次重排以来尝试登记的字节数、货架行高水位、本批次分配失败次数。
+    // Capacity measurement: bytes attempted since the last repack, shelf row high-water mark, and
+    // allocation failures on this batch.
+    std::uint64_t UiDemandBytes() const noexcept { return uiDemandBytes_; }
+    unsigned UiPeakRows() const noexcept { return uiPeakRows_; }
+    unsigned UiFullCount() const noexcept { return uiFullCount_; }
     const std::vector<Instance>& Instances() const noexcept { return instances_; }
     const std::vector<LayerOperation>& LayerOperations() const noexcept { return layerOperations_; }
     const std::vector<std::uint8_t>& Atlas() const noexcept { return atlas_; }
@@ -244,6 +260,28 @@ public:
 private:
     struct Region { unsigned x, y, width, height; };
     struct CachedGlyph { Region region; int left, top; };
+    // 字形缓存键携带面身份、字号与字形序号：回退槽在不同布局里可能指向不同的字体，
+    // 只用槽号作键会让两个不同字体的同序号字形互相覆盖。
+    // The glyph cache key carries the face identity, size and glyph index: a fallback slot can point at
+    // different faces in different layouts, so keying by slot alone lets two faces' same-index glyphs
+    // overwrite each other.
+    struct GlyphKey {
+        const NativeFont* face = nullptr;
+        std::uint32_t size64 = 0;
+        std::uint32_t index = 0;
+        bool operator==(const GlyphKey&) const = default;
+    };
+    struct GlyphKeyHash {
+        std::size_t operator()(const GlyphKey& key) const noexcept {
+            std::size_t hash = std::hash<const void*>{}(key.face);
+            const auto mix = [&hash](std::uint32_t value) {
+                hash ^= std::hash<std::uint32_t>{}(value) + 0x9e3779b9u + (hash << 6) + (hash >> 2);
+            };
+            mix(key.size64);
+            mix(key.index);
+            return hash;
+        }
+    };
     struct CachedImage { Region region; std::uint64_t revision = 0; };
     bool AddShape(const CrimsonDrawCommand& command);
     bool AddText(const CrimsonDrawCommand& command);
@@ -282,7 +320,7 @@ private:
 
     NativeFont* font_ = nullptr;
     const FontStack* fonts_ = nullptr;
-    std::unordered_map<std::uint64_t, CachedGlyph> glyphs_;
+    std::unordered_map<GlyphKey, CachedGlyph, GlyphKeyHash> glyphs_;
     std::vector<PositionedGlyph> shaped_;
     ImageProvider imageProvider_ = nullptr;
     void* imageContext_ = nullptr;
@@ -306,6 +344,14 @@ private:
     std::unordered_map<std::uint64_t, CachedImage> images_;
     std::vector<std::uint8_t> uiAtlas_;
     unsigned uiX_ = 0, uiY_ = 0, uiRowHeight_ = 0;
+    // 图集满时登记失败会挂起一次重排，只在下一帧 Begin() 执行，绝不在帧中清空。
+    // A failed registration on a full atlas pends one repack, executed only at the next Begin(), never
+    // mid-frame.
+    bool uiRepackPending_ = false;
+    std::uint64_t uiDemandBytes_ = 0;
+    unsigned uiPeakRows_ = 0;
+    unsigned uiFullCount_ = 0;
+    bool uiFullLogged_ = false;
     std::uint64_t uiRevision_ = 0;
     bool allocatingImage_ = false;
     bool acceptedAll_ = true;
@@ -403,6 +449,7 @@ private:
     // 镜像采样只服务于自己的内容，游戏画面纹理继续用夹取采样。
     // Mirror sampling serves own content only; a game-frame texture keeps clamp sampling.
     Microsoft::WRL::ComPtr<ID3D11SamplerState> mirrorSampler_;
+    Microsoft::WRL::ComPtr<ID3D11SamplerState> wrapSampler_;
     std::vector<DrawView> drawViews_;
     std::vector<DrawUpload> drawUploads_;
     std::uint64_t uploadedGlyphRevision_ = 0;
@@ -438,6 +485,14 @@ private:
         Microsoft::WRL::ComPtr<ID3D12Resource> clipDescriptors;
         unsigned clipPathCapacity = 0;
         bool initialized = false;
+        // 界面图集的上传缓冲按帧槽持有：排队中的复制会读取它直到该槽的围栏完成，
+        // 设备级共用缓冲会让快速的下一帧覆盖尚未被消耗的像素。
+        // The UI atlas upload buffer is held per frame slot: a queued copy reads it until that slot's fence
+        // completes, and a device-level shared buffer lets a fast next frame overwrite pixels that a pending
+        // frame has not consumed yet.
+        Microsoft::WRL::ComPtr<ID3D12Resource> uiUpload;
+        std::uint64_t uiRevision = 0;
+        bool uiReady = false;
         std::uint64_t uploadedGlyphRevision = 0;
         unsigned uploadedGlyphRows = 0;
         std::vector<LayerTarget> layerTargets;
@@ -462,7 +517,7 @@ private:
                            D3D12_CPU_DESCRIPTOR_HANDLE destination);
     // 常驻界面图集由所有帧槽共享，上传受内容版本约束。
     // The resident UI atlas is shared by all frame slots and uploads are gated by its content revision.
-    bool EnsureUiAtlas(ID3D12GraphicsCommandList* list, const GpuDrawBatch& batch);
+    bool EnsureUiAtlas(ID3D12GraphicsCommandList* list, Frame& frame, const GpuDrawBatch& batch);
     Microsoft::WRL::ComPtr<ID3D12Device> device_;
     DXGI_FORMAT targetFormat_ = DXGI_FORMAT_UNKNOWN;
     Microsoft::WRL::ComPtr<ID3D12RootSignature> root_;
@@ -479,9 +534,10 @@ private:
     Microsoft::WRL::ComPtr<ID3D12PipelineState> filterPipelines_[2];
     unsigned descriptorSize_ = 0;
     Microsoft::WRL::ComPtr<ID3D12Resource> uiAtlas_;
-    Microsoft::WRL::ComPtr<ID3D12Resource> uiUpload_;
-    std::uint64_t uiRevision_ = 0;
-    bool uiReady_ = false;
+    // 界面图集纹理本身仍由所有帧槽共享，因此它的资源状态在设备级跟踪；上传缓冲则按帧槽持有。
+    // The UI atlas texture itself is still shared by all frame slots, so its resource state is tracked at
+    // device level; the upload buffer is held per frame slot.
+    D3D12_RESOURCE_STATES uiAtlasState_ = D3D12_RESOURCE_STATE_COPY_DEST;
     std::vector<Frame> frames_;
 };
 

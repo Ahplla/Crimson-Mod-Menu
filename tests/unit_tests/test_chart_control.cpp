@@ -13,6 +13,7 @@
 #include "overlay/cmm_overlay_assets.h"
 #include "bridge/cmm_i18n.h"
 #include "test_gfx_record.h"
+#include "cmm_headless_render.h"
 
 #include <atomic>
 #include <cmath>
@@ -67,7 +68,11 @@ int TestChartLogic() {
     curves.Bezier({0,0},{2,4},{4,4},{6,0},pen,6);
     CHART_CHECK(curves.Size()==18);
     const crimson::Client disconnected;
-    CHART_CHECK(!disconnected.Submit(curves) && curves.Size()==18);
+    // Flush 的契约是“调用返回后无论成功与否都释放借用存储”（crimson_mod_menu.hpp 中 Flush 的注释，已提交），
+    // 所以被拒绝的提交同样会清空列表：提交之后 Size() 必须为 0，而不是提交前的 18。
+    // Flush documents that borrowed storage is released after the call whether it succeeds or fails, so a refused
+    // submission clears the list too: Size() must be 0 afterwards, not the pre-submit 18.
+    CHART_CHECK(!disconnected.Submit(curves) && curves.Size()==0);
     canvas.Clear({255,0,0,255});
     mask.Clear({0,0,255,255});
     canvas.Layer(mask, 1, 1, crimson::Blend::DstOut);
@@ -371,6 +376,22 @@ int TestChartRegistryAndRendering() {
     record.Attach(kW, kH);
     auto& surface = record.surface;
     using Instance = rendering::GpuDrawBatch::Instance;
+    // 参考光栅器：旧断言比较的是逐像素结果，这里把记录批次光栅化后再比较；含未知实例类型的帧拒绝比较。
+    // Reference rasterizer: the former assertion compared per-pixel results, so recorded batches are rasterized
+    // before comparison; frames with instance kinds the rasterizer cannot reproduce are refused.
+    test::HeadlessTarget pixelsTarget;
+    pixelsTarget.Resize(kW, kH);
+    const auto capturePixels = [&](std::vector<std::uint8_t>& pixels) {
+        pixelsTarget.Clear(0, 0, 0, 0);
+        if (!pixelsTarget.Draw(record.batch)) return false;
+        if (pixelsTarget.SkippedInstances() != 0) {
+            std::printf("[CHART] rasterizer skipped %u instances; pixel comparison would be untrustworthy\n",
+                        pixelsTarget.SkippedInstances());
+            return false;
+        }
+        pixels = pixelsTarget.Pixels();
+        return true;
+    };
 
     auto& renderer = OverlayRenderer::Instance();
     auto& input = OverlayInput::Instance();
@@ -423,6 +444,8 @@ int TestChartRegistryAndRendering() {
     CHART_CHECK(registry.GetRevision() == revision && findRow("frame")->chart.get() == chartBefore);
 
     const auto withChart = record.Instances();
+    std::vector<std::uint8_t> withPixels, withoutPixels;
+    CHART_CHECK(capturePixels(withPixels));
     // 行内实例：只保留与该行矩形相交的记录，等价于旧的逐像素比较范围。
     // Instances of one row: keep only the records intersecting its rectangle, matching the former pixel range.
     const auto rowInstances = [](const std::vector<Instance>& list, const rendering::Rect& area) {
@@ -443,13 +466,24 @@ int TestChartRegistryAndRendering() {
     CHART_CHECK(render(3));
     CHART_CHECK(!findRow("ping")->chart);
     const auto withoutChart = record.Instances();
+    CHART_CHECK(capturePixels(withoutPixels));
     const auto chartRow = rowInstances(withChart, bounds);
     const auto textRow = rowInstances(withoutChart, bounds);
     CHART_CHECK(!chartRow.empty() && !textRow.empty());
     CHART_CHECK(!sameRecords(chartRow, textRow));
-    // 图表占用的实例必须明显多于纯文本行，避免空行被当成“已改动”。
-    // The chart must occupy clearly more instances than the plain text row, so an empty row cannot pass as "changed".
-    CHART_CHECK(chartRow.size() > textRow.size());
+    std::printf("[CHART] row instances with chart=%zu without=%zu\n", chartRow.size(), textRow.size());
+    // 旧断言统计行内部（左右各让 30px、顶部让 50px、底部让 4px）绿色通道不同的像素数并要求 >500。
+    // 实例数量不是墨迹量的代理（文字按字形逐个记录，图表可能只录成少量实例），这里恢复对光栅化帧的逐像素比较。
+    // The former assertion counted pixels in the row interior (30px side margins, 50px top, 4px bottom) whose
+    // green channel differed between the two frames and required more than 500. Instance count is not a proxy
+    // for ink (text records per glyph while a chart may record as few instances), so the per-pixel comparison
+    // is restored on the rasterized batches.
+    std::size_t differing = 0;
+    for (int y = static_cast<int>(bounds.top) + 50; y < static_cast<int>(bounds.bottom) - 4 && y < static_cast<int>(kH); ++y)
+        for (int x = static_cast<int>(bounds.left) + 30; x < static_cast<int>(bounds.right) - 30; ++x)
+            differing += withPixels[(std::size_t(y) * kW + x) * 4 + 1] != withoutPixels[(std::size_t(y) * kW + x) * 4 + 1];
+    std::printf("[CHART] differing interior pixels=%zu (expected > 500)\n", differing);
+    CHART_CHECK(differing > 500);
 
     // 注销清除全部图表。
     // Unregistering clears every chart.

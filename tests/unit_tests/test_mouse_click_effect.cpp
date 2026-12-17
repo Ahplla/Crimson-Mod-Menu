@@ -139,7 +139,39 @@ int TestNativeMouseClickEffect() {
     // The animation advances: the radius grows and the band narrows, so the recorded geometry must change.
     CLICK_CHECK(middleFrame.front().bounds[2] - middleFrame.front().bounds[0] > ring.bounds[2] - ring.bounds[0]);
     CLICK_CHECK(middleFrame.front().params[1] < ring.params[1]);
-    CLICK_CHECK(ringCovers(middleFrame.front(), 67.6f, 67.6f));
+    // 中间帧的探针由 cmm_ui_click_effect.h 的 CSS 关键帧表推导，而非拟合实测值：t=0.5 时
+    // centerOffset=(0.5-0.175)*12=3.9、radius=(4+2*0.5)*3.3=16.5、strokeWidth=2*3.3=6.6，
+    // 环心在 (64+3.9,64+3.9)=(67.9,67.9)，带宽 [13.2,19.8]。空心环在任何时刻都不覆盖自己的圆心
+    // （旧探针 67.6,67.6 恰好是 t=0 的环心，距中间帧环心仅 0.42，落在孔内），
+    // 所以探针必须取模型推导的带上点：环心再加 radius，即 (84.4,67.9)。
+    // The middle-frame probe is derived from the CSS keyframe table in cmm_ui_click_effect.h, not fitted to
+    // observed values: at t=0.5 centerOffset=(0.5-0.175)*12=3.9, radius=(4+2*0.5)*3.3=16.5 and
+    // strokeWidth=2*3.3=6.6, so the centre is (64+3.9,64+3.9)=(67.9,67.9) with band [13.2,19.8]. A hollow
+    // ring never covers its own centre at any time (the old probe 67.6,67.6 is exactly the t=0 centre, only
+    // 0.42 from the middle centre — inside the hole), so the probe must be the model-derived band point:
+    // centre plus radius, i.e. (84.4,67.9).
+    const auto midModel = effect.Sample(1175);
+    const float midProbeX = ctx.viewport.ScreenToVirtualX(effect.clientX) + midModel.centerOffset + midModel.radius;
+    const float midProbeY = ctx.viewport.ScreenToVirtualY(effect.clientY) + midModel.centerOffset;
+    if (!ringCovers(middleFrame.front(), midProbeX, midProbeY)) {
+        // 打印中间帧环的实际几何与模型值，失败时可直接判定是动画曲线变化还是记录几何变化。
+        // Print the middle ring's actual geometry against the model values so a failure separates an
+        // animation-curve change from a recording-geometry change without a rebuild.
+        const auto& r = middleFrame.front();
+        const float cx = (r.bounds[0] + r.bounds[2]) * 0.5f, cy = (r.bounds[1] + r.bounds[3]) * 0.5f;
+        const float radius = (r.bounds[2] - r.bounds[0]) * 0.5f, half = r.params[1] * 0.5f;
+        const float distance = std::sqrt((midProbeX - cx) * (midProbeX - cx) + (midProbeY - cy) * (midProbeY - cy));
+        std::printf("[CLICK] middle ring center=%g,%g radius=%g (model %g) half=%g (model %g) probe=%g,%g distance=%g band=[%g,%g]\n",
+                    cx, cy, radius, midModel.radius, half, midModel.strokeWidth * 0.5f, midProbeX, midProbeY,
+                    distance, radius - half, radius + half);
+    }
+    CLICK_CHECK(ringCovers(middleFrame.front(), midProbeX, midProbeY));
+    // 按下点附近 (68,68) 必须始终留在环孔内：它到中间帧环心 (67.9,67.9) 仅 0.14，远小于孔内缘 13.2；
+    // 首帧已对同一点断言过孔内无墨迹（旧 alphaAt(68,68)==0 的记录形式）。
+    // The press-point area (68,68) must stay inside the hole: it is only 0.14 from the middle centre
+    // (67.9,67.9), far inside the inner edge 13.2; the first frame already asserted no ink at the same point
+    // (the recorded form of the former alphaAt(68,68)==0 check).
+    CLICK_CHECK(!ringCovers(middleFrame.front(), 68.0f, 68.0f));
     CLICK_CHECK(render(1350) && record.Instances().empty());
     ctx.device = InputDevice::Gamepad;
     CLICK_CHECK(render(1000) && record.Instances().empty());

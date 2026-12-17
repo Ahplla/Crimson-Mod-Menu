@@ -13,6 +13,7 @@
 #include <wrl/client.h>
 #include <algorithm>
 #include <cstdio>
+#include <cstring>
 #include <cmath>
 #include <filesystem>
 #include <chrono>
@@ -538,10 +539,12 @@ int TestNativeKeyguideAndTabs() {
             return capture(pixels);
         };
         NATIVE_CHECK(draw(before));
+        const auto beforeInstances = record.Instances();
         record.Begin();
         for (int i=0;i<32;++i) assets.DrawNativeGlow(target,Surface::TabFocusLine,{0,0,260.0f+i,80},1);
         NATIVE_CHECK(record.batch.AcceptedAll());
         NATIVE_CHECK(draw(after));
+        const auto afterInstances = record.Instances();
         if (std::getenv("CMM_DUMP_FRAMES")) {
             for (int i=0;i<2;++i) {
                 const auto filename=std::filesystem::path("build")/(std::string(surface==Surface::Keyguide ? "keyguide" : "tabline")+(i ? "-reused.bgra" : "-fresh.bgra"));
@@ -549,6 +552,37 @@ int TestNativeKeyguideAndTabs() {
                     const auto& pixels=i ? after : before;
                     std::fwrite(pixels.data(),1,pixels.size(),file);std::fclose(file);
                 }
+            }
+        }
+        if (before != after) {
+            // 打印第一处像素差异，失败无需重建即可定位是边缘舍入还是整块陈旧纹理。
+            // Print the first differing byte so a failure localises edge rounding versus a stale cache without a rebuild.
+            for (size_t i = 0; i < before.size() && i < after.size(); ++i)
+                if (before[i] != after[i]) {
+                    std::printf("[KEYGUIDE] surface=%d first diff byte=%zu pixel=%zu channel=%zu before=%u after=%u\n",
+                                static_cast<int>(surface), i, i / 4, i % 4, before[i], after[i]);
+                    break;
+                }
+            // 同时比较两次绘制记录的实例：实例完全相同则差异来自光栅化采样，实例如不同则来自录制或图集重排。
+            // Also compare the recorded instances of both draws: identical instances mean the pixel difference
+            // comes from rasterization sampling, differing ones from recording or atlas repacking.
+            const bool sameInstances = beforeInstances.size() == afterInstances.size() &&
+                (beforeInstances.empty() || std::memcmp(beforeInstances.data(), afterInstances.data(),
+                                                        beforeInstances.size() * sizeof(beforeInstances[0])) == 0);
+            std::printf("[KEYGUIDE] surface=%d instances before=%zu after=%zu identical=%d\n",
+                        static_cast<int>(surface), beforeInstances.size(), afterInstances.size(), sameInstances ? 1 : 0);
+            const size_t n = (std::min)(beforeInstances.size(), afterInstances.size());
+            for (size_t i = 0; i < n; ++i) {
+                const auto& a = beforeInstances[i];
+                const auto& b = afterInstances[i];
+                if (std::memcmp(&a, &b, sizeof(a)) == 0) continue;
+                std::printf("[KEYGUIDE] first instance diff index=%zu before bounds=%g,%g,%g,%g tex=%g,%g color=%g,%g,%g,%g\n",
+                            i, a.bounds[0], a.bounds[1], a.bounds[2], a.bounds[3], a.texture[0], a.texture[1],
+                            a.color[0], a.color[1], a.color[2], a.color[3]);
+                std::printf("[KEYGUIDE] first instance diff index=%zu after  bounds=%g,%g,%g,%g tex=%g,%g color=%g,%g,%g,%g\n",
+                            i, b.bounds[0], b.bounds[1], b.bounds[2], b.bounds[3], b.texture[0], b.texture[1],
+                            b.color[0], b.color[1], b.color[2], b.color[3]);
+                break;
             }
         }
         NATIVE_CHECK(before==after);

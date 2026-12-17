@@ -5,6 +5,7 @@
 #include <d3dcompiler.h>
 
 #include <cstdio>
+#include <cstddef>
 
 #include <algorithm>
 #include <atomic>
@@ -33,7 +34,8 @@ std::uint64_t NextGlyphRevision() {
 // 图层退化的原因。每个原因每会话只报一次：一层跑不了滤镜不该逐帧刷屏，但也不能一声不响。
 // Why a layer degraded. Each reason is reported once per session: a layer that cannot run its filters must not
 // flood the log every frame, and must not stay silent either.
-enum class LayerDegrade : unsigned { GameFrame = 0, LayerTarget = 1, FilterChain = 2, Count = 3 };
+enum class LayerDegrade : unsigned { GameFrame = 0, LayerTarget = 1, FilterChain = 2, FilterDecl = 3,
+                                    Count = 4 };
 
 void LogLayerDegrade(LayerDegrade reason) {
     static std::atomic<bool> reported[static_cast<unsigned>(LayerDegrade::Count)]{};
@@ -51,6 +53,11 @@ void LogLayerDegrade(LayerDegrade reason) {
             break;
         case LayerDegrade::FilterChain:
             cmm::LogError("Crimson Mod Menu: the layer filter chain could not run; the layer was drawn "
+                          "unfiltered.");
+            break;
+        case LayerDegrade::FilterDecl:
+            cmm::LogError("Crimson Mod Menu: a layer declared a malformed filter (struct_size out of "
+                          "range or an edge mode outside CrimsonBlurEdge); the layer was drawn "
                           "unfiltered.");
             break;
         default: break;
@@ -571,14 +578,15 @@ constexpr char kFilterShader[] = R"hlsl(
 Texture2D<float4> source : register(t0);
 SamplerState clampSampler : register(s0);
 SamplerState mirrorSampler : register(s1);
+SamplerState wrapSampler : register(s2);
 cbuffer Filter : register(b0) {
     float4 dst;         // xy 目标区域左上角像素，zw 目标区域宽高
     float4 src;         // xy 源区域左上角像素，zw 源区域宽高
-    float4 params;      // x 模式，y 采样步数，z sigma，w 保留
+    float4 params;      // x 模式，y 采样步数，z sigma，w 颜色矩阵混合比（matrix_amount）
     float4 dir;         // xy 采样方向，zw 保留
     float4 tint;        // 投影颜色，直通 alpha
     float4 size;        // xy 源纹理尺寸，zw 目标纹理尺寸
-    float4 offset;      // xy 投影偏移像素，zw 保留
+    float4 offset;      // xy 投影偏移像素，z 边缘取样模式（CrimsonBlurEdge），w 保留
     float4 colorMatrix[5];   // 4x5 颜色矩阵，行主序，最后一行是加性偏移
 };
 struct VertexOut {
@@ -592,6 +600,14 @@ VertexOut VSFilter(uint vertex : SV_VertexID) {
     output.position = float4(corner * float2(2, -2) + float2(-1, 1), 0, 1);
     return output;
 }
+// 边缘取样按 offset.z 选择寻址模式，取 CrimsonBlurEdge：0 夹取、1 镜像、2 重复。
+// Anything else was rejected at record time, so the mirror branch is the safe default.
+// Edge sampling picks the address mode from offset.z, taking CrimsonBlurEdge: 0 clamp, 1 mirror, 2 wrap.
+float4 SampleEdge(float2 uv, int edge) {
+    if (edge == 0) return source.Sample(clampSampler, uv);
+    if (edge == 2) return source.Sample(wrapSampler, uv);
+    return source.Sample(mirrorSampler, uv);
+}
 float4 PSFilter(VertexOut input) : SV_TARGET {
     // 目标像素换算回目标区域的 0..1，再映射到源区域的像素与纹理坐标。
     // The target pixel maps back to 0..1 inside the destination region and then to the source region's pixels
@@ -600,25 +616,32 @@ float4 PSFilter(VertexOut input) : SV_TARGET {
     float2 uv = (src.xy + local * src.zw) / max(size.xy, float2(1, 1));
     int mode = (int)params.x;
     if (mode == 1) {
-        // 投影：只取模糊后的 alpha，颜色由 tint 决定，输出预乘。
+        // 投影：只取模糊后的 alpha，颜色由 tint 决定，输出预乘。采样位置按 offset 平移（像素换算成纹理坐标），
+        // 否则阴影会直接压在内容下面，偏移参数形同虚设。
         // Drop shadow: only the blurred alpha is read, the colour comes from tint and the result is premultiplied.
-        float coverage = source.Sample(mirrorSampler, uv).a;
+        // The sample position shifts by offset (pixels converted to texture coordinates); without this the shadow
+        // lands directly under the content and the offset parameter does nothing.
+        float2 shifted = uv - offset.xy / max(size.xy, float2(1, 1));
+        float coverage = SampleEdge(shifted, (int)offset.z).a;
         return float4(tint.rgb * tint.a * coverage, tint.a * coverage);
     }
     if (mode == 2) {
-        // 颜色分级：直通颜色乘 4x5 矩阵后重新预乘。
+        // 颜色分级：直通颜色乘 4x5 矩阵后重新预乘。params.w 是 matrix_amount，
+        // 在直通色与分级色之间混合，0 表示完全不改色。
         // Colour grading: the straight colour goes through the 4x5 matrix and is premultiplied again.
-        float4 texel = source.Sample(mirrorSampler, uv);
+        // params.w is matrix_amount, blending between the straight and graded colour; 0 leaves it unchanged.
+        float4 texel = SampleEdge(uv, (int)offset.z);
         float4 straight = float4(texel.rgb / max(texel.a, 0.00001), texel.a);
         float4 graded = float4(dot(straight, colorMatrix[0]), dot(straight, colorMatrix[1]),
                                dot(straight, colorMatrix[2]), dot(straight, colorMatrix[3])) + colorMatrix[4];
+        graded = lerp(straight, graded, saturate(params.w));
         graded.rgb = saturate(graded.rgb);
         graded.a = saturate(graded.a);
         return float4(graded.rgb * graded.a, graded.a);
     }
-    // 可分离高斯：权重按 sigma 在着色器内计算，步数由质量旋钮决定，两端镜像取样。
+    // 可分离高斯：权重按 sigma 在着色器内计算，步数由质量旋钮决定，边缘取样模式由 offset.z 选择。
     // Separable Gaussian: weights follow sigma inside the shader, the tap count comes from the quality knob and
-    // both ends sample with mirror addressing.
+    // the edge address mode is chosen by offset.z.
     float sigma = max(params.z, 0.0001);
     float taps = params.y;
     float2 step = dir.xy / max(size.xy, float2(1, 1));
@@ -627,7 +650,7 @@ float4 PSFilter(VertexOut input) : SV_TARGET {
     for (int i = -16; i <= 16; ++i) {
         if (abs(i) > taps) continue;
         float weight = exp(-(i * i) / (2 * sigma * sigma));
-        sum += source.Sample(mirrorSampler, uv + step * i) * weight;
+        sum += SampleEdge(uv + step * i, (int)offset.z) * weight;
         weightSum += weight;
     }
     return sum / max(weightSum, 0.0001);
@@ -647,12 +670,15 @@ bool FilterShaders(ComPtr<ID3DBlob>& vertex, ComPtr<ID3DBlob>& pixel) {
         HRESULT pixelHr = D3DCompile(kFilterShader, sizeof(kFilterShader)-1, nullptr, nullptr, nullptr,
                                      "PSFilter", "ps_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &cachedPixel,
                                      &pixelError);
+        // 编译失败时把编译器原文写进宿主日志：着色器错误是静默的，否则只会看到一个 false。
+        // On a compile failure the compiler's own message goes to the host log: shader errors are silent
+        // otherwise and all a caller sees is a false.
         if (FAILED(vertexHr) && vertexError)
-            std::fprintf(stderr, "[FilterShaders] VS: %s\n",
-                         static_cast<const char*>(vertexError->GetBufferPointer()));
+            cmm::LogError("Crimson Mod Menu: filter vertex shader failed to compile: %s",
+                          static_cast<const char*>(vertexError->GetBufferPointer()));
         if (FAILED(pixelHr) && pixelError)
-            std::fprintf(stderr, "[FilterShaders] PS: %s\n",
-                         static_cast<const char*>(pixelError->GetBufferPointer()));
+            cmm::LogError("Crimson Mod Menu: filter pixel shader failed to compile: %s",
+                          static_cast<const char*>(pixelError->GetBufferPointer()));
         if (FAILED(vertexHr) || FAILED(pixelHr)) {
             cachedVertex.Reset();
             cachedPixel.Reset();
@@ -720,6 +746,22 @@ void GpuDrawBatch::Begin(NativeFont* font) {
         glyphRevision_ = NextGlyphRevision();
         glyphs_.clear();
         glyphX_ = glyphY_ = glyphRowHeight_ = 0;
+    }
+    // 挂起的界面图集重排只在帧边界执行：上一帧的实例已经提交，此处清空登记表不会让任何已发射实例的
+    // uv 失效。中帧重排会让本帧早先发射的四边形采样被清零或重分配的图集空间。
+    // A pending UI-atlas repack runs only at the frame boundary: the previous frame's instances are
+    // already submitted, so dropping the registry here cannot invalidate any emitted quad's uv. A
+    // mid-frame repack would make quads emitted earlier this frame sample zeroed or reassigned space.
+    if (uiRepackPending_) {
+        images_.clear();
+        uiX_ = uiY_ = uiRowHeight_ = 0;
+        if (!uiAtlas_.empty()) std::fill(uiAtlas_.begin(), uiAtlas_.end(), 0);
+        ++uiRevision_;
+        uiRepackPending_ = false;
+        // 新的一代从零测量；失败计数保留整个批次生命周期。
+        // A new epoch measures from zero; the failure counter keeps the batch lifetime.
+        uiDemandBytes_ = 0;
+        uiPeakRows_ = 0;
     }
     instances_.clear();
     layerOperations_.clear();
@@ -828,6 +870,16 @@ bool GpuDrawBatch::AddImage(const CrimsonDrawCommand& command) {
 
 bool GpuDrawBatch::AddResidentImage(const CrimsonDrawCommand& command) {
     if (!command.image_id) return false;
+    // 身份即不可变像素：命令不携带 revision，命中登记表就直接使用，不会为 revision 变化重新取像素。
+    // 像素变化必须重建位图（单调计数器会分配新标识）。直通 AddUiBitmap 路径按 revision 去重，但树内没有
+    // 任何代码在创建后修改 revision_，两条路径今天一致；如果以后加入原地更新像素并递增 revision_，命令
+    // 需要尾部追加 revision 字段（ABI 追加），这里必须比较它，否则公共路径会画出旧像素而私有路径画新像素。
+    // Identity means immutable pixels: the command carries no revision, so a registry hit is used as-is and
+    // never re-fetches for a revision change. Changed pixels require recreating the bitmap, which mints a
+    // fresh id from the monotonic counter. The direct AddUiBitmap path dedupes on revision, but nothing in
+    // the tree bumps revision_ after creation, so both paths agree today; if in-place pixel updates that
+    // bump revision_ are ever added, the command needs a revision field (ABI tail append) and this site must
+    // compare it, or the public path will draw stale pixels while the private path draws fresh ones.
     const auto found = images_.find(command.image_id);
     if (found == images_.end()) {
         // 首次使用：向提供者要像素并登记一次；提供者缺失或标识未知都让整批失败，而不是画个空框。
@@ -839,7 +891,10 @@ bool GpuDrawBatch::AddResidentImage(const CrimsonDrawCommand& command) {
         std::uint64_t revision = 0;
         if (!imageProvider_(imageContext_, command.image_id, &pixels, &width, &height, &stride, &revision))
             return false;
-        if (!AddUiBitmap(command.image_id, pixels, width, height, stride, revision)) return false;
+        // 登记失败（图集满）只跳过这一条命令：重排已挂起到帧边界，整批继续，既不拒掉整批也不中帧清空图集。
+        // A registration failure (atlas full) skips just this command: the repack is deferred to the frame
+        // boundary and the batch continues, neither refusing the batch nor clearing the atlas mid-frame.
+        if (!AddUiBitmap(command.image_id, pixels, width, height, stride, revision)) return true;
     }
     // 源矩形为空表示整张图像；图集块尺寸来自登记结果，因此不需要再问一次。
     // An empty source box means the whole image, and the atlas block's size comes from the registration, so
@@ -1107,7 +1162,7 @@ bool GpuDrawBatch::TextLine(std::string_view text, const CrimsonDrawCommand& com
     const float baseline = top + fontSize;
     const auto color = style.color ? *style.color : CrimsonColorRGBA{255,255,255,255};
     for (const auto& glyph : shaped_) {
-        const auto key = (uint64_t(std::lround(fontSize * 64.f)) << 32) | glyph.index;
+        const GlyphKey key{font_, static_cast<std::uint32_t>(std::lround(fontSize * 64.f)), glyph.index};
         auto entry = glyphs_.find(key);
         if (entry == glyphs_.end()) {
             GlyphMask mask;
@@ -1463,16 +1518,52 @@ bool GpuDrawBatch::Append(const CrimsonDrawCommand* commands, std::uint32_t coun
                 (c.paint->flags & CRIMSON_PAINT_LAYER_SKIP_FALLBACK) != 0;
             if (operation.layer.filter_count) {
                 const unsigned declared = operation.layer.filter_count;
-                operation.filters.assign(operation.layer.filters,
-                    operation.layer.filters + declared);
-                operation.layer.filters = operation.filters.data();
-                // 超过声明上限的滤镜链保留图层，但不执行滤镜：记录器按无滤镜合成并报一次原因。
-                // A chain past the declared cap keeps the layer but runs no filter: the recorder composites it
-                // unfiltered and reports the reason once.
+                // 超过声明上限的链在读取任何滤镜之前拒绝，避免按调用方声称的数量越界读借来的数组。
+                // A chain past the declared cap is refused before any filter is read, so a caller-claimed
+                // count cannot make us read past the borrowed array.
                 if (declared > CRIMSON_MAX_LAYER_FILTERS) {
                     operation.filtersRejected = true;
                     operation.layer.filter_count = 0;
                     operation.layer.filters = nullptr;
+                } else {
+                    // 按每条滤镜自己的 struct_size 拷贝：调用方可能传来更短的旧版结构，直接 assign 会越界读。
+                    // 未覆盖的字段取历史默认值（edge 镜像、matrix_amount 1），旧调用方行为不变；struct_size
+                    // 不合法或 edge 越界必须大声拒绝，而不是接受后忽略。
+                    // Copy each filter by its own struct_size: a caller may pass an older, shorter struct
+                    // and a plain assign would read out of bounds. Fields the size does not cover take the
+                    // historical defaults (edge mirror, matrix_amount 1) so old callers keep their
+                    // behaviour; an invalid struct_size or an out-of-range edge is refused loudly instead
+                    // of being accepted and ignored.
+                    bool malformed = operation.layer.filters == nullptr;
+                    for (unsigned i = 0; i < declared && !malformed; ++i) {
+                        const CrimsonLayerFilter& source = operation.layer.filters[i];
+                        const std::uint32_t size = source.struct_size;
+                        if (size < offsetof(CrimsonLayerFilter, radius)) {
+                            malformed = true;
+                            break;
+                        }
+                        CrimsonLayerFilter copy{};
+                        std::memcpy(&copy, &source,
+                                    (std::min)(size, static_cast<std::uint32_t>(sizeof(CrimsonLayerFilter))));
+                        if (size <= offsetof(CrimsonLayerFilter, edge))
+                            copy.edge = CRIMSON_BLUR_EDGE_MIRROR;
+                        if (size <= offsetof(CrimsonLayerFilter, matrix_amount))
+                            copy.matrix_amount = 1.f;
+                        if (copy.edge < CRIMSON_BLUR_EDGE_CLAMP || copy.edge > CRIMSON_BLUR_EDGE_WRAP) {
+                            malformed = true;
+                            break;
+                        }
+                        operation.filters.push_back(copy);
+                    }
+                    if (malformed) {
+                        operation.filters.clear();
+                        operation.filtersRejected = true;
+                        operation.filtersMalformed = true;
+                        operation.layer.filter_count = 0;
+                        operation.layer.filters = nullptr;
+                    } else {
+                        operation.layer.filters = operation.filters.data();
+                    }
                 }
             } else {
                 operation.layer.filters = nullptr;
@@ -1606,6 +1697,10 @@ bool GpuDrawBatch::AddUiBitmap(std::uint64_t id, const std::uint8_t* pixels, uns
     if (std::uint64_t(width) * 4 > stride) return false;
     auto found = images_.find(id);
     if (found != images_.end() && found->second.revision == revision) return true;
+    // 容量测量：每次真正进入分配器的登记都计入需求字节（成功与失败都算），供图集 sizing 使用。
+    // Capacity measurement: every registration that reaches the allocator counts toward the demand
+    // bytes (successes and failures alike), which is what atlas sizing reads.
+    uiDemandBytes_ += std::uint64_t(width) * height * 4;
     if (uiAtlas_.empty()) uiAtlas_.resize(size_t(UiAtlasWidth) * UiAtlasHeight * 4);
     // 货架式分配：行内递增，行满换行；整张放不下时清空重排，下一帧重新登记。
     // Shelf packing: advance within a row, wrap when full, and repack from scratch when nothing fits.
@@ -1623,12 +1718,33 @@ bool GpuDrawBatch::AddUiBitmap(std::uint64_t id, const std::uint8_t* pixels, uns
     };
     Region region{};
     if (!allocate(region)) {
-        images_.clear();
-        uiX_ = uiY_ = uiRowHeight_ = 0;
-        std::fill(uiAtlas_.begin(), uiAtlas_.end(), 0);
-        ++uiRevision_;
-        if (!allocate(region)) return false;
+        // 图集满了不能中帧清空重排：本帧早先发射的四边形把 uv 烘进实例里，清空会让它们采样被清零或
+        // 重分配的空间（行背景消失、图像错位），登记表里的其他标识也会被连带驱逐。改为把重排挂起到
+        // 下一帧 Begin()，本次登记失败，调用方只跳过这一条命令。
+        // A full atlas must not be repacked mid-frame: quads emitted earlier this frame have their uv
+        // baked into the instances, and clearing would make them sample zeroed or reassigned space
+        // (vanished row backgrounds, displaced images) while evicting every other live registration.
+        // Defer the repack to the next Begin() and fail this registration so the caller skips just this
+        // command.
+        uiRepackPending_ = true;
+        // 日志按批次而非会话限次：每个批次第一次溢出必定可见，之后每 8 次带计数再报一次，
+        // 计数本身始终通过 UiFullCount() 可查。
+        // Logging is throttled per batch, not per session: each batch's first overflow is always
+        // visible, every eighth failure is logged again with the count, and the counter itself is
+        // always queryable through UiFullCount().
+        ++uiFullCount_;
+        if (!uiFullLogged_ || (uiFullCount_ % 8) == 0) {
+            uiFullLogged_ = true;
+            cmm::LogError("Crimson Mod Menu: the resident image atlas is full on this batch; the "
+                          "repack was deferred to the next frame boundary and images that did not "
+                          "fit were skipped (failures on this batch: %u, demand %.2f MB, peak rows "
+                          "%u of %u, atlas %ux%u).", uiFullCount_,
+                          double(uiDemandBytes_) / (1024.0 * 1024.0), uiPeakRows_, UiAtlasHeight,
+                          UiAtlasWidth, UiAtlasHeight);
+        }
+        return false;
     }
+    uiPeakRows_ = (std::max)(uiPeakRows_, uiY_ + uiRowHeight_);
     for (unsigned y = 0; y < height; ++y)
         std::memcpy(uiAtlas_.data() + (size_t(region.y + y) * UiAtlasWidth + region.x) * 4,
                     pixels + size_t(y) * stride, size_t(width) * 4);
@@ -1738,8 +1854,7 @@ bool GpuDrawBatch::AddLayout(const TextLayout& layout, float originX, float orig
             for (const auto& placed : line.glyphs) {
                 NativeFont* face = fonts_->Font(placed.font);
                 if (!face) continue;
-                const std::uint64_t key = (std::uint64_t(placed.font) << 56) |
-                    (std::uint64_t(std::lround(size * 64.f)) << 32) | placed.index;
+                const GlyphKey key{face, static_cast<std::uint32_t>(std::lround(size * 64.f)), placed.index};
                 auto entry = glyphs_.find(key);
                 if (entry == glyphs_.end()) {
                     GlyphMask mask;
@@ -1767,7 +1882,12 @@ bool GpuDrawBatch::AddLayout(const TextLayout& layout, float originX, float orig
     // 装饰位：1 阴影、2 描边、4 仅阴影；按阴影、描边、正文的次序绘制。
     // Decoration bits: 1 shadow, 2 stroke, 4 shadow only; drawn as shadow, stroke, body.
     const CrimsonColorRGBA shadow{24, 24, 24, color.a};
-    if ((decoration & 1) && !emit(kShadow[0][0], kShadow[0][1], shadow)) return false;
+    // 阴影在位 1（阴影加正文）或位 4（仅阴影）时发射。只看位 1 会让装饰 4 在提前返回前什么都不发射，
+    // 调用方因此静默丢失整层阴影；位 4 与位 1 组合（5）与单独位 4 相同，仍是仅阴影。
+    // The shadow emits for bit 1 (shadow plus body) or bit 4 (shadow only). Gating on bit 1 alone made
+    // decoration 4 emit nothing before the early return, silently dropping the caller's whole shadow layer;
+    // bit 4 combined with bit 1 (5) behaves exactly like bit 4 alone, still shadow only.
+    if ((decoration & 5) && !emit(kShadow[0][0], kShadow[0][1], shadow)) return false;
     if (decoration & 4) { ApplyClipState(first); return true; }
     if (decoration & 2) {
         const CrimsonColorRGBA stroke{0, 0, 0, std::uint8_t(102)};
@@ -1898,6 +2018,9 @@ bool GpuDraw11::Initialize(ID3D11Device* device) {
     mirror.ComparisonFunc = D3D11_COMPARISON_ALWAYS;
     mirror.MaxLOD = D3D11_FLOAT32_MAX;
     if (FAILED(device->CreateSamplerState(&mirror, &ready.mirrorSampler_))) return false;
+    D3D11_SAMPLER_DESC wrap = mirror;
+    wrap.AddressU = wrap.AddressV = wrap.AddressW = D3D11_TEXTURE_ADDRESS_WRAP;
+    if (FAILED(device->CreateSamplerState(&wrap, &ready.wrapSampler_))) return false;
     *this = std::move(ready);
     return true;
 }
@@ -1992,8 +2115,8 @@ bool GpuDraw11::FilterPass(ID3D11DeviceContext* context, ID3D11RenderTargetView*
     context->PSSetConstantBuffers(0, 1, &constantsBuffer);
     ID3D11ShaderResourceView* resources[1]{source};
     context->PSSetShaderResources(0, 1, resources);
-    ID3D11SamplerState* samplers[2]{sampler_.Get(), mirrorSampler_.Get()};
-    context->PSSetSamplers(0, 2, samplers);
+    ID3D11SamplerState* samplers[3]{sampler_.Get(), mirrorSampler_.Get(), wrapSampler_.Get()};
+    context->PSSetSamplers(0, 3, samplers);
     context->Draw(3, 0);
     context->PSSetShaderResources(0, 1, none);
     return true;
@@ -2069,9 +2192,12 @@ bool GpuDraw11::ApplyLayerFilters(ID3D11DeviceContext* context, unsigned depth,
     // 一条颜色矩阵通行：先分级进暂存 0，再原样拷回层表面，因为读写的永远是两张不同表面。
     // One colour-matrix pass: grade into scratch 0 and copy back into the layer surface, since source and
     // destination always stay two different surfaces.
-    const auto gradeLayer = [&](const float* matrix) {
+    const auto gradeLayer = [&](const float* matrix, float amount) {
         FilterConstants graded = constants;
         graded.params[0] = float(static_cast<unsigned>(FilterMode::Grade));
+        // params.w 是 matrix_amount：直通色与分级色按它混合，0 表示完全不改色。
+        // params.w is matrix_amount, blending the straight and graded colour; 0 leaves it unchanged.
+        graded.params[3] = amount;
         for (unsigned row = 0; row < 5; ++row)
             for (unsigned column = 0; column < 4; ++column) graded.matrix[row][column] = matrix[row * 4 + column];
         if (!FilterPass(context, filterTargets_[0][depth].rtv.Get(), layerTarget.srv.Get(), graded, region,
@@ -2084,6 +2210,7 @@ bool GpuDraw11::ApplyLayerFilters(ID3D11DeviceContext* context, unsigned depth,
         copy.size[0] = copy.size[2] = constants.size[0];
         copy.size[1] = copy.size[3] = constants.size[1];
         copy.params[0] = float(static_cast<unsigned>(FilterMode::Grade));
+        copy.params[3] = 1.f;
         for (unsigned i = 0; i < 4; ++i) copy.matrix[i][i] = 1.f;
         return FilterPass(context, layerTarget.rtv.Get(), filterTargets_[0][depth].srv.Get(), copy, region,
                           FilterMode::Grade, false);
@@ -2095,6 +2222,9 @@ bool GpuDraw11::ApplyLayerFilters(ID3D11DeviceContext* context, unsigned depth,
     // tint finally grade the layer content.
     for (unsigned i = 0; i < count; ++i) {
         const auto& filter = layer.filters[i];
+        // 每条滤镜自己的边缘模式写进 offset.z，通行拷贝常量时一并继承。
+        // Each filter's own edge mode goes into offset.z; the passes copy the constants and inherit it.
+        constants.offset[2] = float(filter.edge);
         if (filter.kind == CRIMSON_LAYER_BLUR) {
             if (sigma <= 0.01f) continue;
             if (!blurInto(layerTarget.srv.Get(), filterTargets_[0][depth].rtv.Get(),
@@ -2119,7 +2249,7 @@ bool GpuDraw11::ApplyLayerFilters(ID3D11DeviceContext* context, unsigned depth,
             if (!FilterPass(context, destination, filterTargets_[1][depth].srv.Get(), shadow, region,
                             FilterMode::Shadow, true)) return false;
         } else if (filter.kind == CRIMSON_LAYER_COLOR_MATRIX) {
-            if (!gradeLayer(filter.matrix)) return false;
+            if (!gradeLayer(filter.matrix, std::clamp(filter.matrix_amount, 0.f, 1.f))) return false;
         } else if (filter.kind == CRIMSON_LAYER_TINT) {
             // 着色折进同一份颜色矩阵：按颜色缩放前三个颜色列。
             // Tint folds into the same colour matrix by scaling the first three colour columns.
@@ -2128,7 +2258,7 @@ bool GpuDraw11::ApplyLayerFilters(ID3D11DeviceContext* context, unsigned depth,
             tint[5] = filter.color.g;
             tint[10] = filter.color.b;
             tint[15] = filter.color.a;
-            if (!gradeLayer(tint)) return false;
+            if (!gradeLayer(tint, 1.f)) return false;
         }
     }
     (void)blur;
@@ -2260,6 +2390,17 @@ bool GpuDraw11::Record(ID3D11DeviceContext* context, ID3D11RenderTargetView* tar
     const auto drawRange = [&](unsigned first, unsigned last, ID3D11RenderTargetView* destination,
                                ID3D11ShaderResourceView* texture) -> bool {
         if (last <= first) return true;
+        // 滤镜通行会换掉着色器、常量缓冲、采样器与视口，因此每段绘制都重新绑定主程序状态；
+        // 否则滤镜之后的合成会带着滤镜着色器绘制，而 t0 上绑定的是实例结构化缓冲，运行时因此崩溃。
+        // A filter pass replaces the shaders, constant buffers, samplers and viewport, so every draw range
+        // binds the main program state again; otherwise the composite after a filter draws with the filter
+        // shaders while t0 holds the instance structured buffer, which crashes inside the runtime.
+        context->RSSetViewports(1, &viewport);
+        context->VSSetShader(vs_.Get(), nullptr, 0);
+        context->VSSetConstantBuffers(0, 1, &constantsBuffer);
+        context->PSSetShader(ps_.Get(), nullptr, 0);
+        context->PSSetConstantBuffers(0, 1, &constantsBuffer);
+        context->PSSetSamplers(0, 1, &sampler);
         context->OMSetRenderTargets(1, &destination, nullptr);
         ID3D11ShaderResourceView* drawResources[]{nullptr, atlasSrv_.Get(), texture,
                                                  clipDescriptorsSrv_.Get(), clipPathVerticesSrv_.Get()};
@@ -2311,7 +2452,9 @@ bool GpuDraw11::Record(ID3D11DeviceContext* context, ID3D11RenderTargetView* tar
             if (layer.kind != CRIMSON_DRAW_LAYER_BEGIN || layer.endOperationIndex >= opLast ||
                 layer.endOperationIndex <= op) return false;
             if (!drawRange(cursor, layer.instanceIndex, destination, useUiAtlas ? uiAtlasSrv_.Get() : nullptr)) return false;
-            if (layer.filtersRejected) LogLayerDegrade(LayerDegrade::FilterChain);
+            if (layer.filtersRejected)
+                LogLayerDegrade(layer.filtersMalformed ? LayerDegrade::FilterDecl
+                                                       : LayerDegrade::FilterChain);
             // 合成需要离屏目标；游戏画面还额外需要一张可读的帧拷贝，而本机路径尚未把它接到图层采样器上。
             // 两者都取不到时不再拒掉整批：内容直接画进父目标，并只报一次原因。
             // Compositing needs an offscreen target; the game frame additionally needs a readable frame copy that
@@ -2356,25 +2499,26 @@ bool GpuDraw11::Record(ID3D11DeviceContext* context, ID3D11RenderTargetView* tar
     return true;
 }
 
-// 临时诊断（A 项）：逐个调用打印 HRESULT，找出 Initialize 在 WARP 上失败的步骤，定位后删除。
-// TEMPORARY DIAGNOSTIC (item A): print the HRESULT of each call to name the step that fails under WARP.
-// Deleted once the failing call is named.
-void ProbeInit(const char* call, HRESULT hr) {
-    std::fprintf(stderr, "[GpuDraw12::Initialize] %s -> 0x%08lX\n", call,
-                 static_cast<unsigned long>(hr));
-    std::fflush(stderr);
+// 初始化失败必须说出是哪一步、错误码是什么：调用方只看到一个 false，否则一次失败的调用会让整个后端
+// 安静地不画任何东西。
+// An initialization failure has to name the step and the code: callers only see a false, and without
+// this one failed call would silently cost every frame of the backend.
+bool InitFailed(const char* step, HRESULT hr) {
+    cmm::LogError("Crimson Mod Menu: renderer initialization failed at %s (hr=0x%08lX)", step,
+                  static_cast<unsigned long>(hr));
+    return false;
 }
 
 bool GpuDraw12::Initialize(ID3D12Device* device, DXGI_FORMAT format, unsigned slots) {
     if (!device || !slots || slots > 16 || Ready()) return false;
-    std::fprintf(stderr, "[GpuDraw12::Initialize] format=%d slots=%u\n", int(format), slots);
-    std::fflush(stderr);
     ComPtr<ID3DBlob> vs, ps, signature;
-    if (!DrawShaders(vs, ps)) { ProbeInit("DrawShaders", E_FAIL); return false; }
+    if (!DrawShaders(vs, ps)) return InitFailed("DrawShaders", E_FAIL);
     D3D12_DESCRIPTOR_RANGE range{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 1, 0, 0};
     // 第四个根参数暴露 t2，让像素着色器采样常驻界面图集。
     // The fourth root parameter exposes t2 so the pixel shader can sample the resident UI atlas.
     D3D12_DESCRIPTOR_RANGE uiRange{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 2, 0, 0};
+    // 裁剪描述符表覆盖 t3 与 t4 两个寄存器，与 EnsureFrame 每槽写入的两个描述符一一对应。
+    // The clip descriptor table spans t3 and t4, matching the two descriptors EnsureFrame writes per slot.
     D3D12_DESCRIPTOR_RANGE clipRange{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 2, 3, 0, 0};
     D3D12_ROOT_PARAMETER params[5]{};
     params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
@@ -2391,6 +2535,10 @@ bool GpuDraw12::Initialize(ID3D12Device* device, DXGI_FORMAT format, unsigned sl
     params[4].DescriptorTable = {1, &clipRange};
     params[4].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
     D3D12_STATIC_SAMPLER_DESC sampler{};
+    //寄存器必须显式写成 s0：留空虽也落在 0，但与滤镜签名里那个曾让序列化失败的遗漏同类。
+    // The register is written explicitly as s0: leaving it unset also lands on 0, but it is the same class of
+    // omission that broke the filter signature.
+    sampler.ShaderRegister = 0;
     sampler.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
     sampler.AddressU = sampler.AddressV = sampler.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
     sampler.MaxAnisotropy = 1;
@@ -2398,18 +2546,18 @@ bool GpuDraw12::Initialize(ID3D12Device* device, DXGI_FORMAT format, unsigned sl
     sampler.MaxLOD = D3D12_FLOAT32_MAX;
     sampler.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
     const D3D12_ROOT_SIGNATURE_DESC rootDesc{5, params, 1, &sampler, D3D12_ROOT_SIGNATURE_FLAG_NONE};
-    HRESULT probeRootSerialize = D3D12SerializeRootSignature(&rootDesc, D3D_ROOT_SIGNATURE_VERSION_1, &signature,
-                                                             nullptr);
-    ProbeInit("D3D12SerializeRootSignature(main)", probeRootSerialize);
-    if (FAILED(probeRootSerialize)) return false;
+    const HRESULT rootSerializeHr = D3D12SerializeRootSignature(&rootDesc, D3D_ROOT_SIGNATURE_VERSION_1,
+                                                                &signature, nullptr);
+    if (FAILED(rootSerializeHr))
+        return InitFailed("D3D12SerializeRootSignature(main)", rootSerializeHr);
 
     GpuDraw12 ready;
     ready.device_ = device;
     ready.targetFormat_ = format;
-    HRESULT probeCreateRoot = device->CreateRootSignature(0, signature->GetBufferPointer(),
-                                                          signature->GetBufferSize(), IID_PPV_ARGS(&ready.root_));
-    ProbeInit("CreateRootSignature(main)", probeCreateRoot);
-    if (FAILED(probeCreateRoot)) return false;
+    const HRESULT createRootHr = device->CreateRootSignature(0, signature->GetBufferPointer(),
+                                                             signature->GetBufferSize(),
+                                                             IID_PPV_ARGS(&ready.root_));
+    if (FAILED(createRootHr)) return InitFailed("CreateRootSignature(main)", createRootHr);
     D3D12_GRAPHICS_PIPELINE_STATE_DESC state{};
     state.pRootSignature = ready.root_.Get();
     state.VS = {vs->GetBufferPointer(), vs->GetBufferSize()};
@@ -2451,13 +2599,12 @@ bool GpuDraw12::Initialize(ID3D12Device* device, DXGI_FORMAT format, unsigned sl
         state.BlendState.RenderTarget[0] = {TRUE, FALSE, kModes[i].source, kModes[i].destination,
             D3D12_BLEND_OP_ADD, kModes[i].sourceAlpha, kModes[i].destinationAlpha, D3D12_BLEND_OP_ADD,
             D3D12_LOGIC_OP_NOOP, D3D12_COLOR_WRITE_ENABLE_ALL};
-        const HRESULT probeBlend = device->CreateGraphicsPipelineState(&state,
-                                                                      IID_PPV_ARGS(&ready.blendPipelines_[i]));
-        if (FAILED(probeBlend)) {
-            char label[64];
-            std::snprintf(label, sizeof(label), "CreateGraphicsPipelineState(blend %u)", i);
-            ProbeInit(label, probeBlend);
-            return false;
+        const HRESULT blendHr = device->CreateGraphicsPipelineState(&state,
+                                                                    IID_PPV_ARGS(&ready.blendPipelines_[i]));
+        if (FAILED(blendHr)) {
+            char step[64];
+            std::snprintf(step, sizeof(step), "CreateGraphicsPipelineState(blend %u)", i);
+            return InitFailed(step, blendHr);
         }
     }
     // 滤镜根签名：192 字节常量加两张采样纹理，采样器 s0 夹取、s1 镜像，与 D3D11 一一对应。
@@ -2470,8 +2617,11 @@ bool GpuDraw12::Initialize(ID3D12Device* device, DXGI_FORMAT format, unsigned sl
     filterParams[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
     filterParams[1].DescriptorTable = {1, &filterRange};
     filterParams[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
-    D3D12_STATIC_SAMPLER_DESC filterSamplers[2]{};
-    for (unsigned i = 0; i < 2; ++i) {
+    // 三个静态采样器对应着色器的 s0 夹取、s1 镜像、s2 重复，供 offset.z 选择的边缘取样模式使用。
+    // Three static samplers match the shader's s0 clamp, s1 mirror and s2 wrap, which offset.z selects
+    // between for edge sampling.
+    D3D12_STATIC_SAMPLER_DESC filterSamplers[3]{};
+    for (unsigned i = 0; i < 3; ++i) {
         // 采样器寄存器必须与着色器一致：s0 夹取、s1 镜像；两个采样器都留在默认的 s0 会让根签名序列化以
         // E_INVALIDARG 失败，整个 Initialize 因此从未成功过。
         // The sampler registers must match the shader, s0 clamp and s1 mirror; leaving both on the default s0
@@ -2479,25 +2629,26 @@ bool GpuDraw12::Initialize(ID3D12Device* device, DXGI_FORMAT format, unsigned sl
         filterSamplers[i].ShaderRegister = i;
         filterSamplers[i].Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
         filterSamplers[i].AddressU = filterSamplers[i].AddressV = filterSamplers[i].AddressW =
-            i == 0 ? D3D12_TEXTURE_ADDRESS_MODE_CLAMP : D3D12_TEXTURE_ADDRESS_MODE_MIRROR;
+            i == 0 ? D3D12_TEXTURE_ADDRESS_MODE_CLAMP
+                   : (i == 1 ? D3D12_TEXTURE_ADDRESS_MODE_MIRROR : D3D12_TEXTURE_ADDRESS_MODE_WRAP);
         filterSamplers[i].MaxAnisotropy = 1;
         filterSamplers[i].ComparisonFunc = D3D12_COMPARISON_FUNC_ALWAYS;
         filterSamplers[i].MaxLOD = D3D12_FLOAT32_MAX;
         filterSamplers[i].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
     }
-    const D3D12_ROOT_SIGNATURE_DESC filterRootDesc{2, filterParams, 2, filterSamplers,
+    const D3D12_ROOT_SIGNATURE_DESC filterRootDesc{2, filterParams, 3, filterSamplers,
         D3D12_ROOT_SIGNATURE_FLAG_NONE};
     ComPtr<ID3DBlob> filterBlob, filterError, filterVs, filterPs;
-    const HRESULT probeFilterSerialize = D3D12SerializeRootSignature(&filterRootDesc, D3D_ROOT_SIGNATURE_VERSION_1,
-                                                                     &filterBlob, &filterError);
-    ProbeInit("D3D12SerializeRootSignature(filter)", probeFilterSerialize);
-    if (FAILED(probeFilterSerialize)) return false;
-    const HRESULT probeFilterRoot = device->CreateRootSignature(0, filterBlob->GetBufferPointer(),
-                                                               filterBlob->GetBufferSize(),
-                                                               IID_PPV_ARGS(&ready.filterRoot_));
-    ProbeInit("CreateRootSignature(filter)", probeFilterRoot);
-    if (FAILED(probeFilterRoot)) return false;
-    if (!FilterShaders(filterVs, filterPs)) { ProbeInit("FilterShaders", E_FAIL); return false; }
+    const HRESULT filterSerializeHr = D3D12SerializeRootSignature(&filterRootDesc,
+                                                                  D3D_ROOT_SIGNATURE_VERSION_1,
+                                                                  &filterBlob, &filterError);
+    if (FAILED(filterSerializeHr))
+        return InitFailed("D3D12SerializeRootSignature(filter)", filterSerializeHr);
+    const HRESULT filterRootHr = device->CreateRootSignature(0, filterBlob->GetBufferPointer(),
+                                                             filterBlob->GetBufferSize(),
+                                                             IID_PPV_ARGS(&ready.filterRoot_));
+    if (FAILED(filterRootHr)) return InitFailed("CreateRootSignature(filter)", filterRootHr);
+    if (!FilterShaders(filterVs, filterPs)) return InitFailed("FilterShaders", E_FAIL);
     for (unsigned i = 0; i < 2; ++i) {
         D3D12_GRAPHICS_PIPELINE_STATE_DESC filterState{};
         filterState.pRootSignature = ready.filterRoot_.Get();
@@ -2523,16 +2674,12 @@ bool GpuDraw12::Initialize(ID3D12Device* device, DXGI_FORMAT format, unsigned sl
         // default DXGI_FORMAT_UNKNOWN here and a real driver rejects such a PSO with E_INVALIDARG.
         filterState.RTVFormats[0] = format;
         filterState.SampleDesc.Count = 1;
-        std::fprintf(stderr, "[GpuDraw12::Initialize] filterState.RTVFormats[0]=%d targetFormat_ member=%d "
-                             "parameter=%d\n", int(filterState.RTVFormats[0]), int(targetFormat_), int(format));
-        std::fflush(stderr);
-        const HRESULT probeFilterPso = device->CreateGraphicsPipelineState(
+        const HRESULT filterPsoHr = device->CreateGraphicsPipelineState(
             &filterState, IID_PPV_ARGS(&ready.filterPipelines_[i]));
-        if (FAILED(probeFilterPso)) {
-            char label[64];
-            std::snprintf(label, sizeof(label), "CreateGraphicsPipelineState(filter %u)", i);
-            ProbeInit(label, probeFilterPso);
-            return false;
+        if (FAILED(filterPsoHr)) {
+            char step[64];
+            std::snprintf(step, sizeof(step), "CreateGraphicsPipelineState(filter %u)", i);
+            return InitFailed(step, filterPsoHr);
         }
     }
     // 图层资源视图按帧槽与嵌套深度隔离，避免在仍被 GPU 使用的帧槽之间覆盖描述符。
@@ -2540,16 +2687,14 @@ bool GpuDraw12::Initialize(ID3D12Device* device, DXGI_FORMAT format, unsigned sl
     const D3D12_DESCRIPTOR_HEAP_DESC desc{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
                                          slots * 3 + 1 + slots * CRIMSON_MAX_LAYER_DEPTH * 3,
                                          D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
-    const HRESULT probeSrvHeap = device->CreateDescriptorHeap(&desc, IID_PPV_ARGS(&ready.descriptors_));
-    ProbeInit("CreateDescriptorHeap(srv)", probeSrvHeap);
-    if (FAILED(probeSrvHeap)) return false;
+    const HRESULT srvHeapHr = device->CreateDescriptorHeap(&desc, IID_PPV_ARGS(&ready.descriptors_));
+    if (FAILED(srvHeapHr)) return InitFailed("CreateDescriptorHeap(srv)", srvHeapHr);
     ready.descriptorSize_ = device->GetDescriptorHandleIncrementSize(desc.Type);
     const D3D12_DESCRIPTOR_HEAP_DESC rtvDesc{D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
                                              slots * CRIMSON_MAX_LAYER_DEPTH * 3,
                                              D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0};
-    const HRESULT probeRtvHeap = device->CreateDescriptorHeap(&rtvDesc, IID_PPV_ARGS(&ready.layerRtvs_));
-    ProbeInit("CreateDescriptorHeap(rtv)", probeRtvHeap);
-    if (FAILED(probeRtvHeap)) return false;
+    const HRESULT rtvHeapHr = device->CreateDescriptorHeap(&rtvDesc, IID_PPV_ARGS(&ready.layerRtvs_));
+    if (FAILED(rtvHeapHr)) return InitFailed("CreateDescriptorHeap(rtv)", rtvHeapHr);
     ready.frames_.resize(slots);
     *this = std::move(ready);
     return true;
@@ -2707,8 +2852,12 @@ bool GpuDraw12::ApplyLayerFilters(ID3D12GraphicsCommandList* list, Frame& frame,
     if (!list || !layer.layer.filter_count || depth >= CRIMSON_MAX_LAYER_DEPTH) return true;
     const unsigned total = layer.layer.filter_count < layer.filters.size()
         ? layer.layer.filter_count : static_cast<unsigned>(layer.filters.size());
-    if (!total || frame.filterTargets[0].size() < CRIMSON_MAX_LAYER_DEPTH ||
-        !frame.layerTargets[depth].texture) return true;
+    // 暂存目标的向量由下面的 EnsureFilterTarget 按需扩容，因此这里不能用它是否已扩容作提前返回的条件：
+    // 那个条件在首帧永远为真，滤镜链会被永远静默跳过。
+    // The scratch vectors are grown by the EnsureFilterTarget calls below, so their current size cannot gate
+    // an early return here: on the first frame that condition is always true and the chain would be skipped
+    // silently forever.
+    if (!total || !frame.layerTargets[depth].texture) return true;
     if (!EnsureFilterTarget(frame, slot, depth, 0, width, height) ||
         !EnsureFilterTarget(frame, slot, depth, 1, width, height)) return false;
     auto& content = frame.layerTargets[depth];
@@ -2775,9 +2924,10 @@ bool GpuDraw12::ApplyLayerFilters(ID3D12GraphicsCommandList* list, Frame& frame,
     };
     // 一条颜色矩阵通行：分级进暂存 0，再原样拷回层表面。
     // One colour-matrix pass: grade into scratch 0 and copy back into the layer surface.
-    const auto gradeInto = [&](const float* matrix) {
+    const auto gradeInto = [&](const float* matrix, float amount) {
         FilterConstants graded = constants;
         graded.params[0] = float(static_cast<unsigned>(FilterMode::Grade));
+        graded.params[3] = amount;
         for (unsigned row = 0; row < 5; ++row)
             for (unsigned column = 0; column < 4; ++column) graded.matrix[row][column] = matrix[row * 4 + column];
         sampled(content);
@@ -2785,6 +2935,7 @@ bool GpuDraw12::ApplyLayerFilters(ID3D12GraphicsCommandList* list, Frame& frame,
         FilterPass(list, FilterRtv(slot, depth, 0), contentSrv, graded, region, false);
         FilterConstants copy = constants;
         copy.params[0] = float(static_cast<unsigned>(FilterMode::Grade));
+        copy.params[3] = 1.f;
         for (unsigned i = 0; i < 4; ++i) copy.matrix[i][i] = 1.f;
         sampled(scratch0);
         target(content);
@@ -2792,6 +2943,7 @@ bool GpuDraw12::ApplyLayerFilters(ID3D12GraphicsCommandList* list, Frame& frame,
     };
     for (unsigned i = 0; i < total; ++i) {
         const auto& filter = layer.filters[i];
+        constants.offset[2] = float(filter.edge);
         if (filter.kind == CRIMSON_LAYER_BLUR) {
             if (sigma <= 0.01f) continue;
             blurInto(LayerRtv(slot, depth), content);
@@ -2810,14 +2962,14 @@ bool GpuDraw12::ApplyLayerFilters(ID3D12GraphicsCommandList* list, Frame& frame,
             sampled(scratch1);
             FilterPass(list, destination, scratch1Srv, shadow, region, true);
         } else if (filter.kind == CRIMSON_LAYER_COLOR_MATRIX) {
-            gradeInto(filter.matrix);
+            gradeInto(filter.matrix, std::clamp(filter.matrix_amount, 0.f, 1.f));
         } else if (filter.kind == CRIMSON_LAYER_TINT) {
             float tint[20]{};
             tint[0] = filter.color.r;
             tint[5] = filter.color.g;
             tint[10] = filter.color.b;
             tint[15] = filter.color.a;
-            gradeInto(tint);
+            gradeInto(tint, 1.f);
         }
     }
     // 离开时层表面必须是渲染目标状态，调用方随后的迁移才成立。
@@ -2867,7 +3019,7 @@ bool GpuDraw12::EnsureLayerTarget(Frame& frame, unsigned slot, unsigned depth, u
     return true;
 }
 
-bool GpuDraw12::EnsureUiAtlas(ID3D12GraphicsCommandList* list, const GpuDrawBatch& batch) {
+bool GpuDraw12::EnsureUiAtlas(ID3D12GraphicsCommandList* list, Frame& frame, const GpuDrawBatch& batch) {
     // 空图集没有内容可传，仅保证调用安全。
     // An empty atlas has nothing to upload, so the call simply returns.
     if (batch.UiAtlas().empty()) return true;
@@ -2885,8 +3037,6 @@ bool GpuDraw12::EnsureUiAtlas(ID3D12GraphicsCommandList* list, const GpuDrawBatc
         desc.SampleDesc.Count = 1;
         if (FAILED(device_->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
             D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&uiAtlas_)))) return false;
-        if (!Buffer(device_.Get(), size_t(kUiAtlasPitch) * GpuDrawBatch::UiAtlasHeight,
-                    uiUpload_.GetAddressOf())) return false;
         // 描述符写在帧槽之后，帧槽索引因此保持不变。
         // The descriptor sits after the frame slots, so their indices stay unchanged.
         auto handle = descriptors_->GetCPUDescriptorHandleForHeapStart();
@@ -2898,18 +3048,26 @@ bool GpuDraw12::EnsureUiAtlas(ID3D12GraphicsCommandList* list, const GpuDrawBatc
         view.Texture2D.MipLevels = 1;
         device_->CreateShaderResourceView(uiAtlas_.Get(), &view, handle);
     }
-    if (uiReady_ && uiRevision_ == batch.UiRevision()) return true;
+    // 上传缓冲按帧槽持有，因此版本判断也按槽进行：每个槽只在自己的缓冲过期时重传。
+    // The upload buffer is per frame slot, so the revision check is per slot too: each slot re-sends only
+    // when its own buffer is stale.
+    if (!frame.uiUpload &&
+        !Buffer(device_.Get(), size_t(kUiAtlasPitch) * GpuDrawBatch::UiAtlasHeight,
+                frame.uiUpload.GetAddressOf())) return false;
+    if (frame.uiReady && frame.uiRevision == batch.UiRevision()) return true;
     // 上传缓冲常驻，整张图集一次复制；版本未变时整段跳过。
     // The upload buffer is resident and the whole atlas is copied at once; the block is skipped while the revision holds.
     void* mapped = nullptr;
     const D3D12_RANGE noRead{};
-    if (FAILED(uiUpload_->Map(0, &noRead, &mapped))) return false;
+    if (FAILED(frame.uiUpload->Map(0, &noRead, &mapped))) return false;
     std::memcpy(mapped, batch.UiAtlas().data(), size_t(kUiAtlasPitch) * GpuDrawBatch::UiAtlasHeight);
-    uiUpload_->Unmap(0, nullptr);
-    if (uiReady_)
-        Transition(list, uiAtlas_.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+    frame.uiUpload->Unmap(0, nullptr);
+    if (uiAtlasState_ != D3D12_RESOURCE_STATE_COPY_DEST) {
+        Transition(list, uiAtlas_.Get(), uiAtlasState_, D3D12_RESOURCE_STATE_COPY_DEST);
+        uiAtlasState_ = D3D12_RESOURCE_STATE_COPY_DEST;
+    }
     D3D12_TEXTURE_COPY_LOCATION src{};
-    src.pResource = uiUpload_.Get();
+    src.pResource = frame.uiUpload.Get();
     src.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
     src.PlacedFootprint.Footprint = {DXGI_FORMAT_B8G8R8A8_UNORM, GpuDrawBatch::UiAtlasWidth,
                                      GpuDrawBatch::UiAtlasHeight, 1, kUiAtlasPitch};
@@ -2917,8 +3075,9 @@ bool GpuDraw12::EnsureUiAtlas(ID3D12GraphicsCommandList* list, const GpuDrawBatc
     dest.pResource = uiAtlas_.Get();
     list->CopyTextureRegion(&dest, 0, 0, 0, &src, nullptr);
     Transition(list, uiAtlas_.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-    uiReady_ = true;
-    uiRevision_ = batch.UiRevision();
+    uiAtlasState_ = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+    frame.uiReady = true;
+    frame.uiRevision = batch.UiRevision();
     return true;
 }
 
@@ -2972,7 +3131,7 @@ bool GpuDraw12::Record(ID3D12GraphicsCommandList* list, unsigned slot, D3D12_CPU
     }
     // 共享界面图集在所有帧槽之间复用，仅在本批次的界面内容变化时重传。
     // The shared UI atlas is reused by every frame slot and only re-sent when this batch's UI content changes.
-    if (!batch.UiAtlas().empty() && !EnsureUiAtlas(list, batch)) return false;
+    if (!batch.UiAtlas().empty() && !EnsureUiAtlas(list, frame, batch)) return false;
     void* mapped = nullptr;
     const D3D12_RANGE noRead{};
     const size_t instanceBytes = geometry.size() * sizeof(GpuDrawBatch::Instance);
@@ -3056,8 +3215,17 @@ bool GpuDraw12::Record(ID3D12GraphicsCommandList* list, unsigned slot, D3D12_CPU
     const auto drawRange = [&](unsigned first, unsigned last, D3D12_CPU_DESCRIPTOR_HANDLE destination,
                                D3D12_GPU_DESCRIPTOR_HANDLE texture, bool bindTexture) {
         if (last <= first) return;
+        // 滤镜通行会换掉根签名并改写根参数 0 与 1，而根参数是按序号保存的，切回主根签名不会恢复它们；
+        // 因此每段绘制把主根签名的全部参数重新绑定一遍，任何中间通行都不可能留下陈旧状态。
+        // A filter pass replaces the root signature and rewrites root arguments 0 and 1, and root arguments are
+        // stored by index, so switching the signature back does not restore them; every draw range therefore
+        // re-binds all of the main root signature's arguments and no intermediate pass can leave stale state.
+        list->SetGraphicsRootSignature(root_.Get());
+        list->SetGraphicsRootDescriptorTable(1, srv);
+        list->SetGraphicsRoot32BitConstants(2, 4, constants, 0);
+        list->SetGraphicsRootDescriptorTable(4, clipSrv);
         list->OMSetRenderTargets(1, &destination, FALSE, nullptr);
-        if (bindTexture) list->SetGraphicsRootDescriptorTable(3, texture);
+        list->SetGraphicsRootDescriptorTable(3, bindTexture ? texture : srv);
         while (first < last) {
             const unsigned mode = static_cast<unsigned>(geometry[first].params[3]);
             unsigned count = 1;
@@ -3090,7 +3258,9 @@ bool GpuDraw12::Record(ID3D12GraphicsCommandList* list, unsigned slot, D3D12_CPU
             if (layer.kind != CRIMSON_DRAW_LAYER_BEGIN || layer.endOperationIndex >= opLast ||
                 layer.endOperationIndex <= op) return false;
             drawRange(cursor, layer.instanceIndex, destination, uiSrv(), uiAtlas_ != nullptr);
-            if (layer.filtersRejected) LogLayerDegrade(LayerDegrade::FilterChain);
+            if (layer.filtersRejected)
+                LogLayerDegrade(layer.filtersMalformed ? LayerDegrade::FilterDecl
+                                                       : LayerDegrade::FilterChain);
             // 与 D3D11 同一套退化规则：取不到离屏目标或帧拷贝时不再拒掉整批，内容直接画进父目标。
             // The same degrade rules as D3D11: a missing offscreen target or frame copy no longer drops the
             // batch and the content goes straight into the parent target.

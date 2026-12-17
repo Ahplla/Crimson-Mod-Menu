@@ -1675,6 +1675,8 @@ int TestTextShadowPixels() {
     CMM_EXPECT(capture(decorated));
     unsigned shadowOnlyInk = 0;
     for (std::size_t p = 3; p < decorated.size(); p += 4) if (decorated[p] != 0) ++shadowOnlyInk;
+    std::printf("Shadow-only ink: %u pixels from %zu recorded instances (expected > 20; decoration 4 must emit the offset shadow glyphs)\n",
+                shadowOnlyInk, record.Instances().size());
     CMM_EXPECT(shadowOnlyInk > 20);
     const auto restored = target->GetTransform();
     CMM_EXPECT(std::memcmp(&restored, &scaled, sizeof(restored)) == 0);
@@ -3189,6 +3191,38 @@ int RunPreparedTest(int (*test)()) {
     return test();
 }
 
+// Keep-going 模式：置 CMM_TEST_KEEP_GOING=1 时记录每次失败并继续，结束时汇总；未置时与以前完全一致，
+// 首个失败立即返回 1。通过行只在失败计数为零时打印，两种模式都如此。
+// Keep-going mode: with CMM_TEST_KEEP_GOING=1 every failure is recorded and the run continues, summarised at
+// the end; unset, the behaviour is exactly as before and the first failure returns 1. The pass line prints only
+// when the failure count is zero, in both modes.
+namespace cmm::test {
+inline bool KeepGoingEnabled() {
+    static const bool enabled = std::getenv("CMM_TEST_KEEP_GOING") != nullptr;
+    return enabled;
+}
+
+inline std::vector<std::string>& KeepGoingFailures() {
+    static std::vector<std::string> failures;
+    return failures;
+}
+
+// 两种模式都记录；返回 true 继续运行，false 按旧行为让调用处立即返回 1。仅 keep-going 模式额外打印。
+// Recorded in both modes; returns true to continue, false to make the call site return 1 as before. Only
+// keep-going mode prints the extra line.
+inline bool RecordFailure(const char* expression) {
+    KeepGoingFailures().emplace_back(expression);
+    if (!KeepGoingEnabled()) return false;
+    std::printf("[FAIL] %s\n", expression);
+    return true;
+}
+} // namespace cmm::test
+
+// 链条上的每个测试都经由这里：失败时记录并继续，或按旧行为返回 1。
+// Every test in the chain goes through here: record and continue on failure, or return 1 as before.
+#define CMM_RUN(expr) do { if ((expr) != 0 && !cmm::test::RecordFailure(#expr)) return 1; } while (0)
+
+
 int main(int argc, char** argv) {
     // --dump-page 模式把一页菜单写成 PNG 后直接退出，其余参数照旧跑测试套件。
     // The --dump-page mode writes one menu page to a PNG and exits; any other argument list runs the suite.
@@ -3206,9 +3240,9 @@ int main(int argc, char** argv) {
         return TestSdkApp();
     }
     if (std::getenv("CMM_TEST_TEXT_LAYOUT_ONLY")) return TestTextLayout();
-    if (TestBlendCpuHeadlessReferencePixels() != 0) return 1;
-    if (TestGpuLayerPixels() != 0) return 1;
-    if (TestLayerFilterPixels() != 0) return 1;
+    CMM_RUN(TestBlendCpuHeadlessReferencePixels() != 0);
+    CMM_RUN(TestGpuLayerPixels() != 0);
+    if (std::getenv("CMM_TEST_LAYER_FILTER_ONLY")) return TestLayerFilterPixels();
     if (std::getenv("CMM_TEST_GFX_ONLY")) return TestGfxSurface();
     // 只跑公共命令路径的页面验证，先于整条链执行
     // Run only the public route page verification before the long chain
@@ -3234,16 +3268,16 @@ int main(int argc, char** argv) {
         cmm::ModLogStore::Instance().Shutdown();
         return result;
     }
-    if (TestSdkCompatibility() != 0 || TestSdkCompatibilityAnsi() != 0 || TestGameFontFallbacks() != 0) return 1;
-    if (RunPreparedTest(TestSdkLocalization) != 0) return 1;
-    if (RunPreparedTest(TestSdkApp) != 0) return 1;
+    CMM_RUN(TestSdkCompatibility() != 0 || TestSdkCompatibilityAnsi() != 0 || TestGameFontFallbacks() != 0);
+    CMM_RUN(RunPreparedTest(TestSdkLocalization) != 0);
+    CMM_RUN(RunPreparedTest(TestSdkApp) != 0);
     if (std::getenv("CMM_TEST_IME_ONLY")) {
         cmm::InstallCrashHandler();
         const int result = RunPreparedTest(TestImeTextStore) != 0 ? 1 : RunPreparedTest(TestVirtualInputQueue);
         cmm::UninstallCrashHandler();
         return result;
     }
-    if (RunPreparedTest(TestUiAudio) != 0) return 1;
+    CMM_RUN(RunPreparedTest(TestUiAudio) != 0);
     if (std::getenv("CMM_TEST_DIALOGS_ONLY")) {
         if (RunPreparedTest(TestApiVersionNegotiation) != 0 || RunPreparedTest(TestApiClientNegotiation) != 0 ||
             RunPreparedTest(TestGameSession) != 0) return 1;
@@ -3257,39 +3291,44 @@ int main(int argc, char** argv) {
     }
     if (std::getenv("CMM_TEST_TOASTS_ONLY")) return RunPreparedTest(TestToasts);
     if (std::getenv("CMM_TEST_CHART_ONLY")) return TestChartControl();
+    if (std::getenv("CMM_TEST_KEYGUIDE_ONLY")) return RunPreparedTest(TestNativeKeyguideAndTabs);
+    if (std::getenv("CMM_TEST_ROWMAT_ONLY")) return RunPreparedTest(TestNativeRowMaterial);
+    if (std::getenv("CMM_TEST_CLICK_ONLY")) return RunPreparedTest(TestNativeMouseClickEffect);
+    if (std::getenv("CMM_TEST_APIOPS_ONLY")) return RunPreparedTest(TestApiOperations);
+    if (std::getenv("CMM_TEST_REFINE_ONLY")) return RunPreparedTest(TestControlRefinements);
     if (std::getenv("CMM_BENCH_MENU")) return BenchmarkMenuScrolling();
     if (std::getenv("CMM_BENCH_RENDER")) return RunPreparedTest(TestScrollingTextRendering);
     if (std::getenv("CMM_BENCH_REBUILD")) return BenchmarkRebuildCost();
-    if (TestTextLayout() != 0) return 1;
-    if (TestGfxSurface() != 0) return 1;
-    if (TestPathDraw() != 0) return 1;
-    if (TestApiGfxParity() != 0) return 1;
-    if (TestHeadlessRender() != 0) return 1;
-    if (RunPreparedTest(TestCallbackWatchdog) != 0) return 1;
-    if (RunPreparedTest(TestCallbackTimeoutConfig) != 0) return 1;
+    CMM_RUN(TestTextLayout() != 0);
+    CMM_RUN(TestGfxSurface() != 0);
+    CMM_RUN(TestPathDraw() != 0);
+    CMM_RUN(TestApiGfxParity() != 0);
+    CMM_RUN(TestHeadlessRender() != 0);
+    CMM_RUN(RunPreparedTest(TestCallbackWatchdog) != 0);
+    CMM_RUN(RunPreparedTest(TestCallbackTimeoutConfig) != 0);
     if (std::getenv("CMM_TEST_BINDINGS_ONLY")) {
         if (RunPreparedTest(TestReadableBindings) != 0) return 1;
         if (RunPreparedTest(TestHostConfigPersistence) != 0) return 1;
         if (RunPreparedTest(TestBindingFiltersAndNumericSteps) != 0) return 1;
         return RunPreparedTest(TestOverlayInputStateMachine);
     }
-    if (RunPreparedTest(TestApiVersionNegotiation) != 0) return 1;
-    if (RunPreparedTest(TestApiClientNegotiation) != 0) return 1;
-    if (RunPreparedTest(TestApiOperations) != 0) return 1;
-    if (RunPreparedTest(TestDiscardChanges) != 0) return 1;
-    if (RunPreparedTest(TestGameSession) != 0) return 1;
-    if (RunPreparedTest(TestHotkeyListeners) != 0) return 1;
-    if (RunPreparedTest(TestModDialogs) != 0) return 1;
-    if (RunPreparedTest(TestRestartRequired) != 0) return 1;
-    if (RunPreparedTest(TestHostPersistence) != 0) return 1;
-    if (RunPreparedTest(TestManagedServices) != 0) return 1;
-    if (RunPreparedTest(TestTabScroll) != 0) return 1;
-    if (RunPreparedTest(TestModKeyHints) != 0) return 1;
-    if (RunPreparedTest(TestDcompBackend) != 0) return 1;
-    if (RunPreparedTest(TestQueryGenerations) != 0) return 1;
-    if (RunPreparedTest(TestFileBrowserBackgroundIo) != 0) return 1;
-    if (RunPreparedTest(TestRebuildCost) != 0) return 1;
-    if (RunPreparedTest(TestRadialFavorites) != 0) return 1;
+    CMM_RUN(RunPreparedTest(TestApiVersionNegotiation) != 0);
+    CMM_RUN(RunPreparedTest(TestApiClientNegotiation) != 0);
+    CMM_RUN(RunPreparedTest(TestApiOperations) != 0);
+    CMM_RUN(RunPreparedTest(TestDiscardChanges) != 0);
+    CMM_RUN(RunPreparedTest(TestGameSession) != 0);
+    CMM_RUN(RunPreparedTest(TestHotkeyListeners) != 0);
+    CMM_RUN(RunPreparedTest(TestModDialogs) != 0);
+    CMM_RUN(RunPreparedTest(TestRestartRequired) != 0);
+    CMM_RUN(RunPreparedTest(TestHostPersistence) != 0);
+    CMM_RUN(RunPreparedTest(TestManagedServices) != 0);
+    CMM_RUN(RunPreparedTest(TestTabScroll) != 0);
+    CMM_RUN(RunPreparedTest(TestModKeyHints) != 0);
+    CMM_RUN(RunPreparedTest(TestDcompBackend) != 0);
+    CMM_RUN(RunPreparedTest(TestQueryGenerations) != 0);
+    CMM_RUN(RunPreparedTest(TestFileBrowserBackgroundIo) != 0);
+    CMM_RUN(RunPreparedTest(TestRebuildCost) != 0);
+    CMM_RUN(RunPreparedTest(TestRadialFavorites) != 0);
     if (std::getenv("CMM_TEST_RADIAL_ONLY")) {
         const int result = RunPreparedTest(TestRadialMenu);
         cmm::Overlay::Instance().Stop();
@@ -3297,78 +3336,79 @@ int main(int argc, char** argv) {
         cmm::FontLoader::Instance().Shutdown();
         return result;
     }
-    if (RunPreparedTest(TestRadialMenu) != 0) return 1;
+    CMM_RUN(RunPreparedTest(TestRadialMenu) != 0);
     if (std::getenv("CMM_TEST_FILE_BROWSER_ONLY")) return RunPreparedTest(TestNewControlsAndFileBrowser);
     if (std::getenv("CMM_TEST_CONTROLS_ONLY")) {
         if (RunPreparedTest(TestControlRefinements) != 0) return 1;
         if (RunPreparedTest(TestScrollingTextRendering) != 0) return 1;
         return RunPreparedTest(TestOverlayAtlasResourceLoading);
     }
-    if (RunPreparedTest(TestCloseEscapeIsolation) != 0) return 1;
-    if (RunPreparedTest(TestAltF4QuitInterception) != 0) return 1;
-    if (RunPreparedTest(TestAltF4MenuInterception) != 0) return 1;
-    if (RunPreparedTest(TestCaptureLifecycle) != 0) return 1;
-    if (RunPreparedTest(TestMethodHookPool) != 0) return 1;
-    if (RunPreparedTest(TestWndProcSubclassChain) != 0) return 1;
-    if (RunPreparedTest(TestXInputHooksAndCursorClip) != 0) return 1;
-    if (RunPreparedTest(TestHeldReleaseAndCloseGuards) != 0) return 1;
-    if (RunPreparedTest(TestDeferredUiTargetIdentity) != 0) return 1;
-    if (RunPreparedTest(TestNativeKeyguideAndTabs) != 0) return 1;
-    if (RunPreparedTest(TestGamepadIconStyles) != 0) return 1;
-    if (RunPreparedTest(TestGamepadApply) != 0) return 1;
-    if (RunPreparedTest(TestSliderDragAutoSave) != 0) return 1;
-    if (RunPreparedTest(TestModHomepage) != 0) return 1;
-    if (RunPreparedTest(TestModEnabler) != 0) return 1;
-    if (RunPreparedTest(TestModRegistrationOwnership) != 0) return 1;
-    if (RunPreparedTest(TestModStartupStateAndInputCapture) != 0) return 1;
-    if (RunPreparedTest(TestVisibleItemsLifetime) != 0) return 1;
-    if (RunPreparedTest(TestBackgroundFontPreview) != 0) return 1;
-    if (RunPreparedTest(TestNativeRowMaterial) != 0) return 1;
-    if (RunPreparedTest(TestEmbeddedTextureIntegrity) != 0) return 1;
-    if (RunPreparedTest(TestNativeMouseClickEffect) != 0) return 1;
-    if (RunPreparedTest(TestScrollingTextRendering) != 0) return 1;
-    if (RunPreparedTest(TestControlRefinements) != 0) return 1;
-    if (RunPreparedTest(TestChartControl) != 0) return 1;
-    if (RunPreparedTest(TestPublicPageRoute) != 0) return 1;
-    if (RunPreparedTest(TestDiagnostics) != 0) return 1;
-    if (TestThreadDump() != 0) return 1;
-    if (TestSupportPackage() != 0) return 1;
-    if (RunPreparedTest(TestManagedFiles) != 0) return 1;
-    if (RunPreparedTest(TestToasts) != 0) return 1;
-    if (RunPreparedTest(TestRowTooltips) != 0) return 1;
+    CMM_RUN(RunPreparedTest(TestCloseEscapeIsolation) != 0);
+    CMM_RUN(RunPreparedTest(TestAltF4QuitInterception) != 0);
+    CMM_RUN(RunPreparedTest(TestAltF4MenuInterception) != 0);
+    CMM_RUN(RunPreparedTest(TestCaptureLifecycle) != 0);
+    CMM_RUN(RunPreparedTest(TestMethodHookPool) != 0);
+    CMM_RUN(RunPreparedTest(TestWndProcSubclassChain) != 0);
+    CMM_RUN(RunPreparedTest(TestXInputHooksAndCursorClip) != 0);
+    CMM_RUN(RunPreparedTest(TestHeldReleaseAndCloseGuards) != 0);
+    CMM_RUN(RunPreparedTest(TestDeferredUiTargetIdentity) != 0);
+    CMM_RUN(RunPreparedTest(TestNativeKeyguideAndTabs) != 0);
+    CMM_RUN(RunPreparedTest(TestGamepadIconStyles) != 0);
+    CMM_RUN(RunPreparedTest(TestGamepadApply) != 0);
+    CMM_RUN(RunPreparedTest(TestSliderDragAutoSave) != 0);
+    CMM_RUN(RunPreparedTest(TestModHomepage) != 0);
+    CMM_RUN(RunPreparedTest(TestModEnabler) != 0);
+    CMM_RUN(RunPreparedTest(TestModRegistrationOwnership) != 0);
+    CMM_RUN(RunPreparedTest(TestModStartupStateAndInputCapture) != 0);
+    CMM_RUN(RunPreparedTest(TestVisibleItemsLifetime) != 0);
+    CMM_RUN(RunPreparedTest(TestBackgroundFontPreview) != 0);
+    CMM_RUN(RunPreparedTest(TestNativeRowMaterial) != 0);
+    CMM_RUN(RunPreparedTest(TestEmbeddedTextureIntegrity) != 0);
+    CMM_RUN(RunPreparedTest(TestNativeMouseClickEffect) != 0);
+    CMM_RUN(RunPreparedTest(TestScrollingTextRendering) != 0);
+    CMM_RUN(RunPreparedTest(TestControlRefinements) != 0);
+    CMM_RUN(RunPreparedTest(TestChartControl) != 0);
+    CMM_RUN(RunPreparedTest(TestPublicPageRoute) != 0);
+    CMM_RUN(RunPreparedTest(TestDiagnostics) != 0);
+    CMM_RUN(TestThreadDump() != 0);
+    CMM_RUN(TestSupportPackage() != 0);
+    CMM_RUN(RunPreparedTest(TestManagedFiles) != 0);
+    CMM_RUN(RunPreparedTest(TestToasts) != 0);
+    CMM_RUN(RunPreparedTest(TestRowTooltips) != 0);
     if (std::getenv("CMM_TEST_NATIVE_ONLY")) return 0;
-    if (RunPreparedTest(TestUnifiedTextEditor) != 0) return 1;
-    if (RunPreparedTest(TestExternalTextEditorRendering) != 0) return 1;
+    CMM_RUN(RunPreparedTest(TestUnifiedTextEditor) != 0);
+    CMM_RUN(RunPreparedTest(TestExternalTextEditorRendering) != 0);
     // 依次运行全部测试，任一失败立即返回 1；全部通过则打印总结并返回 0
     // Runs all tests in order and returns 1 on the first failure; prints a summary and returns 0 when all pass
-    if (RunPreparedTest(TestModSettingsAbiVersionAndRegistrationContract) != 0) return 1;
-    if (RunPreparedTest(TestBindingFiltersAndNumericSteps) != 0) return 1;
-    if (RunPreparedTest(TestNumericValueCoercionAndApiGuard) != 0) return 1;
-    if (RunPreparedTest(TestModDiscoveryUiAndCallbacks) != 0) return 1;
-    if (RunPreparedTest(TestReadableBindings) != 0) return 1;
-    if (RunPreparedTest(TestHostConfigPersistence) != 0) return 1;
-    if (RunPreparedTest(TestHostConfigReadFailureKeepsFile) != 0) return 1;
-    if (RunPreparedTest(TestHostSessionLog) != 0) return 1;
-    if (RunPreparedTest(TestOverlaySpriteCatalog) != 0) return 1;
-    if (RunPreparedTest(TestFontLoaderLanguageResolution) != 0) return 1;
-    if (RunPreparedTest(TestOverlayInputStateMachine) != 0) return 1;
-    if (RunPreparedTest(TestOverlayInputAttachDuringShutdown) != 0) return 1;
-    if (RunPreparedTest(TestTextEditMultilineAndViewportScaling) != 0) return 1;
-    if (RunPreparedTest(TestNativeUiMaterialKernels) != 0) return 1;
-    if (RunPreparedTest(TestTextShadowPixels) != 0) return 1;
-    if (RunPreparedTest(TestNativeTextureMultiply) != 0) return 1;
-    if (RunPreparedTest(TestNativeMaskGradient) != 0) return 1;
-    if (RunPreparedTest(TestOverlayAtlasResourceLoading) != 0) return 1;
-    if (RunPreparedTest(TestSavePromptModalHotkeysAndEscBack) != 0) return 1;
-    if (RunPreparedTest(TestGamepadVirtualKeyboard) != 0) return 1;
-    if (RunPreparedTest(TestTsfImeSnapshotAndEscPriority) != 0) return 1;
-    if (TestRgbColorControl() != 0) return 1;
-    if (RunPreparedTest(TestNewControlsAndFileBrowser) != 0) return 1;
-    if (RunPreparedTest(TestGameLanguageDetection) != 0) return 1;
-    if (RunPreparedTest(TestReproGameFontRenderFrame) != 0) return 1;
-    if (RunPreparedTest(TestPresentBackendBackBufferLifetime) != 0) return 1;
-    if (RunPreparedTest(TestPresentOverlaySurvivesRebind) != 0) return 1;
-    if (RunPreparedTest(TestNativeInputIsolation) != 0) return 1;
+    CMM_RUN(RunPreparedTest(TestModSettingsAbiVersionAndRegistrationContract) != 0);
+    CMM_RUN(RunPreparedTest(TestBindingFiltersAndNumericSteps) != 0);
+    CMM_RUN(RunPreparedTest(TestNumericValueCoercionAndApiGuard) != 0);
+    CMM_RUN(RunPreparedTest(TestModDiscoveryUiAndCallbacks) != 0);
+    CMM_RUN(RunPreparedTest(TestReadableBindings) != 0);
+    CMM_RUN(RunPreparedTest(TestHostConfigPersistence) != 0);
+    CMM_RUN(RunPreparedTest(TestHostConfigReadFailureKeepsFile) != 0);
+    CMM_RUN(RunPreparedTest(TestHostSessionLog) != 0);
+    CMM_RUN(RunPreparedTest(TestOverlaySpriteCatalog) != 0);
+    CMM_RUN(RunPreparedTest(TestFontLoaderLanguageResolution) != 0);
+    CMM_RUN(RunPreparedTest(TestOverlayInputStateMachine) != 0);
+    CMM_RUN(RunPreparedTest(TestOverlayInputAttachDuringShutdown) != 0);
+    CMM_RUN(RunPreparedTest(TestTextEditMultilineAndViewportScaling) != 0);
+    CMM_RUN(RunPreparedTest(TestNativeUiMaterialKernels) != 0);
+    CMM_RUN(RunPreparedTest(TestTextShadowPixels) != 0);
+    CMM_RUN(RunPreparedTest(TestNativeTextureMultiply) != 0);
+    CMM_RUN(RunPreparedTest(TestNativeMaskGradient) != 0);
+    CMM_RUN(RunPreparedTest(TestOverlayAtlasResourceLoading) != 0);
+    CMM_RUN(RunPreparedTest(TestSavePromptModalHotkeysAndEscBack) != 0);
+    CMM_RUN(RunPreparedTest(TestGamepadVirtualKeyboard) != 0);
+    CMM_RUN(RunPreparedTest(TestTsfImeSnapshotAndEscPriority) != 0);
+    CMM_RUN(TestRgbColorControl() != 0);
+    CMM_RUN(RunPreparedTest(TestNewControlsAndFileBrowser) != 0);
+    CMM_RUN(RunPreparedTest(TestGameLanguageDetection) != 0);
+    CMM_RUN(RunPreparedTest(TestReproGameFontRenderFrame) != 0);
+    CMM_RUN(RunPreparedTest(TestPresentBackendBackBufferLifetime) != 0);
+    CMM_RUN(RunPreparedTest(TestPresentOverlaySurvivesRebind) != 0);
+    CMM_RUN(RunPreparedTest(TestNativeInputIsolation) != 0);
+    CMM_RUN(TestLayerFilterPixels() != 0);
     // 退出前主动停止全局单例，避免进程退出时静态析构产生悬空 COM 释放
     // Stop global singletons before exit to avoid dangling COM releases during static destruction
     cmm::hook::ManagedHookManager::Instance().Shutdown();
@@ -3376,6 +3416,16 @@ int main(int argc, char** argv) {
     cmm::Overlay::Instance().Stop();
     cmm::OverlayAssets::Instance().ReleaseResources();
     cmm::FontLoader::Instance().Shutdown();
+    // 失败计数非零时绝不打印通过行；keep-going 模式在这里列出每一次失败。
+    // The pass line never prints with a non-zero failure count; keep-going mode lists every failure here.
+    if (!cmm::test::KeepGoingFailures().empty()) {
+        std::printf("[SUMMARY] %u test(s) failed:\n",
+                    static_cast<unsigned>(cmm::test::KeepGoingFailures().size()));
+        for (const auto& failure : cmm::test::KeepGoingFailures())
+            std::printf("  [FAIL] %s\n", failure.c_str());
+        return 1;
+    }
+
     std::printf("All Crimson Mod Menu tests passed.\n");
     return 0;
 }

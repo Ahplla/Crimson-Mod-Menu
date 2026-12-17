@@ -1358,6 +1358,7 @@ int ReferenceTabContent(const char*, const char* tab_key, CrimsonModTabContent* 
         visuals[2].control_type = CRIMSON_CONTROL_TOGGLE;
         visuals[2].current_value.type = CRIMSON_VALUE_BOOL;
         visuals[2].current_value.bool_val = 0;
+
     }
     static CrimsonModSection generalSections[2]{{"reference", "Reference controls", general, 4},
                                                 {"reference_more", "Reference details", general + 4, 2}};
@@ -1537,8 +1538,15 @@ int TestHeadlessRenderSettingsPage() {
         ~ComScope() { CoUninitialize(); }
     } comScope;
 
+    // 用 1920x1080 设计分辨率渲染：ComputeViewportMetrics 在这个尺寸下 scale=1、origin=0，
+    // 模型里的逻辑坐标就是设备像素，探针坐标可以直接取自模型；换成别的尺寸会按 screenH/1080 缩放并居中，
+    // 探针就必须先做一次视口变换。
+    // Render at the 1920x1080 design resolution: ComputeViewportMetrics yields scale=1 and origin=0 there, so the
+    // model's logical coordinates are device pixels and probe coordinates can be taken straight from the model. At
+    // any other size the UI is scaled by screenH/1080 and centred, and every probe would need the viewport
+    // transform applied first.
     constexpr unsigned kWidth = 1920;
-    constexpr unsigned kHeight = 1200;
+    constexpr unsigned kHeight = 1080;
     GfxRecord record;
     HEADLESS_EXPECT(RenderPage(Page::Settings, kWidth, kHeight, "eng", record));
 
@@ -1562,22 +1570,133 @@ int TestHeadlessRenderSettingsPage() {
     }
 
     const auto& model = OverlayRenderer::Instance().Controller().GetModelForTests();
+    if (std::getenv("CMM_HEADLESS_DEBUG_MODEL")) {
+        // 临时诊断：把模型里的行框打印出来，与导出的图像比对坐标系。
+        // Temporary diagnostic: print the model's row boxes so they can be compared with the dumped image.
+        std::printf("[MODEL] rows=%u tabs=%u scroll=%.1f visible=%.1f total=%.1f inDetail=%d activeTab=%u\n",
+                    static_cast<unsigned>(model.rows.size()), static_cast<unsigned>(model.tabs.size()),
+                    model.scrollOffset, model.visibleListHeight, model.totalContentHeight,
+                    model.inDetail ? 1 : 0, model.activeTabIndex);
+        for (std::size_t i = 0; i < model.rows.size() && i < 10; ++i) {
+            const auto& row = model.rows[i];
+            std::printf("[MODEL] row%u type=%d kind=%d bounds=%.1f,%.1f,%.1f,%.1f arrows=%.1f,%.1f,%.1f,%.1f\n",
+                        static_cast<unsigned>(i), static_cast<int>(row.item.control_type),
+                        static_cast<int>(row.kind), row.bounds.left, row.bounds.top, row.bounds.right,
+                        row.bounds.bottom, row.leftArrowBounds.left, row.leftArrowBounds.top,
+                        row.rightArrowBounds.right, row.rightArrowBounds.bottom);
+            std::printf("[MODEL]   track=%.1f,%.1f,%.1f,%.1f button=%.1f,%.1f,%.1f,%.1f\n",
+                        row.sliderTrackBounds.left, row.sliderTrackBounds.top, row.sliderTrackBounds.right,
+                        row.sliderTrackBounds.bottom, row.inlineBtnBounds.left, row.inlineBtnBounds.top,
+                        row.inlineBtnBounds.right, row.inlineBtnBounds.bottom);
+        }
+        for (std::size_t i = 0; i < model.tabs.size() && i < 4; ++i)
+            std::printf("[MODEL] tab%u bounds=%.1f,%.1f,%.1f,%.1f\n", static_cast<unsigned>(i),
+                        model.tabs[i].bounds.left, model.tabs[i].bounds.top, model.tabs[i].bounds.right,
+                        model.tabs[i].bounds.bottom);
+        std::printf("[MODEL] scrollbar=%.1f,%.1f,%.1f,%.1f thumb=%.1f,%.1f,%.1f,%.1f\n",
+                    model.scrollbarTrackBounds.left, model.scrollbarTrackBounds.top,
+                    model.scrollbarTrackBounds.right, model.scrollbarTrackBounds.bottom,
+                    model.scrollbarThumbBounds.left, model.scrollbarThumbBounds.top,
+                    model.scrollbarThumbBounds.right, model.scrollbarThumbBounds.bottom);
+        // 把落在指定纵向区间里的实例也打印出来，区分“宿主发错命令”和“参考光栅化渲错”。
+        // Also print the instances inside a vertical band, to tell a wrong host command from a wrong rasterization.
+        const auto& instances = record.batch.Instances();
+        std::printf("[MODEL] instances=%u\n", static_cast<unsigned>(instances.size()));
+        // 按 kind 统计数量与纵向范围，并把 UI 图集存成 PNG 便于人工查看。
+        // Count instances per kind with their vertical range, and write the UI atlas to a PNG for inspection.
+        for (int kind = 0; kind <= 9; ++kind) {
+          int count = 0;
+          float minY = 1e9f, maxY = -1e9f;
+          for (const auto& inst : instances) {
+            if (static_cast<int>(inst.params[0]) != kind) continue;
+            ++count;
+            minY = (std::min)(minY, inst.bounds[1]);
+            maxY = (std::max)(maxY, inst.bounds[3]);
+          }
+          if (count)
+            std::printf("[KIND] %d count=%d y=%.1f..%.1f\n", kind, count, minY, maxY);
+        }
+        const auto& atlas = record.batch.UiAtlas();
+        if (!atlas.empty()) {
+          std::printf("[ATLAS] ui atlas bytes=%u\n", static_cast<unsigned>(atlas.size()));
+          cmm::test::WritePng("build/cc1/ui_atlas.png", atlas.data(), 2048, 2048);
+        }
+        const auto& glyphAtlas = record.batch.Atlas();
+        if (!glyphAtlas.empty()) {
+          std::printf("[ATLAS] glyph atlas bytes=%u\n", static_cast<unsigned>(glyphAtlas.size()));
+          cmm::test::WritePng("build/cc1/glyph_atlas.png", glyphAtlas.data(), 2048, 2048);
+        }
+        for (std::size_t i = 0; i < instances.size(); ++i) {
+          const auto& inst = instances[i];
+          if (static_cast<int>(inst.params[0]) != 6) continue;
+          std::printf("[UI] %u bounds=%.1f,%.1f,%.1f,%.1f uv=%.4f,%.4f,%.4f,%.4f tint=%.2f,%.2f,%.2f,%.2f\n",
+                      static_cast<unsigned>(i), inst.bounds[0], inst.bounds[1], inst.bounds[2], inst.bounds[3],
+                      inst.texture[0], inst.texture[1], inst.texture[2], inst.texture[3], inst.color[0],
+                      inst.color[1], inst.color[2], inst.color[3]);
+        }
+        // 找出覆盖 690..800 这一带的字形实例，看乱码到底是宿主发的还是光栅化画的。
+        // Find the glyph instances covering the 690..800 band, to see whether the garbage comes from the host or
+        // from the rasterizer.
+        for (std::size_t i = 0; i < instances.size(); ++i) {
+          const auto& inst = instances[i];
+          if (static_cast<int>(inst.params[0]) != 4) continue;
+          if (inst.bounds[3] < 190.0f || inst.bounds[1] > 800.0f) continue;
+          std::printf("[GLYPH] %u bounds=%.1f,%.1f,%.1f,%.1f uv=%.4f,%.4f,%.4f,%.4f color=%.2f,%.2f,%.2f,%.2f clip=%.1f,%.1f,%.1f,%.1f\n",
+                      static_cast<unsigned>(i), inst.bounds[0], inst.bounds[1], inst.bounds[2], inst.bounds[3],
+                      inst.texture[0], inst.texture[1], inst.texture[2], inst.texture[3], inst.color[0],
+                      inst.color[1], inst.color[2], inst.color[3], inst.clip[0], inst.clip[1], inst.clip[2],
+                      inst.clip[3]);
+        }
+        for (std::size_t i = 0; i < instances.size(); ++i) {
+            const auto& inst = instances[i];
+            if (inst.bounds[1] < 640.0f || inst.bounds[1] > 800.0f) continue;
+            std::printf("[INST] %u kind=%.0f bounds=%.1f,%.1f,%.1f,%.1f color=%.2f,%.2f,%.2f,%.2f uv=%.3f,%.3f,%.3f,%.3f clip=%.1f,%.1f,%.1f,%.1f\n",
+                        static_cast<unsigned>(i), inst.params[0], inst.bounds[0], inst.bounds[1], inst.bounds[2],
+                        inst.bounds[3], inst.color[0], inst.color[1], inst.color[2], inst.color[3], inst.texture[0],
+                        inst.texture[1], inst.texture[2], inst.texture[3], inst.clip[0], inst.clip[1], inst.clip[2],
+                        inst.clip[3]);
+        }
+    }
     // 页面必须有行，否则下面的探针无从谈起。
     // The page must have rows, otherwise the probes below have nothing to point at.
     HEADLESS_EXPECT(model.rows.size() >= 4);
     // 找到参考页里几个语义明确的控件；找不到就说明布局改了，测试应当直接失败。
     // Locate the controls with clear semantics on the reference page; a missing one means the layout changed and
     // the test must fail rather than silently probe the wrong spot.
+    // 按行类型找控件，而不是按控件类型：分节标题行沿用条目的 control_type（CRIMSON_CONTROL_TOGGLE = 0），
+    // 但 kind 是 RowKind::Section，既不画控件也没有命中区域，按 control_type 找会选中标题行。
+    // Select rows by row kind, not by control type: a section header inherits its item's control_type
+    // (CRIMSON_CONTROL_TOGGLE = 0) while its kind is RowKind::Section, so it draws no control and has no hit area,
+    // and matching on control_type would pick the header instead of the control row.
     const ui::DisplayRow* toggleRow = nullptr;
     const ui::DisplayRow* sliderRow = nullptr;
+    const ui::DisplayRow* buttonRow = nullptr;
     for (const auto& row : model.rows) {
-        if (!toggleRow && row.item.control_type == CRIMSON_CONTROL_TOGGLE) toggleRow = &row;
-        if (!sliderRow && row.item.control_type == CRIMSON_CONTROL_SLIDER) sliderRow = &row;
+        if (!toggleRow && row.kind == ui::RowKind::Toggle) toggleRow = &row;
+        if (!sliderRow && row.kind == ui::RowKind::Slider) sliderRow = &row;
+        if (!buttonRow && row.kind == ui::RowKind::Button) buttonRow = &row;
     }
     HEADLESS_EXPECT(toggleRow != nullptr);
     HEADLESS_EXPECT(sliderRow != nullptr);
-    HEADLESS_EXPECT(toggleRow->toggleBounds.right > toggleRow->toggleBounds.left);
+    HEADLESS_EXPECT(buttonRow != nullptr);
+    // 普通开关行没有 toggleBounds，这不是产品缺陷：该字段只属于排序项（RowKind::ReorderItem）右侧的开关区，
+    // 由 cmm_ui_controller.cpp 的布局分支写入、也只在那里被绘制与命中测试。普通开关（RowKind::Toggle）
+    // 用左右箭头加中间的取值文本与分页圆点绘制，命中测试同样走左右箭头，因此这里断言箭头区域非空，
+    // 探针落在右箭头中心；若行被视口剔除，箭头区域同样为零，断言照样会报。
+    // A plain toggle row has no toggleBounds, and that is not a product bug: the field belongs to the right-hand
+    // toggle area of a reorder item (RowKind::ReorderItem), written by the layout branch in cmm_ui_controller.cpp
+    // and drawn and hit-tested only there. A plain toggle (RowKind::Toggle) is drawn with its left/right arrows
+    // plus the value text and pagination dots between them, and hit-tested through the same arrows, so the
+    // assertion targets the arrow bounds and the probe sits on the right arrow; a row culled by the viewport
+    // zeroes the arrows too, so the assertion still fires in that case.
+    HEADLESS_EXPECT(toggleRow->rightArrowBounds.right > toggleRow->rightArrowBounds.left);
+    HEADLESS_EXPECT(toggleRow->leftArrowBounds.right > toggleRow->leftArrowBounds.left);
+    HEADLESS_EXPECT(toggleRow->bounds.bottom > toggleRow->bounds.top);
     HEADLESS_EXPECT(sliderRow->sliderTrackBounds.right > sliderRow->sliderTrackBounds.left);
+    HEADLESS_EXPECT(buttonRow->inlineBtnBounds.right > buttonRow->inlineBtnBounds.left);
+    // 参考页内容比视口矮，因此没有滚动条：滚动条轨道为零是预期，这里不断言它，也不拿它做探针。
+    // The reference page is shorter than the viewport, so no scrollbar exists: an empty track is expected, and it
+    // is neither asserted nor used as a probe.
 
     const auto centreX = [](const Rect& rect) { return static_cast<unsigned>((rect.left + rect.right) * 0.5f); };
     const auto centreY = [](const Rect& rect) { return static_cast<unsigned>((rect.top + rect.bottom) * 0.5f); };
@@ -1588,19 +1707,40 @@ int TestHeadlessRenderSettingsPage() {
         unsigned y;
         std::uint8_t bgra[4];
     };
-    // 探针（坐标来自当前布局，颜色取自当前实现）：
-    // 1 焦点行左侧背景材质，2 开关控件中心，3 滑条轨道中心，4 滚动条轨道材质，5 页签条中心。
-    // Probes, with coordinates from the current layout and colours recorded from the current implementation:
-    // 1 the focused row's background material, 2 the toggle control, 3 the slider track, 4 the scrollbar track
-    // material and 5 the tab bar.
+    // 探针（坐标来自当前布局，颜色取自当前实现）。全部落在“有材质的结构”上而不是文字上：
+    // 页签条只有文字没有底材，像素会落在字缝里，所以页签只做几何断言不做像素探针。
+    // 1 开关行（本页的焦点行）背景材质，2 滑块行背景材质，3 滑条填充段，4 滑条空白段，5 按钮填充。
+    // 箭头与色块是精灵/依赖文字度量的绘制，本环境缺游戏字体与部分精灵时不画，因此不拿它们做像素探针。
+    // 1 the focused toggle row's background, 2 the slider row's background, 3 the gauge's filled segment, 4 the
+    // gauge's empty segment, 5 the button fill. Arrows and the colour swatch are sprite / text-metric driven and are
+    // not drawn in this environment (no game fonts, some sprites absent), so they are not pixel-probed.
+    // Probes, with coordinates from the current layout and colours recorded from the current implementation. All of
+    // them sit on structural materials rather than text: the tab strip is text only with no backing material, so a
+    // pixel probe there would land between glyphs, and the tabs get a geometric assertion instead.
+    // 1 the focused toggle row's background, 2 the slider row's background, 3 the gauge's filled segment, 4 the
+    // gauge's empty segment, 5 the button fill.
     HEADLESS_EXPECT(model.tabs.size() >= 2);
+    HEADLESS_EXPECT(model.tabs[0].bounds.bottom > model.tabs[0].bounds.top);
     const ProbeExpectation probes[]{
-        {"focused_row_bg", static_cast<unsigned>(model.rows[0].bounds.left) + 6u, centreY(model.rows[0].bounds),
-            {0, 0, 0, 0}},
-        {"toggle_control", centreX(toggleRow->toggleBounds), centreY(toggleRow->toggleBounds), {0, 0, 0, 0}},
-        {"slider_track", centreX(sliderRow->sliderTrackBounds), centreY(sliderRow->sliderTrackBounds), {0, 0, 0, 0}},
-        {"scrollbar_track", centreX(model.scrollbarTrackBounds), centreY(model.scrollbarTrackBounds), {0, 0, 0, 0}},
-        {"tab_bar", centreX(model.tabs[1].bounds), centreY(model.tabs[1].bounds), {0, 0, 0, 0}},
+        {"focused_row_bg", static_cast<unsigned>(toggleRow->bounds.left) + 500u,
+            static_cast<unsigned>(toggleRow->bounds.top) + 8u, {39, 41, 43, 246}},
+        {"slider_row_bg", static_cast<unsigned>(sliderRow->bounds.left) + 500u,
+            static_cast<unsigned>(sliderRow->bounds.top) + 8u, {32, 32, 33, 246}},
+        // 轨道四分之一处应在填充段，九成处应在空白段：合起来钉住“值 0.6 映射成 60% 填充”这条映射。
+        // A quarter into the track must be on the filled segment and nine tenths on the empty one; together they pin
+        // the mapping from the value 0.6 to a 60% fill.
+        {"slider_fill", static_cast<unsigned>(sliderRow->sliderTrackBounds.left +
+                                              (sliderRow->sliderTrackBounds.right -
+                                               sliderRow->sliderTrackBounds.left) * 0.25f),
+            centreY(sliderRow->sliderTrackBounds), {225, 240, 243, 255}},
+        {"slider_empty", static_cast<unsigned>(sliderRow->sliderTrackBounds.left +
+                                               (sliderRow->sliderTrackBounds.right -
+                                                sliderRow->sliderTrackBounds.left) * 0.90f),
+            centreY(sliderRow->sliderTrackBounds), {108, 108, 108, 255}},
+        // 按钮左侧内边距处取填充色，避开居中的文字。
+        // Sample the button fill at its left padding, away from the centred label.
+        {"apply_button", static_cast<unsigned>(buttonRow->inlineBtnBounds.left) + 24u,
+            centreY(buttonRow->inlineBtnBounds), {38, 39, 41, 246}},
     };
     int failures = 0;
     for (const auto& probe : probes) {
@@ -1655,14 +1795,14 @@ int TestHeadlessRender() {
 }
 
 // 命令行入口：把任意页面导出成 PNG，供人工比较改动前后。
-// 语法：cmm_unit_tests.exe --dump-page <list|settings|visuals> [--size 1920x1200] [--out 文件] [--language eng]
+// 语法：cmm_unit_tests.exe --dump-page <list|settings|visuals> [--size 1920x1080] [--out 文件] [--language eng]
 // 未请求该模式时返回 -1，调用方据此继续跑测试套件。
 // Command-line entry: dump any page to a PNG so a human can compare before and after.
-// Syntax: cmm_unit_tests.exe --dump-page <list|settings|visuals> [--size 1920x1200] [--out file] [--language eng]
+// Syntax: cmm_unit_tests.exe --dump-page <list|settings|visuals> [--size 1920x1080] [--out file] [--language eng]
 // Returns -1 when the mode was not requested, so the caller can continue with the test suite.
 int RunHeadlessPageDump(int argc, char** argv) {
     std::string pageName;
-    std::string size = "1920x1200";
+    std::string size = "1920x1080";
     std::string out;
     std::string language = "eng";
     bool requested = false;

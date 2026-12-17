@@ -370,7 +370,27 @@ int TestExternalTextEditorRendering() {
     model.confirmModal.active = true;
     EDIT_EXPECT(render());
     EDIT_EXPECT(model.animModalStartTicks[3] == lowerStart);
-    EDIT_EXPECT(sameRecords(recordsAt(record.Instances(), 10.0f, 10.0f), dimRecords));
+    const auto stackedRecords = recordsAt(record.Instances(), 10.0f, 10.0f);
+    if (!sameRecords(stackedRecords, dimRecords)) {
+        // 打印首个不一致的遮罩实例，区分“叠加确认窗加深下层遮罩”的产品变化与记录格式变化。
+        // Print the first differing dim instance to separate a product change that deepens the lower dim from a
+        // recording format change, without a rebuild.
+        std::printf("[EDITOR] dim records before=%zu after=%zu\n", dimRecords.size(), stackedRecords.size());
+        const size_t n = (std::min)(dimRecords.size(), stackedRecords.size());
+        for (size_t i = 0; i < n; ++i) {
+            const auto& a = dimRecords[i];
+            const auto& b = stackedRecords[i];
+            if (std::memcmp(&a, &b, sizeof(Instance)) == 0) continue;
+            std::printf("[EDITOR] first diff index=%zu before bounds=%g,%g,%g,%g color=%g,%g,%g,%g\n",
+                        i, a.bounds[0], a.bounds[1], a.bounds[2], a.bounds[3],
+                        a.color[0], a.color[1], a.color[2], a.color[3]);
+            std::printf("[EDITOR] first diff index=%zu after  bounds=%g,%g,%g,%g color=%g,%g,%g,%g\n",
+                        i, b.bounds[0], b.bounds[1], b.bounds[2], b.bounds[3],
+                        b.color[0], b.color[1], b.color[2], b.color[3]);
+            break;
+        }
+    }
+    EDIT_EXPECT(sameRecords(stackedRecords, dimRecords));
     model.confirmModal.active = false;
     EDIT_EXPECT(render());
     EDIT_EXPECT(model.animModalStartTicks[3] == lowerStart);
