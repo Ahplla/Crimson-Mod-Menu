@@ -5,12 +5,11 @@
 #include "ui/cmm_ui_texture.h"
 
 #include "rendering/cmm_gfx.h"
-#include <wincodec.h>
 #include <windows.h>
 #include <array>
 
-// 本文件：OverlayAssets 图集与精灵渲染管理器声明 —— 加载 WIC 位图图集、平铺块与页签辉光画刷，并提供精灵/仪表绘制接口
-// This file: declares the OverlayAssets atlas & sprite manager — loads WIC bitmap atlases, tile blocks and the tab-glow brush, and provides sprite/gauge drawing APIs.
+// 本文件：OverlayAssets 图集与精灵渲染管理器声明 —— 解码内嵌 WebP 图集、平铺块与页签辉光画刷，并提供精灵/仪表绘制接口
+// This file: declares the OverlayAssets atlas & sprite manager — decodes embedded WebP atlases, tile blocks and the tab-glow brush, and provides sprite/gauge drawing APIs.
 
 namespace cmm {
 
@@ -152,8 +151,8 @@ private:
     OverlayAssets() = default;
     ~OverlayAssets() { ReleaseResources(); }
 
-    // 从模块 RC 资源解码加载一张位图
-    // Decode and load one bitmap from a module RC resource
+    // 从模块 RC 资源解码加载一张位图（内嵌素材为 WebP，直接解成预乘 BGRA）
+    // Decode and load one bitmap from a module RC resource (embedded assets are WebP, decoded straight to premultiplied BGRA)
     gfx::Bitmap* LoadBitmapFromResource(gfx::Surface* dc, HMODULE module, int resourceId);
     // 由图集源区域创建平铺位图
     // Create a tile bitmap from an atlas source region
@@ -172,6 +171,11 @@ private:
     gfx::Bitmap* CreateMaskedMaterial(gfx::Surface* dc, const SpriteInfo& source, bool tile,
                                       const SpriteInfo* mask, float opacity, const gfx::Color* tint,
                                       float fadeX, float fadeY, UINT width, UINT height);
+    // [GameHTML] keyguide.thtml:54 fillmode=clockwise：按角度缓存被扇形裁掉的进度环。
+    // [GameHTML] keyguide.thtml:54 fillmode=clockwise: cache the progress ring clipped to a pie sector per angle.
+    // 覆盖率在 CPU 上累积后注册为位图，取代原来的路径几何遮罩图层。
+    // Coverage accumulates on the CPU and is registered as a bitmap, replacing the former path-geometry layer mask.
+    gfx::Bitmap* ProgressWedge(gfx::Surface* dc, bool pad, unsigned degree);
 
     // 图集位图表（下标与 AtlasId 一一对应）
     // Atlas bitmap table (indexed 1:1 by AtlasId)
@@ -224,9 +228,6 @@ private:
     // True noise grain tile bitmap and brush
     gfx::Bitmap* m_noiseGrainTile = nullptr;
     gfx::Brush* m_noiseGrainBrush = nullptr;
-    // WIC 图像工厂（用于解码 PNG 资源）
-    // WIC imaging factory (used to decode PNG resources)
-    IWICImagingFactory* m_wicFactory = nullptr;
     // 模块句柄用于初始化时解码原始 RGB，不在逐帧绘制中重新读取资源。
     // Retain the module handle to decode original RGB during initialization without re-reading resources every frame.
     HMODULE m_resourceModule = nullptr;
@@ -243,8 +244,13 @@ private:
     std::size_t m_nextGlowCache = 0;
     std::uint64_t m_nativeSurfaceBuilds = 0;
     std::vector<std::uint8_t> m_nativeGlowScratch;
-    gfx::Layer* m_progressLayer = nullptr;
-    std::array<ID2D1PathGeometry*, 360> m_progressWedges{};
+    // [GameHTML] keyguide.thtml:54 fillmode=clockwise：缓存单位圆扇区裁剪后的进度环位图。
+    // [GameHTML] keyguide.thtml:54 fillmode=clockwise: cache progress-ring bitmaps already clipped to the unit-circle sector.
+    // 角度按 kProgressWedgeStep 量化：每档一张位图，避免逐帧新建纹理而上报界面图集。
+    // Angles quantize by kProgressWedgeStep: one bitmap per step so no per-frame texture is registered in the UI atlas.
+    static constexpr unsigned kProgressWedgeStep = 2;
+    static constexpr unsigned kProgressWedgeCount = 360 / kProgressWedgeStep;
+    std::array<std::array<gfx::Bitmap*, kProgressWedgeCount>, 2> m_progressWedges{};
     std::array<gfx::Bitmap*, 2> m_keyIconAtlases{};
     // 记录已加载的渲染目标指针
     // Render target pointer for the currently loaded resources

@@ -130,8 +130,8 @@ public:
     float GetPaperWhiteNits() const noexcept { return m_sdrWhiteNits; }
 
 private:
-    // 编译并缓存合成着色器字节码（不再需要 D2D/DWrite 工厂）
-    // Compile and cache the composite shader blobs (no D2D/DWrite factories any more)
+    // 编译并缓存合成着色器字节码（不再需要 Direct2D/DirectWrite 工厂）
+    // Compile and cache the composite shader blobs (no Direct2D/DirectWrite factories any more)
     bool EnsureCompositeShaderBlobs(ID3DBlob** outVs, ID3DBlob** outPs);
     // 首次录制叠加层时初始化渲染器门面与原生绘制对象；失败后不再逐帧重试
     // Initialize the renderer facade and the native draw objects on the first overlay record; no per-frame retry after a failure
@@ -150,10 +150,10 @@ private:
     // 通过 D3D12 命令队列提交当前帧
     // Submit the current frame through a D3D12 command queue
     bool SubmitD3D12(IDXGISwapChain* swapChain, ID3D12CommandQueue* queueOverride,
-                     const rendering::GpuDrawBatch* batch = nullptr, bool clearTarget = false);
+                     const rendering::GpuDrawBatch* nativeBatch = nullptr, bool clearTarget = false);
     // 通过 D3D11 设备上下文提交当前帧
     // Submit the current frame through a D3D11 device context
-    bool SubmitD3D11(IDXGISwapChain* swapChain, const rendering::GpuDrawBatch* batch = nullptr);
+    bool SubmitD3D11(IDXGISwapChain* swapChain, const rendering::GpuDrawBatch* nativeBatch = nullptr);
     // 交换链当前描述是否仍与绑定状态一致
     // Whether the swap chain's current desc still matches the bound state
     bool SwapChainMatchesBinding(IDXGISwapChain* swapChain) const;

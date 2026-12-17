@@ -5,13 +5,10 @@
 
 #include <algorithm>
 #include <cmath>
-#include <wrl/client.h>
 
 namespace cmm::ui {
 
 namespace {
-
-using Microsoft::WRL::ComPtr;
 
 // [GameCSS] cdcommon_font.css:12 #ffd292；templatecommon.css:594,596-597 的交易蓝、独特物品橙、经营绿。
 // [GameCSS] cdcommon_font.css:12 #ffd292; templatecommon.css:594,596-597 trade blue, unique-item orange and management green.
@@ -30,7 +27,7 @@ gfx::Color SeriesColor(const RenderContext&, const ChartSeriesSnapshot& series, 
 void DrawClippedText(const RenderContext& ctx, const std::wstring& text, gfx::TextFormat* format,
                      const gfx::Rect& bounds, gfx::Brush* brush) {
     if (bounds.right<=bounds.left || bounds.bottom<=bounds.top) return;
-    ctx.dc->PushAxisAlignedClip(bounds,false);
+    ctx.dc->PushAxisAlignedClip(bounds);
     ctx.theme->DrawTextShadowed(ctx.dc,text,format,bounds,brush);
     ctx.dc->PopAxisAlignedClip();
 }
@@ -66,7 +63,7 @@ struct PlotMapping {
     }
 };
 
-void DrawSeries(const RenderContext& ctx, ID2D1Factory* factory, const PlotMapping& map,
+void DrawSeries(const RenderContext& ctx, const PlotMapping& map,
                 const ChartSnapshot& chart, std::size_t index, gfx::Color color) {
     const auto& series = chart.series[index];
     const auto& values = series.values;
@@ -94,35 +91,53 @@ void DrawSeries(const RenderContext& ctx, ID2D1Factory* factory, const PlotMappi
     }
     const float step = capacity > 1 ? plotW / static_cast<float>(capacity - 1) : 0.0f;
     const auto x = [&](std::size_t j) { return map.plot.right - static_cast<float>(count - 1 - j) * step; };
-    ComPtr<ID2D1PathGeometry> line, area;
-    ComPtr<ID2D1GeometrySink> lineSink, areaSink;
-    if (FAILED(factory->CreatePathGeometry(&line)) || FAILED(line->Open(&lineSink))) return;
     const bool filled = chart.kind == CRIMSON_CHART_AREA;
-    if (filled && (FAILED(factory->CreatePathGeometry(&area)) || FAILED(area->Open(&areaSink)))) return;
-    // 每段连续的有限值构成一个图形；缺口断开折线，孤立点单独绘制圆点。
-    // Each run of finite values forms one figure; gaps break the line and isolated points are drawn as dots.
-    std::vector<gfx::Point> dots;
-    for (std::size_t j = 0; j < count;) {
-        if (!std::isfinite(values[j])) { ++j; continue; }
-        std::size_t end = j;
-        while (end < count && std::isfinite(values[end])) ++end;
-        if (end - j == 1) dots.push_back(gfx::MakePoint(x(j), map.Y(values[j])));
-        else {
-            lineSink->BeginFigure(gfx::MakePoint(x(j), map.Y(values[j])), D2D1_FIGURE_BEGIN_HOLLOW);
-            for (std::size_t k = j + 1; k < end; ++k) lineSink->AddLine(gfx::MakePoint(x(k), map.Y(values[k])));
-            lineSink->EndFigure(D2D1_FIGURE_END_OPEN);
-            if (filled) {
-                areaSink->BeginFigure(gfx::MakePoint(x(j), baseY), D2D1_FIGURE_BEGIN_FILLED);
-                for (std::size_t k = j; k < end; ++k) areaSink->AddLine(gfx::MakePoint(x(k), map.Y(values[k])));
-                areaSink->AddLine(gfx::MakePoint(x(end - 1), baseY));
-                areaSink->EndFigure(D2D1_FIGURE_END_CLOSED);
-            }
+    // 每段连续的有限值构成一条折线；缺口断开折线，孤立点单独绘制圆点。
+    // Each run of finite values forms one polyline; gaps break the line and isolated points are drawn as dots.
+    // 绘制目标没有路径图元：折线逐段用 DrawLine，面积用竖条带铺满基线与取值之间，圆点用 FillEllipse。
+    // The drawing target has no path primitive: the polyline uses one DrawLine per segment, the area fill uses
+    // vertical strips between the value and the baseline, and the dots use FillEllipse.
+    const auto forEachRun = [&](auto&& run) {
+        for (std::size_t j = 0; j < count;) {
+            if (!std::isfinite(values[j])) { ++j; continue; }
+            std::size_t end = j;
+            while (end < count && std::isfinite(values[end])) ++end;
+            run(j, end);
+            j = end;
         }
-        j = end;
+    };
+    if (filled) {
+        // 每个采样段再切 4 列，条带顶端跟随插值后的取值，得到与折线贴合的平滑坡面。
+        // Each sample segment is split into four columns whose tops follow the interpolated value, keeping the
+        // band flush with the polyline.
+        constexpr int kStripColumns = 4;
+        auto* brush = ctx.theme->BrushByColor(WithAlpha(color, 0.20f));
+        forEachRun([&](std::size_t begin, std::size_t end) {
+            for (std::size_t k = begin; k + 1 < end; ++k) {
+                const float x0 = x(k), x1 = x(k + 1);
+                for (int s = 0; s < kStripColumns; ++s) {
+                    const float t0 = static_cast<float>(s) / static_cast<float>(kStripColumns);
+                    const float t1 = static_cast<float>(s + 1) / static_cast<float>(kStripColumns);
+                    const double middle = values[k] + (values[k + 1] - values[k]) * ((t0 + t1) * 0.5);
+                    const float y = map.Y(middle);
+                    const float left = x0 + (x1 - x0) * t0, right = x0 + (x1 - x0) * t1;
+                    if (right <= left) continue;
+                    ctx.dc->FillRectangle(gfx::MakeRect(left, std::min(y, baseY), right, std::max(y, baseY)), brush);
+                }
+            }
+        });
     }
-    if (FAILED(lineSink->Close()) || (filled && FAILED(areaSink->Close()))) return;
-    if (filled) ctx.dc->FillGeometry(area.Get(), ctx.theme->BrushByColor(WithAlpha(color, 0.20f)));
-    ctx.dc->DrawGeometry(line.Get(), ctx.theme->BrushByColor(color), 2.0f);
+    std::vector<gfx::Point> dots;
+    forEachRun([&](std::size_t begin, std::size_t end) {
+        if (end - begin == 1) {
+            dots.push_back(gfx::MakePoint(x(begin), map.Y(values[begin])));
+            return;
+        }
+        for (std::size_t k = begin; k + 1 < end; ++k)
+            ctx.dc->DrawLine(gfx::MakePoint(x(k), map.Y(values[k])),
+                             gfx::MakePoint(x(k + 1), map.Y(values[k + 1])),
+                             ctx.theme->BrushByColor(color), 2.0f);
+    });
     for (const auto& dot : dots) ctx.dc->FillEllipse(gfx::MakeEllipse(dot, 2.0f, 2.0f), ctx.theme->BrushByColor(color));
     // 当前值以实心圆点标出。
     // Mark the current value with a filled dot.
@@ -148,9 +163,7 @@ void RenderChartRow(const RenderContext& ctx, const DisplayRow& row) {
         const float inset = RowIconLayout::kInset;
         const float column = (b.right - b.left - 2 * inset) / static_cast<float>(chart.series.size());
         const auto& theme = *ctx.theme;
-        ComPtr<ID2D1Factory> factory;
-        ctx.dc->GetFactory(&factory);
-        if (!factory || column < 16) return;
+        if (column < 16) return;
         ChartSnapshot panel;
         panel.kind = chart.kind;
         panel.flags = chart.flags;
@@ -169,7 +182,7 @@ void RenderChartRow(const RenderContext& ctx, const DisplayRow& row) {
             const float line = 22;
             const bool tall = b.bottom - b.top >= Layout::kRowHeight * 2;
             const float top = b.top + (tall ? 8.f : 0.f);
-            ctx.dc->PushAxisAlignedClip({x, b.top, right, b.bottom}, true);
+            ctx.dc->PushAxisAlignedClip({x, b.top, right, b.bottom});
             DrawClippedText(ctx, label, theme.FormatChartCaption(),
                 {x, top, tall ? right : x + column * .55f, top + line}, theme.White());
             if (tall) DrawClippedText(ctx, value, theme.FormatChartCaption(),
@@ -197,12 +210,12 @@ void RenderChartRow(const RenderContext& ctx, const DisplayRow& row) {
                     DrawRightAligned(ctx, low, theme.FormatChartCaption(), right, plot.plot.bottom - 12,
                                      plot.plot.bottom + 8, theme.TextDim(), labelWidth);
                 }
-                ctx.dc->PushAxisAlignedClip(plot.plot, true);
+                ctx.dc->PushAxisAlignedClip(plot.plot);
                 for (int tick = 0; tick <= 2; ++tick) {
                     const float y = plot.plot.top + (plot.plot.bottom - plot.plot.top) * float(tick) * .5f;
                     ctx.dc->DrawLine({plot.plot.left,y}, {plot.plot.right,y}, theme.BrushByColor(gfx::MakeColor(1,1,1,.12f)));
                 }
-                DrawSeries(ctx, factory.Get(), plot, panel, 0, color);
+                DrawSeries(ctx, plot, panel, 0, color);
                 ctx.dc->PopAxisAlignedClip();
             }
             std::swap(panel.series.front(), series);
@@ -218,7 +231,6 @@ void RenderChartRow(const RenderContext& ctx, const DisplayRow& row) {
     const auto& theme = *ctx.theme;
     const bool multi = chart.series.size() > 1;
 
-    const bool bars = chart.kind == CRIMSON_CHART_BARS;
     PlotMapping map;
     map.range = ComputeChartRange(chart);
     bool hasData = false;
@@ -289,12 +301,11 @@ void RenderChartRow(const RenderContext& ctx, const DisplayRow& row) {
                          map.plot.bottom - 12.0f, map.plot.bottom + 10.0f, theme.TextDim());
     }
 
-    ComPtr<ID2D1Factory> factory;
-    ctx.dc->GetFactory(&factory);
-    ctx.dc->PushAxisAlignedClip(gfx::MakeRect(map.plot.left - 4.0f, map.plot.top - 4.0f, map.plot.right + 4.0f, map.plot.bottom + 1.0f),
-                                false);
+    ctx.dc->PushAxisAlignedClip(gfx::MakeRect(map.plot.left - 4.0f, map.plot.top - 4.0f, map.plot.right + 4.0f, map.plot.bottom + 1.0f));
+    // 柱状与折线/面积共用同一套图元，绘制目标不再需要通过路径几何能力做前置判定。
+    // Bars, polylines and areas share the same primitives, so the target needs no path-geometry capability gate.
     for (std::size_t i = 0; i < chart.series.size(); ++i)
-        if (factory || bars) DrawSeries(ctx, factory.Get(), map, chart, i, SeriesColor(ctx, chart.series[i], i));
+        DrawSeries(ctx, map, chart, i, SeriesColor(ctx, chart.series[i], i));
     ctx.dc->PopAxisAlignedClip();
 }
 

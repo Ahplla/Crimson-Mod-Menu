@@ -77,6 +77,8 @@ is_input_captured reports whether Crimson Mod Menu currently owns game input. It
 
 Use it instead of tracking menu state on your own. A mod that handles raw input, runs a scripted UI, or drives a third party menu should stop consuming input while the query returns 1, so two input owners never act on the same device state in one frame. is_menu_open remains available for integrations that only need the settings menu state.
 
+This query is the one operation on the page with no typed wrapper in either C++ SDK, so it is written once against the negotiated table. A C++ mod reads the same slot through Client::Api(), which hands back the table, and calls it exactly as the sample does.
+
 ```c
 int ShouldConsumeInput(const CrimsonModMenuApiV1* api) {
     if (!api) return 0;

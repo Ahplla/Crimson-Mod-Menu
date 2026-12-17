@@ -149,6 +149,9 @@ public:
     unsigned GetWidth() const noexcept { return width_; }
     unsigned GetHeight() const noexcept { return height_; }
     std::uint64_t GetRevision() const noexcept { return revision_; }
+    // 进程内唯一的位图身份：图集按它登记，释放后地址被复用时不会命中旧内容。
+    // Process-wide unique bitmap identity: the atlas registers by it, so a reused address cannot read stale pixels.
+    std::uint64_t GetId() const noexcept { return id_; }
     const std::vector<std::uint8_t>& Pixels() const noexcept { return pixels_; }
     unsigned Stride() const noexcept { return width_ * 4u; }
 
@@ -157,6 +160,7 @@ private:
     Bitmap() = default;
     unsigned width_ = 0;
     unsigned height_ = 0;
+    std::uint64_t id_ = 0;
     std::uint64_t revision_ = 1;
     std::vector<std::uint8_t> pixels_;
 };

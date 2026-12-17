@@ -354,8 +354,8 @@ bool PresentBackend::EnsureCompositeShaderBlobs(ID3DBlob** outVs, ID3DBlob** out
     return true;
 }
 
-// 预热合成着色器字节码（D2D/DWrite 工厂已随 Direct2D 叠加层链移除）
-// Prewarm the composite shader blobs (the D2D/DWrite factories went away with the Direct2D overlay chain)
+// 预热合成着色器字节码（Direct2D/DirectWrite 工厂已随叠加层链移除）
+// Prewarm the composite shader blobs (the Direct2D/DirectWrite factories went away with the overlay chain)
 void PresentBackend::PrewarmSharedResources() {
     ID3DBlob* vs = nullptr;
     ID3DBlob* ps = nullptr;
@@ -624,11 +624,8 @@ bool PresentBackend::BindD3D12(IDXGISwapChain* swapChain, ID3D12CommandQueue* di
     srv1.ptr += m_srvStride;
     m_d3d12Device->CreateShaderResourceView(m_sceneTex, &srv, srv1);
 
-    // 4. 逐帧命令分配器、命令列表与 Fence；实际上传时再分配缓冲区。
-    // 4. Per-frame command allocators, command lists and fence. Allocate upload buffers on demand.
-    // 上传行距按 D3D12_TEXTURE_DATA_PITCH_ALIGNMENT（256 字节）向上对齐
-    // The upload row pitch is rounded up to D3D12_TEXTURE_DATA_PITCH_ALIGNMENT (256 bytes)
-    m_uploadRowPitch = (m_width * 4u + D3D12_TEXTURE_DATA_PITCH_ALIGNMENT - 1u) & ~(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT - 1u);
+    // 4. 逐帧命令分配器、命令列表与 Fence。
+    // 4. Per-frame command allocators, command lists and fence.
     for (std::size_t i = 0; i < kFrameSlots; ++i) {
         if (FAILED(m_d3d12Device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, __uuidof(ID3D12CommandAllocator), reinterpret_cast<void**>(&m_allocators[i]))) ||
             FAILED(m_d3d12Device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, m_allocators[i], nullptr, __uuidof(ID3D12GraphicsCommandList), reinterpret_cast<void**>(&m_cmdLists[i]))) ||
@@ -654,31 +651,6 @@ bool PresentBackend::BindD3D12(IDXGISwapChain* swapChain, ID3D12CommandQueue* di
     return true;
 }
 
-bool PresentBackend::EnsureD3D12UploadBuffer(std::size_t slot) {
-    if (m_uploadMapped[slot]) return true;
-    D3D12_HEAP_PROPERTIES heap{};
-    heap.Type = D3D12_HEAP_TYPE_UPLOAD;
-    D3D12_RESOURCE_DESC desc{};
-    desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-    desc.Width = static_cast<UINT64>(m_uploadRowPitch) * m_height;
-    desc.Height = 1;
-    desc.DepthOrArraySize = 1;
-    desc.MipLevels = 1;
-    desc.SampleDesc.Count = 1;
-    desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-    auto& buffer = m_uploadBuffers[slot];
-    if (FAILED(m_d3d12Device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
-                                                      D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&buffer)))) {
-        return false;
-    }
-    const D3D12_RANGE readRange{0, 0};
-    if (FAILED(buffer->Map(0, &readRange, reinterpret_cast<void**>(&m_uploadMapped[slot])))) {
-        SafeRelease(&buffer);
-        return false;
-    }
-    return true;
-}
-
 // 绑定 D3D11 交换链：从交换链取设备与立即上下文，创建 RTV、着色器、纹理、混合/采样器等状态
 // Bind a D3D11 swap chain: take the device and immediate context from the swap chain, then create the RTV, shaders, textures, blend/sampler states
 bool PresentBackend::BindD3D11(IDXGISwapChain* swapChain,
@@ -696,9 +668,8 @@ bool PresentBackend::BindD3D11(IDXGISwapChain* swapChain,
         dev->Release();
         return false;
     }
-    // D3D11 交换链用不上 GPU D2D 链，这里显式释放，避免重绑后残留独立设备与共享纹理
-    // A D3D11 swap chain cannot use the GPU D2D chain, so release it here instead of keeping a stray device and shared texture after the rebind
-    ReleaseGpuD2dTarget();
+    // 后端只保留一套设备：GPU 资源已在上一步按当前交换链释放，这里直接接管新的 D3D11 设备
+    // The backend keeps one device at a time: the previous GPU resources were released above for this swap chain, so the new D3D11 device is taken over directly
     m_d3d11Device = dev;
     m_d3d11Device->GetImmediateContext(&m_d3d11Ctx);
     if (FAILED(m_d3d11Device->CreateDeferredContext(0, &m_d3d11DrawCtx))) {
@@ -758,8 +729,8 @@ bool PresentBackend::BindD3D11(IDXGISwapChain* swapChain,
     D3D11_BUFFER_DESC cbDesc{ 16, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0 };
     if (SUCCEEDED(hr)) hr = m_d3d11Device->CreateBuffer(&cbDesc, nullptr, &m_d3d11Cb);
 
-    // overlay 纹理：优先创建 DEFAULT + RENDER_TARGET + SHADER_RESOURCE 供硬件 D2D 直绘，失败时由 EnsureD3D11GpuD2dTarget 切回 DYNAMIC
-    // Overlay texture: prefer DEFAULT + RENDER_TARGET + SHADER_RESOURCE for direct hardware D2D; EnsureD3D11GpuD2dTarget falls back to DYNAMIC if needed
+    // overlay 纹理：DEFAULT + RENDER_TARGET + SHADER_RESOURCE，纹理合成回退路径取样用
+    // Overlay texture: DEFAULT + RENDER_TARGET + SHADER_RESOURCE, sampled by the texture-composite fallback path
     D3D11_TEXTURE2D_DESC td{};
     td.Width = m_width; td.Height = m_height; td.MipLevels = 1; td.ArraySize = 1;
     td.Format = DXGI_FORMAT_B8G8R8A8_UNORM; td.SampleDesc.Count = 1;
@@ -875,17 +846,6 @@ bool PresentBackend::SubmitD3D12(IDXGISwapChain* swapChain, ID3D12CommandQueue* 
     if (FAILED(swapChain->GetBuffer(bbIndex, __uuidof(ID3D12Resource), reinterpret_cast<void**>(&bbRef.p))) || !bbRef.p)
         return false;
 
-    const bool useSharedTex = !nativeBatch && m_gpuOverlayActive && !m_gpuStagingMode;
-    const bool needsUpload = !nativeBatch && !useSharedTex && (m_uploadGeneration == 0 || m_overlayTexUploadedGeneration != m_uploadGeneration);
-    // 异步回读只有在像素代次变化时上传。
-    // Upload asynchronous readback pixels only when their generation changes.
-    if (needsUpload) {
-        if (!m_gpuStagingMode || m_gpuStagingPixels.empty() || !EnsureD3D12UploadBuffer(slot)) return false;
-        const auto* srcPixels = m_gpuStagingPixels.data();
-        const UINT srcStride = m_width * 4u;
-        CopyImageRows(m_uploadMapped[slot], m_uploadRowPitch, srcPixels, srcStride, srcStride, m_height);
-    }
-
     auto* alloc = m_allocators[slot];
     auto* list = m_cmdLists[slot];
     if (FAILED(alloc->Reset()) || FAILED(list->Reset(alloc, nullptr))) return false;
@@ -917,24 +877,13 @@ bool PresentBackend::SubmitD3D12(IDXGISwapChain* swapChain, ID3D12CommandQueue* 
         }
         barrier(backBuffer, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT);
     } else {
-        if (needsUpload) {
-            barrier(m_overlayTex, m_overlayTexState, D3D12_RESOURCE_STATE_COPY_DEST);
-            D3D12_TEXTURE_COPY_LOCATION srcLoc{};
-            srcLoc.pResource = m_uploadBuffers[slot];
-            srcLoc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
-            srcLoc.PlacedFootprint.Footprint = { DXGI_FORMAT_B8G8R8A8_UNORM, m_width, m_height, 1, m_uploadRowPitch };
-            D3D12_TEXTURE_COPY_LOCATION dstLoc{};
-            dstLoc.pResource = m_overlayTex;
-            dstLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-            dstLoc.SubresourceIndex = 0;
-            list->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, nullptr);
-            barrier(m_overlayTex, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-            m_overlayTexState = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
-            m_overlayTexUploadedGeneration = m_uploadGeneration;
-        } else {
-            barrier(m_overlayTex, m_overlayTexState, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-            m_overlayTexState = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
-        }
+        // 纹理合成回退路径：叠加层纹理随 Direct2D 链与 CPU 回读一起失去了写入方，
+        // 保留该分支只为让合成着色器与 PSO 仍然完整可用；原生批次是所有调用方的实际路径。
+        // Texture-composite fallback: the overlay texture lost its writer together with the Direct2D chain and
+        // the CPU readback, so this branch is kept only to keep the composite shaders and PSOs complete;
+        // the native batch is the path every caller actually takes.
+        barrier(m_overlayTex, m_overlayTexState, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        m_overlayTexState = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
 
         ID3D12Resource* bb = bbRef.p;
         // m_colorMode > 1.5 即 HDR10 PQ：需要先把原场景拷贝到 sceneTex，供着色器做 PQ 解码/重编码合成
@@ -984,19 +933,14 @@ bool PresentBackend::SubmitD3D12(IDXGISwapChain* swapChain, ID3D12CommandQueue* 
         // Fullscreen triangle without a vertex buffer (the 3 vertices are generated from SV_VertexID in the VS)
         list->DrawInstanced(3, 1, 0, 0);
 
-        if (useSharedTex) {
-            barrier(m_overlayTex, m_overlayTexState, D3D12_RESOURCE_STATE_COMMON);
-            m_overlayTexState = D3D12_RESOURCE_STATE_COMMON;
-        }
         barrier(bb, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT);
     }
     const bool queueChanged = activeQueue != m_lastSubmitQueue &&
         (!m_lastSubmitQueue || !SameCanonicalComIdentity(activeQueue, m_lastSubmitQueue));
-    // 上一队列的完成标记同时保护共享纹理、场景纹理和所有命令槽。
-    // The previous queue's completion signal protects the shared overlay, scene texture and command slots.
+    // 上一队列的完成标记同时保护场景纹理和所有命令槽。
+    // The previous queue's completion signal protects the scene texture and all command slots.
     if (FAILED(list->Close()) ||
-        (queueChanged && completed < m_nextFenceValue && FAILED(activeQueue->Wait(m_fence, m_nextFenceValue))) ||
-        (useSharedTex && m_gpuFence12 && FAILED(activeQueue->Wait(m_gpuFence12, m_gpuWriteDone)))) {
+        (queueChanged && completed < m_nextFenceValue && FAILED(activeQueue->Wait(m_fence, m_nextFenceValue)))) {
         m_gpuSubmitFailed.store(true, std::memory_order_release);
         return false;
     }
@@ -1009,23 +953,17 @@ bool PresentBackend::SubmitD3D12(IDXGISwapChain* swapChain, ID3D12CommandQueue* 
         m_lastSubmitQueue = activeQueue;
     }
 
-    HRESULT readSignal = S_OK;
-    if (useSharedTex && m_gpuFence12) {
-        const auto readDone = ++m_gpuFenceValue;
-        readSignal = activeQueue->Signal(m_gpuFence12, readDone);
-        if (SUCCEEDED(readSignal)) m_gpuReadDone = readDone;
-    }
-    // 即使纹理交接失败，也必须为已提交的命令记录可验证的回收时机。
-    // Even when texture handoff fails, record a verifiable retirement point for submitted commands.
+    // 已提交的命令必须记录可验证的回收时机。
+    // Submitted commands must record a verifiable retirement point.
     const UINT64 val = ++m_nextFenceValue;
     const HRESULT completionSignal = activeQueue->Signal(m_fence, val);
     m_completionSignalPending = FAILED(completionSignal);
     m_slotFenceValues[slot] = val;
     m_nextSlot = (slot + 1) % kFrameSlots;
-    if (FAILED(readSignal) || m_completionSignalPending) {
+    if (m_completionSignalPending) {
         m_gpuSubmitFailed.store(true, std::memory_order_release);
-        LogError("D3D12 overlay signal failed: shared=0x%08X completion=0x%08X slot=%zu",
-                 static_cast<unsigned>(readSignal), static_cast<unsigned>(completionSignal), slot);
+        LogError("D3D12 overlay signal failed: completion=0x%08X slot=%zu",
+                 static_cast<unsigned>(completionSignal), slot);
         return false;
     }
 
@@ -1147,91 +1085,84 @@ bool PresentBackend::CanSubmitOn(IDXGISwapChain* swapChain) const {
     return sameDevice;
 }
 
-// 重绑后的交换链能否继续使用保留下来的 GPU D2D 链
-// Whether the rebind can keep using the retained GPU D2D chain
-bool PresentBackend::CanReuseGpuD2dChain(UINT width, UINT height, DXGI_FORMAT format) const {
-    if (!m_gpuOverlayActive || !m_gpuD2dTarget || !m_d3d12Device) return false;
-    if (width != m_gpuD2dWidth || height != m_gpuD2dHeight || format != m_gpuD2dFormat) return false;
-    if (CanonicalComIdentityToken(m_d3d12Device) != m_gpuD2dDeviceToken) return false;
-    const LUID luid = m_d3d12Device->GetAdapterLuid();
-    return luid.LowPart == m_gpuD2dLuid.LowPart && luid.HighPart == m_gpuD2dLuid.HighPart;
+// 首次录制叠加层时初始化渲染器门面与原生绘制对象；绘制对象随重绑重建，因此只做一次尝试
+// Initialize the renderer facade and the native draw objects on the first overlay record; a rebind rebuilds
+// the draw objects, so exactly one attempt is made per binding
+bool PresentBackend::EnsureOverlayPipeline(HMODULE selfModule) {
+    const bool drawReady = [this] {
+        return m_isD3D12 ? m_nativeDraw12.Ready() : m_nativeDraw11.Ready();
+    }();
+    if (m_overlayPipelineAttempted) return drawReady;
+    m_overlayPipelineAttempted = true;
+    // 渲染器门面每次绑定只初始化一次；绘制目标改为逐帧传入，不再持有 Direct2D 目标与 DirectWrite 工厂。
+    // The renderer facade is initialized once per binding; the drawing target now arrives per frame instead of
+    // being a Direct2D target plus DirectWrite factory owned by the backend.
+    (void)OverlayRenderer::Instance().Initialize(selfModule);
+    // 紧凑性能叠加层可能已经先建好绘制对象，此时直接复用
+    // The compact performance overlay may have created the draw objects first, in which case they are reused
+    if (drawReady) return true;
+    const bool ready = m_isD3D12 ? m_nativeDraw12.Initialize(m_d3d12Device, m_format, kFrameSlots)
+                                 : m_nativeDraw11.Initialize(m_d3d11Device);
+    if (!ready) {
+        LogWarn("Native overlay drawing unavailable (D3D%d); overlay frame dropped", m_isD3D12 ? 12 : 11);
+        return false;
+    }
+    LogInfo("Native overlay drawing ready (D3D%d)", m_isD3D12 ? 12 : 11);
+    return true;
 }
 
-// 仅完成 D2D 叠加层绘制并刷新共享纹理，不提交到交换链后缓冲（用于帧生成后置合成：游戏线程画 UI，呈现线程合成到真实帧与插帧）
-// Render only the D2D overlay into the shared texture without submitting to a swap-chain back buffer (for post-FG compositing: game thread draws UI, present thread composites onto real and generated frames)
+// 仅把叠加层录制进 GPU 批次，不提交到交换链后缓冲（用于帧生成后置合成：游戏线程画 UI，呈现线程合成真实帧与插帧）
+// Record only the overlay into a GPU batch without submitting to a swap-chain back buffer (for post-FG compositing:
+// the game thread draws the UI and the present thread composites it onto real and generated frames)
 PresentBackend::FrameResult PresentBackend::RenderOverlayOnly(
     HMODULE selfModule, const PresentRenderCallback& renderCb) {
     FrameResult res{};
-    if (!m_bound || !renderCb || IsGpuSubmitFailed()) return res;
+    if (!m_bound || !renderCb || m_width == 0 || m_height == 0 || IsGpuSubmitFailed()) return res;
 
-    const bool gpuReady = m_isD3D12 ? EnsureGpuD2dTarget(selfModule) : EnsureD3D11GpuD2dTarget(selfModule);
-    if (!gpuReady || !m_gpuD2dTarget) return res;
-    auto* activeTarget = m_gpuD2dTarget;
+    // 先作废上一帧的批次：本帧录制失败或菜单关闭时，呈现线程不会重画上一帧的实例
+    // Retire the previous frame's batch first: when this frame records nothing or the menu closes, the present
+    // thread never redraws the previous frame's instances
+    m_overlayBatchPending = false;
 
-    if (m_gpuOverlayActive && !m_gpuStagingMode && m_gpuContext4 && m_gpuFence11 &&
-        FAILED(m_gpuContext4->Wait(m_gpuFence11, m_gpuReadDone))) {
-        m_gpuSubmitFailed.store(true, std::memory_order_release);
-        return res;
-    }
-    activeTarget->BeginDraw();
-    res.keepOpen = renderCb(activeTarget, static_cast<float>(m_width), static_cast<float>(m_height));
-    const HRESULT hr = activeTarget->EndDraw();
+    // 字体按游戏字体策略取当前语言的回退栈，第一个字面用于度量
+    // Fonts follow the game font policy: the fallback stack of the active language, whose first face measures text
+    rendering::FontStack* fonts =
+        cmm::FontStackCache::Instance().Get(cmm::I18nManager::Instance().GetActiveLanguage());
+    if (!fonts || fonts->Size() == 0) return res;
+    if (!EnsureOverlayPipeline(selfModule)) return res;
 
-    if (FAILED(hr)) {
-        // D2DERR_RECREATE_TARGET：设备丢失等原因导致目标失效，标记重建并释放旧目标
-        // D2DERR_RECREATE_TARGET: the target was lost (e.g. device lost); flag a rebuild and release the old target
-        if (hr == D2DERR_RECREATE_TARGET) {
-            res.recreateTarget = true;
-            // 在旧命令退出前保留共享资源与描述符，由下一次重绑回收。
-            // Keep shared resources and descriptors until outstanding commands retire on the next rebind.
-            m_gpuD2dTargetInvalid = true;
-            m_gpuSubmitFailed.store(true, std::memory_order_release);
-        }
+    // Begin 清空上一帧的实例并复位图集游标（字形与界面图集常驻），所以每帧都是全新录制，不会有残留实例
+    // Begin clears the previous frame's instances and rewinds the atlas cursors (glyph and UI atlases stay
+    // resident), so every frame records from scratch and no stale instance survives
+    m_overlayBatch.Begin(fonts->Font(0));
+    m_overlayBatch.SetFonts(fonts);
+    const float width = static_cast<float>(m_width);
+    const float height = static_cast<float>(m_height);
+    m_overlaySurface.Attach(&m_overlayBatch, fonts, m_width, m_height);
+    res.keepOpen = renderCb(&m_overlaySurface, width, height);
+    m_overlaySurface.Detach();
+
+    // 批次溢出即失败：宁可放弃整帧叠加层，也不画出缺口的界面；错误进日志，不做静默丢弃
+    // A rejected batch is a failure: the whole overlay frame is dropped rather than drawing a truncated UI, and the
+    // failure is logged instead of being silently dropped
+    if (!m_overlayBatch.AcceptedAll()) {
+        LogError("Overlay GPU batch rejected (instances=%zu); overlay frame dropped",
+                 m_overlayBatch.Instances().size());
         return res;
     }
     if (!res.keepOpen) return res;
 
-    if (m_gpuOverlayActive) {
-        if (m_gpuStagingMode) {
-            // 异步双缓冲 Staging 回读：先发起本帧拷贝，再无阻塞读取上一帧的 Staging 纹理，避免在 Linux/Proton 下阻塞主线程
-            // Async double-buffered staging readback: queue this frame's copy, then non-blockingly map the previous staging slot to avoid stalling on Linux/Proton
-            const std::size_t writeIdx = m_gpuStagingIndex;
-            const std::size_t readIdx = 1u - writeIdx;
-            m_gpuD3d11Ctx->CopyResource(m_gpuStagingTex[writeIdx], m_gpuD3d11Tex);
-            m_gpuStagingPending[writeIdx] = true;
-            m_gpuStagingIndex = readIdx;
-            if (m_gpuStagingPending[readIdx]) {
-                D3D11_MAPPED_SUBRESOURCE mapped{};
-                const HRESULT mapHr = m_gpuD3d11Ctx->Map(m_gpuStagingTex[readIdx], 0, D3D11_MAP_READ,
-                                                         D3D11_MAP_FLAG_DO_NOT_WAIT, &mapped);
-                if (SUCCEEDED(mapHr) && mapped.pData) {
-                    const std::size_t rowBytes = static_cast<std::size_t>(m_width) * 4u;
-                    CopyImageRows(m_gpuStagingPixels.data(), rowBytes,
-                                  static_cast<const std::uint8_t*>(mapped.pData), mapped.RowPitch,
-                                  rowBytes, m_height);
-                    m_gpuD3d11Ctx->Unmap(m_gpuStagingTex[readIdx], 0);
-                    m_gpuStagingPending[readIdx] = false;
-                    ++m_uploadGeneration;
-                }
-            }
-        } else if (m_isD3D12) {
-            if (m_gpuContext4 && m_gpuFence11) {
-                m_gpuWriteDone = ++m_gpuFenceValue;
-                if (FAILED(m_gpuContext4->Signal(m_gpuFence11, m_gpuWriteDone))) {
-                    m_gpuSubmitFailed.store(true, std::memory_order_release);
-                    return res;
-                }
-            }
-            m_gpuD3d11Ctx->Flush();
-        }
-    }
-
+    // 批次交给呈现线程提交；代次递增让"同一帧重复提交到同一后缓冲"可被识别
+    // The batch is handed to the present thread; the bumped generation lets a repeated submit of one frame onto
+    // one back buffer be recognized
+    m_overlayBatchPending = true;
+    ++m_overlayBatchGeneration;
     res.submitted = true;
     return res;
 }
 
-// 将已绘制的共享叠加层纹理合成到指定交换链后缓冲（仅执行轻量 D3D12 或 D3D11 合成提交）
-// Composite the already-rendered shared overlay texture onto the target swap chain's back buffer (lightweight D3D12 or D3D11 composite submit only)
+// 把当前待提交的叠加层批次合成到指定交换链后缓冲（仅执行轻量 D3D12 或 D3D11 原生提交）
+// Composite the pending overlay batch onto the target swap chain's back buffer (lightweight native D3D12 or D3D11 submit only)
 PresentBackend::FrameResult PresentBackend::SubmitPreparedOverlay(
     IDXGISwapChain* swapChain, ID3D12CommandQueue* perFrameQueue) {
     FrameResult res{};
@@ -1245,8 +1176,40 @@ PresentBackend::FrameResult PresentBackend::SubmitPreparedOverlay(
     if (ModRegistry::Instance().HasPresentLayers())
         ModRegistry::Instance().RenderPresentLayers({sizeof(CrimsonPresentFrame), 0, swapChain,
             perFrameQueue ? perFrameQueue : m_d3d12Queue});
-    if (!m_gpuOverlayActive || (m_gpuStagingMode && m_gpuStagingPixels.empty())) return res;
-    res.submitted = m_isD3D12 ? SubmitD3D12(swapChain, perFrameQueue) : SubmitD3D11(swapChain);
+    // 没有待提交的批次（本帧未录制，或录制失败、菜单已关闭）就什么都不画：叠加层不再有可复用的纹理来源。
+    // Nothing is drawn while no batch is pending (this frame recorded nothing, the record failed, or the menu is
+    // closed): the overlay has no reusable texture source any more.
+    if (!m_overlayBatchPending) return res;
+
+    // 同一帧重复提交保护：同一个后缓冲上只画一次同一代次的批次，否则预乘 alpha 会被叠加两次；
+    // 新的一帧带来新代次，因此真实帧与插帧仍各自画上同一份内容。
+    // Repeated-submit guard: one generation of the batch is drawn once per back buffer, otherwise premultiplied alpha
+    // is applied twice; a new frame carries a new generation, so real and generated frames each still get the content.
+    IDXGISwapChain3* swapChain3 = nullptr;
+    const bool haveIndex =
+        SUCCEEDED(swapChain->QueryInterface(__uuidof(IDXGISwapChain3), reinterpret_cast<void**>(&swapChain3))) &&
+        swapChain3 != nullptr;
+    UINT bbIndex = 0;
+    if (haveIndex) {
+        bbIndex = swapChain3->GetCurrentBackBufferIndex();
+        swapChain3->Release();
+    }
+    const std::uintptr_t chainToken = CanonicalComIdentityToken(swapChain);
+    if (haveIndex && chainToken == m_overlayDrawnChain && bbIndex == m_overlayDrawnIndex &&
+        m_overlayDrawnGeneration == m_overlayBatchGeneration) {
+        // 该后缓冲上已经有本帧的叠加层，无需重复绘制
+        // That back buffer already carries this frame's overlay, so nothing is drawn again
+        res.submitted = true;
+        return res;
+    }
+
+    res.submitted = m_isD3D12 ? SubmitD3D12(swapChain, perFrameQueue, &m_overlayBatch)
+                             : SubmitD3D11(swapChain, &m_overlayBatch);
+    if (res.submitted) {
+        m_overlayDrawnChain = chainToken;
+        m_overlayDrawnIndex = bbIndex;
+        m_overlayDrawnGeneration = m_overlayBatchGeneration;
+    }
     return res;
 }
 
@@ -1318,7 +1281,24 @@ PresentBackend::FrameResult PresentBackend::RenderAndSubmit(
         return res;
     }
 
-    res.submitted = m_isD3D12 ? SubmitD3D12(swapChain, perFrameQueue) : SubmitD3D11(swapChain);
+    // 叠加层内容就在刚录制好的批次里，原生绘制路径直接提交它（不再有可合成的叠加层纹理）
+    // The overlay content lives in the batch that was just recorded, so the native draw path submits it
+    // (there is no longer an overlay texture to composite)
+    res.submitted = m_isD3D12 ? SubmitD3D12(swapChain, perFrameQueue, &m_overlayBatch)
+                             : SubmitD3D11(swapChain, &m_overlayBatch);
+    if (res.submitted) {
+        // 记录本次提交的后缓冲，避免同一帧被重复画到同一图像上
+        // Record the back buffer of this submit so one frame is never drawn onto one image twice
+        IDXGISwapChain3* swapChain3 = nullptr;
+        m_overlayDrawnChain = CanonicalComIdentityToken(swapChain);
+        m_overlayDrawnIndex = 0;
+        if (SUCCEEDED(swapChain->QueryInterface(__uuidof(IDXGISwapChain3), reinterpret_cast<void**>(&swapChain3))) &&
+            swapChain3) {
+            m_overlayDrawnIndex = swapChain3->GetCurrentBackBufferIndex();
+            swapChain3->Release();
+        }
+        m_overlayDrawnGeneration = m_overlayBatchGeneration;
+    }
     return res;
 }
 
