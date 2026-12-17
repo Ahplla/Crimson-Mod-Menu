@@ -397,6 +397,7 @@ class DrawList {
     // The batch copies and owns mesh vertices and indices; texture pixels remain borrowed until synchronous submission ends.
     std::deque<std::vector<CrimsonDrawMeshVertex>> meshVertices_;
     std::deque<std::vector<uint32_t>> meshIndices_;
+    std::deque<std::vector<CrimsonPathPoint>> clipPaths_;
     // 图层与绘制参数的所有权：指针随命令一起提交，因此批次的副本要覆盖到提交返回为止。
     // Ownership of layer and paint data: pointers travel with the command, so the batch copy lives until the
     // submission returns.
@@ -695,16 +696,91 @@ public:
     // This DrawList overload submits untextured triangles as polygon fills; the BGRA pixel overload submits GPU CRIMSON_DRAW_MESH.
     // CPU Surface::Mesh 是独立的软件栅格器，不是 DrawList GPU 网格重载的实现路径。
     // CPU Surface::Mesh is a separate software rasterizer, not the implementation path for the DrawList GPU mesh overload.
+    // 网格：逐顶点 UV 的三角形走 GPU 实例批次（CRIMSON_DRAW_MESH），比逐三角形填充少一次三角化。
+    // Mesh: triangles with per-vertex UV go to the GPU instance batch as CRIMSON_DRAW_MESH, saving the per-triangle
+    // fill triangulation.
+    // 不支持该类型的宿主整批返回 0，调用方据此回退到 Surface::Mesh 的 CPU 栅格化。
+    // A host without the kind rejects the whole batch, which tells the caller to fall back to Surface::Mesh.
     bool Mesh(const Vertex* vertices, size_t count, const uint32_t* indices, size_t indexCount, Paint paint) {
-        if (!vertices || !indices || indexCount < 3 || indexCount % 3) return false;
-        for (size_t i = 0; i < indexCount; ++i)
-            if (indices[i] >= count) return false;
-        for (size_t i = 0; i < indexCount; i += 3) {
-            const Point triangle[3] = {vertices[indices[i]].position, vertices[indices[i + 1]].position,
-                                       vertices[indices[i + 2]].position};
-            PaintPolygon(triangle, 3, paint);
+        if (!vertices || !indices || count == 0 || indexCount < 3 || indexCount % 3) return false;
+        meshIndices_.emplace_back(indices, indices + indexCount);
+        auto& meshIndices = meshIndices_.back();
+        std::vector<CrimsonDrawMeshVertex> converted;
+        converted.reserve(count);
+        for (size_t i = 0; i < count; ++i) {
+            CrimsonDrawMeshVertex v{};
+            v.x = vertices[i].position.x;
+            v.y = vertices[i].position.y;
+            v.color = vertices[i].color;
+            v.u = vertices[i].uv.x;
+            v.v = vertices[i].uv.y;
+            converted.push_back(v);
         }
+        meshVertices_.push_back(std::move(converted));
+        auto& mesh = meshVertices_.back();
+        auto& c = commands_.emplace_back();
+        c.kind = CRIMSON_DRAW_MESH;
+        // 包围框只描述顶点范围，供裁剪与诊断使用。
+        // The bounding box only describes the vertex extent, for clipping and diagnostics.
+        float left = mesh[0].x, top = mesh[0].y, right = mesh[0].x, bottom = mesh[0].y;
+        for (const auto& v : mesh) {
+            left = (std::min)(left, v.x);
+            top = (std::min)(top, v.y);
+            right = (std::max)(right, v.x);
+            bottom = (std::max)(bottom, v.y);
+        }
+        c.left = left;
+        c.top = top;
+        c.right = right;
+        c.bottom = bottom;
+        c.color = paint.color;
+        c.mesh_vertices = mesh.data();
+        c.mesh_vertex_count = static_cast<uint32_t>(mesh.size());
+        c.mesh_indices = meshIndices.data();
+        c.mesh_index_count = static_cast<uint32_t>(meshIndices.size());
         return true;
+    }
+    // 圆角图像：用闭合多边形裁剪作用域把图像裁成圆角，因此圆角在光栅化处生效而不是贴一张蒙版。
+    // Rounded image: a closed polygon clip scope rounds the image where the quad is rasterised instead of
+    // compositing a mask texture.
+    // 宿主不支持多边形裁剪时整批返回 0，调用方改用 Image 或预先圆角化像素。
+    // A host without polygon clipping rejects the batch, so the caller uses Image or pre-rounded pixels.
+    void ImageRounded(Point a, Point b, const Surface& image, float radius,
+                      CrimsonColorRGBA tint = CrimsonColorRGBA{0, 0, 0, 0}) {
+        if (radius <= 0.0f) {
+            Image(a, b, image, a, b, tint);
+            return;
+        }
+        clipPaths_.push_back(RoundedRectOutline(a, b, radius));
+        auto& outline = clipPaths_.back();
+        auto& clip = commands_.emplace_back();
+        clip.kind = CRIMSON_DRAW_STATE_CLIP_PATH;
+        clip.left = a.x; clip.top = a.y; clip.right = b.x; clip.bottom = b.y;
+        clip.path_points = outline.data();
+        clip.path_point_count = static_cast<uint32_t>(outline.size());
+        Image(a, b, image, a, b, tint);
+        commands_.emplace_back().kind = CRIMSON_DRAW_STATE_POP;
+    }
+    // 圆角矩形轮廓：四条边加四段四分之一圆，圆角半径收窄到短边的一半。
+    // Rounded-rectangle outline: four edges plus four quarter circles, with the radius clamped to half the short
+    // side.
+    static std::vector<CrimsonPathPoint> RoundedRectOutline(Point a, Point b, float radius) {
+        const float limit = 0.5f * (std::min)(std::fabs(b.x - a.x), std::fabs(b.y - a.y));
+        const float r = (std::max)(0.0f, (std::min)(radius, limit));
+        std::vector<CrimsonPathPoint> points;
+        const float quarter = 1.5707963268f;
+        const int steps = 6;
+        const auto arc = [&](float cx, float cy, float start) {
+            for (int i = 0; i <= steps; ++i) {
+                const float t = start + quarter * static_cast<float>(i) / static_cast<float>(steps);
+                points.push_back({cx + r * std::cos(t), cy + r * std::sin(t)});
+            }
+        };
+        arc(b.x - r, a.y + r, -quarter);
+        arc(b.x - r, b.y - r, 0.0f);
+        arc(a.x + r, b.y - r, quarter);
+        arc(a.x + r, a.y + r, 2.0f * quarter);
+        return points;
     }
     // 记录带 BGRA 纹理的网格；几何数组会复制，像素缓冲区须保持有效到 Flush 返回。
     // Record a textured BGRA mesh; geometry arrays are copied, and the pixel buffer must stay valid until Flush returns.
