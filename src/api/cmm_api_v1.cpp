@@ -28,14 +28,20 @@
 #include "bridge/cmm_i18n.h"
 #include <cstring>
 #include <algorithm>
+#include <mutex>
+#include <unordered_map>
 #include "audio/cmm_ui_audio.h"
 
 #ifdef CMM_UNIT_TESTS
 namespace cmm::api {
-// 仅单元测试：被拒绝的游戏画面声明次数，以及那一行日志是否已经发出。
-// Unit tests only: how many game-frame declarations were refused, and whether the one log line went out.
+// 仅单元测试：被拒绝的游戏画面声明次数、那一行日志的发出次数与状态，以及可注入的后端。
+// Unit tests only: how many game-frame declarations were refused, how often the one log line went out and
+// whether it did, plus an injectable backend.
 std::atomic<unsigned> gameFrameRefusals{0};
+std::atomic<unsigned> gameFrameLogEntries{0};
 std::atomic<bool> gameFrameRefusalLogged{false};
+std::atomic<bool> gameFrameLogEmitted{false};
+std::atomic<int> gameFrameBackendOverride{-1};
 } // namespace cmm::api
 #endif
 
@@ -539,10 +545,15 @@ bool ValidLayerBegin(const CrimsonDrawCommand& c) {
             !std::isfinite(filter.amount) || filter.amount < 0.0f || filter.amount > 1.0f) return false;
         for (float value : filter.matrix) if (!std::isfinite(value)) return false;
     }
-    // 声明了游戏画面而宿主后端给不出时整批拒绝，调用方据此使用兜底内容。
-    // The layer declares the game frame and this backend cannot provide one: refuse the batch so the
-    // caller falls back to its own content.
-    if (layer->filter_count || layer->include_game_frame) return false;
+    // 游戏画面：当前没有任何后端把交换链拷贝接进图层采样器，因此声明了它一律拒绝整批，
+    // 调用方据此改用兜底内容，而不是拿到一张空白的底。
+    // Game frame: no backend connects the swap-chain copy to the layer sampler yet, so declaring it rejects the
+    // whole batch and the caller falls back instead of receiving a blank backdrop.
+    if (layer->include_game_frame) return false;
+    // 滤镜：D3D11 已实现两趟模糊、投影与色彩矩阵，D3D12 尚未接入；不支持的后端按不带滤镜的方式
+    // 绘制并只记录一次，因此这里不再拒绝整批。
+    // Filters: D3D11 runs the two-pass blur, shadow and colour matrix while D3D12 is not wired yet; an
+    // unsupporting backend draws the layer without them and logs once, so the batch is not refused here.
     return StateLayerDepth() < static_cast<int>(CRIMSON_MAX_LAYER_DEPTH);
 }
 
@@ -635,6 +646,88 @@ void cmm::api::EndDrawState() {
 
 namespace {
 
+// 常驻图像注册表：登记时复制一次像素，之后每帧只按标识取用，因此行材质之类的反复绘制不会重传。
+// The resident image registry copies pixels once at registration and later looks them up by identity only, so
+// repeatedly drawn artwork such as row materials never travels again.
+// 位图在首次绘制时创建并保留：位图身份进程内唯一且 revision 不变，图集据此不再重复上传。
+// The bitmap is created on the first draw and kept: its identity is process-wide unique and its revision stays
+// put, which is what keeps the atlas from re-uploading it.
+struct ResidentImageEntry {
+    std::vector<std::uint8_t> pixels;
+    unsigned width = 0;
+    unsigned height = 0;
+    Microsoft::WRL::ComPtr<cmm::gfx::Bitmap> bitmap;
+};
+
+// 一个模组每帧只需几条命令，但每帧重新登记会耗尽内存，因此给注册表一个明确上限。
+// A mod needs only a handful of commands per frame, while registering every frame would exhaust memory, so the
+// registry has an explicit ceiling.
+constexpr std::size_t kMaxResidentImages = 4096;
+
+std::mutex residentImageMutex;
+std::unordered_map<std::uint64_t, ResidentImageEntry> residentImages;
+std::uint64_t nextResidentImageId = 1;
+
+bool ResidentImageSize(std::uint64_t id, unsigned* width, unsigned* height) {
+    std::lock_guard<std::mutex> lock(residentImageMutex);
+    const auto found = residentImages.find(id);
+    if (found == residentImages.end()) return false;
+    if (width) *width = found->second.width;
+    if (height) *height = found->second.height;
+    return true;
+}
+
+Microsoft::WRL::ComPtr<cmm::gfx::Bitmap> ResidentBitmap(std::uint64_t id, cmm::gfx::Surface* target) {
+    if (!id || !target) return nullptr;
+    std::lock_guard<std::mutex> lock(residentImageMutex);
+    const auto found = residentImages.find(id);
+    if (found == residentImages.end()) return nullptr;
+    auto& entry = found->second;
+    if (!entry.bitmap &&
+        !target->CreateBitmapFromPixels(entry.pixels.data(), entry.width, entry.height, entry.width * 4u,
+                                        &entry.bitmap)) return nullptr;
+    return entry.bitmap;
+}
+
+// 登记一张常驻图像；像素被复制，调用方可以在返回后释放自己的缓冲区。
+// Register a resident image; the pixels are copied, so the caller may free its buffer once it returns.
+std::uint64_t CreateImage(const std::uint8_t* pixels, std::uint32_t width, std::uint32_t height,
+                          std::uint32_t stride, std::uint32_t byte_count) {
+    return cmm::api::Guarded<std::uint64_t>("CreateImage", 0, [&]() -> std::uint64_t {
+        // 行跨距与字节数必须自洽，否则复制会读到调用方缓冲区之外。
+        // The row pitch and the byte count must agree, or the copy would read past the caller's buffer.
+        if (!pixels || !width || !height) return 0;
+        if (std::uint64_t(width) * 4u > stride || std::uint64_t(stride) * height > byte_count) return 0;
+        ResidentImageEntry entry;
+        entry.width = width;
+        entry.height = height;
+        entry.pixels.resize(std::size_t(width) * height * 4u);
+        for (unsigned y = 0; y < height; ++y)
+            std::memcpy(entry.pixels.data() + std::size_t(y) * width * 4u, pixels + std::size_t(y) * stride,
+                        std::size_t(width) * 4u);
+        std::lock_guard<std::mutex> lock(residentImageMutex);
+        if (residentImages.size() >= kMaxResidentImages) {
+            StateLogOnce("create_image refused: resident image limit reached; reuse identities instead of "
+                         "registering every frame");
+            return 0;
+        }
+        const std::uint64_t id = nextResidentImageId++;
+        if (!residentImages.emplace(id, std::move(entry)).second) return 0;
+        return id;
+    });
+}
+
+// 释放常驻图像；未知或已释放的标识被忽略，因此重复释放不会破坏其他模组的图像。
+// Release a resident image; an unknown or already released identity is ignored, so a double release cannot
+// destroy another mod's image.
+void DestroyImage(std::uint64_t image_id) {
+    cmm::api::GuardedVoid("DestroyImage", [&]() {
+        if (!image_id) return;
+        std::lock_guard<std::mutex> lock(residentImageMutex);
+        residentImages.erase(image_id);
+    });
+}
+
 int SubmitDrawCommands(const CrimsonDrawCommand* commands, uint32_t count) {
     auto* target = static_cast<cmm::gfx::Surface*>(cmm::api::drawTarget);
     const auto sink = cmm::api::drawSink;
@@ -664,6 +757,17 @@ int SubmitDrawCommands(const CrimsonDrawCommand* commands, uint32_t count) {
             if (c.source_right > c.source_left || c.source_bottom > c.source_top) {
                 if (c.source_left < 0.0f || c.source_top < 0.0f || c.source_right > float(c.pixel_width) ||
                     c.source_bottom > float(c.pixel_height)) return 0;
+            }
+        }
+        if (c.kind == CRIMSON_DRAW_IMAGE) {
+            // 常驻图像：标识必须在册，源矩形必须落在图内，不透明度必须有限且收敛。
+            // A resident image needs a registered identity, a source box inside the image and a finite opacity.
+            unsigned width = 0, height = 0;
+            if (!ResidentImageSize(c.image_id, &width, &height)) return 0;
+            if (!std::isfinite(c.image_opacity) || c.image_opacity < 0.0f || c.image_opacity > 1.0f) return 0;
+            if (c.source_right > c.source_left || c.source_bottom > c.source_top) {
+                if (c.source_left < 0.0f || c.source_top < 0.0f || c.source_right > float(width) ||
+                    c.source_bottom > float(height)) return 0;
             }
         }
         if (c.kind == CRIMSON_DRAW_MESH) {
@@ -835,6 +939,35 @@ int SubmitDrawCommands(const CrimsonDrawCommand* commands, uint32_t count) {
             if (c.tint.a) {
                 const auto tint = cmm::gfx::MakeColor(c.tint.r / 255.f, c.tint.g / 255.f, c.tint.b / 255.f,
                                                       c.tint.a / 255.f);
+                target->FillBitmap(bitmap.Get(), rect, source, tint);
+            } else if (cropped) {
+                target->DrawBitmap(bitmap.Get(), rect, source);
+            } else {
+                target->DrawBitmap(bitmap.Get(), rect);
+            }
+            continue;
+        }
+        if (c.kind == CRIMSON_DRAW_IMAGE) {
+            // 常驻图像按标识取用：位图在首次绘制时创建并保留，之后每帧没有像素上传。
+            // Resident images are taken by identity: the bitmap is created on the first draw and kept, so later
+            // frames upload nothing.
+            Microsoft::WRL::ComPtr<cmm::gfx::Bitmap> bitmap = ResidentBitmap(c.image_id, target);
+            if (!bitmap) {
+                StateLogOnce("CRIMSON_DRAW_IMAGE was refused: the identity is unknown on this target; fall back to "
+                             "CRIMSON_DRAW_BGRA or re-register with create_image");
+                return 0;
+            }
+            const bool cropped = c.source_right > c.source_left && c.source_bottom > c.source_top;
+            const auto source = cropped
+                ? cmm::gfx::MakeRect(c.source_left, c.source_top, c.source_right, c.source_bottom)
+                : cmm::gfx::MakeRect(0.0f, 0.0f, float(bitmap->GetWidth()), float(bitmap->GetHeight()));
+            // tint.a 为零表示不着色；不透明度来自 image_opacity，并乘进着色 alpha。
+            // A zero tint.a means no tint; the opacity comes from image_opacity and multiplies into the tint alpha.
+            const float alpha = (c.tint.a ? c.tint.a / 255.0f : 1.0f) * std::clamp(c.image_opacity, 0.0f, 1.0f);
+            if (c.tint.a || alpha < 1.0f) {
+                const auto tint = cmm::gfx::MakeColor(c.tint.a ? c.tint.r / 255.0f : 1.0f,
+                                                      c.tint.a ? c.tint.g / 255.0f : 1.0f,
+                                                      c.tint.a ? c.tint.b / 255.0f : 1.0f, alpha);
                 target->FillBitmap(bitmap.Get(), rect, source, tint);
             } else if (cropped) {
                 target->DrawBitmap(bitmap.Get(), rect, source);
@@ -1281,6 +1414,8 @@ const CrimsonModMenuApiV1 kApiV1 = {
         });
     },
     &MeasureText,
+    &CreateImage,
+    &DestroyImage,
 };
 }
 

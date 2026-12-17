@@ -385,6 +385,50 @@ struct LayerFallback {
     explicit LayerFallback(CrimsonColorRGBA value) : color(value) {}
 };
 
+// 常驻图像：构造时登记，析构或 Release 时释放，因此一帧里反复绘制只上传一次像素。
+// A resident image registers on construction and releases on destruction or Release, so repeated draws in one frame
+// upload pixels once.
+// 与 DrawList::Image 的原始像素重载相比，这个包装不会每帧重传，行材质等反复绘制的图像应当用它。
+// Unlike the raw-pixel Image overload, this wrapper never re-uploads, which is what repeatedly drawn artwork such
+// as row materials needs.
+class ResidentImage {
+public:
+    ResidentImage() = default;
+    ResidentImage(const CrimsonModMenuApiV1& api, const std::uint8_t* pixels, uint32_t width, uint32_t height,
+                  uint32_t stride, uint32_t byte_count) : api_(&api) {
+        if (pixels && width && height && stride >= width * 4u && std::uint64_t(stride) * height <= byte_count)
+            id_ = CRIMSON_API_HAS(api, create_image) ? api.create_image(pixels, width, height, stride, byte_count) : 0;
+    }
+    ResidentImage(ResidentImage&& other) noexcept : api_(other.api_), id_(other.id_) {
+        other.api_ = nullptr;
+        other.id_ = 0;
+    }
+    ResidentImage& operator=(ResidentImage&& other) noexcept {
+        if (this != &other) {
+            Release();
+            api_ = other.api_;
+            id_ = other.id_;
+            other.api_ = nullptr;
+            other.id_ = 0;
+        }
+        return *this;
+    }
+    ResidentImage(const ResidentImage&) = delete;
+    ResidentImage& operator=(const ResidentImage&) = delete;
+    ~ResidentImage() { Release(); }
+    // 提前释放；重复调用无副作用，析构时不会二次释放。
+    // Release early; a repeated call has no effect and destruction will not release twice.
+    void Release() {
+        if (api_ && id_ && CRIMSON_API_HAS(*api_, destroy_image)) api_->destroy_image(id_);
+        id_ = 0;
+    }
+    bool Valid() const { return id_ != 0; }
+    std::uint64_t Id() const { return id_; }
+private:
+    const CrimsonModMenuApiV1* api_ = nullptr;
+    std::uint64_t id_ = 0;
+};
+
 class PathBuilder;
 
 class DrawList {
@@ -824,6 +868,23 @@ public:
     // 带源矩形与乘算色的图像：源矩形退化时取整张图，tint.a 为零表示不着色。
     // An image with a source box and a multiply tint: a degenerate box takes the whole image and a zero tint.a
     // means no tinting.
+    // 常驻图像绘制：只按标识取图，每帧不再上传像素。
+    // Draw a resident image by identity alone, so no pixels travel each frame.
+    void Image(Point a, Point b, const ResidentImage& image, Point source0, Point source1,
+               CrimsonColorRGBA tint = CrimsonColorRGBA{0, 0, 0, 0}, float opacity = 1.0f) {
+        if (!image.Valid()) return;
+        auto& c = Add(CRIMSON_DRAW_IMAGE, a, b);
+        c.image_id = image.Id();
+        c.image_opacity = opacity;
+        c.source_left = source0.x;
+        c.source_top = source0.y;
+        c.source_right = source1.x;
+        c.source_bottom = source1.y;
+        c.tint = tint;
+    }
+    void Image(Point a, Point b, const ResidentImage& image) {
+        Image(a, b, image, a, b);
+    }
     void Image(Point a, Point b, const Surface& image, Point source0, Point source1,
                CrimsonColorRGBA tint = CrimsonColorRGBA{0, 0, 0, 0}) {
         CrimsonDrawCommand c = image.Image(a.x, a.y, b.x - a.x, b.y - a.y);
@@ -1876,8 +1937,10 @@ inline bool LoadApi(CrimsonModMenuApiV1& out, HMODULE host = detail::HostModule(
     CMM_REQUIRE_ADVERTISED(get_font_info);
     CMM_REQUIRE_ADVERTISED(set_draw_layer);
     CMM_REQUIRE_ADVERTISED(measure_text);
+    CMM_REQUIRE_ADVERTISED(create_image);
+    CMM_REQUIRE_ADVERTISED(destroy_image);
 #undef CMM_REQUIRE_ADVERTISED
-    static_assert(offsetof(CrimsonModMenuApiV1, measure_text) + sizeof(api.measure_text) == sizeof(api),
+    static_assert(offsetof(CrimsonModMenuApiV1, destroy_image) + sizeof(api.destroy_image) == sizeof(api),
                   "Update LoadApi validation when extending CrimsonModMenuApiV1");
     std::memset(reinterpret_cast<unsigned char*>(&api)+api.struct_size,0,sizeof(api)-api.struct_size);
     out = api;
@@ -2022,6 +2085,13 @@ public:
         if (!out) return false;
         out->struct_size = sizeof(CrimsonTextMetrics);
         return CRIMSON_API_HAS(api_, measure_text) && api_.measure_text(nullptr, wide, params, max_width, max_height, out);
+    }
+
+    // 用已连接的宿主表登记常驻图像；对象析构时自动释放。
+    // Register a resident image through the connected host table; the object releases it on destruction.
+    ResidentImage CreateImage(const std::uint8_t* pixels, uint32_t width, uint32_t height, uint32_t stride,
+                              uint32_t byte_count) const {
+        return ResidentImage(api_, pixels, width, height, stride, byte_count);
     }
 
     bool SetLayer(const char* mod, const char* id, const CrimsonDrawLayer& layer) const {
