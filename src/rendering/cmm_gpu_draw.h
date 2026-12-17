@@ -62,17 +62,21 @@ class GpuDrawBatch {
 public:
     static constexpr unsigned AtlasWidth = 2048;
     static constexpr unsigned AtlasHeight = 2048;
-    // 界面位图独立于字形图集常驻，跨帧不重传。容量维持 2048x2048（16MB）：需求侧修复（子区域裁剪登记替代
-    // 整图驻留、动画高光稳定标识）后实测最大需求仅 2.81MB（生产 visuals 页），夹具设置页 17.23MB 降至
-    // 1.35MB，动画高光每扫掠 12 个新标识降至全程 1 个，16MB 相对实测峰值约 5.7 倍余量，32MB 无实测依据。
-    // UI bitmaps live in their own resident atlas so they are not re-uploaded per frame. Capacity stays
-    // 2048x2048 (16MB): after the demand-side fixes (per-sub-rect crop registration instead of whole-atlas
-    // residency, stable identity for animated glows) the maximum measured demand is 2.81MB (production
-    // visuals page), the fixture settings page dropped 17.23MB -> 1.35MB, and the animated highlight went
-    // from 12 new identities per sweep to 1 total; 16MB is ~5.7x the measured peak, so 32MB has no
-    // measured justification (owner decision, see session report).
+    // 界面位图独立于字形图集常驻，跨帧不重传。容量 2048x4096（32MB，owner 据隔离场景实测决定）：
+    // 页面渲染实测需求峰值 2.81MB，但隔离场景（TestControlRefinements）实测需求 12.41MB、货架峰值
+    // 1777/2048 行，16MB 下确有图像因放不下被跳过（实例缺失）；keyguide 轮转场景累计需求达 28.22MB。
+    // 瓶颈是货架行数与纵向装包而非原始字节，加倍高度直接对应。需求侧修复仍有效：整图驻留改子区域裁剪
+    // （夹具设置页 17.23MB→1.35MB）、动画高光稳定标识（每扫掠 12 个新标识→全程 1 个）。
+    // UI bitmaps live in their own resident atlas so they are not re-uploaded per frame. Capacity
+    // 2048x4096 (32MB, owner decision from isolated-scenario measurements): page renders peak at 2.81MB,
+    // but an isolated scenario (TestControlRefinements) measured 12.41MB demand with shelf peak 1777/2048
+    // rows and images actually skipped at 16MB (missing instances); the keyguide rotation scenario
+    // accumulates 28.22MB. The binding constraint is shelf rows and vertical packing, not raw bytes, so
+    // doubling height addresses it directly. The demand-side fixes still hold: per-sub-rect crops instead
+    // of whole-atlas residency (fixture settings 17.23MB -> 1.35MB) and stable identity for animated
+    // glows (12 new identities per sweep -> 1 total).
     static constexpr unsigned UiAtlasWidth = 2048;
-    static constexpr unsigned UiAtlasHeight = 2048;
+    static constexpr unsigned UiAtlasHeight = 4096;
     static constexpr unsigned MaxInstances = 131072;
     static constexpr unsigned MaxClipPathVertices = CRIMSON_DRAW_MAX_COMMANDS * CRIMSON_DRAW_MAX_CLIP_PATH_POINTS;
     // 内部路径点数上限：批次与绘制目标共用这一个数，高于 ABI 的 CRIMSON_DRAW_MAX_PATH_POINTS(1024)。

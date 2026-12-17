@@ -554,38 +554,150 @@ int TestNativeKeyguideAndTabs() {
                 }
             }
         }
-        if (before != after) {
-            // 打印第一处像素差异，失败无需重建即可定位是边缘舍入还是整块陈旧纹理。
-            // Print the first differing byte so a failure localises edge rounding versus a stale cache without a rebuild.
-            for (size_t i = 0; i < before.size() && i < after.size(); ++i)
-                if (before[i] != after[i]) {
-                    std::printf("[KEYGUIDE] surface=%d first diff byte=%zu pixel=%zu channel=%zu before=%u after=%u\n",
-                                static_cast<int>(surface), i, i / 4, i % 4, before[i], after[i]);
-                    break;
-                }
-            // 同时比较两次绘制记录的实例：实例完全相同则差异来自光栅化采样，实例如不同则来自录制或图集重排。
-            // Also compare the recorded instances of both draws: identical instances mean the pixel difference
-            // comes from rasterization sampling, differing ones from recording or atlas repacking.
-            const bool sameInstances = beforeInstances.size() == afterInstances.size() &&
-                (beforeInstances.empty() || std::memcmp(beforeInstances.data(), afterInstances.data(),
-                                                        beforeInstances.size() * sizeof(beforeInstances[0])) == 0);
-            std::printf("[KEYGUIDE] surface=%d instances before=%zu after=%zu identical=%d\n",
-                        static_cast<int>(surface), beforeInstances.size(), afterInstances.size(), sameInstances ? 1 : 0);
-            const size_t n = (std::min)(beforeInstances.size(), afterInstances.size());
-            for (size_t i = 0; i < n; ++i) {
-                const auto& a = beforeInstances[i];
-                const auto& b = afterInstances[i];
-                if (std::memcmp(&a, &b, sizeof(a)) == 0) continue;
-                std::printf("[KEYGUIDE] first instance diff index=%zu before bounds=%g,%g,%g,%g tex=%g,%g color=%g,%g,%g,%g\n",
-                            i, a.bounds[0], a.bounds[1], a.bounds[2], a.bounds[3], a.texture[0], a.texture[1],
-                            a.color[0], a.color[1], a.color[2], a.color[3]);
-                std::printf("[KEYGUIDE] first instance diff index=%zu after  bounds=%g,%g,%g,%g tex=%g,%g color=%g,%g,%g,%g\n",
-                            i, b.bounds[0], b.bounds[1], b.bounds[2], b.bounds[3], b.texture[0], b.texture[1],
-                            b.color[0], b.color[1], b.color[2], b.color[3]);
+        // 判定（属性声明）：图集架构下缓存压力允许 surface 在图集内重定位（repack 延迟到帧边界，见
+        // LogUiAtlasFull），但不得改变渲染内容；整帧字节一致是 D2D 独占位图时代的属性，此处不适用。
+        // Decision (stated property): under the atlas architecture cache pressure MAY relocate a surface inside
+        // the atlas (repack deferred to a frame boundary, see LogUiAtlasFull) but must NOT change rendered
+        // content; whole-frame byte identity was a D2D-era dedicated-bitmap property and does not apply here.
+        // 三层断言 / three assertion layers:
+        // (1) 记录实例除 texture.xy（图集偏移）外逐字段相同——允许重定位，几何/颜色/裁剪/渐变均不变；
+        //     recorded instances field-identical except texture.xy (atlas offset) — relocation allowed;
+        // (2) 辉光目标矩形内部（侵蚀 2 设备像素，超出双线性 ±0.5 纹素的触及范围）逐字节一致——内部采样
+        //     必落在 surface 自身子矩形内，内容完好⇒采样必然相同，内部任何差异都是陈旧/错误纹素；
+        //     interior of the glow destination rect (eroded 2 device px, beyond the bilinear ±0.5-texel reach)
+        //     byte-identical — interior taps always land inside the surface's own sub-rect, so intact content
+        //     implies identical samples and any interior diff means a stale/wrong texel;
+        // (3) 整帧每通道最大差 ≤ 1 LSB——重定位不得造成可见变化（1 个量化单位是最小可表示变化）。
+        //     whole-frame max per-channel delta ≤ 1 LSB — relocation must not visibly change the frame (one
+        //     quantization unit is the smallest representable change).
+        // 若 (3) 被突破，打印的统计会显示差异是否只出现在边缘环：常驻 UI 位图按“图集边缘”钳制采样
+        // （cmm_headless_render.cpp:339-340，与 kind 3 的块内钳制 :367-371 不同），环上触点可读到重定位
+        // 后的邻居纹素——那属于产品契约问题（是否需要 gutter 或块内钳制），应回报渲染 owner，而不是静默放宽。
+        // If (3) is ever exceeded, the printed statistics show whether the diffs are confined to the boundary
+        // ring: resident UI bitmaps are sampled clamped to the ATLAS edges (cmm_headless_render.cpp:339-340,
+        // unlike kind 3's in-block clamp at :367-371), so ring taps can read post-relocation neighbour texels —
+        // that is a product-contract question (gutter or in-block clamp) for the rendering owner, and must be
+        // reported rather than silently widened.
+        bool instancesMatch = beforeInstances.size() == afterInstances.size();
+        for (size_t i = 0; instancesMatch && i < beforeInstances.size(); ++i) {
+            const auto& a = beforeInstances[i];
+            const auto& b = afterInstances[i];
+            const bool sameApartFromTex =
+                std::memcmp(a.bounds, b.bounds, sizeof(a.bounds)) == 0 &&
+                std::memcmp(a.color, b.color, sizeof(a.color)) == 0 &&
+                std::memcmp(a.params, b.params, sizeof(a.params)) == 0 &&
+                a.texture[2] == b.texture[2] && a.texture[3] == b.texture[3] &&
+                std::memcmp(a.clip, b.clip, sizeof(a.clip)) == 0 &&
+                std::memcmp(a.uvBasis, b.uvBasis, sizeof(a.uvBasis)) == 0 &&
+                std::memcmp(a.color1, b.color1, sizeof(a.color1)) == 0 &&
+                std::memcmp(a.color2, b.color2, sizeof(a.color2)) == 0 &&
+                std::memcmp(a.meshUv0, b.meshUv0, sizeof(a.meshUv0)) == 0 &&
+                std::memcmp(a.meshUv1, b.meshUv1, sizeof(a.meshUv1)) == 0 &&
+                std::memcmp(a.meshUv2, b.meshUv2, sizeof(a.meshUv2)) == 0 &&
+                std::memcmp(a.gradientBounds, b.gradientBounds, sizeof(a.gradientBounds)) == 0 &&
+                a.gradientAxis == b.gradientAxis && a.gradientTiling == b.gradientTiling &&
+                a.gradientScale == b.gradientScale && a.gradientOffset == b.gradientOffset &&
+                a.gradientEnabled == b.gradientEnabled &&
+                a.clipDescriptorCount == b.clipDescriptorCount &&
+                std::memcmp(a.clipDescriptorIndices, b.clipDescriptorIndices, sizeof(a.clipDescriptorIndices)) == 0;
+            if (!sameApartFromTex) {
+                instancesMatch = false;
+                std::printf("[KEYGUIDE] surface=%d instance=%zu differs beyond tex before bounds=%g,%g,%g,%g tex=%g,%g,%g,%g color=%g,%g,%g,%g params=%g,%g,%g,%g\n",
+                            static_cast<int>(surface), i, a.bounds[0], a.bounds[1], a.bounds[2], a.bounds[3],
+                            a.texture[0], a.texture[1], a.texture[2], a.texture[3],
+                            a.color[0], a.color[1], a.color[2], a.color[3],
+                            a.params[0], a.params[1], a.params[2], a.params[3]);
+                std::printf("[KEYGUIDE] surface=%d instance=%zu differs beyond tex after  bounds=%g,%g,%g,%g tex=%g,%g,%g,%g color=%g,%g,%g,%g params=%g,%g,%g,%g\n",
+                            static_cast<int>(surface), i, b.bounds[0], b.bounds[1], b.bounds[2], b.bounds[3],
+                            b.texture[0], b.texture[1], b.texture[2], b.texture[3],
+                            b.color[0], b.color[1], b.color[2], b.color[3],
+                            b.params[0], b.params[1], b.params[2], b.params[3]);
                 break;
             }
+            if (a.texture[0] != b.texture[0] || a.texture[1] != b.texture[1])
+                // 允许的重定位：内容完全相同，仅图集偏移变化。
+                // Allowed relocation: identical content, only the atlas offset moved.
+                std::printf("[KEYGUIDE] surface=%d instance=%zu relocated tex=%g,%g -> %g,%g (all other fields identical)\n",
+                            static_cast<int>(surface), i, a.texture[0], a.texture[1], b.texture[0], b.texture[1]);
         }
-        NATIVE_CHECK(before==after);
+        if (beforeInstances.size() != afterInstances.size())
+            std::printf("[KEYGUIDE] surface=%d instance count before=%zu after=%zu\n",
+                        static_cast<int>(surface), beforeInstances.size(), afterInstances.size());
+        NATIVE_CHECK(instancesMatch);
+        // 像素层：(2) 内部字节一致、(3) 整帧最大差 ≤ 1；同时打印差异统计（数量/最大差位置/墨迹总量），
+        // 失败无需重建即可定位。
+        // Pixel layer: (2) interior byte-identity, (3) whole-frame max delta ≤ 1; diff statistics (count /
+        // max-delta location / ink mass) are printed so a failure is diagnosable without a rebuild.
+        const cmm::gfx::Rect glowDev = beforeInstances.empty()
+            ? cmm::gfx::MakeRect(25.375f, 25.375f, 226.0f, surface == Surface::Keyguide ? 75.375f : 26.625f)
+            : cmm::gfx::MakeRect(beforeInstances[0].bounds[0], beforeInstances[0].bounds[1],
+                                 beforeInstances[0].bounds[2], beforeInstances[0].bounds[3]);
+        size_t diffPixels = 0, interiorDiffPixels = 0, maxDeltaPixel = 0;
+        int maxDelta = 0, maxDeltaChannel = 0;
+        std::uint64_t massBefore = 0, massAfter = 0;
+        for (size_t p = 0; p + 3 < before.size() && p + 3 < after.size(); p += 4) {
+            massBefore += before[p + 3];
+            massAfter += after[p + 3];
+            const size_t pixel = p / 4;
+            const float cx = float(pixel % 320) + 0.5f;
+            const float cy = float(pixel / 320) + 0.5f;
+            const bool interior = cx > glowDev.left + 2.0f && cx < glowDev.right - 2.0f &&
+                                  cy > glowDev.top + 2.0f && cy < glowDev.bottom - 2.0f;
+            bool differs = false;
+            for (int ch = 0; ch < 4; ++ch) {
+                const int delta = int(before[p + ch]) - int(after[p + ch]);
+                if (!delta) continue;
+                differs = true;
+                const int magnitude = delta < 0 ? -delta : delta;
+                if (magnitude > maxDelta) { maxDelta = magnitude; maxDeltaPixel = pixel; maxDeltaChannel = ch; }
+            }
+            if (differs) {
+                ++diffPixels;
+                if (interior) ++interiorDiffPixels;
+            }
+        }
+        if (diffPixels)
+            std::printf("[KEYGUIDE] surface=%d pixels diff=%zu interiorDiff=%zu maxDelta=%d at pixel=%zu ch=%d mass=%llu->%llu\n",
+                        static_cast<int>(surface), diffPixels, interiorDiffPixels, maxDelta, maxDeltaPixel,
+                        maxDeltaChannel, static_cast<unsigned long long>(massBefore),
+                        static_cast<unsigned long long>(massAfter));
+        NATIVE_CHECK(interiorDiffPixels == 0);
+        NATIVE_CHECK(maxDelta <= 1);
+    }
+    // 回归：小填充在裁剪内不得溢出。3px 高的位图画刷填充（128px 瓦片）只允许在填充矩形与活动裁剪的
+    // 交集内上色，同时填充矩形内必须确实被绘制（修复不得把填充画没）。对应 FillRectangleBitmap 曾把
+    // 完整瓦片矩形发射出去且丢弃裁剪的缺陷。
+    // Regression: a small fill inside a clip must not spill. A 3px-tall bitmap-brush fill (128px tiles) may
+    // only paint inside the intersection of the fill rect and the active clip, and the fill rect itself must
+    // still be painted (the fix must not erase the fill). Covers the former FillRectangleBitmap defect that
+    // emitted full tile rects and discarded the clip.
+    {
+        std::vector<BYTE> tilePixels(128 * 128 * 4, 255);
+        cmm::gfx::Bitmap* tileBitmap = nullptr;
+        NATIVE_CHECK(target->CreateBitmapFromPixels(tilePixels.data(), 128, 128, 128 * 4, &tileBitmap) && tileBitmap);
+        cmm::gfx::Brush* tileBrush = nullptr;
+        NATIVE_CHECK(target->CreateBitmapBrush(tileBitmap, &tileBrush) && tileBrush);
+        tileBrush->SetColor(cmm::gfx::MakeColor(0.0f, 0.0f, 0.0f, 1.0f));
+        const cmm::gfx::Rect fillRect{20.0f, 50.0f, 120.0f, 53.0f};
+        record.Begin();
+        target->Clear(cmm::gfx::MakeColor(0, 0, 0, 0));
+        target->PushAxisAlignedClip(cmm::gfx::Rect{10.0f, 10.0f, 310.0f, 190.0f});
+        target->FillRectangle(fillRect, tileBrush);
+        target->PopAxisAlignedClip();
+        for (const auto& inst : record.batch.Instances())
+            NATIVE_CHECK(inst.bounds[0] >= fillRect.left - 0.01f && inst.bounds[1] >= fillRect.top - 0.01f &&
+                         inst.bounds[2] <= fillRect.right + 0.01f && inst.bounds[3] <= fillRect.bottom + 0.01f);
+        std::vector<BYTE> filled(320 * 200 * 4);
+        NATIVE_CHECK(capture(filled));
+        size_t paintedInside = 0, paintedOutside = 0;
+        for (int y = 0; y < 200; ++y)
+            for (int x = 0; x < 320; ++x) {
+                if (!filled[(size_t(y) * 320 + x) * 4 + 3]) continue;
+                if (x >= 20 && x < 120 && y >= 50 && y < 53) ++paintedInside; else ++paintedOutside;
+            }
+        NATIVE_CHECK(paintedInside > 0 && paintedOutside == 0);
+        tileBrush->Release();
+        tileBitmap->Release();
     }
     const Surface kinds[]{Surface::TabFocus,Surface::TabLight,Surface::TabLine,Surface::TabHoverLine,Surface::TabFocusLine,
         Surface::ModalBackground,Surface::ModalLine,Surface::ModalLine,Surface::ModalDotsTop,Surface::ModalDotsBottom};

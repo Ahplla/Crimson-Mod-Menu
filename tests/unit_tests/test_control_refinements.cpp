@@ -12,6 +12,7 @@
 #include <cstring>
 #include <filesystem>
 #include <string>
+#include <map>
 #include <vector>
 
 namespace cmm::ui {
@@ -382,6 +383,55 @@ int TestControlRefinements() {
             std::printf("[REFINE] text region low=%zu high=%zu inset low=%g high=%g row=%g,%g,%g,%g\n",
                         lowText.size(), highText.size(), lowInset, blank.TitleTextInset(),
                         blank.bounds.left, blank.bounds.top, blank.bounds.right, blank.bounds.bottom);
+            std::printf("[REFINE] region=%g,%g,%g,%g\n",
+                        blank.bounds.left + blank.TitleTextInset(), blank.bounds.top,
+                        blank.bounds.right, (std::min)(400.0f, blank.bounds.bottom));
+            // 首个不一致实例的“差异字段名”：bounds/params/color 相同而 memcmp 不同，说明差异在尚未打印的字段。
+            // The differing FIELD NAME of the first mismatched instance: identical bounds/params/color with a
+            // memcmp difference means the difference sits in a field not printed so far.
+            const auto printFirstFieldDiff = [](const Instance& a, const Instance& b) {
+                const auto cmp4 = [](const char* name, const float* x, const float* y) {
+                    for (int k = 0; k < 4; ++k)
+                        if (x[k] != y[k]) {
+                            std::printf("[REFINE] field %s[%d] low=%.9g high=%.9g\n", name, k, x[k], y[k]);
+                            return true;
+                        }
+                    return false;
+                };
+                const auto cmp2 = [](const char* name, const float* x, const float* y) {
+                    for (int k = 0; k < 2; ++k)
+                        if (x[k] != y[k]) {
+                            std::printf("[REFINE] field %s[%d] low=%.9g high=%.9g\n", name, k, x[k], y[k]);
+                            return true;
+                        }
+                    return false;
+                };
+                if (cmp4("bounds", a.bounds, b.bounds)) return;
+                if (cmp4("color", a.color, b.color)) return;
+                if (cmp4("params", a.params, b.params)) return;
+                if (cmp4("texture", a.texture, b.texture)) return;
+                if (cmp4("clip", a.clip, b.clip)) return;
+                if (cmp4("uvBasis", a.uvBasis, b.uvBasis)) return;
+                if (cmp4("color1", a.color1, b.color1)) return;
+                if (cmp4("color2", a.color2, b.color2)) return;
+                if (cmp2("meshUv0", a.meshUv0, b.meshUv0)) return;
+                if (cmp2("meshUv1", a.meshUv1, b.meshUv1)) return;
+                if (cmp2("meshUv2", a.meshUv2, b.meshUv2)) return;
+                if (cmp4("gradientBounds", a.gradientBounds, b.gradientBounds)) return;
+                if (a.gradientAxis != b.gradientAxis) { std::printf("[REFINE] field gradientAxis low=%.9g high=%.9g\n", a.gradientAxis, b.gradientAxis); return; }
+                if (a.gradientTiling != b.gradientTiling) { std::printf("[REFINE] field gradientTiling low=%.9g high=%.9g\n", a.gradientTiling, b.gradientTiling); return; }
+                if (a.gradientScale != b.gradientScale) { std::printf("[REFINE] field gradientScale low=%.9g high=%.9g\n", a.gradientScale, b.gradientScale); return; }
+                if (a.gradientOffset != b.gradientOffset) { std::printf("[REFINE] field gradientOffset low=%.9g high=%.9g\n", a.gradientOffset, b.gradientOffset); return; }
+                if (a.gradientEnabled != b.gradientEnabled) { std::printf("[REFINE] field gradientEnabled low=%u high=%u\n", a.gradientEnabled, b.gradientEnabled); return; }
+                if (a.clipDescriptorCount != b.clipDescriptorCount) { std::printf("[REFINE] field clipDescriptorCount low=%u high=%u\n", a.clipDescriptorCount, b.clipDescriptorCount); return; }
+                for (int k = 0; k < CRIMSON_MAX_CLIP_DEPTH; ++k)
+                    if (a.clipDescriptorIndices[k] != b.clipDescriptorIndices[k]) {
+                        std::printf("[REFINE] field clipDescriptorIndices[%d] low=%u high=%u\n", k,
+                                    a.clipDescriptorIndices[k], b.clipDescriptorIndices[k]);
+                        return;
+                    }
+                std::printf("[REFINE] field <none>: memcmp differs but every field compares equal\n");
+            };
             const size_t n = (std::min)(lowText.size(), highText.size());
             for (size_t i = 0; i < n; ++i) {
                 const auto& a = lowText[i];
@@ -393,7 +443,32 @@ int TestControlRefinements() {
                 std::printf("[REFINE] text first diff index=%zu high bounds=%g,%g,%g,%g params=%g,%g,%g color=%g,%g,%g,%g\n",
                             i, b.bounds[0], b.bounds[1], b.bounds[2], b.bounds[3],
                             b.params[0], b.params[1], b.params[2], b.color[0], b.color[1], b.color[2], b.color[3]);
+                printFirstFieldDiff(a, b);
                 break;
+            }
+            // 签名（kind+bounds）多重集合差：直接点名只在一侧出现或数量不同的实例，解释实例数差。
+            // Signature (kind+bounds) multiset difference: names the instances present on only one side or with
+            // differing counts, explaining any instance-count gap.
+            const auto signature = [](const Instance& i) {
+                char buf[160];
+                std::snprintf(buf, sizeof(buf), "kind=%.9g bounds=%.9g,%.9g,%.9g,%.9g",
+                              i.params[0], i.bounds[0], i.bounds[1], i.bounds[2], i.bounds[3]);
+                return std::string(buf);
+            };
+            std::map<std::string, int> lowSig, highSig;
+            for (const auto& i : lowText) ++lowSig[signature(i)];
+            for (const auto& i : highText) ++highSig[signature(i)];
+            for (const auto& kv : highSig) {
+                const auto it = lowSig.find(kv.first);
+                const int lowN = it == lowSig.end() ? 0 : it->second;
+                if (kv.second != lowN)
+                    std::printf("[REFINE] signature count high=%d low=%d: %s\n", kv.second, lowN, kv.first.c_str());
+            }
+            for (const auto& kv : lowSig) {
+                const auto it = highSig.find(kv.first);
+                const int highN = it == highSig.end() ? 0 : it->second;
+                if (kv.second != highN)
+                    std::printf("[REFINE] signature count high=%d low=%d: %s\n", highN, kv.second, kv.first.c_str());
             }
         }
         CONTROL_CHECK(sameRecords(lowText, highText));
