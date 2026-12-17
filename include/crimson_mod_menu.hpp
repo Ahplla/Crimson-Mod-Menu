@@ -1038,8 +1038,13 @@ public:
     StateScope Layer(float opacity) { return Opacity(opacity); }
     void PopState() { commands_.emplace_back().kind = CRIMSON_DRAW_STATE_POP; }
 
-    // 自有内容图层：GPU 后端支持离屏隔离与统一透明度；滤镜及游戏画面请求在实际 GPU pass 接入前会被拒绝。
-    // Own-content layer: GPU backends support offscreen isolation and group opacity; filters and game-frame requests are rejected until their GPU passes are connected.
+    // 自有内容图层：两条路线都支持离屏隔离与统一透明度，滤镜在 D3D11 与 D3D12 上都已接入并逐像素验证；
+    // 取不到滤镜能力的后端按不带滤镜绘制（或按 fallback 跳过），畸形滤镜链整条作废且只记录一条日志。
+    // 只有游戏画面请求仍会被当前所有宿主拒绝，调用方必须检查 Flush 结果并自行绘制兜底。
+    // Own-content layer: both routes support offscreen isolation and group opacity, and the filters are connected
+    // and pixel-verified on D3D11 and D3D12 alike; a backend without filter support draws unfiltered (or skips, per
+    // the fallback) and a malformed chain is dropped whole with one logged line. Only the game-frame request is
+    // still refused by every current host, so the caller must check Flush and draw its own fallback.
     StateScope Layer(Point a, Point b, float opacity, std::initializer_list<LayerFilter> filters) {
         if (!BeginLayer(a, b, opacity, filters, nullptr, 0)) return StateScope();
         return StateScope(this, true);

@@ -1838,8 +1838,13 @@ typedef enum CrimsonDrawKind {
     // 状态：与当前裁剪相交的裁剪盒，由 CRIMSON_DRAW_STATE_POP 弹出。
     // State: a clip box intersected with the active clip, popped by CRIMSON_DRAW_STATE_POP.
     CRIMSON_DRAW_STATE_CLIP = 14,
-    // 状态：弹出最近压入的裁剪、变换或不透明度；空栈上的弹出被忽略。
-    // State: pop the innermost clip, transform or opacity; a pop on an empty stack is ignored.
+    // 状态：弹出最近压入的裁剪、变换或不透明度。空栈上的弹出按路线不同：实例批次忽略它（不产生实例，
+    // 批次照常接受）；公开提交走直通绘制目标时会预先校验整批状态栈，不匹配的弹出让整批返回 0。
+    // 所以模组不应依赖“空弹出被忽略”，两条路线对同一批命令的结果可能不同。
+    // State: pop the innermost clip, transform or opacity. An unmatched pop differs by route: the instance batch
+    // ignores it (no instance, batch still accepted), while a public submission on a direct drawing target
+    // validates the whole state stack up front and returns 0 for the batch. Mods must not rely on an empty pop
+    // being ignored, because the two routes can disagree on the same batch.
     CRIMSON_DRAW_STATE_POP = 15,
     // 状态：与当前变换复合的仿射变换，子变换先作用于几何；参数取 state[0..5]。
     // State: an affine transform composed with the active one, applying the child transform to geometry first;
@@ -1862,8 +1867,18 @@ typedef enum CrimsonDrawKind {
     // bit 1 asks for that) rather than refusing the batch; the host logs one line where it can.
     // 滤镜只属于图层：模糊不是绘制类型，也不是单条命令的参数。
     // Filters belong to the layer alone: blur is neither a draw kind nor a single-command parameter.
-    // 上限：CRIMSON_MAX_LAYER_DEPTH 层嵌套与 CRIMSON_MAX_LAYER_FILTERS 条滤镜；超过任一项整批返回 0。
-    // Caps: CRIMSON_MAX_LAYER_DEPTH nested layers and CRIMSON_MAX_LAYER_FILTERS filters; exceeding either returns 0.
+    // 上限：CRIMSON_MAX_LAYER_DEPTH 层嵌套超过时整批返回 0；滤镜数量超过 CRIMSON_MAX_LAYER_FILTERS 时不读任何
+    // 滤镜、整条链作废，图层按不带滤镜绘制。
+    // Caps: exceeding CRIMSON_MAX_LAYER_DEPTH nested layers returns 0 for the batch; more than
+    // CRIMSON_MAX_LAYER_FILTERS filters reads no filter at all, drops the whole chain and draws the layer
+    // unfiltered.
+    // 畸形滤镜链在两条路线上行为一致：struct_size 小于 radius 字段的偏移、edge 越界、filters 为空或数量超限，
+    // 整条链作废，图层按不带滤镜绘制并只记录一条日志，整批照常接受。短 struct_size 的旧版结构按已覆盖字段
+    // 读取，未覆盖的 edge 取镜像、matrix_amount 取 1，旧调用方行为不变。
+    // A malformed filter chain behaves identically on both routes: struct_size below the radius offset, an
+    // out-of-range edge, null filters or a count past the cap drops the whole chain, draws the layer unfiltered
+    // with one logged line and still accepts the batch. An older, shorter struct is read only up to the fields it
+    // covers, with the uncovered edge defaulting to mirror and matrix_amount to 1, so old callers keep working.
     // include_game_frame 非零会请求游戏帧底图；当前没有后端把交换链拷贝接进图层采样器，因此含该请求的整批
     // 返回 0，两条路径共用同一个判断并各只记录一次日志；调用方必须改用自己的兜底内容。
     // A nonzero include_game_frame requests the game frame as a backdrop; no backend connects the swap-chain copy to
