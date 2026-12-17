@@ -62,16 +62,17 @@ class GpuDrawBatch {
 public:
     static constexpr unsigned AtlasWidth = 2048;
     static constexpr unsigned AtlasHeight = 2048;
-    // 界面位图独立于字形图集常驻，跨帧不重传。owner 批准 2048x4096（32MB）：实测最重页面（24 行设置页）
-    // 干净通行需求 17.23MB，2048 宽货架填充率 95%（加宽到 4096 反而降到 59%），需约 2500 行，
-    // 4096 行提供约 1.6 倍余量。是否仍需 32MB 取决于整图集登记与动画辉光标识两项需求削减的结果（见会话报告）。
-    // UI bitmaps live in their own resident atlas so they are not re-uploaded per frame. Owner approved
-    // 2048x4096 (32MB): the measured heaviest page (24-row settings) needs 17.23MB in one clean pass; at
-    // 2048 width the shelf packs at 95% (widening to 4096 drops it to 59%), needing ~2500 rows, and 4096
-    // rows gives ~1.6x headroom. Whether 32MB is still needed depends on the whole-atlas registration and
-    // animated-glow identity demand reductions (see session report).
+    // 界面位图独立于字形图集常驻，跨帧不重传。容量维持 2048x2048（16MB）：需求侧修复（子区域裁剪登记替代
+    // 整图驻留、动画高光稳定标识）后实测最大需求仅 2.81MB（生产 visuals 页），夹具设置页 17.23MB 降至
+    // 1.35MB，动画高光每扫掠 12 个新标识降至全程 1 个，16MB 相对实测峰值约 5.7 倍余量，32MB 无实测依据。
+    // UI bitmaps live in their own resident atlas so they are not re-uploaded per frame. Capacity stays
+    // 2048x2048 (16MB): after the demand-side fixes (per-sub-rect crop registration instead of whole-atlas
+    // residency, stable identity for animated glows) the maximum measured demand is 2.81MB (production
+    // visuals page), the fixture settings page dropped 17.23MB -> 1.35MB, and the animated highlight went
+    // from 12 new identities per sweep to 1 total; 16MB is ~5.7x the measured peak, so 32MB has no
+    // measured justification (owner decision, see session report).
     static constexpr unsigned UiAtlasWidth = 2048;
-    static constexpr unsigned UiAtlasHeight = 4096;
+    static constexpr unsigned UiAtlasHeight = 2048;
     static constexpr unsigned MaxInstances = 131072;
     static constexpr unsigned MaxClipPathVertices = CRIMSON_DRAW_MAX_COMMANDS * CRIMSON_DRAW_MAX_CLIP_PATH_POINTS;
     // 内部路径点数上限：批次与绘制目标共用这一个数，高于 ABI 的 CRIMSON_DRAW_MAX_PATH_POINTS(1024)。

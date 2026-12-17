@@ -149,7 +149,7 @@ public:
     // [GameCSS] keyguide.css:319、tabbar.css:68,77,80：复用原始纹理合成和缓存，保留 RGB、mask 与 multiply。
     // [GameCSS] keyguide.css:319, tabbar.css:68,77,80: share original texture composition and caching, preserving RGB, masks and multiply.
     std::uint64_t NativeSurfaceBuildCount() const { return m_nativeSurfaceBuilds; }
-    void DrawNativeGlow(gfx::Surface* dc, NativeGlow kind, const gfx::Rect& bounds, float opacity, float maskOffsetX = 0);
+    void DrawNativeGlow(gfx::Surface* dc, NativeGlow kind, const gfx::Rect& bounds, float opacity, float maskOffsetX = 0, const gfx::Rect* composeBounds = nullptr);
     // [GameHTML] keyguide.thtml:53-54；[GameCSS] keyguide.css:360-375：按键外围 120% 顺时针计时器。
     // [GameHTML] keyguide.thtml:53-54; [GameCSS] keyguide.css:360-375: clockwise hold timer at 120% of the key icon.
     void DrawKeyProgress(gfx::Surface* dc, const gfx::Rect& icon, bool pad, float progress);

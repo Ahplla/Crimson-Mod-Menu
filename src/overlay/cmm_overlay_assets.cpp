@@ -967,16 +967,30 @@ gfx::Bitmap* OverlayAssets::ProgressWedge(gfx::Surface* dc, bool pad, unsigned d
     return cached;
 }
 
-void OverlayAssets::DrawNativeGlow(gfx::Surface* dc, NativeGlow kind, const gfx::Rect& bounds, float opacity, float maskOffsetX) {
+void OverlayAssets::DrawNativeGlow(gfx::Surface* dc, NativeGlow kind, const gfx::Rect& bounds, float opacity, float maskOffsetX, const gfx::Rect* composeBounds) {
     if (!dc || opacity <= 0 || bounds.right <= bounds.left || bounds.bottom <= bounds.top) return;
+    // composeBounds 非空时按该矩形尺寸合成并缓存（调用方保证它在动画中稳定），绘制只取 bounds 对应窗口；
+    // 合成尺寸构成缓存键，因此稳定的 composeBounds 得到稳定标识，动画不再逐帧铸造新位图。
+    // When composeBounds is non-null the composition is baked at that rect's size and cached (callers guarantee
+    // it stays stable across the animation) and only the bounds window is drawn; the composition size forms the
+    // cache key, so a stable composeBounds yields a stable identity and the animation mints no fresh bitmaps.
+    gfx::Rect compose = composeBounds ? *composeBounds : bounds;
     // 全屏暗色底纹走平铺画刷：像素与一次性合成相同，尺寸不再受界面图集上限约束。
     // The full-screen dark backdrop goes through the tiled brush: same pixels as a one-shot composition, no atlas cap.
     if (kind == NativeGlow::SettingsBackdrop && DrawTiledNoiseBackdrop(dc, bounds, opacity)) return;
     // 界面图集是这套后端的硬上限：更宽的合成材质无法驻留，按图集尺寸收边。
     // The UI atlas is this backend's hard limit: wider composed materials cannot stay resident, so they clamp to it.
     const UINT maxSize = rendering::GpuDrawBatch::UiAtlasWidth - 2;
-    const UINT width = std::clamp(UINT(std::ceil(bounds.right-bounds.left)), 1u, maxSize);
-    const UINT height = std::clamp(UINT(std::ceil(bounds.bottom-bounds.top)), 1u,
+    if (composeBounds && (UINT(std::ceil(compose.right - compose.left)) > maxSize ||
+                          UINT(std::ceil(compose.bottom - compose.top)) > rendering::GpuDrawBatch::UiAtlasHeight - 2)) {
+        // 合成矩形超出图集上限时回退到按窗口尺寸合成，窗口映射不再成立。
+        // Fall back to composing at the window size when the composition rect exceeds the atlas cap; the window
+        // mapping no longer holds.
+        compose = bounds;
+        composeBounds = nullptr;
+    }
+    const UINT width = std::clamp(UINT(std::ceil(compose.right-compose.left)), 1u, maxSize);
+    const UINT height = std::clamp(UINT(std::ceil(compose.bottom-compose.top)), 1u,
                                    rendering::GpuDrawBatch::UiAtlasHeight - 2);
     const UINT uploadWidth = width+2, uploadHeight = height+2;
     GlowCache* cache = nullptr;
@@ -1177,7 +1191,14 @@ void OverlayAssets::DrawNativeGlow(gfx::Surface* dc, NativeGlow kind, const gfx:
         cache->kind=kind; cache->width=width; cache->height=height; cache->maskOffsetX=maskOffsetX;
     }
     cache->used=++m_nextGlowCache;
-    const gfx::Rect source{1,1,float(width+1),float(height+1)};
+    // 环内偏移 1px；composeBounds 时源窗口平移到合成空间（调用方保证窗口落在合成矩形内且同高）。
+    // +1px for the ring; with composeBounds the source window is translated into composition space (callers
+    // guarantee the window lies inside the composition rect at the same height).
+    gfx::Rect source{1,1,float(width+1),float(height+1)};
+    if (composeBounds) {
+        source = {1.0f + bounds.left - compose.left, 1.0f + bounds.top - compose.top,
+                  1.0f + bounds.right - compose.left, 1.0f + bounds.bottom - compose.top};
+    }
     dc->DrawBitmap(cache->bitmap,bounds,source,std::clamp(opacity,0.0f,1.0f));
 }
 

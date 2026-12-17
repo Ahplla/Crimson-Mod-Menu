@@ -1704,11 +1704,23 @@ void DrawKeyguideHighlight(const RenderContext& ctx, const gfx::Rect& bounds, fl
     // [GameCSS] templatecommon.css:2975, keyguide.css:319: keys and masks are 40px high; taller action areas must not stretch and crop the underline.
     const float height = Layout::kKeyguideBarH;
     const float top = (bounds.top + bounds.bottom - height) * .5f;
+    // 高光窗口在内容范围内生长。合成按完整内容宽度烘焙一次并缓存（composeBounds 在动画中稳定，缓存键因此
+    // 稳定，不再逐帧铸造新位图标识）；世界锚定的遮罩平铺透过窗口显现，与逐帧合成逐像素一致（maskOffsetX
+    // 归零后期相位 = (worldX - bounds.left)/40，与原 (px + cx-halfWidth-bounds.left)/40 相同）。仅噪点
+    // 颜色层的拉伸在过渡帧不同：原按动画宽度拉伸，现按完整宽度拉伸后开窗；anim=1 静止态逐像素一致。
+    // The highlight window grows inside the content bounds. The composition is baked once at the full content
+    // width and cached (composeBounds is stable across the animation, so the cache key is stable and no fresh
+    // bitmap identity is minted per frame); the world-anchored mask tiling shows through the window
+    // pixel-identically to per-frame composition (with maskOffsetX zeroed the phase is
+    // (worldX - bounds.left)/40, the same as the former (px + cx-halfWidth-bounds.left)/40). Only the noise
+    // colour layer's stretch differs on transition frames: formerly stretched to the animated width, now
+    // stretched to the full width and windowed; at rest (anim=1) it is pixel-identical.
+    // [GameCSS] gamecommon.css:13 self-center：40% 锚点还需减去自身高度的 50%。
+    // [GameCSS] gamecommon.css:13 self-center: subtract 50% of the element height from the 40% anchor.
+    const gfx::Rect dest{cx-halfWidth, top-height*.1f, cx+halfWidth, top+height*.9f};
+    const gfx::Rect compose{bounds.left, dest.top, bounds.right, dest.bottom};
     OverlayAssets::Instance().DrawNativeGlow(ctx.dc, OverlayAssets::NativeGlow::Keyguide,
-        // [GameCSS] gamecommon.css:13 self-center：40% 锚点还需减去自身高度的 50%。
-        // [GameCSS] gamecommon.css:13 self-center: subtract 50% of the element height from the 40% anchor.
-        {cx-halfWidth, top-height*.1f, cx+halfWidth, top+height*.9f}, shader::NativeTextureOpacity(anim,.8f),
-        cx-halfWidth-bounds.left);
+        dest, shader::NativeTextureOpacity(anim,.8f), 0.0f, &compose);
 }
 
 void RenderKeyguideBar(const RenderContext& ctx) {
