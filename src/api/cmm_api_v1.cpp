@@ -551,25 +551,17 @@ bool ValidLayerBegin(const CrimsonDrawCommand& c) {
     if (!layer) return false;
     if (layer->struct_size < offsetof(CrimsonLayerEffect, include_game_frame) + sizeof(layer->include_game_frame))
         return false;
-    if (layer->filter_count > CRIMSON_MAX_LAYER_FILTERS) return false;
-    if (layer->filter_count && !layer->filters) return false;
     if (!std::isfinite(layer->left) || !std::isfinite(layer->top) ||
         !std::isfinite(layer->right) || !std::isfinite(layer->bottom) ||
         layer->right <= layer->left || layer->bottom <= layer->top ||
         !std::isfinite(layer->opacity) || layer->opacity < 0.0f || layer->opacity > 1.0f) return false;
-    for (uint32_t i = 0; i < layer->filter_count; ++i) {
-        const auto& filter = layer->filters[i];
-        if (filter.struct_size < sizeof(CrimsonLayerFilter) ||
-            filter.kind < CRIMSON_LAYER_BLUR || filter.kind > CRIMSON_LAYER_NOISE ||
-            !std::isfinite(filter.radius) || filter.radius < 0.0f ||
-            !std::isfinite(filter.quality) || filter.quality < 0.0f || filter.quality > 1.0f ||
-            filter.edge < CRIMSON_BLUR_EDGE_CLAMP || filter.edge > CRIMSON_BLUR_EDGE_WRAP ||
-            !std::isfinite(filter.offset[0]) || !std::isfinite(filter.offset[1]) ||
-            !std::isfinite(filter.spread) || filter.spread < 0.0f ||
-            !std::isfinite(filter.matrix_amount) || filter.matrix_amount < 0.0f || filter.matrix_amount > 1.0f ||
-            !std::isfinite(filter.amount) || filter.amount < 0.0f || filter.amount > 1.0f) return false;
-        for (float value : filter.matrix) if (!std::isfinite(value)) return false;
-    }
+    // 滤镜链不在这里拒绝整批。畸形的链（struct_size 过短、edge 越界、filters 为空、数量超过上限）由
+    // SubmitDrawCommands 按 GpuDrawBatch::Append 的口径整条作废：图层按不带滤镜绘制并只记录一条日志，
+    // 两条路线因此对同一份命令作出同一个决定，而不是公开提交路整批归零而记录路照画。
+    // Filter chains are not refused here. A malformed chain (short struct_size, out-of-range edge, null filters or
+    // more entries than the cap) is dropped whole by SubmitDrawCommands, matching GpuDrawBatch::Append: the layer
+    // draws unfiltered with one logged line, so both routes decide the same way on the same commands instead of the
+    // public submission route losing the whole batch while the recording route draws on.
     // 游戏画面：与注册路线共用同一个判断，因此计数与那一条日志在两条路径上都成立，不会有一条悄悄返回。
     // Game frame: the same helper the registration route uses, so the refusal counter and the single log line hold
     // on both routes instead of one of them returning silently.
@@ -775,6 +767,40 @@ bool ContainsResidentImage(const CrimsonDrawCommand* commands, uint32_t count) {
     return false;
 }
 
+// 滤镜链是否畸形。口径与 GpuDrawBatch::Append 的 LAYER_BEGIN 分支逐条一致（先看 struct_size 下限，
+// 再按 min(struct_size, sizeof) 拷贝，未覆盖的 edge 取镜像默认值，edge 越界即畸形），因此两条路线不会分叉。
+// 读取本身也有边界：数量先与上限比较，超过上限一个滤镜都不读；每个滤镜先读自己的 struct_size，
+// 再只拷贝该大小覆盖的字节，绝不按调用方声称的长度越界读借来的数组。
+// Whether a filter chain is malformed. The rules mirror GpuDrawBatch::Append's LAYER_BEGIN branch one for one (floor
+// on struct_size, copy min(struct_size, sizeof), default the uncovered edge to mirror, out-of-range edge is
+// malformed), so the two routes cannot diverge. The reads are bounded too: the count is compared with the cap
+// before anything is read, and each filter is copied only up to the size it declares.
+bool LayerFiltersMalformed(const CrimsonDrawCommand& c) {
+    if (c.kind != CRIMSON_DRAW_LAYER_BEGIN || !c.paint) return false;
+    if (c.paint->struct_size < offsetof(CrimsonDrawPaint, layer) + sizeof(c.paint->layer)) return false;
+    const CrimsonLayerEffect* layer = c.paint->layer;
+    if (!layer) return false;
+    if (layer->struct_size < offsetof(CrimsonLayerEffect, filter_count) + sizeof(layer->filter_count)) return false;
+    const uint32_t declared = layer->filter_count;
+    if (!declared) return false;
+    // 超过上限：一个滤镜都不读，整条链作废（与 Append 相同，只是 Append 记在操作上、这里记在本批上）。
+    // Past the cap: not one filter is read and the whole chain is dropped, exactly as Append does.
+    if (declared > CRIMSON_MAX_LAYER_FILTERS) return true;
+    if (layer->struct_size < offsetof(CrimsonLayerEffect, filters) + sizeof(layer->filters)) return false;
+    const CrimsonLayerFilter* filters = layer->filters;
+    if (!filters) return true;
+    for (uint32_t i = 0; i < declared; ++i) {
+        const uint32_t size = filters[i].struct_size;
+        if (size < offsetof(CrimsonLayerFilter, radius)) return true;
+        CrimsonLayerFilter copy{};
+        std::memcpy(&copy, &filters[i],
+                    (std::min)(size, static_cast<uint32_t>(sizeof(CrimsonLayerFilter))));
+        if (size <= offsetof(CrimsonLayerFilter, edge)) copy.edge = CRIMSON_BLUR_EDGE_MIRROR;
+        if (copy.edge < CRIMSON_BLUR_EDGE_CLAMP || copy.edge > CRIMSON_BLUR_EDGE_WRAP) return true;
+    }
+    return false;
+}
+
 int SubmitDrawCommands(const CrimsonDrawCommand* commands, uint32_t count) {
     auto* target = static_cast<cmm::gfx::Surface*>(cmm::api::drawTarget);
     const auto sink = cmm::api::drawSink;
@@ -885,7 +911,50 @@ int SubmitDrawCommands(const CrimsonDrawCommand* commands, uint32_t count) {
         if (c.kind == CRIMSON_DRAW_EDITOR && !c.editor) return 0;
         if (c.kind == CRIMSON_DRAW_LAYER_BEGIN && !ValidLayerBegin(c)) return 0;
     }
-    if (!ValidStateSequence(commands, count, modDrawState.kinds, target != nullptr,
+    // 畸形滤镜链降级：只在确有畸形时复制整批命令，把对应图层的 filter_count 清零，之后两条路线看到的
+    // 是同一份命令。副本在同步提交期间有效，append 返回后即失效，与调用方借用的数组生命周期一致。
+    // Malformed filter chains degrade here: the batch is copied only when a chain is actually malformed and the
+    // affected layers get filter_count zeroed, so both routes then see the same commands. The copies live for the
+    // synchronous submission only, matching the lifetime of the caller's borrowed arrays.
+    std::vector<CrimsonDrawCommand> degradedCommands;
+    std::vector<CrimsonDrawPaint> degradedPaints;
+    std::vector<CrimsonLayerEffect> degradedLayers;
+    const CrimsonDrawCommand* submitCommands = commands;
+    unsigned malformedLayers = 0;
+    for (uint32_t i = 0; i < count; ++i)
+        if (LayerFiltersMalformed(commands[i])) ++malformedLayers;
+    if (malformedLayers) {
+        degradedCommands.assign(commands, commands + count);
+        // 先按数量预留，push_back 不会重分配，已存进命令副本里的 paint/layer 指针因此保持有效。
+        // Reserved up front so push_back never reallocates and the paint/layer pointers already stored in the
+        // command copies stay valid.
+        degradedPaints.reserve(malformedLayers);
+        degradedLayers.reserve(malformedLayers);
+        submitCommands = degradedCommands.data();
+        for (uint32_t i = 0; i < count; ++i) {
+            auto& copy = degradedCommands[i];
+            if (!LayerFiltersMalformed(copy)) continue;
+            // 按调用方声明的 struct_size 拷贝，旧版较短的结构不会被越界读；未覆盖的字段取零值默认值。
+            // Copy only up to the caller's declared struct_size, so an older, shorter struct is never read out of
+            // bounds; fields it does not cover take zero defaults.
+            CrimsonDrawPaint paintCopy{};
+            std::memcpy(&paintCopy, copy.paint,
+                        (std::min)(copy.paint->struct_size, static_cast<uint32_t>(sizeof(CrimsonDrawPaint))));
+            CrimsonLayerEffect layerCopy{};
+            std::memcpy(&layerCopy, copy.paint->layer,
+                        (std::min)(copy.paint->layer->struct_size, static_cast<uint32_t>(sizeof(CrimsonLayerEffect))));
+            degradedPaints.push_back(paintCopy);
+            degradedLayers.push_back(layerCopy);
+            degradedLayers.back().filter_count = 0;
+            degradedLayers.back().filters = nullptr;
+            degradedPaints.back().layer = &degradedLayers.back();
+            copy.paint = &degradedPaints.back();
+        }
+        StateLogOnce("Crimson Mod Menu: a layer filter chain was malformed (short struct_size, out-of-range edge, "
+                     "null filters or more entries than CRIMSON_MAX_LAYER_FILTERS); the chain was dropped and the "
+                     "layer drawn unfiltered, exactly as the instance batch does.");
+    }
+    if (!ValidStateSequence(submitCommands, count, modDrawState.kinds, target != nullptr,
                             target ? static_cast<unsigned>(target->ClipDepth()) : 0u, sink.append != nullptr)) return 0;
     // GPU sink 目前只接受实例批次实际能表达的命令；不支持的命令在任何实例追加前整批拒绝。
     // The GPU sink accepts only commands the instance batch can express; unsupported commands reject atomically
@@ -897,7 +966,7 @@ int SubmitDrawCommands(const CrimsonDrawCommand* commands, uint32_t count) {
         // attached through that field only, never by treating context as a batch (context may be any object).
         if (sink.batch) {
             sink.batch->SetImageProvider(&cmm::api::LookupResidentImage, nullptr);
-        } else if (ContainsResidentImage(commands, count)) {
+        } else if (ContainsResidentImage(submitCommands, count)) {
             // 没有实例批次就没有图集位置：整批失败并只记录一条，调用方据此回落到原始像素。
             // Without an instance batch there is no atlas room, so the batch fails with one recorded line and the
             // caller falls back to raw pixels.
@@ -905,11 +974,11 @@ int SubmitDrawCommands(const CrimsonDrawCommand* commands, uint32_t count) {
                          "resident image; fall back to CRIMSON_DRAW_BGRA");
             return 0;
         }
-        return sink.append(sink.context, commands, count);
+        return sink.append(sink.context, submitCommands, count);
     }
     Microsoft::WRL::ComPtr<cmm::gfx::Brush> brush;
     for (uint32_t i = 0; i < count; ++i) {
-        const auto& c = commands[i];
+        const auto& c = submitCommands[i];
         const auto rect = cmm::gfx::MakeRect(c.left, c.top, c.right, c.bottom);
         const float w = c.right - c.left, h = c.bottom - c.top;
         const bool fromPoints = c.kind == CRIMSON_DRAW_PATH_FILL || c.kind == CRIMSON_DRAW_PATH_STROKE;
