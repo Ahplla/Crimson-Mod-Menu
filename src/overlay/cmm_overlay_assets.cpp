@@ -313,43 +313,6 @@ void OverlayAssets::PrewarmWebpResources(HMODULE module) {
     }
 }
 
-// 从模块 RCDATA 资源解码为预乘 BGRA 位图（内嵌素材均为 WebP，由仓库内 libwebp 直接解码）
-// Decode a module RCDATA resource into a premultiplied BGRA bitmap (every embedded asset is WebP, decoded by the vendored libwebp)
-gfx::Bitmap* OverlayAssets::LoadBitmapFromResource(gfx::Surface* dc, HMODULE module, int resourceId) {
-    if (!dc) {
-        LogWarn("LoadBitmapFromResource: dc is null");
-        return nullptr;
-    }
-
-    HMODULE mod = module;
-    // 未显式传入模块时，解析出包含本代码的模块（UNCHANGED_REFCOUNT 不增加引用计数）
-    // When no module is passed, resolve the module containing this code (UNCHANGED_REFCOUNT does not AddRef)
-    if (!mod) {
-        GetModuleHandleExW(
-            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-            reinterpret_cast<LPCWSTR>(&OverlayAssets::Instance),
-            &mod
-        );
-    }
-
-    // 解码缓存保存直通 alpha，图集位图要求预乘 alpha，因此注册前只预乘这一份副本。
-    // The decode cache holds straight alpha while atlas bitmaps need premultiplied alpha, so only this copy is premultiplied.
-    const auto* decoded = DecodeAndCacheAtlas(mod, resourceId);
-    if (!decoded) {
-        LogWarn("WebP decode failed for resource %d", resourceId);
-        return nullptr;
-    }
-    std::vector<std::uint8_t> premultiplied = decoded->bgra;
-    ui::PremultiplyBgra(premultiplied);
-    gfx::Bitmap* bitmap = nullptr;
-    if (!RegisterBitmap(dc, premultiplied, decoded->width, decoded->height, &bitmap) || !bitmap) {
-        LogWarn("CreateBitmapFromPixels from WebP failed for resource %d", resourceId);
-        return nullptr;
-    }
-    LogInfo("Loaded atlas resource %d successfully (%ux%u, webp)", resourceId, decoded->width, decoded->height);
-    return bitmap;
-}
-
 // 加载全部图集位图与预裁剪平铺画刷
 // Load all atlas bitmaps and pre-cropped tile brushes
 bool OverlayAssets::LoadResources(gfx::Surface* dc, HMODULE module) {
@@ -386,11 +349,12 @@ bool OverlayAssets::LoadResources(gfx::Surface* dc, HMODULE module) {
     // Compile-time check: resource array size matches AtlasId::Count
     static_assert(kAtlasResourceIdCount == static_cast<std::size_t>(AtlasId::Count));
 
-    // 依次解码每个图集位图
-    // Decode each atlas bitmap in turn
-    for (std::size_t i = 0; i < m_atlases.size(); ++i) {
-        m_atlases[i] = LoadBitmapFromResource(dc, mod, resIds[i]);
-        if (!m_atlases[i]) {
+    // 只解码并缓存图集像素：位图改为按绘制到的子区域裁剪登记，整图不再占用界面图集。
+    // Decode and cache atlas pixels only: bitmaps are cropped and registered per drawn sub-rect,
+    // so whole atlases no longer occupy the UI atlas.
+    for (std::size_t i = 0; i < m_atlasLoaded.size(); ++i) {
+        m_atlasLoaded[i] = DecodeAndCacheAtlas(mod, resIds[i]) != nullptr;
+        if (!m_atlasLoaded[i]) {
             LogWarn("Failed to load atlas index %zu (res %d)", i, resIds[i]);
         }
     }
@@ -689,16 +653,11 @@ bool OverlayAssets::LoadResources(gfx::Surface* dc, HMODULE module) {
         RegisterBitmap(dc, pixels, selected.width, selected.height, &m_interactionBubbleTrigger[layer]);
     }
 
-    // [GameCSS] keyguide.css:336：一次预乘，绘制图标时复用，不影响计时器的白色进度纹理。
-    // [GameCSS] keyguide.css:336: precompute multiply once for icons without affecting the timer's white progress texture.
-    for (unsigned i=0; i<2; ++i) {
-        ui::UiTexturePixels source;
-        if (ReadAtlasCrop(mod,i==0 ? IDR_TEX_KEYGUIDE_00 : IDR_TEX_KEYGUIDE_01,{0,0,1024,1024},source)) {
-            std::vector<std::uint8_t> pixels;
-            MultiplyStraight(source,gfx::MakeColor(246.0f/255,240.0f/255,240.0f/255,1),pixels);
-            RegisterBitmap(dc,pixels,1024,1024,&m_keyIconAtlases[i]);
-        }
-    }
+    // 键盘图标图集与普通图集共用解码缓存（已在上方循环解码）；[GameCSS] keyguide.css:336 的染色乘
+    // 移到裁剪登记时按需应用，不再整图驻留。
+    // Key icon atlases share the decode cache with regular atlases (decoded in the loop above); the
+    // [GameCSS] keyguide.css:336 tint multiply moves to crop registration, applied on demand, so no
+    // whole-atlas residency.
 
     m_nativeGlowScratch.reserve(1024 * 160 * 4);
     // [GameHTML] keyguide.thtml:54 fillmode=clockwise：扇区改为按度数懒缓存的 CPU 覆盖率位图，帧内不再分配任何资源。
@@ -788,29 +747,20 @@ gfx::Bitmap* OverlayAssets::CreateMaskedMaterial(gfx::Surface* dc, const SpriteI
 // Crop a sub-rect from the atlas into a tileable bitmap (no tint)
 gfx::Bitmap* OverlayAssets::CreateTileBitmap(gfx::Surface* dc, AtlasId atlas, const gfx::Rect& src) {
     const auto idx = static_cast<std::size_t>(atlas);
-    if (!dc || idx >= m_atlases.size() || !m_atlases[idx]) return nullptr;
+    if (!dc || idx >= m_atlasLoaded.size() || !m_atlasLoaded[idx]) return nullptr;
     const int left = static_cast<int>(src.left);
     const int top = static_cast<int>(src.top);
     const int width = static_cast<int>(src.right - src.left);
     const int height = static_cast<int>(src.bottom - src.top);
     if (width < 1 || height < 1) return nullptr;
 
-    // 图集位图本身就是预乘 BGRA：直接按像素拷贝子块即可，等价于原来把它画进兼容渲染目标。
-    // The atlas bitmap is already premultiplied BGRA: copying the sub-block by pixels equals drawing it into a
-    // compatible render target, without any intermediate surface.
-    const gfx::Bitmap* source = m_atlases[idx];
-    if (left < 0 || top < 0 || static_cast<unsigned>(left + width) > source->GetWidth() ||
-        static_cast<unsigned>(top + height) > source->GetHeight()) {
-        return nullptr;
-    }
-    const auto& pixels = source->Pixels();
-    const unsigned stride = source->Stride();
-    std::vector<std::uint8_t> tilePixels(std::size_t(width) * height * 4);
-    for (int row = 0; row < height; ++row) {
-        std::memcpy(tilePixels.data() + std::size_t(row) * width * 4,
-                    pixels.data() + std::size_t(top + row) * stride + std::size_t(left) * 4,
-                    std::size_t(width) * 4);
-    }
+    // 从解码缓存取直通 alpha 子块再预乘，与原先读取已登记整图位图像素逐字节一致。
+    // Read the straight-alpha sub-block from the decode cache and premultiply; byte-identical to reading the
+    // former registered whole-atlas bitmap's pixels.
+    ui::UiTexturePixels crop;
+    if (!ReadAtlasCrop(m_resourceModule, kAtlasResourceIds[idx], {left, top, width, height}, crop)) return nullptr;
+    std::vector<std::uint8_t> tilePixels = crop.bgra;
+    ui::PremultiplyBgra(tilePixels);
     gfx::Bitmap* tile = nullptr;
     if (!RegisterBitmap(dc, tilePixels, static_cast<unsigned>(width), static_cast<unsigned>(height), &tile)) {
         return nullptr;
@@ -825,7 +775,6 @@ void OverlayAssets::ReleaseResources() {
     m_nativeSurfaceBuilds = m_nextGlowCache = 0;
     for (auto& pixels : m_nativeGlowPixels) pixels = {};
     for (auto& variant : m_progressWedges) for (auto*& wedge : variant) SafeRelease(&wedge);
-    for (auto*& atlas : m_keyIconAtlases) SafeRelease(&atlas);
     // [GameCSS] knowledgepanel2.css:163,188、templatecommon.css:587-589：知识弹窗合成材质随图集一起释放。
     // [GameCSS] knowledgepanel2.css:163,188, templatecommon.css:587-589: release the composed knowledge popup materials with the atlases.
     SafeRelease(&m_knowledgeInkPlate);
@@ -839,11 +788,11 @@ void OverlayAssets::ReleaseResources() {
     SafeRelease(&m_radialCursorArrow);
     for (auto& state : m_interactionBubble) for (auto& layer : state) SafeRelease(&layer);
     for (auto& layer : m_interactionBubbleTrigger) SafeRelease(&layer);
-    // 先释放图集位图
-    // Release the atlas bitmaps first
-    for (gfx::Bitmap*& bmp : m_atlases) {
-        SafeRelease(&bmp);
-    }
+    // 先释放裁剪缓存的图集位图
+    // Release the cached atlas crop bitmaps first
+    for (auto& entry : m_atlasCrops) SafeRelease(&entry.second);
+    m_atlasCrops.clear();
+    m_atlasLoaded = {};
     SafeRelease(&m_noiseGrainBrush);
     SafeRelease(&m_noiseGrainTile);
     SafeRelease(&m_backdropNoiseBrush);
@@ -864,19 +813,80 @@ void OverlayAssets::ReleaseResources() {
     m_initialized = false;
 }
 
+// 按需把图集子区域裁剪成常驻位图。裁剪矩形外扩 1px（钳制在图集边界内），线性采样在子区域边缘读到的
+// 仍是原图集的相邻纹素，像素与整图驻留时一致；返回的源矩形已平移到裁剪位图空间。裁剪位图缓存保持
+// 存活，因此批次内的图集标识稳定，跨帧只登记一次。
+// Crop one atlas sub-rect into a resident bitmap on demand. The crop rect is inflated by 1px (clamped to the
+// atlas bounds), so linear sampling at the sub-rect edge still reads the original neighbouring texels and the
+// pixels match whole-atlas residency; the returned source rect is translated into the crop's space. Cached
+// crop bitmaps stay alive, so the batch's atlas identity is stable and registers once across frames.
+gfx::Bitmap* OverlayAssets::AtlasCropBitmap(gfx::Surface* dc, std::size_t atlasIdx, bool keyTint,
+                                            const gfx::Rect& src, gfx::Rect* adjustedSrc) {
+    if (!dc || atlasIdx >= m_atlasLoaded.size() || !m_atlasLoaded[atlasIdx]) return nullptr;
+    const int resId = kAtlasResourceIds[atlasIdx];
+    const auto* atlas = DecodeAndCacheAtlas(m_resourceModule, resId);
+    if (!atlas || !atlas->width || !atlas->height) return nullptr;
+    const int x = static_cast<int>(std::floor(src.left));
+    const int y = static_cast<int>(std::floor(src.top));
+    const int r = static_cast<int>(std::ceil(src.right));
+    const int b = static_cast<int>(std::ceil(src.bottom));
+    if (r <= x || b <= y) return nullptr;
+    const int cx = (std::max)(0, x - 1);
+    const int cy = (std::max)(0, y - 1);
+    const int cw = (std::min)(static_cast<int>(atlas->width), r + 1) - cx;
+    const int ch = (std::min)(static_cast<int>(atlas->height), b + 1) - cy;
+    if (cw <= 0 || ch <= 0) return nullptr;
+    const AtlasCropKey key{static_cast<int>(atlasIdx), keyTint ? 1 : 0, cx, cy, cw, ch};
+    if (const auto it = m_atlasCrops.find(key); it != m_atlasCrops.end()) {
+        if (adjustedSrc) *adjustedSrc = {src.left - cx, src.top - cy, src.right - cx, src.bottom - cy};
+        return it->second;
+    }
+    ui::UiTexturePixels crop;
+    if (!ReadAtlasCrop(m_resourceModule, resId, {cx, cy, cw, ch}, crop)) return nullptr;
+    std::vector<std::uint8_t> pixels;
+    if (keyTint) {
+        // 与原整图登记相同的染色乘（keyguide.css:336）
+        // Same tint multiply as the former whole-atlas registration (keyguide.css:336)
+        MultiplyStraight(crop, gfx::MakeColor(246.0f / 255, 240.0f / 255, 240.0f / 255, 1), pixels);
+    } else {
+        // 解码缓存保存直通 alpha，登记前预乘；与原整图登记逐字节一致
+        // The decode cache holds straight alpha; premultiply before registration, byte-identical to the
+        // former whole-atlas registration
+        pixels = crop.bgra;
+        ui::PremultiplyBgra(pixels);
+    }
+    gfx::Bitmap* bitmap = nullptr;
+    if (!RegisterBitmap(dc, pixels, static_cast<unsigned>(cw), static_cast<unsigned>(ch), &bitmap) || !bitmap)
+        return nullptr;
+    m_atlasCrops[key] = bitmap;
+    if (adjustedSrc) *adjustedSrc = {src.left - cx, src.top - cy, src.right - cx, src.bottom - cy};
+    return bitmap;
+}
+
+gfx::Bitmap* OverlayAssets::GetAtlasCrop(gfx::Surface* dc, AtlasId atlas, const gfx::Rect& src, gfx::Rect* adjustedSrc) {
+    return AtlasCropBitmap(dc, static_cast<std::size_t>(atlas), false, src, adjustedSrc);
+}
+
 // 把图集的指定子区域绘制到目标矩形
 // Draw a sub-rect of an atlas into the dest rect
 void OverlayAssets::DrawAtlasRegion(gfx::Surface* dc, AtlasId atlas, const gfx::Rect& src, const gfx::Rect& dest, float opacity) {
     if (!dc) return;
-    const auto idx = static_cast<std::size_t>(atlas);
-    if (idx >= m_atlases.size() || !m_atlases[idx]) return;
-    dc->DrawBitmap(m_atlases[idx], dest, src, opacity);
+    gfx::Rect adjusted;
+    gfx::Bitmap* crop = AtlasCropBitmap(dc, static_cast<std::size_t>(atlas), false, src, &adjusted);
+    if (!crop) return;
+    dc->DrawBitmap(crop, dest, adjusted, opacity);
 }
 
 void OverlayAssets::DrawKeyIconRegion(gfx::Surface* dc, AtlasId atlas, const gfx::Rect& src, const gfx::Rect& dest, float opacity) {
-    const int index = atlas == AtlasId::Keyguide00 ? 0 : atlas == AtlasId::Keyguide01 ? 1 : -1;
-    if (dc && index >= 0 && m_keyIconAtlases[index]) dc->DrawBitmap(m_keyIconAtlases[index],dest,src,opacity);
-    else DrawAtlasRegion(dc,atlas,src,dest,opacity);
+    const bool keyTint = atlas == AtlasId::Keyguide00 || atlas == AtlasId::Keyguide01;
+    if (dc && keyTint) {
+        gfx::Rect adjusted;
+        if (gfx::Bitmap* crop = AtlasCropBitmap(dc, static_cast<std::size_t>(atlas), true, src, &adjusted)) {
+            dc->DrawBitmap(crop, dest, adjusted, opacity);
+            return;
+        }
+    }
+    DrawAtlasRegion(dc, atlas, src, dest, opacity);
 }
 
 void OverlayAssets::DrawKeyProgress(gfx::Surface* dc, const gfx::Rect& icon, bool pad, float progress) {
@@ -906,24 +916,27 @@ gfx::Bitmap* OverlayAssets::ProgressWedge(gfx::Surface* dc, bool pad, unsigned d
     if (!dc) return nullptr;
     const SpriteInfo bar = GetSpriteInfo(pad ? SpriteId::PadProgressBar : SpriteId::KeyProgressBar);
     const auto atlasIdx = static_cast<std::size_t>(bar.atlas);
-    if (atlasIdx >= m_atlases.size() || !m_atlases[atlasIdx]) return nullptr;
+    if (atlasIdx >= m_atlasLoaded.size() || !m_atlasLoaded[atlasIdx]) return nullptr;
     const int left = static_cast<int>(bar.rect.left);
     const int top = static_cast<int>(bar.rect.top);
     const unsigned width = static_cast<unsigned>(bar.rect.right - bar.rect.left);
     const unsigned height = static_cast<unsigned>(bar.rect.bottom - bar.rect.top);
     if (!width || !height) return nullptr;
-    const gfx::Bitmap* source = m_atlases[atlasIdx];
-    if (left < 0 || top < 0 || static_cast<unsigned>(left) + width > source->GetWidth() ||
-        static_cast<unsigned>(top) + height > source->GetHeight()) {
-        return nullptr;
-    }
+    // 从解码缓存取直通 alpha 子块再预乘，与原先读取已登记整图位图像素逐字节一致。
+    // Read the straight-alpha sub-block from the decode cache and premultiply; byte-identical to reading the
+    // former registered whole-atlas bitmap's pixels.
+    ui::UiTexturePixels barCrop;
+    if (!ReadAtlasCrop(m_resourceModule, kAtlasResourceIds[atlasIdx],
+                       {left, top, static_cast<int>(width), static_cast<int>(height)}, barCrop)) return nullptr;
+    std::vector<std::uint8_t> barPixels = barCrop.bgra;
+    ui::PremultiplyBgra(barPixels);
     const unsigned step = std::clamp((degree + kProgressWedgeStep - 1) / kProgressWedgeStep, 1u,
                                      kProgressWedgeCount - 1);
     auto& cached = m_progressWedges[pad ? 1u : 0u][step];
     if (cached) return cached;
     const float sweep = static_cast<float>(step * kProgressWedgeStep) / 360.0f;
-    const auto& pixels = source->Pixels();
-    const unsigned stride = source->Stride();
+    const auto& pixels = barPixels;
+    const unsigned stride = width * 4u;
     std::vector<std::uint8_t> masked(std::size_t(width) * height * 4);
     // 4×4 超采样：每个像素累积 16 个采样点的覆盖率，等效于原来的路径几何填充规则。
     // 4x4 supersampling: each pixel accumulates coverage over 16 samples, matching the former path-geometry fill rule.
@@ -941,7 +954,7 @@ gfx::Bitmap* OverlayAssets::ProgressWedge(gfx::Surface* dc, bool pad, unsigned d
             const std::size_t destination = (std::size_t(y) * width + x) * 4;
             if (!inside) continue;
             const float coverage = static_cast<float>(inside) / (kSamples * kSamples);
-            const std::size_t sourceIndex = std::size_t(top + y) * stride + std::size_t(left + x) * 4;
+            const std::size_t sourceIndex = (std::size_t(y) * width + x) * 4;
             for (int channel = 0; channel < 4; ++channel) {
                 masked[destination + channel] = static_cast<std::uint8_t>(
                     std::lround(pixels[sourceIndex + channel] * coverage));
@@ -1341,10 +1354,11 @@ gfx::Brush* OverlayAssets::GetTileBrush(SpriteId tile) const {
 void OverlayAssets::DrawSprite(gfx::Surface* dc, SpriteId id, const gfx::Rect& dest, float opacity) {
     if (!dc || id == SpriteId::None) return;
     const SpriteInfo info = GetSpriteInfo(id);
-    const auto atlasIdx = static_cast<std::size_t>(info.atlas);
-    if (atlasIdx >= m_atlases.size() || !m_atlases[atlasIdx]) return;
+    gfx::Rect adjusted;
+    gfx::Bitmap* crop = AtlasCropBitmap(dc, static_cast<std::size_t>(info.atlas), false, info.rect, &adjusted);
+    if (!crop) return;
 
-    dc->DrawBitmap(m_atlases[atlasIdx], dest, info.rect, opacity);
+    dc->DrawBitmap(crop, dest, adjusted, opacity);
 }
 
 // [GameHTML] keyguide.thtml:571-573,593-595：普通与按下态分别读取独立两侧原图；中央层仅随普通或聚焦态变色。
@@ -1378,14 +1392,15 @@ void OverlayAssets::DrawInteractionBubble(gfx::Surface* dc, const gfx::Rect& cen
 void OverlayAssets::DrawSpriteTinted(gfx::Surface* dc, SpriteId id, const gfx::Rect& dest, gfx::Brush* tint) {
     if (!dc || !tint || id == SpriteId::None) return;
     const SpriteInfo info = GetSpriteInfo(id);
-    const auto idx = static_cast<std::size_t>(info.atlas);
-    if (idx >= m_atlases.size() || !m_atlases[idx]) return;
+    gfx::Rect adjusted;
+    gfx::Bitmap* crop = AtlasCropBitmap(dc, static_cast<std::size_t>(info.atlas), false, info.rect, &adjusted);
+    if (!crop) return;
     const bool prev = dc->GetAntialiasMode();
     // 遮罩按位图 alpha 着色；内容类别参数在记录式绘制目标里被忽略，绘制后恢复原抗锯齿模式。
     // The mask tints by the bitmap alpha; the content-kind argument is ignored by the recording target, and the
     // previous antialias mode is restored afterwards.
     dc->SetAntialiasMode(true);
-    dc->FillOpacityMask(m_atlases[idx], tint, 0, dest, info.rect);
+    dc->FillOpacityMask(crop, tint, 0, dest, adjusted);
     dc->SetAntialiasMode(prev);
 }
 

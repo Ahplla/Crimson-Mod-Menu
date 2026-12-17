@@ -199,10 +199,10 @@ int TestControlRefinements() {
             return layout != nullptr;
         };
         for (int i = 0; i < 600; ++i) CONTROL_CHECK(acquire(i, 300.0f));
-        const auto before = theme.cacheCounters;
+        const auto before = theme.CacheCountersForTests();
         for (int i = 0; i < 600; ++i) CONTROL_CHECK(acquire(i, 300.0f));
-        CONTROL_CHECK(theme.cacheCounters.layoutHits - before.layoutHits == 600 && theme.cacheCounters.layoutMisses == before.layoutMisses);
-        CONTROL_CHECK(acquire(0, 301.0f) && theme.cacheCounters.layoutMisses == before.layoutMisses + 1);
+        CONTROL_CHECK(theme.CacheCountersForTests().layoutHits - before.layoutHits == 600 && theme.CacheCountersForTests().layoutMisses == before.layoutMisses);
+        CONTROL_CHECK(acquire(0, 301.0f) && theme.CacheCountersForTests().layoutMisses == before.layoutMisses + 1);
     }
     model.fileBrowser.active = false;
     for (const auto kind : {RowKind::Slider, RowKind::RangeSlider, RowKind::ColorChannel}) {

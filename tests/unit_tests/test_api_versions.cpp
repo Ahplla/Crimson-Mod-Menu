@@ -549,6 +549,14 @@ int TestMalformedFilterDegrades() {
     API_EXPECT(mod.Register(registration));
     auto& api = client.Api();
 
+    // 日志断言按原因独立（d5cd89f）：用例前复位，之后每个原因的守卫、总行数与最近原因都可观察。
+    // Log assertions are per reason (d5cd89f): reset before the case, then each reason's guard, the total line
+    // count and the last reason are observable.
+    cmm::api::ResetStateLogs();
+    API_EXPECT(cmm::api::stateLogEntries.load() == 0);
+    const auto kFilterReason = static_cast<unsigned>(cmm::api::StateLogReason::LayerFiltersMalformed);
+    const auto kOtherReason = static_cast<unsigned>(cmm::api::StateLogReason::ResidentImageNoBatch);
+
     // 与 TestGameFrameDeclaration 相同的两命令图层批次：BEGIN 携带 paint->layer，END 收尾。
     // The same two-command layer batch as TestGameFrameDeclaration: BEGIN carries paint->layer, END closes it.
     CrimsonDrawCommand commands[2]{};
@@ -621,6 +629,20 @@ int TestMalformedFilterDegrades() {
     // original array.
     API_EXPECT(probe.commands != commands && probe.paint != &paint);
     API_EXPECT(effect.filter_count == 1 && effect.filters == &filter && filter.edge == 99);
+    // 日志：畸形链发出且仅发出一行，原因守卫置位，最近原因正是滤镜链畸形。
+    // Log: the malformed chain emits exactly one line, its reason guard is set, and the last reason is the filter
+    // chain itself.
+    API_EXPECT(cmm::api::stateLogGuard[kFilterReason].load() == 1);
+    API_EXPECT(cmm::api::stateLogEntries.load() == 1);
+    API_EXPECT(cmm::api::stateLogLastReason.load() == kFilterReason);
+    // 同一原因第二次提交不提高计数：守卫已置位，compare_exchange 失败，既不发第二行也不增加计数，命令照常降级送达。
+    // A second submission of the same reason raises nothing: the guard is already set, the compare_exchange fails,
+    // no second line and no counter increment happen, and the commands still degrade and deliver.
+    probe = Probe{};
+    API_EXPECT(api.submit_draw_commands(commands, 2) != 0);
+    API_EXPECT(probe.calls == 1 && probe.count == 2 && probe.filterCount == 0 && probe.filters == nullptr);
+    API_EXPECT(cmm::api::stateLogGuard[kFilterReason].load() == 1);
+    API_EXPECT(cmm::api::stateLogEntries.load() == 1);
 
     // 块二：合法 edge 原样穿透——接收器拿到原数组、原 paint、原图层与原滤镜数组，证明块一的降级只来自畸形字段。
     // Block two: a valid edge passes through untouched — the sink receives the original array, paint, layer and
@@ -632,6 +654,9 @@ int TestMalformedFilterDegrades() {
     API_EXPECT(probe.commands == commands && probe.paint == &paint);
     API_EXPECT(probe.filterCount == 1 && probe.filters == &filter);
     API_EXPECT(filter.edge == CRIMSON_BLUR_EDGE_MIRROR);
+    // 合法链不产生日志：总行数仍为 1。
+    // A valid chain produces no log: the total line count is still 1.
+    API_EXPECT(cmm::api::stateLogEntries.load() == 1);
 
     // 块三：数量超过上限——在读取任何滤镜之前整条链作废。filters 只指向单元素数组，而声明数量为上限加一；
     // 宿主先把数量与上限比较、再碰 filters 指针，因此调用方声称的数量永远不能让宿主越过借用数组读取
@@ -654,12 +679,18 @@ int TestMalformedFilterDegrades() {
     API_EXPECT(probe.filterCount == 0 && probe.filters == nullptr);
     API_EXPECT(effect.filter_count == CRIMSON_MAX_LAYER_FILTERS + 1 && effect.filters == &lone);
     API_EXPECT(lone.struct_size == sizeof(lone) && lone.edge == CRIMSON_BLUR_EDGE_MIRROR);
+    // 同一原因的再次命中（超过上限）也不增加计数；另一个原因的守卫仍为零——这正是防护“全进程共用一个标志”
+    // 这类回归的断言：一个原因的一行绝不能置位另一个原因的守卫，总行数也证明没有别的原因发声。
+    // Another hit of the same reason (past the cap) raises nothing either; a different reason's guard is still
+    // zero — the actual regression assertion for the "one flag shared by the whole process" bug class: one
+    // reason's line must never set another reason's guard, and the total count proves no other reason spoke.
+    API_EXPECT(cmm::api::stateLogGuard[kFilterReason].load() == 1);
+    API_EXPECT(cmm::api::stateLogEntries.load() == 1);
+    API_EXPECT(cmm::api::stateLogGuard[kOtherReason].load() == 0);
 
-    // 降级的那一行日志按设计每进程只写一次（StateLogOnce 是所有调用点共用的函数内静态标志，没有可读的计数），
-    // 因此本用例不断言日志，以上的送达命令断言承载契约。
-    // The degrade log line is written once per process by design (StateLogOnce is a function-local static flag
-    // shared by all call sites, with no readable counter), so this case does not assert the log; the
-    // delivered-command assertions above carry the contract.
+    // 日志契约已在以上各块断言（d5cd89f 的每原因守卫与计数）：畸形链一行且仅一行，合法链无声，另一原因守卫不变。
+    // The log contract is asserted in the blocks above (d5cd89f per-reason guards and counters): one line and only
+    // one for the malformed chain, silence for the valid chain, another reason's guard untouched.
     API_EXPECT(mod.Unregister());
     std::printf("[PASS] TestMalformedFilterDegrades\n");
     return 0;

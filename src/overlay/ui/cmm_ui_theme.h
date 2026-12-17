@@ -290,10 +290,6 @@ public:
     // 缓存排版供绘制、度量和命中共用；返回的引用由调用方 Release。
     // Share cached layouts across drawing, measurement and hit testing; callers Release the returned reference.
     gfx::TextLayoutView* AcquireTextLayout(const std::wstring& text, gfx::TextFormat* format, float width, float height) const;
-#ifdef CMM_UNIT_TESTS
-    struct CacheCounters { uint64_t maskHits=0, maskMisses=0, layoutHits=0, layoutMisses=0, scratchPixels=0, glyphPixels=0; double rasterMs=0, filterMs=0, uploadMs=0; };
-    mutable CacheCounters cacheCounters;
-#endif
     float MeasureTextWidth(const std::wstring& text, gfx::TextFormat* fmt, float maxWidth = 1000.0f) const;
 
     // 绘制水平渐隐线（中心色向两端透明）
@@ -593,6 +589,52 @@ private:
     // Game-font revision last applied; text formats rebuild when it changes.
     std::uint64_t         m_fontRevision = 0;
     std::wstring          m_currentFontFamily;
+
+    // 布局锁（两个配置都会编译）：无守卫前缀的偏移锁定为生产配置。测试专用状态不再占用类内数据成员（见下方
+    // 副表），因此带与不带 CMM_UNIT_TESTS 编译时类布局完全一致；任何改动前缀或重新引入类内守卫成员的改动都会
+    // 让断言失败。偏移为 MSVC x64 取值——前缀合法变化时须 deliberate 地更新它们。
+    // Layout lock (compiled in BOTH configurations): the unguarded prefix offsets are locked to the production
+    // configuration. No test-only state occupies class data members any more (it lives in the side table below),
+    // so the class layout is identical with and without CMM_UNIT_TESTS; changing the prefix or reintroducing a
+    // guarded data member fails these asserts. Offsets are MSVC x64 values — update them deliberately when the
+    // prefix legitimately changes.
+    static void VerifyPrefixLayoutLock() noexcept {
+        static_assert(offsetof(UiTheme, m_dc) == 0,
+            "UiTheme layout changed: update this lock deliberately and keep test-only state out of class data members");
+        static_assert(offsetof(UiTheme, m_currentFontFamily) == 712,
+            "UiTheme layout changed: update this lock deliberately and keep test-only state out of class data members");
+    }
+
+#ifdef CMM_UNIT_TESTS
+public:
+    // 测试专用缓存计数：按实例键控的副表，而不是数据成员。类内守卫成员会让 sizeof(UiTheme) 随配置变化，而
+    // UiController 按值内嵌 UiTheme，会把这一差异传递给 m_theme 之后的所有成员（IsClosing() 等内联访问器在混合
+    // 构建中因此读取错位——正是本锁所防护的 hazard）。副表使两个配置下的类布局完全一致。
+    // Test-only cache counters: a side table keyed by instance, NOT a data member. A guarded member would make
+    // sizeof(UiTheme) configuration-dependent, and UiController embeds UiTheme by value, propagating the
+    // difference to every member after m_theme (inline accessors such as IsClosing() then read shifted offsets
+    // in mixed builds — the hazard this lock guards). The side table keeps the layout identical in both
+    // configurations.
+    struct CacheCounters { uint64_t maskHits=0, maskMisses=0, layoutHits=0, layoutMisses=0, scratchPixels=0, glyphPixels=0; double rasterMs=0, filterMs=0, uploadMs=0; };
+    // 表与互斥量故意泄漏（函数内静态指针）：没有静态析构顺序隐患；条目按实例地址键控，进程内有效。
+    // Table and mutex are deliberately leaked (function-local static pointers): no static-destruction-order
+    // hazards; entries are keyed by instance address and live for the process.
+    static std::unordered_map<const UiTheme*, CacheCounters>& CacheCounterTable() {
+        static auto* table = new std::unordered_map<const UiTheme*, CacheCounters>();
+        return *table;
+    }
+    static std::mutex& CacheCounterMutex() {
+        static auto* mutex = new std::mutex();
+        return *mutex;
+    }
+    // 测试读写计数的入口；返回的引用在进程内有效（表不删除节点）。
+    // Test entry point for reading/writing the counters; the returned reference stays valid for the process
+    // (the table never erases nodes).
+    CacheCounters& CacheCountersForTests() const {
+        std::lock_guard<std::mutex> lock(CacheCounterMutex());
+        return CacheCounterTable()[this];
+    }
+#endif
 };
 
 } // namespace cmm::ui

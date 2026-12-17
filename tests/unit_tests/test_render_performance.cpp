@@ -95,7 +95,7 @@ int BenchmarkMenuScrolling() {
         OverlayInput::Instance().Reset();
         for (int pass=0;pass<2;++pass) {
             std::vector<double> cpu,complete;
-            controller.GetTheme().cacheCounters={};
+            controller.GetTheme().CacheCountersForTests()={};
             const auto before=OverlayAssets::Instance().NativeSurfaceBuildCount();
             for (int frame=0;frame<180;++frame) {
                 // 两遍使用相同的连续滚动位置；不降低材质、字号、阴影或渲染分辨率。
@@ -116,7 +116,7 @@ int BenchmarkMenuScrolling() {
                 complete.push_back(std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count());
             }
             std::sort(cpu.begin(),cpu.end());std::sort(complete.begin(),complete.end());
-            const auto counters=controller.GetTheme().cacheCounters;
+            const auto counters=controller.GetTheme().CacheCountersForTests();
             std::printf("[BENCH] menu 1920x%u pass=%d frames=180 cpu_ms median=%.3f p95=%.3f max=%.3f complete_ms median=%.3f p95=%.3f max=%.3f mask=%llu/%llu layout=%llu/%llu surfaces=%llu\n",
                 height,pass,cpu[90],cpu[171],cpu.back(),complete[90],complete[171],complete.back(),
                 counters.maskHits,counters.maskMisses,counters.layoutHits,counters.layoutMisses,
