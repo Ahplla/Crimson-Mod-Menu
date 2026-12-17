@@ -405,11 +405,11 @@ bool GpuDrawBatch::Gradient(float left, float top, float right, float bottom,
     return true;
 }
 
-bool GpuDrawBatch::AddUiBitmap(const void* key, const std::uint8_t* pixels, unsigned width, unsigned height,
+bool GpuDrawBatch::AddUiBitmap(std::uint64_t id, const std::uint8_t* pixels, unsigned width, unsigned height,
                                unsigned stride, std::uint64_t revision) {
-    if (!key || !pixels || !width || !height || width > UiAtlasWidth || height > UiAtlasHeight) return false;
+    if (!id || !pixels || !width || !height || width > UiAtlasWidth || height > UiAtlasHeight) return false;
     if (std::uint64_t(width) * 4 > stride) return false;
-    auto found = images_.find(key);
+    auto found = images_.find(id);
     if (found != images_.end() && found->second.revision == revision) return true;
     if (uiAtlas_.empty()) uiAtlas_.resize(size_t(UiAtlasWidth) * UiAtlasHeight * 4);
     // 货架式分配：行内递增，行满换行；整张放不下时清空重排，下一帧重新登记。
@@ -437,17 +437,17 @@ bool GpuDrawBatch::AddUiBitmap(const void* key, const std::uint8_t* pixels, unsi
     for (unsigned y = 0; y < height; ++y)
         std::memcpy(uiAtlas_.data() + (size_t(region.y + y) * UiAtlasWidth + region.x) * 4,
                     pixels + size_t(y) * stride, size_t(width) * 4);
-    images_[key] = CachedImage{region, revision};
+    images_[id] = CachedImage{region, revision};
     ++uiRevision_;
     return true;
 }
 
-bool GpuDrawBatch::UiQuad(const void* key, float left, float top, float right, float bottom,
+bool GpuDrawBatch::UiQuad(std::uint64_t id, float left, float top, float right, float bottom,
                           const Rect& source, CrimsonColorRGBA tint, const Rect& clip) {
     if (!std::isfinite(left) || !std::isfinite(top) || !std::isfinite(right) || !std::isfinite(bottom))
         return acceptedAll_ = false;
     if (right <= left || bottom <= top) return true;
-    const auto found = images_.find(key);
+    const auto found = images_.find(id);
     if (found == images_.end()) return false;
     if (instances_.size() >= MaxInstances) return acceptedAll_ = false;
     const auto& region = found->second.region;

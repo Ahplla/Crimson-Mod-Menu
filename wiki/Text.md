@@ -75,7 +75,7 @@ void DrawGoldHeaderC(const CrimsonModMenuApiV1* api) {
 
 ### Older text drawing calls
 
-A 1.1.0 source draws the same line by naming a Direct2D target. That pointer is deprecated: a command layer receives a null d2d1_render_target, and the C++ wrapper below ignores the argument and submits the same text command. Only the raw table slot is retired, so a C integration has to move to submit_draw_commands.
+A 1.1.0 source draws the same line by naming a Direct2D target. That pointer is deprecated: a command layer receives a null d2d1_render_target, and the C++ wrapper below ignores the argument and submits the same text command. Only the raw table slot is retired, so a C integration has to move to submit_draw_commands. The latest C++ SDK has no render-target overload at all, so this section keeps the two shapes that do exist, the 1.1.0 C++ call and the retired table slot; new work uses the command form shown above.
 
 ```cpp
 // 1.1.0 C++ source, unchanged. The target argument is deprecated and may be null.

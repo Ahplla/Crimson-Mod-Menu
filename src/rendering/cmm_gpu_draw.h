@@ -70,14 +70,16 @@ public:
         }
         return true;
     }
-    // 注册一张常驻界面位图；key 与 revision 不变时不重复上传。
-    // Register a resident UI bitmap; it is not re-uploaded while key and revision stay the same.
-    bool AddUiBitmap(const void* key, const std::uint8_t* pixels, unsigned width, unsigned height,
+    // 注册一张常驻界面位图；id 与 revision 不变时不重复上传。
+    // Register a resident UI bitmap; it is not re-uploaded while id and revision stay the same.
+    // id 由位图自身给出且进程内唯一，因此释放后地址被复用的新位图不会命中旧图集区域。
+    // The id comes from the bitmap and is process-wide unique, so a new bitmap at a reused address misses the old region.
+    bool AddUiBitmap(std::uint64_t id, const std::uint8_t* pixels, unsigned width, unsigned height,
                      unsigned stride, std::uint64_t revision);
     // 用常驻界面位图填充目标矩形；source 为像素源矩形，tint 在合成前乘算。
     // Fill the target rectangle from a resident UI bitmap; source is the pixel source rectangle and
     // tint multiplies before compositing.
-    bool UiQuad(const void* key, float left, float top, float right, float bottom,
+    bool UiQuad(std::uint64_t id, float left, float top, float right, float bottom,
                 const Rect& source, CrimsonColorRGBA tint, const Rect& clip);
     const std::vector<std::uint8_t>& UiAtlas() const noexcept { return uiAtlas_; }
     // 界面图集内容版本；上传端只在版本变化时重传。
@@ -119,7 +121,7 @@ private:
     unsigned imageX_ = 0, imageY_ = AtlasHeight, imageRowHeight_ = 0;
     unsigned glyphRows_ = 0;
     std::uint64_t glyphRevision_ = 0;
-    std::unordered_map<const void*, CachedImage> images_;
+    std::unordered_map<std::uint64_t, CachedImage> images_;
     std::vector<std::uint8_t> uiAtlas_;
     unsigned uiX_ = 0, uiY_ = 0, uiRowHeight_ = 0;
     std::uint64_t uiRevision_ = 0;

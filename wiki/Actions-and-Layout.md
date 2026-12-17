@@ -83,8 +83,8 @@ Hints are display only and bind nothing, so list exactly the inputs your page re
 
 ```cpp
 // Publish the hints the page reacts to when it opens and clear them when it closes.
-void PublishPageHints(crimson::Mod& mod) {
-    mod.SetKeyHints({
+void PublishPageHints(crimson::App& app) {
+    app.SetKeyHints({
         {"prev", "Previous", VK_LEFT, XINPUT_GAMEPAD_DPAD_LEFT},
         {"next", "Next", VK_RIGHT, XINPUT_GAMEPAD_DPAD_RIGHT},
         {"focus", "Select", VK_UP, XINPUT_GAMEPAD_DPAD_UP},
@@ -92,15 +92,45 @@ void PublishPageHints(crimson::Mod& mod) {
     });
 }
 
-void ClearPageHints(crimson::Mod& mod) {
+void ClearPageHints(crimson::App& app) {
+    app.ClearKeyHints();
+}
+```
+
+#### Legacy 1.1.0 C++ SDK
+
+```cpp
+// A 1.1.0 integration publishes the hints from its own Mod object and clears them on page exit.
+static crimson::Client client;
+static crimson::Mod mod(client, "example.pages");
+
+bool RegisterMod() {
+    return client.Connect() && mod.Register();
+}
+
+bool PublishPageHints() {
+    return mod.SetKeyHints({
+        {"prev", "Previous", VK_LEFT, XINPUT_GAMEPAD_DPAD_LEFT},
+        {"next", "Next", VK_RIGHT, XINPUT_GAMEPAD_DPAD_RIGHT},
+        {"focus", "Select", VK_UP, XINPUT_GAMEPAD_DPAD_UP},
+        {"take", "Confirm", VK_RETURN, XINPUT_GAMEPAD_A},
+    });
+}
+
+bool ClearPageHints() {
+    return mod.ClearKeyHints();
+}
+
+bool UnregisterMod() {
     mod.ClearKeyHints();
+    return mod.Unregister();
 }
 ```
 
 #### C API
 
 ```c
-void PublishPageHintsC(const CrimsonModMenuApiV1* api, const char* mod_id, int page_open) {
+void PublishPageHints(const CrimsonModMenuApiV1* api, const char* mod_id, int page_open) {
     if (!api || !CRIMSON_API_HAS(*api, set_mod_key_hints)) return;
     if (!page_open) {
         api->set_mod_key_hints(mod_id, NULL, 0);

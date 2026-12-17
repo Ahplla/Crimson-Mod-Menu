@@ -1,6 +1,7 @@
 #include "cmm_gfx.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstring>
 #include <new>
@@ -83,8 +84,12 @@ bool Surface::CreateLinearGradientBrush(const Color& start, const Color& end, co
 bool Surface::CreateBitmapFromPixels(const std::uint8_t* pixels, unsigned width, unsigned height, unsigned stride,
                                      Bitmap** out) const {
     if (!out || !pixels || !width || !height || stride < width * 4u) return false;
+    // 单调递增的身份，保证图集登记与地址复用无关。
+    // A monotonic identity keeps atlas registration independent of address reuse.
+    static std::atomic<std::uint64_t> s_nextBitmapId{1};
     auto* bitmap = new (std::nothrow) Bitmap;
     if (!bitmap) return false;
+    bitmap->id_ = s_nextBitmapId.fetch_add(1, std::memory_order_relaxed);
     bitmap->width_ = width;
     bitmap->height_ = height;
     bitmap->pixels_.resize(size_t(width) * height * 4);
@@ -262,12 +267,12 @@ void Surface::DrawBitmap(Bitmap* bitmap, const Rect& destination, const Rect& so
 
 void Surface::FillBitmap(Bitmap* bitmap, const Rect& destination, const Rect& source, const Color& tint) {
     if (!batch_ || !bitmap) return;
-    if (!batch_->AddUiBitmap(bitmap, bitmap->Pixels().data(), bitmap->GetWidth(), bitmap->GetHeight(),
+    if (!batch_->AddUiBitmap(bitmap->GetId(), bitmap->Pixels().data(), bitmap->GetWidth(), bitmap->GetHeight(),
                              bitmap->Stride(), bitmap->GetRevision())) return;
     const auto bounds = TransformRect(destination);
     if (bounds.Empty()) return;
     const Rect clip = Clips() ? *Clips() : Rect{0.0f, 0.0f, float(width_), float(height_)};
-    batch_->UiQuad(bitmap, bounds.left, bounds.top, bounds.right, bounds.bottom, source,
+    batch_->UiQuad(bitmap->GetId(), bounds.left, bounds.top, bounds.right, bounds.bottom, source,
                    Pack(tint, opacity_), clip);
 }
 
