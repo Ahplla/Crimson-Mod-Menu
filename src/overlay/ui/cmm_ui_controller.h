@@ -5,8 +5,8 @@
 #include "cmm_ui_click_effect.h"
 #include "cmm_radial_menu.h"
 
-#include <d2d1_1.h>
-#include <dwrite.h>
+#include "rendering/cmm_gfx.h"
+#include "rendering/cmm_gfx.h"
 #include <windows.h>
 
 #include <utility>
@@ -25,23 +25,24 @@ public:
     UiController() = default;
     ~UiController() { Release(); }
 
-    // 初始化主题与模型（渲染目标、DWrite 工厂、自身模块句柄）
-    // Initialize theme and model (render target, DWrite factory, own module handle)
-    bool Initialize(ID2D1RenderTarget* dc, IDWriteFactory* dwriteFactory, HMODULE selfModule);
+    // 初始化主题与模型（渲染目标、自身模块句柄）；文本格式的字体栈由绘制目标提供，不再需要 DWrite 工厂。
+    // Initialize theme and model (render target, own module handle); the drawing target supplies the format
+    // font stack, so no DWrite factory is needed.
+    bool Initialize(gfx::Surface* dc, HMODULE selfModule);
     // 释放全部 UI 资源
     // Release all UI resources
     void Release();
 
     // 渲染一帧：布局 -> 输入 -> 重建视图 -> 组件绘制；返回 false 表示请求关闭菜单
     // Render one frame: layout -> input -> rebuild view -> widget drawing; returns false to request closing the menu
-    bool RenderFrame(ID2D1RenderTarget* dc, float screenWidth, float screenHeight,
+    bool RenderFrame(gfx::Surface* dc, float screenWidth, float screenHeight,
                      const std::string& currentLanguage);
 
     // [GameHTML] modalmessage.thtml:34-60：独立模态层先阻断下层输入，再复用原生弹窗绘制。
     // [GameHTML] modalmessage.thtml:34-60: standalone modals block underlying input and reuse native dialog rendering.
     void SetDialogBlocking(bool blocking);
-    void RenderToasts(ID2D1RenderTarget* dc, float width, float height, const std::string& language, uint64_t now);
-    void RenderDialog(ID2D1RenderTarget* dc, float width, float height, const std::string& language);
+    void RenderToasts(gfx::Surface* dc, float width, float height, const std::string& language, uint64_t now);
+    void RenderDialog(gfx::Surface* dc, float width, float height, const std::string& language);
     bool HasDialogVisual() const noexcept { return m_dialogModel.confirmModal.active || m_dialogModel.multilineModal.active; }
     // 轮盘快捷菜单：状态由叠加层在 Present 线程驱动，菜单关闭时也可独立显示。
     // Radial quick menu: driven by the overlay on the Present thread and shown independently of the full menu.
@@ -49,7 +50,7 @@ public:
     const RadialMenu& Radial() const noexcept { return m_radial; }
     // 绘制并推进轮盘一帧；返回 false 表示轮盘已完全关闭。
     // Draw and advance the radial by one frame; returns false once it is fully closed.
-    bool RenderRadial(ID2D1RenderTarget* dc, float width, float height, const std::string& language);
+    bool RenderRadial(gfx::Surface* dc, float width, float height, const std::string& language);
     // 通过原生完整菜单浏览模组与控件；选择完成或取消后返回轮盘。
     // Browse mods and controls through the native full menu; return to the wheel after selection or cancellation.
     void BeginRadialSelection();
@@ -73,7 +74,6 @@ public:
     bool IsInDetail() const noexcept { return m_model.inDetail; }
     std::size_t GetCurrentTabIndex() const noexcept { return m_model.activeTabIndex; }
     std::size_t GetSelectedRowIndex() const noexcept { return m_model.selectedRowIndex; }
-    IDWriteFactory* GetDWriteFactory() const noexcept { return m_dwriteFactory; }
 
 #ifdef CMM_UNIT_TESTS
     friend struct RadialFavoritesTestAccess;
@@ -106,8 +106,8 @@ public:
 
     // 自绘文本框复用当前帧上下文与全局输入焦点。
     // Custom text fields reuse the current frame context and global input focus.
-    std::uint32_t DrawExternalTextEditor(const std::shared_ptr<ExternalTextEditor>& editor, ID2D1RenderTarget* dc,
-                                         const D2D1_RECT_F& bounds, const CrimsonTextEditorStyle* style);
+    std::uint32_t DrawExternalTextEditor(const std::shared_ptr<ExternalTextEditor>& editor, gfx::Surface* dc,
+                                         const gfx::Rect& bounds, const CrimsonTextEditorStyle* style);
 
 #ifdef CMM_UNIT_TESTS
     UiModel& TestModel() noexcept { return m_model; }
@@ -115,7 +115,7 @@ public:
 #endif
 
 private:
-    void RenderInputDialog(ID2D1RenderTarget* dc, float width, float height, const std::string& language,
+    void RenderInputDialog(gfx::Surface* dc, float width, float height, const std::string& language,
                            const std::shared_ptr<const DialogRequest>& request);
     // 按当前列表焦点或详情页模组解析网址，统一键盘、手柄与鼠标入口。
     // Resolve the focused list entry or detail-page mod URL for keyboard, gamepad and mouse actions.
@@ -175,10 +175,10 @@ private:
     // 垂直移动光标（可扩展选区）
     // Move the caret vertically (optionally extending the selection)
     void MoveCaretVertical(int lineDelta, bool extendSelection);
-    D2D1_RECT_F EditingTextRect() const;
-    // 用 DirectWrite 命中测试把虚拟鼠标坐标映射为 UTF-8 字节偏移（支持单行与多行鼠标点击定位与拖拽选区）
-    // Map virtual mouse coordinates to a UTF-8 byte offset via DirectWrite HitTestPoint (for single- and multi-line click/drag selection)
-    std::size_t HitTestTextByteOffset(const std::string& utf8, const D2D1_RECT_F& textRect,
+    gfx::Rect EditingTextRect() const;
+    // 用排版命中测试把虚拟鼠标坐标映射为 UTF-8 字节偏移（支持单行与多行鼠标点击定位与拖拽选区）
+    // Map virtual mouse coordinates to a UTF-8 byte offset via the layout hit test (for single- and multi-line click/drag selection)
+    std::size_t HitTestTextByteOffset(const std::string& utf8, const gfx::Rect& textRect,
                                       float mouseX, float mouseY, float scrollY, bool multiline) const;
 
     // 按方向调整行值（开关/枚举/滑块/数字等）
@@ -280,7 +280,9 @@ private:
     };
     ModalExit m_modalExits[7];
 
-    IDWriteFactory* m_dwriteFactory = nullptr;
+    // 控制器只保留自身模块句柄与主题资源；文本格式由主题按语言字体栈创建。
+    // The controller keeps only its own module handle and the theme; the theme builds text formats from the
+    // language font stack.
     HMODULE         m_selfModule = nullptr;
     // 主题资源（画刷/文本格式）
     // Theme resources (brushes / text formats)
@@ -296,7 +298,7 @@ private:
     // [GameHTML] knowledgepanel2.html:386-424: knowledge popups retain the category text, section geometry and the uploaded mod image.
     KnowledgePanelLayout m_knowledgePanel;
     std::string m_dialogCategory;
-    ID2D1Bitmap* m_dialogImage = nullptr;
+    gfx::Bitmap* m_dialogImage = nullptr;
     // 视图状态模型
     // View state model
     bool m_hostSaveBannerPending = false;

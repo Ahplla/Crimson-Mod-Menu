@@ -160,7 +160,11 @@ int wmain(int argc, wchar_t** argv) {
         std::tuple{1000u, FixtureMode::Prefix1000, FixtureMode::NullRegisterModOwned},
         std::tuple{1008u, FixtureMode::Prefix1008, FixtureMode::NullUnregisterModOwned},
         std::tuple{1016u, FixtureMode::Prefix1016, FixtureMode::NullOpenCustomPageOwned},
-        std::tuple{1024u, FixtureMode::Prefix1024, FixtureMode::NullSetOverlayLayerOwned}}) {
+        std::tuple{1024u, FixtureMode::Prefix1024, FixtureMode::NullSetOverlayLayerOwned},
+        std::tuple{1032u, FixtureMode::Prefix1032, FixtureMode::NullSubmitDrawCommands},
+        std::tuple{1040u, FixtureMode::Prefix1040, FixtureMode::NullDrawEditor},
+        std::tuple{1048u, FixtureMode::Prefix1048, FixtureMode::NullGetFontInfo},
+        std::tuple{1056u, FixtureMode::Prefix1056, FixtureMode::NullSetDrawLayer}}) {
         const auto [size, prefix, malformed] = tail;
         if (sizeof(api) <= size) continue;
         set_mode(prefix);
@@ -170,12 +174,37 @@ int wmain(int argc, wchar_t** argv) {
         Require(Connect(fixture, api) == ConnectResult::ApiUnavailable && api.struct_size == 0);
     }
 
+    const auto renderLayer = std::bit_cast<uint32_t (*)()>(GetProcAddress(fixture, "CmmProbe_RenderLayer"));
+    Require(renderLayer != nullptr);
+    struct DrawTest {
+        crimson::Client client;
+        bool drew = false;
+    } drawTest;
+    set_mode(FixtureMode::Prefix1032);
+    Require(drawTest.client.Connect(fixture));
+    crimson::DrawList unavailable;
+    unavailable.Line({0,0}, {1,1}, {{255,255,255,255},1});
+    Require(!drawTest.client.Submit(unavailable));
+    set_mode(FixtureMode::Full);
+    Require(drawTest.client.Connect(fixture));
+    Require(!drawTest.client.Submit(unavailable));
+
     SaveRequest request;
     IniToggle settings(false, RecordSave, &request);
     const auto reg = settings.Registration("cmm_template_probe", "Probe", "0.1", "Fixture");
     set_mode(FixtureMode::Full);
     Require(Connect(fixture, api) == ConnectResult::Ready);
     Require(api.struct_size == sizeof(api));
+    // 旧绘图槽位仍可调用并报告失败。
+    // Retired drawing slots remain callable and report failure.
+#if defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable: 4996)
+#endif
+    Require(api.draw_text_utf8 && api.draw_text_utf8(nullptr, "Retired", 0, 0, 100, 30, nullptr) == 0);
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#endif
     auto invalid_reg = reg;
     ++invalid_reg.abi_version;
     Require(api.register_mod(&invalid_reg) == 0 && get_registration() == nullptr);
@@ -194,7 +223,24 @@ int wmain(int argc, wchar_t** argv) {
         Require(api.register_mod(&reg) == 1);
         const auto* live = get_registration();
         Require(live && live->user_data == &settings);
-        if (mode == FixtureMode::Full) CheckSettings(*live, settings, request);
+        if (mode == FixtureMode::Full) {
+            CheckSettings(*live, settings, request);
+            CrimsonDrawLayer descriptor{};
+            descriptor.struct_size = sizeof(descriptor);
+            descriptor.layer.fields = CRIMSON_OVERLAY_CONTENT;
+            descriptor.layer.user_data = &drawTest;
+            descriptor.layer.on_render = [](const char*, const CrimsonOverlayRenderContext* frame, void* user) {
+                auto& test = *static_cast<DrawTest*>(user);
+                Require(frame && frame->width == 320 && !frame->d2d1_render_target && !frame->dwrite_factory);
+                crimson::DrawList list;
+                list.Rect({10,10}, {150,42}, {{30,30,30,220}}, 4);
+                list.Text({16,14}, {140,40}, "Probe overlay");
+                test.drew = test.client.Submit(list) && list.Size() == 0;
+            };
+            Require(drawTest.client.SetLayer(reg.mod_id, "probe.hud", descriptor));
+            Require(renderLayer() == 2 && drawTest.drew);
+            Require(drawTest.client.RemoveLayer(reg.mod_id, "probe.hud") && renderLayer() == 0);
+        }
         Require(api.unregister_mod(reg.mod_id) == 1 && get_registration() == nullptr);
     }
 

@@ -17,6 +17,11 @@ int TestApiVersionNegotiation() {
     CrimsonModMenuApiV1 api{};
     API_EXPECT(CrimsonModMenu_GetApi(1, &api, sizeof(api)));
     API_EXPECT(api.api_version == 1 && api.struct_size == sizeof(api));
+    API_EXPECT(api.draw_text_editor && !api.draw_text_editor(0, nullptr, 0, 0, 1, 1, nullptr));
+    API_EXPECT(api.copy_game_font && !api.copy_game_font(nullptr, 0, nullptr));
+    API_EXPECT(api.game_font_revision && !api.game_font_revision());
+    API_EXPECT(api.set_overlay_layer && !api.set_overlay_layer("a", "b", nullptr));
+    API_EXPECT(api.set_overlay_layer_owned && !api.set_overlay_layer_owned("a", "b", nullptr, nullptr));
     // 已移除的帧信息查询保留槽位并恒返回 0，后续成员的偏移因此保持不变
     // The removed frame-info query keeps its slot and always returns 0, so later member offsets stay unchanged
     API_EXPECT(api.get_overlay_frame_info && api.get_overlay_frame_info(nullptr) == 0);
@@ -126,6 +131,10 @@ int TestApiClientNegotiation() {
     MISSING_MEMBER(create_text_editor);
     MISSING_MEMBER(destroy_text_editor);
     MISSING_MEMBER(default_text_editor_style);
+    MISSING_MEMBER(submit_draw_commands);
+    MISSING_MEMBER(draw_editor);
+    MISSING_MEMBER(get_font_info);
+    MISSING_MEMBER(set_draw_layer);
     MISSING_MEMBER(draw_text_editor);
     MISSING_MEMBER(get_text_editor_text);
     MISSING_MEMBER(set_text_editor_text);
@@ -329,7 +338,10 @@ int TestApiOperations() {
     int draws = 0;
     CrimsonOverlayLayer layer{};
     layer.fields = CRIMSON_OVERLAY_ALL;
-    layer.on_render = [](const char*, const CrimsonOverlayRenderContext*, void* user) { ++*static_cast<int*>(user); };
+    layer.on_render = [](const char*, const CrimsonOverlayRenderContext* frame, void* user) {
+        if (frame && !frame->d2d1_render_target && !frame->dwrite_factory && !frame->font_collection)
+            ++*static_cast<int*>(user);
+    };
     layer.user_data = &draws;
     layer.enabled = 0;
     API_EXPECT(mod.SetOverlay("hud", &layer));
@@ -339,7 +351,12 @@ int TestApiOperations() {
     layer.fields = CRIMSON_OVERLAY_ENABLED;
     layer.enabled = 1;
     API_EXPECT(mod.SetOverlay("hud", &layer));
-    registry.RenderOverlayLayers({});
+    int targetMarker = 0;
+    CrimsonOverlayRenderContext frame{};
+    frame.d2d1_render_target = &targetMarker;
+    frame.dwrite_factory = &targetMarker;
+    frame.font_collection = &targetMarker;
+    registry.RenderOverlayLayers(frame);
     API_EXPECT(draws == 1);
     API_EXPECT(registry.OverlayState("api_ops", "hud") == 2);
     layer.fields = CRIMSON_OVERLAY_ORDER;

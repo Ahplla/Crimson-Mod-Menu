@@ -1,15 +1,20 @@
 # C++ Client and Helpers
 
-The header-only C++ SDK provides two compatible layers inside crimson::v1 (re-exported in crimson). All existing mods written against the 1.1.0 layer (crimson::Client and crimson::Mod) continue to compile and run with zero code changes when updating the headers.
+The header-only C++ SDK provides two compatible layers inside crimson::v1 (re-exported in crimson). Settings and registration retain their existing interfaces. All existing mods written against the 1.1.0 layer (crimson::Client and crimson::Mod) continue to compile and run with zero code changes when updating the headers, because the drawing wrappers forward to the current operations. The SDK warns about deprecated drawing operations. Review the [replacement table](Overlays.md#compatibility) before rebuilding a drawing integration.
+
+Include crimson_mod_menu.hpp to draw batched overlays. DrawList provides Rect, Ellipse, Line, Polyline, Arc, Bezier, Curve, Text and Image. Surface owns CPU pixels for [meshes, gradients and filters](Overlays.md#curves-and-textured-meshes). Check Client::Submit and keep all borrowed inputs valid until it returns.
 
 ## Downloading & installing the C++ SDK from GitHub
 
-1. Clone the [Crimson Mod Menu GitHub repository](https://github.com/dofo7777/Crimson-Mod-Menu) or download all five header files directly from the [include folder on GitHub](https://github.com/dofo7777/Crimson-Mod-Menu/tree/master/include):
+1. Clone the [Crimson Mod Menu GitHub repository](https://github.com/dofo7777/Crimson-Mod-Menu) or download all five core header files directly from the [include folder on GitHub](https://github.com/dofo7777/Crimson-Mod-Menu/tree/master/include):
    1. [crimson_mod_menu.hpp](https://github.com/dofo7777/Crimson-Mod-Menu/blob/master/include/crimson_mod_menu.hpp)
    2. [crimson_mod_menu_api.h](https://github.com/dofo7777/Crimson-Mod-Menu/blob/master/include/crimson_mod_menu_api.h)
    3. [crimson_mod_menu_api_query.h](https://github.com/dofo7777/Crimson-Mod-Menu/blob/master/include/crimson_mod_menu_api_query.h)
    4. [crimson_mod_menu_enable_api.h](https://github.com/dofo7777/Crimson-Mod-Menu/blob/master/include/crimson_mod_menu_enable_api.h)
    5. [crimson_mod_menu_version.h](https://github.com/dofo7777/Crimson-Mod-Menu/blob/master/include/crimson_mod_menu_version.h)
+
+The C++ SDK includes drawing batches, reusable images and effects. See [drawing layers](Overlays.md).
+
 2. Place those files into your mod project's include folder, add that folder to your CMake or Visual Studio include path, and compile with C++17 or C++20 on Windows x64.
 3. Include crimson_mod_menu.hpp in your mod files. Do not link any .lib file; the SDK resolves CrimsonModMenu.asi dynamically at runtime. A complete starter project is in the [starter_mod folder on GitHub](https://github.com/dofo7777/Crimson-Mod-Menu/tree/master/examples/cpp/starter_mod).
 
@@ -37,7 +42,8 @@ ModRunner bootstraps your initialization worker outside the Windows DllMain load
 | crimson::ModRunner | Loader-lock-safe DllMain launcher | Attach(module, worker), Detach(reserved), StopFlag(), IsStopping() |
 | crimson::Setting<T> | Thread-safe setting variable (bool, int, float, std::string, CrimsonColorRGBA) | Get(), Set(value), implicit conversion to T, assignment = |
 | crimson::OwnedConfigEntry | Deep copy of CrimsonModConfigEntry for worker queues | OwnedConfigEntry::FromC(entry) |
-| crimson::OwnedFont | RAII game font collection | Refresh(client), Reset(), Family(), RawCollection(), Revision() |
+| CrimsonFontInfo | Copied family and revision | Client::FontInfo(info) |
+| crimson::OwnedFont | RAII game font collection (deprecated; needs a host that still exposes copy_game_font) | Refresh(client), Reset(), Family(), RawCollection(), Revision() |
 | crimson::ManagedFile | RAII host-managed streaming file | Read, Write, Seek, Size, Flush, Close |
 | crimson::IniDocument | RAII host-managed INI parser & editor | Get, Set, Append, CopyText, Reset |
 | crimson::ScopedHook | RAII managed hook handle | Enable(), Disable(), SetPriority(), Release(), Reset() |
@@ -161,14 +167,19 @@ Mods written against crimson::Client and crimson::Mod continue to work without m
 | HasEnableSwitch(), HasHotkeys(), HasAudio(), IsAudioAvailable() | Query optional capabilities on the connected table |
 | PlayUiSound(sound, volume) | Request a catalogue sound by enum or event name, with volume defaulting to 1.0f |
 | RefreshMods(), IsMenuOpen() | Refresh mod metadata or query menu visibility |
-| DrawOverlayText(target, text, x, y, width, height, params) | Draw UTF-8 or wide text according to the overload |
-| ActiveLanguage(), OverlayState(mod_id, layer_id), GameFontRevision() | Query active language, overlay state, and font revision |
+| Text(text, x, y, width, height, params) | Draw UTF-8 or wide text according to the overload |
+| ActiveLanguage(), OverlayState(mod_id, layer_id), FontInfo(info) | Query active language, overlay state, and font revision |
+| DrawOverlayText(target, text, x, y, width, height, params) | Deprecated 1.1.0 spelling. The target is ignored and the call forwards to Text |
+| GetOverlayBackend() | Report the host overlay backend: Present, DirectComposition, or unknown |
+| Submit(commands, count), Submit(batch), SetLayer(mod, id, layer), RemoveLayer(mod, id) | Submit draw commands and manage drawing layers |
 | IsMemoryReadable, IsMemoryExecutable, QueryMemory, ReadMemory | Inspect and read process memory safely |
 | IsKeyDown, ReadGamepad, PrepareHookMemory | Read physical input and reserve nearby hook trampoline memory |
 | ScanModuleInfo, ScanPattern, ScanUniqueCode, ScanResolve, ScanRttiVtable | Scan modules, resolve RIP-relative targets, and look up RTTI vtables |
 | GetHookInfo, ListTargetHooks, ListModHooks, InspectTargetDetour, GetHookDiagnostics | Inspect managed hooks and multi-mod chains |
 
-PlaySound and DrawText remain available as compatibility aliases. Prefer PlayUiSound and DrawOverlayText in new integrations to avoid Windows macro name collisions.
+Use PlayUiSound and Client::Text. The SDK warns on deprecated drawing calls. Client::Submit accepts a command array and count. Client::SetLayer and Client::RemoveLayer manage [drawing layers](Overlays.md).
+
+PlaySound, PlaySoundA, PlaySoundW, DrawText, DrawTextA, DrawTextW, DrawOverlayText and GameFontRevision remain available as compatibility aliases that forward to PlayUiSound, Text and FontInfo. Prefer the current names in new integrations to avoid Windows macro name collisions and deprecation warnings.
 
 ### Waiting for the host and detecting an installation
 

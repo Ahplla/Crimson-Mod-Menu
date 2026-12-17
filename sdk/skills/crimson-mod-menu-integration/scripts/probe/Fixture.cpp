@@ -4,12 +4,31 @@
 
 #include <algorithm>
 #include <cstring>
+#include <cstdint>
 #include <type_traits>
 
 namespace {
 
 FixtureMode mode = FixtureMode::Full;
 CrimsonModRegistration registered{};
+CrimsonDrawLayer drawLayer{};
+bool inDraw = false;
+std::uint32_t submitted = 0;
+
+int SubmitCommands(const CrimsonDrawCommand* commands, uint32_t count) {
+    if (!inDraw || !commands || !count || count > CRIMSON_DRAW_MAX_COMMANDS) return 0;
+    submitted += count;
+    return 1;
+}
+
+int SetDrawLayer(const char* mod, const char* id, const CrimsonDrawLayer* config) {
+    if (!mod || !id || !registered.mod_id || std::strcmp(mod, registered.mod_id) ||
+        std::strcmp(id, "probe.hud")) return 0;
+    if (!config) { drawLayer = {}; return 1; }
+    if (config->struct_size != sizeof(*config) || !config->layer.on_render || config->present) return 0;
+    drawLayer = *config;
+    return 1;
+}
 
 int Register(const CrimsonModRegistration* reg) {
     if (mode == FixtureMode::RegisterRejected || !reg ||
@@ -32,6 +51,12 @@ auto Stub(Result (*)(Args...)) {
     };
 }
 
+// 夹具填充旧版 ABI 槽位，供离线兼容性测试。
+// The fixture populates retired ABI slots for offline compatibility tests.
+#if defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable: 4996)
+#endif
 template<class Api>
 Api MakeTable() {
     Api api{};
@@ -44,6 +69,10 @@ Api MakeTable() {
     api.create_text_editor = Stub(api.create_text_editor);
     api.destroy_text_editor = Stub(api.destroy_text_editor);
     api.default_text_editor_style = Stub(api.default_text_editor_style);
+    api.submit_draw_commands = &SubmitCommands;
+    api.draw_editor = Stub(api.draw_editor);
+    api.get_font_info = Stub(api.get_font_info);
+    api.set_draw_layer = &SetDrawLayer;
     api.draw_text_editor = Stub(api.draw_text_editor);
     api.get_text_editor_text = Stub(api.get_text_editor_text);
     api.set_text_editor_text = Stub(api.set_text_editor_text);
@@ -179,6 +208,9 @@ Api MakeTable() {
         if (mode != FixtureMode::NullSetOverlayLayerOwned) api.set_overlay_layer_owned = Stub(api.set_overlay_layer_owned);
     return api;
 }
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#endif
 
 }  // namespace
 
@@ -188,6 +220,18 @@ extern "C" __declspec(dllexport) void CmmProbe_SetMode(FixtureMode value) {
 
 extern "C" __declspec(dllexport) const CrimsonModRegistration* CmmProbe_Registration() {
     return registered.mod_id ? &registered : nullptr;
+}
+
+extern "C" __declspec(dllexport) uint32_t CmmProbe_RenderLayer() {
+    if (!drawLayer.layer.on_render) return 0;
+    submitted = 0;
+    CrimsonOverlayRenderContext frame{};
+    frame.width = 320;
+    frame.height = 180;
+    inDraw = true;
+    drawLayer.layer.on_render("probe.hud", &frame, drawLayer.layer.user_data);
+    inDraw = false;
+    return submitted;
 }
 
 extern "C" int CrimsonModMenu_GetApi(uint32_t version, void* out,
@@ -214,6 +258,14 @@ extern "C" int CrimsonModMenu_GetApi(uint32_t version, void* out,
     case FixtureMode::Prefix1008: provided = 1008; break;
     case FixtureMode::Prefix1016: provided = 1016; break;
     case FixtureMode::Prefix1024: provided = 1024; break;
+    case FixtureMode::Prefix1032: provided = offsetof(CrimsonModMenuApiV1, submit_draw_commands); break;
+    case FixtureMode::Prefix1040: provided = offsetof(CrimsonModMenuApiV1, draw_editor); break;
+    case FixtureMode::Prefix1048: provided = offsetof(CrimsonModMenuApiV1, get_font_info); break;
+    case FixtureMode::Prefix1056: provided = offsetof(CrimsonModMenuApiV1, set_draw_layer); break;
+    case FixtureMode::NullSubmitDrawCommands: api.submit_draw_commands = nullptr; break;
+    case FixtureMode::NullDrawEditor: api.draw_editor = nullptr; break;
+    case FixtureMode::NullGetFontInfo: api.get_font_info = nullptr; break;
+    case FixtureMode::NullSetDrawLayer: api.set_draw_layer = nullptr; break;
     case FixtureMode::WrongVersion: api.api_version = version + 1; break;
     case FixtureMode::NullBaseMember: api.close_dialog = nullptr; break;
     case FixtureMode::NullOldTailMember: api.dismiss_toast = nullptr; break;

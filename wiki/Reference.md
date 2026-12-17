@@ -1,6 +1,6 @@
 # API Index
 
-On Windows x64, the current v1 table is 1032 bytes and contains api_version, struct_size, and 128 operations. The original 200 byte prefix remains supported. [Versions](Versions.md#compatible-table-prefixes) lists the appended members and their size boundaries. Return values of int generally use 1 for success and 0 for an unsuccessful request. State queries, text sizes, handles, and bitmasks have the specific meanings listed here.
+On Windows x64, the current v1 table is 1064 bytes and contains api_version, struct_size, and 132 function slots. The original 200 byte prefix remains supported. [Versions](Versions.md#compatible-table-prefixes) lists the appended members and their size boundaries. Return values of int generally use 1 for success and 0 for an unsuccessful request. State queries, text sizes, handles, and bitmasks have the specific meanings listed here.
 
 ## Function table
 
@@ -13,7 +13,7 @@ On Windows x64, the current v1 table is 1032 bytes and contains api_version, str
 | create_text_editor | CrimsonTextEditorHandle | const char* initial_utf8, uint32_t max_bytes, int multiline | [Text](Text.md) |
 | destroy_text_editor | void | CrimsonTextEditorHandle editor | [Text](Text.md) |
 | default_text_editor_style | void | CrimsonTextEditorStyle* style | [Text](Text.md) |
-| draw_text_editor | uint32_t flags | CrimsonTextEditorHandle editor, void* d2d1_render_target, float x, float y, float width, float height, const CrimsonTextEditorStyle* style | [Text](Text.md) |
+| draw_text_editor | uint32_t flags | CrimsonTextEditorHandle editor, void* d2d1_render_target, float x, float y, float width, float height, const CrimsonTextEditorStyle* style | Deprecated. Returns zero. [Migration](Overlays.md#compatibility) |
 | get_text_editor_text | uint32_t required bytes | CrimsonTextEditorHandle editor, char* buffer, uint32_t capacity | [Text](Text.md) |
 | set_text_editor_text | int | CrimsonTextEditorHandle editor, const char* text_utf8 | [Text](Text.md) |
 | focus_text_editor | int | CrimsonTextEditorHandle editor | [Text](Text.md) |
@@ -23,11 +23,11 @@ On Windows x64, the current v1 table is 1032 bytes and contains api_version, str
 | close_custom_page | int | const char* mod_id | [Pages](Pages.md) |
 | get_visible_items | int | const char* mod_id, CrimsonVisibleItemInfo* out_items, uint32_t max_count, uint32_t* out_total_count | [Pages](Pages.md) |
 | is_menu_open | int state | None | 1 means open, 0 means closed |
-| draw_text_utf8 | int | void* d2d1_render_target, const char* text_utf8, float x, float y, float width, float height, const CrimsonDrawTextParams* params | [Text](Text.md) |
-| draw_text_wide | int | void* d2d1_render_target, const wchar_t* text_wide, float x, float y, float width, float height, const CrimsonDrawTextParams* params | [Text](Text.md) |
+| draw_text_utf8 | int | void* d2d1_render_target, const char* text_utf8, float x, float y, float width, float height, const CrimsonDrawTextParams* params | Deprecated. Returns zero. [Migration](Overlays.md#compatibility) |
+| draw_text_wide | int | void* d2d1_render_target, const wchar_t* text_wide, float x, float y, float width, float height, const CrimsonDrawTextParams* params | Deprecated. Returns zero. [Migration](Overlays.md#compatibility) |
 | refresh | int | const char* mod_id, const char* tab_key, CrimsonRefreshScope scope | [Updates](Updates.md) |
 | set_item_callbacks | int | const char* mod_id, const char* item_key, const CrimsonItemCallbacks* callbacks | [Registration](Registration.md) |
-| set_overlay_layer | int | const char* mod_id, const char* layer_id, const CrimsonOverlayLayer* layer | [Overlays](Overlays.md) |
+| set_overlay_layer | int | const char* mod_id, const char* layer_id, const CrimsonOverlayLayer* layer | Deprecated. Returns zero. [Migration](Overlays.md#compatibility) |
 | show_dialog | CrimsonDialogHandle | const char* mod_id, const CrimsonDialogOptions* options | [Dialogs](Dialogs.md) |
 | show_input_dialog | CrimsonDialogHandle | const char* mod_id, const CrimsonInputDialogOptions* options | [Dialogs](Dialogs.md) |
 | show_multiline_input_dialog | CrimsonDialogHandle | const char* mod_id, const CrimsonInputDialogOptions* options | [Dialogs](Dialogs.md) |
@@ -46,8 +46,8 @@ On Windows x64, the current v1 table is 1032 bytes and contains api_version, str
 | set_table_cell_styles | int | const char* mod_id, const char* tab_key, const char* item_key, const CrimsonTableCellStyle* styles, uint32_t count | [Controls](Controls.md#table-cell-text-colors) |
 | copy_active_language | int | char* code, uint32_t capacity | [Localization](Localization.md) |
 | overlay_state | int state | const char* mod_id, const char* layer_id | [Overlays](Overlays.md) |
-| copy_game_font | int | wchar_t* family, uint32_t family_capacity, void** collection | [Fonts](Fonts.md) |
-| game_font_revision | uint64_t | None | [Fonts](Fonts.md) |
+| copy_game_font | int | wchar_t* family, uint32_t family_capacity, void** collection | Deprecated. Returns zero. [Migration](Overlays.md#compatibility) |
+| game_font_revision | uint64_t | None | Deprecated. Returns zero. [Migration](Overlays.md#compatibility) |
 | enable_host_persistence | int | const char* mod_id, uint32_t flags | [Host persistence](Host-Persistence.md) |
 | get_stored_value | int result | const char* mod_id, const char* tab_key, const char* item_key, CrimsonSettingValue* out_value, char* text_buffer, uint32_t text_capacity, uint32_t* out_text_bytes | [Host persistence](Host-Persistence.md) |
 | set_item_chart | int | const char* mod_id, const char* tab_key, const char* item_key, const CrimsonChart* chart | [Charts](Charts.md) |
@@ -126,12 +126,16 @@ On Windows x64, the current v1 table is 1032 bytes and contains api_version, str
 | windows_hook_remove | int | const char* mod_id, void* handle | Remove a hook created by windows_hook_install |
 | scan_imports | int | const char* module_name, CrimsonImportVisitFn visitor, void* context | Enumerate imported modules and symbols for a loaded PE64 module |
 | prepare_hook_memory | int | const char* module_name | Reserve nearby hook trampoline memory once for module_name |
-| get_overlay_backend | CrimsonOverlayBackend | None | Optional query for the running host overlay backend. [Overlay layers](Overlays.md#which-backend-draws-my-layer) |
+| get_overlay_backend | CrimsonOverlayBackend | None | Optional query for the running host overlay backend. [Which backend draws my layer](Overlays.md#which-backend-draws-my-layer) |
 | is_input_captured | int state | None | 1 while the host is capturing game input, including the main menu, the radial quick menu, standalone dialogs and the closing transition. [Enabling mods](Enabling-Mods.md) |
 | register_mod_owned | uint64_t owner | const CrimsonModRegistration* reg, uint64_t owner | Create a registration with a zero owner handle or update it with the returned handle. [Registration](Registration.md#registration-ownership) |
 | unregister_mod_owned | int | const char* mod_id, uint64_t owner | End one owned registration, failing when the handle does not match. [Registration](Registration.md#registration-ownership) |
 | open_custom_page_owned | int | const char* mod_id, const char* page_id, const CrimsonCustomPageOptions* options, const CrimsonCallbackLifetime* lifetime | Open a custom page and let the host hold one user data reference. [Pages](Pages.md) |
-| set_overlay_layer_owned | int | const char* mod_id, const char* layer_id, const CrimsonOverlayLayer* layer, const CrimsonCallbackLifetime* lifetime | Set an overlay layer and let the host hold one user data reference. [Overlays](Overlays.md) |
+| set_overlay_layer_owned | int | const char* mod_id, const char* layer_id, const CrimsonOverlayLayer* layer, const CrimsonCallbackLifetime* lifetime | Deprecated. Returns zero. [Migration](Overlays.md#compatibility) |
+| submit_draw_commands | int | const CrimsonDrawCommand* commands, uint32_t count | Accepts commands during a drawing callback. Returns zero for unavailable or invalid submissions. [Drawing](Overlays.md#submitting-commands) |
+| draw_editor | uint32_t flags | CrimsonTextEditorHandle editor, float x, float y, float width, float height, const CrimsonTextEditorStyle* style | [Text](Text.md) |
+| get_font_info | int | CrimsonFontInfo* info | [Fonts](Fonts.md) |
+| set_draw_layer | int | const char* mod_id, const char* layer_id, const CrimsonDrawLayer* config | Adds or updates a command or native layer. Pass null to remove the layer. [Layers](Overlays.md#registering-a-layer) |
 
 Use CRIMSON_API_HAS to check an operation against the returned table size before calling it. [Versions](Versions.md) explains shorter version 1 tables and ownership.
 
@@ -143,13 +147,10 @@ The Toast operations accept CrimsonToastStyle values CRIMSON_TOAST_SHORT (0), CR
 | --- | --- | --- | --- |
 | CrimsonModMenu_GetApi | int | uint32_t api_version, void* out_api, uint32_t out_size | Acquire the single API table |
 | CrimsonModMenu_Shutdown | void | None | Stop the host through its lifecycle entry point |
-| CrimsonModMenu_CopyGameFont | int | wchar_t* family, uint32_t family_capacity, void** collection | Acquire the current game font with an owned collection reference |
-| CrimsonModMenu_GameFontRevision | uint64_t | None | Observe game font state changes |
-| CrimsonModMenu_OverlayState | int state | const char* mod_id, const char* layer_id | Query an absent, disabled, or enabled layer |
-| CrimsonModMenu_IsModEnabled | int state | const char* mod_id | Query whether the player [enabled](Enabling-Mods.md) a mod |
-| CrimsonModMenu_SetEnabledListener | int | const char* mod_id, CrimsonModEnabledChangedFn on_changed, void* user_data, uint32_t flags | Receive [enable](Enabling-Mods.md) changes or declare a restart requirement |
+| CrimsonModMenu_IsModEnabled | int state | const char* mod_id | Legacy binary entry point forwarding to is_mod_enabled. Query whether the player [enabled](Enabling-Mods.md) a mod |
+| CrimsonModMenu_SetEnabledListener | int | const char* mod_id, CrimsonModEnabledChangedFn on_changed, void* user_data, uint32_t flags | Legacy binary entry point forwarding to set_enabled_listener. Receive [enable](Enabling-Mods.md) changes or declare a restart requirement |
 
-The named feature exports are retained for existing clients. New integrations use the corresponding members of the single table, including is_mod_enabled and set_enabled_listener. A mod ends its own integration with unregister_mod.
+The named feature exports are retained for existing clients and only forward to the unified table. New integrations use the corresponding members, is_mod_enabled and set_enabled_listener. The earlier CrimsonModMenu_CopyGameFont, CrimsonModMenu_GameFontRevision and CrimsonModMenu_OverlayState exports are gone: use get_font_info and overlay_state on the negotiated table, as [Versions](Versions.md#per-version-variant-map) records. A mod ends its own integration with unregister_mod.
 
 ## Author implementation guide
 

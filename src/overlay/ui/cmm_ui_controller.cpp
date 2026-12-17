@@ -6,6 +6,7 @@
 #include "../cmm_ime_candidates.h"
 #include "cmm_ui_widgets.h"
 #include "../cmm_font_loader.h"
+#include "../cmm_font_stack.h"
 #include "../cmm_key_icons.h"
 #include "../cmm_about_puzzle.h"
 #include "../cmm_overlay_assets.h"
@@ -186,12 +187,12 @@ void UiController::OpenCurrentModHomepage(const std::string& langCode) {
     OpenBrowserAsync(url);
 }
 
-// 初始化控制器：保存 DirectWrite 工厂与模块句柄，并加载字体与贴图资源
-// Initialize the controller: store the DirectWrite factory and module handle, then load fonts and sprite assets
-bool UiController::Initialize(ID2D1RenderTarget* dc, IDWriteFactory* dwriteFactory, HMODULE selfModule) {
-    m_dwriteFactory = dwriteFactory;
+// 初始化控制器：保存自身模块句柄，并加载字体与贴图资源；文本格式由主题按语言字体栈创建
+// Initialize the controller: store the module handle, then load fonts and sprite assets; the theme builds
+// text formats from the language font stack
+bool UiController::Initialize(gfx::Surface* dc, HMODULE selfModule) {
     m_selfModule = selfModule;
-    FontLoader::Instance().Initialize(selfModule, dwriteFactory);
+    FontLoader::Instance().Initialize(selfModule);
     OverlayAssets::Instance().LoadResources(dc, selfModule);
     return true;
 }
@@ -213,7 +214,6 @@ void UiController::Release() {
     m_radial.ReleaseResources();
     m_theme.Release();
     OverlayAssets::Instance().ReleaseResources();
-    m_dwriteFactory = nullptr;
 }
 
 void UiController::BeginRadialSelection() {
@@ -877,29 +877,29 @@ void UiController::CommitFileBrowserPath(const std::string& fullPath) {
     CloseFileBrowser();
 }
 
-// 用 DirectWrite HitTestPoint 将鼠标坐标精准转换为 UTF-8 字节偏移（支持单行与多行点击定位和拖拽选区）
-// Convert mouse coordinates to a UTF-8 byte offset via DirectWrite HitTestPoint (for single- and multi-line click/drag selection)
-std::size_t UiController::HitTestTextByteOffset(const std::string& utf8, const D2D1_RECT_F& textRect,
+// 用排版命中测试把鼠标坐标精准转换为 UTF-8 字节偏移（支持单行与多行点击定位和拖拽选区）
+// Convert mouse coordinates to a UTF-8 byte offset via the layout hit test (for single- and multi-line click/drag selection)
+std::size_t UiController::HitTestTextByteOffset(const std::string& utf8, const gfx::Rect& textRect,
                                                 float mouseX, float mouseY, float scrollY, bool multiline) const {
     if (utf8.empty()) return 0;
-    IDWriteTextFormat* fmt = m_model.externalEditor ? m_model.externalEditor->format.Get() : (multiline ? m_theme.FormatEditMultiline() : m_theme.FormatValueLeft());
-    if (!m_theme.DWriteFactory() || !fmt) return utf8.size();
+    gfx::TextFormat* fmt = m_model.externalEditor ? m_model.externalEditor->format.Get() : (multiline ? m_theme.FormatEditMultiline() : m_theme.FormatValueLeft());
+    if (!fmt) return utf8.size();
 
     const std::wstring w = Utf8ToWide(utf8);
     const float layoutW = std::max(10.0f, textRect.right - textRect.left);
     const float layoutH = multiline ? 20000.0f : std::max(16.0f, textRect.bottom - textRect.top);
-    IDWriteTextLayout* layout = m_theme.AcquireTextLayout(w, fmt, layoutW, layoutH);
+    gfx::TextLayoutView* layout = m_theme.AcquireTextLayout(w, fmt, layoutW, layoutH);
     if (!layout) return utf8.size();
 
-    BOOL isTrailingHit = FALSE;
-    BOOL isInside = FALSE;
-    DWRITE_HIT_TEST_METRICS metrics{};
+    // 命中结果给出 UTF-16 码元位置；尾随侧需加上该簇长度，与编辑器的 UTF-16 口径一致。
+    // The hit reports a UTF-16 code-unit position; the trailing side adds the cluster length, matching the editor's UTF-16 offsets.
+    rendering::TextHit hit{};
     const float localX = std::max(0.0f, mouseX - textRect.left + m_model.EditScroll().x);
     const float localY = std::max(0.0f, (mouseY - textRect.top) + scrollY);
-    UINT32 wPos = static_cast<UINT32>(w.size());
-    if (SUCCEEDED(layout->HitTestPoint(localX, localY, &isTrailingHit, &isInside, &metrics))) {
-        wPos = metrics.textPosition + (isTrailingHit ? metrics.length : 0u);
-        if (wPos > w.size()) wPos = static_cast<UINT32>(w.size());
+    std::uint32_t wPos = static_cast<std::uint32_t>(w.size());
+    if (layout->HitTestPoint(localX, localY, hit)) {
+        wPos = hit.position + (hit.trailing ? hit.length : 0u);
+        if (wPos > w.size()) wPos = static_cast<std::uint32_t>(w.size());
     }
     layout->Release();
 
@@ -1196,16 +1196,37 @@ void UiController::MoveCaretVertical(int lineDelta, bool extendSelection) {
     auto* layout = m_theme.AcquireTextLayout(w, m_model.externalEditor ? m_model.externalEditor->format.Get() : m_theme.FormatEditMultiline(), rect.right - rect.left, 20000.0f);
     if (!layout) return;
     const auto index = static_cast<UINT32>(Utf8ToWide(m_model.Editor().text.substr(0, m_model.Editor().caret)).size());
-    float x = 0, y = 0;
-    DWRITE_HIT_TEST_METRICS hit{};
-    if (SUCCEEDED(layout->HitTestTextPosition(index, FALSE, &x, &y, &hit))) {
+    float x = 0, y = 0, height = 0;
+    bool resolved = false;
+    // 绘制目标不提供「按文本位置取光标盒」的查询，改为按行内簇起点还原光标 x 与该行高度，口径与原先一致。
+    // The drawing target has no caret-box-from-position query, so the caret x and line height are restored from
+    // the line clusters, keeping the previous semantics.
+    const auto& lines = layout->Layout().Lines();
+    for (std::size_t i = 0; i < lines.size(); ++i) {
+        const auto& line = lines[i];
+        const std::uint32_t lineEnd = line.start + line.length + line.trailing + line.newline;
+        if (index > lineEnd && i + 1 < lines.size()) continue;
+        y = line.top;
+        height = line.height;
+        x = line.x;
+        for (std::size_t c = 0; c < line.clusters.size() && c < line.glyphs.size(); ++c) {
+            const auto& cluster = line.clusters[c];
+            if (cluster.position > index) break;
+            // 光标在簇内时先取尾随侧；下一簇起点恰为光标位置时会被更精确的值覆盖。
+            // Take the trailing side inside a cluster; an exact cluster origin at the caret overwrites it below.
+            x = line.x + cluster.x + (index > cluster.position ? line.glyphs[c].advance : 0.0f);
+            if (cluster.position == index) break;
+        }
+        resolved = true;
+        break;
+    }
+    if (resolved) {
         auto& preferred = m_model.EditScroll().preferredCaretX;
         if (preferred < 0) preferred = x;
-        const float targetY = y + (lineDelta < 0 ? -hit.height * 0.5f : hit.height * 1.5f);
-        BOOL trailing = FALSE, inside = FALSE;
-        DWRITE_HIT_TEST_METRICS target{};
-        if (SUCCEEDED(layout->HitTestPoint(preferred, targetY, &trailing, &inside, &target))) {
-            const auto offset = std::min<std::size_t>(w.size(), target.textPosition + (trailing ? target.length : 0));
+        const float targetY = y + (lineDelta < 0 ? -height * 0.5f : height * 1.5f);
+        rendering::TextHit target{};
+        if (layout->HitTestPoint(preferred, targetY, target)) {
+            const auto offset = std::min<std::size_t>(w.size(), target.position + (target.trailing ? target.length : 0));
             m_model.Editor().MoveTo(WideToUtf8(w.substr(0, offset).c_str()).size(), extendSelection);
         }
     }
@@ -1214,7 +1235,7 @@ void UiController::MoveCaretVertical(int lineDelta, bool extendSelection) {
 
 // [GameCSS] cdcommon.css:83-92 .builtin_editbox；与统一绘制器共用内边距，保证选区命中和滚动坐标一致。
 // [GameCSS] cdcommon.css:83-92 .builtin_editbox; share renderer insets so selection hits and scrolling use identical coordinates.
-D2D1_RECT_F UiController::EditingTextRect() const {
+gfx::Rect UiController::EditingTextRect() const {
     if (m_model.externalEditor) return m_model.externalEditor->textBounds;
     if (m_model.multilineModal.active) {
         const auto r = m_model.multilineModal.editorBounds;
@@ -1410,7 +1431,7 @@ void UiController::BuildVirtualKeyboardLayout(const ViewportMetrics& vp) {
     const float panelH = padTop + toolbarH + gap + rows * (keyH + gap) - gap + padBot;
     const float panelBottom = (vp.screenH - vp.originY) / vp.scale;
     const float panelTop = panelBottom - panelH;
-    vk.panelBounds = D2D1::RectF(panelLeft, panelTop, panelLeft + panelW, panelBottom);
+    vk.panelBounds = gfx::MakeRect(panelLeft, panelTop, panelLeft + panelW, panelBottom);
     vk.previewBounds = {};
     const float gridW = std::min({panelW - padX * 2.0f, vp.viewW - padX * 2.0f, 1500.0f});
     const float keyW = (gridW - (cols - 1) * gap) / cols;
@@ -1426,7 +1447,7 @@ void UiController::BuildVirtualKeyboardLayout(const ViewportMetrics& vp) {
         const float x0 = gridLeft + static_cast<float>(k.col) * (keyW + gap);
         const float w = static_cast<float>(k.colSpan) * keyW + static_cast<float>(k.colSpan - 1) * gap;
         const float y0 = gridTop + toolbarH + gap + static_cast<float>(k.row) * (keyH + gap);
-        k.bounds = D2D1::RectF(x0, y0, x0 + w, y0 + keyH);
+        k.bounds = gfx::MakeRect(x0, y0, x0 + w, y0 + keyH);
     }
     if (hasCandidates && !showInputMethods) {
         // [GameCSS] gamecommon.css:9,33-35 .fit-all/.left/.right/.row；按用户要求候选在键盘内容容器内排列，先扣除翻页按钮及间距。
@@ -1975,7 +1996,7 @@ void UiController::ProcessTextEditInput(const ViewportMetrics& vp, const std::ve
             }
             if (PointInRect(mouse.x, mouse.y, m_model.multilineModal.editorBounds)) {
                 const auto& eb = m_model.multilineModal.editorBounds;
-                const D2D1_RECT_F tr = D2D1::RectF(eb.left + 14.0f, eb.top + 12.0f, eb.right - 18.0f, eb.bottom - 12.0f);
+                const gfx::Rect tr = gfx::MakeRect(eb.left + 14.0f, eb.top + 12.0f, eb.right - 18.0f, eb.bottom - 12.0f);
                 const std::size_t off = HitTestTextByteOffset(m_model.Editor().text, EditingTextRect(), mouse.x, mouse.y, m_model.EditScroll().y, m_model.editingMultiline);
                 m_model.Editor().BeginSelection(off, std::max(1u, mouse.clickCount), mouse.shiftHeld);
                 m_model.isDraggingTextSel = true;
@@ -2052,10 +2073,10 @@ void UiController::ProcessTextEditInput(const ViewportMetrics& vp, const std::ve
             CommitTextEdit();
             return;
         }
-        // 点击单行输入框内部：使用 DirectWrite 精确命中测试定位光标并开启拖拽选区
-        // Clicking inside a single-line input box: position caret via DirectWrite hit-test and start drag selection
+        // 点击单行输入框内部：使用排版命中测试定位光标并开启拖拽选区
+        // Clicking inside a single-line input box: position caret via the layout hit test and start drag selection
         const auto& row = m_model.rows[m_model.editingRowIndex];
-        const D2D1_RECT_F tr = D2D1::RectF(row.controlBounds.left + 20.0f, row.bounds.top + 4.0f,
+        const gfx::Rect tr = gfx::MakeRect(row.controlBounds.left + 20.0f, row.bounds.top + 4.0f,
                                            row.controlBounds.right - 24.0f, row.bounds.bottom - 4.0f);
         const std::size_t off = HitTestTextByteOffset(m_model.Editor().text, EditingTextRect(), mouse.x, mouse.y, 0.0f, false);
         m_model.Editor().BeginSelection(off, std::max(1u, mouse.clickCount), mouse.shiftHeld);
@@ -2601,7 +2622,7 @@ void UiController::ComputeLayout(const ViewportMetrics& vp, InputDevice dev, con
         // [GameCSS] tabbar.css:50,93-94：容器 top=78，按键 translate-y=7px。
         // [GameCSS] tabbar.css:50,93-94: container top=78 and keyguide translate-y=7px.
         const float guideY = 85.0f;
-        m_model.prevTabGuideBounds = D2D1::RectF(Layout::kTabbarLeft, guideY,
+        m_model.prevTabGuideBounds = gfx::MakeRect(Layout::kTabbarLeft, guideY,
                                                  Layout::kTabbarLeft + Layout::kTabKeyguideSize, guideY + Layout::kTabKeyguideSize);
         // [GameCSS] templatecommon.css:4414 .sub-tabbar-leftKeyGuide 绝对定位，不挤动页签容器。
         // [GameCSS] templatecommon.css:4414 .sub-tabbar-leftKeyGuide is absolutely positioned and does not shift the tab container.
@@ -2619,7 +2640,7 @@ void UiController::ComputeLayout(const ViewportMetrics& vp, InputDevice dev, con
             tab.bounds = {0, 0, 0, 0};
             continue;
         }
-        tab.bounds = D2D1::RectF(tabX, Layout::kTabbarTop, tabX + tw, Layout::kTabbarTop + Layout::kTabbarHeight);
+        tab.bounds = gfx::MakeRect(tabX, Layout::kTabbarTop, tabX + tw, Layout::kTabbarTop + Layout::kTabbarHeight);
         // [GameCSS] templatecommon.css:4368,4369,4406 页签 flex 容器和 header 未指定额外 gap 或项间 margin。
         // [GameCSS] templatecommon.css:4368,4369,4406 the tab flex container and headers specify no extra gap or inter-item margin.
         tabX += tw;
@@ -2629,15 +2650,15 @@ void UiController::ComputeLayout(const ViewportMetrics& vp, InputDevice dev, con
         // [GameCSS] tabbar.css:50,93-94：容器 top=78，按键 translate-y=7px。
         // [GameCSS] tabbar.css:50,93-94: container top=78 and keyguide translate-y=7px.
         const float guideY = 85.0f;
-        m_model.nextTabGuideBounds = D2D1::RectF(tabX - 15.0f, guideY,
+        m_model.nextTabGuideBounds = gfx::MakeRect(tabX - 15.0f, guideY,
                                                  tabX - 15.0f + Layout::kTabKeyguideSize, guideY + Layout::kTabKeyguideSize);
     }
 
-    // 真实精确计算长文本排版高度（严格使用 DirectWrite 文本布局度量，杜绝字符估算误差；计算后缓存避免每帧重复创建）
-    // Accurately measure true layout height of long text (strictly uses DirectWrite metrics, cached to avoid recreating every frame)
+    // 真实精确计算长文本排版高度（严格使用绘制目标的排版度量，杜绝字符估算误差；计算后缓存避免每帧重复创建）
+    // Accurately measure true layout height of long text (strictly the drawing target's layout metrics, cached to avoid recreating every frame)
     float contentTop = 0.0f;
     for (auto& row : m_model.rows) {
-        if (row.kind == RowKind::Table && m_theme.FormatTable() && m_theme.DWriteFactory()) {
+        if (row.kind == RowKind::Table && m_theme.FormatTable()) {
             // [GameCSS] settingsview.css:60,64：53px 为最小行高，25px 与 15px 为文字边距；超长正文按实际字体换行扩展。
             // [GameCSS] settingsview.css:60,64: use a 53px minimum height and 25px, 15px text margins; expand wrapped text using actual font metrics.
             const bool headers = !row.item.table_headers.empty();
@@ -2673,13 +2694,13 @@ void UiController::ComputeLayout(const ViewportMetrics& vp, InputDevice dev, con
                             : (index < row.item.table_cells.size() ? &row.item.table_cells[index] : nullptr);
                         if (!text || text->empty()) continue;
                         const auto wide = Utf8ToWide(*text);
-                        IDWriteTextLayout* layout = nullptr;
-                        if (SUCCEEDED(m_theme.DWriteFactory()->CreateTextLayout(wide.data(), static_cast<UINT32>(wide.size()),
-                                m_theme.FormatTable(), width, 16777216.0f, &layout))) {
-                            DWRITE_TEXT_METRICS metrics{};
-                            if (SUCCEEDED(layout->GetMetrics(&metrics))) height = std::max(height,
+                        // 排版结果由主题缓存并在用后释放；高度直接取绘制目标的度量。
+                        // The theme caches the layout and hands out a reference; the height comes straight from the drawing target's metrics.
+                        gfx::TextLayoutView* layout = m_theme.AcquireTextLayout(wide, m_theme.FormatTable(), width, 16777216.0f);
+                        if (layout) {
+                            const auto& metrics = layout->GetMetrics();
+                            height = std::max(height,
                                 std::ceil(metrics.height) + Layout::kTableRowHeight - m_theme.FormatTable()->GetFontSize());
-                            else complete = false;
                             layout->Release();
                         } else complete = false;
                     }
@@ -2719,23 +2740,21 @@ void UiController::ComputeLayout(const ViewportMetrics& vp, InputDevice dev, con
                 combined += body;
             }
             const float textW = Layout::kListWidth - 48.0f;
-            IDWriteTextLayout* layout = nullptr;
-            if (m_theme.DWriteFactory() && m_theme.FormatDescBody()) {
-                if (SUCCEEDED(m_theme.DWriteFactory()->CreateTextLayout(
-                        combined.c_str(), static_cast<UINT32>(combined.size()),
-                        m_theme.FormatDescBody(), textW, 10000000.0f, &layout))) {
-                    DWRITE_TEXT_METRICS tm{};
-                    if (SUCCEEDED(layout->GetMetrics(&tm))) {
-                        // 真实排版计算高度 + 上下各 16px 内边距（最小 53px）
-                        // True formatted layout height + 16px top/bottom padding (min 53px)
-                        row.row_height = std::max(53.0f, std::ceil(tm.height) + 32.0f);
-                        row.height_computed = true;
-                        // [GameHTML] settingsview.html:261 #SettingContainer：长正文保留完整高度供滚动，不截断到固定视口。
-                        // [GameHTML] settingsview.html:261 #SettingContainer: retain full body height for scrolling instead of truncating to a fixed viewport.
-                        row.long_text = std::move(combined);
-                        row.long_layout = layout;
-                        row.long_format_revision = m_theme.TextFormatRevision();
-                    }
+            if (m_theme.FormatDescBody()) {
+                // 布局指针由模型持有，绘制与度量共用同一份排版。
+                // The model owns the layout pointer so drawing and measuring share one layout.
+                gfx::TextLayoutView* layout = m_theme.AcquireTextLayout(combined, m_theme.FormatDescBody(), textW, 10000000.0f);
+                if (layout) {
+                    const auto& tm = layout->GetMetrics();
+                    // 真实排版计算高度 + 上下各 16px 内边距（最小 53px）
+                    // True formatted layout height + 16px top/bottom padding (min 53px)
+                    row.row_height = std::max(53.0f, std::ceil(tm.height) + 32.0f);
+                    row.height_computed = true;
+                    // [GameHTML] settingsview.html:261 #SettingContainer：长正文保留完整高度供滚动，不截断到固定视口。
+                    // [GameHTML] settingsview.html:261 #SettingContainer: retain full body height for scrolling instead of truncating to a fixed viewport.
+                    row.long_text = std::move(combined);
+                    row.long_layout = layout;
+                    row.long_format_revision = m_theme.TextFormatRevision();
                     layout->Release();
                 }
             }
@@ -2747,12 +2766,11 @@ void UiController::ComputeLayout(const ViewportMetrics& vp, InputDevice dev, con
             // [GameCSS] settingsview.css:64 与 templatecommon.css:364：真实图标与显式空位共用文字缩进，并与绘制宽度一致。
             const float width = Layout::kListWidth - (whole ? 15.0f : Layout::kControlColW + 16.0f) -
                 row.TitleTextInset();
-            const auto measure = [&](const std::string& text, IDWriteTextFormat* format) {
+            const auto measure = [&](const std::string& text, gfx::TextFormat* format) {
                 const auto wide = Utf8ToWide(text);
                 float result = 0;
                 if (auto* layout = m_theme.AcquireTextLayout(wide, format, width, 20000)) {
-                    DWRITE_TEXT_METRICS metrics{};
-                    if (SUCCEEDED(layout->GetMetrics(&metrics))) result = std::ceil(metrics.height);
+                    result = std::ceil(layout->GetMetrics().height);
                     layout->Release();
                 }
                 return result;
@@ -2795,7 +2813,7 @@ void UiController::ComputeLayout(const ViewportMetrics& vp, InputDevice dev, con
     float y = std::floor(listTop - m_model.scrollOffset);
     for (auto& row : m_model.rows) {
         const float h = row.row_height;
-        const D2D1_RECT_F full = D2D1::RectF(Layout::kListLeft, y, Layout::kListLeft + Layout::kListWidth, y + h);
+        const gfx::Rect full = gfx::MakeRect(Layout::kListLeft, y, Layout::kListLeft + Layout::kListWidth, y + h);
         y += h + Layout::kRowGap;
 
         if (full.bottom < listTop || full.top > listBottom) {
@@ -2816,15 +2834,15 @@ void UiController::ComputeLayout(const ViewportMetrics& vp, InputDevice dev, con
         row.bounds = full;
         const float ctrlLeft = full.right - Layout::kControlColW;
         const float ctrlRight = full.right;
-        row.controlBounds = D2D1::RectF(ctrlLeft, full.top, ctrlRight, full.bottom);
+        row.controlBounds = gfx::MakeRect(ctrlLeft, full.top, ctrlRight, full.bottom);
 
         const float arrowTop = std::floor(full.top + (h - Layout::kArrowH) * 0.5f);
-        row.leftArrowBounds = D2D1::RectF(ctrlLeft + Layout::kArrowMargin, arrowTop,
+        row.leftArrowBounds = gfx::MakeRect(ctrlLeft + Layout::kArrowMargin, arrowTop,
                                           ctrlLeft + Layout::kArrowMargin + Layout::kArrowW, arrowTop + Layout::kArrowH);
-        row.rightArrowBounds = D2D1::RectF(ctrlRight - Layout::kArrowMargin - Layout::kArrowW, arrowTop,
+        row.rightArrowBounds = gfx::MakeRect(ctrlRight - Layout::kArrowMargin - Layout::kArrowW, arrowTop,
                                            ctrlRight - Layout::kArrowMargin, arrowTop + Layout::kArrowH);
         if (row.kind == RowKind::Button) {
-            row.inlineBtnBounds = D2D1::RectF(ctrlRight - 200.0f, full.top + 9.0f,
+            row.inlineBtnBounds = gfx::MakeRect(ctrlRight - 200.0f, full.top + 9.0f,
                                               ctrlRight - 20.0f, full.bottom - 9.0f);
         } else {
             row.inlineBtnBounds = {0, 0, 0, 0};
@@ -2833,11 +2851,11 @@ void UiController::ComputeLayout(const ViewportMetrics& vp, InputDevice dev, con
         if (row.kind == RowKind::ReorderItem) {
             // [GameCSS] settingsview.css:39-41 使用原生 24x33 左右箭头布局排序区域，右侧保留开关与分页点点击区
             // [GameCSS] settingsview.css:39-41 use native 24x33 left/right arrows for ordering, with the toggle area on the right
-            row.upArrowBounds = D2D1::RectF(ctrlLeft + Layout::kArrowMargin, arrowTop,
+            row.upArrowBounds = gfx::MakeRect(ctrlLeft + Layout::kArrowMargin, arrowTop,
                                             ctrlLeft + Layout::kArrowMargin + Layout::kArrowW, arrowTop + Layout::kArrowH);
-            row.downArrowBounds = D2D1::RectF(ctrlLeft + 150.0f, arrowTop,
+            row.downArrowBounds = gfx::MakeRect(ctrlLeft + 150.0f, arrowTop,
                                               ctrlLeft + 150.0f + Layout::kArrowW, arrowTop + Layout::kArrowH);
-            row.toggleBounds = D2D1::RectF(ctrlLeft + 210.0f, full.top + 4.0f,
+            row.toggleBounds = gfx::MakeRect(ctrlLeft + 210.0f, full.top + 4.0f,
                                            ctrlRight - 20.0f, full.bottom - 4.0f);
         } else {
             row.upArrowBounds = {0, 0, 0, 0};
@@ -2852,7 +2870,7 @@ void UiController::ComputeLayout(const ViewportMetrics& vp, InputDevice dev, con
             const float trackLeft = std::floor(ctrlLeft + 88.0f);
             const float trackRight = trackLeft + Layout::kGaugeWidth;
             const float trackTop = full.top + (h - kTrackHitH) * 0.5f;
-            row.sliderTrackBounds = D2D1::RectF(trackLeft, trackTop, trackRight, trackTop + kTrackHitH);
+            row.sliderTrackBounds = gfx::MakeRect(trackLeft, trackTop, trackRight, trackTop + kTrackHitH);
         } else {
             row.sliderTrackBounds = {0, 0, 0, 0};
         }
@@ -2925,11 +2943,11 @@ void UiController::ComputeLayout(const ViewportMetrics& vp, InputDevice dev, con
         const float cx = std::floor(vp.viewW * 0.5f);
         const float top = std::floor((vp.ContentHeight() - mh) * 0.38f);
         const float left = std::floor(cx - mw * 0.5f);
-        sb.panelBounds = D2D1::RectF(left, top, left + mw, top + mh);
-        sb.barBounds = D2D1::RectF(left + 22.0f, top + 20.0f, left + mw - 22.0f, top + 66.0f);
+        sb.panelBounds = gfx::MakeRect(left, top, left + mw, top + mh);
+        sb.barBounds = gfx::MakeRect(left + 22.0f, top + 20.0f, left + mw - 22.0f, top + 66.0f);
         // [GameCSS] templatecommon.css:2971 .modal-message-keyguide-section：结果列表为底部 60px 按键区留出空间。
         // [GameCSS] templatecommon.css:2971 .modal-message-keyguide-section: reserve the bottom 60px action strip beneath results.
-        sb.listBounds = D2D1::RectF(left + 22.0f, sb.barBounds.bottom + 22.0f, left + mw - 22.0f, top + mh - 70.0f);
+        sb.listBounds = gfx::MakeRect(left + 22.0f, sb.barBounds.bottom + 22.0f, left + mw - 22.0f, top + mh - 70.0f);
 
         const float rowH = 48.0f;
         const float rowStride = rowH + 4.0f;
@@ -2942,7 +2960,7 @@ void UiController::ComputeLayout(const ViewportMetrics& vp, InputDevice dev, con
 
         float ry = std::floor(sb.listBounds.top - sb.scrollOffset);
         for (auto& r : sb.results) {
-            r.bounds = D2D1::RectF(sb.listBounds.left, ry, sb.listBounds.right, ry + rowH);
+            r.bounds = gfx::MakeRect(sb.listBounds.left, ry, sb.listBounds.right, ry + rowH);
             ry += rowStride;
         }
     } else {
@@ -2959,8 +2977,8 @@ void UiController::ComputeLayout(const ViewportMetrics& vp, InputDevice dev, con
         const float cx = std::floor(vp.viewW * 0.5f);
         const float top = std::floor((vp.ContentHeight() - mh) * 0.48f);
         const float left = std::floor(cx - mw * 0.5f);
-        m_model.multilineModal.panelBounds = D2D1::RectF(left, top, left + mw, top + mh);
-        m_model.multilineModal.editorBounds = D2D1::RectF(cx - 410.0f, top + 66.0f, cx + 410.0f, top + mh - 74.0f);
+        m_model.multilineModal.panelBounds = gfx::MakeRect(left, top, left + mw, top + mh);
+        m_model.multilineModal.editorBounds = gfx::MakeRect(cx - 410.0f, top + 66.0f, cx + 410.0f, top + mh - 74.0f);
 
     }
 
@@ -2985,7 +3003,7 @@ void UiController::ComputeLayout(const ViewportMetrics& vp, InputDevice dev, con
     // The file browser uses a top path and two columns, with drives in a separate modal.
     if (m_model.fileBrowser.active) {
         auto& fb = m_model.fileBrowser;
-        fb.panelBounds = D2D1::RectF(0.0f, 0.0f, vp.viewW, vp.ContentHeight());
+        fb.panelBounds = gfx::MakeRect(0.0f, 0.0f, vp.viewW, vp.ContentHeight());
 
         // [GameCSS] settingsview.css:14,64、templatecommon.css:364：沿用导航高度与列表图标中心，按用户要求移除重复盘符按钮。
         // [GameCSS] settingsview.css:14,64, templatecommon.css:364: retain navigation height and list icon alignment, removing the duplicate drive button as requested.
@@ -3016,7 +3034,7 @@ void UiController::ComputeLayout(const ViewportMetrics& vp, InputDevice dev, con
         fb.driveListBounds = {driveLeft + 22.0f, driveTop + 60.0f, driveLeft + 758.0f, driveTop + driveHeight - 60.0f};
         // [GameCSS] settingsview.css:64 height:53px、margin:2px：独立盘符行与文件行共用高度，滚动时保留可见焦点。
         // [GameCSS] settingsview.css:64 height:53px, margin:2px: drive and file rows share their height and keep focus visible while scrolling.
-        fb.driveOptionBounds.assign(fb.drives.size(), D2D1_RECT_F{});
+        fb.driveOptionBounds.assign(fb.drives.size(), gfx::Rect{});
         for (std::size_t i = fb.driveFirstVisible; i < fb.drives.size() && i < fb.driveFirstVisible + visibleDrives; ++i) {
             const float y = fb.driveListBounds.top + (i - fb.driveFirstVisible) * driveStride;
             fb.driveOptionBounds[i] = {fb.driveListBounds.left, y, fb.driveListBounds.right, y + Layout::kRowHeight};
@@ -3024,7 +3042,7 @@ void UiController::ComputeLayout(const ViewportMetrics& vp, InputDevice dev, con
 
         // 左栏主体：与主设置列表完全一致的 y = listTop..listBottom 区域 + 平滑滚动 + 原生可拖拽滚动条
         // Left list body: identical y = listTop..listBottom bounds as settings list + smooth scroll + draggable native scrollbar
-        fb.listBounds = D2D1::RectF(Layout::kListLeft, listTop, Layout::kListLeft + Layout::kListWidth, listBottom);
+        fb.listBounds = gfx::MakeRect(Layout::kListLeft, listTop, Layout::kListLeft + Layout::kListWidth, listBottom);
         const float itemH = Layout::kRowHeight;
         const float itemStride = itemH + Layout::kRowGap;
         const float totalH = static_cast<float>(fb.EntryCount()) * itemStride;
@@ -3060,10 +3078,10 @@ void UiController::ComputeLayout(const ViewportMetrics& vp, InputDevice dev, con
         fb.cancelBtnBounds = {dLeft + btnW + 16.0f, btnY, dRight, listBottom};
         // [GameHTML] modalmessage.thtml:1745 的独立输入框；[GameCSS] cdcommon.css:86-92 的输入材质；按用户要求随键盘占位向上移动。
         // [GameHTML] modalmessage.thtml:1745 separate input; [GameCSS] cdcommon.css:86-92 input material; move above the keyboard inset as requested.
-        fb.fileNameBounds = showFileName ? D2D1::RectF(dLeft, btnY - 76.0f, dRight, btnY - 30.0f) : D2D1_RECT_F{};
+        fb.fileNameBounds = showFileName ? gfx::MakeRect(dLeft, btnY - 76.0f, dRight, btnY - 30.0f) : gfx::Rect{};
         // [GameHTML] modalmessage.thtml:1745 #ModalMessageInputText：按用户要求移除键盘入口，左右复用统一输入框的 14px 留白。
         // [GameHTML] modalmessage.thtml:1745 #ModalMessageInputText: remove the keyboard affordance as requested and reuse the unified input's 14px inset on both sides.
-        fb.fileNameTextBounds = showFileName ? D2D1::RectF(dLeft + 14.0f, fb.fileNameBounds.top + 2.0f, dRight - 14.0f, fb.fileNameBounds.bottom - 2.0f) : D2D1_RECT_F{};
+        fb.fileNameTextBounds = showFileName ? gfx::MakeRect(dLeft + 14.0f, fb.fileNameBounds.top + 2.0f, dRight - 14.0f, fb.fileNameBounds.bottom - 2.0f) : gfx::Rect{};
 
     }
 
@@ -3075,7 +3093,7 @@ void UiController::ComputeLayout(const ViewportMetrics& vp, InputDevice dev, con
         const float thumbH = std::max(44.0f, std::floor(listHeight * (listHeight / m_model.totalContentHeight)));
         const float thumbY = std::floor(listTop + (maxScroll > 0.0f ? (m_model.scrollOffset / maxScroll) * (listHeight - thumbH) : 0.0f));
         const auto track = Layout::SettingsScrollTrack(
-            D2D1::RectF(Layout::kListLeft, listTop, Layout::kListLeft + Layout::kListWidth, listBottom));
+            gfx::MakeRect(Layout::kListLeft, listTop, Layout::kListLeft + Layout::kListWidth, listBottom));
         m_model.scrollbarTrackBounds = Layout::SettingsScrollHitBounds(track);
         m_model.scrollbarThumbBounds = Layout::SettingsScrollThumb(track, thumbY, thumbH);
     } else {
@@ -3097,10 +3115,10 @@ void UiController::ComputeLayout(const ViewportMetrics& vp, InputDevice dev, con
     auto makeKey = [&](unsigned vk, unsigned padBit) {
         if (pad) {
             const KeyIconRect r = PadIconRectForBit(padBit);
-            return std::make_pair(AtlasId::Keyguide00, D2D1::RectF(r.x, r.y, r.x + r.w, r.y + r.h));
+            return std::make_pair(AtlasId::Keyguide00, gfx::MakeRect(r.x, r.y, r.x + r.w, r.y + r.h));
         }
         const KeyIconRect r = KeyIconRectForVK(vk);
-        return std::make_pair(AtlasId::Keyguide01, D2D1::RectF(r.x, r.y, r.x + r.w, r.y + r.h));
+        return std::make_pair(AtlasId::Keyguide01, gfx::MakeRect(r.x, r.y, r.x + r.w, r.y + r.h));
     };
 
     const std::wstring lblSelect  = Utf8ToWide(I18nManager::Instance().GetText("cmm_key_select", "Select"));
@@ -3417,7 +3435,7 @@ void UiController::ComputeLayout(const ViewportMetrics& vp, InputDevice dev, con
 
     // [GameHTML] keyguide.thtml:40-63,530：文件与编辑弹窗复用同一组件，确认半秒，空闲不绘制进度。
     // [GameHTML] keyguide.thtml:40-63,530: file/editor modals reuse the component with a half-second confirmation and no idle progress.
-    auto layoutEditorActions=[&](auto& modal,const D2D1_RECT_F& area,const std::wstring& label,unsigned key) {
+    auto layoutEditorActions=[&](auto& modal,const gfx::Rect& area,const std::wstring& label,unsigned key) {
         // [GameHTML] subsettingsview.html:128-130 #OptionPresetKeyguideApplySet：文件选择使用 A 应用，文本编辑保留 Start 确认。
         // [GameHTML] subsettingsview.html:128-130 #OptionPresetKeyguideApplySet: file selection applies with A; text editing retains Start confirmation.
         const auto icon=makeKey(key,m_model.isEditingText ? 4 : 12), cancel=makeKey(VK_ESCAPE,13);
@@ -3473,7 +3491,7 @@ void UiController::ComputeLayout(const ViewportMetrics& vp, InputDevice dev, con
             barY -= Layout::kKeyguideBarH + 10.0f;
             m_model.keyguideExtraHeight += Layout::kKeyguideBarH + 10.0f;
         }
-        it->bounds = D2D1::RectF(curRight - itemW, barY, curRight, barY + Layout::kKeyguideBarH);
+        it->bounds = gfx::MakeRect(curRight - itemW, barY, curRight, barY + Layout::kKeyguideBarH);
         curRight -= itemW;
     }
 }
@@ -4325,7 +4343,7 @@ bool UiController::ProcessInputsCore(const ViewportMetrics& vp, const std::vecto
             if (row.kind == RowKind::Slider || row.kind == RowKind::ColorChannel || row.kind == RowKind::RangeSlider) {
                 // 滑块轨道上下各扩大 14px 作为点击热区
                 // Expand the slider track hit area by 14px above and below
-                D2D1_RECT_F hitTrack = row.sliderTrackBounds;
+                gfx::Rect hitTrack = row.sliderTrackBounds;
                 hitTrack.top -= 14.0f;
                 hitTrack.bottom += 14.0f;
                 if (PointInRect(mouse.x, mouse.y, hitTrack)) {
@@ -4378,12 +4396,12 @@ bool UiController::ProcessInputsCore(const ViewportMetrics& vp, const std::vecto
 
 // 渲染一帧：重建模型、计算布局、处理输入、更新动画计时，最后绘制背景/页签栏/列表/详情页/提示栏/光标
 // Render one frame: rebuild the model, compute layout, process input, update animation timers, then draw backdrop/tabbar/list/details/keyguides/cursor
-bool UiController::RenderFrame(ID2D1RenderTarget* dc, float screenWidth, float screenHeight,
+bool UiController::RenderFrame(gfx::Surface* dc, float screenWidth, float screenHeight,
                                const std::string& currentLanguage) {
     if (!dc || screenWidth <= 0.0f || screenHeight <= 0.0f) return true;
     (void)FontLoader::Instance().IsReady();
 
-    m_theme.EnsureResources(dc, m_dwriteFactory, m_selfModule, currentLanguage);
+    m_theme.EnsureResources(dc, m_selfModule, currentLanguage);
     if (!m_model.isClosing) PollFileBrowserIO();
 
 #ifdef CMM_UNIT_TESTS
@@ -4725,33 +4743,29 @@ bool UiController::RenderFrame(ID2D1RenderTarget* dc, float screenWidth, float s
     ctx.keyguidesInteractive = !inputBlocked;
 
     m_currentContext = &ctx;
-    dc->SetTransform(D2D1::Matrix3x2F::Identity());
+    dc->SetTransform(gfx::Matrix{});
     Widgets::RenderBackdrop(ctx, screenWidth, screenHeight);
 
     // 纯透明度淡入淡出，不做上下平移动画
     // Pure opacity fade in/out, no vertical slide animation
     const bool useFadeLayer = (openAlpha < 0.999f);
     if (useFadeLayer) {
-        D2D1_LAYER_PARAMETERS lp{};
-        lp.contentBounds = D2D1::RectF(0.0f, 0.0f, screenWidth, screenHeight);
-        lp.maskAntialiasMode = D2D1_ANTIALIAS_MODE_PER_PRIMITIVE;
-        lp.opacity = openAlpha;
-        dc->PushLayer(lp, nullptr);
+        // 图层只承载整体不透明度；内容范围由绘制目标自行裁剪。
+        // The layer carries only the overall opacity; the drawing target handles the content bounds.
+        dc->PushLayer(openAlpha);
     }
 
-    dc->SetTransform(D2D1::Matrix3x2F::Scale(vp.scale, vp.scale) *
-                     D2D1::Matrix3x2F::Translation(vp.originX, vp.originY));
-    // 轻量级图层淡入辅助：仅在 alpha < 0.999 时压入 D2D 图层，静止帧零开销
-    // Lightweight opacity-layer helper: pushes a D2D layer only while alpha < 0.999 (zero cost once settled)
-    auto renderWithFade = [&](float alpha, auto&& drawFn, D2D1_RECT_F bounds = {}) {
+    dc->SetTransform(gfx::Matrix::Scale(vp.scale, vp.scale) *
+                     gfx::Matrix::Translation(vp.originX, vp.originY));
+    // 轻量级图层淡入辅助：仅在 alpha < 0.999 时压入透明度图层，静止帧零开销
+    // Lightweight opacity-layer helper: pushes an opacity layer only while alpha < 0.999 (zero cost once settled)
+    auto renderWithFade = [&](float alpha, auto&& drawFn, gfx::Rect bounds = {}) {
+        (void)bounds;
         if (alpha < 0.999f) {
-            D2D1_LAYER_PARAMETERS mlp{};
-            mlp.contentBounds = D2D1::RectF(-vp.originX / vp.scale, -vp.originY / vp.scale,
-                                            vp.viewW + vp.originX / vp.scale, vp.viewH + vp.originY / vp.scale);
-            if (bounds.right > bounds.left) mlp.contentBounds = bounds;
-            mlp.maskAntialiasMode = D2D1_ANTIALIAS_MODE_PER_PRIMITIVE;
-            mlp.opacity = alpha;
-            dc->PushLayer(mlp, nullptr);
+            // 内容范围由绘制目标裁剪，这里只需不透明度；bound 参数保留既有调用形状。
+            // The drawing target clips the content, so only the opacity is needed; the bounds parameter keeps
+            // the existing call shape.
+            dc->PushLayer(alpha);
             drawFn();
             dc->PopLayer();
         } else {
@@ -4880,7 +4894,7 @@ bool UiController::RenderFrame(ID2D1RenderTarget* dc, float screenWidth, float s
     if (m_model.externalEditor && (!m_model.externalEditor->alive || m_model.externalEditor->lastDrawFrame != m_frameNumber)) CancelTextEdit();
     m_currentContext = nullptr;
     if (useFadeLayer) {
-        dc->SetTransform(D2D1::Matrix3x2F::Identity());
+        dc->SetTransform(gfx::Matrix{});
         dc->PopLayer();
     }
     return !closeRequested;
@@ -4935,8 +4949,8 @@ void UiController::UpdateRowTooltip(const ViewportMetrics& vp, InputDevice dev, 
 
 // [GameCSS] cdcommon.css:86-92 .builtin_editbox；cdcommon_font.css:9 Basefont：外部调用使用同一编辑器，允许覆盖字体及外观。
 // [GameCSS] cdcommon.css:86-92 .builtin_editbox; cdcommon_font.css:9 Basefont: external callers share the editor and may override font and appearance.
-std::uint32_t UiController::DrawExternalTextEditor(const std::shared_ptr<ExternalTextEditor>& field, ID2D1RenderTarget* dc,
-                                                  const D2D1_RECT_F& bounds, const CrimsonTextEditorStyle* style) {
+std::uint32_t UiController::DrawExternalTextEditor(const std::shared_ptr<ExternalTextEditor>& field, gfx::Surface* dc,
+                                                  const gfx::Rect& bounds, const CrimsonTextEditorStyle* style) {
     if (!m_currentContext || m_currentContext->dc != dc || !field->alive) return 0;
     const auto& base = *m_currentContext;
     field->lastDrawFrame = m_frameNumber;
@@ -4952,12 +4966,17 @@ std::uint32_t UiController::DrawExternalTextEditor(const std::shared_ptr<Externa
     const float fontSize = field->style.font_size > 0 ? field->style.font_size : 24.0f;
     if (!field->format || field->resolvedFamily != family || field->resolvedFontSize != fontSize) {
         field->format.Reset();
-        m_dwriteFactory->CreateTextFormat(family.c_str(), field->fontFamily.empty() ? FontLoader::Instance().GetFontCollection().Get() : nullptr,
-            DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, fontSize, L"", &field->format);
-        if (!field->format) return 0;
-        FontLoader::Instance().ApplyFontFallback(field->format.Get());
-        field->format->SetWordWrapping(field->multiline ? DWRITE_WORD_WRAPPING_WRAP : DWRITE_WORD_WRAPPING_NO_WRAP);
-        field->format->SetParagraphAlignment(field->multiline ? DWRITE_PARAGRAPH_ALIGNMENT_NEAR : DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        // 文本样式不再绑定字体族：字体面由语言字体栈逐字选择，族名只作为重建判据保留。
+        // Text styles no longer bind a family: the language font stack picks faces per glyph, and the family
+        // name only remains the rebuild key.
+        gfx::TextFormatHolder created = gfx::CreateTextFormat();
+        if (!created) return 0;
+        created->SetFontSize(fontSize);
+        created->SetTextAlignment(gfx::TextAlign::Leading);
+        created->SetWordWrapping(field->multiline ? gfx::TextWrap::Wrap : gfx::TextWrap::None);
+        created->SetParagraphAlignment(field->multiline ? gfx::ParagraphAlign::Near : gfx::ParagraphAlign::Center);
+        created->SetFonts(FontStackCache::Instance().Get(base.langCode));
+        field->format.Attach(created.release());
         field->resolvedFamily = family; field->resolvedFontSize = fontSize;
     }
     if ((field->requestFocus || (m_frameMouse.leftClicked && PointInRect(base.mouseX, base.mouseY, bounds))) &&

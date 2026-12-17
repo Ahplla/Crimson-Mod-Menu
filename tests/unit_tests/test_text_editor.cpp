@@ -120,7 +120,7 @@ int TestExternalTextEditorRendering() {
         CrimsonTextEditorStyle style{};
         TestApi().default_text_editor_style(&style);
         if (p.customFont) { style.font_family = L"Segoe UI"; style.font_size = 30; }
-        p.flags = TestApi().draw_text_editor(p.handle, ctx->d2d1_render_target, ctx->left, ctx->top,
+        p.flags = TestApi().draw_editor(p.handle, ctx->left, ctx->top,
                                                760, std::min(300.0f, ctx->bottom - ctx->top), &style);
     };
     callbacks.on_exit = [](const char*, void* data) { ++static_cast<Page*>(data)->exits; };

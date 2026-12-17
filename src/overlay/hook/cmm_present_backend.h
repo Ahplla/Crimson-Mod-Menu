@@ -1,12 +1,13 @@
 #pragma once
 
 #include <windows.h>
-#include <d2d1.h>
+#include "rendering/cmm_gfx.h"
 #include <d3d11.h>
 #include <d3d11_4.h>
 #include <d3d12.h>
-#include <dwrite.h>
+#include "rendering/cmm_gfx.h"
 #include <dxgi1_4.h>
+#include "rendering/cmm_gpu_draw.h"
 
 #include <array>
 #include <atomic>
@@ -14,14 +15,14 @@
 #include <functional>
 #include <mutex>
 
-// 本文件：PresentBackend 渲染后端声明 —— D3D12 原生命令列表合成、D3D11 兼容路径与软件 D2D DIB 回退，覆盖 SDR/scRGB/HDR10
-// This file: declares the PresentBackend render backend — native D3D12 command-list compositing, the D3D11 compatibility path, and the software D2D DIB fallback, covering SDR/scRGB/HDR10.
+// 本文件：PresentBackend 渲染后端声明 —— D3D12 原生命令列表合成与 D3D11 GPU 绘制，覆盖 SDR/scRGB/HDR10
+// This file: declares the PresentBackend render backend — native D3D12 and D3D11 GPU drawing and compositing, covering SDR/scRGB/HDR10.
 
 namespace cmm::hook {
 
-// 渲染回调：由 Present 钩子在软件 D2D DIB 上完成本帧 UI 绘制，返回 false 表示请求关闭菜单
-// Render callback: invoked by the Present hook to draw the UI frame on the software D2D DIB; returning false requests closing the menu
-using PresentRenderCallback = std::function<bool(ID2D1RenderTarget* dc, float width, float height)>;
+// 渲染回调：由 Present 钩子提供硬件绘制目标，返回 false 表示请求关闭菜单
+// Render callback: invoked by the Present hook with a hardware drawing target; returning false requests closing the menu
+using PresentRenderCallback = std::function<bool(gfx::Surface* dc, float width, float height)>;
 
 // 判断是否为支持的颜色空间（对齐 CrimsonRoute IsSupportedPresentColorSpace）
 // Whether the color space is supported (aligned with CrimsonRoute IsSupportedPresentColorSpace)
@@ -41,8 +42,8 @@ std::uintptr_t CanonicalComIdentityToken(IUnknown* obj);
 bool SameCanonicalComIdentity(IUnknown* left, IUnknown* right);
 bool QueueMatchesSwapChainDevice(IDXGISwapChain* swapChain, ID3D12CommandQueue* queue);
 
-// Present 渲染后端：D3D12 原生命令列表 + D3D11 兼容 + 软件 D2D DIB 合成
-// Present render backend: native D3D12 command lists + D3D11 compatibility + software D2D DIB compositing
+// Present 渲染后端：D3D12 与 D3D11 GPU 绘制及合成
+// Present render backend: D3D12 and D3D11 GPU drawing and compositing
 // 零 D3D11On12、零第三方代理设备冲突，完整支持 SDR sRGB / scRGB / HDR10 PQ (Full & Studio)
 // Zero D3D11On12 and zero third-party proxy-device conflicts; full support for SDR sRGB / scRGB / HDR10 PQ (Full & Studio)
 class PresentBackend {
@@ -63,8 +64,8 @@ public:
 
     // 尝试无等待释放 GPU 资源（用于 ResizeBuffers 回调内，绝不阻塞游戏线程）
     // Try to release GPU resources without waiting (used inside the ResizeBuffers callback; never blocks the game thread)
-    // 预热跨交换链共享的 D2D 与 DWrite 工厂以及合成着色器字节码（可在后台线程调用，减少首次打开菜单卡顿）
-    // Prewarm swap-chain-independent D2D and DWrite factories plus composite shader blobs (safe on a background thread to avoid first-open hitches)
+    // 预热跨交换链共享的合成着色器字节码（可在后台线程调用，减少首次打开菜单卡顿）
+    // Prewarm the swap-chain-independent composite shader blobs (safe on a background thread to avoid first-open hitches)
     void PrewarmSharedResources();
 
     bool TryReleaseGpuResourcesWithoutWait();
@@ -76,9 +77,10 @@ public:
     // 交换链身份之外是否仍可沿用当前绑定：尺寸、格式与 D3D12 设备一致时，另一条交换链可直接复用同一套后端资源
     // Whether the current binding can still serve this swap chain: another swap chain reuses the same backend resources while size, format and the D3D12 device match
     bool CanSubmitOn(IDXGISwapChain* swapChain) const;
+    bool SubmitNativeHud(IDXGISwapChain* swapChain, ID3D12CommandQueue* queue, bool clearTarget = false);
 
-    // 彻底释放全部资源（包括 D2D/DWrite 工厂）
-    // Release everything, including the D2D/DWrite factories
+    // 彻底释放全部资源（包括缓存的合成着色器字节码）
+    // Release everything, including the cached composite shader blobs
     void ReleaseAll();
 
     // 绑定 D3D12 交换链（传入已验证的 DIRECT 队列，本函数接管其引用并在失败时释放）
@@ -90,26 +92,6 @@ public:
     // Bind a D3D11 swap chain
     bool BindD3D11(IDXGISwapChain* swapChain,
                    DXGI_COLOR_SPACE_TYPE hintedColorSpace, bool colorSpaceHintValid);
-
-    // 确保软件 D2D DIB 渲染目标就绪
-    // Ensure the software D2D DIB render target is ready
-    bool EnsureSoftwareDib(HMODULE selfModule);
-    // 尝试为 D3D11 交换链初始化同设备硬件 GPU D2D 渲染目标，失败时回退软件 DIB
-    // Try to initialize a same-device hardware GPU D2D target for a D3D11 swap chain; fall back to software DIB on failure
-    bool EnsureD3D11GpuD2dTarget(HMODULE selfModule);
-    // 尝试初始化硬件 GPU D2D 渲染目标（优先共享纹理直通 D3D12，共享失败时改用异步 Staging 回读，最后回退软件 DIB）
-    // Try to initialize a hardware GPU D2D target (prefer shared texture passthrough to D3D12, fall back to async staging readback, then software DIB)
-    bool EnsureGpuD2dTarget(HMODULE selfModule);
-#ifdef CMM_UNIT_TESTS
-    bool SimulateFailedGpuInit() {
-        if (m_gpuOverlayActive || !m_overlayTex) return false;
-        auto* destination = m_overlayTex;
-        const auto state = m_overlayTexState;
-        ReleaseGpuD2dTarget();
-        m_gpuOverlayAttempted = true;
-        return m_overlayTex == destination && m_overlayTexState == state;
-    }
-#endif
 
     // 渲染一帧并提交至当前交换链 backbuffer；返回绘制结果与是否保持打开
     // Render one frame and submit it to the current swap-chain back buffer; returns the draw result and whether to stay open
@@ -124,12 +106,12 @@ public:
     FrameResult RenderAndSubmit(IDXGISwapChain* swapChain, ID3D12CommandQueue* perFrameQueue,
                                 HMODULE selfModule, const PresentRenderCallback& renderCb);
 
-    // 仅在游戏线程完成 D2D 叠加层绘制并刷新共享纹理，不直接合成到交换链（供帧生成后置合成路径使用）
-    // Render only the D2D overlay into the shared texture on the game thread without compositing to a swap chain (used by the post-frame-generation compositing path)
+    // 仅在游戏线程把叠加层录制进 GPU 批次，不直接合成到交换链（供帧生成后置合成路径使用）
+    // Record only the overlay into a GPU batch on the game thread without compositing to a swap chain (used by the post-frame-generation compositing path)
     FrameResult RenderOverlayOnly(HMODULE selfModule, const PresentRenderCallback& renderCb);
 
-    // 将已绘制好的共享叠加层纹理合成到指定交换链当前后缓冲（供帧生成真实呈现线程调用，不触碰 D2D 或模组回调）
-    // Composite the already-rendered shared overlay texture onto the given swap chain's current back buffer (called on the frame-generation present thread without touching D2D or mod callbacks)
+    // 把当前待提交的叠加层批次合成到指定交换链当前后缓冲（供帧生成真实呈现线程调用，不触碰模组回调）
+    // Composite the pending overlay batch onto the given swap chain's current back buffer (called on the frame-generation present thread without touching mod callbacks)
     FrameResult SubmitPreparedOverlay(IDXGISwapChain* swapChain, ID3D12CommandQueue* perFrameQueue);
 
     bool IsBound() const noexcept { return m_bound; }
@@ -148,25 +130,15 @@ public:
     float GetPaperWhiteNits() const noexcept { return m_sdrWhiteNits; }
 
 private:
-    // 释放软件 DIB 资源
-    // Release the software DIB resources
-    void ReleaseSoftwareDib();
-    // 确保共享 D2D 与 DWrite 工厂已创建
-    // Ensure shared D2D and DWrite factories are created
-    bool EnsureSharedFactories();
-    // 确保 D3D12 合成着色器字节码已编译并缓存
-    // Ensure D3D12 composite shader blobs are compiled and cached
+    // 编译并缓存合成着色器字节码（不再需要 D2D/DWrite 工厂）
+    // Compile and cache the composite shader blobs (no D2D/DWrite factories any more)
     bool EnsureCompositeShaderBlobs(ID3DBlob** outVs, ID3DBlob** outPs);
-    // 释放硬件 GPU D2D 目标资源
-    // Release the hardware GPU D2D target resources
-    void ReleaseGpuD2dTarget();
-    bool EnsureD3D12UploadBuffer(std::size_t slot);
-    // 释放 GPU 资源；preserveGpuD2d 为真时保留 D3D11 设备、共享纹理、D2D 目标与图集缓存，供紧随其后的重绑复用
-    // Release GPU resources; when preserveGpuD2d is set, keep the D3D11 device, shared textures, D2D target and atlas cache for the rebind that follows
-    void ReleaseGpuResourcesInternal(bool waitForGpu, bool preserveGpuD2d);
-    // 重绑后的交换链能否继续使用保留下来的 GPU D2D 链（适配器、设备身份、尺寸与格式都必须一致）
-    // Whether the retained GPU D2D chain still fits the rebind (adapter, device identity, size and format must all match)
-    bool CanReuseGpuD2dChain(UINT width, UINT height, DXGI_FORMAT format) const;
+    // 首次录制叠加层时初始化渲染器门面与原生绘制对象；失败后不再逐帧重试
+    // Initialize the renderer facade and the native draw objects on the first overlay record; no per-frame retry after a failure
+    bool EnsureOverlayPipeline(HMODULE selfModule);
+    // 释放 GPU 资源（waitForGpu=true 仅用于卸载阶段等待 GPU 空闲）
+    // Release GPU resources (waitForGpu=true only during unload, when waiting for the GPU to go idle)
+    void ReleaseGpuResourcesInternal(bool waitForGpu);
     // 等待 D3D12 队列空闲
     // Wait for the D3D12 queue to go idle
     void WaitD3D12Idle();
@@ -177,10 +149,11 @@ private:
                              DXGI_COLOR_SPACE_TYPE hintedColorSpace, bool colorSpaceHintValid);
     // 通过 D3D12 命令队列提交当前帧
     // Submit the current frame through a D3D12 command queue
-    bool SubmitD3D12(IDXGISwapChain* swapChain, ID3D12CommandQueue* queueOverride);
+    bool SubmitD3D12(IDXGISwapChain* swapChain, ID3D12CommandQueue* queueOverride,
+                     const rendering::GpuDrawBatch* batch = nullptr, bool clearTarget = false);
     // 通过 D3D11 设备上下文提交当前帧
     // Submit the current frame through a D3D11 device context
-    bool SubmitD3D11(IDXGISwapChain* swapChain);
+    bool SubmitD3D11(IDXGISwapChain* swapChain, const rendering::GpuDrawBatch* batch = nullptr);
     // 交换链当前描述是否仍与绑定状态一致
     // Whether the swap chain's current desc still matches the bound state
     bool SwapChainMatchesBinding(IDXGISwapChain* swapChain) const;
@@ -207,58 +180,42 @@ private:
     // GPU 提交是否失败（失败后暂停读写，直到安全重绑）
     // Whether GPU submission failed (suspends reads and writes until a safe rebind)
     std::atomic<bool>     m_gpuSubmitFailed{false};
-    bool                  m_gpuD2dTargetInvalid = false;
 
-    // 软件 D2D DIB 资源
-    // Software D2D DIB resources
+    // 共享着色器字节码
+    // Shared shader blobs
     std::mutex            m_sharedInitMutex;
     ID3DBlob*             m_cachedVsBlob = nullptr;
     ID3DBlob*             m_cachedPsBlob = nullptr;
-    ID2D1Factory*         m_d2dFactory = nullptr;
-    IDWriteFactory*       m_dwriteFactory = nullptr;
-    ID2D1DCRenderTarget*  m_d2dTarget = nullptr;
-    HDC                   m_dibDc = nullptr;
-    HBITMAP               m_dibBitmap = nullptr;
-    HGDIOBJ               m_dibPrevObj = nullptr;
-    std::uint8_t*         m_dibPixels = nullptr;
-    UINT                  m_dibStride = 0;
 
-    // 硬件 GPU D2D 资源（独立 D3D11 设备 + 共享纹理）
-    // Hardware GPU D2D resources (standalone D3D11 device + shared texture)
-    bool                  m_gpuOverlayAttempted = false;
-    bool                  m_gpuOverlayActive = false;
-    ID3D11Device*         m_gpuD3d11Device = nullptr;
-    ID3D11DeviceContext*  m_gpuD3d11Ctx = nullptr;
-    ID3D11Texture2D*      m_gpuD3d11Tex = nullptr;
-    // 跨设备共享句柄不可用时（如 Linux Proton），用 D3D11 硬件 D2D 加双缓冲 Staging 异步回读替代软件 DIB
-    // When cross-device shared handles are unavailable (e.g. Linux Proton), use D3D11 hardware D2D with
-    // double-buffered async staging readback instead of the CPU software DIB
-    bool                          m_gpuStagingMode = false;
-    std::array<ID3D11Texture2D*, 2> m_gpuStagingTex{};
-    std::size_t                   m_gpuStagingIndex = 0;
-    std::array<bool, 2>           m_gpuStagingPending{};
-    std::vector<std::uint8_t>     m_gpuStagingPixels;
-    // 上传代次：仅当 CPU 像素缓冲有新内容时才重新上传到 m_overlayTex，避免帧生成/重复提交时反复整屏拷贝
-    // Upload generation: only re-upload into m_overlayTex when CPU pixels changed, avoiding full-screen copies on repeated submits
-    std::uint64_t                 m_uploadGeneration = 0;
-    std::uint64_t                 m_overlayTexUploadedGeneration = 0;
-    // 共享 fence 在 GPU 队列间交接纹理，避免 CPU 轮询和跨帧读写竞争。
-    // Shared fences hand textures between GPU queues without CPU polling or cross-frame read/write races.
-    ID3D11DeviceContext4* m_gpuContext4 = nullptr;
-    ID3D11Fence*         m_gpuFence11 = nullptr;
-    ID3D12Fence*         m_gpuFence12 = nullptr;
-    UINT64               m_gpuFenceValue = 0, m_gpuWriteDone = 0, m_gpuReadDone = 0;
-    ID2D1RenderTarget*    m_gpuD2dTarget = nullptr;
-    // 保留链所属的适配器、D3D12 设备身份与表面尺寸，用于判断重绑时能否跳过整套重建
-    // Adapter, D3D12 device identity and surface size of the retained chain, used to skip the full rebuild on rebind
-    LUID                  m_gpuD2dLuid{};
-    std::uintptr_t        m_gpuD2dDeviceToken = 0;
-    UINT                  m_gpuD2dWidth = 0;
-    UINT                  m_gpuD2dHeight = 0;
-    DXGI_FORMAT           m_gpuD2dFormat = DXGI_FORMAT_UNKNOWN;
+    // 叠加层批次：菜单回调把界面记录成 GPU 实例，再由 D3D12/D3D11 原生绘制路径一次提交。
+    // 与 m_nativeHudBatch 一致：批次与绘制目标按值持有，绘制对象与渲染器门面在首次录制时才创建。
+    // The overlay batch: the menu callback records the UI into GPU instances and the native D3D12/D3D11 draw
+    // path submits them in one call. Same policy as m_nativeHudBatch: the batch and the drawing target are held
+    // by value, and the draw objects plus the renderer facade are created on the first record only.
+    rendering::GpuDrawBatch m_overlayBatch;
+    gfx::Surface            m_overlaySurface;
+    // 首次使用保护：置位后不再重复初始化渲染器门面与原生绘制对象（重绑时复位）
+    // First-use guard: once set, the renderer facade and native draw objects are not initialized again (reset on rebind)
+    bool                    m_overlayPipelineAttempted = false;
+    // 本帧已录制、可供呈现线程提交的批次；录制失败、菜单关闭或释放资源时立即作废，避免提交上一帧的实例
+    // A batch recorded for this frame and available to the present thread; retired as soon as a record fails,
+    // the menu closes or resources are released, so last frame's instances are never submitted
+    bool                    m_overlayBatchPending = false;
+    // 批次代次：每成功录制一帧递增，用于识别"同一帧被重复提交到同一后缓冲"
+    // Batch generation: incremented by every successful record, used to recognize a repeated submit of one frame onto one back buffer
+    std::uint64_t           m_overlayBatchGeneration = 0;
+    // 最近一次已画上叠加层的 (交换链, 后缓冲, 代次)
+    // The last (swap chain, back buffer, generation) the overlay was drawn onto
+    std::uintptr_t          m_overlayDrawnChain = 0;
+    UINT                    m_overlayDrawnIndex = 0;
+    std::uint64_t           m_overlayDrawnGeneration = 0;
 
     // D3D12 资源
     // D3D12 resources
+    rendering::GpuDraw12        m_nativeDraw12;
+    rendering::GpuDraw11        m_nativeDraw11;
+    rendering::GpuDrawBatch     m_nativeHudBatch;
+    bool                        m_nativeHudAttempted = false;
     ID3D12Device*               m_d3d12Device = nullptr;
     ID3D12CommandQueue*         m_d3d12Queue = nullptr;
     ID3D12DescriptorHeap*       m_rtvHeap = nullptr;
@@ -274,13 +231,10 @@ private:
     D3D12_RESOURCE_STATES       m_overlayTexState = D3D12_RESOURCE_STATE_COPY_DEST;
     ID3D12Resource*             m_sceneTex = nullptr;
     D3D12_RESOURCE_STATES       m_sceneTexState = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
-    UINT                        m_uploadRowPitch = 0;
-    // 每帧槽的命令分配器/命令列表/上传缓冲（环形复用，避免每帧分配）
-    // Per-frame-slot command allocators/lists/upload buffers (ring-reused to avoid per-frame allocation)
+    // 每帧槽的命令分配器/命令列表（环形复用，避免每帧分配）
+    // Per-frame-slot command allocators/lists (ring-reused to avoid per-frame allocation)
     std::array<ID3D12CommandAllocator*, kFrameSlots>    m_allocators{};
     std::array<ID3D12GraphicsCommandList*, kFrameSlots> m_cmdLists{};
-    std::array<ID3D12Resource*, kFrameSlots>            m_uploadBuffers{};
-    std::array<std::uint8_t*, kFrameSlots>              m_uploadMapped{};
     std::array<UINT64, kFrameSlots>                     m_slotFenceValues{};
     ID3D12Fence*                m_fence = nullptr;
     HANDLE                      m_fenceEvent = nullptr;

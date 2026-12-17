@@ -2,8 +2,8 @@
 
 #include "cmm_ui_native_opacity.h"
 
-#include <d2d1.h>
-#include <wincodec.h>
+#include "rendering/cmm_gfx.h"
+#include <windows.h>
 #include <wrl/client.h>
 
 #include <algorithm>
@@ -38,7 +38,7 @@ struct FourWayNoiseView {
 // [GameCSS] templatecommon.css:1514: 4px, 3px radius and both-axis boundary AA; input is a screen rectangle after positive uniform scaling.
 // [GameDXIL] fourway.dxil.txt:830-847,1268-1331,1632-1668：圆角 SDF、屏幕边宽量化、固定 2px 的内外 smoothstep。
 // [GameDXIL] fourway.dxil.txt:830-847,1268-1331,1632-1668: rounded SDF, screen border-width quantization, and fixed 2px inner/outer smoothstep.
-inline float SampleNativeFocusBorderCoverage(const D2D1_RECT_F& screenBounds, float screenX,
+inline float SampleNativeFocusBorderCoverage(const gfx::Rect& screenBounds, float screenX,
                                              float screenY, float uniformScale) {
     if (uniformScale <= 0.0f || screenBounds.right <= screenBounds.left || screenBounds.bottom <= screenBounds.top) return 0.0f;
     const float halfWidth = (screenBounds.right - screenBounds.left) * 0.5f;
@@ -58,6 +58,39 @@ inline float SampleNativeFocusBorderCoverage(const D2D1_RECT_F& screenBounds, fl
     };
     return distance > width * 0.5f ? 1.0f - smoothstep((2.0f - width + distance) * 0.5f)
                                         : smoothstep(distance * 0.5f);
+}
+
+// [GameCSS] templatecommon.css:1514：非等比、旋转与微小节点沿用同一条 4px 描边，覆盖率改为在 CPU 上解析求值。
+// [GameCSS] templatecommon.css:1514: nonuniform, rotated and tiny nodes keep the same 4px stroke, with coverage
+// evaluated analytically on the CPU.
+// [GameDXIL] fourway.dxil.txt:1268-1331：圆角 SDF + 描边半宽构成内部覆盖率，等价于离屏描边栅格化。
+// [GameDXIL] fourway.dxil.txt:1268-1331: the rounded SDF plus the stroke half width gives the coverage, matching
+// the offscreen stroke rasterization it replaces.
+// 设备像素中心按变换的逆映射回节点局部坐标，距离再按变换的面积比例换算回设备像素。
+// Device pixel centres map back through the inverse transform into the node's local frame; distances convert
+// back to device pixels with the transform's area scale.
+inline float SampleTransformedFocusBorderCoverage(const gfx::Matrix& physical, const gfx::Rect& strokeCentre,
+                                                  float deviceX, float deviceY) {
+    const float determinant = physical.m11 * physical.m22 - physical.m12 * physical.m21;
+    if (!(std::fabs(determinant) > 1.0e-6f)) return 0.0f;
+    const float halfWidth = (strokeCentre.right - strokeCentre.left) * 0.5f;
+    const float halfHeight = (strokeCentre.bottom - strokeCentre.top) * 0.5f;
+    if (halfWidth <= 0.0f || halfHeight <= 0.0f) return 0.0f;
+    const float localX = ((deviceX - physical.dx) * physical.m22
+        - (deviceY - physical.dy) * physical.m21) / determinant;
+    const float localY = ((deviceY - physical.dy) * physical.m11
+        - (deviceX - physical.dx) * physical.m12) / determinant;
+    // [GameCSS] templatecommon.css:1514：描边中心内缩 2px，中心圆角 1px。
+    // [GameCSS] templatecommon.css:1514: the stroke centre sits 2px inside the border box with a 1px centre radius.
+    const float radius = std::min(1.0f, std::min(halfWidth, halfHeight));
+    const float qx = std::fabs(localX - (strokeCentre.left + halfWidth)) - halfWidth + radius;
+    const float qy = std::fabs(localY - (strokeCentre.top + halfHeight)) - halfHeight + radius;
+    const float outerX = std::max(qx, 0.0f), outerY = std::max(qy, 0.0f);
+    const float distance = radius - std::min(std::max(qx, qy), 0.0f)
+        - std::sqrt(outerX * outerX + outerY * outerY);
+    const float scale = std::sqrt(std::fabs(determinant));
+    const float halfStroke = 2.0f * scale;
+    return std::clamp(halfStroke - std::fabs(distance) * scale + 0.5f, 0.0f, 1.0f);
 }
 
 // [GameCSS] gamecommon.css:949-960；[DXIL] fourway.dxil.txt:2926-3039：point-clamp LOD0，四次方求和再反相/强度/幂/比例。
@@ -99,33 +132,37 @@ inline float ComposeFourWayAlpha(float coverage, float instanceOpacity, float re
 
 // [GameCSS] templatecommon.css:1514,1685：缓存 4px 金边覆盖率和屏幕噪声；稳定帧仅提交已上传的位图。
 // [GameCSS] templatecommon.css:1514,1685: cache 4px border coverage and screen noise; steady frames submit only the uploaded bitmap.
+// 覆盖率与噪声全部在 CPU 上合成，结果以预乘 BGRA 位图注册到绘制目标，不再经过离屏光栅目标。
+// Coverage and noise compose entirely on the CPU and the result registers with the drawing target as a
+// premultiplied BGRA bitmap, so no offscreen raster target is involved.
 class FourWayBorderRenderer {
 public:
-    bool Initialize(IWICImagingFactory* wic, HMODULE module, int resourceId);
+    // WebP 素材由仓库内 libwebp 解码，除模块句柄外不需要外部成像工厂。
+    // The WebP asset decodes through the vendored libwebp, so no imaging factory is needed beyond the module handle.
+    bool Initialize(HMODULE module, int resourceId);
     void Reset();
-    bool Draw(ID2D1RenderTarget* dc, const D2D1_RECT_F& bounds, float instanceOpacity,
+    bool Draw(gfx::Surface* dc, const gfx::Rect& bounds, float instanceOpacity,
               const FourWayMaskParams& params);
     FourWayNoiseView Noise() const { return {m_green, m_noiseWidth, m_noiseHeight}; }
     std::uint64_t SurfaceBuildCount() const { return m_surfaceBuildCount; }
 
 private:
-    Microsoft::WRL::ComPtr<IWICImagingFactory> m_wic;
     std::vector<std::uint8_t> m_green;
     UINT m_noiseWidth = 0, m_noiseHeight = 0;
     // 多面板可同时显示焦点；独立缓存避免主列表和搜索框每帧交替重建表面。
     // Multiple panels can show focus simultaneously; separate caches prevent list and search rows rebuilding surfaces every frame.
     struct CachedBorder {
-        Microsoft::WRL::ComPtr<IWICBitmap> coverage;
-        Microsoft::WRL::ComPtr<ID2D1RenderTarget> scratch;
-        Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> white;
-        Microsoft::WRL::ComPtr<ID2D1Bitmap> output;
-        ID2D1RenderTarget* target = nullptr;
+        // 合成结果常驻绘制目标的界面图集；仅尺寸或样式变化时重建。
+        // The composed result stays resident in the target's UI atlas and is rebuilt only on a size or style change.
+        Microsoft::WRL::ComPtr<gfx::Bitmap> output;
+        gfx::Surface* target = nullptr;
+        // coveragePixels 为 CPU 光栅化的 8 位覆盖率，pixels 为预乘 BGRA 合成结果。
+        // coveragePixels holds the CPU-rasterized 8-bit coverage and pixels the composed premultiplied BGRA result.
         std::vector<std::uint8_t> coveragePixels, pixels;
         std::vector<float> coverageValues, removal;
         UINT width = 0, height = 0;
         std::array<float, 14> geometryKey{};
         FourWayMaskParams params{};
-        float opacity = -1.0f;
         bool valid = false;
         std::uint64_t used = 0;
     };

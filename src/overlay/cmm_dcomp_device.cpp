@@ -1,11 +1,15 @@
 #include "cmm_dcomp_device.h"
 
 #include "cmm_dcomp_render_target.h"
+#include "cmm_font_stack.h"
 #include "cmm_overlay_input.h"
 #include "cmm_overlay_renderer.h"
+#include "cmm_frame_work.h"
+#include "rendering/cmm_native_composition.h"
 #include "hook/cmm_dxgi_present_hook.h"
 
-#include <d2d1_1.h>
+#include "../bridge/cmm_i18n.h"
+#include "rendering/cmm_gfx.h"
 #include <d3d11.h>
 #include <dxgi1_2.h>
 #include <wrl/client.h>
@@ -119,44 +123,56 @@ struct DcompBackend::Impl {
 
     ComPtr<ID3D11Device> d3d11Device;
     ComPtr<ID3D11DeviceContext> d3d11Context;
-    ComPtr<ID2D1Factory1> d2dFactory;
-    ComPtr<ID2D1Device> d2dDevice;
-    ComPtr<ID2D1DeviceContext> d2dContext;
-    ComPtr<IDWriteFactory> writeFactory;
     ComPtr<IDCompositionDesktopDevice> compositionDevice;
     ComPtr<IDCompositionTarget> compositionTarget;
     ComPtr<IDCompositionVisual2> compositionVisual;
-    ComPtr<IDCompositionSurface> compositionSurface;
-    ComPtr<ID2D1Bitmap1> frameBitmap;
+    // 合成交换链取代旧的 DComp surface：DirectComposition 只消费 DXGI 后台缓冲。
+    // The composition swap chain replaces the old DComp surface: DirectComposition consumes the DXGI back buffer.
+    ComPtr<IDXGISwapChain1> compositionSwapChain;
+    // 记录式绘制目标：界面绘制先折成实例批次，再由 GPU 提交器一次画进后台缓冲。
+    // The recording drawing target: UI drawing folds into an instance batch that the GPU submitter draws in one call.
+    gfx::Surface drawingTarget;
+    rendering::GpuDrawBatch batch;
+    rendering::GpuDraw11 gpuDraw;
+    ComPtr<ID3D12Device> hudDevice;
+    ComPtr<ID3D12CommandQueue> hudQueue;
+    ComPtr<IDXGISwapChain3> hudSwapChain;
+    hook::PresentBackend nativeHud;
+    bool nativeHudVisible = false;
+    ULONGLONG nextNativeHudAttempt = 0;
     bool surfaceHasContent = false;
     bool clearAfterResize = false;
 
-    // 释放全部 DComp 与 D2D 图形对象。
-    // Release all DComp and D2D graphics objects.
+    // 释放全部 DComp 与 gfx 图形对象。
+    // Release all DComp and gfx graphics objects.
     void ReleaseGraphics() {
         ReleaseDeviceOnly();
         width = 0;
         height = 0;
     }
 
-    // 按 CR 的后端销毁顺序释放 DComp、D2D 与 D3D11 设备。
-    // Release DComp, D2D and D3D11 devices in the Crimson Route backend teardown order.
+    // 按 CR 的后端销毁顺序释放 DComp、gfx 批次与 D3D11 设备。
+    // Release DComp, the gfx batch and D3D11 devices in the Crimson Route backend teardown order.
     void ReleaseDeviceOnly() {
         published.gameWindow.store(nullptr, std::memory_order_release);
         cr_output::ClearDcompTarget();
-        if (d2dContext) {
-            OverlayRenderer::Instance().Release();
-            d2dContext->SetTarget(nullptr);
+        nativeHud.ReleaseGpuResources(true);
+        if (!nativeHud.IsBound()) {
+            hudSwapChain.Reset();
+            hudQueue.Reset();
+            hudDevice.Reset();
         }
-        frameBitmap.Reset();
-        ReleaseOverlayCom(compositionSurface.ReleaseAndGetAddressOf());
+        nativeHudVisible = false;
+        // 绘制目标只借用设备内的批次，先解绑再回收资源。
+        // The drawing target only borrows the in-device batch, so unbind before releasing anything.
+        drawingTarget.Detach();
+        if (d3d11Device) OverlayRenderer::Instance().Release();
+        batch = rendering::GpuDrawBatch{};
+        gpuDraw = rendering::GpuDraw11{};
+        ReleaseOverlayCom(compositionSwapChain.ReleaseAndGetAddressOf());
         ReleaseOverlayCom(compositionVisual.ReleaseAndGetAddressOf());
         ReleaseOverlayCom(compositionTarget.ReleaseAndGetAddressOf());
         ReleaseOverlayCom(compositionDevice.ReleaseAndGetAddressOf());
-        ReleaseOverlayCom(d2dContext.ReleaseAndGetAddressOf());
-        ReleaseOverlayCom(d2dDevice.ReleaseAndGetAddressOf());
-        ReleaseOverlayCom(d2dFactory.ReleaseAndGetAddressOf());
-        ReleaseOverlayCom(writeFactory.ReleaseAndGetAddressOf());
         if (d3d11Context) {
             d3d11Context->ClearState();
             d3d11Context->Flush();
@@ -243,67 +259,66 @@ struct DcompBackend::Impl {
         return true;
     }
 
-    // 创建 Crimson Route 风格的独立 D3D11、D2D 和 DWrite 设备。
-    // Create the Crimson Route-style independent D3D11, D2D and DWrite devices.
+    // 创建 Crimson Route 风格的独立 D3D11 设备与 GPU 提交器。
+    // Create the Crimson Route-style independent D3D11 device and GPU submitter.
+    // 绘制不再经过 Direct2D/DirectWrite：gfx 绘制目标把界面折成实例，GpuDraw11 直接提交到合成交换链。
+    // Drawing no longer goes through Direct2D/DirectWrite: the gfx drawing target folds the UI into instances that
+    // GpuDraw11 submits straight to the composition swap chain.
     bool InitializeDevice() {
         ReleaseDeviceOnly();
         constexpr std::array<D3D_FEATURE_LEVEL, 3> levels{
             D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1,
             D3D_FEATURE_LEVEL_10_0};
         D3D_FEATURE_LEVEL selected{};
-        HRESULT result = D3D11CreateDevice(
+        const HRESULT result = D3D11CreateDevice(
             nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
             levels.data(), static_cast<UINT>(levels.size()), D3D11_SDK_VERSION,
             &d3d11Device, &selected, &d3d11Context);
         if (FAILED(result)) return false;
-        ComPtr<IDXGIDevice> dxgiDevice;
-        result = d3d11Device.As(&dxgiDevice);
-        if (SUCCEEDED(result)) {
-            ID2D1Factory* factory = nullptr;
-            result = D2D1CreateFactory(D2D1_FACTORY_TYPE_MULTI_THREADED, &factory);
-            if (SUCCEEDED(result)) {
-                result = factory->QueryInterface(IID_PPV_ARGS(d2dFactory.GetAddressOf()));
-                factory->Release();
-            }
-        }
-        if (SUCCEEDED(result)) result = d2dFactory->CreateDevice(dxgiDevice.Get(), &d2dDevice);
-        if (SUCCEEDED(result)) {
-            result = d2dDevice->CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE,
-                                                    &d2dContext);
-        }
-        if (SUCCEEDED(result)) {
-            result = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
-                                         reinterpret_cast<IUnknown**>(writeFactory.GetAddressOf()));
-        }
-        if (FAILED(result)) {
+        // 提交器与合成交换链共用同一 D3D11 设备，图集与实例缓冲区都在这里创建。
+        // The submitter shares the D3D11 device with the composition swap chain; the atlas and instance buffer live here.
+        if (!gpuDraw.Initialize(d3d11Device.Get())) {
             ReleaseDeviceOnly();
             return false;
         }
-        d2dContext->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-        d2dContext->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
-        return OverlayRenderer::Instance().Initialize(d2dContext.Get(), writeFactory.Get(), module);
+        // 门面只接收模块句柄：绘制目标与字体栈改为每帧由本文件接到合成批次上。
+        // The facade only takes the module handle: the drawing target and font stack are attached per frame here.
+        if (!OverlayRenderer::Instance().Initialize(module)) {
+            ReleaseDeviceOnly();
+            return false;
+        }
+        return true;
     }
 
-    // 创建并提交透明 DComp surface。
-    // Create and commit the transparent DComp surface.
+    // 创建合成交换链并挂到视觉上，取代旧的 DComp surface。
+    // Create the composition swap chain and attach it to the visual, replacing the old DComp surface.
     bool CreateSurface(UINT requestedWidth, UINT requestedHeight) {
-        if (!compositionDevice || !compositionVisual || requestedWidth == 0 || requestedHeight == 0)
+        if (!compositionDevice || !compositionVisual || !d3d11Device ||
+            requestedWidth == 0 || requestedHeight == 0)
             return false;
-        ComPtr<IDCompositionSurface> surface;
-        HRESULT result = compositionDevice->CreateSurface(
-            requestedWidth, requestedHeight, DXGI_FORMAT_B8G8R8A8_UNORM,
-            DXGI_ALPHA_MODE_PREMULTIPLIED, &surface);
-        ComPtr<ID2D1Bitmap1> bitmap;
-        const auto properties = D2D1::BitmapProperties1(D2D1_BITMAP_OPTIONS_TARGET,
-            D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
-        if (SUCCEEDED(result)) result = d2dContext->CreateBitmap(
-            D2D1::SizeU(requestedWidth, requestedHeight), nullptr, 0, properties, &bitmap);
-        if (SUCCEEDED(result)) result = compositionVisual->SetContent(surface.Get());
+        ComPtr<IDXGIDevice> dxgiDevice;
+        ComPtr<IDXGIAdapter> adapter;
+        ComPtr<IDXGIFactory2> factory;
+        HRESULT result = d3d11Device.As(&dxgiDevice);
+        if (SUCCEEDED(result)) result = dxgiDevice->GetAdapter(&adapter);
+        if (SUCCEEDED(result)) result = adapter->GetParent(IID_PPV_ARGS(&factory));
+        if (FAILED(result) || !factory) return false;
+        DXGI_SWAP_CHAIN_DESC1 desc{};
+        desc.Width = requestedWidth;
+        desc.Height = requestedHeight;
+        desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        desc.SampleDesc.Count = 1;
+        desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+        desc.BufferCount = 2;
+        desc.Scaling = DXGI_SCALING_STRETCH;
+        desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
+        desc.AlphaMode = DXGI_ALPHA_MODE_PREMULTIPLIED;
+        ComPtr<IDXGISwapChain1> chain;
+        result = factory->CreateSwapChainForComposition(d3d11Device.Get(), &desc, nullptr, &chain);
+        if (SUCCEEDED(result)) result = compositionVisual->SetContent(chain.Get());
         if (SUCCEEDED(result)) result = compositionDevice->Commit();
         if (FAILED(result)) return false;
-        ReleaseOverlayCom(compositionSurface.ReleaseAndGetAddressOf());
-        compositionSurface = std::move(surface);
-        frameBitmap = std::move(bitmap);
+        compositionSwapChain = std::move(chain);
         width = requestedWidth;
         height = requestedHeight;
         surfaceHasContent = false;
@@ -320,8 +335,10 @@ struct DcompBackend::Impl {
             return false;
         }
         if (!InitializeDevice()) return false;
+        // 合成设备不再需要 D2D 渲染设备：窗口合成只消费 DXGI 交换链。
+        // The composition device no longer needs a D2D rendering device: window composition consumes only the DXGI swap chain.
         HRESULT result = DCompositionCreateDevice2(
-            d2dDevice.Get(), __uuidof(IDCompositionDesktopDevice),
+            nullptr, __uuidof(IDCompositionDesktopDevice),
             reinterpret_cast<void**>(compositionDevice.GetAddressOf()));
         if (SUCCEEDED(result)) {
             result = compositionDevice->CreateTargetForHwnd(window, TRUE,
@@ -344,12 +361,67 @@ struct DcompBackend::Impl {
 
     bool DrawLayers(UINT requestedWidth, UINT requestedHeight) {
         __try {
-            if (render) render(d2dContext.Get(), static_cast<float>(requestedWidth),
+            // 回调写入记录式绘制目标；实例批次由后面的 GPU 提交统一画出。
+            // The callback writes into the recording drawing target; the instance batch is drawn by the GPU submit below.
+            if (render) render(&drawingTarget, static_cast<float>(requestedWidth),
                                static_cast<float>(requestedHeight));
             return true;
         } __except (EXCEPTION_EXECUTE_HANDLER) {
             return false;
         }
+    }
+
+    bool EnsureNativeHudChain(UINT requestedWidth, UINT requestedHeight) {
+        if (hudSwapChain && nativeHud.GetWidth() == requestedWidth && nativeHud.GetHeight() == requestedHeight &&
+            !nativeHud.IsGpuSubmitFailed()) return true;
+        if (hudSwapChain) {
+            if (!nativeHud.TryReleaseGpuResourcesWithoutWait()) return false;
+            hudSwapChain.Reset();
+        }
+        if (hudDevice && FAILED(hudDevice->GetDeviceRemovedReason())) {
+            hudQueue.Reset();
+            hudDevice.Reset();
+        }
+        if (!hudDevice && FAILED(D3D12CreateDevice(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&hudDevice))))
+            return false;
+        if (!hudQueue) {
+            D3D12_COMMAND_QUEUE_DESC desc{};
+            desc.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+            if (FAILED(hudDevice->CreateCommandQueue(&desc, IID_PPV_ARGS(&hudQueue)))) return false;
+        }
+        if (FAILED(rendering::NativeComposition::CreateSwapChain(hudQueue.Get(), requestedWidth,
+                                                                 requestedHeight, &hudSwapChain))) return false;
+        hudQueue->AddRef();
+        if (!nativeHud.BindD3D12(hudSwapChain.Get(), hudQueue.Get(), DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, true)) {
+            hudSwapChain.Reset();
+            return false;
+        }
+        nativeHudVisible = false;
+        return true;
+    }
+
+    bool RenderNativeHud(UINT requestedWidth, UINT requestedHeight) {
+        const auto now = GetTickCount64();
+        if (now < nextNativeHudAttempt) return false;
+        if (!EnsureNativeHudChain(requestedWidth, requestedHeight)) {
+            nextNativeHudAttempt = now + 500;
+            return false;
+        }
+        if (!nativeHud.SubmitNativeHud(hudSwapChain.Get(), hudQueue.Get(), true)) {
+            nextNativeHudAttempt = now + 500;
+            return false;
+        }
+        const HRESULT presented = hudSwapChain->Present(0, DXGI_PRESENT_DO_NOT_WAIT);
+        if (presented == DXGI_ERROR_WAS_STILL_DRAWING) return nativeHudVisible;
+        if (FAILED(presented)) return false;
+        if (!nativeHudVisible) {
+            // 保留同一透明窗口和视觉对象，确认原生帧就绪后才更新内容。
+            // Keep the same transparent window and visual. Update its content after the native frame is ready.
+            if (FAILED(compositionVisual->SetContent(hudSwapChain.Get())) || FAILED(compositionDevice->Commit()))
+                return false;
+            nativeHudVisible = true;
+        }
+        return true;
     }
 
     bool Render(HWND gameWindow, UINT requestedWidth, UINT requestedHeight) {
@@ -358,56 +430,73 @@ struct DcompBackend::Impl {
                           static_cast<int>(requestedHeight))) {
             return false;
         }
-        if ((sizeChanged || !compositionSurface) &&
+        if ((sizeChanged || !compositionSwapChain) &&
             !CreateSurface(requestedWidth, requestedHeight)) {
             ReleaseDeviceOnly();
             return false;
         }
         published.gameWindow.store(gameWindow, std::memory_order_release);
         const bool shouldDraw = prepare && prepare(gameWindow);
+        if (sizeChanged) nativeHudVisible = false;
+        if (shouldDraw && nativeHudOnlyFrame && RenderNativeHud(requestedWidth, requestedHeight)) return true;
+        if (nativeHudVisible) {
+            if (FAILED(compositionVisual->SetContent(compositionSwapChain.Get()))) return false;
+            nativeHudVisible = false;
+            clearAfterResize = true;
+        }
         if (!shouldDraw && !surfaceHasContent && !clearAfterResize) return true;
-        HRESULT result = S_OK;
+        // 每帧取合成交换链的后台缓冲，gfx 批次与 GpuDraw11 只在这一次提交里画完。
+        // Acquire the composition swap-chain back buffer per frame; the gfx batch and GpuDraw11 finish in one submit.
+        ID3D11Texture2D* backBuffer = nullptr;
+        if (FAILED(compositionSwapChain->GetBuffer(0, IID_PPV_ARGS(&backBuffer))) || !backBuffer) {
+            ReleaseDeviceOnly();
+            return false;
+        }
+        ID3D11RenderTargetView* target = nullptr;
+        if (FAILED(d3d11Device->CreateRenderTargetView(backBuffer, nullptr, &target)) || !target) {
+            backBuffer->Release();
+            ReleaseDeviceOnly();
+            return false;
+        }
+        bool painted = true;
+        // 未绘制帧也要提交透明清屏，避免关闭菜单后残留上一帧。
+        // A frame without drawing still presents a transparent clear so no stale menu frame survives closing.
+        constexpr float transparent[4]{0.0f, 0.0f, 0.0f, 0.0f};
+        d3d11Context->ClearRenderTargetView(target, transparent);
         if (shouldDraw) {
-            // 菜单与模组共享设备生命周期内稳定的目标，临时表面的偏移只作用于最终拷贝。
-            // Menu and mods share one target for the device lifetime. Only the final copy uses the surface offset.
-            d2dContext->SetTarget(frameBitmap.Get());
-            d2dContext->BeginDraw();
-            d2dContext->SetTransform(D2D1::Matrix3x2F::Identity());
-            d2dContext->Clear(D2D1::ColorF(0, 0, 0, 0));
-            cr_output::PublishDcompTarget(d2dContext.Get(), writeFactory.Get(), window, generation);
-            const bool painted = DrawLayers(requestedWidth, requestedHeight);
+            // 绘制目标与字体栈每帧重新绑定；批次在提交前后只属于本帧。
+            // The drawing target and font stack are rebound per frame; the batch belongs to this frame only.
+            rendering::FontStack* fonts = FontStackCache::Instance().Get(
+                I18nManager::Instance().GetActiveLanguage());
+            batch.Begin(nullptr);
+            drawingTarget.Attach(&batch, fonts, requestedWidth, requestedHeight);
+            cr_output::PublishDcompTarget(&drawingTarget, window, generation);
+            painted = DrawLayers(requestedWidth, requestedHeight);
             cr_output::ClearDcompTarget();
-            result = d2dContext->EndDraw();
-            d2dContext->SetTarget(nullptr);
-            if (FAILED(result)) {
+            drawingTarget.Detach();
+            if (!painted) {
+                d3d11Context->OMSetRenderTargets(0, nullptr, nullptr);
+                target->Release();
+                backBuffer->Release();
+                return false;
+            }
+            if (!gpuDraw.Record(d3d11Context.Get(), target, requestedWidth, requestedHeight, batch)) {
+                d3d11Context->OMSetRenderTargets(0, nullptr, nullptr);
+                target->Release();
+                backBuffer->Release();
                 ReleaseDeviceOnly();
                 return false;
             }
-            if (!painted) return false;
         }
-        ComPtr<ID2D1DeviceContext> updateContext;
-        POINT offset{};
-        result = compositionSurface->BeginDraw(nullptr, IID_PPV_ARGS(&updateContext), &offset);
-        if (FAILED(result)) {
-            ReleaseDeviceOnly();
-            return false;
-        }
-        updateContext->SetTransform(D2D1::Matrix3x2F::Identity());
-        updateContext->SetUnitMode(D2D1_UNIT_MODE_PIXELS);
-        if (shouldDraw) {
-            const auto destination = D2D1::Point2F(static_cast<float>(offset.x), static_cast<float>(offset.y));
-            updateContext->DrawImage(frameBitmap.Get(), &destination, nullptr,
-                                     D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, D2D1_COMPOSITE_MODE_SOURCE_COPY);
-        } else {
-            updateContext->Clear(D2D1::ColorF(0, 0, 0, 0));
-        }
-        result = compositionSurface->EndDraw();
-        if (FAILED(result)) {
-            ReleaseDeviceOnly();
-            return false;
-        }
-        result = compositionDevice->Commit();
-        if (FAILED(result)) {
+        // 解绑渲染目标，避免立即上下文继续间接引用后台缓冲。
+        // Unbind the render target so the immediate context no longer references the back buffer indirectly.
+        d3d11Context->OMSetRenderTargets(0, nullptr, nullptr);
+        target->Release();
+        backBuffer->Release();
+        const HRESULT presented = compositionSwapChain->Present(1, 0);
+        // 呈现失败时丢弃整代设备，由下一次 Tick 重建；卡帧状态不算错误。
+        // Drop the whole device generation on a failed present and let the next tick rebuild; an occluded frame is not an error.
+        if (FAILED(presented) && presented != DXGI_STATUS_OCCLUDED) {
             ReleaseDeviceOnly();
             return false;
         }

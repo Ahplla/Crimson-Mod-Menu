@@ -75,7 +75,7 @@ int VerifyOwnershipAndLifetime() {
     LIFE_EXPECT(CRIMSON_API_HAS(api, register_mod_owned));
     LIFE_EXPECT(CRIMSON_API_HAS(api, unregister_mod_owned));
     LIFE_EXPECT(CRIMSON_API_HAS(api, open_custom_page_owned));
-    LIFE_EXPECT(CRIMSON_API_HAS(api, set_overlay_layer_owned));
+    LIFE_EXPECT(CRIMSON_API_HAS(api, set_draw_layer));
 
     // 1. 无主路径：同一所有者可重复注册，仅大小写不同的 ID 视为同一文件而被拒绝。
     // 1. Ownerless path: the same owner may re-register, while IDs differing only in case are rejected as one file.
@@ -136,13 +136,30 @@ int VerifyOwnershipAndLifetime() {
     config.user_data = &layer;
     config.z_order = 0;
     config.enabled = 1;
-    LIFE_EXPECT(api.set_overlay_layer_owned("life_pages", "layer", &config, &kLifetime) == 1);
+    const CrimsonDrawLayer draw{sizeof(CrimsonDrawLayer), config, nullptr, &kLifetime};
+    LIFE_EXPECT(api.set_draw_layer("life_pages", "layer", &draw) == 1);
     LIFE_EXPECT(layer.retained == 1 && layer.released == 0);
     g_overlayDraws = 0;
     registry.RenderOverlayLayers({});
     LIFE_EXPECT(g_overlayDraws == 1);
-    LIFE_EXPECT(api.set_overlay_layer("life_pages", "layer", nullptr) == 1);
+    LIFE_EXPECT(api.set_draw_layer("life_pages", "layer", nullptr) == 1);
     LIFE_EXPECT(layer.released == 1);
+    int events = 0;
+    CrimsonDrawLayer native{};
+    native.struct_size = sizeof(native);
+    native.layer.fields = CRIMSON_OVERLAY_CONTENT;
+    native.layer.user_data = &events;
+    native.present = [](const char*, const CrimsonPresentFrame* f, void* data) {
+        *static_cast<int*>(data) |= f->before_resize ? 2 : 1;
+    };
+    LIFE_EXPECT(api.set_draw_layer("life_pages", "native", &native));
+    registry.RenderPresentLayers({sizeof(CrimsonPresentFrame), 0, nullptr, nullptr});
+    LIFE_EXPECT(events == 1);
+    LIFE_EXPECT(registry.SetOverlayLayerEnabled("life_pages", "native", false));
+    registry.RenderPresentLayers({sizeof(CrimsonPresentFrame), 1, nullptr, nullptr});
+    LIFE_EXPECT(events == 3);
+    LIFE_EXPECT(api.set_draw_layer("life_pages", "native", nullptr));
+    LIFE_EXPECT(!registry.HasPresentLayers());
     registry.RenderOverlayLayers({});
     LIFE_EXPECT(g_overlayDraws == 1);
     registry.Clear();

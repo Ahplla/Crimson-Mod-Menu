@@ -1,12 +1,12 @@
-# Overlay Layers
+# Drawing layers
 
-Overlay layers draw mod content over the game scene. They can remain active while the settings menu is closed. The settings menu appears above mod layers.
+Crimson Mod Menu draws overlays below the menu. Overlay layers draw mod content over the game scene and can remain active while the settings menu is closed. Register the mod first, load its configuration and keep the negotiated CrimsonModMenuApiV1 alive until callbacks finish. Check each new operation with CRIMSON_API_HAS. A successful call returns 1. A failure returns 0.
+
+Every sample on this page exists in three shapes: crimson::App for new work, crimson::Client and crimson::Mod for a 1.1.0 integration, and the CrimsonModMenuApiV1 table for C. The remaining mod services report no change; only the retired drawing slots described under [compatibility](#compatibility) need new code.
 
 ## Which backend draws my layer?
 
-Crimson Mod Menu automatically presents registered layers through the backend selected for the running game. Existing mods keep the same registration, callback and binary. Use the Direct2D target supplied in each render callback for both Present and DirectComposition. Treat the target as borrowed for that callback. The player setting applies to the host menu and its registered layers. Overlays rendered independently by other applications use their own settings.
-
-A diagnostic panel can optionally report the current backend by calling get_overlay_backend on the negotiated CrimsonModMenuApiV1 table. It takes no parameters and returns a value that the caller owns. It can be queried from any thread while the host is loaded. A saved renderer change takes effect after the next game restart.
+Crimson Mod Menu presents registered layers through the backend selected for the running game. Existing mods keep the same registration, callback and binary. A command callback runs on both backends. A native Present callback runs only when the host reports Present. The player setting applies to the host menu and its registered layers. Overlays rendered independently by other applications use their own settings.
 
 | Result | Meaning |
 | --- | --- |
@@ -14,7 +14,7 @@ A diagnostic panel can optionally report the current backend by calling get_over
 | CRIMSON_OVERLAY_BACKEND_PRESENT | The host composites registered layers at presentation. |
 | CRIMSON_OVERLAY_BACKEND_DIRECT_COMPOSITION | The host presents registered layers through DirectComposition. |
 
-Use these helpers to show a backend label after mod initialization. Drawing can continue with the callback target whenever the backend is unknown or the query is unavailable.
+A diagnostic panel can optionally report the current backend by calling get_overlay_backend on the negotiated CrimsonModMenuApiV1 table. It takes no parameters and returns a value that the caller owns. It can be queried from any thread while the host is loaded. A saved renderer change takes effect after the next game restart. Use these helpers to show a backend label after mod initialization. Drawing continues with the callback context whenever the backend is unknown or the query is unavailable.
 
 <!-- sdk-tabs:start -->
 
@@ -33,8 +33,14 @@ const char* OverlayBackendLabel(const crimson::App& app) {
 #### Legacy 1.1.0 C++ SDK
 
 ```cpp
-const char* OverlayBackendLabel(const crimson::Client&) {
-    return "Unavailable";
+// The query also exists on crimson::Client, so a Client and Mod integration needs no extra code.
+// An older host without the slot reports CRIMSON_OVERLAY_BACKEND_UNKNOWN.
+const char* OverlayBackendLabel(const crimson::Client& client) {
+    switch (client.GetOverlayBackend()) {
+        case CRIMSON_OVERLAY_BACKEND_PRESENT: return "Present";
+        case CRIMSON_OVERLAY_BACKEND_DIRECT_COMPOSITION: return "DirectComposition";
+        default: return "Unknown";
+    }
 }
 ```
 
@@ -53,9 +59,11 @@ static const char* OverlayBackendLabel(const CrimsonModMenuApiV1* api) {
 
 <!-- sdk-tabs:end -->
 
-## Creating & updating overlay layers
+## Registering a layer
 
-set_overlay_layer takes mod_id, layer_id, and layer, a pointer to CrimsonOverlayLayer. The owner must be registered. A result of 1 means the request succeeded; 0 indicates an invalid request or an unavailable target. Passing a null layer removes the named layer.
+Use set_draw_layer with the mod ID, a stable layer ID and a CrimsonDrawLayer. Set struct_size to sizeof(CrimsonDrawLayer). The layer member contains the display name, callback, user data, order and enabled state. Use CRIMSON_OVERLAY_CONTENT for a new layer that preserves player preferences. CRIMSON_OVERLAY_ALL also sets order and visibility. Set CRIMSON_OVERLAY_ENABLED or CRIMSON_OVERLAY_ORDER alone to update one property. Pass a null descriptor to remove a layer.
+
+Choose one callback when setting content. Use layer.on_render for drawing commands. Use present for a native Present renderer. A content request that sets both or neither is rejected, and a property-only request must leave present and lifetime empty. Both callbacks receive layer.user_data. Check get_overlay_backend before requiring native rendering. DirectComposition supports command callbacks. Native callbacks receive a borrowed swap chain and a direct queue on D3D12. The D3D11 queue field is null. Release back buffer references when before_resize is set, including for a disabled layer. Restore graphics state before returning and never retain borrowed pointers without taking a reference. Drain GPU work and release owned resources before unloading.
 
 | CrimsonOverlayLayer field | Meaning |
 | --- | --- |
@@ -73,37 +81,45 @@ set_overlay_layer takes mod_id, layer_id, and layer, a pointer to CrimsonOverlay
 | CRIMSON_OVERLAY_ENABLED | 4 | enabled |
 | CRIMSON_OVERLAY_ALL | 7 | All fields |
 
+CrimsonDrawLayer adds struct_size, the native present callback and an optional CrimsonCallbackLifetime to the same descriptor, so one registration call covers both layer kinds. The samples below register borrowed user_data, which the mod keeps alive itself. [Lifetime](#lifetime) shows the owned form that hands the state to a retain and release pair.
+
 <!-- sdk-tabs:start -->
 
 #### Latest C++ SDK (Recommended)
 
 ```cpp
-// Register a HUD overlay layer and toggle or remove it safely at runtime.
+// Register a HUD layer from crimson::App, then toggle or remove it at runtime.
 void SetupHudOverlay(crimson::App& app) {
     app.SetOverlay(
         "hud_clock",
         "Session HUD",
         [&app](const CrimsonOverlayRenderContext& ctx) {
-            app.Client().DrawOverlayText(
-                ctx.d2d1_render_target,
-                "HUD Active",
-                36.0f, 36.0f, 260.0f, 40.0f);
+            if (ctx.menu_open) return;
+            crimson::DrawList draw;
+            draw.Rect({36, 36}, {296, 78}, {{20, 20, 20, 190}}, 4);
+            draw.Text({48, 40}, {284, 74}, "HUD Active");
+            app.Client().Submit(draw);
         },
         10,
         true);
 
-    // Toggle visibility later, or remove the layer before shutdown
+    // Toggle visibility later, or remove the layer before shutdown.
     app.SetOverlayEnabled("hud_clock", true);
+    app.RemoveOverlay("hud_clock");
 }
 ```
 
 #### Legacy 1.1.0 C++ SDK
 
 ```cpp
+// The 1.1.0 layout: crimson::Mod owns registration and the CrimsonOverlayLayer descriptor.
 static void RenderLegacyHud(const CrimsonOverlayRenderContext* ctx, void* user) {
     auto* client = static_cast<crimson::Client*>(user);
     if (ctx && client) {
-        client->DrawOverlayText(ctx->d2d1_render_target, "HUD Active", 36.0f, 36.0f, 260.0f, 40.0f);
+        // An existing 1.1.0 source passes ctx->d2d1_render_target to DrawOverlayText instead.
+        // That Direct2D pointer is deprecated and null on a command layer; the wrapper ignores it
+        // and submits the same text command, so the old call keeps working after a rebuild.
+        client->Text("HUD Active", 36.0f, 36.0f, 260.0f, 40.0f);
     }
 }
 
@@ -124,22 +140,650 @@ void RegisterLegacyOverlay(crimson::Mod& mod, crimson::Client& client, bool enab
 ```c
 static void RenderHudC(const char* layer_id, const CrimsonOverlayRenderContext* ctx, void* user_data) {
     const CrimsonModMenuApiV1* api = (const CrimsonModMenuApiV1*)user_data;
+    const CrimsonColorRGBA panel = {20, 20, 20, 190};
+    CrimsonDrawCommand commands[2] = {0};
     (void)layer_id;
-    if (ctx && api && CRIMSON_API_HAS(*api, draw_text_utf8)) {
-        api->draw_text_utf8(ctx->d2d1_render_target, "HUD Active", 36.0f, 36.0f, 260.0f, 40.0f, NULL);
+    if (!ctx || !api || ctx->menu_open) return;
+    commands[0].kind = CRIMSON_DRAW_FILL_ROUNDED_RECT;
+    commands[0].left = 36.0f;
+    commands[0].top = 36.0f;
+    commands[0].right = 296.0f;
+    commands[0].bottom = 78.0f;
+    commands[0].radius = 4.0f;
+    commands[0].color = panel;
+    commands[1].kind = CRIMSON_DRAW_TEXT_UTF8;
+    commands[1].left = 48.0f;
+    commands[1].top = 40.0f;
+    commands[1].right = 284.0f;
+    commands[1].bottom = 74.0f;
+    commands[1].utf8 = "HUD Active";
+    api->submit_draw_commands(commands, 2);
+}
+
+int SetupHudOverlayC(const CrimsonModMenuApiV1* api, const char* mod_id) {
+    CrimsonDrawLayer config = {0};
+    if (!api || !CRIMSON_API_HAS(*api, set_draw_layer) || !CRIMSON_API_HAS(*api, submit_draw_commands)) return 0;
+    config.struct_size = sizeof(CrimsonDrawLayer);
+    config.layer.fields = CRIMSON_OVERLAY_ALL;
+    config.layer.display_name = "Session HUD";
+    config.layer.on_render = RenderHudC;
+    config.layer.user_data = (void*)api;
+    config.layer.z_order = 10;
+    config.layer.enabled = 1;
+    return api->set_draw_layer(mod_id, "hud_clock", &config);
+}
+```
+
+<!-- sdk-tabs:end -->
+
+A 1.1.0 integration keeps its source. Mod::SetOverlay and Client::DrawOverlayText forward to set_draw_layer and submit_draw_commands when the host offers them, and use the retired slots only on an older host. Recompiling a 1.1.0 integration therefore needs no source change; only code that calls the raw table members has to move to the replacement operations listed under [compatibility](#compatibility).
+
+## Command example
+
+This example owns one client, registers the mod and installs one command layer. Start or connect before installing the layer, and load saved configuration outside drawing callbacks. Remove the layer before unregistering the mod, then release the client after every callback has returned. The C tier registers with register_mod first; that call is the same in every tier and is documented under [Registration](Registration.md).
+
+<!-- sdk-tabs:start -->
+
+#### Latest C++ SDK (Recommended)
+
+```cpp
+#include <crimson_mod_menu.hpp>
+
+// crimson::App owns the client, the registration and the layer. Start first, remove before Stop.
+static crimson::App app;
+
+static void DrawNavigation(const CrimsonOverlayRenderContext& ctx) {
+    if (ctx.menu_open) return;
+    crimson::DrawList draw;
+    draw.Rect({28, 28}, {350, 76}, {{24, 24, 24, 210}}, 4);
+    draw.Text({40, 32}, {330, 68}, "Navigation active");
+    app.Client().Submit(draw);
+}
+
+bool InstallNavigation() {
+    if (!app.Start()) return false;
+    return app.SetOverlay("status", "Navigation", &DrawNavigation, 10, true);
+}
+
+bool RemoveNavigation() {
+    const bool removed = app.RemoveOverlay("status");
+    app.Stop();
+    return removed;
+}
+```
+
+#### Legacy 1.1.0 C++ SDK
+
+```cpp
+#include <crimson_mod_menu.hpp>
+
+// A 1.1.0 integration registers through crimson::Mod and owns the layer descriptor.
+static crimson::Client client;
+static crimson::Mod mod(client, "example.nav");
+
+static void DrawNavigation(const CrimsonOverlayRenderContext* ctx, void* user) {
+    auto* owner = static_cast<crimson::Client*>(user);
+    CrimsonDrawCommand panel = {};
+    if (!ctx || !owner || ctx->menu_open) return;
+    panel.kind = CRIMSON_DRAW_FILL_ROUNDED_RECT;
+    panel.left = 28.0f;
+    panel.top = 28.0f;
+    panel.right = 350.0f;
+    panel.bottom = 76.0f;
+    panel.radius = 4.0f;
+    panel.color = CrimsonColorRGBA{24, 24, 24, 210};
+    if (!owner->Submit(&panel, 1)) return;
+    owner->Text("Navigation active", 40.0f, 32.0f, 290.0f, 36.0f);
+}
+
+bool InstallNavigation() {
+    CrimsonOverlayLayer layer = {};
+    layer.fields = CRIMSON_OVERLAY_CONTENT | CRIMSON_OVERLAY_ORDER;
+    layer.display_name = "Navigation";
+    layer.on_render = &DrawNavigation;
+    layer.user_data = &client;
+    layer.z_order = 10;
+    if (!client.Connect()) return false;
+    if (!mod.Register()) return false;
+    return mod.SetOverlay("status", &layer);
+}
+
+bool RemoveNavigation() {
+    const bool removed = mod.SetOverlay("status", nullptr);
+    mod.Unregister();
+    return removed;
+}
+```
+
+#### C API
+
+```c
+#include "crimson_mod_menu_api.h"
+
+static void DrawNavigation(const char* layer_id, const CrimsonOverlayRenderContext* ctx, void* user_data) {
+    const CrimsonModMenuApiV1* api = (const CrimsonModMenuApiV1*)user_data;
+    const CrimsonColorRGBA panel = {24, 24, 24, 210};
+    CrimsonDrawCommand commands[2] = {0};
+    (void)layer_id;
+    if (!ctx || !api || ctx->menu_open) return;
+    commands[0].kind = CRIMSON_DRAW_FILL_ROUNDED_RECT;
+    commands[0].left = 28.0f;
+    commands[0].top = 28.0f;
+    commands[0].right = 350.0f;
+    commands[0].bottom = 76.0f;
+    commands[0].radius = 4.0f;
+    commands[0].color = panel;
+    commands[1].kind = CRIMSON_DRAW_TEXT_UTF8;
+    commands[1].left = 40.0f;
+    commands[1].top = 32.0f;
+    commands[1].right = 330.0f;
+    commands[1].bottom = 68.0f;
+    commands[1].utf8 = "Navigation active";
+    api->submit_draw_commands(commands, 2);
+}
+
+int InstallNavigation(CrimsonModMenuApiV1* api, const char* mod_id) {
+    CrimsonDrawLayer config = {0};
+    if (!api || !CRIMSON_API_HAS(*api, set_draw_layer)) return 0;
+    if (!CRIMSON_API_HAS(*api, submit_draw_commands)) return 0;
+    config.struct_size = sizeof(CrimsonDrawLayer);
+    config.layer.fields = CRIMSON_OVERLAY_CONTENT | CRIMSON_OVERLAY_ORDER;
+    config.layer.display_name = "Navigation";
+    config.layer.on_render = DrawNavigation;
+    config.layer.user_data = api;
+    config.layer.z_order = 10;
+    return api->set_draw_layer(mod_id, "status", &config);
+}
+
+int RemoveNavigation(const CrimsonModMenuApiV1* api, const char* mod_id) {
+    if (!api || !CRIMSON_API_HAS(*api, set_draw_layer)) return 0;
+    return api->set_draw_layer(mod_id, "status", NULL);
+}
+```
+
+<!-- sdk-tabs:end -->
+
+## Submitting commands
+
+Call submit_draw_commands or Client::Submit inside a command layer, custom page or custom row draw callback. Pass an array of 1 to 4096 zero initialized CrimsonDrawCommand entries. Submit more batches if needed. The host consumes commands synchronously in order. Keep all referenced text, parameters and pixels valid until return. A rejected batch returns 0. A rendering failure may occur after earlier commands drew.
+
+| Kind | Inputs |
+| --- | --- |
+| CRIMSON_DRAW_TEXT_UTF8, CRIMSON_DRAW_TEXT_WIDE | utf8 or wide and optional text_style |
+| CRIMSON_DRAW_LINE | left and top through right and bottom, color and stroke_width |
+| CRIMSON_DRAW_RECT, CRIMSON_DRAW_FILL_RECT | Bounding box and color |
+| CRIMSON_DRAW_ROUNDED_RECT, CRIMSON_DRAW_FILL_ROUNDED_RECT | Bounding box, color and corner radius |
+| CRIMSON_DRAW_ELLIPSE, CRIMSON_DRAW_FILL_ELLIPSE | Bounding box and color. A square makes a circle |
+| CRIMSON_DRAW_BGRA | Bounding box, pixels, pixel_width, pixel_height, stride and byte_count |
+| CRIMSON_DRAW_FILL_RECT_GRADIENT | Bounding box, color as the first stop, color_secondary as the second stop and gradient_vertical for the axis |
+
+A positive stroke_width selects the outline thickness. Zero selects one unit. Images use premultiplied BGRA8 with at least four bytes per pixel and byte_count covering stride times pixel_height. Use physical pixels in overlays and virtual menu coordinates in custom menu content.
+
+CRIMSON_DRAW_FILL_RECT_GRADIENT fills the bounding box with a two stop linear gradient, so fades and gradient fills need no Direct2D brush. It reads the two trailing command fields: color is the first stop, color_secondary the second stop, and gradient_vertical interpolates top to bottom when it is nonzero and left to right when it is zero. Leave both fields zero for every other kind. The value was appended after CRIMSON_DRAW_BGRA and no existing value was renumbered, so other commands keep their exact behaviour. A mod has to be rebuilt against the new header to name the kind; an older host ends its range check at CRIMSON_DRAW_BGRA, rejects the batch with 0, and the mod can fall back to CRIMSON_DRAW_FILL_RECT.
+
+<!-- sdk-tabs:start -->
+
+#### Latest C++ SDK (Recommended)
+
+```cpp
+// Build the batch with crimson::DrawList and submit it from a command layer callback.
+bool SubmitFade(crimson::App& app) {
+    crimson::DrawList batch;
+    batch.Gradient({36, 200}, {296, 232}, {249, 213, 152, 160}, {249, 213, 152, 0});
+    batch.Text({40, 204}, {292, 228}, "Saved");
+    return app.Client().Submit(batch);
+}
+```
+
+#### Legacy 1.1.0 C++ SDK
+
+```cpp
+// The 1.1.0 form fills CrimsonDrawCommand entries and hands them to Client::Submit.
+bool SubmitFade(crimson::Client& client) {
+    CrimsonDrawCommand commands[2] = {};
+    commands[0].kind = CRIMSON_DRAW_FILL_RECT_GRADIENT;
+    commands[0].left = 36.0f;
+    commands[0].top = 200.0f;
+    commands[0].right = 296.0f;
+    commands[0].bottom = 232.0f;
+    commands[0].color = CrimsonColorRGBA{249, 213, 152, 160};
+    commands[0].color_secondary = CrimsonColorRGBA{249, 213, 152, 0};
+    commands[0].gradient_vertical = 1.0f;
+    commands[1].kind = CRIMSON_DRAW_TEXT_UTF8;
+    commands[1].left = 40.0f;
+    commands[1].top = 204.0f;
+    commands[1].right = 292.0f;
+    commands[1].bottom = 228.0f;
+    commands[1].utf8 = "Saved";
+    return client.Submit(commands, 2);
+}
+```
+
+#### C API
+
+```c
+int SubmitFade(const CrimsonModMenuApiV1* api) {
+    CrimsonDrawCommand commands[2] = {0};
+    const CrimsonColorRGBA gold = {249, 213, 152, 160};
+    const CrimsonColorRGBA clear = {249, 213, 152, 0};
+    if (!api || !CRIMSON_API_HAS(*api, submit_draw_commands)) return 0;
+    commands[0].kind = CRIMSON_DRAW_FILL_RECT_GRADIENT;
+    commands[0].left = 36.0f;
+    commands[0].top = 200.0f;
+    commands[0].right = 296.0f;
+    commands[0].bottom = 232.0f;
+    commands[0].color = gold;
+    commands[0].color_secondary = clear;
+    commands[0].gradient_vertical = 1.0f;   /* zero fades left to right */
+    commands[1].kind = CRIMSON_DRAW_TEXT_UTF8;
+    commands[1].left = 40.0f;
+    commands[1].top = 204.0f;
+    commands[1].right = 292.0f;
+    commands[1].bottom = 228.0f;
+    commands[1].utf8 = "Saved";
+    if (api->submit_draw_commands(commands, 2)) return 1;
+    commands[0].kind = CRIMSON_DRAW_FILL_RECT;   /* older host */
+    return api->submit_draw_commands(commands, 2);
+}
+```
+
+<!-- sdk-tabs:end -->
+
+## C++ drawing batches
+
+Include crimson_mod_menu.hpp for crimson::DrawList. Rect accepts a corner radius. A Paint with a positive stroke draws an outline. Ellipse takes a center and two radii. Line and Polyline accept the same Paint. Text selects the narrow or wide overload. Image accepts a Surface. Gradient takes two corners, the first and second stop and an optional vertical flag that defaults to true. Client::Submit accepts a DrawList, submits commands in order and clears the list after submission. Keep borrowed inputs alive until the call returns. Clear the list before reusing it after a missing capability. The C API has no batch type, so the C tier fills CrimsonDrawCommand entries itself.
+
+<!-- sdk-tabs:start -->
+
+#### Latest C++ SDK (Recommended)
+
+```cpp
+#include <crimson_mod_menu.hpp>
+
+// DrawList records every shape; App::Client() submits the batch from a layer callback.
+bool DrawPanel(crimson::App& app) {
+    crimson::DrawList batch;
+    batch.Rect({16, 16}, {280, 100}, {{20, 20, 20, 200}}, 4);
+    batch.Text({24, 20}, {260, 52}, "Frame rate");
+    const crimson::Point points[]{{24, 80}, {80, 62}, {120, 72}, {252, 58}};
+    batch.Polyline(points, 4, {{255, 255, 255, 255}, 1});
+    return app.Client().Submit(batch);
+}
+```
+
+#### Legacy 1.1.0 C++ SDK
+
+```cpp
+#include <crimson_mod_menu.hpp>
+
+// A 1.1.0 layer fills the same shapes as commands and submits them through Client::Submit.
+static crimson::Client client;
+static crimson::Mod mod(client, "example.panel");
+
+static void DrawPanel(const CrimsonOverlayRenderContext* ctx, void* user) {
+    auto* owner = static_cast<crimson::Client*>(user);
+    const CrimsonColorRGBA panel = {20, 20, 20, 200};
+    const CrimsonColorRGBA line = {255, 255, 255, 255};
+    CrimsonDrawCommand commands[5] = {};
+    if (!ctx || !owner || ctx->menu_open) return;
+    commands[0].kind = CRIMSON_DRAW_FILL_ROUNDED_RECT;
+    commands[0].left = 16.0f;
+    commands[0].top = 16.0f;
+    commands[0].right = 280.0f;
+    commands[0].bottom = 100.0f;
+    commands[0].radius = 4.0f;
+    commands[0].color = panel;
+    commands[1].kind = CRIMSON_DRAW_TEXT_UTF8;
+    commands[1].left = 24.0f;
+    commands[1].top = 20.0f;
+    commands[1].right = 260.0f;
+    commands[1].bottom = 52.0f;
+    commands[1].utf8 = "Frame rate";
+    for (int i = 0; i < 3; ++i) {
+        commands[2 + i].kind = CRIMSON_DRAW_LINE;
+        commands[2 + i].color = line;
+        commands[2 + i].stroke_width = 1.0f;
+    }
+    commands[2].left = 24.0f;  commands[2].top = 80.0f;
+    commands[2].right = 80.0f; commands[2].bottom = 62.0f;
+    commands[3].left = 80.0f;  commands[3].top = 62.0f;
+    commands[3].right = 120.0f; commands[3].bottom = 72.0f;
+    commands[4].left = 120.0f; commands[4].top = 72.0f;
+    commands[4].right = 252.0f; commands[4].bottom = 58.0f;
+    owner->Submit(commands, 5);
+}
+
+bool InstallPanel() {
+    CrimsonOverlayLayer layer = {};
+    layer.fields = CRIMSON_OVERLAY_CONTENT;
+    layer.display_name = "Frame rate";
+    layer.on_render = &DrawPanel;
+    layer.user_data = &client;
+    if (!client.Connect()) return false;
+    if (!mod.Register()) return false;
+    return mod.SetOverlay("panel", &layer);
+}
+
+bool RemovePanel() {
+    const bool removed = mod.SetOverlay("panel", nullptr);
+    mod.Unregister();
+    return removed;
+}
+```
+
+#### C API
+
+```c
+#include "crimson_mod_menu_api.h"
+
+/* The polyline points are turned into one line command per segment. */
+int SubmitPanel(const CrimsonModMenuApiV1* api) {
+    static const float points[4][2] = {{24.0f, 80.0f}, {80.0f, 62.0f}, {120.0f, 72.0f}, {252.0f, 58.0f}};
+    const CrimsonColorRGBA panel = {20, 20, 20, 200};
+    const CrimsonColorRGBA line = {255, 255, 255, 255};
+    CrimsonDrawCommand commands[5] = {0};
+    int i;
+    if (!api || !CRIMSON_API_HAS(*api, submit_draw_commands)) return 0;
+    commands[0].kind = CRIMSON_DRAW_FILL_ROUNDED_RECT;
+    commands[0].left = 16.0f;
+    commands[0].top = 16.0f;
+    commands[0].right = 280.0f;
+    commands[0].bottom = 100.0f;
+    commands[0].radius = 4.0f;
+    commands[0].color = panel;
+    commands[1].kind = CRIMSON_DRAW_TEXT_UTF8;
+    commands[1].left = 24.0f;
+    commands[1].top = 20.0f;
+    commands[1].right = 260.0f;
+    commands[1].bottom = 52.0f;
+    commands[1].utf8 = "Frame rate";
+    for (i = 0; i < 3; ++i) {
+        commands[2 + i].kind = CRIMSON_DRAW_LINE;
+        commands[2 + i].color = line;
+        commands[2 + i].stroke_width = 1.0f;
+        commands[2 + i].left = points[i][0];
+        commands[2 + i].top = points[i][1];
+        commands[2 + i].right = points[i + 1][0];
+        commands[2 + i].bottom = points[i + 1][1];
+    }
+    return api->submit_draw_commands(commands, 5);
+}
+```
+
+<!-- sdk-tabs:end -->
+
+## Curves and textured meshes
+
+DrawList::Arc accepts a center, radius, start and end angles in radians, Paint and a segment count. Positive angles turn clockwise with screen Y increasing downwards. DrawList::Bezier takes three points for a quadratic curve or four for a cubic curve, followed by Paint and an optional segment count. DrawList::Curve accepts a callable that maps a parameter from 0 to 1 to a Point. Each segment adds one line command. The default is 24 segments. Counts are clamped to 1 through 4096.
+
+Surface::Mesh draws indexed triangles into an owned image. Each Vertex supplies a pixel position, RGBA tint and normalized texture coordinates. The optional texture uses nearest sampling with coordinates clamped to its edges. The default blend is SrcOver. Vertices and indices are consumed before return. Either winding is accepted. Degenerate triangles have no effect. Invalid indices, incomplete triangles and nonfinite positions or texture coordinates return false before drawing.
+
+The tier samples mirror an image. Prepare the result when the source changes, keep it alive while submitting Image and release it after the final callback. Check the return value before using the result. A curve is a run of line commands, so a tier without the DrawList helper emits those lines itself and a tier without a mesh helper submits the pixels it prepared.
+
+<!-- sdk-tabs:start -->
+
+#### Latest C++ SDK (Recommended)
+
+```cpp
+#include <crimson_mod_menu.hpp>
+
+// Arc, Bezier and Curve expand into line commands; Mesh rasterizes triangles into owned pixels.
+bool DrawCurve(crimson::App& app) {
+    crimson::DrawList batch;
+    batch.Arc({120, 60}, 40, 0.0f, 3.14159265f, {{255, 210, 120, 255}, 2});
+    batch.Bezier({20, 120}, {60, 60}, {140, 60}, {180, 120}, {{120, 210, 255, 255}, 2});
+    return app.Client().Submit(batch);
+}
+
+bool BuildMirror(crimson::Surface& result, const crimson::Surface& source) {
+    const float w = float(result.Width());
+    const float h = float(result.Height());
+    const CrimsonColorRGBA white{255, 255, 255, 255};
+    const crimson::Vertex vertices[]{
+        {{0, 0}, white, {1, 0}}, {{w, 0}, white, {0, 0}},
+        {{w, h}, white, {0, 1}}, {{0, h}, white, {1, 1}}
+    };
+    const uint32_t indices[]{0, 1, 2, 0, 2, 3};
+    return result.Mesh(vertices, 4, indices, 6, &source, crimson::Blend::Src);
+}
+
+bool DrawMirror(crimson::App& app, const crimson::Surface& mirrored) {
+    const auto command = mirrored.Image(24, 24, float(mirrored.Width()), float(mirrored.Height()));
+    return app.Client().Submit(&command, 1);
+}
+```
+
+#### Legacy 1.1.0 C++ SDK
+
+```cpp
+#include <crimson_mod_menu.hpp>
+#include <cmath>
+
+// A 1.1.0 layer emits the arc as line commands and submits the mirrored rows it prepared.
+static crimson::Client client;
+static crimson::Mod mod(client, "example.curve");
+static std::vector<uint8_t> g_mirrored;
+
+static void DrawArc(const CrimsonOverlayRenderContext* ctx, void* user) {
+    auto* owner = static_cast<crimson::Client*>(user);
+    const CrimsonColorRGBA paint = {255, 210, 120, 255};
+    CrimsonDrawCommand segments[24] = {};
+    const int count = 24;
+    if (!ctx || !owner || ctx->menu_open) return;
+    for (int i = 0; i < count; ++i) {
+        const float a0 = 3.14159265f * float(i) / float(count);
+        const float a1 = 3.14159265f * float(i + 1) / float(count);
+        segments[i].kind = CRIMSON_DRAW_LINE;
+        segments[i].color = paint;
+        segments[i].stroke_width = 2.0f;
+        segments[i].left = 120.0f + 40.0f * std::cos(a0);
+        segments[i].top = 60.0f + 40.0f * std::sin(a0);
+        segments[i].right = 120.0f + 40.0f * std::cos(a1);
+        segments[i].bottom = 60.0f + 40.0f * std::sin(a1);
+    }
+    owner->Submit(segments, count);
+}
+
+static bool BuildMirror(const uint8_t* source, int width, int height, int stride) {
+    if (!source || width <= 0 || height <= 0 || stride < width * 4) return false;
+    g_mirrored.resize(size_t(width) * size_t(height) * 4);
+    for (int y = 0; y < height; ++y) {
+        const uint8_t* row = source + size_t(y) * size_t(stride);
+        uint8_t* out = g_mirrored.data() + size_t(y) * size_t(width) * 4;
+        for (int x = 0; x < width; ++x) {
+            std::memcpy(out + size_t(x) * 4, row + size_t(width - 1 - x) * 4, 4);
+        }
+    }
+    return true;
+}
+
+static bool SubmitMirror(crimson::Client& owner, int width, int height) {
+    CrimsonDrawCommand image = {};
+    if (g_mirrored.empty()) return false;
+    image.kind = CRIMSON_DRAW_BGRA;
+    image.left = 24.0f;
+    image.top = 24.0f;
+    image.right = 24.0f + float(width);
+    image.bottom = 24.0f + float(height);
+    image.pixels = g_mirrored.data();
+    image.pixel_width = uint32_t(width);
+    image.pixel_height = uint32_t(height);
+    image.stride = uint32_t(width) * 4;
+    image.byte_count = uint32_t(g_mirrored.size());
+    return owner.Submit(&image, 1);
+}
+```
+
+#### C API
+
+```c
+#include "crimson_mod_menu_api.h"
+
+/* C has no batch helper: the mirrored pixels are prepared once and submitted as one image command. */
+static uint8_t g_mirror[160 * 48 * 4];
+
+static int BuildMirror(const uint8_t* source, int width, int height, int stride) {
+    int x;
+    int y;
+    if (!source || width <= 0 || height <= 0 || stride < width * 4) return 0;
+    if ((size_t)width * (size_t)height * 4 > sizeof(g_mirror)) return 0;
+    for (y = 0; y < height; ++y) {
+        const uint8_t* row = source + (size_t)y * (size_t)stride;
+        uint8_t* out = g_mirror + (size_t)y * (size_t)width * 4;
+        for (x = 0; x < width; ++x) {
+            memcpy(out + (size_t)x * 4, row + (size_t)(width - 1 - x) * 4, 4);
+        }
+    }
+    return 1;
+}
+
+int SubmitMirror(const CrimsonModMenuApiV1* api, int width, int height) {
+    CrimsonDrawCommand image = {0};
+    if (!api || !CRIMSON_API_HAS(*api, submit_draw_commands)) return 0;
+    if (width <= 0 || height <= 0) return 0;
+    image.kind = CRIMSON_DRAW_BGRA;
+    image.left = 24.0f;
+    image.top = 24.0f;
+    image.right = 24.0f + (float)width;
+    image.bottom = 24.0f + (float)height;
+    image.pixels = g_mirror;
+    image.pixel_width = (uint32_t)width;
+    image.pixel_height = (uint32_t)height;
+    image.stride = (uint32_t)width * 4;
+    image.byte_count = (uint32_t)((size_t)width * (size_t)height * 4);
+    return api->submit_draw_commands(&image, 1);
+}
+```
+
+<!-- sdk-tabs:end -->
+
+## Reusable images and effects
+
+Include crimson_mod_menu.hpp for crimson::Surface. This C++ helper owns a CPU image with up to 16,777,216 pixels. Prepare reusable images outside the frame loop. Image returns a borrowed command. Data provides access to the premultiplied BGRA bytes. Avoid changing or destroying a surface during submission. Surface filters run when the mod calls them. Prepare or refresh that content when inputs change to keep work out of the frame loop.
+
+GradientRect supports Linear, Radial and Conic with two color stops. Pattern supports Clamp, Repeat and Mirror. Layer composites another surface using Porter Duff modes, Multiply, Screen or Add. GaussianBlur accepts a standard deviation from 0 to 64 pixels. BackdropBlur samples a rectangle of a supplied background surface behind the foreground. It cannot capture the game frame. DropShadow uses the image alpha and clips at the surface edges. ColorMatrix accepts a row major 4 by 5 matrix on straight RGBA channels in the range 0 to 1. The filters belong to the C++ surface helper, so the C tier submits the premultiplied bytes the mod prepared.
+
+<!-- sdk-tabs:start -->
+
+#### Latest C++ SDK (Recommended)
+
+```cpp
+#include <crimson_mod_menu.hpp>
+
+// Prepare the badge once, submit the borrowed command from a layer callback, then release it.
+crimson::Surface MakeBadge() {
+    crimson::Surface badge(160, 48);
+    badge.GradientRect(crimson::Gradient::Linear, {255, 210, 120, 255},
+                       {140, 80, 20, 255}, 0, 0, 160, 0, 8, 2);
+    badge.DropShadow(0, 2, 1.5f, {0, 0, 0, 150});
+    return badge;
+}
+
+bool DrawBadge(crimson::App& app, const crimson::Surface& badge) {
+    crimson::DrawList batch;
+    batch.Image({16, 24}, {176, 72}, badge);
+    return app.Client().Submit(batch);
+}
+```
+
+#### Legacy 1.1.0 C++ SDK
+
+```cpp
+#include <crimson_mod_menu.hpp>
+
+// A 1.1.0 layer keeps its own premultiplied pixels and one reusable image command.
+static crimson::Client client;
+static crimson::Mod mod(client, "example.badge");
+static std::vector<uint8_t> g_badge;
+
+static void BuildBadge() {
+    g_badge.assign(size_t(160) * 48 * 4, 0);
+    for (int y = 0; y < 48; ++y) {
+        uint8_t* row = g_badge.data() + size_t(y) * 160 * 4;
+        for (int x = 0; x < 160; ++x) {
+            const float t = float(x) / 159.0f;
+            row[size_t(x) * 4 + 0] = uint8_t(120.0f - 100.0f * t);   /* B */
+            row[size_t(x) * 4 + 1] = uint8_t(210.0f - 130.0f * t);   /* G */
+            row[size_t(x) * 4 + 2] = uint8_t(255.0f - 115.0f * t);   /* R */
+            row[size_t(x) * 4 + 3] = 255;                            /* A */
+        }
     }
 }
 
-void SetupHudOverlayC(const CrimsonModMenuApiV1* api) {
-    if (!api || !CRIMSON_API_HAS(*api, set_overlay_layer)) return;
-    CrimsonOverlayLayer layer = {0};
-    layer.fields = CRIMSON_OVERLAY_ALL;
-    layer.display_name = "Session HUD";
-    layer.on_render = RenderHudC;
-    layer.user_data = (void*)api;
-    layer.z_order = 10;
-    layer.enabled = 1;
-    api->set_overlay_layer("com.example.hud", "hud_clock", &layer);
+static void DrawBadge(const CrimsonOverlayRenderContext* ctx, void* user) {
+    auto* owner = static_cast<crimson::Client*>(user);
+    CrimsonDrawCommand image = {};
+    if (!ctx || !owner || ctx->menu_open || g_badge.empty()) return;
+    image.kind = CRIMSON_DRAW_BGRA;
+    image.left = 16.0f;
+    image.top = 24.0f;
+    image.right = 176.0f;
+    image.bottom = 72.0f;
+    image.pixels = g_badge.data();
+    image.pixel_width = 160;
+    image.pixel_height = 48;
+    image.stride = 160 * 4;
+    image.byte_count = uint32_t(g_badge.size());
+    owner->Submit(&image, 1);
+}
+
+bool InstallBadge() {
+    CrimsonOverlayLayer layer = {};
+    layer.fields = CRIMSON_OVERLAY_CONTENT;
+    layer.display_name = "Badge";
+    layer.on_render = &DrawBadge;
+    layer.user_data = &client;
+    BuildBadge();
+    if (!client.Connect()) return false;
+    if (!mod.Register()) return false;
+    return mod.SetOverlay("badge", &layer);
+}
+
+bool RemoveBadge() {
+    const bool removed = mod.SetOverlay("badge", nullptr);
+    mod.Unregister();
+    g_badge.clear();
+    return removed;
+}
+```
+
+#### C API
+
+```c
+#include "crimson_mod_menu_api.h"
+
+/* The filters live in the C++ surface helper, so a C integration submits prepared BGRA8 bytes. */
+static uint8_t g_badge[160 * 48 * 4];
+
+static void BuildBadge(void) {
+    int x;
+    int y;
+    for (y = 0; y < 48; ++y) {
+        uint8_t* row = g_badge + (size_t)y * 160 * 4;
+        for (x = 0; x < 160; ++x) {
+            const float t = (float)x / 159.0f;
+            row[(size_t)x * 4 + 0] = (uint8_t)(120.0f - 100.0f * t);
+            row[(size_t)x * 4 + 1] = (uint8_t)(210.0f - 130.0f * t);
+            row[(size_t)x * 4 + 2] = (uint8_t)(255.0f - 115.0f * t);
+            row[(size_t)x * 4 + 3] = 255;
+        }
+    }
+}
+
+int SubmitBadge(const CrimsonModMenuApiV1* api) {
+    CrimsonDrawCommand image = {0};
+    if (!api || !CRIMSON_API_HAS(*api, submit_draw_commands)) return 0;
+    image.kind = CRIMSON_DRAW_BGRA;
+    image.left = 16.0f;
+    image.top = 24.0f;
+    image.right = 176.0f;
+    image.bottom = 72.0f;
+    image.pixels = g_badge;
+    image.pixel_width = 160;
+    image.pixel_height = 48;
+    image.stride = 160 * 4;
+    image.byte_count = sizeof(g_badge);
+    return api->submit_draw_commands(&image, 1);
 }
 ```
 
@@ -147,24 +791,24 @@ void SetupHudOverlayC(const CrimsonModMenuApiV1* api) {
 
 ## Render callback
 
-CrimsonModOverlayRenderFn receives layer_id, ctx, and user_data. Draw during this callback using the supplied target and keep expensive work prepared ahead of rendering.
+CrimsonModOverlayRenderFn receives layer_id, ctx, and user_data. Draw during this callback and keep expensive work prepared ahead of rendering. A command layer submits commands and reads no graphics pointers; a native layer receives the swap chain in CrimsonPresentFrame.
 
 | CrimsonOverlayRenderContext field | Meaning |
 | --- | --- |
-| d2d1_render_target | Borrowed ID2D1RenderTarget for this frame |
-| dwrite_factory | Borrowed IDWriteFactory |
+| d2d1_render_target | Reserved legacy slot. Null on a command layer, and supplied only to a native layer on a host that still draws through Direct2D |
+| dwrite_factory | Reserved legacy slot. Null on a command layer |
 | width, height | Screen dimensions in pixels |
 | menu_open | 1 while the settings menu is open |
 | hdr_mode | 0 for SDR, 1 for scRGB, 2 for HDR10 PQ |
 | paper_white_nits | Reference white luminance for HDR presentation |
-| font_collection | Borrowed game IDWriteFontCollection when available |
+| font_collection | Reserved legacy slot. Null on a command layer |
 | font_family_name | Recommended game font family for the current language |
 
-Overlay dimensions use screen pixels, whereas custom menu pages use virtual coordinates documented in [Pages](Pages.md).
+Overlay dimensions use screen pixels, whereas custom menu pages use virtual coordinates documented in [Pages](Pages.md). A mod that still reads d2d1_render_target or font_collection must keep its own Direct2D path for older hosts, or move to [commands](#submitting-commands) and get_font_info for copied metadata.
 
 ## Querying layer state
 
-overlay_state accepts mod_id and layer_id and returns 0 for an absent layer, 1 for a disabled layer, or 2 for an enabled layer. Players can toggle layer visibility and order directly from the host overlay settings, so polling overlay_state lets worker loops skip preparation while disabled.
+overlay_state accepts mod_id and layer_id and returns 0 for an absent layer, 1 for a disabled layer, or 2 for an enabled layer. Players can toggle layer visibility and order directly from the host overlay settings, so polling overlay_state lets worker loops skip preparation while disabled. A disabled mod suspends rendering independently of the stored layer preference. The command overlay context supplies width, height, menu_open, hdr_mode, paper_white_nits and the host font family name when available. Legacy native rendering pointers are reserved and return null in command overlays. Use get_font_info for copied font metadata.
 
 <!-- sdk-tabs:start -->
 
@@ -198,9 +842,105 @@ int ShouldPrepareHudC(const CrimsonModMenuApiV1* api) {
 
 ## Lifetime
 
-Keep the render callback and user_data alive while the layer is registered and during an active draw. In the Latest C++ SDK, App::Stop drains active callbacks and unregisters owned layers cleanly. With the Legacy C++ SDK or C API, remove the layer and finish active callbacks before releasing state.
+Keep the render callback and user_data alive while the layer is registered and during an active draw. In the Latest C++ SDK, App::Stop drains active callbacks and unregisters owned layers cleanly, so a captured shared_ptr survives until the app stops. With the Legacy C++ SDK or C API, remove the layer and finish active callbacks before releasing state.
 
-set_overlay_layer_owned improves on that rule for reference counted state. It accepts CrimsonOverlayLayer together with a CrimsonCallbackLifetime holding retain and release functions. The host takes one reference before accepting the layer and returns it after the last frame snapshot or queued callback that still refers to the state has finished, so replacement, removal and shutdown never leave a draw reading freed memory. Both functions must be thread safe, and the caller keeps its own reference until the call returns.
+Set lifetime to a CrimsonCallbackLifetime with thread safe retain and release functions when layer.user_data needs shared ownership. The host keeps one reference through the final snapshot. Keep your own reference through registration. Without lifetime, keep data alive through removal and every outstanding callback. Never wait for removal inside a draw callback.
+
+set_draw_layer accepts the descriptor together with that lifetime. The host takes one reference before accepting the layer and returns it after the last frame snapshot or queued callback that still refers to the state has finished, so replacement, removal and shutdown never leave a draw reading freed memory. Both functions must be thread safe, and the caller keeps its own reference until the call returns. The 1.1.0 layer carried the same lifetime through set_overlay_layer_owned, which is retired; pass the lifetime in CrimsonDrawLayer on current hosts.
+
+<!-- sdk-tabs:start -->
+
+#### Latest C++ SDK (Recommended)
+
+```cpp
+#include <crimson_mod_menu.hpp>
+#include <memory>
+
+struct HudState {
+    crimson::Client* client = nullptr;   // owned by the app and outlives every callback
+    bool enabled = true;
+};
+
+// crimson::App retains its own callback state, so the captured shared_ptr lives until Stop drains it.
+bool InstallOwnedHud(crimson::App& app, const std::shared_ptr<HudState>& state) {
+    state->client = &app.Client();
+    return app.SetOverlay("hud_clock", "HUD Clock",
+        [state](const CrimsonOverlayRenderContext& ctx) {
+            crimson::DrawList draw;
+            if (!state->enabled || ctx.menu_open || !state->client) return;
+            draw.Rect({36, 36}, {296, 78}, {{20, 20, 20, 190}}, 4);
+            draw.Text({48, 40}, {284, 74}, "HUD Active");
+            state->client->Submit(draw);
+        }, 10, true);
+}
+
+void RemoveOwnedHud(crimson::App& app) {
+    app.RemoveOverlay("hud_clock");
+    app.Stop();   // drains active callbacks before the captured state is released
+}
+```
+
+#### Legacy 1.1.0 C++ SDK
+
+```cpp
+#include <crimson_mod_menu.hpp>
+#include <atomic>
+
+struct HudState {
+    std::atomic<int> references{1};
+    crimson::Client* client = nullptr;
+    bool enabled = true;
+};
+
+static void RetainHud(void* user_data) {
+    static_cast<HudState*>(user_data)->references.fetch_add(1, std::memory_order_relaxed);
+}
+
+static void ReleaseHud(void* user_data) {
+    auto* state = static_cast<HudState*>(user_data);
+    if (state->references.fetch_sub(1, std::memory_order_acq_rel) == 1) delete state;
+}
+
+static void RenderHud(const CrimsonOverlayRenderContext* ctx, void* user_data) {
+    auto* state = static_cast<HudState*>(user_data);
+    CrimsonDrawCommand panel = {};
+    if (!ctx || !state || !state->enabled || !state->client || ctx->menu_open) return;
+    panel.kind = CRIMSON_DRAW_FILL_ROUNDED_RECT;
+    panel.left = 36.0f;
+    panel.top = 36.0f;
+    panel.right = 296.0f;
+    panel.bottom = 78.0f;
+    panel.radius = 4.0f;
+    panel.color = CrimsonColorRGBA{20, 20, 20, 190};
+    state->client->Submit(&panel, 1);
+}
+
+// The 1.1.0 integration hands the reference pair to the host and keeps one reference itself.
+bool InstallOwnedHud(crimson::Client& client, crimson::Mod& mod, HudState* state) {
+    const CrimsonCallbackLifetime lifetime{&RetainHud, &ReleaseHud};
+    CrimsonDrawLayer config = {};
+    if (!state || !mod.Register()) return false;
+    config.struct_size = sizeof(config);
+    config.layer.fields = CRIMSON_OVERLAY_CONTENT | CRIMSON_OVERLAY_ORDER;
+    config.layer.display_name = "HUD Clock";
+    config.layer.on_render = &RenderHud;
+    config.layer.user_data = state;
+    config.layer.z_order = 10;
+    config.lifetime = &lifetime;
+    RetainHud(state);   // the caller keeps its own reference until the call returns
+    const bool installed = client.SetLayer("example.hud", "hud_clock", config);
+    ReleaseHud(state);
+    return installed;
+}
+
+bool RemoveOwnedHud(crimson::Client& client, crimson::Mod& mod) {
+    const bool removed = client.RemoveLayer("example.hud", "hud_clock");
+    mod.Unregister();
+    return removed;
+}
+```
+
+#### C API
 
 ```c
 static void RetainLayerState(void* user_data) {
@@ -213,17 +953,34 @@ static void ReleaseLayerState(void* user_data) {
     if (atomic_fetch_sub(&state->references, 1) == 1) FreeLayerState(state);
 }
 
-int InstallOwnedHudLayer(const CrimsonModMenuApiV1* api, LayerState* state) {
-    if (!api || !CRIMSON_API_HAS(*api, set_overlay_layer_owned)) return 0;
-    CrimsonOverlayLayer layer = {0};
-    layer.fields = CRIMSON_OVERLAY_CONTENT | CRIMSON_OVERLAY_ORDER;
-    layer.display_name = "HUD Clock";
-    layer.on_render = RenderHud;
-    layer.user_data = state;
-    layer.z_order = 10;
-    CrimsonCallbackLifetime lifetime = { RetainLayerState, ReleaseLayerState };
-    return api->set_overlay_layer_owned("com.example.hud", "hud_clock", &layer, &lifetime);
+int InstallOwnedHudLayer(const CrimsonModMenuApiV1* api, const char* mod_id, LayerState* state) {
+    CrimsonDrawLayer config = {0};
+    const CrimsonCallbackLifetime lifetime = { RetainLayerState, ReleaseLayerState };
+    if (!api || !CRIMSON_API_HAS(*api, set_draw_layer)) return 0;
+    config.struct_size = sizeof(CrimsonDrawLayer);
+    config.layer.fields = CRIMSON_OVERLAY_CONTENT | CRIMSON_OVERLAY_ORDER;
+    config.layer.display_name = "HUD Clock";
+    config.layer.on_render = RenderHud;
+    config.layer.user_data = state;
+    config.layer.z_order = 10;
+    config.lifetime = &lifetime;
+    return api->set_draw_layer(mod_id, "hud_clock", &config);
 }
 ```
 
-After the call returns, the caller may drop its own reference at any time; the host keeps the state alive as long as its snapshots need it. A failed call takes no reference, so the state is still the caller's to release.
+<!-- sdk-tabs:end -->
+
+## Compatibility
+
+The following deprecated operations retain callable slots for previously compiled mods. They return zero and log an error once per operation per process. The old font copy also clears valid output buffers. Rebuild drawing integrations with the current SDK. Other mod services keep their original offsets.
+
+| Deprecated | Active replacement |
+| --- | --- |
+| set_overlay_layer, set_overlay_layer_owned | set_draw_layer |
+| draw_text_utf8, draw_text_wide | submit_draw_commands |
+| draw_text_editor | draw_editor |
+| copy_game_font, game_font_revision | get_font_info |
+
+The retired slots affect a compiled binary that calls the table directly. The headers keep the 1.1.0 spellings: crimson::Mod::SetOverlay fills a CrimsonDrawLayer for you, crimson::App::SetOverlay chooses the best slot the host offers, and the crimson::Client::DrawOverlayText and crimson::TextEditor::Draw overloads that take a render target ignore it. Each one forwards to the current operation and falls back to a retired slot only when the host offers nothing better, so a 1.1.0 source recompiles without edits. A replacement call is still the better choice for new work.
+
+See [Text](Text.md), [Fonts](Fonts.md), [Charts](Charts.md) and [Versions](Versions.md).

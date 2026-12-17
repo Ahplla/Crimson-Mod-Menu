@@ -280,7 +280,8 @@ int TestPresentBackendBackBufferLifetime() {
     queue->AddRef();
     BACKEND_EXPECT(fallback.BindD3D12(recreated.Get(), queue.Get(), DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, false));
     BACKEND_EXPECT(fallback.SimulateFailedGpuInit());
-    BACKEND_EXPECT(fallback.RenderAndSubmit(recreated.Get(), queue.Get(), self, draw).submitted);
+    const auto unavailable = fallback.RenderAndSubmit(recreated.Get(), queue.Get(), self, draw);
+    BACKEND_EXPECT(!unavailable.submitted && unavailable.keepOpen && !unavailable.swapChainChanged);
     BACKEND_EXPECT(WaitQueueIdle(device.Get(), queue.Get()));
     fallback.ReleaseAll();
 

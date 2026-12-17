@@ -10,7 +10,10 @@ If the default Present renderer does not display the menu correctly, select Dire
 Players and mod authors install different files:
 
 1. Runtime plugin for players: Download CrimsonModMenu.asi from [Nexus Mods](https://www.nexusmods.com/crimsondesert/mods/4701) and place it in Crimson Desert\bin64\CrimsonModMenu.asi alongside your ASI loader.
-2. Header only C++ SDK for C++ mod authors (recommended): Clone the [Crimson Mod Menu GitHub repository](https://github.com/dofo7777/Crimson-Mod-Menu) or download the five header files directly from the [include folder on GitHub](https://github.com/dofo7777/Crimson-Mod-Menu/tree/master/include) (crimson_mod_menu.hpp, crimson_mod_menu_api.h, crimson_mod_menu_api_query.h, crimson_mod_menu_enable_api.h, crimson_mod_menu_version.h) into your mod project's include folder, add that folder to your compiler include path, and include crimson_mod_menu.hpp. No .lib or static import library is needed; the SDK resolves CrimsonModMenu.asi at runtime.
+2. Header only C++ SDK for C++ mod authors (recommended): Clone the [Crimson Mod Menu GitHub repository](https://github.com/dofo7777/Crimson-Mod-Menu) or download the five core header files directly from the [include folder on GitHub](https://github.com/dofo7777/Crimson-Mod-Menu/tree/master/include) (crimson_mod_menu.hpp, crimson_mod_menu_api.h, crimson_mod_menu_api_query.h, crimson_mod_menu_enable_api.h, crimson_mod_menu_version.h) into your mod project's include folder, add that folder to your compiler include path, and include crimson_mod_menu.hpp. No .lib or static import library is needed; the SDK resolves CrimsonModMenu.asi at runtime.
+
+The C++ SDK includes drawing batches, reusable images and effects. See [drawing layers](wiki/Overlays.md).
+
 3. Pure C ABI headers for C mods: Download crimson_mod_menu_api.h, crimson_mod_menu_api_query.h, crimson_mod_menu_enable_api.h, and crimson_mod_menu_version.h from the [include folder on GitHub](https://github.com/dofo7777/Crimson-Mod-Menu/tree/master/include) and include crimson_mod_menu_api.h.
 4. BSX Lua SDK: Download crimson_menu.lua from the [sdk bsx_lua folder on GitHub](https://github.com/dofo7777/Crimson-Mod-Menu/tree/master/sdk/bsx_lua), place it in scripts\<your_mod>\lib\crimson_menu.lua, and load it with require("lib.crimson_menu").
 
@@ -117,7 +120,9 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID reserved) {
 }
 ```
 
-Existing mods using crimson::Client, crimson::Mod, or the C table CrimsonModMenuApiV1 remain 100% compatible with zero code changes required.
+Existing binaries keep their API table offsets and registration ABI. Seven retired drawing and font calls return zero and report an error. Rebuild affected features using the [drawing migration table](wiki/Overlays.md#compatibility). The updated SDK warns when a deprecated call is compiled.
+
+[Diagnostics](wiki/Usage.md#read-performance-diagnostics) shows four independent memory plots and four utilisation plots. Each memory plot adjusts its limits to recent samples. The compact performance overlay includes a white FPS line. Mods can opt in to [independent charts](wiki/Charts.md) while existing charts retain their shared axes.
 
 ## Documentation
 

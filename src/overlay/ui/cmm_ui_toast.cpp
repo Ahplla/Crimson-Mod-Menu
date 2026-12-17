@@ -5,11 +5,11 @@
 #include "overlay/cmm_overlay_assets.h"
 
 namespace cmm::ui {
-void UiController::RenderToasts(ID2D1RenderTarget* dc, float width, float height,
+void UiController::RenderToasts(gfx::Surface* dc, float width, float height,
                               const std::string& language, uint64_t now) {
     if (!dc || width<=0 || height<=0) return;
     (void)FontLoader::Instance().IsReady();
-    m_theme.EnsureResources(dc,m_dwriteFactory,m_selfModule,language);
+    m_theme.EnsureResources(dc,m_selfModule,language);
     if (!m_theme.FormatToastShort() || !m_theme.FormatToastPanel() || !m_theme.FormatToastTitle() ||
         !m_theme.FormatToastEventTitle() || !m_theme.FormatToastEventBody()) return;
     const auto frame=ModRegistry::Instance().GetToastFrame(now);
@@ -29,22 +29,24 @@ void UiController::RenderToasts(ID2D1RenderTarget* dc, float width, float height
     // 模组通知复用宿主现有视口比例；游戏 cpp-ui-hud-scale-layer 的用户缩放值未在此读取。
     // Mod notifications reuse the host viewport scale; the game's cpp-ui-hud-scale-layer user scale is not read here.
     const auto vp=ComputeViewportMetrics(width,height);
-    D2D1_MATRIX_3X2_F saved;
-    dc->GetTransform(&saved);
-    dc->SetTransform(D2D1::Matrix3x2F::Scale(vp.scale,vp.scale)*D2D1::Matrix3x2F::Translation(vp.originX,vp.originY));
+    // 绘制目标返回当前变换的只读引用，拷贝一份供绘制结束后复原。
+    // The drawing target returns its transform by const reference; copy it for restoring afterwards.
+    const gfx::Matrix saved=dc->GetTransform();
+    dc->SetTransform(gfx::Matrix::Scale(vp.scale,vp.scale)*gfx::Matrix::Translation(vp.originX,vp.originY));
     auto& assets=OverlayAssets::Instance();
     const auto message=Utf8ToWide(request.message);
     const auto title=Utf8ToWide(request.title);
-    const auto text=[&](const std::wstring& value,IDWriteTextFormat* format,const D2D1_RECT_F& bounds,float alpha,
-                        ID2D1SolidColorBrush* brush) {
+    const auto text=[&](const std::wstring& value,gfx::TextFormat* format,const gfx::Rect& bounds,float alpha,
+                        gfx::Brush* brush) {
         if (alpha<=0 || value.empty() || !brush) return;
         // [GameSeq] toastmessageview.paseq.json:184 与 cd_ui_hud_questmessage_knowledge_complete2.paseq.json:4561：opacity 同时作用于正文、阴影和描边。
         // [GameSeq] toastmessageview.paseq.json:184 and cd_ui_hud_questmessage_knowledge_complete2.paseq.json:4561: opacity affects fill, shadow and stroke together.
         // 仅独立 Toast 动画使用透明度层，设置列表逐行绘制不使用此路径。
         // Only standalone Toast animation uses opacity layers; settings-row rendering never takes this path.
-        dc->PushAxisAlignedClip(bounds,D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-        if (alpha<1) dc->PushLayer(D2D1::LayerParameters(bounds,nullptr,D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-            D2D1::Matrix3x2F::Identity(),alpha),nullptr);
+        dc->PushAxisAlignedClip(bounds);
+        // 图层只承载不透明度，裁剪已由上方裁剪矩形完成。
+        // The layer carries the opacity alone; the clip rectangle above already limits the content.
+        if (alpha<1) dc->PushLayer(alpha);
         m_theme.DrawTextStroked(dc,value,format,bounds,brush,false,1);
         if (alpha<1) dc->PopLayer();
         dc->PopAxisAlignedClip();
@@ -63,7 +65,7 @@ void UiController::RenderToasts(ID2D1RenderTarget* dc, float width, float height
         // 水墨覆盖率作用在这层底板上，底板随扩散进度展开。
         // The ink coverage drives this backdrop layer, which unfolds with the spread progress.
         assets.DrawNativeGlow(dc,OverlayAssets::NativeGlow::EventGradation,
-            D2D1::RectF(rootLeft-50,rootTop-15,rootLeft+400,rootTop+115),toast::Sample(toast::EventGradation,time)*cover*dismissal);
+            gfx::MakeRect(rootLeft-50,rootTop-15,rootLeft+400,rootTop+115),toast::Sample(toast::EventGradation,time)*cover*dismissal);
         // 图标列取消：Toast 不提供图标支持，文字改用腾出的整行宽度，左右各留 12 的内边距。
         // The icon column is gone: Toasts offer no icon support, so the text takes the freed width with a 12 px inset on both sides.
         // [GameCSS] alertsystemview.css:47 .stage-alert-text-wrap 的原生 padding-left:102 为图标列预留，这里不再占用。
@@ -78,8 +80,8 @@ void UiController::RenderToasts(ID2D1RenderTarget* dc, float width, float height
         // The title is optional: when empty it reserves no 25 px line, so the subtitle and body move up.
         float textTop=titleTop;
         if (!title.empty()) {
-            const D2D1_COLOR_F titleColor = D2D1::ColorF(0xff/255.0f,0xd2/255.0f,0x92/255.0f,1);
-            text(title,m_theme.FormatToastEventTitle(),D2D1::RectF(textX,titleTop,textX+textWidth,titleTop+25),
+            const gfx::Color titleColor = gfx::MakeColor(0xff/255.0f,0xd2/255.0f,0x92/255.0f,1);
+            text(title,m_theme.FormatToastEventTitle(),gfx::MakeRect(textX,titleTop,textX+textWidth,titleTop+25),
                  toast::Sample(toast::EventTitleOpacity,time)*dismissal,m_theme.BrushByColor(titleColor));
             textTop=titleTop+25;
         }
@@ -87,7 +89,7 @@ void UiController::RenderToasts(ID2D1RenderTarget* dc, float width, float height
         // The subtitle sits directly under the main title and the body follows it; the native event notification has only a title and a body, so the subtitle is an extension row.
         const auto subtitle=Utf8ToWide(request.subtitle);
         if (!subtitle.empty()) {
-            text(subtitle,m_theme.FormatToastEventBody(),D2D1::RectF(textX,textTop,textX+textWidth,textTop+21),
+            text(subtitle,m_theme.FormatToastEventBody(),gfx::MakeRect(textX,textTop,textX+textWidth,textTop+21),
                  toast::Sample(toast::EventTitleOpacity,time)*dismissal*.85f,m_theme.White());
             textTop+=21;
         }
@@ -95,12 +97,16 @@ void UiController::RenderToasts(ID2D1RenderTarget* dc, float width, float height
         // The 19px body with 21px line boxes follows the subtitle.
         const float bodyTop=textTop+toast::Sample(toast::EventTextY,time);
         float bodyHeight=21.0f;
-        Microsoft::WRL::ComPtr<IDWriteTextLayout> bodyLayout;
+        Microsoft::WRL::ComPtr<gfx::TextLayoutView> bodyLayout;
         bodyLayout.Attach(m_theme.AcquireTextLayout(message,m_theme.FormatToastEventBody(),textWidth,vp.viewH));
-        DWRITE_TEXT_METRICS bodyMetrics{};
-        if (bodyLayout && SUCCEEDED(bodyLayout->GetMetrics(&bodyMetrics)) && bodyMetrics.height>0) bodyHeight=bodyMetrics.height;
+        // 正文高度取绘制目标的排版度量；无排版时保留 21px 单行高度。
+        // The body height comes from the drawing target's layout metrics, keeping the 21px line when unlaid out.
+        if (bodyLayout) {
+            const auto& bodyMetrics=bodyLayout->GetMetrics();
+            if (bodyMetrics.height>0) bodyHeight=bodyMetrics.height;
+        }
         const float textAlpha=toast::Sample(toast::EventTextOpacity,time)*dismissal;
-        text(message,m_theme.FormatToastEventBody(),D2D1::RectF(textX,bodyTop,textX+textWidth,bodyTop+bodyHeight),textAlpha,m_theme.White());
+        text(message,m_theme.FormatToastEventBody(),gfx::MakeRect(textX,bodyTop,textX+textWidth,bodyTop+bodyHeight),textAlpha,m_theme.White());
         // [GameCSS] alertsystemview.css:46 .stage-alert-text-line：2px 分隔线，原生最大宽度 200 对应文字区 300。
         // [GameCSS] alertsystemview.css:46 .stage-alert-text-line: 2px rule whose authored maximum of 200 matches a 300 wide text area.
         // 文字区加宽后按同一比例放大分隔线，占满腾出的空间。
@@ -108,7 +114,7 @@ void UiController::RenderToasts(ID2D1RenderTarget* dc, float width, float height
         const float lineWidth=toast::Sample(toast::EventTextLineWidth,time)*(textWidth/300.0f);
         const float lineTop=bodyTop+bodyHeight+4.0f;
         assets.DrawNativeGlow(dc,OverlayAssets::NativeGlow::EventTextLine,
-            D2D1::RectF(textX,lineTop,textX+lineWidth,lineTop+2),toast::Sample(toast::EventTextLineOpacity,time)*dismissal);
+            gfx::MakeRect(textX,lineTop,textX+lineWidth,lineTop+2),toast::Sample(toast::EventTextLineOpacity,time)*dismissal);
     } else if (!panel) {
         // [GameCSS] alertsystemoverview_alertsystemview_shared.css:3-11：居中、top:200，正文 top:19、左右 50。
         // [GameCSS] alertsystemoverview_alertsystemview_shared.css:3-11: centered, top:200, text top:19 and horizontal padding:50.
@@ -118,12 +124,12 @@ void UiController::RenderToasts(ID2D1RenderTarget* dc, float width, float height
         const float bgWidth=textWidth+400, center=vp.viewW*.5f;
         const float root=toast::Sample(toast::ShortRoot,time), weight=toast::Sample(toast::ShortWeight,time);
         assets.DrawNativeGlow(dc,OverlayAssets::NativeGlow::ToastShort0,
-            D2D1::RectF(center-bgWidth*.4f,214,center+bgWidth*.4f,250),
+            gfx::MakeRect(center-bgWidth*.4f,214,center+bgWidth*.4f,250),
             shader::NativeTextureOpacity(root*toast::Sample(toast::ShortBg0,time),weight)*dismissal);
         assets.DrawNativeGlow(dc,OverlayAssets::NativeGlow::ToastShort1,
-            D2D1::RectF(center-bgWidth*.5f,216,center+bgWidth*.5f,248),
+            gfx::MakeRect(center-bgWidth*.5f,216,center+bgWidth*.5f,248),
             shader::NativeTextureOpacity(root*toast::Sample(toast::ShortBg1,time),weight)*dismissal);
-        text(message,m_theme.FormatToastShort(),D2D1::RectF(center-textWidth*.5f-1,219,center+textWidth*.5f+1,260),
+        text(message,m_theme.FormatToastShort(),gfx::MakeRect(center-textWidth*.5f-1,219,center+textWidth*.5f+1,260),
              root*weight*toast::Sample(toast::ShortText,time)*dismissal,m_theme.White());
     } else {
         // [GameHTML] alertsystemview.html:766-776：只复用正文标签与下方标题，省去知识图标和任务专属装饰。
@@ -134,29 +140,28 @@ void UiController::RenderToasts(ID2D1RenderTarget* dc, float width, float height
         // Moving the text group left by 71px after removing the icon is authorized extension layout; omitted material effects are not claimed as complete native animation.
         const float maxWidth=std::min(800.0f,vp.viewW-120);
         const float bodyWidth=std::clamp(m_theme.MeasureTextWidth(message,m_theme.FormatToastPanel())+37,150.0f,maxWidth);
-        Microsoft::WRL::ComPtr<IDWriteTextLayout> layout;
+        Microsoft::WRL::ComPtr<gfx::TextLayoutView> layout;
         layout.Attach(m_theme.AcquireTextLayout(message,m_theme.FormatToastPanel(),bodyWidth-37,vp.viewH-240));
-        DWRITE_TEXT_METRICS metrics{};
-        if (layout) layout->GetMetrics(&metrics);
-        const float bodyHeight=std::clamp(metrics.height+16,39.0f,std::max(39.0f,vp.viewH-240));
-        assets.DrawNativeGlow(dc,OverlayAssets::NativeGlow::ToastPanel,D2D1::RectF(60,188,60+bodyWidth,188+bodyHeight),
+        const float bodyMetricsHeight=layout ? layout->GetMetrics().height : 0.0f;
+        const float bodyHeight=std::clamp(bodyMetricsHeight+16,39.0f,std::max(39.0f,vp.viewH-240));
+        assets.DrawNativeGlow(dc,OverlayAssets::NativeGlow::ToastPanel,gfx::MakeRect(60,188,60+bodyWidth,188+bodyHeight),
             shader::NativeTextureOpacity(toast::Sample(toast::PanelBg,time),.85f)*dismissal);
         const float x=toast::Sample(toast::PanelTextX,time);
-        text(message,m_theme.FormatToastPanel(),D2D1::RectF(82+x,196,60+bodyWidth-15+x,188+bodyHeight),
+        text(message,m_theme.FormatToastPanel(),gfx::MakeRect(82+x,196,60+bodyWidth-15+x,188+bodyHeight),
              toast::Sample(toast::PanelText,time)*dismissal,m_theme.White());
         const auto subtitle=Utf8ToWide(request.subtitle);
         // 标题可选：为空时副标题直接接在正文标签下方，不留 23px 空行。
         // The title is optional: when empty the subtitle follows the body label without a 23 px gap.
         float subtitleY=188+bodyHeight+toast::Sample(toast::PanelTitleY,time);
         if (!title.empty()) {
-            text(title,m_theme.FormatToastTitle(),D2D1::RectF(80,subtitleY,60+maxWidth-20,subtitleY+23),
+            text(title,m_theme.FormatToastTitle(),gfx::MakeRect(80,subtitleY,60+maxWidth-20,subtitleY+23),
                  toast::Sample(toast::PanelTitle,time)*dismissal,m_theme.Beige());
             subtitleY+=23;
         }
         // 副标题排在标题下方，与事件通知保持同一层级顺序。
         // The subtitle follows the title, matching the event notification's stacking order.
         if (!subtitle.empty())
-            text(subtitle,m_theme.FormatToastPanel(),D2D1::RectF(80,subtitleY,60+maxWidth-20,subtitleY+23),
+            text(subtitle,m_theme.FormatToastPanel(),gfx::MakeRect(80,subtitleY,60+maxWidth-20,subtitleY+23),
                  toast::Sample(toast::PanelTitle,time)*dismissal*.85f,m_theme.White());
     }
     dc->SetTransform(saved);
