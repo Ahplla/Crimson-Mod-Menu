@@ -6,7 +6,7 @@ The examples cover three integration styles: crimson::App for new work, crimson:
 
 ## Which backend draws my layer?
 
-Crimson Mod Menu presents registered layers through the backend selected for the running game. Existing mods keep the same registration, callback and binary. A command callback runs on both backends. A native Present callback runs only when the host reports Present. The player setting applies to the host menu and its registered layers. Overlays rendered independently by other applications use their own settings.
+Crimson Mod Menu presents registered layers through the backend selected for the running game. Existing mods keep the same registration, callback and binary. A command callback runs on both backends. A native Present callback runs only when the host reports Present. The player setting applies to the host menu and its registered layers. Overlays rendered independently by other applications use their own settings. See [Rendering](Rendering.md#drawing-command-support) for the command-by-command capabilities and current limitations.
 
 | Result | Meaning |
 | --- | --- |
@@ -14,7 +14,7 @@ Crimson Mod Menu presents registered layers through the backend selected for the
 | CRIMSON_OVERLAY_BACKEND_PRESENT | The host composites registered layers at presentation. |
 | CRIMSON_OVERLAY_BACKEND_DIRECT_COMPOSITION | The host presents registered layers through DirectComposition. |
 
-A diagnostic panel can optionally report the current backend by calling get_overlay_backend on the negotiated CrimsonModMenuApiV1 table. It takes no parameters and returns a value that the caller owns. It can be queried from any thread while the host is loaded. A saved renderer change takes effect after the next game restart. Use these helpers to show a backend label after mod initialization. Drawing continues with the callback context whenever the backend is unknown or the query is unavailable.
+A diagnostic panel can optionally report the current backend by calling get_overlay_backend on the negotiated CrimsonModMenuApiV1 table. It takes no parameters and returns a value that the caller owns. It can be queried from any thread while the host is loaded. A saved renderer change takes effect after the next game restart. Use these helpers to show a backend label after mod initialization. Drawing continues with the callback context whenever the backend is unknown or the query is unavailable. A successful layer registration does not guarantee that every optional drawing effect is supported; check the result of each command submission and keep an appropriate fallback.
 
 <!-- sdk-tabs:start -->
 
@@ -61,9 +61,13 @@ static const char* OverlayBackendLabel(const CrimsonModMenuApiV1* api) {
 
 ## Registering a layer
 
-Use set_draw_layer with the mod ID, a stable layer ID and a CrimsonDrawLayer. Set struct_size to sizeof(CrimsonDrawLayer). The layer member contains the display name, callback, user data, order and enabled state. Use CRIMSON_OVERLAY_CONTENT for a new layer that preserves player preferences. Combine CRIMSON_OVERLAY_CONTENT, CRIMSON_OVERLAY_ORDER and CRIMSON_OVERLAY_ENABLED to set order and visibility explicitly. Set CRIMSON_OVERLAY_ENABLED or CRIMSON_OVERLAY_ORDER alone to update one property. Pass a null descriptor to remove a layer. Declare CRIMSON_OVERLAY_GAME_FRAME alongside CRIMSON_OVERLAY_CONTENT when a layer needs the game frame, for example for a blurred backdrop. That declaration is available on the Present backend only: when the host composites through DirectComposition, with or without the isolation setting, the setting call is refused, returns 0 and leaves the layer unregistered, so the caller keeps its own fallback, and the host logs one line the first time it refuses. Accepting the declaration tells the host that the layer needs the frame; it does not by itself hand the layer a texture. A layer effect that sets include_game_frame follows the same rule, except that the whole draw batch returns 0 instead of the setting call.
+Use set_draw_layer with the mod ID, a stable layer ID and a CrimsonDrawLayer. Set struct_size to sizeof(CrimsonDrawLayer). The layer member contains the display name, callback, user data, order and enabled state. Use CRIMSON_OVERLAY_CONTENT for a new layer that preserves player preferences. Combine CRIMSON_OVERLAY_CONTENT, CRIMSON_OVERLAY_ORDER and CRIMSON_OVERLAY_ENABLED to set order and visibility explicitly. Set CRIMSON_OVERLAY_ENABLED or CRIMSON_OVERLAY_ORDER alone to update one property. Pass a null descriptor to remove a layer. The host currently rejects CRIMSON_OVERLAY_GAME_FRAME on every backend because no renderer can yet sample the copied game frame. A layer effect with include_game_frame is also rejected. Check the registration or submission result and keep a fallback. Present access to the game swap chain alone does not make backdrop sampling available.
 
-Choose one callback when setting content. Use layer.on_render for drawing commands. Use present for a native Present renderer. A content request that sets both or neither is rejected, and a property-only request must leave present and lifetime empty. Both callbacks receive layer.user_data. Check get_overlay_backend before requiring native rendering. DirectComposition supports command callbacks. Native callbacks receive a borrowed swap chain and a direct queue on D3D12. The D3D11 queue field is null. Release back buffer references when before_resize is set, including for a disabled layer. Restore graphics state before returning and never retain borrowed pointers without taking a reference. Drain GPU work and release owned resources before unloading.
+One content layer may provide either callback or both. Set layer.on_render for drawing commands, present for native Present work, or both when the native callback captures same-frame scene data that the command callback then uses. A content request with neither callback is rejected. A property-only request must leave present and lifetime empty. Both callbacks receive layer.user_data and share the layer's callback lifetime.
+
+The native present callback runs before the host records and submits its overlay command batch. The regular on_render callback runs later during the host's overlay render, before that batch is drawn. This ordering lets on_render consume data that present captured for the same frame. It does not make game-frame sampling or filters available through the command API; keep a fallback and check submission results.
+
+Check get_overlay_backend before requiring native rendering. DirectComposition supports command callbacks. Native callbacks receive a borrowed swap chain and a direct queue on D3D12. The D3D11 queue field is null. Release back buffer references whenever before_resize is set, including for a disabled layer. Restore graphics state before returning and never retain borrowed pointers without taking a reference. Drain GPU work and release owned resources before unloading.
 
 | CrimsonOverlayLayer field | Meaning |
 | --- | --- |
@@ -82,7 +86,7 @@ Choose one callback when setting content. Use layer.on_render for drawing comman
 | CRIMSON_OVERLAY_GAME_FRAME | 8 | Declares game frame access for a command layer |
 | CRIMSON_OVERLAY_ALL | 7 | Content, order and enabled state |
 
-CrimsonDrawLayer adds struct_size, the native present callback and an optional CrimsonCallbackLifetime to the same descriptor, so one registration call covers both layer kinds. The samples below register borrowed user_data, which the mod keeps alive itself. [Lifetime](#lifetime) shows the owned form that hands the state to a retain and release pair.
+CrimsonDrawLayer adds struct_size, the native present callback and an optional CrimsonCallbackLifetime to the same descriptor, so one registration call can configure command drawing, native Present work, or both on one content layer. The samples below register borrowed user_data, which the mod keeps alive itself. [Lifetime](#lifetime) shows the owned form that hands the state to a retain and release pair.
 
 <!-- sdk-tabs:start -->
 
@@ -117,9 +121,9 @@ void SetupHudOverlay(crimson::App& app) {
 static void RenderLegacyHud(const CrimsonOverlayRenderContext* ctx, void* user) {
     auto* client = static_cast<crimson::Client*>(user);
     if (ctx && client) {
-        // An existing 1.1.0 source passes ctx->d2d1_render_target to DrawOverlayText instead.
-        // That Direct2D pointer is deprecated and null on a command layer; the wrapper ignores it
-        // and submits the same text command, so the old call keeps working after a rebuild.
+        // Existing 1.1.0 source may pass ctx->d2d1_render_target to the retired drawing call.
+        // That field is always null and the retired table slot is an empty stub that returns failure.
+        // Rebuild after replacing the call with a command submission.
         client->Text("HUD Active", 36.0f, 36.0f, 260.0f, 40.0f);
     }
 }
@@ -177,7 +181,7 @@ int SetupHudOverlayC(const CrimsonModMenuApiV1* api, const char* mod_id) {
 
 <!-- sdk-tabs:end -->
 
-A 1.1.0 integration keeps its source. Mod::SetOverlay and Client::DrawOverlayText forward to set_draw_layer and submit_draw_commands when the host offers them, and use the retired slots only on an older host. Recompiling a 1.1.0 integration therefore needs no source change; only code that calls the raw table members has to move to the replacement operations listed under [compatibility](#compatibility).
+The legacy registration wrapper remains available, but direct drawing functions and legacy target pointers are empty compatibility stubs on current hosts. Update drawing calls to submit_draw_commands or the current DrawList API. Existing binaries continue loading, while calls to retired drawing slots fail and report a clear error once.
 
 ## Command example
 
@@ -306,7 +310,7 @@ int RemoveNavigation(const CrimsonModMenuApiV1* api, const char* mod_id) {
 
 ## Submitting commands
 
-Call submit_draw_commands or Client::Submit inside a command layer, custom page or custom row draw callback. Pass an array of 1 to CRIMSON_DRAW_MAX_COMMANDS (32768) zero initialized CrimsonDrawCommand entries. Use the drawing command layout for the target host. Submit more batches if needed. The host consumes commands synchronously in order. Keep all referenced text, parameters and pixels valid until return. A rejected batch returns 0. A rendering failure may occur after earlier commands drew.
+Call submit_draw_commands or Client::Submit inside a command layer, custom page or custom row draw callback. Pass an array of 1 to CRIMSON_DRAW_MAX_COMMANDS (32768) zero initialized CrimsonDrawCommand entries. Use the drawing command layout for the target host. An oversized batch is rejected as a whole; do not split state scopes across batches. The host consumes commands synchronously in order. The GPU batch applies Normal, Multiply, Screen, Add, DstOut, DstIn and SrcIn blend modes from CrimsonDrawPaint. It also applies axis, radial and conic two stop gradients with clamp, repeat and mirror tiling. The C API supports indexed GPU mesh commands. The C++ DrawList wrapper does not yet expose that command kind. The Surface route supports clip, affine transform, per primitive opacity, and bounded layers with clip and per primitive opacity. Keep all referenced text, parameters and pixels valid until return. A rejected batch returns 0. A rendering failure may occur after earlier commands drew.
 
 | Kind | Inputs |
 | --- | --- |
@@ -321,9 +325,12 @@ Call submit_draw_commands or Client::Submit inside a command layer, custom page 
 | CRIMSON_DRAW_STATE_CLIP, CRIMSON_DRAW_STATE_TRANSFORM, CRIMSON_DRAW_STATE_OPACITY | Clip bounds, six affine values or the opacity in state[0], respectively |
 | CRIMSON_DRAW_STATE_POP | Close the innermost state |
 | CRIMSON_DRAW_EDITOR | Bounds, editor handle and optional editor_style |
-| CRIMSON_DRAW_LAYER_BEGIN, CRIMSON_DRAW_LAYER_END | Bracket the layer. The opening command uses a CrimsonDrawPaint with a CrimsonLayerEffect in its layer member |
+| CRIMSON_DRAW_LAYER_BEGIN, CRIMSON_DRAW_LAYER_END | Bracket a bounded opacity layer on the Surface route. Filter chains and game frame sampling are not implemented |
+| CRIMSON_DRAW_OFFSCREEN_BEGIN, CRIMSON_DRAW_OFFSCREEN_END, CRIMSON_DRAW_SURFACE_REGION | Declared for named surfaces but rejected by the current command consumer |
 
 A positive stroke_width selects the outline thickness. Zero selects one unit. Images use premultiplied BGRA8 with at least four bytes per pixel and byte_count covering stride times pixel_height. Use physical pixels in overlays and virtual menu coordinates in custom menu content.
+
+Filter chains, game-frame sampling and named offscreen surface commands are not implemented by the host command consumer. Submissions requesting them fail. Check the result and draw a fallback. The C++ Surface helper can prepare CPU images and apply its own filters before submission; this is separate from host GPU layer filtering and cannot sample the game frame.
 
 CRIMSON_DRAW_FILL_RECT_GRADIENT fills the bounding box with a two stop linear gradient, so fades and gradient fills need no Direct2D brush. It reads the two trailing command fields: color is the first stop, color_secondary the second stop, and gradient_vertical interpolates top to bottom when it is nonzero and left to right when it is zero. Leave both fields zero for every other kind. The value was appended after CRIMSON_DRAW_BGRA and no existing value was renumbered, so other commands keep their exact behaviour. Ship a compatible host and SDK. Return zero can be handled by submitting a solid fill from the callback.
 
@@ -670,15 +677,17 @@ int SubmitMirror(const CrimsonModMenuApiV1* api, int width, int height) {
 
 Use a C++ scope for Clip, Transform, Opacity or Layer. End the scope before submitting the list. In C, balance each pushed state with STATE_POP and bracket layers with LAYER_BEGIN and LAYER_END. Complete every scope within the callback. A custom row remains clipped to its row and a custom page uses the bounds supplied by its callback.
 
-A layer specifies bounds and opacity. Standard layers can draw clipped content with opacity applied to each draw. Blur, shadow, color matrix, tint and noise are reserved in CrimsonLayerFilter. The current host rejects a batch that requests those layer filters. Use a CPU image when the appearance requires a filter. The CPU Surface image helpers below can prepare an owned image in advance. Named offscreen sampling is unavailable through command submission in this build.
+A layer specifies bounds and opacity. The Surface route clips and applies opacity to each primitive in its contents. Blur, shadow, color matrix, tint and noise are declared in CrimsonLayerFilter, but the host command API rejects filtered layers. Use the CPU Surface image helpers below when an effect is needed. Named offscreen sampling is unavailable through command submission.
 
-Game-frame access requires agreement at both levels. Declare CRIMSON_OVERLAY_GAME_FRAME when registering a layer that needs it, and set include_game_frame in the effect request to ask for game pixels. Present allows the declaration. The current host rejects submissions that request game pixels, so prepare and submit a fallback. DirectComposition refuses the declaration and a submission requesting game pixels. Supply a background tint or other readable fallback when either request fails. With several mods enabled, drawing follows the order shown under overlay settings. Player changes can move or disable layers. A callback draws at its assigned position.
+Game-frame sampling is not available yet. Both a registration that declares CRIMSON_OVERLAY_GAME_FRAME and a draw command that sets include_game_frame return failure on every backend. Prepare a fallback instead of relying on a backdrop effect. With several mods enabled, drawing follows the order shown under overlay settings. Player changes can move or disable layers. A callback draws at its assigned position.
 
 ## Reusable images and effects
 
 Include crimson_mod_menu.hpp for crimson::Surface. This C++ helper owns a CPU image with up to 16,777,216 pixels. Prepare reusable images outside the frame loop. Image returns a borrowed command. Data provides access to the premultiplied BGRA bytes. Avoid changing or destroying a surface during submission. Surface filters run when the mod calls them. Prepare or refresh that content when inputs change to keep work out of the frame loop.
 
 GradientRect supports Linear, Radial and Conic with two color stops. Pattern supports Clamp, Repeat and Mirror. Layer composites another surface using Porter Duff modes, Multiply, Screen or Add. GaussianBlur accepts a standard deviation from 0 to 64 pixels. BackdropBlur samples a rectangle of a supplied background surface behind the foreground. It cannot capture the game frame. DropShadow uses the image alpha and clips at the surface edges. ColorMatrix accepts a row major 4 by 5 matrix on straight RGBA channels in the range 0 to 1. The filters belong to the C++ surface helper, so the C tier submits the premultiplied bytes the mod prepared.
+
+These Surface helpers operate on CPU owned images. They do not enable CrimsonDrawLayer filter execution, GPU render-to-texture reuse or game-frame sampling. The compact performance overlay uses the same DrawList command API in both display paths. The full menu path includes the HUD once in the frame batch. When the menu and other overlay work are idle, the HUD only optimization skips the full menu callback and submits the HUD once through its lightweight GPU path.
 
 <!-- sdk-tabs:start -->
 

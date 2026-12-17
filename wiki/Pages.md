@@ -89,8 +89,8 @@ int OpenInspectorPageC(const CrimsonModMenuApiV1* api, CrimsonModCustomPageCallb
 
 | CrimsonCustomRenderContext field | Meaning |
 | --- | --- |
-| d2d1_render_target | Host render target for this frame, still supplied for measurement and legacy interop. Deprecated for drawing, which goes through commands |
-| dwrite_factory | Host DirectWrite factory, still supplied for measuring text with your own formats |
+| d2d1_render_target | Reserved legacy field. Always null; drawing uses command submission |
+| dwrite_factory | Reserved legacy field. Always null; use MeasureText for host text metrics |
 | left, top, right, bottom | Available draw region in virtual coordinates |
 | mouse_x, mouse_y | Mouse position in the same coordinate space |
 | focused | Positive when focused |

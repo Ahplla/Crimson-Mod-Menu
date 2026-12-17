@@ -1288,11 +1288,11 @@ CRIMSON_RETIRED_DRAW("Use draw_editor")
 uint32_t (*draw_text_editor)(CrimsonTextEditorHandle editor, void* d2d1_render_target, float x, float y, float width, float height, const CrimsonTextEditorStyle* style);
 ```
 
-C++ wrapper: crimson::TextEditor::Draw(void* target, float x, float y, float w, float h, const style*) (deprecated overload, forwards to draw_editor)
+C++ wrapper: the current crimson::TextEditor::Draw overload without a target uses draw_editor. The retired table slot remains an empty stub.
 
 Purpose: Retired. The slot stays callable so a previously compiled mod keeps loading; it always returns 0 and logs one error per operation per process.
 
-Parameters: the same arguments as the old Direct2D path: editor, a render target, a rectangle and an optional style. The render target is ignored because command rendering no longer needs it.
+Parameters: editor, a legacy render target pointer, a rectangle and an optional style. The legacy pointer is always null in current callback contexts and is ignored by this retired slot.
 
 Returns: always 0, on every host. Use draw_editor (slot 130), which draws inside a render callback and returns a CrimsonTextEditorResult bitmask.
 
@@ -1629,11 +1629,11 @@ CRIMSON_RETIRED_DRAW("Use submit_draw_commands")
 int (*draw_text_utf8)(void* d2d1_render_target, const char* text_utf8, float x, float y, float width, float height, const CrimsonDrawTextParams* params);
 ```
 
-C++ wrapper: crimson::Client::Text(...), deprecated Client::DrawOverlayText(...), Client::DrawText(...)
+C++ wrapper: crimson::Client::Text(...) submits a command. Legacy direct drawing overloads remain compatibility entry points.
 
-Purpose: Retired direct-to-render-target text drawing. The slot stays callable for previously compiled mods and always returns 0 while logging one error per process.
+Purpose: Retired direct-to-render-target text drawing. The slot stays callable for previously compiled mods and always returns 0 while logging one clear error once.
 
-Parameters: the old Direct2D target, UTF-8 text, a rectangle and optional CrimsonDrawTextParams. Modern layers receive a null target, so the pointer has no meaning for new code.
+Parameters: a legacy render target pointer, UTF-8 text, a rectangle and optional CrimsonDrawTextParams. Current callback contexts provide a null target; this retired slot performs no drawing.
 
 Returns: always 0. Use submit_draw_commands (slot 129) with a CRIMSON_DRAW_TEXT_UTF8 command, which crimson::Client::Text builds for you.
 
@@ -1846,7 +1846,7 @@ int (*submit_draw_commands)(const CrimsonDrawCommand* commands, uint32_t count);
 
 C++ wrapper: crimson::Client::Submit(const CrimsonDrawCommand*, uint32_t), Client::Submit(DrawList&), crimson::DrawList
 
-Purpose. Draw a batch in a command layer, custom row or custom page callback. Commands include text, paths, shapes, gradients, images and applicable drawing states.
+Purpose. Draw a batch in a command layer, custom row or custom page callback. Commands include text, paths, shapes, gradients, images and applicable drawing states. The GPU command batch applies the seven documented blend modes and axis, radial and conic gradients with clamp, repeat or mirror tiling. The Surface route supports clip, affine transform, per primitive opacity and bounded layers with clip and per primitive opacity. Both routes reject filtered layers, game-frame sampling and named offscreen surface commands.
 
 Pass an array of zero initialized CrimsonDrawCommand entries and a count from 1 through CRIMSON_DRAW_MAX_COMMANDS. Use the current SDK and a matching drawing host for this array. Use physical pixels in an overlay and the callback's virtual coordinates in a custom row or page.
 

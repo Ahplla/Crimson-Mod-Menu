@@ -93,7 +93,7 @@ Extend beyond standard settings with live updates, custom pages, overlays, typog
 | --- | --- | --- |
 | 22 | [Updates](Updates.md) | Refresh scopes, content replacement, scroll control, and visibility |
 | 23 | [Custom Pages and Rows](Pages.md) | Custom pages, custom rows, input events, and visible items |
-| 24 | [Overlays](Overlays.md) and [Managed files](Managed-Files.md) | Drawing commands, native layers, reusable images, effects and per mod file hosting |
+| 24 | [Overlays](Overlays.md), [Drawing API](Drawing-API.md) and [Managed files](Managed-Files.md) | Drawing commands, native layers, current command support and per mod file hosting |
 | 25 | [Text and Editors](Text.md) | Text drawing, interactive editors, styling, and edit results |
 | 26 | [Fonts](Fonts.md) | Font selection and game font operations |
 | 27 | [Audio](Audio.md) | Native menu sounds, volume, playback operations, and lifetime |
