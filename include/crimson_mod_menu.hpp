@@ -283,6 +283,80 @@ struct Paint {
 
 // 批次借用调用方的文字、样式与图片，提交前保持它们有效。
 // A batch borrows text, styles and images. Keep them alive through submission.
+// 二维仿射变换：行向量约定，等价于 (m11 m12 / m21 m22 / dx dy)，与宿主矩阵同序。
+// A 2D affine transform in row-vector order, matching the host matrix.
+struct Transform2D {
+    float m11 = 1.0f, m12 = 0.0f, m21 = 0.0f, m22 = 1.0f, dx = 0.0f, dy = 0.0f;
+    static Transform2D Identity() { return {}; }
+    static Transform2D Translation(float x, float y) {
+        Transform2D t; t.dx = x; t.dy = y; return t;
+    }
+    static Transform2D Scale(float x, float y) {
+        Transform2D t; t.m11 = x; t.m22 = y; return t;
+    }
+    static Transform2D Rotation(float radians) {
+        const float c = std::cos(radians), s = std::sin(radians);
+        Transform2D t; t.m11 = c; t.m12 = s; t.m21 = -s; t.m22 = c; return t;
+    }
+};
+
+// 层滤镜构造器：每个工厂返回一条与 C 侧 CrimsonLayerFilter 一一对应的滤镜。
+// Layer filter builders: each factory returns one filter exactly matching the C CrimsonLayerFilter.
+struct LayerFilter {
+    CrimsonLayerFilter value{};
+    static LayerFilter Blur(float radius, float quality = 0.5f, int edge = CRIMSON_BLUR_EDGE_CLAMP) {
+        LayerFilter f;
+        f.value.struct_size = sizeof(CrimsonLayerFilter);
+        f.value.kind = CRIMSON_LAYER_BLUR;
+        f.value.radius = radius;
+        f.value.quality = quality;
+        f.value.edge = edge;
+        return f;
+    }
+    static LayerFilter Shadow(float radius, Point offset, CrimsonColorRGBA color, float spread = 0.0f) {
+        LayerFilter f;
+        f.value.struct_size = sizeof(CrimsonLayerFilter);
+        f.value.kind = CRIMSON_LAYER_SHADOW;
+        f.value.radius = radius;
+        f.value.offset[0] = offset.x;
+        f.value.offset[1] = offset.y;
+        f.value.color = color;
+        f.value.spread = spread;
+        return f;
+    }
+    static LayerFilter ColorMatrix(const std::array<float, 20>& matrix, float amount = 1.0f) {
+        LayerFilter f;
+        f.value.struct_size = sizeof(CrimsonLayerFilter);
+        f.value.kind = CRIMSON_LAYER_COLOR_MATRIX;
+        for (size_t i = 0; i < 20; ++i) f.value.matrix[i] = matrix[i];
+        f.value.matrix_amount = amount;
+        return f;
+    }
+    static LayerFilter Tint(CrimsonColorRGBA color) {
+        LayerFilter f;
+        f.value.struct_size = sizeof(CrimsonLayerFilter);
+        f.value.kind = CRIMSON_LAYER_TINT;
+        f.value.color = color;
+        return f;
+    }
+    static LayerFilter Noise(float amount, uint32_t seed = 0) {
+        LayerFilter f;
+        f.value.struct_size = sizeof(CrimsonLayerFilter);
+        f.value.kind = CRIMSON_LAYER_NOISE;
+        f.value.amount = amount;
+        f.value.seed = seed;
+        return f;
+    }
+};
+
+// 游戏画面图层的兜底色：没有默认值，调用方必须显式给出，因此失败无法被忽略。
+// The fallback colour of a game-frame layer: no default value exists, so the caller must supply one and a
+// failure cannot be ignored.
+struct LayerFallback {
+    CrimsonColorRGBA color;
+    explicit LayerFallback(CrimsonColorRGBA value) : color(value) {}
+};
+
 class PathBuilder;
 
 class DrawList {
@@ -291,6 +365,12 @@ class DrawList {
     // The batch owns a copy of every path point set so a chained call stays valid through submission; a deque
     // keeps existing buffers at stable addresses.
     std::deque<std::vector<CrimsonPathPoint>> paths_;
+    // 图层与绘制参数的所有权：指针随命令一起提交，因此批次的副本要覆盖到提交返回为止。
+    // Ownership of layer and paint data: pointers travel with the command, so the batch copy lives until the
+    // submission returns.
+    std::deque<CrimsonDrawPaint> paints_;
+    std::deque<CrimsonLayerEffect> layers_;
+    std::deque<std::vector<CrimsonLayerFilter>> filterChains_;
     CrimsonDrawCommand& Add(CrimsonDrawKind kind, Point a, Point b) {
         auto& c=commands_.emplace_back();
         c.kind=kind; c.left=a.x; c.top=a.y; c.right=b.x; c.bottom=b.y;
@@ -447,6 +527,186 @@ public:
         commands_.push_back(image.Image(a.x,a.y,b.x-a.x,b.y-a.y));
     }
     void Image(Point,Point,Surface&&) = delete;
+    // 圆是椭圆的等半径写法，落在既有椭圆类型上。
+    // A circle is an ellipse with equal radii on the existing ellipse kind.
+    void Circle(Point center, float radius, Paint paint) { Ellipse(center, radius, radius, paint); }
+    // 三角形、四边形与一般多边形都是简单多边形填充，不需要新的绘制类型。
+    // Triangles, quadrilaterals and general polygons are simple polygon fills and need no draw kind.
+    void Triangle(Point a, Point b, Point c, Paint paint) {
+        const Point points[3] = {a, b, c};
+        PaintPolygon(points, 3, paint);
+    }
+    void Quad(Point a, Point b, Point c, Point d, Paint paint) {
+        const Point points[4] = {a, b, c, d};
+        PaintPolygon(points, 4, paint);
+    }
+    void Polygon(const Point* points, size_t count, Paint paint) { PaintPolygon(points, count, paint); }
+    // 网格：无纹理三角形逐条提交为多边形填充；逐顶点 UV 的纹理网格走 Surface::Mesh 在 CPU 上栅格化。
+    // Mesh: untextured triangles are submitted as polygon fills; a textured mesh with per-vertex UV goes through
+    // Surface::Mesh and is rasterized on the CPU.
+    bool Mesh(const Vertex* vertices, size_t count, const uint32_t* indices, size_t indexCount, Paint paint) {
+        if (!vertices || !indices || indexCount < 3 || indexCount % 3) return false;
+        for (size_t i = 0; i < indexCount; ++i)
+            if (indices[i] >= count) return false;
+        for (size_t i = 0; i < indexCount; i += 3) {
+            const Point triangle[3] = {vertices[indices[i]].position, vertices[indices[i + 1]].position,
+                                       vertices[indices[i + 2]].position};
+            PaintPolygon(triangle, 3, paint);
+        }
+        return true;
+    }
+    // 带源矩形与乘算色的图像：源矩形退化时取整张图，tint.a 为零表示不着色。
+    // An image with a source box and a multiply tint: a degenerate box takes the whole image and a zero tint.a
+    // means no tinting.
+    void Image(Point a, Point b, const Surface& image, Point source0, Point source1,
+               CrimsonColorRGBA tint = CrimsonColorRGBA{0, 0, 0, 0}) {
+        CrimsonDrawCommand c = image.Image(a.x, a.y, b.x - a.x, b.y - a.y);
+        c.source_left = source0.x;
+        c.source_top = source0.y;
+        c.source_right = source1.x;
+        c.source_bottom = source1.y;
+        c.tint = tint;
+        commands_.push_back(c);
+    }
+    // 文本编辑器：复用既有句柄绘制，不建立第二条生命周期。
+    // Text editor: draws through an existing handle, creating no second lifetime.
+    void Editor(CrimsonTextEditorHandle editor, Point a, Point b, const CrimsonTextEditorStyle* style = nullptr) {
+        if (!editor) return;
+        auto& c = Add(CRIMSON_DRAW_EDITOR, a, b);
+        c.editor = editor;
+        c.editor_style = style;
+    }
+
+    // 状态作用域：析构时自动弹出，提前 return 也不会把状态留给下一条命令。
+    // A state scope pops itself in its destructor, so an early return cannot leave state for the next command.
+    class StateScope {
+    public:
+        StateScope() = default;
+        StateScope(DrawList* list, bool active) : list_(list), active_(active) {}
+        StateScope(StateScope&& other) noexcept : list_(other.list_), active_(other.active_) {
+            other.active_ = false;
+        }
+        StateScope(const StateScope&) = delete;
+        StateScope& operator=(const StateScope&) = delete;
+        StateScope& operator=(StateScope&&) = delete;
+        ~StateScope() { Close(); }
+        void Close() {
+            if (active_ && list_) list_->PopState();
+            active_ = false;
+        }
+        bool Active() const { return active_; }
+    private:
+        DrawList* list_ = nullptr;
+        bool active_ = false;
+    };
+
+    // 裁剪：与当前裁剪相交，作用域结束时自动弹出。
+    // Clip: intersects with the active clip and pops when the scope ends.
+    StateScope Clip(Point a, Point b) {
+        Add(CRIMSON_DRAW_STATE_CLIP, a, b);
+        return StateScope(this, true);
+    }
+    // 变换：与当前变换复合，子变换先作用于几何。
+    // Transform: composes with the active transform, applying the child transform to geometry first.
+    StateScope Transform(const Transform2D& matrix) {
+        auto& c = Add(CRIMSON_DRAW_STATE_TRANSFORM, {0.0f, 0.0f}, {0.0f, 0.0f});
+        c.state[0] = matrix.m11;
+        c.state[1] = matrix.m12;
+        c.state[2] = matrix.m21;
+        c.state[3] = matrix.m22;
+        c.state[4] = matrix.dx;
+        c.state[5] = matrix.dy;
+        return StateScope(this, true);
+    }
+    // 组不透明度：与当前组不透明度相乘，作用域结束时自动弹出。
+    // Group opacity: multiplies into the active group alpha and pops when the scope ends.
+    StateScope Opacity(float value) {
+        Add(CRIMSON_DRAW_STATE_OPACITY, {0.0f, 0.0f}, {0.0f, 0.0f}).state[0] = value;
+        return StateScope(this, true);
+    }
+    // 图层：与不透明度同义的作用域；本后端没有离屏合成，因此是组透明度而不是独立合成层。
+    // Layer: a scope with the same meaning as opacity; this backend has no offscreen composite, so it is a group
+    // alpha rather than an isolated surface.
+    StateScope Layer(float opacity) { return Opacity(opacity); }
+    void PopState() { commands_.emplace_back().kind = CRIMSON_DRAW_STATE_POP; }
+
+    // 自有内容图层：内容画在作用域内，最坏情况退化为裁剪加组不透明度，因此不需要兜底参数。
+    // The own-content layer draws inside its scope and degrades to a clip plus group alpha at worst, so it needs
+    // no fallback argument.
+    StateScope Layer(Point a, Point b, float opacity, std::initializer_list<LayerFilter> filters) {
+        if (!BeginLayer(a, b, opacity, filters, nullptr, 0)) return StateScope();
+        return StateScope(this, true);
+    }
+    // 游戏画面图层必须给出兜底色：宿主不提供画面帧时整批被拒绝，默认值不允许把失败吞掉。
+    // A game-frame layer must be given a fallback colour: a host without frame access rejects the batch, and no
+    // default value may swallow that failure.
+    StateScope GameFrameLayer(Point a, Point b, float opacity, std::initializer_list<LayerFilter> filters,
+                              LayerFallback fallback) {
+        if (!BeginLayer(a, b, opacity, filters, &fallback.color, 1)) return StateScope();
+        return StateScope(this, true);
+    }
+    // 结束最近打开的图层；StateScope 析构也会调用它。
+    // End the innermost open layer; a StateScope destructor calls it too.
+    void EndLayer() { commands_.emplace_back().kind = CRIMSON_DRAW_LAYER_END; }
+
+private:
+    // 多边形填充：描边宽度为零时填充，否则按闭合折线描边。
+    // Polygon fill: a zero stroke width fills, and any width strokes the closed polyline.
+    void PaintPolygon(const Point* points, size_t count, Paint paint) {
+        if (!points || count < 3 || count > CRIMSON_DRAW_MAX_PATH_POINTS) return;
+        std::vector<CrimsonPathPoint> converted;
+        converted.reserve(count + 1);
+        for (size_t i = 0; i < count; ++i) converted.push_back({points[i].x, points[i].y});
+        if (paint.stroke > 0) {
+            converted.push_back(converted.front());
+            StrokePath(converted.data(), converted.size(), paint.color, paint.stroke);
+            return;
+        }
+        FillPath(converted.data(), converted.size(), paint.color);
+    }
+    bool BeginLayer(Point a, Point b, float opacity, std::initializer_list<LayerFilter> filters,
+                    const CrimsonColorRGBA* fallback, int includeGameFrame) {
+        // 超长滤镜链按不带滤镜处理而不是整批失败：调用方已经画出的内容仍然可见。
+        // An over-long chain is treated as no chain instead of failing the batch, so drawn content stays visible.
+        if (filters.size() > CRIMSON_MAX_LAYER_FILTERS) filters = {};
+        filterChains_.emplace_back();
+        auto& chain = filterChains_.back();
+        for (const auto& filter : filters) chain.push_back(filter.value);
+        CrimsonLayerEffect layer{};
+        layer.struct_size = sizeof(CrimsonLayerEffect);
+        layer.left = a.x;
+        layer.top = a.y;
+        layer.right = b.x;
+        layer.bottom = b.y;
+        layer.opacity = opacity;
+        layer.include_game_frame = includeGameFrame;
+        layer.filter_count = static_cast<uint32_t>(chain.size());
+        layer.filters = chain.empty() ? nullptr : chain.data();
+        layers_.push_back(layer);
+        CrimsonDrawPaint paint{};
+        paint.struct_size = sizeof(CrimsonDrawPaint);
+        paint.blend_mode = CRIMSON_BLEND_NORMAL;
+        paint.gradient_mode = CRIMSON_GRADIENT_AXIS;
+        paint.layer = &layers_.back();
+        paints_.push_back(paint);
+        auto& command = Add(CRIMSON_DRAW_LAYER_BEGIN, a, b);
+        command.paint = &paints_.back();
+        command.state[0] = opacity;
+        if (fallback) {
+            // 兜底色随本层记下，Flush 整批失败时用它重试。
+            // The fallback colour is remembered with the layer so a failed Flush can retry with it.
+            layerFallback_ = *fallback;
+            hasLayerFallback_ = true;
+        }
+        return true;
+    }
+
+    bool layerFallback_used_ = false;
+    CrimsonColorRGBA layerFallback_{};
+    bool hasLayerFallback_ = false;
+    bool layerFallback_used_flag_ = false;
+
+public:
     bool Flush(const CrimsonModMenuApiV1& api) {
         if (!CRIMSON_API_HAS(api, submit_draw_commands)) return false;
         for (size_t start=0; start<commands_.size(); start+=CRIMSON_DRAW_MAX_COMMANDS) {
@@ -1223,8 +1483,9 @@ inline bool LoadApi(CrimsonModMenuApiV1& out, HMODULE host = detail::HostModule(
     CMM_REQUIRE_ADVERTISED(draw_editor);
     CMM_REQUIRE_ADVERTISED(get_font_info);
     CMM_REQUIRE_ADVERTISED(set_draw_layer);
+    CMM_REQUIRE_ADVERTISED(measure_text);
 #undef CMM_REQUIRE_ADVERTISED
-    static_assert(offsetof(CrimsonModMenuApiV1, set_draw_layer) + sizeof(api.set_draw_layer) == sizeof(api),
+    static_assert(offsetof(CrimsonModMenuApiV1, measure_text) + sizeof(api.measure_text) == sizeof(api),
                   "Update LoadApi validation when extending CrimsonModMenuApiV1");
     std::memset(reinterpret_cast<unsigned char*>(&api)+api.struct_size,0,sizeof(api)-api.struct_size);
     out = api;
@@ -1355,6 +1616,22 @@ public:
         cmd.text_style = style;
         return Submit(&cmd, 1);
     }
+    // 精确文字度量：宿主排版结果，可在绘制回调之外调用；out->struct_size 由调用方填写。
+    // Exact text metrics from the host layout, callable outside a draw callback; the caller fills
+    // out->struct_size.
+    bool MeasureText(const char* utf8, const CrimsonDrawTextParams* params, float max_width, float max_height,
+                     CrimsonTextMetrics* out) const {
+        if (!out) return false;
+        out->struct_size = sizeof(CrimsonTextMetrics);
+        return CRIMSON_API_HAS(api_, measure_text) && api_.measure_text(utf8, nullptr, params, max_width, max_height, out);
+    }
+    bool MeasureText(const wchar_t* wide, const CrimsonDrawTextParams* params, float max_width, float max_height,
+                     CrimsonTextMetrics* out) const {
+        if (!out) return false;
+        out->struct_size = sizeof(CrimsonTextMetrics);
+        return CRIMSON_API_HAS(api_, measure_text) && api_.measure_text(nullptr, wide, params, max_width, max_height, out);
+    }
+
     bool SetLayer(const char* mod, const char* id, const CrimsonDrawLayer& layer) const {
         return CRIMSON_API_HAS(api_, set_draw_layer) && api_.set_draw_layer(mod, id, &layer);
     }

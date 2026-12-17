@@ -690,6 +690,20 @@ typedef struct CrimsonDrawTextParams {
     const wchar_t*          custom_font_family;
 } CrimsonDrawTextParams;
 
+// 精确文字度量结果：由宿主排版结果填入，不是估算。
+// Exact text metrics filled from the host layout, never an estimate.
+// width 为含尾随空白的排版宽度，height 为排版高度，line_count 为换行后的行数。
+// width is the laid-out width including trailing whitespace, height is the laid-out height and line_count the
+// number of lines after wrapping.
+typedef struct CrimsonTextMetrics {
+    // 调用方填入 sizeof(CrimsonTextMetrics)；宿主按它决定可写字段。
+    // The caller fills in sizeof(CrimsonTextMetrics); the host uses it to decide which fields it may write.
+    uint32_t struct_size;
+    float width;
+    float height;
+    uint32_t line_count;
+} CrimsonTextMetrics;
+
 // 叠加层每帧绘制回调签名
 // Per-frame overlay layer render callback signature
 typedef void (*CrimsonModOverlayRenderFn)(const char* layer_id, const CrimsonOverlayRenderContext* ctx, void* user_data);
@@ -857,7 +871,11 @@ typedef enum CrimsonOverlayFields {
     CRIMSON_OVERLAY_CONTENT = 1,
     CRIMSON_OVERLAY_ORDER = 2,
     CRIMSON_OVERLAY_ENABLED = 4,
-    CRIMSON_OVERLAY_ALL = 7
+    // 图层需要宿主提供游戏画面：只有 Present 后端可得，DirectComposition 会拒绝该图层。
+    // The layer needs the host game frame: only the Present backend can supply it and DirectComposition refuses
+    // the layer. The bit rides in the existing mask, so no struct member grows.
+    CRIMSON_OVERLAY_GAME_FRAME = 8,
+    CRIMSON_OVERLAY_ALL = 15
 } CrimsonOverlayFields;
 
 typedef struct CrimsonOverlayLayer {
@@ -1797,54 +1815,210 @@ typedef enum CrimsonDrawKind {
     CRIMSON_DRAW_LINE, CRIMSON_DRAW_RECT, CRIMSON_DRAW_FILL_RECT,
     CRIMSON_DRAW_ROUNDED_RECT, CRIMSON_DRAW_FILL_ROUNDED_RECT,
     CRIMSON_DRAW_ELLIPSE, CRIMSON_DRAW_FILL_ELLIPSE, CRIMSON_DRAW_BGRA,
-    // 双色线性渐变填充矩形：包围框取 left/top/right/bottom，color 为起点色标，color_secondary 为终点色标，
-    // gradient_vertical 非零沿垂直方向插值、零沿水平方向，供渐隐带与渐变底色使用，不需要 Direct2D 画刷。
-    // Two-stop linear gradient fill: the bounding box is left/top/right/bottom, color is the first stop,
-    // color_secondary the second stop, and gradient_vertical selects the axis (nonzero vertical, zero horizontal).
-    // It covers fade bands and gradient fills without a Direct2D brush.
-    // 新枚举值追加在 CRIMSON_DRAW_BGRA 之后并显式写死为 11，既有值不重编号；只新增尾字段，原有字段大小与含义不变。
-    // 使用本类型的模组必须按新头文件重新编译；旧宿主在 CRIMSON_DRAW_BGRA 处结束范围检查，会拒绝该类型并返回 0。
-    // The new value is appended after CRIMSON_DRAW_BGRA and pinned to 11 so existing values keep their numbers, and
-    // only trailing fields are added, so no existing field changes size or meaning. A mod that uses it must be
-    // rebuilt against this header; older hosts end their range check at CRIMSON_DRAW_BGRA, reject the kind and
-    // return 0, which is the signal to fall back to a plain CRIMSON_DRAW_FILL_RECT.
     CRIMSON_DRAW_FILL_RECT_GRADIENT = 11,
-    // 闭合多边形填充：按 path_points 与 path_point_count 给出的顶点序列绘制，首尾自动闭合。
-    // Closed polygon fill: draws the vertex list in path_points and path_point_count and closes the first and
-    // last vertex implicitly.
-    // 仅支持简单多边形（不自交、无孔洞），重叠区域按非零环绕规则填充，颜色取 color。
-    // Only simple polygons are supported: no self-intersection and no holes. Overlapping areas fill with the
-    // nonzero winding rule, and color supplies the fill color.
-    // path_point_count 至少为 3 且不超过 CRIMSON_DRAW_MAX_PATH_POINTS，重复首点会被忽略。
-    // path_point_count is at least 3 and at most CRIMSON_DRAW_MAX_PATH_POINTS, and a repeated closing point
-    // is ignored.
     CRIMSON_DRAW_PATH_FILL = 12,
-    // 折线描边：按 path_points 与 path_point_count 给出的顶点序列绘制开放折线，不自动闭合。
-    // Open polyline stroke: draws the vertex list in path_points and path_point_count as an open polyline
-    // without closing it.
-    // 线宽取 stroke_width，端点与拐点均为圆头圆角，因此相邻线段的接缝不会出现缺口。
-    // The line width comes from stroke_width, and both the caps and the joins are round, so adjacent segments
-    // never leave a gap at the joint.
-    // path_point_count 至少为 2 且不超过 CRIMSON_DRAW_MAX_PATH_POINTS。
-    // path_point_count is at least 2 and at most CRIMSON_DRAW_MAX_PATH_POINTS.
     CRIMSON_DRAW_PATH_STROKE = 13,
-    // 两个路径类型同样只追加枚举值与尾字段，既有值不重编号；使用它们的模组必须按新头文件重新编译。
-    // Both path kinds only append enum values and trailing fields, so existing values keep their numbers, and a
-    // mod that uses them must be rebuilt against this header.
-    // 旧宿主在 CRIMSON_DRAW_FILL_RECT_GRADIENT 处结束范围检查，遇到 12 与 13 会拒绝该命令、整批返回 0，
-    // 因此调用方可以据此回退到 CRIMSON_DRAW_LINE 分段或 CRIMSON_DRAW_FILL_RECT。
-    // Older hosts end their range check at CRIMSON_DRAW_FILL_RECT_GRADIENT, reject kinds 12 and 13 and return 0
-    // for the whole batch, which lets the caller fall back to CRIMSON_DRAW_LINE segments or
-    // CRIMSON_DRAW_FILL_RECT.
-    // 贝塞尔曲线不是 ABI 图元：调用方先把它展平为折线点再提交，GPU 侧永远只看到折线。
-    // Bezier curves are not an ABI primitive: the caller flattens them into polyline points before submission,
-    // so the GPU side only ever sees polylines.
+    // 状态与图层类型追加在路径类型之后：既有值不重编号，旧宿主在 CRIMSON_DRAW_PATH_STROKE 处结束范围检查，
+    // 遇到 14 至 20 会拒绝该命令、整批返回 0，调用方据此回退到不带状态的分段绘制。
+    // State and layer kinds append after the path kinds: existing values keep their numbers and an older host ends
+    // its range check at CRIMSON_DRAW_PATH_STROKE, rejecting 14 to 20 for the whole batch, which tells the caller
+    // to draw the same content without state.
+    // 状态：与当前裁剪相交的裁剪盒，由 CRIMSON_DRAW_STATE_POP 弹出。
+    // State: a clip box intersected with the active clip, popped by CRIMSON_DRAW_STATE_POP.
+    CRIMSON_DRAW_STATE_CLIP = 14,
+    // 状态：弹出最近压入的裁剪、变换或不透明度；空栈上的弹出被忽略。
+    // State: pop the innermost clip, transform or opacity; a pop on an empty stack is ignored.
+    CRIMSON_DRAW_STATE_POP = 15,
+    // 状态：与当前变换复合的仿射变换，子变换先作用于几何；参数取 state[0..5]。
+    // State: an affine transform composed with the active one, applying the child transform to geometry first;
+    // state[0..5] carry m11, m12, m21, m22, dx and dy.
+    CRIMSON_DRAW_STATE_TRANSFORM = 16,
+    // 状态：与当前组不透明度相乘的组透明度，值取 state[0]，收敛到 0..1。
+    // State: a group opacity multiplied into the active group alpha, taken from state[0] and clamped to 0..1.
+    CRIMSON_DRAW_STATE_OPACITY = 17,
+    // 文本编辑器：用既有编辑器句柄绘制，不新建生命周期。
+    // Text editor: draws through an existing editor handle with no second lifetime.
+    CRIMSON_DRAW_EDITOR = 18,
+    // 图层与滤镜表面：随后的命令画进一层，按 paint->layer 的滤镜链与不透明度处理，到 CRIMSON_DRAW_LAYER_END 结束。
+    // Layer and filter surface: the following commands draw into one layer, filtered and faded through
+    // paint->layer, ending at CRIMSON_DRAW_LAYER_END.
+    // 滤镜只属于图层：模糊不是绘制类型，也不是单条命令的参数。
+    // Filters belong to the layer alone: blur is neither a draw kind nor a single-command parameter.
+    // 调用前需要知道的上限：图层不超过 CRIMSON_MAX_LAYER_DEPTH 层，滤镜链最多 CRIMSON_MAX_LAYER_FILTERS 步，
+    // 每帧暂存不超过 CRIMSON_LAYER_SCRATCH_BYTES；超出时该层被拒绝并按不带滤镜的方式画在目标上，
+    // 宿主每个模组每会话只记录一次。
+    // Limits to know before calling: at most CRIMSON_MAX_LAYER_DEPTH layers, at most CRIMSON_MAX_LAYER_FILTERS
+    // filter steps and at most CRIMSON_LAYER_SCRATCH_BYTES of scratch per frame; beyond them the layer is rejected
+    // and drawn without filters, logged once per mod per session.
+    // include_game_frame 非零表示先取游戏画面作底；不支持画面帧的宿主整批返回 0，调用方改用兜底内容。
+    // A nonzero include_game_frame seeds the layer with the game frame; a host without frame access returns 0 for
+    // the batch and the caller falls back to its own content.
+    CRIMSON_DRAW_LAYER_BEGIN = 19,
+    // 结束最近的图层；没有打开的图层时整批返回 0。
+    // Ends the innermost layer; with no open layer the whole batch returns 0.
+    CRIMSON_DRAW_LAYER_END = 20,
+    // 离屏作用域开始：随后的命令画进 paint->surface 指定的命名表面，paint->flags 的位 0 表示先按 color 清屏。
+    // 作用域结束后表面内容仍然保留，可以跨帧画回来，因此离屏复用与上一帧的反射都走这一条路径。
+    // Begin an offscreen scope: the following commands draw into the named surface in paint->surface, and bit
+    // 0 of paint->flags clears it to color first. Contents survive the scope and can be drawn back on a later
+    // frame, so offscreen reuse and last-frame reflections both use this path.
+    CRIMSON_DRAW_OFFSCREEN_BEGIN = 21,
+    // 离屏作用域结束：后续命令回到上一层目标；空栈弹出被忽略并让整批返回 0。
+    // End the offscreen scope so later commands return to the previous target; a pop with no open scope is
+    // ignored and makes the whole batch return 0.
+    CRIMSON_DRAW_OFFSCREEN_END = 22,
+    // 表面区域：把 paint->surface 的一段区域作为图像画回当前目标，包围框是目标矩形，
+    // paint->surface_source 是源区域像素坐标，paint->surface_rotation 是绕目标中心的逆旋转角，color 乘算着色。
+    // 采样 "@background" 时宿主必须在本帧提供游戏画面的可读副本，否则整批返回 0，绝不用近似结果顶替。
+    // Surface region: draw a region of paint->surface back into the current target as an image. The box is the
+    // destination rectangle, paint->surface_source holds the source region in pixels, paint->surface_rotation
+    // is the counter-rotation about the destination centre and color multiplies. Sampling "@background"
+    // requires the host's readable copy of the game frame this frame and otherwise the batch returns 0 rather
+    // than drawing an approximation.
+    CRIMSON_DRAW_SURFACE_REGION = 23
 } CrimsonDrawKind;
 
 #define CRIMSON_DRAW_MAX_COMMANDS 32768u
 // 单条路径命令允许的最大点数；点数超过上限时宿主拒绝整批并返回 0。
 // Maximum point count for one path command; a larger list makes the host reject the whole batch and return 0.
+#define CRIMSON_DRAW_KIND_MAX CRIMSON_DRAW_LAYER_END
+#define CRIMSON_MAX_LAYER_DEPTH 8u
+#define CRIMSON_MAX_LAYER_FILTERS 3u
+#define CRIMSON_LAYER_SCRATCH_BYTES (2048u * 2048u * 4u)
 #define CRIMSON_DRAW_MAX_PATH_POINTS 1024u
+// 模糊在图层边界外的取样方式。
+// How a blur samples outside the layer bounds.
+typedef enum CrimsonBlurEdge {
+    CRIMSON_BLUR_EDGE_CLAMP = 0,
+    CRIMSON_BLUR_EDGE_MIRROR = 1,
+    CRIMSON_BLUR_EDGE_WRAP = 2
+} CrimsonBlurEdge;
+
+// 层滤镜类型；模糊等效果只在这里出现，从不是绘制类型，也不是单条命令的参数。
+// Layer filter kinds; blur and its peers appear only here, never as a draw kind and never as a single-command
+// parameter.
+typedef enum CrimsonLayerFilterKind {
+    CRIMSON_LAYER_BLUR = 0,
+    CRIMSON_LAYER_SHADOW = 1,
+    CRIMSON_LAYER_COLOR_MATRIX = 2,
+    CRIMSON_LAYER_TINT = 3,
+    CRIMSON_LAYER_NOISE = 4
+} CrimsonLayerFilterKind;
+
+// 一条滤镜；struct_size 由调用方填写，宿主只读该长度覆盖的字段，因此结构可以在后续版本加长。
+// One filter; the caller fills struct_size and the host reads only the fields that length covers, so the
+// structure can grow in a later version.
+typedef struct CrimsonLayerFilter {
+    uint32_t struct_size;
+    int32_t kind;               // CrimsonLayerFilterKind
+    // 模糊半径，逻辑像素；quality 为 0 至 1 的采样旋钮，edge 取 CrimsonBlurEdge。
+    // Blur radius in logical pixels; quality is the 0 to 1 sampling knob and edge is a CrimsonBlurEdge.
+    float radius;
+    float quality;
+    int32_t edge;
+    // 投影偏移与扩张，逻辑像素；color 为投影色或着色色，直通 alpha。
+    // Shadow offset and spread in logical pixels; color is the shadow or tint colour in straight alpha.
+    float offset[2];
+    float spread;
+    CrimsonColorRGBA color;
+    // 4x5 颜色矩阵，行主序，最后一行是加性偏移；matrix_amount 为 0 至 1 的混合比。
+    // 4x5 colour matrix, row major, last row additive; matrix_amount blends from 0 to 1.
+    float matrix[20];
+    float matrix_amount;
+    // 噪点强度 0 至 1 与种子。
+    // Noise strength from 0 to 1 and its seed.
+    float amount;
+    uint32_t seed;
+} CrimsonLayerFilter;
+
+// 图层参数；bounds 必需，滤镜数组在同步提交期间借用。
+// Layer parameters; the bounds are required and the filter array is borrowed during synchronous submission.
+typedef struct CrimsonLayerEffect {
+    uint32_t struct_size;
+    // 逻辑范围，与当前裁剪及设备边界相交后使用。
+    // Logical bounds, intersected with the active clip and the device bounds.
+    float left, top, right, bottom;
+    // 层不透明度，收敛到 0 至 1。
+    // Layer opacity, clamped to 0 to 1.
+    float opacity;
+    uint32_t filter_count;
+    const CrimsonLayerFilter* filters;
+    // 0 只采样已经画好的内容，永不会失败；1 同时采样游戏画面，可能失败。
+    // 0 samples already drawn content only and never fails; 1 also samples the game frame and can fail.
+    int32_t include_game_frame;
+} CrimsonLayerEffect;
+
+// 绘制参数块：按 struct_size 判断字段是否存在，字段只在表尾追加。
+// The paint block: struct_size decides which fields exist and fields only append at the tail.
+// 混合模式：随 paint 携带，按预乘 alpha 计算，因此界面、位图与字形共用一条合成公式。
+// Blend modes travel in paint and work on premultiplied alpha, so UI, bitmaps and glyphs share one formula.
+typedef enum CrimsonBlendMode {
+    CRIMSON_BLEND_NORMAL = 0,
+    CRIMSON_BLEND_MULTIPLY = 1,
+    CRIMSON_BLEND_SCREEN = 2,
+    CRIMSON_BLEND_ADD = 3,
+    CRIMSON_BLEND_DST_OUT = 4,
+    CRIMSON_BLEND_DST_IN = 5,
+    CRIMSON_BLEND_SRC_IN = 6,
+    CRIMSON_BLEND_MAX = CRIMSON_BLEND_SRC_IN
+} CrimsonBlendMode;
+
+// 渐变模式与平铺：0 保持既有轴向行为。
+// Gradient mode and tiling; 0 keeps the existing axis behaviour.
+typedef enum CrimsonGradientMode {
+    CRIMSON_GRADIENT_AXIS = 0,
+    CRIMSON_GRADIENT_LINEAR = 1,
+    CRIMSON_GRADIENT_RADIAL = 2,
+    CRIMSON_GRADIENT_CONIC = 3
+} CrimsonGradientMode;
+
+typedef enum CrimsonGradientTiling {
+    CRIMSON_GRADIENT_CLAMP = 0,
+    CRIMSON_GRADIENT_REPEAT = 1,
+    CRIMSON_GRADIENT_MIRROR = 2
+} CrimsonGradientTiling;
+
+typedef struct CrimsonDrawPaint {
+    uint32_t struct_size;
+    // 混合模式，0 为预乘覆盖；非零值取 CrimsonBlendMode，留给实现了混合的后端。
+    // Blend mode, 0 for premultiplied source-over; nonzero values are CrimsonBlendMode entries for backends that
+    // implement blending.
+    int32_t blend_mode;
+    // 渐变模式与平铺，0 保持既有轴向行为。
+    // Gradient mode and tiling, 0 keeping the existing axis behaviour.
+    int32_t gradient_mode;
+    int32_t gradient_tiling;
+    float gradient_angle;
+    float gradient_repeat_scale;
+    float gradient_repeat_offset;
+    // 图层描述，只由 CRIMSON_DRAW_LAYER_BEGIN 读取；其他类型保持为空。
+    // The layer descriptor, read only by CRIMSON_DRAW_LAYER_BEGIN; every other kind keeps it null.
+    const CrimsonLayerEffect* layer;
+    // 命名表面：离屏作用域与表面区域读取。宿主名称集合为 "@aux"、"@aux2" 与只读的 "@background"。
+    // The named surface, read by the offscreen scope and the surface region. The host name set is "@aux",
+    // "@aux2" and the read-only "@background".
+    const char* surface;
+    // 表面区域的采样源，像素坐标的 left、top、right、bottom；全零表示整张表面。
+    // The surface region's sampling source as left, top, right and bottom in pixels; all zero takes the whole
+    // surface.
+    float surface_source[4];
+    // 绕目标区域中心的逆旋转角，弧度，用于旋转缩略图与镜像反射。
+    // Counter-rotation about the destination centre in radians, for rotated thumbnails and reflections.
+    float surface_rotation;
+    // 标志位：位 0 表示离屏作用域开始时按 color 清屏。
+    // Flags: bit 0 clears the offscreen surface to color when the scope begins.
+    uint32_t flags;
+} CrimsonDrawPaint;
+
+// 离屏作用域清屏标志。
+// The offscreen scope clear flag.
+#define CRIMSON_PAINT_CLEAR 1u
+
+// 先检查字段边界再读成员，适用于较短或较早的参数块。
+// Check the field boundary before reading a member, including shorter or older paint blocks.
+#define CRIMSON_PAINT_HAS(paint, member) \
+    ((paint) != 0 && (paint)->struct_size >= offsetof(CrimsonDrawPaint, member) + sizeof((paint)->member))
+
 typedef struct CrimsonDrawCommand {
     CrimsonDrawKind kind;
     // 直线使用两个端点，其余图形使用包围框。
@@ -1885,6 +2059,26 @@ typedef struct CrimsonDrawCommand {
     // 从不使用两个路径类型的模组行为与之前完全一致，宿主也不会读取这两个尾字段。
     // A mod that never uses the two path kinds behaves exactly as before, and the host never reads these two
     // trailing fields for it.
+    // 以下尾字段只有状态类型、CRIMSON_DRAW_EDITOR、CRIMSON_DRAW_BGRA 与 paint 读取，其他类型保持零初始化。
+    // The trailing fields below are read only by the state kinds, CRIMSON_DRAW_EDITOR, CRIMSON_DRAW_BGRA and
+    // paint; every other kind keeps them zero.
+    // 状态参数：CRIMSON_DRAW_STATE_TRANSFORM 读满 6 个，CRIMSON_DRAW_STATE_OPACITY 只读 state[0]。
+    // State parameters: CRIMSON_DRAW_STATE_TRANSFORM reads all six and CRIMSON_DRAW_STATE_OPACITY reads state[0].
+    float state[6];
+    // CRIMSON_DRAW_EDITOR 的句柄与可选样式，句柄来自 create_text_editor。
+    // Handle and optional style for CRIMSON_DRAW_EDITOR; the handle comes from create_text_editor.
+    CrimsonTextEditorHandle editor;
+    const CrimsonTextEditorStyle* editor_style;
+    // 位图源矩形（CRIMSON_DRAW_BGRA）：全零或退化时取整张图。
+    // Bitmap source box (CRIMSON_DRAW_BGRA): an all-zero or degenerate box takes the whole image.
+    float source_left, source_top, source_right, source_bottom;
+    // 位图乘算色（CRIMSON_DRAW_BGRA）：tint.a 为零表示不着色。
+    // Bitmap multiply tint (CRIMSON_DRAW_BGRA): a zero tint.a means no tinting.
+    CrimsonColorRGBA tint;
+    // 绘制参数块：混合、渐变与图层描述都在这里，按 struct_size 判断字段是否存在。
+    // The paint block carries blending, gradient and the layer descriptor, with struct_size deciding which fields
+    // exist.
+    const CrimsonDrawPaint* paint;
 } CrimsonDrawCommand;
 
 // C 侧调用示例：一条圆头折线描边与一条三角形填充走同一次提交。
@@ -2179,6 +2373,16 @@ typedef struct CrimsonModMenuApiV1 {
     uint32_t (*draw_editor)(CrimsonTextEditorHandle editor, float x, float y, float width, float height, const CrimsonTextEditorStyle* style);
     int (*get_font_info)(CrimsonFontInfo* info);
     int (*set_draw_layer)(const char* mod_id, const char* layer_id, const CrimsonDrawLayer* config);
+    // 精确文字度量：用宿主排版结果报告宽、高与行数，可在绘制回调之外调用。
+    // Exact text metrics from the host layout, reporting width, height and line count; callable outside a draw
+    // callback.
+    // utf8 与 wide 择一非空；max_width 与 max_height 组成排版盒，<=0 表示该方向不限；params 可为空。
+    // Pass exactly one of utf8 and wide; max_width and max_height form the layout box with <=0 unbounded, and
+    // params may be null.
+    // out->struct_size 由调用方填写，宿主只写它覆盖的字段；返回 1 表示成功。
+    // The caller fills out->struct_size and the host writes only the covered fields; 1 means success.
+    int (*measure_text)(const char* utf8, const wchar_t* wide, const CrimsonDrawTextParams* params,
+                        float max_width, float max_height, CrimsonTextMetrics* out);
 } CrimsonModMenuApiV1;
 #undef CRIMSON_RETIRED_DRAW
 
