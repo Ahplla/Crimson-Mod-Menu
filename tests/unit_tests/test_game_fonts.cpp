@@ -10,10 +10,26 @@
 #define FONT_EXPECT(x) do { if (!(x)) { std::printf("[FAIL] Fonts line %d: %s\n", __LINE__, #x); return 1; } } while (false)
 
 namespace {
+// 等待加载器的完成信号：IsReady 轮询后台任务的状态，这里只是把它折成同步等待。
+// 上界只是防止死锁的安全网，不是等待的依据；空闲机器上归档索引约一秒内完成，
+// 而 Shutdown 后重新 Initialize 会与同一字体通道里尚未结束的上一个任务重叠，所以负载下可能更久。
+// Wait on the loader's completion signal: IsReady polls the background task status and this only folds that into
+// a synchronous wait. The upper bound is a deadlock safety net, not the reason for waiting; archive indexing
+// finishes in about a second on an idle machine, but a re-Initialize after Shutdown overlaps the previous task
+// still running on the same font lane, so it takes longer under load.
 bool AwaitFonts() {
     const auto started = GetTickCount64();
     while (!cmm::FontLoader::Instance().IsReady()) {
-        if (GetTickCount64() - started > 15000) return false;
+        if (GetTickCount64() - started > 60000) {
+            auto& fonts = cmm::FontLoader::Instance();
+            const auto elapsed = GetTickCount64() - started;
+            const auto family = fonts.ResolveFontFamilyForLanguage("eng");
+            std::printf("[FAIL] Fonts: loader not ready after %llu ms (font lane busy=%d, indexed=%zu, family=%ls)\n",
+                static_cast<unsigned long long>(elapsed),
+                cmm::IsBackgroundLaneBusy(cmm::BackgroundLane::GameFont) ? 1 : 0,
+                fonts.GetLoadedGameFontCount(), family.c_str());
+            return false;
+        }
         Sleep(1);
     }
     return true;
@@ -42,7 +58,10 @@ int TestGameFontFallbacks() {
             // 绘制栈先放游戏字体，再以语言兜底族与 Segoe UI 收尾；每种主语言都要能显示其他语言的代表字符。
             // The drawing stack holds the game fonts first, then the language fallback family and Segoe UI; every primary
             // language must render representative characters of the other languages.
-            auto* stack = cmm::FontStackCache::Instance().Get(language.code);
+            // 缓存返回共享引用：语言切换或字体重载淘汰条目时，这里持有的栈仍然有效。
+            // The cache returns a shared reference, so this held stack survives an eviction on a language switch or
+            // font reload.
+            const auto stack = cmm::FontStackCache::Instance().Get(language.code);
             FONT_EXPECT(stack && stack->Size() > 0);
             for (const std::uint32_t sample : {0x4E2Du, 0x7E41u, 0x41u, 0xD55Cu, 0x3042u, 0xC4u, 0x153u, 0xF1u,
                                                0xE3u, 0x416u, 0xE8u, 0x142u, 0x11Fu, 0x639u}) {

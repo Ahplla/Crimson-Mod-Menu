@@ -6,7 +6,9 @@
 #include <atomic>
 #include <cmath>
 #include <cstring>
+#include <mutex>
 #include <new>
+#include <unordered_map>
 
 // 本文件：gfx 绘制目标实现 —— 变换、裁剪、图层不透明度在此折算为实例，绘制保持单次调用。
 // This file: the gfx drawing target — transforms, clipping and layer opacity fold into instances here so a
@@ -14,6 +16,39 @@
 
 namespace cmm::gfx {
 namespace {
+
+// 常驻图像登记表：位图标识到实例的映射。位图创建时登记、析构时移除，因此提供者不会返回悬空指针，
+// 也不会因为地址复用而把旧像素交给新位图。
+// Registry of resident images: bitmap identity to instance. Bitmaps register on creation and unregister on
+// destruction, so the provider never returns a dangling pointer and an address reuse cannot hand old pixels to a new
+// bitmap.
+std::mutex g_imageRegistryMutex;
+std::unordered_map<std::uint64_t, Bitmap*> g_imageRegistry;
+// 提供者调用次数：每次向提供者索取像素都计数，测试据此区分“首帧登记”与“每帧重传”。
+// Provider invocation count: every pixel request is counted, so a test can tell a first-frame registration apart from
+// a per-frame re-upload.
+std::atomic<std::uint64_t> g_imageProviderCalls{0};
+
+// 宿主自有位图的提供者：把 CRIMSON_DRAW_IMAGE 的标识解析回位图像素、尺寸、行距与版本。
+// 批次只在首次使用某个标识时调用它，之后每帧只有一条命令，因此是一张图登记一次而不是每帧上传。
+// Provider for the host's own bitmaps: resolves a CRIMSON_DRAW_IMAGE identity back to pixels, size, stride and
+// revision. The batch calls it only the first time an identity is used, so each image is registered once and later
+// frames cost one command instead of an upload.
+bool HostImageProvider(void*, std::uint64_t id, const std::uint8_t** pixels, unsigned* width, unsigned* height,
+                       unsigned* stride, std::uint64_t* revision) {
+    g_imageProviderCalls.fetch_add(1, std::memory_order_relaxed);
+    if (!pixels || !width || !height || !stride || !revision) return false;
+    std::lock_guard<std::mutex> lock(g_imageRegistryMutex);
+    const auto found = g_imageRegistry.find(id);
+    if (found == g_imageRegistry.end() || !found->second) return false;
+    const Bitmap* bitmap = found->second;
+    *pixels = bitmap->Pixels().data();
+    *width = bitmap->GetWidth();
+    *height = bitmap->GetHeight();
+    *stride = bitmap->Stride();
+    *revision = bitmap->GetRevision();
+    return true;
+}
 
 CrimsonColorRGBA Pack(const Color& color, float opacity) {
     const auto channel = [](float value) {
@@ -151,8 +186,20 @@ bool Surface::CreateBitmapFromPixels(const std::uint8_t* pixels, unsigned width,
     for (unsigned y = 0; y < height; ++y)
         std::memcpy(bitmap->pixels_.data() + size_t(y) * width * 4, pixels + size_t(y) * stride, size_t(width) * 4);
     bitmap->revision_ = 1;
+    // 登记进常驻图像表：打开位图公共路径时，CRIMSON_DRAW_IMAGE 按这个标识取回像素。
+    // Register in the resident image table: with the bitmap route open, CRIMSON_DRAW_IMAGE resolves pixels by this
+    // identity.
+    {
+        std::lock_guard<std::mutex> lock(g_imageRegistryMutex);
+        g_imageRegistry[bitmap->id_] = bitmap;
+    }
     *out = bitmap;
     return true;
+}
+
+Bitmap::~Bitmap() {
+    std::lock_guard<std::mutex> lock(g_imageRegistryMutex);
+    g_imageRegistry.erase(id_);
 }
 
 bool Surface::CreateBitmap(unsigned width, unsigned height, const void* pixels, unsigned pitch, Bitmap** out) const {
@@ -310,6 +357,10 @@ void Surface::DrawPath(const Point* points, unsigned count, Brush* brush, float 
 
 bool Surface::Submit(const CrimsonDrawCommand* commands, unsigned count) {
     if (!batch_ || !commands || !count) return false;
+    // 每次提交前重申宿主自有位图的提供者：模组提交会在 API 入口换成另一份提供者，宿主路径不能依赖上一次的状态。
+    // Re-assert the host bitmap provider before every submission: a mod submission swaps in a different provider at
+    // the API entry, so the host path cannot rely on whatever provider was left behind.
+    batch_->SetImageProvider(&HostImageProvider, nullptr);
     return batch_->Append(commands, count);
 }
 
@@ -342,6 +393,96 @@ void Surface::SetPublicRouteText(bool enabled) noexcept {
 bool Surface::PublicRouteText() noexcept {
     return g_publicRouteText.load(std::memory_order_relaxed);
 }
+
+std::uint64_t Surface::ImageProviderCalls() noexcept {
+    return g_imageProviderCalls.load(std::memory_order_relaxed);
+}
+
+// 常驻图像命令的发射器：按位图标识绘制，源矩形、乘算色与不透明度都显式给出。
+// 乘算色取 alpha 为 255 的颜色、不透明度单独给出，这样批次算出的实例颜色与私有 Pack 逐位相同；
+// 退化源矩形、旋转变换与登记表里没有的标识都回退私有路径，避免出现画法不同的静默变化。
+// Emitter for the resident image command: draws by bitmap identity with an explicit source box, tint and opacity.
+// The tint carries alpha 255 and the opacity travels separately, so the instance colour the batch computes is byte
+// for byte the private Pack result; a degenerate source box, a rotated transform and an identity missing from the
+// registry all fall back to the private path instead of silently changing how the draw looks.
+bool Surface::RouteBitmap(Bitmap* bitmap, const Rect& destination, const Rect& source, const Color& tint) {
+    if (!bitmap) {
+        CountGap(&PublicRouteStats::gapBitmap);
+        return false;
+    }
+    if (rendering::HasRotation(transform_)) {
+        // 私有路径按真实四个角发射，公共图像命令没有角点字段。
+        // The private path emits the real four corners; the public image command has no corner fields.
+        CountGap(&PublicRouteStats::gapBitmap);
+        return false;
+    }
+    if (!(source.right > source.left) || !(source.bottom > source.top)) {
+        // 退化源矩形在私有路径里是零面积 uv，公共命令却按整张图像处理。
+        // A degenerate source box is a zero-area uv on the private path but means the whole image to the command.
+        CountGap(&PublicRouteStats::gapBitmap);
+        return false;
+    }
+    const auto bounds = TransformRect(destination);
+    if (bounds.Empty()) {
+        // 空包围框不能发成命令（类型检查要求左小于右、上小于下），回退私有路径：私有路径 এখানেই把位图登记进图集，
+        // 回退能让两条路径的登记顺序一致，图集 uv 因此不会错位。
+        // An empty box cannot be emitted (validation requires left < right and top < bottom), so fall back: the
+        // private path still registers the bitmap into the atlas here, which keeps the registration order — and
+        // therefore the atlas uvs — identical between the two paths.
+        return false;
+    }
+    {
+        // 提交前自查登记表：标识解析不了会让整批返回 0，与其中毒整批不如回退私有路径。
+        // Check the registry before submitting: an unresolvable identity fails the whole batch, so fall back to the
+        // private path rather than poisoning it.
+        std::lock_guard<std::mutex> lock(g_imageRegistryMutex);
+        if (g_imageRegistry.find(bitmap->GetId()) == g_imageRegistry.end()) {
+            CountGap(&PublicRouteStats::gapBitmap);
+            return false;
+        }
+    }
+    // 没有活动裁剪时私有路径用整个绘制面裁剪，公共命令没有裁剪字段，因此用一对状态命令补上同样的框。
+    // With no active clip the private path clips to the whole surface while the command has no clip field, so a pair
+    // of state commands supplies the same box.
+    const bool unclipped = Clips() == nullptr;
+    if (unclipped) {
+        CrimsonDrawCommand push{};
+        push.kind = CRIMSON_DRAW_STATE_CLIP;
+        push.left = 0.0f;
+        push.top = 0.0f;
+        push.right = float(width_);
+        push.bottom = float(height_);
+        if (routeStats_) ++routeStats_->clips;
+        Submit(&push, 1);
+    }
+    const auto solid = Pack(tint, 1.0f);
+    CrimsonDrawCommand command{};
+    command.kind = CRIMSON_DRAW_IMAGE;
+    command.image_id = bitmap->GetId();
+    command.left = bounds.left;
+    command.top = bounds.top;
+    command.right = bounds.right;
+    command.bottom = bounds.bottom;
+    command.source_left = source.left;
+    command.source_top = source.top;
+    command.source_right = source.right;
+    command.source_bottom = source.bottom;
+    command.tint = CrimsonColorRGBA{solid.r, solid.g, solid.b, 255};
+    command.image_opacity = std::clamp(tint.a * opacity_, 0.0f, 1.0f);
+    if (routeStats_) {
+        ++routeStats_->commands;
+        ++routeStats_->images;
+    }
+    const bool accepted = Submit(&command, 1);
+    if (unclipped) {
+        CrimsonDrawCommand pop{};
+        pop.kind = CRIMSON_DRAW_STATE_POP;
+        if (routeStats_) ++routeStats_->clips;
+        Submit(&pop, 1);
+    }
+    return accepted;
+}
+
 
 // 公共文字命令的发射器：把已排版的文本重新交给公共文字命令，由它按行排版。
 // 返回真表示这次绘制已经由公共命令发出，返回假表示命令集表达不了，调用方回退到私有排版发射。
@@ -538,10 +679,11 @@ bool Surface::RouteGradient(const Rect& rect, const Color& start, const Color& e
 // pair, and a bitmap brush has no public expression.
 bool Surface::RouteFillRectangle(const Rect& rect, Brush* brush) {
     if (brush->GetBitmap()) {
-        // 位图画刷按画刷变换平铺，公共命令只有整张像素，没有常驻身份、源矩形与乘算色。
-        // A bitmap brush tiles through its transform while the public command carries whole pixels with no resident
-        // identity, source rectangle or multiply tint.
-        CountGap(&PublicRouteStats::gapBitmap);
+        // 位图画刷按画刷变换平铺；这里不计数也不发射，回退后由 FillRectangleBitmap 逐块调用 FillBitmap，
+        // 每一块在 FillBitmap 里单独决定走 CRIMSON_DRAW_IMAGE 还是私有路径。
+        // A bitmap brush tiles through its transform; nothing is counted or emitted here. The fallback lets
+        // FillRectangleBitmap call FillBitmap tile by tile, and each tile decides in FillBitmap whether it goes out as
+        // CRIMSON_DRAW_IMAGE or stays on the private path.
         return false;
     }
     if (!brush->IsGradient()) return RouteShape(rect, brush->GetColor(), 0.0f, 0.0f, 0.0f, Clips());
@@ -790,11 +932,12 @@ void Surface::DrawBitmap(Bitmap* bitmap, const Rect& destination, const Rect& so
 
 void Surface::FillBitmap(Bitmap* bitmap, const Rect& destination, const Rect& source, const Color& tint) {
     if (!batch_ || !bitmap) return;
-    // 公共命令路径：位图缺口 —— 公共命令只能按整张像素上传，没有常驻图身份、源矩形与乘算色，
-    // 因此这一笔按私有路径原样发射，外观看不出差别。
-    // Public route: a bitmap gap — the public command uploads whole pixels with no resident identity, source
-    // rectangle or multiply tint, so this draw takes the private path unchanged and looks exactly the same.
-    if (publicRoute_) CountGap(&PublicRouteStats::gapBitmap);
+    // 公共命令路径：位图先交给常驻图像命令；表达不了（旋转、退化源矩形、标识未登记）时 RouteBitmap 已计缺口，
+    // 这里直接走私有路径，外观看不出差别。
+    // Public route: bitmaps go to the resident image command first; when it cannot express the draw (rotation, a
+    // degenerate source box, an unregistered identity) RouteBitmap has already counted the gap and this falls through
+    // to the private path, so the look never changes.
+    if (publicRoute_ && RouteBitmap(bitmap, destination, source, tint)) return;
     if (!batch_->AddUiBitmap(bitmap->GetId(), bitmap->Pixels().data(), bitmap->GetWidth(), bitmap->GetHeight(),
                              bitmap->Stride(), bitmap->GetRevision())) return;
     const Rect clip = Clips() ? *Clips() : Rect{0.0f, 0.0f, float(width_), float(height_)};

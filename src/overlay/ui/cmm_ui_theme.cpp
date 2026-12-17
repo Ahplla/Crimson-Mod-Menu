@@ -319,7 +319,10 @@ void UiTheme::CreateTextFormats(const std::string& langCode) {
     ++m_textFormatRevision;
     ClearLayoutCache();
     ReleaseTextFormats();
-    rendering::FontStack* fonts = FontStackCache::Instance().Get(langCode);
+    // 样式按引用持有字体栈；本帧的共享引用保证语言切换淘汰缓存时字面不会被释放。
+    // Styles hold the stack by reference; this frame's shared reference keeps the faces alive when a language
+    // switch evicts the cache entry.
+    const auto fonts = FontStackCache::Instance().Get(langCode);
     if (!fonts || !fonts->Size()) return;
     m_lastLangCode = langCode;
 

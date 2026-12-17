@@ -131,6 +131,18 @@ public:
     // until it changes again.
     void SetBlendMode(BlendMode mode) noexcept { blend_ = mode; }
     BlendMode CurrentBlendMode() const noexcept { return blend_; }
+    // 当前变换：公共状态命令 CRIMSON_DRAW_STATE_TRANSFORM 的落点。压栈时用「子变换 * 当前变换」复合，
+    // 与绘制目标的 SetTransform 顺序一致：子变换先作用于几何，外层变换后作用。
+    // The active transform, where the public CRIMSON_DRAW_STATE_TRANSFORM state lands. A push composes it as
+    // "child * current", the same order Surface::SetTransform uses: the child acts on geometry first and the outer
+    // transform acts afterwards.
+    const Matrix& CurrentTransform() const noexcept { return transform_; }
+    void SetTransform(const Matrix& transform) noexcept { transform_ = transform; }
+    // 当前不透明度：公共状态命令 CRIMSON_DRAW_STATE_OPACITY 的落点，压栈相乘、弹出还原，乘进实例 alpha。
+    // The active opacity, where CRIMSON_DRAW_STATE_OPACITY lands: pushes multiply, pops restore, and it multiplies
+    // into each instance's alpha.
+    float CurrentOpacity() const noexcept { return opacity_; }
+    void SetOpacity(float opacity) noexcept { opacity_ = std::clamp(opacity, 0.0f, 1.0f); }
     // 双色线性渐变矩形：vertical 为真时沿垂直方向插值，供渐隐线与底部渐隐带使用。
     // Two-stop linear gradient rectangle; vertical selects the gradient axis, used by fade lines and the bottom fade band.
     bool Gradient(float left, float top, float right, float bottom,
@@ -253,6 +265,20 @@ private:
     bool TextLine(std::string_view text, const CrimsonDrawCommand& command,
                   const CrimsonDrawTextParams& style, float top, float height);
     void PutGlyph(const Region& region, const GlyphMask& mask);
+    // 状态栈条目：POP 弹出最近压入的裁剪、变换或不透明度，因此三类状态共用一个栈。
+    // 变换与不透明度条目带上压栈前的取值，弹出时原样恢复；裁剪条目不保存额外数据，它对应的
+    // clipStates_ 条目同时存在。
+    // A state-stack entry: POP pops the innermost clip, transform or opacity, so all three kinds share one stack.
+    // Transform and opacity entries carry the value from before the push and restore it verbatim; a clip entry
+    // needs nothing else, because its clipStates_ counterpart sits on the clip stack.
+    struct StateEntry {
+        enum class Kind { Clip, Transform, Opacity } kind = Kind::Clip;
+        Matrix transform{};
+        float opacity = 1.0f;
+    };
+    // 把当前变换与不透明度烘进本条命令新发射的实例。
+    // Bake the active transform and opacity into the instances this command just emitted.
+    void ApplyState(std::size_t first);
 
     NativeFont* font_ = nullptr;
     const FontStack* fonts_ = nullptr;
@@ -266,6 +292,12 @@ private:
     // 当前混合模式，随每个实例写进 params[3]。
     // The current blend mode, written into params[3] of every instance.
     BlendMode blend_ = BlendMode::Normal;
+    // 当前变换与当前不透明度，每帧 Begin() 复位为恒等与 1；状态栈用于 STATE_POP 还原。
+    // The active transform and opacity, reset to identity and 1 by Begin() every frame; the state stack is what
+    // STATE_POP restores from.
+    Matrix transform_{};
+    float opacity_ = 1.0f;
+    std::vector<StateEntry> stateStack_;
     std::vector<std::uint8_t> atlas_;
     unsigned glyphX_ = 0, glyphY_ = 0, glyphRowHeight_ = 0;
     unsigned imageX_ = 0, imageY_ = AtlasHeight, imageRowHeight_ = 0;

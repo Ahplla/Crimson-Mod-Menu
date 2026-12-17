@@ -422,6 +422,111 @@ int TestPathDraw() {
         record.batch.SetImageProvider(nullptr, nullptr);
     }
 
+    // 7. 状态命令走批次：旋转矩形在「批次路线」与「绘制目标路线」上必须得到同一组实例与同一张图。
+    //    断言角点而非只断言数量 —— 数量正是让旋转精灵缺陷藏起来的原因。
+    // 7. State commands through the batch: a rotated rectangle must yield the same instances and the same image on
+    //    the batch route as on the drawing-target route. Corners are asserted, not just counts — counts are exactly
+    //    what let the rotated-sprite defect hide.
+    {
+        const Matrix rotate = Matrix::Translation(-10.0f, -10.0f) * Matrix::Rotation(45.0f) *
+            Matrix::Translation(32.0f, 32.0f);
+        const auto rect = cmm::gfx::MakeRect(0.0f, 0.0f, 20.0f, 20.0f);
+        // 绘制目标路线：SetTransform + FillRectangle。
+        // The drawing-target route: SetTransform + FillRectangle.
+        record.Begin();
+        record.surface.SetTransform(rotate);
+        record.surface.FillRectangle(rect, white.get());
+        record.surface.SetTransform(Matrix::Identity());
+        const auto targetInstances = record.Instances();
+        std::vector<std::uint8_t> targetPixels;
+        CMM_EXPECT(gpu.Run(record.batch, targetPixels));
+        // 批次路线：STATE_TRANSFORM + FILL_RECT，矩阵六个参数按 m11 m12 m21 m22 dx dy 给出。
+        // The batch route: STATE_TRANSFORM + FILL_RECT, the six matrix parameters given as m11 m12 m21 m22 dx dy.
+        CrimsonDrawCommand state[2]{};
+        state[0].kind = CRIMSON_DRAW_STATE_TRANSFORM;
+        state[0].state[0] = rotate.m11; state[0].state[1] = rotate.m12;
+        state[0].state[2] = rotate.m21; state[0].state[3] = rotate.m22;
+        state[0].state[4] = rotate.dx;  state[0].state[5] = rotate.dy;
+        state[1].kind = CRIMSON_DRAW_FILL_RECT;
+        state[1].left = 0.0f; state[1].top = 0.0f; state[1].right = 20.0f; state[1].bottom = 20.0f;
+        state[1].color = {255, 255, 255, 255};
+        record.Begin();
+        CMM_EXPECT(record.batch.Append(state, 2));
+        const auto batchInstances = record.Instances();
+        std::vector<std::uint8_t> batchPixels;
+        CMM_EXPECT(gpu.Run(record.batch, batchPixels));
+        // 两条路线必须记录完全相同的实例，否则像素相同也只是巧合。
+        // Both routes must record identical instances; matching pixels alone would be coincidence.
+        CMM_EXPECT(batchInstances.size() == targetInstances.size());
+        for (std::size_t i = 0; i < batchInstances.size(); ++i) {
+            for (int k = 0; k < 4; ++k) {
+                CMM_EXPECT(cmm::test::Near(batchInstances[i].bounds[k], targetInstances[i].bounds[k]));
+                CMM_EXPECT(cmm::test::Near(batchInstances[i].params[k], targetInstances[i].params[k]));
+                CMM_EXPECT(cmm::test::Near(batchInstances[i].color[k], targetInstances[i].color[k]));
+                CMM_EXPECT(cmm::test::Near(batchInstances[i].clip[k], targetInstances[i].clip[k]));
+            }
+        }
+        // 角点断言：菱形的上、右、下、左四个顶点，而不是包围框。
+        // Corner assertions: the diamond's top, right, bottom and left vertices, not its bounding box.
+        CMM_EXPECT(batchInstances.size() == 2);
+        const auto& first = batchInstances[0];
+        const auto& second = batchInstances[1];
+        CMM_EXPECT(cmm::test::Near(first.params[0], 7.0f) && cmm::test::Near(second.params[0], 7.0f));
+        CMM_EXPECT(cmm::test::Near(first.bounds[0], 32.0f) && cmm::test::Near(first.bounds[1], 17.858f));
+        CMM_EXPECT(cmm::test::Near(first.bounds[2], 46.142f) && cmm::test::Near(first.bounds[3], 32.0f));
+        CMM_EXPECT(cmm::test::Near(first.params[1], 32.0f) && cmm::test::Near(first.params[2], 46.142f));
+        CMM_EXPECT(cmm::test::Near(second.bounds[0], 32.0f) && cmm::test::Near(second.bounds[1], 17.858f));
+        CMM_EXPECT(cmm::test::Near(second.bounds[2], 32.0f) && cmm::test::Near(second.bounds[3], 46.142f));
+        CMM_EXPECT(cmm::test::Near(second.params[1], 17.858f) && cmm::test::Near(second.params[2], 32.0f));
+        CMM_EXPECT(batchPixels == targetPixels);
+        CMM_EXPECT(Verify("batch rotated rect", batchPixels,
+            {{32, 32, true}, {32, 22, true}, {21, 32, true}, {44, 44, false}, {20, 20, false}}));
+    }
+
+    // 8. 状态命令走批次：不透明度嵌套压栈相乘、弹出还原。两次 0.5 得到 0.25，因此中心像素的
+    //    预乘值约为 64；弹出之后回到 1，第二个矩形必须实心。
+    // 8. State commands through the batch: nested opacity pushes multiply and pops restore. Two pushes of 0.5 give
+    //    0.25, so the centre pixel's premultiplied value is about 64; after the pops the opacity is back to 1 and the
+    //    second rectangle must be solid.
+    {
+        CrimsonDrawCommand commands[7]{};
+        commands[0].kind = CRIMSON_DRAW_STATE_OPACITY;
+        commands[0].state[0] = 0.5f;
+        commands[1].kind = CRIMSON_DRAW_STATE_OPACITY;
+        commands[1].state[0] = 0.5f;
+        commands[2].kind = CRIMSON_DRAW_FILL_RECT;
+        commands[2].left = 8.0f; commands[2].top = 8.0f; commands[2].right = 56.0f; commands[2].bottom = 56.0f;
+        commands[2].color = {255, 255, 255, 255};
+        commands[3].kind = CRIMSON_DRAW_STATE_POP;
+        commands[4].kind = CRIMSON_DRAW_STATE_POP;
+        commands[5] = commands[2];
+        commands[5].left = 8.0f; commands[5].top = 8.0f; commands[5].right = 24.0f; commands[5].bottom = 24.0f;
+        commands[6].kind = CRIMSON_DRAW_STATE_POP;   // 空栈弹出被忽略，与 ABI 说明一致
+        record.Begin();
+        CMM_EXPECT(record.batch.Append(commands, 7));
+        CMM_EXPECT(record.Instances().size() == 2);
+        //实例级断言：alpha 是 0.25 与 1.0，而不是靠像素反推。
+        // Instance-level assertion: the alphas are 0.25 and 1.0, not inferred back from pixels.
+        CMM_EXPECT(cmm::test::Near(record.Instances()[0].color[3], 0.25f));
+        CMM_EXPECT(cmm::test::Near(record.Instances()[1].color[3], 1.0f));
+        std::vector<std::uint8_t> pixels;
+        CMM_EXPECT(gpu.Run(record.batch, pixels));
+        const auto* blended = SubmitTarget::At(pixels, 40, 40);
+        const auto* solid = SubmitTarget::At(pixels, 16, 16);
+        // 0.25 的 alpha 在 8 位目标上取整为 64，预乘通道同值；允许一个量化台阶的误差。
+        // An alpha of 0.25 rounds to 64 on an 8-bit target, with the premultiplied channels equal; one quantisation
+        // step of tolerance is allowed.
+        if (blended[3] < 62 || blended[3] > 66 || blended[0] < 62 || blended[0] > 66 ||
+            blended[1] < 62 || blended[1] > 66 || blended[2] < 62 || blended[2] > 66) {
+            std::fprintf(stderr, "[FAIL] TestPathDraw nested opacity: centre bgra=%u,%u,%u,%u, wanted about 64\n",
+                         blended[0], blended[1], blended[2], blended[3]);
+            return 1;
+        }
+        CMM_EXPECT(solid[3] >= 250 && solid[0] >= 250);
+        CMM_EXPECT(cmm::test::Near(record.batch.CurrentOpacity(), 1.0f));
+        CMM_EXPECT(record.batch.CurrentTransform().IsIdentity());
+    }
+
     std::printf("[PASS] TestPathDraw\n");
     return 0;
 }

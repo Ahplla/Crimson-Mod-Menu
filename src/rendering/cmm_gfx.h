@@ -158,6 +158,9 @@ public:
 private:
     friend class Surface;
     Bitmap() = default;
+    // 析构时从常驻图像登记表移除，提供者因此不会返回悬空指针。
+    // Unregisters from the resident image registry on destruction, so the provider never returns a dangling pointer.
+    ~Bitmap() override;
     unsigned width_ = 0;
     unsigned height_ = 0;
     std::uint64_t id_ = 0;
@@ -262,6 +265,9 @@ struct PublicRouteStats {
     // 已走公共文字命令的条数与文字缺口条数。
     // How many draws went through the public text command and how many text gaps there were.
     unsigned texts = 0;
+    // 已走 CRIMSON_DRAW_IMAGE 的常驻图像条数，与仍留在私有路径的位图缺口分开计数。
+    // How many draws went through CRIMSON_DRAW_IMAGE, counted apart from the bitmap gaps still on the private path.
+    unsigned images = 0;
     // 图形缺口：描边宽度为零、圆角超过半宽半高、闭合折线与旋转变换。
     // Shape gaps: a zero stroke width, a radius above half the shorter side, a closed polyline and a rotated
     // transform.
@@ -294,6 +300,9 @@ public:
 
     void SetTransform(const Matrix& value) noexcept { transform_ = value; }
     const Matrix& GetTransform() const noexcept { return transform_; }
+    // 当前不透明度：PushLayer(float) 压栈相乘、PopLayer 还原后的值，供对齐测试读取。
+    // The active opacity: the value PushLayer(float) multiplies into and PopLayer restores, readable for parity tests.
+    float GetOpacity() const noexcept { return opacity_; }
     void SetAntialiasMode(bool aliased) noexcept { aliased_ = aliased; }
     bool GetAntialiasMode() const noexcept { return aliased_; }
     unsigned Width() const noexcept { return width_; }
@@ -373,6 +382,10 @@ public:
     // defaults to off so a test measures the delta against the host layout first.
     static void SetPublicRouteText(bool enabled) noexcept;
     static bool PublicRouteText() noexcept;
+    // 常驻图像提供者的调用次数：把“登记一次，之后每帧一条命令”从读代码变成测试可以打印的证据。
+    // Invocation count of the resident image provider: turns "registered once, then one command per frame" from a
+    // claim read out of the batch code into evidence a test can print.
+    static std::uint64_t ImageProviderCalls() noexcept;
     // 当前统计；未打开公共命令路径时返回全零的静态对象。
     // The active counters, or a zeroed static object while the public route is closed.
     const PublicRouteStats& RouteStats() const noexcept;
@@ -447,6 +460,9 @@ private:
     // 状态命令：裁剪栈就是公共命令里的裁剪状态，弹栈时恢复上一层。
     // State commands: the clip stack is the public clip state and popping restores the previous level.
     bool RouteText(const Point& origin, const TextLayoutView* layout, const Color& color, int decoration);
+    // 常驻图像命令：按位图标识绘制，源矩形、乘算色与不透明度都由调用方给出。
+    // Resident image command: draws by bitmap identity with the source box, tint and opacity supplied by the caller.
+    bool RouteBitmap(Bitmap* bitmap, const Rect& destination, const Rect& source, const Color& tint);
     bool RoutePushClip(const Rect& rect);
     bool RoutePushEllipseClip(const Rect& rect);
     void RoutePopClip();
