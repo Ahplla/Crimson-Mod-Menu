@@ -647,10 +647,10 @@ typedef struct CrimsonVisibleItemInfo {
 // 游戏叠加层绘制上下文（每帧直接绘制到游戏画面，不接管键鼠手柄输入）
 // Game overlay render context (drawn onto the game frame every frame; no keyboard/mouse/gamepad capture)
 typedef struct CrimsonOverlayRenderContext {
-    void*          d2d1_render_target;             // Direct2D 渲染目标，类型为 ID2D1RenderTarget*。
-                                                   // ID2D1RenderTarget*
-    void*          dwrite_factory;                 // DirectWrite 工厂，类型为 IDWriteFactory*。
-                                                   // IDWriteFactory*
+    void*          d2d1_render_target;             // 旧绘制槽位，命令叠加层始终收到空指针。
+                                                   // Reserved legacy drawing field, always null on command overlays.
+    void*          dwrite_factory;                 // 旧字体工厂槽位，命令叠加层始终收到空指针。
+                                                   // Reserved legacy font factory field, always null on command overlays.
     float          width;                          // 屏幕宽度（像素）
                                                    // Screen width in pixels
     float          height;                         // 屏幕高度（像素）
@@ -661,8 +661,8 @@ typedef struct CrimsonOverlayRenderContext {
                                                    // Color mode: 0=SDR, 1=scRGB (FP16), 2=HDR10 PQ (10-bit)
     float          paper_white_nits;               // HDR 参考白电平亮度（nits，如 200.0f - 500.0f）
                                                    // HDR reference paper white luminance (nits, e.g. 200.0f - 500.0f)
-    void*          font_collection;                // IDWriteFontCollection* 游戏原生字体集（若已加载）
-                                                   // IDWriteFontCollection* game native font collection (if loaded)
+    void*          font_collection;                // 旧字体集槽位，命令叠加层始终收到空指针。
+                                                   // Reserved legacy font collection field, always null on command overlays.
     const wchar_t* font_family_name;               // 当前激活语言推荐的游戏字体族名称
                                                    // Recommended game font family name for the current active language
 } CrimsonOverlayRenderContext;
@@ -1256,7 +1256,10 @@ enum CrimsonChartKind {
 // Unset bounds auto-scale to the visible data; the minimum and maximum can be fixed independently.
 enum CrimsonChartFlags {
     CRIMSON_CHART_FIXED_Y_MIN = 1,
-    CRIMSON_CHART_FIXED_Y_MAX = 2
+    CRIMSON_CHART_FIXED_Y_MAX = 2,
+    // 每条序列独占一列并独立缩放，默认仍共享绘图区。
+    // Give each series its own column and scale. Shared plots remain the default.
+    CRIMSON_CHART_SPLIT_SERIES = 4
 };
 
 // 一条数据序列；values 从旧到新排列，宿主复制最后 capacity 个值。color.a 为零时使用主题调色板。
@@ -1775,6 +1778,83 @@ typedef enum CrimsonOverlayBackend {
     CRIMSON_OVERLAY_BACKEND_DIRECT_COMPOSITION = 2
 } CrimsonOverlayBackend;
 
+// 启用：命令与嵌套指针仅在同步提交期间借用。
+// Active. Commands and nested pointers are borrowed only during synchronous submission.
+typedef enum CrimsonDrawKind {
+    CRIMSON_DRAW_TEXT_UTF8 = 1, CRIMSON_DRAW_TEXT_WIDE,
+    CRIMSON_DRAW_LINE, CRIMSON_DRAW_RECT, CRIMSON_DRAW_FILL_RECT,
+    CRIMSON_DRAW_ROUNDED_RECT, CRIMSON_DRAW_FILL_ROUNDED_RECT,
+    CRIMSON_DRAW_ELLIPSE, CRIMSON_DRAW_FILL_ELLIPSE, CRIMSON_DRAW_BGRA,
+    // 双色线性渐变填充矩形：包围框取 left/top/right/bottom，color 为起点色标，color_secondary 为终点色标，
+    // gradient_vertical 非零沿垂直方向插值、零沿水平方向，供渐隐带与渐变底色使用，不需要 Direct2D 画刷。
+    // Two-stop linear gradient fill: the bounding box is left/top/right/bottom, color is the first stop,
+    // color_secondary the second stop, and gradient_vertical selects the axis (nonzero vertical, zero horizontal).
+    // It covers fade bands and gradient fills without a Direct2D brush.
+    // 新枚举值追加在 CRIMSON_DRAW_BGRA 之后并显式写死为 11，既有值不重编号；只新增尾字段，原有字段大小与含义不变。
+    // 使用本类型的模组必须按新头文件重新编译；旧宿主在 CRIMSON_DRAW_BGRA 处结束范围检查，会拒绝该类型并返回 0。
+    // The new value is appended after CRIMSON_DRAW_BGRA and pinned to 11 so existing values keep their numbers, and
+    // only trailing fields are added, so no existing field changes size or meaning. A mod that uses it must be
+    // rebuilt against this header; older hosts end their range check at CRIMSON_DRAW_BGRA, reject the kind and
+    // return 0, which is the signal to fall back to a plain CRIMSON_DRAW_FILL_RECT.
+    CRIMSON_DRAW_FILL_RECT_GRADIENT = 11
+} CrimsonDrawKind;
+
+#define CRIMSON_DRAW_MAX_COMMANDS 4096u
+typedef struct CrimsonDrawCommand {
+    CrimsonDrawKind kind;
+    // 直线使用两个端点，其余图形使用包围框。
+    // Lines use two endpoints. Other shapes use a bounding box.
+    float left, top, right, bottom;
+    float stroke_width, radius;
+    CrimsonColorRGBA color;
+    const char* utf8;
+    const wchar_t* wide;
+    const CrimsonDrawTextParams* text_style;
+    const uint8_t* pixels;
+    uint32_t pixel_width, pixel_height, stride, byte_count;
+    // 以下两个尾字段只有 CRIMSON_DRAW_FILL_RECT_GRADIENT 读取，其他类型请保持零初始化。
+    // The two trailing fields below are read only by CRIMSON_DRAW_FILL_RECT_GRADIENT; keep them zero for other kinds.
+    // 渐变终点色标（起点色标为 color）。
+    // Second gradient stop; color holds the first stop.
+    CrimsonColorRGBA color_secondary;
+    // 非零时沿垂直方向插值，零沿水平方向。
+    // Nonzero interpolates vertically, zero horizontally.
+    float gradient_vertical;
+} CrimsonDrawCommand;
+
+typedef struct CrimsonFontInfo {
+    uint32_t struct_size;
+    uint64_t revision;
+    wchar_t family[256];
+} CrimsonFontInfo;
+
+// 仅在回调期间借用交换链和直通队列，调整大小前释放缓冲引用。
+// Borrow the swap chain and direct queue during the callback. Release buffer references before resize.
+typedef struct CrimsonPresentFrame {
+    uint32_t struct_size;
+    int before_resize;
+    void* swap_chain;
+    void* direct_queue;
+} CrimsonPresentFrame;
+typedef void (*CrimsonPresentFn)(const char* layer_id, const CrimsonPresentFrame* frame, void* user_data);
+
+typedef struct CrimsonDrawLayer {
+    uint32_t struct_size;
+    CrimsonOverlayLayer layer;
+    CrimsonPresentFn present;
+    const CrimsonCallbackLifetime* lifetime;
+} CrimsonDrawLayer;
+
+#if defined(CRIMSON_MOD_MENU_HOST_EXPORTS) || defined(CRIMSON_SUPPRESS_DRAW_DEPRECATION)
+#define CRIMSON_RETIRED_DRAW(message)
+#elif defined(_MSC_VER)
+#define CRIMSON_RETIRED_DRAW(message) __declspec(deprecated(message))
+#elif defined(__GNUC__)
+#define CRIMSON_RETIRED_DRAW(message) __attribute__((deprecated(message)))
+#else
+#define CRIMSON_RETIRED_DRAW(message)
+#endif
+
 typedef struct CrimsonModMenuApiV1 {
     uint32_t api_version;
     uint32_t struct_size;
@@ -1785,6 +1865,9 @@ typedef struct CrimsonModMenuApiV1 {
     CrimsonTextEditorHandle (*create_text_editor)(const char* initial_utf8, uint32_t max_bytes, int multiline);
     void (*destroy_text_editor)(CrimsonTextEditorHandle editor);
     void (*default_text_editor_style)(CrimsonTextEditorStyle* style);
+    // 已弃用：保留可调用的空实现，返回零。
+    // Deprecated. This callable compatibility stub returns zero.
+    CRIMSON_RETIRED_DRAW("Use draw_editor")
     uint32_t (*draw_text_editor)(CrimsonTextEditorHandle editor, void* d2d1_render_target, float x, float y, float width, float height, const CrimsonTextEditorStyle* style);
     uint32_t (*get_text_editor_text)(CrimsonTextEditorHandle editor, char* buffer, uint32_t capacity);
     int (*set_text_editor_text)(CrimsonTextEditorHandle editor, const char* text_utf8);
@@ -1795,10 +1878,19 @@ typedef struct CrimsonModMenuApiV1 {
     int (*close_custom_page)(const char* mod_id);
     int (*get_visible_items)(const char* mod_id, CrimsonVisibleItemInfo* out_items, uint32_t max_count, uint32_t* out_total_count);
     int (*is_menu_open)(void);
+    // 已弃用：保留可调用的空实现，返回零。
+    // Deprecated. This callable compatibility stub returns zero.
+    CRIMSON_RETIRED_DRAW("Use submit_draw_commands")
     int (*draw_text_utf8)(void* d2d1_render_target, const char* text_utf8, float x, float y, float width, float height, const CrimsonDrawTextParams* params);
+    // 已弃用：保留可调用的空实现，返回零。
+    // Deprecated. This callable compatibility stub returns zero.
+    CRIMSON_RETIRED_DRAW("Use submit_draw_commands")
     int (*draw_text_wide)(void* d2d1_render_target, const wchar_t* text_wide, float x, float y, float width, float height, const CrimsonDrawTextParams* params);
     int (*refresh)(const char* mod_id, const char* tab_key, CrimsonRefreshScope scope);
     int (*set_item_callbacks)(const char* mod_id, const char* item_key, const CrimsonItemCallbacks* callbacks);
+    // 已弃用：保留可调用的空实现，返回零。
+    // Deprecated. This callable compatibility stub returns zero.
+    CRIMSON_RETIRED_DRAW("Use set_draw_layer")
     int (*set_overlay_layer)(const char* mod_id, const char* layer_id, const CrimsonOverlayLayer* layer);
     CrimsonDialogHandle (*show_dialog)(const char* mod_id, const CrimsonDialogOptions* options);
     int (*close_dialog)(const char* mod_id, CrimsonDialogHandle dialog);
@@ -1811,7 +1903,13 @@ typedef struct CrimsonModMenuApiV1 {
     CrimsonModMenuSetTableCellStylesFn set_table_cell_styles;
     CrimsonModMenuCopyActiveLanguageFn copy_active_language;
     CrimsonModMenuOverlayStateFn overlay_state;
+    // 已弃用：保留可调用的空实现，返回零。
+    // Deprecated. This callable compatibility stub returns zero.
+    CRIMSON_RETIRED_DRAW("Use get_font_info")
     CrimsonModMenuCopyGameFontFn copy_game_font;
+    // 已弃用：保留可调用的空实现，返回零。
+    // Deprecated. This callable compatibility stub returns zero.
+    CRIMSON_RETIRED_DRAW("Use get_font_info")
     CrimsonModMenuGameFontRevisionFn game_font_revision;
     CrimsonModMenuEnableHostPersistenceFn enable_host_persistence;
     CrimsonModMenuGetStoredValueFn get_stored_value;
@@ -1986,9 +2084,19 @@ typedef struct CrimsonModMenuApiV1 {
     int (*unregister_mod_owned)(const char* mod_id, uint64_t owner);
     int (*open_custom_page_owned)(const char* mod_id, const char* page_id, const CrimsonCustomPageOptions* options,
                                   const CrimsonCallbackLifetime* lifetime);
+    // 已弃用：保留可调用的空实现，返回零。
+    // Deprecated. This callable compatibility stub returns zero.
+    CRIMSON_RETIRED_DRAW("Use set_draw_layer")
     int (*set_overlay_layer_owned)(const char* mod_id, const char* layer_id, const CrimsonOverlayLayer* layer,
                                    const CrimsonCallbackLifetime* lifetime);
+    // 启用：按表长度与非空指针检查各绘制能力。
+    // Active. Check table size and pointer availability for each drawing operation.
+    int (*submit_draw_commands)(const CrimsonDrawCommand* commands, uint32_t count);
+    uint32_t (*draw_editor)(CrimsonTextEditorHandle editor, float x, float y, float width, float height, const CrimsonTextEditorStyle* style);
+    int (*get_font_info)(CrimsonFontInfo* info);
+    int (*set_draw_layer)(const char* mod_id, const char* layer_id, const CrimsonDrawLayer* config);
 } CrimsonModMenuApiV1;
+#undef CRIMSON_RETIRED_DRAW
 
 #define CRIMSON_MOD_MENU_API_V1_BASE_SIZE ((uint32_t)offsetof(CrimsonModMenuApiV1, set_tab_actions))
 // 先检查成员边界再读指针，适用于版本 1 的较短函数表。

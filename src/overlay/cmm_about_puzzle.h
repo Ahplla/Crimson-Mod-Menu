@@ -69,9 +69,11 @@ struct Board {
 };
 
 inline Board board;
-inline D2D1_RECT_F bounds{};
-inline Microsoft::WRL::ComPtr<ID2D1RenderTarget> brushTarget;
-inline Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> brush;
+inline gfx::Rect bounds{};
+// 画刷只保存颜色，与绘制目标无关；拼图直接在传入目标上作画，不需要离屏目标或按目标重建。
+// The brush only carries a colour and is target independent; the puzzle draws straight onto the passed target, so
+// there is no offscreen target and nothing to rebuild per target.
+inline Microsoft::WRL::ComPtr<gfx::Brush> brush;
 
 inline bool Matches(const char* tab, const char* item) {
     return tab && item && std::strcmp(tab, "About") == 0 && std::strcmp(item, "About.Icon") == 0;
@@ -79,7 +81,6 @@ inline bool Matches(const char* tab, const char* item) {
 
 inline void ReleaseRenderResources() {
     brush.Reset();
-    brushTarget.Reset();
     bounds = {};
     board.playing = false;
     board.picked = -1;
@@ -157,7 +158,7 @@ inline int Input(const CrimsonCustomInputEvent& event) {
 }
 
 inline void Render(const CrimsonCustomRenderContext& context) {
-    auto* dc = static_cast<ID2D1RenderTarget*>(context.d2d1_render_target);
+    auto* dc = static_cast<gfx::Surface*>(context.d2d1_render_target);
     if (!dc) return;
     if (!context.focused) StopPlaying();
     // [GameCSS] settingsview.css:64 的 25px 左缩进及 15px 右留白；三等分仅用于用户要求的拼图玩法。
@@ -172,11 +173,10 @@ inline void Render(const CrimsonCustomRenderContext& context) {
         assets.DrawSprite(dc, SpriteId::AboutIcon, bounds);
         return;
     }
-    if (brushTarget.Get() != dc) {
-        brush.Reset();
-        brushTarget = dc;
-    }
-    if (!brush) dc->CreateSolidColorBrush(D2D1::ColorF(0x252423, 0.6f), brush.GetAddressOf());
+    // [GameCSS] settingsview.css:60,63 的 #252423、0.6 底色；画刷只保存颜色，在传入目标上创建一次即可复用。
+    // [GameCSS] settingsview.css:60,63 supplies the #252423, 0.6 base colour; the brush only carries a colour, so
+    // creating it once on the passed target is enough.
+    if (!brush) dc->CreateSolidColorBrush(gfx::MakeColor(0x252423, 0.6f), brush.GetAddressOf());
     const auto sprite = GetSpriteInfo(SpriteId::AboutIcon);
     const float sourceW = (sprite.rect.right - sprite.rect.left) / 3.0f;
     const float sourceH = (sprite.rect.bottom - sprite.rect.top) / 3.0f;
@@ -186,7 +186,7 @@ inline void Render(const CrimsonCustomRenderContext& context) {
         const float top = bounds.top + static_cast<float>(index / 3u) * step;
         // [GameCSS] settingsview.css:60,63 的 2px 外边距及 #252423、0.6 底色用于区分透明图块。
         // [GameCSS] settingsview.css:60,63 supplies 2px margins and the #252423, 0.6 background to distinguish transparent tiles.
-        const D2D1_RECT_F tile{left + 2.0f, top + 2.0f, left + step - 2.0f, top + step - 2.0f};
+        const gfx::Rect tile{left + 2.0f, top + 2.0f, left + step - 2.0f, top + step - 2.0f};
         const float opacity = ui::shader::NativeTextureOpacity(0.6f);
         assets.DrawNativeGlow(dc, OverlayAssets::NativeGlow::RowBase, tile, opacity);
         assets.DrawNativeGlow(dc, OverlayAssets::NativeGlow::RowDiagonal, tile, opacity);
@@ -204,14 +204,14 @@ inline void Render(const CrimsonCustomRenderContext& context) {
             assets.DrawNativeGlow(dc, OverlayAssets::NativeGlow::RowFocus, tile, ui::shader::NativeTextureOpacity(0.1f));
         }
         if (picked || hover || cursor) {
-            brush->SetColor(D2D1::ColorF(0xf9d598));
-            const D2D1_RECT_F outline{tile.left + 2.0f, tile.top + 2.0f, tile.right - 2.0f, tile.bottom - 2.0f};
-            dc->DrawRoundedRectangle(D2D1::RoundedRect(outline, 3.0f, 3.0f), brush.Get(), 4.0f);
+            brush->SetColor(gfx::MakeColor(0xf9d598));
+            const gfx::Rect outline{tile.left + 2.0f, tile.top + 2.0f, tile.right - 2.0f, tile.bottom - 2.0f};
+            dc->DrawRoundedRectangle(gfx::MakeRoundedRect(outline, 3.0f, 3.0f), brush.Get(), 4.0f);
         }
     }
     if (brush && context.focused && !board.playing) {
-        brush->SetColor(D2D1::ColorF(0xf9d598));
-        dc->DrawRoundedRectangle(D2D1::RoundedRect(bounds, 3.0f, 3.0f), brush.Get(), 4.0f);
+        brush->SetColor(gfx::MakeColor(0xf9d598));
+        dc->DrawRoundedRectangle(gfx::MakeRoundedRect(bounds, 3.0f, 3.0f), brush.Get(), 4.0f);
     }
 }
 

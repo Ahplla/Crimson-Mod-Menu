@@ -1,4 +1,8 @@
 #include "test_api_access.h"
+#include "crimson_mod_menu.hpp"
+#include "rendering/cmm_native_text.h"
+#include <fstream>
+#include <iterator>
 // 图表扩展：环形缓冲、自动缩放、非有限值处理、导出校验、推送不增加注册表版本，以及真实菜单帧绘制
 // Chart extension: ring buffers, auto-scaling, non-finite handling, export validation, pushes leaving the registry revision unchanged, and real menu-frame rendering
 #include "crimson_mod_menu_api.h"
@@ -28,6 +32,67 @@ constexpr float kNaN = std::numeric_limits<float>::quiet_NaN();
 constexpr float kInf = std::numeric_limits<float>::infinity();
 
 int TestChartLogic() {
+    // 仅在测试中使用已安装字体的字节，覆盖双向顺序与非空 FreeType 字形。
+    // Read installed font bytes only in the test to verify bidi ordering and nonempty FreeType coverage.
+    wchar_t windowsPath[MAX_PATH]{};
+    const UINT pathLength = GetWindowsDirectoryW(windowsPath, MAX_PATH);
+    CHART_CHECK(pathLength && pathLength < MAX_PATH);
+    std::ifstream fontFile(std::filesystem::path(windowsPath) / "Fonts" / "segoeui.ttf", std::ios::binary);
+    CHART_CHECK(fontFile.is_open());
+    std::vector<std::uint8_t> fontBytes((std::istreambuf_iterator<char>(fontFile)), {});
+    auto font = cmm::rendering::NativeFont::Open(std::move(fontBytes));
+    CHART_CHECK(font);
+    std::vector<cmm::rendering::PositionedGlyph> glyphs;
+    CHART_CHECK(font->ShapeLine("A \xd7\x90\xd7\x91 B", 18.f, glyphs));
+    CHART_CHECK(glyphs.size() == 6 && glyphs[2].cluster == 4 && glyphs[3].cluster == 2);
+    CHART_CHECK(glyphs[2].index != 0 && glyphs[3].index != 0 && glyphs[2].x < glyphs[3].x);
+    cmm::rendering::GlyphMask maskGlyph;
+    CHART_CHECK(font->Rasterize(glyphs[0].index, 18.f, maskGlyph));
+    CHART_CHECK(maskGlyph.width && maskGlyph.height &&
+        std::any_of(maskGlyph.coverage.begin(), maskGlyph.coverage.end(), [](auto coverage) { return coverage > 100; }));
+    CHART_CHECK(!font->Rasterize(glyphs[0].index, kNaN, maskGlyph));
+    CHART_CHECK(!font->ShapeLine("first\nsecond", 18.f, glyphs));
+    crimson::Surface canvas(8,8), mask(2,2);
+    const crimson::Vertex quad[]{{{0,0},{255,255,255,128},{0,0}},{{8,0},{255,255,255,128},{1,0}},
+                                 {{8,8},{255,255,255,128},{1,1}},{{0,8},{255,255,255,128},{0,1}}};
+    uint32_t triangles[]{0,1,2,3,2,0};
+    mask.Clear({0,255,0,255});
+    CHART_CHECK(canvas.Mesh(quad,4,triangles,6,&mask));
+    for (int i=0;i<64;++i) CHART_CHECK(canvas.Data()[4*i+1]==128 && canvas.Data()[4*i+3]==128);
+    triangles[5]=4;
+    CHART_CHECK(!canvas.Mesh(quad,4,triangles,6) && canvas.Data()[3]==128);
+    crimson::DrawList curves;
+    const crimson::Paint pen{{255,255,255,255},1};
+    curves.Arc({4,4},3,0,3.14f,pen,8);
+    curves.Bezier({0,0},{2,4},{4,0},pen,4);
+    curves.Bezier({0,0},{2,4},{4,4},{6,0},pen,6);
+    CHART_CHECK(curves.Size()==18);
+    const crimson::Client disconnected;
+    CHART_CHECK(!disconnected.Submit(curves) && curves.Size()==18);
+    canvas.Clear({255,0,0,255});
+    mask.Clear({0,0,255,255});
+    canvas.Layer(mask, 1, 1, crimson::Blend::DstOut);
+    CHART_CHECK(canvas.Data()[3] == 255 && canvas.Data()[39] == 0);
+    canvas.Layer(mask, 1, 1, crimson::Blend::SrcIn);
+    CHART_CHECK(canvas.Data()[39] == 0);
+    canvas.Layer(mask, 0, 0, crimson::Blend::Screen);
+    CHART_CHECK(canvas.Data()[0] == 255 && canvas.Data()[2] == 255);
+    canvas.Layer(mask, 0, 0, crimson::Blend::Multiply);
+    CHART_CHECK(canvas.Data()[0] == 255 && canvas.Data()[2] == 0);
+    canvas.Pattern(mask);
+    CHART_CHECK(canvas.Data()[252] == 255);
+    canvas.Clear();
+    canvas.GradientRect(crimson::Gradient::Linear, {255,0,0,255}, {0,0,255,255}, 0,0,8,0);
+    CHART_CHECK(canvas.Data()[2] > canvas.Data()[0] && canvas.Data()[28] > canvas.Data()[30]);
+    canvas.ColorMatrix({0,0,1,0,0, 0,1,0,0,0, 1,0,0,0,0, 0,0,0,1,0});
+    CHART_CHECK(canvas.Data()[0] > canvas.Data()[2]);
+    mask.Clear();
+    mask.BackdropBlur(canvas, 0, 0, 1);
+    CHART_CHECK(mask.Data()[3] == 255);
+    canvas.Clear();
+    canvas.Layer(mask, 3, 3);
+    canvas.DropShadow(1,1,1,{0,0,0,255});
+    CHART_CHECK(canvas.Data()[183] > 0 && canvas.Image(0,0,8,8).byte_count == 256);
     using namespace cmm;
     // 环形缓冲：写满后覆盖最旧值，非有限值保存为缺口，容量夹紧到 1..512。
     // Ring buffer: overwrite the oldest once full, store non-finite values as gaps, clamp capacity to 1..512.
@@ -49,6 +114,19 @@ int TestChartLogic() {
     // Auto-scaling skips NaN/inf and adds padding.
     auto range = ComputeChartRange({{1.0f, kNaN, 3.0f, kInf, -kInf}}, 0, 0, 0, false);
     CHART_CHECK(range.valid && range.lo < 1.0 && range.lo > 0.5 && range.hi > 3.0 && range.hi < 3.5);
+    range = ComputeChartRange({{27.3f, kNaN, 28.7f}}, CRIMSON_CHART_SPLIT_SERIES, 0, 0, false);
+    CHART_CHECK(range.valid && range.lo == 27 && range.hi == 29);
+    range = ComputeChartRange({{27.3f, 28.7f}}, CRIMSON_CHART_SPLIT_SERIES |
+        CRIMSON_CHART_FIXED_Y_MIN | CRIMSON_CHART_FIXED_Y_MAX, 0, 100, false);
+    CHART_CHECK(range.valid && range.lo == 0 && range.hi == 100);
+    ChartSnapshot narrow;
+    narrow.flags = CRIMSON_CHART_SPLIT_SERIES;
+    narrow.value_format = "%.1f GiB";
+    narrow.series.resize(1);
+    narrow.series[0].values = {27.011f, 27.012f};
+    range = ComputeChartRange(narrow);
+    CHART_CHECK(range.valid && FormatChartValue(range.lo, narrow.value_format) == "27.0 GiB");
+    CHART_CHECK(FormatChartValue(range.hi, narrow.value_format) == "27.1 GiB");
     // 常量序列居中。
     // A constant series is centered.
     range = ComputeChartRange({{5.0f, 5.0f, 5.0f}}, 0, 0, 0, false);
@@ -98,13 +176,19 @@ int TestChartLogic() {
     chart.series = &series;
     chart.series_count = 1;
     CHART_CHECK(ChartStore::Validate(chart));
+    CrimsonChartSeries panels[]{series, series, series, series};
+    CrimsonChart split = chart;
+    split.series = panels;
+    split.series_count = 4;
+    split.flags = CRIMSON_CHART_SPLIT_SERIES;
+    CHART_CHECK(ChartStore::Validate(split));
     const auto rejects = [&](auto mutate) { CrimsonChart copy = chart; CrimsonChartSeries s = series; copy.series = &s; mutate(copy, s); return !ChartStore::Validate(copy); };
     CHART_CHECK(rejects([](CrimsonChart& c, CrimsonChartSeries&) { c.struct_size -= 4; }));
     CHART_CHECK(rejects([](CrimsonChart& c, CrimsonChartSeries&) { c.reserved=1; }));
     CHART_CHECK(rejects([](CrimsonChart&, CrimsonChartSeries& s) { s.reserved=1; }));
     CHART_CHECK(rejects([](CrimsonChart&, CrimsonChartSeries& s) { s.label="\xC3\x28"; }));
     CHART_CHECK(rejects([](CrimsonChart& c, CrimsonChartSeries&) { c.kind = 3; }));
-    CHART_CHECK(rejects([](CrimsonChart& c, CrimsonChartSeries&) { c.flags = 4; }));
+    CHART_CHECK(rejects([](CrimsonChart& c, CrimsonChartSeries&) { c.flags = 8; }));
     CHART_CHECK(rejects([](CrimsonChart& c, CrimsonChartSeries&) { c.series_count = 0; }));
     CHART_CHECK(rejects([](CrimsonChart& c, CrimsonChartSeries&) { c.series_count = CRIMSON_CHART_MAX_SERIES + 1; }));
     CHART_CHECK(rejects([](CrimsonChart& c, CrimsonChartSeries&) { c.series = nullptr; }));
@@ -144,7 +228,9 @@ int GetTabContent(const char*, const char*, CrimsonModTabContent* out, void*) {
     text(items[3], "memory", "Working set", "Memory: 2.4 GB");
     text(items[4], "empty", "Waiting for samples", "No samples yet");
     static CrimsonModSection sections[2]{{"timing", "Timing", items, 3}, {"memory", "Memory", items + 3, 2}};
-    *out = {sections, 2};
+    const bool preview = std::getenv("CMM_DUMP_DIAGNOSTICS") != nullptr;
+    if (preview) sections[0] = {"timing", "Diagnostics", items, 3};
+    *out = {sections, preview ? 1u : 2u};
     return 1;
 }
 
@@ -285,7 +371,8 @@ int TestChartRegistryAndRendering() {
     CrimsonChartSeries fpsSeries{"FPS", fps.data(), 120, 120, {0, 0, 0, 0}, 0};
     CrimsonChart fpsChart{sizeof(CrimsonChart), CRIMSON_CHART_LINE, 0, 1, 0.0f, 0.0f, "%.0f", &fpsSeries, 1, 0};
     CrimsonChartSeries memorySeries{"Memory", memory.data(), 90, 90, {0, 0, 0, 0}, 0};
-    CrimsonChart memoryChart{sizeof(CrimsonChart), CRIMSON_CHART_AREA, 0, 2, 0.0f, 0.0f, "%.2f GB", &memorySeries, 1, 0};
+    CrimsonChartSeries memoryPanels[]{memorySeries, frameSeries[0], frameSeries[1], pingSeries};
+    CrimsonChart memoryChart{sizeof(CrimsonChart), CRIMSON_CHART_AREA, CRIMSON_CHART_SPLIT_SERIES, 2, 0.0f, 0.0f, "%.2f GB", memoryPanels, 4, 0};
     CrimsonChartSeries emptySeries{"", nullptr, 0, 60, {0, 0, 0, 0}, 0};
     CrimsonChart emptyChart{sizeof(CrimsonChart), CRIMSON_CHART_LINE, 0, 1, 0.0f, 0.0f, nullptr, &emptySeries, 1, 0};
     CHART_CHECK(TestApi().set_item_chart(kModId, "perf", "frame", &frame));
@@ -379,6 +466,34 @@ int TestChartRegistryAndRendering() {
             differing += withChart[(y * kW + x) * 4 + 1] != withoutChart[(y * kW + x) * 4 + 1];
     CHART_CHECK(differing > 500);
 
+    // 使用生产菜单渲染器和固定采样输出四列诊断页，避免把测试数值当成实机数据。
+    // Use the production menu renderer and deterministic samples for a four-column diagnostic preview.
+    if (const auto* path = std::getenv("CMM_DUMP_DIAGNOSTICS"); path && *path) {
+        constexpr const char* names[8]{"RAM","VRAM","Game RAM","Game VRAM","CPU","GPU","Game CPU","Game GPU"};
+        constexpr float baseline[8]{28,10,12,7,48,88,26,76};
+        float samples[8][120]{};
+        CrimsonChartSeries lines[8]{};
+        for (int k=0; k<8; ++k) {
+            for (int i=0; i<120; ++i) {
+                const float t = static_cast<float>(i);
+                samples[k][i] = baseline[k] + (k<4 ? .5f : 5.f) *
+                    (std::sin(t*.15f+k) + .4f*std::cos(t*.53f-k) + .2f*std::sin(t*1.75f) + (i>65 ? .4f : 0.f));
+            }
+            lines[k] = {names[k],samples[k],120,120,{},0};
+        }
+        CrimsonChart panels{sizeof(CrimsonChart),CRIMSON_CHART_LINE,CRIMSON_CHART_SPLIT_SERIES,
+                            4,0,100,"%.1f GiB",lines,4,0};
+        CHART_CHECK(TestApi().set_item_chart(kModId,"perf","frame",&panels));
+        panels.series = lines+4;
+        panels.flags |= CRIMSON_CHART_FIXED_Y_MIN | CRIMSON_CHART_FIXED_Y_MAX;
+        panels.value_format = "%.0f%%";
+        CHART_CHECK(TestApi().set_item_chart(kModId,"perf","ping",&panels));
+        fpsChart.height_rows = 3;
+        fpsChart.flags = CRIMSON_CHART_FIXED_Y_MIN;
+        CHART_CHECK(TestApi().set_item_chart(kModId,"perf","fps",&fpsChart));
+        CHART_CHECK(render(24));
+        CHART_CHECK(SavePng(wic.Get(), bitmap.Get(), std::filesystem::path(path)));
+    }
     // 注销清除全部图表。
     // Unregistering clears every chart.
     CHART_CHECK(registry.UnregisterMod(kModId));

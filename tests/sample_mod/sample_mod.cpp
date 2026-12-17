@@ -2,9 +2,6 @@
 // Sample navigation mod DLL: demo mod exercising 6 tabs, 500+ filler settings, all control types and dynamic title updates
 #include "crimson_mod_menu.hpp"
 
-#include <d2d1.h>
-#include <d2d1helper.h>
-#include <dwrite.h>
 
 #include <algorithm>
 #include <cmath>
@@ -277,8 +274,12 @@ float g_custom_page_mouse_y = -1.0f;
 
 // 自绘页面 7 枚交互按钮的矩形布局结构体
 // Geometry layout struct for the 7 interactive buttons on the custom page
+// [GameCSS] settingsview.css:59 使用页面内容坐标，控件共用绘制与命中边界。
+// [GameCSS] settingsview.css:59 use content coordinates and share bounds for drawing and hit testing.
+struct SampleBounds { float left, top, right, bottom; };
+
 struct CustomPageButtonLayout {
-    D2D1_RECT_F rects[7];
+    SampleBounds rects[7];
 };
 
 // 缓存最近一次渲染的自绘页面按钮几何布局，保证输入命中测试与渲染完全对齐
@@ -294,19 +295,19 @@ CustomPageButtonLayout ComputeCustomPageButtons(float panelLeft, float panelTop,
     const float startY = panelTop + 145.0f;
     // 0: 正弦波 / Sine, 1: 方波 / Square
     // 0: Sine, 1: Square
-    layout.rects[0] = D2D1::RectF(panelLeft + 20.0f, startY, panelLeft + 20.0f + btnW, startY + btnH);
-    layout.rects[1] = D2D1::RectF(panelLeft + 40.0f + btnW, startY, panelLeft + 40.0f + 2.0f * btnW, startY + btnH);
+    layout.rects[0] = SampleBounds{panelLeft + 20.0f, startY, panelLeft + 20.0f + btnW, startY + btnH};
+    layout.rects[1] = SampleBounds{panelLeft + 40.0f + btnW, startY, panelLeft + 40.0f + 2.0f * btnW, startY + btnH};
     // 2: 三角波 / Triangle, 3: 频谱 / Spectrum
     // 2: Triangle, 3: Spectrum
-    layout.rects[2] = D2D1::RectF(panelLeft + 20.0f, startY + 48.0f, panelLeft + 20.0f + btnW, startY + 48.0f + btnH);
-    layout.rects[3] = D2D1::RectF(panelLeft + 40.0f + btnW, startY + 48.0f, panelLeft + 40.0f + 2.0f * btnW, startY + 48.0f + btnH);
+    layout.rects[2] = SampleBounds{panelLeft + 20.0f, startY + 48.0f, panelLeft + 20.0f + btnW, startY + 48.0f + btnH};
+    layout.rects[3] = SampleBounds{panelLeft + 40.0f + btnW, startY + 48.0f, panelLeft + 40.0f + 2.0f * btnW, startY + 48.0f + btnH};
     // 4: 降低频率 / Freq -, 5: 增加频率 / Freq +
     // 4: Freq -, 5: Freq +
-    layout.rects[4] = D2D1::RectF(panelLeft + 20.0f, startY + 104.0f, panelLeft + 20.0f + btnW, startY + 104.0f + btnH);
-    layout.rects[5] = D2D1::RectF(panelLeft + 40.0f + btnW, startY + 104.0f, panelLeft + 40.0f + 2.0f * btnW, startY + 104.0f + btnH);
+    layout.rects[4] = SampleBounds{panelLeft + 20.0f, startY + 104.0f, panelLeft + 20.0f + btnW, startY + 104.0f + btnH};
+    layout.rects[5] = SampleBounds{panelLeft + 40.0f + btnW, startY + 104.0f, panelLeft + 40.0f + 2.0f * btnW, startY + 104.0f + btnH};
     // 6: 返回设置页 / Return
     // 6: Return
-    layout.rects[6] = D2D1::RectF(panelLeft + 20.0f, startY + 160.0f, panelLeft + 40.0f + 2.0f * btnW, startY + 160.0f + btnH);
+    layout.rects[6] = SampleBounds{panelLeft + 20.0f, startY + 160.0f, panelLeft + 40.0f + 2.0f * btnW, startY + 160.0f + btnH};
     return layout;
 }
 
@@ -1029,95 +1030,98 @@ void SampleCustomPageExit(const char*, void*) {
     ++g_custom_page_exit_count;
 }
 
-// 第三层自绘页面绘制回调：使用 Direct2D 硬件目标绘制全屏示波器网格、动态矢量波形与交互控制面板
-// Third-level custom page render callback: draws fullscreen oscilloscope grid, dynamic vector waveforms and interactive controls via Direct2D
+// [GameCSS] cdcommon_font.css:19 .font-text-sub-white 使用宿主字体，由批次持有文字至同步提交完成。
+// [GameCSS] cdcommon_font.css:19 .font-text-sub-white uses host fonts and owns text through synchronous submission.
+struct SampleCanvas {
+    struct TextRun {
+        std::wstring text;
+        CrimsonColorRGBA color;
+        CrimsonDrawTextParams style;
+    };
+
+    crimson::DrawList batch;
+    std::deque<TextRun> labels;
+
+    void Rect(SampleBounds bounds, CrimsonColorRGBA color, float radius=0, float stroke=0) {
+        if (bounds.right <= bounds.left || bounds.bottom <= bounds.top) return;
+        batch.Rect({bounds.left,bounds.top}, {bounds.right,bounds.bottom}, {color,stroke}, radius);
+    }
+
+    void Label(const wchar_t* text, SampleBounds bounds, CrimsonColorRGBA color, float size, int align=0) {
+        if (bounds.right <= bounds.left || bounds.bottom <= bounds.top) return;
+        auto& label = labels.emplace_back(TextRun{text, color, {}});
+        label.style = {size, &label.color, 0, align, align, nullptr};
+        batch.Text({bounds.left,bounds.top}, {bounds.right,bounds.bottom}, label.text.c_str(), &label.style);
+    }
+};
+
+// 第三层自绘页面绘制回调：使用绘制命令绘制全屏示波器网格、动态矢量波形与交互控制面板
+// Third-level custom page render callback: draws fullscreen oscilloscope grid, dynamic vector waveforms and interactive controls via SDK commands
 void SampleCustomPageRender(const char*, const CrimsonCustomRenderContext* ctx, void*) {
     ++g_custom_page_render_count;
-    if (!ctx || !ctx->d2d1_render_target) return;
-    auto* rt = static_cast<ID2D1RenderTarget*>(ctx->d2d1_render_target);
-    auto* dwrite = static_cast<IDWriteFactory*>(ctx->dwrite_factory);
+    if (!ctx) return;
+    SampleCanvas canvas;
 
     // [GameCSS] settingsview.css:59 全屏内容区域裁剪与背景
     // [GameCSS] settingsview.css:59 fullscreen content bounds and background
-    const D2D1_RECT_F pageBounds = D2D1::RectF(ctx->left, ctx->top, ctx->right, ctx->bottom);
+    const SampleBounds pageBounds = SampleBounds{ctx->left, ctx->top, ctx->right, ctx->bottom};
     const float pageW = pageBounds.right - pageBounds.left;
 
-    ID2D1SolidColorBrush* bgPanelBrush = nullptr;
-    ID2D1SolidColorBrush* borderBrush = nullptr;
-    ID2D1SolidColorBrush* goldBrush = nullptr;
-    ID2D1SolidColorBrush* textBrush = nullptr;
-    ID2D1SolidColorBrush* dimTextBrush = nullptr;
-    ID2D1SolidColorBrush* scopeBgBrush = nullptr;
-    ID2D1SolidColorBrush* scopeGridBrush = nullptr;
-    ID2D1SolidColorBrush* waveBrush = nullptr;
-    ID2D1SolidColorBrush* btnBgNormal = nullptr;
-    ID2D1SolidColorBrush* btnBgFocus = nullptr;
-    ID2D1SolidColorBrush* btnBorderNormal = nullptr;
-    ID2D1SolidColorBrush* btnBorderFocus = nullptr;
-
-    rt->CreateSolidColorBrush(D2D1::ColorF(18.0f / 255.0f, 17.0f / 255.0f, 16.0f / 255.0f, 0.96f), &bgPanelBrush);
-    rt->CreateSolidColorBrush(D2D1::ColorF(203.0f / 255.0f, 168.0f / 255.0f, 114.0f / 255.0f, 0.85f), &borderBrush);
-    rt->CreateSolidColorBrush(D2D1::ColorF(249.0f / 255.0f, 213.0f / 255.0f, 152.0f / 255.0f, 1.0f), &goldBrush);
-    rt->CreateSolidColorBrush(D2D1::ColorF(242.0f / 255.0f, 238.0f / 255.0f, 235.0f / 255.0f, 0.95f), &textBrush);
-    rt->CreateSolidColorBrush(D2D1::ColorF(160.0f / 255.0f, 152.0f / 255.0f, 142.0f / 255.0f, 0.80f), &dimTextBrush);
-    rt->CreateSolidColorBrush(D2D1::ColorF(8.0f / 255.0f, 16.0f / 255.0f, 20.0f / 255.0f, 0.98f), &scopeBgBrush);
-    rt->CreateSolidColorBrush(D2D1::ColorF(18.0f / 255.0f, 36.0f / 255.0f, 44.0f / 255.0f, 0.60f), &scopeGridBrush);
-    rt->CreateSolidColorBrush(D2D1::ColorF(69.0f / 255.0f, 223.0f / 255.0f, 184.0f / 255.0f, 0.95f), &waveBrush);
-    rt->CreateSolidColorBrush(D2D1::ColorF(28.0f / 255.0f, 26.0f / 255.0f, 24.0f / 255.0f, 0.90f), &btnBgNormal);
-    rt->CreateSolidColorBrush(D2D1::ColorF(55.0f / 255.0f, 48.0f / 255.0f, 38.0f / 255.0f, 0.95f), &btnBgFocus);
-    rt->CreateSolidColorBrush(D2D1::ColorF(75.0f / 255.0f, 68.0f / 255.0f, 58.0f / 255.0f, 0.75f), &btnBorderNormal);
-    rt->CreateSolidColorBrush(D2D1::ColorF(249.0f / 255.0f, 213.0f / 255.0f, 152.0f / 255.0f, 0.95f), &btnBorderFocus);
+    const auto bgPanelBrush = CrimsonColorRGBA{18,17,16,245};
+    const auto borderBrush = CrimsonColorRGBA{203,168,114,217};
+    const auto goldBrush = CrimsonColorRGBA{249,213,152,255};
+    const auto textBrush = CrimsonColorRGBA{242,238,235,242};
+    const auto dimTextBrush = CrimsonColorRGBA{160,152,142,204};
+    const auto scopeBgBrush = CrimsonColorRGBA{8,16,20,250};
+    const auto scopeGridBrush = CrimsonColorRGBA{18,36,44,153};
+    const auto waveBrush = CrimsonColorRGBA{69,223,184,242};
+    const auto btnBgNormal = CrimsonColorRGBA{28,26,24,230};
+    const auto btnBgFocus = CrimsonColorRGBA{55,48,38,242};
+    const auto btnBorderNormal = CrimsonColorRGBA{75,68,58,191};
+    const auto btnBorderFocus = CrimsonColorRGBA{249,213,152,242};
 
     // 1. 绘制主面板背景与金边外框
     // 1. Draw main panel backplate and gold border
-    if (bgPanelBrush) rt->FillRoundedRectangle(D2D1::RoundedRect(pageBounds, 4.0f, 4.0f), bgPanelBrush);
-    if (borderBrush) rt->DrawRoundedRectangle(D2D1::RoundedRect(pageBounds, 4.0f, 4.0f), borderBrush, 1.5f);
+    canvas.Rect(pageBounds, bgPanelBrush, 4.0f);
+    canvas.Rect(pageBounds, borderBrush, 4.0f, 1.5f);
 
     // 绘制四角 14px 装饰折线（对齐游戏原生对话框面板风格）
     // Draw 14px corner brackets (aligned with native game dialog panel style)
-    if (goldBrush) {
+    {
         const float cLen = 14.0f;
         // 左上角
         // Top-left
-        rt->DrawLine(D2D1::Point2F(pageBounds.left, pageBounds.top + cLen), D2D1::Point2F(pageBounds.left, pageBounds.top), goldBrush, 2.5f);
-        rt->DrawLine(D2D1::Point2F(pageBounds.left, pageBounds.top), D2D1::Point2F(pageBounds.left + cLen, pageBounds.top), goldBrush, 2.5f);
+        canvas.batch.Line(crimson::Point{pageBounds.left, pageBounds.top + cLen}, crimson::Point{pageBounds.left, pageBounds.top}, {goldBrush, 2.5f});
+        canvas.batch.Line(crimson::Point{pageBounds.left, pageBounds.top}, crimson::Point{pageBounds.left + cLen, pageBounds.top}, {goldBrush, 2.5f});
         // 右上角
         // Top-right
-        rt->DrawLine(D2D1::Point2F(pageBounds.right - cLen, pageBounds.top), D2D1::Point2F(pageBounds.right, pageBounds.top), goldBrush, 2.5f);
-        rt->DrawLine(D2D1::Point2F(pageBounds.right, pageBounds.top), D2D1::Point2F(pageBounds.right, pageBounds.top + cLen), goldBrush, 2.5f);
+        canvas.batch.Line(crimson::Point{pageBounds.right - cLen, pageBounds.top}, crimson::Point{pageBounds.right, pageBounds.top}, {goldBrush, 2.5f});
+        canvas.batch.Line(crimson::Point{pageBounds.right, pageBounds.top}, crimson::Point{pageBounds.right, pageBounds.top + cLen}, {goldBrush, 2.5f});
         // 左下角
         // Bottom-left
-        rt->DrawLine(D2D1::Point2F(pageBounds.left, pageBounds.bottom - cLen), D2D1::Point2F(pageBounds.left, pageBounds.bottom), goldBrush, 2.5f);
-        rt->DrawLine(D2D1::Point2F(pageBounds.left, pageBounds.bottom), D2D1::Point2F(pageBounds.left + cLen, pageBounds.bottom), goldBrush, 2.5f);
+        canvas.batch.Line(crimson::Point{pageBounds.left, pageBounds.bottom - cLen}, crimson::Point{pageBounds.left, pageBounds.bottom}, {goldBrush, 2.5f});
+        canvas.batch.Line(crimson::Point{pageBounds.left, pageBounds.bottom}, crimson::Point{pageBounds.left + cLen, pageBounds.bottom}, {goldBrush, 2.5f});
         // 右下角
         // Bottom-right
-        rt->DrawLine(D2D1::Point2F(pageBounds.right - cLen, pageBounds.bottom), D2D1::Point2F(pageBounds.right, pageBounds.bottom), goldBrush, 2.5f);
-        rt->DrawLine(D2D1::Point2F(pageBounds.right, pageBounds.bottom), D2D1::Point2F(pageBounds.right, pageBounds.bottom - cLen), goldBrush, 2.5f);
+        canvas.batch.Line(crimson::Point{pageBounds.right - cLen, pageBounds.bottom}, crimson::Point{pageBounds.right, pageBounds.bottom}, {goldBrush, 2.5f});
+        canvas.batch.Line(crimson::Point{pageBounds.right, pageBounds.bottom}, crimson::Point{pageBounds.right, pageBounds.bottom - cLen}, {goldBrush, 2.5f});
     }
 
     // 2. 绘制顶部标题横栏与分割线
     // 2. Draw top title bar and divider line
-    if (dwrite && goldBrush && dimTextBrush) {
-        IDWriteTextFormat* tfTitle = nullptr;
-        IDWriteTextFormat* tfSub = nullptr;
-        if (SUCCEEDED(dwrite->CreateTextFormat(L"Microsoft YaHei UI", nullptr, DWRITE_FONT_WEIGHT_BOLD,
-                                               DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 20.0f, L"", &tfTitle))) {
+    {
+        {
             const wchar_t* titleStr = L"示例模组自绘三级全屏页面 & Sample Mod Custom 3rd-Level Page";
-            rt->DrawTextW(titleStr, static_cast<UINT32>(wcslen(titleStr)), tfTitle,
-                          D2D1::RectF(pageBounds.left + 24.0f, pageBounds.top + 16.0f, pageBounds.right - 24.0f, pageBounds.top + 42.0f), goldBrush);
-            tfTitle->Release();
+            canvas.Label(titleStr, SampleBounds{pageBounds.left + 24.0f, pageBounds.top + 16.0f, pageBounds.right - 24.0f, pageBounds.top + 42.0f}, goldBrush, 20);
         }
-        if (SUCCEEDED(dwrite->CreateTextFormat(L"Microsoft YaHei UI", nullptr, DWRITE_FONT_WEIGHT_NORMAL,
-                                               DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 13.0f, L"", &tfSub))) {
-            const wchar_t* subStr = L"实时 Direct2D 矢量示波器与交互式控制台 · 完全由模组接管渲染与输入管线";
-            rt->DrawTextW(subStr, static_cast<UINT32>(wcslen(subStr)), tfSub,
-                          D2D1::RectF(pageBounds.left + 24.0f, pageBounds.top + 44.0f, pageBounds.right - 24.0f, pageBounds.top + 64.0f), dimTextBrush);
-            tfSub->Release();
+        {
+            const wchar_t* subStr = L"实时矢量示波器与交互式控制台 · 完全由模组接管渲染与输入管线";
+            canvas.Label(subStr, SampleBounds{pageBounds.left + 24.0f, pageBounds.top + 44.0f, pageBounds.right - 24.0f, pageBounds.top + 64.0f}, dimTextBrush, 13);
         }
     }
-    if (borderBrush) {
-        rt->DrawLine(D2D1::Point2F(pageBounds.left + 20.0f, pageBounds.top + 72.0f),
-                     D2D1::Point2F(pageBounds.right - 20.0f, pageBounds.top + 72.0f), borderBrush, 1.0f);
+    {
+        canvas.batch.Line(crimson::Point{pageBounds.left + 20.0f, pageBounds.top + 72.0f},
+                     crimson::Point{pageBounds.right - 20.0f, pageBounds.top + 72.0f}, {borderBrush, 1.0f});
     }
 
     // 3. 布局左侧示波器与右侧控制面板
@@ -1126,25 +1130,25 @@ void SampleCustomPageRender(const char*, const CrimsonCustomRenderContext* ctx, 
     const float contentBottom = pageBounds.bottom - 46.0f;
     const float splitX = pageBounds.left + pageW * 0.64f;
 
-    const D2D1_RECT_F scopeBounds = D2D1::RectF(pageBounds.left + 20.0f, contentTop, splitX - 10.0f, contentBottom);
-    const D2D1_RECT_F panelBounds = D2D1::RectF(splitX + 10.0f, contentTop, pageBounds.right - 20.0f, contentBottom);
+    const SampleBounds scopeBounds = SampleBounds{pageBounds.left + 20.0f, contentTop, splitX - 10.0f, contentBottom};
+    const SampleBounds panelBounds = SampleBounds{splitX + 10.0f, contentTop, pageBounds.right - 20.0f, contentBottom};
 
     // 绘制示波器底板与微光网格
     // Draw oscilloscope screen backplate and subtle grid
-    if (scopeBgBrush) rt->FillRoundedRectangle(D2D1::RoundedRect(scopeBounds, 4.0f, 4.0f), scopeBgBrush);
-    if (scopeGridBrush) {
+    canvas.Rect(scopeBounds, scopeBgBrush, 4.0f);
+    {
         // 水平网格线
         // Horizontal grid lines
         for (float gy = scopeBounds.top + 36.0f; gy < scopeBounds.bottom - 10.0f; gy += 36.0f) {
-            rt->DrawLine(D2D1::Point2F(scopeBounds.left + 4.0f, gy), D2D1::Point2F(scopeBounds.right - 4.0f, gy), scopeGridBrush, 1.0f);
+            canvas.batch.Line(crimson::Point{scopeBounds.left + 4.0f, gy}, crimson::Point{scopeBounds.right - 4.0f, gy}, {scopeGridBrush, 1.0f});
         }
         // 垂直网格线
         // Vertical grid lines
         for (float gx = scopeBounds.left + 40.0f; gx < scopeBounds.right - 10.0f; gx += 40.0f) {
-            rt->DrawLine(D2D1::Point2F(gx, scopeBounds.top + 4.0f), D2D1::Point2F(gx, scopeBounds.bottom - 4.0f), scopeGridBrush, 1.0f);
+            canvas.batch.Line(crimson::Point{gx, scopeBounds.top + 4.0f}, crimson::Point{gx, scopeBounds.bottom - 4.0f}, {scopeGridBrush, 1.0f});
         }
     }
-    if (borderBrush) rt->DrawRoundedRectangle(D2D1::RoundedRect(scopeBounds, 4.0f, 4.0f), borderBrush, 1.2f);
+    canvas.Rect(scopeBounds, borderBrush, 4.0f, 1.2f);
 
     // 绘制示波器波形（正弦波 / 方波 / 三角波 / 频谱柱状图）
     // Draw oscilloscope waveform (Sine / Square / Triangle / Spectrum bars)
@@ -1169,8 +1173,8 @@ void SampleCustomPageRender(const char*, const CrimsonCustomRenderContext* ctx, 
             const float hNorm = 0.15f + 0.80f * (0.5f + 0.5f * std::sin(p));
             const float bh = totalBarH * hNorm * g_custom_page_amplitude;
             const float bx = startBarX + static_cast<float>(i) * (barW + barGap);
-            const D2D1_RECT_F bRect = D2D1::RectF(bx, baseBarY - bh, bx + barW, baseBarY);
-            if (waveBrush) rt->FillRectangle(bRect, waveBrush);
+            const SampleBounds bRect = SampleBounds{bx, baseBarY - bh, bx + barW, baseBarY};
+            canvas.Rect(bRect, waveBrush);
         }
     } else {
         // 模式 0/1/2：连续矢量波形曲线
@@ -1180,7 +1184,7 @@ void SampleCustomPageRender(const char*, const CrimsonCustomRenderContext* ctx, 
         const float startX = scopeBounds.left + 20.0f;
         const float freqScale = (g_custom_page_freq / 440.0f) * 0.04f;
 
-        D2D1_POINT_2F prevPt{};
+        crimson::Point prevPt{};
         for (int i = 0; i <= steps; ++i) {
             const float x = startX + static_cast<float>(i) * stepW;
             const float phase = static_cast<float>(i) * freqScale * 6.2831853f + timeSec * 5.0f;
@@ -1199,9 +1203,9 @@ void SampleCustomPageRender(const char*, const CrimsonCustomRenderContext* ctx, 
                 val = (std::asin(std::sin(phase)) / 1.5707963f);
             }
             const float y = centerY - val * maxAmp;
-            const D2D1_POINT_2F currPt = D2D1::Point2F(x, y);
-            if (i > 0 && waveBrush) {
-                rt->DrawLine(prevPt, currPt, waveBrush, 2.2f);
+            const crimson::Point currPt = crimson::Point{x, y};
+            if (i > 0) {
+                canvas.batch.Line(prevPt, currPt, {waveBrush, 2.2f});
             }
             prevPt = currPt;
         }
@@ -1209,57 +1213,44 @@ void SampleCustomPageRender(const char*, const CrimsonCustomRenderContext* ctx, 
 
     // 绘制示波器 HUD 状态指示
     // Draw oscilloscope HUD status indicators
-    if (dwrite && goldBrush && dimTextBrush) {
-        IDWriteTextFormat* tfHud = nullptr;
-        if (SUCCEEDED(dwrite->CreateTextFormat(L"Consolas", nullptr, DWRITE_FONT_WEIGHT_NORMAL,
-                                               DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 12.0f, L"", &tfHud))) {
+    {
+        {
             const wchar_t* modeNames[] = { L"SINE WAVE", L"SQUARE WAVE", L"TRIANGLE WAVE", L"SPECTRUM FFT" };
             wchar_t hudTopLeft[128]{};
             swprintf_s(hudTopLeft, L"[MODE: %s] [FREQ: %.1f Hz] [AMP: %.0f%%]",
                        modeNames[g_custom_page_mode % 4], g_custom_page_freq, g_custom_page_amplitude * 100.0f);
-            rt->DrawTextW(hudTopLeft, static_cast<UINT32>(wcslen(hudTopLeft)), tfHud,
-                          D2D1::RectF(scopeBounds.left + 16.0f, scopeBounds.top + 10.0f, scopeBounds.right - 16.0f, scopeBounds.top + 28.0f), goldBrush);
+            canvas.Label(hudTopLeft, SampleBounds{scopeBounds.left + 16.0f, scopeBounds.top + 10.0f, scopeBounds.right - 16.0f, scopeBounds.top + 28.0f}, goldBrush, 12);
 
             wchar_t hudBottom[128]{};
-            swprintf_s(hudBottom, L"[D2D1 HARDWARE TARGET] [FRAMES: %d] [INPUTS: %d]",
+            swprintf_s(hudBottom, L"[DRAW COMMANDS] [FRAMES: %d] [INPUTS: %d]",
                        g_custom_page_render_count, g_custom_page_input_count);
-            rt->DrawTextW(hudBottom, static_cast<UINT32>(wcslen(hudBottom)), tfHud,
-                          D2D1::RectF(scopeBounds.left + 16.0f, scopeBounds.bottom - 24.0f, scopeBounds.right - 16.0f, scopeBounds.bottom - 6.0f), dimTextBrush);
-            tfHud->Release();
+            canvas.Label(hudBottom, SampleBounds{scopeBounds.left + 16.0f, scopeBounds.bottom - 24.0f, scopeBounds.right - 16.0f, scopeBounds.bottom - 6.0f}, dimTextBrush, 12);
         }
     }
 
     // 4. 绘制右侧控制面板与交互按钮
     // 4. Draw right control panel and interactive buttons
-    if (bgPanelBrush) rt->FillRoundedRectangle(D2D1::RoundedRect(panelBounds, 4.0f, 4.0f), bgPanelBrush);
-    if (borderBrush) rt->DrawRoundedRectangle(D2D1::RoundedRect(panelBounds, 4.0f, 4.0f), borderBrush, 1.2f);
+    canvas.Rect(panelBounds, bgPanelBrush, 4.0f);
+    canvas.Rect(panelBounds, borderBrush, 4.0f, 1.2f);
 
-    if (dwrite && goldBrush && textBrush && dimTextBrush) {
-        IDWriteTextFormat* tfPanelTitle = nullptr;
-        if (SUCCEEDED(dwrite->CreateTextFormat(L"Microsoft YaHei UI", nullptr, DWRITE_FONT_WEIGHT_BOLD,
-                                               DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 16.0f, L"", &tfPanelTitle))) {
-            const wchar_t* pTitle = L"波形参数与交互控制 / Controls";
-            rt->DrawTextW(pTitle, static_cast<UINT32>(wcslen(pTitle)), tfPanelTitle,
-                          D2D1::RectF(panelBounds.left + 16.0f, panelBounds.top + 16.0f, panelBounds.right - 16.0f, panelBounds.top + 38.0f), goldBrush);
-            tfPanelTitle->Release();
+    {
+        {
+            const wchar_t* pTitle = L"波形参数与交互控制 & Controls";
+            canvas.Label(pTitle, SampleBounds{panelBounds.left + 16.0f, panelBounds.top + 16.0f, panelBounds.right - 16.0f, panelBounds.top + 38.0f}, goldBrush, 16);
         }
 
         // 显示当前参数指示卡片
         // Display current parameters indicator card
-        const D2D1_RECT_F infoCard = D2D1::RectF(panelBounds.left + 16.0f, panelBounds.top + 46.0f, panelBounds.right - 16.0f, panelBounds.top + 130.0f);
-        if (btnBgNormal) rt->FillRoundedRectangle(D2D1::RoundedRect(infoCard, 3.0f, 3.0f), btnBgNormal);
-        if (btnBorderNormal) rt->DrawRoundedRectangle(D2D1::RoundedRect(infoCard, 3.0f, 3.0f), btnBorderNormal, 1.0f);
+        const SampleBounds infoCard = SampleBounds{panelBounds.left + 16.0f, panelBounds.top + 46.0f, panelBounds.right - 16.0f, panelBounds.top + 130.0f};
+        canvas.Rect(infoCard, btnBgNormal, 3.0f);
+        canvas.Rect(infoCard, btnBorderNormal, 3.0f, 1.0f);
 
-        IDWriteTextFormat* tfCard = nullptr;
-        if (SUCCEEDED(dwrite->CreateTextFormat(L"Microsoft YaHei UI", nullptr, DWRITE_FONT_WEIGHT_NORMAL,
-                                               DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 13.0f, L"", &tfCard))) {
+        {
             const wchar_t* modeNamesZh[] = { L"正弦波 (Sine)", L"方波 (Square)", L"三角波 (Triangle)", L"音频动态频谱 (Spectrum)" };
             wchar_t cardText[256]{};
-            swprintf_s(cardText, L"当前波形模式: %s\n基础振荡频率: %.1f Hz  (步进 ±50 Hz)\n交互支持: 键盘方向键 / 确认 / 滚轮调频 / 鼠标点击",
+            swprintf_s(cardText, L"当前波形模式: %s\n基础振荡频率: %.1f Hz  (步进 ±50 Hz)\n交互支持: 键盘方向键 & 确认 & 滚轮调频 & 鼠标点击",
                        modeNamesZh[g_custom_page_mode % 4], g_custom_page_freq);
-            rt->DrawTextW(cardText, static_cast<UINT32>(wcslen(cardText)), tfCard,
-                          D2D1::RectF(infoCard.left + 12.0f, infoCard.top + 8.0f, infoCard.right - 12.0f, infoCard.bottom - 8.0f), textBrush);
-            tfCard->Release();
+            canvas.Label(cardText, SampleBounds{infoCard.left + 12.0f, infoCard.top + 8.0f, infoCard.right - 12.0f, infoCard.bottom - 8.0f}, textBrush, 13);
         }
     }
 
@@ -1267,69 +1258,40 @@ void SampleCustomPageRender(const char*, const CrimsonCustomRenderContext* ctx, 
     // Draw 7 control buttons and cache layout for input hit-testing
     g_custom_page_btn_layout = ComputeCustomPageButtons(panelBounds.left, panelBounds.top, panelBounds.right - panelBounds.left);
     const wchar_t* btnLabels[7] = {
-        L"正弦波 / Sine",
-        L"方波 / Square",
-        L"三角波 / Triangle",
-        L"动态频谱 / Spectrum",
+        L"正弦波 & Sine",
+        L"方波 & Square",
+        L"三角波 & Triangle",
+        L"动态频谱 & Spectrum",
         L"降低频率 (-50Hz)",
         L"增加频率 (+50Hz)",
-        L"返回设置菜单 / Return (Esc)"
+        L"返回设置菜单 & Return (Esc)"
     };
 
-    IDWriteTextFormat* tfBtn = nullptr;
-    if (dwrite) {
-        dwrite->CreateTextFormat(L"Microsoft YaHei UI", nullptr, DWRITE_FONT_WEIGHT_NORMAL,
-                                 DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 13.0f, L"", &tfBtn);
-        if (tfBtn) {
-            tfBtn->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-            tfBtn->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-        }
-    }
-
     for (int i = 0; i < 7; ++i) {
-        const D2D1_RECT_F bRect = g_custom_page_btn_layout.rects[i];
+        const SampleBounds bRect = g_custom_page_btn_layout.rects[i];
         const bool isFocused = (g_custom_page_focused_btn == i);
         const bool isSelectedMode = (i < 4 && g_custom_page_mode == i);
 
-        ID2D1SolidColorBrush* bBg = (isFocused || isSelectedMode) ? btnBgFocus : btnBgNormal;
-        ID2D1SolidColorBrush* bBorder = isFocused ? btnBorderFocus : (isSelectedMode ? borderBrush : btnBorderNormal);
-        ID2D1SolidColorBrush* bText = isFocused ? goldBrush : (isSelectedMode ? goldBrush : textBrush);
+        const auto bBg = (isFocused || isSelectedMode) ? btnBgFocus : btnBgNormal;
+        const auto bBorder = isFocused ? btnBorderFocus : (isSelectedMode ? borderBrush : btnBorderNormal);
+        const auto bText = isFocused ? goldBrush : (isSelectedMode ? goldBrush : textBrush);
 
-        if (bBg) rt->FillRoundedRectangle(D2D1::RoundedRect(bRect, 3.0f, 3.0f), bBg);
-        if (bBorder) rt->DrawRoundedRectangle(D2D1::RoundedRect(bRect, 3.0f, 3.0f), bBorder, isFocused ? 1.6f : 1.0f);
-        if (tfBtn && bText) {
-            rt->DrawTextW(btnLabels[i], static_cast<UINT32>(wcslen(btnLabels[i])), tfBtn, bRect, bText);
+        canvas.Rect(bRect, bBg, 3.0f);
+        canvas.Rect(bRect, bBorder, 3.0f, isFocused ? 1.6f : 1.0f);
+        {
+            canvas.Label(btnLabels[i], bRect, bText, 13, 1);
         }
     }
-    if (tfBtn) tfBtn->Release();
 
     // 5. 底部提示栏
     // 5. Bottom tip bar
-    if (dwrite && dimTextBrush) {
-        IDWriteTextFormat* tfTip = nullptr;
-        if (SUCCEEDED(dwrite->CreateTextFormat(L"Microsoft YaHei UI", nullptr, DWRITE_FONT_WEIGHT_NORMAL,
-                                               DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 12.0f, L"", &tfTip))) {
-            const wchar_t* tipStr = L"[Esc / B] 返回设置  [↑/↓/←/→] 选择控制项  [Enter / A] 确认触发  [鼠标滚轮] 调节频率  [左键点击] 切换与返回";
-            rt->DrawTextW(tipStr, static_cast<UINT32>(wcslen(tipStr)), tfTip,
-                          D2D1::RectF(pageBounds.left + 20.0f, pageBounds.bottom - 36.0f, pageBounds.right - 20.0f, pageBounds.bottom - 12.0f), dimTextBrush);
-            tfTip->Release();
+    {
+        {
+            const wchar_t* tipStr = L"[Esc & B] 返回设置  [↑ ↓ ← →] 选择控制项  [Enter & A] 确认触发  [鼠标滚轮] 调节频率  [左键点击] 切换与返回";
+            canvas.Label(tipStr, SampleBounds{pageBounds.left + 20.0f, pageBounds.bottom - 36.0f, pageBounds.right - 20.0f, pageBounds.bottom - 12.0f}, dimTextBrush, 12);
         }
     }
-
-    // 释放全部临时画刷
-    // Release all temporary brushes
-    if (bgPanelBrush) bgPanelBrush->Release();
-    if (borderBrush) borderBrush->Release();
-    if (goldBrush) goldBrush->Release();
-    if (textBrush) textBrush->Release();
-    if (dimTextBrush) dimTextBrush->Release();
-    if (scopeBgBrush) scopeBgBrush->Release();
-    if (scopeGridBrush) scopeGridBrush->Release();
-    if (waveBrush) waveBrush->Release();
-    if (btnBgNormal) btnBgNormal->Release();
-    if (btnBgFocus) btnBgFocus->Release();
-    if (btnBorderNormal) btnBorderNormal->Release();
-    if (btnBorderFocus) btnBorderFocus->Release();
+    g_client.Submit(canvas.batch);
 }
 
 // 第三层自绘页面输入分发回调：全面支持键盘、手柄导航、鼠标移动/悬停、点击激活与滚轮调频
@@ -1464,57 +1426,46 @@ void SampleCustomRowExit(const char*, const char*, void*) {
     ++g_custom_row_exit_count;
 }
 
-// 自绘行绘制回调：使用 Direct2D 实时绘制动态音频频谱与原生风格操作按钮
-// Custom row render callback: draws dynamic audio spectrum and native-style action button via Direct2D
+// 自绘行绘制回调：使用绘制命令实时绘制动态音频频谱与原生风格操作按钮
+// Custom row render callback: draws dynamic audio spectrum and native-style action button via SDK commands
 void SampleCustomRowRender(const char*, const char*, const CrimsonCustomRenderContext* ctx, void*) {
     ++g_custom_row_render_count;
-    if (!ctx || !ctx->d2d1_render_target) return;
-    auto* rt = static_cast<ID2D1RenderTarget*>(ctx->d2d1_render_target);
+    if (!ctx) return;
+    SampleCanvas canvas;
 
     // 绘制自绘区域半透明底板与聚焦外框
     // Draw custom area semi-transparent background and focus frame
-    const D2D1_RECT_F bounds = D2D1::RectF(ctx->left, ctx->top, ctx->right, ctx->bottom);
-    ID2D1SolidColorBrush* bgBrush = nullptr;
-    ID2D1SolidColorBrush* borderBrush = nullptr;
-    ID2D1SolidColorBrush* barBrush = nullptr;
-    ID2D1SolidColorBrush* textBrush = nullptr;
-    ID2D1SolidColorBrush* btnBgBrush = nullptr;
-    ID2D1SolidColorBrush* btnBorderBrush = nullptr;
+    const SampleBounds bounds = SampleBounds{ctx->left, ctx->top, ctx->right, ctx->bottom};
 
-    rt->CreateSolidColorBrush(D2D1::ColorF(24.0f / 255.0f, 22.0f / 255.0f, 21.0f / 255.0f, 0.85f), &bgBrush);
-    rt->CreateSolidColorBrush(ctx->focused ? D2D1::ColorF(249.0f / 255.0f, 213.0f / 255.0f, 152.0f / 255.0f, 0.95f)
-                                           : D2D1::ColorF(60.0f / 255.0f, 54.0f / 255.0f, 48.0f / 255.0f, 0.70f), &borderBrush);
-    rt->CreateSolidColorBrush(D2D1::ColorF(249.0f / 255.0f, 213.0f / 255.0f, 152.0f / 255.0f, 0.90f), &barBrush);
-    rt->CreateSolidColorBrush(D2D1::ColorF(246.0f / 255.0f, 240.0f / 255.0f, 240.0f / 255.0f, 0.95f), &textBrush);
-    rt->CreateSolidColorBrush(D2D1::ColorF(35.0f / 255.0f, 32.0f / 255.0f, 29.0f / 255.0f, 0.90f), &btnBgBrush);
-    rt->CreateSolidColorBrush(D2D1::ColorF(203.0f / 255.0f, 168.0f / 255.0f, 114.0f / 255.0f, 0.90f), &btnBorderBrush);
+    const auto bgBrush = CrimsonColorRGBA{24,22,21,217};
+    const auto borderBrush = ctx->focused ? CrimsonColorRGBA{249,213,152,242}
+                                           : CrimsonColorRGBA{60,54,48,179};
+    const auto barBrush = CrimsonColorRGBA{249,213,152,230};
+    const auto textBrush = CrimsonColorRGBA{246,240,240,242};
+    const auto btnBgBrush = CrimsonColorRGBA{35,32,29,230};
+    const auto btnBorderBrush = CrimsonColorRGBA{203,168,114,230};
 
-    if (bgBrush) {
-        rt->FillRoundedRectangle(D2D1::RoundedRect(bounds, 3.0f, 3.0f), bgBrush);
+    {
+        canvas.Rect(bounds, bgBrush, 3.0f);
     }
-    if (borderBrush) {
-        rt->DrawRoundedRectangle(D2D1::RoundedRect(bounds, 3.0f, 3.0f), borderBrush, ctx->focused ? 1.5f : 1.0f);
+    {
+        canvas.Rect(bounds, borderBrush, 3.0f, ctx->focused ? 1.5f : 1.0f);
     }
 
     // 绘制标题与模式指示文本
     // Draw title and mode indicator text
-    if (textBrush && ctx->dwrite_factory) {
-        auto* dwrite = static_cast<IDWriteFactory*>(ctx->dwrite_factory);
-        IDWriteTextFormat* tf = nullptr;
-        if (SUCCEEDED(dwrite->CreateTextFormat(L"Microsoft YaHei UI", nullptr, DWRITE_FONT_WEIGHT_SEMI_BOLD,
-                                               DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 14.0f, L"", &tf))) {
-            const wchar_t* modeNames[] = { L"正弦波 / Sine", L"方波 / Square", L"三角波 / Triangle", L"动态频谱 / Spectrum" };
+    {
+        {
+            const wchar_t* modeNames[] = { L"正弦波 & Sine", L"方波 & Square", L"三角波 & Triangle", L"动态频谱 & Spectrum" };
             wchar_t titleBuf[128]{};
             swprintf_s(titleBuf, L"自绘波形条目 [%s | %.0f Hz]", modeNames[g_custom_page_mode % 4], g_custom_page_freq);
-            rt->DrawTextW(titleBuf, static_cast<UINT32>(wcslen(titleBuf)), tf,
-                          D2D1::RectF(bounds.left + 20.0f, bounds.top + 8.0f, bounds.right - 260.0f, bounds.top + 28.0f), textBrush);
-            tf->Release();
+            canvas.Label(titleBuf, SampleBounds{bounds.left + 20.0f, bounds.top + 8.0f, bounds.right - 260.0f, bounds.top + 28.0f}, textBrush, 14);
         }
     }
 
     // 绘制动态频谱或波形图元
     // Draw dynamic spectrum bars or waveform primitives
-    if (barBrush) {
+    {
         const float barStartY = bounds.top + 34.0f;
         const float barMaxH = std::max(10.0f, (bounds.bottom - bounds.top) - 44.0f);
         const float startX = bounds.left + 20.0f;
@@ -1548,37 +1499,25 @@ void SampleCustomRowRender(const char*, const char*, const CrimsonCustomRenderCo
             }
             const float bh = barMaxH * std::clamp(hNorm, 0.08f, 1.0f);
             const float bx = startX + static_cast<float>(i) * (barW + barGap);
-            const D2D1_RECT_F barRect = D2D1::RectF(bx, barStartY + (barMaxH - bh), bx + barW, barStartY + barMaxH);
-            rt->FillRectangle(barRect, barBrush);
+            const SampleBounds barRect = SampleBounds(bx, barStartY + (barMaxH - bh), bx + barW, barStartY + barMaxH);
+            canvas.Rect(barRect, barBrush);
         }
     }
 
     // 在右侧绘制原生风格操作按钮：打开三级自绘页面
     // Draw native-style action button on the right side: open third-level custom page
-    const D2D1_RECT_F btnRect = D2D1::RectF(bounds.right - 230.0f, bounds.top + 16.0f, bounds.right - 20.0f, bounds.bottom - 16.0f);
-    if (btnBgBrush && btnBorderBrush) {
-        rt->FillRoundedRectangle(D2D1::RoundedRect(btnRect, 3.0f, 3.0f), btnBgBrush);
-        rt->DrawRoundedRectangle(D2D1::RoundedRect(btnRect, 3.0f, 3.0f), btnBorderBrush, 1.2f);
+    const SampleBounds btnRect = SampleBounds{bounds.right - 230.0f, bounds.top + 16.0f, bounds.right - 20.0f, bounds.bottom - 16.0f};
+    {
+        canvas.Rect(btnRect, btnBgBrush, 3.0f);
+        canvas.Rect(btnRect, btnBorderBrush, 3.0f, 1.2f);
     }
-    if (textBrush && ctx->dwrite_factory) {
-        auto* dwrite = static_cast<IDWriteFactory*>(ctx->dwrite_factory);
-        IDWriteTextFormat* tfBtn = nullptr;
-        if (SUCCEEDED(dwrite->CreateTextFormat(L"Microsoft YaHei UI", nullptr, DWRITE_FONT_WEIGHT_NORMAL,
-                                               DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 13.0f, L"", &tfBtn))) {
-            tfBtn->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-            tfBtn->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-            const wchar_t* btnLabel = L"打开三级页面 [点击/Enter]";
-            rt->DrawTextW(btnLabel, static_cast<UINT32>(wcslen(btnLabel)), tfBtn, btnRect, textBrush);
-            tfBtn->Release();
+    {
+        {
+            const wchar_t* btnLabel = L"打开三级页面 [点击 & Enter]";
+            canvas.Label(btnLabel, btnRect, textBrush, 13, 1);
         }
     }
-
-    if (bgBrush) bgBrush->Release();
-    if (borderBrush) borderBrush->Release();
-    if (barBrush) barBrush->Release();
-    if (textBrush) textBrush->Release();
-    if (btnBgBrush) btnBgBrush->Release();
-    if (btnBorderBrush) btnBorderBrush->Release();
+    g_client.Submit(canvas.batch);
 }
 
 // 自绘行输入分发回调：全面支持键盘/手柄左右调频、确认切模与鼠标点击直达三级自绘页面
@@ -1627,74 +1566,45 @@ int SampleCustomRowInput(const char*, const char*, const CrimsonCustomInputEvent
     return 0;
 }
 
-// 游戏画面叠加层绘制回调：演示 Direct2D 原生图元绘制、游戏字体渲染与 HDR 颜色模式适配
-// Game screen overlay render callback: demonstrates Direct2D primitive drawing, game font text and HDR color mode adaptation
+// 游戏画面叠加层绘制回调：演示 SDK 图元绘制、游戏字体渲染与 HDR 颜色模式适配
+// Game screen overlay render callback: demonstrates SDK commands primitive drawing, game font text and HDR color mode adaptation
 void SampleOverlayRender(const char*, const CrimsonOverlayRenderContext* ctx, void*) {
     ++g_overlay_render_count;
-    if (!ctx || !ctx->d2d1_render_target || !g_route_enabled) return;
+    if (!ctx || !g_route_enabled) return;
+    // [GameCSS] itemlist.css:40 .list-item-hover-bg 沿用示例图层的底色和边框。
+    // [GameCSS] itemlist.css:40 .list-item-hover-bg retains the sample layer backdrop and border.
+    static thread_local crimson::DrawList card;
+    card.Clear();
+    card.Rect({50,50}, {440,215}, {{12,11,10,217}}, 4);
+    card.Rect({50,50}, {440,215}, {{203,168,114,230},1.5f}, 4);
+    card.Line({65,180}, {425,180}, {{203,168,114,230},2});
+    // [GameCSS] cdcommon_font.css:12 底部渐隐带由双色渐变命令一次画完，不需要 Direct2D 画刷。
+    // [GameCSS] cdcommon_font.css:12 the bottom fade band is one two-stop gradient command, with no Direct2D brush.
+    card.Gradient({50,215}, {440,247}, {203,168,114,150}, {203,168,114,0}, true);
+    // [GameCSS] cdcommon_font.css:19 .font-text-sub-white 使用宿主的游戏字体选择。仅显式选择系统字体时设置字体族。
+    // [GameCSS] cdcommon_font.css:19 .font-text-sub-white follows the host game font policy. Supply a family only for an explicit system choice.
+    const auto routeFont = GetRouteFont();
+    const wchar_t* font = routeFont.family.empty() ? nullptr : routeFont.family.c_str();
+    const CrimsonColorRGBA gold{237, 201, 125, 255}, white{242, 242, 242, 255};
+    const CrimsonColorRGBA green{115, 217, 115, 255}, grey{180, 180, 180, 255};
+    const CrimsonDrawTextParams heading{18.f, &gold, 1, 0, 1, font};
+    const CrimsonDrawTextParams mode{15.f, &white, 1, 0, 1, font};
+    const CrimsonDrawTextParams whitePoint{14.f, &green, 1, 0, 1, font};
+    const CrimsonDrawTextParams fontName{13.f, &grey, 0, 0, 0, font};
 
-    auto dc = static_cast<ID2D1RenderTarget*>(ctx->d2d1_render_target);
+    const char* hdrDesc = "Color space SDR sRGB";
+    if (ctx->hdr_mode == 1) hdrDesc = "Color space HDR scRGB";
+    else if (ctx->hdr_mode == 2) hdrDesc = "Color space HDR10 PQ";
+    char nits[64]{};
+    std::snprintf(nits, sizeof(nits), "Paper white %.0f nits & Style %d", ctx->paper_white_nits, g_route_style);
+    const std::string fontLabel = routeFont.family.empty()
+        ? "Font follows the game language" : "Font " + routeFont.name;
 
-    // [GameCSS] itemlist.css:40 .list-item-hover-bg 半透明底板与金边
-    // [GameCSS] itemlist.css:40 .list-item-hover-bg semi-transparent backplate with gold border
-    ID2D1SolidColorBrush* bgBrush = nullptr;
-    ID2D1SolidColorBrush* borderBrush = nullptr;
-    if (SUCCEEDED(dc->CreateSolidColorBrush(D2D1::ColorF(0x0c0b0a, 0.85f), &bgBrush)) && bgBrush &&
-        SUCCEEDED(dc->CreateSolidColorBrush(D2D1::ColorF(0xcba872, 0.90f), &borderBrush)) && borderBrush) {
-
-        D2D1_ROUNDED_RECT cardRect{ D2D1::RectF(50.0f, 50.0f, 440.0f, 215.0f), 4.0f, 4.0f };
-        dc->FillRoundedRectangle(cardRect, bgBrush);
-        dc->DrawRoundedRectangle(cardRect, borderBrush, 1.5f);
-
-        // 使用宿主导出的原生文字函数在叠加层上绘制文字（带原生 2px 阴影）
-        // Render text on the overlay using host-exported native text functions (with native 2px shadow)
-        CrimsonColorRGBA gold{ 237, 201, 125, 255 };
-        CrimsonColorRGBA white{ 242, 242, 242, 255 };
-        CrimsonColorRGBA green{ 115, 217, 115, 255 };
-
-        // [GameCSS] cdcommon_font.css:19 .font-text-sub-white font-family: Basefont；自动与游戏选项使用宿主字体，系统选项传入所选字体族。
-        // [GameCSS] cdcommon_font.css:19 .font-text-sub-white font-family: Basefont; Auto and Game use the host font, while system choices supply the selected family.
-        const auto routeFont = GetRouteFont();
-        const wchar_t* customFont = routeFont.family.empty() ? nullptr : routeFont.family.c_str();
-        CrimsonDrawTextParams textStyle{18.0f, &gold, 1, 0, 1, customFont};
-        g_client.DrawText(ctx->d2d1_render_target, "[Sample Nav Mod] Route Overlay Active", 65.0f, 60.0f, 360.0f, 26.0f, &textStyle);
-
-        // 显示 HDR 颜色模式信息（0=SDR, 1=scRGB, 2=HDR10 PQ）
-        // Display HDR color mode information (0=SDR, 1=scRGB, 2=HDR10 PQ)
-        const char* hdrDesc = "Color Space: SDR sRGB (Standard)";
-        if (ctx->hdr_mode == 1) {
-            hdrDesc = "Color Space: HDR scRGB (FP16 Linear)";
-        } else if (ctx->hdr_mode == 2) {
-            hdrDesc = "Color Space: HDR10 PQ (10-bit UNORM)";
-        }
-        textStyle.font_size = 15.0f; textStyle.color = &white;
-        g_client.DrawText(ctx->d2d1_render_target, hdrDesc, 65.0f, 92.0f, 360.0f, 22.0f, &textStyle);
-
-        char nitsBuf[64];
-        std::snprintf(nitsBuf, sizeof(nitsBuf), "Paper White: %.0f nits | Style: %d", ctx->paper_white_nits, g_route_style);
-        textStyle.font_size = 14.0f; textStyle.color = &green;
-        g_client.DrawText(ctx->d2d1_render_target, nitsBuf, 65.0f, 120.0f, 360.0f, 22.0f, &textStyle);
-
-        // 演示通过扩展参数绘制无阴影原生文字（shadowed = 0）
-        // Demonstrate native font text rendering with shadow disabled via extended parameters (shadowed = 0)
-        CrimsonColorRGBA grey{ 180, 180, 180, 255 };
-        CrimsonDrawTextParams noShadowParams{};
-        noShadowParams.font_size = 13.0f;
-        noShadowParams.color = &grey;
-        noShadowParams.shadowed = 0; // 关闭阴影
-        // Turn off shadow
-        noShadowParams.text_alignment = 0; // 左对齐
-        // Left alignment
-        noShadowParams.custom_font_family = customFont;
-        const std::string fontLabel = "Font: " + routeFont.name + " (Shadow Disabled)";
-        g_client.DrawText(ctx->d2d1_render_target, fontLabel.c_str(), 65.0f, 148.0f, 360.0f, 20.0f, &noShadowParams);
-
-        // 绘制高亮路径示意线（验证 D2D 矢量图元在 HDR 全屏合成管线下的正确合成）
-        // Draw highlighted route line (verifies correct compositing of D2D vector primitives under HDR fullscreen pipeline)
-        dc->DrawLine(D2D1::Point2F(65.0f, 180.0f), D2D1::Point2F(425.0f, 180.0f), borderBrush, 2.0f);
-    }
-    if (bgBrush) bgBrush->Release();
-    if (borderBrush) borderBrush->Release();
+    card.Text({65,60}, {425,86}, "Route overlay active", &heading);
+    card.Text({65,92}, {425,114}, hdrDesc, &mode);
+    card.Text({65,120}, {425,142}, nits, &whitePoint);
+    card.Text({65,148}, {425,168}, fontLabel.c_str(), &fontName);
+    if (!g_client.Submit(card)) card.Clear();
 }
 
 // 导出回调：按钮点击计数并刷新动态标题，或打开第三层完全自绘页面，或彻底变形设置项
@@ -1904,20 +1814,27 @@ DWORD WINAPI RegisterWorker(void*) {
             g_mod.SetItemRadial("tab_general", "General.Preset", CRIMSON_RADIAL_ONLY);
             static constexpr float kFrameSamples[] = { 16.2f, 16.6f, 15.8f, 17.1f, 16.4f, 15.9f, 16.5f, 16.3f, 16.0f, 16.8f, 16.1f, 16.4f };
             static constexpr float kCpuSamples[] = { 4.1f, 4.4f, 3.9f, 4.8f, 4.2f, 3.8f, 4.3f, 4.0f, 3.9f, 4.5f, 4.1f, 4.2f };
+            static constexpr float kGpuSamples[] = {9.2f, 9.5f, 10.1f, 9.8f, 10.6f, 11.0f, 10.4f, 9.3f, 9.9f, 10.2f, 9.6f, 9.8f};
+            static constexpr float kUiSamples[] = {.18f, .24f, .19f, .21f, .42f, .31f, .28f, .23f, .29f, .26f, .17f, .19f};
             const CrimsonChartSeries chartSeries[]{
                 { "Frame", kFrameSamples, static_cast<uint32_t>(std::size(kFrameSamples)), 32u, {249, 213, 152, 255}, 0u },
+                { "GPU", kGpuSamples, static_cast<uint32_t>(std::size(kGpuSamples)), 32u, {}, 0u },
+                { "UI", kUiSamples, static_cast<uint32_t>(std::size(kUiSamples)), 32u, {}, 0u },
                 { "CPU",   kCpuSamples,   static_cast<uint32_t>(std::size(kCpuSamples)),   32u, {130, 198, 255, 255}, 0u },
             };
             CrimsonChart demoChart{};
             demoChart.struct_size = sizeof(demoChart);
             demoChart.kind = CRIMSON_CHART_LINE;
-            demoChart.flags = CRIMSON_CHART_FIXED_Y_MIN;
+            demoChart.flags = CRIMSON_CHART_FIXED_Y_MIN | CRIMSON_CHART_SPLIT_SERIES;
             demoChart.height_rows = 3u;
             demoChart.y_min = 0.0f;
             demoChart.value_format = "%.1f ms";
             demoChart.series = chartSeries;
             demoChart.series_count = static_cast<uint32_t>(std::size(chartSeries));
-            g_mod.SetItemChart("tab_general", "General.PerfChart", &demoChart);
+            if (!g_mod.SetItemChart("tab_general", "General.PerfChart", &demoChart)) {
+                demoChart.flags = CRIMSON_CHART_FIXED_Y_MIN;
+                g_mod.SetItemChart("tab_general", "General.PerfChart", &demoChart);
+            }
             CrimsonOverlayLayer layer{CRIMSON_OVERLAY_ALL, "Route Overlay", &SampleOverlayRender, nullptr, 10, g_route_enabled};
             g_mod.SetOverlay("sample_route_overlay", &layer);
             // 关联设置项后自动使用当前值，菜单改键无需模组再次注册或轮询。

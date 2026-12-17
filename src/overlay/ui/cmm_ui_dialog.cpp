@@ -32,12 +32,12 @@ void UiController::SetDialogBlocking(bool blocking) {
     }
 }
 
-void UiController::RenderDialog(ID2D1RenderTarget* dc, float width, float height, const std::string& language) {
+void UiController::RenderDialog(gfx::Surface* dc, float width, float height, const std::string& language) {
     auto request = ModRegistry::Instance().GetActiveDialog();
     if ((!request && !HasDialogVisual()) || !dc || width <= 0 || height <= 0) return;
     (void)FontLoader::Instance().IsReady();
     SetDialogBlocking(true);
-    m_theme.EnsureResources(dc, m_dwriteFactory, m_selfModule, language);
+    m_theme.EnsureResources(dc, m_selfModule, language);
     if (m_dialogModel.multilineModal.active || (!HasDialogVisual() && request &&
         (request->style == DialogStyle::Input || request->style == DialogStyle::MultilineInput))) {
         RenderInputDialog(dc, width, height, language, request);
@@ -80,9 +80,8 @@ void UiController::RenderDialog(ID2D1RenderTarget* dc, float width, float height
         // 模组图片在提交时已转换为预乘 BGRA，这里只在弹窗开始时上传一次。
         // The mod image arrives as premultiplied BGRA and is uploaded once when the popup starts.
         if (knowledgeStyleRequest && request->image_pixels && request->image_width && request->image_height) {
-            const auto props = D2D1::BitmapProperties(D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
-            if (FAILED(dc->CreateBitmap(D2D1::SizeU(request->image_width, request->image_height),
-                request->image_pixels->data(), request->image_width * 4u, props, &m_dialogImage))) m_dialogImage = nullptr;
+            if (!dc->CreateBitmap(request->image_width, request->image_height, request->image_pixels->data(),
+                request->image_width * 4u, &m_dialogImage)) m_dialogImage = nullptr;
         }
     }
     auto actions = input.ConsumePendingActions();
@@ -142,7 +141,7 @@ void UiController::RenderDialog(ID2D1RenderTarget* dc, float width, float height
             previous != modal.selectedButton || mouse.wheelDelta != 0 || (mouse.leftClicked && !state.hovered), now)) choice = i;
     }
     RenderContext ctx{};
-    ctx.dc = dc; ctx.dwrite = m_dwriteFactory; ctx.theme = &m_theme; ctx.model = &m_dialogModel;
+    ctx.dc = dc; ctx.theme = &m_theme; ctx.model = &m_dialogModel;
     ctx.viewport = vp; ctx.device = device; ctx.langCode = language; ctx.frameTick = now;
     if (!m_dialogExitStarted) m_dialogMouse=mouse;
     ctx.mouseX = m_dialogMouse.x; ctx.mouseY = m_dialogMouse.y; ctx.mouseValid = m_dialogMouse.valid; ctx.forceShowCursor = config.force_gamepad_ui;
@@ -151,17 +150,18 @@ void UiController::RenderDialog(ID2D1RenderTarget* dc, float width, float height
     // [GameCSS] keyguide.css:317,327-329: standalone dialogs reuse menu hover timing and freeze the current reveal during exit.
     ctx.modalBtnAlpha=Widgets::UpdateKeyguideHighlight(Widgets::ModalKeyguideHighlightIndex(modal,m_dialogMouse),
         m_dialogExitStarted ? m_dialogExitStarted : now,m_dialogModel.animLastModalBtn,m_dialogModel.modalBtnAnimTick);
-    D2D1_MATRIX_3X2_F previousTransform;
-    dc->GetTransform(&previousTransform);
-    dc->SetTransform(D2D1::Matrix3x2F::Scale(vp.scale, vp.scale) * D2D1::Matrix3x2F::Translation(vp.originX, vp.originY));
+    const gfx::Matrix previousTransform = dc->GetTransform();
+    dc->SetTransform(gfx::Matrix::Scale(vp.scale, vp.scale) * gfx::Matrix::Translation(vp.originX, vp.originY));
     // [GameCSS] cdcommon.css:28 .npc-menu-modal-dimmed；[GameHTML] modalmessage.thtml:18-60：复用原生遮罩、材质、标题和按键组。
     // [GameCSS] cdcommon.css:28 .npc-menu-modal-dimmed; [GameHTML] modalmessage.thtml:18-60: reuse native backdrop, materials, title and buttons.
     const float alpha=m_dialogExitStarted ? ModalOpacity(now,m_dialogExitStarted,true,m_dialogExitAlpha) : ModalOpacity(now,m_dialogStarted,false);
     Widgets::RenderModalBackdrop(ctx, alpha);
     // [GameSeq] cd_seq_ui_modalmessage_disappear.paseq:28-34 ModalMessageWrap _opacity：只在进出动画期间使用一个透明度层。
     // [GameSeq] cd_seq_ui_modalmessage_disappear.paseq:28-34 ModalMessageWrap _opacity: use one opacity layer only during entrance and exit.
-    const D2D1_RECT_F contentBounds = knowledgeStyle ? m_knowledgePanel.panel : modal.panelBounds;
-    if (alpha<1) dc->PushLayer(D2D1::LayerParameters(contentBounds,nullptr,D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,D2D1::Matrix3x2F::Identity(),alpha),nullptr);
+    const gfx::Rect contentBounds = knowledgeStyle ? m_knowledgePanel.panel : modal.panelBounds;
+    // 绘制目标的图层整屏生效，只取不透明度；弹窗内容本身已限定在 contentBounds 内。
+    // The drawing target's layer spans the frame and takes the opacity alone; the dialog content is already inside contentBounds.
+    if (alpha<1) dc->PushLayer(alpha);
     if (knowledgeStyle)
         Widgets::RenderKnowledgePanel(ctx, modal, m_knowledgePanel, m_dialogImage, Utf8ToWide(m_dialogCategory),
             Utf8ToWide(modal.title_utf8), Utf8ToWide(modal.message_utf8));
@@ -187,7 +187,7 @@ void UiController::RenderDialog(ID2D1RenderTarget* dc, float width, float height
     }
 }
 
-void UiController::RenderInputDialog(ID2D1RenderTarget* dc, float width, float height, const std::string& language,
+void UiController::RenderInputDialog(gfx::Surface* dc, float width, float height, const std::string& language,
                                    const std::shared_ptr<const DialogRequest>& request) {
     // 暂借同一编辑器控制器，作用域结束必定归还菜单模型，后台请求始终只访问队列。
     // Borrow the shared editor controller and always restore the menu model at scope exit; worker requests only access the queue.
@@ -268,7 +268,7 @@ void UiController::RenderInputDialog(ID2D1RenderTarget* dc, float width, float h
         if (!opening) ProcessTextEditInput(vp, actions, mouse);
     }
     RenderContext ctx{};
-    ctx.dc = dc; ctx.dwrite = m_dwriteFactory; ctx.theme = &m_theme; ctx.model = &m_model;
+    ctx.dc = dc; ctx.theme = &m_theme; ctx.model = &m_model;
     ctx.viewport = vp; ctx.device = device; ctx.langCode = language; ctx.frameTick = now;
     ctx.frozen = m_dialogExitStarted != 0 || !m_model.isEditingText;
     if (!m_dialogExitStarted) m_dialogMouse = mouse;
@@ -282,15 +282,15 @@ void UiController::RenderInputDialog(ID2D1RenderTarget* dc, float width, float h
     ctx.modalBtnAlpha = Widgets::UpdateKeyguideHighlight(highlighted,
         m_dialogExitStarted ? m_dialogExitStarted : now, m_model.animLastModalBtn, m_model.modalBtnAnimTick);
     ctx.forceShowCursor = config.force_gamepad_ui;
-    D2D1_MATRIX_3X2_F previous{};
-    dc->GetTransform(&previous);
-    dc->SetTransform(D2D1::Matrix3x2F::Scale(vp.scale, vp.scale) * D2D1::Matrix3x2F::Translation(vp.originX, vp.originY));
+    const gfx::Matrix previous = dc->GetTransform();
+    dc->SetTransform(gfx::Matrix::Scale(vp.scale, vp.scale) * gfx::Matrix::Translation(vp.originX, vp.originY));
     // [GameSeq] cd_seq_ui_modalmessage_appear.paseq：沿用消息弹窗淡入淡出，只在过渡时创建一个合成层。
     // [GameSeq] cd_seq_ui_modalmessage_appear.paseq: reuse message fades with one composition layer only during transitions.
     const float alpha = m_dialogExitStarted ? ModalOpacity(now, m_dialogExitStarted, true, m_dialogExitAlpha) : ModalOpacity(now, m_dialogStarted, false);
     Widgets::RenderModalBackdrop(ctx, alpha);
-    if (alpha < 1) dc->PushLayer(D2D1::LayerParameters(D2D1::InfiniteRect(), nullptr, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-        D2D1::Matrix3x2F::Identity(), alpha), nullptr);
+    // 图层整屏生效，只取不透明度。
+    // The layer spans the frame and takes the opacity alone.
+    if (alpha < 1) dc->PushLayer(alpha);
     Widgets::RenderMultilineEditModal(ctx);
     if (m_model.isEditingText) {
         if (m_model.virtualKeyboard.active) Widgets::RenderVirtualKeyboard(ctx);

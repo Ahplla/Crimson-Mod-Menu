@@ -25,9 +25,7 @@ void OpenInspectorPage(crimson::App& app) {
     app.OpenPage(
         "inspector_page",
         [&app](const CrimsonCustomRenderContext& ctx) {
-            app.Client().DrawOverlayText(
-                ctx.d2d1_render_target,
-                "Press Back to return",
+            app.Client().Text("Press Back to return",
                 ctx.left + 24.0f, ctx.top + 24.0f,
                 380.0f, 36.0f);
         },
@@ -91,8 +89,8 @@ int OpenInspectorPageC(const CrimsonModMenuApiV1* api, CrimsonModCustomPageCallb
 
 | CrimsonCustomRenderContext field | Meaning |
 | --- | --- |
-| d2d1_render_target | Borrowed ID2D1RenderTarget pointer for the current draw |
-| dwrite_factory | Borrowed IDWriteFactory pointer |
+| d2d1_render_target | Host render target for this frame, still supplied for measurement and legacy interop. Deprecated for drawing, which goes through commands |
+| dwrite_factory | Host DirectWrite factory, still supplied for measuring text with your own formats |
 | left, top, right, bottom | Available draw region in virtual coordinates |
 | mouse_x, mouse_y | Mouse position in the same coordinate space |
 | focused | Positive when focused |
@@ -100,7 +98,7 @@ int OpenInspectorPageC(const CrimsonModMenuApiV1* api, CrimsonModCustomPageCallb
 | input_device | 0 for keyboard and mouse, 1 for gamepad |
 | lang_code | Active language code |
 
-Derive layout from the provided region each frame. The available region can change when the virtual keyboard opens. Keep drawing inside those bounds and restore any render state your drawing changes.
+Derive layout from the provided region each frame. The available region can change when the virtual keyboard opens. Keep drawing inside those bounds and restore any render state your drawing changes. Submit text, shapes and images with [drawing commands](Overlays.md#submitting-commands) inside the callback, and keep borrowed inputs alive until submission returns.
 
 ## Custom rows
 

@@ -5,20 +5,36 @@ param(
     [ValidateNotNullOrEmpty()]
     [string] $SdkRoot,
     [string] $Generator,
+    [string] $NativeHostBinary,
     [switch] $CheckOnly
 )
 
 $ErrorActionPreference = 'Stop'
 
 $SdkRoot = (Resolve-Path -LiteralPath $SdkRoot).ProviderPath
-foreach ($header in 'include\crimson_mod_menu_api.h', 'include\crimson_mod_menu_enable_api.h', 'include\crimson_mod_menu.hpp') {
+foreach ($header in 'include\crimson_mod_menu_api.h', 'include\crimson_mod_menu_api_query.h',
+    'include\crimson_mod_menu_enable_api.h', 'include\crimson_mod_menu_version.h', 'include\crimson_mod_menu.hpp') {
     $path = Join-Path $SdkRoot $header
     if (!(Test-Path -LiteralPath $path -PathType Leaf)) {
-        throw "Missing public CMM header: $path"
+        throw "Missing Crimson Mod Menu SDK header: $path"
     }
 }
+if ($NativeHostBinary) {
+    $binary = (Resolve-Path -LiteralPath $NativeHostBinary).ProviderPath
+    $dumpbin = (Get-Command dumpbin -CommandType Application).Source
+    $imports = & $dumpbin /nologo /imports $binary
+    if ($LASTEXITCODE -ne 0) {
+        throw "Unable to inspect native renderer imports in $binary"
+    }
+    $legacy = $imports | Select-String -Pattern '(?i)\b(d2d1\.dll|dwrite\.dll|D2D1CreateFactory|DWriteCreateFactory|CreateDIBSection|CreateDCRenderTarget)\b'
+    if ($legacy) {
+        $symbols = ($legacy.Matches.Value | Sort-Object -Unique) -join ', '
+        throw "Legacy renderer imports remain in ${binary}. Found $symbols."
+    }
+    Write-Host "No legacy renderer imports found in $binary."
+}
 if ($CheckOnly) {
-    Write-Host "CMM C and C++ entry headers found in $SdkRoot."
+    Write-Host "Crimson Mod Menu SDK headers found in $SdkRoot."
     return
 }
 

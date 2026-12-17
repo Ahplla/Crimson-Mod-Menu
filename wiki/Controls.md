@@ -720,7 +720,7 @@ CrimsonModSettingItem MakeGamepadBindC(const char* current_pad) {
 
 ## CustomRow (14)
 
-Mod-drawn row rendered with Direct2D inside the settings list. Uses custom_height in virtual 1080p pixels. Set focusable to true so the row accepts focus and forwards custom row input events; read-only rows display only. Attach .Chart on a CustomRow to render host-managed telemetry charts, or draw custom artwork in .OnRender.
+Mod-drawn row rendered with drawing commands inside the settings list. Uses custom_height in virtual 1080p pixels. Set focusable to true so the row accepts focus and forwards custom row input events; read-only rows display only. Attach .Chart on a CustomRow to render host-managed telemetry charts, or draw custom artwork in .OnRender.
 
 <!-- sdk-tabs:start -->
 
@@ -729,7 +729,7 @@ Mod-drawn row rendered with Direct2D inside the settings list. Uses custom_heigh
 ```cpp
 void AddCustomRow(crimson::App::SectionBuilder& sec) {
     sec.CustomRow("PreviewBanner", "Custom Canvas", 80.0f, true)
-       .Description("Draws custom Direct2D indicators inside the settings list.")
+       .Description("Draws custom indicators inside the settings list.")
        .OnRender([](const CrimsonCustomRenderContext& ctx) {
            // Draw inside ctx.left, ctx.top, ctx.right, ctx.bottom
            (void)ctx;
@@ -746,7 +746,7 @@ void AddCustomRow(crimson::App::SectionBuilder& sec) {
 ```cpp
 CrimsonModSettingItem MakeCustomRowLegacy() {
     return crimson::CustomRow("PreviewBanner", "Custom Canvas", 80.0f,
-                              "Draws custom Direct2D indicators.", true);
+                              "Draws custom indicators.", true);
 }
 ```
 
@@ -757,7 +757,7 @@ CrimsonModSettingItem MakeCustomRowC(void) {
     CrimsonModSettingItem item = {0};
     item.key = "PreviewBanner";
     item.title = "Custom Canvas";
-    item.description = "Draws custom Direct2D indicators.";
+    item.description = "Draws custom indicators.";
     item.control_type = CRIMSON_CONTROL_CUSTOM_ROW;
     item.constraints.custom_height = 80.0f;
     item.read_only = 0; // Set to 0 for focusable input, 1 for display-only

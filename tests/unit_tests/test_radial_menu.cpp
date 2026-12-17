@@ -955,7 +955,7 @@ int TestRadialMenu() {
         const char* dump = std::getenv("CMM_DUMP_RADIAL");
         if (dump) {
             const char* root = std::getenv("CMM_BENCH_GAME_ROOT");
-            FontLoader::Instance().Initialize(nullptr, dwrite.Get(),
+            FontLoader::Instance().Initialize(nullptr,
                 std::filesystem::path(root ? root : "C:/Program Files (x86)/Steam/steamapps/common/Crimson Desert"));
         }
         UiController controller;

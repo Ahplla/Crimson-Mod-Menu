@@ -2,8 +2,8 @@
 
 #include "ui/cmm_ui_controller.h"
 
-#include <d2d1_1.h>
-#include <dwrite.h>
+#include "rendering/cmm_gfx.h"
+#include "rendering/cmm_gfx.h"
 #include <windows.h>
 
 #include <cstddef>
@@ -22,16 +22,16 @@ public:
     // Singleton accessor
     static OverlayRenderer& Instance();
 
-    // 初始化渲染器（渲染目标、DWrite 工厂、自身模块句柄）
-    // Initialize the renderer (render target, DWrite factory, own module handle)
-    bool Initialize(ID2D1RenderTarget* dc, IDWriteFactory* dwriteFactory, HMODULE selfModule);
+    // 初始化渲染器（自身模块句柄）；绘制目标与字体栈改为每帧由合成层提供。
+    // Initialize the renderer (own module handle); the drawing target and font stack are supplied per frame by the compositor.
+    bool Initialize(HMODULE selfModule);
     // 释放渲染资源
     // Release render resources
     void Release();
 
     // 渲染一帧菜单到指定渲染目标
     // Render one menu frame to the given render target
-    bool RenderFrame(ID2D1RenderTarget* dc, float screenWidth, float screenHeight,
+    bool RenderFrame(gfx::Surface* dc, float screenWidth, float screenHeight,
                      const std::string& currentLanguage);
 
     // 是否处于模组详情页
@@ -55,10 +55,6 @@ public:
     // 查询是否正在播放关闭淡出动画
     // Query whether the close fade-out animation is active
     bool IsClosing() const noexcept { return m_controller.IsClosing(); }
-
-    // 获取 DWrite 工厂实例
-    // Get DWrite factory instance
-    IDWriteFactory* GetDWriteFactory() const noexcept { return m_controller.GetDWriteFactory(); }
 
     ui::UiController& Controller() noexcept { return m_controller; }
 

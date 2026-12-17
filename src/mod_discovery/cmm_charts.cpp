@@ -35,7 +35,7 @@ namespace {
 const auto& Samples(const std::vector<float>& values) { return values; }
 const auto& Samples(const ChartSeriesSnapshot& series) { return series.values; }
 template<class Series>
-ChartRange ComputeChartRangeImpl(const Series& series, std::uint32_t flags, float fixedMin, float fixedMax, bool bars) {
+ChartRange ComputeChartRangeImpl(const Series& series, std::uint32_t flags, float fixedMin, float fixedMax, bool bars, double resolution = 0) {
     const bool hasMin = (flags & CRIMSON_CHART_FIXED_Y_MIN) != 0;
     const bool hasMax = (flags & CRIMSON_CHART_FIXED_Y_MAX) != 0;
     double lo = std::numeric_limits<double>::infinity();
@@ -57,12 +57,22 @@ ChartRange ComputeChartRangeImpl(const Series& series, std::uint32_t flags, floa
     if (span <= 0) {
         // 常量序列：以该值为中心扩展，使水平线位于图表中部。
         // Constant series: expand around the value so the flat line sits in the middle of the chart.
-        const double pad = std::max(std::fabs(lo) * 0.1, 1.0);
+        const double pad = resolution > 0 && lo + resolution > lo ? 2 * resolution : std::max(std::fabs(lo) * 0.1, 1.0);
         lo -= pad; hi += pad;
     } else {
         const double pad = span * 0.08;
         if (!(bars && lo == 0)) lo -= pad;
         if (!(bars && hi == 0)) hi += pad;
+    }
+    // 独立折线和面积图按 1、2、5 的十进制档位向外取整，保留采样边缘的余量。
+    // Round independent line and area bounds outward on a 1, 2, 5 decimal scale, retaining sample padding.
+    if ((flags & CRIMSON_CHART_SPLIT_SERIES) && !bars && !hasMin && !hasMax) {
+        const double target = std::max(resolution, (hi - lo) / 4.0);
+        const double unit = std::pow(10.0, std::floor(std::log10(target)));
+        const double ratio = target / unit;
+        const double step = unit * (ratio <= 1 ? 1 : ratio <= 2 ? 2 : ratio <= 5 ? 5 : 10);
+        lo = std::floor(lo / step) * step;
+        hi = std::ceil(hi / step) * step;
     }
     if (hasMin) lo = fixedMin;
     if (hasMax) hi = fixedMax;
@@ -81,7 +91,22 @@ ChartRange ComputeChartRange(const std::vector<std::vector<float>>& series, std:
     return ComputeChartRangeImpl(series,flags,fixedMin,fixedMax,bars);
 }
 ChartRange ComputeChartRange(const ChartSnapshot& chart) {
-    return ComputeChartRangeImpl(chart.series,chart.flags,chart.y_min,chart.y_max,chart.kind==CRIMSON_CHART_BARS);
+    // 定点数的最小刻度与显示精度一致，避免小幅波动时上下限标签相同。
+    // Match the minimum step to fixed-point precision so small fluctuations retain distinct labels.
+    double resolution = 0;
+    if (chart.flags == CRIMSON_CHART_SPLIT_SERIES && chart.kind != CRIMSON_CHART_BARS) {
+        const auto& fmt = chart.value_format;
+        for (size_t i = 0; i + 1 < fmt.size(); ++i) {
+            if (fmt[i] != '%') continue;
+            if (fmt[i+1] == '%') { ++i; continue; }
+            if (fmt[i+1] == 'f') resolution = 1e-6;
+            if (i+3 < fmt.size() && fmt[i+1] == '.' && fmt[i+2] >= '0' && fmt[i+2] <= '9' && fmt[i+3] == 'f')
+                resolution = std::pow(10.0, '0' - fmt[i+2]);
+            break;
+        }
+    }
+    return ComputeChartRangeImpl(chart.series, chart.flags, chart.y_min, chart.y_max,
+                                 chart.kind == CRIMSON_CHART_BARS, resolution);
 }
 
 std::string FormatChartValue(double value, const std::string& format) {
@@ -127,7 +152,7 @@ std::string ChartStore::Key(const std::string& mod_id, const std::string& tab, c
 
 bool ChartStore::Validate(const CrimsonChart& chart) {
     if (chart.struct_size != sizeof(CrimsonChart) || chart.kind > CRIMSON_CHART_BARS ||
-        (chart.flags & ~static_cast<std::uint32_t>(CRIMSON_CHART_FIXED_Y_MIN | CRIMSON_CHART_FIXED_Y_MAX)) ||
+        (chart.flags & ~static_cast<std::uint32_t>(CRIMSON_CHART_FIXED_Y_MIN | CRIMSON_CHART_FIXED_Y_MAX | CRIMSON_CHART_SPLIT_SERIES)) ||
         chart.height_rows > CRIMSON_CHART_MAX_HEIGHT_ROWS || !chart.series || !chart.series_count ||
         chart.series_count > CRIMSON_CHART_MAX_SERIES || chart.reserved) return false;
     if ((chart.flags & CRIMSON_CHART_FIXED_Y_MIN) && !std::isfinite(chart.y_min)) return false;

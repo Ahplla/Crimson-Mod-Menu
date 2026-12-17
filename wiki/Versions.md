@@ -7,7 +7,7 @@
 | Product version | 1.7.0 | Crimson Mod Menu product identity covered by this edition |
 | API version | 1 | The single function table obtained through CrimsonModMenu_GetApi |
 | Registration ABI version | 1 | Value supplied in CrimsonModRegistration.abi_version |
-| Function table | CrimsonModMenuApiV1 | 128 operations covering public mod features (1032 bytes on Windows x64) |
+| Function table | CrimsonModMenuApiV1 | 132 function slots covering public mod features (1064 bytes on Windows x64) |
 
 These dimensions are separate. A participating mod also has its own mod_version string. Settings, overlays, audio, hotkeys, fonts, charts, Toasts, radial menus, host persistence, managed logging, memory scanning, and multi-mod hooks all share the same unified version 1 table.
 
@@ -38,7 +38,7 @@ Crimson Mod Menu handles shared runtime infrastructure cleanly so you can focus 
 
 The entry point accepts uint32_t api_version, void* out_api and uint32_t out_size, and returns int. Resolve it using CrimsonModMenuGetApiFn. Zero the destination before requesting CRIMSON_MOD_MENU_API_VERSION_1 and sizeof(CrimsonModMenuApiV1).
 
-Success returns 1. api_version is 1 and struct_size reports the number of bytes copied. On Windows x64, the full current table is 1032 bytes. The original 24 operations occupy a 200 byte prefix, which remains accepted. Shorter tables contain complete members from the start of the same table. Capacity from 200 to 1031 bytes must end on an eight byte member boundary. A capacity of at least 1032 bytes receives the current complete table, leaving any additional tail space unchanged.
+Success returns 1. api_version is 1 and struct_size reports the number of bytes copied. On Windows x64, the full current table is 1064 bytes. The original 24 operations occupy a 200 byte prefix, which remains accepted. Shorter tables contain complete members from the start of the same table. Capacity from 200 to 1063 bytes must end on an eight byte member boundary. A capacity of at least 1064 bytes receives the current complete table, leaving any additional tail space unchanged.
 
 An unsupported version, null destination, capacity below 200 bytes or incomplete member boundary returns 0 and leaves the destination unchanged. Use the result only after successful negotiation and validation. Keep all returned pointers valid by keeping the host loaded.
 
@@ -129,10 +129,35 @@ The first 384 bytes contain 47 operations, ending with dismiss_toast. Later capa
 | unregister_mod_owned | 1008 | 1016 | 126 |
 | open_custom_page_owned | 1016 | 1024 | 127 |
 | set_overlay_layer_owned | 1024 | 1032 | 128 |
+| submit_draw_commands | 1032 | 1040 | 129 |
+| draw_editor | 1040 | 1048 | 130 |
+| get_font_info | 1048 | 1056 | 131 |
+| set_draw_layer | 1056 | 1064 | 132 |
+
+The 1032 byte prefix remains valid. Deprecated drawing slots return zero, and the C++ headers forward their deprecated wrappers to the current operations, so a 1.1.0 source still recompiles unchanged. [drawing migration](Overlays.md#compatibility) lists each replacement operation.
 
 The previous 992 byte table remains a valid prefix through report_save_failure, and the 792 byte prefix remains valid through file_import_legacy. Use the returned struct_size and CRIMSON_API_HAS to check each capability before calling it.
 
 The retired frame information query keeps its byte range so every later member offset stays identical. The slot remains callable and always returns 0, so a mod built against an earlier build keeps loading and simply receives no timing.
+
+## Per-version variant map
+
+Each page on the wiki labels its samples with the same three SDK headings. This table records which page documents which variant, so a mod written against another SDK revision can find the matching sample.
+
+| Variant | Applies to | Documented in |
+| --- | --- | --- |
+| Latest C++ SDK (crimson::App, crimson::Setting, crimson::ModRunner) | New C++ mods built with the current headers | [Drawing layers](Overlays.md#registering-a-layer), [Fonts](Fonts.md#host-text-font-changes-and-fallback), [Text](Text.md#text-drawing), [Starter](Examples.md#recommended-starter-three-integration-styles-side-by-side) |
+| Legacy 1.1.0 C++ SDK (crimson::Client, crimson::Mod, crimson::OwnedFont) | An existing 1.1.0 source, recompiled or already built | [Drawing layers](Overlays.md#registering-a-layer), [Fonts](Fonts.md#host-text-font-changes-and-fallback), [Text](Text.md#text-drawing), [Game font ownership](Examples.md#example-6-game-font-ownership) |
+| C API (CrimsonModMenuApiV1 and CRIMSON_API_HAS) | Pure C mods, FFI bindings, and integrations that check each capability | [Drawing layers](Overlays.md#registering-a-layer), [Text](Text.md#text-drawing), [Fonts](Fonts.md#host-text-font-changes-and-fallback), [API index](Reference.md#function-table) |
+| Backend label query | Diagnostic panels on any SDK revision | [Which backend draws my layer](Overlays.md#which-backend-draws-my-layer) |
+| Layer state polling | Worker loops that skip work while a layer is disabled | [Querying layer state](Overlays.md#querying-layer-state) |
+| Borrowed layer state | user_data that stays valid as long as the layer and its callbacks | [Registering a layer](Overlays.md#registering-a-layer) |
+| Owned layer state (CrimsonCallbackLifetime, the set_overlay_layer_owned successor) | user_data with a thread safe retain and release pair | [Lifetime](Overlays.md#lifetime) |
+| Direct2D render target in a render context | A native layer on an older host only. Null on a command layer, and deprecated for new work | [Render callback](Overlays.md#render-callback), [Older text drawing calls](Text.md#older-text-drawing-calls) |
+| Text drawing through draw_text_utf8, draw_text_wide, draw_text_editor | A compiled binary that calls the retired slots | [Older text drawing calls](Text.md#older-text-drawing-calls), [Compatibility](Overlays.md#compatibility) |
+| Game font read through copy_game_font and game_font_revision | A compiled binary or an OwnedFont integration on an older host | [Fonts](Fonts.md#host-text-font-changes-and-fallback), [Borrowed and owned fonts](Fonts.md#borrowed-and-owned-fonts) |
+| Version 1 table prefix of 200 to 1064 bytes | A mod that must run on a host returning a shorter table | [Compatible table prefixes](#compatible-table-prefixes) |
+| Named binary exports | A client that resolved exports instead of the negotiated table | [Entry points](Reference.md#entry-points) |
 
 ## Capability checks
 

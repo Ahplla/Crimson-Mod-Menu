@@ -13,7 +13,7 @@
 #include "../../mod_discovery/cmm_charts.h"
 #include "../../core/cmm_file_browser.h"
 
-#include <d2d1.h>
+#include "rendering/cmm_gfx.h"
 #include <cstdint>
 #include <string>
 #include <unordered_set>
@@ -139,8 +139,8 @@ struct DisplayRow {
     RegisteredItem item;
     // 图标位图只在可见行首次绘制或目标重建后上传；不可变像素随行快照保留。
     // Upload icon bitmaps only on first visible draw or target recreation; immutable pixels stay alive with the row snapshot.
-    mutable Microsoft::WRL::ComPtr<ID2D1Bitmap> icon_bitmap;
-    mutable ID2D1RenderTarget* icon_target = nullptr;
+    mutable Microsoft::WRL::ComPtr<gfx::Bitmap> icon_bitmap;
+    mutable gfx::Surface* icon_target = nullptr;
     mutable std::shared_ptr<const ItemIcon> icon_bitmap_source;
     // 长文本行附加的图表；数据由 ChartStore 持有，推送采样无需重建行快照。
     // Chart attached to a long-text row; ChartStore owns the data, so pushed samples need no row-snapshot rebuild.
@@ -157,13 +157,13 @@ struct DisplayRow {
     // 文本项是否启用多行编辑/展示
     // Whether the text item supports multiline editing/display
     bool           is_multiline_text = false;
-    // 是否已精确计算过真实排版高度（避免每帧重复创建 DirectWrite 布局导致卡顿）
-    // Whether true layout height has been computed (prevents frame hitches from recreating DirectWrite layout every frame)
+    // 是否已精确计算过真实排版高度（避免每帧重复创建排版导致卡顿）
+    // Whether true layout height has been computed (prevents frame hitches from recreating the layout every frame)
     bool           height_computed = false;
     // 长正文缓存排版与编码结果；内容及字体变化时重新测量。
     // Cache long-body layout and decoded text; remeasure when content or fonts change.
     std::wstring long_text;
-    Microsoft::WRL::ComPtr<IDWriteTextLayout> long_layout;
+    Microsoft::WRL::ComPtr<gfx::TextLayoutView> long_layout;
     std::uint64_t long_format_revision = 0;
     float          row_height = 53.0f;
     float presentation_title_height = 0;
@@ -179,17 +179,17 @@ struct DisplayRow {
 
     // 1920x1080 设计坐标系命中区
     // Hit-test rects in the 1920x1080 design coordinate system
-    D2D1_RECT_F    bounds{0, 0, 0, 0};
-    D2D1_RECT_F    controlBounds{0, 0, 0, 0};
-    D2D1_RECT_F    leftArrowBounds{0, 0, 0, 0};
-    D2D1_RECT_F    rightArrowBounds{0, 0, 0, 0};
-    D2D1_RECT_F    sliderTrackBounds{0, 0, 0, 0};
-    D2D1_RECT_F    inlineBtnBounds{0, 0, 0, 0};
+    gfx::Rect    bounds{0, 0, 0, 0};
+    gfx::Rect    controlBounds{0, 0, 0, 0};
+    gfx::Rect    leftArrowBounds{0, 0, 0, 0};
+    gfx::Rect    rightArrowBounds{0, 0, 0, 0};
+    gfx::Rect    sliderTrackBounds{0, 0, 0, 0};
+    gfx::Rect    inlineBtnBounds{0, 0, 0, 0};
     // 排序项控件专用命中区与次序参数
     // Hit-test rects and order parameters specific to ReorderItem controls
-    D2D1_RECT_F    upArrowBounds{0, 0, 0, 0};
-    D2D1_RECT_F    downArrowBounds{0, 0, 0, 0};
-    D2D1_RECT_F    toggleBounds{0, 0, 0, 0};
+    gfx::Rect    upArrowBounds{0, 0, 0, 0};
+    gfx::Rect    downArrowBounds{0, 0, 0, 0};
+    gfx::Rect    toggleBounds{0, 0, 0, 0};
     int            order_index = 0;
     int            order_total = 0;
 
@@ -226,17 +226,17 @@ struct TabItem {
     std::string  tab_key;
     std::string  display_title;
     std::size_t  tab_index = 0;
-    D2D1_RECT_F  bounds{0, 0, 0, 0};
+    gfx::Rect  bounds{0, 0, 0, 0};
 };
 
 // 底部按键提示按钮（图标 + 文本标签 + 对应动作）
 // Bottom keyguide button (icon + text label + bound action)
 struct KeyguideButton {
     AtlasId       iconAtlas = AtlasId::Keyguide01;
-    D2D1_RECT_F   iconSrc{0, 0, 0, 0};
+    gfx::Rect   iconSrc{0, 0, 0, 0};
     std::wstring  label;
     OverlayAction action = OverlayAction::None;
-    D2D1_RECT_F   bounds{0, 0, 0, 0};
+    gfx::Rect   bounds{0, 0, 0, 0};
     // [GameHTML] keyguide.thtml:53-54：背景与顺时针进度位于图标之前。
     // [GameHTML] keyguide.thtml:53-54: the background and clockwise progress precede the icon.
     std::uint64_t holdMs = 0;
@@ -278,7 +278,7 @@ std::string  FormatItemValueText(const RegisteredItem& item);
 std::string  LocalizedLabel(const std::string& lang, const char* zhCn, const char* zhTw, const char* eng);
 // 点是否落在矩形内
 // Whether a point lies inside a rect
-bool         PointInRect(float px, float py, const D2D1_RECT_F& r) noexcept;
+bool         PointInRect(float px, float py, const gfx::Rect& r) noexcept;
 
 // 保存提示弹窗关闭后的去向
 // Where to go after the save prompt closes
@@ -333,7 +333,7 @@ struct VirtualKeyCell {
     float          colSpan = 1;
     std::string    alternateText;
     std::uint32_t candidateIndex = 0;
-    D2D1_RECT_F    bounds{0, 0, 0, 0};
+    gfx::Rect    bounds{0, 0, 0, 0};
 };
 
 // 手柄可用虚拟键盘状态（文本 / 数值 / 十六进制颜色自动切换布局）
@@ -351,8 +351,8 @@ struct VirtualKeyboardState {
     int                         selectedRow = 0;
     int                         selectedCol = 1;
     int                         rowCount = 0;
-    D2D1_RECT_F                 panelBounds{0, 0, 0, 0};
-    D2D1_RECT_F                 previewBounds{0, 0, 0, 0};
+    gfx::Rect                 panelBounds{0, 0, 0, 0};
+    gfx::Rect                 previewBounds{0, 0, 0, 0};
     std::vector<VirtualKeyCell> keys;
 };
 
@@ -390,7 +390,7 @@ enum class VirtualPadButtonId : std::uint8_t {
 struct VirtualPadButton {
     VirtualPadButtonId id = VirtualPadButtonId::A;
     unsigned           padIconBit = 12;
-    D2D1_RECT_F        bounds{0, 0, 0, 0};
+    gfx::Rect        bounds{0, 0, 0, 0};
     short leftX = 0, leftY = 0, rightX = 0, rightY = 0;
 };
 
@@ -398,7 +398,7 @@ struct VirtualPadButton {
 // Virtual gamepad test overlay state
 struct VirtualGamepadState {
     bool                          active = false;
-    D2D1_RECT_F                   panelBounds{0, 0, 0, 0};
+    gfx::Rect                   panelBounds{0, 0, 0, 0};
     std::vector<VirtualPadButton> buttons;
 };
 
@@ -415,7 +415,7 @@ struct ModalActionBar {
     // [GameHTML] keyguide.thtml:50 .keyguide-hover: separate pointer hover from navigation focus so leaving a button clears its highlight.
     bool keyboardFocus = true;
     int pendingChoice = -1;
-    D2D1_RECT_F buttonBounds[3]{};
+    gfx::Rect buttonBounds[3]{};
     std::vector<KeyguideButton> keyguides;
     HoldGesture holds[3]{};
 };
@@ -423,15 +423,15 @@ struct ModalActionBar {
 // [GameHTML] knowledgepanel2.html:386-424 #KnowledgeInfo：知识弹窗的分区几何，图片、标题牌与描述牌各自独立。
 // [GameHTML] knowledgepanel2.html:386-424 #KnowledgeInfo: geometry of the knowledge popup, with separate image, title plaque and description plaque.
 struct KnowledgePanelLayout {
-    D2D1_RECT_F panel{0, 0, 0, 0};
-    D2D1_RECT_F image{0, 0, 0, 0};
+    gfx::Rect panel{0, 0, 0, 0};
+    gfx::Rect image{0, 0, 0, 0};
     // [GameCSS] knowledgepanel2.css:163 .knowledge-info-image-ink-bg left: 45px：水墨底的 330px 方框。
     // [GameCSS] knowledgepanel2.css:163 .knowledge-info-image-ink-bg left: 45px: the 330px ink plate box.
-    D2D1_RECT_F imageBox{0, 0, 0, 0};
-    D2D1_RECT_F category{0, 0, 0, 0};
-    D2D1_RECT_F title{0, 0, 0, 0};
-    D2D1_RECT_F description{0, 0, 0, 0};
-    D2D1_RECT_F descriptionText{0, 0, 0, 0};
+    gfx::Rect imageBox{0, 0, 0, 0};
+    gfx::Rect category{0, 0, 0, 0};
+    gfx::Rect title{0, 0, 0, 0};
+    gfx::Rect description{0, 0, 0, 0};
+    gfx::Rect descriptionText{0, 0, 0, 0};
     // 图片按自身比例居中放进 330px 方框，方框位置由 CSS 固定。
     // The image keeps its own aspect inside a centered 330px box whose position comes from CSS.
     bool hasImage = false;
@@ -444,7 +444,7 @@ struct SavePromptModal : ModalActionBar {
     SavePromptExitTarget exitTarget = SavePromptExitTarget::ReturnToModList;
     // 选中的按钮：0 = Save, 1 = Discard, 2 = Cancel
     // Selected button: 0 = Save, 1 = Discard, 2 = Cancel
-    D2D1_RECT_F          panelBounds{0, 0, 0, 0};
+    gfx::Rect          panelBounds{0, 0, 0, 0};
 };
 
 // 多行文本编辑模态框状态（点击单行 "..." 预览行弹出）
@@ -464,10 +464,10 @@ struct MultilineEditModal {
     KeyguideButton cancelButton;
     bool        active = false;
     std::string title_utf8;
-    D2D1_RECT_F panelBounds{0, 0, 0, 0};
-    D2D1_RECT_F editorBounds{0, 0, 0, 0};
-    D2D1_RECT_F confirmBtnBounds{0, 0, 0, 0};
-    D2D1_RECT_F cancelBtnBounds{0, 0, 0, 0};
+    gfx::Rect panelBounds{0, 0, 0, 0};
+    gfx::Rect editorBounds{0, 0, 0, 0};
+    gfx::Rect confirmBtnBounds{0, 0, 0, 0};
+    gfx::Rect cancelBtnBounds{0, 0, 0, 0};
 };
 
 // 通用确认弹窗目的类型（按钮确认或文件覆盖确认）
@@ -503,7 +503,7 @@ struct ConfirmModalState : ModalActionBar {
     // 待覆盖保存的完整文件路径（FileOverwrite 模式使用）
     // Pending full file path to overwrite (used in FileOverwrite mode)
     std::string         pendingFilePath;
-    D2D1_RECT_F         panelBounds{0, 0, 0, 0};
+    gfx::Rect         panelBounds{0, 0, 0, 0};
 };
 
 // 文件浏览器单条目录/文件项
@@ -513,7 +513,7 @@ struct FileBrowserEntry {
     std::string full_path_utf8;
     bool        is_dir = false;
     bool        is_parent = false;
-    D2D1_RECT_F bounds{0, 0, 0, 0};
+    gfx::Rect bounds{0, 0, 0, 0};
 };
 
 // 游戏设置风格全屏文件浏览 / 文件夹选择 / 文件保存状态（支持平滑滚动与原生可拖拽滚动条）
@@ -537,7 +537,7 @@ struct FileBrowserModal {
     }
     void FilterOptions(const std::string& query);
     std::pair<std::size_t, std::size_t> VisibleRange() const;
-    D2D1_RECT_F EntryBounds(std::size_t index) const;
+    gfx::Rect EntryBounds(std::size_t index) const;
 
     bool fontPicker = false;
     bool allowGameFont = false;
@@ -575,7 +575,7 @@ struct FileBrowserModal {
     ModalActionBar                driveActions;
     std::size_t                   highlightedDrive = 0;
     std::size_t                   driveFirstVisible = 0;
-    std::vector<D2D1_RECT_F>        driveOptionBounds;
+    std::vector<gfx::Rect>        driveOptionBounds;
     std::string                   error_utf8;
     std::vector<FileBrowserEntry> entries;
     std::size_t                   selectedEntry = 0;
@@ -584,19 +584,19 @@ struct FileBrowserModal {
     bool                          isDraggingScrollbar = false;
     float                         scrollbarDragAnchorY = 0.0f;
     float                         scrollbarDragStartOffset = 0.0f;
-    D2D1_RECT_F                   panelBounds{0, 0, 0, 0};
-    D2D1_RECT_F                   driveMenuBounds{0, 0, 0, 0};
-    D2D1_RECT_F                   driveListBounds{0, 0, 0, 0};
-    D2D1_RECT_F                   upBtnBounds{0, 0, 0, 0};
-    D2D1_RECT_F                   pathBounds{0, 0, 0, 0};
-    D2D1_RECT_F                   pathTextBounds{0, 0, 0, 0};
-    D2D1_RECT_F                   listBounds{0, 0, 0, 0};
-    D2D1_RECT_F                   scrollbarTrackBounds{0, 0, 0, 0};
-    D2D1_RECT_F                   scrollbarThumbBounds{0, 0, 0, 0};
-    D2D1_RECT_F                   fileNameBounds{0, 0, 0, 0};
-    D2D1_RECT_F                   fileNameTextBounds{0, 0, 0, 0};
-    D2D1_RECT_F                   confirmBtnBounds{0, 0, 0, 0};
-    D2D1_RECT_F                   cancelBtnBounds{0, 0, 0, 0};
+    gfx::Rect                   panelBounds{0, 0, 0, 0};
+    gfx::Rect                   driveMenuBounds{0, 0, 0, 0};
+    gfx::Rect                   driveListBounds{0, 0, 0, 0};
+    gfx::Rect                   upBtnBounds{0, 0, 0, 0};
+    gfx::Rect                   pathBounds{0, 0, 0, 0};
+    gfx::Rect                   pathTextBounds{0, 0, 0, 0};
+    gfx::Rect                   listBounds{0, 0, 0, 0};
+    gfx::Rect                   scrollbarTrackBounds{0, 0, 0, 0};
+    gfx::Rect                   scrollbarThumbBounds{0, 0, 0, 0};
+    gfx::Rect                   fileNameBounds{0, 0, 0, 0};
+    gfx::Rect                   fileNameTextBounds{0, 0, 0, 0};
+    gfx::Rect                   confirmBtnBounds{0, 0, 0, 0};
+    gfx::Rect                   cancelBtnBounds{0, 0, 0, 0};
 };
 
 // 搜索弹窗单条匹配结果（支持一键跳转到对应模组或对应页签的设置项）
@@ -608,7 +608,7 @@ struct SearchResultEntry {
     std::size_t mod_index = 0;
     std::size_t tab_index = 0;
     std::string item_key;
-    D2D1_RECT_F bounds{0, 0, 0, 0};
+    gfx::Rect bounds{0, 0, 0, 0};
 };
 
 // 居中弹窗式设置搜索状态（替代顶部嵌入栏，彻底避免与页签栏冲突）
@@ -621,12 +621,12 @@ struct SearchBarState {
     std::vector<SearchResultEntry> results;
     std::size_t                    selectedResult = 0;
     float                          scrollOffset = 0.0f;
-    D2D1_RECT_F                    panelBounds{0, 0, 0, 0};
-    D2D1_RECT_F                    barBounds{0, 0, 0, 0};
-    D2D1_RECT_F                    listBounds{0, 0, 0, 0};
+    gfx::Rect                    panelBounds{0, 0, 0, 0};
+    gfx::Rect                    barBounds{0, 0, 0, 0};
+    gfx::Rect                    listBounds{0, 0, 0, 0};
     // [GameCSS] cdcommon.css:86-92 .builtin_editbox：搜索扩展沿用现有内边距；按用户要求去掉清空图标预留，绘制与选区共用文本区域。
     // [GameCSS] cdcommon.css:86-92 .builtin_editbox: the search extension retains its padding; remove clear-icon space as requested and share text bounds with selection.
-    D2D1_RECT_F TextBounds() const { return {barBounds.left+14,barBounds.top+2,barBounds.right-12,barBounds.bottom-2}; }
+    gfx::Rect TextBounds() const { return {barBounds.left+14,barBounds.top+2,barBounds.right-12,barBounds.bottom-2}; }
 };
 
 // UI 状态模型：维护两级导航、行/页签快照、焦点、滚动、展开状态、文本光标/选区与状态提示
@@ -688,7 +688,7 @@ struct UiModel {
     // TSF / IMM32 候选词快照与光标设计坐标（用于游戏风格自绘候选框）
     // TSF / IMM32 candidate snapshot and caret design coordinates (for game-native self-drawn candidate popup)
     ImeCandidateSnapshot            imeCandidates{};
-    mutable std::vector<std::pair<D2D1_RECT_F, std::uint32_t>> imeCandidateHits;
+    mutable std::vector<std::pair<gfx::Rect, std::uint32_t>> imeCandidateHits;
     mutable float                   imeCaretDesignX = 0.0f;
     mutable float                   imeCaretDesignY = 0.0f;
     mutable float                   imeCaretDesignH = 24.0f;
@@ -759,10 +759,10 @@ struct UiModel {
     HoldGesture resetHold;
     std::string holdScope;
     std::size_t tabExitingIndex = SIZE_MAX;
-    D2D1_RECT_F                     prevTabGuideBounds{0, 0, 0, 0};
-    D2D1_RECT_F                     nextTabGuideBounds{0, 0, 0, 0};
-    D2D1_RECT_F                     scrollbarTrackBounds{0, 0, 0, 0};
-    D2D1_RECT_F                     scrollbarThumbBounds{0, 0, 0, 0};
+    gfx::Rect                     prevTabGuideBounds{0, 0, 0, 0};
+    gfx::Rect                     nextTabGuideBounds{0, 0, 0, 0};
+    gfx::Rect                     scrollbarTrackBounds{0, 0, 0, 0};
+    gfx::Rect                     scrollbarThumbBounds{0, 0, 0, 0};
     SavePromptModal                 savePrompt{};
     ConfirmModalState               confirmModal{};
     FileBrowserModal                fileBrowser{};

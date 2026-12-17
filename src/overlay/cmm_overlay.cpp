@@ -1,3 +1,5 @@
+#include "api/cmm_draw_scope.h"
+#include "cmm_frame_work.h"
 #include "cmm_overlay.h"
 
 #include <algorithm>
@@ -382,12 +384,21 @@ bool Overlay::Start(HMODULE selfModule) {
         // Mod key hints only ride the menu's own third-level keyguide bar, so they do not gate rendering here
         // 紧凑性能叠加层始终显示，因此它单独就能让渲染管线保持运转
         // The compact performance overlay is always visible, so it alone keeps the render pipeline running
-        return IsOpen() || IsClosing() || IsRadialVisible() || m_radialHoldPending || m_radialPromptAlpha > 0.001f || ModRegistry::Instance().HasToastWork() || ModRegistry::Instance().HasEnabledOverlayLayers() || ModRegistry::Instance().HasDialogWork() || OverlayRenderer::Instance().Controller().HasDialogVisual() || ui::CompactPerformanceOverlayEnabled();
+        const auto& registry = ModRegistry::Instance();
+        const bool menuWork = IsOpen() || IsClosing() || IsRadialVisible() || m_radialHoldPending ||
+            m_radialPromptAlpha > 0.001f || registry.HasToastWork() || registry.HasDialogWork() ||
+            OverlayRenderer::Instance().Controller().HasDialogVisual();
+        const bool compactHud = ui::CompactPerformanceOverlayEnabled();
+        const bool commandLayers = registry.HasEnabledOverlayLayers();
+        nativeHudOnlyFrame = compactHud && !menuWork && !commandLayers;
+        nativeOnlyFrame = !menuWork && !compactHud && !UsesComposition() &&
+                          !commandLayers && registry.HasPresentLayers();
+        return menuWork || compactHud || nativeOnlyFrame || commandLayers;
     };
 
     // 渲染回调：每帧先清屏为全透明（避免关闭菜单后叠加层仍激活时残留菜单旧帧），再绘制游戏叠加层与菜单 UI
     // Render callback: clear to transparent every frame first (prevents frozen menu frame when overlay layers remain active after closing), then render overlays and menu UI
-    hook::PresentRenderCallback renderCb = [this](ID2D1RenderTarget* dc, float width, float height) -> bool {
+    hook::PresentRenderCallback renderCb = [this](gfx::Surface* dc, float width, float height) -> bool {
         if (!dc) return true;
         // 宿主自身绘制耗时：与模组层并排进诊断，先取整段时钟，收尾时扣掉模组回调占用的时长。
         // Host draw cost: sampled alongside the mod layers, timing the whole callback first and subtracting the mod callbacks at the end.
@@ -398,14 +409,16 @@ bool Overlay::Start(HMODULE selfModule) {
         // 仅轮询后台字体任务完成状态，不阻塞渲染（就绪前先使用系统兜底字体，就绪后自动切换为游戏字体）。
         // Poll the background font task without blocking rendering (use system fallback fonts until ready, then switch automatically).
         (void)FontLoader::Instance().IsReady();
-        dc->SetTransform(D2D1::Matrix3x2F::Identity());
-        dc->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
+        dc->SetTransform(gfx::Matrix::Identity());
+        dc->Clear(gfx::MakeColor(0.0f, 0.0f, 0.0f, 0.0f));
 
         // 渲染已启用的第三方模组游戏画面叠加层
         // Render enabled third-party mod game screen overlay layers
         CrimsonOverlayRenderContext oCtx{};
-        oCtx.d2d1_render_target = dc;
-        oCtx.dwrite_factory = OverlayRenderer::Instance().GetDWriteFactory();
+        // 旧绘制槽位对命令叠加层始终为空指针，绘制统一走公开的绘制命令。
+        // The legacy drawing slots stay null for command overlays; drawing goes through the public draw commands.
+        oCtx.d2d1_render_target = nullptr;
+        oCtx.dwrite_factory = nullptr;
         oCtx.width = width;
         oCtx.height = height;
         oCtx.menu_open = IsOpen() ? 1 : 0;
@@ -417,10 +430,9 @@ bool Overlay::Start(HMODULE selfModule) {
         static thread_local std::wstring s_cachedFontFamily;
         s_cachedFontFamily = FontLoader::Instance().ResolveFontFamilyForLanguage(lang);
         oCtx.font_family_name = s_cachedFontFamily.c_str();
-        // 先解析字体（语言切换会重建字体集），再取集合并在叠加层回调期间持有引用
-        // Resolve first (a language switch rebuilds the collection), then fetch it and hold a reference for the layer callbacks
-        const auto fontCollection = FontLoader::Instance().GetFontCollection();
-        oCtx.font_collection = fontCollection.Get();
+        // DirectWrite 字体集已从加载器移除，旧集合槽位保持空指针；模组按字体族名与字体字节取字体。
+        // The DirectWrite collection is gone from the loader, so the legacy collection slot stays null; mods take the family name and font bytes instead.
+        oCtx.font_collection = nullptr;
         if (measureHost) QueryPerformanceCounter(&modStart);
         ModRegistry::Instance().RenderOverlayLayers(oCtx);
         if (measureHost) QueryPerformanceCounter(&modEnd);
@@ -457,7 +469,7 @@ bool Overlay::Start(HMODULE selfModule) {
         if (m_radialPromptAlpha > 0.001f && !IsRadialVisible() && !IsOpen()) {
             auto& controller = OverlayRenderer::Instance().Controller();
             auto& theme = controller.GetTheme();
-            theme.EnsureResources(dc, OverlayRenderer::Instance().GetDWriteFactory(), m_selfModule, lang);
+            theme.EnsureResources(dc, m_selfModule, lang);
             const auto vp = ui::ComputeViewportMetrics(width, height);
             const auto& input = OverlayInput::Instance();
             const bool pad = input.GetActiveDevice() == InputDevice::Gamepad;
@@ -476,17 +488,12 @@ bool Overlay::Start(HMODULE selfModule) {
             const float right = vp.viewW - 125.0f;
             const float bottom = vp.viewH - 43.0f;
             guide.bounds = {right - w, bottom - 40.0f, right, bottom};
-            dc->SetTransform(D2D1::Matrix3x2F::Scale(vp.scale, vp.scale) *
-                             D2D1::Matrix3x2F::Translation(vp.originX, vp.originY));
+            dc->SetTransform(gfx::Matrix::Scale(vp.scale, vp.scale) *
+                             gfx::Matrix::Translation(vp.originX, vp.originY));
             const bool fading = m_radialPromptAlpha < 0.999f;
-            if (fading) {
-                D2D1_LAYER_PARAMETERS lp{};
-                lp.contentBounds = D2D1::RectF(guide.bounds.left - 8.0f, guide.bounds.top - 10.0f,
-                                               guide.bounds.right + 12.0f, guide.bounds.bottom + 10.0f);
-                lp.maskAntialiasMode = D2D1_ANTIALIAS_MODE_ALIASED;
-                lp.opacity = m_radialPromptAlpha;
-                dc->PushLayer(lp, nullptr);
-            }
+            // 淡出只调整整层不透明度；绘制目标不支持内容包围盒，裁剪沿用当前视口。
+            // The fade only scales whole-layer opacity; the target has no content bounds, so the active clip applies.
+            if (fading) dc->PushLayer(m_radialPromptAlpha);
             ui::RenderContext ctx{};
             ctx.dc = dc;
             ctx.theme = &theme;
@@ -497,7 +504,7 @@ bool Overlay::Start(HMODULE selfModule) {
             ctx.keyguideHoverAlpha = 1.0f;
             ui::Widgets::RenderKeyguideButton(ctx, guide);
             if (fading) dc->PopLayer();
-            dc->SetTransform(D2D1::Matrix3x2F::Identity());
+            dc->SetTransform(gfx::Matrix::Identity());
         }
         // [GameHTML] alertsystemoverview.html:39 ToastMessage：不捕获输入，菜单关闭时也绘制。
         // [GameHTML] alertsystemoverview.html:39 ToastMessage: no input capture, also drawn with the menu closed.
@@ -511,7 +518,16 @@ bool Overlay::Start(HMODULE selfModule) {
         // 紧凑性能叠加层画在最后：它高于模组层、菜单与独立弹窗，任何时候都读得到数字。
         // The compact performance overlay is drawn last so it sits above mod layers, the menu and standalone dialogs and
         // stays readable at all times.
-        ui::RenderCompactPerformanceOverlay(dc, OverlayRenderer::Instance().GetDWriteFactory(), width, height);
+        if (ui::CompactPerformanceOverlayEnabled()) {
+            static const auto drawApi = [] {
+                CrimsonModMenuApiV1 table{};
+                CrimsonModMenu_GetApi(1, &table, sizeof(table));
+                return table;
+            }();
+            dc->SetTransform(gfx::Matrix::Identity());
+            cmm::api::DrawScope scope(dc);
+            ui::RenderCompactPerformanceOverlay(drawApi, width, height);
+        }
 
         // 扣掉模组回调之后的剩余时长才是菜单、轮盘、提示条与独立弹窗自身的开销。
         // What remains after subtracting the mod callbacks is the menu, radial, prompt and standalone dialog cost.

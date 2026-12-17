@@ -1,12 +1,12 @@
 # Safe API Integration
 
-An in process mod shares the game's address space and threads. A stale pointer, invalid ABI call, or teardown race can crash the game. A blocking callback can interrupt frame delivery. Mods built with crimson::App, crimson::Setting, crimson::ModRunner, crimson::OwnedFont, crimson::ManagedFile, crimson::IniDocument, and crimson::ScopedHook inherit automatic lifetime management, callback exception containment, active-callback draining on Stop(), thread-safe value storage, and bounds clamping. Integrations using crimson::Client, crimson::Mod, or CrimsonModMenuApiV1 directly should apply each pattern below explicitly.
+An in process mod shares the game's address space and threads. A stale pointer, invalid ABI call, or teardown race can crash the game. A blocking callback can interrupt frame delivery. Mods built with crimson::App, crimson::Setting, crimson::ModRunner, crimson::ManagedFile, crimson::IniDocument, and crimson::ScopedHook inherit automatic lifetime management, callback exception containment, active-callback draining on Stop(), thread-safe value storage, and bounds clamping. Integrations using crimson::Client, crimson::Mod, or CrimsonModMenuApiV1 directly should apply each pattern below explicitly.
 
 ## Callback data lifetime
 
 Returning pointers to local arrays or temporary strings creates dangling pointers when a callback returns. Copying a raw CrimsonModConfigEntry copies its char pointers without owning the string bytes. Keep query storage alive until consumed, and convert config entries to owned strings before passing them to worker threads.
 
-Page and overlay callbacks run from render snapshots, so a pod that frees callback state the moment a dialog closes, a page switches or a layer is removed still leaves one snapshot holding a stale pointer. open_custom_page_owned and set_overlay_layer_owned solve that with CrimsonCallbackLifetime. The host retains one reference when it accepts the page or layer and releases it after the last snapshot or queued callback that still refers to the state finished. The page exit callback runs once between those two events, and a layer that was removed is skipped by every later frame.
+Page and overlay callbacks run from render snapshots, so a mod that frees callback state the moment a dialog closes, a page switches or a layer is removed still leaves one snapshot holding a stale pointer. open_custom_page_owned and set_draw_layer solve that with CrimsonCallbackLifetime. The host retains one reference when it accepts the page or layer and releases it after the last snapshot or queued callback that still refers to the state finished. The page exit callback runs once between those two events, and a layer that was removed is skipped by every later frame.
 
 Two hazards remain. First, an ownerless integration loses that protection, so keep the state alive on your own until unregister returned. Second, a stop that returns failure means callbacks or hook removals are still finishing, and unloading the module at that point executes freed code. Use the stop result, retry when it reports failure, and unload only after a successful stop. The current App implementation exposes that result as TryStop; Stop remains available when the caller cannot react to a failure.
 
@@ -113,7 +113,7 @@ The host detects callbacks exceeding its configured time limit, keeps calling th
 
 ## Render thread requirements
 
-Create, read, draw, focus, and destroy text editors strictly inside host render callbacks. Never cache a frame's ID2D1RenderTarget beyond the callback that supplied it, and restore modified render target state before returning.
+Create, read, draw, focus, and destroy text editors strictly inside host render callbacks. Submit commands only in the active drawing callback. Keep text, pixel buffers and styles alive until submission returns.
 
 ## Concurrent state
 
@@ -125,7 +125,7 @@ Client::Connect checks ABI version, struct_size, and every function table entry.
 
 ## Persistence & COM ownership
 
-Write updated configuration files to a temporary path in the same folder, verify writes and flush, then atomically replace the destination. Release only owned COM references acquired from copy_game_font (or use crimson::OwnedFont), never borrowed font_collection pointers in render contexts.
+Write updated configuration files to a temporary path in the same folder, verify writes and flush, then atomically replace the destination. FontInfo copies its result. No font object needs releasing.
 
 ## Duplicate side effects
 

@@ -8,6 +8,25 @@ Register the chart's row as an ordinary CRIMSON_CONTROL_LONG_TEXT item. Its titl
 
 When the host supports charts, it draws the chart in place of the description. Charts attached to any other control type are stored but not drawn. When the set call returns false because the host is older, keep the description current with UpdateItem at a modest rate instead.
 
+## Independent plots in one row
+
+Set CRIMSON_CHART_SPLIT_SERIES to give each of up to four series its own plot, label, latest value and automatic range. With both bounds automatic, each line or area panel adds padding around its visible samples and rounds its limits outward using steps of 1, 2 or 5 times a power of ten. For fixed point formats, the smallest step matches the displayed precision. Read the labels on each panel when comparing changes. Explicit bounds apply to every panel. The chart kind and number format are shared. Existing charts retain a shared plot by default. Keep using the same zero based series indices when pushing samples.
+
+```cpp
+bool SetPanels(crimson::Mod& mod, const CrimsonChartSeries (&series)[4]) {
+    CrimsonChart chart{};
+    chart.struct_size = sizeof(chart);
+    chart.kind = CRIMSON_CHART_LINE;
+    chart.flags = CRIMSON_CHART_SPLIT_SERIES;
+    chart.height_rows = 4;
+    chart.series = series;
+    chart.series_count = 4;
+    if (mod.SetItemChart("monitor", "usage", &chart)) return true;
+    chart.flags = 0;
+    return mod.SetItemChart("monitor", "usage", &chart);
+}
+```
+
 ## Configuring & replacing charts
 
 SetItemChart copies the complete description and any initial values before returning, and supplies the mod identity itself. Pass a null chart to remove it. It returns true when accepted and false for invalid arguments, an unregistered mod or the CRIMSON_CHART_MAX_PER_MOD (256) limit. Calling it again replaces the configuration and sample history.
@@ -16,7 +35,7 @@ SetItemChart copies the complete description and any initial values before retur
 | --- | --- |
 | struct_size | sizeof(CrimsonChart) |
 | kind | CRIMSON_CHART_LINE, CRIMSON_CHART_AREA or CRIMSON_CHART_BARS |
-| flags | CRIMSON_CHART_FIXED_Y_MIN and CRIMSON_CHART_FIXED_Y_MAX; an unset bound scales to data |
+| flags | CRIMSON_CHART_FIXED_Y_MIN, CRIMSON_CHART_FIXED_Y_MAX and CRIMSON_CHART_SPLIT_SERIES. Unset bounds scale to data |
 | height_rows | Chart height in standard rows, 1 to CRIMSON_CHART_MAX_HEIGHT_ROWS (8); zero means 3 |
 | y_min, y_max | Fixed bounds, used only with their flag; y_min below y_max when both are fixed |
 | value_format | Empty, or one %f or %g conversion such as %.1f ms |

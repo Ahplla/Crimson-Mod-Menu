@@ -51,7 +51,7 @@ uint32_t DrawTextEditor(CrimsonTextEditorHandle handle, void* target,
     auto field = cmm::ui::FindTextEditor(handle);
     if (!field || !target || width <= 0 || height <= 0) return 0;
     return cmm::OverlayRenderer::Instance().Controller().DrawExternalTextEditor(
-        field, static_cast<ID2D1RenderTarget*>(target), {x, y, x + width, y + height}, style);
+        field, static_cast<gfx::Surface*>(target), {x, y, x + width, y + height}, style);
 }
 
 uint32_t GetTextEditorText(CrimsonTextEditorHandle handle, char* buffer, uint32_t capacity) {

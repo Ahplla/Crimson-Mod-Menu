@@ -628,6 +628,8 @@ struct RegisteredOverlayLayer {
     std::shared_ptr<void> callbackData;
     std::shared_ptr<std::atomic<bool>> callbackActive;
 
+    CrimsonPresentFn present = nullptr;
+
     void CancelCallback() const noexcept {
         if (callbackActive) callbackActive->store(false, std::memory_order_release);
     }
@@ -866,7 +868,7 @@ public:
     // 使用掩码原子新建或更新叠加层，空指针删除。
     // Atomically create or patch an overlay with a field mask; null removes it.
     bool SetOverlayLayer(const std::string& mod_id, const std::string& layer_id, const CrimsonOverlayLayer* layer,
-                         std::shared_ptr<void> callback_data = {});
+                         std::shared_ptr<void> callback_data = {}, CrimsonPresentFn present = nullptr);
     // 注册叠加层
     // Register an overlay layer
     bool RegisterOverlayLayer(const std::string& mod_id, const std::string& layer_id, const std::string& display_name,
@@ -889,6 +891,8 @@ public:
     // 是否存在已启用的叠加层
     // Whether any overlay layer is enabled
     bool HasEnabledOverlayLayers() const;
+    bool HasPresentLayers() const;
+    void RenderPresentLayers(const CrimsonPresentFrame& frame);
     // 渲染所有已启用的叠加层
     // Render all enabled overlay layers
     void RenderOverlayLayers(const CrimsonOverlayRenderContext& ctx);
