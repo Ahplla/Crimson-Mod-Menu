@@ -9,6 +9,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <cstdio>
 #include <cstring>
 #include <vector>
@@ -1018,6 +1019,112 @@ int TestLayerFilterPixels() {
                 return 0;
             });
         if (result != 0) return 1;
+    }
+
+    // ---- 层描述与滤镜值的校验（回归）：struct_size 有界拷贝、非有限值拒绝。
+    // ---- Descriptor and filter-value validation (regression): struct_size-bounded layer copy and
+    // non-finite value refusal.
+    {
+        CrimsonDrawCommand commands[3]{};
+        commands[0].kind = CRIMSON_DRAW_LAYER_BEGIN;
+        commands[0].left = kLayerLeft;
+        commands[0].top = kLayerTop;
+        commands[0].right = kLayerRight;
+        commands[0].bottom = kLayerBottom;
+        commands[1].kind = CRIMSON_DRAW_FILL_RECT;
+        commands[1].left = kSquareLeft;
+        commands[1].top = kSquareTop;
+        commands[1].right = kSquareRight;
+        commands[1].bottom = kSquareBottom;
+        commands[1].color = kWhite;
+        commands[2].kind = CRIMSON_DRAW_LAYER_END;
+
+        // 短层结构：struct_size 只覆盖 bounds，Append 必须有界拷贝（尾部字段清零）而不是越界读。
+        // Short layer struct: struct_size covers only the bounds; Append must copy bounded (tail
+        // zeroed) instead of reading out of bounds.
+        GpuDrawBatch batch;
+        batch.Begin(nullptr);
+        CrimsonLayerEffect layer{};
+        layer.struct_size = offsetof(CrimsonLayerEffect, opacity);
+        layer.left = kLayerLeft;
+        layer.top = kLayerTop;
+        layer.right = kLayerRight;
+        layer.bottom = kLayerBottom;
+        CrimsonDrawPaint paint{};
+        paint.struct_size = sizeof(paint);
+        paint.layer = &layer;
+        commands[0].paint = &paint;
+        CMM_EXPECT_FILTER(batch.Append(commands, 3));
+        CMM_EXPECT_FILTER(batch.LayerOperations().size() == 2);
+        CMM_EXPECT_FILTER(batch.LayerOperations()[0].layer.opacity == 0.0f);
+        CMM_EXPECT_FILTER(batch.LayerOperations()[0].layer.filter_count == 0u);
+
+        // 连 bounds 都覆盖不了的 struct_size 必须拒绝整条命令。
+        // A struct_size too short to cover the bounds must refuse the command.
+        GpuDrawBatch batch2;
+        batch2.Begin(nullptr);
+        CrimsonLayerEffect shortLayer{};
+        shortLayer.struct_size = 8;
+        shortLayer.left = kLayerLeft;
+        paint.layer = &shortLayer;
+        CMM_EXPECT_FILTER(!batch2.Append(commands, 3));
+
+        // NaN 层边界同样拒绝整条命令。
+        // NaN layer bounds refuse the command as well.
+        GpuDrawBatch batch3;
+        batch3.Begin(nullptr);
+        CrimsonLayerEffect nanLayer{};
+        nanLayer.struct_size = sizeof(nanLayer);
+        nanLayer.left = std::numeric_limits<float>::quiet_NaN();
+        nanLayer.top = kLayerTop;
+        nanLayer.right = kLayerRight;
+        nanLayer.bottom = kLayerBottom;
+        nanLayer.opacity = 1.0f;
+        paint.layer = &nanLayer;
+        CMM_EXPECT_FILTER(!batch3.Append(commands, 3));
+
+        // NaN 滤镜字段：链按畸形处理——标记拒绝、按不带滤镜绘制（硬边），两条后端一致。
+        // NaN filter fields: the chain is treated as malformed — flagged rejected and drawn unfiltered
+        // (hard edge), identically on both backends.
+        GpuDrawBatch batch4;
+        batch4.Begin(nullptr);
+        CrimsonLayerFilter nanBlur = Filter(CRIMSON_LAYER_BLUR);
+        nanBlur.radius = std::numeric_limits<float>::quiet_NaN();
+        nanBlur.quality = 0.5f;
+        CMM_EXPECT_FILTER(BuildLayer(batch4, &nanBlur, 1));
+        CMM_EXPECT_FILTER(batch4.LayerOperations()[0].filtersRejected);
+        CMM_EXPECT_FILTER(batch4.LayerOperations()[0].filtersMalformed);
+        CMM_EXPECT_FILTER(batch4.LayerOperations()[0].layer.filter_count == 0u);
+        const int nanResult = RunBoth("nan_radius", batch4, target11, target12,
+            [](const std::vector<std::uint8_t>& pixels, const char* backend) {
+                const auto inside = At(pixels, 32, 32);
+                const auto hardEdge = At(pixels, 15, 32);
+                if (inside.alpha < 250) {
+                    std::fprintf(stderr, "nan_radius/%s: inside alpha %d should stay opaque\n", backend,
+                                 inside.alpha);
+                    return 1;
+                }
+                if (hardEdge.alpha != 0) {
+                    std::fprintf(stderr, "nan_radius/%s: alpha %d one pixel outside the square should be "
+                                         "zero (unfiltered)\n", backend, hardEdge.alpha);
+                    return 1;
+                }
+                std::printf("[nan_radius/%s] inside=%d hardEdge=%d\n", backend, inside.alpha,
+                            hardEdge.alpha);
+                return 0;
+            });
+        if (nanResult != 0) return 1;
+
+        // NaN 颜色矩阵元素同样按畸形链拒绝。
+        // A NaN colour-matrix entry is refused as a malformed chain too.
+        GpuDrawBatch batch5;
+        batch5.Begin(nullptr);
+        CrimsonLayerFilter nanGrade = Filter(CRIMSON_LAYER_COLOR_MATRIX);
+        nanGrade.matrix[3] = std::numeric_limits<float>::quiet_NaN();
+        CMM_EXPECT_FILTER(BuildLayer(batch5, &nanGrade, 1));
+        CMM_EXPECT_FILTER(batch5.LayerOperations()[0].filtersRejected);
+        CMM_EXPECT_FILTER(batch5.LayerOperations()[0].filtersMalformed);
+        CMM_EXPECT_FILTER(batch5.LayerOperations()[0].layer.filter_count == 0u);
     }
 
     std::printf("[PASS] TestLayerFilterPixels\n");

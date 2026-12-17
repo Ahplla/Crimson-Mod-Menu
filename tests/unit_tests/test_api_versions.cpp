@@ -528,6 +528,143 @@ int TestGameFrameDeclaration() {
     return 0;
 }
 
+// 畸形滤镜链在公开提交路上的降级（f5200c1 落地语义）：越界 edge 使整条链作废（filter_count 清零、两条命令照常
+// 送达接收器），合法 edge 原样穿透以证明降级只来自畸形字段，超过 CRIMSON_MAX_LAYER_FILTERS 的数量在读取任何
+// 滤镜之前作废——用单元素数组提交，任何越界读取都会越过借用数组（内存安全断言的伪装形式）。
+// Malformed filter chains degrade on the public submission route (landed f5200c1 semantics): an out-of-range edge
+// drops the whole chain (filter_count zeroed, both commands still delivered to the sink), a valid edge passes
+// through untouched to prove the degrade comes only from the malformed field, and a count past
+// CRIMSON_MAX_LAYER_FILTERS is dropped before any filter is read — submitted with a one-element array, any
+// out-of-bounds read would run past the borrowed array (the memory-safety assertion in disguise).
+// 用例作者：单元测试移植负责人。gfx-api-audit 描述了这三个块并准备了现成文本，但他的报告在本会话中不可见，
+// 因此本函数按 f5200c1 落地实现逐条核对后重写，署名记在移植负责人名下，不冒用他的文本。
+// Authorship: the unit-test porting owner. gfx-api-audit described these three blocks and had ready-to-paste
+// text, but his report was not reachable from this session, so this function was rewritten and verified line by
+// line against the landed f5200c1 implementation; it is credited to the porting owner, not to his text.
+int TestMalformedFilterDegrades() {
+    crimson::Client client;
+    API_EXPECT(client.Connect());
+    crimson::Mod mod(client, "filter_degrade_probe");
+    CrimsonModRegistration registration{};
+    API_EXPECT(mod.Register(registration));
+    auto& api = client.Api();
+
+    // 与 TestGameFrameDeclaration 相同的两命令图层批次：BEGIN 携带 paint->layer，END 收尾。
+    // The same two-command layer batch as TestGameFrameDeclaration: BEGIN carries paint->layer, END closes it.
+    CrimsonDrawCommand commands[2]{};
+    CrimsonDrawPaint paint{};
+    CrimsonLayerEffect effect{};
+    GameFrameLayerCommands(commands, paint, effect);
+    // 不声明游戏画面：任何拒绝都只可能来自滤镜链本身。
+    // No game-frame declaration: any refusal can only come from the filter chain itself.
+    effect.include_game_frame = 0;
+
+    // 接收器在同步调用期间检查命令：降级副本只在提交期间有效，因此所有观察都必须在回调里取值。
+    // The sink inspects the commands during the synchronous call: the degraded copies live only for the
+    // submission, so every observation is taken inside the callback.
+    struct Probe {
+        int calls = 0;
+        uint32_t count = 0;
+        const CrimsonDrawCommand* commands = nullptr;
+        const CrimsonDrawPaint* paint = nullptr;
+        uint32_t filterCount = 0;
+        const CrimsonLayerFilter* filters = nullptr;
+        float left = 0.0f, right = 0.0f, opacity = 0.0f;
+        bool sawBegin = false, sawEnd = false;
+    } probe;
+    const auto sink = cmm::api::DrawSink{&probe, [](void* context, const CrimsonDrawCommand* delivered, uint32_t count) {
+        auto* out = static_cast<Probe*>(context);
+        ++out->calls;
+        out->count = count;
+        out->commands = delivered;
+        for (uint32_t i = 0; i < count; ++i) {
+            if (delivered[i].kind == CRIMSON_DRAW_LAYER_BEGIN) {
+                out->sawBegin = true;
+                out->paint = delivered[i].paint;
+                if (delivered[i].paint && delivered[i].paint->layer) {
+                    out->filterCount = delivered[i].paint->layer->filter_count;
+                    out->filters = delivered[i].paint->layer->filters;
+                    out->left = delivered[i].paint->layer->left;
+                    out->right = delivered[i].paint->layer->right;
+                    out->opacity = delivered[i].paint->layer->opacity;
+                }
+            } else if (delivered[i].kind == CRIMSON_DRAW_LAYER_END) {
+                out->sawEnd = true;
+            }
+        }
+        return true;
+    }};
+
+    CrimsonLayerFilter filter{};
+    filter.struct_size = sizeof(filter);
+    filter.kind = CRIMSON_LAYER_BLUR;
+    filter.radius = 4.0f;
+    filter.quality = 0.5f;
+
+    const cmm::api::GpuDrawScope scope(sink);
+
+    // 块一：越界 edge 降级——整条链作废，filter_count 清零，两条命令照常送达，图层本身保留。
+    // Block one: an out-of-range edge degrades — the whole chain is dropped, filter_count is zeroed, both commands
+    // are still delivered, and the layer itself is preserved.
+    filter.edge = 99; // 越出 [CRIMSON_BLUR_EDGE_CLAMP, CRIMSON_BLUR_EDGE_WRAP]。
+                       // Outside [CRIMSON_BLUR_EDGE_CLAMP, CRIMSON_BLUR_EDGE_WRAP].
+    effect.filter_count = 1;
+    effect.filters = &filter;
+    API_EXPECT(api.submit_draw_commands(commands, 2) != 0);
+    API_EXPECT(probe.calls == 1 && probe.count == 2 && probe.sawBegin && probe.sawEnd);
+    API_EXPECT(probe.filterCount == 0 && probe.filters == nullptr);
+    // 降级只摘掉滤镜链：图层的范围与不透明度原样送达。
+    // The degrade drops only the chain: the layer's bounds and opacity are delivered unchanged.
+    API_EXPECT(probe.left == 0.0f && probe.right == 64.0f && probe.opacity == 1.0f);
+    // 宿主在副本上降级，不改调用方借用的结构；接收器拿到的是副本而非原数组。
+    // The host degrades a copy and never mutates the caller's borrowed structs; the sink received a copy, not the
+    // original array.
+    API_EXPECT(probe.commands != commands && probe.paint != &paint);
+    API_EXPECT(effect.filter_count == 1 && effect.filters == &filter && filter.edge == 99);
+
+    // 块二：合法 edge 原样穿透——接收器拿到原数组、原 paint、原图层与原滤镜数组，证明块一的降级只来自畸形字段。
+    // Block two: a valid edge passes through untouched — the sink receives the original array, paint, layer and
+    // filter array, proving the block-one degrade came only from the malformed field.
+    probe = Probe{};
+    filter.edge = CRIMSON_BLUR_EDGE_MIRROR;
+    API_EXPECT(api.submit_draw_commands(commands, 2) != 0);
+    API_EXPECT(probe.calls == 1 && probe.count == 2 && probe.sawBegin && probe.sawEnd);
+    API_EXPECT(probe.commands == commands && probe.paint == &paint);
+    API_EXPECT(probe.filterCount == 1 && probe.filters == &filter);
+    API_EXPECT(filter.edge == CRIMSON_BLUR_EDGE_MIRROR);
+
+    // 块三：数量超过上限——在读取任何滤镜之前整条链作废。filters 只指向单元素数组，而声明数量为上限加一；
+    // 宿主先把数量与上限比较、再碰 filters 指针，因此调用方声称的数量永远不能让宿主越过借用数组读取
+    // （在 ASAN 或防护页下，任何这样的读取都会立即暴露）。
+    // Block three: a count past the cap — the whole chain is dropped before any filter is read. filters points at a
+    // one-element array while the declared count is the cap plus one; the host compares the count with the cap
+    // before touching the filters pointer, so a caller-claimed count can never walk the host past the borrowed
+    // array (under ASAN or a guard page any such read would show immediately).
+    probe = Probe{};
+    CrimsonLayerFilter lone{};
+    lone.struct_size = sizeof(lone);
+    lone.kind = CRIMSON_LAYER_BLUR;
+    lone.radius = 4.0f;
+    lone.quality = 0.5f;
+    lone.edge = CRIMSON_BLUR_EDGE_MIRROR;
+    effect.filter_count = CRIMSON_MAX_LAYER_FILTERS + 1;
+    effect.filters = &lone;
+    API_EXPECT(api.submit_draw_commands(commands, 2) != 0);
+    API_EXPECT(probe.calls == 1 && probe.count == 2 && probe.sawBegin && probe.sawEnd);
+    API_EXPECT(probe.filterCount == 0 && probe.filters == nullptr);
+    API_EXPECT(effect.filter_count == CRIMSON_MAX_LAYER_FILTERS + 1 && effect.filters == &lone);
+    API_EXPECT(lone.struct_size == sizeof(lone) && lone.edge == CRIMSON_BLUR_EDGE_MIRROR);
+
+    // 降级的那一行日志按设计每进程只写一次（StateLogOnce 是所有调用点共用的函数内静态标志，没有可读的计数），
+    // 因此本用例不断言日志，以上的送达命令断言承载契约。
+    // The degrade log line is written once per process by design (StateLogOnce is a function-local static flag
+    // shared by all call sites, with no readable counter), so this case does not assert the log; the
+    // delivered-command assertions above carry the contract.
+    API_EXPECT(mod.Unregister());
+    std::printf("[PASS] TestMalformedFilterDegrades\n");
+    return 0;
+}
+
 namespace {
 
 using cmm::rendering::GpuDrawBatch;
@@ -921,10 +1058,11 @@ int TestDrawStateRecords() {
 }
 
 int TestApiOperations() {
-    // 公共绘制入口的两个用例在这里串起来：声明拒绝与录制状态覆盖，共享运行器无需改动。
-    // Both public drawing cases chain here — the declaration refusal and the recorded-state coverage — so the
-    // shared runner needs no edit.
+    // 公共绘制入口的三个用例在这里串起来：声明拒绝、畸形滤镜降级与录制状态覆盖，共享运行器无需改动。
+    // Three public drawing cases chain here — the declaration refusal, the malformed-filter degradation and the
+    // recorded-state coverage — so the shared runner needs no edit.
     if (TestGameFrameDeclaration() != 0) return 1;
+    if (TestMalformedFilterDegrades() != 0) return 1;
     if (TestDrawStateRecords() != 0) return 1;
     auto& registry = cmm::ModRegistry::Instance();
     registry.Clear();

@@ -1508,7 +1508,38 @@ bool GpuDrawBatch::Append(const CrimsonDrawCommand* commands, std::uint32_t coun
             LayerOperation operation{};
             operation.kind = CRIMSON_DRAW_LAYER_BEGIN;
             operation.instanceIndex = static_cast<std::uint32_t>(instances_.size());
-            operation.layer = *c.paint->layer;
+            // 按调用方声明的 struct_size 有界拷贝层描述，绝不越过声明大小读取；bounds 必须被覆盖
+            //（布局必需），opacity 等未覆盖字段保持零值。有限性与范围校验与公开路由 ValidLayerBegin
+            // 同口径：非法描述拒绝整条命令，而不是让 NaN 流进裁剪与区域计算。
+            // Bounded copy of the layer descriptor by the caller's declared struct_size — never read
+            // past the declared size; the bounds must be covered (layout requires them) and uncovered
+            // fields such as opacity stay zero. Finiteness and range checks match the public route's
+            // ValidLayerBegin: an invalid descriptor refuses the command instead of letting NaN flow
+            // into clip and region math.
+            const CrimsonLayerEffect& declaredLayer = *c.paint->layer;
+            const std::uint32_t layerStructSize = declaredLayer.struct_size;
+            bool layerInvalid = layerStructSize < offsetof(CrimsonLayerEffect, opacity);
+            if (!layerInvalid) {
+                std::memcpy(&operation.layer, &declaredLayer,
+                            (std::min)(layerStructSize,
+                                       static_cast<std::uint32_t>(sizeof(CrimsonLayerEffect))));
+                layerInvalid = !std::isfinite(operation.layer.left) ||
+                    !std::isfinite(operation.layer.top) || !std::isfinite(operation.layer.right) ||
+                    !std::isfinite(operation.layer.bottom) ||
+                    operation.layer.right <= operation.layer.left ||
+                    operation.layer.bottom <= operation.layer.top ||
+                    !std::isfinite(operation.layer.opacity) || operation.layer.opacity < 0.0f ||
+                    operation.layer.opacity > 1.0f;
+            }
+            if (layerInvalid) {
+                instances_.resize(begin);
+                layerOperations_.resize(operationBegin);
+                layerOperationStack_ = layerStackSnapshot;
+                clipDescriptors_.resize(descriptorCount);
+                clipPathVertices_.resize(pathVertexBegin);
+                clipStates_ = clipSnapshot;
+                return acceptedAll_ = false;
+            }
             if (c.paint && CRIMSON_PAINT_HAS(c.paint, blend_mode))
                 operation.blend = static_cast<BlendMode>(c.paint->blend_mode);
             // 调用点的回退声明随 paint 的位 1 一起到达，记录器据此决定无法过滤时是跳过还是照画。
@@ -1550,6 +1581,24 @@ bool GpuDrawBatch::Append(const CrimsonDrawCommand* commands, std::uint32_t coun
                         if (size <= offsetof(CrimsonLayerFilter, matrix_amount))
                             copy.matrix_amount = 1.f;
                         if (copy.edge < CRIMSON_BLUR_EDGE_CLAMP || copy.edge > CRIMSON_BLUR_EDGE_WRAP) {
+                            malformed = true;
+                            break;
+                        }
+                        // 非有限值（NaN/Inf）会在模糊权重、投影偏移与颜色矩阵里污染整张离屏目标，
+                        // 必须在校验期大声拒绝：与畸形链同一口径——图层按不带滤镜绘制并记录一次，
+                        // 公开提交的命令同样流经 Append，两条路线因此作出同一个决定。
+                        // Non-finite values (NaN/Inf) would poison blur weights, shadow offsets and
+                        // colour matrices across a whole offscreen target, so they are refused loudly at
+                        // validation with the same contract as a malformed chain: the layer draws
+                        // unfiltered with one logged line, and public submissions flow through Append
+                        // too, so both routes decide identically.
+                        bool nonFinite = !std::isfinite(copy.radius) || !std::isfinite(copy.quality) ||
+                            !std::isfinite(copy.offset[0]) || !std::isfinite(copy.offset[1]) ||
+                            !std::isfinite(copy.spread) || !std::isfinite(copy.matrix_amount) ||
+                            !std::isfinite(copy.amount);
+                        for (unsigned m = 0; m < 20 && !nonFinite; ++m)
+                            nonFinite = !std::isfinite(copy.matrix[m]);
+                        if (nonFinite) {
                             malformed = true;
                             break;
                         }
