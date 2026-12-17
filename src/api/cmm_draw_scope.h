@@ -15,17 +15,23 @@ struct DrawSink {
 };
 inline thread_local DrawSink drawSink;
 
+// 绘制状态基线：进入作用域时登记目标，退出时回卷模组没有弹出的裁剪、变换、不透明度与图层。
+// Drawing-state baseline: registers the target on entry and unwinds any clip, transform, opacity or layer a mod
+// left pushed when the scope ends.
+void BeginDrawState(void* target);
+void EndDrawState();
+
 struct GpuDrawScope {
     DrawSink previous = drawSink;
-    explicit GpuDrawScope(DrawSink sink) { drawSink = sink; }
-    ~GpuDrawScope() { drawSink = previous; }
+    explicit GpuDrawScope(DrawSink sink) { drawSink = sink; BeginDrawState(nullptr); }
+    ~GpuDrawScope() { EndDrawState(); drawSink = previous; }
     GpuDrawScope(const GpuDrawScope&) = delete;
     GpuDrawScope& operator=(const GpuDrawScope&) = delete;
 };
 struct DrawScope {
     void* previous = drawTarget;
-    explicit DrawScope(void* target) { drawTarget = target; }
-    ~DrawScope() { drawTarget = previous; }
+    explicit DrawScope(void* target) { drawTarget = target; BeginDrawState(target); }
+    ~DrawScope() { EndDrawState(); drawTarget = previous; }
     DrawScope(const DrawScope&) = delete;
     DrawScope& operator=(const DrawScope&) = delete;
 };

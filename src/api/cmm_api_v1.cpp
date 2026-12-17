@@ -30,7 +30,38 @@
 #include <algorithm>
 #include "audio/cmm_ui_audio.h"
 
+#ifdef CMM_UNIT_TESTS
+namespace cmm::api {
+// 仅单元测试：被拒绝的游戏画面声明次数，以及那一行日志是否已经发出。
+// Unit tests only: how many game-frame declarations were refused, and whether the one log line went out.
+std::atomic<unsigned> gameFrameRefusals{0};
+std::atomic<bool> gameFrameRefusalLogged{false};
+} // namespace cmm::api
+#endif
+
 namespace {
+
+// 游戏画面只在 Present 后端可得：DirectComposition 的任何配置都不把宿主呈现后端绑到游戏交换链上，
+// 因此这里只看后端，不看隔离开关。拒绝时整批返回 0，调用方按声明契约改用兜底内容。
+// The game frame is available on the Present backend only: no DirectComposition configuration binds the
+// host present backend to the game's swap chain, so this reads the backend and never the isolation flag.
+// A refusal returns 0 for the whole batch, and the caller falls back as the declaration contract states.
+bool HostOffersGameFrame() {
+    const auto backend = cmm::Overlay::Instance().GetOverlayBackend();
+    if (backend == CRIMSON_OVERLAY_BACKEND_PRESENT) return true;
+#ifdef CMM_UNIT_TESTS
+    cmm::api::gameFrameRefusals.fetch_add(1, std::memory_order_relaxed);
+#endif
+    static std::atomic_flag logged = ATOMIC_FLAG_INIT;
+    if (!logged.test_and_set(std::memory_order_relaxed)) {
+#ifdef CMM_UNIT_TESTS
+        cmm::api::gameFrameRefusalLogged.store(true, std::memory_order_relaxed);
+#endif
+        cmm::LogInfo("overlay_game_frame_unavailable=1; backend=%d; fallback=caller",
+                     static_cast<int>(backend));
+    }
+    return false;
+}
 
 // C API：注册 Mod，成功返回 1
 // C API: register a mod, returns 1 on success
@@ -435,36 +466,212 @@ bool ValidPathCommand(const CrimsonDrawCommand& c) {
     return true;
 }
 
+// 模组绘制状态：绘制目标上真实压入的层，以及每个变换层对应的父变换快照。
+// Mod drawing state: the layers really pushed on the drawing target plus the parent transform of every
+// transform layer.
+struct ModDrawState {
+    enum class Kind : unsigned char { Clip, Transform, Opacity, Layer };
+    cmm::gfx::Surface* target = nullptr;
+    cmm::gfx::Matrix transform{};
+    std::vector<cmm::gfx::Matrix> parents;
+    std::vector<Kind> kinds;
+};
+thread_local ModDrawState modDrawState;
+
+void StateLogOnce(const char* text) {
+    static std::atomic_flag logged = ATOMIC_FLAG_INIT;
+    if (!logged.test_and_set(std::memory_order_relaxed)) cmm::LogError("%s", text);
+}
+
+void StatePush(ModDrawState::Kind kind) { modDrawState.kinds.push_back(kind); }
+
+int StateLayerDepth() {
+    int depth = 0;
+    for (const auto kind : modDrawState.kinds)
+        if (kind == ModDrawState::Kind::Layer) ++depth;
+    return depth;
+}
+
+// 弹出一层状态；类型决定弹哪个栈，图层一次弹掉裁剪与不透明度两层。
+// Pop one state layer; the kind decides which stack, and a layer pops its clip and opacity together.
+bool StatePop(cmm::gfx::Surface* target) {
+    if (!target || modDrawState.kinds.empty()) return false;
+    const auto kind = modDrawState.kinds.back();
+    modDrawState.kinds.pop_back();
+    if (kind == ModDrawState::Kind::Clip) {
+        target->PopAxisAlignedClip();
+    } else if (kind == ModDrawState::Kind::Opacity) {
+        target->PopLayer();
+    } else if (kind == ModDrawState::Kind::Layer) {
+        target->PopLayer();
+        target->PopAxisAlignedClip();
+    } else if (!modDrawState.parents.empty()) {
+        modDrawState.transform = modDrawState.parents.back();
+        modDrawState.parents.pop_back();
+        target->SetTransform(modDrawState.transform);
+    }
+    return true;
+}
+
+// 图层描述校验：指针、struct_size、滤镜链长度与嵌套深度都在进入绘制前拦下。
+// Layer descriptor validation: pointer, struct_size, filter chain length and nesting depth are all rejected
+// before any drawing happens.
+bool ValidLayerBegin(const CrimsonDrawCommand& c) {
+    if (!c.paint) return false;
+    if (c.paint->struct_size < offsetof(CrimsonDrawPaint, layer) + sizeof(c.paint->layer)) return false;
+    const CrimsonLayerEffect* layer = c.paint->layer;
+    if (!layer) return false;
+    if (layer->struct_size < offsetof(CrimsonLayerEffect, include_game_frame) + sizeof(layer->include_game_frame))
+        return false;
+    if (layer->filter_count > CRIMSON_MAX_LAYER_FILTERS) return false;
+    if (layer->filter_count && !layer->filters) return false;
+    for (uint32_t i = 0; i < layer->filter_count; ++i) {
+        if (layer->filters[i].struct_size < offsetof(CrimsonLayerFilter, kind) + sizeof(layer->filters[i].kind))
+            return false;
+    }
+    if (!std::isfinite(layer->opacity)) return false;
+    // 声明了游戏画面而宿主后端给不出时整批拒绝，调用方据此使用兜底内容。
+    // The layer declares the game frame and this backend cannot provide one: refuse the batch so the
+    // caller falls back to its own content.
+    if (layer->include_game_frame && !HostOffersGameFrame()) return false;
+    return StateLayerDepth() < static_cast<int>(CRIMSON_MAX_LAYER_DEPTH);
+}
+
+// 绘制作用域进入与退出：登记目标并在退出时回卷模组没有弹出的层。
+// Draw scope entry and exit: register the target and unwind any layer a mod left pushed.
+} // namespace
+
+void cmm::api::BeginDrawState(void* target) {
+    modDrawState.kinds.clear();
+    modDrawState.parents.clear();
+    modDrawState.target = static_cast<cmm::gfx::Surface*>(target);
+    modDrawState.transform = modDrawState.target ? modDrawState.target->GetTransform() : cmm::gfx::Matrix{};
+}
+
+void cmm::api::EndDrawState() {
+    auto* target = modDrawState.target;
+    while (target && !modDrawState.kinds.empty()) StatePop(target);
+    modDrawState.kinds.clear();
+    modDrawState.parents.clear();
+    modDrawState.target = nullptr;
+}
+
+namespace {
+
 int SubmitDrawCommands(const CrimsonDrawCommand* commands, uint32_t count) {
     auto* target = static_cast<cmm::gfx::Surface*>(cmm::api::drawTarget);
     const auto sink = cmm::api::drawSink;
     if ((!sink.append && !target) || !commands || !count || count > CRIMSON_DRAW_MAX_COMMANDS) return 0;
     for (uint32_t i = 0; i < count; ++i) {
         const auto& c = commands[i];
-        // 路径类型以点集为几何，包围框允许退化，因此与直线一样不受宽高单调递增约束。
-        // Path kinds take their geometry from the point set and may collapse their box, so like a line they are
-        // exempt from the increasing-width-and-height rule.
-        const bool pathKind = c.kind == CRIMSON_DRAW_PATH_FILL || c.kind == CRIMSON_DRAW_PATH_STROKE;
-        if (c.kind < CRIMSON_DRAW_TEXT_UTF8 || c.kind > CRIMSON_DRAW_PATH_STROKE ||
-            !std::isfinite(c.left) || !std::isfinite(c.top) || !std::isfinite(c.right) || !std::isfinite(c.bottom) ||
-            !std::isfinite(c.stroke_width) || !std::isfinite(c.radius) || c.radius < 0 ||
-            (c.kind != CRIMSON_DRAW_LINE && !pathKind && (c.right <= c.left || c.bottom <= c.top)) ||
-            (c.kind == CRIMSON_DRAW_TEXT_UTF8 && !c.utf8) || (c.kind == CRIMSON_DRAW_TEXT_WIDE && !c.wide)) return 0;
-        if (c.kind == CRIMSON_DRAW_BGRA && (!c.pixels || !c.pixel_width || !c.pixel_height ||
-            c.pixel_width * 4ull > c.stride || uint64_t(c.stride) * c.pixel_height > c.byte_count)) return 0;
-        // 路径命令只在 GPU 实例批次里成立：只有直通目标时拒绝整批，调用方据此回退到直线与填充矩形。
-        // Path commands only exist in the GPU instance batch: reject the whole batch on a direct-target-only host
-        // so the caller can fall back to lines and fill rectangles.
-        if (pathKind && (!sink.append || !ValidPathCommand(c))) return 0;
+        if (c.kind < CRIMSON_DRAW_TEXT_UTF8 || c.kind > CRIMSON_DRAW_KIND_MAX) return 0;
+        if (!std::isfinite(c.left) || !std::isfinite(c.top) || !std::isfinite(c.right) ||
+            !std::isfinite(c.bottom) || !std::isfinite(c.stroke_width) || !std::isfinite(c.radius) ||
+            c.radius < 0.0f) return 0;
+        // 以点集为几何的类型与没有包围框的状态类型不受宽高单调递增约束。
+        // Kinds that take their geometry from a point set, and state kinds without a box, are exempt from the
+        // increasing-width-and-height rule.
+        const bool fromPoints = c.kind == CRIMSON_DRAW_PATH_FILL || c.kind == CRIMSON_DRAW_PATH_STROKE;
+        const bool noBox = fromPoints || c.kind == CRIMSON_DRAW_LINE ||
+            c.kind == CRIMSON_DRAW_STATE_TRANSFORM || c.kind == CRIMSON_DRAW_STATE_OPACITY ||
+            c.kind == CRIMSON_DRAW_STATE_POP || c.kind == CRIMSON_DRAW_LAYER_END ||
+            c.kind == CRIMSON_DRAW_OFFSCREEN_BEGIN || c.kind == CRIMSON_DRAW_OFFSCREEN_END;
+        if (!noBox && (c.right <= c.left || c.bottom <= c.top)) return 0;
+        if ((c.kind == CRIMSON_DRAW_TEXT_UTF8 && !c.utf8) || (c.kind == CRIMSON_DRAW_TEXT_WIDE && !c.wide)) return 0;
+        if (c.kind == CRIMSON_DRAW_BGRA) {
+            if (!c.pixels || !c.pixel_width || !c.pixel_height || c.pixel_width * 4ull > c.stride ||
+                uint64_t(c.stride) * c.pixel_height > c.byte_count) return 0;
+            // 源矩形可以省略；给出时必须落在图内。
+            // The source box may be omitted; when present it must stay inside the image.
+            if (c.source_right > c.source_left || c.source_bottom > c.source_top) {
+                if (c.source_left < 0.0f || c.source_top < 0.0f || c.source_right > float(c.pixel_width) ||
+                    c.source_bottom > float(c.pixel_height)) return 0;
+            }
+        }
+        if (fromPoints && !ValidPathCommand(c)) return 0;
+        if (c.kind == CRIMSON_DRAW_STATE_TRANSFORM) {
+            for (int k = 0; k < 6; ++k)
+                if (!std::isfinite(c.state[k])) return 0;
+        }
+        if (c.kind == CRIMSON_DRAW_STATE_OPACITY && !std::isfinite(c.state[0])) return 0;
+        if (c.kind == CRIMSON_DRAW_EDITOR && !c.editor) return 0;
+        if (c.kind == CRIMSON_DRAW_LAYER_BEGIN && !ValidLayerBegin(c)) return 0;
     }
-    // 路径类型原样转发给 GPU 实例批次，宿主与模组的图元因此落在同一份实例列表里。
-    // Path kinds are forwarded unchanged to the GPU instance batch, so host and mod primitives land in one list.
-    if (sink.append) return sink.append(sink.context, commands, count);
+    // 实例批次能处理裁剪状态 14 与 15，变换、组不透明度、编辑器与图层类型尚在它之外：
+    // 后者整批拒绝并只记录一次，调用方据此回退。
+    // The instance batch handles clip states 14 and 15; transform, group opacity, editor and layer kinds are still
+    // outside it, so those reject the whole batch with one log entry and the caller falls back.
+    if (sink.append) {
+        for (uint32_t i = 0; i < count; ++i) {
+            if (commands[i].kind > CRIMSON_DRAW_STATE_POP) {
+                StateLogOnce("Crimson Mod Menu: transform, opacity, editor and layer commands need a newer host;"
+                             " the batch was rejected, so draw them from a render callback and keep a fallback.");
+                return 0;
+            }
+        }
+        return sink.append(sink.context, commands, count);
+    }
     Microsoft::WRL::ComPtr<cmm::gfx::Brush> brush;
     for (uint32_t i = 0; i < count; ++i) {
         const auto& c = commands[i];
         const auto rect = cmm::gfx::MakeRect(c.left, c.top, c.right, c.bottom);
         const float w = c.right - c.left, h = c.bottom - c.top;
+        const bool fromPoints = c.kind == CRIMSON_DRAW_PATH_FILL || c.kind == CRIMSON_DRAW_PATH_STROKE;
+        // 状态与图层先处理：它们不改颜色，也不需要画刷。
+        // State and layer kinds come first: they change no colour and need no brush.
+        if (c.kind == CRIMSON_DRAW_STATE_CLIP) {
+            target->PushAxisAlignedClip(rect);
+            StatePush(ModDrawState::Kind::Clip);
+            continue;
+        }
+        if (c.kind == CRIMSON_DRAW_STATE_TRANSFORM) {
+            const cmm::gfx::Matrix matrix{c.state[0], c.state[1], c.state[2], c.state[3], c.state[4], c.state[5]};
+            modDrawState.parents.push_back(modDrawState.transform);
+            // 子变换先作用于几何，因此左乘当前变换。
+            // The child transform applies to geometry first, so it multiplies in on the left.
+            modDrawState.transform = matrix * modDrawState.transform;
+            target->SetTransform(modDrawState.transform);
+            StatePush(ModDrawState::Kind::Transform);
+            continue;
+        }
+        if (c.kind == CRIMSON_DRAW_STATE_OPACITY) {
+            target->PushLayer(std::clamp(c.state[0], 0.0f, 1.0f));
+            StatePush(ModDrawState::Kind::Opacity);
+            continue;
+        }
+        if (c.kind == CRIMSON_DRAW_STATE_POP) {
+            StatePop(target);
+            continue;
+        }
+        if (c.kind == CRIMSON_DRAW_LAYER_BEGIN) {
+            const auto& layer = *c.paint->layer;
+            // 滤镜链与游戏画面需要合成器表面；本后端取不到，因此按不带滤镜的方式画：仍然裁剪并压入不透明度。
+            // The filter chain and the game frame need the compositor surface, which this backend cannot reach, so
+            // the layer draws unfiltered: it still clips and pushes its opacity.
+            if (layer.filter_count || layer.include_game_frame) {
+                StateLogOnce("Crimson Mod Menu: layer filters and the game frame are unavailable on this drawing"
+                             " target; the layer was drawn without them.");
+            }
+            target->PushAxisAlignedClip(cmm::gfx::MakeRect(layer.left, layer.top, layer.right, layer.bottom));
+            target->PushLayer(std::clamp(layer.opacity, 0.0f, 1.0f));
+            StatePush(ModDrawState::Kind::Layer);
+            continue;
+        }
+        if (c.kind == CRIMSON_DRAW_LAYER_END) {
+            if (!StatePop(target)) return 0;
+            continue;
+        }
+        if (c.kind == CRIMSON_DRAW_OFFSCREEN_BEGIN || c.kind == CRIMSON_DRAW_OFFSCREEN_END ||
+            c.kind == CRIMSON_DRAW_SURFACE_REGION) {
+            StateLogOnce("Crimson Mod Menu: named offscreen surfaces need the instance batch; the batch was"
+                         " rejected. Use the layer commands on this drawing target instead.");
+            return 0;
+        }
+        if (c.kind == CRIMSON_DRAW_EDITOR) {
+            const uint32_t drawn = cmm::ui::DrawTextEditor(c.editor, target, c.left, c.top, w, h, c.editor_style);
+            if (!drawn) return 0;
+            continue;
+        }
         if (c.kind == CRIMSON_DRAW_TEXT_UTF8 || c.kind == CRIMSON_DRAW_TEXT_WIDE) {
             const int result = c.kind == CRIMSON_DRAW_TEXT_UTF8
                 ? cmm::DrawTextUtf8Ex(target, c.utf8, c.left, c.top, w, h, c.text_style)
@@ -474,32 +681,65 @@ int SubmitDrawCommands(const CrimsonDrawCommand* commands, uint32_t count) {
         }
         if (c.kind == CRIMSON_DRAW_BGRA) {
             Microsoft::WRL::ComPtr<cmm::gfx::Bitmap> bitmap;
-            // 预乘 BGRA 像素直接注册为位图，随后按目的大小绘制。
-            // Premultiplied BGRA pixels register straight as a bitmap and are then drawn into the destination rect.
+            // 预乘 BGRA 像素直接注册为位图，随后按目标矩形绘制。
+            // Premultiplied BGRA pixels register straight as a bitmap and are then drawn into the destination.
             if (!target->CreateBitmapFromPixels(c.pixels, c.pixel_width, c.pixel_height, c.stride, &bitmap)) return 0;
-            target->DrawBitmap(bitmap.Get(), rect);
+            const bool cropped = c.source_right > c.source_left && c.source_bottom > c.source_top;
+            const auto source = cropped
+                ? cmm::gfx::MakeRect(c.source_left, c.source_top, c.source_right, c.source_bottom)
+                : cmm::gfx::MakeRect(0.0f, 0.0f, float(c.pixel_width), float(c.pixel_height));
+            // tint.a 为零表示不着色，保持旧的整图绘制；非零时按乘算色绘制，alpha 就是图像不透明度。
+            // A zero tint.a keeps the previous plain draw; otherwise the image is drawn with the multiply tint and
+            // its alpha becomes the image opacity.
+            if (c.tint.a) {
+                const auto tint = cmm::gfx::MakeColor(c.tint.r / 255.f, c.tint.g / 255.f, c.tint.b / 255.f,
+                                                      c.tint.a / 255.f);
+                target->FillBitmap(bitmap.Get(), rect, source, tint);
+            } else if (cropped) {
+                target->DrawBitmap(bitmap.Get(), rect, source);
+            } else {
+                target->DrawBitmap(bitmap.Get(), rect);
+            }
             continue;
         }
-        const auto color = cmm::gfx::MakeColor(c.color.r / 255.f, c.color.g / 255.f, c.color.b / 255.f, c.color.a / 255.f);
+        const auto color = cmm::gfx::MakeColor(c.color.r / 255.f, c.color.g / 255.f, c.color.b / 255.f,
+                                               c.color.a / 255.f);
         // 直接目标路径没有 GPU 实例批次，用等价的线性渐变画刷绘制双色矩形。
-        // The direct-target path has no GPU instance batch, so draw the two-stop rectangle with an equivalent brush.
+        // The direct-target path has no GPU instance batch, so draw the two-stop rectangle with a brush.
         if (c.kind == CRIMSON_DRAW_FILL_RECT_GRADIENT) {
             const auto stop = [](CrimsonColorRGBA value) {
                 return cmm::gfx::MakeColor(value.r / 255.f, value.g / 255.f, value.b / 255.f, value.a / 255.f);
             };
             Microsoft::WRL::ComPtr<cmm::gfx::Brush> gradient;
-            // 端点与 GPU 路径一致：gradient_vertical 非零沿垂直方向，零沿水平方向。
-            // The endpoints match the GPU path: a nonzero gradient_vertical fades down, zero across.
             const auto from = cmm::gfx::MakePoint(c.left, c.top);
-            const auto to = c.gradient_vertical != 0.f ? cmm::gfx::MakePoint(c.left, c.bottom) : cmm::gfx::MakePoint(c.right, c.top);
-            if (!target->CreateLinearGradientBrush(stop(c.color), stop(c.color_secondary), from, to, &gradient)) return 0;
+            const auto to = c.gradient_vertical != 0.f ? cmm::gfx::MakePoint(c.left, c.bottom)
+                                                       : cmm::gfx::MakePoint(c.right, c.top);
+            if (!target->CreateLinearGradientBrush(stop(c.color), stop(c.color_secondary), from, to, &gradient))
+                return 0;
             target->FillRectangle(rect, gradient.Get());
             continue;
         }
         if (!brush && FAILED(target->CreateSolidColorBrush(color, &brush))) return 0;
         brush->SetColor(color);
+        // 路径类型在直通目标上映射到等价的多边形填充与折线描边，不再要求实例批次。
+        // Path kinds map to the equivalent polygon fill and polyline stroke on the direct target instead of
+        // requiring the instance batch.
+        if (fromPoints) {
+            std::vector<cmm::gfx::Point> points;
+            points.reserve(c.path_point_count);
+            for (uint32_t k = 0; k < c.path_point_count; ++k)
+                points.push_back({c.path_points[k].x, c.path_points[k].y});
+            if (c.kind == CRIMSON_DRAW_PATH_FILL) {
+                target->FillPath(points.data(), c.path_point_count, brush.Get());
+            } else {
+                target->DrawPath(points.data(), c.path_point_count, brush.Get(),
+                                 c.stroke_width > 0.0f ? c.stroke_width : 1.0f, false);
+            }
+            continue;
+        }
         const auto round = cmm::gfx::MakeRoundedRect(rect, c.radius, c.radius);
-        const auto ellipse = cmm::gfx::MakeEllipse(cmm::gfx::MakePoint(c.left + w * .5f, c.top + h * .5f), w * .5f, h * .5f);
+        const auto ellipse = cmm::gfx::MakeEllipse(cmm::gfx::MakePoint(c.left + w * .5f, c.top + h * .5f),
+                                                   w * .5f, h * .5f);
         const float stroke = c.stroke_width > 0 ? c.stroke_width : 1.f;
         switch (c.kind) {
         case CRIMSON_DRAW_LINE: target->DrawLine({c.left, c.top}, {c.right, c.bottom}, brush.Get(), stroke); break;
@@ -509,13 +749,21 @@ int SubmitDrawCommands(const CrimsonDrawCommand* commands, uint32_t count) {
         case CRIMSON_DRAW_FILL_ROUNDED_RECT: target->FillRoundedRectangle(round, brush.Get()); break;
         case CRIMSON_DRAW_ELLIPSE: target->DrawEllipse(ellipse, brush.Get(), stroke); break;
         case CRIMSON_DRAW_FILL_ELLIPSE: target->FillEllipse(ellipse, brush.Get()); break;
-        // 路径类型只存在于实例批次中，直通目标没有等价图元，落到这里一律失败。
-        // Path kinds exist only in the instance batch and the direct target has no equivalent primitive, so
-        // reaching this default fails the submission.
         default: return 0;
         }
     }
     return 1;
+}
+
+int MeasureText(const char* utf8, const wchar_t* wide, const CrimsonDrawTextParams* params, float max_width,
+                float max_height, CrimsonTextMetrics* out) {
+    return cmm::api::Guarded("MeasureText", 0, [&] {
+        if (!out) return 0;
+        if (!utf8 && !wide) return 0;
+        if (utf8 && wide) return 0;
+        return utf8 ? cmm::MeasureTextUtf8Ex(utf8, params, max_width, max_height, out)
+                    : cmm::MeasureTextWideEx(wide, params, max_width, max_height, out);
+    });
 }
 
 const CrimsonModMenuApiV1 kApiV1 = {
@@ -884,6 +1132,7 @@ const CrimsonModMenuApiV1 kApiV1 = {
             return registry.SetOverlayLayer(mod, id, &layer, std::move(data), config->present) ? 1 : 0;
         });
     },
+    &MeasureText,
 };
 }
 

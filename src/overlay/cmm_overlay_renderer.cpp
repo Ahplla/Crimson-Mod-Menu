@@ -155,6 +155,75 @@ int DrawTextUtf8(
     return DrawTextUtf8Ex(d2d1_render_target, text_utf8, x, y, width, height, &p);
 }
 
+// 内部服务：精确度量文字。参数推导与绘制一致，且不依赖绘制目标，因此可在回调之外调用。
+// Internal service: measure text exactly. The parameter derivation matches drawing and no drawing target is
+// required, so it is callable outside a callback.
+int MeasureTextWideEx(const wchar_t* text_wide, const CrimsonDrawTextParams* params, float max_width,
+                      float max_height, CrimsonTextMetrics* out) {
+    if (!out) return 0;
+    // 按调用方给出的 struct_size 决定可写字段，旧版更短的结构体只写宽度。
+    // The caller's struct_size decides which fields may be written; an older shorter struct only takes the width.
+    const uint32_t size = out->struct_size ? out->struct_size : static_cast<uint32_t>(sizeof(*out));
+    if (size >= offsetof(CrimsonTextMetrics, width) + sizeof(out->width)) out->width = 0.0f;
+    if (size >= offsetof(CrimsonTextMetrics, height) + sizeof(out->height)) out->height = 0.0f;
+    if (size >= offsetof(CrimsonTextMetrics, line_count) + sizeof(out->line_count)) out->line_count = 0;
+    if (!text_wide || text_wide[0] == L'\0') return 0;
+
+    rendering::FontStack custom;
+    if (params && params->custom_font_family && params->custom_font_family[0] != L'\0') {
+        if (auto face = OpenInstalledFont(params->custom_font_family))
+            custom.Add(std::shared_ptr<rendering::NativeFont>(std::move(face)));
+    }
+    gfx::TextFormatHolder format = gfx::CreateTextFormat();
+    if (!format) return 0;
+    format->SetFontSize((params && params->font_size > 0.0f) ? params->font_size : 18.0f);
+    gfx::TextAlign align = gfx::TextAlign::Leading;
+    if (params) {
+        if (params->text_alignment == 1) align = gfx::TextAlign::Center;
+        else if (params->text_alignment == 2) align = gfx::TextAlign::Trailing;
+    }
+    format->SetTextAlignment(align);
+    gfx::ParagraphAlign valign = gfx::ParagraphAlign::Center;
+    if (params) {
+        if (params->paragraph_alignment == 0) valign = gfx::ParagraphAlign::Near;
+        else if (params->paragraph_alignment == 2) valign = gfx::ParagraphAlign::Far;
+    }
+    format->SetParagraphAlignment(valign);
+    format->SetWordWrapping(gfx::TextWrap::Wrap);
+    // 绘制时字体栈由绘制目标提供；度量没有目标，因此显式取当前语言的菜单字体栈。
+    // A drawing target supplies the stack while drawing; measuring has none, so take the menu stack explicitly.
+    if (custom.Size() > 0) {
+        format->SetFonts(&custom);
+    } else {
+        format->SetFonts(FontStackCache::Instance().Get(I18nManager::Instance().GetActiveLanguage()));
+    }
+    if (!format->Fonts() || !format->Fonts()->Size()) return 0;
+
+    // 临时绘制目标只负责排版，不绑定批次，因此度量与是否有绘制目标无关。
+    // The scratch target only lays text out and binds no batch, so measuring never needs a drawing target.
+    gfx::Surface scratch;
+    gfx::TextLayoutHolder layout(scratch.CreateTextLayout(std::wstring_view(text_wide), format.get(),
+                                                          max_width, max_height));
+    if (!layout) return 0;
+    const auto& metrics = layout->GetMetrics();
+    out->width = metrics.widthIncludingTrailingWhitespace;
+    out->height = metrics.height;
+    out->line_count = metrics.lineCount;
+    return 1;
+}
+
+// 内部服务：UTF-8 文本度量，转成宽字符后走同一套排版。
+// Internal service: UTF-8 measurement; the string is widened and shares the same layout path.
+int MeasureTextUtf8Ex(const char* text_utf8, const CrimsonDrawTextParams* params, float max_width, float max_height,
+                      CrimsonTextMetrics* out) {
+    if (!text_utf8 || text_utf8[0] == '\0') return 0;
+    const int len = MultiByteToWideChar(CP_UTF8, 0, text_utf8, -1, nullptr, 0);
+    if (len <= 1) return 0;
+    std::wstring wide(static_cast<std::size_t>(len - 1), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, text_utf8, -1, wide.data(), len);
+    return MeasureTextWideEx(wide.c_str(), params, max_width, max_height, out);
+}
+
 // 文字渲染服务命名空间结束。
 // End of the text rendering service namespace.
 }
