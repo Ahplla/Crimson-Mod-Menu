@@ -1396,7 +1396,8 @@ bool PresentBackend::SubmitNativeHud(IDXGISwapChain* swapChain, ID3D12CommandQue
         cmm::api::GpuDrawScope scope({&m_nativeHudBatch,
             [](void* target, const CrimsonDrawCommand* commands, uint32_t count) {
                 return static_cast<rendering::GpuDrawBatch*>(target)->Append(commands, count);
-            }});
+            },
+            &m_nativeHudBatch});
         ui::RenderCompactPerformanceOverlay(api, static_cast<float>(m_width), static_cast<float>(m_height), font);
     }
     if (!m_nativeHudBatch.AcceptedAll()) return false;
