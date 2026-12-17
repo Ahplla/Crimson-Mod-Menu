@@ -3423,6 +3423,8 @@ int TestControlRefinements();
 int TestChartControl();
 int TestTextLayout();
 int TestGfxSurface();
+int TestPathDraw();
+int TestApiGfxParity();
 int TestToasts();
 int TestRowTooltips();
 int TestCloseEscapeIsolation();
@@ -3539,6 +3541,8 @@ int main() {
     if (std::getenv("CMM_BENCH_REBUILD")) return BenchmarkRebuildCost();
     if (TestTextLayout() != 0) return 1;
     if (TestGfxSurface() != 0) return 1;
+    if (TestPathDraw() != 0) return 1;
+    if (TestApiGfxParity() != 0) return 1;
     if (RunPreparedTest(TestCallbackWatchdog) != 0) return 1;
     if (RunPreparedTest(TestCallbackTimeoutConfig) != 0) return 1;
     if (std::getenv("CMM_TEST_BINDINGS_ONLY")) {

@@ -190,7 +190,7 @@ This example owns one client, registers the mod and installs one command layer. 
 #include <crimson_mod_menu.hpp>
 
 // crimson::App owns the client, the registration and the layer. Start first, remove before Stop.
-static crimson::App app;
+static crimson::App app("example.nav", "Navigation", "1.0.0", "Example Author");
 
 static void DrawNavigation(const CrimsonOverlayRenderContext& ctx) {
     if (ctx.menu_open) return;
@@ -558,6 +558,8 @@ bool DrawMirror(crimson::App& app, const crimson::Surface& mirrored) {
 ```cpp
 #include <crimson_mod_menu.hpp>
 #include <cmath>
+#include <cstring>
+#include <vector>
 
 // A 1.1.0 layer emits the arc as line commands and submits the mirrored rows it prepared.
 static crimson::Client client;
@@ -618,6 +620,7 @@ static bool SubmitMirror(crimson::Client& owner, int width, int height) {
 
 ```c
 #include "crimson_mod_menu_api.h"
+#include <string.h>
 
 /* C has no batch helper: the mirrored pixels are prepared once and submitted as one image command. */
 static uint8_t g_mirror[160 * 48 * 4];
@@ -927,6 +930,7 @@ bool InstallOwnedHud(crimson::Client& client, crimson::Mod& mod, HudState* state
     config.layer.user_data = state;
     config.layer.z_order = 10;
     config.lifetime = &lifetime;
+    state->client = &client;   // the client outlives every callback of this layer
     RetainHud(state);   // the caller keeps its own reference until the call returns
     const bool installed = client.SetLayer("example.hud", "hud_clock", config);
     ReleaseHud(state);

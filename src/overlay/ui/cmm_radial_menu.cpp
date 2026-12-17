@@ -27,6 +27,9 @@ namespace cmm::ui {
 namespace {
 
 constexpr float kTwoPi = 2.0f * std::numbers::pi_v<float>;
+// 四分之一圈：扇区展开的起始角换算与 PieSlice 共用。
+// A quarter turn, shared by the sector start-angle conversion and the arc helpers.
+constexpr float kHalfPi = std::numbers::pi_v<float> * 0.5f;
 
 std::string DisplayName(const RegisteredMod& mod) {
     if (!mod.mod_name.empty()) return mod.mod_name;
@@ -98,25 +101,25 @@ gfx::Point Polar(float radius, float angle) noexcept {
     return gfx::MakePoint(radius * std::sin(angle), -radius * std::cos(angle));
 }
 
-// 绘制目标的矩阵只有平移与以原点为中心的整体缩放，扇区与指针需要的旋转、绕点缩放就地构造，
-// 排布与 Direct2D 的 Matrix3x2F::Rotation / Scale(…, center) 一致（行向量约定：A * B 表示先 A 后 B）。
-// The drawing target's matrix only offers translation and origin scaling, so the rotation and centred scale
-// the sectors and the pointer need are built here with the same layout as Matrix3x2F::Rotation / Scale(…, center)
-// (row-vector convention: A * B applies A first).
-gfx::Matrix RotateDegrees(float degrees) noexcept {
-    const float radians = degrees * (std::numbers::pi_v<float> / 180.0f);
-    const float cosine = std::cos(radians), sine = std::sin(radians);
-    gfx::Matrix result{};
-    result.m11 = cosine;
-    result.m12 = sine;
-    result.m21 = -sine;
-    result.m22 = cosine;
-    return result;
-}
-
-gfx::Matrix ScaleAbout(float scaleX, float scaleY, gfx::Point center) noexcept {
-    return gfx::Matrix::Translation(-center.x, -center.y) * gfx::Matrix::Scale(scaleX, scaleY) *
-        gfx::Matrix::Translation(center.x, center.y);
+// 扇区轮廓：环形扇区的顶点序列 —— 内半径的起始边、外弧、内半径的收尾边、内弧。
+// 弧的步长沿用绘制目标与 SDK 共用的贝塞尔展平器，扇区因此按当前缩放取点，放大后不会出现棱边。
+// Sector outline: the vertex ring of an annular sector — the start edge at the inner radius, the outer arc, the end
+// edge and the inner arc. Arc steps come from the Bezier flattener the drawing target and the SDK share, so the
+// sector subdivides by the current scale and shows no facets when zoomed.
+std::vector<gfx::Point> SectorOutline(float innerRadius, float outerRadius, float halfAngle, float scale) {
+    cmm::rendering::CubicPath path(scale);
+    path.MoveTo(Polar(innerRadius, -halfAngle));
+    path.LineTo(Polar(outerRadius, -halfAngle));
+    path.Arc({0.0f, 0.0f}, outerRadius, outerRadius, -halfAngle - kHalfPi, 2.0f * halfAngle);
+    path.LineTo(Polar(innerRadius, halfAngle));
+    path.Arc({0.0f, 0.0f}, innerRadius, innerRadius, halfAngle - kHalfPi, -2.0f * halfAngle);
+    auto points = path.Points();
+    // 内弧最后一步回到起点：去掉重复的收尾点，填充按隐式闭合处理。
+    // The inner arc's last step lands on the start point, so the repeated closing point is dropped and the fill
+    // closes implicitly.
+    if (points.size() > 3 && std::fabs(points.front().x - points.back().x) < 0.01f &&
+        std::fabs(points.front().y - points.back().y) < 0.01f) points.pop_back();
+    return points;
 }
 
 // 以锁外快照定位条目下标；返回 false 表示目标已不存在。
@@ -1342,18 +1345,37 @@ void RadialMenu::Render(gfx::Surface* dc, const UiTheme& theme, const ViewportMe
             1.01f - 0.01f * std::clamp((elapsed - 50) / 50, 0.0f, 1.0f);
         const float focusAlpha = std::clamp((elapsed - 60.0f / 3.6f) / (120.0f / 3.6f), 0.0f, 1.0f);
         const float step = kTwoPi / kRingSlots;
+        // 扇区按角度与环半径展开成填充路径：底板所在的 232×165 贴图矩形在旋转下会被压成包围框，
+        // 展开后的环形扇区占满本槽的 45°（半角 22.5°），槽心角度与命中判定的 SliceFromVector 完全一致，
+        // 相邻扇区因此正好相接而不重叠，弧边随缩放取点。
+        // Sectors expand into filled paths from the angle and ring radii: the 232x165 sprite box the plates used
+        // collapsed into a bounding box under rotation, while the expanded annular sector fills this slot's whole
+        // 45 degrees (22.5 degree half-angle), matching the SliceFromVector hit test so neighbouring sectors meet
+        // without overlapping, and its arcs sample by the current scale.
+        const float sectorHalfAngle = kTwoPi / (2.0f * static_cast<float>(kRingSlots));
+        const float sectorScale = std::max(vp.scale, 0.01f);
         for (std::size_t i = 0; i < kRingSlots; ++i) {
             const bool occupied = i < m_slices.size();
             const bool hovered = occupied && static_cast<int>(i) == m_hovered;
             // [GameCSS] itemquickslotview2.css:176-200：未装备槽只有环底，选中态底板与悬停金边为独立图层。
             // [GameCSS] itemquickslotview2.css:176-200: idle slots use the ring base; the selected plate and hover rim are separate layers.
-            dc->SetTransform(RotateDegrees(45.0f * static_cast<float>(i)) * wheel);
-            if (occupied && m_slices[i].checked)
-                assets.DrawSprite(dc, SpriteId::Quickslot_Segment, {-116, -kSlotRadius - 82.5f, 116, -kSlotRadius + 82.5f});
+            dc->SetTransform(gfx::Matrix::Rotation(45.0f * static_cast<float>(i)) * wheel);
+            if (occupied && m_slices[i].checked) {
+                const auto sector = SectorOutline(kSlotRadius - 82.5f, kSlotRadius + 82.5f,
+                                                  sectorHalfAngle, sectorScale);
+                if (!sector.empty())
+                    dc->FillPath(sector.data(), static_cast<unsigned>(sector.size()), theme.SlotBg());
+            }
             if (hovered && focusAlpha > 0) {
-                dc->SetTransform(ScaleAbout(focusScale, focusScale, {0, -kSlotRadius}) *
-                    RotateDegrees(45.0f * static_cast<float>(i)) * wheel);
-                assets.DrawSprite(dc, SpriteId::Quickslot_SegmentFocus, {-116, -kSlotRadius - 76, 116, -kSlotRadius + 76}, focusAlpha);
+                dc->SetTransform(gfx::Matrix::Scale(focusScale, focusScale, {0, -kSlotRadius}) *
+                    gfx::Matrix::Rotation(45.0f * static_cast<float>(i)) * wheel);
+                const auto focusSector = SectorOutline(kSlotRadius - 76.0f, kSlotRadius + 76.0f,
+                                                       sectorHalfAngle, sectorScale);
+                if (!focusSector.empty()) {
+                    dc->PushLayer(focusAlpha);
+                    dc->FillPath(focusSector.data(), static_cast<unsigned>(focusSector.size()), theme.SliceFocus());
+                    dc->PopLayer();
+                }
             }
             dc->SetTransform(wheel);
             const auto center = Polar(kSlotRadius, step * i);
@@ -1446,12 +1468,25 @@ void RadialMenu::Render(gfx::Surface* dc, const UiTheme& theme, const ViewportMe
             // [GameCSS] itemquickslotview2.css:474-477：线、尖端、中心点各自使用真实盒与贴图尺寸。
             // [GameCSS] itemquickslotview2.css:474-477: line, tip and center use their native boxes and image sizes.
             const CursorGeometry cursor = CursorLayout(length);
-            dc->SetTransform(RotateDegrees(std::atan2(m_cursorY, m_cursorX) * 180 / std::numbers::pi_v<float>) * wheel);
+            dc->SetTransform(gfx::Matrix::Rotation(std::atan2(m_cursorY, m_cursorX) * 180 / std::numbers::pi_v<float>) * wheel);
             // [GameCSS] itemquickslotview2.css:474 线宽 9px，background-size 270px 9px，background-repeat:repeat-x。
             // [GameCSS] itemquickslotview2.css:474 line height 9px, background-size 270px 9px and background-repeat:repeat-x.
-            assets.DrawBitmapHead(dc, assets.RadialCursorLine(), cursor.line, kCursorLineTileWidth);
-            assets.DrawBitmapHead(dc, m_hovered >= 0 ? assets.RadialCursorArrow() : assets.RadialCursorTip(),
-                cursor.tip);
+            // 9px 的重复贴图在旋转下只会剩下包围框：改画成圆头描边路径，线宽与端点形状由路径本身给出。
+            // The 9px repeating sprite left nothing but its bounding box under rotation, so the line becomes a
+            // round-capped stroked path whose width and end shape come from the geometry itself.
+            const gfx::Point linePoints[2] = {gfx::MakePoint(0.0f, 0.0f), gfx::MakePoint(length, 0.0f)};
+            dc->DrawPath(linePoints, 2, theme.White(), kCursorLineHeight, false);
+            // [GameCSS] itemquickslotview2.css:476 尖端同为 2x 贴图：以同尺寸的填充三角形替代，
+            // 锚点仍为 kRadialCursorTipAnchor，悬停时放大以保留原图“箭头 / 尖端”两种状态的区分。
+            // [GameCSS] itemquickslotview2.css:476 the tip is a 2x sprite too: a filled triangle of the same size
+            // replaces it, anchored at kRadialCursorTipAnchor and enlarged on hover to keep the original
+            // arrow-versus-tip distinction.
+            const float tipCenterX = length * kRadialCursorTipAnchor;
+            const float tipHalfSize = kCursorTipSize * .5f * (m_hovered >= 0 ? 1.3f : 1.0f);
+            const gfx::Point tipPoints[3] = {gfx::MakePoint(tipCenterX + tipHalfSize, 0.0f),
+                                             gfx::MakePoint(tipCenterX - tipHalfSize, tipHalfSize),
+                                             gfx::MakePoint(tipCenterX - tipHalfSize, -tipHalfSize)};
+            dc->FillPath(tipPoints, 3, theme.White());
             dc->SetTransform(wheel);
             // [GameCSS] itemquickslotview2.css:475：中心点与线属于不同节点，在环坐标中绘制并独立于指针方向。
             // [GameCSS] itemquickslotview2.css:475: the center is separate from the line and draws in wheel space without pointer rotation.

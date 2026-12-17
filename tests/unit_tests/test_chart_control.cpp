@@ -12,9 +12,8 @@
 #include "overlay/cmm_overlay_input.h"
 #include "overlay/cmm_overlay_assets.h"
 #include "bridge/cmm_i18n.h"
+#include "test_gfx_record.h"
 
-#include <wincodec.h>
-#include <wrl/client.h>
 #include <atomic>
 #include <cmath>
 #include <cstdio>
@@ -234,24 +233,6 @@ int GetTabContent(const char*, const char*, CrimsonModTabContent* out, void*) {
     return 1;
 }
 
-bool SavePng(IWICImagingFactory* wic, IWICBitmap* bitmap, const std::filesystem::path& path) {
-    using Microsoft::WRL::ComPtr;
-    std::error_code ec;
-    std::filesystem::create_directories(path.parent_path(), ec);
-    ComPtr<IWICStream> stream;
-    ComPtr<IWICBitmapEncoder> encoder;
-    ComPtr<IWICBitmapFrameEncode> frame;
-    UINT w = 0, h = 0;
-    WICPixelFormatGUID format = GUID_WICPixelFormat32bppPBGRA;
-    return SUCCEEDED(bitmap->GetSize(&w, &h)) && SUCCEEDED(wic->CreateStream(&stream)) &&
-        SUCCEEDED(stream->InitializeFromFilename(path.c_str(), GENERIC_WRITE)) &&
-        SUCCEEDED(wic->CreateEncoder(GUID_ContainerFormatPng, nullptr, &encoder)) &&
-        SUCCEEDED(encoder->Initialize(stream.Get(), WICBitmapEncoderNoCache)) &&
-        SUCCEEDED(encoder->CreateNewFrame(&frame, nullptr)) && SUCCEEDED(frame->Initialize(nullptr)) &&
-        SUCCEEDED(frame->SetSize(w, h)) && SUCCEEDED(frame->SetPixelFormat(&format)) &&
-        SUCCEEDED(frame->WriteSource(bitmap, nullptr)) && SUCCEEDED(frame->Commit()) && SUCCEEDED(encoder->Commit());
-}
-
 int TestChartRegistryAndRendering() {
     using namespace cmm;
     using Microsoft::WRL::ComPtr;
@@ -383,24 +364,19 @@ int TestChartRegistryAndRendering() {
 
     CHART_CHECK(SUCCEEDED(CoInitializeEx(nullptr, COINIT_MULTITHREADED)));
     struct ComScope { ~ComScope() { CoUninitialize(); } } comScope;
-    ComPtr<IWICImagingFactory> wic;
-    ComPtr<IWICBitmap> bitmap;
-    ComPtr<ID2D1Factory> factory;
-    ComPtr<ID2D1RenderTarget> target;
-    ComPtr<IDWriteFactory> dwrite;
     constexpr UINT kW = 1920, kH = 1080;
-    CHART_CHECK(SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wic))));
-    CHART_CHECK(SUCCEEDED(wic->CreateBitmap(kW, kH, GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad, &bitmap)));
-    CHART_CHECK(SUCCEEDED(D2D1CreateFactory(D2D1_FACTORY_TYPE_MULTI_THREADED, factory.GetAddressOf())));
-    const auto props = D2D1::RenderTargetProperties(D2D1_RENDER_TARGET_TYPE_SOFTWARE,
-        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED), 96, 96);
-    CHART_CHECK(SUCCEEDED(factory->CreateWicBitmapRenderTarget(bitmap.Get(), props, &target)));
-    CHART_CHECK(SUCCEEDED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
-        reinterpret_cast<IUnknown**>(dwrite.GetAddressOf()))));
+    // 绘制目标把图表折算成实例，帧间比较改在记录的实例列表上进行。
+    // The drawing target folds chart output into instances, so frames are compared on the recorded list.
+    test::GfxRecord record;
+    record.Attach(kW, kH);
+    auto& surface = record.surface;
+    using Instance = rendering::GpuDrawBatch::Instance;
 
     auto& renderer = OverlayRenderer::Instance();
     auto& input = OverlayInput::Instance();
-    CHART_CHECK(renderer.Initialize(target.Get(), dwrite.Get(), GetModuleHandleW(nullptr)));
+    // 渲染器只持有自身模块；绘制目标由每帧传入。
+    // The renderer only holds its own module; the drawing target is supplied per frame.
+    CHART_CHECK(renderer.Initialize(GetModuleHandleW(nullptr)));
     struct RendererScope { OverlayRenderer& r; ~RendererScope() { r.Release(); OverlayAssets::Instance().ReleaseResources(); } } rendererScope{renderer};
     I18nManager::Instance().SetActiveLanguage("eng");
     renderer.NotifyOpened();
@@ -409,10 +385,10 @@ int TestChartRegistryAndRendering() {
     const auto render = [&](int frames) {
         bool ok = true;
         for (int i = 0; i < frames; ++i) {
-            target->BeginDraw();
-            target->Clear(D2D1::ColorF(0.08f, 0.07f, 0.06f, 1.0f));
-            ok = renderer.RenderFrame(target.Get(), static_cast<float>(kW), static_cast<float>(kH), "eng") && ok;
-            ok = SUCCEEDED(target->EndDraw()) && ok;
+            record.Begin();
+            surface.Clear({0.08f, 0.07f, 0.06f, 1.0f});
+            ok = renderer.RenderFrame(&surface, static_cast<float>(kW), static_cast<float>(kH), "eng") && ok;
+            ok = record.batch.AcceptedAll() && ok;
             Sleep(10);
         }
         return ok;
@@ -446,54 +422,35 @@ int TestChartRegistryAndRendering() {
     CHART_CHECK(render(2));
     CHART_CHECK(registry.GetRevision() == revision && findRow("frame")->chart.get() == chartBefore);
 
-    std::vector<BYTE> withChart(kW * kH * 4), withoutChart(withChart.size());
-    CHART_CHECK(SUCCEEDED(bitmap->CopyPixels(nullptr, kW * 4, static_cast<UINT>(withChart.size()), withChart.data())));
-    const auto shot = std::getenv("CMM_DUMP_CHART");
-    if (shot && *shot) {
-        CHART_CHECK(SavePng(wic.Get(), bitmap.Get(), std::filesystem::path(shot)));
-        std::printf("[INFO] chart frame saved to %s\n", shot);
-    }
-    // 移除图表后该行回到长文本绘制，像素必然不同。
-    // Removing the chart returns the row to long-text drawing, so its pixels must differ.
-    const D2D1_RECT_F bounds = findRow("ping")->bounds;
+    const auto withChart = record.Instances();
+    // 行内实例：只保留与该行矩形相交的记录，等价于旧的逐像素比较范围。
+    // Instances of one row: keep only the records intersecting its rectangle, matching the former pixel range.
+    const auto rowInstances = [](const std::vector<Instance>& list, const rendering::Rect& area) {
+        std::vector<Instance> out;
+        for (const auto& instance : list)
+            if (instance.bounds[2] > area.left && instance.bounds[0] < area.right &&
+                instance.bounds[3] > area.top && instance.bounds[1] < area.bottom) out.push_back(instance);
+        return out;
+    };
+    const auto sameRecords = [](const std::vector<Instance>& left, const std::vector<Instance>& right) {
+        return left.size() == right.size() &&
+            (left.empty() || std::memcmp(left.data(), right.data(), left.size() * sizeof(Instance)) == 0);
+    };
+    // 移除图表后该行回到长文本绘制，记录的实例必然不同。
+    // Removing the chart returns the row to long-text drawing, so the recorded instances must differ.
+    const auto bounds = findRow("ping")->bounds;
     CHART_CHECK(TestApi().set_item_chart(kModId, "perf", "ping", nullptr));
     CHART_CHECK(render(3));
     CHART_CHECK(!findRow("ping")->chart);
-    CHART_CHECK(SUCCEEDED(bitmap->CopyPixels(nullptr, kW * 4, static_cast<UINT>(withoutChart.size()), withoutChart.data())));
-    std::size_t differing = 0;
-    for (int y = static_cast<int>(bounds.top) + 50; y < static_cast<int>(bounds.bottom) - 4 && y < static_cast<int>(kH); ++y)
-        for (int x = static_cast<int>(bounds.left) + 30; x < static_cast<int>(bounds.right) - 30; ++x)
-            differing += withChart[(y * kW + x) * 4 + 1] != withoutChart[(y * kW + x) * 4 + 1];
-    CHART_CHECK(differing > 500);
+    const auto withoutChart = record.Instances();
+    const auto chartRow = rowInstances(withChart, bounds);
+    const auto textRow = rowInstances(withoutChart, bounds);
+    CHART_CHECK(!chartRow.empty() && !textRow.empty());
+    CHART_CHECK(!sameRecords(chartRow, textRow));
+    // 图表占用的实例必须明显多于纯文本行，避免空行被当成“已改动”。
+    // The chart must occupy clearly more instances than the plain text row, so an empty row cannot pass as "changed".
+    CHART_CHECK(chartRow.size() > textRow.size());
 
-    // 使用生产菜单渲染器和固定采样输出四列诊断页，避免把测试数值当成实机数据。
-    // Use the production menu renderer and deterministic samples for a four-column diagnostic preview.
-    if (const auto* path = std::getenv("CMM_DUMP_DIAGNOSTICS"); path && *path) {
-        constexpr const char* names[8]{"RAM","VRAM","Game RAM","Game VRAM","CPU","GPU","Game CPU","Game GPU"};
-        constexpr float baseline[8]{28,10,12,7,48,88,26,76};
-        float samples[8][120]{};
-        CrimsonChartSeries lines[8]{};
-        for (int k=0; k<8; ++k) {
-            for (int i=0; i<120; ++i) {
-                const float t = static_cast<float>(i);
-                samples[k][i] = baseline[k] + (k<4 ? .5f : 5.f) *
-                    (std::sin(t*.15f+k) + .4f*std::cos(t*.53f-k) + .2f*std::sin(t*1.75f) + (i>65 ? .4f : 0.f));
-            }
-            lines[k] = {names[k],samples[k],120,120,{},0};
-        }
-        CrimsonChart panels{sizeof(CrimsonChart),CRIMSON_CHART_LINE,CRIMSON_CHART_SPLIT_SERIES,
-                            4,0,100,"%.1f GiB",lines,4,0};
-        CHART_CHECK(TestApi().set_item_chart(kModId,"perf","frame",&panels));
-        panels.series = lines+4;
-        panels.flags |= CRIMSON_CHART_FIXED_Y_MIN | CRIMSON_CHART_FIXED_Y_MAX;
-        panels.value_format = "%.0f%%";
-        CHART_CHECK(TestApi().set_item_chart(kModId,"perf","ping",&panels));
-        fpsChart.height_rows = 3;
-        fpsChart.flags = CRIMSON_CHART_FIXED_Y_MIN;
-        CHART_CHECK(TestApi().set_item_chart(kModId,"perf","fps",&fpsChart));
-        CHART_CHECK(render(24));
-        CHART_CHECK(SavePng(wic.Get(), bitmap.Get(), std::filesystem::path(path)));
-    }
     // 注销清除全部图表。
     // Unregistering clears every chart.
     CHART_CHECK(registry.UnregisterMod(kModId));

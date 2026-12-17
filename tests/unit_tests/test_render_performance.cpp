@@ -6,14 +6,15 @@
 #include "overlay/cmm_font_loader.h"
 #include "crimson_mod_menu.hpp"
 #include "test_api_access.h"
+#include "test_gfx_record.h"
 
 #include <d3d11.h>
 #include <algorithm>
-#include <wincodec.h>
 #include <wrl/client.h>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <vector>
 
 // 全尺寸实际菜单基准覆盖硬件提交及 GPU 完成时间，读取像素不进入计时区间。
@@ -66,27 +67,28 @@ int BenchmarkMenuScrolling() {
     MENU_CHECK(SUCCEEDED(device.As(&dxgi)) && SUCCEEDED(dxgi->GetAdapter(&adapter)));
     DXGI_ADAPTER_DESC desc{};adapter->GetDesc(&desc);
     std::printf("[BENCH] hardware=%ls\n",desc.Description);
-    ComPtr<ID2D1Factory> factory;
-    ComPtr<IDWriteFactory> dwrite;
-    MENU_CHECK(SUCCEEDED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED,factory.GetAddressOf())));
-    MENU_CHECK(SUCCEEDED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED,__uuidof(IDWriteFactory),reinterpret_cast<IUnknown**>(dwrite.GetAddressOf()))));
     if (const auto gameRoot=std::getenv("CMM_BENCH_GAME_ROOT"))
         MENU_CHECK(FontLoader::Instance().Initialize(GetModuleHandleW(nullptr),gameRoot));
     for (const UINT height : {1080u,1200u}) {
+        // 后端只保留 GPU 提交所需的状态：渲染目标视图加实例绘制器，绘制调用折算进批次。
+        // The backend keeps only what GPU submission needs: a render target view plus the instance
+        // renderer, with drawing calls folded into the batch.
         D3D11_TEXTURE2D_DESC td{};
         td.Width=1920;td.Height=height;td.MipLevels=td.ArraySize=1;
         td.Format=DXGI_FORMAT_B8G8R8A8_UNORM;td.SampleDesc.Count=1;
-        td.BindFlags=D3D11_BIND_RENDER_TARGET|D3D11_BIND_SHADER_RESOURCE;
-        ComPtr<ID3D11Texture2D> texture;ComPtr<IDXGISurface> surface;
-        ComPtr<ID2D1RenderTarget> target;
-        MENU_CHECK(SUCCEEDED(device->CreateTexture2D(&td,nullptr,&texture)) && SUCCEEDED(texture.As(&surface)));
-        const auto props=D2D1::RenderTargetProperties(D2D1_RENDER_TARGET_TYPE_HARDWARE,
-            D2D1::PixelFormat(td.Format,D2D1_ALPHA_MODE_PREMULTIPLIED),96,96);
-        MENU_CHECK(SUCCEEDED(factory->CreateDxgiSurfaceRenderTarget(surface.Get(),props,&target)));
+        td.BindFlags=D3D11_BIND_RENDER_TARGET;
+        ComPtr<ID3D11Texture2D> texture;ComPtr<ID3D11RenderTargetView> target;
+        MENU_CHECK(SUCCEEDED(device->CreateTexture2D(&td,nullptr,&texture)) &&
+                   SUCCEEDED(device->CreateRenderTargetView(texture.Get(),nullptr,&target)));
+        rendering::GpuDraw11 draw;
+        MENU_CHECK(draw.Initialize(device.Get()) && draw.Ready());
         D3D11_QUERY_DESC qd{D3D11_QUERY_EVENT,0};ComPtr<ID3D11Query> done;
         MENU_CHECK(SUCCEEDED(device->CreateQuery(&qd,&done)));
+        test::GfxRecord record;
+        record.Attach(1920,height);
+        auto& surface=record.surface;
         UiController controller;
-        MENU_CHECK(controller.Initialize(target.Get(),dwrite.Get(),GetModuleHandleW(nullptr)));
+        MENU_CHECK(controller.Initialize(&surface,GetModuleHandleW(nullptr)));
         controller.NotifyOpened();
         auto& model=controller.TestModel();
         model.inDetail=true;model.activeModId=registration.mod_id;model.fadeProgress=1;
@@ -101,10 +103,11 @@ int BenchmarkMenuScrolling() {
                 model.scrollOffset=model.targetScrollOffset=float(frame*7);
                 model.fadeLastTick=GetTickCount64()-16;
                 const auto start=std::chrono::steady_clock::now();
-                target->BeginDraw();
-                target->Clear(D2D1::ColorF(0,0,0,0));
-                MENU_CHECK(controller.RenderFrame(target.Get(),1920,float(height),language));
-                MENU_CHECK(SUCCEEDED(target->EndDraw()));
+                record.Begin();
+                surface.Clear({0,0,0,0});
+                MENU_CHECK(controller.RenderFrame(&surface,1920,float(height),language));
+                MENU_CHECK(record.batch.AcceptedAll());
+                MENU_CHECK(draw.Record(context.Get(),target.Get(),1920u,height,record.batch));
                 cpu.push_back(std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count());
                 context->End(done.Get());context->Flush();
                 HRESULT finished;
@@ -130,56 +133,63 @@ int BenchmarkMenuScrolling() {
 // 在真实 D2D 目标上比较滚动文字的缓存冷暖像素，并可重复测量提交及软件绘制耗时。
 // Compare cold and warm scrolling-text pixels on a real D2D target and optionally measure submission plus software drawing time.
 int TestScrollingTextRendering() {
+    using namespace cmm;
     using namespace cmm::ui;
-    using Microsoft::WRL::ComPtr;
 #define RENDER_CHECK(condition) do { if (!(condition)) { std::fprintf(stderr, "Render performance check failed at %d: %s\n", __LINE__, #condition); return 1; } } while (false)
     RENDER_CHECK(SUCCEEDED(CoInitializeEx(nullptr, COINIT_MULTITHREADED)));
     struct ComScope { ~ComScope() { CoUninitialize(); } } comScope;
-    ComPtr<IWICImagingFactory> wic;
-    ComPtr<IWICBitmap> bitmap;
-    ComPtr<ID2D1Factory> factory;
-    ComPtr<ID2D1RenderTarget> target;
-    ComPtr<IDWriteFactory> dwrite;
-    RENDER_CHECK(SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wic))));
-    RENDER_CHECK(SUCCEEDED(wic->CreateBitmap(640, 320, GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad, &bitmap)));
-    RENDER_CHECK(SUCCEEDED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, factory.GetAddressOf())));
-    const auto props = D2D1::RenderTargetProperties(D2D1_RENDER_TARGET_TYPE_SOFTWARE,
-        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED), 96, 96);
-    RENDER_CHECK(SUCCEEDED(factory->CreateWicBitmapRenderTarget(bitmap.Get(), props, &target)));
-    RENDER_CHECK(SUCCEEDED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
-        reinterpret_cast<IUnknown**>(dwrite.GetAddressOf()))));
+    // 绘制目标把滚动文字与轮盘材质折算成实例，跨帧比较改在记录的实例列表上进行。
+    // The drawing target folds scrolling text and the wheel material into instances, so frames are compared
+    // through the recorded list.
+    cmm::test::GfxRecord record;
+    record.Attach(640, 320);
+    auto& surface = record.surface;
+    using Instance = cmm::rendering::GpuDrawBatch::Instance;
     UiTheme theme;
-    theme.EnsureResources(target.Get(), dwrite.Get(), GetModuleHandleW(nullptr), "eng");
+    theme.EnsureResources(&surface, GetModuleHandleW(nullptr), "eng");
     const bool benchmark = std::getenv("CMM_BENCH_RENDER") != nullptr;
     const auto hash = [](const auto& bytes, std::uint64_t value = 1469598103934665603ull) {
         for (const auto byte : bytes) { value ^= byte; value *= 1099511628211ull; }
         return value;
     };
-    std::vector<BYTE> pixels(640 * 320 * 4), first;
+    const auto hashBytes = [](const std::uint8_t* data, std::size_t size,
+                              std::uint64_t value = 1469598103934665603ull) {
+        for (std::size_t i = 0; i < size; ++i) { value ^= data[i]; value *= 1099511628211ull; }
+        return value;
+    };
+    // 实例逐字节一致即视为同一帧；与旧的像素相等判定等价。
+    // Byte-identical instance lists mean the same frame, the equivalent of the former pixel comparison.
+    const auto sameRecords = [](const std::vector<Instance>& left, const std::vector<Instance>& right) {
+        return left.size() == right.size() &&
+            (left.empty() || std::memcmp(left.data(), right.data(), left.size() * sizeof(Instance)) == 0);
+    };
     for (const float scale : {1.0f, 1200.0f / 1080.0f, 1.5f}) {
         double milliseconds = 0;
         std::uint64_t pixelHash = 1469598103934665603ull;
+        std::vector<Instance> first;
         const int frames = benchmark ? 120 : 24;
         for (int frame = 0; frame < frames; ++frame) {
             const auto start = std::chrono::steady_clock::now();
-            target->BeginDraw();
-            target->Clear(D2D1::ColorF(0, 0, 0, 0));
-            target->SetTransform(D2D1::Matrix3x2F::Scale(scale, scale));
+            record.Begin();
+            surface.Clear({0, 0, 0, 0});
+            surface.SetTransform(rendering::Matrix::Scale(scale, scale));
             for (int row = 0; row < 6; ++row) {
                 // [GameCSS] cdcommon_font.css:6-45：只改变位置与文字内容，始终使用同一原生字体阴影和描边路径。
                 // [GameCSS] cdcommon_font.css:6-45: vary position and content while keeping the same native shadow and stroke paths.
                 const float y = 12.0f + row * 32.0f - (frame % 12) * 1.25f;
                 const auto text = L"Scrolling setting " + std::to_wstring(row) + L"  Minimum & Maximum";
-                const auto bounds = D2D1::RectF(12, y, 410, y + 28);
-                if (row % 2) theme.DrawTextStroked(target.Get(), text, theme.FormatSmall(), bounds, theme.White(), false);
-                else theme.DrawTextShadowed(target.Get(), text, theme.FormatSmall(), bounds, theme.White());
+                const auto bounds = gfx::MakeRect(12, y, 410, y + 28);
+                if (row % 2) theme.DrawTextStroked(&surface, text, theme.FormatSmall(), bounds, theme.White(), false);
+                else theme.DrawTextShadowed(&surface, text, theme.FormatSmall(), bounds, theme.White());
             }
-            RENDER_CHECK(SUCCEEDED(target->EndDraw()));
+            RENDER_CHECK(record.batch.AcceptedAll());
             milliseconds += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
-            RENDER_CHECK(SUCCEEDED(bitmap->CopyPixels(nullptr, 640 * 4, static_cast<UINT>(pixels.size()), pixels.data())));
-            pixelHash = hash(pixels, pixelHash);
-            if (frame == 0) first = pixels;
-            if (frame > 0 && frame % 12 == 0) RENDER_CHECK(pixels == first);
+            const auto& instances = record.Instances();
+            for (const auto& instance : instances)
+                pixelHash = hashBytes(reinterpret_cast<const std::uint8_t*>(&instance),
+                                      sizeof(Instance), pixelHash);
+            if (frame == 0) first = instances;
+            if (frame > 0 && frame % 12 == 0) RENDER_CHECK(sameRecords(instances, first));
         }
         if (benchmark) std::printf("[BENCH] scrolling text scale=%.6f frames=%d draw_ms=%.3f hash=%016llx\n",
             scale, frames, milliseconds, static_cast<unsigned long long>(pixelHash));
@@ -223,25 +233,28 @@ int TestScrollingTextRendering() {
         // [GameHTML] itemquickslotview2.html:57; [GameCSS] templatecommon.css:1907,1918: the wheel vignette must retain its alpha contour and animation must reuse static material surfaces.
         auto& assets=cmm::OverlayAssets::Instance();
         const auto drawRadial=[&](float alpha) {
-            target->BeginDraw();
-            target->SetTransform(D2D1::Matrix3x2F::Identity());
-            target->Clear(D2D1::ColorF(0,0,0,0));
-            assets.DrawRadialBackdrop(target.Get(),{0,0,640,320},alpha);
-            assets.DrawRadialHeaderChrome(target.Get(),{320,420},alpha,alpha);
-            return SUCCEEDED(target->EndDraw()) &&
-                SUCCEEDED(bitmap->CopyPixels(nullptr,640*4,static_cast<UINT>(pixels.size()),pixels.data()));
+            record.Begin();
+            surface.SetTransform(rendering::Matrix{});
+            surface.Clear({0,0,0,0});
+            assets.DrawRadialBackdrop(&surface,{0,0,640,320},alpha);
+            assets.DrawRadialHeaderChrome(&surface,{320,420},alpha,alpha);
+            return record.batch.AcceptedAll();
         };
         RENDER_CHECK(drawRadial(1));
-        const auto radialPixels=pixels;
+        const auto radialRecords=record.Instances();
         const auto surfaceCount=assets.NativeSurfaceBuildCount();
-        BYTE minAlpha=255,maxAlpha=0;
-        for (std::size_t i=3;i<pixels.size();i+=4) {
-            minAlpha=std::min(minAlpha,pixels[i]);
-            maxAlpha=std::max(maxAlpha,pixels[i]);
+        // 透明轮廓留在常驻界面图集里：图集 alpha 必须既有半透明也有接近不透明的像素。
+        // The alpha contour lives in the resident UI atlas: it must hold both faint and near-opaque pixels.
+        const auto& uiAtlas=record.batch.UiAtlas();
+        RENDER_CHECK(!uiAtlas.empty());
+        unsigned minAlpha=255,maxAlpha=0;
+        for (std::size_t i=3;i<uiAtlas.size();i+=4) {
+            minAlpha=std::min(minAlpha,static_cast<unsigned>(uiAtlas[i]));
+            maxAlpha=std::max(maxAlpha,static_cast<unsigned>(uiAtlas[i]));
         }
         RENDER_CHECK(maxAlpha>32 && maxAlpha-minAlpha>16);
-        RENDER_CHECK(drawRadial(.5f) && pixels!=radialPixels);
-        RENDER_CHECK(drawRadial(1) && pixels==radialPixels);
+        RENDER_CHECK(drawRadial(.5f) && !sameRecords(record.Instances(),radialRecords));
+        RENDER_CHECK(drawRadial(1) && sameRecords(record.Instances(),radialRecords));
         RENDER_CHECK(assets.NativeSurfaceBuildCount()==surfaceCount);
     }
     theme.Release();

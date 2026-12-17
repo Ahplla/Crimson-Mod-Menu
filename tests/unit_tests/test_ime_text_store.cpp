@@ -92,10 +92,10 @@ int TestImeTextStore() {
     IME_EXPECT(cmm::ime::ExtractCandidateSnapshot(&candidates, snapshot));
     IME_EXPECT(!snapshot.expanded && snapshot.candidates.size() == 5 && snapshot.pageCount == 24 && candidates.reads == 5);
     cmm::ui::UiTheme theme;
-    Microsoft::WRL::ComPtr<IDWriteFactory> dwrite;
-    IME_EXPECT(SUCCEEDED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
-        reinterpret_cast<IUnknown**>(dwrite.GetAddressOf()))));
-    theme.EnsureResources(nullptr, dwrite.Get(), GetModuleHandleW(nullptr), "eng");
+    // 文本样式由绘制目标自带的字体栈创建，不再需要 DWrite 工厂；此处只验证排版与快照语义。
+    // Text styles come from the drawing target's own font stack, so no DWrite factory is needed; this
+    // exercises layout and snapshot semantics only.
+    theme.EnsureResources(nullptr, GetModuleHandleW(nullptr), "eng");
     IME_EXPECT(theme.FormatValueLeft() != nullptr);
     candidates.count = 120; candidates.readable = candidates.count;
     IME_EXPECT(cmm::ime::ExtractCandidateSnapshot(&candidates, snapshot));

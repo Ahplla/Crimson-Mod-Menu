@@ -5,6 +5,7 @@
 #include "overlay/cmm_overlay_input.h"
 #include "overlay/ui/cmm_ui_controller.h"
 #include "overlay/ui/cmm_ui_toast_tracks.h"
+#include "test_gfx_record.h"
 
 #include <algorithm>
 #include <array>
@@ -222,23 +223,8 @@ int TestToastRequests() {
     return 0;
 }
 
-bool SavePng(IWICImagingFactory* wic,IWICBitmap* bitmap,const std::filesystem::path& path) {
-    using Microsoft::WRL::ComPtr;
-    std::error_code error;
-    std::filesystem::create_directories(path.parent_path(),error);
-    if (error) return false;
-    ComPtr<IWICStream> stream;
-    ComPtr<IWICBitmapEncoder> encoder;
-    ComPtr<IWICBitmapFrameEncode> frame;
-    return SUCCEEDED(wic->CreateStream(&stream)) && SUCCEEDED(stream->InitializeFromFilename(path.c_str(),GENERIC_WRITE)) &&
-        SUCCEEDED(wic->CreateEncoder(GUID_ContainerFormatPng,nullptr,&encoder)) && SUCCEEDED(encoder->Initialize(stream.Get(),WICBitmapEncoderNoCache)) &&
-        SUCCEEDED(encoder->CreateNewFrame(&frame,nullptr)) && SUCCEEDED(frame->Initialize(nullptr)) &&
-        SUCCEEDED(frame->WriteSource(bitmap,nullptr)) && SUCCEEDED(frame->Commit()) && SUCCEEDED(encoder->Commit());
-}
-
 int TestToastRendering() {
     using namespace cmm;
-    using Microsoft::WRL::ComPtr;
     auto& registry=ModRegistry::Instance();
     registry.Clear();
     const bool enabledBefore=HostConfigStore::Instance().GetSnapshot().toasts_enabled;
@@ -253,133 +239,99 @@ int TestToastRendering() {
     TOAST_CHECK(api.register_mod(&registration));
     TOAST_CHECK(SUCCEEDED(CoInitializeEx(nullptr,COINIT_MULTITHREADED)));
     struct ComScope { ~ComScope() { CoUninitialize(); } } comScope;
-    ComPtr<IWICImagingFactory> wic;
-    ComPtr<IWICBitmap> bitmap;
-    ComPtr<ID2D1Factory> factory;
-    ComPtr<ID2D1RenderTarget> target;
-    ComPtr<IDWriteFactory> dwrite;
     constexpr UINT width=1920,height=1080;
-    const auto output=std::getenv("CMM_DUMP_TOASTS");
-    TOAST_CHECK(SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory,nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&wic))));
-    TOAST_CHECK(SUCCEEDED(wic->CreateBitmap(width,height,GUID_WICPixelFormat32bppPBGRA,WICBitmapCacheOnLoad,&bitmap)));
-    TOAST_CHECK(SUCCEEDED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED,factory.GetAddressOf())));
-    const auto properties=D2D1::RenderTargetProperties(D2D1_RENDER_TARGET_TYPE_SOFTWARE,
-        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM,D2D1_ALPHA_MODE_PREMULTIPLIED),96,96);
-    TOAST_CHECK(SUCCEEDED(factory->CreateWicBitmapRenderTarget(bitmap.Get(),properties,&target)));
-    TOAST_CHECK(SUCCEEDED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED,__uuidof(IDWriteFactory),reinterpret_cast<IUnknown**>(dwrite.GetAddressOf()))));
-    if (output && *output) {
-        // 人工预览明确使用已安装游戏归档；常规测试可在无游戏环境运行，预览不能冒充游戏字体。
-        // Manual previews explicitly use installed game archives; ordinary tests may run without the game, but previews must not mislabel system fonts.
-        const auto overrideRoot=std::getenv("CMM_TOAST_GAME_ROOT");
-        const std::filesystem::path gameRoot=overrideRoot && *overrideRoot ? std::filesystem::path(overrideRoot) :
-            std::filesystem::path(L"C:\\Program Files (x86)\\Steam\\steamapps\\common\\Crimson Desert");
-        TOAST_CHECK(std::filesystem::exists(gameRoot/L"0012"/L"0.pamt"));
-        auto& fonts=FontLoader::Instance();
-        fonts.Shutdown();
-        TOAST_CHECK(fonts.Initialize(nullptr,gameRoot));
-        const auto started=GetTickCount64();
-        while (!fonts.IsReady() && GetTickCount64()-started<15000) Sleep(1);
-        TOAST_CHECK(fonts.IsReady());
-        std::wstring family;
-        std::vector<std::uint8_t> fontBytes;
-        TOAST_CHECK(fonts.CopyGameFontBytes(family,fontBytes,"zho-cn") && !fontBytes.empty());
-        std::printf("[INFO] Toast preview font: %ls; game catalog fonts=%zu; Chinese font bytes=%zu\n",
-                    family.c_str(),fonts.GetLoadedGameFontCount(),fontBytes.size());
-    }
+    // 绘制目标把通知折算成 GPU 实例，覆盖率改由实例边界与颜色计算。
+    // The drawing target folds the toast into GPU instances, so coverage is computed from instance bounds and colours.
+    test::GfxRecord record;
+    record.Attach(width,height);
+    auto& surface=record.surface;
     ui::UiController controller;
-    TOAST_CHECK(controller.Initialize(target.Get(),dwrite.Get(),GetModuleHandleW(nullptr)));
+    TOAST_CHECK(controller.Initialize(&surface,GetModuleHandleW(nullptr)));
     TOAST_CHECK(FontLoader::Instance().IsReady());
     auto& input=OverlayInput::Instance();
     input.Reset(); input.SetMenuOpen(false);
     auto toast=CrimsonToastDefaults();
-    std::vector<BYTE> pixels(width*height*4);
-    const auto render=[&](uint64_t now,const char* filename) {
-        target->BeginDraw();
-        target->SetTransform(D2D1::Matrix3x2F::Identity());
-        target->Clear(D2D1::ColorF(0,0.0f));
-        controller.RenderToasts(target.Get(),float(width),float(height),"zho-cn",now);
-        if (FAILED(target->EndDraw()) || input.IsMenuOpen()) return false;
-        if (output && *output && filename && !SavePng(wic.Get(),bitmap.Get(),std::filesystem::path(output)/filename)) return false;
-        return SUCCEEDED(bitmap->CopyPixels(nullptr,width*4,static_cast<UINT>(pixels.size()),pixels.data()));
+    const auto render=[&](uint64_t now) {
+        record.Begin();
+        surface.SetTransform(rendering::Matrix{});
+        surface.Clear({0,0,0,0});
+        controller.RenderToasts(&surface,float(width),float(height),"zho-cn",now);
+        return record.batch.AcceptedAll() && !input.IsMenuOpen();
     };
+    // 覆盖率：各实例边界面积按颜色 alpha 加权，与旧的像素 alpha 总和同义，动画过程中单调变化。
+    // Coverage weights each instance's bounds area by its colour alpha, matching the old pixel alpha sum.
     const auto coverage=[&] {
-        uint64_t sum=0;
-        for (size_t i=3;i<pixels.size();i+=4) sum+=pixels[i];
+        double sum=0;
+        for (const auto& quad : record.Instances())
+            sum+=double(quad.color[3])*std::max(0.0,double(quad.bounds[2]-quad.bounds[0]))*
+                std::max(0.0,double(quad.bounds[3]-quad.bounds[1]));
         return sum;
     };
-    const auto allOutsideClear=[&](UINT left,UINT top,UINT right,UINT bottom) {
-        for (UINT y=0;y<height;++y) for (UINT x=0;x<width;++x)
-            if ((x<left || x>=right || y<top || y>=bottom) && pixels[(size_t(y)*width+x)*4+3]) return false;
+    // 可见区域判定：实例边界与裁剪区的交集必须落在预期区域内，等价于旧的区域外像素全透明。
+    // Visible-area check: the intersection of instance bounds with the clip must stay inside the expected
+    // region, the equivalent of "no visible pixel outside the region".
+    const auto allInside=[&](float left,float top,float right,float bottom) {
+        for (const auto& quad : record.Instances()) {
+            const float l=std::max(quad.bounds[0],quad.clip[0]), t=std::max(quad.bounds[1],quad.clip[1]);
+            const float r=std::min(quad.bounds[2],quad.clip[2]), b=std::min(quad.bounds[3],quad.clip[3]);
+            if (r<=l || b<=t) continue;
+            if (l<left-.01f || t<top-.01f || r>right+.01f || b>bottom+.01f) return false;
+        }
         return true;
     };
+    // 区域面积的一半即旧的“明显可见”阈值：底板本身就覆盖整个通知框。
+    // Half the region area stands in for the old "clearly visible" threshold: the plate alone fills the box.
+    const auto visible=[&](float left,float top,float right,float bottom) {
+        return coverage()>0.5*double(right-left)*double(bottom-top);
+    };
 
-    // 同一实际渲染入口在菜单关闭时绘制，动画结束后清屏且不改变输入状态。
+    // 同一实际渲染入口在菜单关闭时绘制，动画结束后清空且不改变输入状态。
     // The real rendering entry draws with the menu closed, clears after exit and leaves input state unchanged.
     toast.message="预设已保存";
     TOAST_CHECK(api.show_toast(registration.mod_id,&toast));
-    TOAST_CHECK(render(10000,"short_0000.png") && coverage()==0);
-    TOAST_CHECK(render(10125,"short_0125.png"));
-    TOAST_CHECK(render(10250,"short_0250.png"));
-    TOAST_CHECK(render(10500,"short_0500.png") && coverage()>100000);
-    TOAST_CHECK(allOutsideClear(400,200,1520,270));
+    TOAST_CHECK(render(10000) && coverage()==0);
+    TOAST_CHECK(render(10125));
+    TOAST_CHECK(render(10250));
+    TOAST_CHECK(render(10500) && visible(400,200,1520,270));
+    TOAST_CHECK(allInside(400,200,1520,270));
     const auto shortFull=coverage();
-    TOAST_CHECK(render(13500,"short_3500.png"));
-    TOAST_CHECK(render(13750,"short_3750.png") && coverage()<shortFull);
-    TOAST_CHECK(render(14000,"short_4000.png") && coverage()==0 && !registry.HasToastWork());
+    TOAST_CHECK(render(13500));
+    TOAST_CHECK(render(13750) && coverage()<shortFull);
+    TOAST_CHECK(render(14000) && coverage()==0 && !registry.HasToastWork());
 
     toast.style=CRIMSON_TOAST_PANEL;
     toast.title="模组通知";
     toast.message="预设已应用\n修改将在返回游戏后生效。";
     TOAST_CHECK(api.show_toast(registration.mod_id,&toast));
-    TOAST_CHECK(render(20000,"panel_0000.png") && coverage()==0);
-    TOAST_CHECK(render(20125,"panel_0125.png"));
-    TOAST_CHECK(render(20250,"panel_0250.png"));
-    TOAST_CHECK(render(20500,"panel_0500.png") && coverage()>100000);
-    TOAST_CHECK(allOutsideClear(0,170,900,400));
+    TOAST_CHECK(render(20000) && coverage()==0);
+    TOAST_CHECK(render(20125));
+    TOAST_CHECK(render(20250));
+    TOAST_CHECK(render(20500) && visible(0,170,900,400));
+    TOAST_CHECK(allInside(0,170,900,400));
     const auto panelFull=coverage();
-    TOAST_CHECK(render(23500,"panel_3500.png"));
-    TOAST_CHECK(render(23750,"panel_3750.png") && coverage()<=panelFull);
-    TOAST_CHECK(render(24000,"panel_4000.png") && coverage()==0);
+    TOAST_CHECK(render(23500));
+    TOAST_CHECK(render(23750) && coverage()<=panelFull);
+    TOAST_CHECK(render(24000) && coverage()==0);
 
-    // 提前关闭的实际像素逐步消失；冻结阶段后不再跳到原生退场起点。
-    // Early dismissal progressively removes actual pixels without jumping from the frozen phase to the native exit start.
+    // 提前关闭的录制内容逐步消失；冻结阶段后不再跳到原生退场起点。
+    // Early dismissal progressively removes the recorded content without jumping from the frozen phase to the native exit start.
     const auto dismissed=api.show_toast(registration.mod_id,&toast);
-    TOAST_CHECK(render(25000,nullptr) && render(25500,nullptr));
+    TOAST_CHECK(render(25000) && render(25500));
     const auto beforeDismiss=coverage();
     TOAST_CHECK(api.dismiss_toast(registration.mod_id,dismissed));
-    TOAST_CHECK(render(25500,nullptr) && coverage()==beforeDismiss);
-    TOAST_CHECK(render(25750,nullptr) && coverage()>0 && coverage()<beforeDismiss);
-    TOAST_CHECK(render(26000,nullptr) && coverage()==0);
+    TOAST_CHECK(render(25500) && coverage()==beforeDismiss);
+    TOAST_CHECK(render(25750) && coverage()>0 && coverage()<beforeDismiss);
+    TOAST_CHECK(render(26000) && coverage()==0);
 
     // 两端动画都关闭后，首帧立即可见；卸载在下次帧中清除，存活的副本不再绘制。
     // With both transitions disabled, the first frame is immediately visible; unregister removes it on the next frame even if a snapshot survives.
     toast.fade_in_ms=toast.fade_out_ms=0;
     TOAST_CHECK(api.show_toast(registration.mod_id,&toast));
-    TOAST_CHECK(render(30000,nullptr) && coverage()>100000);
+    TOAST_CHECK(render(30000) && visible(0,170,900,400));
     auto snapshot=registry.GetToastFrame(30000).request;
     TOAST_CHECK(api.unregister_mod(registration.mod_id) && snapshot->cancelled.load());
-    TOAST_CHECK(render(30001,nullptr) && coverage()==0 && !input.IsMenuOpen());
-    if (output && *output) {
-        TOAST_CHECK(api.register_mod(&registration));
-        // 每种外观各导出一份预览帧序列。
-        // Export one preview frame sequence per appearance.
-        for (unsigned style=0;style<3;++style) {
-            toast=CrimsonToastDefaults();
-            toast.style=style;
-            toast.title=style ? "模组通知" : nullptr;
-            toast.subtitle=style ? "可选副标题" : nullptr;
-            toast.message=style ? "预设已应用\n修改将在返回游戏后生效。" : "预设已保存";
-            const char* name = style==CRIMSON_TOAST_EVENT ? "event" : style==CRIMSON_TOAST_PANEL ? "panel" : "short";
-            TOAST_CHECK(api.show_toast(registration.mod_id,&toast));
-            const auto base=40000+style*5000;
-            for (unsigned elapsed=0;elapsed<=4000;elapsed+=50) {
-                char filename[64]{};
-                std::snprintf(filename,sizeof(filename),"%s-frame-%04u.png",name,elapsed);
-                TOAST_CHECK(render(base+elapsed,filename));
-            }
-        }
-    }
-    std::printf("[PASS] Toast rendering with closed menu and native asset previews\n");
+    TOAST_CHECK(render(30001) && coverage()==0 && !input.IsMenuOpen());
+    std::printf("[PASS] Toast rendering with closed menu and native assets\n");
     return 0;
 }
 

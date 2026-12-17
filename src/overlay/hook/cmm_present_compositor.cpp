@@ -256,9 +256,6 @@ void PresentBackend::ReleaseGpuResourcesInternal(bool waitForGpu) {
     m_overlaySurface.Detach();
     m_overlayBatchPending = false;
     m_overlayPipelineAttempted = false;
-    m_overlayDrawnChain = 0;
-    m_overlayDrawnIndex = 0;
-    m_overlayDrawnGeneration = 0;
 
     for (std::size_t i = 0; i < kFrameSlots; ++i) {
         SafeRelease(&m_cmdLists[i]);
@@ -777,8 +774,8 @@ bool PresentBackend::BindD3D11(IDXGISwapChain* swapChain,
     return true;
 }
 
-// 提交一帧 D3D12 合成命令：选槽、拷贝 overlay、HDR 时先拷贝场景、绘制全屏三角形、记录 fence
-// Submit one D3D12 composite frame: pick a slot, copy the overlay, copy the scene first in HDR, draw the fullscreen triangle, record the fence
+// 提交一帧 D3D12 绘制：选槽、把原生批次直接绘制到当前后台缓冲（纹理合成回退路径保留）、记录 fence
+// Submit one D3D12 frame: pick a slot, draw the native batch straight onto the current back buffer (the texture-composite fallback is kept), record the fence
 bool PresentBackend::SubmitD3D12(IDXGISwapChain* swapChain, ID3D12CommandQueue* queueOverride,
                                  const rendering::GpuDrawBatch* nativeBatch, bool clearTarget) {
     ID3D12CommandQueue* activeQueue = queueOverride ? queueOverride : m_d3d12Queue;
@@ -1145,6 +1142,8 @@ PresentBackend::FrameResult PresentBackend::RenderOverlayOnly(
     // 批次溢出即失败：宁可放弃整帧叠加层，也不画出缺口的界面；错误进日志，不做静默丢弃
     // A rejected batch is a failure: the whole overlay frame is dropped rather than drawing a truncated UI, and the
     // failure is logged instead of being silently dropped
+    // 录制目标无法像 Direct2D 目标那样"丢失"，因此 recreateTarget 不再由本函数置位。
+    // The recording target cannot be "lost" the way a Direct2D target could, so recreateTarget is never set here.
     if (!m_overlayBatch.AcceptedAll()) {
         LogError("Overlay GPU batch rejected (instances=%zu); overlay frame dropped",
                  m_overlayBatch.Instances().size());
@@ -1152,11 +1151,10 @@ PresentBackend::FrameResult PresentBackend::RenderOverlayOnly(
     }
     if (!res.keepOpen) return res;
 
-    // 批次交给呈现线程提交；代次递增让"同一帧重复提交到同一后缓冲"可被识别
-    // The batch is handed to the present thread; the bumped generation lets a repeated submit of one frame onto
-    // one back buffer be recognized
+    // 批次交给呈现线程提交；置位后同一帧的每次底层呈现都会复用它，下一帧的录制一开头就把它作废
+    // The batch is handed to the present thread; once set, every underlying present of this frame reuses it, and the
+    // next frame's record retires it right at the start
     m_overlayBatchPending = true;
-    ++m_overlayBatchGeneration;
     res.submitted = true;
     return res;
 }
@@ -1179,37 +1177,19 @@ PresentBackend::FrameResult PresentBackend::SubmitPreparedOverlay(
     // 没有待提交的批次（本帧未录制，或录制失败、菜单已关闭）就什么都不画：叠加层不再有可复用的纹理来源。
     // Nothing is drawn while no batch is pending (this frame recorded nothing, the record failed, or the menu is
     // closed): the overlay has no reusable texture source any more.
-    if (!m_overlayBatchPending) return res;
+    // 空批次没有可见内容，直接跳过命令列表提交。
+    // An empty batch has nothing visible, so the command-list submission is skipped.
+    if (!m_overlayBatchPending || m_overlayBatch.Instances().empty()) return res;
 
-    // 同一帧重复提交保护：同一个后缓冲上只画一次同一代次的批次，否则预乘 alpha 会被叠加两次；
-    // 新的一帧带来新代次，因此真实帧与插帧仍各自画上同一份内容。
-    // Repeated-submit guard: one generation of the batch is drawn once per back buffer, otherwise premultiplied alpha
-    // is applied twice; a new frame carries a new generation, so real and generated frames each still get the content.
-    IDXGISwapChain3* swapChain3 = nullptr;
-    const bool haveIndex =
-        SUCCEEDED(swapChain->QueryInterface(__uuidof(IDXGISwapChain3), reinterpret_cast<void**>(&swapChain3))) &&
-        swapChain3 != nullptr;
-    UINT bbIndex = 0;
-    if (haveIndex) {
-        bbIndex = swapChain3->GetCurrentBackBufferIndex();
-        swapChain3->Release();
-    }
-    const std::uintptr_t chainToken = CanonicalComIdentityToken(swapChain);
-    if (haveIndex && chainToken == m_overlayDrawnChain && bbIndex == m_overlayDrawnIndex &&
-        m_overlayDrawnGeneration == m_overlayBatchGeneration) {
-        // 该后缓冲上已经有本帧的叠加层，无需重复绘制
-        // That back buffer already carries this frame's overlay, so nothing is drawn again
-        res.submitted = true;
-        return res;
-    }
-
+    // 帧生成的呈现线程行为：为每一张底层图像重新提交同一份批次，真实帧与插帧共用这一次界面绘制。
+    // 批次只含本帧 Begin() 之后录制的实例，且未录制/录制失败时 m_overlayBatchPending 为假，
+    // 所以第二次提交不可能画到上一帧的残留实例；同一次提交内批次也只录制一遍，不存在重复绘制。
+    // Frame-generation present thread behaviour: every underlying image re-submits the same batch, so the real frame
+    // and its generated frames share one UI draw. The batch only holds instances recorded after this frame's Begin(),
+    // and m_overlayBatchPending stays false when nothing was recorded, so a second submit can never draw a previous
+    // frame's instances; one submit records the batch exactly once, so nothing is drawn twice.
     res.submitted = m_isD3D12 ? SubmitD3D12(swapChain, perFrameQueue, &m_overlayBatch)
                              : SubmitD3D11(swapChain, &m_overlayBatch);
-    if (res.submitted) {
-        m_overlayDrawnChain = chainToken;
-        m_overlayDrawnIndex = bbIndex;
-        m_overlayDrawnGeneration = m_overlayBatchGeneration;
-    }
     return res;
 }
 
@@ -1250,8 +1230,8 @@ bool PresentBackend::SubmitNativeHud(IDXGISwapChain* swapChain, ID3D12CommandQue
     return submitted;
 }
 
-// 渲染一帧并提交：使用 D3D12 或 D3D11 原生绘制与 GPU 合成
-// Render and submit one frame: submit native drawing or GPU compositing via D3D12 or D3D11
+// 渲染一帧并提交：菜单回调录制进 GPU 批次，由 D3D12 或 D3D11 原生绘制一次提交
+// Render and submit one frame: the menu callback records into a GPU batch that D3D12 or D3D11 draws natively in one submission
 PresentBackend::FrameResult PresentBackend::RenderAndSubmit(
     IDXGISwapChain* swapChain, ID3D12CommandQueue* perFrameQueue,
     HMODULE selfModule, const PresentRenderCallback& renderCb) {
@@ -1286,19 +1266,6 @@ PresentBackend::FrameResult PresentBackend::RenderAndSubmit(
     // (there is no longer an overlay texture to composite)
     res.submitted = m_isD3D12 ? SubmitD3D12(swapChain, perFrameQueue, &m_overlayBatch)
                              : SubmitD3D11(swapChain, &m_overlayBatch);
-    if (res.submitted) {
-        // 记录本次提交的后缓冲，避免同一帧被重复画到同一图像上
-        // Record the back buffer of this submit so one frame is never drawn onto one image twice
-        IDXGISwapChain3* swapChain3 = nullptr;
-        m_overlayDrawnChain = CanonicalComIdentityToken(swapChain);
-        m_overlayDrawnIndex = 0;
-        if (SUCCEEDED(swapChain->QueryInterface(__uuidof(IDXGISwapChain3), reinterpret_cast<void**>(&swapChain3))) &&
-            swapChain3) {
-            m_overlayDrawnIndex = swapChain3->GetCurrentBackBufferIndex();
-            swapChain3->Release();
-        }
-        m_overlayDrawnGeneration = m_overlayBatchGeneration;
-    }
     return res;
 }
 

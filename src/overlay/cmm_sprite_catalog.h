@@ -2,7 +2,7 @@
 // Sprite atlas catalog: enums of game-extracted UI atlases and each sprite's UV rect, used by the overlay renderer
 #pragma once
 
-#include <d2d1.h>
+#include "rendering/cmm_gfx.h"
 #include <cstdint>
 #include "cmm_key_icons.h"
 
@@ -290,7 +290,7 @@ struct SpriteInfo {
     AtlasId atlas = AtlasId::CommonBg00;
     // 源矩形（left, top, right, bottom）
     // Source rect (left, top, right, bottom)
-    D2D1_RECT_F rect{0, 0, 0, 0};
+    gfx::Rect rect{};
 };
 
 inline SpriteInfo GetKeyboardBindingIcon(unsigned vk, wchar_t punctuation) {

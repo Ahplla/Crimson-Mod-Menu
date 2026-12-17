@@ -1,6 +1,8 @@
 #include "../cmm_font_loader.h"
-// Crimson Mod Menu 覆盖层 UI 控件渲染实现：暗色背景、页签栏、设置列表/详情面板、键位提示条、鼠标光标等控件的 Direct2D 绘制
-// Crimson Mod Menu overlay UI widget rendering: Direct2D drawing of the dark backdrop, tab bar, setting list / details panel, keyguide bar, mouse cursor and other widgets
+// Crimson Mod Menu 覆盖层 UI 控件渲染实现：暗色背景、页签栏、设置列表/详情面板、键位提示条、鼠标光标等控件
+// 通过 gfx::Surface 记录为 GPU 实例
+// Crimson Mod Menu overlay UI widget rendering: draws the dark backdrop, tab bar, setting list / details panel,
+// keyguide bar, mouse cursor and other widgets through gfx::Surface, which records them as GPU instances
 #include "cmm_ui_widgets.h"
 #include "../cmm_ime_candidates.h"
 #include "cmm_radial_menu.h"
@@ -482,7 +484,7 @@ void DrawUnifiedTextField(const RenderContext& ctx,
             const std::size_t s1 = std::max(selAnchor, caretByte);
             const auto u0 = static_cast<UINT32>(Utf8ToWide(buffer.substr(0, s0)).size());
             const auto u1 = static_cast<UINT32>(Utf8ToWide(buffer.substr(0, s1)).size());
-            // 命中矩形以布局坐标为原点，按滚动偏移平移到文本框内。
+            // 命中矩形使用布局坐标，按滚动偏移平移到文本框内。
             // Hit rectangles use layout coordinates and shift by the scroll offset into the field.
             std::vector<gfx::Rect> hits;
             if (layout->HitTestRange(u0, u1 - u0, hits)) {

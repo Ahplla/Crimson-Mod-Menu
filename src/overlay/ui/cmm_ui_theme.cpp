@@ -1,5 +1,7 @@
-// 覆盖层 UI 主题：D2D 画刷与 DWrite 文本格式的创建/释放、游戏原版配色（溯源见 GameCSS 注释）、字体与抗锯齿设置、阴影文字与渐隐线绘制
-// Overlay UI theme: creation/release of D2D brushes and DWrite text formats, game-original palette (traced in GameCSS comments), font & antialiasing setup, shadowed text and fade-line drawing
+// 覆盖层 UI 主题：gfx::Brush 与 gfx::TextFormat 的创建/释放、游戏原版配色（溯源见 GameCSS 注释）、
+// 字体与抗锯齿设置、阴影文字与渐隐线绘制
+// Overlay UI theme: creation/release of gfx brushes and gfx text formats, game-original palette (traced in
+// GameCSS comments), font & antialiasing setup, shadowed text and fade-line drawing
 #include "cmm_ui_theme.h"
 #include "../cmm_font_loader.h"
 #include "../cmm_font_stack.h"
@@ -120,8 +122,8 @@ void UiTheme::ReleaseTextFormats() {
 }
 
 
-// 释放主题持有的全部 D2D/DWrite 资源并复位缓存状态
-// Release every D2D/DWrite resource held by the theme and reset cached state
+// 释放主题持有的全部画刷与文本样式资源并复位缓存状态
+// Release every brush and text-format resource held by the theme and reset cached state
 void UiTheme::Release() {
     {
         std::lock_guard<std::mutex> lock(m_valueFormatMutex);
@@ -311,8 +313,8 @@ gfx::Brush* UiTheme::BottomFadeBrush(float bottomY) const noexcept {
     return BottomFadeBrush(bottomY - 260.0f, bottomY);
 }
 
-// 按语言解析字体并创建全部 DWrite 文本格式
-// Resolve the font for the language and create all DWrite text formats
+// 按语言解析字体并创建全部 gfx 文本样式（字号、对齐、换行、行距与字体栈）
+// Resolve the font for the language and create every gfx text format (size, alignment, wrapping, leading, stack)
 void UiTheme::CreateTextFormats(const std::string& langCode) {
     ++m_textFormatRevision;
     ClearLayoutCache();
@@ -486,8 +488,8 @@ void UiTheme::DrawTextStroked(gfx::Surface* dc, const std::wstring& text,
 }
 
 
-// 用 DWrite 布局测量文本宽度；创建布局失败时按每字符 16px 估算
-// Measure text width with a DWrite layout; fall back to 16px per character when layout creation fails
+// 通过绘制目标排版并缓存布局；创建失败返回空指针，调用方按无文字处理
+// Lay out through the drawing target and cache the result; a failed creation returns null and the caller draws no text
 gfx::TextLayoutView* UiTheme::AcquireTextLayout(const std::wstring& text, gfx::TextFormat* format,
                                                 float width, float height) const {
     if (!format || text.empty()) return nullptr;

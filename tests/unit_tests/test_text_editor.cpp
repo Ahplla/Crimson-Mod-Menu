@@ -5,10 +5,11 @@
 #include "overlay/ui/cmm_external_text_editor.h"
 #include "mod_discovery/cmm_registry.h"
 #include "core/cmm_config.h"
-#include <wrl/client.h>
+#include "test_gfx_record.h"
+
 #include <cstdio>
 #include <cmath>
-#include <fstream>
+#include <cstring>
 #include <thread>
 
 #define EDIT_EXPECT(condition) do { if (!(condition)) { std::printf("[FAIL] %s:%d: %s\n", __FILE__, __LINE__, #condition); return 1; } } while (false)
@@ -71,28 +72,31 @@ int TestUnifiedTextEditor() {
 }
 
 int TestExternalTextEditorRendering() {
-    using Microsoft::WRL::ComPtr;
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-    ComPtr<ID2D1Factory> d2d;
-    ComPtr<IDWriteFactory> dwrite;
-    ComPtr<ID2D1DCRenderTarget> target;
-    EDIT_EXPECT(SUCCEEDED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, __uuidof(ID2D1Factory), nullptr, reinterpret_cast<void**>(d2d.GetAddressOf()))));
-    EDIT_EXPECT(SUCCEEDED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory), reinterpret_cast<IUnknown**>(dwrite.GetAddressOf()))));
-    HDC dc = CreateCompatibleDC(nullptr);
-    BITMAPINFO info{};
-    info.bmiHeader = {sizeof(BITMAPINFOHEADER), 1920, -1080, 1, 32, BI_RGB};
-    void* pixels = nullptr;
-    HBITMAP bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &pixels, nullptr, 0);
-    auto oldBitmap = SelectObject(dc, bitmap);
-    const auto props = D2D1::RenderTargetProperties(D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
-    EDIT_EXPECT(SUCCEEDED(d2d->CreateDCRenderTarget(&props, &target)));
-    RECT rect{0,0,1920,1080};
-    EDIT_EXPECT(SUCCEEDED(target->BindDC(dc, &rect)));
+    // 绘制目标把编辑器绘制折算成实例，区域比较改在记录的实例列表上进行。
+    // The drawing target folds editor drawing into instances, so region comparisons run on the record.
+    cmm::test::GfxRecord record;
+    record.Attach(1920, 1080);
+    auto& surface = record.surface;
+    using Instance = cmm::rendering::GpuDrawBatch::Instance;
+    const auto sameRecords = [](const std::vector<Instance>& left, const std::vector<Instance>& right) {
+        return left.size() == right.size() &&
+            (left.empty() || std::memcmp(left.data(), right.data(), left.size() * sizeof(Instance)) == 0);
+    };
+    // 区域实例：只保留与该矩形相交的记录，等价于旧的逐像素窗口比较。
+    // Region instances: keep only the records intersecting the rectangle, matching the former pixel window.
+    const auto regionInstances = [](const std::vector<Instance>& list, const cmm::rendering::Rect& area) {
+        std::vector<Instance> out;
+        for (const auto& instance : list)
+            if (instance.bounds[2] > area.left && instance.bounds[0] < area.right &&
+                instance.bounds[3] > area.top && instance.bounds[1] < area.bottom) out.push_back(instance);
+        return out;
+    };
     auto& renderer = cmm::OverlayRenderer::Instance();
     auto& input = cmm::OverlayInput::Instance();
     auto& registry = cmm::ModRegistry::Instance();
     registry.Clear(); input.Reset(); input.SetMenuOpen(true); input.SetActiveDevice(cmm::InputDevice::KeyboardMouse);
-    EDIT_EXPECT(renderer.Initialize(target.Get(), dwrite.Get(), GetModuleHandleW(nullptr)));
+    EDIT_EXPECT(renderer.Initialize(GetModuleHandleW(nullptr)));
     renderer.NotifyOpened();
     struct Page {
         CrimsonTextEditorHandle handle = 0;
@@ -127,9 +131,9 @@ int TestExternalTextEditorRendering() {
     EDIT_EXPECT(TestApi().open_custom_page(mod.mod_id, "editor", &callbacks, &page));
     EDIT_EXPECT(page.enters == 0);
     auto render = [&] {
-        target->BeginDraw(); target->Clear(D2D1::ColorF(0,0,0,0));
-        const bool keep = renderer.RenderFrame(target.Get(), 1920, 1080, "zho-cn");
-        return SUCCEEDED(target->EndDraw()) && keep;
+        record.Begin(); surface.Clear({0,0,0,0});
+        const bool keep = renderer.RenderFrame(&surface, 1920, 1080, "zho-cn");
+        return record.batch.AcceptedAll() && keep;
     };
     EDIT_EXPECT(render());
     EDIT_EXPECT(page.enters == 1 && (page.flags & CRIMSON_EDITOR_FOCUSED));
@@ -219,15 +223,6 @@ int TestExternalTextEditorRendering() {
     EDIT_EXPECT(field->editor.text == oldText + "2");
     EDIT_EXPECT(clickPad(cmm::ui::VirtualPadButtonId::X));
     EDIT_EXPECT(field->editor.text == oldText);
-    {
-        BITMAPFILEHEADER file{};
-        file.bfType = 0x4d42; file.bfOffBits = sizeof(file) + sizeof(BITMAPINFOHEADER);
-        file.bfSize = file.bfOffBits + 1920 * 1080 * 4;
-        std::ofstream preview("build/controller-keyboard-preview.bmp", std::ios::binary);
-        preview.write(reinterpret_cast<const char*>(&file), sizeof(file));
-        preview.write(reinterpret_cast<const char*>(&info.bmiHeader), sizeof(BITMAPINFOHEADER));
-        preview.write(static_cast<const char*>(pixels), 1920 * 1080 * 4);
-    }
     cmm::HostConfigStore::Instance().UpdateVirtualGamepadOverlay(false);
     EDIT_EXPECT(render());
     for (const auto& key : model.virtualKeyboard.keys) {
@@ -269,38 +264,20 @@ int TestExternalTextEditorRendering() {
         if (key.kind == cmm::ui::VirtualKeyKind::PreviousCandidatePage || key.kind == cmm::ui::VirtualKeyKind::NextCandidatePage) EDIT_EXPECT(key.label.empty());
     }
     EDIT_EXPECT(candidateKeys == 9);
-    D2D1_RECT_F pageKeyBounds{};
+    cmm::rendering::Rect pageKeyBounds{};
     for (const auto& key : model.virtualKeyboard.keys)
         if (key.kind == cmm::ui::VirtualKeyKind::PreviousCandidatePage) pageKeyBounds = key.bounds;
-    auto pagePixels = [&] {
-        std::vector<std::uint32_t> result;
-        const int centerX = static_cast<int>((pageKeyBounds.left + pageKeyBounds.right) / 2);
-        const int centerY = static_cast<int>((pageKeyBounds.top + pageKeyBounds.bottom) / 2);
-        for (int y = centerY - 14; y < centerY + 14; ++y)
-            for (int x = centerX - 24; x < centerX + 24; ++x)
-                result.push_back(static_cast<const std::uint32_t*>(pixels)[y * 1920 + x]);
-        return result;
-    };
-    const auto keyboardPagingPixels = pagePixels();
+    const auto keyboardPaging = regionInstances(record.Instances(), pageKeyBounds);
     input.SetActiveDevice(cmm::InputDevice::Gamepad);
     EDIT_EXPECT(render());
-    EDIT_EXPECT(keyboardPagingPixels != pagePixels());
-    {
-        BITMAPFILEHEADER file{};
-        file.bfType = 0x4d42; file.bfOffBits = sizeof(file) + sizeof(BITMAPINFOHEADER);
-        file.bfSize = file.bfOffBits + 1920 * 1080 * 4;
-        std::ofstream image("build/text-editor-keyboard.bmp", std::ios::binary);
-        image.write(reinterpret_cast<const char*>(&file), sizeof(file));
-        image.write(reinterpret_cast<const char*>(&info.bmiHeader), sizeof(BITMAPINFOHEADER));
-        image.write(static_cast<const char*>(pixels), 1920 * 1080 * 4);
-    }
+    EDIT_EXPECT(!sameRecords(keyboardPaging, regionInstances(record.Instances(), pageKeyBounds)));
     // 首项长词可以独占候选容器，但仍为两侧翻页键及间距保留完整空间。
     // A long first candidate can occupy the candidate container while reserving both paging buttons and gaps in full.
     candidates.candidates={std::string(400,'W'),"short","i"};candidates.selectedInPage=0;
     cmm::TsfImeManager::Instance().SetImmFallbackSnapshot(candidates);
     EDIT_EXPECT(render());
     candidateKeys=0;
-    D2D1_RECT_F longCandidate{}, previousPage{}, nextPage{};
+    cmm::rendering::Rect longCandidate{}, previousPage{}, nextPage{};
     for (const auto& key : model.virtualKeyboard.keys) {
         if (key.kind==cmm::ui::VirtualKeyKind::Candidate) { ++candidateKeys;longCandidate=key.bounds; }
         if (key.kind==cmm::ui::VirtualKeyKind::PreviousCandidatePage) previousPage=key.bounds;
@@ -378,12 +355,22 @@ int TestExternalTextEditorRendering() {
     EDIT_EXPECT(render());
     model.animModalStartTicks[3] = GetTickCount64() - 1000;
     EDIT_EXPECT(render());
-    const auto dimPixel = static_cast<const uint32_t*>(pixels)[10 * 1920 + 10];
+    // 遮罩处的实例列表必须逐字节一致：叠加上层确认窗不能加深下层遮罩。
+    // The instance list at the dimming point must stay byte-identical: a stacked confirmation must not deepen it.
+    const auto recordsAt = [](const std::vector<Instance>& list, float x, float y) {
+        std::vector<Instance> out;
+        for (const auto& instance : list)
+            if (instance.bounds[0] <= x && instance.bounds[2] >= x &&
+                instance.bounds[1] <= y && instance.bounds[3] >= y) out.push_back(instance);
+        return out;
+    };
+    const auto dimRecords = recordsAt(record.Instances(), 10.0f, 10.0f);
+    EDIT_EXPECT(!dimRecords.empty());
     const auto lowerStart = model.animModalStartTicks[3];
     model.confirmModal.active = true;
     EDIT_EXPECT(render());
     EDIT_EXPECT(model.animModalStartTicks[3] == lowerStart);
-    EDIT_EXPECT(static_cast<const uint32_t*>(pixels)[10 * 1920 + 10] == dimPixel);
+    EDIT_EXPECT(sameRecords(recordsAt(record.Instances(), 10.0f, 10.0f), dimRecords));
     model.confirmModal.active = false;
     EDIT_EXPECT(render());
     EDIT_EXPECT(model.animModalStartTicks[3] == lowerStart);
@@ -392,8 +379,6 @@ int TestExternalTextEditorRendering() {
     EDIT_EXPECT(TestApi().get_text_editor_text(page.handle, nullptr, 0) == 0);
     field.reset();
     renderer.Release(); registry.Clear(); input.SetMenuOpen(false);
-    target.Reset(); dwrite.Reset(); d2d.Reset();
-    SelectObject(dc, oldBitmap); DeleteObject(bitmap); DeleteDC(dc);
     CoUninitialize();
     std::printf("[PASS] TestExternalTextEditorRendering\n");
     return 0;

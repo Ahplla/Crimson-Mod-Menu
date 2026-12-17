@@ -10,10 +10,8 @@
 #include "overlay/ui/cmm_ui_controller.h"
 #include "core/cmm_config.h"
 #include "bridge/cmm_i18n.h"
+#include "test_gfx_record.h"
 
-#include <d2d1.h>
-#include <wincodec.h>
-#include <wrl/client.h>
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -329,8 +327,7 @@ int TestModEnabler() {
 
     // 9. 可选目检：CMM_DUMP_MOD_ENABLER=<png> 时渲染真实模组列表（一个禁用、一个待重启）。
     // 9. Optional visual check: with CMM_DUMP_MOD_ENABLER=<png>, render the real mod list (one disabled, one pending restart).
-    if (const char* dump = std::getenv("CMM_DUMP_MOD_ENABLER")) {
-        using Microsoft::WRL::ComPtr;
+    if (std::getenv("CMM_DUMP_MOD_ENABLER")) {
         registry.Clear();
         ENABLE_CHECK(RegisterNamed("CrimsonModMenu", "Crimson Mod Menu", "1.0.0", "dofo7777"));
         ENABLE_CHECK(RegisterNamed("photo_mode", "Photo Mode", "2.1.0", "Lens"));
@@ -341,26 +338,18 @@ int TestModEnabler() {
         registry.ClearDialogs();
         ENABLE_CHECK(SUCCEEDED(CoInitializeEx(nullptr, COINIT_MULTITHREADED)));
         struct ComScope { ~ComScope() { CoUninitialize(); } } comScope;
-        ComPtr<IWICImagingFactory> wic;
-        ComPtr<IWICBitmap> bitmap;
-        ComPtr<ID2D1Factory> factory;
-        ComPtr<ID2D1RenderTarget> target;
-        ComPtr<IDWriteFactory> dwrite;
-        ENABLE_CHECK(SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wic))));
-        ENABLE_CHECK(SUCCEEDED(wic->CreateBitmap(1920, 1080, GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad, &bitmap)));
-        ENABLE_CHECK(SUCCEEDED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, factory.GetAddressOf())));
-        const auto props = D2D1::RenderTargetProperties(D2D1_RENDER_TARGET_TYPE_SOFTWARE,
-            D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED), 96, 96);
-        ENABLE_CHECK(SUCCEEDED(factory->CreateWicBitmapRenderTarget(bitmap.Get(), props, &target)));
-        ENABLE_CHECK(SUCCEEDED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
-            reinterpret_cast<IUnknown**>(dwrite.GetAddressOf()))));
-        // 截图固定使用英文，与系统语言无关。
-        // The screenshot always uses English regardless of the system language.
+        // 目检入口把模组列表录制进 GPU 批次，不再导出 WIC 位图。
+        // The visual-check entry records the mod list into a GPU batch instead of exporting a WIC bitmap.
+        test::GfxRecord record;
+        record.Attach(1920, 1080);
+        auto& surface = record.surface;
+        // 目检固定使用英文，与系统语言无关。
+        // The visual check always uses English regardless of the system language.
         const auto previousLanguage = I18nManager::Instance().GetActiveLanguage();
         I18nManager::Instance().SetActiveLanguage("eng");
         {
             UiController view;
-            ENABLE_CHECK(view.Initialize(target.Get(), dwrite.Get(), GetModuleHandleW(nullptr)));
+            ENABLE_CHECK(view.Initialize(&surface, GetModuleHandleW(nullptr)));
             view.NotifyOpened();
             auto& viewModel = view.TestModel();
             viewModel.Rebuild("eng");
@@ -370,26 +359,23 @@ int TestModEnabler() {
                 viewModel.selectedRowIndex = focus;
                 viewModel.fadeProgress = 1;
                 viewModel.fadeLastTick = GetTickCount64() - 16;
-                target->BeginDraw();
-                target->Clear(D2D1::ColorF(0.07f, 0.075f, 0.08f, 1));
-                ENABLE_CHECK(view.RenderFrame(target.Get(), 1920, 1080, I18nManager::Instance().GetActiveLanguage()));
-                ENABLE_CHECK(SUCCEEDED(target->EndDraw()));
+                record.Begin();
+                surface.Clear({0.07f, 0.075f, 0.08f, 1});
+                ENABLE_CHECK(view.RenderFrame(&surface, 1920, 1080, I18nManager::Instance().GetActiveLanguage()));
+                ENABLE_CHECK(record.batch.AcceptedAll());
                 Sleep(10);
             }
-            const std::filesystem::path filename(dump);
-            if (filename.has_parent_path()) std::filesystem::create_directories(filename.parent_path(), ec);
-            ComPtr<IWICStream> stream;
-            ComPtr<IWICBitmapEncoder> encoder;
-            ComPtr<IWICBitmapFrameEncode> frame;
-            ENABLE_CHECK(SUCCEEDED(wic->CreateStream(&stream)));
-            ENABLE_CHECK(SUCCEEDED(stream->InitializeFromFilename(filename.c_str(), GENERIC_WRITE)));
-            ENABLE_CHECK(SUCCEEDED(wic->CreateEncoder(GUID_ContainerFormatPng, nullptr, &encoder)));
-            ENABLE_CHECK(SUCCEEDED(encoder->Initialize(stream.Get(), WICBitmapEncoderNoCache)));
-            ENABLE_CHECK(SUCCEEDED(encoder->CreateNewFrame(&frame, nullptr)));
-            ENABLE_CHECK(SUCCEEDED(frame->Initialize(nullptr)));
-            ENABLE_CHECK(SUCCEEDED(frame->WriteSource(bitmap.Get(), nullptr)));
-            ENABLE_CHECK(SUCCEEDED(frame->Commit()) && SUCCEEDED(encoder->Commit()));
-            std::printf("[INFO] mod enabler frame written to %s\n", dump);
+            // 最后一帧必须同时画出整份列表与焦点行，禁用与待重启两个模组都在其中。
+            // The last frame must record the list and the focused row, covering both the disabled and pending mods.
+            ENABLE_CHECK(!record.Instances().empty());
+            const auto covered = [&](const ui::DisplayRow& row) {
+                for (const auto& instance : record.Instances())
+                    if (instance.bounds[2] > row.bounds.left && instance.bounds[0] < row.bounds.right &&
+                        instance.bounds[3] > row.bounds.top && instance.bounds[1] < row.bounds.bottom) return true;
+                return false;
+            };
+            ENABLE_CHECK(covered(viewModel.rows[focus]));
+            ENABLE_CHECK(covered(viewModel.rows[RowOf(viewModel, "better_hud")]));
         }
         OverlayAssets::Instance().ReleaseResources();
         I18nManager::Instance().SetActiveLanguage(previousLanguage);

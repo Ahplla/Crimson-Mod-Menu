@@ -283,16 +283,55 @@ struct Paint {
 
 // 批次借用调用方的文字、样式与图片，提交前保持它们有效。
 // A batch borrows text, styles and images. Keep them alive through submission.
+class PathBuilder;
+
 class DrawList {
     std::vector<CrimsonDrawCommand> commands_;
+    // 路径点由批次持有副本，链式写法在提交前一直有效；deque 保证既有缓冲区地址稳定。
+    // The batch owns a copy of every path point set so a chained call stays valid through submission; a deque
+    // keeps existing buffers at stable addresses.
+    std::deque<std::vector<CrimsonPathPoint>> paths_;
     CrimsonDrawCommand& Add(CrimsonDrawKind kind, Point a, Point b) {
         auto& c=commands_.emplace_back();
         c.kind=kind; c.left=a.x; c.top=a.y; c.right=b.x; c.bottom=b.y;
         return c;
     }
+    // 复制或移动后把路径命令重新绑定到本批次的缓冲区，避免指向源批次。
+    // Rebind path commands to this batch's buffers after a copy or move so none points at the source batch.
+    void RebindPaths() {
+        size_t next=0;
+        for (auto& c : commands_) {
+            if (c.kind!=CRIMSON_DRAW_PATH_FILL && c.kind!=CRIMSON_DRAW_PATH_STROKE) continue;
+            if (next>=paths_.size()) { c.path_points=nullptr; c.path_point_count=0; continue; }
+            const auto& stored=paths_[next++];
+            c.path_points=stored.data();
+            c.path_point_count=static_cast<uint32_t>(stored.size());
+        }
+    }
 public:
-    void Clear() { commands_.clear(); }
+    DrawList() = default;
+    DrawList(const DrawList& other) : commands_(other.commands_), paths_(other.paths_) { RebindPaths(); }
+    DrawList& operator=(const DrawList& other) {
+        if (this!=&other) { commands_=other.commands_; paths_=other.paths_; RebindPaths(); }
+        return *this;
+    }
+    DrawList(DrawList&& other) noexcept : commands_(std::move(other.commands_)), paths_(std::move(other.paths_)) {
+        other.commands_.clear(); other.paths_.clear(); RebindPaths();
+    }
+    DrawList& operator=(DrawList&& other) noexcept {
+        if (this!=&other) {
+            commands_=std::move(other.commands_); paths_=std::move(other.paths_);
+            other.commands_.clear(); other.paths_.clear(); RebindPaths();
+        }
+        return *this;
+    }
+    void Clear() { commands_.clear(); paths_.clear(); }
     size_t Size() const { return commands_.size(); }
+    // 只读访问已记录的命令：调用方可在提交前检查或按宿主能力回退，引用在下次追加或清空后失效。
+    // Read-only access to the recorded commands so a caller can inspect them or fall back per host capability;
+    // the reference lapses on the next append or clear.
+    const CrimsonDrawCommand& At(size_t index) const { return commands_.at(index); }
+    const std::vector<CrimsonDrawCommand>& Commands() const { return commands_; }
     void Line(Point a, Point b, Paint paint) {
         auto& c=Add(CRIMSON_DRAW_LINE,a,b);
         c.color=paint.color; c.stroke_width=paint.stroke;
@@ -333,6 +372,45 @@ public:
             return Point{s*s*a.x+2*s*t*b.x+t*t*c.x,s*s*a.y+2*s*t*b.y+t*t*c.y};
         },paint,segments);
     }
+    // 填充一个简单多边形：点集在提交前拷贝到批次内部，首尾自动闭合。
+    // Fill one simple polygon: the point set is copied into the batch, which closes the outline implicitly.
+    // 点数少于 3 或超过 CRIMSON_DRAW_MAX_PATH_POINTS 时返回 false 且不追加命令。
+    // Returns false without appending a command when the count is below 3 or above CRIMSON_DRAW_MAX_PATH_POINTS.
+    bool FillPath(const CrimsonPathPoint* points, size_t count, CrimsonColorRGBA color) {
+        return AddPath(CRIMSON_DRAW_PATH_FILL,points,count,color,0.f);
+    }
+    // 描边一条开放折线：线宽取 width，端点与拐点均为圆头圆角。
+    // Stroke one open polyline: width supplies the line width, with round caps and round joins.
+    // 点数少于 2 或超过 CRIMSON_DRAW_MAX_PATH_POINTS 时返回 false 且不追加命令。
+    // Returns false without appending a command when the count is below 2 or above CRIMSON_DRAW_MAX_PATH_POINTS.
+    bool StrokePath(const CrimsonPathPoint* points, size_t count, CrimsonColorRGBA color, float width) {
+        return AddPath(CRIMSON_DRAW_PATH_STROKE,points,count,color,width);
+    }
+    // 两种路径共用同一份尾字段：几何写在 path_points，包围框取点集范围。
+    // Both path kinds share the same tail fields: the geometry lives in path_points and the bounding box covers
+    // the point set, so a degenerate horizontal or vertical path stays valid.
+    bool AddPath(CrimsonDrawKind kind, const CrimsonPathPoint* points, size_t count, CrimsonColorRGBA color, float width) {
+        if (!points || count < (kind==CRIMSON_DRAW_PATH_STROKE ? 2u : 3u) || count > CRIMSON_DRAW_MAX_PATH_POINTS) return false;
+        float left=points[0].x, top=points[0].y, right=left, bottom=top;
+        for (size_t i=0;i<count;++i) {
+            const auto& p=points[i];
+            // 非有限坐标会让三角化与线段失效，因此在记录命令前丢弃。
+            // Non-finite coordinates would corrupt the triangulation and the segments, so drop them before recording.
+            if (!std::isfinite(p.x) || !std::isfinite(p.y)) return false;
+            left=(std::min)(left,p.x); top=(std::min)(top,p.y);
+            right=(std::max)(right,p.x); bottom=(std::max)(bottom,p.y);
+        }
+        paths_.emplace_back(points,points+count);
+        auto& c=commands_.emplace_back();
+        c.kind=kind; c.left=left; c.top=top; c.right=right; c.bottom=bottom;
+        c.color=color; c.stroke_width=width;
+        c.path_points=paths_.back().data();
+        c.path_point_count=static_cast<uint32_t>(count);
+        return true;
+    }
+    // 路径构建器：从起点开始追加直线与曲线段，最后提交填充或描边。
+    // A path builder: start at a point, append line and curve segments, then submit a fill or a stroke.
+    PathBuilder Path(Point start);
     void Rect(Point a, Point b, Paint paint, float radius=0) {
         auto& c=Add(radius>0 ? (paint.stroke>0 ? CRIMSON_DRAW_ROUNDED_RECT : CRIMSON_DRAW_FILL_ROUNDED_RECT)
                              : (paint.stroke>0 ? CRIMSON_DRAW_RECT : CRIMSON_DRAW_FILL_RECT),a,b);
@@ -352,10 +430,16 @@ public:
         c.color=first; c.color_secondary=second; c.gradient_vertical=vertical ? 1.f : 0.f;
     }
     void Text(Point a, Point b, const char* value, const CrimsonDrawTextParams* style=nullptr) {
+        // 空指针文本会让宿主拒绝整批，与 Polyline 一样在记录前跳过。
+        // A null string makes the host reject the whole batch, so skip it before recording, as Polyline does.
+        if (!value) return;
         auto& c=Add(CRIMSON_DRAW_TEXT_UTF8,a,b);
         c.utf8=value; c.text_style=style;
     }
     void Text(Point a, Point b, const wchar_t* value, const CrimsonDrawTextParams* style=nullptr) {
+        // 同上：空指针不记录，避免一次笔误丢掉整批命令。
+        // Same as above: record nothing for a null string so one typo cannot drop the whole batch.
+        if (!value) return;
         auto& c=Add(CRIMSON_DRAW_TEXT_WIDE,a,b);
         c.wide=value; c.text_style=style;
     }
@@ -377,6 +461,85 @@ public:
     }
 };
 
+// 路径构建器：从起点开始记录折线点，曲线段在内部展平，最后按填充或描边提交。
+// A path builder: start at a point, record polyline points, flatten curve segments internally and then submit
+// the run as a fill or a stroke.
+// 点集由批次拥有副本，因此链式写法在提交前一直有效，不需要调用方保留数组。
+// The batch owns a copy of the points, so a chained call needs no caller-owned array and stays valid through
+// submission.
+//     batch.Path({24, 80}).LineTo({80, 62}).CubicTo({120, 40}, {180, 96}, {252, 58}).Stroke(color, 2.0f);
+class PathBuilder {
+public:
+    PathBuilder(DrawList& list, Point start) : list_(&list) { points_.push_back({start.x, start.y}); }
+    // 追加一段直线到新端点。
+    // Append a straight segment to a new endpoint.
+    PathBuilder& LineTo(Point to) {
+        Append(to);
+        return *this;
+    }
+    // 追加一段二次贝塞尔曲线，展平为 segments 段直线，默认 16 段。
+    // Append one quadratic Bezier segment flattened into segments straight segments, 16 by default.
+    PathBuilder& QuadraticTo(Point control, Point to, unsigned segments=16) {
+        const Point from=Last();
+        segments=std::clamp(segments,1u,128u);
+        for (unsigned i=1;i<=segments;++i) {
+            const float t=float(i)/float(segments), s=1.f-t;
+            Append({s*s*from.x+2.f*s*t*control.x+t*t*to.x,
+                    s*s*from.y+2.f*s*t*control.y+t*t*to.y});
+        }
+        return *this;
+    }
+    // 追加一段三次贝塞尔曲线，展平为 segments 段直线，默认 16 段。
+    // Append one cubic Bezier segment flattened into segments straight segments, 16 by default.
+    PathBuilder& CubicTo(Point control1, Point control2, Point to, unsigned segments=16) {
+        const Point from=Last();
+        segments=std::clamp(segments,1u,128u);
+        for (unsigned i=1;i<=segments;++i) {
+            const float t=float(i)/float(segments), s=1.f-t;
+            Append({s*s*s*from.x+3.f*s*s*t*control1.x+3.f*s*t*t*control2.x+t*t*t*to.x,
+                    s*s*s*from.y+3.f*s*s*t*control1.y+3.f*s*t*t*control2.y+t*t*t*to.y});
+        }
+        return *this;
+    }
+    // 描边时回到起点形成闭合轮廓；填充本来就自动闭合，因此对填充没有影响。
+    // Return to the start point so a stroke closes its outline; a fill closes implicitly and needs no call.
+    PathBuilder& Close() {
+        if (points_.size()>2 && !overflowed_) Append({points_.front().x, points_.front().y});
+        return *this;
+    }
+    // 提交简单多边形填充；点数不足 3 个或已超上限时返回 false。
+    // Submit a simple polygon fill; returns false when fewer than 3 points or the cap is exceeded.
+    bool Fill(CrimsonColorRGBA color) { return Submit(CRIMSON_DRAW_PATH_FILL,color,0.f); }
+    // 提交圆头折线描边，线宽取 width；点数不足 2 个时返回 false。
+    // Submit a round-capped polyline stroke with the given width; returns false with fewer than 2 points.
+    bool Stroke(CrimsonColorRGBA color, float width) { return Submit(CRIMSON_DRAW_PATH_STROKE,color,width); }
+    // 当前记录的点数。
+    // The number of points recorded so far.
+    size_t Size() const { return points_.size(); }
+    // 点数是否已超单条路径上限，此时提交必然失败。
+    // Whether the point count already exceeds the per-path cap, in which case every submission fails.
+    bool Overflowed() const { return overflowed_; }
+private:
+    Point Last() const { return {points_.back().x, points_.back().y}; }
+    void Append(Point p) {
+        if (overflowed_ || points_.size()>=CRIMSON_DRAW_MAX_PATH_POINTS) { overflowed_=true; return; }
+        points_.push_back({p.x, p.y});
+    }
+    bool Submit(CrimsonDrawKind kind, CrimsonColorRGBA color, float width) {
+        if (overflowed_ || !list_) return false;
+        size_t count=points_.size();
+        // 填充忽略重复的闭合点，避免三角化出现零面积三角形。
+        // A fill ignores a repeated closing point so the triangulation never sees a zero-area triangle.
+        if (kind==CRIMSON_DRAW_PATH_FILL && count>1 &&
+            points_.front().x==points_.back().x && points_.front().y==points_.back().y) --count;
+        return list_->AddPath(kind,points_.data(),count,color,width);
+    }
+    DrawList* list_;
+    std::vector<CrimsonPathPoint> points_;
+    bool overflowed_=false;
+};
+
+inline PathBuilder DrawList::Path(Point start) { return PathBuilder(*this,start); }
 
 // 宿主和 SDK 共用的语言代码。Auto 和系统语言检测由宿主处理。
 // Shared by the host and SDK. Auto and locale detection belong to the host.
@@ -1155,6 +1318,29 @@ public:
         return CRIMSON_API_HAS(api_, submit_draw_commands) && api_.submit_draw_commands(commands, count);
     }
     bool Submit(DrawList& batch) const { return batch.Flush(api_); }
+    // 旧版 1.1.0 转发层：路径填充转发到当前批量提交接口，行为与最新 SDK 的路径构建器一致。
+    // Legacy 1.1.0 forwarding layer: a path fill forwards to the current batch submission and behaves exactly
+    // like the latest SDK path builder.
+    // 返回 false 表示点数不合法或宿主不认识该类型，此时调用方回退到直线与填充矩形。
+    // A false result means the point count is invalid or the host predates the kind, so the caller falls back to
+    // lines and fill rectangles.
+    //     client.FillPath(points, 3, color);
+    // 点集只在本次调用内被读取，返回后不再使用。
+    // The point set is read only during this call and is never used after it returns.
+    bool FillPath(const CrimsonPathPoint* points, size_t count, CrimsonColorRGBA color) const {
+        DrawList batch;
+        return batch.FillPath(points, count, color) && Submit(batch);
+    }
+    // 旧版 1.1.0 转发层：折线描边转发到同一提交接口，线宽取 width，端点与拐点均为圆头圆角。
+    // Legacy 1.1.0 forwarding layer: a polyline stroke forwards to the same submission with the given width
+    // and round caps and joins.
+    // 返回 false 表示点数少于 2 个、超过上限，或宿主不认识该类型。
+    // A false result means fewer than 2 points, a count above the cap, or a host that predates the kind.
+    //     client.StrokePath(points, 4, color, 2.0f);
+    bool StrokePath(const CrimsonPathPoint* points, size_t count, CrimsonColorRGBA color, float width) const {
+        DrawList batch;
+        return batch.StrokePath(points, count, color, width) && Submit(batch);
+    }
     template<class Char>
     bool Text(const Char* text, float x, float y, float width, float height, const CrimsonDrawTextParams* style = nullptr) const {
         CrimsonDrawCommand cmd{};

@@ -1055,6 +1055,52 @@ struct SampleCanvas {
     }
 };
 
+// 路径命令三档演示：最新 SDK 构建器、旧版 1.1.0 转发层与 C 函数表各画一段折线或填充。
+// Three-tier path demo: the latest SDK builder, the legacy 1.1.0 forwarding layer and the C function table
+// each draw one polyline or fill, so the example build exercises every entry point of the feature.
+// 三个入口提交的命令都进入同一份 GPU 实例列表，与宿主自身的图元一起合成。
+// All three entry points land in the same GPU instance list, which the host composes together with its own
+// primitives.
+void DrawSamplePathDemo(SampleBounds scope, CrimsonColorRGBA strokeColor, CrimsonColorRGBA fillColor) {
+    const float baseX = scope.left + 16.0f;
+    const float baseY = scope.bottom - 64.0f;
+
+    // 1. 最新 SDK：构建器从起点追加直线与二次曲线，曲线在内部展平为折线点后描边。
+    // 1. Latest SDK: the builder appends a line and a quadratic curve from its start point, flattens the curve
+    //    into polyline points and strokes the result with round caps and joins.
+    // 自己的批次在函数内提交，因此三个入口的命令都落在页面正文之后。
+    // The demo submits its own batch here so all three entry points land after the page content.
+    crimson::DrawList path;
+    path.Path(crimson::Point{baseX, baseY})
+        .LineTo(crimson::Point{baseX + 24.0f, baseY - 16.0f})
+        .QuadraticTo(crimson::Point{baseX + 40.0f, baseY + 10.0f}, crimson::Point{baseX + 66.0f, baseY - 8.0f})
+        .Stroke(strokeColor, 2.0f);
+    g_client.Submit(path);
+
+    // 2. 旧版 1.1.0：同一类点集通过转发层的描边接口提交，圆头与圆角由宿主绘制。
+    // 2. Legacy 1.1.0: the same kind of point set goes through the forwarding layer stroke call, and the host
+    //    draws the round caps and joins.
+    const CrimsonPathPoint trail[] = {{baseX, baseY + 24.0f}, {baseX + 24.0f, baseY + 8.0f},
+                                      {baseX + 44.0f, baseY + 28.0f}, {baseX + 66.0f, baseY + 12.0f}};
+    g_client.StrokePath(trail, 4, strokeColor, 1.6f);
+
+    // 3. C 函数表：自己填写 CrimsonDrawCommand 的路径尾字段，再交给 submit_draw_commands。
+    // 3. C function table: fill the path tail fields of a CrimsonDrawCommand and hand it to
+    //    submit_draw_commands.
+    const CrimsonPathPoint wing[] = {{baseX + 84.0f, baseY + 26.0f}, {baseX + 112.0f, baseY + 10.0f},
+                                     {baseX + 112.0f, baseY + 34.0f}};
+    CrimsonDrawCommand command{};
+    command.kind = CRIMSON_DRAW_PATH_FILL;
+    command.left = baseX + 84.0f;
+    command.top = baseY + 10.0f;
+    command.right = baseX + 112.0f;
+    command.bottom = baseY + 34.0f;
+    command.color = fillColor;
+    command.path_points = wing;
+    command.path_point_count = 3;
+    g_client.Submit(&command, 1);
+}
+
 // 第三层自绘页面绘制回调：使用绘制命令绘制全屏示波器网格、动态矢量波形与交互控制面板
 // Third-level custom page render callback: draws fullscreen oscilloscope grid, dynamic vector waveforms and interactive controls via SDK commands
 void SampleCustomPageRender(const char*, const CrimsonCustomRenderContext* ctx, void*) {
@@ -1292,6 +1338,11 @@ void SampleCustomPageRender(const char*, const CrimsonCustomRenderContext* ctx, 
         }
     }
     g_client.Submit(canvas.batch);
+
+    // 路径命令演示画在示波器左下角，验证三个入口共享同一份实例列表。
+    // The path demo sits in the scope's lower-left corner and confirms all three entry points share one
+    // instance list.
+    DrawSamplePathDemo(scopeBounds, goldBrush, waveBrush);
 }
 
 // 第三层自绘页面输入分发回调：全面支持键盘、手柄导航、鼠标移动/悬停、点击激活与滚轮调频
