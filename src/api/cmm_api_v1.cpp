@@ -43,6 +43,19 @@ std::atomic<unsigned> gameFrameLogEntries{0};
 std::atomic<bool> gameFrameRefusalLogged{false};
 std::atomic<bool> gameFrameLogEmitted{false};
 std::atomic<int> gameFrameBackendOverride{-1};
+
+// 仅单元测试：“只记录一次”日志的每原因守卫与计数，见 cmm_draw_scope.h 中的 StateLogReason。
+// Unit tests only: the per-reason guards and counters for the “log once” messages, see StateLogReason in
+// cmm_draw_scope.h.
+std::atomic<unsigned> stateLogGuard[static_cast<unsigned>(StateLogReason::Count)];
+std::atomic<unsigned> stateLogEntries{0};
+std::atomic<unsigned> stateLogLastReason{static_cast<unsigned>(-1)};
+
+void ResetStateLogs() {
+    for (auto& guard : stateLogGuard) guard.store(0, std::memory_order_relaxed);
+    stateLogEntries.store(0, std::memory_order_relaxed);
+    stateLogLastReason.store(static_cast<unsigned>(-1), std::memory_order_relaxed);
+}
 } // namespace cmm::api
 #endif
 
@@ -500,9 +513,31 @@ struct ModDrawState {
 };
 thread_local ModDrawState modDrawState;
 
-void StateLogOnce(const char* text) {
-    static std::atomic_flag logged = ATOMIC_FLAG_INIT;
-    if (!logged.test_and_set(std::memory_order_relaxed)) cmm::LogError("%s", text);
+// 每个原因独立的“只记录一次”。旧实现是整个函数共用一个函数内静态标志，任何一条消息发出后别的原因就再也
+// 发不出来，等于“每进程一行”而不是“每原因一行”。现在生产环境按原因各用一个函数内静态守卫（语义变为每原因
+// 每进程一行，互不抑制），单元测试改用可复位的全局守卫并计数，因此每个原因在每个用例里都可断言。
+// “Log once” is tracked per reason. The old implementation shared one function-local static flag across every
+// call site, so once any message fired no later reason could ever be written — one line per process instead of one
+// line per reason. Production now keeps one static guard per reason (one line per reason per process, unrelated
+// warnings no longer suppress each other); unit tests use resettable global guards with counters, so each reason
+// can be asserted in each case.
+void StateLogOnce(cmm::api::StateLogReason reason, const char* text) {
+    const auto index = static_cast<unsigned>(reason);
+#ifdef CMM_UNIT_TESTS
+    auto& guard = cmm::api::stateLogGuard[index];
+#else
+    static std::atomic<unsigned> guards[static_cast<unsigned>(cmm::api::StateLogReason::Count)] = {};
+    auto& guard = guards[index];
+#endif
+    unsigned expected = 0;
+    // acq_rel 而不是 relaxed：看到守卫已置位的线程也应当看到随后写的计数。
+    // acq_rel rather than relaxed, so a thread that observes the guard set also observes the counters written after.
+    if (!guard.compare_exchange_strong(expected, 1, std::memory_order_acq_rel)) return;
+#ifdef CMM_UNIT_TESTS
+    cmm::api::stateLogEntries.fetch_add(1, std::memory_order_relaxed);
+    cmm::api::stateLogLastReason.store(index, std::memory_order_relaxed);
+#endif
+    cmm::LogError("%s", text);
 }
 
 void StatePush(ModDrawState::Kind kind) { modDrawState.kinds.push_back(kind); }
@@ -737,7 +772,8 @@ std::uint64_t CreateImage(const std::uint8_t* pixels, std::uint32_t width, std::
                         std::size_t(width) * 4u);
         std::lock_guard<std::mutex> lock(residentImageMutex);
         if (residentImages.size() >= kMaxResidentImages) {
-            StateLogOnce("create_image refused: resident image limit reached; reuse identities instead of "
+            StateLogOnce(cmm::api::StateLogReason::ResidentImageLimit,
+                         "create_image refused: resident image limit reached; reuse identities instead of "
                          "registering every frame");
             return 0;
         }
@@ -950,7 +986,8 @@ int SubmitDrawCommands(const CrimsonDrawCommand* commands, uint32_t count) {
             degradedPaints.back().layer = &degradedLayers.back();
             copy.paint = &degradedPaints.back();
         }
-        StateLogOnce("Crimson Mod Menu: a layer filter chain was malformed (short struct_size, out-of-range edge, "
+        StateLogOnce(cmm::api::StateLogReason::LayerFiltersMalformed,
+                     "Crimson Mod Menu: a layer filter chain was malformed (short struct_size, out-of-range edge, "
                      "null filters or more entries than CRIMSON_MAX_LAYER_FILTERS); the chain was dropped and the "
                      "layer drawn unfiltered, exactly as the instance batch does.");
     }
@@ -970,7 +1007,8 @@ int SubmitDrawCommands(const CrimsonDrawCommand* commands, uint32_t count) {
             // 没有实例批次就没有图集位置：整批失败并只记录一条，调用方据此回落到原始像素。
             // Without an instance batch there is no atlas room, so the batch fails with one recorded line and the
             // caller falls back to raw pixels.
-            StateLogOnce("CRIMSON_DRAW_IMAGE was refused: this drawing sink has no instance batch to hold the "
+            StateLogOnce(cmm::api::StateLogReason::ResidentImageNoBatch,
+                         "CRIMSON_DRAW_IMAGE was refused: this drawing sink has no instance batch to hold the "
                          "resident image; fall back to CRIMSON_DRAW_BGRA");
             return 0;
         }
@@ -1055,7 +1093,8 @@ int SubmitDrawCommands(const CrimsonDrawCommand* commands, uint32_t count) {
         }
         if (c.kind == CRIMSON_DRAW_OFFSCREEN_BEGIN || c.kind == CRIMSON_DRAW_OFFSCREEN_END ||
             c.kind == CRIMSON_DRAW_SURFACE_REGION) {
-            StateLogOnce("Crimson Mod Menu: named offscreen surfaces need the instance batch; the batch was"
+            StateLogOnce(cmm::api::StateLogReason::OffscreenNeedsBatch,
+                         "Crimson Mod Menu: named offscreen surfaces need the instance batch; the batch was"
                          " rejected. Use the layer commands on this drawing target instead.");
             return 0;
         }
@@ -1100,7 +1139,8 @@ int SubmitDrawCommands(const CrimsonDrawCommand* commands, uint32_t count) {
             // frames upload nothing.
             Microsoft::WRL::ComPtr<cmm::gfx::Bitmap> bitmap = ResidentBitmap(c.image_id, target);
             if (!bitmap) {
-                StateLogOnce("CRIMSON_DRAW_IMAGE was refused: the identity is unknown on this target; fall back to "
+                StateLogOnce(cmm::api::StateLogReason::ResidentImageUnknownTarget,
+                             "CRIMSON_DRAW_IMAGE was refused: the identity is unknown on this target; fall back to "
                              "CRIMSON_DRAW_BGRA or re-register with create_image");
                 return 0;
             }
@@ -1581,7 +1621,8 @@ bool LookupResidentImage(void* context, std::uint64_t image_id, const std::uint8
     if (found == residentImages.end()) {
         // 一处明确的错误：整批随之中止，不会画出半张图，也不会每帧重复记录。
         // One explicit error: the batch stops there, nothing is half drawn and the line is not repeated per frame.
-        StateLogOnce("CRIMSON_DRAW_IMAGE was refused: the identity is not registered on this host; fall back to "
+        StateLogOnce(cmm::api::StateLogReason::ResidentImageUnknownProvider,
+                     "CRIMSON_DRAW_IMAGE was refused: the identity is not registered on this host; fall back to "
                      "CRIMSON_DRAW_BGRA or register it with create_image");
         return false;
     }
