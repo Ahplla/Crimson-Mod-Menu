@@ -4,12 +4,12 @@
 #include "overlay/cmm_overlay_assets.h"
 #include "overlay/cmm_system_fonts.h"
 #include "bridge/cmm_i18n.h"
+#include "test_gfx_record.h"
 
-#include <wincodec.h>
-#include <wrl/client.h>
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <string>
 #include <vector>
@@ -31,7 +31,7 @@ struct ControlRefinementTestAccess {
         else c.ProcessInputs(vp, actions, mouse, "eng");
     }
     static void Layout(UiController& c, const ViewportMetrics& vp) { c.ComputeLayout(vp, InputDevice::KeyboardMouse, "eng"); }
-    static void Theme(UiController& c, ID2D1RenderTarget* dc, IDWriteFactory* dw) { c.m_theme.EnsureResources(dc, dw, GetModuleHandleW(nullptr), "eng"); }
+    static void Theme(UiController& c, gfx::Surface* dc) { c.m_theme.EnsureResources(dc, GetModuleHandleW(nullptr), "eng"); }
     static bool RightClick(UiController& c, const ViewportMetrics& vp, float x = 10, float y = 10) {
         MouseState mouse;
         mouse.valid = mouse.rightClicked = true;
@@ -58,22 +58,29 @@ int TestControlRefinements() {
     CONTROL_CHECK(I18nManager::Instance().GetTextForLanguage("eng", "cmm_key_switch_thumb") == "Min & Max");
     CONTROL_CHECK(SUCCEEDED(CoInitializeEx(nullptr, COINIT_MULTITHREADED)));
     struct ComScope { ~ComScope() { CoUninitialize(); } } comScope;
-    ComPtr<IWICImagingFactory> wic;
-    ComPtr<IWICBitmap> bitmap;
-    ComPtr<ID2D1Factory> factory;
-    ComPtr<ID2D1RenderTarget> target;
-    ComPtr<IDWriteFactory> dwrite;
-    CONTROL_CHECK(SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wic))));
-    CONTROL_CHECK(SUCCEEDED(wic->CreateBitmap(1200, 400, GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad, &bitmap)));
-    CONTROL_CHECK(SUCCEEDED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, factory.GetAddressOf())));
-    const auto props = D2D1::RenderTargetProperties(D2D1_RENDER_TARGET_TYPE_SOFTWARE,
-        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED), 96, 96);
-    CONTROL_CHECK(SUCCEEDED(factory->CreateWicBitmapRenderTarget(bitmap.Get(), props, &target)));
-    CONTROL_CHECK(SUCCEEDED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
-        reinterpret_cast<IUnknown**>(dwrite.GetAddressOf()))));
+    // 绘制目标把控件绘制折算成实例；区域比较改在记录的实例列表上进行。
+    // The drawing target folds widget drawing into instances, so region comparisons run on the recorded list.
+    test::GfxRecord record;
+    record.Attach(1200, 400);
+    auto& surface = record.surface;
+    using Instance = rendering::GpuDrawBatch::Instance;
+    // 区域实例：只保留与该矩形相交的记录，等价于旧的逐像素窗口比较。
+    // Region instances: keep only the records intersecting the rectangle, matching the former pixel window.
+    const auto regionInstances = [](const std::vector<Instance>& list, float left, float top, float right,
+                                    float bottom) {
+        std::vector<Instance> out;
+        for (const auto& instance : list)
+            if (instance.bounds[2] > left && instance.bounds[0] < right &&
+                instance.bounds[3] > top && instance.bounds[1] < bottom) out.push_back(instance);
+        return out;
+    };
+    const auto sameRecords = [](const std::vector<Instance>& left, const std::vector<Instance>& right) {
+        return left.size() == right.size() &&
+            (left.empty() || std::memcmp(left.data(), right.data(), left.size() * sizeof(Instance)) == 0);
+    };
     UiController controller;
-    CONTROL_CHECK(controller.Initialize(target.Get(), dwrite.Get(), GetModuleHandleW(nullptr)));
-    ControlRefinementTestAccess::Theme(controller, target.Get(), dwrite.Get());
+    CONTROL_CHECK(controller.Initialize(&surface, GetModuleHandleW(nullptr)));
+    ControlRefinementTestAccess::Theme(controller, &surface);
     auto& model = controller.TestModel();
     const auto vp = ComputeViewportMetrics(1920, 1080);
     InitializeSystemFonts();
@@ -254,22 +261,23 @@ int TestControlRefinements() {
     model.selectedRowIndex = 1;
     ControlRefinementTestAccess::Layout(controller, vp);
     RenderContext ctx;
-    ctx.dc = target.Get(); ctx.theme = &controller.GetTheme(); ctx.model = &model; ctx.viewport = vp;
-    std::vector<BYTE> low(1200 * 400 * 4), high(low.size());
-    const auto draw = [&](unsigned thumb, auto& pixels) {
+    ctx.dc = &surface; ctx.theme = &controller.GetTheme(); ctx.model = &model; ctx.viewport = vp;
+    std::vector<Instance> low, high;
+    const auto draw = [&](unsigned thumb, std::vector<Instance>& out) {
         model.activeRangeThumb = static_cast<std::uint8_t>(thumb);
-        target->BeginDraw(); target->Clear(D2D1::ColorF(0, 0, 0, 0));
+        record.Begin(); surface.Clear({0, 0, 0, 0});
         Widgets::RenderSettingList(ctx);
-        return SUCCEEDED(target->EndDraw()) && SUCCEEDED(bitmap->CopyPixels(nullptr, 1200 * 4, static_cast<UINT>(pixels.size()), pixels.data()));
+        out = record.Instances();
+        return record.batch.AcceptedAll();
     };
     CONTROL_CHECK(draw(0, low) && draw(1, high));
     const auto& row = model.rows[1];
-    const int trackTop = static_cast<int>(std::floor(row.bounds.top + (row.row_height - Layout::kGaugeHeight) * .5f));
-    for (int y = trackTop - 7; y < trackTop + 12; ++y)
-        for (int x = static_cast<int>(row.sliderTrackBounds.left) - 6; x <= static_cast<int>(row.sliderTrackBounds.right) + 6; ++x)
-            for (int channel = 0; channel < 4; ++channel)
-                CONTROL_CHECK(low[(y * 1200 + x) * 4 + channel] == high[(y * 1200 + x) * 4 + channel]);
-    CONTROL_CHECK(low != high);
+    const float trackTop = std::floor(row.bounds.top + (row.row_height - Layout::kGaugeHeight) * .5f);
+    CONTROL_CHECK(sameRecords(regionInstances(low, row.sliderTrackBounds.left - 6, trackTop - 7,
+                                              row.sliderTrackBounds.right + 6, trackTop + 12),
+                              regionInstances(high, row.sliderTrackBounds.left - 6, trackTop - 7,
+                                              row.sliderTrackBounds.right + 6, trackTop + 12)));
+    CONTROL_CHECK(!sameRecords(low, high));
 
     // 通过公开接口验证空位显式开启、图标移除和内容刷新，再用真实排版及绘制比较文字区域。
     auto& registry = ModRegistry::Instance();
@@ -339,17 +347,21 @@ int TestControlRefinements() {
         const auto& blank = model.rows[0];
         CONTROL_CHECK(blank.HasLeadingIconSlot() && !blank.HasLeadingIcon());
         CONTROL_CHECK(blank.row_height == iconHeight && blank.presentation_title_height == titleHeight);
-        CONTROL_CHECK(draw(0, high) && low != high);
-        for (int y = static_cast<int>(blank.bounds.top); y < std::min(400, static_cast<int>(blank.bounds.bottom)); ++y)
-            for (int x = static_cast<int>(blank.bounds.left + blank.TitleTextInset()); x < static_cast<int>(blank.bounds.right); ++x)
-                for (int channel = 0; channel < 4; ++channel)
-                    CONTROL_CHECK(low[(y * 1200 + x) * 4 + channel] == high[(y * 1200 + x) * 4 + channel]);
+        CONTROL_CHECK(draw(0, high) && !sameRecords(low, high));
+        // 文字区域必须完全一致：图标槽的变化只允许出现在图标列。
+        // The text area must stay identical: the icon-slot change may only reach the icon column.
+        CONTROL_CHECK(sameRecords(regionInstances(low, blank.bounds.left + blank.TitleTextInset(), blank.bounds.top,
+                                                  blank.bounds.right, std::min(400.0f, blank.bounds.bottom)),
+                                  regionInstances(high, blank.bounds.left + blank.TitleTextInset(), blank.bounds.top,
+                                                  blank.bounds.right, std::min(400.0f, blank.bounds.bottom))));
         model.rows[0].item.presentation &= ~CRIMSON_PRESENTATION_RESERVE_ICON_SPACE;
         model.rows[0].height_computed = false;
         ControlRefinementTestAccess::Layout(controller, vp);
         CONTROL_CHECK(!model.rows[0].HasLeadingIconSlot());
         CONTROL_CHECK(model.rows[0].TitleTextInset() == RowIconLayout::kInset);
-        CONTROL_CHECK(draw(0, low) && low != high);
+        // 取消预留后布局回到无图标槽形态，记录的绘制必须与上一帧不同。
+        // Clearing the reservation returns the layout to the no-slot shape, so the frame must differ.
+        CONTROL_CHECK(draw(0, low) && !sameRecords(low, high));
     }
     CONTROL_CHECK(TestApi().set_item_presentation("test_icon_slot", "locations", "place", base));
     CONTROL_CHECK(publishedItem().presentation == base);
@@ -387,40 +399,8 @@ int TestControlRefinements() {
         CONTROL_CHECK(draw(0, low));
         ctx.mouseX = (model.rows[0].controlBounds.left + model.rows[0].controlBounds.right) * 0.5f;
         ctx.mouseY = (model.rows[0].bounds.top + model.rows[0].bounds.bottom) * 0.5f;
-        CONTROL_CHECK(draw(0, high) && low != high);
+        CONTROL_CHECK(draw(0, high) && !sameRecords(low, high));
 
-        if (const char* dumpPath = std::getenv("CMM_DUMP_BUTTON_PREVIEW")) {
-            ComPtr<IWICBitmap> previewBmp;
-            ComPtr<ID2D1RenderTarget> previewTarget;
-            CONTROL_CHECK(SUCCEEDED(wic->CreateBitmap(1920, 420, GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad, &previewBmp)));
-            CONTROL_CHECK(SUCCEEDED(factory->CreateWicBitmapRenderTarget(previewBmp.Get(), props, &previewTarget)));
-            UiTheme previewTheme;
-            previewTheme.EnsureResources(previewTarget.Get(), dwrite.Get(), GetModuleHandleW(nullptr), "eng");
-            RenderContext pctx = ctx;
-            pctx.dc = previewTarget.Get();
-            pctx.theme = &previewTheme;
-            pctx.mouseX = (model.rows[2].controlBounds.left + model.rows[2].controlBounds.right) * 0.5f;
-            pctx.mouseY = (model.rows[2].bounds.top + model.rows[2].bounds.bottom) * 0.5f;
-            pctx.focusLineAlpha = 1.0f;
-            pctx.hoverAlpha = 1.0f;
-            previewTarget->BeginDraw();
-            previewTarget->Clear(D2D1::ColorF(0.05f, 0.05f, 0.06f, 1.0f));
-            OverlayAssets::Instance().DrawNativeGlow(previewTarget.Get(), OverlayAssets::NativeGlow::SettingsBackdrop,
-                                                      D2D1::RectF(0.0f, 0.0f, 1920.0f, 1080.0f), 0.9f);
-            Widgets::RenderSettingList(pctx);
-            CONTROL_CHECK(SUCCEEDED(previewTarget->EndDraw()));
-            const std::wstring wpath(dumpPath, dumpPath + std::strlen(dumpPath));
-            ComPtr<IWICStream> stream;
-            ComPtr<IWICBitmapEncoder> encoder;
-            ComPtr<IWICBitmapFrameEncode> frame;
-            CONTROL_CHECK(SUCCEEDED(wic->CreateStream(&stream)) && SUCCEEDED(stream->InitializeFromFilename(wpath.c_str(), GENERIC_WRITE)));
-            CONTROL_CHECK(SUCCEEDED(wic->CreateEncoder(GUID_ContainerFormatPng, nullptr, &encoder)) &&
-                          SUCCEEDED(encoder->Initialize(stream.Get(), WICBitmapEncoderNoCache)));
-            CONTROL_CHECK(SUCCEEDED(encoder->CreateNewFrame(&frame, nullptr)) && SUCCEEDED(frame->Initialize(nullptr)) &&
-                          SUCCEEDED(frame->WriteSource(previewBmp.Get(), nullptr)) && SUCCEEDED(frame->Commit()) &&
-                          SUCCEEDED(encoder->Commit()));
-            previewTheme.Release();
-        }
         std::printf("[PASS] ButtonPlateAndHoverStateRendering\n");
     }
 

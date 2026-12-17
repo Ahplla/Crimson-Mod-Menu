@@ -94,9 +94,11 @@ void DrawSeries(const RenderContext& ctx, const PlotMapping& map,
     const bool filled = chart.kind == CRIMSON_CHART_AREA;
     // 每段连续的有限值构成一条折线；缺口断开折线，孤立点单独绘制圆点。
     // Each run of finite values forms one polyline; gaps break the line and isolated points are drawn as dots.
-    // 绘制目标没有路径图元：折线逐段用 DrawLine，面积用竖条带铺满基线与取值之间，圆点用 FillEllipse。
-    // The drawing target has no path primitive: the polyline uses one DrawLine per segment, the area fill uses
-    // vertical strips between the value and the baseline, and the dots use FillEllipse.
+    // 绘制目标已有路径图元：折线走一条描边路径（拐点用圆头连接，不再逐段重复混合边缘），
+    // 面积走一条沿基线闭合的填充路径，顶端与折线严格贴合。
+    // The drawing target has path primitives now: the polyline takes one stroked path, whose round joins replace
+    // per-segment edges that blended twice at every joint, and the area takes one filled path closed along the
+    // baseline with a top edge flush with the polyline.
     const auto forEachRun = [&](auto&& run) {
         for (std::size_t j = 0; j < count;) {
             if (!std::isfinite(values[j])) { ++j; continue; }
@@ -106,37 +108,29 @@ void DrawSeries(const RenderContext& ctx, const PlotMapping& map,
             j = end;
         }
     };
-    if (filled) {
-        // 每个采样段再切 4 列，条带顶端跟随插值后的取值，得到与折线贴合的平滑坡面。
-        // Each sample segment is split into four columns whose tops follow the interpolated value, keeping the
-        // band flush with the polyline.
-        constexpr int kStripColumns = 4;
-        auto* brush = ctx.theme->BrushByColor(WithAlpha(color, 0.20f));
-        forEachRun([&](std::size_t begin, std::size_t end) {
-            for (std::size_t k = begin; k + 1 < end; ++k) {
-                const float x0 = x(k), x1 = x(k + 1);
-                for (int s = 0; s < kStripColumns; ++s) {
-                    const float t0 = static_cast<float>(s) / static_cast<float>(kStripColumns);
-                    const float t1 = static_cast<float>(s + 1) / static_cast<float>(kStripColumns);
-                    const double middle = values[k] + (values[k + 1] - values[k]) * ((t0 + t1) * 0.5);
-                    const float y = map.Y(middle);
-                    const float left = x0 + (x1 - x0) * t0, right = x0 + (x1 - x0) * t1;
-                    if (right <= left) continue;
-                    ctx.dc->FillRectangle(gfx::MakeRect(left, std::min(y, baseY), right, std::max(y, baseY)), brush);
-                }
-            }
-        });
-    }
+    std::vector<gfx::Point> runPoints;
+    std::vector<gfx::Point> areaPoints;
     std::vector<gfx::Point> dots;
+    runPoints.reserve(count);
     forEachRun([&](std::size_t begin, std::size_t end) {
         if (end - begin == 1) {
             dots.push_back(gfx::MakePoint(x(begin), map.Y(values[begin])));
             return;
         }
-        for (std::size_t k = begin; k + 1 < end; ++k)
-            ctx.dc->DrawLine(gfx::MakePoint(x(k), map.Y(values[k])),
-                             gfx::MakePoint(x(k + 1), map.Y(values[k + 1])),
-                             ctx.theme->BrushByColor(color), 2.0f);
+        runPoints.clear();
+        for (std::size_t k = begin; k < end; ++k) runPoints.push_back(gfx::MakePoint(x(k), map.Y(values[k])));
+        if (filled) {
+            // 面积路径：折线顶点 + 基线两端，闭合后一次填充；基线取 0 与取值范围的交点。
+            // Area path: the polyline vertices plus both baseline ends, filled in one pass; the baseline is where
+            // zero meets the value range.
+            areaPoints.assign(runPoints.begin(), runPoints.end());
+            areaPoints.push_back(gfx::MakePoint(x(end - 1), baseY));
+            areaPoints.push_back(gfx::MakePoint(x(begin), baseY));
+            ctx.dc->FillPath(areaPoints.data(), static_cast<unsigned>(areaPoints.size()),
+                             ctx.theme->BrushByColor(WithAlpha(color, 0.20f)));
+        }
+        ctx.dc->DrawPath(runPoints.data(), static_cast<unsigned>(runPoints.size()),
+                         ctx.theme->BrushByColor(color), 2.0f, false);
     });
     for (const auto& dot : dots) ctx.dc->FillEllipse(gfx::MakeEllipse(dot, 2.0f, 2.0f), ctx.theme->BrushByColor(color));
     // 当前值以实心圆点标出。
@@ -302,8 +296,9 @@ void RenderChartRow(const RenderContext& ctx, const DisplayRow& row) {
     }
 
     ctx.dc->PushAxisAlignedClip(gfx::MakeRect(map.plot.left - 4.0f, map.plot.top - 4.0f, map.plot.right + 4.0f, map.plot.bottom + 1.0f));
-    // 柱状与折线/面积共用同一套图元，绘制目标不再需要通过路径几何能力做前置判定。
-    // Bars, polylines and areas share the same primitives, so the target needs no path-geometry capability gate.
+    // 柱状仍用矩形实例，折线与面积用路径图元；两者共用同一个裁剪与图层不透明度，无需能力判定。
+    // Bars stay rectangle instances while polylines and areas use path primitives; both share one clip and one layer
+    // opacity, so no capability gate is needed.
     for (std::size_t i = 0; i < chart.series.size(); ++i)
         DrawSeries(ctx, map, chart, i, SeriesColor(ctx, chart.series[i], i));
     ctx.dc->PopAxisAlignedClip();

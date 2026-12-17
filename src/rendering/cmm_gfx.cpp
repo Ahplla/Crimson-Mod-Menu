@@ -26,6 +26,58 @@ Rect Intersect(const Rect& left, const Rect& right) {
             (std::min)(left.right, right.right), (std::min)(left.bottom, right.bottom)};
 }
 
+constexpr float kPi = 3.14159265358979323846f;
+// 路径图元的点数上限：三角化是 O(n²)，超过上限的路径按丢弃处理而不是卡住一帧。
+// Point cap for path primitives: triangulation is O(n²), so a path beyond the cap is dropped instead of stalling a
+// frame.
+constexpr unsigned kMaxSurfacePathPoints = 1024u;
+
+// 变换后的矩形角点，顺序为左上、右上、右下、左下。
+// Transformed rectangle corners in the order top-left, top-right, bottom-right, bottom-left.
+void TransformedCorners(const Matrix& matrix, const Rect& rect, Point corners[4]) {
+    corners[0] = matrix.Apply(rect.left, rect.top);
+    corners[1] = matrix.Apply(rect.right, rect.top);
+    corners[2] = matrix.Apply(rect.right, rect.bottom);
+    corners[3] = matrix.Apply(rect.left, rect.bottom);
+}
+
+// 圆角矩形轮廓：四条边加四段四分之一圆弧，圆弧按当前缩放展平。
+// 顶点序列不重复首点：填充按隐式闭合处理，描边靠 closed 补上收尾边。
+// Rounded-rectangle outline: four edges plus four quarter arcs flattened against the current scale. The vertex list
+// does not repeat its first point: fills close implicitly and a stroke adds the closing edge through closed.
+std::vector<Point> RoundedRectOutline(const Rect& rect, float radius, float scale) {
+    const float width = rect.Width();
+    const float height = rect.Height();
+    const float limit = 0.5f * (std::min)(width, height);
+    const float r = std::clamp(radius, 0.0f, (std::max)(0.0f, limit));
+    if (r <= 0.0f)
+        return {{rect.left, rect.top}, {rect.right, rect.top},
+                {rect.right, rect.bottom}, {rect.left, rect.bottom}};
+    rendering::CubicPath path(scale);
+    const float quarter = kPi * 0.5f;
+    path.MoveTo({rect.left + r, rect.top});
+    path.LineTo({rect.right - r, rect.top});
+    path.Arc({rect.right - r, rect.top + r}, r, r, -quarter, quarter);
+    path.LineTo({rect.right, rect.bottom - r});
+    path.Arc({rect.right - r, rect.bottom - r}, r, r, 0.0f, quarter);
+    path.LineTo({rect.left + r, rect.bottom});
+    path.Arc({rect.left + r, rect.bottom - r}, r, r, quarter, quarter);
+    path.LineTo({rect.left, rect.top + r});
+    path.Arc({rect.left + r, rect.top + r}, r, r, kPi, quarter);
+    // 末段回到起点，但不重复首点；填充与描边各自闭合。
+    // The last leg ends on the start point without repeating it; fills and strokes close on their own.
+    return path.Points();
+}
+
+// 椭圆轮廓：整圈按容差展平，旋转后的椭圆不再依赖轴对齐椭圆实例。
+// Ellipse outline flattened around the whole turn, so a rotated ellipse no longer needs an axis-aligned instance.
+std::vector<Point> EllipseOutline(const Point& center, float radiusX, float radiusY, float scale) {
+    rendering::CubicPath path(scale);
+    path.MoveTo({center.x + radiusX, center.y});
+    path.Arc(center, radiusX, radiusY, 0.0f, 2.0f * kPi);
+    return path.Points();
+}
+
 } // namespace
 
 void Surface::Attach(rendering::GpuDrawBatch* batch, rendering::FontStack* fonts, unsigned width, unsigned height) {
@@ -167,9 +219,83 @@ Rect Surface::TransformRect(const Rect& rect) const {
 void Surface::Emit(const Rect& rect, const Color& color, float kind, float stroke, float radius, const Rect* clip) {
     if (!batch_) return;
     if (clip && clip->Empty()) return;
+    // 含旋转的变换无法用轴对齐包围框描述，改走三角形的真实角点；其余情况保持原来的记录。
+    // A rotating transform cannot be described by an axis-aligned box, so the real corners go out as triangles;
+    // every other case records what it recorded before.
+    if (rendering::HasRotation(transform_)) {
+        EmitRotated(rect, color, kind, stroke, radius, clip);
+        return;
+    }
     const auto bounds = TransformRect(rect);
     if (bounds.Empty()) return;
     batch_->Shape(bounds, Pack(color, opacity_), kind, stroke, radius, clip);
+}
+
+// 旋转下的图形：矩形走两个三角形，圆角矩形与椭圆按容差展平成轮廓后填充或描边。
+// Shapes under rotation: a rectangle becomes two triangles, and a rounded rectangle or ellipse flattens into an
+// outline that is then filled or stroked.
+void Surface::EmitRotated(const Rect& rect, const Color& color, float kind, float stroke, float radius,
+                          const Rect* clip) {
+    if (!batch_) return;
+    if (clip && clip->Empty()) return;
+    if (rect.Empty()) return;
+    const auto packed = Pack(color, opacity_);
+    const float scale = rendering::MatrixScale(transform_);
+    const auto strokeDevice = stroke > 0.0f ? stroke : 0.0f;
+    if (kind >= 0.5f) {
+        // 椭圆（kind 1）：整圈展平后填充或描边。
+        // Ellipse (kind 1): flatten the whole turn, then fill or stroke it.
+        const Point center{0.5f * (rect.left + rect.right), 0.5f * (rect.top + rect.bottom)};
+        auto outline = EllipseOutline(center, 0.5f * rect.Width(), 0.5f * rect.Height(), scale);
+        for (auto& point : outline) point = transform_.Apply(point.x, point.y);
+        if (!outline.empty()) {
+            const auto count = static_cast<unsigned>(outline.size());
+            if (strokeDevice > 0.0f) batch_->StrokePath(outline.data(), count, packed, strokeDevice, true, clip);
+            else batch_->FillPath(outline.data(), count, packed, clip);
+        }
+        return;
+    }
+    if (strokeDevice <= 0.0f && radius <= 0.5f) {
+        // 纯矩形：两个三角形正好覆盖旋转后的四个角，与轴对齐快路径的矩形实例像素等价。
+        // A plain rectangle: two triangles cover exactly the four rotated corners, pixel-equivalent to the
+        // axis-aligned rectangle instance.
+        Point corners[4];
+        TransformedCorners(transform_, rect, corners);
+        batch_->Triangle(corners[0], corners[1], corners[2], packed, clip);
+        batch_->Triangle(corners[0], corners[2], corners[3], packed, clip);
+        return;
+    }
+    auto outline = RoundedRectOutline(rect, radius, scale);
+    for (auto& point : outline) point = transform_.Apply(point.x, point.y);
+    if (outline.empty()) return;
+    const auto count = static_cast<unsigned>(outline.size());
+    if (strokeDevice > 0.0f) batch_->StrokePath(outline.data(), count, packed, strokeDevice, true, clip);
+    else batch_->FillPath(outline.data(), count, packed, clip);
+}
+
+void Surface::FillPath(const Point* points, unsigned count, Brush* brush) {
+    if (!batch_ || !brush || !points || count < 3 || count > kMaxSurfacePathPoints) return;
+    const Rect* clip = Clips();
+    if (clip && clip->Empty()) return;
+    // 先变换再三角化：旋转、缩放后的路径按设备坐标一角一角地铺开。
+    // Transform first, triangulate second, so a rotated or scaled path lays out corner by corner in device space.
+    std::vector<Point> device(count);
+    for (unsigned i = 0; i < count; ++i) device[i] = transform_.Apply(points[i].x, points[i].y);
+    batch_->FillPath(device.data(), count, Pack(brush->GetColor(), opacity_), clip);
+}
+
+void Surface::DrawPath(const Point* points, unsigned count, Brush* brush, float stroke, bool closed) {
+    if (!batch_ || !brush || !points || count < 2 || count > kMaxSurfacePathPoints) return;
+    const Rect* clip = Clips();
+    if (clip && clip->Empty()) return;
+    std::vector<Point> device(count);
+    for (unsigned i = 0; i < count; ++i) device[i] = transform_.Apply(points[i].x, points[i].y);
+    batch_->StrokePath(device.data(), count, Pack(brush->GetColor(), opacity_), stroke, closed, clip);
+}
+
+bool Surface::Submit(const CrimsonDrawCommand* commands, unsigned count) {
+    if (!batch_ || !commands || !count) return false;
+    return batch_->Append(commands, count);
 }
 
 void Surface::FillRectangle(const Rect& rect, Brush* brush) {

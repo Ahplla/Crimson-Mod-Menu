@@ -4,9 +4,8 @@
 #include "overlay/ui/cmm_ui_tooltip.h"
 #include "mod_discovery/cmm_registry.h"
 #include "crimson_mod_menu_api.h"
+#include "test_gfx_record.h"
 
-#include <wincodec.h>
-#include <wrl/client.h>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -148,26 +147,19 @@ int TestRowTooltips() {
     TIP_CHECK(SUCCEEDED(CoInitializeEx(nullptr, COINIT_MULTITHREADED)));
     struct ComScope { ~ComScope() { CoUninitialize(); } } comScope;
     constexpr UINT kW = 1920, kH = 1080;
-    ComPtr<IWICImagingFactory> wic;
-    ComPtr<IWICBitmap> bitmap;
-    ComPtr<ID2D1Factory> factory;
-    ComPtr<ID2D1RenderTarget> target;
-    ComPtr<IDWriteFactory> dwrite;
-    TIP_CHECK(SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wic))));
-    TIP_CHECK(SUCCEEDED(wic->CreateBitmap(kW, kH, GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad, &bitmap)));
-    TIP_CHECK(SUCCEEDED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, factory.GetAddressOf())));
-    const auto props = D2D1::RenderTargetProperties(D2D1_RENDER_TARGET_TYPE_SOFTWARE,
-        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED), 96, 96);
-    TIP_CHECK(SUCCEEDED(factory->CreateWicBitmapRenderTarget(bitmap.Get(), props, &target)));
-    TIP_CHECK(SUCCEEDED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
-        reinterpret_cast<IUnknown**>(dwrite.GetAddressOf()))));
+    // 绘制目标把提示框折叠成实例；帧之间的差异改由实例列表比较。
+    // The drawing target folds the tooltip into instances, so frames are compared through their instance lists.
+    test::GfxRecord record;
+    record.Attach(kW, kH);
+    auto& surface = record.surface;
+    using Instance = rendering::GpuDrawBatch::Instance;
     auto& input = OverlayInput::Instance();
     input.Reset();
     input.SetTextEditing(false, false);
     input.CancelKeybindCapture();
     input.SetMenuOpen(true);
     UiController controller;
-    TIP_CHECK(controller.Initialize(target.Get(), dwrite.Get(), GetModuleHandleW(nullptr)));
+    TIP_CHECK(controller.Initialize(&surface, GetModuleHandleW(nullptr)));
     g_tooltipNow = 10000;
     TooltipTestAccess::Clock(controller, &TooltipClock);
     controller.NotifyOpened();
@@ -175,10 +167,16 @@ int TestRowTooltips() {
     const auto& tip = model.tooltip;
     const auto frame = [&](ULONGLONG advance) {
         g_tooltipNow += advance;
-        target->BeginDraw();
-        target->Clear(D2D1::ColorF(0, 0, 0, 1));
-        const bool keep = controller.RenderFrame(target.Get(), float(kW), float(kH), "eng");
-        return SUCCEEDED(target->EndDraw()) && keep;
+        record.Begin();
+        surface.Clear({0, 0, 0, 0});
+        const bool keep = controller.RenderFrame(&surface, float(kW), float(kH), "eng");
+        return record.batch.AcceptedAll() && keep;
+    };
+    // 帧比较：实例逐字节一致即视为同一画面。
+    // Frame comparison: byte-identical instance lists are the same picture.
+    const auto sameFrame = [](const std::vector<Instance>& left, const std::vector<Instance>& right) {
+        return left.size() == right.size() &&
+            (left.empty() || std::memcmp(left.data(), right.data(), left.size() * sizeof(Instance)) == 0);
     };
     const auto key = [&](WPARAM vk) {
         input.HandleWin32Message(nullptr, WM_KEYDOWN, vk, 0);
@@ -217,30 +215,14 @@ int TestRowTooltips() {
     // 提示框位于光标下方且在视口内；面板像素与隐藏时不同。
     // The tooltip sits below the cursor inside the viewport; panel pixels differ from the hidden frame.
     RenderContext ctx;
-    ctx.dc = target.Get(); ctx.theme = &controller.GetTheme(); ctx.model = &model;
+    ctx.dc = &surface; ctx.theme = &controller.GetTheme(); ctx.model = &model;
     ctx.viewport = ComputeViewportMetrics(float(kW), float(kH));
     const auto box = Widgets::LayoutRowTooltip(ctx, 300, 50);
     TIP_CHECK(box.left > tip.anchorX && box.top > tip.anchorY && box.right <= kW - 16 && box.bottom <= kH - 16);
-    std::vector<BYTE> shown(kW * kH * 4), hidden(shown.size());
-    TIP_CHECK(SUCCEEDED(bitmap->CopyPixels(nullptr, kW * 4, static_cast<UINT>(shown.size()), shown.data())));
-    if (const char* dump = std::getenv("CMM_DUMP_TOOLTIPS")) {
-        const std::filesystem::path filename = dump;
-        if (filename.has_parent_path()) std::filesystem::create_directories(filename.parent_path());
-        ComPtr<IWICStream> stream; ComPtr<IWICBitmapEncoder> encoder; ComPtr<IWICBitmapFrameEncode> encodeFrame;
-        TIP_CHECK(SUCCEEDED(wic->CreateStream(&stream)));
-        TIP_CHECK(SUCCEEDED(stream->InitializeFromFilename(filename.c_str(), GENERIC_WRITE)));
-        TIP_CHECK(SUCCEEDED(wic->CreateEncoder(GUID_ContainerFormatPng, nullptr, &encoder)));
-        TIP_CHECK(SUCCEEDED(encoder->Initialize(stream.Get(), WICBitmapEncoderNoCache)));
-        TIP_CHECK(SUCCEEDED(encoder->CreateNewFrame(&encodeFrame, nullptr)));
-        TIP_CHECK(SUCCEEDED(encodeFrame->Initialize(nullptr)));
-        TIP_CHECK(SUCCEEDED(encodeFrame->WriteSource(bitmap.Get(), nullptr)));
-        TIP_CHECK(SUCCEEDED(encodeFrame->Commit()) && SUCCEEDED(encoder->Commit()));
-        std::printf("[INFO] tooltip frame written to %s\n", dump);
-    }
+    const auto shown = record.Instances();
     input.HandleWin32Message(nullptr, WM_MOUSEWHEEL, MAKEWPARAM(0, -WHEEL_DELTA), 0);
     TIP_CHECK(frame(16) && !tip.Visible());
-    TIP_CHECK(SUCCEEDED(bitmap->CopyPixels(nullptr, kW * 4, static_cast<UINT>(hidden.size()), hidden.data())));
-    TIP_CHECK(shown != hidden);
+    TIP_CHECK(!sameFrame(shown, record.Instances()));
     for (int i = 0; i < 40; ++i) TIP_CHECK(frame(16));
     // 滚动结束后需重新停留；无提示的行不显示，回到带提示的行重新计时。
     // After scrolling ends the pointer must rest again; a row without a tooltip shows nothing, and returning restarts the delay.
@@ -270,20 +252,6 @@ int TestRowTooltips() {
     TIP_CHECK(frame(600) && tip.Visible() && !tip.pointer && tip.rowIndex == betaRow);
     const auto focusBox = Widgets::LayoutRowTooltip(ctx, 300, 50);
     TIP_CHECK(focusBox.top >= model.rows[betaRow].bounds.bottom && focusBox.left >= model.rows[betaRow].bounds.left);
-    if (const char* dump = std::getenv("CMM_DUMP_TOOLTIPS")) {
-        TIP_CHECK(frame(200));
-        std::filesystem::path filename = dump;
-        filename.replace_filename(filename.stem().wstring() + L"_focus" + filename.extension().wstring());
-        ComPtr<IWICStream> stream; ComPtr<IWICBitmapEncoder> encoder; ComPtr<IWICBitmapFrameEncode> encodeFrame;
-        TIP_CHECK(SUCCEEDED(wic->CreateStream(&stream)));
-        TIP_CHECK(SUCCEEDED(stream->InitializeFromFilename(filename.c_str(), GENERIC_WRITE)));
-        TIP_CHECK(SUCCEEDED(wic->CreateEncoder(GUID_ContainerFormatPng, nullptr, &encoder)));
-        TIP_CHECK(SUCCEEDED(encoder->Initialize(stream.Get(), WICBitmapEncoderNoCache)));
-        TIP_CHECK(SUCCEEDED(encoder->CreateNewFrame(&encodeFrame, nullptr)));
-        TIP_CHECK(SUCCEEDED(encodeFrame->Initialize(nullptr)));
-        TIP_CHECK(SUCCEEDED(encodeFrame->WriteSource(bitmap.Get(), nullptr)));
-        TIP_CHECK(SUCCEEDED(encodeFrame->Commit()) && SUCCEEDED(encoder->Commit()));
-    }
     key(VK_DOWN);
     TIP_CHECK(frame(16) && !tip.Visible());
     TIP_CHECK(frame(600) && !tip.Visible() && model.selectedRowIndex == gamma);

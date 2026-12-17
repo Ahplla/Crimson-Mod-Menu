@@ -6,6 +6,7 @@
 #include "../core/cmm_log.h"
 #include "../core/cmm_com_release.h"
 #include "ui/cmm_ui_texture.h"
+#include "ui/cmm_ui_webp.h"
 #include "ui/cmm_ui_mask_gradient.h"
 #include "ui/cmm_ui_native_opacity.h"
 
@@ -103,8 +104,8 @@ struct AtlasCrop {
     int height = 0;
 };
 
-// 从解码缓存取一块直通 alpha 的 BGRA 子图，等价于原先经 WIC 的裁剪读取。
-// Read one straight-alpha BGRA sub-rect from the decode cache, equivalent to the former crop read through WIC.
+// 从解码缓存取一块直通 alpha 的 BGRA 子图，等价于原先经图像工厂的裁剪读取。
+// Read one straight-alpha BGRA sub-rect from the decode cache, equivalent to the former imaging-factory crop read.
 bool ReadAtlasCrop(HMODULE mod, int resourceId, const AtlasCrop& crop, ui::UiTexturePixels& output) {
     output = {};
     if (!mod || crop.width <= 0 || crop.height <= 0) return false;
@@ -139,8 +140,9 @@ bool RegisterBitmap(gfx::Surface* dc, const std::vector<std::uint8_t>& premultip
 
 // [GameCSS] templatecommon.css:1538 background-blend-mode:multiply：源颜色乘 tint 后仅预乘一次 alpha。
 // [GameCSS] templatecommon.css:1538 background-blend-mode:multiply: multiply the source colour by the tint, then premultiply alpha once.
-// 本地实现：绘制目标只接受预乘 BGRA，共享辅助函数仍以 D2D 颜色类型为参数，无法在此复用。
-// Local implementation: the drawing target only takes premultiplied BGRA, while the shared helpers still take D2D colours.
+// 本地实现：绘制目标只接受预乘 BGRA，纹理合成辅助函数随旧绘制管线一并退场，这里保留同样的像素算法。
+// Local implementation: the drawing target only takes premultiplied BGRA and the shared composition helpers retired
+// with the old drawing pipeline, so the same pixel math lives here.
 void MultiplyStraight(const ui::UiTexturePixels& source, const gfx::Color& tint,
                       std::vector<std::uint8_t>& output) {
     output.resize(source.bgra.size());
@@ -537,10 +539,9 @@ bool OverlayAssets::LoadResources(gfx::Surface* dc, HMODULE module) {
     // [GameCSS] cdcommon.css:75,78: thumbs use native 100px noise_00 tiles multiplied by #f6f0f0, without a noise_01 threshold substitute.
     m_scrollThumbTile = CreateTintedTileBitmap(dc, AtlasId::Pattern00, GetSpriteInfo(SpriteId::Pattern_Noise00).rect,
         gfx::MakeColor(246.0f / 255.0f, 240.0f / 255.0f, 240.0f / 255.0f, 1.0f));
-    if (m_scrollThumbTile && SUCCEEDED(dc->CreateBitmapBrush(m_scrollThumbTile, &m_scrollThumbBrush))) {
-        // 平铺与线性插值由绘制目标固定，原尺寸 100px 平铺无需额外设置。
-        // Tiling and linear sampling are fixed by the drawing target, so the native 100px tile needs no extra state.
-    }
+    // 平铺与线性插值由绘制目标固定，原尺寸 100px 平铺无需额外设置。
+    // Tiling and linear sampling are fixed by the drawing target, so the native 100px tile needs no extra state.
+    if (m_scrollThumbTile) dc->CreateBitmapBrush(m_scrollThumbTile, &m_scrollThumbBrush);
 
     // 保留现有背景颗粒资源；金边及滚动条不再从该经验映射生成。
     // Retain the existing backdrop grain resource; borders and scrollbars no longer use this empirical mapping.
@@ -549,8 +550,8 @@ bool OverlayAssets::LoadResources(gfx::Surface* dc, HMODULE module) {
         const int nw = static_cast<int>(ninfo.rect.right - ninfo.rect.left);
         const int nh = static_cast<int>(ninfo.rect.bottom - ninfo.rect.top);
         std::vector<std::uint8_t> noiseBg;
-        // 直接从解码缓存裁剪噪点图集子图，取代原先经 WIC 的整块解码。
-        // Crop the noise atlas straight out of the decode cache, replacing the former whole-image WIC decode.
+        // 直接从解码缓存裁剪噪点图集子图，取代原先经图像工厂的整块解码。
+        // Crop the noise atlas straight out of the decode cache, replacing the former whole-image decode.
         ui::UiTexturePixels noisePixels;
         if (nw > 0 && nh > 0 && mod &&
             ReadAtlasCrop(mod, IDR_TEX_PATTERN_00,
@@ -565,7 +566,11 @@ bool OverlayAssets::LoadResources(gfx::Surface* dc, HMODULE module) {
             std::vector<std::uint8_t> grainPx(noiseBg.size());
 
             for (std::size_t p = 0; p < noiseBg.size(); p += 4) {
-                const float g = static_cast<float>(noiseBg[p + 1]) / 255.0f;
+                // 解码缓存是直通 alpha，这里按 alpha 预乘绿色通道，保持与原预乘读取一致的阈值行为。
+                // The decode cache holds straight alpha, so green is premultiplied here to keep the former
+                // premultiplied-read threshold behaviour.
+                const float g = static_cast<float>(noiseBg[p + 1]) / 255.0f *
+                                (static_cast<float>(noiseBg[p + 3]) / 255.0f);
                 const float n = std::clamp((g - 0.62f) / 0.34f, 0.0f, 1.0f);
 
                 const std::uint8_t gn = static_cast<std::uint8_t>(std::lround(255.0f * n));
@@ -588,59 +593,59 @@ bool OverlayAssets::LoadResources(gfx::Surface* dc, HMODULE module) {
     // [GameXML] cd_common_bg_00.xml:18-19, cd_common_pattern_00.xml:9,18,20, cd_hud_itemquickslot_03.xml:11: decode only during initialization.
     const auto half = GetSpriteInfo(SpriteId::CommonBg_CircleHalf01).rect;
     const auto diagonal = GetSpriteInfo(SpriteId::Pattern_Diagonal01Alpha).rect;
-    ReadAtlasCropSlice(mod, IDR_TEX_COMMON_BG_00, {513, 914, 128, 64}, m_nativeGlowPixels[0]);
-    ReadAtlasCropSlice(mod, IDR_TEX_PATTERN_00, {756, 197, 64, 64}, m_nativeGlowPixels[1]);
-    ReadAtlasCropSlice(mod, IDR_TEX_COMMON_BG_00,
+    ReadAtlasCrop(mod, IDR_TEX_COMMON_BG_00, {513, 914, 128, 64}, m_nativeGlowPixels[0]);
+    ReadAtlasCrop(mod, IDR_TEX_PATTERN_00, {756, 197, 64, 64}, m_nativeGlowPixels[1]);
+    ReadAtlasCrop(mod, IDR_TEX_COMMON_BG_00,
         {int(half.left), int(half.top), int(half.right-half.left), int(half.bottom-half.top)}, m_nativeGlowPixels[2]);
-    ReadAtlasCropSlice(mod, IDR_TEX_PATTERN_00, {756, 131, 64, 64}, m_nativeGlowPixels[3]);
-    ReadAtlasCropSlice(mod, IDR_TEX_PATTERN_00,
+    ReadAtlasCrop(mod, IDR_TEX_PATTERN_00, {756, 131, 64, 64}, m_nativeGlowPixels[3]);
+    ReadAtlasCrop(mod, IDR_TEX_PATTERN_00,
         {int(diagonal.left), int(diagonal.top), int(diagonal.right-diagonal.left), int(diagonal.bottom-diagonal.top)}, m_nativeGlowPixels[4]);
-    ReadAtlasCropSlice(mod, IDR_TEX_ITEMQUICKSLOT_03, {815, 693, 200, 200}, m_nativeGlowPixels[5]);
+    ReadAtlasCrop(mod, IDR_TEX_ITEMQUICKSLOT_03, {815, 693, 200, 200}, m_nativeGlowPixels[5]);
     // [GameCSS] cdcommon.css:46 common-decoline-noise；[GameXML] cd_common_pattern_00.xml:40：noise_02_alpha 按原始 128px 平铺。
     // [GameCSS] cdcommon.css:46 common-decoline-noise; [GameXML] cd_common_pattern_00.xml:40: tile noise_02_alpha at its native 128px size.
-    ReadAtlasCropSlice(mod, IDR_TEX_PATTERN_00, {756, 1, 128, 128}, m_nativeGlowPixels[6]);
+    ReadAtlasCrop(mod, IDR_TEX_PATTERN_00, {756, 1, 128, 128}, m_nativeGlowPixels[6]);
     // [GameXML] cd_common_pattern_00.xml:5,38；[GameCSS] templatecommon.css:2856、cdcommon.css:54：原始噪声与圆点纹理。
     // [GameXML] cd_common_pattern_00.xml:5,38; [GameCSS] templatecommon.css:2856, cdcommon.css:54: original noise and circle-dot textures.
-    ReadAtlasCropSlice(mod,IDR_TEX_PATTERN_00,{1,1,256,256},m_nativeGlowPixels[7]);
-    ReadAtlasCropSlice(mod,IDR_TEX_PATTERN_00,{105,1016,36,6},m_nativeGlowPixels[8]);
+    ReadAtlasCrop(mod,IDR_TEX_PATTERN_00,{1,1,256,256},m_nativeGlowPixels[7]);
+    ReadAtlasCrop(mod,IDR_TEX_PATTERN_00,{105,1016,36,6},m_nativeGlowPixels[8]);
     // [GameHTML] settingsview.html:55,59,66,69；[GameCSS] templatecommon.css:1535：三层共用真实墨纹，斜纹保留源 RGB。
     // [GameHTML] settingsview.html:55,59,66,69; [GameCSS] templatecommon.css:1535: all three layers use the real ink texture, retaining diagonal source RGB.
     // [GameTexture] texture/cd_itemslot_00.xml:2 为 1,162,1000,102；texture/cd_common_pattern_00.xml:17 为 818,379,60,60。
     // [GameTexture] texture/cd_itemslot_00.xml:2 is 1,162,1000,102; texture/cd_common_pattern_00.xml:17 is 818,379,60,60.
-    ReadAtlasCropSlice(mod,IDR_TEX_ITEMSLOT_00,{1,162,1000,102},m_nativeGlowPixels[9]);
-    ReadAtlasCropSlice(mod,IDR_TEX_PATTERN_00,{818,379,60,60},m_nativeGlowPixels[10]);
+    ReadAtlasCrop(mod,IDR_TEX_ITEMSLOT_00,{1,162,1000,102},m_nativeGlowPixels[9]);
+    ReadAtlasCrop(mod,IDR_TEX_PATTERN_00,{818,379,60,60},m_nativeGlowPixels[10]);
     // [GameXML] cd_common_pattern_00.xml:6,8 与 cd_common_00.xml:42：短 Toast 的两层斜纹和拉伸遮罩。
     // [GameXML] cd_common_pattern_00.xml:6,8 and cd_common_00.xml:42: two short Toast patterns and stretched mask.
-    ReadAtlasCropSlice(mod,IDR_TEX_PATTERN_00,{822,131,60,60},m_nativeGlowPixels[11]);
-    ReadAtlasCropSlice(mod,IDR_TEX_PATTERN_00,{886,103,64,64},m_nativeGlowPixels[12]);
-    ReadAtlasCropSlice(mod,IDR_TEX_COMMON_00,{1,204,430,60},m_nativeGlowPixels[13]);
+    ReadAtlasCrop(mod,IDR_TEX_PATTERN_00,{822,131,60,60},m_nativeGlowPixels[11]);
+    ReadAtlasCrop(mod,IDR_TEX_PATTERN_00,{886,103,64,64},m_nativeGlowPixels[12]);
+    ReadAtlasCrop(mod,IDR_TEX_COMMON_00,{1,204,430,60},m_nativeGlowPixels[13]);
     // [GameXML] cd_ink_bg_03.xml:2：保留标签原始 RGBA，在绘制时乘 #1c1c1c。
     // [GameXML] cd_ink_bg_03.xml:2: retain the label's original RGBA and multiply by #1c1c1c when drawing.
-    ReadAtlasCropSlice(mod,IDR_TEX_TOAST_INK_LABEL,{0,0,500,106},m_nativeGlowPixels[14]);
+    ReadAtlasCrop(mod,IDR_TEX_TOAST_INK_LABEL,{0,0,500,106},m_nativeGlowPixels[14]);
     // [GameXML] cd_common_bg_00.xml:17：事件半圆渐隐底；Toast 不提供图标，不加载图标素材。
     // [GameXML] cd_common_bg_00.xml:17: event half-circle backdrop; Toasts offer no icon, so no icon asset is loaded.
-    ReadAtlasCropSlice(mod,IDR_TEX_COMMON_BG_00,{257,257,254,254},m_nativeGlowPixels[15]);
+    ReadAtlasCrop(mod,IDR_TEX_COMMON_BG_00,{257,257,254,254},m_nativeGlowPixels[15]);
     // [GameXML] cd_common_pattern_00.xml:26,27,34,35：事件横竖装饰线，保留原始 RGBA。
     // [GameXML] cd_common_pattern_00.xml:26,27,34,35: event horizontal and vertical rules, retaining original RGBA.
-    ReadAtlasCropSlice(mod,IDR_TEX_PATTERN_00,{53,1020,50,1},m_nativeGlowPixels[16]);
-    ReadAtlasCropSlice(mod,IDR_TEX_PATTERN_00,{1,1016,100,2},m_nativeGlowPixels[17]);
-    ReadAtlasCropSlice(mod,IDR_TEX_PATTERN_00,{1018,1,1,50},m_nativeGlowPixels[18]);
-    ReadAtlasCropSlice(mod,IDR_TEX_PATTERN_00,{1010,1,2,100},m_nativeGlowPixels[19]);
+    ReadAtlasCrop(mod,IDR_TEX_PATTERN_00,{53,1020,50,1},m_nativeGlowPixels[16]);
+    ReadAtlasCrop(mod,IDR_TEX_PATTERN_00,{1,1016,100,2},m_nativeGlowPixels[17]);
+    ReadAtlasCrop(mod,IDR_TEX_PATTERN_00,{1018,1,1,50},m_nativeGlowPixels[18]);
+    ReadAtlasCrop(mod,IDR_TEX_PATTERN_00,{1010,1,2,100},m_nativeGlowPixels[19]);
     // [GameXML] cd_image_common.xml:115、cd_common_bg_00.xml:4、cd_common_pattern_00.xml:4,39：轮盘暗角与标题的原始遮罩和噪点。
     // [GameXML] cd_image_common.xml:115, cd_common_bg_00.xml:4, cd_common_pattern_00.xml:4,39: original masks and noise for the wheel vignette and header.
-    ReadAtlasCropSlice(mod,IDR_TEX_MAINMENU_DIMMED,{0,0,256,256},m_nativeGlowPixels[20]);
-    ReadAtlasCropSlice(mod,IDR_TEX_COMMON_BG_00,{1,769,254,254},m_nativeGlowPixels[21]);
-    ReadAtlasCropSlice(mod,IDR_TEX_PATTERN_00,{1,775,500,87},m_nativeGlowPixels[22]);
-    ReadAtlasCropSlice(mod,IDR_TEX_PATTERN_00,{435,864,128,128},m_nativeGlowPixels[23]);
+    ReadAtlasCrop(mod,IDR_TEX_MAINMENU_DIMMED,{0,0,256,256},m_nativeGlowPixels[20]);
+    ReadAtlasCrop(mod,IDR_TEX_COMMON_BG_00,{1,769,254,254},m_nativeGlowPixels[21]);
+    ReadAtlasCrop(mod,IDR_TEX_PATTERN_00,{1,775,500,87},m_nativeGlowPixels[22]);
+    ReadAtlasCrop(mod,IDR_TEX_PATTERN_00,{435,864,128,128},m_nativeGlowPixels[23]);
     // [GameXML] texture/cd_uitexture_interaction_00.xml:1-6：读取普通与按下态的原始底板。
     // [GameXML] texture/cd_uitexture_interaction_00.xml:1-6: read the original normal and pressed plates.
-    ReadAtlasCropSlice(mod, IDR_TEX_INTERACTION_00, {150, 863, 63, 77}, m_interactionBubbleSides[0]);
-    ReadAtlasCropSlice(mod, IDR_TEX_INTERACTION_00, {150, 942, 63, 77}, m_interactionBubbleSides[1]);
-    ReadAtlasCropSlice(mod, IDR_TEX_INTERACTION_00, {1, 863, 147, 77}, m_interactionBubbleCenter);
+    ReadAtlasCrop(mod, IDR_TEX_INTERACTION_00, {150, 863, 63, 77}, m_interactionBubbleSides[0]);
+    ReadAtlasCrop(mod, IDR_TEX_INTERACTION_00, {150, 942, 63, 77}, m_interactionBubbleSides[1]);
+    ReadAtlasCrop(mod, IDR_TEX_INTERACTION_00, {1, 863, 147, 77}, m_interactionBubbleCenter);
     // [GameXML] texture/cd_uitexture_interaction_00.xml:4,6：按下状态两侧使用独立的 04 与 06 原始底板。
     // [GameXML] texture/cd_uitexture_interaction_00.xml:4,6: pressed state uses the separate original 04 and 06 side layers.
-    ReadAtlasCropSlice(mod, IDR_TEX_INTERACTION_00, {215, 863, 63, 77}, m_interactionBubbleTriggerSides[0]);
-    ReadAtlasCropSlice(mod, IDR_TEX_INTERACTION_00, {215, 942, 63, 77}, m_interactionBubbleTriggerSides[1]);
+    ReadAtlasCrop(mod, IDR_TEX_INTERACTION_00, {215, 863, 63, 77}, m_interactionBubbleTriggerSides[0]);
+    ReadAtlasCrop(mod, IDR_TEX_INTERACTION_00, {215, 942, 63, 77}, m_interactionBubbleTriggerSides[1]);
     // [GameCSS] templatecommon.css:355-356,358,360：普通、聚焦与触发底板分别使用 #1f1f1f、#e3e3e3、#f4f4f4，中央底板透明度为 0.5。
     // [GameCSS] templatecommon.css:355-356,358,360: normal, focused and triggered plates use #1f1f1f, #e3e3e3 and #f4f4f4; the center plate has opacity 0.5.
     const gfx::Color bubbleColors[3] = {
@@ -672,9 +677,7 @@ bool OverlayAssets::LoadResources(gfx::Surface* dc, HMODULE module) {
         if (layer == 2) color.a = .5f;
         std::vector<std::uint8_t> pixels;
         MultiplyStraight(selected, color, pixels);
-        const auto props = D2D1::BitmapProperties(D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
-        dc->CreateBitmap(D2D1::SizeU(selected.width, selected.height), pixels.data(),
-                         selected.width * 4, props, &m_interactionBubble[state][layer]);
+        RegisterBitmap(dc, pixels, selected.width, selected.height, &m_interactionBubble[state][layer]);
     }
     // [GameCSS] templatecommon.css:356,361-363；[GameHTML] keyguide.thtml:593-595：触发效果中央透明度为 0，只绘制真实的两侧按下底板。
     // [GameCSS] templatecommon.css:356,361-363; [GameHTML] keyguide.thtml:593-595: triggered centers have opacity 0 and only the real pressed side plates are drawn.
@@ -683,44 +686,23 @@ bool OverlayAssets::LoadResources(gfx::Surface* dc, HMODULE module) {
         if (selected.bgra.empty()) continue;
         std::vector<std::uint8_t> pixels;
         MultiplyStraight(selected, bubbleColors[2], pixels);
-        const auto props = D2D1::BitmapProperties(D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
-        dc->CreateBitmap(D2D1::SizeU(selected.width, selected.height), pixels.data(),
-                         selected.width * 4, props, &m_interactionBubbleTrigger[layer]);
+        RegisterBitmap(dc, pixels, selected.width, selected.height, &m_interactionBubbleTrigger[layer]);
     }
 
-    const auto nativeProps = D2D1::BitmapProperties(D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
     // [GameCSS] keyguide.css:336：一次预乘，绘制图标时复用，不影响计时器的白色进度纹理。
     // [GameCSS] keyguide.css:336: precompute multiply once for icons without affecting the timer's white progress texture.
     for (unsigned i=0; i<2; ++i) {
         ui::UiTexturePixels source;
-        if (ReadAtlasCropSlice(mod,i==0 ? IDR_TEX_KEYGUIDE_00 : IDR_TEX_KEYGUIDE_01,{0,0,1024,1024},source)) {
+        if (ReadAtlasCrop(mod,i==0 ? IDR_TEX_KEYGUIDE_00 : IDR_TEX_KEYGUIDE_01,{0,0,1024,1024},source)) {
             std::vector<std::uint8_t> pixels;
             MultiplyStraight(source,gfx::MakeColor(246.0f/255,240.0f/255,240.0f/255,1),pixels);
-            dc->CreateBitmap(D2D1::SizeU(1024,1024),pixels.data(),4096,nativeProps,&m_keyIconAtlases[i]);
+            RegisterBitmap(dc,pixels,1024,1024,&m_keyIconAtlases[i]);
         }
     }
 
     m_nativeGlowScratch.reserve(1024 * 160 * 4);
-    dc->CreateLayer(&m_progressLayer);
-    ID2D1Factory* factory = nullptr;
-    dc->GetFactory(&factory);
-    // [GameHTML] keyguide.thtml:54 fillmode=clockwise：缓存单位圆扇区，不在帧内分配几何或画刷。
-    // [GameHTML] keyguide.thtml:54 fillmode=clockwise: cache unit-circle sectors without allocating geometry or brushes per frame.
-    if (factory) for (unsigned degree = 1; degree < 360; ++degree) {
-        ID2D1GeometrySink* sink = nullptr;
-        if (SUCCEEDED(factory->CreatePathGeometry(&m_progressWedges[degree])) &&
-            SUCCEEDED(m_progressWedges[degree]->Open(&sink))) {
-            const float angle = degree * 0.01745329252f;
-            sink->BeginFigure(gfx::MakePoint(.5f, .5f), D2D1_FIGURE_BEGIN_FILLED);
-            sink->AddLine(gfx::MakePoint(.5f, -.5f));
-            sink->AddArc(D2D1::ArcSegment(gfx::MakePoint(.5f + std::sin(angle), .5f - std::cos(angle)),
-                D2D1::SizeF(1, 1), 0, D2D1_SWEEP_DIRECTION_CLOCKWISE, degree > 180 ? D2D1_ARC_SIZE_LARGE : D2D1_ARC_SIZE_SMALL));
-            sink->EndFigure(D2D1_FIGURE_END_CLOSED);
-            sink->Close();
-            sink->Release();
-        }
-    }
-    SafeRelease(&factory);
+    // [GameHTML] keyguide.thtml:54 fillmode=clockwise：扇区改为按度数懒缓存的 CPU 覆盖率位图，帧内不再分配任何资源。
+    // [GameHTML] keyguide.thtml:54 fillmode=clockwise: sectors become lazily cached CPU coverage bitmaps, so frames allocate nothing.
 
     // 标记初始化完成并记录当前渲染目标
     // Mark initialization as complete and record current render target
@@ -736,12 +718,11 @@ gfx::Bitmap* OverlayAssets::CreateTintedTileBitmap(gfx::Surface* dc, AtlasId atl
     ui::UiTexturePixels source;
     const AtlasCrop crop{static_cast<INT>(src.left), static_cast<INT>(src.top),
                        static_cast<INT>(src.right - src.left), static_cast<INT>(src.bottom - src.top)};
-    if (!ReadAtlasCropSlice(m_resourceModule, IDR_TEX_PATTERN_00, crop, source)) return nullptr;
+    if (!ReadAtlasCrop(m_resourceModule, IDR_TEX_PATTERN_00, crop, source)) return nullptr;
     std::vector<std::uint8_t> pixels;
     MultiplyStraight(source, tint, pixels);
     gfx::Bitmap* tile = nullptr;
-    const auto props = D2D1::BitmapProperties(D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
-    if (FAILED(dc->CreateBitmap(D2D1::SizeU(source.width, source.height), pixels.data(), source.width * 4, props, &tile))) return nullptr;
+    if (!RegisterBitmap(dc, pixels, source.width, source.height, &tile)) return nullptr;
     return tile;
 }
 
@@ -752,12 +733,11 @@ gfx::Bitmap* OverlayAssets::CreateBaseTileBitmap(gfx::Surface* dc, AtlasId atlas
     ui::UiTexturePixels source;
     const AtlasCrop crop{static_cast<INT>(src.left), static_cast<INT>(src.top),
                        static_cast<INT>(src.right - src.left), static_cast<INT>(src.bottom - src.top)};
-    if (!ReadAtlasCropSlice(m_resourceModule, IDR_TEX_PATTERN_00, crop, source)) return nullptr;
+    if (!ReadAtlasCrop(m_resourceModule, IDR_TEX_PATTERN_00, crop, source)) return nullptr;
     std::vector<std::uint8_t> pixels;
     MultiplyOverBase(source, base, pixels);
     gfx::Bitmap* tile = nullptr;
-    const auto props = D2D1::BitmapProperties(D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
-    if (FAILED(dc->CreateBitmap(D2D1::SizeU(source.width, source.height), pixels.data(), source.width * 4, props, &tile))) return nullptr;
+    if (!RegisterBitmap(dc, pixels, source.width, source.height, &tile)) return nullptr;
     return tile;
 }
 
@@ -772,13 +752,11 @@ gfx::Bitmap* OverlayAssets::CreateSpriteMultiplyBitmap(gfx::Surface* dc, SpriteI
     const AtlasCrop crop{static_cast<INT>(info.rect.left), static_cast<INT>(info.rect.top),
                        static_cast<INT>(info.rect.right - info.rect.left),
                        static_cast<INT>(info.rect.bottom - info.rect.top)};
-    if (!ReadAtlasCropSlice(m_resourceModule, resourceId, crop, source)) return nullptr;
+    if (!ReadAtlasCrop(m_resourceModule, resourceId, crop, source)) return nullptr;
     std::vector<std::uint8_t> pixels;
     MultiplyStraight(source, tint, pixels);
     gfx::Bitmap* bitmap = nullptr;
-    const auto props = D2D1::BitmapProperties(D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
-    if (FAILED(dc->CreateBitmap(D2D1::SizeU(source.width, source.height), pixels.data(), source.width * 4, props, &bitmap)))
-        return nullptr;
+    if (!RegisterBitmap(dc, pixels, source.width, source.height, &bitmap)) return nullptr;
     return bitmap;
 }
 
@@ -792,7 +770,7 @@ gfx::Bitmap* OverlayAssets::CreateMaskedMaterial(gfx::Surface* dc, const SpriteI
         const AtlasCrop crop{static_cast<INT>(info.rect.left), static_cast<INT>(info.rect.top),
                            static_cast<INT>(info.rect.right - info.rect.left),
                            static_cast<INT>(info.rect.bottom - info.rect.top)};
-        return ReadAtlasCropSlice(m_resourceModule, AtlasResourceId(info.atlas), crop, pixels);
+        return ReadAtlasCrop(m_resourceModule, AtlasResourceId(info.atlas), crop, pixels);
     };
     ui::UiTexturePixels sourcePixels;
     if (!readLayer(source, sourcePixels)) return nullptr;
@@ -802,8 +780,7 @@ gfx::Bitmap* OverlayAssets::CreateMaskedMaterial(gfx::Surface* dc, const SpriteI
     if (!ComposeMasked(sourcePixels, tile, mask ? &maskPixels : nullptr, opacity, tint,
                                 fadeX, fadeY, width, height, composed)) return nullptr;
     gfx::Bitmap* material = nullptr;
-    const auto props = D2D1::BitmapProperties(D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
-    if (FAILED(dc->CreateBitmap(D2D1::SizeU(width, height), composed.bgra.data(), width * 4, props, &material))) return nullptr;
+    if (!RegisterBitmap(dc, composed.bgra, width, height, &material)) return nullptr;
     return material;
 }
 
@@ -812,39 +789,42 @@ gfx::Bitmap* OverlayAssets::CreateMaskedMaterial(gfx::Surface* dc, const SpriteI
 gfx::Bitmap* OverlayAssets::CreateTileBitmap(gfx::Surface* dc, AtlasId atlas, const gfx::Rect& src) {
     const auto idx = static_cast<std::size_t>(atlas);
     if (!dc || idx >= m_atlases.size() || !m_atlases[idx]) return nullptr;
-    const float tw = src.right - src.left;
-    const float th = src.bottom - src.top;
-    if (tw < 1.0f || th < 1.0f) return nullptr;
+    const int left = static_cast<int>(src.left);
+    const int top = static_cast<int>(src.top);
+    const int width = static_cast<int>(src.right - src.left);
+    const int height = static_cast<int>(src.bottom - src.top);
+    if (width < 1 || height < 1) return nullptr;
 
-    // 创建同尺寸的兼容位图渲染目标，把图集子图画进去即得到平铺小图块
-    // Create a compatible render target the size of the sub-rect; drawing the atlas region into it yields the tile bitmap
-    ID2D1BitmapRenderTarget* rt = nullptr;
-    const gfx::Point desired = D2D1::SizeF(tw, th);
-    if (FAILED(dc->CreateCompatibleRenderTarget(&desired, nullptr, nullptr,
-                                                 D2D1_COMPATIBLE_RENDER_TARGET_OPTIONS_NONE, &rt)) || !rt) {
+    // 图集位图本身就是预乘 BGRA：直接按像素拷贝子块即可，等价于原来把它画进兼容渲染目标。
+    // The atlas bitmap is already premultiplied BGRA: copying the sub-block by pixels equals drawing it into a
+    // compatible render target, without any intermediate surface.
+    const gfx::Bitmap* source = m_atlases[idx];
+    if (left < 0 || top < 0 || static_cast<unsigned>(left + width) > source->GetWidth() ||
+        static_cast<unsigned>(top + height) > source->GetHeight()) {
         return nullptr;
     }
-    rt->BeginDraw();
-    rt->Clear(gfx::MakeColor(0.0f, 0.0f, 0.0f, 0.0f));
-    // 只绘制源子图区域（src），目标铺满整个小图块
-    // Draw only the source sub-rect (src), filling the whole tile as dest
-    rt->DrawBitmap(m_atlases[idx], gfx::MakeRect(0.0f, 0.0f, tw, th), 1.0f,
-                   D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, &src);
-    rt->EndDraw();
+    const auto& pixels = source->Pixels();
+    const unsigned stride = source->Stride();
+    std::vector<std::uint8_t> tilePixels(std::size_t(width) * height * 4);
+    for (int row = 0; row < height; ++row) {
+        std::memcpy(tilePixels.data() + std::size_t(row) * width * 4,
+                    pixels.data() + std::size_t(top + row) * stride + std::size_t(left) * 4,
+                    std::size_t(width) * 4);
+    }
     gfx::Bitmap* tile = nullptr;
-    rt->GetBitmap(&tile);
-    rt->Release();
+    if (!RegisterBitmap(dc, tilePixels, static_cast<unsigned>(width), static_cast<unsigned>(height), &tile)) {
+        return nullptr;
+    }
     return tile;
 }
 
-// 释放全部图集位图、平铺画刷与 WIC 工厂，并复位初始化标志
-// Release all atlas bitmaps, tile brushes and the WIC factory, and reset the initialized flag
+// 释放全部图集位图与平铺画刷，并复位初始化标志
+// Release all atlas bitmaps and tile brushes, and reset the initialized flag
 void OverlayAssets::ReleaseResources() {
     for (auto& cache : m_nativeGlowCache) { SafeRelease(&cache.bitmap); cache = {}; }
     m_nativeSurfaceBuilds = m_nextGlowCache = 0;
     for (auto& pixels : m_nativeGlowPixels) pixels = {};
-    for (auto*& wedge : m_progressWedges) SafeRelease(&wedge);
-    SafeRelease(&m_progressLayer);
+    for (auto& variant : m_progressWedges) for (auto*& wedge : variant) SafeRelease(&wedge);
     for (auto*& atlas : m_keyIconAtlases) SafeRelease(&atlas);
     // [GameCSS] knowledgepanel2.css:163,188、templatecommon.css:587-589：知识弹窗合成材质随图集一起释放。
     // [GameCSS] knowledgepanel2.css:163,188, templatecommon.css:587-589: release the composed knowledge popup materials with the atlases.
@@ -866,6 +846,8 @@ void OverlayAssets::ReleaseResources() {
     }
     SafeRelease(&m_noiseGrainBrush);
     SafeRelease(&m_noiseGrainTile);
+    SafeRelease(&m_backdropNoiseBrush);
+    SafeRelease(&m_backdropNoiseTile);
     SafeRelease(&m_scrollThumbBrush);
     SafeRelease(&m_scrollThumbTile);
     m_fourWayBorder.Reset();
@@ -877,7 +859,6 @@ void OverlayAssets::ReleaseResources() {
     for (gfx::Bitmap*& bmp : m_tiles) {
         SafeRelease(&bmp);
     }
-    SafeRelease(&m_wicFactory);
     m_resourceModule = nullptr;
     m_loadedDc = nullptr;
     m_initialized = false;
@@ -889,12 +870,12 @@ void OverlayAssets::DrawAtlasRegion(gfx::Surface* dc, AtlasId atlas, const gfx::
     if (!dc) return;
     const auto idx = static_cast<std::size_t>(atlas);
     if (idx >= m_atlases.size() || !m_atlases[idx]) return;
-    dc->DrawBitmap(m_atlases[idx], dest, opacity, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, &src);
+    dc->DrawBitmap(m_atlases[idx], dest, src, opacity);
 }
 
 void OverlayAssets::DrawKeyIconRegion(gfx::Surface* dc, AtlasId atlas, const gfx::Rect& src, const gfx::Rect& dest, float opacity) {
     const int index = atlas == AtlasId::Keyguide00 ? 0 : atlas == AtlasId::Keyguide01 ? 1 : -1;
-    if (dc && index >= 0 && m_keyIconAtlases[index]) dc->DrawBitmap(m_keyIconAtlases[index],dest,opacity,D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,&src);
+    if (dc && index >= 0 && m_keyIconAtlases[index]) dc->DrawBitmap(m_keyIconAtlases[index],dest,src,opacity);
     else DrawAtlasRegion(dc,atlas,src,dest,opacity);
 }
 
@@ -909,17 +890,81 @@ void OverlayAssets::DrawKeyProgress(gfx::Surface* dc, const gfx::Rect& icon, boo
     const auto bar = pad ? SpriteId::PadProgressBar : SpriteId::KeyProgressBar;
     if (progress >= 1) { DrawSprite(dc, bar, r); return; }
     const auto degree = std::clamp(static_cast<unsigned>(progress * 360), 1u, 359u);
-    if (!m_progressWedges[degree] || !m_progressLayer) return;
-    const auto transform = gfx::Matrix::Scale(r.right-r.left, r.bottom-r.top) * gfx::Matrix::Translation(r.left, r.top);
-    dc->PushLayer(D2D1::LayerParameters(r, m_progressWedges[degree], false, transform), m_progressLayer);
-    DrawSprite(dc, bar, r);
-    dc->PopLayer();
+    // 环体已按度数在 CPU 上裁好，直接拉伸到目标矩形；不再压入几何遮罩图层。
+    // The ring is already clipped per angle on the CPU and is stretched onto the destination; no geometry-masked layer is pushed.
+    gfx::Bitmap* wedge = ProgressWedge(dc, pad, degree);
+    if (!wedge) return;
+    dc->DrawBitmap(wedge, r);
+}
+
+// [GameHTML] keyguide.thtml:54 fillmode=clockwise：按度数返回被单位圆扇区裁掉的进度环。
+// [GameHTML] keyguide.thtml:54 fillmode=clockwise: return the progress ring clipped to the unit-circle sector for one angle.
+// 覆盖率以 4×4 超采样累积到本地预乘 BGRA 缓冲，再注册成位图；结果按 kProgressWedgeStep 缓存。
+// Coverage accumulates into a local premultiplied BGRA buffer with 4×4 supersampling before being registered as a
+// bitmap; results are cached per kProgressWedgeStep.
+gfx::Bitmap* OverlayAssets::ProgressWedge(gfx::Surface* dc, bool pad, unsigned degree) {
+    if (!dc) return nullptr;
+    const SpriteInfo bar = GetSpriteInfo(pad ? SpriteId::PadProgressBar : SpriteId::KeyProgressBar);
+    const auto atlasIdx = static_cast<std::size_t>(bar.atlas);
+    if (atlasIdx >= m_atlases.size() || !m_atlases[atlasIdx]) return nullptr;
+    const int left = static_cast<int>(bar.rect.left);
+    const int top = static_cast<int>(bar.rect.top);
+    const unsigned width = static_cast<unsigned>(bar.rect.right - bar.rect.left);
+    const unsigned height = static_cast<unsigned>(bar.rect.bottom - bar.rect.top);
+    if (!width || !height) return nullptr;
+    const gfx::Bitmap* source = m_atlases[atlasIdx];
+    if (left < 0 || top < 0 || static_cast<unsigned>(left) + width > source->GetWidth() ||
+        static_cast<unsigned>(top) + height > source->GetHeight()) {
+        return nullptr;
+    }
+    const unsigned step = std::clamp((degree + kProgressWedgeStep - 1) / kProgressWedgeStep, 1u,
+                                     kProgressWedgeCount - 1);
+    auto& cached = m_progressWedges[pad ? 1u : 0u][step];
+    if (cached) return cached;
+    const float sweep = static_cast<float>(step * kProgressWedgeStep) / 360.0f;
+    const auto& pixels = source->Pixels();
+    const unsigned stride = source->Stride();
+    std::vector<std::uint8_t> masked(std::size_t(width) * height * 4);
+    // 4×4 超采样：每个像素累积 16 个采样点的覆盖率，等效于原来的路径几何填充规则。
+    // 4x4 supersampling: each pixel accumulates coverage over 16 samples, matching the former path-geometry fill rule.
+    constexpr unsigned kSamples = 4;
+    for (unsigned y = 0; y < height; ++y) {
+        for (unsigned x = 0; x < width; ++x) {
+            unsigned inside = 0;
+            for (unsigned sy = 0; sy < kSamples; ++sy) {
+                for (unsigned sx = 0; sx < kSamples; ++sx) {
+                    const float u = (static_cast<float>(x) + (sx + 0.5f) / kSamples) / width;
+                    const float v = (static_cast<float>(y) + (sy + 0.5f) / kSamples) / height;
+                    if (InsideSector(u, v, sweep)) ++inside;
+                }
+            }
+            const std::size_t destination = (std::size_t(y) * width + x) * 4;
+            if (!inside) continue;
+            const float coverage = static_cast<float>(inside) / (kSamples * kSamples);
+            const std::size_t sourceIndex = std::size_t(top + y) * stride + std::size_t(left + x) * 4;
+            for (int channel = 0; channel < 4; ++channel) {
+                masked[destination + channel] = static_cast<std::uint8_t>(
+                    std::lround(pixels[sourceIndex + channel] * coverage));
+            }
+        }
+    }
+    gfx::Bitmap* bitmap = nullptr;
+    if (!RegisterBitmap(dc, masked, width, height, &bitmap)) return nullptr;
+    cached = bitmap;
+    return cached;
 }
 
 void OverlayAssets::DrawNativeGlow(gfx::Surface* dc, NativeGlow kind, const gfx::Rect& bounds, float opacity, float maskOffsetX) {
     if (!dc || opacity <= 0 || bounds.right <= bounds.left || bounds.bottom <= bounds.top) return;
-    const UINT width = std::clamp(UINT(std::ceil(bounds.right-bounds.left)), 1u, dc->GetMaximumBitmapSize()-2);
-    const UINT height = std::clamp(UINT(std::ceil(bounds.bottom-bounds.top)), 1u, dc->GetMaximumBitmapSize()-2);
+    // 全屏暗色底纹走平铺画刷：像素与一次性合成相同，尺寸不再受界面图集上限约束。
+    // The full-screen dark backdrop goes through the tiled brush: same pixels as a one-shot composition, no atlas cap.
+    if (kind == NativeGlow::SettingsBackdrop && DrawTiledNoiseBackdrop(dc, bounds, opacity)) return;
+    // 界面图集是这套后端的硬上限：更宽的合成材质无法驻留，按图集尺寸收边。
+    // The UI atlas is this backend's hard limit: wider composed materials cannot stay resident, so they clamp to it.
+    const UINT maxSize = rendering::GpuDrawBatch::UiAtlasWidth - 2;
+    const UINT width = std::clamp(UINT(std::ceil(bounds.right-bounds.left)), 1u, maxSize);
+    const UINT height = std::clamp(UINT(std::ceil(bounds.bottom-bounds.top)), 1u,
+                                   rendering::GpuDrawBatch::UiAtlasHeight - 2);
     const UINT uploadWidth = width+2, uploadHeight = height+2;
     GlowCache* cache = nullptr;
     for (auto& c : m_nativeGlowCache) if (c.width == width && c.height == height && c.kind == kind && c.maskOffsetX == maskOffsetX) { cache = &c; break; }
@@ -928,14 +973,10 @@ void OverlayAssets::DrawNativeGlow(gfx::Surface* dc, NativeGlow kind, const gfx:
         // Animation replaces only cold entries; LRU retains static materials used this frame instead of thrashing an eight-slot ring.
         cache = &*std::min_element(m_nativeGlowCache.begin(),m_nativeGlowCache.end(),
             [](const auto& a,const auto& b) { return a.used<b.used; });
-        if (!cache->bitmap || uploadWidth>cache->capacityWidth || uploadHeight>cache->capacityHeight) {
-            const UINT capacityWidth=std::min(dc->GetMaximumBitmapSize(),std::max(cache->capacityWidth,(uploadWidth+63u)&~63u));
-            const UINT capacityHeight=std::min(dc->GetMaximumBitmapSize(),std::max(cache->capacityHeight,(uploadHeight+31u)&~31u));
-            SafeRelease(&cache->bitmap);
-            const auto props=D2D1::BitmapProperties(D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM,D2D1_ALPHA_MODE_PREMULTIPLIED));
-            if (FAILED(dc->CreateBitmap(D2D1::SizeU(capacityWidth,capacityHeight),nullptr,0,props,&cache->bitmap))) { cache->width=0; return; }
-            cache->capacityWidth=capacityWidth;cache->capacityHeight=capacityHeight;
-        }
+        // 绘制目标的位图是不可变像素：槽位复用前先释放旧位图，重新注册一张内容正确的。
+        // Drawing-target bitmaps have immutable pixels, so an evicted slot releases its bitmap and registers a new one.
+        SafeRelease(&cache->bitmap);
+        cache->capacityWidth=uploadWidth;cache->capacityHeight=uploadHeight;
         ++m_nativeSurfaceBuilds;
         // [GameCSS] keyguide.css:319、tabbar.css:68,77,80：线性采样预乘 RGBA，遮罩只乘覆盖率，颜色仅做指定的 multiply。
         // [GameCSS] keyguide.css:319, tabbar.css:68,77,80: sample premultiplied RGBA linearly, multiply coverage by masks and color only by the specified tint.
@@ -1094,26 +1135,46 @@ void OverlayAssets::DrawNativeGlow(gfx::Surface* dc, NativeGlow kind, const gfx:
             for (int c=0; c<4; ++c) m_nativeGlowScratch[(std::size_t(y+1)*uploadWidth+x+1)*4+c] =
                 std::uint8_t(std::lround(std::clamp(color[c]*mask,0.0f,1.0f)*255));
         }
-        // [GameCSS] keyguide.css:319、tabbar.css:66-80：围绕合成材质复制一圈边缘像素，保持线性采样的 clamp 语义。
-        // [GameCSS] keyguide.css:319, tabbar.css:66-80: extrude the composed surface edges by one pixel to preserve linear clamp sampling.
-        // DrawBitmap 的源矩形不会隔离大缓存中的旧像素；小数缩放时边缘不能采入旧辉光或装饰线。
-        // DrawBitmap's source rectangle does not isolate stale pixels in oversized caches; fractional scaling must not sample old glows or rules.
-        auto* pixels=m_nativeGlowScratch.data();
-        const auto stride=uploadWidth*4;
-        for (UINT y=1;y<=height;++y) {
-            auto* row=pixels+std::size_t(y)*stride;
-            std::memcpy(row,row+4,4);
-            std::memcpy(row+(width+1)*4,row+width*4,4);
+        // 位图与内容等大，线性采样的边缘环绕由绘制目标自身收边，不再需要复制一圈边缘像素。
+        // The bitmap matches its content, and the drawing target clamps edges for linear sampling, so no pixel ring is duplicated.
+        if (!RegisterBitmap(dc, m_nativeGlowScratch, uploadWidth, uploadHeight, &cache->bitmap) || !cache->bitmap) {
+            cache->width=0;
+            return;
         }
-        std::memcpy(pixels,pixels+stride,stride);
-        std::memcpy(pixels+std::size_t(height+1)*stride,pixels+std::size_t(height)*stride,stride);
-        const D2D1_RECT_U upload{0,0,uploadWidth,uploadHeight};
-        if (FAILED(cache->bitmap->CopyFromMemory(&upload,pixels,stride))) return;
         cache->kind=kind; cache->width=width; cache->height=height; cache->maskOffsetX=maskOffsetX;
     }
     cache->used=++m_nextGlowCache;
     const gfx::Rect source{1,1,float(width+1),float(height+1)};
-    dc->DrawBitmap(cache->bitmap,bounds,std::clamp(opacity,0.0f,1.0f),D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,&source);
+    dc->DrawBitmap(cache->bitmap,bounds,source,std::clamp(opacity,0.0f,1.0f));
+}
+
+// [GameCSS] settingsview.css:57 #MainMenuDimmed.setting-mask-image：无遮罩，原尺寸 256px 噪点正片叠底 #171717。
+// [GameCSS] settingsview.css:57 #MainMenuDimmed.setting-mask-image: no mask, native 256px noise multiplied by #171717.
+// 全屏节点远超界面图集尺寸，改用平铺画刷逐块铺放；像素结果与一次性合成相同。
+// The full-screen node far exceeds the UI atlas, so a tiled brush lays it out block by block with the same pixels.
+bool OverlayAssets::DrawTiledNoiseBackdrop(gfx::Surface* dc, const gfx::Rect& bounds, float opacity) {
+    if (!dc || opacity <= 0.0f) return false;
+    const auto& noise = m_nativeGlowPixels[7];
+    if (noise.bgra.empty() || !noise.width || !noise.height) return false;
+    if (!m_backdropNoiseTile) {
+        // 平铺位图要求预乘 alpha：解缓存保存直通 alpha，注册前只预乘这一份副本。
+        // Tile bitmaps need premultiplied alpha, while the decode cache holds straight alpha, so this copy is premultiplied.
+        std::vector<std::uint8_t> premultiplied = noise.bgra;
+        ui::PremultiplyBgra(premultiplied);
+        if (!RegisterBitmap(dc, premultiplied, noise.width, noise.height, &m_backdropNoiseTile)) return false;
+    }
+    if (!m_backdropNoiseBrush) {
+        if (!dc->CreateBitmapBrush(m_backdropNoiseTile, &m_backdropNoiseBrush)) return false;
+        // #171717 正片叠底由画刷颜色承担，平铺尺寸保持原始 256px。
+        // The #171717 multiply rides on the brush colour while the tile keeps its native 256px size.
+        m_backdropNoiseBrush->SetColor(gfx::MakeColor(23.0f / 255.0f, 23.0f / 255.0f, 23.0f / 255.0f, 1.0f));
+    }
+    // 不透明度叠加到图层上：位图填充只读取画刷颜色，不读取画刷不透明度。
+    // The opacity rides on the layer: a bitmap fill reads the brush colour, not the brush opacity.
+    dc->PushLayer(std::clamp(opacity, 0.0f, 1.0f));
+    dc->FillRectangle(bounds, m_backdropNoiseBrush);
+    dc->PopLayer();
+    return true;
 }
 
 void OverlayAssets::DrawRadialBackdrop(gfx::Surface* dc, const gfx::Rect& bounds, float opacity) {
@@ -1189,9 +1250,13 @@ void OverlayAssets::DrawRadialHeaderFocus(gfx::Surface* dc, float centerX, float
     const float rimCenterY = textBottom + 22.0f - 27.5f;
     // 按当前变换叠加焦点圆环缩放，绘制结束后恢复原变换。
     // Compose ring scaling onto the current transform, then restore the original transform.
-    gfx::Matrix previous{};
-    dc->GetTransform(&previous);
-    dc->SetTransform(gfx::Matrix::Scale(ringScaleX, ringScaleY, {rimCenterX, rimCenterY}) * previous);
+    const gfx::Matrix previous = dc->GetTransform();
+    // 记录式绘制目标只提供绕原点缩放，按目标点手工合成三段变换。
+    // The recording target only scales around the origin, so the three steps are composed by hand.
+    const gfx::Matrix ringScale = gfx::Matrix::Translation(rimCenterX, rimCenterY) *
+        gfx::Matrix::Scale(ringScaleX, ringScaleY) *
+        gfx::Matrix::Translation(-rimCenterX, -rimCenterY);
+    dc->SetTransform(ringScale * previous);
     DrawSprite(dc, SpriteId::Quickslot_TabRim,
         {rimCenterX - 27.5f, rimCenterY - 27.5f, rimCenterX + 27.5f, rimCenterY + 27.5f},
         ui::shader::NativeTextureOpacity(ringWeight));
@@ -1259,13 +1324,7 @@ void OverlayAssets::DrawSprite(gfx::Surface* dc, SpriteId id, const gfx::Rect& d
     const auto atlasIdx = static_cast<std::size_t>(info.atlas);
     if (atlasIdx >= m_atlases.size() || !m_atlases[atlasIdx]) return;
 
-    dc->DrawBitmap(
-        m_atlases[atlasIdx],
-        dest,
-        opacity,
-        D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
-        &info.rect
-    );
+    dc->DrawBitmap(m_atlases[atlasIdx], dest, info.rect, opacity);
 }
 
 // [GameHTML] keyguide.thtml:571-573,593-595：普通与按下态分别读取独立两侧原图；中央层仅随普通或聚焦态变色。
@@ -1282,8 +1341,7 @@ void OverlayAssets::DrawInteractionBubble(gfx::Surface* dc, const gfx::Rect& cen
     for (int layer = 0; layer < 2; ++layer) {
         gfx::Bitmap* bitmap = trigger ? m_interactionBubbleTrigger[layer] : m_interactionBubble[state][layer];
         if (bitmap) {
-            dc->DrawBitmap(bitmap, layer == 0 ? leftPlate : rightPlate, 1.0f,
-                           D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+            dc->DrawBitmap(bitmap, layer == 0 ? leftPlate : rightPlate);
         }
     }
     if (!trigger && m_interactionBubble[state][2]) {
@@ -1291,7 +1349,7 @@ void OverlayAssets::DrawInteractionBubble(gfx::Surface* dc, const gfx::Rect& cen
         // [GameCSS] templatecommon.css:360: the center follows label width; its 147x77px source stretches to the target rectangle.
         // 纹理已在创建位图时预乘，绘制不做逐帧运算。
         // The bitmap is premultiplied once during creation, with no per-frame pixel work.
-        dc->DrawBitmap(m_interactionBubble[state][2], centerPlate, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+        dc->DrawBitmap(m_interactionBubble[state][2], centerPlate);
     }
 }
 
@@ -1302,11 +1360,12 @@ void OverlayAssets::DrawSpriteTinted(gfx::Surface* dc, SpriteId id, const gfx::R
     const SpriteInfo info = GetSpriteInfo(id);
     const auto idx = static_cast<std::size_t>(info.atlas);
     if (idx >= m_atlases.size() || !m_atlases[idx]) return;
-    const D2D1_ANTIALIAS_MODE prev = dc->GetAntialiasMode();
-    // FillOpacityMask 要求非抗锯齿模式，绘制后恢复原模式
-    // FillOpacityMask requires non-antialiased mode; the previous mode is restored afterwards
+    const bool prev = dc->GetAntialiasMode();
+    // 遮罩按位图 alpha 着色；内容类别参数在记录式绘制目标里被忽略，绘制后恢复原抗锯齿模式。
+    // The mask tints by the bitmap alpha; the content-kind argument is ignored by the recording target, and the
+    // previous antialias mode is restored afterwards.
     dc->SetAntialiasMode(true);
-    dc->FillOpacityMask(m_atlases[idx], tint, D2D1_OPACITY_MASK_CONTENT_GRAPHICS, &dest, &info.rect);
+    dc->FillOpacityMask(m_atlases[idx], tint, 0, dest, info.rect);
     dc->SetAntialiasMode(prev);
 }
 
@@ -1317,16 +1376,17 @@ void OverlayAssets::DrawSpriteTinted(gfx::Surface* dc, SpriteId id, const gfx::R
 void OverlayAssets::DrawBitmapHead(gfx::Surface* dc, gfx::Bitmap* bitmap, const gfx::Rect& dest,
                                    float naturalWidth, float opacity) {
     if (!dc || !bitmap) return;
-    const auto size = bitmap->GetPixelSize();
-    if (!size.width || !size.height) return;
+    const unsigned width = bitmap->GetWidth();
+    const unsigned height = bitmap->GetHeight();
+    if (!width || !height) return;
     const float destWidth = dest.right - dest.left;
     if (destWidth <= 0.0f) return;
-    gfx::Rect src{0.0f, 0.0f, static_cast<float>(size.width), static_cast<float>(size.height)};
+    gfx::Rect src{0.0f, 0.0f, static_cast<float>(width), static_cast<float>(height)};
     if (naturalWidth > 0.0f) {
-        const float scale = static_cast<float>(size.width) / naturalWidth;
-        src.right = std::min(static_cast<float>(size.width), std::max(1.0f, destWidth * scale));
+        const float scale = static_cast<float>(width) / naturalWidth;
+        src.right = std::min(static_cast<float>(width), std::max(1.0f, destWidth * scale));
     }
-    dc->DrawBitmap(bitmap, dest, opacity, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, &src);
+    dc->DrawBitmap(bitmap, dest, src, opacity);
 }
 
 // 绘制 5px 高的进度条：边框、噪点底、填充条与游标，严格对齐 gauge.css

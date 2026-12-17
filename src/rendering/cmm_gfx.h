@@ -269,6 +269,23 @@ public:
     // 双色渐变填充；用于渐隐线与底部渐隐带，替代 Direct2D 渐变画刷。
     // Two-stop gradient fill, replacing Direct2D gradient brushes for fade lines and the bottom band.
     void FillGradient(const Rect& rect, const Color& start, const Color& end, bool vertical);
+    // 闭合多边形填充：每个点先按当前矩阵变换再三角化，因此旋转后的路径仍然正确；
+    // 耳切法处理凹简单多边形，自相交输入退化为扇形三角化而不是被丢弃。
+    // 渐变与位图画刷在这里按自身纯色参与填充，路径本身不参与渐变插值。
+    // Closed polygon fill: every point is transformed by the current matrix before triangulation, so rotated
+    // paths stay correct. Ear clipping handles concave simple polygons and a self-intersecting input degrades to a
+    // fan instead of being dropped. A gradient or bitmap brush contributes its own solid color here; the path
+    // itself carries no gradient interpolation.
+    void FillPath(const Point* points, unsigned count, Brush* brush);
+    // 折线描边：每条边一个线段实例，内部顶点补圆形连接，开放路径两端补圆形端帽；closed 为真时自动闭合。
+    // Polyline stroke: one segment instance per edge, a round join per interior vertex and a round cap at each end
+    // of an open path; closed adds the closing edge.
+    void DrawPath(const Point* points, unsigned count, Brush* brush, float stroke, bool closed);
+    // 提交公共绘制命令：已经按公共命令思考的宿主代码走同一条 Append，测试也能让两条路径共用一个批次。
+    // 返回值是批次的接受标志，与 GpuDrawBatch::Append 一致。
+    // Submit public draw commands: host code that already thinks in public commands takes the same Append, and a
+    // test can drive both paths against one batch. The result is the batch's accepted flag, as Append returns it.
+    bool Submit(const CrimsonDrawCommand* commands, unsigned count);
 
     void DrawBitmap(Bitmap* bitmap, const Rect& destination, float opacity = 1.0f);
     void DrawBitmap(Bitmap* bitmap, const Rect& destination, const Rect& source, float opacity = 1.0f);
@@ -307,6 +324,13 @@ private:
     // The active clip rectangle, or null when the stack is empty.
     const Rect* Clips() const noexcept { return clips_.empty() ? nullptr : &clips_.back(); }
     void Emit(const Rect& rect, const Color& color, float kind, float stroke, float radius, const Rect* clip);
+    // 变换含旋转时，包围框会把内容画成盒子；此时按真实角点改用三角形与路径图元发射。
+    // 仅平移与轴向缩放的变换继续走 Emit 的轴对齐快路径，逐帧记录与之前完全一致。
+    // With rotation the bounding box would turn the shape into a box, so the real corners go out as triangles and
+    // path primitives instead. A translation or axis-scaling transform keeps Emit's axis-aligned fast path, so an
+    // unrotated frame records exactly what it recorded before.
+    void EmitRotated(const Rect& rect, const Color& color, float kind, float stroke, float radius,
+                     const Rect* clip);
     void FillRectangleBitmap(const Rect& rect, Brush* brush);
 
     rendering::GpuDrawBatch* batch_ = nullptr;

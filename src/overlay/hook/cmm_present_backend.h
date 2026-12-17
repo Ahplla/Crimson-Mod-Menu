@@ -44,8 +44,8 @@ bool QueueMatchesSwapChainDevice(IDXGISwapChain* swapChain, ID3D12CommandQueue* 
 
 // Present 渲染后端：D3D12 与 D3D11 GPU 绘制及合成
 // Present render backend: D3D12 and D3D11 GPU drawing and compositing
-// 零 D3D11On12、零第三方代理设备冲突，完整支持 SDR sRGB / scRGB / HDR10 PQ (Full & Studio)
-// Zero D3D11On12 and zero third-party proxy-device conflicts; full support for SDR sRGB / scRGB / HDR10 PQ (Full & Studio)
+// 菜单回调把界面记录进 GPU 实例批次，由原生命令列表一次提交；零 D3D11On12、零第三方代理设备冲突，完整支持 SDR sRGB / scRGB / HDR10 PQ (Full & Studio)
+// The menu callback records the UI into a GPU instance batch submitted by one native command list; zero D3D11On12 and zero third-party proxy-device conflicts, with full support for SDR sRGB / scRGB / HDR10 PQ (Full & Studio)
 class PresentBackend {
 public:
     // 后台缓冲与帧槽上限（魔法数字 8：DXGI 交换链最多 8 个 backbuffer，帧槽与之对齐）
@@ -197,18 +197,12 @@ private:
     // 首次使用保护：置位后不再重复初始化渲染器门面与原生绘制对象（重绑时复位）
     // First-use guard: once set, the renderer facade and native draw objects are not initialized again (reset on rebind)
     bool                    m_overlayPipelineAttempted = false;
-    // 本帧已录制、可供呈现线程提交的批次；录制失败、菜单关闭或释放资源时立即作废，避免提交上一帧的实例
-    // A batch recorded for this frame and available to the present thread; retired as soon as a record fails,
-    // the menu closes or resources are released, so last frame's instances are never submitted
+    // 本帧已录制、可供呈现线程提交的批次：每次录制开头先作废，成功后才重新置位。
+    // 因此呈现线程只会画到本帧刚录制的实例（帧生成的每个底层呈现各自复用同一份内容），不会画到上一帧的残留实例。
+    // The batch recorded for this frame and available to the present thread: retired at the start of every record and
+    // re-armed only on success. The present thread therefore only ever draws this frame's freshly recorded instances
+    // (each underlying present of one frame reuses the same content) and never a previous frame's leftovers.
     bool                    m_overlayBatchPending = false;
-    // 批次代次：每成功录制一帧递增，用于识别"同一帧被重复提交到同一后缓冲"
-    // Batch generation: incremented by every successful record, used to recognize a repeated submit of one frame onto one back buffer
-    std::uint64_t           m_overlayBatchGeneration = 0;
-    // 最近一次已画上叠加层的 (交换链, 后缓冲, 代次)
-    // The last (swap chain, back buffer, generation) the overlay was drawn onto
-    std::uintptr_t          m_overlayDrawnChain = 0;
-    UINT                    m_overlayDrawnIndex = 0;
-    std::uint64_t           m_overlayDrawnGeneration = 0;
 
     // D3D12 资源
     // D3D12 resources

@@ -1189,10 +1189,12 @@ typedef int (*CrimsonModMenuSetTableCellStylesFn)(const char* mod_id, const char
 
 // 只复制已经加载的游戏字体，不执行资源读取。
 // Copy loaded game fonts without performing resource reads.
-// family_capacity 使用 wchar_t 数量；collection 返回一个已 AddRef 的 IDWriteFontCollection。
-// family_capacity counts wchar_t elements; collection receives an AddRef'ed IDWriteFontCollection.
-// 调用方负责 Release；返回 0 时不持有任何集合，字体尚未就绪时可以重试。
-// The caller must Release; zero returns no collection and permits retry when fonts are not ready.
+// family_capacity 使用 wchar_t 数量；collection 为保留槽位，恒收到空指针，调用方无需释放。
+// family_capacity counts wchar_t elements; collection is a reserved slot that always receives null, so there is
+// nothing for the caller to release.
+// 返回 0 表示字体尚未就绪，可以重试；字体族名以复制形式返回，宿主的字体选择策略保持不变。
+// Zero means the fonts are not ready yet and the call can be retried; the family name is copied out and the host
+// font policy is unchanged.
 typedef int (*CrimsonModMenuCopyGameFontFn)(wchar_t* family, uint32_t family_capacity, void** collection);
 // 字体加载或语言变化后递增；调用方可在版本改变时重新复制字体。
 // Increments after loading or language changes; callers can copy the font when the revision changes.
@@ -1778,6 +1780,16 @@ typedef enum CrimsonOverlayBackend {
     CRIMSON_OVERLAY_BACKEND_DIRECT_COMPOSITION = 2
 } CrimsonOverlayBackend;
 
+// 路径点：屏幕像素坐标，折线描边与多边形填充共用同一结构。
+// A path point in screen pixels, shared by polyline strokes and polygon fills.
+// 相邻元素构成一条线段，点集只在同步提交期间借用，调用返回后不再读取。
+// Each adjacent pair of elements forms one segment; the point set is borrowed only during synchronous
+// submission and is never read after the call returns.
+typedef struct CrimsonPathPoint {
+    float x;
+    float y;
+} CrimsonPathPoint;
+
 // 启用：命令与嵌套指针仅在同步提交期间借用。
 // Active. Commands and nested pointers are borrowed only during synchronous submission.
 typedef enum CrimsonDrawKind {
@@ -1796,14 +1808,50 @@ typedef enum CrimsonDrawKind {
     // only trailing fields are added, so no existing field changes size or meaning. A mod that uses it must be
     // rebuilt against this header; older hosts end their range check at CRIMSON_DRAW_BGRA, reject the kind and
     // return 0, which is the signal to fall back to a plain CRIMSON_DRAW_FILL_RECT.
-    CRIMSON_DRAW_FILL_RECT_GRADIENT = 11
+    CRIMSON_DRAW_FILL_RECT_GRADIENT = 11,
+    // 闭合多边形填充：按 path_points 与 path_point_count 给出的顶点序列绘制，首尾自动闭合。
+    // Closed polygon fill: draws the vertex list in path_points and path_point_count and closes the first and
+    // last vertex implicitly.
+    // 仅支持简单多边形（不自交、无孔洞），重叠区域按非零环绕规则填充，颜色取 color。
+    // Only simple polygons are supported: no self-intersection and no holes. Overlapping areas fill with the
+    // nonzero winding rule, and color supplies the fill color.
+    // path_point_count 至少为 3 且不超过 CRIMSON_DRAW_MAX_PATH_POINTS，重复首点会被忽略。
+    // path_point_count is at least 3 and at most CRIMSON_DRAW_MAX_PATH_POINTS, and a repeated closing point
+    // is ignored.
+    CRIMSON_DRAW_PATH_FILL = 12,
+    // 折线描边：按 path_points 与 path_point_count 给出的顶点序列绘制开放折线，不自动闭合。
+    // Open polyline stroke: draws the vertex list in path_points and path_point_count as an open polyline
+    // without closing it.
+    // 线宽取 stroke_width，端点与拐点均为圆头圆角，因此相邻线段的接缝不会出现缺口。
+    // The line width comes from stroke_width, and both the caps and the joins are round, so adjacent segments
+    // never leave a gap at the joint.
+    // path_point_count 至少为 2 且不超过 CRIMSON_DRAW_MAX_PATH_POINTS。
+    // path_point_count is at least 2 and at most CRIMSON_DRAW_MAX_PATH_POINTS.
+    CRIMSON_DRAW_PATH_STROKE = 13,
+    // 两个路径类型同样只追加枚举值与尾字段，既有值不重编号；使用它们的模组必须按新头文件重新编译。
+    // Both path kinds only append enum values and trailing fields, so existing values keep their numbers, and a
+    // mod that uses them must be rebuilt against this header.
+    // 旧宿主在 CRIMSON_DRAW_FILL_RECT_GRADIENT 处结束范围检查，遇到 12 与 13 会拒绝该命令、整批返回 0，
+    // 因此调用方可以据此回退到 CRIMSON_DRAW_LINE 分段或 CRIMSON_DRAW_FILL_RECT。
+    // Older hosts end their range check at CRIMSON_DRAW_FILL_RECT_GRADIENT, reject kinds 12 and 13 and return 0
+    // for the whole batch, which lets the caller fall back to CRIMSON_DRAW_LINE segments or
+    // CRIMSON_DRAW_FILL_RECT.
+    // 贝塞尔曲线不是 ABI 图元：调用方先把它展平为折线点再提交，GPU 侧永远只看到折线。
+    // Bezier curves are not an ABI primitive: the caller flattens them into polyline points before submission,
+    // so the GPU side only ever sees polylines.
 } CrimsonDrawKind;
 
-#define CRIMSON_DRAW_MAX_COMMANDS 4096u
+#define CRIMSON_DRAW_MAX_COMMANDS 32768u
+// 单条路径命令允许的最大点数；点数超过上限时宿主拒绝整批并返回 0。
+// Maximum point count for one path command; a larger list makes the host reject the whole batch and return 0.
+#define CRIMSON_DRAW_MAX_PATH_POINTS 1024u
 typedef struct CrimsonDrawCommand {
     CrimsonDrawKind kind;
     // 直线使用两个端点，其余图形使用包围框。
     // Lines use two endpoints. Other shapes use a bounding box.
+    // 两个路径类型以 path_points 为准，包围框只描述该点集的范围，允许退化为零宽或零高。
+    // The two path kinds take their geometry from path_points; the bounding box only describes that point set
+    // and may collapse to zero width or zero height.
     float left, top, right, bottom;
     float stroke_width, radius;
     CrimsonColorRGBA color;
@@ -1820,7 +1868,43 @@ typedef struct CrimsonDrawCommand {
     // 非零时沿垂直方向插值，零沿水平方向。
     // Nonzero interpolates vertically, zero horizontally.
     float gradient_vertical;
+    // 以下两个尾字段只有 CRIMSON_DRAW_PATH_FILL 与 CRIMSON_DRAW_PATH_STROKE 读取，其他类型请保持零初始化。
+    // The two trailing fields below are read only by CRIMSON_DRAW_PATH_FILL and CRIMSON_DRAW_PATH_STROKE;
+    // keep them zero for other kinds.
+    // 路径顶点序列只在同步提交期间借用，点数上限为 CRIMSON_DRAW_MAX_PATH_POINTS。
+    // The path vertex list is borrowed only during synchronous submission, with at most
+    // CRIMSON_DRAW_MAX_PATH_POINTS entries.
+    const CrimsonPathPoint* path_points;
+    // 顶点个数：填充至少 3 个，描边至少 2 个；越界或空指针会让宿主拒绝整批并返回 0。
+    // Vertex count: at least 3 for a fill and at least 2 for a stroke; an out-of-range count or a null list
+    // makes the host reject the whole batch and return 0.
+    uint32_t path_point_count;
+    // 本结构只在表尾增长，既有字段的偏移、大小与含义都不变，函数表版本与 size 字段也不随之改变。
+    // The structure only grows at its tail: existing field offsets, sizes and meanings are unchanged, and the
+    // function table version and size fields do not change with it.
+    // 从不使用两个路径类型的模组行为与之前完全一致，宿主也不会读取这两个尾字段。
+    // A mod that never uses the two path kinds behaves exactly as before, and the host never reads these two
+    // trailing fields for it.
 } CrimsonDrawCommand;
+
+// C 侧调用示例：一条圆头折线描边与一条三角形填充走同一次提交。
+// C side sample: one round-capped polyline stroke and one filled triangle share a single submission.
+// 返回 0 表示该宿主不认识 12 与 13，调用方据此把同一几何改画成直线与填充矩形。
+// A zero result means the host predates kinds 12 and 13, so the caller redraws the same geometry with lines
+// and fill rectangles.
+//
+//     const CrimsonPathPoint trail[] = {{40, 90}, {90, 40}, {140, 90}};
+//     const CrimsonPathPoint wing[]  = {{60, 120}, {100, 96}, {100, 144}};
+//     CrimsonDrawCommand commands[2] = {0};
+//     commands[0].kind = CRIMSON_DRAW_PATH_STROKE;
+//     commands[0].left = 40; commands[0].top = 40; commands[0].right = 140; commands[0].bottom = 90;
+//     commands[0].stroke_width = 2.0f; commands[0].color = (CrimsonColorRGBA){249, 213, 152, 255};
+//     commands[0].path_points = trail; commands[0].path_point_count = 3;
+//     commands[1].kind = CRIMSON_DRAW_PATH_FILL;
+//     commands[1].left = 60; commands[1].top = 96; commands[1].right = 100; commands[1].bottom = 144;
+//     commands[1].color = (CrimsonColorRGBA){69, 223, 184, 255};
+//     commands[1].path_points = wing; commands[1].path_point_count = 3;
+//     if (!api->submit_draw_commands(commands, 2)) return 0;
 
 typedef struct CrimsonFontInfo {
     uint32_t struct_size;

@@ -416,25 +416,54 @@ int CancelToast(const char* mod, CrimsonToastHandle handle) {
     try { return cmm::ModRegistry::Instance().CancelToast(mod, handle) ? 1 : 0; } catch (...) { return 0; }
 }
 
+// 路径命令把几何放在尾字段里：先校验点集，再交给同一批 GPU 实例；任何一条不合格都整批拒绝。
+// Path commands carry their geometry in the trailing fields: validate the point set before the batch reaches
+// the shared GPU instances, and reject the whole batch if any single command fails.
+bool ValidPathCommand(const CrimsonDrawCommand& c) {
+    if (c.kind != CRIMSON_DRAW_PATH_FILL && c.kind != CRIMSON_DRAW_PATH_STROKE) return false;
+    // 空指针、零点数与超过上限的点数一律拒绝，避免下游按不可信长度读取。
+    // Reject a null list, a zero count and any count above the cap so nothing downstream reads an untrusted length.
+    if (!c.path_points || !c.path_point_count || c.path_point_count > CRIMSON_DRAW_MAX_PATH_POINTS) return false;
+    // 填充需要至少三个顶点构成多边形，描边需要至少两个顶点构成一段线。
+    // A fill needs at least three vertices to form a polygon and a stroke needs at least two to form a segment.
+    if (c.path_point_count < (c.kind == CRIMSON_DRAW_PATH_STROKE ? 2u : 3u)) return false;
+    // 任何非有限坐标都会让三角化与线段退化，因此在进入批次前拦截。
+    // Any non-finite coordinate would degenerate the triangulation or the segments, so reject it before the batch.
+    for (uint32_t i = 0; i < c.path_point_count; ++i) {
+        if (!std::isfinite(c.path_points[i].x) || !std::isfinite(c.path_points[i].y)) return false;
+    }
+    return true;
+}
+
 int SubmitDrawCommands(const CrimsonDrawCommand* commands, uint32_t count) {
-    auto* target = static_cast<gfx::Surface*>(cmm::api::drawTarget);
+    auto* target = static_cast<cmm::gfx::Surface*>(cmm::api::drawTarget);
     const auto sink = cmm::api::drawSink;
     if ((!sink.append && !target) || !commands || !count || count > CRIMSON_DRAW_MAX_COMMANDS) return 0;
     for (uint32_t i = 0; i < count; ++i) {
         const auto& c = commands[i];
-        if (c.kind < CRIMSON_DRAW_TEXT_UTF8 || c.kind > CRIMSON_DRAW_FILL_RECT_GRADIENT ||
+        // 路径类型以点集为几何，包围框允许退化，因此与直线一样不受宽高单调递增约束。
+        // Path kinds take their geometry from the point set and may collapse their box, so like a line they are
+        // exempt from the increasing-width-and-height rule.
+        const bool pathKind = c.kind == CRIMSON_DRAW_PATH_FILL || c.kind == CRIMSON_DRAW_PATH_STROKE;
+        if (c.kind < CRIMSON_DRAW_TEXT_UTF8 || c.kind > CRIMSON_DRAW_PATH_STROKE ||
             !std::isfinite(c.left) || !std::isfinite(c.top) || !std::isfinite(c.right) || !std::isfinite(c.bottom) ||
             !std::isfinite(c.stroke_width) || !std::isfinite(c.radius) || c.radius < 0 ||
-            (c.kind != CRIMSON_DRAW_LINE && (c.right <= c.left || c.bottom <= c.top)) ||
+            (c.kind != CRIMSON_DRAW_LINE && !pathKind && (c.right <= c.left || c.bottom <= c.top)) ||
             (c.kind == CRIMSON_DRAW_TEXT_UTF8 && !c.utf8) || (c.kind == CRIMSON_DRAW_TEXT_WIDE && !c.wide)) return 0;
         if (c.kind == CRIMSON_DRAW_BGRA && (!c.pixels || !c.pixel_width || !c.pixel_height ||
             c.pixel_width * 4ull > c.stride || uint64_t(c.stride) * c.pixel_height > c.byte_count)) return 0;
+        // 路径命令只在 GPU 实例批次里成立：只有直通目标时拒绝整批，调用方据此回退到直线与填充矩形。
+        // Path commands only exist in the GPU instance batch: reject the whole batch on a direct-target-only host
+        // so the caller can fall back to lines and fill rectangles.
+        if (pathKind && (!sink.append || !ValidPathCommand(c))) return 0;
     }
+    // 路径类型原样转发给 GPU 实例批次，宿主与模组的图元因此落在同一份实例列表里。
+    // Path kinds are forwarded unchanged to the GPU instance batch, so host and mod primitives land in one list.
     if (sink.append) return sink.append(sink.context, commands, count);
-    Microsoft::WRL::ComPtr<gfx::Brush> brush;
+    Microsoft::WRL::ComPtr<cmm::gfx::Brush> brush;
     for (uint32_t i = 0; i < count; ++i) {
         const auto& c = commands[i];
-        const auto rect = gfx::MakeRect(c.left, c.top, c.right, c.bottom);
+        const auto rect = cmm::gfx::MakeRect(c.left, c.top, c.right, c.bottom);
         const float w = c.right - c.left, h = c.bottom - c.top;
         if (c.kind == CRIMSON_DRAW_TEXT_UTF8 || c.kind == CRIMSON_DRAW_TEXT_WIDE) {
             const int result = c.kind == CRIMSON_DRAW_TEXT_UTF8
@@ -444,33 +473,33 @@ int SubmitDrawCommands(const CrimsonDrawCommand* commands, uint32_t count) {
             continue;
         }
         if (c.kind == CRIMSON_DRAW_BGRA) {
-            Microsoft::WRL::ComPtr<gfx::Bitmap> bitmap;
+            Microsoft::WRL::ComPtr<cmm::gfx::Bitmap> bitmap;
             // 预乘 BGRA 像素直接注册为位图，随后按目的大小绘制。
             // Premultiplied BGRA pixels register straight as a bitmap and are then drawn into the destination rect.
             if (!target->CreateBitmapFromPixels(c.pixels, c.pixel_width, c.pixel_height, c.stride, &bitmap)) return 0;
             target->DrawBitmap(bitmap.Get(), rect);
             continue;
         }
-        const auto color = gfx::MakeColor(c.color.r / 255.f, c.color.g / 255.f, c.color.b / 255.f, c.color.a / 255.f);
+        const auto color = cmm::gfx::MakeColor(c.color.r / 255.f, c.color.g / 255.f, c.color.b / 255.f, c.color.a / 255.f);
         // 直接目标路径没有 GPU 实例批次，用等价的线性渐变画刷绘制双色矩形。
         // The direct-target path has no GPU instance batch, so draw the two-stop rectangle with an equivalent brush.
         if (c.kind == CRIMSON_DRAW_FILL_RECT_GRADIENT) {
             const auto stop = [](CrimsonColorRGBA value) {
-                return gfx::MakeColor(value.r / 255.f, value.g / 255.f, value.b / 255.f, value.a / 255.f);
+                return cmm::gfx::MakeColor(value.r / 255.f, value.g / 255.f, value.b / 255.f, value.a / 255.f);
             };
-            Microsoft::WRL::ComPtr<gfx::Brush> gradient;
+            Microsoft::WRL::ComPtr<cmm::gfx::Brush> gradient;
             // 端点与 GPU 路径一致：gradient_vertical 非零沿垂直方向，零沿水平方向。
             // The endpoints match the GPU path: a nonzero gradient_vertical fades down, zero across.
-            const auto from = gfx::MakePoint(c.left, c.top);
-            const auto to = c.gradient_vertical != 0.f ? gfx::MakePoint(c.left, c.bottom) : gfx::MakePoint(c.right, c.top);
+            const auto from = cmm::gfx::MakePoint(c.left, c.top);
+            const auto to = c.gradient_vertical != 0.f ? cmm::gfx::MakePoint(c.left, c.bottom) : cmm::gfx::MakePoint(c.right, c.top);
             if (!target->CreateLinearGradientBrush(stop(c.color), stop(c.color_secondary), from, to, &gradient)) return 0;
             target->FillRectangle(rect, gradient.Get());
             continue;
         }
         if (!brush && FAILED(target->CreateSolidColorBrush(color, &brush))) return 0;
         brush->SetColor(color);
-        const auto round = gfx::MakeRoundedRect(rect, c.radius, c.radius);
-        const auto ellipse = gfx::MakeEllipse(gfx::MakePoint(c.left + w * .5f, c.top + h * .5f), w * .5f, h * .5f);
+        const auto round = cmm::gfx::MakeRoundedRect(rect, c.radius, c.radius);
+        const auto ellipse = cmm::gfx::MakeEllipse(cmm::gfx::MakePoint(c.left + w * .5f, c.top + h * .5f), w * .5f, h * .5f);
         const float stroke = c.stroke_width > 0 ? c.stroke_width : 1.f;
         switch (c.kind) {
         case CRIMSON_DRAW_LINE: target->DrawLine({c.left, c.top}, {c.right, c.bottom}, brush.Get(), stroke); break;
@@ -480,6 +509,9 @@ int SubmitDrawCommands(const CrimsonDrawCommand* commands, uint32_t count) {
         case CRIMSON_DRAW_FILL_ROUNDED_RECT: target->FillRoundedRectangle(round, brush.Get()); break;
         case CRIMSON_DRAW_ELLIPSE: target->DrawEllipse(ellipse, brush.Get(), stroke); break;
         case CRIMSON_DRAW_FILL_ELLIPSE: target->FillEllipse(ellipse, brush.Get()); break;
+        // 路径类型只存在于实例批次中，直通目标没有等价图元，落到这里一律失败。
+        // Path kinds exist only in the instance batch and the direct target has no equivalent primitive, so
+        // reaching this default fails the submission.
         default: return 0;
         }
     }

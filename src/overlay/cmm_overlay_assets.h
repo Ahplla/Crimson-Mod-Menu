@@ -176,6 +176,12 @@ private:
     // 覆盖率在 CPU 上累积后注册为位图，取代原来的路径几何遮罩图层。
     // Coverage accumulates on the CPU and is registered as a bitmap, replacing the former path-geometry layer mask.
     gfx::Bitmap* ProgressWedge(gfx::Surface* dc, bool pad, unsigned degree);
+    // [GameCSS] settingsview.css:57 #MainMenuDimmed.setting-mask-image：无遮罩，原尺寸 256px 噪点正片叠底 #171717。
+    // [GameCSS] settingsview.css:57 #MainMenuDimmed.setting-mask-image: no mask, native 256px noise multiplied by #171717.
+    // 全屏节点远超界面图集，改用平铺画刷逐块铺放，避免一次性合成出无法驻留的超大位图。
+    // The full-screen node far exceeds the UI atlas, so a tiled brush lays it out block by block instead of baking an
+    // oversized bitmap that could never stay resident.
+    bool DrawTiledNoiseBackdrop(gfx::Surface* dc, const gfx::Rect& bounds, float opacity);
 
     // 图集位图表（下标与 AtlasId 一一对应）
     // Atlas bitmap table (indexed 1:1 by AtlasId)
@@ -228,6 +234,10 @@ private:
     // True noise grain tile bitmap and brush
     gfx::Bitmap* m_noiseGrainTile = nullptr;
     gfx::Brush* m_noiseGrainBrush = nullptr;
+    // 全屏暗色底纹的 256px 噪点平铺位图与画刷（#171717 正片叠底）
+    // 256px noise tile bitmap and brush for the full-screen dark backdrop (with the #171717 multiply)
+    gfx::Bitmap* m_backdropNoiseTile = nullptr;
+    gfx::Brush* m_backdropNoiseBrush = nullptr;
     // 模块句柄用于初始化时解码原始 RGB，不在逐帧绘制中重新读取资源。
     // Retain the module handle to decode original RGB during initialization without re-reading resources every frame.
     HMODULE m_resourceModule = nullptr;

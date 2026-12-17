@@ -47,8 +47,8 @@ inline bool DecodeWebpBgra(const void* data, std::size_t size, std::uint32_t& wi
     return true;
 }
 
-// 直通 alpha 转预乘，供 D2D 以 D2D1_ALPHA_MODE_PREMULTIPLIED 建立位图。
-// Convert straight alpha to premultiplied so D2D can build the bitmap with D2D1_ALPHA_MODE_PREMULTIPLIED.
+// 直通 alpha 转预乘，供 CreateBitmapFromPixels 按预乘 BGRA 登记位图。
+// Convert straight alpha to premultiplied so CreateBitmapFromPixels can register the bitmap as premultiplied BGRA.
 inline void PremultiplyBgra(std::vector<std::uint8_t>& bgra) {
     for (std::size_t index = 0; index < bgra.size(); index += 4) {
         const std::uint32_t alpha = bgra[index + 3];

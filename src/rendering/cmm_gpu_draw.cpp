@@ -26,12 +26,137 @@ std::uint64_t NextGlyphRevision() {
 }
 
 bool Valid(const CrimsonDrawCommand& command) {
-    return command.kind >= CRIMSON_DRAW_TEXT_UTF8 && command.kind <= CRIMSON_DRAW_FILL_RECT_GRADIENT &&
-        std::isfinite(command.left) && std::isfinite(command.top) &&
-        std::isfinite(command.right) && std::isfinite(command.bottom) &&
-        std::isfinite(command.stroke_width) && command.stroke_width >= 0 &&
-        std::isfinite(command.radius) && command.radius >= 0 &&
-        (command.kind == CRIMSON_DRAW_LINE || (command.left < command.right && command.top < command.bottom));
+    // 路径类型的几何在尾字段里，包围框只描述范围并允许退化，因此与直线一样不受宽高递增约束。
+    // Path kinds carry their geometry in the trailing fields and their box may collapse, so like a line they are
+    // exempt from the increasing-width-and-height rule.
+    const bool strokePath = command.kind == CRIMSON_DRAW_PATH_STROKE;
+    const bool fillPath = command.kind == CRIMSON_DRAW_PATH_FILL;
+    if (!(command.kind >= CRIMSON_DRAW_TEXT_UTF8 && command.kind <= CRIMSON_DRAW_PATH_STROKE) ||
+        !std::isfinite(command.left) || !std::isfinite(command.top) ||
+        !std::isfinite(command.right) || !std::isfinite(command.bottom) ||
+        !std::isfinite(command.stroke_width) || command.stroke_width < 0 ||
+        !std::isfinite(command.radius) || command.radius < 0) return false;
+    if (fillPath || strokePath) {
+        // 空指针、零点数与超过上限的点数一律拒绝，避免按不可信长度读取。
+        // Reject a null list, a zero count and any count above the cap so nothing reads an untrusted length.
+        if (!command.path_points || !command.path_point_count ||
+            command.path_point_count > CRIMSON_DRAW_MAX_PATH_POINTS) return false;
+        if (command.path_point_count < (strokePath ? 2u : 3u)) return false;
+        for (std::uint32_t i = 0; i < command.path_point_count; ++i) {
+            if (!std::isfinite(command.path_points[i].x) || !std::isfinite(command.path_points[i].y))
+                return false;
+        }
+        return true;
+    }
+    return command.kind == CRIMSON_DRAW_LINE || (command.left < command.right && command.top < command.bottom);
+}
+
+// ---- 多边形三角化 ----
+// 耳切法处理凹简单多边形；非简单输入（自相交、退化边）由调用方退化为扇形，绝不丢形状。
+// Ear clipping handles concave simple polygons; non-simple input (self-intersecting, degenerate edges) degrades to
+// a fan in the caller instead of losing the shape.
+constexpr float kCrossEpsilon = 1.0e-6f;
+
+// 批次内部的路径点数上限：ABI 命令另有 CRIMSON_DRAW_MAX_PATH_POINTS 的 256 点约束，
+// 而宿主自己的路径（展平后的圆弧与图表折线）只受三角化的 O(n²) 成本约束。
+// Internal point cap for the batch: ABI commands keep their own 256-point CRIMSON_DRAW_MAX_PATH_POINTS limit, while
+// the host's own paths (flattened arcs, chart polylines) are bounded only by the O(n²) triangulation cost.
+constexpr unsigned kMaxBatchPathPoints = 4096u;
+
+float Cross(const Point& a, const Point& b, const Point& c) noexcept {
+    return (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
+}
+
+bool SamePoint(const Point& a, const Point& b) noexcept { return a.x == b.x && a.y == b.y; }
+
+float SignedArea(const Point* points, unsigned count) noexcept {
+    float twice = 0.0f;
+    for (unsigned i = 0, previous = count - 1; i < count; previous = i++)
+        twice += points[previous].x * points[i].y - points[i].x * points[previous].y;
+    return twice * 0.5f;
+}
+
+// 三角形的有向面积为正时，点落在三条边左侧即在内部；符号反过来同样成立。
+// With a positive oriented area a point inside sits on the left of all three edges, and mirrored input holds too.
+bool PointInTriangle(const Point& point, const Point& a, const Point& b, const Point& c, bool positive) noexcept {
+    const float d1 = Cross(a, b, point), d2 = Cross(b, c, point), d3 = Cross(c, a, point);
+    return positive ? (d1 >= 0.0f && d2 >= 0.0f && d3 >= 0.0f) : (d1 <= 0.0f && d2 <= 0.0f && d3 <= 0.0f);
+}
+
+bool OnSegment(const Point& a, const Point& b, const Point& point) noexcept {
+    return (std::min)(a.x, b.x) <= point.x && point.x <= (std::max)(a.x, b.x) &&
+           (std::min)(a.y, b.y) <= point.y && point.y <= (std::max)(a.y, b.y);
+}
+
+// 线段相交判定，含共线接触：端点落在另一条线段上同样算相交。
+// Segment intersection including collinear contact: an endpoint lying on the other segment counts as well.
+bool SegmentsIntersect(const Point& a, const Point& b, const Point& c, const Point& d) noexcept {
+    const float d1 = Cross(a, b, c), d2 = Cross(a, b, d), d3 = Cross(c, d, a), d4 = Cross(c, d, b);
+    if (((d1 > kCrossEpsilon && d2 < -kCrossEpsilon) || (d1 < -kCrossEpsilon && d2 > kCrossEpsilon)) &&
+        ((d3 > kCrossEpsilon && d4 < -kCrossEpsilon) || (d3 < -kCrossEpsilon && d4 > kCrossEpsilon))) return true;
+    if (std::fabs(d1) <= kCrossEpsilon && OnSegment(a, b, c)) return true;
+    if (std::fabs(d2) <= kCrossEpsilon && OnSegment(a, b, d)) return true;
+    if (std::fabs(d3) <= kCrossEpsilon && OnSegment(c, d, a)) return true;
+    if (std::fabs(d4) <= kCrossEpsilon && OnSegment(c, d, b)) return true;
+    return false;
+}
+
+// 简单多边形判定：不相邻的边不得相交，且不得有重合顶点造成的退化边。
+// Simple-polygon test: non-adjacent edges may not intersect and no degenerate edge may repeat a vertex.
+// 点数已由路径上限约束，O(n²) 在最坏 256 点下约为三万次比较。
+// The path cap bounds the point count, so the O(n²) test stays near thirty thousand comparisons for 256 points.
+bool SimplePolygon(const Point* points, unsigned count) {
+    for (unsigned i = 0; i < count; ++i) {
+        const Point& a = points[i];
+        const Point& b = points[(i + 1) % count];
+        if (SamePoint(a, b)) return false;
+        for (unsigned j = i + 2; j < count; ++j) {
+            if ((j + 1) % count == i) continue;   // 相邻边共享顶点，不算相交
+            if (SegmentsIntersect(a, b, points[j], points[(j + 1) % count])) return false;
+        }
+    }
+    return true;
+}
+
+// 耳切三角化：返回三角形顶点下标三元组。卡住时返回空表，由调用方退化到扇形。
+// Ear-clip triangulation returning index triples. A stalled pass returns an empty list so the caller can fall back
+// to a fan.
+std::vector<unsigned> EarClip(const Point* points, unsigned count) {
+    std::vector<unsigned> triangles;
+    if (count < 3) return triangles;
+    const float area = SignedArea(points, count);
+    if (std::fabs(area) <= kCrossEpsilon) return triangles;
+    // 逆时针化：有向面积为负时按逆序读取，避免再复制一份点数组。
+    // Normalize to counter-clockwise: a negative area reads the ring backwards instead of copying the points.
+    std::vector<unsigned> ring(count);
+    for (unsigned i = 0; i < count; ++i) ring[i] = area > 0.0f ? i : count - 1 - i;
+    triangles.reserve(std::size_t(count - 2) * 3);
+    while (ring.size() >= 3) {
+        bool clipped = false;
+        for (std::size_t i = 0; i < ring.size(); ++i) {
+            const unsigned previous = ring[(i + ring.size() - 1) % ring.size()];
+            const unsigned current = ring[i];
+            const unsigned next = ring[(i + 1) % ring.size()];
+            const Point& a = points[previous];
+            const Point& b = points[current];
+            const Point& c = points[next];
+            if (Cross(a, b, c) <= kCrossEpsilon) continue;   // 反身顶点或共线：不是耳
+            bool blocked = false;
+            for (const unsigned other : ring) {
+                if (other == previous || other == current || other == next) continue;
+                if (PointInTriangle(points[other], a, b, c, true)) { blocked = true; break; }
+            }
+            if (blocked) continue;
+            triangles.push_back(previous);
+            triangles.push_back(current);
+            triangles.push_back(next);
+            ring.erase(ring.begin() + static_cast<std::ptrdiff_t>(i));
+            clipped = true;
+            break;
+        }
+        if (!clipped) return {};
+    }
+    return triangles;
 }
 
 // 形状以像素距离计算覆盖率。图像和字形共用预乘 BGRA 图集。
@@ -67,6 +192,14 @@ Vertex VS(uint vertex : SV_VertexID, uint id : SV_InstanceID) {
         float2 perpendicular = float2(-axis.y, axis.x);
         float pad = item.params.y * 0.5 + 1;
         position = start + axis * lerp(-pad, length0 + pad, uv.x) + perpendicular * lerp(-pad, pad, uv.y);
+    } else if (kind == 7) {
+        // 三角形：三个顶点直接来自实例（p0=bounding.xy、p1=bounding.zw、p2=params.yz）；
+        // 六次顶点调用里的第二个三角形退化成一个点，保证同一像素只被混合一次。
+        // Triangle: the three vertices come straight from the instance (p0=bounds.xy, p1=bounds.zw,
+        // p2=params.yz); the second triangle of the six vertex calls collapses to one point so no pixel is
+        // blended twice.
+        position = vertex >= 3 ? item.bounds.xy
+            : (vertex == 2 ? item.params.yz : (vertex == 1 ? item.bounds.zw : item.bounds.xy));
     } else if (kind < 2) {
         float pad = 1.0 + item.params.y * 0.5;
         position += lerp(-pad, pad, uv);
@@ -85,6 +218,31 @@ float4 PS(Vertex input) : SV_TARGET {
     float2 p = input.position.xy;
     if (item.clip.z > item.clip.x && (any(p < item.clip.xy) || any(p >= item.clip.zw))) discard;
     float4 color = item.color;
+    if (kind == 7) {
+        // 三角形：重心坐标内测 —— 三条边的有向距离取最小者即内部深度（负值在外部），
+        // 1 像素解析抗锯齿把深度换算成覆盖率，输出保持预乘，裁剪与白点映射与其他类型一致。
+        // Triangle: a barycentric inside test. The smallest signed edge distance is the interior depth, negative
+        // outside; an analytical one-pixel edge turns it into coverage. Output stays premultiplied, and clip and
+        // SDR white mapping behave exactly as for the other kinds.
+        float2 a = item.bounds.xy;
+        float2 b = item.bounds.zw;
+        float2 c = item.params.yz;
+        float2 ab = b - a, bc = c - b, ca = a - c;
+        float twiceArea = ab.x * bc.y - ab.y * bc.x;
+        float coverage = 0;
+        // 零面积三角形不覆盖任何像素：分母同时用于判断退化，避免除零。
+        // A zero-area triangle covers nothing; the same determinant detects degeneracy and avoids division by zero.
+        if (abs(twiceArea) > 0.0001) {
+            float orientation = twiceArea > 0 ? 1.0 : -1.0;
+            float d0 = (ab.x * (p.y - a.y) - ab.y * (p.x - a.x)) * orientation / max(length(ab), 0.0001);
+            float d1 = (bc.x * (p.y - b.y) - bc.y * (p.x - b.x)) * orientation / max(length(bc), 0.0001);
+            float d2 = (ca.x * (p.y - c.y) - ca.y * (p.x - c.x)) * orientation / max(length(ca), 0.0001);
+            coverage = saturate(0.5 + min(d0, min(d1, d2)));
+        }
+        color.a *= coverage;
+        if (white > 0) color.rgb = LinearSrgb(color.rgb) * (white / 80.0);
+        return float4(color.rgb * color.a, color.a);
+    }
     if (kind == 6) {
         float2 t = (p - item.bounds.xy) / (item.bounds.zw - item.bounds.xy);
         float4 texel = uiAtlas.Sample(sampler0, lerp(item.uvRect.xy, item.uvRect.zw, t));
@@ -286,6 +444,106 @@ bool GpuDrawBatch::AddGradient(const CrimsonDrawCommand& command) {
                     command.color, command.color_secondary, command.gradient_vertical != 0.f);
 }
 
+// 路径命令：校验已在 Valid 完成，这里只把 ABI 点集搬进本地数组后走与宿主相同的展开发射。
+// Path commands are validated by Valid already; this only moves the ABI point set into a local array and takes the
+// same expansion the host drawing target uses.
+bool GpuDrawBatch::AddPath(const CrimsonDrawCommand& command) {
+    Point points[CRIMSON_DRAW_MAX_PATH_POINTS]{};
+    const unsigned count = command.path_point_count;
+    // 尾字段允许与首点重复的闭合点，入口处去重，避免零长度线段。
+    // The trailing fields may repeat the first point to close the loop, so duplicates are dropped here to keep
+    // zero-length segments out.
+    unsigned used = 0;
+    for (unsigned i = 0; i < count; ++i) {
+        const Point point{command.path_points[i].x, command.path_points[i].y};
+        const bool closes = command.kind == CRIMSON_DRAW_PATH_FILL && used > 1 && SamePoint(points[0], point);
+        if (!closes && (used == 0 || !SamePoint(points[used - 1], point))) points[used++] = point;
+    }
+    if (command.kind == CRIMSON_DRAW_PATH_STROKE)
+        return StrokePath(points, used, command.color, command.stroke_width, false, nullptr);
+    return FillPath(points, used, command.color, nullptr);
+}
+
+bool GpuDrawBatch::Triangle(const Point& p0, const Point& p1, const Point& p2, CrimsonColorRGBA color,
+                           const Rect* clip) {
+    if (!std::isfinite(p0.x) || !std::isfinite(p0.y) || !std::isfinite(p1.x) || !std::isfinite(p1.y) ||
+        !std::isfinite(p2.x) || !std::isfinite(p2.y)) return acceptedAll_ = false;
+    // 零面积三角形覆盖不到像素：跳过而不占实例预算，退化的三角化结果因此免费。
+    // A zero-area triangle cannot cover a pixel, so it is skipped without spending an instance; degenerate
+    // triangulation output is therefore free.
+    if (std::fabs((p1.x - p0.x) * (p2.y - p0.y) - (p1.y - p0.y) * (p2.x - p0.x)) <= kCrossEpsilon) return true;
+    if (instances_.size() >= MaxInstances) return acceptedAll_ = false;
+    Instance instance{{p0.x, p0.y, p1.x, p1.y},
+        {color.r / 255.f, color.g / 255.f, color.b / 255.f, color.a / 255.f},
+        {7.f, p2.x, p2.y, 0.f}, {}, {}};
+    if (clip) {
+        instance.clip[0] = clip->left;
+        instance.clip[1] = clip->top;
+        instance.clip[2] = clip->right;
+        instance.clip[3] = clip->bottom;
+    }
+    instances_.push_back(instance);
+    return true;
+}
+
+bool GpuDrawBatch::FillPath(const Point* points, unsigned count, CrimsonColorRGBA color, const Rect* clip) {
+    if (!points || count < 3 || count > kMaxBatchPathPoints) return acceptedAll_ = false;
+    for (unsigned i = 0; i < count; ++i)
+        if (!std::isfinite(points[i].x) || !std::isfinite(points[i].y)) return acceptedAll_ = false;
+    // 非简单多边形（自相交、退化边）无法耳切：以首个顶点为轴的扇形覆盖同一顶点序列。
+    // 形状保持连续，重叠区域由三角形叠加得到，符合非零环绕的视觉结果。
+    // A non-simple polygon (self-intersecting, degenerate edges) cannot be ear clipped: a fan around the first
+    // vertex covers the same vertex sequence, so the shape stays continuous and overlaps accumulate exactly as
+    // the nonzero winding rule looks.
+    const auto emitFan = [&] {
+        for (unsigned i = 1; i + 1 < count; ++i)
+            if (!Triangle(points[0], points[i], points[i + 1], color, clip)) return false;
+        return true;
+    };
+    if (!SimplePolygon(points, count)) return emitFan();
+    const auto triangles = EarClip(points, count);
+    if (triangles.empty()) return emitFan();
+    for (std::size_t i = 0; i + 2 < triangles.size(); i += 3)
+        if (!Triangle(points[triangles[i]], points[triangles[i + 1]], points[triangles[i + 2]], color, clip))
+            return false;
+    return true;
+}
+
+bool GpuDrawBatch::StrokePath(const Point* points, unsigned count, CrimsonColorRGBA color, float stroke,
+                             bool closed, const Rect* clip) {
+    if (!points || count < 2 || count > kMaxBatchPathPoints) return acceptedAll_ = false;
+    if (!std::isfinite(stroke) || stroke < 0.0f) return acceptedAll_ = false;
+    for (unsigned i = 0; i < count; ++i)
+        if (!std::isfinite(points[i].x) || !std::isfinite(points[i].y)) return acceptedAll_ = false;
+    // 0 视为 1 像素，与既有 DrawLine 与图形实例的描边约定一致。
+    // Zero becomes one pixel, matching the existing DrawLine and shape-instance stroke convention.
+    const float width = stroke > 0.0f ? stroke : 1.0f;
+    const float radius = width * 0.5f;
+    // 闭合的两点路径只有一条边：重复一遍会画出两条重合线段并重复混合。
+    // A closed two-point path has one edge; repeating it would draw two coincident segments and blend twice.
+    const unsigned edges = closed && count > 2 ? count : count - 1;
+    for (unsigned i = 0; i < edges; ++i) {
+        const Point& a = points[i];
+        const Point& b = points[(i + 1) % count];
+        if (SamePoint(a, b)) continue;
+        // 线段沿用既有的 kind 2：两个后端都对它做解析抗锯齿。
+        // Segments reuse the existing kind 2, which both backends antialias analytically.
+        if (!Shape({a.x, a.y, b.x, b.y}, color, 2.f, width, 0.f, clip)) return false;
+    }
+    const auto disc = [&](const Point& center) {
+        return Shape({center.x - radius, center.y - radius, center.x + radius, center.y + radius},
+                     color, 1.f, 0.f, 0.f, clip);
+    };
+    // 内部顶点的圆头连接：闭合路径的每个顶点都是内部顶点。
+    // Round joins on interior vertices; every vertex of a closed path is an interior vertex.
+    for (unsigned i = closed ? 0u : 1u; i < count - (closed ? 0u : 1u); ++i)
+        if (!disc(points[i])) return false;
+    // 开放路径两端的圆头端帽：与连接同形，因此接缝与端点都不会露出缺口。
+    // Round caps at both ends of an open path: the same shape as a join, so neither joint nor end shows a gap.
+    if (!closed && (!disc(points[0]) || !disc(points[count - 1]))) return false;
+    return true;
+}
+
 void GpuDrawBatch::PutGlyph(const Region& region, const GlyphMask& mask) {
     glyphRevision_ = NextGlyphRevision();
     for (unsigned y = 0; y < mask.height; ++y) {
@@ -383,6 +641,7 @@ bool GpuDrawBatch::Append(const CrimsonDrawCommand* commands, std::uint32_t coun
         if (!Valid(c) || instances_.size() >= MaxInstances ||
             !(c.kind == CRIMSON_DRAW_FILL_RECT_GRADIENT ? AddGradient(c) :
               c.kind == CRIMSON_DRAW_BGRA ? AddImage(c) :
+              c.kind == CRIMSON_DRAW_PATH_FILL || c.kind == CRIMSON_DRAW_PATH_STROKE ? AddPath(c) :
               c.kind <= CRIMSON_DRAW_TEXT_WIDE ? AddText(c) : AddShape(c))) {
             instances_.resize(begin);
             return acceptedAll_ = false;

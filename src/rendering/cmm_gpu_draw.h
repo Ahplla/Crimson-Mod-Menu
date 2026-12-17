@@ -23,7 +23,7 @@ public:
     // UI bitmaps live in their own resident atlas so they are not re-uploaded per frame; 2048 holds four 1024 atlases.
     static constexpr unsigned UiAtlasWidth = 2048;
     static constexpr unsigned UiAtlasHeight = 2048;
-    static constexpr unsigned MaxInstances = 32768;
+    static constexpr unsigned MaxInstances = 131072;
 
     struct Instance {
         float bounds[4];
@@ -70,6 +70,23 @@ public:
         }
         return true;
     }
+    // 三角形图元（kind 7）：顶点不按包围框语义解释，而是逐点存放 —— p0 占用 bounds 的左上、
+    // p1 占用 bounds 的右下、p2 占用 params 的 yz，因此不新增实例字段。
+    // 像素着色器用重心坐标做内测，并按 1 像素解析抗锯齿给出覆盖率，输出为预乘颜色。
+    // Triangle primitive (kind 7): the vertices carry no bounding-box meaning; p0 lives in bounds.xy, p1 in
+    // bounds.zw and p2 in params.yz, so no instance field is added. The pixel shader inside-tests with
+    // barycentric coordinates and derives coverage from an analytical one-pixel edge, writing premultiplied color.
+    // 零面积三角形直接跳过（它本来也画不出像素），非有限坐标则让整批失败。
+    // A zero-area triangle is skipped because it could not cover a pixel anyway; non-finite input fails the batch.
+    bool Triangle(const Point& p0, const Point& p1, const Point& p2, CrimsonColorRGBA color, const Rect* clip);
+    // 填充路径：耳切三角化后逐三角形发射，自相交输入退化为扇形三角化而不是丢弃。
+    // Fill path: ear-clip triangulation emitted as triangles; a self-intersecting input degrades to a fan
+    // triangulation instead of being dropped.
+    bool FillPath(const Point* points, unsigned count, CrimsonColorRGBA color, const Rect* clip);
+    // 描边路径：每条边一个线段实例（kind 2），每个顶点一个圆形连接或端帽（kind 1）。
+    // Stroke path: one segment instance per edge (kind 2) and one round join or cap per vertex (kind 1).
+    bool StrokePath(const Point* points, unsigned count, CrimsonColorRGBA color, float stroke, bool closed,
+                    const Rect* clip);
     // 注册一张常驻界面位图；id 与 revision 不变时不重复上传。
     // Register a resident UI bitmap; it is not re-uploaded while id and revision stay the same.
     // id 由位图自身给出且进程内唯一，因此释放后地址被复用的新位图不会命中旧图集区域。
@@ -103,6 +120,9 @@ private:
     // 渐变命令转向 Gradient 发射器；不加新实例类型，着色器 kind 5 保持不变。
     // Gradient commands forward to the Gradient emitter; no new instance kind, and shader kind 5 stays unchanged.
     bool AddGradient(const CrimsonDrawCommand& command);
+    // 路径命令转向 FillPath 与 StrokePath；两个 ABI 类型仍然只展开成既有实例。
+    // Path commands forward to FillPath and StrokePath; both ABI kinds still expand into existing instances only.
+    bool AddPath(const CrimsonDrawCommand& command);
     bool Allocate(unsigned width, unsigned height, Region& region);
     void Quad(float left, float top, float right, float bottom, CrimsonColorRGBA color,
               float kind, float stroke, float radius, const Region* region = nullptr,
