@@ -1893,6 +1893,17 @@ typedef enum CrimsonDrawKind {
     // 不透明度取 image_opacity（收敛到 0..1）。
     // The source box is source_left/top/right/bottom with a degenerate box taking the whole image, the multiply
     // tint is tint (a zero tint.a means no tint) and the opacity is image_opacity, clamped to 0..1.
+    // 两条路径都画出真实像素：直通目标与实例批次各自按同一套字段合成，同一条命令在两边得到同一个颜色。
+    // Both paths draw real pixels: the direct target and the instance batch composite the same fields, so one
+    // command yields the same colour on either.
+    // 唯一的失败是“这台宿主给不出这张常驻图像的像素”（例如接收器没有实例批次可供登记）：此时含本条命令的
+    // 整批返回 0。这就是需要检查的那一个信号：submit_draw_commands 返回 0 即表示整批没有画，含本条命令在内的
+    // 任何一条都没有画一部分，也不会被静默跳过；宿主尽力只记录一条诊断日志。调用方据此改画 CRIMSON_DRAW_BGRA。
+    // The only failure is a host that cannot supply this resident image's pixels (for instance a sink with no
+    // instance batch to register into): the whole batch then returns 0. That is the single signal to check —
+    // submit_draw_commands returning 0 means nothing from the batch was drawn, no command was partly drawn and
+    // none was skipped silently, and the host logs one diagnostic line where it can. Fall back to
+    // CRIMSON_DRAW_BGRA on that result.
     CRIMSON_DRAW_IMAGE = 27
 } CrimsonDrawKind;
 

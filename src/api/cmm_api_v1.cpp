@@ -1,6 +1,7 @@
 #include <atomic>
 #include "cmm_draw_scope.h"
 #include "rendering/cmm_gfx.h"
+#include "rendering/cmm_gpu_draw.h"
 #include <cmath>
 // v1 适配器只通过函数表对外暴露操作；内部状态由共享服务管理。
 // The v1 adapter exposes operations only through its table; shared services own internal state.
@@ -567,6 +568,7 @@ bool ValidStateSequence(const CrimsonDrawCommand* commands, uint32_t count,
             if (commands[i].kind > CRIMSON_DRAW_STATE_POP && commands[i].kind != CRIMSON_DRAW_MESH &&
                 commands[i].kind != CRIMSON_DRAW_STATE_CLIP_ELLIPSE &&
                 commands[i].kind != CRIMSON_DRAW_STATE_CLIP_PATH &&
+                commands[i].kind != CRIMSON_DRAW_IMAGE &&
                 !(gpuSink && (commands[i].kind == CRIMSON_DRAW_LAYER_BEGIN ||
                               commands[i].kind == CRIMSON_DRAW_LAYER_END))) return false;
         }
@@ -666,7 +668,12 @@ constexpr std::size_t kMaxResidentImages = 4096;
 
 std::mutex residentImageMutex;
 std::unordered_map<std::uint64_t, ResidentImageEntry> residentImages;
-std::uint64_t nextResidentImageId = 1;
+// 标识从 2^40 起：图集缓存按标识登记常驻界面位图，而 gfx::Bitmap 的身份也从 1 起单调递增，
+// 两个序列若重叠，批次就会把宿主的位图当成模组的常驻图像（或反过来）而画错内容。
+// Identities start at 2^40 because the atlas caches resident UI bitmaps by identity and gfx::Bitmap identities
+// also start at 1 and increase, so overlapping ranges would make the batch mistake one for the other.
+constexpr std::uint64_t kResidentImageIdBase = 1ull << 40;
+std::uint64_t nextResidentImageId = kResidentImageIdBase;
 
 bool ResidentImageSize(std::uint64_t id, unsigned* width, unsigned* height) {
     std::lock_guard<std::mutex> lock(residentImageMutex);
@@ -726,6 +733,15 @@ void DestroyImage(std::uint64_t image_id) {
         std::lock_guard<std::mutex> lock(residentImageMutex);
         residentImages.erase(image_id);
     });
+}
+
+// 批次里是否含常驻图像：接收器没有图集位置时用它换一次明确的整批失败。
+// Whether the batch contains a resident image, which turns a sink without atlas room into one explicit failure
+// instead of a silent skip.
+bool ContainsResidentImage(const CrimsonDrawCommand* commands, uint32_t count) {
+    for (uint32_t i = 0; i < count; ++i)
+        if (commands[i].kind == CRIMSON_DRAW_IMAGE) return true;
+    return false;
 }
 
 int SubmitDrawCommands(const CrimsonDrawCommand* commands, uint32_t count) {
@@ -844,6 +860,21 @@ int SubmitDrawCommands(const CrimsonDrawCommand* commands, uint32_t count) {
     // The GPU sink accepts only commands the instance batch can express; unsupported commands reject atomically
     // before any instance is appended.
     if (sink.append) {
+        // 常驻图像的像素由本适配器持有，接收器的 context 就是实例批次：先把提供者挂上去，
+        // kind 27 才能在批次的图集里登记一次、之后每帧只发一条命令。
+        // The adapter owns the resident pixels and the sink context is the instance batch, so the provider is
+        // attached first: kind 27 then registers once in the batch atlas and costs one command per frame after.
+        auto* batch = static_cast<cmm::rendering::GpuDrawBatch*>(sink.context);
+        if (batch) {
+            batch->SetImageProvider(&cmm::api::LookupResidentImage, nullptr);
+        } else if (ContainsResidentImage(commands, count)) {
+            // 没有实例批次就没有图集位置：整批失败并只记录一条，调用方据此回落到原始像素。
+            // Without an instance batch there is no atlas room, so the batch fails with one recorded line and the
+            // caller falls back to raw pixels.
+            StateLogOnce("CRIMSON_DRAW_IMAGE was refused: this drawing sink has no instance batch to hold the "
+                         "resident image; fall back to CRIMSON_DRAW_BGRA");
+            return 0;
+        }
         return sink.append(sink.context, commands, count);
     }
     Microsoft::WRL::ComPtr<cmm::gfx::Brush> brush;
@@ -1420,6 +1451,33 @@ const CrimsonModMenuApiV1 kApiV1 = {
 }
 
 namespace cmm::api {
+// 实例批次的提供者：把常驻图像标识映射到像素、尺寸、行距与版本。像素不可变，版本固定为 1，
+// 因此同一标识在批次图集里只登记一次，之后每帧不再上传。
+// The instance batch's provider maps a resident identity to pixels, size, stride and revision. The pixels are
+// immutable and the revision is fixed at 1, so an identity registers once in the batch atlas and is not uploaded
+// again on later frames.
+bool LookupResidentImage(void* context, std::uint64_t image_id, const std::uint8_t** pixels, unsigned* width,
+                         unsigned* height, unsigned* stride, std::uint64_t* revision) noexcept {
+    (void)context;
+    if (!image_id || !pixels || !width || !height || !stride || !revision) return false;
+    std::lock_guard<std::mutex> lock(residentImageMutex);
+    const auto found = residentImages.find(image_id);
+    if (found == residentImages.end()) {
+        // 一处明确的错误：整批随之中止，不会画出半张图，也不会每帧重复记录。
+        // One explicit error: the batch stops there, nothing is half drawn and the line is not repeated per frame.
+        StateLogOnce("CRIMSON_DRAW_IMAGE was refused: the identity is not registered on this host; fall back to "
+                     "CRIMSON_DRAW_BGRA or register it with create_image");
+        return false;
+    }
+    const auto& entry = found->second;
+    *pixels = entry.pixels.data();
+    *width = entry.width;
+    *height = entry.height;
+    *stride = entry.width * 4u;
+    *revision = 1;
+    return true;
+}
+
 int CopyV1(void* out_api, std::uint32_t out_size) {
     if (!out_api || out_size < CRIMSON_MOD_MENU_API_V1_BASE_SIZE ||
         (out_size < sizeof(kApiV1) && (out_size - CRIMSON_MOD_MENU_API_V1_BASE_SIZE) % sizeof(void*) != 0)) return 0;
