@@ -33,7 +33,7 @@ Open only the references relevant to the task. Paths in the table below are rela
 5. Choose the right persistence model: prefer host managed persistence (EnableHostPersistence & GetStoredValue) for new mods; use mod owned INI + set_discard_callback (or crimson::App::OnSaveEntries) only when preserving an existing INI path, comments, or external editing contract.
 6. Verify locally: build changed native code for Windows x64, run [Validate-Integration.ps1](scripts/Validate-Integration.ps1) against the target SDK when negotiation, ABI, drawing, or template behavior changes, and verify edited settings, Save, Discard, Reset, and restart persistence in game.
 
-The offline probe checks drawing on new hosts, drawing capability discovery on shorter API tables, callable retired slots and callback cleanup. Use a game run to verify actual rendering. See [Integration Prompt and Probe Usage](references/INSTALLATION.md) for prompt setup and local probe commands.
+The offline probe checks drawing and text measurement on matching SDKs, capability discovery on shorter API tables, callable retired slots and callback cleanup. Use a game run to verify actual rendering. See [Integration Prompt and Probe Usage](references/INSTALLATION.md) for prompt setup and local probe commands.
 
 ## Localizing mod settings
 

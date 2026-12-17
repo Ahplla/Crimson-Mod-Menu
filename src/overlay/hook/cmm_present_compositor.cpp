@@ -95,6 +95,22 @@ bool IsSupportedPresentColorSpace(DXGI_COLOR_SPACE_TYPE colorSpace) noexcept {
            colorSpace == DXGI_COLOR_SPACE_RGB_STUDIO_G2084_NONE_P2020;
 }
 
+// 游戏画面副本能力：只有被钩住的呈现路径握着游戏交换链，也才谈得上在绘制前拷一帧下来。
+// 独立合成用自己的窗口呈现，隔离态更是完全脱离游戏交换链，两种情形都没有可读副本。
+// Game-frame copy capability: only the hooked present path owns the game swap chain, and only there can a frame
+// be copied before drawing. Independent composition presents through its own window, and the isolated mode is
+// detached from the game swap chain entirely, so neither has a readable copy.
+bool SupportsGameFrameCapture(CrimsonOverlayBackend backend) noexcept {
+    return backend == CRIMSON_OVERLAY_BACKEND_PRESENT;
+}
+
+// 本后端此刻能否提供游戏画面副本：已绑定，且对应设备仍在手上。
+// Whether this backend can provide the game-frame copy right now: bound, with its device still in hand.
+bool PresentBackend::SupportsGameFrameCapture() const noexcept {
+    if (!m_bound || m_width == 0 || m_height == 0) return false;
+    return m_isD3D12 ? m_d3d12Device != nullptr : m_d3d11Device != nullptr;
+}
+
 // 查询窗口所在显示器的 Windows SDR 白参考亮度（单位 nits），失败返回 false
 // Query the Windows SDR white reference level (in nits) of the monitor hosting the window; returns false on failure
 bool QueryMonitorSdrWhiteNits(HWND hwnd, float* outNits) {
@@ -256,6 +272,10 @@ void PresentBackend::ReleaseGpuResourcesInternal(bool waitForGpu) {
     m_overlaySurface.Detach();
     m_overlayBatchPending = false;
     m_overlayPipelineAttempted = false;
+    // 副本纹理随绑定重建：尺寸或格式变了就不再有效。
+    // The copy texture follows the binding: a size or format change makes it invalid.
+    ReleaseGameFrameTexture();
+    m_gameFrameDemand = false;
 
     for (std::size_t i = 0; i < kFrameSlots; ++i) {
         SafeRelease(&m_cmdLists[i]);
@@ -774,6 +794,95 @@ bool PresentBackend::BindD3D11(IDXGISwapChain* swapChain,
     return true;
 }
 
+
+// 按当前帧尺寸与后台缓冲格式创建宿主自有的游戏画面副本；只有层声明需求后才会走到这里，绝不回读 CPU
+// Create the host-owned game-frame copy at the current frame size and back-buffer format; this runs only after a
+// layer declared the demand, and the copy never comes back to the CPU
+bool PresentBackend::EnsureGameFrameTexture() {
+    if (m_width == 0 || m_height == 0) return false;
+    if (m_isD3D12) {
+        if (!m_d3d12Device) return false;
+        if (m_gameFrameSource.d3d12 && m_gameFrameSource.width == m_width &&
+            m_gameFrameSource.height == m_height && m_gameFrameSource.format == m_format)
+            return true;
+        ReleaseGameFrameTexture();
+        D3D12_HEAP_PROPERTIES heap{};
+        heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+        D3D12_RESOURCE_DESC desc{};
+        desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        desc.Width = m_width;
+        desc.Height = m_height;
+        desc.DepthOrArraySize = 1;
+        desc.MipLevels = 1;
+        // 与后台缓冲同格式：整帧拷贝因此是同格式复制，不需要任何转换，过滤时也按目标的像素口径采样。
+        // Same format as the back buffer, so the full-frame copy is a same-format copy with no conversion and
+        // filtering samples it on the target's own pixel scale.
+        desc.Format = m_format;
+        desc.SampleDesc.Count = 1;
+        ID3D12Resource* texture = nullptr;
+        if (FAILED(m_d3d12Device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+                                                          D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, nullptr,
+                                                          __uuidof(ID3D12Resource),
+                                                          reinterpret_cast<void**>(&texture))) || !texture) {
+            LogWarn("Game frame copy unavailable: CreateCommittedResource failed (%ux%u format=%u)",
+                    m_width, m_height, static_cast<unsigned>(m_format));
+            return false;
+        }
+        m_gameFrameSource.d3d12 = texture;
+        m_gameFrameSource.d3d12State = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+        m_gameFrameSource.width = m_width;
+        m_gameFrameSource.height = m_height;
+        m_gameFrameSource.format = m_format;
+        return true;
+    }
+
+    if (!m_d3d11Device) return false;
+    if (m_gameFrameTexture11 && m_gameFrameSource.width == m_width && m_gameFrameSource.height == m_height &&
+        m_gameFrameSource.format == m_format)
+        return true;
+    ReleaseGameFrameTexture();
+    D3D11_TEXTURE2D_DESC desc{};
+    desc.Width = m_width;
+    desc.Height = m_height;
+    desc.MipLevels = 1;
+    desc.ArraySize = 1;
+    // 与后台缓冲同格式，理由同 D3D12 一侧。
+    // Same format as the back buffer, for the same reason as on D3D12.
+    desc.Format = m_format;
+    desc.SampleDesc.Count = 1;
+    desc.Usage = D3D11_USAGE_DEFAULT;
+    desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    if (FAILED(m_d3d11Device->CreateTexture2D(&desc, nullptr, &m_gameFrameTexture11)) || !m_gameFrameTexture11) {
+        LogWarn("Game frame copy unavailable: CreateTexture2D failed (%ux%u format=%u)",
+                m_width, m_height, static_cast<unsigned>(m_format));
+        return false;
+    }
+    if (FAILED(m_d3d11Device->CreateShaderResourceView(m_gameFrameTexture11, nullptr, &m_gameFrameSource.d3d11)) ||
+        !m_gameFrameSource.d3d11) {
+        LogWarn("Game frame copy unavailable: CreateShaderResourceView failed (%ux%u)", m_width, m_height);
+        SafeRelease(&m_gameFrameTexture11);
+        m_gameFrameSource.d3d11 = nullptr;
+        return false;
+    }
+    m_gameFrameSource.width = m_width;
+    m_gameFrameSource.height = m_height;
+    m_gameFrameSource.format = m_format;
+    return true;
+}
+
+// 释放游戏画面副本的纹理、视图与句柄；本帧也不再拷贝
+// Release the game-frame copy texture, its view and the handles; this frame stops copying as well
+void PresentBackend::ReleaseGameFrameTexture() {
+    SafeRelease(&m_gameFrameSource.d3d11);
+    SafeRelease(&m_gameFrameTexture11);
+    SafeRelease(&m_gameFrameSource.d3d12);
+    m_gameFrameSource.d3d12State = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+    m_gameFrameSource.width = 0;
+    m_gameFrameSource.height = 0;
+    m_gameFrameSource.format = DXGI_FORMAT_UNKNOWN;
+    m_copyGameFrame = false;
+}
+
 // 提交一帧 D3D12 绘制：选槽、把原生批次直接绘制到当前后台缓冲（纹理合成回退路径保留）、记录 fence
 // Submit one D3D12 frame: pick a slot, draw the native batch straight onto the current back buffer (the texture-composite fallback is kept), record the fence
 bool PresentBackend::SubmitD3D12(IDXGISwapChain* swapChain, ID3D12CommandQueue* queueOverride,
@@ -862,7 +971,22 @@ bool PresentBackend::SubmitD3D12(IDXGISwapChain* swapChain, ID3D12CommandQueue* 
         auto rtv = m_rtvHeap->GetCPUDescriptorHandleForHeapStart();
         rtv.ptr += static_cast<SIZE_T>(bbIndex) * m_rtvStride;
         m_d3d12Device->CreateRenderTargetView(backBuffer, nullptr, rtv);
-        barrier(backBuffer, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET);
+        // 游戏画面副本先于菜单绘制：同一条命令列表里先整帧拷贝，后续实例才有本帧内容可采样，
+        // 而且拷的就是当前后台缓冲，所以没有延迟，也绝不回读 CPU。
+        // The game-frame copy precedes the menu draw: the same command list copies the whole frame first so the
+        // later instances have this frame's content to sample, and it copies the current back buffer, so there is
+        // no latency and never a CPU readback.
+        if (m_copyGameFrame && m_gameFrameSource.d3d12) {
+            barrier(backBuffer, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            barrier(m_gameFrameSource.d3d12, m_gameFrameSource.d3d12State, D3D12_RESOURCE_STATE_COPY_DEST);
+            list->CopyResource(m_gameFrameSource.d3d12, backBuffer);
+            barrier(m_gameFrameSource.d3d12, D3D12_RESOURCE_STATE_COPY_DEST,
+                    D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+            m_gameFrameSource.d3d12State = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+            barrier(backBuffer, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
+        } else {
+            barrier(backBuffer, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET);
+        }
         if (clearTarget) {
             constexpr float transparent[4]{};
             list->ClearRenderTargetView(rtv, transparent, 0, nullptr);
@@ -1001,6 +1125,10 @@ bool PresentBackend::SubmitD3D11(IDXGISwapChain* swapChain, const rendering::Gpu
     if (m_d3d11StateCtx) m_d3d11StateCtx->SwapDeviceContextState(m_d3d11PrivateState, &restore.previous);
 
     if (nativeBatch) {
+        // 游戏画面副本先于菜单绘制录制：同一次录制里先整帧拷贝，本帧后台缓冲因此没有延迟。
+        // The game-frame copy is recorded before the menu draw: the same recording copies the whole frame first,
+        // so this frame's back buffer is captured with no latency.
+        if (m_copyGameFrame && m_gameFrameTexture11) m_d3d11DrawCtx->CopyResource(m_gameFrameTexture11, bb);
         const float white = m_colorMode > .5f ? m_sdrWhiteNits.load() : 0.f;
         if (!m_nativeDraw11.Record(m_d3d11DrawCtx, rtv, m_width, m_height, *nativeBatch, white)) {
             rtv->Release();
@@ -1120,6 +1248,7 @@ PresentBackend::FrameResult PresentBackend::RenderOverlayOnly(
     // Retire the previous frame's batch first: when this frame records nothing or the menu closes, the present
     // thread never redraws the previous frame's instances
     m_overlayBatchPending = false;
+    m_copyGameFrame = false;
 
     // 字体按游戏字体策略取当前语言的回退栈，第一个字面用于度量
     // Fonts follow the game font policy: the fallback stack of the active language, whose first face measures text
@@ -1127,6 +1256,17 @@ PresentBackend::FrameResult PresentBackend::RenderOverlayOnly(
         cmm::FontStackCache::Instance().Get(cmm::I18nManager::Instance().GetActiveLanguage());
     if (!fonts || fonts->Size() == 0) return res;
     if (!EnsureOverlayPipeline(selfModule)) return res;
+
+    // 游戏画面副本：上一帧解析器声明的需求决定本帧是否拷贝，决策不扫描层表、也不给本帧增加延迟；
+    // 副本在提交时先于菜单绘制录制，因此它就是本帧内容（拷完再画，没有延迟，也绝不回读 CPU）。
+    // 声明读过即清空，解析器在本帧重新声明，因此没有需求时下一帧自然不再拷贝、也不再创建纹理。
+    // The game-frame copy: the previous frame's declared demand decides this frame's copy, so the decision never
+    // walks the layer table and adds no latency. It is recorded at submit time ahead of the menu draw, so it is
+    // this frame's content (copied first, then drawn, with no latency and never a CPU readback). The declaration is
+    // cleared when read and re-armed by the resolver during this frame, so the copy and the texture creation stop
+    // by themselves once nothing asks for them.
+    m_copyGameFrame = m_gameFrameDemand && EnsureGameFrameTexture();
+    m_gameFrameDemand = false;
 
     // Begin 清空上一帧的实例并复位图集游标（字形与界面图集常驻），所以每帧都是全新录制，不会有残留实例
     // Begin clears the previous frame's instances and rewinds the atlas cursors (glyph and UI atlases stay

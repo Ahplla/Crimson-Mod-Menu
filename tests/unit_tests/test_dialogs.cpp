@@ -7,10 +7,16 @@
 #include "overlay/cmm_overlay_assets.h"
 #include "core/cmm_config.h"
 #include "overlay/ui/cmm_ui_widgets.h"
+#include "test_gfx_record.h"
+#include "cmm_headless_render.h"
+#include "overlay/ui/cmm_ui_webp.h"
 #include <wrl/client.h>
+#include <fstream>
+#include <iterator>
 #include <thread>
 #include <atomic>
 #include <chrono>
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -32,28 +38,27 @@ struct DialogExitTestAccess {
 }
 
 namespace {
-// 审计插图解码：把 WIC 可解码的插图（PNG、DDS 等）读成 RGBA8 字节。
-// Audit illustration decode: read any WIC decodable illustration (PNG, DDS and so on) into RGBA8 bytes.
-bool LoadAuditImage(IWICImagingFactory* wic, const std::filesystem::path& path,
-    std::vector<std::uint8_t>* pixels, std::uint32_t* width, std::uint32_t* height) {
-    if (!wic || !pixels || !width || !height) return false;
-    Microsoft::WRL::ComPtr<IWICBitmapDecoder> decoder;
-    if (FAILED(wic->CreateDecoderFromFilename(path.c_str(), nullptr, GENERIC_READ,
-            WICDecodeMetadataCacheOnLoad, &decoder))) return false;
-    Microsoft::WRL::ComPtr<IWICBitmapFrameDecode> frame;
-    if (FAILED(decoder->GetFrame(0, &frame))) return false;
-    Microsoft::WRL::ComPtr<IWICFormatConverter> converter;
-    if (FAILED(wic->CreateFormatConverter(&converter))) return false;
-    if (FAILED(converter->Initialize(frame.Get(), GUID_WICPixelFormat32bppRGBA,
-            WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeCustom))) return false;
-    UINT w = 0, h = 0;
-    if (FAILED(converter->GetSize(&w, &h)) || w == 0 || h == 0) return false;
-    const UINT stride = w * 4u;
-    pixels->assign(static_cast<std::size_t>(stride) * h, 0u);
-    if (FAILED(converter->CopyPixels(nullptr, stride, static_cast<UINT>(pixels->size()), pixels->data())))
-        return false;
-    *width = w;
-    *height = h;
+// 审计插图解码：读取宿主仍支持的 WebP 插图并交换成 RGBA8 字节。
+// Audit illustration decode: read a WebP illustration, the format the host still decodes, and swizzle it into
+// RGBA8 bytes.
+bool LoadAuditImage(const std::filesystem::path& path, std::vector<std::uint8_t>* pixels,
+    std::uint32_t* width, std::uint32_t* height) {
+    if (!pixels || !width || !height) return false;
+    std::ifstream file(path, std::ios::binary);
+    if (!file) return false;
+    const std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+    if (bytes.empty()) return false;
+    std::vector<std::uint8_t> bgra;
+    if (!cmm::ui::DecodeWebpBgra(bytes.data(), bytes.size(), *width, *height, bgra) || !*width || !*height) return false;
+    // 知识插图字段是 RGBA8 而解码器给出 BGRA，这里交换红蓝通道。
+    // The knowledge illustration fields are RGBA8 while the decoder emits BGRA, so red and blue are swapped here.
+    pixels->resize(bgra.size());
+    for (std::size_t i = 0; i + 3 < bgra.size(); i += 4) {
+        (*pixels)[i] = bgra[i + 2];
+        (*pixels)[i + 1] = bgra[i + 1];
+        (*pixels)[i + 2] = bgra[i];
+        (*pixels)[i + 3] = bgra[i + 3];
+    }
     return true;
 }
 }
@@ -163,38 +168,47 @@ int TestModDialogs() {
     DIALOG_CHECK(mod.Register());
 
     DIALOG_CHECK(SUCCEEDED(CoInitializeEx(nullptr, COINIT_MULTITHREADED)));
-    ComPtr<IWICImagingFactory> wic;
-    ComPtr<IWICBitmap> bitmap;
-    ComPtr<ID2D1Factory> d2d;
-    ComPtr<IDWriteFactory> dwrite;
-    ComPtr<ID2D1RenderTarget> target;
-    DIALOG_CHECK(SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wic))));
-    DIALOG_CHECK(SUCCEEDED(wic->CreateBitmap(1920, 1080, GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad, &bitmap)));
-    DIALOG_CHECK(SUCCEEDED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, d2d.GetAddressOf())));
-    DIALOG_CHECK(SUCCEEDED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory), reinterpret_cast<IUnknown**>(dwrite.GetAddressOf()))));
-    auto props = D2D1::RenderTargetProperties();
-    props.pixelFormat = D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED);
-    DIALOG_CHECK(SUCCEEDED(d2d->CreateWicBitmapRenderTarget(bitmap.Get(), props, &target)));
+    // 录制夹具：绘制调用记进 GPU 实例批次，与生产路径同一套 gfx 目标，不再需要 D2D/WIC 位图。
+    // Recording fixture: draw calls land in a GPU instance batch through the same gfx target as production, so
+    // no D2D/WIC bitmap is needed.
+    test::GfxRecord record;
+    record.Attach(1920, 1080);
     auto& renderer = OverlayRenderer::Instance();
-    DIALOG_CHECK(renderer.Initialize(target.Get(), dwrite.Get(), GetModuleHandleW(nullptr)));
+    DIALOG_CHECK(renderer.Initialize(GetModuleHandleW(nullptr)));
     auto& controller = renderer.Controller();
     auto& modal = controller.TestDialogModel().confirmModal;
     auto render = [&] {
         overlay.PrepareDialogs();
-        target->BeginDraw(); target->Clear(D2D1::ColorF(0,0,0,0));
-        if (overlay.IsOpen()) renderer.RenderFrame(target.Get(), 1920, 1080, "eng");
-        controller.RenderDialog(target.Get(), 1920, 1080, "eng");
-        return SUCCEEDED(target->EndDraw());
+        record.Begin();
+        record.surface.Clear({0.0f, 0.0f, 0.0f, 0.0f});
+        if (overlay.IsOpen()) renderer.RenderFrame(&record.surface, 1920, 1080, "eng");
+        controller.RenderDialog(&record.surface, 1920, 1080, "eng");
+        return record.batch.AcceptedAll();
     };
-    auto saveInputFrame = [&](const wchar_t* name) {
+    // 审计出图：用无设备的参考光栅器把本帧实例画进预乘 BGRA，再写 PNG；不再依赖 WIC 位图目标。
+    // Audit dump: the device-less reference rasterizer draws this frame's instances into premultiplied BGRA and
+    // writes a PNG, so no WIC bitmap target is involved.
+    auto dumpFrame = [&](const wchar_t* name) {
         if (!std::getenv("CMM_DUMP_FRAMES")) return true;
+        test::HeadlessTarget target;
+        target.Resize(1920, 1080);
+        target.Clear(0, 0, 0, 0);
+        if (!target.Draw(record.batch)) return false;
         const auto directory = std::filesystem::current_path() / L"build";
         std::filesystem::create_directories(directory);
-        ComPtr<IWICStream> stream; ComPtr<IWICBitmapEncoder> encoder; ComPtr<IWICBitmapFrameEncode> frame;
-        return SUCCEEDED(wic->CreateStream(&stream)) && SUCCEEDED(stream->InitializeFromFilename((directory/name).c_str(),GENERIC_WRITE)) &&
-            SUCCEEDED(wic->CreateEncoder(GUID_ContainerFormatPng,nullptr,&encoder)) && SUCCEEDED(encoder->Initialize(stream.Get(),WICBitmapEncoderNoCache)) &&
-            SUCCEEDED(encoder->CreateNewFrame(&frame,nullptr)) && SUCCEEDED(frame->Initialize(nullptr)) &&
-            SUCCEEDED(frame->WriteSource(bitmap.Get(),nullptr)) && SUCCEEDED(frame->Commit()) && SUCCEEDED(encoder->Commit());
+        return test::WritePng((directory / name).string().c_str(), target.Pixels().data(),
+                              target.Width(), target.Height(), true);
+    };
+    const auto saveInputFrame = dumpFrame;
+    // 覆盖某一设备点的实例：透明页面为空的判据，也是背景不透明度累加的范围。
+    // The instances covering one device point: the empty-set criterion for a transparent page and the range the
+    // backdrop opacity accumulates over.
+    const auto InstancesAt = [](const test::GfxRecord& snapshot, float x, float y) {
+        std::vector<rendering::GpuDrawBatch::Instance> covering;
+        for (const auto& instance : snapshot.Instances())
+            if (x >= instance.bounds[0] && x < instance.bounds[2] &&
+                y >= instance.bounds[1] && y < instance.bounds[3]) covering.push_back(instance);
+        return covering;
     };
     input.SetActiveDevice(InputDevice::KeyboardMouse);
     first = mod.ShowDialog(options);
@@ -445,19 +459,9 @@ int TestModDialogs() {
         // 审计渲染：仅在校验开关开启时导出图片，避免测试依赖磁盘。
         // Audit render: images are exported only with the check switch enabled, so tests do not depend on disk writes.
         if (std::getenv("CMM_DUMP_FRAMES")) {
-            const auto savePng = [&](const wchar_t* name) {
-                const auto directory = std::filesystem::current_path() / L"build";
-                std::filesystem::create_directories(directory);
-                ComPtr<IWICStream> stream; ComPtr<IWICBitmapEncoder> encoder; ComPtr<IWICBitmapFrameEncode> frame;
-                if (!wic || FAILED(wic->CreateStream(&stream))) return;
-                if (FAILED(stream->InitializeFromFilename((directory / name).c_str(), GENERIC_WRITE))) return;
-                if (FAILED(wic->CreateEncoder(GUID_ContainerFormatPng, nullptr, &encoder))) return;
-                if (FAILED(encoder->Initialize(stream.Get(), WICBitmapEncoderNoCache))) return;
-                if (FAILED(encoder->CreateNewFrame(&frame, nullptr))) return;
-                if (FAILED(frame->Initialize(nullptr))) return;
-                if (FAILED(frame->WriteSource(bitmap.Get(), nullptr))) return;
-                frame->Commit(); encoder->Commit();
-            };
+            // 出图直接走 dumpFrame，WIC 编码器随 D2D 目标一起退场。
+            // Dumping goes through dumpFrame; the WIC encoder retired with the D2D target.
+            const auto savePng = [&](const wchar_t* name) { return dumpFrame(name); };
             ui::DialogExitTestAccess::Entered(controller);
             DIALOG_CHECK(render());
             savePng(L"knowledge-popup-image.png");
@@ -488,7 +492,7 @@ int TestModDialogs() {
             std::vector<std::uint8_t> artworkPixels;
             std::uint32_t artworkWidth = 0, artworkHeight = 0;
             const char* artworkPath = std::getenv("CMM_KNOWLEDGE_AUDIT_IMAGE");
-            if (artworkPath && LoadAuditImage(wic.Get(), std::filesystem::path(artworkPath),
+            if (artworkPath && LoadAuditImage(std::filesystem::path(artworkPath),
                     &artworkPixels, &artworkWidth, &artworkHeight) &&
                 artworkWidth <= CRIMSON_KNOWLEDGE_IMAGE_MAX_EDGE &&
                 artworkHeight <= CRIMSON_KNOWLEDGE_IMAGE_MAX_EDGE) {
@@ -574,9 +578,10 @@ int TestModDialogs() {
     DIALOG_CHECK(mod.OpenPage("transparent", pageOptions));
     controller.TestModel().fadeProgress = 1;
     DIALOG_CHECK(render() && registry.GetActiveCustomPage().flags == CRIMSON_PAGE_TRANSPARENT);
-    std::uint8_t pixel[4]{};
-    WICRect probe{1100,400,1,1};
-    DIALOG_CHECK(SUCCEEDED(bitmap->CopyPixels(&probe,4,4,pixel)) && pixel[3] == 0);
+    // 透明页面不画背景：该点没有任何实例覆盖，取代原来的 WIC 像素回读。
+    // A transparent page paints no backdrop, so no instance covers that point any more; this replaces the WIC
+    // pixel readback.
+    DIALOG_CHECK(InstancesAt(record, 1100.0f, 400.0f).empty());
     CrimsonInputDialogOptions overlayEntry{};
     overlayEntry.struct_size = sizeof(overlayEntry); overlayEntry.title = "Input over a page";
     DIALOG_CHECK(mod.ShowInputDialog(overlayEntry) && render());
@@ -590,7 +595,7 @@ int TestModDialogs() {
     DIALOG_CHECK(!input.IsTextEditing() && registry.GetActiveCustomPage().active);
     DIALOG_CHECK(mod.OpenPage("ordinary", callbacks, &pageInputs) && render());
     DIALOG_CHECK(registry.GetActiveCustomPage().flags == CRIMSON_PAGE_DEFAULT);
-    DIALOG_CHECK(SUCCEEDED(bitmap->CopyPixels(&probe,4,4,pixel)) && pixel[3] > 0);
+    DIALOG_CHECK(!InstancesAt(record, 1100.0f, 400.0f).empty());
     DIALOG_CHECK(mod.ClosePage());
 
     // 原生第三层使用注册的按钮、文本输入与菜单返回行为。
@@ -647,11 +652,17 @@ int TestModDialogs() {
     auto backdrop = [&](MenuBackgroundMode mode, unsigned percent) {
         HostConfigStore::Instance().UpdateMenuBackground(mode);
         HostConfigStore::Instance().UpdateMenuBackgroundOpacity(percent);
-        ui::RenderContext context{}; context.dc = target.Get(); context.theme = &controller.GetTheme();
-        target->BeginDraw(); target->Clear(D2D1::ColorF(0,0,0,0));
+        // 覆盖率改为累加覆盖实例的 alpha：零值没有任何实例，半值低于全值，与像素回读结论一致。
+        // Coverage accumulates the alpha of the covering instances: zero leaves nothing, half stays below full,
+        // which is the same conclusion the pixel readback reached.
+        record.Begin();
+        record.surface.Clear({0.0f, 0.0f, 0.0f, 0.0f});
+        ui::RenderContext context{}; context.dc = &record.surface; context.theme = &controller.GetTheme();
         ui::Widgets::RenderBackdrop(context,1920,1080);
-        if (FAILED(target->EndDraw()) || FAILED(bitmap->CopyPixels(&probe,4,4,pixel))) return -1;
-        return int(pixel[3]);
+        if (!record.batch.AcceptedAll()) return -1;
+        float alpha = 0.0f;
+        for (const auto& instance : InstancesAt(record, 1100.0f, 400.0f)) alpha += instance.color[3];
+        return int(std::lround(std::clamp(alpha, 0.0f, 1.0f) * 255.0f));
     };
     for (const auto mode : {MenuBackgroundMode::Menu, MenuBackgroundMode::Gameplay}) {
         const auto full = backdrop(mode,100), half = backdrop(mode,50), zero = backdrop(mode,0);
@@ -699,7 +710,6 @@ int TestModDialogs() {
     }
     registry.Clear(); overlay.PrepareDialogs(); input.Reset();
     renderer.Release(); OverlayAssets::Instance().ReleaseResources();
-    target.Reset(); dwrite.Reset(); bitmap.Reset(); d2d.Reset(); wic.Reset();
     CoUninitialize();
     std::printf("[PASS] TestModDialogs\n");
     return 0;

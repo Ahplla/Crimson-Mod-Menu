@@ -1124,6 +1124,11 @@ const CrimsonModMenuApiV1 kApiV1 = {
             const bool content = (layer.fields & CRIMSON_OVERLAY_CONTENT) != 0;
             if (content && (!!config->present == !!layer.on_render)) return 0;
             if (!content && (config->present || config->lifetime)) return 0;
+            // 图层自己声明需要游戏画面时，后端给不出就拒绝注册，调用方据此走回退；
+            // 拒绝发生在保留生命周期引用之前。
+            // A layer that declares the game frame is refused when this backend cannot supply one, so the
+            // caller takes its fallback; the refusal happens before any lifetime reference is retained.
+            if ((layer.fields & CRIMSON_OVERLAY_GAME_FRAME) && !HostOffersGameFrame()) return 0;
             std::shared_ptr<void> data;
             if (config->lifetime) {
                 data = RetainCallbackData(layer.user_data, config->lifetime);

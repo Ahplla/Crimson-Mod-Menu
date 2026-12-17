@@ -117,7 +117,7 @@ struct DcompBackendTestAccess {
         bool rendered = false;
         backend.Configure(GetModuleHandleW(nullptr),
             [](HWND) { return true; },
-            [&rendered](ID2D1RenderTarget* target, float, float) {
+            [&rendered](gfx::Surface* target, float, float) {
                 rendered = target != nullptr;
                 return true;
             });
@@ -127,25 +127,28 @@ struct DcompBackendTestAccess {
             WS_POPUP | WS_VISIBLE, -512, -512, 64, 48, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
         if (!parent) return false;
         struct WindowScope { HWND hwnd; ~WindowScope() { DestroyWindow(hwnd); } } scope{parent};
-        Microsoft::WRL::ComPtr<ID2D1RenderTarget> firstTarget;
-        Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> brush;
+        // 绘制目标现在是 gfx 记录目标，画刷用同一套持有器。
+        // The drawing target is a gfx recording target now and brushes use the matching holder.
+        gfx::Surface* firstTarget = nullptr;
+        gfx::BrushHolder brush;
         int draws = 0;
         bool valid = true;
         bool active = true;
         backend.Configure(GetModuleHandleW(nullptr), [&](HWND) { return active; },
-            [&](ID2D1RenderTarget* target, float width, float height) {
+            [&](gfx::Surface* target, float width, float height) {
                 cr_output::DcompTargetEntry entry{};
                 RECT client{};
                 GetClientRect(parent, &client);
                 valid = valid && cr_output::GetDcompTargetEntry(&entry) && entry.target == target &&
-                        entry.writeFactory && width == client.right && height == client.bottom;
+                        width == client.right && height == client.bottom;
                 if (!firstTarget) {
                     firstTarget = target;
-                    valid = valid && SUCCEEDED(target->CreateSolidColorBrush(
-                        D2D1::ColorF(D2D1::ColorF::White), &brush));
+                    gfx::Brush* created = nullptr;
+                    valid = valid && target->CreateSolidColorBrush(gfx::MakeColor(1.0f, 1.0f, 1.0f, 1.0f), &created);
+                    brush.reset(created);
                 }
-                valid = valid && firstTarget.Get() == target;
-                if (brush) target->FillRectangle(D2D1::RectF(0, 0, width, height), brush.Get());
+                valid = valid && firstTarget == target;
+                if (brush) target->FillRectangle(gfx::MakeRect(0.0f, 0.0f, width, height), brush.get());
                 ++draws;
                 return true;
             });

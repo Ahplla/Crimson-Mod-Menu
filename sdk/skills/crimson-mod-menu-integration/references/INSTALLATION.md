@@ -28,7 +28,7 @@ The probe compiles the integration templates and loads a synthetic CrimsonModMen
 
 ## Verifying drawing and native host imports
 
-The offline probe checks that the unified C++ header can carry a draw list through a registered layer. It exercises shorter version 1 tables, missing drawing functions, synchronous command submission and layer removal. It does not render a game frame.
+The offline probe checks that the unified C++ header can carry a draw list through a registered layer. It exercises shorter version 1 tables, missing drawing and measurement functions, synchronous command submission and layer removal. It does not render a game frame.
 
 To check a local host binary for Direct2D, DirectWrite and DIB imports, pass NativeHostBinary from a Visual Studio developer shell.
 

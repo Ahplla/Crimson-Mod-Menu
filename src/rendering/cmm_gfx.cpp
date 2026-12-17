@@ -27,10 +27,9 @@ Rect Intersect(const Rect& left, const Rect& right) {
 }
 
 constexpr float kPi = 3.14159265358979323846f;
-// 路径图元的点数上限：三角化是 O(n²)，超过上限的路径按丢弃处理而不是卡住一帧。
-// Point cap for path primitives: triangulation is O(n²), so a path beyond the cap is dropped instead of stalling a
-// frame.
-constexpr unsigned kMaxSurfacePathPoints = 1024u;
+// 路径图元的点数上限与批次共用同一个常量，因此宿主路径不会在批次之前被悄悄截断。
+// The path point cap is the batch's own constant, so a host path is never silently cut before the batch sees it.
+constexpr unsigned kMaxSurfacePathPoints = rendering::GpuDrawBatch::MaxPathPoints;
 
 // 变换后的矩形角点，顺序为左上、右上、右下、左下。
 // Transformed rectangle corners in the order top-left, top-right, bottom-right, bottom-left.
@@ -219,6 +218,10 @@ Rect Surface::TransformRect(const Rect& rect) const {
 void Surface::Emit(const Rect& rect, const Color& color, float kind, float stroke, float radius, const Rect* clip) {
     if (!batch_) return;
     if (clip && clip->Empty()) return;
+    // 公共命令路径：图形先按公共类型发射，表达不了的情况在这里计缺口并落到下面的私有发射。
+    // Public route: the shape goes out as a public kind first, and anything the command set cannot express is
+    // counted here and lands on the private emitter below.
+    if (publicRoute_ && RouteShape(rect, color, kind, stroke, radius, clip)) return;
     // 含旋转的变换无法用轴对齐包围框描述，改走三角形的真实角点；其余情况保持原来的记录。
     // A rotating transform cannot be described by an axis-aligned box, so the real corners go out as triangles;
     // every other case records what it recorded before.
@@ -277,6 +280,10 @@ void Surface::FillPath(const Point* points, unsigned count, Brush* brush) {
     if (!batch_ || !brush || !points || count < 3 || count > kMaxSurfacePathPoints) return;
     const Rect* clip = Clips();
     if (clip && clip->Empty()) return;
+    // 公共命令路径：点集先变换到设备空间，再由公共路径命令走同一套三角化。
+    // Public route: the point list is transformed into device space and the public path command runs the same
+    // triangulation.
+    if (publicRoute_ && RoutePath(points, count, brush->GetColor(), 0.0f, false, true)) return;
     // 先变换再三角化：旋转、缩放后的路径按设备坐标一角一角地铺开。
     // Transform first, triangulate second, so a rotated or scaled path lays out corner by corner in device space.
     std::vector<Point> device(count);
@@ -288,6 +295,10 @@ void Surface::DrawPath(const Point* points, unsigned count, Brush* brush, float 
     if (!batch_ || !brush || !points || count < 2 || count > kMaxSurfacePathPoints) return;
     const Rect* clip = Clips();
     if (clip && clip->Empty()) return;
+    // 公共命令路径：描边路径走公共折线描边；闭合折线没有公共参数，计缺口后回退。
+    // Public route: a stroke path goes out as the public polyline stroke; a closed polyline has no public parameter,
+    // so it counts a gap and falls back.
+    if (publicRoute_ && RoutePath(points, count, brush->GetColor(), stroke, closed, false)) return;
     std::vector<Point> device(count);
     for (unsigned i = 0; i < count; ++i) device[i] = transform_.Apply(points[i].x, points[i].y);
     batch_->StrokePath(device.data(), count, Pack(brush->GetColor(), opacity_), stroke, closed, clip);
@@ -298,8 +309,307 @@ bool Surface::Submit(const CrimsonDrawCommand* commands, unsigned count) {
     return batch_->Append(commands, count);
 }
 
+// 公共命令路径的兼容开关；原子量让诊断线程也能读取而不影响帧线程。
+// The compatibility switch for the public route; an atomic lets a diagnostic thread read it without disturbing the
+// frame thread.
+std::atomic<bool> g_publicRouteEnabled{true};
+
+void Surface::SetPublicRouteEnabled(bool enabled) noexcept {
+    g_publicRouteEnabled.store(enabled, std::memory_order_relaxed);
+}
+
+bool Surface::PublicRouteEnabled() noexcept {
+    return g_publicRouteEnabled.load(std::memory_order_relaxed);
+}
+
+// 公共命令路径的开关与统计。页面自行持有统计对象，逐帧从零开始，因此每帧的数字只描述这一页。
+// The public route switch and its counters. A page owns the counter object and starts from zero every frame, so the
+// numbers describe that page alone.
+void Surface::BeginPublicRoute(PublicRouteStats* stats) {
+    if (publicRoute_ || !PublicRouteEnabled()) return;
+    publicRoute_ = true;
+    routeStats_ = stats ? stats : &localRouteStats_;
+    *routeStats_ = PublicRouteStats{};
+}
+
+void Surface::EndPublicRoute() {
+    publicRoute_ = false;
+    routeStats_ = nullptr;
+}
+
+const PublicRouteStats& Surface::RouteStats() const noexcept {
+    return routeStats_ ? *routeStats_ : emptyRouteStats_;
+}
+
+PublicRouteScope::PublicRouteScope(Surface* surface, PublicRouteStats* stats) : surface_(surface) {
+    if (surface_) surface_->BeginPublicRoute(stats);
+}
+
+PublicRouteScope::~PublicRouteScope() {
+    if (surface_) surface_->EndPublicRoute();
+}
+
+void Surface::CountGap(unsigned PublicRouteStats::*counter) {
+    if (!routeStats_) return;
+    ++routeStats_->gaps;
+    ++(routeStats_->*counter);
+}
+
+// 公共命令路径的图形发射：类型、描边与圆角按公共枚举一一对应，得到与私有 Shape 相同的实例。
+// 表达不了的情况在此计数并返回假，由调用方回退，外观因此不变。
+// Shape emission on the public route: the kind, stroke and radius map one for one onto the public enum and produce
+// the instance the private Shape call would. Anything the command set cannot express is counted here and reported as
+// false so the caller falls back, which leaves the look untouched.
+bool Surface::RouteShape(const Rect& rect, const Color& color, float kind, float stroke, float radius,
+                         const Rect* clip) {
+    // 空裁剪与空矩形在私有路径上本来就不发射，这里既不发命令也不算缺口。
+    // An empty clip or an empty rectangle emits nothing on the private path, so nothing is sent here and no gap is
+    // counted either.
+    if (clip && clip->Empty()) return true;
+    // 旋转变换要靠三角形与展平后的路径表达，公共命令没有等价图元。
+    // A rotated transform needs triangles and flattened paths, which no public command expresses.
+    if (rendering::HasRotation(transform_)) {
+        CountGap(&PublicRouteStats::gapShape);
+        return false;
+    }
+    const auto bounds = TransformRect(rect);
+    if (bounds.Empty()) return true;
+    CrimsonDrawCommand command{};
+    command.left = bounds.left;
+    command.top = bounds.top;
+    command.right = bounds.right;
+    command.bottom = bounds.bottom;
+    command.color = Pack(color, opacity_);
+    if (kind >= 0.5f) {
+        // 椭圆按包围框描述，填充与描边分成两个类型。
+        // An ellipse is described by its box, with separate fill and stroke types.
+        if (stroke > 0.0f) {
+            command.kind = CRIMSON_DRAW_ELLIPSE;
+            command.stroke_width = stroke;
+        } else {
+            command.kind = CRIMSON_DRAW_FILL_ELLIPSE;
+        }
+    } else if (radius > 0.0f) {
+        // 公共命令把圆角半径限制到半宽半高，私有路径原样下发；超过上限时两者记录不同，回退保持原样。
+        // The command clamps the radius to half the shorter side while the private path sends it unchanged, so a
+        // radius above that bound records a different value and falls back to keep the original look.
+        if (radius > 0.5f * (std::min)(bounds.Width(), bounds.Height())) {
+            CountGap(&PublicRouteStats::gapShape);
+            return false;
+        }
+        command.kind = stroke > 0.0f ? CRIMSON_DRAW_ROUNDED_RECT : CRIMSON_DRAW_FILL_ROUNDED_RECT;
+        command.stroke_width = stroke > 0.0f ? stroke : 0.0f;
+        command.radius = radius;
+    } else if (stroke > 0.0f) {
+        command.kind = CRIMSON_DRAW_RECT;
+        command.stroke_width = stroke;
+    } else {
+        command.kind = CRIMSON_DRAW_FILL_RECT;
+    }
+    if (routeStats_) {
+        ++routeStats_->commands;
+        ++routeStats_->shapes;
+    }
+    Submit(&command, 1);
+    return true;
+}
+
+// 直线两端点已经过变换，公共命令用同样的两点作包围框，与私有 Shape 记录完全一致。
+// The endpoints are already transformed and the command reuses them as its box, recording exactly what the private
+// Shape call records.
+bool Surface::RouteLine(const Point& a, const Point& b, const Color& color, float stroke) {
+    // 公共命令把零描边折算成一像素，私有路径原样下发，两者只在正描边下一致。
+    // The command turns a zero stroke into one pixel while the private path sends it unchanged, so only a positive
+    // stroke matches.
+    if (stroke <= 0.0f) {
+        CountGap(&PublicRouteStats::gapShape);
+        return false;
+    }
+    CrimsonDrawCommand command{};
+    command.kind = CRIMSON_DRAW_LINE;
+    command.left = a.x;
+    command.top = a.y;
+    command.right = b.x;
+    command.bottom = b.y;
+    command.stroke_width = stroke;
+    command.color = Pack(color, opacity_);
+    if (routeStats_) {
+        ++routeStats_->commands;
+        ++routeStats_->shapes;
+    }
+    Submit(&command, 1);
+    return true;
+}
+
+// 双色渐变：私有路径与公共命令都落到同一个 Gradient 发射器，实例逐字节相同。
+// Two-stop gradient: the private path and the public command both reach the same Gradient emitter, so the instance
+// is byte for byte the same.
+bool Surface::RouteGradient(const Rect& rect, const Color& start, const Color& end, bool vertical) {
+    const auto bounds = TransformRect(rect);
+    if (bounds.Empty()) return true;
+    CrimsonDrawCommand command{};
+    command.kind = CRIMSON_DRAW_FILL_RECT_GRADIENT;
+    command.left = bounds.left;
+    command.top = bounds.top;
+    command.right = bounds.right;
+    command.bottom = bounds.bottom;
+    command.color = Pack(start, opacity_);
+    command.color_secondary = Pack(end, opacity_);
+    command.gradient_vertical = vertical ? 1.0f : 0.0f;
+    if (routeStats_) {
+        ++routeStats_->commands;
+        ++routeStats_->shapes;
+    }
+    Submit(&command, 1);
+    return true;
+}
+
+// 矩形填充按画刷种类分流：纯色走图形发射，渐变按停靠点逐段发射，位图画刷没有公共表达。
+// A rectangle fill branches on the brush: a solid colour takes the shape emitter, a gradient emits one span per stop
+// pair, and a bitmap brush has no public expression.
+bool Surface::RouteFillRectangle(const Rect& rect, Brush* brush) {
+    if (brush->GetBitmap()) {
+        // 位图画刷按画刷变换平铺，公共命令只有整张像素，没有常驻身份、源矩形与乘算色。
+        // A bitmap brush tiles through its transform while the public command carries whole pixels with no resident
+        // identity, source rectangle or multiply tint.
+        CountGap(&PublicRouteStats::gapBitmap);
+        return false;
+    }
+    if (!brush->IsGradient()) return RouteShape(rect, brush->GetColor(), 0.0f, 0.0f, 0.0f, Clips());
+    const auto& stops = brush->Stops();
+    // 少于两个停靠点的渐变画刷等价于起点到终点色的线性渐变。
+    // A gradient brush with fewer than two stops equals the two-stop span from its start colour to its end colour.
+    if (stops.size() < 2) return RouteGradient(rect, brush->GetColor(), brush->EndColor(), brush->Vertical());
+    // 多段渐变：与私有路径一样逐段线性插值，每段一条公共渐变命令。
+    // A multi-stop gradient interpolates span by span like the private path, one public gradient command per span.
+    const auto bounds = TransformRect(rect);
+    const bool vertical = brush->Vertical();
+    const float span = vertical ? bounds.Height() : bounds.Width();
+    for (std::size_t i = 0; i + 1 < stops.size(); ++i) {
+        const float t0 = std::clamp(stops[i].offset, 0.0f, 1.0f);
+        const float t1 = std::clamp(stops[i + 1].offset, 0.0f, 1.0f);
+        if (t1 <= t0 || span <= 0.0f) continue;
+        Rect part = bounds;
+        if (vertical) {
+            part.top = bounds.top + span * t0;
+            part.bottom = bounds.top + span * t1;
+        } else {
+            part.left = bounds.left + span * t0;
+            part.right = bounds.left + span * t1;
+        }
+        if (part.Empty()) continue;
+        CrimsonDrawCommand command{};
+        command.kind = CRIMSON_DRAW_FILL_RECT_GRADIENT;
+        command.left = part.left;
+        command.top = part.top;
+        command.right = part.right;
+        command.bottom = part.bottom;
+        command.color = Pack(stops[i].color, opacity_);
+        command.color_secondary = Pack(stops[i + 1].color, opacity_);
+        command.gradient_vertical = vertical ? 1.0f : 0.0f;
+        if (routeStats_) {
+            ++routeStats_->commands;
+            ++routeStats_->shapes;
+        }
+        Submit(&command, 1);
+    }
+    return true;
+}
+
+// 路径：点集先按当前变换落到设备空间，再交给公共路径命令，与私有发射走同一个三角化与描边展开。
+// 闭合折线、负描边、相邻重复点与首尾闭合点都由公共命令自行处理成别的记录，因此这些情况回退。
+// Paths: the point list is transformed into device space and handed to the public path command, which takes the same
+// triangulation and stroke expansion as the private emitter. A closed polyline, a negative stroke, adjacent
+// duplicate points and a repeated closing point all record something different in the command path, so they fall
+// back.
+bool Surface::RoutePath(const Point* points, unsigned count, const Color& color, float stroke, bool closed,
+                        bool fill) {
+    if (closed) {
+        CountGap(&PublicRouteStats::gapShape);
+        return false;
+    }
+    if (stroke < 0.0f) {
+        CountGap(&PublicRouteStats::gapShape);
+        return false;
+    }
+    std::vector<CrimsonPathPoint> device(count);
+    float left = 0.0f, top = 0.0f, right = 0.0f, bottom = 0.0f;
+    for (unsigned i = 0; i < count; ++i) {
+        const Point point = transform_.Apply(points[i].x, points[i].y);
+        if (!std::isfinite(point.x) || !std::isfinite(point.y)) {
+            CountGap(&PublicRouteStats::gapShape);
+            return false;
+        }
+        device[i] = {point.x, point.y};
+        if (i == 0) {
+            left = right = point.x;
+            top = bottom = point.y;
+        } else {
+            // 公共路径命令会丢掉相邻重复点，重复点因此改变实例列表。
+            // The public path command drops adjacent duplicates, so a repeated point changes the instance list.
+            if (device[i - 1].x == point.x && device[i - 1].y == point.y) {
+                CountGap(&PublicRouteStats::gapShape);
+                return false;
+            }
+            left = (std::min)(left, point.x);
+            top = (std::min)(top, point.y);
+            right = (std::max)(right, point.x);
+            bottom = (std::max)(bottom, point.y);
+        }
+    }
+    // 填充路径自动闭合，首尾重复点在公共命令里被去掉，私有路径则多出零长度边。
+    // A fill closes implicitly and the command drops a repeated closing point, while the private path adds a
+    // zero-length edge.
+    if (fill && count > 1 && device[0].x == device[count - 1].x && device[0].y == device[count - 1].y) {
+        CountGap(&PublicRouteStats::gapShape);
+        return false;
+    }
+    CrimsonDrawCommand command{};
+    command.kind = fill ? CRIMSON_DRAW_PATH_FILL : CRIMSON_DRAW_PATH_STROKE;
+    command.left = left;
+    command.top = top;
+    command.right = right;
+    command.bottom = bottom;
+    command.stroke_width = fill ? 0.0f : stroke;
+    command.color = Pack(color, opacity_);
+    command.path_points = device.data();
+    command.path_point_count = count;
+    if (routeStats_) {
+        ++routeStats_->commands;
+        ++routeStats_->shapes;
+    }
+    Submit(&command, 1);
+    return true;
+}
+
+// 裁剪栈：公共命令里的裁剪状态与私有 clips_ 栈同步压入弹出，因此回退绘制与公共命令看到同一个裁剪框。
+// The clip stack: the public clip state is pushed and popped together with the private clips_ stack, so a fallback
+// draw and the public commands see the same box.
+void Surface::RoutePushClip(const Rect& rect) {
+    const auto bounds = TransformRect(rect);
+    CrimsonDrawCommand command{};
+    command.kind = CRIMSON_DRAW_STATE_CLIP;
+    command.left = bounds.left;
+    command.top = bounds.top;
+    command.right = bounds.right;
+    command.bottom = bounds.bottom;
+    if (routeStats_) ++routeStats_->clips;
+    Submit(&command, 1);
+}
+
+void Surface::RoutePopClip() {
+    CrimsonDrawCommand command{};
+    command.kind = CRIMSON_DRAW_STATE_POP;
+    if (routeStats_) ++routeStats_->clips;
+    Submit(&command, 1);
+}
+
 void Surface::FillRectangle(const Rect& rect, Brush* brush) {
     if (!brush) return;
+    // 公共命令路径：纯色、渐变与位图画刷分别按公共能力分流，位图画刷计缺口后回退。
+    // Public route: solid colours, gradients and bitmap brushes branch on what the command set offers, and a bitmap
+    // brush counts a gap before falling back.
+    if (publicRoute_ && RouteFillRectangle(rect, brush)) return;
     if (brush->GetBitmap()) {
         FillRectangleBitmap(rect, brush);
         return;
@@ -369,11 +679,17 @@ void Surface::DrawLine(const Point& from, const Point& to, Brush* brush, float s
     if (!brush || !batch_) return;
     const Point a = transform_.Apply(from.x, from.y);
     const Point b = transform_.Apply(to.x, to.y);
+    // 公共命令路径：两端点已落在设备空间，公共直线命令用同样的两点作包围框。
+    // Public route: the endpoints already sit in device space and the public line command reuses them as its box.
+    if (publicRoute_ && RouteLine(a, b, brush->GetColor(), stroke)) return;
     batch_->Shape({a.x, a.y, b.x, b.y}, Pack(brush->GetColor(), opacity_), 2.0f, stroke, 0.0f, Clips());
 }
 
 void Surface::FillGradient(const Rect& rect, const Color& start, const Color& end, bool vertical) {
     if (!batch_) return;
+    // 公共命令路径：双色矩形渐变与公共渐变命令落到同一个发射器。
+    // Public route: a two-stop rectangle gradient reaches the same emitter as the public gradient command.
+    if (publicRoute_ && RouteGradient(rect, start, end, vertical)) return;
     const auto bounds = TransformRect(rect);
     if (bounds.Empty()) return;
     batch_->Gradient(bounds.left, bounds.top, bounds.right, bounds.bottom,
@@ -393,11 +709,25 @@ void Surface::DrawBitmap(Bitmap* bitmap, const Rect& destination, const Rect& so
 
 void Surface::FillBitmap(Bitmap* bitmap, const Rect& destination, const Rect& source, const Color& tint) {
     if (!batch_ || !bitmap) return;
+    // 公共命令路径：位图缺口 —— 公共命令只能按整张像素上传，没有常驻图身份、源矩形与乘算色，
+    // 因此这一笔按私有路径原样发射，外观看不出差别。
+    // Public route: a bitmap gap — the public command uploads whole pixels with no resident identity, source
+    // rectangle or multiply tint, so this draw takes the private path unchanged and looks exactly the same.
+    if (publicRoute_) CountGap(&PublicRouteStats::gapBitmap);
     if (!batch_->AddUiBitmap(bitmap->GetId(), bitmap->Pixels().data(), bitmap->GetWidth(), bitmap->GetHeight(),
                              bitmap->Stride(), bitmap->GetRevision())) return;
+    const Rect clip = Clips() ? *Clips() : Rect{0.0f, 0.0f, float(width_), float(height_)};
+    if (rendering::HasRotation(transform_)) {
+        // 旋转的位图按真实四个角发射，每角自带 uv：贴图内容与未旋转时一致，只是摆放精确。
+        // The same branch covers shear and non-uniform scale, so rotated images and quad mapping both come here.
+        Point corners[4];
+        TransformedCorners(transform_, destination, corners);
+        batch_->UiQuadCorners(bitmap->GetId(), corners[0], corners[1], corners[2], corners[3], source,
+                              Pack(tint, opacity_), clip);
+        return;
+    }
     const auto bounds = TransformRect(destination);
     if (bounds.Empty()) return;
-    const Rect clip = Clips() ? *Clips() : Rect{0.0f, 0.0f, float(width_), float(height_)};
     batch_->UiQuad(bitmap->GetId(), bounds.left, bounds.top, bounds.right, bounds.bottom, source,
                    Pack(tint, opacity_), clip);
 }
@@ -428,6 +758,11 @@ void Surface::DrawText(std::wstring_view text, TextFormat* format, const Rect& b
 
 void Surface::DrawTextLayout(const Point& origin, TextLayoutView* layout, Brush* brush, int decoration) {
     if (!batch_ || !layout || !brush) return;
+    // 公共命令路径：文字缺口 —— 公共文字命令自己按行排版，与宿主的排版器不是同一套结果，
+    // 因此文字继续按私有排版发射，外观看不出差别。
+    // Public route: a text gap — a public text command lays lines out itself, which is not the host layout's result,
+    // so text keeps the private emitter and looks exactly the same.
+    if (publicRoute_) CountGap(&PublicRouteStats::gapText);
     const auto color = Pack(brush->GetColor(), opacity_);
     const Rect clip = Clips() ? *Clips() : Rect{0.0f, 0.0f, float(width_), float(height_)};
     // 文字按逻辑坐标排版，绘制时按当前变换的缩放在设备像素栅格化。
@@ -438,11 +773,16 @@ void Surface::DrawTextLayout(const Point& origin, TextLayoutView* layout, Brush*
 }
 
 void Surface::PushAxisAlignedClip(const Rect& rect) {
+    // 公共命令路径：裁剪同时压入公共裁剪状态，回退绘制与公共命令因此看到同一个裁剪框。
+    // Public route: the clip also pushes the public clip state, so a fallback draw and the public commands see the
+    // same box.
+    if (publicRoute_) RoutePushClip(rect);
     const Rect bounds = TransformRect(rect);
     clips_.push_back(clips_.empty() ? bounds : Intersect(clips_.back(), bounds));
 }
 
 void Surface::PopAxisAlignedClip() {
+    if (publicRoute_) RoutePopClip();
     if (!clips_.empty()) clips_.pop_back();
 }
 

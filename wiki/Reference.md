@@ -1,6 +1,6 @@
 # API Index
 
-On Windows x64, the current v1 table is 1064 bytes and contains api_version, struct_size, and 132 function slots. The original 200 byte prefix remains supported. [Versions](Versions.md#compatible-table-prefixes) lists the appended members and their size boundaries. Return values of int generally use 1 for success and 0 for an unsuccessful request. State queries, text sizes, handles, and bitmasks have the specific meanings listed here.
+On Windows x64, the current v1 table is 1072 bytes and contains api_version, struct_size, and 133 function slots. The original 200 byte prefix remains supported. [Versions](Versions.md#compatible-table-prefixes) lists the appended members and their size boundaries. Return values of int generally use 1 for success and 0 for an unsuccessful request. State queries, text sizes, handles, and bitmasks have the specific meanings listed here.
 
 ## Function table
 
@@ -140,6 +140,7 @@ On Windows x64, the current v1 table is 1064 bytes and contains api_version, str
 Use CRIMSON_API_HAS to check an operation against the returned table size before calling it. [Versions](Versions.md) explains shorter version 1 tables and ownership.
 
 The Toast operations accept CrimsonToastStyle values CRIMSON_TOAST_SHORT (0), CRIMSON_TOAST_PANEL (1) and CRIMSON_TOAST_EVENT (2). EVENT follows the game's live event notification, with an optional gold title, an optional subtitle and a white body; Toasts carry no icon. All three styles share CrimsonToast, configurable display timing and the same function table. See [Toasts](Toasts.md) for placement, limits and lifecycle rules.
+| measure_text | int | const char* utf8, const wchar_t* wide, const CrimsonDrawTextParams* params, float max_width, float max_height, CrimsonTextMetrics* out | Measures text with host layout. [Text measurement](Fonts.md#measuring-text) |
 
 ## Entry points
 

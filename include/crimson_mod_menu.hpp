@@ -730,7 +730,39 @@ public:
 //     batch.Path({24, 80}).LineTo({80, 62}).CubicTo({120, 40}, {180, 96}, {252, 58}).Stroke(color, 2.0f);
 class PathBuilder {
 public:
-    PathBuilder(DrawList& list, Point start) : list_(&list) { points_.push_back({start.x, start.y}); }
+    PathBuilder(DrawList& list, Point start) : list_(&list) { MoveTo(start); }
+
+    // 开始新的单轮廓路径。此前的点不会再参与下一次提交。
+    // Start a new single-contour path. Previous points are discarded from the next submission.
+    PathBuilder& MoveTo(Point start) {
+        points_.clear();
+        overflowed_ = false;
+        Append(start);
+        return *this;
+    }
+
+    // 用弧度描述圆弧，连接当前点与圆弧起点。
+    // Append a circular arc in radians, connecting the current point to its start.
+    PathBuilder& ArcTo(Point center, float radius, float start, float end, unsigned segments = 24) {
+        if (!std::isfinite(radius) || radius <= 0 || !std::isfinite(start) || !std::isfinite(end) ||
+            !std::isfinite(end - start)) {
+            overflowed_ = true;
+            return *this;
+        }
+        segments = std::clamp(segments, 1u, 128u);
+        for (unsigned i = 0; i <= segments; ++i) {
+            const float angle = std::lerp(start, end, float(i) / float(segments));
+            Append({center.x + radius * std::cos(angle), center.y + radius * std::sin(angle)});
+        }
+        return *this;
+    }
+
+    PathBuilder& BezierTo(Point control, Point to, unsigned segments = 16) {
+        return QuadraticTo(control, to, segments);
+    }
+    PathBuilder& BezierTo(Point first, Point second, Point to, unsigned segments = 16) {
+        return CubicTo(first, second, to, segments);
+    }
     // 追加一段直线到新端点。
     // Append a straight segment to a new endpoint.
     PathBuilder& LineTo(Point to) {

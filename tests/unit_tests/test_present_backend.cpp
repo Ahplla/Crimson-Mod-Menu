@@ -88,17 +88,18 @@ int VerifyRoutePixels(ID3D12Device* device, ID3D12CommandQueue* queue, IDXGISwap
 
     struct Segment { int left, right, y; };
     for (const Segment route : { Segment{21, 43, 24}, Segment{-9, 8, 17}, Segment{0, 3, 0} }) {
-        auto frame = backend.RenderAndSubmit(chain, queue, module, [](ID2D1RenderTarget* rt, float, float) {
-            rt->Clear(D2D1::ColorF(D2D1::ColorF::Black));
+        auto frame = backend.RenderAndSubmit(chain, queue, module, [](cmm::gfx::Surface* rt, float, float) {
+            rt->Clear(cmm::gfx::MakeColor(0,0,0,1));
             return true;
         });
         BACKEND_EXPECT(frame.submitted);
-        frame = backend.RenderAndSubmit(chain, queue, module, [route](ID2D1RenderTarget* rt, float, float) {
-            rt->Clear(D2D1::ColorF(0, 0, 0, 0));
-            ComPtr<ID2D1SolidColorBrush> brush;
-            if (FAILED(rt->CreateSolidColorBrush(D2D1::ColorF(D2D1::ColorF::White), &brush))) return false;
-            rt->FillRectangle(D2D1::RectF(static_cast<float>(route.left), static_cast<float>(route.y),
-                static_cast<float>(route.right), static_cast<float>(route.y + 1)), brush.Get());
+        frame = backend.RenderAndSubmit(chain, queue, module, [route](cmm::gfx::Surface* rt, float, float) {
+            rt->Clear(cmm::gfx::MakeColor(0,0,0,0));
+            cmm::gfx::Brush* raw = nullptr;
+            if (!rt->CreateSolidColorBrush(cmm::gfx::MakeColor(1,1,1,1), &raw)) return false;
+            cmm::gfx::BrushHolder brush(raw);
+            rt->FillRectangle(cmm::gfx::MakeRect(static_cast<float>(route.left), static_cast<float>(route.y),
+                static_cast<float>(route.right), static_cast<float>(route.y + 1)), brush.get());
             return true;
         });
         BACKEND_EXPECT(frame.submitted);
@@ -173,18 +174,13 @@ int TestPresentBackendBackBufferLifetime() {
     }
 
     int drawCount = 0;
-    const cmm::hook::PresentRenderCallback draw = [&drawCount](ID2D1RenderTarget* target, float, float) {
+    const cmm::hook::PresentRenderCallback draw = [&drawCount](cmm::gfx::Surface* target, float, float) {
         ++drawCount;
-        const auto factory = cmm::OverlayRenderer::Instance().GetDWriteFactory();
-        ComPtr<IDWriteTextFormat> format;
-        ComPtr<ID2D1SolidColorBrush> brush;
-        if (!factory || FAILED(factory->CreateTextFormat(
-                L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL,
-                DWRITE_FONT_STRETCH_NORMAL, 12.0f, L"en-us", &format)) ||
-            FAILED(target->CreateSolidColorBrush(D2D1::ColorF(D2D1::ColorF::White), &brush)))
-            return false;
-        target->Clear(D2D1::ColorF(0.2f, 0.4f, 0.6f, 0.5f));
-        target->DrawText(L"Menu", 4, format.Get(), D2D1::RectF(0, 0, 64, 48), brush.Get());
+        target->Clear(cmm::gfx::MakeColor(0.2f, 0.4f, 0.6f, 0.5f));
+        cmm::gfx::Brush* raw = nullptr;
+        if (!target->CreateSolidColorBrush(cmm::gfx::MakeColor(1,1,1,1), &raw)) return false;
+        cmm::gfx::BrushHolder brush(raw);
+        target->FillRectangle(cmm::gfx::MakeRect(8, 8, 36, 20), brush.get());
         return true;
     };
     const HMODULE self = GetModuleHandleW(nullptr);
@@ -227,8 +223,8 @@ int TestPresentBackendBackBufferLifetime() {
     }
     BACKEND_EXPECT(WaitQueueIdle(device.Get(), queue.Get()));
 
-    // 同尺寸重绑必须沿用已建立的 GPU D2D 链：不重建独立 D3D11 设备，也不重新解码整套图集。
-    // A same-size rebind must keep the existing GPU D2D chain: the standalone D3D11 device is not recreated and the atlas set is not decoded again.
+    // 同尺寸重绑后仍可绘制并呈现。
+    // A same-size rebind can draw and present again.
     BACKEND_EXPECT(backend.TryReleaseGpuResourcesWithoutWait());
     queue->AddRef();
     BACKEND_EXPECT(backend.BindD3D12(chain.Get(), queue.Get(), DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, false));
@@ -274,16 +270,10 @@ int TestPresentBackendBackBufferLifetime() {
     if (FAILED(recreateHr)) std::fprintf(stderr, "recreate hr=0x%08X\n", static_cast<unsigned>(recreateHr));
     BACKEND_EXPECT(SUCCEEDED(recreateHr) && recreated);
 
-    // GPU 初始化失败后，软件路径仍能提交。
-    // A failed GPU target setup must leave the software upload path usable.
-    cmm::hook::PresentBackend fallback;
+    BACKEND_EXPECT(backend.TryReleaseGpuResourcesWithoutWait());
     queue->AddRef();
-    BACKEND_EXPECT(fallback.BindD3D12(recreated.Get(), queue.Get(), DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, false));
-    BACKEND_EXPECT(fallback.SimulateFailedGpuInit());
-    const auto unavailable = fallback.RenderAndSubmit(recreated.Get(), queue.Get(), self, draw);
-    BACKEND_EXPECT(!unavailable.submitted && unavailable.keepOpen && !unavailable.swapChainChanged);
-    BACKEND_EXPECT(WaitQueueIdle(device.Get(), queue.Get()));
-    fallback.ReleaseAll();
+    BACKEND_EXPECT(backend.BindD3D12(recreated.Get(), queue.Get(), DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, false));
+    BACKEND_EXPECT(backend.RenderAndSubmit(recreated.Get(), queue.Get(), self, draw).submitted);
 
     BACKEND_EXPECT(WaitQueueIdle(device.Get(), queue.Get()));
     backend.ReleaseAll();

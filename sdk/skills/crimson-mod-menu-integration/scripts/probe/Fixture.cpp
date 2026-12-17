@@ -73,6 +73,14 @@ Api MakeTable() {
     api.draw_editor = Stub(api.draw_editor);
     api.get_font_info = Stub(api.get_font_info);
     api.set_draw_layer = &SetDrawLayer;
+    api.measure_text = +[](const char* utf8, const wchar_t* wide, const CrimsonDrawTextParams*,
+                           float, float, CrimsonTextMetrics* metrics) -> int {
+        if ((utf8 != nullptr) == (wide != nullptr) || !metrics || metrics->struct_size < sizeof(*metrics)) return 0;
+        metrics->width = 48;
+        metrics->height = 18;
+        metrics->line_count = 1;
+        return 1;
+    };
     api.draw_text_editor = Stub(api.draw_text_editor);
     api.get_text_editor_text = Stub(api.get_text_editor_text);
     api.set_text_editor_text = Stub(api.set_text_editor_text);
@@ -261,6 +269,8 @@ extern "C" int CrimsonModMenu_GetApi(uint32_t version, void* out,
     case FixtureMode::Prefix1032: provided = offsetof(CrimsonModMenuApiV1, submit_draw_commands); break;
     case FixtureMode::Prefix1040: provided = offsetof(CrimsonModMenuApiV1, draw_editor); break;
     case FixtureMode::Prefix1048: provided = offsetof(CrimsonModMenuApiV1, get_font_info); break;
+    case FixtureMode::Prefix1064: provided = offsetof(CrimsonModMenuApiV1, measure_text); break;
+    case FixtureMode::NullMeasureText: api.measure_text = nullptr; break;
     case FixtureMode::Prefix1056: provided = offsetof(CrimsonModMenuApiV1, set_draw_layer); break;
     case FixtureMode::NullSubmitDrawCommands: api.submit_draw_commands = nullptr; break;
     case FixtureMode::NullDrawEditor: api.draw_editor = nullptr; break;

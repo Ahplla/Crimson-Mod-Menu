@@ -30,6 +30,8 @@
 namespace {
 
 using Microsoft::WRL::ComPtr;
+using cmm::gfx::Bitmap;
+using cmm::gfx::BitmapHolder;
 using cmm::gfx::Brush;
 using cmm::gfx::BrushHolder;
 using cmm::gfx::Color;
@@ -117,6 +119,11 @@ struct Sample {
     unsigned x;
     unsigned y;
     bool want;
+    // 位图用例的通道判据（BGRA 下标，-1 表示不判通道）：用来钉住旋转后采样到贴图的哪一半。
+    // Channel criterion for bitmap cases (BGRA index, -1 disables it): it pins which half of the sprite a rotated
+    // quad sampled.
+    int channel = -1;
+    bool channelHigh = true;
 };
 
 // 覆盖率断言：被覆盖处要求接近实心（>=200），空白处要求接近透明（<=24）。
@@ -130,7 +137,16 @@ bool Verify(const char* name, const std::vector<std::uint8_t>& pixels, std::init
         const auto* pixel = SubmitTarget::At(pixels, sample.x, sample.y);
         const bool covered = pixel[3] >= 200;
         const bool empty = pixel[3] <= 24;
-        if ((sample.want && !covered) || (!sample.want && !empty)) {
+        bool channelOk = true;
+        if (sample.want && sample.channel >= 0) {
+            const int value = pixel[sample.channel];
+            channelOk = sample.channelHigh ? value >= 200 : value <= 40;
+            if (!channelOk)
+                std::fprintf(stderr, "[FAIL] TestPathDraw %s: (%u,%u) channel %d is %d, wanted %s high/low\n",
+                             name, sample.x, sample.y, sample.channel, value,
+                             sample.channelHigh ? "high" : "low");
+        }
+        if ((sample.want && !covered) || (!sample.want && !empty) || !channelOk) {
             std::fprintf(stderr,
                 "[FAIL] TestPathDraw %s: sampled (%u,%u), wanted %s, got bgra=%u,%u,%u,%u\n",
                 name, sample.x, sample.y, sample.want ? "covered" : "empty",
@@ -149,7 +165,7 @@ BrushHolder White(Surface& surface) {
 
 } // namespace
 
-// 路径绘制的四条像素断言：凹多边形填充、圆头连接描边、旋转矩形与裁剪。
+// 路径绘制的像素断言：凹多边形填充、圆头连接描边、旋转矩形、裁剪与旋转位图。
 // The four pixel assertions of path drawing: concave fill, round-joined stroke, rotated rectangle and clipping.
 int TestPathDraw() {
     SubmitTarget gpu;
@@ -247,6 +263,55 @@ int TestPathDraw() {
              {40, 12, false},   // 裁剪外：路径仍然覆盖这里
              {12, 40, false},   // 裁剪外：路径仍然覆盖这里
              {40, 40, false}}));
+    }
+
+    // 5. 旋转位图：贴图按真实四个角发射，每角自带 uv，因此内容与方向都随旋转正确。
+    // 位图为 8×8，左半红右半绿；45° 旋转后左半落在左上、右半落在右下，
+    // 而包围框方案会把贴图摊成轴对齐方块，并把菱形之外的包围框角落也涂上颜色。
+    // 5. Rotated bitmap: the sprite goes out with its four real corners and a uv per corner, so both its content and
+    // its orientation follow the rotation. The bitmap is 8x8 with a red left half and a green right half; after a
+    // 45-degree rotation the red half lands up-left and the green half down-right, while a bounding-box draw would
+    // smear the sprite into an axis-aligned square and also paint the diamond's bounding-box corners.
+    {
+        std::vector<std::uint8_t> texels(std::size_t(8) * 8 * 4, 0);
+        for (unsigned y = 0; y < 8; ++y) {
+            for (unsigned x = 0; x < 8; ++x) {
+                auto* texel = texels.data() + (std::size_t(y) * 8 + x) * 4;
+                // 预乘 BGRA：左半红 (0,0,255,255)，右半绿 (0,255,0,255)。
+                // Premultiplied BGRA: the left half is red (0,0,255,255) and the right half green (0,255,0,255).
+                if (x < 4) texel[2] = 255; else texel[1] = 255;
+                texel[3] = 255;
+            }
+        }
+        Bitmap* rawBitmap = nullptr;
+        CMM_EXPECT(record.surface.CreateBitmapFromPixels(texels.data(), 8, 8, 8 * 4, &rawBitmap));
+        BitmapHolder bitmap(rawBitmap);
+        record.Begin();
+        record.surface.SetTransform(Matrix::Translation(32.0f, 32.0f) * Matrix::Rotation(45.0f) *
+            Matrix::Translation(-10.0f, -10.0f));
+        record.surface.DrawBitmap(bitmap.get(), cmm::gfx::MakeRect(0.0f, 0.0f, 20.0f, 20.0f));
+        record.surface.SetTransform(Matrix::Identity());
+        // 旋转位图仍是一个界面位图实例，但携带真实 UV 基底：两条 20px 边旋转 45° 后各 14.142px。
+        // A rotated bitmap stays one UI bitmap instance and now carries the real UV basis: two 20px edges rotated by
+        // 45 degrees, so 14.142px each.
+        CMM_EXPECT(record.Instances().size() == 1);
+        const auto& sprite = record.Instances()[0];
+        CMM_EXPECT(cmm::test::Near(sprite.params[0], 6.0f));
+        CMM_EXPECT(cmm::test::Near(sprite.uvBasis[0], 14.142f));
+        CMM_EXPECT(cmm::test::Near(sprite.uvBasis[1], 14.142f));
+        CMM_EXPECT(cmm::test::Near(sprite.uvBasis[2], -14.142f));
+        CMM_EXPECT(cmm::test::Near(sprite.uvBasis[3], 14.142f));
+        // 采样点沿 TL→BR 对角线：左上取到红半（R 高、G 低），右下取到绿半；菱形之外与包围框角落都为空。
+        // Samples along the TL-to-BR diagonal: the up-left pixel reads the red half, the down-right pixel the green
+        // half, and both the outside of the diamond and its bounding-box corner stay empty.
+        std::vector<std::uint8_t> pixels;
+        CMM_EXPECT(gpu.Run(record.batch, pixels));
+        CMM_EXPECT(Verify("rotated sprite", pixels, {{27, 27, true, 2, true},
+                                                     {27, 27, true, 1, false},
+                                                     {36, 36, true, 1, true},
+                                                     {36, 36, true, 2, false},
+                                                     {44, 44, false},
+                                                     {20, 20, false}}));
     }
 
     // 5. 同一份点集在两次提交中稳定：第二次渲染必须与第一次逐字节相同。

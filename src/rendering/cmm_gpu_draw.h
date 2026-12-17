@@ -13,6 +13,30 @@
 
 namespace cmm::rendering {
 
+// 混合模式：作为绘制参数随实例携带，落在实例参数块里唯一空闲的第四个 float，
+// 因此实例布局不变。模式在录制期随实例分组，提交时每种连续模式一次绘制调用。
+// Blend mode: carried as a drawing parameter on each instance in the parameter block's only unused fourth
+// float, so the instance layout does not change. The mode groups instances while recording and each
+// continuous stretch of equal mode costs one draw call at submission.
+enum class BlendMode : std::uint32_t {
+    Normal = 0,   // 预乘 src over dst，既有默认行为
+                  // Premultiplied source over destination, the existing default
+    Multiply,     // 正片叠底，用于贴图着色
+                  // Multiply, for tinting artwork
+    Screen,       // 滤色，用于提亮
+                  // Screen, for lightening
+    Add,          // 加色，用于发光
+                  // Add, for glow
+    DstOut,       // 目标保留源未覆盖的部分，用于挖孔
+                  // Destination keeps what the source does not cover, for cut-outs
+    DstIn,        // 目标乘以源 alpha，用于模板
+                  // Destination times source alpha, for stencils
+    SrcIn,        // 源乘以目标 alpha，用于在模板内绘制
+                  // Source times destination alpha, for drawing inside a stencil
+    Count
+};
+constexpr unsigned kBlendModeCount = static_cast<unsigned>(BlendMode::Count);
+
 // CPU 批次在提交期间复制模组数据。GPU 用实例带生成两个三角形。
 // The CPU batch copies mod data during submission. The GPU generates two triangles per instance.
 class GpuDrawBatch {
@@ -24,6 +48,10 @@ public:
     static constexpr unsigned UiAtlasWidth = 2048;
     static constexpr unsigned UiAtlasHeight = 2048;
     static constexpr unsigned MaxInstances = 131072;
+    // 内部路径点数上限：批次与绘制目标共用这一个数，高于 ABI 的 CRIMSON_DRAW_MAX_PATH_POINTS(1024)。
+    // The internal path point cap, shared by the batch and the drawing target, above the ABI's
+    // CRIMSON_DRAW_MAX_PATH_POINTS (1024).
+    static constexpr unsigned MaxPathPoints = 4096;
 
     struct Instance {
         float bounds[4];
@@ -31,10 +59,21 @@ public:
         float params[4];
         float texture[4];
         float clip[4];
+        // 旋转位图的 UV 基底：xy 为左上角出发的第一条边向量，zw 为第二条边向量，原点取 bounds 的左上角。
+        // 全零表示未旋转，着色器据此继续走原来的轴对齐矩形路径，因此轴对齐位图逐像素不变。
+        // UV basis for a rotated bitmap: xy holds the first edge vector from the top-left corner, zw the second,
+        // with the origin in bounds.xy. All zero means unrotated, and the shader keeps the original axis-aligned
+        // rectangle path, so axis-aligned bitmaps stay pixel-identical.
+        float uvBasis[4];
     };
 
     void Begin(NativeFont* font);
     bool Append(const CrimsonDrawCommand* commands, std::uint32_t count);
+    // 当前绘制参数的混合模式：此后发射的每个实例都把它写进 params[3]，直到再次改变。
+    // Blend mode of the current drawing parameters: every instance emitted afterwards carries it in params[3]
+    // until it changes again.
+    void SetBlendMode(BlendMode mode) noexcept { blend_ = mode; }
+    BlendMode CurrentBlendMode() const noexcept { return blend_; }
     // 双色线性渐变矩形：vertical 为真时沿垂直方向插值，供渐隐线与底部渐隐带使用。
     // Two-stop linear gradient rectangle; vertical selects the gradient axis, used by fade lines and the bottom fade band.
     bool Gradient(float left, float top, float right, float bottom,
@@ -98,6 +137,13 @@ public:
     // tint multiplies before compositing.
     bool UiQuad(std::uint64_t id, float left, float top, float right, float bottom,
                 const Rect& source, CrimsonColorRGBA tint, const Rect& clip);
+    // 旋转后的界面位图：四个角按真实位置给出（左上、右上、右下、左下），uv 由角点插值，
+    // 贴图块与 UiQuad 完全相同；任意平行四边形都成立，旋转图片与四边形映射因此共用同一条路径。
+    // A rotated UI bitmap: the four corners arrive in their real places (top-left, top-right, bottom-right,
+    // bottom-left) with the uv interpolated from them and the same atlas block as UiQuad. Any parallelogram works,
+    // so rotated images and quad mapping share one path.
+    bool UiQuadCorners(std::uint64_t id, const Point& topLeft, const Point& topRight, const Point& bottomRight,
+                       const Point& bottomLeft, const Rect& source, CrimsonColorRGBA tint, const Rect& clip);
     const std::vector<std::uint8_t>& UiAtlas() const noexcept { return uiAtlas_; }
     // 界面图集内容版本；上传端只在版本变化时重传。
     // Revision of the UI atlas contents; the upload path only re-sends on change.
@@ -136,6 +182,9 @@ private:
     std::unordered_map<std::uint64_t, CachedGlyph> glyphs_;
     std::vector<PositionedGlyph> shaped_;
     std::vector<Instance> instances_;
+    // 当前混合模式，随每个实例写进 params[3]。
+    // The current blend mode, written into params[3] of every instance.
+    BlendMode blend_ = BlendMode::Normal;
     std::vector<std::uint8_t> atlas_;
     unsigned glyphX_ = 0, glyphY_ = 0, glyphRowHeight_ = 0;
     unsigned imageX_ = 0, imageY_ = AtlasHeight, imageRowHeight_ = 0;
@@ -147,6 +196,13 @@ private:
     std::uint64_t uiRevision_ = 0;
     bool allocatingImage_ = false;
     bool acceptedAll_ = true;
+    // 裁剪状态栈：按压入顺序相交，弹出时恢复；Begin 清空，跨 Append 调用保留，因此一次提交可以分成几段。
+    // The clip state stack: boxes intersect in push order and restore on pop. Begin clears it and Append keeps it
+    // across calls, so one submission may be split into several.
+    std::vector<Rect> clipStates_;
+    // 给新追加的实例盖当前裁剪框；已有自身裁剪框的实例取两者的交集。
+    // Stamp the active clip box onto the instances appended from first, intersecting any clip an instance already has.
+    void ApplyClipState(std::size_t first);
 };
 
 // D3D11 共享相同的三角形、图集与着色器。调用方拥有独立的上下文状态。
@@ -174,7 +230,10 @@ private:
     Microsoft::WRL::ComPtr<ID3D11Texture2D> uiAtlas_;
     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> uiAtlasSrv_;
     Microsoft::WRL::ComPtr<ID3D11SamplerState> sampler_;
-    Microsoft::WRL::ComPtr<ID3D11BlendState> blend_;
+    // 每种混合模式一个状态对象：固定功能混合不能逐实例切换，因此按实例分组切换状态。
+    // One state object per blend mode: fixed-function blending cannot change per instance, so the state is
+    // switched per group of instances.
+    Microsoft::WRL::ComPtr<ID3D11BlendState> blends_[kBlendModeCount];
     Microsoft::WRL::ComPtr<ID3D11RasterizerState> raster_;
     std::uint64_t uploadedGlyphRevision_ = 0;
     unsigned uploadedGlyphRows_ = 0;
@@ -188,7 +247,7 @@ public:
     bool Initialize(ID3D12Device* device, DXGI_FORMAT format, unsigned slots);
     bool Record(ID3D12GraphicsCommandList* list, unsigned slot, D3D12_CPU_DESCRIPTOR_HANDLE target,
                 unsigned width, unsigned height, const GpuDrawBatch& batch, float sdrWhiteNits = 0.f);
-    bool Ready() const noexcept { return pipeline_ != nullptr; }
+    bool Ready() const noexcept { return blendPipelines_[0] != nullptr; }
 
 private:
     struct Frame {
@@ -205,7 +264,10 @@ private:
     bool EnsureUiAtlas(ID3D12GraphicsCommandList* list, const GpuDrawBatch& batch);
     Microsoft::WRL::ComPtr<ID3D12Device> device_;
     Microsoft::WRL::ComPtr<ID3D12RootSignature> root_;
-    Microsoft::WRL::ComPtr<ID3D12PipelineState> pipeline_;
+    // 每种混合模式一条管线：管线状态不可变，模式变化只能换管线，因此七条常驻。
+    // One pipeline per blend mode: pipeline states are immutable and a mode change can only swap pipelines,
+    // so seven of them stay resident.
+    Microsoft::WRL::ComPtr<ID3D12PipelineState> blendPipelines_[kBlendModeCount];
     Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> descriptors_;
     unsigned descriptorSize_ = 0;
     Microsoft::WRL::ComPtr<ID3D12Resource> uiAtlas_;

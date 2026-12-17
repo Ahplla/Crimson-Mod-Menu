@@ -83,6 +83,9 @@ public:
     friend struct BindingStepTestAccess;
     friend struct NativeClickEffectTestAccess;
     friend struct ControlRefinementTestAccess;
+    // 公共命令路径测试读取本帧布局
+    // The public route test reads this frame's layout
+    friend struct PublicPageRouteTestAccess;
     friend struct ModHomepageTestAccess;
     friend struct VisibleItemsTestAccess;
     friend struct ModEnablerTestAccess;

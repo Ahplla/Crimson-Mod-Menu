@@ -164,7 +164,8 @@ int wmain(int argc, wchar_t** argv) {
         std::tuple{1032u, FixtureMode::Prefix1032, FixtureMode::NullSubmitDrawCommands},
         std::tuple{1040u, FixtureMode::Prefix1040, FixtureMode::NullDrawEditor},
         std::tuple{1048u, FixtureMode::Prefix1048, FixtureMode::NullGetFontInfo},
-        std::tuple{1056u, FixtureMode::Prefix1056, FixtureMode::NullSetDrawLayer}}) {
+        std::tuple{1056u, FixtureMode::Prefix1056, FixtureMode::NullSetDrawLayer},
+        std::tuple{1064u, FixtureMode::Prefix1064, FixtureMode::NullMeasureText}}) {
         const auto [size, prefix, malformed] = tail;
         if (sizeof(api) <= size) continue;
         set_mode(prefix);
@@ -184,10 +185,15 @@ int wmain(int argc, wchar_t** argv) {
     Require(drawTest.client.Connect(fixture));
     crimson::DrawList unavailable;
     unavailable.Line({0,0}, {1,1}, {{255,255,255,255},1});
+    CrimsonTextMetrics metrics{};
+    metrics.struct_size = sizeof(metrics);
     Require(!drawTest.client.Submit(unavailable));
+    Require(!drawTest.client.MeasureText("Probe", nullptr, 0, 0, &metrics));
     set_mode(FixtureMode::Full);
     Require(drawTest.client.Connect(fixture));
     Require(!drawTest.client.Submit(unavailable));
+    Require(drawTest.client.MeasureText(L"Probe", nullptr, 0, 0, &metrics));
+    Require(metrics.width == 48 && metrics.height == 18 && metrics.line_count == 1);
 
     SaveRequest request;
     IniToggle settings(false, RecordSave, &request);

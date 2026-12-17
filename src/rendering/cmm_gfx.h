@@ -221,6 +221,48 @@ private:
     rendering::TextLayout layout_{};
 };
 
+// 公共命令路径的覆盖统计：一个页面切换到公共命令后，宿主可以逐项报告发出了多少命令、
+// 有多少次绘制因为公共命令表达不了而回退到私有发射，缺口按原因分类。
+// Coverage counters for the public command route: once a page switches to public commands the host reports how many
+// commands went out and how many draws fell back to the private emitter because no public command expresses them,
+// with the gaps split by cause.
+struct PublicRouteStats {
+    // 已发出的公共命令总数与其中的图形、渐变与路径条数。
+    // Total public commands emitted and how many of them were shapes, gradients or paths.
+    unsigned commands = 0;
+    unsigned shapes = 0;
+    // 裁剪压入与弹出条数。
+    // Clip pushes and pops.
+    unsigned clips = 0;
+    // 回退总数。
+    // Total fallback count.
+    unsigned gaps = 0;
+    // 位图缺口：公共命令没有常驻图身份、源矩形与乘算色，单个位图绘制无法表达。
+    // Bitmap gaps: the command set has no resident image identity, source rectangle or multiply tint, so one bitmap
+    // draw is not expressible.
+    unsigned gapBitmap = 0;
+    // 文字缺口：公共文字命令自带按行排版，与宿主的排版器不是同一套结果。
+    // Text gaps: a public text command lays lines out itself, which is not the host layout's result.
+    unsigned gapText = 0;
+    // 图形缺口：描边宽度为零、圆角超过半宽半高、闭合折线与旋转变换。
+    // Shape gaps: a zero stroke width, a radius above half the shorter side, a closed polyline and a rotated
+    // transform.
+    unsigned gapShape = 0;
+};
+
+// 公共命令路径的作用域：构造时打开，析构时恢复上一层状态，因此一个页面可以单独切换而不影响其他页面。
+// Scope for the public command route: construction opens it and destruction restores the previous state, so one page
+// switches without touching the others.
+struct PublicRouteScope {
+    explicit PublicRouteScope(Surface* surface, PublicRouteStats* stats = nullptr);
+    ~PublicRouteScope();
+    PublicRouteScope(const PublicRouteScope&) = delete;
+    PublicRouteScope& operator=(const PublicRouteScope&) = delete;
+
+private:
+    Surface* surface_ = nullptr;
+};
+
 // 绘制目标：把界面绘制折算成 GPU 实例，保持一次绘制调用。
 // The drawing target folds UI drawing into GPU instances so the frame stays one draw call.
 class Surface {
@@ -287,6 +329,24 @@ public:
     // test can drive both paths against one batch. The result is the batch's accepted flag, as Append returns it.
     bool Submit(const CrimsonDrawCommand* commands, unsigned count);
 
+    // 公共命令路径：打开后本绘制目标的绘制调用改为发出公共命令，与模组走同一条提交入口与同一份实例列表。
+    // 表达不了的调用按缺口计数并回退到私有发射，因此外观不变；统计由调用方持有，便于逐页核对覆盖范围。
+    // Public command route: while it is open this drawing target emits public commands instead of private instances,
+    // taking the same submission entry and the same instance list a mod uses. A call the command set cannot express
+    // is counted as a gap and falls back to the private emitter, so the look never changes; the caller owns the
+    // counters and can check coverage page by page.
+    void BeginPublicRoute(PublicRouteStats* stats = nullptr);
+    void EndPublicRoute();
+    bool PublicRouteActive() const noexcept { return publicRoute_; }
+    // 兼容开关：关掉后即使页面要求公共命令路径也按私有发射记录，出问题时一次调用即可退回旧记录方式。
+    // Compatibility switch: turning it off records through the private emitter even when a page asks for the public
+    // route, so a problem reverts the recording style with one call.
+    static void SetPublicRouteEnabled(bool enabled) noexcept;
+    static bool PublicRouteEnabled() noexcept;
+    // 当前统计；未打开公共命令路径时返回全零的静态对象。
+    // The active counters, or a zeroed static object while the public route is closed.
+    const PublicRouteStats& RouteStats() const noexcept;
+
     void DrawBitmap(Bitmap* bitmap, const Rect& destination, float opacity = 1.0f);
     void DrawBitmap(Bitmap* bitmap, const Rect& destination, const Rect& source, float opacity = 1.0f);
     // 以画刷色乘算位图；对应 Direct2D 的不透明遮罩着色用法。
@@ -333,6 +393,22 @@ private:
                      const Rect* clip);
     void FillRectangleBitmap(const Rect& rect, Brush* brush);
 
+    // 公共命令路径的发射器：返回真表示这次调用已经由公共命令表达（或按空几何跳过），
+    // 返回假表示命令集表达不了，调用方回退到私有发射，缺口已在此计数。
+    // Emitters for the public command route: a true result means the call was expressed by public commands (or
+    // skipped because the geometry is empty), and a false result means the command set cannot express it, so the
+    // caller falls back to the private emitter with the gap already counted.
+    bool RouteShape(const Rect& rect, const Color& color, float kind, float stroke, float radius, const Rect* clip);
+    bool RouteLine(const Point& a, const Point& b, const Color& color, float stroke);
+    bool RouteFillRectangle(const Rect& rect, Brush* brush);
+    bool RouteGradient(const Rect& rect, const Color& start, const Color& end, bool vertical);
+    bool RoutePath(const Point* points, unsigned count, const Color& color, float stroke, bool closed, bool fill);
+    // 状态命令：裁剪栈就是公共命令里的裁剪状态，弹栈时恢复上一层。
+    // State commands: the clip stack is the public clip state and popping restores the previous level.
+    void RoutePushClip(const Rect& rect);
+    void RoutePopClip();
+    void CountGap(unsigned PublicRouteStats::*counter);
+
     rendering::GpuDrawBatch* batch_ = nullptr;
     rendering::FontStack* fonts_ = nullptr;
     unsigned width_ = 0;
@@ -342,6 +418,12 @@ private:
     std::vector<Rect> clips_;
     std::vector<float> layers_;
     float opacity_ = 1.0f;
+    // 公共命令路径开关与统计；统计对象由调用方持有，缺省落在绘制目标自己身上。
+    // Public route switch and counters; the caller owns the counter object and it defaults to the target's own.
+    bool publicRoute_ = false;
+    PublicRouteStats* routeStats_ = nullptr;
+    PublicRouteStats localRouteStats_{};
+    PublicRouteStats emptyRouteStats_{};
 };
 
 // 通过引用计数持有画刷，等价于既有的 ComPtr 用法。

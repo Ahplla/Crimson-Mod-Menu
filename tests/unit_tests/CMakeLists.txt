@@ -50,9 +50,11 @@ add_executable(cmm_unit_tests
     test_chart_control.cpp
     test_text_layout.cpp
     test_gfx_surface.cpp
-    test_path_draw.cpp
-    test_api_gfx_parity.cpp
     cmm_headless_render.cpp
+    test_headless_render.cpp
+    test_path_draw.cpp
+    test_public_page_route.cpp
+    test_api_gfx_parity.cpp
     test_diagnostics.cpp
     test_thread_dump.cpp
     test_support_package.cpp
