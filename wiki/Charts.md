@@ -10,7 +10,7 @@ When the host supports charts, it draws the chart in place of the description. C
 
 ## Independent plots in one row
 
-Set CRIMSON_CHART_SPLIT_SERIES to give each of up to four series its own plot, label, latest value and automatic range. With both bounds automatic, each line or area panel adds padding around its visible samples and rounds its limits outward using steps of 1, 2 or 5 times a power of ten. For fixed point formats, the smallest step matches the displayed precision. Read the labels on each panel when comparing changes. Explicit bounds apply to every panel. The chart kind and number format are shared. Existing charts retain a shared plot by default. Keep using the same zero based series indices when pushing samples.
+Set CRIMSON_CHART_SPLIT_SERIES to give each of up to four series its own plot, label, latest value and automatic range. With both bounds automatic, each line or area panel adds padding around its visible samples and rounds its limits outward using steps of 1, 2 or 5 times a power of ten. For fixed point formats, the smallest step matches the displayed precision. Read the labels on each panel when comparing changes. Explicit bounds apply to every panel. The chart kind and number format are shared. Existing charts retain a shared plot by default. Keep using the same zero based series indices when pushing samples. The flag reads the same in every tier, so the snippet below shows it once; for the full three-tier set_item_chart call, see [configuring and replacing charts](#configuring--replacing-charts).
 
 ```cpp
 bool SetPanels(crimson::Mod& mod, const CrimsonChartSeries (&series)[4]) {

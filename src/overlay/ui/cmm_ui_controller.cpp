@@ -33,6 +33,15 @@ const UiTheme& UiController::SharedTheme() noexcept {
 }
 
 namespace {
+// 图集目录与滚动条几何目前仍是旧矩形结构，而绘制与命中已统一到 gfx::Rect；
+// 二者字段语义完全相同，这里统一折算一次，待两个头文件迁移后该助手可直接删除。
+// The sprite catalog and the scroll bar still describe geometry with the legacy rect struct while drawing
+// and hit testing are unified on gfx::Rect. The fields mean the same thing, so fold them here; the helper
+// can be deleted once both headers migrate.
+inline gfx::Rect AsGfxRect(const auto& rect) noexcept {
+    return gfx::MakeRect(rect.left, rect.top, rect.right, rect.bottom);
+}
+
 OverlayAction ShortcutDefaultAction(std::uint32_t code, bool pad) {
     if (pad) {
         switch (code) {
@@ -1906,9 +1915,9 @@ void UiController::ProcessTextEditInput(const ViewportMetrics& vp, const std::ve
 
     auto& scroll = m_model.EditScroll();
     if (mouse.leftReleased || !mouse.leftDown) scroll.dragging = false;
-    if (mouse.leftClicked && PointInRect(mouse.x, mouse.y, scroll.track)) {
+    if (mouse.leftClicked && PointInRect(mouse.x, mouse.y, AsGfxRect(scroll.track))) {
         const float position = scroll.vertical ? mouse.y : mouse.x;
-        const bool onThumb = PointInRect(mouse.x, mouse.y, scroll.thumb);
+        const bool onThumb = PointInRect(mouse.x, mouse.y, AsGfxRect(scroll.thumb));
         scroll.dragOffset = onThumb ? position - (scroll.vertical ? scroll.thumb.top : scroll.thumb.left)
                                   : (scroll.vertical ? scroll.thumb.bottom - scroll.thumb.top : scroll.thumb.right - scroll.thumb.left) * 0.5f;
         scroll.dragging = mouse.leftDown;
@@ -1916,7 +1925,7 @@ void UiController::ProcessTextEditInput(const ViewportMetrics& vp, const std::ve
         return;
     }
     if (scroll.dragging) { scroll.Drag(scroll.vertical ? mouse.y : mouse.x); return; }
-    if (mouse.wheelDelta != 0 && PointInRect(mouse.x, mouse.y, scroll.viewport)) {
+    if (mouse.wheelDelta != 0 && PointInRect(mouse.x, mouse.y, AsGfxRect(scroll.viewport))) {
         UINT lines = 3;
         SystemParametersInfoW(SPI_GETWHEELSCROLLLINES, 0, &lines, 0);
         const float amount = lines == WHEEL_PAGESCROLL ? scroll.viewport.bottom - scroll.viewport.top : static_cast<float>(lines) * m_theme.FormatValueLeft()->GetFontSize();
@@ -3298,30 +3307,30 @@ void UiController::ComputeLayout(const ViewportMetrics& vp, InputDevice dev, con
             const auto& row = m_model.rows[m_model.selectedRowIndex];
             switch (row.kind) {
                 case RowKind::ReorderItem:
-                    m_model.keyguides.push_back({ lrSp.atlas, lrSp.rect, lblReorder, OverlayAction::None, {} });
+                    m_model.keyguides.push_back({ lrSp.atlas, AsGfxRect(lrSp.rect), lblReorder, OverlayAction::None, {} });
                     m_model.keyguides.push_back({ kSel.first, kSel.second, lblToggle, OverlayAction::Activate, {} });
                     break;
                 case RowKind::Toggle:
                 case RowKind::Dropdown:
-                    m_model.keyguides.push_back({ lrSp.atlas, lrSp.rect, lblAdjust, OverlayAction::None, {} });
+                    m_model.keyguides.push_back({ lrSp.atlas, AsGfxRect(lrSp.rect), lblAdjust, OverlayAction::None, {} });
                     if (row.item.HasOptionPicker())
                         m_model.keyguides.push_back({ kSel.first, kSel.second, lblSelect, OverlayAction::Activate, {} });
                     break;
                 case RowKind::Slider:
                 case RowKind::ColorChannel:
-                    m_model.keyguides.push_back({ lrSp.atlas, lrSp.rect, lblAdjust, OverlayAction::None, {} });
+                    m_model.keyguides.push_back({ lrSp.atlas, AsGfxRect(lrSp.rect), lblAdjust, OverlayAction::None, {} });
                     break;
                 case RowKind::Number:
-                    m_model.keyguides.push_back({ lrSp.atlas, lrSp.rect, lblAdjust, OverlayAction::None, {} });
+                    m_model.keyguides.push_back({ lrSp.atlas, AsGfxRect(lrSp.rect), lblAdjust, OverlayAction::None, {} });
                     m_model.keyguides.push_back({ kSel.first, kSel.second, lblEdit, OverlayAction::Activate, {} });
                     break;
                 case RowKind::RangeSlider:
-                    m_model.keyguides.push_back({ lrSp.atlas, lrSp.rect, lblAdjust, OverlayAction::None, {} });
+                    m_model.keyguides.push_back({ lrSp.atlas, AsGfxRect(lrSp.rect), lblAdjust, OverlayAction::None, {} });
                     m_model.keyguides.push_back({ kSel.first, kSel.second, lblSwitch, OverlayAction::Activate, {} });
                     break;
                 case RowKind::Date:
                 case RowKind::Time:
-                    m_model.keyguides.push_back({ lrSp.atlas, lrSp.rect, lblAdjust, OverlayAction::None, {} });
+                    m_model.keyguides.push_back({ lrSp.atlas, AsGfxRect(lrSp.rect), lblAdjust, OverlayAction::None, {} });
                     m_model.keyguides.push_back({ kSel.first, kSel.second, lblSelect, OverlayAction::Activate, {} });
                     break;
                 case RowKind::Section:

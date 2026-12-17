@@ -330,7 +330,7 @@ void RenderRowBackground(const RenderContext& ctx, const DisplayRow& row, bool f
             hoverBrush->SetTransform(prevTransform);
         } else {
             const gfx::Rect tiledRect = gfx::MakeRect(hRect.left, hRect.top + bgOffsetY, hRect.right, hRect.bottom + bgOffsetY);
-            ctx.dc->PushAxisAlignedClip(hRect, true);
+            ctx.dc->PushAxisAlignedClip(hRect);
             assets.DrawTiled(ctx.dc, SpriteId::Pattern_Diagonal01Alpha, tiledRect, hAlpha);
             ctx.dc->PopAxisAlignedClip();
         }
@@ -408,7 +408,7 @@ void DrawUnifiedTextField(const RenderContext& ctx,
     if (!editFmt) return;
     auto colorBrush = [&](CrimsonColorRGBA c) { return ctx.theme->BrushByColor(gfx::MakeColor(c.r / 255.0f, c.g / 255.0f, c.b / 255.0f, c.a / 255.0f)); };
 
-    ctx.dc->PushAxisAlignedClip(textRect, true);
+    ctx.dc->PushAxisAlignedClip(textRect);
 
     const std::size_t caretByte = std::min(caretByteRaw, buffer.size());
     const std::size_t selAnchor = std::min(selAnchorRaw, buffer.size());
@@ -597,8 +597,7 @@ void RenderEditBox(const RenderContext& ctx, std::size_t index, const DisplayRow
     gfx::TextFormat* fmt = ctx.theme->FormatValue();
     if (!fmt) return;
 
-    ctx.dc->PushAxisAlignedClip(gfx::MakeRect(ebLeft - 2.0f, ebTop, ebRight + 2.0f, ebBottom),
-                                true);
+    ctx.dc->PushAxisAlignedClip(gfx::MakeRect(ebLeft - 2.0f, ebTop, ebRight + 2.0f, ebBottom));
 
     if (!editing || multilinePreview) {
         std::string valUtf8 = FormatItemValueText(row.item);
@@ -1569,7 +1568,7 @@ void RenderSettingList(const RenderContext& ctx) {
     const auto& vp = ctx.viewport;
     const gfx::Rect clip = gfx::MakeRect(Layout::kListLeft - 8.0f, vp.ListTop(),
                                          Layout::kListLeft + Layout::kListWidth + 20.0f, vp.ListTop() + ctx.model->visibleListHeight);
-    ctx.dc->PushAxisAlignedClip(clip, false);
+    ctx.dc->PushAxisAlignedClip(clip);
 
     for (std::size_t i = 0; i < ctx.model->rows.size(); ++i) {
         const auto& row = ctx.model->rows[i];
@@ -2224,7 +2223,9 @@ void RenderKnowledgePanel(const RenderContext& ctx, const ModalActionBar& bar,
     // [GameHTML] knowledgepanel2.html:417-423：装饰线、水墨底、图片按 DOM 顺序由下往上绘制。
     // [GameHTML] knowledgepanel2.html:417-423: deco lines, ink plate and image draw bottom up in DOM order.
     const auto drawMaterial = [&](gfx::Bitmap* material, const gfx::Rect& dest) {
-        if (material) dc->DrawBitmap(material, dest, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR);
+        // 材质位图按目标矩形原样铺开，绘制目标不再区分采样模式。
+        // Material bitmaps stretch to the destination rect; the drawing target has no sampling mode anymore.
+        if (material) dc->DrawBitmap(material, dest, 1.0f);
     };
     if (layout.hasImage) {
         const float columnLeft = layout.panel.left + kKnowledgePanelPaddingLeft;
@@ -2266,9 +2267,8 @@ void RenderKnowledgePanel(const RenderContext& ctx, const ModalActionBar& bar,
         const float width = layout.image.right - layout.image.left;
         // 源矩形必须用位图像素坐标，否则会被裁剪到边界并采样到同一个角点像素。
         // The source rectangle must be in bitmap pixel space, otherwise it is clamped and samples one corner pixel.
-        const D2D1_SIZE_U pixels = image->GetPixelSize();
-        const float pixelWidth = static_cast<float>(pixels.width);
-        const float pixelHeight = static_cast<float>(pixels.height);
+        const float pixelWidth = static_cast<float>(image->GetWidth());
+        const float pixelHeight = static_cast<float>(image->GetHeight());
         const float fade = std::min(kKnowledgeImageFade, height * 0.5f);
         const float rows = std::max(1.0f, std::floor(fade));
         const float rowHeight = fade / rows;
@@ -2277,7 +2277,7 @@ void RenderKnowledgePanel(const RenderContext& ctx, const ModalActionBar& bar,
             const gfx::Rect source{0.0f, sourceTop, pixelWidth, sourceBottom};
             dc->DrawBitmap(image,
                 gfx::MakeRect(layout.image.left, destinationTop, layout.image.left + width, destinationBottom),
-                alpha, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, &source);
+                source, alpha);
         };
         for (float row = 0.0f; row < rows; row += 1.0f) {
             const float alpha = (row + 0.5f) / rows;
@@ -2467,7 +2467,7 @@ void RenderVirtualKeyboard(const RenderContext& ctx) {
             const bool needsClip = key.kind == VirtualKeyKind::InputMethod || key.kind == VirtualKeyKind::Candidate;
             if (key.kind == VirtualKeyKind::InputMethod) { textBounds.left += 10; textBounds.right -= 10; format = ctx.theme->FormatKeyguide(); }
             if (key.kind == VirtualKeyKind::Candidate) { textBounds.left += 8; textBounds.right -= 8; format = ctx.theme->FormatValue(); }
-            if (needsClip) ctx.dc->PushAxisAlignedClip(key.bounds, false);
+            if (needsClip) ctx.dc->PushAxisAlignedClip(key.bounds);
             ctx.theme->DrawTextShadowed(ctx.dc, key.label, format, textBounds, keyText);
             if (needsClip) ctx.dc->PopAxisAlignedClip();
         } else {
@@ -2554,7 +2554,7 @@ void RenderImeCandidatePopup(const RenderContext& ctx) {
         top = std::max(24.0f, ctx.model->imeCaretDesignY - candH - 8.0f);
     const gfx::Rect box{std::floor(left), std::floor(top), std::floor(left) + hitWidth, std::floor(top) + candH};
     ctx.dc->FillRectangle(box, ctx.theme->EditBg());
-    ctx.dc->PushAxisAlignedClip(box, false);
+    ctx.dc->PushAxisAlignedClip(box);
     float x = box.left;
     for (std::size_t i = 0; i < items.size(); ++i) {
         const auto& item = items[i];
@@ -2732,7 +2732,7 @@ void RenderSearchBar(const RenderContext& ctx) {
     // 2. 搜索结果列表（上下键或鼠标选择，回车/点击直达跳转）
     // 2. Search results list (Up/Down or mouse select; Enter/click jumps straight to target)
     const gfx::Rect& lb = sb.listBounds;
-    ctx.dc->PushAxisAlignedClip(lb, true);
+    ctx.dc->PushAxisAlignedClip(lb);
     if (sb.results.empty()) {
         const std::wstring emptyW = Utf8ToWide(I18nManager::Instance().GetText("cmm_val_empty", "(Empty)"));
         ctx.theme->DrawTextShadowed(ctx.dc, emptyW, ctx.theme->FormatValue(), lb, ctx.theme->TextDim());
@@ -2834,7 +2834,7 @@ void RenderFileBrowserModal(const RenderContext& ctx) {
     if (fb.editingPath) {
         DrawUnifiedTextField(ctx, fb.pathTextBounds, ctx.model->Editor().text, ctx.model->Editor().caret, ctx.model->Editor().anchor, false, nullptr);
     } else {
-        ctx.dc->PushAxisAlignedClip(fb.pathTextBounds, false);
+        ctx.dc->PushAxisAlignedClip(fb.pathTextBounds);
         const auto searchLabel = Utf8ToWide(I18nManager::Instance().GetText(fb.IsDropdown() ? "cmm_key_search" : "cmm_font_search"));
         ctx.theme->DrawTextShadowed(ctx.dc, fb.UsesSearch() && fb.currentDir.empty() ? searchLabel : Utf8ToWide(fb.currentDir), ctx.theme->FormatValueLeft(), fb.pathTextBounds, ctx.theme->White());
         ctx.dc->PopAxisAlignedClip();
@@ -2845,8 +2845,7 @@ void RenderFileBrowserModal(const RenderContext& ctx) {
     // 3. 左栏主体：与主设置列表完全一致的 53px 原生行与可拖拽滚动条（y = 140..ListBottom）
     // 3. Left list body: identical 53px native rows and draggable scrollbar as main settings list (y = 140..ListBottom)
     const gfx::Rect& lb = fb.listBounds;
-    ctx.dc->PushAxisAlignedClip(gfx::MakeRect(lb.left - 8.0f, lb.top, lb.right + 20.0f, lb.bottom),
-                                false);
+    ctx.dc->PushAxisAlignedClip(gfx::MakeRect(lb.left - 8.0f, lb.top, lb.right + 20.0f, lb.bottom));
     const auto [first, end] = fb.VisibleRange();
     for (std::size_t i = first; i < end; ++i) {
         const auto bounds = fb.EntryBounds(i);
@@ -2998,7 +2997,7 @@ void RenderDriveModal(const RenderContext& ctx) {
     DrawNativeModalRibbon(ctx, panel, true);
     ctx.theme->DrawTextShadowed(ctx.dc, Utf8ToWide(I18nManager::Instance().GetText("cmm_file_drives", "Drives")),
         ctx.theme->FormatValue(), {panel.left, panel.top + 15.0f, panel.right, panel.top + 45.0f}, ctx.theme->White());
-    ctx.dc->PushAxisAlignedClip(fb.driveListBounds, false);
+    ctx.dc->PushAxisAlignedClip(fb.driveListBounds);
     for (std::size_t i = 0; i < fb.driveOptionBounds.size(); ++i) {
         const auto& r = fb.driveOptionBounds[i];
         if (r.bottom <= r.top) continue;
@@ -3048,7 +3047,7 @@ void RenderCursor(const RenderContext& ctx) {
     if ((!ctx.forceShowCursor && ctx.device != InputDevice::KeyboardMouse) || !ctx.mouseValid) return;
     const SpriteInfo cur = GetSpriteInfo(SpriteId::Cursor_Default);
     OverlayAssets::Instance().DrawAtlasRegion(
-        ctx.dc, cur.atlas, cur.rect,
+        ctx.dc, cur.atlas, AtlasSourceRect(cur),
         gfx::MakeRect(std::floor(ctx.mouseX), std::floor(ctx.mouseY),
                     std::floor(ctx.mouseX) + 32.0f, std::floor(ctx.mouseY) + 32.0f),
         1.0f);
