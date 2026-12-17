@@ -62,16 +62,18 @@ class GpuDrawBatch {
 public:
     static constexpr unsigned AtlasWidth = 2048;
     static constexpr unsigned AtlasHeight = 2048;
-    // 界面位图独立于字形图集常驻，跨帧不重传。宽度加倍到 4096（宽而矮，32MB）：实测最重页面（24 行设置页）
-    // 一个干净通行的需求为 17.23MB，2048x2048 的 16MB 每帧溢出一条登记；32MB 给出 1.86 倍余量，
-    // 每行可并排两张 1024 游戏图集，并吸收宿主长生命周期批次里跨页面的累积。4096² 的 64MB 无实测依据。
-    // UI bitmaps live in their own resident atlas so they are not re-uploaded per frame. Width doubled to
-    // 4096 (wide-but-short, 32MB): the measured heaviest page (24-row settings) needs 17.23MB in one clean
-    // pass, so 2048x2048 (16MB) overflowed one registration every frame; 32MB gives 1.86x headroom, fits two
-    // 1024 game atlases side by side per row, and absorbs cross-page accumulation in the host's long-lived
-    // batch. 4096x4096 (64MB) has no measured justification.
-    static constexpr unsigned UiAtlasWidth = 4096;
-    static constexpr unsigned UiAtlasHeight = 2048;
+    // 界面位图独立于字形图集常驻，跨帧不重传。高度加倍到 4096（2048x4096，32MB）：实测最重页面（24 行设置页）
+    // 一个干净通行的需求为 17.23MB，2048 宽时货架填充率 95%（4096 宽只有 59%，横向加宽反而更浪费行），
+    // 需要约 2500 行而 2048 行每帧溢出一条登记；4096 行给出约 1.6 倍行预算余量，并吸收宿主长生命周期
+    // 批次里跨页面的累积与动画材质持续产生的新标识。4096² 的 64MB 无实测依据。
+    // UI bitmaps live in their own resident atlas so they are not re-uploaded per frame. Height doubled to
+    // 4096 (2048x4096, 32MB): the measured heaviest page (24-row settings) needs 17.23MB in one clean pass;
+    // at 2048 width the shelf packs at 95% (widening to 4096 drops it to 59% and wastes rows), needing ~2500
+    // rows where 2048 overflowed one registration every frame; 4096 rows gives ~1.6x row-budget headroom and
+    // absorbs cross-page accumulation in the host's long-lived batch plus the fresh identities animated
+    // materials mint continuously. 4096x4096 (64MB) has no measured justification.
+    static constexpr unsigned UiAtlasWidth = 2048;
+    static constexpr unsigned UiAtlasHeight = 4096;
     static constexpr unsigned MaxInstances = 131072;
     static constexpr unsigned MaxClipPathVertices = CRIMSON_DRAW_MAX_COMMANDS * CRIMSON_DRAW_MAX_CLIP_PATH_POINTS;
     // 内部路径点数上限：批次与绘制目标共用这一个数，高于 ABI 的 CRIMSON_DRAW_MAX_PATH_POINTS(1024)。
