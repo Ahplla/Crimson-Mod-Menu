@@ -62,16 +62,14 @@ class GpuDrawBatch {
 public:
     static constexpr unsigned AtlasWidth = 2048;
     static constexpr unsigned AtlasHeight = 2048;
-    // 界面位图独立于字形图集常驻，跨帧不重传。高度加倍到 4096（2048x4096，32MB）：实测最重页面（24 行设置页）
-    // 一个干净通行的需求为 17.23MB，2048 宽时货架填充率 95%（4096 宽只有 59%，横向加宽反而更浪费行），
-    // 需要约 2500 行而 2048 行每帧溢出一条登记；4096 行给出约 1.6 倍行预算余量，并吸收宿主长生命周期
-    // 批次里跨页面的累积与动画材质持续产生的新标识。4096² 的 64MB 无实测依据。
-    // UI bitmaps live in their own resident atlas so they are not re-uploaded per frame. Height doubled to
-    // 4096 (2048x4096, 32MB): the measured heaviest page (24-row settings) needs 17.23MB in one clean pass;
-    // at 2048 width the shelf packs at 95% (widening to 4096 drops it to 59% and wastes rows), needing ~2500
-    // rows where 2048 overflowed one registration every frame; 4096 rows gives ~1.6x row-budget headroom and
-    // absorbs cross-page accumulation in the host's long-lived batch plus the fresh identities animated
-    // materials mint continuously. 4096x4096 (64MB) has no measured justification.
+    // 界面位图独立于字形图集常驻，跨帧不重传。owner 批准 2048x4096（32MB）：实测最重页面（24 行设置页）
+    // 干净通行需求 17.23MB，2048 宽货架填充率 95%（加宽到 4096 反而降到 59%），需约 2500 行，
+    // 4096 行提供约 1.6 倍余量。是否仍需 32MB 取决于整图集登记与动画辉光标识两项需求削减的结果（见会话报告）。
+    // UI bitmaps live in their own resident atlas so they are not re-uploaded per frame. Owner approved
+    // 2048x4096 (32MB): the measured heaviest page (24-row settings) needs 17.23MB in one clean pass; at
+    // 2048 width the shelf packs at 95% (widening to 4096 drops it to 59%), needing ~2500 rows, and 4096
+    // rows gives ~1.6x headroom. Whether 32MB is still needed depends on the whole-atlas registration and
+    // animated-glow identity demand reductions (see session report).
     static constexpr unsigned UiAtlasWidth = 2048;
     static constexpr unsigned UiAtlasHeight = 4096;
     static constexpr unsigned MaxInstances = 131072;

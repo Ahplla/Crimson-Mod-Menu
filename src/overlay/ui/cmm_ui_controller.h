@@ -124,14 +124,6 @@ private:
     // Resolve the focused list entry or detail-page mod URL for keyboard, gamepad and mouse actions.
     std::string CurrentModHomepageUrl(const std::string& langCode) const;
     void OpenCurrentModHomepage(const std::string& langCode);
-#ifdef CMM_UNIT_TESTS
-    // 测试替换系统启动入口，避免单元测试实际启动浏览器。
-    // Tests replace shell dispatch so unit tests never launch a real browser.
-    void (*m_openHomepageForTests)(const std::wstring&) = nullptr;
-    // 测试可替换帧时钟，用假时间验证悬停延迟与淡入。
-    // Tests may replace the frame clock to verify hover delays and fades with fake time.
-    ULONGLONG (*m_clockForTests)() = nullptr;
-#endif
     // 按视口度量与设备计算本帧布局（1920x1080 设计坐标）
     // Compute this frame's layout from the viewport metrics and device (1920x1080 design coordinates)
     void ComputeLayout(const ViewportMetrics& vp, InputDevice dev, const std::string& langCode);
@@ -330,6 +322,33 @@ private:
     void SyncHostControlsPage(const ActiveCustomPage& page, const std::string& langCode);
     bool LeaveHostControlsPage(bool closeMenu);
     float m_frameSeconds = 0;
+
+    // 布局锁（两个配置都会编译）：无守卫前缀的偏移锁定为生产配置。CMM_UNIT_TESTS 数据成员一律置于类尾，
+    // 因此带与不带该宏编译时前缀完全一致；任何把守卫成员移回类中、或改动前缀的改动都会让断言失败。
+    // Layout lock (compiled in BOTH configurations): the unguarded prefix offsets are locked to the production
+    // configuration. CMM_UNIT_TESTS data members live at the end of the class, so the prefix is identical with
+    // and without the macro; moving a guarded member back into the middle, or changing the prefix, fails these
+    // asserts. Offsets are MSVC x64 values — update them deliberately when the prefix legitimately changes.
+    static void VerifyPrefixLayoutLock() noexcept {
+        static_assert(offsetof(UiController, m_selfModule) == 560,
+            "UiController prefix layout changed: keep CMM_UNIT_TESTS members at the class end and update this lock deliberately");
+        static_assert(offsetof(UiController, m_frameSeconds) == 13384,
+            "UiController prefix layout changed: keep CMM_UNIT_TESTS members at the class end and update this lock deliberately");
+#ifdef CMM_UNIT_TESTS
+        static_assert(offsetof(UiController, m_openHomepageForTests) > offsetof(UiController, m_frameSeconds),
+            "CMM_UNIT_TESTS data members must stay at the end of UiController so both configurations share one prefix layout");
+#endif
+    }
+
+#ifdef CMM_UNIT_TESTS
+    // 测试替换系统启动入口，避免单元测试实际启动浏览器。必须留在类尾（见上方布局锁）。
+    // Tests replace shell dispatch so unit tests never launch a real browser. Must stay at the class end (see
+    // the layout lock above).
+    void (*m_openHomepageForTests)(const std::wstring&) = nullptr;
+    // 测试可替换帧时钟，用假时间验证悬停延迟与淡入。同上，必须留在类尾。
+    // Tests may replace the frame clock to verify hover delays and fades with fake time. Likewise last.
+    ULONGLONG (*m_clockForTests)() = nullptr;
+#endif
 };
 
 } // namespace cmm::ui

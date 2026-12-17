@@ -503,7 +503,7 @@ gfx::TextLayoutView* UiTheme::AcquireTextLayout(const std::wstring& text, gfx::T
     if (cacheable) {
         const LayoutKey key{text, format, width, height, align, paragraph, wrap};
 #ifdef CMM_UNIT_TESTS
-        ++cacheCounters.layoutHits;
+        ++CacheCountersForTests().layoutHits;
 #endif
         const auto found = m_layoutIndex.find(key);
         if (found != m_layoutIndex.end()) {
@@ -513,7 +513,7 @@ gfx::TextLayoutView* UiTheme::AcquireTextLayout(const std::wstring& text, gfx::T
         }
     }
 #ifdef CMM_UNIT_TESTS
-    ++cacheCounters.layoutMisses;
+    ++CacheCountersForTests().layoutMisses;
 #endif
     // 排版在绘制目标上创建，字体栈由文本样式携带。
     // The layout is created through the drawing target; the text style carries the font stack.

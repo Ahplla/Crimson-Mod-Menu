@@ -7,6 +7,7 @@
 #include "rendering/cmm_gfx.h"
 #include <windows.h>
 #include <array>
+#include <map>
 
 // 本文件：OverlayAssets 图集与精灵渲染管理器声明 —— 解码内嵌 WebP 图集、平铺块与页签辉光画刷，并提供精灵/仪表绘制接口
 // This file: declares the OverlayAssets atlas & sprite manager — decodes embedded WebP atlases, tile blocks and the tab-glow brush, and provides sprite/gauge drawing APIs.
@@ -78,12 +79,18 @@ public:
                    gfx::Brush* fillBrush, gfx::Brush* borderBrush, gfx::Brush* backBrush,
                    float rangeStart = 0.0f, bool dualThumb = false);
 
-    // 按图集枚举取位图；越界时返回 nullptr
-    // Get a bitmap by atlas enum; returns nullptr when out of range
-    gfx::Bitmap* GetAtlas(AtlasId id) const {
+    // 图集是否已解码就绪；越界或未加载返回 false
+    // Whether an atlas is decoded and ready; false when out of range or not loaded
+    bool HasAtlas(AtlasId id) const {
         const auto idx = static_cast<std::size_t>(id);
-        return idx < m_atlases.size() ? m_atlases[idx] : nullptr;
+        return idx < m_atlasLoaded.size() && m_atlasLoaded[idx];
     }
+
+    // 取图集子区域的驻留位图：按需裁剪登记，裁剪外扩 1px 使线性采样与整图驻留一致，
+    // 同时把源矩形平移到该裁剪位图空间。
+    // Resident bitmap of one atlas sub-rect: cropped and registered on demand, inflated by 1px so linear
+    // sampling matches whole-atlas residency; the source rect is translated into the crop's space.
+    gfx::Bitmap* GetAtlasCrop(gfx::Surface* dc, AtlasId atlas, const gfx::Rect& src, gfx::Rect* adjustedSrc);
 
     // 页签激活斜纹暖金画刷（tabbar.css .sub-tabbar-header-focus-bg: diagonal_01_alpha × #ffe7c4, 35px）
     // Tab-active diagonal warm-gold brush (tabbar.css .sub-tabbar-header-focus-bg: diagonal_01_alpha × #ffe7c4, 35px)
@@ -151,12 +158,13 @@ private:
     OverlayAssets() = default;
     ~OverlayAssets() { ReleaseResources(); }
 
-    // 从模块 RC 资源解码加载一张位图（内嵌素材为 WebP，直接解成预乘 BGRA）
-    // Decode and load one bitmap from a module RC resource (embedded assets are WebP, decoded straight to premultiplied BGRA)
-    gfx::Bitmap* LoadBitmapFromResource(gfx::Surface* dc, HMODULE module, int resourceId);
     // 由图集源区域创建平铺位图
     // Create a tile bitmap from an atlas source region
     gfx::Bitmap* CreateTileBitmap(gfx::Surface* dc, AtlasId atlas, const gfx::Rect& src);
+    // 按需把图集子区域裁剪成常驻位图（外扩 1px，源矩形平移到裁剪空间）
+    // Crop one atlas sub-rect into a resident bitmap on demand (inflated by 1px, source rect translated)
+    gfx::Bitmap* AtlasCropBitmap(gfx::Surface* dc, std::size_t atlasIdx, bool keyTint,
+                                 const gfx::Rect& src, gfx::Rect* adjustedSrc);
     // 由图集源区域创建染色平铺位图
     // Create a tinted tile bitmap from an atlas source region
     gfx::Bitmap* CreateTintedTileBitmap(gfx::Surface* dc, AtlasId atlas, const gfx::Rect& src, gfx::Color tint);
@@ -183,9 +191,28 @@ private:
     // oversized bitmap that could never stay resident.
     bool DrawTiledNoiseBackdrop(gfx::Surface* dc, const gfx::Rect& bounds, float opacity);
 
-    // 图集位图表（下标与 AtlasId 一一对应）
-    // Atlas bitmap table (indexed 1:1 by AtlasId)
-    std::array<gfx::Bitmap*, static_cast<std::size_t>(AtlasId::Count)> m_atlases{};
+    // 图集解码就绪标志（下标与 AtlasId 一一对应）；位图按绘制到的子区域裁剪登记，整图不再驻留。
+    // Atlas decode-ready flags (indexed 1:1 by AtlasId); bitmaps are cropped and registered per drawn
+    // sub-rect, so whole atlases no longer stay resident.
+    std::array<bool, static_cast<std::size_t>(AtlasId::Count)> m_atlasLoaded{};
+    // 子区域裁剪缓存：键为 (图集下标, 键盘图标染色, 裁剪矩形)，值为常驻位图；裁剪位图保持存活，
+    // 因此批次内的图集标识稳定，跨帧只登记一次。
+    // Sub-rect crop cache: key is (atlas index, key-icon tint, crop rect), value is the resident bitmap.
+    // Crop bitmaps stay alive, so the batch's atlas identity is stable and registers once across frames.
+    struct AtlasCropKey {
+        int atlas = 0;
+        int keyTint = 0;
+        int x = 0, y = 0, w = 0, h = 0;
+        bool operator<(const AtlasCropKey& o) const {
+            if (atlas != o.atlas) return atlas < o.atlas;
+            if (keyTint != o.keyTint) return keyTint < o.keyTint;
+            if (x != o.x) return x < o.x;
+            if (y != o.y) return y < o.y;
+            if (w != o.w) return w < o.w;
+            return h < o.h;
+        }
+    };
+    std::map<AtlasCropKey, gfx::Bitmap*> m_atlasCrops;
     // 平铺位图槽数量（魔法数字 6：背景/遮罩/斜纹等常用平铺块数量）
     // Tile slot count (magic number 6: number of frequently used tile blocks such as backgrounds/masks/diagonals)
     // 平铺位图槽数量（魔法数字 8：背景/遮罩/斜纹/知识弹窗材质等常用平铺块数量）
@@ -261,7 +288,6 @@ private:
     static constexpr unsigned kProgressWedgeStep = 2;
     static constexpr unsigned kProgressWedgeCount = 360 / kProgressWedgeStep;
     std::array<std::array<gfx::Bitmap*, kProgressWedgeCount>, 2> m_progressWedges{};
-    std::array<gfx::Bitmap*, 2> m_keyIconAtlases{};
     // 记录已加载的渲染目标指针
     // Render target pointer for the currently loaded resources
     gfx::Surface*  m_loadedDc = nullptr;

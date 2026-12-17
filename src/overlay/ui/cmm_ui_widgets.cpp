@@ -109,7 +109,15 @@ void DrawFunctionIcon(const RenderContext& ctx, SpriteId id, const gfx::Rect& bo
                                            info.rect.right + 1536.0f, info.rect.bottom);
     const gfx::Rect source = gfx::MakeRect(info.rect.left + variant, info.rect.top,
                                            info.rect.right + variant, info.rect.bottom);
-    DrawIconBitmap(ctx, assets.GetAtlas(info.atlas), source, shadow, {x, y, x + size, y + size});
+    // 阴影与图标各自裁剪登记，绘制顺序与遮挡关系保持不变。
+    // Shadow and icon are cropped and registered separately; draw order and occlusion are unchanged.
+    gfx::Rect shadowAdjusted, sourceAdjusted;
+    gfx::Bitmap* shadowCrop = assets.GetAtlasCrop(ctx.dc, info.atlas, shadow, &shadowAdjusted);
+    gfx::Bitmap* sourceCrop = assets.GetAtlasCrop(ctx.dc, info.atlas, source, &sourceAdjusted);
+    if (!sourceCrop) return;
+    const gfx::Rect offset{x + 2.0f, y + 2.0f, x + size + 2.0f, y + size + 2.0f};
+    if (shadowCrop) ctx.dc->DrawBitmap(shadowCrop, offset, shadowAdjusted, 1.0f);
+    ctx.dc->DrawBitmap(sourceCrop, {x, y, x + size, y + size}, sourceAdjusted, 1.0f);
 }
 
 // [GameCSS] settingsview.css:64 .setting-button-item-name 与 templatecommon.css:364：两种列表使用同一图标框，模组图片等比居中且保留原色。
@@ -225,7 +233,7 @@ void DrawKeybindIcons(const RenderContext& ctx, const std::string& rawBinding,
             if (b.modifiers & 2) { const KeyIconRect r = KeyIconRectForVK(VK_MENU);    if (r.valid) icons.push_back({ AtlasId::Keyguide01, rectOf(r) }); }
             if (b.modifiers & 4) { const KeyIconRect r = KeyIconRectForVK(VK_SHIFT);   if (r.valid) icons.push_back({ AtlasId::Keyguide01, rectOf(r) }); }
             const auto icon = GetKeyboardBindingIcon(b.code, KeyboardPunctuationLegend(b.code));
-            if (icon.rect.right > icon.rect.left && OverlayAssets::Instance().GetAtlas(icon.atlas)) {
+            if (icon.rect.right > icon.rect.left && OverlayAssets::Instance().HasAtlas(icon.atlas)) {
                 icons.push_back({icon.atlas, AtlasSourceRect(icon)});
             } else {
                 icons.clear();
@@ -315,9 +323,10 @@ void RenderRowBackground(const RenderContext& ctx, const DisplayRow& row, bool f
         // 使用 cd_slot_bg_text_list_mask 水墨边缘遮罩 + 30px x 30px #f1e9da 斜纹（正片叠底 multiply 着色）
         // Use cd_slot_bg_text_list_mask ink edge mask + 30px x 30px #f1e9da diagonal pattern (multiply-blended tint)
         const SpriteInfo maskInfo = GetSpriteInfo(SpriteId::CommonBg_SlotListMask);
-        gfx::Bitmap* maskAtlas = assets.GetAtlas(maskInfo.atlas);
+        gfx::Rect maskAdjusted;
+        gfx::Bitmap* maskCrop = assets.GetAtlasCrop(ctx.dc, maskInfo.atlas, AtlasSourceRect(maskInfo), &maskAdjusted);
         gfx::Brush* hoverBrush = assets.GetTileBrush(SpriteId::Pattern_Diagonal01Alpha);
-        if (maskAtlas && hoverBrush) {
+        if (maskCrop && hoverBrush) {
             const float prevOp = hoverBrush->GetOpacity();
             const gfx::Matrix prevTransform = hoverBrush->GetTransform();
             hoverBrush->SetOpacity(hAlpha);
@@ -326,7 +335,7 @@ void RenderRowBackground(const RenderContext& ctx, const DisplayRow& row, bool f
             hoverBrush->SetTransform(prevTransform * gfx::Matrix::Translation(0.0f, bgOffsetY));
             const bool prevAA = ctx.dc->GetAntialiasMode();
             ctx.dc->SetAntialiasMode(true);
-            ctx.dc->FillOpacityMask(maskAtlas, hoverBrush, 0, hRect, AtlasSourceRect(maskInfo));
+            ctx.dc->FillOpacityMask(maskCrop, hoverBrush, 0, hRect, maskAdjusted);
             ctx.dc->SetAntialiasMode(prevAA);
             hoverBrush->SetOpacity(prevOp);
             hoverBrush->SetTransform(prevTransform);
