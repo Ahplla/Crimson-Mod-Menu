@@ -1075,14 +1075,20 @@ void DrawSamplePathDemo(SampleBounds scope, CrimsonColorRGBA strokeColor, Crimso
         .LineTo(crimson::Point{baseX + 24.0f, baseY - 16.0f})
         .QuadraticTo(crimson::Point{baseX + 40.0f, baseY + 10.0f}, crimson::Point{baseX + 66.0f, baseY - 8.0f})
         .Stroke(strokeColor, 2.0f);
-    g_client.Submit(path);
+    if (!g_client.Submit(path)) {
+        // 提交失败时记录一次可诊断错误，并跳过本帧示例路径。
+        // Report a diagnosable failure and skip this frame's sample path.
+        g_mod.LogError("The drawing host rejected the sample path batch.", "sample_draw");
+        path.Clear();
+    }
 
     // 2. 旧版 1.1.0：同一类点集通过转发层的描边接口提交，圆头与圆角由宿主绘制。
     // 2. Legacy 1.1.0: the same kind of point set goes through the forwarding layer stroke call, and the host
     //    draws the round caps and joins.
     const CrimsonPathPoint trail[] = {{baseX, baseY + 24.0f}, {baseX + 24.0f, baseY + 8.0f},
                                       {baseX + 44.0f, baseY + 28.0f}, {baseX + 66.0f, baseY + 12.0f}};
-    g_client.StrokePath(trail, 4, strokeColor, 1.6f);
+    if (!g_client.StrokePath(trail, 4, strokeColor, 1.6f))
+        g_mod.LogError("The drawing host rejected the sample polyline.", "sample_draw");
 
     // 3. C 函数表：自己填写 CrimsonDrawCommand 的路径尾字段，再交给 submit_draw_commands。
     // 3. C function table: fill the path tail fields of a CrimsonDrawCommand and hand it to
@@ -1098,7 +1104,25 @@ void DrawSamplePathDemo(SampleBounds scope, CrimsonColorRGBA strokeColor, Crimso
     command.color = fillColor;
     command.path_points = wing;
     command.path_point_count = 3;
-    g_client.Submit(&command, 1);
+    if (!g_client.Submit(&command, 1))
+        g_mod.LogError("The drawing host rejected the sample triangle.", "sample_draw");
+
+    // SDK 网格演示：纹理为预乘 BGRA，几何由 DrawList 复制，纹理在同步 Flush 返回前保持有效。
+    // SDK mesh demo: the texture uses premultiplied BGRA, DrawList copies geometry, and the texture stays alive through synchronous Flush.
+    static const uint8_t meshTexture[] = {
+        32, 190, 245, 255, 32, 190, 245, 255,
+        245, 170, 48, 255, 245, 170, 48, 255
+    };
+    const crimson::Vertex meshVertices[] = {
+        {{baseX + 132.0f, baseY + 4.0f}, {255,255,255,255}, {0.0f,0.0f}},
+        {{baseX + 174.0f, baseY + 4.0f}, {255,255,255,255}, {1.0f,0.0f}},
+        {{baseX + 153.0f, baseY + 38.0f}, {255,255,255,255}, {0.5f,1.0f}}
+    };
+    const uint32_t meshIndices[] = {0, 1, 2};
+    crimson::DrawList mesh;
+    if (!mesh.Mesh(meshVertices, 3, meshIndices, 3, meshTexture, 2, 2, 8, sizeof(meshTexture),
+                   crimson::Paint{fillColor, 0.0f}) || !g_client.Submit(mesh))
+        g_mod.LogError("The drawing host rejected the sample textured mesh.", "sample_draw");
 }
 
 // 第三层自绘页面绘制回调：使用绘制命令绘制全屏示波器网格、动态矢量波形与交互控制面板
@@ -1632,6 +1656,19 @@ void SampleOverlayRender(const char*, const CrimsonOverlayRenderContext* ctx, vo
     // [GameCSS] cdcommon_font.css:12 底部渐隐带由双色渐变命令一次画完，不需要 Direct2D 画刷。
     // [GameCSS] cdcommon_font.css:12 the bottom fade band is one two-stop gradient command, with no Direct2D brush.
     card.Gradient({50,215}, {440,247}, {203,168,114,150}, {203,168,114,0}, true);
+    // 椭圆与自定义多边形裁切演示：作用域结束后后续内容恢复完整绘制区域。
+    // Ellipse and custom polygon clipping demo: later drawing restores the full area when each scope ends.
+    {
+        auto clip = card.ClipEllipse({66, 173}, {130, 211});
+        card.Rect({58, 176}, {138, 209}, crimson::Paint{{72, 194, 235, 170}, 0.0f,
+                  crimson::Blend::Screen}, 5.0f);
+    }
+    {
+        const crimson::Point shape[] = {{148, 174}, {205, 174}, {221, 193}, {179, 211}, {148, 198}};
+        auto clip = card.ClipPath(shape, std::size(shape));
+        card.Bezier({148, 193}, {164, 171}, {194, 215}, {218, 188},
+                    crimson::Paint{{115, 217, 115, 220}, 3.0f, crimson::Blend::Add}, 20);
+    }
     // [GameCSS] cdcommon_font.css:19 .font-text-sub-white 使用宿主的游戏字体选择。仅显式选择系统字体时设置字体族。
     // [GameCSS] cdcommon_font.css:19 .font-text-sub-white follows the host game font policy. Supply a family only for an explicit system choice.
     const auto routeFont = GetRouteFont();
@@ -1655,7 +1692,10 @@ void SampleOverlayRender(const char*, const CrimsonOverlayRenderContext* ctx, vo
     card.Text({65,92}, {425,114}, hdrDesc, &mode);
     card.Text({65,120}, {425,142}, nits, &whitePoint);
     card.Text({65,148}, {425,168}, fontLabel.c_str(), &fontName);
-    if (!g_client.Submit(card)) card.Clear();
+    if (!g_client.Submit(card)) {
+        g_mod.LogError("The drawing host rejected the overlay batch; the card was skipped.", "sample_draw");
+        card.Clear();
+    }
 }
 
 // 导出回调：按钮点击计数并刷新动态标题，或打开第三层完全自绘页面，或彻底变形设置项

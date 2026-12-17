@@ -1,5 +1,5 @@
-// Crimson Mod Menu 游戏内嵌字体加载器：解析游戏 .pamt/.paz 归档，把 ui/fonts 字体注册为 GDI 私有内存字体并解析族名
-// Crimson Mod Menu in-game font loader: parses the game's .pamt/.paz archives, registers ui/fonts fonts as GDI private memory fonts and resolves their family names
+// Crimson Mod Menu 游戏内嵌字体加载器：解析游戏 .pamt/.paz 归档，把 ui/fonts 字体字节提供给 FreeType 并解析族名
+// Crimson Mod Menu in-game font loader: parses the game's .pamt/.paz archives, supplies ui/fonts font bytes to FreeType and resolves their family names
 #include "cmm_font_loader.h"
 #include "rendering/cmm_native_text.h"
 #include "../core/cmm_log.h"
@@ -405,7 +405,7 @@ void FontLoader::PollFontTask() {
                     const auto key = stem + extension;
                     std::vector<std::uint8_t> bytes;
                     std::wstring family;
-                    if (worker.LoadFontFromArchive(key, &bytes) && worker.RegisterMemoryFont(key, std::move(bytes), &family)) {
+                    if (worker.LoadFontFromArchive(key, &bytes) && worker.StoreMemoryFont(key, std::move(bytes), &family)) {
                         resources[code] = key;
                         catalog.order.push_back(code);
                         break;
@@ -565,20 +565,14 @@ bool FontLoader::InitializeWorker(HMODULE selfModule, const std::filesystem::pat
     return true;
 }
 
-// 关闭加载器：移除 GDI 内存字体、清空索引与缓存。
-// Shut down the loader: remove GDI memory fonts and clear indexes and caches.
+// 关闭加载器并清空字体数据、归档索引与缓存。
+// Shut down the loader and clear font data, archive indexes and caches.
 void FontLoader::Shutdown() {
     std::lock_guard<std::mutex> lock(m_mutex);
     // 撤销发布端引用即可；在途任务持有独立工作对象，旧结果不会进入新的会话。
     // Drop publication references; in-flight tasks own independent workers and cannot publish into a new session.
     m_async.reset();
 
-    for (auto& [key, font] : m_loadedFonts) {
-        if (font.gdiFontHandle) {
-            RemoveFontMemResourceEx(font.gdiFontHandle);
-            font.gdiFontHandle = nullptr;
-        }
-    }
     m_loadedFonts.clear();
     m_archiveEntries.clear();
     m_revision.fetch_add(1, std::memory_order_release);
@@ -799,11 +793,11 @@ bool FontLoader::LoadFontFromArchive(const std::string& resourcePath,
     return false;
 }
 
-// 把一份 TTF 字节注册为内存字体：字体名称表解析族名，同时注册 GDI 私有内存字体
-// Register a TTF blob as an in-memory font: the font's name table resolves the family and a GDI private memory font is added too
-bool FontLoader::RegisterMemoryFont(const std::string& cacheKey,
-                                    std::vector<std::uint8_t>&& ttfBytes,
-                                    std::wstring* outFamily) {
+// 把一份 TTF 字节存入字体缓存，并由 FreeType 解析族名。
+// Store a TTF blob in the font cache and resolve its family name through FreeType.
+bool FontLoader::StoreMemoryFont(const std::string& cacheKey,
+                                 std::vector<std::uint8_t>&& ttfBytes,
+                                 std::wstring* outFamily) {
     // TTF 头部至少 12 字节（offset table）
     // A TTF header is at least 12 bytes (offset table)
     if (ttfBytes.size() < 12u) return false;
@@ -824,25 +818,9 @@ bool FontLoader::RegisterMemoryFont(const std::string& cacheKey,
     if (family.empty() && !faces.empty()) family = faces.front().family;
     font.familyName = std::move(family);
 
-    // 未能识别字体族时不注册 GDI 句柄，避免失败重试覆盖旧句柄。
-    // Do not register a GDI handle without a resolved family, preventing failed retries from replacing leaked handles.
+    // 未能解析字体族时拒绝缓存，避免无效字体进入语言回退栈。
+    // Reject the cache entry when no family can be resolved, so an invalid font cannot enter the language fallback stack.
     if (font.familyName.empty()) return false;
-
-    // 2. 同时通过 AddFontMemResourceEx 注册到进程私有 GDI 字体表，确保旧版调用路径也可用
-    // 2. Also register via AddFontMemResourceEx into the process-private GDI font table so legacy call paths work too
-    DWORD installedCount = 0;
-    font.gdiFontHandle = AddFontMemResourceEx(
-        font.ttfBytes.data(),
-        static_cast<DWORD>(font.ttfBytes.size()),
-        nullptr,
-        &installedCount
-    );
-
-    // 字体族名与 GDI 句柄都失败时才判定注册失败
-    // Registration fails only if both family resolution and the GDI handle failed
-    if (font.familyName.empty() && !font.gdiFontHandle) {
-        return false;
-    }
 
     if (outFamily) *outFamily = font.familyName;
     m_loadedFonts[cacheKey] = std::move(font);

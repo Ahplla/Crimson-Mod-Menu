@@ -11,8 +11,8 @@
 #include <unordered_map>
 #include <vector>
 
-// 本文件：FontLoader 原生内存字体加载器声明 —— 运行时从游戏 PAMT/PAZ 归档直接解压字体到内存并注册为 GDI 私有内存字体
-// This file: declares the FontLoader native in-memory font loader — decompresses fonts from the game's PAMT/PAZ archives straight into memory at runtime and registers them as GDI private memory fonts.
+// 本文件：FontLoader 原生内存字体加载器声明 —— 运行时从游戏 PAMT/PAZ 归档解压字体，并交给 FreeType 使用。
+// This file declares the FontLoader native memory font loader, which extracts fonts from game PAMT/PAZ archives and supplies them to FreeType.
 
 namespace cmm {
 
@@ -77,11 +77,10 @@ private:
         std::filesystem::path archiveDirectory;
     };
 
-    // 一份已加载到内存并注册进 GDI 私有字体表的字体
-    // One font loaded into memory and registered with the GDI private font table
+    // 一份已加载到内存并由 FreeType 字体栈读取的字体数据。
+    // Font data loaded into memory and consumed by the FreeType font stack.
     struct LoadedMemoryFont {
         std::vector<std::uint8_t> ttfBytes;
-        HANDLE                    gdiFontHandle = nullptr;
         std::wstring              familyName;
     };
 
@@ -91,9 +90,9 @@ private:
     // 从归档中解压出指定资源路径的原始字节
     // Decompress the raw bytes of the given resource path from an archive
     bool LoadFontFromArchive(const std::string& resourcePath, std::vector<std::uint8_t>* outBytes) const;
-    // 注册一份内存字体（AddFontMemResourceEx + 字体名称表解析族名）
-    // Register one in-memory font (AddFontMemResourceEx + name-table family resolution)
-    bool RegisterMemoryFont(const std::string& cacheKey, std::vector<std::uint8_t>&& ttfBytes, std::wstring* outFamily);
+    // 保存字体字节并通过 FreeType 解析字体族名。
+    // Store font bytes and resolve the family name through FreeType.
+    bool StoreMemoryFont(const std::string& cacheKey, std::vector<std::uint8_t>&& ttfBytes, std::wstring* outFamily);
 
     mutable std::mutex                                     m_mutex;
     std::atomic<uint64_t>                                  m_revision{1};

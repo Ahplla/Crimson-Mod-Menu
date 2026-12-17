@@ -824,7 +824,7 @@ public:
     void NotifyCustomRowExit(const std::string& mod_id, const std::string& tab_key, const std::string& item_key);
     // 自绘行渲染
     // Custom row render
-    void RenderCustomRow(const std::string& mod_id, const std::string& tab_key, const std::string& item_key, const CrimsonCustomRenderContext& ctx);
+    void RenderCustomRow(const std::string& mod_id, const std::string& tab_key, const std::string& item_key, const CrimsonCustomRenderContext& ctx, void* drawingTarget = nullptr);
     // 自绘行输入分发
     // Custom row input dispatch
     bool DispatchCustomRowInput(const std::string& mod_id, const std::string& tab_key, const std::string& item_key, const CrimsonCustomInputEvent& ev);
@@ -846,7 +846,7 @@ public:
     void EnsureCustomPageEntered();
     // 渲染当前激活页面
     // Render the currently active page
-    void RenderCustomPage(const CrimsonCustomRenderContext& ctx);
+    void RenderCustomPage(const CrimsonCustomRenderContext& ctx, void* drawingTarget = nullptr);
     // 向当前激活页面分发输入
     // Dispatch input to the currently active page
     bool DispatchCustomPageInput(const CrimsonCustomInputEvent& ev);
@@ -895,7 +895,7 @@ public:
     void RenderPresentLayers(const CrimsonPresentFrame& frame);
     // 渲染所有已启用的叠加层
     // Render all enabled overlay layers
-    void RenderOverlayLayers(const CrimsonOverlayRenderContext& ctx);
+    void RenderOverlayLayers(const CrimsonOverlayRenderContext& ctx, void* drawingTarget = nullptr);
 
     // 把设置项当前值格式化为展示字符串
     // Format an item's current value into a display string

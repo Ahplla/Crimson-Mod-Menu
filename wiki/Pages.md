@@ -309,17 +309,55 @@ Initialize page state before calling OpenPage, keep callback state alive through
 
 open_custom_page_owned adds host managed page state lifetime. It accepts CrimsonCustomPageOptions together with a CrimsonCallbackLifetime holding thread safe retain and release functions. The host takes one reference while the page is accepted and returns it after on_exit ran and every render snapshot or queued callback that still refers to the page finished. A page replaced by a later open releases its state after its own on_exit completes, and a page closed by the player releases it once the close finished. Both callbacks run exactly once per accepted page, so reference counted state never leaks and never outlives its exit callback.
 
+<!-- sdk-tabs:start -->
+
+#### Latest C++ SDK (Recommended)
+
+```cpp
+int OpenOwnedPage(crimson::App& app, PageState* state) {
+    const auto& api = app.Client().Api();
+    if (!CRIMSON_API_HAS(api, open_custom_page_owned) || !state) return 0;
+    CrimsonCustomPageOptions options{};
+    options.struct_size = sizeof(options);
+    options.callbacks.on_render = RenderPage;
+    options.callbacks.on_exit = ExitPage;
+    options.user_data = state;
+    CrimsonCallbackLifetime lifetime{RetainPageState, ReleasePageState};
+    return api.open_custom_page_owned("com.example.preview", "hud_preview", &options, &lifetime);
+}
+```
+
+#### Legacy 1.1.0 C++ SDK
+
+```cpp
+int OpenOwnedPage(const crimson::Client& client, PageState* state) {
+    const auto& api = client.Api();
+    if (!CRIMSON_API_HAS(api, open_custom_page_owned) || !state) return 0;
+    CrimsonCustomPageOptions options{};
+    options.struct_size = sizeof(options);
+    options.callbacks.on_render = RenderPage;
+    options.callbacks.on_exit = ExitPage;
+    options.user_data = state;
+    CrimsonCallbackLifetime lifetime{RetainPageState, ReleasePageState};
+    return api.open_custom_page_owned("com.example.preview", "hud_preview", &options, &lifetime);
+}
+```
+
+#### C API
+
 ```c
 int OpenOwnedPage(const CrimsonModMenuApiV1* api, PageState* state) {
-    if (!api || !CRIMSON_API_HAS(*api, open_custom_page_owned)) return 0;
+    if (!api || !state || !CRIMSON_API_HAS(*api, open_custom_page_owned)) return 0;
     CrimsonCustomPageOptions options = {0};
     options.struct_size = sizeof(options);
     options.callbacks.on_render = RenderPage;
     options.callbacks.on_exit = ExitPage;
     options.user_data = state;
-    CrimsonCallbackLifetime lifetime = { RetainPageState, ReleasePageState };
+    CrimsonCallbackLifetime lifetime = {RetainPageState, ReleasePageState};
     return api->open_custom_page_owned("com.example.preview", "hud_preview", &options, &lifetime);
 }
 ```
+
+<!-- sdk-tabs:end -->
 
 A refused call takes no reference, and the caller keeps ownership of the state.

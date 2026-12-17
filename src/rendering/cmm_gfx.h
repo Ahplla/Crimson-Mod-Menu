@@ -281,6 +281,7 @@ public:
     unsigned Width() const noexcept { return width_; }
     unsigned Height() const noexcept { return height_; }
     bool Ready() const noexcept { return batch_ != nullptr; }
+    std::size_t ClipDepth() const noexcept { return clips_.size(); }
 
     bool CreateSolidColorBrush(const Color& color, Brush** out) const;
     bool CreateLinearGradientBrush(const Color& start, const Color& end, const Point& from, const Point& to,
@@ -371,6 +372,8 @@ public:
     void DrawText(std::wstring_view text, TextFormat* format, const Rect& box, Brush* brush);
 
     void PushAxisAlignedClip(const Rect& rect);
+    bool PushEllipseClip(const Rect& rect);
+    bool PushPathClip(const CrimsonPathPoint* points, unsigned count, const Rect& bounds);
     void PopAxisAlignedClip();
     void PushLayer(float opacity);
     // 兼容 Direct2D 的图层调用形状：不透明度取参数，图层句柄可忽略。
@@ -405,7 +408,8 @@ private:
     bool RoutePath(const Point* points, unsigned count, const Color& color, float stroke, bool closed, bool fill);
     // 状态命令：裁剪栈就是公共命令里的裁剪状态，弹栈时恢复上一层。
     // State commands: the clip stack is the public clip state and popping restores the previous level.
-    void RoutePushClip(const Rect& rect);
+    bool RoutePushClip(const Rect& rect);
+    bool RoutePushEllipseClip(const Rect& rect);
     void RoutePopClip();
     void CountGap(unsigned PublicRouteStats::*counter);
 
@@ -416,6 +420,7 @@ private:
     Matrix transform_{};
     bool aliased_ = false;
     std::vector<Rect> clips_;
+    std::vector<bool> ellipseClips_;
     std::vector<float> layers_;
     float opacity_ = 1.0f;
     // 公共命令路径开关与统计；统计对象由调用方持有，缺省落在绘制目标自己身上。

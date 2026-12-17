@@ -11,8 +11,8 @@
 
 namespace cmm {
 
-// DXGI Present Hook 叠加层宿主（复用 CrimsonRoute 同款 D3D12 原生 DIB 上传合成 + Streamline 解包 + HDR/SDR 支持）
-// Overlay host for the DXGI Present hook (reuses CrimsonRoute's D3D12 native DIB-upload compositor + Streamline unwrap + HDR/SDR support)
+// DXGI Present Hook 叠加层宿主（使用原生 GPU 命令批处理、Streamline 解包及 HDR 与 SDR 合成）
+// DXGI Present hook overlay host using native GPU command batches, Streamline unwrapping, and HDR and SDR composition.
 class Overlay {
 public:
     // 单例访问器

@@ -1755,9 +1755,22 @@ int TestNativeMaskGradient() {
 int TestOverlayAtlasResourceLoading() {
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
 
+    cmm::ModRegistry::Instance().Clear();
+    wchar_t exe_dir[MAX_PATH]{};
+    GetModuleFileNameW(nullptr, exe_dir, MAX_PATH);
+    std::wstring path(exe_dir);
+    const size_t slash = path.find_last_of(L"\\/");
+    const std::wstring sample_path = (slash != std::wstring::npos ? path.substr(0, slash + 1) : L"") + L"sample_mod.asi";
+    SampleSettings settings;
+    CMM_EXPECT(settings.created);
+    HMODULE sample_mod = LoadLibraryW(sample_path.c_str());
+    CMM_EXPECT(sample_mod != nullptr);
+    for (int wait = 0; wait < 50 && cmm::ModRegistry::Instance().GetModCount() == 0; ++wait) Sleep(20);
+    CMM_EXPECT(cmm::ModRegistry::Instance().GetModCount() == 1);
+
     // 绘制目标把菜单绘制折算成实例；不再创建 D2D 软件目标与 DIB 位图。
     // The drawing target folds menu drawing into instances; no D2D software target or DIB bitmap is created.
-    test::GfxRecord record;
+    cmm::test::GfxRecord record;
     record.Attach(1920, 1200);
     auto& canvas = record.surface;
 
@@ -1821,42 +1834,15 @@ int TestOverlayAtlasResourceLoading() {
     input.HandleWin32Message(nullptr, WM_KEYDOWN, VK_ESCAPE, 0);
     CMM_EXPECT(renderOnce() == false);
 
-    // 使用真实游戏字体验证后台预览只返回像素，宿主字体集合不跨线程保留。
-    // Verify previews with the real game font return pixels without retaining host font collections across threads.
-    {
-        cmm::ui::FontPreviewState preview;
-        cmm::ui::FontPreviewRequest request;
-        request.family = L"Game";
-        request.sample = L"Aa Bb Cc 0123456789 游戏字体预览";
-        request.language = "zho-cn";
-        request.width = 400;
-        request.height = 180;
-        dcRt->SetTransform(cmm::rendering::Matrix{});
-        record.Begin();
-        cmm::ui::DrawFontPreview(preview, dcRt, request, cmm::gfx::MakeRect(100, 100, 500, 280), false);
-        CMM_EXPECT(preview.task);
-        const auto start = GetTickCount64();
-        while (preview.task->Status() == cmm::BackgroundStatus::Pending && GetTickCount64() - start < 5000) Sleep(1);
-        CMM_EXPECT(preview.task->Get() && !preview.task->Get()->pixels.empty());
-        record.Begin();
-        cmm::ui::DrawFontPreview(preview, dcRt, request, cmm::gfx::MakeRect(100, 100, 500, 280), false);
-        CMM_EXPECT(preview.bitmap);
-        while (cmm::IsBackgroundLaneBusy(cmm::BackgroundLane::FontPreview) && GetTickCount64() - start < 5000) Sleep(1);
-        CMM_EXPECT(!cmm::IsBackgroundLaneBusy(cmm::BackgroundLane::FontPreview));
-    }
-
     renderer.Release();
-    // 显式释放图集资源与字体加载器，释放 WIC/DWrite 资源，避免在 COM 反初始化后析构崩溃
-    // Explicitly release atlas assets and font loader to free WIC/DWrite resources before COM uninitializes
+    // 显式释放图集资源与字体加载器，避免静态对象在测试结束后访问失效资源。
+    // Explicitly release atlas assets and the font loader so static objects cannot access invalid resources after tests.
     cmm::OverlayAssets::Instance().ReleaseResources();
     cmm::FontLoader::Instance().Shutdown();
-    SelectObject(memDc, prev);
-    DeleteObject(dib);
-    DeleteDC(memDc);
     CMM_EXPECT(UnloadSampleMod(sample_mod));
     CoUninitialize();
 
-    std::printf("[PASS] TestOverlayTwoLevelNavigationAndMouseHitTest\n");
+    std::printf("[PASS] TestOverlayAtlasResourceLoading\n");
     return 0;
 }
 
@@ -1882,7 +1868,7 @@ int TestReproGameFontRenderFrame() {
 
     // 绘制目标把菜单绘制折算成实例；不再创建 D2D 软件目标与 DIB 位图。
     // The drawing target folds menu drawing into instances; no D2D software target or DIB bitmap is created.
-    test::GfxRecord record;
+    cmm::test::GfxRecord record;
     record.Attach(1920, 1200);
     auto& canvas = record.surface;
 
@@ -1945,11 +1931,11 @@ int TestReproGameFontRenderFrame() {
         // The diagnostic version string reuses the same layout; with the shadow it must add the offset shadow instances.
         const auto& theme = renderer.Controller().GetTheme();
         const std::wstring diagnosticVersion = L"GameVersion : 2.06.00";
-        TextLayoutHolder versionLayout(theme.AcquireTextLayout(diagnosticVersion, theme.FormatVersion(), 500, 1080));
+        cmm::gfx::TextLayoutHolder versionLayout(theme.AcquireTextLayout(diagnosticVersion, theme.FormatVersion(), 500, 1080));
         CMM_EXPECT(versionLayout != nullptr);
         const auto versionHeight = versionLayout->GetMetrics().height;
-        const auto versionBounds = gfx::MakeRect(1128, 50, 1628, 50 + versionHeight);
-        canvas.SetTransform(rendering::Matrix::Scale(640.0f / 1080.0f, 640.0f / 1080.0f));
+        const auto versionBounds = cmm::gfx::MakeRect(1128, 50, 1628, 50 + versionHeight);
+        canvas.SetTransform(cmm::rendering::Matrix::Scale(640.0f / 1080.0f, 640.0f / 1080.0f));
         record.Begin();
         canvas.Clear({0, 0, 0, 0});
         canvas.DrawTextLayout({versionBounds.left, versionBounds.top}, versionLayout.get(), theme.TextDim());
@@ -1966,64 +1952,14 @@ int TestReproGameFontRenderFrame() {
                                       std::fabs(shadow.bounds[1] - body.bounds[1] - 2.0f) < .01f);
             CMM_EXPECT(matched || shadow.color[3] > 0.0f);
         }
-        canvas.SetTransform(rendering::Matrix{});
+        canvas.SetTransform(cmm::rendering::Matrix{});
     }
-
-    // 验证叠加层与宿主原生文字绘制接口在真实 D2D 渲染目标上的渲染
-    // Verify overlay and host-exported native text drawing APIs on a real D2D render target
-    record.Begin();
-    CrimsonColorRGBA goldText{ static_cast<uint8_t>(237), static_cast<uint8_t>(201), static_cast<uint8_t>(125), static_cast<uint8_t>(255) };
-    const CrimsonDrawTextParams drawParams{18.0f, &goldText, 1, 0, 1, nullptr};
-    CMM_EXPECT(!TestApi().draw_text_utf8(dcRt, "retired", 0, 0, 400, 30, &drawParams));
-    CMM_EXPECT(!TestApi().draw_text_wide(dcRt, L"retired", 0, 0, 400, 30, &drawParams));
-    CrimsonDrawCommand commands[10]{};
-    const uint8_t pixel[]{0, 0, 255, 255};
-    for (int i = 0; i < 10; ++i) {
-        auto& command = commands[i];
-        command.kind = static_cast<CrimsonDrawKind>(i + 1);
-        command.left = 100; command.top = 100.f + i * 40.f;
-        command.right = 500; command.bottom = command.top + 30;
-        command.utf8 = "Overlay Text Render Test";
-        command.wide = L"宽字符叠加层文字测试";
-        command.text_style = &drawParams;
-        command.color = goldText;
-        command.radius = 4;
-        command.pixels = pixel;
-        command.pixel_width = command.pixel_height = 1;
-        command.stride = command.byte_count = 4;
-    }
-    CMM_EXPECT(!TestApi().submit_draw_commands(commands, 10));
-    {
-        cmm::api::DrawScope scope(dcRt);
-        CMM_EXPECT(!TestApi().submit_draw_commands(commands, CRIMSON_DRAW_MAX_COMMANDS + 1));
-        commands[9].byte_count = 3;
-        CMM_EXPECT(!TestApi().submit_draw_commands(commands, 10));
-        commands[9].byte_count = 4;
-        CMM_EXPECT(TestApi().submit_draw_commands(commands, 10));
-    }
-    CMM_EXPECT(!TestApi().submit_draw_commands(commands, 1));
-    dcRt->EndDraw();
-
-    // 验证第三方模组通过叠加层绘制包含图元、文字与 HDR 信息的完整 HUD
-    // Verify third-party mod rendering full HUD containing primitives, text and HDR info via overlay
-    CrimsonOverlayRenderContext octx{};
-    octx.d2d1_render_target = dcRt;
-    octx.dwrite_factory = nullptr;
-    octx.width = 1920.0f;
-    octx.height = 1200.0f;
-    octx.hdr_mode = 2; // HDR10 PQ
-    octx.paper_white_nits = 400.0f;
-    record.Begin();
-    cmm::ModRegistry::Instance().RenderOverlayLayers(octx);
 
     renderer.Release();
-    // 显式释放图集资源与字体加载器，释放 WIC/DWrite 资源，避免在 COM 反初始化后析构崩溃
-    // Explicitly release atlas assets and font loader to free WIC/DWrite resources before COM uninitializes
+    // 显式释放图集资源与字体加载器，避免静态对象在测试结束后访问失效资源。
+    // Explicitly release atlas assets and the font loader so static objects cannot access invalid resources after tests.
     cmm::OverlayAssets::Instance().ReleaseResources();
     cmm::FontLoader::Instance().Shutdown();
-    SelectObject(memDc, prev);
-    DeleteObject(dib);
-    DeleteDC(memDc);
     CMM_EXPECT(UnloadSampleMod(sample_mod));
     CoUninitialize();
     std::printf("[PASS] TestReproGameFontRenderFrame\n");
@@ -2099,7 +2035,7 @@ int TestSavePromptModalHotkeysAndEscBack() {
 
     // 绘制目标把菜单绘制折算成实例；不再创建 D2D 软件目标与 DIB 位图。
     // The drawing target folds menu drawing into instances; no D2D software target or DIB bitmap is created.
-    test::GfxRecord record;
+    cmm::test::GfxRecord record;
     record.Attach(1920, 1200);
     auto& canvas = record.surface;
 
@@ -2163,9 +2099,6 @@ int TestSavePromptModalHotkeysAndEscBack() {
     ctrl.Release();
     cmm::OverlayAssets::Instance().ReleaseResources();
     cmm::FontLoader::Instance().Shutdown();
-    SelectObject(memDc, prev);
-    DeleteObject(dib);
-    DeleteDC(memDc);
     CMM_EXPECT(UnloadSampleMod(sample_mod));
     CoUninitialize();
     std::printf("[PASS] TestSavePromptModalHotkeysAndEscBack\n");
@@ -2221,7 +2154,7 @@ int TestGamepadVirtualKeyboard() {
 
     // 绘制目标把菜单绘制折算成实例；不再创建 D2D 软件目标与 DIB 位图。
     // The drawing target folds menu drawing into instances; no D2D software target or DIB bitmap is created.
-    test::GfxRecord record;
+    cmm::test::GfxRecord record;
     record.Attach(1920, 1200);
     auto& canvas = record.surface;
 
@@ -2268,9 +2201,6 @@ int TestGamepadVirtualKeyboard() {
     registry.Clear();
     cmm::OverlayAssets::Instance().ReleaseResources();
     cmm::FontLoader::Instance().Shutdown();
-    SelectObject(memDc, prev);
-    DeleteObject(dib);
-    DeleteDC(memDc);
     CoUninitialize();
     std::printf("[PASS] TestGamepadVirtualKeyboard\n");
     return 0;
@@ -2603,7 +2533,7 @@ int TestNewControlsAndFileBrowser() {
 
     // 绘制目标把菜单绘制折算成实例；不再创建 D2D 软件目标与 DIB 位图。
     // The drawing target folds menu drawing into instances; no D2D software target or DIB bitmap is created.
-    test::GfxRecord record;
+    cmm::test::GfxRecord record;
     record.Attach(1920, 1200);
     auto& canvas = record.surface;
 
@@ -2697,7 +2627,6 @@ int TestNewControlsAndFileBrowser() {
     if (std::getenv("CMM_DUMP_FRAMES")) {
         Sleep(180);
         CMM_EXPECT(renderOnce());
-        DumpDibAsPng("build/multiselect-fixed.png", bits, 1920, 1200);
     }
     CMM_EXPECT(pressMulti('F'));
 
@@ -2749,14 +2678,6 @@ int TestNewControlsAndFileBrowser() {
         const bool keep=renderOnce();
         input.HandleWin32Message(nullptr,WM_LBUTTONUP,0,point);
         return keep;
-    };
-    auto dump = [&](const char* name) {
-        if (!std::getenv("CMM_DUMP_FRAMES")) return;
-        Sleep(180);
-        renderOnce();
-        const auto directory = std::filesystem::current_path() / L"build";
-        std::filesystem::create_directories(directory);
-        DumpDibAsPng((directory / name).string().c_str(), bits, 1920, 1200);
     };
     CMM_EXPECT(press('F'));
     CMM_EXPECT(model.fileBrowser.active);
@@ -2810,7 +2731,7 @@ int TestNewControlsAndFileBrowser() {
     input.HandleWin32Message(nullptr, WM_RBUTTONDOWN, 0, MAKELPARAM(300, 165));
     CMM_EXPECT(renderOnce() && model.fileBrowser.active);
     CMM_EXPECT(model.fileBrowser.confirmBtnBounds.bottom == model.fileBrowser.listBounds.bottom);
-    dump("file-browser-preview.png");
+
     CMM_EXPECT(press('V'));
     CMM_EXPECT(model.fileBrowser.driveMenuOpen);
     CMM_EXPECT(!model.isEditingText && !input.IsTextEditing() && model.keyguides.empty());
@@ -2826,7 +2747,7 @@ int TestNewControlsAndFileBrowser() {
     CMM_EXPECT(model.fileBrowser.active && !model.fileBrowser.driveMenuOpen);
     CMM_EXPECT(press('V'));
     CMM_EXPECT(model.fileBrowser.driveMenuOpen);
-    dump("drive-modal-preview.png");
+
     CMM_EXPECT(click({model.fileBrowser.driveMenuBounds.left, model.fileBrowser.driveMenuBounds.top,
         model.fileBrowser.driveMenuBounds.right, model.fileBrowser.driveListBounds.top}));
     CMM_EXPECT(model.fileBrowser.driveMenuOpen && model.fileBrowser.currentDir == s_st.initialDirectory);
@@ -2923,7 +2844,7 @@ int TestNewControlsAndFileBrowser() {
     CMM_EXPECT(model.confirmModal.selectedButton == 1 && s_st.fileChanges == 0);
     input.HandleWin32Message(nullptr, WM_RBUTTONDOWN, 0, MAKELPARAM(300, 165));
     CMM_EXPECT(renderOnce() && model.confirmModal.active && s_st.fileChanges == 0);
-    dump("file-overwrite-preview.png");
+
     CMM_EXPECT(press(VK_ESCAPE));
     CMM_EXPECT(!model.confirmModal.active && model.fileBrowser.active);
     CMM_EXPECT(model.fileBrowser.fileNameBuffer == cmm::ui::WideToUtf8(L"已有文件.txt"));
@@ -2978,7 +2899,7 @@ int TestNewControlsAndFileBrowser() {
     CMM_EXPECT(model.virtualKeyboard.active && model.fileBrowser.editingFileName);
     CMM_EXPECT(model.fileBrowser.fileNameBounds.top < inputTopWithoutKeyboard);
     CMM_EXPECT(model.fileBrowser.cancelBtnBounds.bottom < model.virtualKeyboard.panelBounds.top);
-    dump("file-keyboard-preview.png");
+
     CMM_EXPECT(press(VK_ESCAPE));
     CMM_EXPECT(s_st.fileChanges == 2 && model.fileBrowser.active);
     CMM_EXPECT(press(VK_ESCAPE));
@@ -3093,7 +3014,7 @@ int TestNewControlsAndFileBrowser() {
     CMM_EXPECT(first <= 16000 && end > 16000 && end - first < 32);
     CMM_EXPECT(&picker.dropdown[0] == &model.rows[model.selectedRowIndex].item.options[0]);
     CMM_EXPECT(picker.selectedEntry == 16000 && !picker.ioRequest && !picker.ioTask);
-    dump("dropdown-open.png");
+
     CMM_EXPECT(press('V') && input.IsTextEditing() && replacePath(L"not a track"));
     CMM_EXPECT(renderOnce() && picker.EntryCount() == 0 && press(VK_RETURN));
     CMM_EXPECT(holdFileKey(VK_SPACE) && picker.active && s_st.trackChanges == 1);
@@ -3101,7 +3022,7 @@ int TestNewControlsAndFileBrowser() {
     CMM_EXPECT(press('V') && replacePath(L"FALL 雪") && renderOnce() && picker.EntryCount() == 2);
     CMM_EXPECT(click(picker.EntryBounds(1)) && renderOnce() && !input.IsTextEditing());
     CMM_EXPECT(picker.EntryCount() == 2 && picker.selectedEntry == 1);
-    dump("dropdown-filtered.png");
+
     CMM_EXPECT(holdFileKey(VK_SPACE) && !picker.active && s_st.trackChanges == 2 && s_st.track == 8191);
     CMM_EXPECT(registry.SaveMod(0) && s_st.savedTrack == 8191);
     CMM_EXPECT(renderOnce() && press('F') && picker.selectedEntry == 8191);
@@ -3125,9 +3046,6 @@ int TestNewControlsAndFileBrowser() {
     input.SetMenuOpen(false);
     cmm::OverlayAssets::Instance().ReleaseResources();
     cmm::FontLoader::Instance().Shutdown();
-    SelectObject(memDc, prev);
-    DeleteObject(dib);
-    DeleteDC(memDc);
     CoUninitialize();
     std::printf("[PASS] TestNewControlsAndFileBrowser\n");
     return 0;
@@ -3193,6 +3111,7 @@ int TestPathDraw();
 int TestPublicPageRoute();
 int TestApiGfxParity();
 int TestHeadlessRender();
+int TestGpuLayerPixels();
 int RunHeadlessPageDump(int argc, char** argv);
 int TestToasts();
 int TestRowTooltips();
@@ -3245,6 +3164,7 @@ int TestDiagnostics();
 int TestThreadDump();
 int TestSupportPackage();
 int TestManagedFiles();
+int TestBlendCpuHeadlessReferencePixels();
 
 int RunPreparedTest(int (*test)()) {
     CMM_EXPECT(WaitForTestFonts());
@@ -3264,6 +3184,8 @@ int main(int argc, char** argv) {
         return TestSdkApp();
     }
     if (std::getenv("CMM_TEST_TEXT_LAYOUT_ONLY")) return TestTextLayout();
+    if (TestBlendCpuHeadlessReferencePixels() != 0) return 1;
+    if (TestGpuLayerPixels() != 0) return 1;
     if (std::getenv("CMM_TEST_GFX_ONLY")) return TestGfxSurface();
     if (std::getenv("CMM_TEST_THREAD_DUMP_ONLY")) return TestThreadDump();
     if (std::getenv("CMM_TEST_NATIVE_COMPOSITION_ONLY")) return TestNativeComposition();
@@ -3353,7 +3275,7 @@ int main(int argc, char** argv) {
     if (std::getenv("CMM_TEST_CONTROLS_ONLY")) {
         if (RunPreparedTest(TestControlRefinements) != 0) return 1;
         if (RunPreparedTest(TestScrollingTextRendering) != 0) return 1;
-        return RunPreparedTest(TestOverlayTwoLevelNavigationAndMouseHitTest);
+        return RunPreparedTest(TestOverlayAtlasResourceLoading);
     }
     if (RunPreparedTest(TestCloseEscapeIsolation) != 0) return 1;
     if (RunPreparedTest(TestAltF4QuitInterception) != 0) return 1;
@@ -3410,7 +3332,6 @@ int main(int argc, char** argv) {
     if (RunPreparedTest(TestNativeTextureMultiply) != 0) return 1;
     if (RunPreparedTest(TestNativeMaskGradient) != 0) return 1;
     if (RunPreparedTest(TestOverlayAtlasResourceLoading) != 0) return 1;
-    if (RunPreparedTest(TestOverlayTwoLevelNavigationAndMouseHitTest) != 0) return 1;
     if (RunPreparedTest(TestSavePromptModalHotkeysAndEscBack) != 0) return 1;
     if (RunPreparedTest(TestGamepadVirtualKeyboard) != 0) return 1;
     if (RunPreparedTest(TestTsfImeSnapshotAndEscPriority) != 0) return 1;

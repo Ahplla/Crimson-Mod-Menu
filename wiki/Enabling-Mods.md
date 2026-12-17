@@ -77,15 +77,41 @@ is_input_captured reports whether Crimson Mod Menu currently owns game input. It
 
 Use it instead of tracking menu state on your own. A mod that handles raw input, runs a scripted UI, or drives a third party menu should stop consuming input while the query returns 1, so two input owners never act on the same device state in one frame. is_menu_open remains available for integrations that only need the settings menu state.
 
-This query is the one operation on the page with no typed wrapper in either C++ SDK, so it is written once against the negotiated table. A C++ mod reads the same slot through Client::Api(), which hands back the table, and calls it exactly as the sample does.
+This query has no typed wrapper, so all SDK forms read the same is_input_captured member from the negotiated table. Keep a fallback to is_menu_open only on hosts where the optional capture query is absent.
+
+<!-- sdk-tabs:start -->
+
+#### Latest C++ SDK (Recommended)
+
+```cpp
+bool ShouldConsumeInput(crimson::App& app) {
+    const auto& api = app.Client().Api();
+    if (CRIMSON_API_HAS(api, is_input_captured)) return api.is_input_captured() == 0;
+    return api.is_menu_open ? api.is_menu_open() == 0 : true;
+}
+```
+
+#### Legacy 1.1.0 C++ SDK
+
+```cpp
+bool ShouldConsumeInput(const crimson::Client& client) {
+    const auto& api = client.Api();
+    if (CRIMSON_API_HAS(api, is_input_captured)) return api.is_input_captured() == 0;
+    return api.is_menu_open ? api.is_menu_open() == 0 : true;
+}
+```
+
+#### C API
 
 ```c
 int ShouldConsumeInput(const CrimsonModMenuApiV1* api) {
     if (!api) return 0;
-    if (CRIMSON_API_HAS(*api, is_input_captured)) return api->is_input_captured() ? 0 : 1;
-    return api->is_menu_open ? (api->is_menu_open() ? 0 : 1) : 1;
+    if (CRIMSON_API_HAS(*api, is_input_captured)) return api->is_input_captured() == 0;
+    return api->is_menu_open ? api->is_menu_open() == 0 : 1;
 }
 ```
+
+<!-- sdk-tabs:end -->
 
 ## Runtime change listener & restart policy
 

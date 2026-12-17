@@ -63,8 +63,8 @@ public:
     // 交换链钩子是否已安装
     // Whether the swap-chain hook is installed
     bool IsSwapChainHooked() const noexcept;
-    // 预热共享 D2D 与 DWrite 工厂及合成着色器，避免首次打开菜单时卡顿
-    // Prewarm shared D2D and DWrite factories plus composite shaders to avoid first-open hitches
+    // 预热共享 GPU 绘制资源与合成着色器，避免首次打开菜单时卡顿。
+    // Prewarm shared GPU drawing resources and composite shaders to avoid first-open hitches.
     void Prewarm() noexcept;
 
     // DXGI 导出函数钩子位掩码（诊断用）

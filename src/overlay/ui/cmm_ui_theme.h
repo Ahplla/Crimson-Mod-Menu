@@ -14,8 +14,8 @@
 #include <wrl/client.h>
 #include "../cmm_key_icons.h"
 
-// 本文件：UiTheme 主题与 ViewportMetrics 布局度量声明 —— 游戏原生配色画刷、DWrite 文本格式与响应式视口坐标换算
-// This file: declares UiTheme (game-native color brushes and DWrite text formats) and ViewportMetrics (responsive viewport coordinate mapping).
+// 本文件：UiTheme 主题与 ViewportMetrics 布局度量声明 —— 游戏原生配色、字体栈与响应式视口坐标换算
+// This file: declares UiTheme, game-native colours and font stacks, plus ViewportMetrics for responsive viewport mapping.
 
 namespace cmm::ui {
 

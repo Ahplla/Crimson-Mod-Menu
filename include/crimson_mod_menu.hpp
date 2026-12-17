@@ -137,6 +137,25 @@ public:
                 Put(x,y,Composite(p,Read(x,y),mode));
             }
     }
+    // 使用遮罩图像的 alpha 通道乘以当前图像的预乘颜色；遮罩外区域变为透明。
+    // Multiply the current premultiplied pixels by the mask image alpha; pixels outside the mask become transparent.
+    void Mask(const Surface& mask, int left=0, int top=0) {
+        if (&mask == this) {
+            const Surface copy(mask);
+            Mask(copy, left, top);
+            return;
+        }
+        for (int y=0; y<h_; ++y) for (int x=0; x<w_; ++x) {
+            const int64_t maskX = int64_t(x) - left;
+            const int64_t maskY = int64_t(y) - top;
+            const Pixel source = maskX >= 0 && maskY >= 0 && maskX < mask.w_ && maskY < mask.h_
+                ? mask.Read(static_cast<int>(maskX), static_cast<int>(maskY)) : Pixel{};
+            const float alpha = source[3];
+            Pixel pixel = Read(x, y);
+            for (float& channel : pixel) channel *= alpha;
+            Put(x, y, pixel);
+        }
+    }
     // 在像素中心按重心坐标插值，采用左上边规则，避免共享边重复混合。
     // Interpolate at pixel centers with the top-left rule to avoid double blending shared edges.
     bool Mesh(const Vertex* vertices, size_t count, const uint32_t* indices, size_t indexCount,
@@ -279,6 +298,15 @@ public:
 struct Paint {
     CrimsonColorRGBA color;
     float stroke = 0;
+    Blend blend = Blend::SrcOver;
+    Gradient gradient = Gradient::Linear;
+    Tile tiling = Tile::Clamp;
+    float gradientAngle = 0.0f;
+    float repeatScale = 1.0f;
+    float repeatOffset = 0.0f;
+    bool gradientEnabled = false;
+    CrimsonColorRGBA colorSecondary{};
+    bool gradientVertical = true;
 };
 
 // 批次借用调用方的文字、样式与图片，提交前保持它们有效。
@@ -365,6 +393,10 @@ class DrawList {
     // The batch owns a copy of every path point set so a chained call stays valid through submission; a deque
     // keeps existing buffers at stable addresses.
     std::deque<std::vector<CrimsonPathPoint>> paths_;
+    // 网格顶点与索引由批次复制并持有，纹理像素仍由调用方借用至同步提交结束。
+    // The batch copies and owns mesh vertices and indices; texture pixels remain borrowed until synchronous submission ends.
+    std::deque<std::vector<CrimsonDrawMeshVertex>> meshVertices_;
+    std::deque<std::vector<uint32_t>> meshIndices_;
     // 图层与绘制参数的所有权：指针随命令一起提交，因此批次的副本要覆盖到提交返回为止。
     // Ownership of layer and paint data: pointers travel with the command, so the batch copy lives until the
     // submission returns.
@@ -376,36 +408,147 @@ class DrawList {
         c.kind=kind; c.left=a.x; c.top=a.y; c.right=b.x; c.bottom=b.y;
         return c;
     }
+    // 将 SDK 样式映射到统一绘图参数块，并由批次拥有其生命周期。
+    // Map SDK paint options to the unified paint block and let the batch own its lifetime.
+    void AttachPaint(CrimsonDrawCommand& command, const Paint& style) {
+        command.color_secondary = style.colorSecondary;
+        command.gradient_vertical = style.gradientVertical ? 1.0f : 0.0f;
+        CrimsonDrawPaint options{};
+        options.struct_size = sizeof(options);
+        switch (style.blend) {
+        case Blend::Clear: options.blend_mode = CRIMSON_BLEND_CLEAR; break;
+        case Blend::Src: options.blend_mode = CRIMSON_BLEND_SRC; break;
+        case Blend::Dst: options.blend_mode = CRIMSON_BLEND_DST; break;
+        case Blend::DstOver: options.blend_mode = CRIMSON_BLEND_DST_OVER; break;
+        case Blend::SrcOut: options.blend_mode = CRIMSON_BLEND_SRC_OUT; break;
+        case Blend::SrcAtop: options.blend_mode = CRIMSON_BLEND_SRC_ATOP; break;
+        case Blend::DstAtop: options.blend_mode = CRIMSON_BLEND_DST_ATOP; break;
+        case Blend::Xor: options.blend_mode = CRIMSON_BLEND_XOR; break;
+        case Blend::Multiply: options.blend_mode = CRIMSON_BLEND_MULTIPLY; break;
+        case Blend::Screen: options.blend_mode = CRIMSON_BLEND_SCREEN; break;
+        case Blend::Add: options.blend_mode = CRIMSON_BLEND_ADD; break;
+        case Blend::DstOut: options.blend_mode = CRIMSON_BLEND_DST_OUT; break;
+        case Blend::DstIn: options.blend_mode = CRIMSON_BLEND_DST_IN; break;
+        case Blend::SrcIn: options.blend_mode = CRIMSON_BLEND_SRC_IN; break;
+        case Blend::SrcOver: options.blend_mode = CRIMSON_BLEND_NORMAL; break;
+        default: throw std::invalid_argument("Blend mode is not supported by Crimson Mod Menu drawing commands");
+        }
+        switch (style.gradient) {
+        case Gradient::Radial: options.gradient_mode = CRIMSON_GRADIENT_RADIAL; break;
+        case Gradient::Conic: options.gradient_mode = CRIMSON_GRADIENT_CONIC; break;
+        default: options.gradient_mode = CRIMSON_GRADIENT_LINEAR; break;
+        }
+        options.gradient_tiling = static_cast<int32_t>(style.tiling);
+        if (options.gradient_tiling < CRIMSON_GRADIENT_CLAMP || options.gradient_tiling > CRIMSON_GRADIENT_MIRROR ||
+            !std::isfinite(style.gradientAngle) || !std::isfinite(style.repeatScale) || !std::isfinite(style.repeatOffset))
+            throw std::invalid_argument("Invalid gradient paint options");
+        options.gradient_angle = style.gradientAngle;
+        options.gradient_repeat_scale = style.repeatScale;
+        options.gradient_repeat_offset = style.repeatOffset;
+        options.gradient_enabled = style.gradientEnabled ? 1u : 0u;
+        paints_.push_back(options);
+        command.paint = &paints_.back();
+    }
     // 复制或移动后把路径命令重新绑定到本批次的缓冲区，避免指向源批次。
     // Rebind path commands to this batch's buffers after a copy or move so none points at the source batch.
     void RebindPaths() {
         size_t next=0;
         for (auto& c : commands_) {
-            if (c.kind!=CRIMSON_DRAW_PATH_FILL && c.kind!=CRIMSON_DRAW_PATH_STROKE) continue;
+            if (c.kind!=CRIMSON_DRAW_PATH_FILL && c.kind!=CRIMSON_DRAW_PATH_STROKE &&
+                c.kind!=CRIMSON_DRAW_STATE_CLIP_PATH) continue;
             if (next>=paths_.size()) { c.path_points=nullptr; c.path_point_count=0; continue; }
             const auto& stored=paths_[next++];
             c.path_points=stored.data();
             c.path_point_count=static_cast<uint32_t>(stored.size());
         }
     }
+    // 复制或移动后把绘制参数重新绑定到本批次，避免命令引用源批次内存。
+    // Rebind paint blocks after copy or move so commands do not reference source batch memory.
+    void RebindPaints() {
+        size_t next = 0;
+        size_t nextLayer = 0;
+        for (auto& command : commands_) {
+            if (!command.paint) continue;
+            if (next >= paints_.size()) { command.paint = nullptr; continue; }
+            auto& paint = paints_[next++];
+            command.paint = &paint;
+            if (command.kind != CRIMSON_DRAW_LAYER_BEGIN) continue;
+            if (nextLayer >= layers_.size()) { paint.layer = nullptr; continue; }
+            auto& layer = layers_[nextLayer];
+            paint.layer = &layer;
+            if (layer.filter_count) {
+                if (nextLayer < filterChains_.size()) layer.filters = filterChains_[nextLayer].data();
+                else layer.filters = nullptr;
+            } else {
+                layer.filters = nullptr;
+            }
+            ++nextLayer;
+        }
+    }
+    // 复制或移动后重新绑定网格数组，确保命令继续引用当前批次的存储。
+    // Rebind mesh arrays after copy or move so commands keep pointing into this batch's storage.
+    void RebindMeshes() {
+        size_t next = 0;
+        for (auto& command : commands_) {
+            if (command.kind != CRIMSON_DRAW_MESH) continue;
+            if (next >= meshVertices_.size() || next >= meshIndices_.size()) {
+                command.mesh_vertices = nullptr;
+                command.mesh_indices = nullptr;
+                continue;
+            }
+            command.mesh_vertices = meshVertices_[next].data();
+            command.mesh_indices = meshIndices_[next].data();
+            ++next;
+        }
+    }
 public:
     DrawList() = default;
-    DrawList(const DrawList& other) : commands_(other.commands_), paths_(other.paths_) { RebindPaths(); }
+    DrawList(const DrawList& other) : commands_(other.commands_), paths_(other.paths_),
+        meshVertices_(other.meshVertices_), meshIndices_(other.meshIndices_), paints_(other.paints_),
+        layers_(other.layers_), filterChains_(other.filterChains_) {
+        RebindPaths(); RebindPaints(); RebindMeshes();
+    }
     DrawList& operator=(const DrawList& other) {
-        if (this!=&other) { commands_=other.commands_; paths_=other.paths_; RebindPaths(); }
+        if (this!=&other) {
+            commands_=other.commands_; paths_=other.paths_; meshVertices_=other.meshVertices_;
+            meshIndices_=other.meshIndices_; paints_=other.paints_; layers_=other.layers_;
+            filterChains_=other.filterChains_;
+            RebindPaths(); RebindPaints(); RebindMeshes();
+        }
         return *this;
     }
-    DrawList(DrawList&& other) noexcept : commands_(std::move(other.commands_)), paths_(std::move(other.paths_)) {
-        other.commands_.clear(); other.paths_.clear(); RebindPaths();
+    DrawList(DrawList&& other) noexcept : commands_(std::move(other.commands_)), paths_(std::move(other.paths_)),
+        meshVertices_(std::move(other.meshVertices_)), meshIndices_(std::move(other.meshIndices_)),
+        paints_(std::move(other.paints_)), layers_(std::move(other.layers_)),
+        filterChains_(std::move(other.filterChains_)) {
+        other.commands_.clear(); other.paths_.clear(); other.meshVertices_.clear(); other.meshIndices_.clear();
+        other.paints_.clear(); other.layers_.clear(); other.filterChains_.clear();
+        RebindPaths(); RebindPaints(); RebindMeshes();
     }
     DrawList& operator=(DrawList&& other) noexcept {
         if (this!=&other) {
             commands_=std::move(other.commands_); paths_=std::move(other.paths_);
-            other.commands_.clear(); other.paths_.clear(); RebindPaths();
+            meshVertices_=std::move(other.meshVertices_); meshIndices_=std::move(other.meshIndices_);
+            paints_=std::move(other.paints_); layers_=std::move(other.layers_);
+            filterChains_=std::move(other.filterChains_);
+            other.commands_.clear(); other.paths_.clear(); other.meshVertices_.clear(); other.meshIndices_.clear();
+            other.paints_.clear(); other.layers_.clear(); other.filterChains_.clear();
+            RebindPaths(); RebindPaints(); RebindMeshes();
         }
         return *this;
     }
-    void Clear() { commands_.clear(); paths_.clear(); }
+    void Clear() {
+        commands_.clear();
+        paths_.clear();
+        meshVertices_.clear();
+        meshIndices_.clear();
+        paints_.clear();
+        layers_.clear();
+        filterChains_.clear();
+        hasLayerFallback_ = false;
+        layerFallback_used_ = false;
+        layerFallback_used_flag_ = false;
+    }
     size_t Size() const { return commands_.size(); }
     // 只读访问已记录的命令：调用方可在提交前检查或按宿主能力回退，引用在下次追加或清空后失效。
     // Read-only access to the recorded commands so a caller can inspect them or fall back per host capability;
@@ -415,6 +558,7 @@ public:
     void Line(Point a, Point b, Paint paint) {
         auto& c=Add(CRIMSON_DRAW_LINE,a,b);
         c.color=paint.color; c.stroke_width=paint.stroke;
+        AttachPaint(c, paint);
     }
     void Polyline(const Point* points, size_t count, Paint paint, bool closed=false) {
         if (!points || count < 2) return;
@@ -495,11 +639,13 @@ public:
         auto& c=Add(radius>0 ? (paint.stroke>0 ? CRIMSON_DRAW_ROUNDED_RECT : CRIMSON_DRAW_FILL_ROUNDED_RECT)
                              : (paint.stroke>0 ? CRIMSON_DRAW_RECT : CRIMSON_DRAW_FILL_RECT),a,b);
         c.color=paint.color; c.stroke_width=paint.stroke; c.radius=radius;
+        AttachPaint(c, paint);
     }
     void Ellipse(Point center, float rx, float ry, Paint paint) {
         auto& c=Add(paint.stroke>0 ? CRIMSON_DRAW_ELLIPSE : CRIMSON_DRAW_FILL_ELLIPSE,
                     {center.x-rx,center.y-ry},{center.x+rx,center.y+ry});
         c.color=paint.color; c.stroke_width=paint.stroke;
+        AttachPaint(c, paint);
     }
     // 双色线性渐变矩形：vertical 为真时自顶向底从 first 过渡到 second，否则自左向右。
     // 需要重新编译才能使用新类型；旧宿主拒绝时 Flush 返回 false。
@@ -508,6 +654,10 @@ public:
     void Gradient(Point a, Point b, CrimsonColorRGBA first, CrimsonColorRGBA second, bool vertical=true) {
         auto& c=Add(CRIMSON_DRAW_FILL_RECT_GRADIENT,a,b);
         c.color=first; c.color_secondary=second; c.gradient_vertical=vertical ? 1.f : 0.f;
+        Paint style{};
+        style.color = first;
+        style.gradient = Gradient::Linear;
+        AttachPaint(c, style);
     }
     void Text(Point a, Point b, const char* value, const CrimsonDrawTextParams* style=nullptr) {
         // 空指针文本会让宿主拒绝整批，与 Polyline 一样在记录前跳过。
@@ -541,9 +691,10 @@ public:
         PaintPolygon(points, 4, paint);
     }
     void Polygon(const Point* points, size_t count, Paint paint) { PaintPolygon(points, count, paint); }
-    // 网格：无纹理三角形逐条提交为多边形填充；逐顶点 UV 的纹理网格走 Surface::Mesh 在 CPU 上栅格化。
-    // Mesh: untextured triangles are submitted as polygon fills; a textured mesh with per-vertex UV goes through
-    // Surface::Mesh and is rasterized on the CPU.
+    // 此 DrawList 重载把无纹理三角形提交为多边形填充；带 BGRA 像素的重载提交 GPU CRIMSON_DRAW_MESH。
+    // This DrawList overload submits untextured triangles as polygon fills; the BGRA pixel overload submits GPU CRIMSON_DRAW_MESH.
+    // CPU Surface::Mesh 是独立的软件栅格器，不是 DrawList GPU 网格重载的实现路径。
+    // CPU Surface::Mesh is a separate software rasterizer, not the implementation path for the DrawList GPU mesh overload.
     bool Mesh(const Vertex* vertices, size_t count, const uint32_t* indices, size_t indexCount, Paint paint) {
         if (!vertices || !indices || indexCount < 3 || indexCount % 3) return false;
         for (size_t i = 0; i < indexCount; ++i)
@@ -553,6 +704,45 @@ public:
                                        vertices[indices[i + 2]].position};
             PaintPolygon(triangle, 3, paint);
         }
+        return true;
+    }
+    // 记录带 BGRA 纹理的网格；几何数组会复制，像素缓冲区须保持有效到 Flush 返回。
+    // Record a textured BGRA mesh; geometry arrays are copied, and the pixel buffer must stay valid until Flush returns.
+    bool Mesh(const Vertex* vertices, size_t count, const uint32_t* indices, size_t indexCount,
+              const uint8_t* pixels, uint32_t width, uint32_t height, uint32_t stride,
+              uint32_t byteCount, Paint paint) {
+        if (!vertices || !indices || !pixels || count < 3 || count > CRIMSON_DRAW_MAX_PATH_POINTS ||
+            !indexCount || indexCount % 3 || indexCount > CRIMSON_DRAW_MAX_PATH_POINTS * 3u ||
+            !width || !height || width > UINT32_MAX / 4u || stride < width * 4u ||
+            height > UINT32_MAX / stride || byteCount < stride * height) return false;
+        for (size_t i = 0; i < indexCount; ++i) if (indices[i] >= count) return false;
+        float left = vertices[0].position.x, right = left;
+        float top = vertices[0].position.y, bottom = top;
+        auto& storedVertices = meshVertices_.emplace_back();
+        storedVertices.reserve(count);
+        for (size_t i = 0; i < count; ++i) {
+            const auto& v = vertices[i];
+            if (!std::isfinite(v.position.x) || !std::isfinite(v.position.y) ||
+                !std::isfinite(v.uv.x) || !std::isfinite(v.uv.y)) {
+                meshVertices_.pop_back();
+                return false;
+            }
+            left = (std::min)(left, v.position.x); right = (std::max)(right, v.position.x);
+            top = (std::min)(top, v.position.y); bottom = (std::max)(bottom, v.position.y);
+            storedVertices.push_back({v.position.x, v.position.y, v.color, v.uv.x, v.uv.y});
+        }
+        meshIndices_.emplace_back(indices, indices + indexCount);
+        auto& command = Add(CRIMSON_DRAW_MESH, {left, top}, {right, bottom});
+        command.pixels = pixels;
+        command.pixel_width = width;
+        command.pixel_height = height;
+        command.stride = stride;
+        command.byte_count = byteCount;
+        command.mesh_vertices = storedVertices.data();
+        command.mesh_vertex_count = static_cast<uint32_t>(storedVertices.size());
+        command.mesh_indices = meshIndices_.back().data();
+        command.mesh_index_count = static_cast<uint32_t>(meshIndices_.back().size());
+        AttachPaint(command, paint);
         return true;
     }
     // 带源矩形与乘算色的图像：源矩形退化时取整张图，tint.a 为零表示不着色。
@@ -567,6 +757,56 @@ public:
         c.source_bottom = source1.y;
         c.tint = tint;
         commands_.push_back(c);
+    }
+    // 将图像映射到任意四边形；图像像素仍由调用方持有至 Flush 返回。
+    // Map an image onto an arbitrary quadrilateral; the caller keeps its pixels alive until Flush returns.
+    bool ImageQuad(const std::array<Point, 4>& corners, const Surface& image, Paint paint,
+                   Point source0 = {0, 0}, Point source1 = {-1, -1}) {
+        if (image.Width() <= 0 || image.Height() <= 0 || !image.Data()) return false;
+        const float u0 = source0.x / static_cast<float>(image.Width());
+        const float v0 = source0.y / static_cast<float>(image.Height());
+        const float u1 = source1.x < 0 ? 1.0f : source1.x / static_cast<float>(image.Width());
+        const float v1 = source1.y < 0 ? 1.0f : source1.y / static_cast<float>(image.Height());
+        const uint64_t stride64 = static_cast<uint64_t>(image.Width()) * 4u;
+        const uint64_t bytes64 = stride64 * static_cast<uint64_t>(image.Height());
+        for (const Point& p : corners) if (!std::isfinite(p.x) || !std::isfinite(p.y)) return false;
+        if (!std::isfinite(u0) || !std::isfinite(v0) || !std::isfinite(u1) || !std::isfinite(v1) ||
+            u0 < 0 || v0 < 0 || u1 > 1 || v1 > 1 || u0 >= u1 || v0 >= v1 ||
+            bytes64 > UINT32_MAX) return false;
+        const Vertex vertices[4] = {
+            {corners[0], paint.color, {u0, v0}}, {corners[1], paint.color, {u1, v0}},
+            {corners[2], paint.color, {u1, v1}}, {corners[3], paint.color, {u0, v1}}
+        };
+        const uint32_t indices[6] = {0, 1, 2, 0, 2, 3};
+        return Mesh(vertices, 4, indices, 6, image.Data(), static_cast<uint32_t>(image.Width()),
+                    static_cast<uint32_t>(image.Height()), static_cast<uint32_t>(stride64),
+                    static_cast<uint32_t>(bytes64), paint);
+    }
+    // 圆角图像通过 GPU 路径裁切多边形实现；角半径按矩形短边限制。
+    // Rounded images use GPU path clipping with a polygon; the radius is limited by the shorter rectangle edge.
+    bool RoundedImage(Point a, Point b, const Surface& image, float radius) {
+        if (image.Width() <= 0 || image.Height() <= 0 || !image.Data() ||
+            !std::isfinite(a.x) || !std::isfinite(a.y) || !std::isfinite(b.x) || !std::isfinite(b.y) ||
+            !std::isfinite(radius) || radius < 0 || b.x <= a.x || b.y <= a.y) return false;
+        if (radius == 0) { Image(a, b, image); return true; }
+        radius = (std::min)(radius, (std::min)(b.x-a.x, b.y-a.y) * 0.5f);
+        constexpr int segments = 6;
+        constexpr float halfPi = 1.5707963267948966f;
+        std::array<Point, 4 * segments> points{};
+        const Point centers[4] = {{b.x-radius,a.y+radius},{b.x-radius,b.y-radius},
+                                  {a.x+radius,b.y-radius},{a.x+radius,a.y+radius}};
+        for (int corner=0; corner<4; ++corner) {
+            const float start = -halfPi + corner * halfPi;
+            for (int step=0; step<segments; ++step) {
+                const float angle = start + halfPi * step / segments;
+                points[corner*segments+step] = {centers[corner].x + std::cos(angle)*radius,
+                                                centers[corner].y + std::sin(angle)*radius};
+            }
+        }
+        auto scope = ClipPath(points.data(), points.size());
+        if (!scope.Active()) return false;
+        Image(a,b,image);
+        return true;
     }
     // 文本编辑器：复用既有句柄绘制，不建立第二条生命周期。
     // Text editor: draws through an existing handle, creating no second lifetime.
@@ -606,6 +846,38 @@ public:
         Add(CRIMSON_DRAW_STATE_CLIP, a, b);
         return StateScope(this, true);
     }
+    // 椭圆裁剪：按包围框定义设备空间椭圆，支持最多八层嵌套并在作用域结束时恢复。
+    // Ellipse clip: the bounds define a device-space ellipse, with up to eight nested scopes restored on exit.
+    StateScope ClipEllipse(Point a, Point b) {
+        Add(CRIMSON_DRAW_STATE_CLIP_ELLIPSE, a, b);
+        return StateScope(this, true);
+    }
+    // 闭合多边形裁剪：坐标会复制进 DrawList，最多支持四层路径裁剪与三十二个顶点。
+    // Closed polygon clip: points are copied into the DrawList, with up to four path clips and thirty-two vertices.
+    StateScope ClipPath(const Point* points, size_t count) {
+        if (!points || count < 3 || count > CRIMSON_DRAW_MAX_CLIP_PATH_POINTS) return StateScope();
+        float left = points[0].x, top = points[0].y, right = left, bottom = top;
+        float twiceArea = 0.0f;
+        std::vector<CrimsonPathPoint> stored;
+        stored.reserve(count);
+        for (size_t i = 0; i < count; ++i) {
+            if (!std::isfinite(points[i].x) || !std::isfinite(points[i].y)) return StateScope();
+            left = (std::min)(left, points[i].x); top = (std::min)(top, points[i].y);
+            right = (std::max)(right, points[i].x); bottom = (std::max)(bottom, points[i].y);
+            const auto& next = points[(i + 1) % count];
+            twiceArea += points[i].x * next.y - points[i].y * next.x;
+            stored.push_back({points[i].x, points[i].y});
+        }
+        if (right <= left || bottom <= top || !std::isfinite(twiceArea) ||
+            std::fabs(twiceArea) <= 1.0e-6f) return StateScope();
+        paths_.push_back(std::move(stored));
+        auto& command = commands_.emplace_back();
+        command.kind = CRIMSON_DRAW_STATE_CLIP_PATH;
+        command.left = left; command.top = top; command.right = right; command.bottom = bottom;
+        command.path_points = paths_.back().data();
+        command.path_point_count = static_cast<uint32_t>(count);
+        return StateScope(this, true);
+    }
     // 变换：与当前变换复合，子变换先作用于几何。
     // Transform: composes with the active transform, applying the child transform to geometry first.
     StateScope Transform(const Transform2D& matrix) {
@@ -618,28 +890,25 @@ public:
         c.state[5] = matrix.dy;
         return StateScope(this, true);
     }
-    // 组不透明度：与当前组不透明度相乘，作用域结束时自动弹出。
-    // Group opacity: multiplies into the active group alpha and pops when the scope ends.
+    // 不透明度作用域：后续图元 alpha 乘以该值，析构时自动弹出；当前不会隔离重叠图元再合成。
+    // Opacity scope: multiply later primitive alpha by this value and pop on destruction; overlapping primitives are not isolated for group compositing.
     StateScope Opacity(float value) {
         Add(CRIMSON_DRAW_STATE_OPACITY, {0.0f, 0.0f}, {0.0f, 0.0f}).state[0] = value;
         return StateScope(this, true);
     }
-    // 图层：与不透明度同义的作用域；本后端没有离屏合成，因此是组透明度而不是独立合成层。
-    // Layer: a scope with the same meaning as opacity; this backend has no offscreen composite, so it is a group
-    // alpha rather than an isolated surface.
+    // 简单图层：Surface 回调逐图元应用裁剪与透明度，GPU 后端隔离离屏结果后统一按透明度合成。
+    // Simple layer: Surface callbacks apply clipping and opacity per primitive; GPU backends isolate the content offscreen and composite it once with the layer opacity.
     StateScope Layer(float opacity) { return Opacity(opacity); }
     void PopState() { commands_.emplace_back().kind = CRIMSON_DRAW_STATE_POP; }
 
-    // 自有内容图层：内容画在作用域内，最坏情况退化为裁剪加组不透明度，因此不需要兜底参数。
-    // The own-content layer draws inside its scope and degrades to a clip plus group alpha at worst, so it needs
-    // no fallback argument.
+    // 自有内容图层：GPU 后端支持离屏隔离与统一透明度；滤镜及游戏画面请求在实际 GPU pass 接入前会被拒绝。
+    // Own-content layer: GPU backends support offscreen isolation and group opacity; filters and game-frame requests are rejected until their GPU passes are connected.
     StateScope Layer(Point a, Point b, float opacity, std::initializer_list<LayerFilter> filters) {
         if (!BeginLayer(a, b, opacity, filters, nullptr, 0)) return StateScope();
         return StateScope(this, true);
     }
-    // 游戏画面图层必须给出兜底色：宿主不提供画面帧时整批被拒绝，默认值不允许把失败吞掉。
-    // A game-frame layer must be given a fallback colour: a host without frame access rejects the batch, and no
-    // default value may swallow that failure.
+    // 游戏画面图层请求当前会被所有宿主拒绝；调用方仍须检查 Flush 结果并自行绘制兜底。
+    // Every current host rejects a game-frame layer request; the caller must check Flush and draw its own fallback.
     StateScope GameFrameLayer(Point a, Point b, float opacity, std::initializer_list<LayerFilter> filters,
                               LayerFallback fallback) {
         if (!BeginLayer(a, b, opacity, filters, &fallback.color, 1)) return StateScope();
@@ -666,9 +935,9 @@ private:
     }
     bool BeginLayer(Point a, Point b, float opacity, std::initializer_list<LayerFilter> filters,
                     const CrimsonColorRGBA* fallback, int includeGameFrame) {
-        // 超长滤镜链按不带滤镜处理而不是整批失败：调用方已经画出的内容仍然可见。
-        // An over-long chain is treated as no chain instead of failing the batch, so drawn content stays visible.
-        if (filters.size() > CRIMSON_MAX_LAYER_FILTERS) filters = {};
+        // 超过接口限制的滤镜链在记录前拒绝，绝不静默丢掉效果后继续绘制。
+        // Reject a filter chain above the interface limit before recording instead of silently dropping its effects.
+        if (filters.size() > CRIMSON_MAX_LAYER_FILTERS) return false;
         filterChains_.emplace_back();
         auto& chain = filterChains_.back();
         for (const auto& filter : filters) chain.push_back(filter.value);
@@ -708,16 +977,19 @@ private:
 
 public:
     bool Flush(const CrimsonModMenuApiV1& api) {
-        if (!CRIMSON_API_HAS(api, submit_draw_commands)) return false;
-        for (size_t start=0; start<commands_.size(); start+=CRIMSON_DRAW_MAX_COMMANDS) {
-            const auto count=(std::min)(size_t(CRIMSON_DRAW_MAX_COMMANDS),commands_.size()-start);
-            if (!api.submit_draw_commands(commands_.data()+start,static_cast<uint32_t>(count))) {
-                Clear();
-                return false;
-            }
+        if (commands_.empty()) return true;
+        // 状态与图层会跨命令保持；分块提交会让超限批次只画一部分或拆断作用域。
+        // State and layer scopes span commands; chunking would partially draw an oversized batch or split a scope.
+        if (commands_.size() > CRIMSON_DRAW_MAX_COMMANDS || !CRIMSON_API_HAS(api, submit_draw_commands)) {
+            Clear();
+            return false;
         }
+        // 宿主同步复制本批次及嵌套指针；调用返回后无论成功与否都释放本地借用存储。
+        // The host copies the batch and nested pointers synchronously; release borrowed storage after the call,
+        // whether it succeeds or fails.
+        const bool submitted = api.submit_draw_commands(commands_.data(), static_cast<uint32_t>(commands_.size())) != 0;
         Clear();
-        return true;
+        return submitted;
     }
 };
 
@@ -798,6 +1070,18 @@ public:
     PathBuilder& Close() {
         if (points_.size()>2 && !overflowed_) Append({points_.front().x, points_.front().y});
         return *this;
+    }
+    // 将已展平路径用作闭合多边形裁剪；路径点复制到 DrawList 后可继续安全修改构建器。
+    // Use the flattened path as a closed polygon clip; the DrawList copies its points so the builder may be reused.
+    DrawList::StateScope Clip() {
+        if (overflowed_ || !list_ || points_.size() < 3 ||
+            points_.size() > CRIMSON_DRAW_MAX_CLIP_PATH_POINTS) return DrawList::StateScope();
+        size_t count = points_.size();
+        if (count > 1 && points_.front().x == points_.back().x && points_.front().y == points_.back().y) --count;
+        std::vector<Point> points;
+        points.reserve(count);
+        for (size_t i = 0; i < count; ++i) points.push_back({points_[i].x, points_[i].y});
+        return list_->ClipPath(points.data(), points.size());
     }
     // 提交简单多边形填充；点数不足 3 个或已超上限时返回 false。
     // Submit a simple polygon fill; returns false when fewer than 3 points or the cap is exceeded.

@@ -1810,6 +1810,13 @@ typedef struct CrimsonPathPoint {
     float y;
 } CrimsonPathPoint;
 
+typedef struct CrimsonDrawMeshVertex {
+    float x, y;
+    CrimsonColorRGBA color;
+    float u, v;
+} CrimsonDrawMeshVertex;
+
+
 // 启用：命令与嵌套指针仅在同步提交期间借用。
 // Active. Commands and nested pointers are borrowed only during synchronous submission.
 typedef enum CrimsonDrawKind {
@@ -1835,56 +1842,55 @@ typedef enum CrimsonDrawKind {
     // State: an affine transform composed with the active one, applying the child transform to geometry first;
     // state[0..5] carry m11, m12, m21, m22, dx and dy.
     CRIMSON_DRAW_STATE_TRANSFORM = 16,
-    // 状态：与当前组不透明度相乘的组透明度，值取 state[0]，收敛到 0..1。
-    // State: a group opacity multiplied into the active group alpha, taken from state[0] and clamped to 0..1.
+    // 状态：把后续图元 alpha 乘以 state[0]，范围限制到 0..1；当前不会隔离重叠图元后再作组合成。
+    // State: multiply later primitive alpha by state[0], clamped to 0..1; overlapping primitives are not isolated for group compositing.
     CRIMSON_DRAW_STATE_OPACITY = 17,
     // 文本编辑器：用既有编辑器句柄绘制，不新建生命周期。
     // Text editor: draws through an existing editor handle with no second lifetime.
     CRIMSON_DRAW_EDITOR = 18,
-    // 图层与滤镜表面：随后的命令画进一层，按 paint->layer 的滤镜链与不透明度处理，到 CRIMSON_DRAW_LAYER_END 结束。
-    // Layer and filter surface: the following commands draw into one layer, filtered and faded through
-    // paint->layer, ending at CRIMSON_DRAW_LAYER_END.
+    // 图层表面：Surface 回调只实现边界裁剪与逐图元 alpha 乘算；GPU 命令接收器拒绝此类型，滤镜当前不可用。
+    // Layer surface: Surface callbacks apply bounds clipping and per-primitive alpha only; the GPU command sink rejects this kind and filters are unavailable.
     // 滤镜只属于图层：模糊不是绘制类型，也不是单条命令的参数。
     // Filters belong to the layer alone: blur is neither a draw kind nor a single-command parameter.
-    // 调用前需要知道的上限：图层不超过 CRIMSON_MAX_LAYER_DEPTH 层，滤镜链最多 CRIMSON_MAX_LAYER_FILTERS 步，
-    // 每帧暂存不超过 CRIMSON_LAYER_SCRATCH_BYTES；超出时该层被拒绝并按不带滤镜的方式画在目标上，
-    // 宿主每个模组每会话只记录一次。
-    // Limits to know before calling: at most CRIMSON_MAX_LAYER_DEPTH layers, at most CRIMSON_MAX_LAYER_FILTERS
-    // filter steps and at most CRIMSON_LAYER_SCRATCH_BYTES of scratch per frame; beyond them the layer is rejected
-    // and drawn without filters, logged once per mod per session.
-    // include_game_frame 非零表示先取游戏画面作底；不支持画面帧的宿主整批返回 0，调用方改用兜底内容。
-    // A nonzero include_game_frame seeds the layer with the game frame; a host without frame access returns 0 for
-    // the batch and the caller falls back to its own content.
+    // 设计上最多支持 CRIMSON_MAX_LAYER_DEPTH 层与 CRIMSON_MAX_LAYER_FILTERS 条滤镜；当前宿主拒绝带滤镜的图层。
+    // The design permits CRIMSON_MAX_LAYER_DEPTH layers and CRIMSON_MAX_LAYER_FILTERS filters; the current host rejects filtered layers.
+    // include_game_frame 非零会请求游戏帧底图；当前所有宿主都拒绝该请求，调用方必须改用自己的兜底内容。
+    // A nonzero include_game_frame requests the game frame as a backdrop; every current host rejects it, so the caller must use its own fallback.
     CRIMSON_DRAW_LAYER_BEGIN = 19,
     // 结束最近的图层；没有打开的图层时整批返回 0。
     // Ends the innermost layer; with no open layer the whole batch returns 0.
     CRIMSON_DRAW_LAYER_END = 20,
-    // 离屏作用域开始：随后的命令画进 paint->surface 指定的命名表面，paint->flags 的位 0 表示先按 color 清屏。
-    // 作用域结束后表面内容仍然保留，可以跨帧画回来，因此离屏复用与上一帧的反射都走这一条路径。
-    // Begin an offscreen scope: the following commands draw into the named surface in paint->surface, and bit
-    // 0 of paint->flags clears it to color first. Contents survive the scope and can be drawn back on a later
-    // frame, so offscreen reuse and last-frame reflections both use this path.
+    // 离屏作用域占位类型；当前宿主拒绝此命令，不创建或保留可复用表面。
+    // Reserved offscreen scope kind; the current host rejects this command and creates no reusable surface.
     CRIMSON_DRAW_OFFSCREEN_BEGIN = 21,
     // 离屏作用域结束：后续命令回到上一层目标；空栈弹出被忽略并让整批返回 0。
     // End the offscreen scope so later commands return to the previous target; a pop with no open scope is
     // ignored and makes the whole batch return 0.
     CRIMSON_DRAW_OFFSCREEN_END = 22,
-    // 表面区域：把 paint->surface 的一段区域作为图像画回当前目标，包围框是目标矩形，
-    // paint->surface_source 是源区域像素坐标，paint->surface_rotation 是绕目标中心的逆旋转角，color 乘算着色。
-    // 采样 "@background" 时宿主必须在本帧提供游戏画面的可读副本，否则整批返回 0，绝不用近似结果顶替。
-    // Surface region: draw a region of paint->surface back into the current target as an image. The box is the
-    // destination rectangle, paint->surface_source holds the source region in pixels, paint->surface_rotation
-    // is the counter-rotation about the destination centre and color multiplies. Sampling "@background"
-    // requires the host's readable copy of the game frame this frame and otherwise the batch returns 0 rather
-    // than drawing an approximation.
-    CRIMSON_DRAW_SURFACE_REGION = 23
+    // 表面采样占位类型；当前宿主拒绝此命令，不支持命名离屏表面、背景采样或像素回读。
+    // Reserved surface sampling kind; the current host rejects it and does not support named offscreen surfaces, backdrop sampling or pixel readback.
+    CRIMSON_DRAW_SURFACE_REGION = 23,
+    CRIMSON_DRAW_MESH = 24,
+    // GPU 椭圆裁剪作用域；边界框定义椭圆，使用 CRIMSON_DRAW_STATE_POP 退出。
+    // GPU ellipse clip scope; its bounds define the ellipse and CRIMSON_DRAW_STATE_POP exits the scope.
+    CRIMSON_DRAW_STATE_CLIP_ELLIPSE = 25,
+    // GPU 闭合多边形裁剪作用域；path_points 提供顶点，使用 CRIMSON_DRAW_STATE_POP 退出。
+    // GPU closed polygon clip scope; path_points supplies its vertices and CRIMSON_DRAW_STATE_POP exits the scope.
+    CRIMSON_DRAW_STATE_CLIP_PATH = 26
 } CrimsonDrawKind;
 
 #define CRIMSON_DRAW_MAX_COMMANDS 32768u
 // 单条路径命令允许的最大点数；点数超过上限时宿主拒绝整批并返回 0。
 // Maximum point count for one path command; a larger list makes the host reject the whole batch and return 0.
-#define CRIMSON_DRAW_KIND_MAX CRIMSON_DRAW_LAYER_END
+// 绘制类型范围检查上界，必须与当前枚举的最后一个值保持一致。
+// Upper bound for draw-kind validation, kept in sync with the final current enum value.
+#define CRIMSON_DRAW_KIND_MAX CRIMSON_DRAW_STATE_CLIP_PATH
 #define CRIMSON_MAX_LAYER_DEPTH 8u
+#define CRIMSON_MAX_CLIP_DEPTH 8u
+#define CRIMSON_MAX_CLIP_PATH_DEPTH 4u
+// 多边形裁剪的单路径顶点上限；超出时整批拒绝。
+// Maximum vertices in one polygon clip; exceeding it rejects the full batch.
+#define CRIMSON_DRAW_MAX_CLIP_PATH_POINTS 32u
 #define CRIMSON_MAX_LAYER_FILTERS 3u
 #define CRIMSON_LAYER_SCRATCH_BYTES (2048u * 2048u * 4u)
 #define CRIMSON_DRAW_MAX_PATH_POINTS 1024u
@@ -1962,7 +1968,15 @@ typedef enum CrimsonBlendMode {
     CRIMSON_BLEND_DST_OUT = 4,
     CRIMSON_BLEND_DST_IN = 5,
     CRIMSON_BLEND_SRC_IN = 6,
-    CRIMSON_BLEND_MAX = CRIMSON_BLEND_SRC_IN
+    CRIMSON_BLEND_CLEAR = 7,
+    CRIMSON_BLEND_SRC = 8,
+    CRIMSON_BLEND_DST = 9,
+    CRIMSON_BLEND_DST_OVER = 10,
+    CRIMSON_BLEND_SRC_OUT = 11,
+    CRIMSON_BLEND_SRC_ATOP = 12,
+    CRIMSON_BLEND_DST_ATOP = 13,
+    CRIMSON_BLEND_XOR = 14,
+    CRIMSON_BLEND_MAX = CRIMSON_BLEND_XOR
 } CrimsonBlendMode;
 
 // 渐变模式与平铺：0 保持既有轴向行为。
@@ -1993,8 +2007,8 @@ typedef struct CrimsonDrawPaint {
     float gradient_angle;
     float gradient_repeat_scale;
     float gradient_repeat_offset;
-    // 图层描述，只由 CRIMSON_DRAW_LAYER_BEGIN 读取；其他类型保持为空。
-    // The layer descriptor, read only by CRIMSON_DRAW_LAYER_BEGIN; every other kind keeps it null.
+    // 图层描述，只由 CRIMSON_DRAW_LAYER_BEGIN 读取；当前仅 Surface 回调接受无滤镜图层。
+    // The layer descriptor is read only by CRIMSON_DRAW_LAYER_BEGIN; Surface callbacks currently accept unfiltered layers only.
     const CrimsonLayerEffect* layer;
     // 命名表面：离屏作用域与表面区域读取。宿主名称集合为 "@aux"、"@aux2" 与只读的 "@background"。
     // The named surface, read by the offscreen scope and the surface region. The host name set is "@aux",
@@ -2010,6 +2024,9 @@ typedef struct CrimsonDrawPaint {
     // 标志位：位 0 表示离屏作用域开始时按 color 清屏。
     // Flags: bit 0 clears the offscreen surface to color when the scope begins.
     uint32_t flags;
+    // 非零值启用两色渐变；适用于填充图形与路径描边。
+    // A nonzero value enables a two-stop gradient for filled shapes and stroked paths.
+    uint32_t gradient_enabled;
 } CrimsonDrawPaint;
 
 // 离屏作用域清屏标志。
@@ -2081,6 +2098,12 @@ typedef struct CrimsonDrawCommand {
     // The paint block carries blending, gradient and the layer descriptor, with struct_size deciding which fields
     // exist.
     const CrimsonDrawPaint* paint;
+    // Mesh 顶点数据仅在同步提交期间借用，每个三角形插值颜色与图像 UV。
+    // Mesh vertices are borrowed during synchronous submission; each triangle interpolates colour and image UV.
+    const CrimsonDrawMeshVertex* mesh_vertices;
+    uint32_t mesh_vertex_count;
+    const uint32_t* mesh_indices;
+    uint32_t mesh_index_count;
 } CrimsonDrawCommand;
 
 // C 侧调用示例：一条圆头折线描边与一条三角形填充走同一次提交。

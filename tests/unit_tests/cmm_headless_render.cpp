@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 
 // 本文件：无设备的参考光栅器实现 —— 逐个实例复刻 cmm_gpu_draw.cpp 里那段 HLSL 的顶点与像素逻辑，
 // 覆盖率用解析距离计算；图层解析路径复刻暂存区域、两遍可分离模糊、投影与按层不透明度合成，
@@ -233,17 +234,19 @@ struct FrameSources {
 // 把一段实例画进画布；画布可以是主目标，也可以是只覆盖有效区域的暂存区域。
 // Draw one stretch of instances into a canvas that is either the main target or a scratch region covering only
 // the effective area.
-void DrawInstances(const SurfaceView& canvas, const std::vector<GpuDrawBatch::Instance>& instances, unsigned first,
+void DrawInstances(const SurfaceView& canvas, const std::vector<GpuDrawBatch::Instance>& instances,
+                   const std::vector<GpuDrawBatch::ClipDescriptor>& clipDescriptors,
+                   const std::vector<cmm::rendering::Point>& clipPathVertices, unsigned first,
                    unsigned count, const FrameSources& sources, unsigned& skipped) {
     if (!canvas.pixels || !canvas.width || !canvas.height) return;
     for (unsigned index = first; index < first + count && index < instances.size(); ++index) {
         const auto& item = instances[index];
         const float kind = item.params[0];
-        // 只复刻 kind 0 至 kind 7；着色器日后新增的类型整条跳过并计数，绝不按相邻分支猜着色。
-        // Only kinds 0 to 7 are reproduced; a kind the shader grows later is skipped and counted instead of being
-        // shaded through a neighbouring branch.
+        // 只复刻已明确实现的实例类型；着色器日后新增的类型整条跳过并计数，绝不按相邻分支猜着色。
+        // Only explicitly implemented instance kinds are reproduced; a future shader kind is skipped and counted
+        // instead of being shaded through a neighbouring branch.
         if (!(kind == 0.0f || kind == 1.0f || kind == 2.0f || kind == 3.0f || kind == 4.0f || kind == 5.0f ||
-              kind == 6.0f || kind == 7.0f)) {
+              kind == 6.0f || kind == 7.0f || kind == 8.0f)) {
             ++skipped;
             continue;
         }
@@ -259,7 +262,7 @@ void DrawInstances(const SurfaceView& canvas, const std::vector<GpuDrawBatch::In
         // Pixel shader: return the premultiplied source colour with clipping and white-point mapping applied.
         const auto shade = [&](float x, float y, Rgba& out) {
             Rgba color = baseColor;
-            if (kind == 7.0f) {
+            if (kind == 7.0f || kind == 8.0f) {
                 // 三角形：三条边的有向距离取最小者为内部深度，1 像素解析边缘换成覆盖率。
                 // Triangle: the smallest signed edge distance is the interior depth, and an analytic one pixel
                 // edge turns it into coverage.
@@ -287,7 +290,25 @@ void DrawInstances(const SurfaceView& canvas, const std::vector<GpuDrawBatch::In
                                      (std::max)(std::sqrt(caX * caX + caY * caY), 0.0001f);
                     coverage = Saturate(0.5f + (std::min)(d0, (std::min)(d1, d2)));
                 }
-                color.a *= coverage;
+                if (kind == 8.0f && coverage > 0.0f && std::fabs(twiceArea) > 0.0001f) {
+                    const float w1 = ((x - ax) * (cy - ay) - (y - ay) * (cx - ax)) / twiceArea;
+                    const float w2 = ((bx - ax) * (y - ay) - (by - ay) * (x - ax)) / twiceArea;
+                    const float w0 = 1.0f - w1 - w2;
+                    const Rgba vertex{
+                        item.color[0] * w0 + item.color1[0] * w1 + item.color2[0] * w2,
+                        item.color[1] * w0 + item.color1[1] * w1 + item.color2[1] * w2,
+                        item.color[2] * w0 + item.color1[2] * w1 + item.color2[2] * w2,
+                        item.color[3] * w0 + item.color1[3] * w1 + item.color2[3] * w2};
+                    const float u = item.meshUv0[0] * w0 + item.meshUv1[0] * w1 + item.meshUv2[0] * w2;
+                    const float v = item.meshUv0[1] * w0 + item.meshUv1[1] * w1 + item.meshUv2[1] * w2;
+                    const Rgba texel = SampleLinear(sources.atlas, u, v, EdgeRule::Clamp);
+                    color.r = texel.r / (std::max)(texel.a, 0.00001f) * vertex.r;
+                    color.g = texel.g / (std::max)(texel.a, 0.00001f) * vertex.g;
+                    color.b = texel.b / (std::max)(texel.a, 0.00001f) * vertex.b;
+                    color.a = texel.a * vertex.a * coverage;
+                } else {
+                    color.a *= coverage;
+                }
             } else if (kind == 6.0f) {
                 // 常驻界面位图：轴对齐时按目标框归一化取 uv；带基底时按平行四边形反解角点坐标。
                 // A resident UI bitmap: an axis-aligned one normalises uv over the destination box, while one with
@@ -414,22 +435,88 @@ void DrawInstances(const SurfaceView& canvas, const std::vector<GpuDrawBatch::In
             return true;
         };
 
-        // 源色叠加到目标：dst = src + dst * (1 - srcA)，与 ONE / INV_SRC_ALPHA 混合状态一致。
-        // Source over destination: dst = src + dst * (1 - srcA), matching the ONE / INV_SRC_ALPHA blend state.
-        const auto blend = [&](unsigned x, unsigned y, const Rgba& source) {
+        // 混合公式使用预乘 alpha；其枚举序号与 CrimsonBlendMode 对齐。
+        // Blend equations use premultiplied alpha, and their indices match CrimsonBlendMode.
+        const auto blend = [&](unsigned x, unsigned y, const Rgba& source, unsigned mode) {
             auto* pixel = canvas.pixels + (static_cast<std::size_t>(y) * canvas.width + x) * 4;
-            const float inverse = 1.0f - std::clamp(source.a, 0.0f, 1.0f);
-            pixel[0] = Quantize(source.b + float(pixel[0]) / 255.0f * inverse);
-            pixel[1] = Quantize(source.g + float(pixel[1]) / 255.0f * inverse);
-            pixel[2] = Quantize(source.r + float(pixel[2]) / 255.0f * inverse);
-            pixel[3] = Quantize(source.a + float(pixel[3]) / 255.0f * inverse);
+            const float sourceAlpha = std::clamp(source.a, 0.0f, 1.0f);
+            const float destinationAlpha = float(pixel[3]) / 255.0f;
+            float sourceFactor = 1.0f;
+            float destinationFactor = 1.0f - sourceAlpha;
+            switch (mode) {
+            case CRIMSON_BLEND_MULTIPLY:
+            case CRIMSON_BLEND_SCREEN:
+                for (unsigned channel = 0; channel < 3; ++channel) {
+                    const float sourceValue = channel == 0 ? source.b : channel == 1 ? source.g : source.r;
+                    const float destinationValue = float(pixel[channel]) / 255.0f;
+                    const float value = mode == CRIMSON_BLEND_MULTIPLY
+                        ? sourceValue * (1.0f - destinationAlpha) + destinationValue * (1.0f - sourceAlpha) +
+                              sourceValue * destinationValue
+                        : sourceValue + destinationValue - sourceValue * destinationValue;
+                    pixel[channel] = Quantize(value);
+                }
+                pixel[3] = Quantize(sourceAlpha + destinationAlpha - sourceAlpha * destinationAlpha);
+                return;
+            case CRIMSON_BLEND_ADD:
+                destinationFactor = 1.0f;
+                break;
+            case CRIMSON_BLEND_DST_OUT:
+                sourceFactor = 0.0f;
+                destinationFactor = 1.0f - sourceAlpha;
+                break;
+            case CRIMSON_BLEND_DST_IN:
+                sourceFactor = 0.0f;
+                destinationFactor = sourceAlpha;
+                break;
+            case CRIMSON_BLEND_SRC_IN:
+                sourceFactor = destinationAlpha;
+                destinationFactor = 0.0f;
+                break;
+            case CRIMSON_BLEND_CLEAR:
+                sourceFactor = destinationFactor = 0.0f;
+                break;
+            case CRIMSON_BLEND_SRC:
+                destinationFactor = 0.0f;
+                break;
+            case CRIMSON_BLEND_DST:
+                sourceFactor = 0.0f;
+                destinationFactor = 1.0f;
+                break;
+            case CRIMSON_BLEND_DST_OVER:
+                sourceFactor = 1.0f - destinationAlpha;
+                destinationFactor = 1.0f;
+                break;
+            case CRIMSON_BLEND_SRC_OUT:
+                sourceFactor = 1.0f - destinationAlpha;
+                destinationFactor = 0.0f;
+                break;
+            case CRIMSON_BLEND_SRC_ATOP:
+                sourceFactor = destinationAlpha;
+                destinationFactor = 1.0f - sourceAlpha;
+                break;
+            case CRIMSON_BLEND_DST_ATOP:
+                sourceFactor = 1.0f - destinationAlpha;
+                destinationFactor = sourceAlpha;
+                break;
+            case CRIMSON_BLEND_XOR:
+                sourceFactor = 1.0f - destinationAlpha;
+                destinationFactor = 1.0f - sourceAlpha;
+                break;
+            default:
+                break;
+            }
+            const float sourceChannels[3]{source.b, source.g, source.r};
+            for (unsigned channel = 0; channel < 3; ++channel)
+                pixel[channel] = Quantize(sourceChannels[channel] * sourceFactor +
+                                          float(pixel[channel]) / 255.0f * destinationFactor);
+            pixel[3] = Quantize(sourceAlpha * sourceFactor + destinationAlpha * destinationFactor);
         };
 
         float cornersX[4]{};
         float cornersY[4]{};
         float minX = 0.0f, maxX = 0.0f, minY = 0.0f, maxY = 0.0f;
         unsigned vertices = 4;
-        if (kind == 7.0f) {
+        if (kind == 7.0f || kind == 8.0f) {
             // 三角形图元：第二个三角形在顶点阶段退化成一个点，因此只有第一个三角形覆盖像素。
             // Triangle primitive: the second triangle of six vertex calls collapses to a single point, so only
             // the first triangle covers pixels.
@@ -490,10 +577,57 @@ void DrawInstances(const SurfaceView& canvas, const std::vector<GpuDrawBatch::In
                 const float centreY = float(y) + canvas.originY + 0.5f;
                 if (clipped && (centreX < item.clip[0] || centreY < item.clip[1] ||
                                 centreX >= item.clip[2] || centreY >= item.clip[3])) continue;
+                bool insideShapeClips = true;
+                float shapeClipCoverage = 1.0f;
+                for (unsigned clipIndex = 0; clipIndex < item.clipDescriptorCount; ++clipIndex) {
+                    if (item.clipDescriptorIndices[clipIndex] >= clipDescriptors.size()) {
+                        insideShapeClips = false;
+                        break;
+                    }
+                    const auto& descriptor = clipDescriptors[item.clipDescriptorIndices[clipIndex]];
+                    float distanceToEdge = 0.0f;
+                    if (descriptor.kind == 1) {
+                        const float radiusX = (descriptor.bounds[2] - descriptor.bounds[0]) * 0.5f;
+                        const float radiusY = (descriptor.bounds[3] - descriptor.bounds[1]) * 0.5f;
+                        if (radiusX <= 0.0f || radiusY <= 0.0f) { insideShapeClips = false; break; }
+                        const float nx = (centreX - (descriptor.bounds[0] + radiusX)) / radiusX;
+                        const float ny = (centreY - (descriptor.bounds[1] + radiusY)) / radiusY;
+                        distanceToEdge = (std::sqrt(nx * nx + ny * ny) - 1.0f) *
+                                         (std::min)(radiusX, radiusY);
+                    } else {
+                        const unsigned vertexCount = descriptor.pathCount;
+                        if (vertexCount < 3 || descriptor.pathOffset + vertexCount > clipPathVertices.size()) {
+                            insideShapeClips = false;
+                            break;
+                        }
+                        bool inside = false;
+                        float distanceSquared = std::numeric_limits<float>::max();
+                        for (unsigned vertex = 0, previous = vertexCount - 1; vertex < vertexCount; previous = vertex++) {
+                            const auto& a = clipPathVertices[descriptor.pathOffset + previous];
+                            const auto& b = clipPathVertices[descriptor.pathOffset + vertex];
+                            const float dx = b.x - a.x, dy = b.y - a.y;
+                            const float lengthSquared = (std::max)(dx * dx + dy * dy, 1.0e-6f);
+                            const float t = Saturate(((centreX - a.x) * dx + (centreY - a.y) * dy) / lengthSquared);
+                            const float px = centreX - (a.x + t * dx), py = centreY - (a.y + t * dy);
+                            distanceSquared = (std::min)(distanceSquared, px * px + py * py);
+                            if ((a.y > centreY) != (b.y > centreY) &&
+                                centreX < dx * (centreY - a.y) / dy + a.x) inside = !inside;
+                        }
+                        distanceToEdge = std::sqrt(distanceSquared) * (inside ? -1.0f : 1.0f);
+                    }
+                    if (distanceToEdge > 0.5f) { insideShapeClips = false; break; }
+                    shapeClipCoverage *= Saturate(0.5f - distanceToEdge);
+                }
+                if (!insideShapeClips) continue;
                 if (!InsideConvex(cornersX, cornersY, vertices, centreX, centreY)) continue;
                 Rgba source{};
                 if (!shade(centreX, centreY, source)) continue;
-                blend(static_cast<unsigned>(x), static_cast<unsigned>(y), source);
+                source.r *= shapeClipCoverage;
+                source.g *= shapeClipCoverage;
+                source.b *= shapeClipCoverage;
+                source.a *= shapeClipCoverage;
+                blend(static_cast<unsigned>(x), static_cast<unsigned>(y), source,
+                      static_cast<unsigned>(std::clamp(item.params[3], 0.0f, float(CRIMSON_BLEND_MAX))));
             }
         }
     }
@@ -716,6 +850,8 @@ bool HeadlessTarget::Draw(const rendering::GpuDrawBatch& batch, const std::vecto
                           const HeadlessTarget* gameFrame, float sdrWhiteNits) {
     if (!width_ || !height_ || pixels_.empty()) return false;
     FrameSources sources;
+    const auto& clipDescriptors = batch.ClipDescriptors();
+    const auto& clipPathVertices = batch.ClipPathVertices();
     sources.atlas = FromTexture(batch.Atlas(), kAtlasWidth, kAtlasHeight);
     sources.uiAtlas = FromTexture(batch.UiAtlas(), kUiAtlasWidth, kUiAtlasHeight);
     sources.white = sdrWhiteNits;
@@ -745,7 +881,8 @@ bool HeadlessTarget::Draw(const rendering::GpuDrawBatch& batch, const std::vecto
         // 层区间之前的内容直接画进目标。
         // Content before the layer's range draws straight into the target.
         if (layer.first > cursor) {
-            DrawInstances(target, instances, cursor, layer.first - cursor, sources, skippedInstances_);
+            DrawInstances(target, instances, clipDescriptors, clipPathVertices, cursor,
+                          layer.first - cursor, sources, skippedInstances_);
             cursor = layer.first;
         }
         // 有效区域 = 范围 ∩ 裁剪 ∩ 设备，再按 3 sigma 与投影偏移的绝对值膨胀。
@@ -801,7 +938,8 @@ bool HeadlessTarget::Draw(const rendering::GpuDrawBatch& batch, const std::vecto
                                     layerArea + area > budget;
         if (rejectedReason) {
             ++rejectedLayers_;
-            DrawInstances(target, instances, layer.first, layer.count, sources, skippedInstances_);
+            DrawInstances(target, instances, clipDescriptors, clipPathVertices, layer.first,
+                          layer.count, sources, skippedInstances_);
             cursor = layer.first + layer.count;
             continue;
         }
@@ -833,7 +971,8 @@ bool HeadlessTarget::Draw(const rendering::GpuDrawBatch& batch, const std::vecto
                 }
             }
         }
-        DrawInstances(viewOf(scratch), instances, layer.first, layer.count, sources, skippedInstances_);
+        DrawInstances(viewOf(scratch), instances, clipDescriptors, clipPathVertices, layer.first,
+                      layer.count, sources, skippedInstances_);
 
         // 滤镜链按声明次序执行；边缘规则跟随层的来源：自有内容镜像，游戏画面源夹取。
         // The filter chain runs in declared order and the edge rule follows the layer's source: mirrored for its
@@ -856,8 +995,8 @@ bool HeadlessTarget::Draw(const rendering::GpuDrawBatch& batch, const std::vecto
     // 层描述之后的剩余实例照常画进目标。
     // Whatever follows the described layers draws into the target as usual.
     if (cursor < instances.size())
-        DrawInstances(target, instances, cursor, static_cast<unsigned>(instances.size()) - cursor, sources,
-                      skippedInstances_);
+        DrawInstances(target, instances, clipDescriptors, clipPathVertices, cursor,
+                      static_cast<unsigned>(instances.size()) - cursor, sources, skippedInstances_);
     return true;
 }
 

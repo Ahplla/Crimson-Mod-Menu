@@ -434,7 +434,7 @@ bool Overlay::Start(HMODULE selfModule) {
         // The DirectWrite collection is gone from the loader, so the legacy collection slot stays null; mods take the family name and font bytes instead.
         oCtx.font_collection = nullptr;
         if (measureHost) QueryPerformanceCounter(&modStart);
-        ModRegistry::Instance().RenderOverlayLayers(oCtx);
+        ModRegistry::Instance().RenderOverlayLayers(oCtx, dc);
         if (measureHost) QueryPerformanceCounter(&modEnd);
 
         // 若菜单处于打开或关闭淡出状态，在最上层绘制模组菜单 UI

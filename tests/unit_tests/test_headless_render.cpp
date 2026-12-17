@@ -208,6 +208,285 @@ int TestPrimitiveKinds() {
     return 0;
 }
 
+int TestAppendRollbackKeepsPriorClip() {
+    GpuDrawBatch batch;
+    batch.Begin(nullptr);
+
+    CrimsonDrawCommand clip{};
+    clip.kind = CRIMSON_DRAW_STATE_CLIP;
+    clip.left = 8.0f;
+    clip.top = 9.0f;
+    clip.right = 48.0f;
+    clip.bottom = 49.0f;
+    HEADLESS_EXPECT(batch.Append(&clip, 1));
+
+    CrimsonDrawCommand rejected[2]{};
+    rejected[0].kind = CRIMSON_DRAW_STATE_POP;
+    rejected[1].kind = CRIMSON_DRAW_BGRA;
+    HEADLESS_EXPECT(!batch.Append(rejected, 2));
+
+    CrimsonDrawCommand draw{};
+    draw.kind = CRIMSON_DRAW_FILL_RECT;
+    draw.left = 0.0f;
+    draw.top = 0.0f;
+    draw.right = 56.0f;
+    draw.bottom = 56.0f;
+    draw.color = Rgba(255, 255, 255, 255);
+    HEADLESS_EXPECT(batch.Append(&draw, 1));
+    HEADLESS_EXPECT(batch.Instances().size() == 1);
+    const auto& clipped = batch.Instances().front();
+    HEADLESS_EXPECT(clipped.clip[0] == 8.0f && clipped.clip[1] == 9.0f &&
+                    clipped.clip[2] == 48.0f && clipped.clip[3] == 49.0f);
+
+    CrimsonDrawCommand popAndDraw[2]{};
+    popAndDraw[0].kind = CRIMSON_DRAW_STATE_POP;
+    popAndDraw[1] = draw;
+    HEADLESS_EXPECT(batch.Append(popAndDraw, 2));
+    HEADLESS_EXPECT(batch.Instances().size() == 2);
+    const auto& unclipped = batch.Instances().back();
+    HEADLESS_EXPECT(unclipped.clip[0] == 0.0f && unclipped.clip[1] == 0.0f &&
+                    unclipped.clip[2] == 0.0f && unclipped.clip[3] == 0.0f);
+    return 0;
+}
+
+int TestEllipseClipNestingAndRollback() {
+    GpuDrawBatch batch;
+    batch.Begin(nullptr);
+    CrimsonDrawCommand commands[3]{};
+    commands[0].kind = CRIMSON_DRAW_STATE_CLIP;
+    commands[0].left = 8.0f; commands[0].top = 8.0f;
+    commands[0].right = 56.0f; commands[0].bottom = 56.0f;
+    commands[1].kind = CRIMSON_DRAW_STATE_CLIP_ELLIPSE;
+    commands[1].left = 8.0f; commands[1].top = 8.0f;
+    commands[1].right = 56.0f; commands[1].bottom = 56.0f;
+    commands[2].kind = CRIMSON_DRAW_STATE_CLIP_ELLIPSE;
+    commands[2].left = 16.0f; commands[2].top = 16.0f;
+    commands[2].right = 48.0f; commands[2].bottom = 48.0f;
+    HEADLESS_EXPECT(batch.Append(commands, 3));
+
+    CrimsonDrawCommand draw{};
+    draw.kind = CRIMSON_DRAW_FILL_RECT;
+    draw.left = 0.0f; draw.top = 0.0f; draw.right = 64.0f; draw.bottom = 64.0f;
+    draw.color = Rgba(240, 80, 20, 255);
+    HEADLESS_EXPECT(batch.Append(&draw, 1));
+    HEADLESS_EXPECT(batch.Instances().size() == 1);
+    HEADLESS_EXPECT(batch.Instances()[0].clipDescriptorCount == 2);
+    HEADLESS_EXPECT(batch.ClipDescriptors()[0].kind == 1 && batch.ClipDescriptors()[1].kind == 1);
+
+    HeadlessTarget target;
+    target.Resize(kSize, kSize);
+    HEADLESS_EXPECT(target.Draw(batch));
+    std::uint8_t pixel[4]{};
+    HEADLESS_EXPECT(target.Sample(32, 32, pixel) && pixel[3] == 255);
+    HEADLESS_EXPECT(target.Sample(17, 17, pixel) && pixel[3] == 0);
+    HEADLESS_EXPECT(target.Sample(10, 32, pixel) && pixel[3] == 0);
+
+    CrimsonDrawCommand overflow[CRIMSON_MAX_CLIP_DEPTH + 1]{};
+    for (unsigned i = 0; i < CRIMSON_MAX_CLIP_DEPTH + 1; ++i) {
+        overflow[i].kind = CRIMSON_DRAW_STATE_CLIP_ELLIPSE;
+        overflow[i].left = 1.0f; overflow[i].top = 1.0f;
+        overflow[i].right = 63.0f; overflow[i].bottom = 63.0f;
+    }
+    HEADLESS_EXPECT(!batch.Append(overflow, CRIMSON_MAX_CLIP_DEPTH + 1));
+    CrimsonDrawCommand pop = {};
+    pop.kind = CRIMSON_DRAW_STATE_POP;
+    HEADLESS_EXPECT(batch.Append(&pop, 1));
+    HEADLESS_EXPECT(batch.Append(&draw, 1));
+    HEADLESS_EXPECT(batch.Instances().back().clipDescriptorCount == 2);
+    const CrimsonPathPoint shortPath[]{{0.0f, 0.0f}, {1.0f, 1.0f}};
+    CrimsonDrawCommand rollback[2]{};
+    rollback[0].kind = CRIMSON_DRAW_STATE_POP;
+    rollback[1].kind = CRIMSON_DRAW_STATE_CLIP_PATH;
+    rollback[1].left = 0.0f; rollback[1].top = 0.0f;
+    rollback[1].right = 1.0f; rollback[1].bottom = 1.0f;
+    rollback[1].path_points = shortPath;
+    rollback[1].path_point_count = 2;
+    HEADLESS_EXPECT(!batch.Append(rollback, 2));
+    HEADLESS_EXPECT(batch.Append(&draw, 1));
+    HEADLESS_EXPECT(batch.Instances().back().clipDescriptorCount == 1);
+
+    GpuDrawBatch edgeBatch;
+    edgeBatch.Begin(nullptr);
+    CrimsonDrawCommand edgeCommands[2]{};
+    edgeCommands[0].kind = CRIMSON_DRAW_STATE_CLIP_ELLIPSE;
+    edgeCommands[0].left = 8.5f; edgeCommands[0].top = 8.5f;
+    edgeCommands[0].right = 56.5f; edgeCommands[0].bottom = 56.5f;
+    edgeCommands[1] = draw;
+    HEADLESS_EXPECT(edgeBatch.Append(edgeCommands, 2));
+    HeadlessTarget edgeTarget;
+    edgeTarget.Resize(kSize, kSize);
+    HEADLESS_EXPECT(edgeTarget.Draw(edgeBatch));
+    HEADLESS_EXPECT(edgeTarget.Sample(8, 32, pixel));
+    HEADLESS_EXPECT(pixel[3] >= 127 && pixel[3] <= 128);
+    HEADLESS_EXPECT(edgeTarget.Sample(7, 32, pixel) && pixel[3] == 0);
+
+    GpuDrawBatch pathBatch;
+    pathBatch.Begin(nullptr);
+    CrimsonPathPoint triangle[]{{8.5f, 8.5f}, {56.5f, 8.5f}, {32.5f, 56.5f}};
+    CrimsonDrawCommand pathCommands[2]{};
+    pathCommands[0].kind = CRIMSON_DRAW_STATE_CLIP_PATH;
+    pathCommands[0].left = 8.5f; pathCommands[0].top = 8.5f;
+    pathCommands[0].right = 56.5f; pathCommands[0].bottom = 56.5f;
+    pathCommands[0].path_points = triangle;
+    pathCommands[0].path_point_count = 3;
+    pathCommands[1] = draw;
+    HEADLESS_EXPECT(pathBatch.Append(pathCommands, 2));
+    HEADLESS_EXPECT(pathBatch.Instances()[0].clipDescriptorCount == 1);
+    HEADLESS_EXPECT(pathBatch.ClipDescriptors()[0].kind == 2 && pathBatch.ClipPathVertices().size() == 3);
+    HeadlessTarget pathTarget;
+    pathTarget.Resize(kSize, kSize);
+    HEADLESS_EXPECT(pathTarget.Draw(pathBatch));
+    HEADLESS_EXPECT(pathTarget.Sample(32, 20, pixel) && pixel[3] == 255);
+    HEADLESS_EXPECT(pathTarget.Sample(12, 50, pixel) && pixel[3] == 0);
+    return 0;
+}
+
+int TestDrawListClipScopes() {
+    crimson::DrawList list;
+    const crimson::Point polygon[]{{4.0f, 4.0f}, {60.0f, 4.0f}, {32.0f, 60.0f}};
+    {
+        auto clip = list.ClipPath(polygon, 3);
+        HEADLESS_EXPECT(clip.Active());
+        list.Rect({0.0f, 0.0f}, {64.0f, 64.0f}, crimson::Paint{Rgba(1, 2, 3, 255), 0.0f});
+    }
+    HEADLESS_EXPECT(list.Size() == 3);
+    HEADLESS_EXPECT(list.At(0).kind == CRIMSON_DRAW_STATE_CLIP_PATH);
+    HEADLESS_EXPECT(list.At(0).path_point_count == 3);
+    HEADLESS_EXPECT(list.At(2).kind == CRIMSON_DRAW_STATE_POP);
+    const crimson::Point invalid[]{{0.0f, 0.0f}, {1.0f, 1.0f}};
+    auto rejected = list.ClipPath(invalid, 2);
+    HEADLESS_EXPECT(!rejected.Active() && list.Size() == 3);
+    return 0;
+}
+
+// 图像辅助函数必须生成可检查的四边形网格，并在圆角图像结束后恢复裁剪状态。
+// Image helpers must emit an inspectable quad mesh and restore clipping after rounded image submission.
+int TestDrawListImageQuadAndRoundedImage() {
+    crimson::Surface image(8, 6);
+    image.Clear(Rgba(40, 80, 120, 255));
+    crimson::DrawList list;
+    const std::array<crimson::Point, 4> corners{{{10.0f, 12.0f}, {50.0f, 8.0f}, {54.0f, 42.0f}, {14.0f, 46.0f}}};
+    HEADLESS_EXPECT(list.ImageQuad(corners, image, crimson::Paint{}, {2.0f, 1.0f}, {6.0f, 5.0f}));
+    const auto& quad = list.At(0);
+    HEADLESS_EXPECT(quad.kind == CRIMSON_DRAW_MESH && quad.mesh_vertex_count == 4 && quad.mesh_index_count == 6);
+    HEADLESS_EXPECT(std::fabs(quad.mesh_vertices[0].u - 0.25f) < 0.0001f);
+    HEADLESS_EXPECT(std::fabs(quad.mesh_vertices[0].v - (1.0f / 6.0f)) < 0.0001f);
+    const auto beforeInvalid = list.Size();
+    const std::array<crimson::Point, 4> invalid{{{0, 0}, {1, 0}, {1, 1}, {NAN, 1}}};
+    HEADLESS_EXPECT(!list.ImageQuad(invalid, image, crimson::Paint{}));
+    HEADLESS_EXPECT(list.Size() == beforeInvalid);
+
+    list.Clear();
+    HEADLESS_EXPECT(list.RoundedImage({4.0f, 5.0f}, {44.0f, 35.0f}, image, 6.0f));
+    HEADLESS_EXPECT(list.Size() == 3);
+    HEADLESS_EXPECT(list.At(0).kind == CRIMSON_DRAW_STATE_CLIP_PATH && list.At(0).path_point_count == 24);
+    HEADLESS_EXPECT(list.At(1).kind == CRIMSON_DRAW_BGRA);
+    HEADLESS_EXPECT(list.At(2).kind == CRIMSON_DRAW_STATE_POP);
+    const auto beforeBadRadius = list.Size();
+    HEADLESS_EXPECT(!list.RoundedImage({4.0f, 5.0f}, {44.0f, 35.0f}, image, -1.0f));
+    HEADLESS_EXPECT(list.Size() == beforeBadRadius);
+    return 0;
+}
+
+int TestCpuSurfaceAlphaMask() {
+    crimson::Surface image(3, 1);
+    crimson::Surface mask(2, 1);
+    image.Clear({255, 40, 20, 255});
+    mask.Clear({255, 255, 255, 128});
+    image.Mask(mask, 1, 0);
+    const auto* pixels = image.Data();
+    HEADLESS_EXPECT(pixels[3] == 0 && pixels[7] == 128 && pixels[11] == 128);
+    HEADLESS_EXPECT(pixels[4] == 0 && pixels[8] > 0);
+    image.Mask(image);
+    return 0;
+}
+
+int TestPaintBlendAndGradientOptions() {
+    GpuDrawBatch batch;
+    batch.Begin(nullptr);
+    CrimsonDrawCommand command{};
+    command.kind = CRIMSON_DRAW_FILL_RECT;
+    command.left = 1.0f;
+    command.top = 2.0f;
+    command.right = 20.0f;
+    command.bottom = 21.0f;
+    command.color = Rgba(255, 128, 32, 192);
+    CrimsonDrawPaint paint{};
+    paint.struct_size = sizeof(paint);
+    command.paint = &paint;
+    for (int mode = CRIMSON_BLEND_NORMAL; mode <= CRIMSON_BLEND_MAX; ++mode) {
+        paint.blend_mode = mode;
+        HEADLESS_EXPECT(batch.Append(&command, 1));
+        HEADLESS_EXPECT(static_cast<int>(batch.Instances().back().params[3]) == mode);
+    }
+    const auto priorCount = batch.Instances().size();
+    paint.blend_mode = CRIMSON_BLEND_MAX + 1;
+    HEADLESS_EXPECT(!batch.Append(&command, 1));
+    HEADLESS_EXPECT(batch.Instances().size() == priorCount);
+
+    command.kind = CRIMSON_DRAW_FILL_RECT_GRADIENT;
+    command.color_secondary = Rgba(0, 64, 255, 64);
+    paint.blend_mode = CRIMSON_BLEND_NORMAL;
+    for (int gradient = CRIMSON_GRADIENT_AXIS; gradient <= CRIMSON_GRADIENT_CONIC; ++gradient) {
+        for (int tiling = CRIMSON_GRADIENT_CLAMP; tiling <= CRIMSON_GRADIENT_MIRROR; ++tiling) {
+            paint.gradient_mode = gradient;
+            paint.gradient_tiling = tiling;
+            paint.gradient_angle = 0.35f;
+            paint.gradient_repeat_scale = 2.0f;
+            paint.gradient_repeat_offset = 0.25f;
+            HEADLESS_EXPECT(batch.Append(&command, 1));
+            const auto& instance = batch.Instances().back();
+            HEADLESS_EXPECT(static_cast<int>(instance.uvBasis[0]) == gradient);
+            HEADLESS_EXPECT(std::fabs(instance.uvBasis[1] - 0.35f) < 0.0001f);
+            HEADLESS_EXPECT(std::fabs(instance.uvBasis[2] - (tiling == CRIMSON_GRADIENT_MIRROR ? -2.0f :
+                                                               tiling == CRIMSON_GRADIENT_REPEAT ? 2.0f : 0.0f)) < 0.0001f);
+            HEADLESS_EXPECT(std::fabs(instance.uvBasis[3] - 0.25f) < 0.0001f);
+        }
+    }
+    const auto gradientCount = batch.Instances().size();
+    paint.gradient_mode = CRIMSON_GRADIENT_CONIC + 1;
+    HEADLESS_EXPECT(!batch.Append(&command, 1));
+    HEADLESS_EXPECT(batch.Instances().size() == gradientCount);
+    return 0;
+}
+
+// 绘制列表复制与移动后，样式、图层和滤镜仍须指向各自列表拥有的数据。
+// After copying or moving a draw list, paints, layers and filters must still point to data owned by that list.
+int TestDrawListOwnedPaintPointers() {
+    crimson::DrawList source;
+    crimson::Paint paint{};
+    paint.color = Rgba(80, 120, 200, 255);
+    paint.blend = crimson::Blend::Multiply;
+    source.Rect({1.0f, 2.0f}, {20.0f, 24.0f}, paint, 3.0f);
+    {
+        auto layer = source.Layer({0.0f, 0.0f}, {32.0f, 32.0f}, 0.75f,
+                                  {crimson::LayerFilter::Blur(3.0f)});
+        crimson::Paint fill{};
+        fill.color = Rgba(255, 255, 255, 255);
+        source.Rect({2.0f, 3.0f}, {12.0f, 13.0f}, fill);
+    }
+    const auto& original = source.Commands();
+    HEADLESS_EXPECT(original.size() == 4);
+    HEADLESS_EXPECT(original[0].paint && original[1].paint && original[1].paint->layer);
+    HEADLESS_EXPECT(original[1].paint->layer->filter_count == 1);
+    HEADLESS_EXPECT(original[1].paint->layer->filters[0].kind == CRIMSON_LAYER_BLUR);
+
+    crimson::DrawList copied(source);
+    const auto& copy = copied.Commands();
+    HEADLESS_EXPECT(copy[0].paint && copy[0].paint != original[0].paint);
+    HEADLESS_EXPECT(copy[1].paint && copy[1].paint != original[1].paint && copy[1].paint->layer);
+    HEADLESS_EXPECT(copy[1].paint->layer != original[1].paint->layer);
+    HEADLESS_EXPECT(copy[1].paint->layer->filters != original[1].paint->layer->filters);
+    HEADLESS_EXPECT(copy[1].paint->layer->filters[0].kind == CRIMSON_LAYER_BLUR);
+
+    crimson::DrawList moved(std::move(copied));
+    const auto& move = moved.Commands();
+    HEADLESS_EXPECT(move[0].paint && move[1].paint && move[1].paint->layer);
+    HEADLESS_EXPECT(move[1].paint->layer->filter_count == 1);
+    HEADLESS_EXPECT(move[1].paint->layer->filters[0].kind == CRIMSON_LAYER_BLUR);
+    return 0;
+}
+
 int TestAtlasGradientAndUiBitmapKinds() {
     // kind 3 图集图像：左半红右半蓝，检验 UV 方向、图集块取址与目标框映射。
     // kind 3 atlas image: red on the left and blue on the right, verifying UV direction, block addressing and
@@ -644,6 +923,39 @@ int TestTriangleKind() {
         HEADLESS_EXPECT(pixel[3] == 0);
     }
     std::printf("[PASS] HeadlessRenderTriangleKind\n");
+    return 0;
+}
+
+int TestTexturedVertexColorMesh() {
+    HeadlessTarget target;
+    target.Resize(kSize, kSize);
+    GpuDrawBatch batch;
+    batch.Begin(nullptr);
+    const std::uint8_t texture[16] = {255,255,255,255, 255,255,255,255,
+                                      255,255,255,255, 255,255,255,255};
+    const CrimsonDrawMeshVertex vertices[3] = {
+        {4.0f, 4.0f, Rgba(255,0,0,255), 0.0f, 0.0f},
+        {60.0f, 4.0f, Rgba(0,255,0,255), 1.0f, 0.0f},
+        {4.0f, 60.0f, Rgba(0,0,255,255), 0.0f, 1.0f}};
+    const std::uint32_t indices[3] = {0,1,2};
+    CrimsonDrawCommand command{};
+    command.kind = CRIMSON_DRAW_MESH;
+    command.pixels = texture;
+    command.pixel_width = 2;
+    command.pixel_height = 2;
+    command.stride = 8;
+    command.byte_count = sizeof(texture);
+    command.mesh_vertices = vertices;
+    command.mesh_vertex_count = 3;
+    command.mesh_indices = indices;
+    command.mesh_index_count = 3;
+    HEADLESS_EXPECT(batch.Append(&command, 1));
+    HEADLESS_EXPECT(batch.Instances().size() == 1);
+    HEADLESS_EXPECT(batch.Instances()[0].params[0] == 8.0f);
+    HEADLESS_EXPECT(target.Draw(batch));
+    std::uint8_t pixel[4]{};
+    HEADLESS_EXPECT(target.Sample(20, 20, pixel));
+    HEADLESS_EXPECT(pixel[0] > 40 && pixel[1] > 40 && pixel[2] > 40 && pixel[3] > 240);
     return 0;
 }
 
@@ -1129,7 +1441,10 @@ int TestHeadlessRenderAtlasKinds() {
     return TestRotatedBitmapKind();
 }
 int TestHeadlessRenderText() { return TestTextKind(); }
-int TestHeadlessRenderTriangles() { return TestTriangleKind(); }
+int TestHeadlessRenderTriangles() {
+    if (TestTriangleKind() != 0) return 1;
+    return TestTexturedVertexColorMesh();
+}
 // 图层解析路径：模糊、裁剪、回退与投影。
 // The layer resolution path: blur, clipping, fallback and shadow.
 int TestHeadlessRenderLayers() {
@@ -1258,6 +1573,13 @@ int TestHeadlessRenderSettingsPage() {
 // 汇总入口：测试主程序调用一次即可覆盖全部断言。
 // The aggregate entry point: one call from the test main program covers every assertion.
 int TestHeadlessRender() {
+    if (TestAppendRollbackKeepsPriorClip() != 0) return 1;
+    if (TestEllipseClipNestingAndRollback() != 0) return 1;
+    if (TestDrawListClipScopes() != 0) return 1;
+    if (TestDrawListImageQuadAndRoundedImage() != 0) return 1;
+    if (TestCpuSurfaceAlphaMask() != 0) return 1;
+    if (TestPaintBlendAndGradientOptions() != 0) return 1;
+    if (TestDrawListOwnedPaintPointers() != 0) return 1;
     if (TestHeadlessRenderPrimitives() != 0) return 1;
     if (TestHeadlessRenderAtlasKinds() != 0) return 1;
     if (TestHeadlessRenderText() != 0) return 1;

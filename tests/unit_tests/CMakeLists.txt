@@ -18,6 +18,7 @@ add_executable(cmm_unit_tests
     test_hook_pool.cpp
     test_callback_watchdog.cpp
     test_api_versions.cpp
+    test_blend_pixels.cpp
     test_sdk_compat.cpp
     test_sdk_compat_ansi.cpp
     test_sdk_app.cpp
@@ -52,6 +53,7 @@ add_executable(cmm_unit_tests
     test_gfx_surface.cpp
     cmm_headless_render.cpp
     test_headless_render.cpp
+    test_gpu_layer_pixels.cpp
     test_path_draw.cpp
     test_public_page_route.cpp
     test_api_gfx_parity.cpp
@@ -156,16 +158,12 @@ target_link_libraries(cmm_unit_tests PRIVATE
     dcomp
     dxgi
     d3dcompiler
-    d2d1
-    dwrite
-    windowscodecs
     xinput9_1_0
     xaudio2
     bcrypt
     version
     psapi
     pdh
-    gdi32
     user32
     imm32
     ole32
