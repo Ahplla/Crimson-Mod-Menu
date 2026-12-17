@@ -480,7 +480,7 @@ void RemoveHud(HudState& state) {
 
 Each layer call reports its own result, so no capability check is needed: a host without overlay support returns false and the example continues without a HUD. Connect the client once before drawing begins. RemoveHud starts layer cleanup; retain HudState until active drawing has finished.
 
-This is the crimson::Client and crimson::Mod variant of [registering a layer](Overlays.md#registering-a-layer); the crimson::App variant needs no CrimsonOverlayLayer, and the C variant fills a CrimsonDrawLayer. Text is submitted through the client, so an unchanged 1.1.0 source that passes ctx->d2d1_render_target to DrawOverlayText compiles and draws the same text. That Direct2D pointer is deprecated and null on a command layer.
+This is the crimson::Client and crimson::Mod variant of [registering a layer](Overlays.md#registering-a-layer); the crimson::App variant needs no CrimsonOverlayLayer, and the C variant fills a CrimsonDrawLayer. The legacy render target field is always null and old direct drawing entry points are empty compatibility stubs. Update drawing code to submit commands through the current SDK.
 
 Drawing commands also work in a custom row or custom page render callback. Use the virtual coordinates in its render context. Submit before the callback returns, keep any borrowed text and image data alive through submission and handle a failed result. Include only crimson_mod_menu.hpp in mod code to use Client, DrawList and Surface. See [Drawing layers](Overlays.md#submitting-commands).
 

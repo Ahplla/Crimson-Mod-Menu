@@ -9,6 +9,24 @@ Crimson Mod Menu provides Present and DirectComposition for the menu and command
 
 See [drawing layers](Overlays.md) for callback responsibilities and the conditions for submitting a layer. An API table member can be present even when the active renderer cannot provide a particular effect. Prepare a fallback and check the result of the actual request.
 
+## Drawing command support
+
+The SDK collects commands and submits them through the existing CrimsonModMenuApiV1 table. The host copies command data synchronously, so arrays and strings only need to remain valid until submit_draw_commands returns. The same public submission entry is used by the compact performance overlay.
+
+| Capability | Current behavior |
+| --- | --- |
+| Text, lines, rectangles, rounded rectangles, ellipses, BGRA images and polygon paths | Supported by the GPU batch. Text uses the active game-language font stack and then installed font fallback. |
+| Clip, affine transform and opacity scopes | The GPU batch and Surface callback support clipping. Transform scopes are accepted only by the Surface callback. The Surface callback applies opacity per primitive; the GPU batch rejects transform and opacity scopes. |
+| Two-stop linear gradient | Supported by the Surface callback and GPU batch. |
+| Radial and conic gradients, repeat and mirror tiling | The GPU batch implements these modes through the paint parameters. |
+| Normal, Multiply, Screen, Add, DstOut, DstIn and SrcIn blending | Applied by the GPU command batch when supplied through CrimsonDrawPaint. |
+| Layer bounds and opacity | The Surface callback clips the bounded area and applies opacity per primitive. The GPU batch rejects layer scopes. |
+| Layer filter chains, including blur, shadow, tint, noise and color matrix | Descriptors are declared, but filtered layers are rejected by the command consumer. |
+| Game-frame backdrop sampling | Rejected by all current hosts because no game-frame sampler is connected to the drawing API. |
+| Named offscreen surfaces and drawing a stored surface back as an image | Not implemented. These commands are rejected. Pixel readback is unavailable. |
+
+Check the return value of every submission. A failed submission means the requested command batch was not accepted; draw a fallback only when the mod can preserve the intended behavior. Do not assume a declared enum or a populated function-table slot means the active renderer implements the effect. The table above describes behavior currently observable by mods.
+
 ## Text and scale
 
 The menu chooses the game font for the active language and falls back to installed fonts. For host-rendered text use a null custom_font_family. Overlay positions use screen pixels. The menu, custom rows and custom pages use virtual coordinates and scale with the viewport. See [fonts](Fonts.md) and [custom pages](Pages.md).
