@@ -1251,11 +1251,7 @@ void OverlayInput::Reset() {
     m_lastNavDir = 0;
     m_navHoldStartTick = 0;
     m_lastNavRepeatTick = 0;
-    // 重置轮询防抖时间戳，避免单元测试中上一次轮询残留导致 120ms 防重复窗口误阻塞 Toggle 动作
-    // Reset poll debounce timestamps so unit tests are never blocked by a 120 ms dedup window left by a previous polling call
-    m_lastPollToggleTick.store(0, std::memory_order_release);
     m_lastPollEscTick.store(0, std::memory_order_release);
-    m_lastWndProcToggleTick.store(0, std::memory_order_release);
     m_lastWndProcEscTick.store(0, std::memory_order_release);
 }
 
@@ -1900,6 +1896,8 @@ LRESULT CALLBACK OverlayInput::SubclassWndProc(HWND hwnd, UINT msg, WPARAM wPara
         return 0;
     }
 
+    if (!self.IsMenuOpen() && (msg == WM_KEYUP || msg == WM_SYSKEYUP)) self.OnToggleKeyUp(wParam);
+
     // 关闭用的 Esc 必须先经过守卫，即使用户把 Esc 本身配置成菜单开关键。
     // Closing Esc must reach the guard first, even when Esc itself is configured as the menu toggle.
     if (!self.IsMenuOpen() && wParam == VK_ESCAPE &&
@@ -1921,14 +1919,7 @@ LRESULT CALLBACK OverlayInput::SubclassWndProc(HWND hwnd, UINT msg, WPARAM wPara
         // 文本编辑时，会输入字符的开关键（如 M）交给输入框，不关闭菜单。
         // While editing text, a toggle key that types a character (such as M) goes to the text field and does not close the menu.
         if ((lParam & (1LL << 30)) == 0 && !self.IsCapturingKeybind() && !self.ToggleBindingTypesText()) {
-            const ULONGLONG now = GetTickCount64();
-            self.m_lastWndProcToggleTick.store(now, std::memory_order_release);
-            // 若 120ms 内已由轮询兜底派发过 ToggleOpen，则避免重复触发
-            // Skip if fallback polling already dispatched ToggleOpen within 120 ms
-            if (now - self.m_lastPollToggleTick.load(std::memory_order_acquire) > 120) {
-                self.SetActiveDevice(InputDevice::KeyboardMouse);
-                self.PushAction(OverlayAction::ToggleOpen);
-            }
+            self.OnToggleKeyDown();
             return 0;
         }
     }
@@ -2198,7 +2189,7 @@ bool OverlayInput::ConsumeImeShortcutCharacter(wchar_t character) noexcept {
 // 菜单打开时的消息处理入口；返回 true 表示消息已被消费
 // Message handler while the menu is open; returns true when the message was consumed
 bool OverlayInput::HandleWin32Message(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
-    (void)hwnd;
+    if (msg == WM_KEYUP || msg == WM_SYSKEYUP) OnToggleKeyUp(wParam);
     // [GameHTML] clickeffectpanel.html:69-73 #ClickEffect 独立于控件拾取；在编辑、录制和弹窗消费之前记录按下。
     // [GameHTML] clickeffectpanel.html:69-73 #ClickEffect is independent of picking; capture presses before editors, binding capture and modals consume them.
     if (msg == WM_LBUTTONDOWN || msg == WM_LBUTTONDBLCLK ||
@@ -2551,11 +2542,7 @@ bool OverlayInput::HandleWin32Message(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             // 再按一次开关热键则关闭菜单
             // Pressing the toggle hotkey again closes the menu
             if (MatchesToggleKey(vk)) {
-                const ULONGLONG now = GetTickCount64();
-                m_lastWndProcToggleTick.store(now, std::memory_order_release);
-                if (!isRepeat && (now - m_lastPollToggleTick.load(std::memory_order_acquire) > 120)) {
-                    PushAction(OverlayAction::ToggleOpen);
-                }
+                if (!isRepeat) OnToggleKeyDown();
                 return true;
             }
             // 轮盘内 Z 与 C 移动高亮条目、A 与 D 调节数值，方向键不参与轮盘操作；弹窗占用时输入仍交给弹窗处理。
@@ -3183,6 +3170,49 @@ void OverlayInput::ProcessRadialKeyState(bool keyDown, bool foreground) {
     m_prevRadialKeyDown = held;
 }
 
+void OverlayInput::OnToggleKeyDown() {
+    // 轮询已经派发时，迟到的首次按下消息属于同一次按键。重复消息在调用前已过滤。
+    // A late first keydown can belong to a press already handled by polling. Callers filter repeats.
+    if (m_toggleSource.exchange(ToggleSource::Window, std::memory_order_acq_rel) == ToggleSource::Poll) return;
+    SetActiveDevice(InputDevice::KeyboardMouse);
+    PushAction(OverlayAction::ToggleOpen);
+}
+
+void OverlayInput::OnToggleKeyUp(WPARAM key) {
+    // 两次轮询之间也可能松开再按下。下一条首次按下消息不再属于上次轮询。
+    // A release between polls makes the next keydown a new press even if we missed the up sample.
+    if (key != m_toggleKeyCode.load(std::memory_order_acquire)) return;
+    auto expected = ToggleSource::Poll;
+    m_toggleSource.compare_exchange_strong(expected, ToggleSource::Window);
+}
+
+void OverlayInput::ProcessToggleKeyState(bool keyDown, bool attached, bool foreground, ULONGLONG now) {
+    const bool rising = keyDown && !m_prevF5Down;
+    m_prevF5Down = keyDown;
+    if (!keyDown) {
+        auto owner = m_toggleSource.load(std::memory_order_acquire);
+        if (owner != ToggleSource::None) m_toggleSource.compare_exchange_strong(owner, ToggleSource::None);
+        m_toggleFallbackFired = false;
+        return;
+    }
+    if (rising) {
+        m_toggleRisingTick = now;
+        m_toggleFallbackFired = false;
+    }
+    if (!foreground) {
+        m_toggleFallbackFired = true;
+        return;
+    }
+    // 已附加时给窗口消息留出 35ms，未附加时只在按下的第一帧触发。
+    // Give WndProc 35 ms when attached. Without a window, only fire on the rising edge.
+    if (m_toggleFallbackFired || (attached ? now - m_toggleRisingTick < 35 : !rising)) return;
+    m_toggleFallbackFired = true;
+    auto expected = ToggleSource::None;
+    if (!m_toggleSource.compare_exchange_strong(expected, ToggleSource::Poll)) return;
+    SetActiveDevice(InputDevice::KeyboardMouse);
+    PushAction(OverlayAction::ToggleOpen);
+}
+
 // 每帧更新：全局热键检测（未附加窗口或被其他 ASI 截获时也能可靠开关）、ESC 延迟兜底、光标兜底与手柄轮询
 // Per-frame update: global hotkey detection (works even without WndProc or if another ASI intercepts it), delayed ESC fallback, cursor fallback and gamepad polling
 void OverlayInput::UpdateFrame() {
@@ -3217,8 +3247,8 @@ void OverlayInput::UpdateFrame() {
     if (code != VK_CONTROL && (readKey(VK_CONTROL) & 0x8000)) mods |= 1u;
     if (code != VK_MENU && (readKey(VK_MENU) & 0x8000)) mods |= 2u;
     if (code != VK_SHIFT && (readKey(VK_SHIFT) & 0x8000)) mods |= 4u;
-    const bool toggleKeyDown = code != 0u && (readKey(static_cast<int>(code)) & 0x8000) != 0 &&
-        mods == m_toggleKeyMods.load(std::memory_order_acquire);
+    const bool mainKeyDown = code != 0u && (readKey(static_cast<int>(code)) & 0x8000) != 0;
+    const bool toggleKeyDown = mainKeyDown && mods == m_toggleKeyMods.load(std::memory_order_acquire);
 
     // 录制快捷键期间不响应开关热键；文本编辑时会输入字符的开关键也不兜底触发，且按住到编辑结束也不补发。
     // Consume the press used by the picker, even after capture completes. Do not replay it after release.
@@ -3226,34 +3256,11 @@ void OverlayInput::UpdateFrame() {
     const bool capturedPress = m_capturedKeyboardPress.Blocks(code, [readKey](unsigned vk) {
         return (readKey(static_cast<int>(vk)) & 0x8000) != 0;
     });
-    if (capturing || capturedPress || ToggleBindingTypesText()) {
+    if (mainKeyDown && (!toggleKeyDown || capturing || capturedPress || ToggleBindingTypesText())) {
         m_prevF5Down = toggleKeyDown;
-        m_toggleFallbackFired = toggleKeyDown;
+        m_toggleFallbackFired = true;
     } else {
-        const bool keyDown = toggleKeyDown;
-        if (keyDown && !m_prevF5Down) {
-            m_toggleRisingTick = now;
-            m_toggleFallbackFired = false;
-            // 未附加 WndProc 时立即响应；已附加时等待 35ms 让 WndProc 优先处理，防止双重触发
-            // Fire immediately when unattached; when attached, wait 35 ms so WndProc handles it first and never double-fires
-            if (!attached && fgMatches) {
-                m_toggleFallbackFired = true;
-                m_lastPollToggleTick.store(now, std::memory_order_release);
-                m_activeDevice.store(InputDevice::KeyboardMouse, std::memory_order_release);
-                PushAction(OverlayAction::ToggleOpen);
-            }
-        } else if (keyDown && attached && !m_toggleFallbackFired && fgMatches && (now - m_toggleRisingTick >= 35)) {
-            const ULONGLONG lastWndToggle = m_lastWndProcToggleTick.load(std::memory_order_acquire);
-            if (lastWndToggle < m_toggleRisingTick) {
-                m_toggleFallbackFired = true;
-                m_lastPollToggleTick.store(now, std::memory_order_release);
-                m_activeDevice.store(InputDevice::KeyboardMouse, std::memory_order_release);
-                PushAction(OverlayAction::ToggleOpen);
-            }
-        } else if (!keyDown) {
-            m_toggleFallbackFired = false;
-        }
-        m_prevF5Down = keyDown;
+        ProcessToggleKeyState(toggleKeyDown, attached != nullptr, fgMatches, now);
     }
 
     // ESC 延迟兜底轮询：等待 35ms 确认 WndProc 未收到 WM_KEYDOWN(VK_ESCAPE) 后再补发一次，彻底避免与 WndProc 竞态双发

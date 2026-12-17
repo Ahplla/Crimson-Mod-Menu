@@ -399,6 +399,7 @@ public:
     // 每帧键盘触发键状态（UpdateFrame 读取物理键后调用；单测可直接驱动）。
     // Per-frame keyboard trigger state (called by UpdateFrame with the physical key; unit tests may drive it directly).
     void ProcessRadialKeyState(bool keyDown, bool foreground);
+    void ProcessToggleKeyState(bool keyDown, bool attached, bool foreground, ULONGLONG now);
     // 最近一帧偏移更大的摇杆方向，范围 -1..1，Y 轴向上为正。
     // Direction of the more deflected stick in the latest frame, -1..1 with Y pointing up.
     struct StickVector { float x = 0.0f; float y = 0.0f; };
@@ -416,6 +417,8 @@ private:
     // 压入一个待处理动作（线程安全）
     // Push a pending action (thread-safe)
     void PushAction(OverlayAction action);
+    void OnToggleKeyDown();
+    void OnToggleKeyUp(WPARAM key);
     // 轮询 XInput 手柄状态并翻译为动作
     // Poll XInput gamepad state and translate it into actions
     void UpdateGamepad();
@@ -554,9 +557,11 @@ private:
     ULONGLONG                    m_escRisingTick = 0;
     bool                         m_toggleFallbackFired = false;
     bool                         m_escFallbackFired = false;
-    std::atomic<ULONGLONG>       m_lastWndProcToggleTick{0};
+    // 一次按键只能由窗口消息或轮询派发一次，菜单切换时保留到松键。
+    // Keep the owner of this press across menu resets until release.
+    enum class ToggleSource { None, Window, Poll };
+    std::atomic<ToggleSource>    m_toggleSource{ToggleSource::None};
     std::atomic<ULONGLONG>       m_lastWndProcEscTick{0};
-    std::atomic<ULONGLONG>       m_lastPollToggleTick{0};
     std::atomic<ULONGLONG>       m_lastPollEscTick{0};
     bool                         m_prevToggleComboDown = false;
     // 菜单开关绑定：键盘虚拟键码 + 修饰键
