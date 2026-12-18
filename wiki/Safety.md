@@ -62,27 +62,20 @@ Registration, thread joins, graphics setup, and waiting inside DllMain can deadl
 #### Latest C++ SDK (Recommended)
 
 ```cpp
-// ModRunner holds a module reference across the background worker and signals stop safely from DllMain.
-crimson::ModRunner g_runner;
-crimson::App g_app("example_mod", "Example Mod");
-
-void WorkerMain(const std::atomic<bool>& stopRequested) {
-    crimson::Client client;
-    if (!crimson::WaitForHost(nullptr, crimson::kHostWaitDefault, &stopRequested)) return;
-    if (!g_app.Start()) return;
-    while (!stopRequested.load(std::memory_order_acquire)) {
-        Sleep(100);
-    }
-    // Stop() unregisters, removes managed hooks, and drains all active callbacks safely.
-    g_app.Stop();
-}
-
-BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID reserved) {
-    if (reason == DLL_PROCESS_ATTACH) return g_runner.Attach(module, &WorkerMain) ? TRUE : FALSE;
-    if (reason == DLL_PROCESS_DETACH) g_runner.Detach(reserved);
-    return TRUE;
+// The loader owns a reference from LoadLibrary and runs this on its control thread.
+bool TryUnloadStarter(HMODULE module) {
+    using Shutdown = BOOL (*)();
+    auto stop = reinterpret_cast<Shutdown>(GetProcAddress(module, "StarterMod_Shutdown"));
+    if (!stop || !stop()) return false;
+    return FreeLibrary(module) != FALSE;
 }
 ```
+
+The [starter example](../examples/cpp/starter_mod/starter_mod.cpp) keeps a module reference while registered.
+Call the export before unloading, outside callbacks and the loader lock, while the host is still available.
+A false result means the loader must retain its reference and retry later. Startup may still be running or
+the host may have refused unregistration. Serialize unload requests. Do not wait in DllMain.
+Loaders without a shutdown protocol should keep the mod loaded until process exit.
 
 #### Legacy 1.1.0 C++ SDK
 

@@ -17,6 +17,8 @@ crimson::Setting<std::string> g_toggle_key{"F8"};
 // Declare the high-level mod object and the loader-lock-safe bootstrapper.
 crimson::App g_app("starter_example_mod", "Starter Example Mod", "1.0.0", "Example Author");
 crimson::ModRunner g_runner;
+std::atomic<bool> g_startupDone{false};
+std::atomic<HMODULE> g_registrationRef{nullptr};
 
 // 托管 Hook 原函数指针示例（实际模组替换为真实游戏函数签名与特征码）。
 // Example managed hook original pointer (replace with a real game signature and pattern in production mods).
@@ -32,6 +34,11 @@ void DetourGameplayTick(void* self, float dt) {
 }
 
 void RunStarterMod(const std::atomic<bool>& stop_requested) {
+    struct FinishStartup {
+        ~FinishStartup() { g_startupDone.store(true, std::memory_order_release); }
+    } finish;
+    if (stop_requested.load(std::memory_order_acquire)) return;
+
     // 1. 配置模组信息、多语言与宿主托管服务（日志轮转 + INI 持久化）。
     // 1. Configure metadata, localization and host-managed services (rotated logs and INI persistence).
     g_app.Description("Minimal example showing how crimson::App handles registration, persistence, thread safety and error containment.")
@@ -88,7 +95,16 @@ void RunStarterMod(const std::atomic<bool>& stop_requested) {
 
     // 3. 在工作线程等待宿主并启动（卸载请求到达时立即取消等待）。
     // 3. Wait for the host on the worker thread and start (cancels immediately if unloading begins).
-    if (!g_app.RequireAndStart(crimson::v1::kHostWaitDefault, &stop_requested)) return;
+    // ModRunner holds the DLL only until this worker exits. Keep another reference
+    // while the host can call back, even if a loader drops its reference early.
+    HMODULE held = nullptr;
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                            reinterpret_cast<LPCWSTR>(&g_app), &held)) return;
+    g_registrationRef.store(held);
+    if (!g_app.RequireAndStart(crimson::v1::kHostWaitDefault, &stop_requested)) {
+        FreeLibrary(g_registrationRef.exchange(nullptr));
+        return;
+    }
     g_app.LogInfo("Starter Example Mod initialized", "lifecycle");
 
     // 4. 一行完成扫描与多模组安全挂钩（随模组启停自动暂停，Stop 时自动移除）。
@@ -98,19 +114,22 @@ void RunStarterMod(const std::atomic<bool>& stop_requested) {
 
 } // namespace
 
-// 使用 crimson::ModRunner 在加载器锁之外安全启动，避免 DllMain 死锁或运行中被卸载。
-// Use crimson::ModRunner to bootstrap outside the loader lock, avoiding DllMain deadlocks and premature unloads.
-BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID reserved) {
-    // 显式卸载前先要求宿主确认停止；回调仍在途时保留模块引用，绝不静默卸载。
-    // Require host confirmation before an explicit unload; keep a module reference while callbacks are in flight instead of unloading silently.
-    if (reason == DLL_PROCESS_ATTACH) {
-        g_runner.Attach(module, &RunStarterMod);
-    } else if (reason == DLL_PROCESS_DETACH) {
-        g_runner.Detach(reserved);
-        if (reserved == nullptr && !g_app.TryStop()) {
-            HMODULE held = nullptr;
-            GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, reinterpret_cast<LPCWSTR>(module), &held);
-        }
+// Call from the loader's control thread while it still owns a module reference.
+// On FALSE, keep the DLL loaded and retry outside callbacks and the loader lock.
+extern "C" __declspec(dllexport) BOOL StarterMod_Shutdown() noexcept {
+    g_runner.Detach(nullptr);
+    if (!g_startupDone.load(std::memory_order_acquire)) return FALSE;
+    try {
+        if (!g_app.TryStop()) return FALSE;
+        if (HMODULE held = g_registrationRef.exchange(nullptr)) FreeLibrary(held);
+        return TRUE;
+    } catch (...) {
+        return FALSE;
     }
+}
+
+BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID reserved) {
+    if (reason == DLL_PROCESS_ATTACH) return g_runner.Attach(module, &RunStarterMod) ? TRUE : FALSE;
+    if (reason == DLL_PROCESS_DETACH) g_runner.Detach(reserved);
     return TRUE;
 }

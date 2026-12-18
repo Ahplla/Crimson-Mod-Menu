@@ -176,7 +176,7 @@ target_link_libraries(cmm_unit_tests PRIVATE
 
 # 测试依赖示例模组先构建（用于模组发现相关测试）
 # Unit tests depend on sample_mod being built first (for mod-discovery tests)
-add_dependencies(cmm_unit_tests sample_mod cmm_api_query_host)
+add_dependencies(cmm_unit_tests sample_mod starter_mod cmm_api_query_host)
 set_target_properties(cmm_unit_tests PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON)
 
 # 测试与宿主追踪同一组完整图片依赖，防止资源优化后仍测试旧的内嵌图片。
