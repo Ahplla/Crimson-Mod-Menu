@@ -16,7 +16,7 @@ Include crimson_mod_menu.hpp to draw batched overlays. DrawList provides Rect, E
 The C++ SDK includes drawing batches, reusable images and effects. See [drawing layers](Overlays.md).
 
 2. Place those files into your mod project's include folder, add that folder to your CMake or Visual Studio include path, and compile with C++17 or C++20 on Windows x64.
-3. Include crimson_mod_menu.hpp in your mod files. Do not link any .lib file; the SDK resolves CrimsonModMenu.asi dynamically at runtime. A complete starter project is in the [starter_mod folder on GitHub](https://github.com/dofo7777/Crimson-Mod-Menu/tree/master/examples/cpp/starter_mod).
+3. Include crimson_mod_menu.hpp in your mod files. Do not link any .lib file; the SDK resolves CrimsonModMenu.asi dynamically at runtime. A complete example mod is in the [sample_mod folder on GitHub](https://github.com/dofo7777/Crimson-Mod-Menu/tree/master/tests/sample_mod).
 
 ## Why use the Latest C++ SDK
 

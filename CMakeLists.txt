@@ -216,7 +216,6 @@ foreach(CMM_RESOURCE_LINE IN LISTS CMM_RESOURCE_LINES)
 endforeach()
 set_property(SOURCE "${CMM_RESOURCE_SCRIPT}" APPEND PROPERTY OBJECT_DEPENDS ${CMM_TEXTURE_RESOURCES})
 add_subdirectory(tests/sample_mod)
-add_subdirectory(examples/cpp/starter_mod)
 # 本地示例需要显式开启，且仅构建可用的示例目录。
 # Local examples are opt-in, and only available example directories are built.
 option(CMM_BUILD_LOCAL_EXAMPLES "Build optional local example mods when present" OFF)

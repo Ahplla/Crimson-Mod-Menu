@@ -29,9 +29,8 @@ The main C++ SDK header includes drawing batches, text measurement and reusable 
 
 Working reference mods in the source repository:
 
-1. [examples/cpp/starter_mod](https://github.com/dofo7777/Crimson-Mod-Menu/tree/master/examples/cpp/starter_mod) (minimal declarative crimson::App starter)
-2. [tests/sample_mod](https://github.com/dofo7777/Crimson-Mod-Menu/tree/master/tests/sample_mod) (full control gallery)
-3. [examples/bsx_lua/damage_multiplier](https://github.com/dofo7777/Crimson-Mod-Menu/tree/master/examples/bsx_lua/damage_multiplier) (BSX Lua)
+1. [tests/sample_mod](https://github.com/dofo7777/Crimson-Mod-Menu/tree/master/tests/sample_mod) (full control gallery)
+2. [examples/bsx_lua/damage_multiplier](https://github.com/dofo7777/Crimson-Mod-Menu/tree/master/examples/bsx_lua/damage_multiplier) (BSX Lua)
 
 ## AI Integration Skill
 
