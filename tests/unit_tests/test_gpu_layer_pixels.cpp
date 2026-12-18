@@ -137,6 +137,25 @@ int TestGpuLayerPixels() {
         CMM_EXPECT_LAYER(target.Render(indexedBatch, indexedPixels, true));
         CMM_EXPECT_LAYER(Pixel(indexedPixels, 40, 40)[3] > 240);
     }
+    {
+        // 放大单个纹素，四边都不能混入相邻的蓝色或空白。
+        // A magnified texel must stay red on all four edges next to blue and empty atlas space.
+        GpuDrawBatch tiles;
+        tiles.Begin(nullptr);
+        const std::uint8_t blue[]{255, 0, 0, 255};
+        const std::uint8_t red[]{0, 0, 255, 255};
+        CMM_EXPECT_LAYER(tiles.AddUiBitmap(1, blue, 1, 1, 4, 1));
+        CMM_EXPECT_LAYER(tiles.AddUiBitmap(2, red, 1, 1, 4, 1));
+        CMM_EXPECT_LAYER(tiles.AddUiBitmap(3, blue, 1, 1, 4, 1));
+        CMM_EXPECT_LAYER(tiles.UiQuad(2, 0, 0, 32, 64, {0, 0, 1, 1}, white, {0, 0, 64, 64}));
+        CMM_EXPECT_LAYER(tiles.UiQuadCorners(2, {64, 0}, {64, 64}, {32, 64}, {32, 0},
+                                           {0, 0, 1, 1}, white, {0, 0, 64, 64}));
+        std::vector<std::uint8_t> pixels;
+        CMM_EXPECT_LAYER(target.Render(tiles, pixels));
+        for (unsigned y = 0; y < 64; ++y)
+            for (unsigned x = 0; x < 64; ++x)
+                CMM_EXPECT_LAYER(std::memcmp(Pixel(pixels, x, y), red, 4) == 0);
+    }
     GpuDrawBatch batch;
     batch.Begin(nullptr);
 

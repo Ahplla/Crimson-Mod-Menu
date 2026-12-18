@@ -264,6 +264,7 @@ public:
 
 private:
     struct Region { unsigned x, y, width, height; };
+    static void SetUiTexture(Instance& instance, const Region& region, const Rect& source);
     struct CachedGlyph { Region region; int left, top; };
     // 字形缓存键携带面身份、字号与字形序号：回退槽在不同布局里可能指向不同的字体，
     // 只用槽号作键会让两个不同字体的同序号字形互相覆盖。
