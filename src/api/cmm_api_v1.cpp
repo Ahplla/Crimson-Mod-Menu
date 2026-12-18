@@ -582,6 +582,14 @@ bool StatePop(cmm::gfx::Surface* target) {
     return true;
 }
 
+// 命名离屏表面的可写名称集合，与 GpuDrawBatch::Valid 里的 WritableSurfaceName 逐字镜像，因此公开提交
+// 路由与实例批次对同一份命令作出同一个决定。
+// The writable named-surface set, mirrored verbatim from WritableSurfaceName in GpuDrawBatch::Valid, so the
+// public submission route and the instance batch decide identically on one command set.
+bool ValidWritableSurfaceName(const char* name) {
+    return name && (std::strcmp(name, "@aux") == 0 || std::strcmp(name, "@aux2") == 0);
+}
+
 // 图层描述校验：指针、struct_size、滤镜链长度与嵌套深度都在进入绘制前拦下。
 // Layer descriptor validation: pointer, struct_size, filter chain length and nesting depth are all rejected
 // before any drawing happens.
@@ -634,7 +642,13 @@ bool ValidStateSequence(const CrimsonDrawCommand* commands, uint32_t count,
                               // (GpuDrawBatch::ApplyState), so the GPU sink no longer refuses these two basic state
                               // commands for the whole batch.
                               commands[i].kind == CRIMSON_DRAW_STATE_TRANSFORM ||
-                              commands[i].kind == CRIMSON_DRAW_STATE_OPACITY))) return false;
+                              commands[i].kind == CRIMSON_DRAW_STATE_OPACITY ||
+                              // 命名离屏表面由实例批次实现（D3D11 与 D3D12 后端），GPU 汇点同样接受。
+                              // Named offscreen surfaces are implemented by the instance batch (D3D11 and D3D12
+                              // backends), so the GPU sink accepts these too.
+                              commands[i].kind == CRIMSON_DRAW_OFFSCREEN_BEGIN ||
+                              commands[i].kind == CRIMSON_DRAW_OFFSCREEN_END ||
+                              commands[i].kind == CRIMSON_DRAW_SURFACE_REGION))) return false;
         }
         return true;
     }
@@ -993,6 +1007,35 @@ int SubmitDrawCommands(const CrimsonDrawCommand* commands, uint32_t count) {
         if (c.kind == CRIMSON_DRAW_STATE_OPACITY && !std::isfinite(c.state[0])) return 0;
         if (c.kind == CRIMSON_DRAW_EDITOR && !c.editor) return 0;
         if (c.kind == CRIMSON_DRAW_LAYER_BEGIN && !ValidLayerBegin(c)) return 0;
+        if (c.kind == CRIMSON_DRAW_OFFSCREEN_BEGIN) {
+            // 命名离屏表面只在实例批次路线可用（直通目标在执行阶段按 OffscreenNeedsBatch 拒绝）；名称必须
+            // 是可写表面，"@background" 只读，对它开始作用域拒绝整批。口径与 GpuDrawBatch::Valid 镜像。
+            // Named offscreen surfaces exist only on the instance-batch route (the direct target refuses them at
+            // execution time with OffscreenNeedsBatch); the name must be a writable surface, and "@background"
+            // is read-only, so beginning a scope on it refuses the whole batch. Mirrors GpuDrawBatch::Valid.
+            if (!c.paint || !CRIMSON_PAINT_HAS(c.paint, surface) ||
+                !ValidWritableSurfaceName(c.paint->surface)) return 0;
+        }
+        if (c.kind == CRIMSON_DRAW_SURFACE_REGION) {
+            if (!c.paint || !CRIMSON_PAINT_HAS(c.paint, surface)) return 0;
+            const char* name = c.paint->surface;
+            if (name && std::strcmp(name, "@background") == 0) {
+                // 只读的 "@background" 采样游戏帧，与 include_game_frame 共用同一条能力检查：当前没有后端
+                // 提供游戏帧拷贝，因此整批返回 0 并只记录一次，调用方必须改用自己的兜底内容。
+                // The read-only "@background" samples the game frame and takes the same capability check as
+                // include_game_frame: no backend offers a game-frame copy yet, so the whole batch returns 0
+                // with one logged line and the caller must use its own fallback.
+                if (!HostOffersGameFrame()) return 0;
+            } else if (!ValidWritableSurfaceName(name)) {
+                return 0;
+            }
+            if (CRIMSON_PAINT_HAS(c.paint, surface_rotation) &&
+                !std::isfinite(c.paint->surface_rotation)) return 0;
+            if (CRIMSON_PAINT_HAS(c.paint, surface_source)) {
+                for (int k = 0; k < 4; ++k)
+                    if (!std::isfinite(c.paint->surface_source[k])) return 0;
+            }
+        }
     }
     // 畸形滤镜链降级：只在确有畸形时复制整批命令，把对应图层的 filter_count 清零，之后两条路线看到的
     // 是同一份命令。副本在同步提交期间有效，append 返回后即失效，与调用方借用的数组生命周期一致。

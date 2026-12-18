@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <limits>
 
 // 本文件：无设备的参考光栅器实现 —— 逐个实例复刻 cmm_gpu_draw.cpp 里那段 HLSL 的顶点与像素逻辑，
@@ -951,6 +952,7 @@ void HeadlessTarget::Resize(unsigned width, unsigned height) {
     height_ = height;
     skippedInstances_ = 0;
     rejectedLayers_ = 0;
+    skippedRegions_ = 0;
     pixels_.assign(static_cast<std::size_t>(width) * height * 4, 0);
 }
 
@@ -1157,6 +1159,149 @@ bool HeadlessTarget::Draw(const rendering::GpuDrawBatch& batch, const std::vecto
         DrawInstances(target, instances, clipDescriptors, clipPathVertices, cursor,
                       static_cast<unsigned>(instances.size()) - cursor, sources, skippedInstances_);
     return true;
+}
+
+bool HeadlessTarget::DrawWithSurfaces(const rendering::GpuDrawBatch& batch, float sdrWhiteNits) {
+    if (!width_ || !height_ || pixels_.empty()) return false;
+    const auto& operations = batch.LayerOperations();
+    const auto& clipDescriptors = batch.ClipDescriptors();
+    const auto& clipPathVertices = batch.ClipPathVertices();
+
+    FrameSources sources;
+    sources.atlas = FromTexture(batch.Atlas(), kAtlasWidth, kAtlasHeight);
+    sources.uiAtlas = FromTexture(batch.UiAtlas(), kUiAtlasWidth, kUiAtlasHeight);
+    sources.white = sdrWhiteNits;
+
+    // 实例副本：SURFACE_REGION 占位实例的采样 UV 在这里按表面实际尺寸折算，与两个 GPU 后端 Record
+    // 期的修补同款同数学（共用 FixupSurfaceRegionInstance）。
+    // A copy of the instances: the SURFACE_REGION placeholder UVs are computed here from the surface's real
+    // size, the same record-time fixup with the same math as both GPU backends (they share
+    // FixupSurfaceRegionInstance).
+    std::vector<GpuDrawBatch::Instance> instances = batch.Instances();
+    std::vector<bool> regionSkipped(operations.size(), false);
+    for (unsigned index = 0; index < operations.size(); ++index) {
+        const auto& operation = operations[index];
+        if (operation.kind != CRIMSON_DRAW_OFFSCREEN_BEGIN && operation.kind != CRIMSON_DRAW_SURFACE_REGION)
+            continue;
+        // 表面按当前目标尺寸确保存在；尺寸变化重建，内容随之失效，与 GPU 后端同口径。
+        // Ensure the surface at the current target size; a size change rebuilds it and invalidates the content,
+        // the same rule as the GPU backends.
+        auto& surface = surfaces_[operation.surfaceName];
+        if (surface.width != width_ || surface.height != height_)
+            ResetCanvas(surface, width_, height_, 0.0f, 0.0f);
+        if (operation.kind != CRIMSON_DRAW_SURFACE_REGION) continue;
+        if (operation.instanceIndex >= instances.size() ||
+            !rendering::FixupSurfaceRegionInstance(instances[operation.instanceIndex], operation.surfaceSource,
+                                                   width_, height_)) {
+            regionSkipped[index] = true;
+        }
+    }
+
+    const auto viewOf = [](const Canvas& canvas) {
+        return SurfaceView{const_cast<std::uint8_t*>(canvas.pixels.data()), canvas.width, canvas.height,
+                           canvas.originX, canvas.originY};
+    };
+    const SurfaceView target{pixels_.data(), width_, height_, 0.0f, 0.0f};
+
+    // 与两个 GPU 后端 renderSegment 同构的递归分段：activeSurface 是当前作为渲染目标的命名表面名称，
+    // 采样它构成反馈环，据此跳过。
+    // A recursive segmentation isomorphic to both GPU backends' renderSegment: activeSurface names the named
+    // surface currently serving as the render target; sampling it would be a feedback loop and is skipped on
+    // that basis.
+    std::function<bool(unsigned, unsigned, unsigned, unsigned, const SurfaceView&, const std::string&)>
+        renderSegment;
+    renderSegment = [&](unsigned opFirst, unsigned opLast, unsigned instanceFirst, unsigned instanceLast,
+                        const SurfaceView& destination, const std::string& activeSurface) {
+        unsigned cursor = instanceFirst;
+        unsigned op = opFirst;
+        while (op < opLast) {
+            const auto& operation = operations[op];
+            if (operation.kind == CRIMSON_DRAW_SURFACE_REGION) {
+                if (cursor < operation.instanceIndex)
+                    DrawInstances(destination, instances, clipDescriptors, clipPathVertices, cursor,
+                                  operation.instanceIndex - cursor, sources, skippedInstances_);
+                const auto found = surfaces_.find(operation.surfaceName);
+                if (!regionSkipped[op] && found != surfaces_.end() &&
+                    operation.surfaceName != activeSurface && operation.instanceIndex < instances.size()) {
+                    // kind 6 的采样槽换成命名表面，其余资源照旧；线性过滤与夹取寻址与 GPU 的 s0 一致。
+                    // The kind 6 sample slot becomes the named surface and every other resource stays; the
+                    // linear filter and clamp addressing match the GPU's s0.
+                    FrameSources regionSources = sources;
+                    regionSources.uiAtlas = SampleSurface{found->second.pixels.data(), found->second.width,
+                                                          found->second.height};
+                    DrawInstances(destination, instances, clipDescriptors, clipPathVertices,
+                                  operation.instanceIndex, 1, regionSources, skippedInstances_);
+                } else {
+                    ++skippedRegions_;
+                }
+                cursor = operation.instanceIndex + 1;
+                ++op;
+                continue;
+            }
+            if (operation.kind == CRIMSON_DRAW_OFFSCREEN_BEGIN) {
+                if (operation.endOperationIndex >= opLast || operation.endOperationIndex <= op) return false;
+                if (cursor < operation.instanceIndex)
+                    DrawInstances(destination, instances, clipDescriptors, clipPathVertices, cursor,
+                                  operation.instanceIndex - cursor, sources, skippedInstances_);
+                const auto found = surfaces_.find(operation.surfaceName);
+                if (found == surfaces_.end()) {
+                    // 取不到表面按 GPU 后端同口径退化：内容直接画进父目标；前缀已经画过，从作用域起点接着画。
+                    // The same degrade rule as the GPU backends: without a surface the content draws straight
+                    // into the parent target; the prefix was drawn, so drawing resumes at the scope start.
+                    ++rejectedLayers_;
+                    if (operation.instanceIndex < operation.endInstanceIndex)
+                        DrawInstances(destination, instances, clipDescriptors, clipPathVertices,
+                                      operation.instanceIndex,
+                                      operation.endInstanceIndex - operation.instanceIndex, sources,
+                                      skippedInstances_);
+                    cursor = operation.endInstanceIndex;
+                    op = operation.endOperationIndex + 1;
+                    continue;
+                }
+                auto& surface = found->second;
+                if (operation.clearSurface) {
+                    // 清屏色按预乘 BGRA 逐字节写入，与 GPU 后端 ClearRenderTargetView 写入的同值。
+                    // The clear color is written byte for byte as premultiplied BGRA, the same values the GPU
+                    // backends' ClearRenderTargetView writes.
+                    for (std::size_t i = 0; i + 3 < surface.pixels.size(); i += 4) {
+                        surface.pixels[i] = operation.clearColor.b;
+                        surface.pixels[i + 1] = operation.clearColor.g;
+                        surface.pixels[i + 2] = operation.clearColor.r;
+                        surface.pixels[i + 3] = operation.clearColor.a;
+                    }
+                }
+                if (!renderSegment(op + 1, operation.endOperationIndex, operation.instanceIndex,
+                                   operation.endInstanceIndex, viewOf(surface), operation.surfaceName))
+                    return false;
+                cursor = operation.endInstanceIndex;
+                op = operation.endOperationIndex + 1;
+                continue;
+            }
+            if (operation.kind == CRIMSON_DRAW_LAYER_BEGIN) {
+                if (operation.endOperationIndex >= opLast || operation.endOperationIndex <= op) return false;
+                // 图层不在这里解释：内容按退化口径原样画进当前目标并计数，混用批次请用 LayerSpec 重载。
+                // Layers are not interpreted here: the content draws into the current target under the degrade
+                // rule and is counted; use the LayerSpec overload for a mixed batch.
+                ++rejectedLayers_;
+                if (cursor < operation.endInstanceIndex)
+                    DrawInstances(destination, instances, clipDescriptors, clipPathVertices, cursor,
+                                  operation.endInstanceIndex - cursor, sources, skippedInstances_);
+                cursor = operation.endInstanceIndex;
+                op = operation.endOperationIndex + 1;
+                continue;
+            }
+            // 直接走到某个 END 操作说明嵌套不良构，与 GPU 后端同口径失败。
+            // Reaching an END operation directly means malformed nesting and fails, same rule as the GPU
+            // backends.
+            return false;
+        }
+        if (cursor < instanceLast)
+            DrawInstances(destination, instances, clipDescriptors, clipPathVertices, cursor,
+                          instanceLast - cursor, sources, skippedInstances_);
+        return true;
+    };
+    return renderSegment(0, static_cast<unsigned>(operations.size()), 0,
+                         static_cast<unsigned>(instances.size()), target, std::string());
 }
 
 namespace {

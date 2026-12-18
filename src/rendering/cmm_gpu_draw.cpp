@@ -35,7 +35,7 @@ std::uint64_t NextGlyphRevision() {
 // Why a layer degraded. Each reason is reported once per session: a layer that cannot run its filters must not
 // flood the log every frame, and must not stay silent either.
 enum class LayerDegrade : unsigned { GameFrame = 0, LayerTarget = 1, FilterChain = 2, FilterDecl = 3,
-                                    Count = 4 };
+                                    SurfaceTarget = 4, SurfaceSample = 5, Count = 6 };
 
 void LogLayerDegrade(LayerDegrade reason) {
     static std::atomic<bool> reported[static_cast<unsigned>(LayerDegrade::Count)]{};
@@ -60,8 +60,24 @@ void LogLayerDegrade(LayerDegrade reason) {
                           "range or an edge mode outside CrimsonBlurEdge); the layer was drawn "
                           "unfiltered.");
             break;
+        case LayerDegrade::SurfaceTarget:
+            cmm::LogError("Crimson Mod Menu: no render target could be created for a named offscreen "
+                          "surface; the scope's content was drawn into the parent target.");
+            break;
+        case LayerDegrade::SurfaceSample:
+            cmm::LogError("Crimson Mod Menu: a surface region was skipped because its named surface does "
+                          "not exist or is the surface currently being rendered into.");
+            break;
         default: break;
     }
+}
+
+// 命名离屏表面的可写名称集合。公开提交路由（cmm_api_v1.cpp）复述同一口径，与 LayerFiltersMalformed
+// 镜像 Append 的方式相同，因此两条路线对同一份命令作出同一个决定。
+// The writable named-surface set. The public submission route (cmm_api_v1.cpp) restates the same rule,
+// the same way LayerFiltersMalformed mirrors Append, so both routes decide identically on one command set.
+bool WritableSurfaceName(const char* name) {
+    return name && (std::strcmp(name, "@aux") == 0 || std::strcmp(name, "@aux2") == 0);
 }
 
 bool Valid(const CrimsonDrawCommand& command) {
@@ -95,6 +111,12 @@ bool Valid(const CrimsonDrawCommand& command) {
     const bool clipPath = command.kind == CRIMSON_DRAW_STATE_CLIP_PATH;
     const bool popState = command.kind == CRIMSON_DRAW_STATE_POP;
     const bool layerState = command.kind == CRIMSON_DRAW_LAYER_BEGIN || command.kind == CRIMSON_DRAW_LAYER_END;
+    // 离屏作用域与表面采样：作用域类型不产生实例，采样类型发射一个 kind 6 占位实例。
+    // Offscreen scopes and surface sampling: the scope kinds emit no instance, the sampling kind emits one
+    // kind 6 placeholder instance.
+    const bool offscreenBegin = command.kind == CRIMSON_DRAW_OFFSCREEN_BEGIN;
+    const bool offscreenEnd = command.kind == CRIMSON_DRAW_OFFSCREEN_END;
+    const bool surfaceRegion = command.kind == CRIMSON_DRAW_SURFACE_REGION;
     // 常驻图像不带像素，只带宿主登记的身份；源矩形可以退化（表示整图），包围框仍须非空。
     // A resident image carries no pixels, only a host-registered identity; its source box may collapse (meaning the
     // whole image) while the destination box still has to be non-empty.
@@ -107,7 +129,7 @@ bool Valid(const CrimsonDrawCommand& command) {
     const bool opacityState = command.kind == CRIMSON_DRAW_STATE_OPACITY;
     if (!((command.kind >= CRIMSON_DRAW_TEXT_UTF8 && command.kind <= CRIMSON_DRAW_PATH_STROKE) ||
           command.kind == CRIMSON_DRAW_MESH || residentImage || transformState || opacityState ||
-          clipState || clipPath || popState || layerState) ||
+          clipState || clipPath || popState || layerState || offscreenBegin || offscreenEnd || surfaceRegion) ||
         !std::isfinite(command.left) || !std::isfinite(command.top) ||
         !std::isfinite(command.right) || !std::isfinite(command.bottom) ||
         !std::isfinite(command.stroke_width) || command.stroke_width < 0 ||
@@ -145,8 +167,26 @@ bool Valid(const CrimsonDrawCommand& command) {
         return true;
     }
     if (opacityState) return std::isfinite(command.state[0]);
-    if (clipState || popState || command.kind == CRIMSON_DRAW_LAYER_END) return true;
+    if (clipState || popState || command.kind == CRIMSON_DRAW_LAYER_END || offscreenEnd) return true;
     if (command.kind == CRIMSON_DRAW_LAYER_BEGIN) return command.paint && command.paint->layer;
+    if (offscreenBegin)
+        return command.paint && CRIMSON_PAINT_HAS(command.paint, surface) &&
+               WritableSurfaceName(command.paint->surface);
+    if (surfaceRegion) {
+        // 采样只接受可写表面："@background" 与 include_game_frame 同一口径——当前没有后端提供游戏帧拷贝，
+        // 整批拒绝而不是静默跳过。目标框仍须非退化，落到下方的包围框检查。
+        // Sampling accepts writable surfaces only: "@background" follows the include_game_frame rule — no
+        // backend offers a game-frame copy yet, so the whole batch is refused instead of being silently
+        // skipped. The destination box still has to be non-degenerate and falls through to the box check below.
+        if (!command.paint || !CRIMSON_PAINT_HAS(command.paint, surface) ||
+            !WritableSurfaceName(command.paint->surface)) return false;
+        if (CRIMSON_PAINT_HAS(command.paint, surface_rotation) &&
+            !std::isfinite(command.paint->surface_rotation)) return false;
+        if (CRIMSON_PAINT_HAS(command.paint, surface_source)) {
+            for (int k = 0; k < 4; ++k)
+                if (!std::isfinite(command.paint->surface_source[k])) return false;
+        }
+    }
     if (command.kind == CRIMSON_DRAW_MESH) {
         if (!command.mesh_vertices || !command.mesh_indices || command.mesh_vertex_count < 3 ||
             !command.mesh_index_count || command.mesh_index_count % 3 ||
@@ -1577,6 +1617,9 @@ bool GpuDrawBatch::Append(const CrimsonDrawCommand* commands, std::uint32_t coun
             continue;
         }
         if (c.kind == CRIMSON_DRAW_LAYER_BEGIN) {
+            // 深度上限作用于统一的作用域栈（图层与离屏作用域共用），纯图层批次的行为与以前完全一致。
+            // The depth cap applies to the unified scope stack (layers and offscreen scopes share it), so a
+            // pure-layer batch behaves exactly as before.
             if (!c.paint || !c.paint->layer || layerOperationStack_.size() >= CRIMSON_MAX_LAYER_DEPTH) {
                 instances_.resize(begin);
                 layerOperations_.resize(operationBegin);
@@ -1745,7 +1788,13 @@ bool GpuDrawBatch::Append(const CrimsonDrawCommand* commands, std::uint32_t coun
             continue;
         }
         if (c.kind == CRIMSON_DRAW_LAYER_END) {
-            if (layerOperationStack_.empty()) {
+            // 作用域栈统一保存图层与离屏作用域：弹出必须匹配最内层作用域的类型，错配让整批返回 0，
+            // 保证录制出的操作序列对渲染期的递归分段始终是良构嵌套。
+            // The scope stack holds layers and offscreen scopes together: a pop must match the innermost
+            // scope's kind and a mismatch returns 0 for the whole batch, so the recorded operation sequence
+            // is always a well-formed nesting for the renderer's recursive segmentation.
+            if (layerOperationStack_.empty() ||
+                layerOperations_[layerOperationStack_.back()].kind != CRIMSON_DRAW_LAYER_BEGIN) {
                 instances_.resize(begin);
                 layerOperations_.resize(operationBegin);
                 layerOperationStack_ = layerStackSnapshot;
@@ -1768,10 +1817,147 @@ bool GpuDrawBatch::Append(const CrimsonDrawCommand* commands, std::uint32_t coun
             if (!stateStack_.empty() && stateStack_.back().kind == StateEntry::Kind::Clip) stateStack_.pop_back();
             continue;
         }
+        if (c.kind == CRIMSON_DRAW_OFFSCREEN_BEGIN) {
+            // Valid 已拦下缺失或不可写的表面名称；这里只剩作用域深度与记录。离屏作用域不压裁剪与状态栈：
+            // 它重定向的是渲染目标而不是几何状态，STATE_POP 在作用域内与作用域外同口径。
+            // Valid already refused a missing or non-writable surface name; only the scope depth and the
+            // recording remain. An offscreen scope pushes no clip or state entry: it redirects the render
+            // target, not the geometry state, so STATE_POP behaves the same inside and outside a scope.
+            if (layerOperationStack_.size() >= CRIMSON_MAX_LAYER_DEPTH) {
+                instances_.resize(begin);
+                layerOperations_.resize(operationBegin);
+                layerOperationStack_ = layerStackSnapshot;
+                clipDescriptors_.resize(descriptorCount);
+                clipPathVertices_.resize(pathVertexBegin);
+                clipStates_ = clipSnapshot;
+                return acceptedAll_ = false;
+            }
+            LayerOperation operation{};
+            operation.kind = CRIMSON_DRAW_OFFSCREEN_BEGIN;
+            operation.instanceIndex = static_cast<std::uint32_t>(instances_.size());
+            operation.surfaceName = c.paint->surface;
+            // 位 0：作用域开始时按 color 清屏；颜色按预乘 BGRA 原样写入表面。
+            // Bit 0: clear the surface to color when the scope begins; the color is written into the surface
+            // verbatim as premultiplied BGRA.
+            operation.clearSurface = CRIMSON_PAINT_HAS(c.paint, flags) &&
+                (c.paint->flags & CRIMSON_PAINT_CLEAR) != 0;
+            operation.clearColor = c.color;
+            layerOperations_.push_back(std::move(operation));
+            layerOperationStack_.push_back(static_cast<std::uint32_t>(layerOperations_.size() - 1));
+            continue;
+        }
+        if (c.kind == CRIMSON_DRAW_OFFSCREEN_END) {
+            if (layerOperationStack_.empty() ||
+                layerOperations_[layerOperationStack_.back()].kind != CRIMSON_DRAW_OFFSCREEN_BEGIN) {
+                instances_.resize(begin);
+                layerOperations_.resize(operationBegin);
+                layerOperationStack_ = layerStackSnapshot;
+                clipDescriptors_.resize(descriptorCount);
+                clipPathVertices_.resize(pathVertexBegin);
+                clipStates_ = clipSnapshot;
+                return acceptedAll_ = false;
+            }
+            LayerOperation operation{};
+            operation.kind = CRIMSON_DRAW_OFFSCREEN_END;
+            operation.instanceIndex = static_cast<std::uint32_t>(instances_.size());
+            const auto beginOperation = layerOperationStack_.back();
+            layerOperations_[beginOperation].endOperationIndex = static_cast<std::uint32_t>(layerOperations_.size());
+            layerOperations_[beginOperation].endInstanceIndex = operation.instanceIndex;
+            layerOperations_.push_back(std::move(operation));
+            layerOperationStack_.pop_back();
+            continue;
+        }
         // 空裁剪把框内内容全部裁掉：命令本身合法，但没有像素落在框内，因此不产生实例。
         // An empty clip hides everything inside it: the command is valid but no pixel lands inside the box, so it
         // produces no instance.
         if (!clipStates_.empty() && clipStates_.back().bounds.Empty()) continue;
+        // 命名离屏表面采样：发射一个 kind 6 占位实例，采样 UV 留待提交期按表面实际尺寸折算（与图层合成
+        // 实例如出一辙），因此目标框、乘算色与旋转在这里烘进实例，变换、不透明度与裁剪走与普通图元
+        // 完全相同的烘培路径。操作记录不压作用域栈——它不是作用域，渲染期按顺序处理。
+        // Named surface sampling: emit a kind 6 placeholder instance whose sampling UVs are computed at
+        // submission time from the surface's real size (the same trick as the layer composite instances), so
+        // the destination box, multiply tint and rotation are baked here while the transform, opacity and clip
+        // go through exactly the same baking path as ordinary primitives. The operation record does not join
+        // the scope stack — it is not a scope, and the renderer processes it in sequence.
+        if (c.kind == CRIMSON_DRAW_SURFACE_REGION) {
+            if (instances_.size() >= MaxInstances) {
+                instances_.resize(begin);
+                layerOperations_.resize(operationBegin);
+                layerOperationStack_ = layerStackSnapshot;
+                clipDescriptors_.resize(descriptorCount);
+                clipPathVertices_.resize(pathVertexBegin);
+                clipStates_ = clipSnapshot;
+                return acceptedAll_ = false;
+            }
+            const std::size_t first = instances_.size();
+            Instance instance{};
+            instance.bounds[0] = c.left;
+            instance.bounds[1] = c.top;
+            instance.bounds[2] = c.right;
+            instance.bounds[3] = c.bottom;
+            // 乘算色与 BGRA 同口径：tint.a 为零表示不着色（白色、满不透明度），否则 rgb 乘算、a 作为不透明度。
+            // The multiply tint follows the BGRA rule: a zero tint.a means no tint (white at full opacity),
+            // otherwise rgb multiplies and a is the opacity.
+            if (c.tint.a) {
+                instance.color[0] = c.tint.r / 255.f;
+                instance.color[1] = c.tint.g / 255.f;
+                instance.color[2] = c.tint.b / 255.f;
+                instance.color[3] = c.tint.a / 255.f;
+            } else {
+                instance.color[0] = instance.color[1] = instance.color[2] = instance.color[3] = 1.0f;
+            }
+            instance.params[0] = 6.0f;
+            instance.params[3] = float(static_cast<std::uint32_t>(blend_));
+            if (CRIMSON_PAINT_HAS(c.paint, blend_mode))
+                instance.params[3] = float(c.paint->blend_mode);
+            instance.gradientEnabled = aliased_ ? 0x80000000u : 0u;
+            // 逆旋转绕目标中心：四个角按真实位置给出，实例携带从角点出发的两条边向量，与 UiQuadCorners
+            // 同一条路径，因此旋转与错切都精确。
+            // Counter-rotation about the destination centre: the four corners arrive at their real places and
+            // the instance carries the two edge vectors from the corner, the same path as UiQuadCorners, so
+            // rotation and shear are exact.
+            const float rotation = CRIMSON_PAINT_HAS(c.paint, surface_rotation) ? c.paint->surface_rotation
+                                                                                : 0.0f;
+            if (rotation != 0.0f) {
+                const float centreX = (c.left + c.right) * 0.5f;
+                const float centreY = (c.top + c.bottom) * 0.5f;
+                const float cosine = std::cos(rotation);
+                const float sine = std::sin(rotation);
+                const auto rotate = [&](float x, float y) {
+                    const float dx = x - centreX;
+                    const float dy = y - centreY;
+                    return Point{centreX + dx * cosine - dy * sine, centreY + dx * sine + dy * cosine};
+                };
+                const Point topLeft = rotate(c.left, c.top);
+                const Point topRight = rotate(c.right, c.top);
+                const Point bottomLeft = rotate(c.left, c.bottom);
+                const Point bottomRight = rotate(c.right, c.bottom);
+                instance.bounds[0] = topLeft.x;
+                instance.bounds[1] = topLeft.y;
+                instance.uvBasis[0] = topRight.x - topLeft.x;
+                instance.uvBasis[1] = topRight.y - topLeft.y;
+                instance.uvBasis[2] = bottomLeft.x - topLeft.x;
+                instance.uvBasis[3] = bottomLeft.y - topLeft.y;
+                instance.bounds[2] = (std::max)((std::max)(topLeft.x, topRight.x),
+                                                (std::max)(bottomLeft.x, bottomRight.x));
+                instance.bounds[3] = (std::max)((std::max)(topLeft.y, topRight.y),
+                                                (std::max)(bottomLeft.y, bottomRight.y));
+            }
+            instances_.push_back(instance);
+            LayerOperation operation{};
+            operation.kind = CRIMSON_DRAW_SURFACE_REGION;
+            operation.instanceIndex = static_cast<std::uint32_t>(first);
+            operation.surfaceName = c.paint->surface;
+            if (CRIMSON_PAINT_HAS(c.paint, surface_source)) {
+                operation.surfaceSource = Rect{c.paint->surface_source[0], c.paint->surface_source[1],
+                                               c.paint->surface_source[2], c.paint->surface_source[3]};
+            }
+            operation.surfaceRotation = rotation;
+            layerOperations_.push_back(std::move(operation));
+            ApplyState(first);
+            ApplyClipState(first);
+            continue;
+        }
         const size_t first = instances_.size();
         if (!(c.kind == CRIMSON_DRAW_FILL_RECT_GRADIENT ? AddGradient(c) :
               c.kind == CRIMSON_DRAW_BGRA ? AddImage(c) :
@@ -2495,6 +2681,65 @@ bool GpuDraw11::EnsureLayerTarget(unsigned depth, unsigned width, unsigned heigh
     return true;
 }
 
+// 采样折算的实现见头文件声明处的说明；两个后端与无头光栅器共用这一份定义。
+// The implementation of the sampling fixup; see the header declaration for the contract. Both backends and
+// the headless rasterizer share this one definition.
+bool FixupSurfaceRegionInstance(GpuDrawBatch::Instance& instance, const Rect& source, unsigned surfaceWidth,
+                                unsigned surfaceHeight) {
+    if (!surfaceWidth || !surfaceHeight) return false;
+    float left = source.left, top = source.top, right = source.right, bottom = source.bottom;
+    if (!(right > left) || !(bottom > top)) {
+        left = 0.0f;
+        top = 0.0f;
+        right = float(surfaceWidth);
+        bottom = float(surfaceHeight);
+    }
+    left = std::clamp(left, 0.0f, float(surfaceWidth));
+    top = std::clamp(top, 0.0f, float(surfaceHeight));
+    right = std::clamp(right, 0.0f, float(surfaceWidth));
+    bottom = std::clamp(bottom, 0.0f, float(surfaceHeight));
+    if (!(right > left) || !(bottom > top)) return false;
+    instance.texture[0] = left / float(surfaceWidth);
+    instance.texture[1] = top / float(surfaceHeight);
+    instance.texture[2] = right / float(surfaceWidth);
+    instance.texture[3] = bottom / float(surfaceHeight);
+    instance.color1[0] = 0.5f / float(surfaceWidth) - instance.texture[0];
+    instance.color1[1] = 0.5f / float(surfaceHeight) - instance.texture[1];
+    instance.color1[2] = (float(surfaceWidth) - 0.5f) / float(surfaceWidth) - instance.texture[2];
+    instance.color1[3] = (float(surfaceHeight) - 0.5f) / float(surfaceHeight) - instance.texture[3];
+    return true;
+}
+
+bool GpuDraw11::EnsureSurfaceTarget(const std::string& name, unsigned width, unsigned height,
+                                     DXGI_FORMAT format) {
+    if (name.empty() || !width || !height) return false;
+    if (format == DXGI_FORMAT_UNKNOWN) format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    auto& target = surfaceTargets_[name];
+    if (target.texture && target.width == width && target.height == height && target.format == format)
+        return true;
+    target = {};
+    D3D11_TEXTURE2D_DESC desc{};
+    desc.Width = width;
+    desc.Height = height;
+    desc.MipLevels = 1;
+    desc.ArraySize = 1;
+    desc.Format = format;
+    desc.SampleDesc.Count = 1;
+    desc.Usage = D3D11_USAGE_DEFAULT;
+    desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+    if (FAILED(device_->CreateTexture2D(&desc, nullptr, &target.texture)) ||
+        FAILED(device_->CreateRenderTargetView(target.texture.Get(), nullptr, &target.rtv)) ||
+        FAILED(device_->CreateShaderResourceView(target.texture.Get(), nullptr, &target.srv))) {
+        target = {};
+        surfaceTargets_.erase(name);
+        return false;
+    }
+    target.width = width;
+    target.height = height;
+    target.format = format;
+    return true;
+}
+
 bool GpuDraw11::Record(ID3D11DeviceContext* context, ID3D11RenderTargetView* target,
                        unsigned width, unsigned height, const GpuDrawBatch& batch, float sdrWhiteNits) {
     if (!Ready() || !context || !target || !width || !height || !batch.AcceptedAll()) return false;
@@ -2547,6 +2792,29 @@ bool GpuDraw11::Record(ID3D11DeviceContext* context, ID3D11RenderTargetView* tar
         composite.texture[3] = composite.bounds[3] / float(height);
         compositeInstances[index] = static_cast<unsigned>(geometry.size());
         geometry.push_back(composite);
+    }
+    // 命名离屏表面：本批引用的每个名称都按当前目标尺寸确保存在（表面跨帧复用，尺寸或格式变化时重建），
+    // 随后把 SURFACE_REGION 占位实例的采样 UV 按表面实际尺寸折算；折算失败或表面建不起来的采样命令记下跳过。
+    // Named offscreen surfaces: every name this batch references is ensured at the current target size (surfaces
+    // are reused across frames and rebuilt when the size or format changes), then each SURFACE_REGION
+    // placeholder instance gets its sampling UVs computed from the surface's real size; a sampling command
+    // whose fixup fails or whose surface could not be created is marked skipped.
+    std::vector<bool> regionSkipped(operations.size(), false);
+    for (unsigned index = 0; index < operations.size(); ++index) {
+        const auto& operation = operations[index];
+        if (operation.kind != CRIMSON_DRAW_OFFSCREEN_BEGIN && operation.kind != CRIMSON_DRAW_SURFACE_REGION)
+            continue;
+        if (!EnsureSurfaceTarget(operation.surfaceName, width, height, layerFormat)) {
+            if (operation.kind == CRIMSON_DRAW_SURFACE_REGION) regionSkipped[index] = true;
+            continue;
+        }
+        if (operation.kind != CRIMSON_DRAW_SURFACE_REGION) continue;
+        const auto found = surfaceTargets_.find(operation.surfaceName);
+        if (found == surfaceTargets_.end() || operation.instanceIndex >= geometry.size() ||
+            !FixupSurfaceRegionInstance(geometry[operation.instanceIndex], operation.surfaceSource,
+                                        found->second.width, found->second.height)) {
+            regionSkipped[index] = true;
+        }
     }
     const D3D11_BOX instanceRange{0, 0, 0,
         static_cast<UINT>(geometry.size() * sizeof(GpuDrawBatch::Instance)), 1, 1};
@@ -2647,13 +2915,84 @@ bool GpuDraw11::Record(ID3D11DeviceContext* context, ID3D11RenderTargetView* tar
         }
         return true;
     };
-    std::function<bool(unsigned, unsigned, unsigned, unsigned, ID3D11RenderTargetView*, unsigned)> renderSegment;
+    // activeSurface 是当前绑定为渲染目标的命名表面名称（空串表示主目标或图层暂存）：采样正被渲染的表面
+    // 在 D3D 里是非法的反馈环，渲染期据它跳过。
+    // activeSurface names the named surface currently bound as the render target (empty for the main target or
+    // a layer scratch): sampling the surface being rendered is an illegal feedback loop in D3D, and the
+    // renderer skips it based on this.
+    std::function<bool(unsigned, unsigned, unsigned, unsigned, ID3D11RenderTargetView*, unsigned,
+                       const std::string&)> renderSegment;
     renderSegment = [&](unsigned opFirst, unsigned opLast, unsigned instanceFirst, unsigned instanceLast,
-                        ID3D11RenderTargetView* destination, unsigned depth) {
+                        ID3D11RenderTargetView* destination, unsigned depth,
+                        const std::string& activeSurface) {
         unsigned cursor = instanceFirst;
         unsigned op = opFirst;
         while (op < opLast) {
-            const auto& layer = operations[op];
+            const auto& operation = operations[op];
+            if (operation.kind == CRIMSON_DRAW_SURFACE_REGION) {
+                // 采样命令在录制期原地发射了一个实例：先把之前的内容按界面图集画完，再单独绑定命名表面
+                // 采样这一个实例。
+                // A sampling command emitted its instance in place at record time: flush the preceding content
+                // against the UI atlas, then draw this one instance with the named surface bound.
+                if (!drawRange(cursor, operation.instanceIndex, destination,
+                               useUiAtlas ? uiAtlasSrv_.Get() : nullptr)) return false;
+                const auto found = surfaceTargets_.find(operation.surfaceName);
+                if (!regionSkipped[op] && found != surfaceTargets_.end() &&
+                    operation.surfaceName != activeSurface) {
+                    if (!drawRange(operation.instanceIndex, operation.instanceIndex + 1, destination,
+                                   found->second.srv.Get())) return false;
+                } else {
+                    LogLayerDegrade(LayerDegrade::SurfaceSample);
+                }
+                cursor = operation.instanceIndex + 1;
+                ++op;
+                continue;
+            }
+            if (operation.kind == CRIMSON_DRAW_OFFSCREEN_BEGIN) {
+                if (operation.endOperationIndex >= opLast || operation.endOperationIndex <= op) return false;
+                if (!drawRange(cursor, operation.instanceIndex, destination,
+                               useUiAtlas ? uiAtlasSrv_.Get() : nullptr)) return false;
+                const auto found = surfaceTargets_.find(operation.surfaceName);
+                if (found == surfaceTargets_.end()) {
+                    // 取不到表面时按图层退化同口径：内容直接画进父目标，只报一次原因。前缀内容已经在
+                    // 上面冲刷过，这里从作用域起点接着画，避免重复绘制。
+                    // The same degrade rule as a layer without a target: the content draws straight into the
+                    // parent target and the reason is logged once. The prefix was flushed above, so drawing
+                    // resumes at the scope start to avoid drawing it twice.
+                    LogLayerDegrade(LayerDegrade::SurfaceTarget);
+                    if (!drawRange(operation.instanceIndex, operation.endInstanceIndex, destination,
+                                   useUiAtlas ? uiAtlasSrv_.Get() : nullptr)) return false;
+                    cursor = operation.endInstanceIndex;
+                    op = operation.endOperationIndex + 1;
+                    continue;
+                }
+                auto& surface = found->second;
+                // 绑定表面为目标之前解开采样槽：上一段区域绘制可能还把这张表面的视图留在 t2 上，
+                // 同时占着渲染目标与采样视图是 D3D11 的非法状态。
+                // Unbind the sample slot before binding the surface as a target: the previous region draw may
+                // still have this surface's view on t2, and holding it as render target and shader resource at
+                // once is an illegal D3D11 state.
+                ID3D11ShaderResourceView* noSample[1]{};
+                context->PSSetShaderResources(2, 1, noSample);
+                if (operation.clearSurface) {
+                    // 清屏色按预乘 BGRA 原样写入，与无头光栅器逐字节一致。
+                    // The clear color is written verbatim as premultiplied BGRA, byte-identical to the headless
+                    // rasterizer.
+                    const float clear[4]{operation.clearColor.r / 255.f, operation.clearColor.g / 255.f,
+                                         operation.clearColor.b / 255.f, operation.clearColor.a / 255.f};
+                    context->ClearRenderTargetView(surface.rtv.Get(), clear);
+                }
+                // 离屏作用域不消耗图层深度：它自己的命名表面就是这一层的目标，内部图层从当前深度继续取暂存。
+                // An offscreen scope consumes no layer depth: its named surface is this level's target, and
+                // inner layers keep taking scratch from the current depth.
+                if (!renderSegment(op + 1, operation.endOperationIndex, operation.instanceIndex,
+                                   operation.endInstanceIndex, surface.rtv.Get(), depth,
+                                   operation.surfaceName)) return false;
+                cursor = operation.endInstanceIndex;
+                op = operation.endOperationIndex + 1;
+                continue;
+            }
+            const auto& layer = operation;
             if (layer.kind != CRIMSON_DRAW_LAYER_BEGIN || layer.endOperationIndex >= opLast ||
                 layer.endOperationIndex <= op) return false;
             if (!drawRange(cursor, layer.instanceIndex, destination, useUiAtlas ? uiAtlasSrv_.Get() : nullptr)) return false;
@@ -2678,8 +3017,11 @@ bool GpuDraw11::Record(ID3D11DeviceContext* context, ID3D11RenderTargetView* tar
             const float clear[4]{};
             auto offscreenRtv = layerTargets_[depth].rtv;
             context->ClearRenderTargetView(offscreenRtv.Get(), clear);
+            // 图层内容渲染时绑定的是图层暂存而不是命名表面，因此反馈保护的活跃表面清空。
+            // While layer content renders, the bound target is the layer scratch rather than a named surface,
+            // so the feedback guard's active surface clears.
             if (!renderSegment(op + 1, layer.endOperationIndex, layer.instanceIndex,
-                               layer.endInstanceIndex, offscreenRtv.Get(), depth + 1)) return false;
+                               layer.endInstanceIndex, offscreenRtv.Get(), depth + 1, std::string())) return false;
             // 内容画完、合成之前跑滤镜链；投影直接落在父目标上，因此位于内容之下。
             // The filter chain runs after the content and before the composite; the shadow lands straight in
             // the parent target and therefore sits beneath the content.
@@ -2697,7 +3039,7 @@ bool GpuDraw11::Record(ID3D11DeviceContext* context, ID3D11RenderTargetView* tar
         return true;
     };
     if (!renderSegment(0, static_cast<unsigned>(operations.size()), 0,
-                       static_cast<unsigned>(batch.Instances().size()), target, 0)) return false;
+                       static_cast<unsigned>(batch.Instances().size()), target, 0, std::string())) return false;
     ID3D11ShaderResourceView* empty[5]{};
     context->VSSetShaderResources(0, 1, empty);
     context->PSSetShaderResources(0, 5, empty);
@@ -2887,16 +3229,20 @@ bool GpuDraw12::Initialize(ID3D12Device* device, DXGI_FORMAT format, unsigned sl
             return InitFailed(step, filterPsoHr);
         }
     }
-    // 图层资源视图按帧槽与嵌套深度隔离，避免在仍被 GPU 使用的帧槽之间覆盖描述符。
-    // Layer SRVs are isolated by frame slot and nesting depth so descriptors are not overwritten while a slot is in flight.
+    // 图层资源视图按帧槽与嵌套深度隔离，避免在仍被 GPU 使用的帧槽之间覆盖描述符；命名离屏表面的描述符
+    // 排在全部层表面与滤镜暂存之后，既有下标因此不变。
+    // Layer resource views are isolated by frame slot and nesting depth so descriptors are not overwritten while
+    // a slot is in flight; the named offscreen surface descriptors sit after all layer surfaces and filter
+    // scratch, so existing indices are unchanged.
     const D3D12_DESCRIPTOR_HEAP_DESC desc{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-                                         slots * 3 + 1 + slots * CRIMSON_MAX_LAYER_DEPTH * 3,
+                                         slots * 3 + 1 + slots * CRIMSON_MAX_LAYER_DEPTH * 3 +
+                                             slots * kMaxSurfaces,
                                          D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
     const HRESULT srvHeapHr = device->CreateDescriptorHeap(&desc, IID_PPV_ARGS(&ready.descriptors_));
     if (FAILED(srvHeapHr)) return InitFailed("CreateDescriptorHeap(srv)", srvHeapHr);
     ready.descriptorSize_ = device->GetDescriptorHandleIncrementSize(desc.Type);
     const D3D12_DESCRIPTOR_HEAP_DESC rtvDesc{D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
-                                             slots * CRIMSON_MAX_LAYER_DEPTH * 3,
+                                             slots * CRIMSON_MAX_LAYER_DEPTH * 3 + slots * kMaxSurfaces,
                                              D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0};
     const HRESULT rtvHeapHr = device->CreateDescriptorHeap(&rtvDesc, IID_PPV_ARGS(&ready.layerRtvs_));
     if (FAILED(rtvHeapHr)) return InitFailed("CreateDescriptorHeap(rtv)", rtvHeapHr);
@@ -2989,6 +3335,23 @@ D3D12_GPU_DESCRIPTOR_HANDLE GpuDraw12::SrvTable(unsigned index) const noexcept {
     auto handle = descriptors_->GetGPUDescriptorHandleForHeapStart();
     handle.ptr += size_t(index) * descriptorSize_;
     return handle;
+}
+
+unsigned GpuDraw12::SurfaceIndex(const std::string& name) noexcept {
+    if (name == "@aux") return 0;
+    if (name == "@aux2") return 1;
+    return kMaxSurfaces;
+}
+
+unsigned GpuDraw12::SurfaceSrvIndex(unsigned slot, unsigned surface) const noexcept {
+    const unsigned base = static_cast<unsigned>(frames_.size()) * 3 + 1 +
+        static_cast<unsigned>(frames_.size()) * CRIMSON_MAX_LAYER_DEPTH * 3;
+    return base + slot * kMaxSurfaces + surface;
+}
+
+unsigned GpuDraw12::SurfaceRtvIndex(unsigned slot, unsigned surface) const noexcept {
+    const unsigned base = static_cast<unsigned>(frames_.size()) * CRIMSON_MAX_LAYER_DEPTH * 3;
+    return base + slot * kMaxSurfaces + surface;
 }
 
 bool GpuDraw12::EnsureFilterTarget(Frame& frame, unsigned slot, unsigned depth, unsigned which, unsigned width,
@@ -3246,6 +3609,61 @@ bool GpuDraw12::EnsureLayerTarget(Frame& frame, unsigned slot, unsigned depth, u
     return true;
 }
 
+bool GpuDraw12::EnsureSurfaceTarget(const std::string& name, unsigned slot, unsigned width, unsigned height) {
+    if (name.empty() || slot >= frames_.size() || !width || !height) return false;
+    const unsigned surface = SurfaceIndex(name);
+    if (surface >= kMaxSurfaces) return false;
+    auto& target = surfaceTargets_[name];
+    if (!target.texture || target.width != width || target.height != height) {
+        // 尺寸变化重建表面：旧内容随之失效，描述符位掩码清零让每个槽重新写自己的那份。
+        // A size change rebuilds the surface: the old content is invalidated with it, and the descriptor
+        // bitmask clears so every slot rewrites its own descriptors.
+        target = {};
+        D3D12_HEAP_PROPERTIES heap{};
+        heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+        heap.CreationNodeMask = heap.VisibleNodeMask = 1;
+        D3D12_RESOURCE_DESC desc{};
+        desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        desc.Width = width;
+        desc.Height = height;
+        desc.DepthOrArraySize = 1;
+        desc.MipLevels = 1;
+        desc.Format = targetFormat_;
+        desc.SampleDesc.Count = 1;
+        desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+        desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+        const D3D12_CLEAR_VALUE clear{targetFormat_, {0, 0, 0, 0}};
+        if (FAILED(device_->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+            D3D12_RESOURCE_STATE_RENDER_TARGET, &clear, IID_PPV_ARGS(&target.texture)))) {
+            surfaceTargets_.erase(name);
+            return false;
+        }
+        target.width = width;
+        target.height = height;
+        target.state = D3D12_RESOURCE_STATE_RENDER_TARGET;
+    }
+    // 描述符按帧槽写入：表面纹理由所有槽共享，但每个槽有自己的描述符范围，首次使用时补写。
+    // Descriptors are written per frame slot: the surface texture is shared by all slots, but each slot owns
+    // its descriptor range and writes it on first use.
+    const std::uint32_t slotBit = 1u << slot;
+    if ((target.descriptorSlots & slotBit) == 0) {
+        D3D12_SHADER_RESOURCE_VIEW_DESC view{};
+        view.Format = targetFormat_;
+        view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        view.Texture2D.MipLevels = 1;
+        auto srv = descriptors_->GetCPUDescriptorHandleForHeapStart();
+        srv.ptr += size_t(SurfaceSrvIndex(slot, surface)) * descriptorSize_;
+        device_->CreateShaderResourceView(target.texture.Get(), &view, srv);
+        auto rtv = layerRtvs_->GetCPUDescriptorHandleForHeapStart();
+        rtv.ptr += size_t(SurfaceRtvIndex(slot, surface)) *
+            size_t(device_->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV));
+        device_->CreateRenderTargetView(target.texture.Get(), nullptr, rtv);
+        target.descriptorSlots |= slotBit;
+    }
+    return true;
+}
+
 bool GpuDraw12::EnsureUiAtlas(ID3D12GraphicsCommandList* list, Frame& frame, const GpuDrawBatch& batch) {
     // 空图集没有内容可传，仅保证调用安全。
     // An empty atlas has nothing to upload, so the call simply returns.
@@ -3336,6 +3754,28 @@ bool GpuDraw12::Record(ID3D12GraphicsCommandList* list, unsigned slot, D3D12_CPU
         composite.texture[3] = composite.bounds[3] / float(height);
         compositeInstances[index] = static_cast<unsigned>(geometry.size());
         geometry.push_back(composite);
+    }
+    // 与 D3D11 同一套表面确保与采样折算：引用的每个名称按当前目标尺寸确保存在，SURFACE_REGION 占位
+    // 实例的采样 UV 按表面实际尺寸折算，失败的采样命令记下跳过。
+    // The same surface ensure and sampling fixup as D3D11: every referenced name is ensured at the current
+    // target size, each SURFACE_REGION placeholder gets its sampling UVs from the surface's real size, and a
+    // sampling command whose fixup fails is marked skipped.
+    std::vector<bool> regionSkipped(operations.size(), false);
+    for (unsigned index = 0; index < operations.size(); ++index) {
+        const auto& operation = operations[index];
+        if (operation.kind != CRIMSON_DRAW_OFFSCREEN_BEGIN && operation.kind != CRIMSON_DRAW_SURFACE_REGION)
+            continue;
+        if (!EnsureSurfaceTarget(operation.surfaceName, slot, width, height)) {
+            if (operation.kind == CRIMSON_DRAW_SURFACE_REGION) regionSkipped[index] = true;
+            continue;
+        }
+        if (operation.kind != CRIMSON_DRAW_SURFACE_REGION) continue;
+        const auto found = surfaceTargets_.find(operation.surfaceName);
+        if (found == surfaceTargets_.end() || operation.instanceIndex >= geometry.size() ||
+            !FixupSurfaceRegionInstance(geometry[operation.instanceIndex], operation.surfaceSource,
+                                        found->second.width, found->second.height)) {
+            regionSkipped[index] = true;
+        }
     }
     const unsigned glyphRows = batch.GlyphRows();
     const unsigned imageStart = batch.ImageFirstRow();
@@ -3478,13 +3918,87 @@ bool GpuDraw12::Record(ID3D12GraphicsCommandList* list, unsigned slot, D3D12_CPU
         handle.ptr += (slot * CRIMSON_MAX_LAYER_DEPTH + depth) * size_t(increment);
         return handle;
     };
-    std::function<bool(unsigned, unsigned, unsigned, unsigned, D3D12_CPU_DESCRIPTOR_HANDLE, unsigned)> renderSegment;
+    // 与 D3D11 同口径：activeSurface 是当前绑定为渲染目标的命名表面名称，采样它构成非法反馈环，据此跳过。
+    // Same rule as D3D11: activeSurface names the named surface currently bound as the render target; sampling
+    // it would be an illegal feedback loop and is skipped on that basis.
+    std::function<bool(unsigned, unsigned, unsigned, unsigned, D3D12_CPU_DESCRIPTOR_HANDLE, unsigned,
+                       const std::string&)> renderSegment;
     renderSegment = [&](unsigned opFirst, unsigned opLast, unsigned instanceFirst, unsigned instanceLast,
-                        D3D12_CPU_DESCRIPTOR_HANDLE destination, unsigned depth) {
+                        D3D12_CPU_DESCRIPTOR_HANDLE destination, unsigned depth,
+                        const std::string& activeSurface) {
         unsigned cursor = instanceFirst;
         unsigned op = opFirst;
         while (op < opLast) {
-            const auto& layer = operations[op];
+            const auto& operation = operations[op];
+            if (operation.kind == CRIMSON_DRAW_SURFACE_REGION) {
+                // 与 D3D11 同款：先按界面图集画完之前的内容，再单独绑定命名表面采样这一个实例。
+                // Same as D3D11: flush the preceding content against the UI atlas, then draw this one instance
+                // with the named surface bound.
+                drawRange(cursor, operation.instanceIndex, destination, uiSrv(), uiAtlas_ != nullptr);
+                const auto found = surfaceTargets_.find(operation.surfaceName);
+                if (!regionSkipped[op] && found != surfaceTargets_.end() &&
+                    operation.surfaceName != activeSurface) {
+                    auto& surface = found->second;
+                    if (surface.state != D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE) {
+                        Transition(list, surface.texture.Get(), surface.state,
+                                   D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+                        surface.state = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+                    }
+                    drawRange(operation.instanceIndex, operation.instanceIndex + 1, destination,
+                              SrvTable(SurfaceSrvIndex(slot, SurfaceIndex(operation.surfaceName))), true);
+                } else {
+                    LogLayerDegrade(LayerDegrade::SurfaceSample);
+                }
+                cursor = operation.instanceIndex + 1;
+                ++op;
+                continue;
+            }
+            if (operation.kind == CRIMSON_DRAW_OFFSCREEN_BEGIN) {
+                if (operation.endOperationIndex >= opLast || operation.endOperationIndex <= op) return false;
+                drawRange(cursor, operation.instanceIndex, destination, uiSrv(), uiAtlas_ != nullptr);
+                const auto found = surfaceTargets_.find(operation.surfaceName);
+                if (found == surfaceTargets_.end()) {
+                    // 与 D3D11 同一套退化规则：取不到表面时内容直接画进父目标，只报一次原因；前缀已经
+                    // 冲刷过，从作用域起点接着画。
+                    // The same degrade rule as D3D11: without a surface the content goes straight into the
+                    // parent target and the reason is logged once; the prefix was flushed, so drawing resumes
+                    // at the scope start.
+                    LogLayerDegrade(LayerDegrade::SurfaceTarget);
+                    drawRange(operation.instanceIndex, operation.endInstanceIndex, destination, uiSrv(),
+                              uiAtlas_ != nullptr);
+                    cursor = operation.endInstanceIndex;
+                    op = operation.endOperationIndex + 1;
+                    continue;
+                }
+                auto& surface = found->second;
+                if (surface.state != D3D12_RESOURCE_STATE_RENDER_TARGET) {
+                    Transition(list, surface.texture.Get(), surface.state, D3D12_RESOURCE_STATE_RENDER_TARGET);
+                    surface.state = D3D12_RESOURCE_STATE_RENDER_TARGET;
+                }
+                if (operation.clearSurface) {
+                    // 清屏色按预乘 BGRA 原样写入，与 D3D11 与无头光栅器逐字节一致。
+                    // The clear color is written verbatim as premultiplied BGRA, byte-identical to D3D11 and the
+                    // headless rasterizer.
+                    const float clear[4]{operation.clearColor.r / 255.f, operation.clearColor.g / 255.f,
+                                         operation.clearColor.b / 255.f, operation.clearColor.a / 255.f};
+                    auto rtv = layerRtvs_->GetCPUDescriptorHandleForHeapStart();
+                    rtv.ptr += size_t(SurfaceRtvIndex(slot, SurfaceIndex(operation.surfaceName))) *
+                        size_t(device_->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV));
+                    list->ClearRenderTargetView(rtv, clear, 0, nullptr);
+                }
+                // 离屏作用域不消耗图层深度，与 D3D11 同口径。
+                // An offscreen scope consumes no layer depth, same rule as D3D11.
+                auto surfaceRtv = layerRtvs_->GetCPUDescriptorHandleForHeapStart();
+                surfaceRtv.ptr += size_t(SurfaceRtvIndex(slot, SurfaceIndex(operation.surfaceName))) *
+                    size_t(device_->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV));
+                if (!renderSegment(op + 1, operation.endOperationIndex, operation.instanceIndex,
+                                   operation.endInstanceIndex, surfaceRtv, depth,
+                                   operation.surfaceName)) return false;
+                cursor = operation.endInstanceIndex;
+                op = operation.endOperationIndex + 1;
+                continue;
+            }
+            const auto& layer = operation;
             if (layer.kind != CRIMSON_DRAW_LAYER_BEGIN || layer.endOperationIndex >= opLast ||
                 layer.endOperationIndex <= op) return false;
             drawRange(cursor, layer.instanceIndex, destination, uiSrv(), uiAtlas_ != nullptr);
@@ -3511,8 +4025,11 @@ bool GpuDraw12::Record(ID3D12GraphicsCommandList* list, unsigned slot, D3D12_CPU
             const auto rtv = layerRtv(depth);
             const float clear[4]{};
             list->ClearRenderTargetView(rtv, clear, 0, nullptr);
+            // 图层内容渲染时绑定的是图层暂存而不是命名表面，因此反馈保护的活跃表面清空，与 D3D11 同口径。
+            // While layer content renders, the bound target is the layer scratch rather than a named surface,
+            // so the feedback guard's active surface clears, same rule as D3D11.
             if (!renderSegment(op + 1, layer.endOperationIndex, layer.instanceIndex,
-                               layer.endInstanceIndex, rtv, depth + 1)) return false;
+                               layer.endInstanceIndex, rtv, depth + 1, std::string())) return false;
             // 内容画完、合成之前跑滤镜链；投影写进父目标，因此位于随后的合成之下。
             // The filter chain runs after the content and before the composite; the shadow writes into the
             // parent target and therefore sits beneath the later composite.
@@ -3539,7 +4056,7 @@ bool GpuDraw12::Record(ID3D12GraphicsCommandList* list, unsigned slot, D3D12_CPU
         return true;
     };
     return renderSegment(0, static_cast<unsigned>(operations.size()), 0,
-                         static_cast<unsigned>(batch.Instances().size()), target, 0);
+                         static_cast<unsigned>(batch.Instances().size()), target, 0, std::string());
 }
 
 }
