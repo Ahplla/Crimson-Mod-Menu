@@ -63,6 +63,24 @@ std::shared_ptr<rendering::FontStack> FontStackCache::Get(const std::string& lan
             entry->faces.push_back(std::shared_ptr<rendering::NativeFont>(std::move(font)));
     }
 
+    // Some Wine prefixes have neither the requested UI family nor Segoe UI.
+    // Keep game and language preferences intact when any of them loaded.
+    if (entry->faces.empty()) {
+        auto latin = OpenInstalledFont(L"Arial");
+        if (!latin) latin = OpenInstalledFont(L"Tahoma");
+        if (latin) entry->faces.emplace_back(std::move(latin));
+
+        // Mod names, notices and IME candidates can mix scripts even in English.
+        auto cjk = fallbackFamily == L"Meiryo" ? OpenInstalledFont(L"MS Gothic")
+                                                : OpenInstalledFont(L"Microsoft YaHei");
+        if (!cjk) cjk = OpenInstalledFont(L"Microsoft Yahei");
+        if (!cjk) cjk = OpenInstalledFont(L"SimSun");
+        if (cjk) entry->faces.emplace_back(std::move(cjk));
+        if (entry->faces.empty()) {
+            if (auto font = OpenInstalledFont({})) entry->faces.emplace_back(std::move(font));
+        }
+    }
+
     for (const auto& face : entry->faces) entry->stack->Add(face);
     entry_ = std::move(entry);
     // 返回共享引用：本次淘汰旧条目时，正在使用旧栈的调用方仍然安全。
