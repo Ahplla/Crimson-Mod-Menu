@@ -3,6 +3,8 @@
 #include "rendering/cmm_gpu_draw.h"
 
 #include <cstdint>
+#include <string>
+#include <unordered_map>
 #include <vector>
 
 // 本文件：无设备的参考光栅器声明 —— 直接把 GpuDrawBatch 的实例列表画进预乘 BGRA 缓冲，
@@ -100,6 +102,20 @@ public:
     bool Draw(const rendering::GpuDrawBatch& batch, const std::vector<LayerSpec>& layers,
               const HeadlessTarget* gameFrame, float sdrWhiteNits = 0.0f);
 
+    // 解释批次自带的离屏操作（kind 21/22/23）：命名表面按名称持有、跨调用复用（与 GPU 后端的跨帧持久
+    // 同语义），OFFSCREEN_BEGIN/END 之间的内容渲染进命名表面，SURFACE_REGION 把命名表面采样成位图画进
+    // 当前目标。采样 UV 的折算与清屏色的写入都与两个 GPU 后端逐字节一致。图层操作（kind 19/20）不在这里
+    // 解释——其内容按退化口径原样画进当前目标并计数进 RejectedLayers，混用图层与离屏表面的批次请改用
+    // LayerSpec 重载描述图层。
+    // Interprets the batch's own offscreen operations (kinds 21/22/23): named surfaces are held by name and
+    // reused across calls (the same cross-frame persistence semantics as the GPU backends), content between
+    // OFFSCREEN_BEGIN/END renders into the named surface, and SURFACE_REGION samples a named surface into the
+    // current target as a bitmap. The sampling-UV fixup and the clear-color write are byte-identical to both
+    // GPU backends. Layer operations (kinds 19/20) are not interpreted here — their content draws into the
+    // current target under the degrade rule and counts toward RejectedLayers; for a batch mixing layers and
+    // offscreen surfaces, describe the layers through the LayerSpec overload instead.
+    bool DrawWithSurfaces(const rendering::GpuDrawBatch& batch, float sdrWhiteNits = 0.0f);
+
     unsigned Width() const noexcept { return width_; }
     unsigned Height() const noexcept { return height_; }
 
@@ -121,6 +137,11 @@ public:
     // target.
     unsigned RejectedLayers() const noexcept { return rejectedLayers_; }
 
+    // 被跳过的表面区域数（DrawWithSurfaces 里采样源完全在表面之外、或采样正被渲染的表面）。
+    // Surface regions skipped by DrawWithSurfaces, either because the sampling source lay entirely outside the
+    // surface or because it sampled the surface currently being rendered.
+    unsigned SkippedRegions() const noexcept { return skippedRegions_; }
+
     // 读取一个像素；越界返回假。
     // Read one pixel; out-of-range coordinates return false.
     bool Sample(unsigned x, unsigned y, std::uint8_t out[4]) const;
@@ -132,7 +153,13 @@ private:
     unsigned height_ = 0;
     unsigned skippedInstances_ = 0;
     unsigned rejectedLayers_ = 0;
+    unsigned skippedRegions_ = 0;
     std::vector<std::uint8_t> pixels_;
+    // 命名离屏表面：按名称持有、跨 DrawWithSurfaces 调用复用，尺寸变化时重建（内容随之失效），
+    // 与 GPU 后端的表面生命周期同口径。
+    // Named offscreen surfaces: held by name and reused across DrawWithSurfaces calls, rebuilt on a size
+    // change (content invalidated with it), the same lifecycle rule as the GPU backends.
+    std::unordered_map<std::string, Canvas> surfaces_;
 };
 
 // 把预乘 BGRA 缓冲写成 8 位 RGBA PNG（stored-deflate，无压缩，便于直接打开查看）。

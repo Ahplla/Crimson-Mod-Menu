@@ -1888,15 +1888,55 @@ typedef enum CrimsonDrawKind {
     // 结束最近的图层；没有打开的图层时整批返回 0。
     // Ends the innermost layer; with no open layer the whole batch returns 0.
     CRIMSON_DRAW_LAYER_END = 20,
-    // 离屏作用域占位类型；当前宿主拒绝此命令，不创建或保留可复用表面。
-    // Reserved offscreen scope kind; the current host rejects this command and creates no reusable surface.
+    // 离屏作用域：实例批次路线（D3D11 与 D3D12 后端）已实现，直通绘制目标仍拒绝整批并记录
+    // OffscreenNeedsBatch。paint.surface 取可写表面名 "@aux" 或 "@aux2"（"@background" 只读，对它开始
+    // 作用域整批返回 0；未知名称同样返回 0）。作用域把后续命令重定向到该命名表面——一张与主目标同尺寸
+    // 同格式、跨帧复用的可渲染目标，尺寸或格式变化时重建（内容随之失效）。paint.flags 位 0
+    // （CRIMSON_PAINT_CLEAR）置位时作用域开始按 color 清屏，颜色按预乘 BGRA 原样写入；不置位则保留上一帧
+    // 内容。命令包围框被忽略。作用域与图层共用一个嵌套栈，深度超过 CRIMSON_MAX_LAYER_DEPTH 整批返回 0，
+    // 弹出必须匹配最内层作用域类型，错配整批返回 0。作用域不压裁剪/变换/不透明度状态，STATE_POP 在作用域
+    // 内外同口径。取不到表面时按图层退化同口径：内容直接画进父目标并只记录一次日志。
+    // An offscreen scope: implemented on the instance-batch route (D3D11 and D3D12 backends); a direct drawing
+    // target still refuses the whole batch and logs OffscreenNeedsBatch. paint.surface takes a writable surface
+    // name, "@aux" or "@aux2" ("@background" is read-only: beginning a scope on it returns 0 for the whole
+    // batch, and so does an unknown name). The scope redirects later commands to that named surface — a
+    // render target the same size and format as the main target, reused across frames and rebuilt when the
+    // size or format changes (content invalidated with it). When paint.flags bit 0 (CRIMSON_PAINT_CLEAR) is
+    // set, the scope clears the surface to color on begin, written verbatim as premultiplied BGRA; without it
+    // the previous frame's content stays. The command bounding box is ignored. Scopes and layers share one
+    // nesting stack: exceeding CRIMSON_MAX_LAYER_DEPTH returns 0 for the whole batch, and a pop must match
+    // the innermost scope's kind or the whole batch returns 0. A scope pushes no clip/transform/opacity
+    // state, so STATE_POP behaves the same inside and outside a scope. When the surface cannot be created,
+    // the same degrade rule as a layer applies: the content draws straight into the parent target with one
+    // logged line.
     CRIMSON_DRAW_OFFSCREEN_BEGIN = 21,
-    // 离屏作用域结束：后续命令回到上一层目标；空栈弹出被忽略并让整批返回 0。
-    // End the offscreen scope so later commands return to the previous target; a pop with no open scope is
-    // ignored and makes the whole batch return 0.
+    // 离屏作用域结束：后续命令回到上一层目标。没有打开的离屏作用域、或最内层作用域是图层时整批返回 0。
+    // Ends the offscreen scope so later commands return to the previous target. With no open offscreen scope,
+    // or with a layer innermost, the whole batch returns 0.
     CRIMSON_DRAW_OFFSCREEN_END = 22,
-    // 表面采样占位类型；当前宿主拒绝此命令，不支持命名离屏表面、背景采样或像素回读。
-    // Reserved surface sampling kind; the current host rejects it and does not support named offscreen surfaces, backdrop sampling or pixel readback.
+    // 表面采样：实例批次路线已实现，直通绘制目标仍拒绝整批。把命名表面的一块区域当位图画进当前目标：
+    // 目标矩形取命令包围框（按当前变换落到设备空间，与普通图元同一条烘培路径，裁剪与不透明度同样生效）；
+    // 采样源取 paint.surface_source 的像素矩形，全零或退化取整张表面，越界部分夹回表面内，完全落在表面
+    // 之外时跳过本次绘制；paint.surface_rotation 绕目标中心逆旋转（弧度），走与旋转位图同一条精确路径；
+    // 乘算色取 command.tint，与 CRIMSON_DRAW_BGRA 同口径——tint.a 为零表示不着色（白色、满不透明度），
+    // 否则 rgb 乘算、a 作为不透明度；混合模式取 paint.blend_mode。paint.surface 取 "@aux" 或 "@aux2"；
+    // "@background" 采样游戏帧，与 include_game_frame 共用同一条能力检查——当前没有后端提供游戏帧拷贝，
+    // 含该名称的整批返回 0；未知名称同样返回 0。采样正被渲染的表面是非法反馈环，该次绘制被跳过并只记录
+    // 一次日志；采样从未 begin 过的表面得到一张全透明表面，等效于不画。
+    // Surface sampling: implemented on the instance-batch route; a direct drawing target still refuses the
+    // whole batch. Draws a region of a named surface into the current target as a bitmap: the destination rect
+    // is the command bounding box (landed in device space through the active transform, the same baking path
+    // as ordinary primitives, so clips and opacity apply too); the sampling source is paint.surface_source as
+    // a pixel rect, all zero or degenerate taking the whole surface, out-of-range parts clamped back inside,
+    // and a source lying entirely outside the surface skips the draw; paint.surface_rotation counter-rotates
+    // about the destination centre in radians along the same exact path as a rotated bitmap; the multiply tint
+    // is command.tint with the CRIMSON_DRAW_BGRA rule — a zero tint.a means no tint (white at full opacity),
+    // otherwise rgb multiplies and a is the opacity; the blend mode comes from paint.blend_mode.
+    // paint.surface takes "@aux" or "@aux2"; "@background" samples the game frame and takes the same
+    // capability check as include_game_frame — no backend offers a game-frame copy yet, so a batch carrying
+    // that name returns 0, and an unknown name returns 0 too. Sampling the surface currently being rendered
+    // is an illegal feedback loop: that draw is skipped with one logged line; sampling a surface that was
+    // never begun yields a fully transparent surface, equivalent to drawing nothing.
     CRIMSON_DRAW_SURFACE_REGION = 23,
     // Mesh：带逐角 uv 与逐角颜色的三角网，两条绘制路线都接受 —— 实例批次（GPU 路径）与直通绘制目标各有
     // 三角形发射器，走同一条 kind 8 实例发射：直通目标把顶点按当前变换落到设备空间、把不透明度折进逐角

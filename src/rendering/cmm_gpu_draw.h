@@ -150,6 +150,9 @@ public:
         // SURFACE_REGION 的采样源矩形（像素坐标）；全零表示整张表面。
         // SURFACE_REGION sampling source rect in pixels; all zero takes the whole surface.
         Rect surfaceSource{};
+        // SURFACE_REGION 的目标矩形（设备坐标，记录时已按当前变换落点）。
+        // SURFACE_REGION destination rect in device space, transformed at record time.
+        Rect surfaceBounds{};
         // SURFACE_REGION 绕目标中心的逆旋转角，弧度。
         // SURFACE_REGION counter-rotation about the destination centre, in radians.
         float surfaceRotation = 0.0f;
@@ -414,6 +417,20 @@ private:
     void ApplyClipState(std::size_t first);
 };
 
+// SURFACE_REGION 占位实例的采样折算：按表面实际尺寸把像素源矩形归一化进 texture[]，color1 取源 UV
+// 到整张表面边缘纹素中心的偏移（与 SetUiTexture 把整张表面当区域同款），因此源矩形边缘的双线性采样
+// 相位与界面位图一致。源矩形退化（全零或右不大于左）时取整张表面，越界部分夹回表面内；夹完仍退化
+// （源矩形完全在表面之外）返回假，调用方跳过这次绘制。两个后端与无头光栅器共用这一份数学。
+// The SURFACE_REGION placeholder fixup: normalize the pixel source rect into texture[] by the surface's real
+// size, with color1 holding the offsets from the source UVs to the whole surface's edge texel centres (the same
+// as SetUiTexture with the whole surface as the region), so bilinear sampling at the source edges keeps the
+// same phase as UI bitmaps. A degenerate source rect (all zero or right not above left) takes the whole surface
+// and out-of-range parts clamp back inside; if the clamped rect is still degenerate (the source lay entirely
+// outside the surface) it returns false and the caller skips the draw. Both backends and the headless
+// rasterizer share this one piece of math.
+bool FixupSurfaceRegionInstance(GpuDrawBatch::Instance& instance, const Rect& source, unsigned surfaceWidth,
+                                unsigned surfaceHeight);
+
 // D3D11 共享相同的三角形、图集与着色器。调用方拥有独立的上下文状态。
 // D3D11 uses the same triangles, atlas and shaders. The caller owns isolated context state.
 class GpuDraw11 {
@@ -443,6 +460,12 @@ private:
         unsigned capacity = 0;
     };
     bool EnsureLayerTarget(unsigned depth, unsigned width, unsigned height, DXGI_FORMAT format);
+    // 命名离屏表面：按名称持有、跨帧复用，尺寸与格式变化时重建。表面是全目标尺寸的可渲染目标，
+    // 同时绑定采样视图，供 SURFACE_REGION 以 kind 6 实例采样。
+    // Named offscreen surfaces: held by name and reused across frames, rebuilt when the size or format
+    // changes. A surface is a full-target-size render target that also carries a shader resource view,
+    // which SURFACE_REGION samples through a kind 6 instance.
+    bool EnsureSurfaceTarget(const std::string& name, unsigned width, unsigned height, DXGI_FORMAT format);
     // 滤镜暂存表面：每层两张，供可分离模糊来回倒手；与层表面同尺寸同格式并跨帧复用。
     // Filter scratch surfaces: two per layer so the separable blur can ping-pong; same size and format as the
     // layer surface and reused across frames.
@@ -488,6 +511,10 @@ private:
     // what is already there.
     Microsoft::WRL::ComPtr<ID3D11BlendState> overwrite_;
     std::vector<LayerTarget> layerTargets_;
+    // 命名离屏表面按名称持有：跨帧复用，因此是渲染器级成员而不是每帧槽成员。
+    // Named offscreen surfaces are held by name: reused across frames, so they are renderer-level
+    // members rather than per-frame-slot members.
+    std::unordered_map<std::string, LayerTarget> surfaceTargets_;
     // 每层两张滤镜暂存表面。
     // Two filter scratch surfaces per layer.
     std::vector<LayerTarget> filterTargets_[2];
@@ -547,6 +574,33 @@ private:
     };
     bool EnsureFrame(Frame& frame, unsigned slot, bool useAtlas);
     bool EnsureLayerTarget(Frame& frame, unsigned slot, unsigned depth, unsigned width, unsigned height);
+    // 命名离屏表面的数量上限：可写的 "@aux" 与 "@aux2"。
+    // Cap on named offscreen surfaces: the writable "@aux" and "@aux2".
+    static constexpr unsigned kMaxSurfaces = 2;
+    // 命名离屏表面由所有帧槽共享（跨帧持久正是它的语义），资源状态在设备级跟踪、描述符按帧槽写入，
+    // 与共用界面图集的隔离方式一致。
+    // Named offscreen surfaces are shared by all frame slots (cross-frame persistence is their semantics),
+    // so the resource state is tracked at device level and the descriptors are written per frame slot,
+    // the same isolation the shared UI atlas uses.
+    struct SurfaceTarget {
+        Microsoft::WRL::ComPtr<ID3D12Resource> texture;
+        unsigned width = 0;
+        unsigned height = 0;
+        D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_COMMON;
+        // 已写入描述符的帧槽位掩码：纹理重建时清零，每个槽首次使用时补写自己的那份描述符。
+        // Bitmask of frame slots whose descriptors are written: cleared when the texture is rebuilt,
+        // and each slot writes its own descriptors on first use.
+        std::uint32_t descriptorSlots = 0;
+    };
+    bool EnsureSurfaceTarget(const std::string& name, unsigned slot, unsigned width, unsigned height);
+    // 表面名称到描述符下标的映射；未知名称返回 kMaxSurfaces。
+    // Maps a surface name to its descriptor index; an unknown name returns kMaxSurfaces.
+    static unsigned SurfaceIndex(const std::string& name) noexcept;
+    // 描述符下标：表面采样与渲染目标槽位排在全部层表面与滤镜暂存之后，既有下标因此不变。
+    // Descriptor indices: the surface sample and render-target slots sit after all layer surfaces and
+    // filter scratch, so existing indices are unchanged.
+    unsigned SurfaceSrvIndex(unsigned slot, unsigned surface) const noexcept;
+    unsigned SurfaceRtvIndex(unsigned slot, unsigned surface) const noexcept;
     bool EnsureFilterTarget(Frame& frame, unsigned slot, unsigned depth, unsigned which, unsigned width,
                             unsigned height);
     // 描述符下标：每层两张滤镜暂存表面的采样与渲染目标槽位排在全部层表面之后，既有下标因此不变。
@@ -586,6 +640,9 @@ private:
     // The UI atlas texture itself is still shared by all frame slots, so its resource state is tracked at
     // device level; the upload buffer is held per frame slot.
     D3D12_RESOURCE_STATES uiAtlasState_ = D3D12_RESOURCE_STATE_COPY_DEST;
+    // 命名离屏表面按名称持有，所有帧槽共享。
+    // Named offscreen surfaces held by name, shared by all frame slots.
+    std::unordered_map<std::string, SurfaceTarget> surfaceTargets_;
     std::vector<Frame> frames_;
 };
 
