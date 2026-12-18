@@ -560,8 +560,13 @@ int TestNativeKeyguideAndTabs() {
         // the atlas (repack deferred to a frame boundary, see LogUiAtlasFull) but must NOT change rendered
         // content; whole-frame byte identity was a D2D-era dedicated-bitmap property and does not apply here.
         // 三层断言 / three assertion layers:
-        // (1) 记录实例除 texture.xy（图集偏移）外逐字段相同——允许重定位，几何/颜色/裁剪/渐变均不变；
-        //     recorded instances field-identical except texture.xy (atlas offset) — relocation allowed;
+        // (1) 记录实例逐字段相同，唯一允许变化的是 texture——它存的是图集 UV 绝对角点 u0,v0,u1,v1
+        //     （见 cmm_headless_render.cpp:339 的 Lerp 用法），重定位时四个分量一起变；要求不变的是
+        //     计算出的内容范围 extent=(u1-u0, v1-v0)。其余几何/颜色/裁剪/渐变均须相同。
+        //     recorded instances field-identical except texture, which holds ABSOLUTE atlas UV corners
+        //     u0,v0,u1,v1 (see the Lerp usage at cmm_headless_render.cpp:339) — all four components move
+        //     together on relocation; what must stay equal is the computed content extent
+        //     (u1-u0, v1-v0). Every other geometry/colour/clip/gradient field must match.
         // (2) 辉光目标矩形内部（侵蚀 2 设备像素，超出双线性 ±0.5 纹素的触及范围）逐字节一致——内部采样
         //     必落在 surface 自身子矩形内，内容完好⇒采样必然相同，内部任何差异都是陈旧/错误纹素；
         //     interior of the glow destination rect (eroded 2 device px, beyond the bilinear ±0.5-texel reach)
@@ -582,11 +587,19 @@ int TestNativeKeyguideAndTabs() {
         for (size_t i = 0; instancesMatch && i < beforeInstances.size(); ++i) {
             const auto& a = beforeInstances[i];
             const auto& b = afterInstances[i];
+            // texture 是绝对角点而非“偏移+尺寸”：重定位时 u0,v0,u1,v1 一起变，不变的是 extent。
+            // texture holds absolute corners, not offset+size: relocation moves u0,v0,u1,v1 together and
+            // only the extent stays. Tolerance 1e-5 normalized ≈ 0.02 texels at 2048 — it absorbs float
+            // subtraction noise only; atlas allocation is in whole texels (≥2.4e-4 normalized), so any
+            // real extent change exceeds the tolerance by more than 20x.
+            const float extentDU = (a.texture[2] - a.texture[0]) - (b.texture[2] - b.texture[0]);
+            const float extentDV = (a.texture[3] - a.texture[1]) - (b.texture[3] - b.texture[1]);
+            const bool sameExtent = std::fabs(extentDU) <= 1e-5f && std::fabs(extentDV) <= 1e-5f;
             const bool sameApartFromTex =
                 std::memcmp(a.bounds, b.bounds, sizeof(a.bounds)) == 0 &&
                 std::memcmp(a.color, b.color, sizeof(a.color)) == 0 &&
                 std::memcmp(a.params, b.params, sizeof(a.params)) == 0 &&
-                a.texture[2] == b.texture[2] && a.texture[3] == b.texture[3] &&
+                sameExtent &&
                 std::memcmp(a.clip, b.clip, sizeof(a.clip)) == 0 &&
                 std::memcmp(a.uvBasis, b.uvBasis, sizeof(a.uvBasis)) == 0 &&
                 std::memcmp(a.color1, b.color1, sizeof(a.color1)) == 0 &&
@@ -612,13 +625,21 @@ int TestNativeKeyguideAndTabs() {
                             b.texture[0], b.texture[1], b.texture[2], b.texture[3],
                             b.color[0], b.color[1], b.color[2], b.color[3],
                             b.params[0], b.params[1], b.params[2], b.params[3]);
+                std::printf("[KEYGUIDE] surface=%d instance=%zu extent before=%g,%g after=%g,%g (must match within 1e-5)\n",
+                            static_cast<int>(surface), i,
+                            a.texture[2] - a.texture[0], a.texture[3] - a.texture[1],
+                            b.texture[2] - b.texture[0], b.texture[3] - b.texture[1]);
                 break;
             }
-            if (a.texture[0] != b.texture[0] || a.texture[1] != b.texture[1])
-                // 允许的重定位：内容完全相同，仅图集偏移变化。
-                // Allowed relocation: identical content, only the atlas offset moved.
-                std::printf("[KEYGUIDE] surface=%d instance=%zu relocated tex=%g,%g -> %g,%g (all other fields identical)\n",
-                            static_cast<int>(surface), i, a.texture[0], a.texture[1], b.texture[0], b.texture[1]);
+            if (std::memcmp(a.texture, b.texture, sizeof(a.texture)) != 0)
+                // 允许的重定位：四个角点一起移动，内容范围 extent 保持相同，其余字段完全相同。
+                // Allowed relocation: all four corners move together, the content extent stays equal and
+                // every other field is identical.
+                std::printf("[KEYGUIDE] surface=%d instance=%zu relocated tex=%g,%g,%g,%g -> %g,%g,%g,%g extent=%g,%g (all other fields identical)\n",
+                            static_cast<int>(surface), i,
+                            a.texture[0], a.texture[1], a.texture[2], a.texture[3],
+                            b.texture[0], b.texture[1], b.texture[2], b.texture[3],
+                            a.texture[2] - a.texture[0], a.texture[3] - a.texture[1]);
         }
         if (beforeInstances.size() != afterInstances.size())
             std::printf("[KEYGUIDE] surface=%d instance count before=%zu after=%zu\n",
@@ -736,21 +757,71 @@ int TestNativeKeyguideAndTabs() {
         NATIVE_CHECK(assets.NativeSurfaceBuildCount()-before==130);
     }
     std::vector<BYTE> empty(320*200*4), partial(empty.size()), full(empty.size());
+    // 先收集两个 pad 的统计、每帧实例数与 changed/outside 像素包围盒，再统一打印、断言：失败时一次运行
+    // 即可看到两种输入设备的实际值，包围盒定位楔形实际落在哪个象限，实例数显示内容是否被图集跳过。
+    // Statistics, per-frame instance counts and the changed/outside bounding boxes are collected for both
+    // pads, then printed and asserted together: one run shows both input devices' actuals, the boxes locate
+    // which quadrant the wedge actually landed in, and the instance counts show whether content was skipped.
+    unsigned changedArr[2]{}, outsideArr[2]{}, fullChangedArr[2]{};
+    size_t instancesArr[2][3]{};
+    float bgTexArr[2][3][4]{}, bgBoundsArr[2][3][4]{};
+    int bboxArr[2][2][4]{};
     for (bool pad : {false,true}) {
+        const int pi = pad ? 1 : 0;
         for (int frame=0; frame<3; ++frame) {
             record.Begin(); target->Clear(cmm::gfx::MakeColor(0,0,0,0));
             assets.DrawKeyProgress(target,{40,40,120,120},pad,frame==0 ? 0.0f : frame==1 ? .25f : 1.0f);
             NATIVE_CHECK(record.batch.AcceptedAll());
             auto& pixels=frame==0 ? empty : frame==1 ? partial : full;
             NATIVE_CHECK(capture(pixels));
+            const auto inst = record.Instances();
+            instancesArr[pi][frame]=inst.size();
+            if (!inst.empty()) {
+                // 首个实例是背景精灵：记录其图集角点与目标矩形，用于比较 empty 与 partial 两帧是否一致。
+                // The first instance is the background sprite: record its atlas corners and destination
+                // rect to compare the empty and partial frames.
+                std::memcpy(bgTexArr[pi][frame], inst[0].texture, sizeof(inst[0].texture));
+                std::memcpy(bgBoundsArr[pi][frame], inst[0].bounds, sizeof(inst[0].bounds));
+            }
         }
         unsigned changed=0, outside=0, fullChanged=0;
+        int cb[4]{160,160,-1,-1}, ob[4]{160,160,-1,-1};
         for (int y=0;y<160;++y) for (int x=0;x<160;++x) {
             const auto p=(y*320+x)*4;
-            if (partial[p]!=empty[p] || partial[p+3]!=empty[p+3]) { ++changed; if (x<79 || y>80) ++outside; }
+            if (partial[p]!=empty[p] || partial[p+3]!=empty[p+3]) {
+                ++changed;
+                if (x<cb[0]) cb[0]=x; if (y<cb[1]) cb[1]=y; if (x>cb[2]) cb[2]=x; if (y>cb[3]) cb[3]=y;
+                if (x<79 || y>80) {
+                    ++outside;
+                    if (x<ob[0]) ob[0]=x; if (y<ob[1]) ob[1]=y; if (x>ob[2]) ob[2]=x; if (y>ob[3]) ob[3]=y;
+                }
+            }
             if (full[p]!=empty[p] || full[p+3]!=empty[p+3]) ++fullChanged;
         }
-        NATIVE_CHECK(changed>50 && outside<10 && fullChanged>changed*3);
+        changedArr[pi]=changed; outsideArr[pi]=outside; fullChangedArr[pi]=fullChanged;
+        std::memcpy(bboxArr[pi][0],cb,sizeof(cb)); std::memcpy(bboxArr[pi][1],ob,sizeof(ob));
+    }
+    for (int pi=0; pi<2; ++pi) {
+        std::printf("[KEYGUIDE] progress pad=%d changed=%u outside=%u fullChanged=%u instances=%zu,%zu,%zu changedBox=%d,%d,%d,%d outsideBox=%d,%d,%d,%d\n",
+                    pi, changedArr[pi], outsideArr[pi], fullChangedArr[pi],
+                    instancesArr[pi][0], instancesArr[pi][1], instancesArr[pi][2],
+                    bboxArr[pi][0][0], bboxArr[pi][0][1], bboxArr[pi][0][2], bboxArr[pi][0][3],
+                    bboxArr[pi][1][0], bboxArr[pi][1][1], bboxArr[pi][1][2], bboxArr[pi][1][3]);
+        std::printf("[KEYGUIDE] progress pad=%d bg tex empty=%g,%g,%g,%g partial=%g,%g,%g,%g bounds empty=%g,%g,%g,%g partial=%g,%g,%g,%g\n",
+                    pi,
+                    bgTexArr[pi][0][0], bgTexArr[pi][0][1], bgTexArr[pi][0][2], bgTexArr[pi][0][3],
+                    bgTexArr[pi][1][0], bgTexArr[pi][1][1], bgTexArr[pi][1][2], bgTexArr[pi][1][3],
+                    bgBoundsArr[pi][0][0], bgBoundsArr[pi][0][1], bgBoundsArr[pi][0][2], bgBoundsArr[pi][0][3],
+                    bgBoundsArr[pi][1][0], bgBoundsArr[pi][1][1], bgBoundsArr[pi][1][2], bgBoundsArr[pi][1][3]);
+    }
+    // 属性：progress 0→0.25 之间只允许楔形所在的右上象限变化；背景精灵以相同精灵、相同矩形、相同
+    // 不透明度、同一缓存裁剪绘制，两帧必须逐字节一致——任何其他变化像素都是产品侧不稳定，而非几何。
+    // Property: between progress 0 and 0.25 only the wedge's top-right quadrant may change; the background
+    // sprite is drawn with the same sprite, rect, opacity and cached crop in both frames and must render
+    // byte-identically — any other changed pixel is a product-side instability, not geometry.
+    for (bool pad : {false,true}) {
+        const int pi = pad ? 1 : 0;
+        NATIVE_CHECK(changedArr[pi]>50 && outsideArr[pi]<10 && fullChangedArr[pi]>changedArr[pi]*3);
     }
     record.Begin(); target->Clear(cmm::gfx::MakeColor(0,0,0,0));
     assets.DrawNativeGlow(target,OverlayAssets::NativeGlow::Keyguide,{20,20,280,60},.8f);

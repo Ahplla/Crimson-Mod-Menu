@@ -234,6 +234,13 @@ bool Surface::CreateBitmapBrush(Bitmap* bitmap, Brush** out) const {
     if (!brush) return false;
     brush->bitmap_ = bitmap;
     brush->tiled_ = true;
+    // 位图画刷默认白色直通染色：位图已携带自身颜色（烘焙染色/预乘材质），kind-6 着色器把实例颜色
+    // 的 rgb 乘进 texel，默认黑色会把 rgb 全部归零（量尺空槽渲染成不透黑）。需要染色的调用方显式 SetColor。
+    // Bitmap brushes default to a white pass-through tint: the bitmap already carries its own colours
+    // (baked tints / premultiplied materials), and the kind-6 shader multiplies the instance colour's rgb
+    // into the texel, so the default black would zero rgb entirely (the gauge empty slot rendered opaque
+    // black). Callers that want a tint call SetColor explicitly.
+    brush->SetColor(Color{1.0f, 1.0f, 1.0f, 1.0f});
     *out = brush;
     return true;
 }
@@ -253,6 +260,13 @@ void Surface::FillOpacityMask(Bitmap* bitmap, Brush* brush, int, const Rect& des
 
 // 位图填充：画刷带位图时按画刷变换平铺，否则绘制单张图。
 // Bitmap fill: a brush carrying a bitmap tiles by its transform, otherwise a single image is drawn.
+// 已知潜在问题（有意未修，见会话报告）：瓦片矩形在设备空间计算后传给 FillBitmap，后者会再次应用
+// TransformRect——在非单位 surface 变换下会重复变换。树内所有平铺调用点均在单位变换下运行，因此目前是
+// 无操作；正确语义（逻辑空间算瓦片、只变换一次）需要重设计，不属于小修范围。
+// Known latent issue (deliberately not fixed, see session report): tile rects are computed in device space
+// and passed to FillBitmap, which applies TransformRect again — a double transform under a non-identity
+// surface transform. Every in-tree tiling call site runs at identity transform, so it is a no-op today;
+// the correct semantics (tiles computed in logical space, transformed once) is a redesign, not a small fix.
 void Surface::FillRectangleBitmap(const Rect& rect, Brush* brush) {
     Bitmap* bitmap = brush->GetBitmap();
     if (!bitmap) return;

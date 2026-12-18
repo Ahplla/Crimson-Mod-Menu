@@ -57,18 +57,6 @@ CrimsonColorRGBA Rgba(std::uint8_t r, std::uint8_t g, std::uint8_t b, std::uint8
     return CrimsonColorRGBA{r, g, b, a};
 }
 
-// 读取探针像素并打印实际值；打印格式固定，便于一次性记录后再写进断言。
-// Read a probe pixel and print the values actually produced; the fixed format makes recording them for the
-// assertions a single pass.
-bool Probe(const HeadlessTarget& target, const char* name, unsigned x, unsigned y, std::uint8_t out[4]) {
-    if (!target.Sample(x, y, out)) {
-        std::fprintf(stderr, "[PROBE] %s at %u,%u is outside the target\n", name, x, y);
-        return false;
-    }
-    std::printf("[PROBE] %s x=%u y=%u bgra=%u,%u,%u,%u\n", name, x, y, out[0], out[1], out[2], out[3]);
-    return true;
-}
-
 // 单个通道比较，容差默认为 1，用于吸收 8 位取整差异。
 // Compare one channel with a default tolerance of 1 to absorb 8-bit rounding.
 bool ChannelNear(std::uint8_t actual, std::uint8_t expected, int tolerance = 1) {
@@ -1570,97 +1558,6 @@ int TestHeadlessRenderSettingsPage() {
     }
 
     const auto& model = OverlayRenderer::Instance().Controller().GetModelForTests();
-    if (std::getenv("CMM_HEADLESS_DEBUG_MODEL")) {
-        // 临时诊断：把模型里的行框打印出来，与导出的图像比对坐标系。
-        // Temporary diagnostic: print the model's row boxes so they can be compared with the dumped image.
-        std::printf("[MODEL] rows=%u tabs=%u scroll=%.1f visible=%.1f total=%.1f inDetail=%d activeTab=%u\n",
-                    static_cast<unsigned>(model.rows.size()), static_cast<unsigned>(model.tabs.size()),
-                    model.scrollOffset, model.visibleListHeight, model.totalContentHeight,
-                    model.inDetail ? 1 : 0, model.activeTabIndex);
-        for (std::size_t i = 0; i < model.rows.size() && i < 10; ++i) {
-            const auto& row = model.rows[i];
-            std::printf("[MODEL] row%u type=%d kind=%d bounds=%.1f,%.1f,%.1f,%.1f arrows=%.1f,%.1f,%.1f,%.1f\n",
-                        static_cast<unsigned>(i), static_cast<int>(row.item.control_type),
-                        static_cast<int>(row.kind), row.bounds.left, row.bounds.top, row.bounds.right,
-                        row.bounds.bottom, row.leftArrowBounds.left, row.leftArrowBounds.top,
-                        row.rightArrowBounds.right, row.rightArrowBounds.bottom);
-            std::printf("[MODEL]   track=%.1f,%.1f,%.1f,%.1f button=%.1f,%.1f,%.1f,%.1f\n",
-                        row.sliderTrackBounds.left, row.sliderTrackBounds.top, row.sliderTrackBounds.right,
-                        row.sliderTrackBounds.bottom, row.inlineBtnBounds.left, row.inlineBtnBounds.top,
-                        row.inlineBtnBounds.right, row.inlineBtnBounds.bottom);
-        }
-        for (std::size_t i = 0; i < model.tabs.size() && i < 4; ++i)
-            std::printf("[MODEL] tab%u bounds=%.1f,%.1f,%.1f,%.1f\n", static_cast<unsigned>(i),
-                        model.tabs[i].bounds.left, model.tabs[i].bounds.top, model.tabs[i].bounds.right,
-                        model.tabs[i].bounds.bottom);
-        std::printf("[MODEL] scrollbar=%.1f,%.1f,%.1f,%.1f thumb=%.1f,%.1f,%.1f,%.1f\n",
-                    model.scrollbarTrackBounds.left, model.scrollbarTrackBounds.top,
-                    model.scrollbarTrackBounds.right, model.scrollbarTrackBounds.bottom,
-                    model.scrollbarThumbBounds.left, model.scrollbarThumbBounds.top,
-                    model.scrollbarThumbBounds.right, model.scrollbarThumbBounds.bottom);
-        // 把落在指定纵向区间里的实例也打印出来，区分“宿主发错命令”和“参考光栅化渲错”。
-        // Also print the instances inside a vertical band, to tell a wrong host command from a wrong rasterization.
-        const auto& instances = record.batch.Instances();
-        std::printf("[MODEL] instances=%u\n", static_cast<unsigned>(instances.size()));
-        // 按 kind 统计数量与纵向范围，并把 UI 图集存成 PNG 便于人工查看。
-        // Count instances per kind with their vertical range, and write the UI atlas to a PNG for inspection.
-        for (int kind = 0; kind <= 9; ++kind) {
-          int count = 0;
-          float minY = 1e9f, maxY = -1e9f;
-          for (const auto& inst : instances) {
-            if (static_cast<int>(inst.params[0]) != kind) continue;
-            ++count;
-            minY = (std::min)(minY, inst.bounds[1]);
-            maxY = (std::max)(maxY, inst.bounds[3]);
-          }
-          if (count)
-            std::printf("[KIND] %d count=%d y=%.1f..%.1f\n", kind, count, minY, maxY);
-        }
-        const auto& atlas = record.batch.UiAtlas();
-        if (!atlas.empty()) {
-          std::printf("[ATLAS] ui atlas bytes=%u\n", static_cast<unsigned>(atlas.size()));
-          cmm::test::WritePng("build/cc1/ui_atlas.png", atlas.data(), 2048, 2048);
-        }
-        const auto& glyphAtlas = record.batch.Atlas();
-        if (!glyphAtlas.empty()) {
-          std::printf("[ATLAS] glyph atlas bytes=%u\n", static_cast<unsigned>(glyphAtlas.size()));
-          cmm::test::WritePng("build/cc1/glyph_atlas.png", glyphAtlas.data(), 2048, 2048);
-        }
-        for (std::size_t i = 0; i < instances.size(); ++i) {
-          const auto& inst = instances[i];
-          if (static_cast<int>(inst.params[0]) != 6) continue;
-          std::printf("[UI] %u bounds=%.1f,%.1f,%.1f,%.1f uv=%.4f,%.4f,%.4f,%.4f tint=%.2f,%.2f,%.2f,%.2f\n",
-                      static_cast<unsigned>(i), inst.bounds[0], inst.bounds[1], inst.bounds[2], inst.bounds[3],
-                      inst.texture[0], inst.texture[1], inst.texture[2], inst.texture[3], inst.color[0],
-                      inst.color[1], inst.color[2], inst.color[3]);
-        }
-        // 找出覆盖 690..800 这一带的字形实例，看乱码到底是宿主发的还是光栅化画的。
-        // Find the glyph instances covering the 690..800 band, to see whether the garbage comes from the host or
-        // from the rasterizer.
-        for (std::size_t i = 0; i < instances.size(); ++i) {
-          const auto& inst = instances[i];
-          if (static_cast<int>(inst.params[0]) != 4) continue;
-          if (inst.bounds[3] < 190.0f || inst.bounds[1] > 800.0f) continue;
-          std::printf("[GLYPH] %u bounds=%.1f,%.1f,%.1f,%.1f uv=%.4f,%.4f,%.4f,%.4f color=%.2f,%.2f,%.2f,%.2f clip=%.1f,%.1f,%.1f,%.1f\n",
-                      static_cast<unsigned>(i), inst.bounds[0], inst.bounds[1], inst.bounds[2], inst.bounds[3],
-                      inst.texture[0], inst.texture[1], inst.texture[2], inst.texture[3], inst.color[0],
-                      inst.color[1], inst.color[2], inst.color[3], inst.clip[0], inst.clip[1], inst.clip[2],
-                      inst.clip[3]);
-        }
-        for (std::size_t i = 0; i < instances.size(); ++i) {
-            const auto& inst = instances[i];
-            // 与 (884,280)-(1044,366) 相交的实例：当前构建在这里画出一块不透黑区域。
-            // Instances intersecting (884,280)-(1044,366): the current build paints an opaque black box there.
-            if (inst.bounds[2] < 884.0f || inst.bounds[0] > 1044.0f || inst.bounds[3] < 280.0f ||
-                inst.bounds[1] > 366.0f)
-                continue;
-            std::printf("[BOX] %u kind=%.0f bounds=%.1f,%.1f,%.1f,%.1f color=%.3f,%.3f,%.3f,%.3f uv=%.4f,%.4f,%.4f,%.4f clip=%.1f,%.1f,%.1f,%.1f params=%.2f,%.2f,%.2f,%.2f\n",
-                        static_cast<unsigned>(i), inst.params[0], inst.bounds[0], inst.bounds[1], inst.bounds[2],
-                        inst.bounds[3], inst.color[0], inst.color[1], inst.color[2], inst.color[3], inst.texture[0],
-                        inst.texture[1], inst.texture[2], inst.texture[3], inst.clip[0], inst.clip[1], inst.clip[2],
-                        inst.clip[3], inst.params[1], inst.params[2], inst.params[3], inst.uvBasis[0]);
-        }
-    }
     // 页面必须有行，否则下面的探针无从谈起。
     // The page must have rows, otherwise the probes below have nothing to point at.
     HEADLESS_EXPECT(model.rows.size() >= 4);
@@ -1702,90 +1599,109 @@ int TestHeadlessRenderSettingsPage() {
     // The reference page is shorter than the viewport, so no scrollbar exists: an empty track is expected, and it
     // is neither asserted nor used as a probe.
 
-    const auto centreX = [](const Rect& rect) { return static_cast<unsigned>((rect.left + rect.right) * 0.5f); };
     const auto centreY = [](const Rect& rect) { return static_cast<unsigned>((rect.top + rect.bottom) * 0.5f); };
 
     struct ProbeExpectation {
         const char* name;
         unsigned x;
         unsigned y;
+        unsigned patchW;
+        unsigned patchH;
+        int tolerance;
         std::uint8_t bgra[4];
         // 被宿主缺陷盖住的探针置 true：打印实际值并指出原因，但不计入失败，修复后重新记录再改回 false。
         // True for probes covered by a host defect: the actual value is printed with the reason but not counted as a
         // failure; re-record and clear the flag once the host fix lands.
         bool blocked;
     };
-    // 探针（坐标来自当前布局，颜色取自当前实现）。全部落在“有材质的结构”上而不是文字上：
-    // 页签条只有文字没有底材，像素会落在字缝里，所以页签只做几何断言不做像素探针。
-    // 1 开关行（本页的焦点行）背景材质，2 滑块行背景材质，3 滑条填充段，4 滑条空白段，5 按钮填充。
-    // 箭头与色块是精灵/依赖文字度量的绘制，本环境缺游戏字体与部分精灵时不画，因此不拿它们做像素探针。
-    // 1 the focused toggle row's background, 2 the slider row's background, 3 the gauge's filled segment, 4 the
-    // gauge's empty segment, 5 the button fill. Arrows and the colour swatch are sprite / text-metric driven and are
-    // not drawn in this environment (no game fonts, some sprites absent), so they are not pixel-probed.
-    // Probes, with coordinates from the current layout and colours recorded from the current implementation. All of
-    // them sit on structural materials rather than text: the tab strip is text only with no backing material, so a
-    // pixel probe there would land between glyphs, and the tabs get a geometric assertion instead.
-    // 1 the focused toggle row's background, 2 the slider row's background, 3 the gauge's filled segment, 4 the
-    // gauge's empty segment, 5 the button fill.
+    // 探针（坐标来自当前布局，颜色取自当前实现）。量规填充与空白段是噪声材质：单点 3x3 邻域最大通道差可达 4、
+    // 整段标准差约 3.5，容差 2 的单点探针无法稳定成立，因此这两条改用补丁均值（12x3），其余用 8x3 补丁均值吸收
+    // 材料渐变；容差按噪声幅度取值，仍能区分黑（0）、边框灰（108）与填充亮噪点（~235）。
+    // Probes (coordinates from the current layout, colours recorded from the current implementation). The gauge fill
+    // and empty segments are noise materials: the flattest single point still varies by 4 within 3x3 and the segment
+    // standard deviation is ~3.5, so a tolerance-2 point probe cannot hold; those two use 12x3 patch means and the
+    // others 8x3 patch means to absorb material gradients. Tolerances follow the noise amplitude yet still separate
+    // black (0), border grey (108) and the bright fill noise (~235).
     HEADLESS_EXPECT(model.tabs.size() >= 2);
     HEADLESS_EXPECT(model.tabs[0].bounds.bottom > model.tabs[0].bounds.top);
     const ProbeExpectation probes[]{
         {"focused_row_bg", static_cast<unsigned>(toggleRow->bounds.left) + 500u,
-            static_cast<unsigned>(toggleRow->bounds.top) + 8u, {43, 49, 52, 253}, false},
+            centreY(toggleRow->bounds) - 1u, 8u, 3u, 3, {47, 52, 55, 253}, false},
         {"slider_row_bg", static_cast<unsigned>(sliderRow->bounds.left) + 500u,
-            static_cast<unsigned>(sliderRow->bounds.top) + 8u, {35, 38, 40, 253}, false},
-        // 轨道四分之一处应在填充段，九成处应在空白段：合起来钉住“值 0.6 映射成 60% 填充”这条映射。
-        // A quarter into the track must be on the filled segment and nine tenths on the empty one; together they pin
+            centreY(sliderRow->bounds) - 1u, 8u, 3u, 3, {39, 41, 44, 253}, false},
+        // 轨道十分为一处应在填充段，四分之三处应在空白段：合起来钉住“值 0.6 映射成 60% 填充”这条映射。
+        // A tenth into the track must be on the filled segment and three quarters on the empty one; together they pin
         // the mapping from the value 0.6 to a 60% fill.
         {"slider_fill", static_cast<unsigned>(sliderRow->sliderTrackBounds.left +
                                               (sliderRow->sliderTrackBounds.right -
-                                               sliderRow->sliderTrackBounds.left) * 0.25f),
-            centreY(sliderRow->sliderTrackBounds), {189, 201, 204, 255}, false},
-        // 下面两个探针被宿主缺陷盖住，暂不记录：位图画刷填充没有裁到目标矩形
-        // （src/rendering/cmm_gfx.cpp 的 FillRectangleBitmap 逐块发出整块瓦片，取到的裁剪却以 (void)clip 丢弃），
-        // 量规背底 3 像素高的填充因此向下溢出 128 像素，在轨道空白段和按钮上盖出不透黑块。
-        // 这是宿主缺陷不是陈旧期望：空轨道本身仍按 #6c6c6c 灰绘制（x≈950 可见），只是被溢出盖住。
-        // The two probes below are covered by a host defect and are deliberately not recorded: bitmap-brush fills are
-        // not clipped to their destination rect (FillRectangleBitmap in src/rendering/cmm_gfx.cpp emits whole tiles
-        // and discards the fetched clip with (void)clip), so the 3px-tall gauge-back fill spills 128px down and
-        // paints an opaque black box over the empty track segment and the button. This is a host defect, not a stale
-        // expectation: the empty track itself is still drawn in #6c6c6c grey (visible near x≈950), just covered.
+                                               sliderRow->sliderTrackBounds.left) * 0.10f),
+            centreY(sliderRow->sliderTrackBounds) - 1u, 12u, 3u, 6, {223, 235, 237, 255}, false},
+        // 空白段期望来自烘焙噪声资源 Tile_Noise_GaugeBack 而不是边框色 #6c6c6c：资源实测 256x256 均值
+        // bgra≈77,76,75（最小 15..18、最大约 100、alpha 255）；#6c6c6c 是另一把边框画刷画的
+        // 上下两行（y=278 与 y=282），本补丁只取 y=279..281 的内部行。绘制用的是该噪声的子矩形裁剪，局部均值
+        // （约 81,81,80）与整张资源均值略有出入属正常，因此按渲染补丁均值记录；若之后读到纯黑或边框灰，
+        // 说明瓦片着色/uv 又回归缺陷。
+        // The empty segment expects the baked noise resource Tile_Noise_GaugeBack, not the border colour #6c6c6c:
+        // the resource measures 256x256 with mean bgra ~77,76,75 (min 15..18, max ~100, alpha 255); #6c6c6c is
+        // painted by a separate border brush on the top and bottom rows (y=278 and y=282), while this patch
+        // covers only the interior rows y=279..281. The draw uses a sub-rect crop of the
+        // noise, so its local mean (~81,81,80) legitimately differs from the whole-texture mean; the render patch
+        // mean is therefore recorded. A later pure-black or border-grey reading means the tile colour/uv regressed.
         {"slider_empty", static_cast<unsigned>(sliderRow->sliderTrackBounds.left +
                                                (sliderRow->sliderTrackBounds.right -
-                                                sliderRow->sliderTrackBounds.left) * 0.90f),
-            centreY(sliderRow->sliderTrackBounds), {0, 0, 0, 0}, true},
-        // 按钮左侧内边距处取填充色，避开居中的文字；同样处于溢出阴影内，阻塞原因见上。
-        // Button fill at its left padding, away from the centred label; inside the same spill, blocked as above.
-        {"apply_button", static_cast<unsigned>(buttonRow->inlineBtnBounds.left) + 24u,
-            centreY(buttonRow->inlineBtnBounds), {0, 0, 0, 0}, true},
+                                                sliderRow->sliderTrackBounds.left) * 0.75f),
+            centreY(sliderRow->sliderTrackBounds) - 1u, 12u, 3u, 6, {81, 81, 80, 255}, false},
+        // 按钮填充取在上内边距处（左边距 +40、上边距 +6）：该补丁 8x3 内最大偏差 1.3，避开居中的文字。
+        // Button fill sampled in the top padding (left +40, top +6): the 8x3 patch there deviates by at most 1.3 per
+        // channel and stays clear of the centred label.
+        {"apply_button", static_cast<unsigned>(buttonRow->inlineBtnBounds.left) + 40u,
+            static_cast<unsigned>(buttonRow->inlineBtnBounds.top) + 6u, 8u, 3u, 3, {40, 42, 44, 254}, false},
     };
     int failures = 0;
     for (const auto& probe : probes) {
-        std::uint8_t pixel[4]{};
-        if (!Probe(target, probe.name, probe.x, probe.y, pixel)) {
+        // 补丁均值：噪声材质上单点不稳定，改用补丁内逐像素均值比较。
+        // Patch mean: single points are unstable on noise materials, so compare the per-pixel mean over the patch.
+        double sum[4]{0.0, 0.0, 0.0, 0.0};
+        unsigned counted = 0;
+        bool outside = false;
+        for (unsigned dy = 0; dy < probe.patchH && !outside; ++dy) {
+            for (unsigned dx = 0; dx < probe.patchW; ++dx) {
+                std::uint8_t pixel[4]{};
+                if (!target.Sample(probe.x + dx, probe.y + dy, pixel)) {
+                    outside = true;
+                    break;
+                }
+                for (int channel = 0; channel < 4; ++channel) sum[channel] += pixel[channel];
+                ++counted;
+            }
+        }
+        if (outside || !counted) {
+            std::fprintf(stderr, "[PROBE] %s patch at %u,%u is outside the target\n", probe.name, probe.x, probe.y);
             ++failures;
             continue;
         }
-        // 记录值为全零表示尚未记录，此时打印实际值就是待写回的期望；已记录时这一行是对照。
-        // An all-zero record means the value has not been recorded yet, and the printed value is the expectation to
-        // write back; when something is recorded the same line is the comparison.
-        const bool recorded = probe.bgra[0] || probe.bgra[1] || probe.bgra[2] || probe.bgra[3];
+        std::uint8_t mean[4];
+        for (int channel = 0; channel < 4; ++channel)
+            mean[channel] = static_cast<std::uint8_t>(std::lround(sum[channel] / double(counted)));
         if (probe.blocked) {
-            std::printf("[BLOCKED] %s x=%u y=%u bgra=%u,%u,%u,%u — covered by the host tile-brush spill "
-                        "(FillRectangleBitmap does not clip to the destination rect); re-record after the fix\n",
-                        probe.name, probe.x, probe.y, pixel[0], pixel[1], pixel[2], pixel[3]);
+            std::printf("[BLOCKED] %s patch %ux%u at %u,%u mean bgra=%u,%u,%u,%u — covered by a host defect; "
+                        "re-record after the fix\n",
+                        probe.name, probe.patchW, probe.patchH, probe.x, probe.y, mean[0], mean[1], mean[2], mean[3]);
             continue;
         }
-        std::printf("[PROBE] %s x=%u y=%u bgra=%u,%u,%u,%u%s\n", probe.name, probe.x, probe.y, pixel[0], pixel[1],
-                    pixel[2], pixel[3], recorded ? "" : " (unrecorded)");
+        const bool recorded = probe.bgra[0] || probe.bgra[1] || probe.bgra[2] || probe.bgra[3];
+        std::printf("[PROBE] %s patch %ux%u at %u,%u mean bgra=%u,%u,%u,%u%s\n", probe.name, probe.patchW,
+                    probe.patchH, probe.x, probe.y, mean[0], mean[1], mean[2], mean[3],
+                    recorded ? "" : " (unrecorded)");
         if (!recorded) continue;
         bool matched = true;
         for (int channel = 0; channel < 4; ++channel)
-            matched = matched && ChannelNear(pixel[channel], probe.bgra[channel], 2);
+            matched = matched && ChannelNear(mean[channel], probe.bgra[channel], probe.tolerance);
         if (!matched) {
-            std::fprintf(stderr, "Probe %s at %u,%u expected bgra=%u,%u,%u,%u but saw %u,%u,%u,%u\n", probe.name,
-                         probe.x, probe.y, probe.bgra[0], probe.bgra[1], probe.bgra[2], probe.bgra[3], pixel[0],
-                         pixel[1], pixel[2], pixel[3]);
+            std::fprintf(stderr, "Probe %s patch %ux%u at %u,%u expected mean bgra=%u,%u,%u,%u (tol %d) but saw "
+                         "%u,%u,%u,%u\n",
+                         probe.name, probe.patchW, probe.patchH, probe.x, probe.y, probe.bgra[0], probe.bgra[1],
+                         probe.bgra[2], probe.bgra[3], probe.tolerance, mean[0], mean[1], mean[2], mean[3]);
             ++failures;
         }
     }
