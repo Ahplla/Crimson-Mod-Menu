@@ -7,6 +7,7 @@
 #include "test_gfx_record.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -102,23 +103,33 @@ int TestControlRefinements() {
     CONTROL_CHECK(model.fileBrowser.entries.size() >= 2 && model.fileBrowser.entries[0].full_path_utf8 == "Auto" && model.fileBrowser.entries[1].full_path_utf8 == "Game");
     CONTROL_CHECK(model.fileBrowser.fileNameBounds.right == model.fileBrowser.fileNameBounds.left);
     const auto fullFontCount = model.fileBrowser.entries.size();
+    // Use an installed family. Auto and Game are synthetic entries.
+    CONTROL_CHECK(fullFontCount > 2);
+    const auto query = model.fileBrowser.entries[2].name_utf8;
+    CONTROL_CHECK(!query.empty());
     ControlRefinementTestAccess::Search(controller, vp);
     CONTROL_CHECK(model.fileBrowser.editingPath && model.isEditingText);
-    model.Editor().text = "Segoe";
+    model.Editor().text = query;
     ControlRefinementTestAccess::Filter(controller);
     CONTROL_CHECK(!model.isEditingText && !model.fileBrowser.entries.empty());
-    for (const auto& entry : model.fileBrowser.entries) CONTROL_CHECK(entry.name_utf8.find("Segoe") != std::string::npos);
+    const auto matches = [](unsigned char a, unsigned char b) { return std::tolower(a) == std::tolower(b); };
+    for (const auto& entry : model.fileBrowser.entries) {
+        const auto& name = entry.name_utf8;
+        CONTROL_CHECK(std::search(name.begin(), name.end(), query.begin(), query.end(), matches) != name.end());
+    }
+    CONTROL_CHECK(std::any_of(model.fileBrowser.entries.begin(), model.fileBrowser.entries.end(),
+                              [&](const auto& entry) { return entry.name_utf8 == query; }));
     // 输入中与筛选后都验证删除事件、手柄 Y 和可点击清空，确保完整列表恢复且编辑焦点不变。
     // Check deletion events, gamepad Y and clickable clearing during editing and after filtering; restore all fonts without changing edit focus.
     for (const bool editing : {false, true}) {
         for (int route = 0; route < 3; ++route) {
             ControlRefinementTestAccess::Search(controller, vp);
-            model.Editor().text = "Segoe";
+            model.Editor().text = query;
             ControlRefinementTestAccess::Filter(controller);
             CONTROL_CHECK(model.fileBrowser.entries.size() < fullFontCount);
             if (editing) {
                 ControlRefinementTestAccess::Search(controller, vp);
-                model.Editor().caret = model.Editor().anchor = 2;
+                model.Editor().caret = model.Editor().anchor = query.size();
             }
             ControlRefinementTestAccess::Layout(controller, vp);
             if (route == 0) {
