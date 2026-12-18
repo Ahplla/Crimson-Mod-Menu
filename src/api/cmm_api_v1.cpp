@@ -113,8 +113,11 @@ bool HostOffersGameFrame(GameFrameCapability capability) {
     firstRefusal = !logged.test_and_set(std::memory_order_relaxed);
 #endif
     if (firstRefusal) {
-        cmm::LogInfo("overlay_game_frame_sampler_unavailable=1; backend=%d; fallback=caller",
-                     static_cast<int>(backend));
+        // 日志带上被拒的能力档位：两档现在共用同一个后端闸口，拒绝时一眼能看出是哪一档没有被满足。
+        // The log line carries the refused tier: both tiers now share one backend gate, so a refusal shows
+        // at a glance which tier went unmet.
+        cmm::LogInfo("overlay_game_frame_sampler_unavailable=1; backend=%d; capability=%d; fallback=caller",
+                     static_cast<int>(backend), static_cast<int>(capability));
     }
     return false;
 }
