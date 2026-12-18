@@ -583,16 +583,31 @@ CreateDxgiFactory2Fn g_originalCreateStreamlineDxgiFactory2 = nullptr;
         if (g_resizeInProgress.load(std::memory_order_acquire) != 0) return;
         const PresentRendererResizeState resizeState =
             g_presentRendererResizeState.load(std::memory_order_acquire);
+        // GPU 占用推迟释放、但旧绑定仍与交换链匹配时，本帧继续合成保留批次，避免帧生成下丢帧闪烁。
+        // When a busy GPU defers the release while the old binding still matches the swap chain, keep
+        // compositing the retained batch this frame so frame generation does not drop frames and flicker.
+        bool deferredRebind = false;
         if (resizeState != PresentRendererResizeState::Idle) {
-            if (!g_backend.TryReleaseGpuResourcesWithoutWait()) return;
-            PresentRendererResizeState expected = resizeState;
-            if (!g_presentRendererResizeState.compare_exchange_strong(
-                    expected, PresentRendererResizeState::Idle,
-                    std::memory_order_acq_rel)) {
+            if (g_backend.TryReleaseGpuResourcesWithoutWait()) {
+                PresentRendererResizeState expected = resizeState;
+                if (!g_presentRendererResizeState.compare_exchange_strong(
+                        expected, PresentRendererResizeState::Idle,
+                        std::memory_order_acq_rel)) {
+                    return;
+                }
+            } else if (resizeState != PresentRendererResizeState::RebindAfterSuccess ||
+                       !g_backend.CanSubmitOn(swapChain)) {
+                // 与主路径同一口径：ReleaseForRetry 必须让出后台缓冲给游戏重试 resize；旧绑定不匹配
+                // （尺寸或格式真正变化）也无法继续绘制，两种情况本帧都跳过。
+                // Same rule as the main path: ReleaseForRetry must yield the back buffers for the game's resize
+                // retry, and a mismatched binding (size or format really changed) cannot keep drawing; both skip
+                // this frame.
                 return;
+            } else {
+                deferredRebind = true;
             }
         }
-        if (!g_postFgOverlayReady.load(std::memory_order_acquire)) return;
+        if (!g_postFgOverlayReady.load(std::memory_order_acquire) && !deferredRebind) return;
         pairedNativeQueue = FindCapturedPresentQueue(swapChain);
         if (!pairedNativeQueue) return;
         if (!g_backend.CanSubmitOn(swapChain)) {
@@ -654,13 +669,33 @@ CreateDxgiFactory2Fn g_originalCreateStreamlineDxgiFactory2 = nullptr;
 // 后端不跨帧持有 backbuffer，重绑不会妨碍游戏重试 ResizeBuffers；游戏若从不重试，也不会永久停在 ReleaseForRetry。
 // The backend holds no back buffer across frames, so rebinding cannot block a ResizeBuffers retry; if the game never retries, we no longer stay in ReleaseForRetry forever.
     if (resizeState != PresentRendererResizeState::Idle) {
-        if (!g_backend.TryReleaseGpuResourcesWithoutWait()) return;
-        PresentRendererResizeState expected = resizeState;
-        if (!g_presentRendererResizeState.compare_exchange_strong(
-                expected, PresentRendererResizeState::Idle,
-                std::memory_order_acq_rel)) {
+        if (g_backend.TryReleaseGpuResourcesWithoutWait()) {
+            PresentRendererResizeState expected = resizeState;
+            if (!g_presentRendererResizeState.compare_exchange_strong(
+                    expected, PresentRendererResizeState::Idle,
+                    std::memory_order_acq_rel)) {
+                return;
+            }
+        } else if (resizeState != PresentRendererResizeState::RebindAfterSuccess ||
+                   !g_backend.CanSubmitOn(swapChain)) {
+            // GPU 占用推迟释放时仍必须跳帧的两种情况：ReleaseForRetry 要让出后台缓冲，给游戏重试
+            // ResizeBuffers 让路；RebindAfterSuccess 但旧绑定已与交换链不匹配（尺寸或格式真正变化），
+            // 旧资源无法正确绘制新后台缓冲。二者都只能等 GPU 排空后重绑。
+            // Two cases still skip the frame when a busy GPU defers the release: ReleaseForRetry must yield the
+            // back buffers so the game's ResizeBuffers retry can succeed; under RebindAfterSuccess a binding that
+            // no longer matches the swap chain (size or format really changed) cannot draw the new back buffers
+            // correctly. Both wait for the GPU to drain and then rebind.
             return;
         }
+        // RebindAfterSuccess 且旧绑定仍匹配（Alt+Tab 最常见的同分辨率 resize）：GPU 忙只是推迟释放，
+        // 本帧继续用旧绑定合成叠加层，避免把无叠加层的原游戏帧直接呈现出来造成闪烁；释放与重绑
+        // 顺延到之后 GPU 空闲的帧再执行。后端不跨帧持有后台缓冲，逐帧重新获取，旧绑定可直接画进
+        // resize 后的新后台缓冲。
+        // RebindAfterSuccess with a still-matching binding (the usual same-resolution resize on Alt+Tab): a busy
+        // GPU only defers the release, so keep compositing the overlay with the old binding this frame instead of
+        // presenting the bare game frame and flickering; the release and rebind slide to a later frame once the
+        // GPU drains. The backend holds no back buffer across frames and re-fetches it every frame, so the old
+        // binding draws straight into the post-resize back buffers.
     }
     if (!shouldDraw) return;
 
