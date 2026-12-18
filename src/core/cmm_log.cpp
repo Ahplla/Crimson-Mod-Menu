@@ -842,17 +842,19 @@ bool ReadModuleName(const UNICODE_STRING* value, wchar_t* output,
 
 // 已知路径用于识别卸载后重新加载；首次记录不等待其他线程释放模块路径表
 // Known paths identify a later reload; first records do not wait for another thread to release the path table
+// 重复加载是 Windows 加载器的正常行为（引用计数增加也会触发通知），静默跳过不算丢弃
+// Duplicate loads are normal Windows loader behavior (refcount bumps also fire notifications); skip silently, not a drop
 bool ClaimModulePath(std::wstring_view path) {
     const std::wstring key = ModuleWideLower(path);
     std::unique_lock<std::mutex> lock(g_module_known_mutex, std::try_to_lock);
     if (!lock.owns_lock()) return true;
     if (g_module_known_paths.contains(key)) {
-        g_module_dropped.store(true, std::memory_order_release);
         return false;
     }
     if (g_module_known_paths.size() >= kMaximumKnownModulePaths) {
-        g_module_dropped.store(true, std::memory_order_release);
-        return false;
+        // 路径表满时仍放行事件（仅无法记录去重），不丢弃加载记录
+        // When the path table is full, still allow the event through (only dedup tracking is lost); do not drop the load record
+        return true;
     }
     g_module_known_paths.insert(std::move(key));
     return true;
@@ -970,7 +972,7 @@ DWORD WINAPI ModuleInventoryWriter(void*) noexcept {
         }
         if (g_module_dropped.exchange(false, std::memory_order_acq_rel)) {
             LogWarn("ModuleInventory: dropped=1; "
-                    "reason=duplicate_queue_full_or_table_full");
+                    "reason=queue_full_or_allocation_failure");
         }
         batch.clear();
     }
