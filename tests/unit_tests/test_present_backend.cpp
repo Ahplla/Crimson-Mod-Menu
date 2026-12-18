@@ -139,9 +139,21 @@ int VerifyHdr10(IDXGIFactory4* factory, ID3D12Device* device, ID3D12CommandQueue
     desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
     desc.BufferCount = 2;
     desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
+    struct HiddenWindow {
+        HWND handle = nullptr;
+        ~HiddenWindow() { if (handle) DestroyWindow(handle); }
+    } window;
     ComPtr<IDXGISwapChain1> chain;
     IUnknown* producer = queue ? static_cast<IUnknown*>(queue) : device11.Get();
-    BACKEND_EXPECT(SUCCEEDED(factory->CreateSwapChainForComposition(producer, &desc, nullptr, &chain)));
+    HRESULT hr = factory->CreateSwapChainForComposition(producer, &desc, nullptr, &chain);
+    if (hr == E_NOTIMPL || hr == DXGI_ERROR_UNSUPPORTED) {
+        // DXVK can expose flip chains for HWNDs without DirectComposition.
+        window.handle = CreateWindowExW(0, L"STATIC", L"", WS_POPUP, 0, 0, desc.Width, desc.Height,
+                                        nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+        BACKEND_EXPECT(window.handle);
+        hr = factory->CreateSwapChainForHwnd(producer, window.handle, &desc, nullptr, nullptr, &chain);
+    }
+    BACKEND_EXPECT(SUCCEEDED(hr));
     cmm::hook::PresentBackend backend;
     const auto sdr = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
     if (queue) {
@@ -434,6 +446,12 @@ static int TestQueueSwitch(cmm::hook::PresentBackend& backend, IDXGISwapChain* c
     UINT nodeMasks[] = {1, 1};
     IUnknown* queues[] = {first, second.Get()};
     BACKEND_EXPECT(SUCCEEDED(chain3->ResizeBuffers1(2, 64, 48, DXGI_FORMAT_UNKNOWN, 0, nodeMasks, queues)));
+    // Some implementations keep the previous index across a same-size resize.
+    // Align to the first queue before stalling it. Still require rotation to buffer 1.
+    if (chain3->GetCurrentBackBufferIndex() == 1) {
+        BACKEND_EXPECT(SUCCEEDED(chain->Present(0, 0)));
+        BACKEND_EXPECT(WaitQueueIdle(device, second.Get()));
+    }
     BACKEND_EXPECT(chain3->GetCurrentBackBufferIndex() == 0);
     IUnknown* invalid[] = {first, nullptr};
     BACKEND_EXPECT(cmm::hook::testing::CheckNativeQueue(chain3.Get(), first, invalid, nullptr));
