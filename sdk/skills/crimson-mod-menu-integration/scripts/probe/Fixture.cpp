@@ -214,6 +214,10 @@ Api MakeTable() {
         if (mode != FixtureMode::NullOpenCustomPageOwned) api.open_custom_page_owned = Stub(api.open_custom_page_owned);
     if constexpr (requires { api.set_overlay_layer_owned; })
         if (mode != FixtureMode::NullSetOverlayLayerOwned) api.set_overlay_layer_owned = Stub(api.set_overlay_layer_owned);
+    if constexpr (requires { api.create_image; })
+        if (mode != FixtureMode::NullCreateImage) api.create_image = Stub(api.create_image);
+    if constexpr (requires { api.destroy_image; })
+        if (mode != FixtureMode::NullDestroyImage) api.destroy_image = Stub(api.destroy_image);
     return api;
 }
 #if defined(_MSC_VER)
@@ -270,6 +274,8 @@ extern "C" int CrimsonModMenu_GetApi(uint32_t version, void* out,
     case FixtureMode::Prefix1040: provided = offsetof(CrimsonModMenuApiV1, draw_editor); break;
     case FixtureMode::Prefix1048: provided = offsetof(CrimsonModMenuApiV1, get_font_info); break;
     case FixtureMode::Prefix1064: provided = offsetof(CrimsonModMenuApiV1, measure_text); break;
+    case FixtureMode::Prefix1072: provided = 1072; break;
+    case FixtureMode::Prefix1080: provided = 1080; break;
     case FixtureMode::NullMeasureText: api.measure_text = nullptr; break;
     case FixtureMode::Prefix1056: provided = offsetof(CrimsonModMenuApiV1, set_draw_layer); break;
     case FixtureMode::NullSubmitDrawCommands: api.submit_draw_commands = nullptr; break;
