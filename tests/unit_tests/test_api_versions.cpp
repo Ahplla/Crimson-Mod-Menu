@@ -835,10 +835,11 @@ int TestDrawStateRecords() {
     }
 
     // 形状渐变：paint 打开两色渐变后，填充椭圆的实例带上端点色、包围盒与渐变模式。
-    // 参考光栅器没有形状渐变分支，因此这一条只核对录制结果，不采样像素。
+    // 参考光栅器已实现形状渐变分支，但这一条仍只核对录制结果，像素级对比由无头渲染用例覆盖。
     // Shape gradient: with the two-stop gradient enabled in paint, the filled ellipse's instance carries the
-    // second stop, the gradient box and the mode. The reference rasterizer has no shape-gradient branch, so
-    // this case checks the recording only and samples no pixels.
+    // second stop, the gradient box and the mode. The reference rasterizer now implements the shape-gradient
+    // branch, but this case still checks the recording only; pixel-level comparison lives in the headless
+    // render cases.
     {
         GpuDrawBatch batch;
         batch.Begin(nullptr);

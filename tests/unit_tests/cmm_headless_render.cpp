@@ -68,6 +68,40 @@ float Lerp(float left, float right, float t) noexcept { return left + (right - l
 
 float Saturate(float value) noexcept { return value < 0.0f ? 0.0f : (value > 1.0f ? 1.0f : value); }
 
+// 与着色器 GradientAmount 逐字对应：mode 0 轴向、1 线性方向、2 径向、3 锥形，angle 是弧度。
+// Verbatim counterpart of the shader's GradientAmount: mode 0 axis, 1 directional linear, 2 radial, 3 conic,
+// with the angle in radians.
+float GradientAmount(float x, float y, const float bounds[4], float mode, float angle, float axis) noexcept {
+    const float spanX = (std::max)(bounds[2] - bounds[0], 0.0001f);
+    const float spanY = (std::max)(bounds[3] - bounds[1], 0.0001f);
+    const float u = (x - bounds[0]) / spanX;
+    const float v = (y - bounds[1]) / spanY;
+    if (mode == 0.0f) return axis > 0.5f ? Saturate(v) : Saturate(u);
+    const float dirX = std::cos(angle);
+    const float dirY = std::sin(angle);
+    if (mode == 1.0f)
+        return 0.5f + ((u - 0.5f) * dirX + (v - 0.5f) * dirY) / (std::fabs(dirX) + std::fabs(dirY));
+    if (mode == 2.0f) {
+        const float du = u - 0.5f;
+        const float dv = v - 0.5f;
+        return std::sqrt(du * du + dv * dv) * 2.0f;
+    }
+    const float t = (std::atan2(v - 0.5f, u - 0.5f) - angle) / 6.283185307f;
+    return t - std::floor(t);
+}
+
+// 与着色器 TileGradient 逐字对应：tiling 0 夹取、1 重复、2 镜像。
+// Verbatim counterpart of the shader's TileGradient: tiling 0 clamp, 1 repeat, 2 mirror.
+float TileGradient(float t, float tiling, float scale, float offset) noexcept {
+    if (tiling == 0.0f) return Saturate(t + offset);
+    t = t * (scale > 0.0f ? scale : 1.0f) + offset;
+    if (tiling == 2.0f) {
+        const float half = t * 0.5f;
+        return 1.0f - std::fabs((half - std::floor(half)) * 2.0f - 1.0f);
+    }
+    return t - std::floor(t);
+}
+
 std::uint8_t Quantize(float value) noexcept {
     const auto scaled = std::lround(std::clamp(value, 0.0f, 1.0f) * 255.0f);
     return static_cast<std::uint8_t>(scaled);
@@ -252,6 +286,10 @@ void DrawInstances(const SurfaceView& canvas, const std::vector<GpuDrawBatch::In
         }
         const float stroke = item.params[1];
         const float radius = item.params[2];
+        // gradientEnabled 的最高位携带抗锯齿标记，与着色器一致：置位时所有解析抗锯齿改为硬边。
+        // The top bit of gradientEnabled carries the antialias flag, as in the shader: when set, all analytical
+        // AA becomes hard-edged.
+        const bool aliased = (item.gradientEnabled & 0x80000000u) != 0;
         // 裁剪：着色器只在右边界大于左边界时判定，且用像素中心与裁剪框比较。
         // Clipping: the shader only tests when the right edge exceeds the left one, comparing pixel centres
         // against the clip box.
@@ -288,7 +326,11 @@ void DrawInstances(const SurfaceView& canvas, const std::vector<GpuDrawBatch::In
                                      (std::max)(std::sqrt(bcX * bcX + bcY * bcY), 0.0001f);
                     const float d2 = (caX * (y - cy) - caY * (x - cx)) * orientation /
                                      (std::max)(std::sqrt(caX * caX + caY * caY), 0.0001f);
-                    coverage = Saturate(0.5f + (std::min)(d0, (std::min)(d1, d2)));
+                    // 与着色器一致：抗锯齿标记置位时按硬边取覆盖率，否则走 1 像素解析边缘。
+                    // As in the shader: with the antialias flag set the coverage is a hard edge, otherwise the
+                    // analytic one-pixel edge applies.
+                    const float edgeDepth = (std::min)(d0, (std::min)(d1, d2));
+                    coverage = aliased ? (edgeDepth >= 0.0f ? 1.0f : 0.0f) : Saturate(0.5f + edgeDepth);
                 }
                 if (kind == 8.0f && coverage > 0.0f && std::fabs(twiceArea) > 0.0001f) {
                     const float w1 = ((x - ax) * (cy - ay) - (y - ay) * (cx - ax)) / twiceArea;
@@ -306,6 +348,19 @@ void DrawInstances(const SurfaceView& canvas, const std::vector<GpuDrawBatch::In
                     color.g = texel.g / (std::max)(texel.a, 0.00001f) * vertex.g;
                     color.b = texel.b / (std::max)(texel.a, 0.00001f) * vertex.b;
                     color.a = texel.a * vertex.a * coverage;
+                } else if (kind == 7.0f && (item.gradientEnabled & 1u) != 0) {
+                    // 带形状渐变的三角形：与着色器一致，先在取色范围上求渐变因子并与第二色标插值，
+                    // 覆盖率最后乘进 alpha。
+                    // A triangle carrying a shape gradient: as in the shader, the factor comes from the sampling
+                    // range and lerps to the second stop, and coverage multiplies into alpha last.
+                    const float t = TileGradient(
+                        GradientAmount(x, y, item.gradientBounds, item.uvBasis[0], item.uvBasis[1],
+                                       item.gradientAxis),
+                        item.gradientTiling, item.gradientScale, item.gradientOffset);
+                    color.r = Lerp(item.color[0], item.color2[0], t);
+                    color.g = Lerp(item.color[1], item.color2[1], t);
+                    color.b = Lerp(item.color[2], item.color2[2], t);
+                    color.a = Lerp(item.color[3], item.color2[3], t) * coverage;
                 } else {
                     color.a *= coverage;
                 }
@@ -349,13 +404,18 @@ void DrawInstances(const SurfaceView& canvas, const std::vector<GpuDrawBatch::In
                 color.b = texel.b / alpha * item.color[2];
                 color.a = texel.a * item.color[3];
             } else if (kind == 5.0f) {
-                // 两色线性渐变：末端颜色存在 uvRect 里，params.z 选择轴向。
-                // Two-stop linear gradient: the second stop lives in uvRect and params.z selects the axis.
-                const float spanX = item.bounds[2] - item.bounds[0];
-                const float spanY = item.bounds[3] - item.bounds[1];
-                const float t = item.params[2] > 0.5f
-                    ? Saturate((y - item.bounds[1]) / (std::max)(spanY, 0.0001f))
-                    : Saturate((x - item.bounds[0]) / (std::max)(spanX, 0.0001f));
+                // 两色渐变：末端颜色存在 uvRect 里；params.z 选择轴向，uvBasis 携带模式、角度与平铺编码
+                // （见 GpuDrawBatch::AddGradient 的写入）。
+                // Two-stop gradient: the second stop lives in uvRect; params.z selects the axis and uvBasis
+                // carries the mode, angle and tiling encoding (see what GpuDrawBatch::AddGradient writes).
+                float t = GradientAmount(x, y, item.bounds, item.uvBasis[0], item.uvBasis[1], item.params[2]);
+                // 平铺编码与 AddGradient 写入一致：uvBasis.z 是带符号缩放（负值镜像、零表示夹取），
+                // uvBasis.w 是偏移。
+                // The tiling encoding matches what AddGradient writes: uvBasis.z is the signed scale (negative
+                // mirrors, zero means clamp) and uvBasis.w is the offset.
+                const float encoded = item.uvBasis[2];
+                const float tiling = encoded == 0.0f ? 0.0f : (encoded < 0.0f ? 2.0f : 1.0f);
+                t = TileGradient(t, tiling, std::fabs(encoded), item.uvBasis[3]);
                 color.r = Lerp(item.color[0], item.texture[0], t);
                 color.g = Lerp(item.color[1], item.texture[1], t);
                 color.b = Lerp(item.color[2], item.texture[2], t);
@@ -421,7 +481,25 @@ void DrawInstances(const SurfaceView& canvas, const std::vector<GpuDrawBatch::In
                                    (std::min)((std::max)(qx, qy), 0.0f) - radius;
                     }
                 }
-                color.a *= Saturate(0.5f - (stroke > 0.0f ? std::fabs(distance) - stroke * 0.5f : distance));
+                // 与着色器一致：有符号距离先按描边折算，再按抗锯齿标记在硬边与解析边缘之间分支。
+                // As in the shader: the signed distance folds the stroke first, then branches between hard edge
+                // and analytic edge on the antialias flag.
+                const float signedDist = stroke > 0.0f ? std::fabs(distance) - stroke * 0.5f : distance;
+                const float coverage = aliased ? (signedDist < 0.0f ? 1.0f : 0.0f) : Saturate(0.5f - signedDist);
+                if ((item.gradientEnabled & 1u) != 0) {
+                    // 形状渐变：与着色器一致，先在取色范围上求渐变因子并与第二色标插值，覆盖率最后乘进 alpha。
+                    // Shape gradient: as in the shader, the factor comes from the sampling range and lerps to
+                    // the second stop, and coverage multiplies into alpha last.
+                    const float t = TileGradient(
+                        GradientAmount(x, y, item.gradientBounds, item.uvBasis[0], item.uvBasis[1],
+                                       item.gradientAxis),
+                        item.gradientTiling, item.gradientScale, item.gradientOffset);
+                    color.r = Lerp(item.color[0], item.color2[0], t);
+                    color.g = Lerp(item.color[1], item.color2[1], t);
+                    color.b = Lerp(item.color[2], item.color2[2], t);
+                    color.a = Lerp(item.color[3], item.color2[3], t);
+                }
+                color.a *= coverage;
             }
             if (sources.white > 0.0f) {
                 // HDR 白点映射与着色器一致：先转线性再按白点缩放。
@@ -620,8 +698,15 @@ void DrawInstances(const SurfaceView& canvas, const std::vector<GpuDrawBatch::In
                         }
                         distanceToEdge = std::sqrt(distanceSquared) * (inside ? -1.0f : 1.0f);
                     }
-                    if (distanceToEdge > 0.5f) { insideShapeClips = false; break; }
-                    shapeClipCoverage *= Saturate(0.5f - distanceToEdge);
+                    // 与着色器一致：抗锯齿标记置位时形状裁剪也走硬边，不累积解析覆盖率。
+                    // As in the shader: with the antialias flag set, shape clips are hard-edged too and
+                    // accumulate no analytic coverage.
+                    if (aliased) {
+                        if (distanceToEdge > 0.0f) { insideShapeClips = false; break; }
+                    } else {
+                        if (distanceToEdge > 0.5f) { insideShapeClips = false; break; }
+                        shapeClipCoverage *= Saturate(0.5f - distanceToEdge);
+                    }
                 }
                 if (!insideShapeClips) continue;
                 if (!InsideConvex(cornersX, cornersY, vertices, centreX, centreY)) continue;
@@ -777,6 +862,44 @@ void MergeShadow(HeadlessTarget::Canvas& canvas, const HeadlessTarget::Canvas& s
     }
 }
 
+// 噪点：按设备像素坐标与种子做确定性哈希，生成单色胶片颗粒，与 cmm_gpu_draw.cpp 滤镜着色器的模式 3 一致。
+// 哈希锚定在设备坐标而非层本地坐标，因此同一像素无论图层摆在哪结果都相同。
+// Noise: deterministic per-pixel hash of the device pixel coordinate and the seed produces monochrome film
+// grain, matching mode 3 of the filter shader in cmm_gpu_draw.cpp. The hash anchors to the device coordinate
+// rather than the layer-local coordinate, so the same pixel yields the same value wherever the layer sits.
+void ApplyNoise(HeadlessTarget::Canvas& canvas, float amount, std::uint32_t seed) {
+    const float strength = Saturate(amount);
+    if (strength <= 0.0f || !canvas.width || !canvas.height || canvas.pixels.empty()) return;
+    const float seedF = float(seed);
+    for (unsigned y = 0; y < canvas.height; ++y) {
+        for (unsigned x = 0; x < canvas.width; ++x) {
+            auto* pixel = canvas.pixels.data() + (static_cast<std::size_t>(y) * canvas.width + x) * 4;
+            const float a = float(pixel[3]) / 255.0f;
+            if (a <= 0.0f) continue;
+            // 设备像素中心坐标：画布原点加局部下标再加半像素，与 SV_POSITION 一致。
+            // Device pixel centre: canvas origin plus the local index plus a half pixel, matching SV_POSITION.
+            const float px = canvas.originX + float(x) + 0.5f;
+            const float py = canvas.originY + float(y) + 0.5f;
+            // 与 HLSL 完全相同的哈希：frac(sin(dot(pixel, float2(12.9898, 78.233)) + seed * 0.001) * 43758.5453)。
+            // The exact same hash as the HLSL: frac(sin(dot(pixel, float2(12.9898, 78.233)) + seed * 0.001) *
+            // 43758.5453).
+            const float dot = px * 12.9898f + py * 78.233f;
+            const float s = std::sin(dot + seedF * 0.001f) * 43758.5453f;
+            const float n = s - std::floor(s);
+            const float grain = (n - 0.5f) * 2.0f * strength;
+            // 先反预乘，叠加颗粒并饱和，再重新预乘；alpha 不变。
+            // Un-premultiply, add the grain and saturate, then premultiply again; alpha is unchanged.
+            const float invA = 1.0f / (std::max)(a, 0.00001f);
+            const float b = Saturate(float(pixel[0]) / 255.0f * invA + grain) * a;
+            const float g = Saturate(float(pixel[1]) / 255.0f * invA + grain) * a;
+            const float r = Saturate(float(pixel[2]) / 255.0f * invA + grain) * a;
+            pixel[0] = Quantize(b);
+            pixel[1] = Quantize(g);
+            pixel[2] = Quantize(r);
+        }
+    }
+}
+
 // 把一层合成回父画布：区域内逐像素取 src = canvas * 层不透明度，再按预乘 source-over 叠加。
 // 区域是设备坐标，已与裁剪和设备边界求交；这里再相交一次，保证绝不出界。
 // Composite one layer back onto its parent canvas: inside the region every pixel becomes src = canvas * layer
@@ -909,7 +1032,10 @@ bool HeadlessTarget::Draw(const rendering::GpuDrawBatch& batch, const std::vecto
         const unsigned filterCount = (std::min)(layer.filterCount, kMaxLayerFilters);
         for (unsigned i = 0; i < filterCount; ++i) {
             const auto& filter = layer.filters[i];
-            sigma = (std::max)(sigma, filter.radius * 0.5f);
+            // 只有模糊与投影贡献 sigma；噪点不模糊，半径字段对它没有意义。
+            // Only blur and shadow contribute sigma; noise does not blur and its radius field is meaningless.
+            if (filter.kind == LayerFilter::Kind::Blur || filter.kind == LayerFilter::Kind::Shadow)
+                sigma = (std::max)(sigma, filter.radius * 0.5f);
             if (filter.kind == LayerFilter::Kind::Shadow) {
                 shadowSpan = (std::max)(shadowSpan, (std::max)(std::fabs(filter.offset[0]),
                                                                std::fabs(filter.offset[1])));
@@ -1012,11 +1138,13 @@ bool HeadlessTarget::Draw(const rendering::GpuDrawBatch& batch, const std::vecto
             const auto& filter = layer.filters[i];
             if (filter.kind == LayerFilter::Kind::Blur) {
                 BlurCanvas(scratch, filter.radius, rule);
-            } else {
+            } else if (filter.kind == LayerFilter::Kind::Shadow) {
                 Canvas shadow;
                 BuildShadow(scratch, shadow, filter.radius, filter.offset[0], filter.offset[1], filter.color,
                             rule);
                 MergeShadow(scratch, shadow);
+            } else if (filter.kind == LayerFilter::Kind::Noise) {
+                ApplyNoise(scratch, filter.amount, filter.seed);
             }
         }
         CompositeLayer(target, scratch, compositeLeft, compositeTop, compositeRight, compositeBottom,

@@ -482,7 +482,28 @@ bool Surface::SubmitWithProvider(const CrimsonDrawCommand* commands, unsigned co
                                  rendering::GpuDrawBatch::ImageProvider provider, void* context) {
     if (!batch_ || !commands || !count) return false;
     batch_->SetImageProvider(provider, context);
-    return batch_->Append(commands, count);
+    // 模组命令按绘制目标的当前基线解释：直通路线在 BeginDrawState 取目标变换作基线、私有发射器把变换与
+    // 不透明度烘进实例，委托进批次的命令必须看到同样的基线，否则菜单位口变换下的自绘行/自绘页内容会落错
+    // 位置、菜单淡入淡出的不透明度也会丢失。批次自身的变换与不透明度在 Begin 时复位、此后只由 Append 内的
+    // 状态命令改变；宿主公共路线提交的命令已把设备空间坐标烘进命令本身、依赖批次基线为单位变换，因此这里
+    // 把批次基线保存并在提交后恢复，两条路线互不干扰，模组漏弹的变换也随恢复一并回卷（与直通路线
+    // EndDrawState 回卷同口径）。
+    // Mod commands are interpreted against the drawing target's current baseline: the direct route captures the
+    // target transform in BeginDrawState and its private emitters bake transform and opacity into the instances,
+    // so commands delegated into the batch must see the same baseline — otherwise custom-row/page content under
+    // the menu viewport transform lands in the wrong place and the menu fade opacity is lost. The batch's own
+    // transform and opacity reset at Begin and afterwards change only through state commands inside Append; host
+    // public-route submissions carry pre-baked device-space coordinates and rely on an identity batch baseline,
+    // so the batch baseline is saved here and restored after the submission. The two routes never interfere, and
+    // a transform a mod forgot to pop unwinds with the restore, matching the direct route's EndDrawState unwind.
+    const Matrix savedTransform = batch_->CurrentTransform();
+    const float savedOpacity = batch_->CurrentOpacity();
+    batch_->SetTransform(transform_);
+    batch_->SetOpacity(opacity_);
+    const bool accepted = batch_->Append(commands, count);
+    batch_->SetTransform(savedTransform);
+    batch_->SetOpacity(savedOpacity);
+    return accepted;
 }
 
 void Surface::SetImageProvider(rendering::GpuDrawBatch::ImageProvider provider, void* context) {
