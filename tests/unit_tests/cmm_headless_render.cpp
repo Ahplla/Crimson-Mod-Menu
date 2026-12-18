@@ -30,6 +30,10 @@ constexpr unsigned kAtlasWidth = GpuDrawBatch::AtlasWidth;
 constexpr unsigned kAtlasHeight = GpuDrawBatch::AtlasHeight;
 constexpr unsigned kUiAtlasWidth = GpuDrawBatch::UiAtlasWidth;
 constexpr unsigned kUiAtlasHeight = GpuDrawBatch::UiAtlasHeight;
+// 界面图集每一切片的字节数：切片像素在批次向量中按片首尾相接，与宿主 cmm_gpu_draw.cpp 的 kUiSliceBytes 一致。
+// Byte size of one UI atlas slice: slice pixels sit back to back in the batch vector, matching the host's
+// kUiSliceBytes in cmm_gpu_draw.cpp.
+constexpr size_t kUiSliceBytes = size_t(kUiAtlasWidth) * kUiAtlasHeight * 4;
 
 // 着色器里写死的半像素常量，kind 3 用它把 UV 夹进图集块内部。
 // The hard-coded half texel from the shader; kind 3 uses it to keep UV inside the atlas block.
@@ -263,6 +267,13 @@ float LinearSrgb(float value) noexcept {
 struct FrameSources {
     SampleSurface atlas{};
     SampleSurface uiAtlas{};
+    // 界面图集纹理数组的切片存储：kind 6 位图实例按 sliceIndex 取对应切片；表面采样（哨兵实例）仍用上面的
+    // uiAtlas，命名表面绘制时会整段替换它。
+    // Slice storage of the UI atlas texture array: kind 6 bitmap instances take their slice through
+    // sliceIndex; surface sampling (sentinel instances) still uses uiAtlas above, which named-surface draws
+    // replace wholesale.
+    const std::vector<std::uint8_t>* uiAtlasSlices = nullptr;
+    unsigned uiAtlasSliceCount = 0;
     const HeadlessTarget::Canvas* background = nullptr;
     float white = 0.0f;
 };
@@ -282,7 +293,7 @@ void DrawInstances(const SurfaceView& canvas, const std::vector<GpuDrawBatch::In
         // Only explicitly implemented instance kinds are reproduced; a future shader kind is skipped and counted
         // instead of being shaded through a neighbouring branch.
         if (!(kind == 0.0f || kind == 1.0f || kind == 2.0f || kind == 3.0f || kind == 4.0f || kind == 5.0f ||
-              kind == 6.0f || kind == 7.0f || kind == 8.0f)) {
+              kind == 6.0f || kind == 7.0f || kind == 8.0f || kind == 9.0f || kind == 10.0f)) {
             ++skipped;
             continue;
         }
@@ -366,6 +377,65 @@ void DrawInstances(const SurfaceView& canvas, const std::vector<GpuDrawBatch::In
                 } else {
                     color.a *= coverage;
                 }
+            } else if (kind == 9.0f || kind == 10.0f) {
+                // 单遍路径实例：与着色器一致 —— 填充（kind 9）用非零环绕判定内部再取到折线的最小距离，
+                // 描边（kind 10）取到各线段的最小距离减半宽；顶点偏移与点数借 texture.xy，
+                // 顶点与裁剪路径共用同一份 clipPathVertices。
+                // A single-pass path instance: as in the shader — a fill (kind 9) tests nonzero winding and
+                // takes the minimum distance to the polyline, a stroke (kind 10) takes the minimum distance
+                // to the segments minus half the width; the vertex offset and count ride in texture.xy and
+                // the vertices share the same clipPathVertices buffer as clip paths.
+                const unsigned start = static_cast<unsigned>(item.texture[0] + 0.5f);
+                const unsigned vertexCount = static_cast<unsigned>(item.texture[1] + 0.5f);
+                if (vertexCount < 2 || start + vertexCount > clipPathVertices.size()) return false;
+                float distanceSquared = std::numeric_limits<float>::max();
+                float signedDistance = 0.0f;
+                if (kind == 9.0f) {
+                    int winding = 0;
+                    for (unsigned vertex = 0, previous = vertexCount - 1; vertex < vertexCount; previous = vertex++) {
+                        const auto& a = clipPathVertices[start + previous];
+                        const auto& b = clipPathVertices[start + vertex];
+                        const float dx = b.x - a.x, dy = b.y - a.y;
+                        const float lengthSquared = (std::max)(dx * dx + dy * dy, 1.0e-6f);
+                        const float t = Saturate(((x - a.x) * dx + (y - a.y) * dy) / lengthSquared);
+                        const float px = x - (a.x + t * dx), py = y - (a.y + t * dy);
+                        distanceSquared = (std::min)(distanceSquared, px * px + py * py);
+                        const float cross = dx * (y - a.y) - dy * (x - a.x);
+                        if (a.y <= y) {
+                            if (b.y > y && cross > 0.0f) ++winding;
+                        } else if (b.y <= y && cross < 0.0f) --winding;
+                    }
+                    signedDistance = (winding != 0 ? -1.0f : 1.0f) * std::sqrt(distanceSquared);
+                } else {
+                    const unsigned edgeCount = item.params[2] > 0.5f ? vertexCount : vertexCount - 1;
+                    for (unsigned edge = 0; edge < edgeCount; ++edge) {
+                        const auto& a = clipPathVertices[start + edge];
+                        const auto& b = clipPathVertices[start + (edge + 1) % vertexCount];
+                        const float dx = b.x - a.x, dy = b.y - a.y;
+                        const float px0 = x - a.x, py0 = y - a.y;
+                        const float t = Saturate((px0 * dx + py0 * dy) /
+                                                 (std::max)(dx * dx + dy * dy, 1.0e-5f));
+                        const float px = px0 - dx * t, py = py0 - dy * t;
+                        distanceSquared = (std::min)(distanceSquared, px * px + py * py);
+                    }
+                    signedDistance = std::sqrt(distanceSquared) - item.params[1] * 0.5f;
+                }
+                const float coverage =
+                    aliased ? (signedDistance < 0.0f ? 1.0f : 0.0f) : Saturate(0.5f - signedDistance);
+                if ((item.gradientEnabled & 1u) != 0) {
+                    // 形状渐变：与着色器一致，先在取色范围上求渐变因子并与第二色标插值，覆盖率最后乘进 alpha。
+                    // Shape gradient: as in the shader, the factor comes from the sampling range and lerps to
+                    // the second stop, and coverage multiplies into alpha last.
+                    const float t = TileGradient(
+                        GradientAmount(x, y, item.gradientBounds, item.uvBasis[0], item.uvBasis[1],
+                                       item.gradientAxis),
+                        item.gradientTiling, item.gradientScale, item.gradientOffset);
+                    color.r = Lerp(item.color[0], item.color2[0], t);
+                    color.g = Lerp(item.color[1], item.color2[1], t);
+                    color.b = Lerp(item.color[2], item.color2[2], t);
+                    color.a = Lerp(item.color[3], item.color2[3], t);
+                }
+                color.a *= coverage;
             } else if (kind == 6.0f) {
                 // 常驻界面位图：轴对齐时按目标框归一化取 uv；带基底时按平行四边形反解角点坐标。
                 // A resident UI bitmap: an axis-aligned one normalises uv over the destination box, while one with
@@ -399,7 +469,18 @@ void DrawInstances(const SurfaceView& canvas, const std::vector<GpuDrawBatch::In
                     return std::clamp(Lerp(first, last, t), first + item.color1[axis],
                                       last + item.color1[axis + 2]);
                 };
-                const auto texel = SampleLinear(sources.uiAtlas, sampleAxis(0, tx), sampleAxis(1, ty), EdgeRule::Clamp);
+                // 与着色器一致：哨兵实例采样每范围绑定的二维表面（sources.uiAtlas，命名表面绘制时已整段替换）；
+                // 位图实例按 sliceIndex 取图集数组的对应切片，每片独立的 0..1 UV 空间。
+                // As in the shader: sentinel instances sample the per-range 2D surface (sources.uiAtlas, already
+                // replaced wholesale for named-surface draws); bitmap instances take their slice of the atlas
+                // array through sliceIndex, each slice owning an independent 0..1 UV space.
+                SampleSurface surface = sources.uiAtlas;
+                if (item.sliceIndex != GpuDrawBatch::kUiSliceNone && sources.uiAtlasSlices &&
+                    item.sliceIndex < sources.uiAtlasSliceCount) {
+                    surface = SampleSurface{sources.uiAtlasSlices->data() + size_t(item.sliceIndex) * kUiSliceBytes,
+                                            kUiAtlasWidth, kUiAtlasHeight};
+                }
+                const auto texel = SampleLinear(surface, sampleAxis(0, tx), sampleAxis(1, ty), EdgeRule::Clamp);
                 const float alpha = (std::max)(texel.a, 0.00001f);
                 color.r = texel.r / alpha * item.color[0];
                 color.g = texel.g / alpha * item.color[1];
@@ -1040,6 +1121,8 @@ bool HeadlessTarget::Draw(const rendering::GpuDrawBatch& batch, const std::vecto
     const auto& clipPathVertices = batch.ClipPathVertices();
     sources.atlas = FromTexture(batch.Atlas(), kAtlasWidth, kAtlasHeight);
     sources.uiAtlas = FromTexture(batch.UiAtlas(), kUiAtlasWidth, kUiAtlasHeight);
+    sources.uiAtlasSlices = &batch.UiAtlas();
+    sources.uiAtlasSliceCount = batch.UiAtlasSlices();
     sources.white = sdrWhiteNits;
 
     // 合成游戏画面：只在调用方确实提供时可用，声明 includeGameFrame 的层读它。
@@ -1231,6 +1314,8 @@ bool HeadlessTarget::DrawWithSurfaces(const rendering::GpuDrawBatch& batch, floa
     FrameSources sources;
     sources.atlas = FromTexture(batch.Atlas(), kAtlasWidth, kAtlasHeight);
     sources.uiAtlas = FromTexture(batch.UiAtlas(), kUiAtlasWidth, kUiAtlasHeight);
+    sources.uiAtlasSlices = &batch.UiAtlas();
+    sources.uiAtlasSliceCount = batch.UiAtlasSlices();
     sources.white = sdrWhiteNits;
 
     // 实例副本：SURFACE_REGION 占位实例的采样 UV 在这里按表面实际尺寸折算，与两个 GPU 后端 Record

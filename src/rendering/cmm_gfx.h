@@ -422,9 +422,12 @@ public:
         DrawBitmap(bitmap, destination, source, opacity);
     }
 
-    // decoration 为位掩码：1 阴影、2 描边、4 仅阴影，样式沿用主题的 2px 阴影与 1px 描边。
-    // decoration is a bitmask: 1 shadow, 2 stroke, 4 shadow only, matching the theme's 2px shadow and 1px stroke.
-    void DrawTextLayout(const Point& origin, TextLayoutView* layout, Brush* brush, int decoration = 0);
+    // decoration 为位掩码：1 阴影、2 描边、4 仅阴影；阴影为 2px 偏移加九点模糊核，
+    // 描边为九邻域膨胀核，strokeAlpha 为描边 alpha（0 表示不描边）。
+    // decoration is a bitmask: 1 shadow, 2 stroke, 4 shadow only; the shadow is a 2px offset with the nine-tap
+    // blur kernel, the stroke the nine-neighbour dilation kernel, and strokeAlpha is the stroke alpha (0 disables).
+    void DrawTextLayout(const Point& origin, TextLayoutView* layout, Brush* brush, int decoration = 0,
+                        float strokeAlpha = 102.0f / 255.0f);
     // 一次性排版并绘制；返回排版结果供调用方复用度量。
     TextLayoutView* CreateTextLayout(std::wstring_view text, TextFormat* format, float maxWidth, float maxHeight);
     void DrawText(std::wstring_view text, TextFormat* format, const Rect& box, Brush* brush);

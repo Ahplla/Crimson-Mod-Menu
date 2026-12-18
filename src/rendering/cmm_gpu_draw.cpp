@@ -1,6 +1,8 @@
 #include "cmm_gpu_draw.h"
 
 #include "core/cmm_log.h"
+#include "overlay/ui/cmm_ui_text_shadow.h"
+#include "overlay/ui/cmm_ui_text_stroke.h"
 
 #include <d3dcompiler.h>
 
@@ -25,6 +27,9 @@ constexpr unsigned kAtlasPitch = GpuDrawBatch::AtlasWidth * 4;
 // 常驻界面图集的行距；界面图集尺寸独立于字形图集。
 // Row pitch of the resident UI atlas, whose size is independent of the glyph atlas.
 constexpr unsigned kUiAtlasPitch = GpuDrawBatch::UiAtlasWidth * 4;
+// 界面图集每一切片的字节数：2048x2048 BGRA8 = 16MB；切片像素在批次向量中按片首尾相接。
+// Byte size of one UI atlas slice: 2048x2048 BGRA8 = 16MB; slice pixels sit back to back in the batch vector.
+constexpr size_t kUiSliceBytes = size_t(GpuDrawBatch::UiAtlasWidth) * GpuDrawBatch::UiAtlasHeight * 4;
 
 std::uint64_t NextGlyphRevision() {
     static std::atomic<std::uint64_t> revision{0};
@@ -383,6 +388,11 @@ struct Instance {
     uint gradientEnabled;
     uint clipDescriptorIndices[8];
     uint clipDescriptorCount;
+    // 界面图集切片序号：0xFFFFFFFF 表示不采样图集数组、走 t2 二维表面路径；与 C++ 侧 Instance 尾部布局一致。
+    // UI atlas slice index: 0xFFFFFFFF samples no array slice and takes the t2 2D surface path; matches the
+    // tail layout of the C++ Instance struct.
+    uint sliceIndex;
+    uint instancePadding[3];
 };
 struct ClipDescriptor {
     float4 bounds;
@@ -393,9 +403,16 @@ struct ClipDescriptor {
 };
 StructuredBuffer<Instance> instances : register(t0);
 Texture2D<float4> atlas : register(t1);
-Texture2D<float4> uiAtlas : register(t2);
+// t2 是每绘制范围绑定的二维纹理：命名离屏表面、图层合成目标与游戏帧副本（kind 6 哨兵实例采样它）。
+// t2 is the per-draw-range 2D texture: named offscreen surfaces, layer composite targets and the game-frame
+// copy (sampled by kind 6 sentinel instances).
+Texture2D<float4> surfaceTex : register(t2);
 StructuredBuffer<ClipDescriptor> clipDescriptors : register(t3);
 StructuredBuffer<float2> clipPathVertices : register(t4);
+// t5 是常驻界面位图图集纹理数组：每片独立的 2048x2048，kind 6 位图实例按 sliceIndex 采样，整段 Record 恒定绑定。
+// t5 is the resident UI bitmap atlas texture array: independent 2048x2048 slices, sampled by kind 6 bitmap
+// instances through sliceIndex, bound constantly for the whole Record.
+Texture2DArray<float4> uiAtlas : register(t5);
 SamplerState sampler0 : register(s0);
 cbuffer Frame : register(b0) { float2 size; float white; float pad; };
 struct Vertex {
@@ -545,6 +562,71 @@ float4 PS(Vertex input) : SV_TARGET {
         color.a *= shapeClipCoverage;
         return float4(color.rgb * color.a, color.a);
     }
+    if (kind == 9 || kind == 10) {
+        // 单遍路径实例：填充（kind 9）与描边（kind 10）各只发射一个实例，顶点与裁剪路径共用 t4 缓冲，
+        // 整个形状在一个实例里完成一次混合 —— 顶点处不再有线段/圆盘/三角形叠加的重复混合，
+        // 相邻三角形共享边的双重抗锯齿接缝也随耳切发射一并消失。
+        // Single-pass path instances: a fill (kind 9) or a stroke (kind 10) emits exactly one instance whose
+        // vertices share the t4 buffer with clip paths, so the whole shape blends once — no repeated blending
+        // from segment/disc/triangle stacking at vertices, and the double-AA seams between adjacent
+        // triangles disappear along with the ear-clip emission.
+        // 填充用非零环绕判定内部，再取到折线的最小距离做 1 像素解析抗锯齿；描边取到各线段的最小距离
+        // 减半宽，圆角连接与圆头端帽由距离场天然成立。uvRect.xy 借作顶点偏移与点数。
+        // A fill tests nonzero winding for the interior and takes the minimum distance to the polyline for a
+        // one-pixel analytic edge; a stroke takes the minimum distance to the segments minus half the width,
+        // so round joins and round caps fall out of the distance field. uvRect.xy borrows as the vertex
+        // offset and count.
+        const uint start = uint(item.uvRect.x + 0.5);
+        const uint vertexCount = uint(item.uvRect.y + 0.5);
+        if (vertexCount < 2) discard;
+        float distanceSquared = 3.402823466e+38;
+        float signedDistance = 0.0;
+        if (kind == 9) {
+            int winding = 0;
+            for (uint vertexIndex = 0, previous = vertexCount - 1; vertexIndex < vertexCount; previous = vertexIndex++) {
+                float2 a = clipPathVertices[start + previous];
+                float2 b = clipPathVertices[start + vertexIndex];
+                float2 segment = b - a;
+                float segmentLength = max(dot(segment, segment), 0.000001);
+                float t = saturate(dot(p - a, segment) / segmentLength);
+                float2 delta = p - (a + t * segment);
+                distanceSquared = min(distanceSquared, dot(delta, delta));
+                // 非零环绕：向上穿越且点在边左侧记 +1，向下穿越且在右侧记 -1。
+                // Nonzero winding: an upward crossing with the point left of the edge counts +1, a downward
+                // crossing with the point right of it counts -1.
+                float cross = segment.x * (p.y - a.y) - segment.y * (p.x - a.x);
+                if (a.y <= p.y) {
+                    if (b.y > p.y && cross > 0.0) ++winding;
+                } else if (b.y <= p.y && cross < 0.0) --winding;
+            }
+            signedDistance = (winding != 0 ? -1.0 : 1.0) * sqrt(distanceSquared);
+        } else {
+            // 描边：闭合折线多一条 首->尾 边；零长度边退化成到端点的距离，无害。
+            // A stroke: a closed polyline adds one first->last edge; a zero-length edge degrades to the
+            // distance to its endpoint, which is harmless.
+            const uint edgeCount = item.params.z > 0.5 ? vertexCount : vertexCount - 1;
+            for (uint edgeIndex = 0; edgeIndex < edgeCount; ++edgeIndex) {
+                float2 a = clipPathVertices[start + edgeIndex];
+                float2 b = clipPathVertices[start + (edgeIndex + 1) % vertexCount];
+                float2 segment = b - a;
+                float2 d = p - a;
+                float t = saturate(dot(d, segment) / max(dot(segment, segment), 0.00001));
+                float2 delta = d - segment * t;
+                distanceSquared = min(distanceSquared, dot(delta, delta));
+            }
+            signedDistance = sqrt(distanceSquared) - item.params.y * 0.5;
+        }
+        const float coverage = aliased ? (signedDistance < 0.0 ? 1.0 : 0.0) : saturate(0.5 - signedDistance);
+        if ((item.gradientEnabled & 1) != 0) {
+            float t = GradientAmount(p, item.gradientBounds, item.uvBasis.x, item.uvBasis.y, item.gradientAxis);
+            t = TileGradient(t, item.gradientTiling, item.gradientScale, item.gradientOffset);
+            color = lerp(item.color, item.color2, t);
+        }
+        color.a *= coverage;
+        if (white > 0) color.rgb = LinearSrgb(color.rgb) * (white / 80.0);
+        color.a *= shapeClipCoverage;
+        return float4(color.rgb * color.a, color.a);
+    }
     if (kind == 6) {
         float2 basisU = item.uvBasis.xy;
         float2 basisV = item.uvBasis.zw;
@@ -564,7 +646,19 @@ float4 PS(Vertex input) : SV_TARGET {
         }
         float2 uv = lerp(item.uvRect.xy, item.uvRect.zw, t);
         float4 limits = item.uvRect + item.color1;
-        float4 texel = uiAtlas.Sample(sampler0, clamp(uv, limits.xy, limits.zw));
+        const float2 clamped = clamp(uv, limits.xy, limits.zw);
+        float4 texel;
+        if (item.sliceIndex == 0xFFFFFFFF) {
+            // 哨兵实例：命名离屏表面、图层合成与游戏帧副本，采样本范围绑定的二维纹理。
+            // Sentinel instances — named offscreen surfaces, layer composites and the game-frame copy — sample
+            // the per-range 2D texture.
+            texel = surfaceTex.Sample(sampler0, clamped);
+        } else {
+            // 常驻界面位图：按实例携带的切片序号采样图集数组，每片独立的 0..1 UV 空间，加片无需重缩放已有实例。
+            // Resident UI bitmaps sample the atlas array at the instance's slice index; each slice owns an
+            // independent 0..1 UV space, so adding slices never rescales already-emitted instances.
+            texel = uiAtlas.Sample(sampler0, float3(clamped, float(item.sliceIndex)));
+        }
         color = float4(texel.rgb / max(texel.a, 0.00001) * item.color.rgb, texel.a * item.color.a);
         if (white > 0) color.rgb = LinearSrgb(color.rgb) * (white / 80.0);
         color.a *= shapeClipCoverage;
@@ -839,7 +933,14 @@ void GpuDrawBatch::Begin(NativeFont* font) {
     // mid-frame repack would make quads emitted earlier this frame sample zeroed or reassigned space.
     if (uiRepackPending_) {
         images_.clear();
+        // 装包游标整组重置到第 0 片原点；已分配切片数保留高水位不回缩——回缩会让“装满—重排—再撑满”的场景
+        // 每帧来回重分配向量与后端纹理数组。重排只会在切片触顶时挂起，常规场景不会执行到这里。
+        // The packer cursor resets as a group to slice 0's origin; the allocated slice count keeps its
+        // high-water mark instead of shrinking — shrinking would make a fill-repack-refill scenario reallocate
+        // the vector and the backend texture arrays every frame. A repack pends only at the slice cap, so
+        // routine scenarios never reach here.
         uiX_ = uiY_ = uiRowHeight_ = 0;
+        uiCurrentSlice_ = 0;
         if (!uiAtlas_.empty()) std::fill(uiAtlas_.begin(), uiAtlas_.end(), 0);
         ++uiRevision_;
         uiRepackPending_ = false;
@@ -1134,7 +1235,65 @@ bool GpuDrawBatch::Triangle(const Point& p0, const Point& p1, const Point& p2, C
     return true;
 }
 
+// 填充路径：整个多边形发射为一个 kind 9 单遍实例，顶点追加进与裁剪路径共用的共享缓冲，
+// 着色器用非零环绕 + 最小距离一次性给出覆盖率 —— 同一像素只混合一次，耳切三角形之间
+// 共享边的双重抗锯齿接缝不再存在。顶点缓冲溢出的极端批次回退到逐三角形发射。
+// Fill path: the whole polygon is emitted as one kind 9 single-pass instance with its vertices appended to
+// the shared buffer that clip paths use; the shader derives coverage in one pass from nonzero winding plus
+// the minimum distance, so each pixel blends once and the double-AA seams between ear-clip triangles on
+// shared edges are gone. Batches that overflow the vertex buffer fall back to per-triangle emission.
 bool GpuDrawBatch::FillPath(const Point* points, unsigned count, CrimsonColorRGBA color, const Rect* clip) {
+    if (!points || count < 3 || count > kMaxBatchPathPoints) return acceptedAll_ = false;
+    for (unsigned i = 0; i < count; ++i)
+        if (!std::isfinite(points[i].x) || !std::isfinite(points[i].y)) return acceptedAll_ = false;
+    if (clipPathVertices_.size() + count > MaxClipPathVertices)
+        return FillPathTriangles(points, count, color, clip);
+    if (instances_.size() >= MaxInstances) return acceptedAll_ = false;
+    const std::size_t first = instances_.size();
+    const auto offset = static_cast<std::uint32_t>(clipPathVertices_.size());
+    float left = points[0].x, top = points[0].y, right = points[0].x, bottom = points[0].y;
+    for (unsigned i = 0; i < count; ++i) {
+        clipPathVertices_.push_back(points[i]);
+        left = (std::min)(left, points[i].x);
+        top = (std::min)(top, points[i].y);
+        right = (std::max)(right, points[i].x);
+        bottom = (std::max)(bottom, points[i].y);
+    }
+    Instance instance{};
+    // 包围框外扩 1 像素，给 1 像素解析抗锯齿的渐变带留出着色范围；顶点偏移与点数借 texture.xy 携带，
+    // 与 kind 7 三角形借 params.yz 存第三个顶点同一个口径（不新增实例字段）。
+    // The bounding box grows by 1 pixel so the one-pixel analytic edge has room to shade; the vertex offset
+    // and count ride in texture.xy, the same no-new-fields convention as kind 7 triangles borrowing params.yz.
+    instance.bounds[0] = left - 1.0f;
+    instance.bounds[1] = top - 1.0f;
+    instance.bounds[2] = right + 1.0f;
+    instance.bounds[3] = bottom + 1.0f;
+    instance.color[0] = color.r / 255.f;
+    instance.color[1] = color.g / 255.f;
+    instance.color[2] = color.b / 255.f;
+    instance.color[3] = color.a / 255.f;
+    instance.params[0] = 9.f;
+    instance.params[3] = float(static_cast<std::uint32_t>(blend_));
+    instance.texture[0] = float(offset);
+    instance.texture[1] = float(count);
+    instance.gradientEnabled = aliased_ ? 0x80000000u : 0u;
+    if (clip) {
+        instance.clip[0] = clip->left;
+        instance.clip[1] = clip->top;
+        instance.clip[2] = clip->right;
+        instance.clip[3] = clip->bottom;
+    }
+    instances_.push_back(instance);
+    ApplyClipState(first);
+    return true;
+}
+
+// 填充路径的旧口径：耳切三角化后逐三角形发射，自相交输入退化为扇形而不是丢弃。
+// 仅在共享顶点缓冲溢出时作为回退使用（见 FillPath）。
+// Fill path, legacy form: ear-clip triangulation emitted triangle by triangle; self-intersecting input
+// degrades to a fan instead of being dropped. Only used as the fallback when the shared vertex buffer
+// overflows (see FillPath).
+bool GpuDrawBatch::FillPathTriangles(const Point* points, unsigned count, CrimsonColorRGBA color, const Rect* clip) {
     if (!points || count < 3 || count > kMaxBatchPathPoints) return acceptedAll_ = false;
     for (unsigned i = 0; i < count; ++i)
         if (!std::isfinite(points[i].x) || !std::isfinite(points[i].y)) return acceptedAll_ = false;
@@ -1167,8 +1326,74 @@ bool GpuDrawBatch::FillPath(const Point* points, unsigned count, CrimsonColorRGB
     return true;
 }
 
+// 描边路径：整条折线发射为一个 kind 10 单遍实例，着色器取像素到各线段的最小距离减半宽，
+// 圆角连接与圆头端帽由距离场天然成立 —— 顶点处不再叠加线段胶囊与圆盘的重复混合，
+// 半透明折线上的「亮点」因此消失。顶点缓冲溢出的极端批次回退到线段+圆盘发射。
+// Stroke path: the whole polyline is emitted as one kind 10 single-pass instance; the shader takes the
+// minimum distance from the pixel to every segment minus half the width, so round joins and round caps
+// fall out of the distance field — no more repeated blending from stacked segment capsules and discs at
+// vertices, and the bright dots on semi-transparent polylines are gone. Batches that overflow the vertex
+// buffer fall back to segment+disc emission.
 bool GpuDrawBatch::StrokePath(const Point* points, unsigned count, CrimsonColorRGBA color, float stroke,
                              bool closed, const Rect* clip) {
+    if (!points || count < 2 || count > kMaxBatchPathPoints) return acceptedAll_ = false;
+    if (!std::isfinite(stroke) || stroke < 0.0f) return acceptedAll_ = false;
+    for (unsigned i = 0; i < count; ++i)
+        if (!std::isfinite(points[i].x) || !std::isfinite(points[i].y)) return acceptedAll_ = false;
+    // 0 视为 1 像素，与既有 DrawLine 与图形实例的描边约定一致。
+    // Zero becomes one pixel, matching the existing DrawLine and shape-instance stroke convention.
+    const float width = stroke > 0.0f ? stroke : 1.0f;
+    if (clipPathVertices_.size() + count > MaxClipPathVertices)
+        return StrokePathSegments(points, count, color, stroke, closed, clip);
+    if (instances_.size() >= MaxInstances) return acceptedAll_ = false;
+    const std::size_t first = instances_.size();
+    const auto offset = static_cast<std::uint32_t>(clipPathVertices_.size());
+    float left = points[0].x, top = points[0].y, right = points[0].x, bottom = points[0].y;
+    for (unsigned i = 0; i < count; ++i) {
+        clipPathVertices_.push_back(points[i]);
+        left = (std::min)(left, points[i].x);
+        top = (std::min)(top, points[i].y);
+        right = (std::max)(right, points[i].x);
+        bottom = (std::max)(bottom, points[i].y);
+    }
+    Instance instance{};
+    // 包围框按半宽 + 1 像素外扩，覆盖圆头端帽与抗锯齿渐变带；闭合标志落在 params.z，
+    // 顶点偏移与点数借 texture.xy（与 kind 9 同口径）。
+    // The bounding box grows by half the width plus 1 pixel to cover round caps and the AA ramp; the closed
+    // flag rides in params.z and the vertex offset/count in texture.xy (same convention as kind 9).
+    const float pad = width * 0.5f + 1.0f;
+    instance.bounds[0] = left - pad;
+    instance.bounds[1] = top - pad;
+    instance.bounds[2] = right + pad;
+    instance.bounds[3] = bottom + pad;
+    instance.color[0] = color.r / 255.f;
+    instance.color[1] = color.g / 255.f;
+    instance.color[2] = color.b / 255.f;
+    instance.color[3] = color.a / 255.f;
+    instance.params[0] = 10.f;
+    instance.params[1] = width;
+    instance.params[2] = closed ? 1.f : 0.f;
+    instance.params[3] = float(static_cast<std::uint32_t>(blend_));
+    instance.texture[0] = float(offset);
+    instance.texture[1] = float(count);
+    instance.gradientEnabled = aliased_ ? 0x80000000u : 0u;
+    if (clip) {
+        instance.clip[0] = clip->left;
+        instance.clip[1] = clip->top;
+        instance.clip[2] = clip->right;
+        instance.clip[3] = clip->bottom;
+    }
+    instances_.push_back(instance);
+    ApplyClipState(first);
+    return true;
+}
+
+// 描边路径的旧口径：每条边一个线段实例（kind 2），每个顶点一个圆形连接或端帽（kind 1）。
+// 仅在共享顶点缓冲溢出时作为回退使用（见 StrokePath）。
+// Stroke path, legacy form: one segment instance per edge (kind 2) and one round join or cap per vertex
+// (kind 1). Only used as the fallback when the shared vertex buffer overflows (see StrokePath).
+bool GpuDrawBatch::StrokePathSegments(const Point* points, unsigned count, CrimsonColorRGBA color, float stroke,
+                                     bool closed, const Rect* clip) {
     if (!points || count < 2 || count > kMaxBatchPathPoints) return acceptedAll_ = false;
     if (!std::isfinite(stroke) || stroke < 0.0f) return acceptedAll_ = false;
     for (unsigned i = 0; i < count; ++i)
@@ -1211,6 +1436,85 @@ void GpuDrawBatch::PutGlyph(const Region& region, const GlyphMask& mask) {
             std::memset(row + x * 4, alpha, 4);
         }
     }
+}
+
+bool GpuDrawBatch::DecorateGlyphMask(GlyphMask& mask, float scale, unsigned variant) {
+    // 阴影核的采样间距是 1 个逻辑像素（CSS text-shadow 第三个长度），按设备像素缩放即 scale；
+    // 留边取 ceil(scale)+1，多出的 1px 承接双线性采样。描边膨胀半径固定为 1 个设备像素——
+    // 输入已按目标分辨率栅格化，UI 缩放不再放大描边半径，留边 2px 与旧 Direct2D 路径一致。
+    // The shadow kernel's sampling distance is one logical pixel (the third text-shadow length), which is scale
+    // device pixels; the margin is ceil(scale)+1, the extra pixel accommodating bilinear sampling. The stroke
+    // dilation radius is fixed at one device pixel — the input is already rasterized at target resolution, so UI
+    // scaling does not enlarge it again; the 2px margin matches the old Direct2D path.
+    const unsigned pad = variant == kGlyphShadowBlur
+        ? static_cast<unsigned>(std::ceil(scale)) + 1u
+        : 2u;
+    const unsigned width = mask.width + 2 * pad;
+    const unsigned height = mask.height + 2 * pad;
+    std::vector<std::uint8_t> padded(static_cast<size_t>(width) * height, 0);
+    for (unsigned y = 0; y < mask.height; ++y)
+        std::memcpy(padded.data() + static_cast<size_t>(y + pad) * width + pad,
+                    mask.coverage.data() + static_cast<size_t>(y) * mask.width, mask.width);
+    std::vector<std::uint8_t> filtered;
+    // [GameDXIL] font.dxil.txt:1570-1632 九点 [1,2,1]x[1,2,1]/16 阴影核；font.dxil.txt:747-825 九邻域最大覆盖率描边核。
+    // [GameDXIL] font.dxil.txt:1570-1632 nine-tap [1,2,1]x[1,2,1]/16 shadow kernel; font.dxil.txt:747-825
+    // nine-neighbour max-coverage stroke kernel.
+    const bool ok = variant == kGlyphShadowBlur
+        ? cmm::ui::FilterGameTextShadowCoverage(padded, width, height, scale, scale, filtered)
+        : cmm::ui::DilateGameTextStrokeCoverage(padded, width, height, filtered);
+    if (!ok) return false;
+    mask.width = width;
+    mask.height = height;
+    mask.left -= static_cast<int>(pad);
+    mask.top -= static_cast<int>(pad);
+    mask.coverage = std::move(filtered);
+    return true;
+}
+
+bool GpuDrawBatch::GlyphFor(NativeFont* face, std::uint32_t index, float size, float scale,
+                            unsigned variant, const CachedGlyph*& out, bool& hardFallback) {
+    out = nullptr;
+    hardFallback = false;
+    const std::uint32_t size64 = static_cast<std::uint32_t>(std::lround(size * 64.f));
+    const GlyphKey key{face->CacheId(), size64, index, variant};
+    if (const auto found = glyphs_.find(key); found != glyphs_.end()) {
+        out = &found->second;
+        hardFallback = found->second.hardFallback;
+        return true;
+    }
+    GlyphMask mask;
+    if (!face->Rasterize(index, size, mask)) return false;
+    if (!mask.width || !mask.height) return true;
+    bool decorated = false;
+    bool fellBack = false;
+    if (variant != kGlyphPlain) {
+        GlyphMask filtered = mask;
+        if (DecorateGlyphMask(filtered, scale, variant)) {
+            mask = std::move(filtered);
+            decorated = true;
+        } else {
+            // 装饰核失败：mask 仍是原生覆盖率，回退后由调用方按硬偏移阴影/四向描边绘制。
+            // Kernel failed: mask is still the native coverage; the caller draws a hard-offset shadow or
+            // four-way stroke copy instead.
+            fellBack = true;
+        }
+    }
+    Region region{};
+    if (!Allocate(mask.width, mask.height, region)) {
+        // 加边变体放不进图集时回退原生字形；原生字形都放不下则与旧口径一致地失败。
+        // Fall back to the native glyph when the padded variant does not fit the atlas; fail as before when even
+        // the native glyph does not fit.
+        if (!decorated) return false;
+        mask = GlyphMask{};
+        if (!face->Rasterize(index, size, mask)) return false;
+        if (!mask.width || !mask.height) return true;
+        if (!Allocate(mask.width, mask.height, region)) return false;
+        fellBack = true;
+    }
+    hardFallback = fellBack;
+    PutGlyph(region, mask);
+    out = &glyphs_.emplace(key, CachedGlyph{region, mask.left, mask.top, hardFallback}).first->second;
+    return true;
 }
 
 bool GpuDrawBatch::AddText(const CrimsonDrawCommand& command) {
@@ -1295,6 +1599,7 @@ bool GpuDrawBatch::TextLine(std::string_view text, const CrimsonDrawCommand& com
 // 变换改写几何本身。规则与绘制目标 Surface::Emit/EmitRotated 的口径对齐：
 //  - 纯平移：直接平移几何，不换实例类型，因此未旋转的菜单记录的实例与今天逐字节相同；
 //  - 三角形（kind 7/8）：三个顶点逐个变换；线段（kind 2）：两个端点逐个变换，线宽保持，与 DrawLine 一致；
+//  - 单遍路径（kind 9/10）：共享顶点缓冲里的顶点逐个变换，包围框按变换后的顶点重算；
 //  - 位图四边形（kind 6）：原点与两条边向量一起变换，贴图跟着角点走，而不是被压成轴对齐包围框；
 //  - 旋转下的实心矩形（kind 0，无描边无圆角）：改成两个三角形，与 EmitRotated 完全相同；
 //  - 椭圆、圆角、渐变与字形图集位图在旋转下仍取四个角的包围框，与今天一致（记录为已知限制）。
@@ -1305,6 +1610,8 @@ bool GpuDrawBatch::TextLine(std::string_view text, const CrimsonDrawCommand& com
 //    instances to today;
 //  - triangles (kind 7/8): transform the three vertices; segments (kind 2): transform both endpoints and keep the
 //    width, matching DrawLine;
+//  - single-pass paths (kind 9/10): transform each vertex in the shared vertex buffer and recompute the bounding
+//    box from the transformed vertices;
 //  - bitmap quads (kind 6): transform the origin together with the two edge vectors, so the texture follows the
 //    corners instead of collapsing into an axis-aligned box;
 //  - a solid rectangle under rotation (kind 0, no stroke, no rounding): becomes two triangles, exactly as EmitRotated;
@@ -1354,6 +1661,16 @@ void GpuDrawBatch::ApplyState(std::size_t first) {
                 instance.params[1] += dx;
                 instance.params[2] += dy;
             }
+            if (kind == 9.f || kind == 10.f) {
+                // 单遍路径实例的顶点在共享缓冲里，跟着实例一起平移。
+                // A single-pass path instance keeps its vertices in the shared buffer; shift them along.
+                const auto offset = static_cast<std::uint32_t>(instance.texture[0] + 0.5f);
+                const auto vertexCount = static_cast<std::uint32_t>(instance.texture[1] + 0.5f);
+                for (std::uint32_t v = 0; v < vertexCount && offset + v < clipPathVertices_.size(); ++v) {
+                    clipPathVertices_[offset + v].x += dx;
+                    clipPathVertices_[offset + v].y += dy;
+                }
+            }
             continue;
         }
         if (kind == 7.f || kind == 8.f) {
@@ -1370,6 +1687,39 @@ void GpuDrawBatch::ApplyState(std::size_t first) {
             const Point b = transform_.Apply(instance.bounds[2], instance.bounds[3]);
             instance.bounds[0] = a.x; instance.bounds[1] = a.y;
             instance.bounds[2] = b.x; instance.bounds[3] = b.y;
+            continue;
+        }
+        if (kind == 9.f || kind == 10.f) {
+            // 单遍路径实例：共享缓冲里的顶点逐个变换，包围框按变换后的顶点重算，
+            // 外扩量与发射时一致（填充 1 像素，描边半宽 + 1 像素）。
+            // A single-pass path instance: transform each vertex in the shared buffer and recompute the
+            // bounding box from the transformed vertices, with the same outward padding as at emission
+            // (1 pixel for a fill, half width + 1 pixel for a stroke).
+            const auto offset = static_cast<std::uint32_t>(instance.texture[0] + 0.5f);
+            const auto vertexCount = static_cast<std::uint32_t>(instance.texture[1] + 0.5f);
+            float left = 0.0f, top = 0.0f, right = 0.0f, bottom = 0.0f;
+            bool any = false;
+            for (std::uint32_t v = 0; v < vertexCount && offset + v < clipPathVertices_.size(); ++v) {
+                const Point p = transform_.Apply(clipPathVertices_[offset + v].x, clipPathVertices_[offset + v].y);
+                clipPathVertices_[offset + v] = p;
+                if (!any) {
+                    left = right = p.x;
+                    top = bottom = p.y;
+                    any = true;
+                } else {
+                    left = (std::min)(left, p.x);
+                    top = (std::min)(top, p.y);
+                    right = (std::max)(right, p.x);
+                    bottom = (std::max)(bottom, p.y);
+                }
+            }
+            if (any) {
+                const float pad = (kind == 10.f ? instance.params[1] * 0.5f : 0.0f) + 1.0f;
+                instance.bounds[0] = left - pad;
+                instance.bounds[1] = top - pad;
+                instance.bounds[2] = right + pad;
+                instance.bounds[3] = bottom + pad;
+            }
             continue;
         }
         if (kind == 6.f) {
@@ -2057,6 +2407,26 @@ bool GpuDrawBatch::Gradient(float left, float top, float right, float bottom,
     return true;
 }
 
+// 当前片装不下时推进到下一片：需要时按需创建新切片——像素向量按片追加（新区域零填充）并推进内容版本，
+// 后端据此重建纹理数组并整体重传；已经登记的图像留在原切片不动，每片独立的 UV 空间因此不受影响。
+// 装包游标整组重置到新片原点。触顶（UiAtlasMaxSlices）返回假，调用方走挂起重排的旧口径。
+// Advance to the next slice when the current one is full: creates the new slice on demand — the pixel vector
+// is appended per slice (new area zero-filled) and the content revision advances so backends rebuild the
+// texture array and re-send it in full; already-registered images stay in their slices, whose independent UV
+// spaces are unaffected. The packer cursor resets as a group to the new slice's origin. Returns false at the
+// cap (UiAtlasMaxSlices), where the caller takes the pended-repack path.
+bool GpuDrawBatch::AdvanceUiSlice() {
+    if (uiCurrentSlice_ + 1 >= UiAtlasMaxSlices) return false;
+    ++uiCurrentSlice_;
+    if (uiCurrentSlice_ >= uiSliceCount_) {
+        uiAtlas_.resize(size_t(uiCurrentSlice_ + 1) * kUiSliceBytes);
+        uiSliceCount_ = uiCurrentSlice_ + 1;
+        ++uiRevision_;
+    }
+    uiX_ = uiY_ = uiRowHeight_ = 0;
+    return true;
+}
+
 bool GpuDrawBatch::AddUiBitmap(std::uint64_t id, const std::uint8_t* pixels, unsigned width, unsigned height,
                                unsigned stride, std::uint64_t revision) {
     if (!id || !pixels || !width || !height || width > UiAtlasWidth || height > UiAtlasHeight) return false;
@@ -2067,31 +2437,41 @@ bool GpuDrawBatch::AddUiBitmap(std::uint64_t id, const std::uint8_t* pixels, uns
     // Capacity measurement: every registration that reaches the allocator counts toward the demand
     // bytes (successes and failures alike), which is what atlas sizing reads.
     uiDemandBytes_ += std::uint64_t(width) * height * 4;
-    if (uiAtlas_.empty()) uiAtlas_.resize(size_t(UiAtlasWidth) * UiAtlasHeight * 4);
-    // 货架式分配：行内递增，行满换行；整张放不下时清空重排，下一帧重新登记。
-    // Shelf packing: advance within a row, wrap when full, and repack from scratch when nothing fits.
-    const auto allocate = [&](Region& region) {
+    // 首次登记创建第 0 片；之后当前片装不下时由下面的 allocate 按需追加新切片。
+    // The first registration creates slice 0; later growth is appended on demand by the allocate lambda below
+    // when the current slice no longer fits the image.
+    if (uiAtlas_.empty()) {
+        uiAtlas_.resize(kUiSliceBytes);
+        uiSliceCount_ = 1;
+        uiCurrentSlice_ = 0;
+    }
+    // 货架式分配：行内递增，行满换行；当前片纵向装不下时推进到下一片（按需创建），触顶才失败。
+    // Shelf packing: advance within a row, wrap when full; advance to the next slice (created on demand) when
+    // the image no longer fits vertically in the current slice, and fail only at the cap.
+    const auto allocate = [&](Region& region, unsigned& slice) {
         if (uiX_ + width > UiAtlasWidth) {
             uiY_ += uiRowHeight_;
             uiX_ = 0;
             uiRowHeight_ = 0;
         }
-        if (uiY_ + height > UiAtlasHeight) return false;
+        if (uiY_ + height > UiAtlasHeight && !AdvanceUiSlice()) return false;
         region = {uiX_, uiY_, width, height};
+        slice = uiCurrentSlice_;
         uiX_ += width;
         uiRowHeight_ = (std::max)(uiRowHeight_, height);
         return true;
     };
     Region region{};
-    if (!allocate(region)) {
-        // 图集满了不能中帧清空重排：本帧早先发射的四边形把 uv 烘进实例里，清空会让它们采样被清零或
-        // 重分配的空间（行背景消失、图像错位），登记表里的其他标识也会被连带驱逐。改为把重排挂起到
-        // 下一帧 Begin()，本次登记失败，调用方只跳过这一条命令。
-        // A full atlas must not be repacked mid-frame: quads emitted earlier this frame have their uv
-        // baked into the instances, and clearing would make them sample zeroed or reassigned space
-        // (vanished row backgrounds, displaced images) while evicting every other live registration.
-        // Defer the repack to the next Begin() and fail this registration so the caller skips just this
-        // command.
+    unsigned slice = 0;
+    if (!allocate(region, slice)) {
+        // 只有切片数已触顶（UiAtlasMaxSlices）仍放不下才会走到这里：图集满了不能中帧清空重排，本帧早先
+        // 发射的四边形把 uv 烘进实例里，清空会让它们采样被清零或重分配的空间（行背景消失、图像错位），登记表
+        // 里的其他标识也会被连带驱逐。改为把重排挂起到下一帧 Begin()，本次登记失败，调用方只跳过这一条命令。
+        // This path is reachable only when the slice count already hit the cap (UiAtlasMaxSlices) with no fit:
+        // a full atlas must not be repacked mid-frame, because quads emitted earlier this frame have their uv
+        // baked into the instances, and clearing would make them sample zeroed or reassigned space (vanished
+        // row backgrounds, displaced images) while evicting every other live registration. Defer the repack to
+        // the next Begin() and fail this registration so the caller skips just this command.
         uiRepackPending_ = true;
         // 日志按批次而非会话限次：每个批次第一次溢出必定可见，之后每 8 次带计数再报一次，
         // 计数本身始终通过 UiFullCount() 可查。
@@ -2101,20 +2481,23 @@ bool GpuDrawBatch::AddUiBitmap(std::uint64_t id, const std::uint8_t* pixels, uns
         ++uiFullCount_;
         if (!uiFullLogged_ || (uiFullCount_ % 8) == 0) {
             uiFullLogged_ = true;
-            cmm::LogError("Crimson Mod Menu: the resident image atlas is full on this batch; the "
-                          "repack was deferred to the next frame boundary and images that did not "
-                          "fit were skipped (failures on this batch: %u, demand %.2f MB, peak rows "
-                          "%u of %u, atlas %ux%u).", uiFullCount_,
+            cmm::LogError("Crimson Mod Menu: the resident image atlas reached its slice cap on this batch; "
+                          "the repack was deferred to the next frame boundary and images that did not fit were "
+                          "skipped (failures on this batch: %u, demand %.2f MB, peak rows %u of %u, atlas "
+                          "%ux%u in %u slices).", uiFullCount_,
                           double(uiDemandBytes_) / (1024.0 * 1024.0), uiPeakRows_, UiAtlasHeight,
-                          UiAtlasWidth, UiAtlasHeight);
+                          UiAtlasWidth, UiAtlasHeight, uiSliceCount_);
         }
         return false;
     }
     uiPeakRows_ = (std::max)(uiPeakRows_, uiY_ + uiRowHeight_);
+    // 像素写进所在切片的片内偏移：切片在向量中首尾相接，每片 kUiSliceBytes 字节。
+    // Pixels are written at the slice's offset: slices sit back to back in the vector, kUiSliceBytes each.
+    std::uint8_t* const sliceData = uiAtlas_.data() + size_t(slice) * kUiSliceBytes;
     for (unsigned y = 0; y < height; ++y)
-        std::memcpy(uiAtlas_.data() + (size_t(region.y + y) * UiAtlasWidth + region.x) * 4,
+        std::memcpy(sliceData + (size_t(region.y + y) * UiAtlasWidth + region.x) * 4,
                     pixels + size_t(y) * stride, size_t(width) * 4);
-    images_[id] = CachedImage{region, revision};
+    images_[id] = CachedImage{region, slice, revision};
     ++uiRevision_;
     return true;
 }
@@ -2122,6 +2505,9 @@ bool GpuDrawBatch::AddUiBitmap(std::uint64_t id, const std::uint8_t* pixels, uns
 void GpuDrawBatch::SetUiTexture(Instance& instance, const Region& region, const Rect& source) {
     const float x = float(region.x), y = float(region.y);
     const float w = float(region.width), h = float(region.height);
+    // UV 在切片内归一化：每片独立的 0..1 空间，除数就是切片尺寸常量，加片不改变任何已有 UV。
+    // UVs normalize inside the slice: every slice owns an independent 0..1 space, so the divisors are the
+    // slice dimension constants and adding slices never changes any existing UV.
     auto& uv = instance.texture;
     uv[0] = (x + (std::max)(0.f, source.left)) / UiAtlasWidth;
     uv[1] = (y + (std::max)(0.f, source.top)) / UiAtlasHeight;
@@ -2153,6 +2539,9 @@ bool GpuDrawBatch::UiQuad(std::uint64_t id, float left, float top, float right, 
         {clip.left, clip.top, clip.right, clip.bottom},
         {}};
     SetUiTexture(instance, found->second.region, source);
+    // 位图实例指向所在切片：着色器按 float3(uv, slice) 采样图集数组。
+    // The bitmap instance points at its slice: the shader samples the atlas array as float3(uv, slice).
+    instance.sliceIndex = found->second.slice;
     // 混合模式随实例携带，落在参数块唯一空闲的第四个 float 上，实例布局不变。
     // The blend mode rides with the instance in the parameter block's only unused fourth float, so the layout
     // does not change.
@@ -2201,6 +2590,9 @@ bool GpuDrawBatch::UiQuadCorners(std::uint64_t id, const Point& topLeft, const P
         {clip.left, clip.top, clip.right, clip.bottom},
         {ux, uy, vx, vy}};
     SetUiTexture(instance, found->second.region, source);
+    // 位图实例指向所在切片：着色器按 float3(uv, slice) 采样图集数组。
+    // The bitmap instance points at its slice: the shader samples the atlas array as float3(uv, slice).
+    instance.sliceIndex = found->second.slice;
     // 混合模式随实例携带，落在参数块唯一空闲的第四个 float 上，实例布局不变。
     // The blend mode rides with the instance in the parameter block's only unused fourth float, so the layout
     // does not change.
@@ -2215,7 +2607,7 @@ bool GpuDrawBatch::UiQuadCorners(std::uint64_t id, const Point& topLeft, const P
 
 bool GpuDrawBatch::AddLayout(const TextLayout& layout, float originX, float originY, float scale,
                              CrimsonColorRGBA color, const Rect& clip, int decoration,
-                             const FontStack* layoutFonts) {
+                             const FontStack* layoutFonts, float strokeAlpha) {
     // Glyph indices are local to the faces that shaped this layout.
     const auto* faces = layoutFonts ? layoutFonts : fonts_;
     if (!faces || !layout.Valid()) return false;
@@ -2223,42 +2615,42 @@ bool GpuDrawBatch::AddLayout(const TextLayout& layout, float originX, float orig
     const float size = layout.Size() * scale;
     if (!std::isfinite(size) || size < 1.f || size > 512.f) return false;
     const std::size_t first = instances_.size();
-    // 阴影与描边复用同一份排版，只改变偏移与颜色；描边按四向平移叠加。
-    // Shadow and stroke reuse one layout and only change the offset and colour; the stroke layers four shifted copies.
-    static constexpr float kShadow[1][2] = {{2.0f, 2.0f}};
-    static constexpr float kStroke[4][2] = {{-1.0f, 0.0f}, {1.0f, 0.0f}, {0.0f, -1.0f}, {0.0f, 1.0f}};
     CrimsonDrawCommand clipCommand{};
     clipCommand.left = clip.left;
     clipCommand.top = clip.top;
     clipCommand.right = clip.right;
     clipCommand.bottom = clip.bottom;
 
-    const auto emit = [&](float offsetX, float offsetY, CrimsonColorRGBA tint) {
+    // 阴影与描边复用同一份排版，只改变核变体、偏移与颜色：阴影走九点模糊核，描边走九邻域膨胀核。
+    // Shadow and stroke reuse one layout and only change the kernel variant, offset and colour: the shadow takes
+    // the nine-tap blur kernel, the stroke the nine-neighbour dilation kernel.
+    const auto emit = [&](float offsetX, float offsetY, CrimsonColorRGBA tint, unsigned variant) {
         for (const auto& line : layout.Lines()) {
             const float baseline = originY + (line.top + line.baseline) * scale + offsetY;
             for (const auto& placed : line.glyphs) {
                 NativeFont* face = faces->Font(placed.font);
                 if (!face) continue;
-                const GlyphKey key{face->CacheId(), static_cast<std::uint32_t>(std::lround(size * 64.f)), placed.index};
-                auto entry = glyphs_.find(key);
-                if (entry == glyphs_.end()) {
-                    GlyphMask mask;
-                    if (!face->Rasterize(placed.index, size, mask)) return false;
-                    if (!mask.width || !mask.height) continue;
-                    Region region{};
-                    if (!Allocate(mask.width, mask.height, region)) return false;
-                    PutGlyph(region, mask);
-                    entry = glyphs_.emplace(key, CachedGlyph{region, mask.left, mask.top}).first;
+                const CachedGlyph* cached = nullptr;
+                bool hardFallback = false;
+                if (!GlyphFor(face, placed.index, size, scale, variant, cached, hardFallback)) return false;
+                if (!cached) continue;
+                const auto& region = cached->region;
+                // 装饰核不可用时的旧口径回退：阴影画硬偏移实心字，描边画四向 ±1 拷贝。
+                // Legacy fallback when the decoration kernel is unavailable: a solid hard-offset glyph for the
+                // shadow, four +/-1px copies for the stroke.
+                static constexpr float kHardStroke[4][2] = {{-1.0f, 0.0f}, {1.0f, 0.0f}, {0.0f, -1.0f}, {0.0f, 1.0f}};
+                const unsigned copies = hardFallback && variant == kGlyphStrokeDilate ? 4u : 1u;
+                for (unsigned copy = 0; copy < copies; ++copy) {
+                    const float extraX = copies == 4u ? kHardStroke[copy][0] : 0.0f;
+                    const float extraY = copies == 4u ? kHardStroke[copy][1] : 0.0f;
+                    const float glyphX = originX + (line.x + placed.x) * scale + float(cached->left) + offsetX + extraX;
+                    const float glyphY = baseline + placed.y - float(cached->top) + extraY;
+                    if (glyphX >= clip.right || glyphY >= clip.bottom ||
+                        glyphX + float(region.width) <= clip.left || glyphY + float(region.height) <= clip.top) continue;
+                    if (instances_.size() >= MaxInstances) return false;
+                    Quad(glyphX, glyphY, glyphX + float(region.width), glyphY + float(region.height),
+                         tint, 4, 0, 0, &region, &clipCommand);
                 }
-                const auto& cached = entry->second;
-                const auto& region = cached.region;
-                const float glyphX = originX + (line.x + placed.x) * scale + float(cached.left) + offsetX;
-                const float glyphY = baseline + placed.y - float(cached.top);
-                if (glyphX >= clip.right || glyphY >= clip.bottom ||
-                    glyphX + float(region.width) <= clip.left || glyphY + float(region.height) <= clip.top) continue;
-                if (instances_.size() >= MaxInstances) return false;
-                Quad(glyphX, glyphY, glyphX + float(region.width), glyphY + float(region.height),
-                     tint, 4, 0, 0, &region, &clipCommand);
             }
         }
         return true;
@@ -2272,15 +2664,24 @@ bool GpuDrawBatch::AddLayout(const TextLayout& layout, float originX, float orig
     // The shadow emits for bit 1 (shadow plus body) or bit 4 (shadow only). Gating on bit 1 alone made
     // decoration 4 emit nothing before the early return, silently dropping the caller's whole shadow layer;
     // bit 4 combined with bit 1 (5) behaves exactly like bit 4 alone, still shadow only.
-    if ((decoration & 5) && !emit(kShadow[0][0], kShadow[0][1], shadow)) return false;
+    // [GameCSS] cdcommon_font.css:6 text-shadow: 2px 2px 1px #181818：偏移 2 个逻辑像素、模糊采样间距 1 个
+    // 逻辑像素，按设备像素缩放；[GameDXIL] font.dxil.txt:1570-1632 的九点核在 GlyphFor 内逐字形执行。
+    // [GameCSS] cdcommon_font.css:6 text-shadow: 2px 2px 1px #181818: a 2-logical-pixel offset and a
+    // 1-logical-pixel blur sampling distance, both scaled to device pixels; the nine-tap kernel of
+    // [GameDXIL] font.dxil.txt:1570-1632 runs per glyph inside GlyphFor.
+    if ((decoration & 5) && !emit(2.0f * scale, 2.0f * scale, shadow, kGlyphShadowBlur)) return false;
     if (decoration & 4) { ApplyClipState(first); return true; }
-    if (decoration & 2) {
-        const CrimsonColorRGBA stroke{0, 0, 0, std::uint8_t(102)};
-        for (const auto& offset : kStroke) {
-            if (!emit(offset[0], offset[1], stroke)) return false;
-        }
+    // [GameCSS] templatecommon.css:366 的 1px 描边：[GameDXIL] font.dxil.txt:747-825 的九邻域最大覆盖率膨胀核，
+    // 半径固定 1 个设备像素、不平移；strokeAlpha 可配置，0 表示不描边。
+    // [GameCSS] templatecommon.css:366 1px stroke: the nine-neighbour max-coverage dilation kernel of
+    // [GameDXIL] font.dxil.txt:747-825, a fixed one-device-pixel radius without translation; strokeAlpha is
+    // configurable and 0 disables the stroke.
+    if ((decoration & 2) && std::isfinite(strokeAlpha) && strokeAlpha > 0.0f) {
+        const auto alpha = static_cast<std::uint8_t>(std::clamp(std::lround(strokeAlpha * 255.0f), 0L, 255L));
+        const CrimsonColorRGBA stroke{0, 0, 0, alpha};
+        if (!emit(0.0f, 0.0f, stroke, kGlyphStrokeDilate)) return false;
     }
-    if (!emit(0.0f, 0.0f, color)) return false;
+    if (!emit(0.0f, 0.0f, color, kGlyphPlain)) return false;
     ApplyClipState(first);
     return true;
 }
@@ -2426,18 +2827,40 @@ bool GpuDraw11::EnsureAtlas() {
     return true;
 }
 
-bool GpuDraw11::EnsureUiAtlas() {
-    if (uiAtlasSrv_) return true;
+bool GpuDraw11::EnsureUiAtlas(unsigned slices) {
+    // 空批次也保证至少 1 片：采样槽 t5 始终绑定有效的数组视图。
+    // Even an empty batch guarantees at least 1 slice, so sample slot t5 always binds a valid array view.
+    const unsigned arraySlices = slices ? slices : 1;
+    if (uiAtlasSrv_) {
+        D3D11_TEXTURE2D_DESC existing{};
+        uiAtlas_->GetDesc(&existing);
+        if (existing.ArraySize == arraySlices) return true;
+        // 加片让切片数变大：重建纹理数组与视图。D3D11 运行时会为仍在飞的提交保留旧资源引用，这里直接
+        // 释放旧纹理是安全的；内容版本已随加片推进，随后逐片整体重传。
+        // Adding slices raised the slice count: rebuild the texture array and view. The D3D11 runtime keeps
+        // references for submissions still in flight, so releasing the old texture here is safe; the content
+        // revision already advanced with the growth, so every slice is re-sent right after.
+        uiAtlasSrv_.Reset();
+        uiAtlas_.Reset();
+    }
     D3D11_TEXTURE2D_DESC desc{};
     desc.Width = GpuDrawBatch::UiAtlasWidth;
     desc.Height = GpuDrawBatch::UiAtlasHeight;
-    desc.MipLevels = desc.ArraySize = 1;
+    desc.MipLevels = 1;
+    desc.ArraySize = arraySlices;
     desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
     desc.SampleDesc.Count = 1;
     desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
     ComPtr<ID3D11Texture2D> atlas;
-    if (FAILED(device_->CreateTexture2D(&desc, nullptr, &atlas)) ||
-        FAILED(device_->CreateShaderResourceView(atlas.Get(), nullptr, &uiAtlasSrv_))) return false;
+    if (FAILED(device_->CreateTexture2D(&desc, nullptr, &atlas))) return false;
+    D3D11_SHADER_RESOURCE_VIEW_DESC view{};
+    view.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    view.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DARRAY;
+    view.Texture2DArray.MostDetailedMip = 0;
+    view.Texture2DArray.MipLevels = 1;
+    view.Texture2DArray.FirstArraySlice = 0;
+    view.Texture2DArray.ArraySize = arraySlices;
+    if (FAILED(device_->CreateShaderResourceView(atlas.Get(), &view, &uiAtlasSrv_))) return false;
     uiAtlas_ = std::move(atlas);
     return true;
 }
@@ -2808,10 +3231,13 @@ bool GpuDraw11::Record(ID3D11DeviceContext* context, ID3D11RenderTargetView* tar
         context->Unmap(clipPathVertices_.Get(), 0);
     }
     if (useAtlas && !EnsureAtlas()) return false;
-    // 界面图集常驻：纹理按需创建，内容仅在版本变化时整体重传。
-    // The UI atlas is resident: the texture is created on demand and content is re-sent only on a revision change.
+    // 界面图集纹理数组常驻：纹理按需创建（空批次也保证 1 片，使 t5 采样槽始终有效），内容仅在版本变化时
+    // 逐片整体重传。
+    // The UI atlas texture array is resident: the texture is created on demand (an empty batch still gets
+    // 1 slice so the t5 sample slot always stays valid), and content is re-sent slice by slice only on a
+    // revision change.
     const bool useUiAtlas = !batch.UiAtlas().empty();
-    if (useUiAtlas && !EnsureUiAtlas()) return false;
+    if (!EnsureUiAtlas(batch.UiAtlasSlices())) return false;
     const auto& operations = batch.LayerOperations();
     D3D11_RENDER_TARGET_VIEW_DESC targetView{};
     target->GetDesc(&targetView);
@@ -2910,9 +3336,14 @@ bool GpuDraw11::Record(ID3D11DeviceContext* context, ID3D11RenderTargetView* tar
         uploadedGlyphRows_ = glyphRows;
     }
     if (useUiAtlas && uploadedUiRevision_ != batch.UiRevision()) {
-        // 整张界面图集一次上传，行距固定为图集宽度乘四字节。
-        // Upload the whole UI atlas at once with a fixed row pitch of width times four bytes.
-        context->UpdateSubresource(uiAtlas_.Get(), 0, nullptr, batch.UiAtlas().data(), kUiAtlasPitch, 0);
+        // 纹理数组按切片逐片上传：每片 2048x2048，行距固定为切片宽度乘四字节，片内偏移按 kUiSliceBytes 推进。
+        // The texture array is uploaded slice by slice: each slice is 2048x2048 with a fixed row pitch of
+        // slice width times four bytes, advancing by kUiSliceBytes per slice.
+        const unsigned slices = batch.UiAtlasSlices();
+        for (unsigned slice = 0; slice < slices; ++slice)
+            context->UpdateSubresource(uiAtlas_.Get(), slice, nullptr,
+                                       batch.UiAtlas().data() + size_t(slice) * kUiSliceBytes,
+                                       kUiAtlasPitch, 0);
         uploadedUiRevision_ = batch.UiRevision();
     }
     const float constants[]{float(width), float(height), sdrWhiteNits, 0.f};
@@ -2920,7 +3351,6 @@ bool GpuDraw11::Record(ID3D11DeviceContext* context, ID3D11RenderTargetView* tar
     auto* constantsBuffer = constants_.Get();
     auto* instances = instancesSrv_.Get();
     auto* sampler = sampler_.Get();
-    auto* uiAtlas = uiAtlasSrv_.Get();
     const D3D11_VIEWPORT viewport{0, 0, float(width), float(height), 0, 1};
     context->RSSetViewports(1, &viewport);
     context->RSSetState(raster_.Get());
@@ -2951,8 +3381,14 @@ bool GpuDraw11::Record(ID3D11DeviceContext* context, ID3D11RenderTargetView* tar
         context->PSSetConstantBuffers(0, 1, &constantsBuffer);
         context->PSSetSamplers(0, 1, &sampler);
         context->OMSetRenderTargets(1, &destination, nullptr);
+        // 槽位 0..5 依次为 t0实例、t1字形图集、t2每范围二维表面、t3裁剪描述符、t4裁剪路径、t5界面图集数组；
+        // t5 的数组视图整个 Record 恒定，随每段绘制一起重新绑定，滤镜通行后也不会丢。
+        // Slots 0..5 are t0 instances, t1 glyph atlas, t2 per-range 2D surface, t3 clip descriptors, t4 clip
+        // path, t5 UI atlas array; the t5 array view is constant for the whole Record and is re-bound with
+        // every draw range, so filter passes cannot drop it.
         ID3D11ShaderResourceView* drawResources[]{nullptr, atlasSrv_.Get(), texture,
-                                                 clipDescriptorsSrv_.Get(), clipPathVerticesSrv_.Get()};
+                                                 clipDescriptorsSrv_.Get(), clipPathVerticesSrv_.Get(),
+                                                 uiAtlasSrv_.Get()};
         while (first < last) {
             const unsigned mode = static_cast<unsigned>(geometry[first].params[3]);
             unsigned count = 1;
@@ -2984,7 +3420,7 @@ bool GpuDraw11::Record(ID3D11DeviceContext* context, ID3D11RenderTargetView* tar
             }
             context->VSSetShaderResources(0, 1, &localInstances);
             drawResources[0] = localInstances;
-            context->PSSetShaderResources(0, 5, drawResources);
+            context->PSSetShaderResources(0, 6, drawResources);
             context->OMSetBlendState(blends_[mode < kBlendModeCount ? mode : 0].Get(), nullptr, UINT_MAX);
             context->DrawInstanced(6, count, 0, 0);
             first += count;
@@ -3011,7 +3447,7 @@ bool GpuDraw11::Record(ID3D11DeviceContext* context, ID3D11RenderTargetView* tar
                 // A sampling command emitted its instance in place at record time: flush the preceding content
                 // against the UI atlas, then draw this one instance with the named surface bound.
                 if (!drawRange(cursor, operation.instanceIndex, destination,
-                               useUiAtlas ? uiAtlasSrv_.Get() : nullptr)) return false;
+                               nullptr)) return false;
                 if (operation.surfaceName == kSurfaceBackground) {
                     // 只读的 "@background" 采样本帧的游戏帧副本：副本纹理在本次 Record 里不作为渲染目标
                     // 绑定，不存在反馈环；副本取不到（本帧没有拷贝、格式不符或视图创建失败）时按既有
@@ -3043,7 +3479,7 @@ bool GpuDraw11::Record(ID3D11DeviceContext* context, ID3D11RenderTargetView* tar
             if (operation.kind == CRIMSON_DRAW_OFFSCREEN_BEGIN) {
                 if (operation.endOperationIndex >= opLast || operation.endOperationIndex <= op) return false;
                 if (!drawRange(cursor, operation.instanceIndex, destination,
-                               useUiAtlas ? uiAtlasSrv_.Get() : nullptr)) return false;
+                               nullptr)) return false;
                 const auto found = surfaceTargets_.find(operation.surfaceName);
                 if (found == surfaceTargets_.end()) {
                     // 取不到表面时按图层退化同口径：内容直接画进父目标，只报一次原因。前缀内容已经在
@@ -3053,7 +3489,7 @@ bool GpuDraw11::Record(ID3D11DeviceContext* context, ID3D11RenderTargetView* tar
                     // resumes at the scope start to avoid drawing it twice.
                     LogLayerDegrade(LayerDegrade::SurfaceTarget);
                     if (!drawRange(operation.instanceIndex, operation.endInstanceIndex, destination,
-                                   useUiAtlas ? uiAtlasSrv_.Get() : nullptr)) return false;
+                                   nullptr)) return false;
                     cursor = operation.endInstanceIndex;
                     op = operation.endOperationIndex + 1;
                     continue;
@@ -3087,7 +3523,7 @@ bool GpuDraw11::Record(ID3D11DeviceContext* context, ID3D11RenderTargetView* tar
             const auto& layer = operation;
             if (layer.kind != CRIMSON_DRAW_LAYER_BEGIN || layer.endOperationIndex >= opLast ||
                 layer.endOperationIndex <= op) return false;
-            if (!drawRange(cursor, layer.instanceIndex, destination, useUiAtlas ? uiAtlasSrv_.Get() : nullptr)) return false;
+            if (!drawRange(cursor, layer.instanceIndex, destination, nullptr)) return false;
             if (layer.filtersRejected)
                 LogLayerDegrade(layer.filtersMalformed ? LayerDegrade::FilterDecl
                                                        : LayerDegrade::FilterChain);
@@ -3111,7 +3547,7 @@ bool GpuDraw11::Record(ID3D11DeviceContext* context, ID3D11RenderTargetView* tar
                                                                  : LayerDegrade::LayerTarget);
                 if (!layer.skipWhenUnsupported &&
                     !drawRange(cursor, layer.endInstanceIndex, destination,
-                               useUiAtlas ? uiAtlasSrv_.Get() : nullptr)) return false;
+                               nullptr)) return false;
                 cursor = layer.endInstanceIndex;
                 op = layer.endOperationIndex + 1;
                 continue;
@@ -3146,14 +3582,14 @@ bool GpuDraw11::Record(ID3D11DeviceContext* context, ID3D11RenderTargetView* tar
             cursor = layer.endInstanceIndex;
             op = layer.endOperationIndex + 1;
         }
-        if (!drawRange(cursor, instanceLast, destination, useUiAtlas ? uiAtlasSrv_.Get() : nullptr)) return false;
+        if (!drawRange(cursor, instanceLast, destination, nullptr)) return false;
         return true;
     };
     if (!renderSegment(0, static_cast<unsigned>(operations.size()), 0,
                        static_cast<unsigned>(batch.Instances().size()), target, 0, std::string())) return false;
-    ID3D11ShaderResourceView* empty[5]{};
+    ID3D11ShaderResourceView* empty[6]{};
     context->VSSetShaderResources(0, 1, empty);
-    context->PSSetShaderResources(0, 5, empty);
+    context->PSSetShaderResources(0, 6, empty);
     return true;
 }
 
@@ -3172,13 +3608,22 @@ bool GpuDraw12::Initialize(ID3D12Device* device, DXGI_FORMAT format, unsigned sl
     ComPtr<ID3DBlob> vs, ps, signature;
     if (!DrawShaders(vs, ps)) return InitFailed("DrawShaders", E_FAIL);
     D3D12_DESCRIPTOR_RANGE range{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 1, 0, 0};
-    // 第四个根参数暴露 t2，让像素着色器采样常驻界面图集。
-    // The fourth root parameter exposes t2 so the pixel shader can sample the resident UI atlas.
+    // 第四个根参数暴露 t2：每绘制范围绑定的二维纹理——命名离屏表面、图层合成目标与游戏帧副本
+    // （kind 6 哨兵实例采样它）；常规范围不采样 t2，绑定回退描述符即可。
+    // The fourth root parameter exposes t2: the per-draw-range 2D texture — named offscreen surfaces, layer
+    // composite targets and the game-frame copy (sampled by kind 6 sentinel instances); regular ranges sample
+    // no t2 and bind the fallback descriptor.
     D3D12_DESCRIPTOR_RANGE uiRange{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 2, 0, 0};
     // 裁剪描述符表覆盖 t3 与 t4 两个寄存器，与 EnsureFrame 每槽写入的两个描述符一一对应。
     // The clip descriptor table spans t3 and t4, matching the two descriptors EnsureFrame writes per slot.
     D3D12_DESCRIPTOR_RANGE clipRange{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 2, 3, 0, 0};
-    D3D12_ROOT_PARAMETER params[5]{};
+    // 第六个根参数暴露 t5：界面图集纹理数组。描述符按帧槽隔离（UiAtlasSrvIndex），整个 Record 期间恒定绑定，
+    // 加片重建数组时各槽在自己围栏等待后的 Record 里渐进切换。
+    // The sixth root parameter exposes t5: the UI atlas texture array. Its descriptor is isolated per frame
+    // slot (UiAtlasSrvIndex) and bound constantly for the whole Record; when adding slices rebuilds the array,
+    // slots switch over one by one inside their post-fence Record.
+    D3D12_DESCRIPTOR_RANGE uiArrayRange{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 5, 0, 0};
+    D3D12_ROOT_PARAMETER params[6]{};
     params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
     params[0].Descriptor = {0, 0};
     params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
@@ -3192,6 +3637,9 @@ bool GpuDraw12::Initialize(ID3D12Device* device, DXGI_FORMAT format, unsigned sl
     params[4].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
     params[4].DescriptorTable = {1, &clipRange};
     params[4].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+    params[5].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    params[5].DescriptorTable = {1, &uiArrayRange};
+    params[5].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
     D3D12_STATIC_SAMPLER_DESC sampler{};
     //寄存器必须显式写成 s0：留空虽也落在 0，但与滤镜签名里那个曾让序列化失败的遗漏同类。
     // The register is written explicitly as s0: leaving it unset also lands on 0, but it is the same class of
@@ -3203,7 +3651,7 @@ bool GpuDraw12::Initialize(ID3D12Device* device, DXGI_FORMAT format, unsigned sl
     sampler.ComparisonFunc = D3D12_COMPARISON_FUNC_ALWAYS;
     sampler.MaxLOD = D3D12_FLOAT32_MAX;
     sampler.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
-    const D3D12_ROOT_SIGNATURE_DESC rootDesc{5, params, 1, &sampler, D3D12_ROOT_SIGNATURE_FLAG_NONE};
+    const D3D12_ROOT_SIGNATURE_DESC rootDesc{6, params, 1, &sampler, D3D12_ROOT_SIGNATURE_FLAG_NONE};
     const HRESULT rootSerializeHr = D3D12SerializeRootSignature(&rootDesc, D3D_ROOT_SIGNATURE_VERSION_1,
                                                                 &signature, nullptr);
     if (FAILED(rootSerializeHr))
@@ -3342,14 +3790,19 @@ bool GpuDraw12::Initialize(ID3D12Device* device, DXGI_FORMAT format, unsigned sl
     }
     // 图层资源视图按帧槽与嵌套深度隔离，避免在仍被 GPU 使用的帧槽之间覆盖描述符；命名离屏表面的描述符
     // 排在全部层表面与滤镜暂存之后，既有下标因此不变。最后每帧槽一份游戏帧副本 SRV，供只读的
-    // "@background" 采样绑定（副本只读，不占 RTV 槽位）。
+    // "@background" 采样绑定（副本只读，不占 RTV 槽位）。界面图集 SRV 同样按帧槽隔离、排在最后：动态扩页
+    // 会重建共用纹理，共用一个描述符会让仍在飞的帧读到写了一半的描述符，每槽一份则各槽只在自己的
+    // 围栏等待之后改写自己的那份。
     // Layer resource views are isolated by frame slot and nesting depth so descriptors are not overwritten while
     // a slot is in flight; the named offscreen surface descriptors sit after all layer surfaces and filter
-    // scratch, so existing indices are unchanged. One game-frame copy SRV per frame slot comes last, bound
-    // when the read-only "@background" samples (the copy is read-only and takes no RTV slot).
+    // scratch, so existing indices are unchanged. One game-frame copy SRV per frame slot comes last but one,
+    // bound when the read-only "@background" samples (the copy is read-only and takes no RTV slot). The UI
+    // atlas SRVs are isolated per frame slot too and come last: dynamic page growth rebuilds the shared
+    // texture, and one shared descriptor would let in-flight frames read a half-written descriptor, while
+    // per-slot descriptors let each slot rewrite only its own after its own fence wait.
     const D3D12_DESCRIPTOR_HEAP_DESC desc{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
                                          slots * 3 + 1 + slots * CRIMSON_MAX_LAYER_DEPTH * 3 +
-                                             slots * kMaxSurfaces + slots,
+                                             slots * kMaxSurfaces + slots + slots,
                                          D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
     const HRESULT srvHeapHr = device->CreateDescriptorHeap(&desc, IID_PPV_ARGS(&ready.descriptors_));
     if (FAILED(srvHeapHr)) return InitFailed("CreateDescriptorHeap(srv)", srvHeapHr);
@@ -3474,6 +3927,16 @@ unsigned GpuDraw12::GameFrameSrvIndex(unsigned slot) const noexcept {
     const unsigned base = static_cast<unsigned>(frames_.size()) * 3 + 1 +
         static_cast<unsigned>(frames_.size()) * CRIMSON_MAX_LAYER_DEPTH * 3 +
         static_cast<unsigned>(frames_.size()) * kMaxSurfaces;
+    return base + slot;
+}
+
+unsigned GpuDraw12::UiAtlasSrvIndex(unsigned slot) const noexcept {
+    // 排在全部游戏帧副本描述符之后，既有下标不变；原先所有槽共用的那个界面图集描述符槽位保留但不再使用。
+    // Sits after all game-frame copy descriptors, so existing indices are unchanged; the descriptor slot
+    // originally shared by all slots is kept but no longer used.
+    const unsigned base = static_cast<unsigned>(frames_.size()) * 3 + 1 +
+        static_cast<unsigned>(frames_.size()) * CRIMSON_MAX_LAYER_DEPTH * 3 +
+        static_cast<unsigned>(frames_.size()) * kMaxSurfaces + static_cast<unsigned>(frames_.size());
     return base + slot;
 }
 
@@ -3793,12 +4256,32 @@ bool GpuDraw12::EnsureSurfaceTarget(const std::string& name, unsigned slot, unsi
     return true;
 }
 
-bool GpuDraw12::EnsureUiAtlas(ID3D12GraphicsCommandList* list, Frame& frame, const GpuDrawBatch& batch) {
-    // 空图集没有内容可传，仅保证调用安全。
-    // An empty atlas has nothing to upload, so the call simply returns.
-    if (batch.UiAtlas().empty()) return true;
+bool GpuDraw12::EnsureUiAtlas(ID3D12GraphicsCommandList* list, unsigned slot, Frame& frame, const GpuDrawBatch& batch) {
     if (!list) return false;
-    if (!uiAtlas_) {
+    const unsigned slices = batch.UiAtlasSlices();
+    // 空批次也保证至少 1 片：t5 采样槽始终绑定有效的数组视图，描述符因此总是可写有效。
+    // Even an empty batch guarantees at least 1 slice, so the t5 sample slot always binds a valid array view
+    // and the descriptor is always writable and valid.
+    const unsigned arraySlices = slices ? slices : 1;
+    // 共用纹理数组按需创建；加片让切片数变大（只增不减）时重建。
+    // The shared texture array is created on demand and rebuilt when adding slices raises the slice count
+    // (slices only ever grow).
+    D3D12_RESOURCE_DESC existing{};
+    if (uiAtlas_) existing = uiAtlas_->GetDesc();
+    if (!uiAtlas_ || existing.DepthOrArraySize < arraySlices) {
+        if (uiAtlas_) {
+            // 旧纹理可能仍被其他槽的在飞帧采样，D3D12 不替应用保管资源生命周期，不能立即释放：先退役，
+            // 等所有槽都在重建之后各自记录过一帧再释放。各槽 Record 前调用方已经完成该槽的围栏等待，
+            // 掩码清零意味着重建前的所有 GPU 工作必然已经完成。
+            // The old texture may still be sampled by other slots' in-flight frames, and D3D12 does not keep
+            // resource lifetimes for the application, so it cannot be released immediately: retire it and
+            // release only after every slot has recorded one frame since the rebuild. The caller completes
+            // each slot's fence wait before Record, so a cleared mask proves all pre-rebuild GPU work has
+            // finished.
+            retiredUiAtlases_.push_back(std::move(uiAtlas_));
+            uiAtlasRetireMask_ = frames_.size() >= 32 ? 0xffffffffu
+                : ((1u << static_cast<unsigned>(frames_.size())) - 1u);
+        }
         D3D12_HEAP_PROPERTIES heap{};
         heap.Type = D3D12_HEAP_TYPE_DEFAULT;
         heap.CreationNodeMask = heap.VisibleNodeMask = 1;
@@ -3806,35 +4289,67 @@ bool GpuDraw12::EnsureUiAtlas(ID3D12GraphicsCommandList* list, Frame& frame, con
         desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
         desc.Width = GpuDrawBatch::UiAtlasWidth;
         desc.Height = GpuDrawBatch::UiAtlasHeight;
-        desc.DepthOrArraySize = desc.MipLevels = 1;
+        desc.DepthOrArraySize = static_cast<UINT16>(arraySlices);
+        desc.MipLevels = 1;
         desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
         desc.SampleDesc.Count = 1;
         if (FAILED(device_->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
             D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&uiAtlas_)))) return false;
-        // 描述符写在帧槽之后，帧槽索引因此保持不变。
-        // The descriptor sits after the frame slots, so their indices stay unchanged.
+        uiAtlasState_ = D3D12_RESOURCE_STATE_COPY_DEST;
+        ++uiAtlasGeneration_;
+        // 新纹理是空的：所有槽都必须把整张图集重传一遍，就绪标记全部失效。
+        // The new texture is empty: every slot must re-send the whole atlas, so all ready flags are invalidated.
+        for (auto& anyFrame : frames_) anyFrame.uiReady = false;
+    }
+    // 描述符按帧槽隔离：只在本槽围栏等待后的 Record 里改写自己的那份，在飞帧不会读到写了一半的描述符；
+    // 切换后本槽必须重传（新纹理是空的），并清除自己在退役掩码里的位。
+    // Descriptors are isolated per frame slot: each slot rewrites only its own inside its post-fence Record,
+    // so in-flight frames never read a half-written descriptor; after switching, the slot must re-upload (the
+    // new texture is empty) and clears its own bit in the retire mask.
+    if (frame.uiAtlasGeneration != uiAtlasGeneration_) {
         auto handle = descriptors_->GetCPUDescriptorHandleForHeapStart();
-        handle.ptr += frames_.size() * 3 * size_t(descriptorSize_);
+        handle.ptr += size_t(UiAtlasSrvIndex(slot)) * size_t(descriptorSize_);
         D3D12_SHADER_RESOURCE_VIEW_DESC view{};
         view.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
-        view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
         view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-        view.Texture2D.MipLevels = 1;
+        view.Texture2DArray.MostDetailedMip = 0;
+        view.Texture2DArray.MipLevels = 1;
+        view.Texture2DArray.FirstArraySlice = 0;
+        view.Texture2DArray.ArraySize = uiAtlas_->GetDesc().DepthOrArraySize;
+        view.Texture2DArray.PlaneSlice = 0;
         device_->CreateShaderResourceView(uiAtlas_.Get(), &view, handle);
+        frame.uiAtlasGeneration = uiAtlasGeneration_;
+        frame.uiReady = false;
+        uiAtlasRetireMask_ &= ~(1u << slot);
+        // 所有槽都切换过来了：重建前的 GPU 工作必然全部完成，退役纹理可以释放。
+        // Every slot has switched over: all pre-rebuild GPU work has necessarily completed, so the retired
+        // textures can be released.
+        if (!uiAtlasRetireMask_) retiredUiAtlases_.clear();
     }
-    // 上传缓冲按帧槽持有，因此版本判断也按槽进行：每个槽只在自己的缓冲过期时重传。
+    // 空图集没有内容可传，到此为止（纹理与描述符已经就绪）。
+    // An empty atlas has nothing to upload; stop here (texture and descriptor are already in place).
+    if (!slices) return true;
+    // 上传缓冲按帧槽持有，因此版本判断也按槽进行：每个槽只在自己的缓冲过期时重传。加片让切片数变大时
+    // 缓冲按新切片数重建，旧缓冲装不下整张图集。
     // The upload buffer is per frame slot, so the revision check is per slot too: each slot re-sends only
-    // when its own buffer is stale.
-    if (!frame.uiUpload &&
-        !Buffer(device_.Get(), size_t(kUiAtlasPitch) * GpuDrawBatch::UiAtlasHeight,
-                frame.uiUpload.GetAddressOf())) return false;
+    // when its own buffer is stale. Adding slices raises the slice count and the buffer is rebuilt at the new
+    // size, since the old one cannot hold the whole atlas.
+    if (!frame.uiUpload || frame.uiUploadSlices != slices) {
+        frame.uiUpload.Reset();
+        if (!Buffer(device_.Get(), kUiSliceBytes * slices,
+                    frame.uiUpload.GetAddressOf())) return false;
+        frame.uiUploadSlices = slices;
+        frame.uiReady = false;
+    }
     if (frame.uiReady && frame.uiRevision == batch.UiRevision()) return true;
-    // 上传缓冲常驻，整张图集一次复制；版本未变时整段跳过。
-    // The upload buffer is resident and the whole atlas is copied at once; the block is skipped while the revision holds.
+    // 上传缓冲常驻，整张图集一次复制进缓冲，再按切片逐片拷进纹理数组；版本未变时整段跳过。
+    // The upload buffer is resident: the whole atlas is copied into it at once, then copied slice by slice
+    // into the texture array; the block is skipped while the revision holds.
     void* mapped = nullptr;
     const D3D12_RANGE noRead{};
     if (FAILED(frame.uiUpload->Map(0, &noRead, &mapped))) return false;
-    std::memcpy(mapped, batch.UiAtlas().data(), size_t(kUiAtlasPitch) * GpuDrawBatch::UiAtlasHeight);
+    std::memcpy(mapped, batch.UiAtlas().data(), kUiSliceBytes * slices);
     frame.uiUpload->Unmap(0, nullptr);
     if (uiAtlasState_ != D3D12_RESOURCE_STATE_COPY_DEST) {
         Transition(list, uiAtlas_.Get(), uiAtlasState_, D3D12_RESOURCE_STATE_COPY_DEST);
@@ -3843,11 +4358,19 @@ bool GpuDraw12::EnsureUiAtlas(ID3D12GraphicsCommandList* list, Frame& frame, con
     D3D12_TEXTURE_COPY_LOCATION src{};
     src.pResource = frame.uiUpload.Get();
     src.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
-    src.PlacedFootprint.Footprint = {DXGI_FORMAT_B8G8R8A8_UNORM, GpuDrawBatch::UiAtlasWidth,
-                                     GpuDrawBatch::UiAtlasHeight, 1, kUiAtlasPitch};
     D3D12_TEXTURE_COPY_LOCATION dest{};
     dest.pResource = uiAtlas_.Get();
-    list->CopyTextureRegion(&dest, 0, 0, 0, &src, nullptr);
+    dest.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    for (unsigned slice = 0; slice < slices; ++slice) {
+        // 每片从缓冲的片内偏移拷进纹理数组的对应子资源（MipLevels 为 1，子资源号即切片号）。
+        // Each slice copies from its offset in the buffer into the matching array subresource (with
+        // MipLevels 1 the subresource index is the slice index).
+        src.PlacedFootprint.Offset = UINT64(kUiSliceBytes) * slice;
+        src.PlacedFootprint.Footprint = {DXGI_FORMAT_B8G8R8A8_UNORM, GpuDrawBatch::UiAtlasWidth,
+                                         GpuDrawBatch::UiAtlasHeight, 1, kUiAtlasPitch};
+        dest.SubresourceIndex = slice;
+        list->CopyTextureRegion(&dest, 0, 0, 0, &src, nullptr);
+    }
     Transition(list, uiAtlas_.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
     uiAtlasState_ = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
     frame.uiReady = true;
@@ -3966,9 +4489,12 @@ bool GpuDraw12::Record(ID3D12GraphicsCommandList* list, unsigned slot, D3D12_CPU
         handle.ptr += (slot * 3 + 2) * size_t(descriptorSize_);
         device_->CreateShaderResourceView(frame.clipPathVertices.Get(), &view, handle);
     }
-    // 共享界面图集在所有帧槽之间复用，仅在本批次的界面内容变化时重传。
-    // The shared UI atlas is reused by every frame slot and only re-sent when this batch's UI content changes.
-    if (!batch.UiAtlas().empty() && !EnsureUiAtlas(list, frame, batch)) return false;
+    // 共享界面图集纹理数组在所有帧槽之间复用，仅在本批次的界面内容变化时重传；空批次也调用，保证纹理
+    // 与本槽描述符就绪（t5 采样槽始终有效）。
+    // The shared UI atlas texture array is reused by every frame slot and only re-sent when this batch's UI
+    // content changes; it is called even for an empty batch so the texture and this slot's descriptor are
+    // ready (the t5 sample slot always stays valid).
+    if (!EnsureUiAtlas(list, slot, frame, batch)) return false;
     void* mapped = nullptr;
     const D3D12_RANGE noRead{};
     const size_t instanceBytes = geometry.size() * sizeof(GpuDrawBatch::Instance);
@@ -4041,11 +4567,13 @@ bool GpuDraw12::Record(ID3D12GraphicsCommandList* list, unsigned slot, D3D12_CPU
     auto clipSrv = heap->GetGPUDescriptorHandleForHeapStart();
     clipSrv.ptr += (slot * 3 + 1) * size_t(descriptorSize_);
     list->SetGraphicsRootDescriptorTable(4, clipSrv);
-    const auto uiSrv = [&] {
-        auto handle = heap->GetGPUDescriptorHandleForHeapStart();
-        handle.ptr += frames_.size() * 3 * size_t(descriptorSize_);
-        return handle;
-    };
+    // 界面图集纹理数组的 SRV 按帧槽隔离（见 UiAtlasSrvIndex）：加片重建共用纹理数组时各槽渐进切换自己的
+    // 描述符。它绑定到根参数 5（着色器 t5），整个 Record 恒定，每段绘制随主根签名参数一起重新绑定。
+    // The UI atlas texture array's SRV is isolated per frame slot (see UiAtlasSrvIndex): when adding slices
+    // rebuilds the shared texture array, slots switch their own descriptors over one by one. It binds to root
+    // parameter 5 (shader t5), constant for the whole Record, and is re-bound with every draw range along with
+    // the rest of the main root signature's arguments.
+    const D3D12_GPU_DESCRIPTOR_HANDLE uiArraySrv = SrvTable(UiAtlasSrvIndex(slot));
     list->RSSetViewports(1, &viewport);
     list->RSSetScissorRects(1, &clip);
     list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
@@ -4061,6 +4589,7 @@ bool GpuDraw12::Record(ID3D12GraphicsCommandList* list, unsigned slot, D3D12_CPU
         list->SetGraphicsRootDescriptorTable(1, srv);
         list->SetGraphicsRoot32BitConstants(2, 4, constants, 0);
         list->SetGraphicsRootDescriptorTable(4, clipSrv);
+        list->SetGraphicsRootDescriptorTable(5, uiArraySrv);
         list->OMSetRenderTargets(1, &destination, FALSE, nullptr);
         list->SetGraphicsRootDescriptorTable(3, bindTexture ? texture : srv);
         while (first < last) {
@@ -4101,7 +4630,7 @@ bool GpuDraw12::Record(ID3D12GraphicsCommandList* list, unsigned slot, D3D12_CPU
                 // 与 D3D11 同款：先按界面图集画完之前的内容，再单独绑定命名表面采样这一个实例。
                 // Same as D3D11: flush the preceding content against the UI atlas, then draw this one instance
                 // with the named surface bound.
-                drawRange(cursor, operation.instanceIndex, destination, uiSrv(), uiAtlas_ != nullptr);
+                drawRange(cursor, operation.instanceIndex, destination, srv, false);
                 if (operation.surfaceName == kSurfaceBackground) {
                     // 与 D3D11 同口径：只读的 "@background" 采样本帧游戏帧副本，副本常驻 GENERIC_READ
                     // （含 PIXEL_SHADER_RESOURCE），采样前无需状态迁移；副本在本次 Record 里不作为渲染
@@ -4139,7 +4668,7 @@ bool GpuDraw12::Record(ID3D12GraphicsCommandList* list, unsigned slot, D3D12_CPU
             }
             if (operation.kind == CRIMSON_DRAW_OFFSCREEN_BEGIN) {
                 if (operation.endOperationIndex >= opLast || operation.endOperationIndex <= op) return false;
-                drawRange(cursor, operation.instanceIndex, destination, uiSrv(), uiAtlas_ != nullptr);
+                drawRange(cursor, operation.instanceIndex, destination, srv, false);
                 const auto found = surfaceTargets_.find(operation.surfaceName);
                 if (found == surfaceTargets_.end()) {
                     // 与 D3D11 同一套退化规则：取不到表面时内容直接画进父目标，只报一次原因；前缀已经
@@ -4148,8 +4677,8 @@ bool GpuDraw12::Record(ID3D12GraphicsCommandList* list, unsigned slot, D3D12_CPU
                     // parent target and the reason is logged once; the prefix was flushed, so drawing resumes
                     // at the scope start.
                     LogLayerDegrade(LayerDegrade::SurfaceTarget);
-                    drawRange(operation.instanceIndex, operation.endInstanceIndex, destination, uiSrv(),
-                              uiAtlas_ != nullptr);
+                    drawRange(operation.instanceIndex, operation.endInstanceIndex, destination, srv,
+                              false);
                     cursor = operation.endInstanceIndex;
                     op = operation.endOperationIndex + 1;
                     continue;
@@ -4185,7 +4714,7 @@ bool GpuDraw12::Record(ID3D12GraphicsCommandList* list, unsigned slot, D3D12_CPU
             const auto& layer = operation;
             if (layer.kind != CRIMSON_DRAW_LAYER_BEGIN || layer.endOperationIndex >= opLast ||
                 layer.endOperationIndex <= op) return false;
-            drawRange(cursor, layer.instanceIndex, destination, uiSrv(), uiAtlas_ != nullptr);
+            drawRange(cursor, layer.instanceIndex, destination, srv, false);
             if (layer.filtersRejected)
                 LogLayerDegrade(layer.filtersMalformed ? LayerDegrade::FilterDecl
                                                        : LayerDegrade::FilterChain);
@@ -4203,7 +4732,7 @@ bool GpuDraw12::Record(ID3D12GraphicsCommandList* list, unsigned slot, D3D12_CPU
                 LogLayerDegrade(wantsGameFrame && !seedGameFrame ? LayerDegrade::GameFrame
                                                                  : LayerDegrade::LayerTarget);
                 if (!layer.skipWhenUnsupported)
-                    drawRange(cursor, layer.endInstanceIndex, destination, uiSrv(), uiAtlas_ != nullptr);
+                    drawRange(cursor, layer.endInstanceIndex, destination, srv, false);
                 cursor = layer.endInstanceIndex;
                 op = layer.endOperationIndex + 1;
                 continue;
@@ -4263,7 +4792,7 @@ bool GpuDraw12::Record(ID3D12GraphicsCommandList* list, unsigned slot, D3D12_CPU
             cursor = layer.endInstanceIndex;
             op = layer.endOperationIndex + 1;
         }
-        drawRange(cursor, instanceLast, destination, uiSrv(), uiAtlas_ != nullptr);
+        drawRange(cursor, instanceLast, destination, srv, false);
         return true;
     };
     return renderSegment(0, static_cast<unsigned>(operations.size()), 0,

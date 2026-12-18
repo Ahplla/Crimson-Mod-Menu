@@ -332,7 +332,7 @@ private:
     static void VerifyPrefixLayoutLock() noexcept {
         static_assert(offsetof(UiController, m_selfModule) == 560,
             "UiController prefix layout changed: keep CMM_UNIT_TESTS members at the class end and update this lock deliberately");
-        static_assert(offsetof(UiController, m_frameSeconds) == 13384,
+        static_assert(offsetof(UiController, m_frameSeconds) == 13376,
             "UiController prefix layout changed: keep CMM_UNIT_TESTS members at the class end and update this lock deliberately");
 #ifdef CMM_UNIT_TESTS
         static_assert(offsetof(UiController, m_openHomepageForTests) > offsetof(UiController, m_frameSeconds),
