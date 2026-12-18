@@ -117,14 +117,19 @@ public:
 
     // 解释批次自带的离屏操作（kind 21/22/23）：命名表面按名称持有、跨调用复用（与 GPU 后端的跨帧持久
     // 同语义），OFFSCREEN_BEGIN/END 之间的内容渲染进命名表面，SURFACE_REGION 把命名表面采样成位图画进
-    // 当前目标。采样 UV 的折算与清屏色的写入都与两个 GPU 后端逐字节一致。图层操作（kind 19/20）不在这里
+    // 当前目标。采样 UV 的折算与清屏色的写入都与两个 GPU 后端逐字节一致。只读的 "@background" 采样游戏
+    // 帧副本——无头环境没有真实游戏画面，这里改为采样一张与目标同尺寸的纯色占位画布（不透明中灰），
+    // 折算口径与 GPU 后端按副本尺寸折算一致。图层操作（kind 19/20）不在这里
     // 解释——其内容按退化口径原样画进当前目标并计数进 RejectedLayers，混用图层与离屏表面的批次请改用
     // LayerSpec 重载描述图层。
     // Interprets the batch's own offscreen operations (kinds 21/22/23): named surfaces are held by name and
     // reused across calls (the same cross-frame persistence semantics as the GPU backends), content between
     // OFFSCREEN_BEGIN/END renders into the named surface, and SURFACE_REGION samples a named surface into the
     // current target as a bitmap. The sampling-UV fixup and the clear-color write are byte-identical to both
-    // GPU backends. Layer operations (kinds 19/20) are not interpreted here — their content draws into the
+    // GPU backends. The read-only "@background" samples the game-frame copy — headless has no real game
+    // frame, so it samples a solid-color placeholder canvas the size of the target (opaque mid gray) instead,
+    // with the same fixup rule as the GPU backends computing UVs from the copy size. Layer operations
+    // (kinds 19/20) are not interpreted here — their content draws into the
     // current target under the degrade rule and counts toward RejectedLayers; for a batch mixing layers and
     // offscreen surfaces, describe the layers through the LayerSpec overload instead.
     bool DrawWithSurfaces(const rendering::GpuDrawBatch& batch, float sdrWhiteNits = 0.0f);
