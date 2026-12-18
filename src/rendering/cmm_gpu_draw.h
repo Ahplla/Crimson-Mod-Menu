@@ -24,7 +24,8 @@ struct FilterConstants {
     float tint[4];       // 投影颜色，直通 alpha
     float size[4];       // xy 源纹理尺寸，zw 目标纹理尺寸
     float offset[4];     // xy 投影偏移像素，zw 保留
-    float matrix[5][4];  // 4x5 颜色矩阵，行主序，最后一行是加性偏移
+    float matrix[5][4];  // 5x4 颜色矩阵（5 行 4 列），行主序，最后一行是加性偏移
+                         // 5x4 colour matrix (5 rows, 4 columns), row major, last row additive
 };
 static_assert(sizeof(FilterConstants) == 12 * 16, "filter constants must match the HLSL block");
 

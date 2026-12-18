@@ -88,7 +88,9 @@ int TestChartLogic() {
     canvas.Clear();
     canvas.GradientRect(crimson::Gradient::Linear, {255,0,0,255}, {0,0,255,255}, 0,0,8,0);
     CHART_CHECK(canvas.Data()[2] > canvas.Data()[0] && canvas.Data()[28] > canvas.Data()[30]);
-    canvas.ColorMatrix({0,0,1,0,0, 0,1,0,0,0, 1,0,0,0,0, 0,0,0,1,0});
+    // 5 行 4 列行主序，最后一行是加性偏移：交换 R 与 B 通道，与宿主图层滤镜布局一致。
+    // 5 rows by 4 columns, row major, last row additive: swaps the R and B channels, matching the host layer filter layout.
+    canvas.ColorMatrix({0,0,1,0, 0,1,0,0, 1,0,0,0, 0,0,0,1, 0,0,0,0});
     CHART_CHECK(canvas.Data()[0] > canvas.Data()[2]);
     mask.Clear();
     mask.BackdropBlur(canvas, 0, 0, 1);

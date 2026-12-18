@@ -279,6 +279,11 @@ public:
         shadow.GaussianBlur(sigma);
         Layer(shadow,dx,dy,Blend::DstOver);
     }
+    // 颜色矩阵布局与宿主图层滤镜（CrimsonLayerFilter.matrix）一致：5 行 4 列行主序，
+    // 前四行是 R/G/B/A 输出通道对 (R,G,B,A) 输入的系数，最后一行（下标 16 到 19）是加性偏移。
+    // The matrix layout matches the host layer filter (CrimsonLayerFilter.matrix): 5 rows by 4 columns,
+    // row major; the first four rows hold the R/G/B/A output coefficients over (R,G,B,A) inputs and the
+    // last row (indices 16 to 19) is the additive offset.
     void ColorMatrix(const std::array<float,20>& matrix) {
         for (int y=0; y<h_; ++y) for (int x=0; x<w_; ++x) {
             const auto p=Read(x,y);
@@ -286,8 +291,8 @@ public:
             if (p[3]>0) for (int i=0;i<3;++i) v[i]=p[2-i]/p[3];
             float out[4]{};
             for (int i=0;i<4;++i) {
-                float value=matrix[i*5+4];
-                for (int j=0;j<4;++j) value+=matrix[i*5+j]*v[j];
+                float value=matrix[16+i];
+                for (int j=0;j<4;++j) value+=matrix[i*4+j]*v[j];
                 out[i]=Unit(value);
             }
             Put(x,y,{out[2]*out[3],out[1]*out[3],out[0]*out[3],out[3]});
@@ -352,6 +357,10 @@ struct LayerFilter {
         f.value.spread = spread;
         return f;
     }
+    // 矩阵布局与 C 侧 CrimsonLayerFilter.matrix 及 CPU 的 Surface::ColorMatrix 一致：
+    // 5 行 4 列行主序，最后一行是加性偏移。
+    // The matrix layout matches C-side CrimsonLayerFilter.matrix and the CPU Surface::ColorMatrix helper:
+    // 5 rows by 4 columns, row major, last row additive.
     static LayerFilter ColorMatrix(const std::array<float, 20>& matrix, float amount = 1.0f) {
         LayerFilter f;
         f.value.struct_size = sizeof(CrimsonLayerFilter);
