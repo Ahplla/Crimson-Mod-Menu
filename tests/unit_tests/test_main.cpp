@@ -1705,6 +1705,34 @@ int TestTextShadowPixels() {
     CMM_EXPECT(strokeOutside > 20);
     CMM_EXPECT(diagonalCovered > 20);
 
+    // The retained layout owns its faces even when the destination has no fonts.
+    auto owner = std::make_shared<cmm::rendering::FontStack>();
+    CMM_EXPECT(record.font && owner->Add(record.font));
+    auto format = cmm::gfx::CreateTextFormat();
+    format->SetFonts(owner);
+    format->SetFontSize(29.0f);
+    cmm::gfx::TextLayoutHolder kept(target->CreateTextLayout(L"MWiABC", format.get(), 240, 90));
+    CMM_EXPECT(kept);
+    const auto render = [&](cmm::rendering::FontStack* stack, std::vector<std::uint8_t>& pixels) {
+        target->Detach();
+        record.batch.Begin(record.font.get());
+        target->Attach(&record.batch, stack, 256, 128);
+        target->DrawTextLayout({12, 12}, kept.get(), body.get());
+        return !record.Instances().empty() && capture(pixels);
+    };
+    CMM_EXPECT(render(owner.get(), plain));
+    format.reset();
+    owner.reset();
+    cmm::rendering::FontStack empty;
+    CMM_EXPECT(render(&empty, cached) && plain == cached);
+    target->Detach();
+    target->Attach(&record.batch, &record.fonts, 256, 128);
+    format = cmm::gfx::CreateTextFormat();
+    format->SetFontSize(29.0f);
+    kept.reset(target->CreateTextLayout(L"MWiABC", format.get(), 240, 90));
+    CMM_EXPECT(kept && render(&empty, cached) && plain == cached);
+    target->Detach();
+
     theme.Release();
     cmm::OverlayAssets::Instance().ReleaseResources();
     std::printf("[PASS] TestTextShadowPixels offsetInk=%u strokeOutside=%u diagonal=%u\n", offsetInk, strokeOutside, diagonalCovered);
@@ -3235,6 +3263,7 @@ int main(int argc, char** argv) {
     // The test process is not the game, so the host entry refuses by default; allow it so real initialization
     // paths such as the window watchdog stay covered
     SetEnvironmentVariableW(L"CMM_ALLOW_NON_GAME_PROCESS", L"1");
+    if (std::getenv("CMM_TEST_CI_SHADOW_ONLY")) return RunPreparedTest(TestReproGameFontRenderFrame);
     if (std::getenv("CMM_TEST_LOCALIZATION_ONLY")) {
         if (TestGameLanguageDetection() || TestSdkLocalization()) return 1;
         return TestSdkApp();

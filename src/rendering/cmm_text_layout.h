@@ -48,6 +48,7 @@ public:
     void Clear();
     bool Add(std::shared_ptr<NativeFont> font);
     std::size_t Size() const noexcept { return fonts_.size(); }
+    bool SameFaces(const FontStack& other) const noexcept { return fonts_ == other.fonts_; }
     NativeFont* Font(std::size_t index) const noexcept {
         return index < fonts_.size() ? fonts_[index].get() : nullptr;
     }
