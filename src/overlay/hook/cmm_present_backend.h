@@ -208,13 +208,22 @@ private:
     // 编译并缓存合成着色器字节码（不再需要 Direct2D/DirectWrite 工厂）
     // Compile and cache the composite shader blobs (no Direct2D/DirectWrite factories any more)
     bool EnsureCompositeShaderBlobs(ID3DBlob** outVs, ID3DBlob** outPs);
+    // 编译并缓存游戏帧转换着色器字节码（HDR PQ 下把 PQ 场景转成 BGRA8 sRGB 底图）
+    // Compile and cache the game-frame conversion shader blob (turns the PQ scene into a BGRA8 sRGB
+    // backdrop under HDR PQ)
+    bool EnsureGameFrameConvertPsBlob(ID3DBlob** outPs);
     // 首次录制叠加层时初始化渲染器门面与原生绘制对象；失败后不再逐帧重试
     // Initialize the renderer facade and the native draw objects on the first overlay record; no per-frame retry after a failure
     bool EnsureOverlayPipeline(HMODULE selfModule);
     rendering::GpuDraw12* EnsureDraw12(bool hdrPq);
-    // 按当前帧尺寸与后台缓冲格式创建宿主自有的游戏画面副本；首次需要时才创建，绝不回读 CPU
-    // Create the host-owned game-frame copy at the current frame size and back-buffer format; created lazily on
-    // first need and never read back to the CPU
+    // 按当前帧尺寸与记录器图层目标的格式口径创建宿主自有的游戏画面副本；首次需要时才创建，绝不回读 CPU。
+    // HDR PQ 下图层目标是 BGRA8，副本也按 BGRA8 建，采集时用转换 pass 从场景纹理搬像素（后台缓冲若是
+    // R10G10B10A2 就不能直接 CopyResource）；其余模式仍与后台缓冲同格式，整帧同格式拷贝。
+    // Create the host-owned game-frame copy at the current frame size, following the recorder's layer-target
+    // format rule; created lazily on first need and never read back to the CPU. Under HDR PQ the layer target
+    // is BGRA8, so the copy is BGRA8 too and the capture fills it through a conversion pass from the scene
+    // texture (a R10G10B10A2 back buffer cannot be CopyResource'd into it); other modes keep the back-buffer
+    // format and do a plain same-format full-frame copy.
     bool EnsureGameFrameTexture();
     // 释放副本纹理、视图与句柄
     // Release the copy texture, its view and the handles
@@ -269,6 +278,7 @@ private:
     std::mutex            m_sharedInitMutex;
     ID3DBlob*             m_cachedVsBlob = nullptr;
     ID3DBlob*             m_cachedPsBlob = nullptr;
+    ID3DBlob*             m_cachedGameFramePsBlob = nullptr;
 
     // 叠加层批次：菜单回调把界面记录成 GPU 实例，再由 D3D12/D3D11 原生绘制路径一次提交。
     // 与 m_nativeHudBatch 一致：批次与绘制目标按值持有，绘制对象与渲染器门面在首次录制时才创建。
@@ -302,6 +312,13 @@ private:
     // No back buffer is held across frames: each frame GetBuffer, rewrite the RTV and release right after submission; otherwise ResizeBuffers / swap-chain recreation fails
     ID3D12RootSignature*        m_rootSig = nullptr;
     ID3D12PipelineState*        m_psoOverwrite = nullptr;
+    // 游戏帧转换 PSO：HDR PQ 下副本是 BGRA8 而后台缓冲不是时，采集用全屏三角形把 PQ 场景转成 sRGB 底图。
+    // 后台缓冲本身就是 BGRA8 时永远用不到，绑定时按需创建；创建失败不阻断绑定，底图按既有口径降级。
+    // Game-frame conversion PSO: under HDR PQ the copy is BGRA8, so when the back buffer is not, the capture
+    // uses a fullscreen triangle to turn the PQ scene into an sRGB backdrop. Never needed when the back buffer
+    // is already BGRA8; created on demand at bind time, and a failure does not block the bind — the backdrop
+    // takes the existing degrade path.
+    ID3D12PipelineState*        m_psoGameFrameConvert = nullptr;
     ID3D12DescriptorHeap*       m_srvHeap = nullptr;
     UINT                        m_srvStride = 0;
     ID3D12Resource*             m_overlayTex = nullptr;
@@ -336,6 +353,9 @@ private:
     ID3D11ShaderResourceView* m_d3d11SceneSrv = nullptr;
     ID3D11VertexShader*       m_d3d11Vs = nullptr;
     ID3D11PixelShader*        m_d3d11Ps = nullptr;
+    // 游戏帧转换 PS：与 D3D12 的转换 PSO 同一份 HLSL，复用 m_d3d11Vs 的全屏三角形。
+    // Game-frame conversion PS: same HLSL as the D3D12 conversion PSO, reusing m_d3d11Vs's fullscreen triangle.
+    ID3D11PixelShader*        m_d3d11GameFramePs = nullptr;
     ID3D11Buffer*             m_d3d11Cb = nullptr;
     ID3D11BlendState*         m_d3d11Overwrite = nullptr;
     ID3D11RasterizerState*    m_d3d11Raster = nullptr;
@@ -348,6 +368,9 @@ private:
     // binding, and nothing is created or copied while nothing asks for it.
     GameFrameTexture          m_gameFrameSource;
     ID3D11Texture2D*          m_gameFrameTexture11 = nullptr;
+    // HDR PQ 转换采集时副本的渲染目标视图（副本为 BGRA8 时才创建）。
+    // Render-target view of the copy used by the HDR PQ conversion capture (created only when the copy is BGRA8).
+    ID3D11RenderTargetView*   m_gameFrameRtv11 = nullptr;
     bool                      m_gameFrameDemand = false;
     bool                      m_copyGameFrame = false;
     // 提交审计（回归测试读取）；与仅测试使用的录制失败注入。

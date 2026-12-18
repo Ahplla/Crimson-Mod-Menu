@@ -3011,14 +3011,15 @@ bool GpuDraw11::Record(ID3D11DeviceContext* context, ID3D11RenderTargetView* tar
                 LogLayerDegrade(layer.filtersMalformed ? LayerDegrade::FilterDecl
                                                        : LayerDegrade::FilterChain);
             // 合成需要离屏目标；声明游戏帧底图的层额外需要一张本帧确实拷下的可读帧副本，格式与尺寸都
-            // 和层目标一致时把整帧副本铺进层目标，滤镜因此连游戏画面一起处理（背景模糊）；副本取不到
-            // 或格式不符（如 HDR PQ 下层目标是 BGRA8、副本是后台缓冲格式）时按既有口径降级：内容直接
-            // 画进父目标并只报一次原因，不拒整批。
+            // 和层目标一致时把整帧副本铺进层目标，滤镜因此连游戏画面一起处理（背景模糊）；HDR PQ 下后端已在
+            // 采集时把副本转成与层目标一致的 BGRA8，这里仍保留格式校验作为防线——副本取不到或格式仍不符
+            // （如色彩模式刚切换）时按既有口径降级：内容直接画进父目标并只报一次原因，不拒整批。
             // Compositing needs an offscreen target; a layer declaring the game-frame backdrop additionally
             // needs a readable frame copy really taken this frame. When the copy matches the layer target in
             // format and size, the whole frame is seeded into the layer target so filters process the game
-            // frame too (backdrop blur); when the copy is missing or the format disagrees (under HDR PQ the
-            // layer target is BGRA8 while the copy keeps the back-buffer format), the layer takes the existing
+            // frame too (backdrop blur); under HDR PQ the backend now converts the copy to the layer target's
+            // BGRA8 at capture time, and the format check here stays as a guard — when the copy is missing or
+            // the format still disagrees (e.g. the color mode just switched), the layer takes the existing
             // degrade path: content goes straight into the parent target with the reason logged once, and the
             // batch is not refused.
             const bool wantsGameFrame = layer.layer.include_game_frame != 0;
@@ -4042,10 +4043,12 @@ bool GpuDraw12::Record(ID3D12GraphicsCommandList* list, unsigned slot, D3D12_CPU
                 LogLayerDegrade(layer.filtersMalformed ? LayerDegrade::FilterDecl
                                                        : LayerDegrade::FilterChain);
             // 与 D3D11 同一套规则：声明游戏帧底图的层在本帧副本确实拷下、且格式与尺寸都和层目标一致时，
-            // 把整帧副本铺进层目标（背景模糊）；取不到或格式不符时内容直接画进父目标，只报一次原因。
+            // 把整帧副本铺进层目标（背景模糊）；HDR PQ 下后端已在采集时把副本转成一致的 BGRA8，格式校验
+            // 保留作防线；取不到或格式仍不符时内容直接画进父目标，只报一次原因。
             // Same rule as D3D11: a layer declaring the game-frame backdrop seeds its layer target from the
-            // copy really taken this frame when format and size both match; otherwise the content goes
-            // straight into the parent target with the reason logged once.
+            // copy really taken this frame when format and size both match; under HDR PQ the backend now
+            // converts the copy to the matching BGRA8 at capture time and the format check stays as a guard;
+            // otherwise the content goes straight into the parent target with the reason logged once.
             const bool wantsGameFrame = layer.layer.include_game_frame != 0;
             const bool seedGameFrame = wantsGameFrame && gameFrame.d3d12 &&
                 gameFrame.format == targetFormat_ && gameFrame.width == width && gameFrame.height == height;

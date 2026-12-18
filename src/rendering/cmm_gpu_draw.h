@@ -443,15 +443,17 @@ bool FixupSurfaceRegionInstance(GpuDrawBatch::Instance& instance, const Rect& so
 
 // 游戏帧副本视图：Present 后端在提交时把本帧确实拷下的游戏画面副本交给记录器，声明 include_game_frame
 // 的图层据此把副本铺进层目标当底图（背景模糊）。句柄按后端分开，另一侧保持空指针；副本与层目标同尺寸，
-// 格式一致时才允许铺底（HDR PQ 下层目标是 BGRA8 而副本是后台缓冲格式，此时调用方不传视图，图层按既有
-// 降级口径处理）。D3D12 副本常驻 GENERIC_READ（含 COPY_SOURCE），记录器直接当拷贝源，无需状态同步。
+// 格式一致时才允许铺底——HDR PQ 下层目标是 BGRA8，后端采集时已用转换 pass 把 PQ 场景转成 BGRA8 sRGB 副本，
+// 两边格式因此一致；格式仍不符（例如录制与提交之间色彩模式刚切换）时调用方不传视图，图层按既有降级口径处理。
+// D3D12 副本常驻 GENERIC_READ（含 COPY_SOURCE），记录器直接当拷贝源，无需状态同步。
 // Game-frame copy view: the Present backend hands the recorder the copy it really took this frame, and layers
 // declaring include_game_frame seed their layer target from it as a backdrop (backdrop blur). Handles are per
 // backend and the other side stays null; the copy matches the layer target in size, and seeding is only allowed
-// when the formats agree too (under HDR PQ the layer target is BGRA8 while the copy keeps the back-buffer
-// format, so the caller passes no view and the layer takes the existing degrade path). The D3D12 copy rests in
-// GENERIC_READ (which includes COPY_SOURCE), so the recorder uses it directly as a copy source with no state
-// sync.
+// when the formats agree too — under HDR PQ the layer target is BGRA8 and the backend now converts the PQ scene
+// into a BGRA8 sRGB copy at capture time, so the formats agree; if they still disagree (e.g. the color mode
+// switched between record and submit) the caller passes no view and the layer takes the existing degrade path.
+// The D3D12 copy rests in GENERIC_READ (which includes COPY_SOURCE), so the recorder uses it directly as a copy
+// source with no state sync.
 struct GameFrameView {
     ID3D11Texture2D* d3d11 = nullptr;   // D3D11 副本纹理（CopyResource 源）/ D3D11 copy texture (copy source)
     ID3D12Resource* d3d12 = nullptr;    // D3D12 副本资源（GENERIC_READ）/ D3D12 copy resource (GENERIC_READ)

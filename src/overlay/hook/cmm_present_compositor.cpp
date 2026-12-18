@@ -82,6 +82,52 @@ constexpr char kCompositeShaderSource[] =
     "  return s;"
     "}";
 
+// 游戏帧转换着色器源码（运行时用 D3DCompile 编译；仅 HDR PQ 采集使用）
+// Game-frame conversion shader source (compiled at runtime via D3DCompile; only used by the HDR PQ capture)
+// HDR PQ 下图层目标是 BGRA8 而后台缓冲是 R10G10B10A2，CopyResource 要求格式一致，采集改用全屏三角形：
+// 采样同格式场景纹理，PQ 解码成 Rec2020 亮度（nits），转回 Rec709 后除以 SDR 白亮度、夹取并做 sRGB 编码，
+// 写进 BGRA8 副本。合成着色器把叠加层内容按 SrgbToLinear×white 还原成 nits 再做 PQ 编码，因此这里除以
+// white 正好是它的逆运算——底图亮度与周围游戏画面一致。alpha 固定 1：R10G10B10A2 的 2bit alpha 不承载
+// 底图覆盖语义，不透明底图与 SDR 下常见的不透明后台缓冲副本同一口径。
+// Under HDR PQ the layer target is BGRA8 while the back buffer is R10G10B10A2, and CopyResource demands
+// identical formats, so the capture uses a fullscreen triangle instead: it samples the same-format scene
+// texture, PQ-decodes to Rec2020 luminance (nits), converts back to Rec709, divides by the SDR white level,
+// clamps and sRGB-encodes into the BGRA8 copy. The composite shader turns overlay content back into nits via
+// SrgbToLinear×white before PQ-encoding, so dividing by white here is exactly its inverse — the backdrop
+// brightness matches the surrounding game image. Alpha is forced to 1: the 2-bit alpha of R10G10B10A2 carries
+// no backdrop coverage semantics, and an opaque backdrop matches the usual opaque back-buffer copy under SDR.
+// 输入结构与合成着色器的 VS 输出一致（复用其全屏三角形 VS 字节码）；场景纹理声明在 t1，与合成根签名的
+// 第二个描述符表（槽 1 = 场景纹理 SRV）对应；D3D11 侧把场景 SRV 绑到槽 1 即可。
+// The input struct matches the composite shader's VS output (its fullscreen-triangle VS bytecode is reused);
+// the scene texture is declared at t1, matching the composite root signature's second descriptor table
+// (slot 1 = scene texture SRV); on D3D11 the scene SRV is simply bound to slot 1.
+constexpr char kGameFrameConvertShaderSource[] =
+    "cbuffer C:register(b0){float mode;float white;float studio;float pad;}"
+    "Texture2D<float4> sceneTex:register(t1);"
+    "struct O{float4 p:SV_POSITION;float2 uv:TEXCOORD0;};"
+    "float3 DecodePq(float3 e){"
+    "  float3 p=pow(saturate(e),1.0/78.84375);"
+    "  float3 n=max(p-0.8359375,0.0)/(18.8515625-18.6875*p);"
+    "  return pow(max(n,0.0),1.0/0.1593017578)*10000.0;"
+    "}"
+    "float3 Rec2020To709(float3 c){"
+    "  return float3(dot(c,float3(1.660491,-0.587641,-0.072850)),"
+    "                dot(c,float3(-0.124550,1.132900,-0.008349)),"
+    "                dot(c,float3(-0.018151,-0.100579,1.118730)));"
+    "}"
+    "float3 LinearToSrgb(float3 c){"
+    "  float3 s=max(c,0.0);"
+    "  return lerp(1.055*pow(s,1.0/2.4)-0.055,s*12.92,step(s,float3(0.0031308,0.0031308,0.0031308)));"
+    "}"
+    "float4 PS(O i):SV_Target{"
+    "  float4 d=sceneTex.Load(int3(int2(i.p.xy),0));"
+    "  float3 enc=d.rgb;"
+    "  if(studio>0.5)enc=saturate((enc-(64.0/1023.0))/(876.0/1023.0));"
+    "  float3 nits=Rec2020To709(DecodePq(enc));"
+    "  float3 sdr=saturate(nits/max(white,1.0));"
+    "  return float4(LinearToSrgb(sdr),1.0);"
+    "}";
+
 // 匿名命名空间结束
 // End of anonymous namespace
 }
@@ -289,6 +335,7 @@ void PresentBackend::ReleaseGpuResourcesInternal(bool waitForGpu) {
     SafeRelease(&m_overlayTex);
     SafeRelease(&m_srvHeap);
     SafeRelease(&m_psoOverwrite);
+    SafeRelease(&m_psoGameFrameConvert);
     SafeRelease(&m_rootSig);
     SafeRelease(&m_rtvHeap);
     SafeRelease(&m_fence);
@@ -312,6 +359,7 @@ void PresentBackend::ReleaseGpuResourcesInternal(bool waitForGpu) {
     SafeRelease(&m_d3d11PrivateState);
     SafeRelease(&m_d3d11StateCtx);
     SafeRelease(&m_d3d11DrawCtx);
+    SafeRelease(&m_d3d11GameFramePs);
     SafeRelease(&m_d3d11Ctx);
     SafeRelease(&m_d3d11Device);
 
@@ -335,6 +383,7 @@ void PresentBackend::ReleaseAll() {
     std::lock_guard<std::mutex> lock(m_sharedInitMutex);
     SafeRelease(&m_cachedVsBlob);
     SafeRelease(&m_cachedPsBlob);
+    SafeRelease(&m_cachedGameFramePsBlob);
 }
 
 // 编译并缓存 D3D12 全屏合成着色器字节码，避免每次绑定都在 Present 线程重复编译 HLSL
@@ -371,6 +420,34 @@ bool PresentBackend::EnsureCompositeShaderBlobs(ID3DBlob** outVs, ID3DBlob** out
     return true;
 }
 
+// 编译并缓存游戏帧转换着色器字节码，与合成着色器一样跨绑定复用，避免在 Present 线程重复编译 HLSL
+// Compile and cache the game-frame conversion shader blob, reused across binds like the composite shader so
+// HLSL is never recompiled on the Present thread
+bool PresentBackend::EnsureGameFrameConvertPsBlob(ID3DBlob** outPs) {
+    if (!outPs) return false;
+    *outPs = nullptr;
+    std::lock_guard<std::mutex> lock(m_sharedInitMutex);
+    if (!m_cachedGameFramePsBlob) {
+        ID3DBlob* errBlob = nullptr;
+        const HRESULT hr = D3DCompile(kGameFrameConvertShaderSource, sizeof(kGameFrameConvertShaderSource),
+                                      "CMMGameFrameConvert", nullptr, nullptr,
+                                      "PS", "ps_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0,
+                                      &m_cachedGameFramePsBlob, &errBlob);
+        if (FAILED(hr) && errBlob) {
+            LogError("Game frame conversion shader failed to compile: %s",
+                     static_cast<const char*>(errBlob->GetBufferPointer()));
+        }
+        SafeRelease(&errBlob);
+        if (FAILED(hr) || !m_cachedGameFramePsBlob) {
+            SafeRelease(&m_cachedGameFramePsBlob);
+            return false;
+        }
+    }
+    m_cachedGameFramePsBlob->AddRef();
+    *outPs = m_cachedGameFramePsBlob;
+    return true;
+}
+
 // 预热合成着色器字节码（Direct2D/DirectWrite 工厂已随叠加层链移除）
 // Prewarm the composite shader blobs (the Direct2D/DirectWrite factories went away with the overlay chain)
 void PresentBackend::PrewarmSharedResources() {
@@ -379,6 +456,9 @@ void PresentBackend::PrewarmSharedResources() {
     (void)EnsureCompositeShaderBlobs(&vs, &ps);
     SafeRelease(&vs);
     SafeRelease(&ps);
+    ID3DBlob* convertPs = nullptr;
+    (void)EnsureGameFrameConvertPsBlob(&convertPs);
+    SafeRelease(&convertPs);
 }
 
 static DXGI_COLOR_SPACE_TYPE EffectiveColorSpace(DXGI_FORMAT fmt, DXGI_COLOR_SPACE_TYPE hintedColorSpace,
@@ -491,7 +571,7 @@ bool PresentBackend::BindD3D12(IDXGISwapChain* swapChain, ID3D12CommandQueue* di
     rtvDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
     // 堆容量按上限预留：绑定可以在缓冲数不同的两条交换链之间复用，纹理索引始终落在堆内
     // Size the heap to the cap: one binding serves both swap chains even when their buffer counts differ, so the texture index always stays inside the heap
-    rtvDesc.NumDescriptors = kMaxBackBuffers + 1; // Last slot holds the HDR10 overlay RTV.
+    rtvDesc.NumDescriptors = kMaxBackBuffers + 2; // Last two slots hold the HDR10 overlay RTV and the game-frame conversion RTV.
     if (FAILED(m_d3d12Device->CreateDescriptorHeap(&rtvDesc, __uuidof(ID3D12DescriptorHeap), reinterpret_cast<void**>(&m_rtvHeap)))) {
         ReleaseGpuResources(false);
         return false;
@@ -569,6 +649,44 @@ bool PresentBackend::BindD3D12(IDXGISwapChain* swapChain, ID3D12CommandQueue* di
     SafeRelease(&vs);
     SafeRelease(&ps);
     if (FAILED(hr)) { ReleaseGpuResources(false); return false; }
+
+    // 游戏帧转换 PSO（可选）：HDR PQ 下副本按 BGRA8 建，后台缓冲格式不同（如 R10G10B10A2）时采集用它把
+    // PQ 场景转成 sRGB 底图，根签名与描述符堆复用合成通道的。后台缓冲本身就是 BGRA8 时永远用不到。
+    // 创建失败不阻断绑定：没有图层声明底图需求的会话用不到它，有需求时 EnsureGameFrameTexture 按既有
+    // 降级口径返回 false。
+    // Game-frame conversion PSO (optional): under HDR PQ the copy is BGRA8, so when the back-buffer format
+    // differs (e.g. R10G10B10A2) the capture uses it to turn the PQ scene into an sRGB backdrop, reusing the
+    // composite root signature and descriptor heap. Never needed when the back buffer is already BGRA8.
+    // A creation failure does not block the bind: sessions without a backdrop demand never touch it, and with
+    // a demand EnsureGameFrameTexture returns false under the existing degrade rule.
+    if (m_format != DXGI_FORMAT_B8G8R8A8_UNORM) {
+        ID3DBlob* convertVs = nullptr;
+        ID3DBlob* unusedPs = nullptr;
+        ID3DBlob* convertPs = nullptr;
+        if (EnsureCompositeShaderBlobs(&convertVs, &unusedPs) && EnsureGameFrameConvertPsBlob(&convertPs) &&
+            convertVs && convertPs) {
+            D3D12_GRAPHICS_PIPELINE_STATE_DESC convertPso{};
+            convertPso.pRootSignature = m_rootSig;
+            convertPso.VS = { convertVs->GetBufferPointer(), convertVs->GetBufferSize() };
+            convertPso.PS = { convertPs->GetBufferPointer(), convertPs->GetBufferSize() };
+            convertPso.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+            convertPso.SampleMask = UINT_MAX;
+            convertPso.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+            convertPso.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+            convertPso.RasterizerState.DepthClipEnable = TRUE;
+            convertPso.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+            convertPso.NumRenderTargets = 1;
+            convertPso.RTVFormats[0] = DXGI_FORMAT_B8G8R8A8_UNORM;
+            convertPso.SampleDesc.Count = 1;
+            if (FAILED(m_d3d12Device->CreateGraphicsPipelineState(&convertPso, __uuidof(ID3D12PipelineState),
+                                                                  reinterpret_cast<void**>(&m_psoGameFrameConvert)))) {
+                LogWarn("Game frame HDR PQ conversion PSO unavailable; backdrop will degrade");
+            }
+        }
+        SafeRelease(&convertVs);
+        SafeRelease(&unusedPs);
+        SafeRelease(&convertPs);
+    }
 
     // 3. SRV 描述符堆 + overlay 纹理与场景纹理
     // 3. SRV descriptor heap + overlay texture and scene texture
@@ -768,6 +886,31 @@ bool PresentBackend::BindD3D11(IDXGISwapChain* swapChain,
     if (SUCCEEDED(hr)) hr = m_d3d11Device->CreateSamplerState(&samp, &m_d3d11Sampler);
 
     if (FAILED(hr)) { ReleaseGpuResources(false); return false; }
+
+    // 游戏帧转换 PS（可选）：与 D3D12 转换 PSO 同一份 HLSL，复用 m_d3d11Vs 的全屏三角形。编译或创建失败
+    // 不阻断绑定，有底图需求时 EnsureGameFrameTexture 按既有降级口径返回 false。
+    // Game-frame conversion PS (optional): same HLSL as the D3D12 conversion PSO, reusing m_d3d11Vs's
+    // fullscreen triangle. A compile/create failure does not block the bind; with a backdrop demand
+    // EnsureGameFrameTexture returns false under the existing degrade rule.
+    if (m_format != DXGI_FORMAT_B8G8R8A8_UNORM) {
+        ID3DBlob* convertPs = nullptr;
+        ID3DBlob* convertErr = nullptr;
+        const HRESULT convertHr = D3DCompile(kGameFrameConvertShaderSource, sizeof(kGameFrameConvertShaderSource),
+                                             "CMMGameFrameConvert11", nullptr, nullptr, "PS", "ps_5_0",
+                                             D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &convertPs, &convertErr);
+        if (FAILED(convertHr) && convertErr) {
+            LogError("Game frame conversion shader failed to compile: %s",
+                     static_cast<const char*>(convertErr->GetBufferPointer()));
+        }
+        SafeRelease(&convertErr);
+        if (SUCCEEDED(convertHr) && convertPs &&
+            FAILED(m_d3d11Device->CreatePixelShader(convertPs->GetBufferPointer(), convertPs->GetBufferSize(),
+                                                    nullptr, &m_d3d11GameFramePs))) {
+            LogWarn("Game frame HDR PQ conversion shader unavailable; backdrop will degrade");
+        }
+        SafeRelease(&convertPs);
+    }
+
     m_isD3D12 = false;
     m_bound = true;
     m_boundChainIdentity = CanonicalComIdentityToken(m_swapChain);
@@ -776,16 +919,38 @@ bool PresentBackend::BindD3D11(IDXGISwapChain* swapChain,
 }
 
 
-// 按当前帧尺寸与后台缓冲格式创建宿主自有的游戏画面副本；只有层声明需求后才会走到这里，绝不回读 CPU
-// Create the host-owned game-frame copy at the current frame size and back-buffer format; this runs only after a
-// layer declared the demand, and the copy never comes back to the CPU
+// 按当前帧尺寸与记录器图层目标的格式口径创建宿主自有的游戏画面副本；只有层声明需求后才会走到这里，绝不回读 CPU
+// Create the host-owned game-frame copy at the current frame size, following the recorder's layer-target format
+// rule; this runs only after a layer declared the demand, and the copy never comes back to the CPU
+// 格式口径与 EnsureDraw12/Record 的图层目标一致：HDR PQ 下图层目标是 BGRA8，副本也按 BGRA8 建，后台缓冲
+// 格式不同（如 R10G10B10A2）时采集改用转换 pass 填充；其余模式副本仍与后台缓冲同格式，整帧同格式拷贝。
+// The format rule matches the layer targets of EnsureDraw12/Record: under HDR PQ the layer target is BGRA8, so
+// the copy is BGRA8 too and the capture fills it through a conversion pass when the back-buffer format differs
+// (e.g. R10G10B10A2); other modes keep the back-buffer format and do a plain same-format full-frame copy.
 bool PresentBackend::EnsureGameFrameTexture() {
     if (m_width == 0 || m_height == 0) return false;
+    const bool hdrPq = GetColorMode() == 2;
+    const DXGI_FORMAT copyFormat = hdrPq ? DXGI_FORMAT_B8G8R8A8_UNORM : m_format;
+    const bool needConvert = copyFormat != m_format;
     if (m_isD3D12) {
         if (!m_d3d12Device) return false;
+        if (needConvert && (!m_psoGameFrameConvert || !m_rtvHeap || !m_rootSig || !m_srvHeap)) {
+            LogWarn("Game frame copy unavailable: HDR PQ conversion pipeline not ready (%ux%u format=%u)",
+                    m_width, m_height, static_cast<unsigned>(m_format));
+            return false;
+        }
         if (m_gameFrameSource.d3d12 && m_gameFrameSource.width == m_width &&
-            m_gameFrameSource.height == m_height && m_gameFrameSource.format == m_format)
+            m_gameFrameSource.height == m_height && m_gameFrameSource.format == copyFormat)
             return true;
+        if (m_gameFrameSource.d3d12 && !IsD3D12GpuIdle()) {
+            // 尺寸或格式变了（例如 HDR PQ 开关让副本格式在 BGRA8 与后台缓冲格式之间切换）：旧副本可能仍被
+            // 飞行中的命令列表引用，D3D12 不替应用保活资源，等 GPU 空闲再重建，本帧按降级口径跳过。
+            // The size or format changed (e.g. an HDR PQ toggle switches the copy format between BGRA8 and the
+            // back-buffer format): the old copy may still be referenced by in-flight command lists and D3D12
+            // does not keep resources alive for the app, so wait for the GPU to go idle before rebuilding and
+            // skip this frame under the degrade rule.
+            return false;
+        }
         ReleaseGameFrameTexture();
         D3D12_HEAP_PROPERTIES heap{};
         heap.Type = D3D12_HEAP_TYPE_DEFAULT;
@@ -795,11 +960,14 @@ bool PresentBackend::EnsureGameFrameTexture() {
         desc.Height = m_height;
         desc.DepthOrArraySize = 1;
         desc.MipLevels = 1;
-        // 与后台缓冲同格式：整帧拷贝因此是同格式复制，不需要任何转换，过滤时也按目标的像素口径采样。
-        // Same format as the back buffer, so the full-frame copy is a same-format copy with no conversion and
-        // filtering samples it on the target's own pixel scale.
-        desc.Format = m_format;
+        // 格式跟图层目标同口径（见函数头注释）：与后台缓冲同格式时整帧拷贝是同格式复制，不需要任何转换；
+        // HDR PQ 下是 BGRA8，采集改用转换 pass，因此纹理要带 ALLOW_RENDER_TARGET 并预留 RTV 描述符。
+        // The format follows the layer-target rule (see the header comment): when it matches the back buffer the
+        // full-frame copy is a same-format copy with no conversion; under HDR PQ it is BGRA8 and the capture uses
+        // a conversion pass, so the texture needs ALLOW_RENDER_TARGET and a reserved RTV descriptor.
+        desc.Format = copyFormat;
         desc.SampleDesc.Count = 1;
+        desc.Flags = needConvert ? D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET : D3D12_RESOURCE_FLAG_NONE;
         ID3D12Resource* texture = nullptr;
         // 初始状态取 GENERIC_READ：副本拷入后就常驻在这里（含 COPY_SOURCE 与 PIXEL_SHADER_RESOURCE），
         // 层目标铺底直接当拷贝源、之后需要采样也不用再迁移状态。
@@ -811,20 +979,32 @@ bool PresentBackend::EnsureGameFrameTexture() {
                                                           __uuidof(ID3D12Resource),
                                                           reinterpret_cast<void**>(&texture))) || !texture) {
             LogWarn("Game frame copy unavailable: CreateCommittedResource failed (%ux%u format=%u)",
-                    m_width, m_height, static_cast<unsigned>(m_format));
+                    m_width, m_height, static_cast<unsigned>(copyFormat));
             return false;
+        }
+        if (needConvert) {
+            // 转换 pass 的渲染目标视图固定放在 RTV 堆的最后一个槽位（kMaxBackBuffers+1）。
+            // The conversion pass's RTV lives in the last RTV heap slot (kMaxBackBuffers+1).
+            auto frameRtv = m_rtvHeap->GetCPUDescriptorHandleForHeapStart();
+            frameRtv.ptr += static_cast<SIZE_T>(kMaxBackBuffers + 1) * m_rtvStride;
+            m_d3d12Device->CreateRenderTargetView(texture, nullptr, frameRtv);
         }
         m_gameFrameSource.d3d12 = texture;
         m_gameFrameSource.d3d12State = D3D12_RESOURCE_STATE_GENERIC_READ;
         m_gameFrameSource.width = m_width;
         m_gameFrameSource.height = m_height;
-        m_gameFrameSource.format = m_format;
+        m_gameFrameSource.format = copyFormat;
         return true;
     }
 
     if (!m_d3d11Device) return false;
+    if (needConvert && !m_d3d11GameFramePs) {
+        LogWarn("Game frame copy unavailable: HDR PQ conversion shader not ready (%ux%u format=%u)",
+                m_width, m_height, static_cast<unsigned>(m_format));
+        return false;
+    }
     if (m_gameFrameTexture11 && m_gameFrameSource.width == m_width && m_gameFrameSource.height == m_height &&
-        m_gameFrameSource.format == m_format)
+        m_gameFrameSource.format == copyFormat)
         return true;
     ReleaseGameFrameTexture();
     D3D11_TEXTURE2D_DESC desc{};
@@ -832,15 +1012,16 @@ bool PresentBackend::EnsureGameFrameTexture() {
     desc.Height = m_height;
     desc.MipLevels = 1;
     desc.ArraySize = 1;
-    // 与后台缓冲同格式，理由同 D3D12 一侧。
-    // Same format as the back buffer, for the same reason as on D3D12.
-    desc.Format = m_format;
+    // 格式口径同 D3D12 一侧（见函数头注释）；需要转换采集时额外带渲染目标绑定并创建 RTV。
+    // Same format rule as on D3D12 (see the header comment); a conversion capture additionally needs the
+    // render-target bind flag and an RTV.
+    desc.Format = copyFormat;
     desc.SampleDesc.Count = 1;
     desc.Usage = D3D11_USAGE_DEFAULT;
-    desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    desc.BindFlags = D3D11_BIND_SHADER_RESOURCE | (needConvert ? D3D11_BIND_RENDER_TARGET : 0);
     if (FAILED(m_d3d11Device->CreateTexture2D(&desc, nullptr, &m_gameFrameTexture11)) || !m_gameFrameTexture11) {
         LogWarn("Game frame copy unavailable: CreateTexture2D failed (%ux%u format=%u)",
-                m_width, m_height, static_cast<unsigned>(m_format));
+                m_width, m_height, static_cast<unsigned>(copyFormat));
         return false;
     }
     if (FAILED(m_d3d11Device->CreateShaderResourceView(m_gameFrameTexture11, nullptr, &m_gameFrameSource.d3d11)) ||
@@ -850,9 +1031,19 @@ bool PresentBackend::EnsureGameFrameTexture() {
         m_gameFrameSource.d3d11 = nullptr;
         return false;
     }
+    if (needConvert) {
+        if (FAILED(m_d3d11Device->CreateRenderTargetView(m_gameFrameTexture11, nullptr, &m_gameFrameRtv11)) ||
+            !m_gameFrameRtv11) {
+            LogWarn("Game frame copy unavailable: CreateRenderTargetView failed (%ux%u)", m_width, m_height);
+            SafeRelease(&m_gameFrameRtv11);
+            SafeRelease(&m_gameFrameSource.d3d11);
+            SafeRelease(&m_gameFrameTexture11);
+            return false;
+        }
+    }
     m_gameFrameSource.width = m_width;
     m_gameFrameSource.height = m_height;
-    m_gameFrameSource.format = m_format;
+    m_gameFrameSource.format = copyFormat;
     return true;
 }
 
@@ -860,6 +1051,7 @@ bool PresentBackend::EnsureGameFrameTexture() {
 // Release the game-frame copy texture, its view and the handles; this frame stops copying as well
 void PresentBackend::ReleaseGameFrameTexture() {
     SafeRelease(&m_gameFrameSource.d3d11);
+    SafeRelease(&m_gameFrameRtv11);
     SafeRelease(&m_gameFrameTexture11);
     SafeRelease(&m_gameFrameSource.d3d12);
     m_gameFrameSource.d3d12State = D3D12_RESOURCE_STATE_GENERIC_READ;
@@ -971,23 +1163,76 @@ bool PresentBackend::SubmitD3D12(IDXGISwapChain* swapChain, ID3D12CommandQueue* 
 
     // 游戏画面副本和 PQ 合成都要在界面绘制之前读取原始后台缓冲。
     // Capture the original back buffer before drawing any UI, including on prepared frames.
-    const bool capture = m_copyGameFrame && m_gameFrameSource.d3d12;
+    // 本帧副本应有的格式与记录器的图层目标同口径（HDR PQ 下 BGRA8，否则后台缓冲格式）；格式不一致说明
+    // 录制与提交之间色彩模式切换了，本帧不拷贝也不交视图，图层按既有降级口径处理，下一帧记录时重建。
+    // The format this frame's copy should have follows the recorder's layer-target rule (BGRA8 under HDR PQ,
+    // back-buffer format otherwise); a mismatch means the color mode switched between record and submit, so no
+    // copy is taken and no view is handed over this frame — the layer takes the existing degrade path and the
+    // next record rebuilds the copy.
+    const DXGI_FORMAT wantedCopyFormat = hdrPq ? DXGI_FORMAT_B8G8R8A8_UNORM : m_format;
+    const bool capture = m_copyGameFrame && m_gameFrameSource.d3d12 &&
+        m_gameFrameSource.format == wantedCopyFormat;
+    // 副本格式与后台缓冲不同（HDR PQ + R10G10B10A2）时不能 CopyResource，采集改用转换 pass。
+    // When the copy format differs from the back buffer (HDR PQ + R10G10B10A2) CopyResource cannot be used;
+    // the capture goes through the conversion pass instead.
+    const bool convertCapture = capture && wantedCopyFormat != m_format;
     if (capture || hdrPq) {
         barrier(bb, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_SOURCE);
-        if (capture) {
-            auto* frame = m_gameFrameSource.d3d12;
-            barrier(frame, m_gameFrameSource.d3d12State, D3D12_RESOURCE_STATE_COPY_DEST);
-            list->CopyResource(frame, bb);
-            // 拷完回到 GENERIC_READ 常驻状态：层目标铺底直接拿它当拷贝源，无需再迁移。
-            // Back to the GENERIC_READ resting state after the copy: layer-target seeding takes it directly
-            // as a copy source with no further transition.
-            barrier(frame, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_GENERIC_READ);
-            m_gameFrameSource.d3d12State = D3D12_RESOURCE_STATE_GENERIC_READ;
-        }
         if (hdrPq) {
+            // 场景拷贝提前到游戏帧处理之前：转换 pass 与最终合成都从场景纹理采样。
+            // The scene copy moves ahead of the game-frame handling: both the conversion pass and the final
+            // composite sample the scene texture.
             barrier(m_sceneTex, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
             list->CopyResource(m_sceneTex, bb);
             barrier(m_sceneTex, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        }
+        if (capture) {
+            auto* frame = m_gameFrameSource.d3d12;
+            if (!convertCapture) {
+                barrier(frame, m_gameFrameSource.d3d12State, D3D12_RESOURCE_STATE_COPY_DEST);
+                list->CopyResource(frame, bb);
+                // 拷完回到 GENERIC_READ 常驻状态：层目标铺底直接拿它当拷贝源，无需再迁移。
+                // Back to the GENERIC_READ resting state after the copy: layer-target seeding takes it directly
+                // as a copy source with no further transition.
+                barrier(frame, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_GENERIC_READ);
+                m_gameFrameSource.d3d12State = D3D12_RESOURCE_STATE_GENERIC_READ;
+            } else {
+                // 转换 pass：全屏三角形把场景纹理（PQ）转成 sRGB 写进 BGRA8 副本，根签名、描述符堆与根常量
+                // 复用合成通道的；副本随后回到 GENERIC_READ 常驻状态，层目标铺底照旧拿它当拷贝源。
+                // Conversion pass: a fullscreen triangle turns the scene texture (PQ) into sRGB in the BGRA8
+                // copy, reusing the composite root signature, descriptor heap and root constants; the copy then
+                // returns to the GENERIC_READ resting state and layer-target seeding still takes it as a copy
+                // source.
+                barrier(frame, m_gameFrameSource.d3d12State, D3D12_RESOURCE_STATE_RENDER_TARGET);
+                auto frameRtv = m_rtvHeap->GetCPUDescriptorHandleForHeapStart();
+                frameRtv.ptr += static_cast<SIZE_T>(kMaxBackBuffers + 1) * m_rtvStride;
+                const D3D12_VIEWPORT vp{ 0.0f, 0.0f, static_cast<float>(m_width), static_cast<float>(m_height), 0.0f, 1.0f };
+                const D3D12_RECT scissor{ 0, 0, static_cast<LONG>(m_width), static_cast<LONG>(m_height) };
+                // 根常量 b0：mode（颜色模式）、white（SDR 白亮度 nits，转换 pass 据此做亮度逆映射）、
+                // studio（是否 limited range）、pad
+                // Root constants b0: mode (color mode), white (SDR white level in nits, used by the conversion
+                // pass for the inverse brightness mapping), studio (limited-range flag), pad
+                const float consts[4]{ static_cast<float>(mode), m_sdrWhiteNits, m_studioRange, 0.0f };
+                ID3D12DescriptorHeap* heaps[] = { m_srvHeap };
+                list->SetDescriptorHeaps(1, heaps);
+                list->SetGraphicsRootSignature(m_rootSig);
+                list->SetPipelineState(m_psoGameFrameConvert);
+                D3D12_GPU_DESCRIPTOR_HANDLE gpu0 = m_srvHeap->GetGPUDescriptorHandleForHeapStart();
+                D3D12_GPU_DESCRIPTOR_HANDLE gpu1 = gpu0;
+                gpu1.ptr += m_srvStride;
+                list->SetGraphicsRootDescriptorTable(0, gpu0);
+                list->SetGraphicsRootDescriptorTable(1, gpu1);
+                list->SetGraphicsRoot32BitConstants(2, 4, consts, 0);
+                list->RSSetViewports(1, &vp);
+                list->RSSetScissorRects(1, &scissor);
+                list->OMSetRenderTargets(1, &frameRtv, FALSE, nullptr);
+                list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                // 无顶点缓冲的全屏三角形（3 个顶点由 VS 的 SV_VertexID 生成）
+                // Fullscreen triangle without a vertex buffer (the 3 vertices are generated from SV_VertexID in the VS)
+                list->DrawInstanced(3, 1, 0, 0);
+                barrier(frame, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_GENERIC_READ);
+                m_gameFrameSource.d3d12State = D3D12_RESOURCE_STATE_GENERIC_READ;
+            }
         }
         barrier(bb, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
     } else {
@@ -1015,7 +1260,7 @@ bool PresentBackend::SubmitD3D12(IDXGISwapChain* swapChain, ID3D12CommandQueue* 
     // layers declaring include_game_frame can seed from it; the copy rests in GENERIC_READ and the recorder
     // uses it directly as a copy source, with no cross-object state sync.
     rendering::GameFrameView gameFrame;
-    if (GameFrameCopyAvailable() && m_gameFrameSource.d3d12) {
+    if (capture) {
         gameFrame.d3d12 = m_gameFrameSource.d3d12;
         gameFrame.format = m_gameFrameSource.format;
         gameFrame.width = m_gameFrameSource.width;
@@ -1123,7 +1368,52 @@ bool PresentBackend::SubmitD3D11(IDXGISwapChain* swapChain, const rendering::Gpu
 
     const int mode = GetColorMode();
     const bool hdrPq = mode == 2;
-    if (m_copyGameFrame && m_gameFrameTexture11) m_d3d11DrawCtx->CopyResource(m_gameFrameTexture11, bb);
+    // 副本格式口径与 D3D12 同（见 SubmitD3D12 注释）：HDR PQ 下 BGRA8，否则后台缓冲格式；录制与提交之间
+    // 色彩模式切换导致格式不一致时本帧不拷贝也不交视图，图层按既有降级口径处理。
+    // The copy format rule matches D3D12 (see the SubmitD3D12 comment): BGRA8 under HDR PQ, back-buffer format
+    // otherwise; a format mismatch from a color-mode switch between record and submit skips the copy and the
+    // view handover this frame, and the layer takes the existing degrade path.
+    const DXGI_FORMAT wantedCopyFormat = hdrPq ? DXGI_FORMAT_B8G8R8A8_UNORM : m_format;
+    const bool capture = m_copyGameFrame && m_gameFrameTexture11 && m_gameFrameSource.format == wantedCopyFormat;
+    const bool convertCapture = capture && wantedCopyFormat != m_format;
+    if (hdrPq) {
+        // 场景拷贝提前到 Record 之前：转换 pass 与最终合成都从场景纹理采样（原位置在 Record 之后）。
+        // The scene copy moves ahead of Record: both the conversion pass and the final composite sample the
+        // scene texture (it used to sit after Record).
+        m_d3d11DrawCtx->CopyResource(m_d3d11SceneTex, bb);
+    }
+    if (capture) {
+        if (!convertCapture) {
+            m_d3d11DrawCtx->CopyResource(m_gameFrameTexture11, bb);
+        } else {
+            // 转换 pass：全屏三角形把场景纹理（PQ）转成 sRGB 写进 BGRA8 副本，复用合成通道的全屏三角形 VS、
+            // 常量缓冲、混合/光栅/采样器状态；场景 SRV 绑在槽 1，与着色器的 t1 声明对应。
+            // Conversion pass: a fullscreen triangle turns the scene texture (PQ) into sRGB in the BGRA8 copy,
+            // reusing the composite pass's fullscreen-triangle VS, constant buffer and blend/raster/sampler
+            // states; the scene SRV is bound to slot 1, matching the shader's t1 declaration.
+            const float consts[4]{ static_cast<float>(mode), m_sdrWhiteNits, m_studioRange, 0.0f };
+            m_d3d11DrawCtx->UpdateSubresource(m_d3d11Cb, 0, nullptr, consts, 0, 0);
+            const D3D11_VIEWPORT vp{ 0.0f, 0.0f, static_cast<float>(m_width), static_cast<float>(m_height), 0.0f, 1.0f };
+            const float bf[4]{ 0, 0, 0, 0 };
+            ID3D11ShaderResourceView* srvs[2]{ nullptr, m_d3d11SceneSrv };
+            m_d3d11DrawCtx->OMSetRenderTargets(1, &m_gameFrameRtv11, nullptr);
+            m_d3d11DrawCtx->OMSetBlendState(m_d3d11Overwrite, bf, 0xffffffffu);
+            m_d3d11DrawCtx->RSSetState(m_d3d11Raster);
+            m_d3d11DrawCtx->RSSetViewports(1, &vp);
+            m_d3d11DrawCtx->IASetInputLayout(nullptr);
+            m_d3d11DrawCtx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            m_d3d11DrawCtx->VSSetShader(m_d3d11Vs, nullptr, 0);
+            m_d3d11DrawCtx->PSSetShader(m_d3d11GameFramePs, nullptr, 0);
+            m_d3d11DrawCtx->PSSetConstantBuffers(0, 1, &m_d3d11Cb);
+            m_d3d11DrawCtx->PSSetShaderResources(0, 2, srvs);
+            m_d3d11DrawCtx->Draw(3, 0);
+            // 绘制后解绑 SRV 与 RTV，避免后续 Record 的拷贝与绘制带着这些绑定冲突。
+            // Unbind the SRVs and the RTV after drawing so Record's copies and draws do not inherit conflicting bindings.
+            ID3D11ShaderResourceView* nullSrvs[2]{ nullptr, nullptr };
+            m_d3d11DrawCtx->PSSetShaderResources(0, 2, nullSrvs);
+            m_d3d11DrawCtx->OMSetRenderTargets(0, nullptr, nullptr);
+        }
+    }
     ++m_audit.frames;
     if (!nativeBatch.Instances().empty()) ++m_audit.drawnFrames; else ++m_audit.emptyFrames;
     auto* target = hdrPq ? m_d3d11OverlayRtv : rtv;
@@ -1135,7 +1425,7 @@ bool PresentBackend::SubmitD3D11(IDXGISwapChain* swapChain, const rendering::Gpu
     // 游戏帧底图视图：与 D3D12 同口径，本帧确实拷下副本才交给记录器。
     // Game-frame backdrop view: same rule as D3D12, handed over only when the copy was really taken.
     rendering::GameFrameView gameFrame;
-    if (GameFrameCopyAvailable() && m_gameFrameTexture11) {
+    if (capture) {
         gameFrame.d3d11 = m_gameFrameTexture11;
         gameFrame.format = m_gameFrameSource.format;
         gameFrame.width = m_gameFrameSource.width;
@@ -1148,7 +1438,9 @@ bool PresentBackend::SubmitD3D11(IDXGISwapChain* swapChain, const rendering::Gpu
     }
     if (hdrPq) {
         m_d3d11DrawCtx->OMSetRenderTargets(0, nullptr, nullptr);
-        m_d3d11DrawCtx->CopyResource(m_d3d11SceneTex, bb);
+        // 场景拷贝已提前到 Record 之前（转换 pass 与本通道都从场景纹理采样），这里不再重复拷贝。
+        // The scene copy already moved ahead of Record (both the conversion pass and this pass sample the scene
+        // texture), so it is not repeated here.
         const float consts[4]{ static_cast<float>(mode), m_sdrWhiteNits, m_studioRange, 0.0f };
         m_d3d11DrawCtx->UpdateSubresource(m_d3d11Cb, 0, nullptr, consts, 0, 0);
         const D3D11_VIEWPORT vp{ 0.0f, 0.0f, static_cast<float>(m_width), static_cast<float>(m_height), 0.0f, 1.0f };
