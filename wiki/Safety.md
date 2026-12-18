@@ -63,15 +63,15 @@ Registration, thread joins, graphics setup, and waiting inside DllMain can deadl
 
 ```cpp
 // The loader owns a reference from LoadLibrary and runs this on its control thread.
-bool TryUnloadStarter(HMODULE module) {
-    using Shutdown = BOOL (*)();
-    auto stop = reinterpret_cast<Shutdown>(GetProcAddress(module, "StarterMod_Shutdown"));
+bool TryUnloadSample(HMODULE module) {
+    using Shutdown = int (*)();
+    auto stop = reinterpret_cast<Shutdown>(GetProcAddress(module, "SampleMod_Shutdown"));
     if (!stop || !stop()) return false;
     return FreeLibrary(module) != FALSE;
 }
 ```
 
-The [starter example](../examples/cpp/starter_mod/starter_mod.cpp) keeps a module reference while registered.
+The [sample mod](../tests/sample_mod/sample_mod.cpp) stops its registration worker and unregisters from the host in its shutdown export.
 Call the export before unloading, outside callbacks and the loader lock, while the host is still available.
 A false result means the loader must retain its reference and retry later. Startup may still be running or
 the host may have refused unregistration. Serialize unload requests. Do not wait in DllMain.

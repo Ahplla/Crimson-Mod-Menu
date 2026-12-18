@@ -20,7 +20,7 @@ The C++ SDK includes drawing batches, reusable images and effects. See [drawing 
 2. Copy those downloaded files into your mod project's include folder (for example, your_mod\include) and add that folder to your compiler include path. Pure C projects omit crimson_mod_menu.hpp.
 3. Do not link against any .lib file. Your mod compiles as a Windows x64 .asi or .dll and resolves CrimsonModMenu.asi dynamically at runtime.
 4. For runtime testing, download CrimsonModMenu.asi from [Nexus Mods](https://www.nexusmods.com/crimsondesert/mods/4701), and place both CrimsonModMenu.asi and your built mod .asi inside Crimson Desert\bin64.
-5. Complete minimal starter project files are available in the [starter_mod folder on GitHub](https://github.com/dofo7777/Crimson-Mod-Menu/tree/master/examples/cpp/starter_mod).
+5. Complete example mod files are available in the [sample_mod folder on GitHub](https://github.com/dofo7777/Crimson-Mod-Menu/tree/master/tests/sample_mod).
 
 | Build target | Language standard | Required files from include folder | Runtime dependency |
 | --- | --- | --- | --- |

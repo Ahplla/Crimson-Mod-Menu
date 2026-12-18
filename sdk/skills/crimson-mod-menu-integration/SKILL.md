@@ -9,7 +9,7 @@ Use the mod's current behavior and project rules as the starting point. Locate t
 
 | Task | Start here |
 | --- | --- |
-| New ASI mod | wiki/Quickstart.md, examples/cpp/starter_mod, and wiki/Cpp.md. Prefer crimson::App, crimson::Setting, crimson::ModRunner, host persistence, and managed logging. |
+| New ASI mod | wiki/Quickstart.md, tests/sample_mod, and wiki/Cpp.md. Prefer crimson::App, crimson::Setting, crimson::ModRunner, host persistence, and managed logging. |
 | Migrate INIMETA or INI Master, or convert JSON to ASI | [Migration and External INI](references/MIGRATION_GUIDE.md). Map all existing keys, ranges, hotkeys, and gameplay application points before wiring controls. |
 | Maintain, fix, or update an integration | Trace affected registration, callbacks, and capabilities against the target SDK headers (include/crimson_mod_menu_api.h and include/crimson_mod_menu.hpp). Check wiki/Troubleshooting.md for runtime issues. |
 

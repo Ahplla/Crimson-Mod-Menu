@@ -278,54 +278,6 @@ int VerifyEnableAndCapture() {
 
 } // namespace
 
-// Run in a dedicated test process. The fixture forwards registration to the real
-// registry and refuses the first unregister request, as a busy host would.
-int TestStarterShutdown() {
-    namespace fs = std::filesystem;
-    wchar_t path[MAX_PATH]{};
-    LIFE_EXPECT(GetModuleFileNameW(nullptr, path, MAX_PATH));
-    const auto bin = fs::path(path).parent_path();
-    const auto dir = fs::temp_directory_path() / ("cmm_starter_" + std::to_string(GetCurrentProcessId()));
-    const auto host = dir / L"CrimsonModMenu.asi";
-    LIFE_EXPECT(!GetModuleHandleW(L"CrimsonModMenu.asi") && fs::create_directory(dir));
-    LIFE_EXPECT(fs::copy_file(bin / L"cmm_api_query_host.dll", host));
-    const auto fixture = LoadLibraryW(host.c_str());
-    LIFE_EXPECT(fixture);
-    const auto configure = reinterpret_cast<void (*)(const CrimsonModMenuApiV1*, int)>(
-        GetProcAddress(fixture, "CmmFixture_SetApi"));
-    LIFE_EXPECT(configure);
-    static int attempts = 0;
-    auto api = TestApi();
-    api.unregister_mod_owned = [](const char* id, uint64_t owner) {
-        if (++attempts == 1) return 0;
-        return TestApi().unregister_mod_owned(id, owner);
-    };
-    configure(&api, 5);
-    auto& registry = cmm::ModRegistry::Instance();
-    registry.Clear();
-    const auto starter = LoadLibraryW((bin / L"starter_mod.asi").c_str());
-    LIFE_EXPECT(starter);
-    const auto stop = reinterpret_cast<BOOL (*)()>(GetProcAddress(starter, "StarterMod_Shutdown"));
-    LIFE_EXPECT(stop);
-    const auto registered = [&] { return HasRegisteredMod(registry, "starter_example_mod"); };
-    for (int i = 0; i < 500 && !registered(); ++i) Sleep(10);
-    LIFE_EXPECT(registered());
-    for (int i = 0; i < 500 && !attempts; ++i) {
-        LIFE_EXPECT(!stop());
-        Sleep(10);
-    }
-    LIFE_EXPECT(attempts == 1 && registered());
-    LIFE_EXPECT(stop() && !registered());
-    LIFE_EXPECT(stop() && attempts == 2);
-    LIFE_EXPECT(FreeLibrary(starter));
-    for (int i = 0; i < 500 && GetModuleHandleW(L"starter_mod.asi"); ++i) Sleep(10);
-    LIFE_EXPECT(!GetModuleHandleW(L"starter_mod.asi"));
-    LIFE_EXPECT(FreeLibrary(fixture));
-    LIFE_EXPECT(fs::remove(host) && fs::remove(dir));
-    std::printf("[PASS] TestStarterShutdown refusal, retry and unload\n");
-    return 0;
-}
-
 // 依次验证注册归属与回调数据引用。
 // Verify registration ownership and callback data references in order.
 int TestModRegistrationOwnership() {
