@@ -599,15 +599,9 @@ int TestAtlasGradientAndUiBitmapKinds() {
         std::uint8_t pixel[4]{};
         HEADLESS_EXPECT(target.Sample(32, 32, pixel));
         std::printf("[PROBE] ui bitmap 1x1 white tint bgra=%u,%u,%u,%u\n", pixel[0], pixel[1], pixel[2], pixel[3]);
-        // 块边没有内缩半个 texel，因此四边形边缘的采样会与相邻的空 texel 混合，四个通道一起按同一比例缩小；
-        // 真正要钉住的是未预乘颜色与 alpha 的比值（白着色下就是位图本身），而不是绝对值。
-        // The block edge is not inset by half a texel, so sampling near the quad border blends with the empty
-        // neighbouring texel and scales all four channels by the same factor; what must be pinned is the ratio of
-        // the un-premultiplied colour to alpha (the bitmap itself under a white tint), not the absolute value.
-        HEADLESS_EXPECT(pixel[3] >= 120 && pixel[3] <= 128);
-        HEADLESS_EXPECT(std::abs(int(pixel[0]) * 2 - int(pixel[3])) <= 3);
-        HEADLESS_EXPECT(std::abs(int(pixel[1]) * 4 - int(pixel[3])) <= 3);
-        HEADLESS_EXPECT(std::abs(int(pixel[2]) - int(pixel[3])) <= 3);
+        HEADLESS_EXPECT(std::memcmp(pixel, bitmap.data(), 4) == 0);
+        HEADLESS_EXPECT(target.Sample(63, 63, pixel));
+        HEADLESS_EXPECT(std::memcmp(pixel, bitmap.data(), 4) == 0);
 
         // 着色乘算：绿色分量减半后输出同样减半，alpha 不变。
         // Tint multiplication: halving the green channel halves it in the output while alpha stays put.
@@ -622,10 +616,52 @@ int TestAtlasGradientAndUiBitmapKinds() {
         HEADLESS_EXPECT(tinted.Sample(32, 32, pixel));
         std::printf("[PROBE] ui bitmap 1x1 green halved bgra=%u,%u,%u,%u\n", pixel[0], pixel[1], pixel[2],
                     pixel[3]);
-        HEADLESS_EXPECT(pixel[3] >= 120 && pixel[3] <= 128);
+        HEADLESS_EXPECT(pixel[3] == 128);
         HEADLESS_EXPECT(std::abs(int(pixel[0]) * 2 - int(pixel[3])) <= 3);
         HEADLESS_EXPECT(std::abs(int(pixel[1]) * 8 - int(pixel[3])) <= 3);
         HEADLESS_EXPECT(std::abs(int(pixel[2]) - int(pixel[3])) <= 3);
+    }
+    {
+        // 整图拉伸和裁剪后的平铺都必须保持边缘颜色。
+        // Stretch the full bitmap and tile it with partial tiles at both ends.
+        GfxRecord record;
+        record.Attach(kSize, kSize);
+        const std::uint8_t red[]{0, 0, 255, 255};
+        const std::uint8_t blue[]{255, 0, 0, 255};
+        cmm::gfx::Bitmap* raw = nullptr;
+        HEADLESS_EXPECT(record.surface.CreateBitmapFromPixels(red, 1, 1, 4, &raw));
+        cmm::gfx::BitmapHolder bitmap(raw);
+        record.surface.DrawBitmap(bitmap.get(), {0, 0, 64, 32});
+        cmm::gfx::Brush* brushRaw = nullptr;
+        HEADLESS_EXPECT(record.surface.CreateBitmapBrush(bitmap.get(), &brushRaw));
+        cmm::gfx::BrushHolder brush(brushRaw);
+        auto transform = cmm::gfx::Matrix::Scale(11, 9);
+        transform.dx = 3;
+        transform.dy = -2;
+        brush->SetTransform(transform);
+        record.surface.FillRectangle({0, 32, 64, 64}, brush.get());
+        HEADLESS_EXPECT(record.batch.AddUiBitmap(0xC0FFEEull, blue, 1, 1, 4, 1));
+        HeadlessTarget target;
+        target.Resize(kSize, kSize);
+        HEADLESS_EXPECT(target.Draw(record.batch));
+        for (std::size_t i = 0; i < target.Pixels().size(); i += 4)
+            HEADLESS_EXPECT(std::memcmp(target.Pixels().data() + i, red, 4) == 0);
+    }
+    {
+        // 裁剪不能改变原图内部的线性插值。
+        // A fractional crop must preserve interpolation between texels in the same bitmap.
+        const std::uint8_t pair[]{0, 0, 255, 255, 255, 0, 0, 255};
+        GpuDrawBatch batch;
+        batch.Begin(nullptr);
+        HEADLESS_EXPECT(batch.AddUiBitmap(1, pair, 2, 1, 8, 1));
+        HEADLESS_EXPECT(batch.UiQuad(1, 0, 0, 2, 1, {0.75f, 0, 1.25f, 1},
+                                     Rgba(255, 255, 255, 255), {0, 0, 2, 1}));
+        HeadlessTarget target;
+        target.Resize(2, 1);
+        HEADLESS_EXPECT(target.Draw(batch));
+        const auto& pixels = target.Pixels();
+        HEADLESS_EXPECT(ChannelNear(pixels[0], 96) && ChannelNear(pixels[2], 159));
+        HEADLESS_EXPECT(ChannelNear(pixels[4], 159) && ChannelNear(pixels[6], 96));
     }
     std::printf("[PASS] HeadlessRenderAtlasGradientAndUiBitmapKinds\n");
     return 0;

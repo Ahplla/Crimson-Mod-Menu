@@ -336,8 +336,13 @@ void DrawInstances(const SurfaceView& canvas, const std::vector<GpuDrawBatch::In
                     tx = (x - item.bounds[0]) / spanX;
                     ty = (y - item.bounds[1]) / spanY;
                 }
-                const auto texel = SampleLinear(sources.uiAtlas, Lerp(item.texture[0], item.texture[2], tx),
-                                                Lerp(item.texture[1], item.texture[3], ty), EdgeRule::Clamp);
+                const auto sampleAxis = [&](unsigned axis, float t) {
+                    const float first = item.texture[axis];
+                    const float last = item.texture[axis + 2];
+                    return std::clamp(Lerp(first, last, t), first + item.color1[axis],
+                                      last + item.color1[axis + 2]);
+                };
+                const auto texel = SampleLinear(sources.uiAtlas, sampleAxis(0, tx), sampleAxis(1, ty), EdgeRule::Clamp);
                 const float alpha = (std::max)(texel.a, 0.00001f);
                 color.r = texel.r / alpha * item.color[0];
                 color.g = texel.g / alpha * item.color[1];

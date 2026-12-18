@@ -498,7 +498,9 @@ float4 PS(Vertex input) : SV_TARGET {
         } else {
             t = (p - item.bounds.xy) / (item.bounds.zw - item.bounds.xy);
         }
-        float4 texel = uiAtlas.Sample(sampler0, lerp(item.uvRect.xy, item.uvRect.zw, t));
+        float2 uv = lerp(item.uvRect.xy, item.uvRect.zw, t);
+        float4 limits = item.uvRect + item.color1;
+        float4 texel = uiAtlas.Sample(sampler0, clamp(uv, limits.xy, limits.zw));
         color = float4(texel.rgb / max(texel.a, 0.00001) * item.color.rgb, texel.a * item.color.a);
         if (white > 0) color.rgb = LinearSrgb(color.rgb) * (white / 80.0);
         color.a *= shapeClipCoverage;
@@ -1802,6 +1804,24 @@ bool GpuDrawBatch::AddUiBitmap(std::uint64_t id, const std::uint8_t* pixels, uns
     return true;
 }
 
+void GpuDrawBatch::SetUiTexture(Instance& instance, const Region& region, const Rect& source) {
+    const float x = float(region.x), y = float(region.y);
+    const float w = float(region.width), h = float(region.height);
+    auto& uv = instance.texture;
+    uv[0] = (x + (std::max)(0.f, source.left)) / UiAtlasWidth;
+    uv[1] = (y + (std::max)(0.f, source.top)) / UiAtlasHeight;
+    uv[2] = (x + (std::min)(w, source.right)) / UiAtlasWidth;
+    uv[3] = (y + (std::min)(h, source.bottom)) / UiAtlasHeight;
+
+    // kind 6 用 color1 存储从源矩形到整张位图边缘纹素中心的偏移，保留裁剪与内边距。
+    // For kind 6, color1 holds offsets from the source UVs to the first and last texel centers
+    // of the whole bitmap. Clipped tiles and padded sprites keep their original sampling phase.
+    instance.color1[0] = (x + 0.5f) / UiAtlasWidth - uv[0];
+    instance.color1[1] = (y + 0.5f) / UiAtlasHeight - uv[1];
+    instance.color1[2] = (x + w - 0.5f) / UiAtlasWidth - uv[2];
+    instance.color1[3] = (y + h - 0.5f) / UiAtlasHeight - uv[3];
+}
+
 bool GpuDrawBatch::UiQuad(std::uint64_t id, float left, float top, float right, float bottom,
                           const Rect& source, CrimsonColorRGBA tint, const Rect& clip) {
     if (!std::isfinite(left) || !std::isfinite(top) || !std::isfinite(right) || !std::isfinite(bottom))
@@ -1811,17 +1831,13 @@ bool GpuDrawBatch::UiQuad(std::uint64_t id, float left, float top, float right, 
     if (found == images_.end()) return false;
     if (instances_.size() >= MaxInstances) return acceptedAll_ = false;
     const std::size_t first = instances_.size();
-    const auto& region = found->second.region;
-    const float u0 = (float(region.x) + (std::max)(0.0f, source.left)) / UiAtlasWidth;
-    const float v0 = (float(region.y) + (std::max)(0.0f, source.top)) / UiAtlasHeight;
-    const float u1 = (float(region.x) + (std::min)(float(region.width), source.right)) / UiAtlasWidth;
-    const float v1 = (float(region.y) + (std::min)(float(region.height), source.bottom)) / UiAtlasHeight;
     Instance instance{{left, top, right, bottom},
         {tint.r / 255.f, tint.g / 255.f, tint.b / 255.f, tint.a / 255.f},
         {6.f, 0.f, 0.f, 0.f},
-        {u0, v0, u1, v1},
+        {},
         {clip.left, clip.top, clip.right, clip.bottom},
         {}};
+    SetUiTexture(instance, found->second.region, source);
     // 混合模式随实例携带，落在参数块唯一空闲的第四个 float 上，实例布局不变。
     // The blend mode rides with the instance in the parameter block's only unused fourth float, so the layout
     // does not change.
@@ -1851,11 +1867,6 @@ bool GpuDrawBatch::UiQuadCorners(std::uint64_t id, const Point& topLeft, const P
     if (std::fabs(ux * vy - uy * vx) <= 1.0e-6f) return true;
     if (instances_.size() >= MaxInstances) return acceptedAll_ = false;
     const std::size_t first = instances_.size();
-    const auto& region = found->second.region;
-    const float u0 = (float(region.x) + (std::max)(0.0f, source.left)) / UiAtlasWidth;
-    const float v0 = (float(region.y) + (std::max)(0.0f, source.top)) / UiAtlasHeight;
-    const float u1 = (float(region.x) + (std::min)(float(region.width), source.right)) / UiAtlasWidth;
-    const float v1 = (float(region.y) + (std::min)(float(region.height), source.bottom)) / UiAtlasHeight;
     // bounds 的左上角必须是四边形的原点角：着色器按 bounds.xy + u*basis.xy + v*basis.zw 摆顶点，
     // 写入包围框左上角会把整个平行四边形平移错位。右下角仍记录四角的包围框，供裁剪与统计使用。
     // bounds' top-left must be the quad's origin corner: the shader places vertices as
@@ -1868,9 +1879,10 @@ bool GpuDrawBatch::UiQuadCorners(std::uint64_t id, const Point& topLeft, const P
     Instance instance{{left, top, right, bottom},
         {tint.r / 255.f, tint.g / 255.f, tint.b / 255.f, tint.a / 255.f},
         {6.f, 0.f, 0.f, 0.f},
-        {u0, v0, u1, v1},
+        {},
         {clip.left, clip.top, clip.right, clip.bottom},
         {ux, uy, vx, vy}};
+    SetUiTexture(instance, found->second.region, source);
     // 混合模式随实例携带，落在参数块唯一空闲的第四个 float 上，实例布局不变。
     // The blend mode rides with the instance in the parameter block's only unused fourth float, so the layout
     // does not change.
