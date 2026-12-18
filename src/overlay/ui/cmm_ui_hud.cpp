@@ -375,8 +375,11 @@ void RenderCompactPerformanceOverlay(const CrimsonModMenuApiV1& api, float scree
     // [GameCSS] cdcommon_font.css:10 .font-text-main 的字体由宿主统一选择。
     // [GameCSS] cdcommon_font.css:10 .font-text-main lets the host select the font for all text commands.
     const CrimsonColorRGBA white{246, 240, 240, 255}, grey{150, 150, 144, 255};
-    const CrimsonDrawTextParams value{fontPx, &white, 0, 0, 0, nullptr};
-    const CrimsonDrawTextParams label{fontPx, &grey, 0, 0, 0, nullptr};
+    // 宿主自建的参数块必须填写 struct_size 首字段，否则宿主按旧版探测会把它当成旧布局读错 font_size。
+    // Host-built parameter blocks must fill the struct_size first field, or the host's legacy probe misreads
+    // them as the old layout and reads font_size from the wrong offset.
+    const CrimsonDrawTextParams value{sizeof(CrimsonDrawTextParams), fontPx, &white, 0, 0, 0, nullptr};
+    const CrimsonDrawTextParams label{sizeof(CrimsonDrawTextParams), fontPx, &grey, 0, 0, 0, nullptr};
     float y = top + g_res.padding;
     size_t advanceIndex = 0;
     for (const auto& row : g_frame.rows) {

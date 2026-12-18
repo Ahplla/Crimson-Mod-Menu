@@ -1,6 +1,6 @@
 # Per-function API Reference
 
-Every public Crimson Mod Menu operation lives in one version 1 table. CrimsonModMenuApiV1 carries api_version, struct_size and 135 function slots, which is 1088 bytes on Windows x64. This page documents each slot once, in the order the members appear in the table, grouped into the areas listed in the [table of contents](#table-of-contents). Every section states the exact declared signature of the slot, the matching crimson:: helper, parameter limits, return and older-host behaviour, ownership rules, a short C example that calls the slot through the table, and the equivalent C++ snippet where a wrapper exists.
+Every public Crimson Mod Menu operation lives in one version 1 table. CrimsonModMenuApiV1 carries api_version, struct_size and 137 function slots, which is 1104 bytes on Windows x64. This page documents each slot once, in the order the members appear in the table, grouped into the areas listed in the [table of contents](#table-of-contents). Every section states the exact declared signature of the slot, the matching crimson:: helper, parameter limits, return and older-host behaviour, ownership rules, a short C example that calls the slot through the table, and the equivalent C++ snippet where a wrapper exists.
 
 ## How to read a section
 
@@ -165,6 +165,7 @@ Rows follow the section order below; the # column is the slot position in the ta
 | Misc | 112 | read_key_down | `Client::IsKeyDown` | Sample physical keyboard state |
 | Misc | 113 | read_gamepad | `Client::ReadGamepad` | Sample physical controller state |
 | Misc | 124 | is_input_captured | None | Report whether the host is capturing game input |
+| Misc | 137 | get_frame_counter | `Client::GetFrameCounter` | Monotonically increasing presented-frame counter for frame-number timing |
 
 ## Table of contents
 
@@ -203,7 +204,7 @@ Rows follow the section order below; the # column is the slot position in the ta
 17. [Host-managed files and INI documents](#17-host-managed-files-and-ini-documents)
     [get_mod_data_dir](#86-get_mod_data_dir) · [get_mod_file_path](#87-get_mod_file_path) · [file_open](#88-file_open) · [file_read](#89-file_read) · [file_write](#90-file_write) · [file_seek](#91-file_seek) · [file_size](#92-file_size) · [file_flush](#93-file_flush) · [file_close](#94-file_close) · [file_replace](#95-file_replace) · [file_delete](#96-file_delete) · [file_exists](#97-file_exists) · [file_import_legacy](#98-file_import_legacy) · [file_copy](#99-file_copy) · [ini_parse](#100-ini_parse) · [ini_release](#101-ini_release) · [ini_get](#102-ini_get) · [ini_visit](#103-ini_visit) · [ini_set](#104-ini_set) · [ini_append](#105-ini_append) · [ini_copy_text](#106-ini_copy_text) · [ini_update](#107-ini_update)
 18. [Misc](#18-misc)
-    [is_menu_open](#17-is_menu_open) · [copy_active_language](#30-copy_active_language) · [get_overlay_frame_info](#85-get_overlay_frame_info) · [read_key_down](#112-read_key_down) · [read_gamepad](#113-read_gamepad) · [is_input_captured](#124-is_input_captured)
+    [is_menu_open](#17-is_menu_open) · [copy_active_language](#30-copy_active_language) · [get_overlay_frame_info](#85-get_overlay_frame_info) · [read_key_down](#112-read_key_down) · [read_gamepad](#113-read_gamepad) · [is_input_captured](#124-is_input_captured) · [get_frame_counter](#137-get_frame_counter)
 
 Areas are ordered by their first slot. Inside an area, slots keep their table order. [Reference](Reference.md) lists the same members in a single sortable table, and [Versions](Versions.md#compatible-table-prefixes) gives the byte offset of every appended slot.
 
@@ -1895,6 +1896,29 @@ client.Submit(batch);   // clears the list after submission
 
 See also: [Submitting commands](Overlays.md#submitting-commands), [C++ drawing batches](Overlays.md#c-drawing-batches), [Curves and textured meshes](Overlays.md#curves-and-textured-meshes).
 
+#### Text style parameters (CrimsonDrawTextParams)
+
+Text commands (CRIMSON_DRAW_TEXT_UTF8 / CRIMSON_DRAW_TEXT_WIDE) take an optional `text_style` pointer to a `CrimsonDrawTextParams`. The structure is versioned by its first field: **always set `struct_size` to `sizeof(CrimsonDrawTextParams)`** before filling the rest. The host guards every field read by `struct_size` and the field offset (the `CRIMSON_TEXT_PARAMS_HAS(params, member)` macro mirrors this check), so a shorter block simply lacks the tail fields.
+
+Earlier hosts and mods used a 40-byte layout with no `struct_size` and `font_size` at offset 0 (`CRIMSON_DRAW_TEXT_PARAMS_LEGACY_BYTES`). A current host still accepts those blocks: it probes the first 32-bit word and treats a value inside a plausible struct-size window as the versioned layout, anything else as the legacy layout (a legacy block's first word is the `font_size` float bit pattern, which no sane font size lands inside the window). Legacy callers keep their exact old behavior and the new tail fields read as zero, so old binaries keep working unchanged. The one rule for new code: fill `struct_size`, otherwise the host cannot tell your block apart from a legacy one and reads `font_size` from the wrong offset. The C++ wrapper does this for you: `crimson::TextStyle` fills `struct_size` in `Apply`, and `Client::Text(text, x, y, w, h, style)` takes a `TextStyle` directly.
+
+Fields, in order: `struct_size`, `font_size` (<=0 defaults to 18), `color` (NULL defaults to pure white), `shadowed` (1 enables the 2px #181818 native shadow; a null params pointer defaults the shadow to on), `text_alignment` (0 leading, 1 center, 2 trailing), `paragraph_alignment` (0 near, 1 center, 2 far), `custom_font_family` (NULL binds the extracted game font), then the tail fields below.
+
+- `bold` (uint32_t): when non-zero, glyphs are rasterized with synthetic bold — the host expands the FreeType outline by about 1/24 em before rendering. Advances and reported metrics are unchanged, so layout and `measure_text` results are identical to non-bold text; bitmap-only faces without an outline stay as they are.
+- `stroke_width` (float): vector stroke width in logical pixels, scaled to device pixels by the active draw transform and rounded up to a whole-pixel dilation radius (minimum 1px, capped at 16 device pixels). When > 0, the text is stroked with `stroke_color` **in addition to** the fill — the stroke is emitted under the fill glyphs. <= 0 or a non-finite value disables the stroke. The stroke reuses the host's max-coverage dilation kernel (the same kernel the game's own 1px keyguide stroke uses), generalized to the requested radius.
+- `stroke_color` (CrimsonColorRGBA): the stroke color, read only when `stroke_width` > 0.
+
+`measure_text` (slot 133) accepts the same block; bold and stroke do not change the reported layout metrics. Example (C++):
+
+```cpp
+crimson::TextStyle style;
+style.fontSize = 18.0f;
+style.bold = true;
+style.strokeWidth = 1.5f;
+style.strokeColor = CrimsonColorRGBA{0, 0, 0, 255};
+client.Text(L"HUD", 40.0f, 40.0f, 200.0f, 32.0f, style);
+```
+
 ### 130. draw_editor
 
 ```c
@@ -2010,9 +2034,9 @@ C++ wrapper: crimson::Client::CreateImage(pixels, width, height, stride, byte_co
 
 Purpose: Registers a resident image. The pixels are uploaded here and nowhere else; the returned identity is then drawn once per frame by a CRIMSON_DRAW_IMAGE command submitted through submit_draw_commands, and that command carries no pixels. CRIMSON_DRAW_BGRA instead re-sends the full pixel block on every submission, so artwork that is redrawn every frame, such as row materials, should be registered once here.
 
-Parameters: pixels points at premultiplied BGRA8 rows, width and height are non-zero, stride is at least width * 4, and byte_count covers every row (stride * height must fit within byte_count). The resident image atlas is a fixed 2048 by 4096 BGRA8 block (32 MiB) separate from the glyph atlas, so oversized or numerous registrations can fail.
+Parameters: pixels points at premultiplied BGRA8 rows, width and height are non-zero, stride is at least width * 4, and byte_count covers every row (stride * height must fit within byte_count). The resident image atlas is a texture array of independent 2048 by 2048 BGRA8 slices (16 MiB each) separate from the glyph atlas. It starts with one slice and adds a slice whenever the current slice no longer fits a new registration, so numerous registrations keep succeeding as mods accumulate. A single image fits within one slice, so width and height each stay within 2048 pixels, and an image larger than that fails registration.
 
-Returns: a non-zero image identity on success and 0 on failure (invalid arguments, a full atlas, or an older host without the slot). An older host exposes a null pointer, so the call cannot be made; crimson::Client::CreateImage then returns an invalid ResidentImage whose Id() is 0.
+Returns: a non-zero image identity on success and 0 on failure (invalid arguments, an image larger than one slice, an atlas that reached its slice cap, or an older host without the slot). An older host exposes a null pointer, so the call cannot be made; crimson::Client::CreateImage then returns an invalid ResidentImage whose Id() is 0.
 
 Ownership: the host copies the pixels before returning, so the caller may free its buffer when the call returns. The identity stays valid across frames until destroy_image; register a given image once rather than every frame, keep the identity for the session and release it on unload.
 
@@ -5302,11 +5326,52 @@ bool HostCapturesInput(const crimson::Client& client) {
 
 See also: [Detecting host input capture](Enabling-Mods.md#detecting-host-input-capture), [What the host stops](Enabling-Mods.md#what-the-host-stops).
 
+### 137. get_frame_counter
+
+```c
+uint64_t (*get_frame_counter)(void);
+```
+
+C++ wrapper: crimson::Client::GetFrameCounter()
+
+Purpose: Returns a frame number counter for timing logic that only needs to know which presented frame it is on, without the retired get_overlay_frame_info struct. The counter increments once per presented frame that passes the host's window and proxy filters (the same accepted-present rule the host's frame statistics use), so auxiliary windows and native frame-generation proxy presents are not counted.
+
+Parameters: none.
+
+Returns: the number of accepted presented frames since the host process started. The value is monotonically increasing and is not reset when the host's frame-statistics snapshot resets, so the difference between two readings is always a non-negative frame count. Returns 0 on a host without the slot; the C++ wrapper returns 0 there as well.
+
+Ownership: a pure query with no side effects; callable from any thread, including workers and callbacks, and it never touches GPU resources.
+
+Example (C):
+
+```c
+static uint64_t FrameNow(const CrimsonModMenuApiV1* api) {
+    if (!api || !CRIMSON_API_HAS(*api, get_frame_counter)) return 0;
+    return api->get_frame_counter();
+}
+
+/* Run a task every 60 presented frames: */
+static void OnTick(const CrimsonModMenuApiV1* api) {
+    static uint64_t last = 0;
+    const uint64_t now = FrameNow(api);
+    if (now - last >= 60) { last = now; DoPeriodicWork(); }
+}
+```
+
+Example (C++):
+
+```cpp
+const uint64_t frame = client.GetFrameCounter();
+if (frame - lastFrame >= 60) { lastFrame = frame; DoPeriodicWork(); }
+```
+
+See also: [get_overlay_frame_info](#85-get_overlay_frame_info) (retired slot this replaces for frame-number timing), [Compatible table prefixes](Versions.md#compatible-table-prefixes).
+
 ## Related pages
 
 | Page | What it adds to this reference |
 | --- | --- |
-| [Reference](Reference.md) | The same 132 members in one flat table with return values |
+| [Reference](Reference.md) | The same 137 members in one flat table with return values |
 | [Versions](Versions.md#compatible-table-prefixes) | Byte offsets, size boundaries and capability checks |
 | [C++ Client and Helpers](Cpp.md) | Every `crimson::` wrapper in one place |
 | [Registration](Registration.md) | Identity, callbacks, ownership handles |

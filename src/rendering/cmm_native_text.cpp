@@ -2,6 +2,7 @@
 
 #include <ft2build.h>
 #include FT_FREETYPE_H
+#include FT_OUTLINE_H
 #include FT_SFNT_NAMES_H
 #include <windows.h>
 #include <hb.h>
@@ -181,12 +182,21 @@ bool NativeFont::ShapeLine(std::string_view utf8, float pixelSize, std::vector<P
     return true;
 }
 
-bool NativeFont::Rasterize(std::uint32_t index, float pixelSize, GlyphMask& result) {
+bool NativeFont::Rasterize(std::uint32_t index, float pixelSize, GlyphMask& result, bool bold) {
     result = {};
     if (!ValidSize(pixelSize) ||
         FT_Set_Char_Size(impl_->face, 0, static_cast<FT_F26Dot6>(std::lround(pixelSize * 64)), 72, 72) ||
-        FT_Load_Glyph(impl_->face, index, FT_LOAD_NO_BITMAP | FT_LOAD_NO_HINTING) ||
-        FT_Render_Glyph(impl_->face->glyph, FT_RENDER_MODE_NORMAL)) return false;
+        FT_Load_Glyph(impl_->face, index, FT_LOAD_NO_BITMAP | FT_LOAD_NO_HINTING)) return false;
+    // 合成加粗：渲染前沿轮廓法线外扩，强度约 1/24 em（26.6 定点像素）；失败时保留原轮廓照常渲染。
+    // 位图字形没有轮廓可扩，保持原样。advance 与度量不受影响，排版无需重建。
+    // Synthetic bold: expand the outline along its normals before rendering, strength about 1/24 em in 26.6
+    // fixed-point pixels; on failure the original outline renders as usual. Bitmap glyphs have no outline to
+    // expand and stay as they are. Advances and metrics are untouched, so layouts need no rebuild.
+    if (bold && impl_->face->glyph->format == FT_GLYPH_FORMAT_OUTLINE) {
+        const FT_Pos strength = static_cast<FT_Pos>(std::lround(pixelSize * 64.0 / 24.0));
+        if (strength > 0) FT_Outline_Embolden(&impl_->face->glyph->outline, strength);
+    }
+    if (FT_Render_Glyph(impl_->face->glyph, FT_RENDER_MODE_NORMAL)) return false;
 
     const auto& glyph = *impl_->face->glyph;
     const auto& bitmap = glyph.bitmap;

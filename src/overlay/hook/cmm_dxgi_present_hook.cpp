@@ -331,6 +331,10 @@ std::atomic<bool> g_firstCaptureLogged{false};
 // Latest present statistics: the frame index increases monotonically, the QPC is read before the original Present and the interval feeds the frame-rate display
 FrameStats g_frameStats;
 
+// 帧号计数器：每个被接受的呈现帧递增 1，只增不减，不受帧统计快照重置影响，供 get_frame_counter 读取
+// Frame counter: incremented once per accepted present, only grows and is unaffected by frame-stats resets; read by get_frame_counter
+std::atomic<std::uint64_t> g_presentedFrameCounter{0};
+
 // 各层钩子安装状态掩码（位含义见各安装处注释）
 // Per-layer hook installation status masks (bit meanings documented at the install sites)
 std::atomic<std::uint32_t> g_dxgiExportHookStatusMask{0};
@@ -647,8 +651,13 @@ CreateDxgiFactory2Fn g_originalCreateStreamlineDxgiFactory2 = nullptr;
     // Only a present passing window and proxy filters publishes frame data; callbacks read one coherent snapshot.
     LARGE_INTEGER presentTime{}, frequency{};
     if (QueryPerformanceCounter(&presentTime) && QueryPerformanceFrequency(&frequency)) {
-        g_frameStats.Record(swapChainIdentity, reinterpret_cast<std::uintptr_t>(swapChainWindow),
-                            reinterpret_cast<std::uintptr_t>(gameWindow), false, presentTime.QuadPart, frequency.QuadPart);
+        if (g_frameStats.Record(swapChainIdentity, reinterpret_cast<std::uintptr_t>(swapChainWindow),
+                                reinterpret_cast<std::uintptr_t>(gameWindow), false, presentTime.QuadPart, frequency.QuadPart)) {
+            // 帧号计数器与帧统计接受同一口径的呈现帧：通过窗口与代理过滤才递增。
+            // The frame counter follows the same accepted-present rule as the frame stats: only presents
+            // passing the window and proxy filters increment it.
+            g_presentedFrameCounter.fetch_add(1, std::memory_order_relaxed);
+        }
     }
     const PresentRendererResizeState resizeStateBeforeLock =
         g_presentRendererResizeState.load(std::memory_order_acquire);
@@ -1704,6 +1713,12 @@ float DxgiPresentHookEngine::GetPaperWhiteNits() const noexcept {
     return g_backend.GetPaperWhiteNits();
 }
 
+// 获取当前绑定的 DXGI 色彩空间；呈现后端未绑定时返回 -1
+// Get the currently bound DXGI color space; -1 while the present backend is unbound
+int DxgiPresentHookEngine::GetBoundColorSpace() const noexcept {
+    return g_backend.GetBoundColorSpace();
+}
+
 // 查询最近一帧的呈现统计，空指针参数表示调用方不需要该项
 // Query the latest present statistics, a null argument means the caller does not need that value
 void DxgiPresentHookEngine::GetFrameStats(std::uint64_t* out_frame_index, std::int64_t* out_present_qpc,
@@ -1713,6 +1728,12 @@ void DxgiPresentHookEngine::GetFrameStats(std::uint64_t* out_frame_index, std::i
     if (out_present_qpc) *out_present_qpc = frame.qpc;
     if (out_qpc_frequency) *out_qpc_frequency = frame.frequency;
     if (out_frame_seconds) *out_frame_seconds = frame.seconds;
+}
+
+// 读取帧号计数器：自进程启动以来被接受的呈现帧数，单调递增且不随统计快照重置
+// Read the frame counter: accepted presented frames since process start, monotonically increasing and not reset with the stats snapshot
+std::uint64_t DxgiPresentHookEngine::GetFrameCounter() const noexcept {
+    return g_presentedFrameCounter.load(std::memory_order_relaxed);
 }
 
 // 读取 Present 入口累计调用次数：为 0 表示我们的钩子从未进入调用链，非 0 而准备回调未执行表示内部提前返回

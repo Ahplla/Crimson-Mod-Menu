@@ -669,7 +669,23 @@ typedef struct CrimsonOverlayRenderContext {
 
 // 文本绘制可选扩展参数（全零初始化时使用默认配置）
 // Optional extended text drawing parameters (zero-initialization uses default styling)
+//
+// 版本化说明 / Versioning:
+// struct_size 是首字段，调用方必须填入 sizeof(CrimsonDrawTextParams)，宿主按它与字段偏移守卫读取各字段。
+// struct_size is the first field; callers must fill sizeof(CrimsonDrawTextParams), and the host guards every
+// field read by it and the field offset.
+// 早期版本没有 struct_size：布局为 40 字节且 font_size 位于偏移 0（CRIMSON_DRAW_TEXT_PARAMS_LEGACY_BYTES）。
+// 宿主通过首个 uint32 是否落进合理的 struct_size 窗口探测旧版调用方——旧调用方该位置是 font_size 的浮点位模式
+// （0、负数或任何 >=1 字号的 >=0x3F800000），绝不会落进窗口；旧版调用方按旧布局读取，新增尾字段视为不存在。
+// Early versions had no struct_size: a 40-byte layout with font_size at offset 0
+// (CRIMSON_DRAW_TEXT_PARAMS_LEGACY_BYTES). The host probes legacy callers by whether the first uint32 falls
+// inside a plausible struct-size window — a legacy caller's first word is the font_size float bit pattern
+// (0, negative, or >=0x3F800000 for any size >= 1), which never lands inside the window. Legacy callers are
+// read by the legacy layout and the new tail fields are treated as absent.
 typedef struct CrimsonDrawTextParams {
+    // 调用方填入 sizeof(CrimsonDrawTextParams)；宿主按它决定可读字段。
+    // The caller fills in sizeof(CrimsonDrawTextParams); the host uses it to decide which fields it may read.
+    uint32_t                struct_size;
     // 字号（<=0 时默认 18.0f，对齐 tabbar/keyguide 原生字号）
     // Font size (<=0 defaults to 18.0f, aligned with tabbar/keyguide native size)
     float                   font_size;
@@ -688,7 +704,36 @@ typedef struct CrimsonDrawTextParams {
     // 可选自定义字体族名称（NULL 时自动绑定游戏原生提取字体）
     // Optional custom font family name (NULL auto-binds extracted game font)
     const wchar_t*          custom_font_family;
+    // 以下尾字段按 struct_size 守卫读取：不具备这些字段的旧版调用方被宿主视为全零。
+    // The tail fields below are read behind struct_size guards; the host treats legacy callers without them
+    // as all zero.
+    // 非零时字形按合成加粗栅格化（FreeTypeOutline embolden，强度约 1/24 em）；不改变 advance 与度量。
+    // When non-zero, glyphs are rasterized with synthetic bold (FreeType outline embolden, strength about
+    // 1/24 em); advances and reported metrics are unchanged.
+    uint32_t                bold;
+    // 矢量描边宽度（逻辑像素，按绘制变换缩放到设备像素）；>0 时在填充之外叠加一层指定颜色的描边，
+    // <=0 或非有限值表示不描边。描边半径上限为 16 个设备像素。
+    // Vector stroke width in logical pixels (scaled to device pixels by the draw transform); when > 0 a stroke
+    // of the given color is drawn in addition to the fill. <= 0 or a non-finite value disables the stroke.
+    // The stroke radius is capped at 16 device pixels.
+    float                   stroke_width;
+    // 描边颜色；仅在 stroke_width > 0 时读取。
+    // Stroke color; read only when stroke_width > 0.
+    CrimsonColorRGBA        stroke_color;
 } CrimsonDrawTextParams;
+
+// 先检查字段边界再读成员，适用于较短或较早的参数块；仅对首字段为 struct_size 的新版布局调用方有意义，
+// 旧版布局调用方须先由宿主按旧版探测规则识别。
+// Check the field boundary before reading a member, including shorter or older parameter blocks; only meaningful
+// for callers on the versioned layout (struct_size as the first field) — legacy-layout callers must first be
+// recognized by the host's legacy probe.
+#define CRIMSON_TEXT_PARAMS_HAS(params, member) \
+    ((params) != 0 && (params)->struct_size >= offsetof(CrimsonDrawTextParams, member) + sizeof((params)->member))
+
+// 无 struct_size 的早期布局字节数（font_size 位于偏移 0），宿主旧版探测以此为窗口下界。
+// Byte size of the early layout without struct_size (font_size at offset 0); the host's legacy probe uses it as
+// the window's lower bound.
+#define CRIMSON_DRAW_TEXT_PARAMS_LEGACY_BYTES 40u
 
 // 精确文字度量结果：由宿主排版结果填入，不是估算。
 // Exact text metrics filled from the host layout, never an estimate.
@@ -2305,6 +2350,21 @@ typedef struct CrimsonDrawLayer {
 #define CRIMSON_RETIRED_DRAW(message)
 #endif
 
+// 输出色彩空间信息：模组据此把 sRGB 颜色调整到 HDR 输出（scRGB 线性缩放或 PQ 编码）。
+// Output color space info: lets mods adapt sRGB colors for HDR output (scRGB linear scaling or PQ encoding).
+// 由 get_output_color_info 填充；调用方先把 struct_size 填为 sizeof(CrimsonOutputColorInfo)。
+// Filled by get_output_color_info; the caller sets struct_size to sizeof(CrimsonOutputColorInfo) first.
+typedef struct CrimsonOutputColorInfo {
+    uint32_t struct_size;       // 调用方填入 sizeof(CrimsonOutputColorInfo)
+                                // The caller fills in sizeof(CrimsonOutputColorInfo)
+    uint32_t hdr_mode;          // 色彩模式：0=SDR，1=scRGB (FP16)，2=HDR10/PQ (10-bit)
+                                // Color mode: 0=SDR, 1=scRGB (FP16), 2=HDR10/PQ (10-bit)
+    float    paper_white_nits;  // SDR 参考白电平亮度（nits，如 200.0f）
+                                // SDR reference white luminance (nits, e.g. 200.0f)
+    uint32_t color_space;       // DXGI_COLOR_SPACE_TYPE；呈现后端未绑定时为 0xFFFFFFFF（未知）
+                                // DXGI_COLOR_SPACE_TYPE; 0xFFFFFFFF (unknown) while the present backend is unbound
+} CrimsonOutputColorInfo;
+
 typedef struct CrimsonModMenuApiV1 {
     uint32_t api_version;
     uint32_t struct_size;
@@ -2571,6 +2631,21 @@ typedef struct CrimsonModMenuApiV1 {
     // 释放一张常驻图像；未知或已释放的标识被忽略。
     // Release a resident image; an unknown or already released identity is ignored.
     void (*destroy_image)(uint64_t image_id);
+    // 输出色彩空间查询：追加在 v1 表尾，旧版较短函数表按 struct_size 继续可用。
+    // Output color space query: appended to the v1 table tail; older shorter tables stay usable via struct_size.
+    // 调用方先把 out_info->struct_size 填为 sizeof(CrimsonOutputColorInfo)；返回 1 表示已填充，0 表示参数无效。
+    // The caller sets out_info->struct_size to sizeof(CrimsonOutputColorInfo) first; 1 means filled, 0 means invalid.
+    // 可在绘制回调内外调用；hdr_mode 与 paper_white_nits 与每帧叠加上下文口径一致。
+    // Callable inside or outside draw callbacks; hdr_mode and paper_white_nits follow the per-frame overlay context.
+    int (*get_output_color_info)(CrimsonOutputColorInfo* out_info);
+    // 帧号计数器：追加在 v1 表尾，旧版较短函数表按 struct_size 继续可用。
+    // Frame counter: appended to the v1 table tail; older shorter tables stay usable via struct_size.
+    // 每个通过窗口与代理过滤的实际呈现帧递增 1，单调递增且不随帧统计快照重置，供模组按帧号做时序。
+    // Incremented once per presented frame that passes the window and proxy filters; monotonically increasing
+    // and not reset with the frame-stats snapshot, so mods can time logic by frame number.
+    // 可在任意线程调用；旧宿主没有该槽位时按 CRIMSON_API_HAS 判定为不可用。
+    // Callable from any thread; on older hosts without the slot CRIMSON_API_HAS reports it unavailable.
+    uint64_t (*get_frame_counter)(void);
 } CrimsonModMenuApiV1;
 #undef CRIMSON_RETIRED_DRAW
 

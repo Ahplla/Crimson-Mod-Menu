@@ -3,6 +3,7 @@
 #include "crimson_mod_menu_api.h"
 #include "cmm_native_text.h"
 #include "cmm_text_layout.h"
+#include "cmm_text_params.h"
 
 #include <d3d11.h>
 #include <d3d12.h>
@@ -231,13 +232,18 @@ public:
     // decoration 为位掩码：1 阴影、2 描边、4 仅阴影；scale 为设备像素缩放，字形按字号乘以该值栅格化。
     // 阴影走九点 [1,2,1]/16 模糊核（偏移与采样间距按 scale 缩放），描边走九邻域最大覆盖率膨胀核，
     // strokeAlpha 为描边 alpha（0 表示不描边）。
+    // ex 携带 API 扩展装饰（CrimsonDrawTextParams 的 bold/stroke_width/stroke_color）：加粗标记并进每个
+    // 发射变体的位 31，stroke_width>0 时在填充之外追加一层按 scale 换算半径、指定颜色的膨胀描边。
     // Draw a laid-out paragraph, rasterizing each glyph into the atlas.
     // decoration is a bitmask: 1 shadow, 2 stroke, 4 shadow only; scale is the device-pixel zoom.
     // The shadow takes the nine-tap [1,2,1]/16 blur kernel (offset and sampling distance scale with scale), the
     // stroke the nine-neighbour max-coverage dilation kernel, and strokeAlpha is the stroke alpha (0 disables it).
+    // ex carries the API extra decoration (bold/stroke_width/stroke_color of CrimsonDrawTextParams): the bold
+    // flag rides in bit 31 of every emitted variant, and stroke_width > 0 appends a dilation stroke whose radius
+    // is stroke_width scaled by scale, in the requested color, in addition to the fill.
     bool AddLayout(const TextLayout& layout, float originX, float originY, float scale, CrimsonColorRGBA color,
                    const Rect& clip, int decoration = 0, const FontStack* layoutFonts = nullptr,
-                   float strokeAlpha = 102.0f / 255.0f);
+                   float strokeAlpha = 102.0f / 255.0f, const TextStyleEx* ex = nullptr);
     // 直接追加图形实例：kind 0 矩形/圆角、1 椭圆、2 线段；clip 为空表示不裁剪。
     // Append a shape instance straight from the UI drawing target: kind 0 rect/rounded, 1 ellipse, 2 line;
     // a null clip means no clipping.
@@ -380,6 +386,19 @@ private:
     static constexpr unsigned kGlyphPlain = 0;
     static constexpr unsigned kGlyphShadowBlur = 1;
     static constexpr unsigned kGlyphStrokeDilate = 2;
+    // variant 位布局：位 0..7 为核编号（上述三个常量），位 8..15 为描边膨胀半径（设备像素，只有描边核
+    // 读取，编码 0 表示旧口径固定 1px），位 31 为合成加粗栅格化标记。缓存键本身携带 variant，因此不同
+    // 半径与加粗的字形条目互不污染，GlyphFor/DecorateGlyphMask 按此布局解码。
+    // variant bit layout: bits 0..7 hold the kernel id (the three constants above), bits 8..15 the stroke
+    // dilation radius in device pixels (read only by the stroke kernel; an encoded 0 means the legacy fixed
+    // 1px), and bit 31 the synthetic-bold rasterization flag. The cache key carries variant itself, so glyph
+    // entries of different radii and boldness never collide; GlyphFor/DecorateGlyphMask decode by this layout.
+    static constexpr unsigned kGlyphKernelMask = 0xFFu;
+    static constexpr unsigned kGlyphStrokeRadiusShift = 8;
+    static constexpr unsigned kGlyphBoldFlag = 0x80000000u;
+    // 描边膨胀半径上限（设备像素），与 API 文档中 stroke_width 的 16px 上限对应。
+    // Stroke dilation radius cap in device pixels, matching the 16px cap documented for stroke_width.
+    static constexpr unsigned kGlyphMaxStrokeRadius = 16u;
     // 字形缓存键携带面身份、字号、字形序号与变体：回退槽在不同布局里可能指向不同的字体，
     // 只用槽号作键会让两个不同字体的同序号字形互相覆盖。
     // The glyph cache key carries the face identity, size, glyph index and variant: a fallback slot can point at
@@ -436,9 +455,10 @@ private:
               float kind, float stroke, float radius, const Region* region = nullptr,
               const CrimsonDrawCommand* clip = nullptr);
     bool TextLine(std::string_view text, const CrimsonDrawCommand& command,
-                  const CrimsonDrawTextParams& style, float top, float height);
+                  const DrawTextStyle& style, float top, float height);
     void PutGlyph(const Region& region, const GlyphMask& mask);
-    // 取字形缓存条目：variant 选择原生覆盖率或装饰核变体，首次使用时栅格化、滤波并单独缓存。
+    // 取字形缓存条目：variant 选择原生覆盖率或装饰核变体（位布局见上方常量：核编号、描边半径、加粗标记），
+    // 首次使用时按加粗标记栅格化、按核与半径滤波并单独缓存。
     // 装饰核或加边后图集分配失败时回退为原生字形并置 hardFallback（调用方按硬偏移阴影/四向描边绘制），
     // 避免整段文字丢失；空字形（空格等）返回 true 但 out 为 nullptr，调用方跳过。
     // 单个字形栅格化/分配失败同样返回 true 且 out 为 nullptr（跳过该字形），不返回 false——
@@ -453,10 +473,12 @@ private:
     bool GlyphFor(NativeFont* face, std::uint32_t index, float size, float scale, unsigned variant,
                   const CachedGlyph*& out, bool& hardFallback);
     // 按装饰变体加工字形覆盖率：阴影走九点 [1,2,1]/16 模糊核（font.dxil.txt:1570-1632），
-    // 描边走九邻域最大覆盖率膨胀核（font.dxil.txt:747-825），四周补透明边供核采样与双线性取样。
+    // 描边走最大覆盖率膨胀核（font.dxil.txt:747-825，半径取自 variant 位 8..15，编码 0 按旧口径 1px），
+    // 四周补透明边供核采样与双线性取样（描边留边为半径+1）。
     // Apply a decoration variant to a glyph coverage mask: the shadow takes the nine-tap [1,2,1]/16 blur kernel
-    // (font.dxil.txt:1570-1632), the stroke the nine-neighbour max-coverage dilation kernel
-    // (font.dxil.txt:747-825), with transparent margins padded for kernel taps and bilinear sampling.
+    // (font.dxil.txt:1570-1632), the stroke the max-coverage dilation kernel (font.dxil.txt:747-825, radius from
+    // variant bits 8..15, an encoded 0 taking the legacy 1px), with transparent margins padded for kernel taps
+    // and bilinear sampling (radius+1 for the stroke).
     bool DecorateGlyphMask(GlyphMask& mask, float scale, unsigned variant);
     // 状态栈条目：POP 弹出最近压入的裁剪、变换或不透明度，因此三类状态共用一个栈。
     // 变换与不透明度条目带上压栈前的取值，弹出时原样恢复；裁剪条目不保存额外数据，它对应的

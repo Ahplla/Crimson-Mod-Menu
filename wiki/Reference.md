@@ -1,6 +1,6 @@
 # API Index
 
-On Windows x64, the current v1 table is 1088 bytes and contains api_version, struct_size, and 135 function slots. The original 200 byte prefix remains supported. [Versions](Versions.md#compatible-table-prefixes) lists the appended members and their size boundaries. Return values of int generally use 1 for success and 0 for an unsuccessful request. State queries, text sizes, handles, and bitmasks have the specific meanings listed here.
+On Windows x64, the current v1 table is 1104 bytes and contains api_version, struct_size, and 137 function slots. The original 200 byte prefix remains supported. [Versions](Versions.md#compatible-table-prefixes) lists the appended members and their size boundaries. Return values of int generally use 1 for success and 0 for an unsuccessful request. State queries, text sizes, handles, and bitmasks have the specific meanings listed here.
 
 ## Function table
 
@@ -139,6 +139,7 @@ On Windows x64, the current v1 table is 1088 bytes and contains api_version, str
 | measure_text | int | const char* utf8, const wchar_t* wide, const CrimsonDrawTextParams* params, float max_width, float max_height, CrimsonTextMetrics* out | Measures text with host layout. [Text measurement](Fonts.md#measuring-text) |
 | create_image | uint64_t image_id | const uint8_t* pixels, uint32_t width, uint32_t height, uint32_t stride, uint32_t byte_count | Register a resident image; pixels upload once and the identity is drawn per frame with CRIMSON_DRAW_IMAGE. [Images](Drawing-API.md#6-images) |
 | destroy_image | void | uint64_t image_id | Release a resident image registered by create_image; an unknown or already released identity is ignored. [Images](Drawing-API.md#6-images) |
+| get_frame_counter | uint64_t | None | Monotonically increasing count of accepted presented frames since process start, for frame-number timing. [API reference](ApiReference.md#137-get_frame_counter) |
 
 Use CRIMSON_API_HAS to check an operation against the returned table size before calling it. [Versions](Versions.md) explains shorter version 1 tables and ownership.
 

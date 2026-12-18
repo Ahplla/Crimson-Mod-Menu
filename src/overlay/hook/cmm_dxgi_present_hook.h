@@ -91,10 +91,16 @@ public:
     // 获取 HDR 参考白电平亮度（nits）
     // Get HDR reference paper white luminance (in nits)
     float GetPaperWhiteNits() const noexcept;
+    // 获取当前绑定的 DXGI 色彩空间（DXGI_COLOR_SPACE_TYPE）；呈现后端未绑定时返回 -1
+    // Get the currently bound DXGI color space (DXGI_COLOR_SPACE_TYPE); -1 while the present backend is unbound
+    int GetBoundColorSpace() const noexcept;
     // 查询最近一帧的呈现统计：帧序号、Present 前的 QPC 值、时钟频率与帧间隔秒数
     // Query the latest present statistics: frame index, QPC read before Present, clock frequency and frame interval in seconds
     void GetFrameStats(std::uint64_t* out_frame_index, std::int64_t* out_present_qpc,
                        double* out_qpc_frequency, float* out_frame_seconds) const noexcept;
+    // 帧号计数器：自进程启动以来被接受的呈现帧数，单调递增且不随统计快照重置
+    // Frame counter: accepted presented frames since process start, monotonically increasing and not reset with the stats snapshot
+    std::uint64_t GetFrameCounter() const noexcept;
 
     // 呈现后端当前绑定状态，供诊断页展示渲染路径与后台缓冲规格
     // Current present-backend binding, used by the diagnostics page for the render path and back-buffer size

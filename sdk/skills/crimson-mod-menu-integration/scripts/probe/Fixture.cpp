@@ -218,6 +218,10 @@ Api MakeTable() {
         if (mode != FixtureMode::NullCreateImage) api.create_image = Stub(api.create_image);
     if constexpr (requires { api.destroy_image; })
         if (mode != FixtureMode::NullDestroyImage) api.destroy_image = Stub(api.destroy_image);
+    if constexpr (requires { api.get_output_color_info; })
+        api.get_output_color_info = Stub(api.get_output_color_info);
+    if constexpr (requires { api.get_frame_counter; })
+        api.get_frame_counter = Stub(api.get_frame_counter);
     return api;
 }
 #if defined(_MSC_VER)

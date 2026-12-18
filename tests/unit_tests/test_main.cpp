@@ -440,6 +440,7 @@ int TestModDiscoveryUiAndCallbacks() {
     CMM_EXPECT(TestApi().draw_text_utf8(nullptr, "test", 0, 0, 100, 20, nullptr) == 0);
     CMM_EXPECT(TestApi().draw_text_wide(nullptr, L"test", 0, 0, 100, 20, nullptr) == 0);
     CrimsonDrawTextParams textParams{};
+    textParams.struct_size = sizeof(CrimsonDrawTextParams);
     textParams.font_size = 18.0f;
     textParams.shadowed = 0; // 显式关闭阴影
     // Explicitly disable shadow

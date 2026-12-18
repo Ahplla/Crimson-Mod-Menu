@@ -314,6 +314,44 @@ struct Paint {
     bool gradientVertical = true;
 };
 
+// 文字样式：CrimsonDrawTextParams 的 C++ 包装，Apply 自动填写 struct_size 首字段，
+// 调用方不必手工维护版本字段；bold/strokeWidth/strokeColor 对应新增尾字段，
+// 旧宿主按 struct_size 守卫自动忽略它们。DrawList::Text 保持借用语义：批次用户把 Apply 填好的
+// 存储交给自己保管到 Flush 返回（与传原始 CrimsonDrawTextParams* 相同），Client::Text 同步提交,
+// 直接传 TextStyle 即可。
+// Text style: C++ wrapper of CrimsonDrawTextParams whose Apply fills the struct_size first field
+// automatically, so callers never maintain the version field by hand; bold/strokeWidth/strokeColor map to the
+// new tail fields, which older hosts ignore behind the struct_size guard. DrawList::Text keeps its borrow
+// semantics: batch users keep the Apply-filled storage alive until Flush returns (same as passing a raw
+// CrimsonDrawTextParams*); Client::Text submits synchronously, so passing a TextStyle directly is enough.
+struct TextStyle {
+    float fontSize = 0.0f;                  // <=0 取宿主默认 18 / <=0 takes the host default of 18
+    const CrimsonColorRGBA* color = nullptr; // nullptr 取纯白 / nullptr takes pure white
+    int shadowed = 0;                       // 1 开启 2px #181818 原生阴影 / 1 enables the 2px #181818 native shadow
+    int textAlignment = 0;                  // 0 左对齐 1 居中 2 右对齐 / 0 leading 1 center 2 trailing
+    int paragraphAlignment = 0;             // 0 顶对齐 1 居中 2 底对齐 / 0 near 1 center 2 far
+    const wchar_t* fontFamily = nullptr;    // nullptr 绑定游戏原生提取字体 / nullptr binds the extracted game font
+    bool bold = false;                      // 合成加粗，不改变 advance 与度量 / synthetic bold, advances and metrics unchanged
+    float strokeWidth = 0.0f;               // 逻辑像素；>0 时在填充外叠加描边 / logical pixels; >0 strokes in addition to the fill
+    CrimsonColorRGBA strokeColor{0, 0, 0, 255};
+    // 填入调用方提供的存储并返回其指针；storage 必须在提交返回前保持有效。
+    // Fills caller-provided storage and returns its pointer; storage must stay alive until the submission returns.
+    const CrimsonDrawTextParams* Apply(CrimsonDrawTextParams& storage) const {
+        storage = CrimsonDrawTextParams{};
+        storage.struct_size = sizeof(CrimsonDrawTextParams);
+        storage.font_size = fontSize;
+        storage.color = color;
+        storage.shadowed = shadowed;
+        storage.text_alignment = textAlignment;
+        storage.paragraph_alignment = paragraphAlignment;
+        storage.custom_font_family = fontFamily;
+        storage.bold = bold ? 1u : 0u;
+        storage.stroke_width = strokeWidth;
+        storage.stroke_color = strokeColor;
+        return &storage;
+    }
+};
+
 // 批次借用调用方的文字、样式与图片，提交前保持它们有效。
 // A batch borrows text, styles and images. Keep them alive through submission.
 // 二维仿射变换：行向量约定，等价于 (m11 m12 / m21 m22 / dx dy)，与宿主矩阵同序。
@@ -1964,8 +2002,10 @@ inline bool LoadApi(CrimsonModMenuApiV1& out, HMODULE host = detail::HostModule(
     CMM_REQUIRE_ADVERTISED(measure_text);
     CMM_REQUIRE_ADVERTISED(create_image);
     CMM_REQUIRE_ADVERTISED(destroy_image);
+    CMM_REQUIRE_ADVERTISED(get_output_color_info);
+    CMM_REQUIRE_ADVERTISED(get_frame_counter);
 #undef CMM_REQUIRE_ADVERTISED
-    static_assert(offsetof(CrimsonModMenuApiV1, destroy_image) + sizeof(api.destroy_image) == sizeof(api),
+    static_assert(offsetof(CrimsonModMenuApiV1, get_frame_counter) + sizeof(api.get_frame_counter) == sizeof(api),
                   "Update LoadApi validation when extending CrimsonModMenuApiV1");
     std::memset(reinterpret_cast<unsigned char*>(&api)+api.struct_size,0,sizeof(api)-api.struct_size);
     out = api;
@@ -2096,6 +2136,14 @@ public:
         cmd.text_style = style;
         return Submit(&cmd, 1);
     }
+    // 同步提交的便利重载：TextStyle::Apply 填好的参数块是局部变量，提交返回前一直有效。
+    // Convenience overload for the synchronous submit: the Apply-filled parameter block is a local that stays
+    // alive until the submission returns.
+    template<class Char>
+    bool Text(const Char* text, float x, float y, float width, float height, const TextStyle& style) const {
+        CrimsonDrawTextParams storage{};
+        return Text(text, x, y, width, height, style.Apply(storage));
+    }
     // 精确文字度量：宿主排版结果，可在绘制回调之外调用；out->struct_size 由调用方填写。
     // Exact text metrics from the host layout, callable outside a draw callback; the caller fills
     // out->struct_size.
@@ -2223,6 +2271,11 @@ public:
     }
     CrimsonOverlayBackend GetOverlayBackend() const {
         return CRIMSON_API_HAS(api_, get_overlay_backend) ? api_.get_overlay_backend() : CRIMSON_OVERLAY_BACKEND_UNKNOWN;
+    }
+    // 帧号计数器：自进程启动以来被接受的呈现帧数，单调递增；旧宿主没有该槽位时返回 0。
+    // Frame counter: accepted presented frames since process start, monotonically increasing; 0 when the host lacks the slot.
+    uint64_t GetFrameCounter() const {
+        return CRIMSON_API_HAS(api_, get_frame_counter) ? api_.get_frame_counter() : 0;
     }
     bool IsMemoryReadable(const void* address, size_t bytes) const {
         return CRIMSON_API_HAS(api_, memory_is_readable) && api_.memory_is_readable(address, bytes) != 0;

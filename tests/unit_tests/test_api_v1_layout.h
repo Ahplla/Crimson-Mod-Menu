@@ -156,14 +156,22 @@ static_assert(offsetof(CrimsonOverlayRenderContext, hdr_mode) == 28);
 static_assert(offsetof(CrimsonOverlayRenderContext, paper_white_nits) == 32);
 static_assert(offsetof(CrimsonOverlayRenderContext, font_collection) == 40);
 static_assert(offsetof(CrimsonOverlayRenderContext, font_family_name) == 48);
-static_assert(sizeof(CrimsonDrawTextParams) == 40);
+static_assert(sizeof(CrimsonDrawTextParams) == 56);
 static_assert(alignof(CrimsonDrawTextParams) == 8);
-static_assert(offsetof(CrimsonDrawTextParams, font_size) == 0);
+static_assert(offsetof(CrimsonDrawTextParams, struct_size) == 0);
+static_assert(offsetof(CrimsonDrawTextParams, font_size) == 4);
 static_assert(offsetof(CrimsonDrawTextParams, color) == 8);
 static_assert(offsetof(CrimsonDrawTextParams, shadowed) == 16);
 static_assert(offsetof(CrimsonDrawTextParams, text_alignment) == 20);
 static_assert(offsetof(CrimsonDrawTextParams, paragraph_alignment) == 24);
 static_assert(offsetof(CrimsonDrawTextParams, custom_font_family) == 32);
+static_assert(offsetof(CrimsonDrawTextParams, bold) == 40);
+static_assert(offsetof(CrimsonDrawTextParams, stroke_width) == 44);
+static_assert(offsetof(CrimsonDrawTextParams, stroke_color) == 48);
+// 无 struct_size 的早期布局为 40 字节且 font_size 位于偏移 0，宿主旧版探测以此为窗口下界。
+// The early layout without struct_size was 40 bytes with font_size at offset 0; the host's legacy probe uses
+// it as the window's lower bound.
+static_assert(CRIMSON_DRAW_TEXT_PARAMS_LEGACY_BYTES == 40u);
 static_assert(sizeof(CrimsonModRegistration) == 160);
 static_assert(alignof(CrimsonModRegistration) == 8);
 static_assert(offsetof(CrimsonModRegistration, abi_version) == 0);
@@ -280,7 +288,7 @@ static_assert(CRIMSON_EDITOR_FOCUSED == 8);
 // sizeof here together with the new member's offset.
 static_assert(offsetof(CrimsonModMenuApiV1, api_version) == 0);
 static_assert(offsetof(CrimsonModMenuApiV1, register_mod) == 8);
-static_assert(sizeof(CrimsonModMenuApiV1) == 1088);
+static_assert(sizeof(CrimsonModMenuApiV1) == 1104);
 static_assert(offsetof(CrimsonModMenuApiV1, get_overlay_backend) == 960);
 static_assert(offsetof(CrimsonModMenuApiV1, submit_draw_commands) == 1032);
 static_assert(offsetof(CrimsonModMenuApiV1, set_draw_layer) == 1056);
@@ -290,7 +298,9 @@ static_assert(offsetof(CrimsonModMenuApiV1, measure_text) == 1064);
 // sizeof above to be updated with it.
 static_assert(offsetof(CrimsonModMenuApiV1, create_image) == 1072);
 static_assert(offsetof(CrimsonModMenuApiV1, destroy_image) == 1080);
-static_assert(offsetof(CrimsonModMenuApiV1, destroy_image) + sizeof(CrimsonModMenuApiV1::destroy_image) ==
+static_assert(offsetof(CrimsonModMenuApiV1, get_output_color_info) == 1088);
+static_assert(offsetof(CrimsonModMenuApiV1, get_frame_counter) == 1096);
+static_assert(offsetof(CrimsonModMenuApiV1, get_frame_counter) + sizeof(CrimsonModMenuApiV1::get_frame_counter) ==
               sizeof(CrimsonModMenuApiV1));
 static_assert(offsetof(CrimsonModMenuApiV1, scroll_tab) == 472);
 static_assert(offsetof(CrimsonModMenuApiV1, get_tab_scroll) == 480);
