@@ -3184,6 +3184,7 @@ int TestRebuildCost();
 int BenchmarkRebuildCost();
 int TestModEnabler();
 int TestModRegistrationOwnership();
+int TestStarterShutdown();
 int TestModStartupStateAndInputCapture();
 int TestCallbackWatchdog();
 int TestCallbackTimeoutConfig();
@@ -3291,6 +3292,11 @@ int main(int argc, char** argv) {
         return TestWndProcSubclassChain();
     }
     if (std::getenv("CMM_TEST_WNDPROC_ONLY")) return RunPreparedTest(TestWndProcSubclassChain);
+    if (std::getenv("CMM_TEST_LIFECYCLE_ONLY")) {
+        if (RunPreparedTest(TestModRegistrationOwnership)) return 1;
+        if (RunPreparedTest(TestModStartupStateAndInputCapture)) return 1;
+        return RunPreparedTest(TestStarterShutdown);
+    }
     if (std::getenv("CMM_TEST_SERVICES_ONLY")) {
         const int result = TestManagedServices();
         cmm::hook::ManagedHookManager::Instance().Shutdown();
