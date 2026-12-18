@@ -921,7 +921,20 @@ void GpuDrawBatch::SetFont(NativeFont* font) {
 
 void GpuDrawBatch::Begin(NativeFont* font) {
     SetFont(font);
-    if (glyphY_ + glyphRowHeight_ > AtlasHeight / 2) {
+    // 固定的 50% 阈值存在死区：图像从图集底部向上分配（imageY_ 递减），图像占用超过一半后字形会先撞到
+    // imageY_ 而 Allocate 失败，50% 阈值却永远触发不到，字形分配就此永久失败。这里补充间隙检查：
+    // 字形区底边（glyphTop）与图像区顶边（imageY_，此处仍是上一帧的值，本帧重置在下方）之间的空隙
+    // 小于 AtlasHeight/4 就提前清理。没有任何图像时 imageY_ == AtlasHeight，间隙条件退化为
+    // glyphTop > 3/4 AtlasHeight，不会早于原有的 50% 条件触发。
+    // The fixed 50% threshold has a dead zone: images allocate from the atlas bottom up (imageY_ decreases),
+    // so once images occupy more than half, glyphs hit imageY_ first, Allocate fails, and the 50% threshold is
+    // never reached — glyph allocation fails permanently. Also clean when the gap between the glyph region's
+    // bottom edge (glyphTop) and the image region's top edge (imageY_, still last frame's value here; this
+    // frame's reset happens below) shrinks below AtlasHeight/4. With no images imageY_ == AtlasHeight and the
+    // gap condition degenerates to glyphTop > 3/4 AtlasHeight, never firing earlier than the original 50% one.
+    const unsigned glyphTop = glyphY_ + glyphRowHeight_;
+    if (glyphTop > AtlasHeight / 2 ||
+        glyphTop + (AtlasHeight - imageY_) + AtlasHeight / 4 > AtlasHeight) {
         glyphRevision_ = NextGlyphRevision();
         glyphs_.clear();
         glyphX_ = glyphY_ = glyphRowHeight_ = 0;
@@ -1483,7 +1496,16 @@ bool GpuDrawBatch::GlyphFor(NativeFont* face, std::uint32_t index, float size, f
         return true;
     }
     GlyphMask mask;
-    if (!face->Rasterize(index, size, mask)) return false;
+    // 单个字形栅格化/分配失败只跳过该字形（返回 true 且 out 为 nullptr，调用方按空字形跳过），
+    // 不再 return false 中止整段文本：失败会经 Append 传播成 acceptedAll_=false 丢弃整帧，
+    // 是闪烁与文字缺失（包括靠后绘制的 ON/OFF 开关标签）的主因。图集分配失败允许下一帧
+    // Begin() 清理后重试，因此不做失败负缓存。
+    // A single glyph's rasterize/allocate failure skips just that glyph (return true with out == nullptr; the
+    // caller skips it like an empty glyph) instead of returning false and aborting the whole string: the
+    // failure propagated through Append to acceptedAll_=false and discarded the entire frame — a major cause
+    // of flicker and missing text (including ON/OFF toggle labels drawn late in the frame). An atlas
+    // allocation failure may succeed after Begin() cleans up next frame, so failures are not negative-cached.
+    if (!face->Rasterize(index, size, mask)) return true;
     if (!mask.width || !mask.height) return true;
     bool decorated = false;
     bool fellBack = false;
@@ -1501,14 +1523,16 @@ bool GpuDrawBatch::GlyphFor(NativeFont* face, std::uint32_t index, float size, f
     }
     Region region{};
     if (!Allocate(mask.width, mask.height, region)) {
-        // 加边变体放不进图集时回退原生字形；原生字形都放不下则与旧口径一致地失败。
-        // Fall back to the native glyph when the padded variant does not fit the atlas; fail as before when even
-        // the native glyph does not fit.
-        if (!decorated) return false;
+        // 加边变体放不进图集时回退原生字形；原生字形都放不下则跳过该字形（见上方注释），
+        // 与空字形同一口径返回 true 且 out 为 nullptr。
+        // Fall back to the native glyph when the padded variant does not fit the atlas; skip the glyph (see the
+        // comment above) when even the native glyph does not fit — same true/out==nullptr convention as an
+        // empty glyph.
+        if (!decorated) return true;
         mask = GlyphMask{};
-        if (!face->Rasterize(index, size, mask)) return false;
+        if (!face->Rasterize(index, size, mask)) return true;
         if (!mask.width || !mask.height) return true;
-        if (!Allocate(mask.width, mask.height, region)) return false;
+        if (!Allocate(mask.width, mask.height, region)) return true;
         fellBack = true;
     }
     hardFallback = fellBack;
@@ -1574,17 +1598,30 @@ bool GpuDrawBatch::TextLine(std::string_view text, const CrimsonDrawCommand& com
         auto entry = glyphs_.find(key);
         if (entry == glyphs_.end()) {
             GlyphMask mask;
-            if (!font_->Rasterize(glyph.index, fontSize, mask)) return false;
+            // 单个字形栅格化或图集分配失败只跳过该字形（continue），不再 return false 中止整行文本：
+            // 失败会经 AddText→Append 传播成 acceptedAll_=false 而丢弃整帧。分配失败允许下一帧
+            // Begin() 清理后重试，因此不做失败负缓存。
+            // A single glyph's rasterize/atlas-allocation failure skips just that glyph (continue) instead of
+            // returning false and aborting the whole line: the failure propagated via AddText→Append to
+            // acceptedAll_=false and discarded the entire frame. An allocation failure may succeed after
+            // Begin() cleans up next frame, so failures are not negative-cached.
+            if (!font_->Rasterize(glyph.index, fontSize, mask)) continue;
             Region region{};
             if (!mask.width || !mask.height) continue;
-            if (!Allocate(mask.width, mask.height, region)) return false;
+            if (!Allocate(mask.width, mask.height, region)) continue;
             PutGlyph(region, mask);
             entry = glyphs_.emplace(key, CachedGlyph{region, mask.left, mask.top}).first;
         }
         const auto& cached = entry->second;
         const auto& region = cached.region;
-        const float glyphX = x + glyph.x + float(cached.left);
-        const float glyphY = baseline + glyph.y - float(cached.top);
+        // HarfBuzz 的 advance 是小数，字形四边形会落在小数设备坐标上；kind 4 着色器做线性采样，
+        // 每个像素因此在相邻 texel 间混合，整段文字发虚。D2D/DWrite 会做像素对齐，这里在发射前
+        // 用 floor(v + 0.5) 吸附到最近的设备像素。
+        // HarfBuzz advances are fractional, so glyph quads land on fractional device coordinates; the kind-4
+        // shader samples linearly and every pixel blends adjacent texels, blurring the whole run. D2D/DWrite
+        // pixel-aligns; snap to the nearest device pixel with floor(v + 0.5) before emitting.
+        const float glyphX = std::floor(x + glyph.x + float(cached.left) + 0.5f);
+        const float glyphY = std::floor(baseline + glyph.y - float(cached.top) + 0.5f);
         if (glyphX >= command.right || glyphY >= command.bottom) continue;
         if (instances_.size() + (style.shadowed ? 2 : 1) > MaxInstances) return false;
         if (style.shadowed)
@@ -2643,8 +2680,11 @@ bool GpuDrawBatch::AddLayout(const TextLayout& layout, float originX, float orig
                 for (unsigned copy = 0; copy < copies; ++copy) {
                     const float extraX = copies == 4u ? kHardStroke[copy][0] : 0.0f;
                     const float extraY = copies == 4u ? kHardStroke[copy][1] : 0.0f;
-                    const float glyphX = originX + (line.x + placed.x) * scale + float(cached->left) + offsetX + extraX;
-                    const float glyphY = baseline + placed.y - float(cached->top) + extraY;
+                    // 与 TextLine 相同的像素对齐：小数设备坐标 + 线性采样会让字形发虚。
+                    // Same pixel alignment as TextLine: fractional device coordinates plus linear sampling blur
+                    // the glyph.
+                    const float glyphX = std::floor(originX + (line.x + placed.x) * scale + float(cached->left) + offsetX + extraX + 0.5f);
+                    const float glyphY = std::floor(baseline + placed.y - float(cached->top) + extraY + 0.5f);
                     if (glyphX >= clip.right || glyphY >= clip.bottom ||
                         glyphX + float(region.width) <= clip.left || glyphY + float(region.height) <= clip.top) continue;
                     if (instances_.size() >= MaxInstances) return false;
@@ -4321,7 +4361,10 @@ bool GpuDraw12::EnsureUiAtlas(ID3D12GraphicsCommandList* list, unsigned slot, Fr
         device_->CreateShaderResourceView(uiAtlas_.Get(), &view, handle);
         frame.uiAtlasGeneration = uiAtlasGeneration_;
         frame.uiReady = false;
-        uiAtlasRetireMask_ &= ~(1u << slot);
+        // 槽号按 32 位掩码记录；帧槽数受 Initialize 参数约束，这里防御性跳过越界槽。
+        // The slot bit lives in a 32-bit mask; the frame slot count is bounded by Initialize, and this
+        // defensively skips out-of-range slots.
+        if (slot < 32) uiAtlasRetireMask_ &= ~(1u << slot);
         // 所有槽都切换过来了：重建前的 GPU 工作必然全部完成，退役纹理可以释放。
         // Every slot has switched over: all pre-rebuild GPU work has necessarily completed, so the retired
         // textures can be released.

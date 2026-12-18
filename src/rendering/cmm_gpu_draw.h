@@ -441,10 +441,15 @@ private:
     // 取字形缓存条目：variant 选择原生覆盖率或装饰核变体，首次使用时栅格化、滤波并单独缓存。
     // 装饰核或加边后图集分配失败时回退为原生字形并置 hardFallback（调用方按硬偏移阴影/四向描边绘制），
     // 避免整段文字丢失；空字形（空格等）返回 true 但 out 为 nullptr，调用方跳过。
+    // 单个字形栅格化/分配失败同样返回 true 且 out 为 nullptr（跳过该字形），不返回 false——
+    // 返回 false 会经调用方传播成整帧拒绝（acceptedAll_=false），造成闪烁与文字缺失。
     // Fetch a cached glyph entry: variant selects native coverage or a decoration-kernel variant, rasterized,
     // filtered and cached separately on first use. If the decoration kernel or the padded atlas allocation fails,
     // the native glyph is cached instead with hardFallback set (the caller draws a hard-offset shadow or four-way
     // stroke copy), so no text is lost; an empty glyph (space etc.) returns true with out == nullptr to skip.
+    // A single glyph's rasterize/allocation failure also returns true with out == nullptr (skip that glyph)
+    // rather than false — a false return propagates through the caller into whole-frame rejection
+    // (acceptedAll_=false), causing flicker and missing text.
     bool GlyphFor(NativeFont* face, std::uint32_t index, float size, float scale, unsigned variant,
                   const CachedGlyph*& out, bool& hardFallback);
     // 按装饰变体加工字形覆盖率：阴影走九点 [1,2,1]/16 模糊核（font.dxil.txt:1570-1632），
