@@ -71,7 +71,7 @@ std::vector<Codepoint> Decode(std::wstring_view text, std::size_t begin, std::si
 // 按同一字体切段整形；簇字节偏移换算回 UTF-16 码元，与 DirectWrite 的度量口径一致。
 // Shape runs grouped by font; map cluster byte offsets back to UTF-16 code units to match DirectWrite metrics.
 bool ShapeRun(NativeFont* font, const std::vector<Codepoint>& codepoints, std::size_t begin, std::size_t end,
-              unsigned fontIndex, float size, float originX, std::vector<GlyphPlacement>& out, float& cursor) {
+              unsigned fontIndex, float size, std::vector<GlyphPlacement>& out, float& cursor) {
     if (!font || begin >= end) return false;
     std::string utf8;
     utf8.reserve((end - begin) * 3);
@@ -84,6 +84,9 @@ bool ShapeRun(NativeFont* font, const std::vector<Codepoint>& codepoints, std::s
     }
     std::vector<PositionedGlyph> shaped;
     if (!font->ShapeLine(utf8, size, shaped)) return false;
+    // ShapeLine 已经累加了段内推进量，只加上前面各字体段的总宽度。
+    // ShapeLine already includes advances within the run. Only offset it by the preceding runs.
+    const float runStart = cursor;
     for (const auto& glyph : shaped) {
         // HarfBuzz 以 UTF-8 字节给出簇起点，取不大于该字节的最后一个码元起点。
         // HarfBuzz reports cluster starts as UTF-8 byte offsets; take the last codepoint starting at or before it.
@@ -92,7 +95,7 @@ bool ShapeRun(NativeFont* font, const std::vector<Codepoint>& codepoints, std::s
             if (stop.bytes > glyph.cluster) break;
             position = stop.position;
         }
-        out.push_back({fontIndex, glyph.index, position, originX + cursor + glyph.x, glyph.y, glyph.advance});
+        out.push_back({fontIndex, glyph.index, position, runStart + glyph.x, glyph.y, glyph.advance});
         cursor += glyph.advance;
     }
     return true;
@@ -197,7 +200,7 @@ bool TextLayout::Build(const FontStack& fonts, std::wstring_view text, const Tex
                 if (!fonts.Resolve(codepoints[run].value, nextFont, nextGlyph) || nextFont != fontIndex) break;
                 ++run;
             }
-            if (!ShapeRun(fonts.Font(fontIndex), codepoints, i, run, fontIndex, style.size, 0.0f, glyphs, advance)) {
+            if (!ShapeRun(fonts.Font(fontIndex), codepoints, i, run, fontIndex, style.size, glyphs, advance)) {
                 glyphs.clear();
                 break;
             }
