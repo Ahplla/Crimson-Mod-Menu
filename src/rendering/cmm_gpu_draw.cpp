@@ -2402,8 +2402,11 @@ bool GpuDraw11::Record(ID3D11DeviceContext* context, ID3D11RenderTargetView* tar
         composite.color[3] = operation.layer.opacity;
         composite.params[0] = 6.0f;
         composite.params[3] = static_cast<float>(operation.blend);
-        composite.texture[0] = composite.texture[1] = 0.0f;
-        composite.texture[2] = composite.texture[3] = 1.0f;
+        // Layers use full-size targets. Sample only the clipped destination rectangle.
+        composite.texture[0] = composite.bounds[0] / float(width);
+        composite.texture[1] = composite.bounds[1] / float(height);
+        composite.texture[2] = composite.bounds[2] / float(width);
+        composite.texture[3] = composite.bounds[3] / float(height);
         compositeInstances[index] = static_cast<unsigned>(geometry.size());
         geometry.push_back(composite);
     }
@@ -3166,8 +3169,11 @@ bool GpuDraw12::Record(ID3D12GraphicsCommandList* list, unsigned slot, D3D12_CPU
         composite.color[3] = operation.layer.opacity;
         composite.params[0] = 6.0f;
         composite.params[3] = static_cast<float>(operation.blend);
-        composite.texture[0] = composite.texture[1] = 0.0f;
-        composite.texture[2] = composite.texture[3] = 1.0f;
+        // Layers use full-size targets. Sample only the clipped destination rectangle.
+        composite.texture[0] = composite.bounds[0] / float(width);
+        composite.texture[1] = composite.bounds[1] / float(height);
+        composite.texture[2] = composite.bounds[2] / float(width);
+        composite.texture[3] = composite.bounds[3] / float(height);
         compositeInstances[index] = static_cast<unsigned>(geometry.size());
         geometry.push_back(composite);
     }
@@ -3355,6 +3361,12 @@ bool GpuDraw12::Record(ID3D12GraphicsCommandList* list, unsigned slot, D3D12_CPU
             // just without the remaining filters.
             if (!ApplyLayerFilters(list, frame, slot, depth, layer, width, height, destination))
                 LogLayerDegrade(LayerDegrade::FilterChain);
+            // Filter passes narrow both rasterizer rectangles to their working region.
+            // Restore the parent coordinates even if a later pass failed.
+            if (layer.layer.filter_count) {
+                list->RSSetViewports(1, &viewport);
+                list->RSSetScissorRects(1, &clip);
+            }
             Transition(list, frame.layerTargets[depth].texture.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET,
                        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
             frame.layerTargets[depth].state = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;

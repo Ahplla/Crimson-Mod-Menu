@@ -190,7 +190,7 @@ int VerifyHdr10(IDXGIFactory4* factory, ID3D12Device* device, ID3D12CommandQueue
             filter.matrix_amount = 1.f;
             filter.matrix[15] = 1.f;
             const auto bounds = cmm::gfx::MakeRect(48, 0, 64, 48);
-            rt->PushLayer(cmm::gfx::MakeRect(0, 0, 64, 48), 1.f, &filter, 1, cmm::gfx::Surface::LayerFallback::Skip);
+            rt->PushLayer(bounds, 1.f, &filter, 1, cmm::gfx::Surface::LayerFallback::Skip);
             rt->FillRectangle(bounds, gold.get());
             rt->PopLayer();
             return true;
@@ -219,7 +219,7 @@ int VerifyHdr10(IDXGIFactory4* factory, ID3D12Device* device, ID3D12CommandQueue
             BACKEND_EXPECT(check(8, c, 1.0));
             BACKEND_EXPECT(check(24, c, 0.5));
             BACKEND_EXPECT(check(40, c, gold[c]));
-            BACKEND_EXPECT(check(56, c, 0.0));
+            for (int x = 48; x < 64; ++x) BACKEND_EXPECT(check(x, c, 0.0));
         }
     }
     // 10 位缓冲区可在不调整大小的情况下切回 SDR。
@@ -227,13 +227,33 @@ int VerifyHdr10(IDXGIFactory4* factory, ID3D12Device* device, ID3D12CommandQueue
     BACKEND_EXPECT(backend.RefreshBoundColorSpace(identity, sdr, true));
     const auto frame = backend.RenderAndSubmit(chain.Get(), queue, self, [](cmm::gfx::Surface* rt, float, float) {
         rt->Clear(cmm::gfx::MakeColor(1, 1, 1, 1));
+        cmm::gfx::Brush* raw = nullptr;
+        if (!rt->CreateSolidColorBrush({1, 1, 1, 1}, &raw)) return false;
+        cmm::gfx::BrushHolder white(raw);
+        CrimsonLayerFilter filter{};
+        filter.struct_size = sizeof(filter);
+        filter.kind = CRIMSON_LAYER_COLOR_MATRIX;
+        filter.matrix_amount = 1.f;
+        filter.matrix[15] = 1.f;
+        const auto bounds = cmm::gfx::MakeRect(8, 12, 24, 36);
+        rt->PushLayer(cmm::gfx::MakeRect(-4, 4, 40, 40), 1.f, &filter, 1,
+                      cmm::gfx::Surface::LayerFallback::Skip);
+        rt->PushLayer(bounds, 1.f, &filter, 1, cmm::gfx::Surface::LayerFallback::Skip);
+        rt->FillRectangle(bounds, white.get());
+        rt->PopLayer();
+        rt->PopLayer();
         return true;
     });
     BACKEND_EXPECT(frame.submitted);
     Pixels pixels{};
     BACKEND_EXPECT((queue ? ReadPixels12(device, queue, chain.Get(), pixels)
                           : ReadPixels11(device11.Get(), ctx.Get(), chain.Get(), pixels)) == 0);
-    BACKEND_EXPECT((pixels[24 * 64 + 40] & 0x3fffffffu) == 0x3fffffffu);
+    for (int y = 0; y < 48; ++y) {
+        for (int x = 0; x < 64; ++x) {
+            const bool inside = x >= 8 && x < 24 && y >= 12 && y < 36;
+            BACKEND_EXPECT((pixels[y * 64 + x] & 0x3fffffffu) == (inside ? 0u : 0x3fffffffu));
+        }
+    }
     backend.ReleaseAll();
     std::printf("[PASS] HDR10 composition D3D%d\n", queue ? 12 : 11);
     return 0;
