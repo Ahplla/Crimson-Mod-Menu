@@ -1164,7 +1164,7 @@ bool GpuDrawBatch::TextLine(std::string_view text, const CrimsonDrawCommand& com
     const float baseline = top + fontSize;
     const auto color = style.color ? *style.color : CrimsonColorRGBA{255,255,255,255};
     for (const auto& glyph : shaped_) {
-        const GlyphKey key{font_, static_cast<std::uint32_t>(std::lround(fontSize * 64.f)), glyph.index};
+        const GlyphKey key{font_->CacheId(), static_cast<std::uint32_t>(std::lround(fontSize * 64.f)), glyph.index};
         auto entry = glyphs_.find(key);
         if (entry == glyphs_.end()) {
             GlyphMask mask;
@@ -1893,8 +1893,11 @@ bool GpuDrawBatch::UiQuadCorners(std::uint64_t id, const Point& topLeft, const P
 }
 
 bool GpuDrawBatch::AddLayout(const TextLayout& layout, float originX, float originY, float scale,
-                             CrimsonColorRGBA color, const Rect& clip, int decoration) {
-    if (!fonts_ || !layout.Valid()) return false;
+                             CrimsonColorRGBA color, const Rect& clip, int decoration,
+                             const FontStack* layoutFonts) {
+    // Glyph indices are local to the faces that shaped this layout.
+    const auto* faces = layoutFonts ? layoutFonts : fonts_;
+    if (!faces || !layout.Valid()) return false;
     if (!std::isfinite(scale) || scale <= 0.f || scale > 16.f) return false;
     const float size = layout.Size() * scale;
     if (!std::isfinite(size) || size < 1.f || size > 512.f) return false;
@@ -1913,9 +1916,9 @@ bool GpuDrawBatch::AddLayout(const TextLayout& layout, float originX, float orig
         for (const auto& line : layout.Lines()) {
             const float baseline = originY + (line.top + line.baseline) * scale + offsetY;
             for (const auto& placed : line.glyphs) {
-                NativeFont* face = fonts_->Font(placed.font);
+                NativeFont* face = faces->Font(placed.font);
                 if (!face) continue;
-                const GlyphKey key{face, static_cast<std::uint32_t>(std::lround(size * 64.f)), placed.index};
+                const GlyphKey key{face->CacheId(), static_cast<std::uint32_t>(std::lround(size * 64.f)), placed.index};
                 auto entry = glyphs_.find(key);
                 if (entry == glyphs_.end()) {
                     GlyphMask mask;

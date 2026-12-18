@@ -171,7 +171,7 @@ public:
     // Draw a laid-out paragraph, rasterizing each glyph into the atlas.
     // decoration is a bitmask: 1 shadow, 2 stroke, 4 shadow only; scale is the device-pixel zoom.
     bool AddLayout(const TextLayout& layout, float originX, float originY, float scale, CrimsonColorRGBA color,
-                   const Rect& clip, int decoration = 0);
+                   const Rect& clip, int decoration = 0, const FontStack* layoutFonts = nullptr);
     // 直接追加图形实例：kind 0 矩形/圆角、1 椭圆、2 线段；clip 为空表示不裁剪。
     // Append a shape instance straight from the UI drawing target: kind 0 rect/rounded, 1 ellipse, 2 line;
     // a null clip means no clipping.
@@ -272,14 +272,14 @@ private:
     // different faces in different layouts, so keying by slot alone lets two faces' same-index glyphs
     // overwrite each other.
     struct GlyphKey {
-        const NativeFont* face = nullptr;
+        std::uint64_t faceId = 0;
         std::uint32_t size64 = 0;
         std::uint32_t index = 0;
         bool operator==(const GlyphKey&) const = default;
     };
     struct GlyphKeyHash {
         std::size_t operator()(const GlyphKey& key) const noexcept {
-            std::size_t hash = std::hash<const void*>{}(key.face);
+            std::size_t hash = std::hash<std::uint64_t>{}(key.faceId);
             const auto mix = [&hash](std::uint32_t value) {
                 hash ^= std::hash<std::uint32_t>{}(value) + 0x9e3779b9u + (hash << 6) + (hash >> 2);
             };

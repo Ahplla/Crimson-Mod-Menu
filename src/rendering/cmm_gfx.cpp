@@ -1035,7 +1035,8 @@ TextLayoutView* Surface::CreateTextLayout(std::wstring_view text, TextFormat* fo
     view->source_.assign(text);
     // 视图持有字体栈引用，因此缓存失效后已排好的文字仍能安全绘制。
     // The view holds the stack reference, so laid-out text still draws safely after a cache invalidation.
-    view->stack_ = holder;
+    // A surface can lend a stack without an owning pointer. Retain its faces too.
+    view->stack_ = holder ? holder : std::make_shared<rendering::FontStack>(*stack);
     return view;
 }
 
@@ -1056,15 +1057,16 @@ void Surface::DrawTextLayout(const Point& origin, TextLayoutView* layout, Brush*
     // Public route: with the text route open the draw goes to the public text command, which lays the lines out
     // itself; with it closed, or when the command cannot express the draw, the private layout emitter keeps it. The
     // two results are not point-for-point identical, so it stays off until a test has measured the delta.
-    if (publicRoute_ && PublicRouteText() && RouteText(origin, layout, Faded(*brush), decoration)) return;
-    if (publicRoute_ && !PublicRouteText()) CountGap(&PublicRouteStats::gapText);
+    const bool canRoute = publicRoute_ && PublicRouteText() && fonts_ && layout->stack_->SameFaces(*fonts_);
+    if (canRoute && RouteText(origin, layout, Faded(*brush), decoration)) return;
+    if (publicRoute_ && !canRoute) CountGap(&PublicRouteStats::gapText);
     const auto color = Pack(Faded(*brush), opacity_);
     const Rect clip = Clips() ? *Clips() : Rect{0.0f, 0.0f, float(width_), float(height_)};
     // 文字按逻辑坐标排版，绘制时按当前变换的缩放在设备像素栅格化。
     // Text lays out in logical coordinates and rasterizes in device pixels at the transform's scale.
     const float scale = std::isfinite(transform_.m11) && transform_.m11 > 0.0f ? transform_.m11 : 1.0f;
     batch_->AddLayout(layout->Layout(), origin.x * scale + transform_.dx, origin.y * scale + transform_.dy,
-                      scale, color, clip, decoration);
+                      scale, color, clip, decoration, layout->stack_.get());
 }
 
 void Surface::PushAxisAlignedClip(const Rect& rect) {
