@@ -1926,9 +1926,11 @@ typedef enum CrimsonDrawKind {
     // 之外时跳过本次绘制；paint.surface_rotation 绕目标中心逆旋转（弧度），走与旋转位图同一条精确路径；
     // 乘算色取 command.tint，与 CRIMSON_DRAW_BGRA 同口径——tint.a 为零表示不着色（白色、满不透明度），
     // 否则 rgb 乘算、a 作为不透明度；混合模式取 paint.blend_mode。paint.surface 取 "@aux" 或 "@aux2"；
-    // "@background" 采样游戏帧：图层底图（include_game_frame）已在 Present 后端接通，但表面采样还没有后端
-    // 把副本接进采样器，含该名称的整批仍返回 0；未知名称同样返回 0。采样正被渲染的表面是非法反馈环，该次绘制被跳过并只记录
-    // 一次日志；采样从未 begin 过的表面得到一张全透明表面，等效于不画。
+    // "@background" 采样游戏帧：Present 后端已把绘制前拷下的整帧副本接进表面采样器（与 include_game_frame
+    // 图层底图同一份副本），表面尺寸即副本尺寸，本帧副本取不到或格式与目标不一致时跳过本次采样并只记录
+    // 一次日志、不拒整批；其余后端没有可读副本，含该名称的整批返回 0。未知名称同样返回 0。采样正被渲染的
+    // 表面是非法反馈环，该次绘制被跳过并只记录一次日志；采样从未 begin 过的表面得到一张全透明表面，
+    // 等效于不画。
     // Surface sampling: implemented on the instance-batch route; a direct drawing target still refuses the
     // whole batch. Draws a region of a named surface into the current target as a bitmap: the destination rect
     // is the command bounding box (landed in device space through the active transform, the same baking path
@@ -1938,10 +1940,12 @@ typedef enum CrimsonDrawKind {
     // about the destination centre in radians along the same exact path as a rotated bitmap; the multiply tint
     // is command.tint with the CRIMSON_DRAW_BGRA rule — a zero tint.a means no tint (white at full opacity),
     // otherwise rgb multiplies and a is the opacity; the blend mode comes from paint.blend_mode.
-    // paint.surface takes "@aux" or "@aux2"; "@background" samples the game frame — layer backdrops
-    // (include_game_frame) are connected on the Present backend now, but no backend wires the copy into a
-    // surface sampler yet, so a batch carrying that name still returns 0, and an unknown name returns 0 too.
-    // Sampling the surface currently being rendered
+    // paint.surface takes "@aux" or "@aux2"; "@background" samples the game frame — the Present backend now
+    // wires the whole-frame copy taken before drawing into the surface sampler (the same copy that seeds
+    // include_game_frame layer backdrops), the surface dimensions are the copy's dimensions, and when this
+    // frame's copy is unavailable or its format disagrees with the target the sample is skipped with one
+    // logged line and the batch is not refused; other backends have no readable copy, so a batch carrying
+    // that name returns 0, and an unknown name returns 0 too. Sampling the surface currently being rendered
     // is an illegal feedback loop: that draw is skipped with one logged line; sampling a surface that was
     // never begun yields a fully transparent surface, equivalent to drawing nothing.
     CRIMSON_DRAW_SURFACE_REGION = 23,

@@ -61,14 +61,14 @@ void ResetStateLogs() {
 
 namespace {
 
-// 游戏帧能力分两档：图层底图（include_game_frame）在 Present 后端已经接通——被钩住的呈现路径握着游戏
-// 交换链，绘制前能把整帧拷进宿主自有纹理，图层渲染时铺进层目标；命名表面采样（"@background"）还没有
-// 后端把副本接进表面采样器，仍然整批拒绝，调用方必须改用自己的兜底内容。
-// Game-frame capability comes in two tiers: layer backdrops (include_game_frame) are connected on the Present
-// backend — the hooked present path owns the game swap chain and copies a whole frame into a host-owned texture
-// before drawing, which the layer renderer seeds into layer targets; named-surface sampling ("@background") has
-// no backend wiring the copy into a surface sampler yet, so such batches are still refused and the caller must
-// use its own fallback.
+// 游戏帧能力分两档：图层底图（include_game_frame）把副本铺进层目标，命名表面采样（"@background"）把
+// 副本直接绑成着色器资源当位图采样。两档在 Present 后端都已接通——被钩住的呈现路径握着游戏交换链，
+// 绘制前能把整帧拷进宿主自有纹理；其余后端没有可读副本，两档都拒绝，调用方必须改用自己的兜底内容。
+// Game-frame capability comes in two tiers: layer backdrops (include_game_frame) seed the copy into layer
+// targets, and named-surface sampling ("@background") binds the copy directly as a shader resource to
+// sample as a bitmap. Both tiers are connected on the Present backend — the hooked present path owns the
+// game swap chain and copies a whole frame into a host-owned texture before drawing; the other backends
+// have no readable copy, so both tiers are refused there and the caller must use its own fallback.
 enum class GameFrameCapability { LayerBackdrop, SurfaceSampling };
 
 bool HostOffersGameFrame(GameFrameCapability capability) {
@@ -81,10 +81,11 @@ bool HostOffersGameFrame(GameFrameCapability capability) {
     if (injected >= 0) backend = static_cast<CrimsonOverlayBackend>(injected);
 #endif
     // 只有 Present 后端握着游戏交换链，谈得上在绘制前拷一帧下来；其余后端没有可读副本。
+    // 两档能力共用同一份副本， Present 后端上同时放行。
     // Only the Present backend owns the game swap chain, so only there can a frame be copied before drawing;
-    // the other backends have no readable copy.
-    if (capability == GameFrameCapability::LayerBackdrop && cmm::hook::SupportsGameFrameCapture(backend))
-        return true;
+    // the other backends have no readable copy. Both tiers share the one copy and both pass on the Present
+    // backend.
+    if (cmm::hook::SupportsGameFrameCapture(backend)) return true;
 #ifdef CMM_UNIT_TESTS
     cmm::api::gameFrameRefusals.fetch_add(1, std::memory_order_relaxed);
 #endif
@@ -607,7 +608,8 @@ bool StatePop(cmm::gfx::Surface* target) {
 // The writable named-surface set, mirrored verbatim from WritableSurfaceName in GpuDrawBatch::Valid, so the
 // public submission route and the instance batch decide identically on one command set.
 bool ValidWritableSurfaceName(const char* name) {
-    return name && (std::strcmp(name, "@aux") == 0 || std::strcmp(name, "@aux2") == 0);
+    return name && (std::strcmp(name, cmm::rendering::kSurfaceAux) == 0 ||
+                    std::strcmp(name, cmm::rendering::kSurfaceAux2) == 0);
 }
 
 // 图层描述校验：指针、struct_size、滤镜链长度与嵌套深度都在进入绘制前拦下。
@@ -1041,15 +1043,15 @@ int SubmitDrawCommands(const CrimsonDrawCommand* commands, uint32_t count) {
         if (c.kind == CRIMSON_DRAW_SURFACE_REGION) {
             if (!c.paint || !CRIMSON_PAINT_HAS(c.paint, surface)) return 0;
             const char* name = c.paint->surface;
-            if (name && std::strcmp(name, "@background") == 0) {
-                // 只读的 "@background" 采样游戏帧。图层底图（include_game_frame）已在 Present 后端接通，
-                // 但表面采样还没有后端把副本接进采样器：实例批次对该名称仍然整条拒绝，这里保持同一口径
-                // 拒绝整批并只记录一次，避免校验放行后在 Append 才拒绝而污染整帧批次。
-                // The read-only "@background" samples the game frame. Layer backdrops (include_game_frame) are
-                // connected on the Present backend now, but no backend wires the copy into a surface sampler yet:
-                // the instance batch still refuses that name outright, so this route keeps refusing the whole
-                // batch with one logged line — letting validation pass only to be refused at Append would poison
-                // the whole frame's batch.
+            if (name && std::strcmp(name, cmm::rendering::kSurfaceBackground) == 0) {
+                // 只读的 "@background" 采样游戏帧副本：Present 后端已把副本接进表面采样器（与图层底图
+                // 同一份副本），这里按后端能力放行或拒绝整批，与注册路线共用同一个判断，因此计数与
+                // 那一条日志在两条路径上都成立。其余后端没有可读副本，仍然整批拒绝。
+                // The read-only "@background" samples the game-frame copy: the Present backend now wires the
+                // copy into the surface sampler (the same copy as layer backdrops), so this route passes or
+                // refuses the whole batch by backend capability, sharing the one check with the registration
+                // route so the counter and the single log line hold on both paths. Other backends have no
+                // readable copy and still refuse the whole batch.
                 if (!HostOffersGameFrame(GameFrameCapability::SurfaceSampling)) return 0;
             } else if (!ValidWritableSurfaceName(name)) {
                 return 0;

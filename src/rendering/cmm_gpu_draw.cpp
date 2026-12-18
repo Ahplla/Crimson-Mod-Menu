@@ -77,7 +77,19 @@ void LogLayerDegrade(LayerDegrade reason) {
 // The writable named-surface set. The public submission route (cmm_api_v1.cpp) restates the same rule,
 // the same way LayerFiltersMalformed mirrors Append, so both routes decide identically on one command set.
 bool WritableSurfaceName(const char* name) {
-    return name && (std::strcmp(name, "@aux") == 0 || std::strcmp(name, "@aux2") == 0);
+    return name && (std::strcmp(name, kSurfaceAux) == 0 || std::strcmp(name, kSurfaceAux2) == 0);
+}
+
+// 可采样的表面名称集合：可写表面外加只读的 "@background"（采样游戏帧副本）。"@background" 的后端能力
+// 由公开提交路由的 HostOffersGameFrame 把关（与 include_game_frame 同口径），批次这里只认名称；
+// 取不到副本时渲染期按既有降级口径跳过本次采样，不拒整批。
+// The sampleable surface name set: the writable surfaces plus the read-only "@background" (samples the
+// game-frame copy). The backend capability behind "@background" is gated by HostOffersGameFrame on the
+// public submission route (the same rule as include_game_frame); this batch check only knows the name,
+// and a missing copy skips that one sample at render time under the existing degrade rule instead of
+// refusing the batch.
+bool SampleableSurfaceName(const char* name) {
+    return WritableSurfaceName(name) || (name && std::strcmp(name, kSurfaceBackground) == 0);
 }
 
 bool Valid(const CrimsonDrawCommand& command) {
@@ -173,13 +185,13 @@ bool Valid(const CrimsonDrawCommand& command) {
         return command.paint && CRIMSON_PAINT_HAS(command.paint, surface) &&
                WritableSurfaceName(command.paint->surface);
     if (surfaceRegion) {
-        // 采样只接受可写表面："@background" 与 include_game_frame 同一口径——当前没有后端提供游戏帧拷贝，
-        // 整批拒绝而不是静默跳过。目标框仍须非退化，落到下方的包围框检查。
-        // Sampling accepts writable surfaces only: "@background" follows the include_game_frame rule — no
-        // backend offers a game-frame copy yet, so the whole batch is refused instead of being silently
-        // skipped. The destination box still has to be non-degenerate and falls through to the box check below.
+        // 采样接受可写表面与只读的 "@background"：名称在这里放行，后端能力由公开提交路由把关；
+        // 目标框仍须非退化，落到下方的包围框检查。
+        // Sampling accepts the writable surfaces and the read-only "@background": the name passes here and
+        // the backend capability is gated on the public submission route. The destination box still has to
+        // be non-degenerate and falls through to the box check below.
         if (!command.paint || !CRIMSON_PAINT_HAS(command.paint, surface) ||
-            !WritableSurfaceName(command.paint->surface)) return false;
+            !SampleableSurfaceName(command.paint->surface)) return false;
         if (CRIMSON_PAINT_HAS(command.paint, surface_rotation) &&
             !std::isfinite(command.paint->surface_rotation)) return false;
         if (CRIMSON_PAINT_HAS(command.paint, surface_source)) {
@@ -1954,6 +1966,12 @@ bool GpuDrawBatch::Append(const CrimsonDrawCommand* commands, std::uint32_t coun
             operation.kind = CRIMSON_DRAW_SURFACE_REGION;
             operation.instanceIndex = static_cast<std::uint32_t>(first);
             operation.surfaceName = c.paint->surface;
+            // "@background" 采样游戏帧副本：与 include_game_frame 走同一条需求声明——Present 后端每帧
+            // 读取 GameFrameRequested() 决定下一帧是否拷贝，这里置位就接通了副本。
+            // "@background" samples the game-frame copy: the same demand declaration as
+            // include_game_frame — the Present backend reads GameFrameRequested() once per frame to decide
+            // the next frame's copy, so setting the flag here connects the copy.
+            if (operation.surfaceName == kSurfaceBackground) gameFrameRequested_ = true;
             if (CRIMSON_PAINT_HAS(c.paint, surface_source)) {
                 operation.surfaceSource = Rect{c.paint->surface_source[0], c.paint->surface_source[1],
                                                c.paint->surface_source[2], c.paint->surface_source[3]};
@@ -2750,6 +2768,23 @@ bool GpuDraw11::EnsureSurfaceTarget(const std::string& name, unsigned width, uns
     return true;
 }
 
+bool GpuDraw11::EnsureGameFrameSrv(ID3D11Texture2D* texture) {
+    if (!texture) return false;
+    if (gameFrameSrvTexture_.Get() == texture && gameFrameSrv_) return true;
+    // 指针变化（副本重建）才重建视图；缓存持有旧纹理的引用，旧副本即使被后端释放，地址也不会被新纹理
+    // 复用顶替，指针比较因此不会误判。
+    // The view is rebuilt only when the pointer changes (the copy was recreated); the cache holds a
+    // reference to the old texture, so even after the backend releases the old copy its address cannot be
+    // reused by a new texture behind the cache's back and the pointer comparison cannot misfire.
+    gameFrameSrv_.Reset();
+    gameFrameSrvTexture_ = texture;
+    if (FAILED(device_->CreateShaderResourceView(texture, nullptr, &gameFrameSrv_))) {
+        gameFrameSrvTexture_.Reset();
+        return false;
+    }
+    return true;
+}
+
 bool GpuDraw11::Record(ID3D11DeviceContext* context, ID3D11RenderTargetView* target,
                        unsigned width, unsigned height, const GpuDrawBatch& batch, float sdrWhiteNits,
                        const GameFrameView& gameFrame) {
@@ -2806,15 +2841,35 @@ bool GpuDraw11::Record(ID3D11DeviceContext* context, ID3D11RenderTargetView* tar
     }
     // 命名离屏表面：本批引用的每个名称都按当前目标尺寸确保存在（表面跨帧复用，尺寸或格式变化时重建），
     // 随后把 SURFACE_REGION 占位实例的采样 UV 按表面实际尺寸折算；折算失败或表面建不起来的采样命令记下跳过。
+    // 只读的 "@background" 不走表面创建——它采样本帧的游戏帧副本，采样 UV 按副本实际尺寸折算，副本取不到
+    // 或格式与目标不一致时记下跳过，渲染期按既有降级口径处理。
     // Named offscreen surfaces: every name this batch references is ensured at the current target size (surfaces
     // are reused across frames and rebuilt when the size or format changes), then each SURFACE_REGION
     // placeholder instance gets its sampling UVs computed from the surface's real size; a sampling command
-    // whose fixup fails or whose surface could not be created is marked skipped.
+    // whose fixup fails or whose surface could not be created is marked skipped. The read-only "@background"
+    // takes no surface creation — it samples this frame's game-frame copy, with the sampling UVs computed
+    // from the copy's real size; a missing copy or a format disagreeing with the target marks the command
+    // skipped, and render time takes the existing degrade path.
     std::vector<bool> regionSkipped(operations.size(), false);
+    bool anyBackgroundRegion = false;
     for (unsigned index = 0; index < operations.size(); ++index) {
         const auto& operation = operations[index];
         if (operation.kind != CRIMSON_DRAW_OFFSCREEN_BEGIN && operation.kind != CRIMSON_DRAW_SURFACE_REGION)
             continue;
+        if (operation.surfaceName == kSurfaceBackground) {
+            // OFFSCREEN_BEGIN 对 "@background" 在录制期已被拒绝（只读），这里只剩采样命令。
+            // An OFFSCREEN_BEGIN on "@background" was already refused at record time (read-only), so only
+            // sampling commands remain here.
+            if (operation.kind != CRIMSON_DRAW_SURFACE_REGION) continue;
+            anyBackgroundRegion = true;
+            if (!gameFrame.d3d11 || gameFrame.format != layerFormat || !gameFrame.width || !gameFrame.height ||
+                operation.instanceIndex >= geometry.size() ||
+                !FixupSurfaceRegionInstance(geometry[operation.instanceIndex], operation.surfaceSource,
+                                            gameFrame.width, gameFrame.height)) {
+                regionSkipped[index] = true;
+            }
+            continue;
+        }
         if (!EnsureSurfaceTarget(operation.surfaceName, width, height, layerFormat)) {
             if (operation.kind == CRIMSON_DRAW_SURFACE_REGION) regionSkipped[index] = true;
             continue;
@@ -2826,6 +2881,16 @@ bool GpuDraw11::Record(ID3D11DeviceContext* context, ID3D11RenderTargetView* tar
                                         found->second.width, found->second.height)) {
             regionSkipped[index] = true;
         }
+    }
+    // "@background" 采样用的副本视图：只有本批确实有采样命令、本帧确实交来副本且格式与目标一致时才创建；
+    // 视图按副本纹理指针缓存（见 EnsureGameFrameSrv）。
+    // The copy view for "@background" sampling: created only when this batch really has a sampling command,
+    // this frame really handed over a copy, and the format agrees with the target; the view is cached by
+    // the copy texture pointer (see EnsureGameFrameSrv).
+    bool gameFrameSrvReady = false;
+    if (anyBackgroundRegion && gameFrame.d3d11 && gameFrame.format == layerFormat &&
+        gameFrame.width && gameFrame.height) {
+        gameFrameSrvReady = EnsureGameFrameSrv(gameFrame.d3d11);
     }
     const D3D11_BOX instanceRange{0, 0, 0,
         static_cast<UINT>(geometry.size() * sizeof(GpuDrawBatch::Instance)), 1, 1};
@@ -2947,13 +3012,29 @@ bool GpuDraw11::Record(ID3D11DeviceContext* context, ID3D11RenderTargetView* tar
                 // against the UI atlas, then draw this one instance with the named surface bound.
                 if (!drawRange(cursor, operation.instanceIndex, destination,
                                useUiAtlas ? uiAtlasSrv_.Get() : nullptr)) return false;
-                const auto found = surfaceTargets_.find(operation.surfaceName);
-                if (!regionSkipped[op] && found != surfaceTargets_.end() &&
-                    operation.surfaceName != activeSurface) {
-                    if (!drawRange(operation.instanceIndex, operation.instanceIndex + 1, destination,
-                                   found->second.srv.Get())) return false;
+                if (operation.surfaceName == kSurfaceBackground) {
+                    // 只读的 "@background" 采样本帧的游戏帧副本：副本纹理在本次 Record 里不作为渲染目标
+                    // 绑定，不存在反馈环；副本取不到（本帧没有拷贝、格式不符或视图创建失败）时按既有
+                    // 降级口径跳过本次采样并只记录一次原因。
+                    // The read-only "@background" samples this frame's game-frame copy: the copy texture is
+                    // never bound as a render target inside this Record, so no feedback loop is possible; when
+                    // the copy is unavailable (no copy this frame, format mismatch, or view creation failed)
+                    // the sample is skipped under the existing degrade rule with the reason logged once.
+                    if (!regionSkipped[op] && gameFrameSrvReady) {
+                        if (!drawRange(operation.instanceIndex, operation.instanceIndex + 1, destination,
+                                       gameFrameSrv_.Get())) return false;
+                    } else {
+                        LogLayerDegrade(LayerDegrade::SurfaceSample);
+                    }
                 } else {
-                    LogLayerDegrade(LayerDegrade::SurfaceSample);
+                    const auto found = surfaceTargets_.find(operation.surfaceName);
+                    if (!regionSkipped[op] && found != surfaceTargets_.end() &&
+                        operation.surfaceName != activeSurface) {
+                        if (!drawRange(operation.instanceIndex, operation.instanceIndex + 1, destination,
+                                       found->second.srv.Get())) return false;
+                    } else {
+                        LogLayerDegrade(LayerDegrade::SurfaceSample);
+                    }
                 }
                 cursor = operation.instanceIndex + 1;
                 ++op;
@@ -3260,13 +3341,15 @@ bool GpuDraw12::Initialize(ID3D12Device* device, DXGI_FORMAT format, unsigned sl
         }
     }
     // 图层资源视图按帧槽与嵌套深度隔离，避免在仍被 GPU 使用的帧槽之间覆盖描述符；命名离屏表面的描述符
-    // 排在全部层表面与滤镜暂存之后，既有下标因此不变。
+    // 排在全部层表面与滤镜暂存之后，既有下标因此不变。最后每帧槽一份游戏帧副本 SRV，供只读的
+    // "@background" 采样绑定（副本只读，不占 RTV 槽位）。
     // Layer resource views are isolated by frame slot and nesting depth so descriptors are not overwritten while
     // a slot is in flight; the named offscreen surface descriptors sit after all layer surfaces and filter
-    // scratch, so existing indices are unchanged.
+    // scratch, so existing indices are unchanged. One game-frame copy SRV per frame slot comes last, bound
+    // when the read-only "@background" samples (the copy is read-only and takes no RTV slot).
     const D3D12_DESCRIPTOR_HEAP_DESC desc{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
                                          slots * 3 + 1 + slots * CRIMSON_MAX_LAYER_DEPTH * 3 +
-                                             slots * kMaxSurfaces,
+                                             slots * kMaxSurfaces + slots,
                                          D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
     const HRESULT srvHeapHr = device->CreateDescriptorHeap(&desc, IID_PPV_ARGS(&ready.descriptors_));
     if (FAILED(srvHeapHr)) return InitFailed("CreateDescriptorHeap(srv)", srvHeapHr);
@@ -3368,8 +3451,11 @@ D3D12_GPU_DESCRIPTOR_HANDLE GpuDraw12::SrvTable(unsigned index) const noexcept {
 }
 
 unsigned GpuDraw12::SurfaceIndex(const std::string& name) noexcept {
-    if (name == "@aux") return 0;
-    if (name == "@aux2") return 1;
+    if (name == kSurfaceAux) return 0;
+    if (name == kSurfaceAux2) return 1;
+    // "@background" 在这里同样返回 kMaxSurfaces：它不是可创建的渲染目标，采样走每槽游戏帧 SRV。
+    // "@background" returns kMaxSurfaces here too: it is not a creatable render target and sampling goes
+    // through the per-slot game-frame SRV.
     return kMaxSurfaces;
 }
 
@@ -3382,6 +3468,13 @@ unsigned GpuDraw12::SurfaceSrvIndex(unsigned slot, unsigned surface) const noexc
 unsigned GpuDraw12::SurfaceRtvIndex(unsigned slot, unsigned surface) const noexcept {
     const unsigned base = static_cast<unsigned>(frames_.size()) * CRIMSON_MAX_LAYER_DEPTH * 3;
     return base + slot * kMaxSurfaces + surface;
+}
+
+unsigned GpuDraw12::GameFrameSrvIndex(unsigned slot) const noexcept {
+    const unsigned base = static_cast<unsigned>(frames_.size()) * 3 + 1 +
+        static_cast<unsigned>(frames_.size()) * CRIMSON_MAX_LAYER_DEPTH * 3 +
+        static_cast<unsigned>(frames_.size()) * kMaxSurfaces;
+    return base + slot;
 }
 
 bool GpuDraw12::EnsureFilterTarget(Frame& frame, unsigned slot, unsigned depth, unsigned which, unsigned width,
@@ -3793,15 +3886,52 @@ bool GpuDraw12::Record(ID3D12GraphicsCommandList* list, unsigned slot, D3D12_CPU
         geometry.push_back(composite);
     }
     // 与 D3D11 同一套表面确保与采样折算：引用的每个名称按当前目标尺寸确保存在，SURFACE_REGION 占位
-    // 实例的采样 UV 按表面实际尺寸折算，失败的采样命令记下跳过。
+    // 实例的采样 UV 按表面实际尺寸折算，失败的采样命令记下跳过。只读的 "@background" 不走表面创建——
+    // 它采样本帧的游戏帧副本，采样 UV 按副本实际尺寸折算，副本的 SRV 描述符按帧槽写入。
     // The same surface ensure and sampling fixup as D3D11: every referenced name is ensured at the current
     // target size, each SURFACE_REGION placeholder gets its sampling UVs from the surface's real size, and a
-    // sampling command whose fixup fails is marked skipped.
+    // sampling command whose fixup fails is marked skipped. The read-only "@background" takes no surface
+    // creation — it samples this frame's game-frame copy, with the sampling UVs computed from the copy's
+    // real size and the copy's SRV descriptor written per frame slot.
+    // 副本常驻 GENERIC_READ（含 PIXEL_SHADER_RESOURCE），采样前不需要状态迁移；格式与记录器目标一致
+    // 才允许采样（与图层铺底同口径，色彩模式在录制与提交之间切换时调用方本就不传视图）。
+    // The copy rests in GENERIC_READ (which includes PIXEL_SHADER_RESOURCE), so sampling needs no state
+    // transition; sampling is allowed only when the format agrees with the recorder target (the same rule
+    // as layer seeding — when the color mode switches between record and submit the caller passes no view).
+    const bool gameFrameSampling = gameFrame.d3d12 && gameFrame.format == targetFormat_ &&
+        gameFrame.width && gameFrame.height;
     std::vector<bool> regionSkipped(operations.size(), false);
     for (unsigned index = 0; index < operations.size(); ++index) {
         const auto& operation = operations[index];
         if (operation.kind != CRIMSON_DRAW_OFFSCREEN_BEGIN && operation.kind != CRIMSON_DRAW_SURFACE_REGION)
             continue;
+        if (operation.surfaceName == kSurfaceBackground) {
+            // OFFSCREEN_BEGIN 对 "@background" 在录制期已被拒绝（只读），这里只剩采样命令。
+            // An OFFSCREEN_BEGIN on "@background" was already refused at record time (read-only), so only
+            // sampling commands remain here.
+            if (operation.kind != CRIMSON_DRAW_SURFACE_REGION) continue;
+            if (!gameFrameSampling || operation.instanceIndex >= geometry.size() ||
+                !FixupSurfaceRegionInstance(geometry[operation.instanceIndex], operation.surfaceSource,
+                                            gameFrame.width, gameFrame.height)) {
+                regionSkipped[index] = true;
+                continue;
+            }
+            // 副本资源由所有帧槽共享，但每个槽有自己的描述符，指针变化（副本重建）时重写本槽那一份。
+            // The copy resource is shared by all frame slots, but each slot owns its descriptor; it is
+            // rewritten for this slot when the pointer changes (the copy was rebuilt).
+            if (frame.gameFrameSrvResource != gameFrame.d3d12) {
+                D3D12_SHADER_RESOURCE_VIEW_DESC view{};
+                view.Format = gameFrame.format;
+                view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+                view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+                view.Texture2D.MipLevels = 1;
+                auto srv = descriptors_->GetCPUDescriptorHandleForHeapStart();
+                srv.ptr += size_t(GameFrameSrvIndex(slot)) * descriptorSize_;
+                device_->CreateShaderResourceView(gameFrame.d3d12, &view, srv);
+                frame.gameFrameSrvResource = gameFrame.d3d12;
+            }
+            continue;
+        }
         if (!EnsureSurfaceTarget(operation.surfaceName, slot, width, height)) {
             if (operation.kind == CRIMSON_DRAW_SURFACE_REGION) regionSkipped[index] = true;
             continue;
@@ -3972,19 +4102,36 @@ bool GpuDraw12::Record(ID3D12GraphicsCommandList* list, unsigned slot, D3D12_CPU
                 // Same as D3D11: flush the preceding content against the UI atlas, then draw this one instance
                 // with the named surface bound.
                 drawRange(cursor, operation.instanceIndex, destination, uiSrv(), uiAtlas_ != nullptr);
-                const auto found = surfaceTargets_.find(operation.surfaceName);
-                if (!regionSkipped[op] && found != surfaceTargets_.end() &&
-                    operation.surfaceName != activeSurface) {
-                    auto& surface = found->second;
-                    if (surface.state != D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE) {
-                        Transition(list, surface.texture.Get(), surface.state,
-                                   D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-                        surface.state = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+                if (operation.surfaceName == kSurfaceBackground) {
+                    // 与 D3D11 同口径：只读的 "@background" 采样本帧游戏帧副本，副本常驻 GENERIC_READ
+                    // （含 PIXEL_SHADER_RESOURCE），采样前无需状态迁移；副本在本次 Record 里不作为渲染
+                    // 目标绑定，不存在反馈环。副本取不到时按既有降级口径跳过并只记录一次原因。
+                    // Same rule as D3D11: the read-only "@background" samples this frame's game-frame copy,
+                    // which rests in GENERIC_READ (including PIXEL_SHADER_RESOURCE), so sampling needs no
+                    // state transition; the copy is never bound as a render target inside this Record, so no
+                    // feedback loop is possible. A missing copy skips the sample under the existing degrade
+                    // rule with the reason logged once.
+                    if (!regionSkipped[op] && gameFrameSampling) {
+                        drawRange(operation.instanceIndex, operation.instanceIndex + 1, destination,
+                                  SrvTable(GameFrameSrvIndex(slot)), true);
+                    } else {
+                        LogLayerDegrade(LayerDegrade::SurfaceSample);
                     }
-                    drawRange(operation.instanceIndex, operation.instanceIndex + 1, destination,
-                              SrvTable(SurfaceSrvIndex(slot, SurfaceIndex(operation.surfaceName))), true);
                 } else {
-                    LogLayerDegrade(LayerDegrade::SurfaceSample);
+                    const auto found = surfaceTargets_.find(operation.surfaceName);
+                    if (!regionSkipped[op] && found != surfaceTargets_.end() &&
+                        operation.surfaceName != activeSurface) {
+                        auto& surface = found->second;
+                        if (surface.state != D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE) {
+                            Transition(list, surface.texture.Get(), surface.state,
+                                       D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+                            surface.state = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+                        }
+                        drawRange(operation.instanceIndex, operation.instanceIndex + 1, destination,
+                                  SrvTable(SurfaceSrvIndex(slot, SurfaceIndex(operation.surfaceName))), true);
+                    } else {
+                        LogLayerDegrade(LayerDegrade::SurfaceSample);
+                    }
                 }
                 cursor = operation.instanceIndex + 1;
                 ++op;

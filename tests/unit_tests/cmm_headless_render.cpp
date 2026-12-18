@@ -1239,11 +1239,38 @@ bool HeadlessTarget::DrawWithSurfaces(const rendering::GpuDrawBatch& batch, floa
     // size, the same record-time fixup with the same math as both GPU backends (they share
     // FixupSurfaceRegionInstance).
     std::vector<GpuDrawBatch::Instance> instances = batch.Instances();
+    // 只读的 "@background" 采样游戏帧副本；无头环境没有真实游戏画面，用一张与目标同尺寸的纯色画布占位
+    // （Present 后端的副本即交换链尺寸，也就是目标尺寸）。占位色取不透明中灰，预乘 BGRA 下即 (64,64,64,255)。
+    // The read-only "@background" samples the game-frame copy; headless has no real game frame, so a solid
+    // color canvas the size of the target stands in (the Present backend's copy is the swap-chain size, which
+    // is the target size). The placeholder color is opaque mid gray, (64,64,64,255) in premultiplied BGRA.
+    Canvas backgroundPlaceholder;
+    ResetCanvas(backgroundPlaceholder, width_, height_, 0.0f, 0.0f);
+    for (std::size_t i = 0; i + 3 < backgroundPlaceholder.pixels.size(); i += 4) {
+        backgroundPlaceholder.pixels[i] = 64;
+        backgroundPlaceholder.pixels[i + 1] = 64;
+        backgroundPlaceholder.pixels[i + 2] = 64;
+        backgroundPlaceholder.pixels[i + 3] = 255;
+    }
     std::vector<bool> regionSkipped(operations.size(), false);
     for (unsigned index = 0; index < operations.size(); ++index) {
         const auto& operation = operations[index];
         if (operation.kind != CRIMSON_DRAW_OFFSCREEN_BEGIN && operation.kind != CRIMSON_DRAW_SURFACE_REGION)
             continue;
+        if (operation.surfaceName == rendering::kSurfaceBackground) {
+            // "@background" 不是可创建的渲染目标：OFFSCREEN_BEGIN 对它在录制期已被拒绝，这里只处理采样，
+            // 采样 UV 按占位画布（即副本）尺寸折算，与 GPU 后端按副本尺寸折算同口径。
+            // "@background" is not a creatable render target: an OFFSCREEN_BEGIN on it was refused at record
+            // time, so only sampling is handled here, with the sampling UVs computed from the placeholder
+            // (that is, the copy) size — the same rule as the GPU backends computing them from the copy size.
+            if (operation.kind != CRIMSON_DRAW_SURFACE_REGION) continue;
+            if (operation.instanceIndex >= instances.size() ||
+                !rendering::FixupSurfaceRegionInstance(instances[operation.instanceIndex], operation.surfaceSource,
+                                                       width_, height_)) {
+                regionSkipped[index] = true;
+            }
+            continue;
+        }
         // 表面按当前目标尺寸确保存在；尺寸变化重建，内容随之失效，与 GPU 后端同口径。
         // Ensure the surface at the current target size; a size change rebuilds it and invalidates the content,
         // the same rule as the GPU backends.
@@ -1281,6 +1308,26 @@ bool HeadlessTarget::DrawWithSurfaces(const rendering::GpuDrawBatch& batch, floa
                 if (cursor < operation.instanceIndex)
                     DrawInstances(destination, instances, clipDescriptors, clipPathVertices, cursor,
                                   operation.instanceIndex - cursor, sources, skippedInstances_);
+                if (operation.surfaceName == rendering::kSurfaceBackground) {
+                    // 与 GPU 后端同口径：只读的 "@background" 采样游戏帧副本，无头环境读纯色占位画布；
+                    // 它永远不会是当前渲染目标，不存在反馈环。
+                    // The same rule as the GPU backends: the read-only "@background" samples the game-frame
+                    // copy, which headless reads from the solid-color placeholder; it is never the current
+                    // render target, so no feedback loop is possible.
+                    if (!regionSkipped[op] && operation.instanceIndex < instances.size()) {
+                        FrameSources regionSources = sources;
+                        regionSources.uiAtlas = SampleSurface{backgroundPlaceholder.pixels.data(),
+                                                              backgroundPlaceholder.width,
+                                                              backgroundPlaceholder.height};
+                        DrawInstances(destination, instances, clipDescriptors, clipPathVertices,
+                                      operation.instanceIndex, 1, regionSources, skippedInstances_);
+                    } else {
+                        ++skippedRegions_;
+                    }
+                    cursor = operation.instanceIndex + 1;
+                    ++op;
+                    continue;
+                }
                 const auto found = surfaces_.find(operation.surfaceName);
                 if (!regionSkipped[op] && found != surfaces_.end() &&
                     operation.surfaceName != activeSurface && operation.instanceIndex < instances.size()) {

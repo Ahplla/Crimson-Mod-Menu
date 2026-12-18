@@ -14,6 +14,18 @@
 
 namespace cmm::rendering {
 
+// 命名离屏表面的名称常量："@aux" 与 "@aux2" 是可写的离屏渲染目标，"@background" 是只读表面，
+// 采样 Present 后端拷下的游戏帧副本（与 include_game_frame 图层底图同一份副本）。三处名称判断
+// （批次校验、公开提交路由、两个后端的渲染期）都引用这里的常量，避免字面量漂移。
+// Named offscreen surface name constants: "@aux" and "@aux2" are writable offscreen render targets,
+// "@background" is a read-only surface sampling the game-frame copy the Present backend captures (the
+// same copy that seeds include_game_frame layer backdrops). Every name check (batch validation, the
+// public submission route, both backends at render time) references these constants so the literals
+// cannot drift apart.
+inline constexpr char kSurfaceAux[] = "@aux";
+inline constexpr char kSurfaceAux2[] = "@aux2";
+inline constexpr char kSurfaceBackground[] = "@background";
+
 // 滤镜常量：两个后端共用同一份打包，字段次序与滤镜着色器的 b0 一一对应。
 // Filter constants: one packing shared by both backends, matching the filter shader's b0 field order.
 struct FilterConstants {
@@ -297,11 +309,13 @@ public:
     unsigned UiFullCount() const noexcept { return uiFullCount_; }
     const std::vector<Instance>& Instances() const noexcept { return instances_; }
     const std::vector<LayerOperation>& LayerOperations() const noexcept { return layerOperations_; }
-    // 本批录进的图层是否有声明 include_game_frame：录制时缓存，Present 后端每帧读取一次，作为下一帧
-    // 游戏帧副本的需求声明（DeclareGameFrameDemand），因此拷贝决策本身不扫描层表。
-    // Whether any layer recorded into this batch declared include_game_frame: cached at record time and read
-    // once per frame by the Present backend as the next frame's copy-demand declaration
-    // (DeclareGameFrameDemand), so the copy decision itself never walks the layer table.
+    // 本批录进的图层是否有声明 include_game_frame、或有采样 "@background" 的表面区域：录制时缓存，
+    // Present 后端每帧读取一次，作为下一帧游戏帧副本的需求声明（DeclareGameFrameDemand），因此拷贝
+    // 决策本身不扫描层表。两种需求共用同一份副本。
+    // Whether any layer recorded into this batch declared include_game_frame or any surface region samples
+    // "@background": cached at record time and read once per frame by the Present backend as the next
+    // frame's copy-demand declaration (DeclareGameFrameDemand), so the copy decision itself never walks
+    // the layer table. Both demands share the one copy.
     bool GameFrameRequested() const noexcept { return gameFrameRequested_; }
     const std::vector<std::uint8_t>& Atlas() const noexcept { return atlas_; }
     unsigned GlyphRows() const noexcept { return glyphRows_; }
@@ -413,8 +427,10 @@ private:
     std::uint64_t uiRevision_ = 0;
     bool allocatingImage_ = false;
     bool acceptedAll_ = true;
-    // 本批是否有图层声明 include_game_frame；Begin 复位，录制期置位，见 GameFrameRequested()。
-    // Whether any layer in this batch declared include_game_frame; reset by Begin, set while recording.
+    // 本批是否有图层声明 include_game_frame 或表面区域采样 "@background"；Begin 复位，录制期置位，
+    // 见 GameFrameRequested()。
+    // Whether any layer in this batch declared include_game_frame or any surface region sampled
+    // "@background"; reset by Begin, set while recording. See GameFrameRequested().
     bool gameFrameRequested_ = false;
     // 裁剪状态栈保存矩形交集与共享椭圆及路径描述符；Begin 清空，跨 Append 调用保留。
     // The clip stack keeps rectangular intersections and shared ellipse and path descriptors; Begin clears it and Append preserves it.
@@ -442,18 +458,23 @@ bool FixupSurfaceRegionInstance(GpuDrawBatch::Instance& instance, const Rect& so
                                 unsigned surfaceHeight);
 
 // 游戏帧副本视图：Present 后端在提交时把本帧确实拷下的游戏画面副本交给记录器，声明 include_game_frame
-// 的图层据此把副本铺进层目标当底图（背景模糊）。句柄按后端分开，另一侧保持空指针；副本与层目标同尺寸，
-// 格式一致时才允许铺底——HDR PQ 下层目标是 BGRA8，后端采集时已用转换 pass 把 PQ 场景转成 BGRA8 sRGB 副本，
-// 两边格式因此一致；格式仍不符（例如录制与提交之间色彩模式刚切换）时调用方不传视图，图层按既有降级口径处理。
-// D3D12 副本常驻 GENERIC_READ（含 COPY_SOURCE），记录器直接当拷贝源，无需状态同步。
-// Game-frame copy view: the Present backend hands the recorder the copy it really took this frame, and layers
-// declaring include_game_frame seed their layer target from it as a backdrop (backdrop blur). Handles are per
-// backend and the other side stays null; the copy matches the layer target in size, and seeding is only allowed
-// when the formats agree too — under HDR PQ the layer target is BGRA8 and the backend now converts the PQ scene
-// into a BGRA8 sRGB copy at capture time, so the formats agree; if they still disagree (e.g. the color mode
-// switched between record and submit) the caller passes no view and the layer takes the existing degrade path.
-// The D3D12 copy rests in GENERIC_READ (which includes COPY_SOURCE), so the recorder uses it directly as a copy
-// source with no state sync.
+// 的图层据此把副本铺进层目标当底图（背景模糊），采样 "@background" 的表面区域则把副本直接绑成着色器
+// 资源当位图采样。句柄按后端分开，另一侧保持空指针；副本与层目标同尺寸，格式一致时才允许铺底——HDR PQ
+// 下层目标是 BGRA8，后端采集时已用转换 pass 把 PQ 场景转成 BGRA8 sRGB 副本，两边格式因此一致；格式仍不符
+// （例如录制与提交之间色彩模式刚切换）时调用方不传视图，图层与 "@background" 采样按既有降级口径处理。
+// D3D12 副本常驻 GENERIC_READ（含 COPY_SOURCE 与 PIXEL_SHADER_RESOURCE），记录器直接当拷贝源与采样源，
+// 无需状态同步；D3D11 副本纹理自带 SHADER_RESOURCE 绑定标志，记录器按纹理指针缓存它的 SRV。
+// Game-frame copy view: the Present backend hands the recorder the copy it really took this frame. Layers
+// declaring include_game_frame seed their layer target from it as a backdrop (backdrop blur), and surface
+// regions sampling "@background" bind it directly as a shader resource to sample as a bitmap. Handles are
+// per backend and the other side stays null; the copy matches the layer target in size, and seeding is only
+// allowed when the formats agree too — under HDR PQ the layer target is BGRA8 and the backend now converts
+// the PQ scene into a BGRA8 sRGB copy at capture time, so the formats agree; if they still disagree (e.g.
+// the color mode switched between record and submit) the caller passes no view and the layer plus any
+// "@background" sampling take the existing degrade path. The D3D12 copy rests in GENERIC_READ (which
+// includes COPY_SOURCE and PIXEL_SHADER_RESOURCE), so the recorder uses it directly as a copy source and
+// sampling source with no state sync; the D3D11 copy texture always carries the SHADER_RESOURCE bind flag,
+// so the recorder caches an SRV for it keyed by the texture pointer.
 struct GameFrameView {
     ID3D11Texture2D* d3d11 = nullptr;   // D3D11 副本纹理（CopyResource 源）/ D3D11 copy texture (copy source)
     ID3D12Resource* d3d12 = nullptr;    // D3D12 副本资源（GENERIC_READ）/ D3D12 copy resource (GENERIC_READ)
@@ -499,6 +520,12 @@ private:
     // changes. A surface is a full-target-size render target that also carries a shader resource view,
     // which SURFACE_REGION samples through a kind 6 instance.
     bool EnsureSurfaceTarget(const std::string& name, unsigned width, unsigned height, DXGI_FORMAT format);
+    // "@background" 采样用的游戏帧副本 SRV：按副本纹理指针缓存，指针变化时重建；缓存持有纹理引用，
+    // 旧副本释放后它的地址不会被新纹理复用顶替。纹理不存在时返回假。
+    // The game-frame copy SRV for "@background" sampling: cached by the copy texture pointer and rebuilt
+    // when the pointer changes; the cache holds a texture reference so a released copy's address cannot be
+    // reused by a new texture behind the cache's back. Returns false when the texture is null.
+    bool EnsureGameFrameSrv(ID3D11Texture2D* texture);
     // 滤镜暂存表面：每层两张，供可分离模糊来回倒手；与层表面同尺寸同格式并跨帧复用。
     // Filter scratch surfaces: two per layer so the separable blur can ping-pong; same size and format as the
     // layer surface and reused across frames.
@@ -548,6 +575,11 @@ private:
     // Named offscreen surfaces are held by name: reused across frames, so they are renderer-level
     // members rather than per-frame-slot members.
     std::unordered_map<std::string, LayerTarget> surfaceTargets_;
+    // 游戏帧副本的采样视图缓存：键是副本纹理指针，供 "@background" 表面区域绑定采样。
+    // The cached sample view of the game-frame copy, keyed by the copy texture pointer; bound when a
+    // "@background" surface region samples.
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> gameFrameSrvTexture_;
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> gameFrameSrv_;
     // 每层两张滤镜暂存表面。
     // Two filter scratch surfaces per layer.
     std::vector<LayerTarget> filterTargets_[2];
@@ -605,11 +637,18 @@ private:
         std::uint64_t uploadedGlyphRevision = 0;
         unsigned uploadedGlyphRows = 0;
         std::vector<LayerTarget> layerTargets;
+        // 本槽游戏帧 SRV 描述符当前所对的副本资源指针：副本重建（指针变化）时重写自己的那份描述符。
+        // The copy resource pointer this slot's game-frame SRV descriptor currently points at: the
+        // descriptor is rewritten when the copy is rebuilt (pointer change).
+        const ID3D12Resource* gameFrameSrvResource = nullptr;
     };
     bool EnsureFrame(Frame& frame, unsigned slot, bool useAtlas);
     bool EnsureLayerTarget(Frame& frame, unsigned slot, unsigned depth, unsigned width, unsigned height);
-    // 命名离屏表面的数量上限：可写的 "@aux" 与 "@aux2"。
-    // Cap on named offscreen surfaces: the writable "@aux" and "@aux2".
+    // 命名离屏表面的数量上限：可写的 "@aux" 与 "@aux2"。只读的 "@background" 不占用表面槽位——
+    // 它不是可创建的渲染目标，采样直接绑游戏帧副本的每槽 SRV（见 GameFrameSrvIndex）。
+    // Cap on named offscreen surfaces: the writable "@aux" and "@aux2". The read-only "@background"
+    // occupies no surface slot — it is not a creatable render target and sampling binds the per-slot
+    // game-frame SRV instead (see GameFrameSrvIndex).
     static constexpr unsigned kMaxSurfaces = 2;
     // 命名离屏表面由所有帧槽共享（跨帧持久正是它的语义），资源状态在设备级跟踪、描述符按帧槽写入，
     // 与共用界面图集的隔离方式一致。
@@ -635,6 +674,12 @@ private:
     // filter scratch, so existing indices are unchanged.
     unsigned SurfaceSrvIndex(unsigned slot, unsigned surface) const noexcept;
     unsigned SurfaceRtvIndex(unsigned slot, unsigned surface) const noexcept;
+    // 描述符下标：每帧槽一份游戏帧副本 SRV，排在全部命名表面描述符之后，供 "@background" 采样绑定；
+    // 副本没有渲染目标槽位（它只读），RTV 堆因此不变。
+    // Descriptor index: one game-frame copy SRV per frame slot, sitting after all named-surface
+    // descriptors, bound when "@background" samples; the copy is read-only and takes no render-target
+    // slot, so the RTV heap is unchanged.
+    unsigned GameFrameSrvIndex(unsigned slot) const noexcept;
     bool EnsureFilterTarget(Frame& frame, unsigned slot, unsigned depth, unsigned which, unsigned width,
                             unsigned height);
     // 描述符下标：每层两张滤镜暂存表面的采样与渲染目标槽位排在全部层表面之后，既有下标因此不变。
