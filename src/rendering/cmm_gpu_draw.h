@@ -399,6 +399,13 @@ private:
     // 描边膨胀半径上限（设备像素），与 API 文档中 stroke_width 的 16px 上限对应。
     // Stroke dilation radius cap in device pixels, matching the 16px cap documented for stroke_width.
     static constexpr unsigned kGlyphMaxStrokeRadius = 16u;
+    // 整行阴影缓存上限：条目数与总图集字节数，超出按最久未使用淘汰；单行位图像素上限，
+    // 超出时该行回退逐字形阴影发射。
+    // Whole-line shadow cache caps: entry count and total atlas bytes, evicting least-recently-used;
+    // a line bitmap over the pixel cap falls back to per-glyph shadow emission for that line.
+    static constexpr std::size_t kShadowLineMaxEntries = 64;
+    static constexpr std::size_t kShadowLineMaxBytes = 4u * 1024u * 1024u;
+    static constexpr std::size_t kShadowLineMaxPixels = 1024u * 1024u;
     // 字形缓存键携带面身份、字号、字形序号与变体：回退槽在不同布局里可能指向不同的字体，
     // 只用槽号作键会让两个不同字体的同序号字形互相覆盖。
     // The glyph cache key carries the face identity, size, glyph index and variant: a fallback slot can point at
@@ -423,6 +430,39 @@ private:
             return hash;
         }
     };
+    // 整行阴影缓存键：阴影按整行合成后只模糊、只绘制一次（见 AddLayoutShadow），键携带字号、
+    // 缩放、加粗标记、行位图尺寸与行内容哈希（面身份、字形序号、吸附后的相对整数位置）。
+    // 原点小数相位变化会改变字形间相对位置，自然造成缓存失配重建，与旧整段位图缓存的
+    // phaseX/phaseY 口径一致。
+    // Whole-line shadow cache key: the shadow is composed per line and blurred/drawn exactly once
+    // (see AddLayoutShadow); the key carries size, scale, bold flag, line bitmap dimensions and a
+    // content hash (face identity, glyph index, snapped relative integer position). A subpixel phase
+    // change of the origin alters relative positions and naturally misses the cache, matching the
+    // phaseX/phaseY convention of the pre-migration whole-string bitmap cache.
+    struct ShadowLineKey {
+        std::uint64_t contentHash = 0;
+        std::uint32_t size64 = 0;
+        std::uint32_t scaleBits = 0;
+        std::uint32_t variant = 0;
+        std::uint32_t width = 0;
+        std::uint32_t height = 0;
+        bool operator==(const ShadowLineKey&) const = default;
+    };
+    struct ShadowLineKeyHash {
+        std::size_t operator()(const ShadowLineKey& key) const noexcept {
+            std::size_t hash = std::hash<std::uint64_t>{}(key.contentHash);
+            const auto mix = [&hash](std::uint32_t value) {
+                hash ^= std::hash<std::uint32_t>{}(value) + 0x9e3779b9u + (hash << 6) + (hash >> 2);
+            };
+            mix(key.size64);
+            mix(key.scaleBits);
+            mix(key.variant);
+            mix(key.width);
+            mix(key.height);
+            return hash;
+        }
+    };
+    struct CachedShadowLine { Region region; std::uint64_t used = 0; std::size_t bytes = 0; };
     struct CachedImage { Region region; unsigned slice = 0; std::uint64_t revision = 0; };
     // 当前片装不下时推进到下一片：需要时按需创建新切片（像素向量按片追加、零填充，内容版本推进供后端
     // 重建纹理数组），并把货架装包游标重置到新片原点；触顶（UiAtlasMaxSlices）返回假，调用方走挂起重排的旧口径。
@@ -480,6 +520,24 @@ private:
     // variant bits 8..15, an encoded 0 taking the legacy 1px), with transparent margins padded for kernel taps
     // and bilinear sampling (radius+1 for the stroke).
     bool DecorateGlyphMask(GlyphMask& mask, float scale, unsigned variant);
+    // 整行阴影发射：把一行内所有字形的原生覆盖率按与逐字形路径完全相同的吸附公式合成进
+    // 同一张位图，整行只跑一次九点模糊核、只发射一个四边形。相邻字形模糊阴影的重叠区因此在
+    // 覆盖率域相加后统一合成一次，与迁移前 DrawCachedTextMask 的整段位图口径一致；d620203 的
+    // 逐字形源过叠加会让重叠区 alpha 变成 a1+a2-a1*a2 而非 min(1,a1+a2)，在字缝处形成亮带。
+    // 行位图装不进图集、超过像素上限或滤波失败时，该行回退 d620203 的逐字形阴影发射，不丢文字。
+    //缓存与 glyphs_ 同生命周期：图集空间复用时一并清空（SetFont/Begin）。
+    // Whole-line shadow emission: compose every glyph's native coverage of a line into one bitmap
+    // using the exact same snapping formula as the per-glyph path, run the nine-tap blur once and
+    // emit a single quad. Overlaps of adjacent glyphs' blurred shadows are therefore summed in the
+    // coverage domain and composited once, matching the pre-migration DrawCachedTextMask whole-string
+    // bitmap; the per-glyph source-over stacking of d620203 yields a1+a2-a1*a2 instead of
+    // min(1,a1+a2) in overlaps, producing bright seams between characters. Falls back to the d620203
+    // per-glyph shadow emission for a line when the line bitmap does not fit the atlas, exceeds the
+    // pixel cap, or filtering fails, so no text is lost. The cache shares glyphs_' lifetime and is
+    // cleared wherever atlas space is reused (SetFont/Begin).
+    bool AddLayoutShadow(const TextLayout& layout, const FontStack* faces, float originX, float originY,
+                         float scale, float size, unsigned boldFlag, CrimsonColorRGBA tint,
+                         const CrimsonDrawCommand& clipCommand);
     // 状态栈条目：POP 弹出最近压入的裁剪、变换或不透明度，因此三类状态共用一个栈。
     // 变换与不透明度条目带上压栈前的取值，弹出时原样恢复；裁剪条目不保存额外数据，它对应的
     // clipStates_ 条目同时存在。
@@ -498,6 +556,13 @@ private:
     NativeFont* font_ = nullptr;
     const FontStack* fonts_ = nullptr;
     std::unordered_map<GlyphKey, CachedGlyph, GlyphKeyHash> glyphs_;
+    // 整行阴影缓存：与 glyphs_ 同生命周期，图集空间复用（SetFont/Begin 清空 glyphs_）时一并清空，
+    // 否则缓存条目会指向已被重新分配的图集区域。
+    // Whole-line shadow cache: same lifetime as glyphs_; cleared wherever atlas space is reused
+    // (SetFont/Begin clear glyphs_), otherwise entries would point at reallocated atlas regions.
+    std::unordered_map<ShadowLineKey, CachedShadowLine, ShadowLineKeyHash> shadowLines_;
+    std::uint64_t shadowLineClock_ = 0;
+    std::size_t shadowLineBytes_ = 0;
     std::vector<PositionedGlyph> shaped_;
     ImageProvider imageProvider_ = nullptr;
     void* imageContext_ = nullptr;
