@@ -14,8 +14,9 @@
 // 与硬件之间的差别只出现在纹理亚像素过滤、光栅化归属规则与中间缓冲的 8 位取整上。
 // This file: the device-less reference rasterizer — for every instance it repeats the vertex and pixel logic of
 // the HLSL in cmm_gpu_draw.cpp with coverage derived from an analytic distance, and the layer resolution path
-// repeats the scratch region, the two-pass separable blur, the drop shadow and composition at the layer's
-// opacity while keeping four edge and sampling rules: mirroring for own content, clamping for a game-frame
+// repeats the scratch region, the two-pass separable blur, the drop shadow, the colour matrix and tint, and
+// composition at the layer's opacity while keeping four edge and sampling rules: mirroring for own content,
+// clamping for a game-frame
 // source, intersecting the region with the clip and the device, and staying premultiplied throughout. The
 // differences from the hardware are confined to texture sub-texel filtering, the rasterizer fill rule and the
 // 8-bit rounding of intermediate buffers.
@@ -901,6 +902,61 @@ void ApplyNoise(HeadlessTarget::Canvas& canvas, float amount, std::uint32_t seed
     }
 }
 
+// 颜色矩阵：与 cmm_gpu_draw.cpp 滤镜着色器的模式 2 逐像素一致。先反预乘到 0..1 直通 alpha 空间，
+// 用 5x4 行主序矩阵变换（前四行是 R/G/B/A 输出对 (R,G,B,A) 输入的系数，最后一行下标 16 到 19 是加性偏移），
+// 再按混合比在直通色与变换色之间插值，饱和后重新预乘。全透明像素也参与变换——与 HLSL 相同，
+// 加性偏移可以让透明像素显色，因此这里不能像噪点那样跳过 alpha 为零的像素。
+// Colour matrix: per-pixel identical to mode 2 of the filter shader in cmm_gpu_draw.cpp. Un-premultiplies into
+// 0..1 straight-alpha space, applies the 5x4 row-major matrix (the first four rows hold the R/G/B/A output
+// coefficients over (R,G,B,A) inputs, the last row at indices 16 to 19 is the additive offset), lerps between
+// the straight and the transformed colour by the blend, saturates and premultiplies again. Fully transparent
+// pixels take part too — exactly like the HLSL, the additive offset can give a transparent pixel colour, so
+// unlike the noise pass this must not skip zero-alpha pixels.
+void ApplyColorMatrix(HeadlessTarget::Canvas& canvas, const float matrix[20], float amount) {
+    const float blend = Saturate(amount);
+    if (!canvas.width || !canvas.height || canvas.pixels.empty()) return;
+    for (std::size_t i = 0; i + 3 < canvas.pixels.size(); i += 4) {
+        auto* pixel = canvas.pixels.data() + i;
+        const float a = float(pixel[3]) / 255.0f;
+        // 与 HLSL 的 float4(texel.rgb / max(texel.a, 0.00001), texel.a) 逐字一致。
+        // Verbatim the HLSL's float4(texel.rgb / max(texel.a, 0.00001), texel.a).
+        const float invA = 1.0f / (std::max)(a, 0.00001f);
+        const float in[4] = {float(pixel[2]) / 255.0f * invA, float(pixel[1]) / 255.0f * invA,
+                             float(pixel[0]) / 255.0f * invA, a};
+        // out[c] = sum_j(matrix[c*4+j] * in[j]) + matrix[16+c]，通道顺序为 (R,G,B,A)。
+        // out[c] = sum_j(matrix[c*4+j] * in[j]) + matrix[16+c], channel order (R,G,B,A).
+        float out[4];
+        for (int c = 0; c < 4; ++c) {
+            float graded = matrix[16 + c];
+            for (int j = 0; j < 4; ++j)
+                graded += matrix[c * 4 + j] * in[j];
+            // lerp(straight, graded, saturate(params.w))，与 HLSL 相同。
+            // lerp(straight, graded, saturate(params.w)), same as the HLSL.
+            out[c] = Lerp(in[c], graded, blend);
+        }
+        const float outA = Saturate(out[3]);
+        pixel[0] = Quantize(Saturate(out[2]) * outA);
+        pixel[1] = Quantize(Saturate(out[1]) * outA);
+        pixel[2] = Quantize(Saturate(out[0]) * outA);
+        pixel[3] = Quantize(outA);
+    }
+}
+
+// 着色：与两个 GPU 后端同款折法——把颜色折进同一份 5x4 颜色矩阵的对角线（下标 0/5/10/15），
+// 分量按 0..255 除以 255 归一化成 0..1 乘子（与提交 7c52d36 的 GPU 侧修复同口径），
+// 混合强度由 amount 控制。
+// Tint: the same fold as both GPU backends — the colour goes onto the diagonal (indices 0/5/10/15) of the same
+// 5x4 colour matrix, the 0..255 components are normalized by 255 into 0..1 multipliers (the same rule as the
+// GPU-side fix in commit 7c52d36), and the blend strength comes from amount.
+void ApplyTint(HeadlessTarget::Canvas& canvas, const float color[4], float amount) {
+    float matrix[20]{};
+    matrix[0] = color[0] / 255.f;
+    matrix[5] = color[1] / 255.f;
+    matrix[10] = color[2] / 255.f;
+    matrix[15] = color[3] / 255.f;
+    ApplyColorMatrix(canvas, matrix, amount);
+}
+
 // 把一层合成回父画布：区域内逐像素取 src = canvas * 层不透明度，再按预乘 source-over 叠加。
 // 区域是设备坐标，已与裁剪和设备边界求交；这里再相交一次，保证绝不出界。
 // Composite one layer back onto its parent canvas: inside the region every pixel becomes src = canvas * layer
@@ -1034,8 +1090,9 @@ bool HeadlessTarget::Draw(const rendering::GpuDrawBatch& batch, const std::vecto
         const unsigned filterCount = (std::min)(layer.filterCount, kMaxLayerFilters);
         for (unsigned i = 0; i < filterCount; ++i) {
             const auto& filter = layer.filters[i];
-            // 只有模糊与投影贡献 sigma；噪点不模糊，半径字段对它没有意义。
-            // Only blur and shadow contribute sigma; noise does not blur and its radius field is meaningless.
+            // 只有模糊与投影贡献 sigma；噪点、颜色矩阵与着色都不模糊，半径字段对它们没有意义。
+            // Only blur and shadow contribute sigma; noise, colour matrix and tint do not blur and their radius
+            // field is meaningless.
             if (filter.kind == LayerFilter::Kind::Blur || filter.kind == LayerFilter::Kind::Shadow)
                 sigma = (std::max)(sigma, filter.radius * 0.5f);
             if (filter.kind == LayerFilter::Kind::Shadow) {
@@ -1145,6 +1202,10 @@ bool HeadlessTarget::Draw(const rendering::GpuDrawBatch& batch, const std::vecto
                 BuildShadow(scratch, shadow, filter.radius, filter.offset[0], filter.offset[1], filter.color,
                             rule);
                 MergeShadow(scratch, shadow);
+            } else if (filter.kind == LayerFilter::Kind::ColorMatrix) {
+                ApplyColorMatrix(scratch, filter.matrix, filter.matrix_amount);
+            } else if (filter.kind == LayerFilter::Kind::Tint) {
+                ApplyTint(scratch, filter.color, filter.amount);
             } else if (filter.kind == LayerFilter::Kind::Noise) {
                 ApplyNoise(scratch, filter.amount, filter.seed);
             }

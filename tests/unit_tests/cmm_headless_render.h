@@ -9,11 +9,12 @@
 
 // 本文件：无设备的参考光栅器声明 —— 直接把 GpuDrawBatch 的实例列表画进预乘 BGRA 缓冲，
 // 不需要 D3D 设备、交换链或任何 GPU 资源，因此可以逐像素比较改动前后的宿主绘制结果。
-// 图层解析路径（暂存区域、两遍可分离模糊、投影、按层不透明度合成）也在本文件内复刻。
+// 图层解析路径（暂存区域、两遍可分离模糊、投影、颜色矩阵与着色、按层不透明度合成）也在本文件内复刻。
 // This file: declares the device-less reference rasterizer — it draws a GpuDrawBatch's instance list
 // straight into a premultiplied BGRA buffer with no D3D device, swap chain or GPU resource at all, so a
 // host frame can be compared pixel by pixel before and after a change. The layer resolution path (scratch
-// region, two-pass separable blur, drop shadow and composition at the layer's opacity) is mirrored here too.
+// region, two-pass separable blur, drop shadow, colour matrix and tint, and composition at the layer's
+// opacity) is mirrored here too.
 
 namespace cmm::test {
 
@@ -22,20 +23,32 @@ namespace cmm::test {
 // clamped for the game frame because there is nothing beyond the frame.
 enum class EdgeRule { Mirror, Clamp };
 
-// 一个层滤镜：模糊、投影与噪点是三种实现，半径、偏移、颜色与噪点参数都是像素或直通 alpha 值。
-// One layer filter: blur, drop shadow and noise are the three implementations; the radius, offset, colour and
-// noise parameters are in pixels or straight alpha.
+// 一个层滤镜：模糊、投影、颜色矩阵、着色与噪点是五种实现，编号与宿主的 CrimsonLayerFilterKind 一致；
+// 半径、偏移、颜色与噪点参数都是像素或直通 alpha 值。
+// One layer filter: blur, drop shadow, colour matrix, tint and noise are the five implementations, numbered like
+// the host's CrimsonLayerFilterKind; the radius, offset, colour and noise parameters are in pixels or straight
+// alpha.
 struct LayerFilter {
-    enum class Kind : std::uint32_t { Blur = 0, Shadow, Noise };
+    enum class Kind : std::uint32_t { Blur = 0, Shadow, ColorMatrix, Tint, Noise };
     Kind kind = Kind::Blur;
     float radius = 0.f;   // 模糊半径与投影模糊半径，像素
                           // Blur radius and shadow blur radius, in pixels
     float offset[2]{};    // 投影偏移，像素
                           // Shadow offset, in pixels
-    float color[4]{};     // 投影颜色，直通 alpha
-                          // Shadow colour, straight alpha
-    float amount = 0.f;   // 噪点强度，0 到 1
-                          // Noise strength, 0 to 1
+    float color[4]{};     // 投影颜色（0 到 1 直通 alpha）或着色颜色（0 到 255 分量，使用时除以 255 归一化，
+                          // 与宿主 CrimsonColorRGBA 同口径）
+                          // Shadow colour (0 to 1 straight alpha) or tint colour (0 to 255 components,
+                          // normalized by 255 at use, the same rule as the host's CrimsonColorRGBA)
+    float matrix[20]{};   // 5x4 颜色矩阵（5 行 4 列），行主序：前四行是 R/G/B/A 输出通道对 (R,G,B,A)
+                          // 输入的系数，最后一行（下标 16 到 19）是加性偏移
+                          // 5x4 colour matrix (5 rows, 4 columns), row major: the first four rows hold the
+                          // R/G/B/A output coefficients over (R,G,B,A) inputs, the last row (indices 16 to 19)
+                          // is the additive offset
+    float matrix_amount = 1.f; // 颜色矩阵混合比，0 到 1，在原色与矩阵变换色之间混合
+                               // Colour matrix blend, 0 to 1, mixing the original and the matrix-transformed
+                               // colour
+    float amount = 0.f;   // 噪点强度，0 到 1；着色滤镜的混合强度也由它控制
+                          // Noise strength, 0 to 1; also the blend strength of the tint filter
     std::uint32_t seed = 0; // 噪点种子，同一种子同一像素结果一致
                           // Noise seed; the same seed at the same pixel always yields the same value
 };
