@@ -33,6 +33,10 @@ Check the return value of every submission. A failed submission means the reques
 
 The menu chooses the game font for the active language and falls back to installed fonts. For host-rendered text use a null custom_font_family. Overlay positions use screen pixels. The menu, custom rows and custom pages use virtual coordinates and scale with the viewport. See [fonts](Fonts.md) and [custom pages](Pages.md).
 
+## HDR output
+
+Overlay render contexts report hdr_mode (0 for SDR, 1 for scRGB, 2 for HDR10 PQ) and paper_white_nits so a mod can adapt its colors; see [render callback](Overlays.md#render-callback). Native HDR10 batches are composited in linear light: the host decodes the scene and the overlay into linear light, blends there, and encodes the final PQ value, so panels and text keep their intended contrast in HDR10 instead of being composited as raw SDR values.
+
 ## Verifying display and performance
 
 Test the same view with the menu closed and open. Keep resolution, HDR mode, frame generation and Wine or Proton version fixed between comparisons. Verify the menu and registered overlays after changing window size and restarting the game with each renderer. In HDR, check text contrast and panel colors against the same scene before and after changing display mode.

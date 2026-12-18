@@ -23,15 +23,16 @@ Use mod_id as a persistent identifier across language and version updates.
 #### Latest C++ SDK (Recommended)
 
 ```cpp
-// Wait cleanly for the host outside DllMain, register, and drain callbacks on Stop().
+// Wait cleanly for the host outside DllMain, register, and drain callbacks on stop.
 crimson::App g_app("example_mod", "Example Mod", "1.0.0", "Author");
 
 void StartMod() {
     if (!g_app.Start()) return;
 }
 
-void StopMod() {
-    g_app.Stop();
+// Stop outside callbacks and the loader lock; unload the module only when this returns true.
+bool StopMod() {
+    return g_app.TryStop();
 }
 ```
 

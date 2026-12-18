@@ -67,7 +67,7 @@ CrimsonModSettingItem MakeFontSettingC(const char* current_font) {
 
 ## Host text, font changes and fallback
 
-Leave custom_font_family null to follow the active game font policy. Pass a wide family name for an explicit selection. Font selection settings keep their existing values. When an explicit family omits glyphs, the host cascades across game fonts and Windows system fallbacks before drawing missing glyph boxes.
+Leave custom_font_family null to follow the active game font policy. Pass a wide family name for an explicit selection. Font selection settings keep their existing values. When an explicit family omits glyphs, the host cascades across game fonts and Windows system fallbacks before drawing missing glyph boxes. When no game or language font can be loaded at all, for example on a Wine prefix that has neither the requested UI family nor Segoe UI, the host builds the stack from installed fallback fonts so mixed-script text still renders: a Latin face (Arial, then Tahoma) and a CJK face (MS Gothic, Microsoft YaHei, or SimSun), opening the system default font if even those are missing.
 
 Call get_font_info with a zero initialized CrimsonFontInfo whose struct_size equals sizeof(CrimsonFontInfo). Success returns 1 and supplies a copied family name and revision. It returns 0 for a null pointer, a struct_size below sizeof(CrimsonFontInfo), a game family that is not available yet, or a revision that changed during the read. While game font preparation runs in the background the family is not available, so a mod retries cleanly on the next render frame and keeps the family it already had.
 
@@ -77,7 +77,7 @@ Call get_font_info with a zero initialized CrimsonFontInfo whose struct_size equ
 | revision | Increments whenever font loading or language changes affect the loaded game font |
 | family | Copied game family name in a writable wchar_t array of 256 elements |
 
-Refresh cached text when revision changes. The caller owns the result and has no font object to release.
+Refresh cached text when revision changes. The caller owns the result and has no font object to release. Glyph rasterization is cached under a stable per-face cache identity rather than a font object pointer, so recreating a font object does not invalidate cached glyphs, and a retained text layout stays bound to the font faces that shaped it, so its glyph indices keep resolving against the original faces even when the active font stack changes.
 
 
 
