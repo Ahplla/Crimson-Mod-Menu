@@ -100,6 +100,18 @@ int TestTextLayout() {
         // A single line lays glyphs out with increasing advance.
         const auto& line = layout.Lines().front();
         CMM_EXPECT(line.glyphs.size() == 5);
+        std::vector<cmm::rendering::PositionedGlyph> shaped;
+        CMM_EXPECT(latin->ShapeLine("Hello", style.size, shaped));
+        CMM_EXPECT(shaped.size() == line.glyphs.size());
+        float advance = 0.0f;
+        for (std::size_t i = 0; i < shaped.size(); ++i) {
+            CMM_EXPECT(std::fabs(line.glyphs[i].x - (shaped[i].x - shaped.front().x)) < 0.001f);
+            advance += shaped[i].advance;
+        }
+        CMM_EXPECT(std::fabs(line.width - advance) < 0.001f);
+        TextLayout exactFit;
+        CMM_EXPECT(exactFit.Build(stack, L"Hello", style, advance, 0.0f));
+        CMM_EXPECT(exactFit.Metrics().lineCount == 1);
         float previous = -1.0f;
         for (const auto& glyph : line.glyphs) {
             CMM_EXPECT(glyph.x >= previous);
