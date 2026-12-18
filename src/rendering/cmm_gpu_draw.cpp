@@ -1276,6 +1276,19 @@ void GpuDrawBatch::ApplyState(std::size_t first) {
         auto& instance = instances_[index];
         if (opacity_ < 1.0f) instance.color[3] *= opacity_;
         if (transform_.IsIdentity()) continue;
+        // 形状渐变的取色范围跟随变换走，否则渐变留在变换前的位置。包围盒口径与实例边界一致：纯平移等价于
+        // 平移该框，缩放与旋转取四角变换后的包围盒。提到类型分派之前统一处理，三角形、线段与旋转矩形
+        // 分支因此同样得到正确的取色范围。
+        // A shape gradient's sampling range follows the transform, or the gradient stays where it was before
+        // the transform. Same bbox rule as the instance bounds: a pure translation shifts the box, scale and
+        // rotation take the bbox of the four transformed corners. Hoisted ahead of the kind dispatch so the
+        // triangle, line and rotated-rectangle branches get a correct sampling range too.
+        if ((instance.gradientEnabled & 1u) != 0) {
+            const Rect gradientBox = boxOf(instance.gradientBounds[0], instance.gradientBounds[1],
+                                           instance.gradientBounds[2], instance.gradientBounds[3]);
+            instance.gradientBounds[0] = gradientBox.left; instance.gradientBounds[1] = gradientBox.top;
+            instance.gradientBounds[2] = gradientBox.right; instance.gradientBounds[3] = gradientBox.bottom;
+        }
         const float kind = instance.params[0];
         if (linearIdentity) {
             // 纯平移：不换类型，只平移。
@@ -1286,13 +1299,6 @@ void GpuDrawBatch::ApplyState(std::size_t first) {
             if (kind == 7.f || kind == 8.f) {
                 instance.params[1] += dx;
                 instance.params[2] += dy;
-            }
-            // 渐变取色范围同样跟随平移，否则渐变会留在变换前的位置。
-            // The gradient's sampling range follows the translation too, or the gradient would stay where it was
-            // before the transform.
-            if ((instance.gradientEnabled & 1u) != 0) {
-                instance.gradientBounds[0] += dx; instance.gradientBounds[1] += dy;
-                instance.gradientBounds[2] += dx; instance.gradientBounds[3] += dy;
             }
             continue;
         }
@@ -1432,6 +1438,27 @@ bool GpuDrawBatch::Append(const CrimsonDrawCommand* commands, std::uint32_t coun
     } revert{this, stateSnapshot, transformSnapshot, opacitySnapshot};
     const auto descriptorCount = clipDescriptors_.size();
     const auto layerStackSnapshot = layerOperationStack_;
+    // 裁剪框、裁剪路径点与图层范围按当前变换落到设备空间。直通路线的对应命令经由绘制目标的
+    // Push*Clip/PushLayer，那里会用目标当前变换变换这些几何；委托进批次的命令必须得到同样的设备空间
+    // 几何，否则在非单位基线（例如菜单视口变换）下裁剪框、图层范围与内容错位。宿主镜像提交的框已经
+    // 变换过、且提交时批次变换为单位，因此这里对宿主镜像是无操作。
+    // Clip boxes, clip path points and layer bounds land in device space through the active transform. On the
+    // direct route the matching commands go through the drawing target's Push*Clip/PushLayer, which transform
+    // this geometry by the target's current transform; commands delegated into the batch must produce the same
+    // device-space geometry, or clip boxes, layer bounds and content disagree under any non-identity baseline
+    // (such as the menu viewport transform). Host mirroring submits already-transformed boxes while the batch
+    // transform is identity, so this is a no-op for host mirroring.
+    const auto deviceBox = [this](float left, float top, float right, float bottom) {
+        if (transform_.IsIdentity()) return Rect{left, top, right, bottom};
+        const Point a = transform_.Apply(left, top);
+        const Point b = transform_.Apply(right, top);
+        const Point c2 = transform_.Apply(right, bottom);
+        const Point d = transform_.Apply(left, bottom);
+        return Rect{(std::min)((std::min)(a.x, b.x), (std::min)(c2.x, d.x)),
+                    (std::min)((std::min)(a.y, b.y), (std::min)(c2.y, d.y)),
+                    (std::max)((std::max)(a.x, b.x), (std::max)(c2.x, d.x)),
+                    (std::max)((std::max)(a.y, b.y), (std::max)(c2.y, d.y))};
+    };
     for (std::uint32_t i = 0; i < count; ++i) {
         const auto& c = commands[i];
         if (!Valid(c) || instances_.size() >= MaxInstances) {
@@ -1457,7 +1484,7 @@ bool GpuDrawBatch::Append(const CrimsonDrawCommand* commands, std::uint32_t coun
                 clipStates_ = clipSnapshot;
                 return acceptedAll_ = false;
             }
-            const Rect box{c.left, c.top, c.right, c.bottom};
+            const Rect box = deviceBox(c.left, c.top, c.right, c.bottom);
             if (c.kind == CRIMSON_DRAW_STATE_CLIP_PATH) {
                 const auto pathDepth = std::count_if(clipStates_.begin(), clipStates_.end(),
                     [](const ClipState& state) { return state.pathCount != 0; });
@@ -1482,8 +1509,12 @@ bool GpuDrawBatch::Append(const CrimsonDrawCommand* commands, std::uint32_t coun
                 }
                 const auto offset = static_cast<std::uint32_t>(clipPathVertices_.size());
                 clipPathVertices_.reserve(clipPathVertices_.size() + c.path_point_count);
-                for (std::uint32_t point = 0; point < c.path_point_count; ++point)
-                    clipPathVertices_.push_back({c.path_points[point].x, c.path_points[point].y});
+                for (std::uint32_t point = 0; point < c.path_point_count; ++point) {
+                    // 路径点与裁剪框同样按当前变换落到设备空间（见上方 deviceBox 的说明）。
+                    // Path points land in device space through the active transform too (see deviceBox above).
+                    const Point p = transform_.Apply(c.path_points[point].x, c.path_points[point].y);
+                    clipPathVertices_.push_back({p.x, p.y});
+                }
                 ClipDescriptor descriptor{{box.left, box.top, box.right, box.bottom}, 2u, offset,
                                           c.path_point_count, 0u};
                 const auto descriptorIndex = static_cast<std::uint32_t>(clipDescriptors_.size());
@@ -1589,6 +1620,22 @@ bool GpuDrawBatch::Append(const CrimsonDrawCommand* commands, std::uint32_t coun
                 clipPathVertices_.resize(pathVertexBegin);
                 clipStates_ = clipSnapshot;
                 return acceptedAll_ = false;
+            }
+            // 图层范围按当前变换落到设备空间（与裁剪框同一条规则，见 Append 顶部 deviceBox 的说明）：
+            // 直通路线经由绘制目标的 PushLayer 变换图层范围，委托进批次的命令必须得到同样的设备空间范围，
+            // 否则非单位基线下图层的离屏区域与内容错位。宿主镜像提交时批次变换为单位，这里是无操作。
+            // Layer bounds land in device space through the active transform (same rule as clip boxes, see
+            // deviceBox at the top of Append): the direct route transforms layer bounds on the way through the
+            // target's PushLayer, so commands delegated into the batch must produce the same device-space bounds,
+            // or the layer's offscreen region and its content disagree under a non-identity baseline. Host
+            // mirroring submits while the batch transform is identity, so this is a no-op there.
+            if (!transform_.IsIdentity()) {
+                const Rect device = deviceBox(operation.layer.left, operation.layer.top,
+                                              operation.layer.right, operation.layer.bottom);
+                operation.layer.left = device.left;
+                operation.layer.top = device.top;
+                operation.layer.right = device.right;
+                operation.layer.bottom = device.bottom;
             }
             if (c.paint && CRIMSON_PAINT_HAS(c.paint, blend_mode))
                 operation.blend = static_cast<BlendMode>(c.paint->blend_mode);

@@ -20,11 +20,11 @@ namespace cmm::test {
 // clamped for the game frame because there is nothing beyond the frame.
 enum class EdgeRule { Mirror, Clamp };
 
-// 一个层滤镜：模糊与投影是两种实现，半径、偏移与颜色都是像素或直通 alpha 值。
-// One layer filter: blur and drop shadow are the two implementations, and the radius, offset and colour are in
-// pixels or straight alpha.
+// 一个层滤镜：模糊、投影与噪点是三种实现，半径、偏移、颜色与噪点参数都是像素或直通 alpha 值。
+// One layer filter: blur, drop shadow and noise are the three implementations; the radius, offset, colour and
+// noise parameters are in pixels or straight alpha.
 struct LayerFilter {
-    enum class Kind : std::uint32_t { Blur = 0, Shadow };
+    enum class Kind : std::uint32_t { Blur = 0, Shadow, Noise };
     Kind kind = Kind::Blur;
     float radius = 0.f;   // 模糊半径与投影模糊半径，像素
                           // Blur radius and shadow blur radius, in pixels
@@ -32,6 +32,10 @@ struct LayerFilter {
                           // Shadow offset, in pixels
     float color[4]{};     // 投影颜色，直通 alpha
                           // Shadow colour, straight alpha
+    float amount = 0.f;   // 噪点强度，0 到 1
+                          // Noise strength, 0 to 1
+    std::uint32_t seed = 0; // 噪点种子，同一种子同一像素结果一致
+                          // Noise seed; the same seed at the same pixel always yields the same value
 };
 
 // 一层合成描述：内容取批次实例列表里的一段，范围与裁剪决定有效区域，滤镜链决定这一层怎么被处理。
@@ -103,9 +107,9 @@ public:
     // The pixel buffer: premultiplied BGRA with a row pitch of width*4.
     const std::vector<std::uint8_t>& Pixels() const noexcept { return pixels_; }
 
-    // 无法复刻而被跳过的实例数：本光栅器只认识 kind 0 至 kind 7，新增类型宁可整条跳过也不猜。
+    // 无法复刻而被跳过的实例数：本光栅器只认识 kind 0 至 kind 8，新增类型宁可整条跳过也不猜。
     // 有实例被跳过时，把图像当作基准之前必须先补上对应的着色器分支。
-    // Number of instances skipped because they cannot be reproduced: this rasterizer only knows kinds 0 to 7,
+    // Number of instances skipped because they cannot be reproduced: this rasterizer only knows kinds 0 to 8,
     // and a new kind is skipped instead of guessed. When this is nonzero, the shader branch must be added
     // before the image is trusted as a baseline.
     unsigned SkippedInstances() const noexcept { return skippedInstances_; }
