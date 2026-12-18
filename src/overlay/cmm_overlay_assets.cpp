@@ -276,12 +276,21 @@ bool StretchBilinear(const ui::UiTexturePixels& source, UINT width, UINT height,
     return true;
 }
 
-// 单位圆扇区的覆盖率，12 点方向起顺时针；与原先的路径几何填充规则一致。
-// Coverage of the unit-circle sector, clockwise from twelve o'clock; matches the former path-geometry fill rule.
+// 单位方波空间里的顺时针扇区覆盖率，12 点方向起；与原先 D2D 路径几何的填充规则一致。
+// Coverage of the clockwise sector in unit-square space, from twelve o'clock; matches the former D2D
+// path-geometry fill rule.
+// 半径必须取 1.0 而不是 0.5：原几何是 BeginFigure(.5,.5) -> AddArc(SizeF(1,1)) 的半径 1.0 圆扇区，
+// 单位正方形四角到中心的距离只有 √0.5≈0.707，半径 1.0 的圆完整包住整个正方形，任何角度都不裁角；
+// 进度条原图（KeyProgressBar/PadProgressBar）是方形边框而非圆形环，旧的 0.5 半径会把四角整块切掉，
+// 表现为进度显示「折角」。Radius must be 1.0, not 0.5: the original geometry was a radius-1.0 circle
+// sector (AddArc SizeF(1,1) about (.5,.5)); the unit square's corners lie only √0.5≈0.707 from the
+// centre, so a radius-1.0 circle fully encloses the square and never clips corners at any angle. The
+// progress bar sprites are square frames, not circular rings, so the old 0.5 radius cut their corners
+// off entirely — the visible "folded corner" artifact on the key timer progress.
 bool InsideSector(float u, float v, float sweepTurns) {
     const float dx = u - 0.5f;
     const float dy = v - 0.5f;
-    if (dx * dx + dy * dy > 0.25f) return false;
+    if (dx * dx + dy * dy > 1.0f) return false;
     float turns = std::atan2(dx, -dy) / 6.28318530718f;
     if (turns < 0.0f) turns += 1.0f;
     return turns <= sweepTurns;
@@ -358,6 +367,10 @@ bool OverlayAssets::LoadResources(gfx::Surface* dc, HMODULE module) {
             LogWarn("Failed to load atlas index %zu (res %d)", i, resIds[i]);
         }
     }
+    // 图集版本推进：本次真正重跑了解码循环，基于旧图集像素构建的缓存（如进度楔形）必须失配重建。
+    // Advance the atlas revision: this run really re-ran the decode loop, so caches built from the old
+    // atlas pixels (such as the progress wedges) must miss and rebuild.
+    ++m_atlasRevision;
 
     // 预裁剪平铺小图块（噪点 / 斜纹 / 预乘材质），供 DrawTiled 使用
     // Pre-crop tiled tile bitmaps (noise / diagonal / premultiplied materials) for DrawTiled
@@ -775,6 +788,7 @@ void OverlayAssets::ReleaseResources() {
     m_nativeSurfaceBuilds = m_nextGlowCache = 0;
     for (auto& pixels : m_nativeGlowPixels) pixels = {};
     for (auto& variant : m_progressWedges) for (auto*& wedge : variant) SafeRelease(&wedge);
+    for (auto& variant : m_progressWedgeRevisions) variant.fill(0);
     // [GameCSS] knowledgepanel2.css:163,188、templatecommon.css:587-589：知识弹窗合成材质随图集一起释放。
     // [GameCSS] knowledgepanel2.css:163,188, templatecommon.css:587-589: release the composed knowledge popup materials with the atlases.
     SafeRelease(&m_knowledgeInkPlate);
@@ -935,8 +949,13 @@ gfx::Bitmap* OverlayAssets::ProgressWedge(gfx::Surface* dc, bool pad, unsigned d
     ui::PremultiplyBgra(barPixels);
     const unsigned step = std::clamp((degree + kProgressWedgeStep - 1) / kProgressWedgeStep, 1u,
                                      kProgressWedgeCount - 1);
-    auto& cached = m_progressWedges[pad ? 1u : 0u][step];
-    if (cached) return cached;
+    const std::size_t variant = pad ? 1u : 0u;
+    auto& cached = m_progressWedges[variant][step];
+    // 缓存键带图集版本：图集重解码后版本推进，旧楔形失配时先释放再重建，陈旧像素不会继续留用。
+    // The cache key carries the atlas revision: once a redecode advances the revision, a stale wedge is
+    // released and rebuilt on the mismatch instead of keep serving old pixels.
+    if (cached && m_progressWedgeRevisions[variant][step] == m_atlasRevision) return cached;
+    if (cached) SafeRelease(&cached);
     const float sweep = static_cast<float>(step * kProgressWedgeStep) / 360.0f;
     const auto& pixels = barPixels;
     const unsigned stride = width * 4u;
@@ -993,6 +1012,7 @@ gfx::Bitmap* OverlayAssets::ProgressWedge(gfx::Surface* dc, bool pad, unsigned d
                 &padded[std::size_t(height) * paddedWidth * 4], std::size_t(paddedWidth) * 4);
     if (!RegisterBitmap(dc, padded, paddedWidth, paddedHeight, &bitmap)) return nullptr;
     cached = bitmap;
+    m_progressWedgeRevisions[variant][step] = m_atlasRevision;
     return cached;
 }
 

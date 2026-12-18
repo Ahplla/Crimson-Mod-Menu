@@ -50,7 +50,6 @@ void UiTheme::ReleaseBrushes() {
     SafeRelease(&m_whiteSoftBrush);
     SafeRelease(&m_pureWhiteBrush);
     SafeRelease(&m_shadowBrush);
-    SafeRelease(&m_shadowSoftBrush);
     SafeRelease(&m_strokeBrush);
     SafeRelease(&m_textDimBrush);
     SafeRelease(&m_dotGrayBrush);
@@ -193,9 +192,9 @@ void UiTheme::CreateBrushes(gfx::Surface* dc) {
     // [GameCSS] cdcommon_font.css:6-45 text-shadow: 2px 2px 1px #181818 文字核心阴影画刷
     // [GameCSS] cdcommon_font.css:6-45 text-shadow: 2px 2px 1px #181818 text shadow core brush
     dc->CreateSolidColorBrush(gfx::MakeColor(24.0f / 255.0f, 24.0f / 255.0f, 24.0f / 255.0f, 1.0f), &m_shadowBrush);
-    // [GameCSS] cdcommon_font.css:6-45 text-shadow: 2px 2px 1px #181818 文字柔边阴影画刷
-    // [GameCSS] cdcommon_font.css:6-45 text-shadow: 2px 2px 1px #181818 text shadow soft brush
-    dc->CreateSolidColorBrush(gfx::MakeColor(24.0f / 255.0f, 24.0f / 255.0f, 24.0f / 255.0f, 0.145f), &m_shadowSoftBrush);
+    // 柔边阴影画刷已移除：它曾是九点模糊核上线前的四向低透明度伪模糊，核恢复后不再需要。
+    // The soft shadow brush is removed: it was a four-way low-alpha fake blur from before the nine-tap kernel,
+    // and is no longer needed now that the kernel is restored.
     // [GameCSS] templatecommon.css:366 .interaction-keyguide-text 的 #00000066 描边为 102/255 alpha。
     // [GameCSS] templatecommon.css:366 .interaction-keyguide-text uses a #00000066 stroke with alpha 102/255.
     dc->CreateSolidColorBrush(gfx::MakeColor(0.0f, 0.0f, 0.0f, 102.0f / 255.0f), &m_strokeBrush);
@@ -439,8 +438,8 @@ void UiTheme::DrawTextShadowed(gfx::Surface* dc, const std::wstring& text,
     if (!dc || !fmt || !fg || text.empty()) return;
     TextLayoutHolder layout(AcquireTextLayout(text, fmt, rect.Width(), rect.Height()));
     if (!layout) return;
-    // 装饰位 1：2px 偏移的 #181818 阴影加正文。
-    // Decoration 1: the 2px-offset #181818 shadow plus the body.
+    // 装饰位 1：2px 偏移、九点模糊核的 #181818 阴影加正文。
+    // Decoration 1: the 2px-offset #181818 shadow with the nine-tap blur kernel, plus the body.
     dc->DrawTextLayout({rect.left, rect.top}, layout.get(), fg, 1);
 }
 
@@ -469,8 +468,8 @@ void UiTheme::DrawTextShadowOnly(gfx::Surface* dc, const std::wstring& text,
             shadow.reset(raw);
         }
     }
-    // 装饰位 4：只画阴影，正文由调用方另行绘制。
-    // Decoration 4: the shadow alone; the caller draws the body separately.
+    // 装饰位 4：只画阴影（九点模糊核），正文由调用方另行绘制。
+    // Decoration 4: the shadow alone (nine-tap blur kernel); the caller draws the body separately.
     dc->DrawTextLayout({rect.left, rect.top}, layout, shadow.get(), 4);
 }
 
@@ -482,12 +481,14 @@ void UiTheme::DrawTextStroked(gfx::Surface* dc, const std::wstring& text,
                               gfx::Brush* fg, bool shadow3, float strokeAlpha) const {
     if (!dc || !fmt || !fg || text.empty()) return;
     (void)shadow3;
-    (void)strokeAlpha;
     TextLayoutHolder layout(AcquireTextLayout(text, fmt, rect.Width(), rect.Height()));
     if (!layout) return;
     // [GameCSS] templatecommon.css:366：阴影、1px 描边与正文共用一次排版；装饰位 3 按阴影、描边、正文的次序绘制。
-    // [GameCSS] templatecommon.css:366: shadow, 1px stroke and body share one layout; decoration 3 draws shadow, stroke, body.
-    dc->DrawTextLayout({rect.left, rect.top}, layout.get(), fg, 3);
+    // 描边 alpha 透传给绘制目标：九邻域膨胀核按 strokeAlpha 着色，0 表示不描边。
+    // [GameCSS] templatecommon.css:366: shadow, 1px stroke and body share one layout; decoration 3 draws shadow,
+    // stroke, body. The stroke alpha travels to the drawing target: the nine-neighbour dilation kernel is tinted
+    // with strokeAlpha, and 0 disables the stroke.
+    dc->DrawTextLayout({rect.left, rect.top}, layout.get(), fg, 3, strokeAlpha);
 }
 
 

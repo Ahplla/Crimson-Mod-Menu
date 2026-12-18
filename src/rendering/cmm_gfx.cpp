@@ -1133,7 +1133,8 @@ void Surface::DrawText(std::wstring_view text, TextFormat* format, const Rect& b
     DrawTextLayout({box.left, box.top}, layout.get(), brush);
 }
 
-void Surface::DrawTextLayout(const Point& origin, TextLayoutView* layout, Brush* brush, int decoration) {
+void Surface::DrawTextLayout(const Point& origin, TextLayoutView* layout, Brush* brush, int decoration,
+                             float strokeAlpha) {
     if (!batch_ || !layout || !brush) return;
     // 公共命令路径：文字路径打开时先交给公共文字命令，由它按行排版；关着或表达不了才按私有排版发射。
     // 两种结果并不逐点相同，因此默认关闭，由测试量出差值后再决定。
@@ -1149,7 +1150,7 @@ void Surface::DrawTextLayout(const Point& origin, TextLayoutView* layout, Brush*
     // Text lays out in logical coordinates and rasterizes in device pixels at the transform's scale.
     const float scale = std::isfinite(transform_.m11) && transform_.m11 > 0.0f ? transform_.m11 : 1.0f;
     batch_->AddLayout(layout->Layout(), origin.x * scale + transform_.dx, origin.y * scale + transform_.dy,
-                      scale, color, clip, decoration, layout->stack_.get());
+                      scale, color, clip, decoration, layout->stack_.get(), strokeAlpha);
 }
 
 void Surface::PushAxisAlignedClip(const Rect& rect) {

@@ -337,9 +337,6 @@ public:
     // 核心阴影画刷（#181818）
     // Core shadow brush (#181818)
     gfx::Brush* Shadow() const noexcept        { return m_shadowBrush; }
-    // 柔边光晕画刷（#181818）
-    // Soft edge halo brush (#181818)
-    gfx::Brush* ShadowSoft() const noexcept    { return m_shadowSoftBrush; }
     // 描边黑画刷（#000000 45%）
     // Stroke black brush (#000000 @ 45%)
     gfx::Brush* Stroke() const noexcept        { return m_strokeBrush; }
@@ -495,7 +492,6 @@ private:
     gfx::Brush* m_whiteSoftBrush = nullptr;
     gfx::Brush* m_pureWhiteBrush = nullptr;
     gfx::Brush* m_shadowBrush = nullptr;
-    gfx::Brush* m_shadowSoftBrush = nullptr;
     gfx::Brush* m_strokeBrush = nullptr;
     gfx::Brush* m_textDimBrush = nullptr;
     gfx::Brush* m_dotGrayBrush = nullptr;
@@ -601,7 +597,7 @@ private:
     static void VerifyPrefixLayoutLock() noexcept {
         static_assert(offsetof(UiTheme, m_dc) == 0,
             "UiTheme layout changed: update this lock deliberately and keep test-only state out of class data members");
-        static_assert(offsetof(UiTheme, m_currentFontFamily) == 712,
+        static_assert(offsetof(UiTheme, m_currentFontFamily) == 704,
             "UiTheme layout changed: update this lock deliberately and keep test-only state out of class data members");
     }
 

@@ -284,10 +284,22 @@ private:
     // [GameHTML] keyguide.thtml:54 fillmode=clockwise：缓存单位圆扇区裁剪后的进度环位图。
     // [GameHTML] keyguide.thtml:54 fillmode=clockwise: cache progress-ring bitmaps already clipped to the unit-circle sector.
     // 角度按 kProgressWedgeStep 量化：每档一张位图，避免逐帧新建纹理而上报界面图集。
+    // 1 度一档：359 度不再被钳回 358，相邻档位的阶梯也减半。
     // Angles quantize by kProgressWedgeStep: one bitmap per step so no per-frame texture is registered in the UI atlas.
-    static constexpr unsigned kProgressWedgeStep = 2;
+    // One degree per step: 359 degrees no longer clamps back to 358, and the step between neighbouring
+    // entries halves.
+    static constexpr unsigned kProgressWedgeStep = 1;
     static constexpr unsigned kProgressWedgeCount = 360 / kProgressWedgeStep;
     std::array<std::array<gfx::Bitmap*, kProgressWedgeCount>, 2> m_progressWedges{};
+    // 楔形缓存的图集版本键：每个条目记录构建它时所基于的图集版本，
+    // 图集重新解码（LoadResources 重跑解码循环）后版本推进，旧楔形按失配重建而不是继续使用陈旧像素。
+    // Atlas-version key of the wedge cache: each entry records the atlas revision it was built from;
+    // re-running the decode loop in LoadResources advances the revision, and stale entries rebuild on
+    // mismatch instead of keep serving old pixels.
+    std::array<std::array<std::uint64_t, kProgressWedgeCount>, 2> m_progressWedgeRevisions{};
+    // 图集内容版本：单调计数，每次 LoadResources 真正重解码图集时递增。
+    // Atlas content revision: a monotonic counter bumped whenever LoadResources actually re-decodes atlases.
+    std::uint64_t m_atlasRevision = 0;
     // 记录已加载的渲染目标指针
     // Render target pointer for the currently loaded resources
     gfx::Surface*  m_loadedDc = nullptr;

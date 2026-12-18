@@ -54,7 +54,10 @@ std::wstring FitSingleLineText(const RenderContext& ctx, const std::wstring& tex
     };
     if (measure(text) <= maxWidth) return text;
     static const std::wstring kSuffix = L"...";
-    if (measure(kSuffix) > maxWidth) return {};
+    // 连“...”都放不下时仍返回省略号本身：调用方拿到空串会整行消失，至少保留省略号示意。
+    // Even when "..." itself does not fit, return the ellipsis: an empty string makes the caller's whole line
+    // disappear, so at minimum keep the ellipsis as a hint.
+    if (measure(kSuffix) > maxWidth) return kSuffix;
     std::size_t low = 0;
     std::size_t high = text.size();
     while (low < high) {
