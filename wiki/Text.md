@@ -14,6 +14,10 @@ Supply the text, bounds and optional CrimsonDrawTextParams in a text command. A 
 | text_alignment | 0 leading, 1 centered, 2 trailing |
 | paragraph_alignment | 0 top, 1 centered, 2 bottom |
 | custom_font_family | Optional wide family name; null follows the game font |
+| bold | Non-zero enables synthetic bold; advances and metrics are unchanged |
+| stroke_width | Logical-pixel vector stroke drawn in addition to the fill when above zero |
+| stroke_color | Stroke color, read only when stroke_width is above zero |
+| no_wrap | 0 (default) wraps inside the width; non-zero disables wrapping and clips overflow to one line. measure_text uses the same mode |
 
 Use [Fonts](Fonts.md) when applying a font picker choice or working directly with game font collections.
 

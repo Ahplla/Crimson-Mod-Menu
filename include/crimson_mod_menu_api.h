@@ -720,6 +720,18 @@ typedef struct CrimsonDrawTextParams {
     // 描边颜色；仅在 stroke_width > 0 时读取。
     // Stroke color; read only when stroke_width > 0.
     CrimsonColorRGBA        stroke_color;
+    // 对齐保留字节：把 no_wrap 推到旧版 sizeof（56）之外，确保旧调用方的 struct_size 守卫不会覆盖它，
+    // 旧调用方该位置的填充字节内容不确定，不能被当作字段读取。
+    // Alignment padding: pushes no_wrap past the previous sizeof (56) so an older caller's struct_size
+    // guard never covers it — the padding bytes at that offset in an older caller's block are
+    // indeterminate and must not be read as a field.
+    uint32_t                reserved;
+    // 换行模式：0 = 在给定宽度内自动换行（Wrap，默认，保持现有行为）；非 0 = 不换行（NoWrap），
+    // 超出宽度的文本保持在一行内并被裁剪。绘制与 measure_text 度量使用同一模式，两者不会不一致。
+    // Wrapping mode: 0 wraps inside the given width (Wrap, the default, preserving current behavior);
+    // non-zero disables wrapping (NoWrap) and keeps overflow on a single clipped line. Drawing and
+    // measure_text use the same mode, so the two never disagree.
+    uint32_t                no_wrap;
 } CrimsonDrawTextParams;
 
 // 先检查字段边界再读成员，适用于较短或较早的参数块；仅对首字段为 struct_size 的新版布局调用方有意义，

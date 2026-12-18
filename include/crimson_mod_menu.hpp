@@ -315,12 +315,12 @@ struct Paint {
 };
 
 // 文字样式：CrimsonDrawTextParams 的 C++ 包装，Apply 自动填写 struct_size 首字段，
-// 调用方不必手工维护版本字段；bold/strokeWidth/strokeColor 对应新增尾字段，
+// 调用方不必手工维护版本字段；bold/strokeWidth/strokeColor/noWrap 对应新增尾字段，
 // 旧宿主按 struct_size 守卫自动忽略它们。DrawList::Text 保持借用语义：批次用户把 Apply 填好的
 // 存储交给自己保管到 Flush 返回（与传原始 CrimsonDrawTextParams* 相同），Client::Text 同步提交,
 // 直接传 TextStyle 即可。
 // Text style: C++ wrapper of CrimsonDrawTextParams whose Apply fills the struct_size first field
-// automatically, so callers never maintain the version field by hand; bold/strokeWidth/strokeColor map to the
+// automatically, so callers never maintain the version field by hand; bold/strokeWidth/strokeColor/noWrap map to the
 // new tail fields, which older hosts ignore behind the struct_size guard. DrawList::Text keeps its borrow
 // semantics: batch users keep the Apply-filled storage alive until Flush returns (same as passing a raw
 // CrimsonDrawTextParams*); Client::Text submits synchronously, so passing a TextStyle directly is enough.
@@ -334,6 +334,7 @@ struct TextStyle {
     bool bold = false;                      // 合成加粗，不改变 advance 与度量 / synthetic bold, advances and metrics unchanged
     float strokeWidth = 0.0f;               // 逻辑像素；>0 时在填充外叠加描边 / logical pixels; >0 strokes in addition to the fill
     CrimsonColorRGBA strokeColor{0, 0, 0, 255};
+    bool noWrap = false;                    // true 禁用自动换行，超宽文本裁剪在一行 / true disables word wrap, overflow clipped to one line
     // 填入调用方提供的存储并返回其指针；storage 必须在提交返回前保持有效。
     // Fills caller-provided storage and returns its pointer; storage must stay alive until the submission returns.
     const CrimsonDrawTextParams* Apply(CrimsonDrawTextParams& storage) const {
@@ -348,6 +349,7 @@ struct TextStyle {
         storage.bold = bold ? 1u : 0u;
         storage.stroke_width = strokeWidth;
         storage.stroke_color = strokeColor;
+        storage.no_wrap = noWrap ? 1u : 0u;
         return &storage;
     }
 };

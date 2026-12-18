@@ -1907,8 +1907,10 @@ Fields, in order: `struct_size`, `font_size` (<=0 defaults to 18), `color` (NULL
 - `bold` (uint32_t): when non-zero, glyphs are rasterized with synthetic bold — the host expands the FreeType outline by about 1/24 em before rendering. Advances and reported metrics are unchanged, so layout and `measure_text` results are identical to non-bold text; bitmap-only faces without an outline stay as they are.
 - `stroke_width` (float): vector stroke width in logical pixels, scaled to device pixels by the active draw transform and rounded up to a whole-pixel dilation radius (minimum 1px, capped at 16 device pixels). When > 0, the text is stroked with `stroke_color` **in addition to** the fill — the stroke is emitted under the fill glyphs. <= 0 or a non-finite value disables the stroke. The stroke reuses the host's max-coverage dilation kernel (the same kernel the game's own 1px keyguide stroke uses), generalized to the requested radius.
 - `stroke_color` (CrimsonColorRGBA): the stroke color, read only when `stroke_width` > 0.
+- `reserved` (uint32_t): alignment padding that keeps `no_wrap` past the previous structure size; always leave it zero.
+- `no_wrap` (uint32_t): wrapping mode. 0 (the default) wraps text inside the given width, preserving the behavior every earlier host had; non-zero disables word wrapping (NoWrap) — text that exceeds the width stays on a single line and is clipped instead of folding onto multiple lines. Map labels, route info cards and similar one-line readouts should set this to 1. `measure_text` honors the same mode, so measurement and drawing never disagree. Older hosts ignore the field behind the `struct_size` guard and keep wrapping.
 
-`measure_text` (slot 133) accepts the same block; bold and stroke do not change the reported layout metrics. Example (C++):
+`measure_text` (slot 133) accepts the same block; bold and stroke do not change the reported layout metrics, while `no_wrap` changes them exactly as it changes drawing (a no-wrap measure reports the single-line width, which can exceed `max_width`). Example (C++):
 
 ```cpp
 crimson::TextStyle style;
@@ -1916,6 +1918,7 @@ style.fontSize = 18.0f;
 style.bold = true;
 style.strokeWidth = 1.5f;
 style.strokeColor = CrimsonColorRGBA{0, 0, 0, 255};
+style.noWrap = true; // single-line label: clip instead of wrapping
 client.Text(L"HUD", 40.0f, 40.0f, 200.0f, 32.0f, style);
 ```
 

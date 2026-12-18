@@ -166,6 +166,11 @@ bool TextLayout::Build(const FontStack& fonts, std::wstring_view text, const Tex
     std::size_t cursor = 0;
     float top = 0.0f;
     float widest = 0.0f;
+    // 仅统计文本自身推进宽度（含尾随空白），不含对齐偏移 line.x；
+    // 与 DirectWrite 的 widthIncludingTrailingWhitespace 口径一致。
+    // Text advance width only (trailing whitespace included), excluding the alignment offset line.x;
+    // matches DirectWrite's widthIncludingTrailingWhitespace semantics.
+    float widestText = 0.0f;
     while (cursor <= text.size()) {
         std::size_t end = cursor;
         while (end < text.size() && text[end] != L'\n' && text[end] != L'\r') ++end;
@@ -271,6 +276,7 @@ bool TextLayout::Build(const FontStack& fonts, std::wstring_view text, const Tex
                     : style.align == TextAlign::Trailing ? 1.0f : 0.0f))
                 : 0.0f;
             widest = (std::max)(widest, line.x + line.width);
+            widestText = (std::max)(widestText, line.width);
             lines_.push_back(std::move(line));
             top += lineHeight;
             lineStart = lineEnd;
@@ -305,7 +311,7 @@ bool TextLayout::Build(const FontStack& fonts, std::wstring_view text, const Tex
     metrics_.left = left;
     metrics_.width = widest - left;
     metrics_.height = blockHeight;
-    metrics_.widthIncludingTrailingWhitespace = widest;
+    metrics_.widthIncludingTrailingWhitespace = widestText;
     metrics_.layoutWidth = maxWidth_ > 0.0f ? maxWidth_ : widest;
     metrics_.layoutHeight = boundedHeight ? maxHeight : blockHeight;
     metrics_.lineCount = static_cast<std::uint32_t>(lines_.size());

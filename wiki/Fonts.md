@@ -134,7 +134,7 @@ For the current game font policy, see [Text](Text.md#text-drawing) and [Drawing 
 
 ## Measuring text
 
-Client::MeasureText queries the host's layout without a draw callback. Initialize CrimsonTextMetrics::struct_size and pass exactly one UTF-8 or wide string. Optional styling selects the same font policy as the draw command. Width and height limits of zero or less leave the corresponding axis unconstrained. The result reports the width, height and line count. Check the return value before reading the result.
+Client::MeasureText queries the host's layout without a draw callback. Initialize CrimsonTextMetrics::struct_size and pass exactly one UTF-8 or wide string. Optional styling selects the same font policy as the draw command, including the no_wrap flag: measurement and drawing always use the same wrapping mode, so a no-wrap measure reports the single-line width even when it exceeds max_width. Width and height limits of zero or less leave the corresponding axis unconstrained. The result reports the width, height and line count. Check the return value before reading the result.
 
 See [Drawing API](Drawing-API.md#drawing-text) for the three versioned MeasureText examples.
 
