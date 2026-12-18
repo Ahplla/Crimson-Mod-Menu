@@ -1170,7 +1170,23 @@ bool PresentBackend::SubmitD3D12(IDXGISwapChain* swapChain, ID3D12CommandQueue* 
     // copy is taken and no view is handed over this frame — the layer takes the existing degrade path and the
     // next record rebuilds the copy.
     const DXGI_FORMAT wantedCopyFormat = hdrPq ? DXGI_FORMAT_B8G8R8A8_UNORM : m_format;
-    const bool capture = m_copyGameFrame && m_gameFrameSource.d3d12 &&
+    // 拷贝决策在提交时刻按“正要提交的批次”作出：批次自己声明了 include_game_frame（或采样 @background）
+    // 就当场确保副本并拷贝，不再只依赖录制线程提前一帧声明的需求缓存（m_gameFrameDemand）。
+    // 帧生成（post-FG）下录制在应用链呈现线程、提交流在原生链呈现线程，两条呈现流之间的“提前一帧”
+    // 握手会因录制被跳过（try_to_lock失败、重绑清空需求、保留批次补提交）而失效，导致底图时有时无、
+    // 剧烈闪烁；改为提交时刻决策后，拷贝与消费者（同一个批次里的图层）严格同帧配对。
+    // 与 SubmitNativeHud（第 ~1704 行）已有的即时决策模式一致。
+    // The copy decision is made at submit time from the batch being submitted: when the batch itself
+    // declares include_game_frame (or samples @background) the copy is ensured and taken on the spot,
+    // instead of relying solely on the demand cache declared one frame ahead on the recording thread
+    // (m_gameFrameDemand). Under frame generation (post-FG) recording runs on the app-chain present
+    // thread while submission runs on the native-chain present thread, and the one-frame-ahead handshake
+    // between the two present streams breaks whenever a record is skipped (try_to_lock failure, rebind
+    // wiping the demand, retained-batch submits), so the backdrop flickers in and out; deciding at submit
+    // time pairs the copy strictly with its consumer (the layers in the same batch), same frame.
+    // Matches the on-the-spot decision SubmitNativeHud already makes (~line 1704).
+    const bool capture = (m_copyGameFrame || nativeBatch.GameFrameRequested()) &&
+        EnsureGameFrameTexture() && m_gameFrameSource.d3d12 &&
         m_gameFrameSource.format == wantedCopyFormat;
     // 副本格式与后台缓冲不同（HDR PQ + R10G10B10A2）时不能 CopyResource，采集改用转换 pass。
     // When the copy format differs from the back buffer (HDR PQ + R10G10B10A2) CopyResource cannot be used;
@@ -1374,7 +1390,15 @@ bool PresentBackend::SubmitD3D11(IDXGISwapChain* swapChain, const rendering::Gpu
     // otherwise; a format mismatch from a color-mode switch between record and submit skips the copy and the
     // view handover this frame, and the layer takes the existing degrade path.
     const DXGI_FORMAT wantedCopyFormat = hdrPq ? DXGI_FORMAT_B8G8R8A8_UNORM : m_format;
-    const bool capture = m_copyGameFrame && m_gameFrameTexture11 && m_gameFrameSource.format == wantedCopyFormat;
+    // 与 D3D12 同口径：提交时刻按正要提交的批次自身的需求即时决策（见 SubmitD3D12 注释），
+    // 不再只依赖录制线程提前一帧声明的需求缓存，帧生成下录制与提交分属两条呈现流时也不会丢拷贝。
+    // Same rule as D3D12: the decision is made at submit time from the batch being submitted (see the
+    // SubmitD3D12 comment), not solely from the demand cache declared one frame ahead on the recording
+    // thread, so no copy is lost when recording and submission belong to two present streams under
+    // frame generation.
+    const bool capture = (m_copyGameFrame || nativeBatch.GameFrameRequested()) &&
+        EnsureGameFrameTexture() && m_gameFrameTexture11 &&
+        m_gameFrameSource.format == wantedCopyFormat;
     const bool convertCapture = capture && wantedCopyFormat != m_format;
     if (hdrPq) {
         // 场景拷贝提前到 Record 之前：转换 pass 与最终合成都从场景纹理采样（原位置在 Record 之后）。
