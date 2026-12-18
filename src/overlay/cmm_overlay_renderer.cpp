@@ -4,6 +4,7 @@
 #include "cmm_system_fonts.h"
 #include "../bridge/cmm_i18n.h"
 #include "cmm_overlay_text.h"
+#include "../rendering/cmm_text_params.h"
 
 #include <algorithm>
 #include <string>
@@ -39,8 +40,10 @@ bool OverlayRenderer::RenderFrame(gfx::Surface* dc, float screenWidth, float scr
     return m_controller.RenderFrame(dc, screenWidth, screenHeight, currentLanguage);
 }
 
-// 内部服务：通过扩展参数在叠加层上绘制宽字符文本（支持自定义字号、颜色、原生阴影开关、对齐方式与字体族）
-// Internal service: draw wide-character text via extended parameters (supports size, color, shadow toggle, alignment, and font family)
+// 内部服务：通过扩展参数在叠加层上绘制宽字符文本（支持自定义字号、颜色、原生阴影开关、对齐方式与字体族，
+// 以及新增的合成加粗与矢量描边）
+// Internal service: draw wide-character text via extended parameters (supports size, color, shadow toggle,
+// alignment, font family, plus the new synthetic bold and vector stroke)
 int DrawTextWideEx(
     void* surface,
     const wchar_t* text_wide,
@@ -53,26 +56,31 @@ int DrawTextWideEx(
     auto* dc = static_cast<gfx::Surface*>(surface);
     if (!dc->Ready()) return 0;
 
+    // 归一化读取同时兼容无 struct_size 的旧版布局调用方，新增尾字段按 struct_size 守卫。
+    // The normalized read also accepts legacy-layout callers without struct_size; the new tail fields stay
+    // behind their struct_size guards.
+    const auto style = rendering::ReadDrawTextStyle(params);
+
     // 字体族留空时由绘制目标按菜单同一套顺序选字：游戏当前语言字体优先，系统字体兜底。
     // An empty family lets the drawing target apply the menu order: game fonts for the current language first, system fonts last.
     auto custom = std::make_shared<rendering::FontStack>();
-    if (params && params->custom_font_family && params->custom_font_family[0] != L'\0') {
-        if (auto face = OpenInstalledFont(params->custom_font_family))
+    if (style.customFontFamily && style.customFontFamily[0] != L'\0') {
+        if (auto face = OpenInstalledFont(style.customFontFamily))
             custom->Add(std::shared_ptr<rendering::NativeFont>(std::move(face)));
     }
 
     gfx::TextFormatHolder format = gfx::CreateTextFormat();
-    format->SetFontSize((params && params->font_size > 0.0f) ? params->font_size : 18.0f);
+    format->SetFontSize(style.fontSize > 0.0f ? style.fontSize : 18.0f);
     gfx::TextAlign align = gfx::TextAlign::Leading;
     if (params) {
-        if (params->text_alignment == 1) align = gfx::TextAlign::Center;
-        else if (params->text_alignment == 2) align = gfx::TextAlign::Trailing;
+        if (style.textAlignment == 1) align = gfx::TextAlign::Center;
+        else if (style.textAlignment == 2) align = gfx::TextAlign::Trailing;
     }
     format->SetTextAlignment(align);
     gfx::ParagraphAlign valign = gfx::ParagraphAlign::Center;
     if (params) {
-        if (params->paragraph_alignment == 0) valign = gfx::ParagraphAlign::Near;
-        else if (params->paragraph_alignment == 2) valign = gfx::ParagraphAlign::Far;
+        if (style.paragraphAlignment == 0) valign = gfx::ParagraphAlign::Near;
+        else if (style.paragraphAlignment == 2) valign = gfx::ParagraphAlign::Far;
     }
     format->SetParagraphAlignment(valign);
     format->SetWordWrapping(gfx::TextWrap::Wrap);
@@ -81,17 +89,29 @@ int DrawTextWideEx(
     gfx::TextLayoutHolder layout(dc->CreateTextLayout(std::wstring_view(text_wide), format.get(), width, height));
     if (!layout) return 0;
 
-    const CrimsonColorRGBA* color = params ? params->color : nullptr;
-    const gfx::Color fgColor = color
-        ? gfx::MakeColor(color->r / 255.0f, color->g / 255.0f, color->b / 255.0f, color->a / 255.0f)
+    const gfx::Color fgColor = style.color
+        ? gfx::MakeColor(style.color->r / 255.0f, style.color->g / 255.0f, style.color->b / 255.0f, style.color->a / 255.0f)
         : gfx::MakeColor(1.0f, 1.0f, 1.0f, 1.0f);
     gfx::BrushHolder fgBrush;
     if (!dc->CreateSolidColorBrush(fgColor, reinterpret_cast<gfx::Brush**>(&fgBrush))) return 0;
 
-    // [GameCSS] cdcommon_font.css text-shadow: 2px 2px 1px #181818 阴影由绘制目标按同一偏移生成
-    // [GameCSS] cdcommon_font.css text-shadow: 2px 2px 1px #181818 the target emits the same offset
-    const int decoration = (params ? params->shadowed : 1) ? 1 : 0;
-    dc->DrawTextLayout(gfx::MakePoint(x, y), layout.get(), fgBrush.get(), decoration);
+    // [GameCSS] cdcommon_font.css text-shadow: 2px 2px 1px #181818 阴影由绘制目标按同一偏移生成；
+    // 空 params 时阴影默认开启，与旧口径一致。
+    // [GameCSS] cdcommon_font.css text-shadow: 2px 2px 1px #181818 the target emits the same offset;
+    // a null params defaults the shadow to on, matching the legacy rule.
+    const int decoration = (params ? style.shadowed : 1) ? 1 : 0;
+    // API 扩展装饰：合成加粗与矢量描边（stroke_width > 0 时在填充之外叠加指定颜色的描边）。
+    // 合成加粗不改变 advance，描边不参与排版，因此度量与排版无需任何改动。
+    // API extra decoration: synthetic bold and the vector stroke (when stroke_width > 0 a stroke in the requested
+    // color is drawn in addition to the fill). Synthetic bold leaves advances unchanged and the stroke takes no
+    // part in layout, so metrics and layout need no changes.
+    gfx::TextStyleEx ex{};
+    ex.bold = style.bold != 0;
+    if (style.hasStroke && std::isfinite(style.strokeWidth) && style.strokeWidth > 0.0f) {
+        ex.strokeWidth = style.strokeWidth;
+        ex.strokeColor = style.strokeColor;
+    }
+    dc->DrawTextLayout(gfx::MakePoint(x, y), layout.get(), fgBrush.get(), decoration, 0.0f, &ex);
     return 1;
 }
 
@@ -108,6 +128,7 @@ int DrawTextWide(
     const CrimsonColorRGBA* color,
     int shadowed) {
     CrimsonDrawTextParams p{};
+    p.struct_size = sizeof(CrimsonDrawTextParams);
     p.font_size = font_size;
     p.color = color;
     p.shadowed = shadowed;
@@ -147,6 +168,7 @@ int DrawTextUtf8(
     const CrimsonColorRGBA* color,
     int shadowed) {
     CrimsonDrawTextParams p{};
+    p.struct_size = sizeof(CrimsonDrawTextParams);
     p.font_size = font_size;
     p.color = color;
     p.shadowed = shadowed;
@@ -169,24 +191,29 @@ int MeasureTextWideEx(const wchar_t* text_wide, const CrimsonDrawTextParams* par
     if (size >= offsetof(CrimsonTextMetrics, line_count) + sizeof(out->line_count)) out->line_count = 0;
     if (!text_wide || text_wide[0] == L'\0') return 0;
 
+    // 归一化读取同时兼容旧版布局调用方；加粗不改变 advance、描边不参与排版，度量口径不变。
+    // The normalized read also accepts legacy-layout callers; bold leaves advances unchanged and the stroke
+    // takes no part in layout, so the reported metrics keep their meaning.
+    const auto style = rendering::ReadDrawTextStyle(params);
+
     auto custom = std::make_shared<rendering::FontStack>();
-    if (params && params->custom_font_family && params->custom_font_family[0] != L'\0') {
-        if (auto face = OpenInstalledFont(params->custom_font_family))
+    if (style.customFontFamily && style.customFontFamily[0] != L'\0') {
+        if (auto face = OpenInstalledFont(style.customFontFamily))
             custom->Add(std::shared_ptr<rendering::NativeFont>(std::move(face)));
     }
     gfx::TextFormatHolder format = gfx::CreateTextFormat();
     if (!format) return 0;
-    format->SetFontSize((params && params->font_size > 0.0f) ? params->font_size : 18.0f);
+    format->SetFontSize(style.fontSize > 0.0f ? style.fontSize : 18.0f);
     gfx::TextAlign align = gfx::TextAlign::Leading;
     if (params) {
-        if (params->text_alignment == 1) align = gfx::TextAlign::Center;
-        else if (params->text_alignment == 2) align = gfx::TextAlign::Trailing;
+        if (style.textAlignment == 1) align = gfx::TextAlign::Center;
+        else if (style.textAlignment == 2) align = gfx::TextAlign::Trailing;
     }
     format->SetTextAlignment(align);
     gfx::ParagraphAlign valign = gfx::ParagraphAlign::Center;
     if (params) {
-        if (params->paragraph_alignment == 0) valign = gfx::ParagraphAlign::Near;
-        else if (params->paragraph_alignment == 2) valign = gfx::ParagraphAlign::Far;
+        if (style.paragraphAlignment == 0) valign = gfx::ParagraphAlign::Near;
+        else if (style.paragraphAlignment == 2) valign = gfx::ParagraphAlign::Far;
     }
     format->SetParagraphAlignment(valign);
     format->SetWordWrapping(gfx::TextWrap::Wrap);

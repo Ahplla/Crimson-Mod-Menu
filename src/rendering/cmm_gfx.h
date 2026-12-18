@@ -27,6 +27,7 @@ using rendering::Point;
 using rendering::Rect;
 using rendering::TextAlign;
 using rendering::TextStyle;
+using rendering::TextStyleEx;
 using rendering::TextWrap;
 
 // 椭圆；与圆角矩形共用同一套几何语义。
@@ -424,10 +425,15 @@ public:
 
     // decoration 为位掩码：1 阴影、2 描边、4 仅阴影；阴影为 2px 偏移加九点模糊核，
     // 描边为九邻域膨胀核，strokeAlpha 为描边 alpha（0 表示不描边）。
+    // ex 携带 API 扩展装饰（加粗与按宽度/颜色描边，来自 CrimsonDrawTextParams 新增尾字段），
+    // 透传给实例批次的 AddLayout；公共文字路线表达不了它时回退私有发射。
     // decoration is a bitmask: 1 shadow, 2 stroke, 4 shadow only; the shadow is a 2px offset with the nine-tap
     // blur kernel, the stroke the nine-neighbour dilation kernel, and strokeAlpha is the stroke alpha (0 disables).
+    // ex carries the API extra decoration (bold and width/color stroke, from the new tail fields of
+    // CrimsonDrawTextParams) through to the instance batch's AddLayout; the public text route falls back to the
+    // private emitter when it cannot express it.
     void DrawTextLayout(const Point& origin, TextLayoutView* layout, Brush* brush, int decoration = 0,
-                        float strokeAlpha = 102.0f / 255.0f);
+                        float strokeAlpha = 102.0f / 255.0f, const TextStyleEx* ex = nullptr);
     // 一次性排版并绘制；返回排版结果供调用方复用度量。
     TextLayoutView* CreateTextLayout(std::wstring_view text, TextFormat* format, float maxWidth, float maxHeight);
     void DrawText(std::wstring_view text, TextFormat* format, const Rect& box, Brush* brush);
@@ -482,7 +488,8 @@ private:
     bool RoutePath(const Point* points, unsigned count, const Color& color, float stroke, bool closed, bool fill);
     // 状态命令：裁剪栈就是公共命令里的裁剪状态，弹栈时恢复上一层。
     // State commands: the clip stack is the public clip state and popping restores the previous level.
-    bool RouteText(const Point& origin, const TextLayoutView* layout, const Color& color, int decoration);
+    bool RouteText(const Point& origin, const TextLayoutView* layout, const Color& color, int decoration,
+                   const TextStyleEx* ex = nullptr);
     // 常驻图像命令：按位图标识绘制，源矩形、乘算色与不透明度都由调用方给出。
     // Resident image command: draws by bitmap identity with the source box, tint and opacity supplied by the caller.
     bool RouteBitmap(Bitmap* bitmap, const Rect& destination, const Rect& source, const Color& tint);

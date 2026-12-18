@@ -1050,7 +1050,7 @@ struct SampleCanvas {
     void Label(const wchar_t* text, SampleBounds bounds, CrimsonColorRGBA color, float size, int align=0) {
         if (bounds.right <= bounds.left || bounds.bottom <= bounds.top) return;
         auto& label = labels.emplace_back(TextRun{text, color, {}});
-        label.style = {size, &label.color, 0, align, align, nullptr};
+        label.style = {sizeof(CrimsonDrawTextParams), size, &label.color, 0, align, align, nullptr};
         batch.Text({bounds.left,bounds.top}, {bounds.right,bounds.bottom}, label.text.c_str(), &label.style);
     }
 };
@@ -1675,10 +1675,10 @@ void SampleOverlayRender(const char*, const CrimsonOverlayRenderContext* ctx, vo
     const wchar_t* font = routeFont.family.empty() ? nullptr : routeFont.family.c_str();
     const CrimsonColorRGBA gold{237, 201, 125, 255}, white{242, 242, 242, 255};
     const CrimsonColorRGBA green{115, 217, 115, 255}, grey{180, 180, 180, 255};
-    const CrimsonDrawTextParams heading{18.f, &gold, 1, 0, 1, font};
-    const CrimsonDrawTextParams mode{15.f, &white, 1, 0, 1, font};
-    const CrimsonDrawTextParams whitePoint{14.f, &green, 1, 0, 1, font};
-    const CrimsonDrawTextParams fontName{13.f, &grey, 0, 0, 0, font};
+    const CrimsonDrawTextParams heading{sizeof(CrimsonDrawTextParams), 18.f, &gold, 1, 0, 1, font};
+    const CrimsonDrawTextParams mode{sizeof(CrimsonDrawTextParams), 15.f, &white, 1, 0, 1, font};
+    const CrimsonDrawTextParams whitePoint{sizeof(CrimsonDrawTextParams), 14.f, &green, 1, 0, 1, font};
+    const CrimsonDrawTextParams fontName{sizeof(CrimsonDrawTextParams), 13.f, &grey, 0, 0, 0, font};
 
     const char* hdrDesc = "Color space SDR sRGB";
     if (ctx->hdr_mode == 1) hdrDesc = "Color space HDR scRGB";

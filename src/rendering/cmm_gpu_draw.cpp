@@ -1453,15 +1453,21 @@ void GpuDrawBatch::PutGlyph(const Region& region, const GlyphMask& mask) {
 
 bool GpuDrawBatch::DecorateGlyphMask(GlyphMask& mask, float scale, unsigned variant) {
     // 阴影核的采样间距是 1 个逻辑像素（CSS text-shadow 第三个长度），按设备像素缩放即 scale；
-    // 留边取 ceil(scale)+1，多出的 1px 承接双线性采样。描边膨胀半径固定为 1 个设备像素——
-    // 输入已按目标分辨率栅格化，UI 缩放不再放大描边半径，留边 2px 与旧 Direct2D 路径一致。
+    // 留边取 ceil(scale)+1，多出的 1px 承接双线性采样。描边膨胀半径取自 variant 位 8..15（设备像素）——
+    // 输入已按目标分辨率栅格化，UI 缩放不再放大描边半径；编码 0 是旧口径固定 1px，留边相应为半径+1，
+    // 与旧 Direct2D 路径的 2px 一致。
     // The shadow kernel's sampling distance is one logical pixel (the third text-shadow length), which is scale
     // device pixels; the margin is ceil(scale)+1, the extra pixel accommodating bilinear sampling. The stroke
-    // dilation radius is fixed at one device pixel — the input is already rasterized at target resolution, so UI
-    // scaling does not enlarge it again; the 2px margin matches the old Direct2D path.
-    const unsigned pad = variant == kGlyphShadowBlur
+    // dilation radius comes from variant bits 8..15 in device pixels — the input is already rasterized at target
+    // resolution, so UI scaling does not enlarge it again; an encoded 0 is the legacy fixed 1px, and the margin
+    // is radius+1, matching the old Direct2D path's 2px.
+    const unsigned kernel = variant & kGlyphKernelMask;
+    const unsigned radius = kernel == kGlyphStrokeDilate
+        ? std::max(1u, (variant >> kGlyphStrokeRadiusShift) & kGlyphKernelMask)
+        : 0u;
+    const unsigned pad = kernel == kGlyphShadowBlur
         ? static_cast<unsigned>(std::ceil(scale)) + 1u
-        : 2u;
+        : radius + 1u;
     const unsigned width = mask.width + 2 * pad;
     const unsigned height = mask.height + 2 * pad;
     std::vector<std::uint8_t> padded(static_cast<size_t>(width) * height, 0);
@@ -1472,9 +1478,9 @@ bool GpuDrawBatch::DecorateGlyphMask(GlyphMask& mask, float scale, unsigned vari
     // [GameDXIL] font.dxil.txt:1570-1632 九点 [1,2,1]x[1,2,1]/16 阴影核；font.dxil.txt:747-825 九邻域最大覆盖率描边核。
     // [GameDXIL] font.dxil.txt:1570-1632 nine-tap [1,2,1]x[1,2,1]/16 shadow kernel; font.dxil.txt:747-825
     // nine-neighbour max-coverage stroke kernel.
-    const bool ok = variant == kGlyphShadowBlur
+    const bool ok = (variant & kGlyphKernelMask) == kGlyphShadowBlur
         ? cmm::ui::FilterGameTextShadowCoverage(padded, width, height, scale, scale, filtered)
-        : cmm::ui::DilateGameTextStrokeCoverage(padded, width, height, filtered);
+        : cmm::ui::DilateGameTextStrokeCoverage(padded, width, height, filtered, radius);
     if (!ok) return false;
     mask.width = width;
     mask.height = height;
@@ -1495,6 +1501,12 @@ bool GpuDrawBatch::GlyphFor(NativeFont* face, std::uint32_t index, float size, f
         hardFallback = found->second.hardFallback;
         return true;
     }
+    // 加粗标记取自 variant 位 31：它只影响栅格化本身（合成加粗不改变 advance），与装饰核正交，
+    // 因此阴影/描边变体也携带同一标记，装饰出的轮廓与正文一致。
+    // The bold flag comes from variant bit 31: it only affects rasterization itself (synthetic bold leaves
+    // advances unchanged), so it is orthogonal to the decoration kernels and every shadow/stroke variant carries
+    // the same flag, keeping the decorated outline consistent with the body.
+    const bool bold = (variant & kGlyphBoldFlag) != 0;
     GlyphMask mask;
     // 单个字形栅格化/分配失败只跳过该字形（返回 true 且 out 为 nullptr，调用方按空字形跳过），
     // 不再 return false 中止整段文本：失败会经 Append 传播成 acceptedAll_=false 丢弃整帧，
@@ -1505,11 +1517,11 @@ bool GpuDrawBatch::GlyphFor(NativeFont* face, std::uint32_t index, float size, f
     // failure propagated through Append to acceptedAll_=false and discarded the entire frame — a major cause
     // of flicker and missing text (including ON/OFF toggle labels drawn late in the frame). An atlas
     // allocation failure may succeed after Begin() cleans up next frame, so failures are not negative-cached.
-    if (!face->Rasterize(index, size, mask)) return true;
+    if (!face->Rasterize(index, size, mask, bold)) return true;
     if (!mask.width || !mask.height) return true;
     bool decorated = false;
     bool fellBack = false;
-    if (variant != kGlyphPlain) {
+    if ((variant & kGlyphKernelMask) != kGlyphPlain) {
         GlyphMask filtered = mask;
         if (DecorateGlyphMask(filtered, scale, variant)) {
             mask = std::move(filtered);
@@ -1530,7 +1542,7 @@ bool GpuDrawBatch::GlyphFor(NativeFont* face, std::uint32_t index, float size, f
         // empty glyph.
         if (!decorated) return true;
         mask = GlyphMask{};
-        if (!face->Rasterize(index, size, mask)) return true;
+        if (!face->Rasterize(index, size, mask, bold)) return true;
         if (!mask.width || !mask.height) return true;
         if (!Allocate(mask.width, mask.height, region)) return true;
         fellBack = true;
@@ -1543,8 +1555,12 @@ bool GpuDrawBatch::GlyphFor(NativeFont* face, std::uint32_t index, float size, f
 
 bool GpuDrawBatch::AddText(const CrimsonDrawCommand& command) {
     if (!font_) return false;
-    const CrimsonDrawTextParams defaults{18.f, nullptr, 0, 0, 0, nullptr};
-    const auto& style = command.text_style ? *command.text_style : defaults;
+    // 归一化读取同时兼容无 struct_size 的旧版布局调用方；空指针得到全零样式，
+    // 字号按旧口径回落到 18（原 defaults 聚合初始化已随 struct_size 首字段失效）。
+    // The normalized read also accepts legacy-layout callers without struct_size; a null pointer yields an
+    // all-zero style whose font size falls back to 18 by the legacy rule (the old defaults aggregate
+    // initialization is gone because the struct_size first field invalidated it).
+    const auto style = ReadDrawTextStyle(command.text_style);
     std::string converted;
     std::string_view text;
     if (command.kind == CRIMSON_DRAW_TEXT_UTF8) {
@@ -1566,12 +1582,12 @@ bool GpuDrawBatch::AddText(const CrimsonDrawCommand& command) {
         }
         text = converted;
     }
-    const float fontSize = style.font_size > 0 ? style.font_size : defaults.font_size;
+    const float fontSize = style.fontSize > 0 ? style.fontSize : 18.0f;
     if (!std::isfinite(fontSize) || fontSize < 1.f || fontSize > 512.f) return false;
     const float line = fontSize * 1.2f;
     const auto lineCount = 1 + std::count(text.begin(), text.end(), '\n');
     const float freeHeight = (std::max)(0.f, command.bottom - command.top - line * float(lineCount));
-    float top = command.top + freeHeight * (style.paragraph_alignment == 1 ? .5f : style.paragraph_alignment == 2 ? 1.f : 0.f);
+    float top = command.top + freeHeight * (style.paragraphAlignment == 1 ? .5f : style.paragraphAlignment == 2 ? 1.f : 0.f);
     while (!text.empty() && top < command.bottom) {
         const size_t end = text.find('\n');
         auto segment = text.substr(0, end);
@@ -1585,45 +1601,81 @@ bool GpuDrawBatch::AddText(const CrimsonDrawCommand& command) {
 }
 
 bool GpuDrawBatch::TextLine(std::string_view text, const CrimsonDrawCommand& command,
-                           const CrimsonDrawTextParams& style, float top, float fontSize) {
+                           const DrawTextStyle& style, float top, float fontSize) {
     if (!font_->ShapeLine(text, fontSize, shaped_)) return false;
     float advance = 0;
     for (const auto& glyph : shaped_) advance += glyph.advance;
     const float freeWidth = (std::max)(0.f, command.right - command.left - advance);
-    const float x = command.left + freeWidth * (style.text_alignment == 1 ? .5f : style.text_alignment == 2 ? 1.f : 0.f);
+    const float x = command.left + freeWidth * (style.textAlignment == 1 ? .5f : style.textAlignment == 2 ? 1.f : 0.f);
     const float baseline = top + fontSize;
     const auto color = style.color ? *style.color : CrimsonColorRGBA{255,255,255,255};
+    const unsigned boldFlag = style.bold ? kGlyphBoldFlag : 0u;
+    // API 描边（CrimsonDrawTextParams.stroke_width/stroke_color）：批次路线没有变换缩放，
+    // 半径直接按逻辑像素向上取整（scale 恒为 1），最小 1px、上限与 AddLayout 相同。
+    // API stroke (CrimsonDrawTextParams.stroke_width/stroke_color): the batch route has no transform zoom, so
+    // the radius rounds the logical width up directly (scale is constantly 1), minimum 1px, same cap as AddLayout.
+    const bool hasStroke = style.hasStroke && std::isfinite(style.strokeWidth) && style.strokeWidth > 0.0f;
+    unsigned strokeVariant = 0;
+    unsigned strokeRadius = 1;
+    CrimsonColorRGBA strokeColor{};
+    if (hasStroke) {
+        strokeRadius = static_cast<unsigned>(std::lround(std::ceil(
+            std::clamp(style.strokeWidth, 1.0f, static_cast<float>(kGlyphMaxStrokeRadius)))));
+        strokeVariant = kGlyphStrokeDilate | (strokeRadius << kGlyphStrokeRadiusShift) | boldFlag;
+        strokeColor = style.strokeColor;
+    }
     for (const auto& glyph : shaped_) {
-        const GlyphKey key{font_->CacheId(), static_cast<std::uint32_t>(std::lround(fontSize * 64.f)), glyph.index};
-        auto entry = glyphs_.find(key);
-        if (entry == glyphs_.end()) {
-            GlyphMask mask;
-            // 单个字形栅格化或图集分配失败只跳过该字形（continue），不再 return false 中止整行文本：
-            // 失败会经 AddText→Append 传播成 acceptedAll_=false 而丢弃整帧。分配失败允许下一帧
-            // Begin() 清理后重试，因此不做失败负缓存。
-            // A single glyph's rasterize/atlas-allocation failure skips just that glyph (continue) instead of
-            // returning false and aborting the whole line: the failure propagated via AddText→Append to
-            // acceptedAll_=false and discarded the entire frame. An allocation failure may succeed after
-            // Begin() cleans up next frame, so failures are not negative-cached.
-            if (!font_->Rasterize(glyph.index, fontSize, mask)) continue;
-            Region region{};
-            if (!mask.width || !mask.height) continue;
-            if (!Allocate(mask.width, mask.height, region)) continue;
-            PutGlyph(region, mask);
-            entry = glyphs_.emplace(key, CachedGlyph{region, mask.left, mask.top}).first;
-        }
-        const auto& cached = entry->second;
-        const auto& region = cached.region;
+        // 字形经 GlyphFor 取用：加粗标记并进 variant 位 31，与 AddLayout 共用同一份缓存键口径；
+        // 单个字形栅格化或图集分配失败只跳过该字形（out 为 nullptr 时 continue），不再 return false
+        // 中止整行文本：失败会经 AddText→Append 传播成 acceptedAll_=false 而丢弃整帧。分配失败允许下一帧
+        // Begin() 清理后重试，因此不做失败负缓存。
+        // Glyphs are fetched through GlyphFor: the bold flag rides in variant bit 31, sharing the cache-key
+        // convention with AddLayout; a single glyph's rasterize/atlas-allocation failure skips just that glyph
+        // (continue when out == nullptr) instead of returning false and aborting the whole line: the failure
+        // propagated via AddText→Append to acceptedAll_=false and discarded the entire frame. An allocation
+        // failure may succeed after Begin() cleans up next frame, so failures are not negative-cached.
+        const CachedGlyph* cached = nullptr;
+        bool hardFallback = false;
+        if (!GlyphFor(font_, glyph.index, fontSize, 1.0f, kGlyphPlain | boldFlag, cached, hardFallback)) return false;
+        if (!cached) continue;
+        const auto& region = cached->region;
         // HarfBuzz 的 advance 是小数，字形四边形会落在小数设备坐标上；kind 4 着色器做线性采样，
         // 每个像素因此在相邻 texel 间混合，整段文字发虚。D2D/DWrite 会做像素对齐，这里在发射前
         // 用 floor(v + 0.5) 吸附到最近的设备像素。
         // HarfBuzz advances are fractional, so glyph quads land on fractional device coordinates; the kind-4
         // shader samples linearly and every pixel blends adjacent texels, blurring the whole run. D2D/DWrite
         // pixel-aligns; snap to the nearest device pixel with floor(v + 0.5) before emitting.
-        const float glyphX = std::floor(x + glyph.x + float(cached.left) + 0.5f);
-        const float glyphY = std::floor(baseline + glyph.y - float(cached.top) + 0.5f);
+        const float glyphX = std::floor(x + glyph.x + float(cached->left) + 0.5f);
+        const float glyphY = std::floor(baseline + glyph.y - float(cached->top) + 0.5f);
         if (glyphX >= command.right || glyphY >= command.bottom) continue;
-        if (instances_.size() + (style.shadowed ? 2 : 1) > MaxInstances) return false;
+        if (instances_.size() + 1u + (style.shadowed ? 1u : 0u) + (hasStroke ? 1u : 0u) > MaxInstances) return false;
+        if (hasStroke) {
+            // 描边在填充之前发射：膨胀变体自带半径+1 的透明留边，left/top 已随留边偏移，
+            // 按同一像素对齐公式定位即可覆盖填充字形外缘。
+            // The stroke emits before the fill: the dilated variant carries its radius+1 transparent margin and
+            // its left/top are shifted by that margin, so the same pixel-alignment formula covers the fill
+            // glyph's outer edge.
+            const CachedGlyph* strokeCached = nullptr;
+            bool strokeHard = false;
+            if (!GlyphFor(font_, glyph.index, fontSize, 1.0f, strokeVariant, strokeCached, strokeHard)) return false;
+            if (strokeCached) {
+                // 装饰核不可用时的旧口径回退：四向拷贝，偏移按半径缩放。
+                // Legacy fallback when the decoration kernel is unavailable: four copies, offsets scaled by the
+                // radius.
+                static constexpr float kHardStroke[4][2] = {{-1.0f, 0.0f}, {1.0f, 0.0f}, {0.0f, -1.0f}, {0.0f, 1.0f}};
+                const unsigned copies = strokeHard ? 4u : 1u;
+                for (unsigned copy = 0; copy < copies; ++copy) {
+                    const float extraX = copies == 4u ? kHardStroke[copy][0] * float(strokeRadius) : 0.0f;
+                    const float extraY = copies == 4u ? kHardStroke[copy][1] * float(strokeRadius) : 0.0f;
+                    const float strokeX = std::floor(x + glyph.x + float(strokeCached->left) + extraX + 0.5f);
+                    const float strokeY = std::floor(baseline + glyph.y - float(strokeCached->top) + extraY + 0.5f);
+                    if (instances_.size() >= MaxInstances) return false;
+                    Quad(strokeX, strokeY, strokeX + float(strokeCached->region.width),
+                         strokeY + float(strokeCached->region.height),
+                         strokeColor, 4, 0, 0, &strokeCached->region, &command);
+                }
+            }
+        }
         if (style.shadowed)
             Quad(glyphX+2, glyphY+2, glyphX+2+float(region.width), glyphY+2+float(region.height),
                  {24,24,24,color.a}, 4, 0, 0, &region, &command);
@@ -2644,7 +2696,7 @@ bool GpuDrawBatch::UiQuadCorners(std::uint64_t id, const Point& topLeft, const P
 
 bool GpuDrawBatch::AddLayout(const TextLayout& layout, float originX, float originY, float scale,
                              CrimsonColorRGBA color, const Rect& clip, int decoration,
-                             const FontStack* layoutFonts, float strokeAlpha) {
+                             const FontStack* layoutFonts, float strokeAlpha, const TextStyleEx* ex) {
     // Glyph indices are local to the faces that shaped this layout.
     const auto* faces = layoutFonts ? layoutFonts : fonts_;
     if (!faces || !layout.Valid()) return false;
@@ -2658,9 +2710,12 @@ bool GpuDrawBatch::AddLayout(const TextLayout& layout, float originX, float orig
     clipCommand.right = clip.right;
     clipCommand.bottom = clip.bottom;
 
-    // 阴影与描边复用同一份排版，只改变核变体、偏移与颜色：阴影走九点模糊核，描边走九邻域膨胀核。
+    // 阴影与描边复用同一份排版，只改变核变体、偏移与颜色：阴影走九点模糊核，描边走最大覆盖率膨胀核。
+    // ex 的加粗标记并进每个发射变体的位 31，使阴影/描边/正文轮廓一致。
     // Shadow and stroke reuse one layout and only change the kernel variant, offset and colour: the shadow takes
-    // the nine-tap blur kernel, the stroke the nine-neighbour dilation kernel.
+    // the nine-tap blur kernel, the stroke the max-coverage dilation kernel. The bold flag from ex rides in bit
+    // 31 of every emitted variant, keeping the shadow/stroke/body outlines consistent.
+    const unsigned boldFlag = (ex && ex->bold) ? kGlyphBoldFlag : 0u;
     const auto emit = [&](float offsetX, float offsetY, CrimsonColorRGBA tint, unsigned variant) {
         for (const auto& line : layout.Lines()) {
             const float baseline = originY + (line.top + line.baseline) * scale + offsetY;
@@ -2672,14 +2727,18 @@ bool GpuDrawBatch::AddLayout(const TextLayout& layout, float originX, float orig
                 if (!GlyphFor(face, placed.index, size, scale, variant, cached, hardFallback)) return false;
                 if (!cached) continue;
                 const auto& region = cached->region;
-                // 装饰核不可用时的旧口径回退：阴影画硬偏移实心字，描边画四向 ±1 拷贝。
+                // 装饰核不可用时的旧口径回退：阴影画硬偏移实心字，描边画四向拷贝（偏移按半径缩放）。
                 // Legacy fallback when the decoration kernel is unavailable: a solid hard-offset glyph for the
-                // shadow, four +/-1px copies for the stroke.
+                // shadow, four copies for the stroke with offsets scaled by the radius.
                 static constexpr float kHardStroke[4][2] = {{-1.0f, 0.0f}, {1.0f, 0.0f}, {0.0f, -1.0f}, {0.0f, 1.0f}};
-                const unsigned copies = hardFallback && variant == kGlyphStrokeDilate ? 4u : 1u;
+                const unsigned kernel = variant & kGlyphKernelMask;
+                const unsigned radius = kernel == kGlyphStrokeDilate
+                    ? std::max(1u, (variant >> kGlyphStrokeRadiusShift) & kGlyphKernelMask)
+                    : 1u;
+                const unsigned copies = hardFallback && kernel == kGlyphStrokeDilate ? 4u : 1u;
                 for (unsigned copy = 0; copy < copies; ++copy) {
-                    const float extraX = copies == 4u ? kHardStroke[copy][0] : 0.0f;
-                    const float extraY = copies == 4u ? kHardStroke[copy][1] : 0.0f;
+                    const float extraX = copies == 4u ? kHardStroke[copy][0] * float(radius) : 0.0f;
+                    const float extraY = copies == 4u ? kHardStroke[copy][1] * float(radius) : 0.0f;
                     // 与 TextLine 相同的像素对齐：小数设备坐标 + 线性采样会让字形发虚。
                     // Same pixel alignment as TextLine: fractional device coordinates plus linear sampling blur
                     // the glyph.
@@ -2709,19 +2768,33 @@ bool GpuDrawBatch::AddLayout(const TextLayout& layout, float originX, float orig
     // [GameCSS] cdcommon_font.css:6 text-shadow: 2px 2px 1px #181818: a 2-logical-pixel offset and a
     // 1-logical-pixel blur sampling distance, both scaled to device pixels; the nine-tap kernel of
     // [GameDXIL] font.dxil.txt:1570-1632 runs per glyph inside GlyphFor.
-    if ((decoration & 5) && !emit(2.0f * scale, 2.0f * scale, shadow, kGlyphShadowBlur)) return false;
+    if ((decoration & 5) && !emit(2.0f * scale, 2.0f * scale, shadow, kGlyphShadowBlur | boldFlag)) return false;
     if (decoration & 4) { ApplyClipState(first); return true; }
     // [GameCSS] templatecommon.css:366 的 1px 描边：[GameDXIL] font.dxil.txt:747-825 的九邻域最大覆盖率膨胀核，
-    // 半径固定 1 个设备像素、不平移；strokeAlpha 可配置，0 表示不描边。
+    // 半径固定 1 个设备像素、不平移；strokeAlpha 可配置，0 表示不描边。半径现在显式编码进 variant 位 8..15。
     // [GameCSS] templatecommon.css:366 1px stroke: the nine-neighbour max-coverage dilation kernel of
     // [GameDXIL] font.dxil.txt:747-825, a fixed one-device-pixel radius without translation; strokeAlpha is
-    // configurable and 0 disables the stroke.
+    // configurable and 0 disables the stroke. The radius is now encoded explicitly in variant bits 8..15.
     if ((decoration & 2) && std::isfinite(strokeAlpha) && strokeAlpha > 0.0f) {
         const auto alpha = static_cast<std::uint8_t>(std::clamp(std::lround(strokeAlpha * 255.0f), 0L, 255L));
         const CrimsonColorRGBA stroke{0, 0, 0, alpha};
-        if (!emit(0.0f, 0.0f, stroke, kGlyphStrokeDilate)) return false;
+        if (!emit(0.0f, 0.0f, stroke, kGlyphStrokeDilate | (1u << kGlyphStrokeRadiusShift) | boldFlag)) return false;
     }
-    if (!emit(0.0f, 0.0f, color, kGlyphPlain)) return false;
+    // API 描边（CrimsonDrawTextParams.stroke_width/stroke_color）：在填充之外追加一层指定颜色的膨胀描边。
+    // 宽度按绘制变换缩放到设备像素后向上取整为半径，最小 1px、上限 kGlyphMaxStrokeRadius；
+    // 与 decoration 位 2 的内部描边独立，两者同时成立时叠加发射。
+    // API stroke (CrimsonDrawTextParams.stroke_width/stroke_color): a dilation stroke in the requested color,
+    // appended in addition to the fill. The width scales to device pixels by the draw transform and rounds up to
+    // the radius, minimum 1px, capped at kGlyphMaxStrokeRadius; it is independent of the decoration-bit-2
+    // internal stroke, and both emit additively when both are active.
+    if (ex && std::isfinite(ex->strokeWidth) && ex->strokeWidth > 0.0f) {
+        const float deviceWidth = ex->strokeWidth * scale;
+        const unsigned radius = static_cast<unsigned>(std::lround(std::ceil(
+            std::clamp(deviceWidth, 1.0f, static_cast<float>(kGlyphMaxStrokeRadius)))));
+        if (!emit(0.0f, 0.0f, ex->strokeColor,
+                  kGlyphStrokeDilate | (radius << kGlyphStrokeRadiusShift) | boldFlag)) return false;
+    }
+    if (!emit(0.0f, 0.0f, color, kGlyphPlain | boldFlag)) return false;
     ApplyClipState(first);
     return true;
 }

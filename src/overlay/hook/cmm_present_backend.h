@@ -203,6 +203,9 @@ public:
     // 获取 HDR 参考白电平亮度（nits）
     // Get HDR reference paper white luminance (in nits)
     float GetPaperWhiteNits() const noexcept { return m_sdrWhiteNits; }
+    // 获取当前绑定的 DXGI 色彩空间（DXGI_COLOR_SPACE_TYPE）；未绑定返回 -1
+    // Get the currently bound DXGI color space (DXGI_COLOR_SPACE_TYPE); -1 when unbound
+    int GetBoundColorSpace() const noexcept { return m_boundColorSpace.load(std::memory_order_acquire); }
 
 private:
     // 编译并缓存合成着色器字节码（不再需要 Direct2D/DirectWrite 工厂）

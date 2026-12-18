@@ -281,6 +281,13 @@ int RetiredDraw(const char* name) {
 int GetOverlayFrameInfo(void*) {
     return cmm::api::Guarded("GetOverlayFrameInfo", 0, [] { return 0; });
 }
+// 帧号计数器：返回自进程启动以来被接受的呈现帧数，单调递增，供模组按帧号做时序
+// Frame counter: returns the accepted presented frames since process start, monotonically increasing, for mod frame timing
+uint64_t GetFrameCounter() {
+    return cmm::api::Guarded("GetFrameCounter", uint64_t{0}, [] {
+        return cmm::hook::DxgiPresentHookEngine::Instance().GetFrameCounter();
+    });
+}
 // 宽字符路径转 UTF-8，容量不足返回 0
 // Convert a wide path to UTF-8, returning 0 when the buffer is too small
 int CopyWidePath(const std::wstring& path, char* out_path, uint32_t capacity) {
@@ -1751,6 +1758,25 @@ const CrimsonModMenuApiV1 kApiV1 = {
     &MeasureText,
     &CreateImage,
     &DestroyImage,
+    // 输出色彩空间查询：数据来自呈现后端发布的标量（色彩模式、参考白、绑定色彩空间），
+    // 不触碰正在重建的 GPU 资源；后端未绑定时色彩空间报告为 0xFFFFFFFF（未知）。
+    // Output color space query: reads only the scalars published by the present backend (color mode,
+    // reference white, bound color space), never GPU resources being rebuilt; an unbound backend
+    // reports the color space as 0xFFFFFFFF (unknown).
+    [](CrimsonOutputColorInfo* info) {
+        return cmm::api::Guarded("GetOutputColorInfo", 0, [&] {
+            if (!info || info->struct_size < sizeof(*info)) return 0;
+            auto& present = cmm::hook::DxgiPresentHookEngine::Instance();
+            info->hdr_mode = static_cast<uint32_t>(present.GetColorMode());
+            info->paper_white_nits = present.GetPaperWhiteNits();
+            const int colorSpace = present.GetBoundColorSpace();
+            info->color_space = colorSpace < 0 ? 0xFFFFFFFFu : static_cast<uint32_t>(colorSpace);
+            return 1;
+        });
+    },
+    // 帧号计数器：只读取呈现钩子发布的原子计数，不触碰 GPU 资源，可在任意线程调用。
+    // Frame counter: reads only the atomic published by the present hook, never GPU resources; callable from any thread.
+    &GetFrameCounter,
 };
 }
 

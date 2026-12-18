@@ -631,7 +631,8 @@ bool Surface::RouteBitmap(Bitmap* bitmap, const Rect& destination, const Rect& s
 // Emitter for the public text command: it hands the already laid-out text back to the public text command, which lays
 // the lines out itself. A true result means the draw went out as a command and a false result means the command set
 // cannot express it, so the caller falls back to the private layout emitter.
-bool Surface::RouteText(const Point& origin, const TextLayoutView* layout, const Color& color, int decoration) {
+bool Surface::RouteText(const Point& origin, const TextLayoutView* layout, const Color& color, int decoration,
+                        const TextStyleEx* ex) {
     if (!layout || layout->Source().empty()) {
         CountGap(&PublicRouteStats::gapText);
         return false;
@@ -647,12 +648,26 @@ bool Surface::RouteText(const Point& origin, const TextLayoutView* layout, const
     }
     const auto packed = Pack(color, opacity_);
     CrimsonDrawTextParams style{};
+    // 宿主自建的参数块必须填写 struct_size，否则宿主按旧版探测会把它当成旧布局读错 font_size。
+    // Host-built parameter blocks must fill struct_size, or the host's legacy probe misreads them as the old
+    // layout and reads font_size from the wrong offset.
+    style.struct_size = sizeof(CrimsonDrawTextParams);
     style.font_size = layout->Layout().Size();
     style.color = &packed;
     // 装饰位 1 是 2px 阴影加正文，公共命令的 shadowed 与之对应；其余装饰位没有对应表达。
     // Decoration bit 1 is the 2px shadow plus body and matches the command's shadowed flag; other bits have no
     // equivalent.
     if (decoration & ~1) {
+        CountGap(&PublicRouteStats::gapText);
+        return false;
+    }
+    // 加粗与 API 描边没有公共命令的等价口径：批次路线的 AddText 按 scale=1 栅格化、描边半径不经变换缩放，
+    // 与私有发射的 AddLayout 不逐点相同，因此有 ex 装饰时放弃公共路线，回退私有发射保证外观正确。
+    // Bold and the API stroke have no equivalent public-command semantics: the batch route's AddText rasterizes
+    // at scale 1 and its stroke radius takes no transform zoom, which is not point-for-point identical to the
+    // private emitter's AddLayout, so any ex decoration declines the public route and falls back to the private
+    // emitter to keep the appearance correct.
+    if (ex && (ex->bold || (std::isfinite(ex->strokeWidth) && ex->strokeWidth > 0.0f))) {
         CountGap(&PublicRouteStats::gapText);
         return false;
     }
@@ -1134,7 +1149,7 @@ void Surface::DrawText(std::wstring_view text, TextFormat* format, const Rect& b
 }
 
 void Surface::DrawTextLayout(const Point& origin, TextLayoutView* layout, Brush* brush, int decoration,
-                             float strokeAlpha) {
+                             float strokeAlpha, const TextStyleEx* ex) {
     if (!batch_ || !layout || !brush) return;
     // 公共命令路径：文字路径打开时先交给公共文字命令，由它按行排版；关着或表达不了才按私有排版发射。
     // 两种结果并不逐点相同，因此默认关闭，由测试量出差值后再决定。
@@ -1142,7 +1157,7 @@ void Surface::DrawTextLayout(const Point& origin, TextLayoutView* layout, Brush*
     // itself; with it closed, or when the command cannot express the draw, the private layout emitter keeps it. The
     // two results are not point-for-point identical, so it stays off until a test has measured the delta.
     const bool canRoute = publicRoute_ && PublicRouteText() && fonts_ && layout->stack_->SameFaces(*fonts_);
-    if (canRoute && RouteText(origin, layout, Faded(*brush), decoration)) return;
+    if (canRoute && RouteText(origin, layout, Faded(*brush), decoration, ex)) return;
     if (publicRoute_ && !canRoute) CountGap(&PublicRouteStats::gapText);
     const auto color = Pack(Faded(*brush), opacity_);
     const Rect clip = Clips() ? *Clips() : Rect{0.0f, 0.0f, float(width_), float(height_)};
@@ -1150,7 +1165,7 @@ void Surface::DrawTextLayout(const Point& origin, TextLayoutView* layout, Brush*
     // Text lays out in logical coordinates and rasterizes in device pixels at the transform's scale.
     const float scale = std::isfinite(transform_.m11) && transform_.m11 > 0.0f ? transform_.m11 : 1.0f;
     batch_->AddLayout(layout->Layout(), origin.x * scale + transform_.dx, origin.y * scale + transform_.dy,
-                      scale, color, clip, decoration, layout->stack_.get(), strokeAlpha);
+                      scale, color, clip, decoration, layout->stack_.get(), strokeAlpha, ex);
 }
 
 void Surface::PushAxisAlignedClip(const Rect& rect) {

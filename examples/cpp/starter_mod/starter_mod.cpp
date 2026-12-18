@@ -183,10 +183,12 @@ void RenderFilterDemo(const CrimsonOverlayRenderContext& ctx) {
         crimson::Paint backplate;
         backplate.color = CrimsonColorRGBA{14, 14, 18, 225};
         CrimsonDrawTextParams titleStyle{};
+        titleStyle.struct_size = sizeof(CrimsonDrawTextParams);
         titleStyle.font_size = 14.0f;
         titleStyle.color = &kTitleColor;
         titleStyle.shadowed = 1;
         CrimsonDrawTextParams captionStyle{};
+        captionStyle.struct_size = sizeof(CrimsonDrawTextParams);
         captionStyle.font_size = 11.0f;
         captionStyle.color = &kCaptionColor;
         captionStyle.shadowed = 0;

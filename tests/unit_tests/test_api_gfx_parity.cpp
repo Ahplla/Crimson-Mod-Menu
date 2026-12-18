@@ -397,6 +397,7 @@ int TestApiGfxParity() {
             // 字形颜色经 CrimsonDrawTextParams 传入，两条路径因此拿到同一个颜色。
             // The glyph colour travels through CrimsonDrawTextParams so both paths receive the same one.
             CrimsonDrawTextParams style{};
+            style.struct_size = sizeof(CrimsonDrawTextParams);
             style.font_size = 18.0f;
             style.color = &palette.command;
             for (int wide = 0; wide < 2; ++wide) {
