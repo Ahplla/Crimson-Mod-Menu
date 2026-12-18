@@ -624,10 +624,10 @@ float4 PS(Vertex input) : SV_TARGET {
 
 // 滤镜着色器：整屏三角形在层表面与滤镜暂存表面之间搬运像素。四种模式共用一段代码：
 // 模式 0 是沿给定方向的高斯累加（可分离两遍模糊的每一遍），模式 1 用模糊后的 alpha 画出投影，
-// 模式 2 复制并套 4x5 颜色矩阵，模式 3 叠加确定性噪点。自己的内容用镜像采样，因此层边界外不会拉出硬边。
+// 模式 2 复制并套 5x4 颜色矩阵，模式 3 叠加确定性噪点。自己的内容用镜像采样，因此层边界外不会拉出硬边。
 // The filter shader: a fullscreen triangle moves pixels between a layer surface and filter scratch. One body
 // serves four modes: mode 0 accumulates a Gaussian along one direction (each pass of the separable blur),
-// mode 1 paints a drop shadow from the blurred alpha, mode 2 copies through the 4x5 colour matrix, and
+// mode 1 paints a drop shadow from the blurred alpha, mode 2 copies through the 5x4 colour matrix, and
 // mode 3 adds deterministic noise. Own content samples with mirror addressing, so a layer boundary never
 // smears a hard edge.
 constexpr char kFilterShader[] = R"hlsl(
@@ -643,7 +643,8 @@ cbuffer Filter : register(b0) {
     float4 tint;        // 投影颜色，直通 alpha
     float4 size;        // xy 源纹理尺寸，zw 目标纹理尺寸
     float4 offset;      // xy 投影偏移像素，z 边缘取样模式（CrimsonBlurEdge），w 保留
-    float4 colorMatrix[5];   // 4x5 颜色矩阵，行主序，最后一行是加性偏移
+    float4 colorMatrix[5];   // 5x4 颜色矩阵（5 行 4 列），行主序，最后一行是加性偏移
+                             // 5x4 colour matrix (5 rows, 4 columns), row major, last row additive
 };
 struct VertexOut {
     float4 position : SV_POSITION;

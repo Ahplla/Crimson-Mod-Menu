@@ -235,12 +235,10 @@ void RenderFilterDemo(const CrimsonOverlayRenderContext& ctx) {
         DemoLayerScope noiseLayer(noisePanel.first, noisePanel.second, 1.0f,
                                   {crimson::LayerFilter::Noise(0.35f, 20260601u)}, false);
         // 颜色矩阵布局：5 行 × 4 列行主序，前四行是 R/G/B/A 输出对 (R,G,B,A) 输入的系数，
-        // 最后一行是加性偏移（与宿主滤镜着色器及像素测试一致；注意 CPU 的 Surface::ColorMatrix
-        // 用的是另一种转置布局，不要混用）。
+        // 最后一行是加性偏移（与宿主滤镜着色器、像素测试及 CPU 的 Surface::ColorMatrix 一致）。
         // Matrix layout: 5 rows x 4 columns, row-major; the first four rows hold the R/G/B/A output
         // coefficients over (R,G,B,A) inputs and the last row is the additive offset (matches the
-        // host filter shader and its pixel tests; note the CPU Surface::ColorMatrix helper uses a
-        // different, transposed layout - do not mix them).
+        // host filter shader, its pixel tests and the CPU Surface::ColorMatrix helper).
         const std::array<float, 20> kSepia = {
             0.393f, 0.769f, 0.189f, 0.0f, // R out
             0.349f, 0.686f, 0.168f, 0.0f, // G out

@@ -2050,8 +2050,11 @@ typedef struct CrimsonLayerFilter {
     float offset[2];
     float spread;
     CrimsonColorRGBA color;
-    // 4x5 颜色矩阵，行主序，最后一行是加性偏移；matrix_amount 为 0 至 1 的混合比。
-    // 4x5 colour matrix, row major, last row additive; matrix_amount blends from 0 to 1.
+    // 5x4 颜色矩阵（5 行 4 列），行主序：前四行是 R/G/B/A 输出通道对 (R,G,B,A) 输入的系数，
+    // 最后一行（下标 16 到 19）是加性偏移；matrix_amount 为 0 至 1 的混合比。
+    // 5x4 colour matrix (5 rows, 4 columns), row major: the first four rows hold the R/G/B/A output
+    // coefficients over (R,G,B,A) inputs, the last row (indices 16 to 19) is the additive offset;
+    // matrix_amount blends from 0 to 1.
     float matrix[20];
     float matrix_amount;
     // 噪点强度 0 至 1 与种子。
