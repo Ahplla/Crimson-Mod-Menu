@@ -14,10 +14,11 @@
 
 namespace cmm::rendering {
 
-// 归一化后的文本绘制样式。hasBold/hasStroke 表示调用方的结构体覆盖对应尾字段；
-// 旧版布局调用方两项均为 false， bold/strokeWidth/strokeColor 保持零值。
-// Normalized text draw style. hasBold/hasStroke tell whether the caller's struct covers the corresponding tail
-// fields; legacy-layout callers have both false and bold/strokeWidth/strokeColor stay zero.
+// 归一化后的文本绘制样式。hasBold/hasStroke/hasNoWrap 表示调用方的结构体覆盖对应尾字段；
+// 旧版布局调用方三项均为 false， bold/strokeWidth/strokeColor/noWrap 保持零值（noWrap 为 0 即默认换行）。
+// Normalized text draw style. hasBold/hasStroke/hasNoWrap tell whether the caller's struct covers the
+// corresponding tail fields; legacy-layout callers have all three false and bold/strokeWidth/strokeColor/
+// noWrap stay zero (noWrap 0 means the default word wrap).
 struct DrawTextStyle {
     float fontSize = 0.0f;
     const CrimsonColorRGBA* color = nullptr;
@@ -28,8 +29,10 @@ struct DrawTextStyle {
     std::uint32_t bold = 0;
     float strokeWidth = 0.0f;
     CrimsonColorRGBA strokeColor{};
+    std::uint32_t noWrap = 0;
     bool hasBold = false;
     bool hasStroke = false;
+    bool hasNoWrap = false;
 };
 
 // API 扩展文字装饰：加粗与矢量描边，由 CrimsonDrawTextParams 的新增尾字段派生，
@@ -103,6 +106,10 @@ inline DrawTextStyle ReadDrawTextStyle(const CrimsonDrawTextParams* params) {
         std::memcpy(&style.strokeColor, bytes + offsetof(CrimsonDrawTextParams, stroke_color),
                     sizeof(style.strokeColor));
         style.hasStroke = true;
+    }
+    if (versioned && size >= offsetof(CrimsonDrawTextParams, no_wrap) + sizeof(style.noWrap)) {
+        std::memcpy(&style.noWrap, bytes + offsetof(CrimsonDrawTextParams, no_wrap), sizeof(style.noWrap));
+        style.hasNoWrap = true;
     }
     return style;
 }

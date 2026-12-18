@@ -156,7 +156,7 @@ static_assert(offsetof(CrimsonOverlayRenderContext, hdr_mode) == 28);
 static_assert(offsetof(CrimsonOverlayRenderContext, paper_white_nits) == 32);
 static_assert(offsetof(CrimsonOverlayRenderContext, font_collection) == 40);
 static_assert(offsetof(CrimsonOverlayRenderContext, font_family_name) == 48);
-static_assert(sizeof(CrimsonDrawTextParams) == 56);
+static_assert(sizeof(CrimsonDrawTextParams) == 64);
 static_assert(alignof(CrimsonDrawTextParams) == 8);
 static_assert(offsetof(CrimsonDrawTextParams, struct_size) == 0);
 static_assert(offsetof(CrimsonDrawTextParams, font_size) == 4);
@@ -168,6 +168,11 @@ static_assert(offsetof(CrimsonDrawTextParams, custom_font_family) == 32);
 static_assert(offsetof(CrimsonDrawTextParams, bold) == 40);
 static_assert(offsetof(CrimsonDrawTextParams, stroke_width) == 44);
 static_assert(offsetof(CrimsonDrawTextParams, stroke_color) == 48);
+// reserved 占据旧版 sizeof（56）的尾部填充，no_wrap 从偏移 56 起，旧调用方的 struct_size 守卫因此不会覆盖它。
+// reserved fills the old sizeof (56) tail padding and no_wrap starts at offset 56, so an older caller's
+// struct_size guard never covers it.
+static_assert(offsetof(CrimsonDrawTextParams, reserved) == 52);
+static_assert(offsetof(CrimsonDrawTextParams, no_wrap) == 56);
 // 无 struct_size 的早期布局为 40 字节且 font_size 位于偏移 0，宿主旧版探测以此为窗口下界。
 // The early layout without struct_size was 40 bytes with font_size at offset 0; the host's legacy probe uses
 // it as the window's lower bound.

@@ -83,7 +83,12 @@ int DrawTextWideEx(
         else if (style.paragraphAlignment == 2) valign = gfx::ParagraphAlign::Far;
     }
     format->SetParagraphAlignment(valign);
-    format->SetWordWrapping(gfx::TextWrap::Wrap);
+    // 换行模式跟随调用方：no_wrap 非零时不换行（NoWrap，长文本裁剪在一行内），否则保持默认的自动换行（Wrap）。
+    // 度量与绘制必须使用同一模式，否则两者结果会不一致。
+    // Wrapping follows the caller: a non-zero no_wrap disables wrapping (NoWrap, overflow clipped to one line);
+    // otherwise the default word wrap (Wrap) stays. Measurement and drawing must use the same mode or they
+    // disagree.
+    format->SetWordWrapping(style.noWrap ? gfx::TextWrap::None : gfx::TextWrap::Wrap);
     if (custom->Size() > 0) format->SetFonts(custom);
 
     gfx::TextLayoutHolder layout(dc->CreateTextLayout(std::wstring_view(text_wide), format.get(), width, height));
@@ -216,7 +221,12 @@ int MeasureTextWideEx(const wchar_t* text_wide, const CrimsonDrawTextParams* par
         else if (style.paragraphAlignment == 2) valign = gfx::ParagraphAlign::Far;
     }
     format->SetParagraphAlignment(valign);
-    format->SetWordWrapping(gfx::TextWrap::Wrap);
+    // 换行模式跟随调用方：no_wrap 非零时不换行（NoWrap，长文本裁剪在一行内），否则保持默认的自动换行（Wrap）。
+    // 度量与绘制必须使用同一模式，否则两者结果会不一致。
+    // Wrapping follows the caller: a non-zero no_wrap disables wrapping (NoWrap, overflow clipped to one line);
+    // otherwise the default word wrap (Wrap) stays. Measurement and drawing must use the same mode or they
+    // disagree.
+    format->SetWordWrapping(style.noWrap ? gfx::TextWrap::None : gfx::TextWrap::Wrap);
     // 绘制时字体栈由绘制目标提供；度量没有目标，因此显式取当前语言的菜单字体栈。
     // A drawing target supplies the stack while drawing; measuring has none, so take the menu stack explicitly.
     if (custom->Size() > 0) {
