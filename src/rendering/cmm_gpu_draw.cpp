@@ -407,6 +407,9 @@ float4 PS(Vertex input) : SV_TARGET {
     Instance item = instances[input.shapeId];
     float kind = item.params.x;
     float2 p = input.position.xy;
+    // gradientEnabled 的最高位携带抗锯齿标记：置位时所有解析抗锯齿改为硬边。
+    // The top bit of gradientEnabled carries the antialias flag: when set, all analytical AA becomes hard-edged.
+    const bool aliased = (item.gradientEnabled & 0x80000000) != 0;
     if (item.clip.z > item.clip.x && (any(p < item.clip.xy) || any(p >= item.clip.zw))) discard;
     float shapeClipCoverage = 1.0;
     for (uint clipIndex = 0; clipIndex < item.clipDescriptorCount; ++clipIndex) {
@@ -415,8 +418,12 @@ float4 PS(Vertex input) : SV_TARGET {
             float2 radius = (descriptor.bounds.zw - descriptor.bounds.xy) * 0.5;
             float2 normalized = (p - (descriptor.bounds.xy + radius)) / max(radius, float2(0.0001, 0.0001));
             float distanceToEdge = (length(normalized) - 1.0) * min(radius.x, radius.y);
-            if (distanceToEdge > 0.5) discard;
-            shapeClipCoverage *= saturate(0.5 - distanceToEdge);
+            if (aliased) {
+                if (distanceToEdge > 0.0) discard;
+            } else {
+                if (distanceToEdge > 0.5) discard;
+                shapeClipCoverage *= saturate(0.5 - distanceToEdge);
+            }
             continue;
         }
         const uint start = descriptor.pathOffset;
@@ -435,8 +442,12 @@ float4 PS(Vertex input) : SV_TARGET {
                 inside = !inside;
         }
         float signedDistance = (inside ? -1.0 : 1.0) * sqrt(distanceSquared);
-        if (signedDistance > 0.5) discard;
-        shapeClipCoverage *= saturate(0.5 - signedDistance);
+        if (aliased) {
+            if (signedDistance > 0.0) discard;
+        } else {
+            if (signedDistance > 0.5) discard;
+            shapeClipCoverage *= saturate(0.5 - signedDistance);
+        }
     }
     float4 color = item.color;
     if (kind == 7 || kind == 8) {
@@ -458,7 +469,8 @@ float4 PS(Vertex input) : SV_TARGET {
             float d0 = (ab.x * (p.y - a.y) - ab.y * (p.x - a.x)) * orientation / max(length(ab), 0.0001);
             float d1 = (bc.x * (p.y - b.y) - bc.y * (p.x - b.x)) * orientation / max(length(bc), 0.0001);
             float d2 = (ca.x * (p.y - c.y) - ca.y * (p.x - c.x)) * orientation / max(length(ca), 0.0001);
-            coverage = saturate(0.5 + min(d0, min(d1, d2)));
+            const float edgeDepth = min(d0, min(d1, d2));
+            coverage = aliased ? (edgeDepth >= 0.0 ? 1.0 : 0.0) : saturate(0.5 + edgeDepth);
         }
         if (kind == 8 && coverage > 0) {
             float w1 = ((p.x-a.x)*(c.y-a.y) - (p.y-a.y)*(c.x-a.x)) / twiceArea;
@@ -469,7 +481,7 @@ float4 PS(Vertex input) : SV_TARGET {
             float4 texel = atlas.Sample(sampler0, uv);
             color.a = texel.a * vertexColor.a * coverage;
             color.rgb = texel.rgb / max(texel.a, 0.00001) * vertexColor.rgb;
-        } else if (kind == 7 && item.gradientEnabled != 0) {
+        } else if (kind == 7 && (item.gradientEnabled & 1) != 0) {
             float t = GradientAmount(p, item.gradientBounds, item.uvBasis.x, item.uvBasis.y, item.gradientAxis);
             t = TileGradient(t, item.gradientTiling, item.gradientScale, item.gradientOffset);
             color = lerp(item.color, item.color2, t);
@@ -555,8 +567,9 @@ float4 PS(Vertex input) : SV_TARGET {
                 distance0 = length(max(q, 0)) + min(max(q.x, q.y), 0) - radius;
             }
         }
-        float coverage = saturate(0.5 - (stroke > 0 ? abs(distance0) - stroke * 0.5 : distance0));
-        if (item.gradientEnabled != 0) {
+        const float signedDist = stroke > 0 ? abs(distance0) - stroke * 0.5 : distance0;
+        float coverage = aliased ? (signedDist < 0.0 ? 1.0 : 0.0) : saturate(0.5 - signedDist);
+        if ((item.gradientEnabled & 1) != 0) {
             float t = GradientAmount(p, item.gradientBounds, item.uvBasis.x, item.uvBasis.y, item.gradientAxis);
             t = TileGradient(t, item.gradientTiling, item.gradientScale, item.gradientOffset);
             color = lerp(item.color, item.color2, t);
@@ -569,13 +582,14 @@ float4 PS(Vertex input) : SV_TARGET {
 }
 )hlsl";
 
-// 滤镜着色器：整屏三角形在层表面与滤镜暂存表面之间搬运像素。三种模式共用一段代码：
+// 滤镜着色器：整屏三角形在层表面与滤镜暂存表面之间搬运像素。四种模式共用一段代码：
 // 模式 0 是沿给定方向的高斯累加（可分离两遍模糊的每一遍），模式 1 用模糊后的 alpha 画出投影，
-// 模式 2 复制并套 4x5 颜色矩阵。自己的内容用镜像采样，因此层边界外不会拉出硬边。
+// 模式 2 复制并套 4x5 颜色矩阵，模式 3 叠加确定性噪点。自己的内容用镜像采样，因此层边界外不会拉出硬边。
 // The filter shader: a fullscreen triangle moves pixels between a layer surface and filter scratch. One body
-// serves three modes: mode 0 accumulates a Gaussian along one direction (each pass of the separable blur),
-// mode 1 paints a drop shadow from the blurred alpha, and mode 2 copies through the 4x5 colour matrix. Own
-// content samples with mirror addressing, so a layer boundary never smears a hard edge.
+// serves four modes: mode 0 accumulates a Gaussian along one direction (each pass of the separable blur),
+// mode 1 paints a drop shadow from the blurred alpha, mode 2 copies through the 4x5 colour matrix, and
+// mode 3 adds deterministic noise. Own content samples with mirror addressing, so a layer boundary never
+// smears a hard edge.
 constexpr char kFilterShader[] = R"hlsl(
 Texture2D<float4> source : register(t0);
 SamplerState clampSampler : register(s0);
@@ -584,8 +598,8 @@ SamplerState wrapSampler : register(s2);
 cbuffer Filter : register(b0) {
     float4 dst;         // xy 目标区域左上角像素，zw 目标区域宽高
     float4 src;         // xy 源区域左上角像素，zw 源区域宽高
-    float4 params;      // x 模式，y 采样步数，z sigma，w 颜色矩阵混合比（matrix_amount）
-    float4 dir;         // xy 采样方向，zw 保留
+    float4 params;      // x 模式，y 采样步数，z sigma，w 颜色矩阵混合比（模式 2）或噪点强度（模式 3）
+    float4 dir;         // xy 采样方向，z 噪点种子（模式 3），w 保留
     float4 tint;        // 投影颜色，直通 alpha
     float4 size;        // xy 源纹理尺寸，zw 目标纹理尺寸
     float4 offset;      // xy 投影偏移像素，z 边缘取样模式（CrimsonBlurEdge），w 保留
@@ -640,6 +654,22 @@ float4 PSFilter(VertexOut input) : SV_TARGET {
         graded.rgb = saturate(graded.rgb);
         graded.a = saturate(graded.a);
         return float4(graded.rgb * graded.a, graded.a);
+    }
+    if (mode == 3) {
+        // 噪点：按像素位置与种子做确定性哈希，生成单色胶片颗粒。dir.z 是种子，
+        // params.w 是强度（0 到 1）。同一种子同一位置永远得到同一个值，
+        // 因此两条后端与逐帧重绘的结果完全一致。
+        // Noise: deterministic per-pixel hash of position and seed produces monochrome film grain.
+        // dir.z is the seed, params.w is the strength (0 to 1). The same seed at the same pixel always
+        // yields the same value, so both backends and every redraw produce identical results.
+        float4 texel = SampleEdge(uv, (int)offset.z);
+        float2 pixel = input.position.xy;
+        float seed = dir.z;
+        float n = frac(sin(dot(pixel, float2(12.9898, 78.233)) + seed * 0.001) * 43758.5453);
+        float grain = (n - 0.5) * 2.0 * saturate(params.w);
+        float3 rgb = texel.rgb / max(texel.a, 0.00001);
+        rgb = saturate(rgb + grain);
+        return float4(rgb * texel.a, texel.a);
     }
     // 可分离高斯：权重按 sigma 在着色器内计算，步数由质量旋钮决定，边缘取样模式由 offset.z 选择。
     // Separable Gaussian: weights follow sigma inside the shader, the tap count comes from the quality knob and
@@ -837,6 +867,9 @@ void GpuDrawBatch::Quad(float left, float top, float right, float bottom, Crimso
     // The blend mode rides with the instance in the parameter block's only unused fourth float, so the layout
     // does not change.
     instance.params[3] = float(static_cast<std::uint32_t>(blend_));
+    // 抗锯齿标记放在 gradientEnabled 的最高位，bit 0 的渐变语义不受影响。
+    // The antialias flag rides in the top bit of gradientEnabled; bit 0's gradient meaning is unaffected.
+    instance.gradientEnabled = aliased_ ? 0x80000000u : 0u;
     instances_.push_back(instance);
 }
 
@@ -924,22 +957,24 @@ bool GpuDrawBatch::AddResidentImage(const CrimsonDrawCommand& command) {
     return UiQuad(command.image_id, command.left, command.top, command.right, command.bottom, source, tint, clip);
 }
 
-bool GpuDrawBatch::AddMesh(const CrimsonDrawCommand& command) {
+bool GpuDrawBatch::Mesh(const CrimsonDrawMeshVertex* vertices, std::uint32_t vertexCount,
+                        const std::uint32_t* indices, std::uint32_t indexCount, const std::uint8_t* pixels,
+                        unsigned pixelWidth, unsigned pixelHeight, unsigned stride, const Rect* clip) {
     Region region{};
     allocatingImage_ = true;
-    const bool allocated = Allocate(command.pixel_width, command.pixel_height, region);
+    const bool allocated = Allocate(pixelWidth, pixelHeight, region);
     allocatingImage_ = false;
     if (!allocated) return false;
-    for (unsigned y = 0; y < command.pixel_height; ++y)
+    for (unsigned y = 0; y < pixelHeight; ++y)
         std::memcpy(atlas_.data() + size_t(region.y + y) * kAtlasPitch + region.x * 4,
-                    command.pixels + size_t(y) * command.stride, size_t(command.pixel_width) * 4);
-    for (unsigned i = 0; i < command.mesh_index_count; i += 3) {
-        const auto& a = command.mesh_vertices[command.mesh_indices[i]];
-        const auto& b = command.mesh_vertices[command.mesh_indices[i + 1]];
-        const auto& c = command.mesh_vertices[command.mesh_indices[i + 2]];
+                    pixels + size_t(y) * stride, size_t(pixelWidth) * 4);
+    for (unsigned i = 0; i < indexCount; i += 3) {
+        const auto& a = vertices[indices[i]];
+        const auto& b = vertices[indices[i + 1]];
+        const auto& c = vertices[indices[i + 2]];
         const Point p0{a.x, a.y}, p1{b.x, b.y}, p2{c.x, c.y};
         const size_t first = instances_.size();
-        if (!Triangle(p0, p1, p2, a.color, nullptr)) return false;
+        if (!Triangle(p0, p1, p2, a.color, clip)) return false;
         if (instances_.size() == first) continue;
         auto& instance = instances_.back();
         instance.params[0] = 8.f;
@@ -954,6 +989,16 @@ bool GpuDrawBatch::AddMesh(const CrimsonDrawCommand& command) {
         uv(a.u, a.v, instance.meshUv0); uv(b.u, b.v, instance.meshUv1); uv(c.u, c.v, instance.meshUv2);
     }
     return true;
+}
+
+bool GpuDrawBatch::AddMesh(const CrimsonDrawCommand& command) {
+    // 实例批次路线不传显式裁剪矩形：批次自身的裁剪、变换与不透明度状态由 Append 在发射后统一烘进
+    // 实例（ApplyState/ApplyClipState），与改动前逐三角形 Triangle(nullptr) 的记录完全一致。
+    // The instance-batch route passes no explicit clip rectangle: the batch's own clip, transform and opacity
+    // state is baked into the instances by Append after emission (ApplyState/ApplyClipState), recording exactly
+    // what the per-triangle Triangle(nullptr) calls recorded before.
+    return Mesh(command.mesh_vertices, command.mesh_vertex_count, command.mesh_indices, command.mesh_index_count,
+                command.pixels, command.pixel_width, command.pixel_height, command.stride, nullptr);
 }
 
 // 渐变命令复用既有 Gradient 发射器：包围框取命令边界，色标与轴向取追加字段。
@@ -1027,6 +1072,9 @@ bool GpuDrawBatch::Triangle(const Point& p0, const Point& p1, const Point& p2, C
     // The blend mode rides with the instance in the parameter block's only unused fourth float, so the layout
     // does not change.
     instance.params[3] = float(static_cast<std::uint32_t>(blend_));
+    // 抗锯齿标记放在 gradientEnabled 的最高位，bit 0 的渐变语义不受影响。
+    // The antialias flag rides in the top bit of gradientEnabled; bit 0's gradient meaning is unaffected.
+    instance.gradientEnabled = aliased_ ? 0x80000000u : 0u;
     instances_.push_back(instance);
     ApplyClipState(first);
     return true;
@@ -1242,7 +1290,7 @@ void GpuDrawBatch::ApplyState(std::size_t first) {
             // 渐变取色范围同样跟随平移，否则渐变会留在变换前的位置。
             // The gradient's sampling range follows the translation too, or the gradient would stay where it was
             // before the transform.
-            if (instance.gradientEnabled != 0) {
+            if ((instance.gradientEnabled & 1u) != 0) {
                 instance.gradientBounds[0] += dx; instance.gradientBounds[1] += dy;
                 instance.gradientBounds[2] += dx; instance.gradientBounds[3] += dy;
             }
@@ -1586,6 +1634,13 @@ bool GpuDrawBatch::Append(const CrimsonDrawCommand* commands, std::uint32_t coun
                             malformed = true;
                             break;
                         }
+                        // 滤镜类型必须落在枚举范围内（0 到 CRIMSON_LAYER_NOISE），越界即畸形。
+                        // The filter kind must lie within the enum range (0 to CRIMSON_LAYER_NOISE);
+                        // anything outside is malformed.
+                        if (copy.kind < CRIMSON_LAYER_BLUR || copy.kind > CRIMSON_LAYER_NOISE) {
+                            malformed = true;
+                            break;
+                        }
                         // 非有限值（NaN/Inf）会在模糊权重、投影偏移与颜色矩阵里污染整张离屏目标，
                         // 必须在校验期大声拒绝：与畸形链同一口径——图层按不带滤镜绘制并记录一次，
                         // 公开提交的命令同样流经 Append，两条路线因此作出同一个决定。
@@ -1698,7 +1753,7 @@ bool GpuDrawBatch::Append(const CrimsonDrawCommand* commands, std::uint32_t coun
             const auto channel = [](std::uint8_t value) { return float(value) / 255.0f; };
             for (size_t index = first; index < instances_.size(); ++index) {
                 auto& instance = instances_[index];
-                instance.gradientEnabled = 1;
+                instance.gradientEnabled = 1u | (aliased_ ? 0x80000000u : 0u);
                 instance.gradientBounds[0] = c.left; instance.gradientBounds[1] = c.top;
                 instance.gradientBounds[2] = c.right; instance.gradientBounds[3] = c.bottom;
                 instance.gradientAxis = c.gradient_vertical;
@@ -1737,6 +1792,9 @@ bool GpuDrawBatch::Gradient(float left, float top, float right, float bottom,
     // The blend mode rides with the instance in the parameter block's only unused fourth float, so the layout
     // does not change.
     instance.params[3] = float(static_cast<std::uint32_t>(blend_));
+    // 抗锯齿标记放在 gradientEnabled 的最高位，bit 0 的渐变语义不受影响。
+    // The antialias flag rides in the top bit of gradientEnabled; bit 0's gradient meaning is unaffected.
+    instance.gradientEnabled = aliased_ ? 0x80000000u : 0u;
     instances_.push_back(instance);
     ApplyClipState(first);
     return true;
@@ -1842,6 +1900,9 @@ bool GpuDrawBatch::UiQuad(std::uint64_t id, float left, float top, float right, 
     // The blend mode rides with the instance in the parameter block's only unused fourth float, so the layout
     // does not change.
     instance.params[3] = float(static_cast<std::uint32_t>(blend_));
+    // 抗锯齿标记放在 gradientEnabled 的最高位，bit 0 的渐变语义不受影响。
+    // The antialias flag rides in the top bit of gradientEnabled; bit 0's gradient meaning is unaffected.
+    instance.gradientEnabled = aliased_ ? 0x80000000u : 0u;
     instances_.push_back(instance);
     ApplyClipState(first);
     return true;
@@ -1887,6 +1948,9 @@ bool GpuDrawBatch::UiQuadCorners(std::uint64_t id, const Point& topLeft, const P
     // The blend mode rides with the instance in the parameter block's only unused fourth float, so the layout
     // does not change.
     instance.params[3] = float(static_cast<std::uint32_t>(blend_));
+    // 抗锯齿标记放在 gradientEnabled 的最高位，bit 0 的渐变语义不受影响。
+    // The antialias flag rides in the top bit of gradientEnabled; bit 0's gradient meaning is unaffected.
+    instance.gradientEnabled = aliased_ ? 0x80000000u : 0u;
     instances_.push_back(instance);
     ApplyClipState(first);
     return true;
@@ -2279,6 +2343,31 @@ bool GpuDraw11::ApplyLayerFilters(ID3D11DeviceContext* context, unsigned depth,
         return FilterPass(context, layerTarget.rtv.Get(), filterTargets_[0][depth].srv.Get(), copy, region,
                           FilterMode::Grade, false);
     };
+    // 一条噪点通行：与颜色矩阵同样的往返——先把噪点叠加进暂存 0，再原样拷回层表面。
+    // params.w 承载强度（0 到 1），dir.z 承载种子，保证同一种子同一像素结果一致。
+    // One noise pass: the same round-trip as the colour matrix — add noise into scratch 0, then copy back
+    // into the layer surface. params.w carries the strength (0 to 1) and dir.z the seed, so the same seed
+    // at the same pixel always produces the same result.
+    const auto noiseLayer = [&](float amount, std::uint32_t seed) {
+        FilterConstants noisy = constants;
+        noisy.params[0] = float(static_cast<unsigned>(FilterMode::Noise));
+        noisy.params[3] = std::clamp(amount, 0.f, 1.f);
+        noisy.dir[2] = float(seed);
+        if (!FilterPass(context, filterTargets_[0][depth].rtv.Get(), layerTarget.srv.Get(), noisy, region,
+                        FilterMode::Noise, false)) return false;
+        FilterConstants copy{};
+        copy.dst[0] = copy.src[0] = constants.dst[0];
+        copy.dst[1] = copy.src[1] = constants.dst[1];
+        copy.dst[2] = copy.src[2] = constants.dst[2];
+        copy.dst[3] = copy.src[3] = constants.dst[3];
+        copy.size[0] = copy.size[2] = constants.size[0];
+        copy.size[1] = copy.size[3] = constants.size[1];
+        copy.params[0] = float(static_cast<unsigned>(FilterMode::Grade));
+        copy.params[3] = 1.f;
+        for (unsigned i = 0; i < 4; ++i) copy.matrix[i][i] = 1.f;
+        return FilterPass(context, layerTarget.rtv.Get(), filterTargets_[0][depth].srv.Get(), copy, region,
+                          FilterMode::Grade, false);
+    };
     // 按滤镜链的声明次序执行：模糊作用在层内容上，投影用同一段模糊的 alpha 落在父目标上，
     // 因此它自然位于随后的合成之下；颜色矩阵与着色最后修正层内容。
     // Run the chain in its declared order: the blur works on the layer content, the shadow paints the same
@@ -2323,6 +2412,8 @@ bool GpuDraw11::ApplyLayerFilters(ID3D11DeviceContext* context, unsigned depth,
             tint[10] = filter.color.b;
             tint[15] = filter.color.a;
             if (!gradeLayer(tint, 1.f)) return false;
+        } else if (filter.kind == CRIMSON_LAYER_NOISE) {
+            if (!noiseLayer(filter.amount, filter.seed)) return false;
         }
     }
     (void)blur;
@@ -3008,6 +3099,26 @@ bool GpuDraw12::ApplyLayerFilters(ID3D12GraphicsCommandList* list, Frame& frame,
         target(content);
         FilterPass(list, LayerRtv(slot, depth), scratch0Srv, copy, region, false);
     };
+    // 一条噪点通行：与颜色矩阵同样的往返——噪点叠加进暂存 0，再原样拷回层表面。
+    // params.w 承载强度（0 到 1），dir.z 承载种子。
+    // One noise pass: the same round-trip as the colour matrix — noise into scratch 0, then copy back
+    // into the layer surface. params.w carries the strength (0 to 1) and dir.z the seed.
+    const auto noiseInto = [&](float amount, std::uint32_t seed) {
+        FilterConstants noisy = constants;
+        noisy.params[0] = float(static_cast<unsigned>(FilterMode::Noise));
+        noisy.params[3] = std::clamp(amount, 0.f, 1.f);
+        noisy.dir[2] = float(seed);
+        sampled(content);
+        target(scratch0);
+        FilterPass(list, FilterRtv(slot, depth, 0), contentSrv, noisy, region, false);
+        FilterConstants copy = constants;
+        copy.params[0] = float(static_cast<unsigned>(FilterMode::Grade));
+        copy.params[3] = 1.f;
+        for (unsigned i = 0; i < 4; ++i) copy.matrix[i][i] = 1.f;
+        sampled(scratch0);
+        target(content);
+        FilterPass(list, LayerRtv(slot, depth), scratch0Srv, copy, region, false);
+    };
     for (unsigned i = 0; i < total; ++i) {
         const auto& filter = layer.filters[i];
         constants.offset[2] = float(filter.edge);
@@ -3037,6 +3148,8 @@ bool GpuDraw12::ApplyLayerFilters(ID3D12GraphicsCommandList* list, Frame& frame,
             tint[10] = filter.color.b;
             tint[15] = filter.color.a;
             gradeInto(tint, 1.f);
+        } else if (filter.kind == CRIMSON_LAYER_NOISE) {
+            noiseInto(filter.amount, filter.seed);
         }
     }
     // 离开时层表面必须是渲染目标状态，调用方随后的迁移才成立。

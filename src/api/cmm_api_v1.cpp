@@ -684,7 +684,11 @@ bool ValidStateSequence(const CrimsonDrawCommand* commands, uint32_t count,
             if (stack.empty() || stack.back() == ModDrawState::Kind::Layer) return false;
             stack.pop_back();
         } else if (kind == CRIMSON_DRAW_OFFSCREEN_BEGIN || kind == CRIMSON_DRAW_OFFSCREEN_END ||
-                   kind == CRIMSON_DRAW_SURFACE_REGION || kind == CRIMSON_DRAW_MESH) {
+                   kind == CRIMSON_DRAW_SURFACE_REGION) {
+            // 网格不再在这里拒绝：直通绘制目标已有自己的三角形发射器（Surface::FillMesh），
+            // 与实例批次同一条 kind 8 发射，两条路线都接受该类型。
+            // Mesh is no longer refused here: the direct drawing target has its own triangle emitter
+            // (Surface::FillMesh) taking the same kind 8 emission as the instance batch, so both routes accept it.
             return false;
         }
     }
@@ -839,6 +843,9 @@ bool LayerFiltersMalformed(const CrimsonDrawCommand& c) {
                     (std::min)(size, static_cast<uint32_t>(sizeof(CrimsonLayerFilter))));
         if (size <= offsetof(CrimsonLayerFilter, edge)) copy.edge = CRIMSON_BLUR_EDGE_MIRROR;
         if (copy.edge < CRIMSON_BLUR_EDGE_CLAMP || copy.edge > CRIMSON_BLUR_EDGE_WRAP) return true;
+        // 滤镜类型必须落在枚举范围内（0 到 CRIMSON_LAYER_NOISE），否则整条链作废。
+        // The filter kind must lie within the enum range (0 to CRIMSON_LAYER_NOISE), else the chain is dropped.
+        if (copy.kind < CRIMSON_LAYER_BLUR || copy.kind > CRIMSON_LAYER_NOISE) return true;
     }
     return false;
 }
@@ -847,6 +854,16 @@ int SubmitDrawCommands(const CrimsonDrawCommand* commands, uint32_t count) {
     auto* target = static_cast<cmm::gfx::Surface*>(cmm::api::drawTarget);
     const auto sink = cmm::api::drawSink;
     if ((!sink.append && !target) || !commands || !count || count > CRIMSON_DRAW_MAX_COMMANDS) return 0;
+    // The direct target may be a Surface with a GPU instance batch attached; when it is and no command
+    // needs the direct-only editor path, the whole batch can delegate to the batch, which fully implements
+    // blend modes and shape gradients exactly as the GPU sink route does.
+    const bool targetHasBatch = target && target->Ready();
+    bool gpuCompatible = targetHasBatch;
+    if (gpuCompatible) {
+        for (uint32_t i = 0; i < count; ++i)
+            if (commands[i].kind == CRIMSON_DRAW_EDITOR) { gpuCompatible = false; break; }
+    }
+    const bool effectiveGpuRoute = sink.append != nullptr || gpuCompatible;
     for (uint32_t i = 0; i < count; ++i) {
         const auto& c = commands[i];
         if (c.kind < CRIMSON_DRAW_TEXT_UTF8 || c.kind > CRIMSON_DRAW_KIND_MAX) return 0;
@@ -921,14 +938,14 @@ int SubmitDrawCommands(const CrimsonDrawCommand* commands, uint32_t count) {
             if (c.paint->struct_size < offsetof(CrimsonDrawPaint, blend_mode) + sizeof(c.paint->blend_mode))
                 return 0;
             if (c.paint->blend_mode < CRIMSON_BLEND_NORMAL || c.paint->blend_mode > CRIMSON_BLEND_MAX) return 0;
-            if (!sink.append && c.paint->blend_mode != CRIMSON_BLEND_NORMAL) return 0;
+            if (!effectiveGpuRoute && c.paint->blend_mode != CRIMSON_BLEND_NORMAL) return 0;
             if (CRIMSON_PAINT_HAS(c.paint, gradient_enabled) && c.paint->gradient_enabled) {
                 const bool gradientShape = c.kind == CRIMSON_DRAW_LINE || c.kind == CRIMSON_DRAW_RECT ||
                     c.kind == CRIMSON_DRAW_ROUNDED_RECT || c.kind == CRIMSON_DRAW_FILL_RECT ||
                     c.kind == CRIMSON_DRAW_FILL_ROUNDED_RECT || c.kind == CRIMSON_DRAW_ELLIPSE ||
                     c.kind == CRIMSON_DRAW_FILL_ELLIPSE || c.kind == CRIMSON_DRAW_PATH_FILL ||
                     c.kind == CRIMSON_DRAW_PATH_STROKE;
-                if (!sink.append || !gradientShape ||
+                if (!effectiveGpuRoute || !gradientShape ||
                     c.paint->gradient_mode < CRIMSON_GRADIENT_AXIS ||
                     c.paint->gradient_mode > CRIMSON_GRADIENT_CONIC ||
                     c.paint->gradient_tiling < CRIMSON_GRADIENT_CLAMP ||
@@ -941,7 +958,7 @@ int SubmitDrawCommands(const CrimsonDrawCommand* commands, uint32_t count) {
             if (c.kind == CRIMSON_DRAW_FILL_RECT_GRADIENT) {
                 if (c.paint->struct_size < offsetof(CrimsonDrawPaint, gradient_tiling) +
                                            sizeof(c.paint->gradient_tiling)) return 0;
-                if (!sink.append && (c.paint->gradient_mode != CRIMSON_GRADIENT_AXIS ||
+                if (!effectiveGpuRoute && (c.paint->gradient_mode != CRIMSON_GRADIENT_AXIS ||
                                      c.paint->gradient_tiling != CRIMSON_GRADIENT_CLAMP)) return 0;
             }
         }
@@ -997,8 +1014,10 @@ int SubmitDrawCommands(const CrimsonDrawCommand* commands, uint32_t count) {
                      "null filters or more entries than CRIMSON_MAX_LAYER_FILTERS); the chain was dropped and the "
                      "layer drawn unfiltered, exactly as the instance batch does.");
     }
-    if (!ValidStateSequence(submitCommands, count, modDrawState.kinds, target != nullptr,
-                            target ? static_cast<unsigned>(target->ClipDepth()) : 0u, sink.append != nullptr)) return 0;
+    // When delegating to the instance batch, validate by the GPU sink rules: the batch manages its own
+    // clip/transform/opacity stacks and the API-side modDrawState is not updated.
+    if (!ValidStateSequence(submitCommands, count, modDrawState.kinds, target != nullptr && !gpuCompatible,
+                            target ? static_cast<unsigned>(target->ClipDepth()) : 0u, effectiveGpuRoute)) return 0;
     // GPU sink 目前只接受实例批次实际能表达的命令；不支持的命令在任何实例追加前整批拒绝。
     // The GPU sink accepts only commands the instance batch can express; unsupported commands reject atomically
     // before any instance is appended.
@@ -1019,6 +1038,13 @@ int SubmitDrawCommands(const CrimsonDrawCommand* commands, uint32_t count) {
             return 0;
         }
         return sink.append(sink.context, submitCommands, count);
+    }
+    if (gpuCompatible) {
+        // The direct target has an instance batch attached: delegate the whole batch so blend modes and
+        // shape gradients are recorded exactly as the GPU sink route records them. The provider is the
+        // API resident image lookup, the same one the sink.append branch installs.
+        return target->SubmitWithProvider(submitCommands, count,
+                                          &cmm::api::LookupResidentImage, nullptr) ? 1 : 0;
     }
     Microsoft::WRL::ComPtr<cmm::gfx::Brush> brush;
     for (uint32_t i = 0; i < count; ++i) {
@@ -1167,6 +1193,16 @@ int SubmitDrawCommands(const CrimsonDrawCommand* commands, uint32_t count) {
             } else {
                 target->DrawBitmap(bitmap.Get(), rect);
             }
+            continue;
+        }
+        if (c.kind == CRIMSON_DRAW_MESH) {
+            // 网格走直通目标自己的三角形发射器：顶点按目标当前变换落到设备空间、不透明度折进逐角 alpha，
+            // 之后与实例批次同一条 kind 8 发射，两条路线外观一致；发射失败与实例批次一样让整批返回 0。
+            // Mesh takes the direct target's own triangle emitter: vertices land in device space through the
+            // target's active transform, opacity folds into the per-corner alphas, and the same kind 8 emission
+            // as the instance batch runs, so both routes look identical; an emission failure returns 0 for the
+            // whole batch just like on the instance-batch route.
+            if (!target->FillMesh(c)) return 0;
             continue;
         }
         const auto color = cmm::gfx::MakeColor(c.color.r / 255.f, c.color.g / 255.f, c.color.b / 255.f,

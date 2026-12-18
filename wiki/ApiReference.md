@@ -1,6 +1,6 @@
 # Per-function API Reference
 
-Every public Crimson Mod Menu operation lives in one version 1 table. CrimsonModMenuApiV1 carries api_version, struct_size and 133 function slots, which is 1072 bytes on Windows x64. This page documents each slot once, in the order the members appear in the table, grouped into the areas listed in the [table of contents](#table-of-contents). Every section states the exact declared signature of the slot, the matching crimson:: helper, parameter limits, return and older-host behaviour, ownership rules, a short C example that calls the slot through the table, and the equivalent C++ snippet where a wrapper exists.
+Every public Crimson Mod Menu operation lives in one version 1 table. CrimsonModMenuApiV1 carries api_version, struct_size and 135 function slots, which is 1088 bytes on Windows x64. This page documents each slot once, in the order the members appear in the table, grouped into the areas listed in the [table of contents](#table-of-contents). Every section states the exact declared signature of the slot, the matching crimson:: helper, parameter limits, return and older-host behaviour, ownership rules, a short C example that calls the slot through the table, and the equivalent C++ snippet where a wrapper exists.
 
 ## How to read a section
 
@@ -75,8 +75,10 @@ Rows follow the section order below; the # column is the slot position in the ta
 | Overlays and drawing | 128 | set_overlay_layer_owned | None | Retired stub; pass the lifetime to set_draw_layer |
 | Overlays and drawing | 129 | submit_draw_commands | `Client::Submit`, `DrawList::Flush` | Draw a batch of primitive commands during a callback |
 | Overlays and drawing | 130 | draw_editor | `TextEditor::Draw` | Draw a text editor inside the current callback |
-| Overlays and drawing | 132 | set_draw_layer | Client::SetLayer, App::SetOverlay | Add, update or remove a drawing layer |
-| Overlays and drawing | 133 | measure_text | Client::MeasureText | Measure host text layout |
+| Overlays and drawing | 132 | set_draw_layer | `Client::SetLayer`, `App::SetOverlay` | Add, update or remove a drawing layer |
+| Overlays and drawing | 133 | measure_text | `Client::MeasureText` | Measure host text layout |
+| Overlays and drawing | 134 | create_image | `Client::CreateImage`, `ResidentImage` | Register a resident image uploaded once and reused across frames |
+| Overlays and drawing | 135 | destroy_image | `ResidentImage::Release`, destructor | Release a resident image registered by create_image |
 | Charts | 36 | set_item_chart | `Mod::SetItemChart`, `ItemBuilder::Chart` | Attach a chart to a LONG_TEXT row |
 | Charts | 37 | push_chart_sample | `Mod::PushChartSample`, `App::PushChartSample` | Append one sample to a chart series |
 | Toasts | 38 | show_toast | `Mod::ShowToast`, `App::Toast` | Queue a notification that needs no input |
@@ -177,7 +179,7 @@ Rows follow the section order below; the # column is the slot position in the ta
 5. [Custom pages](#5-custom-pages)
    [open_custom_page](#14-open_custom_page) · [close_custom_page](#15-close_custom_page) · [get_visible_items](#16-get_visible_items) · [open_custom_page_ex](#53-open_custom_page_ex) · [open_custom_page_owned](#127-open_custom_page_owned)
 6. [Overlays and drawing](#6-overlays-and-drawing)
-   [draw_text_utf8](#18-draw_text_utf8) · [draw_text_wide](#19-draw_text_wide) · [set_overlay_layer](#22-set_overlay_layer) · [overlay_state](#31-overlay_state) · [get_overlay_backend](#120-get_overlay_backend) · [set_overlay_layer_owned](#128-set_overlay_layer_owned) · [submit_draw_commands](#129-submit_draw_commands) · [draw_editor](#130-draw_editor) · [set_draw_layer](#132-set_draw_layer)
+   [draw_text_utf8](#18-draw_text_utf8) · [draw_text_wide](#19-draw_text_wide) · [set_overlay_layer](#22-set_overlay_layer) · [overlay_state](#31-overlay_state) · [get_overlay_backend](#120-get_overlay_backend) · [set_overlay_layer_owned](#128-set_overlay_layer_owned) · [submit_draw_commands](#129-submit_draw_commands) · [draw_editor](#130-draw_editor) · [set_draw_layer](#132-set_draw_layer) · [measure_text](#133-measure_text) · [create_image](#134-create_image) · [destroy_image](#135-destroy_image)
 7. [Charts](#7-charts)
    [set_item_chart](#36-set_item_chart) · [push_chart_sample](#37-push_chart_sample)
 8. [Toasts](#8-toasts)
@@ -1978,11 +1980,6 @@ client.RemoveLayer("example_mod", "hud");
 
 See also: [Registering a layer](Overlays.md#registering-a-layer), [Lifetime](Overlays.md#lifetime), [Which backend draws my layer?](Overlays.md#which-backend-draws-my-layer).
 
-## 7. Charts
-
-Charts attach to a CRIMSON_CONTROL_LONG_TEXT row that is already registered. The host draws the chart in place of the row body and keeps the ring buffers, so a mod streams samples instead of rebuilding rows. On a host without these slots the row still shows its title and description text. See [Charts](Charts.md).
-
-
 ### 133. measure_text
 
 ```c
@@ -2001,6 +1998,81 @@ if (CRIMSON_API_HAS(*api, measure_text)) {
 ```
 
 The matching C++ overloads are Client::MeasureText for UTF-8 and wide text. See [text measurement](Fonts.md#measuring-text).
+
+### 134. create_image
+
+```c
+uint64_t (*create_image)(const uint8_t* pixels, uint32_t width, uint32_t height, uint32_t stride,
+                         uint32_t byte_count);
+```
+
+C++ wrapper: crimson::Client::CreateImage(pixels, width, height, stride, byte_count), which returns a crimson::ResidentImage; the ResidentImage constructor, Release() and destructor reach the same two slots.
+
+Purpose: Registers a resident image. The pixels are uploaded here and nowhere else; the returned identity is then drawn once per frame by a CRIMSON_DRAW_IMAGE command submitted through submit_draw_commands, and that command carries no pixels. CRIMSON_DRAW_BGRA instead re-sends the full pixel block on every submission, so artwork that is redrawn every frame, such as row materials, should be registered once here.
+
+Parameters: pixels points at premultiplied BGRA8 rows, width and height are non-zero, stride is at least width * 4, and byte_count covers every row (stride * height must fit within byte_count). The resident image atlas is a fixed 2048 by 4096 BGRA8 block (32 MiB) separate from the glyph atlas, so oversized or numerous registrations can fail.
+
+Returns: a non-zero image identity on success and 0 on failure (invalid arguments, a full atlas, or an older host without the slot). An older host exposes a null pointer, so the call cannot be made; crimson::Client::CreateImage then returns an invalid ResidentImage whose Id() is 0.
+
+Ownership: the host copies the pixels before returning, so the caller may free its buffer when the call returns. The identity stays valid across frames until destroy_image; register a given image once rather than every frame, keep the identity for the session and release it on unload.
+
+Example (C):
+
+```c
+static uint64_t RegisterBadge(const CrimsonModMenuApiV1* api, const uint8_t* pixels,
+                              uint32_t width, uint32_t height) {
+    if (!api || !pixels || !width || !height) return 0;
+    if (!CRIMSON_API_HAS(*api, create_image)) return 0;
+    return api->create_image(pixels, width, height, width * 4u, width * height * 4u);
+}
+```
+
+Example (C++):
+
+```cpp
+crimson::ResidentImage badge = client.CreateImage(pixels.data(), width, height, width * 4u, width * height * 4u);
+if (badge.Valid()) {
+    batch.Image({200, 400}, {360, 460}, badge);   // CRIMSON_DRAW_IMAGE: no pixels re-sent
+}
+```
+
+See also: [Images](Drawing-API.md#6-images), [submit_draw_commands](#129-submit_draw_commands), [destroy_image](#135-destroy_image).
+
+### 135. destroy_image
+
+```c
+void (*destroy_image)(uint64_t image_id);
+```
+
+C++ wrapper: crimson::ResidentImage::Release() and the crimson::ResidentImage destructor.
+
+Purpose: Releases a resident image registered by create_image and frees its space in the host's image atlas.
+
+Parameters: image_id, the identity returned by create_image. An unknown or already released identity is ignored, so releasing twice is safe.
+
+Returns: nothing. An older host without the slot exposes a null pointer and the call cannot be made; the C++ wrapper simply skips the release.
+
+Ownership: the identity is invalid once the call returns. A batch that still draws a released identity with CRIMSON_DRAW_IMAGE makes submit_draw_commands return 0, so stop drawing the image before releasing it.
+
+Example (C):
+
+```c
+static void ReleaseBadge(const CrimsonModMenuApiV1* api, uint64_t image_id) {
+    if (api && image_id && CRIMSON_API_HAS(*api, destroy_image)) api->destroy_image(image_id);
+}
+```
+
+Example (C++):
+
+```cpp
+badge.Release();   // optional: the destructor also releases, and a repeated Release is a no-op
+```
+
+See also: [Images](Drawing-API.md#6-images), [create_image](#134-create_image).
+
+## 7. Charts
+
+Charts attach to a CRIMSON_CONTROL_LONG_TEXT row that is already registered. The host draws the chart in place of the row body and keeps the ring buffers, so a mod streams samples instead of rebuilding rows. On a host without these slots the row still shows its title and description text. See [Charts](Charts.md).
 
 ### 36. set_item_chart
 

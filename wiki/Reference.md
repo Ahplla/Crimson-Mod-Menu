@@ -1,6 +1,6 @@
 # API Index
 
-On Windows x64, the current v1 table is 1072 bytes and contains api_version, struct_size, and 133 function slots. The original 200 byte prefix remains supported. [Versions](Versions.md#compatible-table-prefixes) lists the appended members and their size boundaries. Return values of int generally use 1 for success and 0 for an unsuccessful request. State queries, text sizes, handles, and bitmasks have the specific meanings listed here.
+On Windows x64, the current v1 table is 1088 bytes and contains api_version, struct_size, and 135 function slots. The original 200 byte prefix remains supported. [Versions](Versions.md#compatible-table-prefixes) lists the appended members and their size boundaries. Return values of int generally use 1 for success and 0 for an unsuccessful request. State queries, text sizes, handles, and bitmasks have the specific meanings listed here.
 
 ## Function table
 
@@ -136,11 +136,13 @@ On Windows x64, the current v1 table is 1072 bytes and contains api_version, str
 | draw_editor | uint32_t flags | CrimsonTextEditorHandle editor, float x, float y, float width, float height, const CrimsonTextEditorStyle* style | [Text](Text.md) |
 | get_font_info | int | CrimsonFontInfo* info | [Fonts](Fonts.md) |
 | set_draw_layer | int | const char* mod_id, const char* layer_id, const CrimsonDrawLayer* config | Adds or updates a command or native layer. Pass null to remove the layer. [Layers](Overlays.md#registering-a-layer) |
+| measure_text | int | const char* utf8, const wchar_t* wide, const CrimsonDrawTextParams* params, float max_width, float max_height, CrimsonTextMetrics* out | Measures text with host layout. [Text measurement](Fonts.md#measuring-text) |
+| create_image | uint64_t image_id | const uint8_t* pixels, uint32_t width, uint32_t height, uint32_t stride, uint32_t byte_count | Register a resident image; pixels upload once and the identity is drawn per frame with CRIMSON_DRAW_IMAGE. [Images](Drawing-API.md#6-images) |
+| destroy_image | void | uint64_t image_id | Release a resident image registered by create_image; an unknown or already released identity is ignored. [Images](Drawing-API.md#6-images) |
 
 Use CRIMSON_API_HAS to check an operation against the returned table size before calling it. [Versions](Versions.md) explains shorter version 1 tables and ownership.
 
 The Toast operations accept CrimsonToastStyle values CRIMSON_TOAST_SHORT (0), CRIMSON_TOAST_PANEL (1) and CRIMSON_TOAST_EVENT (2). EVENT follows the game's live event notification, with an optional gold title, an optional subtitle and a white body; Toasts carry no icon. All three styles share CrimsonToast, configurable display timing and the same function table. See [Toasts](Toasts.md) for placement, limits and lifecycle rules.
-| measure_text | int | const char* utf8, const wchar_t* wide, const CrimsonDrawTextParams* params, float max_width, float max_height, CrimsonTextMetrics* out | Measures text with host layout. [Text measurement](Fonts.md#measuring-text) |
 
 ## Entry points
 

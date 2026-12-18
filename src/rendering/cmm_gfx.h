@@ -303,7 +303,9 @@ public:
     // 当前不透明度：PushLayer(float) 压栈相乘、PopLayer 还原后的值，供对齐测试读取。
     // The active opacity: the value PushLayer(float) multiplies into and PopLayer restores, readable for parity tests.
     float GetOpacity() const noexcept { return opacity_; }
-    void SetAntialiasMode(bool aliased) noexcept { aliased_ = aliased; }
+    // 抗锯齿模式同时转发给 GPU 批次，使着色器按实例关闭解析抗锯齿。
+    // The antialias mode is also forwarded to the GPU batch so the shader disables analytical AA per instance.
+    void SetAntialiasMode(bool aliased) noexcept;
     bool GetAntialiasMode() const noexcept { return aliased_; }
     unsigned Width() const noexcept { return width_; }
     unsigned Height() const noexcept { return height_; }
@@ -351,11 +353,25 @@ public:
     // Polyline stroke: one segment instance per edge, a round join per interior vertex and a round cap at each end
     // of an open path; closed adds the closing edge.
     void DrawPath(const Point* points, unsigned count, Brush* brush, float stroke, bool closed);
+    // 网格填充：直通绘制目标自己的三角形发射器，让 CRIMSON_DRAW_MESH 在直通路线上也能绘制。
+    // 顶点位置先按当前变换落到设备空间、当前不透明度折进每个角的 alpha，之后走与实例批次同一条
+    // kind 8 发射（GpuDrawBatch::Mesh），两条路线外观一致。返回假表示发射失败（例如图集放不下纹理），
+    // 与实例批次路线 AddMesh 失败让整批返回 0 的口径一致。
+    // Mesh fill: the direct drawing target's own triangle emitter, letting CRIMSON_DRAW_MESH draw on the direct
+    // route too. Vertex positions are transformed into device space and the active opacity folds into every
+    // corner alpha, then the same kind 8 emission as the instance batch runs (GpuDrawBatch::Mesh), so both routes
+    // look identical. A false result means the emission failed (for example the atlas cannot hold the texture),
+    // matching the instance-batch route where an AddMesh failure returns 0 for the whole batch.
+    bool FillMesh(const CrimsonDrawCommand& command);
     // 提交公共绘制命令：已经按公共命令思考的宿主代码走同一条 Append，测试也能让两条路径共用一个批次。
     // 返回值是批次的接受标志，与 GpuDrawBatch::Append 一致。
     // Submit public draw commands: host code that already thinks in public commands takes the same Append, and a
     // test can drive both paths against one batch. The result is the batch's accepted flag, as Append returns it.
     bool Submit(const CrimsonDrawCommand* commands, unsigned count);
+    // Mod-callback submission: same Append as Submit, but the resident image provider is supplied
+    // by the caller (API LookupResidentImage) instead of being overwritten with the host provider.
+    bool SubmitWithProvider(const CrimsonDrawCommand* commands, unsigned count,
+                            rendering::GpuDrawBatch::ImageProvider provider, void* context);
     // 常驻图像提供者：公共命令 CRIMSON_DRAW_IMAGE 只携带身份，批次第一次遇到某个身份时来这里取像素。
     // 宿主在装好登记表之后调用一次即可，之后每帧的常驻图像命令不再传输像素。
     // Resident image provider: the public CRIMSON_DRAW_IMAGE command carries an identity only, and the batch asks

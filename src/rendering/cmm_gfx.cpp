@@ -140,7 +140,15 @@ void Surface::Attach(rendering::GpuDrawBatch* batch, rendering::FontStack* fonts
     ellipseClips_.clear();
     layers_.clear();
     opacity_ = 1.0f;
-    if (batch_) batch_->SetFonts(fonts);
+    if (batch_) {
+        batch_->SetFonts(fonts);
+        batch_->SetAliased(aliased_);
+    }
+}
+
+void Surface::SetAntialiasMode(bool aliased) noexcept {
+    aliased_ = aliased;
+    if (batch_) batch_->SetAliased(aliased);
 }
 
 void Surface::Detach() {
@@ -414,12 +422,66 @@ void Surface::DrawPath(const Point* points, unsigned count, Brush* brush, float 
     batch_->StrokePath(device.data(), count, Pack(Faded(*brush), opacity_), stroke, closed, clip);
 }
 
+// 网格填充：直通目标的三角形发射器。与 FillPath 同样的口径 —— 先变换后发射、不透明度折进颜色、
+// 裁剪取当前栈顶 —— 之后走与实例批次共用的 kind 8 发射，逐角颜色与逐角 uv 因此两条路线一致。
+// Mesh fill: the direct target's triangle emitter. Same contract as FillPath — transform first, emit second,
+// opacity folded into the colours, clip taken from the stack top — then the kind 8 emission shared with the
+// instance batch runs, so per-corner colours and uvs match on both routes.
+bool Surface::FillMesh(const CrimsonDrawCommand& command) {
+    // 没有挂批次时与 FillPath 等兄弟方法一样静默跳过，不算失败；数据本身不合法才返回假。
+    // With no batch attached this silently skips like the sibling FillPath and friends, which is not a failure;
+    // only invalid data returns false.
+    if (!batch_) return true;
+    if (!command.mesh_vertices || !command.mesh_indices || command.mesh_vertex_count < 3 ||
+        command.mesh_vertex_count > CRIMSON_DRAW_MAX_PATH_POINTS || !command.mesh_index_count ||
+        command.mesh_index_count % 3 || command.mesh_index_count > CRIMSON_DRAW_MAX_PATH_POINTS * 3u ||
+        !command.pixels || !command.pixel_width || !command.pixel_height ||
+        std::uint64_t(command.pixel_width) * 4u > command.stride ||
+        std::uint64_t(command.stride) * command.pixel_height > command.byte_count) return false;
+    for (std::uint32_t i = 0; i < command.mesh_index_count; ++i)
+        if (command.mesh_indices[i] >= command.mesh_vertex_count) return false;
+    const Rect* clip = Clips();
+    // 空裁剪与私有路径一样不发射，但不算失败：实例批次路线对空裁剪也是跳过命令、整批照常接受。
+    // An empty clip emits nothing, same as the private path, and is not a failure: the instance-batch route also
+    // skips the command under an empty clip and still accepts the batch.
+    if (clip && clip->Empty()) return true;
+    // 单位变换且不透明度为 1 时顶点数据可直接借用，录制的实例与实例批次路线逐字节相同。
+    // With an identity transform and full opacity the vertex data is borrowed as-is, so the recorded instances
+    // are byte-identical to the instance-batch route.
+    if (transform_.IsIdentity() && opacity_ >= 1.0f)
+        return batch_->Mesh(command.mesh_vertices, command.mesh_vertex_count, command.mesh_indices,
+                            command.mesh_index_count, command.pixels, command.pixel_width, command.pixel_height,
+                            command.stride, clip);
+    std::vector<CrimsonDrawMeshVertex> device(command.mesh_vertex_count);
+    for (std::uint32_t i = 0; i < command.mesh_vertex_count; ++i) {
+        const auto& vertex = command.mesh_vertices[i];
+        const Point point = transform_.Apply(vertex.x, vertex.y);
+        // 不透明度折进每个角的 alpha：与 Pack 对单色的折算同口径，旋转与缩放只改位置，uv 保持逐角插值。
+        // Opacity folds into every corner alpha, the same rule Pack applies to a single colour; rotation and
+        // scale only move positions, while uv keeps interpolating per corner.
+        const auto alpha = static_cast<std::uint8_t>(
+            std::clamp(std::lround(vertex.color.a * opacity_), 0L, 255L));
+        device[i] = CrimsonDrawMeshVertex{point.x, point.y,
+                                          CrimsonColorRGBA{vertex.color.r, vertex.color.g, vertex.color.b, alpha},
+                                          vertex.u, vertex.v};
+    }
+    return batch_->Mesh(device.data(), command.mesh_vertex_count, command.mesh_indices, command.mesh_index_count,
+                        command.pixels, command.pixel_width, command.pixel_height, command.stride, clip);
+}
+
 bool Surface::Submit(const CrimsonDrawCommand* commands, unsigned count) {
     if (!batch_ || !commands || !count) return false;
     // 每次提交前重申宿主自有位图的提供者：模组提交会在 API 入口换成另一份提供者，宿主路径不能依赖上一次的状态。
     // Re-assert the host bitmap provider before every submission: a mod submission swaps in a different provider at
     // the API entry, so the host path cannot rely on whatever provider was left behind.
     batch_->SetImageProvider(&HostImageProvider, nullptr);
+    return batch_->Append(commands, count);
+}
+
+bool Surface::SubmitWithProvider(const CrimsonDrawCommand* commands, unsigned count,
+                                 rendering::GpuDrawBatch::ImageProvider provider, void* context) {
+    if (!batch_ || !commands || !count) return false;
+    batch_->SetImageProvider(provider, context);
     return batch_->Append(commands, count);
 }
 

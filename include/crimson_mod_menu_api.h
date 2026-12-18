@@ -1898,11 +1898,14 @@ typedef enum CrimsonDrawKind {
     // 表面采样占位类型；当前宿主拒绝此命令，不支持命名离屏表面、背景采样或像素回读。
     // Reserved surface sampling kind; the current host rejects it and does not support named offscreen surfaces, backdrop sampling or pixel readback.
     CRIMSON_DRAW_SURFACE_REGION = 23,
-    // Mesh：带逐角 uv 与逐角颜色的三角网，只在实例批次里存在（也就是 GPU 那条路径）。直通绘制目标没有
-    // 三角发射器，含此类型的整批返回 0 —— 需要网格时在宿主上走实例批次，或改用 PATH_FILL 加位图。
-    // Mesh: a triangle mesh with per-corner uv and per-corner colour, expressible only in the instance batch (the GPU
-    // route). A direct drawing target has no triangle emitter, so a batch containing this kind returns 0; draw meshes
-    // through the instance batch, or use PATH_FILL plus a bitmap instead.
+    // Mesh：带逐角 uv 与逐角颜色的三角网，两条绘制路线都接受 —— 实例批次（GPU 路径）与直通绘制目标各有
+    // 三角形发射器，走同一条 kind 8 实例发射：直通目标把顶点按当前变换落到设备空间、把不透明度折进逐角
+    // alpha、裁剪取当前裁剪栈，因此同一条命令在两条路线上外观一致。仅当纹理在宿主图集里放不下时整批返回 0。
+    // Mesh: a triangle mesh with per-corner uv and per-corner colour, accepted on both drawing routes — the
+    // instance batch (the GPU route) and the direct drawing target each have a triangle emitter feeding the same
+    // kind 8 instance emission. The direct target transforms vertices into device space, folds opacity into the
+    // per-corner alphas and clips to the active clip stack, so one command looks identical on both routes. The
+    // batch returns 0 only when the texture cannot fit in the host atlas.
     // 顶点与索引只在同步提交期间借用；每角 uv 由实例的 uv 基址编码，一个三角形一个 u。
     // Vertices and indices are borrowed during synchronous submission only; per-corner uv is encoded in the
     // instance's uv basis, one triangle at a time.

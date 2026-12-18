@@ -12,6 +12,10 @@ crimson::Setting<bool> g_enabled{true};
 crimson::Setting<float> g_damage_scale{1.5f};
 crimson::Setting<int> g_mode{0};
 crimson::Setting<std::string> g_toggle_key{"F8"};
+// 颜色设置保持 sRGB；HDR10 下宿主在线性空间合成菜单，模组无需自行处理传递函数。
+// Color settings stay in sRGB; under HDR10 the host composites the menu in linear space,
+// so mods must not apply their own gamma or transfer-function handling.
+crimson::Setting<CrimsonColorRGBA> g_accent_color{CrimsonColorRGBA{255, 200, 80, 255}};
 
 // 声明高层模组对象与加载器锁安全启动器。
 // Declare the high-level mod object and the loader-lock-safe bootstrapper.
@@ -55,8 +59,12 @@ void RunStarterMod(const std::atomic<bool>& stop_requested) {
             .Localized("zho-cn", "启用功能", "主开关，关闭时暂停模组效果。")
             .Description("Master switch for the example feature.")
             .Tooltip("Toggle the mod effect immediately.")
-            .Radial()
+            // 在轮盘上呈现为 ON/OFF 开关；状态在菜单外改变时（如热键）需手动同步。
+            // Presented as an ON/OFF toggle on the radial wheel; sync manually when the
+            // state changes outside menu input (e.g. the hotkey below).
+            .RadialToggle("OFF", "ON")
             .OnBoolChange([](bool on) {
+                g_app.UpdateRadialToggle("General", "Enabled", on);
                 g_app.LogInfo(on ? "Feature enabled" : "Feature disabled", "settings");
             });
 
@@ -70,11 +78,22 @@ void RunStarterMod(const std::atomic<bool>& stop_requested) {
     main_sec.Keybind("ToggleKey", "Quick toggle key", g_toggle_key)
             .Localized("zho-cn", "快捷切换热键", "游戏内快速切换功能开关。")
             .Hotkey("quick_toggle", [](const CrimsonHotkeyEvent& e) {
-                (void)e;{
-                    const bool next = !g_enabled.Get();
-                    g_app.SetBool("General", "Enabled", next);
-                    g_app.Toast(next ? "Starter feature ON" : "Starter feature OFF", "Starter Example Mod");
-                }
+                (void)e;
+                const bool next = !g_enabled.Get();
+                g_app.SetBool("General", "Enabled", next);
+                // SetBool 不触发 on_change，菜单外的状态改变要显式同步轮盘指示。
+                // SetBool does not fire on_change, so sync the wheel indicator explicitly.
+                g_app.UpdateRadialToggle("General", "Enabled", next);
+                g_app.Toast(next ? "Starter feature ON" : "Starter feature OFF", "Starter Example Mod");
+            });
+
+    // 颜色控件演示：绑定线程安全的 Setting<CrimsonColorRGBA>，HDR 合成由宿主负责。
+    // Color control demo: bound to a thread-safe Setting<CrimsonColorRGBA>; the host handles HDR compositing.
+    main_sec.Color("AccentColor", "Accent color", g_accent_color)
+            .Localized("zho-cn", "强调色", "演示颜色控件与 HDR 合成。")
+            .OnColorChange([](CrimsonColorRGBA c) {
+                (void)c;
+                g_app.LogInfo("Accent color changed", "settings");
             });
 
     main_sec.Button("ConfirmDemo", "Reset to recommended", "Apply", [] {

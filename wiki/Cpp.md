@@ -24,7 +24,7 @@ The C++ SDK includes drawing batches, reusable images and effects. See [drawing 
 | --- | --- | --- |
 | Thread-safe setting storage | Mod manages std::atomic or std::mutex manually | crimson::Setting<T> uses atomics for scalars and mutex snapshots for strings & colors |
 | Descriptor & string lifetimes | Mod maintains thread_local arrays and string pools | Managed automatically inside App query callbacks |
-| Unload & callback races | Mod implements its own barrier and worker join | App::Stop() rejects new entries and drains in-flight callbacks; ModRunner retains module reference count |
+| Unload & callback races | Mod implements its own barrier and worker join | App::TryStop() drains in-flight callbacks and reports whether unload is safe, so a loader unloads only after a successful stop; ModRunner retains a module reference |
 | DllMain loader lock | Mod spawns threads and tracks cancellation manually | ModRunner::Attach & ModRunner::Detach handle Win32 thread creation, cancellation, and FreeLibraryAndExitThread |
 | C++ exceptions at C ABI boundary | Mod wraps each callback manually | App catches all exceptions inside every callback and records diagnostics via HasCallbackError() |
 | Persistence & discard snapshots | Mod restores values via GetStoredValue and handles SetDiscardCallback | EnablePersistence() restores all settings on Start() and restores saved snapshots automatically on discard |

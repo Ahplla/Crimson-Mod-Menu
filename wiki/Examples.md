@@ -24,7 +24,7 @@ The menu handles presentation, persistence, rotated logs, and hook chaining. The
 
 ## Recommended starter: three integration styles side by side
 
-crimson::App, crimson::Setting, and crimson::ModRunner are recommended for new C++ mods because they encapsulate thread-safe value access, host persistence, rotated logging, callback exception isolation, callback draining on Stop, and loader-lock-safe worker management automatically. Legacy 1.1.0 C++ and C starters remain fully supported. Existing C++ and C settings integrations can continue using the same registration calls. For drawing, use [command batches](Overlays.md#submitting-commands) and [independent chart panels](Charts.md).
+crimson::App, crimson::Setting, and crimson::ModRunner are recommended for new C++ mods because they encapsulate thread-safe value access, host persistence, rotated logging, callback exception isolation, callback draining on Stop, and loader-lock-safe worker management automatically. The starter keeps a module reference while registered and exports a shutdown function that the loader calls on its control thread outside the loader lock; the DLL unloads only after that call reports a successful TryStop (see [Safety](Safety.md#loader-callbacks--shutdown-coordination)). Legacy 1.1.0 C++ and C starters remain fully supported. Existing C++ and C settings integrations can continue using the same registration calls. For drawing, use [command batches](Overlays.md#submitting-commands) and [independent chart panels](Charts.md).
 
 For focused examples per control or feature, see [Controls](Controls.md), [Settings](Settings.md), [Bindings](Bindings.md), [Hotkey Listeners](Hotkeys.md), [Dialogs](Dialogs.md), [Toasts](Toasts.md), [Charts](Charts.md), [Overlays](Overlays.md), and [Pages](Pages.md).
 
@@ -42,6 +42,8 @@ crimson::Setting<bool> g_enabled{true};
 crimson::Setting<float> g_scale{1.5f};
 crimson::App g_app("managed_starter", "Managed Starter", "1.0.0", "Example Author");
 crimson::ModRunner g_runner;
+std::atomic<bool> g_startupDone{false};
+std::atomic<HMODULE> g_registrationRef{nullptr};
 
 using TickFn = void(*)(void*, float);
 TickFn g_orig_tick = nullptr;
@@ -54,6 +56,11 @@ void DetourTick(void* self, float dt) {
 }
 
 void RunStarter(const std::atomic<bool>& stop_requested) {
+    struct FinishStartup {
+        ~FinishStartup() { g_startupDone.store(true, std::memory_order_release); }
+    } finish;
+    if (stop_requested.load(std::memory_order_acquire)) return;
+
     g_app.Description("Managed starter mod using crimson::App.")
          .LocalizedInfo("zho-cn", "Managed Starter Mod (ZH-CN)", "Uses crimson::App for automatic registration and persistence.")
          .EnableLogging(5, CRIMSON_LOG_INFO)
@@ -68,7 +75,16 @@ void RunStarter(const std::atomic<bool>& stop_requested) {
        });
     sec.Slider("Scale", "Scale", g_scale, 0.25f, 5.0f, 0.25f, "%.2fx");
 
-    if (!g_app.RequireAndStart(crimson::v1::kHostWaitDefault, &stop_requested)) return;
+    // ModRunner holds the DLL only until this worker exits. Keep another reference
+    // while the host can call back, even if a loader drops its reference early.
+    HMODULE held = nullptr;
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                            reinterpret_cast<LPCWSTR>(&g_app), &held)) return;
+    g_registrationRef.store(held);
+    if (!g_app.RequireAndStart(crimson::v1::kHostWaitDefault, &stop_requested)) {
+        FreeLibrary(g_registrationRef.exchange(nullptr));
+        return;
+    }
 
     g_app.ScanAndHook("48 89 5C 24 ?? 57 48 83 EC 20", &DetourTick, &g_orig_tick, "starter_tick");
     g_app.LogInfo("ManagedStarter ready", "lifecycle");
@@ -76,13 +92,23 @@ void RunStarter(const std::atomic<bool>& stop_requested) {
 
 } // namespace
 
-BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID reserved) {
-    if (reason == DLL_PROCESS_ATTACH) {
-        g_runner.Attach(module, &RunStarter);
-    } else if (reason == DLL_PROCESS_DETACH) {
-        g_runner.Detach(reserved);
-        if (reserved == nullptr) g_app.Stop();
+// The loader calls this on its control thread, outside callbacks and the loader lock, while it
+// still owns a module reference. On FALSE, keep the DLL loaded and retry later.
+extern "C" __declspec(dllexport) BOOL ManagedStarter_Shutdown() noexcept {
+    g_runner.Detach(nullptr);
+    if (!g_startupDone.load(std::memory_order_acquire)) return FALSE;
+    try {
+        if (!g_app.TryStop()) return FALSE;
+        if (HMODULE held = g_registrationRef.exchange(nullptr)) FreeLibrary(held);
+        return TRUE;
+    } catch (...) {
+        return FALSE;
     }
+}
+
+BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID reserved) {
+    if (reason == DLL_PROCESS_ATTACH) return g_runner.Attach(module, &RunStarter) ? TRUE : FALSE;
+    if (reason == DLL_PROCESS_DETACH) g_runner.Detach(reserved);
     return TRUE;
 }
 ```

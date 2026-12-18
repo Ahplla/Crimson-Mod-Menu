@@ -8,6 +8,7 @@
 #include <d3d12.h>
 #include <wrl/client.h>
 #include <cstdint>
+#include <string>
 #include <vector>
 #include <unordered_map>
 
@@ -18,8 +19,8 @@ namespace cmm::rendering {
 struct FilterConstants {
     float dst[4];        // xy 目标区域左上角像素，zw 目标区域宽高
     float src[4];        // xy 源区域左上角像素，zw 源区域宽高
-    float params[4];     // x 模式，y 采样步数，z sigma，w 保留
-    float dir[4];        // xy 采样方向，zw 保留
+    float params[4];     // x 模式，y 采样步数，z sigma，w 矩阵混合比（模式 2）或噪点强度（模式 3）
+    float dir[4];        // xy 采样方向，z 噪点种子（模式 3），w 保留
     float tint[4];       // 投影颜色，直通 alpha
     float size[4];       // xy 源纹理尺寸，zw 目标纹理尺寸
     float offset[4];     // xy 投影偏移像素，zw 保留
@@ -29,7 +30,7 @@ static_assert(sizeof(FilterConstants) == 12 * 16, "filter constants must match t
 
 // 滤镜模式：与滤镜着色器的分支一一对应。
 // Filter modes, one to one with the filter shader's branches.
-enum class FilterMode : std::uint32_t { Blur = 0, Shadow = 1, Grade = 2 };
+enum class FilterMode : std::uint32_t { Blur = 0, Shadow = 1, Grade = 2, Noise = 3 };
 
 // 混合模式：作为绘制参数随实例携带，落在实例参数块里唯一空闲的第四个 float，
 // 因此实例布局不变。模式在录制期随实例分组，提交时每种连续模式一次绘制调用。
@@ -137,6 +138,25 @@ public:
         // The filter declaration itself was malformed (struct_size out of range or edge outside
         // CrimsonBlurEdge): the recorder reports a distinct reason.
         bool filtersMalformed = false;
+        // ---- 命名离屏表面字段（kind 21/22/23）----
+        // Named offscreen surface fields (kinds 21/22/23). These stay zero for layer operations.
+        // 表面名称："@aux"、"@aux2" 或只读的 "@background"；空串表示未指定。
+        // Surface name: "@aux", "@aux2" or the read-only "@background"; empty means unspecified.
+        std::string surfaceName;
+        // OFFSCREEN_BEGIN 时按 color 清屏（CRIMSON_PAINT_CLEAR）。
+        // Clear the surface to clearColor on OFFSCREEN_BEGIN (CRIMSON_PAINT_CLEAR).
+        bool clearSurface = false;
+        CrimsonColorRGBA clearColor{};
+        // SURFACE_REGION 的采样源矩形（像素坐标）；全零表示整张表面。
+        // SURFACE_REGION sampling source rect in pixels; all zero takes the whole surface.
+        Rect surfaceSource{};
+        // SURFACE_REGION 绕目标中心的逆旋转角，弧度。
+        // SURFACE_REGION counter-rotation about the destination centre, in radians.
+        float surfaceRotation = 0.0f;
+        // SURFACE_REGION 的乘算色与不透明度。
+        // SURFACE_REGION multiply tint and opacity.
+        CrimsonColorRGBA surfaceTint{};
+        float surfaceOpacity = 1.0f;
     };
 
     void Begin(NativeFont* font);
@@ -146,6 +166,11 @@ public:
     // until it changes again.
     void SetBlendMode(BlendMode mode) noexcept { blend_ = mode; }
     BlendMode CurrentBlendMode() const noexcept { return blend_; }
+    // 当前抗锯齿模式：为真时此后发射的每个实例把标记写进 gradientEnabled 的最高位，着色器据此关闭解析抗锯齿。
+    // Current antialias mode: when true, every instance emitted afterwards carries the flag in the top bit of
+    // gradientEnabled, and the shader disables analytical antialiasing for hard edges.
+    void SetAliased(bool aliased) noexcept { aliased_ = aliased; }
+    bool CurrentAliased() const noexcept { return aliased_; }
     // 当前变换：公共状态命令 CRIMSON_DRAW_STATE_TRANSFORM 的落点。压栈时用「子变换 * 当前变换」复合，
     // 与绘制目标的 SetTransform 顺序一致：子变换先作用于几何，外层变换后作用。
     // The active transform, where the public CRIMSON_DRAW_STATE_TRANSFORM state lands. A push composes it as
@@ -204,6 +229,19 @@ public:
     // 零面积三角形直接跳过（它本来也画不出像素），非有限坐标则让整批失败。
     // A zero-area triangle is skipped because it could not cover a pixel anyway; non-finite input fails the batch.
     bool Triangle(const Point& p0, const Point& p1, const Point& p2, CrimsonColorRGBA color, const Rect* clip);
+    // 网格三角形发射器：实例批次路线（AddMesh）与直通绘制目标（Surface::FillMesh）共用同一条发射。
+    // 纹理分配进主图集，每个三角形录成一个 kind 8 实例 —— 逐角颜色落在 color/color1/color2，
+    // 逐角图集 uv 落在 meshUv0/1/2，因此两条路线的外观逐像素一致。
+    // Mesh triangle emitter shared by the instance-batch route (AddMesh) and the direct drawing target
+    // (Surface::FillMesh): the texture is allocated in the main atlas and each triangle records one kind 8
+    // instance, with per-corner colours in color/color1/color2 and per-corner atlas uvs in meshUv0/1/2, so both
+    // routes look pixel-identical.
+    // 顶点位置必须已经是设备空间，调用方已把不透明度折进逐角 alpha；clip 是显式裁剪矩形，空指针表示不裁剪。
+    // Positions must already be in device space with any opacity folded into the corner alphas by the caller;
+    // clip is the explicit clip rectangle, null meaning no clip.
+    bool Mesh(const CrimsonDrawMeshVertex* vertices, std::uint32_t vertexCount, const std::uint32_t* indices,
+              std::uint32_t indexCount, const std::uint8_t* pixels, unsigned pixelWidth, unsigned pixelHeight,
+              unsigned stride, const Rect* clip);
     // 填充路径：耳切三角化后逐三角形发射，自相交输入退化为扇形三角化而不是丢弃。
     // Fill path: ear-clip triangulation emitted as triangles; a self-intersecting input degrades to a fan
     // triangulation instead of being dropped.
@@ -336,6 +374,10 @@ private:
     // 当前混合模式，随每个实例写进 params[3]。
     // The current blend mode, written into params[3] of every instance.
     BlendMode blend_ = BlendMode::Normal;
+    // 当前抗锯齿模式，随每个实例写进 gradientEnabled 的最高位（bit 31）；bit 0 保持渐变开关语义不变。
+    // The current antialias mode, written into the top bit (bit 31) of gradientEnabled on every instance;
+    // bit 0 keeps its gradient-enabled meaning unchanged.
+    bool aliased_ = false;
     // 当前变换与当前不透明度，每帧 Begin() 复位为恒等与 1；状态栈用于 STATE_POP 还原。
     // The active transform and opacity, reset to identity and 1 by Begin() every frame; the state stack is what
     // STATE_POP restores from.

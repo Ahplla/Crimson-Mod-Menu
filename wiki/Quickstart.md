@@ -30,7 +30,7 @@ The C++ SDK includes drawing batches, reusable images and effects. See [drawing 
 
 ## 1. Connect, configure services, and register
 
-Wait until CrimsonModMenu.asi is loaded outside DllMain. Never sleep or block inside DllMain because the Windows loader lock prevents other plugins from loading.
+Wait until CrimsonModMenu.asi is loaded outside DllMain. Never sleep or block inside DllMain because the Windows loader lock prevents other plugins from loading. Stop just as carefully: never call Stop inside DllMain either. Expose a shutdown export that the loader calls on its control thread outside the loader lock, and unload only after it reports a successful TryStop; a FALSE result means keep the DLL loaded and retry later. See [Safety](Safety.md#loader-callbacks--shutdown-coordination).
 
 <!-- sdk-tabs:start -->
 
@@ -47,8 +47,15 @@ crimson::Setting<float> g_multiplier{1.5f};
 // App owns Client, Mod, descriptor lifetimes, exception guards, and callback draining.
 crimson::App g_app("example_mod", "Example Mod", "1.0.0", "Your Name");
 crimson::ModRunner g_runner;
+std::atomic<bool> g_startupDone{false};
+std::atomic<HMODULE> g_registrationRef{nullptr};
 
 void StartModWorker(const std::atomic<bool>& stop_requested) {
+    struct FinishStartup {
+        ~FinishStartup() { g_startupDone.store(true, std::memory_order_release); }
+    } finish;
+    if (stop_requested.load(std::memory_order_acquire)) return;
+
     // Enable host-managed log rotation and automatic INI persistence before Start.
     g_app.Description("Example mod powered by the Latest C++ SDK.")
          .EnableLogging(5, CRIMSON_LOG_INFO)
@@ -64,17 +71,35 @@ void StartModWorker(const std::atomic<bool>& stop_requested) {
     sec.Slider("Multiplier", "Effect scale", g_multiplier, 0.25f, 5.0f, 0.25f, "%.2fx");
 
     // Waits for CrimsonModMenu.asi outside DllMain, prompts if missing, restores saved INI, and registers.
-    if (!g_app.RequireAndStart(crimson::v1::kHostWaitDefault, &stop_requested)) return;
+    // ModRunner holds the DLL only until this worker exits, so keep another reference while registered.
+    HMODULE held = nullptr;
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                            reinterpret_cast<LPCWSTR>(&g_app), &held)) return;
+    g_registrationRef.store(held);
+    if (!g_app.RequireAndStart(crimson::v1::kHostWaitDefault, &stop_requested)) {
+        FreeLibrary(g_registrationRef.exchange(nullptr));
+        return;
+    }
     g_app.LogInfo("Example Mod started", "lifecycle");
 }
 
-BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID reserved) {
-    if (reason == DLL_PROCESS_ATTACH) {
-        g_runner.Attach(module, &StartModWorker);
-    } else if (reason == DLL_PROCESS_DETACH) {
-        g_runner.Detach(reserved);
-        if (reserved == nullptr) g_app.Stop();
+// The loader calls this on its control thread, outside callbacks and the loader lock, while it
+// still owns a module reference. On FALSE, keep the DLL loaded and retry later.
+extern "C" __declspec(dllexport) BOOL ExampleMod_Shutdown() noexcept {
+    g_runner.Detach(nullptr);
+    if (!g_startupDone.load(std::memory_order_acquire)) return FALSE;
+    try {
+        if (!g_app.TryStop()) return FALSE;
+        if (HMODULE held = g_registrationRef.exchange(nullptr)) FreeLibrary(held);
+        return TRUE;
+    } catch (...) {
+        return FALSE;
     }
+}
+
+BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID reserved) {
+    if (reason == DLL_PROCESS_ATTACH) return g_runner.Attach(module, &StartModWorker) ? TRUE : FALSE;
+    if (reason == DLL_PROCESS_DETACH) g_runner.Detach(reserved);
     return TRUE;
 }
 ```
@@ -348,4 +373,4 @@ void InstallGameplayHookC(void) {
 
 1. Open the menu in game with F5 or LB + View, select your mod, change a setting, save, and restart the game. Confirm host persistence restores the saved value and your rotated log file appears in CrimsonModMenu\<mod_id>.
 2. Toggle your mod off in the mod list and verify that hooks flagged with CRIMSON_HOOK_AUTO_DISABLE_WITH_MOD pause cleanly.
-3. On unload, stop new host work and unregister. With crimson::App, calling g_app.Stop() automatically drains in-flight callbacks, unregisters the mod, removes managed hooks and hotkeys, and flushes managed logs.
+3. On unload, stop new host work and unregister outside the loader lock. With crimson::App, calling g_app.TryStop() drains in-flight callbacks, unregisters the mod, removes managed hooks and hotkeys, and flushes managed logs, and it reports whether unloading is safe; a failed stop leaves state ready for retry. Expose a shutdown export that the loader calls on its control thread and unload the DLL only after it returns TRUE, as in the starter above.
