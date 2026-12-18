@@ -497,20 +497,20 @@ int TestGameFrameDeclaration() {
     counters = ReadGameFrameCounters();
     API_EXPECT(counters.refusals == 4 && counters.logEntries == 1 && counters.loggedFlag);
 
-    // Present 后端：宿主仍未把交换链拷贝接到图层采样器，因此两条路线今天同样拒绝；
-    // 采样器接通后，这里应改为成功并且计数归零，这也是该用例唯一需要改动的地方。
-    // Present backend: the host still has no swap-chain copy wired to the layer sampler, so both routes
-    // refuse today. Once the sampler is connected this case becomes a success with the counters left at
-    // zero, and that is the only edit this case needs.
+    // Present 后端：交换链拷贝已接入图层采样器，声明游戏画面的图层注册与批量提交都应成功，计数归零。
+    // Present backend: the swap-chain copy is wired into the layer sampler now, so both routes accept a layer
+    // that declares the game frame and the counters stay at zero.
     cmm::api::gameFrameBackendOverride.store(CRIMSON_OVERLAY_BACKEND_PRESENT);
     ResetGameFrameCounters();
-    API_EXPECT(api.set_draw_layer("game_frame_probe", "declared", &draw) == 0);
+    API_EXPECT(api.set_draw_layer("game_frame_probe", "declared", &draw) == 1);
     counters = ReadGameFrameCounters();
-    API_EXPECT(counters.refusals == 1 && counters.logEntries == 1 && counters.loggedFlag);
+    API_EXPECT(counters.refusals == 0 && counters.logEntries == 0 && !counters.loggedFlag);
     {
         const cmm::api::GpuDrawScope scope(sink);
-        API_EXPECT(api.submit_draw_commands(commands, 2) == 0);
-        API_EXPECT(appended == 0);
+        API_EXPECT(api.submit_draw_commands(commands, 2) != 0);
+        API_EXPECT(appended == 2);
+        counters = ReadGameFrameCounters();
+        API_EXPECT(counters.refusals == 0 && counters.logEntries == 0);
     }
 
     // 后端未选定时与缺少画面等价：UNKNOWN 也不能通过。

@@ -61,10 +61,30 @@ void ResetStateLogs() {
 
 namespace {
 
-// 交换链拷贝尚未接入图层采样器，因此当前没有任何后端能提供可供模组使用的游戏帧纹理。
-// The swap-chain copy is not connected to a layer sampler yet, so no backend currently exposes a game-frame texture to mods.
-bool HostOffersGameFrame() {
-    const auto backend = cmm::Overlay::Instance().GetOverlayBackend();
+// 游戏帧能力分两档：图层底图（include_game_frame）在 Present 后端已经接通——被钩住的呈现路径握着游戏
+// 交换链，绘制前能把整帧拷进宿主自有纹理，图层渲染时铺进层目标；命名表面采样（"@background"）还没有
+// 后端把副本接进表面采样器，仍然整批拒绝，调用方必须改用自己的兜底内容。
+// Game-frame capability comes in two tiers: layer backdrops (include_game_frame) are connected on the Present
+// backend — the hooked present path owns the game swap chain and copies a whole frame into a host-owned texture
+// before drawing, which the layer renderer seeds into layer targets; named-surface sampling ("@background") has
+// no backend wiring the copy into a surface sampler yet, so such batches are still refused and the caller must
+// use its own fallback.
+enum class GameFrameCapability { LayerBackdrop, SurfaceSampling };
+
+bool HostOffersGameFrame(GameFrameCapability capability) {
+    auto backend = cmm::Overlay::Instance().GetOverlayBackend();
+#ifdef CMM_UNIT_TESTS
+    // 单元测试注入后端：测试进程里呈现路径从未真正绑定，用注入值代替真实后端做能力判断。
+    // Unit tests inject the backend: the present path is never really bound in the test process, so the
+    // injected value replaces the real backend for the capability decision.
+    const int injected = cmm::api::gameFrameBackendOverride.load(std::memory_order_relaxed);
+    if (injected >= 0) backend = static_cast<CrimsonOverlayBackend>(injected);
+#endif
+    // 只有 Present 后端握着游戏交换链，谈得上在绘制前拷一帧下来；其余后端没有可读副本。
+    // Only the Present backend owns the game swap chain, so only there can a frame be copied before drawing;
+    // the other backends have no readable copy.
+    if (capability == GameFrameCapability::LayerBackdrop && cmm::hook::SupportsGameFrameCapture(backend))
+        return true;
 #ifdef CMM_UNIT_TESTS
     cmm::api::gameFrameRefusals.fetch_add(1, std::memory_order_relaxed);
 #endif
@@ -612,9 +632,11 @@ bool ValidLayerBegin(const CrimsonDrawCommand& c) {
     // draws unfiltered with one logged line, so both routes decide the same way on the same commands instead of the
     // public submission route losing the whole batch while the recording route draws on.
     // 游戏画面：与注册路线共用同一个判断，因此计数与那一条日志在两条路径上都成立，不会有一条悄悄返回。
+    // Present 后端已接通图层底图，这里放行；其余后端仍然整批拒绝。
     // Game frame: the same helper the registration route uses, so the refusal counter and the single log line hold
-    // on both routes instead of one of them returning silently.
-    if (layer->include_game_frame && !HostOffersGameFrame()) return false;
+    // on both routes instead of one of them returning silently. The Present backend now offers layer backdrops,
+    // so this passes there; other backends still refuse the whole batch.
+    if (layer->include_game_frame && !HostOffersGameFrame(GameFrameCapability::LayerBackdrop)) return false;
     // 滤镜：D3D11 与 D3D12 都实现了图层滤镜（模糊、投影、色彩矩阵、着色与噪点），因此这里不拒绝整批；
     // 取不到滤镜能力的绘制目标按不带滤镜绘制并只记录一次。
     // Filters: both D3D11 and D3D12 implement the layer filters (blur, shadow, colour matrix, tint and noise), so
@@ -1020,12 +1042,15 @@ int SubmitDrawCommands(const CrimsonDrawCommand* commands, uint32_t count) {
             if (!c.paint || !CRIMSON_PAINT_HAS(c.paint, surface)) return 0;
             const char* name = c.paint->surface;
             if (name && std::strcmp(name, "@background") == 0) {
-                // 只读的 "@background" 采样游戏帧，与 include_game_frame 共用同一条能力检查：当前没有后端
-                // 提供游戏帧拷贝，因此整批返回 0 并只记录一次，调用方必须改用自己的兜底内容。
-                // The read-only "@background" samples the game frame and takes the same capability check as
-                // include_game_frame: no backend offers a game-frame copy yet, so the whole batch returns 0
-                // with one logged line and the caller must use its own fallback.
-                if (!HostOffersGameFrame()) return 0;
+                // 只读的 "@background" 采样游戏帧。图层底图（include_game_frame）已在 Present 后端接通，
+                // 但表面采样还没有后端把副本接进采样器：实例批次对该名称仍然整条拒绝，这里保持同一口径
+                // 拒绝整批并只记录一次，避免校验放行后在 Append 才拒绝而污染整帧批次。
+                // The read-only "@background" samples the game frame. Layer backdrops (include_game_frame) are
+                // connected on the Present backend now, but no backend wires the copy into a surface sampler yet:
+                // the instance batch still refuses that name outright, so this route keeps refusing the whole
+                // batch with one logged line — letting validation pass only to be refused at Append would poison
+                // the whole frame's batch.
+                if (!HostOffersGameFrame(GameFrameCapability::SurfaceSampling)) return 0;
             } else if (!ValidWritableSurfaceName(name)) {
                 return 0;
             }
@@ -1166,10 +1191,16 @@ int SubmitDrawCommands(const CrimsonDrawCommand* commands, uint32_t count) {
             // filter support draws the layer unfiltered, so content is never skipped and the batch is never refused
             // over filters. The layer owns its bounds, so no extra clip is pushed here — that would crop the shadow
             // and blur outside them.
-            // 游戏画面在验证阶段就被拦下（与注册路线同一个判断），因此这里没有第二种能力缺口。
-            // The game frame is refused during validation (the same check the registration route uses), so no second
-            // capability gap reaches this point.
-            if (layer.filter_count && layer.filters) {
+            // 声明游戏帧底图的图层也必须走离屏图层形状：底图只有铺进层目标才谈得上采样，裁剪加不透明度的旧
+            // 形状没有离屏目标，声明会被静默丢掉。验证阶段已按后端能力放行或拒绝（与注册路线同一个判断），
+            // 这里把声明原样交给绘制目标，取不到副本时由记录器按既有降级口径处理。
+            // A layer declaring the game-frame backdrop must also take the offscreen layer shape: a backdrop only
+            // exists once seeded into a layer target, and the old clip-plus-opacity shape has no offscreen target,
+            // which would silently drop the declaration. Validation already passed or refused it by backend
+            // capability (the same check the registration route uses); here the declaration goes to the drawing
+            // target as-is, and the recorder degrades under the existing rule when no copy is available.
+            const bool wantsGameFrame = layer.include_game_frame != 0;
+            if ((layer.filter_count && layer.filters) || wantsGameFrame) {
                 // paint.flags 位 1 要求后端无法执行滤镜时跳过该层；没有这一位就按不带滤镜绘制。
                 // Bit 1 of paint.flags asks the backend to skip the layer when it cannot run the filters; without
                 // that bit the layer is drawn unfiltered.
@@ -1177,7 +1208,8 @@ int SubmitDrawCommands(const CrimsonDrawCommand* commands, uint32_t count) {
                                   (c.paint->flags & CRIMSON_PAINT_LAYER_SKIP_FALLBACK);
                 target->PushLayer(bounds, opacity, layer.filters, layer.filter_count,
                                   skip ? cmm::gfx::Surface::LayerFallback::Skip
-                                       : cmm::gfx::Surface::LayerFallback::DrawUnfiltered);
+                                       : cmm::gfx::Surface::LayerFallback::DrawUnfiltered,
+                                  wantsGameFrame);
                 StatePush(ModDrawState::Kind::FilteredLayer);
             } else {
                 target->PushAxisAlignedClip(bounds);
@@ -1697,10 +1729,12 @@ const CrimsonModMenuApiV1 kApiV1 = {
             if (content && !config->present && !layer.on_render) return 0;
             if (!content && (config->present || config->lifetime)) return 0;
             // 图层自己声明需要游戏画面时，后端给不出就拒绝注册，调用方据此走回退；
-            // 拒绝发生在保留生命周期引用之前。
+            // 拒绝发生在保留生命周期引用之前。Present 后端已能提供图层底图，这里放行。
             // A layer that declares the game frame is refused when this backend cannot supply one, so the
-            // caller takes its fallback; the refusal happens before any lifetime reference is retained.
-            if ((layer.fields & CRIMSON_OVERLAY_GAME_FRAME) && !HostOffersGameFrame()) return 0;
+            // caller takes its fallback; the refusal happens before any lifetime reference is retained. The
+            // Present backend can supply layer backdrops now, so this passes there.
+            if ((layer.fields & CRIMSON_OVERLAY_GAME_FRAME) &&
+                !HostOffersGameFrame(GameFrameCapability::LayerBackdrop)) return 0;
             std::shared_ptr<void> data;
             if (config->lifetime) {
                 data = RetainCallbackData(layer.user_data, config->lifetime);

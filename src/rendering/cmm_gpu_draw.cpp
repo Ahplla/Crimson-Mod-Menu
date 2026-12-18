@@ -845,6 +845,7 @@ void GpuDrawBatch::Begin(NativeFont* font) {
     imageY_ = AtlasHeight;
     glyphRows_ = 0;
     acceptedAll_ = true;
+    gameFrameRequested_ = false;
     // 每帧从空裁剪栈开始；页面在帧内向内压入并在结束前弹出。
     // Every frame starts with an empty clip stack; a page pushes within the frame and pops before it ends.
     clipStates_.clear();
@@ -1785,6 +1786,10 @@ bool GpuDrawBatch::Append(const CrimsonDrawCommand* commands, std::uint32_t coun
             }
             clipStates_.push_back(ClipState{layerBounds});
             stateStack_.push_back(StateEntry{});
+            // 图层声明游戏帧底图：缓存进批次，Present 后端每帧读取一次作为下一帧的拷贝需求声明。
+            // A layer declaring the game-frame backdrop: cached into the batch, read once per frame by the
+            // Present backend as the next frame's copy-demand declaration.
+            if (effect.include_game_frame) gameFrameRequested_ = true;
             continue;
         }
         if (c.kind == CRIMSON_DRAW_LAYER_END) {
@@ -2741,7 +2746,8 @@ bool GpuDraw11::EnsureSurfaceTarget(const std::string& name, unsigned width, uns
 }
 
 bool GpuDraw11::Record(ID3D11DeviceContext* context, ID3D11RenderTargetView* target,
-                       unsigned width, unsigned height, const GpuDrawBatch& batch, float sdrWhiteNits) {
+                       unsigned width, unsigned height, const GpuDrawBatch& batch, float sdrWhiteNits,
+                       const GameFrameView& gameFrame) {
     if (!Ready() || !context || !target || !width || !height || !batch.AcceptedAll()) return false;
     if (batch.Instances().empty()) return true;
     const unsigned glyphRows = batch.GlyphRows();
@@ -2999,14 +3005,23 @@ bool GpuDraw11::Record(ID3D11DeviceContext* context, ID3D11RenderTargetView* tar
             if (layer.filtersRejected)
                 LogLayerDegrade(layer.filtersMalformed ? LayerDegrade::FilterDecl
                                                        : LayerDegrade::FilterChain);
-            // 合成需要离屏目标；游戏画面还额外需要一张可读的帧拷贝，而本机路径尚未把它接到图层采样器上。
-            // 两者都取不到时不再拒掉整批：内容直接画进父目标，并只报一次原因。
-            // Compositing needs an offscreen target; the game frame additionally needs a readable frame copy that
-            // this path has not wired to the layer sampler yet. Neither failing drops the batch any more: the
-            // content goes straight into the parent target and the reason is logged once.
+            // 合成需要离屏目标；声明游戏帧底图的层额外需要一张本帧确实拷下的可读帧副本，格式与尺寸都
+            // 和层目标一致时把整帧副本铺进层目标，滤镜因此连游戏画面一起处理（背景模糊）；副本取不到
+            // 或格式不符（如 HDR PQ 下层目标是 BGRA8、副本是后台缓冲格式）时按既有口径降级：内容直接
+            // 画进父目标并只报一次原因，不拒整批。
+            // Compositing needs an offscreen target; a layer declaring the game-frame backdrop additionally
+            // needs a readable frame copy really taken this frame. When the copy matches the layer target in
+            // format and size, the whole frame is seeded into the layer target so filters process the game
+            // frame too (backdrop blur); when the copy is missing or the format disagrees (under HDR PQ the
+            // layer target is BGRA8 while the copy keeps the back-buffer format), the layer takes the existing
+            // degrade path: content goes straight into the parent target with the reason logged once, and the
+            // batch is not refused.
             const bool wantsGameFrame = layer.layer.include_game_frame != 0;
-            if (wantsGameFrame || !EnsureLayerTarget(depth, width, height, layerFormat)) {
-                LogLayerDegrade(wantsGameFrame ? LayerDegrade::GameFrame : LayerDegrade::LayerTarget);
+            const bool seedGameFrame = wantsGameFrame && gameFrame.d3d11 &&
+                gameFrame.format == layerFormat && gameFrame.width == width && gameFrame.height == height;
+            if ((wantsGameFrame && !seedGameFrame) || !EnsureLayerTarget(depth, width, height, layerFormat)) {
+                LogLayerDegrade(wantsGameFrame && !seedGameFrame ? LayerDegrade::GameFrame
+                                                                 : LayerDegrade::LayerTarget);
                 if (!layer.skipWhenUnsupported &&
                     !drawRange(cursor, layer.endInstanceIndex, destination,
                                useUiAtlas ? uiAtlasSrv_.Get() : nullptr)) return false;
@@ -3014,9 +3029,18 @@ bool GpuDraw11::Record(ID3D11DeviceContext* context, ID3D11RenderTargetView* tar
                 op = layer.endOperationIndex + 1;
                 continue;
             }
-            const float clear[4]{};
             auto offscreenRtv = layerTargets_[depth].rtv;
-            context->ClearRenderTargetView(offscreenRtv.Get(), clear);
+            if (seedGameFrame) {
+                // 铺底前解开采样槽：层目标与副本都不得带着管线绑定参与拷贝（与命名表面同款保护）。
+                // Unbind the sample slot before seeding: neither the layer target nor the copy may take part
+                // in the copy while still bound to the pipeline (same guard as the named surfaces).
+                ID3D11ShaderResourceView* noSample[1]{};
+                context->PSSetShaderResources(2, 1, noSample);
+                context->CopyResource(layerTargets_[depth].texture.Get(), gameFrame.d3d11);
+            } else {
+                const float clear[4]{};
+                context->ClearRenderTargetView(offscreenRtv.Get(), clear);
+            }
             // 图层内容渲染时绑定的是图层暂存而不是命名表面，因此反馈保护的活跃表面清空。
             // While layer content renders, the bound target is the layer scratch rather than a named surface,
             // so the feedback guard's active surface clears.
@@ -3727,7 +3751,8 @@ bool GpuDraw12::EnsureUiAtlas(ID3D12GraphicsCommandList* list, Frame& frame, con
 }
 
 bool GpuDraw12::Record(ID3D12GraphicsCommandList* list, unsigned slot, D3D12_CPU_DESCRIPTOR_HANDLE target,
-                       unsigned width, unsigned height, const GpuDrawBatch& batch, float sdrWhiteNits) {
+                       unsigned width, unsigned height, const GpuDrawBatch& batch, float sdrWhiteNits,
+                       const GameFrameView& gameFrame) {
     if (!Ready() || !list || slot >= frames_.size() || !width || !height || !batch.AcceptedAll()) return false;
     if (batch.Instances().empty()) return true;
     auto& frame = frames_[slot];
@@ -4005,12 +4030,17 @@ bool GpuDraw12::Record(ID3D12GraphicsCommandList* list, unsigned slot, D3D12_CPU
             if (layer.filtersRejected)
                 LogLayerDegrade(layer.filtersMalformed ? LayerDegrade::FilterDecl
                                                        : LayerDegrade::FilterChain);
-            // 与 D3D11 同一套退化规则：取不到离屏目标或帧拷贝时不再拒掉整批，内容直接画进父目标。
-            // The same degrade rules as D3D11: a missing offscreen target or frame copy no longer drops the
-            // batch and the content goes straight into the parent target.
+            // 与 D3D11 同一套规则：声明游戏帧底图的层在本帧副本确实拷下、且格式与尺寸都和层目标一致时，
+            // 把整帧副本铺进层目标（背景模糊）；取不到或格式不符时内容直接画进父目标，只报一次原因。
+            // Same rule as D3D11: a layer declaring the game-frame backdrop seeds its layer target from the
+            // copy really taken this frame when format and size both match; otherwise the content goes
+            // straight into the parent target with the reason logged once.
             const bool wantsGameFrame = layer.layer.include_game_frame != 0;
-            if (wantsGameFrame || !EnsureLayerTarget(frame, slot, depth, width, height)) {
-                LogLayerDegrade(wantsGameFrame ? LayerDegrade::GameFrame : LayerDegrade::LayerTarget);
+            const bool seedGameFrame = wantsGameFrame && gameFrame.d3d12 &&
+                gameFrame.format == targetFormat_ && gameFrame.width == width && gameFrame.height == height;
+            if ((wantsGameFrame && !seedGameFrame) || !EnsureLayerTarget(frame, slot, depth, width, height)) {
+                LogLayerDegrade(wantsGameFrame && !seedGameFrame ? LayerDegrade::GameFrame
+                                                                 : LayerDegrade::LayerTarget);
                 if (!layer.skipWhenUnsupported)
                     drawRange(cursor, layer.endInstanceIndex, destination, uiSrv(), uiAtlas_ != nullptr);
                 cursor = layer.endInstanceIndex;
@@ -4023,8 +4053,28 @@ bool GpuDraw12::Record(ID3D12GraphicsCommandList* list, unsigned slot, D3D12_CPU
                 frame.layerTargets[depth].state = D3D12_RESOURCE_STATE_RENDER_TARGET;
             }
             const auto rtv = layerRtv(depth);
-            const float clear[4]{};
-            list->ClearRenderTargetView(rtv, clear, 0, nullptr);
+            if (seedGameFrame) {
+                // 副本常驻 GENERIC_READ（含 COPY_SOURCE），直接当拷贝源；层目标绕一圈 COPY_DEST 后回到
+                // RENDER_TARGET。拷贝前把主根签名与采样描述符表重新绑定（滤镜通行可能换走了根签名），
+                // 避免层目标还挂在采样槽上被写入。
+                // The copy rests in GENERIC_READ (which includes COPY_SOURCE) and is used directly as the
+                // copy source; the layer target round-trips through COPY_DEST back to RENDER_TARGET. The main
+                // root signature and the sample descriptor table are re-bound first (a filter pass may have
+                // swapped the signature), so the layer target is not written while still bound for sampling.
+                list->SetGraphicsRootSignature(root_.Get());
+                list->SetGraphicsRootDescriptorTable(3, srv);
+                auto& layerTarget = frame.layerTargets[depth];
+                Transition(list, layerTarget.texture.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET,
+                           D3D12_RESOURCE_STATE_COPY_DEST);
+                layerTarget.state = D3D12_RESOURCE_STATE_COPY_DEST;
+                list->CopyResource(layerTarget.texture.Get(), gameFrame.d3d12);
+                Transition(list, layerTarget.texture.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
+                           D3D12_RESOURCE_STATE_RENDER_TARGET);
+                layerTarget.state = D3D12_RESOURCE_STATE_RENDER_TARGET;
+            } else {
+                const float clear[4]{};
+                list->ClearRenderTargetView(rtv, clear, 0, nullptr);
+            }
             // 图层内容渲染时绑定的是图层暂存而不是命名表面，因此反馈保护的活跃表面清空，与 D3D11 同口径。
             // While layer content renders, the bound target is the layer scratch rather than a named surface,
             // so the feedback guard's active surface clears, same rule as D3D11.

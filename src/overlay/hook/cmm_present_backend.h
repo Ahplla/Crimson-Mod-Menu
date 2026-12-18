@@ -31,10 +31,13 @@ using PresentRenderCallback = std::function<bool(gfx::Surface* dc, float width, 
 // resolver and is never handed to a mod. The handles are per backend, so the resolver takes the one that matches
 // the active backend and the other stays null.
 struct GameFrameTexture {
-    // D3D12 后端：可读副本资源与它当前所处的资源状态
-    // D3D12 backend: the readable copy resource and the state it currently sits in
+    // D3D12 后端：可读副本资源与它当前所处的资源状态。副本常驻 GENERIC_READ（同时含 COPY_SOURCE 与
+    // PIXEL_SHADER_RESOURCE），因此既能当拷贝源铺进层目标，之后也能直接采样，状态跟踪无需跨对象同步。
+    // D3D12 backend: the readable copy resource and the state it currently sits in. The copy rests in
+    // GENERIC_READ (both COPY_SOURCE and PIXEL_SHADER_RESOURCE), so it can seed layer targets as a copy
+    // source and later be sampled directly, with no cross-object state sync.
     ID3D12Resource*       d3d12 = nullptr;
-    D3D12_RESOURCE_STATES d3d12State = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+    D3D12_RESOURCE_STATES d3d12State = D3D12_RESOURCE_STATE_GENERIC_READ;
     // D3D11 后端：可读副本的着色器资源视图
     // D3D11 backend: the shader resource view of the readable copy
     ID3D11ShaderResourceView* d3d11 = nullptr;
