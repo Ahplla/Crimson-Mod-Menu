@@ -6,6 +6,7 @@
 #include "overlay/cmm_ime_candidates.h"
 #include "overlay/cmm_overlay_assets.h"
 #include "overlay/cmm_font_loader.h"
+#include "overlay/cmm_system_fonts.h"
 #include "overlay/cmm_key_icons.h"
 #include "overlay/ui/cmm_ui_widgets.h"
 #include "crimson_mod_menu.hpp"
@@ -942,6 +943,17 @@ int TestNativeKeyguideAndTabs() {
             gfx::TextLayoutHolder layout(theme.AcquireTextLayout(Utf8ToWide(message), theme.FormatModalBody(),
                                                                  notice.messageWidth, 300));
             NATIVE_CHECK(layout && layout->GetMetrics().lineCount == 1);
+            // A one-line layout alone can pass with missing glyphs.
+            if (!OpenInstalledFont(L"Segoe UI") && OpenInstalledFont(L"SimSun")) {
+                const auto* fonts = theme.FormatModalBody()->Fonts();
+                NATIVE_CHECK(fonts);
+                for (const auto ch : Utf8ToWide(message)) {
+                    unsigned face = 0;
+                    std::uint32_t glyph = 0;
+                    NATIVE_CHECK(fonts->Resolve(ch, face, glyph) && glyph != 0);
+                }
+                std::printf("[PASS] Mixed-script notice glyph coverage without Segoe UI\n");
+            }
         }
         // 紧凑候选条首项贴合背景，并将鼠标命中交给窗口线程；点击不提交或关闭底层编辑器。
         // The compact strip starts flush with its first item and routes clicks to the window thread without committing or closing the editor.
