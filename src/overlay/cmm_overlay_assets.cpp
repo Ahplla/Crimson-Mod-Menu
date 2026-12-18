@@ -904,7 +904,10 @@ void OverlayAssets::DrawKeyProgress(gfx::Surface* dc, const gfx::Rect& icon, boo
     // The ring is already clipped per angle on the CPU and is stretched onto the destination; no geometry-masked layer is pushed.
     gfx::Bitmap* wedge = ProgressWedge(dc, pad, degree);
     if (!wedge) return;
-    dc->DrawBitmap(wedge, r);
+    // 源矩形内缩 1px 跳过环（见 ProgressWedge），与未加环时的 80×80 内容映射完全一致。
+    // Source rect insets by 1px to skip the ring (see ProgressWedge); identical mapping to the previous
+    // 80x80 content.
+    dc->DrawBitmap(wedge, r, gfx::Rect{1.0f, 1.0f, float(wedge->GetWidth() - 1), float(wedge->GetHeight() - 1)});
 }
 
 // [GameHTML] keyguide.thtml:54 fillmode=clockwise：按度数返回被单位圆扇区裁掉的进度环。
@@ -962,7 +965,33 @@ gfx::Bitmap* OverlayAssets::ProgressWedge(gfx::Surface* dc, bool pad, unsigned d
         }
     }
     gfx::Bitmap* bitmap = nullptr;
-    if (!RegisterBitmap(dc, masked, width, height, &bitmap)) return nullptr;
+    // 与 AtlasCropBitmap / DrawNativeGlow 相同的 1px 环：楔形位图按完整矩形绘制时，放大采样的边缘
+    // 像素会越过位图区域读到图集里相邻登记的内容（D3D 半纹素坐标 fx=u*size-0.5，放大时最左像素
+    // 中心落在 region.x-0.08），把背景裁剪不透明的右环列以 8% 权重混进楔形左缘（x=r.left），
+    // 造成「相同输入的背景在两帧间变化」。环内复制边缘像素、绘制时源矩形内缩 1px，边缘采样变为
+    // 钳制等价，与相邻登记无关。
+    // Same 1px ring as AtlasCropBitmap / DrawNativeGlow: when the wedge bitmap is drawn with its full rect,
+    // magnified edge pixels reach one texel outside the region (D3D half-texel coordinate fx=u*size-0.5;
+    // at 1.2x magnification the leftmost pixel centre lands at region.x-0.08), blending the neighbouring
+    // registration's opaque edge column into the wedge's left edge (x=r.left) at 8% weight — making a
+    // background drawn with identical inputs change between frames. The ring duplicates edge pixels and
+    // the source rect insets by 1px, so edge sampling becomes clamp-equivalent and independent of
+    // neighbouring registrations.
+    const unsigned paddedWidth = width + 2, paddedHeight = height + 2;
+    std::vector<std::uint8_t> padded(std::size_t(paddedWidth) * paddedHeight * 4, 0);
+    for (unsigned y = 0; y < height; ++y)
+        std::memcpy(&padded[(std::size_t(y + 1) * paddedWidth + 1) * 4],
+                    &masked[std::size_t(y) * width * 4], std::size_t(width) * 4);
+    for (unsigned y = 1; y <= height; ++y) {
+        std::memcpy(&padded[(std::size_t(y) * paddedWidth) * 4],
+                    &padded[(std::size_t(y) * paddedWidth + 1) * 4], 4);
+        std::memcpy(&padded[(std::size_t(y) * paddedWidth + paddedWidth - 1) * 4],
+                    &padded[(std::size_t(y) * paddedWidth + width) * 4], 4);
+    }
+    std::memcpy(&padded[0], &padded[std::size_t(paddedWidth) * 4], std::size_t(paddedWidth) * 4);
+    std::memcpy(&padded[std::size_t(paddedHeight - 1) * paddedWidth * 4],
+                &padded[std::size_t(height) * paddedWidth * 4], std::size_t(paddedWidth) * 4);
+    if (!RegisterBitmap(dc, padded, paddedWidth, paddedHeight, &bitmap)) return nullptr;
     cached = bitmap;
     return cached;
 }
