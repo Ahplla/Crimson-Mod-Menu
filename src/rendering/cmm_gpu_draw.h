@@ -296,6 +296,12 @@ public:
     unsigned UiFullCount() const noexcept { return uiFullCount_; }
     const std::vector<Instance>& Instances() const noexcept { return instances_; }
     const std::vector<LayerOperation>& LayerOperations() const noexcept { return layerOperations_; }
+    // 本批录进的图层是否有声明 include_game_frame：录制时缓存，Present 后端每帧读取一次，作为下一帧
+    // 游戏帧副本的需求声明（DeclareGameFrameDemand），因此拷贝决策本身不扫描层表。
+    // Whether any layer recorded into this batch declared include_game_frame: cached at record time and read
+    // once per frame by the Present backend as the next frame's copy-demand declaration
+    // (DeclareGameFrameDemand), so the copy decision itself never walks the layer table.
+    bool GameFrameRequested() const noexcept { return gameFrameRequested_; }
     const std::vector<std::uint8_t>& Atlas() const noexcept { return atlas_; }
     unsigned GlyphRows() const noexcept { return glyphRows_; }
     std::uint64_t GlyphRevision() const noexcept { return glyphRevision_; }
@@ -406,6 +412,9 @@ private:
     std::uint64_t uiRevision_ = 0;
     bool allocatingImage_ = false;
     bool acceptedAll_ = true;
+    // 本批是否有图层声明 include_game_frame；Begin 复位，录制期置位，见 GameFrameRequested()。
+    // Whether any layer in this batch declared include_game_frame; reset by Begin, set while recording.
+    bool gameFrameRequested_ = false;
     // 裁剪状态栈保存矩形交集与共享椭圆及路径描述符；Begin 清空，跨 Append 调用保留。
     // The clip stack keeps rectangular intersections and shared ellipse and path descriptors; Begin clears it and Append preserves it.
     struct ClipState { Rect bounds; std::uint32_t descriptor = 0xffffffffu; std::uint32_t pathCount = 0; };
@@ -431,13 +440,34 @@ private:
 bool FixupSurfaceRegionInstance(GpuDrawBatch::Instance& instance, const Rect& source, unsigned surfaceWidth,
                                 unsigned surfaceHeight);
 
+// 游戏帧副本视图：Present 后端在提交时把本帧确实拷下的游戏画面副本交给记录器，声明 include_game_frame
+// 的图层据此把副本铺进层目标当底图（背景模糊）。句柄按后端分开，另一侧保持空指针；副本与层目标同尺寸，
+// 格式一致时才允许铺底（HDR PQ 下层目标是 BGRA8 而副本是后台缓冲格式，此时调用方不传视图，图层按既有
+// 降级口径处理）。D3D12 副本常驻 GENERIC_READ（含 COPY_SOURCE），记录器直接当拷贝源，无需状态同步。
+// Game-frame copy view: the Present backend hands the recorder the copy it really took this frame, and layers
+// declaring include_game_frame seed their layer target from it as a backdrop (backdrop blur). Handles are per
+// backend and the other side stays null; the copy matches the layer target in size, and seeding is only allowed
+// when the formats agree too (under HDR PQ the layer target is BGRA8 while the copy keeps the back-buffer
+// format, so the caller passes no view and the layer takes the existing degrade path). The D3D12 copy rests in
+// GENERIC_READ (which includes COPY_SOURCE), so the recorder uses it directly as a copy source with no state
+// sync.
+struct GameFrameView {
+    ID3D11Texture2D* d3d11 = nullptr;   // D3D11 副本纹理（CopyResource 源）/ D3D11 copy texture (copy source)
+    ID3D12Resource* d3d12 = nullptr;    // D3D12 副本资源（GENERIC_READ）/ D3D12 copy resource (GENERIC_READ)
+    DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+    unsigned width = 0;
+    unsigned height = 0;
+    bool Ready() const noexcept { return d3d11 != nullptr || d3d12 != nullptr; }
+};
+
 // D3D11 共享相同的三角形、图集与着色器。调用方拥有独立的上下文状态。
 // D3D11 uses the same triangles, atlas and shaders. The caller owns isolated context state.
 class GpuDraw11 {
 public:
     bool Initialize(ID3D11Device* device);
     bool Record(ID3D11DeviceContext* context, ID3D11RenderTargetView* target,
-                unsigned width, unsigned height, const GpuDrawBatch& batch, float sdrWhiteNits = 0.f);
+                unsigned width, unsigned height, const GpuDrawBatch& batch, float sdrWhiteNits = 0.f,
+                const GameFrameView& gameFrame = GameFrameView{});
     bool Ready() const noexcept { return vs_ != nullptr; }
 
 private:
@@ -538,7 +568,8 @@ class GpuDraw12 {
 public:
     bool Initialize(ID3D12Device* device, DXGI_FORMAT format, unsigned slots);
     bool Record(ID3D12GraphicsCommandList* list, unsigned slot, D3D12_CPU_DESCRIPTOR_HANDLE target,
-                unsigned width, unsigned height, const GpuDrawBatch& batch, float sdrWhiteNits = 0.f);
+                unsigned width, unsigned height, const GpuDrawBatch& batch, float sdrWhiteNits = 0.f,
+                const GameFrameView& gameFrame = GameFrameView{});
     bool Ready() const noexcept { return blendPipelines_[0] != nullptr; }
 
 private:

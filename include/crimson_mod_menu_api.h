@@ -1879,11 +1879,17 @@ typedef enum CrimsonDrawKind {
     // out-of-range edge, null filters or a count past the cap drops the whole chain, draws the layer unfiltered
     // with one logged line and still accepts the batch. An older, shorter struct is read only up to the fields it
     // covers, with the uncovered edge defaulting to mirror and matrix_amount to 1, so old callers keep working.
-    // include_game_frame 非零会请求游戏帧底图；当前没有后端把交换链拷贝接进图层采样器，因此含该请求的整批
-    // 返回 0，两条路径共用同一个判断并各只记录一次日志；调用方必须改用自己的兜底内容。
-    // A nonzero include_game_frame requests the game frame as a backdrop; no backend connects the swap-chain copy to
-    // the layer sampler yet, so such a batch returns 0, both routes share the one check and each logs once, and the
-    // caller must use its own fallback.
+    // include_game_frame 非零会请求游戏帧底图：Present 后端（被钩住的 D3D11/D3D12 呈现路径）已接通——绘制前
+    // 把本帧后台缓冲整帧拷进宿主自有纹理，图层渲染时铺进层目标，滤镜因此连游戏画面一起处理（背景模糊）；
+    // 本帧副本取不到或格式不符（如 HDR PQ）时该层按既有降级口径处理（内容直接画进父目标或按声明跳过），
+    // 不拒整批。其余后端没有可读副本，含该请求的整批返回 0，两条路径共用同一个判断并各只记录一次日志。
+    // A nonzero include_game_frame requests the game frame as a backdrop: the Present backend (the hooked
+    // D3D11/D3D12 present path) is connected — the current back buffer is copied whole into a host-owned texture
+    // before drawing and seeded into the layer target at render time, so filters process the game frame too
+    // (backdrop blur). When this frame's copy is unavailable or the format disagrees (e.g. HDR PQ), the layer
+    // takes the existing degrade path (content straight into the parent target, or skipped as declared) and the
+    // batch is not refused. Other backends have no readable copy, so a batch carrying the request returns 0;
+    // both routes share the one check and each logs once.
     CRIMSON_DRAW_LAYER_BEGIN = 19,
     // 结束最近的图层；没有打开的图层时整批返回 0。
     // Ends the innermost layer; with no open layer the whole batch returns 0.
@@ -1920,8 +1926,8 @@ typedef enum CrimsonDrawKind {
     // 之外时跳过本次绘制；paint.surface_rotation 绕目标中心逆旋转（弧度），走与旋转位图同一条精确路径；
     // 乘算色取 command.tint，与 CRIMSON_DRAW_BGRA 同口径——tint.a 为零表示不着色（白色、满不透明度），
     // 否则 rgb 乘算、a 作为不透明度；混合模式取 paint.blend_mode。paint.surface 取 "@aux" 或 "@aux2"；
-    // "@background" 采样游戏帧，与 include_game_frame 共用同一条能力检查——当前没有后端提供游戏帧拷贝，
-    // 含该名称的整批返回 0；未知名称同样返回 0。采样正被渲染的表面是非法反馈环，该次绘制被跳过并只记录
+    // "@background" 采样游戏帧：图层底图（include_game_frame）已在 Present 后端接通，但表面采样还没有后端
+    // 把副本接进采样器，含该名称的整批仍返回 0；未知名称同样返回 0。采样正被渲染的表面是非法反馈环，该次绘制被跳过并只记录
     // 一次日志；采样从未 begin 过的表面得到一张全透明表面，等效于不画。
     // Surface sampling: implemented on the instance-batch route; a direct drawing target still refuses the
     // whole batch. Draws a region of a named surface into the current target as a bitmap: the destination rect
@@ -1932,9 +1938,10 @@ typedef enum CrimsonDrawKind {
     // about the destination centre in radians along the same exact path as a rotated bitmap; the multiply tint
     // is command.tint with the CRIMSON_DRAW_BGRA rule — a zero tint.a means no tint (white at full opacity),
     // otherwise rgb multiplies and a is the opacity; the blend mode comes from paint.blend_mode.
-    // paint.surface takes "@aux" or "@aux2"; "@background" samples the game frame and takes the same
-    // capability check as include_game_frame — no backend offers a game-frame copy yet, so a batch carrying
-    // that name returns 0, and an unknown name returns 0 too. Sampling the surface currently being rendered
+    // paint.surface takes "@aux" or "@aux2"; "@background" samples the game frame — layer backdrops
+    // (include_game_frame) are connected on the Present backend now, but no backend wires the copy into a
+    // surface sampler yet, so a batch carrying that name still returns 0, and an unknown name returns 0 too.
+    // Sampling the surface currently being rendered
     // is an illegal feedback loop: that draw is skipped with one logged line; sampling a surface that was
     // never begun yields a fully transparent surface, equivalent to drawing nothing.
     CRIMSON_DRAW_SURFACE_REGION = 23,
@@ -2065,8 +2072,12 @@ typedef struct CrimsonLayerEffect {
     float opacity;
     uint32_t filter_count;
     const CrimsonLayerFilter* filters;
-    // 0 只采样已经画好的内容，永不会失败；1 同时采样游戏画面，可能失败。
-    // 0 requests only previously drawn content; 1 also requests the game frame.
+    // 0 只采样已经画好的内容，永不会失败；1 同时采样游戏画面，可能失败——Present 后端已接通（本帧副本铺进
+    // 层目标当底图），副本取不到或格式不符时该层按声明的回退降级而不是整批失败；其余后端整批返回 0。
+    // 0 requests only previously drawn content and never fails; 1 also requests the game frame and may fail —
+    // the Present backend is connected (this frame's copy is seeded into the layer target as the backdrop), and
+    // when the copy is unavailable or the format disagrees the layer degrades per its declared fallback instead
+    // of failing the batch; other backends return 0 for the whole batch.
     int32_t include_game_frame;
 } CrimsonLayerEffect;
 

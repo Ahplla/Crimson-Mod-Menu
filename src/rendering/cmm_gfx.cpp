@@ -1245,7 +1245,7 @@ void Surface::PushLayer(float opacity) {
 // shadow, colour matrix — happens in the recorder. Where that cannot happen, the fallback named at the call site
 // already describes the result, so a whole frame is never lost.
 void Surface::PushLayer(const Rect& bounds, float opacity, const CrimsonLayerFilter* filters,
-                        unsigned filterCount, LayerFallback fallback) {
+                        unsigned filterCount, LayerFallback fallback, bool includeGameFrame) {
     const float alpha = std::clamp(opacity, 0.0f, 1.0f);
     const unsigned count = filters ? (std::min)(filterCount, static_cast<unsigned>(CRIMSON_MAX_LAYER_FILTERS)) : 0u;
     // 层深已达上限时退回旧形状：裁剪加不透明度；此时公开图层命令会让整批被拒，代价远大于少一层滤镜。
@@ -1279,7 +1279,10 @@ void Surface::PushLayer(const Rect& bounds, float opacity, const CrimsonLayerFil
     effect.opacity = alpha;
     effect.filter_count = count;
     effect.filters = count ? filters : nullptr;
-    effect.include_game_frame = 0;
+    // 游戏帧底图随调用点声明下发：后端本帧拷下副本时铺进层目标，取不到时由记录器按既有口径降级。
+    // The game-frame backdrop travels with the call site's declaration: seeded into the layer target when the
+    // backend took a copy this frame, degraded by the recorder under the existing rule when it did not.
+    effect.include_game_frame = includeGameFrame ? 1 : 0;
     CrimsonDrawPaint paint{};
     paint.struct_size = sizeof(paint);
     paint.layer = &effect;

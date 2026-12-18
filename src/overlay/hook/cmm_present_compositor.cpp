@@ -801,8 +801,13 @@ bool PresentBackend::EnsureGameFrameTexture() {
         desc.Format = m_format;
         desc.SampleDesc.Count = 1;
         ID3D12Resource* texture = nullptr;
+        // 初始状态取 GENERIC_READ：副本拷入后就常驻在这里（含 COPY_SOURCE 与 PIXEL_SHADER_RESOURCE），
+        // 层目标铺底直接当拷贝源、之后需要采样也不用再迁移状态。
+        // Initial state is GENERIC_READ: after the copy-in the copy rests there (both COPY_SOURCE and
+        // PIXEL_SHADER_RESOURCE), so layer-target seeding uses it directly as a copy source and later
+        // sampling needs no further transition.
         if (FAILED(m_d3d12Device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
-                                                          D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, nullptr,
+                                                          D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
                                                           __uuidof(ID3D12Resource),
                                                           reinterpret_cast<void**>(&texture))) || !texture) {
             LogWarn("Game frame copy unavailable: CreateCommittedResource failed (%ux%u format=%u)",
@@ -810,7 +815,7 @@ bool PresentBackend::EnsureGameFrameTexture() {
             return false;
         }
         m_gameFrameSource.d3d12 = texture;
-        m_gameFrameSource.d3d12State = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+        m_gameFrameSource.d3d12State = D3D12_RESOURCE_STATE_GENERIC_READ;
         m_gameFrameSource.width = m_width;
         m_gameFrameSource.height = m_height;
         m_gameFrameSource.format = m_format;
@@ -857,7 +862,7 @@ void PresentBackend::ReleaseGameFrameTexture() {
     SafeRelease(&m_gameFrameSource.d3d11);
     SafeRelease(&m_gameFrameTexture11);
     SafeRelease(&m_gameFrameSource.d3d12);
-    m_gameFrameSource.d3d12State = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+    m_gameFrameSource.d3d12State = D3D12_RESOURCE_STATE_GENERIC_READ;
     m_gameFrameSource.width = 0;
     m_gameFrameSource.height = 0;
     m_gameFrameSource.format = DXGI_FORMAT_UNKNOWN;
@@ -973,8 +978,11 @@ bool PresentBackend::SubmitD3D12(IDXGISwapChain* swapChain, ID3D12CommandQueue* 
             auto* frame = m_gameFrameSource.d3d12;
             barrier(frame, m_gameFrameSource.d3d12State, D3D12_RESOURCE_STATE_COPY_DEST);
             list->CopyResource(frame, bb);
-            barrier(frame, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-            m_gameFrameSource.d3d12State = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+            // 拷完回到 GENERIC_READ 常驻状态：层目标铺底直接拿它当拷贝源，无需再迁移。
+            // Back to the GENERIC_READ resting state after the copy: layer-target seeding takes it directly
+            // as a copy source with no further transition.
+            barrier(frame, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_GENERIC_READ);
+            m_gameFrameSource.d3d12State = D3D12_RESOURCE_STATE_GENERIC_READ;
         }
         if (hdrPq) {
             barrier(m_sceneTex, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
@@ -1001,7 +1009,20 @@ bool PresentBackend::SubmitD3D12(IDXGISwapChain* swapChain, ID3D12CommandQueue* 
         list->ClearRenderTargetView(target, transparent, 0, nullptr);
     }
     const float white = mode == 1 ? m_sdrWhiteNits.load() : 0.f;
-    if (!draw->Record(list, static_cast<unsigned>(slot), target, m_width, m_height, nativeBatch, white)) {
+    // 游戏帧底图视图：只有本帧确实拷下副本才交给记录器，声明 include_game_frame 的图层据此铺底；
+    // 副本常驻 GENERIC_READ，记录器直接当拷贝源，状态跟踪不需要跨对象同步。
+    // Game-frame backdrop view: handed to the recorder only when the copy was really taken this frame, so
+    // layers declaring include_game_frame can seed from it; the copy rests in GENERIC_READ and the recorder
+    // uses it directly as a copy source, with no cross-object state sync.
+    rendering::GameFrameView gameFrame;
+    if (GameFrameCopyAvailable() && m_gameFrameSource.d3d12) {
+        gameFrame.d3d12 = m_gameFrameSource.d3d12;
+        gameFrame.format = m_gameFrameSource.format;
+        gameFrame.width = m_gameFrameSource.width;
+        gameFrame.height = m_gameFrameSource.height;
+    }
+    if (!draw->Record(list, static_cast<unsigned>(slot), target, m_width, m_height, nativeBatch, white,
+                      gameFrame)) {
         list->Close();
         return false;
     }
@@ -1111,7 +1132,16 @@ bool PresentBackend::SubmitD3D11(IDXGISwapChain* swapChain, const rendering::Gpu
         m_d3d11DrawCtx->ClearRenderTargetView(target, transparent);
     }
     const float white = mode == 1 ? m_sdrWhiteNits.load() : 0.f;
-    if (!m_nativeDraw11.Record(m_d3d11DrawCtx, target, m_width, m_height, nativeBatch, white)) {
+    // 游戏帧底图视图：与 D3D12 同口径，本帧确实拷下副本才交给记录器。
+    // Game-frame backdrop view: same rule as D3D12, handed over only when the copy was really taken.
+    rendering::GameFrameView gameFrame;
+    if (GameFrameCopyAvailable() && m_gameFrameTexture11) {
+        gameFrame.d3d11 = m_gameFrameTexture11;
+        gameFrame.format = m_gameFrameSource.format;
+        gameFrame.width = m_gameFrameSource.width;
+        gameFrame.height = m_gameFrameSource.height;
+    }
+    if (!m_nativeDraw11.Record(m_d3d11DrawCtx, target, m_width, m_height, nativeBatch, white, gameFrame)) {
         rtv->Release();
         bb->Release();
         return false;
@@ -1291,6 +1321,16 @@ PresentBackend::FrameResult PresentBackend::RenderOverlayOnly(
     }
     if (!res.keepOpen) return res;
 
+    // 图层需求声明：本帧录进批次的图层只要还有声明 include_game_frame 的，就为下一帧声明游戏帧副本需求。
+    // 需求缓存在本帧开头的决策处读过即清空，因此没有需求的帧自然不再拷贝、也不再创建纹理；声明在这次
+    // 决策之后到达，只影响下一帧，决策本身不扫描层表。
+    // Layer-demand declaration: if any layer recorded into this frame's batch still declares
+    // include_game_frame, declare the game-frame copy demand for the next frame. The demand cache is cleared
+    // when read at this frame's opening decision, so frames without demand stop copying and stop creating the
+    // texture by themselves; the declaration arrives after the decision and only affects the next frame, and
+    // the decision itself never walks the layer table.
+    DeclareGameFrameDemand(m_overlayBatch.GameFrameRequested());
+
     // 批次交给呈现线程提交；置位后同一帧的每次底层呈现都会复用它，下一帧的录制一开头就把它作废
     // The batch is handed to the present thread; once set, every underlying present of this frame reuses it, and the
     // next frame's record retires it right at the start
@@ -1363,6 +1403,13 @@ bool PresentBackend::SubmitNativeHud(IDXGISwapChain* swapChain, ID3D12CommandQue
     }
     if (!m_nativeHudBatch.AcceptedAll()) return false;
     if (m_nativeHudBatch.Instances().empty() && !clearTarget) return false;
+    // 紧凑 HUD 单独录制提交，不经过 RenderOverlayOnly 的需求缓存：副本决策按本批的图层需求即时作出，
+    // 避免上一帧的拷贝决定泄漏进没有消费者的 HUD 帧，也让 HUD 自己声明的底图本帧生效。
+    // The compact HUD records and submits on its own, bypassing RenderOverlayOnly's demand cache: the copy
+    // decision is made on the spot from this batch's layer demand, so a previous frame's copy decision cannot
+    // leak into HUD frames that have no consumer, and a backdrop the HUD itself declares takes effect this
+    // very frame.
+    m_copyGameFrame = m_nativeHudBatch.GameFrameRequested() && EnsureGameFrameTexture();
     const bool submitted = m_isD3D12 ? SubmitD3D12(swapChain, queue, m_nativeHudBatch, clearTarget)
                                      : SubmitD3D11(swapChain, m_nativeHudBatch);
     if (submitted && measure) {

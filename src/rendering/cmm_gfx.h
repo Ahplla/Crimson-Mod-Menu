@@ -441,11 +441,15 @@ public:
     // What a backend does when it cannot run the filters, chosen explicitly at the call site, hence no default.
     enum class LayerFallback { DrawUnfiltered, Skip };
     // 带滤镜的图层：范围与滤镜一起进入实例批次，模糊、投影与颜色矩阵由记录器执行；不透明度栈的语义与
-    // 无滤镜重载完全一致。
+    // 无滤镜重载完全一致。includeGameFrame 声明游戏帧底图：后端本帧拷下副本时把游戏画面铺进层目标，
+    // 滤镜因此连背景一起处理；取不到时按 fallback 降级。
     // A filtered layer: bounds and filters enter the instance batch together and the recorder runs the blur, the
     // drop shadow and the colour matrix; the opacity stack keeps exactly the plain overload's behaviour.
+    // includeGameFrame declares a game-frame backdrop: when the backend took a copy this frame, the game frame
+    // is seeded into the layer target so filters process the background too; when it is unavailable the layer
+    // degrades per fallback.
     void PushLayer(const Rect& bounds, float opacity, const CrimsonLayerFilter* filters, unsigned filterCount,
-                   LayerFallback fallback);
+                   LayerFallback fallback, bool includeGameFrame = false);
     void PopLayer();
 
 private:
