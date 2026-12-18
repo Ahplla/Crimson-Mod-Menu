@@ -959,8 +959,10 @@ public:
     class StateScope {
     public:
         StateScope() = default;
-        StateScope(DrawList* list, bool active) : list_(list), active_(active) {}
-        StateScope(StateScope&& other) noexcept : list_(other.list_), active_(other.active_) {
+        StateScope(DrawList* list, bool active, CrimsonDrawKind closeKind = CRIMSON_DRAW_STATE_POP)
+            : list_(list), active_(active), closeKind_(closeKind) {}
+        StateScope(StateScope&& other) noexcept
+            : list_(other.list_), active_(other.active_), closeKind_(other.closeKind_) {
             other.active_ = false;
         }
         StateScope(const StateScope&) = delete;
@@ -968,13 +970,22 @@ public:
         StateScope& operator=(StateScope&&) = delete;
         ~StateScope() { Close(); }
         void Close() {
-            if (active_ && list_) list_->PopState();
+            if (active_ && list_) {
+                // 图层作用域必须用 LAYER_END 收尾：GPU 实例批次路线只有 LAYER_END 会弹出图层操作栈，
+                // STATE_POP 只弹状态/裁剪栈，会让图层悬空未闭合，导致整帧叠加层渲染失败。
+                // A layer scope must close with LAYER_END: on the GPU instance-batch route only LAYER_END pops
+                // the layer operation stack; STATE_POP pops the state/clip stacks only, leaving the layer
+                // unclosed and breaking the whole overlay frame.
+                if (closeKind_ == CRIMSON_DRAW_LAYER_END) list_->EndLayer();
+                else list_->PopState();
+            }
             active_ = false;
         }
         bool Active() const { return active_; }
     private:
         DrawList* list_ = nullptr;
         bool active_ = false;
+        CrimsonDrawKind closeKind_ = CRIMSON_DRAW_STATE_POP;
     };
 
     // 裁剪：与当前裁剪相交，作用域结束时自动弹出。
@@ -1047,14 +1058,14 @@ public:
     // still refused by every current host, so the caller must check Flush and draw its own fallback.
     StateScope Layer(Point a, Point b, float opacity, std::initializer_list<LayerFilter> filters) {
         if (!BeginLayer(a, b, opacity, filters, nullptr, 0)) return StateScope();
-        return StateScope(this, true);
+        return StateScope(this, true, CRIMSON_DRAW_LAYER_END);
     }
     // 游戏画面图层请求当前会被所有宿主拒绝；调用方仍须检查 Flush 结果并自行绘制兜底。
     // Every current host rejects a game-frame layer request; the caller must check Flush and draw its own fallback.
     StateScope GameFrameLayer(Point a, Point b, float opacity, std::initializer_list<LayerFilter> filters,
                               LayerFallback fallback) {
         if (!BeginLayer(a, b, opacity, filters, &fallback.color, 1)) return StateScope();
-        return StateScope(this, true);
+        return StateScope(this, true, CRIMSON_DRAW_LAYER_END);
     }
     // 结束最近打开的图层；StateScope 析构也会调用它。
     // End the innermost open layer; a StateScope destructor calls it too.
