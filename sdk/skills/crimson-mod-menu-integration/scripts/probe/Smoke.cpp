@@ -165,7 +165,9 @@ int wmain(int argc, wchar_t** argv) {
         std::tuple{1040u, FixtureMode::Prefix1040, FixtureMode::NullDrawEditor},
         std::tuple{1048u, FixtureMode::Prefix1048, FixtureMode::NullGetFontInfo},
         std::tuple{1056u, FixtureMode::Prefix1056, FixtureMode::NullSetDrawLayer},
-        std::tuple{1064u, FixtureMode::Prefix1064, FixtureMode::NullMeasureText}}) {
+        std::tuple{1064u, FixtureMode::Prefix1064, FixtureMode::NullMeasureText},
+        std::tuple{1072u, FixtureMode::Prefix1072, FixtureMode::NullCreateImage},
+        std::tuple{1080u, FixtureMode::Prefix1080, FixtureMode::NullDestroyImage}}) {
         const auto [size, prefix, malformed] = tail;
         if (sizeof(api) <= size) continue;
         set_mode(prefix);
@@ -191,6 +193,8 @@ int wmain(int argc, wchar_t** argv) {
     Require(!drawTest.client.MeasureText("Probe", nullptr, 0, 0, &metrics));
     set_mode(FixtureMode::Full);
     Require(drawTest.client.Connect(fixture));
+    // Submit consumes the list even when the host has no draw entry point.
+    unavailable.Line({0,0}, {1,1}, {{255,255,255,255},1});
     Require(!drawTest.client.Submit(unavailable));
     Require(drawTest.client.MeasureText(L"Probe", nullptr, 0, 0, &metrics));
     Require(metrics.width == 48 && metrics.height == 18 && metrics.line_count == 1);
