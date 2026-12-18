@@ -2632,23 +2632,27 @@ bool GpuDraw11::ApplyLayerFilters(ID3D11DeviceContext* context, unsigned depth,
             shadow.params[0] = float(static_cast<unsigned>(FilterMode::Shadow));
             shadow.offset[0] = filter.offset[0];
             shadow.offset[1] = filter.offset[1];
-            const float alpha = std::clamp(filter.color.a * (1.f + filter.spread), 0.f, 1.f);
-            shadow.tint[0] = filter.color.r;
-            shadow.tint[1] = filter.color.g;
-            shadow.tint[2] = filter.color.b;
+            // CrimsonColorRGBA 的分量是 0..255，着色器按 0..1 直通 alpha 使用，这里与宿主其他颜色路径一样除以 255 归一化。
+            // CrimsonColorRGBA channels are 0..255 while the shader consumes 0..1 straight alpha, so normalize by
+            // 255 here like every other colour path in the host.
+            const float alpha = std::clamp(filter.color.a / 255.f * (1.f + filter.spread), 0.f, 1.f);
+            shadow.tint[0] = filter.color.r / 255.f;
+            shadow.tint[1] = filter.color.g / 255.f;
+            shadow.tint[2] = filter.color.b / 255.f;
             shadow.tint[3] = alpha;
             if (!FilterPass(context, destination, filterTargets_[1][depth].srv.Get(), shadow, region,
                             FilterMode::Shadow, true)) return false;
         } else if (filter.kind == CRIMSON_LAYER_COLOR_MATRIX) {
             if (!gradeLayer(filter.matrix, std::clamp(filter.matrix_amount, 0.f, 1.f))) return false;
         } else if (filter.kind == CRIMSON_LAYER_TINT) {
-            // 着色折进同一份颜色矩阵：按颜色缩放前三个颜色列。
-            // Tint folds into the same colour matrix by scaling the first three colour columns.
+            // 着色折进同一份颜色矩阵：按颜色缩放前三个颜色列。分量是 0..255，先除以 255 归一化到 0..1 乘子。
+            // Tint folds into the same colour matrix by scaling the first three colour columns. The channels are
+            // 0..255, so divide by 255 first to normalize them into 0..1 multipliers.
             float tint[20]{};
-            tint[0] = filter.color.r;
-            tint[5] = filter.color.g;
-            tint[10] = filter.color.b;
-            tint[15] = filter.color.a;
+            tint[0] = filter.color.r / 255.f;
+            tint[5] = filter.color.g / 255.f;
+            tint[10] = filter.color.b / 255.f;
+            tint[15] = filter.color.a / 255.f;
             if (!gradeLayer(tint, 1.f)) return false;
         } else if (filter.kind == CRIMSON_LAYER_NOISE) {
             if (!noiseLayer(filter.amount, filter.seed)) return false;
@@ -3566,21 +3570,27 @@ bool GpuDraw12::ApplyLayerFilters(ID3D12GraphicsCommandList* list, Frame& frame,
             shadow.params[0] = float(static_cast<unsigned>(FilterMode::Shadow));
             shadow.offset[0] = filter.offset[0];
             shadow.offset[1] = filter.offset[1];
-            const float alpha = std::clamp(filter.color.a * (1.f + filter.spread), 0.f, 1.f);
-            shadow.tint[0] = filter.color.r;
-            shadow.tint[1] = filter.color.g;
-            shadow.tint[2] = filter.color.b;
+            // CrimsonColorRGBA 的分量是 0..255，着色器按 0..1 直通 alpha 使用，这里与宿主其他颜色路径一样除以 255 归一化。
+            // CrimsonColorRGBA channels are 0..255 while the shader consumes 0..1 straight alpha, so normalize by
+            // 255 here like every other colour path in the host.
+            const float alpha = std::clamp(filter.color.a / 255.f * (1.f + filter.spread), 0.f, 1.f);
+            shadow.tint[0] = filter.color.r / 255.f;
+            shadow.tint[1] = filter.color.g / 255.f;
+            shadow.tint[2] = filter.color.b / 255.f;
             shadow.tint[3] = alpha;
             sampled(scratch1);
             FilterPass(list, destination, scratch1Srv, shadow, region, true);
         } else if (filter.kind == CRIMSON_LAYER_COLOR_MATRIX) {
             gradeInto(filter.matrix, std::clamp(filter.matrix_amount, 0.f, 1.f));
         } else if (filter.kind == CRIMSON_LAYER_TINT) {
+            // 分量同样是 0..255，折进颜色矩阵前除以 255 归一化到 0..1 乘子。
+            // The channels are 0..255 too; divide by 255 to normalize them into 0..1 multipliers before folding
+            // them into the colour matrix.
             float tint[20]{};
-            tint[0] = filter.color.r;
-            tint[5] = filter.color.g;
-            tint[10] = filter.color.b;
-            tint[15] = filter.color.a;
+            tint[0] = filter.color.r / 255.f;
+            tint[5] = filter.color.g / 255.f;
+            tint[10] = filter.color.b / 255.f;
+            tint[15] = filter.color.a / 255.f;
             gradeInto(tint, 1.f);
         } else if (filter.kind == CRIMSON_LAYER_NOISE) {
             noiseInto(filter.amount, filter.seed);
