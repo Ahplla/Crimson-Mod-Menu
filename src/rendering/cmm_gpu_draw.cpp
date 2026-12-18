@@ -916,6 +916,10 @@ void GpuDrawBatch::SetFont(NativeFont* font) {
     font_ = font;
     glyphRevision_ = NextGlyphRevision();
     glyphs_.clear();
+    // 整行阴影缓存的图集区域随字形缓存一并失效，必须同时清空。
+    // Whole-line shadow cache entries point into atlas space reused by the glyph cache; clear together.
+    shadowLines_.clear();
+    shadowLineBytes_ = 0;
     glyphX_ = glyphY_ = glyphRowHeight_ = 0;
 }
 
@@ -937,6 +941,10 @@ void GpuDrawBatch::Begin(NativeFont* font) {
         glyphTop + (AtlasHeight - imageY_) + AtlasHeight / 4 > AtlasHeight) {
         glyphRevision_ = NextGlyphRevision();
         glyphs_.clear();
+        // 整行阴影缓存与字形缓存共用图集空间，清字形缓存时必须一并清空。
+        // The whole-line shadow cache shares atlas space with the glyph cache; clear both together.
+        shadowLines_.clear();
+        shadowLineBytes_ = 0;
         glyphX_ = glyphY_ = glyphRowHeight_ = 0;
     }
     // 挂起的界面图集重排只在帧边界执行：上一帧的实例已经提交，此处清空登记表不会让任何已发射实例的
@@ -1550,6 +1558,183 @@ bool GpuDrawBatch::GlyphFor(NativeFont* face, std::uint32_t index, float size, f
     hardFallback = fellBack;
     PutGlyph(region, mask);
     out = &glyphs_.emplace(key, CachedGlyph{region, mask.left, mask.top, hardFallback}).first->second;
+    return true;
+}
+
+bool GpuDrawBatch::AddLayoutShadow(const TextLayout& layout, const FontStack* faces, float originX, float originY,
+                                   float scale, float size, unsigned boldFlag, CrimsonColorRGBA tint,
+                                   const CrimsonDrawCommand& clipCommand) {
+    // 阴影按整行合成：一行内所有字形的原生覆盖率先按 source-over 累加进同一张位图（与迁移前
+    // D2D 整段 DrawTextLayout 画进同一张 WIC 位图的口径一致），再对整行只跑一次九点模糊核、
+    // 只发射一个四边形。这样相邻字形模糊阴影的重叠区在覆盖率域相加（线性模糊对和保持线性）
+    // 后统一合成一次，alpha 为 min(1, a1+a2)；d620203 的逐字形四边形按 source-over 逐个叠加，
+    // 重叠区 alpha 变成 a1+a2-a1*a2，相对旧口径偏差 a1*a2*(背景-阴影色)，在字缝处形成肉眼可见的
+    // 亮带（亮背景上相邻 CJK 字形实测约 +36/255），阴影看起来被拆成一个个字的光晕。
+    // The shadow is composed per line: every glyph's native coverage of the line is accumulated
+    // source-over into one bitmap (same convention as the pre-migration D2D whole-string
+    // DrawTextLayout into one WIC bitmap), then the nine-tap blur runs once for the whole line and
+    // a single quad is emitted. Overlaps of adjacent glyphs' blurred shadows are therefore summed
+    // in the coverage domain (the linear blur preserves the sum) and composited once, giving
+    // alpha min(1, a1+a2); the per-glyph source-over stacking of d620203 yields a1+a2-a1*a2 in
+    // overlaps, deviating from the old result by a1*a2*(background-shadow) per pixel — a visible
+    // bright seam between characters (about +36/255 for adjacent CJK glyphs on a bright background)
+    // that makes the shadow look split into per-character haloes.
+    // 墨迹位置与逐字形 emit 使用完全相同的吸附公式：装饰变体的 left/top 只比原生字形多扣一个
+    // 整数留边，四边形覆盖含留边的整张位图，墨迹落点逐像素相同，因此这里直接用原生字形计算。
+    // Ink positions use the exact same snapping formula as the per-glyph emit: a decorated variant's
+    // left/top only subtracts an integer margin and its quad covers the whole padded bitmap, so the
+    // ink lands on the same pixels; the native glyph can be used directly here.
+    const float offset = 2.0f * scale;
+    const unsigned pad = static_cast<unsigned>(std::ceil(scale)) + 1u;
+    const std::uint32_t size64 = static_cast<std::uint32_t>(std::lround(size * 64.f));
+    std::uint32_t scaleBits = 0;
+    static_assert(sizeof(scaleBits) == sizeof(scale));
+    std::memcpy(&scaleBits, &scale, sizeof(scaleBits));
+    struct PlacedShadowGlyph {
+        const CachedGlyph* cached;
+        std::uint64_t faceId;
+        std::uint32_t index;
+        int x, y;
+    };
+    std::vector<PlacedShadowGlyph> placed;
+    // 该行回退 d620203 的逐字形阴影发射（行位图装不进图集、超过像素上限或滤波失败时）。
+    // Per-glyph fallback for one line (line bitmap does not fit the atlas, exceeds the pixel cap,
+    // or filtering fails) — the d620203 behavior, so no text is lost.
+    const auto emitGlyphFallback = [&](const LayoutLine& line, float baseline) -> bool {
+        for (const auto& glyph : line.glyphs) {
+            NativeFont* face = faces->Font(glyph.font);
+            if (!face) continue;
+            const CachedGlyph* cached = nullptr;
+            bool hardFallback = false;
+            if (!GlyphFor(face, glyph.index, size, scale, kGlyphShadowBlur | boldFlag, cached, hardFallback)) return false;
+            if (!cached) continue;
+            const auto& region = cached->region;
+            const float glyphX = std::floor(originX + (line.x + glyph.x) * scale + float(cached->left) + offset + 0.5f);
+            const float glyphY = std::floor(baseline + glyph.y - float(cached->top) + 0.5f);
+            if (glyphX >= clipCommand.right || glyphY >= clipCommand.bottom ||
+                glyphX + float(region.width) <= clipCommand.left || glyphY + float(region.height) <= clipCommand.top) continue;
+            if (instances_.size() >= MaxInstances) return false;
+            Quad(glyphX, glyphY, glyphX + float(region.width), glyphY + float(region.height),
+                 tint, 4, 0, 0, &region, &clipCommand);
+        }
+        return true;
+    };
+    for (const auto& line : layout.Lines()) {
+        placed.clear();
+        const float baseline = originY + (line.top + line.baseline) * scale + offset;
+        int minX = 0, minY = 0, maxX = 0, maxY = 0;
+        bool any = false;
+        for (const auto& glyph : line.glyphs) {
+            NativeFont* face = faces->Font(glyph.font);
+            if (!face) continue;
+            const CachedGlyph* cached = nullptr;
+            bool hardFallback = false;
+            if (!GlyphFor(face, glyph.index, size, scale, kGlyphPlain | boldFlag, cached, hardFallback)) return false;
+            if (!cached) continue;
+            const int gx = static_cast<int>(std::floor(originX + (line.x + glyph.x) * scale + float(cached->left) + offset + 0.5f));
+            const int gy = static_cast<int>(std::floor(baseline + glyph.y - float(cached->top) + 0.5f));
+            const int right = gx + static_cast<int>(cached->region.width);
+            const int bottom = gy + static_cast<int>(cached->region.height);
+            if (!any) { minX = gx; minY = gy; maxX = right; maxY = bottom; any = true; }
+            else {
+                minX = (std::min)(minX, gx);
+                minY = (std::min)(minY, gy);
+                maxX = (std::max)(maxX, right);
+                maxY = (std::max)(maxY, bottom);
+            }
+            placed.push_back({cached, face->CacheId(), glyph.index, gx, gy});
+        }
+        if (!any) continue;
+        const int left = minX - static_cast<int>(pad);
+        const int top = minY - static_cast<int>(pad);
+        const unsigned width = static_cast<unsigned>(maxX + static_cast<int>(pad) - left);
+        const unsigned height = static_cast<unsigned>(maxY + static_cast<int>(pad) - top);
+        if (width > AtlasWidth - 2 || height > AtlasHeight - 2 ||
+            static_cast<std::size_t>(width) * height > kShadowLineMaxPixels) {
+            if (!emitGlyphFallback(line, baseline)) return false;
+            continue;
+        }
+        // 内容哈希：面身份、字形序号与吸附后的相对整数位置决定位图内容；原点小数相位变化会
+        // 改变相对位置，自然造成缓存失配重建（旧整段缓存的 phaseX/phaseY 口径）。
+        // Content hash: face identity, glyph index and snapped relative integer position determine the
+        // bitmap content; a subpixel phase change of the origin alters relative positions and naturally
+        // misses the cache (the phaseX/phaseY convention of the old whole-string cache).
+        std::uint64_t contentHash = 14695981039346656037ull;
+        const auto mixWord = [&contentHash](std::uint64_t value) {
+            for (unsigned i = 0; i < 8; ++i) {
+                contentHash ^= (value >> (i * 8)) & 0xFFu;
+                contentHash *= 1099511628211ull;
+            }
+        };
+        for (const auto& p : placed) {
+            mixWord(p.faceId);
+            mixWord(p.index);
+            mixWord(static_cast<std::uint64_t>(static_cast<std::int64_t>(p.x - left)));
+            mixWord(static_cast<std::uint64_t>(static_cast<std::int64_t>(p.y - top)));
+            mixWord(p.cached->region.width);
+            mixWord(p.cached->region.height);
+        }
+        const ShadowLineKey key{contentHash, size64, scaleBits, boldFlag, width, height};
+        const std::uint64_t clock = ++shadowLineClock_;
+        Region region{};
+        const auto found = shadowLines_.find(key);
+        if (found != shadowLines_.end()) {
+            found->second.used = clock;
+            region = found->second.region;
+        } else {
+            // 合成行覆盖率：从原生字形的图集副本读回覆盖率，按 source-over 累加（字形的
+            // 抗锯齿边缘重叠时与旧 D2D 位图逐字绘制的混合一致；不重叠时即简单相加）。
+            // Compose the line coverage: read the native glyph coverage back from its atlas copy and
+            // accumulate source-over (identical to the old D2D bitmap's per-glyph drawing where AA
+            // fringes overlap; a plain sum where they do not).
+            std::vector<float> accum(static_cast<std::size_t>(width) * height, 0.0f);
+            for (const auto& p : placed) {
+                const Region& glyphRegion = p.cached->region;
+                const int dx = p.x - left, dy = p.y - top;
+                for (unsigned y = 0; y < glyphRegion.height; ++y) {
+                    const std::uint8_t* srcRow = atlas_.data() + static_cast<std::size_t>(glyphRegion.y + y) * kAtlasPitch + glyphRegion.x * 4;
+                    float* dstRow = accum.data() + static_cast<std::size_t>(dy + y) * width + dx;
+                    for (unsigned x = 0; x < glyphRegion.width; ++x) {
+                        const float src = srcRow[x * 4] / 255.0f;
+                        float& dst = dstRow[x];
+                        dst = src + dst * (1.0f - src);
+                    }
+                }
+            }
+            std::vector<std::uint8_t> coverage(accum.size());
+            for (std::size_t i = 0; i < accum.size(); ++i)
+                coverage[i] = static_cast<std::uint8_t>(std::clamp(std::lround(accum[i] * 255.0f), 0L, 255L));
+            // 整行只模糊一次：相邻字形阴影的重叠在此相加并统一钳制到 255，与旧整段位图逐像素一致。
+            // Blur exactly once for the whole line: overlaps of adjacent glyph shadows sum here and are
+            // clamped to 255 together, pixel-for-pixel like the old whole-string bitmap.
+            std::vector<std::uint8_t> filtered;
+            if (!cmm::ui::FilterGameTextShadowCoverage(coverage, width, height, scale, scale, filtered)) {
+                if (!emitGlyphFallback(line, baseline)) return false;
+                continue;
+            }
+            if (!Allocate(width, height, region)) {
+                if (!emitGlyphFallback(line, baseline)) return false;
+                continue;
+            }
+            GlyphMask mask{width, height, 0, 0, std::move(filtered)};
+            PutGlyph(region, mask);
+            CachedShadowLine entry{region, clock, static_cast<std::size_t>(width) * height * 4};
+            while (!shadowLines_.empty() &&
+                   (shadowLines_.size() >= kShadowLineMaxEntries || shadowLineBytes_ + entry.bytes > kShadowLineMaxBytes)) {
+                const auto oldest = std::min_element(shadowLines_.begin(), shadowLines_.end(),
+                    [](const auto& a, const auto& b) { return a.second.used < b.second.used; });
+                shadowLineBytes_ -= oldest->second.bytes;
+                shadowLines_.erase(oldest);
+            }
+            shadowLineBytes_ += entry.bytes;
+            shadowLines_.emplace(key, entry);
+        }
+        if (left >= clipCommand.right || top >= clipCommand.bottom ||
+            left + static_cast<int>(width) <= clipCommand.left || top + static_cast<int>(height) <= clipCommand.top) continue;
+        if (instances_.size() >= MaxInstances) return false;
+        Quad(float(left), float(top), float(left + width), float(top + height),
+             tint, 4, 0, 0, &region, &clipCommand);
+    }
     return true;
 }
 
@@ -2764,11 +2949,14 @@ bool GpuDrawBatch::AddLayout(const TextLayout& layout, float originX, float orig
     // decoration 4 emit nothing before the early return, silently dropping the caller's whole shadow layer;
     // bit 4 combined with bit 1 (5) behaves exactly like bit 4 alone, still shadow only.
     // [GameCSS] cdcommon_font.css:6 text-shadow: 2px 2px 1px #181818：偏移 2 个逻辑像素、模糊采样间距 1 个
-    // 逻辑像素，按设备像素缩放；[GameDXIL] font.dxil.txt:1570-1632 的九点核在 GlyphFor 内逐字形执行。
+    // 逻辑像素，按设备像素缩放；[GameDXIL] font.dxil.txt:1570-1632 的九点核按整行执行（AddLayoutShadow），
+    // 相邻字形阴影的重叠区在覆盖率域相加后只合成一次，与迁移前整段位图口径一致。
     // [GameCSS] cdcommon_font.css:6 text-shadow: 2px 2px 1px #181818: a 2-logical-pixel offset and a
     // 1-logical-pixel blur sampling distance, both scaled to device pixels; the nine-tap kernel of
-    // [GameDXIL] font.dxil.txt:1570-1632 runs per glyph inside GlyphFor.
-    if ((decoration & 5) && !emit(2.0f * scale, 2.0f * scale, shadow, kGlyphShadowBlur | boldFlag)) return false;
+    // [GameDXIL] font.dxil.txt:1570-1632 runs once per line (AddLayoutShadow), so overlaps of adjacent
+    // glyph shadows are summed in the coverage domain and composited once, matching the pre-migration
+    // whole-string bitmap.
+    if ((decoration & 5) && !AddLayoutShadow(layout, faces, originX, originY, scale, size, boldFlag, shadow, clipCommand)) return false;
     if (decoration & 4) { ApplyClipState(first); return true; }
     // [GameCSS] templatecommon.css:366 的 1px 描边：[GameDXIL] font.dxil.txt:747-825 的九邻域最大覆盖率膨胀核，
     // 半径固定 1 个设备像素、不平移；strokeAlpha 可配置，0 表示不描边。半径现在显式编码进 variant 位 8..15。
