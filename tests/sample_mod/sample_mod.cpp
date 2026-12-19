@@ -190,7 +190,11 @@ void SetRouteOverlayEnabled(bool enabled) {
 // 滤镜演示叠加层的图层 id 与开关状态（菜单里的 Toggle 绑定它，渲染回调读它）。
 // Layer id and enable switch of the filter demo overlay (bound to the menu Toggle, read by the render callback).
 constexpr const char* kFilterDemoLayer = "sample_filter_demo";
-bool g_filter_demo_enabled = false;
+// 默认启用，与合并前 starter_mod 的 g_filter_demo{true} 行为一致；玩家曾在菜单里改动过该值时，
+// 宿主托管持久化的存档值仍会覆盖这里的默认值。
+// Enabled by default, matching the pre-merge starter_mod g_filter_demo{true} behavior; a value the
+// player previously changed in the menu still overrides this default via host-managed persistence.
+bool g_filter_demo_enabled = true;
 
 void SetFilterDemoOverlayEnabled(bool enabled) {
     CrimsonOverlayLayer update{};
@@ -925,7 +929,7 @@ int SampleGetTabContent(const char* tab_key, const char* lang_code, CrimsonModTa
 
         // 滤镜演示叠加层开关：叠加层在注册线程中注册，这里只负责同步启用状态。
         // Filter demo overlay switch: the layer is registered on the registration thread; this only syncs its enabled state.
-        auto vFilterDemo = crimson::Toggle("Visuals.FilterDemo", zh ? "滤镜演示叠加层" : "Filter Demo Overlay", false,
+        auto vFilterDemo = crimson::Toggle("Visuals.FilterDemo", zh ? "滤镜演示叠加层" : "Filter Demo Overlay", true,
             zh ? "在游戏画面上绘制图层滤镜、混合模式、渐变、游戏帧底图模糊与离屏表面演示面板。"
                : "Draws layer-filter, blend-mode, gradient, game-frame-backdrop and offscreen-surface demo panels over the game screen.");
         vFilterDemo.current_value = crimson::Value(g_filter_demo_enabled);

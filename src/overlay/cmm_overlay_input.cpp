@@ -1251,8 +1251,9 @@ void OverlayInput::Reset() {
     m_lastNavDir = 0;
     m_navHoldStartTick = 0;
     m_lastNavRepeatTick = 0;
-    m_lastPollEscTick.store(0, std::memory_order_release);
-    m_lastWndProcEscTick.store(0, std::memory_order_release);
+    // 清空已松开的按键。若仍按住，则保留跨菜单状态切换的所有权。
+    // Clear a released press. If it is still held, preserve ownership across menu state transitions.
+    if (!ReadPhysicalEscapeDown()) m_escClaimedByWindow.store(false, std::memory_order_release);
 }
 
 // 压入一个菜单动作（队列上限 32，防止未消费时无限增长）
@@ -2189,7 +2190,15 @@ bool OverlayInput::ConsumeImeShortcutCharacter(wchar_t character) noexcept {
 // 菜单打开时的消息处理入口；返回 true 表示消息已被消费
 // Message handler while the menu is open; returns true when the message was consumed
 bool OverlayInput::HandleWin32Message(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
-    if (msg == WM_KEYUP || msg == WM_SYSKEYUP) OnToggleKeyUp(wParam);
+    if (msg == WM_KEYUP || msg == WM_SYSKEYUP) {
+        OnToggleKeyUp(wParam);
+        // 释放处理必须先于编辑及录制分支，否则它们会吞掉复位本次按下所需的消息。
+        // Handle release before editing or capture can consume the message needed to end this press.
+        if ((wParam == VK_ESCAPE || (wParam == VK_PROCESSKEY && ResolveProcessKeyVk(hwnd, VK_PROCESSKEY, lParam) == VK_ESCAPE)) &&
+            !ReadPhysicalEscapeDown()) {
+            m_escClaimedByWindow.store(false, std::memory_order_release);
+        }
+    }
     // [GameHTML] clickeffectpanel.html:69-73 #ClickEffect 独立于控件拾取；在编辑、录制和弹窗消费之前记录按下。
     // [GameHTML] clickeffectpanel.html:69-73 #ClickEffect is independent of picking; capture presses before editors, binding capture and modals consume them.
     if (msg == WM_LBUTTONDOWN || msg == WM_LBUTTONDBLCLK ||
@@ -2231,6 +2240,9 @@ bool OverlayInput::HandleWin32Message(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             // Esc cancels capture (both keyboard and gamepad capture modes support Esc to cancel)
             if (vk == VK_ESCAPE) {
                 m_pendingModifierVk.store(0, std::memory_order_release);
+                // 本次按下归录制 UI 所有：轮询兜底不得为同一次按下再补发 BackOrClose。
+                // This press belongs to the capture UI; the poll fallback must not re-fire BackOrClose for it.
+                m_escClaimedByWindow.store(true, std::memory_order_release);
                 FinishKeybindCapture({ false, true, {} });
                 return true;
             }
@@ -2451,6 +2463,10 @@ bool OverlayInput::HandleWin32Message(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                     m_textEvents.keyEvents.push_back({ TextKeyAction::Confirm, false });
                     return true;
                 case VK_ESCAPE: {
+                    if ((lParam & (1LL << 30)) != 0) return true;
+                    // 本次按下归编辑 UI 所有：轮询兜底不得为同一次按下再补发 BackOrClose。
+                    // This press belongs to the editing UI; the poll fallback must not re-fire BackOrClose for it.
+                    m_escClaimedByWindow.store(true, std::memory_order_release);
                     // 输入法组合串或候选词框激活时，第一次按 ESC 仅取消当前拼音/候选窗，绝不退出编辑或关闭菜单
                     // When IME composition or candidate list is active, first ESC only cancels the IME session without exiting editing or closing the menu
                     const bool imeComposing = m_imeActive || !m_imeComp.empty() ||
@@ -2552,13 +2568,14 @@ bool OverlayInput::HandleWin32Message(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                 // Esc 键作为逐级返回键：取消弹窗 -> 退出第三层 -> 返回模组列表 -> 关闭菜单（开关热键 F5 负责直接切换开关）
                 // Esc acts as hierarchical Back: cancel modal -> exit custom page -> return to mod list -> close menu (toggle hotkey F5 directly toggles the menu)
                 case VK_ESCAPE: {
-                    const ULONGLONG now = GetTickCount64();
-                    m_lastWndProcEscTick.store(now, std::memory_order_release);
-                    // 本次按下归窗口消息所有：轮询不再按时间戳补发，慢帧里同一次按下只会退一级。
-                    // This press belongs to the window message; polling no longer re-fires on a timestamp, so one
-                    // press steps back exactly one level even when a frame is slow.
-                    m_escClaimedByWindow.store(true, std::memory_order_release);
-                    if (!isRepeat) PushAction(OverlayAction::BackOrClose);
+                    // 与轮询兜底原子抢占本次按下的所有权：先到先得，另一方不再补发。即使窗口消息因慢帧或
+                    // 钩子链延迟晚于 35ms 宽限期才派发，CAS 也会输给已抢占的轮询，同一次物理按下只产生一条 BackOrClose。
+                    // Atomic first-come-first-served ownership against the poll fallback: the loser never re-fires, so one
+                    // physical press yields exactly one BackOrClose even when message dispatch lags past the 35 ms grace.
+                    bool expected = false;
+                    if (!isRepeat && m_escClaimedByWindow.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
+                        PushAction(OverlayAction::BackOrClose);
+                    }
                     return true;
                 }
                 case VK_UP:
@@ -3215,6 +3232,31 @@ void OverlayInput::ProcessToggleKeyState(bool keyDown, bool attached, bool foreg
     PushAction(OverlayAction::ToggleOpen);
 }
 
+void OverlayInput::ProcessEscapeKeyState(bool down, bool enabled, bool foreground, ULONGLONG now) {
+    const bool rising = down && !m_prevEscDown;
+    m_prevEscDown = down;
+    if (!down) {
+        m_escFallbackFired = false;
+        m_escClaimedByWindow.store(false, std::memory_order_release);
+        return;
+    }
+    if (rising) {
+        m_escRisingTick = now;
+        m_escFallbackFired = false;
+    }
+    if (!enabled || !foreground) {
+        m_escFallbackFired = true;
+        return;
+    }
+    if (m_escFallbackFired || now - m_escRisingTick < 35) return;
+    m_escFallbackFired = true;
+    bool expected = false;
+    if (m_escClaimedByWindow.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
+        SetActiveDevice(InputDevice::KeyboardMouse);
+        PushAction(OverlayAction::BackOrClose);
+    }
+}
+
 // 每帧更新：全局热键检测（未附加窗口或被其他 ASI 截获时也能可靠开关）、ESC 延迟兜底、光标兜底与手柄轮询
 // Per-frame update: global hotkey detection (works even without WndProc or if another ASI intercepts it), delayed ESC fallback, cursor fallback and gamepad polling
 void OverlayInput::UpdateFrame() {
@@ -3265,33 +3307,10 @@ void OverlayInput::UpdateFrame() {
         ProcessToggleKeyState(toggleKeyDown, attached != nullptr, fgMatches, now);
     }
 
-    // ESC 延迟兜底轮询：等待 35ms 确认 WndProc 未收到 WM_KEYDOWN(VK_ESCAPE) 后再补发一次，彻底避免与 WndProc 竞态双发
-    // Delayed ESC fallback poll: wait 35 ms to confirm WndProc did not receive WM_KEYDOWN(VK_ESCAPE) before emitting once, preventing double-fire races
-    if (m_menuOpen.load(std::memory_order_acquire) &&
+    ProcessEscapeKeyState(ReadPhysicalEscapeDown(),
+        m_menuOpen.load(std::memory_order_acquire) &&
         !m_capturingKeybind.load(std::memory_order_acquire) &&
-        !m_textEditing.load(std::memory_order_acquire)) {
-        const bool escDown = (::GetAsyncKeyState(VK_ESCAPE) & 0x8000) != 0;
-        if (escDown && !m_prevEscDown) {
-            m_escRisingTick = now;
-            m_escFallbackFired = false;
-        } else if (escDown && !m_escFallbackFired && fgMatches && (now - m_escRisingTick >= 35)) {
-            // 窗口消息已经处理过本次按下时不再补发；所有权保留到松键为止。
-            // Skip the fallback once the window message handled this press; the claim holds until release.
-            if (!m_escClaimedByWindow.load(std::memory_order_acquire)) {
-                m_escFallbackFired = true;
-                m_lastPollEscTick.store(now, std::memory_order_release);
-                m_activeDevice.store(InputDevice::KeyboardMouse, std::memory_order_release);
-                PushAction(OverlayAction::BackOrClose);
-            }
-        } else if (!escDown) {
-            m_escFallbackFired = false;
-            m_escClaimedByWindow.store(false, std::memory_order_release);
-        }
-        m_prevEscDown = escDown;
-    } else {
-        m_prevEscDown = (::GetAsyncKeyState(VK_ESCAPE) & 0x8000) != 0;
-        m_escFallbackFired = false;
-    }
+        !m_textEditing.load(std::memory_order_acquire), fgMatches, now);
 
     // 轮盘触发键读取未屏蔽的物理状态，轮盘打开后仍可检测松开。
     // The radial trigger reads unfiltered physical state so its release stays detectable while the radial captures input.

@@ -302,8 +302,8 @@ int TestApiGfxParity() {
         }
     }
 
-    // 9. CRIMSON_DRAW_PATH_FILL → Surface::FillPath：同一组点经耳切后应得到同一批三角形。
-    // 9. CRIMSON_DRAW_PATH_FILL against Surface::FillPath; one point list ear clips into the same triangles.
+    // 9. 公共填充命令与宿主填充路径生成同一批三角形。
+    // 9. The public fill command and the host path fill generate the same triangles.
     {
         const CrimsonPathPoint triangle[] = {{10.0f, 10.0f}, {54.0f, 20.0f}, {24.0f, 54.0f}};
         const cmm::gfx::Point samePoints[] = {{10.0f, 10.0f}, {54.0f, 20.0f}, {24.0f, 54.0f}};
@@ -318,14 +318,12 @@ int TestApiGfxParity() {
         CMM_EXPECT(recordCommand(command));
         surface.surface.FillPath(samePoints, 3, surfaceBrush.get());
         CMM_EXPECT(compare("CRIMSON_DRAW_PATH_FILL"));
-        // 三角形路径的实例类型固定为 kind 7。
-        // The triangle path always records kind 7.
-        CMM_EXPECT(commands.Instances().size() == 1);
-        CMM_EXPECT(cmm::test::Near(commands.Instances()[0].params[0], 7.0f));
+        CMM_EXPECT(!commands.Instances().empty());
+        CMM_EXPECT(cmm::test::Near(commands.Instances()[0].params[0], 11.0f));
     }
 
-    // 10. CRIMSON_DRAW_PATH_STROKE → Surface::DrawPath：逐段线段加圆头连接与端帽。
-    // 10. CRIMSON_DRAW_PATH_STROKE against Surface::DrawPath; one segment per edge plus round joins and caps.
+    // 10. 公共描边命令与宿主描边路径生成同一批三角形。
+    // 10. The public stroke command and the host path stroke generate the same triangles.
     {
         const CrimsonPathPoint polyline[] = {{12.0f, 48.0f}, {32.0f, 16.0f}, {52.0f, 48.0f}};
         const cmm::gfx::Point samePoints[] = {{12.0f, 48.0f}, {32.0f, 16.0f}, {52.0f, 48.0f}};
@@ -341,9 +339,8 @@ int TestApiGfxParity() {
         CMM_EXPECT(recordCommand(command));
         surface.surface.DrawPath(samePoints, 3, surfaceBrush.get(), 6.0f, false);
         CMM_EXPECT(compare("CRIMSON_DRAW_PATH_STROKE"));
-        // 两段线段加三个圆：一个圆头连接、两个端帽。
-        // Two segments plus three discs: one round join and two caps.
-        CMM_EXPECT(commands.Instances().size() == 5);
+        CMM_EXPECT(!commands.Instances().empty());
+        CMM_EXPECT(cmm::test::Near(commands.Instances()[0].params[0], 11.0f));
     }
 
     // 11. CRIMSON_DRAW_BGRA 与 Surface::DrawBitmap 只对齐包围框与颜色：命令路径把像素放进字形图集（kind 3），

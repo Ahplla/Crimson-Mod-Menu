@@ -467,6 +467,8 @@ int AddShapes(const CrimsonModMenuApiV1* api) {
 
 The path builder records steps and submits them as a single path command. Path starts a contour at a point, MoveTo re-anchors the run and discards the earlier points, LineTo appends a straight segment, ArcTo appends a circular arc in radians, BezierTo appends a quadratic curve when it takes one control point and the end point, or a cubic curve when it takes two control points, and Close returns to the first point so a stroke closes its outline. Fill submits the run as a fill, which closes the outline implicitly, and Stroke submits it as a round capped outline with the given width.
 
+Fill uses the nonzero winding rule. A single stroke applies its opacity once where its segments meet or cross. Separate stroke commands blend independently in submission order.
+
 The builder owns a copy of the points, so a chained call needs no caller array and stays valid until submission. Each contour holds at most 1024 points, and exceeding that makes the submission fail. Clip reuses the finished contour as a closed polygon clip. The C API has no step calls at all: it receives a finished vertex list, so MoveTo, LineTo, ArcTo, BezierTo and Close happen in the mod's own code and a closed contour repeats its first point.
 
 <!-- sdk-tabs:start -->

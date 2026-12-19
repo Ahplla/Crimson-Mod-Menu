@@ -264,6 +264,9 @@ public:
     // Supply queued key samples on this thread only. Physical and binding test states are separate.
     using QueuedKeyState = std::array<BYTE, 256>;
     static const QueuedKeyState* SetQueuedKeyStateForTests(const QueuedKeyState* keys) noexcept;
+    void ProcessEscapeKeyStateForTests(bool down, bool enabled, bool foreground, ULONGLONG now) {
+        ProcessEscapeKeyState(down, enabled, foreground, now);
+    }
 #endif
     // 处理一条 Win32 消息；返回 true 表示已消费该消息
     // Handle one Win32 message; returns true when the message was consumed
@@ -410,6 +413,7 @@ public:
 private:
     OverlayInput() = default;
     ~OverlayInput() { DetachFromWindow(); }
+    void ProcessEscapeKeyState(bool down, bool enabled, bool foreground, ULONGLONG now);
 
     // WndProc 子类化回调
     // Subclassed WndProc callback
@@ -561,13 +565,13 @@ private:
     // Keep the owner of this press across menu resets until release.
     enum class ToggleSource { None, Window, Poll };
     std::atomic<ToggleSource>    m_toggleSource{ToggleSource::None};
-    std::atomic<ULONGLONG>       m_lastWndProcEscTick{0};
-    std::atomic<ULONGLONG>       m_lastPollEscTick{0};
-    // 窗口消息已经派发了本次 ESC 按下，轮询在同一次按下里不再补发，直到松键才复位。
-    // 与 m_toggleSource 是同一套所有权思路：时间戳比较在慢帧下会把同一次按下算成两次。
-    // The window message already dispatched this ESC press, so polling does not fire again until the key is
-    // released. It is the same ownership idea as m_toggleSource: comparing timestamps counts one press twice
-    // when a frame is slow.
+    // 本次 ESC 按下的所有权标志：窗口消息与轮询兜底通过 CAS 原子抢占（先到先得），持有者才推送 BackOrClose，
+    // 另一方不再补发，同一次物理按下因此只会退一级；松键（轮询采样或窗口 WM_KEYUP且物理键已松开）复位。
+    // 编辑/录制分支消费 ESC 时也置位该标志，防止轮询用陈旧上升沿时刻对同一次按下补发。
+    // Ownership flag for the current ESC press: the window message and the poll fallback claim it atomically via CAS
+    // (first come, first served); only the owner pushes BackOrClose, so one physical press steps back exactly one
+    // level. Reset on release (poll sample, or WM_KEYUP while the physical key is up). The editing/capture branches
+    // also set it when they consume ESC, so the poll cannot re-fire on a stale rising tick for the same press.
     std::atomic<bool>            m_escClaimedByWindow{false};
     bool                         m_prevToggleComboDown = false;
     // 菜单开关绑定：键盘虚拟键码 + 修饰键

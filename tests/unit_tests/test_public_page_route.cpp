@@ -197,7 +197,13 @@ struct PageFixture {
         cmm::test::HeadlessTarget headless;
         headless.Resize(1920, 1080);
         headless.Clear(0, 0, 0, 0);
-        target.Begin();
+        // 批次需要与主题排版使用同一套字体，公共文字路线才有资格绘制。
+        // Use the theme's faces on the target too so the public text route is eligible.
+        auto* itemFormat = controller.GetTheme().FormatItem();
+        auto* pageFonts = itemFormat ? itemFormat->Fonts() : nullptr;
+        if (!pageFonts || !pageFonts->Font(0)) return false;
+        target.batch.Begin(pageFonts->Font(0));
+        target.surface.Attach(&target.batch, pageFonts, target.width, target.height);
         target.surface.Clear({0, 0, 0, 0});
         auto frame = ctx;
         frame.dc = &target.surface;
@@ -371,12 +377,19 @@ int CheckScenario(const char* label, float scrollOffset) {
 // Public command verification of the settings list page: identical instances byte for byte, identical pixels point
 // for point, with coverage and gaps reported.
 int TestPublicPageRoute() {
+    struct RestoreRoutes {
+        bool enabled = cmm::gfx::Surface::PublicRouteEnabled();
+        bool text = cmm::gfx::Surface::PublicRouteText();
+        ~RestoreRoutes() {
+            cmm::gfx::Surface::SetPublicRouteEnabled(enabled);
+            cmm::gfx::Surface::SetPublicRouteText(text);
+        }
+    } routes;
     // 第一场景：顶部未滚动，行集合完整落在列表视口内。
     // First scenario: scrolled to the top, the row set sits inside the list viewport.
     if (CheckScenario("settings-top", 0.0f) != 0) return 1;
     // 第二场景：滚动后首行被列表裁剪切掉，裁剪状态因此真正参与绘制。
     // Second scenario: after scrolling, the clip cuts the first row, so the clip state really takes part.
     if (CheckScenario("settings-scrolled", 120.0f) != 0) return 1;
-    cmm::gfx::Surface::SetPublicRouteEnabled(true);
     return 0;
 }

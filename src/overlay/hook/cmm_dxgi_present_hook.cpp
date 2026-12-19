@@ -439,6 +439,12 @@ thread_local ID3D12CommandQueue* g_nestedInternalQueue = nullptr;
 std::atomic<ULONGLONG> g_postFgNativePresentTick{0};
 std::atomic<std::uintptr_t> g_postFgNativeSwapChainIdentity{0};
 std::atomic<bool> g_postFgOverlayReady{false};
+// 应用链一侧的 post-FG 激活状态（-1=尚未评估，0=直接渲染提交，1=只录制供原生链后置合成），
+// 仅用于在存在配对原生链时记录状态翻转日志，定位 always-on-top 窗口引发的抖动
+// App-chain side post-FG activation state (-1=not yet evaluated, 0=direct render+submit,
+// 1=record-only for native post-FG compositing); only used to log state flips while a paired
+// native chain exists, so always-on-top-window-induced flapping is diagnosable from the log
+std::atomic<int> g_postFgAppChainState{-1};
 // 启动时间戳：用于延迟后的只读原生工厂回退探测，避免在 OptiScaler 或 Streamline 初始化之前抢先改写工厂虚表
 // Startup timestamp: gates the delayed native-only factory fallback probe so we never patch factory vtables ahead of OptiScaler or Streamline
 std::atomic<bool> g_isolatedComposition{false};
@@ -713,12 +719,52 @@ CreateDxgiFactory2Fn g_originalCreateStreamlineDxgiFactory2 = nullptr;
 
     // 检测到帧生成底层真实交换链近期在活跃呈现时，本线程只绘制共享叠加层纹理，由底层真实交换链在每帧（真实帧与插帧）后置合成
     // When the frame-generation underlying real swap chain has presented recently, only draw the shared overlay texture here and let the real swap chain composite post-FG on every real and generated frame
+    // 存活判定带迟滞（hysteresis）：原生链一旦确认存活（身份匹配且有呈现记录），静默宽限期放宽到
+    // kPostFgSilenceGraceMs，而不是 250ms 硬超时。always-on-top 窗口（如 StrokesPlus.net）显示/隐藏时，
+    // DWM 会在独立翻转与合成翻转之间切换、Streamline FG 也可能随之暂停，原生链短暂停止呈现而应用链照常
+    // 呈现；250ms 硬超时会让本线程在“只录制供原生链合成”与“直接渲染提交”之间来回翻转——每次翻转都会清掉
+    // g_postFgOverlayReady（原生链随之停止合成，叠加层整帧消失）、在应用链上重放完整渲染（叠加层被烘进 FG
+    // 输入帧，恢复合成后再次叠加形成重影），还可能触发重绑并释放游戏帧副本纹理，表现为叠加层闪烁。
+    // alt+tab 时游戏整体停止呈现、Present 钩子不再被调用，不存在这种半在线翻转，行为不受影响；帧生成真正
+    // 关闭时原生链通常被销毁重建（配对身份变化或记录被淘汰），会立即回退，不受宽限期拖累。
+    // Liveness check with hysteresis: once the native chain is confirmed alive (identity matched and has a
+    // present record), the silence grace widens to kPostFgSilenceGraceMs instead of a hard 250ms timeout.
+    // When an always-on-top window (e.g. StrokesPlus.net) shows/hides, DWM switches between independent and
+    // composed flip and Streamline FG may pause with it, so the native chain briefly stops presenting while
+    // the app chain keeps going; a hard 250ms timeout flips this thread between "record-only for native
+    // compositing" and "direct render+submit" — each flip clears g_postFgOverlayReady (the native chain stops
+    // compositing and the overlay vanishes for whole frames), replays the full render on the app chain (the
+    // overlay is baked into FG input frames and composited again after resume, causing double images), and can
+    // trigger rebinds that release the game-frame copy texture: visible overlay flicker. On alt+tab the game
+    // stops presenting entirely so the hook is not called and no half-online flip occurs; when FG is genuinely
+    // turned off the native chain is usually destroyed and recreated (pairing identity changes or the record
+    // is evicted), which falls back immediately regardless of the grace period.
+    constexpr ULONGLONG kPostFgSilenceGraceMs = 5000;
+    const ULONGLONG nativePresentTick = g_postFgNativePresentTick.load(std::memory_order_acquire);
     const bool postFgActive =
         pairedNativeSwapChain != nullptr &&
         pairedNativeQueue != nullptr &&
         pairedNativeIdentity != 0 &&
+        nativePresentTick != 0 &&
         g_postFgNativeSwapChainIdentity.load(std::memory_order_acquire) == pairedNativeIdentity &&
-        (now - g_postFgNativePresentTick.load(std::memory_order_acquire)) <= 250;
+        (now - nativePresentTick) <= kPostFgSilenceGraceMs;
+
+    // 存在配对原生链时记录激活状态翻转，方便从日志定位 always-on-top 窗口引发的抖动；
+    // 首次评估只记录状态不写日志，之后每次翻转限一条
+    // Log activation-state flips while a paired native chain exists, so always-on-top-window-induced
+    // flapping is diagnosable from the log; the first evaluation only records the state, and each
+    // subsequent flip emits one line
+    if (pairedNativeSwapChain != nullptr && pairedNativeIdentity != 0) {
+        const int state = postFgActive ? 1 : 0;
+        const int previous = g_postFgAppChainState.exchange(state, std::memory_order_acq_rel);
+        if (previous >= 0 && previous != state) {
+            LogInfo("post_fg_app_chain_state=%d; silence_ms=%llu; native_swap_chain=0x%llx",
+                    state,
+                    static_cast<unsigned long long>(
+                        nativePresentTick != 0 ? now - nativePresentTick : 0),
+                    static_cast<unsigned long long>(pairedNativeIdentity));
+        }
+    }
 
     if (postFgActive) {
         if (!g_postFgLogged.exchange(true, std::memory_order_acq_rel)) {

@@ -55,6 +55,11 @@ public:
     // When bold is true the glyph is rasterized with synthetic bold: the outline is expanded along its normals
     // by about 1/24 em before rendering (FreeType outline embolden). Advances and metrics are unchanged, so
     // layouts need no rebuild; bitmap glyphs have no outline to expand and stay as they are.
+    // 栅格化启用 light hinting（竖笔画网格拟合，与 DirectWrite 默认渲染口径一致），并对覆盖率套用
+    // DirectWrite 默认 gamma=1.8 的校正表；两项都只影响字形位图本身，不影响 advance 与度量。
+    // Rasterization enables light hinting (vertical-stem grid fitting, matching DirectWrite's default
+    // rendering convention) and applies DirectWrite's default gamma=1.8 correction LUT to the coverage;
+    // both only affect the glyph bitmap itself, never advances or metrics.
     bool Rasterize(std::uint32_t index, float pixelSize, GlyphMask& result, bool bold = false);
     // 读取字面垂直度量；失败时返回 false，调用方按字号比例兜底。
     // Read the face's vertical metrics; false on failure, so callers can fall back to a size ratio.

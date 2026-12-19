@@ -1,4 +1,5 @@
 #include "cmm_gpu_draw.h"
+#include "cmm_path_tessellation.h"
 
 #include "core/cmm_log.h"
 #include "overlay/ui/cmm_ui_text_shadow.h"
@@ -31,9 +32,24 @@ constexpr unsigned kUiAtlasPitch = GpuDrawBatch::UiAtlasWidth * 4;
 // Byte size of one UI atlas slice: 2048x2048 BGRA8 = 16MB; slice pixels sit back to back in the batch vector.
 constexpr size_t kUiSliceBytes = size_t(GpuDrawBatch::UiAtlasWidth) * GpuDrawBatch::UiAtlasHeight * 4;
 
-std::uint64_t NextGlyphRevision() {
+std::uint64_t NextAtlasRevision() {
     static std::atomic<std::uint64_t> revision{0};
     return 1 + revision.fetch_add(1, std::memory_order_relaxed);
+}
+
+// 字形图集代际：与 NextGlyphRevision 同款的全局单调计数器。必须全局唯一而不是批次内递增——overlay 批次与
+// 紧凑 HUD 批次共享同一个 GpuDraw11/GpuDraw12绘制器，两个批次的代际若各自从 0 递增会偶然相等，后端就会
+// 误判「行内容未变」而跳过本该整段重传的上传，画出另一个批次的字形。全局唯一值让「代际相等」严格等价于
+// 「同一血统、仅尾部追加」，后端据此安全地只上传新增行。
+// Glyph atlas generation: a global monotonic counter like NextGlyphRevision. It must be globally unique rather
+// than a per-batch increment — the overlay batch and the compact HUD batch share one GpuDraw11/GpuDraw12
+// drawer, and two per-batch counters starting at 0 can collide, making the backend mistake "rows unchanged"
+// and skip a required full re-upload, drawing the other batch's glyphs. Globally unique values make "equal
+// generation" strictly equivalent to "same lineage, tail-appends only", which is what justifies uploading only
+// the new rows.
+std::uint64_t NextGlyphGeneration() {
+    static std::atomic<std::uint64_t> generation{0};
+    return 1 + generation.fetch_add(1, std::memory_order_relaxed);
 }
 
 // 图层退化的原因。每个原因每会话只报一次：一层跑不了滤镜不该逐帧刷屏，但也不能一声不响。
@@ -253,115 +269,28 @@ bool Valid(const CrimsonDrawCommand& command) {
     return true;
 }
 
-// ---- 多边形三角化 ----
-// 耳切法处理凹简单多边形；非简单输入（自相交、退化边）由调用方退化为扇形，绝不丢形状。
-// Ear clipping handles concave simple polygons; non-simple input (self-intersecting, degenerate edges) degrades to
-// a fan in the caller instead of losing the shape.
 constexpr float kCrossEpsilon = 1.0e-6f;
-
-// 简单性判定是 O(n²)：点数很大时跳过它，耳切卡住后同样退化到扇形，
-// 于是 MaxPathPoints 的 4096 点也不会拖慢一帧。
-// The simplicity test is O(n²): above this size it is skipped and a stalled ear clip still degrades to a fan, so a
-// 4096-point path never stalls a frame.
-constexpr unsigned kSimpleTestLimit = 512u;
-constexpr unsigned kMaxBatchPathPoints = GpuDrawBatch::MaxPathPoints;
-
-float Cross(const Point& a, const Point& b, const Point& c) noexcept {
-    return (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
-}
-
 bool SamePoint(const Point& a, const Point& b) noexcept { return a.x == b.x && a.y == b.y; }
 
-float SignedArea(const Point* points, unsigned count) noexcept {
-    float twice = 0.0f;
-    for (unsigned i = 0, previous = count - 1; i < count; previous = i++)
-        twice += points[previous].x * points[i].y - points[i].x * points[previous].y;
-    return twice * 0.5f;
-}
+struct PathTriangle {
+    Point a, b, c;
+    float ca, cb, cc;
+};
 
-// 三角形的有向面积为正时，点落在三条边左侧即在内部；符号反过来同样成立。
-// With a positive oriented area a point inside sits on the left of all three edges, and mirrored input holds too.
-bool PointInTriangle(const Point& point, const Point& a, const Point& b, const Point& c, bool positive) noexcept {
-    const float d1 = Cross(a, b, point), d2 = Cross(b, c, point), d3 = Cross(c, a, point);
-    return positive ? (d1 >= 0.0f && d2 >= 0.0f && d3 >= 0.0f) : (d1 <= 0.0f && d2 <= 0.0f && d3 <= 0.0f);
-}
+struct CachedStroke {
+    std::vector<Point> points;
+    std::vector<PathTriangle> triangles;
+    float stroke = 0.f;
+    bool closed = false;
+    bool aliased = false;
+};
 
-bool OnSegment(const Point& a, const Point& b, const Point& point) noexcept {
-    return (std::min)(a.x, b.x) <= point.x && point.x <= (std::max)(a.x, b.x) &&
-           (std::min)(a.y, b.y) <= point.y && point.y <= (std::max)(a.y, b.y);
-}
-
-// 线段相交判定，含共线接触：端点落在另一条线段上同样算相交。
-// Segment intersection including collinear contact: an endpoint lying on the other segment counts as well.
-bool SegmentsIntersect(const Point& a, const Point& b, const Point& c, const Point& d) noexcept {
-    const float d1 = Cross(a, b, c), d2 = Cross(a, b, d), d3 = Cross(c, d, a), d4 = Cross(c, d, b);
-    if (((d1 > kCrossEpsilon && d2 < -kCrossEpsilon) || (d1 < -kCrossEpsilon && d2 > kCrossEpsilon)) &&
-        ((d3 > kCrossEpsilon && d4 < -kCrossEpsilon) || (d3 < -kCrossEpsilon && d4 > kCrossEpsilon))) return true;
-    if (std::fabs(d1) <= kCrossEpsilon && OnSegment(a, b, c)) return true;
-    if (std::fabs(d2) <= kCrossEpsilon && OnSegment(a, b, d)) return true;
-    if (std::fabs(d3) <= kCrossEpsilon && OnSegment(c, d, a)) return true;
-    if (std::fabs(d4) <= kCrossEpsilon && OnSegment(c, d, b)) return true;
-    return false;
-}
-
-// 简单多边形判定：不相邻的边不得相交，且不得有重合顶点造成的退化边。
-// Simple-polygon test: non-adjacent edges may not intersect and no degenerate edge may repeat a vertex.
-// 点数已由路径上限约束，O(n²) 在最坏 256 点下约为三万次比较。
-// The path cap bounds the point count, so the O(n²) test stays near thirty thousand comparisons for 256 points.
-bool SimplePolygon(const Point* points, unsigned count) {
-    for (unsigned i = 0; i < count; ++i) {
-        const Point& a = points[i];
-        const Point& b = points[(i + 1) % count];
-        if (SamePoint(a, b)) return false;
-        for (unsigned j = i + 2; j < count; ++j) {
-            if ((j + 1) % count == i) continue;   // 相邻边共享顶点，不算相交
-            if (SegmentsIntersect(a, b, points[j], points[(j + 1) % count])) return false;
-        }
-    }
-    return true;
-}
-
-// 耳切三角化：返回三角形顶点下标三元组。卡住时返回空表，由调用方退化到扇形。
-// Ear-clip triangulation returning index triples. A stalled pass returns an empty list so the caller can fall back
-// to a fan.
-std::vector<unsigned> EarClip(const Point* points, unsigned count) {
-    std::vector<unsigned> triangles;
-    if (count < 3) return triangles;
-    const float area = SignedArea(points, count);
-    if (std::fabs(area) <= kCrossEpsilon) return triangles;
-    // 逆时针化：有向面积为负时按逆序读取，避免再复制一份点数组。
-    // Normalize to counter-clockwise: a negative area reads the ring backwards instead of copying the points.
-    std::vector<unsigned> ring(count);
-    for (unsigned i = 0; i < count; ++i) ring[i] = area > 0.0f ? i : count - 1 - i;
-    triangles.reserve(std::size_t(count - 2) * 3);
-    while (ring.size() >= 3) {
-        bool clipped = false;
-        for (std::size_t i = 0; i < ring.size(); ++i) {
-            const unsigned previous = ring[(i + ring.size() - 1) % ring.size()];
-            const unsigned current = ring[i];
-            const unsigned next = ring[(i + 1) % ring.size()];
-            const Point& a = points[previous];
-            const Point& b = points[current];
-            const Point& c = points[next];
-            if (Cross(a, b, c) <= kCrossEpsilon) continue;   // 反身顶点或共线：不是耳
-            bool blocked = false;
-            for (const unsigned other : ring) {
-                if (other == previous || other == current || other == next) continue;
-                if (PointInTriangle(points[other], a, b, c, true)) { blocked = true; break; }
-            }
-            if (blocked) continue;
-            triangles.push_back(previous);
-            triangles.push_back(current);
-            triangles.push_back(next);
-            ring.erase(ring.begin() + static_cast<std::ptrdiff_t>(i));
-            clipped = true;
-            break;
-        }
-        if (!clipped) return {};
-    }
-    return triangles;
-}
-
+// 几何与画笔和设备无关；每个绘制线程复用少量路线，不缓存裁剪或最终实例。
+// Geometry is independent of paint and device. Each drawing thread retains a few paths without clip or instances.
+struct StrokeCache {
+    std::array<CachedStroke, 4> paths;
+    unsigned replace = 0;
+};
 // 形状以像素距离计算覆盖率。图像和字形共用预乘 BGRA 图集。
 // Shapes use pixel-distance coverage. Images and glyphs share a premultiplied BGRA atlas.
 constexpr char kShader[] = R"hlsl(
@@ -418,6 +347,7 @@ cbuffer Frame : register(b0) { float2 size; float white; float pad; };
 struct Vertex {
     float4 position : SV_POSITION;
     nointerpolation uint shapeId : INDEX;
+    float coverage : TEXCOORD0;
 };
 Vertex VS(uint vertex : SV_VertexID, uint id : SV_InstanceID) {
     Instance item = instances[id];
@@ -433,12 +363,13 @@ Vertex VS(uint vertex : SV_VertexID, uint id : SV_InstanceID) {
         float2 perpendicular = float2(-axis.y, axis.x);
         float pad = item.params.y * 0.5 + 1;
         position = start + axis * lerp(-pad, length0 + pad, uv.x) + perpendicular * lerp(-pad, pad, uv.y);
-    } else if (kind == 7 || kind == 8) {
+    } else if (kind == 7 || kind == 8 || kind == 11) {
         // 三角形：三个顶点直接来自实例（p0=bounding.xy、p1=bounding.zw、p2=params.yz）；
         // 六次顶点调用里的第二个三角形退化成一个点，保证同一像素只被混合一次。
         // Triangle: the three vertices come straight from the instance (p0=bounds.xy, p1=bounds.zw,
         // p2=params.yz); the second triangle of the six vertex calls collapses to one point so no pixel is
-        // blended twice.
+        // blended twice. kind 11（CPU 细分三角形）与 kind 7 顶点布局相同。
+        // kind 11 (CPU-tessellated triangle) shares the kind 7 vertex layout.
         position = vertex >= 3 ? item.bounds.xy
             : (vertex == 2 ? item.params.yz : (vertex == 1 ? item.bounds.zw : item.bounds.xy));
     } else if (kind < 2) {
@@ -453,6 +384,7 @@ Vertex VS(uint vertex : SV_VertexID, uint id : SV_InstanceID) {
     Vertex output;
     output.position = float4(position / size * float2(2, -2) + float2(-1, 1), 0, 1);
     output.shapeId = id;
+    output.coverage = kind == 11 ? item.uvRect[vertex % 3] : 1.f;
     return output;
 }
 float3 LinearSrgb(float3 value) {
@@ -562,69 +494,15 @@ float4 PS(Vertex input) : SV_TARGET {
         color.a *= shapeClipCoverage;
         return float4(color.rgb * color.a, color.a);
     }
-    if (kind == 9 || kind == 10) {
-        // 单遍路径实例：填充（kind 9）与描边（kind 10）各只发射一个实例，顶点与裁剪路径共用 t4 缓冲，
-        // 整个形状在一个实例里完成一次混合 —— 顶点处不再有线段/圆盘/三角形叠加的重复混合，
-        // 相邻三角形共享边的双重抗锯齿接缝也随耳切发射一并消失。
-        // Single-pass path instances: a fill (kind 9) or a stroke (kind 10) emits exactly one instance whose
-        // vertices share the t4 buffer with clip paths, so the whole shape blends once — no repeated blending
-        // from segment/disc/triangle stacking at vertices, and the double-AA seams between adjacent
-        // triangles disappear along with the ear-clip emission.
-        // 填充用非零环绕判定内部，再取到折线的最小距离做 1 像素解析抗锯齿；描边取到各线段的最小距离
-        // 减半宽，圆角连接与圆头端帽由距离场天然成立。uvRect.xy 借作顶点偏移与点数。
-        // A fill tests nonzero winding for the interior and takes the minimum distance to the polyline for a
-        // one-pixel analytic edge; a stroke takes the minimum distance to the segments minus half the width,
-        // so round joins and round caps fall out of the distance field. uvRect.xy borrows as the vertex
-        // offset and count.
-        const uint start = uint(item.uvRect.x + 0.5);
-        const uint vertexCount = uint(item.uvRect.y + 0.5);
-        if (vertexCount < 2) discard;
-        float distanceSquared = 3.402823466e+38;
-        float signedDistance = 0.0;
-        if (kind == 9) {
-            int winding = 0;
-            for (uint vertexIndex = 0, previous = vertexCount - 1; vertexIndex < vertexCount; previous = vertexIndex++) {
-                float2 a = clipPathVertices[start + previous];
-                float2 b = clipPathVertices[start + vertexIndex];
-                float2 segment = b - a;
-                float segmentLength = max(dot(segment, segment), 0.000001);
-                float t = saturate(dot(p - a, segment) / segmentLength);
-                float2 delta = p - (a + t * segment);
-                distanceSquared = min(distanceSquared, dot(delta, delta));
-                // 非零环绕：向上穿越且点在边左侧记 +1，向下穿越且在右侧记 -1。
-                // Nonzero winding: an upward crossing with the point left of the edge counts +1, a downward
-                // crossing with the point right of it counts -1.
-                float cross = segment.x * (p.y - a.y) - segment.y * (p.x - a.x);
-                if (a.y <= p.y) {
-                    if (b.y > p.y && cross > 0.0) ++winding;
-                } else if (b.y <= p.y && cross < 0.0) --winding;
-            }
-            signedDistance = (winding != 0 ? -1.0 : 1.0) * sqrt(distanceSquared);
-        } else {
-            // 描边：闭合折线多一条 首->尾 边；零长度边退化成到端点的距离，无害。
-            // A stroke: a closed polyline adds one first->last edge; a zero-length edge degrades to the
-            // distance to its endpoint, which is harmless.
-            const uint edgeCount = item.params.z > 0.5 ? vertexCount : vertexCount - 1;
-            for (uint edgeIndex = 0; edgeIndex < edgeCount; ++edgeIndex) {
-                float2 a = clipPathVertices[start + edgeIndex];
-                float2 b = clipPathVertices[start + (edgeIndex + 1) % vertexCount];
-                float2 segment = b - a;
-                float2 d = p - a;
-                float t = saturate(dot(d, segment) / max(dot(segment, segment), 0.00001));
-                float2 delta = d - segment * t;
-                distanceSquared = min(distanceSquared, dot(delta, delta));
-            }
-            signedDistance = sqrt(distanceSquared) - item.params.y * 0.5;
-        }
-        const float coverage = aliased ? (signedDistance < 0.0 ? 1.0 : 0.0) : saturate(0.5 - signedDistance);
+    if (kind == 11) {
         if ((item.gradientEnabled & 1) != 0) {
             float t = GradientAmount(p, item.gradientBounds, item.uvBasis.x, item.uvBasis.y, item.gradientAxis);
             t = TileGradient(t, item.gradientTiling, item.gradientScale, item.gradientOffset);
             color = lerp(item.color, item.color2, t);
         }
-        color.a *= coverage;
+        if (input.coverage <= 0) discard;
+        color.a *= input.coverage * shapeClipCoverage;
         if (white > 0) color.rgb = LinearSrgb(color.rgb) * (white / 80.0);
-        color.a *= shapeClipCoverage;
         return float4(color.rgb * color.a, color.a);
     }
     if (kind == 6) {
@@ -914,7 +792,11 @@ void Transition(ID3D12GraphicsCommandList* list, ID3D12Resource* resource,
 void GpuDrawBatch::SetFont(NativeFont* font) {
     if (font == font_) return;
     font_ = font;
-    glyphRevision_ = NextGlyphRevision();
+    glyphRevision_ = NextAtlasRevision();
+    // 缓存清空后游标回绕、旧行会被重写：换取全新全局唯一代际，后端据此整段重传而不是只传尾行。
+    // The cache clear rewinds the cursor and old rows get rewritten: take a fresh globally unique generation so
+    // backends re-upload the whole atlas instead of only the tail rows.
+    glyphGeneration_ = NextGlyphGeneration();
     glyphs_.clear();
     // 整行阴影缓存的图集区域随字形缓存一并失效，必须同时清空。
     // Whole-line shadow cache entries point into atlas space reused by the glyph cache; clear together.
@@ -925,6 +807,7 @@ void GpuDrawBatch::SetFont(NativeFont* font) {
 
 void GpuDrawBatch::Begin(NativeFont* font) {
     SetFont(font);
+    if (!glyphGeneration_) glyphGeneration_ = NextGlyphGeneration();
     // 固定的 50% 阈值存在死区：图像从图集底部向上分配（imageY_ 递减），图像占用超过一半后字形会先撞到
     // imageY_ 而 Allocate 失败，50% 阈值却永远触发不到，字形分配就此永久失败。这里补充间隙检查：
     // 字形区底边（glyphTop）与图像区顶边（imageY_，此处仍是上一帧的值，本帧重置在下方）之间的空隙
@@ -939,7 +822,11 @@ void GpuDrawBatch::Begin(NativeFont* font) {
     const unsigned glyphTop = glyphY_ + glyphRowHeight_;
     if (glyphTop > AtlasHeight / 2 ||
         glyphTop + (AtlasHeight - imageY_) + AtlasHeight / 4 > AtlasHeight) {
-        glyphRevision_ = NextGlyphRevision();
+        glyphRevision_ = NextAtlasRevision();
+        // 同 SetFont：缓存清空伴随游标回绕，换取全新全局唯一代际供后端判断整段重传。
+        // Same as SetFont: the cache clear rewinds the cursor, so take a fresh globally unique generation for
+        // the backends' full re-upload decision.
+        glyphGeneration_ = NextGlyphGeneration();
         glyphs_.clear();
         // 整行阴影缓存与字形缓存共用图集空间，清字形缓存时必须一并清空。
         // The whole-line shadow cache shares atlas space with the glyph cache; clear both together.
@@ -964,6 +851,7 @@ void GpuDrawBatch::Begin(NativeFont* font) {
         uiCurrentSlice_ = 0;
         if (!uiAtlas_.empty()) std::fill(uiAtlas_.begin(), uiAtlas_.end(), 0);
         ++uiRevision_;
+        uiUploadRevision_ = NextAtlasRevision();
         uiRepackPending_ = false;
         // 新的一代从零测量；失败计数保留整个批次生命周期。
         // A new epoch measures from zero; the failure counter keeps the batch lifetime.
@@ -1217,8 +1105,7 @@ bool GpuDrawBatch::AddPath(const CrimsonDrawCommand& command) {
     unsigned used = 0;
     for (unsigned i = 0; i < count; ++i) {
         const Point point{command.path_points[i].x, command.path_points[i].y};
-        const bool closes = command.kind == CRIMSON_DRAW_PATH_FILL && used > 1 && SamePoint(points[0], point);
-        if (!closes && (used == 0 || !SamePoint(points[used - 1], point))) points[used++] = point;
+        if (used == 0 || !SamePoint(points[used - 1], point)) points[used++] = point;
     }
     if (command.kind == CRIMSON_DRAW_PATH_STROKE)
         return StrokePath(points, used, command.color, command.stroke_width, false, nullptr);
@@ -1256,200 +1143,129 @@ bool GpuDrawBatch::Triangle(const Point& p0, const Point& p1, const Point& p2, C
     return true;
 }
 
-// 填充路径：整个多边形发射为一个 kind 9 单遍实例，顶点追加进与裁剪路径共用的共享缓冲，
-// 着色器用非零环绕 + 最小距离一次性给出覆盖率 —— 同一像素只混合一次，耳切三角形之间
-// 共享边的双重抗锯齿接缝不再存在。顶点缓冲溢出的极端批次回退到逐三角形发射。
-// Fill path: the whole polygon is emitted as one kind 9 single-pass instance with its vertices appended to
-// the shared buffer that clip paths use; the shader derives coverage in one pass from nonzero winding plus
-// the minimum distance, so each pixel blends once and the double-AA seams between ear-clip triangles on
-// shared edges are gone. Batches that overflow the vertex buffer fall back to per-triangle emission.
 bool GpuDrawBatch::FillPath(const Point* points, unsigned count, CrimsonColorRGBA color, const Rect* clip) {
-    if (!points || count < 3 || count > kMaxBatchPathPoints) return acceptedAll_ = false;
-    for (unsigned i = 0; i < count; ++i)
-        if (!std::isfinite(points[i].x) || !std::isfinite(points[i].y)) return acceptedAll_ = false;
-    if (clipPathVertices_.size() + count > MaxClipPathVertices)
-        return FillPathTriangles(points, count, color, clip);
-    if (instances_.size() >= MaxInstances) return acceptedAll_ = false;
-    const std::size_t first = instances_.size();
-    const auto offset = static_cast<std::uint32_t>(clipPathVertices_.size());
-    float left = points[0].x, top = points[0].y, right = points[0].x, bottom = points[0].y;
-    for (unsigned i = 0; i < count; ++i) {
-        clipPathVertices_.push_back(points[i]);
-        left = (std::min)(left, points[i].x);
-        top = (std::min)(top, points[i].y);
-        right = (std::max)(right, points[i].x);
-        bottom = (std::max)(bottom, points[i].y);
-    }
-    Instance instance{};
-    // 包围框外扩 1 像素，给 1 像素解析抗锯齿的渐变带留出着色范围；顶点偏移与点数借 texture.xy 携带，
-    // 与 kind 7 三角形借 params.yz 存第三个顶点同一个口径（不新增实例字段）。
-    // The bounding box grows by 1 pixel so the one-pixel analytic edge has room to shade; the vertex offset
-    // and count ride in texture.xy, the same no-new-fields convention as kind 7 triangles borrowing params.yz.
-    instance.bounds[0] = left - 1.0f;
-    instance.bounds[1] = top - 1.0f;
-    instance.bounds[2] = right + 1.0f;
-    instance.bounds[3] = bottom + 1.0f;
-    instance.color[0] = color.r / 255.f;
-    instance.color[1] = color.g / 255.f;
-    instance.color[2] = color.b / 255.f;
-    instance.color[3] = color.a / 255.f;
-    instance.params[0] = 9.f;
-    instance.params[3] = float(static_cast<std::uint32_t>(blend_));
-    instance.texture[0] = float(offset);
-    instance.texture[1] = float(count);
-    instance.gradientEnabled = aliased_ ? 0x80000000u : 0u;
-    if (clip) {
-        instance.clip[0] = clip->left;
-        instance.clip[1] = clip->top;
-        instance.clip[2] = clip->right;
-        instance.clip[3] = clip->bottom;
-    }
-    instances_.push_back(instance);
-    ApplyClipState(first);
-    return true;
+    return TessellatePath(points, count, color, 0.f, true, clip);
 }
 
-// 填充路径的旧口径：耳切三角化后逐三角形发射，自相交输入退化为扇形而不是丢弃。
-// 仅在共享顶点缓冲溢出时作为回退使用（见 FillPath）。
-// Fill path, legacy form: ear-clip triangulation emitted triangle by triangle; self-intersecting input
-// degrades to a fan instead of being dropped. Only used as the fallback when the shared vertex buffer
-// overflows (see FillPath).
-bool GpuDrawBatch::FillPathTriangles(const Point* points, unsigned count, CrimsonColorRGBA color, const Rect* clip) {
-    if (!points || count < 3 || count > kMaxBatchPathPoints) return acceptedAll_ = false;
-    for (unsigned i = 0; i < count; ++i)
-        if (!std::isfinite(points[i].x) || !std::isfinite(points[i].y)) return acceptedAll_ = false;
-    // 非简单多边形（自相交、退化边）无法耳切：以首个顶点为轴的扇形覆盖同一顶点序列。
-    // 形状保持连续，重叠区域由三角形叠加得到，符合非零环绕的视觉结果。
-    // A non-simple polygon (self-intersecting, degenerate edges) cannot be ear clipped: a fan around the first
-    // vertex covers the same vertex sequence, so the shape stays continuous and overlaps accumulate exactly as
-    // the nonzero winding rule looks.
-    const auto emitFan = [&] {
-        for (unsigned i = 1; i + 1 < count; ++i)
-            if (!Triangle(points[0], points[i], points[i + 1], color, clip)) return false;
-        return true;
-    };
-    if (count > kSimpleTestLimit) {
-        // 大路径只做耳切；卡住时同样退化到扇形，把 O(n²) 的简单性判定挡在帧预算之外。
-        // A large path is ear clipped alone; a stall still degrades to the fan, keeping the O(n²) simplicity test off
-        // the frame budget.
-        const auto large = EarClip(points, count);
-        if (large.empty()) return emitFan();
-        for (std::size_t i = 0; i + 2 < large.size(); i += 3)
-            if (!Triangle(points[large[i]], points[large[i + 1]], points[large[i + 2]], color, clip)) return false;
-        return true;
-    }
-    if (!SimplePolygon(points, count)) return emitFan();
-    const auto triangles = EarClip(points, count);
-    if (triangles.empty()) return emitFan();
-    for (std::size_t i = 0; i + 2 < triangles.size(); i += 3)
-        if (!Triangle(points[triangles[i]], points[triangles[i + 1]], points[triangles[i + 2]], color, clip))
-            return false;
-    return true;
-}
-
-// 描边路径：整条折线发射为一个 kind 10 单遍实例，着色器取像素到各线段的最小距离减半宽，
-// 圆角连接与圆头端帽由距离场天然成立 —— 顶点处不再叠加线段胶囊与圆盘的重复混合，
-// 半透明折线上的「亮点」因此消失。顶点缓冲溢出的极端批次回退到线段+圆盘发射。
-// Stroke path: the whole polyline is emitted as one kind 10 single-pass instance; the shader takes the
-// minimum distance from the pixel to every segment minus half the width, so round joins and round caps
-// fall out of the distance field — no more repeated blending from stacked segment capsules and discs at
-// vertices, and the bright dots on semi-transparent polylines are gone. Batches that overflow the vertex
-// buffer fall back to segment+disc emission.
 bool GpuDrawBatch::StrokePath(const Point* points, unsigned count, CrimsonColorRGBA color, float stroke,
                              bool closed, const Rect* clip) {
-    if (!points || count < 2 || count > kMaxBatchPathPoints) return acceptedAll_ = false;
-    if (!std::isfinite(stroke) || stroke < 0.0f) return acceptedAll_ = false;
-    for (unsigned i = 0; i < count; ++i)
-        if (!std::isfinite(points[i].x) || !std::isfinite(points[i].y)) return acceptedAll_ = false;
-    // 0 视为 1 像素，与既有 DrawLine 与图形实例的描边约定一致。
-    // Zero becomes one pixel, matching the existing DrawLine and shape-instance stroke convention.
-    const float width = stroke > 0.0f ? stroke : 1.0f;
-    if (clipPathVertices_.size() + count > MaxClipPathVertices)
-        return StrokePathSegments(points, count, color, stroke, closed, clip);
-    if (instances_.size() >= MaxInstances) return acceptedAll_ = false;
-    const std::size_t first = instances_.size();
-    const auto offset = static_cast<std::uint32_t>(clipPathVertices_.size());
-    float left = points[0].x, top = points[0].y, right = points[0].x, bottom = points[0].y;
+    if (!std::isfinite(stroke) || stroke < 0.f) return acceptedAll_ = false;
+    return TessellatePath(points, count, color, stroke > 0.f ? stroke : 1.f, closed, clip);
+}
+
+bool GpuDrawBatch::TessellatePath(const Point* points, unsigned count, CrimsonColorRGBA color,
+                                 float stroke, bool closed, const Rect* clip) {
+    if (!points || count < (stroke > 0.f ? 2u : 3u) || count > MaxPathPoints) return acceptedAll_ = false;
+    tessPoints_.clear();
+    tessPoints_.reserve(count);
     for (unsigned i = 0; i < count; ++i) {
-        clipPathVertices_.push_back(points[i]);
-        left = (std::min)(left, points[i].x);
-        top = (std::min)(top, points[i].y);
-        right = (std::max)(right, points[i].x);
-        bottom = (std::max)(bottom, points[i].y);
+        // 先应用变换，再按设备像素细分；描边宽度和抗锯齿带沿用设备像素语义。
+        // Apply the transform before tessellating so stroke width and coverage stay in device pixels.
+        const Point p = transform_.Apply(points[i].x, points[i].y);
+        if (!std::isfinite(p.x) || !std::isfinite(p.y) || std::fabs(p.x) > TESS_MAX_VALID_INPUT_VALUE ||
+            std::fabs(p.y) > TESS_MAX_VALID_INPUT_VALUE) return acceptedAll_ = false;
+        if (tessPoints_.empty() || p.x != tessPoints_.back().x || p.y != tessPoints_.back().y) tessPoints_.push_back(p);
     }
-    Instance instance{};
-    // 包围框按半宽 + 1 像素外扩，覆盖圆头端帽与抗锯齿渐变带；闭合标志落在 params.z，
-    // 顶点偏移与点数借 texture.xy（与 kind 9 同口径）。
-    // The bounding box grows by half the width plus 1 pixel to cover round caps and the AA ramp; the closed
-    // flag rides in params.z and the vertex offset/count in texture.xy (same convention as kind 9).
-    const float pad = width * 0.5f + 1.0f;
-    instance.bounds[0] = left - pad;
-    instance.bounds[1] = top - pad;
-    instance.bounds[2] = right + pad;
-    instance.bounds[3] = bottom + pad;
-    instance.color[0] = color.r / 255.f;
-    instance.color[1] = color.g / 255.f;
-    instance.color[2] = color.b / 255.f;
-    instance.color[3] = color.a / 255.f;
-    instance.params[0] = 10.f;
-    instance.params[1] = width;
-    instance.params[2] = closed ? 1.f : 0.f;
-    instance.params[3] = float(static_cast<std::uint32_t>(blend_));
-    instance.texture[0] = float(offset);
-    instance.texture[1] = float(count);
-    instance.gradientEnabled = aliased_ ? 0x80000000u : 0u;
-    if (clip) {
-        instance.clip[0] = clip->left;
-        instance.clip[1] = clip->top;
-        instance.clip[2] = clip->right;
-        instance.clip[3] = clip->bottom;
+    if (closed && tessPoints_.size() > 1 && tessPoints_.front().x == tessPoints_.back().x &&
+        tessPoints_.front().y == tessPoints_.back().y) tessPoints_.pop_back();
+    if (stroke == 0.f && tessPoints_.size() < 3) return true;
+    const float radius = stroke * 0.5f;
+    const bool useCache = stroke > 0.f && tessPoints_.size() >= 64;
+    const Point anchor = useCache ? tessPoints_.front() : Point{};
+    if (useCache) {
+        // 局部几何使屏幕平移复用细分；原点在发射时重新加回。
+        // Local geometry survives screen pans, and emission restores the current origin.
+        for (Point& p : tessPoints_) {
+            p.x -= anchor.x;
+            p.y -= anchor.y;
+        }
     }
-    instances_.push_back(instance);
+    const std::size_t first = instances_.size();
+    const auto emit = [&](Point a, Point b, Point c, float ca, float cb, float cc) {
+        const float area = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
+        if (std::fabs(area) <= kCrossEpsilon) return true;
+        a.x += anchor.x; a.y += anchor.y;
+        b.x += anchor.x; b.y += anchor.y;
+        c.x += anchor.x; c.y += anchor.y;
+        const float left = (std::min)({a.x, b.x, c.x}), right = (std::max)({a.x, b.x, c.x});
+        const float top = (std::min)({a.y, b.y, c.y}), bottom = (std::max)({a.y, b.y, c.y});
+        if (clip && (right <= clip->left || bottom <= clip->top || left >= clip->right || top >= clip->bottom)) return true;
+        if (instances_.size() >= MaxInstances) return false;
+        Instance instance{{a.x, a.y, b.x, b.y},
+            {color.r / 255.f, color.g / 255.f, color.b / 255.f, color.a / 255.f},
+            {11.f, c.x, c.y, float(static_cast<std::uint32_t>(blend_))}, {ca, cb, cc, 0.f}, {}};
+        instance.gradientEnabled = aliased_ ? 0x80000000u : 0u;
+        if (clip) {
+            instance.clip[0] = clip->left;
+            instance.clip[1] = clip->top;
+            instance.clip[2] = clip->right;
+            instance.clip[3] = clip->bottom;
+        }
+        instances_.push_back(instance);
+        return true;
+    };
+    const float fringe = aliased_ ? 0.f : (stroke > 0.f ? (std::min)(0.5f, radius * 0.75f) : 0.5f);
+    const float peak = !aliased_ && stroke > 0.f ? (std::min)(1.f, 0.5f + fringe) : 1.f;
+    const auto tessellate = [&](const auto& output) {
+        if (stroke == 0.f) {
+            bool handled = false;
+            if (!path_tessellation::ConvexFill(tessPoints_, fringe, output, handled)) return false;
+            if (handled) return true;
+        }
+        auto tess = path_tessellation::NewTess();
+        if (!tess) return false;
+        if (stroke > 0.f) {
+            path_tessellation::SimplifyStroke(tessPoints_, (std::min)(0.125f, radius * 0.25f));
+            path_tessellation::Stroke(tess.get(), std::span<const Point>(tessPoints_), radius, closed);
+        } else {
+            path_tessellation::Add(tess.get(), tessPoints_.data(), static_cast<int>(tessPoints_.size()));
+        }
+        return path_tessellation::Finish<Point>(tess.get(), fringe, peak, output);
+    };
+    const auto replay = [&](const CachedStroke& path) {
+        for (const auto& tri : path.triangles) {
+            if (!emit(tri.a, tri.b, tri.c, tri.ca, tri.cb, tri.cc)) return false;
+        }
+        return true;
+    };
+    const bool success = [&] {
+        if (!useCache) return tessellate(emit);
+        thread_local StrokeCache cache;
+        const auto sameLocalPoint = [this](const Point& a, const Point& b) {
+            const float tolerance = aliased_ ? 0.f : 1.f / 256.f;
+            return std::fabs(a.x - b.x) <= tolerance && std::fabs(a.y - b.y) <= tolerance;
+        };
+        for (const auto& path : cache.paths) {
+            if (path.stroke == stroke && path.closed == closed && path.aliased == aliased_ &&
+                std::equal(tessPoints_.begin(), tessPoints_.end(), path.points.begin(), path.points.end(), sameLocalPoint))
+                return replay(path);
+        }
+        constexpr std::size_t maxCachedTriangles = 32'768;
+        auto& path = cache.paths[cache.replace++ % cache.paths.size()];
+        path.points = tessPoints_;
+        path.triangles.clear();
+        path.stroke = 0.f;
+        const auto output = [&](const Point& a, const Point& b, const Point& c, float ca, float cb, float cc) {
+            if (path.triangles.size() < maxCachedTriangles) path.triangles.push_back({a, b, c, ca, cb, cc});
+            return emit(a, b, c, ca, cb, cc);
+        };
+        if (!tessellate(output)) return false;
+        if (path.triangles.size() < maxCachedTriangles) {
+            path.stroke = stroke;
+            path.closed = closed;
+            path.aliased = aliased_;
+        }
+        return true;
+    }();
+    if (!success) {
+        instances_.resize(first);
+        return acceptedAll_ = false;
+    }
     ApplyClipState(first);
     return true;
 }
-
-// 描边路径的旧口径：每条边一个线段实例（kind 2），每个顶点一个圆形连接或端帽（kind 1）。
-// 仅在共享顶点缓冲溢出时作为回退使用（见 StrokePath）。
-// Stroke path, legacy form: one segment instance per edge (kind 2) and one round join or cap per vertex
-// (kind 1). Only used as the fallback when the shared vertex buffer overflows (see StrokePath).
-bool GpuDrawBatch::StrokePathSegments(const Point* points, unsigned count, CrimsonColorRGBA color, float stroke,
-                                     bool closed, const Rect* clip) {
-    if (!points || count < 2 || count > kMaxBatchPathPoints) return acceptedAll_ = false;
-    if (!std::isfinite(stroke) || stroke < 0.0f) return acceptedAll_ = false;
-    for (unsigned i = 0; i < count; ++i)
-        if (!std::isfinite(points[i].x) || !std::isfinite(points[i].y)) return acceptedAll_ = false;
-    // 0 视为 1 像素，与既有 DrawLine 与图形实例的描边约定一致。
-    // Zero becomes one pixel, matching the existing DrawLine and shape-instance stroke convention.
-    const float width = stroke > 0.0f ? stroke : 1.0f;
-    const float radius = width * 0.5f;
-    // 闭合的两点路径只有一条边：重复一遍会画出两条重合线段并重复混合。
-    // A closed two-point path has one edge; repeating it would draw two coincident segments and blend twice.
-    const unsigned edges = closed && count > 2 ? count : count - 1;
-    for (unsigned i = 0; i < edges; ++i) {
-        const Point& a = points[i];
-        const Point& b = points[(i + 1) % count];
-        if (SamePoint(a, b)) continue;
-        // 线段沿用既有的 kind 2：两个后端都对它做解析抗锯齿。
-        // Segments reuse the existing kind 2, which both backends antialias analytically.
-        if (!Shape({a.x, a.y, b.x, b.y}, color, 2.f, width, 0.f, clip)) return false;
-    }
-    const auto disc = [&](const Point& center) {
-        return Shape({center.x - radius, center.y - radius, center.x + radius, center.y + radius},
-                     color, 1.f, 0.f, 0.f, clip);
-    };
-    // 内部顶点的圆头连接：闭合路径的每个顶点都是内部顶点。
-    // Round joins on interior vertices; every vertex of a closed path is an interior vertex.
-    for (unsigned i = closed ? 0u : 1u; i < count - (closed ? 0u : 1u); ++i)
-        if (!disc(points[i])) return false;
-    // 开放路径两端的圆头端帽：与连接同形，因此接缝与端点都不会露出缺口。
-    // Round caps at both ends of an open path: the same shape as a join, so neither joint nor end shows a gap.
-    if (!closed && (!disc(points[0]) || !disc(points[count - 1]))) return false;
-    return true;
-}
-
 void GpuDrawBatch::PutGlyph(const Region& region, const GlyphMask& mask) {
-    glyphRevision_ = NextGlyphRevision();
+    glyphRevision_ = NextAtlasRevision();
     for (unsigned y = 0; y < mask.height; ++y) {
         auto* row = atlas_.data() + size_t(region.y + y) * kAtlasPitch + region.x * 4;
         for (unsigned x = 0; x < mask.width; ++x) {
@@ -1873,7 +1689,7 @@ bool GpuDrawBatch::TextLine(std::string_view text, const CrimsonDrawCommand& com
 // 变换改写几何本身。规则与绘制目标 Surface::Emit/EmitRotated 的口径对齐：
 //  - 纯平移：直接平移几何，不换实例类型，因此未旋转的菜单记录的实例与今天逐字节相同；
 //  - 三角形（kind 7/8）：三个顶点逐个变换；线段（kind 2）：两个端点逐个变换，线宽保持，与 DrawLine 一致；
-//  - 单遍路径（kind 9/10）：共享顶点缓冲里的顶点逐个变换，包围框按变换后的顶点重算；
+//  - 路径三角形（kind 11）：细分前已应用变换，只需折算不透明度；
 //  - 位图四边形（kind 6）：原点与两条边向量一起变换，贴图跟着角点走，而不是被压成轴对齐包围框；
 //  - 旋转下的实心矩形（kind 0，无描边无圆角）：改成两个三角形，与 EmitRotated 完全相同；
 //  - 椭圆、圆角、渐变与字形图集位图在旋转下仍取四个角的包围框，与今天一致（记录为已知限制）。
@@ -1884,8 +1700,7 @@ bool GpuDrawBatch::TextLine(std::string_view text, const CrimsonDrawCommand& com
 //    instances to today;
 //  - triangles (kind 7/8): transform the three vertices; segments (kind 2): transform both endpoints and keep the
 //    width, matching DrawLine;
-//  - single-pass paths (kind 9/10): transform each vertex in the shared vertex buffer and recompute the bounding
-//    box from the transformed vertices;
+//  - path triangles (kind 11): transform was applied before tessellation, so only apply opacity here;
 //  - bitmap quads (kind 6): transform the origin together with the two edge vectors, so the texture follows the
 //    corners instead of collapsing into an axis-aligned box;
 //  - a solid rectangle under rotation (kind 0, no stroke, no rounding): becomes two triangles, exactly as EmitRotated;
@@ -1925,6 +1740,7 @@ void GpuDrawBatch::ApplyState(std::size_t first) {
             instance.gradientBounds[2] = gradientBox.right; instance.gradientBounds[3] = gradientBox.bottom;
         }
         const float kind = instance.params[0];
+        if (kind == 11.f) continue;
         if (linearIdentity) {
             // 纯平移：不换类型，只平移。
             // Pure translation: no type change, only a shift.
@@ -1934,16 +1750,6 @@ void GpuDrawBatch::ApplyState(std::size_t first) {
             if (kind == 7.f || kind == 8.f) {
                 instance.params[1] += dx;
                 instance.params[2] += dy;
-            }
-            if (kind == 9.f || kind == 10.f) {
-                // 单遍路径实例的顶点在共享缓冲里，跟着实例一起平移。
-                // A single-pass path instance keeps its vertices in the shared buffer; shift them along.
-                const auto offset = static_cast<std::uint32_t>(instance.texture[0] + 0.5f);
-                const auto vertexCount = static_cast<std::uint32_t>(instance.texture[1] + 0.5f);
-                for (std::uint32_t v = 0; v < vertexCount && offset + v < clipPathVertices_.size(); ++v) {
-                    clipPathVertices_[offset + v].x += dx;
-                    clipPathVertices_[offset + v].y += dy;
-                }
             }
             continue;
         }
@@ -1961,39 +1767,6 @@ void GpuDrawBatch::ApplyState(std::size_t first) {
             const Point b = transform_.Apply(instance.bounds[2], instance.bounds[3]);
             instance.bounds[0] = a.x; instance.bounds[1] = a.y;
             instance.bounds[2] = b.x; instance.bounds[3] = b.y;
-            continue;
-        }
-        if (kind == 9.f || kind == 10.f) {
-            // 单遍路径实例：共享缓冲里的顶点逐个变换，包围框按变换后的顶点重算，
-            // 外扩量与发射时一致（填充 1 像素，描边半宽 + 1 像素）。
-            // A single-pass path instance: transform each vertex in the shared buffer and recompute the
-            // bounding box from the transformed vertices, with the same outward padding as at emission
-            // (1 pixel for a fill, half width + 1 pixel for a stroke).
-            const auto offset = static_cast<std::uint32_t>(instance.texture[0] + 0.5f);
-            const auto vertexCount = static_cast<std::uint32_t>(instance.texture[1] + 0.5f);
-            float left = 0.0f, top = 0.0f, right = 0.0f, bottom = 0.0f;
-            bool any = false;
-            for (std::uint32_t v = 0; v < vertexCount && offset + v < clipPathVertices_.size(); ++v) {
-                const Point p = transform_.Apply(clipPathVertices_[offset + v].x, clipPathVertices_[offset + v].y);
-                clipPathVertices_[offset + v] = p;
-                if (!any) {
-                    left = right = p.x;
-                    top = bottom = p.y;
-                    any = true;
-                } else {
-                    left = (std::min)(left, p.x);
-                    top = (std::min)(top, p.y);
-                    right = (std::max)(right, p.x);
-                    bottom = (std::max)(bottom, p.y);
-                }
-            }
-            if (any) {
-                const float pad = (kind == 10.f ? instance.params[1] * 0.5f : 0.0f) + 1.0f;
-                instance.bounds[0] = left - pad;
-                instance.bounds[1] = top - pad;
-                instance.bounds[2] = right + pad;
-                instance.bounds[3] = bottom + pad;
-            }
             continue;
         }
         if (kind == 6.f) {
@@ -2089,13 +1862,46 @@ bool GpuDrawBatch::Append(const CrimsonDrawCommand* commands, std::uint32_t coun
     const size_t begin = instances_.size();
     const size_t operationBegin = layerOperations_.size();
     const size_t pathVertexBegin = clipPathVertices_.size();
+    // 回滚快照改用成员暂存：原实现每次 Append 完整拷贝 clipStates_/stateStack_/layerOperationStack_ 三个向量
+    // （含堆分配），而公共路由大量以单条命令调用 Append，每帧因此产生数千次堆分配。暂存容量跨调用保留，
+    // assign 只是一次 memcpy；回滚处的拷贝赋值同样不分配（向量容量只增不减，入口时的容量必然容得下快照）。
+    // Append 重入（深度 > 1）时回退局部拷贝保证正确性。
+    // Rollback snapshots now use member scratch: the original code fully copied clipStates_/stateStack_/
+    // layerOperationStack_ on every Append (with heap allocations), while the public route frequently calls
+    // Append with a single command, producing thousands of heap allocations per frame. Scratch capacity is
+    // retained across calls, so assign is a plain memcpy; the rollback copy-assignments also do not allocate
+    // (vector capacity only grows, so it always holds the entry-size snapshot). Nested Append (depth > 1)
+    // falls back to local copies for correctness.
+    struct SnapshotGuard {
+        GpuDrawBatch* batch;
+        bool nested;
+        std::vector<ClipState> localClip;
+        std::vector<StateEntry> localState;
+        std::vector<std::uint32_t> localLayer;
+        explicit SnapshotGuard(GpuDrawBatch* b) : batch(b), nested(b->appendDepth_ != 0) {
+            if (nested) {
+                localClip = b->clipStates_;
+                localState = b->stateStack_;
+                localLayer = b->layerOperationStack_;
+            } else {
+                b->clipSnapshotScratch_.assign(b->clipStates_.begin(), b->clipStates_.end());
+                b->stateSnapshotScratch_.assign(b->stateStack_.begin(), b->stateStack_.end());
+                b->layerStackSnapshotScratch_.assign(b->layerOperationStack_.begin(), b->layerOperationStack_.end());
+            }
+            ++b->appendDepth_;
+        }
+        ~SnapshotGuard() { --batch->appendDepth_; }
+        const std::vector<ClipState>& Clip() const { return nested ? localClip : batch->clipSnapshotScratch_; }
+        const std::vector<StateEntry>& State() const { return nested ? localState : batch->stateSnapshotScratch_; }
+        const std::vector<std::uint32_t>& Layer() const { return nested ? localLayer : batch->layerStackSnapshotScratch_; }
+    } snapshotGuard(this);
     // 保存完整裁剪状态：失败回滚时必须恢复本次命令弹出的旧状态，单纯 resize 无法复原它们。
     // Keep a full clip snapshot: rollback must restore prior states popped by this command batch, which resize alone cannot do.
-    const auto clipSnapshot = clipStates_;
+    const auto& clipSnapshot = snapshotGuard.Clip();
     // 状态栈、当前变换与当前不透明度同样整批快照：命令批失败时一起回卷，成功时保留给后续命令。
     // The state stack, active transform and active opacity are snapshotted per batch as well: rolled back together
     // on failure, and kept for the commands that follow on success.
-    const auto stateSnapshot = stateStack_;
+    const auto& stateSnapshot = snapshotGuard.State();
     const Matrix transformSnapshot = transform_;
     const float opacitySnapshot = opacity_;
     // 失败即回卷的守卫：Append 任何一处返回假都会恢复上面三个状态，避免一半变换留在本帧。
@@ -2103,19 +1909,19 @@ bool GpuDrawBatch::Append(const CrimsonDrawCommand* commands, std::uint32_t coun
     // applied transform is left in the frame.
     struct StateRevert {
         GpuDrawBatch* batch;
-        std::vector<StateEntry> stack;
+        const std::vector<StateEntry>* stack;
         Matrix transform;
         float opacity;
         bool commit = false;
         ~StateRevert() {
             if (commit) return;
-            batch->stateStack_ = std::move(stack);
+            batch->stateStack_ = *stack;
             batch->transform_ = transform;
             batch->opacity_ = opacity;
         }
-    } revert{this, stateSnapshot, transformSnapshot, opacitySnapshot};
+    } revert{this, &stateSnapshot, transformSnapshot, opacitySnapshot};
     const auto descriptorCount = clipDescriptors_.size();
-    const auto layerStackSnapshot = layerOperationStack_;
+    const auto& layerStackSnapshot = snapshotGuard.Layer();
     // 裁剪框、裁剪路径点与图层范围按当前变换落到设备空间。直通路线的对应命令经由绘制目标的
     // Push*Clip/PushLayer，那里会用目标当前变换变换这些几何；委托进批次的命令必须得到同样的设备空间
     // 几何，否则在非单位基线（例如菜单视口变换）下裁剪框、图层范围与内容错位。宿主镜像提交的框已经
@@ -2690,12 +2496,13 @@ bool GpuDrawBatch::Gradient(float left, float top, float right, float bottom,
 // spaces are unaffected. The packer cursor resets as a group to the new slice's origin. Returns false at the
 // cap (UiAtlasMaxSlices), where the caller takes the pended-repack path.
 bool GpuDrawBatch::AdvanceUiSlice() {
-    if (uiCurrentSlice_ + 1 >= UiAtlasMaxSlices) return false;
+    if (uiCurrentSlice_ + 1 >= uiAtlasSliceLimit_) return false;
     ++uiCurrentSlice_;
     if (uiCurrentSlice_ >= uiSliceCount_) {
         uiAtlas_.resize(size_t(uiCurrentSlice_ + 1) * kUiSliceBytes);
         uiSliceCount_ = uiCurrentSlice_ + 1;
         ++uiRevision_;
+        uiUploadRevision_ = NextAtlasRevision();
     }
     uiX_ = uiY_ = uiRowHeight_ = 0;
     return true;
@@ -2773,6 +2580,7 @@ bool GpuDrawBatch::AddUiBitmap(std::uint64_t id, const std::uint8_t* pixels, uns
                     pixels + size_t(y) * stride, size_t(width) * 4);
     images_[id] = CachedImage{region, slice, revision};
     ++uiRevision_;
+    uiUploadRevision_ = NextAtlasRevision();
     return true;
 }
 
@@ -2993,6 +2801,8 @@ bool GpuDraw11::Initialize(ID3D11Device* device) {
     if (!DrawShaders(vertex, pixel)) return false;
     GpuDraw11 ready;
     ready.device_ = device;
+    ready.threadingCapsKnown_ = SUCCEEDED(device->CheckFeatureSupport(
+        D3D11_FEATURE_THREADING, &ready.threadingCaps_, sizeof(ready.threadingCaps_)));
     if (FAILED(device->CreateVertexShader(vertex->GetBufferPointer(), vertex->GetBufferSize(), nullptr, &ready.vs_)) ||
         FAILED(device->CreatePixelShader(pixel->GetBufferPointer(), pixel->GetBufferSize(), nullptr, &ready.ps_))) return false;
     D3D11_BUFFER_DESC buffer{};
@@ -3000,6 +2810,8 @@ bool GpuDraw11::Initialize(ID3D11Device* device) {
     srv.Format = DXGI_FORMAT_UNKNOWN;
     srv.ViewDimension = D3D11_SRV_DIMENSION_BUFFER;
     buffer.ByteWidth = sizeof(GpuDrawBatch::Instance) * GpuDrawBatch::MaxInstances;
+    buffer.Usage = D3D11_USAGE_DYNAMIC;
+    buffer.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
     buffer.BindFlags = D3D11_BIND_SHADER_RESOURCE;
     buffer.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;
     buffer.StructureByteStride = sizeof(GpuDrawBatch::Instance);
@@ -3543,8 +3355,16 @@ bool GpuDraw11::Record(ID3D11DeviceContext* context, ID3D11RenderTargetView* tar
     D3D11_RENDER_TARGET_VIEW_DESC targetView{};
     target->GetDesc(&targetView);
     const DXGI_FORMAT layerFormat = targetView.Format;
-    std::vector<GpuDrawBatch::Instance> geometry = batch.Instances();
-    std::vector<unsigned> compositeInstances(operations.size(), 0xffffffffu);
+    // 只有需要合成图层或修正表面采样坐标时才复制批次实例。
+    // Copy batch instances only when adding layer composites or resolving surface sample coordinates.
+    const bool needsGeometryScratch = std::any_of(operations.begin(), operations.end(), [](const auto& op) {
+        return op.kind == CRIMSON_DRAW_LAYER_BEGIN || op.kind == CRIMSON_DRAW_SURFACE_REGION;
+    });
+    if (needsGeometryScratch)
+        geometryScratch_.assign(batch.Instances().begin(), batch.Instances().end());
+    const auto& geometry = needsGeometryScratch ? geometryScratch_ : batch.Instances();
+    compositeScratch_.assign(operations.size(), 0xffffffffu);
+    std::vector<unsigned>& compositeInstances = compositeScratch_;
     for (unsigned index = 0; index < operations.size(); ++index) {
         const auto& operation = operations[index];
         if (operation.kind != CRIMSON_DRAW_LAYER_BEGIN) continue;
@@ -3564,7 +3384,7 @@ bool GpuDraw11::Record(ID3D11DeviceContext* context, ID3D11RenderTargetView* tar
         composite.texture[2] = composite.bounds[2] / float(width);
         composite.texture[3] = composite.bounds[3] / float(height);
         compositeInstances[index] = static_cast<unsigned>(geometry.size());
-        geometry.push_back(composite);
+        geometryScratch_.push_back(composite);
     }
     // 命名离屏表面：本批引用的每个名称都按当前目标尺寸确保存在（表面跨帧复用，尺寸或格式变化时重建），
     // 随后把 SURFACE_REGION 占位实例的采样 UV 按表面实际尺寸折算；折算失败或表面建不起来的采样命令记下跳过。
@@ -3577,7 +3397,8 @@ bool GpuDraw11::Record(ID3D11DeviceContext* context, ID3D11RenderTargetView* tar
     // takes no surface creation — it samples this frame's game-frame copy, with the sampling UVs computed
     // from the copy's real size; a missing copy or a format disagreeing with the target marks the command
     // skipped, and render time takes the existing degrade path.
-    std::vector<bool> regionSkipped(operations.size(), false);
+    regionSkippedScratch_.assign(operations.size(), false);
+    std::vector<bool>& regionSkipped = regionSkippedScratch_;
     bool anyBackgroundRegion = false;
     for (unsigned index = 0; index < operations.size(); ++index) {
         const auto& operation = operations[index];
@@ -3591,7 +3412,7 @@ bool GpuDraw11::Record(ID3D11DeviceContext* context, ID3D11RenderTargetView* tar
             anyBackgroundRegion = true;
             if (!gameFrame.d3d11 || gameFrame.format != layerFormat || !gameFrame.width || !gameFrame.height ||
                 operation.instanceIndex >= geometry.size() ||
-                !FixupSurfaceRegionInstance(geometry[operation.instanceIndex], operation.surfaceSource,
+                !FixupSurfaceRegionInstance(geometryScratch_[operation.instanceIndex], operation.surfaceSource,
                                             gameFrame.width, gameFrame.height)) {
                 regionSkipped[index] = true;
             }
@@ -3604,7 +3425,7 @@ bool GpuDraw11::Record(ID3D11DeviceContext* context, ID3D11RenderTargetView* tar
         if (operation.kind != CRIMSON_DRAW_SURFACE_REGION) continue;
         const auto found = surfaceTargets_.find(operation.surfaceName);
         if (found == surfaceTargets_.end() || operation.instanceIndex >= geometry.size() ||
-            !FixupSurfaceRegionInstance(geometry[operation.instanceIndex], operation.surfaceSource,
+            !FixupSurfaceRegionInstance(geometryScratch_[operation.instanceIndex], operation.surfaceSource,
                                         found->second.width, found->second.height)) {
             regionSkipped[index] = true;
         }
@@ -3619,24 +3440,39 @@ bool GpuDraw11::Record(ID3D11DeviceContext* context, ID3D11RenderTargetView* tar
         gameFrame.width && gameFrame.height) {
         gameFrameSrvReady = EnsureGameFrameSrv(gameFrame.d3d11);
     }
-    const D3D11_BOX instanceRange{0, 0, 0,
-        static_cast<UINT>(geometry.size() * sizeof(GpuDrawBatch::Instance)), 1, 1};
-    context->UpdateSubresource(instances_.Get(), 0, &instanceRange, geometry.data(), 0, 0);
+    D3D11_MAPPED_SUBRESOURCE instanceUpload{};
+    if (FAILED(context->Map(instances_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &instanceUpload))) return false;
+    std::memcpy(instanceUpload.pData, geometry.data(), geometry.size() * sizeof(GpuDrawBatch::Instance));
+    context->Unmap(instances_.Get(), 0);
     const bool uploadImages = imageStart < GpuDrawBatch::AtlasHeight;
-    const bool uploadGlyphs = glyphRows && (uploadedGlyphRevision_ != batch.GlyphRevision() || glyphRows > uploadedGlyphRows_);
-    if (uploadImages || uploadGlyphs) {
-        if (uploadImages) {
-            // 延迟上下文使用零偏移更新，避免驱动对源指针重复应用纹理偏移。
-            // Keep a zero-offset update on deferred contexts to avoid applying the texture offset twice.
+    const bool uploadGlyphs = glyphRows != 0 && uploadedGlyphRevision_ != batch.GlyphRevision();
+    if (uploadGlyphs || uploadImages) {
+        const bool deferred = context->GetType() == D3D11_DEVICE_CONTEXT_DEFERRED;
+        if (deferred && !threadingCapsKnown_) {
             context->UpdateSubresource(atlas_.Get(), 0, nullptr, batch.Atlas().data(), kAtlasPitch, 0);
         } else {
-            const D3D11_BOX box{0, 0, 0, GpuDrawBatch::AtlasWidth, glyphRows, 1};
-            context->UpdateSubresource(atlas_.Get(), 0, &box, batch.Atlas().data(), kAtlasPitch, 0);
+            // 无原生命令列表的延迟上下文会再次将目标偏移加到源指针上。
+            // A deferred context without native command lists adds the destination offset to the source pointer.
+            const bool appliesOffset = deferred && !threadingCaps_.DriverCommandLists;
+            const auto uploadRows = [&](unsigned first, unsigned end) {
+                const D3D11_BOX box{0, first, 0, GpuDrawBatch::AtlasWidth, end, 1};
+                const auto* source = batch.Atlas().data() + (appliesOffset ? 0 : size_t(first) * kAtlasPitch);
+                context->UpdateSubresource(atlas_.Get(), 0, &box, source, kAtlasPitch, 0);
+            };
+            if (uploadGlyphs) {
+                const unsigned first = uploadedGlyphGeneration_ == batch.GlyphGeneration()
+                    ? uploadedGlyphShelfStart_ : 0u;
+                uploadRows(first, batch.GlyphAtlasEnd());
+            }
+            if (uploadImages) uploadRows(imageStart, GpuDrawBatch::AtlasHeight);
         }
-        uploadedGlyphRevision_ = batch.GlyphRevision();
-        uploadedGlyphRows_ = glyphRows;
     }
-    if (useUiAtlas && uploadedUiRevision_ != batch.UiRevision()) {
+    if (uploadGlyphs) {
+        uploadedGlyphRevision_ = batch.GlyphRevision();
+        uploadedGlyphShelfStart_ = batch.GlyphShelfStart();
+        uploadedGlyphGeneration_ = batch.GlyphGeneration();
+    }
+    if (useUiAtlas && uploadedUiRevision_ != batch.UiUploadRevision()) {
         // 纹理数组按切片逐片上传：每片 2048x2048，行距固定为切片宽度乘四字节，片内偏移按 kUiSliceBytes 推进。
         // The texture array is uploaded slice by slice: each slice is 2048x2048 with a fixed row pitch of
         // slice width times four bytes, advancing by kUiSliceBytes per slice.
@@ -3645,7 +3481,7 @@ bool GpuDraw11::Record(ID3D11DeviceContext* context, ID3D11RenderTargetView* tar
             context->UpdateSubresource(uiAtlas_.Get(), slice, nullptr,
                                        batch.UiAtlas().data() + size_t(slice) * kUiSliceBytes,
                                        kUiAtlasPitch, 0);
-        uploadedUiRevision_ = batch.UiRevision();
+        uploadedUiRevision_ = batch.UiUploadRevision();
     }
     const float constants[]{float(width), float(height), sdrWhiteNits, 0.f};
     context->UpdateSubresource(constants_.Get(), 0, nullptr, constants, 0, 0);
@@ -4598,15 +4434,12 @@ bool GpuDraw12::EnsureUiAtlas(ID3D12GraphicsCommandList* list, unsigned slot, Fr
             D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&uiAtlas_)))) return false;
         uiAtlasState_ = D3D12_RESOURCE_STATE_COPY_DEST;
         ++uiAtlasGeneration_;
-        // 新纹理是空的：所有槽都必须把整张图集重传一遍，就绪标记全部失效。
-        // The new texture is empty: every slot must re-send the whole atlas, so all ready flags are invalidated.
-        for (auto& anyFrame : frames_) anyFrame.uiReady = false;
+        uploadedUiRevision_ = 0;
     }
     // 描述符按帧槽隔离：只在本槽围栏等待后的 Record 里改写自己的那份，在飞帧不会读到写了一半的描述符；
-    // 切换后本槽必须重传（新纹理是空的），并清除自己在退役掩码里的位。
+    // 切换后清除本槽在退役掩码里的位。
     // Descriptors are isolated per frame slot: each slot rewrites only its own inside its post-fence Record,
-    // so in-flight frames never read a half-written descriptor; after switching, the slot must re-upload (the
-    // new texture is empty) and clears its own bit in the retire mask.
+    // so in-flight frames never read a half-written descriptor. Switching also clears the slot's retire bit.
     if (frame.uiAtlasGeneration != uiAtlasGeneration_) {
         auto handle = descriptors_->GetCPUDescriptorHandleForHeapStart();
         handle.ptr += size_t(UiAtlasSrvIndex(slot)) * size_t(descriptorSize_);
@@ -4621,7 +4454,6 @@ bool GpuDraw12::EnsureUiAtlas(ID3D12GraphicsCommandList* list, unsigned slot, Fr
         view.Texture2DArray.PlaneSlice = 0;
         device_->CreateShaderResourceView(uiAtlas_.Get(), &view, handle);
         frame.uiAtlasGeneration = uiAtlasGeneration_;
-        frame.uiReady = false;
         // 槽号按 32 位掩码记录；帧槽数受 Initialize 参数约束，这里防御性跳过越界槽。
         // The slot bit lives in a 32-bit mask; the frame slot count is bounded by Initialize, and this
         // defensively skips out-of-range slots.
@@ -4633,20 +4465,16 @@ bool GpuDraw12::EnsureUiAtlas(ID3D12GraphicsCommandList* list, unsigned slot, Fr
     }
     // 空图集没有内容可传，到此为止（纹理与描述符已经就绪）。
     // An empty atlas has nothing to upload; stop here (texture and descriptor are already in place).
-    if (!slices) return true;
-    // 上传缓冲按帧槽持有，因此版本判断也按槽进行：每个槽只在自己的缓冲过期时重传。加片让切片数变大时
-    // 缓冲按新切片数重建，旧缓冲装不下整张图集。
-    // The upload buffer is per frame slot, so the revision check is per slot too: each slot re-sends only
-    // when its own buffer is stale. Adding slices raises the slice count and the buffer is rebuilt at the new
-    // size, since the old one cannot hold the whole atlas.
-    if (!frame.uiUpload || frame.uiUploadSlices != slices) {
+    if (!slices || uploadedUiRevision_ == batch.UiUploadRevision()) return true;
+    // 上传缓冲由帧槽持有。版本属于共用 GPU 纹理，另一帧槽上次上传的内容可能已经覆盖本槽曾提交的内容。
+    // Each frame slot owns its upload buffer. The revision belongs to the shared GPU texture, whose contents
+    // may have been replaced by an upload from another slot.
+    if (!frame.uiUpload || frame.uiUploadSlices < slices) {
         frame.uiUpload.Reset();
         if (!Buffer(device_.Get(), kUiSliceBytes * slices,
                     frame.uiUpload.GetAddressOf())) return false;
         frame.uiUploadSlices = slices;
-        frame.uiReady = false;
     }
-    if (frame.uiReady && frame.uiRevision == batch.UiRevision()) return true;
     // 上传缓冲常驻，整张图集一次复制进缓冲，再按切片逐片拷进纹理数组；版本未变时整段跳过。
     // The upload buffer is resident: the whole atlas is copied into it at once, then copied slice by slice
     // into the texture array; the block is skipped while the revision holds.
@@ -4677,8 +4505,7 @@ bool GpuDraw12::EnsureUiAtlas(ID3D12GraphicsCommandList* list, unsigned slot, Fr
     }
     Transition(list, uiAtlas_.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
     uiAtlasState_ = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
-    frame.uiReady = true;
-    frame.uiRevision = batch.UiRevision();
+    uploadedUiRevision_ = batch.UiUploadRevision();
     return true;
 }
 
@@ -4689,8 +4516,16 @@ bool GpuDraw12::Record(ID3D12GraphicsCommandList* list, unsigned slot, D3D12_CPU
     if (batch.Instances().empty()) return true;
     auto& frame = frames_[slot];
     const auto& operations = batch.LayerOperations();
-    std::vector<GpuDrawBatch::Instance> geometry = batch.Instances();
-    std::vector<unsigned> compositeInstances(operations.size(), 0xffffffffu);
+    // 只有需要合成图层或修正表面采样坐标时才复制批次实例。
+    // Copy batch instances only when adding layer composites or resolving surface sample coordinates.
+    const bool needsGeometryScratch = std::any_of(operations.begin(), operations.end(), [](const auto& op) {
+        return op.kind == CRIMSON_DRAW_LAYER_BEGIN || op.kind == CRIMSON_DRAW_SURFACE_REGION;
+    });
+    if (needsGeometryScratch)
+        geometryScratch_.assign(batch.Instances().begin(), batch.Instances().end());
+    const auto& geometry = needsGeometryScratch ? geometryScratch_ : batch.Instances();
+    compositeScratch_.assign(operations.size(), 0xffffffffu);
+    std::vector<unsigned>& compositeInstances = compositeScratch_;
     for (unsigned index = 0; index < operations.size(); ++index) {
         const auto& operation = operations[index];
         if (operation.kind != CRIMSON_DRAW_LAYER_BEGIN) continue;
@@ -4710,7 +4545,7 @@ bool GpuDraw12::Record(ID3D12GraphicsCommandList* list, unsigned slot, D3D12_CPU
         composite.texture[2] = composite.bounds[2] / float(width);
         composite.texture[3] = composite.bounds[3] / float(height);
         compositeInstances[index] = static_cast<unsigned>(geometry.size());
-        geometry.push_back(composite);
+        geometryScratch_.push_back(composite);
     }
     // 与 D3D11 同一套表面确保与采样折算：引用的每个名称按当前目标尺寸确保存在，SURFACE_REGION 占位
     // 实例的采样 UV 按表面实际尺寸折算，失败的采样命令记下跳过。只读的 "@background" 不走表面创建——
@@ -4727,7 +4562,8 @@ bool GpuDraw12::Record(ID3D12GraphicsCommandList* list, unsigned slot, D3D12_CPU
     // as layer seeding — when the color mode switches between record and submit the caller passes no view).
     const bool gameFrameSampling = gameFrame.d3d12 && gameFrame.format == targetFormat_ &&
         gameFrame.width && gameFrame.height;
-    std::vector<bool> regionSkipped(operations.size(), false);
+    regionSkippedScratch_.assign(operations.size(), false);
+    std::vector<bool>& regionSkipped = regionSkippedScratch_;
     for (unsigned index = 0; index < operations.size(); ++index) {
         const auto& operation = operations[index];
         if (operation.kind != CRIMSON_DRAW_OFFSCREEN_BEGIN && operation.kind != CRIMSON_DRAW_SURFACE_REGION)
@@ -4738,7 +4574,7 @@ bool GpuDraw12::Record(ID3D12GraphicsCommandList* list, unsigned slot, D3D12_CPU
             // sampling commands remain here.
             if (operation.kind != CRIMSON_DRAW_SURFACE_REGION) continue;
             if (!gameFrameSampling || operation.instanceIndex >= geometry.size() ||
-                !FixupSurfaceRegionInstance(geometry[operation.instanceIndex], operation.surfaceSource,
+                !FixupSurfaceRegionInstance(geometryScratch_[operation.instanceIndex], operation.surfaceSource,
                                             gameFrame.width, gameFrame.height)) {
                 regionSkipped[index] = true;
                 continue;
@@ -4766,7 +4602,7 @@ bool GpuDraw12::Record(ID3D12GraphicsCommandList* list, unsigned slot, D3D12_CPU
         if (operation.kind != CRIMSON_DRAW_SURFACE_REGION) continue;
         const auto found = surfaceTargets_.find(operation.surfaceName);
         if (found == surfaceTargets_.end() || operation.instanceIndex >= geometry.size() ||
-            !FixupSurfaceRegionInstance(geometry[operation.instanceIndex], operation.surfaceSource,
+            !FixupSurfaceRegionInstance(geometryScratch_[operation.instanceIndex], operation.surfaceSource,
                                         found->second.width, found->second.height)) {
             regionSkipped[index] = true;
         }
@@ -4820,10 +4656,12 @@ bool GpuDraw12::Record(ID3D12GraphicsCommandList* list, unsigned slot, D3D12_CPU
         const D3D12_RANGE written{0, bytes};
         frame.clipPathVertices->Unmap(0, &written);
     }
-    const unsigned uploadGlyphRows = glyphRows &&
-        (frame.uploadedGlyphRevision != batch.GlyphRevision() || glyphRows > frame.uploadedGlyphRows)
-        ? glyphRows : 0;
-    if (uploadGlyphRows || imageStart < GpuDrawBatch::AtlasHeight) {
+    // 从该帧槽上次上传的开放货架开始补传，同一货架内新增的字形也会被更新。
+    // Start at the last open shelf uploaded to this slot so new glyphs on that shelf are included.
+    const unsigned glyphUploadFrom =
+        frame.uploadedGlyphGeneration == batch.GlyphGeneration() ? frame.uploadedGlyphShelfStart : 0u;
+    const bool uploadGlyphs = glyphRows != 0 && frame.uploadedGlyphRevision != batch.GlyphRevision();
+    if (uploadGlyphs || imageStart < GpuDrawBatch::AtlasHeight) {
         if (FAILED(frame.upload->Map(0, &noRead, &mapped))) return false;
         auto copyRows = [&](unsigned start, unsigned end) {
             if (end <= start) return;
@@ -4831,7 +4669,7 @@ bool GpuDraw12::Record(ID3D12GraphicsCommandList* list, unsigned slot, D3D12_CPU
             std::memcpy(static_cast<std::uint8_t*>(mapped) + offset, batch.Atlas().data() + offset,
                         size_t(kAtlasPitch) * (end-start));
         };
-        copyRows(0, uploadGlyphRows);
+        if (uploadGlyphs) copyRows(glyphUploadFrom, batch.GlyphAtlasEnd());
         copyRows(imageStart, GpuDrawBatch::AtlasHeight);
         frame.upload->Unmap(0, nullptr);
         if (frame.initialized)
@@ -4847,13 +4685,14 @@ bool GpuDraw12::Record(ID3D12GraphicsCommandList* list, unsigned slot, D3D12_CPU
             src.PlacedFootprint.Footprint = {DXGI_FORMAT_B8G8R8A8_UNORM, GpuDrawBatch::AtlasWidth, end-start, 1, kAtlasPitch};
             list->CopyTextureRegion(&dest, 0, start, 0, &src, nullptr);
         };
-        uploadRows(0, uploadGlyphRows);
+        if (uploadGlyphs) uploadRows(glyphUploadFrom, batch.GlyphAtlasEnd());
         uploadRows(imageStart, GpuDrawBatch::AtlasHeight);
         Transition(list, frame.atlas.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
         frame.initialized = true;
-        if (uploadGlyphRows) {
+        if (uploadGlyphs) {
             frame.uploadedGlyphRevision = batch.GlyphRevision();
-            frame.uploadedGlyphRows = uploadGlyphRows;
+            frame.uploadedGlyphShelfStart = batch.GlyphShelfStart();
+            frame.uploadedGlyphGeneration = batch.GlyphGeneration();
         }
     }
     auto heap = descriptors_.Get();

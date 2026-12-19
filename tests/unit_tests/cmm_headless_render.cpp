@@ -247,7 +247,7 @@ bool InsideConvex(const float* px, const float* py, unsigned count, float x, flo
         // A pixel exactly on an edge belongs to this primitive only on a top edge (left to right) or a left
         // edge (bottom to top); every other edge leaves it to the neighbour.
         const bool topEdge = edgeY == 0.0f && edgeX > 0.0f;
-        const bool leftEdge = edgeX == 0.0f && edgeY < 0.0f;
+        const bool leftEdge = edgeY < 0.0f;
         if (!topEdge && !leftEdge) return false;
     }
     return true;
@@ -293,7 +293,7 @@ void DrawInstances(const SurfaceView& canvas, const std::vector<GpuDrawBatch::In
         // Only explicitly implemented instance kinds are reproduced; a future shader kind is skipped and counted
         // instead of being shaded through a neighbouring branch.
         if (!(kind == 0.0f || kind == 1.0f || kind == 2.0f || kind == 3.0f || kind == 4.0f || kind == 5.0f ||
-              kind == 6.0f || kind == 7.0f || kind == 8.0f || kind == 9.0f || kind == 10.0f)) {
+              kind == 6.0f || kind == 7.0f || kind == 8.0f || kind == 11.0f)) {
             ++skipped;
             continue;
         }
@@ -313,7 +313,7 @@ void DrawInstances(const SurfaceView& canvas, const std::vector<GpuDrawBatch::In
         // Pixel shader: return the premultiplied source colour with clipping and white-point mapping applied.
         const auto shade = [&](float x, float y, Rgba& out) {
             Rgba color = baseColor;
-            if (kind == 7.0f || kind == 8.0f) {
+            if (kind == 7.0f || kind == 8.0f || kind == 11.0f) {
                 // 三角形：三条边的有向距离取最小者为内部深度，1 像素解析边缘换成覆盖率。
                 // Triangle: the smallest signed edge distance is the interior depth, and an analytic one pixel
                 // edge turns it into coverage.
@@ -345,6 +345,14 @@ void DrawInstances(const SurfaceView& canvas, const std::vector<GpuDrawBatch::In
                     const float edgeDepth = (std::min)(d0, (std::min)(d1, d2));
                     coverage = aliased ? (edgeDepth >= 0.0f ? 1.0f : 0.0f) : Saturate(0.5f + edgeDepth);
                 }
+                if (kind == 11.0f) {
+                    if (twiceArea == 0.0f) return false;
+                    const float w1 = ((x - ax) * (cy - ay) - (y - ay) * (cx - ax)) / twiceArea;
+                    const float w2 = ((bx - ax) * (y - ay) - (by - ay) * (x - ax)) / twiceArea;
+                    coverage = Saturate((1.0f - w1 - w2) * item.texture[0] +
+                                        w1 * item.texture[1] + w2 * item.texture[2]);
+                    if (coverage <= 0.0f) return false;
+                }
                 if (kind == 8.0f && coverage > 0.0f && std::fabs(twiceArea) > 0.0001f) {
                     const float w1 = ((x - ax) * (cy - ay) - (y - ay) * (cx - ax)) / twiceArea;
                     const float w2 = ((bx - ax) * (y - ay) - (by - ay) * (x - ax)) / twiceArea;
@@ -361,7 +369,7 @@ void DrawInstances(const SurfaceView& canvas, const std::vector<GpuDrawBatch::In
                     color.g = texel.g / (std::max)(texel.a, 0.00001f) * vertex.g;
                     color.b = texel.b / (std::max)(texel.a, 0.00001f) * vertex.b;
                     color.a = texel.a * vertex.a * coverage;
-                } else if (kind == 7.0f && (item.gradientEnabled & 1u) != 0) {
+                } else if ((kind == 7.0f || kind == 11.0f) && (item.gradientEnabled & 1u) != 0) {
                     // 带形状渐变的三角形：与着色器一致，先在取色范围上求渐变因子并与第二色标插值，
                     // 覆盖率最后乘进 alpha。
                     // A triangle carrying a shape gradient: as in the shader, the factor comes from the sampling
@@ -377,65 +385,6 @@ void DrawInstances(const SurfaceView& canvas, const std::vector<GpuDrawBatch::In
                 } else {
                     color.a *= coverage;
                 }
-            } else if (kind == 9.0f || kind == 10.0f) {
-                // 单遍路径实例：与着色器一致 —— 填充（kind 9）用非零环绕判定内部再取到折线的最小距离，
-                // 描边（kind 10）取到各线段的最小距离减半宽；顶点偏移与点数借 texture.xy，
-                // 顶点与裁剪路径共用同一份 clipPathVertices。
-                // A single-pass path instance: as in the shader — a fill (kind 9) tests nonzero winding and
-                // takes the minimum distance to the polyline, a stroke (kind 10) takes the minimum distance
-                // to the segments minus half the width; the vertex offset and count ride in texture.xy and
-                // the vertices share the same clipPathVertices buffer as clip paths.
-                const unsigned start = static_cast<unsigned>(item.texture[0] + 0.5f);
-                const unsigned vertexCount = static_cast<unsigned>(item.texture[1] + 0.5f);
-                if (vertexCount < 2 || start + vertexCount > clipPathVertices.size()) return false;
-                float distanceSquared = std::numeric_limits<float>::max();
-                float signedDistance = 0.0f;
-                if (kind == 9.0f) {
-                    int winding = 0;
-                    for (unsigned vertex = 0, previous = vertexCount - 1; vertex < vertexCount; previous = vertex++) {
-                        const auto& a = clipPathVertices[start + previous];
-                        const auto& b = clipPathVertices[start + vertex];
-                        const float dx = b.x - a.x, dy = b.y - a.y;
-                        const float lengthSquared = (std::max)(dx * dx + dy * dy, 1.0e-6f);
-                        const float t = Saturate(((x - a.x) * dx + (y - a.y) * dy) / lengthSquared);
-                        const float px = x - (a.x + t * dx), py = y - (a.y + t * dy);
-                        distanceSquared = (std::min)(distanceSquared, px * px + py * py);
-                        const float cross = dx * (y - a.y) - dy * (x - a.x);
-                        if (a.y <= y) {
-                            if (b.y > y && cross > 0.0f) ++winding;
-                        } else if (b.y <= y && cross < 0.0f) --winding;
-                    }
-                    signedDistance = (winding != 0 ? -1.0f : 1.0f) * std::sqrt(distanceSquared);
-                } else {
-                    const unsigned edgeCount = item.params[2] > 0.5f ? vertexCount : vertexCount - 1;
-                    for (unsigned edge = 0; edge < edgeCount; ++edge) {
-                        const auto& a = clipPathVertices[start + edge];
-                        const auto& b = clipPathVertices[start + (edge + 1) % vertexCount];
-                        const float dx = b.x - a.x, dy = b.y - a.y;
-                        const float px0 = x - a.x, py0 = y - a.y;
-                        const float t = Saturate((px0 * dx + py0 * dy) /
-                                                 (std::max)(dx * dx + dy * dy, 1.0e-5f));
-                        const float px = px0 - dx * t, py = py0 - dy * t;
-                        distanceSquared = (std::min)(distanceSquared, px * px + py * py);
-                    }
-                    signedDistance = std::sqrt(distanceSquared) - item.params[1] * 0.5f;
-                }
-                const float coverage =
-                    aliased ? (signedDistance < 0.0f ? 1.0f : 0.0f) : Saturate(0.5f - signedDistance);
-                if ((item.gradientEnabled & 1u) != 0) {
-                    // 形状渐变：与着色器一致，先在取色范围上求渐变因子并与第二色标插值，覆盖率最后乘进 alpha。
-                    // Shape gradient: as in the shader, the factor comes from the sampling range and lerps to
-                    // the second stop, and coverage multiplies into alpha last.
-                    const float t = TileGradient(
-                        GradientAmount(x, y, item.gradientBounds, item.uvBasis[0], item.uvBasis[1],
-                                       item.gradientAxis),
-                        item.gradientTiling, item.gradientScale, item.gradientOffset);
-                    color.r = Lerp(item.color[0], item.color2[0], t);
-                    color.g = Lerp(item.color[1], item.color2[1], t);
-                    color.b = Lerp(item.color[2], item.color2[2], t);
-                    color.a = Lerp(item.color[3], item.color2[3], t);
-                }
-                color.a *= coverage;
             } else if (kind == 6.0f) {
                 // 常驻界面位图：轴对齐时按目标框归一化取 uv；带基底时按平行四边形反解角点坐标。
                 // A resident UI bitmap: an axis-aligned one normalises uv over the destination box, while one with
@@ -682,7 +631,7 @@ void DrawInstances(const SurfaceView& canvas, const std::vector<GpuDrawBatch::In
         float cornersY[4]{};
         float minX = 0.0f, maxX = 0.0f, minY = 0.0f, maxY = 0.0f;
         unsigned vertices = 4;
-        if (kind == 7.0f || kind == 8.0f) {
+        if (kind == 7.0f || kind == 8.0f || kind == 11.0f) {
             // 三角形图元：第二个三角形在顶点阶段退化成一个点，因此只有第一个三角形覆盖像素。
             // Triangle primitive: the second triangle of six vertex calls collapses to a single point, so only
             // the first triangle covers pixels.

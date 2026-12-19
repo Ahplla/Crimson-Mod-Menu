@@ -1261,7 +1261,10 @@ gfx::Rect UiController::EditingTextRect() const {
         return m_model.fileBrowser.fileNameTextBounds;
     }
     const auto& row = m_model.rows[m_model.editingRowIndex];
-    return {row.controlBounds.left + 20, row.bounds.top + 4, row.controlBounds.right - 24, row.bounds.bottom - 4};
+    // [GameCSS] templatecommon.css:2994 .modal-message-input-text：命中区域与设置行编辑框的绘制位置一致。
+    // [GameCSS] templatecommon.css:2994 .modal-message-input-text: match the hit-test origin to the rendered editor in the setting row.
+    return {std::floor(row.controlBounds.left + 20.0f), std::floor(row.bounds.top + 4.0f),
+            std::floor(row.controlBounds.right - 24.0f), std::floor(row.bounds.bottom - 4.0f)};
 }
 
 // 构建手柄虚拟键盘按键网格与几何布局：根据数值 / Hex 颜色 / 普通文本模式自动切换紧凑布局
