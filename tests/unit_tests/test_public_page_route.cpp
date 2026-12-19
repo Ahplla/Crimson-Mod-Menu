@@ -347,9 +347,8 @@ int CheckScenario(const char* label, float scrollOffset) {
     PAGE_EXPECT(revisionSecond == 0);
     PAGE_EXPECT(frameSame);
 
-    // 第三段：文字也交给公共文字命令，量出与宿主排版引擎的差；这一段只报告，不改默认。
-    // Third pass: text also goes to the public text command so the delta against the host layout engine is measured.
-    // This pass only reports; it does not change the default.
+    // 核对公共文字命令在菜单页面上重现相同像素。
+    // Verify that the public text commands reproduce the same menu pixels.
     cmm::gfx::Surface::SetPublicRouteText(true);
     std::vector<Instance> textInstances;
     std::vector<std::uint8_t> textPixels;
@@ -363,8 +362,7 @@ int CheckScenario(const char* label, float scrollOffset) {
     std::printf("[TEXT] %s: text public -> %zu of %zu pixels differ, max channel delta %u, instances %s\n", label,
                 textDiff.differing, textDiff.total, textDiff.maxDelta, textSame ? "identical" : "differ");
     if (!textSame) std::printf("[TEXT] %s: first instance difference: %s\n", label, textWhy.c_str());
-    // 一像素以内才算可以接受；超过就明确记录，并且默认仍然关闭文字公共路径。
-    // Within one channel step is the bar; anything above it is recorded and the text route stays off by default.
+    PAGE_EXPECT(textDiff.maxDelta <= 1);
     std::printf("[TEXT] %s: verdict %s\n", label, textDiff.maxDelta <= 1 ? "within one pixel step" : "drifts");
     cmm::gfx::Surface::SetPublicRouteText(false);
     std::printf("[PASS] PublicPageRoute %s\n", label);
@@ -385,6 +383,40 @@ int TestPublicPageRoute() {
             cmm::gfx::Surface::SetPublicRouteText(text);
         }
     } routes;
+    {
+        cmm::test::GfxRecord record;
+        record.Attach(160, 120);
+        if (record.font) {
+            auto format = cmm::gfx::CreateTextFormat();
+            format->SetTextAlignment(cmm::gfx::TextAlign::Trailing);
+            format->SetParagraphAlignment(cmm::gfx::ParagraphAlign::Far);
+            format->SetWordWrapping(cmm::gfx::TextWrap::None);
+            cmm::gfx::TextLayoutHolder layout(record.surface.CreateTextLayout(L"Aligned", format.get(), 120.f, 80.f));
+            cmm::gfx::BrushHolder brush;
+            PAGE_EXPECT(layout && record.surface.CreateSolidColorBrush(cmm::gfx::MakeColor(1, 1, 1, 1),
+                reinterpret_cast<cmm::gfx::Brush**>(&brush)));
+            record.surface.PushLayer(0.5f);
+            record.surface.DrawTextLayout({4.f, 4.f}, layout.get(), brush.get());
+            const auto reference = record.Instances();
+            PAGE_EXPECT(!reference.empty());
+            record.Begin();
+            record.batch.SetFonts(&record.fonts);
+            cmm::gfx::Surface::SetPublicRouteEnabled(true);
+            cmm::gfx::Surface::SetPublicRouteText(true);
+            cmm::gfx::PublicRouteStats stats{};
+            record.surface.BeginPublicRoute(&stats);
+            record.surface.DrawTextLayout({4.f, 4.f}, layout.get(), brush.get());
+            record.surface.EndPublicRoute();
+            record.surface.PopLayer();
+            PAGE_EXPECT(stats.texts == 1 && reference.size() == record.Instances().size());
+            for (std::size_t i = 0; i < reference.size(); ++i) {
+                const auto& routed = record.Instances()[i];
+                for (unsigned edge = 0; edge < 4; ++edge)
+                    PAGE_EXPECT(cmm::test::Near(routed.bounds[edge], reference[i].bounds[edge]));
+                PAGE_EXPECT(cmm::test::Near(routed.color[3], reference[i].color[3], 1.0f / 255.0f));
+            }
+        }
+    }
     // 第一场景：顶部未滚动，行集合完整落在列表视口内。
     // First scenario: scrolled to the top, the row set sits inside the list viewport.
     if (CheckScenario("settings-top", 0.0f) != 0) return 1;

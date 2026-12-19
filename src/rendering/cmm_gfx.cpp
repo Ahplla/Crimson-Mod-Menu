@@ -637,22 +637,27 @@ bool Surface::RouteText(const Point& origin, const TextLayoutView* layout, const
         CountGap(&PublicRouteStats::gapText);
         return false;
     }
-    // 公共文字命令只认一个矩形与一个字号，因此包围框取宿主排版的度量。
-    // The public text command takes one box and one font size, so the box comes from the host layout's metrics.
-    const auto& metrics = layout->GetMetrics();
-    const float width = metrics.width > 0.0f ? metrics.width : layout->Layout().Size();
-    const float height = metrics.height > 0.0f ? metrics.height : layout->Layout().Size();
-    if (width <= 0.0f || height <= 0.0f) {
+    const auto& sourceStyle = layout->sourceStyle_;
+    const float width = layout->sourceWidth_;
+    const float height = layout->sourceHeight_;
+    if (width <= 0.f || height <= 0.f || sourceStyle.lineHeight != 0.f ||
+        sourceStyle.baseline != 0.f || transform_.m11 <= 0.f ||
+        transform_.m11 != transform_.m22 || transform_.m12 != 0.f || transform_.m21 != 0.f) {
         CountGap(&PublicRouteStats::gapText);
         return false;
     }
-    const auto packed = Pack(color, opacity_);
+    const auto packed = Pack(color, 1.f);
     CrimsonDrawTextParams style{};
     // 宿主自建的参数块必须填写 struct_size，否则宿主按旧版探测会把它当成旧布局读错 font_size。
     // Host-built parameter blocks must fill struct_size, or the host's legacy probe misreads them as the old
     // layout and reads font_size from the wrong offset.
     style.struct_size = sizeof(CrimsonDrawTextParams);
-    style.font_size = layout->Layout().Size();
+    style.font_size = sourceStyle.size;
+    style.text_alignment = sourceStyle.align == TextAlign::Center ? 1 :
+                           sourceStyle.align == TextAlign::Trailing ? 2 : 0;
+    style.paragraph_alignment = sourceStyle.paragraph == ParagraphAlign::Center ? 1 :
+                                sourceStyle.paragraph == ParagraphAlign::Far ? 2 : 0;
+    style.no_wrap = sourceStyle.wrap == TextWrap::None;
     style.color = &packed;
     // 装饰位 1 是 2px 阴影加正文，公共命令的 shadowed 与之对应；其余装饰位没有对应表达。
     // Decoration bit 1 is the 2px shadow plus body and matches the command's shadowed flag; other bits have no
@@ -661,21 +666,16 @@ bool Surface::RouteText(const Point& origin, const TextLayoutView* layout, const
         CountGap(&PublicRouteStats::gapText);
         return false;
     }
-    // 加粗与 API 描边没有公共命令的等价口径：批次路线的 AddText 按 scale=1 栅格化、描边半径不经变换缩放，
-    // 与私有发射的 AddLayout 不逐点相同，因此有 ex 装饰时放弃公共路线，回退私有发射保证外观正确。
-    // Bold and the API stroke have no equivalent public-command semantics: the batch route's AddText rasterizes
-    // at scale 1 and its stroke radius takes no transform zoom, which is not point-for-point identical to the
-    // private emitter's AddLayout, so any ex decoration declines the public route and falls back to the private
-    // emitter to keep the appearance correct.
-    if (ex && (ex->bold || (std::isfinite(ex->strokeWidth) && ex->strokeWidth > 0.0f))) {
-        CountGap(&PublicRouteStats::gapText);
-        return false;
-    }
     style.shadowed = (decoration & 1) ? 1 : 0;
+    if (ex) {
+        style.bold = ex->bold ? 1 : 0;
+        style.stroke_width = ex->strokeWidth;
+        style.stroke_color = ex->strokeColor;
+    }
     CrimsonDrawCommand command{};
     command.kind = CRIMSON_DRAW_TEXT_WIDE;
-    command.left = origin.x + metrics.left;
-    command.top = origin.y + metrics.top;
+    command.left = origin.x;
+    command.top = origin.y;
     command.right = command.left + width;
     command.bottom = command.top + height;
     command.color = packed;
@@ -685,8 +685,7 @@ bool Surface::RouteText(const Point& origin, const TextLayoutView* layout, const
         ++routeStats_->commands;
         ++routeStats_->texts;
     }
-    Submit(&command, 1);
-    return true;
+    return SubmitWithProvider(&command, 1, &HostImageProvider, nullptr);
 }
 
 // 公共命令路径的开关与统计。页面自行持有统计对象，逐帧从零开始，因此每帧的数字只描述这一页。
@@ -1131,6 +1130,9 @@ TextLayoutView* Surface::CreateTextLayout(std::wstring_view text, TextFormat* fo
     // 记住源文本：打开文字公共路径时，公共文字命令要按字符串重新排版。
     // Keep the source text: with the public text route open, the public text command lays the string out again.
     view->source_.assign(text);
+    view->sourceStyle_ = format->Style();
+    view->sourceWidth_ = maxWidth;
+    view->sourceHeight_ = maxHeight;
     // 视图持有字体栈引用，因此缓存失效后已排好的文字仍能安全绘制。
     // The view holds the stack reference, so laid-out text still draws safely after a cache invalidation.
     // A surface can lend a stack without an owning pointer. Retain its faces too.
