@@ -2076,6 +2076,7 @@ typedef enum CrimsonDrawKind {
 // layer bounds.
 #define CRIMSON_LAYER_SCRATCH_BYTES (2048u * 2048u * 4u)
 #define CRIMSON_DRAW_MAX_PATH_POINTS 1024u
+#define CRIMSON_DRAW_MAX_STROKE_POINTS 65536u
 // 模糊在图层边界外的取样方式。
 // How a blur samples outside the layer bounds.
 typedef enum CrimsonBlurEdge {
@@ -2261,9 +2262,9 @@ typedef struct CrimsonDrawCommand {
     // 以下两个尾字段只有 CRIMSON_DRAW_PATH_FILL 与 CRIMSON_DRAW_PATH_STROKE 读取，其他类型请保持零初始化。
     // The two trailing fields below are read only by CRIMSON_DRAW_PATH_FILL and CRIMSON_DRAW_PATH_STROKE;
     // keep them zero for other kinds.
-    // 路径顶点序列只在同步提交期间借用，点数上限为 CRIMSON_DRAW_MAX_PATH_POINTS。
-    // The path vertex list is borrowed only during synchronous submission, with at most
-    // CRIMSON_DRAW_MAX_PATH_POINTS entries.
+    // 路径顶点仅在同步提交期间借用。描边上限为 CRIMSON_DRAW_MAX_STROKE_POINTS，填充上限为 CRIMSON_DRAW_MAX_PATH_POINTS。
+    // Path vertices are borrowed during synchronous submission. The limit is CRIMSON_DRAW_MAX_STROKE_POINTS
+    // for strokes and CRIMSON_DRAW_MAX_PATH_POINTS for fills.
     const CrimsonPathPoint* path_points;
     // 顶点个数：填充至少 3 个，描边至少 2 个；越界或空指针会让宿主拒绝整批并返回 0。
     // Vertex count: at least 3 for a fill and at least 2 for a stroke; an out-of-range count or a null list

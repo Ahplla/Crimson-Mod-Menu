@@ -16,7 +16,7 @@ namespace cmm {
 
 // 手柄图标外观独立于输入设备与按键绑定，默认沿用 Xbox。
 // Gamepad icon appearance is independent of the input device and bindings, defaulting to Xbox.
-enum class GamepadIconStyle { Xbox, PlayStation };
+enum class GamepadIconStyle { Xbox, PlayStation, Auto };
 enum class MenuBackgroundMode { Automatic, Menu, Gameplay };
 enum class OverlayRendererMode { Present, DirectComposition };
 
@@ -157,6 +157,7 @@ public:
     // 图标绘制使用原子快照，避免逐图标锁定配置或访问磁盘。
     // Icon rendering uses an atomic snapshot without per-icon configuration locks or disk access.
     GamepadIconStyle GetGamepadIconStyle() const noexcept;
+    void SetNativePlayStationInput(bool native) noexcept;
     void UpdateToastsEnabled(bool enabled);
     // 性能诊断开关与聚合周期；关闭时立刻停止采样
     // Performance diagnostics switch and aggregation period; disabling stops sampling immediately

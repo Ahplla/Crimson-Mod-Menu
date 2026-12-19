@@ -1,6 +1,6 @@
 # Hotkey Listeners
 
-The host can watch keyboard, mouse button, and XInput controller bindings and call a mod automatically. A listener can use one or more binding strings, or follow the live value of a keyboard or controller setting. Mods can replace, pause, resume, and remove listeners at runtime.
+The host can watch keyboard, mouse button, and gamepad bindings and call a mod automatically. Native DualSense input and XInput use the same binding names: Create maps to Back, Options to Start, and Cross to A. A listener can use one or more binding strings, or follow the live value of a keyboard or controller setting. Mods can replace, pause, resume, and remove listeners at runtime.
 
 ## Connect & prerequisites
 

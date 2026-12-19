@@ -40,6 +40,7 @@ std::atomic<bool> g_menu_failed{};
 std::atomic<MenuSaveResult> g_menu_result{MenuSaveResult::None};
 std::atomic<std::uint64_t> g_radial_revision{1};
 std::atomic<GamepadIconStyle> g_gamepad_icon_style{GamepadIconStyle::Xbox};
+std::atomic<bool> g_native_playstation_input{false};
 // 紧凑性能叠加层的实时快照：渲染线程逐帧读取这些原子量，不触碰配置锁。
 // Live compact overlay snapshot: the render thread reads these atomics every frame and never touches the config lock.
 std::atomic<bool>     g_compact_overlay_enabled{false};
@@ -421,7 +422,8 @@ HostConfig HostConfigStore::Load() {
                     loaded.radial_entries.push_back(std::move(entry));
             if (TryGetConfigValue(doc.value, "Input", "GamepadIconStyle", &val)) {
                 loaded.gamepad_icon_style = AsciiCaseInsensitiveEquals(TrimUtf8(val), "PlayStation")
-                    ? GamepadIconStyle::PlayStation : GamepadIconStyle::Xbox;
+                    ? GamepadIconStyle::PlayStation
+                    : AsciiCaseInsensitiveEquals(TrimUtf8(val), "Auto") ? GamepadIconStyle::Auto : GamepadIconStyle::Xbox;
             }
             if (TryGetConfigValue(doc.value, "Rendering", "Renderer", &val)) {
                 loaded.renderer = AsciiCaseInsensitiveEquals(TrimUtf8(val), "DirectComposition")
@@ -640,12 +642,20 @@ std::uint64_t HostConfigStore::RadialEntriesRevision() const noexcept {
 // Synchronize persisted configuration and the rendering snapshot; invalid enum values fall back to Xbox.
 void HostConfigStore::UpdateGamepadIconStyle(GamepadIconStyle style) {
     std::lock_guard<std::mutex> lock(g_cfg_mutex);
-    g_cfg.gamepad_icon_style = style == GamepadIconStyle::PlayStation ? style : GamepadIconStyle::Xbox;
+    g_cfg.gamepad_icon_style = style == GamepadIconStyle::PlayStation || style == GamepadIconStyle::Auto
+        ? style : GamepadIconStyle::Xbox;
     g_gamepad_icon_style.store(g_cfg.gamepad_icon_style, std::memory_order_relaxed);
 }
 
 GamepadIconStyle HostConfigStore::GetGamepadIconStyle() const noexcept {
-    return g_gamepad_icon_style.load(std::memory_order_relaxed);
+    const auto style = g_gamepad_icon_style.load(std::memory_order_relaxed);
+    if (style != GamepadIconStyle::Auto) return style;
+    return g_native_playstation_input.load(std::memory_order_relaxed)
+        ? GamepadIconStyle::PlayStation : GamepadIconStyle::Xbox;
+}
+
+void HostConfigStore::SetNativePlayStationInput(bool native) noexcept {
+    g_native_playstation_input.store(native, std::memory_order_relaxed);
 }
 
 // 配置锁释放后再清队列，防止与模组注册表锁形成反向锁序。
@@ -983,7 +993,9 @@ bool HostConfigStore::WriteConfigFile(const std::wstring& path, const HostConfig
     SetConfigValue(doc.value, "Input", "ToggleKey", cfg.toggle_key);
     SetConfigValue(doc.value, "Input", "GamepadToggle", cfg.gamepad_toggle);
     SetConfigValue(doc.value, "Input", "ForceGamepadUI", cfg.force_gamepad_ui ? "true" : "false");
-    SetConfigValue(doc.value, "Input", "GamepadIconStyle", cfg.gamepad_icon_style == GamepadIconStyle::PlayStation ? "PlayStation" : "Xbox");
+    SetConfigValue(doc.value, "Input", "GamepadIconStyle",
+        cfg.gamepad_icon_style == GamepadIconStyle::Auto ? "Auto" :
+        cfg.gamepad_icon_style == GamepadIconStyle::PlayStation ? "PlayStation" : "Xbox");
     SetConfigValue(doc.value, "Input", "ForceVirtualKeyboard", cfg.force_virtual_keyboard ? "true" : "false");
     SetConfigValue(doc.value, "Input", "VirtualGamepadOverlay", cfg.virtual_gamepad_overlay ? "true" : "false");
     SetConfigValue(doc.value, "Radial", "Enabled", cfg.radial_enabled ? "true" : "false");

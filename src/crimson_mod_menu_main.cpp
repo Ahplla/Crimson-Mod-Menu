@@ -886,9 +886,9 @@ const LangText kSelfPadStyleTitle[] = {
     {"pol", "Ikony kontrolera"}, {"tur", "Oyun Kolu Simgeleri"}, {"ara", "نمط رموز وحدة التحكم"}
 };
 const LangText kSelfPadStyleDesc[] = {
-    {"eng", "Choose Xbox or PlayStation button icons for the mod menu. Button bindings stay the same."},
-    {"zho-cn", "选择模组菜单使用的 Xbox 或 PlayStation 按键图标，不改变按键绑定。"},
-    {"zho-tw", "選擇模組選單使用的 Xbox 或 PlayStation 按鍵圖示，不變更按鍵綁定。"},
+    {"eng", "Choose Xbox or PlayStation icons, or select Auto to follow the gamepad input. Button bindings stay the same."},
+    {"zho-cn", "选择 Xbox 或 PlayStation 按键图标，或选择自动跟随手柄输入。按键绑定不变。"},
+    {"zho-tw", "選擇 Xbox 或 PlayStation 按鍵圖示，或選擇自動跟隨控制器輸入。按鍵綁定不變。"},
     {"kor", "모드 메뉴에서 Xbox 또는 PlayStation 버튼 아이콘을 선택합니다. 버튼 설정은 유지됩니다."},
     {"jpn", "MODメニューのボタンアイコンを Xbox または PlayStation に切り替えます。割り当ては変わりません。"},
     {"ger", "Xbox- oder PlayStation-Symbole im Mod-Menü anzeigen. Die Tastenbelegung bleibt gleich."},
@@ -1236,12 +1236,20 @@ int SelfGetTabContent(const char* tab_key, const char* lang_code, CrimsonModTabC
 
         // [GameHTML] settingsview.html:332-360 SettingEnumSlider；[GameCSS] cdcommon.css:148-188,262-296：独立枚举行选择原生图标风格。
         // [GameHTML] settingsview.html:332-360 SettingEnumSlider; [GameCSS] cdcommon.css:148-188,262-296: a separate enum row selects native icon style.
-        static constexpr const char* kPadStyles[] = {"Xbox", "PlayStation"};
+        static constexpr LangText kPadAuto[] = {
+            {"eng", "Auto"}, {"zho-cn", "自动"}, {"zho-tw", "自動"}, {"jpn", "自動"}, {"kor", "자동"},
+            {"fre", "Automatique"}, {"ger", "Automatisch"}, {"spa-es", "Automático"}, {"spa-mx", "Automático"},
+            {"ita", "Automatico"}, {"por-br", "Automático"}, {"rus", "Авто"}, {"pol", "Automatycznie"}, {"tur", "Otomatik"},
+            {"ara", "تلقائي"}
+        };
+        static thread_local const char* kPadStyles[] = {"Xbox", "PlayStation", "Auto"};
+        kPadStyles[2] = PickByLang(lang_code, kPadAuto, std::size(kPadAuto), "Auto");
         s_input_items[2] = crimson::Dropdown("General.GamepadIconStyle",
             PickByLang(lang_code, kSelfPadStyleTitle, std::size(kSelfPadStyleTitle), kSelfPadStyleTitle[0].text),
             0, kPadStyles,
             PickByLang(lang_code, kSelfPadStyleDesc, std::size(kSelfPadStyleDesc), kSelfPadStyleDesc[0].text));
-        s_input_items[2].current_value = crimson::Value(cfg.gamepad_icon_style == cmm::GamepadIconStyle::PlayStation ? 1 : 0);
+        s_input_items[2].current_value = crimson::Value(cfg.gamepad_icon_style == cmm::GamepadIconStyle::Auto ? 2 :
+            cfg.gamepad_icon_style == cmm::GamepadIconStyle::PlayStation ? 1 : 0);
 
         // 轮盘快捷菜单：开关、键盘按住键与手柄组合，与菜单开关键并列展示。
         // Radial quick menu: switch, keyboard hold key and pad combo, presented next to the menu toggle bindings.
@@ -2102,6 +2110,7 @@ void SelfOnSettingChanged(const char*, const char* key, const CrimsonSettingValu
     // Icon style immediately updates the rendering snapshot; persistence follows the host's manual or automatic save setting.
     } else if (std::strcmp(key, "General.GamepadIconStyle") == 0 && val->type == CRIMSON_VALUE_INT) {
         cmm::HostConfigStore::Instance().UpdateGamepadIconStyle(
+            val->int_val == 2 ? cmm::GamepadIconStyle::Auto :
             val->int_val == 1 ? cmm::GamepadIconStyle::PlayStation : cmm::GamepadIconStyle::Xbox);
     // 自动保存开关变化：写回配置
     // Auto-save toggle changed: persist it to the config

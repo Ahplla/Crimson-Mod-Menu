@@ -2,12 +2,16 @@
 #include "cmm_path_tessellation.h"
 
 #include "core/cmm_log.h"
+#include "bridge/cmm_i18n.h"
+#include "overlay/cmm_font_stack.h"
+#include "overlay/cmm_system_fonts.h"
 #include "overlay/ui/cmm_ui_text_shadow.h"
 #include "overlay/ui/cmm_ui_text_stroke.h"
 
 #include <d3dcompiler.h>
 
 #include <cstdio>
+#include <bit>
 #include <cstddef>
 
 #include <algorithm>
@@ -240,7 +244,8 @@ bool Valid(const CrimsonDrawCommand& command) {
         // 空指针、零点数与超过上限的点数一律拒绝，避免按不可信长度读取。
         // Reject a null list, a zero count and any count above the cap so nothing reads an untrusted length.
         if (!command.path_points || !command.path_point_count ||
-            command.path_point_count > CRIMSON_DRAW_MAX_PATH_POINTS) return false;
+            command.path_point_count > (strokePath ? CRIMSON_DRAW_MAX_STROKE_POINTS : CRIMSON_DRAW_MAX_PATH_POINTS))
+            return false;
         if (command.path_point_count < (strokePath ? 2u : 3u)) return false;
         for (std::uint32_t i = 0; i < command.path_point_count; ++i) {
             if (!std::isfinite(command.path_points[i].x) || !std::isfinite(command.path_points[i].y))
@@ -270,7 +275,6 @@ bool Valid(const CrimsonDrawCommand& command) {
 }
 
 constexpr float kCrossEpsilon = 1.0e-6f;
-bool SamePoint(const Point& a, const Point& b) noexcept { return a.x == b.x && a.y == b.y; }
 
 struct PathTriangle {
     Point a, b, c;
@@ -375,7 +379,7 @@ Vertex VS(uint vertex : SV_VertexID, uint id : SV_InstanceID) {
     } else if (kind < 2) {
         float pad = 1.0 + item.params.y * 0.5;
         position += lerp(-pad, pad, uv);
-    } else if (kind == 6 && (dot(item.uvBasis.xy, item.uvBasis.xy) + dot(item.uvBasis.zw, item.uvBasis.zw)) > 0) {
+    } else if ((kind == 3 || kind == 6) && (dot(item.uvBasis.xy, item.uvBasis.xy) + dot(item.uvBasis.zw, item.uvBasis.zw)) > 0) {
         // 旋转位图：每个角取原点加两条边向量的组合，各自带自己的 uv，旋转与错切都精确。
         // A rotated bitmap: each corner is the origin plus a combination of the two edge vectors, so every corner
         // carries its own uv and rotation and shear are exact.
@@ -505,7 +509,7 @@ float4 PS(Vertex input) : SV_TARGET {
         if (white > 0) color.rgb = LinearSrgb(color.rgb) * (white / 80.0);
         return float4(color.rgb * color.a, color.a);
     }
-    if (kind == 6) {
+    if (kind == 3 || kind == 6) {
         float2 basisU = item.uvBasis.xy;
         float2 basisV = item.uvBasis.zw;
         float2 t;
@@ -526,7 +530,10 @@ float4 PS(Vertex input) : SV_TARGET {
         float4 limits = item.uvRect + item.color1;
         const float2 clamped = clamp(uv, limits.xy, limits.zw);
         float4 texel;
-        if (item.sliceIndex == 0xFFFFFFFF) {
+        if (kind == 3) {
+            const float2 halfTexel = min(0.5 / 2048.0, (item.uvRect.zw - item.uvRect.xy) * 0.5);
+            texel = atlas.Sample(sampler0, clamp(uv, item.uvRect.xy + halfTexel, item.uvRect.zw - halfTexel));
+        } else if (item.sliceIndex == 0xFFFFFFFF) {
             // 哨兵实例：命名离屏表面、图层合成与游戏帧副本，采样本范围绑定的二维纹理。
             // Sentinel instances — named offscreen surfaces, layer composites and the game-frame copy — sample
             // the per-range 2D texture.
@@ -565,13 +572,9 @@ float4 PS(Vertex input) : SV_TARGET {
     } else if (kind >= 3) {
         float2 t = (p - item.bounds.xy) / (item.bounds.zw - item.bounds.xy);
         float2 uv = lerp(item.uvRect.xy, item.uvRect.zw, t);
-        if (kind == 3) {
-            const float halfTexel = 0.5 / 2048.0;
-            uv = clamp(uv, item.uvRect.xy + halfTexel, item.uvRect.zw - halfTexel);
-        }
         float4 texel = atlas.Sample(sampler0, uv);
         if (kind == 4) color.a *= texel.a;
-        else color = float4(texel.rgb / max(texel.a, 0.00001), texel.a);
+        else color *= float4(texel.rgb / max(texel.a, 0.00001), texel.a);
     } else {
         float distance0;
         float stroke = item.params.y;
@@ -807,6 +810,7 @@ void GpuDrawBatch::SetFont(NativeFont* font) {
 
 void GpuDrawBatch::Begin(NativeFont* font) {
     SetFont(font);
+    commandFonts_.reset();
     if (!glyphGeneration_) glyphGeneration_ = NextGlyphGeneration();
     // 固定的 50% 阈值存在死区：图像从图集底部向上分配（imageY_ 递减），图像占用超过一半后字形会先撞到
     // imageY_ 而 Allocate 失败，50% 阈值却永远触发不到，字形分配就此永久失败。这里补充间隙检查：
@@ -963,7 +967,15 @@ bool GpuDrawBatch::AddImage(const CrimsonDrawCommand& command) {
     for (unsigned y = 0; y < height; ++y)
         std::memcpy(atlas_.data() + size_t(region.y + y) * kAtlasPitch + region.x * 4,
                     command.pixels + size_t(y) * command.stride, size_t(width) * 4);
-    Quad(command.left, command.top, command.right, command.bottom, {255,255,255,255}, 3, 0, 0, &region);
+    const auto tint = command.tint.a ? command.tint : CrimsonColorRGBA{255, 255, 255, 255};
+    Quad(command.left, command.top, command.right, command.bottom, tint, 3, 0, 0, &region);
+    if (command.source_right > command.source_left && command.source_bottom > command.source_top) {
+        auto& uv = instances_.back().texture;
+        uv[0] = (region.x + command.source_left) / AtlasWidth;
+        uv[1] = (region.y + command.source_top) / AtlasHeight;
+        uv[2] = (region.x + command.source_right) / AtlasWidth;
+        uv[3] = (region.y + command.source_bottom) / AtlasHeight;
+    }
     return true;
 }
 
@@ -1097,19 +1109,19 @@ bool GpuDrawBatch::AddGradient(const CrimsonDrawCommand& command) {
 // Path commands are validated by Valid already; this only moves the ABI point set into a local array and takes the
 // same expansion the host drawing target uses.
 bool GpuDrawBatch::AddPath(const CrimsonDrawCommand& command) {
-    Point points[CRIMSON_DRAW_MAX_PATH_POINTS]{};
+    auto& points = commandPathPoints_;
     const unsigned count = command.path_point_count;
-    // 尾字段允许与首点重复的闭合点，入口处去重，避免零长度线段。
-    // The trailing fields may repeat the first point to close the loop, so duplicates are dropped here to keep
-    // zero-length segments out.
-    unsigned used = 0;
+    points.clear();
+    points.reserve(count);
     for (unsigned i = 0; i < count; ++i) {
-        const Point point{command.path_points[i].x, command.path_points[i].y};
-        if (used == 0 || !SamePoint(points[used - 1], point)) points[used++] = point;
+        points.push_back({command.path_points[i].x, command.path_points[i].y});
     }
+    // 在设备空间过滤完全落在裁剪框外的三角形，避免屏外路线消耗实例空间。
+    // Skip triangles outside the device-space clip so off-screen paths do not consume instance space.
+    const Rect* clip = clipStates_.empty() ? nullptr : &clipStates_.back().bounds;
     if (command.kind == CRIMSON_DRAW_PATH_STROKE)
-        return StrokePath(points, used, command.color, command.stroke_width, false, nullptr);
-    return FillPath(points, used, command.color, nullptr);
+        return StrokePath(points.data(), count, command.color, command.stroke_width, false, clip);
+    return FillPath(points.data(), count, command.color, clip);
 }
 
 bool GpuDrawBatch::Triangle(const Point& p0, const Point& p1, const Point& p2, CrimsonColorRGBA color,
@@ -1155,7 +1167,8 @@ bool GpuDrawBatch::StrokePath(const Point* points, unsigned count, CrimsonColorR
 
 bool GpuDrawBatch::TessellatePath(const Point* points, unsigned count, CrimsonColorRGBA color,
                                  float stroke, bool closed, const Rect* clip) {
-    if (!points || count < (stroke > 0.f ? 2u : 3u) || count > MaxPathPoints) return acceptedAll_ = false;
+    if (!points || count < (stroke > 0.f ? 2u : 3u) ||
+        count > (stroke > 0.f ? CRIMSON_DRAW_MAX_STROKE_POINTS : MaxPathPoints)) return acceptedAll_ = false;
     tessPoints_.clear();
     tessPoints_.reserve(count);
     for (unsigned i = 0; i < count; ++i) {
@@ -1555,134 +1568,66 @@ bool GpuDrawBatch::AddLayoutShadow(const TextLayout& layout, const FontStack* fa
 }
 
 bool GpuDrawBatch::AddText(const CrimsonDrawCommand& command) {
-    if (!font_) return false;
-    // 归一化读取同时兼容无 struct_size 的旧版布局调用方；空指针得到全零样式，
-    // 字号按旧口径回落到 18（原 defaults 聚合初始化已随 struct_size 首字段失效）。
-    // The normalized read also accepts legacy-layout callers without struct_size; a null pointer yields an
-    // all-zero style whose font size falls back to 18 by the legacy rule (the old defaults aggregate
-    // initialization is gone because the struct_size first field invalidated it).
     const auto style = ReadDrawTextStyle(command.text_style);
-    std::string converted;
-    std::string_view text;
+    std::wstring converted;
+    std::wstring_view text;
     if (command.kind == CRIMSON_DRAW_TEXT_UTF8) {
         if (!command.utf8) return false;
-        const size_t length = strnlen(command.utf8, 65537);
+        const auto length = strnlen(command.utf8, 65537);
         if (length > 65536) return false;
-        text = {command.utf8, length};
+        if (!length) return true;
+        const auto size = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, command.utf8,
+                                             static_cast<int>(length), nullptr, 0);
+        if (!size) return false;
+        converted.resize(size);
+        if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, command.utf8,
+                                 static_cast<int>(length), converted.data(), size)) return false;
+        text = converted;
     } else {
         if (!command.wide) return false;
-        const size_t length = wcsnlen(command.wide, 16385);
+        const auto length = wcsnlen(command.wide, 16385);
         if (length > 16384) return false;
-        if (length) {
-            const int size = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, command.wide,
-                static_cast<int>(length), nullptr, 0, nullptr, nullptr);
-            if (size <= 0) return false;
-            converted.resize(size);
-            if (!WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, command.wide, static_cast<int>(length),
-                                    converted.data(), size, nullptr, nullptr)) return false;
-        }
-        text = converted;
+        text = {command.wide, length};
     }
-    const float fontSize = style.fontSize > 0 ? style.fontSize : 18.0f;
-    if (!std::isfinite(fontSize) || fontSize < 1.f || fontSize > 512.f) return false;
-    const float line = fontSize * 1.2f;
-    const auto lineCount = 1 + std::count(text.begin(), text.end(), '\n');
-    const float freeHeight = (std::max)(0.f, command.bottom - command.top - line * float(lineCount));
-    float top = command.top + freeHeight * (style.paragraphAlignment == 1 ? .5f : style.paragraphAlignment == 2 ? 1.f : 0.f);
-    while (!text.empty() && top < command.bottom) {
-        const size_t end = text.find('\n');
-        auto segment = text.substr(0, end);
-        if (!segment.empty() && segment.back() == '\r') segment.remove_suffix(1);
-        if (!TextLine(segment, command, style, top, fontSize)) return false;
-        if (end == std::string_view::npos) break;
-        text.remove_prefix(end + 1);
-        top += line;
-    }
-    return true;
-}
+    if (text.empty()) return true;
 
-bool GpuDrawBatch::TextLine(std::string_view text, const CrimsonDrawCommand& command,
-                           const DrawTextStyle& style, float top, float fontSize) {
-    if (!font_->ShapeLine(text, fontSize, shaped_)) return false;
-    float advance = 0;
-    for (const auto& glyph : shaped_) advance += glyph.advance;
-    const float freeWidth = (std::max)(0.f, command.right - command.left - advance);
-    const float x = command.left + freeWidth * (style.textAlignment == 1 ? .5f : style.textAlignment == 2 ? 1.f : 0.f);
-    const float baseline = top + fontSize;
-    const auto color = style.color ? *style.color : CrimsonColorRGBA{255,255,255,255};
-    const unsigned boldFlag = style.bold ? kGlyphBoldFlag : 0u;
-    // API 描边（CrimsonDrawTextParams.stroke_width/stroke_color）：批次路线没有变换缩放，
-    // 半径直接按逻辑像素向上取整（scale 恒为 1），最小 1px、上限与 AddLayout 相同。
-    // API stroke (CrimsonDrawTextParams.stroke_width/stroke_color): the batch route has no transform zoom, so
-    // the radius rounds the logical width up directly (scale is constantly 1), minimum 1px, same cap as AddLayout.
-    const bool hasStroke = style.hasStroke && std::isfinite(style.strokeWidth) && style.strokeWidth > 0.0f;
-    unsigned strokeVariant = 0;
-    unsigned strokeRadius = 1;
-    CrimsonColorRGBA strokeColor{};
-    if (hasStroke) {
-        strokeRadius = static_cast<unsigned>(std::lround(std::ceil(
-            std::clamp(style.strokeWidth, 1.0f, static_cast<float>(kGlyphMaxStrokeRadius)))));
-        strokeVariant = kGlyphStrokeDilate | (strokeRadius << kGlyphStrokeRadiusShift) | boldFlag;
-        strokeColor = style.strokeColor;
-    }
-    for (const auto& glyph : shaped_) {
-        // 字形经 GlyphFor 取用：加粗标记并进 variant 位 31，与 AddLayout 共用同一份缓存键口径；
-        // 单个字形栅格化或图集分配失败只跳过该字形（out 为 nullptr 时 continue），不再 return false
-        // 中止整行文本：失败会经 AddText→Append 传播成 acceptedAll_=false 而丢弃整帧。分配失败允许下一帧
-        // Begin() 清理后重试，因此不做失败负缓存。
-        // Glyphs are fetched through GlyphFor: the bold flag rides in variant bit 31, sharing the cache-key
-        // convention with AddLayout; a single glyph's rasterize/atlas-allocation failure skips just that glyph
-        // (continue when out == nullptr) instead of returning false and aborting the whole line: the failure
-        // propagated via AddText→Append to acceptedAll_=false and discarded the entire frame. An allocation
-        // failure may succeed after Begin() cleans up next frame, so failures are not negative-cached.
-        const CachedGlyph* cached = nullptr;
-        bool hardFallback = false;
-        if (!GlyphFor(font_, glyph.index, fontSize, 1.0f, kGlyphPlain | boldFlag, cached, hardFallback)) return false;
-        if (!cached) continue;
-        const auto& region = cached->region;
-        // HarfBuzz 的 advance 是小数，字形四边形会落在小数设备坐标上；kind 4 着色器做线性采样，
-        // 每个像素因此在相邻 texel 间混合，整段文字发虚。D2D/DWrite 会做像素对齐，这里在发射前
-        // 用 floor(v + 0.5) 吸附到最近的设备像素。
-        // HarfBuzz advances are fractional, so glyph quads land on fractional device coordinates; the kind-4
-        // shader samples linearly and every pixel blends adjacent texels, blurring the whole run. D2D/DWrite
-        // pixel-aligns; snap to the nearest device pixel with floor(v + 0.5) before emitting.
-        const float glyphX = std::floor(x + glyph.x + float(cached->left) + 0.5f);
-        const float glyphY = std::floor(baseline + glyph.y - float(cached->top) + 0.5f);
-        if (glyphX >= command.right || glyphY >= command.bottom) continue;
-        if (instances_.size() + 1u + (style.shadowed ? 1u : 0u) + (hasStroke ? 1u : 0u) > MaxInstances) return false;
-        if (hasStroke) {
-            // 描边在填充之前发射：膨胀变体自带半径+1 的透明留边，left/top 已随留边偏移，
-            // 按同一像素对齐公式定位即可覆盖填充字形外缘。
-            // The stroke emits before the fill: the dilated variant carries its radius+1 transparent margin and
-            // its left/top are shifted by that margin, so the same pixel-alignment formula covers the fill
-            // glyph's outer edge.
-            const CachedGlyph* strokeCached = nullptr;
-            bool strokeHard = false;
-            if (!GlyphFor(font_, glyph.index, fontSize, 1.0f, strokeVariant, strokeCached, strokeHard)) return false;
-            if (strokeCached) {
-                // 装饰核不可用时的旧口径回退：四向拷贝，偏移按半径缩放。
-                // Legacy fallback when the decoration kernel is unavailable: four copies, offsets scaled by the
-                // radius.
-                static constexpr float kHardStroke[4][2] = {{-1.0f, 0.0f}, {1.0f, 0.0f}, {0.0f, -1.0f}, {0.0f, 1.0f}};
-                const unsigned copies = strokeHard ? 4u : 1u;
-                for (unsigned copy = 0; copy < copies; ++copy) {
-                    const float extraX = copies == 4u ? kHardStroke[copy][0] * float(strokeRadius) : 0.0f;
-                    const float extraY = copies == 4u ? kHardStroke[copy][1] * float(strokeRadius) : 0.0f;
-                    const float strokeX = std::floor(x + glyph.x + float(strokeCached->left) + extraX + 0.5f);
-                    const float strokeY = std::floor(baseline + glyph.y - float(strokeCached->top) + extraY + 0.5f);
-                    if (instances_.size() >= MaxInstances) return false;
-                    Quad(strokeX, strokeY, strokeX + float(strokeCached->region.width),
-                         strokeY + float(strokeCached->region.height),
-                         strokeColor, 4, 0, 0, &strokeCached->region, &command);
-                }
-            }
+    TextStyle layoutStyle{};
+    layoutStyle.size = style.fontSize > 0.f ? style.fontSize : 18.f;
+    if (!std::isfinite(layoutStyle.size) || layoutStyle.size < 1.f || layoutStyle.size > 512.f) return false;
+    if (style.textAlignment == 1) layoutStyle.align = TextAlign::Center;
+    if (style.textAlignment == 2) layoutStyle.align = TextAlign::Trailing;
+    layoutStyle.paragraph = !command.text_style || style.paragraphAlignment == 1 ? ParagraphAlign::Center
+        : style.paragraphAlignment == 2 ? ParagraphAlign::Far : ParagraphAlign::Near;
+    layoutStyle.wrap = style.noWrap ? TextWrap::None : TextWrap::Wrap;
+
+    if (!fonts_ && !commandFonts_)
+        commandFonts_ = FontStackCache::Instance().Get(I18nManager::Instance().GetActiveLanguage());
+    FontStack local;
+    const FontStack* fonts = fonts_ ? fonts_ : commandFonts_.get();
+    if (style.customFontFamily && *style.customFontFamily) {
+        const std::wstring_view family(style.customFontFamily);
+        if (commandFontFamily_ != family) {
+            commandFontFamily_ = family;
+            commandCustomFont_ = OpenInstalledFont(family);
         }
-        if (style.shadowed)
-            Quad(glyphX+2, glyphY+2, glyphX+2+float(region.width), glyphY+2+float(region.height),
-                 {24,24,24,color.a}, 4, 0, 0, &region, &command);
-        Quad(glyphX, glyphY, glyphX+float(region.width), glyphY+float(region.height), color, 4, 0, 0, &region, &command);
+        if (commandCustomFont_) {
+            local.Add(commandCustomFont_);
+            fonts = &local;
+        }
     }
-    return true;
+    if ((!fonts || !fonts->Size()) && font_) {
+        local.Add(std::shared_ptr<NativeFont>(std::shared_ptr<NativeFont>{}, font_));
+        fonts = &local;
+    }
+    if (!fonts || !fonts->Size()) return false;
+    TextLayout layout;
+    if (!layout.Build(*fonts, text, layoutStyle, command.right - command.left, command.bottom - command.top))
+        return false;
+    const Rect clip{command.left, command.top, command.right, command.bottom};
+    const auto color = style.color ? *style.color : CrimsonColorRGBA{255, 255, 255, 255};
+    const TextStyleEx extras{style.bold != 0, style.hasStroke ? style.strokeWidth : 0.f, style.strokeColor};
+    const int shadow = !command.text_style || style.shadowed ? 1 : 0;
+    return AddLayout(layout, command.left, command.top, 1.f, color, clip, shadow, fonts, 0.f, &extras);
 }
 
 // 把当前变换与不透明度烘进本条命令新发射的实例：不透明度只乘 alpha（实例存的是直色，预乘在着色器输出时做），
@@ -1769,7 +1714,7 @@ void GpuDrawBatch::ApplyState(std::size_t first) {
             instance.bounds[2] = b.x; instance.bounds[3] = b.y;
             continue;
         }
-        if (kind == 6.f) {
+        if (kind == 3.f || kind == 6.f) {
             // 位图四边形：两条边向量随线性部分一起变换，贴图因此精确跟随旋转与缩放。
             // A bitmap quad: both edge vectors transform with the linear part, so the texture follows rotation and
             // scale exactly.
@@ -1855,6 +1800,17 @@ void GpuDrawBatch::ApplyClipState(std::size_t first) {
         instance.clipDescriptorCount = descriptorCount;
         for (unsigned j = 0; j < descriptorCount; ++j) instance.clipDescriptorIndices[j] = descriptorIndices[j];
     }
+}
+
+bool GpuDrawBatch::AppendSubmission(const CrimsonDrawCommand* commands, std::uint32_t count) {
+    const bool priorAcceptance = acceptedAll_;
+    const bool priorGameFrameRequest = gameFrameRequested_;
+    if (Append(commands, count)) return true;
+    // 被拒绝的模组提交已回滚，不让它使其他模组和菜单失去这一帧。
+    // A rejected mod submission has rolled back. Keep earlier layers and menu content renderable.
+    acceptedAll_ = priorAcceptance;
+    gameFrameRequested_ = priorGameFrameRequest;
+    return false;
 }
 
 bool GpuDrawBatch::Append(const CrimsonDrawCommand* commands, std::uint32_t count) {
@@ -2809,15 +2765,6 @@ bool GpuDraw11::Initialize(ID3D11Device* device) {
     D3D11_SHADER_RESOURCE_VIEW_DESC srv{};
     srv.Format = DXGI_FORMAT_UNKNOWN;
     srv.ViewDimension = D3D11_SRV_DIMENSION_BUFFER;
-    buffer.ByteWidth = sizeof(GpuDrawBatch::Instance) * GpuDrawBatch::MaxInstances;
-    buffer.Usage = D3D11_USAGE_DYNAMIC;
-    buffer.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
-    buffer.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-    buffer.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;
-    buffer.StructureByteStride = sizeof(GpuDrawBatch::Instance);
-    if (FAILED(device->CreateBuffer(&buffer, nullptr, &ready.instances_))) return false;
-    srv.Buffer.NumElements = GpuDrawBatch::MaxInstances;
-    if (FAILED(device->CreateShaderResourceView(ready.instances_.Get(), &srv, &ready.instancesSrv_))) return false;
     D3D11_BUFFER_DESC structured{};
     structured.ByteWidth = sizeof(GpuDrawBatch::ClipDescriptor) * CRIMSON_DRAW_MAX_COMMANDS;
     structured.Usage = D3D11_USAGE_DYNAMIC;
@@ -3440,6 +3387,26 @@ bool GpuDraw11::Record(ID3D11DeviceContext* context, ID3D11RenderTargetView* tar
         gameFrame.width && gameFrame.height) {
         gameFrameSrvReady = EnsureGameFrameSrv(gameFrame.d3d11);
     }
+    if (geometry.size() > instanceCapacity_) {
+        const unsigned capacity = std::bit_ceil(static_cast<unsigned>(geometry.size()));
+        D3D11_BUFFER_DESC desc{};
+        desc.ByteWidth = capacity * sizeof(GpuDrawBatch::Instance);
+        desc.Usage = D3D11_USAGE_DYNAMIC;
+        desc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+        desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        desc.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;
+        desc.StructureByteStride = sizeof(GpuDrawBatch::Instance);
+        D3D11_SHADER_RESOURCE_VIEW_DESC view{};
+        view.ViewDimension = D3D11_SRV_DIMENSION_BUFFER;
+        view.Buffer.NumElements = capacity;
+        ComPtr<ID3D11Buffer> buffer;
+        ComPtr<ID3D11ShaderResourceView> srv;
+        if (FAILED(device_->CreateBuffer(&desc, nullptr, &buffer)) ||
+            FAILED(device_->CreateShaderResourceView(buffer.Get(), &view, &srv))) return false;
+        instances_ = std::move(buffer);
+        instancesSrv_ = std::move(srv);
+        instanceCapacity_ = capacity;
+    }
     D3D11_MAPPED_SUBRESOURCE instanceUpload{};
     if (FAILED(context->Map(instances_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &instanceUpload))) return false;
     std::memcpy(instanceUpload.pData, geometry.data(), geometry.size() * sizeof(GpuDrawBatch::Instance));
@@ -3954,9 +3921,14 @@ bool GpuDraw12::Initialize(ID3D12Device* device, DXGI_FORMAT format, unsigned sl
     return true;
 }
 
-bool GpuDraw12::EnsureFrame(Frame& frame, unsigned slot, bool useAtlas) {
-    if (!frame.instances && !Buffer(device_.Get(), sizeof(GpuDrawBatch::Instance) * GpuDrawBatch::MaxInstances,
-                                   frame.instances.GetAddressOf())) return false;
+bool GpuDraw12::EnsureFrame(Frame& frame, unsigned slot, bool useAtlas, unsigned instanceCount) {
+    if (instanceCount > frame.instanceCapacity) {
+        const unsigned capacity = std::bit_ceil(instanceCount);
+        ComPtr<ID3D12Resource> buffer;
+        if (!Buffer(device_.Get(), sizeof(GpuDrawBatch::Instance) * capacity, buffer.GetAddressOf())) return false;
+        frame.instances = std::move(buffer);
+        frame.instanceCapacity = capacity;
+    }
     if (useAtlas && !frame.upload &&
         !Buffer(device_.Get(), size_t(kAtlasPitch) * GpuDrawBatch::AtlasHeight, frame.upload.GetAddressOf())) return false;
     if (!frame.clipDescriptors &&
@@ -4610,7 +4582,7 @@ bool GpuDraw12::Record(ID3D12GraphicsCommandList* list, unsigned slot, D3D12_CPU
     const unsigned glyphRows = batch.GlyphRows();
     const unsigned imageStart = batch.ImageFirstRow();
     const bool useAtlas = glyphRows || imageStart < GpuDrawBatch::AtlasHeight;
-    if (!EnsureFrame(frame, slot, useAtlas)) return false;
+    if (!EnsureFrame(frame, slot, useAtlas, static_cast<unsigned>(geometry.size()))) return false;
     if (batch.ClipPathVertices().size() > frame.clipPathCapacity) {
         unsigned capacity = frame.clipPathCapacity;
         while (capacity < batch.ClipPathVertices().size())

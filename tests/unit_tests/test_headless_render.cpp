@@ -824,6 +824,9 @@ int TestTextKind() {
     command.top = 8.0f;
     command.right = 56.0f;
     command.bottom = 40.0f;
+    CrimsonDrawTextParams params{};
+    params.struct_size = sizeof(params);
+    command.text_style = &params;
     HEADLESS_EXPECT(batch.Append(&command, 1));
 
     // 排版与栅格化使用与批次相同的字号，蒙版因此逐字节可比。
@@ -843,11 +846,14 @@ int TestTextKind() {
             break;
         }
     HEADLESS_EXPECT(glyphInstance != nullptr);
-    // 字形四边形等于排版位置加蒙版原点偏移，字号即基线，因此可以直接推出左上角。
-    // The glyph quad is the shaped position plus the mask origin, with the pixel size acting as the baseline,
-    // so the top left corner follows directly.
-    const float expectedLeft = 8.0f + glyphs[0].x + float(mask.left);
-    const float expectedTop = 8.0f + kFontSize + glyphs[0].y - float(mask.top);
+    // 文字命令与宿主排版使用相同的自然基线，蒙版原点按设备像素对齐。
+    // The text command uses the host layout's natural baseline and snaps the glyph mask to device pixels.
+    cmm::rendering::TextLayout layout;
+    HEADLESS_EXPECT(layout.Build(fonts, L"H", {}, 48.f, 32.f));
+    const auto& line = layout.Lines().front();
+    const auto& placed = line.glyphs.front();
+    const float expectedLeft = std::floor(8.f + line.x + placed.x + float(mask.left) + 0.5f);
+    const float expectedTop = std::floor(8.f + line.top + line.baseline + placed.y - float(mask.top) + 0.5f);
     HEADLESS_EXPECT(std::fabs(glyphInstance->bounds[0] - expectedLeft) <= 0.01f);
     HEADLESS_EXPECT(std::fabs(glyphInstance->bounds[1] - expectedTop) <= 0.01f);
     HEADLESS_EXPECT(std::fabs((glyphInstance->bounds[2] - glyphInstance->bounds[0]) - float(mask.width)) <= 0.01f);

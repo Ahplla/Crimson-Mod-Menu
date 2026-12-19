@@ -207,6 +207,60 @@ int TestPathDraw() {
     record.Attach(kTargetSize, kTargetSize);
     auto white = White(record.surface);
     CMM_EXPECT(white != nullptr);
+    {
+        std::vector<CrimsonPathPoint> points(2049);
+        for (std::size_t i = 0; i < points.size(); ++i)
+            points[i] = {8.5f + 48.f * static_cast<float>(i) / 2048.f, 32.5f};
+        CrimsonDrawCommand command{};
+        command.kind = CRIMSON_DRAW_PATH_STROKE;
+        command.left = points.front().x;
+        command.right = points.back().x;
+        command.top = command.bottom = 32.5f;
+        command.path_points = points.data();
+        command.path_point_count = static_cast<std::uint32_t>(points.size());
+        command.stroke_width = 3.5f;
+        command.color = {255, 255, 255, 128};
+        record.Begin();
+        CMM_EXPECT(record.batch.AppendSubmission(&command, 1));
+        auto invalid = command;
+        invalid.path_point_count = CRIMSON_DRAW_MAX_STROKE_POINTS + 1;
+        CMM_EXPECT(!record.batch.AppendSubmission(&invalid, 1));
+        std::vector<std::uint8_t> pixels;
+        CMM_EXPECT(gpu.Run(record.batch, pixels));
+        CMM_EXPECT(SubmitTarget::At(pixels, 32, 32)[3] == 128);
+        for (std::size_t i = 3; i < pixels.size(); i += 4) CMM_EXPECT(pixels[i] <= 128);
+    }
+    {
+        const std::uint8_t source[]{0, 0, 255, 255, 0, 255, 0, 255};
+        CrimsonDrawCommand command{};
+        command.kind = CRIMSON_DRAW_BGRA;
+        command.left = command.top = 8;
+        command.right = command.bottom = 48;
+        command.pixels = source;
+        command.pixel_width = 2;
+        command.pixel_height = 1;
+        command.stride = command.byte_count = sizeof(source);
+        command.source_left = 1;
+        command.source_right = 2;
+        command.source_bottom = 1;
+        command.tint = {255, 128, 255, 128};
+        record.Begin();
+        CMM_EXPECT(record.batch.AppendSubmission(&command, 1));
+        std::vector<std::uint8_t> pixels;
+        CMM_EXPECT(gpu.Run(record.batch, pixels));
+        const auto* pixel = SubmitTarget::At(pixels, 20, 20);
+        CMM_EXPECT(pixel[0] == 0 && pixel[1] == 64 && pixel[2] == 0 && pixel[3] == 128);
+
+        record.Begin();
+        auto shear = Matrix::Identity();
+        shear.m21 = 0.5f;
+        record.batch.SetTransform(shear);
+        CMM_EXPECT(record.batch.AppendSubmission(&command, 1));
+        CMM_EXPECT(gpu.Run(record.batch, pixels));
+        pixel = SubmitTarget::At(pixels, 30, 20);
+        CMM_EXPECT(pixel[0] == 0 && pixel[1] == 64 && pixel[2] == 0 && pixel[3] == 128);
+        CMM_EXPECT(SubmitTarget::At(pixels, 14, 40)[3] == 0);
+    }
 
     // 1. 凹多边形：右侧 V 形凹口不能被包围框填满。
     // 顶点 (8,8) (56,8) (32,32) (56,56) (8,56)，凹口在右中，耳切法只覆盖真实内部。

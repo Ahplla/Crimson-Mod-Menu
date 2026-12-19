@@ -18,6 +18,7 @@
 #include "overlay/cmm_key_icons.h"
 #include "overlay/cmm_font_loader.h"
 #include "overlay/cmm_overlay_input.h"
+#include "overlay/cmm_dualsense.h"
 #include "overlay/cmm_overlay_assets.h"
 #include "overlay/cmm_overlay.h"
 #include "overlay/cmm_overlay_renderer.h"
@@ -1085,6 +1086,27 @@ int TestOverlayInputAttachDuringShutdown() {
 // 测试覆盖层输入状态机：Win32 消息到 OverlayAction 的映射、文本编辑事件、键盘/手柄绑定录制互斥与鼠标状态
 // Tests the overlay input state machine: Win32 message to OverlayAction mapping, text-edit events, keyboard/gamepad capture mutual exclusion, and mouse state
 int TestOverlayInputStateMachine() {
+    {
+        std::array<std::uint8_t, 64> usb{};
+        usb[0] = 1;
+        usb[1] = usb[2] = usb[3] = usb[4] = 128;
+        usb[5] = 220;
+        usb[8] = 0x21;
+        usb[9] = 0x11;
+        std::array<std::uint8_t, 78> bluetooth{};
+        bluetooth[0] = 0x31;
+        std::copy_n(usb.begin() + 1, usb.size() - 1, bluetooth.begin() + 2);
+        const std::uint8_t simple[]{1, 128, 128, 128, 128, 0x21, 0x11, 0, 220, 0};
+        XINPUT_GAMEPAD state{};
+        for (const auto report : {std::span<const std::uint8_t>(usb), std::span<const std::uint8_t>(bluetooth),
+                                  std::span<const std::uint8_t>(simple)}) {
+            CMM_EXPECT(cmm::DecodeDualSense(report, state));
+            CMM_EXPECT(state.wButtons == (XINPUT_GAMEPAD_A | XINPUT_GAMEPAD_DPAD_UP |
+                XINPUT_GAMEPAD_DPAD_RIGHT | XINPUT_GAMEPAD_LEFT_SHOULDER | XINPUT_GAMEPAD_BACK));
+            CMM_EXPECT(state.bLeftTrigger == 220 && state.sThumbLX == 0 && state.sThumbLY == 0);
+        }
+        CMM_EXPECT(!cmm::DecodeDualSense(std::span(usb).first(8), state));
+    }
     auto& input = cmm::OverlayInput::Instance();
     input.SetToggleBindings("F5", "Back,LeftShoulder");
     input.Reset();

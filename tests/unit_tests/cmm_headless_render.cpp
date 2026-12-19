@@ -385,7 +385,7 @@ void DrawInstances(const SurfaceView& canvas, const std::vector<GpuDrawBatch::In
                 } else {
                     color.a *= coverage;
                 }
-            } else if (kind == 6.0f) {
+            } else if (kind == 3.0f || kind == 6.0f) {
                 // 常驻界面位图：轴对齐时按目标框归一化取 uv；带基底时按平行四边形反解角点坐标。
                 // A resident UI bitmap: an axis-aligned one normalises uv over the destination box, while one with
                 // a basis inverts the parallelogram to recover the corner coordinates.
@@ -415,6 +415,10 @@ void DrawInstances(const SurfaceView& canvas, const std::vector<GpuDrawBatch::In
                 const auto sampleAxis = [&](unsigned axis, float t) {
                     const float first = item.texture[axis];
                     const float last = item.texture[axis + 2];
+                    if (kind == 3.0f) {
+                        const float pad = (std::min)(kHalfTexel, (last - first) * 0.5f);
+                        return std::clamp(Lerp(first, last, t), first + pad, last - pad);
+                    }
                     return std::clamp(Lerp(first, last, t), first + item.color1[axis],
                                       last + item.color1[axis + 2]);
                 };
@@ -423,8 +427,8 @@ void DrawInstances(const SurfaceView& canvas, const std::vector<GpuDrawBatch::In
                 // As in the shader: sentinel instances sample the per-range 2D surface (sources.uiAtlas, already
                 // replaced wholesale for named-surface draws); bitmap instances take their slice of the atlas
                 // array through sliceIndex, each slice owning an independent 0..1 UV space.
-                SampleSurface surface = sources.uiAtlas;
-                if (item.sliceIndex != GpuDrawBatch::kUiSliceNone && sources.uiAtlasSlices &&
+                SampleSurface surface = kind == 3.0f ? sources.atlas : sources.uiAtlas;
+                if (kind == 6.0f && item.sliceIndex != GpuDrawBatch::kUiSliceNone && sources.uiAtlasSlices &&
                     item.sliceIndex < sources.uiAtlasSliceCount) {
                     surface = SampleSurface{sources.uiAtlasSlices->data() + size_t(item.sliceIndex) * kUiSliceBytes,
                                             kUiAtlasWidth, kUiAtlasHeight};
@@ -453,30 +457,10 @@ void DrawInstances(const SurfaceView& canvas, const std::vector<GpuDrawBatch::In
                 color.b = Lerp(item.color[2], item.texture[2], t);
                 color.a = Lerp(item.color[3], item.texture[3], t);
             } else if (kind >= 3.0f) {
-                // 图集图像（kind 3）与字形（kind 4）共用字形图集；kind 3 把 uv 夹进块内部以避免取到邻居。
-                // Atlas images (kind 3) and glyphs (kind 4) share the glyph atlas; kind 3 clamps uv inside the
-                // block so a neighbour texel can never be reached.
-                const float spanX = item.bounds[2] - item.bounds[0];
-                const float spanY = item.bounds[3] - item.bounds[1];
-                if (std::fabs(spanX) <= 1.0e-6f || std::fabs(spanY) <= 1.0e-6f) return false;
-                const float tx = (x - item.bounds[0]) / spanX;
-                const float ty = (y - item.bounds[1]) / spanY;
-                float u = Lerp(item.texture[0], item.texture[2], tx);
-                float v = Lerp(item.texture[1], item.texture[3], ty);
-                if (kind == 3.0f) {
-                    u = std::clamp(u, item.texture[0] + kHalfTexel, item.texture[2] - kHalfTexel);
-                    v = std::clamp(v, item.texture[1] + kHalfTexel, item.texture[3] - kHalfTexel);
-                }
-                const auto texel = SampleLinear(sources.atlas, u, v, EdgeRule::Clamp);
-                if (kind == 4.0f) {
-                    color.a *= texel.a;
-                } else {
-                    const float alpha = (std::max)(texel.a, 0.00001f);
-                    color.r = texel.r / alpha;
-                    color.g = texel.g / alpha;
-                    color.b = texel.b / alpha;
-                    color.a = texel.a;
-                }
+                const float tx = (x - item.bounds[0]) / (item.bounds[2] - item.bounds[0]);
+                const float ty = (y - item.bounds[1]) / (item.bounds[3] - item.bounds[1]);
+                color.a *= SampleLinear(sources.atlas, Lerp(item.texture[0], item.texture[2], tx),
+                    Lerp(item.texture[1], item.texture[3], ty), EdgeRule::Clamp).a;
             } else {
                 // 距离场：kind 0 圆角矩形、kind 1 椭圆、kind 2 线段，边缘都是解析抗锯齿。
                 // Signed distance: kind 0 rounded rectangle, kind 1 ellipse and kind 2 segment, all with an
@@ -646,7 +630,7 @@ void DrawInstances(const SurfaceView& canvas, const std::vector<GpuDrawBatch::In
             minY = (std::min)(cornersY[0], (std::min)(cornersY[1], cornersY[2]));
             maxY = (std::max)(cornersY[0], (std::max)(cornersY[1], cornersY[2]));
             vertices = 3;
-        } else if (kind == 6.0f && (item.uvBasis[0] * item.uvBasis[0] + item.uvBasis[1] * item.uvBasis[1] +
+        } else if ((kind == 3.0f || kind == 6.0f) && (item.uvBasis[0] * item.uvBasis[0] + item.uvBasis[1] * item.uvBasis[1] +
                                     item.uvBasis[2] * item.uvBasis[2] + item.uvBasis[3] * item.uvBasis[3]) > 0.0f) {
             // 旋转位图的顶点阶段：每个角是原点加两条边向量的组合，因此旋转与错切都精确。
             // The vertex stage of a rotated bitmap: every corner is the origin plus a combination of the two edge
