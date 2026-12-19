@@ -633,10 +633,12 @@ bool Surface::RouteBitmap(Bitmap* bitmap, const Rect& destination, const Rect& s
 // cannot express it, so the caller falls back to the private layout emitter.
 bool Surface::RouteText(const Point& origin, const TextLayoutView* layout, const Color& color, int decoration,
                         const TextStyleEx* ex) {
-    if (!layout || layout->Source().empty()) {
+    if (!layout || layout->Source().empty() || (decoration & ~1)) {
         CountGap(&PublicRouteStats::gapText);
         return false;
     }
+    // 保留原排版框，显式行距或非等比变换由已有的布局绘制路径处理。
+    // Keep the original layout box. Explicit line spacing and nonuniform transforms use the existing layout draw.
     const auto& sourceStyle = layout->sourceStyle_;
     const float width = layout->sourceWidth_;
     const float height = layout->sourceHeight_;
@@ -647,30 +649,20 @@ bool Surface::RouteText(const Point& origin, const TextLayoutView* layout, const
         return false;
     }
     const auto packed = Pack(color, 1.f);
-    CrimsonDrawTextParams style{};
-    // 宿主自建的参数块必须填写 struct_size，否则宿主按旧版探测会把它当成旧布局读错 font_size。
-    // Host-built parameter blocks must fill struct_size, or the host's legacy probe misreads them as the old
-    // layout and reads font_size from the wrong offset.
-    style.struct_size = sizeof(CrimsonDrawTextParams);
-    style.font_size = sourceStyle.size;
-    style.text_alignment = sourceStyle.align == TextAlign::Center ? 1 :
+    CrimsonDrawTextParams params{};
+    params.struct_size = sizeof(CrimsonDrawTextParams);
+    params.font_size = sourceStyle.size;
+    params.text_alignment = sourceStyle.align == TextAlign::Center ? 1 :
                            sourceStyle.align == TextAlign::Trailing ? 2 : 0;
-    style.paragraph_alignment = sourceStyle.paragraph == ParagraphAlign::Center ? 1 :
+    params.paragraph_alignment = sourceStyle.paragraph == ParagraphAlign::Center ? 1 :
                                 sourceStyle.paragraph == ParagraphAlign::Far ? 2 : 0;
-    style.no_wrap = sourceStyle.wrap == TextWrap::None;
-    style.color = &packed;
-    // 装饰位 1 是 2px 阴影加正文，公共命令的 shadowed 与之对应；其余装饰位没有对应表达。
-    // Decoration bit 1 is the 2px shadow plus body and matches the command's shadowed flag; other bits have no
-    // equivalent.
-    if (decoration & ~1) {
-        CountGap(&PublicRouteStats::gapText);
-        return false;
-    }
-    style.shadowed = (decoration & 1) ? 1 : 0;
+    params.no_wrap = sourceStyle.wrap == TextWrap::None;
+    params.color = &packed;
+    params.shadowed = (decoration & 1) ? 1 : 0;
     if (ex) {
-        style.bold = ex->bold ? 1 : 0;
-        style.stroke_width = ex->strokeWidth;
-        style.stroke_color = ex->strokeColor;
+        params.bold = ex->bold ? 1 : 0;
+        params.stroke_width = ex->strokeWidth;
+        params.stroke_color = ex->strokeColor;
     }
     CrimsonDrawCommand command{};
     command.kind = CRIMSON_DRAW_TEXT_WIDE;
@@ -680,7 +672,7 @@ bool Surface::RouteText(const Point& origin, const TextLayoutView* layout, const
     command.bottom = command.top + height;
     command.color = packed;
     command.wide = layout->Source().c_str();
-    command.text_style = &style;
+    command.text_style = &params;
     if (routeStats_) {
         ++routeStats_->commands;
         ++routeStats_->texts;
