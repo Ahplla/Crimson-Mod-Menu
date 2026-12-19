@@ -232,6 +232,9 @@ private:
     friend class Surface;
     TextLayoutView() = default;
     rendering::TextLayout layout_{};
+    rendering::TextStyle sourceStyle_{};
+    float sourceWidth_ = 0.f;
+    float sourceHeight_ = 0.f;
     // 排版用的源文本：公共文字命令按字符串重新排版，因此这里留一份。
     // The source text the layout was built from: a public text command lays the string out again, so it is kept here.
     std::wstring source_{};
