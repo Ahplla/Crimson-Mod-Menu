@@ -886,6 +886,26 @@ int TestTextKind() {
     // 除少数亚像素记账差异外，绝大多数蒙版像素必须逐一相符。
     // Apart from a few sub-texel bookkeeping differences, the overwhelming majority of mask pixels must match.
     HEADLESS_EXPECT(matched * 20 >= mask.width * mask.height * 19);
+    batch.Begin(font.get());
+    batch.SetFonts(&fonts);
+    batch.SetTransform(cmm::rendering::Matrix::Translation(40.f, 0.f));
+    HEADLESS_EXPECT(batch.Append(&command, 1));
+    HEADLESS_EXPECT(!batch.Instances().empty());
+    HEADLESS_EXPECT(batch.Instances().front().clip[0] == 48.f);
+    HEADLESS_EXPECT(batch.Instances().front().bounds[0] == expectedLeft + 40.f);
+
+    batch.Begin(font.get());
+    batch.SetFonts(&fonts);
+    auto scale = cmm::rendering::Matrix::Identity();
+    scale.m11 = scale.m22 = 2.f;
+    batch.SetTransform(scale);
+    HEADLESS_EXPECT(batch.Append(&command, 1));
+    cmm::rendering::GlyphMask scaled;
+    HEADLESS_EXPECT(font->Rasterize(glyphs[0].index, kFontSize * 2.f, scaled));
+    HEADLESS_EXPECT(!batch.Instances().empty());
+    const auto& scaledGlyph = batch.Instances().front();
+    HEADLESS_EXPECT(scaledGlyph.clip[0] == 16.f);
+    HEADLESS_EXPECT(scaledGlyph.bounds[2] - scaledGlyph.bounds[0] == float(scaled.width));
     std::printf("[PASS] HeadlessRenderTextKind (%u of %u mask pixels matched)\n", matched,
                 mask.width * mask.height);
     return 0;

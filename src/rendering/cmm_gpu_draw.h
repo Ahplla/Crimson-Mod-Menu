@@ -247,7 +247,7 @@ public:
     // is stroke_width scaled by scale, in the requested color, in addition to the fill.
     bool AddLayout(const TextLayout& layout, float originX, float originY, float scale, CrimsonColorRGBA color,
                    const Rect& clip, int decoration = 0, const FontStack* layoutFonts = nullptr,
-                   float strokeAlpha = 102.0f / 255.0f, const TextStyleEx* ex = nullptr);
+                   float strokeAlpha = 102.0f / 255.0f, const TextStyleEx* ex = nullptr, bool applyClip = true);
     // 直接追加图形实例：kind 0 矩形/圆角、1 椭圆、2 线段；clip 为空表示不裁剪。
     // Append a shape instance straight from the UI drawing target: kind 0 rect/rounded, 1 ellipse, 2 line;
     // a null clip means no clipping.
@@ -470,7 +470,7 @@ private:
     // where the caller takes the pended-repack path.
     bool AdvanceUiSlice();
     bool AddShape(const CrimsonDrawCommand& command);
-    bool AddText(const CrimsonDrawCommand& command);
+    bool AddText(const CrimsonDrawCommand& command, bool deviceText);
     bool AddImage(const CrimsonDrawCommand& command);
     // 常驻图像命令：首次按标识注册，随后用同一块图集发射一个界面四边形。
     // A resident image command: register by identity on first use, then emit one UI quad from that atlas block.
@@ -543,7 +543,7 @@ private:
     };
     // 把当前变换与不透明度烘进本条命令新发射的实例。
     // Bake the active transform and opacity into the instances this command just emitted.
-    void ApplyState(std::size_t first);
+    void ApplyState(std::size_t first, bool applyTransform = true);
 
     NativeFont* font_ = nullptr;
     const FontStack* fonts_ = nullptr;

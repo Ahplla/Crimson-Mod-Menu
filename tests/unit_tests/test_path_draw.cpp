@@ -208,6 +208,24 @@ int TestPathDraw() {
     auto white = White(record.surface);
     CMM_EXPECT(white != nullptr);
     {
+        record.Begin();
+        CrimsonDrawCommand commands[3]{};
+        commands[0].kind = commands[1].kind = CRIMSON_DRAW_STATE_CLIP;
+        commands[0].left = 4.f;
+        commands[0].right = 16.f;
+        commands[1].left = 24.f;
+        commands[1].right = 36.f;
+        commands[0].bottom = commands[1].bottom = 48.f;
+        commands[2].kind = CRIMSON_DRAW_FILL_RECT;
+        commands[2].right = commands[2].bottom = 48.f;
+        commands[2].color = {255, 255, 255, 255};
+        CMM_EXPECT(record.batch.AppendSubmission(commands, 3));
+        std::vector<std::uint8_t> pixels;
+        CMM_EXPECT(gpu.Run(record.batch, pixels));
+        CMM_EXPECT(SubmitTarget::At(pixels, 28, 20)[3] == 0);
+        CMM_EXPECT(SubmitTarget::At(pixels, 8, 20)[3] == 0);
+    }
+    {
         std::vector<CrimsonPathPoint> points(2049);
         for (std::size_t i = 0; i < points.size(); ++i)
             points[i] = {8.5f + 48.f * static_cast<float>(i) / 2048.f, 32.5f};

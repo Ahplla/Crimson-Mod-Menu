@@ -306,6 +306,7 @@ void DrawInstances(const SurfaceView& canvas, const std::vector<GpuDrawBatch::In
         // 裁剪：着色器只在右边界大于左边界时判定，且用像素中心与裁剪框比较。
         // Clipping: the shader only tests when the right edge exceeds the left one, comparing pixel centres
         // against the clip box.
+        if (item.clip[2] < item.clip[0] || item.clip[3] < item.clip[1]) continue;
         const bool clipped = item.clip[2] > item.clip[0];
         Rgba baseColor{item.color[0], item.color[1], item.color[2], item.color[3]};
 

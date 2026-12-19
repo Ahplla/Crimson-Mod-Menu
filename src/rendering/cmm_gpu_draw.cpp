@@ -415,6 +415,7 @@ float4 PS(Vertex input) : SV_TARGET {
     // gradientEnabled 的最高位携带抗锯齿标记：置位时所有解析抗锯齿改为硬边。
     // The top bit of gradientEnabled carries the antialias flag: when set, all analytical AA becomes hard-edged.
     const bool aliased = (item.gradientEnabled & 0x80000000) != 0;
+    if (item.clip.z < item.clip.x || item.clip.w < item.clip.y) discard;
     if (item.clip.z > item.clip.x && (any(p < item.clip.xy) || any(p >= item.clip.zw))) discard;
     float shapeClipCoverage = 1.0;
     for (uint clipIndex = 0; clipIndex < item.clipDescriptorCount; ++clipIndex) {
@@ -1567,7 +1568,7 @@ bool GpuDrawBatch::AddLayoutShadow(const TextLayout& layout, const FontStack* fa
     return true;
 }
 
-bool GpuDrawBatch::AddText(const CrimsonDrawCommand& command) {
+bool GpuDrawBatch::AddText(const CrimsonDrawCommand& command, bool deviceText) {
     const auto style = ReadDrawTextStyle(command.text_style);
     std::wstring converted;
     std::wstring_view text;
@@ -1623,11 +1624,16 @@ bool GpuDrawBatch::AddText(const CrimsonDrawCommand& command) {
     TextLayout layout;
     if (!layout.Build(*fonts, text, layoutStyle, command.right - command.left, command.bottom - command.top))
         return false;
-    const Rect clip{command.left, command.top, command.right, command.bottom};
+    const float scale = deviceText ? transform_.m11 : 1.f;
+    const Point origin = deviceText ? transform_.Apply(command.left, command.top)
+                                    : Point{command.left, command.top};
+    const Point corner = deviceText ? transform_.Apply(command.right, command.bottom)
+                                    : Point{command.right, command.bottom};
+    const Rect clip{origin.x, origin.y, corner.x, corner.y};
     const auto color = style.color ? *style.color : CrimsonColorRGBA{255, 255, 255, 255};
     const TextStyleEx extras{style.bold != 0, style.hasStroke ? style.strokeWidth : 0.f, style.strokeColor};
     const int shadow = !command.text_style || style.shadowed ? 1 : 0;
-    return AddLayout(layout, command.left, command.top, 1.f, color, clip, shadow, fonts, 0.f, &extras);
+    return AddLayout(layout, origin.x, origin.y, scale, color, clip, shadow, fonts, 0.f, &extras, false);
 }
 
 // 把当前变换与不透明度烘进本条命令新发射的实例：不透明度只乘 alpha（实例存的是直色，预乘在着色器输出时做），
@@ -1651,8 +1657,8 @@ bool GpuDrawBatch::AddText(const CrimsonDrawCommand& command) {
 //  - a solid rectangle under rotation (kind 0, no stroke, no rounding): becomes two triangles, exactly as EmitRotated;
 //  - ellipses, rounded rects, gradients and glyph-atlas bitmaps keep the bbox of the four transformed corners under
 //    rotation, as today (recorded as a known limitation).
-void GpuDrawBatch::ApplyState(std::size_t first) {
-    if (opacity_ >= 1.0f && transform_.IsIdentity()) return;
+void GpuDrawBatch::ApplyState(std::size_t first, bool applyTransform) {
+    if (opacity_ >= 1.0f && (!applyTransform || transform_.IsIdentity())) return;
     const bool rotated = HasRotation(transform_);
     const bool linearIdentity = transform_.m11 == 1.0f && transform_.m12 == 0.0f &&
                                 transform_.m21 == 0.0f && transform_.m22 == 1.0f;
@@ -1670,7 +1676,7 @@ void GpuDrawBatch::ApplyState(std::size_t first) {
     for (std::size_t index = first; index < end; ++index) {
         auto& instance = instances_[index];
         if (opacity_ < 1.0f) instance.color[3] *= opacity_;
-        if (transform_.IsIdentity()) continue;
+        if (!applyTransform || transform_.IsIdentity()) continue;
         // 形状渐变的取色范围跟随变换走，否则渐变留在变换前的位置。包围盒口径与实例边界一致：纯平移等价于
         // 平移该框，缩放与旋转取四角变换后的包围盒。提到类型分派之前统一处理，三角形、线段与旋转矩形
         // 分支因此同样得到正确的取色范围。
@@ -1686,6 +1692,13 @@ void GpuDrawBatch::ApplyState(std::size_t first) {
         }
         const float kind = instance.params[0];
         if (kind == 11.f) continue;
+        if (kind == 4.f && instance.clip[2] > instance.clip[0]) {
+            const Rect box = boxOf(instance.clip[0], instance.clip[1], instance.clip[2], instance.clip[3]);
+            instance.clip[0] = box.left;
+            instance.clip[1] = box.top;
+            instance.clip[2] = box.right;
+            instance.clip[3] = box.bottom;
+        }
         if (linearIdentity) {
             // 纯平移：不换类型，只平移。
             // Pure translation: no type change, only a shift.
@@ -1792,11 +1805,16 @@ void GpuDrawBatch::ApplyClipState(std::size_t first) {
             descriptorIndices[descriptorCount++] = state.descriptor;
     for (std::size_t i = first; i < instances_.size(); ++i) {
         auto& instance = instances_[i];
+        if (instance.clip[2] < instance.clip[0] || instance.clip[3] < instance.clip[1]) continue;
         const bool own = instance.clip[2] > instance.clip[0] && instance.clip[3] > instance.clip[1];
         instance.clip[0] = own ? (std::max)(instance.clip[0], clip.left) : clip.left;
         instance.clip[1] = own ? (std::max)(instance.clip[1], clip.top) : clip.top;
         instance.clip[2] = own ? (std::min)(instance.clip[2], clip.right) : clip.right;
         instance.clip[3] = own ? (std::min)(instance.clip[3], clip.bottom) : clip.bottom;
+        if (instance.clip[2] <= instance.clip[0] || instance.clip[3] <= instance.clip[1]) {
+            instance.clip[0] = 1.f;
+            instance.clip[2] = -1.f;
+        }
         instance.clipDescriptorCount = descriptorCount;
         for (unsigned j = 0; j < descriptorCount; ++j) instance.clipDescriptorIndices[j] = descriptorIndices[j];
     }
@@ -2369,12 +2387,15 @@ bool GpuDrawBatch::Append(const CrimsonDrawCommand* commands, std::uint32_t coun
             continue;
         }
         const size_t first = instances_.size();
+        const bool deviceText = c.kind <= CRIMSON_DRAW_TEXT_WIDE &&
+            transform_.m11 > 0.f && transform_.m11 == transform_.m22 &&
+            transform_.m12 == 0.f && transform_.m21 == 0.f;
         if (!(c.kind == CRIMSON_DRAW_FILL_RECT_GRADIENT ? AddGradient(c) :
               c.kind == CRIMSON_DRAW_BGRA ? AddImage(c) :
               c.kind == CRIMSON_DRAW_IMAGE ? AddResidentImage(c) :
               c.kind == CRIMSON_DRAW_PATH_FILL || c.kind == CRIMSON_DRAW_PATH_STROKE ? AddPath(c) :
               c.kind == CRIMSON_DRAW_MESH ? AddMesh(c) :
-              c.kind <= CRIMSON_DRAW_TEXT_WIDE ? AddText(c) : AddShape(c))) {
+              c.kind <= CRIMSON_DRAW_TEXT_WIDE ? AddText(c, deviceText) : AddShape(c))) {
             instances_.resize(begin);
             layerOperations_.resize(operationBegin);
             layerOperationStack_ = layerStackSnapshot;
@@ -2413,7 +2434,7 @@ bool GpuDrawBatch::Append(const CrimsonDrawCommand* commands, std::uint32_t coun
         }
         // 状态在发射之后烘进本条命令的实例：不透明度乘进 alpha，变换改写角点。
         // The state is baked after emission: opacity multiplies into alpha and the transform rewrites the corners.
-        ApplyState(first);
+        ApplyState(first, !deviceText);
         ApplyClipState(first);
     }
     revert.commit = true;
@@ -2645,7 +2666,7 @@ bool GpuDrawBatch::UiQuadCorners(std::uint64_t id, const Point& topLeft, const P
 
 bool GpuDrawBatch::AddLayout(const TextLayout& layout, float originX, float originY, float scale,
                              CrimsonColorRGBA color, const Rect& clip, int decoration,
-                             const FontStack* layoutFonts, float strokeAlpha, const TextStyleEx* ex) {
+                             const FontStack* layoutFonts, float strokeAlpha, const TextStyleEx* ex, bool applyClip) {
     // Glyph indices are local to the faces that shaped this layout.
     const auto* faces = layoutFonts ? layoutFonts : fonts_;
     if (!faces || !layout.Valid()) return false;
@@ -2721,7 +2742,7 @@ bool GpuDrawBatch::AddLayout(const TextLayout& layout, float originX, float orig
     // glyph shadows are summed in the coverage domain and composited once, matching the pre-migration
     // whole-string bitmap.
     if ((decoration & 5) && !AddLayoutShadow(layout, faces, originX, originY, scale, size, boldFlag, shadow, clipCommand)) return false;
-    if (decoration & 4) { ApplyClipState(first); return true; }
+    if (decoration & 4) { if (applyClip) ApplyClipState(first); return true; }
     // [GameCSS] templatecommon.css:366 的 1px 描边：[GameDXIL] font.dxil.txt:747-825 的九邻域最大覆盖率膨胀核，
     // 半径固定 1 个设备像素、不平移；strokeAlpha 可配置，0 表示不描边。半径现在显式编码进 variant 位 8..15。
     // [GameCSS] templatecommon.css:366 1px stroke: the nine-neighbour max-coverage dilation kernel of
@@ -2747,7 +2768,7 @@ bool GpuDrawBatch::AddLayout(const TextLayout& layout, float originX, float orig
                   kGlyphStrokeDilate | (radius << kGlyphStrokeRadiusShift) | boldFlag)) return false;
     }
     if (!emit(0.0f, 0.0f, color, kGlyphPlain | boldFlag)) return false;
-    ApplyClipState(first);
+    if (applyClip) ApplyClipState(first);
     return true;
 }
 
