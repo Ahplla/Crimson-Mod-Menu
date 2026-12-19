@@ -213,6 +213,11 @@ int TestTextLayout() {
         CMM_EXPECT(layout.HitTestPoint(line.x + line.width - 0.5f, line.top + line.height * 0.5f, hit));
         CMM_EXPECT(hit.position >= 4);
         CMM_EXPECT(hit.trailing);
+        // 点击第二个字形的前缘时，插入位置应在前两个字符之间。
+        // Hitting the front edge of the second glyph places the caret between the first two characters.
+        CMM_EXPECT(layout.HitTestPoint(line.x + line.clusters[1].x + 0.5f,
+                                       line.top + line.height * 0.5f, hit));
+        CMM_EXPECT(hit.position + (hit.trailing ? hit.length : 0u) == 1);
         // 行外点的 inside 为 false，但仍给出最近位置。
         // A point outside the line reports inside as false but still resolves the nearest position.
         CMM_EXPECT(layout.HitTestPoint(line.x, line.top + line.height * 4.0f, hit));
@@ -248,12 +253,17 @@ int TestTextLayout() {
     }
 
     {
-        // 取证：末行之后的换行不应该多产生空行。
-        // Trailing newline does not create an extra visible line beyond the last row.
+        // 点击最后的空行时，应返回换行符之后的插入位置。
+        // Clicking the trailing blank line resolves to the insertion position after the newline.
         TextLayout layout;
         CMM_EXPECT(layout.Build(stack, L"A\n", style, 0.0f, 0.0f));
         CMM_EXPECT(layout.Metrics().lineCount == 2);
-        CMM_EXPECT(layout.Lines()[1].glyphs.empty());
+        const auto& blank = layout.Lines()[1];
+        CMM_EXPECT(blank.glyphs.empty());
+        TextHit hit{};
+        CMM_EXPECT(layout.HitTestPoint(blank.x, blank.top + blank.height * 0.5f, hit));
+        CMM_EXPECT(hit.position == 2);
+        CMM_EXPECT(hit.inside);
     }
 
     {

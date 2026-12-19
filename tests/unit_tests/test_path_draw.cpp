@@ -85,15 +85,18 @@ struct SubmitTarget {
 
     // 记录一个批次并回读：透明清屏后提交，回读结果按紧凑行存放（BGRA，每行 width*4 字节）。
     // Record one batch and read it back: clear to transparent, submit, and return tightly packed BGRA rows.
-    bool Run(cmm::rendering::GpuDrawBatch& batch, std::vector<std::uint8_t>& pixels) {
+    bool Run(cmm::rendering::GpuDrawBatch& batch, std::vector<std::uint8_t>& pixels, bool direct = false) {
         if (!renderer.Ready() || !batch.AcceptedAll()) return false;
         const float transparent[4]{};
-        deferred->ClearRenderTargetView(target.Get(), transparent);
-        if (!renderer.Record(deferred.Get(), target.Get(), width, height, batch)) return false;
-        deferred->OMSetRenderTargets(0, nullptr, nullptr);
-        ComPtr<ID3D11CommandList> commands;
-        if (FAILED(deferred->FinishCommandList(FALSE, &commands))) return false;
-        immediate->ExecuteCommandList(commands.Get(), TRUE);
+        auto* draw = direct ? immediate.Get() : deferred.Get();
+        draw->ClearRenderTargetView(target.Get(), transparent);
+        if (!renderer.Record(draw, target.Get(), width, height, batch)) return false;
+        draw->OMSetRenderTargets(0, nullptr, nullptr);
+        if (!direct) {
+            ComPtr<ID3D11CommandList> commands;
+            if (FAILED(deferred->FinishCommandList(FALSE, &commands))) return false;
+            immediate->ExecuteCommandList(commands.Get(), TRUE);
+        }
         immediate->CopyResource(staging.Get(), image.Get());
         D3D11_MAPPED_SUBRESOURCE mapped{};
         if (FAILED(immediate->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped))) return false;
@@ -214,7 +217,7 @@ int TestPathDraw() {
                                  {56.0f, 56.0f}, {8.0f, 56.0f}};
         record.Begin();
         record.surface.FillPath(concave, 5, white.get());
-        CMM_EXPECT(record.Instances().size() == 3);   // 五边形耳切后正好三个三角形
+        CMM_EXPECT(!record.Instances().empty() && record.Instances().front().params[0] == 11.f);
         std::vector<std::uint8_t> pixels;
         CMM_EXPECT(gpu.Run(record.batch, pixels));
         CMM_EXPECT(Verify("concave fill", pixels,
@@ -232,9 +235,7 @@ int TestPathDraw() {
         const Point polyline[] = {{12.0f, 48.0f}, {32.0f, 16.0f}, {52.0f, 48.0f}};
         record.Begin();
         record.surface.DrawPath(polyline, 3, white.get(), 6.0f, false);
-        // 两段线段 + 三个圆（一个连接、两个端帽）。
-        // Two segments plus three discs (one join and two caps).
-        CMM_EXPECT(record.Instances().size() == 5);
+        CMM_EXPECT(!record.Instances().empty() && record.Instances().front().params[0] == 11.f);
         std::vector<std::uint8_t> pixels;
         CMM_EXPECT(gpu.Run(record.batch, pixels));
         CMM_EXPECT(Verify("stroke joins", pixels,
@@ -244,6 +245,28 @@ int TestPathDraw() {
              {32, 11, false},   // 圆头之外：斜接连接会在这里补出尖角
              {10, 48, true},    // 左端圆头端帽
              {6, 48, false}})); // 端帽之外
+    }
+
+    // 交叉和折返的半透明描边只混合一次，闭合路径保留内部空洞。
+    // A crossing, retracing translucent stroke blends once, and a closed stroke keeps its hole.
+    {
+        const Point crossing[]{{8.5f, 8.5f}, {56.5f, 56.5f}, {8.5f, 56.5f},
+                               {56.5f, 8.5f}, {8.5f, 56.5f}, {10.f, 53.f}};
+        record.Begin();
+        CMM_EXPECT(record.batch.StrokePath(crossing, 6, {255, 255, 255, 128}, 3.5f, false, nullptr));
+        std::vector<std::uint8_t> pixels;
+        CMM_EXPECT(gpu.Run(record.batch, pixels));
+        CMM_EXPECT(SubmitTarget::At(pixels, 32, 32)[3] == 128);
+        std::vector<std::uint8_t> direct;
+        CMM_EXPECT(gpu.Run(record.batch, direct, true) && direct == pixels);
+        for (std::size_t i = 3; i < pixels.size(); i += 4) CMM_EXPECT(pixels[i] <= 128);
+
+        const Point loop[]{{12.5f, 12.5f}, {51.5f, 12.5f}, {51.5f, 51.5f}, {12.5f, 51.5f}};
+        record.Begin();
+        CMM_EXPECT(record.batch.StrokePath(loop, 4, {255, 255, 255, 128}, 3.5f, true, nullptr));
+        CMM_EXPECT(gpu.Run(record.batch, pixels));
+        CMM_EXPECT(SubmitTarget::At(pixels, 12, 32)[3] == 128);
+        CMM_EXPECT(SubmitTarget::At(pixels, 32, 32)[3] == 0);
     }
 
     // 3. 旋转矩形：45° 的正方形应画成菱形，包围框会把四个角也涂满。

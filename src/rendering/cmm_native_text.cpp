@@ -10,6 +10,7 @@
 #include <SheenBidi/SheenBidi.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <cstring>
@@ -25,6 +26,27 @@ using Resource = std::unique_ptr<std::remove_pointer_t<T>, decltype(Release)>;
 
 bool ValidSize(float size) {
     return std::isfinite(size) && size >= 1.f && size <= 512.f;
+}
+
+// DirectWrite 默认渲染参数（gamma=1.8）对字形覆盖率做 gamma 校正后再混合：
+// alpha' = round(255 * (alpha/255)^(1/1.8))。校正让边缘像元比线性面积覆盖率更“实”，
+// 文字观感更饱满；gamma 越大边缘越粗。迁移前的 D2D DrawText 路径自带该校正，
+// 而 FT_RENDER_MODE_NORMAL 产出线性覆盖率、图集按 UNORM 存储、混合发生在 sRGB 空间，
+// 全链路没有任何 gamma 补偿，同字号下整体偏细偏灰。这里在栅格化时套用同一口径的 LUT。
+// DirectWrite's default rendering params (gamma = 1.8) gamma-correct glyph coverage before
+// blending: alpha' = round(255 * (alpha/255)^(1/1.8)). The correction makes edge pixels
+// "fuller" than linear area coverage; a larger gamma bolds edges further. The pre-migration
+// D2D DrawText path applied it implicitly, while FT_RENDER_MODE_NORMAL yields linear coverage,
+// the atlas is stored as UNORM and blending happens in sRGB space — no gamma compensation
+// anywhere, so text renders thinner and greyer at the same size. Apply the same LUT here.
+const std::array<std::uint8_t, 256>& CoverageGammaLut() {
+    static const auto lut = [] {
+        std::array<std::uint8_t, 256> table{};
+        for (unsigned i = 0; i < 256; ++i)
+            table[i] = static_cast<std::uint8_t>(std::lround(255.0 * std::pow(i / 255.0, 1.0 / 1.8)));
+        return table;
+    }();
+    return lut;
 }
 
 // 优先采用英文存储名称，与系统字体选择器现有的名称格式一致。
@@ -184,9 +206,24 @@ bool NativeFont::ShapeLine(std::string_view utf8, float pixelSize, std::vector<P
 
 bool NativeFont::Rasterize(std::uint32_t index, float pixelSize, GlyphMask& result, bool bold) {
     result = {};
+    // 启用 hinting（网格拟合）：迁移前的 DirectWrite 默认渲染模式在小字号下把轮廓吸附到像素网格
+    // （竖笔画对齐像素列、笔画宽度均匀）。FT_LOAD_NO_HINTING 让 15-24px 的 UI 字形笔画落在半像素
+    // 位置上，平滑栅格化器被迫把每条竖笔画摊到相邻两列、权重不一 —— 字形四边形像素对齐（61fe9f3）
+    // 修的是摆放模糊，字形位图内部的软边与粗细不均由此残留，全局观感“很尖但质量差”。
+    // TARGET_LIGHT 只做竖笔画的网格拟合（与 DirectWrite/ClearType 口径一致），横向形状不失真；
+    // 带字节码的 TrueType 走解释器，CFF/OTF 走 Adobe hint 引擎，无指令的字体保持原样不退化。
+    // Enable hinting (grid fitting): the pre-migration DirectWrite default rendering mode snapped
+    // outlines to the pixel grid at small sizes (vertical stems aligned to pixel columns, even stem
+    // widths). FT_LOAD_NO_HINTING left 15-24px UI glyph stems on half-pixel positions, so the smooth
+    // rasterizer spread every stem across two adjacent columns with unequal weights — the pixel
+    // alignment fix (61fe9f3) cured placement blur, but the soft edges and uneven stem widths inside
+    // the glyph bitmaps remained, which reads as "sharp but poor quality" globally. TARGET_LIGHT
+    // grid-fits vertical stems only (same convention as DirectWrite/ClearType) without distorting
+    // horizontal shapes; TrueType fonts with bytecode use the interpreter, CFF/OTF fonts use the
+    // Adobe hint engine, and instruction-less fonts render exactly as before (no regression).
     if (!ValidSize(pixelSize) ||
         FT_Set_Char_Size(impl_->face, 0, static_cast<FT_F26Dot6>(std::lround(pixelSize * 64)), 72, 72) ||
-        FT_Load_Glyph(impl_->face, index, FT_LOAD_NO_BITMAP | FT_LOAD_NO_HINTING)) return false;
+        FT_Load_Glyph(impl_->face, index, FT_LOAD_NO_BITMAP | FT_LOAD_TARGET_LIGHT)) return false;
     // 合成加粗：渲染前沿轮廓法线外扩，强度约 1/24 em（26.6 定点像素）；失败时保留原轮廓照常渲染。
     // 位图字形没有轮廓可扩，保持原样。advance 与度量不受影响，排版无需重建。
     // Synthetic bold: expand the outline along its normals before rendering, strength about 1/24 em in 26.6
@@ -214,6 +251,13 @@ bool NativeFont::Rasterize(std::uint32_t index, float pixelSize, GlyphMask& resu
         std::memcpy(result.coverage.data() + size_t(y) * bitmap.width,
                     bitmap.buffer + size_t(row) * stride, bitmap.width);
     }
+    // 套用 DirectWrite 口径的 gamma 校正表（见 CoverageGammaLut 说明）。在栅格化出口统一处理，
+    // 正文、合成加粗、阴影模糊与描边膨胀变体以及整行阴影合成（读取图集 CPU 镜像）口径全部一致。
+    // Apply the DirectWrite-convention gamma LUT (see CoverageGammaLut). Done once at the
+    // rasterization exit so the body, synthetic bold, shadow-blur and stroke-dilate variants and
+    // the whole-line shadow composite (which reads the atlas CPU mirror) all share one convention.
+    const auto& lut = CoverageGammaLut();
+    for (auto& value : result.coverage) value = lut[value];
     return true;
 }
 

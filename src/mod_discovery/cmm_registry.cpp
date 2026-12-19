@@ -2895,20 +2895,26 @@ bool ModRegistry::HasPresentLayers() const {
 }
 
 void ModRegistry::RenderPresentLayers(const CrimsonPresentFrame& frame) {
-    auto layers = GetOverlayLayersSnapshot();
+    std::vector<RegisteredOverlayLayer> layers;
     {
         std::lock_guard lock(m_mutex);
-        std::erase_if(layers, [&](const auto& l) {
-            return !l.present || (!frame.before_resize && (!l.enabled || ModDisabledLocked(l.mod_id)));
-        });
+        for (const auto& layer : m_overlay_layers) {
+            if (layer.present && (frame.before_resize || (layer.enabled && !ModDisabledLocked(layer.mod_id))))
+                layers.push_back(layer);
+        }
     }
+    std::stable_sort(layers.begin(), layers.end(), [](const auto& a, const auto& b) {
+        return a.z_order < b.z_order;
+    });
+    LARGE_INTEGER frequency{};
+    const bool measure = !layers.empty() && !frame.before_resize && Diagnostics::Instance().Enabled() &&
+                         QueryPerformanceFrequency(&frequency) != 0 && frequency.QuadPart > 0;
     for (const auto& l : layers) {
         if (l.callbackActive && !l.callbackActive->load(std::memory_order_acquire)) continue;
-        LARGE_INTEGER start{}, end{}, frequency{};
-        const bool measure = !frame.before_resize && Diagnostics::Instance().Enabled() &&
-                             QueryPerformanceFrequency(&frequency) && QueryPerformanceCounter(&start);
+        LARGE_INTEGER start{}, end{};
+        const bool timed = measure && QueryPerformanceCounter(&start);
         InvokeModCallback(l.mod_id, "overlay.present", SafeInvokePresent, l.present, l.layer_id.c_str(), &frame, l.user_data);
-        if (measure && QueryPerformanceCounter(&end))
+        if (timed && QueryPerformanceCounter(&end))
             Diagnostics::Instance().RecordOverlayCallback(l.mod_id.c_str(), l.layer_id.c_str(),
                 end.QuadPart - start.QuadPart, frequency.QuadPart);
     }

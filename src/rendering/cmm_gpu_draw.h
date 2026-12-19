@@ -8,6 +8,7 @@
 #include <d3d11.h>
 #include <d3d12.h>
 #include <wrl/client.h>
+#include <algorithm>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -96,6 +97,9 @@ public:
     // 纹理数组的硬上限：D3D11/D3D12 纹理数组最多 2048 片。
     // Hard cap of the texture array: D3D11/D3D12 allow at most 2048 array slices.
     static constexpr unsigned UiAtlasMaxSlices = 2048;
+    GpuDrawBatch() = default;
+    explicit GpuDrawBatch(unsigned uiAtlasSliceLimit)
+        : uiAtlasSliceLimit_(std::clamp(uiAtlasSliceLimit, 1u, UiAtlasMaxSlices)) {}
     // kind 6 实例 sliceIndex 的哨兵值：表示本实例不采样图集数组，走 t2 的二维表面采样路径
     // （命名离屏表面、图层合成与游戏帧副本）。作为成员默认值，新建实例默认走表面路径，位图发射点再改写。
     // Sentinel sliceIndex for kind 6 instances: the instance samples no atlas array slice and takes the t2 2D
@@ -113,9 +117,8 @@ public:
         float bounds[4];
         float color[4];
         float params[4];
-        // 图集 UV 矩形；kind 9/10 单遍路径实例借 texture.xy 携带共享顶点缓冲里的顶点偏移与点数。
-        // Atlas UV rectangle; kind 9/10 single-pass path instances borrow texture.xy for the vertex offset
-        // and count into the shared vertex buffer.
+        // 图集 UV 矩形；细分路径三角形借前三项存储顶点覆盖率。
+        // Atlas UV rectangle; tessellated path triangles store their vertex coverage in the first three entries.
         float texture[4];
         float clip[4];
         // 旋转位图的 UV 基底：xy 为左上角出发的第一条边向量，zw 为第二条边向量，原点取 bounds 的左上角。
@@ -289,20 +292,11 @@ public:
     bool Mesh(const CrimsonDrawMeshVertex* vertices, std::uint32_t vertexCount, const std::uint32_t* indices,
               std::uint32_t indexCount, const std::uint8_t* pixels, unsigned pixelWidth, unsigned pixelHeight,
               unsigned stride, const Rect* clip);
-    // 填充路径：整个多边形发射为一个 kind 9 单遍实例（顶点进共享缓冲，着色器非零环绕 + 最小距离一次成像），
-    // 同一像素只混合一次，三角形共享边的抗锯齿接缝不再出现；顶点缓冲溢出时回退到耳切三角形发射。
-    // Fill path: the whole polygon is emitted as one kind 9 single-pass instance (vertices go to the shared
-    // buffer, the shader images it in one pass from nonzero winding plus minimum distance), so each pixel
-    // blends once and the AA seams on shared triangle edges disappear; vertex-buffer overflow falls back to
-    // ear-clip triangle emission.
+    // 按非零环绕规则生成填充三角形。
+    // Tessellate a fill using the nonzero winding rule.
     bool FillPath(const Point* points, unsigned count, CrimsonColorRGBA color, const Rect* clip);
-    // 描边路径：整条折线发射为一个 kind 10 单遍实例（着色器取到各线段的最小距离减半宽，
-    // 圆角连接与圆头端帽由距离场天然成立），顶点处不再有线段与圆盘的重复混合；
-    // 顶点缓冲溢出时回退到线段 + 圆盘发射。
-    // Stroke path: the whole polyline is emitted as one kind 10 single-pass instance (the shader takes the
-    // minimum distance to the segments minus half the width, so round joins and caps fall out of the distance
-    // field), with no repeated blending from segments and discs at vertices; vertex-buffer overflow falls back
-    // to segment + disc emission.
+    // 将圆角连接和端帽合并进描边轮廓，再生成共享边的三角形。
+    // Merge round joins and caps into the stroke outline and tessellate it into adjacent triangles.
     bool StrokePath(const Point* points, unsigned count, CrimsonColorRGBA color, float stroke, bool closed,
                     const Rect* clip);
     // 注册一张常驻界面位图；id 与 revision 不变时不重复上传。
@@ -341,15 +335,13 @@ public:
     // the backend texture array's slice count and the upload range read it.
     unsigned UiAtlasSlices() const noexcept { return uiSliceCount_; }
     const std::vector<ClipDescriptor>& ClipDescriptors() const noexcept { return clipDescriptors_; }
-    // 共享路径顶点缓冲（着色器 t4）：裁剪路径顶点与 kind 9/10 单遍填充/描边实例的顶点都按区间存放在这里，
-    // 后端整段上传，实例用 texture.xy 指向自己的区间。
-    // Shared path-vertex buffer (shader t4): clip-path vertices and the vertices of kind 9/10 single-pass
-    // fill/stroke instances all live here in ranges; backends upload the whole stretch and each instance
-    // points at its range through texture.xy.
+    // 形状裁剪描述符通过区间引用裁剪顶点缓冲（着色器 t4）。
+    // Shape clip descriptors refer to ranges in the clip vertex buffer (shader t4).
     const std::vector<Point>& ClipPathVertices() const noexcept { return clipPathVertices_; }
     // 界面图集内容版本；上传端只在版本变化时重传。
     // Revision of the UI atlas contents; the upload path only re-sends on change.
     std::uint64_t UiRevision() const noexcept { return uiRevision_; }
+    std::uint64_t UiUploadRevision() const noexcept { return uiUploadRevision_; }
     // 容量测量：自上次重排以来尝试登记的字节数、货架行高水位、本批次分配失败次数。
     // Capacity measurement: bytes attempted since the last repack, shelf row high-water mark, and
     // allocation failures on this batch.
@@ -368,7 +360,12 @@ public:
     bool GameFrameRequested() const noexcept { return gameFrameRequested_; }
     const std::vector<std::uint8_t>& Atlas() const noexcept { return atlas_; }
     unsigned GlyphRows() const noexcept { return glyphRows_; }
+    unsigned GlyphShelfStart() const noexcept { return glyphY_; }
+    unsigned GlyphAtlasEnd() const noexcept { return glyphY_ + glyphRowHeight_; }
     std::uint64_t GlyphRevision() const noexcept { return glyphRevision_; }
+    // 同一代际中已封闭的字形货架不可变，当前货架仍可横向加入新字形。
+    // Closed glyph shelves are immutable within a generation, while the current shelf can gain more glyphs.
+    std::uint64_t GlyphGeneration() const noexcept { return glyphGeneration_; }
     unsigned ImageFirstRow() const noexcept { return imageY_; }
     bool AcceptedAll() const noexcept { return acceptedAll_; }
     void SetFont(NativeFont* font);
@@ -481,12 +478,8 @@ private:
     // 渐变命令转向 Gradient 发射器；不加新实例类型，着色器 kind 5 保持不变。
     // Gradient commands forward to the Gradient emitter; no new instance kind, and shader kind 5 stays unchanged.
     bool AddGradient(const CrimsonDrawCommand& command);
-    // 旧口径发射器：仅在共享顶点缓冲溢出时作为 FillPath/StrokePath 的回退（见 .cpp 说明）。
-    // Legacy emitters: only used as the FillPath/StrokePath fallback when the shared vertex buffer overflows
-    // (see the .cpp comments).
-    bool FillPathTriangles(const Point* points, unsigned count, CrimsonColorRGBA color, const Rect* clip);
-    bool StrokePathSegments(const Point* points, unsigned count, CrimsonColorRGBA color, float stroke,
-                            bool closed, const Rect* clip);
+    bool TessellatePath(const Point* points, unsigned count, CrimsonColorRGBA color,
+                        float stroke, bool closed, const Rect* clip);
     // 路径命令转向 FillPath 与 StrokePath；两个 ABI 类型仍然只展开成既有实例。
     // Path commands forward to FillPath and StrokePath; both ABI kinds still expand into existing instances only.
     bool AddPath(const CrimsonDrawCommand& command);
@@ -587,8 +580,13 @@ private:
     unsigned imageX_ = 0, imageY_ = AtlasHeight, imageRowHeight_ = 0;
     unsigned glyphRows_ = 0;
     std::uint64_t glyphRevision_ = 0;
+    // 字形图集代际：SetFont 与 Begin 的缓存清空路径换取全局唯一新值（NextGlyphGeneration），见 GlyphGeneration()。
+    // Glyph atlas generation: the SetFont and Begin cache-clear paths take a fresh globally unique value
+    // (NextGlyphGeneration), see GlyphGeneration().
+    std::uint64_t glyphGeneration_ = 0;
     std::unordered_map<std::uint64_t, CachedImage> images_;
     std::vector<std::uint8_t> uiAtlas_;
+    unsigned uiAtlasSliceLimit_ = UiAtlasMaxSlices;
     // 已分配切片数与货架装包当前所写的切片；uiX_/uiY_/uiRowHeight_ 装包状态始终属于 uiCurrentSlice_，
     // 换片时整组重置。切片像素在 uiAtlas_ 中按片首尾相接，每片 UiAtlasWidth*UiAtlasHeight*4 字节。
     // Allocated slice count and the slice the shelf packer is currently writing; the uiX_/uiY_/uiRowHeight_
@@ -607,6 +605,7 @@ private:
     unsigned uiFullCount_ = 0;
     bool uiFullLogged_ = false;
     std::uint64_t uiRevision_ = 0;
+    std::uint64_t uiUploadRevision_ = 0;
     bool allocatingImage_ = false;
     bool acceptedAll_ = true;
     // 本批是否有图层声明 include_game_frame 或表面区域采样 "@background"；Begin 复位，录制期置位，
@@ -619,15 +618,34 @@ private:
     struct ClipState { Rect bounds; std::uint32_t descriptor = 0xffffffffu; std::uint32_t pathCount = 0; };
     std::vector<ClipState> clipStates_;
     std::vector<ClipDescriptor> clipDescriptors_;
-    // 共享路径顶点缓冲：裁剪路径与 kind 9/10 单遍路径实例的顶点按区间追加；Begin 清空，
-    // 总量不得超过 MaxClipPathVertices（后端按此容量创建/扩容上传缓冲）。
-    // Shared path-vertex buffer: clip-path and kind 9/10 single-pass path vertices are appended in ranges;
-    // cleared by Begin, and the total must stay within MaxClipPathVertices (backends size their upload
-    // buffers to this cap).
+    // 裁剪路径顶点按区间追加，Begin 时清空，容量受 MaxClipPathVertices 限制。
+    // Clip vertices append in ranges, clear at Begin and are bounded by MaxClipPathVertices.
     std::vector<Point> clipPathVertices_;
     // 将矩形交集与共享形状裁剪描述符索引写入新实例。
     // Stamp the rectangular intersection and shared shape clip descriptor indices into the new instances.
     void ApplyClipState(std::size_t first);
+    // ===== 性能优化暂存（容量跨帧保留，热路径零堆分配）=====
+    // ===== Performance scratch (capacity retained across frames, zero heap allocations on hot paths) =====
+    // Append 回滚快照暂存：原实现每次 Append 完整拷贝三个状态向量（含堆分配），而公共路由常以单条命令
+    // 调用 Append，每帧产生数千次分配。改为成员暂存 + assign，容量跨调用保留；Append 重入（深度 > 1）
+    // 时回退局部拷贝保证正确性。
+    // Append rollback snapshot scratch: the original code fully copied three state vectors on every Append
+    // (with heap allocations), while the public route often calls Append with a single command, producing
+    // thousands of allocations per frame. Member scratch + assign retains capacity across calls; nested Append
+    // (depth > 1) falls back to local copies for correctness.
+    std::vector<ClipState> clipSnapshotScratch_;
+    std::vector<StateEntry> stateSnapshotScratch_;
+    std::vector<std::uint32_t> layerStackSnapshotScratch_;
+    unsigned appendDepth_ = 0;
+    // 整行阴影未命中路径的合成暂存：原实现每行三次堆分配（accum/coverage/filtered）。
+    // Whole-line shadow miss-path scratch: the original code allocated three vectors per line
+    // (accum/coverage/filtered).
+    std::vector<float> shadowAccumScratch_;
+    std::vector<std::uint8_t> shadowCoverageScratch_;
+    std::vector<std::uint8_t> shadowFilteredScratch_;
+    // CPU 细分暂存保留去重路径的容量。
+    // Retain capacity for deduplicated path points between tessellations.
+    std::vector<Point> tessPoints_;
 };
 
 // SURFACE_REGION 占位实例的采样折算：按表面实际尺寸把像素源矩形归一化进 texture[]，color1 取源 UV
@@ -783,8 +801,19 @@ private:
     std::vector<DrawView> drawViews_;
     std::vector<DrawUpload> drawUploads_;
     std::uint64_t uploadedGlyphRevision_ = 0;
-    unsigned uploadedGlyphRows_ = 0;
+    unsigned uploadedGlyphShelfStart_ = 0;
+    std::uint64_t uploadedGlyphGeneration_ = 0;
+    D3D11_FEATURE_DATA_THREADING threadingCaps_{};
+    bool threadingCapsKnown_ = false;
     std::uint64_t uploadedUiRevision_ = 0;
+    // Record 热路径暂存：原实现每次 Record 全量拷贝实例向量并额外分配两个辅助向量；改为成员暂存，
+    // 容量跨帧保留。Record 在渲染锁内串行调用，不存在并发竞争。
+    // Record hot-path scratch: the original code copied the whole instance vector on every Record plus two
+    // auxiliary vectors; member scratch retains capacity across frames. Record runs serialized under the
+    // render lock, so there is no concurrent access.
+    std::vector<GpuDrawBatch::Instance> geometryScratch_;
+    std::vector<unsigned> compositeScratch_;
+    std::vector<bool> regionSkippedScratch_;
 };
 
 // 每个受 fence 保护的帧槽独立持有上传缓冲、图集与描述符。
@@ -826,8 +855,6 @@ private:
         // The slice count the upload buffer is currently allocated for: adding slices raises the count and the
         // buffer is rebuilt at the new size, since the old one cannot hold the whole atlas.
         unsigned uiUploadSlices = 0;
-        std::uint64_t uiRevision = 0;
-        bool uiReady = false;
         // 本槽描述符当前所指向的共用界面图集纹理代数：扩页重建纹理后各槽在自己围栏等待后的 Record 里
         // 改写自己的描述符并推进代数，在飞帧因此不会读到写了一半的共用描述符。
         // The generation of the shared UI atlas texture this slot's descriptor currently points at: after a
@@ -835,7 +862,11 @@ private:
         // Record and advances the generation, so in-flight frames never read a half-written shared descriptor.
         unsigned uiAtlasGeneration = 0;
         std::uint64_t uploadedGlyphRevision = 0;
-        unsigned uploadedGlyphRows = 0;
+        unsigned uploadedGlyphShelfStart = 0;
+        // 本槽已上传字形图集的代际：与批次 GlyphGeneration() 不同表明旧行可能被重写，必须从第 0 行重传。
+        // The glyph atlas generation this slot has uploaded: a mismatch with the batch's GlyphGeneration()
+        // means old rows may have been rewritten, forcing a re-upload from row 0.
+        std::uint64_t uploadedGlyphGeneration = 0;
         std::vector<LayerTarget> layerTargets;
         // 本槽游戏帧 SRV 描述符当前所对的副本资源指针：副本重建（指针变化）时重写自己的那份描述符。
         // The copy resource pointer this slot's game-frame SRV descriptor currently points at: the
@@ -937,6 +968,7 @@ private:
     // Generation of the shared UI atlas texture array: incremented on every slice-growth rebuild; frame slots
     // use it to tell whether their descriptor still points at the old texture.
     unsigned uiAtlasGeneration_ = 0;
+    std::uint64_t uploadedUiRevision_ = 0;
     // 退役的旧界面图集纹理数组：重建时旧纹理可能仍被其他槽的在飞帧采样，不能立即释放；uiAtlasRetireMask_
     // 记录还没有在重建后记录过一帧的槽，掩码清零时所有重建前的 GPU 工作必然完成，退役纹理才释放。
     // Retired old UI atlas texture arrays: a rebuild may leave the old texture sampled by other slots'
@@ -949,6 +981,12 @@ private:
     // Named offscreen surfaces held by name, shared by all frame slots.
     std::unordered_map<std::string, SurfaceTarget> surfaceTargets_;
     std::vector<Frame> frames_;
+    // Record 热路径暂存（含义见 GpuDraw11 同名成员）：实例几何、图层合成索引与采样跳过标记。
+    // Record hot-path scratch (same meaning as the GpuDraw11 members of the same name): instance geometry,
+    // layer composite indices and sampling-skip flags.
+    std::vector<GpuDrawBatch::Instance> geometryScratch_;
+    std::vector<unsigned> compositeScratch_;
+    std::vector<bool> regionSkippedScratch_;
 };
 
 }

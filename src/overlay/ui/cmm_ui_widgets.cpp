@@ -391,11 +391,12 @@ CaretBox CaretFromLayout(const gfx::TextLayoutView* layout, std::uint32_t positi
     if (!layout) return box;
     const auto& lines = layout->Layout().Lines();
     if (lines.empty()) return box;
-    // 取第一个容纳该偏移的行；偏移越过末行时退回行尾。
-    // Use the first line that holds the offset, falling back to the end of the last line.
-    const auto* line = &lines.back();
+    // 换行交界处使用下一行的起点，包括按回车后出现的空行。
+    // At a line break, use the start of the next line, including the empty line created by Enter.
+    const auto* line = &lines.front();
     for (const auto& candidate : lines) {
-        if (position <= candidate.start + candidate.length) { line = &candidate; break; }
+        if (position < candidate.start) break;
+        line = &candidate;
     }
     box.top = line->top;
     box.height = line->height;
@@ -436,7 +437,10 @@ void DrawUnifiedTextField(const RenderContext& ctx,
     const float layoutW = std::max(10.0f, textRect.right - textRect.left);
     const float layoutH = multiline ? 20000.0f : std::max(16.0f, textRect.bottom - textRect.top);
 
-    gfx::TextLayoutView* layout = ctx.theme->AcquireTextLayout(wAll, editFmt, layoutW, layoutH);
+    // [GameCSS] cdcommon.css:95 .builtin_text_caret：空输入也用当前字体的行盒定位光标。
+    // [GameCSS] cdcommon.css:95 .builtin_text_caret: use the current font's line box even for an empty field.
+    static const std::wstring emptyLine{L" "};
+    gfx::TextLayoutView* layout = ctx.theme->AcquireTextLayout(wAll.empty() ? emptyLine : wAll, editFmt, layoutW, layoutH);
     auto& scroll = ctx.model->EditScroll();
     const bool followCaret = scroll.lastCaret != caretByte || scroll.lastAnchor != selAnchor ||
                              scroll.lastText != buffer || scroll.lastComposition != ctx.model->imeComposition;
@@ -451,9 +455,14 @@ void DrawUnifiedTextField(const RenderContext& ctx,
     scroll.vertical = multiline;
 
     float caretX = textRect.left;
-    float caretTop = textRect.top + (multiline ? 2.0f : std::max(2.0f, ((textRect.bottom - textRect.top) - 22.0f) * 0.5f));
-    float caretH = 22.0f;
+    float caretTop = textRect.top;
+    float caretH = editFmt->GetFontSize();
     float scrollY = 0.0f;
+    const auto transform = ctx.dc->GetTransform();
+    const auto snapPixelCenter = [](float value, float scale, float offset, float bias = 0.0f) {
+        if (!(scale > 0.0f)) return value;
+        return (std::floor(value * scale + offset + bias) + 0.5f - offset) / scale;
+    };
 
     if (layout) {
         const auto compStartU = static_cast<UINT32>(wBefore.size());
@@ -474,7 +483,7 @@ void DrawUnifiedTextField(const RenderContext& ctx,
         const auto& tm = layout->GetMetrics();
         {
             const float boxH = textRect.bottom - textRect.top;
-            scroll.maxX = multiline ? 0.0f : std::max(0.0f, tm.widthIncludingTrailingWhitespace - layoutW + 2.0f);
+            scroll.maxX = multiline || wAll.empty() ? 0.0f : std::max(0.0f, tm.widthIncludingTrailingWhitespace - layoutW + 2.0f);
             scroll.maxY = multiline ? std::max(0.0f, tm.height - boxH) : 0.0f;
             if (outContentH) *outContentH = tm.height;
             if (outMaxScroll) *outMaxScroll = scroll.maxY;
@@ -511,7 +520,7 @@ void DrawUnifiedTextField(const RenderContext& ctx,
 
         if (wAll.empty() && !placeholder.empty()) {
             ctx.theme->DrawTextShadowed(ctx.dc, placeholder, editFmt, textRect, ctx.theme->TextDim());
-        } else {
+        } else if (!wAll.empty()) {
             // [GameHTML] modalmessage.thtml:1745 输入框引用 font-text-minor-white；[GameCSS] cdcommon_font.css:26 阴影为 2px 2px 1px #181818。
             // [GameHTML] modalmessage.thtml:1745 inputs use font-text-minor-white; [GameCSS] cdcommon_font.css:26 specifies a 2px 2px 1px #181818 shadow.
             ctx.theme->DrawTextShadowOnly(ctx.dc, wAll, editFmt,
@@ -527,7 +536,7 @@ void DrawUnifiedTextField(const RenderContext& ctx,
             if (layout->HitTestRange(compStartU, compLenU, hits)) {
                 const float originX = textRect.left - scroll.x, originY = textRect.top - scrollY;
                 for (const auto& hit : hits) {
-                    const float uy = std::floor(hit.bottom + originY) - 0.5f;
+                    const float uy = snapPixelCenter(hit.bottom + originY, transform.m22, transform.dy, -1.0f);
                     ctx.dc->DrawLine(gfx::MakePoint(hit.left + originX, uy), gfx::MakePoint(hit.right + originX, uy), ctx.theme->Gold(), 1.2f);
                 }
             }
@@ -536,13 +545,17 @@ void DrawUnifiedTextField(const RenderContext& ctx,
     }
 
     const float visualCaretTop = caretTop - scrollY;
+    // [GameCSS] cdcommon.css:95 .builtin_text_caret：光标和候选窗使用同一个设备像素锚点。
+    // [GameCSS] cdcommon.css:95 .builtin_text_caret: use the same device-pixel anchor for the caret and candidate window.
+    const float visualCaretX = snapPixelCenter(std::clamp(caretX, textRect.left, std::max(textRect.left, textRect.right - 2.0f)),
+                                               transform.m11, transform.dx);
     const bool blockedByTopModal = !ctx.model->isEditingText || ctx.model->savePrompt.active || ctx.model->confirmModal.active;
     if (!blockedByTopModal && !ctx.frozen) {
-        ctx.model->imeCaretDesignX = caretX;
+        ctx.model->imeCaretDesignX = visualCaretX;
         ctx.model->imeCaretDesignY = visualCaretTop;
         ctx.model->imeCaretDesignH = caretH;
         OverlayInput::Instance().SetImeCaretClientPos(
-            ctx.viewport.VirtualToClientX(caretX),
+            ctx.viewport.VirtualToClientX(visualCaretX),
             ctx.viewport.VirtualToClientY(visualCaretTop),
             ctx.viewport.VirtualToClientY(visualCaretTop + caretH) - ctx.viewport.VirtualToClientY(visualCaretTop));
     }
@@ -553,8 +566,7 @@ void DrawUnifiedTextField(const RenderContext& ctx,
     const bool caretVisible = ctx.model->imeActive || blinkTime == INFINITE || blinkTime == 0 ||
                               ((ctx.frameTick - scroll.caretChangedTick) / blinkTime) % 2 == 0;
     if (!blockedByTopModal && caretVisible && ctx.theme->Orange()) {
-        const float cx = std::floor(std::clamp(caretX, textRect.left, textRect.right - 2.0f)) + 0.5f;
-        ctx.dc->DrawLine(gfx::MakePoint(cx, visualCaretTop), gfx::MakePoint(cx, visualCaretTop + caretH), ctx.editStyle ? colorBrush(ctx.editStyle->caret_color) : ctx.theme->Orange(), 1.5f);
+        ctx.dc->DrawLine(gfx::MakePoint(visualCaretX, visualCaretTop), gfx::MakePoint(visualCaretX, visualCaretTop + caretH), ctx.editStyle ? colorBrush(ctx.editStyle->caret_color) : ctx.theme->Orange(), 1.5f);
     }
 
     ctx.dc->PopAxisAlignedClip();

@@ -931,9 +931,8 @@ int TestTriangleKind() {
         HEADLESS_EXPECT(pixel[3] == 0);
     }
 
-    // 路径填充走 kind 7：正方形的共享对角线不得混合两次，半透明填充正好检验这一点。
-    // Path fill goes out as kind 7: the shared diagonal of a square must not blend twice, which a translucent
-    // fill verifies exactly.
+    // 半透明路径填充检查内部三角形的共享边只混合一次。
+    // The translucent path fill verifies that tessellated internal edges blend only once.
     {
         HeadlessTarget target;
         target.Resize(kSize, kSize);
@@ -973,13 +972,10 @@ int TestTriangleKind() {
         // The top arm is far from any internal diagonal, so the coverage must be full.
         HEADLESS_EXPECT(target.Sample(30, 15, pixel));
         HEADLESS_EXPECT(pixel[3] == 255);
-        // 左臂这一像素压在宿主三角化产生的内部对角线 (8,56)-(24,24) 上，离边 0.22 像素，
-        // 解析覆盖率给出 185；着色器用同一组三角形，因此这里记录的是宿主的接缝而不是近似。
-        // This left-arm pixel sits on the internal diagonal (8,56)-(24,24) that the host triangulation emits,
-        // 0.22 pixels from the edge, so the analytic coverage yields 185; the shader rasterizes the same
-        // triangles, so what is recorded here is the host's seam rather than an approximation.
+        // 左臂覆盖内部细分边，保持不透明。
+        // The left arm stays opaque across internal tessellation edges.
         HEADLESS_EXPECT(target.Sample(15, 40, pixel));
-        HEADLESS_EXPECT(ChannelNear(pixel[3], 185, 2));
+        HEADLESS_EXPECT(pixel[3] == 255);
         // 缺口必须保持为空。
         // The notch must stay empty.
         HEADLESS_EXPECT(target.Sample(35, 40, pixel));

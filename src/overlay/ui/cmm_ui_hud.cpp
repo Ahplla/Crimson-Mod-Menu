@@ -54,9 +54,8 @@ constexpr std::size_t kMaxLayerNameChars = 16;
 // Base font size at 1080p and its cap; higher resolutions scale by viewport height
 constexpr float kBaseFontPx = 11.0f;
 constexpr float kMaxFontScale = 1.5f;
-// 面板圆角与内边距都按字号等比，改字号不会露出直角或挤压文字
-// Panel radius and padding scale with the font size, so a larger font never shows square corners or cramped text
-constexpr float kRadiusPerFontPx = 3.0f / kBaseFontPx;
+// 内边距按字号等比，改字号不会挤压文字
+// Padding scales with the font size, so a larger font never cramps the text
 constexpr float kPaddingPerFontPx = 6.0f / kBaseFontPx;
 constexpr float kLineHeightPerFontPx = 13.0f / kBaseFontPx;
 
@@ -72,7 +71,7 @@ using HudRow = std::vector<HudSpan>;
 // [GameCSS] cdcommon_font.css:10 .font-text-main 提供正文色，诊断面板沿用当前游戏语言字体。
 // [GameCSS] cdcommon_font.css:10 .font-text-main supplies the text color for the diagnostic readout.
 struct HudResources {
-    float fontPx{}, lineHeight{}, padding{}, radius{}, textWidth{};
+    float fontPx{}, lineHeight{}, padding{}, textWidth{};
     const rendering::NativeFont* measuredWith = nullptr;
     std::vector<float> advances;
     std::vector<rendering::PositionedGlyph> glyphs;
@@ -85,7 +84,6 @@ HudResources g_res;
 // Reading cache: rebuilds the row data only when the refresh period elapses
 struct HudFrame {
     std::vector<HudRow> rows;
-    std::vector<float> fps;
     std::uint64_t lastRefresh = 0;
 };
 
@@ -126,10 +124,6 @@ std::string ShortenName(const std::string& name) {
 void BuildRows() {
     FrameTimingSummary frame{};
     Diagnostics::Instance().SnapshotFrame(&frame);
-    if (std::isfinite(frame.average_fps) && frame.average_fps > 0) {
-        if (g_frame.fps.size() == 120) g_frame.fps.erase(g_frame.fps.begin());
-        g_frame.fps.push_back(static_cast<float>(frame.average_fps));
-    }
     std::vector<OverlayLayerTiming> layers;
     Diagnostics::Instance().SnapshotOverlay(&layers);
 
@@ -320,7 +314,6 @@ void RenderCompactPerformanceOverlay(const CrimsonModMenuApiV1& api, float scree
         g_res.fontPx = fontPx;
         g_res.lineHeight = std::round(fontPx * kLineHeightPerFontPx);
         g_res.padding = std::round(fontPx * kPaddingPerFontPx);
-        g_res.radius = std::max(2.f, std::round(fontPx * kRadiusPerFontPx));
     }
 
     const std::uint64_t now = GetTickCount64();
@@ -355,7 +348,7 @@ void RenderCompactPerformanceOverlay(const CrimsonModMenuApiV1& api, float scree
     }
     const float boxWidth = std::round(2.f * g_res.padding + g_res.textWidth);
     const float boxHeight = std::round(2.0f * g_res.padding +
-                                       static_cast<float>(g_frame.rows.size() + 2) * g_res.lineHeight);
+                                       static_cast<float>(g_frame.rows.size()) * g_res.lineHeight);
     // 四角定位：与屏幕边缘固定留 5 个设备像素，越界时整体回收到屏幕内
     // Corner placement: a fixed 5 device-pixel gap from the screen edge, pulled back inside on overflow
     constexpr float kScreenInset = 5.0f;
@@ -369,8 +362,7 @@ void RenderCompactPerformanceOverlay(const CrimsonModMenuApiV1& api, float scree
     const CrimsonColorRGBA panelColor{uint8_t(settings.rgb >> 16), uint8_t(settings.rgb >> 8), uint8_t(settings.rgb),
         uint8_t((std::clamp(settings.opacity_percent, 20u, 100u) * 255u + 50u) / 100u)};
     const crimson::Point panelStart{left, top}, panelEnd{left + boxWidth, top + boxHeight};
-    draw.Rect(panelStart, panelEnd, {panelColor}, g_res.radius);
-    draw.Rect(panelStart, panelEnd, {{255, 255, 255, 41}, 1.f}, g_res.radius);
+    draw.Rect(panelStart, panelEnd, {panelColor});
 
     // [GameCSS] cdcommon_font.css:10 .font-text-main 的字体由宿主统一选择。
     // [GameCSS] cdcommon_font.css:10 .font-text-main lets the host select the font for all text commands.
@@ -393,20 +385,6 @@ void RenderCompactPerformanceOverlay(const CrimsonModMenuApiV1& api, float scree
         }
         y += g_res.lineHeight;
     }
-    // [GameCSS] cdcommon_font.css:10 .font-text-main 锚定读数，白色帧率折线是用户要求的诊断扩展。
-    // [GameCSS] cdcommon_font.css:10 .font-text-main anchors the readout. The white FPS trace is a requested diagnostic addition.
-    if (g_frame.fps.size() >= 2) {
-        const auto [lo, hi] = std::minmax_element(g_frame.fps.begin(), g_frame.fps.end());
-        const float range = std::max(1.f, *hi - *lo);
-        const float center = (*hi + *lo) * .5f;
-        const float step = (boxWidth - 2 * g_res.padding) / 119.f;
-        const auto heightAt = [&](float fps) { return y + g_res.lineHeight * (1.f - 1.8f * (fps - center) / range); };
-        for (size_t i = 1; i < g_frame.fps.size(); ++i) {
-            const float x = left + boxWidth - g_res.padding - step * static_cast<float>(g_frame.fps.size() - i - 1);
-            draw.Line({x - step, heightAt(g_frame.fps[i-1])}, {x, heightAt(g_frame.fps[i])},
-                      {{255,255,255,255}, 1.f});
-        }
-    }
     draw.Flush(api);
 }
 
@@ -414,7 +392,6 @@ void ReleaseCompactPerformanceOverlayResources() noexcept {
     g_res = {};
     g_font = {};
     g_frame.rows.clear();
-    g_frame.fps.clear();
     g_frame.lastRefresh = 0;
 }
 

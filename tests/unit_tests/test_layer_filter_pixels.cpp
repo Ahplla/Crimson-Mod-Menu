@@ -177,15 +177,15 @@ struct Target12 {
         readDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
         if (FAILED(device->CreateCommittedResource(&readHeap, D3D12_HEAP_FLAG_NONE, &readDesc,
             D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&readback)))) return false;
-        return renderer.Initialize(device.Get(), DXGI_FORMAT_B8G8R8A8_UNORM, 1);
+        return renderer.Initialize(device.Get(), DXGI_FORMAT_B8G8R8A8_UNORM, 2);
     }
 
-    bool Render(const GpuDrawBatch& batch, std::vector<std::uint8_t>& pixels) {
+    bool Render(const GpuDrawBatch& batch, std::vector<std::uint8_t>& pixels, unsigned slot = 0) {
         if (FAILED(allocator->Reset()) || FAILED(list->Reset(allocator.Get(), nullptr))) return false;
         const auto rtv = rtvHeap->GetCPUDescriptorHandleForHeapStart();
         const float clear[4]{};
         list->ClearRenderTargetView(rtv, clear, 0, nullptr);
-        if (!renderer.Record(list.Get(), 0, rtv, kSize, kSize, batch)) return false;
+        if (!renderer.Record(list.Get(), slot, rtv, kSize, kSize, batch)) return false;
         D3D12_RESOURCE_BARRIER barrier{};
         barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
         barrier.Transition = {image.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
@@ -490,6 +490,32 @@ int TestLayerFilterPixels() {
     if (!target12.Initialize()) {
         std::printf("[SKIP] TestLayerFilterPixels requires a D3D12 WARP device\n");
         return 0;
+    }
+    {
+        GpuDrawBatch first, second;
+        first.Begin(nullptr);
+        second.Begin(nullptr);
+        const std::uint8_t red[]{0, 0, 255, 255}, green[]{0, 255, 0, 255};
+        const Rect source{0, 0, 1, 1};
+        CMM_EXPECT_FILTER(first.AddUiBitmap(1, red, 1, 1, sizeof(red), 1));
+        CMM_EXPECT_FILTER(second.AddUiBitmap(1, green, 1, 1, sizeof(green), 1));
+        CMM_EXPECT_FILTER(first.UiQuad(1, 0, 0, 32, 32, source, kWhite, {}));
+        CMM_EXPECT_FILTER(second.UiQuad(1, 0, 0, 32, 32, source, kWhite, {}));
+        std::vector<std::uint8_t> pixels;
+        CMM_EXPECT_FILTER(target12.Render(first, pixels, 0) && At(pixels, 16, 16).red == 255);
+        CMM_EXPECT_FILTER(target12.Render(second, pixels, 1) && At(pixels, 16, 16).green == 255);
+        CMM_EXPECT_FILTER(target12.Render(first, pixels, 0) && At(pixels, 16, 16).red == 255);
+    }
+
+    {
+        const cmm::rendering::Point crossing[]{{8.5f, 8.5f}, {56.5f, 56.5f}, {8.5f, 56.5f}, {56.5f, 8.5f}};
+        GpuDrawBatch batch;
+        batch.Begin(nullptr);
+        CMM_EXPECT_FILTER(batch.StrokePath(crossing, 4, {255, 255, 255, 128}, 3.5f, false, nullptr));
+        std::vector<std::uint8_t> pixels;
+        CMM_EXPECT_FILTER(target12.Render(batch, pixels, 1));
+        CMM_EXPECT_FILTER(At(pixels, 32, 32).alpha == 128);
+        for (std::size_t i = 3; i < pixels.size(); i += 4) CMM_EXPECT_FILTER(pixels[i] <= 128);
     }
 
     // ---- 模糊：中心距每条边 4 sigma，归一化核之下接近不透明；距边 2 像素处于过渡带；
@@ -863,7 +889,7 @@ int TestLayerFilterPixels() {
         SolidImage(pixE, kTileWidth, kTileHeight, 255, 0, 255);   // magenta
         const Rect whole{0.0f, 0.0f, float(kTileWidth), float(kTileHeight)};
 
-        GpuDrawBatch batch;
+        GpuDrawBatch batch(1);
         batch.Begin(nullptr);
         CMM_EXPECT_FILTER(batch.AddUiBitmap(kIdA, pixA.data(), kTileWidth, kTileHeight, kTileWidth * 4, 1));
         CMM_EXPECT_FILTER(batch.UiQuad(kIdA, 0.0f, 0.0f, 16.0f, 16.0f, whole, kWhite, Rect{}));
@@ -966,7 +992,7 @@ int TestLayerFilterPixels() {
         SolidImage(pixD, kTileWidth, kTileHeight, 0, 255, 255);
         SolidImage(pixE, kTileWidth, kTileHeight, 255, 0, 255);
 
-        GpuDrawBatch batch;
+        GpuDrawBatch batch(1);
         batch.Begin(nullptr);
         // 直接登记装满图集，A 也在其中；随后的命令里 A 命中登记表，E 触发分配失败。
         // Pre-fill the atlas by direct registration including A; in the commands below A hits the

@@ -152,6 +152,7 @@ target_link_libraries(cmm_unit_tests PRIVATE
     cmm_native_text
     dbghelp
     cmm_miniz
+    cmm_libtess2
     cmm_libwebpdecoder
     cmm_stb_vorbis
     d3d12

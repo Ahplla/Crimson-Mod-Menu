@@ -1,4 +1,5 @@
 #include "rendering/cmm_gpu_draw.h"
+#include "overlay/cmm_system_fonts.h"
 
 #include <windows.h>
 #include <d3d11.h>
@@ -120,6 +121,61 @@ int TestGpuLayerPixels() {
         return 0;
     }
     const CrimsonColorRGBA white{255, 255, 255, 255};
+    if (auto font = cmm::OpenInstalledFont(L"Segoe UI")) {
+        CrimsonDrawCommand commands[2]{};
+        commands[0] = Fill(4, 4, 31, 40, white);
+        commands[0].kind = CRIMSON_DRAW_TEXT_UTF8;
+        commands[0].utf8 = "M";
+        const std::uint8_t green[]{0, 255, 0, 255};
+        commands[1] = Fill(35, 8, 54, 29, white);
+        commands[1].kind = CRIMSON_DRAW_BGRA;
+        commands[1].pixels = green;
+        commands[1].pixel_width = commands[1].pixel_height = 1;
+        commands[1].stride = commands[1].byte_count = sizeof(green);
+
+        for (const bool deferred : {false, true}) {
+            GpuDrawBatch batch;
+            std::vector<std::uint8_t> first, incremental, fresh;
+            batch.Begin(font.get());
+            commands[0].utf8 = "M";
+            CMM_EXPECT_LAYER(batch.Append(commands, 2));
+            CMM_EXPECT_LAYER(target.Render(batch, first, deferred));
+            const auto shelf = batch.GlyphShelfStart();
+            const auto generation = batch.GlyphGeneration();
+            CMM_EXPECT_LAYER(Pixel(first, 44, 15)[1] == 255);
+
+            // 新字形与上一个字形共用一行，目标图集仍由同一个绘制器持有。
+            // The new glyph shares a shelf with the previous glyph in the same renderer's atlas.
+            batch.Begin(font.get());
+            commands[0].utf8 = "I";
+            CMM_EXPECT_LAYER(batch.Append(commands, 2));
+            CMM_EXPECT_LAYER(batch.GlyphShelfStart() == shelf && batch.GlyphGeneration() == generation);
+            CMM_EXPECT_LAYER(target.Render(batch, incremental, deferred));
+
+            GpuDrawBatch reference;
+            reference.Begin(font.get());
+            CMM_EXPECT_LAYER(reference.Append(commands, 2));
+            CMM_EXPECT_LAYER(target.Render(reference, fresh, deferred));
+            CMM_EXPECT_LAYER(first != fresh && incremental == fresh);
+        }
+    }
+    {
+        const std::uint8_t red[]{0, 0, 255, 255};
+        const std::uint8_t green[]{0, 255, 0, 255};
+        const cmm::rendering::Rect source{0, 0, 1, 1};
+        GpuDrawBatch first, second;
+        first.Begin(nullptr);
+        second.Begin(nullptr);
+        CMM_EXPECT_LAYER(first.AddUiBitmap(1, red, 1, 1, sizeof(red), 1));
+        CMM_EXPECT_LAYER(second.AddUiBitmap(1, green, 1, 1, sizeof(green), 1));
+        CMM_EXPECT_LAYER(first.UiRevision() == second.UiRevision());
+        CMM_EXPECT_LAYER(first.UiQuad(1, 0, 0, 32, 32, source, white, {}));
+        CMM_EXPECT_LAYER(second.UiQuad(1, 0, 0, 32, 32, source, white, {}));
+        std::vector<std::uint8_t> pixels;
+        CMM_EXPECT_LAYER(target.Render(first, pixels) && Pixel(pixels, 16, 16)[2] == 255);
+        CMM_EXPECT_LAYER(target.Render(second, pixels) && Pixel(pixels, 16, 16)[1] == 255);
+        CMM_EXPECT_LAYER(target.Render(first, pixels) && Pixel(pixels, 16, 16)[2] == 255);
+    }
     {
         GpuDrawBatch indexedBatch;
         indexedBatch.Begin(nullptr);

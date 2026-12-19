@@ -338,10 +338,16 @@ bool TextLayout::HitTestPoint(float x, float y, TextHit& out) const {
     }
     const auto& line = lines_[index];
     out.inside = y >= line.top && y < line.top + line.height;
+    if (line.clusters.empty()) {
+        // 空白行没有字形，点击仍应定位到该行的起点。
+        // A blank line has no glyphs, but a click still resolves to its start.
+        out.position = line.start;
+        return true;
+    }
     const float local = x - line.x;
     std::size_t nearest = 0;
-    float distance = std::fabs(local - line.clusters.front().x);
-    for (std::size_t i = 0; i < line.glyphs.size(); ++i) {
+    float distance = std::fabs(local - (line.clusters.front().x + line.glyphs.front().advance * 0.5f));
+    for (std::size_t i = 1; i < line.glyphs.size(); ++i) {
         const float middle = line.clusters[i].x + line.glyphs[i].advance * 0.5f;
         const float current = std::fabs(local - middle);
         if (current <= distance) {

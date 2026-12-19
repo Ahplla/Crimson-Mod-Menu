@@ -374,9 +374,12 @@ int TestModDiscoveryUiAndCallbacks() {
     CMM_EXPECT(registry.MoveOverlayLayerOrder("sample_nav_mod", "layer_second", -1));
     CMM_EXPECT(registry.UnregisterOverlayLayer("sample_nav_mod", "layer_second"));
     CMM_EXPECT(registry.SetOverlayLayerEnabled("sample_nav_mod", "sample_route_overlay", false));
+    CMM_EXPECT(registry.HasEnabledOverlayLayers());
+    CMM_EXPECT(registry.SetOverlayLayerEnabled("sample_nav_mod", "sample_filter_demo", false));
     CMM_EXPECT(!registry.HasEnabledOverlayLayers());
     CMM_EXPECT(registry.SetOverlayLayerEnabled("sample_nav_mod", "sample_route_overlay", true));
     CMM_EXPECT(registry.HasEnabledOverlayLayers());
+    CMM_EXPECT(registry.SetOverlayLayerEnabled("sample_nav_mod", "sample_filter_demo", true));
 
     // 4. 测试屏幕可见项快照更新与查询接口
     // 4. Test screen visible items snapshot update and query API
@@ -1152,6 +1155,29 @@ int TestOverlayInputStateMachine() {
     CMM_EXPECT(input.ConsumePendingAction() == cmm::OverlayAction::BackOrClose);
     input.HandleWin32Message(nullptr, WM_KEYDOWN, VK_ESCAPE, (1LL << 30));
     CMM_EXPECT(input.ConsumePendingAction() == cmm::OverlayAction::None);
+    input.ProcessEscapeKeyStateForTests(true, true, true, 100);
+    input.ProcessEscapeKeyStateForTests(true, true, true, 140);
+    CMM_EXPECT(input.ConsumePendingAction() == cmm::OverlayAction::None);
+    input.ProcessEscapeKeyStateForTests(false, true, true, 145);
+
+    // 轮询先处理时，晚到的窗口消息仍属于同一次按下；松开后的新按下照常返回。
+    // A late window message belongs to the press polling already handled. A new press after release works normally.
+    input.ProcessEscapeKeyStateForTests(true, true, true, 150);
+    input.ProcessEscapeKeyStateForTests(true, true, true, 185);
+    CMM_EXPECT(input.ConsumePendingAction() == cmm::OverlayAction::BackOrClose);
+    input.HandleWin32Message(nullptr, WM_KEYDOWN, VK_ESCAPE, 1);
+    CMM_EXPECT(input.ConsumePendingAction() == cmm::OverlayAction::None);
+    input.HandleWin32Message(nullptr, WM_KEYUP, VK_ESCAPE, (3LL << 30) | 1);
+    input.HandleWin32Message(nullptr, WM_KEYDOWN, VK_ESCAPE, 1);
+    CMM_EXPECT(input.ConsumePendingAction() == cmm::OverlayAction::BackOrClose);
+    input.ProcessEscapeKeyStateForTests(false, true, true, 190);
+
+    // 退出编辑时仍按住 Esc 不能让轮询补发一次菜单返回。
+    // Holding Esc while leaving the editor must not trigger a menu Back through polling.
+    input.ProcessEscapeKeyStateForTests(true, false, true, 200);
+    input.ProcessEscapeKeyStateForTests(true, true, true, 240);
+    CMM_EXPECT(input.ConsumePendingAction() == cmm::OverlayAction::None);
+    input.ProcessEscapeKeyStateForTests(false, true, true, 245);
 
     input.HandleWin32Message(nullptr, WM_KEYDOWN, VK_BACK, 0);
     CMM_EXPECT(input.ConsumePendingAction() == cmm::OverlayAction::None);
@@ -1855,6 +1881,7 @@ int TestOverlayAtlasResourceLoading() {
     // Esc 返回模组列表页（不再使用 Backspace 返回）
     // Esc returns to the mod list page (Backspace is no longer used to go back)
     input.HandleWin32Message(nullptr, WM_KEYDOWN, VK_ESCAPE, 0);
+    input.HandleWin32Message(nullptr, WM_KEYUP, VK_ESCAPE, (3LL << 30) | 1);
     CMM_EXPECT(renderOnce() == true);
     CMM_EXPECT(renderer.IsInDetail() == false);
 
@@ -1871,6 +1898,7 @@ int TestOverlayAtlasResourceLoading() {
     CMM_EXPECT(renderOnce() == true);
     CMM_EXPECT(renderer.IsInDetail() == true);
     input.HandleWin32Message(nullptr, WM_KEYDOWN, VK_ESCAPE, 0);
+    input.HandleWin32Message(nullptr, WM_KEYUP, VK_ESCAPE, (3LL << 30) | 1);
     CMM_EXPECT(renderOnce() == true);
     CMM_EXPECT(renderer.IsInDetail() == false);
     input.HandleWin32Message(nullptr, WM_RBUTTONDOWN, 0, MAKELPARAM(300, 165));
@@ -1879,6 +1907,7 @@ int TestOverlayAtlasResourceLoading() {
     // Esc 直接关闭菜单
     // Esc closes the menu directly
     input.HandleWin32Message(nullptr, WM_KEYDOWN, VK_ESCAPE, 0);
+    input.HandleWin32Message(nullptr, WM_KEYUP, VK_ESCAPE, (3LL << 30) | 1);
     CMM_EXPECT(renderOnce() == false);
 
     renderer.Release();
@@ -2117,10 +2146,12 @@ int TestSavePromptModalHotkeysAndEscBack() {
     // 3. 按 Esc 触发保存询问弹窗，再按 Esc 应取消弹窗并停留在详情页
     // 3. Press Esc to open the save prompt; pressing Esc again cancels the modal and stays in details
     input.HandleWin32Message(nullptr, WM_KEYDOWN, VK_ESCAPE, 0);
+    input.HandleWin32Message(nullptr, WM_KEYUP, VK_ESCAPE, (3LL << 30) | 1);
     CMM_EXPECT(renderOnce() == true);
     CMM_EXPECT(ctrl.IsInDetail() == true);
 
     input.HandleWin32Message(nullptr, WM_KEYDOWN, VK_ESCAPE, 0);
+    input.HandleWin32Message(nullptr, WM_KEYUP, VK_ESCAPE, (3LL << 30) | 1);
     CMM_EXPECT(renderOnce() == true);
     CMM_EXPECT(ctrl.IsInDetail() == true);
     CMM_EXPECT(cmm::ModRegistry::Instance().HasUnsavedChanges(0) == true);
@@ -2128,6 +2159,7 @@ int TestSavePromptModalHotkeysAndEscBack() {
     // 4. 按 Esc 再次打开弹窗，按 R（不保存直达快捷键）应丢弃修改并返回模组列表
     // 4. Press Esc again to open the modal, then press R (Discard direct hotkey) to discard and return to mod list
     input.HandleWin32Message(nullptr, WM_KEYDOWN, VK_ESCAPE, 0);
+    input.HandleWin32Message(nullptr, WM_KEYUP, VK_ESCAPE, (3LL << 30) | 1);
     CMM_EXPECT(renderOnce() == true);
     input.HandleWin32Message(nullptr, WM_KEYDOWN, 'R', 0);
     CMM_EXPECT(renderOnce() == true);
@@ -2141,6 +2173,7 @@ int TestSavePromptModalHotkeysAndEscBack() {
     // 5. 在根列表按 Esc 应直接关闭菜单（返回 false）
     // 5. Pressing Esc on the root list closes the menu directly (returns false)
     input.HandleWin32Message(nullptr, WM_KEYDOWN, VK_ESCAPE, 0);
+    input.HandleWin32Message(nullptr, WM_KEYUP, VK_ESCAPE, (3LL << 30) | 1);
     CMM_EXPECT(renderOnce() == false);
 
     ctrl.Release();
@@ -2278,6 +2311,7 @@ int TestTsfImeSnapshotAndEscPriority() {
     // 第一次按 ESC：仅清空输入法候选，绝不触发 TextKeyAction::Cancel
     // First ESC: clears IME candidates only, must NOT emit TextKeyAction::Cancel
     input.HandleWin32Message(nullptr, WM_KEYDOWN, VK_ESCAPE, 0);
+    input.HandleWin32Message(nullptr, WM_KEYUP, VK_ESCAPE, (3LL << 30) | 1);
     const auto ev1 = input.ConsumeTextEditEvents();
     CMM_EXPECT(ev1.cancel == false);
     CMM_EXPECT(ev1.keyEvents.empty());
@@ -2286,6 +2320,7 @@ int TestTsfImeSnapshotAndEscPriority() {
     // 第二次按 ESC：候选已关闭，此时正常取消文本编辑
     // Second ESC: candidates are closed, now cancels text editing normally
     input.HandleWin32Message(nullptr, WM_KEYDOWN, VK_ESCAPE, 0);
+    input.HandleWin32Message(nullptr, WM_KEYUP, VK_ESCAPE, (3LL << 30) | 1);
     const auto ev2 = input.ConsumeTextEditEvents();
     CMM_EXPECT(ev2.cancel == true);
 
@@ -2696,6 +2731,7 @@ int TestNewControlsAndFileBrowser() {
     CMM_EXPECT(renderOnce());
     auto press = [&](unsigned key) {
         input.HandleWin32Message(nullptr, WM_KEYDOWN, key, 0);
+        if (key == VK_ESCAPE) input.HandleWin32Message(nullptr, WM_KEYUP, key, 0);
         return renderOnce();
     };
     auto click = [&](cmm::gfx::Rect bounds) {
@@ -3270,6 +3306,7 @@ int main(int argc, char** argv) {
         return TestSdkApp();
     }
     if (std::getenv("CMM_TEST_TEXT_LAYOUT_ONLY")) return TestTextLayout();
+    if (std::getenv("CMM_TEST_PATH_ONLY")) return TestPathDraw();
     CMM_RUN(TestBlendCpuHeadlessReferencePixels() != 0);
     CMM_RUN(TestGpuLayerPixels() != 0);
     if (std::getenv("CMM_TEST_LAYER_FILTER_ONLY")) return TestLayerFilterPixels();

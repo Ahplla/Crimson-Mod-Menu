@@ -138,6 +138,17 @@ add_library(cmm_miniz STATIC third_party/miniz/miniz.c)
 target_include_directories(cmm_miniz SYSTEM PUBLIC third_party/miniz)
 target_compile_definitions(cmm_miniz PUBLIC MINIZ_NO_STDIO MINIZ_NO_ZLIB_COMPATIBLE_NAMES)
 
+add_library(cmm_libtess2 STATIC
+    third_party/libtess2/Source/bucketalloc.c
+    third_party/libtess2/Source/dict.c
+    third_party/libtess2/Source/geom.c
+    third_party/libtess2/Source/mesh.c
+    third_party/libtess2/Source/priorityq.c
+    third_party/libtess2/Source/sweep.c
+    third_party/libtess2/Source/tess.c
+)
+target_include_directories(cmm_libtess2 SYSTEM PUBLIC third_party/libtess2/Include)
+
 add_library(CrimsonModMenu SHARED
     ${MINHOOK_SOURCES}
     ${CMM_CORE_SOURCES}
@@ -163,6 +174,7 @@ target_include_directories(CrimsonModMenu PRIVATE
 target_link_libraries(CrimsonModMenu PRIVATE
     cmm_native_text
     cmm_miniz
+    cmm_libtess2
     cmm_libwebpdecoder
     cmm_stb_vorbis
     d3d12
