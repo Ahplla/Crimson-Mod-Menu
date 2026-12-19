@@ -4,6 +4,7 @@
 #include "cmm_native_text.h"
 #include "cmm_text_layout.h"
 #include "cmm_text_params.h"
+#include "overlay/ui/cmm_ui_text_shadow.h"
 
 #include <d3d11.h>
 #include <d3d12.h>
@@ -639,12 +640,27 @@ private:
     std::vector<StateEntry> stateSnapshotScratch_;
     std::vector<std::uint32_t> layerStackSnapshotScratch_;
     unsigned appendDepth_ = 0;
-    // 整行阴影未命中路径的合成暂存：原实现每行三次堆分配（accum/coverage/filtered）。
+    // 整行阴影未命中路径的合成暂存：原实现每行三次堆分配（accum/coverage/filtered），另加每调用一次的
+    // placed 向量与滤波器内部 horizontal/columns/rows 三个向量。全部改为成员暂存，容量跨帧保留。
+    // 与 Record 暂存同款理由无需重入保护：批次在渲染锁内串行使用，而 AddLayoutShadow 全程不调用会回入
+    // 批次的代码（GlyphFor 只做字形栅格化，滤波是纯函数），自身不会重入。
     // Whole-line shadow miss-path scratch: the original code allocated three vectors per line
-    // (accum/coverage/filtered).
+    // (accum/coverage/filtered), plus a per-call placed vector and the filter's internal
+    // horizontal/columns/rows vectors. All are member scratch now, capacity retained across frames.
+    // No reentrancy guard needed (same reasoning as the Record scratch): batches are used serialized under
+    // the render lock, and AddLayoutShadow never calls back into the batch (GlyphFor only rasterizes glyphs,
+    // the filter is a pure function), so it cannot re-enter itself.
+    struct PlacedShadowGlyph {
+        const CachedGlyph* cached;
+        std::uint64_t faceId;
+        std::uint32_t index;
+        int x, y;
+    };
+    std::vector<PlacedShadowGlyph> shadowPlacedScratch_;
     std::vector<float> shadowAccumScratch_;
     std::vector<std::uint8_t> shadowCoverageScratch_;
     std::vector<std::uint8_t> shadowFilteredScratch_;
+    cmm::ui::TextShadowFilterScratch shadowFilterScratch_;
     // CPU 细分暂存保留去重路径的容量。
     // Retain capacity for deduplicated path points between tessellations.
     std::vector<Point> tessPoints_;

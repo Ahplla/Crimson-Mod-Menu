@@ -15,8 +15,10 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstring>
 #include <mutex>
+#include <thread>
 #include <vector>
 
 namespace cmm::hook {
@@ -109,20 +111,47 @@ std::size_t g_nextCapturedD3D12QueueSlot = 0;
 
 // 应用链与内部链的 ResizeBuffers1 队列相互独立。不能按窗口猜测队列。
 // Resolve the presenting chain by identity. A proxy can share its window with a different queue.
-ID3D12CommandQueue* FindCapturedPresentQueue(IDXGISwapChain* swapChain) {
-    if (!swapChain) return nullptr;
-    const auto identity = CanonicalComIdentityToken(swapChain);
-    Microsoft::WRL::ComPtr<IDXGISwapChain3> chain3;
-    const UINT index = SUCCEEDED(swapChain->QueryInterface(IID_PPV_ARGS(&chain3))) && chain3
-        ? chain3->GetCurrentBackBufferIndex() : UINT_MAX;
+// 快速路径（hot path，RenderPresentOverlay 每帧调用 1–2 次）：
+// 1) 调用方通常已持有规范身份（RenderPresentOverlay 入口已求一次），传入可省掉一次 QI(IID_IUnknown)；
+// 2) 原实现无条件 QI(IDXGISwapChain3) 取当前后台缓冲序号——只有 resize 后按缓冲记录队列的链才用得上，
+//    常见路径把这次 QI 推迟到确认记录为 observed 之后才做；
+// 3) 原 try_to_lock 在捕获表被占用时返回 nullptr，主路径因此整帧跳过叠加层；捕获表临界区很短（仅记录写入），
+//    改为有界自旋重试，超时才返回 nullptr（与今天一致）。锁序渲染锁→捕获表锁单向，调用点均不持捕获表锁，不会死锁。
+// Fast path (hot: called 1–2x per frame from RenderPresentOverlay):
+// 1) callers usually already hold the canonical identity (RenderPresentOverlay computed it on entry), so passing
+//    it in saves one QI(IID_IUnknown);
+// 2) the original unconditionally QI'd IDXGISwapChain3 for the current back-buffer index — only chains with
+//    per-buffer queue records (post-ResizeBuffers1) need it, so the QI is deferred until an observed record matches;
+// 3) the original try_to_lock returned nullptr whenever the capture table was busy, dropping the whole overlay
+//    frame on the main path; the table's critical sections are short (record writes only), so it now retry-spins
+//    with a bound before giving up (same nullptr on timeout). Lock order render→capture is one-way and no call
+//    site holds the capture lock, so no deadlock.
+constexpr DWORD kCapturedQueueLockWaitMs = 2;
+ID3D12CommandQueue* FindCapturedPresentQueue(IDXGISwapChain* swapChain, std::uintptr_t identity) {
+    if (!swapChain || !identity) return nullptr;
     Microsoft::WRL::ComPtr<ID3D12CommandQueue> queue;
     {
-        std::unique_lock lock(g_capturedD3D12QueueMutex, std::try_to_lock);
-        if (!lock.owns_lock()) return nullptr;
+        std::unique_lock lock(g_capturedD3D12QueueMutex, std::defer_lock);
+        if (!lock.try_lock()) {
+            LARGE_INTEGER frequency{}, now{};
+            QueryPerformanceFrequency(&frequency);
+            QueryPerformanceCounter(&now);
+            const LONGLONG deadline = now.QuadPart + frequency.QuadPart * kCapturedQueueLockWaitMs / 1000;
+            while (!lock.try_lock()) {
+                QueryPerformanceCounter(&now);
+                if (now.QuadPart >= deadline) return nullptr;
+                std::this_thread::yield();
+            }
+        }
         for (auto& captured : g_capturedD3D12Queues) {
             const auto* resize = captured.ForChain(identity);
             if (!resize) continue;
             if (resize->observed) {
+                // 仅按缓冲记录队列的链才 QI 取当前后台缓冲序号
+                // Only chains with per-buffer queue records QI for the current back-buffer index
+                Microsoft::WRL::ComPtr<IDXGISwapChain3> chain3;
+                const UINT index = SUCCEEDED(swapChain->QueryInterface(IID_PPV_ARGS(&chain3))) && chain3
+                    ? chain3->GetCurrentBackBufferIndex() : UINT_MAX;
                 if (index >= resize->count) return nullptr;
                 queue = resize->buffers[index];
             } else {
@@ -133,6 +162,10 @@ ID3D12CommandQueue* FindCapturedPresentQueue(IDXGISwapChain* swapChain) {
     }
     if (!queue || !QueueMatchesSwapChainDevice(swapChain, queue.Get())) return nullptr;
     return queue.Detach();
+}
+
+ID3D12CommandQueue* FindCapturedPresentQueue(IDXGISwapChain* swapChain) {
+    return FindCapturedPresentQueue(swapChain, CanonicalComIdentityToken(swapChain));
 }
 
 // 释放一条捕获记录持有的队列引用并清空该槽位
@@ -273,7 +306,18 @@ bool HasDrawableSwapChainHooks(std::uint32_t mask) noexcept {
 // 叠加渲染后端实例
 // Overlay render backend instance
 PresentBackend& g_backend = *new PresentBackend;
-std::mutex g_overlayRenderMutex;
+// 渲染锁改用 timed_mutex：主呈现路径需要“有界阻塞”取锁（见 RenderPresentOverlay），
+// 其余持锁点（lock_guard/unique_lock）与 timed_mutex 完全兼容。
+// Render lock is a timed_mutex: the main present path needs a bounded blocking acquire
+// (see RenderPresentOverlay); all other holders (lock_guard/unique_lock) are compatible with timed_mutex.
+std::timed_mutex g_overlayRenderMutex;
+// 主呈现路径取渲染锁的阻塞上限：原 try_to_lock 拿不到锁就整帧跳过叠加层（帧生成下两条呈现流互相抢锁时频繁丢帧），
+// 改为先试取、失败则阻塞等待最多这么多毫秒；超时仍放弃本帧，保证游戏呈现线程最坏只多等这个上限。
+// Bound for the main present path's render-lock acquire: the original try_to_lock skipped the whole overlay
+// frame when the lock was busy (frequent drops when two present streams contend under frame generation); now it
+// tries once, then blocks for at most this many milliseconds. On timeout the frame is still abandoned, so the
+// game's present thread stalls by no more than this bound.
+constexpr DWORD kPresentRenderLockWaitMs = 4;
 std::mutex g_factoryHookMutex;
 std::mutex g_gameSwapChainHookMutex;
 
@@ -589,7 +633,7 @@ CreateDxgiFactory2Fn g_originalCreateStreamlineDxgiFactory2 = nullptr;
                 PresentRendererResizeState::Idle) {
             return;
         }
-        std::lock_guard<std::mutex> lock(g_overlayRenderMutex);
+        std::lock_guard<std::timed_mutex> lock(g_overlayRenderMutex);
         if (g_resizeInProgress.load(std::memory_order_acquire) != 0) return;
         const PresentRendererResizeState resizeState =
             g_presentRendererResizeState.load(std::memory_order_acquire);
@@ -618,7 +662,7 @@ CreateDxgiFactory2Fn g_originalCreateStreamlineDxgiFactory2 = nullptr;
             }
         }
         if (!g_postFgOverlayReady.load(std::memory_order_acquire) && !deferredRebind) return;
-        pairedNativeQueue = FindCapturedPresentQueue(swapChain);
+        pairedNativeQueue = FindCapturedPresentQueue(swapChain, swapChainIdentity);
         if (!pairedNativeQueue) return;
         if (!g_backend.CanSubmitOn(swapChain)) {
             const bool hintValid =
@@ -651,8 +695,16 @@ CreateDxgiFactory2Fn g_originalCreateStreamlineDxgiFactory2 = nullptr;
         return;
     }
 
-    std::unique_lock<std::mutex> lock(g_overlayRenderMutex, std::try_to_lock);
-    if (!lock.owns_lock()) return;
+    // 有界阻塞取渲染锁：原 try_to_lock 在锁被另一条呈现流（帧生成原生链、SetColorSpace1、resize 释放）
+    // 占用时直接 return，整帧叠加层丢失；改为先试取一次，失败则最多阻塞 kPresentRenderLockWaitMs，
+    // 超时仍与今天一致放弃本帧。锁持有方不等待本线程（锁序渲染锁→捕获表锁单向），不会死锁。
+    // Bounded blocking acquire of the render lock: the original try_to_lock returned immediately when another
+    // present stream (FG native chain, SetColorSpace1, resize release) held it, dropping the whole overlay
+    // frame; now it tries once, then blocks for at most kPresentRenderLockWaitMs, still abandoning the frame on
+    // timeout. Holders never wait on this thread (lock order render→capture is one-way), so no deadlock.
+    std::unique_lock<std::timed_mutex> lock(g_overlayRenderMutex, std::defer_lock);
+    if (!lock.try_lock() &&
+        !lock.try_lock_for(std::chrono::milliseconds(kPresentRenderLockWaitMs))) return;
     // 只有通过窗口与代理筛选的呈现入口才发布帧信息；回调读取的是同一完整快照。
     // Only a present passing window and proxy filters publishes frame data; callbacks read one coherent snapshot.
     LARGE_INTEGER presentTime{}, frequency{};
@@ -804,7 +856,7 @@ CreateDxgiFactory2Fn g_originalCreateStreamlineDxgiFactory2 = nullptr;
     }
 
     g_postFgOverlayReady.store(false, std::memory_order_release);
-    ID3D12CommandQueue* frameQueue = FindCapturedPresentQueue(swapChain);
+    ID3D12CommandQueue* frameQueue = FindCapturedPresentQueue(swapChain, swapChainIdentity);
     if (!frameQueue && g_backend.IsD3D12() && g_backend.CanSubmitOn(swapChain)) return;
 
     if (!g_backend.CanSubmitOn(swapChain)) {
@@ -954,7 +1006,7 @@ void FinishPresentResize(bool tracked) {
 // resize 前尝试无等待释放渲染器 GPU 资源；拿不到渲染锁则放弃，避免阻塞游戏线程
 // Try releasing renderer GPU resources without waiting before a resize; give up if the render lock is held so the game thread never blocks
 bool TryReleasePresentRendererBeforeResize(IDXGISwapChain* swapChain) {
-    std::unique_lock<std::mutex> lock(g_overlayRenderMutex, std::try_to_lock);
+    std::unique_lock<std::timed_mutex> lock(g_overlayRenderMutex, std::try_to_lock);
     if (!lock.owns_lock()) return false;
     if (!g_backend.GetBoundSwapChain() ||
         g_backend.GetBoundSwapChain() != swapChain) {
@@ -1868,7 +1920,7 @@ bool DxgiPresentHookEngine::Stop() {
     {
         // 渲染锁限时获取：未排空时在途渲染可能仍持锁，拿不到就跳过释放，避免关闭无限阻塞
         // Take the render lock with a bound: an in-flight render may still hold it when not drained, so skip the release instead of blocking shutdown forever
-        std::unique_lock<std::mutex> lock(g_overlayRenderMutex, std::defer_lock);
+        std::unique_lock<std::timed_mutex> lock(g_overlayRenderMutex, std::defer_lock);
         const ULONGLONG lockStart = GetTickCount64();
         while (!lock.try_lock()) {
             if (GetTickCount64() - lockStart >= 2000) break;

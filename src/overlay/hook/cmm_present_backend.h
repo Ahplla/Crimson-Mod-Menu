@@ -85,6 +85,18 @@ public:
     // 帧槽全部占用时的等待上限，超时后放弃本帧以避免拖动游戏线程（适当放宽以兼容帧生成队列深度）
     // Upper bound for waiting when every frame slot is busy; the frame is abandoned on timeout so the game thread is not dragged (relaxed slightly for frame-generation queue depth)
     static constexpr DWORD       kSlotBusyWaitMilliseconds = 8;
+    // 自适应等待的上下限与饱和阈值（见 SubmitD3D12）：等待时长按近期“实际需要等待”的 EMA 在
+    // [kSlotWaitMinMilliseconds, kSlotWaitMaxMilliseconds] 内浮动——等待很快完成时下调以减少对游戏线程的占用，
+    // 反复超时时上调以少丢帧；连续超时达到 kSlotWaitSaturationStrikes 视为 GPU 真正饱和，上限回落到上面的
+    // 固定值，保证游戏线程的最坏占用不超过原口径。
+    // Bounds and saturation threshold for the adaptive wait (see SubmitD3D12): the wait floats within
+    // [kSlotWaitMinMilliseconds, kSlotWaitMaxMilliseconds] following an EMA of recently *needed* wait time —
+    // shortened when waits complete fast (less game-thread stall), lengthened on repeated timeouts (fewer
+    // dropped frames); consecutive timeouts past kSlotWaitSaturationStrikes mean a genuinely saturated GPU,
+    // and the bound falls back to the fixed value above so the worst-case stall never exceeds the old convention.
+    static constexpr DWORD       kSlotWaitMinMilliseconds = 1;
+    static constexpr DWORD       kSlotWaitMaxMilliseconds = 16;
+    static constexpr unsigned    kSlotWaitSaturationStrikes = 3;
 
     PresentBackend() = default;
     ~PresentBackend() { ReleaseAll(); }
@@ -228,6 +240,9 @@ private:
     // texture (a R10G10B10A2 back buffer cannot be CopyResource'd into it); other modes keep the back-buffer
     // format and do a plain same-format full-frame copy.
     bool EnsureGameFrameTexture();
+    // 副本缓存是否仍可复用：纹理存在且尺寸、格式与本帧口径一致。
+    // Whether the cached copy is still reusable: the texture exists and its size and format match this frame's rule.
+    bool GameFrameCacheUsable(DXGI_FORMAT wantedFormat) const noexcept;
     // 释放副本纹理、视图与句柄
     // Release the copy texture, its view and the handles
     void ReleaseGameFrameTexture();
@@ -337,6 +352,11 @@ private:
     bool                        m_completionSignalPending = false;
     UINT64                      m_nextFenceValue = 0;
     std::size_t                 m_nextSlot = 0;
+    // 帧槽忙等自适应状态（含义见 kSlotWaitMinMilliseconds 注释）：近期实际需要等待时长的 EMA（毫秒）与连续超时计数。
+    // Frame-slot wait adaptation state (see the kSlotWaitMinMilliseconds comment): EMA of recently needed wait
+    // time in milliseconds and the consecutive-timeout counter.
+    double                      m_slotWaitNeededMsEma = 4.0;
+    unsigned                    m_slotWaitTimeoutStrikes = 0;
 
     // D3D11 资源
     // D3D11 resources
@@ -376,6 +396,19 @@ private:
     ID3D11RenderTargetView*   m_gameFrameRtv11 = nullptr;
     bool                      m_gameFrameDemand = false;
     bool                      m_copyGameFrame = false;
+    // 副本缓存与刷新节流：副本纹理跨帧保留，提交时刻只有“缓存无效或距上次成功拷贝超过刷新间隔”才真正
+    // 拷贝，其余提交直接复用上一份有效副本。帧生成（post-FG）下每帧有多次底层呈现、录制与提交分属两条
+    // 呈现流，逐提交拷贝会让底图在呈现路径间来回跳变、副本偶尔取不到时整层退化——肉眼就是闪烁。模组明确
+    // 不要求逐帧及时，按该间隔节流刷新即可停止闪烁并成倍降低整帧拷贝开销。
+    // Copy cache with throttled refresh: the copy texture persists across frames and a submit only re-copies
+    // when the cache is invalid or the refresh interval since the last successful capture has elapsed; every
+    // other submit reuses the last valid copy. Under frame generation (post-FG) each frame sees several
+    // underlying presents and recording/submission live on two present streams, so copying on every submit
+    // makes the backdrop jump between present paths and drop out whenever a copy is unavailable — visible
+    // flicker. The mod explicitly does not need per-frame timeliness, so throttling the refresh to this
+    // interval stops the flicker and cuts the full-frame copy cost by an order of magnitude.
+    static constexpr ULONGLONG kGameFrameRefreshIntervalMs = 250;
+    ULONGLONG                   m_gameFrameLastCaptureTick = 0;
     // 提交审计（回归测试读取）；与仅测试使用的录制失败注入。
     // The submit audit (read by the regression test) and the test-only record-failure injection.
     SubmitAudit               m_audit;

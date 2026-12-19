@@ -1047,6 +1047,14 @@ bool PresentBackend::EnsureGameFrameTexture() {
     return true;
 }
 
+// 副本缓存是否仍可复用：纹理存在且尺寸、格式与本帧口径一致。供提交时刻的“缓存 + 节流刷新”决策使用。
+// Whether the cached copy is still reusable: the texture exists and its size and format match this frame's
+// rule. Used by the submit-time "cache + throttled refresh" decision.
+bool PresentBackend::GameFrameCacheUsable(DXGI_FORMAT wantedFormat) const noexcept {
+    return m_gameFrameSource.Ready() && m_gameFrameSource.width == m_width &&
+           m_gameFrameSource.height == m_height && m_gameFrameSource.format == wantedFormat;
+}
+
 // 释放游戏画面副本的纹理、视图与句柄；本帧也不再拷贝
 // Release the game-frame copy texture, its view and the handles; this frame stops copying as well
 void PresentBackend::ReleaseGameFrameTexture() {
@@ -1059,6 +1067,7 @@ void PresentBackend::ReleaseGameFrameTexture() {
     m_gameFrameSource.height = 0;
     m_gameFrameSource.format = DXGI_FORMAT_UNKNOWN;
     m_copyGameFrame = false;
+    m_gameFrameLastCaptureTick = 0;
 }
 
 // 色彩空间可在不重建交换链时切换。按需保留两种目标格式的管线和图层，直到绑定释放。
@@ -1112,12 +1121,48 @@ bool PresentBackend::SubmitD3D12(IDXGISwapChain* swapChain, ID3D12CommandQueue* 
             if (m_slotFenceValues[oldest] == 0 || m_slotFenceValues[cand] < m_slotFenceValues[oldest])
                 oldest = cand;
         }
-        // 等待上限按毫秒计，游戏线程最多被占用这个上限，超时后仍然放弃本帧以保证不卡顿
-        // The wait is capped in milliseconds so the game thread is bounded; after the timeout this frame is still abandoned to avoid stalling
+        // 自适应等待上限：原固定 8ms 在等待实际只需 1–2ms 时白白占用游戏线程，而在 GPU 轻微积压、实际需要
+        // 稍多于 8ms 时又丢整帧叠加层。改为按近期“实际需要等待时长”的 EMA 推导上限（1.5 倍余量 +1ms），
+        // 夹在 [kSlotWaitMinMilliseconds, kSlotWaitMaxMilliseconds]；连续超时达到饱和阈值说明 GPU 真正积压，
+        // 上限回落到原固定值，最坏占用不超过原口径。成功等待后按真实耗时更新 EMA、清零连续超时计数。
+        // Adaptive wait bound: the original fixed 8ms both wasted game-thread time when the wait actually needed
+        // 1–2ms and dropped whole overlay frames when a slightly backlogged GPU needed just over 8ms. The bound
+        // is now derived from an EMA of recently *needed* wait time (1.5x headroom +1ms), clamped to
+        // [kSlotWaitMinMilliseconds, kSlotWaitMaxMilliseconds]; consecutive timeouts past the saturation
+        // threshold mean a genuinely backlogged GPU, and the bound falls back to the original fixed value so the
+        // worst-case stall never exceeds the old convention. Successful waits feed the actual duration into the
+        // EMA and reset the timeout streak.
+        DWORD waitMs = kSlotBusyWaitMilliseconds;
+        if (m_slotWaitTimeoutStrikes < kSlotWaitSaturationStrikes) {
+            const long adapted = std::lround(m_slotWaitNeededMsEma * 1.5 + 1.0);
+            waitMs = static_cast<DWORD>(std::clamp(adapted,
+                static_cast<long>(kSlotWaitMinMilliseconds), static_cast<long>(kSlotWaitMaxMilliseconds)));
+        }
         if (m_slotFenceValues[oldest] != 0 && m_fenceEvent) {
-            if (SUCCEEDED(m_fence->SetEventOnCompletion(m_slotFenceValues[oldest], m_fenceEvent)))
-                WaitForSingleObject(m_fenceEvent, kSlotBusyWaitMilliseconds);
-            if (m_fence->GetCompletedValue() >= m_slotFenceValues[oldest]) slot = oldest;
+            const bool armed = SUCCEEDED(m_fence->SetEventOnCompletion(m_slotFenceValues[oldest], m_fenceEvent));
+            LARGE_INTEGER waitStart{}, waitEnd{}, frequency{};
+            if (armed) {
+                QueryPerformanceFrequency(&frequency);
+                QueryPerformanceCounter(&waitStart);
+                WaitForSingleObject(m_fenceEvent, waitMs);
+                QueryPerformanceCounter(&waitEnd);
+            }
+            if (m_fence->GetCompletedValue() >= m_slotFenceValues[oldest]) {
+                slot = oldest;
+                m_slotWaitTimeoutStrikes = 0;
+                if (armed && frequency.QuadPart > 0) {
+                    const double waitedMs = static_cast<double>(waitEnd.QuadPart - waitStart.QuadPart) *
+                        1000.0 / static_cast<double>(frequency.QuadPart);
+                    m_slotWaitNeededMsEma += 0.25 * (waitedMs - m_slotWaitNeededMsEma);
+                }
+            } else if (armed) {
+                // 超时说明真实需求不低于本次上限：EMA 上爬（饱和后不再爬，避免无界拖长游戏线程占用）
+                // A timeout means the true need was at least this bound: walk the EMA up (but not once
+                // saturated, so the game-thread stall cannot grow without bound)
+                ++m_slotWaitTimeoutStrikes;
+                if (m_slotWaitTimeoutStrikes < kSlotWaitSaturationStrikes)
+                    m_slotWaitNeededMsEma += 0.25 * (static_cast<double>(waitMs) - m_slotWaitNeededMsEma);
+            }
         }
     }
     if (slot >= kFrameSlots) return false;
@@ -1185,9 +1230,34 @@ bool PresentBackend::SubmitD3D12(IDXGISwapChain* swapChain, ID3D12CommandQueue* 
     // wiping the demand, retained-batch submits), so the backdrop flickers in and out; deciding at submit
     // time pairs the copy strictly with its consumer (the layers in the same batch), same frame.
     // Matches the on-the-spot decision SubmitNativeHud already makes (~line 1704).
-    const bool capture = (m_copyGameFrame || nativeBatch.GameFrameRequested()) &&
-        EnsureGameFrameTexture() && m_gameFrameSource.d3d12 &&
-        m_gameFrameSource.format == wantedCopyFormat;
+    // 在提交时刻即时决策的基础上改为“缓存 + 节流刷新”：副本纹理跨帧保留，只有缓存无效（从未拷下、
+    // 或尺寸/格式变化）或距上次成功拷贝超过 kGameFrameRefreshIntervalMs 才真正拷贝，其余提交直接复用
+    // 上一份有效副本并照常把视图交给记录器。post-FG 下每帧有多次底层呈现，逐提交拷贝会让底图内容在
+    // 真实帧/插帧与两条呈现流之间来回跳变，副本偶尔取不到时整层还会退化——肉眼就是闪烁。模组明确不要求
+    // 逐帧及时，按 250ms 节流刷新即可停止闪烁，同时成倍降低整帧拷贝开销。
+    // On top of the submit-time decision, the copy now works as "cache + throttled refresh": the copy texture
+    // persists across frames and is only re-copied when the cache is invalid (never captured, or size/format
+    // changed) or the refresh interval since the last successful capture has elapsed; every other submit
+    // reuses the last valid copy and still hands its view to the recorder. Under post-FG each frame sees
+    // several underlying presents, so copying on every submit makes the backdrop jump between real/generated
+    // frames and the two present streams, and a temporarily unavailable copy degrades the whole layer —
+    // visible flicker. The mod explicitly does not need per-frame timeliness, so a 250 ms throttle stops the
+    // flicker and cuts the full-frame copy cost by an order of magnitude.
+    const bool wantsGameFrameCopy = m_copyGameFrame || nativeBatch.GameFrameRequested();
+    const ULONGLONG frameTick = GetTickCount64();
+    bool gameFrameCacheUsable = GameFrameCacheUsable(wantedCopyFormat);
+    const bool gameFrameRefreshDue = !gameFrameCacheUsable ||
+        (frameTick - m_gameFrameLastCaptureTick) >= kGameFrameRefreshIntervalMs;
+    bool capture = false;
+    if (wantsGameFrameCopy && gameFrameRefreshDue) {
+        capture = EnsureGameFrameTexture() && m_gameFrameSource.d3d12 &&
+            m_gameFrameSource.format == wantedCopyFormat;
+        if (capture) m_gameFrameLastCaptureTick = frameTick;
+        // 拷贝尝试可能重建了副本纹理（尺寸/格式变化时旧副本已释放）：之后重新评估缓存是否仍可复用。
+        // The capture attempt may have rebuilt the copy texture (the old copy is released on a size/format
+        // change); re-evaluate cache usability afterwards.
+        gameFrameCacheUsable = GameFrameCacheUsable(wantedCopyFormat);
+    }
     // 副本格式与后台缓冲不同（HDR PQ + R10G10B10A2）时不能 CopyResource，采集改用转换 pass。
     // When the copy format differs from the back buffer (HDR PQ + R10G10B10A2) CopyResource cannot be used;
     // the capture goes through the conversion pass instead.
@@ -1270,13 +1340,16 @@ bool PresentBackend::SubmitD3D12(IDXGISwapChain* swapChain, ID3D12CommandQueue* 
         list->ClearRenderTargetView(target, transparent, 0, nullptr);
     }
     const float white = mode == 1 ? m_sdrWhiteNits.load() : 0.f;
-    // 游戏帧底图视图：只有本帧确实拷下副本才交给记录器，声明 include_game_frame 的图层据此铺底；
+    // 游戏帧底图视图：本帧拷下副本、或缓存中仍有尺寸格式匹配的上一份副本时都交给记录器——命中缓存的
+    // 提交铺底内容与上次刷新完全一致，底图因此稳定不闪；缓存也不可用时才按既有降级口径不交视图。
     // 副本常驻 GENERIC_READ，记录器直接当拷贝源，状态跟踪不需要跨对象同步。
-    // Game-frame backdrop view: handed to the recorder only when the copy was really taken this frame, so
-    // layers declaring include_game_frame can seed from it; the copy rests in GENERIC_READ and the recorder
-    // uses it directly as a copy source, with no cross-object state sync.
+    // Game-frame backdrop view: handed to the recorder when this frame captured a copy OR the cache still
+    // holds a size/format-matching previous copy — submits hitting the cache seed identical content, so the
+    // backdrop stays stable; only when no usable copy exists at all does the layer take the existing degrade
+    // path. The copy rests in GENERIC_READ and the recorder uses it directly as a copy source, with no
+    // cross-object state sync.
     rendering::GameFrameView gameFrame;
-    if (capture) {
+    if (wantsGameFrameCopy && gameFrameCacheUsable) {
         gameFrame.d3d12 = m_gameFrameSource.d3d12;
         gameFrame.format = m_gameFrameSource.format;
         gameFrame.width = m_gameFrameSource.width;
@@ -1396,9 +1469,23 @@ bool PresentBackend::SubmitD3D11(IDXGISwapChain* swapChain, const rendering::Gpu
     // SubmitD3D12 comment), not solely from the demand cache declared one frame ahead on the recording
     // thread, so no copy is lost when recording and submission belong to two present streams under
     // frame generation.
-    const bool capture = (m_copyGameFrame || nativeBatch.GameFrameRequested()) &&
-        EnsureGameFrameTexture() && m_gameFrameTexture11 &&
-        m_gameFrameSource.format == wantedCopyFormat;
+    // 与 D3D12 同款“缓存 + 节流刷新”（见 SubmitD3D12 注释）：缓存有效且未到刷新间隔的提交复用上一份
+    // 副本并照常交视图，只在缓存无效或超过 kGameFrameRefreshIntervalMs 才真正拷贝。
+    // Same "cache + throttled refresh" as D3D12 (see the SubmitD3D12 comment): submits with a valid cache
+    // inside the refresh interval reuse the previous copy and still hand over its view; only an invalid cache
+    // or an elapsed kGameFrameRefreshIntervalMs triggers a real copy.
+    const bool wantsGameFrameCopy = m_copyGameFrame || nativeBatch.GameFrameRequested();
+    const ULONGLONG frameTick = GetTickCount64();
+    bool gameFrameCacheUsable = GameFrameCacheUsable(wantedCopyFormat);
+    const bool gameFrameRefreshDue = !gameFrameCacheUsable ||
+        (frameTick - m_gameFrameLastCaptureTick) >= kGameFrameRefreshIntervalMs;
+    bool capture = false;
+    if (wantsGameFrameCopy && gameFrameRefreshDue) {
+        capture = EnsureGameFrameTexture() && m_gameFrameTexture11 &&
+            m_gameFrameSource.format == wantedCopyFormat;
+        if (capture) m_gameFrameLastCaptureTick = frameTick;
+        gameFrameCacheUsable = GameFrameCacheUsable(wantedCopyFormat);
+    }
     const bool convertCapture = capture && wantedCopyFormat != m_format;
     if (hdrPq) {
         // 场景拷贝提前到 Record 之前：转换 pass 与最终合成都从场景纹理采样（原位置在 Record 之后）。
@@ -1446,10 +1533,12 @@ bool PresentBackend::SubmitD3D11(IDXGISwapChain* swapChain, const rendering::Gpu
         m_d3d11DrawCtx->ClearRenderTargetView(target, transparent);
     }
     const float white = mode == 1 ? m_sdrWhiteNits.load() : 0.f;
-    // 游戏帧底图视图：与 D3D12 同口径，本帧确实拷下副本才交给记录器。
-    // Game-frame backdrop view: same rule as D3D12, handed over only when the copy was really taken.
+    // 游戏帧底图视图：与 D3D12 同口径——本帧拷下副本或缓存仍可复用都交给记录器，只有完全没有可用
+    // 副本时才按既有降级口径不交视图。
+    // Game-frame backdrop view: same rule as D3D12 — handed over when this frame captured a copy or the
+    // cache is still reusable; only a completely unusable cache takes the existing degrade path.
     rendering::GameFrameView gameFrame;
-    if (capture) {
+    if (wantsGameFrameCopy && gameFrameCacheUsable && m_gameFrameTexture11) {
         gameFrame.d3d11 = m_gameFrameTexture11;
         gameFrame.format = m_gameFrameSource.format;
         gameFrame.width = m_gameFrameSource.width;
