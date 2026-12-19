@@ -1180,6 +1180,59 @@ private:
     bool layerFallback_used_flag_ = false;
 
 public:
+    // 仅含几何、文字、图片和椭圆裁剪的列表允许分批提交，裁剪作用域在批次边界恢复。
+    // Geometry, text and image lists with ellipse clips can submit in batches, replaying clips at each boundary.
+    // 超限列表分批时已接受的批次会保留；任一批次失败返回 false。
+    // For an oversized list, accepted batches remain visible and a rejected batch returns false.
+    bool FlushClipBatches(const CrimsonModMenuApiV1& api) {
+        if (commands_.size() <= CRIMSON_DRAW_MAX_COMMANDS) return Flush(api);
+        if (!CRIMSON_API_HAS(api, submit_draw_commands)) {
+            Clear();
+            return false;
+        }
+        unsigned depth = 0;
+        for (const auto& command : commands_) {
+            if (command.kind == CRIMSON_DRAW_STATE_CLIP_ELLIPSE) {
+                if (++depth <= CRIMSON_MAX_CLIP_DEPTH) continue;
+            } else if (command.kind == CRIMSON_DRAW_STATE_POP) {
+                if (depth) { --depth; continue; }
+            } else if (command.kind == CRIMSON_DRAW_TEXT_UTF8 || command.kind == CRIMSON_DRAW_TEXT_WIDE ||
+                       command.kind == CRIMSON_DRAW_BGRA || command.kind == CRIMSON_DRAW_IMAGE ||
+                       command.kind == CRIMSON_DRAW_PATH_FILL || command.kind == CRIMSON_DRAW_PATH_STROKE ||
+                       command.kind == CRIMSON_DRAW_FILL_RECT || command.kind == CRIMSON_DRAW_FILL_ROUNDED_RECT ||
+                       command.kind == CRIMSON_DRAW_FILL_ELLIPSE) {
+                continue;
+            }
+            Clear();
+            return false;
+        }
+        if (depth) {
+            Clear();
+            return false;
+        }
+
+        std::vector<CrimsonDrawCommand> clips;
+        std::vector<CrimsonDrawCommand> batch;
+        clips.reserve(CRIMSON_MAX_CLIP_DEPTH);
+        batch.reserve(CRIMSON_DRAW_MAX_COMMANDS);
+        CrimsonDrawCommand pop{};
+        pop.kind = CRIMSON_DRAW_STATE_POP;
+        bool accepted = true;
+        for (const auto& command : commands_) {
+            if (batch.size() == CRIMSON_DRAW_MAX_COMMANDS - CRIMSON_MAX_CLIP_DEPTH) {
+                batch.insert(batch.end(), clips.size(), pop);
+                accepted &= api.submit_draw_commands(batch.data(), static_cast<uint32_t>(batch.size())) != 0;
+                batch.assign(clips.begin(), clips.end());
+            }
+            batch.push_back(command);
+            if (command.kind == CRIMSON_DRAW_STATE_CLIP_ELLIPSE) clips.push_back(command);
+            else if (command.kind == CRIMSON_DRAW_STATE_POP) clips.pop_back();
+        }
+        accepted &= api.submit_draw_commands(batch.data(), static_cast<uint32_t>(batch.size())) != 0;
+        Clear();
+        return accepted;
+    }
+
     bool Flush(const CrimsonModMenuApiV1& api) {
         if (commands_.empty()) return true;
         // 状态与图层会跨命令保持；分块提交会让超限批次只画一部分或拆断作用域。

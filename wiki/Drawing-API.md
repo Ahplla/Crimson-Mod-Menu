@@ -296,6 +296,8 @@ Every one of those curve helpers flattens into line commands before submission, 
 
 Submit a continuous route as one stroke to preserve its joins and opacity. The current host accepts up to 65,536 points per stroke command. Fill commands and the path builder retain their 1,024 point limit. Earlier hosts can reject a stroke above 1,024 points.
 
+The latest C++ SDK also offers FlushClipBatches for large lists of filled navigation shapes, text, images and paths with ellipse clips. It synthesizes balanced clip scopes at the submission boundaries. Each batch is accepted independently, and the call returns false if any batch is rejected. Use Flush for an atomic submission or when recording other states, effects or render targets.
+
 <!-- sdk-tabs:start -->
 
 #### Latest C++ SDK (Recommended)
