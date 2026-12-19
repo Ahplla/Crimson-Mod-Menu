@@ -396,19 +396,17 @@ private:
     ID3D11RenderTargetView*   m_gameFrameRtv11 = nullptr;
     bool                      m_gameFrameDemand = false;
     bool                      m_copyGameFrame = false;
-    // 副本缓存与刷新节流：副本纹理跨帧保留，提交时刻只有“缓存无效或距上次成功拷贝超过刷新间隔”才真正
-    // 拷贝，其余提交直接复用上一份有效副本。帧生成（post-FG）下每帧有多次底层呈现、录制与提交分属两条
-    // 呈现流，逐提交拷贝会让底图在呈现路径间来回跳变、副本偶尔取不到时整层退化——肉眼就是闪烁。模组明确
-    // 不要求逐帧及时，按该间隔节流刷新即可停止闪烁并成倍降低整帧拷贝开销。
-    // Copy cache with throttled refresh: the copy texture persists across frames and a submit only re-copies
-    // when the cache is invalid or the refresh interval since the last successful capture has elapsed; every
-    // other submit reuses the last valid copy. Under frame generation (post-FG) each frame sees several
-    // underlying presents and recording/submission live on two present streams, so copying on every submit
-    // makes the backdrop jump between present paths and drop out whenever a copy is unavailable — visible
-    // flicker. The mod explicitly does not need per-frame timeliness, so throttling the refresh to this
-    // interval stops the flicker and cuts the full-frame copy cost by an order of magnitude.
-    static constexpr ULONGLONG kGameFrameRefreshIntervalMs = 250;
-    ULONGLONG                   m_gameFrameLastCaptureTick = 0;
+    // 副本去重与代际：拷贝按“每记录帧一次”执行——提交的批次指针或序列号变化（新的一帧录制完成）才真正
+    // 拷贝，同一批次的多次提交（帧生成下真实帧与插帧共用批次）复用同一份副本；拷贝失败保留上一份有效
+    // 副本。代际计数每次成功拷贝递增、单调不减，供渲染器的底图模糊缓存判断内容是否更新。
+    // Copy dedupe and generation: the copy runs once per recorded frame — a changed batch pointer or serial
+    // (a new frame finished recording) triggers a real copy, while repeated submissions of the same batch
+    // (real and generated frames share one batch under frame generation) reuse the same copy; a failed copy
+    // keeps the last valid copy. The generation counter increments on every successful capture, monotonically,
+    // and lets the renderer's backdrop blur cache tell whether the content actually changed.
+    const rendering::GpuDrawBatch* m_gameFrameCapturedBatch = nullptr;
+    std::uint64_t               m_gameFrameCapturedSerial = 0;
+    std::uint64_t               m_gameFrameCaptureTick = 0;
     // 提交审计（回归测试读取）；与仅测试使用的录制失败注入。
     // The submit audit (read by the regression test) and the test-only record-failure injection.
     SubmitAudit               m_audit;

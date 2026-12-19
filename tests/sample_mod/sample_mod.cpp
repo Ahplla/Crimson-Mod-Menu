@@ -2076,18 +2076,21 @@ void SampleFilterDemoRender(const char*, const CrimsonOverlayRenderContext* ctx,
     // 批次 4：游戏帧底图模糊（本演示的重点）。include_game_frame=1 让 Present 后端在绘制前把
     // 本帧游戏画面整帧拷进宿主纹理、渲染时铺进层目标，模糊滤镜因此连真实的游戏屏幕一起处理——
     // 面板背后是货真价实的游戏画面模糊，不是模拟效果。独立提交并检查返回值：非 Present 后端
-    // 会整批拒绝（返回 0），这里只记录一次错误，不影响其它演示批次。宿主对副本做了缓存 + 节流刷新
-    // （约 250ms 刷新一次，其余帧复用上一份有效副本），底图不要求逐帧及时、因此稳定不闪；首帧在首次
-    // 拷贝完成前可能还没有底图；HDR PQ 下副本格式与层目标不一致时宿主按既有口径降级并记录日志。
+    // 会整批拒绝（返回 0），这里只记录一次错误，不影响其它演示批次。宿主对副本按“每记录帧一次”去重
+    // 拷贝（帧生成下多次提交复用同一份副本，失败时保底用上一份），底图随应用帧刷新不闪；模糊重算按
+    // 约 250ms 节流并缓存输出（见宿主 kBackdropBlurRecomputeIntervalMs），模糊不要求逐帧及时；首帧在
+    // 首次拷贝完成前可能还没有底图；HDR PQ 下副本格式与层目标不一致时宿主按既有口径降级并记录日志。
     // Batch 4: game-frame backdrop blur (the point of this demo). include_game_frame=1 makes the
     // Present backend copy the whole game frame into a host texture before drawing and seed it
     // into the layer target, so the blur filter processes the real game screen behind the panel -
     // not a simulated effect. Submitted and checked separately: non-Present backends refuse the
-    // whole batch (returns 0), which is logged once here without affecting the other batches. The host caches
-    // the copy and refreshes it on a throttled interval (~250 ms, reusing the last valid copy on the remaining
-    // frames), so the backdrop does not need per-frame timeliness and stays stable; the first frame may lack
-    // the backdrop until the first capture completes; under HDR PQ a format mismatch makes the host degrade
-    // the layer with a logged line.
+    // whole batch (returns 0), which is logged once here without affecting the other batches. The host dedupes
+    // the copy to once per recorded frame (repeated submissions under frame generation reuse the same copy,
+    // and a failed copy falls back to the last valid one), so the backdrop refreshes with the app frame rate
+    // without flicker; blur recomputation is throttled to ~250ms with the output cached (see the host's
+    // kBackdropBlurRecomputeIntervalMs), since the blur does not need to be per-frame timely; the first frame
+    // may lack the backdrop until the first capture completes; under HDR PQ a format mismatch makes the host
+    // degrade the layer with a logged line.
     {
         const auto cells = panel(0, 1);
         const crimson::Point a = cells.first, b = cells.second;
@@ -2105,25 +2108,24 @@ void SampleFilterDemoRender(const char*, const CrimsonOverlayRenderContext* ctx,
         commands.push_back(layer.begin);
         crimson::Paint frost;
         frost.color = CrimsonColorRGBA{255, 255, 255, 30};
-        // 磨砂层填满整个层范围且取直角：合成四边形由此被不透明内容完全覆盖；圆角会在四角漏出方块状的
-        // 底图尖角（合成 quad 是直角），边框另行绘制（见下），这里不需要圆角。
-        // The frost fills the whole layer bounds with square corners, so the composite quad is fully covered
-        // by opaque content; rounded corners would let square backdrop corners poke out at the four corners
-        // (the composite quad is rectangular). The border is drawn separately below, so no rounding is needed.
-        content.Rect(contentA, contentB, frost, 0.0f);
+        // 磨砂层向图层范围外扩 24px 再绘制。可分离模糊在合成四边形边缘的采样会混入图层范围外的像素：
+        // 磨砂层恰好等于图层范围时，边缘像素的采样只有一半落在磨砂层内、四角只有四分之一——磨砂（白色
+        // 叠加）在四角衰减最多，四角因此比内部暗，就是“四角暗色”。外扩后四边形内每个像素的采样
+        // 全部落在磨砂层内，磨砂浓度全面板均匀，边缘与四角干净。图层内容不会被裁剪到图层范围（合成只
+        // 采样范围以内），范围外的磨砂不会显示出来。24px 覆盖质量旋钮最大的采样跨度（16px）加余量。
+        // The frost is drawn 24px beyond the layer bounds. The separable blur mixes in pixels from outside
+        // the layer bounds at the composite quad's edges: with the frost exactly equal to the bounds, edge
+        // pixels get only half their taps inside the frost and corners only a quarter — the white frost
+        // overlay attenuates most at the corners, making them darker than the interior ("dark corners").
+        // With the bleed, every tap of every composited pixel lands inside the frost, so the frost density
+        // is uniform across the whole panel and edges/corners are clean. Layer content is not clipped to
+        // the layer bounds (the composite only samples inside them), so the bleed outside never shows.
+        // 24px covers the maximum tap reach of the quality knob (16px) plus margin.
+        constexpr float kFrostBleed = 24.0f;
+        content.Rect({contentA.x - kFrostBleed, contentA.y - kFrostBleed},
+                     {contentB.x + kFrostBleed, contentB.y + kFrostBleed}, frost, 0.0f);
         AppendRecorded(commands, content);
         commands.push_back(layer.end);
-        // 边框移到图层之外、作为普通命令压在模糊结果之上：留在图层内会被 14px 模糊摊成一圈宽光晕，
-        // 就是“模糊边缘的丑边框”；移到外面后边框始终清晰，也不再受底图副本可用与否影响。
-        // The border moves outside the layer, drawn as a plain command on top of the blur result: inside the
-        // layer the 14 px blur smears it into a wide halo — the ugly "border at the blur edge"; outside it
-        // stays crisp and no longer depends on backdrop-copy availability.
-        crimson::DrawList border;
-        crimson::Paint edge;
-        edge.color = CrimsonColorRGBA{255, 255, 255, 110};
-        edge.stroke = 1.5f;
-        border.Rect(contentA, contentB, edge, 0.0f);
-        AppendRecorded(commands, border);
         ReportDemoSubmit(g_demoReport.gameFrame,
                          g_client.Submit(commands.data(), static_cast<uint32_t>(commands.size())),
                          "game-frame backdrop blur");

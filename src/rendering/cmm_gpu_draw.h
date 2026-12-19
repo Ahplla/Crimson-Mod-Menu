@@ -201,6 +201,12 @@ public:
     };
 
     void Begin(NativeFont* font);
+    // 批次序列号：每次 Begin 递增。Present 后端据此把游戏帧副本的拷贝按“每记录一帧拷一次”去重，
+    // 而不是每次提交都拷（帧生成下同一批次会被提交多次）。
+    // Batch serial: incremented on every Begin. The Present backend uses it to dedupe the game-frame copy
+    // to once per recorded frame instead of once per submission (under frame generation the same batch is
+    // submitted several times).
+    std::uint64_t Serial() const noexcept { return serial_; }
     bool Append(const CrimsonDrawCommand* commands, std::uint32_t count);
     bool AppendSubmission(const CrimsonDrawCommand* commands, std::uint32_t count);
     // 当前绘制参数的混合模式：此后发射的每个实例都把它写进 params[3]，直到再次改变。
@@ -583,6 +589,7 @@ private:
     unsigned imageX_ = 0, imageY_ = AtlasHeight, imageRowHeight_ = 0;
     unsigned glyphRows_ = 0;
     std::uint64_t glyphRevision_ = 0;
+    std::uint64_t serial_ = 0;
     // 字形图集代际：SetFont 与 Begin 的缓存清空路径换取全局唯一新值（NextGlyphGeneration），见 GlyphGeneration()。
     // Glyph atlas generation: the SetFont and Begin cache-clear paths take a fresh globally unique value
     // (NextGlyphGeneration), see GlyphGeneration().
@@ -704,7 +711,28 @@ struct GameFrameView {
     DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
     unsigned width = 0;
     unsigned height = 0;
+    // 副本代际：每次真正拷下新副本递增；命中缓存复用旧副本时保持不变。底图模糊缓存据此判断内容是否更新。
+    // Copy generation: incremented on every real capture; unchanged when a submit reuses the cached copy.
+    // The backdrop blur cache uses it to tell whether the backdrop content actually changed.
+    std::uint64_t tick = 0;
     bool Ready() const noexcept { return d3d11 != nullptr || d3d12 != nullptr; }
+};
+
+// 游戏帧底图模糊的输出缓存。副本现在按“每记录帧一次”刷新（见 GpuDrawBatch::Serial），但模糊结果不要求
+// 逐帧重算：重算按 kBackdropBlurRecomputeIntervalMs 节流，其余提交直接复用缓存的模糊输出——模组明确
+// 不要求模糊逐帧及时。缓存按图层范围匹配，内容哈希覆盖图层参数、滤镜链与内容实例，任何变化立即重算。
+// Backdrop blur output cache. The copy now refreshes once per recorded frame (see GpuDrawBatch::Serial),
+// but the blur result does not need per-frame recomputation: recomputation is throttled to
+// kBackdropBlurRecomputeIntervalMs and every other submit reuses the cached blur output — the mod explicitly
+// does not need the blur per-frame timely. Entries match by layer bounds; the content hash covers layer
+// params, the filter chain and the content instances, and any change recomputes immediately.
+static constexpr ULONGLONG kBackdropBlurRecomputeIntervalMs = 250;
+struct BackdropBlurCacheKey {
+    float left = 0.f, top = 0.f, right = 0.f, bottom = 0.f;  // 匹配键：图层范围 / match key: layer bounds
+    std::uint64_t contentHash = 0;
+    std::uint64_t copyTick = 0;                               // 上次重算时的副本代际
+    ULONGLONG lastRecomputeMs = 0;
+    bool valid = false;
 };
 
 // D3D11 共享相同的三角形、图集与着色器。调用方拥有独立的上下文状态。
@@ -810,6 +838,21 @@ private:
     // 每层两张滤镜暂存表面。
     // Two filter scratch surfaces per layer.
     std::vector<LayerTarget> filterTargets_[2];
+    // 底图模糊输出缓存（含义见 BackdropBlurCacheKey）：按图层范围匹配，纹理只存图层范围大小的最终
+    // 滤镜输出；跨帧、跨提交复用，重算节流见 kBackdropBlurRecomputeIntervalMs。
+    // Backdrop blur output cache (see BackdropBlurCacheKey): matched by layer bounds, the texture holds only
+    // the bounds-sized final filter output; reused across frames and submits, recomputation throttled by
+    // kBackdropBlurRecomputeIntervalMs.
+    struct BackdropBlurCacheEntry {
+        BackdropBlurCacheKey key;
+        Microsoft::WRL::ComPtr<ID3D11Texture2D> texture;
+        unsigned width = 0;
+        unsigned height = 0;
+        DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+    };
+    std::vector<BackdropBlurCacheEntry> backdropBlurCache_;
+    bool EnsureBackdropBlurCacheTexture(BackdropBlurCacheEntry& entry, unsigned width, unsigned height,
+                                        DXGI_FORMAT format);
     Microsoft::WRL::ComPtr<ID3D11VertexShader> filterVs_;
     Microsoft::WRL::ComPtr<ID3D11PixelShader> filterPs_;
     Microsoft::WRL::ComPtr<ID3D11Buffer> filterConstants_;
@@ -1007,6 +1050,28 @@ private:
     std::vector<GpuDrawBatch::Instance> geometryScratch_;
     std::vector<unsigned> compositeScratch_;
     std::vector<bool> regionSkippedScratch_;
+    // 底图模糊输出缓存（含义见 GpuDraw11 同名成员与 BackdropBlurCacheKey）：所有帧槽共享，纹理只存
+    // 图层范围大小的最终滤镜输出；state 跟踪记录期迁移，静止在 COPY_SOURCE。
+    // Backdrop blur output cache (same meaning as the GpuDraw11 member and BackdropBlurCacheKey): shared by
+    // all frame slots, the texture holds only the bounds-sized final filter output; state tracks recorded
+    // transitions and rests at COPY_SOURCE.
+    struct BackdropBlurCacheEntry {
+        BackdropBlurCacheKey key;
+        Microsoft::WRL::ComPtr<ID3D12Resource> texture;
+        D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_COPY_SOURCE;
+        unsigned width = 0;
+        unsigned height = 0;
+        DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+    };
+    std::vector<BackdropBlurCacheEntry> backdropBlurCache_;
+    bool EnsureBackdropBlurCacheTexture(BackdropBlurCacheEntry& entry, unsigned width, unsigned height,
+                                        DXGI_FORMAT format);
+    // 退役的旧缓存纹理：D3D12 不替应用保活在飞命令列表引用的资源，重建/淘汰时旧纹理退役保留而不是立即
+    // 释放；缓存纹理只有图层范围大小，内存可忽略，随渲染器重建一并释放。
+    // Retired old cache textures: D3D12 does not keep resources referenced by in-flight command lists alive
+    // for the app, so on rebuild/eviction the old texture is retired rather than released immediately; cache
+    // textures are only bounds-sized, so the memory is negligible, and they are released with the renderer.
+    std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> retiredBackdropBlurTextures_;
 };
 
 }
