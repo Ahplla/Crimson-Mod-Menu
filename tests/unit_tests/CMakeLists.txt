@@ -57,6 +57,7 @@ add_executable(cmm_unit_tests
     test_layer_filter_pixels.cpp
     test_path_draw.cpp
     test_public_page_route.cpp
+    test_cr_text_route.cpp
     test_api_gfx_parity.cpp
     test_diagnostics.cpp
     test_thread_dump.cpp

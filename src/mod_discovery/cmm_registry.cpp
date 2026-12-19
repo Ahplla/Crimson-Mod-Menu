@@ -2895,21 +2895,40 @@ bool ModRegistry::HasPresentLayers() const {
 }
 
 void ModRegistry::RenderPresentLayers(const CrimsonPresentFrame& frame) {
-    std::vector<RegisteredOverlayLayer> layers;
+    // 快照缓存（成员含义见头文件）：原实现每帧在锁内全量拷贝图层向量、锁外稳定排序，Present 每帧调用一次。
+    // 改为按 m_revision 缓存已排序快照——图层表与模组启停的任何变更都会递增 m_revision，修订未变时每帧仅
+    // 一次锁内 shared_ptr 拷贝；回调始终在锁外基于快照执行（回调可能回入注册表），与原实现一致。
+    // Snapshot cache (member semantics in the header): the original code fully copied the layer vector under
+    // the lock and stable-sorted it outside on every present. Now the sorted snapshot is cached by m_revision —
+    // every layer-table and mod-enable change bumps m_revision, so an unchanged revision costs one under-lock
+    // shared_ptr copy per frame; callbacks still run outside the lock off the snapshot (they may re-enter the
+    // registry), exactly as before.
+    std::shared_ptr<const std::vector<PresentLayerSnapshotEntry>> snapshot;
     {
         std::lock_guard lock(m_mutex);
-        for (const auto& layer : m_overlay_layers) {
-            if (layer.present && (frame.before_resize || (layer.enabled && !ModDisabledLocked(layer.mod_id))))
-                layers.push_back(layer);
+        if (!m_presentLayersSnapshot || m_presentLayersSnapshotRevision != m_revision) {
+            auto rebuilt = std::make_shared<std::vector<PresentLayerSnapshotEntry>>();
+            rebuilt->reserve(m_overlay_layers.size());
+            for (const auto& layer : m_overlay_layers)
+                rebuilt->push_back({layer, ModDisabledLocked(layer.mod_id)});
+            std::stable_sort(rebuilt->begin(), rebuilt->end(), [](const auto& a, const auto& b) {
+                return a.layer.z_order < b.layer.z_order;
+            });
+            m_presentLayersSnapshot = std::move(rebuilt);
+            m_presentLayersSnapshotRevision = m_revision;
         }
+        snapshot = m_presentLayersSnapshot;
     }
-    std::stable_sort(layers.begin(), layers.end(), [](const auto& a, const auto& b) {
-        return a.z_order < b.z_order;
-    });
     LARGE_INTEGER frequency{};
-    const bool measure = !layers.empty() && !frame.before_resize && Diagnostics::Instance().Enabled() &&
+    const bool measure = !snapshot->empty() && !frame.before_resize && Diagnostics::Instance().Enabled() &&
                          QueryPerformanceFrequency(&frequency) != 0 && frequency.QuadPart > 0;
-    for (const auto& l : layers) {
+    for (const auto& entry : *snapshot) {
+        const auto& l = entry.layer;
+        // 与原实现同一口径过滤：无 present 回调的层不参与；before_resize 帧忽略启用与禁用状态
+        // Same filtering convention as the original: layers without a present callback never participate;
+        // before_resize frames ignore enabled/disabled state
+        if (!l.present) continue;
+        if (!frame.before_resize && (!l.enabled || entry.mod_disabled)) continue;
         if (l.callbackActive && !l.callbackActive->load(std::memory_order_acquire)) continue;
         LARGE_INTEGER start{}, end{};
         const bool timed = measure && QueryPerformanceCounter(&start);

@@ -3214,6 +3214,7 @@ int TestTextLayout();
 int TestGfxSurface();
 int TestPathDraw();
 int TestPublicPageRoute();
+int TestCrTextRoute();
 int TestApiGfxParity();
 int TestHeadlessRender();
 int TestGpuLayerPixels();
@@ -3336,6 +3337,7 @@ int main(int argc, char** argv) {
     // 只跑公共命令路径的页面验证，先于整条链执行
     // Run only the public route page verification before the long chain
     if (std::getenv("CMM_TEST_PUBLIC_ROUTE_ONLY")) return RunPreparedTest(TestPublicPageRoute);
+    if (std::getenv("CMM_TEST_CR_TEXT_ONLY")) return RunPreparedTest(TestCrTextRoute);
     if (std::getenv("CMM_TEST_THREAD_DUMP_ONLY")) return TestThreadDump();
     if (std::getenv("CMM_TEST_NATIVE_COMPOSITION_ONLY")) return TestNativeComposition();
     if (std::getenv("CMM_TEST_PRESENT_ONLY")) {
@@ -3462,6 +3464,7 @@ int main(int argc, char** argv) {
     CMM_RUN(RunPreparedTest(TestControlRefinements) != 0);
     CMM_RUN(RunPreparedTest(TestChartControl) != 0);
     CMM_RUN(RunPreparedTest(TestPublicPageRoute) != 0);
+    CMM_RUN(RunPreparedTest(TestCrTextRoute) != 0);
     CMM_RUN(RunPreparedTest(TestDiagnostics) != 0);
     CMM_RUN(TestThreadDump() != 0);
     CMM_RUN(TestSupportPackage() != 0);

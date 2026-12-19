@@ -1420,13 +1420,9 @@ bool GpuDrawBatch::AddLayoutShadow(const TextLayout& layout, const FontStack* fa
     std::uint32_t scaleBits = 0;
     static_assert(sizeof(scaleBits) == sizeof(scale));
     std::memcpy(&scaleBits, &scale, sizeof(scaleBits));
-    struct PlacedShadowGlyph {
-        const CachedGlyph* cached;
-        std::uint64_t faceId;
-        std::uint32_t index;
-        int x, y;
-    };
-    std::vector<PlacedShadowGlyph> placed;
+    // 放置结果写入成员暂存，容量跨帧保留（结构与暂存含义见头文件）
+    // Placed results go to member scratch, capacity retained across frames (struct and scratch semantics in the header)
+    auto& placed = shadowPlacedScratch_;
     // 该行回退 d620203 的逐字形阴影发射（行位图装不进图集、超过像素上限或滤波失败时）。
     // Per-glyph fallback for one line (line bitmap does not fit the atlas, exceeds the pixel cap,
     // or filtering fails) — the d620203 behavior, so no text is lost.
@@ -1517,7 +1513,10 @@ bool GpuDrawBatch::AddLayoutShadow(const TextLayout& layout, const FontStack* fa
             // Compose the line coverage: read the native glyph coverage back from its atlas copy and
             // accumulate source-over (identical to the old D2D bitmap's per-glyph drawing where AA
             // fringes overlap; a plain sum where they do not).
-            std::vector<float> accum(static_cast<std::size_t>(width) * height, 0.0f);
+            // 合成暂存：assign 仅在容量不足时分配，容量跨帧保留
+            // Composition scratch: assign only allocates when capacity is insufficient; capacity retained across frames
+            auto& accum = shadowAccumScratch_;
+            accum.assign(static_cast<std::size_t>(width) * height, 0.0f);
             for (const auto& p : placed) {
                 const Region& glyphRegion = p.cached->region;
                 const int dx = p.x - left, dy = p.y - top;
@@ -1531,14 +1530,15 @@ bool GpuDrawBatch::AddLayoutShadow(const TextLayout& layout, const FontStack* fa
                     }
                 }
             }
-            std::vector<std::uint8_t> coverage(accum.size());
+            auto& coverage = shadowCoverageScratch_;
+            coverage.resize(accum.size());
             for (std::size_t i = 0; i < accum.size(); ++i)
                 coverage[i] = static_cast<std::uint8_t>(std::clamp(std::lround(accum[i] * 255.0f), 0L, 255L));
             // 整行只模糊一次：相邻字形阴影的重叠在此相加并统一钳制到 255，与旧整段位图逐像素一致。
             // Blur exactly once for the whole line: overlaps of adjacent glyph shadows sum here and are
             // clamped to 255 together, pixel-for-pixel like the old whole-string bitmap.
-            std::vector<std::uint8_t> filtered;
-            if (!cmm::ui::FilterGameTextShadowCoverage(coverage, width, height, scale, scale, filtered)) {
+            auto& filtered = shadowFilteredScratch_;
+            if (!cmm::ui::FilterGameTextShadowCoverage(coverage, width, height, scale, scale, filtered, &shadowFilterScratch_)) {
                 if (!emitGlyphFallback(line, baseline)) return false;
                 continue;
             }
@@ -1548,6 +1548,9 @@ bool GpuDrawBatch::AddLayoutShadow(const TextLayout& layout, const FontStack* fa
             }
             GlyphMask mask{width, height, 0, 0, std::move(filtered)};
             PutGlyph(region, mask);
+            // PutGlyph 只读 mask：把位图缓冲移交还暂存，容量跨帧保留
+            // PutGlyph only reads mask: hand the bitmap buffer back to the scratch so capacity is retained
+            filtered = std::move(mask.coverage);
             CachedShadowLine entry{region, clock, static_cast<std::size_t>(width) * height * 4};
             while (!shadowLines_.empty() &&
                    (shadowLines_.size() >= kShadowLineMaxEntries || shadowLineBytes_ + entry.bytes > kShadowLineMaxBytes)) {

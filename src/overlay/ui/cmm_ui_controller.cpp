@@ -1918,7 +1918,13 @@ void UiController::ProcessTextEditInput(const ViewportMetrics& vp, const std::ve
 
     auto& scroll = m_model.EditScroll();
     if (mouse.leftReleased || !mouse.leftDown) scroll.dragging = false;
-    if (mouse.leftClicked && PointInRect(mouse.x, mouse.y, AsGfxRect(scroll.track))) {
+    // 只命中实际绘制出来的滚动条：仅多行文本框绘制纵向滑块，单行输入框没有横向滚动条，
+    // 其轨道几何虽仍由 UpdateBar 计算（位于输入框下方），但不得响应点击，否则会出现不可见的拖动热区。
+    // Only hit-test the scrollbar that is actually drawn: only multiline fields draw the vertical thumb.
+    // Single-line fields have no horizontal scrollbar; although UpdateBar still computes its track geometry
+    // (below the input box), it must not respond to clicks, or an invisible drag hotzone would remain.
+    const bool scrollBarVisible = scroll.vertical && scroll.maxY > 0.0f;
+    if (mouse.leftClicked && scrollBarVisible && PointInRect(mouse.x, mouse.y, AsGfxRect(scroll.track))) {
         const float position = scroll.vertical ? mouse.y : mouse.x;
         const bool onThumb = PointInRect(mouse.x, mouse.y, AsGfxRect(scroll.thumb));
         scroll.dragOffset = onThumb ? position - (scroll.vertical ? scroll.thumb.top : scroll.thumb.left)
@@ -1927,7 +1933,7 @@ void UiController::ProcessTextEditInput(const ViewportMetrics& vp, const std::ve
         scroll.Drag(position);
         return;
     }
-    if (scroll.dragging) { scroll.Drag(scroll.vertical ? mouse.y : mouse.x); return; }
+    if (scroll.dragging && scrollBarVisible) { scroll.Drag(scroll.vertical ? mouse.y : mouse.x); return; }
     if (mouse.wheelDelta != 0 && PointInRect(mouse.x, mouse.y, AsGfxRect(scroll.viewport))) {
         UINT lines = 3;
         SystemParametersInfoW(SPI_GETWHEELSCROLLLINES, 0, &lines, 0);

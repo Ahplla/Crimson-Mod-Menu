@@ -455,13 +455,24 @@ void DrawUnifiedTextField(const RenderContext& ctx,
     scroll.vertical = multiline;
 
     float caretX = textRect.left;
-    float caretTop = textRect.top;
     float caretH = editFmt->GetFontSize();
+    // 排版不可用时的回退光标：单行框内垂直居中，与布局派生（段落居中）的光标口径一致。
+    // Fallback caret when the layout is unavailable: vertically centered in single-line fields,
+    // matching the paragraph-centered layout-derived caret.
+    float caretTop = multiline ? textRect.top + 2.0f
+                               : textRect.top + std::max(0.0f, ((textRect.bottom - textRect.top) - caretH) * 0.5f);
     float scrollY = 0.0f;
     const auto transform = ctx.dc->GetTransform();
     const auto snapPixelCenter = [](float value, float scale, float offset, float bias = 0.0f) {
         if (!(scale > 0.0f)) return value;
         return (std::floor(value * scale + offset + bias) + 0.5f - offset) / scale;
+    };
+    // 吸附到最近的设备像素边界，与字形发射的 floor(v+0.5) 同口径；用于选区矩形边缘、下划线端点与光标上下端。
+    // Snap to the nearest device-pixel boundary, the same convention as the glyph emit floor(v+0.5);
+    // used for selection rect edges, underline endpoints and the caret's top/bottom ends.
+    const auto snapPixelEdge = [](float value, float scale, float offset) {
+        if (!(scale > 0.0f)) return value;
+        return (std::floor(value * scale + offset + 0.5f) - offset) / scale;
     };
 
     if (layout) {
@@ -511,8 +522,14 @@ void DrawUnifiedTextField(const RenderContext& ctx,
             if (layout->HitTestRange(u0, u1 - u0, hits)) {
                 const float originX = textRect.left - scroll.x, originY = textRect.top - scrollY;
                 for (const auto& hit : hits) {
-                    ctx.dc->FillRectangle(gfx::MakeRect(hit.left + originX, hit.top + originY,
-                                                        hit.right + originX, hit.bottom + originY),
+                    // 选区四边吸附到设备像素边界，与字形同口径，scale≠1 时不再相对字形错位发虚。
+                    // Snap all four selection edges to device-pixel boundaries, same convention as the glyphs,
+                    // so they no longer sit at fractional device positions relative to the text at scale≠1.
+                    const float left = snapPixelEdge(hit.left + originX, transform.m11, transform.dx);
+                    const float top = snapPixelEdge(hit.top + originY, transform.m22, transform.dy);
+                    const float right = snapPixelEdge(hit.right + originX, transform.m11, transform.dx);
+                    const float bottom = snapPixelEdge(hit.bottom + originY, transform.m22, transform.dy);
+                    ctx.dc->FillRectangle(gfx::MakeRect(left, top, right, bottom),
                                           ctx.editStyle ? colorBrush(ctx.editStyle->selection_color) : ctx.theme->EditSelection());
                 }
             }
@@ -537,14 +554,34 @@ void DrawUnifiedTextField(const RenderContext& ctx,
                 const float originX = textRect.left - scroll.x, originY = textRect.top - scrollY;
                 for (const auto& hit : hits) {
                     const float uy = snapPixelCenter(hit.bottom + originY, transform.m22, transform.dy, -1.0f);
-                    ctx.dc->DrawLine(gfx::MakePoint(hit.left + originX, uy), gfx::MakePoint(hit.right + originX, uy), ctx.theme->Gold(), 1.2f);
+                    // 下划线两端同样吸附到设备像素边界，与字形簇对齐。
+                    // Snap both underline endpoints to device-pixel boundaries as well, aligning with the glyph clusters.
+                    const float ux0 = snapPixelEdge(hit.left + originX, transform.m11, transform.dx);
+                    const float ux1 = snapPixelEdge(hit.right + originX, transform.m11, transform.dx);
+                    ctx.dc->DrawLine(gfx::MakePoint(ux0, uy), gfx::MakePoint(ux1, uy), ctx.theme->Gold(), 1.2f);
                 }
             }
         }
         layout->Release();
+    } else {
+        // 排版失败时清空滚动范围与轨道滑块几何，避免函数尾部按上一帧（或其他输入框）的旧状态绘制出残留滚动条。
+        // On layout failure clear the scroll range and the track/thumb geometry so the function tail cannot
+        // draw a stale scrollbar left over from the previous frame (or another text field sharing this state).
+        scroll.maxX = 0.0f;
+        scroll.maxY = 0.0f;
+        scroll.track = {};
+        scroll.thumb = {};
+        if (outContentH) *outContentH = 0.0f;
+        if (outMaxScroll) *outMaxScroll = 0.0f;
     }
 
-    const float visualCaretTop = caretTop - scrollY;
+    // 光标上下端吸附到设备像素边界（X 端已吸附到像素中心），scale≠1 时不再相对字形错位发虚。
+    // Snap the caret's top/bottom ends to device-pixel boundaries (X already snaps to a pixel center),
+    // so at scale≠1 the caret no longer lands on fractional device positions relative to the glyphs.
+    const float visualCaretTop = snapPixelEdge(caretTop - scrollY, transform.m22, transform.dy);
+    float visualCaretBottom = snapPixelEdge(caretTop - scrollY + caretH, transform.m22, transform.dy);
+    if (!(visualCaretBottom > visualCaretTop))
+        visualCaretBottom = visualCaretTop + (transform.m22 > 0.0f ? 1.0f / transform.m22 : 1.0f);
     // [GameCSS] cdcommon.css:95 .builtin_text_caret：光标和候选窗使用同一个设备像素锚点。
     // [GameCSS] cdcommon.css:95 .builtin_text_caret: use the same device-pixel anchor for the caret and candidate window.
     const float visualCaretX = snapPixelCenter(std::clamp(caretX, textRect.left, std::max(textRect.left, textRect.right - 2.0f)),
@@ -553,11 +590,11 @@ void DrawUnifiedTextField(const RenderContext& ctx,
     if (!blockedByTopModal && !ctx.frozen) {
         ctx.model->imeCaretDesignX = visualCaretX;
         ctx.model->imeCaretDesignY = visualCaretTop;
-        ctx.model->imeCaretDesignH = caretH;
+        ctx.model->imeCaretDesignH = visualCaretBottom - visualCaretTop;
         OverlayInput::Instance().SetImeCaretClientPos(
             ctx.viewport.VirtualToClientX(visualCaretX),
             ctx.viewport.VirtualToClientY(visualCaretTop),
-            ctx.viewport.VirtualToClientY(visualCaretTop + caretH) - ctx.viewport.VirtualToClientY(visualCaretTop));
+            ctx.viewport.VirtualToClientY(visualCaretBottom) - ctx.viewport.VirtualToClientY(visualCaretTop));
     }
 
     // 输入法组合期间保持插入符常亮，避免输入过程中闪烁
@@ -566,20 +603,22 @@ void DrawUnifiedTextField(const RenderContext& ctx,
     const bool caretVisible = ctx.model->imeActive || blinkTime == INFINITE || blinkTime == 0 ||
                               ((ctx.frameTick - scroll.caretChangedTick) / blinkTime) % 2 == 0;
     if (!blockedByTopModal && caretVisible && ctx.theme->Orange()) {
-        ctx.dc->DrawLine(gfx::MakePoint(visualCaretX, visualCaretTop), gfx::MakePoint(visualCaretX, visualCaretTop + caretH), ctx.editStyle ? colorBrush(ctx.editStyle->caret_color) : ctx.theme->Orange(), 1.5f);
+        ctx.dc->DrawLine(gfx::MakePoint(visualCaretX, visualCaretTop), gfx::MakePoint(visualCaretX, visualCaretBottom), ctx.editStyle ? colorBrush(ctx.editStyle->caret_color) : ctx.theme->Orange(), 1.5f);
     }
 
     ctx.dc->PopAxisAlignedClip();
-    // [GameCSS] cdcommon.css:73-78：统一横纵滚动条的 1px 轨道与 5px 滑块，保留 multiply 纹理着色。
-    // [GameCSS] cdcommon.css:73-78: shared 1px tracks and 5px thumbs with multiply-tinted textures.
-    if (scroll.maxX > 0 || scroll.maxY > 0) {
-        // 轨道与滑块的四条边来自滚动状态，这里换算成绘制目标的矩形，几何仍由滚动状态决定。
-        // Track and thumb edges come from the scroll state; convert them to the drawing target's rect here.
-        float trackLeft = scroll.track.left, trackTop = scroll.track.top;
-        float trackRight = scroll.track.right, trackBottom = scroll.track.bottom;
-        if (multiline) { trackLeft = scroll.thumb.left + 2; trackRight = trackLeft + 1; }
-        else { trackTop = scroll.thumb.top + 2; trackBottom = trackTop + 1; }
-        const gfx::Rect track = gfx::MakeRect(trackLeft, trackTop, trackRight, trackBottom);
+    // 仅多行文本框绘制纵向滚动条。单行输入框的横向滚动由光标跟随完成，不再绘制横向轨道与滑块：
+    // 横向滑块原本落在 viewport.bottom+1~+6、轨道在其下 1px，全部位于输入槽之外且不受裁剪，
+    // 文本稍长就会在搜索框/输入框下方形成一根杂散亮条。
+    // Only multiline fields draw the vertical scrollbar. Single-line fields scroll horizontally by following
+    // the caret and draw no horizontal track/thumb: the thumb used to sit at viewport.bottom+1..+6 with the
+    // track 1px below it, entirely outside the input well and unclipped, showing as a stray light bar below
+    // the search/input box whenever the text overflowed.
+    if (multiline && scroll.maxY > 0.0f) {
+        // 纵向轨道与滑块的四条边来自滚动状态，这里换算成绘制目标的矩形，几何仍由滚动状态决定。
+        // Vertical track and thumb edges come from the scroll state; convert them to the drawing target's rect here.
+        const float trackLeft = scroll.thumb.left + 2.0f;
+        const gfx::Rect track = gfx::MakeRect(trackLeft, scroll.track.top, trackLeft + 1.0f, scroll.track.bottom);
         const gfx::Rect thumb = gfx::MakeRect(scroll.thumb.left, scroll.thumb.top, scroll.thumb.right, scroll.thumb.bottom);
         auto& assets = OverlayAssets::Instance();
         ctx.dc->FillRectangle(track, ctx.theme->ScrollTrack());

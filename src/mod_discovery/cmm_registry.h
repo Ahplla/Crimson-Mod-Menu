@@ -1011,6 +1011,22 @@ private:
     // 已注册的叠加层列表
     // Registered overlay layers
     std::vector<RegisteredOverlayLayer> m_overlay_layers;
+    // RenderPresentLayers 快照缓存：m_revision 覆盖图层表与模组启停的全部变更（注册/注销/排序/启用、
+    // ApplyModEnabled、RegisterMod、UnregisterMod、Clear 均会递增），修订未变时直接复用已排序快照，
+    // 每帧只需一次锁内 shared_ptr 拷贝，不再全量拷贝+稳定排序。快照同时携带每层“模组被禁用”标记
+    // （重建时在锁内求值），使逐帧过滤无需再持锁访问 m_mods；shared_ptr 保证锁外迭代期间并发重建安全。
+    // RenderPresentLayers snapshot cache: m_revision covers every layer-table and mod-enable change
+    // (register/unregister/order/enable, ApplyModEnabled, RegisterMod, UnregisterMod, Clear all bump it), so an
+    // unchanged revision reuses the sorted snapshot and each frame costs one under-lock shared_ptr copy instead
+    // of a full copy + stable sort. The snapshot also carries each layer's "mod disabled" flag (evaluated under
+    // the lock at rebuild), so per-frame filtering never touches m_mods under lock; shared_ptr keeps out-of-lock
+    // iteration safe across concurrent rebuilds.
+    struct PresentLayerSnapshotEntry {
+        RegisteredOverlayLayer layer;
+        bool mod_disabled = false;
+    };
+    std::shared_ptr<const std::vector<PresentLayerSnapshotEntry>> m_presentLayersSnapshot;
+    std::uint64_t m_presentLayersSnapshotRevision = 0;
 };
 
 } // namespace cmm
