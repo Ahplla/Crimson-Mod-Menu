@@ -25,7 +25,7 @@ Both renderer selections remain available. If Present cannot open a hardware dra
 | Localization | Language | Auto | Follow the game's language, with the Windows language as a fallback |
 | Input | ToggleKey | F5 | Keyboard shortcut used to toggle the menu |
 | Input | GamepadToggle | Back,LeftShoulder | Controller combination for opening and closing the menu |
-| Input | GamepadIconStyle | Xbox | Icon family, either Xbox or PlayStation |
+| Input | GamepadIconStyle | Xbox | Icon family: Xbox, PlayStation, or Auto |
 | Input | ForceGamepadUI | false | Use gamepad presentation while working with keyboard or mouse |
 | Input | ForceVirtualKeyboard | false | Show the virtual keyboard during mouse text editing as well |
 | Input | VirtualGamepadOverlay | false | Show a clickable controller panel for simulated controller input |
@@ -72,7 +72,7 @@ Keyboard combinations use plus separated names, such as Ctrl+F6. Gamepad combina
 
 The menu toggle and the radial trigger must differ. When both use the same key or controller combination, the menu toggle takes priority and the radial trigger does nothing, so change Radial Key as well when moving the menu to F6.
 
-GamepadIconStyle changes the displayed button artwork. GamepadToggle continues to use the same canonical controller names with either icon family.
+GamepadIconStyle changes the displayed button artwork. Auto uses PlayStation prompts for native DualSense input and Xbox prompts for XInput, including controllers presented as Xbox devices by Steam Input. GamepadToggle continues to use the same controller names with every icon style.
 
 ## Persistence responsibilities
 

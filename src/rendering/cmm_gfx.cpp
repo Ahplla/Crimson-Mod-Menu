@@ -410,7 +410,7 @@ void Surface::FillPath(const Point* points, unsigned count, Brush* brush) {
 }
 
 void Surface::DrawPath(const Point* points, unsigned count, Brush* brush, float stroke, bool closed) {
-    if (!batch_ || !brush || !points || count < 2 || count > kMaxSurfacePathPoints) return;
+    if (!batch_ || !brush || !points || count < 2 || count > CRIMSON_DRAW_MAX_STROKE_POINTS) return;
     const Rect* clip = Clips();
     if (clip && clip->Empty()) return;
     // 公共命令路径：描边路径走公共折线描边；闭合折线没有公共参数，计缺口后回退。
@@ -500,7 +500,7 @@ bool Surface::SubmitWithProvider(const CrimsonDrawCommand* commands, unsigned co
     const float savedOpacity = batch_->CurrentOpacity();
     batch_->SetTransform(transform_);
     batch_->SetOpacity(opacity_);
-    const bool accepted = batch_->Append(commands, count);
+    const bool accepted = batch_->AppendSubmission(commands, count);
     batch_->SetTransform(savedTransform);
     batch_->SetOpacity(savedOpacity);
     return accepted;

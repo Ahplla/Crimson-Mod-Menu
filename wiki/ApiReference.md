@@ -5264,6 +5264,8 @@ C++ wrapper: crimson::Client::ReadGamepad(controller_index, state)
 
 Purpose: Samples physical controller state past menu suppression, with XInput's native ranges so a mod can read triggers and sticks precisely.
 
+On Windows, slot 0 can report a native DualSense or DualSense Edge using the same button bits and axis ranges. This fallback is available when no XInput controller is present and the game window receives recent reports from the controller.
+
 Parameters: a controller_index from 0 to 3, and a writable CrimsonGamepadState with struct_size set and reserved zero. The host fills packet, buttons (excluding triggers), left_trigger and right_trigger in 0 to 255, and left_x, left_y, right_x, right_y in the signed XInput range.
 
 Returns: 1 when the controller is connected and the state was filled, 0 when it is unavailable or the host lacks the slot. Hosts without the slot report false from the wrapper.

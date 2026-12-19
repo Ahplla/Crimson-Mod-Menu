@@ -699,8 +699,8 @@ public:
     }
     // 描边一条开放折线：线宽取 width，端点与拐点均为圆头圆角。
     // Stroke one open polyline: width supplies the line width, with round caps and round joins.
-    // 点数少于 2 或超过 CRIMSON_DRAW_MAX_PATH_POINTS 时返回 false 且不追加命令。
-    // Returns false without appending a command when the count is below 2 or above CRIMSON_DRAW_MAX_PATH_POINTS.
+    // 点数少于 2 或超过 CRIMSON_DRAW_MAX_STROKE_POINTS 时返回 false 且不追加命令。
+    // Returns false without appending a command when the count is below 2 or above CRIMSON_DRAW_MAX_STROKE_POINTS.
     bool StrokePath(const CrimsonPathPoint* points, size_t count, CrimsonColorRGBA color, float width) {
         return AddPath(CRIMSON_DRAW_PATH_STROKE,points,count,color,width);
     }
@@ -708,7 +708,9 @@ public:
     // Both path kinds share the same tail fields: the geometry lives in path_points and the bounding box covers
     // the point set, so a degenerate horizontal or vertical path stays valid.
     bool AddPath(CrimsonDrawKind kind, const CrimsonPathPoint* points, size_t count, CrimsonColorRGBA color, float width) {
-        if (!points || count < (kind==CRIMSON_DRAW_PATH_STROKE ? 2u : 3u) || count > CRIMSON_DRAW_MAX_PATH_POINTS) return false;
+        const bool stroke = kind == CRIMSON_DRAW_PATH_STROKE;
+        if (!points || count < (stroke ? 2u : 3u) ||
+            count > (stroke ? CRIMSON_DRAW_MAX_STROKE_POINTS : CRIMSON_DRAW_MAX_PATH_POINTS)) return false;
         float left=points[0].x, top=points[0].y, right=left, bottom=top;
         for (size_t i=0;i<count;++i) {
             const auto& p=points[i];

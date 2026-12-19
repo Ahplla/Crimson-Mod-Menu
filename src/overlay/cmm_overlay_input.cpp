@@ -5,6 +5,7 @@
 #include "cmm_alt_f4_quit.h"
 #include "cmm_close_escape_guard.h"
 #include "cmm_cursor_clip_tracker.h"
+#include "cmm_dualsense.h"
 #include "cmm_xinput_hook_table.h"
 #include "hook/cmm_function_hooks.h"
 #include "../core/cmm_log.h"
@@ -350,6 +351,107 @@ DWORD ReadXInputStateBypass(DWORD userIndex, XINPUT_STATE* outState) {
     return res;
 }
 
+std::mutex g_dualSenseMutex;
+HANDLE g_dualSenseDevice = nullptr;
+XINPUT_STATE g_dualSenseState{};
+ULONGLONG g_dualSenseTick = 0;
+HWND g_ownedGamepadRegistration = nullptr;
+
+// 只接管尚未注册的手柄用途，已有游戏注册继续由游戏管理。
+// Register the gamepad usage only if the game has not already registered it.
+void SetDualSenseWindow(HWND hwnd, bool attach) {
+    std::lock_guard lock(g_dualSenseMutex);
+    g_dualSenseTick = 0;
+    g_dualSenseDevice = nullptr;
+    UINT count = 0;
+    if (GetRegisteredRawInputDevices(nullptr, &count, sizeof(RAWINPUTDEVICE)) == UINT(-1)) return;
+    std::vector<RAWINPUTDEVICE> devices(count);
+    if (count && GetRegisteredRawInputDevices(devices.data(), &count, sizeof(RAWINPUTDEVICE)) == UINT(-1)) return;
+    const auto existing = std::find_if(devices.begin(), devices.end(), [](const auto& device) {
+        return device.usUsagePage == 1 && device.usUsage == 5;
+    });
+    if (attach && existing == devices.end()) {
+        const RAWINPUTDEVICE registration{1, 5, RIDEV_DEVNOTIFY, hwnd};
+        if (RegisterRawInputDevices(&registration, 1, sizeof(registration))) g_ownedGamepadRegistration = hwnd;
+    } else if (!attach && hwnd && g_ownedGamepadRegistration == hwnd) {
+        if (existing != devices.end() && existing->hwndTarget == hwnd && existing->dwFlags == RIDEV_DEVNOTIFY) {
+            const RAWINPUTDEVICE removal{1, 5, RIDEV_REMOVE, nullptr};
+            RegisterRawInputDevices(&removal, 1, sizeof(removal));
+        }
+        g_ownedGamepadRegistration = nullptr;
+    }
+}
+
+void ObserveDualSense(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
+    if (message == WM_KILLFOCUS || message == WM_NCDESTROY ||
+        (message == WM_INPUT_DEVICE_CHANGE && wParam == GIDC_REMOVAL)) {
+        std::lock_guard lock(g_dualSenseMutex);
+        if (message != WM_INPUT_DEVICE_CHANGE || g_dualSenseDevice == reinterpret_cast<HANDLE>(lParam))
+            g_dualSenseTick = 0;
+        return;
+    }
+    if (message != WM_INPUT || GET_RAWINPUT_CODE_WPARAM(wParam) != RIM_INPUT ||
+        GetForegroundWindow() != hwnd) return;
+    NativeInputBypass bypass;
+    alignas(RAWINPUT) std::uint8_t data[512]{};
+    UINT size = sizeof(data);
+    // 先取原始报告，游戏自己的读取仍走现有的菜单输入屏蔽。
+    // Read the original report here. The game's reads still pass through menu input suppression.
+    const auto readRaw = g_origGetRawInputData ? g_origGetRawInputData : &::GetRawInputData;
+    const UINT read = readRaw(reinterpret_cast<HRAWINPUT>(lParam), RID_INPUT, data, &size,
+                              sizeof(RAWINPUTHEADER));
+    constexpr auto offset = offsetof(RAWINPUT, data.hid.bRawData);
+    if (read == UINT(-1) || read < offset || read > sizeof(data)) return;
+    const auto& raw = *reinterpret_cast<const RAWINPUT*>(data);
+    if (raw.header.dwType != RIM_TYPEHID || !raw.data.hid.dwSizeHid || !raw.data.hid.dwCount ||
+        raw.data.hid.dwCount > (read - offset) / raw.data.hid.dwSizeHid) return;
+    RID_DEVICE_INFO info{};
+    size = info.cbSize = sizeof(info);
+    if (GetRawInputDeviceInfoW(raw.header.hDevice, RIDI_DEVICEINFO, &info, &size) == UINT(-1) ||
+        info.dwType != RIM_TYPEHID || info.hid.dwVendorId != 0x054c ||
+        (info.hid.dwProductId != 0x0ce6 && info.hid.dwProductId != 0x0df2)) return;
+    XINPUT_GAMEPAD pad{};
+    const auto length = raw.data.hid.dwSizeHid;
+    if (!DecodeDualSense({data + offset + (raw.data.hid.dwCount - 1) * length, length}, pad)) return;
+    std::lock_guard lock(g_dualSenseMutex);
+    if (g_dualSenseDevice != raw.header.hDevice || std::memcmp(&g_dualSenseState.Gamepad, &pad, sizeof(pad)))
+        ++g_dualSenseState.dwPacketNumber;
+    g_dualSenseDevice = raw.header.hDevice;
+    g_dualSenseState.Gamepad = pad;
+    g_dualSenseTick = GetTickCount64();
+}
+
+DWORD ReadMenuGamepad(DWORD index, XINPUT_STATE* state) {
+    const auto result = ReadXInputStateBypass(index, state);
+    if (index != 0) return result;
+    auto& config = HostConfigStore::Instance();
+    if (result != ERROR_DEVICE_NOT_CONNECTED) {
+        config.SetNativePlayStationInput(false);
+        return result;
+    }
+    XINPUT_STATE native{};
+    {
+        std::lock_guard lock(g_dualSenseMutex);
+        if (!g_dualSenseTick || GetTickCount64() - g_dualSenseTick > 1500) {
+            config.SetNativePlayStationInput(false);
+            return result;
+        }
+        native = g_dualSenseState;
+    }
+    // 若 Steam Input 已将手柄映射到其他槽，只使用映射结果，避免双发。
+    // Prefer a mapped controller in another slot too, so Steam Input cannot deliver the same action twice.
+    for (DWORD slot = 1; slot < XUSER_MAX_COUNT; ++slot) {
+        XINPUT_STATE mapped{};
+        if (ReadXInputStateBypass(slot, &mapped) == ERROR_SUCCESS) {
+            config.SetNativePlayStationInput(false);
+            return result;
+        }
+    }
+    *state = native;
+    config.SetNativePlayStationInput(true);
+    return ERROR_SUCCESS;
+}
+
 // 记录一个被改写的 IAT 槽：槽地址、Hook 入口、原始函数
 // One patched IAT slot: slot address, hook entry, original function
 struct IatPatchSlot {
@@ -678,7 +780,7 @@ int OverlayInput::ReadGamepad(std::uint32_t index, CrimsonGamepadState* state) {
     if (index >= XUSER_MAX_COUNT) return 0;
     NativeInputBypass bypass;
     XINPUT_STATE physical{};
-    if (ReadXInputStateBypass(index, &physical) != ERROR_SUCCESS) return 0;
+    if (ReadMenuGamepad(index, &physical) != ERROR_SUCCESS) return 0;
     state->packet = physical.dwPacketNumber;
     state->buttons = physical.Gamepad.wButtons;
     state->left_trigger = physical.Gamepad.bLeftTrigger;
@@ -1083,6 +1185,7 @@ void OverlayInput::AttachToWindow(HWND gameHwnd) {
     if (attached) {
         record->passThrough.store(false, std::memory_order_release);
         m_attachedHwnd.store(gameHwnd, std::memory_order_release);
+        SetDualSenseWindow(gameHwnd, true);
         LogInfo("Attached WndProc subclass to game window 0x%p", gameHwnd);
         LogGameWindow(gameHwnd, "attach");
     }
@@ -1106,6 +1209,7 @@ void OverlayInput::DetachFromWindow() {
     // Unpublish the window before closing the menu: closing then posts no async restore messages (after unhooking they
     // would land in the game's WndProc); they run synchronously below instead
     HWND hwnd = m_attachedHwnd.exchange(nullptr, std::memory_order_acq_rel);
+    if (hwnd) SetDualSenseWindow(hwnd, false);
     SetMenuOpen(false);
     if (IsTextEditing()) SetTextEditing(false, false);
     if (hwnd && IsWindow(hwnd)) {
@@ -1804,6 +1908,8 @@ LRESULT CALLBACK OverlayInput::SubclassWndProc(HWND hwnd, UINT msg, WPARAM wPara
         }
         return result;
     }
+
+    ObserveDualSense(hwnd, msg, wParam, lParam);
 
     // 键盘字符与按键消息携带了会话标记，来源不匹配时只吞掉迟到消息。
     // Character and key messages carry a session tag; mismatched origins swallow stale messages only.
@@ -2783,7 +2889,7 @@ void OverlayInput::UpdateGamepad() {
     // XInput 最多支持 4 个用户
     // XInput supports up to 4 users
     for (DWORD i = 0; i < 4; ++i) {
-        dwResult = ReadXInputStateBypass(i, &state);
+        dwResult = ReadMenuGamepad(i, &state);
         if (dwResult == ERROR_SUCCESS) break;
     }
 
@@ -3345,7 +3451,7 @@ void OverlayInput::UpdateFrame() {
             snapshot.keys[key] = ((g_origGetAsyncKeyState ? g_origGetAsyncKeyState(key) : ::GetAsyncKeyState(key)) & 0x8000) != 0;
         for (DWORD device = 0; device < 4; ++device) {
             XINPUT_STATE state{};
-            snapshot.connected[device] = ReadXInputStateBypass(device, &state) == ERROR_SUCCESS;
+            snapshot.connected[device] = ReadMenuGamepad(device, &state) == ERROR_SUCCESS;
             if (snapshot.connected[device]) snapshot.pads[device] = crimson::PadButtons(state.Gamepad);
         }
         registry.DispatchHotkeys(snapshot);

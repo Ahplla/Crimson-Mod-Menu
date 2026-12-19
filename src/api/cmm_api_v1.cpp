@@ -520,7 +520,9 @@ bool ValidPathCommand(const CrimsonDrawCommand& c) {
     if (c.kind != CRIMSON_DRAW_PATH_FILL && c.kind != CRIMSON_DRAW_PATH_STROKE) return false;
     // 空指针、零点数与超过上限的点数一律拒绝，避免下游按不可信长度读取。
     // Reject a null list, a zero count and any count above the cap so nothing downstream reads an untrusted length.
-    if (!c.path_points || !c.path_point_count || c.path_point_count > CRIMSON_DRAW_MAX_PATH_POINTS) return false;
+    const auto limit = c.kind == CRIMSON_DRAW_PATH_STROKE
+        ? CRIMSON_DRAW_MAX_STROKE_POINTS : CRIMSON_DRAW_MAX_PATH_POINTS;
+    if (!c.path_points || !c.path_point_count || c.path_point_count > limit) return false;
     // 填充需要至少三个顶点构成多边形，描边需要至少两个顶点构成一段线。
     // A fill needs at least three vertices to form a polygon and a stroke needs at least two to form a segment.
     if (c.path_point_count < (c.kind == CRIMSON_DRAW_PATH_STROKE ? 2u : 3u)) return false;
@@ -909,27 +911,9 @@ int SubmitDrawCommands(const CrimsonDrawCommand* commands, uint32_t count) {
     bool gpuCompatible = targetHasBatch;
     if (gpuCompatible) {
         for (uint32_t i = 0; i < count; ++i) {
-            const auto kind = commands[i].kind;
-            // 只有批次录制与直通路线外观一致的命令才整批委托。编辑器命令直通路线独有；文字命令留在直通
-            // 路线——批次的 AddText 是按换行切分的简易排版，没有宿主排版的自动换行、自定义字体族与段落
-            // 对齐，委托会静默改变模组文字的外观（宿主自己的公共文字路线也因同一原因默认关闭，等差距量出
-            // 来再说）；带染色或源裁剪的 BGRA 留在直通路线——批次的 AddImage 忽略 tint 与源矩形（kind 3
-            // 着色器没有染色通道），直通路线两条都按调用方给的参数绘制。部分给出的源矩形两边都不裁剪，
-            // 与直通路线的 cropped 判定同口径，不阻止委托。
-            // Only commands whose batch recording matches the direct route's appearance delegate as a whole.
-            // Editor commands are direct-only. Text commands stay on the direct route: the batch's AddText is
-            // a newline-split layout without the host layout's word wrapping, custom font families and
-            // paragraph alignment, so delegating would silently change mod text (the host's own public text
-            // route is default-off for the same reason, pending measurement). BGRA commands carrying a tint
-            // or a source crop stay on the direct route: the batch's AddImage ignores tint and the source
-            // rectangle (the kind 3 shader has no tint channel), while the direct route honors both. A partly
-            // given source box crops nothing on either route — same rule as the direct route's cropped check —
-            // so it does not block delegation.
-            const bool cropped = commands[i].source_right > commands[i].source_left &&
-                commands[i].source_bottom > commands[i].source_top;
-            const bool tintedOrCroppedBgra = kind == CRIMSON_DRAW_BGRA && (commands[i].tint.a != 0 || cropped);
-            if (kind == CRIMSON_DRAW_EDITOR || kind == CRIMSON_DRAW_TEXT_UTF8 ||
-                kind == CRIMSON_DRAW_TEXT_WIDE || tintedOrCroppedBgra) {
+            // Editor commands need the interactive target; other commands share the batch recorder.
+            // 编辑器命令需要交互目标，其他命令共用批次录制器。
+            if (commands[i].kind == CRIMSON_DRAW_EDITOR) {
                 gpuCompatible = false;
                 break;
             }

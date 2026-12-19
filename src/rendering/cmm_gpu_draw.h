@@ -106,7 +106,7 @@ public:
     // surface path (named offscreen surfaces, layer composites, game-frame copy). As a member default, fresh
     // instances take the surface path unless a bitmap emitter overwrites it.
     static constexpr std::uint32_t kUiSliceNone = 0xFFFFFFFFu;
-    static constexpr unsigned MaxInstances = 131072;
+    static constexpr unsigned MaxInstances = 524288;
     static constexpr unsigned MaxClipPathVertices = CRIMSON_DRAW_MAX_COMMANDS * CRIMSON_DRAW_MAX_CLIP_PATH_POINTS;
     // 内部路径点数上限：批次与绘制目标共用这一个数，高于 ABI 的 CRIMSON_DRAW_MAX_PATH_POINTS(1024)。
     // The internal path point cap, shared by the batch and the drawing target, above the ABI's
@@ -201,6 +201,7 @@ public:
 
     void Begin(NativeFont* font);
     bool Append(const CrimsonDrawCommand* commands, std::uint32_t count);
+    bool AppendSubmission(const CrimsonDrawCommand* commands, std::uint32_t count);
     // 当前绘制参数的混合模式：此后发射的每个实例都把它写进 params[3]，直到再次改变。
     // Blend mode of the current drawing parameters: every instance emitted afterwards carries it in params[3]
     // until it changes again.
@@ -487,8 +488,6 @@ private:
     void Quad(float left, float top, float right, float bottom, CrimsonColorRGBA color,
               float kind, float stroke, float radius, const Region* region = nullptr,
               const CrimsonDrawCommand* clip = nullptr);
-    bool TextLine(std::string_view text, const CrimsonDrawCommand& command,
-                  const DrawTextStyle& style, float top, float height);
     void PutGlyph(const Region& region, const GlyphMask& mask);
     // 取字形缓存条目：variant 选择原生覆盖率或装饰核变体（位布局见上方常量：核编号、描边半径、加粗标记），
     // 首次使用时按加粗标记栅格化、按核与半径滤波并单独缓存。
@@ -556,7 +555,10 @@ private:
     std::unordered_map<ShadowLineKey, CachedShadowLine, ShadowLineKeyHash> shadowLines_;
     std::uint64_t shadowLineClock_ = 0;
     std::size_t shadowLineBytes_ = 0;
-    std::vector<PositionedGlyph> shaped_;
+    std::shared_ptr<FontStack> commandFonts_;
+    std::shared_ptr<NativeFont> commandCustomFont_;
+    std::wstring commandFontFamily_;
+    std::vector<Point> commandPathPoints_;
     ImageProvider imageProvider_ = nullptr;
     void* imageContext_ = nullptr;
     std::vector<Instance> instances_;
@@ -760,6 +762,7 @@ private:
     Microsoft::WRL::ComPtr<ID3D11Buffer> instances_;
     Microsoft::WRL::ComPtr<ID3D11Buffer> constants_;
     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> instancesSrv_;
+    unsigned instanceCapacity_ = 0;
     Microsoft::WRL::ComPtr<ID3D11Buffer> clipDescriptors_;
     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> clipDescriptorsSrv_;
     Microsoft::WRL::ComPtr<ID3D11Buffer> clipPathVertices_;
@@ -839,6 +842,7 @@ private:
         // exactly as on D3D11.
         std::vector<LayerTarget> filterTargets[2];
         Microsoft::WRL::ComPtr<ID3D12Resource> instances;
+        unsigned instanceCapacity = 0;
         Microsoft::WRL::ComPtr<ID3D12Resource> upload;
         Microsoft::WRL::ComPtr<ID3D12Resource> atlas;
         Microsoft::WRL::ComPtr<ID3D12Resource> clipPathVertices;
@@ -873,7 +877,7 @@ private:
         // descriptor is rewritten when the copy is rebuilt (pointer change).
         const ID3D12Resource* gameFrameSrvResource = nullptr;
     };
-    bool EnsureFrame(Frame& frame, unsigned slot, bool useAtlas);
+    bool EnsureFrame(Frame& frame, unsigned slot, bool useAtlas, unsigned instanceCount);
     bool EnsureLayerTarget(Frame& frame, unsigned slot, unsigned depth, unsigned width, unsigned height);
     // 命名离屏表面的数量上限：可写的 "@aux" 与 "@aux2"。只读的 "@background" 不占用表面槽位——
     // 它不是可创建的渲染目标，采样直接绑游戏帧副本的每槽 SRV（见 GameFrameSrvIndex）。

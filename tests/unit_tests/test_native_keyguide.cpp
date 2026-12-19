@@ -393,6 +393,11 @@ int TestGamepadIconStyles() {
     STYLE_CHECK(keyboardAfter.x == keyboardBefore.x && keyboardAfter.y == keyboardBefore.y);
     const auto after = store.GetSnapshot();
     STYLE_CHECK(after.toggle_key == saved.toggle_key && after.gamepad_toggle == saved.gamepad_toggle && after.force_gamepad_ui == saved.force_gamepad_ui);
+    store.UpdateGamepadIconStyle(GamepadIconStyle::Auto);
+    store.SetNativePlayStationInput(true);
+    STYLE_CHECK(store.GetGamepadIconStyle() == GamepadIconStyle::PlayStation);
+    store.SetNativePlayStationInput(false);
+    STYLE_CHECK(store.GetGamepadIconStyle() == GamepadIconStyle::Xbox);
     store.UpdateGamepadIconStyle(static_cast<GamepadIconStyle>(99));
     STYLE_CHECK(store.GetGamepadIconStyle() == GamepadIconStyle::Xbox);
     std::printf("[PASS] TestGamepadIconStyles\n");
