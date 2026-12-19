@@ -268,40 +268,72 @@ void Surface::FillOpacityMask(Bitmap* bitmap, Brush* brush, int, const Rect& des
 
 // 位图填充：画刷带位图时按画刷变换平铺，否则绘制单张图。
 // Bitmap fill: a brush carrying a bitmap tiles by its transform, otherwise a single image is drawn.
-// 已知潜在问题（有意未修，见会话报告）：瓦片矩形在设备空间计算后传给 FillBitmap，后者会再次应用
-// TransformRect——在非单位 surface 变换下会重复变换。树内所有平铺调用点均在单位变换下运行，因此目前是
-// 无操作；正确语义（逻辑空间算瓦片、只变换一次）需要重设计，不属于小修范围。
-// Known latent issue (deliberately not fixed, see session report): tile rects are computed in device space
-// and passed to FillBitmap, which applies TransformRect again — a double transform under a non-identity
-// surface transform. Every in-tree tiling call site runs at identity transform, so it is a no-op today;
-// the correct semantics (tiles computed in logical space, transformed once) is a redesign, not a small fix.
+// 平铺在逻辑空间计算，瓦片矩形以逻辑坐标交给 FillBitmap，由它统一施加一次绘制变换（私有路径与
+// RouteBitmap 都对 destination 做 TransformRect，约定即逻辑坐标）。此前这里先 TransformRect 再调用
+// FillBitmap，变换被施加两次：scale≠1（如 1200p 的 10/9）时所有平铺位图落在 logical×scale² 的位置，
+// 坐标越大偏移越大——滑条轨道下方杂散亮条、输入槽斜纹错位的根因。1080p 下变换为单位矩阵所以此前未显形。
+// Tiling is computed in LOGICAL space and tile rects are handed to FillBitmap in logical coordinates,
+// which applies the draw transform exactly once (both the private path and RouteBitmap TransformRect the
+// destination — the convention is logical). This function used to TransformRect first and then call
+// FillBitmap, applying the transform twice: at scale≠1 (e.g. 10/9 at 1200p) every tiled bitmap fill landed
+// at logical×scale², drifting further the larger the coordinate — the root cause of the stray bars below
+// slider tracks and the misplaced input-well diagonals. At 1080p the transform is identity, which is why
+// this stayed invisible.
 void Surface::FillRectangleBitmap(const Rect& rect, Brush* brush) {
     Bitmap* bitmap = brush->GetBitmap();
     if (!bitmap) return;
     const Matrix& transform = brush->GetTransform();
     const float tileWidth = float(bitmap->GetWidth()) * (std::isfinite(transform.m11) ? transform.m11 : 1.0f);
     const float tileHeight = float(bitmap->GetHeight()) * (std::isfinite(transform.m22) ? transform.m22 : 1.0f);
-    const auto bounds = TransformRect(rect);
-    if (bounds.Empty() || tileWidth < 1.0f || tileHeight < 1.0f) return;
+    if (rect.Empty() || tileWidth < 1.0f || tileHeight < 1.0f) return;
+    // 裁剪框以设备空间保存；逆变换回逻辑空间求交。平移+等比缩放下精确；旋转下取四角包围盒（保守偏大），
+    // 最终发射仍由批次按设备裁剪框裁剪，采样保持 1:1。
+    // Clips are stored in device space; transform the clip back to logical space for intersection. Exact
+    // under translation+scale; under rotation a conservative corner bbox (slightly larger) — the batch
+    // still clips the emission by the device clip, keeping sampling 1:1.
+    Rect logicalClip;
     const Rect* clip = Clips();
-    if (clip && clip->Empty()) return;
+    if (clip) {
+        if (clip->Empty()) return;
+        const Matrix& t = transform_;
+        const float det = t.m11 * t.m22 - t.m12 * t.m21;
+        if (std::fabs(det) > 1e-12f) {
+            const auto toLogical = [&t, det](float u, float v) {
+                return Point{((u - t.dx) * t.m22 - (v - t.dy) * t.m21) / det,
+                             ((v - t.dy) * t.m11 - (u - t.dx) * t.m12) / det};
+            };
+            const Point a = toLogical(clip->left, clip->top);
+            const Point b = toLogical(clip->right, clip->top);
+            const Point c = toLogical(clip->right, clip->bottom);
+            const Point d = toLogical(clip->left, clip->bottom);
+            logicalClip = {(std::min)((std::min)(a.x, b.x), (std::min)(c.x, d.x)),
+                           (std::min)((std::min)(a.y, b.y), (std::min)(c.y, d.y)),
+                           (std::max)((std::max)(a.x, b.x), (std::max)(c.x, d.x)),
+                           (std::max)((std::max)(a.y, b.y), (std::max)(c.y, d.y))};
+            clip = &logicalClip;
+        } else {
+            // 奇异变换无法逆解：跳过裁剪求交，批次仍会按设备裁剪框裁剪。
+            // Singular transform cannot be inverted: skip clip intersection; the batch still clips.
+            clip = nullptr;
+        }
+    }
     const float offsetX = std::fmod(transform.dx, tileWidth);
     const float offsetY = std::fmod(transform.dy, tileHeight);
-    const float startX = bounds.left + offsetX - (offsetX > 0.0f ? tileWidth : 0.0f);
-    const float startY = bounds.top + offsetY - (offsetY > 0.0f ? tileHeight : 0.0f);
+    const float startX = rect.left + offsetX - (offsetX > 0.0f ? tileWidth : 0.0f);
+    const float startY = rect.top + offsetY - (offsetY > 0.0f ? tileHeight : 0.0f);
     const float bmpWidth = float(bitmap->GetWidth());
     const float bmpHeight = float(bitmap->GetHeight());
-    for (float y = startY; y < bounds.bottom; y += tileHeight) {
-        for (float x = startX; x < bounds.right; x += tileWidth) {
+    for (float y = startY; y < rect.bottom; y += tileHeight) {
+        for (float x = startX; x < rect.right; x += tileWidth) {
             // 每个瓦片先与填充目标和活动裁剪求交，源矩形按相同比例裁剪以保持 1:1 采样；否则 3px 高的
             // 填充会整块画出 128px 瓦片，溢出到轨道之外并盖住空轨。
             // Intersect every tile with the fill destination and the active clip, clamping the source rect
             // by the same proportion so sampling stays 1:1; otherwise a 3px-tall fill paints whole 128px
             // tiles, spilling far outside the track and covering the empty gauge.
-            const float left = (std::max)(x, bounds.left);
-            const float top = (std::max)(y, bounds.top);
-            float right = (std::min)(x + tileWidth, bounds.right);
-            float bottom = (std::min)(y + tileHeight, bounds.bottom);
+            const float left = (std::max)(x, rect.left);
+            const float top = (std::max)(y, rect.top);
+            float right = (std::min)(x + tileWidth, rect.right);
+            float bottom = (std::min)(y + tileHeight, rect.bottom);
             float emitLeft = left;
             float emitTop = top;
             if (clip) {

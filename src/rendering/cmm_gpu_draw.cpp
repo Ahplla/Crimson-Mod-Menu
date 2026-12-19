@@ -810,6 +810,7 @@ void GpuDrawBatch::SetFont(NativeFont* font) {
 }
 
 void GpuDrawBatch::Begin(NativeFont* font) {
+    ++serial_;
     SetFont(font);
     commandFonts_.reset();
     if (!glyphGeneration_) glyphGeneration_ = NextGlyphGeneration();
@@ -3216,6 +3217,38 @@ bool GpuDraw11::EnsureLayerTarget(unsigned depth, unsigned width, unsigned heigh
     return true;
 }
 
+// 底图模糊缓存纹理：只存图层范围大小的最终滤镜输出，跨帧复用；尺寸或格式变化时重建（D3D11 命令列表
+// 持有纹理引用，释放旧纹理安全）。重建后条目内容失效，等待下次重算填充。
+// Backdrop blur cache texture: holds only the bounds-sized final filter output, reused across frames; rebuilt
+// on size or format change (D3D11 command lists hold texture references, so releasing the old texture is
+// safe). A rebuild invalidates the entry content until the next recomputation fills it.
+bool GpuDraw11::EnsureBackdropBlurCacheTexture(BackdropBlurCacheEntry& entry, unsigned width,
+                                               unsigned height, DXGI_FORMAT format) {
+    if (!width || !height || !device_) return false;
+    if (format == DXGI_FORMAT_UNKNOWN) format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    if (entry.texture && entry.width == width && entry.height == height && entry.format == format) return true;
+    entry.texture.Reset();
+    D3D11_TEXTURE2D_DESC desc{};
+    desc.Width = width;
+    desc.Height = height;
+    desc.MipLevels = 1;
+    desc.ArraySize = 1;
+    desc.Format = format;
+    desc.SampleDesc.Count = 1;
+    desc.Usage = D3D11_USAGE_DEFAULT;
+    desc.BindFlags = 0;  // 只做拷贝源/目标，不绑定管线 / copy source/dest only, never bound to the pipeline
+    if (FAILED(device_->CreateTexture2D(&desc, nullptr, &entry.texture)) || !entry.texture) {
+        entry.width = entry.height = 0;
+        entry.format = DXGI_FORMAT_UNKNOWN;
+        return false;
+    }
+    entry.width = width;
+    entry.height = height;
+    entry.format = format;
+    entry.key.valid = false;
+    return true;
+}
+
 // 采样折算的实现见头文件声明处的说明；两个后端与无头光栅器共用这一份定义。
 // The implementation of the sampling fixup; see the header declaration for the contract. Both backends and
 // the headless rasterizer share this one definition.
@@ -3290,6 +3323,60 @@ bool GpuDraw11::EnsureGameFrameSrv(ID3D11Texture2D* texture) {
         return false;
     }
     return true;
+}
+
+// 底图模糊缓存的内容哈希（FNV-1a）：图层参数、滤镜链、内容实例字节、目标尺寸与图集版本一起混合，
+// 任何一处变化都立即重算。实例走聚合初始化，所有字段含尾部填充都确定为零，字节哈希跨帧稳定。
+// Content hash for the backdrop blur cache (FNV-1a): layer params, filter chain, content instance bytes,
+// target size and atlas revisions are mixed together, so any change recomputes immediately. Instances are
+// aggregate-initialized, so every field including tail padding is deterministically zero and the byte hash
+// is stable across frames.
+std::uint64_t HashBackdropLayerContent(const GpuDrawBatch& batch,
+                                       const std::vector<GpuDrawBatch::Instance>& geometry,
+                                       const GpuDrawBatch::LayerOperation& layer,
+                                       unsigned width, unsigned height, DXGI_FORMAT format) {
+    std::uint64_t hash = 14695981039346656037ull;
+    const auto mix = [&hash](const void* data, std::size_t bytes) {
+        const auto* p = static_cast<const unsigned char*>(data);
+        for (std::size_t i = 0; i < bytes; ++i) {
+            hash ^= p[i];
+            hash *= 1099511628211ull;
+        }
+    };
+    const auto mixValue = [&mix](const auto& value) { mix(&value, sizeof(value)); };
+    mixValue(layer.layer.left);
+    mixValue(layer.layer.top);
+    mixValue(layer.layer.right);
+    mixValue(layer.layer.bottom);
+    mixValue(layer.layer.opacity);
+    mixValue(layer.layer.filter_count);
+    mixValue(layer.layer.include_game_frame);
+    mixValue(layer.blend);
+    mixValue(layer.skipWhenUnsupported);
+    mixValue(width);
+    mixValue(height);
+    mixValue(format);
+    for (const auto& filter : layer.filters) {
+        mixValue(filter.kind);
+        mixValue(filter.radius);
+        mixValue(filter.quality);
+        mixValue(filter.edge);
+        mixValue(filter.offset);
+        mixValue(filter.spread);
+        mixValue(filter.color);
+        mixValue(filter.matrix);
+        mixValue(filter.matrix_amount);
+        mixValue(filter.amount);
+        mixValue(filter.seed);
+    }
+    if (layer.instanceIndex < geometry.size()) {
+        const std::size_t end =
+            (std::min)(static_cast<std::size_t>(layer.endInstanceIndex), geometry.size());
+        for (std::size_t i = layer.instanceIndex; i < end; ++i) mix(&geometry[i], sizeof(geometry[i]));
+    }
+    mixValue(batch.GlyphRevision());
+    mixValue(batch.UiRevision());
+    return hash;
 }
 
 bool GpuDraw11::Record(ID3D11DeviceContext* context, ID3D11RenderTargetView* target,
@@ -3670,6 +3757,76 @@ bool GpuDraw11::Record(ID3D11DeviceContext* context, ID3D11RenderTargetView* tar
             const bool wantsGameFrame = layer.layer.include_game_frame != 0;
             const bool seedGameFrame = wantsGameFrame && gameFrame.d3d11 &&
                 gameFrame.format == layerFormat && gameFrame.width == width && gameFrame.height == height;
+            // 底图模糊输出缓存（仅 include_game_frame 层）：副本按记录帧刷新一次，但模糊重算按
+            // kBackdropBlurRecomputeIntervalMs 节流，其余提交把缓存的模糊输出拷回层目标后直接合成；
+            // 内容哈希变化立即重算。缓存纹理只存图层范围大小的最终输出。
+            // Backdrop blur output cache (include_game_frame layers only): the copy refreshes once per
+            // recorded frame, but blur recomputation is throttled to kBackdropBlurRecomputeIntervalMs; every
+            // other submit copies the cached blur output back into the layer target and composites directly.
+            // A content-hash change recomputes immediately. The cache texture holds only the bounds-sized
+            // final output.
+            BackdropBlurCacheEntry* blurCacheEntry = nullptr;
+            std::uint64_t blurCacheHash = 0;
+            LONG cacheX0 = 0, cacheY0 = 0, cacheX1 = 0, cacheY1 = 0;
+            if (wantsGameFrame) {
+                for (auto& candidate : backdropBlurCache_) {
+                    if (candidate.key.left == layer.layer.left && candidate.key.top == layer.layer.top &&
+                        candidate.key.right == layer.layer.right &&
+                        candidate.key.bottom == layer.layer.bottom) {
+                        blurCacheEntry = &candidate;
+                        break;
+                    }
+                }
+                if (!blurCacheEntry) {
+                    if (backdropBlurCache_.size() >= 8) {
+                        // 容量上限：淘汰最久没有重算的条目（D3D11 拷贝命令列表持有纹理引用，释放安全）。
+                        auto oldest = backdropBlurCache_.begin();
+                        for (auto it = backdropBlurCache_.begin(); it != backdropBlurCache_.end(); ++it)
+                            if (it->key.lastRecomputeMs < oldest->key.lastRecomputeMs) oldest = it;
+                        *oldest = BackdropBlurCacheEntry{};
+                        blurCacheEntry = &*oldest;
+                    } else {
+                        backdropBlurCache_.push_back(BackdropBlurCacheEntry{});
+                        blurCacheEntry = &backdropBlurCache_.back();
+                    }
+                    blurCacheEntry->key.left = layer.layer.left;
+                    blurCacheEntry->key.top = layer.layer.top;
+                    blurCacheEntry->key.right = layer.layer.right;
+                    blurCacheEntry->key.bottom = layer.layer.bottom;
+                }
+                blurCacheHash = HashBackdropLayerContent(batch, geometry, layer, width, height, layerFormat);
+                cacheX0 = (std::max)(0L, static_cast<LONG>(std::floor(layer.layer.left)));
+                cacheY0 = (std::max)(0L, static_cast<LONG>(std::floor(layer.layer.top)));
+                cacheX1 = (std::min)(static_cast<LONG>(width), static_cast<LONG>(std::ceil(layer.layer.right)));
+                cacheY1 = (std::min)(static_cast<LONG>(height), static_cast<LONG>(std::ceil(layer.layer.bottom)));
+                const unsigned cacheW = static_cast<unsigned>(cacheX1 - cacheX0);
+                const unsigned cacheH = static_cast<unsigned>(cacheY1 - cacheY0);
+                const ULONGLONG now = GetTickCount64();
+                const bool contentChanged =
+                    !blurCacheEntry->key.valid || blurCacheEntry->key.contentHash != blurCacheHash;
+                const bool blurDue = seedGameFrame && gameFrame.tick != blurCacheEntry->key.copyTick &&
+                    (now - blurCacheEntry->key.lastRecomputeMs) >= kBackdropBlurRecomputeIntervalMs;
+                const bool cacheHit = !contentChanged && !blurDue && blurCacheEntry->key.valid &&
+                    blurCacheEntry->format == layerFormat && blurCacheEntry->width == cacheW &&
+                    blurCacheEntry->height == cacheH && cacheW && cacheH;
+                if (cacheHit && EnsureLayerTarget(depth, width, height, layerFormat)) {
+                    // 命中缓存：把缓存的模糊输出拷回层目标的图层范围，跳过铺底、内容绘制与滤镜链。
+                    // Cache hit: copy the cached blur output back into the layer target's bounds region,
+                    // skipping seeding, content rendering and the filter chain.
+                    ID3D11ShaderResourceView* noSample[1]{};
+                    context->PSSetShaderResources(2, 1, noSample);
+                    const D3D11_BOX box{ 0, 0, 0, cacheW, cacheH, 1 };
+                    context->CopySubresourceRegion(layerTargets_[depth].texture.Get(), 0,
+                                                   static_cast<UINT>(cacheX0), static_cast<UINT>(cacheY0), 0,
+                                                   blurCacheEntry->texture.Get(), 0, &box);
+                    const unsigned composite = compositeInstances[op];
+                    if (!drawRange(composite, composite + 1, destination, layerTargets_[depth].srv.Get()))
+                        return false;
+                    cursor = layer.endInstanceIndex;
+                    op = layer.endOperationIndex + 1;
+                    continue;
+                }
+            }
             if ((wantsGameFrame && !seedGameFrame) || !EnsureLayerTarget(depth, width, height, layerFormat)) {
                 LogLayerDegrade(wantsGameFrame && !seedGameFrame ? LayerDegrade::GameFrame
                                                                  : LayerDegrade::LayerTarget);
@@ -3703,8 +3860,32 @@ bool GpuDraw11::Record(ID3D11DeviceContext* context, ID3D11RenderTargetView* tar
             // 滤镜链中途失败时保留已经画好的层内容：合成照常进行，只是不带剩下的滤镜。
             // A failure inside the chain keeps the layer content already drawn: the composite still happens,
             // just without the remaining filters.
-            if (!ApplyLayerFilters(context, depth, layer, width, height, layerFormat, destination))
-                LogLayerDegrade(LayerDegrade::FilterChain);
+            const bool filtersOk =
+                ApplyLayerFilters(context, depth, layer, width, height, layerFormat, destination);
+            if (!filtersOk) LogLayerDegrade(LayerDegrade::FilterChain);
+            if (blurCacheEntry && filtersOk && seedGameFrame && cacheX1 > cacheX0 && cacheY1 > cacheY0) {
+                // 重算完成：把图层范围的最终滤镜输出存进缓存，供后续提交命中复用。
+                // Recomputation finished: store the bounds region's final filter output into the cache for
+                // later submits to hit.
+                const unsigned cacheW = static_cast<unsigned>(cacheX1 - cacheX0);
+                const unsigned cacheH = static_cast<unsigned>(cacheY1 - cacheY0);
+                if (EnsureBackdropBlurCacheTexture(*blurCacheEntry, cacheW, cacheH, layerFormat)) {
+                    // 拷贝前解开渲染目标与采样槽：层目标刚当过渲染目标/采样源，不得带着管线绑定参与拷贝。
+                    // Unbind render targets and the sample slot before copying: the layer target just served
+                    // as render target / sample source and must not take part in the copy while bound.
+                    context->OMSetRenderTargets(0, nullptr, nullptr);
+                    ID3D11ShaderResourceView* noSample[1]{};
+                    context->PSSetShaderResources(2, 1, noSample);
+                    const D3D11_BOX srcBox{ static_cast<UINT>(cacheX0), static_cast<UINT>(cacheY0), 0,
+                                            static_cast<UINT>(cacheX1), static_cast<UINT>(cacheY1), 1 };
+                    context->CopySubresourceRegion(blurCacheEntry->texture.Get(), 0, 0, 0, 0,
+                                                   layerTargets_[depth].texture.Get(), 0, &srcBox);
+                    blurCacheEntry->key.contentHash = blurCacheHash;
+                    blurCacheEntry->key.copyTick = gameFrame.tick;
+                    blurCacheEntry->key.lastRecomputeMs = GetTickCount64();
+                    blurCacheEntry->key.valid = true;
+                }
+            }
             const unsigned composite = compositeInstances[op];
             if (!drawRange(composite, composite + 1, destination, layerTargets_[depth].srv.Get())) return false;
             cursor = layer.endInstanceIndex;
@@ -4334,6 +4515,48 @@ bool GpuDraw12::EnsureLayerTarget(Frame& frame, unsigned slot, unsigned depth, u
     return true;
 }
 
+// 底图模糊缓存纹理（D3D12）：只存图层范围大小的最终滤镜输出，静止在 COPY_SOURCE；尺寸或格式变化时旧
+// 纹理退役保留而不是立即释放（在飞命令列表可能仍引用它，D3D12 不替应用保活），缓存纹理只有图层范围
+// 大小，内存可忽略。重建后条目内容失效，等待下次重算填充。
+// Backdrop blur cache texture (D3D12): holds only the bounds-sized final filter output, resting at
+// COPY_SOURCE; on size or format change the old texture is retired rather than released immediately (in-flight
+// command lists may still reference it and D3D12 does not keep resources alive for the app); cache textures
+// are only bounds-sized, so the memory is negligible. A rebuild invalidates the entry until the next
+// recomputation fills it.
+bool GpuDraw12::EnsureBackdropBlurCacheTexture(BackdropBlurCacheEntry& entry, unsigned width,
+                                                unsigned height, DXGI_FORMAT format) {
+    if (!width || !height || !device_) return false;
+    if (format == DXGI_FORMAT_UNKNOWN) format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    if (entry.texture && entry.width == width && entry.height == height && entry.format == format) return true;
+    if (entry.texture) retiredBackdropBlurTextures_.push_back(entry.texture);
+    entry.texture.Reset();
+    D3D12_HEAP_PROPERTIES heap{};
+    heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+    D3D12_RESOURCE_DESC desc{};
+    desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    desc.Width = width;
+    desc.Height = height;
+    desc.DepthOrArraySize = 1;
+    desc.MipLevels = 1;
+    desc.Format = format;
+    desc.SampleDesc.Count = 1;
+    desc.Flags = D3D12_RESOURCE_FLAG_NONE;  // 只做拷贝源/目标 / copy source/dest only
+    if (FAILED(device_->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+                                                D3D12_RESOURCE_STATE_COPY_SOURCE, nullptr,
+                                                IID_PPV_ARGS(&entry.texture))) ||
+        !entry.texture) {
+        entry.width = entry.height = 0;
+        entry.format = DXGI_FORMAT_UNKNOWN;
+        return false;
+    }
+    entry.state = D3D12_RESOURCE_STATE_COPY_SOURCE;
+    entry.width = width;
+    entry.height = height;
+    entry.format = format;
+    entry.key.valid = false;
+    return true;
+}
+
 bool GpuDraw12::EnsureSurfaceTarget(const std::string& name, unsigned slot, unsigned width, unsigned height) {
     if (name.empty() || slot >= frames_.size() || !width || !height) return false;
     const unsigned surface = SurfaceIndex(name);
@@ -4867,6 +5090,90 @@ bool GpuDraw12::Record(ID3D12GraphicsCommandList* list, unsigned slot, D3D12_CPU
             const bool wantsGameFrame = layer.layer.include_game_frame != 0;
             const bool seedGameFrame = wantsGameFrame && gameFrame.d3d12 &&
                 gameFrame.format == targetFormat_ && gameFrame.width == width && gameFrame.height == height;
+            // 底图模糊输出缓存（与 D3D11 同款，见 D3D11 处注释）：重算按
+            // kBackdropBlurRecomputeIntervalMs 节流，其余提交把缓存输出拷回层目标后直接合成。
+            // Backdrop blur output cache (same scheme as D3D11, see the comment there): recomputation
+            // throttled to kBackdropBlurRecomputeIntervalMs; every other submit copies the cached output back
+            // into the layer target and composites directly.
+            BackdropBlurCacheEntry* blurCacheEntry = nullptr;
+            std::uint64_t blurCacheHash = 0;
+            LONG cacheX0 = 0, cacheY0 = 0, cacheX1 = 0, cacheY1 = 0;
+            if (wantsGameFrame) {
+                for (auto& candidate : backdropBlurCache_) {
+                    if (candidate.key.left == layer.layer.left && candidate.key.top == layer.layer.top &&
+                        candidate.key.right == layer.layer.right &&
+                        candidate.key.bottom == layer.layer.bottom) {
+                        blurCacheEntry = &candidate;
+                        break;
+                    }
+                }
+                if (!blurCacheEntry) {
+                    if (backdropBlurCache_.size() >= 8) {
+                        // 容量上限：淘汰最久没有重算的条目，旧纹理退役保留（在飞命令列表可能仍引用它）。
+                        auto oldest = backdropBlurCache_.begin();
+                        for (auto it = backdropBlurCache_.begin(); it != backdropBlurCache_.end(); ++it)
+                            if (it->key.lastRecomputeMs < oldest->key.lastRecomputeMs) oldest = it;
+                        if (oldest->texture) retiredBackdropBlurTextures_.push_back(oldest->texture);
+                        *oldest = BackdropBlurCacheEntry{};
+                        blurCacheEntry = &*oldest;
+                    } else {
+                        backdropBlurCache_.push_back(BackdropBlurCacheEntry{});
+                        blurCacheEntry = &backdropBlurCache_.back();
+                    }
+                    blurCacheEntry->key.left = layer.layer.left;
+                    blurCacheEntry->key.top = layer.layer.top;
+                    blurCacheEntry->key.right = layer.layer.right;
+                    blurCacheEntry->key.bottom = layer.layer.bottom;
+                }
+                blurCacheHash = HashBackdropLayerContent(batch, geometry, layer, width, height, targetFormat_);
+                cacheX0 = (std::max)(0L, static_cast<LONG>(std::floor(layer.layer.left)));
+                cacheY0 = (std::max)(0L, static_cast<LONG>(std::floor(layer.layer.top)));
+                cacheX1 = (std::min)(static_cast<LONG>(width), static_cast<LONG>(std::ceil(layer.layer.right)));
+                cacheY1 = (std::min)(static_cast<LONG>(height), static_cast<LONG>(std::ceil(layer.layer.bottom)));
+                const unsigned cacheW = static_cast<unsigned>(cacheX1 - cacheX0);
+                const unsigned cacheH = static_cast<unsigned>(cacheY1 - cacheY0);
+                const ULONGLONG now = GetTickCount64();
+                const bool contentChanged =
+                    !blurCacheEntry->key.valid || blurCacheEntry->key.contentHash != blurCacheHash;
+                const bool blurDue = seedGameFrame && gameFrame.tick != blurCacheEntry->key.copyTick &&
+                    (now - blurCacheEntry->key.lastRecomputeMs) >= kBackdropBlurRecomputeIntervalMs;
+                const bool cacheHit = !contentChanged && !blurDue && blurCacheEntry->key.valid &&
+                    blurCacheEntry->format == targetFormat_ && blurCacheEntry->width == cacheW &&
+                    blurCacheEntry->height == cacheH && cacheW && cacheH;
+                if (cacheHit && EnsureLayerTarget(frame, slot, depth, width, height)) {
+                    // 命中缓存：层目标绕一圈 COPY_DEST 把缓存输出拷进图层范围，再直接转采样态合成。
+                    // Cache hit: round-trip the layer target through COPY_DEST to copy the cached output into
+                    // the bounds region, then straight to the sampled state for the composite.
+                    // 拷贝前重新绑定主根签名与采样描述符表（与铺底路径同款保护）：层目标可能还挂在采样槽上。
+                    // Re-bind the main root signature and sample table before copying (same guard as the
+                    // seeding path): the layer target may still be bound on a sample slot.
+                    list->SetGraphicsRootSignature(root_.Get());
+                    list->SetGraphicsRootDescriptorTable(3, srv);
+                    auto& target = frame.layerTargets[depth];
+                    auto& entry = *blurCacheEntry;
+                    Transition(list, target.texture.Get(), target.state, D3D12_RESOURCE_STATE_COPY_DEST);
+                    target.state = D3D12_RESOURCE_STATE_COPY_DEST;
+                    Transition(list, entry.texture.Get(), entry.state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                    entry.state = D3D12_RESOURCE_STATE_COPY_SOURCE;
+                    D3D12_TEXTURE_COPY_LOCATION dstLoc{};
+                    dstLoc.pResource = target.texture.Get();
+                    dstLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+                    D3D12_TEXTURE_COPY_LOCATION srcLoc{};
+                    srcLoc.pResource = entry.texture.Get();
+                    srcLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+                    const D3D12_BOX box{ 0, 0, 0, cacheW, cacheH, 1 };
+                    list->CopyTextureRegion(&dstLoc, static_cast<UINT>(cacheX0), static_cast<UINT>(cacheY0), 0,
+                                            &srcLoc, &box);
+                    Transition(list, target.texture.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
+                               D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+                    target.state = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+                    const unsigned composite = compositeInstances[op];
+                    drawRange(composite, composite + 1, destination, layerSrv(depth), true);
+                    cursor = layer.endInstanceIndex;
+                    op = layer.endOperationIndex + 1;
+                    continue;
+                }
+            }
             if ((wantsGameFrame && !seedGameFrame) || !EnsureLayerTarget(frame, slot, depth, width, height)) {
                 LogLayerDegrade(wantsGameFrame && !seedGameFrame ? LayerDegrade::GameFrame
                                                                  : LayerDegrade::LayerTarget);
@@ -4915,8 +5222,49 @@ bool GpuDraw12::Record(ID3D12GraphicsCommandList* list, unsigned slot, D3D12_CPU
             // 与 D3D11 一致：滤镜链中途失败时保留层内容，合成照常进行，只是不带剩下的滤镜。
             // Same as D3D11: a mid-chain failure keeps the layer content and the composite still happens,
             // just without the remaining filters.
-            if (!ApplyLayerFilters(list, frame, slot, depth, layer, width, height, destination))
-                LogLayerDegrade(LayerDegrade::FilterChain);
+            const bool filtersOk = ApplyLayerFilters(list, frame, slot, depth, layer, width, height, destination);
+            if (!filtersOk) LogLayerDegrade(LayerDegrade::FilterChain);
+            if (blurCacheEntry && filtersOk && seedGameFrame && cacheX1 > cacheX0 && cacheY1 > cacheY0) {
+                // 重算完成：把图层范围的最终滤镜输出存进缓存（层目标绕一圈 COPY_SOURCE，缓存纹理绕一圈
+                // COPY_DEST 后回到静止态），供后续提交命中复用。
+                // Recomputation finished: store the bounds region's final filter output into the cache (the
+                // layer target round-trips through COPY_SOURCE, the cache texture through COPY_DEST back to
+                // its resting state), for later submits to hit.
+                const unsigned cacheW = static_cast<unsigned>(cacheX1 - cacheX0);
+                const unsigned cacheH = static_cast<unsigned>(cacheY1 - cacheY0);
+                if (EnsureBackdropBlurCacheTexture(*blurCacheEntry, cacheW, cacheH, targetFormat_)) {
+                    // 拷贝前重新绑定主根签名与采样描述符表（与铺底路径同款保护）。
+                    // Re-bind the main root signature and sample table before copying (same guard as the
+                    // seeding path).
+                    list->SetGraphicsRootSignature(root_.Get());
+                    list->SetGraphicsRootDescriptorTable(3, srv);
+                    auto& target = frame.layerTargets[depth];
+                    auto& entry = *blurCacheEntry;
+                    Transition(list, target.texture.Get(), target.state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                    target.state = D3D12_RESOURCE_STATE_COPY_SOURCE;
+                    Transition(list, entry.texture.Get(), entry.state, D3D12_RESOURCE_STATE_COPY_DEST);
+                    entry.state = D3D12_RESOURCE_STATE_COPY_DEST;
+                    D3D12_TEXTURE_COPY_LOCATION dstLoc{};
+                    dstLoc.pResource = entry.texture.Get();
+                    dstLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+                    D3D12_TEXTURE_COPY_LOCATION srcLoc{};
+                    srcLoc.pResource = target.texture.Get();
+                    srcLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+                    const D3D12_BOX box{ static_cast<UINT>(cacheX0), static_cast<UINT>(cacheY0), 0,
+                                         static_cast<UINT>(cacheX1), static_cast<UINT>(cacheY1), 1 };
+                    list->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, &box);
+                    Transition(list, target.texture.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE,
+                               D3D12_RESOURCE_STATE_RENDER_TARGET);
+                    target.state = D3D12_RESOURCE_STATE_RENDER_TARGET;
+                    Transition(list, entry.texture.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
+                               D3D12_RESOURCE_STATE_COPY_SOURCE);
+                    entry.state = D3D12_RESOURCE_STATE_COPY_SOURCE;
+                    entry.key.contentHash = blurCacheHash;
+                    entry.key.copyTick = gameFrame.tick;
+                    entry.key.lastRecomputeMs = GetTickCount64();
+                    entry.key.valid = true;
+                }
+            }
             // Filter passes narrow both rasterizer rectangles to their working region.
             // Restore the parent coordinates even if a later pass failed.
             if (layer.layer.filter_count) {

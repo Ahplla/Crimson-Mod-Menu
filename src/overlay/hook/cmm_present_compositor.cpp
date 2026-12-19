@@ -1067,7 +1067,10 @@ void PresentBackend::ReleaseGameFrameTexture() {
     m_gameFrameSource.height = 0;
     m_gameFrameSource.format = DXGI_FORMAT_UNKNOWN;
     m_copyGameFrame = false;
-    m_gameFrameLastCaptureTick = 0;
+    // 去重键清空（下一次提交重新拷贝），代际计数保持单调递增不清零。
+    // The dedupe key is cleared (the next submit captures again); the generation counter stays monotonic.
+    m_gameFrameCapturedBatch = nullptr;
+    m_gameFrameCapturedSerial = 0;
 }
 
 // 色彩空间可在不重建交换链时切换。按需保留两种目标格式的管线和图层，直到绑定释放。
@@ -1230,29 +1233,33 @@ bool PresentBackend::SubmitD3D12(IDXGISwapChain* swapChain, ID3D12CommandQueue* 
     // wiping the demand, retained-batch submits), so the backdrop flickers in and out; deciding at submit
     // time pairs the copy strictly with its consumer (the layers in the same batch), same frame.
     // Matches the on-the-spot decision SubmitNativeHud already makes (~line 1704).
-    // 在提交时刻即时决策的基础上改为“缓存 + 节流刷新”：副本纹理跨帧保留，只有缓存无效（从未拷下、
-    // 或尺寸/格式变化）或距上次成功拷贝超过 kGameFrameRefreshIntervalMs 才真正拷贝，其余提交直接复用
-    // 上一份有效副本并照常把视图交给记录器。post-FG 下每帧有多次底层呈现，逐提交拷贝会让底图内容在
-    // 真实帧/插帧与两条呈现流之间来回跳变，副本偶尔取不到时整层还会退化——肉眼就是闪烁。模组明确不要求
-    // 逐帧及时，按 250ms 节流刷新即可停止闪烁，同时成倍降低整帧拷贝开销。
-    // On top of the submit-time decision, the copy now works as "cache + throttled refresh": the copy texture
-    // persists across frames and is only re-copied when the cache is invalid (never captured, or size/format
-    // changed) or the refresh interval since the last successful capture has elapsed; every other submit
-    // reuses the last valid copy and still hands its view to the recorder. Under post-FG each frame sees
-    // several underlying presents, so copying on every submit makes the backdrop jump between real/generated
-    // frames and the two present streams, and a temporarily unavailable copy degrades the whole layer —
-    // visible flicker. The mod explicitly does not need per-frame timeliness, so a 250 ms throttle stops the
-    // flicker and cuts the full-frame copy cost by an order of magnitude.
-    const bool wantsGameFrameCopy = m_copyGameFrame || nativeBatch.GameFrameRequested();
-    const ULONGLONG frameTick = GetTickCount64();
+    // 拷贝改为“每记录帧一次”去重：批次序列号变化（新的一帧录制完成）才真正拷贝，同一批次的多次提交
+    // （post-FG 下真实帧与插帧共用一个批次、两条呈现流都可能提交它）复用同一份副本——副本内容在一个
+    // 应用帧内不再来回跳变，底图随应用帧刷新（60fps 下每帧新鲜，满足至少 30fps）。拷贝失败时保留上一份
+    // 有效副本并照常把视图交给记录器（不降级、不闪烁）。模糊重算的节流在渲染器的底图模糊缓存里
+    // （kBackdropBlurRecomputeIntervalMs），不在这里限制副本新鲜度。
+    // The copy is now deduped to once per recorded frame: a changed batch serial (a new frame finished
+    // recording) triggers a real copy, while repeated submissions of the same batch (under post-FG the real
+    // and generated frames share one batch and both present streams may submit it) reuse the same copy — the
+    // copy content no longer jumps back and forth within one app frame, and the backdrop refreshes with the
+    // app frame rate (fresh every frame at 60fps, satisfying the at-least-30fps requirement). A failed copy
+    // keeps the last valid copy and still hands its view to the recorder (no degrade, no flicker). The blur
+    // recomputation throttle lives in the renderer's backdrop blur cache
+    // (kBackdropBlurRecomputeIntervalMs), not here — this stage never limits copy freshness.
+    const bool wantsGameFrameCopy = nativeBatch.GameFrameRequested() ||
+        (m_copyGameFrame && &nativeBatch == &m_overlayBatch);
     bool gameFrameCacheUsable = GameFrameCacheUsable(wantedCopyFormat);
-    const bool gameFrameRefreshDue = !gameFrameCacheUsable ||
-        (frameTick - m_gameFrameLastCaptureTick) >= kGameFrameRefreshIntervalMs;
+    const bool newRecordedFrame = &nativeBatch != m_gameFrameCapturedBatch ||
+        nativeBatch.Serial() != m_gameFrameCapturedSerial;
     bool capture = false;
-    if (wantsGameFrameCopy && gameFrameRefreshDue) {
+    if (wantsGameFrameCopy && (!gameFrameCacheUsable || newRecordedFrame)) {
         capture = EnsureGameFrameTexture() && m_gameFrameSource.d3d12 &&
             m_gameFrameSource.format == wantedCopyFormat;
-        if (capture) m_gameFrameLastCaptureTick = frameTick;
+        if (capture) {
+            m_gameFrameCapturedBatch = &nativeBatch;
+            m_gameFrameCapturedSerial = nativeBatch.Serial();
+            ++m_gameFrameCaptureTick;
+        }
         // 拷贝尝试可能重建了副本纹理（尺寸/格式变化时旧副本已释放）：之后重新评估缓存是否仍可复用。
         // The capture attempt may have rebuilt the copy texture (the old copy is released on a size/format
         // change); re-evaluate cache usability afterwards.
@@ -1354,6 +1361,7 @@ bool PresentBackend::SubmitD3D12(IDXGISwapChain* swapChain, ID3D12CommandQueue* 
         gameFrame.format = m_gameFrameSource.format;
         gameFrame.width = m_gameFrameSource.width;
         gameFrame.height = m_gameFrameSource.height;
+        gameFrame.tick = m_gameFrameCaptureTick;
     }
     if (!draw->Record(list, static_cast<unsigned>(slot), target, m_width, m_height, nativeBatch, white,
                       gameFrame)) {
@@ -1469,21 +1477,25 @@ bool PresentBackend::SubmitD3D11(IDXGISwapChain* swapChain, const rendering::Gpu
     // SubmitD3D12 comment), not solely from the demand cache declared one frame ahead on the recording
     // thread, so no copy is lost when recording and submission belong to two present streams under
     // frame generation.
-    // 与 D3D12 同款“缓存 + 节流刷新”（见 SubmitD3D12 注释）：缓存有效且未到刷新间隔的提交复用上一份
-    // 副本并照常交视图，只在缓存无效或超过 kGameFrameRefreshIntervalMs 才真正拷贝。
-    // Same "cache + throttled refresh" as D3D12 (see the SubmitD3D12 comment): submits with a valid cache
-    // inside the refresh interval reuse the previous copy and still hand over its view; only an invalid cache
-    // or an elapsed kGameFrameRefreshIntervalMs triggers a real copy.
-    const bool wantsGameFrameCopy = m_copyGameFrame || nativeBatch.GameFrameRequested();
-    const ULONGLONG frameTick = GetTickCount64();
+    // 与 D3D12 同款“每记录帧一次”去重（见 SubmitD3D12 注释）：批次序列号变化才真正拷贝，同一批次的
+    // 多次提交复用同一份副本；拷贝失败保留上一份有效副本并照常交视图。
+    // Same "once per recorded frame" dedupe as D3D12 (see the SubmitD3D12 comment): a changed batch serial
+    // triggers a real copy, repeated submissions of the same batch reuse the same copy; a failed copy keeps
+    // the last valid copy and still hands over its view.
+    const bool wantsGameFrameCopy = nativeBatch.GameFrameRequested() ||
+        (m_copyGameFrame && &nativeBatch == &m_overlayBatch);
     bool gameFrameCacheUsable = GameFrameCacheUsable(wantedCopyFormat);
-    const bool gameFrameRefreshDue = !gameFrameCacheUsable ||
-        (frameTick - m_gameFrameLastCaptureTick) >= kGameFrameRefreshIntervalMs;
+    const bool newRecordedFrame = &nativeBatch != m_gameFrameCapturedBatch ||
+        nativeBatch.Serial() != m_gameFrameCapturedSerial;
     bool capture = false;
-    if (wantsGameFrameCopy && gameFrameRefreshDue) {
+    if (wantsGameFrameCopy && (!gameFrameCacheUsable || newRecordedFrame)) {
         capture = EnsureGameFrameTexture() && m_gameFrameTexture11 &&
             m_gameFrameSource.format == wantedCopyFormat;
-        if (capture) m_gameFrameLastCaptureTick = frameTick;
+        if (capture) {
+            m_gameFrameCapturedBatch = &nativeBatch;
+            m_gameFrameCapturedSerial = nativeBatch.Serial();
+            ++m_gameFrameCaptureTick;
+        }
         gameFrameCacheUsable = GameFrameCacheUsable(wantedCopyFormat);
     }
     const bool convertCapture = capture && wantedCopyFormat != m_format;
@@ -1543,6 +1555,7 @@ bool PresentBackend::SubmitD3D11(IDXGISwapChain* swapChain, const rendering::Gpu
         gameFrame.format = m_gameFrameSource.format;
         gameFrame.width = m_gameFrameSource.width;
         gameFrame.height = m_gameFrameSource.height;
+        gameFrame.tick = m_gameFrameCaptureTick;
     }
     if (!m_nativeDraw11.Record(m_d3d11DrawCtx, target, m_width, m_height, nativeBatch, white, gameFrame)) {
         rtv->Release();
