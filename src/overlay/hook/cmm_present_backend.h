@@ -240,9 +240,6 @@ private:
     // texture (a R10G10B10A2 back buffer cannot be CopyResource'd into it); other modes keep the back-buffer
     // format and do a plain same-format full-frame copy.
     bool EnsureGameFrameTexture();
-    // 副本缓存是否仍可复用：纹理存在且尺寸、格式与本帧口径一致。
-    // Whether the cached copy is still reusable: the texture exists and its size and format match this frame's rule.
-    bool GameFrameCacheUsable(DXGI_FORMAT wantedFormat) const noexcept;
     // 释放副本纹理、视图与句柄
     // Release the copy texture, its view and the handles
     void ReleaseGameFrameTexture();
@@ -396,17 +393,6 @@ private:
     ID3D11RenderTargetView*   m_gameFrameRtv11 = nullptr;
     bool                      m_gameFrameDemand = false;
     bool                      m_copyGameFrame = false;
-    // 副本去重与代际：拷贝按“每记录帧一次”执行——提交的批次指针或序列号变化（新的一帧录制完成）才真正
-    // 拷贝，同一批次的多次提交（帧生成下真实帧与插帧共用批次）复用同一份副本；拷贝失败保留上一份有效
-    // 副本。代际计数每次成功拷贝递增、单调不减，供渲染器的底图模糊缓存判断内容是否更新。
-    // Copy dedupe and generation: the copy runs once per recorded frame — a changed batch pointer or serial
-    // (a new frame finished recording) triggers a real copy, while repeated submissions of the same batch
-    // (real and generated frames share one batch under frame generation) reuse the same copy; a failed copy
-    // keeps the last valid copy. The generation counter increments on every successful capture, monotonically,
-    // and lets the renderer's backdrop blur cache tell whether the content actually changed.
-    const rendering::GpuDrawBatch* m_gameFrameCapturedBatch = nullptr;
-    std::uint64_t               m_gameFrameCapturedSerial = 0;
-    std::uint64_t               m_gameFrameCaptureTick = 0;
     // 提交审计（回归测试读取）；与仅测试使用的录制失败注入。
     // The submit audit (read by the regression test) and the test-only record-failure injection.
     SubmitAudit               m_audit;
