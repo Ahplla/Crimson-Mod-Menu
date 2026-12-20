@@ -9,22 +9,26 @@ Official Discord server: [url=https://discord.gg/ddgbFyhcxB]https://discord.gg/d
 
 [size=4][b]1.7.0 - 2026-12-15[/b][/size]
 
-[b]Fixed[/b]
+[b]Rendering & Performance[/b]
 
 [list]
-[*]Menu no longer falls back to slow software drawing on Linux and SteamOS through Proton.
-[*]The Back hint stays last in every footer, including third level pages.
-[*]A mod saved as disabled now starts disabled instead of switching off one frame later.
-[*]Saving after a tab refresh no longer drops pending edits.
-[*]A failed save keeps the edits pending, and a successful automatic retry clears the error.
+[*]Replaced the legacy Direct2D and DirectWrite rendering paths with native Direct3D 11 and Direct3D 12 rendering. The menu retains DirectComposition support on Windows.
+[*]Removed the software rendering fallback that caused severe menu slowdown under Proton on Linux and SteamOS.
 [/list]
 
-[b]Added[/b]
+[b]Menu & Controls[/b]
 
 [list]
-[*]Mods are listed in natural order by name, with Crimson Mod Menu kept at the top.
-[*]Large dropdowns open a searchable picker instead of truncating their choices.
-[*]A compact performance overlay switch draws a small diagnostics readout in a chosen screen corner, with its own opacity and colour, above every mod layer, the menu and dialogs.
+[*]Added native DualSense input over USB and Bluetooth without requiring Steam Input. Auto is now the first controller icon style and follows the active input.
+[*]Mods are sorted by name in natural order, with Crimson Mod Menu kept at the top. Large dropdowns now open a searchable picker.
+[*]Added a compact performance readout with a configurable screen corner, opacity and color. The Diagnostics page now displays independent charts with their own scales.
+[/list]
+
+[b]For Mod Authors[/b]
+
+[list]
+[*]Added a unified drawing API for overlays and custom menu content. It supports game fonts, paths, meshes, resident images, shape clipping, gradients, blend modes and offscreen effects.
+[*]The API v1 function table and registration ABI are preserved. Calls to retired drawing functions return an error. Mods that use the old drawing functions should migrate to DrawList or submit_draw_commands.
 [/list]
 
 Special thanks to Ratrider and Ahplla for their reports, pull requests and testing!
