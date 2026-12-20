@@ -1,6 +1,6 @@
 # Rendering and display
 
-Crimson Mod Menu provides Present and DirectComposition for the menu and command overlays. Change the renderer under General, Configuration & Saving, then restart the game. The same setting is available in CrimsonModMenu.ini. See [renderer settings](Configuration.md#switching-the-overlay-renderer).
+Crimson Mod Menu uses native Direct3D 11 and Direct3D 12 rendering. Present and DirectComposition are available for the menu and command overlays. Change the renderer under General, Configuration & Saving, then restart the game. The same setting is available in CrimsonModMenu.ini. See [renderer settings](Configuration.md#switching-the-overlay-renderer).
 
 | Renderer | When to use it | Registered layers |
 | --- | --- | --- |
@@ -17,15 +17,15 @@ The SDK collects commands and submits them through the existing CrimsonModMenuAp
 | --- | --- |
 | Text, lines, rectangles, rounded rectangles, ellipses, BGRA images and polygon paths | Supported by both routes. Text uses the active game-language font stack and then installed font fallback. |
 | Rectangular, elliptical and polygon clip scopes | Both GPU routes support eight combined nested scopes, including up to four polygon paths with at most 32 vertices each. Ellipse and polygon edges receive one pixel antialiasing. |
-| Affine transform and opacity scopes | Transform scopes are accepted only by the Surface callback. The Surface callback applies opacity per primitive; the GPU batch rejects transform and opacity scopes. |
+| Affine transform and opacity scopes | GPU batches and custom drawing callbacks accept these scopes. Opacity applies per primitive outside an isolated layer. |
 | Two-stop linear gradient | Supported by the Surface callback and GPU batch. |
 | Radial and conic gradients, repeat and mirror tiling | The GPU batch implements these modes through the paint parameters. |
 | Normal, Multiply, Screen, Add, DstOut, DstIn and SrcIn blending | Applied by the GPU command batch when supplied through CrimsonDrawPaint. |
 | Layer bounds and opacity | Both routes accept layer scopes. The Surface callback clips the bounded area and applies opacity per primitive, and the GPU batch isolates the content offscreen and composites it back. |
-| Indexed textured meshes | The drawer builds them, but the host command consumer refuses the mesh command, so a submission that carries one returns zero. |
-| Layer filter chains, including blur, shadow, tint, noise and color matrix | Descriptors are declared and accepted by the command consumer. The GPU renderers refuse a batch that carries a filtered layer, and the Surface route draws the layer without filters and logs once. |
-| Game-frame backdrop sampling | Rejected by all current hosts because no game-frame sampler is connected to the drawing API. |
-| Named offscreen surfaces and drawing a stored surface back as an image | Not implemented. These commands are rejected. Pixel readback is unavailable. |
+| Indexed textured meshes | GPU command batches draw textured triangles with per-vertex positions, UV coordinates and colors. |
+| Layer filter chains, including blur, shadow, tint, noise and color matrix | Native GPU rendering applies the filter chain to a bounded layer and composites it back with group opacity. |
+| Game-frame backdrop sampling | Supported by eligible Present paths. DirectComposition returns failure for requests that require a game-frame copy. |
+| Named offscreen surfaces | GPU command batches can draw into @aux and @aux2 and sample their contents. The public API provides no CPU pixel readback. |
 
 Check the return value of every submission. A failed submission means the requested command batch was not accepted; draw a fallback only when the mod can preserve the intended behavior. Do not assume a declared enum or a populated function-table slot means the active renderer implements the effect. The table above describes behavior currently observable by mods.
 
@@ -41,4 +41,4 @@ Overlay render contexts report hdr_mode (0 for SDR, 1 for scRGB, 2 for HDR10 PQ)
 
 Test the same view with the menu closed and open. Keep resolution, HDR mode, frame generation and Wine or Proton version fixed between comparisons. Verify the menu and registered overlays after changing window size and restarting the game with each renderer. In HDR, check text contrast and panel colors against the same scene before and after changing display mode.
 
-Enable Record performance diagnostics to compare the host and mod drawing costs separately. The compact performance overlay adds a white frame rate history line. For a rendering problem include the renderer selection, display mode and the affected view. See [performance diagnostics](Usage.md#read-performance-diagnostics) and [troubleshooting](Troubleshooting.md).
+Enable Record performance diagnostics to compare the host and mod drawing costs separately. The compact performance overlay shows the current readings. For a rendering problem include the renderer selection, display mode and the affected view. See [performance diagnostics](Usage.md#read-performance-diagnostics) and [troubleshooting](Troubleshooting.md).

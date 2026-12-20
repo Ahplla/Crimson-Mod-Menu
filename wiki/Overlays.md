@@ -61,7 +61,7 @@ static const char* OverlayBackendLabel(const CrimsonModMenuApiV1* api) {
 
 ## Registering a layer
 
-Use set_draw_layer with the mod ID, a stable layer ID and a CrimsonDrawLayer. Set struct_size to sizeof(CrimsonDrawLayer). The layer member contains the display name, callback, user data, order and enabled state. Use CRIMSON_OVERLAY_CONTENT for a new layer that preserves player preferences. Combine CRIMSON_OVERLAY_CONTENT, CRIMSON_OVERLAY_ORDER and CRIMSON_OVERLAY_ENABLED to set order and visibility explicitly. Set CRIMSON_OVERLAY_ENABLED or CRIMSON_OVERLAY_ORDER alone to update one property. Pass a null descriptor to remove a layer. The host currently rejects CRIMSON_OVERLAY_GAME_FRAME on every backend because no renderer can yet sample the copied game frame. A layer effect with include_game_frame is also rejected. Check the registration or submission result and keep a fallback. Present access to the game swap chain alone does not make backdrop sampling available.
+Use set_draw_layer with the mod ID, a stable layer ID and a CrimsonDrawLayer. Set struct_size to sizeof(CrimsonDrawLayer). The layer member contains the display name, callback, user data, order and enabled state. Use CRIMSON_OVERLAY_CONTENT for a new layer that preserves player preferences. Combine CRIMSON_OVERLAY_CONTENT, CRIMSON_OVERLAY_ORDER and CRIMSON_OVERLAY_ENABLED to set order and visibility explicitly. Set CRIMSON_OVERLAY_ENABLED or CRIMSON_OVERLAY_ORDER alone to update one property. Pass a null descriptor to remove a layer. The Present backend can provide a game-frame backdrop. DirectComposition rejects a game-frame declaration or a command batch requesting game-frame sampling.
 
 One content layer may provide either callback or both. Set layer.on_render for drawing commands, present for native Present work, or both when the native callback captures same-frame scene data that the command callback then uses. A content request with neither callback is rejected. A property-only request must leave present and lifetime empty. Both callbacks receive layer.user_data and share the layer's callback lifetime.
 
@@ -83,10 +83,10 @@ Check get_overlay_backend before requiring native rendering. DirectComposition s
 | CRIMSON_OVERLAY_CONTENT | 1 | display_name, on_render, user_data |
 | CRIMSON_OVERLAY_ORDER | 2 | z_order |
 | CRIMSON_OVERLAY_ENABLED | 4 | enabled |
-| CRIMSON_OVERLAY_GAME_FRAME | 8 | Declares that a command layer needs the game frame; the host refuses the declaration while no backend can supply a frame |
-| CRIMSON_OVERLAY_ALL | 15 | Content, order, enabled state and the game frame declaration |
+| CRIMSON_OVERLAY_GAME_FRAME | 8 | Declares that a command layer needs the game frame. Requires a Present backend with backdrop support |
+| CRIMSON_OVERLAY_ALL | 7 | Content, order and enabled state |
 
-The game frame declaration is refused, not silently degraded: the setting call returns 0, the layer is not registered, the caller draws its own fallback and the host writes one log line the first time it refuses. A composition host cannot supply the frame under any setting, with or without the isolation option, and no backend supplies it yet, so the declaration is refused at present. Accepting one would only record that the layer needs the frame; it would not hand the layer a texture.
+When the backend cannot provide the game frame, registration returns 0 before retaining the callback lifetime. A successful declaration records the requirement. The mod can use layer backdrop filters or sample the read-only @background surface on a supported command batch.
 
 CrimsonDrawLayer adds struct_size, the native present callback and an optional CrimsonCallbackLifetime to the same descriptor, so one registration call can configure command drawing, native Present work, or both on one content layer. The samples below register borrowed user_data, which the mod keeps alive itself. [Lifetime](#lifetime) shows the owned form that hands the state to a retain and release pair.
 
@@ -324,16 +324,16 @@ Call submit_draw_commands or Client::Submit inside a command layer, custom page 
 | CRIMSON_DRAW_BGRA | Bounding box, pixels, pixel_width, pixel_height, stride and byte_count |
 | CRIMSON_DRAW_MESH | Indexed mesh vertices with position, straight RGBA color and normalized UV, plus a BGRA8 texture |
 | CRIMSON_DRAW_FILL_RECT_GRADIENT | Bounding box, color as the first stop, color_secondary as the second stop and gradient_vertical for the axis |
-| CRIMSON_DRAW_PATH_FILL, CRIMSON_DRAW_PATH_STROKE | path_points and path_point_count, with at most 1024 points. Set color and the stroke width when outlining |
+| CRIMSON_DRAW_PATH_FILL, CRIMSON_DRAW_PATH_STROKE | path_points and path_point_count, with at most 1024 points for fills and 65536 points for strokes. Set color and the stroke width when outlining |
 | CRIMSON_DRAW_STATE_CLIP, CRIMSON_DRAW_STATE_TRANSFORM, CRIMSON_DRAW_STATE_OPACITY | Clip bounds, six affine values or the opacity in state[0], respectively |
 | CRIMSON_DRAW_STATE_POP | Close the innermost state |
 | CRIMSON_DRAW_EDITOR | Bounds, editor handle and optional editor_style |
-| CRIMSON_DRAW_LAYER_BEGIN, CRIMSON_DRAW_LAYER_END | Bracket a bounded opacity layer on the Surface route. Filters and game frame sampling are not executed |
-| CRIMSON_DRAW_OFFSCREEN_BEGIN, CRIMSON_DRAW_OFFSCREEN_END, CRIMSON_DRAW_SURFACE_REGION | Declared for named surfaces but rejected by the current command consumer |
+| CRIMSON_DRAW_LAYER_BEGIN, CRIMSON_DRAW_LAYER_END | Bracket a bounded layer with group opacity and optional filters |
+| CRIMSON_DRAW_OFFSCREEN_BEGIN, CRIMSON_DRAW_OFFSCREEN_END, CRIMSON_DRAW_SURFACE_REGION | Record into or sample a named surface within a GPU command batch |
 
 A positive stroke_width selects the outline thickness. Zero selects one unit. Images use premultiplied BGRA8 with at least four bytes per pixel and byte_count covering stride times pixel_height. Use physical pixels in overlays and virtual menu coordinates in custom menu content.
 
-Named offscreen surface commands, surface regions and meshes are refused when they are submitted, and so is any layer that declares the game frame, so the call returns zero and the caller draws its fallback. A filtered layer is accepted by the command consumer instead: the GPU renderers refuse it and drop the batch, while the Surface route draws the layer without filters and writes one log line, so a filtered layer never produces a filtered result through command submission. Check the result and draw a fallback. The C++ Surface helper can prepare CPU images and apply its own filters before submission; this is separate from host GPU layer filtering and cannot sample the game frame.
+GPU command batches support meshes, named offscreen surfaces, and filtered layers. Game-frame sampling requires Present support. See [Drawing operations](Drawing-API.md#runtime-refusals) for unsupported combinations and fallbacks.
 
 CRIMSON_DRAW_FILL_RECT_GRADIENT fills the bounding box with a two stop linear gradient, so fades and gradient fills need no Direct2D brush. It reads the two trailing command fields: color is the first stop, color_secondary the second stop, and gradient_vertical interpolates top to bottom when it is nonzero and left to right when it is zero. Leave both fields zero for every other kind. The value was appended after CRIMSON_DRAW_BGRA and no existing value was renumbered, so other commands keep their exact behaviour. Ship a compatible host and SDK. Return zero can be handled by submitting a solid fill from the callback.
 
@@ -682,7 +682,7 @@ int SubmitMirror(const CrimsonModMenuApiV1* api, int width, int height) {
 
 Use a C++ scope for Clip, Transform, Opacity or Layer. End the scope before submitting the list. In C, balance each pushed state with STATE_POP and bracket layers with LAYER_BEGIN and LAYER_END. Complete every scope within the callback. A custom row remains clipped to its row and a custom page uses the bounds supplied by its callback.
 
-A layer specifies bounds and opacity. The Surface route clips and applies opacity to each primitive in its contents. Blur, shadow, color matrix, tint and noise are declared in CrimsonLayerFilter, but the GPU renderers refuse filtered layers and the Surface route draws them without filters. Use the CPU Surface image helpers below when an effect is needed. Named offscreen sampling is unavailable through command submission.
+A layer specifies bounds and group opacity. GPU command batches can apply blur, shadow, color matrix, tint and noise. See [Drawing operations](Drawing-API.md#8-layer-with-filters) for filter limits and fallback behavior.
 
 Game-frame sampling is not available yet. Both a registration that declares CRIMSON_OVERLAY_GAME_FRAME and a draw command that sets include_game_frame return failure on every backend. Prepare a fallback instead of relying on a backdrop effect. With several mods enabled, drawing follows the order shown under overlay settings. Player changes can move or disable layers. A callback draws at its assigned position.
 
@@ -826,16 +826,16 @@ CrimsonModOverlayRenderFn receives layer_id, ctx, and user_data. Draw during thi
 
 | CrimsonOverlayRenderContext field | Meaning |
 | --- | --- |
-| d2d1_render_target | Reserved legacy slot. Null on a command layer, and supplied only to a native layer on a host that still draws through Direct2D |
-| dwrite_factory | Reserved legacy slot. Null on a command layer |
+| d2d1_render_target | Reserved legacy field. Always null on 1.7.0 |
+| dwrite_factory | Reserved legacy field. Always null on 1.7.0 |
 | width, height | Screen dimensions in pixels |
 | menu_open | 1 while the settings menu is open |
 | hdr_mode | 0 for SDR, 1 for scRGB, 2 for HDR10 PQ |
 | paper_white_nits | Reference white luminance for HDR presentation |
-| font_collection | Reserved legacy slot. Null on a command layer |
+| font_collection | Reserved legacy field. Always null on 1.7.0 |
 | font_family_name | Recommended game font family for the current language |
 
-Overlay dimensions use screen pixels, whereas custom menu pages use virtual coordinates documented in [Pages](Pages.md). A mod that still reads d2d1_render_target or font_collection must keep its own Direct2D path for older hosts, or move to [commands](#submitting-commands) and get_font_info for copied metadata.
+Overlay dimensions use screen pixels, whereas custom menu pages use virtual coordinates documented in [Pages](Pages.md). Use [commands](#submitting-commands) to draw, and get_font_info for copied font metadata.
 
 ## Querying layer state
 
