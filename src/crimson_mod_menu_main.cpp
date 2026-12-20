@@ -1242,14 +1242,16 @@ int SelfGetTabContent(const char* tab_key, const char* lang_code, CrimsonModTabC
             {"ita", "Automatico"}, {"por-br", "Automático"}, {"rus", "Авто"}, {"pol", "Automatycznie"}, {"tur", "Otomatik"},
             {"ara", "تلقائي"}
         };
-        static thread_local const char* kPadStyles[] = {"Xbox", "PlayStation", "Auto"};
-        kPadStyles[2] = PickByLang(lang_code, kPadAuto, std::size(kPadAuto), "Auto");
+        // 选项顺序：Auto 置首（与语言下拉框一致）；持久化按字符串存取，索引仅为内存态，调整顺序不影响已保存配置。
+        // Option order: Auto first (consistent with the language dropdown); persistence is string-based, indices are in-memory only, so reordering does not affect saved configs.
+        static thread_local const char* kPadStyles[] = {"Auto", "Xbox", "PlayStation"};
+        kPadStyles[0] = PickByLang(lang_code, kPadAuto, std::size(kPadAuto), "Auto");
         s_input_items[2] = crimson::Dropdown("General.GamepadIconStyle",
             PickByLang(lang_code, kSelfPadStyleTitle, std::size(kSelfPadStyleTitle), kSelfPadStyleTitle[0].text),
-            0, kPadStyles,
+            1, kPadStyles,
             PickByLang(lang_code, kSelfPadStyleDesc, std::size(kSelfPadStyleDesc), kSelfPadStyleDesc[0].text));
-        s_input_items[2].current_value = crimson::Value(cfg.gamepad_icon_style == cmm::GamepadIconStyle::Auto ? 2 :
-            cfg.gamepad_icon_style == cmm::GamepadIconStyle::PlayStation ? 1 : 0);
+        s_input_items[2].current_value = crimson::Value(cfg.gamepad_icon_style == cmm::GamepadIconStyle::Auto ? 0 :
+            cfg.gamepad_icon_style == cmm::GamepadIconStyle::PlayStation ? 2 : 1);
 
         // 轮盘快捷菜单：开关、键盘按住键与手柄组合，与菜单开关键并列展示。
         // Radial quick menu: switch, keyboard hold key and pad combo, presented next to the menu toggle bindings.
@@ -2110,8 +2112,8 @@ void SelfOnSettingChanged(const char*, const char* key, const CrimsonSettingValu
     // Icon style immediately updates the rendering snapshot; persistence follows the host's manual or automatic save setting.
     } else if (std::strcmp(key, "General.GamepadIconStyle") == 0 && val->type == CRIMSON_VALUE_INT) {
         cmm::HostConfigStore::Instance().UpdateGamepadIconStyle(
-            val->int_val == 2 ? cmm::GamepadIconStyle::Auto :
-            val->int_val == 1 ? cmm::GamepadIconStyle::PlayStation : cmm::GamepadIconStyle::Xbox);
+            val->int_val == 0 ? cmm::GamepadIconStyle::Auto :
+            val->int_val == 2 ? cmm::GamepadIconStyle::PlayStation : cmm::GamepadIconStyle::Xbox);
     // 自动保存开关变化：写回配置
     // Auto-save toggle changed: persist it to the config
     } else if (std::strcmp(key, "General.AutoSave") == 0 && val->type == CRIMSON_VALUE_BOOL) {
