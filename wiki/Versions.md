@@ -13,7 +13,7 @@ These dimensions are separate. A participating mod also has its own mod_version 
 
 ## How Crimson Mod Menu maintains compatibility
 
-Crimson Mod Menu is engineered so mods compiled once keep working across host updates without forced rebuilds:
+Existing binaries can continue to negotiate API v1. Mods that call retired drawing or font slots must migrate those calls to regain drawing or font metadata.
 
 1. Single append-only v1 table: New public operations are added strictly to the end of CrimsonModMenuApiV1. Existing member offsets and signatures never shift, so a binary compiled against an older SDK continues to call the exact same slots on newer hosts.
 2. Size-bounded copy and capability checks: CrimsonModMenu_GetApi copies only up to the caller's struct_size and reports the actual copied size back. Calling CRIMSON_API_HAS(api, member) lets a newer mod run cleanly on an older host with graceful fallback for optional features.
@@ -158,9 +158,9 @@ Each page on the wiki labels its samples with the same three SDK headings. This 
 | Layer state polling | Worker loops that skip work while a layer is disabled | [Querying layer state](Overlays.md#querying-layer-state) |
 | Borrowed layer state | user_data that stays valid as long as the layer and its callbacks | [Registering a layer](Overlays.md#registering-a-layer) |
 | Owned layer state (CrimsonCallbackLifetime, the set_overlay_layer_owned successor) | user_data with a thread safe retain and release pair | [Lifetime](Overlays.md#lifetime) |
-| Direct2D render target in a render context | A native layer on an older host only. Null on a command layer, and deprecated for new work | [Render callback](Overlays.md#render-callback), [Older text drawing calls](Text.md#older-text-drawing-calls) |
-| Text drawing through draw_text_utf8, draw_text_wide, draw_text_editor | A compiled binary that calls the retired slots | [Older text drawing calls](Text.md#older-text-drawing-calls), [Compatibility](Overlays.md#compatibility) |
-| Game font read through copy_game_font and game_font_revision | A compiled binary or an OwnedFont integration on an older host | [Fonts](Fonts.md#host-text-font-changes-and-fallback), [Borrowed and owned fonts](Fonts.md#borrowed-and-owned-fonts) |
+| Direct2D render target in a render context | Reserved and always null on 1.7.0 | [Render callback](Overlays.md#render-callback), [Older text drawing calls](Text.md#retired-drawing-compatibility) |
+| Text drawing through draw_text_utf8, draw_text_wide, draw_text_editor | A compiled binary that calls the retired slots | [Older text drawing calls](Text.md#retired-drawing-compatibility), [Compatibility](Overlays.md#compatibility) |
+| Game font read through copy_game_font and game_font_revision | A compiled binary or an OwnedFont integration on an older host | [Fonts](Fonts.md#host-text-font-changes-and-fallback), [Borrowed and owned fonts](Fonts.md#font-information-lifetime) |
 | Version 1 table prefix of 200 to 1104 bytes | A mod that must run on a host returning a shorter table | [Compatible table prefixes](#compatible-table-prefixes) |
 | Named binary exports | A client that resolved exports instead of the negotiated table | [Entry points](Reference.md#entry-points) |
 

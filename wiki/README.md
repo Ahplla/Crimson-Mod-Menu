@@ -12,7 +12,7 @@ Browse registered mods, adjust settings, assign keyboard and gamepad bindings, e
 
 The default menu shortcut is F5. On an Xbox style controller, hold LB and press View. The menu supports keyboard, mouse, and gamepad navigation, with prompts that follow the active input device. Hold F6, or RB + View, for the [radial quick menu](Radial-Menu.md), which changes common mod settings from a wheel without opening the full menu.
 
-On Windows, DualSense and DualSense Edge can control the menu over USB or Bluetooth with Steam Input disabled. The equivalent shortcuts are L1 + Create for the menu and R1 + Create for the radial menu. If Windows provides an XInput controller, including one emulated by Steam Input, Crimson Mod Menu uses that input first. Select the PlayStation icon style in the menu settings for PlayStation button prompts.
+On Windows, DualSense and DualSense Edge can control the menu over USB or Bluetooth with Steam Input disabled. The equivalent shortcuts are L1 + Create for the menu and R1 + Create for the radial menu. If Windows provides an XInput controller, including one emulated by Steam Input, Crimson Mod Menu uses that input first. Select Auto, the first icon style, to follow the controller input or choose PlayStation for fixed PlayStation prompts.
 
 ## Getting the SDK from GitHub & choosing an API style
 

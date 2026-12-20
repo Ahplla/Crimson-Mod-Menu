@@ -1693,7 +1693,7 @@ Example (C++):
 client.Text(L"HU\u0044", 40.0f, 40.0f, 200.0f, 32.0f);   // wide overload submits CRIMSON_DRAW_TEXT_WIDE
 ```
 
-See also: [Text drawing](Text.md#text-drawing), [Older text drawing calls](Text.md#older-text-drawing-calls).
+See also: [Text drawing](Text.md#text-drawing), [Older text drawing calls](Text.md#retired-drawing-compatibility).
 
 ### 22. set_overlay_layer
 
@@ -1849,7 +1849,7 @@ int (*submit_draw_commands)(const CrimsonDrawCommand* commands, uint32_t count);
 
 C++ wrapper: crimson::Client::Submit(const CrimsonDrawCommand*, uint32_t), Client::Submit(DrawList&), crimson::DrawList
 
-Purpose. Draw a batch in a command layer, custom row or custom page callback. Commands include text, paths, shapes, gradients, images and applicable drawing states. The GPU command batch applies the seven documented blend modes and axis, radial and conic gradients with clamp, repeat or mirror tiling. The Surface route supports clip, affine transform, per primitive opacity and bounded layers with clip and per primitive opacity. Both routes reject filtered layers, game-frame sampling and named offscreen surface commands.
+Purpose. Draw a batch in a command layer, custom row or custom page callback. Commands include text, paths, shapes, gradients, images and applicable drawing states. The GPU command batch applies the seven documented blend modes and axis, radial and conic gradients with clamp, repeat or mirror tiling. GPU command batches support clip, affine transform, opacity, filtered layers and named offscreen surfaces. Game-frame sampling requires an eligible Present path. Use draw_editor for an interactive editor in a custom page or row.
 
 Pass an array of zero initialized CrimsonDrawCommand entries and a count from 1 through CRIMSON_DRAW_MAX_COMMANDS. Use the current SDK and a matching drawing host for this array. Use physical pixels in an overlay and the callback's virtual coordinates in a custom row or page.
 
@@ -1970,7 +1970,7 @@ Purpose: Adds, updates or removes a drawing layer. A command layer submits primi
 
 Parameters: mod_id, a stable layer_id and a CrimsonDrawLayer with struct_size equal to sizeof(CrimsonDrawLayer), an embedded CrimsonOverlayLayer (fields, display_name, on_render, user_data, z_order, enabled), an optional present callback and an optional CrimsonCallbackLifetime. Use CRIMSON_OVERLAY_CONTENT for a new layer so player preferences survive; CRIMSON_OVERLAY_ORDER and CRIMSON_OVERLAY_ENABLED alone update one property; CRIMSON_OVERLAY_ALL sets everything. When fields contains CRIMSON_OVERLAY_CONTENT, supply exactly one of on_render and present. Without CONTENT, present and lifetime must both be absent, so a partial update cannot change the callback. A null config removes the layer.
 
-Returns: 1 when stored or removed, 0 for a null mod or ID, a short struct_size, both or neither callback with CONTENT, present or lifetime without CONTENT, or an unknown mod. Hosts without the slot leave layers unavailable, and the SDK falls back to the retired set_overlay_layer only for old sources.
+Returns: 1 when stored or removed, 0 for a null mod or ID, a short struct_size, neither callback with CONTENT, present or lifetime without CONTENT, or an unknown mod. Hosts without the slot leave layers unavailable, and the SDK falls back to the retired set_overlay_layer only for old sources.
 
 Ownership: with lifetime set, the host takes one reference before accepting the layer and releases it after the last snapshot or queued callback; keep your own reference until the call returns. Without lifetime, keep user_data alive until you remove the layer and every in-flight callback has finished. Never wait for removal inside a draw callback.
 
@@ -2600,7 +2600,7 @@ crimson::OwnedFont owned;
 if (!owned.Refresh(client)) { /* keep the last family */ }
 ```
 
-See also: [Borrowed and owned fonts](Fonts.md#borrowed-and-owned-fonts), [drawing compatibility](Overlays.md#compatibility), [get_font_info](#131-get_font_info).
+See also: [Borrowed and owned fonts](Fonts.md#font-information-lifetime), [drawing compatibility](Overlays.md#compatibility), [get_font_info](#131-get_font_info).
 
 ### 33. game_font_revision
 
@@ -2647,7 +2647,7 @@ int (*get_font_info)(CrimsonFontInfo* info);
 
 C++ wrapper: crimson::Client::FontInfo(CrimsonFontInfo&)
 
-Purpose: Copies the game font family used for the active language plus a revision counter, so a mod can create its own DirectWrite text formats without touching host objects.
+Purpose: Copies the game font family used for the active language and its revision counter. Use the revision to invalidate cached font metadata when the host font changes.
 
 Parameters: a CrimsonFontInfo with struct_size set to sizeof(CrimsonFontInfo). On success the host fills revision and family, a null-terminated wide family name in a 256 element array.
 

@@ -25,7 +25,7 @@ Both renderer selections remain available. If Present cannot open a hardware dra
 | Localization | Language | Auto | Follow the game's language, with the Windows language as a fallback |
 | Input | ToggleKey | F5 | Keyboard shortcut used to toggle the menu |
 | Input | GamepadToggle | Back,LeftShoulder | Controller combination for opening and closing the menu |
-| Input | GamepadIconStyle | Xbox | Icon family: Xbox, PlayStation, or Auto |
+| Input | GamepadIconStyle | Xbox | Icon family: Auto, Xbox, or PlayStation |
 | Input | ForceGamepadUI | false | Use gamepad presentation while working with keyboard or mouse |
 | Input | ForceVirtualKeyboard | false | Show the virtual keyboard during mouse text editing as well |
 | Input | VirtualGamepadOverlay | false | Show a clickable controller panel for simulated controller input |

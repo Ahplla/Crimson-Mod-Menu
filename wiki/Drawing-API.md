@@ -6,7 +6,7 @@ Drawing uses API version 1 and registration ABI version 1. Both stay distinct fr
 
 Commands accumulate in a batch and reach the host when the batch is flushed inside a draw callback or inside a layer callback. A submission carries between one and 32768 commands. The host consumes the batch synchronously and in order, so text, styles, pixel buffers, path points, mesh vertices, layer descriptors and paint blocks only need to stay valid until the call returns. A refused batch returns 0 and draws nothing at all, so a failure never leaves a half drawn frame.
 
-Declared is not the same as working. Where a command or a parameter exists in the headers but the current host refuses it, this page says so in that operation's own words and shows what the caller receives. The refusal table below collects all of them: a layer that asks for the game frame, the reserved offscreen and surface sampling kinds, a mesh command on a direct drawing target, the editor kind on the instance batch, and paint fields that only the GPU instance batch carries. Each one makes the whole batch fail. Two near misses are not refusals and are described where they belong: a target that cannot run a layer's filters draws the layer unfiltered, and a resident image registration that finds the host atlas full skips only that command.
+The outcome depends on the callback and renderer capabilities. Check the submission result and keep a fallback for optional effects.
 
 ## What each tier can do
 
@@ -22,7 +22,7 @@ Declared is not the same as working. Where a command or a parameter exists in th
 | Path steps, MoveTo through Close | PathBuilder | Not available, point arrays only | Not available, finished vertex lists only |
 | Images, crop and tint | Image overloads, RoundedImage | Not available | CRIMSON_DRAW_BGRA with a source box and tint |
 | Resident images | ResidentImage, Client::CreateImage | Not available | create_image, CRIMSON_DRAW_IMAGE, destroy_image |
-| Quad mapping | ImageQuad | Not available | CRIMSON_DRAW_MESH, instance batch only; a direct target refuses the batch |
+| Quad mapping | ImageQuad | Not available | CRIMSON_DRAW_MESH with indexed vertices and a texture |
 | Clip, transform, opacity | Clip, ClipEllipse, ClipPath, Transform, Opacity | Not available | CRIMSON_DRAW_STATE_CLIP, CLIP_ELLIPSE, CLIP_PATH, TRANSFORM, OPACITY, POP |
 | Layer filters | Layer with a filter chain | Not available | CRIMSON_DRAW_LAYER_BEGIN with filters |
 | Game frame layer | GameFrameLayer | Not available | CRIMSON_OVERLAY_GAME_FRAME |
@@ -31,17 +31,16 @@ Declared is not the same as working. Where a command or a parameter exists in th
 
 ## Runtime refusals
 
-These operations are declared and validated, and then refused by the current host. The table states what the caller observes.
+| Request | Result |
+| --- | --- |
+| Game-frame backdrop or @background on an unsupported renderer | Registration or submission returns 0. DirectComposition cannot provide the game frame |
+| Game-frame request on Present with no usable copy for a frame | The affected backdrop or sample follows its fallback. The rest of the batch can continue |
+| Named offscreen commands in a direct target submission | The batch returns 0. Submit through a GPU command layer |
+| Unknown surface name, opening @background for writing, or an unmatched layer or offscreen end | The batch returns 0 |
+| Sampling the surface currently being drawn into | The affected sample is skipped |
+| Editor widget in a GPU command layer | The batch returns 0. Use draw_editor in an interactive custom page or row |
 
-| Request | What the host does | What the caller observes |
-| --- | --- | --- |
-| A layer that requests the game frame | Refuses it on every backend, and the registration route and the batch route share one check that logs a single line per process | set_draw_layer returns 0, or the batch returns 0 for a layer scope |
-| Offscreen begin and end | Refuses the command on either route, no reusable surface is created or kept | The batch returns 0 |
-| Surface region sampling | Refuses the command on either route, no named surface, backdrop sample or pixel readback exists | The batch returns 0 |
-| A mesh command on a direct drawing target | Refuses the whole batch, a target has no triangle emitter, while the instance batch accepts the kind | The batch returns 0, so draw meshes through the instance batch or fall back to a plain image |
-| The editor kind on the instance batch | Refuses the whole batch, the host editor widget exists only on a drawing target | The batch returns 0, so draw the editor through draw_editor on a target |
-| A gradient paint or a non-normal blend mode on a Direct2D target | Refuses the whole batch, those paint fields belong to the GPU instance batch | The batch returns 0 |
-
+Named offscreen scopes use CRIMSON_DRAW_OFFSCREEN_BEGIN and CRIMSON_DRAW_OFFSCREEN_END. Set paint.surface to @aux or @aux2. Set CRIMSON_PAINT_CLEAR to clear the surface on entry. Contents can persist across frames until the drawing target changes size or format. Use CRIMSON_DRAW_SURFACE_REGION to sample a surface into the destination rectangle, with optional source crop, rotation and tint. The read-only @background name samples the game-frame copy on supported Present paths. Surface sampling draws into a GPU target. The API provides no CPU pixel readback.
 ## Style parameters, not calls
 
 Stroke, fill and gradient are not separate operations. They are fields of the style block that travels with a command, so the same shape command fills or outlines depending on the values, and no call exists to switch between them.
@@ -58,7 +57,7 @@ In the latest SDK the style block is the Paint aggregate: color, stroke width, b
 | corner radius | Rounded rectangle kinds only, clamped to half of the shorter side |
 | blend mode | Premultiplied compositing mode, normal source over by default |
 
-Two limits belong to those fields rather than to any call. A gradient paint and a blend mode other than normal travel to the GPU instance batch, and a Direct2D drawing target refuses the batch that carries them. A radius set on an image command is ignored, because the image kinds do not read it.
+GPU command batches support gradient paint and blend modes. For rounded images, use a clip around the image command. The image command itself does not read a radius.
 
 ## Contents
 
@@ -78,7 +77,7 @@ A layer is a registered drawing surface with its own render callback. set_draw_l
 
 Use CRIMSON_OVERLAY_CONTENT to register content, add CRIMSON_OVERLAY_ORDER or CRIMSON_OVERLAY_ENABLED to change one property, and pass a null descriptor to remove the layer. Register the mod first, keep the client and the user data alive while the layer exists, and remove the layer before unregistering. A command layer draws through the same command kinds as a custom row, so the drawing code in the later groups runs unchanged inside a layer callback.
 
-The field mask values are CRIMSON_OVERLAY_CONTENT 1, CRIMSON_OVERLAY_ORDER 2, CRIMSON_OVERLAY_ENABLED 4, CRIMSON_OVERLAY_ALL 7 and CRIMSON_OVERLAY_GAME_FRAME 8. The game frame bit is opted into separately and is refused, as the next sections state.
+The field mask values are CRIMSON_OVERLAY_CONTENT 1, CRIMSON_OVERLAY_ORDER 2, CRIMSON_OVERLAY_ENABLED 4 and CRIMSON_OVERLAY_GAME_FRAME 8. CRIMSON_OVERLAY_ALL is 7. Request game-frame access only when the layer needs it, and check the registration result.
 
 <!-- sdk-tabs:start -->
 
@@ -556,7 +555,7 @@ Quad mapping places the image on four arbitrary corners with per corner texture 
 
 A bitmap command carries the full pixel block on every submission, so the host uploads it into its atlas again for each frame. That suits a one-off image and wastes work on artwork redrawn every frame, which is what resident images are for. create_image uploads the pixels once and returns an identity that stays valid across frames until destroy_image; the CRIMSON_DRAW_IMAGE kind then draws that identity without pixels attached, carrying the source box, the multiply tint and an opacity between 0 and 1. The host registers the identity into its image atlas on first use inside a batch, and every frame after that costs one command. The resident image atlas is a texture array of independent 2048 by 2048 BGRA8 slices (16 MiB each), separate from the glyph atlas. It starts with one slice and grows by one slice whenever the current slice no longer fits a new registration, up to the driver array limit, and every slice owns an independent 0 through 1 sampling space, so images that already registered keep their sampling coordinates when new slices are added. A single image fits within one slice, so width and height each stay within 2048 pixels. Register a given image once, keep the identity for the session, and release it with destroy_image. Through the public submission, a released or unknown identity, a source box outside the image, or an opacity outside 0 through 1 makes the whole batch return 0. Only when the array reaches its slice cap does a new registration fail: that command is skipped, the rest of the batch continues, the failure is logged, and the repack happens at the next frame boundary rather than mid-frame, where it used to invalidate content already drawn. The latest C++ SDK wraps the pair in ResidentImage, which registers in its constructor and releases in its destructor.
 
-Rounded image corners are unsupported. The image command carries no corner radius, and a radius written on a bitmap command is ignored, so there is no rounded image operation in any tier. The only route is a closed polygon clip scope wrapped around the image, which the C++ helper RoundedImage builds from four quarter circles, and a host that predates polygon clipping refuses that batch in full.
+The C++ RoundedImage helper wraps the image in a rounded polygon clip. In C, submit the polygon clip, the image and the matching pop in order.
 
 <!-- sdk-tabs:start -->
 
@@ -666,7 +665,6 @@ int SubmitQuad(const CrimsonModMenuApiV1* api, const uint8_t* pixels,
     command.mesh_vertex_count = 4;
     command.mesh_indices = indices;
     command.mesh_index_count = 6;
-    /* A Direct2D drawing target refuses this batch; draw a plain image there instead. */
     return api->submit_draw_commands(&command, 1);
 }
 
@@ -811,7 +809,7 @@ A layer scope isolates its content offscreen, applies bounds clipping and one gr
 
 The filters now run on both routes. The instance batch renders the layer bounds into an offscreen target and composites the chain there on D3D11 and D3D12 alike, and a direct drawing target runs the same filters through its filtered layer push; a dual-backend pixel comparison matches within one 255th. matrix_amount blends the colour matrix from 0 to 1. The matrix itself is 5 rows by 4 columns in row major order, the first four rows holding each output channel's coefficients over the R, G, B and A inputs and the last row an additive offset, and edge selects how a blur samples outside the layer bounds: clamp, mirror or wrap.
 
-Exceeding either cap refuses the whole batch through the public submission. A malformed filter declaration is refused loudly rather than silently ignored: a struct size too short to cover the fields the host reads, or an edge mode outside the enum. The recording route marks the chain rejected, draws the layer unfiltered and logs one line, so the rest of the batch survives; the public submission validates every filter before anything is drawn and returns 0 for the whole batch. Where a target cannot run filters at all, it draws the layer unfiltered, or skips the layer when the paint flags ask for that, and logs one line. A layer that requests the game frame is still refused outright: the batch returns 0, and the registration route returns 0 before any callback lifetime is taken.
+Exceeding either cap refuses the whole batch through the public submission. A malformed filter declaration is refused loudly rather than silently ignored: a struct size too short to cover the fields the host reads, or an edge mode outside the enum. The recording route marks the chain rejected, draws the layer unfiltered and logs one line, so the rest of the batch survives; the public submission validates every filter before anything is drawn and returns 0 for the whole batch. Where a target cannot run filters at all, it draws the layer unfiltered, or skips the layer when the paint flags ask for that, and logs one line. Set include_game_frame to request a backdrop on a supported Present path. An unsupported renderer returns 0. If a supported renderer has no usable copy for a frame, the layer applies the requested fallback.
 
 Local CPU filters are a different feature: the Surface helper offers blur, drop shadow, colour matrix, pattern tiling, masking and Porter Duff compositing on its own pixel buffer, and those run on the CPU when the mod calls them. They are not layer filters and they never reach the host.
 
@@ -839,9 +837,7 @@ bool AddLayerWithFilter(crimson::DrawList& batch, crimson::Client& client) {
 ```cpp
 #include <crimson_mod_menu.hpp>
 
-// 1.1.0 has no filter chain and no game frame request: both are later additions to the layer
-// descriptor. A 1.1.0 source registers a plain layer, and setting the game frame bit makes the
-// layer call return 0, because no backend supplies the game frame to a layer.
+// The 1.1.0 SDK has no filter chain or game-frame backdrop helper.
 static void RenderPlain(const CrimsonOverlayRenderContext* ctx, void* user_data) {
     auto* client = static_cast<crimson::Client*>(user_data);
     if (!ctx || !client || ctx->menu_open) return;
