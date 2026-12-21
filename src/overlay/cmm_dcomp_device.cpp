@@ -4,8 +4,6 @@
 #include "cmm_font_stack.h"
 #include "cmm_overlay_input.h"
 #include "cmm_overlay_renderer.h"
-#include "cmm_frame_work.h"
-#include "rendering/cmm_native_composition.h"
 #include "hook/cmm_dxgi_present_hook.h"
 
 #include "../bridge/cmm_i18n.h"
@@ -180,12 +178,10 @@ struct DcompBackend::Impl {
     gfx::Surface drawingTarget;
     rendering::GpuDrawBatch batch;
     rendering::GpuDraw11 gpuDraw;
-    ComPtr<ID3D12Device> hudDevice;
-    ComPtr<ID3D12CommandQueue> hudQueue;
-    ComPtr<IDXGISwapChain3> hudSwapChain;
-    hook::PresentBackend nativeHud;
-    bool nativeHudVisible = false;
-    ULONGLONG nextNativeHudAttempt = 0;
+    // 缓存合成交换链后台缓冲的 RTV，避免每帧 GetBuffer 与 CreateRenderTargetView 开销。
+    // Cache the composition swap chain's back-buffer RTV to avoid per-frame GetBuffer and CreateRenderTargetView overhead.
+    ComPtr<ID3D11Texture2D> cachedBackBuffer;
+    ComPtr<ID3D11RenderTargetView> cachedRenderTarget;
     bool surfaceHasContent = false;
     bool clearAfterResize = false;
 
@@ -202,13 +198,13 @@ struct DcompBackend::Impl {
     void ReleaseDeviceOnly() {
         published.gameWindow.store(nullptr, std::memory_order_release);
         cr_output::ClearDcompTarget();
-        nativeHud.ReleaseGpuResources(true);
-        if (!nativeHud.IsBound()) {
-            hudSwapChain.Reset();
-            hudQueue.Reset();
-            hudDevice.Reset();
+        // 先释放缓存的后台缓冲与渲染目标视图，再销毁批次与交换链。
+        // Release the cached back buffer and render target view before tearing down the batch and swap chain.
+        if (d3d11Context) {
+            d3d11Context->OMSetRenderTargets(0, nullptr, nullptr);
         }
-        nativeHudVisible = false;
+        cachedRenderTarget.Reset();
+        cachedBackBuffer.Reset();
         // 绘制目标只借用设备内的批次，先解绑再回收资源。
         // The drawing target only borrows the in-device batch, so unbind before releasing anything.
         drawingTarget.Detach();
@@ -355,7 +351,9 @@ struct DcompBackend::Impl {
         desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
         desc.SampleDesc.Count = 1;
         desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-        desc.BufferCount = 2;
+        // 使用三缓冲交换链配合非阻塞 Present，减少 DWM 合成等待导致的帧率阻塞。
+        // Use a triple-buffered swap chain with non-blocking Present to reduce stalls waiting on DWM composition.
+        desc.BufferCount = 3;
         desc.Scaling = DXGI_SCALING_STRETCH;
         desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
         desc.AlphaMode = DXGI_ALPHA_MODE_PREMULTIPLIED;
@@ -375,7 +373,24 @@ struct DcompBackend::Impl {
         if (SUCCEEDED(result)) result = compositionVisual->SetContent(chain.Get());
         if (SUCCEEDED(result)) result = compositionDevice->Commit();
         if (FAILED(result)) return false;
+        // 重建交换链前释放旧 RTV 与后台缓冲引用，并为新交换链缓存一次 RTV。
+        // Release the previous RTV and back buffer before replacing the swap chain, then cache the new RTV once.
+        if (d3d11Context) {
+            d3d11Context->OMSetRenderTargets(0, nullptr, nullptr);
+        }
+        cachedRenderTarget.Reset();
+        cachedBackBuffer.Reset();
+        ComPtr<ID3D11Texture2D> backBuffer;
+        ComPtr<ID3D11RenderTargetView> renderTarget;
+        if (FAILED(chain->GetBuffer(0, IID_PPV_ARGS(&backBuffer))) || !backBuffer) {
+            return false;
+        }
+        if (FAILED(d3d11Device->CreateRenderTargetView(backBuffer.Get(), nullptr, &renderTarget)) || !renderTarget) {
+            return false;
+        }
         compositionSwapChain = std::move(chain);
+        cachedBackBuffer = std::move(backBuffer);
+        cachedRenderTarget = std::move(renderTarget);
         width = requestedWidth;
         height = requestedHeight;
         surfaceHasContent = false;
@@ -428,93 +443,23 @@ struct DcompBackend::Impl {
         }
     }
 
-    bool EnsureNativeHudChain(UINT requestedWidth, UINT requestedHeight) {
-        if (hudSwapChain && nativeHud.GetWidth() == requestedWidth && nativeHud.GetHeight() == requestedHeight &&
-            !nativeHud.IsGpuSubmitFailed()) return true;
-        if (hudSwapChain) {
-            if (!nativeHud.TryReleaseGpuResourcesWithoutWait()) return false;
-            hudSwapChain.Reset();
-        }
-        if (hudDevice && FAILED(hudDevice->GetDeviceRemovedReason())) {
-            hudQueue.Reset();
-            hudDevice.Reset();
-        }
-        if (!hudDevice && FAILED(D3D12CreateDevice(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&hudDevice))))
-            return false;
-        if (!hudQueue) {
-            D3D12_COMMAND_QUEUE_DESC desc{};
-            desc.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
-            if (FAILED(hudDevice->CreateCommandQueue(&desc, IID_PPV_ARGS(&hudQueue)))) return false;
-        }
-        if (FAILED(rendering::NativeComposition::CreateSwapChain(hudQueue.Get(), requestedWidth,
-                                                                 requestedHeight, &hudSwapChain))) return false;
-        hudQueue->AddRef();
-        if (!nativeHud.BindD3D12(hudSwapChain.Get(), hudQueue.Get(), DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, true)) {
-            hudSwapChain.Reset();
-            return false;
-        }
-        nativeHudVisible = false;
-        return true;
-    }
-
-    bool RenderNativeHud(UINT requestedWidth, UINT requestedHeight) {
-        const auto now = GetTickCount64();
-        if (now < nextNativeHudAttempt) return false;
-        if (!EnsureNativeHudChain(requestedWidth, requestedHeight)) {
-            nextNativeHudAttempt = now + 500;
-            return false;
-        }
-        if (!nativeHud.SubmitNativeHud(hudSwapChain.Get(), hudQueue.Get(), true)) {
-            nextNativeHudAttempt = now + 500;
-            return false;
-        }
-        const HRESULT presented = hudSwapChain->Present(0, DXGI_PRESENT_DO_NOT_WAIT);
-        if (presented == DXGI_ERROR_WAS_STILL_DRAWING) return nativeHudVisible;
-        if (FAILED(presented)) return false;
-        if (!nativeHudVisible) {
-            // 保留同一透明窗口和视觉对象，确认原生帧就绪后才更新内容。
-            // Keep the same transparent window and visual. Update its content after the native frame is ready.
-            if (FAILED(compositionVisual->SetContent(hudSwapChain.Get())) || FAILED(compositionDevice->Commit()))
-                return false;
-            nativeHudVisible = true;
-        }
-        return true;
-    }
-
     bool Render(HWND gameWindow, UINT requestedWidth, UINT requestedHeight) {
         const bool sizeChanged = width != requestedWidth || height != requestedHeight;
         if (!EnsureWindow(gameWindow, static_cast<int>(requestedWidth),
                           static_cast<int>(requestedHeight))) {
             return false;
         }
-        if ((sizeChanged || !compositionSwapChain) &&
+        if ((sizeChanged || !compositionSwapChain || !cachedRenderTarget) &&
             !CreateSurface(requestedWidth, requestedHeight)) {
             ReleaseDeviceOnly();
             return false;
         }
         published.gameWindow.store(gameWindow, std::memory_order_release);
         const bool shouldDraw = prepare && prepare(gameWindow);
-        if (sizeChanged) nativeHudVisible = false;
-        if (shouldDraw && nativeHudOnlyFrame && RenderNativeHud(requestedWidth, requestedHeight)) return true;
-        if (nativeHudVisible) {
-            if (FAILED(compositionVisual->SetContent(compositionSwapChain.Get()))) return false;
-            nativeHudVisible = false;
-            clearAfterResize = true;
-        }
         if (!shouldDraw && !surfaceHasContent && !clearAfterResize) return true;
-        // 每帧取合成交换链的后台缓冲，gfx 批次与 GpuDraw11 只在这一次提交里画完。
-        // Acquire the composition swap-chain back buffer per frame; the gfx batch and GpuDraw11 finish in one submit.
-        ID3D11Texture2D* backBuffer = nullptr;
-        if (FAILED(compositionSwapChain->GetBuffer(0, IID_PPV_ARGS(&backBuffer))) || !backBuffer) {
-            ReleaseDeviceOnly();
-            return false;
-        }
-        ID3D11RenderTargetView* target = nullptr;
-        if (FAILED(d3d11Device->CreateRenderTargetView(backBuffer, nullptr, &target)) || !target) {
-            backBuffer->Release();
-            ReleaseDeviceOnly();
-            return false;
-        }
+        // 直接复用已缓存的后台缓冲渲染目标视图，所有界面（含紧凑性能面板）共用单条 D3D11 合成交换链。
+        // Reuse the cached back-buffer RTV so all UI (including the compact performance overlay) shares one D3D11 composition swap chain.
+        ID3D11RenderTargetView* target = cachedRenderTarget.Get();
         bool painted = true;
         // 未绘制帧也要提交透明清屏，避免关闭菜单后残留上一帧。
         // A frame without drawing still presents a transparent clear so no stale menu frame survives closing.
@@ -536,8 +481,6 @@ struct DcompBackend::Impl {
             drawingTarget.Detach();
             if (!painted) {
                 d3d11Context->OMSetRenderTargets(0, nullptr, nullptr);
-                target->Release();
-                backBuffer->Release();
                 return false;
             }
             // 提交前按选定颜色空间做且只做一次换算：线性 scRGB 按 SDR 白点缩放，sRGB 与 PQ 保持原值。
@@ -546,8 +489,6 @@ struct DcompBackend::Impl {
             const float white = compositionColorSpace.linearScRgb ? kCompositionSdrWhiteNits : 0.0f;
             if (!gpuDraw.Record(d3d11Context.Get(), target, requestedWidth, requestedHeight, batch, white)) {
                 d3d11Context->OMSetRenderTargets(0, nullptr, nullptr);
-                target->Release();
-                backBuffer->Release();
                 ReleaseDeviceOnly();
                 return false;
             }
@@ -555,12 +496,15 @@ struct DcompBackend::Impl {
         // 解绑渲染目标，避免立即上下文继续间接引用后台缓冲。
         // Unbind the render target so the immediate context no longer references the back buffer indirectly.
         d3d11Context->OMSetRenderTargets(0, nullptr, nullptr);
-        target->Release();
-        backBuffer->Release();
-        const HRESULT presented = compositionSwapChain->Present(1, 0);
-        // 呈现失败时丢弃整代设备，由下一次 Tick 重建；卡帧状态不算错误。
-        // Drop the whole device generation on a failed present and let the next tick rebuild; an occluded frame is not an error.
-        if (FAILED(presented) && presented != DXGI_STATUS_OCCLUDED) {
+        // 使用非阻塞 Present 避免工作线程卡在垂直同步等待上；队列暂满时跳过本帧且保留设备。
+        // Use non-blocking Present so the worker never stalls on VSync; skip the frame and keep the device when busy.
+        const HRESULT presented = compositionSwapChain->Present(0, DXGI_PRESENT_DO_NOT_WAIT);
+        if (presented == DXGI_ERROR_WAS_STILL_DRAWING || presented == DXGI_STATUS_OCCLUDED) {
+            return true;
+        }
+        // 呈现失败时丢弃整代设备，由下一次 Tick 重建。
+        // Drop the whole device generation on a failed present and let the next tick rebuild.
+        if (FAILED(presented)) {
             ReleaseDeviceOnly();
             return false;
         }
