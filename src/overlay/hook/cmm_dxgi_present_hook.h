@@ -44,18 +44,14 @@ public:
     // Singleton accessor
     static DxgiPresentHookEngine& Instance();
 
-    // 安装全部钩子并注册每帧准备/渲染/关闭回调；可选传入帧生成前直绘回调与存在性检查
-    // Install all hooks and register the per-frame prepare/render/close callbacks, plus optional pre-FG callbacks
+    // 任一启用图层均可为整帧请求插帧前绘制。
+    // Any enabled layer can request pre-FG placement for the entire frame.
     bool Start(HMODULE selfModule,
                PresentFramePrepareCallback prepareCb,
                PresentRenderCallback renderCb,
                PresentRequestCloseCallback closeCb, bool allowWindowDiscovery = false,
                bool isolateComposition = false,
-               PresentRenderCallback preFgRenderCb = {},
                PresentPreFgHasLayersCallback hasPreFgLayersCb = {});
-    // 当前线程正在执行的常规渲染回调是否应跳过已在本帧完成帧生成前直绘的图层
-    // Whether the current thread's normal render callback should skip layers already drawn pre-FG this frame
-    static bool IsPreFgRenderedThisFrame() noexcept;
     // 卸载全部钩子并释放捕获状态
     // Remove all hooks and release captured state
     bool Stop();

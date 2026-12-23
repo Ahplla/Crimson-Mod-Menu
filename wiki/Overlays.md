@@ -65,7 +65,7 @@ Use set_draw_layer with the mod ID, a stable layer ID and a CrimsonDrawLayer. Se
 
 One content layer may provide either callback or both. Set layer.on_render for drawing commands, present for native Present work, or both when the native callback captures same-frame scene data that the command callback then uses. A content request with neither callback is rejected. A property-only request must leave present and lifetime empty. Both callbacks receive layer.user_data and share the layer's callback lifetime.
 
-The native present callback runs before the host records and submits its overlay command batch. The regular on_render callback runs later during the host's overlay render, before that batch is drawn. This ordering lets on_render consume data that present captured for the same frame. It does not make game-frame sampling or filters available through the command API; keep a fallback and check submission results.
+On a direct game frame, present runs before on_render. With a paired frame generation swap chain, on_render can run first. The present callback receives the selected swap chain before the host submits its commands. Avoid relying on present to supply same-frame data to on_render. After frame generation, several presentations can share one command recording.
 
 Check get_overlay_backend before requiring native rendering. DirectComposition supports command callbacks. A present callback is never driven by the game's present while the host composites through DirectComposition, and any swap chain it receives there belongs to the host's own HUD layer rather than to the game, so a callback that needs the game's frame must treat that mode as unsupported and keep its own fallback. Native callbacks receive a borrowed swap chain and a direct queue on D3D12. The D3D11 queue field is null. Release back buffer references whenever before_resize is set, including for a disabled layer. Restore graphics state before returning and never retain borrowed pointers without taking a reference. Drain GPU work and release owned resources before unloading.
 
@@ -84,12 +84,12 @@ Check get_overlay_backend before requiring native rendering. DirectComposition s
 | CRIMSON_OVERLAY_ORDER | 2 | z_order |
 | CRIMSON_OVERLAY_ENABLED | 4 | enabled |
 | CRIMSON_OVERLAY_GAME_FRAME | 8 | Declares that a command layer needs the game frame. Requires a Present backend with backdrop support |
-| CRIMSON_OVERLAY_PRE_FG | 16 | Prefers drawing before frame generation when active and compatible, with automatic fallback to the normal overlay pass |
+| CRIMSON_OVERLAY_PRE_FG | 16 | Requests [drawing the menu and all layers before frame generation](#frame-generation-placement) when compatible |
 | CRIMSON_OVERLAY_ALL | 7 | Content, order and enabled state |
 
 When the backend cannot provide the game frame, registration returns 0 before retaining the callback lifetime. A successful declaration records the requirement. The mod can use layer backdrop filters or sample the read-only @background surface on a supported command batch.
 
-Combine CRIMSON_OVERLAY_CONTENT with CRIMSON_OVERLAY_PRE_FG for content that must move in lockstep with the game scene or minimap under frame generation. Crimson Mod Menu treats the flag as a placement preference. When frame generation is active on a compatible Direct3D 12 Present session, the host renders the layer into the application frame before interpolation while keeping normal overlays and the menu after frame generation. When frame generation is inactive, DirectComposition or Direct3D 11 is active, the swap chain properties do not match, or submission fails, the host automatically draws the layer in the normal overlay pass so content stays visible. An older host that does not recognize the flag returns 0 from set_draw_layer, so register again with CRIMSON_OVERLAY_CONTENT as a fallback. The preference persists across order and visibility updates and resets when content is replaced without the flag.
+Combine CRIMSON_OVERLAY_CONTENT with CRIMSON_OVERLAY_PRE_FG to request placement for the entire overlay. The preference survives order and visibility changes. Replacing content without the flag clears the request. If an older host returns 0 from set_draw_layer, retry with CRIMSON_OVERLAY_CONTENT and omit CRIMSON_OVERLAY_PRE_FG.
 
 CrimsonDrawLayer adds struct_size, the native present callback and an optional CrimsonCallbackLifetime to the same descriptor, so one registration call can configure command drawing, native Present work, or both on one content layer. The samples below register borrowed user_data, which the mod keeps alive itself. [Lifetime](#lifetime) shows the owned form that hands the state to a retain and release pair.
 
@@ -683,7 +683,9 @@ int SubmitMirror(const CrimsonModMenuApiV1* api, int width, int height) {
 
 ## Frame generation placement
 
-World locked guides such as HUD overlays can request rendering before frame generation so interpolated frames move those elements together with the game HUD. Keep menus, dialogs and static panels on the normal path so they stay crisp after frame generation. Always handle registration refusal on older hosts by retrying without CRIMSON_OVERLAY_PRE_FG.
+On compatible Direct3D 12 Present sessions with frame generation active, a single enabled layer requesting CRIMSON_OVERLAY_PRE_FG moves the entire overlay into the game frame before interpolation. This includes the Crimson Mod Menu interface, dialogs, performance panel and other mods. Drawing order stays the same. Menus and text can show interpolation artifacts. Disabling or removing the last requesting layer restores normal placement.
+
+With frame generation off, DirectComposition, Direct3D 11, incompatible swap chains or an unavailable application queue, Crimson Mod Menu uses the normal path for the entire overlay. If both paths are busy, a frame can be skipped. The host never draws an already submitted overlay twice.
 
 <!-- sdk-tabs:start -->
 

@@ -2959,15 +2959,14 @@ bool ModRegistry::HasEnabledOverlayLayers() const {
 bool ModRegistry::HasEnabledPreFgOverlayLayers() const {
     std::lock_guard<std::mutex> lock(m_mutex);
     for (const auto& l : m_overlay_layers) {
-        if (l.enabled && l.render_fn && l.prefer_pre_fg && !ModDisabledLocked(l.mod_id)) return true;
+        if (l.enabled && (l.render_fn || l.present) && l.prefer_pre_fg && !ModDisabledLocked(l.mod_id)) return true;
     }
     return false;
 }
 
 // 按 z_order 依次渲染所有已启用的叠加层
 // Render all enabled overlay layers in z_order
-void ModRegistry::RenderOverlayLayers(const CrimsonOverlayRenderContext& ctx, void* drawingTarget,
-                                      OverlayLayerPass pass) {
+void ModRegistry::RenderOverlayLayers(const CrimsonOverlayRenderContext& ctx, void* drawingTarget) {
     const auto snapshot = AcquireLayerSnapshot();
     // 命令层只接收元数据，旧图形指针仅在内部作用域使用。
     // Command layers receive metadata. Legacy graphics pointers stay within the internal draw scope.
@@ -2980,8 +2979,7 @@ void ModRegistry::RenderOverlayLayers(const CrimsonOverlayRenderContext& ctx, vo
                          qpcFrequency.QuadPart > 0;
     for (const auto& entry : *snapshot) {
         const auto& l = entry.layer;
-        if (entry.mod_disabled || (pass == OverlayLayerPass::PreFgOnly && !l.prefer_pre_fg) ||
-            (pass == OverlayLayerPass::PostFgOnly && l.prefer_pre_fg)) continue;
+        if (entry.mod_disabled) continue;
         // 跳过禁用或没有渲染回调的层
         // Skip disabled layers or layers without a render callback
         if (!l.enabled || !l.render_fn || (l.callbackActive && !l.callbackActive->load(std::memory_order_acquire))) continue;

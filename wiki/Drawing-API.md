@@ -77,7 +77,7 @@ A layer is a registered drawing surface with its own render callback. set_draw_l
 
 Use CRIMSON_OVERLAY_CONTENT to register content, add CRIMSON_OVERLAY_ORDER or CRIMSON_OVERLAY_ENABLED to change one property, and pass a null descriptor to remove the layer. Register the mod first, keep the client and the user data alive while the layer exists, and remove the layer before unregistering. A command layer draws through the same command kinds as a custom row, so the drawing code in the later groups runs unchanged inside a layer callback.
 
-The field mask values are CRIMSON_OVERLAY_CONTENT 1, CRIMSON_OVERLAY_ORDER 2, CRIMSON_OVERLAY_ENABLED 4, CRIMSON_OVERLAY_GAME_FRAME 8 and CRIMSON_OVERLAY_PRE_FG 16. CRIMSON_OVERLAY_ALL is 7. Request game-frame access only when the layer needs it, and check the registration result. Add CRIMSON_OVERLAY_PRE_FG with CRIMSON_OVERLAY_CONTENT when a layer should draw before frame generation if compatible and automatically fall back to the normal pass otherwise.
+The field mask values are CRIMSON_OVERLAY_CONTENT 1, CRIMSON_OVERLAY_ORDER 2, CRIMSON_OVERLAY_ENABLED 4, CRIMSON_OVERLAY_GAME_FRAME 8 and CRIMSON_OVERLAY_PRE_FG 16. CRIMSON_OVERLAY_ALL is 7. Request game-frame access only when the layer needs it, and check the registration result. Add CRIMSON_OVERLAY_PRE_FG with CRIMSON_OVERLAY_CONTENT to request [drawing before frame generation](Overlays.md#frame-generation-placement). While any requesting layer is enabled, the menu and all layers move together. The whole overlay falls back to normal placement if the request cannot be honored. A busy GPU can cause an overlay frame to be skipped.
 
 <!-- sdk-tabs:start -->
 

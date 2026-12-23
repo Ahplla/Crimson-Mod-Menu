@@ -269,7 +269,7 @@ void WriteThreadLine(FILE* log, DWORD tid, const std::vector<ModuleRange>& modul
         std::fprintf(log, "thread tid=%lu owner=unknown top=unknown start=unknown win32_error=%lu\n", tid, GetLastError());
         return;
     }
-    std::uintptr_t owner = 0, top = 0;
+    std::uintptr_t owner = 0, top = 0, instruction = 0;
     const void* start = ThreadStartAddress(query, thread);
     // 栈窗口缓冲在挂起线程之前就分配在本帧栈上：被挂起的线程可能正持有进程堆锁，挂起期间任何堆分配都会死锁。
     // The stack window lives on this frame and exists before the suspend: a suspended thread may hold the process heap lock, so any heap allocation inside the suspend window deadlocks.
@@ -279,7 +279,9 @@ void WriteThreadLine(FILE* log, DWORD tid, const std::vector<ModuleRange>& modul
         CONTEXT context{};
         context.ContextFlags = CONTEXT_CONTROL;
         const std::uintptr_t stackBase = ThreadStackBase(query, thread);
-        if (GetThreadContext(thread, &context) && stackBase > static_cast<std::uintptr_t>(context.Rsp)) {
+        const bool captured = GetThreadContext(thread, &context) != FALSE;
+        if (captured) instruction = static_cast<std::uintptr_t>(context.Rip);
+        if (captured && stackBase > static_cast<std::uintptr_t>(context.Rsp)) {
             const std::size_t window = (std::min)(kWindow, static_cast<std::size_t>(stackBase - static_cast<std::uintptr_t>(context.Rsp)));
             SIZE_T read = 0;
             if (ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(stackBase - window), bytes.data(), window, &read) &&
@@ -302,13 +304,15 @@ void WriteThreadLine(FILE* log, DWORD tid, const std::vector<ModuleRange>& modul
         }
         ResumeThread(thread);
     }
+    const auto instructionLabel = ModuleLabel(modules, instruction);
     const auto ownerLabel = ModuleLabel(modules, owner);
     const auto topLabel = ModuleLabel(modules, top);
     const auto startLabel = ModuleLabel(modules, reinterpret_cast<std::uintptr_t>(start));
-    std::fprintf(log, "thread tid=%lu owner=%s top=%s start=%s\n", tid,
+    std::fprintf(log, "thread tid=%lu owner=%s top=%s start=%s rip=%s\n", tid,
                  ownerLabel.empty() ? "unknown" : ownerLabel.c_str(),
                  topLabel.empty() ? "unknown" : topLabel.c_str(),
-                 startLabel.empty() ? "unknown" : startLabel.c_str());
+                 startLabel.empty() ? "unknown" : startLabel.c_str(),
+                 instructionLabel.empty() ? "unknown" : instructionLabel.c_str());
     CloseHandle(thread);
 }
 

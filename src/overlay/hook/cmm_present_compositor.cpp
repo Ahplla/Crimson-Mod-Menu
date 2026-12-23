@@ -290,7 +290,7 @@ void PresentBackend::WaitD3D12Idle() {
 bool PresentBackend::TryReleaseGpuResourcesWithoutWait() {
     if (!m_bound) return true;
     if (m_isD3D12 && !IsD3D12GpuIdle()) return false;
-    if (m_swapChain && ModRegistry::Instance().HasPresentLayers())
+    if ((m_role == Role::Primary || m_preFgPresentUsed) && m_swapChain && ModRegistry::Instance().HasPresentLayers())
         ModRegistry::Instance().RenderPresentLayers({sizeof(CrimsonPresentFrame), 1, m_swapChain, nullptr});
     ReleaseGpuResourcesInternal(false);
     return true;
@@ -317,7 +317,7 @@ void PresentBackend::ReleaseGpuResourcesInternal(bool waitForGpu) {
     // The overlay batch retires together with the draw objects: stale instances must never be submitted after a
     // rebind, and the renderer facade is initialized again by the next record.
     m_overlaySurface.Detach();
-    m_preFgSurface.Detach();
+    m_preFgPresentUsed = false;
     m_overlayBatchPending = false;
     m_overlayPipelineAttempted = false;
     // 副本纹理随绑定重建：尺寸或格式变了就不再有效。
@@ -1072,6 +1072,29 @@ rendering::GpuDraw12* PresentBackend::EnsureDraw12(bool hdrPq) {
     return &draw;
 }
 
+// 共享资源只在前一队列完成后换手，绝不向游戏队列插入跨队列等待。
+// Transfer shared resources only after the previous queue completes. Never enqueue a cross-queue wait.
+std::size_t PresentBackend::AvailableSlot(ID3D12CommandQueue* queue, bool& queueChanged) noexcept {
+    if (!queue || !m_fence || m_completionSignalPending) return kFrameSlots;
+    const UINT64 completed = m_fence->GetCompletedValue();
+    if (completed == UINT64_MAX) {
+        m_gpuSubmitFailed.store(true, std::memory_order_release);
+        return kFrameSlots;
+    }
+    queueChanged = queue != m_lastSubmitQueue &&
+        (!m_lastSubmitQueue || !SameCanonicalComIdentity(queue, m_lastSubmitQueue));
+    if (queueChanged && completed < m_nextFenceValue) {
+        ++m_audit.deferredQueueSwitches;
+        return kFrameSlots;
+    }
+    for (std::size_t off = 0; off < kFrameSlots; ++off) {
+        const auto slot = (m_nextSlot + off) % kFrameSlots;
+        if (completed >= m_slotFenceValues[slot]) return slot;
+    }
+    ++m_audit.busySlots;
+    return kFrameSlots;
+}
+
 bool PresentBackend::SubmitD3D12(IDXGISwapChain* swapChain, ID3D12CommandQueue* queueOverride,
                                  const rendering::GpuDrawBatch& nativeBatch, bool clearTarget,
                                  bool isPreFg) {
@@ -1093,72 +1116,9 @@ bool PresentBackend::SubmitD3D12(IDXGISwapChain* swapChain, ID3D12CommandQueue* 
         return false;
     }
 
-    const UINT64 completed = m_fence->GetCompletedValue();
-    // 轮询帧槽：找到尚未使用或 GPU 已执行完的槽（环形顺序，尽量复用最早的槽）
-    // Scan frame slots: pick an unused one or one whose GPU work has completed (round-robin, preferring the oldest slot)
-    std::size_t slot = kFrameSlots;
-    for (std::size_t off = 0; off < kFrameSlots; ++off) {
-        const std::size_t cand = (m_nextSlot + off) % kFrameSlots;
-        if (m_slotFenceValues[cand] == 0 || completed >= m_slotFenceValues[cand]) {
-            slot = cand;
-            break;
-        }
-    }
-    // 全部帧槽仍被 GPU 占用时，短暂等待最早提交的槽完成，避免整帧叠加层被丢弃而闪烁
-    // When every frame slot is still in use, briefly wait for the oldest submitted slot instead of dropping the whole frame's overlay and flickering
-    if (slot >= kFrameSlots) {
-        std::size_t oldest = m_nextSlot % kFrameSlots;
-        for (std::size_t off = 1; off < kFrameSlots; ++off) {
-            const std::size_t cand = (m_nextSlot + off) % kFrameSlots;
-            if (m_slotFenceValues[cand] == 0) continue;
-            if (m_slotFenceValues[oldest] == 0 || m_slotFenceValues[cand] < m_slotFenceValues[oldest])
-                oldest = cand;
-        }
-        // 自适应等待上限：原固定 8ms 在等待实际只需 1–2ms 时白白占用游戏线程，而在 GPU 轻微积压、实际需要
-        // 稍多于 8ms 时又丢整帧叠加层。改为按近期“实际需要等待时长”的 EMA 推导上限（1.5 倍余量 +1ms），
-        // 夹在 [kSlotWaitMinMilliseconds, kSlotWaitMaxMilliseconds]；连续超时达到饱和阈值说明 GPU 真正积压，
-        // 上限回落到原固定值，最坏占用不超过原口径。成功等待后按真实耗时更新 EMA、清零连续超时计数。
-        // Adaptive wait bound: the original fixed 8ms both wasted game-thread time when the wait actually needed
-        // 1–2ms and dropped whole overlay frames when a slightly backlogged GPU needed just over 8ms. The bound
-        // is now derived from an EMA of recently *needed* wait time (1.5x headroom +1ms), clamped to
-        // [kSlotWaitMinMilliseconds, kSlotWaitMaxMilliseconds]; consecutive timeouts past the saturation
-        // threshold mean a genuinely backlogged GPU, and the bound falls back to the original fixed value so the
-        // worst-case stall never exceeds the old convention. Successful waits feed the actual duration into the
-        // EMA and reset the timeout streak.
-        DWORD waitMs = kSlotBusyWaitMilliseconds;
-        if (m_slotWaitTimeoutStrikes < kSlotWaitSaturationStrikes) {
-            const long adapted = std::lround(m_slotWaitNeededMsEma * 1.5 + 1.0);
-            waitMs = static_cast<DWORD>(std::clamp(adapted,
-                static_cast<long>(kSlotWaitMinMilliseconds), static_cast<long>(kSlotWaitMaxMilliseconds)));
-        }
-        if (m_slotFenceValues[oldest] != 0 && m_fenceEvent) {
-            const bool armed = SUCCEEDED(m_fence->SetEventOnCompletion(m_slotFenceValues[oldest], m_fenceEvent));
-            LARGE_INTEGER waitStart{}, waitEnd{}, frequency{};
-            if (armed) {
-                QueryPerformanceFrequency(&frequency);
-                QueryPerformanceCounter(&waitStart);
-                WaitForSingleObject(m_fenceEvent, waitMs);
-                QueryPerformanceCounter(&waitEnd);
-            }
-            if (m_fence->GetCompletedValue() >= m_slotFenceValues[oldest]) {
-                slot = oldest;
-                m_slotWaitTimeoutStrikes = 0;
-                if (armed && frequency.QuadPart > 0) {
-                    const double waitedMs = static_cast<double>(waitEnd.QuadPart - waitStart.QuadPart) *
-                        1000.0 / static_cast<double>(frequency.QuadPart);
-                    m_slotWaitNeededMsEma += 0.25 * (waitedMs - m_slotWaitNeededMsEma);
-                }
-            } else if (armed) {
-                // 超时说明真实需求不低于本次上限：EMA 上爬（饱和后不再爬，避免无界拖长游戏线程占用）
-                // A timeout means the true need was at least this bound: walk the EMA up (but not once
-                // saturated, so the game-thread stall cannot grow without bound)
-                ++m_slotWaitTimeoutStrikes;
-                if (m_slotWaitTimeoutStrikes < kSlotWaitSaturationStrikes)
-                    m_slotWaitNeededMsEma += 0.25 * (static_cast<double>(waitMs) - m_slotWaitNeededMsEma);
-            }
-        }
-    }
-    if (slot >= kFrameSlots) return false;
+    bool queueChanged = false;
+    const auto slot = AvailableSlot(activeQueue, queueChanged);
+    if (slot == kFrameSlots) return false;
 
     if (!swapChain || !m_rtvHeap) return false;
     IDXGISwapChain3* swapChain3 = nullptr;
@@ -1374,16 +1334,14 @@ bool PresentBackend::SubmitD3D12(IDXGISwapChain* swapChain, ID3D12CommandQueue* 
         list->DrawInstanced(3, 1, 0, 0);
     }
     barrier(bb, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT);
-    const bool queueChanged = activeQueue != m_lastSubmitQueue &&
-        (!m_lastSubmitQueue || !SameCanonicalComIdentity(activeQueue, m_lastSubmitQueue));
-    // 上一队列的完成标记同时保护场景纹理和所有命令槽。
-    // The previous queue's completion signal protects the scene texture and all command slots.
-    if (FAILED(list->Close()) ||
-        (queueChanged && completed < m_nextFenceValue && FAILED(activeQueue->Wait(m_fence, m_nextFenceValue)))) {
+    if (FAILED(list->Close())) {
         m_gpuSubmitFailed.store(true, std::memory_order_release);
         return false;
     }
 
+    // 命令列表已就绪，之后不再回退，原生回调只在选定的交换链上执行一次。
+    // With the command list ready, run native callbacks once on the final target before dispatch.
+    if (isPreFg) DispatchPreFgPresent(swapChain, activeQueue);
     ID3D12CommandList* lists[] = { list };
     activeQueue->ExecuteCommandLists(1, lists);
     if (queueChanged) {
@@ -1732,57 +1690,49 @@ PresentBackend::FrameResult PresentBackend::RenderOverlayOnly(
     return res;
 }
 
-// 在帧生成之前把偏好预合成的图层直接绘制并提交到应用边界交换链，不清空游戏后台缓冲。
-// Record and submit pre-FG layers directly onto the application swap chain before frame generation without clearing the game back buffer.
-PresentBackend::FrameResult PresentBackend::RenderAndSubmitPreFg(
-    IDXGISwapChain* swapChain, ID3D12CommandQueue* directQueue,
-    HMODULE selfModule, const PresentRenderCallback& renderCb) {
-    FrameResult res{};
-    res.keepOpen = true;
-    if (!swapChain || !directQueue || !renderCb || m_width == 0 || m_height == 0) return res;
-    if (!CanSubmitPreFgOn(swapChain) || !QueueMatchesSwapChainDevice(swapChain, directQueue)) return res;
-
-    const std::shared_ptr<rendering::FontStack> fonts =
-        cmm::FontStackCache::Instance().Get(cmm::I18nManager::Instance().GetActiveLanguage());
-    if (!fonts || fonts->Size() == 0) return res;
-    if (!EnsureOverlayPipeline(selfModule)) return res;
-
-    m_preFgBatch.Begin(fonts->Font(0));
-    m_preFgBatch.SetFonts(fonts.get());
-    const float width = static_cast<float>(m_width);
-    const float height = static_cast<float>(m_height);
-    m_preFgSurface.Attach(&m_preFgBatch, fonts.get(), m_width, m_height);
-    try {
-        res.keepOpen = renderCb(&m_preFgSurface, width, height);
-    } catch (...) {
-        m_preFgSurface.Detach();
-        return res;
-    }
-    m_preFgSurface.Detach();
-
-    if (!m_preFgBatch.AcceptedAll()) {
-        LogError("Pre-FG overlay GPU batch rejected (instances=%zu); falling back to post-FG",
-                 m_preFgBatch.Instances().size());
-        return res;
-    }
-    if (!res.keepOpen) return res;
-    // 本帧没有可见实例时视为已完成预合成阶段，不提交空命令列表，也不再在后置合成阶段重复回调。
-    // When no instances were emitted this frame, treat the pre-FG pass as handled without submitting an empty command list or re-running the callback post-FG.
-    if (m_preFgBatch.Instances().empty()) {
-        res.submitted = true;
-        return res;
-    }
-
-    res.submitted = SubmitD3D12(swapChain, directQueue, m_preFgBatch, false, true);
-    return res;
+// 独立队列使用独立的帧槽、纹理和完成标记。重建前必须确认旧提交已结束。
+// A separate queue owns its slots, textures and fence. Retire its previous work before rebinding.
+bool PresentBackend::PreparePreFg(IDXGISwapChain* chain, ID3D12CommandQueue* queue, DXGI_COLOR_SPACE_TYPE color) {
+    if (m_role != Role::PreFg || !chain || !queue || !IsSupportedPresentColorSpace(color)) return false;
+    if (m_swapChain == chain && CanSubmitPreFgOn(chain) && GetBoundColorSpace() == static_cast<int>(color))
+        return true;
+    if (!TryReleaseGpuResourcesWithoutWait() || !QueueMatchesSwapChainDevice(chain, queue)) return false;
+    queue->AddRef();
+    return BindD3D12(chain, queue, color, true);
 }
 
-// 把当前待提交的叠加层批次合成到指定交换链后缓冲（仅执行轻量 D3D12 或 D3D11 原生提交）
-// Composite the pending overlay batch onto the target swap chain's back buffer (lightweight native D3D12 or D3D11 submit only)
+void PresentBackend::DispatchPreFgPresent(IDXGISwapChain* chain, ID3D12CommandQueue* queue) {
+    auto& registry = ModRegistry::Instance();
+    if (!registry.HasPresentLayers()) return;
+    m_preFgPresentUsed = true;
+    registry.RenderPresentLayers({sizeof(CrimsonPresentFrame), 0, chain, queue});
+}
+
+bool PresentBackend::SubmitPreparedPreFg(IDXGISwapChain* swapChain, ID3D12CommandQueue* directQueue,
+                                         PresentBackend& recording) {
+    if (!recording.m_overlayBatchPending || !directQueue || m_swapChain != swapChain ||
+        !CanSubmitPreFgOn(swapChain) || !QueueMatchesSwapChainDevice(swapChain, directQueue)) return false;
+    if (&recording != this && (!recording.CanSubmitPreFgOn(swapChain) ||
+                               recording.GetBoundColorSpace() != GetBoundColorSpace())) return false;
+
+    const auto& batch = recording.m_overlayBatch;
+    if (batch.Instances().empty()) {
+        DispatchPreFgPresent(swapChain, directQueue);
+    } else {
+        // 已执行命令后，即使围栏通知失败也不能在另一条队列重复绘制。
+        // Once commands execute, even a failed fence signal must not cause a second draw.
+        const auto previous = m_nextFenceValue;
+        if (!SubmitD3D12(swapChain, directQueue, batch, false, true) && m_nextFenceValue == previous)
+            return false;
+    }
+    recording.m_overlayBatchPending = false;
+    return true;
+}
+
 PresentBackend::FrameResult PresentBackend::SubmitPreparedOverlay(
     IDXGISwapChain* swapChain, ID3D12CommandQueue* perFrameQueue) {
     FrameResult res{};
-    if (!m_bound) return res;
+    if (!m_bound || !m_overlayBatchPending) return res;
     // 不再持有缓冲引用后，未被钩住的 resize 或同地址重建不会失败；描述不一致时请求重绑并跳过本帧
     // Without held buffer references an untracked resize or a recreate at the same address no longer fails; on a desc mismatch request a rebind and skip this frame
     if (!SwapChainMatchesBinding(swapChain)) {
@@ -1797,7 +1747,7 @@ PresentBackend::FrameResult PresentBackend::SubmitPreparedOverlay(
     // closed): the overlay has no reusable texture source any more.
     // 空批次没有可见内容，直接跳过命令列表提交。
     // An empty batch has nothing visible, so the command-list submission is skipped.
-    if (!m_overlayBatchPending || m_overlayBatch.Instances().empty()) return res;
+    if (m_overlayBatch.Instances().empty()) return res;
 
     // 帧生成的呈现线程行为：为每一张底层图像重新提交同一份批次，真实帧与插帧共用这一次界面绘制。
     // 批次只含本帧 Begin() 之后录制的实例，且未录制/录制失败时 m_overlayBatchPending 为假，

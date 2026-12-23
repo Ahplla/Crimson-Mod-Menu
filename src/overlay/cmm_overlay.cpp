@@ -458,12 +458,7 @@ bool Overlay::Start(HMODULE selfModule) {
         // The DirectWrite collection is gone from the loader, so the legacy collection slot stays null; mods take the family name and font bytes instead.
         oCtx.font_collection = nullptr;
         if (measureHost) QueryPerformanceCounter(&modStart);
-        // 若本帧已在帧生成前完成直绘，此处跳过对应图层，避免重复绘制；未完成时自动绘制全部图层作为回退。
-        // Skip pre-FG layers when already drawn earlier this frame; otherwise render all layers as an automatic fallback.
-        const auto overlayPass = hook::DxgiPresentHookEngine::IsPreFgRenderedThisFrame()
-            ? ModRegistry::OverlayLayerPass::PostFgOnly
-            : ModRegistry::OverlayLayerPass::All;
-        ModRegistry::Instance().RenderOverlayLayers(oCtx, dc, overlayPass);
+        ModRegistry::Instance().RenderOverlayLayers(oCtx, dc);
         if (measureHost) QueryPerformanceCounter(&modEnd);
 
         // 若菜单处于打开或关闭淡出状态，在最上层绘制模组菜单 UI
@@ -570,29 +565,6 @@ bool Overlay::Start(HMODULE selfModule) {
         return true;
     };
 
-    // 帧生成前直绘回调：仅在应用边界交换链上绘制声明了 CRIMSON_OVERLAY_PRE_FG 的图层，不清空游戏画面。
-    // Pre-FG render callback: draws only layers declaring CRIMSON_OVERLAY_PRE_FG onto the application swap chain without clearing the scene.
-    hook::PresentRenderCallback preFgRenderCb = [this](gfx::Surface* dc, float width, float height) -> bool {
-        if (!dc || m_stopping.load(std::memory_order_acquire)) return true;
-        if (!ModRegistry::Instance().HasEnabledPreFgOverlayLayers()) return true;
-        (void)FontLoader::Instance().IsReady();
-        dc->SetTransform(gfx::Matrix::Identity());
-        CrimsonOverlayRenderContext oCtx{};
-        oCtx.d2d1_render_target = nullptr;
-        oCtx.dwrite_factory = nullptr;
-        oCtx.width = width;
-        oCtx.height = height;
-        oCtx.menu_open = IsOpen() ? 1 : 0;
-        oCtx.hdr_mode = UsesComposition() ? 0 : hook::DxgiPresentHookEngine::Instance().GetColorMode();
-        oCtx.paper_white_nits = UsesComposition() ? 80.0f : hook::DxgiPresentHookEngine::Instance().GetPaperWhiteNits();
-        const std::string lang = I18nManager::Instance().GetActiveLanguage();
-        static thread_local std::wstring s_cachedPreFgFontFamily;
-        s_cachedPreFgFontFamily = FontLoader::Instance().ResolveFontFamilyForLanguage(lang);
-        oCtx.font_family_name = s_cachedPreFgFontFamily.c_str();
-        oCtx.font_collection = nullptr;
-        ModRegistry::Instance().RenderOverlayLayers(oCtx, dc, ModRegistry::OverlayLayerPass::PreFgOnly);
-        return true;
-    };
     hook::PresentPreFgHasLayersCallback hasPreFgLayersCb = []() -> bool {
         return ModRegistry::Instance().HasEnabledPreFgOverlayLayers();
     };
@@ -611,7 +583,6 @@ bool Overlay::Start(HMODULE selfModule) {
     if (!hook::DxgiPresentHookEngine::Instance().Start(selfModule, std::move(prepareCb), std::move(renderCb),
                                                         std::move(closeCb), UsesComposition(),
                                                         config.isolate_direct_composition,
-                                                        std::move(preFgRenderCb),
                                                         std::move(hasPreFgLayersCb))) {
         m_backend.store(CRIMSON_OVERLAY_BACKEND_UNKNOWN, std::memory_order_release);
         audio::Shutdown();

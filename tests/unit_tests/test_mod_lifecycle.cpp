@@ -189,8 +189,8 @@ int VerifyOwnershipAndLifetime() {
     registry.RenderOverlayLayers({});
     LIFE_EXPECT(g_overlayDraws == 1);
 
-    // 4b. 帧生成前绘制偏好：属性更新保留标志，替换内容时未带标志则清除，分阶段渲染不重复绘制。
-    // 4b. Pre-FG placement preference: property updates keep the flag, replacing content without it clears it, and pass filtering prevents duplicate draws.
+    // 4b. 任一启用图层可请求整帧前置，所有命令图层仍只绘制一次。
+    // 4b. Any enabled layer may request pre-FG placement and all command layers draw once.
     int preFgCount = 0;
     int normalCount = 0;
     CrimsonDrawLayer preFg{};
@@ -215,18 +215,22 @@ int VerifyOwnershipAndLifetime() {
     LIFE_EXPECT(api.set_draw_layer("life_pages", "normal", &normal) == 1);
     LIFE_EXPECT(registry.HasEnabledPreFgOverlayLayers());
 
-    registry.RenderOverlayLayers({}, nullptr, ModRegistry::OverlayLayerPass::PreFgOnly);
-    LIFE_EXPECT(preFgCount == 1 && normalCount == 0);
-    registry.RenderOverlayLayers({}, nullptr, ModRegistry::OverlayLayerPass::PostFgOnly);
+    registry.RenderOverlayLayers({});
     LIFE_EXPECT(preFgCount == 1 && normalCount == 1);
-    registry.RenderOverlayLayers({}, nullptr, ModRegistry::OverlayLayerPass::All);
-    LIFE_EXPECT(preFgCount == 2 && normalCount == 2);
 
+    CrimsonDrawLayer presentOnly = preFg;
+    presentOnly.layer.on_render = nullptr;
+    presentOnly.present = [](const char*, const CrimsonPresentFrame*, void*) {};
+    LIFE_EXPECT(api.set_draw_layer("life_pages", "present_only", &presentOnly) == 1);
     CrimsonDrawLayer toggleOnly{};
     toggleOnly.struct_size = sizeof(toggleOnly);
     toggleOnly.layer.fields = CRIMSON_OVERLAY_ENABLED;
     toggleOnly.layer.enabled = 0;
     LIFE_EXPECT(api.set_draw_layer("life_pages", "pre_fg", &toggleOnly) == 1);
+    LIFE_EXPECT(registry.HasEnabledPreFgOverlayLayers());
+    registry.RenderOverlayLayers({});
+    LIFE_EXPECT(preFgCount == 1 && normalCount == 2);
+    LIFE_EXPECT(api.set_draw_layer("life_pages", "present_only", nullptr) == 1);
     LIFE_EXPECT(!registry.HasEnabledPreFgOverlayLayers());
     toggleOnly.layer.enabled = 1;
     LIFE_EXPECT(api.set_draw_layer("life_pages", "pre_fg", &toggleOnly) == 1);
