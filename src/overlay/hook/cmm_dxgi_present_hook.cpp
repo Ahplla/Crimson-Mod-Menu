@@ -15,10 +15,9 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
-#include <chrono>
 #include <cstring>
 #include <mutex>
-#include <thread>
+#include <optional>
 #include <vector>
 
 namespace cmm::hook {
@@ -111,54 +110,34 @@ std::size_t g_nextCapturedD3D12QueueSlot = 0;
 
 // 应用链与内部链的 ResizeBuffers1 队列相互独立。不能按窗口猜测队列。
 // Resolve the presenting chain by identity. A proxy can share its window with a different queue.
-// 快速路径（hot path，RenderPresentOverlay 每帧调用 1–2 次）：
-// 1) 调用方通常已持有规范身份（RenderPresentOverlay 入口已求一次），传入可省掉一次 QI(IID_IUnknown)；
-// 2) 原实现无条件 QI(IDXGISwapChain3) 取当前后台缓冲序号——只有 resize 后按缓冲记录队列的链才用得上，
-//    常见路径把这次 QI 推迟到确认记录为 observed 之后才做；
-// 3) 原 try_to_lock 在捕获表被占用时返回 nullptr，主路径因此整帧跳过叠加层；捕获表临界区很短（仅记录写入），
-//    改为有界自旋重试，超时才返回 nullptr（与今天一致）。锁序渲染锁→捕获表锁单向，调用点均不持捕获表锁，不会死锁。
-// Fast path (hot: called 1–2x per frame from RenderPresentOverlay):
-// 1) callers usually already hold the canonical identity (RenderPresentOverlay computed it on entry), so passing
-//    it in saves one QI(IID_IUnknown);
-// 2) the original unconditionally QI'd IDXGISwapChain3 for the current back-buffer index — only chains with
-//    per-buffer queue records (post-ResizeBuffers1) need it, so the QI is deferred until an observed record matches;
-// 3) the original try_to_lock returned nullptr whenever the capture table was busy, dropping the whole overlay
-//    frame on the main path; the table's critical sections are short (record writes only), so it now retry-spins
-//    with a bound before giving up (same nullptr on timeout). Lock order render→capture is one-way and no call
-//    site holds the capture lock, so no deadlock.
-constexpr DWORD kCapturedQueueLockWaitMs = 2;
+// 复用入口处的交换链身份，只有逐缓冲队列才需要查询后台缓冲序号。
+// Reuse the chain identity from entry. Only per-buffer queues need a back-buffer index.
+// 捕获表忙时跳过本次提交，避免在持有渲染锁时等待另一条呈现流。
+// Skip a busy capture table instead of waiting for another presentation stream under the render lock.
 ID3D12CommandQueue* FindCapturedPresentQueue(IDXGISwapChain* swapChain, std::uintptr_t identity) {
     if (!swapChain || !identity) return nullptr;
     Microsoft::WRL::ComPtr<ID3D12CommandQueue> queue;
+    std::optional<ResizeQueues> perBuffer;
     {
-        std::unique_lock lock(g_capturedD3D12QueueMutex, std::defer_lock);
-        if (!lock.try_lock()) {
-            LARGE_INTEGER frequency{}, now{};
-            QueryPerformanceFrequency(&frequency);
-            QueryPerformanceCounter(&now);
-            const LONGLONG deadline = now.QuadPart + frequency.QuadPart * kCapturedQueueLockWaitMs / 1000;
-            while (!lock.try_lock()) {
-                QueryPerformanceCounter(&now);
-                if (now.QuadPart >= deadline) return nullptr;
-                std::this_thread::yield();
-            }
-        }
+        std::unique_lock lock(g_capturedD3D12QueueMutex, std::try_to_lock);
+        if (!lock) return nullptr;
         for (auto& captured : g_capturedD3D12Queues) {
             const auto* resize = captured.ForChain(identity);
             if (!resize) continue;
             if (resize->observed) {
-                // 仅按缓冲记录队列的链才 QI 取当前后台缓冲序号
-                // Only chains with per-buffer queue records QI for the current back-buffer index
-                Microsoft::WRL::ComPtr<IDXGISwapChain3> chain3;
-                const UINT index = SUCCEEDED(swapChain->QueryInterface(IID_PPV_ARGS(&chain3))) && chain3
-                    ? chain3->GetCurrentBackBufferIndex() : UINT_MAX;
-                if (index >= resize->count) return nullptr;
-                queue = resize->buffers[index];
+                perBuffer = *resize;
             } else {
                 queue = resize == &captured.nativeResize ? captured.nativeCommandQueue : captured.commandQueue;
             }
             break;
         }
+    }
+    if (perBuffer) {
+        Microsoft::WRL::ComPtr<IDXGISwapChain3> chain3;
+        if (FAILED(swapChain->QueryInterface(IID_PPV_ARGS(&chain3))) || !chain3) return nullptr;
+        const UINT index = chain3->GetCurrentBackBufferIndex();
+        if (index >= perBuffer->count || index >= perBuffer->buffers.size()) return nullptr;
+        queue = std::move(perBuffer->buffers[index]);
     }
     if (!queue || !QueueMatchesSwapChainDevice(swapChain, queue.Get())) return nullptr;
     return queue.Detach();
@@ -306,18 +285,11 @@ bool HasDrawableSwapChainHooks(std::uint32_t mask) noexcept {
 // 叠加渲染后端实例
 // Overlay render backend instance
 PresentBackend& g_backend = *new PresentBackend;
-// 渲染锁改用 timed_mutex：主呈现路径需要“有界阻塞”取锁（见 RenderPresentOverlay），
-// 其余持锁点（lock_guard/unique_lock）与 timed_mutex 完全兼容。
-// Render lock is a timed_mutex: the main present path needs a bounded blocking acquire
-// (see RenderPresentOverlay); all other holders (lock_guard/unique_lock) are compatible with timed_mutex.
+// 帧生成使用独立队列时隔离两次提交的资源，不让队列互等。
+// Isolate submission resources when frame generation uses distinct queues.
+PresentBackend& g_preFgBackend = *new PresentBackend(PresentBackend::Role::PreFg);
+ULONGLONG g_preFgRetryAfterTick = 0;
 std::timed_mutex g_overlayRenderMutex;
-// 主呈现路径取渲染锁的阻塞上限：原 try_to_lock 拿不到锁就整帧跳过叠加层（帧生成下两条呈现流互相抢锁时频繁丢帧），
-// 改为先试取、失败则阻塞等待最多这么多毫秒；超时仍放弃本帧，保证游戏呈现线程最坏只多等这个上限。
-// Bound for the main present path's render-lock acquire: the original try_to_lock skipped the whole overlay
-// frame when the lock was busy (frequent drops when two present streams contend under frame generation); now it
-// tries once, then blocks for at most this many milliseconds. On timeout the frame is still abandoned, so the
-// game's present thread stalls by no more than this bound.
-constexpr DWORD kPresentRenderLockWaitMs = 4;
 std::mutex g_factoryHookMutex;
 std::mutex g_gameSwapChainHookMutex;
 
@@ -326,12 +298,8 @@ std::mutex g_gameSwapChainHookMutex;
 HMODULE g_selfModule = nullptr;
 PresentFramePrepareCallback g_prepareCb;
 PresentRenderCallback g_renderCb;
-PresentRenderCallback g_preFgRenderCb;
 PresentPreFgHasLayersCallback g_hasPreFgLayersCb;
 PresentRequestCloseCallback g_closeCb;
-// 本帧已完成帧生成前直绘的线程局部标记（仅在 RenderOverlayOnly 期间保持为 true）
-// Thread-local flag marking that pre-FG layers already rendered this frame (held true only during RenderOverlayOnly)
-thread_local bool g_preFgRenderedThisFrame = false;
 // 帧生成前直绘激活与回退原因的限频日志状态
 // Rate-limited logging state for pre-FG activation and fallback reasons
 std::atomic<bool> g_preFgActiveLogged{false};
@@ -480,6 +448,7 @@ std::atomic<int> g_presentColorSpaceHintValid{0};
 // Per-swap-chain Present re-entry guard and nesting depth (allows an outer application swap chain to invoke an inner real swap chain's Present on the same thread for post-FG compositing, blocking only same-swap-chain re-entry such as Present1 calling Present)
 thread_local std::uintptr_t g_activePresentSwapChainIdentity = 0;
 thread_local int g_presentHookDepth = 0;
+thread_local bool g_recordingOverlay = false;
 // Present 入口累计调用次数：宿主用它判断我们的钩子是否真的进入了调用链
 // Cumulative Present entry count: the host uses it to tell whether our hook really enters the call chain
 std::atomic<std::uint64_t> g_presentEntryCount{0};
@@ -495,11 +464,8 @@ thread_local ID3D12CommandQueue* g_nestedInternalQueue = nullptr;
 std::atomic<ULONGLONG> g_postFgNativePresentTick{0};
 std::atomic<std::uintptr_t> g_postFgNativeSwapChainIdentity{0};
 std::atomic<bool> g_postFgOverlayReady{false};
-// 应用链一侧的 post-FG 激活状态（-1=尚未评估，0=直接渲染提交，1=只录制供原生链后置合成），
-// 仅用于在存在配对原生链时记录状态翻转日志，定位 always-on-top 窗口引发的抖动
-// App-chain side post-FG activation state (-1=not yet evaluated, 0=direct render+submit,
-// 1=record-only for native post-FG compositing); only used to log state flips while a paired
-// native chain exists, so always-on-top-window-induced flapping is diagnosable from the log
+// 记录配对原生链的活跃状态，实际提交位置由整帧偏好决定。
+// Track activity of the paired native chain separately from the frame's placement.
 std::atomic<int> g_postFgAppChainState{-1};
 // 启动时间戳：用于延迟后的只读原生工厂回退探测，避免在 OptiScaler 或 Streamline 初始化之前抢先改写工厂虚表
 // Startup timestamp: gates the delayed native-only factory fallback probe so we never patch factory vtables ahead of OptiScaler or Streamline
@@ -553,6 +519,32 @@ CreateDxgiFactoryFn g_originalCreateStreamlineDxgiFactory = nullptr;
 CreateDxgiFactory1Fn g_originalCreateStreamlineDxgiFactory1 = nullptr;
 CreateDxgiFactory2Fn g_originalCreateStreamlineDxgiFactory2 = nullptr;
 
+// 颜色通知可能从驱动内部重入。只交接数值，锁内不调用任何外部接口。
+// A color notification may re-enter from the driver. Hand off values without calling external APIs under this lock.
+std::mutex g_colorUpdateMutex;
+std::atomic<bool> g_colorUpdatePending{false};
+std::uintptr_t g_pendingColorChain = 0;
+DXGI_COLOR_SPACE_TYPE g_pendingColor = DXGI_COLOR_SPACE_CUSTOM;
+
+void ApplyPendingColor(std::uintptr_t identity, std::uintptr_t pairedIdentity) {
+    if (!g_colorUpdatePending.load(std::memory_order_acquire)) return;
+    DXGI_COLOR_SPACE_TYPE color;
+    {
+        std::unique_lock lock(g_colorUpdateMutex, std::try_to_lock);
+        if (!lock || !g_colorUpdatePending.load(std::memory_order_relaxed)) return;
+        if (g_pendingColorChain != identity && g_pendingColorChain != pairedIdentity) return;
+        g_presentColorSpaceHintIdentity = g_pendingColorChain;
+        color = g_pendingColor;
+        g_colorUpdatePending.store(false, std::memory_order_release);
+    }
+    const bool supported = IsSupportedPresentColorSpace(color);
+    g_presentColorSpaceHint.store(static_cast<int>(color), std::memory_order_release);
+    g_presentColorSpaceHintValid.store(supported ? 1 : 0, std::memory_order_release);
+    if (g_backend.RefreshBoundColorSpace(identity, color, supported) ||
+        g_backend.RefreshBoundColorSpace(pairedIdentity, color, supported))
+        g_postFgOverlayReady.store(false, std::memory_order_release);
+}
+
 // ===== Present 核心渲染与非阻塞状态维护 =====
 // ===== Core Present rendering and non-blocking resize-state upkeep =====
 // 在游戏 Present 之前渲染叠加层：按需绑定后端（D3D12 优先、D3D11 回退）并提交渲染
@@ -595,7 +587,8 @@ CreateDxgiFactory2Fn g_originalCreateStreamlineDxgiFactory2 = nullptr;
     std::uintptr_t pairedNativeIdentity = 0;
     ID3D12CommandQueue* pairedNativeQueue = nullptr;
     {
-        std::lock_guard captureLock(g_capturedD3D12QueueMutex);
+        std::unique_lock captureLock(g_capturedD3D12QueueMutex, std::try_to_lock);
+        if (!captureLock) return;
         bool hasWindowCapture = false;
         bool matchedAppChain = false;
         for (const auto& capture : g_capturedD3D12Queues) {
@@ -645,14 +638,12 @@ CreateDxgiFactory2Fn g_originalCreateStreamlineDxgiFactory2 = nullptr;
                 PresentRendererResizeState::Idle) {
             return;
         }
-        std::lock_guard<std::timed_mutex> lock(g_overlayRenderMutex);
+        std::unique_lock lock(g_overlayRenderMutex, std::try_to_lock);
+        if (!lock) return;
         if (g_resizeInProgress.load(std::memory_order_acquire) != 0) return;
+        ApplyPendingColor(swapChainIdentity, pairedAppIdentity);
         const PresentRendererResizeState resizeState =
             g_presentRendererResizeState.load(std::memory_order_acquire);
-        // GPU 占用推迟释放、但旧绑定仍与交换链匹配时，本帧继续合成保留批次，避免帧生成下丢帧闪烁。
-        // When a busy GPU defers the release while the old binding still matches the swap chain, keep
-        // compositing the retained batch this frame so frame generation does not drop frames and flicker.
-        bool deferredRebind = false;
         if (resizeState != PresentRendererResizeState::Idle) {
             if (g_backend.TryReleaseGpuResourcesWithoutWait()) {
                 PresentRendererResizeState expected = resizeState;
@@ -669,11 +660,11 @@ CreateDxgiFactory2Fn g_originalCreateStreamlineDxgiFactory2 = nullptr;
                 // retry, and a mismatched binding (size or format really changed) cannot keep drawing; both skip
                 // this frame.
                 return;
-            } else {
-                deferredRebind = true;
             }
         }
-        if (!g_postFgOverlayReady.load(std::memory_order_acquire) && !deferredRebind) return;
+        // 即使推迟重绑也不能重放已在插帧前消费的批次。
+        // A deferred rebind must never replay a batch consumed before frame generation.
+        if (!g_postFgOverlayReady.load(std::memory_order_acquire)) return;
         pairedNativeQueue = FindCapturedPresentQueue(swapChain, swapChainIdentity);
         if (!pairedNativeQueue) return;
         if (!g_backend.CanSubmitOn(swapChain)) {
@@ -707,16 +698,12 @@ CreateDxgiFactory2Fn g_originalCreateStreamlineDxgiFactory2 = nullptr;
         return;
     }
 
-    // 有界阻塞取渲染锁：原 try_to_lock 在锁被另一条呈现流（帧生成原生链、SetColorSpace1、resize 释放）
-    // 占用时直接 return，整帧叠加层丢失；改为先试取一次，失败则最多阻塞 kPresentRenderLockWaitMs，
-    // 超时仍与今天一致放弃本帧。锁持有方不等待本线程（锁序渲染锁→捕获表锁单向），不会死锁。
-    // Bounded blocking acquire of the render lock: the original try_to_lock returned immediately when another
-    // present stream (FG native chain, SetColorSpace1, resize release) held it, dropping the whole overlay
-    // frame; now it tries once, then blocks for at most kPresentRenderLockWaitMs, still abandoning the frame on
-    // timeout. Holders never wait on this thread (lock order render→capture is one-way), so no deadlock.
-    std::unique_lock<std::timed_mutex> lock(g_overlayRenderMutex, std::defer_lock);
-    if (!lock.try_lock() &&
-        !lock.try_lock_for(std::chrono::milliseconds(kPresentRenderLockWaitMs))) return;
+    std::unique_lock lock(g_overlayRenderMutex, std::try_to_lock);
+    if (!lock) {
+        g_postFgOverlayReady.store(false, std::memory_order_release);
+        return;
+    }
+    ApplyPendingColor(swapChainIdentity, pairedNativeIdentity);
     // 只有通过窗口与代理筛选的呈现入口才发布帧信息；回调读取的是同一完整快照。
     // Only a present passing window and proxy filters publishes frame data; callbacks read one coherent snapshot.
     LARGE_INTEGER presentTime{}, frequency{};
@@ -781,8 +768,8 @@ CreateDxgiFactory2Fn g_originalCreateStreamlineDxgiFactory2 = nullptr;
     const ULONGLONG now = GetTickCount64();
     if (now < g_rendererRetryAfterTick.load(std::memory_order_relaxed)) return;
 
-    // 检测到帧生成底层真实交换链近期在活跃呈现时，本线程只绘制共享叠加层纹理，由底层真实交换链在每帧（真实帧与插帧）后置合成
-    // When the frame-generation underlying real swap chain has presented recently, only draw the shared overlay texture here and let the real swap chain composite post-FG on every real and generated frame
+    // 配对链活跃时整帧共用一份录制，只有未在插帧前提交的批次才交给原生链。
+    // With a live pair, only recordings left unconsumed before FG go to the native chain.
     // 存活判定带迟滞（hysteresis）：原生链一旦确认存活（身份匹配且有呈现记录），静默宽限期放宽到
     // kPostFgSilenceGraceMs，而不是 250ms 硬超时。always-on-top 窗口（如 StrokesPlus.net）显示/隐藏时，
     // DWM 会在独立翻转与合成翻转之间切换、Streamline FG 也可能随之暂停，原生链短暂停止呈现而应用链照常
@@ -830,6 +817,8 @@ CreateDxgiFactory2Fn g_originalCreateStreamlineDxgiFactory2 = nullptr;
         }
     }
 
+    const bool wantsPreFg = postFgActive && g_hasPreFgLayersCb && g_hasPreFgLayersCb();
+    if (!wantsPreFg && g_preFgBackend.IsBound()) g_preFgBackend.TryReleaseGpuResourcesWithoutWait();
     if (postFgActive) {
         if (!g_postFgLogged.exchange(true, std::memory_order_acq_rel)) {
             LogInfo("post_fg_compositing=1; app_swap_chain=0x%llx; native_swap_chain=0x%llx",
@@ -850,13 +839,27 @@ CreateDxgiFactory2Fn g_originalCreateStreamlineDxgiFactory2 = nullptr;
                 return;
             }
         }
-        // 若存在偏好在帧生成之前绘制的图层，先尝试直接提交到应用边界交换链；
-        // 任何条件不满足或提交失败都自动回退到下方常规后置合成路径，确保图层不会消失。
-        // When any layer prefers pre-FG drawing, try submitting it directly to the application swap chain first;
-        // any mismatch or failure automatically falls back to the normal post-FG pass below so nothing disappears.
+        g_postFgOverlayReady.store(false, std::memory_order_release);
+        const auto res = g_backend.RenderOverlayOnly(g_selfModule, g_renderCb);
+        if (g_backend.IsGpuSubmitFailed()) {
+            RequestPresentRebind();
+            g_rendererRetryAfterTick.store(now + 250, std::memory_order_relaxed);
+            return;
+        }
+        if (!res.keepOpen) {
+            if (g_closeCb) g_closeCb();
+            return;
+        }
+        if (res.recreateTarget) {
+            g_rendererRetryAfterTick.store(now + 250, std::memory_order_relaxed);
+            return;
+        }
+        if (!res.submitted) return;
+
         bool preFgHandled = false;
-        if (g_preFgRenderCb && g_hasPreFgLayersCb && g_hasPreFgLayersCb()) {
-            ID3D12CommandQueue* appQueue = FindCapturedPresentQueue(swapChain, swapChainIdentity);
+        if (wantsPreFg && now >= g_preFgRetryAfterTick) {
+            Microsoft::WRL::ComPtr<ID3D12CommandQueue> appQueue;
+            appQueue.Attach(FindCapturedPresentQueue(swapChain, swapChainIdentity));
             if (!appQueue) {
                 if ((g_preFgFallbackLoggedMask.fetch_or(kPreFgFallbackNoAppQueue, std::memory_order_acq_rel) &
                      kPreFgFallbackNoAppQueue) == 0) {
@@ -870,15 +873,20 @@ CreateDxgiFactory2Fn g_originalCreateStreamlineDxgiFactory2 = nullptr;
                             static_cast<unsigned long long>(swapChainIdentity));
                 }
             } else {
-                const auto preFgRes = g_backend.RenderAndSubmitPreFg(
-                    swapChain, appQueue, g_selfModule, g_preFgRenderCb);
-                if (preFgRes.submitted) {
-                    preFgHandled = true;
+                const bool isolated = appQueue.Get() != pairedNativeQueue ||
+                                      g_backend.GetBoundSwapChain() != swapChain;
+                auto& backend = isolated ? g_preFgBackend : g_backend;
+                const auto color = static_cast<DXGI_COLOR_SPACE_TYPE>(g_backend.GetBoundColorSpace());
+                const bool ready = !isolated || backend.PreparePreFg(swapChain, appQueue.Get(), color);
+                if (!isolated && g_preFgBackend.IsBound()) g_preFgBackend.TryReleaseGpuResourcesWithoutWait();
+                preFgHandled = ready && backend.SubmitPreparedPreFg(swapChain, appQueue.Get(), g_backend);
+                if (!ready || backend.IsGpuSubmitFailed()) g_preFgRetryAfterTick = now + 1000;
+                if (preFgHandled) {
                     if (!g_preFgActiveLogged.exchange(true, std::memory_order_acq_rel)) {
-                        LogInfo("pre_fg_overlay=1; app_swap_chain=0x%llx; native_swap_chain=0x%llx; color_mode=%d",
+                        LogInfo("pre_fg_overlay=1; scope=all; app_swap_chain=0x%llx; native_swap_chain=0x%llx; color_mode=%d; isolated_queue=%d",
                                 static_cast<unsigned long long>(swapChainIdentity),
                                 static_cast<unsigned long long>(pairedNativeIdentity),
-                                g_backend.GetColorMode());
+                                backend.GetColorMode(), isolated ? 1 : 0);
                     }
                 } else if ((g_preFgFallbackLoggedMask.fetch_or(kPreFgFallbackSubmitFailed, std::memory_order_acq_rel) &
                             kPreFgFallbackSubmitFailed) == 0) {
@@ -886,7 +894,6 @@ CreateDxgiFactory2Fn g_originalCreateStreamlineDxgiFactory2 = nullptr;
                             static_cast<unsigned long long>(swapChainIdentity));
                 }
             }
-            SafeRelease(&appQueue);
         }
         if (g_backend.IsGpuSubmitFailed()) {
             g_postFgOverlayReady.store(false, std::memory_order_release);
@@ -894,31 +901,7 @@ CreateDxgiFactory2Fn g_originalCreateStreamlineDxgiFactory2 = nullptr;
             g_rendererRetryAfterTick.store(now + 250, std::memory_order_relaxed);
             return;
         }
-        // 用作用域守卫标记本帧预合成已处理，常规后置回调据此跳过这些图层，避免重复绘制。
-        // Guard the per-frame flag so the normal post-FG callback skips layers already drawn pre-FG.
-        struct ScopedPreFgFlag {
-            bool previous;
-            ScopedPreFgFlag(bool active) noexcept : previous(g_preFgRenderedThisFrame) {
-                g_preFgRenderedThisFrame = active;
-            }
-            ~ScopedPreFgFlag() noexcept {
-                g_preFgRenderedThisFrame = previous;
-            }
-        } preFgFlag(preFgHandled);
-        const auto res = g_backend.RenderOverlayOnly(g_selfModule, g_renderCb);
-        if (g_backend.IsGpuSubmitFailed()) {
-            g_postFgOverlayReady.store(false, std::memory_order_release);
-            RequestPresentRebind();
-            g_rendererRetryAfterTick.store(now + 250, std::memory_order_relaxed);
-        } else if (!res.keepOpen) {
-            g_postFgOverlayReady.store(false, std::memory_order_release);
-            if (g_closeCb) g_closeCb();
-        } else if (res.recreateTarget) {
-            g_postFgOverlayReady.store(false, std::memory_order_release);
-            g_rendererRetryAfterTick.store(now + 250, std::memory_order_relaxed);
-        } else {
-            g_postFgOverlayReady.store(res.submitted, std::memory_order_release);
-        }
+        if (!preFgHandled) g_postFgOverlayReady.store(true, std::memory_order_release);
         return;
     }
 
@@ -976,6 +959,7 @@ CreateDxgiFactory2Fn g_originalCreateStreamlineDxgiFactory2 = nullptr;
 template <typename Fn, typename SwapChain, typename... Extra>
 HRESULT CallPresentWithOverlay(Fn original, SwapChain* swapChain, UINT syncInterval, UINT flags, Extra... extra) {
     g_presentEntryCount.fetch_add(1, std::memory_order_relaxed);
+    if (g_recordingOverlay) return original ? original(swapChain, syncInterval, flags, extra...) : E_FAIL;
     const auto identity = swapChain ? CanonicalComIdentityToken(swapChain) : 0;
     if (g_presentHookDepth >= 4 ||
         (identity != 0 && identity == g_activePresentSwapChainIdentity)) {
@@ -992,9 +976,13 @@ HRESULT CallPresentWithOverlay(Fn original, SwapChain* swapChain, UINT syncInter
         }
     } resetPresent{previousIdentity};
     if ((flags & DXGI_PRESENT_TEST) == 0) {
+        // 录制期间禁止递归取锁。进入原始 Present 前恢复，允许底层交换链正常合成。
+        // Prevent recursive lock acquisition while recording. Allow native composition inside the original Present.
+        struct RecordingScope {
+            RecordingScope() { g_recordingOverlay = true; }
+            ~RecordingScope() { g_recordingOverlay = false; }
+        } recording;
         try { RenderPresentOverlay(swapChain, flags); } catch (...) {}
-    }
-    if ((flags & DXGI_PRESENT_TEST) == 0) {
         (void)InstallRealSwapChainHooks(swapChain, false);
     }
     return original ? original(swapChain, syncInterval, flags, extra...) : E_FAIL;
@@ -1014,34 +1002,20 @@ HRESULT STDMETHODCALLTYPE Present1Hook(DxgiPresent1Fn original, IDXGISwapChain1*
     return CallPresentWithOverlay(original, swapChain, syncInterval, flags, parameters);
 }
 
-// IDXGISwapChain3::SetColorSpace1 钩子：记录成功请求，原地更新已绑定链的颜色状态。
-// IDXGISwapChain3::SetColorSpace1 hook: record successful requests and refresh the bound chain in place.
+// 只记录成功请求，在下一次匹配的呈现中更新颜色状态。
+// Record successful requests and update color state on the next matching present.
 HRESULT STDMETHODCALLTYPE SetColorSpace1Hook(DxgiSetColorSpaceFn original,
     IDXGISwapChain3* swapChain, DXGI_COLOR_SPACE_TYPE colorSpace) {
     ScopedRuntimeHookCall hookCall;
     const HRESULT result = original ? original(swapChain, colorSpace) : E_FAIL;
     if (swapChain && SUCCEEDED(result)) {
-        std::lock_guard renderLock(g_overlayRenderMutex);
         if (GetSwapChainWindow(swapChain) != g_overlayGameWindow.load(std::memory_order_acquire)) return result;
-        const bool supported = IsSupportedPresentColorSpace(colorSpace);
         const auto identity = CanonicalComIdentityToken(swapChain);
-        auto nativeIdentity = identity;
-        {
-            std::lock_guard captureLock(g_capturedD3D12QueueMutex);
-            for (const auto& capture : g_capturedD3D12Queues) {
-                if (identity && capture.appSwapChainIdentity == identity && capture.nativeSwapChainIdentity) {
-                    nativeIdentity = capture.nativeSwapChainIdentity;
-                    break;
-                }
-            }
-        }
-        g_presentColorSpaceHintIdentity = identity;
-        g_presentColorSpaceHint.store(static_cast<int>(colorSpace), std::memory_order_release);
-        g_presentColorSpaceHintValid.store(supported ? 1 : 0, std::memory_order_release);
-        if (g_backend.RefreshBoundColorSpace(identity, colorSpace, supported) ||
-            (nativeIdentity != identity && g_backend.RefreshBoundColorSpace(nativeIdentity, colorSpace, supported))) {
-            g_postFgOverlayReady.store(false, std::memory_order_release);
-        }
+        if (!identity) return result;
+        std::lock_guard lock(g_colorUpdateMutex);
+        g_pendingColorChain = identity;
+        g_pendingColor = colorSpace;
+        g_colorUpdatePending.store(true, std::memory_order_release);
     }
     return result;
 }
@@ -1075,6 +1049,8 @@ void FinishPresentResize(bool tracked) {
 bool TryReleasePresentRendererBeforeResize(IDXGISwapChain* swapChain) {
     std::unique_lock<std::timed_mutex> lock(g_overlayRenderMutex, std::try_to_lock);
     if (!lock.owns_lock()) return false;
+    if (g_preFgBackend.GetBoundSwapChain() == swapChain &&
+        !g_preFgBackend.TryReleaseGpuResourcesWithoutWait()) return false;
     if (!g_backend.GetBoundSwapChain() ||
         g_backend.GetBoundSwapChain() != swapChain) {
         return true;
@@ -1750,12 +1726,10 @@ bool DxgiPresentHookEngine::Start(HMODULE selfModule,
                                   PresentRenderCallback renderCb,
                                   PresentRequestCloseCallback closeCb, bool allowWindowDiscovery,
                                   bool isolateComposition,
-                                  PresentRenderCallback preFgRenderCb,
                                   PresentPreFgHasLayersCallback hasPreFgLayersCb) {
     g_selfModule = selfModule;
     g_prepareCb = std::move(prepareCb);
     g_renderCb = std::move(renderCb);
-    g_preFgRenderCb = std::move(preFgRenderCb);
     g_hasPreFgLayersCb = std::move(hasPreFgLayersCb);
     g_closeCb = std::move(closeCb);
     g_preFgActiveLogged.store(false, std::memory_order_release);
@@ -1828,10 +1802,6 @@ void DxgiPresentHookEngine::PollLateLoadedStreamline() {
     }
 }
 
-bool DxgiPresentHookEngine::IsPreFgRenderedThisFrame() noexcept {
-    return g_preFgRenderedThisFrame;
-}
-
 // 获取已捕获的游戏窗口句柄
 // Get the captured game window handle
 HWND DxgiPresentHookEngine::GetCapturedGameWindow() const noexcept {
@@ -1849,6 +1819,7 @@ bool DxgiPresentHookEngine::IsSwapChainHooked() const noexcept {
 // Prewarm shared GPU drawing resources and composite shaders to avoid first-open hitches.
 void DxgiPresentHookEngine::Prewarm() noexcept {
     g_backend.PrewarmSharedResources();
+    g_preFgBackend.PrewarmSharedResources();
 }
 
 // dxgi.dll 导出钩子状态掩码
@@ -2005,10 +1976,13 @@ bool DxgiPresentHookEngine::Stop() {
         }
         if (!lock.owns_lock()) return false;
         const auto gpuStart = GetTickCount64();
-        while (!g_backend.TryReleaseGpuResourcesWithoutWait()) {
+        while (!g_preFgBackend.TryReleaseGpuResourcesWithoutWait() ||
+               !g_backend.TryReleaseGpuResourcesWithoutWait()) {
             if (GetTickCount64() - gpuStart >= 5000) return false;
             Sleep(1);
         }
+        g_preFgBackend.ReleaseAll();
+        g_preFgRetryAfterTick = 0;
         g_backend.ReleaseAll();
     }
     {
@@ -2029,6 +2003,7 @@ bool DxgiPresentHookEngine::Stop() {
                                               std::memory_order_release);
     g_streamlineUnavailableLoggedMask.store(0, std::memory_order_release);
     g_dxgiFactoryMethodHookStatusMask.store(0, std::memory_order_release);
+    g_colorUpdatePending.store(false, std::memory_order_release);
     g_presentColorSpaceHintIdentity = 0;
     g_presentColorSpaceHint.store(DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
                                   std::memory_order_release);
@@ -2037,7 +2012,6 @@ bool DxgiPresentHookEngine::Stop() {
     g_frameStats.Reset();
     g_prepareCb = nullptr;
     g_renderCb = nullptr;
-    g_preFgRenderCb = nullptr;
     g_hasPreFgLayersCb = nullptr;
     g_closeCb = nullptr;
     g_preFgActiveLogged.store(false, std::memory_order_release);

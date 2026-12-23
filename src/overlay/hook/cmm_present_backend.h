@@ -82,23 +82,9 @@ public:
     // Back-buffer and frame-slot cap (magic number 8: a DXGI swap chain has at most 8 back buffers; frame slots are aligned with that)
     static constexpr std::size_t kMaxBackBuffers = 8;
     static constexpr std::size_t kFrameSlots     = 8;
-    // 帧槽全部占用时的等待上限，超时后放弃本帧以避免拖动游戏线程（适当放宽以兼容帧生成队列深度）
-    // Upper bound for waiting when every frame slot is busy; the frame is abandoned on timeout so the game thread is not dragged (relaxed slightly for frame-generation queue depth)
-    static constexpr DWORD       kSlotBusyWaitMilliseconds = 8;
-    // 自适应等待的上下限与饱和阈值（见 SubmitD3D12）：等待时长按近期“实际需要等待”的 EMA 在
-    // [kSlotWaitMinMilliseconds, kSlotWaitMaxMilliseconds] 内浮动——等待很快完成时下调以减少对游戏线程的占用，
-    // 反复超时时上调以少丢帧；连续超时达到 kSlotWaitSaturationStrikes 视为 GPU 真正饱和，上限回落到上面的
-    // 固定值，保证游戏线程的最坏占用不超过原口径。
-    // Bounds and saturation threshold for the adaptive wait (see SubmitD3D12): the wait floats within
-    // [kSlotWaitMinMilliseconds, kSlotWaitMaxMilliseconds] following an EMA of recently *needed* wait time —
-    // shortened when waits complete fast (less game-thread stall), lengthened on repeated timeouts (fewer
-    // dropped frames); consecutive timeouts past kSlotWaitSaturationStrikes mean a genuinely saturated GPU,
-    // and the bound falls back to the fixed value above so the worst-case stall never exceeds the old convention.
-    static constexpr DWORD       kSlotWaitMinMilliseconds = 1;
-    static constexpr DWORD       kSlotWaitMaxMilliseconds = 16;
-    static constexpr unsigned    kSlotWaitSaturationStrikes = 3;
 
-    PresentBackend() = default;
+    enum class Role { Primary, PreFg };
+    explicit PresentBackend(Role role = Role::Primary) noexcept : m_role(role) {}
     ~PresentBackend() { ReleaseAll(); }
 
     PresentBackend(const PresentBackend&) = delete;
@@ -122,6 +108,7 @@ public:
     // 是否可在帧生成之前把图层直接提交到应用边界交换链（仅 D3D12 且设备、尺寸与格式一致时允许）
     // Whether layers may be submitted directly to the application swap chain before frame generation (D3D12 only, matching device, size and format)
     bool CanSubmitPreFgOn(IDXGISwapChain* swapChain) const;
+    bool PreparePreFg(IDXGISwapChain* chain, ID3D12CommandQueue* queue, DXGI_COLOR_SPACE_TYPE color);
     bool SubmitNativeHud(IDXGISwapChain* swapChain, ID3D12CommandQueue* queue, bool clearTarget = false);
 
     // 彻底释放全部资源（包括缓存的合成着色器字节码）
@@ -151,18 +138,18 @@ public:
     FrameResult RenderAndSubmit(IDXGISwapChain* swapChain, ID3D12CommandQueue* perFrameQueue,
                                 HMODULE selfModule, const PresentRenderCallback& renderCb);
 
-    // 仅在游戏线程把叠加层录制进 GPU 批次，不直接合成到交换链（供帧生成后置合成路径使用）
-    // Record only the overlay into a GPU batch on the game thread without compositing to a swap chain (used by the post-frame-generation compositing path)
+    // 每个应用帧只录制一份完整批次，由选中的交换链提交。
+    // Record one complete batch per application frame for the selected swap chain.
     FrameResult RenderOverlayOnly(HMODULE selfModule, const PresentRenderCallback& renderCb);
 
-    // 把当前待提交的叠加层批次合成到指定交换链当前后缓冲（供帧生成真实呈现线程调用，不触碰模组回调）
-    // Composite the pending overlay batch onto the given swap chain's current back buffer (called on the frame-generation present thread without touching mod callbacks)
+    // 后置合成可为多个生成帧复用同一份录制。
+    // Post-FG compositing may reuse the recording across generated frames.
     FrameResult SubmitPreparedOverlay(IDXGISwapChain* swapChain, ID3D12CommandQueue* perFrameQueue);
 
-    // 在帧生成之前把偏好预合成的图层直接绘制并提交到应用边界交换链；不清空后台缓冲，失败时由调用方自动回退到常规路径
-    // Record and submit pre-FG layers directly onto the application swap chain before frame generation; never clears the back buffer, and callers automatically fall back to the normal path on failure
-    FrameResult RenderAndSubmitPreFg(IDXGISwapChain* swapChain, ID3D12CommandQueue* directQueue,
-                                     HMODULE selfModule, const PresentRenderCallback& renderCb);
+    // 成功后消费整批命令，提交前失败则保留原批次供后置合成。
+    // Consume the entire batch on dispatch or leave it available for fallback on an earlier failure.
+    bool SubmitPreparedPreFg(IDXGISwapChain* swapChain, ID3D12CommandQueue* directQueue,
+                             PresentBackend& recording);
 
     // 游戏画面副本（供带模糊的层采样）。副本在菜单绘制之前从本帧后台缓冲整帧拷入宿主自有纹理，
     // 因此内容就是当前帧、没有延迟，也绝不回读 CPU；没有层声明需求时不拷贝，也不创建纹理。
@@ -195,6 +182,8 @@ public:
     // Submit audit: records per frame whether the submission really drew content. The regression test asserts from it
     // that a frame without drawn content neither clears the target nor submits empty.
     struct SubmitAudit {
+        unsigned deferredQueueSwitches = 0;
+        unsigned busySlots = 0;
         unsigned frames = 0;                   // 走到提交的帧数 / frames reaching submission
         unsigned drawnFrames = 0;              // 真正画上实例的帧数 / frames that drew instances
         unsigned emptyFrames = 0;              // 没有任何实例的帧数 / frames submitted without instances
@@ -258,12 +247,14 @@ private:
     // Wait for the D3D12 queue to go idle
     void WaitD3D12Idle();
     bool IsD3D12GpuIdle() noexcept;
+    std::size_t AvailableSlot(ID3D12CommandQueue* queue, bool& queueChanged) noexcept;
     // 按格式与窗口配置交换链色彩空间（SDR sRGB / scRGB / HDR10 PQ）
     // Configure the swap-chain color space for the format and window (SDR sRGB / scRGB / HDR10 PQ)
     void ConfigureColorSpace(DXGI_FORMAT fmt, HWND wnd,
                              DXGI_COLOR_SPACE_TYPE hintedColorSpace, bool colorSpaceHintValid);
     // 通过 D3D12 命令队列提交当前帧
     // Submit the current frame through a D3D12 command queue
+    void DispatchPreFgPresent(IDXGISwapChain* chain, ID3D12CommandQueue* queue);
     bool SubmitD3D12(IDXGISwapChain* swapChain, ID3D12CommandQueue* queueOverride,
                      const rendering::GpuDrawBatch& nativeBatch, bool clearTarget = false,
                      bool isPreFg = false);
@@ -276,6 +267,7 @@ private:
 
     // 绑定状态
     // Bind state
+    const Role            m_role;
     bool                  m_bound = false;
     std::uintptr_t m_boundChainIdentity = 0;
     std::atomic<int> m_boundColorSpace{-1};
@@ -311,10 +303,7 @@ private:
     // by value, and the draw objects plus the renderer facade are created on the first record only.
     rendering::GpuDrawBatch m_overlayBatch;
     gfx::Surface            m_overlaySurface;
-    // 帧生成前直绘批次与绘制门面：与 m_overlayBatch 隔离，避免影响后续原生链合成的待提交批次
-    // Pre-frame-generation batch and drawing surface: isolated from m_overlayBatch so the pending post-FG batch is never disturbed
-    rendering::GpuDrawBatch m_preFgBatch;
-    gfx::Surface            m_preFgSurface;
+    bool                    m_preFgPresentUsed = false;
     // 首次使用保护：置位后不再重复初始化渲染器门面与原生绘制对象（重绑时复位）
     // First-use guard: once set, the renderer facade and native draw objects are not initialized again (reset on rebind)
     bool                    m_overlayPipelineAttempted = false;
@@ -362,14 +351,9 @@ private:
     bool                        m_completionSignalPending = false;
     UINT64                      m_nextFenceValue = 0;
     std::size_t                 m_nextSlot = 0;
-    // 帧槽忙等自适应状态（含义见 kSlotWaitMinMilliseconds 注释）：近期实际需要等待时长的 EMA（毫秒）与连续超时计数。
-    // Frame-slot wait adaptation state (see the kSlotWaitMinMilliseconds comment): EMA of recently needed wait
-    // time in milliseconds and the consecutive-timeout counter.
-    double                      m_slotWaitNeededMsEma = 4.0;
-    unsigned                    m_slotWaitTimeoutStrikes = 0;
 
-    // D3D11 资源
-    // D3D11 resources
+    // D3D11 设备与绘制资源
+    // D3D11 device and drawing resources
     ID3D11Device*             m_d3d11Device = nullptr;
     ID3D11DeviceContext*      m_d3d11Ctx = nullptr;
     // 独立延迟上下文录制合成；执行时恢复游戏立即上下文的完整状态。

@@ -486,28 +486,68 @@ static int TestQueueSwitch(cmm::hook::PresentBackend& backend, IDXGISwapChain* c
     } event;
     BACKEND_EXPECT(event.handle);
     BACKEND_EXPECT(SUCCEEDED(done->SetEventOnCompletion(1, event.handle)));
+    using Backend = cmm::hook::PresentBackend;
+    Backend isolated(Backend::Role::PreFg);
+    constexpr auto color = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+    BACKEND_EXPECT(!backend.PreparePreFg(chain, first, color));
+    BACKEND_EXPECT(!isolated.PreparePreFg(chain, first, DXGI_COLOR_SPACE_CUSTOM));
+    BACKEND_EXPECT(isolated.PreparePreFg(chain, first, color));
+    int calls = 0;
+    const auto draw = [&](cmm::gfx::Surface* target, float, float) {
+        ++calls;
+        cmm::gfx::Brush* raw = nullptr;
+        if (!target->CreateSolidColorBrush(cmm::gfx::MakeColor(1,1,1,1), &raw)) return false;
+        cmm::gfx::BrushHolder brush(raw);
+        target->FillRectangle(cmm::gfx::MakeRect(2, 2, 20, 12), brush.get());
+        return true;
+    };
+    const HMODULE self = GetModuleHandleW(nullptr);
     BACKEND_EXPECT(SUCCEEDED(first->Wait(gate.Get(), 1)));
     struct OpenGate {
         ID3D12Fence* gate;
         ~OpenGate() { gate->Signal(1); }
     } unblockOnExit{gate.Get()};
 
-    // 第一条队列暂停，两条队列都合成已准备好的同一帧，第二条队列必须等第一条完成。
-    // Stall the first queue, submit the same prepared frame to both and verify the second cannot overtake the first.
-    BACKEND_EXPECT(backend.SubmitPreparedOverlay(chain, first).submitted);
+    // 空批次同样只消费一次，不能重新提交上帧菜单。
+    // Consume empty batches too, preventing a replay of the previous menu.
+    BACKEND_EXPECT(backend.RenderOverlayOnly(self, [](auto*, float, float) { return true; }).submitted);
+    BACKEND_EXPECT(isolated.SubmitPreparedPreFg(chain, first, backend));
+    BACKEND_EXPECT(!backend.SubmitPreparedOverlay(chain, first).submitted);
+
+    // 暂停前置队列并填满帧槽，失败后整批命令仍能在正常队列上提交。
+    // Stall the pre-FG queue and fill its slots. The entire recording stays available on failure.
+    for (std::size_t i = 0; i < Backend::kFrameSlots; ++i) {
+        BACKEND_EXPECT(backend.RenderOverlayOnly(self, draw).submitted);
+        BACKEND_EXPECT(isolated.SubmitPreparedPreFg(chain, first, backend));
+        BACKEND_EXPECT(!backend.SubmitPreparedOverlay(chain, first).submitted);
+    }
+    BACKEND_EXPECT(backend.RenderOverlayOnly(self, draw).submitted);
+    BACKEND_EXPECT(!isolated.SubmitPreparedPreFg(chain, first, backend));
+    BACKEND_EXPECT(isolated.AuditSnapshot().busySlots == 1);
+    BACKEND_EXPECT(!isolated.TryReleaseGpuResourcesWithoutWait());
     BACKEND_EXPECT(SUCCEEDED(chain->Present(0, 0)));
     BACKEND_EXPECT(chain3->GetCurrentBackBufferIndex() == 1);
     BACKEND_EXPECT(cmm::hook::testing::CheckNativeQueue(chain3.Get(), first, queues, second.Get()));
+    BACKEND_EXPECT(!isolated.SubmitPreparedPreFg(chain, second.Get(), backend));
+    BACKEND_EXPECT(isolated.AuditSnapshot().deferredQueueSwitches == 1);
+    BACKEND_EXPECT(!isolated.IsGpuSubmitFailed());
+
+    // 正常队列独立完成，旧资源仍须保留。解锁后验证换队列与帧槽回收。
+    // The normal queue progresses independently. Retain busy resources and verify recovery after release.
     BACKEND_EXPECT(backend.SubmitPreparedOverlay(chain, second.Get()).submitted);
+    BACKEND_EXPECT(calls == static_cast<int>(Backend::kFrameSlots) + 1);
     BACKEND_EXPECT(SUCCEEDED(second->Signal(done.Get(), 1)));
-    BACKEND_EXPECT(WaitForSingleObject(event.handle, 100) == WAIT_TIMEOUT);
-    BACKEND_EXPECT(!backend.TryReleaseGpuResourcesWithoutWait());
-    backend.ReleaseAll();
-    BACKEND_EXPECT(backend.IsBound());
-    BACKEND_EXPECT(done->GetCompletedValue() == 0);
-    BACKEND_EXPECT(SUCCEEDED(gate->Signal(1)));
     BACKEND_EXPECT(WaitForSingleObject(event.handle, 5000) == WAIT_OBJECT_0);
     BACKEND_EXPECT(done->GetCompletedValue() == 1);
+    isolated.ReleaseAll();
+    BACKEND_EXPECT(isolated.IsBound());
+    BACKEND_EXPECT(SUCCEEDED(gate->Signal(1)));
+    BACKEND_EXPECT(WaitQueueIdle(device, first));
+    BACKEND_EXPECT(backend.RenderOverlayOnly(self, draw).submitted);
+    BACKEND_EXPECT(isolated.SubmitPreparedPreFg(chain, second.Get(), backend));
+    BACKEND_EXPECT(!backend.SubmitPreparedOverlay(chain, second.Get()).submitted);
+    BACKEND_EXPECT(WaitQueueIdle(device, second.Get()));
+    BACKEND_EXPECT(isolated.TryReleaseGpuResourcesWithoutWait());
     queues[1] = first;
     BACKEND_EXPECT(SUCCEEDED(chain3->ResizeBuffers1(2, 64, 48, DXGI_FORMAT_UNKNOWN, 0, nodeMasks, queues)));
     std::printf("[PASS] TestQueueSwitch\n");
@@ -645,6 +685,22 @@ int TestPresentOverlaySurvivesRebind() {
     // 1. First frame: draw and present, the overlay really is on screen.
     queue->AddRef();
     BACKEND_EXPECT(backend.BindD3D12(chain.Get(), queue.Get(), DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, false));
+    // 两个区域共用一次录制，读回整屏验证菜单和图层均在插帧前绘制。
+    // Read back both regions to verify the menu and overlay share one pre-FG recording.
+    int recordings = 0;
+    BACKEND_EXPECT(backend.RenderOverlayOnly(self, [&](cmm::gfx::Surface* target, float w, float h) {
+        ++recordings;
+        cmm::gfx::Brush* raw = nullptr;
+        if (!target->CreateSolidColorBrush(cmm::gfx::MakeColor(1, 1, 1, 1), &raw)) return false;
+        cmm::gfx::BrushHolder brush(raw);
+        target->FillRectangle(cmm::gfx::MakeRect(0, 0, w / 2, h), brush.get());
+        target->FillRectangle(cmm::gfx::MakeRect(w / 2, 0, w, h), brush.get());
+        return true;
+    }).submitted);
+    BACKEND_EXPECT(backend.SubmitPreparedPreFg(chain.Get(), queue.Get(), backend));
+    BACKEND_EXPECT(!backend.SubmitPreparedPreFg(chain.Get(), queue.Get(), backend));
+    BACKEND_EXPECT(!backend.SubmitPreparedOverlay(chain.Get(), queue.Get()).submitted);
+    BACKEND_EXPECT(recordings == 1 && BackBufferFilled(device.Get(), queue.Get(), chain.Get(), 255, 255, 255));
     auto frame = backend.RenderAndSubmit(chain.Get(), queue.Get(), self, paintWhite);
     BACKEND_EXPECT(frame.submitted && frame.keepOpen);
     BACKEND_EXPECT(BackBufferFilled(device.Get(), queue.Get(), chain.Get(), 255, 255, 255));

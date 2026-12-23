@@ -170,6 +170,7 @@ int VerifyWindowWatchdog(const std::wstring& prefix) {
             // The thread ownership must resolve to this test executable, and the CPU ledger must exist after the stall.
             DUMP_CHECK(log.find("threads_begin count=") != std::string::npos);
             DUMP_CHECK(log.find("thread tid=") != std::string::npos);
+            DUMP_CHECK(log.find(" rip=") != std::string::npos);
             DUMP_CHECK(log.find("owner=" + executable + "+0x") != std::string::npos);
             DUMP_CHECK(log.find("cpu_during_stall elapsed_ms=") != std::string::npos);
         }

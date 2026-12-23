@@ -891,13 +891,6 @@ public:
     // 获取叠加层快照（已按 z_order 排序）
     // Get the overlay layer snapshot (sorted by z_order)
     std::vector<RegisteredOverlayLayer> GetOverlayLayersSnapshot() const;
-    // 叠加层渲染阶段筛选：全部、仅帧生成前、仅常规或帧生成后
-    // Overlay render pass filter: all layers, pre-FG only, or normal/post-FG only
-    enum class OverlayLayerPass {
-        All = 0,
-        PreFgOnly = 1,
-        PostFgOnly = 2
-    };
     // 是否存在已启用的叠加层
     // Whether any overlay layer is enabled
     bool HasEnabledOverlayLayers() const;
@@ -908,8 +901,7 @@ public:
     void RenderPresentLayers(const CrimsonPresentFrame& frame);
     // 渲染所有已启用的叠加层
     // Render all enabled overlay layers
-    void RenderOverlayLayers(const CrimsonOverlayRenderContext& ctx, void* drawingTarget = nullptr,
-                             OverlayLayerPass pass = OverlayLayerPass::All);
+    void RenderOverlayLayers(const CrimsonOverlayRenderContext& ctx, void* drawingTarget = nullptr);
 
     // 把设置项当前值格式化为展示字符串
     // Format an item's current value into a display string
