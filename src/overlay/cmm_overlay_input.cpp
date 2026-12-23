@@ -229,6 +229,19 @@ thread_local const OverlayInput::BindingKeyState* g_testBindingKeys = nullptr;
 thread_local const OverlayInput::QueuedKeyState* g_testQueuedKeys = nullptr;
 #endif
 
+// 每个入口单独跟踪，避免普通版和扩展版互相改变包号。
+// Track each entry separately so standard and extended reads cannot change each other's IDs.
+void FilterGamepadResult(XInputVisiblePackets& packets, DWORD user, DWORD result, XINPUT_STATE* state) {
+    bool edited = false;
+    if (result == ERROR_SUCCESS && state) {
+        const auto physical = state->Gamepad;
+        if (g_suppressGameInput.load(std::memory_order_acquire)) state->Gamepad = {};
+        else g_closePadGuard.Filter(user, state->Gamepad);
+        edited = std::memcmp(&physical, &state->Gamepad, sizeof(physical)) != 0;
+    }
+    packets.Publish(user, result, state, edited);
+}
+
 // 内联 Hook：只转发到本模块（Slot）自己的跳板，菜单打开时清零手柄状态
 // Inline hook: forwards only to this module's (Slot) own trampoline and zeroes the gamepad state while the menu is open
 template <std::size_t Slot, bool Ex>
@@ -238,13 +251,8 @@ DWORD WINAPI HookXInputGetStateInline(DWORD dwUserIndex, XINPUT_STATE* pState) {
     // 无原函数时报告设备未连接
     // Report "device not connected" when no original function exists
     if (!g_xinputTrampolines.CallSlot(Slot, Ex, dwUserIndex, pState, &res)) return ERROR_DEVICE_NOT_CONNECTED;
-    // 成功读取后清空 Gamepad，使游戏收不到任何手柄输入
-    // Zero Gamepad after a successful read so the game receives no gamepad input
-    if (res == ERROR_SUCCESS && pState && g_suppressGameInput.load(std::memory_order_acquire)) {
-        std::memset(&pState->Gamepad, 0, sizeof(pState->Gamepad));
-    } else if (res == ERROR_SUCCESS && pState) {
-        g_closePadGuard.Filter(dwUserIndex, pState->Gamepad);
-    }
+    static XInputVisiblePackets packets;
+    FilterGamepadResult(packets, dwUserIndex, res, pState);
     return res;
 }
 
@@ -594,11 +602,8 @@ DWORD WINAPI HookXInputGetState(DWORD dwUserIndex, XINPUT_STATE* pState) {
     cmm::hook::ScopedRuntimeHookCall hookCall;
     if (!g_origXInputGetState) return ERROR_DEVICE_NOT_CONNECTED;
     const DWORD res = g_origXInputGetState(dwUserIndex, pState);
-    if (res == ERROR_SUCCESS && pState && g_suppressGameInput.load(std::memory_order_acquire)) {
-        std::memset(&pState->Gamepad, 0, sizeof(pState->Gamepad));
-    } else if (res == ERROR_SUCCESS && pState) {
-        g_closePadGuard.Filter(dwUserIndex, pState->Gamepad);
-    }
+    static XInputVisiblePackets packets;
+    FilterGamepadResult(packets, dwUserIndex, res, pState);
     return res;
 }
 

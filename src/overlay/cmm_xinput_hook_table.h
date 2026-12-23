@@ -10,11 +10,42 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <mutex>
 
 namespace cmm {
 
 using XInputGetStateFn = DWORD(WINAPI*)(DWORD, XINPUT_STATE*);
+
+// 过滤可在物理包不变时改变游戏看到的状态。首次过滤后按可见变化计数，直到手柄断开。
+// Filtering can change the visible state without a new hardware packet. After the first edit,
+// count visible changes until disconnect so a later hardware packet cannot reuse a synthetic ID.
+class XInputVisiblePackets {
+public:
+    void Publish(DWORD user, DWORD result, XINPUT_STATE* state, bool edited) {
+        if (user >= m_slots.size()) return;
+        auto& slot = m_slots[user];
+        std::lock_guard lock(slot.mutex);
+        if (result == ERROR_DEVICE_NOT_CONNECTED) slot.valid = slot.filtered = false;
+        if (result != ERROR_SUCCESS || !state) return;
+        slot.filtered |= edited;
+        if (slot.valid && slot.filtered) {
+            const bool changed = std::memcmp(&slot.last.Gamepad, &state->Gamepad, sizeof(state->Gamepad)) != 0;
+            state->dwPacketNumber = slot.last.dwPacketNumber + (changed ? 1u : 0u);
+        }
+        slot.last = *state;
+        slot.valid = true;
+    }
+
+private:
+    struct Slot {
+        std::mutex mutex;
+        XINPUT_STATE last{};
+        bool valid = false;
+        bool filtered = false;
+    };
+    std::array<Slot, XUSER_MAX_COUNT> m_slots{};
+};
 
 // 每个被 Hook 的 xinput 模块占一个槽，Detour 只调用自己模块的跳板；跳板指针在锁内取出并计入在途调用，在锁外调用。
 // Each hooked xinput module owns one slot and its detour calls only that module's trampoline; the pointer is taken and
