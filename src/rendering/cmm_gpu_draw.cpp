@@ -1409,11 +1409,10 @@ bool GpuDrawBatch::AddLayoutShadow(const TextLayout& layout, const FontStack* fa
     // overlaps, deviating from the old result by a1*a2*(background-shadow) per pixel — a visible
     // bright seam between characters (about +36/255 for adjacent CJK glyphs on a bright background)
     // that makes the shadow look split into per-character haloes.
-    // 墨迹位置与逐字形 emit 使用完全相同的吸附公式：装饰变体的 left/top 只比原生字形多扣一个
-    // 整数留边，四边形覆盖含留边的整张位图，墨迹落点逐像素相同，因此这里直接用原生字形计算。
-    // Ink positions use the exact same snapping formula as the per-glyph emit: a decorated variant's
-    // left/top only subtracts an integer margin and its quad covers the whole padded bitmap, so the
-    // ink lands on the same pixels; the native glyph can be used directly here.
+    // [GameCSS] cdcommon_font.css:10 .font-text-main 的 text-shadow 为 2px 2px 1px #181818。
+    // [GameCSS] cdcommon_font.css:10 .font-text-main specifies text-shadow: 2px 2px 1px #181818.
+    // 在行内坐标合成遮罩，保留行原点与偏移的小数部分，绘制时由图集线性采样处理。
+    // Compose the mask in line coordinates. Linear atlas sampling preserves the fractional line origin and offset.
     const float offset = 2.0f * scale;
     const unsigned pad = static_cast<unsigned>(std::ceil(scale)) + 1u;
     const std::uint32_t size64 = static_cast<std::uint32_t>(std::lround(size * 64.f));
@@ -1426,7 +1425,7 @@ bool GpuDrawBatch::AddLayoutShadow(const TextLayout& layout, const FontStack* fa
     // 该行回退 d620203 的逐字形阴影发射（行位图装不进图集、超过像素上限或滤波失败时）。
     // Per-glyph fallback for one line (line bitmap does not fit the atlas, exceeds the pixel cap,
     // or filtering fails) — the d620203 behavior, so no text is lost.
-    const auto emitGlyphFallback = [&](const LayoutLine& line, float baseline) -> bool {
+    const auto emitGlyphFallback = [&](const LayoutLine& line, float lineX, float baseline) -> bool {
         for (const auto& glyph : line.glyphs) {
             NativeFont* face = faces->Font(glyph.font);
             if (!face) continue;
@@ -1435,8 +1434,8 @@ bool GpuDrawBatch::AddLayoutShadow(const TextLayout& layout, const FontStack* fa
             if (!GlyphFor(face, glyph.index, size, scale, kGlyphShadowBlur | boldFlag, cached, hardFallback)) return false;
             if (!cached) continue;
             const auto& region = cached->region;
-            const float glyphX = std::floor(originX + (line.x + glyph.x) * scale + float(cached->left) + offset + 0.5f);
-            const float glyphY = std::floor(baseline + glyph.y - float(cached->top) + 0.5f);
+            const float glyphX = lineX + glyph.x * scale + float(cached->left);
+            const float glyphY = baseline + glyph.y - float(cached->top);
             if (glyphX >= clipCommand.right || glyphY >= clipCommand.bottom ||
                 glyphX + float(region.width) <= clipCommand.left || glyphY + float(region.height) <= clipCommand.top) continue;
             if (instances_.size() >= MaxInstances) return false;
@@ -1447,6 +1446,7 @@ bool GpuDrawBatch::AddLayoutShadow(const TextLayout& layout, const FontStack* fa
     };
     for (const auto& line : layout.Lines()) {
         placed.clear();
+        const float lineX = originX + line.x * scale + offset;
         const float baseline = originY + (line.top + line.baseline) * scale + offset;
         int minX = 0, minY = 0, maxX = 0, maxY = 0;
         bool any = false;
@@ -1457,10 +1457,13 @@ bool GpuDrawBatch::AddLayoutShadow(const TextLayout& layout, const FontStack* fa
             bool hardFallback = false;
             if (!GlyphFor(face, glyph.index, size, scale, kGlyphPlain | boldFlag, cached, hardFallback)) return false;
             if (!cached) continue;
-            const int gx = static_cast<int>(std::floor(originX + (line.x + glyph.x) * scale + float(cached->left) + offset + 0.5f));
-            const int gy = static_cast<int>(std::floor(baseline + glyph.y - float(cached->top) + 0.5f));
-            const int right = gx + static_cast<int>(cached->region.width);
-            const int bottom = gy + static_cast<int>(cached->region.height);
+            const float x = glyph.x * scale;
+            const float y = glyph.y;
+            const int gx = static_cast<int>(std::floor(x)) + cached->left;
+            const int gy = static_cast<int>(std::floor(y)) - cached->top;
+            const float fx = x - std::floor(x), fy = y - std::floor(y);
+            const int right = gx + static_cast<int>(cached->region.width) + (fx > 0);
+            const int bottom = gy + static_cast<int>(cached->region.height) + (fy > 0);
             if (!any) { minX = gx; minY = gy; maxX = right; maxY = bottom; any = true; }
             else {
                 minX = (std::min)(minX, gx);
@@ -1468,7 +1471,7 @@ bool GpuDrawBatch::AddLayoutShadow(const TextLayout& layout, const FontStack* fa
                 maxX = (std::max)(maxX, right);
                 maxY = (std::max)(maxY, bottom);
             }
-            placed.push_back({cached, face->CacheId(), glyph.index, gx, gy});
+            placed.push_back({cached, face->CacheId(), glyph.index, gx, gy, fx, fy});
         }
         if (!any) continue;
         const int left = minX - static_cast<int>(pad);
@@ -1477,14 +1480,11 @@ bool GpuDrawBatch::AddLayoutShadow(const TextLayout& layout, const FontStack* fa
         const unsigned height = static_cast<unsigned>(maxY + static_cast<int>(pad) - top);
         if (width > AtlasWidth - 2 || height > AtlasHeight - 2 ||
             static_cast<std::size_t>(width) * height > kShadowLineMaxPixels) {
-            if (!emitGlyphFallback(line, baseline)) return false;
+            if (!emitGlyphFallback(line, lineX, baseline)) return false;
             continue;
         }
-        // 内容哈希：面身份、字形序号与吸附后的相对整数位置决定位图内容；原点小数相位变化会
-        // 改变相对位置，自然造成缓存失配重建（旧整段缓存的 phaseX/phaseY 口径）。
-        // Content hash: face identity, glyph index and snapped relative integer position determine the
-        // bitmap content; a subpixel phase change of the origin alters relative positions and naturally
-        // misses the cache (the phaseX/phaseY convention of the old whole-string cache).
+        // 仅缓存行内字形位置，滚动或移动整行时复用同一张遮罩。
+        // Hash only line-local glyph positions so scrolling or translating the line reuses the same mask.
         std::uint64_t contentHash = 14695981039346656037ull;
         const auto mixWord = [&contentHash](std::uint64_t value) {
             for (unsigned i = 0; i < 8; ++i) {
@@ -1497,6 +1497,8 @@ bool GpuDrawBatch::AddLayoutShadow(const TextLayout& layout, const FontStack* fa
             mixWord(p.index);
             mixWord(static_cast<std::uint64_t>(static_cast<std::int64_t>(p.x - left)));
             mixWord(static_cast<std::uint64_t>(static_cast<std::int64_t>(p.y - top)));
+            mixWord(std::bit_cast<std::uint32_t>(p.fx));
+            mixWord(std::bit_cast<std::uint32_t>(p.fy));
             mixWord(p.cached->region.width);
             mixWord(p.cached->region.height);
         }
@@ -1520,11 +1522,21 @@ bool GpuDrawBatch::AddLayoutShadow(const TextLayout& layout, const FontStack* fa
             for (const auto& p : placed) {
                 const Region& glyphRegion = p.cached->region;
                 const int dx = p.x - left, dy = p.y - top;
-                for (unsigned y = 0; y < glyphRegion.height; ++y) {
-                    const std::uint8_t* srcRow = atlas_.data() + static_cast<std::size_t>(glyphRegion.y + y) * kAtlasPitch + glyphRegion.x * 4;
+                // [GameCSS] cdcommon_font.css:10 .font-text-main text-shadow：先插值字形覆盖率，再合成并模糊整行。
+                // [GameCSS] cdcommon_font.css:10 .font-text-main text-shadow: interpolate coverage before compositing and blurring the line.
+                const auto* glyph = atlas_.data() + static_cast<std::size_t>(glyphRegion.y) * kAtlasPitch + glyphRegion.x * 4;
+                const auto sample = [&](unsigned x, unsigned y) {
+                    if (x >= glyphRegion.width || y >= glyphRegion.height) return 0.f;
+                    return glyph[y * kAtlasPitch + x * 4 + 3] / 255.f;
+                };
+                for (unsigned y = 0; y < glyphRegion.height + (p.fy > 0); ++y) {
                     float* dstRow = accum.data() + static_cast<std::size_t>(dy + y) * width + dx;
-                    for (unsigned x = 0; x < glyphRegion.width; ++x) {
-                        const float src = srcRow[x * 4] / 255.0f;
+                    float previous = 0.f;
+                    for (unsigned x = 0; x < glyphRegion.width + (p.fx > 0); ++x) {
+                        const float current = sample(x, y);
+                        const float column = p.fy > 0 ? current + (sample(x, y - 1) - current) * p.fy : current;
+                        const float src = column + (previous - column) * p.fx;
+                        previous = column;
                         float& dst = dstRow[x];
                         dst = src + dst * (1.0f - src);
                     }
@@ -1539,11 +1551,11 @@ bool GpuDrawBatch::AddLayoutShadow(const TextLayout& layout, const FontStack* fa
             // clamped to 255 together, pixel-for-pixel like the old whole-string bitmap.
             auto& filtered = shadowFilteredScratch_;
             if (!cmm::ui::FilterGameTextShadowCoverage(coverage, width, height, scale, scale, filtered, &shadowFilterScratch_)) {
-                if (!emitGlyphFallback(line, baseline)) return false;
+                if (!emitGlyphFallback(line, lineX, baseline)) return false;
                 continue;
             }
             if (!Allocate(width, height, region)) {
-                if (!emitGlyphFallback(line, baseline)) return false;
+                if (!emitGlyphFallback(line, lineX, baseline)) return false;
                 continue;
             }
             GlyphMask mask{width, height, 0, 0, std::move(filtered)};
@@ -1562,10 +1574,11 @@ bool GpuDrawBatch::AddLayoutShadow(const TextLayout& layout, const FontStack* fa
             shadowLineBytes_ += entry.bytes;
             shadowLines_.emplace(key, entry);
         }
-        if (left >= clipCommand.right || top >= clipCommand.bottom ||
-            left + static_cast<int>(width) <= clipCommand.left || top + static_cast<int>(height) <= clipCommand.top) continue;
+        const float drawX = lineX + float(left), drawY = baseline + float(top);
+        if (drawX >= clipCommand.right || drawY >= clipCommand.bottom ||
+            drawX + width <= clipCommand.left || drawY + height <= clipCommand.top) continue;
         if (instances_.size() >= MaxInstances) return false;
-        Quad(float(left), float(top), float(left + width), float(top + height),
+        Quad(drawX, drawY, drawX + width, drawY + height,
              tint, 4, 0, 0, &region, &clipCommand);
     }
     return true;
@@ -2866,6 +2879,8 @@ bool GpuDraw11::Initialize(ID3D11Device* device) {
     raster.CullMode = D3D11_CULL_NONE;
     raster.DepthClipEnable = TRUE;
     if (FAILED(device->CreateRasterizerState(&raster, &ready.raster_))) return false;
+    raster.ScissorEnable = TRUE;
+    if (FAILED(device->CreateRasterizerState(&raster, &ready.scissoredRaster_))) return false;
     // 滤镜通行需要的着色器、常量缓冲与镜像采样器；与 D3D12 共用同一份 HLSL 源码，因此两边编译的是同一个程序。
     // 这些资源此前只在 FilterPass 里被使用、从未创建，D3D11 的滤镜链因此从未真正执行过。
     // The shaders, constant buffer and mirror sampler the filter passes need, compiled from the same HLSL
@@ -3294,8 +3309,9 @@ bool GpuDraw11::EnsureGameFrameSrv(ID3D11Texture2D* texture) {
 
 bool GpuDraw11::Record(ID3D11DeviceContext* context, ID3D11RenderTargetView* target,
                        unsigned width, unsigned height, const GpuDrawBatch& batch, float sdrWhiteNits,
-                       const GameFrameView& gameFrame) {
+                       const GameFrameView& gameFrame, const RECT* damage) {
     if (!Ready() || !context || !target || !width || !height || !batch.AcceptedAll()) return false;
+    if (damage && !batch.LayerOperations().empty()) return false;
     if (batch.Instances().empty()) return true;
     const unsigned glyphRows = batch.GlyphRows();
     const unsigned imageStart = batch.ImageFirstRow();
@@ -3481,7 +3497,10 @@ bool GpuDraw11::Record(ID3D11DeviceContext* context, ID3D11RenderTargetView* tar
     auto* sampler = sampler_.Get();
     const D3D11_VIEWPORT viewport{0, 0, float(width), float(height), 0, 1};
     context->RSSetViewports(1, &viewport);
-    context->RSSetState(raster_.Get());
+    // 局部呈现保持原视口与采样坐标，所有混合写入都限制在本帧已清空的区域。
+    // Keep the viewport and sampling coordinates intact. Confine all blended writes to the region cleared this frame.
+    context->RSSetState(damage ? scissoredRaster_.Get() : raster_.Get());
+    if (damage) context->RSSetScissorRects(1, damage);
     context->OMSetBlendState(blends_[0].Get(), nullptr, UINT_MAX);
     context->OMSetRenderTargets(1, &target, nullptr);
     context->IASetInputLayout(nullptr);

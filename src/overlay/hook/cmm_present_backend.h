@@ -119,6 +119,9 @@ public:
     // 交换链身份之外是否仍可沿用当前绑定：尺寸、格式与 D3D12 设备一致时，另一条交换链可直接复用同一套后端资源
     // Whether the current binding can still serve this swap chain: another swap chain reuses the same backend resources while size, format and the D3D12 device match
     bool CanSubmitOn(IDXGISwapChain* swapChain) const;
+    // 是否可在帧生成之前把图层直接提交到应用边界交换链（仅 D3D12 且设备、尺寸与格式一致时允许）
+    // Whether layers may be submitted directly to the application swap chain before frame generation (D3D12 only, matching device, size and format)
+    bool CanSubmitPreFgOn(IDXGISwapChain* swapChain) const;
     bool SubmitNativeHud(IDXGISwapChain* swapChain, ID3D12CommandQueue* queue, bool clearTarget = false);
 
     // 彻底释放全部资源（包括缓存的合成着色器字节码）
@@ -155,6 +158,11 @@ public:
     // 把当前待提交的叠加层批次合成到指定交换链当前后缓冲（供帧生成真实呈现线程调用，不触碰模组回调）
     // Composite the pending overlay batch onto the given swap chain's current back buffer (called on the frame-generation present thread without touching mod callbacks)
     FrameResult SubmitPreparedOverlay(IDXGISwapChain* swapChain, ID3D12CommandQueue* perFrameQueue);
+
+    // 在帧生成之前把偏好预合成的图层直接绘制并提交到应用边界交换链；不清空后台缓冲，失败时由调用方自动回退到常规路径
+    // Record and submit pre-FG layers directly onto the application swap chain before frame generation; never clears the back buffer, and callers automatically fall back to the normal path on failure
+    FrameResult RenderAndSubmitPreFg(IDXGISwapChain* swapChain, ID3D12CommandQueue* directQueue,
+                                     HMODULE selfModule, const PresentRenderCallback& renderCb);
 
     // 游戏画面副本（供带模糊的层采样）。副本在菜单绘制之前从本帧后台缓冲整帧拷入宿主自有纹理，
     // 因此内容就是当前帧、没有延迟，也绝不回读 CPU；没有层声明需求时不拷贝，也不创建纹理。
@@ -257,7 +265,8 @@ private:
     // 通过 D3D12 命令队列提交当前帧
     // Submit the current frame through a D3D12 command queue
     bool SubmitD3D12(IDXGISwapChain* swapChain, ID3D12CommandQueue* queueOverride,
-                     const rendering::GpuDrawBatch& nativeBatch, bool clearTarget = false);
+                     const rendering::GpuDrawBatch& nativeBatch, bool clearTarget = false,
+                     bool isPreFg = false);
     // 通过 D3D11 设备上下文提交当前帧
     // Submit the current frame through a D3D11 device context
     bool SubmitD3D11(IDXGISwapChain* swapChain, const rendering::GpuDrawBatch& nativeBatch);
@@ -302,6 +311,10 @@ private:
     // by value, and the draw objects plus the renderer facade are created on the first record only.
     rendering::GpuDrawBatch m_overlayBatch;
     gfx::Surface            m_overlaySurface;
+    // 帧生成前直绘批次与绘制门面：与 m_overlayBatch 隔离，避免影响后续原生链合成的待提交批次
+    // Pre-frame-generation batch and drawing surface: isolated from m_overlayBatch so the pending post-FG batch is never disturbed
+    rendering::GpuDrawBatch m_preFgBatch;
+    gfx::Surface            m_preFgSurface;
     // 首次使用保护：置位后不再重复初始化渲染器门面与原生绘制对象（重绑时复位）
     // First-use guard: once set, the renderer facade and native draw objects are not initialized again (reset on rebind)
     bool                    m_overlayPipelineAttempted = false;

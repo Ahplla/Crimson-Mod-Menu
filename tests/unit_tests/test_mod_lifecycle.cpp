@@ -142,8 +142,24 @@ int VerifyOwnershipAndLifetime() {
     g_overlayDraws = 0;
     registry.RenderOverlayLayers({});
     LIFE_EXPECT(g_overlayDraws == 1);
+    registry.RenderPresentLayers({sizeof(CrimsonPresentFrame), 0, nullptr, nullptr});
     LIFE_EXPECT(api.set_draw_layer("life_pages", "layer", nullptr) == 1);
     LIFE_EXPECT(layer.released == 1);
+    // 缓存不能延迟旧内容的释放。回调内注销时，当前快照必须持有数据直到回调返回。
+    // Cached entries must release replaced content. A self-removing callback keeps its data until the current dispatch returns.
+    LifetimeCounter current{};
+    auto selfRemoving = draw;
+    selfRemoving.layer.user_data = &current;
+    selfRemoving.layer.on_render = [](const char* id, const CrimsonOverlayRenderContext*, void* data) {
+        auto& state = *static_cast<LifetimeCounter*>(data);
+        if (!TestApi().set_draw_layer("life_pages", id, nullptr) || state.released) state.retained = -1;
+    };
+    LIFE_EXPECT(api.set_draw_layer("life_pages", "replace", &draw));
+    registry.RenderPresentLayers({sizeof(CrimsonPresentFrame), 0, nullptr, nullptr});
+    LIFE_EXPECT(api.set_draw_layer("life_pages", "replace", &selfRemoving));
+    LIFE_EXPECT(layer.retained == 2 && layer.released == 2);
+    registry.RenderOverlayLayers({});
+    LIFE_EXPECT(current.retained == 1 && current.released == 1);
     int events = 0;
     CrimsonDrawLayer native{};
     native.struct_size = sizeof(native);
@@ -172,6 +188,65 @@ int VerifyOwnershipAndLifetime() {
     LIFE_EXPECT(!registry.HasPresentLayers());
     registry.RenderOverlayLayers({});
     LIFE_EXPECT(g_overlayDraws == 1);
+
+    // 4b. 帧生成前绘制偏好：属性更新保留标志，替换内容时未带标志则清除，分阶段渲染不重复绘制。
+    // 4b. Pre-FG placement preference: property updates keep the flag, replacing content without it clears it, and pass filtering prevents duplicate draws.
+    int preFgCount = 0;
+    int normalCount = 0;
+    CrimsonDrawLayer preFg{};
+    preFg.struct_size = sizeof(preFg);
+    preFg.layer.fields = CRIMSON_OVERLAY_CONTENT | CRIMSON_OVERLAY_ENABLED | CRIMSON_OVERLAY_PRE_FG;
+    preFg.layer.display_name = "Pre FG";
+    preFg.layer.enabled = 1;
+    preFg.layer.user_data = &preFgCount;
+    preFg.layer.on_render = [](const char*, const CrimsonOverlayRenderContext*, void* data) {
+        ++(*static_cast<int*>(data));
+    };
+    CrimsonDrawLayer normal{};
+    normal.struct_size = sizeof(normal);
+    normal.layer.fields = CRIMSON_OVERLAY_CONTENT | CRIMSON_OVERLAY_ENABLED;
+    normal.layer.display_name = "Normal";
+    normal.layer.enabled = 1;
+    normal.layer.user_data = &normalCount;
+    normal.layer.on_render = [](const char*, const CrimsonOverlayRenderContext*, void* data) {
+        ++(*static_cast<int*>(data));
+    };
+    LIFE_EXPECT(api.set_draw_layer("life_pages", "pre_fg", &preFg) == 1);
+    LIFE_EXPECT(api.set_draw_layer("life_pages", "normal", &normal) == 1);
+    LIFE_EXPECT(registry.HasEnabledPreFgOverlayLayers());
+
+    registry.RenderOverlayLayers({}, nullptr, ModRegistry::OverlayLayerPass::PreFgOnly);
+    LIFE_EXPECT(preFgCount == 1 && normalCount == 0);
+    registry.RenderOverlayLayers({}, nullptr, ModRegistry::OverlayLayerPass::PostFgOnly);
+    LIFE_EXPECT(preFgCount == 1 && normalCount == 1);
+    registry.RenderOverlayLayers({}, nullptr, ModRegistry::OverlayLayerPass::All);
+    LIFE_EXPECT(preFgCount == 2 && normalCount == 2);
+
+    CrimsonDrawLayer toggleOnly{};
+    toggleOnly.struct_size = sizeof(toggleOnly);
+    toggleOnly.layer.fields = CRIMSON_OVERLAY_ENABLED;
+    toggleOnly.layer.enabled = 0;
+    LIFE_EXPECT(api.set_draw_layer("life_pages", "pre_fg", &toggleOnly) == 1);
+    LIFE_EXPECT(!registry.HasEnabledPreFgOverlayLayers());
+    toggleOnly.layer.enabled = 1;
+    LIFE_EXPECT(api.set_draw_layer("life_pages", "pre_fg", &toggleOnly) == 1);
+    LIFE_EXPECT(registry.HasEnabledPreFgOverlayLayers());
+
+    // 仅传 PRE_FG 而不传 CONTENT 会被拒绝，防止无内容更新。
+    // Passing PRE_FG alone without CONTENT is rejected.
+    CrimsonDrawLayer flagOnly{};
+    flagOnly.struct_size = sizeof(flagOnly);
+    flagOnly.layer.fields = CRIMSON_OVERLAY_PRE_FG;
+    LIFE_EXPECT(api.set_draw_layer("life_pages", "pre_fg", &flagOnly) == 0);
+
+    // 替换内容但不再声明 PRE_FG 时应自动恢复为常规阶段。
+    // Replacing content without PRE_FG resets the layer back to the normal pass.
+    preFg.layer.fields = CRIMSON_OVERLAY_CONTENT | CRIMSON_OVERLAY_ENABLED;
+    LIFE_EXPECT(api.set_draw_layer("life_pages", "pre_fg", &preFg) == 1);
+    LIFE_EXPECT(!registry.HasEnabledPreFgOverlayLayers());
+    LIFE_EXPECT(api.set_draw_layer("life_pages", "pre_fg", nullptr) == 1);
+    LIFE_EXPECT(api.set_draw_layer("life_pages", "normal", nullptr) == 1);
+
     registry.Clear();
 
     // 5. 卸载重试：回调内停止被拒绝且保留状态，回调结束后停止成功，重复停止不再清理。

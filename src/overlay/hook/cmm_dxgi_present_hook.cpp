@@ -326,7 +326,19 @@ std::mutex g_gameSwapChainHookMutex;
 HMODULE g_selfModule = nullptr;
 PresentFramePrepareCallback g_prepareCb;
 PresentRenderCallback g_renderCb;
+PresentRenderCallback g_preFgRenderCb;
+PresentPreFgHasLayersCallback g_hasPreFgLayersCb;
 PresentRequestCloseCallback g_closeCb;
+// 本帧已完成帧生成前直绘的线程局部标记（仅在 RenderOverlayOnly 期间保持为 true）
+// Thread-local flag marking that pre-FG layers already rendered this frame (held true only during RenderOverlayOnly)
+thread_local bool g_preFgRenderedThisFrame = false;
+// 帧生成前直绘激活与回退原因的限频日志状态
+// Rate-limited logging state for pre-FG activation and fallback reasons
+std::atomic<bool> g_preFgActiveLogged{false};
+std::atomic<std::uint32_t> g_preFgFallbackLoggedMask{0};
+constexpr std::uint32_t kPreFgFallbackNoAppQueue = 0x01u;
+constexpr std::uint32_t kPreFgFallbackIncompatible = 0x02u;
+constexpr std::uint32_t kPreFgFallbackSubmitFailed = 0x04u;
 
 // 前向声明交换链补装入口，供 Present 路径按需补齐钩子。
 // Forward-declare the swap-chain installation entry so the Present path can complete hooks on demand.
@@ -838,6 +850,61 @@ CreateDxgiFactory2Fn g_originalCreateStreamlineDxgiFactory2 = nullptr;
                 return;
             }
         }
+        // 若存在偏好在帧生成之前绘制的图层，先尝试直接提交到应用边界交换链；
+        // 任何条件不满足或提交失败都自动回退到下方常规后置合成路径，确保图层不会消失。
+        // When any layer prefers pre-FG drawing, try submitting it directly to the application swap chain first;
+        // any mismatch or failure automatically falls back to the normal post-FG pass below so nothing disappears.
+        bool preFgHandled = false;
+        if (g_preFgRenderCb && g_hasPreFgLayersCb && g_hasPreFgLayersCb()) {
+            ID3D12CommandQueue* appQueue = FindCapturedPresentQueue(swapChain, swapChainIdentity);
+            if (!appQueue) {
+                if ((g_preFgFallbackLoggedMask.fetch_or(kPreFgFallbackNoAppQueue, std::memory_order_acq_rel) &
+                     kPreFgFallbackNoAppQueue) == 0) {
+                    LogInfo("pre_fg_overlay_fallback=1; reason=no_app_queue; app_swap_chain=0x%llx",
+                            static_cast<unsigned long long>(swapChainIdentity));
+                }
+            } else if (!g_backend.CanSubmitPreFgOn(swapChain)) {
+                if ((g_preFgFallbackLoggedMask.fetch_or(kPreFgFallbackIncompatible, std::memory_order_acq_rel) &
+                     kPreFgFallbackIncompatible) == 0) {
+                    LogInfo("pre_fg_overlay_fallback=1; reason=incompatible_swap_chain; app_swap_chain=0x%llx",
+                            static_cast<unsigned long long>(swapChainIdentity));
+                }
+            } else {
+                const auto preFgRes = g_backend.RenderAndSubmitPreFg(
+                    swapChain, appQueue, g_selfModule, g_preFgRenderCb);
+                if (preFgRes.submitted) {
+                    preFgHandled = true;
+                    if (!g_preFgActiveLogged.exchange(true, std::memory_order_acq_rel)) {
+                        LogInfo("pre_fg_overlay=1; app_swap_chain=0x%llx; native_swap_chain=0x%llx; color_mode=%d",
+                                static_cast<unsigned long long>(swapChainIdentity),
+                                static_cast<unsigned long long>(pairedNativeIdentity),
+                                g_backend.GetColorMode());
+                    }
+                } else if ((g_preFgFallbackLoggedMask.fetch_or(kPreFgFallbackSubmitFailed, std::memory_order_acq_rel) &
+                            kPreFgFallbackSubmitFailed) == 0) {
+                    LogWarn("pre_fg_overlay_fallback=1; reason=submit_failed; app_swap_chain=0x%llx",
+                            static_cast<unsigned long long>(swapChainIdentity));
+                }
+            }
+            SafeRelease(&appQueue);
+        }
+        if (g_backend.IsGpuSubmitFailed()) {
+            g_postFgOverlayReady.store(false, std::memory_order_release);
+            RequestPresentRebind();
+            g_rendererRetryAfterTick.store(now + 250, std::memory_order_relaxed);
+            return;
+        }
+        // 用作用域守卫标记本帧预合成已处理，常规后置回调据此跳过这些图层，避免重复绘制。
+        // Guard the per-frame flag so the normal post-FG callback skips layers already drawn pre-FG.
+        struct ScopedPreFgFlag {
+            bool previous;
+            ScopedPreFgFlag(bool active) noexcept : previous(g_preFgRenderedThisFrame) {
+                g_preFgRenderedThisFrame = active;
+            }
+            ~ScopedPreFgFlag() noexcept {
+                g_preFgRenderedThisFrame = previous;
+            }
+        } preFgFlag(preFgHandled);
         const auto res = g_backend.RenderOverlayOnly(g_selfModule, g_renderCb);
         if (g_backend.IsGpuSubmitFailed()) {
             g_postFgOverlayReady.store(false, std::memory_order_release);
@@ -1682,11 +1749,17 @@ bool DxgiPresentHookEngine::Start(HMODULE selfModule,
                                   PresentFramePrepareCallback prepareCb,
                                   PresentRenderCallback renderCb,
                                   PresentRequestCloseCallback closeCb, bool allowWindowDiscovery,
-                                  bool isolateComposition) {
+                                  bool isolateComposition,
+                                  PresentRenderCallback preFgRenderCb,
+                                  PresentPreFgHasLayersCallback hasPreFgLayersCb) {
     g_selfModule = selfModule;
     g_prepareCb = std::move(prepareCb);
     g_renderCb = std::move(renderCb);
+    g_preFgRenderCb = std::move(preFgRenderCb);
+    g_hasPreFgLayersCb = std::move(hasPreFgLayersCb);
     g_closeCb = std::move(closeCb);
+    g_preFgActiveLogged.store(false, std::memory_order_release);
+    g_preFgFallbackLoggedMask.store(0, std::memory_order_release);
     g_firstCaptureLogged.store(false, std::memory_order_release);
     g_presentRendererResizeState.store(PresentRendererResizeState::Idle,
                                        std::memory_order_release);
@@ -1753,6 +1826,10 @@ void DxgiPresentHookEngine::PollLateLoadedStreamline() {
          g_dxgiSwapChainHookStatusMask.load(std::memory_order_acquire) == 0)) {
         (void)InstallDxgiFactoryExportHooks(delayedProbeReady);
     }
+}
+
+bool DxgiPresentHookEngine::IsPreFgRenderedThisFrame() noexcept {
+    return g_preFgRenderedThisFrame;
 }
 
 // 获取已捕获的游戏窗口句柄
@@ -1960,7 +2037,11 @@ bool DxgiPresentHookEngine::Stop() {
     g_frameStats.Reset();
     g_prepareCb = nullptr;
     g_renderCb = nullptr;
+    g_preFgRenderCb = nullptr;
+    g_hasPreFgLayersCb = nullptr;
     g_closeCb = nullptr;
+    g_preFgActiveLogged.store(false, std::memory_order_release);
+    g_preFgFallbackLoggedMask.store(0, std::memory_order_release);
 
     SetRuntimeHooksTeardownState(kRuntimeHooksTornDown);
 

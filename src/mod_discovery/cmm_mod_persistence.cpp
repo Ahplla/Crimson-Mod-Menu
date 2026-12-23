@@ -1053,21 +1053,24 @@ ModIniReadStatus ModIniReadFileUtf8(const std::wstring& path, std::uint64_t max_
     if (DecodeIniBytes(raw.data(), static_cast<std::uint32_t>(raw.size()), out_utf8)) {
         return ModIniReadStatus::Ok;
     }
-    if (!allow_ansi_fallback || raw.empty()) return ModIniReadStatus::Failed;
-    // 不是合法 UTF-8 或 UTF-16LE 时，按系统 ANSI 代码页回退解码
-    // Fall back to the system ANSI code page when the bytes are neither UTF-8 nor UTF-16LE
-    const auto* bytes = reinterpret_cast<const unsigned char*>(raw.data());
-    if (raw.size() >= 2 && bytes[0] == 0xff && bytes[1] == 0xfe) return ModIniReadStatus::Failed;
-    const std::size_t offset = (raw.size() >= 3 && bytes[0] == 0xef && bytes[1] == 0xbb && bytes[2] == 0xbf) ? 3 : 0;
-    if (offset == raw.size()) { out_utf8->clear(); return ModIniReadStatus::Ok; }
-    const int wideLen = MultiByteToWideChar(CP_ACP, 0, raw.data() + offset, static_cast<int>(raw.size() - offset), nullptr, 0);
+    out_utf8->clear();
+    // 仅无编码标记的旧文本允许 ANSI 回退，避免保存时覆盖损坏的 Unicode 文件。
+    // Only unmarked legacy text may use ANSI fallback so a later save preserves malformed Unicode files.
+    if (!allow_ansi_fallback || raw.empty() || raw.find('\0') != std::string::npos ||
+        raw.starts_with("\xFF\xFE") || raw.starts_with("\xFE\xFF") || raw.starts_with("\xEF\xBB\xBF"))
+        return ModIniReadStatus::Failed;
+    const int wideLen = MultiByteToWideChar(CP_ACP, 0, raw.data(), static_cast<int>(raw.size()), nullptr, 0);
     if (wideLen <= 0) return ModIniReadStatus::Failed;
     std::wstring wide(static_cast<std::size_t>(wideLen), L'\0');
-    MultiByteToWideChar(CP_ACP, 0, raw.data() + offset, static_cast<int>(raw.size() - offset), wide.data(), wideLen);
+    if (MultiByteToWideChar(CP_ACP, 0, raw.data(), static_cast<int>(raw.size()), wide.data(), wideLen) != wideLen)
+        return ModIniReadStatus::Failed;
     const int utf8Len = WideCharToMultiByte(CP_UTF8, 0, wide.data(), wideLen, nullptr, 0, nullptr, nullptr);
     if (utf8Len <= 0) return ModIniReadStatus::Failed;
     out_utf8->resize(static_cast<std::size_t>(utf8Len));
-    WideCharToMultiByte(CP_UTF8, 0, wide.data(), wideLen, out_utf8->data(), utf8Len, nullptr, nullptr);
+    if (WideCharToMultiByte(CP_UTF8, 0, wide.data(), wideLen, out_utf8->data(), utf8Len, nullptr, nullptr) != utf8Len) {
+        out_utf8->clear();
+        return ModIniReadStatus::Failed;
+    }
     return ModIniReadStatus::Ok;
 }
 

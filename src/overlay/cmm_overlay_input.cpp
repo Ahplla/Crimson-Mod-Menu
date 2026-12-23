@@ -3015,8 +3015,8 @@ void OverlayInput::ProcessGamepadState(const XINPUT_STATE& state) {
     }
 
     if (m_capturingKeybind.load(std::memory_order_acquire)) {
-        // 键盘绑定控件绝不接受手柄输入
-        // The keyboard binding control never accepts gamepad input
+        // 键盘绑定控件绝不接受手柄输入；键盘录制模式下允许 B 取消与 Y 清除，与底部按键提示一致。
+        // The keyboard binding control never accepts gamepad input; keyboard capture lets B cancel and Y clear, matching the footer guide.
         if (m_captureMode.load(std::memory_order_acquire) == KeybindCaptureMode::GamepadOnly) {
             std::uint32_t curMask = static_cast<std::uint32_t>(buttons);
             // 扳机超过 120 视为按下，编码到 bit16/17
@@ -3045,6 +3045,14 @@ void OverlayInput::ProcessGamepadState(const XINPUT_STATE& state) {
                     m_capturePadPeakMask = 0;
                     m_capturingKeybind.store(false, std::memory_order_release);
                 }
+            }
+        } else {
+            if (pressed & XINPUT_GAMEPAD_B) {
+                m_pendingModifierVk.store(0, std::memory_order_release);
+                FinishKeybindCapture({ false, true, {} });
+            } else if (pressed & XINPUT_GAMEPAD_Y) {
+                m_pendingModifierVk.store(0, std::memory_order_release);
+                FinishKeybindCapture({ true, false, {} });
             }
         }
         m_prevGamepadButtons = buttons;
@@ -3358,8 +3366,15 @@ void OverlayInput::ProcessEscapeKeyState(bool down, bool enabled, bool foregroun
     m_escFallbackFired = true;
     bool expected = false;
     if (m_escClaimedByWindow.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
-        SetActiveDevice(InputDevice::KeyboardMouse);
-        PushAction(OverlayAction::BackOrClose);
+        if (m_capturingKeybind.load(std::memory_order_acquire)) {
+            // 录制热键期间 Esc 轮询兜底只取消录制，不压入 BackOrClose，避免退回上级或关闭菜单。
+            // During keybind capture, Esc poll fallback only cancels capture without pushing BackOrClose, so it never exits the page or menu.
+            m_pendingModifierVk.store(0, std::memory_order_release);
+            FinishKeybindCapture({ false, true, {} });
+        } else {
+            SetActiveDevice(InputDevice::KeyboardMouse);
+            PushAction(OverlayAction::BackOrClose);
+        }
     }
 }
 
@@ -3415,7 +3430,6 @@ void OverlayInput::UpdateFrame() {
 
     ProcessEscapeKeyState(ReadPhysicalEscapeDown(),
         m_menuOpen.load(std::memory_order_acquire) &&
-        !m_capturingKeybind.load(std::memory_order_acquire) &&
         !m_textEditing.load(std::memory_order_acquire), fgMatches, now);
 
     // 轮盘触发键读取未屏蔽的物理状态，轮盘打开后仍可检测松开。

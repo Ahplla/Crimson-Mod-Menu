@@ -3164,10 +3164,21 @@ void UiController::ComputeLayout(const ViewportMetrics& vp, InputDevice dev, con
         // 保存询问弹窗激活时，快捷键直接呈现在弹窗各按钮内，底部不再重复显示主页面提示
         // While the save-prompt modal is active, hotkeys are shown directly on modal buttons; suppress main-page keyguides
     } else if (m_model.capturingRowIndex != SIZE_MAX) {
-        // 热键录制态：显示标准化的 清除 与 取消 按钮
-        // Keybind capture state: show standardized Clear and Cancel buttons
-        const auto kClr = makeKey(VK_DELETE, 15);
-        const auto kBck = makeKey(VK_ESCAPE, 13);
+        // [GameHTML] inputcustomizingview.html:270,285 热键录制态：显示标准化的 清除 与 取消 按钮
+        // [GameHTML] inputcustomizingview.html:270,285 Keybind capture state: show standardized Clear and Cancel buttons
+        // 手柄绑定录制时手柄按键都会被记录为绑定值，此时显示键盘 Delete 与 Esc，避免误导。
+        // During gamepad-bind capture every controller button is recorded as a binding, so display keyboard Delete and Esc to avoid misleading prompts.
+        const bool capturingPadBind = m_model.capturingRowIndex < m_model.rows.size() &&
+            m_model.rows[m_model.capturingRowIndex].kind == RowKind::GamepadBind;
+        auto makeCaptureKey = [&](unsigned vk, unsigned padBit) {
+            if (capturingPadBind) {
+                const KeyIconRect r = KeyIconRectForVK(vk);
+                return std::make_pair(AtlasId::Keyguide01, gfx::MakeRect(r.x, r.y, r.x + r.w, r.y + r.h));
+            }
+            return makeKey(vk, padBit);
+        };
+        const auto kClr = makeCaptureKey(VK_DELETE, 15);
+        const auto kBck = makeCaptureKey(VK_ESCAPE, 13);
         m_model.keyguides.push_back({ kClr.first, kClr.second, lblClear, OverlayAction::ResetDefault, {} });
         m_model.keyguides.push_back({ kBck.first, kBck.second, lblCancel, OverlayAction::BackOrClose, {} });
     } else if (m_model.search.active) {
@@ -3788,6 +3799,12 @@ bool UiController::ProcessInputsCore(const ViewportMetrics& vp, const std::vecto
                 SetRowText(m_model, row, res.bindingStr);
                 AutoSaveActiveMod();
             }
+            m_model.capturingRowIndex = SIZE_MAX;
+        } else if (std::find(actions.begin(), actions.end(), OverlayAction::BackOrClose) != actions.end()) {
+            // [GameHTML] inputcustomizingview.html:285 兜底消费排队中的返回或关闭动作，确保快速取消或虚拟返回始终能退出录制。
+            // [GameHTML] inputcustomizingview.html:285 Consume any queued BackOrClose action as a fallback so a rapid cancel or virtual Back always exits capture.
+            audio::Play(CRIMSON_SOUND_CANCEL);
+            OverlayInput::Instance().CancelKeybindCapture();
             m_model.capturingRowIndex = SIZE_MAX;
         }
         return true;

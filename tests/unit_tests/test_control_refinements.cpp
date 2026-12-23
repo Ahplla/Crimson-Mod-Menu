@@ -269,6 +269,11 @@ int TestControlRefinements() {
             (guide.bounds.left + guide.bounds.right) * .5f, (guide.bounds.top + guide.bounds.bottom) * .5f));
         CONTROL_CHECK(model.capturingRowIndex == 0);
     }
+    // 排队的返回动作在录制期间也会退出录制状态，不留在等待按键中。
+    // A queued BackOrClose action also exits capture instead of leaving the row stuck listening.
+    input.StartKeybindCapture(KeybindCaptureMode::KeyboardOnly);
+    ControlRefinementTestAccess::Input(controller, vp, {OverlayAction::BackOrClose});
+    CONTROL_CHECK(model.capturingRowIndex == SIZE_MAX && !input.IsCapturingKeybind());
     model.capturingRowIndex = SIZE_MAX;
     model.selectedRowIndex = 1;
     ControlRefinementTestAccess::Layout(controller, vp);

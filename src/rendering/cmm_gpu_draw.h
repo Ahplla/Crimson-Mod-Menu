@@ -429,15 +429,8 @@ private:
             return hash;
         }
     };
-    // 整行阴影缓存键：阴影按整行合成后只模糊、只绘制一次（见 AddLayoutShadow），键携带字号、
-    // 缩放、加粗标记、行位图尺寸与行内容哈希（面身份、字形序号、吸附后的相对整数位置）。
-    // 原点小数相位变化会改变字形间相对位置，自然造成缓存失配重建，与旧整段位图缓存的
-    // phaseX/phaseY 口径一致。
-    // Whole-line shadow cache key: the shadow is composed per line and blurred/drawn exactly once
-    // (see AddLayoutShadow); the key carries size, scale, bold flag, line bitmap dimensions and a
-    // content hash (face identity, glyph index, snapped relative integer position). A subpixel phase
-    // change of the origin alters relative positions and naturally misses the cache, matching the
-    // phaseX/phaseY convention of the pre-migration whole-string bitmap cache.
+    // 行内容哈希包含字体、字形和行内亚像素位置，屏幕原点仅在绘制时使用。
+    // The line hash includes faces, glyphs and local subpixel positions. Only drawing uses the screen origin.
     struct ShadowLineKey {
         std::uint64_t contentHash = 0;
         std::uint32_t size64 = 0;
@@ -513,21 +506,10 @@ private:
     // variant bits 8..15, an encoded 0 taking the legacy 1px), with transparent margins padded for kernel taps
     // and bilinear sampling (radius+1 for the stroke).
     bool DecorateGlyphMask(GlyphMask& mask, float scale, unsigned variant);
-    // 整行阴影发射：把一行内所有字形的原生覆盖率按与逐字形路径完全相同的吸附公式合成进
-    // 同一张位图，整行只跑一次九点模糊核、只发射一个四边形。相邻字形模糊阴影的重叠区因此在
-    // 覆盖率域相加后统一合成一次，与迁移前 DrawCachedTextMask 的整段位图口径一致；d620203 的
-    // 逐字形源过叠加会让重叠区 alpha 变成 a1+a2-a1*a2 而非 min(1,a1+a2)，在字缝处形成亮带。
-    // 行位图装不进图集、超过像素上限或滤波失败时，该行回退 d620203 的逐字形阴影发射，不丢文字。
-    //缓存与 glyphs_ 同生命周期：图集空间复用时一并清空（SetFont/Begin）。
-    // Whole-line shadow emission: compose every glyph's native coverage of a line into one bitmap
-    // using the exact same snapping formula as the per-glyph path, run the nine-tap blur once and
-    // emit a single quad. Overlaps of adjacent glyphs' blurred shadows are therefore summed in the
-    // coverage domain and composited once, matching the pre-migration DrawCachedTextMask whole-string
-    // bitmap; the per-glyph source-over stacking of d620203 yields a1+a2-a1*a2 instead of
-    // min(1,a1+a2) in overlaps, producing bright seams between characters. Falls back to the d620203
-    // per-glyph shadow emission for a line when the line bitmap does not fit the atlas, exceeds the
-    // pixel cap, or filtering fails, so no text is lost. The cache shares glyphs_' lifetime and is
-    // cleared wherever atlas space is reused (SetFont/Begin).
+    // [GameCSS] cdcommon_font.css:10 .font-text-main text-shadow：按行内亚像素位置合成覆盖率，整行只模糊和绘制一次。
+    // [GameCSS] cdcommon_font.css:10 .font-text-main text-shadow: compose at local subpixel positions, then blur and draw each line once.
+    // 行遮罩超限或滤波失败时逐字绘制阴影，图集复用时与字形缓存一并清空。
+    // Fall back to per-glyph shadows if a mask exceeds limits or filtering fails. Atlas reuse clears both caches.
     bool AddLayoutShadow(const TextLayout& layout, const FontStack* faces, float originX, float originY,
                          float scale, float size, unsigned boldFlag, CrimsonColorRGBA tint,
                          const CrimsonDrawCommand& clipCommand);
@@ -655,6 +637,7 @@ private:
         std::uint64_t faceId;
         std::uint32_t index;
         int x, y;
+        float fx, fy;
     };
     std::vector<PlacedShadowGlyph> shadowPlacedScratch_;
     std::vector<float> shadowAccumScratch_;
@@ -714,7 +697,7 @@ public:
     bool Initialize(ID3D11Device* device);
     bool Record(ID3D11DeviceContext* context, ID3D11RenderTargetView* target,
                 unsigned width, unsigned height, const GpuDrawBatch& batch, float sdrWhiteNits = 0.f,
-                const GameFrameView& gameFrame = GameFrameView{});
+                const GameFrameView& gameFrame = GameFrameView{}, const RECT* damage = nullptr);
     bool Ready() const noexcept { return vs_ != nullptr; }
 
 private:
@@ -793,6 +776,7 @@ private:
     // switched per group of instances.
     Microsoft::WRL::ComPtr<ID3D11BlendState> blends_[kBlendModeCount];
     Microsoft::WRL::ComPtr<ID3D11RasterizerState> raster_;
+    Microsoft::WRL::ComPtr<ID3D11RasterizerState> scissoredRaster_;
     // 内部重写用的覆盖混合状态：滤镜通行写目标区域时不与本帧已有内容混合。
     // The overwrite blend state for internal rewrites: a filter pass writes its region without blending into
     // what is already there.

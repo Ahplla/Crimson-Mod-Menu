@@ -1,4 +1,5 @@
 #include "cmm_dcomp_device.h"
+#include "cmm_dcomp_damage.h"
 
 #include "cmm_dcomp_render_target.h"
 #include "cmm_font_stack.h"
@@ -9,6 +10,7 @@
 #include "../bridge/cmm_i18n.h"
 #include "rendering/cmm_gfx.h"
 #include <d3d11.h>
+#include <d3d11_1.h>
 #include <dxgi1_2.h>
 #include <wrl/client.h>
 
@@ -17,6 +19,7 @@
 #include <atomic>
 #include <cstdint>
 #include <cwchar>
+#include <utility>
 
 // 本文件用 Crimson Route 的独立 DComp 设备与透明宿主生命周期替换 CMM 旧交换链 DComp 后备。
 // This file replaces the old CMM swap-chain DComp fallback with Crimson Route's independent DComp device and transparent host lifecycle.
@@ -163,12 +166,16 @@ struct DcompBackend::Impl {
 
     ComPtr<ID3D11Device> d3d11Device;
     ComPtr<ID3D11DeviceContext> d3d11Context;
+    ComPtr<ID3D11DeviceContext1> partialContext;
+    DcompDamage damage;
     ComPtr<IDCompositionDesktopDevice> compositionDevice;
     ComPtr<IDCompositionTarget> compositionTarget;
     ComPtr<IDCompositionVisual2> compositionVisual;
     // 合成交换链取代旧的 DComp surface：DirectComposition 只消费 DXGI 后台缓冲。
     // The composition swap chain replaces the old DComp surface: DirectComposition consumes the DXGI back buffer.
     ComPtr<IDXGISwapChain1> compositionSwapChain;
+    HANDLE frameReady = nullptr;
+    ULONGLONG busySince = 0;
     // 本代合成链选定的颜色空间：创建与重建时写入，提交时按它决定是否换算。
     // The colour space chosen for this composition chain generation: written on create and resize, and read
     // at submit to decide whether a conversion applies.
@@ -208,9 +215,12 @@ struct DcompBackend::Impl {
         // 绘制目标只借用设备内的批次，先解绑再回收资源。
         // The drawing target only borrows the in-device batch, so unbind before releasing anything.
         drawingTarget.Detach();
+        partialContext.Reset();
+        damage.Invalidate();
         if (d3d11Device) OverlayRenderer::Instance().Release();
         batch = rendering::GpuDrawBatch{};
         gpuDraw = rendering::GpuDraw11{};
+        if (frameReady) CloseHandle(std::exchange(frameReady, nullptr));
         ReleaseOverlayCom(compositionSwapChain.ReleaseAndGetAddressOf());
         ReleaseOverlayCom(compositionVisual.ReleaseAndGetAddressOf());
         ReleaseOverlayCom(compositionTarget.ReleaseAndGetAddressOf());
@@ -317,6 +327,9 @@ struct DcompBackend::Impl {
             levels.data(), static_cast<UINT>(levels.size()), D3D11_SDK_VERSION,
             &d3d11Device, &selected, &d3d11Context);
         if (FAILED(result)) return false;
+        D3D11_FEATURE_DATA_D3D11_OPTIONS options{};
+        if (SUCCEEDED(d3d11Device->CheckFeatureSupport(D3D11_FEATURE_D3D11_OPTIONS, &options, sizeof(options))) &&
+            options.ClearView) d3d11Context.As(&partialContext);
         // 提交器与合成交换链共用同一 D3D11 设备，图集与实例缓冲区都在这里创建。
         // The submitter shares the D3D11 device with the composition swap chain; the atlas and instance buffer live here.
         if (!gpuDraw.Initialize(d3d11Device.Get())) {
@@ -357,8 +370,13 @@ struct DcompBackend::Impl {
         desc.Scaling = DXGI_SCALING_STRETCH;
         desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
         desc.AlphaMode = DXGI_ALPHA_MODE_PREMULTIPLIED;
+        desc.Flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
         ComPtr<IDXGISwapChain1> chain;
         result = factory->CreateSwapChainForComposition(d3d11Device.Get(), &desc, nullptr, &chain);
+        if (FAILED(result)) {
+            desc.Flags = 0;
+            result = factory->CreateSwapChainForComposition(d3d11Device.Get(), &desc, nullptr, chain.ReleaseAndGetAddressOf());
+        }
         // 显式标注合成链的颜色空间：BGRA8 即 SDR sRGB。以前没有这一步，标注取决于驱动与 DWM 的默认值，
         // 与 hooked 路径各自选定的颜色空间没有一致性保证。
         // Tag the composition chain's colour space explicitly: BGRA8 means SDR sRGB. Without this step the tag
@@ -388,6 +406,13 @@ struct DcompBackend::Impl {
         if (FAILED(d3d11Device->CreateRenderTargetView(backBuffer.Get(), nullptr, &renderTarget)) || !renderTarget) {
             return false;
         }
+        // 只限制独立合成链的排队深度，旧系统保留非阻塞呈现。
+        // Bound queue depth on the independent composition chain only. Older systems retain nonblocking presentation.
+        if (frameReady) CloseHandle(std::exchange(frameReady, nullptr));
+        busySince = 0;
+        ComPtr<IDXGISwapChain2> chain2;
+        if (desc.Flags && SUCCEEDED(chain.As(&chain2)) && SUCCEEDED(chain2->SetMaximumFrameLatency(2)))
+            frameReady = chain2->GetFrameLatencyWaitableObject();
         compositionSwapChain = std::move(chain);
         cachedBackBuffer = std::move(backBuffer);
         cachedRenderTarget = std::move(renderTarget);
@@ -395,6 +420,7 @@ struct DcompBackend::Impl {
         height = requestedHeight;
         surfaceHasContent = false;
         clearAfterResize = true;
+        damage.Invalidate();
         return true;
     }
 
@@ -460,11 +486,9 @@ struct DcompBackend::Impl {
         // 直接复用已缓存的后台缓冲渲染目标视图，所有界面（含紧凑性能面板）共用单条 D3D11 合成交换链。
         // Reuse the cached back-buffer RTV so all UI (including the compact performance overlay) shares one D3D11 composition swap chain.
         ID3D11RenderTargetView* target = cachedRenderTarget.Get();
-        bool painted = true;
-        // 未绘制帧也要提交透明清屏，避免关闭菜单后残留上一帧。
-        // A frame without drawing still presents a transparent clear so no stale menu frame survives closing.
-        constexpr float transparent[4]{0.0f, 0.0f, 0.0f, 0.0f};
-        d3d11Context->ClearRenderTargetView(target, transparent);
+        // 即使回调没有绘制内容，也要用空批次消除上一帧的可见区域。
+        // An empty batch removes content visible in the previous frame even when callbacks draw nothing.
+        batch.Begin(nullptr);
         if (shouldDraw) {
             // 绘制目标与字体栈每帧重新绑定；批次在提交前后只属于本帧。
             // The drawing target and font stack are rebound per frame; the batch belongs to this frame only.
@@ -473,21 +497,41 @@ struct DcompBackend::Impl {
             // cannot free the stack this frame is drawing with.
             const auto fonts = FontStackCache::Instance().Get(
                 I18nManager::Instance().GetActiveLanguage());
-            batch.Begin(nullptr);
             drawingTarget.Attach(&batch, fonts.get(), requestedWidth, requestedHeight);
             cr_output::PublishDcompTarget(&drawingTarget, window, generation);
-            painted = DrawLayers(requestedWidth, requestedHeight);
+            const bool painted = DrawLayers(requestedWidth, requestedHeight);
             cr_output::ClearDcompTarget();
             drawingTarget.Detach();
-            if (!painted) {
-                d3d11Context->OMSetRenderTargets(0, nullptr, nullptr);
-                return false;
+            if (!painted || !batch.AcceptedAll()) return false;
+        }
+        // 比较发生在回调之后，静止帧保留输入、动画和模组更新，同时省去上传、清屏、绘制和呈现。
+        // Compare after callbacks so input, animation and mods still update on frames that skip uploads, clears, draws and presentation.
+        RECT dirty = damage.Compare(batch, requestedWidth, requestedHeight);
+        if (IsRectEmpty(&dirty)) return true;
+        // 只在确有更新时消耗帧信号。队列积压时跳过 GPU 工作，长时间无信号则重新探测设备状态。
+        // Consume a frame signal only for changes. Skip GPU work under backpressure and probe the device if signals stop.
+        if (frameReady && !clearAfterResize) {
+            const DWORD ready = WaitForSingleObject(frameReady, 0);
+            if (ready == WAIT_TIMEOUT) {
+                const auto now = GetTickCount64();
+                if (!busySince) busySince = now;
+                if (now - busySince < 250) return true;
             }
+            if (ready != WAIT_OBJECT_0) CloseHandle(std::exchange(frameReady, nullptr));
+            busySince = 0;
+        }
+        const RECT full{0, 0, LONG(requestedWidth), LONG(requestedHeight)};
+        const bool partial = partialContext && !EqualRect(&dirty, &full);
+        constexpr float transparent[4]{};
+        if (partial) partialContext->ClearView(target, transparent, &dirty, 1);
+        else d3d11Context->ClearRenderTargetView(target, transparent);
+        if (!batch.Instances().empty()) {
             // 提交前按选定颜色空间做且只做一次换算：线性 scRGB 按 SDR 白点缩放，sRGB 与 PQ 保持原值。
             // Exactly one conversion at submit, chosen by the tagged colour space: linear scRGB scales by the
             // SDR white point, while sRGB and PQ keep their values.
             const float white = compositionColorSpace.linearScRgb ? kCompositionSdrWhiteNits : 0.0f;
-            if (!gpuDraw.Record(d3d11Context.Get(), target, requestedWidth, requestedHeight, batch, white)) {
+            if (!gpuDraw.Record(d3d11Context.Get(), target, requestedWidth, requestedHeight, batch,
+                                white, {}, partial ? &dirty : nullptr)) {
                 d3d11Context->OMSetRenderTargets(0, nullptr, nullptr);
                 ReleaseDeviceOnly();
                 return false;
@@ -498,8 +542,19 @@ struct DcompBackend::Impl {
         d3d11Context->OMSetRenderTargets(0, nullptr, nullptr);
         // 使用非阻塞 Present 避免工作线程卡在垂直同步等待上；队列暂满时跳过本帧且保留设备。
         // Use non-blocking Present so the worker never stalls on VSync; skip the frame and keep the device when busy.
-        const HRESULT presented = compositionSwapChain->Present(0, DXGI_PRESENT_DO_NOT_WAIT);
-        if (presented == DXGI_ERROR_WAS_STILL_DRAWING || presented == DXGI_STATUS_OCCLUDED) {
+        DXGI_PRESENT_PARAMETERS parameters{};
+        parameters.DirtyRectsCount = 1;
+        parameters.pDirtyRects = &dirty;
+        const HRESULT presented = partial
+            ? compositionSwapChain->Present1(0, DXGI_PRESENT_DO_NOT_WAIT, &parameters)
+            : compositionSwapChain->Present(0, DXGI_PRESENT_DO_NOT_WAIT);
+        // 未翻转的缓冲可能已有写入，下次完整重绘。驱动拒绝局部呈现时保留整帧去重。
+        // An unflipped buffer may contain writes. Redraw fully on retry and retain frame deduplication if the driver rejects dirty rectangles.
+        const bool unsupported = partial && (presented == DXGI_ERROR_INVALID_CALL || presented == DXGI_ERROR_UNSUPPORTED);
+        if (unsupported || presented == DXGI_ERROR_WAS_STILL_DRAWING || presented == DXGI_STATUS_OCCLUDED) {
+            if (unsupported) partialContext.Reset();
+            damage.Invalidate();
+            clearAfterResize = true;
             return true;
         }
         // 呈现失败时丢弃整代设备，由下一次 Tick 重建。
@@ -508,7 +563,8 @@ struct DcompBackend::Impl {
             ReleaseDeviceOnly();
             return false;
         }
-        surfaceHasContent = shouldDraw;
+        damage.Presented(batch);
+        surfaceHasContent = !batch.Instances().empty();
         clearAfterResize = false;
         return true;
     }

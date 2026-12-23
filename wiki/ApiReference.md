@@ -482,7 +482,7 @@ static int RestrictShortcut(CrimsonModMenuApiV1* api) {
     static const uint32_t reserved[] = { VK_F5 };            /* keep the menu toggle free */
     CrimsonBindingFilter filter = { sizeof(filter), CRIMSON_BIND_FUNCTION, NULL, 0, reserved, 1 };
     if (!CRIMSON_API_HAS(*api, set_binding_filter)) return 0;
-    return api->set_binding_filter("example_mod", "tab_general", "General.RouteHotkey", &filter);
+    return api->set_binding_filter("example_mod", "tab_general", "General.DemoHotkey", &filter);
 }
 ```
 
@@ -491,7 +491,7 @@ Example (C++):
 ```cpp
 static const uint32_t reserved[] = { VK_F5 };
 CrimsonBindingFilter filter{sizeof(filter), CRIMSON_BIND_FUNCTION, nullptr, 0, reserved, 1};
-mod.SetBindingFilter("tab_general", "General.RouteHotkey", &filter);
+mod.SetBindingFilter("tab_general", "General.DemoHotkey", &filter);
 ```
 
 See also: [Category filtering](Bindings.md#category-filtering), [Allow and deny code lists](Bindings.md#allow--deny-code-lists), [Removing and scoping filters](Bindings.md#removing--scoping-filters).
@@ -675,7 +675,7 @@ static int AttachIcon(CrimsonModMenuApiV1* api, const uint8_t* rgba, uint32_t w,
     icon.width = w; icon.height = h; icon.stride_bytes = w * 4;
     icon.pixels_rgba8 = rgba; icon.byte_count = (uint64_t)w * 4 * h;
     if (!CRIMSON_API_HAS(*api, set_item_icon)) return 0;
-    return api->set_item_icon("example_mod", "tab_general", "General.RouteEnabled", &icon);
+    return api->set_item_icon("example_mod", "tab_general", "General.DemoEnabled", &icon);
 }
 ```
 
@@ -683,8 +683,8 @@ Example (C++):
 
 ```cpp
 CrimsonItemIcon icon{sizeof(icon), 32, 32, 128, pixels, 32ull * 128};
-mod.SetItemIcon("tab_general", "General.RouteEnabled", &icon);
-mod.SetItemIcon("tab_general", "General.RouteEnabled", nullptr);   // clear
+mod.SetItemIcon("tab_general", "General.DemoEnabled", &icon);
+mod.SetItemIcon("tab_general", "General.DemoEnabled", nullptr);   // clear
 ```
 
 See also: [Leading row icons](Actions-and-Layout.md#leading-row-icons), [set_item_function_icon](#122-set_item_function_icon).
@@ -709,9 +709,9 @@ Ownership: the text is copied before returning. Tooltips survive content refresh
 Example (C):
 
 ```c
-static int SetRouteTooltip(CrimsonModMenuApiV1* api, const char* text) {
+static int SetDemoTooltip(CrimsonModMenuApiV1* api, const char* text) {
     if (!CRIMSON_API_HAS(*api, set_item_tooltip)) return 0;
-    return api->set_item_tooltip("example_mod", "tab_general", "General.RouteEnabled", text);
+    return api->set_item_tooltip("example_mod", "tab_general", "General.DemoEnabled", text);
 }
 ```
 
@@ -719,8 +719,8 @@ Example (C++):
 
 ```cpp
 app.Tab("Main", "Main").Section("Core", "Core")
-   .Toggle("RouteEnabled", "Show route", true)
-   .Tooltip("Draws the active route line until you disable it.");
+   .Toggle("DemoEnabled", "Show demo overlay", true)
+   .Tooltip("Shows a demo info panel on the game screen.");
 ```
 
 See also: [Setting and clearing a tooltip](Tooltips.md#setting--clearing-a-tooltip), [Languages and dynamic updates](Tooltips.md#languages--dynamic-updates).
@@ -791,14 +791,14 @@ static int MakeWheelToggle(CrimsonModMenuApiV1* api) {
     opts.active_state = 1;      /* the toggle starts on */
     opts.is_active = -1;        /* highlight follows active_state */
     if (!CRIMSON_API_HAS(*api, set_item_radial_options)) return 0;
-    return api->set_item_radial_options("example_mod", "tab_general", "General.RouteEnabled", &opts);
+    return api->set_item_radial_options("example_mod", "tab_general", "General.DemoEnabled", &opts);
 }
 ```
 
 Example (C++):
 
 ```cpp
-mod.SetItemRadialToggle("tab_general", "General.RouteEnabled", true, CRIMSON_RADIAL_DEFAULT, "Off", "On");
+mod.SetItemRadialToggle("tab_general", "General.DemoEnabled", true, CRIMSON_RADIAL_DEFAULT, "Off", "On");
 ```
 
 See also: [Stateful buttons and live updates](Radial-Menu.md#stateful-buttons--live-updates), [Saving](Radial-Menu.md#saving).
@@ -941,20 +941,20 @@ Ownership: the descriptor and the strings and arrays inside it (options, table h
 Example (C):
 
 ```c
-static int SetRouteTitle(CrimsonModMenuApiV1* api, CrimsonModSettingItem* live_item) {
-    live_item->title = "Route enabled (updated)";
+static int SetDemoTitle(CrimsonModMenuApiV1* api, CrimsonModSettingItem* live_item) {
+    live_item->title = "Demo overlay enabled (updated)";
     live_item->current_value.type = CRIMSON_VALUE_BOOL;
     live_item->current_value.bool_val = 1;
     if (!CRIMSON_API_HAS(*api, update_item)) return 0;
-    return api->update_item("example_mod", "tab_general", "General.RouteEnabled", live_item);
+    return api->update_item("example_mod", "tab_general", "General.DemoEnabled", live_item);
 }
 ```
 
 Example (C++):
 
 ```cpp
-app.SetBool("tab_general", "General.RouteEnabled", true);        // writes the value and refreshes the row
-mod.UpdateItem("tab_general", crimson::Toggle("General.RouteEnabled", "Route enabled", true, "New description"));
+app.SetBool("tab_general", "General.DemoEnabled", true);        // writes the value and refreshes the row
+mod.UpdateItem("tab_general", crimson::Toggle("General.DemoEnabled", "Demo overlay enabled", true, "New description"));
 ```
 
 See also: [update_item](Updates.md#update_item), [Table](Controls.md#table-21), [Settings that require a restart](Settings.md#settings-that-require-a-restart).
@@ -1908,7 +1908,7 @@ Fields, in order: `struct_size`, `font_size` (<=0 defaults to 18), `color` (NULL
 - `stroke_width` (float): vector stroke width in logical pixels, scaled to device pixels by the active draw transform and rounded up to a whole-pixel dilation radius (minimum 1px, capped at 16 device pixels). When > 0, the text is stroked with `stroke_color` **in addition to** the fill — the stroke is emitted under the fill glyphs. <= 0 or a non-finite value disables the stroke. The stroke reuses the host's max-coverage dilation kernel (the same kernel the game's own 1px keyguide stroke uses), generalized to the requested radius.
 - `stroke_color` (CrimsonColorRGBA): the stroke color, read only when `stroke_width` > 0.
 - `reserved` (uint32_t): alignment padding that keeps `no_wrap` past the previous structure size; always leave it zero.
-- `no_wrap` (uint32_t): wrapping mode. 0 (the default) wraps text inside the given width, preserving the behavior every earlier host had; non-zero disables word wrapping (NoWrap) — text that exceeds the width stays on a single line and is clipped instead of folding onto multiple lines. Map labels, route info cards and similar one-line readouts should set this to 1. `measure_text` honors the same mode, so measurement and drawing never disagree. Older hosts ignore the field behind the `struct_size` guard and keep wrapping.
+- `no_wrap` (uint32_t): wrapping mode. 0 (the default) wraps text inside the given width, preserving the behavior every earlier host had; non-zero disables word wrapping (NoWrap) — text that exceeds the width stays on a single line and is clipped instead of folding onto multiple lines. Status labels, info cards and similar one-line readouts should set this to 1. `measure_text` honors the same mode, so measurement and drawing never disagree. Older hosts ignore the field behind the `struct_size` guard and keep wrapping.
 
 `measure_text` (slot 133) accepts the same block; bold and stroke do not change the reported layout metrics, while `no_wrap` changes them exactly as it changes drawing (a no-wrap measure reports the single-line width, which can exceed `max_width`). Example (C++):
 
@@ -1968,7 +1968,7 @@ C++ wrapper: crimson::Client::SetLayer(mod, id, layer), Client::RemoveLayer(mod,
 
 Purpose: Adds, updates or removes a drawing layer. A command layer submits primitives from its on_render; a native layer supplies a present callback for the host Present backend.
 
-Parameters: mod_id, a stable layer_id and a CrimsonDrawLayer with struct_size equal to sizeof(CrimsonDrawLayer), an embedded CrimsonOverlayLayer (fields, display_name, on_render, user_data, z_order, enabled), an optional present callback and an optional CrimsonCallbackLifetime. Use CRIMSON_OVERLAY_CONTENT for a new layer so player preferences survive; CRIMSON_OVERLAY_ORDER and CRIMSON_OVERLAY_ENABLED alone update one property; CRIMSON_OVERLAY_ALL sets everything. When fields contains CRIMSON_OVERLAY_CONTENT, supply exactly one of on_render and present. Without CONTENT, present and lifetime must both be absent, so a partial update cannot change the callback. A null config removes the layer.
+Parameters: mod_id, a stable layer_id and a CrimsonDrawLayer with struct_size equal to sizeof(CrimsonDrawLayer), an embedded CrimsonOverlayLayer (fields, display_name, on_render, user_data, z_order, enabled), an optional present callback and an optional CrimsonCallbackLifetime. Use CRIMSON_OVERLAY_CONTENT for a new layer so player preferences survive; CRIMSON_OVERLAY_ORDER and CRIMSON_OVERLAY_ENABLED alone update one property; CRIMSON_OVERLAY_ALL sets everything. Add CRIMSON_OVERLAY_PRE_FG alongside CRIMSON_OVERLAY_CONTENT to prefer rendering into the application frame before frame generation when active and compatible, with automatic fallback to the normal overlay pass on unsupported modes, mismatches or failures. Retry without CRIMSON_OVERLAY_PRE_FG if an older host returns 0. When fields contains CRIMSON_OVERLAY_CONTENT, supply on_render, present, or both. Without CONTENT, present and lifetime must both be absent, so a partial update cannot change the callback. A null config removes the layer.
 
 Returns: 1 when stored or removed, 0 for a null mod or ID, a short struct_size, neither callback with CONTENT, present or lifetime without CONTENT, or an unknown mod. Hosts without the slot leave layers unavailable, and the SDK falls back to the retired set_overlay_layer only for old sources.
 
@@ -2020,7 +2020,7 @@ Measure the host layout inside or outside a draw callback. Set just one text poi
 CrimsonTextMetrics metrics = {0};
 metrics.struct_size = sizeof(metrics);
 if (CRIMSON_API_HAS(*api, measure_text)) {
-    api->measure_text("Navigation active", NULL, NULL, 280.0f, 0.0f, &metrics);
+    api->measure_text("Demo active", NULL, NULL, 280.0f, 0.0f, &metrics);
 }
 ```
 
@@ -2225,7 +2225,7 @@ Example (C++):
 
 ```cpp
 const CrimsonToastHandle handle = mod.ShowToast("Settings saved");                 // SHORT
-const CrimsonToastHandle panel = mod.ShowToast("Route recalculated", "Routing", UINT32_MAX, 4000);
+const CrimsonToastHandle panel = mod.ShowToast("Demo triggered", "Demo", UINT32_MAX, 4000);
 ```
 
 See also: [Styles and timing](Toasts.md#styles--timing), [Operations and queue updates](Toasts.md#operations--queue-updates).
@@ -2446,9 +2446,9 @@ static CrimsonDialogHandle ShowTip(CrimsonModMenuApiV1* api, const uint8_t* rgba
     image.width = w; image.height = h; image.stride_bytes = w * 4;
     image.pixels_rgba8 = rgba; image.byte_count = (uint64_t)w * 4 * h;
     popup.struct_size = sizeof(popup);
-    popup.category = "Route planner";
-    popup.title = "Reading the map";
-    popup.message = "Blue lines mark the active route.";
+    popup.category = "Demo panel";
+    popup.title = "Reading the docs";
+    popup.message = "Colored shapes mark the demo area.";
     popup.image = &image;
     if (!CRIMSON_API_HAS(*api, show_knowledge_popup)) return 0;
     return api->show_knowledge_popup("example_mod", &popup);
@@ -2458,7 +2458,7 @@ static CrimsonDialogHandle ShowTip(CrimsonModMenuApiV1* api, const uint8_t* rgba
 Example (C++):
 
 ```cpp
-app.ShowKnowledgePopup("Route planner", "Reading the map", "Blue lines mark the active route.", &OnResult);
+app.ShowKnowledgePopup("Demo panel", "Reading the docs", "Colored shapes mark the demo area.", &OnResult);
 ```
 
 See also: [show_knowledge_popup](Dialogs.md#show_knowledge_popup), [Popup images](Dialogs.md#popup-images).
@@ -2710,19 +2710,19 @@ static int ListenItem(CrimsonModMenuApiV1* api, void* counter) {
     CrimsonHotkeyListener listener = {0};
     listener.struct_size = sizeof(listener);
     listener.tab_key = "tab_general";
-    listener.item_key = "General.RouteHotkey";
+    listener.item_key = "General.DemoHotkey";
     listener.on_triggered = &OnTriggered;
     listener.user_data = counter;
     listener.enabled = 1;
     if (!CRIMSON_API_HAS(*api, set_hotkey_listener)) return 0;
-    return api->set_hotkey_listener("example_mod", "route_keyboard", &listener);
+    return api->set_hotkey_listener("example_mod", "demo_keyboard", &listener);
 }
 ```
 
 Example (C++):
 
 ```cpp
-mod.ListenItemHotkey("route_keyboard", "tab_general", "General.RouteHotkey", &OnTriggered, &counter);
+mod.ListenItemHotkey("demo_keyboard", "tab_general", "General.DemoHotkey", &OnTriggered, &counter);
 mod.ListenHotkey("toggle_hud", "Keyboard:F6", &OnTriggered);
 mod.RemoveHotkeyListener("toggle_hud");   // same as SetHotkeyListener(id, nullptr)
 ```
@@ -2750,14 +2750,14 @@ Example (C):
 ```c
 static int PauseListener(CrimsonModMenuApiV1* api, int enabled) {
     if (!CRIMSON_API_HAS(*api, set_hotkey_enabled)) return 0;
-    return api->set_hotkey_enabled("example_mod", "route_keyboard", enabled);
+    return api->set_hotkey_enabled("example_mod", "demo_keyboard", enabled);
 }
 ```
 
 Example (C++):
 
 ```cpp
-mod.SetHotkeyEnabled("route_keyboard", false);
+mod.SetHotkeyEnabled("demo_keyboard", false);
 ```
 
 See also: [Lifetime and thread safety](Hotkeys.md#lifetime--thread-safety), [Detecting host input capture](Enabling-Mods.md#detecting-host-input-capture).
@@ -3455,10 +3455,10 @@ Example (C++):
 ```cpp
 CrimsonRttiVtableRequest request{};
 request.struct_size = sizeof(request);
-request.decorated_name = ".?AVCrimsonRoute@@";
+request.decorated_name = ".?AVCrimsonDemo@@";
 request.slot_target = &SomeKnownVirtual;
 CrimsonRttiVtableResult result{};
-if (client.ScanRttiVtable(request, result)) mod.InstallHook(result.slot_address, &Detour, &original, "route", 0, CRIMSON_HOOK_VTABLE_SLOT);
+if (client.ScanRttiVtable(request, result)) mod.InstallHook(result.slot_address, &Detour, &original, "demo", 0, CRIMSON_HOOK_VTABLE_SLOT);
 ```
 
 See also: [install_rtti_vtable_hook](#72-install_rtti_vtable_hook), [Abstract memory and signature scanner](Hooks-and-Scanning.md#abstract-memory--signature-scanner).
@@ -3795,11 +3795,11 @@ Ownership: the request structures are read during the call. The handle is caller
 Example (C):
 
 ```c
-static CrimsonHookHandle HookRouteSlot(CrimsonModMenuApiV1* api) {
+static CrimsonHookHandle HookDemoSlot(CrimsonModMenuApiV1* api) {
     CrimsonRttiVtableRequest rtti = {0};
     CrimsonHookRequest hook = {0};
     rtti.struct_size = sizeof(rtti);
-    rtti.decorated_name = ".?AVCrimsonRoute@@";
+    rtti.decorated_name = ".?AVCrimsonDemo@@";
     rtti.slot_index = 3;
     hook.struct_size = sizeof(hook);
     hook.detour = (void*)&Detour;
