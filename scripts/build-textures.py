@@ -22,7 +22,9 @@ ROOT = Path(__file__).resolve().parents[1]
 TEXTURE_DIR = ROOT / 'src' / 'resources' / 'textures'
 
 DEFAULT_GAME_ROOT = Path(r'C:/Program Files (x86)/Steam/steamapps/common/Crimson Desert')
-DEFAULT_CDKIT = Path(r'A:/Docs/WK/CDKit/build/release/bin/cdkit-cli.exe')
+# 基于仓库位置推导 cdkit-cli 的相对默认路径，避免硬编码本机用户目录。
+# Derive the default cdkit-cli path relative to the repository root to avoid hardcoding a user directory.
+DEFAULT_CDKIT = ROOT.parents[1] / 'WK' / 'CDKit' / 'build' / 'release' / 'bin' / 'cdkit-cli.exe'
 
 # 游戏内素材路径（cdkit 的虚拟路径）/ In-archive asset paths used by cdkit.
 SOURCES = {
@@ -181,7 +183,7 @@ def extract(sources, cdkit, game_root, workdir):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--game-root', default=str(DEFAULT_GAME_ROOT))
-    parser.add_argument('--cdkit', default=str(DEFAULT_CDKIT))
+    parser.add_argument('--cdkit', default=os.environ.get('CDKIT_CLI') or shutil.which('cdkit-cli') or str(DEFAULT_CDKIT))
     parser.add_argument('--quality', type=int, default=90)
     parser.add_argument('--workdir', default=str(ROOT / 'build' / 'tmp' / 'texture-source'))
     parser.add_argument('--check', action='store_true', help='只比对现有文件与重新生成的结果 / compare only')

@@ -149,9 +149,17 @@ int TestBackgroundFontPreview() {
     PREVIEW_CHECK(browser.fontPreview.task->Get());
     PREVIEW_CHECK(draw() && browser.fontPreview.bitmap);
     const auto* pixels = browser.fontPreview.task->Get();
-    size_t visible = 0;
-    for (size_t i = 3; i < pixels->pixels.size(); i += 4) if (pixels->pixels[i]) ++visible;
+    // [GameCSS] cdcommon_font.css:10 .font-text-main 的 1px 模糊在正文外产生低覆盖率的 #181818 边缘。
+    // [GameCSS] cdcommon_font.css:10 .font-text-main produces low-coverage #181818 edges outside the body with its 1px blur.
+    size_t visible = 0, faintShadow = 0;
+    for (size_t i = 3; i < pixels->pixels.size(); i += 4) {
+        const auto alpha = pixels->pixels[i];
+        if (!alpha) continue;
+        ++visible;
+        if (alpha < 10 && pixels->pixels[i - 1] == (24 * alpha + 127) / 255) ++faintShadow;
+    }
     PREVIEW_CHECK(visible > 100 && visible < pixels->pixels.size() / 4);
+    PREVIEW_CHECK(faintShadow > 0);
     PREVIEW_CHECK(Await([] { return !IsBackgroundLaneBusy(BackgroundLane::FontPreview); }));
     const auto previous = browser.fontPreview.task;
     surface.SetTransform(rendering::Matrix::Scale(.75f, .75f));

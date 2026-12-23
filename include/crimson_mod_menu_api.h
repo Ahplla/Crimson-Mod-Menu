@@ -932,8 +932,15 @@ typedef enum CrimsonOverlayFields {
     // The layer needs the host game frame: only the Present backend can supply it and DirectComposition refuses
     // the layer. The bit rides in the existing mask, so no struct member grows.
     CRIMSON_OVERLAY_GAME_FRAME = 8,
-    // 常规更新集合。游戏帧访问仍须独立声明。
-    // Ordinary update fields. Game frame access remains expressly opt-in.
+    // 图层偏好在帧生成之前绘制到应用边界交换链：帧生成开启且后端兼容时直接画进游戏帧，避免插帧导致与游戏小地图等脱节。
+    // 其他情况（未开启帧生成、DirectComposition、D3D11、设备或格式不匹配、提交失败）自动回退到常规叠加层路径。
+    // The layer prefers drawing into the application swap chain before frame generation: when frame generation is
+    // active and the backend is compatible, it renders straight into the game frame to avoid interpolation lag against
+    // the game minimap or HUD. All other cases (FG off, DirectComposition, D3D11, device, format or size mismatch,
+    // or submit failure) automatically fall back to the normal overlay path.
+    CRIMSON_OVERLAY_PRE_FG = 16,
+    // 常规更新集合。游戏帧访问与帧生成前绘制偏好仍须独立声明。
+    // Ordinary update fields. Game-frame access and pre-frame-generation preference remain expressly opt-in.
     CRIMSON_OVERLAY_ALL = 7
 } CrimsonOverlayFields;
 

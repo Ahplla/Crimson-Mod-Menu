@@ -171,26 +171,54 @@ void Overlay::WorkerLoop() {
     }
 
     ULONGLONG nextCompositionTick = GetTickCount64();
+    ULONGLONG nextMaintenance = 0;
+    // 合成节拍独立于低精度系统时钟，避免 16ms 超时被取整到两个时钟周期。旧系统沿用超时等待。
+    // Pace composition independently of coarse system ticks so a 16ms timeout cannot round to two ticks. Older systems retain timed waits.
+    HANDLE frameTimer = nullptr;
+    if (UsesComposition()) {
+        frameTimer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                                             TIMER_MODIFY_STATE | SYNCHRONIZE);
+        LARGE_INTEGER due{};
+        due.QuadPart = -1;
+        if (frameTimer && !SetWaitableTimer(frameTimer, &due, 16, nullptr, nullptr, FALSE)) {
+            CloseHandle(frameTimer);
+            frameTimer = nullptr;
+        }
+    }
     // 后台线程启动节拍：准备回调缺席告警以它为基准计算等待时间
     // Worker start tick: the missing prepare-callback warning measures its wait from here
     const ULONGLONG workerStartTick = GetTickCount64();
     for (;;) {
-        HANDLE waitHandles[3] = {m_stopEvent};
+        HANDLE waitHandles[4] = {m_stopEvent};
         DWORD handleCount = 1;
         const DWORD directoryIndex = dirWatch != INVALID_HANDLE_VALUE ? handleCount++ : MAXDWORD;
         if (directoryIndex != MAXDWORD) waitHandles[directoryIndex] = dirWatch;
         const HANDLE moduleEvent = hook::DxgiPresentHookEngine::Instance().ModuleNotificationEvent();
+        const DWORD moduleIndex = handleCount;
         if (moduleEvent) waitHandles[handleCount++] = moduleEvent;
-        const ULONGLONG now = GetTickCount64();
-        const DWORD frameWait = nextCompositionTick > now ? static_cast<DWORD>(nextCompositionTick - now) : 0;
+        const DWORD timerIndex = handleCount;
+        if (frameTimer) waitHandles[handleCount++] = frameTimer;
+        const ULONGLONG beforeWait = GetTickCount64();
+        const DWORD frameWait = nextCompositionTick > beforeWait ? static_cast<DWORD>(nextCompositionTick - beforeWait) : 0;
         const DWORD waitRes = UsesComposition()
-            ? DcompBackend::WaitForWorkerEvents(handleCount, waitHandles, frameWait)
+            ? DcompBackend::WaitForWorkerEvents(handleCount, waitHandles, frameTimer ? 250 : frameWait)
             : WaitForMultipleObjects(handleCount, waitHandles, FALSE, 250);
-        ModuleInventoryTick();
         if (waitRes == WAIT_OBJECT_0) {
             break;
         }
-        PollGameSession();
+        // 会话探测遍历游戏视图，模块检查会唤醒写线程。按 Present 后端的维护节拍运行，模块通知仍立即处理。
+        // Session probes scan game views and module checks wake the writer. Match Present maintenance cadence and handle module events immediately.
+        const ULONGLONG now = GetTickCount64();
+        const bool maintenance = !UsesComposition() || now >= nextMaintenance ||
+                                 (moduleEvent && waitRes == WAIT_OBJECT_0 + moduleIndex);
+        if (maintenance) {
+            nextMaintenance = now + 250;
+            ModuleInventoryTick();
+            PollGameSession();
+            hook::DxgiPresentHookEngine::Instance().PollLateLoadedStreamline();
+            hook::TickHookDiagnostics(BuildHookDiagnosticsContext(!UsesComposition()));
+            OverlayInput::Instance().PollLateLoadedInputHooks();
+        }
         if (dirWatch != INVALID_HANDLE_VALUE && waitRes == WAIT_OBJECT_0 + directoryIndex) {
             // 收到系统文件变更通知：重新解析 user_engine_option_save.xml 并重新武装监听句柄
             // OS file-change notification received: re-parse user_engine_option_save.xml and re-arm the watch handle
@@ -203,10 +231,6 @@ void Overlay::WorkerLoop() {
                 dirWatch = INVALID_HANDLE_VALUE;
             }
         }
-        hook::DxgiPresentHookEngine::Instance().PollLateLoadedStreamline();
-        // 状态变化时补一条 Hook 快照日志，覆盖交换链捕获与输入钩子的后加载
-        // Emit a hook snapshot log whenever state changes, covering swap-chain capture and late-loaded input hooks
-        hook::TickHookDiagnostics(BuildHookDiagnosticsContext(!UsesComposition()));
         // 每次会话只报一次：可绘制钩子已就绪但准备回调从未执行，说明我们的 Present 钩子没有进入调用链
         // Reported once per session: drawable hooks are ready yet the prepare callback never ran, so our Present
         // hook is absent from the call chain
@@ -227,18 +251,18 @@ void Overlay::WorkerLoop() {
         }
         if (UsesComposition()) {
             const ULONGLONG start = GetTickCount64();
-            if (start >= nextCompositionTick) {
+            if (frameTimer ? waitRes == WAIT_OBJECT_0 + timerIndex : start >= nextCompositionTick) {
                 nextCompositionTick = start + 16;
                 m_composition.Tick();
             }
         }
-        OverlayInput::Instance().PollLateLoadedInputHooks();
         HWND captured = UsesComposition() ? m_composition.GameWindow() : hook::DxgiPresentHookEngine::Instance().GetCapturedGameWindow();
         if (UsesComposition() || (captured && IsWindow(captured))) {
             m_gameWindow.store(captured, std::memory_order_release);
         }
     }
 
+    if (frameTimer) CloseHandle(frameTimer);
     if (UsesComposition()) m_composition.Release();
     if (dirWatch != INVALID_HANDLE_VALUE) {
         FindCloseChangeNotification(dirWatch);
@@ -434,7 +458,12 @@ bool Overlay::Start(HMODULE selfModule) {
         // The DirectWrite collection is gone from the loader, so the legacy collection slot stays null; mods take the family name and font bytes instead.
         oCtx.font_collection = nullptr;
         if (measureHost) QueryPerformanceCounter(&modStart);
-        ModRegistry::Instance().RenderOverlayLayers(oCtx, dc);
+        // 若本帧已在帧生成前完成直绘，此处跳过对应图层，避免重复绘制；未完成时自动绘制全部图层作为回退。
+        // Skip pre-FG layers when already drawn earlier this frame; otherwise render all layers as an automatic fallback.
+        const auto overlayPass = hook::DxgiPresentHookEngine::IsPreFgRenderedThisFrame()
+            ? ModRegistry::OverlayLayerPass::PostFgOnly
+            : ModRegistry::OverlayLayerPass::All;
+        ModRegistry::Instance().RenderOverlayLayers(oCtx, dc, overlayPass);
         if (measureHost) QueryPerformanceCounter(&modEnd);
 
         // 若菜单处于打开或关闭淡出状态，在最上层绘制模组菜单 UI
@@ -541,6 +570,33 @@ bool Overlay::Start(HMODULE selfModule) {
         return true;
     };
 
+    // 帧生成前直绘回调：仅在应用边界交换链上绘制声明了 CRIMSON_OVERLAY_PRE_FG 的图层，不清空游戏画面。
+    // Pre-FG render callback: draws only layers declaring CRIMSON_OVERLAY_PRE_FG onto the application swap chain without clearing the scene.
+    hook::PresentRenderCallback preFgRenderCb = [this](gfx::Surface* dc, float width, float height) -> bool {
+        if (!dc || m_stopping.load(std::memory_order_acquire)) return true;
+        if (!ModRegistry::Instance().HasEnabledPreFgOverlayLayers()) return true;
+        (void)FontLoader::Instance().IsReady();
+        dc->SetTransform(gfx::Matrix::Identity());
+        CrimsonOverlayRenderContext oCtx{};
+        oCtx.d2d1_render_target = nullptr;
+        oCtx.dwrite_factory = nullptr;
+        oCtx.width = width;
+        oCtx.height = height;
+        oCtx.menu_open = IsOpen() ? 1 : 0;
+        oCtx.hdr_mode = UsesComposition() ? 0 : hook::DxgiPresentHookEngine::Instance().GetColorMode();
+        oCtx.paper_white_nits = UsesComposition() ? 80.0f : hook::DxgiPresentHookEngine::Instance().GetPaperWhiteNits();
+        const std::string lang = I18nManager::Instance().GetActiveLanguage();
+        static thread_local std::wstring s_cachedPreFgFontFamily;
+        s_cachedPreFgFontFamily = FontLoader::Instance().ResolveFontFamilyForLanguage(lang);
+        oCtx.font_family_name = s_cachedPreFgFontFamily.c_str();
+        oCtx.font_collection = nullptr;
+        ModRegistry::Instance().RenderOverlayLayers(oCtx, dc, ModRegistry::OverlayLayerPass::PreFgOnly);
+        return true;
+    };
+    hook::PresentPreFgHasLayersCallback hasPreFgLayersCb = []() -> bool {
+        return ModRegistry::Instance().HasEnabledPreFgOverlayLayers();
+    };
+
     // 关闭请求回调：菜单淡出结束后彻底停止渲染
     // Close-request callback: runs once menu fade-out completes
     auto closeCb = [this]() {
@@ -554,7 +610,9 @@ bool Overlay::Start(HMODULE selfModule) {
     // Independent composition prefers the DXGI game window and can discover it on its own worker.
     if (!hook::DxgiPresentHookEngine::Instance().Start(selfModule, std::move(prepareCb), std::move(renderCb),
                                                         std::move(closeCb), UsesComposition(),
-                                                        config.isolate_direct_composition)) {
+                                                        config.isolate_direct_composition,
+                                                        std::move(preFgRenderCb),
+                                                        std::move(hasPreFgLayersCb))) {
         m_backend.store(CRIMSON_OVERLAY_BACKEND_UNKNOWN, std::memory_order_release);
         audio::Shutdown();
         return false;

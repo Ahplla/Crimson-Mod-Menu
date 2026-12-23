@@ -1,5 +1,5 @@
-// 示例导航模组 DLL：演示 6 个页签、500+ 填充设置项、全部控件类型与动态标题刷新的测试模组
-// Sample navigation mod DLL: demo mod exercising 6 tabs, 500+ filler settings, all control types and dynamic title updates
+// 示例演示模组 DLL：演示 6 个页签、500+ 填充设置项、全部控件类型与动态标题刷新的测试模组
+// Sample demo mod DLL: demo mod exercising 6 tabs, 500+ filler settings, all control types and dynamic title updates
 #include "crimson_mod_menu.hpp"
 
 
@@ -20,7 +20,7 @@ namespace {
 // 一次连接复用函数表，模组对象绑定 ID。
 // Connect once and reuse the table through a mod object with a bound ID.
 crimson::Client g_client;
-crimson::Mod g_mod(g_client, "sample_nav_mod");
+crimson::Mod g_mod(g_client, "sample_demo_mod");
 
 // 独立弹窗使用 v1 的句柄与单次结果回调，不复用按钮确认属性。
 // Standalone dialogs use v1 handles and one-shot result callbacks independently of button confirmation properties.
@@ -180,11 +180,11 @@ void ShowSampleDialog(bool hold) {
     g_dialog_demo.handle = g_mod.ShowDialog(options);
 }
 
-void SetRouteOverlayEnabled(bool enabled) {
+void SetDemoOverlayEnabled(bool enabled) {
     CrimsonOverlayLayer update{};
     update.fields = CRIMSON_OVERLAY_ENABLED;
     update.enabled = enabled;
-    g_mod.SetOverlay("sample_route_overlay", &update);
+    g_mod.SetOverlay("sample_demo_overlay", &update);
 }
 
 // 滤镜演示叠加层的图层 id 与开关状态（菜单里的 Toggle 绑定它，渲染回调读它）。
@@ -206,21 +206,21 @@ void SetFilterDemoOverlayEnabled(bool enabled) {
 
 // 模组示例状态（模拟各设置项的当前值）
 // Sample mod state (simulated current values of the settings)
-bool g_route_enabled = false;
-float g_route_opacity = 0.85f;
-int g_route_style = 1;
-struct RouteFontState {
+bool g_demo_enabled = false;
+float g_demo_opacity = 0.85f;
+int g_demo_style = 1;
+struct DemoFontState {
     std::string name = "Auto";
     std::wstring family;
 };
-std::mutex g_route_font_mutex;
-RouteFontState g_route_font;
-std::string g_saved_route_font;
+std::mutex g_demo_font_mutex;
+DemoFontState g_demo_font;
+std::string g_saved_demo_font;
 
 // 仅在设置变化时转换 UTF-8 字体名；快照使渲染与配置回调安全共享字体状态。
 // Convert UTF-8 font names only when settings change; snapshots safely share font state between rendering and config callbacks.
-void SetRouteFont(const char* name) {
-    RouteFontState next;
+void SetDemoFont(const char* name) {
+    DemoFontState next;
     if (name && *name) next.name = name;
     if (next.name != "Auto" && next.name != "Game") {
         const int length = static_cast<int>(next.name.size());
@@ -230,13 +230,13 @@ void SetRouteFont(const char* name) {
             MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, next.name.data(), length, next.family.data(), count);
         }
     }
-    std::lock_guard<std::mutex> lock(g_route_font_mutex);
-    g_route_font = std::move(next);
+    std::lock_guard<std::mutex> lock(g_demo_font_mutex);
+    g_demo_font = std::move(next);
 }
 
-RouteFontState GetRouteFont() {
-    std::lock_guard<std::mutex> lock(g_route_font_mutex);
-    return g_route_font;
+DemoFontState GetDemoFont() {
+    std::lock_guard<std::mutex> lock(g_demo_font_mutex);
+    return g_demo_font;
 }
 
 int g_preset_mode = 0;
@@ -248,7 +248,7 @@ std::string g_time = "11:30:00";
 // 手柄 LT + RT 组合键示例，使用可读的逗号分隔名称。
 // Gamepad LT + RT combo example using readable comma-separated names.
 std::string g_hotkey = "LeftTrigger,RightTrigger";
-std::string g_route_hotkey = "F2"; // 默认 F2（虚拟键码 113 = VK_F2）
+std::string g_demo_hotkey = "F2"; // 默认 F2（虚拟键码 113 = VK_F2）
 // default F2 (virtual-key code 113 = VK_F2)
 std::string g_toast_hotkey = "F9"; // 默认 F9，用于依次演示三种 Toast 外观
 // default F9, cycles the three Toast appearances
@@ -259,15 +259,15 @@ std::string g_open_file_path;
 std::string g_export_folder_path;
 std::string g_save_preset_path;
 
-// 各类回调计数器与路线颜色，供导出函数读取
-// Callback counters and route color, exposed via the exported functions
+// 各类回调计数器与演示颜色，供导出函数读取
+// Callback counters and demo color, exposed via the exported functions
 int g_reset_clicked_count = 0;
 int g_save_called_count = 0;
 int g_button_handler_count = 0;
 int g_activated_handler_count = 0;
 int g_dynamic_click_count = 0;
 int g_transform_click_count = 0;
-CrimsonColorRGBA g_route_color = { 255, 210, 146, 255 };
+CrimsonColorRGBA g_demo_color = { 255, 210, 146, 255 };
 
 // 新生命周期回调计数器（全量保存快照、自绘行、第三层自绘页面与叠加层）
 // New lifecycle callback counters (bulk config save, custom row, 3rd page & overlay)
@@ -354,10 +354,10 @@ bool IsZhCn(const char* lang) {
 int SampleGetModInfo(const char* lang_code, CrimsonModInfo* out_info, void*) {
     if (!out_info) return 0;
     if (IsZhCn(lang_code)) {
-        out_info->mod_name = "示例导航模组";
+        out_info->mod_name = "示例演示模组";
         out_info->mod_description = "演示按需懒加载、6页签 500+ 设置项、全控件类型与动态选项标题的模组示例。";
     } else {
-        out_info->mod_name = "Sample Navigation Mod";
+        out_info->mod_name = "Sample Demo Mod";
         out_info->mod_description = "Demonstrates lazy-loaded 6 tabs, 500+ settings, all control types, and dynamic titles.";
     }
     return 1;
@@ -372,10 +372,10 @@ int SampleGetHomepage(const char* lang_code, CrimsonModHomepage* out_hp, void*) 
     out_hp->url = "https://example.com/";
     if (IsZhCn(lang_code)) {
         out_hp->title = "主页";
-        out_hp->summary = "欢迎使用示例导航模组 v1.0.0。\n\n本模组包含 6 个页签与 500+ 填充设置项，覆盖全部原生控件类型与动态标题更新。";
+        out_hp->summary = "欢迎使用示例演示模组 v1.0.0。\n\n本模组包含 6 个页签与 500+ 填充设置项，覆盖全部原生控件类型与动态标题更新。";
     } else {
         out_hp->title = "Home";
-        out_hp->summary = "Welcome to Sample Navigation Mod v1.0.0.\n\nIncludes 6 tabs and 500+ filler settings covering all control types and dynamic titles.";
+        out_hp->summary = "Welcome to Sample Demo Mod v1.0.0.\n\nIncludes 6 tabs and 500+ filler settings covering all control types and dynamic titles.";
     }
     return 1;
 }
@@ -391,14 +391,14 @@ int SampleGetTabs(const char* lang_code, CrimsonModTabList* out_tabs, void*) {
         s_tabs[0] = { "tab_general",    "常规" };
         s_tabs[1] = { "tab_visuals",    "视觉效果" };
         s_tabs[2] = { "tab_gameplay",   "玩法与战斗" };
-        s_tabs[3] = { "tab_world",      "世界与导航" };
+        s_tabs[3] = { "tab_misc",       "杂项与工具" };
         s_tabs[4] = { "tab_audio_perf", "音频与性能" };
         s_tabs[5] = { "tab_about",      "关于与许可证" };
     } else {
         s_tabs[0] = { "tab_general",    "General" };
         s_tabs[1] = { "tab_visuals",    "Visuals" };
         s_tabs[2] = { "tab_gameplay",   "Gameplay" };
-        s_tabs[3] = { "tab_world",      "World & Nav" };
+        s_tabs[3] = { "tab_misc",       "Misc & Tools" };
         s_tabs[4] = { "tab_audio_perf", "Audio & Perf" };
         s_tabs[5] = { "tab_about",      "About" };
     }
@@ -546,7 +546,7 @@ int SampleGetTabContent(const char* tab_key, const char* lang_code, CrimsonModTa
     if (!tab_key || !out_content) return 0;
     const bool zh = IsZhCn(lang_code);
 
-    static const char* kRouteStyles[] = { "Classic Gold", "Crimson Red", "Azure Blue" };
+    static const char* kDemoStyles[] = { "Classic Gold", "Crimson Red", "Azure Blue" };
     static const char* kPresetModes[] = { "Balanced", "Performance", "Minimal" };
     // thread_local 工作缓冲：每次调用清空重建，返回给宿主的指针在本线程内有效
     // thread_local work buffers: cleared and rebuilt per call; pointers handed to the host stay valid on this thread
@@ -567,9 +567,9 @@ int SampleGetTabContent(const char* tab_key, const char* lang_code, CrimsonModTa
     // 常规页签：覆盖全部原生控件类型
     // General tab: covers every native control type
     if (std::strcmp(tab_key, "tab_general") == 0) {
-        auto it0 = crimson::Toggle("General.Enabled", zh ? "启用路线覆盖层" : "Enable Route Overlay", false,
-                                   zh ? "在小地图与世界地图上显示导航指引。" : "Shows navigation guidance on the minimap and world map.");
-        it0.current_value = crimson::Value(g_route_enabled);
+        auto it0 = crimson::Toggle("General.Enabled", zh ? "启用演示覆盖层" : "Enable Demo Overlay", false,
+                                   zh ? "在游戏画面上显示演示信息面板。" : "Shows a demo info panel on the game screen.");
+        it0.current_value = crimson::Value(g_demo_enabled);
         s_items.push_back(it0);
 
         s_items.push_back(crimson::Button("General.ResetAll", zh ? "恢复默认" : "Reset Defaults", "Reset",
@@ -613,9 +613,9 @@ int SampleGetTabContent(const char* tab_key, const char* lang_code, CrimsonModTa
         it8.current_value = crimson::Value(g_hotkey.c_str());
         s_items.push_back(it8);
 
-        auto it8k = crimson::Keybind("General.RouteHotkey", zh ? "切换覆盖层快捷键 (键盘)" : "Toggle Overlay Keyboard Hotkey", "F2",
+        auto it8k = crimson::Keybind("General.DemoHotkey", zh ? "切换覆盖层快捷键 (键盘)" : "Toggle Overlay Keyboard Hotkey", "F2",
                                      zh ? "默认 F2，控制测试模组叠加层的显示与隐藏。" : "Default F2, toggles test mod overlay visibility.");
-        it8k.current_value = crimson::Value(g_route_hotkey.c_str());
+        it8k.current_value = crimson::Value(g_demo_hotkey.c_str());
         s_items.push_back(it8k);
 
         auto it8t = crimson::Keybind("General.ToastDemo", zh ? "触发 Toast 通知 (键盘)" : "Trigger Toast (Keyboard)", "F9",
@@ -631,8 +631,8 @@ int SampleGetTabContent(const char* tab_key, const char* lang_code, CrimsonModTa
         // 动态标题示例项
         // dynamic title demo item
         const std::string dynTitle = zh
-            ? ("动态状态标题 [覆盖层: " + std::string(g_route_enabled ? "开启" : "关闭") + " | 计数: " + std::to_string(g_dynamic_click_count) + "]")
-            : ("Dynamic Status Title [Overlay: " + std::string(g_route_enabled ? "ON" : "OFF") + " | Hits: " + std::to_string(g_dynamic_click_count) + "]");
+            ? ("动态状态标题 [覆盖层: " + std::string(g_demo_enabled ? "开启" : "关闭") + " | 计数: " + std::to_string(g_dynamic_click_count) + "]")
+            : ("Dynamic Status Title [Overlay: " + std::string(g_demo_enabled ? "ON" : "OFF") + " | Hits: " + std::to_string(g_dynamic_click_count) + "]");
         s_items.push_back(crimson::Button(
             "General.DynamicTitle",
             intern(dynTitle),
@@ -901,30 +901,30 @@ int SampleGetTabContent(const char* tab_key, const char* lang_code, CrimsonModTa
     // 视觉页签：透明度、颜色主题、自定义颜色与叠加层字体
     // Visuals tab: opacity, color theme, custom color and overlay font
     } else if (std::strcmp(tab_key, "tab_visuals") == 0) {
-        auto v0 = crimson::Slider("Visuals.Opacity", zh ? "路线透明度" : "Line Opacity", 0.85f, 0.1f, 1.0f, 0.05f, "%.2f",
-                                  zh ? "调整导航线的透明度 (0.1 - 1.0)。" : "Adjusts transparency of the rendered route line (0.1 - 1.0).");
-        v0.current_value = crimson::Value(g_route_opacity);
+        auto v0 = crimson::Slider("Visuals.Opacity", zh ? "覆盖层透明度" : "Overlay Opacity", 0.85f, 0.1f, 1.0f, 0.05f, "%.2f",
+                                  zh ? "调整演示覆盖层的透明度 (0.1 - 1.0)。" : "Adjusts transparency of the demo overlay (0.1 - 1.0).");
+        v0.current_value = crimson::Value(g_demo_opacity);
         s_items.push_back(v0);
 
-        auto v1 = crimson::Dropdown("Visuals.Style", zh ? "颜色主题" : "Color Theme", 1, kRouteStyles,
-                                    zh ? "选择导航标记的主色调预设。" : "Selects the primary color preset for navigation markers.");
-        v1.current_value = crimson::Value(g_route_style);
+        auto v1 = crimson::Dropdown("Visuals.Style", zh ? "颜色主题" : "Color Theme", 1, kDemoStyles,
+                                    zh ? "选择演示面板的主色调预设。" : "Selects the primary color preset for demo panels.");
+        v1.current_value = crimson::Value(g_demo_style);
         s_items.push_back(v1);
 
-        auto v2 = crimson::Color("Visuals.Color", zh ? "路线颜色" : "Route Color", { 255, 210, 146, 255 },
+        auto v2 = crimson::Color("Visuals.Color", zh ? "强调颜色" : "Accent Color", { 255, 210, 146, 255 },
                                  zh ? "展开可调节 RGBA 通道与十六进制颜色。" : "Expands to RGBA sliders and native Hex input.");
-        v2.current_value = crimson::Value(g_route_color);
+        v2.current_value = crimson::Value(g_demo_color);
         s_items.push_back(v2);
 
         // [GameHTML] settingsview.html:275-297 SettingButton：字体选择使用宿主提供的独立设置行与全屏选择页。
         // [GameHTML] settingsview.html:275-297 SettingButton: font selection uses the host's separate setting row and full-screen picker.
         static const char* kFontOptions[] = { "Game" };
         auto font = crimson::Item(CRIMSON_CONTROL_FONT, "Visuals.Font", zh ? "叠加层字体" : "Overlay Font", crimson::Value("Auto"));
-        font.description = zh ? "选择游戏字体或系统字体，立即应用于路线叠加层。" : "Choose the game font or a system font for the route overlay.";
+        font.description = zh ? "选择游戏字体或系统字体，立即应用于演示覆盖层。" : "Choose the game font or a system font for the demo overlay.";
         font.constraints.options = kFontOptions;
         font.constraints.option_count = 1;
         font.constraints.max_length = 256;
-        font.current_value = crimson::Value(intern(GetRouteFont().name));
+        font.current_value = crimson::Value(intern(GetDemoFont().name));
         s_items.push_back(font);
 
         // 滤镜演示叠加层开关：叠加层在注册线程中注册，这里只负责同步启用状态。
@@ -946,12 +946,12 @@ int SampleGetTabContent(const char* tab_key, const char* lang_code, CrimsonModTa
         AppendFillerItems(s_items, s_pool, "Gameplay.Filler", "战斗与操作项", "Gameplay Option", 105, zh);
         s_sections.push_back({ "sec_gp_a", zh ? "战斗辅助 (1-55)" : "Combat Assist (1-55)", s_items.data(), 55 });
         s_sections.push_back({ "sec_gp_b", zh ? "探索与交互 (56-105)" : "Exploration & Interaction (56-105)", s_items.data() + 55, 50 });
-    // 世界与导航页签：纯填充项
-    // World and navigation tab: filler items only
-    } else if (std::strcmp(tab_key, "tab_world") == 0) {
-        AppendFillerItems(s_items, s_pool, "World.Filler", "地图与导航项", "World & Nav Option", 105, zh);
-        s_sections.push_back({ "sec_world_a", zh ? "世界地图标记 (1-55)" : "World Map Markers (1-55)", s_items.data(), 55 });
-        s_sections.push_back({ "sec_world_b", zh ? "路径规划参数 (56-105)" : "Pathfinding Params (56-105)", s_items.data() + 55, 50 });
+    // 杂项与工具页签：纯填充项
+    // Misc and tools tab: filler items only
+    } else if (std::strcmp(tab_key, "tab_misc") == 0) {
+        AppendFillerItems(s_items, s_pool, "Misc.Filler", "杂项与工具项", "Misc & Tools Option", 105, zh);
+        s_sections.push_back({ "sec_misc_a", zh ? "实用工具 (1-55)" : "Utilities (1-55)", s_items.data(), 55 });
+        s_sections.push_back({ "sec_misc_b", zh ? "其他选项 (56-105)" : "Other Options (56-105)", s_items.data() + 55, 50 });
     // 音频与性能页签：纯填充项
     // Audio and performance tab: filler items only
     } else if (std::strcmp(tab_key, "tab_audio_perf") == 0) {
@@ -962,8 +962,8 @@ int SampleGetTabContent(const char* tab_key, const char* lang_code, CrimsonModTa
     // About tab: long-text license plus diagnostic filler items
     } else if (std::strcmp(tab_key, "tab_about") == 0) {
         s_items.push_back(crimson::LongText("About.License", zh ? "MIT 许可证与压力测试说明" : "MIT License & Stress Test Info",
-                                            zh ? "示例导航模组 v1.0.0\n本模组共注册 6 个页签、超过 500 个设置项，覆盖全部原生控件与动态标题刷新。"
-                                               : "Sample Navigation Mod v1.0.0\nRegisters 6 tabs and 500+ settings covering all controls and dynamic title updates."));
+                                            zh ? "示例演示模组 v1.0.0\n本模组共注册 6 个页签、超过 500 个设置项，覆盖全部原生控件与动态标题刷新。"
+                                               : "Sample Demo Mod v1.0.0\nRegisters 6 tabs and 500+ settings covering all controls and dynamic title updates."));
         AppendFillerItems(s_items, s_pool, "About.Filler", "诊断与统计项", "Diagnostic Item", 20, zh);
         s_sections.push_back({ "sec_about", zh ? "关于" : "About", s_items.data(), 1 });
         s_sections.push_back({ "sec_about_diag", zh ? "扩展信息" : "Extended Info", s_items.data() + 1, 20 });
@@ -980,7 +980,7 @@ int SampleGetTabContent(const char* tab_key, const char* lang_code, CrimsonModTa
 // 通过宿主 API 实时刷新动态标题项
 // Refresh the dynamic title item live via the host API
 void UpdateDynamicTitle() {
-    const std::string title = "Dynamic Status Title [Overlay: " + std::string(g_route_enabled ? "ON" : "OFF") +
+    const std::string title = "Dynamic Status Title [Overlay: " + std::string(g_demo_enabled ? "ON" : "OFF") +
                               " | Hits: " + std::to_string(g_dynamic_click_count) + "]";
     auto btn = crimson::Button("General.DynamicTitle", title.c_str(), "Refresh", "Dynamic title button");
     g_mod.UpdateItem("tab_general", btn);
@@ -991,8 +991,8 @@ void UpdateDynamicTitle() {
 void SampleOnSettingChanged(const char*, const char* key, const CrimsonSettingValue* new_value, void*) {
     if (!key || !new_value) return;
     if (std::strcmp(key, "General.Enabled") == 0 && new_value->type == CRIMSON_VALUE_BOOL) {
-        g_route_enabled = (new_value->bool_val != 0);
-        SetRouteOverlayEnabled(g_route_enabled);
+        g_demo_enabled = (new_value->bool_val != 0);
+        SetDemoOverlayEnabled(g_demo_enabled);
         UpdateDynamicTitle();
     } else if (std::strcmp(key, "General.Scale") == 0 && new_value->type == CRIMSON_VALUE_INT) {
         g_scale_num = new_value->int_val;
@@ -1008,8 +1008,8 @@ void SampleOnSettingChanged(const char*, const char* key, const CrimsonSettingVa
         g_time = new_value->str_val ? new_value->str_val : "";
     } else if (std::strcmp(key, "General.Hotkey") == 0 && new_value->type == CRIMSON_VALUE_STRING) {
         g_hotkey = new_value->str_val ? new_value->str_val : "";
-    } else if (std::strcmp(key, "General.RouteHotkey") == 0 && new_value->type == CRIMSON_VALUE_STRING) {
-        g_route_hotkey = new_value->str_val ? new_value->str_val : "";
+    } else if (std::strcmp(key, "General.DemoHotkey") == 0 && new_value->type == CRIMSON_VALUE_STRING) {
+        g_demo_hotkey = new_value->str_val ? new_value->str_val : "";
     } else if (std::strcmp(key, "General.ToastDemo") == 0 && new_value->type == CRIMSON_VALUE_STRING) {
         g_toast_hotkey = new_value->str_val ? new_value->str_val : "";
     } else if (std::strcmp(key, "General.MultiFlags") == 0 && new_value->type == CRIMSON_VALUE_INT) {
@@ -1025,13 +1025,13 @@ void SampleOnSettingChanged(const char*, const char* key, const CrimsonSettingVa
     } else if (std::strcmp(key, "General.EmptyAction") == 0) {
         ++g_button_handler_count;
     } else if (std::strcmp(key, "Visuals.Opacity") == 0 && new_value->type == CRIMSON_VALUE_FLOAT) {
-        g_route_opacity = new_value->float_val;
+        g_demo_opacity = new_value->float_val;
     } else if (std::strcmp(key, "Visuals.Style") == 0 && new_value->type == CRIMSON_VALUE_INT) {
-        g_route_style = new_value->int_val;
+        g_demo_style = new_value->int_val;
     } else if (std::strcmp(key, "Visuals.Color") == 0 && new_value->type == CRIMSON_VALUE_COLOR) {
-        g_route_color = new_value->color_val;
+        g_demo_color = new_value->color_val;
     } else if (std::strcmp(key, "Visuals.Font") == 0 && new_value->type == CRIMSON_VALUE_STRING) {
-        SetRouteFont(new_value->str_val);
+        SetDemoFont(new_value->str_val);
     } else if (std::strcmp(key, "Visuals.FilterDemo") == 0 && new_value->type == CRIMSON_VALUE_BOOL) {
         g_filter_demo_enabled = (new_value->bool_val != 0);
         SetFilterDemoOverlayEnabled(g_filter_demo_enabled);
@@ -1675,7 +1675,7 @@ int SampleCustomRowInput(const char*, const char*, const CrimsonCustomInputEvent
 // Game screen overlay render callback: demonstrates SDK commands primitive drawing, game font text and HDR color mode adaptation
 void SampleOverlayRender(const char*, const CrimsonOverlayRenderContext* ctx, void*) {
     ++g_overlay_render_count;
-    if (!ctx || !g_route_enabled) return;
+    if (!ctx || !g_demo_enabled) return;
     // [GameCSS] itemlist.css:40 .list-item-hover-bg 沿用示例图层的底色和边框。
     // [GameCSS] itemlist.css:40 .list-item-hover-bg retains the sample layer backdrop and border.
     static thread_local crimson::DrawList card;
@@ -1701,8 +1701,8 @@ void SampleOverlayRender(const char*, const CrimsonOverlayRenderContext* ctx, vo
     }
     // [GameCSS] cdcommon_font.css:19 .font-text-sub-white 使用宿主的游戏字体选择。仅显式选择系统字体时设置字体族。
     // [GameCSS] cdcommon_font.css:19 .font-text-sub-white follows the host game font policy. Supply a family only for an explicit system choice.
-    const auto routeFont = GetRouteFont();
-    const wchar_t* font = routeFont.family.empty() ? nullptr : routeFont.family.c_str();
+    const auto demoFont = GetDemoFont();
+    const wchar_t* font = demoFont.family.empty() ? nullptr : demoFont.family.c_str();
     const CrimsonColorRGBA gold{237, 201, 125, 255}, white{242, 242, 242, 255};
     const CrimsonColorRGBA green{115, 217, 115, 255}, grey{180, 180, 180, 255};
     const CrimsonDrawTextParams heading{sizeof(CrimsonDrawTextParams), 18.f, &gold, 1, 0, 1, font};
@@ -1714,11 +1714,11 @@ void SampleOverlayRender(const char*, const CrimsonOverlayRenderContext* ctx, vo
     if (ctx->hdr_mode == 1) hdrDesc = "Color space HDR scRGB";
     else if (ctx->hdr_mode == 2) hdrDesc = "Color space HDR10 PQ";
     char nits[64]{};
-    std::snprintf(nits, sizeof(nits), "Paper white %.0f nits & Style %d", ctx->paper_white_nits, g_route_style);
-    const std::string fontLabel = routeFont.family.empty()
-        ? "Font follows the game language" : "Font " + routeFont.name;
+    std::snprintf(nits, sizeof(nits), "Paper white %.0f nits & Style %d", ctx->paper_white_nits, g_demo_style);
+    const std::string fontLabel = demoFont.family.empty()
+        ? "Font follows the game language" : "Font " + demoFont.name;
 
-    card.Text({65,60}, {425,86}, "Route overlay active", &heading);
+    card.Text({65,60}, {425,86}, "Demo overlay active", &heading);
     card.Text({65,92}, {425,114}, hdrDesc, &mode);
     card.Text({65,120}, {425,142}, nits, &whitePoint);
     card.Text({65,148}, {425,168}, fontLabel.c_str(), &fontName);
@@ -2318,8 +2318,8 @@ void SampleRegisteredActivatedCb(const char*, const char*, const char*, void*) {
 // Exported callback: restore defaults (null tab_key means all tabs)
 void SampleResetDefaults(const char* tab_key, void*) {
     if (!tab_key || std::strcmp(tab_key, "tab_general") == 0) {
-        g_route_enabled = false;
-        SetRouteOverlayEnabled(false);
+        g_demo_enabled = false;
+        SetDemoOverlayEnabled(false);
         g_scale_num = 100;
         g_preset_mode = 0;
         g_label = "Crimson";
@@ -2327,7 +2327,7 @@ void SampleResetDefaults(const char* tab_key, void*) {
         g_date = "2026-11-21";
         g_time = "11:30:00";
         g_hotkey = "LeftTrigger,RightTrigger";
-        g_route_hotkey = "F2";
+        g_demo_hotkey = "F2";
         g_toast_hotkey = "F9";
         g_multi_flags = 5;
         g_spawn_range = "15,65";
@@ -2336,10 +2336,10 @@ void SampleResetDefaults(const char* tab_key, void*) {
         g_save_preset_path.clear();
     }
     if (!tab_key || std::strcmp(tab_key, "tab_visuals") == 0) {
-        g_route_opacity = 0.85f;
-        g_route_style = 1;
-        g_route_color = { 255, 210, 146, 255 };
-        SetRouteFont("Auto");
+        g_demo_opacity = 0.85f;
+        g_demo_style = 1;
+        g_demo_color = { 255, 210, 146, 255 };
+        SetDemoFont("Auto");
     }
 }
 
@@ -2351,8 +2351,8 @@ void SampleOnSaveConfig(const CrimsonModConfigEntry* entries, std::uint32_t coun
     for (uint32_t i = 0; entries && i < count; ++i) {
         const auto& entry = entries[i];
         if (entry.item_key && std::strcmp(entry.item_key, "Visuals.Font") == 0 && entry.value.type == CRIMSON_VALUE_STRING) {
-            std::lock_guard<std::mutex> lock(g_route_font_mutex);
-            g_saved_route_font = entry.value.str_val ? entry.value.str_val : "";
+            std::lock_guard<std::mutex> lock(g_demo_font_mutex);
+            g_saved_demo_font = entry.value.str_val ? entry.value.str_val : "";
         }
     }
 }
@@ -2365,8 +2365,8 @@ HANDLE g_reg_thread = nullptr;
 // 宿主在渲染线程触发快捷键，无需后台轮询；回调只更新模组状态。
 // The host triggers shortcuts on the render thread without background polling; the callback only updates mod state.
 void SampleHotkeyTriggered(const CrimsonHotkeyEvent*, void*) {
-    g_route_enabled = !g_route_enabled;
-    SetRouteOverlayEnabled(g_route_enabled);
+    g_demo_enabled = !g_demo_enabled;
+    SetDemoOverlayEnabled(g_demo_enabled);
     UpdateDynamicTitle();
 }
 
@@ -2403,7 +2403,7 @@ DWORD WINAPI RegisterWorker(void*) {
     CrimsonModRegistration reg{};
     // 当前 SDK 的 Mod::Register 自动填写 ABI 版本、结构大小与构造时绑定的模组 ID。
     // The current SDK's Mod::Register supplies the ABI version, structure size and ID bound at construction.
-    reg.fallback_name = "Sample Navigation Mod";
+    reg.fallback_name = "Sample Demo Mod";
     reg.mod_version = "1.0.0";
     reg.mod_author = "dofo7777, Daebak, Ahplla, Ratrider";
     reg.has_homepage = 1;
@@ -2433,7 +2433,7 @@ DWORD WINAPI RegisterWorker(void*) {
             // Example: accept function keys for the shortcut but reserve menu-toggle F5; the host copies local lists.
             const uint32_t reservedKeys[]={VK_F5};
             CrimsonBindingFilter filter{sizeof(CrimsonBindingFilter),CRIMSON_BIND_FUNCTION,nullptr,0,reservedKeys,1};
-            g_mod.SetBindingFilter("","General.RouteHotkey",&filter);
+            g_mod.SetBindingFilter("","General.DemoHotkey",&filter);
             CrimsonItemCallbacks buttonCallbacks{&SampleRegisteredButtonCb, nullptr, nullptr, nullptr};
             g_mod.SetItemCallbacks("General.ResetAll", &buttonCallbacks);
             CrimsonItemCallbacks activationCallbacks{nullptr, nullptr, &SampleRegisteredActivatedCb, nullptr};
@@ -2468,8 +2468,8 @@ DWORD WINAPI RegisterWorker(void*) {
                 demoChart.flags = CRIMSON_CHART_FIXED_Y_MIN;
                 g_mod.SetItemChart("tab_general", "General.PerfChart", &demoChart);
             }
-            CrimsonOverlayLayer layer{CRIMSON_OVERLAY_ALL, "Route Overlay", &SampleOverlayRender, nullptr, 10, g_route_enabled};
-            g_mod.SetOverlay("sample_route_overlay", &layer);
+            CrimsonOverlayLayer layer{CRIMSON_OVERLAY_ALL, "Demo Overlay", &SampleOverlayRender, nullptr, 10, g_demo_enabled};
+            g_mod.SetOverlay("sample_demo_overlay", &layer);
             // 滤镜演示叠加层：内容全部绘制在模组自己的叠加层上，不改动宿主菜单自身外观；
             // 模组注销时宿主自动移除该层，无需显式移除。初始启用状态与 g_filter_demo_enabled 保持一致。
             // Filter demo overlay: everything draws on the mod's own layer and the host menu's own
@@ -2485,15 +2485,15 @@ DWORD WINAPI RegisterWorker(void*) {
             g_mod.LogInfo("Sample mod registered with host persistence and managed logging", "lifecycle");
 
             // Item listeners follow current values automatically without mod polling or registration after rebinding.
-            if (!g_mod.ListenItemHotkey("route_keyboard", "tab_general", "General.RouteHotkey", &SampleHotkeyTriggered) ||
-                !g_mod.ListenItemHotkey("route_gamepad", "tab_general", "General.Hotkey", &SampleHotkeyTriggered) ||
+            if (!g_mod.ListenItemHotkey("demo_keyboard", "tab_general", "General.DemoHotkey", &SampleHotkeyTriggered) ||
+                !g_mod.ListenItemHotkey("demo_gamepad", "tab_general", "General.Hotkey", &SampleHotkeyTriggered) ||
                 !g_mod.ListenItemHotkey("toast_demo", "tab_general", "General.ToastDemo", &SampleToastTriggered)) {
                 g_mod.LogError("Failed to register sample mod hotkey listeners", "lifecycle");
                 g_mod.Unregister();
                 return 0;
             }
-            // 初始与 g_route_enabled=false 保持一致，避免空闲时常驻合成叠加层
-            // Match initial g_route_enabled=false so the overlay layer does not composite while disabled
+            // 初始与 g_demo_enabled=false 保持一致，避免空闲时常驻合成叠加层
+            // Match initial g_demo_enabled=false so the overlay layer does not composite while disabled
             registered = true;
             break;
         }
@@ -2533,17 +2533,17 @@ __declspec(dllexport) int SampleMod_Shutdown() {
 // Exported for the test harness: retrieve the last saved font as a string copy owned by the calling thread.
 __declspec(dllexport) const char* SampleMod_GetSavedFont() {
     static thread_local std::string saved;
-    std::lock_guard<std::mutex> lock(g_route_font_mutex);
-    saved = g_saved_route_font;
+    std::lock_guard<std::mutex> lock(g_demo_font_mutex);
+    saved = g_saved_demo_font;
     return saved.c_str();
 }
 
 // 导出给测试进程：读取模组内部状态，返回值为保存回调触发次数
 // Exported for the test harness: read internal mod state; the return value is the save-callback count
 __declspec(dllexport) int SampleMod_GetLastState(bool* out_enabled, float* out_opacity, int* out_style, int* out_reset_count) {
-    if (out_enabled) *out_enabled = g_route_enabled;
-    if (out_opacity) *out_opacity = g_route_opacity;
-    if (out_style) *out_style = g_route_style;
+    if (out_enabled) *out_enabled = g_demo_enabled;
+    if (out_opacity) *out_opacity = g_demo_opacity;
+    if (out_style) *out_style = g_demo_style;
     if (out_reset_count) *out_reset_count = g_reset_clicked_count;
     return g_save_called_count;
 }

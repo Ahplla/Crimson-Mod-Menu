@@ -203,8 +203,8 @@ int TestModDiscoveryUiAndCallbacks() {
     registry.EnsureModListInfoLoaded("zho-cn");
     auto mods = registry.GetModsSnapshot();
     CMM_EXPECT(mods.size() == 1);
-    CMM_EXPECT(mods[0].mod_id == "sample_nav_mod");
-    CMM_EXPECT(mods[0].mod_name == "示例导航模组");
+    CMM_EXPECT(mods[0].mod_id == "sample_demo_mod");
+    CMM_EXPECT(mods[0].mod_name == "示例演示模组");
     CMM_EXPECT(!mods[0].tabs_loaded); // 未打开前不预先载入 tab 内容
     // Tab contents are not preloaded before the mod is opened
 
@@ -237,7 +237,7 @@ int TestModDiscoveryUiAndCallbacks() {
     CMM_EXPECT(i18n.GetText("cmm_tab_mod_menu") == "Mod Menu");
     registry.EnsureModListInfoLoaded("eng");
     mods = registry.GetModsSnapshot();
-    CMM_EXPECT(mods[0].mod_name == "Sample Navigation Mod");
+    CMM_EXPECT(mods[0].mod_name == "Sample Demo Mod");
 
     for (const char* code : {"zho-tw", "kor", "jpn", "ger", "fre", "spa-es", "spa-mx", "por-br", "rus", "ita", "pol", "tur", "ara"}) {
         i18n.SetActiveLanguage(code);
@@ -268,10 +268,10 @@ int TestModDiscoveryUiAndCallbacks() {
     updateTitleItem.control_type = CRIMSON_CONTROL_TOGGLE;
     updateTitleItem.current_value.type = CRIMSON_VALUE_BOOL;
     updateTitleItem.current_value.bool_val = 0;
-    CMM_EXPECT(registry.UpdateItem("sample_nav_mod", "tab_general", "General.Enabled", updateTitleItem));
+    CMM_EXPECT(registry.UpdateItem("sample_demo_mod", "tab_general", "General.Enabled", updateTitleItem));
     mods = registry.GetModsSnapshot();
     CMM_EXPECT(mods[0].tabs[1].sections[0].items[0].title == "Dynamic Title");
-    CMM_EXPECT(registry.RefreshTab("sample_nav_mod", "tab_general"));
+    CMM_EXPECT(registry.RefreshTab("sample_demo_mod", "tab_general"));
     mods = registry.GetModsSnapshot();
     CMM_EXPECT(!mods[0].tabs[1].content_loaded);
 
@@ -322,15 +322,15 @@ int TestModDiscoveryUiAndCallbacks() {
     customRowItem.title = "自绘波形条目";
     customRowItem.control_type = CRIMSON_CONTROL_CUSTOM_ROW;
     customRowItem.constraints.custom_height = 120.0f;
-    CMM_EXPECT(registry.UpdateItem("sample_nav_mod", "tab_general", "General.CustomWaveform", customRowItem));
-    registry.NotifyCustomRowEnter("sample_nav_mod", "tab_general", "General.CustomWaveform");
+    CMM_EXPECT(registry.UpdateItem("sample_demo_mod", "tab_general", "General.CustomWaveform", customRowItem));
+    registry.NotifyCustomRowEnter("sample_demo_mod", "tab_general", "General.CustomWaveform");
     CrimsonCustomRenderContext crCtx{};
-    registry.RenderCustomRow("sample_nav_mod", "tab_general", "General.CustomWaveform", crCtx);
+    registry.RenderCustomRow("sample_demo_mod", "tab_general", "General.CustomWaveform", crCtx);
     CrimsonCustomInputEvent crEv{};
     crEv.kind = CRIMSON_INPUT_ACTION;
     crEv.action = CRIMSON_NAV_ACTIVATE;
-    CMM_EXPECT(registry.DispatchCustomRowInput("sample_nav_mod", "tab_general", "General.CustomWaveform", crEv));
-    registry.NotifyCustomRowExit("sample_nav_mod", "tab_general", "General.CustomWaveform");
+    CMM_EXPECT(registry.DispatchCustomRowInput("sample_demo_mod", "tab_general", "General.CustomWaveform", crEv));
+    registry.NotifyCustomRowExit("sample_demo_mod", "tab_general", "General.CustomWaveform");
 
     get_lifecycle(&saved_entries, &row_enter, &row_render, &page_enter, &page_render, &overlay_render);
     CMM_EXPECT(row_enter == 1);
@@ -352,7 +352,7 @@ int TestModDiscoveryUiAndCallbacks() {
     CMM_EXPECT(registry.GetActiveCustomPage().active);
     registry.RenderCustomPage(crCtx);
     CMM_EXPECT(registry.DispatchCustomPageInput(crEv));
-    CMM_EXPECT(registry.CloseCustomPage("sample_nav_mod"));
+    CMM_EXPECT(registry.CloseCustomPage("sample_demo_mod"));
     CMM_EXPECT(!registry.GetActiveCustomPage().active);
 
     get_lifecycle(&saved_entries, &row_enter, &row_render, &page_enter, &page_render, &overlay_render);
@@ -369,29 +369,29 @@ int TestModDiscoveryUiAndCallbacks() {
     get_lifecycle(&saved_entries, &row_enter, &row_render, &page_enter, &page_render, &overlay_render);
     CMM_EXPECT(overlay_render == 1);
 
-    CMM_EXPECT(registry.SetOverlayLayerOrder("sample_nav_mod", "sample_route_overlay", 99));
-    CMM_EXPECT(registry.RegisterOverlayLayer("sample_nav_mod", "layer_second", "Second Layer", 20, &DummyOverlayRender, nullptr));
-    CMM_EXPECT(registry.MoveOverlayLayerOrder("sample_nav_mod", "layer_second", 1));
-    CMM_EXPECT(registry.MoveOverlayLayerOrder("sample_nav_mod", "layer_second", -1));
-    CMM_EXPECT(registry.UnregisterOverlayLayer("sample_nav_mod", "layer_second"));
-    CMM_EXPECT(registry.SetOverlayLayerEnabled("sample_nav_mod", "sample_route_overlay", false));
+    CMM_EXPECT(registry.SetOverlayLayerOrder("sample_demo_mod", "sample_demo_overlay", 99));
+    CMM_EXPECT(registry.RegisterOverlayLayer("sample_demo_mod", "layer_second", "Second Layer", 20, &DummyOverlayRender, nullptr));
+    CMM_EXPECT(registry.MoveOverlayLayerOrder("sample_demo_mod", "layer_second", 1));
+    CMM_EXPECT(registry.MoveOverlayLayerOrder("sample_demo_mod", "layer_second", -1));
+    CMM_EXPECT(registry.UnregisterOverlayLayer("sample_demo_mod", "layer_second"));
+    CMM_EXPECT(registry.SetOverlayLayerEnabled("sample_demo_mod", "sample_demo_overlay", false));
     CMM_EXPECT(registry.HasEnabledOverlayLayers());
-    CMM_EXPECT(registry.SetOverlayLayerEnabled("sample_nav_mod", "sample_filter_demo", false));
+    CMM_EXPECT(registry.SetOverlayLayerEnabled("sample_demo_mod", "sample_filter_demo", false));
     CMM_EXPECT(!registry.HasEnabledOverlayLayers());
-    CMM_EXPECT(registry.SetOverlayLayerEnabled("sample_nav_mod", "sample_route_overlay", true));
+    CMM_EXPECT(registry.SetOverlayLayerEnabled("sample_demo_mod", "sample_demo_overlay", true));
     CMM_EXPECT(registry.HasEnabledOverlayLayers());
-    CMM_EXPECT(registry.SetOverlayLayerEnabled("sample_nav_mod", "sample_filter_demo", true));
+    CMM_EXPECT(registry.SetOverlayLayerEnabled("sample_demo_mod", "sample_filter_demo", true));
 
     // 4. 测试屏幕可见项快照更新与查询接口
     // 4. Test screen visible items snapshot update and query API
     std::vector<cmm::VisibleItemRecord> visibleRecs;
     visibleRecs.push_back({ "tab_general", "General.Enabled", 100.0f, 153.0f, true, false });
     visibleRecs.push_back({ "tab_general", "General.Scale", 160.0f, 213.0f, false, false });
-    registry.UpdateVisibleItemsSnapshot("sample_nav_mod", std::move(visibleRecs));
+    registry.UpdateVisibleItemsSnapshot("sample_demo_mod", std::move(visibleRecs));
 
     CrimsonVisibleItemInfo queryItems[4]{};
     uint32_t totalCount = 0;
-    const int queriedOk = TestApi().get_visible_items("sample_nav_mod", queryItems, 4, &totalCount);
+    const int queriedOk = TestApi().get_visible_items("sample_demo_mod", queryItems, 4, &totalCount);
     CMM_EXPECT(queriedOk == 1);
     CMM_EXPECT(totalCount == 2);
     CMM_EXPECT(std::strcmp(queryItems[0].item_key, "General.Enabled") == 0);
@@ -434,7 +434,7 @@ int TestModDiscoveryUiAndCallbacks() {
     colorItem.control_type = CRIMSON_CONTROL_COLOR;
     colorItem.current_value.type = CRIMSON_VALUE_COLOR;
     colorItem.current_value.color_val = { 255, 128, 64, 255 };
-    CMM_EXPECT(TestApi().update_item("sample_nav_mod", "tab_general", "General.DynamicItem", &colorItem) == 1);
+    CMM_EXPECT(TestApi().update_item("sample_demo_mod", "tab_general", "General.DynamicItem", &colorItem) == 1);
     snap = registry.GetModsSnapshot();
     CMM_EXPECT(snap[0].tabs[1].sections[0].items[dynamicIdx].control_type == CRIMSON_CONTROL_COLOR);
     CMM_EXPECT(snap[0].tabs[1].sections[0].items[dynamicIdx].current_value.color_val.r == 255);
@@ -467,7 +467,7 @@ int TestModDiscoveryUiAndCallbacks() {
     CMM_EXPECT(visualItems[fontIndex].options.size() == 1 && visualItems[fontIndex].options[0] == "Game");
     for (const char* font : {"Segoe UI", "微软雅黑", "Game", "Auto"}) {
         CMM_EXPECT(registry.SetItemTextValue(0, 2, 0, fontIndex, font));
-        CMM_EXPECT(registry.RefreshTab("sample_nav_mod", "tab_visuals"));
+        CMM_EXPECT(registry.RefreshTab("sample_demo_mod", "tab_visuals"));
         registry.EnsureTabContentLoaded(0, 2, "eng");
         const auto fontSnapshot = registry.GetModsSnapshot();
         CMM_EXPECT(fontSnapshot[0].tabs[2].sections[0].items[fontIndex].current_value.str_val == font);
@@ -476,7 +476,7 @@ int TestModDiscoveryUiAndCallbacks() {
     }
     CMM_EXPECT(registry.SetItemTextValue(0, 2, 0, fontIndex, "Segoe UI"));
     CMM_EXPECT(registry.ResetToDefaults(0, 2));
-    CMM_EXPECT(registry.RefreshTab("sample_nav_mod", "tab_visuals"));
+    CMM_EXPECT(registry.RefreshTab("sample_demo_mod", "tab_visuals"));
     registry.EnsureTabContentLoaded(0, 2, "zho-cn");
     mods = registry.GetModsSnapshot();
     CMM_EXPECT(mods[0].tabs[2].sections[0].items[fontIndex].current_value.str_val == "Auto");
@@ -498,9 +498,9 @@ int TestModDiscoveryUiAndCallbacks() {
     for (int mode = 0; mode < 3; ++mode) {
         CMM_EXPECT(registry.InteractWithItem(0, 1, 0, mode == 1 ? showHoldDialog : showDialog, 0));
         const auto request = registry.GetActiveDialog();
-        CMM_EXPECT(request && request->mod_id == "sample_nav_mod");
+        CMM_EXPECT(request && request->mod_id == "sample_demo_mod");
         CMM_EXPECT(request->yes_hold_ms == (mode == 1 ? 1000u : 0u) && request->no_hold_ms == 0);
-        if (mode == 2) CMM_EXPECT(TestApi().close_dialog("sample_nav_mod", request->handle));
+        if (mode == 2) CMM_EXPECT(TestApi().close_dialog("sample_demo_mod", request->handle));
         else CMM_EXPECT(registry.CompleteDialog(request->handle, mode == 0 ? CRIMSON_DIALOG_YES : CRIMSON_DIALOG_NO));
         registry.DispatchDialogResults();
         CMM_EXPECT(!registry.CompleteDialog(request->handle, CRIMSON_DIALOG_YES));
@@ -762,6 +762,17 @@ int TestHostConfigPersistence() {
         std::ifstream file(ini_path, std::ios::binary);
         return std::string(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
     };
+
+    // 损坏的 Unicode 文件和含空字符的文本不得经 ANSI 回退路径重写。
+    // ANSI fallback must never rewrite malformed Unicode files or files containing embedded nulls.
+    const auto intactConfig = read_config();
+    for (const auto& malformed : {std::string("\xEF\xBB\xBF[General]\nK=\xFF"),
+                                  std::string("\xFE\xFF\x01\x02"), std::string("A\0B", 3)}) {
+        std::ofstream(ini_path, std::ios::binary | std::ios::trunc) << malformed;
+        CMM_EXPECT(!store.SaveNow() && read_config() == malformed);
+    }
+    std::ofstream(ini_path, std::ios::binary | std::ios::trunc) << intactConfig;
+    CMM_EXPECT(store.FlushPendingSave());
 
     // 保存其他数据时，菜单预览应保持未提交状态。
     // An unrelated save must not commit the menu's live preview.
@@ -1305,10 +1316,47 @@ int TestOverlayInputStateMachine() {
     input.SetToggleBindings("F5", "Back,LeftShoulder");
     input.SetRadialBindings("F6", "Back,RightShoulder");
 
+    // 轮询兜底在录制期间按 Esc 取消录制且不压入 BackOrClose；进入前已按住的 Esc 不会误取消。
+    // Poll fallback Esc during capture cancels capture without pushing BackOrClose; an Esc already held before capture does not cancel it.
+    input.ProcessEscapeKeyStateForTests(true, true, true, 500);
+    input.ProcessEscapeKeyStateForTests(true, true, true, 540);
+    input.ConsumePendingActions();
+    input.StartKeybindCapture(cmm::KeybindCaptureMode::KeyboardOnly);
+    input.ProcessEscapeKeyStateForTests(true, true, true, 580);
+    CMM_EXPECT(input.IsCapturingKeybind());
+    input.ProcessEscapeKeyStateForTests(false, true, true, 590);
+    input.ProcessEscapeKeyStateForTests(true, true, true, 600);
+    input.ProcessEscapeKeyStateForTests(true, true, true, 635);
+    CMM_EXPECT(!input.IsCapturingKeybind());
+    CMM_EXPECT(input.ConsumeKeybindCaptureResult().cancelled);
+    input.ProcessEscapeKeyStateForTests(true, true, true, 675);
+    CMM_EXPECT(input.ConsumePendingAction() == cmm::OverlayAction::None);
+    input.ProcessEscapeKeyStateForTests(false, true, true, 680);
+
+    // 键盘录制模式下手柄 B 取消录制、Y 清除绑定，且按住松开前不会穿透为菜单动作。
+    // During keyboard capture, gamepad B cancels and Y clears, without leaking into menu actions while held.
+    XINPUT_GAMEPAD pressB{}; pressB.wButtons = XINPUT_GAMEPAD_B;
+    XINPUT_GAMEPAD pressY{}; pressY.wButtons = XINPUT_GAMEPAD_Y;
+    input.SetVirtualGamepadState({});
+    input.StartKeybindCapture(cmm::KeybindCaptureMode::KeyboardOnly);
+    input.SetVirtualGamepadState(pressB);
+    CMM_EXPECT(!input.IsCapturingKeybind());
+    CMM_EXPECT(input.ConsumeKeybindCaptureResult().cancelled);
+    input.SetVirtualGamepadState(pressB);
+    CMM_EXPECT(input.ConsumePendingAction() == cmm::OverlayAction::None);
+    input.SetVirtualGamepadState({});
+    input.StartKeybindCapture(cmm::KeybindCaptureMode::KeyboardOnly);
+    input.SetVirtualGamepadState(pressY);
+    CMM_EXPECT(!input.IsCapturingKeybind());
+    const auto padClearRes = input.ConsumeKeybindCaptureResult();
+    CMM_EXPECT(padClearRes.completed && padClearRes.bindingStr.empty());
+    input.SetVirtualGamepadState(pressY);
+    CMM_EXPECT(input.ConsumePendingAction() == cmm::OverlayAction::None);
+    input.SetVirtualGamepadState({});
+
     // 手柄录制须先观察到全部松开：启动时按住的 X 即使超过 150ms 也不能被录制
     // Gamepad capture must first see every button released: an X held from start is not recorded even after 150 ms
     XINPUT_GAMEPAD heldX{}; heldX.wButtons = XINPUT_GAMEPAD_X;
-    XINPUT_GAMEPAD pressY{}; pressY.wButtons = XINPUT_GAMEPAD_Y;
     input.SetVirtualGamepadState(heldX);
     input.StartKeybindCapture(cmm::KeybindCaptureMode::GamepadOnly);
     Sleep(170);
@@ -1611,6 +1659,13 @@ int TestNativeUiMaterialKernels() {
     CMM_EXPECT(cmm::ui::FilterGameTextShadowCoverage(constant, 7, 7, 1.0f, 1.0f, filtered));
     CMM_EXPECT(filtered[24] == 255 && filtered[0] == 143);
     CMM_EXPECT(!cmm::ui::FilterGameTextShadowCoverage({}, 7, 7, 1.0f, 1.0f, filtered));
+    // [GameCSS] cdcommon_font.css:10 .font-text-main text-shadow：单列两侧透明，只保留横向中心权重。
+    // [GameCSS] cdcommon_font.css:10 .font-text-main text-shadow: a single column with transparent sides retains only the horizontal centre weight.
+    const std::vector<std::uint8_t> narrow{255, 128, 0};
+    for (const float step : {1.f, 1.25f, 16.f, 1e30f}) {
+        CMM_EXPECT(cmm::ui::FilterGameTextShadowCoverage(narrow, 1, 3, step, 0.f, filtered));
+        CMM_EXPECT(filtered.size() == 3 && filtered[0] == 128 && filtered[1] == 64 && filtered[2] == 0);
+    }
 
     // [GameCSS] gamecommon.css:949-960；[DXIL] fourway.dxil.txt:3063-3070：半透明边缘要先扣减，不能改成乘法。
     // [GameCSS] gamecommon.css:949-960; [DXIL] fourway.dxil.txt:3063-3070: subtract at translucent edges before weighting, never replace with multiplication.
@@ -1643,11 +1698,6 @@ int TestNativeUiMaterialKernels() {
 // [GameCSS] cdcommon_font.css:6：生产 DrawTextShadowed 必须产生扩散像素，缓存命中也必须保留模糊。
 // [GameCSS] cdcommon_font.css:6: production DrawTextShadowed must spread coverage and retain the blur on cache hits.
 int TestTextShadowPixels() {
-    // 原生文字路径没有模糊：装饰 1 是 2px 偏移的实心暗字，装饰 2 是四向 1px 描边。
-    // 因此这里核对的是"偏移与描边是否真的落在正文之外"，不再是 Direct2D 时代的模糊扩散。
-    // The native text path has no blur: decoration 1 is solid dark text offset by 2px and decoration 2 is a
-    // four-direction 1px stroke, so this checks that the offset and the stroke really land outside the body
-    // instead of the blur spread the Direct2D era measured.
     cmm::test::GfxRecord record;
     record.Attach(256, 128);
     auto* target = &record.surface;
@@ -1695,21 +1745,47 @@ int TestTextShadowPixels() {
         plainMass += plain[p];
         decoratedMass += decorated[p];
     }
-    // 阴影向右下偏移 2px：正文之外新增的每一笔墨迹，都必须在左上方 2px 处有正文字迹。
-    // The shadow sits 2px down and right, so every newly inked pixel outside the body must have body ink 2px
-    // to its top left.
-    unsigned offsetInk = 0, strayInk = 0;
+    // [GameCSS] cdcommon_font.css:10 .font-text-main 的 1px 模糊应扩散到偏移 2px 的正文轮廓之外。
+    // [GameCSS] cdcommon_font.css:10 .font-text-main requires a 1px blur beyond the body silhouette offset by 2px.
+    unsigned offsetInk = 0, spread = 0;
     for (int y = 0; y < 128; ++y) {
         for (int x = 0; x < 256; ++x) {
             if (alphaAt(plain, x, y) != 0 || alphaAt(decorated, x, y) == 0) continue;
             const int ux = x - 2, uy = y - 2;
-            if (ux >= 0 && uy >= 0 && alphaAt(plain, ux, uy) != 0) ++offsetInk; else ++strayInk;
+            if (ux >= 0 && uy >= 0 && alphaAt(plain, ux, uy) != 0) ++offsetInk; else ++spread;
         }
     }
-    std::printf("Shadow mass: plain=%.0f decorated=%.0f offsetInk=%u strayInk=%u\n", plainMass, decoratedMass, offsetInk, strayInk);
+    std::printf("Shadow mass: plain=%.0f decorated=%.0f offsetInk=%u spread=%u\n", plainMass, decoratedMass, offsetInk, spread);
     CMM_EXPECT(plainMass > 1000.0);
     CMM_EXPECT(decoratedMass > plainMass);
     CMM_EXPECT(offsetInk > 20);
+    CMM_EXPECT(spread > 30);
+
+    // [GameCSS] cdcommon_font.css:10 .font-text-main text-shadow：平移四分之一像素只改变线性采样位置。
+    // [GameCSS] cdcommon_font.css:10 .font-text-main text-shadow: a quarter-pixel translation only changes linear sampling.
+    const auto drawShadow = [&](float dx) {
+        record.Begin();
+        target->DrawTextLayout({rect.left + dx, rect.top}, reference.get(), body.get(), 4);
+        return record.Instances().size() == 1;
+    };
+    CMM_EXPECT(drawShadow(0.f));
+    const float left = record.Instances().front().bounds[0];
+    const float align = std::round(left) - left;
+    CMM_EXPECT(drawShadow(align) && capture(decorated));
+    const auto revision = record.batch.GlyphRevision();
+    CMM_EXPECT(drawShadow(align + 0.25f) && capture(cached));
+    CMM_EXPECT(record.batch.GlyphRevision() == revision);
+    CMM_EXPECT(cached != decorated);
+    double shadowMass = 0;
+    for (int y = 0; y < 128; ++y) {
+        for (int x = 1; x < 256; ++x) {
+            const int alpha = alphaAt(decorated, x, y);
+            shadowMass += alpha;
+            const float expected = 0.75f * alpha + 0.25f * alphaAt(decorated, x - 1, y);
+            CMM_EXPECT(std::abs(alphaAt(cached, x, y) - expected) <= 1.f);
+        }
+    }
+    CMM_EXPECT(std::abs(shadowMass - plainMass) < plainMass * 0.03);
 
     // 高布局的短文本同样带阴影：装饰 4 只画阴影，且变换必须原样保留。
     // Short text in a tall layout also carries its shadow: decoration 4 draws the shadow alone, and the

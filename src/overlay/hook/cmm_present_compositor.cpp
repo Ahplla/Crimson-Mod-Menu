@@ -317,6 +317,7 @@ void PresentBackend::ReleaseGpuResourcesInternal(bool waitForGpu) {
     // The overlay batch retires together with the draw objects: stale instances must never be submitted after a
     // rebind, and the renderer facade is initialized again by the next record.
     m_overlaySurface.Detach();
+    m_preFgSurface.Detach();
     m_overlayBatchPending = false;
     m_overlayPipelineAttempted = false;
     // 副本纹理随绑定重建：尺寸或格式变了就不再有效。
@@ -1072,7 +1073,8 @@ rendering::GpuDraw12* PresentBackend::EnsureDraw12(bool hdrPq) {
 }
 
 bool PresentBackend::SubmitD3D12(IDXGISwapChain* swapChain, ID3D12CommandQueue* queueOverride,
-                                 const rendering::GpuDrawBatch& nativeBatch, bool clearTarget) {
+                                 const rendering::GpuDrawBatch& nativeBatch, bool clearTarget,
+                                 bool isPreFg) {
     ID3D12CommandQueue* activeQueue = queueOverride ? queueOverride : m_d3d12Queue;
     if (!m_d3d12Device || !activeQueue || !m_fence) return false;
     const int mode = GetColorMode();
@@ -1193,8 +1195,13 @@ bool PresentBackend::SubmitD3D12(IDXGISwapChain* swapChain, ID3D12CommandQueue* 
     };
 
     auto* bb = bbRef.p;
+    // 以命令槽 slot 作为 RTV 描述符下标（而非后台缓冲序号 bbIndex）：两条交换链并行交错提交时，
+    // slot 受 m_slotFenceValues[slot] 严格保护，绝不会覆盖在途命令列表引用的 RTV 描述符。
+    // Index the RTV heap by command slot instead of back-buffer index: when two swap chains submit
+    // interleaved work, slot is strictly guarded by m_slotFenceValues[slot], so an in-flight command
+    // list's RTV descriptor can never be overwritten.
     auto rtv = m_rtvHeap->GetCPUDescriptorHandleForHeapStart();
-    rtv.ptr += static_cast<SIZE_T>(bbIndex) * m_rtvStride;
+    rtv.ptr += static_cast<SIZE_T>(slot) * m_rtvStride;
     m_d3d12Device->CreateRenderTargetView(bb, nullptr, rtv);
 
     // 游戏画面副本和 PQ 合成都要在界面绘制之前读取原始后台缓冲。
@@ -1227,7 +1234,9 @@ bool PresentBackend::SubmitD3D12(IDXGISwapChain* swapChain, ID3D12CommandQueue* 
     // frame's demand cache is set), every submit copies, and the blur runs directly every frame. The only
     // retained protection is the fail-safe below — reuse the last valid copy when acquisition fails; see the
     // view handover.
-    const bool wantsGameFrameCopy = m_copyGameFrame || nativeBatch.GameFrameRequested();
+    const bool wantsGameFrameCopy = isPreFg
+        ? nativeBatch.GameFrameRequested()
+        : (m_copyGameFrame || nativeBatch.GameFrameRequested());
     const bool capture = wantsGameFrameCopy && EnsureGameFrameTexture() && m_gameFrameSource.d3d12 &&
         m_gameFrameSource.format == wantedCopyFormat;
     // 副本格式与后台缓冲不同（HDR PQ + R10G10B10A2）时不能 CopyResource，采集改用转换 pass。
@@ -1304,9 +1313,11 @@ bool PresentBackend::SubmitD3D12(IDXGISwapChain* swapChain, ID3D12CommandQueue* 
         barrier(m_overlayTex, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
     }
     const bool hasInstances = !nativeBatch.Instances().empty();
-    ++m_audit.frames;
-    if (hasInstances) ++m_audit.drawnFrames; else ++m_audit.emptyFrames;
-    if (clearTarget && !hasInstances) ++m_audit.clearedWithoutInstances;
+    if (!isPreFg) {
+        ++m_audit.frames;
+        if (hasInstances) ++m_audit.drawnFrames; else ++m_audit.emptyFrames;
+        if (clearTarget && !hasInstances) ++m_audit.clearedWithoutInstances;
+    }
     if (hdrPq || clearTarget) {
         constexpr float transparent[4]{};
         list->ClearRenderTargetView(target, transparent, 0, nullptr);
@@ -1588,6 +1599,14 @@ bool PresentBackend::CanSubmitOn(IDXGISwapChain* swapChain) const {
     return sameDevice;
 }
 
+// 帧生成前直绘仅在 D3D12 绑定有效、未发生 GPU 提交故障且设备、尺寸与格式全部匹配时启用。
+// Pre-FG direct submission is allowed only while D3D12 is bound and healthy with matching device, size and format.
+bool PresentBackend::CanSubmitPreFgOn(IDXGISwapChain* swapChain) const {
+    if (!m_bound || !m_isD3D12 || !m_d3d12Device || !swapChain) return false;
+    if (m_gpuSubmitFailed.load(std::memory_order_acquire)) return false;
+    return CanSubmitOn(swapChain);
+}
+
 // 首次录制叠加层时初始化渲染器门面与原生绘制对象；绘制对象随重绑重建，因此只做一次尝试
 // Initialize the renderer facade and the native draw objects on the first overlay record; a rebind rebuilds
 // the draw objects, so exactly one attempt is made per binding
@@ -1710,6 +1729,51 @@ PresentBackend::FrameResult PresentBackend::RenderOverlayOnly(
     // next frame's record retires it right at the start
     m_overlayBatchPending = true;
     res.submitted = true;
+    return res;
+}
+
+// 在帧生成之前把偏好预合成的图层直接绘制并提交到应用边界交换链，不清空游戏后台缓冲。
+// Record and submit pre-FG layers directly onto the application swap chain before frame generation without clearing the game back buffer.
+PresentBackend::FrameResult PresentBackend::RenderAndSubmitPreFg(
+    IDXGISwapChain* swapChain, ID3D12CommandQueue* directQueue,
+    HMODULE selfModule, const PresentRenderCallback& renderCb) {
+    FrameResult res{};
+    res.keepOpen = true;
+    if (!swapChain || !directQueue || !renderCb || m_width == 0 || m_height == 0) return res;
+    if (!CanSubmitPreFgOn(swapChain) || !QueueMatchesSwapChainDevice(swapChain, directQueue)) return res;
+
+    const std::shared_ptr<rendering::FontStack> fonts =
+        cmm::FontStackCache::Instance().Get(cmm::I18nManager::Instance().GetActiveLanguage());
+    if (!fonts || fonts->Size() == 0) return res;
+    if (!EnsureOverlayPipeline(selfModule)) return res;
+
+    m_preFgBatch.Begin(fonts->Font(0));
+    m_preFgBatch.SetFonts(fonts.get());
+    const float width = static_cast<float>(m_width);
+    const float height = static_cast<float>(m_height);
+    m_preFgSurface.Attach(&m_preFgBatch, fonts.get(), m_width, m_height);
+    try {
+        res.keepOpen = renderCb(&m_preFgSurface, width, height);
+    } catch (...) {
+        m_preFgSurface.Detach();
+        return res;
+    }
+    m_preFgSurface.Detach();
+
+    if (!m_preFgBatch.AcceptedAll()) {
+        LogError("Pre-FG overlay GPU batch rejected (instances=%zu); falling back to post-FG",
+                 m_preFgBatch.Instances().size());
+        return res;
+    }
+    if (!res.keepOpen) return res;
+    // 本帧没有可见实例时视为已完成预合成阶段，不提交空命令列表，也不再在后置合成阶段重复回调。
+    // When no instances were emitted this frame, treat the pre-FG pass as handled without submitting an empty command list or re-running the callback post-FG.
+    if (m_preFgBatch.Instances().empty()) {
+        res.submitted = true;
+        return res;
+    }
+
+    res.submitted = SubmitD3D12(swapChain, directQueue, m_preFgBatch, false, true);
     return res;
 }
 

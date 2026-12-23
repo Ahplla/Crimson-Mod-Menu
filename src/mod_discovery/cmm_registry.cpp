@@ -660,6 +660,7 @@ ModRegistry& ModRegistry::Instance() {
 // 清空全部已注册 Mod 并递增版本号
 // Clear all registered mods and bump the revision counter
 void ModRegistry::Clear() {
+    LayerSnapshot retiredSnapshot;
     // 移除的记录在解锁后析构；最后一个模块引用若在锁内释放，DLL_PROCESS_DETACH 会在宿主锁内运行。
     // Removed records are destroyed after unlocking; dropping the last module reference under the locks would run DLL_PROCESS_DETACH there.
     std::vector<std::shared_ptr<void>> released;
@@ -672,6 +673,7 @@ void ModRegistry::Clear() {
     RemoveHotkeysLocked(nullptr, released);
     mods.swap(m_mods);
     m_storedEnableStatesPending = false;
+    retiredSnapshot = std::move(m_presentLayersSnapshot);
     layers.swap(m_overlay_layers);
     for (const auto& layer : layers) layer.CancelCallback();
     ChartStore::Instance().Clear();
@@ -787,6 +789,7 @@ bool ModRegistry::RegisterMod(const CrimsonModRegistration* reg, std::uint64_t* 
 // 注销 Mod，并级联清理其叠加层、自定义页面与可见项快照
 // Unregister a mod and cascade-clean its overlay layers, custom page and visible-item snapshot
 bool ModRegistry::UnregisterMod(const std::string& mod_id, std::uint64_t owner) {
+    LayerSnapshot retiredSnapshot;
     // 移除的记录在解锁后析构；最后一个模块引用若在锁内释放，DLL_PROCESS_DETACH 会在宿主锁内运行。
     // Removed records are destroyed after unlocking; dropping the last module reference under the locks would run DLL_PROCESS_DETACH there.
     std::vector<std::shared_ptr<void>> released;
@@ -809,6 +812,7 @@ bool ModRegistry::UnregisterMod(const std::string& mod_id, std::uint64_t owner) 
     std::erase_if(m_dialog_results, [&](const auto& d) { return d.first->mod_id == mod_id; });
     retired_mod = std::move(*active);
     m_mods.erase(active);
+    retiredSnapshot = std::move(m_presentLayersSnapshot);
     std::erase_if(m_overlay_layers, [&](RegisteredOverlayLayer& l) {
         if (l.mod_id != mod_id) return false;
         l.CancelCallback();
@@ -2732,12 +2736,14 @@ bool ModRegistry::SetOverlayLayer(const std::string& mod_id, const std::string& 
                                   std::shared_ptr<void> callback_data, CrimsonPresentFn present) {
     if (mod_id.empty() || layer_id.empty()) return false;
     if (!layer) return UnregisterOverlayLayer(mod_id, layer_id);
-    if (!layer->fields || (layer->fields & ~(CRIMSON_OVERLAY_ALL | CRIMSON_OVERLAY_GAME_FRAME)) ||
+    if (!layer->fields || (layer->fields & ~(CRIMSON_OVERLAY_ALL | CRIMSON_OVERLAY_GAME_FRAME | CRIMSON_OVERLAY_PRE_FG)) ||
+        ((layer->fields & CRIMSON_OVERLAY_PRE_FG) && !(layer->fields & CRIMSON_OVERLAY_CONTENT)) ||
         ((layer->fields & CRIMSON_OVERLAY_CONTENT) && !layer->on_render && !present)) return false;
     const bool update_callback = (layer->fields & CRIMSON_OVERLAY_CONTENT) != 0;
     auto callback_active = update_callback ? std::make_shared<std::atomic<bool>>(true) : nullptr;
     auto module = present ? RetainCallbackModule(present) : update_callback ? RetainCallbackModule(layer->on_render) : nullptr;
     std::shared_ptr<void> retired_module, retired_data;
+    LayerSnapshot retiredSnapshot;
     std::lock_guard<std::mutex> lock(m_mutex);
     if (std::none_of(m_mods.begin(), m_mods.end(), [&](const auto& m) { return m.mod_id == mod_id; })) return false;
     auto it = std::find_if(m_overlay_layers.begin(), m_overlay_layers.end(), [&](const auto& l) { return l.mod_id == mod_id && l.layer_id == layer_id; });
@@ -2748,6 +2754,7 @@ bool ModRegistry::SetOverlayLayer(const std::string& mod_id, const std::string& 
     }
     if (update_callback) {
         it->display_name = layer->display_name ? layer->display_name : layer_id;
+        retiredSnapshot = std::move(m_presentLayersSnapshot);
         it->CancelCallback();
         retired_module = std::exchange(it->callbackModule, std::move(module));
         retired_data = std::exchange(it->callbackData, std::move(callback_data));
@@ -2755,6 +2762,7 @@ bool ModRegistry::SetOverlayLayer(const std::string& mod_id, const std::string& 
         it->render_fn = layer->on_render;
         it->present = present;
         it->user_data = layer->user_data;
+        it->prefer_pre_fg = (layer->fields & CRIMSON_OVERLAY_PRE_FG) != 0;
     }
     if (layer->fields & CRIMSON_OVERLAY_ORDER) it->z_order = layer->z_order;
     if (layer->fields & CRIMSON_OVERLAY_ENABLED) it->enabled = layer->enabled != 0;
@@ -2786,12 +2794,14 @@ bool ModRegistry::RegisterOverlayLayer(const std::string& mod_id, const std::str
 // 注销指定的叠加层
 // Unregister the given overlay layer
 bool ModRegistry::UnregisterOverlayLayer(const std::string& mod_id, const std::string& layer_id) {
+    LayerSnapshot retiredSnapshot;
     RegisteredOverlayLayer retired;
     std::lock_guard<std::mutex> lock(m_mutex);
     const auto layer = std::find_if(m_overlay_layers.begin(), m_overlay_layers.end(), [&](const auto& l) {
         return l.mod_id == mod_id && l.layer_id == layer_id;
     });
     if (layer == m_overlay_layers.end()) return false;
+    retiredSnapshot = std::move(m_presentLayersSnapshot);
     layer->CancelCallback();
     retired = std::move(*layer);
     m_overlay_layers.erase(layer);
@@ -2894,16 +2904,10 @@ bool ModRegistry::HasPresentLayers() const {
     return std::any_of(m_overlay_layers.begin(), m_overlay_layers.end(), [](const auto& l) { return l.present != nullptr; });
 }
 
-void ModRegistry::RenderPresentLayers(const CrimsonPresentFrame& frame) {
-    // 快照缓存（成员含义见头文件）：原实现每帧在锁内全量拷贝图层向量、锁外稳定排序，Present 每帧调用一次。
-    // 改为按 m_revision 缓存已排序快照——图层表与模组启停的任何变更都会递增 m_revision，修订未变时每帧仅
-    // 一次锁内 shared_ptr 拷贝；回调始终在锁外基于快照执行（回调可能回入注册表），与原实现一致。
-    // Snapshot cache (member semantics in the header): the original code fully copied the layer vector under
-    // the lock and stable-sorted it outside on every present. Now the sorted snapshot is cached by m_revision —
-    // every layer-table and mod-enable change bumps m_revision, so an unchanged revision costs one under-lock
-    // shared_ptr copy per frame; callbacks still run outside the lock off the snapshot (they may re-enter the
-    // registry), exactly as before.
-    std::shared_ptr<const std::vector<PresentLayerSnapshotEntry>> snapshot;
+// 两条绘制路径共享有序快照。替换与注销时立即移出旧缓存，在锁外释放，正在执行的回调仍持有自己的引用。
+// Both draw paths share a sorted snapshot. Replacement and removal retire it immediately outside the lock while active callbacks retain their references.
+ModRegistry::LayerSnapshot ModRegistry::AcquireLayerSnapshot() {
+    LayerSnapshot snapshot, retiredSnapshot;
     {
         std::lock_guard lock(m_mutex);
         if (!m_presentLayersSnapshot || m_presentLayersSnapshotRevision != m_revision) {
@@ -2914,11 +2918,16 @@ void ModRegistry::RenderPresentLayers(const CrimsonPresentFrame& frame) {
             std::stable_sort(rebuilt->begin(), rebuilt->end(), [](const auto& a, const auto& b) {
                 return a.layer.z_order < b.layer.z_order;
             });
-            m_presentLayersSnapshot = std::move(rebuilt);
+            retiredSnapshot = std::exchange(m_presentLayersSnapshot, std::move(rebuilt));
             m_presentLayersSnapshotRevision = m_revision;
         }
         snapshot = m_presentLayersSnapshot;
     }
+    return snapshot;
+}
+
+void ModRegistry::RenderPresentLayers(const CrimsonPresentFrame& frame) {
+    const auto snapshot = AcquireLayerSnapshot();
     LARGE_INTEGER frequency{};
     const bool measure = !snapshot->empty() && !frame.before_resize && Diagnostics::Instance().Enabled() &&
                          QueryPerformanceFrequency(&frequency) != 0 && frequency.QuadPart > 0;
@@ -2947,18 +2956,19 @@ bool ModRegistry::HasEnabledOverlayLayers() const {
     return false;
 }
 
+bool ModRegistry::HasEnabledPreFgOverlayLayers() const {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    for (const auto& l : m_overlay_layers) {
+        if (l.enabled && l.render_fn && l.prefer_pre_fg && !ModDisabledLocked(l.mod_id)) return true;
+    }
+    return false;
+}
+
 // 按 z_order 依次渲染所有已启用的叠加层
 // Render all enabled overlay layers in z_order
-void ModRegistry::RenderOverlayLayers(const CrimsonOverlayRenderContext& ctx, void* drawingTarget) {
-    auto layers = GetOverlayLayersSnapshot();
-    {
-        // 被玩家禁用的模组的图层不绘制；图层自身的启用状态保持不变。
-        // Layers of mods the player disabled are not drawn; each layer's own enabled state stays unchanged.
-        std::lock_guard<std::mutex> lock(m_mutex);
-        std::erase_if(layers, [&](const RegisteredOverlayLayer& l) {
-            return !l.enabled || !l.render_fn || ModDisabledLocked(l.mod_id);
-        });
-    }
+void ModRegistry::RenderOverlayLayers(const CrimsonOverlayRenderContext& ctx, void* drawingTarget,
+                                      OverlayLayerPass pass) {
+    const auto snapshot = AcquireLayerSnapshot();
     // 命令层只接收元数据，旧图形指针仅在内部作用域使用。
     // Command layers receive metadata. Legacy graphics pointers stay within the internal draw scope.
     auto frame = ctx;
@@ -2968,7 +2978,10 @@ void ModRegistry::RenderOverlayLayers(const CrimsonOverlayRenderContext& ctx, vo
     LARGE_INTEGER qpcFrequency{};
     const bool measure = Diagnostics::Instance().Enabled() && QueryPerformanceFrequency(&qpcFrequency) != 0 &&
                          qpcFrequency.QuadPart > 0;
-    for (const auto& l : layers) {
+    for (const auto& entry : *snapshot) {
+        const auto& l = entry.layer;
+        if (entry.mod_disabled || (pass == OverlayLayerPass::PreFgOnly && !l.prefer_pre_fg) ||
+            (pass == OverlayLayerPass::PostFgOnly && l.prefer_pre_fg)) continue;
         // 跳过禁用或没有渲染回调的层
         // Skip disabled layers or layers without a render callback
         if (!l.enabled || !l.render_fn || (l.callbackActive && !l.callbackActive->load(std::memory_order_acquire))) continue;

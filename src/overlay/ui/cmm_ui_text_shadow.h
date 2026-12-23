@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <span>
 #include <vector>
 #include <emmintrin.h>
@@ -31,6 +32,8 @@ inline bool FilterGameTextShadowCoverage(std::span<const uint8_t> coverage,
     filtered.clear();
     const size_t count = static_cast<size_t>(width) * height;
     if (width == 0 || height == 0 || coverage.size() != count ||
+        width > static_cast<uint32_t>(std::numeric_limits<int>::max()) ||
+        height > static_cast<uint32_t>(std::numeric_limits<int>::max()) ||
         !std::isfinite(stepX) || !std::isfinite(stepY) || stepX < 0.0f || stepY < 0.0f)
         return false;
     TextShadowFilterScratch local;
@@ -56,9 +59,12 @@ inline bool FilterGameTextShadowCoverage(std::span<const uint8_t> coverage,
         const float b = sample.second >= 0 ? static_cast<float>(row[sample.second]) : 0.0f;
         return a + (b - a) * sample.fraction;
     };
-    const int dMinus = static_cast<int>(std::floor(-stepX));
-    const int dPlus = static_cast<int>(std::floor(stepX));
-    const uint32_t simdStart = static_cast<uint32_t>(std::max(0, -dMinus));
+    // [GameCSS] cdcommon_font.css:10 .font-text-main text-shadow：采样跨越整行时两侧均透明，整行走有界标量路径。
+    // [GameCSS] cdcommon_font.css:10 .font-text-main text-shadow: when both taps fall outside the row, use bounded scalar sampling throughout.
+    const bool spansRow = stepX >= static_cast<float>(width);
+    const int dMinus = spansRow ? 0 : static_cast<int>(std::floor(-stepX));
+    const int dPlus = spansRow ? 0 : static_cast<int>(std::floor(stepX));
+    const uint32_t simdStart = spansRow ? width : static_cast<uint32_t>(-dMinus);
     const int maxEnd = static_cast<int>(width) - 1 - dPlus;
     const uint32_t simdEnd = maxEnd > static_cast<int>(simdStart) ? static_cast<uint32_t>(maxEnd) : simdStart;
     const auto vTwo = _mm_set1_ps(2.0f);

@@ -84,9 +84,12 @@ Check get_overlay_backend before requiring native rendering. DirectComposition s
 | CRIMSON_OVERLAY_ORDER | 2 | z_order |
 | CRIMSON_OVERLAY_ENABLED | 4 | enabled |
 | CRIMSON_OVERLAY_GAME_FRAME | 8 | Declares that a command layer needs the game frame. Requires a Present backend with backdrop support |
+| CRIMSON_OVERLAY_PRE_FG | 16 | Prefers drawing before frame generation when active and compatible, with automatic fallback to the normal overlay pass |
 | CRIMSON_OVERLAY_ALL | 7 | Content, order and enabled state |
 
 When the backend cannot provide the game frame, registration returns 0 before retaining the callback lifetime. A successful declaration records the requirement. The mod can use layer backdrop filters or sample the read-only @background surface on a supported command batch.
+
+Combine CRIMSON_OVERLAY_CONTENT with CRIMSON_OVERLAY_PRE_FG for content that must move in lockstep with the game scene or minimap under frame generation. Crimson Mod Menu treats the flag as a placement preference. When frame generation is active on a compatible Direct3D 12 Present session, the host renders the layer into the application frame before interpolation while keeping normal overlays and the menu after frame generation. When frame generation is inactive, DirectComposition or Direct3D 11 is active, the swap chain properties do not match, or submission fails, the host automatically draws the layer in the normal overlay pass so content stays visible. An older host that does not recognize the flag returns 0 from set_draw_layer, so register again with CRIMSON_OVERLAY_CONTENT as a fallback. The preference persists across order and visibility updates and resets when content is replaced without the flag.
 
 CrimsonDrawLayer adds struct_size, the native present callback and an optional CrimsonCallbackLifetime to the same descriptor, so one registration call can configure command drawing, native Present work, or both on one content layer. The samples below register borrowed user_data, which the mod keeps alive itself. [Lifetime](#lifetime) shows the owned form that hands the state to a retain and release pair.
 
@@ -197,22 +200,22 @@ This example owns one client, registers the mod and installs one command layer. 
 #include <crimson_mod_menu.hpp>
 
 // crimson::App owns the client, the registration and the layer. Start first, remove before Stop.
-static crimson::App app("example.nav", "Navigation", "1.0.0", "Example Author");
+static crimson::App app("example.demo", "Demo", "1.0.0", "Example Author");
 
-static void DrawNavigation(const CrimsonOverlayRenderContext& ctx) {
+static void DrawDemo(const CrimsonOverlayRenderContext& ctx) {
     if (ctx.menu_open) return;
     crimson::DrawList draw;
     draw.Rect({28, 28}, {350, 76}, {{24, 24, 24, 210}}, 4);
-    draw.Text({40, 32}, {330, 68}, "Navigation active");
+    draw.Text({40, 32}, {330, 68}, "Demo active");
     app.Client().Submit(draw);
 }
 
-bool InstallNavigation() {
+bool InstallDemo() {
     if (!app.Start()) return false;
-    return app.SetOverlay("status", "Navigation", &DrawNavigation, 10, true);
+    return app.SetOverlay("status", "Demo", &DrawDemo, 10, true);
 }
 
-bool RemoveNavigation() {
+bool RemoveDemo() {
     const bool removed = app.RemoveOverlay("status");
     app.Stop();
     return removed;
@@ -226,9 +229,9 @@ bool RemoveNavigation() {
 
 // A 1.1.0 integration registers through crimson::Mod and owns the layer descriptor.
 static crimson::Client client;
-static crimson::Mod mod(client, "example.nav");
+static crimson::Mod mod(client, "example.demo");
 
-static void DrawNavigation(const CrimsonOverlayRenderContext* ctx, void* user) {
+static void DrawDemo(const CrimsonOverlayRenderContext* ctx, void* user) {
     auto* owner = static_cast<crimson::Client*>(user);
     CrimsonDrawCommand panel = {};
     if (!ctx || !owner || ctx->menu_open) return;
@@ -240,14 +243,14 @@ static void DrawNavigation(const CrimsonOverlayRenderContext* ctx, void* user) {
     panel.radius = 4.0f;
     panel.color = CrimsonColorRGBA{24, 24, 24, 210};
     if (!owner->Submit(&panel, 1)) return;
-    owner->Text("Navigation active", 40.0f, 32.0f, 290.0f, 36.0f);
+    owner->Text("Demo active", 40.0f, 32.0f, 290.0f, 36.0f);
 }
 
-bool InstallNavigation() {
+bool InstallDemo() {
     CrimsonOverlayLayer layer = {};
     layer.fields = CRIMSON_OVERLAY_CONTENT | CRIMSON_OVERLAY_ORDER;
-    layer.display_name = "Navigation";
-    layer.on_render = &DrawNavigation;
+    layer.display_name = "Demo";
+    layer.on_render = &DrawDemo;
     layer.user_data = &client;
     layer.z_order = 10;
     if (!client.Connect()) return false;
@@ -255,7 +258,7 @@ bool InstallNavigation() {
     return mod.SetOverlay("status", &layer);
 }
 
-bool RemoveNavigation() {
+bool RemoveDemo() {
     const bool removed = mod.SetOverlay("status", nullptr);
     mod.Unregister();
     return removed;
@@ -267,7 +270,7 @@ bool RemoveNavigation() {
 ```c
 #include "crimson_mod_menu_api.h"
 
-static void DrawNavigation(const char* layer_id, const CrimsonOverlayRenderContext* ctx, void* user_data) {
+static void DrawDemo(const char* layer_id, const CrimsonOverlayRenderContext* ctx, void* user_data) {
     const CrimsonModMenuApiV1* api = (const CrimsonModMenuApiV1*)user_data;
     const CrimsonColorRGBA panel = {24, 24, 24, 210};
     CrimsonDrawCommand commands[2] = {0};
@@ -285,24 +288,24 @@ static void DrawNavigation(const char* layer_id, const CrimsonOverlayRenderConte
     commands[1].top = 32.0f;
     commands[1].right = 330.0f;
     commands[1].bottom = 68.0f;
-    commands[1].utf8 = "Navigation active";
+    commands[1].utf8 = "Demo active";
     api->submit_draw_commands(commands, 2);
 }
 
-int InstallNavigation(CrimsonModMenuApiV1* api, const char* mod_id) {
+int InstallDemo(CrimsonModMenuApiV1* api, const char* mod_id) {
     CrimsonDrawLayer config = {0};
     if (!api || !CRIMSON_API_HAS(*api, set_draw_layer)) return 0;
     if (!CRIMSON_API_HAS(*api, submit_draw_commands)) return 0;
     config.struct_size = sizeof(CrimsonDrawLayer);
     config.layer.fields = CRIMSON_OVERLAY_CONTENT | CRIMSON_OVERLAY_ORDER;
-    config.layer.display_name = "Navigation";
-    config.layer.on_render = DrawNavigation;
+    config.layer.display_name = "Demo";
+    config.layer.on_render = DrawDemo;
     config.layer.user_data = api;
     config.layer.z_order = 10;
     return api->set_draw_layer(mod_id, "status", &config);
 }
 
-int RemoveNavigation(const CrimsonModMenuApiV1* api, const char* mod_id) {
+int RemoveDemo(const CrimsonModMenuApiV1* api, const char* mod_id) {
     if (!api || !CRIMSON_API_HAS(*api, set_draw_layer)) return 0;
     return api->set_draw_layer(mod_id, "status", NULL);
 }
@@ -677,6 +680,116 @@ int SubmitMirror(const CrimsonModMenuApiV1* api, int width, int height) {
 ```
 
 <!-- sdk-tabs:end -->
+
+## Frame generation placement
+
+World locked guides such as HUD overlays can request rendering before frame generation so interpolated frames move those elements together with the game HUD. Keep menus, dialogs and static panels on the normal path so they stay crisp after frame generation. Always handle registration refusal on older hosts by retrying without CRIMSON_OVERLAY_PRE_FG.
+
+<!-- sdk-tabs:start -->
+
+#### Latest C++ SDK (Recommended)
+
+```cpp
+#include <crimson_mod_menu.hpp>
+
+// Register a demo layer that prefers pre frame generation drawing and falls back cleanly on older hosts.
+static void DrawDemoLayer(const char* layer_id, const CrimsonOverlayRenderContext* ctx, void* user) {
+    auto* client = static_cast<crimson::Client*>(user);
+    (void)layer_id;
+    if (!ctx || !client || ctx->menu_open) return;
+    crimson::DrawList draw;
+    draw.Line({120, 120}, {240, 180}, {249, 213, 152, 255}, 3.0f);
+    client->Submit(draw);
+}
+
+bool RegisterDemoLayer(crimson::App& app) {
+    CrimsonDrawLayer config{};
+    config.struct_size = sizeof(config);
+    config.layer.fields = CRIMSON_OVERLAY_CONTENT | CRIMSON_OVERLAY_ORDER | CRIMSON_OVERLAY_ENABLED | CRIMSON_OVERLAY_PRE_FG;
+    config.layer.display_name = "Demo Guide";
+    config.layer.on_render = &DrawDemoLayer;
+    config.layer.user_data = &app.Client();
+    config.layer.z_order = 5;
+    config.layer.enabled = 1;
+    if (app.Client().SetLayer("example.demo", "demo_guide", config)) return true;
+    config.layer.fields &= ~CRIMSON_OVERLAY_PRE_FG;
+    return app.Client().SetLayer("example.demo", "demo_guide", config);
+}
+```
+
+#### Legacy 1.1.0 C++ SDK
+
+```cpp
+#include <crimson_mod_menu.hpp>
+
+// Legacy 1.1.0 integration uses crimson::Client and the same CrimsonModMenuApiV1 function table.
+static void DrawDemoLayer(const char* layer_id, const CrimsonOverlayRenderContext* ctx, void* user) {
+    auto* client = static_cast<crimson::Client*>(user);
+    (void)layer_id;
+    if (!ctx || !client || ctx->menu_open) return;
+    CrimsonDrawCommand line{};
+    line.kind = CRIMSON_DRAW_LINE;
+    line.left = 120.0f;
+    line.top = 120.0f;
+    line.right = 240.0f;
+    line.bottom = 180.0f;
+    line.stroke_width = 3.0f;
+    line.color = CrimsonColorRGBA{249, 213, 152, 255};
+    client->Submit(&line, 1);
+}
+
+bool RegisterDemoLayer(crimson::Client& client) {
+    CrimsonDrawLayer config{};
+    config.struct_size = sizeof(config);
+    config.layer.fields = CRIMSON_OVERLAY_CONTENT | CRIMSON_OVERLAY_ORDER | CRIMSON_OVERLAY_ENABLED | CRIMSON_OVERLAY_PRE_FG;
+    config.layer.display_name = "Demo Guide";
+    config.layer.on_render = &DrawDemoLayer;
+    config.layer.user_data = &client;
+    config.layer.z_order = 5;
+    config.layer.enabled = 1;
+    if (client.SetLayer("example.demo", "demo_guide", config)) return true;
+    config.layer.fields &= ~CRIMSON_OVERLAY_PRE_FG;
+    return client.SetLayer("example.demo", "demo_guide", config);
+}
+```
+
+#### C API
+
+```c
+static void DrawDemoLayerC(const char* layer_id, const CrimsonOverlayRenderContext* ctx, void* user_data) {
+    const CrimsonModMenuApiV1* api = (const CrimsonModMenuApiV1*)user_data;
+    CrimsonDrawCommand line = {0};
+    (void)layer_id;
+    if (!ctx || !api || ctx->menu_open) return;
+    line.kind = CRIMSON_DRAW_LINE;
+    line.left = 120.0f;
+    line.top = 120.0f;
+    line.right = 240.0f;
+    line.bottom = 180.0f;
+    line.stroke_width = 3.0f;
+    line.color = (CrimsonColorRGBA){249, 213, 152, 255};
+    api->submit_draw_commands(&line, 1);
+}
+
+int RegisterDemoLayerC(const CrimsonModMenuApiV1* api, const char* mod_id) {
+    CrimsonDrawLayer config = {0};
+    if (!api || !CRIMSON_API_HAS(*api, set_draw_layer) || !CRIMSON_API_HAS(*api, submit_draw_commands)) return 0;
+    config.struct_size = sizeof(config);
+    config.layer.fields = CRIMSON_OVERLAY_CONTENT | CRIMSON_OVERLAY_ORDER | CRIMSON_OVERLAY_ENABLED | CRIMSON_OVERLAY_PRE_FG;
+    config.layer.display_name = "Demo Guide";
+    config.layer.on_render = DrawDemoLayerC;
+    config.layer.user_data = (void*)api;
+    config.layer.z_order = 5;
+    config.layer.enabled = 1;
+    if (api->set_draw_layer(mod_id, "demo_guide", &config)) return 1;
+    config.layer.fields &= ~CRIMSON_OVERLAY_PRE_FG;
+    return api->set_draw_layer(mod_id, "demo_guide", &config);
+}
+```
+
+<!-- sdk-tabs:end -->
+
+Every example shares the same CrimsonModMenuApiV1 function table, API version 1 and registration ABI version 1. Keep callback state alive until removal completes and never block waiting for removal inside the render callback.
 
 ## Drawing scopes and fallbacks
 

@@ -1,4 +1,5 @@
 #include "overlay/cmm_dcomp_backend.h"
+#include "overlay/cmm_dcomp_damage.h"
 #include "overlay/cmm_dcomp_render_target.h"
 #include "rendering/cmm_native_composition.h"
 #include "rendering/cmm_gpu_draw.h"
@@ -12,6 +13,40 @@
 // File purpose: verify the Crimson Route independent DirectComposition backend reuses the CMM configuration entry and rejects a null game window.
 namespace cmm {
 namespace {
+// 在 4K 目标上移动小图元，验证静止帧、旧位置清理、关闭与重建的提交范围。
+// Move a small primitive on a 4K target and check idle frames, clearing the old position, closing and rebuilding.
+bool VerifyCompositionDamage() {
+    DcompDamage damage;
+    rendering::GpuDrawBatch batch;
+    const RECT full{0, 0, 3840, 2160};
+    const auto area = [&] { return damage.Compare(batch, full.right, full.bottom); };
+    const auto draw = [&](float x) {
+        batch.Begin(nullptr);
+        return batch.Shape({0, 0, 3840, 2160}, {10, 10, 10, 128}, 0, 0, 0, nullptr) &&
+               batch.Shape({x, 30, x + 80, 60}, {255, 255, 255, 255}, 0, 0, 0, nullptr);
+    };
+    if (!draw(10)) return false;
+    RECT dirty = area();
+    if (!EqualRect(&dirty, &full)) return false;
+    damage.Presented(batch);
+    if (!draw(10)) return false;
+    dirty = area();
+    if (!IsRectEmpty(&dirty) || !draw(100)) return false;
+    dirty = area();
+    const RECT expected{9, 29, 181, 61};
+    if (!EqualRect(&dirty, &expected)) return false;
+    damage.Invalidate();
+    dirty = area();
+    if (!EqualRect(&dirty, &full)) return false;
+    damage.Presented(batch);
+    batch.Begin(nullptr);
+    dirty = area();
+    if (!EqualRect(&dirty, &full)) return false;
+    damage.Presented(batch);
+    dirty = area();
+    return IsRectEmpty(&dirty);
+}
+
 constexpr UINT kProbeMessage = WM_APP + 1;
 LRESULT CALLBACK ProbeProcedure(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
     if (message == kProbeMessage) return 73;
@@ -215,7 +250,17 @@ static bool TestNativeDraw11() {
     if (FAILED(immediate->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped))) return false;
     const auto* pixels = static_cast<const std::uint8_t*>(mapped.pData);
     const auto* center = pixels + mapped.RowPitch * 16 + 16 * 4;
-    const bool result = center[2] == 128 && center[3] == 128 && pixels[3] == 0;
+    bool result = center[2] == 128 && center[3] == 128 && pixels[3] == 0;
+    immediate->Unmap(staging.Get(), 0);
+    // 局部提交只允许裁剪框内的像素再次混合，框外的旧像素必须保持原值。
+    // A partial submission may blend only inside the scissor. Existing pixels outside it must remain intact.
+    const RECT damage{15, 15, 18, 18};
+    if (!renderer.Record(immediate.Get(), target.Get(), 32, 32, batch, 0.f, {}, &damage)) return false;
+    immediate->OMSetRenderTargets(0, nullptr, nullptr);
+    immediate->CopyResource(staging.Get(), image.Get());
+    if (FAILED(immediate->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped))) return false;
+    const auto* row = static_cast<const std::uint8_t*>(mapped.pData) + mapped.RowPitch * 16;
+    result = result && row[16 * 4 + 3] > 128 && row[12 * 4 + 3] == 128;
     immediate->Unmap(staging.Get(), 0);
     return result;
 }
@@ -357,7 +402,7 @@ int TestNativeComposition() {
 
 int TestDcompBackend() {
     if (TestNativeComposition() != 0) return 1;
-    const bool result = cmm::VerifyWorkerMessageDispatch() && cmm::DcompBackendTestAccess::VerifyDiscovery() &&
+    const bool result = cmm::VerifyCompositionDamage() && cmm::VerifyWorkerMessageDispatch() && cmm::DcompBackendTestAccess::VerifyDiscovery() &&
                         cmm::DcompBackendTestAccess::Verify();
     std::printf("[%s] TestDcompBackend\n", result ? "PASS" : "FAIL");
     return result ? 0 : 1;

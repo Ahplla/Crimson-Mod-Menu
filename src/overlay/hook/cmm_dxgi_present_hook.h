@@ -18,6 +18,9 @@ using PresentFramePrepareCallback = std::function<bool(HWND gameWindow)>;
 // 菜单请求关闭通知回调
 // Callback notifying that the menu requests to close
 using PresentRequestCloseCallback = std::function<void()>;
+// 是否存在已启用且偏好帧生成前直绘的叠加层（无层时跳过全部预合成查询与同步）
+// Whether any enabled overlay layer prefers pre-frame-generation drawing (skips all pre-FG queries when false)
+using PresentPreFgHasLayersCallback = std::function<bool()>;
 
 // 与 CrimsonRoute 一致的 DXGI / Streamline Present Hook 引擎：
 // DXGI / Streamline Present hook engine aligned with CrimsonRoute:
@@ -41,13 +44,18 @@ public:
     // Singleton accessor
     static DxgiPresentHookEngine& Instance();
 
-    // 安装全部钩子并注册每帧准备/渲染/关闭回调
-    // Install all hooks and register the per-frame prepare/render/close callbacks
+    // 安装全部钩子并注册每帧准备/渲染/关闭回调；可选传入帧生成前直绘回调与存在性检查
+    // Install all hooks and register the per-frame prepare/render/close callbacks, plus optional pre-FG callbacks
     bool Start(HMODULE selfModule,
                PresentFramePrepareCallback prepareCb,
                PresentRenderCallback renderCb,
                PresentRequestCloseCallback closeCb, bool allowWindowDiscovery = false,
-               bool isolateComposition = false);
+               bool isolateComposition = false,
+               PresentRenderCallback preFgRenderCb = {},
+               PresentPreFgHasLayersCallback hasPreFgLayersCb = {});
+    // 当前线程正在执行的常规渲染回调是否应跳过已在本帧完成帧生成前直绘的图层
+    // Whether the current thread's normal render callback should skip layers already drawn pre-FG this frame
+    static bool IsPreFgRenderedThisFrame() noexcept;
     // 卸载全部钩子并释放捕获状态
     // Remove all hooks and release captured state
     bool Stop();

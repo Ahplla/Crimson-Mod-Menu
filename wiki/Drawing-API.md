@@ -77,7 +77,7 @@ A layer is a registered drawing surface with its own render callback. set_draw_l
 
 Use CRIMSON_OVERLAY_CONTENT to register content, add CRIMSON_OVERLAY_ORDER or CRIMSON_OVERLAY_ENABLED to change one property, and pass a null descriptor to remove the layer. Register the mod first, keep the client and the user data alive while the layer exists, and remove the layer before unregistering. A command layer draws through the same command kinds as a custom row, so the drawing code in the later groups runs unchanged inside a layer callback.
 
-The field mask values are CRIMSON_OVERLAY_CONTENT 1, CRIMSON_OVERLAY_ORDER 2, CRIMSON_OVERLAY_ENABLED 4 and CRIMSON_OVERLAY_GAME_FRAME 8. CRIMSON_OVERLAY_ALL is 7. Request game-frame access only when the layer needs it, and check the registration result.
+The field mask values are CRIMSON_OVERLAY_CONTENT 1, CRIMSON_OVERLAY_ORDER 2, CRIMSON_OVERLAY_ENABLED 4, CRIMSON_OVERLAY_GAME_FRAME 8 and CRIMSON_OVERLAY_PRE_FG 16. CRIMSON_OVERLAY_ALL is 7. Request game-frame access only when the layer needs it, and check the registration result. Add CRIMSON_OVERLAY_PRE_FG with CRIMSON_OVERLAY_CONTENT when a layer should draw before frame generation if compatible and automatically fall back to the normal pass otherwise.
 
 <!-- sdk-tabs:start -->
 
@@ -293,9 +293,9 @@ A line command draws one segment between two points with the stroke width from t
 
 Every one of those curve helpers flattens into line commands before submission, with a default of 24 segments and counts clamped to 1 through 128. The C API has no curve kind, so a C mod runs the same arithmetic and submits the resulting line commands or a path stroke. A path stroke draws a round capped polyline from a vertex list of at least two points.
 
-Submit a continuous route as one stroke to preserve its joins and opacity. The current host accepts up to 65,536 points per stroke command. Fill commands and the path builder retain their 1,024 point limit. Earlier hosts can reject a stroke above 1,024 points.
+Submit a continuous path as one stroke to preserve its joins and opacity. The current host accepts up to 65,536 points per stroke command. Fill commands and the path builder retain their 1,024 point limit. Earlier hosts can reject a stroke above 1,024 points.
 
-The latest C++ SDK also offers FlushClipBatches for large lists of filled navigation shapes, text, images and paths with ellipse clips. It synthesizes balanced clip scopes at the submission boundaries. Each batch is accepted independently, and the call returns false if any batch is rejected. Use Flush for an atomic submission or when recording other states, effects or render targets.
+The latest C++ SDK also offers FlushClipBatches for large lists of filled demo shapes, text, images and paths with ellipse clips. It synthesizes balanced clip scopes at the submission boundaries. Each batch is accepted independently, and the call returns false if any batch is rejected. Use Flush for an atomic submission or when recording other states, effects or render targets.
 
 <!-- sdk-tabs:start -->
 

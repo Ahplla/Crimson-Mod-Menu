@@ -277,7 +277,7 @@ int StartModC(void) {
 
 ## 2. Install multi-mod safe hooks
 
-Route function hooks through Crimson Mod Menu's unified scanner and managed hook engine so multiple mods hooking the same function chain safely and pause automatically when disabled by the player.
+Forward function hooks through Crimson Mod Menu's unified scanner and managed hook engine so multiple mods hooking the same function chain safely and pause automatically when disabled by the player.
 
 <!-- sdk-tabs:start -->
 

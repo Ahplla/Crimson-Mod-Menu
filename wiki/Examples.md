@@ -318,7 +318,7 @@ The row displays an activation count and increments it on a normalized activatio
 
 The full example uses three matching SDK variants in [Custom Pages and Rows](Pages.md).
 
-For a dedicated registration, set user_data to the CounterRow instance, on_custom_row_render to DrawCounterRow, and on_custom_row_input to CounterInput. Return MakeCounterRow in the tab content. A mod with several features can place CounterRow inside its main state and route the callbacks to that member.
+For a dedicated registration, set user_data to the CounterRow instance, on_custom_row_render to DrawCounterRow, and on_custom_row_input to CounterInput. Return MakeCounterRow in the tab content. A mod with several features can place CounterRow inside its main state and forward the callbacks to that member.
 
 ## Example 10. Localized metadata
 
@@ -326,7 +326,7 @@ Populate the translation map before registration, then keep it immutable while r
 
 The full example uses three matching SDK variants in [Localization](Localization.md).
 
-Register LocalizedInfo as get_mod_info and pass the ModTranslations instance through user_data, or route it through a member of your main mod state. Each successful query returns a complete pair of name and description pointers with stable lifetime.
+Register LocalizedInfo as get_mod_info and pass the ModTranslations instance through user_data, or forward it through a member of your main mod state. Each successful query returns a complete pair of name and description pointers with stable lifetime.
 
 ## Example 11. A chart in a settings row
 

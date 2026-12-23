@@ -1,4 +1,5 @@
 #include "cmm_ui_font_preview.h"
+#include "cmm_ui_text_shadow.h"
 #include "../cmm_system_fonts.h"
 #include "../cmm_font_loader.h"
 #include "../../core/cmm_log.h"
@@ -92,32 +93,22 @@ FontPreviewPixels RasterizeFontPreview(const FontPreviewRequest& request) {
     const int clipRight = static_cast<int>(std::ceil(padX + request.phaseX + request.width * request.scaleX));
     const int clipBottom = static_cast<int>(std::ceil(padY + request.phaseY + request.height * request.scaleY));
     std::vector<rendering::PositionedGlyph> glyphs;
-    struct Raster {
-        rendering::GlyphMask mask;
-        float x, y;
-    };
-    std::vector<Raster> raster;
-    auto paint = [&](const Raster& glyph, bool shadow) {
-        const auto& mask = glyph.mask;
-        const int left = static_cast<int>(std::round(glyph.x + (shadow ? shadowOffset * request.scaleX : 0)));
-        const int top = static_cast<int>(std::round(glyph.y + (shadow ? shadowOffset * request.scaleY : 0)));
+    // [GameCSS] cdcommon_font.css:10 .font-text-main 先合成正文覆盖率，整段共用一张阴影遮罩。
+    // [GameCSS] cdcommon_font.css:10 .font-text-main combines body coverage into one mask for the preview shadow.
+    std::vector<std::uint8_t> coverage(size_t(result.width) * result.height);
+    auto paint = [&](const rendering::GlyphMask& mask, int left, int top) {
         const int width = static_cast<int>(std::ceil(mask.width * stretchX));
         const int x0 = (std::max)(clipLeft, left);
         const int y0 = (std::max)(clipTop, top);
-        const int x1 = (std::min)(left + width, clipRight + (shadow ? int(std::ceil(shadowOffset * request.scaleX)) : 0));
-        const int y1 = (std::min)(top + static_cast<int>(mask.height),
-            clipBottom + (shadow ? int(std::ceil(shadowOffset * request.scaleY)) : 0));
+        const int x1 = (std::min)(left + width, clipRight);
+        const int y1 = (std::min)(top + static_cast<int>(mask.height), clipBottom);
         if (x0 >= x1 || y0 >= y1) return;
-        const unsigned color = shadow ? 24u : 255u;
         for (int y = y0; y < y1; ++y) {
-            auto* dst = result.pixels.data() + (size_t(y) * result.width + x0) * 4;
-            for (int x = x0; x < x1; ++x, dst += 4) {
+            auto* dst = coverage.data() + size_t(y) * result.width;
+            for (int x = x0; x < x1; ++x) {
                 const auto sourceX = (std::min)(mask.width - 1, static_cast<unsigned>((x - left) / stretchX));
                 const unsigned alpha = mask.coverage[size_t(y-top) * mask.width + sourceX];
-                const unsigned inverse = 255 - alpha;
-                for (int c = 0; c < 3; ++c)
-                    dst[c] = static_cast<BYTE>((color * alpha + dst[c] * inverse + 127) / 255);
-                dst[3] = static_cast<BYTE>(alpha + (dst[3] * inverse + 127) / 255);
+                dst[x] = static_cast<BYTE>(alpha + (dst[x] * (255 - alpha) + 127) / 255);
             }
         }
     };
@@ -137,16 +128,39 @@ FontPreviewPixels RasterizeFontPreview(const FontPreviewRequest& request) {
         } else {
             remaining = {};
         }
-        raster.clear();
         for (const auto& glyph : glyphs) {
             rendering::GlyphMask mask;
             if (!font->Rasterize(glyph.index, fontPixels, mask) || !mask.width || !mask.height) continue;
             const float x = padX + request.phaseX + (glyph.x + mask.left) * stretchX;
             const float y = baseline + glyph.y - mask.top;
-            raster.push_back({std::move(mask), x, y});
+            paint(mask, static_cast<int>(std::round(x)), static_cast<int>(std::round(y)));
         }
-        for (const auto& glyph : raster) paint(glyph, true);
-        for (const auto& glyph : raster) paint(glyph, false);
+    }
+    // [GameCSS] cdcommon_font.css:10 .font-text-main text-shadow 为 2px 2px 1px #181818，按设备缩放后线性采样。
+    // [GameCSS] cdcommon_font.css:10 .font-text-main text-shadow: 2px 2px 1px #181818, sampled linearly at device scale.
+    std::vector<std::uint8_t> shadow;
+    if (!FilterGameTextShadowCoverage(coverage, result.width, result.height, request.scaleX, request.scaleY, shadow))
+        throw std::runtime_error("Font preview shadow filtering failed");
+    const float dx = shadowOffset * request.scaleX, dy = shadowOffset * request.scaleY;
+    const auto ix = static_cast<UINT>(dx), iy = static_cast<UINT>(dy);
+    const float fx = dx - ix, fy = dy - iy;
+    for (UINT y = 0; y < result.height; ++y) {
+        for (UINT x = 0; x < result.width; ++x) {
+            const size_t i = size_t(y) * result.width + x;
+            const unsigned body = coverage[i];
+            unsigned behind = 0;
+            if (x >= ix && y >= iy) {
+                const size_t j = size_t(y - iy) * result.width + x - ix;
+                const auto row = [&](size_t k) {
+                    return shadow[k] * (1.f - fx) + (x > ix ? shadow[k - 1] * fx : 0.f);
+                };
+                const float alpha = row(j) * (1.f - fy) + (y > iy ? row(j - result.width) * fy : 0.f);
+                behind = static_cast<unsigned>(std::lround(alpha * (255 - body) / 255.f));
+            }
+            auto* dst = result.pixels.data() + i * 4;
+            dst[0] = dst[1] = dst[2] = static_cast<BYTE>(body + (24 * behind + 127) / 255);
+            dst[3] = static_cast<BYTE>(body + behind);
+        }
     }
     return result;
 }

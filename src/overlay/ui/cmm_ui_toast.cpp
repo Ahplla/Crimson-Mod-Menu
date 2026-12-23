@@ -47,7 +47,16 @@ void UiController::RenderToasts(gfx::Surface* dc, float width, float height,
         // 图层只承载不透明度，裁剪已由上方裁剪矩形完成。
         // The layer carries the opacity alone; the clip rectangle above already limits the content.
         if (alpha<1) dc->PushLayer(alpha);
-        m_theme.DrawTextStroked(dc,value,format,bounds,brush,false,1);
+        // [GameCSS] cdcommon_font.css:6-45 的 font-text-* 类只有 text-shadow: 2px 2px 1px #181818，没有 text-stroke；
+        // [GameCSS] cdcommon_font.css:6-45 font-text-* classes carry only text-shadow: 2px 2px 1px #181818, no text-stroke.
+        // 原生描边只属于可选的 .font-stroke-common（#18181860）与 templatecommon.css:361 的 keyguide（#00000066），
+        // Native strokes belong only to the opt-in .font-stroke-common (#18181860) and the templatecommon.css:361
+        // toast 正文未使用这些类，此处必须传 0 不描边。
+        // keyguide (#00000066), which toast bodies do not use, so this call must pass 0 (no stroke).
+        // 旧代码传 1，d620203 让 strokeAlpha 生效后会给每个字形叠加 255 不透明纯黑膨胀描边，形成“死黑”粗边。
+        // The old code passed 1, and once d620203 made strokeAlpha live that stacked a 255-alpha pure black
+        // dilation stroke on every glyph, producing the dead-black outline.
+        m_theme.DrawTextStroked(dc,value,format,bounds,brush,false,0.0f);
         if (alpha<1) dc->PopLayer();
         dc->PopAxisAlignedClip();
     };
