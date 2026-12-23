@@ -80,6 +80,29 @@ int TestTrampolineTable() {
     return 0;
 }
 
+int TestVisiblePackets() {
+    cmm::XInputVisiblePackets packets;
+    const auto read = [&](DWORD user, DWORD packet, SHORT right, bool edited) {
+        XINPUT_STATE state{};
+        state.dwPacketNumber = packet;
+        state.Gamepad.sThumbRX = right;
+        packets.Publish(user, ERROR_SUCCESS, &state, edited);
+        return state.dwPacketNumber;
+    };
+    XI_EXPECT(read(0, 6, 0, false) == 6);
+    XI_EXPECT(read(0, 10, 16000, false) == 10);
+    XI_EXPECT(read(0, 10, 0, true) == 11);
+    XI_EXPECT(read(0, 11, 0, true) == 11);
+    XI_EXPECT(read(0, 11, 16000, false) == 12);
+    XI_EXPECT(read(0, 12, 0, false) == 13);
+    XI_EXPECT(read(1, MAXDWORD, 16000, false) == MAXDWORD);
+    XI_EXPECT(read(1, MAXDWORD, 0, true) == 0);
+    XI_EXPECT(read(0, 12, 0, false) == 13);
+    packets.Publish(0, ERROR_DEVICE_NOT_CONNECTED, nullptr, false);
+    XI_EXPECT(read(0, 42, 0, false) == 42);
+    return 0;
+}
+
 int TestDisconnectedPollGate() {
     cmm::XInputDisconnectedPollGate gate;
     XI_EXPECT(gate.ShouldPoll(0, 5000));
@@ -187,6 +210,7 @@ int TestGamepadForegroundGate() {
 }
 
 int TestXInputHooksAndCursorClip() {
+    if (TestVisiblePackets() != 0) return 1;
     if (TestTrampolineTable() != 0) return 1;
     if (TestDisconnectedPollGate() != 0) return 1;
     if (TestCursorClipTracker() != 0) return 1;
