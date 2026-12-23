@@ -941,13 +941,13 @@ CrimsonModOverlayRenderFn receives layer_id, ctx, and user_data. Draw during thi
 
 | CrimsonOverlayRenderContext field | Meaning |
 | --- | --- |
-| d2d1_render_target | Reserved legacy field. Always null on 1.7.0 |
-| dwrite_factory | Reserved legacy field. Always null on 1.7.0 |
+| d2d1_render_target | Reserved legacy field. Always null on 1.8.0 |
+| dwrite_factory | Reserved legacy field. Always null on 1.8.0 |
 | width, height | Screen dimensions in pixels |
 | menu_open | 1 while the settings menu is open |
 | hdr_mode | 0 for SDR, 1 for scRGB, 2 for HDR10 PQ |
 | paper_white_nits | Reference white luminance for HDR presentation |
-| font_collection | Reserved legacy field. Always null on 1.7.0 |
+| font_collection | Reserved legacy field. Always null on 1.8.0 |
 | font_family_name | Recommended game font family for the current language |
 
 Overlay dimensions use screen pixels, whereas custom menu pages use virtual coordinates documented in [Pages](Pages.md). Use [commands](#submitting-commands) to draw, and get_font_info for copied font metadata.

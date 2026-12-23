@@ -4,7 +4,7 @@
 
 | Version dimension | Value | Meaning |
 | --- | --- | --- |
-| Product version | 1.7.0 | Crimson Mod Menu product identity covered by this edition |
+| Product version | 1.8.0 | Crimson Mod Menu product identity covered by this edition |
 | API version | 1 | The single function table obtained through CrimsonModMenu_GetApi |
 | Registration ABI version | 1 | Value supplied in CrimsonModRegistration.abi_version |
 | Function table | CrimsonModMenuApiV1 | 137 function slots covering public mod features (1104 bytes on Windows x64) |
@@ -158,7 +158,7 @@ Each page on the wiki labels its samples with the same three SDK headings. This 
 | Layer state polling | Worker loops that skip work while a layer is disabled | [Querying layer state](Overlays.md#querying-layer-state) |
 | Borrowed layer state | user_data that stays valid as long as the layer and its callbacks | [Registering a layer](Overlays.md#registering-a-layer) |
 | Owned layer state (CrimsonCallbackLifetime, the set_overlay_layer_owned successor) | user_data with a thread safe retain and release pair | [Lifetime](Overlays.md#lifetime) |
-| Direct2D render target in a render context | Reserved and always null on 1.7.0 | [Render callback](Overlays.md#render-callback), [Older text drawing calls](Text.md#retired-drawing-compatibility) |
+| Direct2D render target in a render context | Reserved and always null on 1.8.0 | [Render callback](Overlays.md#render-callback), [Older text drawing calls](Text.md#retired-drawing-compatibility) |
 | Text drawing through draw_text_utf8, draw_text_wide, draw_text_editor | A compiled binary that calls the retired slots | [Older text drawing calls](Text.md#retired-drawing-compatibility), [Compatibility](Overlays.md#compatibility) |
 | Game font read through copy_game_font and game_font_revision | A compiled binary or an OwnedFont integration on an older host | [Fonts](Fonts.md#host-text-font-changes-and-fallback), [Borrowed and owned fonts](Fonts.md#font-information-lifetime) |
 | Version 1 table prefix of 200 to 1104 bytes | A mod that must run on a host returning a shorter table | [Compatible table prefixes](#compatible-table-prefixes) |

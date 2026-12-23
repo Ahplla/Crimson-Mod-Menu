@@ -1,4 +1,4 @@
-[size=5]Crimson Mod Menu 1.7.0[/size]
+[size=5]Crimson Mod Menu 1.8.0[/size]
 
 [b]Problem Reports[/b]
 
@@ -6,6 +6,32 @@ Report issues and feedback on GitHub Issues: [url=https://github.com/dofo7777/Cr
 Official Discord server: [url=https://discord.gg/ddgbFyhcxB]https://discord.gg/ddgbFyhcxB[/url]
 
 [size=5][b]Changelog[/b][/size]
+
+[size=4][b]1.8.0 - 2026-12-23[/b][/size]
+
+[b]Rendering & Performance[/b]
+
+[list]
+[*]Optimized DirectComposition mode with cached render targets, triple buffering, and a single swap chain, reducing per-frame overhead.
+[*]Unified pre-frame-generation drawing into a single recording per frame, eliminating redundant draw submissions.
+[*]Added damage tracking for rendered overlays so only successfully presented batches are retained.
+[*]A busy overlay pass now skips compositing instead of blocking the native Present call.
+[/list]
+
+[b]Input & Controls[/b]
+
+[list]
+[*]XInput packet numbers now stay consistent when gamepad state is filtered, preventing the game from detecting anomalous input jumps while the menu is open.
+[/list]
+
+[b]For Mod Authors[/b]
+
+[list]
+[*]Added the CRIMSON_OVERLAY_PRE_FG flag for overlay layers that must render before frame generation.
+[*]Improved unit test coverage for overlay layer ownership, lifetime verification, and pre-FG rendering preferences.
+[/list]
+
+Special thanks to Ahplla for their pull requests and testing!
 
 [size=4][b]1.7.0 - 2026-12-20[/b][/size]
 
