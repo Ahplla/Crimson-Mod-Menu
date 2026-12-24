@@ -407,7 +407,9 @@ float TileGradient(float t, float tiling, float scale, float offset) {
     if (tiling == 0) return saturate(t + offset);
     t = t * (scale > 0 ? scale : 1) + offset;
     return tiling == 2 ? 1 - abs(frac(t * 0.5) * 2 - 1) : frac(t);
-}
+})hlsl"
+// Split the shader before the pixel entry point to avoid MSVC C2026.
+R"hlsl(
 float4 PS(Vertex input) : SV_TARGET {
     Instance item = instances[input.shapeId];
     float kind = item.params.x;
