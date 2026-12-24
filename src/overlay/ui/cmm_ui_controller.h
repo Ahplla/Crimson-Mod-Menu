@@ -1,6 +1,7 @@
 #pragma once
 
 #include "cmm_ui_model.h"
+#include "../cmm_menu_toggle.h"
 #include "cmm_ui_theme.h"
 #include "cmm_ui_click_effect.h"
 #include "cmm_radial_menu.h"
@@ -76,6 +77,7 @@ public:
     std::size_t GetSelectedRowIndex() const noexcept { return m_model.selectedRowIndex; }
 
 #ifdef CMM_UNIT_TESTS
+    friend struct MenuCloseTestAccess;
     friend struct RadialFavoritesTestAccess;
     friend struct NativeInputTestAccess;
     friend struct DialogExitTestAccess;
@@ -221,6 +223,7 @@ private:
     // 统一处理关闭菜单请求（若存在未保存修改则弹出保存询问弹窗）；返回 false 表示立即关闭菜单
     // Unified menu-close request handler (opens save prompt when unsaved changes exist); returns false to close immediately
     bool RequestCloseMenu();
+    bool HandleCloseHotkey(MenuToggleClock::time_point now);
 
     // 打开游戏设置风格文件浏览/保存模态框
     // Open the game-settings-styled file browser / save dialog modal
@@ -322,6 +325,7 @@ private:
     void SyncHostControlsPage(const ActiveCustomPage& page, const std::string& langCode);
     bool LeaveHostControlsPage(bool closeMenu);
     float m_frameSeconds = 0;
+    MenuToggleClock::time_point m_lastOpen = MenuToggleClock::time_point::min();
 
     // 布局锁（两个配置都会编译）：无守卫前缀的偏移锁定为生产配置。CMM_UNIT_TESTS 数据成员一律置于类尾，
     // 因此带与不带该宏编译时前缀完全一致；任何把守卫成员移回类中、或改动前缀的改动都会让断言失败。
