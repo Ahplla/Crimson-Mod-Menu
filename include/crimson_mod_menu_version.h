@@ -11,7 +11,7 @@
 #define CRIMSON_MOD_MENU_VERSION_MINOR 8
 // 修订号
 // Patch version
-#define CRIMSON_MOD_MENU_VERSION_PATCH 0
+#define CRIMSON_MOD_MENU_VERSION_PATCH 1
 // 组合版本字符串（用于资源文件与界面显示）
 // Combined version string (used by the RC resource and UI display)
-#define CRIMSON_MOD_MENU_VERSION_STRING "1.8.0"
+#define CRIMSON_MOD_MENU_VERSION_STRING "1.8.1"

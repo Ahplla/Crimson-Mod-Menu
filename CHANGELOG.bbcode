@@ -1,4 +1,4 @@
-[size=5]Crimson Mod Menu 1.8.0[/size]
+[size=5]Crimson Mod Menu 1.8.1[/size]
 
 [b]Problem Reports[/b]
 
@@ -6,6 +6,16 @@ Report issues and feedback on GitHub Issues: [url=https://github.com/dofo7777/Cr
 Official Discord server: [url=https://discord.gg/ddgbFyhcxB]https://discord.gg/ddgbFyhcxB[/url]
 
 [size=5][b]Changelog[/b][/size]
+
+[size=4][b]1.8.1 - 2026-12-24[/b][/size]
+
+[b]Rendering & Performance[/b]
+
+[list]
+[*]Fixed the menu, overlay drawing, mod drawing and the toggle hotkey stopping completely while frame generation is enabled. A frame-generation proxy can swap the swap-chain vtable after capture, which dropped the Present hook from the call chain, and nothing reinstalled it.
+[*]Added background verification of swap-chain hooks that additively reinstalls inline hooks on new vtable slot targets, without removing or fighting third-party hooks.
+[*]Added hook integrity diagnostics that log vtable swaps, slot target modules and the conflicter module occupying a function entry, so bypass mechanisms are visible in the log file.
+[/list]
 
 [size=4][b]1.8.0 - 2026-12-23[/b][/size]
 
