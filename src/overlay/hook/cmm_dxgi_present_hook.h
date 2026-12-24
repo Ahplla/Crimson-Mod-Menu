@@ -17,7 +17,7 @@ namespace cmm::hook {
 using PresentFramePrepareCallback = std::function<bool(HWND gameWindow)>;
 // 菜单请求关闭通知回调
 // Callback notifying that the menu requests to close
-using PresentRequestCloseCallback = std::function<void()>;
+using PresentRequestCloseCallback = std::function<void(bool targetUnavailable)>;
 // 是否存在已启用且偏好帧生成前直绘的叠加层（无层时跳过全部预合成查询与同步）
 // Whether any enabled overlay layer prefers pre-frame-generation drawing (skips all pre-FG queries when false)
 using PresentPreFgHasLayersCallback = std::function<bool()>;
@@ -143,6 +143,8 @@ void ResetCapturedSwapChains();
 void RegisterCapturedSwapChain(std::uintptr_t identity, HWND outputWindow);
 std::size_t CountCapturedSwapChainsForWindow(HWND outputWindow);
 void StoreResizePresentQueues(std::uintptr_t identity, bool valid, unsigned bufferCount);
+PresentTarget TestPresentTarget(IDXGISwapChain* chain, ID3D12CommandQueue* queue);
+PresentTarget TestResizeTarget(IDXGISwapChain3* chain, UINT count, IUnknown* const* queues);
 bool CheckNativeQueue(IDXGISwapChain3* chain, ID3D12CommandQueue* initial,
                       IUnknown* const* queues, ID3D12CommandQueue* expected);
 // -1 无记录，0 创建期队列，1 逐缓冲队列，2 等待有效队列
