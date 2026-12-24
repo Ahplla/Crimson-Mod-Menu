@@ -567,7 +567,16 @@ bool Overlay::Start(HMODULE selfModule) {
 
     // 关闭请求回调：菜单淡出结束后彻底停止渲染
     // Close-request callback: runs once menu fade-out completes
-    auto closeCb = [this]() {
+    auto closeCb = [this](bool targetUnavailable) {
+        if (targetUnavailable) {
+            if (!IsOpen() && !IsClosing() && !IsRadialVisible()) return;
+            LogWarn("present_target_unavailable=1; action=release_menu_input");
+            if (IsRadialVisible()) {
+                OverlayRenderer::Instance().Controller().Radial().Reset();
+                FinishRadialClose();
+            }
+            if (IsOpen()) Close();
+        }
         FinishClose();
     };
 
