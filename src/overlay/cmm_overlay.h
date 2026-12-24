@@ -4,6 +4,7 @@
 #include <atomic>
 #include <cstdint>
 #include "cmm_dcomp_backend.h"
+#include "cmm_menu_toggle.h"
 #include "ui/cmm_ui_widgets.h"
 
 // 本文件：cmm::Overlay 叠加层宿主类声明 —— 安装 DXGI Present 钩子、驱动后台输入维护线程并管理菜单开关状态
@@ -52,9 +53,6 @@ public:
     // 每帧在输入采样前统一更新菜单或弹窗的输入隔离。
     // Update input isolation for menus or dialogs before each frame's input sampling.
     void PrepareDialogs();
-    // 切换菜单开关（带 250ms 防抖）
-    // Toggle the menu (with a 250 ms debounce)
-    void ToggleOpen();
     // 打开轮盘快捷菜单：与菜单相同地隔离游戏输入，并把光标移到轮盘中心。
     // Open the radial quick menu: isolate game input like the menu and move the cursor to the wheel center.
     void OpenRadial();
@@ -116,9 +114,11 @@ private:
     // 常驻打开请求被丢弃是否已经记录，避免未消费的请求每帧刷屏
     // Whether a persistently dropped open request was already logged, so an unconsumed request cannot spam
     bool               m_requestDroppedLogged = false;
-    // 上次切换开关的 GetTickCount64 节拍，用于防抖
-    // Tick count of the last toggle, used for debouncing
-    ULONGLONG          m_lastToggleTick = 0;
+#ifdef CMM_UNIT_TESTS
+    friend struct MenuToggleTestAccess;
+#endif
+    bool TryOpenFromHotkey(MenuToggleClock::time_point now);
+    MenuToggleClock::time_point m_lastClose = MenuToggleClock::time_point::min();
     ui::HoldGesture    m_radialOpenHold{};
     bool               m_radialHoldPending = false;
     ULONGLONG          m_radialPromptAppearTick = 0;
