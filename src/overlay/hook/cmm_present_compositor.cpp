@@ -307,6 +307,8 @@ void PresentBackend::ReleaseGpuResourcesInternal(bool waitForGpu) {
         WaitD3D12Idle();
         if (!IsD3D12GpuIdle()) return;
     }
+    m_loggedTargets = 0;
+    m_discardedRecording = false;
     m_nativeDraw12 = {};
     m_hdrDraw12 = {};
     m_nativeDraw11 = {};
@@ -1095,10 +1097,12 @@ std::size_t PresentBackend::AvailableSlot(ID3D12CommandQueue* queue, bool& queue
     return kFrameSlots;
 }
 
-bool PresentBackend::SubmitD3D12(IDXGISwapChain* swapChain, ID3D12CommandQueue* queueOverride,
+bool PresentBackend::SubmitD3D12(const PresentTarget& present,
                                  const rendering::GpuDrawBatch& nativeBatch, bool clearTarget,
-                                 bool isPreFg) {
-    ID3D12CommandQueue* activeQueue = queueOverride ? queueOverride : m_d3d12Queue;
+                                 PresentBackend* preFgRecording) {
+    const bool isPreFg = preFgRecording != nullptr;
+    auto* swapChain = present.chain;
+    auto* activeQueue = present.queue.Get();
     if (!m_d3d12Device || !activeQueue || !m_fence) return false;
     const int mode = GetColorMode();
     const bool hdrPq = mode == 2;
@@ -1110,9 +1114,9 @@ bool PresentBackend::SubmitD3D12(IDXGISwapChain* swapChain, ID3D12CommandQueue* 
     if (m_gpuSubmitFailed.load(std::memory_order_acquire)) return false;
     // 设备被移除则永久失败关闭（fail-closed），避免继续向坏设备提交命令
     // If the device was removed, fail closed permanently instead of submitting to a dead device
-    if (FAILED(m_d3d12Device->GetDeviceRemovedReason())) {
+    if (const HRESULT reason = m_d3d12Device->GetDeviceRemovedReason(); FAILED(reason)) {
         m_gpuSubmitFailed.store(true, std::memory_order_release);
-        LogError("D3D12 device removed; overlay GPU submit fail-closed");
+        LogError("D3D12 device removed before submit; reason=0x%08X", static_cast<unsigned>(reason));
         return false;
     }
 
@@ -1120,12 +1124,20 @@ bool PresentBackend::SubmitD3D12(IDXGISwapChain* swapChain, ID3D12CommandQueue* 
     const auto slot = AvailableSlot(activeQueue, queueChanged);
     if (slot == kFrameSlots) return false;
 
-    if (!swapChain || !m_rtvHeap) return false;
-    IDXGISwapChain3* swapChain3 = nullptr;
-    if (FAILED(swapChain->QueryInterface(__uuidof(IDXGISwapChain3), reinterpret_cast<void**>(&swapChain3))) || !swapChain3)
-        return false;
-    const UINT bbIndex = swapChain3->GetCurrentBackBufferIndex();
-    swapChain3->Release();
+    if (!swapChain || !m_rtvHeap || !present.Current("acquire")) return false;
+    const UINT bbIndex = present.index;
+    // 取消的命令列表可能已更新图集上传状态。仅在之前的工作完成后重建绘制缓存。
+    // Recording can update atlas upload state before execution. Retire older GPU work
+    // before discarding caches from a cancelled list, without waiting on Present.
+    if (m_discardedRecording) {
+        if (!IsD3D12GpuIdle()) return false;
+        m_nativeDraw12 = {};
+        m_hdrDraw12 = {};
+        const bool copyRequested = m_copyGameFrame;
+        ReleaseGameFrameTexture();
+        m_copyGameFrame = copyRequested;
+        m_discardedRecording = false;
+    }
     // RTV 堆按上限预留，索引上限用堆容量而不是本链缓冲数
     // The RTV heap is sized to the cap, so the index bound follows the heap capacity rather than this chain's buffer count
     if (bbIndex >= kMaxBackBuffers) return false;
@@ -1138,6 +1150,7 @@ bool PresentBackend::SubmitD3D12(IDXGISwapChain* swapChain, ID3D12CommandQueue* 
     if (FAILED(swapChain->GetBuffer(bbIndex, __uuidof(ID3D12Resource), reinterpret_cast<void**>(&bbRef.p))) || !bbRef.p)
         return false;
 
+    if (!present.Current("record")) return false;
     auto* draw = EnsureDraw12(hdrPq);
     if (!draw) return false;
     auto* alloc = m_allocators[slot];
@@ -1273,11 +1286,6 @@ bool PresentBackend::SubmitD3D12(IDXGISwapChain* swapChain, ID3D12CommandQueue* 
         barrier(m_overlayTex, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
     }
     const bool hasInstances = !nativeBatch.Instances().empty();
-    if (!isPreFg) {
-        ++m_audit.frames;
-        if (hasInstances) ++m_audit.drawnFrames; else ++m_audit.emptyFrames;
-        if (clearTarget && !hasInstances) ++m_audit.clearedWithoutInstances;
-    }
     if (hdrPq || clearTarget) {
         constexpr float transparent[4]{};
         list->ClearRenderTargetView(target, transparent, 0, nullptr);
@@ -1305,6 +1313,7 @@ bool PresentBackend::SubmitD3D12(IDXGISwapChain* swapChain, ID3D12CommandQueue* 
     if (!draw->Record(list, static_cast<unsigned>(slot), target, m_width, m_height, nativeBatch, white,
                       gameFrame)) {
         list->Close();
+        m_discardedRecording = true;
         return false;
     }
     if (hdrPq) {
@@ -1339,11 +1348,29 @@ bool PresentBackend::SubmitD3D12(IDXGISwapChain* swapChain, ID3D12CommandQueue* 
         return false;
     }
 
-    // 命令列表已就绪，之后不再回退，原生回调只在选定的交换链上执行一次。
-    // With the command list ready, run native callbacks once on the final target before dispatch.
-    if (isPreFg) DispatchPreFgPresent(swapChain, activeQueue);
+    // 回调可引起新的呈现。执行过回调的批次不能在另一条链上重放。
+    // A callback can advance presentation. Never replay it on the other chain.
+    if (isPreFg) {
+        if (!present.Current("pre_callback")) {
+            m_discardedRecording = true;
+            return false;
+        }
+        if (ModRegistry::Instance().HasPresentLayers()) {
+            preFgRecording->m_overlayBatchPending = false;
+            DispatchPreFgPresent(swapChain, activeQueue);
+        }
+    }
     ID3D12CommandList* lists[] = { list };
+    if (!present.Current("execute")) {
+        m_discardedRecording = true;
+        return false;
+    }
     activeQueue->ExecuteCommandLists(1, lists);
+    if (!isPreFg) {
+        ++m_audit.frames;
+        if (hasInstances) ++m_audit.drawnFrames; else ++m_audit.emptyFrames;
+        if (clearTarget && !hasInstances) ++m_audit.clearedWithoutInstances;
+    }
     if (queueChanged) {
         activeQueue->AddRef();
         SafeRelease(&m_lastSubmitQueue);
@@ -1359,15 +1386,26 @@ bool PresentBackend::SubmitD3D12(IDXGISwapChain* swapChain, ID3D12CommandQueue* 
     m_nextSlot = (slot + 1) % kFrameSlots;
     if (m_completionSignalPending) {
         m_gpuSubmitFailed.store(true, std::memory_order_release);
-        LogError("D3D12 overlay signal failed: completion=0x%08X slot=%zu",
-                 static_cast<unsigned>(completionSignal), slot);
+        LogError("D3D12 overlay signal failed: completion=0x%08X slot=%zu reason=0x%08X",
+                 static_cast<unsigned>(completionSignal), slot,
+                 static_cast<unsigned>(m_d3d12Device->GetDeviceRemovedReason()));
         return false;
     }
 
-    if (FAILED(m_d3d12Device->GetDeviceRemovedReason())) {
+    const HRESULT reason = m_d3d12Device->GetDeviceRemovedReason();
+    if (FAILED(reason)) {
         m_gpuSubmitFailed.store(true, std::memory_order_release);
-        LogError("D3D12 device removed after submit; overlay GPU submit fail-closed");
+        LogError("D3D12 device removed after submit; reason=0x%08X; source=%s; index=%u; revision=%llu",
+                 static_cast<unsigned>(reason), present.Source(), bbIndex,
+                 static_cast<unsigned long long>(present.revision));
         return false;
+    }
+    const unsigned targetBit = 1u << ((present.native ? 1 : 0) | (present.perBuffer ? 2 : 0) | (isPreFg ? 4 : 0));
+    if (hasInstances && !(m_loggedTargets & targetBit)) {
+        m_loggedTargets |= targetBit;
+        LogInfo("present_first_draw=1; chain=%s; source=%s; revision=%llu; index=%u; pre_fg=%d",
+                present.native ? "inner" : "app", present.Source(),
+                static_cast<unsigned long long>(present.revision), bbIndex, isPreFg ? 1 : 0);
     }
     return true;
 }
@@ -1708,8 +1746,9 @@ void PresentBackend::DispatchPreFgPresent(IDXGISwapChain* chain, ID3D12CommandQu
     registry.RenderPresentLayers({sizeof(CrimsonPresentFrame), 0, chain, queue});
 }
 
-bool PresentBackend::SubmitPreparedPreFg(IDXGISwapChain* swapChain, ID3D12CommandQueue* directQueue,
-                                         PresentBackend& recording) {
+bool PresentBackend::SubmitPreparedPreFg(const PresentTarget& present, PresentBackend& recording) {
+    auto* swapChain = present.chain;
+    auto* directQueue = present.queue.Get();
     if (!recording.m_overlayBatchPending || !directQueue || m_swapChain != swapChain ||
         !CanSubmitPreFgOn(swapChain) || !QueueMatchesSwapChainDevice(swapChain, directQueue)) return false;
     if (&recording != this && (!recording.CanSubmitPreFgOn(swapChain) ||
@@ -1717,20 +1756,23 @@ bool PresentBackend::SubmitPreparedPreFg(IDXGISwapChain* swapChain, ID3D12Comman
 
     const auto& batch = recording.m_overlayBatch;
     if (batch.Instances().empty()) {
+        if (!present.Current("pre_empty")) return false;
         DispatchPreFgPresent(swapChain, directQueue);
     } else {
         // 已执行命令后，即使围栏通知失败也不能在另一条队列重复绘制。
         // Once commands execute, even a failed fence signal must not cause a second draw.
         const auto previous = m_nextFenceValue;
-        if (!SubmitD3D12(swapChain, directQueue, batch, false, true) && m_nextFenceValue == previous)
-            return false;
+        if (!SubmitD3D12(present, batch, false, &recording) && m_nextFenceValue == previous)
+            return !recording.m_overlayBatchPending;
     }
     recording.m_overlayBatchPending = false;
     return true;
 }
 
 PresentBackend::FrameResult PresentBackend::SubmitPreparedOverlay(
-    IDXGISwapChain* swapChain, ID3D12CommandQueue* perFrameQueue) {
+    const PresentTarget& present) {
+    auto* swapChain = present.chain;
+    auto* perFrameQueue = present.queue.Get();
     FrameResult res{};
     if (!m_bound || !m_overlayBatchPending) return res;
     // 不再持有缓冲引用后，未被钩住的 resize 或同地址重建不会失败；描述不一致时请求重绑并跳过本帧
@@ -1739,9 +1781,10 @@ PresentBackend::FrameResult PresentBackend::SubmitPreparedOverlay(
         res.swapChainChanged = true;
         return res;
     }
-    if (ModRegistry::Instance().HasPresentLayers())
-        ModRegistry::Instance().RenderPresentLayers({sizeof(CrimsonPresentFrame), 0, swapChain,
-            perFrameQueue ? perFrameQueue : m_d3d12Queue});
+    if (ModRegistry::Instance().HasPresentLayers()) {
+        if (m_isD3D12 && !present.Current("callback")) return res;
+        ModRegistry::Instance().RenderPresentLayers({sizeof(CrimsonPresentFrame), 0, swapChain, perFrameQueue});
+    }
     // 没有待提交的批次（本帧未录制，或录制失败、菜单已关闭）就什么都不画：叠加层不再有可复用的纹理来源。
     // Nothing is drawn while no batch is pending (this frame recorded nothing, the record failed, or the menu is
     // closed): the overlay has no reusable texture source any more.
@@ -1756,12 +1799,13 @@ PresentBackend::FrameResult PresentBackend::SubmitPreparedOverlay(
     // and its generated frames share one UI draw. The batch only holds instances recorded after this frame's Begin(),
     // and m_overlayBatchPending stays false when nothing was recorded, so a second submit can never draw a previous
     // frame's instances; one submit records the batch exactly once, so nothing is drawn twice.
-    res.submitted = m_isD3D12 ? SubmitD3D12(swapChain, perFrameQueue, m_overlayBatch)
+    res.submitted = m_isD3D12 ? SubmitD3D12(present, m_overlayBatch)
                              : SubmitD3D11(swapChain, m_overlayBatch);
     return res;
 }
 
-bool PresentBackend::SubmitNativeHud(IDXGISwapChain* swapChain, ID3D12CommandQueue* queue, bool clearTarget) {
+bool PresentBackend::SubmitNativeHud(const PresentTarget& present, bool clearTarget) {
+    auto* swapChain = present.chain;
     if (!m_bound || !SwapChainMatchesBinding(swapChain)) return false;
     LARGE_INTEGER start{}, frequency{};
     const bool measure = Diagnostics::Instance().Enabled() && QueryPerformanceFrequency(&frequency) &&
@@ -1798,7 +1842,7 @@ bool PresentBackend::SubmitNativeHud(IDXGISwapChain* swapChain, ID3D12CommandQue
     // leak into HUD frames that have no consumer, and a backdrop the HUD itself declares takes effect this
     // very frame.
     m_copyGameFrame = m_nativeHudBatch.GameFrameRequested() && EnsureGameFrameTexture();
-    const bool submitted = m_isD3D12 ? SubmitD3D12(swapChain, queue, m_nativeHudBatch, clearTarget)
+    const bool submitted = m_isD3D12 ? SubmitD3D12(present, m_nativeHudBatch, clearTarget)
                                      : SubmitD3D11(swapChain, m_nativeHudBatch);
     if (submitted && measure) {
         LARGE_INTEGER end{};
@@ -1812,8 +1856,9 @@ bool PresentBackend::SubmitNativeHud(IDXGISwapChain* swapChain, ID3D12CommandQue
 // 渲染一帧并提交：菜单回调录制进 GPU 批次，由 D3D12 或 D3D11 原生绘制一次提交
 // Render and submit one frame: the menu callback records into a GPU batch that D3D12 or D3D11 draws natively in one submission
 PresentBackend::FrameResult PresentBackend::RenderAndSubmit(
-    IDXGISwapChain* swapChain, ID3D12CommandQueue* perFrameQueue,
-    HMODULE selfModule, const PresentRenderCallback& renderCb) {
+    const PresentTarget& present, HMODULE selfModule, const PresentRenderCallback& renderCb) {
+    auto* swapChain = present.chain;
+    auto* perFrameQueue = present.queue.Get();
     FrameResult res{};
     if (!m_bound || !renderCb) return res;
     if (!SwapChainMatchesBinding(swapChain)) {
@@ -1821,9 +1866,10 @@ PresentBackend::FrameResult PresentBackend::RenderAndSubmit(
         return res;
     }
 
-    if (ModRegistry::Instance().HasPresentLayers())
-        ModRegistry::Instance().RenderPresentLayers({sizeof(CrimsonPresentFrame), 0, swapChain,
-            perFrameQueue ? perFrameQueue : m_d3d12Queue});
+    if (ModRegistry::Instance().HasPresentLayers()) {
+        if (m_isD3D12 && !present.Current("callback")) return res;
+        ModRegistry::Instance().RenderPresentLayers({sizeof(CrimsonPresentFrame), 0, swapChain, perFrameQueue});
+    }
     if (nativeOnlyFrame) {
         res.keepOpen = true;
         res.submitted = true;
@@ -1834,7 +1880,7 @@ PresentBackend::FrameResult PresentBackend::RenderAndSubmit(
         // Only the compact performance overlay wants to draw: report submitted only when it really drew, and never
         // claim a submission while the font is not ready.
         res.keepOpen = true;
-        res.submitted = SubmitNativeHud(swapChain, perFrameQueue);
+        res.submitted = SubmitNativeHud(present);
         return res;
     }
     res = RenderOverlayOnly(selfModule, renderCb);
@@ -1855,7 +1901,7 @@ PresentBackend::FrameResult PresentBackend::RenderAndSubmit(
         ++m_audit.retainedFrames;
     }
 
-    res.submitted = m_isD3D12 ? SubmitD3D12(swapChain, perFrameQueue, m_overlayBatch)
+    res.submitted = m_isD3D12 ? SubmitD3D12(present, m_overlayBatch)
                              : SubmitD3D11(swapChain, m_overlayBatch);
     return res;
 }
