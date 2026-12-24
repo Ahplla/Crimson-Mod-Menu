@@ -291,6 +291,7 @@ void UiController::NotifyOpened() {
     m_model.resetHold = {};
     m_model.holdScope.clear();
     m_model.tooltip.Hide();
+    m_lastOpen = MenuToggleClock::now();
     m_model.openAnimStartTick = GetTickCount64();
     // 关闭淡出途中重新打开时保持当前进度继续淡入，避免亮度跳变
     // When reopened mid fade-out keep the current progress so brightness never jumps
@@ -1032,6 +1033,12 @@ void UiController::JumpToSearchResult(std::size_t resultIndex) {
     m_model.search.editing = false;
     m_model.search.query.clear();
     CancelTextEdit();
+}
+
+// 打开后忽略残余开关热键，其余关闭请求仍走原来的确认流程。
+// Keep the menu open on a residual toggle and preserve the normal close prompt otherwise.
+bool UiController::HandleCloseHotkey(MenuToggleClock::time_point now) {
+    return !MenuToggleReady(m_lastOpen, now) || RequestCloseMenu();
 }
 
 // 统一处理关闭菜单请求（详情页存在未保存修改且未开启自动保存时弹出询问弹窗）；返回 false 表示立即关闭菜单
@@ -4131,12 +4138,7 @@ bool UiController::ProcessInputsCore(const ViewportMetrics& vp, const std::vecto
         if (DispatchFocusedCustomRowAction(act)) continue;
         switch (act) {
             case OverlayAction::ToggleOpen:
-                // 开关热键（默认 F5）：打开后 200ms 内忽略残余关闭请求，防止连按抖动
-                // Toggle hotkey (default F5): ignore residual close within 200ms after opening to prevent rapid-toggle bounce
-                if (GetTickCount64() - m_model.openAnimStartTick < 200ull) {
-                    return true;
-                }
-                return RequestCloseMenu();
+                return HandleCloseHotkey(MenuToggleClock::now());
 
             case OverlayAction::BackOrClose:
                 if (!m_model.search.query.empty()) {

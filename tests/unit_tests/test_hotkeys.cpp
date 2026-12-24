@@ -11,6 +11,24 @@
 #include <cstdio>
 #include <thread>
 
+namespace cmm {
+struct MenuToggleTestAccess {
+    static bool Reopen(Overlay& overlay, std::chrono::milliseconds elapsed) {
+        return overlay.m_lastClose != MenuToggleClock::time_point::min() &&
+               overlay.TryOpenFromHotkey(overlay.m_lastClose + elapsed);
+    }
+};
+}
+
+namespace cmm::ui {
+struct MenuCloseTestAccess {
+    static bool KeepOpen(UiController& controller, std::chrono::milliseconds elapsed) {
+        return controller.m_lastOpen != MenuToggleClock::time_point::min() &&
+               controller.HandleCloseHotkey(controller.m_lastOpen + elapsed);
+    }
+};
+}
+
 namespace {
 static_assert(sizeof(CrimsonHotkeyListener) == 64 && offsetof(CrimsonHotkeyListener, on_triggered) == 40);
 static_assert(sizeof(CrimsonHotkeyEvent) == 56 && offsetof(CrimsonHotkeyEvent, gamepad_index) == 48);
@@ -160,9 +178,20 @@ int TestHotkeyListeners() {
     overlay.FinishClose();
     sample(); HOTKEY_CHECK(events.count == 0);
     release(); pressBoth(); HOTKEY_CHECK(events.count == 2);
-    std::this_thread::sleep_for(std::chrono::milliseconds(260));
-    overlay.ToggleOpen();
-    HOTKEY_CHECK(overlay.IsOpen());
+    // 直接向两个热键入口传入边界时间，避免依赖线程调度或系统节拍。
+    // Exercise both hotkey paths at the boundary without sleeping or sampling system ticks.
+    using namespace std::chrono_literals;
+    constexpr auto delay = 200ms;
+    HOTKEY_CHECK(cmm::MenuToggleReady(cmm::MenuToggleClock::time_point::min(), {}));
+    HOTKEY_CHECK(!cmm::MenuToggleTestAccess::Reopen(overlay, delay - 1ms) && !overlay.IsOpen());
+    HOTKEY_CHECK(cmm::MenuToggleTestAccess::Reopen(overlay, delay) && overlay.IsOpen());
+    auto& controller = cmm::OverlayRenderer::Instance().Controller();
+    HOTKEY_CHECK(cmm::ui::MenuCloseTestAccess::KeepOpen(controller, delay - 1ms));
+    HOTKEY_CHECK(!cmm::ui::MenuCloseTestAccess::KeepOpen(controller, delay));
+    overlay.Close();
+    overlay.FinishClose();
+    HOTKEY_CHECK(cmm::MenuToggleTestAccess::Reopen(overlay, delay + 1ms) && overlay.IsOpen());
+    HOTKEY_CHECK(!cmm::ui::MenuCloseTestAccess::KeepOpen(controller, delay + 1ms));
     release(); pressBoth(); HOTKEY_CHECK(events.count == 2);
     overlay.Close(); overlay.FinishClose();
     sample(); HOTKEY_CHECK(events.count == 2);

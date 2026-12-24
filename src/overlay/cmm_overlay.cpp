@@ -45,7 +45,6 @@ bool Overlay::BlocksModHotkeys() const {
 // Open the menu: set the flag and notify the input and renderer subsystems
 void Overlay::Open() {
     m_openRequested.store(false, std::memory_order_release);
-    m_lastToggleTick = GetTickCount64();
     m_isClosing.store(false, std::memory_order_release);
     m_isOpen.store(true, std::memory_order_release);
     OverlayInput::Instance().SetMenuOpen(true);
@@ -57,7 +56,7 @@ void Overlay::Open() {
 // Begin closing the menu: isolate input throughout the fade, then let the closing-key guard consume the remaining Esc cycle.
 void Overlay::Close() {
     const bool wasOpen = m_isOpen.exchange(false, std::memory_order_acq_rel);
-    m_lastToggleTick = GetTickCount64();
+    m_lastClose = MenuToggleClock::now();
     if (wasOpen) {
         m_isClosing.store(true, std::memory_order_release);
         OverlayRenderer::Instance().NotifyClosing();
@@ -73,14 +72,12 @@ void Overlay::FinishClose() {
     LogInfo("Present Mod Menu closed");
 }
 
-// 切换菜单开关；250ms 内的重复触发会被忽略（防抖）
-// Toggle the menu; repeats within 250 ms are ignored (debounce)
-void Overlay::ToggleOpen() {
-    const ULONGLONG now = GetTickCount64();
-    if (now - m_lastToggleTick < 250) return;
-    m_lastToggleTick = now;
-    if (IsOpen()) Close();
-    else Open();
+// 关闭后忽略残余开关热键，避免立即重新打开。
+// Ignore residual hotkey actions just after closing.
+bool Overlay::TryOpenFromHotkey(MenuToggleClock::time_point now) {
+    if (!MenuToggleReady(m_lastClose, now)) return false;
+    Open();
+    return true;
 }
 
 bool Overlay::IsRadialVisible() const {
@@ -357,12 +354,7 @@ bool Overlay::Start(HMODULE selfModule) {
                 }
                 if (readyToOpen) {
                     for (OverlayAction a : acts) {
-                        // 关闭后 200ms 内忽略残余 ToggleOpen，防止刚关又弹回。
-                        // Ignore residual ToggleOpen within 200 ms after closing to prevent close-then-reopen bounce.
-                        if (a == OverlayAction::ToggleOpen && (now - m_lastToggleTick >= 200)) {
-                            Open();
-                            break;
-                        }
+                        if (a == OverlayAction::ToggleOpen && TryOpenFromHotkey(MenuToggleClock::now())) break;
                         // 轮盘只在完整菜单关闭、游戏窗口在前台时由触发键长按打开（前台已在输入采样中检查）。
                         // The radial opens from holding its trigger only while the full menu is closed and the game is foreground (checked during input sampling).
                         if (a == OverlayAction::RadialTrigger) {
