@@ -8,6 +8,7 @@
 #include <d3d12.h>
 #include "rendering/cmm_gfx.h"
 #include <dxgi1_4.h>
+#include <wrl/client.h>
 #include "rendering/cmm_gpu_draw.h"
 
 #include <array>
@@ -72,6 +73,21 @@ std::uintptr_t CanonicalComIdentityToken(IUnknown* obj);
 bool SameCanonicalComIdentity(IUnknown* left, IUnknown* right);
 bool QueueMatchesSwapChainDevice(IDXGISwapChain* swapChain, ID3D12CommandQueue* queue);
 
+// 每次呈现只选择一次队列与缓冲。目标仅在当前呈现调用中有效。
+// Select the queue and buffer together. This target lives only for the current Present call.
+struct PresentTarget {
+    IDXGISwapChain* chain = nullptr;
+    Microsoft::WRL::ComPtr<IDXGISwapChain3> chain3;
+    Microsoft::WRL::ComPtr<ID3D12CommandQueue> queue;
+    std::uint64_t revision = 0;
+    UINT index = 0;
+    bool native = false;
+    bool perBuffer = false;
+
+    bool Current(const char* stage) const;
+    const char* Source() const { return perBuffer ? "resize1" : (native ? "inner_factory" : "factory"); }
+};
+
 // Present 渲染后端：D3D12 与 D3D11 GPU 绘制及合成
 // Present render backend: D3D12 and D3D11 GPU drawing and compositing
 // 菜单回调把界面记录进 GPU 实例批次，由原生命令列表一次提交；零 D3D11On12、零第三方代理设备冲突，完整支持 SDR sRGB / scRGB / HDR10 PQ (Full & Studio)
@@ -109,7 +125,7 @@ public:
     // Whether layers may be submitted directly to the application swap chain before frame generation (D3D12 only, matching device, size and format)
     bool CanSubmitPreFgOn(IDXGISwapChain* swapChain) const;
     bool PreparePreFg(IDXGISwapChain* chain, ID3D12CommandQueue* queue, DXGI_COLOR_SPACE_TYPE color);
-    bool SubmitNativeHud(IDXGISwapChain* swapChain, ID3D12CommandQueue* queue, bool clearTarget = false);
+    bool SubmitNativeHud(const PresentTarget& present, bool clearTarget = false);
 
     // 彻底释放全部资源（包括缓存的合成着色器字节码）
     // Release everything, including the cached composite shader blobs
@@ -135,7 +151,7 @@ public:
         // The swap chain's size/format differs from the bound state (untracked resize or recreate at the same address); a rebind is needed
         bool swapChainChanged = false;
     };
-    FrameResult RenderAndSubmit(IDXGISwapChain* swapChain, ID3D12CommandQueue* perFrameQueue,
+    FrameResult RenderAndSubmit(const PresentTarget& present,
                                 HMODULE selfModule, const PresentRenderCallback& renderCb);
 
     // 每个应用帧只录制一份完整批次，由选中的交换链提交。
@@ -144,11 +160,11 @@ public:
 
     // 后置合成可为多个生成帧复用同一份录制。
     // Post-FG compositing may reuse the recording across generated frames.
-    FrameResult SubmitPreparedOverlay(IDXGISwapChain* swapChain, ID3D12CommandQueue* perFrameQueue);
+    FrameResult SubmitPreparedOverlay(const PresentTarget& present);
 
     // 成功后消费整批命令，提交前失败则保留原批次供后置合成。
     // Consume the entire batch on dispatch or leave it available for fallback on an earlier failure.
-    bool SubmitPreparedPreFg(IDXGISwapChain* swapChain, ID3D12CommandQueue* directQueue,
+    bool SubmitPreparedPreFg(const PresentTarget& present,
                              PresentBackend& recording);
 
     // 游戏画面副本（供带模糊的层采样）。副本在菜单绘制之前从本帧后台缓冲整帧拷入宿主自有纹理，
@@ -255,9 +271,9 @@ private:
     // 通过 D3D12 命令队列提交当前帧
     // Submit the current frame through a D3D12 command queue
     void DispatchPreFgPresent(IDXGISwapChain* chain, ID3D12CommandQueue* queue);
-    bool SubmitD3D12(IDXGISwapChain* swapChain, ID3D12CommandQueue* queueOverride,
+    bool SubmitD3D12(const PresentTarget& present,
                      const rendering::GpuDrawBatch& nativeBatch, bool clearTarget = false,
-                     bool isPreFg = false);
+                     PresentBackend* preFgRecording = nullptr);
     // 通过 D3D11 设备上下文提交当前帧
     // Submit the current frame through a D3D11 device context
     bool SubmitD3D11(IDXGISwapChain* swapChain, const rendering::GpuDrawBatch& nativeBatch);
@@ -392,6 +408,8 @@ private:
     bool                      m_copyGameFrame = false;
     // 提交审计（回归测试读取）；与仅测试使用的录制失败注入。
     // The submit audit (read by the regression test) and the test-only record-failure injection.
+    bool m_discardedRecording = false;
+    unsigned m_loggedTargets = 0;
     SubmitAudit               m_audit;
     // 绘制对象初始化失败后只记一次日志，成功时复位。
     // A failed draw-object initialization logs once per failure streak and resets on success.

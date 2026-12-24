@@ -110,47 +110,48 @@ std::size_t g_nextCapturedD3D12QueueSlot = 0;
 
 // 应用链与内部链的 ResizeBuffers1 队列相互独立。不能按窗口猜测队列。
 // Resolve the presenting chain by identity. A proxy can share its window with a different queue.
-// 复用入口处的交换链身份，只有逐缓冲队列才需要查询后台缓冲序号。
-// Reuse the chain identity from entry. Only per-buffer queues need a back-buffer index.
-// 捕获表忙时跳过本次提交，避免在持有渲染锁时等待另一条呈现流。
-// Skip a busy capture table instead of waiting for another presentation stream under the render lock.
-ID3D12CommandQueue* FindCapturedPresentQueue(IDXGISwapChain* swapChain, std::uintptr_t identity) {
-    if (!swapChain || !identity) return nullptr;
-    Microsoft::WRL::ComPtr<ID3D12CommandQueue> queue;
+// 任意重建或队列更换使在途选择失效，提交时无需再锁捕获表。
+// Conservatively invalidate outstanding selections on any recapture or remap.
+// Validation on the submit path never waits for the capture mutex.
+std::atomic<std::uint64_t> g_captureRevision{1};
+
+PresentTarget SelectPresentTarget(IDXGISwapChain* swapChain, std::uintptr_t identity) {
+    PresentTarget target;
+    target.chain = swapChain;
+    if (!swapChain || !identity) return target;
     std::optional<ResizeQueues> perBuffer;
     {
         std::unique_lock lock(g_capturedD3D12QueueMutex, std::try_to_lock);
-        if (!lock) return nullptr;
+        if (!lock) return target;
         for (auto& captured : g_capturedD3D12Queues) {
             const auto* resize = captured.ForChain(identity);
             if (!resize) continue;
-            if (resize->observed) {
-                perBuffer = *resize;
-            } else {
-                queue = resize == &captured.nativeResize ? captured.nativeCommandQueue : captured.commandQueue;
-            }
+            target.revision = g_captureRevision.load(std::memory_order_acquire);
+            target.native = resize == &captured.nativeResize;
+            target.perBuffer = resize->observed;
+            if (resize->observed) perBuffer = *resize;
+            else target.queue = target.native ? captured.nativeCommandQueue : captured.commandQueue;
             break;
         }
     }
-    if (perBuffer) {
-        Microsoft::WRL::ComPtr<IDXGISwapChain3> chain3;
-        if (FAILED(swapChain->QueryInterface(IID_PPV_ARGS(&chain3))) || !chain3) return nullptr;
-        const UINT index = chain3->GetCurrentBackBufferIndex();
-        if (index >= perBuffer->count || index >= perBuffer->buffers.size()) return nullptr;
-        queue = std::move(perBuffer->buffers[index]);
+    if (!target.queue && !perBuffer) return target;
+    if (FAILED(swapChain->QueryInterface(IID_PPV_ARGS(&target.chain3))) || !target.chain3) {
+        target.queue.Reset();
+        return target;
     }
-    if (!queue || !QueueMatchesSwapChainDevice(swapChain, queue.Get())) return nullptr;
-    return queue.Detach();
-}
-
-ID3D12CommandQueue* FindCapturedPresentQueue(IDXGISwapChain* swapChain) {
-    return FindCapturedPresentQueue(swapChain, CanonicalComIdentityToken(swapChain));
+    target.index = target.chain3->GetCurrentBackBufferIndex();
+    if (perBuffer && target.index < perBuffer->count && target.index < perBuffer->buffers.size())
+        target.queue = std::move(perBuffer->buffers[target.index]);
+    if (target.queue && !QueueMatchesSwapChainDevice(swapChain, target.queue.Get()))
+        target.queue.Reset();
+    return target;
 }
 
 // 释放一条捕获记录持有的队列引用并清空该槽位
 // Release the queue references held by one capture record and clear the slot
 void ClearCapturedD3D12Queue(CapturedD3D12Queue* captured) {
     if (!captured) return;
+    g_captureRevision.fetch_add(1, std::memory_order_release);
     SafeRelease(&captured->commandQueue);
     SafeRelease(&captured->nativeCommandQueue);
     *captured = {};
@@ -204,6 +205,7 @@ bool StoreResizePresentQueues(std::uintptr_t identity, ResizeQueues next) {
     std::lock_guard lock(g_capturedD3D12QueueMutex);
     for (auto& captured : g_capturedD3D12Queues) {
         if (auto* state = captured.ForChain(identity)) {
+            g_captureRevision.fetch_add(1, std::memory_order_release);
             std::swap(*state, next);
             return true;
         }
@@ -677,10 +679,14 @@ void ApplyPendingColor(std::uintptr_t identity, std::uintptr_t pairedIdentity) {
                     if (capture.nativeSwapChain &&
                         capture.nativeSwapChainIdentity != 0 &&
                         capture.nativeSwapChainIdentity != capture.appSwapChainIdentity &&
-                        capture.nativeCommandQueue) {
+                        (capture.nativeResize.observed ? capture.nativeResize.count != 0
+                                                       : capture.nativeCommandQueue != nullptr)) {
                         pairedNativeSwapChain = capture.nativeSwapChain;
                         pairedNativeIdentity = capture.nativeSwapChainIdentity;
-                        pairedNativeQueue = capture.nativeCommandQueue;
+                        // 此处仅用于绑定设备，实际提交按当前缓冲选择队列。
+                        // Only used to bind the device. The native Present selects its own buffer.
+                        pairedNativeQueue = capture.nativeResize.observed
+                            ? capture.nativeResize.buffers[0].Get() : capture.nativeCommandQueue;
                         pairedNativeQueue->AddRef();
                     }
                 }
@@ -735,8 +741,8 @@ void ApplyPendingColor(std::uintptr_t identity, std::uintptr_t pairedIdentity) {
         // 即使推迟重绑也不能重放已在插帧前消费的批次。
         // A deferred rebind must never replay a batch consumed before frame generation.
         if (!g_postFgOverlayReady.load(std::memory_order_acquire)) return;
-        pairedNativeQueue = FindCapturedPresentQueue(swapChain, swapChainIdentity);
-        if (!pairedNativeQueue) return;
+        const auto target = SelectPresentTarget(swapChain, swapChainIdentity);
+        if (!target.queue || !target.native) return;
         if (!g_backend.CanSubmitOn(swapChain)) {
             const bool hintValid =
                 g_presentColorSpaceHintValid.load(std::memory_order_acquire) != 0 &&
@@ -744,12 +750,12 @@ void ApplyPendingColor(std::uintptr_t identity, std::uintptr_t pairedIdentity) {
                  (pairedAppIdentity && g_presentColorSpaceHintIdentity == pairedAppIdentity));
             const auto hintCs = static_cast<DXGI_COLOR_SPACE_TYPE>(
                 g_presentColorSpaceHint.load(std::memory_order_acquire));
-            pairedNativeQueue->AddRef();
-            if (!g_backend.BindD3D12(swapChain, pairedNativeQueue, hintCs, hintValid)) {
+            target.queue->AddRef();
+            if (!g_backend.BindD3D12(swapChain, target.queue.Get(), hintCs, hintValid)) {
                 return;
             }
         }
-        const auto res = g_backend.SubmitPreparedOverlay(swapChain, pairedNativeQueue);
+        const auto res = g_backend.SubmitPreparedOverlay(target);
         if (res.swapChainChanged || g_backend.IsGpuSubmitFailed()) {
             g_postFgOverlayReady.store(false, std::memory_order_release);
             RequestPresentRebind();
@@ -917,7 +923,7 @@ void ApplyPendingColor(std::uintptr_t identity, std::uintptr_t pairedIdentity) {
             return;
         }
         if (!res.keepOpen) {
-            if (g_closeCb) g_closeCb();
+            if (g_closeCb) g_closeCb(false);
             return;
         }
         if (res.recreateTarget) {
@@ -928,8 +934,8 @@ void ApplyPendingColor(std::uintptr_t identity, std::uintptr_t pairedIdentity) {
 
         bool preFgHandled = false;
         if (wantsPreFg && now >= g_preFgRetryAfterTick) {
-            Microsoft::WRL::ComPtr<ID3D12CommandQueue> appQueue;
-            appQueue.Attach(FindCapturedPresentQueue(swapChain, swapChainIdentity));
+            const auto appTarget = SelectPresentTarget(swapChain, swapChainIdentity);
+            const auto& appQueue = appTarget.queue;
             if (!appQueue) {
                 if ((g_preFgFallbackLoggedMask.fetch_or(kPreFgFallbackNoAppQueue, std::memory_order_acq_rel) &
                      kPreFgFallbackNoAppQueue) == 0) {
@@ -949,7 +955,7 @@ void ApplyPendingColor(std::uintptr_t identity, std::uintptr_t pairedIdentity) {
                 const auto color = static_cast<DXGI_COLOR_SPACE_TYPE>(g_backend.GetBoundColorSpace());
                 const bool ready = !isolated || backend.PreparePreFg(swapChain, appQueue.Get(), color);
                 if (!isolated && g_preFgBackend.IsBound()) g_preFgBackend.TryReleaseGpuResourcesWithoutWait();
-                preFgHandled = ready && backend.SubmitPreparedPreFg(swapChain, appQueue.Get(), g_backend);
+                preFgHandled = ready && backend.SubmitPreparedPreFg(appTarget, g_backend);
                 if (!ready || backend.IsGpuSubmitFailed()) g_preFgRetryAfterTick = now + 1000;
                 if (preFgHandled) {
                     if (!g_preFgActiveLogged.exchange(true, std::memory_order_acq_rel)) {
@@ -976,7 +982,14 @@ void ApplyPendingColor(std::uintptr_t identity, std::uintptr_t pairedIdentity) {
     }
 
     g_postFgOverlayReady.store(false, std::memory_order_release);
-    ID3D12CommandQueue* frameQueue = FindCapturedPresentQueue(swapChain, swapChainIdentity);
+    const auto target = SelectPresentTarget(swapChain, swapChainIdentity);
+    auto* frameQueue = target.queue.Get();
+    if (target.revision && !frameQueue) {
+        // 无有效映射时释放菜单输入，不能使用旧队列。
+        // A known chain lost its queue mapping. Release menu input instead of using a stale queue.
+        if (g_closeCb) g_closeCb(true);
+        return;
+    }
     if (!frameQueue && g_backend.IsD3D12() && g_backend.CanSubmitOn(swapChain)) return;
 
     if (!g_backend.CanSubmitOn(swapChain)) {
@@ -998,23 +1011,20 @@ void ApplyPendingColor(std::uintptr_t identity, std::uintptr_t pairedIdentity) {
 // 两种后端都绑定失败：冷却 1000ms 后再试，避免逐帧重试
 // Both backends failed to bind: cool down for 1000ms before retrying to avoid per-frame retries
         if (!bound) {
-            SafeRelease(&frameQueue);
             g_rendererRetryAfterTick.store(now + 1000,
                                            std::memory_order_relaxed);
             return;
         }
     }
 
-    const auto res = g_backend.RenderAndSubmit(swapChain, frameQueue,
-                                               g_selfModule, g_renderCb);
-    SafeRelease(&frameQueue);
+    const auto res = g_backend.RenderAndSubmit(target, g_selfModule, g_renderCb);
 
     if (res.swapChainChanged || g_backend.IsGpuSubmitFailed()) {
         RequestPresentRebind();
         if (g_backend.IsGpuSubmitFailed())
             g_rendererRetryAfterTick.store(now + 250, std::memory_order_relaxed);
     } else if (!res.keepOpen && g_closeCb) {
-        g_closeCb();
+        g_closeCb(false);
 // 渲染目标被重建：冷却 250ms 后重试绑定
 // Render target was recreated: cool down 250ms before rebinding
     } else if (res.recreateTarget) {
@@ -1219,9 +1229,7 @@ HRESULT STDMETHODCALLTYPE ResizeBuffers1Hook(DxgiResizeBuffers1Fn original,
         ? original(swapChain, bufferCount, width, height, format, flags,
                    nodeMasks, presentQueues)
         : E_FAIL;
-    if (SUCCEEDED(result) && presentQueues) {
-        CaptureResizePresentQueues(swapChain, bufferCount, presentQueues);
-    }
+    if (SUCCEEDED(result)) CaptureResizePresentQueues(swapChain, bufferCount, presentQueues);
     StorePresentResizeResult(tracked, result);
     return result;
 }
@@ -1559,10 +1567,10 @@ bool CapturePresentSwapChain(IUnknown* device, IDXGISwapChain* swapChain,
     } else if (nativeSwapChain && nativeSwapChainIdentity != 0 &&
                nativeSwapChainIdentity != appSwapChainIdentity) {
         (void)InstallRealSwapChainHooks(nativeSwapChain, true);
-        if (QueueMatchesSwapChainDevice(nativeSwapChain, queue)) {
-            effectiveNativeQueue = queue;
-            effectiveNativeQueue->AddRef();
-        }
+        // 仅解包无法确认内部队列。保持应用链提交，直到内部队列来源明确。
+        // Unwrapping alone cannot establish ownership. Keep drawing at the application
+        // boundary instead of lending its queue to a distinct inner chain.
+        LogInfo("present_inner_queue=unverified; fallback=application");
     }
     const bool hooksAvailable = InstallRealSwapChainHooks(hookSwapChain, true);
     const std::uintptr_t hookSwapChainIdentity =
@@ -1973,6 +1981,23 @@ bool InstallDxgiFactoryExportHooks(bool allowDelayedNativeProbe = false) {
 
 } // namespace
 
+bool PresentTarget::Current(const char* stage) const {
+    if (!queue || !chain3) return false;
+    const UINT current = chain3->GetCurrentBackBufferIndex();
+    const auto live = g_captureRevision.load(std::memory_order_acquire);
+    if (index == current && revision == live && !g_resizeInProgress.load(std::memory_order_acquire))
+        return true;
+    static std::atomic<ULONGLONG> nextLog{0};
+    const auto now = GetTickCount64();
+    auto next = nextLog.load(std::memory_order_relaxed);
+    if (now >= next && nextLog.compare_exchange_strong(next, now + 5000, std::memory_order_relaxed)) {
+        LogWarn("present_target_skipped=1; stage=%s; chain=%s; source=%s; revision=%llu; live=%llu; "
+                "selected=%u; current=%u", stage, native ? "inner" : "app", Source(),
+                static_cast<unsigned long long>(revision), static_cast<unsigned long long>(live), index, current);
+    }
+    return false;
+}
+
 // 单例访问
 // Singleton accessor
 DxgiPresentHookEngine& DxgiPresentHookEngine::Instance() {
@@ -2031,6 +2056,7 @@ bool DxgiPresentHookEngine::Start(HMODULE selfModule,
         LogInfo("direct_composition_isolated=1; dxgi_hooks=off; window_source=EnumWindows");
         return true;
     }
+    if (!allowWindowDiscovery) LogInfo("present_target_validation=1");
     StartModuleNotifications();
     return InstallDxgiFactoryExportHooks() || allowWindowDiscovery;
 }
@@ -2453,6 +2479,23 @@ void StoreResizePresentQueues(std::uintptr_t identity, bool valid,
     cmm::hook::StoreResizePresentQueues(identity, std::move(next));
 }
 
+PresentTarget TestPresentTarget(IDXGISwapChain* chain, ID3D12CommandQueue* queue) {
+    PresentTarget target;
+    target.chain = chain;
+    target.queue = queue;
+    target.revision = g_captureRevision.load(std::memory_order_acquire);
+    if (queue && SUCCEEDED(chain->QueryInterface(IID_PPV_ARGS(&target.chain3))))
+        target.index = target.chain3->GetCurrentBackBufferIndex();
+    return target;
+}
+
+PresentTarget TestResizeTarget(IDXGISwapChain3* chain, UINT count, IUnknown* const* queues) {
+    const auto identity = CanonicalComIdentityToken(chain);
+    if (CapturedPresentQueueOverride(identity) == -1) RegisterCapturedSwapChain(identity, nullptr);
+    CaptureResizePresentQueues(chain, count, queues);
+    return SelectPresentTarget(chain, identity);
+}
+
 bool CheckNativeQueue(IDXGISwapChain3* chain, ID3D12CommandQueue* initial,
                       IUnknown* const* queues, ID3D12CommandQueue* expected) {
     const auto identity = CanonicalComIdentityToken(chain);
@@ -2467,13 +2510,9 @@ bool CheckNativeQueue(IDXGISwapChain3* chain, ID3D12CommandQueue* initial,
     }
     CaptureResizePresentQueues(chain, 2, queues);
     StoreResizePresentQueues(1, false, 2);
-    auto* selected = FindCapturedPresentQueue(chain);
-    const bool matches = selected == expected;
-    SafeRelease(&selected);
+    const bool matches = SelectPresentTarget(chain, identity).queue.Get() == expected;
     ResetResizePresentQueues(chain);
-    selected = FindCapturedPresentQueue(chain);
-    const bool restored = selected == initial;
-    SafeRelease(&selected);
+    const bool restored = SelectPresentTarget(chain, identity).queue.Get() == initial;
     ResetCapturedSwapChains();
     return matches && restored;
 }

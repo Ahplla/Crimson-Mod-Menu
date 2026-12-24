@@ -1,7 +1,7 @@
 #include "overlay/hook/cmm_present_backend.h"
 #include "overlay/hook/cmm_dxgi_present_hook.h"
 #include "overlay/cmm_overlay_renderer.h"
-#include "overlay/hook/cmm_dxgi_present_hook.h"
+#include "test_api_access.h"
 
 #include "core/cmm_dxgi_module.h"
 #include <d3d12.h>
@@ -21,6 +21,7 @@
 namespace {
 
 using Microsoft::WRL::ComPtr;
+using cmm::hook::testing::TestPresentTarget;
 
 // 在队列上打 fence 并等待，模拟游戏在 ResizeBuffers / 重建交换链前清空自身队列。
 // Signal a fence on the queue and wait, like the game flushing its queue before ResizeBuffers / swap-chain recreation.
@@ -167,7 +168,7 @@ int VerifyHdr10(IDXGIFactory4* factory, ID3D12Device* device, ID3D12CommandQueue
     for (auto space : { DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020, DXGI_COLOR_SPACE_RGB_STUDIO_G2084_NONE_P2020 }) {
         BACKEND_EXPECT(backend.RefreshBoundColorSpace(identity, space, true));
         BACKEND_EXPECT(backend.GetColorMode() == 2);
-        auto frame = backend.RenderAndSubmit(chain.Get(), queue, self, [](cmm::gfx::Surface* rt, float, float) {
+        auto frame = backend.RenderAndSubmit(TestPresentTarget(chain.Get(), queue), self, [](cmm::gfx::Surface* rt, float, float) {
             rt->Clear(cmm::gfx::MakeColor(1, 1, 1, 1));
             return true;
         });
@@ -196,7 +197,7 @@ int VerifyHdr10(IDXGIFactory4* factory, ID3D12Device* device, ID3D12CommandQueue
             return true;
         });
         BACKEND_EXPECT(frame.submitted && backend.GameFrameCopyAvailable());
-        BACKEND_EXPECT(backend.SubmitPreparedOverlay(chain.Get(), queue).submitted);
+        BACKEND_EXPECT(backend.SubmitPreparedOverlay(TestPresentTarget(chain.Get(), queue)).submitted);
         Pixels pixels{};
         BACKEND_EXPECT((queue ? ReadPixels12(device, queue, chain.Get(), pixels)
                               : ReadPixels11(device11.Get(), ctx.Get(), chain.Get(), pixels)) == 0);
@@ -225,7 +226,7 @@ int VerifyHdr10(IDXGIFactory4* factory, ID3D12Device* device, ID3D12CommandQueue
     // 10 位缓冲区可在不调整大小的情况下切回 SDR。
     // A 10-bit buffer can return to SDR without a resize. Use the direct pipeline again.
     BACKEND_EXPECT(backend.RefreshBoundColorSpace(identity, sdr, true));
-    const auto frame = backend.RenderAndSubmit(chain.Get(), queue, self, [](cmm::gfx::Surface* rt, float, float) {
+    const auto frame = backend.RenderAndSubmit(TestPresentTarget(chain.Get(), queue), self, [](cmm::gfx::Surface* rt, float, float) {
         rt->Clear(cmm::gfx::MakeColor(1, 1, 1, 1));
         cmm::gfx::Brush* raw = nullptr;
         if (!rt->CreateSolidColorBrush({1, 1, 1, 1}, &raw)) return false;
@@ -263,12 +264,12 @@ int VerifyRoutePixels(ID3D12Device* device, ID3D12CommandQueue* queue, IDXGISwap
                       cmm::hook::PresentBackend& backend, HMODULE module) {
     struct Segment { int left, right, y; };
     for (const Segment route : { Segment{21, 43, 24}, Segment{-9, 8, 17}, Segment{0, 3, 0} }) {
-        auto frame = backend.RenderAndSubmit(chain, queue, module, [](cmm::gfx::Surface* rt, float, float) {
+        auto frame = backend.RenderAndSubmit(TestPresentTarget(chain, queue), module, [](cmm::gfx::Surface* rt, float, float) {
             rt->Clear(cmm::gfx::MakeColor(0,0,0,1));
             return true;
         });
         BACKEND_EXPECT(frame.submitted);
-        frame = backend.RenderAndSubmit(chain, queue, module, [route](cmm::gfx::Surface* rt, float, float) {
+        frame = backend.RenderAndSubmit(TestPresentTarget(chain, queue), module, [route](cmm::gfx::Surface* rt, float, float) {
             rt->Clear(cmm::gfx::MakeColor(0,0,0,0));
             cmm::gfx::Brush* raw = nullptr;
             if (!rt->CreateSolidColorBrush(cmm::gfx::MakeColor(1,1,1,1), &raw)) return false;
@@ -376,11 +377,11 @@ int TestPresentBackendBackBufferLifetime() {
     BACKEND_EXPECT(backend.RefreshBoundColorSpace(identity, DXGI_COLOR_SPACE_CUSTOM, false));
     BACKEND_EXPECT(backend.IsBound() && backend.GetColorMode() == 0);
     BACKEND_EXPECT(VerifyRoutePixels(device.Get(), queue.Get(), chain.Get(), backend, self) == 0);
-    auto frame = backend.RenderAndSubmit(chain.Get(), queue.Get(), self, draw);
+    auto frame = backend.RenderAndSubmit(TestPresentTarget(chain.Get(), queue.Get()), self, draw);
     BACKEND_EXPECT(frame.submitted && frame.keepOpen);
     BACKEND_EXPECT(SUCCEEDED(chain->Present(0, 0)));
     for (int expected = 2; expected <= 5; ++expected) {
-        frame = backend.RenderAndSubmit(chain.Get(), queue.Get(), self, draw);
+        frame = backend.RenderAndSubmit(TestPresentTarget(chain.Get(), queue.Get()), self, draw);
         BACKEND_EXPECT(drawCount == expected && frame.submitted && frame.keepOpen);
         BACKEND_EXPECT(SUCCEEDED(chain->Present(0, 0)));
     }
@@ -391,7 +392,7 @@ int TestPresentBackendBackBufferLifetime() {
     frame = backend.RenderOverlayOnly(self, draw);
     BACKEND_EXPECT(frame.keepOpen && frame.submitted && drawCount == 6);
     for (int present = 0; present < 2; ++present) {
-        frame = backend.SubmitPreparedOverlay(chain.Get(), queue.Get());
+        frame = backend.SubmitPreparedOverlay(TestPresentTarget(chain.Get(), queue.Get()));
         BACKEND_EXPECT(frame.submitted && drawCount == 6);
         BACKEND_EXPECT(SUCCEEDED(chain->Present(0, 0)));
     }
@@ -403,7 +404,7 @@ int TestPresentBackendBackBufferLifetime() {
     queue->AddRef();
     BACKEND_EXPECT(backend.BindD3D12(chain.Get(), queue.Get(), DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, false));
     BACKEND_EXPECT(backend.IsBound());
-    frame = backend.RenderAndSubmit(chain.Get(), queue.Get(), self, draw);
+    frame = backend.RenderAndSubmit(TestPresentTarget(chain.Get(), queue.Get()), self, draw);
     BACKEND_EXPECT(frame.submitted && !frame.swapChainChanged && drawCount == 7);
     BACKEND_EXPECT(SUCCEEDED(chain->Present(0, 0)));
     BACKEND_EXPECT(WaitQueueIdle(device.Get(), queue.Get()));
@@ -411,7 +412,7 @@ int TestPresentBackendBackBufferLifetime() {
     // 缓冲数变化不再算作描述不一致：帧生成的原生链与应用链缓冲数本就不同，不应因此逐帧重绑。
     // A buffer-count change no longer counts as a desc mismatch: the frame-generation native chain and the app chain differ there by design and must not trigger per-frame rebinds.
     BACKEND_EXPECT(SUCCEEDED(chain->ResizeBuffers(3, 64, 48, DXGI_FORMAT_UNKNOWN, 0)));
-    frame = backend.RenderAndSubmit(chain.Get(), queue.Get(), self, draw);
+    frame = backend.RenderAndSubmit(TestPresentTarget(chain.Get(), queue.Get()), self, draw);
     BACKEND_EXPECT(frame.submitted && !frame.swapChainChanged && drawCount == 8);
     BACKEND_EXPECT(SUCCEEDED(chain->Present(0, 0)));
     BACKEND_EXPECT(WaitQueueIdle(device.Get(), queue.Get()));
@@ -425,13 +426,13 @@ int TestPresentBackendBackBufferLifetime() {
 
     // 3. 尺寸变化被检测到：不提交、请求重绑；重绑后按新尺寸正常绘制。
     // 3. The size change is detected: nothing is submitted and a rebind is requested; after rebinding it draws at the new size.
-    frame = backend.RenderAndSubmit(chain.Get(), queue.Get(), self, draw);
+    frame = backend.RenderAndSubmit(TestPresentTarget(chain.Get(), queue.Get()), self, draw);
     BACKEND_EXPECT(frame.swapChainChanged && !frame.submitted);
     BACKEND_EXPECT(backend.TryReleaseGpuResourcesWithoutWait());
     queue->AddRef();
     BACKEND_EXPECT(backend.BindD3D12(chain.Get(), queue.Get(), DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, false));
     BACKEND_EXPECT(backend.GetWidth() == 96 && backend.GetHeight() == 72);
-    frame = backend.RenderAndSubmit(chain.Get(), queue.Get(), self, draw);
+    frame = backend.RenderAndSubmit(TestPresentTarget(chain.Get(), queue.Get()), self, draw);
     BACKEND_EXPECT(frame.submitted && !frame.swapChainChanged);
     BACKEND_EXPECT(SUCCEEDED(chain->Present(0, 0)));
     BACKEND_EXPECT(WaitQueueIdle(device.Get(), queue.Get()));
@@ -447,7 +448,7 @@ int TestPresentBackendBackBufferLifetime() {
     BACKEND_EXPECT(backend.TryReleaseGpuResourcesWithoutWait());
     queue->AddRef();
     BACKEND_EXPECT(backend.BindD3D12(recreated.Get(), queue.Get(), DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, false));
-    BACKEND_EXPECT(backend.RenderAndSubmit(recreated.Get(), queue.Get(), self, draw).submitted);
+    BACKEND_EXPECT(backend.RenderAndSubmit(TestPresentTarget(recreated.Get(), queue.Get()), self, draw).submitted);
 
     BACKEND_EXPECT(WaitQueueIdle(device.Get(), queue.Get()));
     backend.ReleaseAll();
@@ -511,30 +512,30 @@ static int TestQueueSwitch(cmm::hook::PresentBackend& backend, IDXGISwapChain* c
     // 空批次同样只消费一次，不能重新提交上帧菜单。
     // Consume empty batches too, preventing a replay of the previous menu.
     BACKEND_EXPECT(backend.RenderOverlayOnly(self, [](auto*, float, float) { return true; }).submitted);
-    BACKEND_EXPECT(isolated.SubmitPreparedPreFg(chain, first, backend));
-    BACKEND_EXPECT(!backend.SubmitPreparedOverlay(chain, first).submitted);
+    BACKEND_EXPECT(isolated.SubmitPreparedPreFg(TestPresentTarget(chain, first), backend));
+    BACKEND_EXPECT(!backend.SubmitPreparedOverlay(TestPresentTarget(chain, first)).submitted);
 
     // 暂停前置队列并填满帧槽，失败后整批命令仍能在正常队列上提交。
     // Stall the pre-FG queue and fill its slots. The entire recording stays available on failure.
     for (std::size_t i = 0; i < Backend::kFrameSlots; ++i) {
         BACKEND_EXPECT(backend.RenderOverlayOnly(self, draw).submitted);
-        BACKEND_EXPECT(isolated.SubmitPreparedPreFg(chain, first, backend));
-        BACKEND_EXPECT(!backend.SubmitPreparedOverlay(chain, first).submitted);
+        BACKEND_EXPECT(isolated.SubmitPreparedPreFg(TestPresentTarget(chain, first), backend));
+        BACKEND_EXPECT(!backend.SubmitPreparedOverlay(TestPresentTarget(chain, first)).submitted);
     }
     BACKEND_EXPECT(backend.RenderOverlayOnly(self, draw).submitted);
-    BACKEND_EXPECT(!isolated.SubmitPreparedPreFg(chain, first, backend));
+    BACKEND_EXPECT(!isolated.SubmitPreparedPreFg(TestPresentTarget(chain, first), backend));
     BACKEND_EXPECT(isolated.AuditSnapshot().busySlots == 1);
     BACKEND_EXPECT(!isolated.TryReleaseGpuResourcesWithoutWait());
     BACKEND_EXPECT(SUCCEEDED(chain->Present(0, 0)));
     BACKEND_EXPECT(chain3->GetCurrentBackBufferIndex() == 1);
     BACKEND_EXPECT(cmm::hook::testing::CheckNativeQueue(chain3.Get(), first, queues, second.Get()));
-    BACKEND_EXPECT(!isolated.SubmitPreparedPreFg(chain, second.Get(), backend));
+    BACKEND_EXPECT(!isolated.SubmitPreparedPreFg(TestPresentTarget(chain, second.Get()), backend));
     BACKEND_EXPECT(isolated.AuditSnapshot().deferredQueueSwitches == 1);
     BACKEND_EXPECT(!isolated.IsGpuSubmitFailed());
 
     // 正常队列独立完成，旧资源仍须保留。解锁后验证换队列与帧槽回收。
     // The normal queue progresses independently. Retain busy resources and verify recovery after release.
-    BACKEND_EXPECT(backend.SubmitPreparedOverlay(chain, second.Get()).submitted);
+    BACKEND_EXPECT(backend.SubmitPreparedOverlay(TestPresentTarget(chain, second.Get())).submitted);
     BACKEND_EXPECT(calls == static_cast<int>(Backend::kFrameSlots) + 1);
     BACKEND_EXPECT(SUCCEEDED(second->Signal(done.Get(), 1)));
     BACKEND_EXPECT(WaitForSingleObject(event.handle, 5000) == WAIT_OBJECT_0);
@@ -544,10 +545,66 @@ static int TestQueueSwitch(cmm::hook::PresentBackend& backend, IDXGISwapChain* c
     BACKEND_EXPECT(SUCCEEDED(gate->Signal(1)));
     BACKEND_EXPECT(WaitQueueIdle(device, first));
     BACKEND_EXPECT(backend.RenderOverlayOnly(self, draw).submitted);
-    BACKEND_EXPECT(isolated.SubmitPreparedPreFg(chain, second.Get(), backend));
-    BACKEND_EXPECT(!backend.SubmitPreparedOverlay(chain, second.Get()).submitted);
+    BACKEND_EXPECT(isolated.SubmitPreparedPreFg(TestPresentTarget(chain, second.Get()), backend));
+    BACKEND_EXPECT(!backend.SubmitPreparedOverlay(TestPresentTarget(chain, second.Get())).submitted);
     BACKEND_EXPECT(WaitQueueIdle(device, second.Get()));
     BACKEND_EXPECT(isolated.TryReleaseGpuResourcesWithoutWait());
+    // 队列选择后轮换缓冲，或在索引不变时替换映射。两种情况都不能执行旧列表。
+    // Advance after selection, then remap at the same index. Neither may execute the stale list.
+    using namespace cmm::hook::testing;
+    const auto initialFrames = backend.AuditSnapshot().frames;
+    auto selected = TestResizeTarget(chain3.Get(), 2, queues);
+    BACKEND_EXPECT(selected.index == 1 && selected.queue.Get() == second.Get());
+    BACKEND_EXPECT(backend.RenderOverlayOnly(self, draw).submitted);
+    BACKEND_EXPECT(SUCCEEDED(chain->Present(0, 0)));
+    BACKEND_EXPECT(chain3->GetCurrentBackBufferIndex() == 0);
+    BACKEND_EXPECT(!backend.SubmitPreparedOverlay(selected).submitted);
+    BACKEND_EXPECT(!backend.IsGpuSubmitFailed() && SUCCEEDED(device->GetDeviceRemovedReason()));
+    selected = TestResizeTarget(chain3.Get(), 2, queues);
+    BACKEND_EXPECT(selected.queue.Get() == first);
+    StoreResizePresentQueues(cmm::hook::CanonicalComIdentityToken(chain), false, 2);
+    BACKEND_EXPECT(!backend.SubmitPreparedOverlay(selected).submitted);
+    BACKEND_EXPECT(backend.AuditSnapshot().frames == initialFrames);
+    selected = TestResizeTarget(chain3.Get(), 2, queues);
+    BACKEND_EXPECT(backend.SubmitPreparedOverlay(selected).submitted);
+    BACKEND_EXPECT(WaitQueueIdle(device, first));
+
+    // 在录制后通过真实图层回调推进交换链。验证不重复回调，且下一帧能正常绘制。
+    // A real pre-FG callback advances the chain after recording. Do not replay the callback.
+    const auto& api = TestApi();
+    CrimsonModRegistration mod{};
+    mod.abi_version = CRIMSON_MOD_SETTINGS_ABI_VERSION;
+    mod.struct_size = sizeof(mod);
+    mod.mod_id = mod.fallback_name = "present_rotation";
+    mod.mod_version = "1";
+    mod.mod_author = "Tester";
+    const auto owner = api.register_mod_owned(&mod, 0);
+    BACKEND_EXPECT(owner);
+    int dispatches = 0;
+    CrimsonDrawLayer layer{};
+    layer.struct_size = sizeof(layer);
+    layer.layer.fields = CRIMSON_OVERLAY_CONTENT | CRIMSON_OVERLAY_ENABLED;
+    layer.layer.enabled = 1;
+    layer.layer.user_data = &dispatches;
+    layer.present = [](const char*, const CrimsonPresentFrame* frame, void* data) {
+        if (frame->before_resize) return;
+        ++*static_cast<int*>(data);
+        static_cast<IDXGISwapChain*>(frame->swap_chain)->Present(0, 0);
+    };
+    BACKEND_EXPECT(api.set_draw_layer(mod.mod_id, "advance", &layer));
+    BACKEND_EXPECT(backend.RenderOverlayOnly(self, draw).submitted);
+    BACKEND_EXPECT(backend.SubmitPreparedPreFg(selected, backend));
+    BACKEND_EXPECT(!backend.SubmitPreparedOverlay(selected).submitted);
+    BACKEND_EXPECT(dispatches == 1 && chain3->GetCurrentBackBufferIndex() == 1);
+    BACKEND_EXPECT(api.unregister_mod_owned(mod.mod_id, owner));
+    BACKEND_EXPECT(SUCCEEDED(device->GetDeviceRemovedReason()) && !backend.IsGpuSubmitFailed());
+    selected = TestResizeTarget(chain3.Get(), 2, queues);
+    BACKEND_EXPECT(backend.RenderOverlayOnly(self, draw).submitted);
+    BACKEND_EXPECT(backend.SubmitPreparedOverlay(selected).submitted);
+    BACKEND_EXPECT(WaitQueueIdle(device, second.Get()));
+    BACKEND_EXPECT(backend.AuditSnapshot().frames == initialFrames + 2);
+    BACKEND_EXPECT(SUCCEEDED(device->GetDeviceRemovedReason()));
+    ResetCapturedSwapChains();
     queues[1] = first;
     BACKEND_EXPECT(SUCCEEDED(chain3->ResizeBuffers1(2, 64, 48, DXGI_FORMAT_UNKNOWN, 0, nodeMasks, queues)));
     std::printf("[PASS] TestQueueSwitch\n");
@@ -697,11 +754,11 @@ int TestPresentOverlaySurvivesRebind() {
         target->FillRectangle(cmm::gfx::MakeRect(w / 2, 0, w, h), brush.get());
         return true;
     }).submitted);
-    BACKEND_EXPECT(backend.SubmitPreparedPreFg(chain.Get(), queue.Get(), backend));
-    BACKEND_EXPECT(!backend.SubmitPreparedPreFg(chain.Get(), queue.Get(), backend));
-    BACKEND_EXPECT(!backend.SubmitPreparedOverlay(chain.Get(), queue.Get()).submitted);
+    BACKEND_EXPECT(backend.SubmitPreparedPreFg(TestPresentTarget(chain.Get(), queue.Get()), backend));
+    BACKEND_EXPECT(!backend.SubmitPreparedPreFg(TestPresentTarget(chain.Get(), queue.Get()), backend));
+    BACKEND_EXPECT(!backend.SubmitPreparedOverlay(TestPresentTarget(chain.Get(), queue.Get())).submitted);
     BACKEND_EXPECT(recordings == 1 && BackBufferFilled(device.Get(), queue.Get(), chain.Get(), 255, 255, 255));
-    auto frame = backend.RenderAndSubmit(chain.Get(), queue.Get(), self, paintWhite);
+    auto frame = backend.RenderAndSubmit(TestPresentTarget(chain.Get(), queue.Get()), self, paintWhite);
     BACKEND_EXPECT(frame.submitted && frame.keepOpen);
     BACKEND_EXPECT(BackBufferFilled(device.Get(), queue.Get(), chain.Get(), 255, 255, 255));
     BACKEND_EXPECT(SUCCEEDED(chain->Present(0, 0)));
@@ -717,7 +774,7 @@ int TestPresentOverlaySurvivesRebind() {
     queue->AddRef();
     BACKEND_EXPECT(backend.BindD3D12(chain.Get(), queue.Get(), DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, false));
     BACKEND_EXPECT(backend.GetWidth() == 96 && backend.GetHeight() == 72);
-    frame = backend.RenderAndSubmit(chain.Get(), queue.Get(), self, paintWhite);
+    frame = backend.RenderAndSubmit(TestPresentTarget(chain.Get(), queue.Get()), self, paintWhite);
     BACKEND_EXPECT(frame.submitted && !frame.swapChainChanged);
     BACKEND_EXPECT(BackBufferFilled(device.Get(), queue.Get(), chain.Get(), 255, 255, 255));
     BACKEND_EXPECT(SUCCEEDED(chain->Present(0, 0)));
@@ -736,7 +793,7 @@ int TestPresentOverlaySurvivesRebind() {
     // 4. A frame after the restore fails to record (font stack or draw objects not ready yet): the screen must keep the
     //    previous overlay instead of clearing and drawing nothing. The red callback must never run; pixels stay white.
     backend.SimulateRecordFailureOnce();
-    frame = backend.RenderAndSubmit(chain.Get(), queue.Get(), self, paintRed);
+    frame = backend.RenderAndSubmit(TestPresentTarget(chain.Get(), queue.Get()), self, paintRed);
     BACKEND_EXPECT(frame.submitted && frame.keepOpen);
     audit = backend.AuditSnapshot();
     BACKEND_EXPECT(audit.retainedFrames == 1);
