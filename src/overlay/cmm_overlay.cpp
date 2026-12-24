@@ -213,6 +213,7 @@ void Overlay::WorkerLoop() {
             ModuleInventoryTick();
             PollGameSession();
             hook::DxgiPresentHookEngine::Instance().PollLateLoadedStreamline();
+            hook::DxgiPresentHookEngine::Instance().PollSwapChainHookIntegrity();
             hook::TickHookDiagnostics(BuildHookDiagnosticsContext(!UsesComposition()));
             OverlayInput::Instance().PollLateLoadedInputHooks();
         }
@@ -245,6 +246,9 @@ void Overlay::WorkerLoop() {
                     (latched && IsWindow(latched)) ? 1 : 0,
                     (latched && IsWindowVisible(latched)) ? 1 : 0,
                     (latched && IsIconic(latched)) ? 1 : 0);
+            // 附带输出交换链钩子完整性快照，把钩子不在链上的具体机制（换表、槽位改写、入口被占据）留进日志
+            // Also emit a swap-chain hook integrity snapshot so the exact bypass mechanism (table swap, slot rewiring, foreign entry) is captured in the log
+            hook::DxgiPresentHookEngine::Instance().LogSwapChainIntegritySnapshot();
         }
         if (UsesComposition()) {
             const ULONGLONG start = GetTickCount64();

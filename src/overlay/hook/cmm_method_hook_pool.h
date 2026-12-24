@@ -2,6 +2,8 @@
 
 #include "cmm_function_hooks.h"
 #include <array>
+#include <cstdint>
+#include <cstring>
 #include <mutex>
 #include <utility>
 
@@ -36,6 +38,39 @@ public:
     static void AppendHooks(std::vector<FunctionHook*>& output) {
         std::lock_guard lock(Mutex());
         for (auto& entry : Entries()) if (entry.hook.installed) output.push_back(&entry.hook);
+    }
+
+    // 查询本池是否已持有目标地址的钩子（加锁读取）
+    // Query whether this pool already holds a hook on the target address (read under lock)
+    static bool HooksTarget(const void* target) {
+        if (!target) return false;
+        std::lock_guard lock(Mutex());
+        for (const auto& entry : Entries())
+            if (entry.hook.installed && entry.hook.target == target) return true;
+        return false;
+    }
+
+    // 校验目标函数入口是否仍跳转到本池的任意跳板，用于诊断第三方是否移除或覆盖了本池的入口补丁
+    // Verify the target entry still jumps to one of this pool's detours, diagnosing whether a third party removed or overlaid this pool's entry patch
+    static bool OwnsEntryJump(const void* target) {
+        if (!target) return false;
+        std::lock_guard lock(Mutex());
+        for (const auto& entry : Entries()) {
+            if (!entry.hook.installed || entry.hook.target != target) continue;
+            FunctionEntryDetour detour{};
+            if (!DecodeFunctionEntryDetour(
+                    static_cast<const std::uint8_t*>(target), &detour)) {
+                return false;
+            }
+            for (const auto fn : Detours()) {
+                const std::uint8_t* detourAddress = nullptr;
+                static_assert(sizeof(detourAddress) == sizeof(fn));
+                std::memcpy(&detourAddress, &fn, sizeof(detourAddress));
+                if (detour.destination == detourAddress) return true;
+            }
+            return false;
+        }
+        return false;
     }
 
 private:

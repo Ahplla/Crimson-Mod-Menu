@@ -59,6 +59,12 @@ public:
     // 后台线程周期检查后加载的 sl.interposer.dll
     // Periodically checks (from the background thread) for a late-loaded sl.interposer.dll
     void PollLateLoadedStreamline();
+    // 后台线程周期校验交换链钩子：槽位目标变化时给新目标增量补装内联钩子，入口被移除或覆盖时只记录诊断，不与第三方抢钩
+    // Periodically verifies swap-chain hooks from the background thread: additively reinstalls inline hooks on new slot targets, and only logs diagnostics when entries were removed or overlaid, never fighting third-party hooks
+    void PollSwapChainHookIntegrity();
+    // 输出全部观察链的钩子完整性快照（虚表是否换过、槽位目标模块、函数入口是否仍指向本模块），函数地址打码，只记模块名
+    // Logs hook-integrity snapshots for all watched chains (whether vtables were swapped, slot target modules, whether entries still point at this module), with function addresses redacted and only module names recorded
+    void LogSwapChainIntegritySnapshot();
     HANDLE ModuleNotificationEvent() const noexcept;
 
     // 获取捕获到的游戏窗口

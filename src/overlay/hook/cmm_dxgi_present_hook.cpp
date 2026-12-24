@@ -312,6 +312,17 @@ constexpr std::uint32_t kPreFgFallbackSubmitFailed = 0x04u;
 // Forward-declare the swap-chain installation entry so the Present path can complete hooks on demand.
 bool InstallRealSwapChainHooks(IDXGISwapChain* swapChain, bool forceRetry);
 
+// 交换链五个钩子槽位的当前目标地址；后台校验靠它判断虚表或槽位是否被帧生成代理改写
+// Current target addresses of the five swap-chain hook slots; background verification uses them to detect vtable or slot rewrites by a frame-generation proxy
+struct SwapChainHookSlots {
+    const void* present = nullptr;
+    const void* resize = nullptr;
+    const void* present1 = nullptr;
+    const void* resize1 = nullptr;
+    const void* color = nullptr;
+    bool operator==(const SwapChainHookSlots&) const = default;
+};
+
 // 每条交换链独立记录安装结果。创建时强制刷新，热路径只读取当前对象的虚表指针。
 // Cache per chain and vtable. Factory captures always refresh even when an address is reused.
 struct SwapChainHookCache {
@@ -320,6 +331,7 @@ struct SwapChainHookCache {
         const void* table = nullptr;
         bool drawable = false;
         ULONGLONG retryAfter = 0;
+        SwapChainHookSlots slots{};
     };
     std::array<Entry, kMaxCapturedQueues * 2> entries{};
     std::size_t next = 0;
@@ -331,13 +343,71 @@ struct SwapChainHookCache {
         return nullptr;
     }
 
-    void Record(IDXGISwapChain* chain, const void* table, bool drawable, ULONGLONG now) {
+    void Record(IDXGISwapChain* chain, const void* table, bool drawable, ULONGLONG now,
+                const SwapChainHookSlots& slots) {
         auto* entry = Find(chain, table);
         if (!entry) entry = &entries[next++ % entries.size()];
-        *entry = {chain, table, drawable, drawable ? 0 : now + 1000};
+        *entry = {chain, table, drawable, drawable ? 0 : now + 1000, slots};
     }
 };
 SwapChainHookCache g_chainHooks; // g_gameSwapChainHookMutex
+
+// 后台校验观察表：持有交换链真实引用，保证工作线程跨线程读取虚表时对象存活；容量有界，满时宁可跳过也不驱逐仍在捕获表中的链
+// Watch registry for background verification: holds real swap-chain references so the worker thread can safely read vtables cross-thread; bounded capacity, skips instead of evicting chains still in the capture table when full
+constexpr std::size_t kMaxWatchedSwapChains = 8;
+struct WatchedSwapChain {
+    Microsoft::WRL::ComPtr<IDXGISwapChain> chain;
+    std::uintptr_t identity = 0;
+};
+std::array<WatchedSwapChain, kMaxWatchedSwapChains> g_watchedSwapChains{};
+std::mutex g_watchedSwapChainsMutex;
+
+// 后台校验节拍与诊断限频状态
+// Background verification cadence and diagnostic rate-limit state
+std::atomic<ULONGLONG> g_swapChainIntegrityPollTick{0};
+std::atomic<ULONGLONG> g_lastIntegrityPresentEntries{0};
+std::atomic<ULONGLONG> g_swapChainRebindLogTick{0};
+std::atomic<ULONGLONG> g_swapChainEntryLogTick{0};
+std::atomic<ULONGLONG> g_swapChainSnapshotLogTick{0};
+
+// 登记一条需要后台校验的交换链（调用方保证指针有效且持有引用）；按规范 COM 身份去重
+// Register a swap chain for background verification (caller guarantees a valid, referenced pointer); deduplicated by canonical COM identity
+void WatchSwapChain(IDXGISwapChain* swapChain) {
+    if (!swapChain) return;
+    const std::uintptr_t identity = CanonicalComIdentityToken(swapChain);
+    if (!identity) return;
+    std::lock_guard lock(g_watchedSwapChainsMutex);
+    for (const auto& watched : g_watchedSwapChains)
+        if (watched.identity == identity) return;
+    for (auto& watched : g_watchedSwapChains) {
+        if (watched.chain) continue;
+        watched.chain = swapChain;
+        watched.identity = identity;
+        return;
+    }
+}
+
+// 捕获表更新后释放已不在任何捕获记录中的观察项，避免长时间持有旧链的后台缓冲（调用方持有捕获表锁，锁序：捕获表锁 -> 观察表锁）
+// Release watch entries no longer referenced by any capture record after a capture-table update, so old back buffers are not held (caller holds the capture-table lock, lock order: capture-table lock then watch-list lock)
+void ReconcileWatchedSwapChainsLocked() {
+    std::lock_guard lock(g_watchedSwapChainsMutex);
+    for (auto& watched : g_watchedSwapChains) {
+        if (!watched.chain) continue;
+        bool referenced = false;
+        for (const auto& captured : g_capturedD3D12Queues) {
+            if (captured.appSwapChainIdentity == watched.identity ||
+                captured.nativeSwapChainIdentity == watched.identity ||
+                captured.hookSwapChainIdentity == watched.identity) {
+                referenced = true;
+                break;
+            }
+        }
+        if (!referenced) {
+            watched.chain.Reset();
+            watched.identity = 0;
+        }
+    }
+}
 std::atomic<int> g_resizeInProgress{0};
 std::atomic<PresentRendererResizeState> g_presentRendererResizeState{
     PresentRendererResizeState::Idle};
@@ -1186,6 +1256,63 @@ bool PublishSwapChainHook(IDXGISwapChain* swapChain,
     return true;
 }
 
+// 读取交换链五个钩子槽位的当前目标（调用方持有 g_gameSwapChainHookMutex，且持有有效引用）
+// Read the current targets of the five swap-chain hook slots (caller holds g_gameSwapChainHookMutex and a valid reference)
+SwapChainHookSlots ReadSwapChainHookSlots(IDXGISwapChain* swapChain) {
+    SwapChainHookSlots slots;
+    Microsoft::WRL::ComPtr<IDXGISwapChain1> chain1;
+    Microsoft::WRL::ComPtr<IDXGISwapChain3> chain3;
+    swapChain->QueryInterface(IID_PPV_ARGS(&chain1));
+    swapChain->QueryInterface(IID_PPV_ARGS(&chain3));
+    slots.present = ReadVtableSlot(swapChain, 8);
+    slots.resize = ReadVtableSlot(swapChain, 13);
+    slots.present1 = chain1 ? ReadVtableSlot(chain1.Get(), 22) : nullptr;
+    slots.resize1 = chain3 ? ReadVtableSlot(chain3.Get(), 39) : nullptr;
+    slots.color = chain3 ? ReadVtableSlot(chain3.Get(), 38) : nullptr;
+    return slots;
+}
+
+// 槽位目标已读取时的安装核心：给每个目标补装内联钩子并发布状态（调用方持有 g_gameSwapChainHookMutex）
+// Installation core with slot targets already read: installs inline hooks on each target and publishes state (caller holds g_gameSwapChainHookMutex)
+bool InstallRealSwapChainHooksLocked(IDXGISwapChain* swapChain, const void* table,
+                                      const SwapChainHookSlots& slots) {
+    // Present1 与 Present 共用实现时同一目标只能安装一种调用约定，经 Present 入口统一接管。
+    // When Present1 and Present share an implementation, one target can hold only one calling convention, routed through the Present entry.
+    const bool present1Shared = slots.present1 && slots.present1 == slots.present;
+    std::uint32_t installedBits = 0;
+    std::uint32_t replacedBits = 0;
+    if (PresentHooks::Install(const_cast<void*>(slots.present))) {
+        installedBits |= kSwapChainPresentHook;
+        // 共用地址同时覆盖两个 Present 入口，缺失入口会按同一实现补装。
+        // A shared address covers both Present entries, and the missing entry is retried through the same implementation.
+        if (present1Shared) {
+            installedBits |= kSwapChainPresent1Hook;
+            replacedBits |= kSwapChainPresent1Hook;
+        }
+    }
+    if (ResizeHooks::Install(const_cast<void*>(slots.resize))) {
+        installedBits |= kSwapChainResizeHook;
+    }
+    if (!present1Shared && slots.present1 &&
+        Present1Hooks::Install(const_cast<void*>(slots.present1))) {
+        // Present1 可用时使用其完整参数签名，并移除 Present 入口为同一实现预留的共用标记。
+        // When Present1 is available, use its complete signature and remove the shared marker reserved by Present.
+        installedBits |= kSwapChainPresent1Hook;
+        replacedBits |= kSwapChainPresentHook;
+    }
+    if (slots.resize1 && Resize1Hooks::Install(const_cast<void*>(slots.resize1))) {
+        installedBits |= kSwapChainResize1Hook;
+    }
+    if (slots.color && ColorHooks::Install(const_cast<void*>(slots.color))) {
+        installedBits |= kSwapChainColorHook;
+    }
+    const std::uint32_t finalMask = installedBits;
+    (void)PublishSwapChainHook(swapChain, finalMask, replacedBits);
+    g_chainHooks.Record(swapChain, table, HasDrawableSwapChainHooks(finalMask),
+                        GetTickCount64(), slots);
+    return HasDrawableSwapChainHooks(finalMask);
+}
+
 bool InstallRealSwapChainHooks(IDXGISwapChain* swapChain, bool forceRetry) {
     if (!swapChain || !IsRuntimeHooksActive()) return false;
     std::unique_lock lock(g_gameSwapChainHookMutex, std::defer_lock);
@@ -1199,52 +1326,178 @@ bool InstallRealSwapChainHooks(IDXGISwapChain* swapChain, bool forceRetry) {
             if (known->drawable || GetTickCount64() < known->retryAfter) return known->drawable;
         }
     }
-    Microsoft::WRL::ComPtr<IDXGISwapChain1> chain1;
-    Microsoft::WRL::ComPtr<IDXGISwapChain3> chain3;
-    swapChain->QueryInterface(IID_PPV_ARGS(&chain1));
-    swapChain->QueryInterface(IID_PPV_ARGS(&chain3));
-    const auto presentSlot = ReadVtableSlot(swapChain, 8);
-    const auto resizeSlot = ReadVtableSlot(swapChain, 13);
-    const auto present1Slot =
-        chain1 ? ReadVtableSlot(chain1.Get(), 22) : nullptr;
-    const auto resize1Slot =
-        chain3 ? ReadVtableSlot(chain3.Get(), 39) : nullptr;
-    const auto colorSlot =
-        chain3 ? ReadVtableSlot(chain3.Get(), 38) : nullptr;
-    // Present1 与 Present 共用实现时同一目标只能安装一种调用约定，经 Present 入口统一接管。
-    // When Present1 and Present share an implementation, one target can hold only one calling convention, routed through the Present entry.
-    const bool present1Shared = present1Slot && present1Slot == presentSlot;
-    std::uint32_t installedBits = 0;
-    std::uint32_t replacedBits = 0;
-    if (PresentHooks::Install(const_cast<void*>(presentSlot))) {
-        installedBits |= kSwapChainPresentHook;
-        // 共用地址同时覆盖两个 Present 入口，缺失入口会按同一实现补装。
-        // A shared address covers both Present entries, and the missing entry is retried through the same implementation.
-        if (present1Shared) {
-            installedBits |= kSwapChainPresent1Hook;
-            replacedBits |= kSwapChainPresent1Hook;
+    return InstallRealSwapChainHooksLocked(swapChain, table,
+                                           ReadSwapChainHookSlots(swapChain));
+}
+
+// 入口诊断：Present 入口计数停滞且槽位未变时，检查我们的补丁是否仍在函数入口；只记录日志，绝不重新改写第三方占据的入口（避免 Hook 抢夺导致游戏崩溃）
+// Entry diagnostics: when the Present entry counter stalls with unchanged slots, check whether our patch is still at the function entry; log only, never rewrite entries occupied by third parties (avoids hook fights that can crash the game)
+void DiagnoseSwapChainHookEntry(const SwapChainHookSlots& slots) {
+    struct EntryCheck {
+        const void* target;
+        bool hooked;
+        bool owns;
+        const char* slot;
+    };
+    const EntryCheck checks[] = {
+        {slots.present, PresentHooks::HooksTarget(slots.present),
+         PresentHooks::OwnsEntryJump(slots.present), "present"},
+        {slots.present1, Present1Hooks::HooksTarget(slots.present1),
+         Present1Hooks::OwnsEntryJump(slots.present1), "present1"},
+    };
+    for (const auto& check : checks) {
+        if (!check.target || !check.hooked || check.owns) continue;
+        const ULONGLONG now = GetTickCount64();
+        if (now < g_swapChainEntryLogTick.load(std::memory_order_relaxed)) return;
+        g_swapChainEntryLogTick.store(now + 10000, std::memory_order_relaxed);
+        // 解码入口跳转，记录当前占据入口的模块名，地址打码
+        // Decode the entry jump and record the module currently occupying the entry, with the address redacted
+        FunctionEntryDetour detour{};
+        const bool jumped = DecodeFunctionEntryDetour(
+            static_cast<const std::uint8_t*>(check.target), &detour);
+        char entryModule[64] = "n/a";
+        HookModuleNameForAddress(jumped ? detour.destination : check.target,
+                                 entryModule, sizeof(entryModule));
+        LogWarn("swap_chain_hook_entry_foreign=1; slot=%s; entry_module=%s; "
+                "entry_jumped=%d; action=diagnose_only; target_location_redacted=1",
+                check.slot, entryModule, jumped ? 1 : 0);
+    }
+}
+
+// 后台校验单条交换链：槽位目标变化时给新目标增量补装内联钩子（不移除任何第三方钩子）；槽位未变但 Present 入口计数不增长时只做入口诊断
+// Background verification of one swap chain: additively reinstalls inline hooks on new slot targets (never removing third-party hooks); runs entry diagnostics only when slots are unchanged but the Present entry counter stalls
+bool VerifyWatchedSwapChainHook(IDXGISwapChain* swapChain, bool presentProgressing) {
+    if (!swapChain || !IsRuntimeHooksActive()) return false;
+    std::unique_lock lock(g_gameSwapChainHookMutex, std::try_to_lock);
+    if (!lock.owns_lock() || !IsRuntimeHooksActive()) return false;
+    const void* table = nullptr;
+    std::memcpy(&table, swapChain, sizeof(table));
+    const SwapChainHookSlots slots = ReadSwapChainHookSlots(swapChain);
+    const ULONGLONG now = GetTickCount64();
+    // 精确命中：虚表与槽位都与记录一致
+    // Exact hit: both the vtable and the slots match the record
+    if (auto* known = g_chainHooks.Find(swapChain, table)) {
+        if (known->drawable && known->slots == slots) {
+            if (!presentProgressing) DiagnoseSwapChainHookEntry(slots);
+            return true;
+        }
+        if (!known->drawable && now < known->retryAfter) return false;
+    }
+    // 换表但槽位目标不变：内联钩子挂在函数地址上，换表不影响钩子生效，仅静默刷新记录
+    // Table swapped but slot targets unchanged: inline hooks live on function addresses, so a table swap does not affect them; refresh the record silently
+    for (const auto& entry : g_chainHooks.entries) {
+        if (entry.chain == swapChain && entry.drawable && entry.slots == slots) {
+            g_chainHooks.Record(swapChain, table, true, now, slots);
+            return true;
         }
     }
-    if (ResizeHooks::Install(const_cast<void*>(resizeSlot))) {
-        installedBits |= kSwapChainResizeHook;
+    // 槽位目标真正变化（帧生成代理替换虚表或改写槽位）：给新目标增量补装
+    // Slot targets genuinely changed (frame-generation proxy swapped the vtable or rewired slots): additively install on the new targets
+    const bool rebound = InstallRealSwapChainHooksLocked(swapChain, table, slots);
+    if (now >= g_swapChainRebindLogTick.load(std::memory_order_relaxed)) {
+        g_swapChainRebindLogTick.store(now + 5000, std::memory_order_relaxed);
+        char presentModule[64] = "n/a";
+        char present1Module[64] = "n/a";
+        HookModuleNameForAddress(slots.present, presentModule, sizeof(presentModule));
+        HookModuleNameForAddress(slots.present1, present1Module, sizeof(present1Module));
+        LogInfo("swap_chain_hook_rebind=1; drawable=%d; present_module=%s; "
+                "present1_module=%s; target_location_redacted=1",
+                rebound ? 1 : 0, presentModule, present1Module);
     }
-    if (!present1Shared && present1Slot &&
-        Present1Hooks::Install(const_cast<void*>(present1Slot))) {
-        // Present1 可用时使用其完整参数签名，并移除 Present 入口为同一实现预留的共用标记。
-        // When Present1 is available, use its complete signature and remove the shared marker reserved by Present.
-        installedBits |= kSwapChainPresent1Hook;
-        replacedBits |= kSwapChainPresentHook;
+    return rebound;
+}
+
+// 输出单条交换链的钩子完整性快照：虚表是否换过、槽位目标模块、我们的钩子是否仍挂在目标上、函数入口是否仍跳到我们的跳板，以及冲突者模块名；函数地址打码，只记模块名
+// Log a hook-integrity snapshot for one swap chain: whether the vtable was swapped, slot target modules, whether our hooks still sit on the targets, whether entries still jump to our detours, and the conflicter module name; function addresses are redacted, only module names are recorded
+void LogSwapChainIntegritySnapshotLine(IDXGISwapChain* swapChain,
+                                        std::uintptr_t identity) {
+    std::unique_lock lock(g_gameSwapChainHookMutex, std::try_to_lock);
+    if (!lock.owns_lock()) return;
+    const void* table = nullptr;
+    std::memcpy(&table, swapChain, sizeof(table));
+    const SwapChainHookSlots slots = ReadSwapChainHookSlots(swapChain);
+    const auto* known = g_chainHooks.Find(swapChain, table);
+    const bool tableIsNew = known == nullptr;
+    const bool slotsChanged = known && !(known->slots == slots);
+    struct SlotInfo {
+        bool hooked = false;
+        bool entryOurs = false;
+        bool entryJumped = false;
+        const char* targetModule = "n/a";
+        const char* entryOwnerModule = "none";
+        const char* conflicterModule = "-";
+    };
+    // 汇总一个槽位：目标模块、是否被本池持有、入口跳转归属与冲突者（入口被他人占据且不是我们时即为冲突者）
+    // Summarize one slot: target module, whether this pool holds it, entry-jump ownership, and the conflicter (the module occupying the entry when it is not us)
+    const auto describe = [](const void* target, bool hookedByPool,
+                             bool (*ownsEntry)(const void*), char* targetModule,
+                             std::size_t targetModuleSize, char* entryOwnerModule,
+                             std::size_t entryOwnerModuleSize) {
+        SlotInfo info;
+        info.hooked = hookedByPool;
+        if (!target) return info;
+        HookModuleNameForAddress(target, targetModule, targetModuleSize);
+        info.targetModule = targetModule;
+        FunctionEntryDetour detour{};
+        if (DecodeFunctionEntryDetour(
+                static_cast<const std::uint8_t*>(target), &detour)) {
+            info.entryJumped = true;
+            HookModuleNameForAddress(detour.destination, entryOwnerModule,
+                                     entryOwnerModuleSize);
+            info.entryOwnerModule = entryOwnerModule;
+            if (hookedByPool) info.entryOurs = ownsEntry(target);
+            // 入口跳转到他人模块且不是我们的跳板：该模块就是冲突者
+            // Entry jumps to another module and not to our detour: that module is the conflicter
+            if (!info.entryOurs) info.conflicterModule = entryOwnerModule;
+        }
+        return info;
+    };
+    char presentTargetModule[64] = "n/a";
+    char present1TargetModule[64] = "n/a";
+    char presentEntryOwner[64] = "none";
+    char present1EntryOwner[64] = "none";
+    const SlotInfo present = describe(slots.present,
+                                      PresentHooks::HooksTarget(slots.present),
+                                      &PresentHooks::OwnsEntryJump,
+                                      presentTargetModule, sizeof(presentTargetModule),
+                                      presentEntryOwner, sizeof(presentEntryOwner));
+    const SlotInfo present1 = describe(slots.present1,
+                                       Present1Hooks::HooksTarget(slots.present1),
+                                       &Present1Hooks::OwnsEntryJump,
+                                       present1TargetModule, sizeof(present1TargetModule),
+                                       present1EntryOwner, sizeof(present1EntryOwner));
+    LogInfo("swap_chain_integrity=1; chain=0x%llx; table_is_new=%d; slots_changed=%d; "
+            "present_target_module=%s; present_hooked=%d; present_entry_ours=%d; "
+            "present_entry_owner=%s; present_conflicter=%s; "
+            "present1_target_module=%s; present1_hooked=%d; present1_entry_ours=%d; "
+            "present1_entry_owner=%s; present1_conflicter=%s; "
+            "present_entries=%llu; target_location_redacted=1",
+            static_cast<unsigned long long>(identity), tableIsNew ? 1 : 0,
+            slotsChanged ? 1 : 0, present.targetModule, present.hooked ? 1 : 0,
+            present.entryOurs ? 1 : 0, present.entryOwnerModule,
+            present.conflicterModule, present1.targetModule, present1.hooked ? 1 : 0,
+            present1.entryOurs ? 1 : 0, present1.entryOwnerModule,
+            present1.conflicterModule,
+            static_cast<unsigned long long>(
+                g_presentEntryCount.load(std::memory_order_relaxed)));
+}
+
+//输出全部观察链的完整性快照（供停滞诊断与 prepare_callback_absent 告警使用）
+// Log integrity snapshots for all watched chains (used by stall diagnostics and the prepare_callback_absent warning)
+void LogWatchedSwapChainIntegritySnapshot() {
+    std::array<std::pair<Microsoft::WRL::ComPtr<IDXGISwapChain>, std::uintptr_t>,
+               kMaxWatchedSwapChains> snapshot;
+    std::size_t snapshotCount = 0;
+    {
+        std::lock_guard lock(g_watchedSwapChainsMutex);
+        for (const auto& watched : g_watchedSwapChains) {
+            if (!watched.chain) continue;
+            snapshot[snapshotCount++] = {watched.chain, watched.identity};
+        }
     }
-    if (resize1Slot && Resize1Hooks::Install(const_cast<void*>(resize1Slot))) {
-        installedBits |= kSwapChainResize1Hook;
+    for (std::size_t i = 0; i < snapshotCount; ++i) {
+        LogSwapChainIntegritySnapshotLine(snapshot[i].first.Get(), snapshot[i].second);
     }
-    if (colorSlot && ColorHooks::Install(const_cast<void*>(colorSlot))) {
-        installedBits |= kSwapChainColorHook;
-    }
-    const std::uint32_t finalMask = installedBits;
-    (void)PublishSwapChainHook(swapChain, finalMask, replacedBits);
-    g_chainHooks.Record(swapChain, table, HasDrawableSwapChainHooks(finalMask), GetTickCount64());
-    return HasDrawableSwapChainHooks(finalMask);
 }
 
 // ===== SwapChain 捕获（严格按 CrimsonRoute 校验 D3D12 DIRECT 队列，防辅助 D3D11 链抢占） =====
@@ -1341,6 +1594,14 @@ bool CapturePresentSwapChain(IUnknown* device, IDXGISwapChain* swapChain,
         destination->commandQueue = queue;
         destination->nativeCommandQueue = effectiveNativeQueue;
         g_postFgOverlayReady.store(false, std::memory_order_release);
+        // 登记后台校验观察项（此处引用仍有效），随后按捕获表释放失效旧项
+        // Register watch entries for background verification (references are still valid here), then release stale entries against the capture table
+        WatchSwapChain(hookSwapChain);
+        if (effectiveNativeSwapChain &&
+            nativeSwapChainIdentity != appSwapChainIdentity) {
+            WatchSwapChain(effectiveNativeSwapChain);
+        }
+        ReconcileWatchedSwapChainsLocked();
         // 首次锁定，或旧窗口已销毁/隐藏时改锁到新捕获的游戏窗口
         // Latch the first time, or re-latch to the newly captured game window when the old one was destroyed or hidden
         relatchedFrom = g_overlayGameWindow.load(std::memory_order_acquire);
@@ -1746,6 +2007,11 @@ bool DxgiPresentHookEngine::Start(HMODULE selfModule,
     g_postFgNativeSwapChainIdentity.store(0, std::memory_order_release);
     g_postFgOverlayReady.store(false, std::memory_order_release);
     g_postFgLogged.store(false, std::memory_order_release);
+    g_swapChainIntegrityPollTick.store(0, std::memory_order_release);
+    g_lastIntegrityPresentEntries.store(0, std::memory_order_release);
+    g_swapChainRebindLogTick.store(0, std::memory_order_release);
+    g_swapChainEntryLogTick.store(0, std::memory_order_release);
+    g_swapChainSnapshotLogTick.store(0, std::memory_order_release);
     g_engineStartTick.store(GetTickCount64(), std::memory_order_release);
     {
         std::lock_guard lock(g_gameSwapChainHookMutex);
@@ -1800,6 +2066,74 @@ void DxgiPresentHookEngine::PollLateLoadedStreamline() {
          g_dxgiSwapChainHookStatusMask.load(std::memory_order_acquire) == 0)) {
         (void)InstallDxgiFactoryExportHooks(delayedProbeReady);
     }
+}
+
+// 后台线程周期校验交换链钩子完整性：帧生成代理替换虚表或改写槽位后，给新目标增量补装内联钩子，恢复 Present 调用链
+// Periodic background verification of swap-chain hook integrity: after a frame-generation proxy swaps vtables or rewires slots, additively reinstalls inline hooks on the new targets to restore the Present call chain
+void DxgiPresentHookEngine::PollSwapChainHookIntegrity() {
+    if (g_isolatedComposition.load(std::memory_order_acquire)) return;
+    if (!IsRuntimeHooksActive()) return;
+    const ULONGLONG now = GetTickCount64();
+    if (now < g_swapChainIntegrityPollTick.load(std::memory_order_relaxed)) return;
+    g_swapChainIntegrityPollTick.store(now + 1000, std::memory_order_relaxed);
+    // resize 期间交换链可能重建，跳过本轮；有钩子回调在途时也不改写函数入口，避免与渲染线程撕裂
+    // Skip rounds during resizes when chains may be rebuilt, and never patch function entries while hook callbacks are in flight, avoiding tears with the render thread
+    if (g_resizeInProgress.load(std::memory_order_acquire) != 0) return;
+    if (GetActiveRuntimeHookCallCount() != 0) return;
+    const std::uint64_t entries = g_presentEntryCount.load(std::memory_order_relaxed);
+    const bool presentProgressing =
+        entries != g_lastIntegrityPresentEntries.load(std::memory_order_relaxed);
+    g_lastIntegrityPresentEntries.store(entries, std::memory_order_relaxed);
+    // Present 入口计数停滞且钩子自认已安装：限频输出完整性快照，把"钩子不在链上"的机制留进日志
+    // Present entry counter stalled while hooks believe they are installed: emit a rate-limited integrity snapshot so the bypass mechanism is captured in the log
+    if (!presentProgressing && IsSwapChainHooked() &&
+        now >= g_swapChainSnapshotLogTick.load(std::memory_order_relaxed)) {
+        g_swapChainSnapshotLogTick.store(now + 30000, std::memory_order_relaxed);
+        LogWatchedSwapChainIntegritySnapshot();
+    }
+    // 快照观察表：副本持有引用，锁外使用
+    // Snapshot the watch list: copies hold references and are used outside the lock
+    std::array<std::pair<Microsoft::WRL::ComPtr<IDXGISwapChain>, std::uintptr_t>,
+               kMaxWatchedSwapChains> snapshot;
+    std::size_t snapshotCount = 0;
+    {
+        std::lock_guard lock(g_watchedSwapChainsMutex);
+        for (const auto& watched : g_watchedSwapChains) {
+            if (!watched.chain) continue;
+            snapshot[snapshotCount++] = {watched.chain, watched.identity};
+        }
+    }
+    // 输出窗口已销毁的链从观察表移除，避免长时间持有后台缓冲
+    // Drop chains whose output window is gone from the watch list so back buffers are not held indefinitely
+    std::array<std::uintptr_t, kMaxWatchedSwapChains> deadIdentities{};
+    std::size_t deadCount = 0;
+    for (std::size_t i = 0; i < snapshotCount; ++i) {
+        const HWND window = GetSwapChainWindow(snapshot[i].first.Get());
+        if (window && !IsWindow(window)) {
+            deadIdentities[deadCount++] = snapshot[i].second;
+            continue;
+        }
+        VerifyWatchedSwapChainHook(snapshot[i].first.Get(), presentProgressing);
+    }
+    if (deadCount != 0) {
+        std::lock_guard lock(g_watchedSwapChainsMutex);
+        for (auto& watched : g_watchedSwapChains) {
+            for (std::size_t i = 0; i < deadCount; ++i) {
+                if (watched.identity == deadIdentities[i]) {
+                    watched.chain.Reset();
+                    watched.identity = 0;
+                    break;
+                }
+            }
+        }
+    }
+}
+
+// 输出全部观察链的钩子完整性快照，供 prepare_callback_absent 告警等诊断点调用
+// Log hook-integrity snapshots for all watched chains, for diagnostics points such as the prepare_callback_absent warning
+void DxgiPresentHookEngine::LogSwapChainIntegritySnapshot() {
+    if (!IsRuntimeHooksActive()) return;
+    LogWatchedSwapChainIntegritySnapshot();
 }
 
 // 获取已捕获的游戏窗口句柄
@@ -1991,6 +2325,15 @@ bool DxgiPresentHookEngine::Stop() {
             ClearCapturedD3D12Queue(&captured);
         }
     }
+    {
+        // 释放后台校验观察表持有的交换链引用
+        // Release the swap-chain references held by the background verification watch list
+        std::lock_guard<std::mutex> lock(g_watchedSwapChainsMutex);
+        for (WatchedSwapChain& watched : g_watchedSwapChains) {
+            watched.chain.Reset();
+            watched.identity = 0;
+        }
+    }
 
     g_postFgNativePresentTick.store(0, std::memory_order_release);
     g_postFgNativeSwapChainIdentity.store(0, std::memory_order_release);
@@ -2032,16 +2375,26 @@ bool CheckSwapChainHookCache() {
     SwapChainHookCache cache;
     auto* outer = reinterpret_cast<IDXGISwapChain*>(1);
     auto* inner = reinterpret_cast<IDXGISwapChain*>(2);
-    cache.Record(outer, outer, true, 0);
-    cache.Record(inner, outer, true, 0);
+    const SwapChainHookSlots slotsA{reinterpret_cast<const void*>(0x1000),
+                                    nullptr, nullptr, nullptr, nullptr};
+    const SwapChainHookSlots slotsB{reinterpret_cast<const void*>(0x2000),
+                                    nullptr, nullptr, nullptr, nullptr};
+    cache.Record(outer, outer, true, 0, slotsA);
+    cache.Record(inner, outer, true, 0, slotsA);
     for (int i = 0; i < 10000; ++i) {
         const auto* hit = cache.Find(i % 2 ? outer : inner, outer);
         if (!hit || !hit->drawable) return false;
     }
     if (cache.Find(inner, inner)) return false;
-    cache.Record(inner, outer, false, 10);
+    // 槽位目标变化必须能被比较出来，驱动后台校验补装
+    // Slot-target changes must be detectable by comparison to drive background reinstallation
+    if (cache.Find(outer, outer)->slots == slotsB) return false;
+    if (!(cache.Find(outer, outer)->slots == slotsA)) return false;
+    cache.Record(inner, outer, false, 10, slotsB);
     const auto* retry = cache.Find(inner, outer);
-    return retry && !retry->drawable && retry->retryAfter == 1010 && cache.Find(outer, outer)->drawable;
+    return retry && !retry->drawable && retry->retryAfter == 1010 &&
+           retry->slots == slotsB && cache.Find(outer, outer)->drawable &&
+           cache.Find(outer, outer)->slots == slotsA;
 }
 
 // 测试入口：转发到内部的交换链钩子组合判定
