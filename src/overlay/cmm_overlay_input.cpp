@@ -2928,6 +2928,7 @@ bool OverlayInput::HandleWin32Message(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                 // inside the menu it still edits the directory path.
                 case 'T':       if (!isRepeat) PushAction(IsRadialActive() ? OverlayAction::RadialAddOrRemove : OverlayAction::EditPath); return true;
                 case 'H':       if (!isRepeat) PushAction(OverlayAction::OpenModHomepage); return true;
+                case 'X':       if (!isRepeat) PushAction(OverlayAction::ToggleIniPlainText); return true;
                 case VK_SPACE:  if (!isRepeat) PushAction(OverlayAction::SaveSettings); return true;
                 // 搜索快捷键：V 键或 Ctrl+F（单键无冲突，底部按键提示栏直接展示）
                 // Search hotkey: V or Ctrl+F (conflict-free single key shown directly in the bottom keyguide bar)

@@ -114,6 +114,9 @@ enum class OverlayAction : std::uint16_t {
     // 在默认浏览器打开当前模组的外部主页。
     // Open the current mod's external homepage in the default browser.
     OpenModHomepage,
+    // 切换当前 INI 模组的“以文本方式编辑所有值”模式。
+    // Toggle "edit all values as text" mode for the current INI mod.
+    ToggleIniPlainText,
     // 清空当前搜索，普通设置页不处理此动作。
     // Clear the current search; ordinary settings pages ignore this action.
     ClearSearch,

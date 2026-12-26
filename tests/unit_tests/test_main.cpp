@@ -3401,6 +3401,11 @@ inline bool RecordFailure(const char* expression) {
 
 
 int main(int argc, char** argv) {
+    // --cmm-crash-dump 模式作为独立转储子进程运行后直接退出，不初始化测试框架
+    // The --cmm-crash-dump mode runs as an out-of-process dump helper and exits immediately without initializing the test suite
+    if (argc >= 3 && argv[1] && std::strcmp(argv[1], "--cmm-crash-dump") == 0) {
+        return static_cast<int>(cmm::thread_dump::RunOutOfProcessDumpJob(GetCommandLineW()));
+    }
     // --dump-page 模式把一页菜单写成 PNG 后直接退出，其余参数照旧跑测试套件。
     // The --dump-page mode writes one menu page to a PNG and exits; any other argument list runs the suite.
     if (const int dumped = RunHeadlessPageDump(argc, argv); dumped >= 0) return dumped;

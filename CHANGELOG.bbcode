@@ -7,51 +7,56 @@ Official Discord server: [url=https://discord.gg/ddgbFyhcxB]https://discord.gg/d
 
 [size=5][b]Changelog[/b][/size]
 
-[size=4][b]1.9.0 - 2026-12-25[/b][/size]
+[size=4][b]2.0.0 - 2026-12-26[/b][/size]
+
+[b]INI Mod Integration[/b]
+
+[list]
+[*]Added INI Master integration by Shin234: automatically discovers ASI plugin INI files and lists them under a Generated from INI section below native mods, supporting comments, inimeta sidecars, and embedded metadata.
+[*]Preserves original INI formatting on save, respects live vs restart-required settings, and adds an X keyguide in INI mod pages to toggle Edit all values as text.
+[/list]
+
+
+[size=4][b]1.9.0 - 2026-12-26[/b][/size]
 
 [b]Rendering & Performance[/b]
 
 [list]
-[*]Fixed extreme stutter and disappearing key-hint labels when scrolling long text (licenses, logs, mod descriptions). Off-screen glyphs were rasterized and allocated in the glyph atlas every frame before the clip test, filling the atlas and forcing a full cache rebuild each frame. Clip culling now runs before any glyph work.
-[*]Fixed DirectComposition capture being hooked through the wrong vtable slot; corrected Present/Present1 argument forwarding, resize handling while the renderer is busy, and back-buffer tracking for DirectComposition and Direct3D 11.
-[*]Brightness readback now uses its own command allocator, command list and fence, with correctly aligned copies.
-[*]The glyph atlas enforces a total memory budget; shared font access is mutex-serialized; text layout no longer misindexes surrogate pairs or reports shaping failures as success.
-[*]Hardened mod drawing against invalid input: width/scope/point budgets, pre-validation checks, and rollback of unbalanced scopes at submission.
+[*]Fixed severe stutter and disappearing key-hint labels when scrolling long text by culling off-screen text before glyph rasterization.
+[*]Fixed DirectComposition capture, presentation forwarding, resize handling, and Direct3D 11 back-buffer tracking.
+[*]Added glyph atlas memory limits, thread-safe font access, and fixed surrogate-pair text layout and brightness readback alignment.
+[*]Hardened mod drawing with input validation, resource budgets, and automatic state rollback.
 [/list]
 
 [b]Input & Controls[/b]
 
 [list]
-[*]Input hook removal is atomic (compare-exchange IAT restore, serialized unsubclassing), so third-party mods' hooks are no longer overwritten.
-[*]Explicit left/right modifier hotkeys (e.g. LeftShift) now match on both input paths and are distinguished by scan code; overlapping gamepad combinations no longer trigger two actions at once.
-[*]IME candidate positioning uses a generation counter with individually granted async locks; the cursor clip is restored when the game regains foreground.
-[*]Gamepad sampling no longer changes the host's PlayStation/Xbox glyph state as a side effect.
+[*]Made input hook removal atomic so third-party mod hooks are no longer overwritten.
+[*]Distinguished left and right modifier hotkeys, prevented overlapping gamepad combos from firing two actions, and restored cursor clipping when refocusing the game.
+[*]Fixed IME candidate positioning and prevented gamepad sampling from altering the PlayStation or Xbox glyph style.
 [/list]
 
 [b]Menu & Controls[/b]
 
 [list]
-[*]Fixed a crash when scrolling a text edit while font formats are unavailable.
-[*]Unsaved-changes checks, search navigation and section collapsing now resolve mods by stable identity instead of snapshot indices.
-[*]Numeric editing requires full parse consumption, rejects NaN and out-of-range values and keeps the editor open with an error banner; dropdown indices and stepper constraints are validated at registration.
-[*]Fixed a text layout cache reference leak on language and font rebuilds; opening the save prompt now cancels key capture and text editing first.
+[*]Fixed a crash when scrolling a text edit while font formats are unavailable, plus a text cache leak on language or font changes.
+[*]Unsaved-changes checks, search navigation, and section collapsing now track mods by stable identity, and opening the save prompt cancels active key capture or text editing.
+[*]Numeric editing now rejects invalid or out-of-range values with an error banner instead of silently failing.
 [/list]
 
 [b]Stability & Lifetime[/b]
 
 [list]
-[*]Shutdown is serialized with a quiesce mask, so a failed subsystem can be retried instead of permanently locking shutdown; handles are cleared before being closed.
-[*]Mod saving, enable/disable side effects and overlay layer callbacks are serialized per registration generation with gates, so unregistration can no longer race them.
-[*]Hardened log writer shutdown, thread dumps (unique timestamped names, guarded resume), configuration writes (per-path named mutex), memory scanning (held module references, validated reads) and crash capture (clamped parameters, fault boundary).
+[*]Made shutdown recoverable and serialized mod saving, enable/disable side effects, and overlay callbacks against unregistration.
+[*]Hardened log shutdown, thread dumps, config writes, memory scanning, and crash capture.
 [/list]
 
 [b]For Mod Authors[/b]
 
 [list]
-[*]Client ReadGamepad now sets struct_size; clip state tags match their command kinds; Item(raw_item) deep-copies constraints, options, cells and hidden flags.
-[*]Calling App Stop from inside a callback defers token reclamation until callbacks drain; resident images hold pixels through shared ownership.
-[*]Toast documentation now matches the implemented overwrite mode (a new toast replaces the active one and invalidates the old handle).
-[*]Mod submissions roll back unbalanced clip/transform/layer state at the submission boundary; DrawTextStyle gains a valid flag - check it before use.
+[*]Fixed Client ReadGamepad struct_size, clip state tags, Item(raw_item) deep copying, and resident image pixel lifetime.
+[*]Calling App Stop inside a callback now defers cleanup until callbacks finish; unbalanced clip, transform, or layer states are rolled back on submission, and DrawTextStyle now provides a valid flag.
+[*]Updated toast documentation to match overwrite behavior.
 [/list]
 
 [size=4][b]1.8.1 - 2026-12-25[/b][/size]

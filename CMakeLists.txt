@@ -205,6 +205,7 @@ set_target_properties(CrimsonModMenu PROPERTIES
     OUTPUT_NAME "CrimsonModMenu"
 )
 add_subdirectory(src/integrations/bsx_lua)
+add_subdirectory(src/integrations/ini_bridge)
 
 # 子目录：示例模组与单元测试
 # Subdirectories: sample mod and unit tests

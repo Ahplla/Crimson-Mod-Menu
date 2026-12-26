@@ -5,6 +5,7 @@
 #include "crimson_mod_menu.hpp"
 #include "crimson_mod_menu_version.h"
 #include "integrations/bsx_lua/adapter.h"
+#include "integrations/ini_bridge/runtime.h"
 #include "cmm_licenses.h"
 #include "core/cmm_config.h"
 #include "core/cmm_log.h"
@@ -1082,24 +1083,24 @@ const AboutLabels kAboutLabels[] = {
     { "ara",    "الإصدار",    "المؤلف",    "اللغة النشطة",     "التعديلات",      "ملف الإعدادات",  "سجل الجلسة" }
 };
 
-// 按用户要求在设置关于页署名致谢 Ahplla、Daebak 与 Ratrider，保留原始拼写。
-// Credit Ahplla, Daebak, and Ratrider in the About page as requested, preserving their original spellings.
+// 按用户要求在设置关于页署名致谢 Ahplla、Daebak、Ratrider 与 Shin234，保留原始拼写。
+// Credit Ahplla, Daebak, Ratrider, and Shin234 in the About page as requested, preserving their original spellings.
 const LangText kSelfIconCredit[] = {
-    { "eng", "Thanks to Ahplla for creating the Crimson Mod Menu logo and providing many helpful suggestions.\nThanks to Daebak for contributing code.\nThanks to Ratrider for feedback and suggestions." },
-    { "zho-cn", "感谢 Ahplla 创建 Crimson Mod Menu 的 Logo 并提供了许多宝贵建议，非常感谢。\n感谢 Daebak 贡献代码。\n感谢 Ratrider 提供的反馈与建议。" },
-    { "zho-tw", "感謝 Ahplla 建立 Crimson Mod Menu 的 Logo 並提供了許多寶貴建議，非常感謝。\n感謝 Daebak 貢獻程式碼。\n感謝 Ratrider 提供的意見與建議。" },
-    { "kor", "Crimson Mod Menu 로고를 제작하고 많은 조언을 주신 Ahplla님께 깊이 감사드립니다.\n코드 기여를 해 주신 Daebak님께 감사드립니다.\n피드백과 제안을 주신 Ratrider님께 감사드립니다." },
-    { "jpn", "Crimson Mod Menu のロゴ制作と多くのご提案をくださった Ahplla さんに心より感謝いたします。\nコードに貢献してくださった Daebak さんに感謝いたします。\nフィードバックとご提案をくださった Ratrider さんに感謝いたします。" },
-    { "ger", "Vielen Dank an Ahplla für die Erstellung des Crimson Mod Menu-Logos und viele hilfreiche Vorschläge.\nVielen Dank an Daebak für Codebeiträge.\nVielen Dank an Ratrider für Feedback und Vorschläge." },
-    { "fre", "Un grand merci à Ahplla pour la création du logo de Crimson Mod Menu et ses nombreuses suggestions.\nMerci à Daebak pour sa contribution au code.\nMerci à Ratrider pour ses retours et suggestions." },
-    { "spa-es", "Muchas gracias a Ahplla por crear el logotipo de Crimson Mod Menu y aportar tantas sugerencias.\nGracias a Daebak por contribuir con código.\nGracias a Ratrider por sus comentarios y sugerencias." },
-    { "spa-mx", "Muchas gracias a Ahplla por crear el logotipo de Crimson Mod Menu y aportar tantas sugerencias.\nGracias a Daebak por contribuir con código.\nGracias a Ratrider por sus comentarios y sugerencias." },
-    { "por-br", "Muito obrigado a Ahplla por criar o logotipo do Crimson Mod Menu e dar muitas sugestões.\nObrigado a Daebak pela contribuição no código.\nObrigado a Ratrider pelo feedback e sugestões." },
-    { "rus", "Большое спасибо Ahplla за создание логотипа Crimson Mod Menu и множество полезных предложений.\nСпасибо Daebak за вклад в код.\nСпасибо Ratrider за отзывы и предложения." },
-    { "ita", "Grazie di cuore ad Ahplla per aver creato il logo di Crimson Mod Menu e per i molti suggerimenti.\nGrazie a Daebak per il contributo al codice.\nGrazie a Ratrider per feedback e suggerimenti." },
-    { "pol", "Serdeczne podziękowania dla Ahplla za stworzenie logo Crimson Mod Menu i wiele cennych sugestii.\nPodziękowania dla Daebak za wkład w kod.\nPodziękowania dla Ratrider za opinie i sugestie." },
-    { "tur", "Crimson Mod Menu logosunu oluşturduğu ve birçok öneri sunduğu için Ahplla'ya çok teşekkürler.\nKod katkısı için Daebak'a teşekkürler.\nGeri bildirim ve önerileri için Ratrider'a teşekkürler." },
-    { "ara", "شكرًا جزيلًا لـ Ahplla على تصميم شعار Crimson Mod Menu وتقديم العديد من الاقتراحات.\nشكرًا لـ Daebak على المساهمة في الكود.\nشكرًا لـ Ratrider على الملاحظات والاقتراحات." }
+    { "eng", "Thanks to Ahplla for creating the Crimson Mod Menu logo and providing many helpful suggestions.\nThanks to Daebak for contributing code.\nThanks to Ratrider for feedback and suggestions.\nThanks to Shin234 for the INI Master project, now integrated into Crimson Mod Menu." },
+    { "zho-cn", "感谢 Ahplla 创建 Crimson Mod Menu 的 Logo 并提供了许多宝贵建议，非常感谢。\n感谢 Daebak 贡献代码。\n感谢 Ratrider 提供的反馈与建议。\n感谢 Shin234 的 INI Master 项目，现已集成至 Crimson Mod Menu。" },
+    { "zho-tw", "感謝 Ahplla 建立 Crimson Mod Menu 的 Logo 並提供了許多寶貴建議，非常感謝。\n感謝 Daebak 貢獻程式碼。\n感謝 Ratrider 提供的意見與建議。\n感謝 Shin234 的 INI Master 專案，現已整合至 Crimson Mod Menu。" },
+    { "kor", "Crimson Mod Menu 로고를 제작하고 많은 조언을 주신 Ahplla님께 깊이 감사드립니다.\n코드 기여를 해 주신 Daebak님께 감사드립니다.\n피드백과 제안을 주신 Ratrider님께 감사드립니다.\nCrimson Mod Menu에 통합된 INI Master 프로젝트를 개발한 Shin234님께 감사드립니다." },
+    { "jpn", "Crimson Mod Menu のロゴ制作と多くのご提案をくださった Ahplla さんに心より感謝いたします。\nコードに貢献してくださった Daebak さんに感謝いたします。\nフィードバックとご提案をくださった Ratrider さんに感謝いたします。\nCrimson Mod Menu に統合された INI Master プロジェクトの Shin234 さんに感謝いたします。" },
+    { "ger", "Vielen Dank an Ahplla für die Erstellung des Crimson Mod Menu-Logos und viele hilfreiche Vorschläge.\nVielen Dank an Daebak für Codebeiträge.\nVielen Dank an Ratrider für Feedback und Vorschläge.\nVielen Dank an Shin234 für das INI Master-Projekt, das jetzt in Crimson Mod Menu integriert ist." },
+    { "fre", "Un grand merci à Ahplla pour la création du logo de Crimson Mod Menu et ses nombreuses suggestions.\nMerci à Daebak pour sa contribution au code.\nMerci à Ratrider pour ses retours et suggestions.\nMerci à Shin234 pour le projet INI Master, désormais intégré à Crimson Mod Menu." },
+    { "spa-es", "Muchas gracias a Ahplla por crear el logotipo de Crimson Mod Menu y aportar tantas sugerencias.\nGracias a Daebak por contribuir con código.\nGracias a Ratrider por sus comentarios y sugerencias.\nGracias a Shin234 por el proyecto INI Master, ahora integrado en Crimson Mod Menu." },
+    { "spa-mx", "Muchas gracias a Ahplla por crear el logotipo de Crimson Mod Menu y aportar tantas sugerencias.\nGracias a Daebak por contribuir con código.\nGracias a Ratrider por sus comentarios y sugerencias.\nGracias a Shin234 por el proyecto INI Master, ahora integrado en Crimson Mod Menu." },
+    { "por-br", "Muito obrigado a Ahplla por criar o logotipo do Crimson Mod Menu e dar muitas sugestões.\nObrigado a Daebak pela contribuição no código.\nObrigado a Ratrider pelo feedback e sugestões.\nObrigado a Shin234 pelo projeto INI Master, agora integrado ao Crimson Mod Menu." },
+    { "rus", "Большое спасибо Ahplla за создание логотипа Crimson Mod Menu и множество полезных предложений.\nСпасибо Daebak за вклад в код.\nСпасибо Ratrider за отзывы и предложения.\nСпасибо Shin234 за проект INI Master, который теперь интегрирован в Crimson Mod Menu." },
+    { "ita", "Grazie di cuore ad Ahplla per aver creato il logo di Crimson Mod Menu e per i molti suggerimenti.\nGrazie a Daebak per il contributo al codice.\nGrazie a Ratrider per feedback e suggerimenti.\nGrazie a Shin234 per il progetto INI Master, ora integrato in Crimson Mod Menu." },
+    { "pol", "Serdeczne podziękowania dla Ahplla za stworzenie logo Crimson Mod Menu i wiele cennych sugestii.\nPodziękowania dla Daebak za wkład w kod.\nPodziękowania dla Ratrider za opinie i sugestie.\nPodziękowania dla Shin234 za projekt INI Master, teraz zintegrowany z Crimson Mod Menu." },
+    { "tur", "Crimson Mod Menu logosunu oluşturduğu ve birçok öneri sunduğu için Ahplla'ya çok teşekkürler.\nKod katkısı için Daebak'a teşekkürler.\nGeri bildirim ve önerileri için Ratrider'a teşekkürler.\nArtık Crimson Mod Menu'ye entegre edilen INI Master projesi için Shin234'e teşekkürler." },
+    { "ara", "شكرًا جزيلًا لـ Ahplla على تصميم شعار Crimson Mod Menu وتقديم العديد من الاقتراحات.\nشكرًا لـ Daebak على المساهمة في الكود.\nشكرًا لـ Ratrider على الملاحظات والاقتراحات.\nشكرًا لـ Shin234 على مشروع INI Master المدمج الآن في Crimson Mod Menu." }
 };
 
 // 按语言代码挑选关于页标签；缺省回退到首行（英语）
@@ -2501,6 +2502,7 @@ DWORD RunMenuBody() {
     if (WaitForSingleObject(g_stop_event, 150) == WAIT_TIMEOUT) {
         RegisterMenu();
         cmm::bsx_lua::Start();
+        cmm::ini_bridge::Start();
         HANDLE wait_handles[2] = { g_stop_event, g_save_event };
         unsigned retries = 0;
         ULONGLONG last_sample = GetTickCount64();
@@ -2532,6 +2534,7 @@ DWORD RunMenuBody() {
         // 退出循环前解除保存唤醒事件，并做最后一次落盘、停止叠加层
         // Before leaving the loop: unhook the save-wake event, flush pending saves once more and stop the overlay
         cmm::HostConfigStore::Instance().SetSaveWakeEvent(nullptr);
+        cmm::ini_bridge::Stop();
         cmm::bsx_lua::Stop();
         // 最后一次落盘单独检查返回值：失败只记录错误，配置丢失不与"是否允许卸载"耦合
         // Check the final flush return value on its own: failure is only logged; a config loss is never coupled to unload safety
@@ -2635,12 +2638,27 @@ extern "C" CRIMSON_HOST_API void CrimsonModMenu_Shutdown() {
     }
 }
 
+// 供 rundll32.exe 在独立进程中调用的崩溃转储入口（不启动宿主菜单与图形后端）
+// Crash-dump entrypoint invoked out-of-process by rundll32.exe (starts neither the host menu nor graphics backends)
+extern "C" __declspec(dllexport) void CALLBACK CrimsonModMenu_RunCrashDumpW(
+    HWND, HINSTANCE, LPWSTR lpszCmdLine, int) {
+    const DWORD error = cmm::thread_dump::RunOutOfProcessDumpJob(lpszCmdLine ? lpszCmdLine : GetCommandLineW());
+    ExitProcess(error);
+}
+
 // DLL 入口：只保存模块句柄、创建事件与初始化线程；MinHook、绘制和卸载均不在加载器锁内执行
 // DLL entry point: only stores the module handle and creates the events plus the init thread; MinHook, drawing and unloading never run under the loader lock
 BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID reserved) {
     // 进程附加：保存模块句柄、禁用线程库调用，并创建停止/保存事件
     // Process attach: store the module handle, disable thread-library calls, and create the stop/save events
     if (reason == DLL_PROCESS_ATTACH) {
+        // 独立崩溃转储子进程（rundll32 加载本模块调用 CrimsonModMenu_RunCrashDumpW）不启动宿主菜单工作线程
+        // Out-of-process crash dumper invocations (rundll32 calling CrimsonModMenu_RunCrashDumpW) must not start the host menu worker thread
+        if (const wchar_t* cmd = GetCommandLineW(); cmd && std::wcsstr(cmd, L"CrimsonModMenu_RunCrashDumpW")) {
+            g_self_module = module;
+            DisableThreadLibraryCalls(module);
+            return TRUE;
+        }
         g_self_module = module;
         DisableThreadLibraryCalls(module);
         g_worker_finished.store(false, std::memory_order_release);

@@ -109,6 +109,66 @@ constexpr BuiltinL10nRow kBuiltinRows[] = {
         }
     },
     {
+        "cmm_ini_section_mods",
+        {
+            "Generated from INI", "从 INI 生成", "從 INI 生成", "INI에서 생성됨", "INI から生成",
+            "Aus INI generiert", "Généré depuis INI", "Generado desde INI", "Generado desde INI", "Gerado a partir de INI",
+            "Создано из INI", "Generato da INI", "Wygenerowano z INI", "INI'den oluşturuldu", "تم الإنشاء من INI"
+        }
+    },
+    {
+        "cmm_ini_tab_settings",
+        {
+            "Settings", "设置", "設定", "설정", "設定",
+            "Einstellungen", "Paramètres", "Ajustes", "Ajustes", "Configurações",
+            "Настройки", "Impostazioni", "Ustawienia", "Ayarlar", "الإعدادات"
+        }
+    },
+    {
+        "cmm_ini_section_general",
+        {
+            "General", "常规", "一般", "일반", "一般",
+            "Allgemein", "Général", "General", "General", "Geral",
+            "Общие", "Generale", "Ogólne", "Genel", "عام"
+        }
+    },
+    {
+        "cmm_ini_plain_text",
+        {
+            "Plain text values", "纯文本值", "純文字值", "일반 텍스트 값", "プレーンテキスト値",
+            "Klartextwerte", "Valeurs en texte brut", "Valores de texto sin formato", "Valores de texto sin formato", "Valores de texto simples",
+            "Значения простым текстом", "Valori in testo normale", "Wartości jako zwykły tekst", "Düz metin değerler", "قيم نصية عادية"
+        }
+    },
+    {
+        "cmm_key_ini_plain_text",
+        {
+            "Edit all values as text", "以文本方式编辑所有值", "以文字方式編輯所有值", "모든 값을 텍스트로 편집", "すべての値をテキストとして編集",
+            "Alle Werte als Text bearbeiten", "Modifier toutes les valeurs en texte", "Editar todos los valores como texto", "Editar todos los valores como texto", "Editar todos os valores como texto",
+            "Редактировать все значения как текст", "Modifica tutti i valori come testo", "Edytuj wszystkie wartości jako tekst", "Tüm değerleri metin olarak düzenle", "تحرير جميع القيم كنص"
+        }
+    },
+    {
+        "cmm_ini_plain_text_desc",
+        {
+            "Edit every INI value as raw text without type inference.",
+            "将所有 INI 值作为原始文本编辑，不使用类型推断。",
+            "將所有 INI 值作為原始文字編輯，不使用類型推斷。",
+            "형식 추론 없이 모든 INI 값을 원시 텍스트로 편집합니다.",
+            "型推論を行わず、すべての INI 値を生テキストとして編集します。",
+            "Alle INI-Werte ohne Typerkennung als Rohtext bearbeiten.",
+            "Modifier chaque valeur INI en texte brut sans inférence de type.",
+            "Edita cada valor INI como texto sin formato sin inferencia de tipo.",
+            "Edita cada valor INI como texto sin formato sin inferencia de tipo.",
+            "Edita cada valor INI como texto simples sem inferência de tipo.",
+            "Редактировать все значения INI как обычный текст без определения типа.",
+            "Modifica ogni valore INI come testo normale senza inferenza di tipo.",
+            "Edytuj wszystkie wartości INI jako zwykły tekst bez wnioskowania typu.",
+            "Tüm INI değerlerini tür çıkarımı olmadan ham metin olarak düzenleyin.",
+            "تحرير كل قيمة INI كنص عادي دون استنتاج النوع."
+        }
+    },
+    {
         "cmm_lang_auto",
         {
             "Auto", "自动", "自動", "자동", "自動",

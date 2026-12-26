@@ -1,4 +1,4 @@
-# 文件用途：一键构建脚本（配置 MSVC 环境 -> CMake 配置 -> Ninja 编译 -> 复制产物 -> 运行单元测试）
+﻿# 文件用途：一键构建脚本（配置 MSVC 环境 -> CMake 配置 -> Ninja 编译 -> 复制产物 -> 运行单元测试）
 # File purpose: one-shot build script (set up MSVC env -> CMake configure -> Ninja build -> copy artifacts -> run unit tests)
 [CmdletBinding()]
 param(

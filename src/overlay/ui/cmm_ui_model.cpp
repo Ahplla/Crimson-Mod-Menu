@@ -547,30 +547,42 @@ void UiModel::Rebuild(const std::string& langCode) {
         tabs.push_back(std::move(rootTab));
         activeTabIndex = 0;
 
-        // 宿主固定置顶，其余模组按显示名称自然排序（0-9 在 A-Z 前，不区分大小写）；
+        // 宿主固定置顶，其余原生模组按显示名称自然排序（0-9 在 A-Z 前，不区分大小写）；
+        // 来自 INI 桥接的模组（mod_id 以 "ini_" 开头）统一排在末尾“从 INI 生成”分组标题下。
         // 保留注册表索引 row.mod_index，避免点选后打开错误模组。
-        // Pin the host first and sort remaining mods naturally by display name (0-9 before A-Z, case-insensitive);
-        // keep registry index row.mod_index so selection opens the right mod.
-        std::vector<std::size_t> modOrder;
-        modOrder.reserve(mods.size());
-        const auto host = std::find_if(mods.begin(), mods.end(), [](const auto& mod) { return mod.mod_id == "CrimsonModMenu"; });
-        if (host != mods.end()) modOrder.push_back(static_cast<std::size_t>(host - mods.begin()));
-        const std::size_t sortBegin = modOrder.size();
-        for (std::size_t mi = 0; mi < mods.size(); ++mi)
-            if (mods[mi].mod_id != "CrimsonModMenu") modOrder.push_back(mi);
-        std::stable_sort(modOrder.begin() + static_cast<std::ptrdiff_t>(sortBegin), modOrder.end(),
-                         [&](std::size_t leftIdx, std::size_t rightIdx) {
-                             const auto& leftMod = mods[leftIdx];
-                             const auto& rightMod = mods[rightIdx];
-                             const int cmp = CompareModNamesNatural(
-                                 ResolveModDisplayName(leftMod), ResolveModDisplayName(rightMod));
-                             if (cmp != 0) return cmp < 0;
-                             return CompareModNamesNatural(leftMod.mod_id, rightMod.mod_id) < 0;
-                         });
+        // Pin the host first, sort remaining native mods naturally by display name (0-9 before A-Z, case-insensitive),
+        // and place INI-bridge mods (mod_id starting with "ini_") at the bottom under the "Generated from INI" header.
+        // Keep registry index row.mod_index so selection opens the right mod.
+        auto isIniMod = [](const RegisteredMod& mod) {
+            return mod.mod_id.rfind("ini_", 0) == 0;
+        };
+        auto sortModIndices = [&](std::vector<std::size_t>& indices, std::size_t beginOffset) {
+            std::stable_sort(indices.begin() + static_cast<std::ptrdiff_t>(beginOffset), indices.end(),
+                             [&](std::size_t leftIdx, std::size_t rightIdx) {
+                                 const auto& leftMod = mods[leftIdx];
+                                 const auto& rightMod = mods[rightIdx];
+                                 const int cmp = CompareModNamesNatural(
+                                     ResolveModDisplayName(leftMod), ResolveModDisplayName(rightMod));
+                                 if (cmp != 0) return cmp < 0;
+                                 return CompareModNamesNatural(leftMod.mod_id, rightMod.mod_id) < 0;
+                             });
+        };
 
-        // 每个模组一行：名称 + 描述，副标题为版本号与作者
-        // One row per mod: name + description, subtitle with version and author
-        for (const auto mi : modOrder) {
+        std::vector<std::size_t> nativeOrder;
+        std::vector<std::size_t> iniOrder;
+        nativeOrder.reserve(mods.size());
+        const auto host = std::find_if(mods.begin(), mods.end(), [](const auto& mod) { return mod.mod_id == "CrimsonModMenu"; });
+        if (host != mods.end()) nativeOrder.push_back(static_cast<std::size_t>(host - mods.begin()));
+        const std::size_t nativeSortBegin = nativeOrder.size();
+        for (std::size_t mi = 0; mi < mods.size(); ++mi) {
+            if (mods[mi].mod_id == "CrimsonModMenu") continue;
+            if (isIniMod(mods[mi])) iniOrder.push_back(mi);
+            else nativeOrder.push_back(mi);
+        }
+        sortModIndices(nativeOrder, nativeSortBegin);
+        sortModIndices(iniOrder, 0);
+
+        auto appendModHeaderRow = [&](std::size_t mi) {
             const auto& mod = mods[mi];
             const std::string displayName(ResolveModDisplayName(mod));
             DisplayRow row;
@@ -589,7 +601,35 @@ void UiModel::Rebuild(const std::string& langCode) {
                 HostConfigStore::Instance().IsModEnabled(mod.mod_id) != mod.enabled;
             row.row_height = Layout::kRowHeight;
             rows.push_back(std::move(row));
+        };
+
+        // 每个模组一行：名称 + 描述，副标题为版本号与作者
+        // One row per mod: name + description, subtitle with version and author
+        for (const auto mi : nativeOrder) {
+            appendModHeaderRow(mi);
         }
+
+        if (!iniOrder.empty()) {
+            // 在原生模组之后添加“从 INI 生成”分组标题行，外观与设置页分组标题一致
+            // Append the "Generated from INI" section header row after native mods, matching setting section headers
+            DisplayRow iniHeader;
+            iniHeader.kind = RowKind::Section;
+            iniHeader.section_key = "cmm_ini_section_mods";
+            iniHeader.title_utf8 = I18nManager::Instance().GetText("cmm_ini_section_mods", "Generated from INI");
+            iniHeader.collapsible = false;
+            iniHeader.expanded = true;
+            iniHeader.row_height = Layout::kRowHeight;
+            rows.push_back(std::move(iniHeader));
+
+            for (const auto mi : iniOrder) {
+                appendModHeaderRow(mi);
+            }
+        }
+
+        std::vector<std::size_t> modOrder;
+        modOrder.reserve(nativeOrder.size() + iniOrder.size());
+        modOrder.insert(modOrder.end(), nativeOrder.begin(), nativeOrder.end());
+        modOrder.insert(modOrder.end(), iniOrder.begin(), iniOrder.end());
 
         // 若搜索弹窗激活，在独立结果列表中按关键词过滤模组
         // When the search modal is active, populate its dedicated result list with matching mods

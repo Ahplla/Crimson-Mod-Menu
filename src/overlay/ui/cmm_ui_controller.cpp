@@ -14,6 +14,9 @@
 #include "../../core/cmm_config.h"
 #include "../../core/cmm_log.h"
 #include "../../core/cmm_browser_launcher.h"
+#ifndef CMM_UNIT_TESTS
+#include "../../integrations/ini_bridge/runtime.h"
+#endif
 #include "crimson_mod_menu.hpp"
 #include "../../mod_discovery/cmm_numeric_step.h"
 #include "audio/cmm_ui_audio.h"
@@ -67,6 +70,7 @@ OverlayAction ShortcutDefaultAction(std::uint32_t code, bool pad) {
         case VK_SPACE: return OverlayAction::SaveSettings;
         case 'V': return OverlayAction::Search;
         case 'H': return OverlayAction::OpenModHomepage;
+        case 'X': return OverlayAction::ToggleIniPlainText;
         case 'T': return OverlayAction::EditPath;
         case VK_DELETE: return OverlayAction::ClearSearch;
         case 'W': case VK_UP: return OverlayAction::NavUp;
@@ -3550,6 +3554,15 @@ void UiController::ComputeLayout(const ViewportMetrics& vp, InputDevice dev, con
             const auto insertion = standard == OverlayAction::BackOrClose ? m_model.keyguides.end() : m_model.keyguides.begin();
             m_model.keyguides.insert(insertion, std::move(guide));
         }
+        if (!m_model.hostControlsPage && m_model.activeModId.rfind("ini_", 0) == 0) {
+            // INI 桥接模组底部按键提示：按 X 切换“以文本方式编辑所有值”，与模组自定义按键一样插在最前面
+            // INI-bridge mod footer keyguide: press X to toggle "Edit all values as text", inserted first like custom mod keyguides
+            const KeyIconRect r = KeyIconRectForVK('X');
+            const std::wstring lblPlainText = Utf8ToWide(
+                I18nManager::Instance().GetText("cmm_key_ini_plain_text", "Edit all values as text"));
+            m_model.keyguides.insert(m_model.keyguides.begin(),
+                { AtlasId::Keyguide01, gfx::MakeRect(r.x, r.y, r.x + r.w, r.y + r.h), lblPlainText, OverlayAction::ToggleIniPlainText, {} });
+        }
     }
 
     // [GameHTML] keyguide.thtml:40-63,530：文件与编辑弹窗复用同一组件，确认半秒，空闲不绘制进度。
@@ -4206,14 +4219,14 @@ bool UiController::ProcessInputsCore(const ViewportMetrics& vp, const std::vecto
             if (act == OverlayAction::ToggleOpen) return LeaveHostControlsPage(true);
             if (act == OverlayAction::PrevTab || act == OverlayAction::NextTab || act == OverlayAction::Search ||
                 act == OverlayAction::SaveSettings || act == OverlayAction::ResetDefault || act == OverlayAction::RadialAdd ||
-                act == OverlayAction::EditPath || act == OverlayAction::OpenModHomepage) continue;
+                act == OverlayAction::EditPath || act == OverlayAction::OpenModHomepage || act == OverlayAction::ToggleIniPlainText) continue;
         }
         if (act == OverlayAction::RadialAdd || act == OverlayAction::EditPath) {
             AddFocusedToRadial();
             return true;
         }
         if (m_model.radialSelection && (act == OverlayAction::SaveSettings || act == OverlayAction::ResetDefault ||
-            act == OverlayAction::Search || act == OverlayAction::OpenModHomepage)) continue;
+            act == OverlayAction::Search || act == OverlayAction::OpenModHomepage || act == OverlayAction::ToggleIniPlainText)) continue;
         // 自绘行只消费声明的导航动作；菜单开关与切页不转交模组。
         // Custom rows consume only declared navigation actions; menu toggle and tab switching stay with the host.
         if (DispatchFocusedCustomRowAction(act)) continue;
@@ -4238,6 +4251,15 @@ bool UiController::ProcessInputsCore(const ViewportMetrics& vp, const std::vecto
             case OverlayAction::OpenModHomepage:
                 OpenCurrentModHomepage(langCode);
                 return true;
+
+            case OverlayAction::ToggleIniPlainText:
+                if (m_model.inDetail && m_model.activeModId.rfind("ini_", 0) == 0) {
+#ifndef CMM_UNIT_TESTS
+                    cmm::ini_bridge::TogglePlainTextMode(m_model.activeModId);
+#endif
+                    return true;
+                }
+                break;
 
             case OverlayAction::Search:
                 // 打开居中弹窗式设置搜索
@@ -4382,6 +4404,15 @@ bool UiController::ProcessInputsCore(const ViewportMetrics& vp, const std::vecto
                 }
                 if (kg.action == OverlayAction::SaveSettings) { SaveCurrentMod(langCode); return true; }
                 if (kg.action == OverlayAction::OpenModHomepage) { OpenCurrentModHomepage(langCode); return true; }
+                if (kg.action == OverlayAction::ToggleIniPlainText) {
+                    if (m_model.inDetail && m_model.activeModId.rfind("ini_", 0) == 0) {
+#ifndef CMM_UNIT_TESTS
+                        cmm::ini_bridge::TogglePlainTextMode(m_model.activeModId);
+#endif
+                        return true;
+                    }
+                    return false;
+                }
                 if (kg.action == OverlayAction::Search) {
                     OpenSearchModal();
                     return true;
