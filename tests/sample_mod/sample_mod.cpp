@@ -2503,6 +2503,271 @@ DWORD WINAPI RegisterWorker(void*) {
     }
     if (!registered) return 0;
 
+    // 额外注册两个演示模组，用于实机验证“模组列表直达第三层自绘页”和“设置页内自绘页签”以及全部嵌入式组件
+    // Register two extra demo mods for live testing of direct third-level custom entry pages, custom settings tabs, and all embedded widgets
+    {
+        static crimson::Mod s_customPageMod(g_client, "sample_custom_page_mod");
+        static crimson::Mod s_customTabMod(g_client, "sample_custom_tab_mod");
+        struct ShowcaseState {
+            bool toggleA = true;
+            float sliderA = 0.65f;
+            int numberA = 42;
+            int dropdownA = 1;
+            std::string keybindA = "Keyboard:F8";
+            std::string textA = "Demo";
+            float scrollOffset = 0.0f;
+            uint32_t subTab = 0;
+            bool sectionExpanded = true;
+            int buttonClicks = 0;
+        };
+        static ShowcaseState s_showcase;
+
+        auto fillShowcaseTab = [](const char* tab_key, const char* lang_code, CrimsonModTabContent* out_content, void*) -> int {
+            const bool zh = lang_code && std::strncmp(lang_code, "zho", 3) == 0;
+            static CrimsonModSettingItem items[8]{};
+            static const char* dropdownOptsEn[] = {"Low", "Medium", "High"};
+            static const char* dropdownOptsZh[] = {"低", "中", "高"};
+            static std::string statusBuf;
+
+            items[0] = crimson::Toggle("Showcase.Toggle", zh ? "演示开关" : "Demo Toggle", s_showcase.toggleA);
+            items[1] = crimson::Slider("Showcase.Slider", zh ? "演示滑块" : "Demo Slider", s_showcase.sliderA, 0.0f, 1.0f, 0.05f, "%.2f");
+            items[2] = crimson::IntSlider("Showcase.Number", zh ? "演示数字" : "Demo Number", s_showcase.numberA, 0, 100, 5);
+            items[2].control_type = CRIMSON_CONTROL_NUMBER;
+            items[3] = crimson::Dropdown("Showcase.Dropdown", zh ? "演示预设" : "Demo Preset",
+                                         s_showcase.dropdownA, zh ? dropdownOptsZh : dropdownOptsEn);
+            items[4] = crimson::Button("Showcase.Apply", zh ? "应用测试" : "Apply Test", zh ? "执行" : "Run");
+            items[5] = crimson::Keybind("Showcase.Keybind", zh ? "演示热键" : "Demo Keybind", s_showcase.keybindA.c_str());
+            items[6] = crimson::Text("Showcase.Text", zh ? "演示文本" : "Demo Text", s_showcase.textA.c_str(), 64);
+            statusBuf = zh ? ("点击次数: " + std::to_string(s_showcase.buttonClicks)) : ("Clicks: " + std::to_string(s_showcase.buttonClicks));
+            items[7] = crimson::Item(CRIMSON_CONTROL_STATUS_BADGE, "Showcase.Status", zh ? "运行状态" : "Status", crimson::Value(statusBuf.c_str()));
+            items[7].constraints.status_tone = CRIMSON_STATUS_OK;
+            items[7].read_only = 1;
+
+            static CrimsonModSection sec{};
+            sec.key = "sec_showcase";
+            sec.title = zh ? "嵌入式控件演示" : "Embedded Controls Showcase";
+            sec.items = items;
+            sec.item_count = (std::strcmp(tab_key, "tab_standard") == 0) ? 8u : 0u;
+            out_content->sections = &sec;
+            out_content->section_count = (sec.item_count > 0u) ? 1u : 0u;
+            return 1;
+        };
+
+        auto onShowcaseSetting = [](const char*, const char* item_key, const CrimsonSettingValue* val, void*) {
+            if (!item_key || !val) return;
+            if (std::strcmp(item_key, "Showcase.Toggle") == 0 && val->type == CRIMSON_VALUE_BOOL) s_showcase.toggleA = val->bool_val != 0;
+            else if (std::strcmp(item_key, "Showcase.Slider") == 0 && val->type == CRIMSON_VALUE_FLOAT) s_showcase.sliderA = val->float_val;
+            else if (std::strcmp(item_key, "Showcase.Number") == 0 && val->type == CRIMSON_VALUE_INT) s_showcase.numberA = val->int_val;
+            else if (std::strcmp(item_key, "Showcase.Dropdown") == 0 && val->type == CRIMSON_VALUE_INT) s_showcase.dropdownA = val->int_val;
+            else if (std::strcmp(item_key, "Showcase.Keybind") == 0 && val->type == CRIMSON_VALUE_STRING && val->str_val) s_showcase.keybindA = val->str_val;
+            else if (std::strcmp(item_key, "Showcase.Text") == 0 && val->type == CRIMSON_VALUE_STRING && val->str_val) s_showcase.textA = val->str_val;
+        };
+
+        auto onShowcaseButton = [](const char*, const char* item_key, void*) {
+            if (item_key && std::strcmp(item_key, "Showcase.Apply") == 0) ++s_showcase.buttonClicks;
+        };
+
+        auto renderShowcaseCanvas = [](const char* mod_id, const CrimsonCustomRenderContext* ctx) {
+            const bool zh = ctx->lang_code && std::strncmp(ctx->lang_code, "zho", 3) == 0;
+            const float x = ctx->left + 20.0f;
+            const float w = std::min(760.0f, (ctx->right - ctx->left) - 60.0f);
+
+            g_client.Api().draw_panel_sheet(ctx->left + 8.0f, ctx->top + 8.0f, ctx->right - 8.0f, ctx->bottom - 8.0f, 0.92f);
+
+            const char* subTitlesEn[] = {"Controls", "Widgets & Theme"};
+            const char* subTitlesZh[] = {"嵌入式控件", "组件与配色"};
+            CrimsonTabBarDrawOptions tb{};
+            tb.struct_size = sizeof(tb);
+            tb.titles = zh ? subTitlesZh : subTitlesEn;
+            tb.tab_count = 2;
+            tb.active_index = s_showcase.subTab;
+            g_client.Api().draw_tab_bar(x, ctx->top + 14.0f, x + w, ctx->top + 56.0f, &tb, &s_showcase.subTab);
+
+            CrimsonScrollbarDrawOptions sb{};
+            sb.struct_size = sizeof(sb);
+            sb.offset = s_showcase.scrollOffset;
+            sb.content_height = 680.0f;
+            sb.viewport_height = std::max(200.0f, (ctx->bottom - ctx->top) - 90.0f);
+            g_client.Api().draw_scrollbar(x, ctx->top + 68.0f, x + w + 24.0f, ctx->bottom - 20.0f, &sb, &s_showcase.scrollOffset);
+
+            const float yBase = ctx->top + 72.0f - s_showcase.scrollOffset;
+            CrimsonSectionHeaderDrawOptions sec{};
+            sec.struct_size = sizeof(sec);
+            sec.title = zh ? "可折叠分组（点击切换）" : "Collapsible Section (Click to Toggle)";
+            sec.flags = CRIMSON_SECTION_HEADER_COLLAPSIBLE | (s_showcase.sectionExpanded ? CRIMSON_SECTION_HEADER_EXPANDED : 0u);
+            if (g_client.Api().draw_section_header(x, yBase, x + w, yBase + 46.0f, &sec) & CRIMSON_CONTROL_STATE_ACTIVATED) {
+                s_showcase.sectionExpanded = !s_showcase.sectionExpanded;
+            }
+
+            if (s_showcase.subTab == 0u && s_showcase.sectionExpanded) {
+                const char* keys[] = {"Showcase.Toggle", "Showcase.Slider", "Showcase.Number", "Showcase.Dropdown",
+                                      "Showcase.Apply", "Showcase.Keybind", "Showcase.Text", "Showcase.Status"};
+                for (int i = 0; i < 8; ++i) {
+                    const float rowTop = yBase + 54.0f + i * 58.0f;
+                    const uint32_t st = g_client.Api().draw_control(mod_id, "tab_standard", keys[i], x, rowTop, x + w, rowTop + 53.0f, nullptr);
+                    if ((st & CRIMSON_CONTROL_STATE_EXIT_DOWN) && i + 1 < 8) {
+                        g_client.Api().focus_control(mod_id, "tab_standard", keys[i + 1]);
+                    } else if ((st & CRIMSON_CONTROL_STATE_EXIT_UP) && i > 0) {
+                        g_client.Api().focus_control(mod_id, "tab_standard", keys[i - 1]);
+                    }
+                }
+            } else if (s_showcase.subTab == 1u) {
+                CrimsonKeyguideDrawOptions kg{};
+                kg.struct_size = sizeof(kg);
+                kg.label = zh ? "按键按钮演示" : "Keyguide Button";
+                kg.keyboard_vk = 'F';
+                kg.gamepad_button = 0x1000u;
+                if (g_client.Api().draw_keyguide(x, yBase + 60.0f, x + 280.0f, yBase + 100.0f, &kg) & CRIMSON_CONTROL_STATE_ACTIVATED) {
+                    ++s_showcase.buttonClicks;
+                }
+                CrimsonKeyguideDrawOptions kgIcon{};
+                kgIcon.struct_size = sizeof(kgIcon);
+                kgIcon.keyboard_vk = CRIMSON_KEY_HINT_PACK_VK2('Q', 'E');
+                kgIcon.gamepad_button = 0x0300u;
+                g_client.Api().draw_keyguide(x + 300.0f, yBase + 60.0f, x + 420.0f, yBase + 100.0f, &kgIcon);
+            }
+        };
+
+        CrimsonModRegistration regPage{};
+        regPage.abi_version = CRIMSON_MOD_SETTINGS_ABI_VERSION;
+        regPage.struct_size = sizeof(regPage);
+        regPage.mod_id = "sample_custom_page_mod";
+        regPage.fallback_name = "Sample Custom Page Mod";
+        regPage.mod_version = "2.0.0";
+        regPage.mod_author = "Sample";
+        regPage.get_mod_info = [](const char* lang, CrimsonModInfo* out, void*) -> int {
+            const bool zh = lang && std::strncmp(lang, "zho", 3) == 0;
+            out->mod_name = zh ? "示例：完全自绘入口模组" : "Sample: Custom Page Entry";
+            out->mod_description = zh ? "点击直接进入第三层完全自绘页面，Esc 返回模组列表。" : "Opens directly into a 3rd-level custom page; Esc returns to mod list.";
+            return 1;
+        };
+        regPage.get_tabs = [](const char* lang, CrimsonModTabList* out, void*) -> int {
+            const bool zh = lang && std::strncmp(lang, "zho", 3) == 0;
+            static CrimsonModTabDescriptor t{};
+            t.key = "tab_standard";
+            t.title = zh ? "通用" : "General";
+            out->tabs = &t;
+            out->tab_count = 1;
+            return 1;
+        };
+        regPage.get_tab_content = fillShowcaseTab;
+        regPage.on_setting_changed = onShowcaseSetting;
+        regPage.on_button_clicked = onShowcaseButton;
+        if (g_client.Api().register_mod(&regPage)) {
+            CrimsonCustomPageOptions opts{};
+            opts.struct_size = sizeof(opts);
+            opts.flags = CRIMSON_PAGE_DEFAULT;
+            opts.callbacks.on_render = [](const char*, const CrimsonCustomRenderContext* ctx, void*) {
+                // 使用共享渲染回调绘制完全自绘入口页
+                // Render the direct third-level custom entry page using the shared showcase canvas
+                if (ctx) {
+                    const char* mod_id = "sample_custom_page_mod";
+                    const bool zh = ctx->lang_code && std::strncmp(ctx->lang_code, "zho", 3) == 0;
+                    const float x = ctx->left + 20.0f;
+                    const float w = std::min(760.0f, (ctx->right - ctx->left) - 60.0f);
+                    g_client.Api().draw_panel_sheet(ctx->left + 8.0f, ctx->top + 8.0f, ctx->right - 8.0f, ctx->bottom - 8.0f, 0.92f);
+                    const char* subTitlesEn[] = {"Controls", "Widgets & Theme"};
+                    const char* subTitlesZh[] = {"嵌入式控件", "原生组件与配色"};
+                    CrimsonTabBarDrawOptions tb{};
+                    tb.struct_size = sizeof(tb);
+                    tb.titles = zh ? subTitlesZh : subTitlesEn;
+                    tb.tab_count = 2;
+                    tb.active_index = s_showcase.subTab;
+                    g_client.Api().draw_tab_bar(x, ctx->top + 14.0f, x + w, ctx->top + 56.0f, &tb, &s_showcase.subTab);
+                    CrimsonScrollbarDrawOptions sb{};
+                    sb.struct_size = sizeof(sb);
+                    sb.offset = s_showcase.scrollOffset;
+                    sb.content_height = 680.0f;
+                    sb.viewport_height = std::max(200.0f, (ctx->bottom - ctx->top) - 90.0f);
+                    g_client.Api().draw_scrollbar(x, ctx->top + 68.0f, x + w + 24.0f, ctx->bottom - 20.0f, &sb, &s_showcase.scrollOffset);
+                    const float yBase = ctx->top + 72.0f - s_showcase.scrollOffset;
+                    CrimsonSectionHeaderDrawOptions sec{};
+                    sec.struct_size = sizeof(sec);
+                    sec.title = zh ? "可折叠分组（点击切换）" : "Collapsible Section (Click to Toggle)";
+                    sec.flags = CRIMSON_SECTION_HEADER_COLLAPSIBLE | (s_showcase.sectionExpanded ? CRIMSON_SECTION_HEADER_EXPANDED : 0u);
+                    if (g_client.Api().draw_section_header(x, yBase, x + w, yBase + 46.0f, &sec) & CRIMSON_CONTROL_STATE_ACTIVATED) {
+                        s_showcase.sectionExpanded = !s_showcase.sectionExpanded;
+                    }
+                    if (s_showcase.subTab == 0u && s_showcase.sectionExpanded) {
+                        const char* keys[] = {"Showcase.Toggle", "Showcase.Slider", "Showcase.Number", "Showcase.Dropdown",
+                                              "Showcase.Apply", "Showcase.Keybind", "Showcase.Text", "Showcase.Status"};
+                        for (int i = 0; i < 8; ++i) {
+                            const float rowTop = yBase + 54.0f + i * 58.0f;
+                            const uint32_t st = g_client.Api().draw_control(mod_id, "tab_standard", keys[i], x, rowTop, x + w, rowTop + 53.0f, nullptr);
+                            if ((st & CRIMSON_CONTROL_STATE_EXIT_DOWN) && i + 1 < 8) g_client.Api().focus_control(mod_id, "tab_standard", keys[i + 1]);
+                            else if ((st & CRIMSON_CONTROL_STATE_EXIT_UP) && i > 0) g_client.Api().focus_control(mod_id, "tab_standard", keys[i - 1]);
+                        }
+                    } else if (s_showcase.subTab == 1u) {
+                        CrimsonKeyguideDrawOptions kg{};
+                        kg.struct_size = sizeof(kg);
+                        kg.label = zh ? "按键按钮演示" : "Keyguide Button";
+                        kg.keyboard_vk = 'F';
+                        kg.gamepad_button = 0x1000u;
+                        if (g_client.Api().draw_keyguide(x, yBase + 60.0f, x + 280.0f, yBase + 100.0f, &kg) & CRIMSON_CONTROL_STATE_ACTIVATED) ++s_showcase.buttonClicks;
+                        CrimsonKeyguideDrawOptions kgIcon{};
+                        kgIcon.struct_size = sizeof(kgIcon);
+                        kgIcon.keyboard_vk = CRIMSON_KEY_HINT_PACK_VK2('Q', 'E');
+                        kgIcon.gamepad_button = 0x0300u;
+                        g_client.Api().draw_keyguide(x + 300.0f, yBase + 60.0f, x + 420.0f, yBase + 100.0f, &kgIcon);
+                    }
+                }
+            };
+            s_customPageMod.SetModCustomPage("showcase_home", &opts);
+        }
+
+        CrimsonModRegistration regTab{};
+        regTab.abi_version = CRIMSON_MOD_SETTINGS_ABI_VERSION;
+        regTab.struct_size = sizeof(regTab);
+        regTab.mod_id = "sample_custom_tab_mod";
+        regTab.fallback_name = "Sample Custom Tab Mod";
+        regTab.mod_version = "2.0.0";
+        regTab.mod_author = "Sample";
+        regTab.get_mod_info = [](const char* lang, CrimsonModInfo* out, void*) -> int {
+            const bool zh = lang && std::strncmp(lang, "zho", 3) == 0;
+            out->mod_name = zh ? "示例：自绘设置页签模组" : "Sample: Custom Settings Tab";
+            out->mod_description = zh ? "演示普通设置页签与自绘设置页签共存切换。" : "Demonstrates a standard settings tab alongside a custom-drawn settings tab.";
+            return 1;
+        };
+        regTab.get_tabs = [](const char* lang, CrimsonModTabList* out, void*) -> int {
+            const bool zh = lang && std::strncmp(lang, "zho", 3) == 0;
+            static CrimsonModTabDescriptor tabs[2]{};
+            tabs[0].key = "tab_standard";
+            tabs[0].title = zh ? "标准页签" : "Standard Tab";
+            tabs[1].key = "tab_canvas";
+            tabs[1].title = zh ? "自绘页签" : "Custom Tab";
+            out->tabs = tabs;
+            out->tab_count = 2;
+            return 1;
+        };
+        regTab.get_tab_content = fillShowcaseTab;
+        regTab.on_setting_changed = onShowcaseSetting;
+        regTab.on_button_clicked = onShowcaseButton;
+        if (g_client.Api().register_mod(&regTab)) {
+            CrimsonCustomPageOptions tabOpts{};
+            tabOpts.struct_size = sizeof(tabOpts);
+            tabOpts.flags = CRIMSON_PAGE_DEFAULT;
+            tabOpts.callbacks.on_render = [](const char*, const CrimsonCustomRenderContext* ctx, void*) {
+                if (!ctx) return;
+                const bool zh = ctx->lang_code && std::strncmp(ctx->lang_code, "zho", 3) == 0;
+                const float x = ctx->left + 20.0f;
+                const float w = std::min(760.0f, (ctx->right - ctx->left) - 60.0f);
+                CrimsonSectionHeaderDrawOptions sec{};
+                sec.struct_size = sizeof(sec);
+                sec.title = zh ? "自绘页签内的嵌入式控件" : "Embedded Controls in Custom Tab";
+                g_client.Api().draw_section_header(x, ctx->top + 12.0f, x + w, ctx->top + 54.0f, &sec);
+                g_client.Api().draw_control("sample_custom_tab_mod", "tab_standard", "Showcase.Toggle", x, ctx->top + 62.0f, x + w, ctx->top + 115.0f, nullptr);
+                g_client.Api().draw_control("sample_custom_tab_mod", "tab_standard", "Showcase.Slider", x, ctx->top + 124.0f, x + w, ctx->top + 177.0f, nullptr);
+                CrimsonKeyguideDrawOptions kg{};
+                kg.struct_size = sizeof(kg);
+                kg.label = zh ? "自绘页签按键" : "Custom Tab Keyguide";
+                kg.keyboard_vk = 'R';
+                kg.gamepad_button = 0x8000u;
+                g_client.Api().draw_keyguide(x, ctx->top + 190.0f, x + 260.0f, ctx->top + 230.0f, &kg);
+            };
+            s_customTabMod.SetTabCustomPage("tab_canvas", &tabOpts);
+        }
+    }
+
     return 0;
 }
 
@@ -2524,6 +2789,10 @@ __declspec(dllexport) int SampleMod_Shutdown() {
         g_stop_event = nullptr;
     }
     g_mod.Unregister();
+    if (g_client.Api().unregister_mod) {
+        g_client.Api().unregister_mod("sample_custom_page_mod");
+        g_client.Api().unregister_mod("sample_custom_tab_mod");
+    }
     g_dialog_demo.handle = 0;
     g_input_demo.handle = 0;
     return 1;

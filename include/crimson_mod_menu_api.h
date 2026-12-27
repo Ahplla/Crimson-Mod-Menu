@@ -2480,6 +2480,116 @@ typedef struct CrimsonThemePalette {
     CrimsonColorRGBA status_error;
 } CrimsonThemePalette;
 
+// 原生按键提示标志位（用于 CrimsonKeyguideDrawOptions::flags）
+// Native keyguide draw flags (for CrimsonKeyguideDrawOptions::flags)
+typedef enum CrimsonKeyguideDrawFlags {
+    CRIMSON_KEYGUIDE_DRAW_DEFAULT     = 0,
+    // 强制显示聚焦高亮
+    // Force focused highlight
+    CRIMSON_KEYGUIDE_DRAW_FOCUSED     = 1u << 1,
+    // 将按键图标置于标签右侧
+    // Place key icon on the right of the label
+    CRIMSON_KEYGUIDE_DRAW_ICON_RIGHT  = 1u << 2,
+    // 纯视觉模式：仅绘制外观，不注册点击命中区
+    // Visual-only mode: draws appearance only without registering click hit bounds
+    CRIMSON_KEYGUIDE_DRAW_VISUAL_ONLY = CRIMSON_CONTROL_DRAW_VISUAL_ONLY
+} CrimsonKeyguideDrawFlags;
+
+// 原生按键提示图标或按键按钮绘制参数（用于 draw_keyguide）
+// Parameters for drawing a native keyguide icon or keyguide button (for draw_keyguide)
+typedef struct CrimsonKeyguideDrawOptions {
+    // 调用方填入 sizeof(CrimsonKeyguideDrawOptions)
+    // Caller sets sizeof(CrimsonKeyguideDrawOptions)
+    uint32_t    struct_size;
+    // 可选标签文本（UTF-8；为空或 NULL 时仅绘制居中按键图标，非空时绘制完整原生按键按钮）
+    // Optional label text (UTF-8; NULL or empty draws only centered key icons, non-empty draws a full native keyguide button)
+    const char* label;
+    // 键盘虚拟键码（支持 CRIMSON_KEY_HINT_PACK_VK2..4 打包多键）
+    // Keyboard virtual-key code (supports CRIMSON_KEY_HINT_PACK_VK2..4 packed multi-keys)
+    uint32_t    keyboard_vk;
+    // 手柄按钮掩码（支持 XInput 位及扳机 bit 16/17）
+    // Gamepad button mask (supports XInput bits and trigger bits 16/17)
+    uint32_t    gamepad_button;
+    // CrimsonKeyguideDrawFlags 组合标志位
+    // Bitmask of CrimsonKeyguideDrawFlags
+    uint32_t    flags;
+    // 可选长按进度 [0, 1]（<=0 表示未处于长按状态）
+    // Optional hold progress in [0, 1] (<=0 means not holding)
+    float       hold_progress;
+} CrimsonKeyguideDrawOptions;
+
+// 原生滚动条绘制参数（用于 draw_scrollbar）
+// Native scrollbar draw options (for draw_scrollbar)
+typedef struct CrimsonScrollbarDrawOptions {
+    // 调用方填入 sizeof(CrimsonScrollbarDrawOptions)
+    // Caller sets sizeof(CrimsonScrollbarDrawOptions)
+    uint32_t struct_size;
+    // 当前滚动偏移（虚拟 1080p 像素，>= 0）
+    // Current scroll offset (virtual 1080p pixels, >= 0)
+    float    offset;
+    // 内容总高度（虚拟 1080p 像素）
+    // Total content height (virtual 1080p pixels)
+    float    content_height;
+    // 可视区域高度（虚拟 1080p 像素）
+    // Viewport height (virtual 1080p pixels)
+    float    viewport_height;
+    // 标志位：支持 CRIMSON_CONTROL_DRAW_VISUAL_ONLY
+    // Flags: supports CRIMSON_CONTROL_DRAW_VISUAL_ONLY
+    uint32_t flags;
+} CrimsonScrollbarDrawOptions;
+
+// 原生页签栏绘制参数（用于 draw_tab_bar）
+// Native tab bar draw options (for draw_tab_bar)
+typedef struct CrimsonTabBarDrawOptions {
+    // 调用方填入 sizeof(CrimsonTabBarDrawOptions)
+    // Caller sets sizeof(CrimsonTabBarDrawOptions)
+    uint32_t           struct_size;
+    // UTF-8 页签标题数组
+    // Array of UTF-8 tab titles
+    const char* const* titles;
+    // 页签数量
+    // Number of tabs
+    uint32_t           tab_count;
+    // 当前激活页签索引（0 起始）
+    // Active tab index (0-based)
+    uint32_t           active_index;
+    // 标志位：支持 CRIMSON_CONTROL_DRAW_VISUAL_ONLY
+    // Flags: supports CRIMSON_CONTROL_DRAW_VISUAL_ONLY
+    uint32_t           flags;
+} CrimsonTabBarDrawOptions;
+
+// 原生分组标题标志位（用于 CrimsonSectionHeaderDrawOptions::flags）
+// Native section header flags (for CrimsonSectionHeaderDrawOptions::flags)
+typedef enum CrimsonSectionHeaderFlags {
+    CRIMSON_SECTION_HEADER_DEFAULT     = 0,
+    // 允许折叠交互（绘制折叠箭头与行背景底纹）
+    // Collapsible section header (draws chevron icon and row background plate)
+    CRIMSON_SECTION_HEADER_COLLAPSIBLE = 1u << 0,
+    // 当前处于展开状态（仅 COLLAPSIBLE 时生效）
+    // Currently expanded (effective when COLLAPSIBLE is set)
+    CRIMSON_SECTION_HEADER_EXPANDED    = 1u << 1,
+    // 纯视觉模式：不注册点击命中区
+    // Visual-only mode: draws appearance only without hit registration
+    CRIMSON_SECTION_HEADER_VISUAL_ONLY = CRIMSON_CONTROL_DRAW_VISUAL_ONLY,
+    // 强制显示聚焦高亮（仅 COLLAPSIBLE 时生效）
+    // Force focused highlight (effective when COLLAPSIBLE is set)
+    CRIMSON_SECTION_HEADER_FOCUSED     = 1u << 3
+} CrimsonSectionHeaderFlags;
+
+// 原生分组标题绘制参数（用于 draw_section_header）
+// Native section header draw options (for draw_section_header)
+typedef struct CrimsonSectionHeaderDrawOptions {
+    // 调用方填入 sizeof(CrimsonSectionHeaderDrawOptions)
+    // Caller sets sizeof(CrimsonSectionHeaderDrawOptions)
+    uint32_t    struct_size;
+    // UTF-8 分组标题文本
+    // UTF-8 section title text
+    const char* title;
+    // CrimsonSectionHeaderFlags 组合标志位
+    // Bitmask of CrimsonSectionHeaderFlags
+    uint32_t    flags;
+} CrimsonSectionHeaderDrawOptions;
+
 typedef struct CrimsonModMenuApiV1 {
     uint32_t api_version;
     uint32_t struct_size;
@@ -2778,6 +2888,25 @@ typedef struct CrimsonModMenuApiV1 {
     // 复制宿主当前原生主题调色板到 out_palette（调用方须先填写 struct_size）。
     // Copy the host's active native theme palette into out_palette (caller must set struct_size first).
     int (*get_theme_palette)(CrimsonThemePalette* out_palette);
+    // 在自绘页面或自绘行内按矩形绘制原生按键提示图标或按键按钮，返回 CRIMSON_CONTROL_STATE_HOVERED / FOCUSED / ACTIVATED。
+    // Draw a native keyguide icon or keyguide button inside a custom page or row rectangle, returning CRIMSON_CONTROL_STATE_HOVERED / FOCUSED / ACTIVATED.
+    uint32_t (*draw_keyguide)(float left, float top, float right, float bottom,
+                              const CrimsonKeyguideDrawOptions* options);
+    // 绘制原生设置滚动条（13px 轨道 + noise_00 滑块），支持拖动、点击轨道与滚轮；变化时写入 out_new_offset 并返回 CHANGED。
+    // Draw a native settings scrollbar (13px track + noise_00 thumb) with drag, track click, and wheel; writes out_new_offset and returns CHANGED on change.
+    uint32_t (*draw_scrollbar)(float left, float top, float right, float bottom,
+                               const CrimsonScrollbarDrawOptions* options, float* out_new_offset);
+    // 绘制原生页签栏，支持点击页签与 PrevTab/NextTab 切换；变化时写入 out_new_index 并返回 CHANGED。
+    // Draw a native tab bar supporting tab clicks and PrevTab/NextTab; writes out_new_index and returns CHANGED on change.
+    uint32_t (*draw_tab_bar)(float left, float top, float right, float bottom,
+                             const CrimsonTabBarDrawOptions* options, uint32_t* out_new_index);
+    // 绘制原生分组标题行（L 形渐隐装饰线或可折叠标题行），返回 HOVERED / FOCUSED / ACTIVATED。
+    // Draw a native section header row (L-shaped fade deco lines or collapsible header), returning HOVERED / FOCUSED / ACTIVATED.
+    uint32_t (*draw_section_header)(float left, float top, float right, float bottom,
+                                    const CrimsonSectionHeaderDrawOptions* options);
+    // 绘制原生 InkRow_Sheet 水墨底板（用于自绘卡片或分组容器）。
+    // Draw a native InkRow_Sheet background plate (for custom cards or panel containers).
+    int (*draw_panel_sheet)(float left, float top, float right, float bottom, float opacity);
 } CrimsonModMenuApiV1;
 #undef CRIMSON_RETIRED_DRAW
 

@@ -1828,6 +1828,41 @@ const CrimsonModMenuApiV1 kApiV1 = {
             return 1;
         });
     },
+    [](float left, float top, float right, float bottom, const CrimsonKeyguideDrawOptions* options) -> uint32_t {
+        return cmm::api::Guarded("DrawKeyguide", 0u, [&] {
+            auto* ctrl = cmm::ui::UiController::ActiveRenderController();
+            if (!ctrl) ctrl = &cmm::OverlayRenderer::Instance().Controller();
+            return ctrl->DrawEmbeddedKeyguide(left, top, right, bottom, options);
+        });
+    },
+    [](float left, float top, float right, float bottom, const CrimsonScrollbarDrawOptions* options, float* out_new_offset) -> uint32_t {
+        return cmm::api::Guarded("DrawScrollbar", 0u, [&] {
+            auto* ctrl = cmm::ui::UiController::ActiveRenderController();
+            if (!ctrl) ctrl = &cmm::OverlayRenderer::Instance().Controller();
+            return ctrl->DrawEmbeddedScrollbar(left, top, right, bottom, options, out_new_offset);
+        });
+    },
+    [](float left, float top, float right, float bottom, const CrimsonTabBarDrawOptions* options, uint32_t* out_new_index) -> uint32_t {
+        return cmm::api::Guarded("DrawTabBar", 0u, [&] {
+            auto* ctrl = cmm::ui::UiController::ActiveRenderController();
+            if (!ctrl) ctrl = &cmm::OverlayRenderer::Instance().Controller();
+            return ctrl->DrawEmbeddedTabBar(left, top, right, bottom, options, out_new_index);
+        });
+    },
+    [](float left, float top, float right, float bottom, const CrimsonSectionHeaderDrawOptions* options) -> uint32_t {
+        return cmm::api::Guarded("DrawSectionHeader", 0u, [&] {
+            auto* ctrl = cmm::ui::UiController::ActiveRenderController();
+            if (!ctrl) ctrl = &cmm::OverlayRenderer::Instance().Controller();
+            return ctrl->DrawEmbeddedSectionHeader(left, top, right, bottom, options);
+        });
+    },
+    [](float left, float top, float right, float bottom, float opacity) -> int {
+        return cmm::api::Guarded("DrawPanelSheet", 0, [&] {
+            auto* ctrl = cmm::ui::UiController::ActiveRenderController();
+            if (!ctrl) ctrl = &cmm::OverlayRenderer::Instance().Controller();
+            return ctrl->DrawEmbeddedPanelSheet(left, top, right, bottom, opacity) ? 1 : 0;
+        });
+    },
 };
 }
 

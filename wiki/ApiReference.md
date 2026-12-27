@@ -69,9 +69,14 @@ Rows follow the section order below; the # column is the slot position in the ta
 | Custom pages | 127 | open_custom_page_owned | `App::OpenPage` with a retained token | Open a page and let the host hold one user-data reference |
 | Custom pages | 138 | set_tab_custom_page | `Mod::SetTabCustomPage`, `App::SetTabCustomPage` | Bind or clear a custom canvas on a settings tab |
 | Custom pages | 139 | set_mod_custom_page | `Mod::SetModCustomPage`, `App::SetModCustomPage` | Declare a third-level custom page as the mod entry view |
-| Custom pages | 140 | draw_control | `Mod::DrawControl`, `App::DrawControl` | Draw a registered native control inside a custom page or row rectangle |
+| Custom pages | 140 | draw_control | `Mod::DrawControl`, `App::DrawControl` | Draw a registered control inside a custom page or row rectangle |
 | Custom pages | 141 | focus_control | `Mod::FocusControl`, `App::FocusControl` | Assign or clear shared host focus on an embedded control |
-| Custom pages | 142 | get_theme_palette | `Mod::GetThemePalette`, `App::GetThemePalette` | Copy the active native theme palette colors |
+| Custom pages | 142 | get_theme_palette | `Mod::GetThemePalette`, `App::GetThemePalette` | Copy the active theme palette colors |
+| Custom pages | 143 | draw_keyguide | `Mod::DrawKeyguide`, `App::DrawKeyguide` | Draw a keyguide icon or keyguide button inside a rectangle |
+| Custom pages | 144 | draw_scrollbar | `Mod::DrawScrollbar`, `App::DrawScrollbar` | Draw a settings scrollbar with drag and wheel support |
+| Custom pages | 145 | draw_tab_bar | `Mod::DrawTabBar`, `App::DrawTabBar` | Draw a tab bar with click and tab-switch support |
+| Custom pages | 146 | draw_section_header | `Mod::DrawSectionHeader`, `App::DrawSectionHeader` | Draw a section header (plain or collapsible) |
+| Custom pages | 147 | draw_panel_sheet | `Mod::DrawPanelSheet`, `App::DrawPanelSheet` | Draw an ink sheet panel plate |
 | Overlays and drawing | 18 | draw_text_utf8 | `Client::Text`, `Client::DrawOverlayText` | Retired stub; use submit_draw_commands |
 | Overlays and drawing | 19 | draw_text_wide | `Client::Text`, `Client::DrawOverlayText` | Retired stub; use submit_draw_commands |
 | Overlays and drawing | 22 | set_overlay_layer | `Mod::SetOverlay` on an older host | Retired stub; use set_draw_layer |
@@ -183,7 +188,7 @@ Rows follow the section order below; the # column is the slot position in the ta
 4. [Text editors](#4-text-editors)
    [create_text_editor](#5-create_text_editor) · [destroy_text_editor](#6-destroy_text_editor) · [default_text_editor_style](#7-default_text_editor_style) · [draw_text_editor](#8-draw_text_editor) · [get_text_editor_text](#9-get_text_editor_text) · [set_text_editor_text](#10-set_text_editor_text) · [focus_text_editor](#11-focus_text_editor)
 5. [Custom pages](#5-custom-pages)
-   [open_custom_page](#14-open_custom_page) · [close_custom_page](#15-close_custom_page) · [get_visible_items](#16-get_visible_items) · [open_custom_page_ex](#53-open_custom_page_ex) · [open_custom_page_owned](#127-open_custom_page_owned) · [set_tab_custom_page](#138-set_tab_custom_page) · [set_mod_custom_page](#139-set_mod_custom_page) · [draw_control](#140-draw_control) · [focus_control](#141-focus_control) · [get_theme_palette](#142-get_theme_palette)
+   [open_custom_page](#14-open_custom_page) · [close_custom_page](#15-close_custom_page) · [get_visible_items](#16-get_visible_items) · [open_custom_page_ex](#53-open_custom_page_ex) · [open_custom_page_owned](#127-open_custom_page_owned) · [set_tab_custom_page](#138-set_tab_custom_page) · [set_mod_custom_page](#139-set_mod_custom_page) · [draw_control](#140-draw_control) · [focus_control](#141-focus_control) · [get_theme_palette](#142-get_theme_palette) · [draw_keyguide](#143-draw_keyguide) · [draw_scrollbar](#144-draw_scrollbar) · [draw_tab_bar](#145-draw_tab_bar) · [draw_section_header](#146-draw_section_header) · [draw_panel_sheet](#147-draw_panel_sheet)
 6. [Overlays and drawing](#6-overlays-and-drawing)
    [draw_text_utf8](#18-draw_text_utf8) · [draw_text_wide](#19-draw_text_wide) · [set_overlay_layer](#22-set_overlay_layer) · [overlay_state](#31-overlay_state) · [get_overlay_backend](#120-get_overlay_backend) · [set_overlay_layer_owned](#128-set_overlay_layer_owned) · [submit_draw_commands](#129-submit_draw_commands) · [draw_editor](#130-draw_editor) · [set_draw_layer](#132-set_draw_layer) · [measure_text](#133-measure_text) · [create_image](#134-create_image) · [destroy_image](#135-destroy_image)
 7. [Charts](#7-charts)
@@ -1729,7 +1734,7 @@ uint32_t (*draw_control)(const char* mod_id, const char* tab_key, const char* it
 
 C++ wrapper: crimson::Mod::DrawControl(...) and crimson::App::DrawControl(...)
 
-Purpose: Renders any registered single-row setting item inside a custom page, custom tab, or custom row rectangle (in virtual 1920 by 1080 coordinates) using Crimson Mod Menu's native control visuals and input handling. If the target tab has not yet been visited in the menu, its descriptors are loaded lazily on demand. Clicking, dragging sliders, keyboard or controller stepping, keybind capture, inline or multiline text editing, dropdown pickers, file browsers, and confirmation modals are handled by the host and render above the page without being clipped by the control rectangle.
+Purpose: Renders any registered single-row setting item inside a custom page, custom tab, or custom row rectangle (in virtual 1920 by 1080 coordinates) using Crimson Mod Menu's control visuals and input handling. If the target tab has not yet been visited in the menu, its descriptors are loaded lazily on demand. Clicking, dragging sliders, keyboard or controller stepping, keybind capture, inline or multiline text editing, dropdown pickers, file browsers, and confirmation modals are handled by the host and render above the page without being clipped by the control rectangle.
 
 Parameters: mod_id, tab_key, and item_key identify the registered setting item; left, top, right, and bottom define the rectangle in virtual 1920 by 1080 coordinates; options is an optional CrimsonControlDrawOptions pointer (pass null for default row plate, title, and control layout).
 
@@ -1773,7 +1778,7 @@ if (state & CRIMSON_CONTROL_STATE_CHANGED) {
 }
 ```
 
-See also: [Embedding native controls and theme palette](Pages.md#embedding-native-controls-and-theme-palette).
+See also: [Embedding controls and theme palette](Pages.md#embedding-controls-and-theme-palette).
 
 ### 141. focus_control
 
@@ -1806,7 +1811,7 @@ Example (C++):
 app.FocusControl("general", "ApplyButton");
 ```
 
-See also: [Embedding native controls and theme palette](Pages.md#embedding-native-controls-and-theme-palette).
+See also: [Embedding controls and theme palette](Pages.md#embedding-controls-and-theme-palette).
 
 ### 142. get_theme_palette
 
@@ -1816,7 +1821,7 @@ int (*get_theme_palette)(CrimsonThemePalette* out_palette);
 
 C++ wrapper: crimson::Mod::GetThemePalette(...) and crimson::App::GetThemePalette(...)
 
-Purpose: Copies Crimson Mod Menu's active native theme colors into out_palette so custom-drawn headers, cards, dividers, gauges, and status labels match the native game-settings palette.
+Purpose: Copies Crimson Mod Menu's active theme colors into out_palette so custom-drawn headers, cards, dividers, gauges, and status labels match the game-settings palette.
 
 Parameters: out_palette must be non-null with out_palette->struct_size initialized to sizeof(CrimsonThemePalette).
 
@@ -1844,6 +1849,183 @@ CrimsonThemePalette palette{};
 if (app.GetThemePalette(palette)) {
     // Use palette.white, palette.gold, palette.panel_bg, palette.status_ok, etc.
 }
+```
+
+See also: [Custom Pages and Rows](Pages.md).
+
+### 143. draw_keyguide
+
+```c
+uint32_t (*draw_keyguide)(float left, float top, float right, float bottom,
+                          const CrimsonKeyguideDrawOptions* options);
+```
+
+C++ wrapper: crimson::Mod::DrawKeyguide(...) and crimson::App::DrawKeyguide(...)
+
+Purpose: Draws a standalone keyguide icon (when label is null or empty) or a full keyguide button with icon, label, hover highlight, and optional hold progress ring inside a custom page, custom tab, or custom row rectangle. Packed keyboard virtual keys and gamepad masks switch automatically with the active input device.
+
+Parameters: left, top, right, and bottom define the rectangle in virtual 1920 by 1080 coordinates; options is a CrimsonKeyguideDrawOptions pointer with struct_size initialized to sizeof(CrimsonKeyguideDrawOptions).
+
+Returns: a CrimsonControlDrawState bitmask combining CRIMSON_CONTROL_STATE_HOVERED, CRIMSON_CONTROL_STATE_FOCUSED, and CRIMSON_CONTROL_STATE_ACTIVATED. Returns 0 outside an active render callback, on invalid bounds, or when no valid key icon matches the active device.
+
+Ownership: must be called synchronously on the render thread inside on_render. No caller pointers are retained after the call returns.
+
+Example (C):
+
+```c
+static void RenderKeyguideC(const CrimsonModMenuApiV1* api, const CrimsonCustomRenderContext* ctx) {
+    if (!api || !CRIMSON_API_HAS(*api, draw_keyguide)) return;
+    CrimsonKeyguideDrawOptions opts = {0};
+    opts.struct_size = sizeof(opts);
+    opts.label = "Confirm";
+    opts.keyboard_vk = 'F';
+    opts.gamepad_button = 0x1000u;
+    const uint32_t state = api->draw_keyguide(ctx->left + 20.0f, ctx->top + 20.0f, ctx->left + 240.0f, ctx->top + 60.0f, &opts);
+    if (state & CRIMSON_CONTROL_STATE_ACTIVATED) { /* clicked */ }
+}
+```
+
+Example (C++):
+
+```cpp
+CrimsonKeyguideDrawOptions opts{};
+opts.struct_size = sizeof(opts);
+opts.label = "Confirm";
+opts.keyboard_vk = 'F';
+opts.gamepad_button = 0x1000u;
+const uint32_t state = app.DrawKeyguide(ctx.left + 20.0f, ctx.top + 20.0f, ctx.left + 240.0f, ctx.top + 60.0f, opts);
+```
+
+See also: [Keyguide icon & keyguide button](Pages.md#keyguide-icon--keyguide-button-draw_keyguide).
+
+### 144. draw_scrollbar
+
+```c
+uint32_t (*draw_scrollbar)(float left, float top, float right, float bottom,
+                           const CrimsonScrollbarDrawOptions* options, float* out_new_offset);
+```
+
+C++ wrapper: crimson::Mod::DrawScrollbar(...) and crimson::App::DrawScrollbar(...)
+
+Purpose: Draws the 13px settings scrollbar track and noise thumb inside the given rectangle, handling thumb dragging, track clicks, and mouse wheel scrolling.
+
+Parameters: bounds in virtual 1920 by 1080 coordinates, options with struct_size set to sizeof(CrimsonScrollbarDrawOptions), and an optional out_new_offset pointer.
+
+Returns: CRIMSON_CONTROL_STATE_HOVERED and CRIMSON_CONTROL_STATE_CHANGED when scrolled; 0 when content fits inside viewport_height.
+
+Ownership: synchronous render-thread call; no pointers retained.
+
+Example (C):
+
+```c
+CrimsonScrollbarDrawOptions sb = {0};
+sb.struct_size = sizeof(sb);
+sb.offset = offset;
+sb.content_height = 800.0f;
+sb.viewport_height = 300.0f;
+api->draw_scrollbar(ctx->left, ctx->top, ctx->right, ctx->bottom, &sb, &offset);
+```
+
+Example (C++):
+
+```cpp
+app.DrawScrollbar(ctx.left, ctx.top, ctx.right, ctx.bottom, sb, &offset);
+```
+
+### 145. draw_tab_bar
+
+```c
+uint32_t (*draw_tab_bar)(float left, float top, float right, float bottom,
+                         const CrimsonTabBarDrawOptions* options, uint32_t* out_new_index);
+```
+
+C++ wrapper: crimson::Mod::DrawTabBar(...) and crimson::App::DrawTabBar(...)
+
+Purpose: Draws a game tab bar using the host's tab header glow, underline, and text animation, supporting mouse clicks and PrevTab or NextTab actions.
+
+Parameters: bounds in virtual coordinates, options with struct_size set to sizeof(CrimsonTabBarDrawOptions), titles array, tab_count, active_index, and optional out_new_index.
+
+Returns: CRIMSON_CONTROL_STATE_HOVERED and CRIMSON_CONTROL_STATE_CHANGED when active_index changes.
+
+Ownership: titles strings are read synchronously during the call; no pointers retained.
+
+Example (C):
+
+```c
+const char* tabs[] = {"General", "Advanced"};
+CrimsonTabBarDrawOptions tb = {0};
+tb.struct_size = sizeof(tb);
+tb.titles = tabs;
+tb.tab_count = 2;
+tb.active_index = active;
+api->draw_tab_bar(ctx->left, ctx->top, ctx->right, ctx->top + 42.0f, &tb, &active);
+```
+
+Example (C++):
+
+```cpp
+app.DrawTabBar(ctx.left, ctx.top, ctx.right, ctx.top + 42.0f, tb, &active);
+```
+
+### 146. draw_section_header
+
+```c
+uint32_t (*draw_section_header)(float left, float top, float right, float bottom,
+                                const CrimsonSectionHeaderDrawOptions* options);
+```
+
+C++ wrapper: crimson::Mod::DrawSectionHeader(...) and crimson::App::DrawSectionHeader(...)
+
+Purpose: Draws a section header with L-shaped decorative fade lines or a collapsible header with chevron and row plate.
+
+Parameters: bounds in virtual coordinates and options with struct_size set to sizeof(CrimsonSectionHeaderDrawOptions).
+
+Returns: CRIMSON_CONTROL_STATE_HOVERED, FOCUSED, and ACTIVATED for collapsible headers.
+
+Ownership: synchronous render-thread call; no pointers retained.
+
+Example (C):
+
+```c
+CrimsonSectionHeaderDrawOptions sec = {0};
+sec.struct_size = sizeof(sec);
+sec.title = "Options";
+sec.flags = CRIMSON_SECTION_HEADER_COLLAPSIBLE | CRIMSON_SECTION_HEADER_EXPANDED;
+api->draw_section_header(ctx->left, ctx->top, ctx->right, ctx->top + 46.0f, &sec);
+```
+
+Example (C++):
+
+```cpp
+app.DrawSectionHeader(ctx.left, ctx.top, ctx.right, ctx.top + 46.0f, sec);
+```
+
+### 147. draw_panel_sheet
+
+```c
+int (*draw_panel_sheet)(float left, float top, float right, float bottom, float opacity);
+```
+
+C++ wrapper: crimson::Mod::DrawPanelSheet(...) and crimson::App::DrawPanelSheet(...)
+
+Purpose: Draws the ink sheet background plate inside the given virtual coordinates.
+
+Parameters: bounds in virtual coordinates and opacity in (0, 1] (non-positive defaults to 0.95).
+
+Returns: 1 when drawn, 0 outside an active render callback or on degenerate bounds.
+
+Ownership: synchronous render-thread call; no pointers retained.
+
+Example (C):
+
+```c
+api->draw_panel_sheet(ctx->left, ctx->top, ctx->right, ctx->bottom, 0.95f);
+```
+
+Example (C++):
+
+```cpp
+app.DrawPanelSheet(ctx.left, ctx.top, ctx.right, ctx.bottom, 0.95f);
 ```
 
 See also: [Custom Pages and Rows](Pages.md).
@@ -5603,7 +5785,7 @@ See also: [get_overlay_frame_info](#85-get_overlay_frame_info) (retired slot thi
 
 | Page | What it adds to this reference |
 | --- | --- |
-| [Reference](Reference.md) | The same 142 members in one flat table with return values |
+| [Reference](Reference.md) | The same 147 members in one flat table with return values |
 | [Versions](Versions.md#compatible-table-prefixes) | Byte offsets, size boundaries and capability checks |
 | [C++ Client and Helpers](Cpp.md) | Every `crimson::` wrapper in one place |
 | [Registration](Registration.md) | Identity, callbacks, ownership handles |

@@ -298,6 +298,10 @@ public:
     struct ShortcutPress { std::uint32_t code; bool gamepad; };
     std::vector<ShortcutPress> ConsumeShortcutPresses();
     OverlayAction ConsumePendingAction();
+    // 查询当前菜单是否由系统硬件光标接管绘制（否则由覆盖层软件绘制）
+    // Query whether the OS hardware cursor renders the menu cursor (otherwise the overlay draws it)
+    bool UsesSystemMenuCursor() const noexcept;
+
     // 取出鼠标状态快照并清空其中的事件位
     // Take the mouse state snapshot and clear its event bits
     MouseState GetMouseStateAndClearEvents();
@@ -538,9 +542,10 @@ private:
     // 在窗口线程恢复菜单打开前的光标
     // Restore the pre-menu cursor on the window thread
     void RestoreCursorOnWindowThread(HWND hwnd, WNDPROC original);
-    // 保存的光标
-    // Saved cursor
+    // 保存的光标与菜单期间为确保显示而补加的 ShowCursor 计数
+    // Saved cursor and the ShowCursor count boost applied while the menu is open
     HCURSOR                      m_savedCursor = nullptr;
+    int                          m_menuShowCursorBoost = 0;
 
     // 线程安全 IME 同步状态（由渲染线程写入，窗口线程消费）
     // Thread-safe IME sync state (written by the render thread, consumed by the window thread)

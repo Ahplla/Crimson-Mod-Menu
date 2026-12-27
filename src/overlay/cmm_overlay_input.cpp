@@ -1,6 +1,7 @@
 // cmm_overlay_input.cpp — 覆盖层输入子系统：游戏窗口子类化、IAT/XInput 输入屏蔽、剪贴板与 IME 文本输入
 // cmm_overlay_input.cpp — Overlay input subsystem: game window subclassing, IAT/XInput input suppression, clipboard & IME text input
 #include "cmm_overlay_input.h"
+#include "cmm_overlay_assets.h"
 #include "cmm_key_icons.h"
 #include "cmm_alt_f4_quit.h"
 #include "cmm_close_escape_guard.h"
@@ -36,6 +37,7 @@ namespace {
 constexpr UINT kMsgSyncImeState  = WM_APP + 0x431;
 constexpr UINT kMsgSyncImePos    = WM_APP + 0x432;
 constexpr UINT kMsgRestoreCursor = WM_APP + 0x433;
+constexpr UINT kMsgHideCursor    = WM_APP + 0x434;
 constexpr UINT kMsgDetachTsf     = WM_APP + 0x434;
 constexpr UINT kMsgVirtualKey    = WM_APP + 0x435;
 constexpr UINT kMsgImeCandidate  = WM_APP + 0x436;
@@ -137,6 +139,9 @@ using GetKeyboardStateFn  = BOOL(WINAPI*)(PBYTE);
 using SetCursorPosFn      = BOOL(WINAPI*)(int, int);
 using GetCursorPosFn      = BOOL(WINAPI*)(LPPOINT);
 using ClipCursorFn        = BOOL(WINAPI*)(const RECT*);
+using SetCursorFn         = HCURSOR(WINAPI*)(HCURSOR);
+using ShowCursorFn        = int(WINAPI*)(BOOL);
+using GetClipCursorFn     = BOOL(WINAPI*)(LPRECT);
 
 // 保存游戏原始的 API 指针，供 Hook 透传调用
 // Saved original API pointers for transparent forwarding from the hooks
@@ -148,13 +153,20 @@ GetKeyboardStateFn  g_origGetKeyboardState = nullptr;
 SetCursorPosFn      g_origSetCursorPos = nullptr;
 GetCursorPosFn      g_origGetCursorPos = nullptr;
 ClipCursorFn        g_origClipCursor = nullptr;
+SetCursorFn         g_origSetCursor = nullptr;
+ShowCursorFn        g_origShowCursor = nullptr;
+GetClipCursorFn     g_origGetClipCursor = nullptr;
 XInputGetStateFn    g_origXInputGetState = nullptr;
 
-// 菜单打开时冻结游戏读取到的鼠标屏幕坐标，避免游戏轮询 GetCursorPos 感知鼠标移动。
-// Freeze the cursor position reported to the game while the menu is open so polling GetCursorPos sees no mouse motion.
+// 菜单打开时冻结游戏读取到的鼠标屏幕坐标与裁剪矩形，避免游戏轮询感知状态变化而切出鼠标。
+// Freeze the cursor position and clip rect reported to the game while the menu is open so polling sees no state change.
 std::mutex g_frozenCursorMutex;
 POINT g_frozenCursorPos{};
 bool g_hasFrozenCursorPos = false;
+RECT g_frozenClipRect{};
+bool g_hasFrozenClipRect = false;
+std::atomic<HCURSOR> g_gameCursor{nullptr};
+std::atomic<int> g_suppressedShowCount{0};
 
 // 菜单打开时置位：所有 Hook 在此时吞掉、清零游戏收到的输入
 // Set while the menu is open: all hooks swallow/zero the input the game would receive
@@ -742,9 +754,52 @@ BOOL WINAPI HookGetCursorPos(LPPOINT lpPoint) {
 BOOL WINAPI HookClipCursor(const RECT* lpRect) {
     cmm::hook::ScopedRuntimeHookCall hookCall;
     NativeInputBypass bypass;
-    return g_cursorClip.OnGameClip(lpRect, g_suppressGameInput.load(std::memory_order_acquire), [](const RECT* rect) {
+    const bool suppressed = g_suppressGameInput.load(std::memory_order_acquire);
+    if (suppressed && lpRect) {
+        std::lock_guard<std::mutex> lock(g_frozenCursorMutex);
+        g_frozenClipRect = *lpRect;
+        g_hasFrozenClipRect = true;
+    }
+    return g_cursorClip.OnGameClip(lpRect, suppressed, [](const RECT* rect) {
         return g_origClipCursor ? g_origClipCursor(rect) : ::ClipCursor(rect);
     });
+}
+
+// 菜单打开时向游戏伪装其自身的裁剪矩形，避免游戏检测到 ClipCursor(nullptr) 后误判失焦并切出游戏光标
+// Report the game's own clip rect while the menu is open so it does not detect ClipCursor(nullptr) as focus loss and show its cursor
+BOOL WINAPI HookGetClipCursor(LPRECT lpRect) {
+    cmm::hook::ScopedRuntimeHookCall hookCall;
+    if (g_suppressGameInput.load(std::memory_order_acquire) && lpRect) {
+        std::lock_guard<std::mutex> lock(g_frozenCursorMutex);
+        if (g_hasFrozenClipRect) {
+            *lpRect = g_frozenClipRect;
+            return TRUE;
+        }
+    }
+    return g_origGetClipCursor ? g_origGetClipCursor(lpRect) : ::GetClipCursor(lpRect);
+}
+
+// 菜单打开时屏蔽游戏重新设置系统/自定义硬件光标，仅记录其最近请求的光标句柄
+// Block the game from resetting the system/hardware cursor while the menu is open, recording its latest requested handle
+HCURSOR WINAPI HookSetCursor(HCURSOR hCursor) {
+    cmm::hook::ScopedRuntimeHookCall hookCall;
+    if (g_suppressGameInput.load(std::memory_order_acquire)) {
+        return g_gameCursor.exchange(hCursor, std::memory_order_acq_rel);
+    }
+    const HCURSOR prev = g_origSetCursor ? g_origSetCursor(hCursor) : ::SetCursor(hCursor);
+    g_gameCursor.store(hCursor, std::memory_order_release);
+    return prev;
+}
+
+// 菜单打开时拦截游戏的 ShowCursor，防止游戏在主循环中强制显示硬件光标
+// Intercept the game's ShowCursor while the menu is open so it cannot force the hardware cursor visible
+int WINAPI HookShowCursor(BOOL bShow) {
+    cmm::hook::ScopedRuntimeHookCall hookCall;
+    if (g_suppressGameInput.load(std::memory_order_acquire)) {
+        return bShow ? g_suppressedShowCount.fetch_add(1, std::memory_order_acq_rel) + 1
+                     : g_suppressedShowCount.fetch_sub(1, std::memory_order_acq_rel) - 1;
+    }
+    return g_origShowCursor ? g_origShowCursor(bShow) : ::ShowCursor(bShow);
 }
 
 // IAT 版 XInputGetState Hook：成功读取后清零手柄状态
@@ -823,10 +878,14 @@ using NativeKey = NativeInputHook<&HookGetKeyState, SHORT, int>;
 using NativeKeyboard = NativeInputHook<&HookGetKeyboardState, BOOL, PBYTE>;
 using NativeCursor = NativeInputHook<&HookSetCursorPos, BOOL, int, int>;
 using NativeClip = NativeInputHook<&HookClipCursor, BOOL, const RECT*>;
+using NativeSetCursor = NativeInputHook<&HookSetCursor, HCURSOR, HCURSOR>;
+using NativeShowCursor = NativeInputHook<&HookShowCursor, int, BOOL>;
+using NativeGetClip = NativeInputHook<&HookGetClipCursor, BOOL, LPRECT>;
 
 std::vector<cmm::hook::FunctionHook*> NativeInputHooks() {
     return {&NativeRawData::hook, &NativeRawBuffer::hook, &NativeAsyncKey::hook, &NativeKey::hook,
-            &NativeKeyboard::hook, &NativeCursor::hook, &NativeClip::hook};
+            &NativeKeyboard::hook, &NativeCursor::hook, &NativeClip::hook,
+            &NativeSetCursor::hook, &NativeShowCursor::hook, &NativeGetClip::hook};
 }
 void InstallNativeInputHooks() {
     std::lock_guard lock(g_nativeHookMutex);
@@ -848,7 +907,10 @@ void InstallNativeInputHooks() {
         NativeKey::Request(user32, "GetKeyState", g_origGetKeyState),
         NativeKeyboard::Request(user32, "GetKeyboardState", g_origGetKeyboardState),
         NativeCursor::Request(user32, "SetCursorPos", g_origSetCursorPos),
-        NativeClip::Request(user32, "ClipCursor", g_origClipCursor)};
+        NativeClip::Request(user32, "ClipCursor", g_origClipCursor),
+        NativeSetCursor::Request(user32, "SetCursor", g_origSetCursor),
+        NativeShowCursor::Request(user32, "ShowCursor", g_origShowCursor),
+        NativeGetClip::Request(user32, "GetClipCursor", g_origGetClipCursor)};
     g_nativeHooksAccepting.store(true);
     if (!cmm::hook::InstallFunctionHooks(requests)) {
         const auto hooks = NativeInputHooks();
@@ -1125,6 +1187,12 @@ void OverlayInput::InstallGameInputSuppression() {
                 patchImport(reinterpret_cast<void*>(&HookGetCursorPos), g_origGetCursorPos);
             } else if (std::strcmp(fnName, "ClipCursor") == 0) {
                 patchImport(reinterpret_cast<void*>(&HookClipCursor), g_origClipCursor);
+            } else if (std::strcmp(fnName, "SetCursor") == 0) {
+                patchImport(reinterpret_cast<void*>(&HookSetCursor), g_origSetCursor);
+            } else if (std::strcmp(fnName, "ShowCursor") == 0) {
+                patchImport(reinterpret_cast<void*>(&HookShowCursor), g_origShowCursor);
+            } else if (std::strcmp(fnName, "GetClipCursor") == 0) {
+                patchImport(reinterpret_cast<void*>(&HookGetClipCursor), g_origGetClipCursor);
             } else if (std::strcmp(fnName, "XInputGetState") == 0) {
                 patchImport(reinterpret_cast<void*>(&HookXInputGetState), g_origXInputGetState);
             }
@@ -1215,6 +1283,9 @@ OverlayInput::InputHookDiagnostics OverlayInput::ReadHookDiagnostics() {
         {reinterpret_cast<void*>(&HookGetCursorPos), 0x040u},
         {reinterpret_cast<void*>(&HookClipCursor), 0x080u},
         {reinterpret_cast<void*>(&HookXInputGetState), 0x100u},
+        {reinterpret_cast<void*>(&HookSetCursor), 0x200u},
+        {reinterpret_cast<void*>(&HookShowCursor), 0x400u},
+        {reinterpret_cast<void*>(&HookGetClipCursor), 0x800u},
     };
     InputHookDiagnostics out{};
     {
@@ -1465,7 +1536,8 @@ void OverlayInput::SetMenuOpen(bool open) {
         const int left = GetSystemMetrics(SM_XVIRTUALSCREEN);
         const int top = GetSystemMetrics(SM_YVIRTUALSCREEN);
         const RECT virtualScreen{ left, top, left + GetSystemMetrics(SM_CXVIRTUALSCREEN), top + GetSystemMetrics(SM_CYVIRTUALSCREEN) };
-        const bool saveClip = hwnd && GetForegroundWindow() == hwnd && GetClipCursor(&current);
+        const bool saveClip = hwnd && GetForegroundWindow() == hwnd &&
+            (g_origGetClipCursor ? g_origGetClipCursor(&current) : ::GetClipCursor(&current));
         g_cursorClip.BeginMenu(saveClip ? &current : nullptr, virtualScreen);
         NativeInputBypass bypass;
         POINT pt{};
@@ -1473,11 +1545,17 @@ void OverlayInput::SetMenuOpen(bool open) {
             std::lock_guard<std::mutex> lock(g_frozenCursorMutex);
             g_frozenCursorPos = pt;
             g_hasFrozenCursorPos = true;
+            if (saveClip) {
+                g_frozenClipRect = current;
+                g_hasFrozenClipRect = true;
+            }
         }
+        g_suppressedShowCount.store(0, std::memory_order_release);
     }
     if (!open) {
         std::lock_guard<std::mutex> lock(g_frozenCursorMutex);
         g_hasFrozenCursorPos = false;
+        g_hasFrozenClipRect = false;
     }
     if (open) g_suppressGameInput.store(true, std::memory_order_release);
     const bool prev = m_menuOpen.exchange(open, std::memory_order_acq_rel);
@@ -1486,10 +1564,13 @@ void OverlayInput::SetMenuOpen(bool open) {
     g_suppressGameInput.store(open, std::memory_order_release);
 
     if (open && !prev) {
-        // 刚打开：重置输入状态并释放光标（实际隐藏光标由窗口线程 WM_SETCURSOR 执行，避免跨线程调用 SetCursor）
-        // Just opened: reset input state and free clip rect (actual cursor hiding runs on the window thread via WM_SETCURSOR)
+        // 刚打开：重置输入状态、释放光标裁剪并立即通知窗口线程隐藏系统光标，避免等待下一条 WM_MOUSEMOVE
+        // Just opened: reset input state, free clip rect, and immediately ask the window thread to hide the system cursor without waiting for WM_MOUSEMOVE
         Reset();
         ::ClipCursor(nullptr);
+        if (HWND hwnd = m_attachedHwnd.load(std::memory_order_acquire); hwnd && IsWindow(hwnd)) {
+            PostMessageW(hwnd, kMsgHideCursor, 0, 0);
+        }
     } else if (!open && prev) {
         // 刚关闭：释放守卫已经生效；退出编辑与录制，并通知窗口线程恢复光标。
         // Just closed: the release guard is already active; leave editing/capture and ask the window thread to restore the cursor.
@@ -1602,6 +1683,12 @@ OverlayAction OverlayInput::ConsumePendingAction() {
     const OverlayAction first = m_pendingActions.front();
     m_pendingActions.erase(m_pendingActions.begin());
     return first;
+}
+
+bool OverlayInput::UsesSystemMenuCursor() const noexcept {
+    HWND hwnd = m_attachedHwnd.load(std::memory_order_acquire);
+    if (!hwnd || !IsWindow(hwnd)) return false;
+    return OverlayAssets::Instance().GetSystemMenuCursor() != nullptr;
 }
 
 // 读取鼠标状态并清掉一次性事件标志（moved/clicked/released/wheel）
@@ -2209,6 +2296,32 @@ LRESULT CALLBACK OverlayInput::SubclassWndProc(HWND hwnd, UINT msg, WPARAM wPara
         return 0;
     }
 
+    if (msg == kMsgHideCursor) {
+        if (self.IsMenuOpen()) {
+            if (!self.m_savedCursor) self.m_savedCursor = ::GetCursor();
+            const HCURSOR menuCursor = OverlayAssets::Instance().GetSystemMenuCursor();
+            const bool show = menuCursor != nullptr &&
+                (self.GetActiveDevice() == InputDevice::KeyboardMouse ||
+                 HostConfigStore::Instance().GetSnapshot().force_gamepad_ui ||
+                 HostConfigStore::Instance().GetSnapshot().virtual_gamepad_overlay);
+            if (show) {
+                CURSORINFO ci{};
+                ci.cbSize = sizeof(ci);
+                if (GetCursorInfo(&ci) && (ci.flags & CURSOR_SHOWING) == 0) {
+                    while (self.m_menuShowCursorBoost < 16) {
+                        const int cnt = ::ShowCursor(TRUE);
+                        ++self.m_menuShowCursorBoost;
+                        if (cnt >= 0) break;
+                    }
+                }
+                ::SetCursor(menuCursor);
+            } else {
+                ::SetCursor(nullptr);
+            }
+        }
+        return 0;
+    }
+
     if (msg == WM_ACTIVATE && wParam != 0 && !menuInputOpen) {
         // 后台关闭菜单时保留的待恢复裁剪区，在游戏窗口重新激活时补恢。
         // Reapply the clip deferred when the menu closed in the background once the game window is activated again.
@@ -2271,12 +2384,30 @@ LRESULT CALLBACK OverlayInput::SubclassWndProc(HWND hwnd, UINT msg, WPARAM wPara
     // the game, so nothing stays stuck after closing.
     if (menuInputOpen && !ForwardsHeldRelease(msg, wParam, lParam)) {
         if (msg == WM_SETCURSOR) {
-            // 菜单内隐藏系统光标：先保存当前光标供恢复，渲染层绘制自定义光标
-            // Hide the system cursor while the menu is open: save it for later restore; the renderer draws its own cursor
+            // 菜单内切换为系统硬件光标（手柄模式下隐藏），保存原光标供关闭时恢复
+            // Switch to the OS hardware cursor while the menu is open (hidden in gamepad mode), saving the original cursor for restore on close
             if (!self.m_savedCursor) {
                 self.m_savedCursor = ::GetCursor();
             }
-            ::SetCursor(nullptr);
+            const HCURSOR menuCursor = OverlayAssets::Instance().GetSystemMenuCursor();
+            const bool show = menuCursor != nullptr &&
+                (self.GetActiveDevice() == InputDevice::KeyboardMouse ||
+                 HostConfigStore::Instance().GetSnapshot().force_gamepad_ui ||
+                 HostConfigStore::Instance().GetSnapshot().virtual_gamepad_overlay);
+            if (show) {
+                CURSORINFO ci{};
+                ci.cbSize = sizeof(ci);
+                if (GetCursorInfo(&ci) && (ci.flags & CURSOR_SHOWING) == 0) {
+                    while (self.m_menuShowCursorBoost < 16) {
+                        const int cnt = ::ShowCursor(TRUE);
+                        ++self.m_menuShowCursorBoost;
+                        if (cnt >= 0) break;
+                    }
+                }
+                ::SetCursor(menuCursor);
+            } else {
+                ::SetCursor(nullptr);
+            }
             return TRUE;
         }
         if (msg == WM_INPUT) {
@@ -2366,6 +2497,10 @@ void OverlayInput::RestoreCursorOnWindowThread(HWND hwnd, WNDPROC original) {
     // Ignore a pending cursor restoration if the menu has already reopened.
     if (IsMenuOpen()) return;
     if (GetCapture() == hwnd) ReleaseCapture();
+    while (m_menuShowCursorBoost > 0) {
+        ::ShowCursor(FALSE);
+        --m_menuShowCursorBoost;
+    }
     HCURSOR restore = m_savedCursor ? m_savedCursor : LoadCursorW(nullptr, IDC_ARROW);
     m_savedCursor = nullptr;
     ::SetCursor(restore);

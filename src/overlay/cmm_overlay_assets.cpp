@@ -1606,4 +1606,61 @@ void OverlayAssets::DrawGauge(
     DrawSprite(dc, SpriteId::Common00_SliderCursor, gfx::MakeRect(cx - 5.0f, cursorTop, cx + 6.0f, cursorTop + 19.0f), 1.0f);
 }
 
+HCURSOR OverlayAssets::GetSystemMenuCursor(HMODULE module) {
+    static std::mutex cursorMutex;
+    static HCURSOR cachedCursor = nullptr;
+    static bool attempted = false;
+    std::lock_guard<std::mutex> lock(cursorMutex);
+    if (attempted) return cachedCursor;
+    attempted = true;
+
+    if (!module) {
+        if (m_resourceModule) {
+            module = m_resourceModule;
+        } else {
+            GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                               reinterpret_cast<LPCWSTR>(&OverlayAssets::Instance), &module);
+        }
+    }
+    if (!module) return nullptr;
+    const ui::UiTexturePixels* pixels = DecodeAndCacheAtlas(module, IDR_TEX_CURSOR_DEFAULT);
+    if (!pixels || pixels->width == 0 || pixels->height == 0 ||
+        pixels->bgra.size() < static_cast<std::size_t>(pixels->width) * pixels->height * 4u) {
+        return nullptr;
+    }
+
+    BITMAPV5HEADER bi{};
+    bi.bV5Size = sizeof(BITMAPV5HEADER);
+    bi.bV5Width = static_cast<LONG>(pixels->width);
+    bi.bV5Height = -static_cast<LONG>(pixels->height);
+    bi.bV5Planes = 1;
+    bi.bV5BitCount = 32;
+    bi.bV5Compression = BI_BITFIELDS;
+    bi.bV5RedMask = 0x00FF0000u;
+    bi.bV5GreenMask = 0x0000FF00u;
+    bi.bV5BlueMask = 0x000000FFu;
+    bi.bV5AlphaMask = 0xFF000000u;
+
+    void* bits = nullptr;
+    HDC hdc = GetDC(nullptr);
+    HBITMAP colorBmp = CreateDIBSection(hdc, reinterpret_cast<BITMAPINFO*>(&bi), DIB_RGB_COLORS, &bits, nullptr, 0);
+    ReleaseDC(nullptr, hdc);
+    if (!colorBmp || !bits) {
+        if (colorBmp) DeleteObject(colorBmp);
+        return nullptr;
+    }
+    std::memcpy(bits, pixels->bgra.data(), static_cast<std::size_t>(pixels->width) * pixels->height * 4u);
+    HBITMAP maskBmp = CreateBitmap(static_cast<int>(pixels->width), static_cast<int>(pixels->height), 1, 1, nullptr);
+    ICONINFO ii{};
+    ii.fIcon = FALSE;
+    ii.xHotspot = 0;
+    ii.yHotspot = 0;
+    ii.hbmMask = maskBmp;
+    ii.hbmColor = colorBmp;
+    cachedCursor = CreateIconIndirect(&ii);
+    DeleteObject(colorBmp);
+    if (maskBmp) DeleteObject(maskBmp);
+    return cachedCursor;
+}
+
 } // namespace cmm

@@ -152,7 +152,7 @@ ItemBuilder chains .Description(), .Localized(lang, title, desc), [.LocalizedOpt
 | --- | --- |
 | Values and UI updates | GetBool, GetInt, GetFloat, GetString, GetColor, SetBool, SetInt, SetFloat, SetString, SetColor, Refresh, SetSectionVisible, ScrollTab, GetTabScroll, GetVisibleItems, UpdateProgressBar, UpdateStatusBadge, UpdateTable, SetTableCellStyles, PushChartSample, UpdateRadialToggle, UpdateRadialMultiState |
 | Dialogs and Toasts | Toast, CancelToast, UpdateToast, DismissToast, ShowDialog, ShowInputDialog, ShowKnowledgePopup, CloseDialog |
-| Pages and overlays | OpenPage, ClosePage, SetTabCustomPage, ClearTabCustomPage, SetModCustomPage, ClearModCustomPage, DrawControl, FocusControl, GetThemePalette, SetOverlay, SetOverlayEnabled, RemoveOverlay |
+| Pages and overlays | OpenPage, ClosePage, SetTabCustomPage, ClearTabCustomPage, SetModCustomPage, ClearModCustomPage, DrawControl, FocusControl, GetThemePalette, DrawKeyguide, DrawScrollbar, DrawTabBar, DrawSectionHeader, DrawPanelSheet, SetOverlay, SetOverlayEnabled, RemoveOverlay |
 | Hotkeys and hooks | OnHotkey, OnItemHotkey, ScanAndHook, InstallHook, InstallExportHook |
 | Managed files and logs | DataDir, FileExists, ReadModFile, WriteModFile, RemoveModFile, LogTrace, LogDebug, LogInfo, LogWarn, LogError |
 
@@ -261,7 +261,7 @@ int StartCMod(CrimsonModMenuApiV1* out_api) {
 | SetTableCellStyles, SetItemChart, PushChartSample | tab, item, styles, chart, series, value | Color table cells and attach or stream chart controls |
 | IsEnabled, SetEnabledListener, SetDiscardCallback | callback, user, flags | Query enable state and listen for enable or discard events |
 | ListenHotkey, ListenHotkeys, ListenItemHotkey, SetHotkeyListener, SetHotkeyEnabled, RemoveHotkeyListener | id, binding, tab, item, callback, enabled | Manage keyboard and gamepad hotkey listeners |
-| SetOverlay, OpenPage, ClosePage, SetTabCustomPage, SetModCustomPage, DrawControl, FocusControl, GetThemePalette | layer, config, page, callbacks, options, bounds | Manage overlay layers, custom tabs, mod entry pages, and embedded controls |
+| SetOverlay, OpenPage, ClosePage, SetTabCustomPage, SetModCustomPage, DrawControl, FocusControl, GetThemePalette, DrawKeyguide, DrawScrollbar, DrawTabBar, DrawSectionHeader, DrawPanelSheet | layer, config, page, callbacks, options, bounds | Manage overlay layers, custom tabs, mod entry pages, embedded controls, keyguides, scrollbars, tab bars, and sheets |
 | ShowDialog, ShowInputDialog, ShowMultilineInputDialog, ShowKnowledgePopup, CloseDialog | options, popup, dialog | Display native dialogs, text input prompts, and knowledge popups |
 | ShowToast, ShowToast(msg, title, ...), CancelToast, UpdateToast, DismissToast | toast or message strings, handle | Submit, update, dismiss, or cancel Toast notifications |
 | EnableHostPersistence, GetStoredValue, GetStoredBool, GetStoredInt, GetStoredFloat, GetStoredString, GetStoredColor | flags, tab, item, fallback | Enable host saving and read stored startup values |

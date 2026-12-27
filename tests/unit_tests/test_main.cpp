@@ -195,14 +195,14 @@ int TestModDiscoveryUiAndCallbacks() {
     auto get_state = reinterpret_cast<GetStateFn>(GetProcAddress(sample_mod, "SampleMod_GetLastState"));
     CMM_EXPECT(get_state != nullptr);
 
-    for (int wait = 0; wait < 50 && cmm::ModRegistry::Instance().GetModCount() == 0; ++wait) {
+    for (int wait = 0; wait < 50 && cmm::ModRegistry::Instance().GetModCount() < 3; ++wait) {
         Sleep(20);
     }
 
     auto& registry = cmm::ModRegistry::Instance();
     registry.EnsureModListInfoLoaded("zho-cn");
     auto mods = registry.GetModsSnapshot();
-    CMM_EXPECT(mods.size() == 1);
+    CMM_EXPECT(mods.size() == 3);
     CMM_EXPECT(mods[0].mod_id == "sample_demo_mod");
     CMM_EXPECT(mods[0].mod_name == "示例演示模组");
     CMM_EXPECT(!mods[0].tabs_loaded); // 未打开前不预先载入 tab 内容
@@ -1936,8 +1936,8 @@ int TestOverlayAtlasResourceLoading() {
     CMM_EXPECT(settings.created);
     HMODULE sample_mod = LoadLibraryW(sample_path.c_str());
     CMM_EXPECT(sample_mod != nullptr);
-    for (int wait = 0; wait < 50 && cmm::ModRegistry::Instance().GetModCount() == 0; ++wait) Sleep(20);
-    CMM_EXPECT(cmm::ModRegistry::Instance().GetModCount() == 1);
+    for (int wait = 0; wait < 50 && cmm::ModRegistry::Instance().GetModCount() < 3; ++wait) Sleep(20);
+    CMM_EXPECT(cmm::ModRegistry::Instance().GetModCount() == 3);
 
     // 绘制目标把菜单绘制折算成实例；不再创建 D2D 软件目标与 DIB 位图。
     // The drawing target folds menu drawing into instances; no D2D software target or DIB bitmap is created.
@@ -2035,10 +2035,10 @@ int TestReproGameFontRenderFrame() {
     CMM_EXPECT(settings.created);
     HMODULE sample_mod = LoadLibraryW(sample_path.c_str());
     CMM_EXPECT(sample_mod != nullptr);
-    for (int wait = 0; wait < 50 && cmm::ModRegistry::Instance().GetModCount() == 0; ++wait) {
+    for (int wait = 0; wait < 50 && cmm::ModRegistry::Instance().GetModCount() < 3; ++wait) {
         Sleep(20);
     }
-    CMM_EXPECT(cmm::ModRegistry::Instance().GetModCount() == 1);
+    CMM_EXPECT(cmm::ModRegistry::Instance().GetModCount() == 3);
 
     // 绘制目标把菜单绘制折算成实例；不再创建 D2D 软件目标与 DIB 位图。
     // The drawing target folds menu drawing into instances; no D2D software target or DIB bitmap is created.
@@ -2201,7 +2201,8 @@ int TestSavePromptModalHotkeysAndEscBack() {
     CMM_EXPECT(settings.created);
     HMODULE sample_mod = LoadLibraryW(sample_path.c_str());
     CMM_EXPECT(sample_mod != nullptr);
-    for (int wait = 0; wait < 50 && cmm::ModRegistry::Instance().GetModCount() == 0; ++wait) Sleep(20);
+    for (int wait = 0; wait < 50 && cmm::ModRegistry::Instance().GetModCount() < 3; ++wait) Sleep(20);
+    CMM_EXPECT(cmm::ModRegistry::Instance().GetModCount() == 3);
 
     // 关闭自动保存以便触发保存询问弹窗
     // Disable auto-save so unsaved changes trigger the save-prompt modal

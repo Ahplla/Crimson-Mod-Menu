@@ -12,6 +12,7 @@
 #include "../cmm_key_icons.h"
 #include "../cmm_overlay_assets.h"
 #include "../cmm_overlay.h"
+#include "../cmm_overlay_input.h"
 #include "../hook/cmm_dxgi_present_hook.h"
 #include "../../bridge/cmm_i18n.h"
 #include "../../api/cmm_draw_scope.h"
@@ -3255,6 +3256,7 @@ void RenderMouseClickEffect(const RenderContext& ctx) {
 // 渲染鼠标光标（键鼠模式或强制显示光标时且鼠标位置有效），绘制 32x32 覆盖层光标图标
 // Renders the mouse cursor (in keyboard/mouse mode or when forceShowCursor is set, with valid mouse pos), drawing the 32x32 overlay cursor icon
 void RenderCursor(const RenderContext& ctx) {
+    if (OverlayInput::Instance().UsesSystemMenuCursor()) return;
     if ((!ctx.forceShowCursor && ctx.device != InputDevice::KeyboardMouse) || !ctx.mouseValid) return;
     const SpriteInfo cur = GetSpriteInfo(SpriteId::Cursor_Default);
     OverlayAssets::Instance().DrawAtlasRegion(

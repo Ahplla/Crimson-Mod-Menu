@@ -40,6 +40,14 @@ struct TestModState {
     int tabPageExit = 0;
     uint32_t lastToggleState = 0;
     uint32_t lastSliderState = 0;
+    uint32_t lastKeyguideIconState = 0;
+    uint32_t lastKeyguideButtonState = 0;
+    uint32_t lastScrollbarState = 0;
+    uint32_t lastTabBarState = 0;
+    uint32_t lastSectionState = 0;
+    int lastPanelSheetOk = 0;
+    float scrollOffset = 0.0f;
+    uint32_t tabBarIndex = 0;
     bool toggleValue = false;
     float sliderValue = 0.5f;
     bool focusMovedDown = false;
@@ -119,6 +127,47 @@ void OnModPageRender(const char*, const CrimsonCustomRenderContext* ctx, void* u
     if ((st->lastToggleState & CRIMSON_CONTROL_STATE_EXIT_DOWN) != 0u) {
         st->focusMovedDown = api.focus_control("cpc_mod", "tab_std", "TestSlider") != 0;
     }
+    CrimsonKeyguideDrawOptions iconOpts{};
+    iconOpts.struct_size = sizeof(iconOpts);
+    iconOpts.keyboard_vk = 'F';
+    iconOpts.gamepad_button = 0x1000u;
+    st->lastKeyguideIconState = api.draw_keyguide(ctx->left + 20.0f, ctx->top + 160.0f,
+                                                  ctx->left + 120.0f, ctx->top + 200.0f, &iconOpts);
+    CrimsonKeyguideDrawOptions btnOpts{};
+    btnOpts.struct_size = sizeof(btnOpts);
+    btnOpts.label = "Confirm";
+    btnOpts.keyboard_vk = 'F';
+    btnOpts.gamepad_button = 0x1000u;
+    btnOpts.flags = CRIMSON_KEYGUIDE_DRAW_FOCUSED;
+    st->lastKeyguideButtonState = api.draw_keyguide(ctx->left + 140.0f, ctx->top + 160.0f,
+                                                    ctx->left + 360.0f, ctx->top + 200.0f, &btnOpts);
+
+    st->lastPanelSheetOk = api.draw_panel_sheet(ctx->left + 20.0f, ctx->top + 210.0f,
+                                                ctx->left + 620.0f, ctx->top + 420.0f, 0.95f);
+
+    const char* tabTitles[] = {"Alpha", "Beta"};
+    CrimsonTabBarDrawOptions tbOpts{};
+    tbOpts.struct_size = sizeof(tbOpts);
+    tbOpts.titles = tabTitles;
+    tbOpts.tab_count = 2;
+    tbOpts.active_index = st->tabBarIndex;
+    st->lastTabBarState = api.draw_tab_bar(ctx->left + 30.0f, ctx->top + 220.0f,
+                                           ctx->left + 400.0f, ctx->top + 265.0f, &tbOpts, &st->tabBarIndex);
+
+    CrimsonSectionHeaderDrawOptions secOpts{};
+    secOpts.struct_size = sizeof(secOpts);
+    secOpts.title = "Embedded Section";
+    secOpts.flags = CRIMSON_SECTION_HEADER_COLLAPSIBLE | CRIMSON_SECTION_HEADER_EXPANDED | CRIMSON_SECTION_HEADER_FOCUSED;
+    st->lastSectionState = api.draw_section_header(ctx->left + 30.0f, ctx->top + 275.0f,
+                                                   ctx->left + 580.0f, ctx->top + 320.0f, &secOpts);
+
+    CrimsonScrollbarDrawOptions sbOpts{};
+    sbOpts.struct_size = sizeof(sbOpts);
+    sbOpts.offset = st->scrollOffset;
+    sbOpts.content_height = 600.0f;
+    sbOpts.viewport_height = 200.0f;
+    st->lastScrollbarState = api.draw_scrollbar(ctx->left + 590.0f, ctx->top + 220.0f,
+                                                ctx->left + 610.0f, ctx->top + 410.0f, &sbOpts, &st->scrollOffset);
 }
 
 void OnTabPageEnter(const char*, void* ud) { ++static_cast<TestModState*>(ud)->tabPageEnter; }
@@ -136,6 +185,11 @@ int TestCustomPagesAndControls() {
     CPC_EXPECT(CRIMSON_API_HAS(api, draw_control));
     CPC_EXPECT(CRIMSON_API_HAS(api, focus_control));
     CPC_EXPECT(CRIMSON_API_HAS(api, get_theme_palette));
+    CPC_EXPECT(CRIMSON_API_HAS(api, draw_keyguide));
+    CPC_EXPECT(CRIMSON_API_HAS(api, draw_scrollbar));
+    CPC_EXPECT(CRIMSON_API_HAS(api, draw_tab_bar));
+    CPC_EXPECT(CRIMSON_API_HAS(api, draw_section_header));
+    CPC_EXPECT(CRIMSON_API_HAS(api, draw_panel_sheet));
 
     cmm::ModRegistry::Instance().Clear();
     TestModState state{};
@@ -206,6 +260,9 @@ int TestCustomPagesAndControls() {
         record.Begin();
         CPC_EXPECT(controller.RenderFrame(&record.surface, 1920.0f, 1080.0f, "eng"));
         CPC_EXPECT((state.lastToggleState & CRIMSON_CONTROL_STATE_FOCUSED) != 0u);
+        CPC_EXPECT((state.lastKeyguideButtonState & CRIMSON_CONTROL_STATE_FOCUSED) != 0u);
+        CPC_EXPECT(state.lastPanelSheetOk == 1);
+        CPC_EXPECT((state.lastSectionState & CRIMSON_CONTROL_STATE_FOCUSED) != 0u);
     }
 
     CPC_EXPECT(cmm::ModRegistry::Instance().CloseCustomPage("cpc_mod"));

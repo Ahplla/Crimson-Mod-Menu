@@ -54,6 +54,49 @@ struct EmbeddedControlSession {
     std::vector<EmbeddedControlRecord> staging_controls;
     std::vector<EmbeddedControlRecord> active_controls;
 
+    struct EmbeddedKeyguideRecord {
+        gfx::Rect bounds{};
+        std::uint32_t keyboard_vk = 0;
+        std::uint32_t gamepad_button = 0;
+    };
+    std::vector<EmbeddedKeyguideRecord> staging_keyguides;
+    std::vector<EmbeddedKeyguideRecord> active_keyguides;
+    std::vector<EmbeddedKeyguideRecord> pending_keyguide_activations;
+
+    struct EmbeddedScrollbarRecord {
+        gfx::Rect area{};
+        gfx::Rect track{};
+        gfx::Rect thumb{};
+        float offset = 0.0f;
+        float max_scroll = 0.0f;
+        float thumb_h = 0.0f;
+        float pending_offset = 0.0f;
+        bool has_pending_offset = false;
+    };
+    std::vector<EmbeddedScrollbarRecord> staging_scrollbars;
+    std::vector<EmbeddedScrollbarRecord> active_scrollbars;
+    std::vector<EmbeddedScrollbarRecord> pending_scrollbar_updates;
+    int dragging_scrollbar_index = -1;
+    float dragging_scrollbar_grab_y = 0.0f;
+
+    struct EmbeddedTabBarRecord {
+        gfx::Rect area{};
+        std::vector<gfx::Rect> tab_bounds;
+        std::uint32_t active_index = 0;
+        std::uint32_t pending_index = 0;
+        bool has_pending_index = false;
+    };
+    std::vector<EmbeddedTabBarRecord> staging_tabbars;
+    std::vector<EmbeddedTabBarRecord> active_tabbars;
+    std::vector<EmbeddedTabBarRecord> pending_tabbar_updates;
+
+    struct EmbeddedSectionRecord {
+        gfx::Rect bounds{};
+    };
+    std::vector<EmbeddedSectionRecord> staging_sections;
+    std::vector<EmbeddedSectionRecord> active_sections;
+    std::vector<EmbeddedSectionRecord> pending_section_activations;
+
     void ClearAll() {
         focused_mod_id.clear();
         focused_tab_key.clear();
@@ -61,6 +104,20 @@ struct EmbeddedControlSession {
         pending_flags.clear();
         staging_controls.clear();
         active_controls.clear();
+        staging_keyguides.clear();
+        active_keyguides.clear();
+        pending_keyguide_activations.clear();
+        staging_scrollbars.clear();
+        active_scrollbars.clear();
+        pending_scrollbar_updates.clear();
+        dragging_scrollbar_index = -1;
+        dragging_scrollbar_grab_y = 0.0f;
+        staging_tabbars.clear();
+        active_tabbars.clear();
+        pending_tabbar_updates.clear();
+        staging_sections.clear();
+        active_sections.clear();
+        pending_section_activations.clear();
     }
 
     void AddPendingFlag(const std::string& modId, const std::string& tabKey, const std::string& itemKey, std::uint32_t flag) {

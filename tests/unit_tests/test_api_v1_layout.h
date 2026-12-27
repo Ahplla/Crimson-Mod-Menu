@@ -293,7 +293,7 @@ static_assert(CRIMSON_EDITOR_FOCUSED == 8);
 // sizeof here together with the new member's offset.
 static_assert(offsetof(CrimsonModMenuApiV1, api_version) == 0);
 static_assert(offsetof(CrimsonModMenuApiV1, register_mod) == 8);
-static_assert(sizeof(CrimsonModMenuApiV1) == 1144);
+static_assert(sizeof(CrimsonModMenuApiV1) == 1184);
 static_assert(offsetof(CrimsonModMenuApiV1, get_overlay_backend) == 960);
 static_assert(offsetof(CrimsonModMenuApiV1, submit_draw_commands) == 1032);
 static_assert(offsetof(CrimsonModMenuApiV1, set_draw_layer) == 1056);
@@ -310,7 +310,12 @@ static_assert(offsetof(CrimsonModMenuApiV1, set_mod_custom_page) == 1112);
 static_assert(offsetof(CrimsonModMenuApiV1, draw_control) == 1120);
 static_assert(offsetof(CrimsonModMenuApiV1, focus_control) == 1128);
 static_assert(offsetof(CrimsonModMenuApiV1, get_theme_palette) == 1136);
-static_assert(offsetof(CrimsonModMenuApiV1, get_theme_palette) + sizeof(CrimsonModMenuApiV1::get_theme_palette) ==
+static_assert(offsetof(CrimsonModMenuApiV1, draw_keyguide) == 1144);
+static_assert(offsetof(CrimsonModMenuApiV1, draw_scrollbar) == 1152);
+static_assert(offsetof(CrimsonModMenuApiV1, draw_tab_bar) == 1160);
+static_assert(offsetof(CrimsonModMenuApiV1, draw_section_header) == 1168);
+static_assert(offsetof(CrimsonModMenuApiV1, draw_panel_sheet) == 1176);
+static_assert(offsetof(CrimsonModMenuApiV1, draw_panel_sheet) + sizeof(CrimsonModMenuApiV1::draw_panel_sheet) ==
               sizeof(CrimsonModMenuApiV1));
 static_assert(offsetof(CrimsonModMenuApiV1, scroll_tab) == 472);
 static_assert(offsetof(CrimsonModMenuApiV1, get_tab_scroll) == 480);

@@ -2105,8 +2105,13 @@ inline bool LoadApi(CrimsonModMenuApiV1& out, HMODULE host = detail::HostModule(
     CMM_REQUIRE_ADVERTISED(draw_control);
     CMM_REQUIRE_ADVERTISED(focus_control);
     CMM_REQUIRE_ADVERTISED(get_theme_palette);
+    CMM_REQUIRE_ADVERTISED(draw_keyguide);
+    CMM_REQUIRE_ADVERTISED(draw_scrollbar);
+    CMM_REQUIRE_ADVERTISED(draw_tab_bar);
+    CMM_REQUIRE_ADVERTISED(draw_section_header);
+    CMM_REQUIRE_ADVERTISED(draw_panel_sheet);
 #undef CMM_REQUIRE_ADVERTISED
-    static_assert(offsetof(CrimsonModMenuApiV1, get_theme_palette) + sizeof(api.get_theme_palette) == sizeof(api),
+    static_assert(offsetof(CrimsonModMenuApiV1, draw_panel_sheet) + sizeof(api.draw_panel_sheet) == sizeof(api),
                   "Update LoadApi validation when extending CrimsonModMenuApiV1");
     std::memset(reinterpret_cast<unsigned char*>(&api)+api.struct_size,0,sizeof(api)-api.struct_size);
     out = api;
@@ -2625,6 +2630,44 @@ public:
     bool GetThemePalette(CrimsonThemePalette& out_palette) const {
         out_palette.struct_size = sizeof(out_palette);
         return CRIMSON_API_HAS(Api(), get_theme_palette) && Api().get_theme_palette(&out_palette) != 0;
+    }
+    // 在自绘页面或自绘行内绘制原生按键提示图标或按键按钮。
+    // Draw a native keyguide icon or keyguide button inside a custom page or custom row.
+    uint32_t DrawKeyguide(float left, float top, float right, float bottom,
+                          const CrimsonKeyguideDrawOptions& options) const {
+        return CRIMSON_API_HAS(Api(), draw_keyguide)
+            ? Api().draw_keyguide(left, top, right, bottom, &options)
+            : 0u;
+    }
+    // 绘制原生设置滚动条并处理拖动/点击/滚轮。
+    // Draw a native settings scrollbar with drag, track-click, and wheel handling.
+    uint32_t DrawScrollbar(float left, float top, float right, float bottom,
+                           const CrimsonScrollbarDrawOptions& options, float* out_new_offset = nullptr) const {
+        return CRIMSON_API_HAS(Api(), draw_scrollbar)
+            ? Api().draw_scrollbar(left, top, right, bottom, &options, out_new_offset)
+            : 0u;
+    }
+    // 绘制原生页签栏并处理点击与页签切换。
+    // Draw a native tab bar with click and tab-switch handling.
+    uint32_t DrawTabBar(float left, float top, float right, float bottom,
+                        const CrimsonTabBarDrawOptions& options, uint32_t* out_new_index = nullptr) const {
+        return CRIMSON_API_HAS(Api(), draw_tab_bar)
+            ? Api().draw_tab_bar(left, top, right, bottom, &options, out_new_index)
+            : 0u;
+    }
+    // 绘制原生分组标题行（支持普通装饰线与可折叠标题）。
+    // Draw a native section header row (plain deco or collapsible).
+    uint32_t DrawSectionHeader(float left, float top, float right, float bottom,
+                               const CrimsonSectionHeaderDrawOptions& options) const {
+        return CRIMSON_API_HAS(Api(), draw_section_header)
+            ? Api().draw_section_header(left, top, right, bottom, &options)
+            : 0u;
+    }
+    // 绘制原生 InkRow_Sheet 水墨底板。
+    // Draw a native InkRow_Sheet background plate.
+    bool DrawPanelSheet(float left, float top, float right, float bottom, float opacity = 0.95f) const {
+        return CRIMSON_API_HAS(Api(), draw_panel_sheet) &&
+               Api().draw_panel_sheet(left, top, right, bottom, opacity) != 0;
     }
     CrimsonDialogHandle ShowInputDialog(const CrimsonInputDialogOptions& options) const {
         return CRIMSON_API_HAS(Api(), show_input_dialog) ? Api().show_input_dialog(id_.c_str(), &options) : 0;
@@ -4405,6 +4448,25 @@ public:
     }
     bool GetThemePalette(CrimsonThemePalette& out_palette) const {
         return mod_.GetThemePalette(out_palette);
+    }
+    uint32_t DrawKeyguide(float left, float top, float right, float bottom,
+                          const CrimsonKeyguideDrawOptions& options) const {
+        return mod_.DrawKeyguide(left, top, right, bottom, options);
+    }
+    uint32_t DrawScrollbar(float left, float top, float right, float bottom,
+                           const CrimsonScrollbarDrawOptions& options, float* out_new_offset = nullptr) const {
+        return mod_.DrawScrollbar(left, top, right, bottom, options, out_new_offset);
+    }
+    uint32_t DrawTabBar(float left, float top, float right, float bottom,
+                        const CrimsonTabBarDrawOptions& options, uint32_t* out_new_index = nullptr) const {
+        return mod_.DrawTabBar(left, top, right, bottom, options, out_new_index);
+    }
+    uint32_t DrawSectionHeader(float left, float top, float right, float bottom,
+                               const CrimsonSectionHeaderDrawOptions& options) const {
+        return mod_.DrawSectionHeader(left, top, right, bottom, options);
+    }
+    bool DrawPanelSheet(float left, float top, float right, float bottom, float opacity = 0.95f) const {
+        return mod_.DrawPanelSheet(left, top, right, bottom, opacity);
     }
 
     bool SetOverlay(std::string layer_id, std::string display_name,

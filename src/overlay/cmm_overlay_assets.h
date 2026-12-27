@@ -32,6 +32,10 @@ public:
     // Release all bitmap/brush resources
     void ReleaseResources();
 
+    // 从内嵌光标贴图构建并缓存系统硬件光标（HCURSOR），失败返回 nullptr
+    // Build and cache the OS hardware cursor (HCURSOR) from the embedded cursor texture; returns nullptr on failure
+    HCURSOR GetSystemMenuCursor(HMODULE module = nullptr);
+
     // 绘制整张精灵到目标矩形
     // Draw a full sprite into the destination rectangle
     void DrawSprite(gfx::Surface* dc, SpriteId id, const gfx::Rect& dest, float opacity = 1.0f);

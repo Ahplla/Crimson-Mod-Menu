@@ -123,6 +123,17 @@ public:
     // 设置或清除自绘页面中嵌入式控件的共享焦点。
     // Set or clear shared focus on an embedded control inside a custom page.
     bool FocusEmbeddedControl(const char* mod_id, const char* tab_key, const char* item_key);
+    // 自绘页面/自绘行中绘制原生按键提示图标或按键按钮，返回 CrimsonControlDrawState 位掩码。
+    // Draw a native keyguide icon or keyguide button inside a custom page or row, returning CrimsonControlDrawState flags.
+    std::uint32_t DrawEmbeddedKeyguide(float left, float top, float right, float bottom,
+                                       const CrimsonKeyguideDrawOptions* options);
+    std::uint32_t DrawEmbeddedScrollbar(float left, float top, float right, float bottom,
+                                        const CrimsonScrollbarDrawOptions* options, float* out_new_offset);
+    std::uint32_t DrawEmbeddedTabBar(float left, float top, float right, float bottom,
+                                     const CrimsonTabBarDrawOptions* options, std::uint32_t* out_new_index);
+    std::uint32_t DrawEmbeddedSectionHeader(float left, float top, float right, float bottom,
+                                            const CrimsonSectionHeaderDrawOptions* options);
+    bool DrawEmbeddedPanelSheet(float left, float top, float right, float bottom, float opacity);
 
 #ifdef CMM_UNIT_TESTS
     UiModel& TestModel() noexcept { return m_model; }

@@ -411,9 +411,9 @@ int ConfigureCustomPagesC(const CrimsonModMenuApiV1* api, const CrimsonCustomPag
 
 <!-- sdk-tabs:end -->
 
-## Embedding native controls and theme palette
+## Embedding controls and theme palette
 
-Inside on_render of a custom page, custom tab, or custom row, draw_control renders any registered setting item inside the given virtual 1920 by 1080 rectangle using Crimson Mod Menu's native control visuals and input handling. Registered defaults, localization, callbacks, and persistence continue to work automatically. Popups such as dropdown lists, file browsers, confirmation modals, multiline text editors, keybind capture, and tooltips render above the page without being clipped by the control rectangle.
+Inside on_render of a custom page, custom tab, or custom row, draw_control renders any registered setting item inside the given virtual 1920 by 1080 rectangle using Crimson Mod Menu's control visuals and input handling. Registered defaults, localization, callbacks, and persistence continue to work automatically. Popups such as dropdown lists, file browsers, confirmation modals, multiline text editors, keybind capture, and tooltips render above the page without being clipped by the control rectangle.
 
 Single-row controls including toggles, sliders, numbers, dropdowns, enum buttons, buttons, empty rows, reorder items, date, time, file and font pickers, keybinds, gamepad binds, single-line and multiline text, progress bars, status badges, and color headers are supported directly. Multi-row expandable sub-items (multi-select option lists and color channel sub-rows) and tables require a standard host list or CRIMSON_PAGE_HOST_CONTROLS.
 
@@ -437,7 +437,7 @@ CrimsonControlDrawFlags values:
 
 | Flag | Value | Meaning |
 | --- | --- | --- |
-| CRIMSON_CONTROL_DRAW_DEFAULT | 0 | Draw native row plate, title, and right-side control |
+| CRIMSON_CONTROL_DRAW_DEFAULT | 0 | Draw row plate, title, and right-side control |
 | CRIMSON_CONTROL_DRAW_NO_BACKGROUND | 1 | Omit the row background plate (for mod-drawn cards) |
 | CRIMSON_CONTROL_DRAW_CONTROL_ONLY | 2 | Omit left title and expand or center the control body inside the rectangle |
 | CRIMSON_CONTROL_DRAW_VISUAL_ONLY | 4 | Draw appearance only without registering hit bounds or capturing input |
@@ -462,7 +462,7 @@ CrimsonThemePalette fields filled by get_theme_palette (set struct_size to sizeo
 | --- | --- |
 | white, gold, yellow | Primary text, focused accent, and title accent colors |
 | text_dim, disabled | Secondary description text and disabled control color |
-| panel_bg, row_hover | Native translucent panel background and hover wash tint |
+| panel_bg, row_hover | Translucent panel background and hover wash tint |
 | gauge_fill, gauge_back, gauge_border | Slider track fill, trough background, and border colors |
 | status_ok, status_warning, status_error | Semantic green, warning gold, and error red colors |
 
@@ -797,7 +797,7 @@ const uint32_t state = api->draw_control("com.example.preview", "general", "Laye
 
 ### File path & font picker (CRIMSON_CONTROL_FILE_PATH, CRIMSON_CONTROL_FONT)
 
-Activating opens the full-screen native file browser, folder selector, save dialog, or font picker above the custom page.
+Activating opens the full-screen file browser, folder selector, save dialog, or font picker above the custom page.
 
 <!-- sdk-tabs:start -->
 
@@ -900,6 +900,251 @@ mod.DrawControl("status", "TelemetryChart", x, y + 60.0f, x + 600.0f, y + 240.0f
 ```c
 api->draw_control("com.example.preview", "general", "AccentColor", x, y, x + 600.0f, y + 53.0f, NULL);
 api->draw_control("com.example.preview", "status", "TelemetryChart", x, y + 60.0f, x + 600.0f, y + 240.0f, NULL);
+```
+
+<!-- sdk-tabs:end -->
+
+### Keyguide icon & keyguide button (draw_keyguide)
+
+Draws a standalone keyguide icon (when label is null or empty) or a full keyguide button with icon, label, hover highlight, and optional hold progress ring inside any custom page or custom row rectangle. Packed keyboard keys (CRIMSON_KEY_HINT_PACK_VK2 through 4) and gamepad button masks switch automatically with the active input device.
+
+<!-- sdk-tabs:start -->
+
+#### Latest C++ SDK (Recommended)
+
+```cpp
+CrimsonKeyguideDrawOptions iconOnly{};
+iconOnly.struct_size = sizeof(iconOnly);
+iconOnly.keyboard_vk = CRIMSON_KEY_HINT_PACK_VK2('Q', 'E');
+iconOnly.gamepad_button = 0x0300u; // LB + RB
+app.DrawKeyguide(x, y, x + 120.0f, y + 40.0f, iconOnly);
+
+CrimsonKeyguideDrawOptions button{};
+button.struct_size = sizeof(button);
+button.label = "Confirm";
+button.keyboard_vk = 'F';
+button.gamepad_button = 0x1000u; // A
+const uint32_t state = app.DrawKeyguide(x + 140.0f, y, x + 360.0f, y + 40.0f, button);
+if (state & CRIMSON_CONTROL_STATE_ACTIVATED) { /* clicked */ }
+```
+
+#### Legacy 1.1.0 C++ SDK
+
+```cpp
+CrimsonKeyguideDrawOptions button{};
+button.struct_size = sizeof(button);
+button.label = "Confirm";
+button.keyboard_vk = 'F';
+button.gamepad_button = 0x1000u;
+const uint32_t state = mod.DrawKeyguide(x, y, x + 220.0f, y + 40.0f, button);
+```
+
+#### C API
+
+```c
+CrimsonKeyguideDrawOptions button = {0};
+button.struct_size = sizeof(button);
+button.label = "Confirm";
+button.keyboard_vk = 'F';
+button.gamepad_button = 0x1000u;
+const uint32_t state = api->draw_keyguide(x, y, x + 220.0f, y + 40.0f, &button);
+if (state & CRIMSON_CONTROL_STATE_ACTIVATED) { /* clicked */ }
+```
+
+<!-- sdk-tabs:end -->
+
+Supported special keyboard, mouse, and gamepad icons in draw_keyguide and set_mod_key_hints:
+
+| Category | Codes or macros | Rendered icon |
+| --- | --- | --- |
+| Mouse buttons & motion | 0x01 (VK_LBUTTON), 0x02 (VK_RBUTTON), 0x04 (VK_MBUTTON), 0x05 (VK_XBUTTON1), 0x06 (VK_XBUTTON2) | Mouse Left, Mouse Right, Mouse Move, Mouse Side X1, Mouse Side X2 |
+| Arrow keys & cluster | 0x25 (Left), 0x26 (Up), 0x27 (Right), 0x28 (Down), CRIMSON_KEY_HINT_VK_ARROWS | Individual arrows or full 4-arrow cluster |
+| Packed key pairs (such as A & D, W & S, Q & E) | CRIMSON_KEY_HINT_PACK_VK2('A', 'D'), CRIMSON_KEY_HINT_PACK_VK2('W', 'S'), CRIMSON_KEY_HINT_PACK_VK2('Q', 'E') | Side-by-side dual key icons |
+| Packed 3 or 4 key sets | CRIMSON_KEY_HINT_PACK_VK3(vk1, vk2, vk3), CRIMSON_KEY_HINT_PACK_VK4(vk1, vk2, vk3, vk4) | Up to 4 packed key icons in one keyguide |
+| Wide modifier & navigation keys | 0x08 (Backspace), 0x09 (Tab), 0x0D (Enter), 0x10 (Shift), 0x11 (Ctrl), 0x12 (Alt), 0x14 (CapsLock), 0x1B (Esc), 0x20 (Space), 0x21 (PgUp), 0x22 (PgDn), 0x23 (End), 0x24 (Home), 0x2D (Ins), 0x2E (Del) | Wide game keycap icons |
+| Letters, digits, F1–F12, numpad & OEM | 'A'–'Z', '0'–'9', VK_F1–VK_F12, VK_NUMPAD0–VK_NUMPAD9, OEM punctuation | Standard game keycap icons |
+| Gamepad D-Pad & face buttons | Bits 0–3 (D-Pad Up, Down, Left, Right), Bits 12–15 (A, B, X, Y or Cross, Circle, Square, Triangle) | Xbox or PlayStation icons based on host icon style |
+| Gamepad shoulders, triggers, sticks & menu | Bits 4–5 (Start, Select), Bits 6–7 (LS, RS), Bits 8–9 (LB, RB), Bits 16–17 (LT, RT or L2, R2) | Xbox or PlayStation icons based on host icon style |
+
+<!-- sdk-tabs:start -->
+
+#### Latest C++ SDK (Recommended)
+
+```cpp
+// A & D horizontal steering pair + D-Pad Left & Right on gamepad
+CrimsonKeyguideDrawOptions moveHoriz{};
+moveHoriz.struct_size = sizeof(moveHoriz);
+moveHoriz.label = "Adjust";
+moveHoriz.keyboard_vk = CRIMSON_KEY_HINT_PACK_VK2('A', 'D');
+moveHoriz.gamepad_button = 0x000Cu; // D-Pad Left (bit 2) | D-Pad Right (bit 3)
+app.DrawKeyguide(x, y, x + 260.0f, y + 40.0f, moveHoriz);
+
+// Full 4-arrow cluster + Mouse Move icon
+CrimsonKeyguideDrawOptions arrows{};
+arrows.struct_size = sizeof(arrows);
+arrows.label = "Pan";
+arrows.keyboard_vk = CRIMSON_KEY_HINT_VK_ARROWS;
+arrows.gamepad_button = 0x000Fu; // D-Pad Up | Down | Left | Right
+app.DrawKeyguide(x, y + 48.0f, x + 320.0f, y + 88.0f, arrows);
+
+// Mouse Left + LT & RT triggers
+CrimsonKeyguideDrawOptions triggers{};
+triggers.struct_size = sizeof(triggers);
+triggers.label = "Zoom";
+triggers.keyboard_vk = VK_LBUTTON;
+triggers.gamepad_button = (1u << 16) | (1u << 17); // LT + RT (L2 + R2 on PlayStation)
+app.DrawKeyguide(x, y + 96.0f, x + 280.0f, y + 136.0f, triggers);
+```
+
+#### Legacy 1.1.0 C++ SDK
+
+```cpp
+CrimsonKeyguideDrawOptions moveHoriz{};
+moveHoriz.struct_size = sizeof(moveHoriz);
+moveHoriz.label = "Adjust";
+moveHoriz.keyboard_vk = CRIMSON_KEY_HINT_PACK_VK2('A', 'D');
+moveHoriz.gamepad_button = 0x000Cu;
+mod.DrawKeyguide(x, y, x + 260.0f, y + 40.0f, moveHoriz);
+```
+
+#### C API
+
+```c
+CrimsonKeyguideDrawOptions moveHoriz = {0};
+moveHoriz.struct_size = sizeof(moveHoriz);
+moveHoriz.label = "Adjust";
+moveHoriz.keyboard_vk = CRIMSON_KEY_HINT_PACK_VK2('A', 'D');
+moveHoriz.gamepad_button = 0x000Cu;
+api->draw_keyguide(x, y, x + 260.0f, y + 40.0f, &moveHoriz);
+```
+
+<!-- sdk-tabs:end -->
+
+### Scrollbar (draw_scrollbar)
+
+Draws the 13px settings scrollbar track and noise thumb, handling thumb dragging, track clicks, and mouse wheel events inside the given bounds. Returns CRIMSON_CONTROL_STATE_CHANGED when the offset updates.
+
+<!-- sdk-tabs:start -->
+
+#### Latest C++ SDK (Recommended)
+
+```cpp
+CrimsonScrollbarDrawOptions sb{};
+sb.struct_size = sizeof(sb);
+sb.offset = scrollOffset;
+sb.content_height = 900.0f;
+sb.viewport_height = 360.0f;
+app.DrawScrollbar(x, y, x + 760.0f, y + 360.0f, sb, &scrollOffset);
+```
+
+#### Legacy 1.1.0 C++ SDK
+
+```cpp
+CrimsonScrollbarDrawOptions sb{};
+sb.struct_size = sizeof(sb);
+sb.offset = scrollOffset;
+sb.content_height = 900.0f;
+sb.viewport_height = 360.0f;
+mod.DrawScrollbar(x, y, x + 760.0f, y + 360.0f, sb, &scrollOffset);
+```
+
+#### C API
+
+```c
+CrimsonScrollbarDrawOptions sb = {0};
+sb.struct_size = sizeof(sb);
+sb.offset = scrollOffset;
+sb.content_height = 900.0f;
+sb.viewport_height = 360.0f;
+api->draw_scrollbar(x, y, x + 760.0f, y + 360.0f, &sb, &scrollOffset);
+```
+
+<!-- sdk-tabs:end -->
+
+### Tab bar (draw_tab_bar)
+
+Draws a game tab bar with hover glow, active underline, and mouse click or PrevTab & NextTab switching.
+
+<!-- sdk-tabs:start -->
+
+#### Latest C++ SDK (Recommended)
+
+```cpp
+const char* titles[] = {"Overview", "Details"};
+CrimsonTabBarDrawOptions tb{};
+tb.struct_size = sizeof(tb);
+tb.titles = titles;
+tb.tab_count = 2;
+tb.active_index = activeTab;
+app.DrawTabBar(x, y, x + 600.0f, y + 42.0f, tb, &activeTab);
+```
+
+#### Legacy 1.1.0 C++ SDK
+
+```cpp
+const char* titles[] = {"Overview", "Details"};
+CrimsonTabBarDrawOptions tb{};
+tb.struct_size = sizeof(tb);
+tb.titles = titles;
+tb.tab_count = 2;
+tb.active_index = activeTab;
+mod.DrawTabBar(x, y, x + 600.0f, y + 42.0f, tb, &activeTab);
+```
+
+#### C API
+
+```c
+const char* titles[] = {"Overview", "Details"};
+CrimsonTabBarDrawOptions tb = {0};
+tb.struct_size = sizeof(tb);
+tb.titles = titles;
+tb.tab_count = 2;
+tb.active_index = activeTab;
+api->draw_tab_bar(x, y, x + 600.0f, y + 42.0f, &tb, &activeTab);
+```
+
+<!-- sdk-tabs:end -->
+
+### Section header & panel sheet (draw_section_header, draw_panel_sheet)
+
+draw_section_header renders either a plain section header with L-shaped fade lines or a collapsible header with chevron and row background. draw_panel_sheet draws the ink sheet plate for cards and containers.
+
+<!-- sdk-tabs:start -->
+
+#### Latest C++ SDK (Recommended)
+
+```cpp
+app.DrawPanelSheet(x, y, x + 620.0f, y + 320.0f, 0.95f);
+
+CrimsonSectionHeaderDrawOptions sec{};
+sec.struct_size = sizeof(sec);
+sec.title = "General Options";
+sec.flags = CRIMSON_SECTION_HEADER_COLLAPSIBLE | (expanded ? CRIMSON_SECTION_HEADER_EXPANDED : 0u);
+if (app.DrawSectionHeader(x + 12.0f, y + 12.0f, x + 608.0f, y + 58.0f, sec) & CRIMSON_CONTROL_STATE_ACTIVATED) {
+    expanded = !expanded;
+}
+```
+
+#### Legacy 1.1.0 C++ SDK
+
+```cpp
+mod.DrawPanelSheet(x, y, x + 620.0f, y + 320.0f, 0.95f);
+CrimsonSectionHeaderDrawOptions sec{};
+sec.struct_size = sizeof(sec);
+sec.title = "General Options";
+sec.flags = CRIMSON_SECTION_HEADER_DEFAULT;
+mod.DrawSectionHeader(x + 12.0f, y + 12.0f, x + 608.0f, y + 58.0f, sec);
+```
+
+#### C API
+
+```c
+api->draw_panel_sheet(x, y, x + 620.0f, y + 320.0f, 0.95f);
+CrimsonSectionHeaderDrawOptions sec = {0};
+sec.struct_size = sizeof(sec);
+sec.title = "General Options";
+sec.flags = CRIMSON_SECTION_HEADER_DEFAULT;
+api->draw_section_header(x + 12.0f, y + 12.0f, x + 608.0f, y + 58.0f, &sec);
 ```
 
 <!-- sdk-tabs:end -->
