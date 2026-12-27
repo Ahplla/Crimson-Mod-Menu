@@ -520,3 +520,386 @@ void RenderWithControlsC(const CrimsonModMenuApiV1* api, const CrimsonCustomRend
 ```
 
 <!-- sdk-tabs:end -->
+
+## Embedded control examples by type
+
+Every single-row control registered in a tab can be drawn inside a custom page, custom tab, or custom row using draw_control. Register the items normally in get_tab_content (the host loads the tab lazily if the player has not visited it), then call draw_control in on_render with a 1920 by 1080 rectangle.
+
+### Toggle (CRIMSON_CONTROL_TOGGLE)
+
+<!-- sdk-tabs:start -->
+
+#### Latest C++ SDK (Recommended)
+
+```cpp
+const uint32_t state = app.DrawControl("general", "FeatureEnabled", x, y, x + 600.0f, y + 53.0f);
+if (state & CRIMSON_CONTROL_STATE_CHANGED) { /* value toggled */ }
+```
+
+#### Legacy 1.1.0 C++ SDK
+
+```cpp
+const uint32_t state = mod.DrawControl("general", "FeatureEnabled", x, y, x + 600.0f, y + 53.0f);
+```
+
+#### C API
+
+```c
+const uint32_t state = api->draw_control("com.example.preview", "general", "FeatureEnabled", x, y, x + 600.0f, y + 53.0f, NULL);
+```
+
+<!-- sdk-tabs:end -->
+
+### Slider (CRIMSON_CONTROL_SLIDER)
+
+<!-- sdk-tabs:start -->
+
+#### Latest C++ SDK (Recommended)
+
+```cpp
+const uint32_t state = app.DrawControl("general", "Opacity", x, y, x + 600.0f, y + 53.0f);
+```
+
+#### Legacy 1.1.0 C++ SDK
+
+```cpp
+const uint32_t state = mod.DrawControl("general", "Opacity", x, y, x + 600.0f, y + 53.0f);
+```
+
+#### C API
+
+```c
+const uint32_t state = api->draw_control("com.example.preview", "general", "Opacity", x, y, x + 600.0f, y + 53.0f, NULL);
+```
+
+<!-- sdk-tabs:end -->
+
+### Number (CRIMSON_CONTROL_NUMBER)
+
+Supports arrow stepping and activating to edit the number directly.
+
+<!-- sdk-tabs:start -->
+
+#### Latest C++ SDK (Recommended)
+
+```cpp
+const uint32_t state = app.DrawControl("general", "MaxCount", x, y, x + 600.0f, y + 53.0f);
+```
+
+#### Legacy 1.1.0 C++ SDK
+
+```cpp
+const uint32_t state = mod.DrawControl("general", "MaxCount", x, y, x + 600.0f, y + 53.0f);
+```
+
+#### C API
+
+```c
+const uint32_t state = api->draw_control("com.example.preview", "general", "MaxCount", x, y, x + 600.0f, y + 53.0f, NULL);
+```
+
+<!-- sdk-tabs:end -->
+
+### Dropdown (CRIMSON_CONTROL_DROPDOWN)
+
+Supports arrow cycling and opens the searchable picker modal above the page when option_count exceeds 256.
+
+<!-- sdk-tabs:start -->
+
+#### Latest C++ SDK (Recommended)
+
+```cpp
+const uint32_t state = app.DrawControl("general", "PresetMode", x, y, x + 600.0f, y + 53.0f);
+```
+
+#### Legacy 1.1.0 C++ SDK
+
+```cpp
+const uint32_t state = mod.DrawControl("general", "PresetMode", x, y, x + 600.0f, y + 53.0f);
+```
+
+#### C API
+
+```c
+const uint32_t state = api->draw_control("com.example.preview", "general", "PresetMode", x, y, x + 600.0f, y + 53.0f, NULL);
+```
+
+<!-- sdk-tabs:end -->
+
+### Enum button (CRIMSON_CONTROL_ENUM_BUTTON)
+
+<!-- sdk-tabs:start -->
+
+#### Latest C++ SDK (Recommended)
+
+```cpp
+const uint32_t state = app.DrawControl("general", "ProfileSelect", x, y, x + 600.0f, y + 53.0f);
+```
+
+#### Legacy 1.1.0 C++ SDK
+
+```cpp
+const uint32_t state = mod.DrawControl("general", "ProfileSelect", x, y, x + 600.0f, y + 53.0f);
+```
+
+#### C API
+
+```c
+const uint32_t state = api->draw_control("com.example.preview", "general", "ProfileSelect", x, y, x + 600.0f, y + 53.0f, NULL);
+```
+
+<!-- sdk-tabs:end -->
+
+### Button & empty row (CRIMSON_CONTROL_BUTTON, CRIMSON_CONTROL_EMPTY_ROW)
+
+Supports optional confirm_message confirmation modals rendered above the page, and CRIMSON_CONTROL_DRAW_CONTROL_ONLY for standalone button plates.
+
+<!-- sdk-tabs:start -->
+
+#### Latest C++ SDK (Recommended)
+
+```cpp
+CrimsonControlDrawOptions opts{};
+opts.struct_size = sizeof(opts);
+opts.flags = CRIMSON_CONTROL_DRAW_NO_BACKGROUND | CRIMSON_CONTROL_DRAW_CONTROL_ONLY;
+const uint32_t state = app.DrawControl("general", "ApplyAction", x, y, x + 240.0f, y + 53.0f, &opts);
+if (state & CRIMSON_CONTROL_STATE_ACTIVATED) { /* button triggered */ }
+```
+
+#### Legacy 1.1.0 C++ SDK
+
+```cpp
+CrimsonControlDrawOptions opts{};
+opts.struct_size = sizeof(opts);
+opts.flags = CRIMSON_CONTROL_DRAW_NO_BACKGROUND | CRIMSON_CONTROL_DRAW_CONTROL_ONLY;
+const uint32_t state = mod.DrawControl("general", "ApplyAction", x, y, x + 240.0f, y + 53.0f, &opts);
+```
+
+#### C API
+
+```c
+CrimsonControlDrawOptions opts = {0};
+opts.struct_size = sizeof(opts);
+opts.flags = CRIMSON_CONTROL_DRAW_NO_BACKGROUND | CRIMSON_CONTROL_DRAW_CONTROL_ONLY;
+const uint32_t state = api->draw_control("com.example.preview", "general", "ApplyAction", x, y, x + 240.0f, y + 53.0f, &opts);
+```
+
+<!-- sdk-tabs:end -->
+
+### Keybind & gamepad bind (CRIMSON_CONTROL_KEYBIND, CRIMSON_CONTROL_GAMEPAD_BIND)
+
+Activating enters host keybind or gamepad capture; Delete clears the binding and Esc or B cancels capture.
+
+<!-- sdk-tabs:start -->
+
+#### Latest C++ SDK (Recommended)
+
+```cpp
+const uint32_t keyState = app.DrawControl("general", "ToggleKey", x, y, x + 600.0f, y + 53.0f);
+const uint32_t padState = app.DrawControl("general", "TogglePad", x, y + 60.0f, x + 600.0f, y + 113.0f);
+```
+
+#### Legacy 1.1.0 C++ SDK
+
+```cpp
+const uint32_t keyState = mod.DrawControl("general", "ToggleKey", x, y, x + 600.0f, y + 53.0f);
+const uint32_t padState = mod.DrawControl("general", "TogglePad", x, y + 60.0f, x + 600.0f, y + 113.0f);
+```
+
+#### C API
+
+```c
+const uint32_t keyState = api->draw_control("com.example.preview", "general", "ToggleKey", x, y, x + 600.0f, y + 53.0f, NULL);
+const uint32_t padState = api->draw_control("com.example.preview", "general", "TogglePad", x, y + 60.0f, x + 600.0f, y + 113.0f, NULL);
+```
+
+<!-- sdk-tabs:end -->
+
+### Single-line & multiline text (CRIMSON_CONTROL_TEXT, CRIMSON_CONTROL_MULTILINE_TEXT)
+
+Activating starts inline text editing (with IME & virtual keyboard support) or opens the multiline editor modal above the page.
+
+<!-- sdk-tabs:start -->
+
+#### Latest C++ SDK (Recommended)
+
+```cpp
+const uint32_t singleState = app.DrawControl("general", "ProfileName", x, y, x + 600.0f, y + 53.0f);
+const uint32_t multiState = app.DrawControl("general", "Notes", x, y + 60.0f, x + 600.0f, y + 113.0f);
+```
+
+#### Legacy 1.1.0 C++ SDK
+
+```cpp
+const uint32_t singleState = mod.DrawControl("general", "ProfileName", x, y, x + 600.0f, y + 53.0f);
+const uint32_t multiState = mod.DrawControl("general", "Notes", x, y + 60.0f, x + 600.0f, y + 113.0f);
+```
+
+#### C API
+
+```c
+const uint32_t singleState = api->draw_control("com.example.preview", "general", "ProfileName", x, y, x + 600.0f, y + 53.0f, NULL);
+const uint32_t multiState = api->draw_control("com.example.preview", "general", "Notes", x, y + 60.0f, x + 600.0f, y + 113.0f, NULL);
+```
+
+<!-- sdk-tabs:end -->
+
+### Date & time (CRIMSON_CONTROL_DATE, CRIMSON_CONTROL_TIME)
+
+<!-- sdk-tabs:start -->
+
+#### Latest C++ SDK (Recommended)
+
+```cpp
+const uint32_t dateState = app.DrawControl("general", "TargetDate", x, y, x + 600.0f, y + 53.0f);
+const uint32_t timeState = app.DrawControl("general", "TargetTime", x, y + 60.0f, x + 600.0f, y + 113.0f);
+```
+
+#### Legacy 1.1.0 C++ SDK
+
+```cpp
+const uint32_t dateState = mod.DrawControl("general", "TargetDate", x, y, x + 600.0f, y + 53.0f);
+const uint32_t timeState = mod.DrawControl("general", "TargetTime", x, y + 60.0f, x + 600.0f, y + 113.0f);
+```
+
+#### C API
+
+```c
+const uint32_t dateState = api->draw_control("com.example.preview", "general", "TargetDate", x, y, x + 600.0f, y + 53.0f, NULL);
+const uint32_t timeState = api->draw_control("com.example.preview", "general", "TargetTime", x, y + 60.0f, x + 600.0f, y + 113.0f, NULL);
+```
+
+<!-- sdk-tabs:end -->
+
+### Reorder item (CRIMSON_CONTROL_REORDER_ITEM)
+
+<!-- sdk-tabs:start -->
+
+#### Latest C++ SDK (Recommended)
+
+```cpp
+const uint32_t state = app.DrawControl("general", "LayerOrder0", x, y, x + 600.0f, y + 53.0f);
+```
+
+#### Legacy 1.1.0 C++ SDK
+
+```cpp
+const uint32_t state = mod.DrawControl("general", "LayerOrder0", x, y, x + 600.0f, y + 53.0f);
+```
+
+#### C API
+
+```c
+const uint32_t state = api->draw_control("com.example.preview", "general", "LayerOrder0", x, y, x + 600.0f, y + 53.0f, NULL);
+```
+
+<!-- sdk-tabs:end -->
+
+### File path & font picker (CRIMSON_CONTROL_FILE_PATH, CRIMSON_CONTROL_FONT)
+
+Activating opens the full-screen native file browser, folder selector, save dialog, or font picker above the custom page.
+
+<!-- sdk-tabs:start -->
+
+#### Latest C++ SDK (Recommended)
+
+```cpp
+const uint32_t fileState = app.DrawControl("general", "ExportPath", x, y, x + 600.0f, y + 53.0f);
+const uint32_t fontState = app.DrawControl("general", "DisplayFont", x, y + 60.0f, x + 600.0f, y + 113.0f);
+```
+
+#### Legacy 1.1.0 C++ SDK
+
+```cpp
+const uint32_t fileState = mod.DrawControl("general", "ExportPath", x, y, x + 600.0f, y + 53.0f);
+const uint32_t fontState = mod.DrawControl("general", "DisplayFont", x, y + 60.0f, x + 600.0f, y + 113.0f);
+```
+
+#### C API
+
+```c
+const uint32_t fileState = api->draw_control("com.example.preview", "general", "ExportPath", x, y, x + 600.0f, y + 53.0f, NULL);
+const uint32_t fontState = api->draw_control("com.example.preview", "general", "DisplayFont", x, y + 60.0f, x + 600.0f, y + 113.0f, NULL);
+```
+
+<!-- sdk-tabs:end -->
+
+### Range slider (CRIMSON_CONTROL_RANGE_SLIDER)
+
+<!-- sdk-tabs:start -->
+
+#### Latest C++ SDK (Recommended)
+
+```cpp
+const uint32_t state = app.DrawControl("general", "ValueRange", x, y, x + 600.0f, y + 53.0f);
+```
+
+#### Legacy 1.1.0 C++ SDK
+
+```cpp
+const uint32_t state = mod.DrawControl("general", "ValueRange", x, y, x + 600.0f, y + 53.0f);
+```
+
+#### C API
+
+```c
+const uint32_t state = api->draw_control("com.example.preview", "general", "ValueRange", x, y, x + 600.0f, y + 53.0f, NULL);
+```
+
+<!-- sdk-tabs:end -->
+
+### Progress bar & status badge (CRIMSON_CONTROL_PROGRESS_BAR, CRIMSON_CONTROL_STATUS_BADGE)
+
+<!-- sdk-tabs:start -->
+
+#### Latest C++ SDK (Recommended)
+
+```cpp
+app.DrawControl("status", "ScanProgress", x, y, x + 600.0f, y + 53.0f);
+app.DrawControl("status", "WorkerState", x, y + 60.0f, x + 600.0f, y + 113.0f);
+```
+
+#### Legacy 1.1.0 C++ SDK
+
+```cpp
+mod.DrawControl("status", "ScanProgress", x, y, x + 600.0f, y + 53.0f);
+mod.DrawControl("status", "WorkerState", x, y + 60.0f, x + 600.0f, y + 113.0f);
+```
+
+#### C API
+
+```c
+api->draw_control("com.example.preview", "status", "ScanProgress", x, y, x + 600.0f, y + 53.0f, NULL);
+api->draw_control("com.example.preview", "status", "WorkerState", x, y + 60.0f, x + 600.0f, y + 113.0f, NULL);
+```
+
+<!-- sdk-tabs:end -->
+
+### Color preview & long text (CRIMSON_CONTROL_COLOR, CRIMSON_CONTROL_COLOR_RGB, CRIMSON_CONTROL_LONG_TEXT)
+
+Color items render their swatch and hex header inside the rectangle. Long text items render their description block or attached chart.
+
+<!-- sdk-tabs:start -->
+
+#### Latest C++ SDK (Recommended)
+
+```cpp
+app.DrawControl("general", "AccentColor", x, y, x + 600.0f, y + 53.0f);
+app.DrawControl("status", "TelemetryChart", x, y + 60.0f, x + 600.0f, y + 240.0f);
+```
+
+#### Legacy 1.1.0 C++ SDK
+
+```cpp
+mod.DrawControl("general", "AccentColor", x, y, x + 600.0f, y + 53.0f);
+mod.DrawControl("status", "TelemetryChart", x, y + 60.0f, x + 600.0f, y + 240.0f);
+```
+
+#### C API
+
+```c
+api->draw_control("com.example.preview", "general", "AccentColor", x, y, x + 600.0f, y + 53.0f, NULL);
+api->draw_control("com.example.preview", "status", "TelemetryChart", x, y + 60.0f, x + 600.0f, y + 240.0f, NULL);
+```
+
+<!-- sdk-tabs:end -->
