@@ -135,6 +135,10 @@ namespace Widgets {
     // 绘制左侧设置列表（含滚动条）
     // Draw the left settings list (including the scrollbar)
     void RenderSettingList(const RenderContext& ctx);
+    // 在自绘页面或自绘行内复用原生控件行绘制（支持省略背景与仅绘制控件体）
+    // Reuse native setting-row rendering inside a custom page or custom row (supports omitting background or control-only layout)
+    void RenderEmbeddedRow(const RenderContext& ctx, const DisplayRow& row, bool focused, bool hovered,
+                           std::uint32_t drawFlags, bool isEditing = false, bool isCapturing = false);
     // 设置列表页最近一帧的公共命令覆盖统计：页面的绘制走公共命令后，测试与诊断读它核对覆盖与缺口。
     // Public command coverage of the settings list page for the latest frame, read by tests and diagnostics to check
     // coverage and gaps once the page draws through public commands.
@@ -145,6 +149,9 @@ namespace Widgets {
     // 绘制自定义页面
     // Draw a custom page
     void RenderCustomPage(const RenderContext& ctx);
+    // 绘制设置页签内嵌自绘页面（保留顶部页签栏）
+    // Draw a custom-canvas settings tab (preserving the top tabbar)
+    void RenderCustomTab(const RenderContext& ctx, const RegisteredCustomPageBinding& binding);
     // 绘制底部按键提示栏
     // Draw the bottom keyguide bar
     void RenderKeyguideBar(const RenderContext& ctx);

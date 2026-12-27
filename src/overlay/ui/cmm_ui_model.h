@@ -234,6 +234,13 @@ struct TabItem {
     gfx::Rect  bounds{0, 0, 0, 0};
 };
 
+// 底部按键提示的附加图标（用于多键组合提示）
+// Extra icon entry for a multi-key footer hint
+struct KeyguideIcon {
+    AtlasId   atlas = AtlasId::Keyguide01;
+    gfx::Rect src{0, 0, 0, 0};
+};
+
 // 底部按键提示按钮（图标 + 文本标签 + 对应动作）
 // Bottom keyguide button (icon + text label + bound action)
 struct KeyguideButton {
@@ -253,6 +260,7 @@ struct KeyguideButton {
     bool radialCompact = false;
     std::string tab_action;
     std::uint32_t keyboard_vk = 0, gamepad_button = 0;
+    std::vector<KeyguideIcon> extraIcons;
 };
 
 // 字符串编码与 UTF-8 光标移动工具

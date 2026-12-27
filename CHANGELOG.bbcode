@@ -1,4 +1,4 @@
-[size=5]Crimson Mod Menu 1.9.0[/size]
+[size=5]Crimson Mod Menu 2.0.0[/size]
 
 [b]Problem Reports[/b]
 
@@ -7,7 +7,7 @@ Official Discord server: [url=https://discord.gg/ddgbFyhcxB]https://discord.gg/d
 
 [size=5][b]Changelog[/b][/size]
 
-[size=4][b]2.0.0 - 2026-12-26[/b][/size]
+[size=4][b]2.0.0 - 2026-12-27[/b][/size]
 
 [b]INI Mod Integration[/b]
 
@@ -15,9 +15,6 @@ Official Discord server: [url=https://discord.gg/ddgbFyhcxB]https://discord.gg/d
 [*]Added INI Master integration by Shin234: automatically discovers ASI plugin INI files and lists them under a Generated from INI section below native mods, supporting comments, inimeta sidecars, and embedded metadata.
 [*]Preserves original INI formatting on save, respects live vs restart-required settings, and adds an X keyguide in INI mod pages to toggle Edit all values as text.
 [/list]
-
-
-[size=4][b]1.9.0 - 2026-12-26[/b][/size]
 
 [b]Rendering & Performance[/b]
 
@@ -54,6 +51,8 @@ Official Discord server: [url=https://discord.gg/ddgbFyhcxB]https://discord.gg/d
 [b]For Mod Authors[/b]
 
 [list]
+[*]Added set_tab_custom_page and set_mod_custom_page on CrimsonModMenuApiV1 (plus C++ SDK wrappers) so mods can bind a custom canvas to an individual settings tab while keeping the top tab bar, or enter a third-level custom page directly from the mod list and return straight back on Esc or B.
+[*]Added draw_control, focus_control, and get_theme_palette so custom pages, custom tabs, and custom rows can embed native game-styled controls with shared focus, exit-direction flags, keybind capture, text/number editing, and unclipped popups.
 [*]Fixed Client ReadGamepad struct_size, clip state tags, Item(raw_item) deep copying, and resident image pixel lifetime.
 [*]Calling App Stop inside a callback now defers cleanup until callbacks finish; unbalanced clip, transform, or layer states are rolled back on submission, and DrawTextStyle now provides a valid flag.
 [*]Updated toast documentation to match overwrite behavior.

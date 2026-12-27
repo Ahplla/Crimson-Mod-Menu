@@ -558,6 +558,17 @@ struct RegisteredMod {
     std::shared_ptr<void>        enabledCallbackModule;
 };
 
+// 模组或页签声明的自绘页面绑定配置
+// Custom page binding declared by a mod or settings tab
+struct RegisteredCustomPageBinding {
+    std::uint32_t flags = CRIMSON_PAGE_DEFAULT;
+    std::string page_id;
+    CrimsonModCustomPageCallbacks callbacks{};
+    void* user_data = nullptr;
+    std::shared_ptr<void> callbackModule;
+    std::shared_ptr<void> callbackData;
+};
+
 // 当前激活的第三层自定义页面
 // The currently active third-level custom page
 struct ActiveCustomPage {
@@ -880,6 +891,22 @@ public:
     // 向当前激活页面分发输入
     // Dispatch input to the currently active page
     bool DispatchCustomPageInput(const CrimsonCustomInputEvent& ev);
+    // 为指定页签绑定或解除自绘页面（options 为空时解除）
+    // Bind or unbind a custom page for a settings tab (pass nullptr to unbind)
+    bool SetTabCustomPage(const std::string& mod_id, const std::string& tab_key, const CrimsonCustomPageOptions* options,
+                          std::shared_ptr<void> callback_data = {});
+    // 声明模组从列表打开时直接进入第三层完全自绘页面（options 为空时恢复默认两层）
+    // Declare that opening the mod from the mod list enters a third-level custom page directly (pass nullptr to restore default)
+    bool SetModCustomPage(const std::string& mod_id, const std::string& page_id, const CrimsonCustomPageOptions* options,
+                          std::shared_ptr<void> callback_data = {});
+    std::optional<RegisteredCustomPageBinding> GetTabCustomPage(const std::string& mod_id, const std::string& tab_key) const;
+    std::optional<RegisteredCustomPageBinding> GetModCustomPage(const std::string& mod_id) const;
+    // 从已保存的绑定打开第三层自绘页面（menuOpenForBack 控制 Esc 是否直接回到模组列表）
+    // Open a third-level custom page from a stored binding (menuOpenForBack controls whether Esc returns straight to the mod list)
+    bool OpenCustomPageFromBinding(const std::string& mod_id, const RegisteredCustomPageBinding& binding, bool return_to_game);
+    // 按稳定键查找已注册设置项快照（供自绘页 draw_control 使用，必要时按需加载页签内容）
+    // Look up a registered setting item snapshot by stable keys (used by custom-page draw_control, lazy-loading tab content when needed)
+    bool FindRegisteredItem(const std::string& mod_id, const std::string& tab_key, const std::string& item_key, RegisteredItem& out_item);
 
     // 屏幕上可见配置项快照（由 UI 布局在菜单打开时更新，菜单关闭时清空）
     // On-screen visible items snapshot (updated by the UI layout while the menu is open, cleared when closed)
@@ -1027,6 +1054,10 @@ private:
     // 当前激活的自定义页面
     // Currently active custom page
     ActiveCustomPage                    m_custom_page;
+    // 模组入口与页签级自绘页面绑定（按 mod_id 索引，跨刷新与语言切换保留）
+    // Mod-entry and tab-level custom page bindings (indexed by mod_id, preserved across refreshes and language changes)
+    std::unordered_map<std::string, RegisteredCustomPageBinding> m_mod_custom_pages;
+    std::unordered_map<std::string, std::unordered_map<std::string, RegisteredCustomPageBinding>> m_tab_custom_pages;
     // 当前显示的模组与页签，由渲染线程每帧写入，供宿主诊断页按可见性采样。
     // Displayed mod and tab, written once per frame by the render thread so host pages can sample only while visible.
     std::string                         m_visible_mod_id;

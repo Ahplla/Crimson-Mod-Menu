@@ -737,6 +737,8 @@ void ModRegistry::Clear() {
         page = std::exchange(m_custom_page, {});
         exits.swap(m_pending_page_exits);
         m_custom_page_thread = 0;
+        m_mod_custom_pages.clear();
+        m_tab_custom_pages.clear();
         m_visible_key_pool.clear();
         ++m_revision;
     }
@@ -876,6 +878,8 @@ bool ModRegistry::UnregisterMod(const std::string& mod_id, std::uint64_t owner) 
     save_gate = active->save_gate;
     retired_mod = std::move(*active);
     m_mods.erase(active);
+    m_mod_custom_pages.erase(mod_id);
+    m_tab_custom_pages.erase(mod_id);
     retiredSnapshot = std::move(m_presentLayersSnapshot);
     std::erase_if(m_overlay_layers, [&](RegisteredOverlayLayer& l) {
         if (l.mod_id != mod_id) return false;
@@ -1292,7 +1296,8 @@ bool ModRegistry::SetModKeyHints(const std::string& mod_id, const CrimsonKeyHint
         const auto& hint = hints[i];
         if (!hint.key || !SafeIniName(hint.key) || !hint.label || !*hint.label ||
             strnlen(hint.label, CRIMSON_KEY_HINT_MAX_LABEL_BYTES + 1) > CRIMSON_KEY_HINT_MAX_LABEL_BYTES ||
-            (!hint.keyboard_vk && !hint.gamepad_button) || hint.keyboard_vk > 255) return false;
+            (!hint.keyboard_vk && !hint.gamepad_button) ||
+            (hint.keyboard_vk && (hint.keyboard_vk & 0xFFu) == 0u)) return false;
         for (const auto& other : copy)
             if (other.key == hint.key || (hint.keyboard_vk && other.keyboard_vk == hint.keyboard_vk) ||
                 (hint.gamepad_button && other.gamepad_button == hint.gamepad_button)) return false;
@@ -2813,6 +2818,167 @@ bool ModRegistry::DispatchCustomPageInput(const CrimsonCustomInputEvent& ev) {
     ActiveCustomPage cp = GetActiveCustomPage();
     if (!cp.active || !cp.callbacks.on_input) return false;
     return InvokeModCallback(cp.mod_id, "custom_page.on_input", SafeInvokeCustomPageInput, cp.callbacks.on_input, cp.page_id.c_str(), &ev, cp.user_data) != 0;
+}
+
+bool ModRegistry::SetTabCustomPage(const std::string& mod_id, const std::string& tab_key,
+                                   const CrimsonCustomPageOptions* options, std::shared_ptr<void> callback_data) {
+    if (mod_id.empty() || tab_key.empty()) return false;
+    if (options) {
+        if (options->struct_size != sizeof(*options)) return false;
+        if (options->flags != CRIMSON_PAGE_DEFAULT && options->flags != CRIMSON_PAGE_TRANSPARENT) return false;
+    }
+    std::lock_guard<std::mutex> lock(m_mutex);
+    const bool mod_exists = std::any_of(m_mods.begin(), m_mods.end(), [&](const RegisteredMod& m) { return m.mod_id == mod_id; });
+    if (!mod_exists) return false;
+    if (!options) {
+        auto it = m_tab_custom_pages.find(mod_id);
+        if (it != m_tab_custom_pages.end()) {
+            it->second.erase(tab_key);
+            if (it->second.empty()) m_tab_custom_pages.erase(it);
+        }
+        ++m_revision;
+        return true;
+    }
+    RegisteredCustomPageBinding binding;
+    binding.flags = options->flags;
+    binding.page_id = tab_key;
+    binding.callbacks = options->callbacks;
+    binding.user_data = options->user_data;
+    binding.callbackModule = RetainCallbackModule(options->callbacks.on_render);
+    binding.callbackData = std::move(callback_data);
+    m_tab_custom_pages[mod_id][tab_key] = std::move(binding);
+    ++m_revision;
+    return true;
+}
+
+bool ModRegistry::SetModCustomPage(const std::string& mod_id, const std::string& page_id,
+                                   const CrimsonCustomPageOptions* options, std::shared_ptr<void> callback_data) {
+    if (mod_id.empty()) return false;
+    if (options) {
+        if (page_id.empty() || options->struct_size != sizeof(*options)) return false;
+        if (options->flags != CRIMSON_PAGE_DEFAULT && options->flags != CRIMSON_PAGE_TRANSPARENT) return false;
+    }
+    std::lock_guard<std::mutex> lock(m_mutex);
+    const bool mod_exists = std::any_of(m_mods.begin(), m_mods.end(), [&](const RegisteredMod& m) { return m.mod_id == mod_id; });
+    if (!mod_exists) return false;
+    if (!options) {
+        m_mod_custom_pages.erase(mod_id);
+        ++m_revision;
+        return true;
+    }
+    RegisteredCustomPageBinding binding;
+    binding.flags = options->flags;
+    binding.page_id = page_id;
+    binding.callbacks = options->callbacks;
+    binding.user_data = options->user_data;
+    binding.callbackModule = RetainCallbackModule(options->callbacks.on_render);
+    binding.callbackData = std::move(callback_data);
+    m_mod_custom_pages[mod_id] = std::move(binding);
+    ++m_revision;
+    return true;
+}
+
+std::optional<RegisteredCustomPageBinding> ModRegistry::GetTabCustomPage(const std::string& mod_id, const std::string& tab_key) const {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    const auto modIt = m_tab_custom_pages.find(mod_id);
+    if (modIt == m_tab_custom_pages.end()) return std::nullopt;
+    const auto tabIt = modIt->second.find(tab_key);
+    if (tabIt == modIt->second.end()) return std::nullopt;
+    return tabIt->second;
+}
+
+std::optional<RegisteredCustomPageBinding> ModRegistry::GetModCustomPage(const std::string& mod_id) const {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    const auto modIt = m_mod_custom_pages.find(mod_id);
+    if (modIt == m_mod_custom_pages.end()) return std::nullopt;
+    return modIt->second;
+}
+
+bool ModRegistry::OpenCustomPageFromBinding(const std::string& mod_id, const RegisteredCustomPageBinding& binding, bool return_to_game) {
+    if (mod_id.empty() || binding.page_id.empty()) return false;
+    ActiveCustomPage prev;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        bool mod_enabled = false;
+        for (const auto& m : m_mods) {
+            if (m.mod_id == mod_id) { mod_enabled = m.enabled; break; }
+        }
+        if (!mod_enabled) return false;
+        prev = m_custom_page;
+        if (prev.entered && m_custom_page_thread != GetCurrentThreadId()) {
+            m_pending_page_exits.push_back(prev);
+            prev = {};
+        }
+        m_custom_page.active = true;
+        m_custom_page.flags = binding.flags;
+        m_custom_page.mod_id = mod_id;
+        m_custom_page.page_id = binding.page_id;
+        m_custom_page.callbacks = binding.callbacks;
+        m_custom_page.callbackModule = binding.callbackModule;
+        m_custom_page.callbackData = binding.callbackData;
+        m_custom_page.user_data = binding.user_data;
+        m_custom_page.entered = false;
+        m_custom_page.return_to_game = return_to_game;
+        ++m_revision;
+    }
+    if (prev.active && prev.entered && prev.callbacks.on_exit) {
+        InvokeModCallback(prev.mod_id, "custom_page.on_exit", SafeInvokeCustomPageExit, prev.callbacks.on_exit, prev.page_id.c_str(), prev.user_data);
+    }
+    return true;
+}
+
+bool ModRegistry::FindRegisteredItem(const std::string& mod_id, const std::string& tab_key, const std::string& item_key, RegisteredItem& out_item) {
+    if (mod_id.empty() || tab_key.empty() || item_key.empty()) return false;
+    std::size_t modIndex = SIZE_MAX;
+    std::size_t tabIndex = SIZE_MAX;
+    bool needTabs = false;
+    bool needContent = false;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        for (std::size_t m = 0; m < m_mods.size(); ++m) {
+            if (m_mods[m].mod_id == mod_id) {
+                modIndex = m;
+                needTabs = !m_mods[m].tabs_loaded;
+                break;
+            }
+        }
+    }
+    if (modIndex == SIZE_MAX) return false;
+    const std::string lang = I18nManager::Instance().GetActiveLanguage();
+    if (needTabs) EnsureModTabsLoaded(modIndex, lang);
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        for (std::size_t m = 0; m < m_mods.size(); ++m) {
+            if (m_mods[m].mod_id != mod_id) continue;
+            modIndex = m;
+            for (std::size_t t = 0; t < m_mods[m].tabs.size(); ++t) {
+                if (m_mods[m].tabs[t].key == tab_key) {
+                    tabIndex = t;
+                    needContent = !m_mods[m].tabs[t].content_loaded;
+                    break;
+                }
+            }
+            break;
+        }
+    }
+    if (tabIndex == SIZE_MAX) return false;
+    if (needContent) EnsureTabContentLoaded(modIndex, tabIndex, lang);
+    std::lock_guard<std::mutex> lock(m_mutex);
+    for (const auto& mod : m_mods) {
+        if (mod.mod_id != mod_id) continue;
+        for (const auto& tab : mod.tabs) {
+            if (tab.key != tab_key) continue;
+            for (const auto& sec : tab.sections) {
+                for (const auto& item : sec.items) {
+                    if (item.key == item_key) {
+                        out_item = item;
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    return false;
 }
 
 // 更新屏幕上可见条目的快照（菜单打开期间由 UI 布局写入）

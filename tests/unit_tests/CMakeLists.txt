@@ -57,6 +57,7 @@ add_executable(cmm_unit_tests
     test_layer_filter_pixels.cpp
     test_path_draw.cpp
     test_public_page_route.cpp
+    test_custom_pages_and_controls.cpp
     test_cr_text_route.cpp
     test_api_gfx_parity.cpp
     test_diagnostics.cpp
@@ -116,6 +117,7 @@ add_executable(cmm_unit_tests
     ${CMAKE_SOURCE_DIR}/src/overlay/ui/cmm_ui_font_preview.cpp
     ${CMAKE_SOURCE_DIR}/src/overlay/ui/cmm_ui_fourway.cpp
     ${CMAKE_SOURCE_DIR}/src/overlay/ui/cmm_ui_model.cpp
+    ${CMAKE_SOURCE_DIR}/src/overlay/ui/cmm_ui_controls.cpp
     ${CMAKE_SOURCE_DIR}/src/overlay/ui/cmm_ui_widgets.cpp
     ${CMAKE_SOURCE_DIR}/src/overlay/ui/cmm_ui_chart.cpp
     ${CMAKE_SOURCE_DIR}/src/overlay/ui/cmm_ui_hud.cpp

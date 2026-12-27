@@ -52,6 +52,7 @@ struct BridgeSection {
 
 struct BridgeModel {
     std::vector<BridgeSection> sections;
+    std::vector<BridgeSection> advancedSections;
 };
 
 // 一个 ini mod 的全部运行时状态
@@ -112,9 +113,17 @@ bool ReloadDocument(BridgeMod& mod);
 // Lay pending edits onto the current document; the caller must hold mod.mutex
 void ApplyPendingEdits(BridgeMod& mod);
 
-// 收集显式 tooltip 字段：(itemKey, 按语言解析的文本)
-// Collect explicit tooltip fields as (itemKey, language-resolved text) pairs
-std::vector<std::pair<std::string, std::string>> CollectTooltips(BridgeMod& mod, const std::string& lang);
+// 显式 tooltip 项：所属页签键、设置项键与按语言解析的文本
+// Explicit tooltip entry: owning tab key, item key and language-resolved text
+struct BridgeTooltip {
+    std::string tabKey;
+    std::string itemKey;
+    std::string text;
+};
+
+// 收集显式 tooltip 字段
+// Collect explicit tooltip fields
+std::vector<BridgeTooltip> CollectTooltips(BridgeMod& mod, const std::string& lang);
 
 // 注册回调；user_data 为 BridgeMod*
 // Registration callbacks; user_data is the BridgeMod*
@@ -126,9 +135,10 @@ void BridgeSettingChanged(const char* tabKey, const char* itemKey, const Crimson
 void BridgeSaveConfig(const CrimsonModConfigEntry* entries, unsigned int count, void* userData);
 void BridgeResetDefaults(const char* tabKey, void* userData);
 
-// 单个页签的键（所有 ini mod 共用）
-// The single tab key shared by all ini mods
+// 页签键：常规（一般）与高级选项（所有 ini mod 共用）
+// Tab keys: general and advanced (shared by all ini mods)
 extern const char kTabKey[];
+extern const char kAdvancedTabKey[];
 
 // “纯文本值”开关项的设置项键
 // Item key of the plain-text-values toggle

@@ -114,6 +114,7 @@ set(CMM_CORE_SOURCES
     src/overlay/ui/cmm_ui_font_preview.cpp
     src/overlay/ui/cmm_ui_fourway.cpp
     src/overlay/ui/cmm_ui_model.cpp
+    src/overlay/ui/cmm_ui_controls.cpp
     src/overlay/ui/cmm_ui_widgets.cpp
     src/overlay/ui/cmm_ui_hud.cpp
     src/overlay/ui/cmm_ui_chart.cpp

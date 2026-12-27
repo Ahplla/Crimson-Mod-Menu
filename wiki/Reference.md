@@ -140,6 +140,11 @@ On Windows x64, the current v1 table is 1104 bytes and contains api_version, str
 | create_image | uint64_t image_id | const uint8_t* pixels, uint32_t width, uint32_t height, uint32_t stride, uint32_t byte_count | Register a resident image; pixels upload once and the identity is drawn per frame with CRIMSON_DRAW_IMAGE. [Images](Drawing-API.md#6-images) |
 | destroy_image | void | uint64_t image_id | Release a resident image registered by create_image; an unknown or already released identity is ignored. [Images](Drawing-API.md#6-images) |
 | get_frame_counter | uint64_t | None | Monotonically increasing count of accepted presented frames since process start, for frame-number timing. [API reference](ApiReference.md#137-get_frame_counter) |
+| set_tab_custom_page | int | const char* mod_id, const char* tab_key, const CrimsonCustomPageOptions* options | Bind or clear a custom canvas for a settings tab while keeping the top tab bar. [Pages](Pages.md) |
+| set_mod_custom_page | int | const char* mod_id, const char* page_id, const CrimsonCustomPageOptions* options | Declare a third level custom page as the mod entry view from the mod list. [Pages](Pages.md) |
+| draw_control | uint32_t state | const char* mod_id, const char* tab_key, const char* item_key, float left, float top, float right, float bottom, const CrimsonControlDrawOptions* options | Draw a registered native control inside a custom page or row rectangle with host input. [Pages](Pages.md) |
+| focus_control | int | const char* mod_id, const char* tab_key, const char* item_key | Set or clear shared host focus on an embedded control in a custom page. [Pages](Pages.md) |
+| get_theme_palette | int | CrimsonThemePalette* out_palette | Copy the active native theme palette colors. [Pages](Pages.md) |
 
 Use CRIMSON_API_HAS to check an operation against the returned table size before calling it. [Versions](Versions.md) explains shorter version 1 tables and ownership.
 

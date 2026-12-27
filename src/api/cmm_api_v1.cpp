@@ -21,6 +21,7 @@
 #include "overlay/cmm_overlay_input.h"
 #include "overlay/cmm_overlay_text.h"
 #include "overlay/ui/cmm_external_text_editor.h"
+#include "overlay/ui/cmm_ui_controls.h"
 #include "overlay/cmm_font_loader.h"
 #include "mod_discovery/cmm_mod_persistence.h"
 
@@ -1795,6 +1796,38 @@ const CrimsonModMenuApiV1 kApiV1 = {
     // 帧号计数器：只读取呈现钩子发布的原子计数，不触碰 GPU 资源，可在任意线程调用。
     // Frame counter: reads only the atomic published by the present hook, never GPU resources; callable from any thread.
     &GetFrameCounter,
+    [](const char* mod, const char* tab, const CrimsonCustomPageOptions* options) {
+        return cmm::api::Guarded("SetTabCustomPage", 0, [&] {
+            return mod && tab && cmm::ModRegistry::Instance().SetTabCustomPage(mod, tab, options) ? 1 : 0;
+        });
+    },
+    [](const char* mod, const char* page, const CrimsonCustomPageOptions* options) {
+        return cmm::api::Guarded("SetModCustomPage", 0, [&] {
+            return mod && cmm::ModRegistry::Instance().SetModCustomPage(mod, page ? page : "", options) ? 1 : 0;
+        });
+    },
+    [](const char* mod, const char* tab, const char* item, float left, float top, float right, float bottom,
+       const CrimsonControlDrawOptions* options) -> uint32_t {
+        return cmm::api::Guarded("DrawControl", 0u, [&] {
+            auto* ctrl = cmm::ui::UiController::ActiveRenderController();
+            if (!ctrl) ctrl = &cmm::OverlayRenderer::Instance().Controller();
+            return ctrl->DrawEmbeddedControl(mod, tab, item, left, top, right, bottom, options);
+        });
+    },
+    [](const char* mod, const char* tab, const char* item) {
+        return cmm::api::Guarded("FocusControl", 0, [&] {
+            auto* ctrl = cmm::ui::UiController::ActiveRenderController();
+            if (!ctrl) ctrl = &cmm::OverlayRenderer::Instance().Controller();
+            return ctrl->FocusEmbeddedControl(mod, tab, item) ? 1 : 0;
+        });
+    },
+    [](CrimsonThemePalette* out_palette) {
+        return cmm::api::Guarded("GetThemePalette", 0, [&] {
+            if (!out_palette || out_palette->struct_size < sizeof(*out_palette)) return 0;
+            cmm::ui::FillThemePalette(cmm::ui::UiController::SharedTheme(), *out_palette);
+            return 1;
+        });
+    },
 };
 }
 

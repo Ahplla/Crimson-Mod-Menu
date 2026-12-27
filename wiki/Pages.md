@@ -361,3 +361,162 @@ int OpenOwnedPage(const CrimsonModMenuApiV1* api, PageState* state) {
 <!-- sdk-tabs:end -->
 
 A refused call takes no reference, and the caller keeps ownership of the state.
+
+## Custom settings tabs and mod entry pages
+
+Mods can bind a custom canvas to an individual settings tab with set_tab_custom_page, or declare a third level custom page as the mod's entry view with set_mod_custom_page. Both share the CrimsonModMenuApiV1 function table and retain full compatibility with registration API v1 and API v1.
+
+When set_tab_custom_page is bound to a tab key, the top tab bar remains visible and interactive for switching tabs, while the content area below renders through the tab's callbacks. Passing null options restores the tab to a standard host settings list.
+
+When set_mod_custom_page is bound, opening the mod from the mod list enters the third level custom page directly without showing an intermediate tab bar, and pressing Back returns straight to the mod list. Passing null options restores the standard two level settings view.
+
+<!-- sdk-tabs:start -->
+
+#### Latest C++ SDK (Recommended)
+
+```cpp
+// Bind a custom canvas to a settings tab and a direct custom entry page for the mod.
+void ConfigureCustomPages(crimson::App& app) {
+    app.SetTabCustomPage(
+        "visuals",
+        [&app](const CrimsonCustomRenderContext& ctx) {
+            app.DrawControl("general", "EnableFeature", ctx.left + 20.0f, ctx.top + 20.0f, ctx.right - 20.0f, ctx.top + 73.0f);
+        });
+
+    app.SetModCustomPage(
+        "mod_home",
+        [&app](const CrimsonCustomRenderContext& ctx) {
+            app.DrawControl("general", "EnableFeature", ctx.left + 20.0f, ctx.top + 20.0f, ctx.right - 20.0f, ctx.top + 73.0f);
+        });
+}
+```
+
+#### Legacy 1.1.0 C++ SDK
+
+```cpp
+bool ConfigureCustomPagesLegacy(crimson::Mod& mod, const CrimsonCustomPageOptions& tabOpts, const CrimsonCustomPageOptions& modOpts) {
+    return mod.SetTabCustomPage("visuals", &tabOpts) && mod.SetModCustomPage("mod_home", &modOpts);
+}
+```
+
+#### C API
+
+```c
+int ConfigureCustomPagesC(const CrimsonModMenuApiV1* api, const CrimsonCustomPageOptions* tabOpts, const CrimsonCustomPageOptions* modOpts) {
+    if (!api || !CRIMSON_API_HAS(*api, set_tab_custom_page) || !CRIMSON_API_HAS(*api, set_mod_custom_page)) return 0;
+    return api->set_tab_custom_page("com.example.preview", "visuals", tabOpts) &&
+           api->set_mod_custom_page("com.example.preview", "mod_home", modOpts);
+}
+```
+
+<!-- sdk-tabs:end -->
+
+## Embedding native controls and theme palette
+
+Inside on_render of a custom page, custom tab, or custom row, draw_control renders any registered setting item inside the given virtual 1920 by 1080 rectangle using Crimson Mod Menu's native control visuals and input handling. Registered defaults, localization, callbacks, and persistence continue to work automatically. Popups such as dropdown lists, file browsers, confirmation modals, multiline text editors, keybind capture, and tooltips render above the page without being clipped by the control rectangle.
+
+Single-row controls including toggles, sliders, numbers, dropdowns, enum buttons, buttons, empty rows, reorder items, date, time, file and font pickers, keybinds, gamepad binds, single-line and multiline text, progress bars, status badges, and color headers are supported directly. Multi-row expandable sub-items (multi-select option lists and color channel sub-rows) and tables require a standard host list or CRIMSON_PAGE_HOST_CONTROLS.
+
+| Parameter | Meaning |
+| --- | --- |
+| mod_id | Registered mod identifier |
+| tab_key | Tab key owning the registered item (tab content is loaded lazily if needed) |
+| item_key | Setting item key |
+| left, top, right, bottom | Control bounds in virtual 1920 by 1080 coordinates |
+| options | Optional CrimsonControlDrawOptions pointer, or null for defaults |
+
+CrimsonControlDrawOptions fields:
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| struct_size | uint32_t | Caller must set sizeof(CrimsonControlDrawOptions) |
+| flags | uint32_t | Bitmask of CrimsonControlDrawFlags |
+| label_ratio | float | Optional ratio of left title width to total rectangle width (0 uses host default) |
+
+CrimsonControlDrawFlags values:
+
+| Flag | Value | Meaning |
+| --- | --- | --- |
+| CRIMSON_CONTROL_DRAW_DEFAULT | 0 | Draw native row plate, title, and right-side control |
+| CRIMSON_CONTROL_DRAW_NO_BACKGROUND | 1 | Omit the row background plate (for mod-drawn cards) |
+| CRIMSON_CONTROL_DRAW_CONTROL_ONLY | 2 | Omit left title and expand or center the control body inside the rectangle |
+| CRIMSON_CONTROL_DRAW_VISUAL_ONLY | 4 | Draw appearance only without registering hit bounds or capturing input |
+
+draw_control returns a bitmask of CrimsonControlDrawState flags:
+
+| Flag | Meaning |
+| --- | --- |
+| CRIMSON_CONTROL_STATE_HOVERED | Pointer is inside the control rectangle |
+| CRIMSON_CONTROL_STATE_FOCUSED | Control holds shared host focus |
+| CRIMSON_CONTROL_STATE_CHANGED | Value changed since the previous draw |
+| CRIMSON_CONTROL_STATE_ACTIVATED | Control was activated |
+| CRIMSON_CONTROL_STATE_POPUP_OPEN | An associated popup, editor, or capture is open |
+| CRIMSON_CONTROL_STATE_EXIT_UP | Focused control did not consume Up navigation |
+| CRIMSON_CONTROL_STATE_EXIT_DOWN | Focused control did not consume Down navigation |
+| CRIMSON_CONTROL_STATE_EXIT_LEFT | Focused control did not consume Left navigation |
+| CRIMSON_CONTROL_STATE_EXIT_RIGHT | Focused control did not consume Right navigation |
+
+CrimsonThemePalette fields filled by get_theme_palette (set struct_size to sizeof(CrimsonThemePalette) before calling):
+
+| Field | Meaning |
+| --- | --- |
+| white, gold, yellow | Primary text, focused accent, and title accent colors |
+| text_dim, disabled | Secondary description text and disabled control color |
+| panel_bg, row_hover | Native translucent panel background and hover wash tint |
+| gauge_fill, gauge_back, gauge_border | Slider track fill, trough background, and border colors |
+| status_ok, status_warning, status_error | Semantic green, warning gold, and error red colors |
+
+Call focus_control to assign shared host focus to an embedded control or pass null for item_key to clear it. While an embedded control is focused or clicked, the host processes control interactions (slider dragging, arrow stepping, toggles, dropdowns, keybind capture, inline or multiline text editing, and file pickers) before passing unconsumed directional exit signals back to the page. Call get_theme_palette to read the active CrimsonThemePalette colors so custom visuals match the native menu.
+
+<!-- sdk-tabs:start -->
+
+#### Latest C++ SDK (Recommended)
+
+```cpp
+void RenderWithControls(crimson::App& app, const CrimsonCustomRenderContext& ctx) {
+    CrimsonThemePalette palette{};
+    app.GetThemePalette(palette);
+
+    const uint32_t state = app.DrawControl(
+        "general", "Intensity",
+        ctx.left + 20.0f, ctx.top + 20.0f, ctx.left + 620.0f, ctx.top + 73.0f);
+    if (state & CRIMSON_CONTROL_STATE_EXIT_DOWN) {
+        app.FocusControl("general", "ApplyAction");
+    }
+}
+```
+
+#### Legacy 1.1.0 C++ SDK
+
+```cpp
+void RenderWithControlsLegacy(const crimson::Mod& mod, const CrimsonCustomRenderContext& ctx) {
+    CrimsonThemePalette palette{};
+    mod.GetThemePalette(palette);
+    const uint32_t state = mod.DrawControl(
+        "general", "Intensity",
+        ctx.left + 20.0f, ctx.top + 20.0f, ctx.left + 620.0f, ctx.top + 73.0f);
+    if (state & CRIMSON_CONTROL_STATE_EXIT_DOWN) {
+        mod.FocusControl("general", "ApplyAction");
+    }
+}
+```
+
+#### C API
+
+```c
+void RenderWithControlsC(const CrimsonModMenuApiV1* api, const CrimsonCustomRenderContext* ctx) {
+    if (!api || !CRIMSON_API_HAS(*api, draw_control)) return;
+    CrimsonThemePalette palette = {0};
+    palette.struct_size = sizeof(palette);
+    if (CRIMSON_API_HAS(*api, get_theme_palette)) api->get_theme_palette(&palette);
+
+    const uint32_t state = api->draw_control(
+        "com.example.preview", "general", "Intensity",
+        ctx->left + 20.0f, ctx->top + 20.0f, ctx->left + 620.0f, ctx->top + 73.0f, NULL);
+    if ((state & CRIMSON_CONTROL_STATE_EXIT_DOWN) && CRIMSON_API_HAS(*api, focus_control)) {
+        api->focus_control("com.example.preview", "general", "ApplyAction");
+    }
+}
+```
+
+<!-- sdk-tabs:end -->

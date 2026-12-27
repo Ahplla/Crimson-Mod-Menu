@@ -2959,9 +2959,9 @@ bool OverlayInput::HandleWin32Message(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             const float mx = static_cast<float>(GET_X_LPARAM(lParam));
             const float my = static_cast<float>(GET_Y_LPARAM(lParam));
             std::lock_guard<std::mutex> lock(m_mutex);
-            // 移动超过 0.5px 才标记 moved，过滤抖动
-            // Mark moved only when displaced more than 0.5px, to filter jitter
-            if (!m_mouseState.valid || std::fabs(mx - m_mouseState.x) > 0.5f || std::fabs(my - m_mouseState.y) > 0.5f) {
+            // 坐标发生变化即标记 moved，避免小幅慢速移动被阈值吞掉
+            // Mark moved whenever coordinates change so slow 1px motion is never dropped
+            if (!m_mouseState.valid || mx != m_mouseState.x || my != m_mouseState.y) {
                 m_mouseState.moved = true;
             }
             m_mouseState.x = mx;
@@ -3067,9 +3067,9 @@ void OverlayInput::UpdateCursorFallback() {
     const float mx = static_cast<float>(pt.x);
     const float my = static_cast<float>(pt.y);
     std::lock_guard<std::mutex> lock(m_mutex);
-    // 位移超过 1px 才更新并标记 moved
-    // Update and mark moved only when displaced more than 1px
-    if (!m_mouseState.valid || std::fabs(mx - m_mouseState.x) > 1.0f || std::fabs(my - m_mouseState.y) > 1.0f) {
+    // 坐标发生变化即更新并标记 moved，避免 1px 慢速移动丢失
+    // Update and mark moved whenever coordinates change so 1px slow motion is not lost
+    if (!m_mouseState.valid || mx != m_mouseState.x || my != m_mouseState.y) {
         m_mouseState.x = mx;
         m_mouseState.y = my;
         m_mouseState.valid = true;
@@ -3344,10 +3344,16 @@ void OverlayInput::ProcessGamepadState(const XINPUT_STATE& state) {
         return;
     }
 
+    const bool ltPressed = (state.Gamepad.bLeftTrigger > 120) && (m_prevLeftTrigger <= 120);
+    const bool rtPressed = (state.Gamepad.bRightTrigger > 120) && (m_prevRightTrigger <= 120);
     {
         std::lock_guard<std::mutex> lock(m_mutex);
         for (unsigned bit = 0; bit < 16 && m_shortcutPressCount < m_shortcutPresses.size(); ++bit)
             if (pressed & (1u << bit)) m_shortcutPresses[m_shortcutPressCount++] = {1u << bit, true};
+        if (ltPressed && m_shortcutPressCount < m_shortcutPresses.size())
+            m_shortcutPresses[m_shortcutPressCount++] = {1u << 16, true};
+        if (rtPressed && m_shortcutPressCount < m_shortcutPresses.size())
+            m_shortcutPresses[m_shortcutPressCount++] = {1u << 17, true};
     }
     if (pressed & XINPUT_GAMEPAD_B)              PushAction(OverlayAction::BackOrClose);
     // [GameHTML] itemquickslotview2.html:125-130 InteractionA2：轮盘的 A 激活控件，Start 单独保存；独立弹窗沿用自己的映射。
@@ -3368,8 +3374,6 @@ void OverlayInput::ProcessGamepadState(const XINPUT_STATE& state) {
     // Aligned with the game's SubMenuMoveLeft2/Right2 (LT/RT), with LB/RB as fallback
     // 扳机上升沿（阈值 120）
     // Trigger rising edge (threshold 120)
-    const bool ltPressed = (state.Gamepad.bLeftTrigger > 120) && (m_prevLeftTrigger <= 120);
-    const bool rtPressed = (state.Gamepad.bRightTrigger > 120) && (m_prevRightTrigger <= 120);
     if (ltPressed) PushAction(radialControls ? OverlayAction::NavLeft : OverlayAction::PrevTab);
     if (rtPressed) PushAction(radialControls ? OverlayAction::NavRight : OverlayAction::NextTab);
     if (pressed & XINPUT_GAMEPAD_LEFT_SHOULDER) PushAction(OverlayAction::PrevTab);

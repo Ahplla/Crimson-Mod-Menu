@@ -119,9 +119,17 @@ constexpr BuiltinL10nRow kBuiltinRows[] = {
     {
         "cmm_ini_tab_settings",
         {
-            "Settings", "设置", "設定", "설정", "設定",
-            "Einstellungen", "Paramètres", "Ajustes", "Ajustes", "Configurações",
-            "Настройки", "Impostazioni", "Ustawienia", "Ayarlar", "الإعدادات"
+            "General", "一般", "一般", "일반", "一般",
+            "Allgemein", "Général", "General", "General", "Geral",
+            "Общие", "Generale", "Ogólne", "Genel", "عام"
+        }
+    },
+    {
+        "cmm_ini_tab_advanced",
+        {
+            "Advanced", "高级", "進階", "고급", "詳細",
+            "Erweitert", "Avancé", "Avanzado", "Avanzado", "Avançado",
+            "Дополнительно", "Avanzate", "Zaawansowane", "Gelişmiş", "متقدم"
         }
     },
     {

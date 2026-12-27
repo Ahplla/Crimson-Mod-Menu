@@ -14,6 +14,7 @@
 #include "../cmm_overlay.h"
 #include "../hook/cmm_dxgi_present_hook.h"
 #include "../../bridge/cmm_i18n.h"
+#include "../../api/cmm_draw_scope.h"
 #include "crimson_mod_menu.hpp"
 #include "crimson_mod_menu_version.h"
 #include "core/cmm_config.h"
@@ -647,11 +648,11 @@ void DrawNativeInputWell(const RenderContext& ctx, const gfx::Rect& rect, bool a
 
 // 渲染文本/数值编辑框：非编辑态显示值文本；编辑态绘制选区高亮、IME 组合串下划线、精确光标与闪烁插入符
 // Renders a text/number edit box: shows the value text when not editing; while editing draws selection highlight, IME composition underline, exact caret and blinking insert cursor
-void RenderEditBox(const RenderContext& ctx, std::size_t index, const DisplayRow& row, bool focused) {
+void RenderEditBox(const RenderContext& ctx, std::size_t index, const DisplayRow& row, bool focused, bool editingOverride = false) {
     // 多行文本在列表中始终显示为单行 "..." 预览，点击/激活后在专属多行弹窗中编辑
     // Multiline text always renders as a single-line "..." preview in the list; activating opens the multiline editor modal
     const bool editing = ctx.model->isEditingText && !ctx.model->multilineModal.active &&
-                         !ctx.model->search.editing && (ctx.model->editingRowIndex == index);
+                         !ctx.model->search.editing && (editingOverride || ctx.model->editingRowIndex == index);
     const bool multilinePreview = row.is_multiline_text;
 
     // [GameCSS] templatecommon.css:2994 .builtin_editbox.modal-message-input-text：透明背景与零边框，按用户要求复用设置行底板。
@@ -725,7 +726,9 @@ void RenderEditBox(const RenderContext& ctx, std::size_t index, const DisplayRow
 
 // 渲染单个设置行：分节标题 / 长文本说明块 / 普通控件行（开关、数值、滑条、下拉、按钮、键位、颜色等）
 // Renders a single setting row: section header / long-text block / regular control row (toggle, number, slider, dropdown, button, keybind, color, ...)
-void RenderSettingRow(const RenderContext& ctx, std::size_t index, const DisplayRow& row) {
+void RenderSettingRowCore(const RenderContext& ctx, std::size_t index, const DisplayRow& row,
+                          bool embedded = false, bool embeddedFocused = false, bool embeddedHovered = false,
+                          std::uint32_t drawFlags = 0, bool embeddedEditing = false, bool embeddedCapturing = false) {
     auto& assets = OverlayAssets::Instance();
 
     // 分组标题行（对齐 settingsview.css:84-88 .setting-subcategory-item-wrap：左上角细雅 L 形装饰线 + 标题；可折叠分组支持聚焦与折叠箭头）
@@ -861,13 +864,13 @@ void RenderSettingRow(const RenderContext& ctx, std::size_t index, const Display
         return;
     }
 
-    const bool focused = (index == ctx.model->selectedRowIndex);
-    const bool hovered = PointInRect(ctx.mouseX, ctx.mouseY, row.bounds);
-    RenderRowBackground(ctx, row, focused, hovered);
+    const bool focused = embedded ? embeddedFocused : (index == ctx.model->selectedRowIndex);
+    const bool hovered = embedded ? embeddedHovered : PointInRect(ctx.mouseX, ctx.mouseY, row.bounds);
+    if (!embedded || (drawFlags & CRIMSON_CONTROL_DRAW_NO_BACKGROUND) == 0u) {
+        RenderRowBackground(ctx, row, focused, hovered);
+    }
 
-
-
-    if (row.is_modified && ctx.theme->Gold()) {
+    if (row.is_modified && ctx.theme->Gold() && (!embedded || (drawFlags & CRIMSON_CONTROL_DRAW_CONTROL_ONLY) == 0u)) {
         const float cy = (row.bounds.top + row.bounds.bottom) * 0.5f;
         ctx.dc->FillEllipse(gfx::MakeEllipse(gfx::MakePoint(row.bounds.left + 12.0f, cy), 3.0f, 3.0f), ctx.theme->Gold());
     }
@@ -876,28 +879,31 @@ void RenderSettingRow(const RenderContext& ctx, std::size_t index, const Display
     // [GameHTML] selection.thtml:22,49,70,97,101 (#ButtonItemName / #SliderItemName / #EnumSliderBar -> font-text-minor-white) — item name uses minor white font
     // [GameCSS] settingsview.css:36-45：聚焦态仅外框(#f9d598)、暖金底纹(#eed6a6)与左右箭头(#f9d598)变金，标题与选项值保持 #f6f0f0 白色
     // [GameCSS] settingsview.css:36-45: when focused only the outer frame (#f9d598), warm-gold wash (#eed6a6) and left/right arrows (#f9d598) turn gold; title and value stay #f6f0f0 white
+    const bool actionRow = row.kind == RowKind::Button && (row.item.presentation & CRIMSON_PRESENTATION_ACTION_ROW);
+    const bool controlOnly = embedded && ((drawFlags & CRIMSON_CONTROL_DRAW_CONTROL_ONLY) != 0u);
     const std::wstring title = Utf8ToWide(row.title_utf8);
     // [GameCSS] settingsview.css:60,64：独立操作行铺满可用宽度，保留原生行背景与文字边距。
     // [GameCSS] settingsview.css:60,64: standalone action rows use the available width with native row backgrounds and text insets.
-    const bool actionRow = row.kind == RowKind::Button && (row.item.presentation & CRIMSON_PRESENTATION_ACTION_ROW);
     const bool below = (row.item.presentation & CRIMSON_PRESENTATION_DESCRIPTION_BELOW) != 0;
     const float titleRight = actionRow ? row.bounds.right - 15.0f : row.controlBounds.left - 16.0f;
-    const bool hasIcon = row.HasLeadingIcon();
-    if (hasIcon) {
-        const auto sprite = RowFunctionSprite(row.item.icon->function);
-        if (sprite != SpriteId::None) DrawLeadingIcon(ctx, row.bounds, sprite);
-        else DrawLeadingIcon(ctx, row.bounds, SpriteId::None, AcquireRowIconBitmap(ctx, row), row.item.icon.get());
-    }
+    const bool hasIcon = !controlOnly && row.HasLeadingIcon();
     const gfx::Rect titleRect = gfx::MakeRect(row.bounds.left + row.TitleTextInset(), row.bounds.top + (below ? 10.0f : 0.0f),
         titleRight, below ? row.bounds.top + 10.0f + row.presentation_title_height : row.bounds.bottom);
-    // [GameCSS] cdcommon_font.css:26 .font-text-minor-white：进度条与状态标题使用正常白色，只读属性仍由输入逻辑处理。
-    // [GameCSS] cdcommon_font.css:26 .font-text-minor-white: progress and status titles retain normal white; input handling still enforces read-only state.
-    gfx::Brush* tfg = UsesDisabledAppearance(row) || row.mod_disabled
-                          ? static_cast<gfx::Brush*>(ctx.theme->Disabled())
-                          : static_cast<gfx::Brush*>(ctx.theme->White());
-    ctx.theme->DrawTextShadowed(ctx.dc, title, (row.item.presentation || hasIcon) ? ctx.theme->FormatTable() : ctx.theme->FormatItem(), titleRect, tfg);
-    if (below) ctx.theme->DrawTextShadowed(ctx.dc, Utf8ToWide(row.desc_utf8), ctx.theme->FormatDescBody(),
-        {titleRect.left, titleRect.bottom, titleRight, row.bounds.bottom - 10.0f}, ctx.theme->TextDim());
+    if (!controlOnly) {
+        if (hasIcon) {
+            const auto sprite = RowFunctionSprite(row.item.icon->function);
+            if (sprite != SpriteId::None) DrawLeadingIcon(ctx, row.bounds, sprite);
+            else DrawLeadingIcon(ctx, row.bounds, SpriteId::None, AcquireRowIconBitmap(ctx, row), row.item.icon.get());
+        }
+        // [GameCSS] cdcommon_font.css:26 .font-text-minor-white：进度条与状态标题使用正常白色，只读属性仍由输入逻辑处理。
+        // [GameCSS] cdcommon_font.css:26 .font-text-minor-white: progress and status titles retain normal white; input handling still enforces read-only state.
+        gfx::Brush* tfg = UsesDisabledAppearance(row) || row.mod_disabled
+                              ? static_cast<gfx::Brush*>(ctx.theme->Disabled())
+                              : static_cast<gfx::Brush*>(ctx.theme->White());
+        ctx.theme->DrawTextShadowed(ctx.dc, title, (row.item.presentation || hasIcon) ? ctx.theme->FormatTable() : ctx.theme->FormatItem(), titleRect, tfg);
+        if (below) ctx.theme->DrawTextShadowed(ctx.dc, Utf8ToWide(row.desc_utf8), ctx.theme->FormatDescBody(),
+            {titleRect.left, titleRect.bottom, titleRight, row.bounds.bottom - 10.0f}, ctx.theme->TextDim());
+    }
     if (actionRow) return;
 
     auto pickValueBrush = [&](bool isReadOnly) -> gfx::Brush* {
@@ -1007,7 +1013,7 @@ void RenderSettingRow(const RenderContext& ctx, std::size_t index, const Display
         }
 
         case RowKind::Number: {
-            const bool editing = ctx.model->isEditingText && (ctx.model->editingRowIndex == index);
+            const bool editing = embedded ? embeddedEditing : (ctx.model->isEditingText && (ctx.model->editingRowIndex == index));
             if (editing) {
                 RenderEditBox(ctx, index, row, focused);
                 break;
@@ -1186,8 +1192,9 @@ void RenderSettingRow(const RenderContext& ctx, std::size_t index, const Display
             // [GameCSS] settingsview.css:64-67 与虚拟键盘按键一致：独立按钮复用原生水墨底纹、悬停斜纹与金色聚焦框，键盘/手柄聚焦和鼠标悬停均可激活。
             // [GameCSS] settingsview.css:64-67 matching virtual-keyboard keys: button plate reuses native ink background, hover diagonal sweep and gold focus border on focus or hover.
             const float cy = (row.bounds.top + row.bounds.bottom) * 0.5f;
-            const gfx::Rect btnRect = gfx::MakeRect(row.controlBounds.left + 64.0f, cy - 22.0f,
-                                                    row.controlBounds.right - 64.0f, cy + 22.0f);
+            const float btnPad = std::min(64.0f, std::max(8.0f, (row.controlBounds.right - row.controlBounds.left) * 0.16f));
+            const gfx::Rect btnRect = gfx::MakeRect(row.controlBounds.left + btnPad, cy - 22.0f,
+                                                    row.controlBounds.right - btnPad, cy + 22.0f);
             DisplayRow btnRow{};
             btnRow.bounds = btnRect;
             btnRow.item.read_only = row.item.read_only;
@@ -1223,7 +1230,7 @@ void RenderSettingRow(const RenderContext& ctx, std::size_t index, const Display
 
         case RowKind::Keybind:
         case RowKind::GamepadBind: {
-            const bool capturing = (ctx.model->capturingRowIndex == index);
+            const bool capturing = embedded ? embeddedCapturing : (ctx.model->capturingRowIndex == index);
             DrawKeybindIcons(ctx, capturing ? std::string() : row.item.current_value.str_val, row.controlBounds, capturing,
                              row.item.control_type == CRIMSON_CONTROL_GAMEPAD_BIND);
             break;
@@ -1258,7 +1265,7 @@ void RenderSettingRow(const RenderContext& ctx, std::size_t index, const Display
 
         case RowKind::Text:
         case RowKind::ColorHex:
-            RenderEditBox(ctx, index, row, focused);
+            RenderEditBox(ctx, index, row, focused, embedded && embeddedEditing);
             break;
 
         case RowKind::MultiSelectHeader: {
@@ -1456,10 +1463,19 @@ void RenderSettingRow(const RenderContext& ctx, std::size_t index, const Display
     }
 }
 
+void RenderSettingRow(const RenderContext& ctx, std::size_t index, const DisplayRow& row) {
+    RenderSettingRowCore(ctx, index, row);
+}
+
 } // namespace 匿名命名空间结束
 // end of anonymous namespace
 
 namespace Widgets {
+void RenderEmbeddedRow(const RenderContext& ctx, const DisplayRow& row, bool focused, bool hovered,
+                       std::uint32_t drawFlags, bool isEditing, bool isCapturing) {
+    RenderSettingRowCore(ctx, SIZE_MAX, row, true, focused, hovered, drawFlags, isEditing, isCapturing);
+}
+
 void RenderSelectionDots(const RenderContext& ctx, float centerX, float dotY, std::size_t count, int activeIndex) {
     DrawPaginationDots(ctx, centerX, dotY, count, activeIndex);
 }
@@ -1883,8 +1899,13 @@ bool UpdateKeyguideHold(KeyguideButton& key, HoldGesture& hold, const KeyguideIn
 
 float MeasureKeyguideButton(const UiTheme& theme, const KeyguideButton& kg) {
     const auto icon = Layout::ComputeBottomKeyguideIconMetrics(kg.iconAtlas == AtlasId::Keyguide01, kg.iconSrc);
-    return icon.width + 2*icon.margin + theme.MeasureTextWidth(kg.label, theme.FormatKeyguide(), 400) +
-        2*Layout::kKeyguideLabelMargin + Layout::kKeyguideGroupRightMargin;
+    float iconsWidth = icon.width + 2 * icon.margin;
+    for (const auto& extra : kg.extraIcons) {
+        const auto m = Layout::ComputeBottomKeyguideIconMetrics(extra.atlas == AtlasId::Keyguide01, extra.src);
+        iconsWidth += m.width + 2 * m.margin;
+    }
+    return iconsWidth + theme.MeasureTextWidth(kg.label, theme.FormatKeyguide(), 400) +
+        2 * Layout::kKeyguideLabelMargin + Layout::kKeyguideGroupRightMargin;
 }
 
 // [GameCSS] templatecommon.css:2971-2977 .modal-message-keyguide-section：按内容宽度在操作区居中。
@@ -1990,12 +2011,23 @@ void RenderKeyguideButton(const RenderContext& ctx, const KeyguideButton& kg, bo
     // [GameCSS] cdcommon.css:303,369,371：使用明确的 40×40 或 50×30 目标盒，不按图集比例重算或提前取整。
     // [GameCSS] cdcommon.css:303,369,371: draw the explicit 40x40 or 50x30 target box without recomputing the atlas aspect ratio or rounding before scaling.
     OverlayAssets::Instance().DrawKeyIconRegion(ctx.dc, kg.iconAtlas, kg.iconSrc, iconRect, 1.0f);
+    float iconsRight = iconRect.right + icon.margin;
+    if (!kg.iconOnRight) {
+        for (const auto& extra : kg.extraIcons) {
+            const auto em = Layout::ComputeBottomKeyguideIconMetrics(extra.atlas == AtlasId::Keyguide01, extra.src);
+            const float exLeft = iconsRight + em.margin;
+            const gfx::Rect exRect = gfx::MakeRect(exLeft, cy - em.height * 0.5f,
+                                                   exLeft + em.width, cy + em.height * 0.5f);
+            OverlayAssets::Instance().DrawKeyIconRegion(ctx.dc, extra.atlas, extra.src, exRect, 1.0f);
+            iconsRight = exRect.right + em.margin;
+        }
+    }
     // [GameCSS] templatecommon.css:556 .keyguide-label 左右 margin 各 5px；纵向仍沿用当前文字居中，基线不作猜测。
     // [GameCSS] templatecommon.css:556 .keyguide-label has 5px side margins; retain current vertical text centering without guessing a baseline.
     const gfx::Rect textRect = kg.iconOnRight
         ? gfx::MakeRect(kg.bounds.left + Layout::kKeyguideLabelMargin, kg.bounds.top,
                       iconRect.left - icon.margin - Layout::kKeyguideLabelMargin, kg.bounds.bottom)
-        : gfx::MakeRect(iconRect.right + icon.margin + Layout::kKeyguideLabelMargin, kg.bounds.top,
+        : gfx::MakeRect(iconsRight + Layout::kKeyguideLabelMargin, kg.bounds.top,
                       kg.bounds.right - Layout::kKeyguideGroupRightMargin - Layout::kKeyguideLabelMargin, kg.bounds.bottom);
     // [GameHTML] keyguide.thtml:63；[GameCSS] cdcommon_font.css:19：标签保持 #f6f0f0 和 2px 阴影。
     // [GameHTML] keyguide.thtml:63; [GameCSS] cdcommon_font.css:19: labels retain #f6f0f0 and the 2px shadow.
@@ -2088,6 +2120,39 @@ void RenderCustomPage(const RenderContext& ctx) {
     crCtx.lang_code = ctx.langCode.c_str();
 
     ModRegistry::Instance().RenderCustomPage(crCtx, ctx.dc);
+}
+
+// 渲染设置页签内嵌自绘页面（保留顶部页签栏与底部按键提示）
+// Renders a custom-canvas settings tab (preserving the top tabbar and bottom keyguide bar)
+void RenderCustomTab(const RenderContext& ctx, const RegisteredCustomPageBinding& binding) {
+    if (!binding.callbacks.on_render) return;
+
+    // [GameCSS] settingsview.css:57 #MainMenuDimmed：透明页签按调用方要求省略底板。
+    // [GameCSS] settingsview.css:57 #MainMenuDimmed: transparent tabs omit the sheet as requested.
+    if (!(binding.flags & CRIMSON_PAGE_TRANSPARENT)) {
+        OverlayAssets::Instance().DrawSprite(
+            ctx.dc, SpriteId::InkRow_Sheet,
+            gfx::MakeRect(Layout::kListLeft, ctx.viewport.ListTop() - 4.0f,
+                          ctx.viewport.DecoVerX() - 10.0f, ctx.viewport.KeyguideY() - 16.0f),
+            0.95f);
+    }
+
+    CrimsonCustomRenderContext crCtx{};
+    crCtx.d2d1_render_target = nullptr;
+    crCtx.dwrite_factory = nullptr;
+    crCtx.left = Layout::kListLeft + 20.0f;
+    crCtx.top = ctx.viewport.ListTop() + 6.0f;
+    crCtx.right = ctx.viewport.DecoVerX() - 20.0f;
+    crCtx.bottom = ctx.viewport.KeyguideY() - 26.0f;
+    crCtx.mouse_x = ctx.mouseX;
+    crCtx.mouse_y = ctx.mouseY;
+    crCtx.focused = 1;
+    crCtx.hovered = PointInRect(ctx.mouseX, ctx.mouseY, gfx::MakeRect(crCtx.left, crCtx.top, crCtx.right, crCtx.bottom)) ? 1 : 0;
+    crCtx.input_device = (ctx.device == InputDevice::Gamepad ? 1 : 0);
+    crCtx.lang_code = ctx.langCode.c_str();
+
+    cmm::api::DrawScope drawScope(ctx.dc);
+    binding.callbacks.on_render(binding.page_id.c_str(), &crCtx, binding.user_data);
 }
 
 // 绘制游戏原生 ModalMessageView 宽幅横带模态底板（对齐 modalmessage.thtml + templatecommon.css:2849-2968，零逐帧 COM 分配）

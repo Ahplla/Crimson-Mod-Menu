@@ -1137,6 +1137,17 @@ typedef struct CrimsonKeyHint {
     uint32_t gamepad_button;
 } CrimsonKeyHint;
 
+// 多键提示打包宏：在保留同一 ABI 结构的前提下把 2 至 4 个虚拟键码（各占 1 字节）打包进 keyboard_vk，用于“Q & E”或方向键组合提示。
+// Multi-key hint packing macros: pack 2 to 4 virtual-key codes (one byte each) into keyboard_vk without changing the ABI struct, for "Q & E" or arrow-cluster hints.
+#define CRIMSON_KEY_HINT_PACK_VK2(vk1, vk2) \
+    ((uint32_t)(uint8_t)(vk1) | ((uint32_t)(uint8_t)(vk2) << 8))
+#define CRIMSON_KEY_HINT_PACK_VK3(vk1, vk2, vk3) \
+    ((uint32_t)(uint8_t)(vk1) | ((uint32_t)(uint8_t)(vk2) << 8) | ((uint32_t)(uint8_t)(vk3) << 16))
+#define CRIMSON_KEY_HINT_PACK_VK4(vk1, vk2, vk3, vk4) \
+    ((uint32_t)(uint8_t)(vk1) | ((uint32_t)(uint8_t)(vk2) << 8) | ((uint32_t)(uint8_t)(vk3) << 16) | ((uint32_t)(uint8_t)(vk4) << 24))
+#define CRIMSON_KEY_HINT_VK_ARROWS \
+    CRIMSON_KEY_HINT_PACK_VK4(0x26u, 0x28u, 0x25u, 0x27u)
+
 // 最多八项（页签操作是每页四项，这里每个模组只有一份，所以翻倍），label 不超过 256 字节；
 // key 必须唯一，重复的标识或按键会被拒绝。提示条放不下时宿主自动换行，与宿主自己的提示一致。
 // At most eight entries (tab actions cap at four per tab; this is one list per mod, so the cap doubles) with
@@ -2385,6 +2396,90 @@ typedef struct CrimsonOutputColorInfo {
                                 // DXGI_COLOR_SPACE_TYPE; 0xFFFFFFFF (unknown) while the present backend is unbound
 } CrimsonOutputColorInfo;
 
+// 嵌入式控件绘制选项标志（用于 draw_control）
+// Embedded control draw option flags (for draw_control)
+typedef enum CrimsonControlDrawFlags {
+    // 默认外观：绘制原生行底板、标题与右侧控件
+    // Default look: draws the native row plate, title and right-side control
+    CRIMSON_CONTROL_DRAW_DEFAULT       = 0,
+    // 省略行背景底板（适用于模组自绘卡片内部）
+    // Omit the row background plate (useful inside mod-drawn cards)
+    CRIMSON_CONTROL_DRAW_NO_BACKGROUND = 1u << 0,
+    // 仅绘制控件本体（不绘制左侧标题，控件按传入矩形居中或铺满）
+    // Draw only the control body (omits the left title; control centers or fills the passed rect)
+    CRIMSON_CONTROL_DRAW_CONTROL_ONLY  = 1u << 1,
+    // 纯视觉模式：仅绘制外观，不注册命中区、不接管输入
+    // Visual-only mode: draws appearance only without registering hit bounds or capturing input
+    CRIMSON_CONTROL_DRAW_VISUAL_ONLY   = 1u << 2
+} CrimsonControlDrawFlags;
+
+// 嵌入式控件绘制返回状态位掩码（由 draw_control 返回）
+// Embedded control draw return state bitmask (returned by draw_control)
+typedef enum CrimsonControlDrawState {
+    // 鼠标悬停在控件矩形内
+    // Mouse is hovering inside the control rectangle
+    CRIMSON_CONTROL_STATE_HOVERED    = 1u << 0,
+    // 当前持有宿主共享焦点
+    // Currently holds shared host focus
+    CRIMSON_CONTROL_STATE_FOCUSED    = 1u << 1,
+    // 本帧或上次绘制后值发生了变化
+    // Value changed on this frame or since the previous draw
+    CRIMSON_CONTROL_STATE_CHANGED    = 1u << 2,
+    // 控件在本帧被激活（如按钮触发）
+    // Control was activated on this frame (such as button press)
+    CRIMSON_CONTROL_STATE_ACTIVATED  = 1u << 3,
+    // 控件关联的弹窗或录制状态正在打开（如下拉列表、文件浏览器、按键录制、文本编辑）
+    // An associated popup or capture state is open (dropdown, file browser, keybind capture, text edit)
+    CRIMSON_CONTROL_STATE_POPUP_OPEN = 1u << 4,
+    // 聚焦时玩家按下向上导航且控件未消费，提示页面将焦点移向上方元素
+    // Player pressed Up while focused and the control did not consume it, signaling the page to move focus upward
+    CRIMSON_CONTROL_STATE_EXIT_UP    = 1u << 5,
+    // 聚焦时玩家按下向下导航且控件未消费，提示页面将焦点移向下方元素
+    // Player pressed Down while focused and the control did not consume it, signaling the page to move focus downward
+    CRIMSON_CONTROL_STATE_EXIT_DOWN  = 1u << 6,
+    // 聚焦时玩家按下向左导航且控件未消费，提示页面将焦点移向左侧元素
+    // Player pressed Left while focused and the control did not consume it, signaling the page to move focus leftward
+    CRIMSON_CONTROL_STATE_EXIT_LEFT  = 1u << 7,
+    // 聚焦时玩家按下向右导航且控件未消费，提示页面将焦点移向右侧元素
+    // Player pressed Right while focused and the control did not consume it, signaling the page to move focus rightward
+    CRIMSON_CONTROL_STATE_EXIT_RIGHT = 1u << 8
+} CrimsonControlDrawState;
+
+// 嵌入式控件绘制可选参数（传 NULL 使用默认设置）
+// Optional parameters for embedded control drawing (pass NULL for defaults)
+typedef struct CrimsonControlDrawOptions {
+    // 调用方填入 sizeof(CrimsonControlDrawOptions)
+    // Caller sets sizeof(CrimsonControlDrawOptions)
+    uint32_t struct_size;
+    // CrimsonControlDrawFlags 组合标志
+    // Bitmask of CrimsonControlDrawFlags
+    uint32_t flags;
+    // 可选：左侧标题宽度占矩形总宽的比例（0 表示使用宿主默认布局）
+    // Optional: ratio of left title width to total rectangle width (0 uses host default layout)
+    float    label_ratio;
+} CrimsonControlDrawOptions;
+
+// 宿主原生主题调色板（供自绘页面复用原生配色）
+// Host native theme palette (for custom pages to reuse native colors)
+typedef struct CrimsonThemePalette {
+    // 调用方填入 sizeof(CrimsonThemePalette)
+    // Caller sets sizeof(CrimsonThemePalette)
+    uint32_t         struct_size;
+    CrimsonColorRGBA white;
+    CrimsonColorRGBA gold;
+    CrimsonColorRGBA yellow;
+    CrimsonColorRGBA text_dim;
+    CrimsonColorRGBA disabled;
+    CrimsonColorRGBA panel_bg;
+    CrimsonColorRGBA row_hover;
+    CrimsonColorRGBA gauge_fill;
+    CrimsonColorRGBA gauge_back;
+    CrimsonColorRGBA gauge_border;
+    CrimsonColorRGBA status_ok;
+    CrimsonColorRGBA status_warning;
+    CrimsonColorRGBA status_error;
+} CrimsonThemePalette;
+
 typedef struct CrimsonModMenuApiV1 {
     uint32_t api_version;
     uint32_t struct_size;
@@ -2666,6 +2761,23 @@ typedef struct CrimsonModMenuApiV1 {
     // 可在任意线程调用；旧宿主没有该槽位时按 CRIMSON_API_HAS 判定为不可用。
     // Callable from any thread; on older hosts without the slot CRIMSON_API_HAS reports it unavailable.
     uint64_t (*get_frame_counter)(void);
+    // 为指定页签绑定或解除自绘页面（options 为 NULL 恢复普通设置页签）；保留顶部页签栏切换，仅替换内容区。
+    // Bind or unbind a custom canvas for a settings tab (pass NULL options to restore a standard tab); keeps top tabbar switching and replaces the content area.
+    int (*set_tab_custom_page)(const char* mod_id, const char* tab_key, const CrimsonCustomPageOptions* options);
+    // 声明模组从模组列表打开时直接进入第三层完全自绘页面（options 为 NULL 恢复默认两层结构）；Esc 或 B 直接返回模组列表。
+    // Declare that opening the mod from the mod list enters a third-level custom page directly (pass NULL options to restore default two-level view); Esc or B returns to the mod list.
+    int (*set_mod_custom_page)(const char* mod_id, const char* page_id, const CrimsonCustomPageOptions* options);
+    // 在自绘页面或自绘行内按矩形绘制已注册的原生控件并接管交互，返回 CrimsonControlDrawState 位掩码。
+    // Draw a registered native control inside a custom page or custom row rectangle with host-managed input, returning CrimsonControlDrawState flags.
+    uint32_t (*draw_control)(const char* mod_id, const char* tab_key, const char* item_key,
+                             float left, float top, float right, float bottom,
+                             const CrimsonControlDrawOptions* options);
+    // 设置或清除当前第三层/自绘页面中嵌入式控件的共享焦点（item_key 为 NULL 或空串清除焦点）。
+    // Set or clear shared focus on an embedded control in the active custom page or row (pass NULL or empty item_key to clear).
+    int (*focus_control)(const char* mod_id, const char* tab_key, const char* item_key);
+    // 复制宿主当前原生主题调色板到 out_palette（调用方须先填写 struct_size）。
+    // Copy the host's active native theme palette into out_palette (caller must set struct_size first).
+    int (*get_theme_palette)(CrimsonThemePalette* out_palette);
 } CrimsonModMenuApiV1;
 #undef CRIMSON_RETIRED_DRAW
 

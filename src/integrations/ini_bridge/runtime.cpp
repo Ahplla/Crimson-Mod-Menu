@@ -155,9 +155,9 @@ struct Runtime {
     std::mutex modsMutex;
     std::map<std::string, std::unique_ptr<BridgeMod>> mods; // modId -> mod
     MetaSourceCache cache;
-    // 每个 mod 已发布的 tooltip 键，用于清理失效项
-    // Published tooltip keys per mod, used to clear stale entries
-    std::map<std::string, std::vector<std::string>> publishedTooltips;
+    // 每个 mod 已发布的 tooltip 键（tabKey, itemKey），用于清理失效项
+    // Published tooltip keys per mod (tabKey, itemKey), used to clear stale entries
+    std::map<std::string, std::vector<std::pair<std::string, std::string>>> publishedTooltips;
     std::string currentLang;
     int tick = 0;
 };
@@ -261,15 +261,15 @@ void PublishTooltips(Runtime& rt, BridgeMod& mod) {
     auto& published = rt.publishedTooltips[mod.modId];
     // 清理已失效的旧 tooltip
     // Clear stale tooltips
-    for (const auto& key : published) {
+    for (const auto& oldKey : published) {
         const bool stillThere = std::any_of(tooltips.begin(), tooltips.end(),
-            [&](const auto& pair) { return pair.first == key; });
-        if (!stillThere) g_api.set_item_tooltip(mod.modId.c_str(), kTabKey, key.c_str(), nullptr);
+            [&](const BridgeTooltip& tip) { return tip.tabKey == oldKey.first && tip.itemKey == oldKey.second; });
+        if (!stillThere) g_api.set_item_tooltip(mod.modId.c_str(), oldKey.first.c_str(), oldKey.second.c_str(), nullptr);
     }
     published.clear();
-    for (const auto& pair : tooltips) {
-        g_api.set_item_tooltip(mod.modId.c_str(), kTabKey, pair.first.c_str(), pair.second.c_str());
-        published.push_back(pair.first);
+    for (const auto& tip : tooltips) {
+        g_api.set_item_tooltip(mod.modId.c_str(), tip.tabKey.c_str(), tip.itemKey.c_str(), tip.text.c_str());
+        published.emplace_back(tip.tabKey, tip.itemKey);
     }
 }
 
@@ -357,7 +357,7 @@ bool IsDuplicateOfNativeMod(const BridgeMod& mod, const std::string& lang) {
 // 向宿主注册一个已经构建好模型的 INI 模组并发布 tooltip
 // Register a prepared INI mod with the host and publish its tooltips
 bool RegisterWithHost(Runtime& rt, BridgeMod& mod) {
-    if (mod.registered || mod.model.sections.empty()) return false;
+    if (mod.registered || (mod.model.sections.empty() && mod.model.advancedSections.empty())) return false;
     CrimsonModRegistration reg{};
     reg.abi_version = CRIMSON_MOD_SETTINGS_ABI_VERSION;
     reg.struct_size = sizeof(reg);
@@ -403,7 +403,7 @@ void RegisterIniMod(Runtime& rt, const std::wstring& iniPath) {
         mod->url = mod->meta.url;
         BuildModel(*mod);
     }
-    if (mod->model.sections.empty()) return;
+    if (mod->model.sections.empty() && mod->model.advancedSections.empty()) return;
 
     const bool duplicate = IsDuplicateOfNativeMod(*mod, rt.currentLang);
     BridgeMod* raw = mod.get();
@@ -496,9 +496,10 @@ void CheckKnownMods(Runtime& rt) {
             continue;
         }
         if (fileChanged) {
-            // 内容与列表信息都可能变化，刷新页签与模组列表
-            // Content and list info may both change; refresh the tab and the mod list
+            // 内容与列表信息都可能变化，刷新一般/高级页签与模组列表
+            // Content and list info may both change; refresh both General/Advanced tabs and the mod list
             g_api.refresh(mod.modId.c_str(), kTabKey, CRIMSON_REFRESH_TAB);
+            g_api.refresh(mod.modId.c_str(), kAdvancedTabKey, CRIMSON_REFRESH_TAB);
             g_api.refresh(mod.modId.c_str(), nullptr, CRIMSON_REFRESH_MOD);
             PublishTooltips(rt, mod);
         }
@@ -581,6 +582,7 @@ bool TogglePlainTextMode(const std::string& modId) {
     }
     if (refreshed && CRIMSON_API_HAS(g_api, refresh)) {
         g_api.refresh(modId.c_str(), kTabKey, CRIMSON_REFRESH_TAB);
+        g_api.refresh(modId.c_str(), kAdvancedTabKey, CRIMSON_REFRESH_TAB);
     }
     return refreshed;
 }

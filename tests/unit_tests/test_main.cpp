@@ -3303,6 +3303,7 @@ int TestTextLayout();
 int TestGfxSurface();
 int TestPathDraw();
 int TestPublicPageRoute();
+int TestCustomPagesAndControls();
 int TestCrTextRoute();
 int TestApiGfxParity();
 int TestHeadlessRender();
@@ -3558,6 +3559,7 @@ int main(int argc, char** argv) {
     CMM_RUN(RunPreparedTest(TestControlRefinements) != 0);
     CMM_RUN(RunPreparedTest(TestChartControl) != 0);
     CMM_RUN(RunPreparedTest(TestPublicPageRoute) != 0);
+    CMM_RUN(RunPreparedTest(TestCustomPagesAndControls) != 0);
     CMM_RUN(RunPreparedTest(TestCrTextRoute) != 0);
     CMM_RUN(RunPreparedTest(TestDiagnostics) != 0);
     CMM_RUN(TestThreadDump() != 0);

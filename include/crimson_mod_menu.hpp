@@ -2100,8 +2100,13 @@ inline bool LoadApi(CrimsonModMenuApiV1& out, HMODULE host = detail::HostModule(
     CMM_REQUIRE_ADVERTISED(destroy_image);
     CMM_REQUIRE_ADVERTISED(get_output_color_info);
     CMM_REQUIRE_ADVERTISED(get_frame_counter);
+    CMM_REQUIRE_ADVERTISED(set_tab_custom_page);
+    CMM_REQUIRE_ADVERTISED(set_mod_custom_page);
+    CMM_REQUIRE_ADVERTISED(draw_control);
+    CMM_REQUIRE_ADVERTISED(focus_control);
+    CMM_REQUIRE_ADVERTISED(get_theme_palette);
 #undef CMM_REQUIRE_ADVERTISED
-    static_assert(offsetof(CrimsonModMenuApiV1, get_frame_counter) + sizeof(api.get_frame_counter) == sizeof(api),
+    static_assert(offsetof(CrimsonModMenuApiV1, get_theme_palette) + sizeof(api.get_theme_palette) == sizeof(api),
                   "Update LoadApi validation when extending CrimsonModMenuApiV1");
     std::memset(reinterpret_cast<unsigned char*>(&api)+api.struct_size,0,sizeof(api)-api.struct_size);
     out = api;
@@ -2591,6 +2596,35 @@ public:
     bool ClosePage() const { return Api().close_custom_page && Api().close_custom_page(id_.c_str()); }
     bool OpenPage(const char* page, const CrimsonCustomPageOptions& options) const {
         return CRIMSON_API_HAS(Api(), open_custom_page_ex) && Api().open_custom_page_ex(id_.c_str(), page, &options);
+    }
+    // 为指定页签绑定或解除自绘页面（options 为空时恢复普通设置页签）。
+    // Bind or unbind a custom canvas for a settings tab (pass null options to restore a standard tab).
+    bool SetTabCustomPage(const char* tab_key, const CrimsonCustomPageOptions* options) const {
+        return CRIMSON_API_HAS(Api(), set_tab_custom_page) && Api().set_tab_custom_page(id_.c_str(), tab_key, options) != 0;
+    }
+    // 声明从模组列表打开模组时直接进入第三层完全自绘页面（options 为空时恢复默认两层）。
+    // Declare that opening the mod from the mod list enters a third-level custom page directly (pass null options to restore default).
+    bool SetModCustomPage(const char* page_id, const CrimsonCustomPageOptions* options) const {
+        return CRIMSON_API_HAS(Api(), set_mod_custom_page) && Api().set_mod_custom_page(id_.c_str(), page_id, options) != 0;
+    }
+    // 在自绘页面或自绘行内绘制已注册控件并接管输入，返回状态位掩码。
+    // Draw a registered control inside a custom page or custom row with host input, returning state flags.
+    uint32_t DrawControl(const char* tab_key, const char* item_key, float left, float top, float right, float bottom,
+                         const CrimsonControlDrawOptions* options = nullptr) const {
+        return CRIMSON_API_HAS(Api(), draw_control)
+            ? Api().draw_control(id_.c_str(), tab_key, item_key, left, top, right, bottom, options)
+            : 0u;
+    }
+    // 设置或清除当前自绘页面中嵌入式控件的共享焦点。
+    // Set or clear shared focus on an embedded control in the active custom page.
+    bool FocusControl(const char* tab_key, const char* item_key) const {
+        return CRIMSON_API_HAS(Api(), focus_control) && Api().focus_control(id_.c_str(), tab_key, item_key) != 0;
+    }
+    // 复制宿主原生主题调色板。
+    // Copy the host's native theme palette.
+    bool GetThemePalette(CrimsonThemePalette& out_palette) const {
+        out_palette.struct_size = sizeof(out_palette);
+        return CRIMSON_API_HAS(Api(), get_theme_palette) && Api().get_theme_palette(&out_palette) != 0;
     }
     CrimsonDialogHandle ShowInputDialog(const CrimsonInputDialogOptions& options) const {
         return CRIMSON_API_HAS(Api(), show_input_dialog) ? Api().show_input_dialog(id_.c_str(), &options) : 0;
@@ -4283,6 +4317,94 @@ public:
         options.struct_size = sizeof(options);
         options.flags = CRIMSON_PAGE_HOST_CONTROLS;
         return mod_.OpenPage(tab_key, options);
+    }
+    // 为指定页签绑定或解除自绘页面。
+    // Bind or unbind a custom canvas for a settings tab.
+    bool SetTabCustomPage(const char* tab_key,
+                          std::function<void(const CrimsonCustomRenderContext&)> on_render,
+                          std::function<bool(const CrimsonCustomInputEvent&)> on_input = {},
+                          std::function<void()> on_enter = {},
+                          std::function<void()> on_exit = {},
+                          bool transparent = false) {
+        if (!tab_key || !*tab_key) return false;
+        if (!on_render) return mod_.SetTabCustomPage(tab_key, nullptr);
+        auto token = MakeRetainedToken<CustomPageToken>();
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            token->gate = callback_gate_;
+        }
+        if (!token->gate) return false;
+        token->on_render = std::move(on_render);
+        token->on_input = std::move(on_input);
+        token->on_enter = std::move(on_enter);
+        token->on_exit = std::move(on_exit);
+        CustomPageToken* raw = token.get();
+        CrimsonCustomPageOptions opts{};
+        opts.struct_size = sizeof(opts);
+        opts.flags = transparent ? CRIMSON_PAGE_TRANSPARENT : CRIMSON_PAGE_DEFAULT;
+        opts.user_data = raw;
+        opts.callbacks.on_enter = &App::CallbackPageEnter;
+        opts.callbacks.on_render = &App::CallbackPageRender;
+        opts.callbacks.on_input = &App::CallbackPageInput;
+        opts.callbacks.on_exit = &App::CallbackPageExit;
+        if (!mod_.SetTabCustomPage(tab_key, &opts)) return false;
+        std::lock_guard<std::mutex> lock(mutex_);
+        legacy_tokens_.push_back(std::move(token));
+        return true;
+    }
+    // 清除指定页签的自绘页面绑定，恢复为标准设置页签。
+    // Clear a settings tab's custom canvas binding and restore a standard tab.
+    bool ClearTabCustomPage(const char* tab_key) const {
+        return mod_.SetTabCustomPage(tab_key, nullptr);
+    }
+    // 声明从模组列表打开模组时直接进入第三层完全自绘页面。
+    // Declare that opening the mod from the mod list enters a third-level custom page directly.
+    bool SetModCustomPage(const char* page_id,
+                          std::function<void(const CrimsonCustomRenderContext&)> on_render,
+                          std::function<bool(const CrimsonCustomInputEvent&)> on_input = {},
+                          std::function<void()> on_enter = {},
+                          std::function<void()> on_exit = {},
+                          bool transparent = false) {
+        if (!page_id || !*page_id) return false;
+        if (!on_render) return mod_.SetModCustomPage(page_id, nullptr);
+        auto token = MakeRetainedToken<CustomPageToken>();
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            token->gate = callback_gate_;
+        }
+        if (!token->gate) return false;
+        token->on_render = std::move(on_render);
+        token->on_input = std::move(on_input);
+        token->on_enter = std::move(on_enter);
+        token->on_exit = std::move(on_exit);
+        CustomPageToken* raw = token.get();
+        CrimsonCustomPageOptions opts{};
+        opts.struct_size = sizeof(opts);
+        opts.flags = transparent ? CRIMSON_PAGE_TRANSPARENT : CRIMSON_PAGE_DEFAULT;
+        opts.user_data = raw;
+        opts.callbacks.on_enter = &App::CallbackPageEnter;
+        opts.callbacks.on_render = &App::CallbackPageRender;
+        opts.callbacks.on_input = &App::CallbackPageInput;
+        opts.callbacks.on_exit = &App::CallbackPageExit;
+        if (!mod_.SetModCustomPage(page_id, &opts)) return false;
+        std::lock_guard<std::mutex> lock(mutex_);
+        legacy_tokens_.push_back(std::move(token));
+        return true;
+    }
+    // 清除模组入口的第三层自绘页面绑定，恢复默认两层设置页。
+    // Clear the mod entry custom page binding and restore the default two-level settings view.
+    bool ClearModCustomPage() const {
+        return mod_.SetModCustomPage(nullptr, nullptr);
+    }
+    uint32_t DrawControl(const char* tab_key, const char* item_key, float left, float top, float right, float bottom,
+                         const CrimsonControlDrawOptions* options = nullptr) const {
+        return mod_.DrawControl(tab_key, item_key, left, top, right, bottom, options);
+    }
+    bool FocusControl(const char* tab_key, const char* item_key) const {
+        return mod_.FocusControl(tab_key, item_key);
+    }
+    bool GetThemePalette(CrimsonThemePalette& out_palette) const {
+        return mod_.GetThemePalette(out_palette);
     }
 
     bool SetOverlay(std::string layer_id, std::string display_name,

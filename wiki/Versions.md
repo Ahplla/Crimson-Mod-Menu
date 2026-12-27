@@ -138,8 +138,13 @@ The first 384 bytes contain 47 operations, ending with dismiss_toast. Later capa
 | destroy_image | 1080 | 1088 | 135 |
 | get_output_color_info | 1088 | 1096 | 136 |
 | get_frame_counter | 1096 | 1104 | 137 |
+| set_tab_custom_page | 1104 | 1112 | 138 |
+| set_mod_custom_page | 1112 | 1120 | 139 |
+| draw_control | 1120 | 1128 | 140 |
+| focus_control | 1128 | 1136 | 141 |
+| get_theme_palette | 1136 | 1144 | 142 |
 
-The 1032 byte prefix remains valid. Deprecated drawing slots return zero, and the C++ headers forward their deprecated wrappers to the current operations, so a 1.1.0 source still recompiles unchanged. [drawing migration](Overlays.md#compatibility) lists each replacement operation.
+The 1104 byte and 1032 byte prefixes remain valid. Deprecated drawing slots return zero, and the C++ headers forward their deprecated wrappers to the current operations, so a 1.1.0 source still recompiles unchanged. [drawing migration](Overlays.md#compatibility) lists each replacement operation.
 
 The previous 992 byte table remains a valid prefix through report_save_failure, and the 792 byte prefix remains valid through file_import_legacy. Use the returned struct_size and CRIMSON_API_HAS to check each capability before calling it.
 

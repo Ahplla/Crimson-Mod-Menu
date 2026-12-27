@@ -67,6 +67,11 @@ Rows follow the section order below; the # column is the slot position in the ta
 | Custom pages | 16 | get_visible_items | `Mod::GetVisibleItems`, `App::GetVisibleItems` | Read which rows are on screen and where |
 | Custom pages | 53 | open_custom_page_ex | `Mod::OpenPage` with options, `App::OpenControlsPage` | Open a page with flags and a struct size |
 | Custom pages | 127 | open_custom_page_owned | `App::OpenPage` with a retained token | Open a page and let the host hold one user-data reference |
+| Custom pages | 138 | set_tab_custom_page | `Mod::SetTabCustomPage`, `App::SetTabCustomPage` | Bind or clear a custom canvas on a settings tab |
+| Custom pages | 139 | set_mod_custom_page | `Mod::SetModCustomPage`, `App::SetModCustomPage` | Declare a third-level custom page as the mod entry view |
+| Custom pages | 140 | draw_control | `Mod::DrawControl`, `App::DrawControl` | Draw a registered native control inside a custom page or row rectangle |
+| Custom pages | 141 | focus_control | `Mod::FocusControl`, `App::FocusControl` | Assign or clear shared host focus on an embedded control |
+| Custom pages | 142 | get_theme_palette | `Mod::GetThemePalette`, `App::GetThemePalette` | Copy the active native theme palette colors |
 | Overlays and drawing | 18 | draw_text_utf8 | `Client::Text`, `Client::DrawOverlayText` | Retired stub; use submit_draw_commands |
 | Overlays and drawing | 19 | draw_text_wide | `Client::Text`, `Client::DrawOverlayText` | Retired stub; use submit_draw_commands |
 | Overlays and drawing | 22 | set_overlay_layer | `Mod::SetOverlay` on an older host | Retired stub; use set_draw_layer |
@@ -178,7 +183,7 @@ Rows follow the section order below; the # column is the slot position in the ta
 4. [Text editors](#4-text-editors)
    [create_text_editor](#5-create_text_editor) · [destroy_text_editor](#6-destroy_text_editor) · [default_text_editor_style](#7-default_text_editor_style) · [draw_text_editor](#8-draw_text_editor) · [get_text_editor_text](#9-get_text_editor_text) · [set_text_editor_text](#10-set_text_editor_text) · [focus_text_editor](#11-focus_text_editor)
 5. [Custom pages](#5-custom-pages)
-   [open_custom_page](#14-open_custom_page) · [close_custom_page](#15-close_custom_page) · [get_visible_items](#16-get_visible_items) · [open_custom_page_ex](#53-open_custom_page_ex) · [open_custom_page_owned](#127-open_custom_page_owned)
+   [open_custom_page](#14-open_custom_page) · [close_custom_page](#15-close_custom_page) · [get_visible_items](#16-get_visible_items) · [open_custom_page_ex](#53-open_custom_page_ex) · [open_custom_page_owned](#127-open_custom_page_owned) · [set_tab_custom_page](#138-set_tab_custom_page) · [set_mod_custom_page](#139-set_mod_custom_page) · [draw_control](#140-draw_control) · [focus_control](#141-focus_control) · [get_theme_palette](#142-get_theme_palette)
 6. [Overlays and drawing](#6-overlays-and-drawing)
    [draw_text_utf8](#18-draw_text_utf8) · [draw_text_wide](#19-draw_text_wide) · [set_overlay_layer](#22-set_overlay_layer) · [overlay_state](#31-overlay_state) · [get_overlay_backend](#120-get_overlay_backend) · [set_overlay_layer_owned](#128-set_overlay_layer_owned) · [submit_draw_commands](#129-submit_draw_commands) · [draw_editor](#130-draw_editor) · [set_draw_layer](#132-set_draw_layer) · [measure_text](#133-measure_text) · [create_image](#134-create_image) · [destroy_image](#135-destroy_image)
 7. [Charts](#7-charts)
@@ -1620,6 +1625,228 @@ app.OpenPage("owned_page", render_cb, input_cb, enter_cb, exit_cb);
 ```
 
 See also: [Lifetime](Overlays.md#lifetime), [Callback data lifetime](Safety.md#callback-data-lifetime).
+
+### 138. set_tab_custom_page
+
+```c
+int (*set_tab_custom_page)(const char* mod_id, const char* tab_key, const CrimsonCustomPageOptions* options);
+```
+
+C++ wrapper: crimson::Mod::SetTabCustomPage(...), crimson::App::SetTabCustomPage(...), and crimson::App::ClearTabCustomPage(...)
+
+Purpose: Binds a custom canvas to a specific settings tab in the second-level settings view while keeping the top tab bar visible and interactive. Switching to that tab runs on_enter and renders the custom canvas below the tab bar; switching away to another tab, returning to the mod list, or closing the menu runs on_exit.
+
+Parameters: mod_id is the registered mod identifier; tab_key is the target tab key; options is an optional CrimsonCustomPageOptions pointer with struct_size set to sizeof(CrimsonCustomPageOptions) and flags set to CRIMSON_PAGE_DEFAULT or CRIMSON_PAGE_TRANSPARENT. Passing null for options removes the binding and restores the tab to a standard host settings list.
+
+Returns: 1 when accepted, 0 when mod_id or tab_key is invalid, the mod is not registered, struct_size mismatches, or flags contains unsupported bits (such as CRIMSON_PAGE_HOST_CONTROLS).
+
+Ownership: user_data is borrowed for as long as the binding is active and its callbacks may run. Clear the binding with null options or unregister the mod before freeing user_data. Bindings survive refresh and language changes until cleared or unregistered.
+
+Example (C):
+
+```c
+static void OnVisualsTabRender(const char* page_id, const CrimsonCustomRenderContext* ctx, void* user) {
+    (void)page_id;
+    const CrimsonModMenuApiV1* api = (const CrimsonModMenuApiV1*)user;
+    if (api && CRIMSON_API_HAS(*api, draw_control)) {
+        api->draw_control("example_mod", "general", "EnableEffect",
+                          ctx->left + 20.0f, ctx->top + 20.0f, ctx->left + 620.0f, ctx->top + 73.0f, NULL);
+    }
+}
+
+static int BindCustomTab(const CrimsonModMenuApiV1* api) {
+    if (!api || !CRIMSON_API_HAS(*api, set_tab_custom_page)) return 0;
+    CrimsonCustomPageOptions opts = {0};
+    opts.struct_size = sizeof(opts);
+    opts.flags = CRIMSON_PAGE_DEFAULT;
+    opts.callbacks.on_render = OnVisualsTabRender;
+    opts.user_data = (void*)api;
+    return api->set_tab_custom_page("example_mod", "visuals", &opts);
+}
+```
+
+Example (C++):
+
+```cpp
+app.SetTabCustomPage(
+    "visuals",
+    [&app](const CrimsonCustomRenderContext& ctx) {
+        app.DrawControl("general", "EnableEffect", ctx.left + 20.0f, ctx.top + 20.0f, ctx.left + 620.0f, ctx.top + 73.0f);
+    });
+```
+
+See also: [Custom settings tabs and mod entry pages](Pages.md#custom-settings-tabs-and-mod-entry-pages).
+
+### 139. set_mod_custom_page
+
+```c
+int (*set_mod_custom_page)(const char* mod_id, const char* page_id, const CrimsonCustomPageOptions* options);
+```
+
+C++ wrapper: crimson::Mod::SetModCustomPage(...), crimson::App::SetModCustomPage(...), and crimson::App::ClearModCustomPage(...)
+
+Purpose: Declares that opening the mod from the first-level mod list enters a third-level custom page directly instead of opening the second-level tab bar. Pressing Back (Esc or controller B) closes the third-level page and returns straight to the mod list without flashing an intermediate tab view. If the mod is disabled in the mod list, opening it is blocked with the standard enable prompt.
+
+Parameters: mod_id is the registered mod identifier; page_id is the non-empty page identifier passed to on_enter, on_render, on_input, and on_exit (ignored when options is null); options is an optional CrimsonCustomPageOptions pointer with struct_size set to sizeof(CrimsonCustomPageOptions) and flags set to CRIMSON_PAGE_DEFAULT or CRIMSON_PAGE_TRANSPARENT. Passing null for options clears the binding and restores the default two-level settings view.
+
+Returns: 1 when accepted, 0 when mod_id is invalid or unregistered, page_id is empty with non-null options, struct_size mismatches, or flags is unsupported.
+
+Ownership: user_data is borrowed while the binding is active and while the page is open. Clear the binding or unregister the mod before destroying user_data.
+
+Example (C):
+
+```c
+static int BindModEntryPage(const CrimsonModMenuApiV1* api, const CrimsonModCustomPageCallbacks* cb, void* user) {
+    if (!api || !cb || !CRIMSON_API_HAS(*api, set_mod_custom_page)) return 0;
+    CrimsonCustomPageOptions opts = {0};
+    opts.struct_size = sizeof(opts);
+    opts.flags = CRIMSON_PAGE_DEFAULT;
+    opts.callbacks = *cb;
+    opts.user_data = user;
+    return api->set_mod_custom_page("example_mod", "mod_home", &opts);
+}
+```
+
+Example (C++):
+
+```cpp
+app.SetModCustomPage(
+    "mod_home",
+    [&app](const CrimsonCustomRenderContext& ctx) {
+        app.DrawControl("general", "EnableEffect", ctx.left + 20.0f, ctx.top + 20.0f, ctx.left + 620.0f, ctx.top + 73.0f);
+    });
+```
+
+See also: [Custom settings tabs and mod entry pages](Pages.md#custom-settings-tabs-and-mod-entry-pages).
+
+### 140. draw_control
+
+```c
+uint32_t (*draw_control)(const char* mod_id, const char* tab_key, const char* item_key,
+                         float left, float top, float right, float bottom,
+                         const CrimsonControlDrawOptions* options);
+```
+
+C++ wrapper: crimson::Mod::DrawControl(...) and crimson::App::DrawControl(...)
+
+Purpose: Renders any registered single-row setting item inside a custom page, custom tab, or custom row rectangle (in virtual 1920 by 1080 coordinates) using Crimson Mod Menu's native control visuals and input handling. If the target tab has not yet been visited in the menu, its descriptors are loaded lazily on demand. Clicking, dragging sliders, keyboard or controller stepping, keybind capture, inline or multiline text editing, dropdown pickers, file browsers, and confirmation modals are handled by the host and render above the page without being clipped by the control rectangle.
+
+Parameters: mod_id, tab_key, and item_key identify the registered setting item; left, top, right, and bottom define the rectangle in virtual 1920 by 1080 coordinates; options is an optional CrimsonControlDrawOptions pointer (pass null for default row plate, title, and control layout).
+
+Returns: a CrimsonControlDrawState bitmask combining CRIMSON_CONTROL_STATE_HOVERED, CRIMSON_CONTROL_STATE_FOCUSED, CRIMSON_CONTROL_STATE_CHANGED, CRIMSON_CONTROL_STATE_ACTIVATED, CRIMSON_CONTROL_STATE_POPUP_OPEN, and directional exit flags CRIMSON_CONTROL_STATE_EXIT_UP, CRIMSON_CONTROL_STATE_EXIT_DOWN, CRIMSON_CONTROL_STATE_EXIT_LEFT, and CRIMSON_CONTROL_STATE_EXIT_RIGHT. Returns 0 when called outside an active render callback, when the rectangle is degenerate, or when the item cannot be resolved.
+
+Ownership: must be called synchronously on the render thread inside on_render of a custom page, custom tab, or custom row. No pointers are retained after the call returns.
+
+Example (C):
+
+```c
+static void RenderEmbeddedControls(const CrimsonModMenuApiV1* api, const CrimsonCustomRenderContext* ctx) {
+    if (!api || !CRIMSON_API_HAS(*api, draw_control)) return;
+    CrimsonControlDrawOptions opts = {0};
+    opts.struct_size = sizeof(opts);
+    opts.flags = CRIMSON_CONTROL_DRAW_DEFAULT;
+
+    const uint32_t toggleState = api->draw_control(
+        "example_mod", "general", "EnableEffect",
+        ctx->left + 20.0f, ctx->top + 20.0f, ctx->left + 620.0f, ctx->top + 73.0f, &opts);
+    if ((toggleState & CRIMSON_CONTROL_STATE_EXIT_DOWN) && CRIMSON_API_HAS(*api, focus_control)) {
+        api->focus_control("example_mod", "general", "Intensity");
+    }
+
+    const uint32_t sliderState = api->draw_control(
+        "example_mod", "general", "Intensity",
+        ctx->left + 20.0f, ctx->top + 84.0f, ctx->left + 620.0f, ctx->top + 137.0f, &opts);
+    if ((sliderState & CRIMSON_CONTROL_STATE_EXIT_UP) && CRIMSON_API_HAS(*api, focus_control)) {
+        api->focus_control("example_mod", "general", "EnableEffect");
+    }
+}
+```
+
+Example (C++):
+
+```cpp
+const uint32_t state = app.DrawControl(
+    "general", "Intensity",
+    ctx.left + 20.0f, ctx.top + 20.0f, ctx.left + 620.0f, ctx.top + 73.0f);
+if (state & CRIMSON_CONTROL_STATE_CHANGED) {
+    // React immediately or read updated setting state.
+}
+```
+
+See also: [Embedding native controls and theme palette](Pages.md#embedding-native-controls-and-theme-palette).
+
+### 141. focus_control
+
+```c
+int (*focus_control)(const char* mod_id, const char* tab_key, const char* item_key);
+```
+
+C++ wrapper: crimson::Mod::FocusControl(...) and crimson::App::FocusControl(...)
+
+Purpose: Assigns shared host focus to an embedded control so keyboard and controller navigation (Left, Right, Activate) targets that control directly, or clears embedded focus when item_key is null or empty. When the player presses a direction that the focused control does not consume (such as Up or Down on a slider, or Left or Right on a button), the next draw_control call reports the corresponding CRIMSON_CONTROL_STATE_EXIT_* flag so the page can call focus_control on the neighboring control.
+
+Parameters: mod_id, tab_key, and item_key identify the target control; pass null or an empty string for item_key to clear embedded focus.
+
+Returns: 1 when focus was updated or cleared, 0 when the target item cannot be found.
+
+Ownership: value-only state update; no caller pointers are retained.
+
+Example (C):
+
+```c
+static void MoveFocusToApply(const CrimsonModMenuApiV1* api) {
+    if (!api || !CRIMSON_API_HAS(*api, focus_control)) return;
+    api->focus_control("example_mod", "general", "ApplyButton");
+}
+```
+
+Example (C++):
+
+```cpp
+app.FocusControl("general", "ApplyButton");
+```
+
+See also: [Embedding native controls and theme palette](Pages.md#embedding-native-controls-and-theme-palette).
+
+### 142. get_theme_palette
+
+```c
+int (*get_theme_palette)(CrimsonThemePalette* out_palette);
+```
+
+C++ wrapper: crimson::Mod::GetThemePalette(...) and crimson::App::GetThemePalette(...)
+
+Purpose: Copies Crimson Mod Menu's active native theme colors into out_palette so custom-drawn headers, cards, dividers, gauges, and status labels match the native game-settings palette.
+
+Parameters: out_palette must be non-null with out_palette->struct_size initialized to sizeof(CrimsonThemePalette).
+
+Returns: 1 when filled, 0 when out_palette is null or struct_size is smaller than sizeof(CrimsonThemePalette).
+
+Ownership: fills caller-owned storage synchronously; callable from any thread.
+
+Example (C):
+
+```c
+static CrimsonColorRGBA GetAccentGold(const CrimsonModMenuApiV1* api) {
+    CrimsonThemePalette pal = {0};
+    pal.struct_size = sizeof(pal);
+    if (api && CRIMSON_API_HAS(*api, get_theme_palette) && api->get_theme_palette(&pal)) {
+        return pal.gold;
+    }
+    return (CrimsonColorRGBA){249, 213, 152, 255};
+}
+```
+
+Example (C++):
+
+```cpp
+CrimsonThemePalette palette{};
+if (app.GetThemePalette(palette)) {
+    // Use palette.white, palette.gold, palette.panel_bg, palette.status_ok, etc.
+}
+```
+
+See also: [Custom Pages and Rows](Pages.md).
 
 ## 6. Overlays and drawing
 
@@ -5376,7 +5603,7 @@ See also: [get_overlay_frame_info](#85-get_overlay_frame_info) (retired slot thi
 
 | Page | What it adds to this reference |
 | --- | --- |
-| [Reference](Reference.md) | The same 137 members in one flat table with return values |
+| [Reference](Reference.md) | The same 142 members in one flat table with return values |
 | [Versions](Versions.md#compatible-table-prefixes) | Byte offsets, size boundaries and capability checks |
 | [C++ Client and Helpers](Cpp.md) | Every `crimson::` wrapper in one place |
 | [Registration](Registration.md) | Identity, callbacks, ownership handles |

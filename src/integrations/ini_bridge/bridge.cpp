@@ -18,6 +18,7 @@
 namespace cmm::ini_bridge {
 
 const char kTabKey[] = "settings";
+const char kAdvancedTabKey[] = "advanced";
 
 namespace {
 
@@ -271,17 +272,27 @@ std::string ResolveOr(const LocalizedText& text, const std::string& lang, const 
 
 // 找到模型中 itemKey 对应的项
 // Find the model item matching itemKey
-BridgeItem* FindItem(BridgeModel& model, const std::string& itemKey) {
-    for (auto& section : model.sections)
+BridgeItem* FindItemInSections(std::vector<BridgeSection>& sections, const std::string& itemKey) {
+    for (auto& section : sections)
         for (auto& item : section.items)
             if (item.itemKey == itemKey) return &item;
     return nullptr;
 }
-const BridgeItem* FindItem(const BridgeModel& model, const std::string& itemKey) {
-    for (const auto& section : model.sections)
+
+const BridgeItem* FindItemInSections(const std::vector<BridgeSection>& sections, const std::string& itemKey) {
+    for (const auto& section : sections)
         for (const auto& item : section.items)
             if (item.itemKey == itemKey) return &item;
     return nullptr;
+}
+
+BridgeItem* FindItem(BridgeModel& model, const std::string& itemKey) {
+    if (auto* item = FindItemInSections(model.sections, itemKey)) return item;
+    return FindItemInSections(model.advancedSections, itemKey);
+}
+const BridgeItem* FindItem(const BridgeModel& model, const std::string& itemKey) {
+    if (const auto* item = FindItemInSections(model.sections, itemKey)) return item;
+    return FindItemInSections(model.advancedSections, itemKey);
 }
 
 } // namespace
@@ -316,8 +327,8 @@ unsigned long long FileWriteTime(const std::wstring& path) {
 
 void BuildModel(BridgeMod& mod) {
     mod.model.sections.clear();
+    mod.model.advancedSections.clear();
     std::unordered_set<std::string> usedItemKeys;
-    std::unordered_set<std::string> usedSectionKeys;
     std::size_t totalItems = 0;
 
     // 按行号合并键、笔记与小组标题事件
@@ -329,23 +340,42 @@ void BuildModel(BridgeMod& mod) {
     for (std::size_t i = 0; i < mod.analysis.groups.size(); ++i) events.push_back({ mod.analysis.groups[i].lineIndex, 2, i });
     std::stable_sort(events.begin(), events.end(), [](const Event& a, const Event& b) { return a.line < b.line; });
 
-    // 当前 ini 段对应的基础 CMM 分组下标，以及段内小组分组的映射
-    // Base CMM section index for the current ini section, plus the in-section group mapping
-    std::string currentIniSection;
-    int currentSection = -1;
-    std::unordered_map<std::string, int> groupSections;
+    // 一般与高级两个页签各自维护独立的分组游标与去重状态
+    // Maintain independent section cursors and deduplication state for the General and Advanced tabs
+    struct TabBuilder {
+        std::vector<BridgeSection>& sections;
+        std::unordered_set<std::string> usedSectionKeys;
+        std::string currentIniSection;
+        int currentSection = -1;
+        bool hasSection = false;
+        std::unordered_map<std::string, int> groupSections;
 
-    auto ensureIniSection = [&](const std::string& iniSection) -> int {
-        const auto* metaSection = mod.meta.FindSection(iniSection);
-        if (metaSection && metaSection->hidden == TriState::True) return -1;
-        BridgeSection section;
-        section.sectionKey = UniqueKey(SanitizeKey(iniSection, "general"), usedSectionKeys);
-        if (metaSection && !metaSection->label.Empty()) section.title = metaSection->label;
-        else if (!iniSection.empty()) section.title.SetUntagged(FormatEnglishIdentifier(iniSection));
-        // 顶部无名段的标题取本地化 General
-        // The unnamed top section takes the localized General title
-        mod.model.sections.push_back(std::move(section));
-        return static_cast<int>(mod.model.sections.size()) - 1;
+        int EnsureSection(const IniMeta& meta, const std::string& iniSection) {
+            if (hasSection && iniSection == currentIniSection) return currentSection;
+            currentIniSection = iniSection;
+            hasSection = true;
+            groupSections.clear();
+            const auto* metaSection = meta.FindSection(iniSection);
+            if (metaSection && metaSection->hidden == TriState::True) {
+                currentSection = -1;
+                return -1;
+            }
+            BridgeSection section;
+            section.sectionKey = UniqueKey(SanitizeKey(iniSection, "general"), usedSectionKeys);
+            if (metaSection && !metaSection->label.Empty()) section.title = metaSection->label;
+            else if (!iniSection.empty()) section.title.SetUntagged(FormatEnglishIdentifier(iniSection));
+            // 顶部无名段的标题取本地化 General
+            // The unnamed top section takes the localized General title
+            sections.push_back(std::move(section));
+            currentSection = static_cast<int>(sections.size()) - 1;
+            return currentSection;
+        }
+    };
+
+    TabBuilder normalBuilder{ mod.model.sections };
+    TabBuilder advancedBuilder{ mod.model.advancedSections };
+    auto builderFor = [&](bool isAdvanced) -> TabBuilder& {
+        return isAdvanced ? advancedBuilder : normalBuilder;
     };
 
     for (const auto& event : events) {
@@ -354,17 +384,14 @@ void BuildModel(BridgeMod& mod) {
             // 小组标题：段内新分组
             // Group heading: a new in-section group
             const auto& group = mod.analysis.groups[event.index];
-            if (group.section != currentIniSection) {
-                currentIniSection = group.section;
-                currentSection = ensureIniSection(currentIniSection);
-                groupSections.clear();
-            }
-            if (currentSection < 0) continue;
+            const auto* metaSection = mod.meta.FindSection(group.section);
+            TabBuilder& tb = builderFor(metaSection && metaSection->advanced == TriState::True);
+            if (tb.EnsureSection(mod.meta, group.section) < 0) continue;
             BridgeSection section;
-            section.sectionKey = UniqueKey("grp_" + SanitizeKey(group.name, "group"), usedSectionKeys);
+            section.sectionKey = UniqueKey("grp_" + SanitizeKey(group.name, "group"), tb.usedSectionKeys);
             section.title.SetUntagged(FormatEnglishIdentifier(group.name));
-            mod.model.sections.push_back(std::move(section));
-            currentSection = static_cast<int>(mod.model.sections.size()) - 1;
+            tb.sections.push_back(std::move(section));
+            tb.currentSection = static_cast<int>(tb.sections.size()) - 1;
             continue;
         }
         if (event.type == 1) {
@@ -372,34 +399,34 @@ void BuildModel(BridgeMod& mod) {
             // Note row
             const auto& note = mod.analysis.notes[event.index];
             if (!mod.useComments) continue;
-            if (note.section != currentIniSection) {
-                currentIniSection = note.section;
-                currentSection = ensureIniSection(currentIniSection);
-                groupSections.clear();
-            }
-            if (currentSection < 0) continue;
+            const auto* metaSection = mod.meta.FindSection(note.section);
+            TabBuilder& tb = builderFor(metaSection && metaSection->advanced == TriState::True);
+            const int secIdx = tb.EnsureSection(mod.meta, note.section);
+            if (secIdx < 0) continue;
             BridgeItem item;
             item.isNote = true;
             item.itemKey = UniqueKey("note_" + std::to_string(event.line), usedItemKeys);
             item.description = UntaggedLines(note.lines);
             item.readOnly = true;
-            mod.model.sections[static_cast<std::size_t>(currentSection)].items.push_back(std::move(item));
+            tb.sections[static_cast<std::size_t>(secIdx)].items.push_back(std::move(item));
             ++totalItems;
             continue;
         }
         // 键事件
         // Key event
         const auto& keyInfo = mod.analysis.keys[event.index];
-        if (keyInfo.section != currentIniSection) {
-            currentIniSection = keyInfo.section;
-            currentSection = ensureIniSection(currentIniSection);
-            groupSections.clear();
-        }
-        if (currentSection < 0) continue;
         const auto* metaSection = mod.meta.FindSection(keyInfo.section);
         const IniMetaKey* metaKey = metaSection ? metaSection->FindKey(keyInfo.key) : nullptr;
         static const IniMetaKey kEmptyMeta;
         const IniMetaKey& metaRef = metaKey ? *metaKey : kEmptyMeta;
+        // 键级 advanced 优先于段级 advanced；存在高级标记时路由到“高级”选项卡
+        // Key-level advanced overrides section-level advanced; advanced items route to the Advanced tab
+        const bool isAdvanced = metaRef.advanced != TriState::Unset
+            ? (metaRef.advanced == TriState::True)
+            : (metaSection && metaSection->advanced == TriState::True);
+        TabBuilder& tb = builderFor(isAdvanced);
+        const int secIdx = tb.EnsureSection(mod.meta, keyInfo.section);
+        if (secIdx < 0) continue;
 
         BridgeItem item;
         item.iniSection = keyInfo.section;
@@ -428,26 +455,26 @@ void BuildModel(BridgeMod& mod) {
 
         // 元数据 group 字段把键路由到命名小组
         // The metadata group field routes the key into a named group
-        int targetSection = currentSection;
+        int targetSection = secIdx;
         if (!metaRef.group.Empty()) {
             const std::string groupName = metaRef.group.ResolveLine("eng");
-            const auto found = groupSections.find(groupName);
-            if (found != groupSections.end()) {
+            const auto found = tb.groupSections.find(groupName);
+            if (found != tb.groupSections.end()) {
                 targetSection = found->second;
             } else {
                 BridgeSection section;
-                section.sectionKey = UniqueKey("grp_" + SanitizeKey(groupName, "group"), usedSectionKeys);
+                section.sectionKey = UniqueKey("grp_" + SanitizeKey(groupName, "group"), tb.usedSectionKeys);
                 section.title = metaRef.group;
-                mod.model.sections.push_back(std::move(section));
-                targetSection = static_cast<int>(mod.model.sections.size()) - 1;
-                groupSections.emplace(groupName, targetSection);
+                tb.sections.push_back(std::move(section));
+                targetSection = static_cast<int>(tb.sections.size()) - 1;
+                tb.groupSections.emplace(groupName, targetSection);
             }
         }
-        // 设置项键：段名 + 键名保证页签内唯一
-        // Item key: section name plus key name guarantees tab-wide uniqueness
+        // 设置项键：段名 + 键名保证跨页签唯一
+        // Item key: section name plus key name guarantees uniqueness across tabs
         std::string rawKey = keyInfo.section.empty() ? keyInfo.key : keyInfo.section + "." + keyInfo.key;
         item.itemKey = UniqueKey(SanitizeKey(rawKey, "key"), usedItemKeys);
-        mod.model.sections[static_cast<std::size_t>(targetSection)].items.push_back(std::move(item));
+        tb.sections[static_cast<std::size_t>(targetSection)].items.push_back(std::move(item));
         ++totalItems;
     }
 }
@@ -471,15 +498,19 @@ void ApplyPendingEdits(BridgeMod& mod) {
     }
 }
 
-std::vector<std::pair<std::string, std::string>> CollectTooltips(BridgeMod& mod, const std::string& lang) {
+std::vector<BridgeTooltip> CollectTooltips(BridgeMod& mod, const std::string& lang) {
     std::lock_guard lock(mod.mutex);
-    std::vector<std::pair<std::string, std::string>> out;
-    for (const auto& section : mod.model.sections)
-        for (const auto& item : section.items) {
-            if (item.isNote || item.tooltip.Empty()) continue;
-            const std::string text = item.tooltip.ResolveLine(lang);
-            if (!text.empty()) out.emplace_back(item.itemKey, text);
-        }
+    std::vector<BridgeTooltip> out;
+    auto collectFrom = [&](const char* tabKey, const std::vector<BridgeSection>& sections) {
+        for (const auto& section : sections)
+            for (const auto& item : section.items) {
+                if (item.isNote || item.tooltip.Empty()) continue;
+                const std::string text = item.tooltip.ResolveLine(lang);
+                if (!text.empty()) out.push_back({ tabKey, item.itemKey, text });
+            }
+    };
+    collectFrom(kTabKey, mod.model.sections);
+    collectFrom(kAdvancedTabKey, mod.model.advancedSections);
     return out;
 }
 
@@ -658,21 +689,34 @@ int BridgeGetTabs(const char* lang, CrimsonModTabList* out, void* userData) {
     std::lock_guard lock(mod.mutex);
     const std::string language = lang ? lang : "eng";
     t_info.Clear();
-    static thread_local CrimsonModTabDescriptor t_tabs[1];
-    t_tabs[0].key = kTabKey;
-    t_tabs[0].title = t_info.Keep(cmm::I18nManager::Instance().GetTextForLanguage(language, "cmm_ini_tab_settings", "Settings"));
+    static thread_local CrimsonModTabDescriptor t_tabs[2];
+    std::uint32_t count = 0;
+    if (!mod.model.sections.empty() || mod.model.advancedSections.empty()) {
+        t_tabs[count].key = kTabKey;
+        t_tabs[count].title = t_info.Keep(cmm::I18nManager::Instance().GetTextForLanguage(language, "cmm_ini_tab_settings", "General"));
+        ++count;
+    }
+    if (!mod.model.advancedSections.empty()) {
+        t_tabs[count].key = kAdvancedTabKey;
+        t_tabs[count].title = t_info.Keep(cmm::I18nManager::Instance().GetTextForLanguage(language, "cmm_ini_tab_advanced", "Advanced"));
+        ++count;
+    }
     out->tabs = t_tabs;
-    out->tab_count = 1;
+    out->tab_count = count;
     return 1;
 }
 
 int BridgeGetContent(const char* tabKey, const char* lang, CrimsonModTabContent* out, void* userData) {
-    if (!out || !userData || !tabKey || std::strcmp(tabKey, kTabKey) != 0) return 0;
+    if (!out || !userData || !tabKey) return 0;
+    const bool isNormal = std::strcmp(tabKey, kTabKey) == 0;
+    const bool isAdvanced = std::strcmp(tabKey, kAdvancedTabKey) == 0;
+    if (!isNormal && !isAdvanced) return 0;
     auto& mod = *static_cast<BridgeMod*>(userData);
     std::lock_guard lock(mod.mutex);
     const std::string language = lang ? lang : "eng";
     t_content.Clear();
-    for (const auto& section : mod.model.sections) {
+    const auto& sourceSections = isAdvanced ? mod.model.advancedSections : mod.model.sections;
+    for (const auto& section : sourceSections) {
         if (section.items.empty()) continue;
         t_content.itemArrays.push_back({});
         auto& itemArray = t_content.itemArrays.back();
@@ -758,12 +802,16 @@ void BridgeResetDefaults(const char* tabKey, void* userData) {
     if (!userData) return;
     auto& mod = *static_cast<BridgeMod*>(userData);
     std::lock_guard lock(mod.mutex);
-    for (auto& section : mod.model.sections)
-        for (auto& item : section.items) {
-            if (item.isNote || item.readOnly || !item.hasDefault) continue;
-            mod.doc.SetValue(item.iniSection, item.iniKey, item.defaultValue);
-            mod.pendingEdits[item.itemKey] = item.defaultValue;
-        }
+    auto resetSections = [&](std::vector<BridgeSection>& sections) {
+        for (auto& section : sections)
+            for (auto& item : section.items) {
+                if (item.isNote || item.readOnly || !item.hasDefault) continue;
+                mod.doc.SetValue(item.iniSection, item.iniKey, item.defaultValue);
+                mod.pendingEdits[item.itemKey] = item.defaultValue;
+            }
+    };
+    if (!tabKey || std::strcmp(tabKey, kTabKey) == 0) resetSections(mod.model.sections);
+    if (!tabKey || std::strcmp(tabKey, kAdvancedTabKey) == 0) resetSections(mod.model.advancedSections);
 }
 
 } // namespace cmm::ini_bridge

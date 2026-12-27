@@ -1,0 +1,254 @@
+// 文件用途：验证 Mod 自绘入口页、自绘 Tab 页与嵌入式 draw_control/focus_control/get_theme_palette 的兼容与交互行为
+// File purpose: verifies mod-level custom page entry, tab-level custom canvas, and embedded draw_control/focus_control/get_theme_palette behavior
+
+#include "crimson_mod_menu_api.h"
+#include "mod_discovery/cmm_registry.h"
+#include "overlay/ui/cmm_ui_controller.h"
+#include "cmm_headless_render.h"
+#include "test_gfx_record.h"
+
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <vector>
+
+#define CPC_EXPECT(cond)                                                                      \
+    do {                                                                                      \
+        if (!(cond)) {                                                                        \
+            std::fprintf(stderr, "Assertion failed: %s (%s:%d)\n", #cond, __FILE__, __LINE__); \
+            return 1;                                                                         \
+        }                                                                                     \
+    } while (0)
+
+namespace {
+
+const CrimsonModMenuApiV1& TestApi() {
+    static CrimsonModMenuApiV1 api{};
+    if (api.struct_size == 0) {
+        api.struct_size = sizeof(api);
+        CrimsonModMenu_GetApi(CRIMSON_MOD_MENU_API_VERSION_1, &api, sizeof(api));
+    }
+    return api;
+}
+
+struct TestModState {
+    int modPageEnter = 0;
+    int modPageRender = 0;
+    int modPageExit = 0;
+    int tabPageEnter = 0;
+    int tabPageRender = 0;
+    int tabPageExit = 0;
+    uint32_t lastToggleState = 0;
+    uint32_t lastSliderState = 0;
+    bool toggleValue = false;
+    float sliderValue = 0.5f;
+    bool focusMovedDown = false;
+};
+
+int GetInfo(const char*, CrimsonModInfo* out, void*) {
+    out->mod_name = "CustomPageTest";
+    out->mod_description = "Test mod";
+    return 1;
+}
+
+int GetTabs(const char*, CrimsonModTabList* out, void*) {
+    static const CrimsonModTabDescriptor tabs[] = {
+        {"tab_std", "Standard"},
+        {"tab_custom", "CustomTab"}
+    };
+    out->tabs = tabs;
+    out->tab_count = 2;
+    return 1;
+}
+
+int GetTabContent(const char* tab_key, const char*, CrimsonModTabContent* out, void* ud) {
+    auto* st = static_cast<TestModState*>(ud);
+    static CrimsonModSettingItem items[2]{};
+    items[0] = {};
+    items[0].key = "TestToggle";
+    items[0].title = "Test Toggle";
+    items[0].control_type = CRIMSON_CONTROL_TOGGLE;
+    items[0].default_value.type = CRIMSON_VALUE_BOOL;
+    items[0].default_value.bool_val = 0;
+    items[0].current_value.type = CRIMSON_VALUE_BOOL;
+    items[0].current_value.bool_val = st->toggleValue ? 1 : 0;
+
+    items[1] = {};
+    items[1].key = "TestSlider";
+    items[1].title = "Test Slider";
+    items[1].control_type = CRIMSON_CONTROL_SLIDER;
+    items[1].default_value.type = CRIMSON_VALUE_FLOAT;
+    items[1].default_value.float_val = 0.5f;
+    items[1].current_value.type = CRIMSON_VALUE_FLOAT;
+    items[1].current_value.float_val = st->sliderValue;
+    items[1].constraints.min_value = 0.0f;
+    items[1].constraints.max_value = 1.0f;
+    items[1].constraints.step = 0.1f;
+
+    static CrimsonModSection sec{};
+    sec.key = "sec_main";
+    sec.title = "Main";
+    sec.items = items;
+    sec.item_count = (std::strcmp(tab_key, "tab_std") == 0) ? 2u : 0u;
+    out->sections = &sec;
+    out->section_count = (std::strcmp(tab_key, "tab_std") == 0) ? 1u : 0u;
+    return 1;
+}
+
+void OnSettingChanged(const char*, const char* item_key, const CrimsonSettingValue* val, void* ud) {
+    auto* st = static_cast<TestModState*>(ud);
+    if (std::strcmp(item_key, "TestToggle") == 0 && val->type == CRIMSON_VALUE_BOOL) {
+        st->toggleValue = val->bool_val != 0;
+    } else if (std::strcmp(item_key, "TestSlider") == 0 && val->type == CRIMSON_VALUE_FLOAT) {
+        st->sliderValue = val->float_val;
+    }
+}
+
+void OnModPageEnter(const char*, void* ud) { ++static_cast<TestModState*>(ud)->modPageEnter; }
+void OnModPageExit(const char*, void* ud) { ++static_cast<TestModState*>(ud)->modPageExit; }
+void OnModPageRender(const char*, const CrimsonCustomRenderContext* ctx, void* ud) {
+    auto* st = static_cast<TestModState*>(ud);
+    ++st->modPageRender;
+    const auto& api = TestApi();
+    st->lastToggleState = api.draw_control("cpc_mod", "tab_std", "TestToggle",
+                                           ctx->left + 20.0f, ctx->top + 20.0f,
+                                           ctx->left + 620.0f, ctx->top + 73.0f, nullptr);
+    st->lastSliderState = api.draw_control("cpc_mod", "tab_std", "TestSlider",
+                                           ctx->left + 20.0f, ctx->top + 90.0f,
+                                           ctx->left + 620.0f, ctx->top + 143.0f, nullptr);
+    if ((st->lastToggleState & CRIMSON_CONTROL_STATE_EXIT_DOWN) != 0u) {
+        st->focusMovedDown = api.focus_control("cpc_mod", "tab_std", "TestSlider") != 0;
+    }
+}
+
+void OnTabPageEnter(const char*, void* ud) { ++static_cast<TestModState*>(ud)->tabPageEnter; }
+void OnTabPageExit(const char*, void* ud) { ++static_cast<TestModState*>(ud)->tabPageExit; }
+void OnTabPageRender(const char*, const CrimsonCustomRenderContext*, void* ud) {
+    ++static_cast<TestModState*>(ud)->tabPageRender;
+}
+
+} // namespace
+
+int TestCustomPagesAndControls() {
+    const auto& api = TestApi();
+    CPC_EXPECT(CRIMSON_API_HAS(api, set_tab_custom_page));
+    CPC_EXPECT(CRIMSON_API_HAS(api, set_mod_custom_page));
+    CPC_EXPECT(CRIMSON_API_HAS(api, draw_control));
+    CPC_EXPECT(CRIMSON_API_HAS(api, focus_control));
+    CPC_EXPECT(CRIMSON_API_HAS(api, get_theme_palette));
+
+    cmm::ModRegistry::Instance().Clear();
+    TestModState state{};
+
+    CrimsonModRegistration reg{};
+    reg.abi_version = CRIMSON_MOD_SETTINGS_ABI_VERSION;
+    reg.struct_size = sizeof(reg);
+    reg.mod_id = "cpc_mod";
+    reg.fallback_name = "CustomPageTest";
+    reg.mod_version = "1.0.0";
+    reg.mod_author = "Test";
+    reg.user_data = &state;
+    reg.get_mod_info = &GetInfo;
+    reg.get_tabs = &GetTabs;
+    reg.get_tab_content = &GetTabContent;
+    reg.on_setting_changed = &OnSettingChanged;
+    CPC_EXPECT(api.register_mod(&reg) != 0);
+
+    // 预加载页签以便 draw_control 可直接查询注册条目
+    // Preload tabs so draw_control can query registered items
+    cmm::ModRegistry::Instance().EnsureModTabsLoaded(0, "eng");
+
+    // 验证主题调色板导出
+    // Verify theme palette export
+    CrimsonThemePalette pal{};
+    pal.struct_size = sizeof(pal);
+    CPC_EXPECT(api.get_theme_palette(&pal) != 0);
+    CPC_EXPECT(pal.white.a == 255);
+    CPC_EXPECT(pal.gold.r > 200);
+
+    // 1. 绑定 Mod 入口第三层完全自绘页
+    // 1. Bind mod-entry third-level custom page
+    CrimsonCustomPageOptions modOpts{};
+    modOpts.struct_size = sizeof(modOpts);
+    modOpts.flags = CRIMSON_PAGE_DEFAULT;
+    modOpts.user_data = &state;
+    modOpts.callbacks.on_enter = &OnModPageEnter;
+    modOpts.callbacks.on_render = &OnModPageRender;
+    modOpts.callbacks.on_exit = &OnModPageExit;
+    CPC_EXPECT(api.set_mod_custom_page("cpc_mod", "mod_home", &modOpts) != 0);
+
+    cmm::ui::UiController controller;
+    cmm::test::GfxRecord record;
+    record.Attach(1920u, 1080u);
+    CPC_EXPECT(controller.Initialize(&record.surface, nullptr));
+    controller.NotifyOpened();
+
+    // 渲染首帧（模组列表），然后模拟打开该 Mod
+    // Render first frame (mod list), then simulate opening the mod
+    record.Begin();
+    CPC_EXPECT(controller.RenderFrame(&record.surface, 1920.0f, 1080.0f, "eng"));
+    CPC_EXPECT(!controller.IsInDetail());
+    const auto binding = cmm::ModRegistry::Instance().GetModCustomPage("cpc_mod");
+    CPC_EXPECT(binding.has_value());
+    CPC_EXPECT(cmm::ModRegistry::Instance().OpenCustomPageFromBinding("cpc_mod", *binding, false));
+    record.Begin();
+    CPC_EXPECT(controller.RenderFrame(&record.surface, 1920.0f, 1080.0f, "eng"));
+    CPC_EXPECT(state.modPageEnter == 1);
+    CPC_EXPECT(state.modPageRender == 1);
+    CPC_EXPECT(!controller.IsInDetail());
+
+    // 测试 focus_control + draw_control 返回 FOCUSED，且关闭第三层后直接回模组列表
+    // Verify focus_control + draw_control reports FOCUSED, and closing returns directly to mod list
+    {
+        // 在无渲染上下文外调用 focus_control 验证共享焦点设置
+        // Set shared focus via FocusEmbeddedControl and verify on next render
+        CPC_EXPECT(controller.FocusEmbeddedControl("cpc_mod", "tab_std", "TestToggle"));
+        record.Begin();
+        CPC_EXPECT(controller.RenderFrame(&record.surface, 1920.0f, 1080.0f, "eng"));
+        CPC_EXPECT((state.lastToggleState & CRIMSON_CONTROL_STATE_FOCUSED) != 0u);
+    }
+
+    CPC_EXPECT(cmm::ModRegistry::Instance().CloseCustomPage("cpc_mod"));
+    CPC_EXPECT(state.modPageExit == 1);
+    CPC_EXPECT(!controller.IsInDetail());
+
+    // 2. 绑定页签自绘页（第二层 Tabbar 中）
+    // 2. Bind tab-level custom page (inside second-level tabbar)
+    CrimsonCustomPageOptions tabOpts{};
+    tabOpts.struct_size = sizeof(tabOpts);
+    tabOpts.flags = CRIMSON_PAGE_DEFAULT;
+    tabOpts.user_data = &state;
+    tabOpts.callbacks.on_enter = &OnTabPageEnter;
+    tabOpts.callbacks.on_render = &OnTabPageRender;
+    tabOpts.callbacks.on_exit = &OnTabPageExit;
+    CPC_EXPECT(api.set_tab_custom_page("cpc_mod", "tab_custom", &tabOpts) != 0);
+
+    // 清除 Mod 入口自绘页，进入普通第二层并切到 tab_custom
+    // Clear mod-entry custom page, enter normal detail view, and switch to tab_custom
+    CPC_EXPECT(api.set_mod_custom_page("cpc_mod", nullptr, nullptr) != 0);
+    controller.ReturnToModListDirect();
+    record.Begin();
+    CPC_EXPECT(controller.RenderFrame(&record.surface, 1920.0f, 1080.0f, "eng"));
+    // 直接切换到 tab_custom（index 1）
+    // Switch directly to tab_custom (index 1)
+    controller.TestModel().inDetail = true;
+    controller.TestModel().activeModId = "cpc_mod";
+    controller.TestModel().activeModIndex = 0;
+    controller.TestModel().activeTabIndex = 1;
+    record.Begin();
+    CPC_EXPECT(controller.RenderFrame(&record.surface, 1920.0f, 1080.0f, "eng"));
+    CPC_EXPECT(state.tabPageEnter == 1);
+    CPC_EXPECT(state.tabPageRender == 1);
+
+    // 切回 tab_std（index 0），应触发 tab_custom 的 on_exit
+    // Switch back to tab_std (index 0), which must trigger tab_custom's on_exit
+    controller.TestModel().activeTabIndex = 0;
+    record.Begin();
+    CPC_EXPECT(controller.RenderFrame(&record.surface, 1920.0f, 1080.0f, "eng"));
+    CPC_EXPECT(state.tabPageExit == 1);
+
+    controller.Release();
+    api.unregister_mod("cpc_mod");
+    cmm::ModRegistry::Instance().Clear();
+    return 0;
+}

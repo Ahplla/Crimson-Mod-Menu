@@ -1,6 +1,7 @@
 #pragma once
 
 #include "cmm_ui_model.h"
+#include "cmm_ui_controls.h"
 #include "../cmm_menu_toggle.h"
 #include "cmm_ui_theme.h"
 #include "cmm_ui_click_effect.h"
@@ -108,11 +109,20 @@ public:
     // Return the main menu theme so the window thread can measure candidates with the same font.
     static const UiTheme& SharedTheme() noexcept;
     static const UiTheme* SharedThemePtr() noexcept { return &SharedTheme(); }
+    static UiController* ActiveRenderController() noexcept;
 
     // 自绘文本框复用当前帧上下文与全局输入焦点。
     // Custom text fields reuse the current frame context and global input focus.
     std::uint32_t DrawExternalTextEditor(const std::shared_ptr<ExternalTextEditor>& editor, gfx::Surface* dc,
                                          const gfx::Rect& bounds, const CrimsonTextEditorStyle* style);
+    // 自绘页面/自绘行中绘制已注册控件并接管输入，返回 CrimsonControlDrawState 位掩码。
+    // Draw a registered control inside a custom page or row with host input, returning CrimsonControlDrawState flags.
+    std::uint32_t DrawEmbeddedControl(const char* mod_id, const char* tab_key, const char* item_key,
+                                      float left, float top, float right, float bottom,
+                                      const CrimsonControlDrawOptions* options);
+    // 设置或清除自绘页面中嵌入式控件的共享焦点。
+    // Set or clear shared focus on an embedded control inside a custom page.
+    bool FocusEmbeddedControl(const char* mod_id, const char* tab_key, const char* item_key);
 
 #ifdef CMM_UNIT_TESTS
     UiModel& TestModel() noexcept { return m_model; }
@@ -337,6 +347,32 @@ private:
     float m_frameSeconds = 0;
     MenuToggleClock::time_point m_lastOpen = MenuToggleClock::time_point::min();
 
+    // 以下成员位于 m_frameSeconds 之后以保持前缀布局锁不变
+    // Members below follow m_frameSeconds to preserve the prefix layout lock
+    const RenderContext* m_activeRenderContext = nullptr;
+    EmbeddedControlSession m_embeddedControls;
+    bool m_embeddedDraggingSlider = false;
+    bool m_embeddedCapturing = false;
+    bool m_embeddedEditing = false;
+    DisplayRow m_embeddedCaptureRow{};
+    DisplayRow m_embeddedEditRow{};
+    std::string m_embeddedDragModId;
+    std::string m_embeddedDragTabKey;
+    std::string m_embeddedDragItemKey;
+    std::string m_activeCustomTabModId;
+    std::string m_activeCustomTabKey;
+    RegisteredCustomPageBinding m_activeCustomTabBinding{};
+    bool m_activeCustomTabEntered = false;
+
+    std::optional<RegisteredCustomPageBinding> ActiveCustomTabBinding() const;
+    void SyncCustomTabLifecycle(const std::optional<RegisteredCustomPageBinding>& current,
+                                const std::string& modId, const std::string& tabKey);
+    bool ProcessEmbeddedControlInputs(const std::vector<OverlayAction>& actions, const MouseState& mouse,
+                                      const std::string& langCode);
+    void AdjustEmbeddedControlValue(DisplayRow& row, const std::string& tabKey, int direction);
+    void ActivateEmbeddedControl(DisplayRow& row, const std::string& tabKey);
+    void SetEmbeddedSliderFromMouseX(DisplayRow& row, const std::string& tabKey, float virtualMouseX);
+
     // 布局锁（两个配置都会编译）：无守卫前缀的偏移锁定为生产配置。CMM_UNIT_TESTS 数据成员一律置于类尾，
     // 因此带与不带该宏编译时前缀完全一致；任何把守卫成员移回类中、或改动前缀的改动都会让断言失败。
     // Layout lock (compiled in BOTH configurations): the unguarded prefix offsets are locked to the production
@@ -346,10 +382,9 @@ private:
     static void VerifyPrefixLayoutLock() noexcept {
         static_assert(offsetof(UiController, m_selfModule) == 560,
             "UiController prefix layout changed: keep CMM_UNIT_TESTS members at the class end and update this lock deliberately");
-        // FontPreviewState 增加上传重试簿记字段后 UiModel 增大，m_frameSeconds 偏移随之改变；已用探针程序在两种配置下实测确认
-        // FontPreviewState gained upload-retry bookkeeping fields, growing UiModel; the m_frameSeconds offset
-        // shifted accordingly and was verified with a probe program under both configurations
-        static_assert(offsetof(UiController, m_frameSeconds) == 13392,
+        // KeyguideButton 增加 extraIcons 后 UiModel 增大，m_frameSeconds 偏移随之从 13392 移至 13584
+        // KeyguideButton gained extraIcons, growing UiModel and shifting m_frameSeconds from 13392 to 13584
+        static_assert(offsetof(UiController, m_frameSeconds) == 13584,
             "UiController prefix layout changed: keep CMM_UNIT_TESTS members at the class end and update this lock deliberately");
 #ifdef CMM_UNIT_TESTS
         static_assert(offsetof(UiController, m_openHomepageForTests) > offsetof(UiController, m_frameSeconds),

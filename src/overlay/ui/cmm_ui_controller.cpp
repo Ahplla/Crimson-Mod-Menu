@@ -2,6 +2,7 @@
 // CMM 悬浮菜单 UI 控制器实现：输入处理、布局计算与逐帧渲染调度
 // CMM overlay menu UI controller implementation: input handling, layout computation and per-frame render orchestration
 #include "cmm_ui_controller.h"
+#include "cmm_ui_controls.h"
 #include "../cmm_overlay_renderer.h"
 #include "../cmm_ime_candidates.h"
 #include "cmm_ui_widgets.h"
@@ -359,6 +360,11 @@ void UiController::NotifyClosing() {
     EndSliderDrag();
     m_model.isDraggingScrollbar = false;
     m_model.isDraggingTextSel = false;
+    m_embeddedDraggingSlider = false;
+    m_embeddedCapturing = false;
+    m_embeddedEditing = false;
+    m_embeddedControls.ClearAll();
+    SyncCustomTabLifecycle(std::nullopt, {}, {});
 }
 
 // 重建后编辑或录制的目标行已消失时取消该操作，不让旧会话提交到其他行。
@@ -448,6 +454,11 @@ void UiController::ReturnToModListDirect() {
         OverlayInput::Instance().CancelKeybindCapture();
         m_model.capturingRowIndex = SIZE_MAX;
     }
+    m_embeddedDraggingSlider = false;
+    m_embeddedCapturing = false;
+    m_embeddedEditing = false;
+    m_embeddedControls.ClearAll();
+    SyncCustomTabLifecycle(std::nullopt, {}, {});
     m_model.inDetail = false;
     m_model.selectedRowIndex = m_model.savedListIndex;
     m_model.scrollOffset = 0.0f;
@@ -1137,9 +1148,11 @@ void UiController::CommitTextEdit() {
         CommitFileBrowserSelection();
         return;
     }
-    if (m_model.editingRowIndex < m_model.rows.size()) {
-        const auto& row = m_model.rows[m_model.editingRowIndex];
-        const std::string tabKey = (row.tab_index < m_model.tabs.size()) ? m_model.tabs[row.tab_index].tab_key : std::string();
+    if (m_model.editingRowIndex < m_model.rows.size() || m_embeddedEditing) {
+        const DisplayRow& row = m_embeddedEditing ? m_embeddedEditRow : m_model.rows[m_model.editingRowIndex];
+        const std::string tabKey = m_embeddedEditing
+            ? m_embeddedEditRow.tab_key
+            : ((row.tab_index < m_model.tabs.size()) ? m_model.tabs[row.tab_index].tab_key : std::string());
         bool applied = false;
         if (m_model.editingIsHexColor) {
             // 十六进制颜色编辑：解析成功才应用
@@ -1194,7 +1207,13 @@ void UiController::CommitTextEdit() {
                 if (inRange) applied = ModRegistry::Instance().ApplySettingChange(row.mod_id, tabKey, row.item.key, val);
             }
         } else {
-            applied = SetRowText(m_model, row, m_model.Editor().text);
+            OwnedSettingValue val;
+            val.type = CRIMSON_VALUE_STRING;
+            val.str_val = m_model.Editor().text;
+            applied = ModRegistry::Instance().ApplySettingChange(row.mod_id, tabKey, row.item.key, val);
+        }
+        if (applied && m_embeddedEditing) {
+            m_embeddedControls.AddPendingFlag(row.mod_id, tabKey, row.item.key, CRIMSON_CONTROL_STATE_CHANGED);
         }
         if (applied) {
             AutoSaveActiveMod();
@@ -1214,6 +1233,7 @@ void UiController::CommitTextEdit() {
 // 取消文本编辑：清空全部编辑状态（缓冲区、光标、选区、IME）并通知输入层
 // Cancel text editing: clear all edit state (buffer, caret, selection, IME) and notify the input layer
 void UiController::CancelTextEdit() {
+    m_embeddedEditing = false;
     if (m_model.inputDialog) {
         ModRegistry::Instance().CompleteInputDialog(m_model.inputDialog, CRIMSON_DIALOG_NO, {});
         m_model.inputDialog = 0;
@@ -2530,6 +2550,11 @@ void UiController::ActivateRow(DisplayRow& row, bool dispatchCustomInput) {
     if (row.kind == RowKind::ModHeader) {
         if (RejectDisabledMod(row.mod_id)) return;
         m_model.savedListIndex = m_model.selectedRowIndex;
+        if (const auto modPage = ModRegistry::Instance().GetModCustomPage(row.mod_id)) {
+            if (ModRegistry::Instance().OpenCustomPageFromBinding(row.mod_id, *modPage, false)) {
+                return;
+            }
+        }
         m_model.activeModId = row.mod_id;
         m_model.activeModIndex = row.mod_index;
         m_model.activeTabIndex = 0;
@@ -2944,48 +2969,7 @@ void UiController::ComputeLayout(const ViewportMetrics& vp, InputDevice dev, con
         }
 
         row.bounds = full;
-        const float ctrlLeft = full.right - Layout::kControlColW;
-        const float ctrlRight = full.right;
-        row.controlBounds = gfx::MakeRect(ctrlLeft, full.top, ctrlRight, full.bottom);
-
-        const float arrowTop = std::floor(full.top + (h - Layout::kArrowH) * 0.5f);
-        row.leftArrowBounds = gfx::MakeRect(ctrlLeft + Layout::kArrowMargin, arrowTop,
-                                          ctrlLeft + Layout::kArrowMargin + Layout::kArrowW, arrowTop + Layout::kArrowH);
-        row.rightArrowBounds = gfx::MakeRect(ctrlRight - Layout::kArrowMargin - Layout::kArrowW, arrowTop,
-                                           ctrlRight - Layout::kArrowMargin, arrowTop + Layout::kArrowH);
-        if (row.kind == RowKind::Button) {
-            row.inlineBtnBounds = gfx::MakeRect(ctrlRight - 200.0f, full.top + 9.0f,
-                                              ctrlRight - 20.0f, full.bottom - 9.0f);
-        } else {
-            row.inlineBtnBounds = {0, 0, 0, 0};
-        }
-
-        if (row.kind == RowKind::ReorderItem) {
-            // [GameCSS] settingsview.css:39-41 使用原生 24x33 左右箭头布局排序区域，右侧保留开关与分页点点击区
-            // [GameCSS] settingsview.css:39-41 use native 24x33 left/right arrows for ordering, with the toggle area on the right
-            row.upArrowBounds = gfx::MakeRect(ctrlLeft + Layout::kArrowMargin, arrowTop,
-                                            ctrlLeft + Layout::kArrowMargin + Layout::kArrowW, arrowTop + Layout::kArrowH);
-            row.downArrowBounds = gfx::MakeRect(ctrlLeft + 150.0f, arrowTop,
-                                              ctrlLeft + 150.0f + Layout::kArrowW, arrowTop + Layout::kArrowH);
-            row.toggleBounds = gfx::MakeRect(ctrlLeft + 210.0f, full.top + 4.0f,
-                                           ctrlRight - 20.0f, full.bottom - 4.0f);
-        } else {
-            row.upArrowBounds = {0, 0, 0, 0};
-            row.downArrowBounds = {0, 0, 0, 0};
-            row.toggleBounds = {0, 0, 0, 0};
-        }
-
-        if (row.kind == RowKind::Slider || row.kind == RowKind::ColorChannel || row.kind == RowKind::RangeSlider) {
-            constexpr float kTrackHitH = 22.0f;
-            // [GameCSS] selection.css:10,18,44 #ReflectSliderSlideContainer：普通及区间滑块共用 150px 轨道与数值前 10px 间距。
-            // [GameCSS] selection.css:10,18,44 #ReflectSliderSlideContainer: single and range sliders share the 150px track and 10px value gap.
-            const float trackLeft = std::floor(ctrlLeft + 88.0f);
-            const float trackRight = trackLeft + Layout::kGaugeWidth;
-            const float trackTop = full.top + (h - kTrackHitH) * 0.5f;
-            row.sliderTrackBounds = gfx::MakeRect(trackLeft, trackTop, trackRight, trackTop + kTrackHitH);
-        } else {
-            row.sliderTrackBounds = {0, 0, 0, 0};
-        }
+        LayoutRowControlBounds(row);
     }
 
     // 收集屏幕视口内可见设置项快照，供 Mod 通过 CrimsonModMenu_GetVisibleItems 实时查询
@@ -3262,8 +3246,10 @@ void UiController::ComputeLayout(const ViewportMetrics& vp, InputDevice dev, con
         // [GameHTML] inputcustomizingview.html:270,285 Keybind capture state: show standardized Clear and Cancel buttons
         // 手柄绑定录制时手柄按键都会被记录为绑定值，此时显示键盘 Delete 与 Esc，避免误导。
         // During gamepad-bind capture every controller button is recorded as a binding, so display keyboard Delete and Esc to avoid misleading prompts.
-        const bool capturingPadBind = m_model.capturingRowIndex < m_model.rows.size() &&
-            m_model.rows[m_model.capturingRowIndex].kind == RowKind::GamepadBind;
+        const bool capturingPadBind = m_embeddedCapturing
+            ? (m_embeddedCaptureRow.kind == RowKind::GamepadBind)
+            : (m_model.capturingRowIndex < m_model.rows.size() &&
+               m_model.rows[m_model.capturingRowIndex].kind == RowKind::GamepadBind);
         auto makeCaptureKey = [&](unsigned vk, unsigned padBit) {
             if (capturingPadBind) {
                 const KeyIconRect r = KeyIconRectForVK(vk);
@@ -3370,11 +3356,40 @@ void UiController::ComputeLayout(const ViewportMetrics& vp, InputDevice dev, con
         for (const auto& hint : ModRegistry::Instance().GetModKeyHints(page.mod_id)) {
             const auto code = pad ? hint.gamepad_button : hint.keyboard_vk;
             if (!code || ShortcutDefaultAction(code, pad) == OverlayAction::BackOrClose) continue;
-            unsigned bit = 0;
-            if (pad) while (bit < 16 && !(code & (1u << bit))) ++bit;
-            const auto icon = makeKey(hint.keyboard_vk, bit);
-            m_model.keyguides.push_back(
-                {icon.first, icon.second, Utf8ToWide(hint.label), OverlayAction::None, {}});
+            KeyguideButton guide{};
+            guide.label = Utf8ToWide(hint.label);
+            bool hasPrimary = false;
+            if (pad) {
+                // 遍历 0..17 位以完整支持 LT(16) 与 RT(17)，并允许同提示展示多个手柄按键图标
+                // Scan bits 0..17 to cover LT(16) and RT(17) and allow multiple gamepad icons per hint
+                for (unsigned bit = 0; bit < 18; ++bit) {
+                    if (!(code & (1u << bit))) continue;
+                    const auto icon = makeKey(0, bit);
+                    if (!hasPrimary) {
+                        guide.iconAtlas = icon.first;
+                        guide.iconSrc = icon.second;
+                        hasPrimary = true;
+                    } else if (guide.extraIcons.size() < 3) {
+                        guide.extraIcons.push_back({ icon.first, icon.second });
+                    }
+                }
+            } else {
+                // 支持在 keyboard_vk 中按字节打包最多 4 个虚拟键码（如 Q & E 或方向键）
+                // Support up to 4 packed virtual-key codes per byte in keyboard_vk (e.g. Q & E or arrow keys)
+                for (unsigned shift = 0; shift < 32; shift += 8) {
+                    const unsigned vk = (hint.keyboard_vk >> shift) & 0xFFu;
+                    if (!vk) continue;
+                    const auto icon = makeKey(vk, 0);
+                    if (!hasPrimary) {
+                        guide.iconAtlas = icon.first;
+                        guide.iconSrc = icon.second;
+                        hasPrimary = true;
+                    } else if (guide.extraIcons.size() < 3) {
+                        guide.extraIcons.push_back({ icon.first, icon.second });
+                    }
+                }
+            }
+            if (hasPrimary) m_model.keyguides.push_back(std::move(guide));
         }
         const auto kBck = makeKey(VK_ESCAPE, 13);
         m_model.keyguides.push_back({ kBck.first, kBck.second, lblBack, OverlayAction::BackOrClose, {} });
@@ -3544,7 +3559,7 @@ void UiController::ComputeLayout(const ViewportMetrics& vp, InputDevice dev, con
             if (m_model.hostControlsPage && standard == OverlayAction::BackOrClose) continue;
             if (standard != OverlayAction::None) std::erase_if(m_model.keyguides, [&](const auto& guide) { return guide.action == standard; });
             unsigned bit = 0;
-            if (pad) while (bit < 16 && !(code & (1u << bit))) ++bit;
+            if (pad) while (bit < 18 && !(code & (1u << bit))) ++bit;
             const auto icon = makeKey(action.keyboard_vk, bit);
             KeyguideButton guide{icon.first, icon.second, Utf8ToWide(action.label), OverlayAction::None, {}};
             guide.tab_action = action.key;
@@ -3841,19 +3856,28 @@ bool UiController::ProcessInputsCore(const ViewportMetrics& vp, const std::vecto
                         audio::Play(CRIMSON_SOUND_CANCEL);
                         OverlayInput::Instance().CancelKeybindCapture();
                         m_model.capturingRowIndex = SIZE_MAX;
+                        m_embeddedCapturing = false;
                         return true;
                     }
                     if (kg.action == OverlayAction::ResetDefault) {
-                        if (m_model.capturingRowIndex < m_model.rows.size()) {
+                        if (m_embeddedCapturing || m_model.capturingRowIndex < m_model.rows.size()) {
                             // [GameHTML] inputcustomizingview.html:270 #InputCustomizingKeyguideEraseSet 清除绑定。
                             // [GameHTML] inputcustomizingview.html:270 #InputCustomizingKeyguideEraseSet clears bindings.
                             audio::Play(CRIMSON_SOUND_DEFAULT);
-                            const auto& row = m_model.rows[m_model.capturingRowIndex];
-                            SetRowText(m_model, row, "");
+                            const auto& row = m_embeddedCapturing ? m_embeddedCaptureRow : m_model.rows[m_model.capturingRowIndex];
+                            if (m_embeddedCapturing) {
+                                OwnedSettingValue val;
+                                val.type = CRIMSON_VALUE_STRING;
+                                ModRegistry::Instance().ApplySettingChange(row.mod_id, row.tab_key, row.item.key, val);
+                                m_embeddedControls.AddPendingFlag(row.mod_id, row.tab_key, row.item.key, CRIMSON_CONTROL_STATE_CHANGED);
+                            } else {
+                                SetRowText(m_model, row, "");
+                            }
                             AutoSaveActiveMod();
                         }
                         OverlayInput::Instance().CancelKeybindCapture();
                         m_model.capturingRowIndex = SIZE_MAX;
+                        m_embeddedCapturing = false;
                         return true;
                     }
                 }
@@ -3861,8 +3885,8 @@ bool UiController::ProcessInputsCore(const ViewportMetrics& vp, const std::vecto
 
             // 若点击在当前录制项的控制框内，则录制为鼠标左键或右键绑定
             // If clicked within the control bounds of the capturing row, record as mouse Left/Right binding
-            if (m_model.capturingRowIndex < m_model.rows.size()) {
-                const auto& row = m_model.rows[m_model.capturingRowIndex];
+            if (m_embeddedCapturing || m_model.capturingRowIndex < m_model.rows.size()) {
+                const auto& row = m_embeddedCapturing ? m_embeddedCaptureRow : m_model.rows[m_model.capturingRowIndex];
                 if (PointInRect(mouse.x, mouse.y, row.controlBounds)) {
                     unsigned mod = 0;
                     if ((::GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0) mod |= 1;
@@ -3873,10 +3897,20 @@ bool UiController::ProcessInputsCore(const ViewportMetrics& vp, const std::vecto
                     b.modifiers = mod;
                     b.code = mouse.rightClicked ? VK_RBUTTON : VK_LBUTTON;
                     if (!OverlayInput::Instance().AcceptsCapturedBinding(false,b.code)) return true;
-                    SetRowText(m_model, row, crimson::SerializeBinding(b));
+                    const std::string serialized = crimson::SerializeBinding(b);
+                    if (m_embeddedCapturing) {
+                        OwnedSettingValue val;
+                        val.type = CRIMSON_VALUE_STRING;
+                        val.str_val = serialized;
+                        ModRegistry::Instance().ApplySettingChange(row.mod_id, row.tab_key, row.item.key, val);
+                        m_embeddedControls.AddPendingFlag(row.mod_id, row.tab_key, row.item.key, CRIMSON_CONTROL_STATE_CHANGED);
+                    } else {
+                        SetRowText(m_model, row, serialized);
+                    }
                     AutoSaveActiveMod();
                     OverlayInput::Instance().CancelKeybindCapture();
                     m_model.capturingRowIndex = SIZE_MAX;
+                    m_embeddedCapturing = false;
                     return true;
                 }
             }
@@ -3886,6 +3920,7 @@ bool UiController::ProcessInputsCore(const ViewportMetrics& vp, const std::vecto
             if (mouse.leftClicked) {
                 OverlayInput::Instance().CancelKeybindCapture();
                 m_model.capturingRowIndex = SIZE_MAX;
+                m_embeddedCapturing = false;
             }
             return true;
         }
@@ -3897,18 +3932,28 @@ bool UiController::ProcessInputsCore(const ViewportMetrics& vp, const std::vecto
             // [GameHTML] inputcustomizingview.html:270,285: keyboard clear and cancel reuse action-bar feedback.
             if (res.cancelled) audio::Play(CRIMSON_SOUND_CANCEL);
             else if (res.bindingStr.empty()) audio::Play(CRIMSON_SOUND_DEFAULT);
-            if (res.completed && m_model.capturingRowIndex < m_model.rows.size()) {
-                const auto& row = m_model.rows[m_model.capturingRowIndex];
-                SetRowText(m_model, row, res.bindingStr);
+            if (res.completed && (m_embeddedCapturing || m_model.capturingRowIndex < m_model.rows.size())) {
+                const auto& row = m_embeddedCapturing ? m_embeddedCaptureRow : m_model.rows[m_model.capturingRowIndex];
+                if (m_embeddedCapturing) {
+                    OwnedSettingValue val;
+                    val.type = CRIMSON_VALUE_STRING;
+                    val.str_val = res.bindingStr;
+                    ModRegistry::Instance().ApplySettingChange(row.mod_id, row.tab_key, row.item.key, val);
+                    m_embeddedControls.AddPendingFlag(row.mod_id, row.tab_key, row.item.key, CRIMSON_CONTROL_STATE_CHANGED);
+                } else {
+                    SetRowText(m_model, row, res.bindingStr);
+                }
                 AutoSaveActiveMod();
             }
             m_model.capturingRowIndex = SIZE_MAX;
+            m_embeddedCapturing = false;
         } else if (std::find(actions.begin(), actions.end(), OverlayAction::BackOrClose) != actions.end()) {
             // [GameHTML] inputcustomizingview.html:285 兜底消费排队中的返回或关闭动作，确保快速取消或虚拟返回始终能退出录制。
             // [GameHTML] inputcustomizingview.html:285 Consume any queued BackOrClose action as a fallback so a rapid cancel or virtual Back always exits capture.
             audio::Play(CRIMSON_SOUND_CANCEL);
             OverlayInput::Instance().CancelKeybindCapture();
             m_model.capturingRowIndex = SIZE_MAX;
+            m_embeddedCapturing = false;
         }
         return true;
     }
@@ -4164,6 +4209,11 @@ bool UiController::ProcessInputsCore(const ViewportMetrics& vp, const std::vecto
                 ModRegistry::Instance().CloseCustomPage();
                 return false;
             }
+        }
+        if (ProcessEmbeddedControlInputs(actions, mouse, langCode)) {
+            return true;
+        }
+        for (OverlayAction act : actions) {
             CrimsonCustomInputEvent ev{};
             ev.kind = CRIMSON_INPUT_ACTION;
             switch (act) {
@@ -4208,6 +4258,88 @@ bool UiController::ProcessInputsCore(const ViewportMetrics& vp, const std::vecto
                 ev.kind = CRIMSON_INPUT_MOUSE_WHEEL;
                 ev.wheel_delta = mouse.wheelDelta;
                 ModRegistry::Instance().DispatchCustomPageInput(ev);
+            }
+        }
+        return true;
+    }
+
+    if (const auto customTab = ActiveCustomTabBinding()) {
+        const std::string tabKey = m_model.tabs[m_model.activeTabIndex].tab_key;
+        SyncCustomTabLifecycle(customTab, m_model.activeModId, tabKey);
+        for (OverlayAction act : actions) {
+            if (act == OverlayAction::ToggleOpen) return false;
+            if (act == OverlayAction::BackOrClose) {
+                ReturnToModList();
+                return true;
+            }
+            if (act == OverlayAction::PrevTab && m_model.tabs.size() > 1u) {
+                m_model.activeTabIndex = (m_model.activeTabIndex == 0) ? (m_model.tabs.size() - 1) : (m_model.activeTabIndex - 1);
+                m_model.selectedRowIndex = 0;
+                m_model.scrollOffset = m_model.targetScrollOffset = 0.0f;
+                return true;
+            }
+            if (act == OverlayAction::NextTab && m_model.tabs.size() > 1u) {
+                m_model.activeTabIndex = (m_model.activeTabIndex + 1) % m_model.tabs.size();
+                m_model.selectedRowIndex = 0;
+                m_model.scrollOffset = m_model.targetScrollOffset = 0.0f;
+                return true;
+            }
+        }
+        if (mouse.valid && mouse.leftClicked) {
+            for (std::size_t t = 0; t < m_model.tabs.size(); ++t) {
+                if (PointInRect(mouse.x, mouse.y, m_model.tabs[t].bounds)) {
+                    m_model.activeTabIndex = t;
+                    m_model.selectedRowIndex = 0;
+                    m_model.scrollOffset = m_model.targetScrollOffset = 0.0f;
+                    return true;
+                }
+            }
+            for (const auto& kg : m_model.keyguides) {
+                if (kg.action == OverlayAction::BackOrClose && Widgets::HitTestKeyguide(kg, mouse.x, mouse.y)) {
+                    ReturnToModList();
+                    return true;
+                }
+            }
+        }
+        if (ProcessEmbeddedControlInputs(actions, mouse, langCode)) {
+            return true;
+        }
+        if (customTab->callbacks.on_input) {
+            for (OverlayAction act : actions) {
+                CrimsonCustomInputEvent ev{};
+                ev.kind = CRIMSON_INPUT_ACTION;
+                switch (act) {
+                    case OverlayAction::NavUp: ev.action = CRIMSON_NAV_UP; break;
+                    case OverlayAction::NavDown: ev.action = CRIMSON_NAV_DOWN; break;
+                    case OverlayAction::NavLeft: ev.action = CRIMSON_NAV_LEFT; break;
+                    case OverlayAction::NavRight: ev.action = CRIMSON_NAV_RIGHT; break;
+                    case OverlayAction::Activate: ev.action = CRIMSON_NAV_ACTIVATE; break;
+                    case OverlayAction::ResetDefault: ev.action = CRIMSON_NAV_RESET; break;
+                    case OverlayAction::SaveSettings: ev.action = CRIMSON_NAV_SAVE; break;
+                    default: break;
+                }
+                if (ev.action != CRIMSON_NAV_NONE) {
+                    customTab->callbacks.on_input(customTab->page_id.c_str(), &ev, customTab->user_data);
+                }
+            }
+            if (mouse.valid) {
+                CrimsonCustomInputEvent ev{};
+                ev.mouse_x = mouse.x;
+                ev.mouse_y = mouse.y;
+                if (mouse.moved) {
+                    ev.kind = CRIMSON_INPUT_MOUSE_MOVE;
+                    customTab->callbacks.on_input(customTab->page_id.c_str(), &ev, customTab->user_data);
+                }
+                if (mouse.leftClicked) {
+                    ev.kind = CRIMSON_INPUT_MOUSE_DOWN;
+                    ev.mouse_button = 1;
+                    customTab->callbacks.on_input(customTab->page_id.c_str(), &ev, customTab->user_data);
+                }
+                if (std::fabs(mouse.wheelDelta) > 0.01f) {
+                    ev.kind = CRIMSON_INPUT_MOUSE_WHEEL;
+                    ev.wheel_delta = mouse.wheelDelta;
+                    customTab->callbacks.on_input(customTab->page_id.c_str(), &ev, customTab->user_data);
+                }
             }
         }
         return true;
@@ -4559,6 +4691,14 @@ bool UiController::ProcessInputsCore(const ViewportMetrics& vp, const std::vecto
 
 // 渲染一帧：重建模型、计算布局、处理输入、更新动画计时，最后绘制背景/页签栏/列表/详情页/提示栏/光标
 // Render one frame: rebuild the model, compute layout, process input, update animation timers, then draw backdrop/tabbar/list/details/keyguides/cursor
+namespace {
+thread_local UiController* t_activeRenderController = nullptr;
+} // namespace
+
+UiController* UiController::ActiveRenderController() noexcept {
+    return t_activeRenderController;
+}
+
 bool UiController::RenderFrame(gfx::Surface* dc, float screenWidth, float screenHeight,
                                const std::string& currentLanguage) {
     if (!dc || screenWidth <= 0.0f || screenHeight <= 0.0f) return true;
@@ -4970,19 +5110,48 @@ bool UiController::RenderFrame(gfx::Surface* dc, float screenWidth, float screen
     // [GameHTML] keyguide.thtml:49-63: editing footer guides belong to the active editor and retain their own hover and input.
     auto footerContext=ctx;
     footerContext.keyguidesInteractive=footerInteractive;
+    m_embeddedControls.staging_controls.clear();
+    m_activeRenderContext = &baseContext;
+    struct RenderContextGuard {
+        const RenderContext*& slot;
+        UiController*& activeCtrlSlot;
+        UiController* prevCtrl;
+        EmbeddedControlSession& session;
+        ~RenderContextGuard() {
+            slot = nullptr;
+            activeCtrlSlot = prevCtrl;
+            session.active_controls.swap(session.staging_controls);
+            session.staging_controls.clear();
+        }
+    };
+    UiController* prevRenderCtrl = t_activeRenderController;
+    t_activeRenderController = this;
+    RenderContextGuard renderGuard{m_activeRenderContext, t_activeRenderController, prevRenderCtrl, m_embeddedControls};
     if (ModRegistry::Instance().GetActiveCustomPage().UsesCustomCanvas()) {
+        SyncCustomTabLifecycle(std::nullopt, {}, {});
         // 第三层页面处于激活状态：仅渲染自绘页面与底部按键提示
         // Third-level page is active: render custom page and bottom keyguide only
         Widgets::RenderCustomPage(baseContext);
         Widgets::RenderKeyguideBar(footerContext);
     } else if (m_model.fileBrowser.active) {
+        SyncCustomTabLifecycle(std::nullopt, {}, {});
         // 全屏原生风格文件浏览器页面：直接替换设置列表，保持与游戏设置页一致的全屏两栏视觉
         // Full-screen native file browser page: replaces the settings list with matching full-screen two-column layout
         renderWithFade(getModalAlpha(5), [&] { Widgets::RenderFileBrowserModal(baseContext); });
         // [GameHTML] settingsview.html:196 #KeyMapKeyGuide：底栏显示非重复的导航与搜索操作。
         // [GameHTML] settingsview.html:196 #KeyMapKeyGuide: the footer displays navigation and search actions without duplicates.
         Widgets::RenderKeyguideBar(footerContext);
+    } else if (const auto customTab = ActiveCustomTabBinding()) {
+        const std::string tabKey = m_model.tabs[m_model.activeTabIndex].tab_key;
+        SyncCustomTabLifecycle(customTab, m_model.activeModId, tabKey);
+        Widgets::RenderChromeAndTabbar(baseContext);
+        const float tabListAlpha = 0.35f + 0.65f * (1.0f - (1.0f - tabInProgress) * (1.0f - tabInProgress));
+        renderWithFade(tabListAlpha, [&] {
+            Widgets::RenderCustomTab(baseContext, *customTab);
+        });
+        Widgets::RenderKeyguideBar(footerContext);
     } else {
+        SyncCustomTabLifecycle(std::nullopt, {}, {});
         Widgets::RenderChromeAndTabbar(baseContext);
         const float tabListAlpha = 0.35f + 0.65f * (1.0f - (1.0f - tabInProgress) * (1.0f - tabInProgress));
         renderWithFade(tabListAlpha, [&] {
@@ -5185,6 +5354,367 @@ std::uint32_t UiController::DrawExternalTextEditor(const std::shared_ptr<Externa
     return result;
 }
 
-// 文件结束：cmm::ui 命名空间闭合
+std::optional<RegisteredCustomPageBinding> UiController::ActiveCustomTabBinding() const {
+    if (!m_model.inDetail || m_model.activeModId.empty() || m_model.activeTabIndex >= m_model.tabs.size()) {
+        return std::nullopt;
+    }
+    if (ModRegistry::Instance().GetActiveCustomPage().active) {
+        return std::nullopt;
+    }
+    return ModRegistry::Instance().GetTabCustomPage(m_model.activeModId, m_model.tabs[m_model.activeTabIndex].tab_key);
+}
+
+void UiController::SyncCustomTabLifecycle(const std::optional<RegisteredCustomPageBinding>& current,
+                                          const std::string& modId, const std::string& tabKey) {
+    const bool same = current.has_value() && m_activeCustomTabEntered &&
+                      m_activeCustomTabModId == modId && m_activeCustomTabKey == tabKey;
+    if (same) return;
+
+    if (m_activeCustomTabEntered) {
+        if (m_activeCustomTabBinding.callbacks.on_exit) {
+            m_activeCustomTabBinding.callbacks.on_exit(
+                m_activeCustomTabBinding.page_id.c_str(), m_activeCustomTabBinding.user_data);
+        }
+        m_activeCustomTabEntered = false;
+        m_activeCustomTabModId.clear();
+        m_activeCustomTabKey.clear();
+        m_activeCustomTabBinding = {};
+    }
+
+    if (current.has_value()) {
+        m_activeCustomTabModId = modId;
+        m_activeCustomTabKey = tabKey;
+        m_activeCustomTabBinding = *current;
+        m_activeCustomTabEntered = true;
+        if (m_activeCustomTabBinding.callbacks.on_enter) {
+            m_activeCustomTabBinding.callbacks.on_enter(
+                m_activeCustomTabBinding.page_id.c_str(), m_activeCustomTabBinding.user_data);
+        }
+    }
+}
+
+namespace {
+RowKind MapControlTypeToRowKind(CrimsonControlType type) noexcept {
+    switch (type) {
+        case CRIMSON_CONTROL_TOGGLE:         return RowKind::Toggle;
+        case CRIMSON_CONTROL_SLIDER:         return RowKind::Slider;
+        case CRIMSON_CONTROL_DROPDOWN:       return RowKind::Dropdown;
+        case CRIMSON_CONTROL_KEYBIND:        return RowKind::Keybind;
+        case CRIMSON_CONTROL_BUTTON:         return RowKind::Button;
+        case CRIMSON_CONTROL_TEXT:
+        case CRIMSON_CONTROL_MULTILINE_TEXT: return RowKind::Text;
+        case CRIMSON_CONTROL_COLOR:
+        case CRIMSON_CONTROL_COLOR_RGB:      return RowKind::ColorHeader;
+        case CRIMSON_CONTROL_LONG_TEXT:      return RowKind::LongText;
+        case CRIMSON_CONTROL_ENUM_BUTTON:    return RowKind::EnumButton;
+        case CRIMSON_CONTROL_NUMBER:         return RowKind::Number;
+        case CRIMSON_CONTROL_DATE:           return RowKind::Date;
+        case CRIMSON_CONTROL_TIME:           return RowKind::Time;
+        case CRIMSON_CONTROL_GAMEPAD_BIND:   return RowKind::GamepadBind;
+        case CRIMSON_CONTROL_CUSTOM_ROW:     return RowKind::CustomRow;
+        case CRIMSON_CONTROL_EMPTY_ROW:      return RowKind::EmptyRow;
+        case CRIMSON_CONTROL_REORDER_ITEM:   return RowKind::ReorderItem;
+        case CRIMSON_CONTROL_MULTI_SELECT:   return RowKind::MultiSelectHeader;
+        case CRIMSON_CONTROL_RANGE_SLIDER:   return RowKind::RangeSlider;
+        case CRIMSON_CONTROL_PROGRESS_BAR:   return RowKind::ProgressBar;
+        case CRIMSON_CONTROL_STATUS_BADGE:   return RowKind::StatusBadge;
+        case CRIMSON_CONTROL_TABLE:          return RowKind::Table;
+        case CRIMSON_CONTROL_FILE_PATH:
+        case CRIMSON_CONTROL_FONT:           return RowKind::FilePath;
+        default:                             return RowKind::Button;
+    }
+}
+
+DisplayRow BuildEmbeddedDisplayRow(const std::string& modId, const std::string& tabKey, const RegisteredItem& item,
+                                   float left, float top, float right, float bottom,
+                                   std::uint32_t drawFlags, float labelRatio) {
+    DisplayRow row{};
+    row.kind = MapControlTypeToRowKind(item.control_type);
+    row.mod_id = modId;
+    row.tab_key = tabKey;
+    row.item = item;
+    row.title_utf8 = item.title;
+    row.desc_utf8 = item.description;
+    row.is_multiline_text = (item.control_type == CRIMSON_CONTROL_MULTILINE_TEXT);
+    row.order_index = item.order_index;
+    row.order_total = item.order_total;
+    row.bounds = gfx::MakeRect(left, top, right, bottom);
+    row.row_height = std::max(1.0f, bottom - top);
+    LayoutRowControlBounds(row, drawFlags, labelRatio);
+    return row;
+}
+} // namespace
+
+std::uint32_t UiController::DrawEmbeddedControl(const char* mod_id, const char* tab_key, const char* item_key,
+                                                float left, float top, float right, float bottom,
+                                                const CrimsonControlDrawOptions* options) {
+    if (!m_activeRenderContext || !mod_id || !*mod_id || !tab_key || !*tab_key || !item_key || !*item_key) {
+        return 0u;
+    }
+    if (right <= left || bottom <= top) return 0u;
+
+    std::uint32_t drawFlags = CRIMSON_CONTROL_DRAW_DEFAULT;
+    float labelRatio = 0.0f;
+    if (options) {
+        if (options->struct_size < sizeof(uint32_t) * 2u) return 0u;
+        drawFlags = options->flags;
+        if (options->struct_size >= offsetof(CrimsonControlDrawOptions, label_ratio) + sizeof(options->label_ratio)) {
+            labelRatio = options->label_ratio;
+        }
+    }
+
+    RegisteredItem item{};
+    if (!ModRegistry::Instance().FindRegisteredItem(mod_id, tab_key, item_key, item)) {
+        return 0u;
+    }
+
+    DisplayRow row = BuildEmbeddedDisplayRow(mod_id, tab_key, item, left, top, right, bottom, drawFlags, labelRatio);
+    const bool visualOnly = (drawFlags & CRIMSON_CONTROL_DRAW_VISUAL_ONLY) != 0u;
+    const bool hovered = !visualOnly && m_activeRenderContext->mouseValid &&
+                         PointInRect(m_activeRenderContext->mouseX, m_activeRenderContext->mouseY, row.bounds);
+    const bool focused = !visualOnly && m_embeddedControls.IsFocused(mod_id, tab_key, item_key);
+
+    const bool popupOpen = focused && (
+        m_model.isEditingText ||
+        m_model.capturingRowIndex != SIZE_MAX ||
+        m_model.fileBrowser.active ||
+        m_model.confirmModal.active
+    );
+
+    const bool isEditing = focused && m_embeddedEditing && !m_model.multilineModal.active &&
+                           m_embeddedEditRow.mod_id == mod_id && m_embeddedEditRow.tab_key == tab_key &&
+                           m_embeddedEditRow.item.key == item_key;
+    const bool isCapturing = focused && m_embeddedCapturing &&
+                             m_embeddedCaptureRow.mod_id == mod_id && m_embeddedCaptureRow.tab_key == tab_key &&
+                             m_embeddedCaptureRow.item.key == item_key;
+
+    Widgets::RenderEmbeddedRow(*m_activeRenderContext, row, focused, hovered, drawFlags, isEditing, isCapturing);
+
+    if (visualOnly) return 0u;
+
+    m_embeddedControls.staging_controls.push_back({mod_id, tab_key, item_key, std::move(row), drawFlags, labelRatio});
+
+    std::uint32_t state = m_embeddedControls.ConsumePendingFlags(mod_id, tab_key, item_key);
+    if (hovered) state |= CRIMSON_CONTROL_STATE_HOVERED;
+    if (focused) state |= CRIMSON_CONTROL_STATE_FOCUSED;
+    if (popupOpen) state |= CRIMSON_CONTROL_STATE_POPUP_OPEN;
+    return state;
+}
+
+bool UiController::FocusEmbeddedControl(const char* mod_id, const char* tab_key, const char* item_key) {
+    if (!item_key || !*item_key) {
+        m_embeddedControls.focused_mod_id.clear();
+        m_embeddedControls.focused_tab_key.clear();
+        m_embeddedControls.focused_item_key.clear();
+        return true;
+    }
+    if (!mod_id || !*mod_id || !tab_key || !*tab_key) return false;
+    RegisteredItem item{};
+    if (!ModRegistry::Instance().FindRegisteredItem(mod_id, tab_key, item_key, item)) return false;
+    m_embeddedControls.focused_mod_id = mod_id;
+    m_embeddedControls.focused_tab_key = tab_key;
+    m_embeddedControls.focused_item_key = item_key;
+    return true;
+}
+
+void UiController::AdjustEmbeddedControlValue(DisplayRow& row, const std::string& tabKey, int direction) {
+    if (row.item.read_only || direction == 0) return;
+    if (InteractRow(m_model, row, direction)) {
+        m_embeddedControls.AddPendingFlag(row.mod_id, tabKey, row.item.key, CRIMSON_CONTROL_STATE_CHANGED);
+        AutoSaveActiveMod();
+    }
+}
+
+void UiController::ActivateEmbeddedControl(DisplayRow& row, const std::string& tabKey) {
+    if (row.item.read_only) return;
+    if (row.kind == RowKind::Button) {
+        if (!row.item.confirm_message.empty()) {
+            auto& cm = m_model.confirmModal;
+            cm = {};
+            cm.active = true;
+            cm.purpose = ConfirmModalPurpose::ButtonAction;
+            cm.title_utf8 = row.item.confirm_title.empty() ? row.title_utf8 : row.item.confirm_title;
+            cm.message_utf8 = row.item.confirm_message;
+            cm.yes_text_utf8 = row.item.confirm_yes_text;
+            cm.no_text_utf8 = row.item.confirm_no_text;
+            cm.selectedButton = 0;
+            cm.mod_id = row.mod_id;
+            cm.tab_key = tabKey;
+            cm.item_key = row.item.key;
+            cm.control_type = row.item.control_type;
+            m_embeddedControls.AddPendingFlag(row.mod_id, tabKey, row.item.key, CRIMSON_CONTROL_STATE_ACTIVATED);
+            return;
+        }
+        InteractRow(m_model, row, 0);
+        m_embeddedControls.AddPendingFlag(row.mod_id, tabKey, row.item.key, CRIMSON_CONTROL_STATE_ACTIVATED);
+        AutoSaveActiveMod();
+        return;
+    }
+    if (row.kind == RowKind::Dropdown && row.item.HasOptionPicker()) {
+        NotifyRowActivated(m_model, row);
+        OpenFileBrowserForRow(row);
+        m_embeddedControls.AddPendingFlag(row.mod_id, tabKey, row.item.key, CRIMSON_CONTROL_STATE_ACTIVATED);
+        return;
+    }
+    if (row.kind == RowKind::FilePath) {
+        NotifyRowActivated(m_model, row);
+        OpenFileBrowserForRow(row);
+        m_embeddedControls.AddPendingFlag(row.mod_id, tabKey, row.item.key, CRIMSON_CONTROL_STATE_ACTIVATED);
+        return;
+    }
+    if (row.kind == RowKind::Keybind || row.kind == RowKind::GamepadBind) {
+        NotifyRowActivated(m_model, row);
+        m_embeddedCapturing = true;
+        m_embeddedCaptureRow = row;
+        m_model.capturingRowIndex = SIZE_MAX - 1u;
+        OverlayInput::Instance().StartKeybindCapture(
+            row.kind == RowKind::GamepadBind ? KeybindCaptureMode::GamepadOnly : KeybindCaptureMode::KeyboardOnly,
+            ModRegistry::Instance().GetBindingFilter(row.mod_id, tabKey, row.item.key));
+        m_embeddedControls.AddPendingFlag(row.mod_id, tabKey, row.item.key, CRIMSON_CONTROL_STATE_ACTIVATED);
+        return;
+    }
+    if (row.kind == RowKind::Number) {
+        NotifyRowActivated(m_model, row);
+        m_embeddedEditing = true;
+        m_embeddedEditRow = row;
+        BeginTextEdit(FormatItemValueText(row.item), SIZE_MAX, false, true, false, true);
+        m_embeddedControls.AddPendingFlag(row.mod_id, tabKey, row.item.key, CRIMSON_CONTROL_STATE_ACTIVATED);
+        return;
+    }
+    if (row.kind == RowKind::Text) {
+        NotifyRowActivated(m_model, row);
+        m_embeddedEditing = true;
+        m_embeddedEditRow = row;
+        m_model.multilineModal.active = row.is_multiline_text;
+        m_model.multilineModal.title_utf8 = row.title_utf8;
+        BeginTextEdit(row.item.current_value.str_val, SIZE_MAX, row.is_multiline_text, false, false, true);
+        m_embeddedControls.AddPendingFlag(row.mod_id, tabKey, row.item.key, CRIMSON_CONTROL_STATE_ACTIVATED);
+        return;
+    }
+    if (InteractRow(m_model, row, 0)) {
+        m_embeddedControls.AddPendingFlag(row.mod_id, tabKey, row.item.key,
+                                          CRIMSON_CONTROL_STATE_ACTIVATED | CRIMSON_CONTROL_STATE_CHANGED);
+        AutoSaveActiveMod();
+    }
+}
+
+void UiController::SetEmbeddedSliderFromMouseX(DisplayRow& row, const std::string& tabKey, float virtualMouseX) {
+    if (row.item.read_only) return;
+    const float tw = row.sliderTrackBounds.right - row.sliderTrackBounds.left;
+    if (tw <= 1.0f) return;
+    const float ratio = std::clamp((virtualMouseX - row.sliderTrackBounds.left) / tw, 0.0f, 1.0f);
+    if (row.kind == RowKind::Slider) {
+        const float range = row.item.max_value - row.item.min_value;
+        const float v = SnapNumericStep(row.item.min_value + ratio * range, row.item.min_value, row.item.max_value, row.item.step);
+        auto newVal = row.item.current_value;
+        if (row.item.is_integer || row.item.current_value.type == CRIMSON_VALUE_INT) {
+            newVal.type = CRIMSON_VALUE_INT;
+            newVal.int_val = static_cast<std::int32_t>(std::lround(v));
+        } else {
+            newVal.type = CRIMSON_VALUE_FLOAT;
+            newVal.float_val = v;
+        }
+        const auto& cur = row.item.current_value;
+        if (newVal.type == cur.type && ((newVal.type == CRIMSON_VALUE_INT && newVal.int_val == cur.int_val) ||
+            (newVal.type == CRIMSON_VALUE_FLOAT && std::fabs(newVal.float_val - cur.float_val) <= 1e-6f))) {
+            return;
+        }
+        audio::Play(CRIMSON_SOUND_DEFAULT);
+        if (ModRegistry::Instance().ApplySettingChange(row.mod_id, tabKey, row.item.key, newVal)) {
+            row.item.current_value = newVal;
+            m_embeddedControls.AddPendingFlag(row.mod_id, tabKey, row.item.key, CRIMSON_CONTROL_STATE_CHANGED);
+        }
+    }
+}
+
+bool UiController::ProcessEmbeddedControlInputs(const std::vector<OverlayAction>& actions, const MouseState& mouse,
+                                              const std::string& langCode) {
+    (void)langCode;
+    if (m_embeddedControls.active_controls.empty()) return false;
+
+    if (m_embeddedDraggingSlider) {
+        if (!mouse.leftDown) {
+            m_embeddedDraggingSlider = false;
+            AutoSaveActiveMod();
+            return true;
+        }
+        if (mouse.valid && mouse.moved) {
+            for (auto& rec : m_embeddedControls.active_controls) {
+                if (rec.mod_id == m_embeddedDragModId && rec.tab_key == m_embeddedDragTabKey &&
+                    rec.item_key == m_embeddedDragItemKey) {
+                    SetEmbeddedSliderFromMouseX(rec.row, rec.tab_key, mouse.x);
+                    return true;
+                }
+            }
+        }
+        return true;
+    }
+
+    if (mouse.valid && mouse.leftClicked) {
+        for (auto& rec : m_embeddedControls.active_controls) {
+            if (!PointInRect(mouse.x, mouse.y, rec.row.bounds)) continue;
+            m_embeddedControls.focused_mod_id = rec.mod_id;
+            m_embeddedControls.focused_tab_key = rec.tab_key;
+            m_embeddedControls.focused_item_key = rec.item_key;
+            if (rec.row.item.read_only) return true;
+
+            if (PointInRect(mouse.x, mouse.y, rec.row.leftArrowBounds)) {
+                AdjustEmbeddedControlValue(rec.row, rec.tab_key, -1);
+            } else if (PointInRect(mouse.x, mouse.y, rec.row.rightArrowBounds)) {
+                AdjustEmbeddedControlValue(rec.row, rec.tab_key, 1);
+            } else if (rec.row.kind == RowKind::Slider && PointInRect(mouse.x, mouse.y, rec.row.sliderTrackBounds)) {
+                m_embeddedDraggingSlider = true;
+                m_embeddedDragModId = rec.mod_id;
+                m_embeddedDragTabKey = rec.tab_key;
+                m_embeddedDragItemKey = rec.item_key;
+                SetEmbeddedSliderFromMouseX(rec.row, rec.tab_key, mouse.x);
+            } else {
+                ActivateEmbeddedControl(rec.row, rec.tab_key);
+            }
+            return true;
+        }
+    }
+
+    for (auto& rec : m_embeddedControls.active_controls) {
+        if (!m_embeddedControls.IsFocused(rec.mod_id, rec.tab_key, rec.item_key)) continue;
+        for (OverlayAction act : actions) {
+            if (act == OverlayAction::NavUp) {
+                m_embeddedControls.AddPendingFlag(rec.mod_id, rec.tab_key, rec.item_key, CRIMSON_CONTROL_STATE_EXIT_UP);
+                return false;
+            }
+            if (act == OverlayAction::NavDown) {
+                m_embeddedControls.AddPendingFlag(rec.mod_id, rec.tab_key, rec.item_key, CRIMSON_CONTROL_STATE_EXIT_DOWN);
+                return false;
+            }
+            if (act == OverlayAction::NavLeft) {
+                if (rec.row.kind == RowKind::Toggle || rec.row.kind == RowKind::Slider ||
+                    rec.row.kind == RowKind::Number || rec.row.kind == RowKind::Dropdown ||
+                    rec.row.kind == RowKind::EnumButton) {
+                    AdjustEmbeddedControlValue(rec.row, rec.tab_key, -1);
+                    return true;
+                }
+                m_embeddedControls.AddPendingFlag(rec.mod_id, rec.tab_key, rec.item_key, CRIMSON_CONTROL_STATE_EXIT_LEFT);
+                return false;
+            }
+            if (act == OverlayAction::NavRight) {
+                if (rec.row.kind == RowKind::Toggle || rec.row.kind == RowKind::Slider ||
+                    rec.row.kind == RowKind::Number || rec.row.kind == RowKind::Dropdown ||
+                    rec.row.kind == RowKind::EnumButton) {
+                    AdjustEmbeddedControlValue(rec.row, rec.tab_key, 1);
+                    return true;
+                }
+                m_embeddedControls.AddPendingFlag(rec.mod_id, rec.tab_key, rec.item_key, CRIMSON_CONTROL_STATE_EXIT_RIGHT);
+                return false;
+            }
+            if (act == OverlayAction::Activate) {
+                ActivateEmbeddedControl(rec.row, rec.tab_key);
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+// 文件结束：cmm_ui_controller.cpp 命名空间闭合
 // End of file: closing namespace cmm::ui
 } // namespace cmm::ui
