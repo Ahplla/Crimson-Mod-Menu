@@ -360,7 +360,15 @@ struct ModLogStoreState {
             else worker.join();
         }
     }
-    ~ModLogStoreState() { if (!IsProcessTerminating()) Stop(); }
+    ~ModLogStoreState() {
+        if (IsProcessTerminating()) {
+            // 进程直接退出时不再加锁或 join 已被终止的线程，仅 detach 避免 ~std::thread() 触发 std::terminate()
+            // During process termination, avoid locking or joining a terminated thread; detach only so ~std::thread() never calls std::terminate()
+            if (worker.joinable()) worker.detach();
+            return;
+        }
+        Stop();
+    }
 };
 
 ModLogStoreState& State() {
