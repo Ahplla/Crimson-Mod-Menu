@@ -291,6 +291,9 @@ void ReplayAltF4ToGame(HWND hwnd) {
 // 给宿主留出未过滤读取路径。
 // This leaves the host an unfiltered read path.
 std::uintptr_t g_inputHostBegin = 0, g_inputHostEnd = 0;
+// 游戏主模块映像区间：文本编辑时对其保持输入屏蔽，对系统与输入法 DLL 放行真实按键状态
+// Game main module image range: keep input suppressed for it during text editing while passing real key state to system and IME DLLs
+std::uintptr_t g_gameExeBegin = 0, g_gameExeEnd = 0;
 
 // 内联 XInput 钩子（拦截所有 xinput1_4 / xinput1_3 / xinput9_1_0 动态调用与 XInputGetStateEx）
 // Inline XInput hooks (intercept dynamic calls to xinput1_4 / xinput1_3 / xinput9_1_0 and XInputGetStateEx)
@@ -845,6 +848,13 @@ BOOL SampleQueuedKeysForTests<&HookGetKeyboardState>(BOOL result, PBYTE keys) {
 }
 #endif
 
+template<auto Filter>
+struct PassSystemImeDuringEdit : std::false_type {};
+template<>
+struct PassSystemImeDuringEdit<&HookGetKeyState> : std::true_type {};
+template<>
+struct PassSystemImeDuringEdit<&HookGetKeyboardState> : std::true_type {};
+
 template<auto Filter, class R, class... Args>
 struct NativeInputHook {
     using Fn = R(WINAPI*)(Args...);
@@ -861,6 +871,15 @@ struct NativeInputHook {
             if (accepting && g_testQueuedKeys) return SampleQueuedKeysForTests<Filter>(result, args...);
 #endif
             return result;
+        }
+        // 文本编辑期间放行系统与输入法 DLL 对 GetKeyState/GetKeyboardState 的查询，避免 TranslateMessage/IME 漏判 Ctrl 组合键；游戏 EXE 仍受屏蔽
+        // During text editing, let system and IME DLLs read real GetKeyState/GetKeyboardState so TranslateMessage/IME recognize Ctrl shortcuts while the game EXE stays suppressed
+        if constexpr (PassSystemImeDuringEdit<Filter>::value) {
+            if (g_gameExeBegin != 0 && (caller < g_gameExeBegin || caller >= g_gameExeEnd) &&
+                OverlayInput::Instance().IsTextEditing()) {
+                NativeInputBypass bypass;
+                return (accepting ? trampoline : target)(args...);
+            }
         }
         NativeInputBypass bypass;
         return Filter(args...);
@@ -898,6 +917,13 @@ void InstallNativeInputHooks() {
     const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(base + dos->e_lfanew);
     g_inputHostBegin = reinterpret_cast<std::uintptr_t>(base);
     g_inputHostEnd = g_inputHostBegin + nt->OptionalHeader.SizeOfImage;
+    if (const HMODULE exe = GetModuleHandleW(nullptr)) {
+        const auto* exeBase = reinterpret_cast<const std::uint8_t*>(exe);
+        const auto* exeDos = reinterpret_cast<const IMAGE_DOS_HEADER*>(exeBase);
+        const auto* exeNt = reinterpret_cast<const IMAGE_NT_HEADERS*>(exeBase + exeDos->e_lfanew);
+        g_gameExeBegin = reinterpret_cast<std::uintptr_t>(exeBase);
+        g_gameExeEnd = g_gameExeBegin + exeNt->OptionalHeader.SizeOfImage;
+    }
     const HMODULE user32 = GetModuleHandleW(L"user32.dll");
     if (!user32) return;
     const std::vector<cmm::hook::FunctionHookRequest> requests{
@@ -1986,12 +2012,12 @@ bool OverlayInput::HandleImeMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
                             if (w.back() >= 0xd800 && w.back() <= 0xdbff) w.pop_back();
                         }
                         const auto committed = WideToUtf8Slice(w.data(), static_cast<int>(w.size()));
-                        // 无拼音组合态下，若刚触发过同字母 Ctrl 快捷键或仍处于快捷键保护阶段，吞掉输入法回显的单字母结果。
-                        // When not composing, swallow single-letter GCS_RESULTSTR echoed for an active or recently released Ctrl+A..Z shortcut.
+                        // 若刚触发过同字母 Ctrl 快捷键或仍处于快捷键保护阶段，吞掉输入法回显的单字母结果（无论此前是否在组合态）。
+                        // Swallow single-letter GCS_RESULTSTR echoed for an active or recently released Ctrl+A..Z shortcut (even if composition was active).
                         bool swallowEcho = false;
-                        if (!m_imeActive && committed.size() == 1) {
+                        if (committed.size() == 1) {
                             const wchar_t ch = static_cast<unsigned char>(committed[0]);
-                            swallowEcho = ShouldSwallowShortcutCharacter(ch);
+                            swallowEcho = ConsumeImeShortcutCharacter(ch) || IsCtrlShortcutDown();
                         }
                         if (!swallowEcho) {
                             m_imePendingCommit += committed;
@@ -2008,7 +2034,14 @@ bool OverlayInput::HandleImeMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
                     if (bytes > 0 && bytes < 4096) {
                         std::wstring w(static_cast<std::size_t>(bytes) / sizeof(wchar_t), L'\0');
                         ImmGetCompositionStringW(imc, GCS_COMPSTR, w.data(), static_cast<DWORD>(bytes));
-                        m_imeComp = WideToUtf8Slice(w.data(), static_cast<int>(w.size()));
+                        const wchar_t compChar = w.size() == 1 ? w[0] : 0;
+                        const UINT compUpper = (compChar >= L'a' && compChar <= L'z') ? static_cast<UINT>(compChar - L'a' + L'A')
+                            : (compChar >= L'A' && compChar <= L'Z') ? static_cast<UINT>(compChar) : 0;
+                        if (m_imeComp.empty() && compUpper != 0 && (IsCtrlShortcutDown() || HasActiveShortcutForKey(compUpper))) {
+                            m_imeComp.clear();
+                        } else {
+                            m_imeComp = WideToUtf8Slice(w.data(), static_cast<int>(w.size()));
+                        }
                     } else {
                         m_imeComp.clear();
                     }
@@ -2626,7 +2659,11 @@ bool OverlayInput::ConsumeTextShortcutCharacter(wchar_t character) noexcept {
             return true;
         }
     }
-    m_textShortcutReleased.store(0u, std::memory_order_release);
+    // 控制字符（如 Ctrl+A 产生的 0x01）不得清掉刚松键时的字母保护
+    // Control characters (such as 0x01 from Ctrl+A) must not wipe the just-released letter guard
+    if (character >= 0x20 && character != 0x7F) {
+        m_textShortcutReleased.store(0u, std::memory_order_release);
+    }
     return false;
 }
 
@@ -2648,7 +2685,9 @@ bool OverlayInput::ConsumeImeShortcutCharacter(wchar_t character) noexcept {
             return !IsCtrlShortcutDown();
         }
     }
-    m_imeShortcutReleased.store(0u, std::memory_order_release);
+    if (character >= 0x20 && character != 0x7F) {
+        m_imeShortcutReleased.store(0u, std::memory_order_release);
+    }
     return false;
 }
 
@@ -2838,15 +2877,16 @@ bool OverlayInput::HandleWin32Message(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                 ConsumeTextShortcutCharacter(character);
                 return true;
             }
+            const wchar_t ch = static_cast<wchar_t>(wParam);
+            // 控制字符由 WM_KEYDOWN 统一处理，且不得清掉快捷键松键保护，避免 Ctrl+A 产生 0x01 后紧跟的 'a' 漏网
+            // Control characters are handled in WM_KEYDOWN and must not clear shortcut release guards, preventing a trailing 'a' after Ctrl+A's 0x01
+            if (ch < 0x20 || ch == 0x7F) return true;
             // AltGr 字符优先上屏，不能被残留的快捷 Ctrl 拦截。
             // AltGr characters insert first and cannot be blocked by a residual shortcut Ctrl.
             if (ShouldSwallowShortcutCharacter(character, altGrCharacter)) return true;
-            const wchar_t ch = static_cast<wchar_t>(wParam);
-            // 控制字符由 WM_KEYDOWN 统一处理，避免 Backspace/Enter 双重触发
-            // Control characters are handled uniformly in WM_KEYDOWN to avoid double-firing Backspace/Enter
             // 只接受可打印字符（>=0x20 且排除 DEL 0x7F）
             // Accept only printable chars (>=0x20 except DEL 0x7F)
-            if (ch >= 0x20 && ch != 0x7F) {
+            {
                 std::lock_guard<std::mutex> lock(m_mutex);
                 if (ch >= 0xd800 && ch <= 0xdbff) { m_pendingHighSurrogate = ch; return true; }
                 std::string inserted;

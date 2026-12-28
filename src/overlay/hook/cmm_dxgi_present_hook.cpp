@@ -425,6 +425,20 @@ std::uint64_t BeginWindowReplacement(HWND window) {
     return 0;
 }
 
+// 释放 CMM 持有的全部交换链 ComPtr 引用，确保 XeSS-FG 初始化时传入的交换链引用计数为 1
+// Drop all swap-chain ComPtr references held by CMM so XeSS-FG sees refcount == 1 during initialization
+void DropAllSwapChainWatches() {
+    std::vector<SwapChainWatch> dropped;
+    {
+        std::lock_guard lock(g_capturedD3D12QueueMutex);
+        for (auto& capture : g_capturedD3D12Queues) {
+            if (capture.appWatch.chain) dropped.push_back(std::move(capture.appWatch));
+            if (capture.nativeWatch.chain) dropped.push_back(std::move(capture.nativeWatch));
+        }
+        g_captureRevision.fetch_add(1, std::memory_order_release);
+    }
+}
+
 void FinishWindowReplacement(std::uint64_t ticket, bool created) {
     if (!ticket) return;
     RetiredCaptures retired;
@@ -491,6 +505,10 @@ std::atomic<HRESULT> g_dxgiFactoryProbeResult{E_NOINTERFACE};
 std::atomic<HMODULE> g_streamlineExportHookAttemptModule{nullptr};
 std::atomic<ULONGLONG> g_streamlineFactoryRetryAfterTick{0};
 std::atomic<std::uint32_t> g_streamlineUnavailableLoggedMask{0};
+// 上次检查的 libxess_fg.dll 模块句柄与重试时间
+// Last inspected libxess_fg.dll module handle and retry timestamp
+std::atomic<HMODULE> g_xefgHookAttemptModule{nullptr};
+std::atomic<ULONGLONG> g_xefgRetryAfterTick{0};
 
 // 加载器回调只比较模块名并通过 ntdll 唤醒工作线程；实际安装在加载器锁外执行。
 // The loader callback only compares the module name and wakes the worker through ntdll; installation runs outside the loader lock.
@@ -509,6 +527,7 @@ void* g_moduleNotification = nullptr;
 UnregisterNotificationFn g_unregisterNotification = nullptr;
 SignalEventFn g_signalModuleEvent = nullptr;
 HMODULE g_streamlineRetained = nullptr;
+HMODULE g_xefgRetained = nullptr;
 HMODULE g_dxgiRetained = nullptr;
 bool g_nativeProbeAllowed = false;
 std::mutex g_bootstrapMutex;
@@ -529,8 +548,10 @@ void NTAPI OnModuleLoaded(ULONG reason, const ModuleNotificationData* data, void
         return true;
     };
     constexpr wchar_t kStreamline[] = L"sl.interposer.dll";
+    constexpr wchar_t kXefg[] = L"libxess_fg.dll";
     constexpr wchar_t kDxgi[] = L"dxgi.dll";
     if (!matches(kStreamline, std::size(kStreamline) - 1) &&
+        !matches(kXefg, std::size(kXefg) - 1) &&
         !matches(kDxgi, std::size(kDxgi) - 1)) {
         return;
     }
@@ -632,6 +653,9 @@ FunctionHook g_createDxgiFactory2ExportHook{};
 FunctionHook g_createStreamlineDxgiFactoryExportHook{};
 FunctionHook g_createStreamlineDxgiFactory1ExportHook{};
 FunctionHook g_createStreamlineDxgiFactory2ExportHook{};
+FunctionHook g_xefgInitFromSwapChainHook{};
+FunctionHook g_xefgInitFromSwapChainDescHook{};
+FunctionHook g_xefgGetSwapChainPtrHook{};
 
 // 原始函数指针保存处（由 MinHook 在安装时填写）
 // Saved original function pointers (filled by MinHook at install time)
@@ -641,6 +665,65 @@ CreateDxgiFactory2Fn g_originalCreateDxgiFactory2 = nullptr;
 CreateDxgiFactoryFn g_originalCreateStreamlineDxgiFactory = nullptr;
 CreateDxgiFactory1Fn g_originalCreateStreamlineDxgiFactory1 = nullptr;
 CreateDxgiFactory2Fn g_originalCreateStreamlineDxgiFactory2 = nullptr;
+
+using XefgInitFromSwapChainFn = int(__cdecl*)(void*, ID3D12CommandQueue*, const void*);
+using XefgInitFromSwapChainDescFn = int(__cdecl*)(void*, HWND, const DXGI_SWAP_CHAIN_DESC1*,
+                                                  const DXGI_SWAP_CHAIN_FULLSCREEN_DESC*,
+                                                  ID3D12CommandQueue*, const void*);
+using XefgGetSwapChainPtrFn = int(__cdecl*)(void*, REFIID, void**);
+
+XefgInitFromSwapChainFn g_originalXefgInitFromSwapChain = nullptr;
+XefgInitFromSwapChainDescFn g_originalXefgInitFromSwapChainDesc = nullptr;
+XefgGetSwapChainPtrFn g_originalXefgGetSwapChainPtr = nullptr;
+
+std::mutex g_xefgStateMutex;
+void* g_xefgLastHandle = nullptr;
+ID3D12CommandQueue* g_xefgLastQueue = nullptr;
+HWND g_xefgLastWindow = nullptr;
+
+void RememberXefgQueue(void* handle, ID3D12CommandQueue* queue, HWND window) {
+    if (queue) {
+        if (ID3D12CommandQueue* unwrapped = TryUnwrapStreamlineNativeInterface(queue)) {
+            queue = unwrapped;
+        } else {
+            queue->AddRef();
+        }
+    }
+    ID3D12CommandQueue* previous = nullptr;
+    {
+        std::lock_guard lock(g_xefgStateMutex);
+        g_xefgLastHandle = handle;
+        previous = g_xefgLastQueue;
+        g_xefgLastQueue = queue;
+        if (window) g_xefgLastWindow = window;
+    }
+    SafeRelease(&previous);
+}
+
+ID3D12CommandQueue* AcquireXefgQueue(void* handle) {
+    std::lock_guard lock(g_xefgStateMutex);
+    if (!g_xefgLastQueue || (handle && g_xefgLastHandle && g_xefgLastHandle != handle)) return nullptr;
+    g_xefgLastQueue->AddRef();
+    return g_xefgLastQueue;
+}
+
+HWND ReadXefgWindow(void* handle) {
+    std::lock_guard lock(g_xefgStateMutex);
+    if (handle && g_xefgLastHandle && g_xefgLastHandle != handle) return nullptr;
+    return g_xefgLastWindow;
+}
+
+void ClearXefgState() {
+    ID3D12CommandQueue* previous = nullptr;
+    {
+        std::lock_guard lock(g_xefgStateMutex);
+        g_xefgLastHandle = nullptr;
+        previous = g_xefgLastQueue;
+        g_xefgLastQueue = nullptr;
+        g_xefgLastWindow = nullptr;
+    }
+    SafeRelease(&previous);
+}
 
 // 颜色通知可能从驱动内部重入。只交接数值，锁内不调用任何外部接口。
 // A color notification may re-enter from the driver. Hand off values without calling external APIs under this lock.
@@ -1983,6 +2066,57 @@ HRESULT WINAPI CreateDxgiFactory2ExportHook(UINT flags, REFIID iid, void** facto
     return result;
 }
 
+// XeSS-FG 交换链包装入口：初始化前释放 CMM 持有的 SwapChainWatch（保证 refcount == 1），取回代理指针时安装虚表钩子并捕获
+// XeSS-FG swap-chain wrapper hooks: drop CMM's SwapChainWatch before init (preserving refcount == 1), then hook and capture the returned proxy swap chain
+int __cdecl XefgInitFromSwapChainHook(void* hSwapChain, ID3D12CommandQueue* pCmdQueue, const void* pInitParams) {
+    ScopedRuntimeHookCall hookCall;
+    DropAllSwapChainWatches();
+    RememberXefgQueue(hSwapChain, pCmdQueue, nullptr);
+    return g_originalXefgInitFromSwapChain
+        ? g_originalXefgInitFromSwapChain(hSwapChain, pCmdQueue, pInitParams)
+        : -1;
+}
+
+int __cdecl XefgInitFromSwapChainDescHook(void* hSwapChain, HWND hWnd,
+                                          const DXGI_SWAP_CHAIN_DESC1* pSwapChainDesc,
+                                          const DXGI_SWAP_CHAIN_FULLSCREEN_DESC* pFullscreenDesc,
+                                          ID3D12CommandQueue* pCmdQueue, const void* pInitParams) {
+    ScopedRuntimeHookCall hookCall;
+    const auto ticket = g_originalXefgInitFromSwapChainDesc && IsRuntimeHooksActive()
+        ? BeginWindowReplacement(hWnd) : 0;
+    RememberXefgQueue(hSwapChain, pCmdQueue, hWnd);
+    const int result = g_originalXefgInitFromSwapChainDesc
+        ? g_originalXefgInitFromSwapChainDesc(hSwapChain, hWnd, pSwapChainDesc, pFullscreenDesc, pCmdQueue, pInitParams)
+        : -1;
+    FinishWindowReplacement(ticket, result == 0);
+    return result;
+}
+
+int __cdecl XefgGetSwapChainPtrHook(void* hSwapChain, REFIID riid, void** ppSwapChain) {
+    ScopedRuntimeHookCall hookCall;
+    const int result = g_originalXefgGetSwapChainPtr
+        ? g_originalXefgGetSwapChainPtr(hSwapChain, riid, ppSwapChain)
+        : -1;
+    if (result == 0 && ppSwapChain && *ppSwapChain && IsRuntimeHooksActive()) {
+        IDXGISwapChain* proxySwapChain = nullptr;
+        IUnknown* unk = static_cast<IUnknown*>(*ppSwapChain);
+        if (SUCCEEDED(unk->QueryInterface(__uuidof(IDXGISwapChain),
+                                          reinterpret_cast<void**>(&proxySwapChain))) && proxySwapChain) {
+            HWND outputWindow = GetSwapChainWindow(proxySwapChain);
+            if (!outputWindow) outputWindow = ReadXefgWindow(hSwapChain);
+            ID3D12CommandQueue* queue = AcquireXefgQueue(hSwapChain);
+            if (queue) {
+                CapturePresentSwapChain(queue, proxySwapChain, outputWindow, nullptr, 0, nullptr);
+                queue->Release();
+            } else {
+                (void)InstallRealSwapChainHooks(proxySwapChain, true);
+            }
+            proxySwapChain->Release();
+        }
+    }
+    return result;
+}
+
 // 安装已加载的 dxgi.dll（及 sl.interposer.dll）的 CreateDXGIFactory* 导出钩子；不在启动期主动调用 CreateDXGIFactory1 或 Streamline 导出，避免抢在 OptiScaler 与 Streamline 初始化前改写工厂虚表
 // Install CreateDXGIFactory* export hooks on loaded dxgi.dll (and sl.interposer.dll); do not probe CreateDXGIFactory1 or Streamline exports at startup so we never patch factory vtables ahead of OptiScaler or Streamline
 bool InstallDxgiFactoryExportHooks(bool allowDelayedNativeProbe = false) {
@@ -2115,6 +2249,49 @@ bool InstallDxgiFactoryExportHooks(bool allowDelayedNativeProbe = false) {
         }
     }
 
+    // 同步挂钩 libxess_fg.dll，确保 XeSS 帧生成代理交换链的 Present/Resize 与初始化引用计数兼容
+    // Also hook libxess_fg.dll so XeSS-FG proxy swap chains are hooked and init refcount stays 1
+    HMODULE xefg = nullptr;
+    if (GetModuleHandleExW(0, L"libxess_fg.dll", &xefg) && xefg) {
+        if (g_xefgRetained && g_xefgRetained != xefg) {
+            FreeLibrary(g_xefgRetained);
+            g_xefgRetained = nullptr;
+        }
+        if (!g_xefgRetained) g_xefgRetained = xefg;
+        else FreeLibrary(xefg);
+
+        const ULONGLONG now = GetTickCount64();
+        const HMODULE prevAttempt = g_xefgHookAttemptModule.load(std::memory_order_acquire);
+        const bool sameModule = prevAttempt == xefg;
+        const bool retryDue = now >= g_xefgRetryAfterTick.load(std::memory_order_acquire);
+        if (!sameModule || retryDue) {
+            g_xefgHookAttemptModule.store(xefg, std::memory_order_release);
+            g_xefgRetryAfterTick.store(now + 1000, std::memory_order_release);
+            const FARPROC initChain = GetProcAddress(xefg, "xefgSwapChainD3D12InitFromSwapChain");
+            const FARPROC initDesc = GetProcAddress(xefg, "xefgSwapChainD3D12InitFromSwapChainDesc");
+            const FARPROC getPtr = GetProcAddress(xefg, "xefgSwapChainD3D12GetSwapChainPtr");
+            std::uint32_t xefgMask = 0;
+            if (install(&g_xefgInitFromSwapChainHook, initChain,
+                        FunctionToPointer(&XefgInitFromSwapChainHook),
+                        reinterpret_cast<PVOID*>(&g_originalXefgInitFromSwapChain))) {
+                xefgMask |= 0x01u;
+            }
+            if (install(&g_xefgInitFromSwapChainDescHook, initDesc,
+                        FunctionToPointer(&XefgInitFromSwapChainDescHook),
+                        reinterpret_cast<PVOID*>(&g_originalXefgInitFromSwapChainDesc))) {
+                xefgMask |= 0x02u;
+            }
+            if (install(&g_xefgGetSwapChainPtrHook, getPtr,
+                        FunctionToPointer(&XefgGetSwapChainPtrHook),
+                        reinterpret_cast<PVOID*>(&g_originalXefgGetSwapChainPtr))) {
+                xefgMask |= 0x04u;
+            }
+            if (xefgMask != 0 && !sameModule) {
+                LogInfo("xefg_hooks_installed=1; mask=0x%x", xefgMask);
+            }
+        }
+    }
+
     if (dxgi || streamline) LogInfo("DXGI Present bootstrap hooks installed (dxgi_mask=0x%x, "
             "streamline_mask=0x%x, factory_method_mask=0x%x)",
             exportMask, streamlineExportMask,
@@ -2168,6 +2345,9 @@ namespace {
 void RollbackFailedEngineStart() {
     SetRuntimeHooksTeardownState(kRuntimeHooksTeardownStarted);
     std::vector<FunctionHook*> hooks = {
+        &g_xefgGetSwapChainPtrHook,
+        &g_xefgInitFromSwapChainDescHook,
+        &g_xefgInitFromSwapChainHook,
         &g_createStreamlineDxgiFactory2ExportHook,
         &g_createStreamlineDxgiFactory1ExportHook,
         &g_createStreamlineDxgiFactoryExportHook,
@@ -2192,6 +2372,8 @@ void RollbackFailedEngineStart() {
         LogError("engine_start_rollback_remove_failed=1");
     }
     StopModuleNotifications();
+    ClearXefgState();
+    if (g_xefgRetained) { FreeLibrary(g_xefgRetained); g_xefgRetained = nullptr; }
     if (g_streamlineRetained) { FreeLibrary(g_streamlineRetained); g_streamlineRetained = nullptr; }
     if (g_dxgiRetained) { FreeLibrary(g_dxgiRetained); g_dxgiRetained = nullptr; }
     g_nativeProbeAllowed = false;
@@ -2201,6 +2383,8 @@ void RollbackFailedEngineStart() {
     g_dxgiSwapChainHookStatusMask.store(0, std::memory_order_release);
     g_streamlineExportHookAttemptModule.store(nullptr, std::memory_order_release);
     g_streamlineUnavailableLoggedMask.store(0, std::memory_order_release);
+    g_xefgHookAttemptModule.store(nullptr, std::memory_order_release);
+    g_xefgRetryAfterTick.store(0, std::memory_order_release);
     g_selfModule = nullptr;
     g_prepareCb = nullptr;
     g_renderCb = nullptr;
@@ -2487,6 +2671,9 @@ bool DxgiPresentHookEngine::Stop() {
     // 消费者 → 提供者逆序卸载（对齐 CrimsonRoute UninstallPresentHooks）
     // Uninstall hooks in reverse consumer-to-provider order (aligned with CrimsonRoute UninstallPresentHooks)
     std::vector<FunctionHook*> runtimeHooks = {
+        &g_xefgGetSwapChainPtrHook,
+        &g_xefgInitFromSwapChainDescHook,
+        &g_xefgInitFromSwapChainHook,
         &g_createStreamlineDxgiFactory2ExportHook,
         &g_createStreamlineDxgiFactory1ExportHook,
         &g_createStreamlineDxgiFactoryExportHook,
@@ -2571,6 +2758,8 @@ bool DxgiPresentHookEngine::Stop() {
     g_streamlineExportHookAttemptModule.store(nullptr,
                                               std::memory_order_release);
     g_streamlineUnavailableLoggedMask.store(0, std::memory_order_release);
+    g_xefgHookAttemptModule.store(nullptr, std::memory_order_release);
+    g_xefgRetryAfterTick.store(0, std::memory_order_release);
     g_dxgiFactoryMethodHookStatusMask.store(0, std::memory_order_release);
     g_colorUpdatePending.store(false, std::memory_order_release);
     g_presentColorSpaceHintIdentity = 0;
@@ -2588,6 +2777,8 @@ bool DxgiPresentHookEngine::Stop() {
 
     SetRuntimeHooksTeardownState(kRuntimeHooksTornDown);
 
+    ClearXefgState();
+    if (g_xefgRetained) { FreeLibrary(g_xefgRetained); g_xefgRetained = nullptr; }
     if (g_streamlineRetained) { FreeLibrary(g_streamlineRetained); g_streamlineRetained = nullptr; }
     if (g_dxgiRetained) { FreeLibrary(g_dxgiRetained); g_dxgiRetained = nullptr; }
     g_nativeProbeAllowed = false;

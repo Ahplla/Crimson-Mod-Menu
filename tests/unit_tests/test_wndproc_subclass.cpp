@@ -208,6 +208,18 @@ int TestWndProcSubclassChain() {
     WNDPROC_EXPECT(nextShortcut.keyEvents.size() == 1 &&
         nextShortcut.keyEvents.front().action == cmm::TextKeyAction::SelectAll &&
         nextShortcut.appendedUtf8.empty());
+    // Ctrl+A 伴随控制字符 0x01 与松键后迟到的 'a' 时，0x01 不得清掉保护，'a' 必须被吞掉
+    // When Ctrl+A emits control char 0x01 plus a delayed 'a' after release, 0x01 must not clear the guard and 'a' must be swallowed
+    SendMessageW(a, WM_KEYDOWN, VK_CONTROL, 0);
+    SendMessageW(a, WM_KEYDOWN, VK_PROCESSKEY, static_cast<LPARAM>(0x1e) << 16);
+    SendMessageW(a, WM_KEYUP, VK_PROCESSKEY, static_cast<LPARAM>(0x1e) << 16);
+    SendMessageW(a, WM_KEYUP, VK_CONTROL, 0);
+    SendMessageW(a, WM_CHAR, 0x01, 0);
+    SendMessageW(a, WM_CHAR, L'a', 0);
+    const auto ctrlCharThenEcho = input.ConsumeTextEditEvents();
+    WNDPROC_EXPECT(ctrlCharThenEcho.keyEvents.size() == 1 &&
+        ctrlCharThenEcho.keyEvents.front().action == cmm::TextKeyAction::SelectAll &&
+        ctrlCharThenEcho.appendedUtf8.empty());
     // Ctrl 先松、字母伪键后松时，仍要吞掉迟到的字符；字符随后到达后正常上屏。
     // If Ctrl releases before the IME letter, the delayed character remains blocked; a later character inserts normally.
     SendMessageW(a, WM_KEYDOWN, VK_CONTROL, 0);
