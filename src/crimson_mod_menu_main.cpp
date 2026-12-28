@@ -1196,7 +1196,7 @@ int SelfGetTabContent(const char* tab_key, const char* lang_code, CrimsonModTabC
         static thread_local std::string s_radial_key;
         static thread_local std::string s_radial_pad;
         static thread_local CrimsonModSettingItem s_radial_items[3];
-        static thread_local CrimsonModSettingItem s_persist_items[4];
+        static thread_local CrimsonModSettingItem s_persist_items[5];
         static thread_local CrimsonModSettingItem s_test_items[3];
         static thread_local CrimsonModSettingItem s_toast_items[1];
         static thread_local CrimsonModSettingItem s_diag_items[8];
@@ -1417,6 +1417,24 @@ int SelfGetTabContent(const char* tab_key, const char* lang_code, CrimsonModTabC
             0, rendererOptions));
         s_persist_items[3].description = rendererDescription.c_str();
         s_persist_items[3].current_value = crimson::Value(static_cast<int>(cfg.renderer));
+        // 插帧前渲染开关：默认开启，把菜单与全部叠加层放到帧生成之前提交；关闭后仅在模组请求 CRIMSON_OVERLAY_PRE_FG 时走插帧前
+        // Pre-frame-generation toggle: on by default so the menu and all overlays submit before interpolation; when off, only mods requesting CRIMSON_OVERLAY_PRE_FG trigger pre-FG
+        static const LangText preFgTitle[] = {
+            {"eng", "Pre-Frame-Generation Overlay"}, {"zho-cn", "插帧前渲染叠加层"}, {"zho-tw", "插幀前渲染疊加層"},
+            {"kor", "프레임 생성 전 오버레이"}, {"jpn", "フレーム生成前オーバーレイ"}, {"ger", "Overlay vor Frame-Generierung"},
+            {"fre", "Superposition avant génération"}, {"spa-es", "Superposición pre-generación"}, {"spa-mx", "Superposición pre-generación"},
+            {"por-br", "Sobreposição pré-geração"}, {"rus", "Оверлей до генерации кадров"}, {"ita", "Overlay pre-generazione"},
+            {"pol", "Nakładka przed generowaniem"}, {"tur", "Kare Üretimi Öncesi Katman"}, {"ara", "التراكب قبل توليد الإطارات"}};
+        static const LangText preFgDescription[] = {
+            {"eng", "Submit the menu and overlays before frame generation on compatible Direct3D 12 sessions (default on). Turn off to render after frame generation unless a mod requests pre-FG."},
+            {"zho-cn", "在兼容的 Direct3D 12 会话中默认于帧生成前提交菜单与全部叠加层。关闭后改为在帧生成后合成，除非有模组显式请求插帧前。"},
+            {"zho-tw", "在相容的 Direct3D 12 工作階段中預設於幀生成前提交選單與全部疊加層。關閉後改為在幀生成後合成，除非有模組明確請求插幀前。"}};
+        s_persist_items[4] = crimson::Toggle(
+            "Rendering.PreFrameGeneration",
+            PickByLang(lang_code, preFgTitle, std::size(preFgTitle), preFgTitle[0].text),
+            true,
+            PickByLang(lang_code, preFgDescription, std::size(preFgDescription), preFgDescription[0].text));
+        s_persist_items[4].current_value = crimson::Value(cfg.pre_frame_generation);
         s_sections[3] = {
             "sec_self_persistence",
             PickByLang(lang_code, kSelfSecPersistence, std::size(kSelfSecPersistence), "Configuration & Saving"),
@@ -2150,6 +2168,7 @@ void SelfOnSettingChanged(const char*, const char* key, const CrimsonSettingValu
     }
     if (val->type == CRIMSON_VALUE_BOOL) {
         auto& config = cmm::HostConfigStore::Instance();
+        if (std::strcmp(key,"Rendering.PreFrameGeneration")==0) { config.UpdatePreFrameGeneration(val->bool_val != 0); return; }
         if (std::strcmp(key,"Appearance.AutoOpacityEnabled")==0) { config.UpdateAutoOpacityEnabled(val->bool_val != 0); return; }
     }
     if (std::strcmp(key, "Audio.Volume") == 0 && val->type == CRIMSON_VALUE_INT) {
@@ -2697,6 +2716,7 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID reserved) {
     // 进程分离只设置停止信号；显式关闭入口负责卸载、排空和释放 GPU 资源
     // Process detach only sets the stop signal; the explicit close entry handles unhooking, draining and GPU release
     } else if (reason == DLL_PROCESS_DETACH) {
+        if (reserved != nullptr) cmm::MarkProcessTerminating();
         if (g_stop_event) SetEvent(g_stop_event);
         if (reserved == nullptr && g_worker &&
             g_worker_finished.load(std::memory_order_acquire)) {

@@ -76,7 +76,9 @@ Rows follow the section order below; the # column is the slot position in the ta
 | Custom pages | 144 | draw_scrollbar | `Mod::DrawScrollbar`, `App::DrawScrollbar` | Draw a settings scrollbar with drag and wheel support |
 | Custom pages | 145 | draw_tab_bar | `Mod::DrawTabBar`, `App::DrawTabBar` | Draw a tab bar with click and tab-switch support |
 | Custom pages | 146 | draw_section_header | `Mod::DrawSectionHeader`, `App::DrawSectionHeader` | Draw a section header (plain or collapsible) |
-| Custom pages | 147 | draw_panel_sheet | `Mod::DrawPanelSheet`, `App::DrawPanelSheet` | Draw an ink sheet panel plate |
+| Custom pages | 147 | draw_panel_sheet | `Mod::DrawPanelSheet`, `App::DrawPanelSheet` | Draw a panel background sheet |
+| Custom pages | 148 | begin_scroll_area | `Mod::BeginScrollArea`, `App::BeginScrollArea` | Begin a clipped scroll container with scrollbar |
+| Custom pages | 149 | end_scroll_area | `Mod::EndScrollArea`, `App::EndScrollArea` | End a clipped scroll container |
 | Overlays and drawing | 18 | draw_text_utf8 | `Client::Text`, `Client::DrawOverlayText` | Retired stub; use submit_draw_commands |
 | Overlays and drawing | 19 | draw_text_wide | `Client::Text`, `Client::DrawOverlayText` | Retired stub; use submit_draw_commands |
 | Overlays and drawing | 22 | set_overlay_layer | `Mod::SetOverlay` on an older host | Retired stub; use set_draw_layer |
@@ -188,7 +190,7 @@ Rows follow the section order below; the # column is the slot position in the ta
 4. [Text editors](#4-text-editors)
    [create_text_editor](#5-create_text_editor) · [destroy_text_editor](#6-destroy_text_editor) · [default_text_editor_style](#7-default_text_editor_style) · [draw_text_editor](#8-draw_text_editor) · [get_text_editor_text](#9-get_text_editor_text) · [set_text_editor_text](#10-set_text_editor_text) · [focus_text_editor](#11-focus_text_editor)
 5. [Custom pages](#5-custom-pages)
-   [open_custom_page](#14-open_custom_page) · [close_custom_page](#15-close_custom_page) · [get_visible_items](#16-get_visible_items) · [open_custom_page_ex](#53-open_custom_page_ex) · [open_custom_page_owned](#127-open_custom_page_owned) · [set_tab_custom_page](#138-set_tab_custom_page) · [set_mod_custom_page](#139-set_mod_custom_page) · [draw_control](#140-draw_control) · [focus_control](#141-focus_control) · [get_theme_palette](#142-get_theme_palette) · [draw_keyguide](#143-draw_keyguide) · [draw_scrollbar](#144-draw_scrollbar) · [draw_tab_bar](#145-draw_tab_bar) · [draw_section_header](#146-draw_section_header) · [draw_panel_sheet](#147-draw_panel_sheet)
+   [open_custom_page](#14-open_custom_page) · [close_custom_page](#15-close_custom_page) · [get_visible_items](#16-get_visible_items) · [open_custom_page_ex](#53-open_custom_page_ex) · [open_custom_page_owned](#127-open_custom_page_owned) · [set_tab_custom_page](#138-set_tab_custom_page) · [set_mod_custom_page](#139-set_mod_custom_page) · [draw_control](#140-draw_control) · [focus_control](#141-focus_control) · [get_theme_palette](#142-get_theme_palette) · [draw_keyguide](#143-draw_keyguide) · [draw_scrollbar](#144-draw_scrollbar) · [draw_tab_bar](#145-draw_tab_bar) · [draw_section_header](#146-draw_section_header) · [draw_panel_sheet](#147-draw_panel_sheet) · [begin_scroll_area](#148-begin_scroll_area) · [end_scroll_area](#149-end_scroll_area)
 6. [Overlays and drawing](#6-overlays-and-drawing)
    [draw_text_utf8](#18-draw_text_utf8) · [draw_text_wide](#19-draw_text_wide) · [set_overlay_layer](#22-set_overlay_layer) · [overlay_state](#31-overlay_state) · [get_overlay_backend](#120-get_overlay_backend) · [set_overlay_layer_owned](#128-set_overlay_layer_owned) · [submit_draw_commands](#129-submit_draw_commands) · [draw_editor](#130-draw_editor) · [set_draw_layer](#132-set_draw_layer) · [measure_text](#133-measure_text) · [create_image](#134-create_image) · [destroy_image](#135-destroy_image)
 7. [Charts](#7-charts)
@@ -1561,9 +1563,9 @@ int (*open_custom_page_ex)(const char* mod_id, const char* page_id, const Crimso
 
 C++ wrapper: crimson::Mod::OpenPage(page, options), App::OpenControlsPage(tab_key)
 
-Purpose: The structured form of open_custom_page. It adds page flags: a normal page, a transparent page without the host backdrop, or a host-controlled page that fills the third level with an existing tab's controls.
+Purpose: The structured form of open_custom_page. It adds page flags: a normal page, a transparent page without the host backdrop, a host-controlled page that fills the third level with an existing tab's controls, a base-frame layout without the top tab bar, or a fullscreen canvas matching third-level pages.
 
-Parameters: CrimsonCustomPageOptions with struct_size equal to sizeof(CrimsonCustomPageOptions), flags (CRIMSON_PAGE_DEFAULT, CRIMSON_PAGE_TRANSPARENT, CRIMSON_PAGE_HOST_CONTROLS), the same callbacks set and user_data. With CRIMSON_PAGE_HOST_CONTROLS the page_id is the key of a tab the mod registered, and the host draws and handles its controls, so the callbacks may be left empty.
+Parameters: CrimsonCustomPageOptions with struct_size equal to sizeof(CrimsonCustomPageOptions), flags (CRIMSON_PAGE_DEFAULT, CRIMSON_PAGE_TRANSPARENT, CRIMSON_PAGE_HOST_CONTROLS, CRIMSON_PAGE_NO_TABBAR, CRIMSON_PAGE_FULLSCREEN), the same callbacks set and user_data. With CRIMSON_PAGE_HOST_CONTROLS the page_id is the key of a tab the mod registered, and the host draws and handles its controls, so the callbacks may be left empty. CRIMSON_PAGE_NO_TABBAR keeps the base frame (version label, decorative rules, and bottom keyguide) while removing the top tab bar and expanding the default canvas top; CRIMSON_PAGE_FULLSCREEN expands the canvas across the main 1920 by 1080 safe area while keeping the bottom keyguide and Esc back navigation.
 
 Returns: 1 when the page opened, 0 for a null argument, a wrong struct_size, a missing tab for HOST_CONTROLS, or an unknown mod. Hosts without the slot can still be used through open_custom_page.
 
@@ -2026,6 +2028,74 @@ Example (C++):
 
 ```cpp
 app.DrawPanelSheet(ctx.left, ctx.top, ctx.right, ctx.bottom, 0.95f);
+```
+
+See also: [Custom Pages and Rows](Pages.md).
+
+### 148. begin_scroll_area
+
+```c
+int (*begin_scroll_area)(float left, float top, float right, float bottom,
+                         const CrimsonScrollbarDrawOptions* options, float* out_new_offset);
+```
+
+C++ wrapper: crimson::Mod::BeginScrollArea(...) and crimson::App::BeginScrollArea(...)
+
+Purpose: Begins a clipped scroll container that draws the scrollbar, handles mouse wheel and thumb drag, and automatically scrolls focused embedded widgets into view during keyboard and gamepad navigation. Always pair a successful call with end_scroll_area.
+
+Parameters: viewport bounds in virtual coordinates, CrimsonScrollbarDrawOptions pointer, and optional out_new_offset pointer.
+
+Returns: 1 when the clip was pushed, 0 outside an active render callback, on invalid options, or on degenerate bounds.
+
+Ownership: synchronous render-thread call; no pointers retained.
+
+Example (C):
+
+```c
+if (CRIMSON_API_HAS(*api, begin_scroll_area) &&
+    api->begin_scroll_area(x, y, x + w, y + h, &sb, &scrollOffset)) {
+    api->draw_control("my_mod", "tab_main", "Feature.Toggle", x, y - scrollOffset, x + w - 16.0f, y - scrollOffset + 53.0f, NULL);
+    api->end_scroll_area();
+}
+```
+
+Example (C++):
+
+```cpp
+if (app.BeginScrollArea(x, y, x + w, y + h, sb, &scrollOffset)) {
+    app.DrawControl("tab_main", "Feature.Toggle", x, y - scrollOffset, x + w - 16.0f, y - scrollOffset + 53.0f);
+    app.EndScrollArea();
+}
+```
+
+See also: [Custom Pages and Rows](Pages.md).
+
+### 149. end_scroll_area
+
+```c
+void (*end_scroll_area)(void);
+```
+
+C++ wrapper: crimson::Mod::EndScrollArea() and crimson::App::EndScrollArea()
+
+Purpose: Ends the scroll container clip started by begin_scroll_area.
+
+Parameters: none.
+
+Returns: none.
+
+Ownership: synchronous render-thread call.
+
+Example (C):
+
+```c
+api->end_scroll_area();
+```
+
+Example (C++):
+
+```cpp
+app.EndScrollArea();
 ```
 
 See also: [Custom Pages and Rows](Pages.md).

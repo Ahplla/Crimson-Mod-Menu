@@ -2110,8 +2110,10 @@ inline bool LoadApi(CrimsonModMenuApiV1& out, HMODULE host = detail::HostModule(
     CMM_REQUIRE_ADVERTISED(draw_tab_bar);
     CMM_REQUIRE_ADVERTISED(draw_section_header);
     CMM_REQUIRE_ADVERTISED(draw_panel_sheet);
+    CMM_REQUIRE_ADVERTISED(begin_scroll_area);
+    CMM_REQUIRE_ADVERTISED(end_scroll_area);
 #undef CMM_REQUIRE_ADVERTISED
-    static_assert(offsetof(CrimsonModMenuApiV1, draw_panel_sheet) + sizeof(api.draw_panel_sheet) == sizeof(api),
+    static_assert(offsetof(CrimsonModMenuApiV1, end_scroll_area) + sizeof(api.end_scroll_area) == sizeof(api),
                   "Update LoadApi validation when extending CrimsonModMenuApiV1");
     std::memset(reinterpret_cast<unsigned char*>(&api)+api.struct_size,0,sizeof(api)-api.struct_size);
     out = api;
@@ -2663,11 +2665,23 @@ public:
             ? Api().draw_section_header(left, top, right, bottom, &options)
             : 0u;
     }
-    // 绘制原生 InkRow_Sheet 水墨底板。
-    // Draw a native InkRow_Sheet background plate.
+    // 绘制底板容器。
+    // Draw a background panel sheet.
     bool DrawPanelSheet(float left, float top, float right, float bottom, float opacity = 0.95f) const {
         return CRIMSON_API_HAS(Api(), draw_panel_sheet) &&
                Api().draw_panel_sheet(left, top, right, bottom, opacity) != 0;
+    }
+    // 开启带裁切与滚动条的滚动容器（须与 EndScrollArea 配对）。
+    // Begin a clipped scroll container with a scrollbar (pair with EndScrollArea).
+    bool BeginScrollArea(float left, float top, float right, float bottom,
+                         const CrimsonScrollbarDrawOptions& options, float* out_new_offset = nullptr) const {
+        return CRIMSON_API_HAS(Api(), begin_scroll_area) &&
+               Api().begin_scroll_area(left, top, right, bottom, &options, out_new_offset) != 0;
+    }
+    // 结束当前滚动容器裁切。
+    // End the current scroll container clip.
+    void EndScrollArea() const {
+        if (CRIMSON_API_HAS(Api(), end_scroll_area)) Api().end_scroll_area();
     }
     CrimsonDialogHandle ShowInputDialog(const CrimsonInputDialogOptions& options) const {
         return CRIMSON_API_HAS(Api(), show_input_dialog) ? Api().show_input_dialog(id_.c_str(), &options) : 0;
@@ -4467,6 +4481,13 @@ public:
     }
     bool DrawPanelSheet(float left, float top, float right, float bottom, float opacity = 0.95f) const {
         return mod_.DrawPanelSheet(left, top, right, bottom, opacity);
+    }
+    bool BeginScrollArea(float left, float top, float right, float bottom,
+                         const CrimsonScrollbarDrawOptions& options, float* out_new_offset = nullptr) const {
+        return mod_.BeginScrollArea(left, top, right, bottom, options, out_new_offset);
+    }
+    void EndScrollArea() const {
+        mod_.EndScrollArea();
     }
 
     bool SetOverlay(std::string layer_id, std::string display_name,

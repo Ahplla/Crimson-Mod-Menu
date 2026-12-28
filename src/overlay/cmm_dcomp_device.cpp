@@ -590,8 +590,8 @@ struct DcompBackend::Impl {
         }
         // 比较发生在回调之后，静止帧保留输入、动画和模组更新，同时省去上传、清屏、绘制和呈现。
         // Compare after callbacks so input, animation and mods still update on frames that skip uploads, clears, draws and presentation.
-        RECT dirty = damage.Compare(batch, requestedWidth, requestedHeight);
-        if (IsRectEmpty(&dirty)) return true;
+        const RECT frameDirty = damage.Compare(batch, requestedWidth, requestedHeight);
+        if (IsRectEmpty(&frameDirty)) return true;
         // 只在确有更新时消耗帧信号。队列积压时跳过 GPU 工作，长时间无信号则重新探测设备状态。
         // Consume a frame signal only for changes. Skip GPU work under backpressure and probe the device if signals stop.
         if (frameReady && !clearAfterResize) {
@@ -605,6 +605,11 @@ struct DcompBackend::Impl {
             busySince = 0;
         }
         const RECT full{0, 0, LONG(requestedWidth), LONG(requestedHeight)};
+        // 将帧间脏区与当前后台缓冲上次绘制内容的脏区合并，防止多缓冲翻转链局部呈现残留旧帧像素导致闪烁
+        // Union frame-to-frame damage with per-backbuffer damage so multi-buffer flip chains never leave stale pixels outside the dirty rect
+        const RECT bufferDirty = damage.CompareBuffer(bufferIndex, batch, requestedWidth, requestedHeight);
+        RECT dirty{};
+        UnionRect(&dirty, &frameDirty, &bufferDirty);
         // 尚未被整帧写过的缓冲不允许局部提交：首次呈现前必须整帧清除并重绘，避免把从未绘制的内容带上屏。
         // A buffer that has never been fully written must not take a partial submit: a full clear and redraw is mandatory before
         // its first present, so never-drawn content cannot reach the screen.
@@ -650,7 +655,7 @@ struct DcompBackend::Impl {
             ReleaseDeviceOnly();
             return false;
         }
-        damage.Presented(batch);
+        damage.PresentedBuffer(bufferIndex, batch);
         // 本缓冲已成功呈现，记录它已经被写过内容（局部提交只在已写过的缓冲上进行）
         // This buffer was presented successfully; record that it has been written (partial submits only happen on written buffers)
         bufferNeedsFullRedraw[bufferIndex] = false;

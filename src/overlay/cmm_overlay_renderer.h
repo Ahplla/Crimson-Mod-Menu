@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ui/cmm_ui_controller.h"
+#include "core/cmm_log.h"
 
 #include "rendering/cmm_gfx.h"
 #include "rendering/cmm_gfx.h"
@@ -60,7 +61,9 @@ public:
 
 private:
     OverlayRenderer() = default;
-    ~OverlayRenderer() { Release(); }
+    // 进程直接退出时跳过 Release()，避免在加载器锁内释放渲染资源
+    // Skip Release() during process termination to avoid releasing render resources under the loader lock
+    ~OverlayRenderer() { if (!IsProcessTerminating()) Release(); }
 
     // 内部 UI 控制器实例
     // Internal UI controller instance

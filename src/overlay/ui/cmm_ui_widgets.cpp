@@ -1674,6 +1674,13 @@ void RenderChromeAndTabbar(const RenderContext& ctx) {
         return;
     }
 
+    if (const auto cp = ModRegistry::Instance().GetActiveCustomPage();
+        cp.UsesCustomCanvas() && (cp.flags & CRIMSON_PAGE_NO_TABBAR)) {
+        // 去掉顶部页签栏的完全自绘页仅保留基础框架（版本号与装饰线），不再绘制页签栏与 LB/RB 提示。
+        // Full custom pages with CRIMSON_PAGE_NO_TABBAR retain the base frame (version label & deco lines) without tabs or LB/RB guides.
+        return;
+    }
+
     // tabbar.thtml:152 active-only-from-input-source="GamePad"：仅手柄模式显示 LT/RT，键鼠不显示 Q/E
     // tabbar.thtml:152 active-only-from-input-source="GamePad": LT/RT shown only in gamepad mode; Q/E not shown for keyboard/mouse
     if (ctx.device == InputDevice::Gamepad && ctx.model->inDetail && ctx.model->tabs.size() > 1u) {
@@ -2096,23 +2103,38 @@ void RenderCustomPage(const RenderContext& ctx) {
     const auto cp = ModRegistry::Instance().GetActiveCustomPage();
     if (!cp.active) return;
 
-    // [GameCSS] settingsview.css:57 #MainMenuDimmed：透明页面按调用方要求省略背景及底板，保留控件结构。
-    // [GameCSS] settingsview.css:57 #MainMenuDimmed: transparent pages omit the backdrop and sheet as requested while preserving controls.
-    if (!(cp.flags & CRIMSON_PAGE_TRANSPARENT)) OverlayAssets::Instance().DrawSprite(
-        ctx.dc, SpriteId::InkRow_Sheet,
-        gfx::MakeRect(Layout::kListLeft, Layout::kTabbarTop + Layout::kTabbarHeight + 10.0f,
-                    ctx.viewport.DecoVerX() - 10.0f, ctx.viewport.KeyguideY() - 16.0f),
-        0.95f);
+    const bool fullscreen = (cp.flags & CRIMSON_PAGE_FULLSCREEN) != 0u;
+    const bool noTabbar = (cp.flags & CRIMSON_PAGE_NO_TABBAR) != 0u;
+    const float sheetLeft = fullscreen ? Layout::kTabbarLeft : Layout::kListLeft;
+    const float sheetTop = (fullscreen || noTabbar)
+        ? Layout::kTabbarTop
+        : (Layout::kTabbarTop + Layout::kTabbarHeight + 10.0f);
+    const float sheetRight = fullscreen
+        ? (ctx.viewport.viewW - Layout::kTabbarLeft)
+        : (ctx.viewport.DecoVerX() - 10.0f);
+    const float sheetBottom = ctx.viewport.KeyguideY() - 16.0f;
+
+    // [GameCSS] settingsview.css:57 #MainMenuDimmed：透明页面按调用方要求省略背景及底板；非透明页使用暗炭底板与颗粒，避免拉伸单行纹理。
+    // [GameCSS] settingsview.css:57 #MainMenuDimmed: transparent pages omit the backdrop and sheet; non-transparent pages use a dark charcoal sheet with noise instead of a stretched row texture.
+    if (!(cp.flags & CRIMSON_PAGE_TRANSPARENT)) {
+        const gfx::Rect sheetRect = gfx::MakeRect(sheetLeft, sheetTop, sheetRight, sheetBottom);
+        if (auto* bg = ctx.theme->BrushByColor(gfx::MakeColor(0x16 / 255.0f, 0x15 / 255.0f, 0x13 / 255.0f, 0.56f))) {
+            ctx.dc->FillRectangle(sheetRect, bg);
+        }
+        OverlayAssets::Instance().DrawTiled(ctx.dc, SpriteId::Tile_Noise_Dark, sheetRect, 0.10f);
+        ctx.theme->DrawHorizontalFadeLine(ctx.dc, sheetRect.left, sheetRect.top, sheetRect.right - sheetRect.left, 1.0f,
+                                          gfx::MakeColor(246.0f / 255.0f, 240.0f / 255.0f, 240.0f / 255.0f, 0.10f));
+    }
 
     CrimsonCustomRenderContext crCtx{};
     crCtx.d2d1_render_target = nullptr;
     // 绘制目标自带字体栈与排版，自绘页面不再需要独立字体工厂。
     // The drawing target owns its font stack and layout, so custom pages need no separate text factory.
     crCtx.dwrite_factory = nullptr;
-    crCtx.left = Layout::kListLeft + 20.0f;
-    crCtx.top = Layout::kTabbarTop + Layout::kTabbarHeight + 20.0f;
-    crCtx.right = ctx.viewport.DecoVerX() - 20.0f;
-    crCtx.bottom = ctx.viewport.KeyguideY() - 26.0f;
+    crCtx.left = sheetLeft + 20.0f;
+    crCtx.top = sheetTop + 10.0f;
+    crCtx.right = sheetRight - 10.0f;
+    crCtx.bottom = sheetBottom - 10.0f;
     crCtx.mouse_x = ctx.mouseX;
     crCtx.mouse_y = ctx.mouseY;
     crCtx.focused = 1;
@@ -2128,23 +2150,33 @@ void RenderCustomPage(const RenderContext& ctx) {
 void RenderCustomTab(const RenderContext& ctx, const RegisteredCustomPageBinding& binding) {
     if (!binding.callbacks.on_render) return;
 
-    // [GameCSS] settingsview.css:57 #MainMenuDimmed：透明页签按调用方要求省略底板。
-    // [GameCSS] settingsview.css:57 #MainMenuDimmed: transparent tabs omit the sheet as requested.
+    const bool fullscreen = (binding.flags & CRIMSON_PAGE_FULLSCREEN) != 0u;
+    const float sheetLeft = fullscreen ? Layout::kTabbarLeft : Layout::kListLeft;
+    const float sheetTop = ctx.viewport.ListTop() - 4.0f;
+    const float sheetRight = fullscreen
+        ? (ctx.viewport.viewW - Layout::kTabbarLeft)
+        : (ctx.viewport.DecoVerX() - 10.0f);
+    const float sheetBottom = ctx.viewport.KeyguideY() - 16.0f;
+
+    // [GameCSS] settingsview.css:57 #MainMenuDimmed：透明页签按调用方要求省略底板；非透明页签使用暗炭底板与颗粒。
+    // [GameCSS] settingsview.css:57 #MainMenuDimmed: transparent tabs omit the sheet; non-transparent tabs use a dark charcoal sheet with noise.
     if (!(binding.flags & CRIMSON_PAGE_TRANSPARENT)) {
-        OverlayAssets::Instance().DrawSprite(
-            ctx.dc, SpriteId::InkRow_Sheet,
-            gfx::MakeRect(Layout::kListLeft, ctx.viewport.ListTop() - 4.0f,
-                          ctx.viewport.DecoVerX() - 10.0f, ctx.viewport.KeyguideY() - 16.0f),
-            0.95f);
+        const gfx::Rect sheetRect = gfx::MakeRect(sheetLeft, sheetTop, sheetRight, sheetBottom);
+        if (auto* bg = ctx.theme->BrushByColor(gfx::MakeColor(0x16 / 255.0f, 0x15 / 255.0f, 0x13 / 255.0f, 0.56f))) {
+            ctx.dc->FillRectangle(sheetRect, bg);
+        }
+        OverlayAssets::Instance().DrawTiled(ctx.dc, SpriteId::Tile_Noise_Dark, sheetRect, 0.10f);
+        ctx.theme->DrawHorizontalFadeLine(ctx.dc, sheetRect.left, sheetRect.top, sheetRect.right - sheetRect.left, 1.0f,
+                                          gfx::MakeColor(246.0f / 255.0f, 240.0f / 255.0f, 240.0f / 255.0f, 0.10f));
     }
 
     CrimsonCustomRenderContext crCtx{};
     crCtx.d2d1_render_target = nullptr;
     crCtx.dwrite_factory = nullptr;
-    crCtx.left = Layout::kListLeft + 20.0f;
-    crCtx.top = ctx.viewport.ListTop() + 6.0f;
-    crCtx.right = ctx.viewport.DecoVerX() - 20.0f;
-    crCtx.bottom = ctx.viewport.KeyguideY() - 26.0f;
+    crCtx.left = sheetLeft + 20.0f;
+    crCtx.top = sheetTop + 10.0f;
+    crCtx.right = sheetRight - 10.0f;
+    crCtx.bottom = sheetBottom - 10.0f;
     crCtx.mouse_x = ctx.mouseX;
     crCtx.mouse_y = ctx.mouseY;
     crCtx.focused = 1;

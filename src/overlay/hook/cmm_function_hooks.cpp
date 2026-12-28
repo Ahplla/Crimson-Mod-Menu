@@ -401,6 +401,25 @@ bool DecodeFunctionEntryDetour(const std::uint8_t* entry,
     return true;
 }
 
+// 沿入口跳转穿透无模块归属的中继跳板（如 MinHook 跨 2GB relay），最多追踪 maxHops 跳
+// Follow entry jumps through unowned relay stubs (such as MinHook's >2GB relay) for up to maxHops hops
+const void* ResolveFunctionEntryDetourTarget(const void* entry,
+                                             std::size_t maxHops) {
+    const void* current = entry;
+    for (std::size_t hop = 0; hop < maxHops && current; ++hop) {
+        FunctionEntryDetour detour{};
+        if (!DecodeFunctionEntryDetour(
+                static_cast<const std::uint8_t*>(current), &detour)) {
+            break;
+        }
+        current = detour.destination;
+        // 落点已归属具体 PE 模块时停止追踪，避免穿透第三方 Hook 本身
+        // Stop once the destination belongs to a concrete PE module so we do not pierce third-party hooks themselves
+        if (HookModuleNameString(current) != "unknown") break;
+    }
+    return current;
+}
+
 // 把地址所属模块名安全拷贝到调用方缓冲区（截断保底）并返回该缓冲区
 // Safely copy the module name for the address into the caller's buffer (truncation-safe) and return it
 const char* HookModuleNameForAddress(const void* address, char* buffer,

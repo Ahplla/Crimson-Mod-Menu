@@ -1,6 +1,7 @@
 #pragma once
 
 #include "cmm_sprite_catalog.h"
+#include "core/cmm_log.h"
 #include "ui/cmm_ui_fourway.h"
 #include "ui/cmm_ui_texture.h"
 
@@ -160,7 +161,9 @@ public:
 
 private:
     OverlayAssets() = default;
-    ~OverlayAssets() { ReleaseResources(); }
+    // 进程直接退出时跳过 ReleaseResources()，避免在加载器锁内释放 GPU 位图与图集资源
+    // Skip ReleaseResources() during process termination to avoid releasing GPU bitmap and atlas resources under the loader lock
+    ~OverlayAssets() { if (!IsProcessTerminating()) ReleaseResources(); }
 
     // 由图集源区域创建平铺位图
     // Create a tile bitmap from an atlas source region

@@ -125,10 +125,10 @@ struct CapturedD3D12Queue {
     }
 };
 
-// 保护捕获表的互斥锁、环形槽位数组与下一个写入槽位下标
-// Mutex guarding the capture table, the ring-buffer slot array, and the next write slot index
+// 保护捕获表的互斥锁、环形槽位数组（进程期分配，避免 ExitProcess 静态析构在加载器锁内释放交换链）与下一个写入槽位下标
+// Mutex guarding the capture table, the process-lifetime ring-buffer slot array (avoids releasing swap chains under the loader lock during ExitProcess), and the next write slot index
 std::mutex g_capturedD3D12QueueMutex;
-std::array<CapturedD3D12Queue, kMaxCapturedQueues> g_capturedD3D12Queues{};
+auto& g_capturedD3D12Queues = *new std::array<CapturedD3D12Queue, kMaxCapturedQueues>{};
 std::size_t g_nextCapturedD3D12QueueSlot = 0;
 
 // 应用链与内部链的 ResizeBuffers1 队列相互独立。不能按窗口猜测队列。
@@ -960,6 +960,8 @@ void ApplyPendingColor(std::uintptr_t identity, std::uintptr_t pairedIdentity) {
         }
     }
 
+    // 由宿主全局开关或模组 CRIMSON_OVERLAY_PRE_FG 共同决定是否在插帧前提交渲染；默认开启插帧前，不可用时自动回退到插帧后合成
+    // Decide pre-FG submission from the host toggle or any mod's CRIMSON_OVERLAY_PRE_FG; enabled by default and falls back to post-FG compositing when unavailable
     const bool wantsPreFg = postFgActive && g_hasPreFgLayersCb && g_hasPreFgLayersCb();
     if (!wantsPreFg && g_preFgBackend.IsBound()) g_preFgBackend.TryReleaseGpuResourcesWithoutWait();
     if (postFgActive) {
@@ -1495,13 +1497,15 @@ void DiagnoseSwapChainHookEntry(const SwapChainHookSlots& slots) {
         const ULONGLONG now = GetTickCount64();
         if (now < g_swapChainEntryLogTick.load(std::memory_order_relaxed)) return;
         g_swapChainEntryLogTick.store(now + 10000, std::memory_order_relaxed);
-        // 解码入口跳转，记录当前占据入口的模块名，地址打码
-        // Decode the entry jump and record the module currently occupying the entry, with the address redacted
+        // 解码入口跳转并穿透无模块中继，记录当前占据入口的模块名，地址打码
+        // Decode the entry jump (piercing unowned relays) and record the module currently occupying the entry, with the address redacted
         FunctionEntryDetour detour{};
         const bool jumped = DecodeFunctionEntryDetour(
             static_cast<const std::uint8_t*>(check.target), &detour);
+        const void* resolvedTarget =
+            jumped ? ResolveFunctionEntryDetourTarget(check.target) : check.target;
         char entryModule[64] = "n/a";
-        HookModuleNameForAddress(jumped ? detour.destination : check.target,
+        HookModuleNameForAddress(resolvedTarget,
                                  entryModule, sizeof(entryModule));
         LogWarn("swap_chain_hook_entry_foreign=1; slot=%s; entry_module=%s; "
                 "entry_jumped=%d; action=diagnose_only; target_location_redacted=1",
@@ -1583,7 +1587,8 @@ void LogSwapChainIntegritySnapshotLine(const HookSnapshot& sample) {
         if (DecodeFunctionEntryDetour(
                 static_cast<const std::uint8_t*>(target), &detour)) {
             info.entryJumped = true;
-            HookModuleNameForAddress(detour.destination, entryOwnerModule,
+            const void* resolvedTarget = ResolveFunctionEntryDetourTarget(target);
+            HookModuleNameForAddress(resolvedTarget, entryOwnerModule,
                                      entryOwnerModuleSize);
             info.entryOwnerModule = entryOwnerModule;
             if (hookedByPool) info.entryOurs = ownsEntry(target);

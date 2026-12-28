@@ -2581,7 +2581,9 @@ DWORD WINAPI RegisterWorker(void*) {
             tb.titles = zh ? subTitlesZh : subTitlesEn;
             tb.tab_count = 2;
             tb.active_index = s_showcase.subTab;
-            g_client.Api().draw_tab_bar(x, ctx->top + 14.0f, x + w, ctx->top + 56.0f, &tb, &s_showcase.subTab);
+            // 使用标准 32px 高度（21px 页签文字区 + 11px 底部指示线空间）
+            // Use the standard 32px height (21px tab label box + 11px bottom underline space)
+            g_client.Api().draw_tab_bar(x, ctx->top + 14.0f, x + w, ctx->top + 46.0f, &tb, &s_showcase.subTab);
 
             CrimsonScrollbarDrawOptions sb{};
             sb.struct_size = sizeof(sb);
@@ -2656,7 +2658,7 @@ DWORD WINAPI RegisterWorker(void*) {
         if (g_client.Api().register_mod(&regPage)) {
             CrimsonCustomPageOptions opts{};
             opts.struct_size = sizeof(opts);
-            opts.flags = CRIMSON_PAGE_DEFAULT;
+            opts.flags = CRIMSON_PAGE_NO_TABBAR;
             opts.callbacks.on_render = [](const char*, const CrimsonCustomRenderContext* ctx, void*) {
                 // 使用共享渲染回调绘制完全自绘入口页
                 // Render the direct third-level custom entry page using the shared showcase canvas
@@ -2665,25 +2667,34 @@ DWORD WINAPI RegisterWorker(void*) {
                     const bool zh = ctx->lang_code && std::strncmp(ctx->lang_code, "zho", 3) == 0;
                     const float x = ctx->left + 20.0f;
                     const float w = std::min(760.0f, (ctx->right - ctx->left) - 60.0f);
-                    g_client.Api().draw_panel_sheet(ctx->left + 8.0f, ctx->top + 8.0f, ctx->right - 8.0f, ctx->bottom - 8.0f, 0.92f);
                     const char* subTitlesEn[] = {"Controls", "Widgets & Theme"};
-                    const char* subTitlesZh[] = {"嵌入式控件", "原生组件与配色"};
+                    const char* subTitlesZh[] = {"嵌入式控件", "组件与配色"};
                     CrimsonTabBarDrawOptions tb{};
                     tb.struct_size = sizeof(tb);
                     tb.titles = zh ? subTitlesZh : subTitlesEn;
                     tb.tab_count = 2;
                     tb.active_index = s_showcase.subTab;
-                    g_client.Api().draw_tab_bar(x, ctx->top + 14.0f, x + w, ctx->top + 56.0f, &tb, &s_showcase.subTab);
+                    // 使用标准 32px 高度（21px 页签文字区 + 11px 底部指示线空间）
+                    // Use the standard 32px height (21px tab label box + 11px bottom underline space)
+                    g_client.Api().draw_tab_bar(x, ctx->top + 14.0f, x + w, ctx->top + 46.0f, &tb, &s_showcase.subTab);
+                    // 限定可视区高度小于内容总高度，确保滚动条与滚轮、拖动及焦点自动跟随均可直接测试
+                    // Cap viewport height below content height so scrollbar, wheel, thumb drag, and focus auto-scroll are directly testable
+                    const float scrollTop = ctx->top + 68.0f;
+                    const float viewportH = std::clamp((ctx->bottom - scrollTop) - 24.0f, 220.0f, 360.0f);
+                    const float scrollBottom = scrollTop + viewportH;
+                    const float contentH = (s_showcase.subTab == 0u && s_showcase.sectionExpanded) ? 620.0f : 320.0f;
                     CrimsonScrollbarDrawOptions sb{};
                     sb.struct_size = sizeof(sb);
                     sb.offset = s_showcase.scrollOffset;
-                    sb.content_height = 680.0f;
-                    sb.viewport_height = std::max(200.0f, (ctx->bottom - ctx->top) - 90.0f);
-                    g_client.Api().draw_scrollbar(x, ctx->top + 68.0f, x + w + 24.0f, ctx->bottom - 20.0f, &sb, &s_showcase.scrollOffset);
-                    const float yBase = ctx->top + 72.0f - s_showcase.scrollOffset;
+                    sb.content_height = contentH;
+                    sb.viewport_height = viewportH;
+                    const bool inScroll = g_client.Api().begin_scroll_area(
+                        x, scrollTop, x + w + 24.0f, scrollBottom, &sb, &s_showcase.scrollOffset) != 0;
+                    const float yBase = scrollTop + 4.0f - s_showcase.scrollOffset;
                     CrimsonSectionHeaderDrawOptions sec{};
                     sec.struct_size = sizeof(sec);
-                    sec.title = zh ? "可折叠分组（点击切换）" : "Collapsible Section (Click to Toggle)";
+                    sec.title = zh ? "可折叠分组（鼠标滚轮 & 拖动右侧滚动条 & 手柄上下导航自动滚动）"
+                                   : "Collapsible Section (Wheel & Drag Scrollbar & Pad Auto-Scroll)";
                     sec.flags = CRIMSON_SECTION_HEADER_COLLAPSIBLE | (s_showcase.sectionExpanded ? CRIMSON_SECTION_HEADER_EXPANDED : 0u);
                     if (g_client.Api().draw_section_header(x, yBase, x + w, yBase + 46.0f, &sec) & CRIMSON_CONTROL_STATE_ACTIVATED) {
                         s_showcase.sectionExpanded = !s_showcase.sectionExpanded;
@@ -2710,6 +2721,17 @@ DWORD WINAPI RegisterWorker(void*) {
                         kgIcon.gamepad_button = 0x0300u;
                         g_client.Api().draw_keyguide(x + 300.0f, yBase + 60.0f, x + 420.0f, yBase + 100.0f, &kgIcon);
                     }
+                    if (inScroll) g_client.Api().end_scroll_area();
+                    char scrollHint[192]{};
+                    std::snprintf(scrollHint, sizeof(scrollHint),
+                        zh ? "滚动容器演示：偏移 %.0f px，内容 %.0f px，可视区 %.0f px（滚轮、拖动右侧滑块、方向键自动滚动）"
+                           : "Scroll Area: Offset %.0f px, Content %.0f px, Viewport %.0f px (Wheel, Thumb Drag, Auto-Scroll)",
+                        s_showcase.scrollOffset, contentH, viewportH);
+                    CrimsonSectionHeaderDrawOptions hintSec{};
+                    hintSec.struct_size = sizeof(hintSec);
+                    hintSec.title = scrollHint;
+                    hintSec.flags = 0u;
+                    g_client.Api().draw_section_header(x, scrollBottom + 8.0f, x + w, scrollBottom + 44.0f, &hintSec);
                 }
             };
             s_customPageMod.SetModCustomPage("showcase_home", &opts);

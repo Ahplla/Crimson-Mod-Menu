@@ -776,7 +776,30 @@ bool ModRegistry::RegisterMod(const CrimsonModRegistration* reg, std::uint64_t* 
     mod.mod_author = SafeStr(reg->mod_author);
     mod.has_homepage = (reg->has_homepage != 0);
     mod.user_data = reg->user_data;
-    mod.callbackModule = RetainCallbackModule(reg->get_tab_content ? reinterpret_cast<void(*)()>(reg->get_tab_content) : reinterpret_cast<void(*)()>(reg->get_mod_info));
+    // 依次从注册结构中的任意可用回调提取所属模块，避免只注册页签或保存回调的原生模组缺少 callbackModule
+    // Resolve the owning module from any available registration callback so native mods without get_tab_content/get_mod_info still retain callbackModule
+    void (*moduleProbe)() = nullptr;
+    for (const void* fn : {
+             reinterpret_cast<const void*>(reg->get_tab_content),
+             reinterpret_cast<const void*>(reg->get_mod_info),
+             reinterpret_cast<const void*>(reg->get_tabs),
+             reinterpret_cast<const void*>(reg->get_homepage),
+             reinterpret_cast<const void*>(reg->on_setting_changed),
+             reinterpret_cast<const void*>(reg->on_item_activated),
+             reinterpret_cast<const void*>(reg->on_button_clicked),
+             reinterpret_cast<const void*>(reg->reset_defaults),
+             reinterpret_cast<const void*>(reg->on_save_config),
+             reinterpret_cast<const void*>(reg->on_custom_row_render),
+             reinterpret_cast<const void*>(reg->on_custom_row_input),
+             reinterpret_cast<const void*>(reg->on_custom_row_enter),
+             reinterpret_cast<const void*>(reg->on_custom_row_exit),
+         }) {
+        if (fn) {
+            std::memcpy(&moduleProbe, &fn, sizeof(moduleProbe));
+            break;
+        }
+    }
+    mod.callbackModule = RetainCallbackModule(moduleProbe);
     mod.get_mod_info = reg->get_mod_info;
     mod.get_tabs = reg->get_tabs;
     mod.get_tab_content = reg->get_tab_content;
@@ -2694,9 +2717,10 @@ bool ModRegistry::DispatchCustomRowInput(const std::string& mod_id, const std::s
 // Open a third-level custom page; if another page is active, fire its on_exit first
 bool ModRegistry::OpenCustomPage(const std::string& mod_id, const std::string& page_id, const CrimsonModCustomPageCallbacks* callbacks,
                                  void* user_data, std::uint32_t flags, std::shared_ptr<void> callback_data) {
+    constexpr std::uint32_t kCanvasPageFlagMask = CRIMSON_PAGE_TRANSPARENT | CRIMSON_PAGE_NO_TABBAR | CRIMSON_PAGE_FULLSCREEN;
+    const bool hostControls = (flags == CRIMSON_PAGE_HOST_CONTROLS);
     if (mod_id.empty() || page_id.empty() || !callbacks ||
-        (flags != CRIMSON_PAGE_DEFAULT && flags != CRIMSON_PAGE_TRANSPARENT && flags != CRIMSON_PAGE_HOST_CONTROLS)) return false;
-    const bool hostControls = flags == CRIMSON_PAGE_HOST_CONTROLS;
+        (!hostControls && (flags & ~kCanvasPageFlagMask) != 0u)) return false;
     if (hostControls && (callbacks->on_render || callbacks->on_input || callbacks->on_enter || callbacks->on_exit)) return false;
     ActiveCustomPage prev;
     {
@@ -2823,9 +2847,10 @@ bool ModRegistry::DispatchCustomPageInput(const CrimsonCustomInputEvent& ev) {
 bool ModRegistry::SetTabCustomPage(const std::string& mod_id, const std::string& tab_key,
                                    const CrimsonCustomPageOptions* options, std::shared_ptr<void> callback_data) {
     if (mod_id.empty() || tab_key.empty()) return false;
+    constexpr std::uint32_t kCanvasPageFlagMask = CRIMSON_PAGE_TRANSPARENT | CRIMSON_PAGE_NO_TABBAR | CRIMSON_PAGE_FULLSCREEN;
     if (options) {
         if (options->struct_size != sizeof(*options)) return false;
-        if (options->flags != CRIMSON_PAGE_DEFAULT && options->flags != CRIMSON_PAGE_TRANSPARENT) return false;
+        if ((options->flags & ~kCanvasPageFlagMask) != 0u) return false;
     }
     std::lock_guard<std::mutex> lock(m_mutex);
     const bool mod_exists = std::any_of(m_mods.begin(), m_mods.end(), [&](const RegisteredMod& m) { return m.mod_id == mod_id; });
@@ -2854,9 +2879,10 @@ bool ModRegistry::SetTabCustomPage(const std::string& mod_id, const std::string&
 bool ModRegistry::SetModCustomPage(const std::string& mod_id, const std::string& page_id,
                                    const CrimsonCustomPageOptions* options, std::shared_ptr<void> callback_data) {
     if (mod_id.empty()) return false;
+    constexpr std::uint32_t kCanvasPageFlagMask = CRIMSON_PAGE_TRANSPARENT | CRIMSON_PAGE_NO_TABBAR | CRIMSON_PAGE_FULLSCREEN;
     if (options) {
         if (page_id.empty() || options->struct_size != sizeof(*options)) return false;
-        if (options->flags != CRIMSON_PAGE_DEFAULT && options->flags != CRIMSON_PAGE_TRANSPARENT) return false;
+        if ((options->flags & ~kCanvasPageFlagMask) != 0u) return false;
     }
     std::lock_guard<std::mutex> lock(m_mutex);
     const bool mod_exists = std::any_of(m_mods.begin(), m_mods.end(), [&](const RegisteredMod& m) { return m.mod_id == mod_id; });
@@ -2927,26 +2953,58 @@ bool ModRegistry::OpenCustomPageFromBinding(const std::string& mod_id, const Reg
     return true;
 }
 
-bool ModRegistry::FindRegisteredItem(const std::string& mod_id, const std::string& tab_key, const std::string& item_key, RegisteredItem& out_item) {
+bool ModRegistry::FindRegisteredItem(const std::string& mod_id, const std::string& tab_key, const std::string& item_key, RegisteredItem& out_item,
+                                     std::size_t* out_mod_index, std::size_t* out_tab_index,
+                                     std::size_t* out_sec_index, std::size_t* out_item_index) {
     if (mod_id.empty() || tab_key.empty() || item_key.empty()) return false;
     std::size_t modIndex = SIZE_MAX;
     std::size_t tabIndex = SIZE_MAX;
     bool needTabs = false;
     bool needContent = false;
+    // 热路径单锁直接完成查找；仅在首次懒加载页签或内容时才获取当前语言并补充加载
+    // Fast single-lock lookup on the hot path; only fetch language and lazy-load when tabs or content are not yet loaded
     {
         std::lock_guard<std::mutex> lock(m_mutex);
         for (std::size_t m = 0; m < m_mods.size(); ++m) {
-            if (m_mods[m].mod_id == mod_id) {
-                modIndex = m;
-                needTabs = !m_mods[m].tabs_loaded;
+            const auto& mod = m_mods[m];
+            if (mod.mod_id != mod_id) continue;
+            modIndex = m;
+            if (!mod.tabs_loaded) {
+                needTabs = true;
                 break;
             }
+            for (std::size_t t = 0; t < mod.tabs.size(); ++t) {
+                const auto& tab = mod.tabs[t];
+                if (tab.key != tab_key) continue;
+                tabIndex = t;
+                if (!tab.content_loaded) {
+                    needContent = true;
+                    break;
+                }
+                for (std::size_t s = 0; s < tab.sections.size(); ++s) {
+                    const auto& sec = tab.sections[s];
+                    for (std::size_t i = 0; i < sec.items.size(); ++i) {
+                        const auto& item = sec.items[i];
+                        if (item.key == item_key) {
+                            out_item = item;
+                            if (out_mod_index) *out_mod_index = m;
+                            if (out_tab_index) *out_tab_index = t;
+                            if (out_sec_index) *out_sec_index = s;
+                            if (out_item_index) *out_item_index = i;
+                            return true;
+                        }
+                    }
+                }
+                return false;
+            }
+            if (!needContent) return false;
+            break;
         }
     }
     if (modIndex == SIZE_MAX) return false;
     const std::string lang = I18nManager::Instance().GetActiveLanguage();
-    if (needTabs) EnsureModTabsLoaded(modIndex, lang);
-    {
+    if (needTabs) {
+        EnsureModTabsLoaded(modIndex, lang);
         std::lock_guard<std::mutex> lock(m_mutex);
         for (std::size_t m = 0; m < m_mods.size(); ++m) {
             if (m_mods[m].mod_id != mod_id) continue;
@@ -2964,14 +3022,22 @@ bool ModRegistry::FindRegisteredItem(const std::string& mod_id, const std::strin
     if (tabIndex == SIZE_MAX) return false;
     if (needContent) EnsureTabContentLoaded(modIndex, tabIndex, lang);
     std::lock_guard<std::mutex> lock(m_mutex);
-    for (const auto& mod : m_mods) {
+    for (std::size_t m = 0; m < m_mods.size(); ++m) {
+        const auto& mod = m_mods[m];
         if (mod.mod_id != mod_id) continue;
-        for (const auto& tab : mod.tabs) {
+        for (std::size_t t = 0; t < mod.tabs.size(); ++t) {
+            const auto& tab = mod.tabs[t];
             if (tab.key != tab_key) continue;
-            for (const auto& sec : tab.sections) {
-                for (const auto& item : sec.items) {
+            for (std::size_t s = 0; s < tab.sections.size(); ++s) {
+                const auto& sec = tab.sections[s];
+                for (std::size_t i = 0; i < sec.items.size(); ++i) {
+                    const auto& item = sec.items[i];
                     if (item.key == item_key) {
                         out_item = item;
+                        if (out_mod_index) *out_mod_index = m;
+                        if (out_tab_index) *out_tab_index = t;
+                        if (out_sec_index) *out_sec_index = s;
+                        if (out_item_index) *out_item_index = i;
                         return true;
                     }
                 }

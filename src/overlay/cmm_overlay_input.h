@@ -509,6 +509,9 @@ private:
     // 输入法伪字符使用独立保护区，并在迟到字符检查后结束保护。
     // Use a separate guard for IME characters and end it after checking for a delayed character.
     bool ConsumeImeShortcutCharacter(wchar_t character) noexcept;
+    // 统一判断是否应拦截 Ctrl 快捷键期间由 WM_CHAR、WM_UNICHAR 或输入法结果串回显的字符。
+    // Unified check for whether a character echoed by WM_CHAR, WM_UNICHAR, or IME result strings during a Ctrl shortcut should be swallowed.
+    bool ShouldSwallowShortcutCharacter(wchar_t character, bool allowAltGr = false) const noexcept;
     // 清空全部快捷键保护，使新编辑会话不会拦截新的输入。
     // Clear every shortcut guard so a new edit session never blocks fresh input.
     void ClearTextShortcutGuards() noexcept;

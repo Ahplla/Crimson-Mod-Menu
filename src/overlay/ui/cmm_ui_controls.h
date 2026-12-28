@@ -38,6 +38,10 @@ struct EmbeddedControlSession {
     std::string focused_mod_id;
     std::string focused_tab_key;
     std::string focused_item_key;
+    gfx::Rect focused_section_bounds{};
+    bool has_focused_section = false;
+    gfx::Rect focused_keyguide_bounds{};
+    bool has_focused_keyguide = false;
 
     // 供本次 on_render 期间的 draw_control 返回的累积标志（按 mod+tab+item 键索引）
     // Accumulated flags returned by draw_control during on_render (keyed by mod+tab+item)
@@ -72,12 +76,14 @@ struct EmbeddedControlSession {
         float thumb_h = 0.0f;
         float pending_offset = 0.0f;
         bool has_pending_offset = false;
+        bool is_scroll_area = false;
     };
     std::vector<EmbeddedScrollbarRecord> staging_scrollbars;
     std::vector<EmbeddedScrollbarRecord> active_scrollbars;
     std::vector<EmbeddedScrollbarRecord> pending_scrollbar_updates;
     int dragging_scrollbar_index = -1;
     float dragging_scrollbar_grab_y = 0.0f;
+    int scroll_clip_depth = 0;
 
     struct EmbeddedTabBarRecord {
         gfx::Rect area{};
@@ -90,6 +96,19 @@ struct EmbeddedControlSession {
     std::vector<EmbeddedTabBarRecord> active_tabbars;
     std::vector<EmbeddedTabBarRecord> pending_tabbar_updates;
 
+    // 每个嵌入式页签栏实例的跨帧动画状态（与主菜单页签栏对齐）
+    // Per-instance cross-frame animation state for embedded tab bars (aligned with the main menu tab bar)
+    struct EmbeddedTabBarAnimState {
+        gfx::Rect area{};
+        std::uint32_t active_index = 0;
+        std::size_t exiting_index = SIZE_MAX;
+        std::uint64_t switch_start_tick = 0;
+        std::uint64_t last_tick = 0;
+        float hover_alpha = 0.0f;
+        bool initialized = false;
+    };
+    std::vector<EmbeddedTabBarAnimState> tabbar_anims;
+
     struct EmbeddedSectionRecord {
         gfx::Rect bounds{};
     };
@@ -101,6 +120,10 @@ struct EmbeddedControlSession {
         focused_mod_id.clear();
         focused_tab_key.clear();
         focused_item_key.clear();
+        focused_section_bounds = {};
+        has_focused_section = false;
+        focused_keyguide_bounds = {};
+        has_focused_keyguide = false;
         pending_flags.clear();
         staging_controls.clear();
         active_controls.clear();
@@ -115,6 +138,7 @@ struct EmbeddedControlSession {
         staging_tabbars.clear();
         active_tabbars.clear();
         pending_tabbar_updates.clear();
+        tabbar_anims.clear();
         staging_sections.clear();
         active_sections.clear();
         pending_section_activations.clear();
@@ -139,6 +163,28 @@ struct EmbeddedControlSession {
             }
         }
         return 0u;
+    }
+
+    void ClearFocus() noexcept {
+        focused_mod_id.clear();
+        focused_tab_key.clear();
+        focused_item_key.clear();
+        focused_section_bounds = {};
+        has_focused_section = false;
+        focused_keyguide_bounds = {};
+        has_focused_keyguide = false;
+    }
+
+    static bool RectMatchesApprox(const gfx::Rect& a, const gfx::Rect& b) noexcept {
+        return std::fabs(a.left - b.left) <= 2.0f && std::fabs(a.top - b.top) <= 2.0f;
+    }
+
+    bool IsSectionFocused(const gfx::Rect& bounds) const noexcept {
+        return has_focused_section && RectMatchesApprox(focused_section_bounds, bounds);
+    }
+
+    bool IsKeyguideFocused(const gfx::Rect& bounds) const noexcept {
+        return has_focused_keyguide && RectMatchesApprox(focused_keyguide_bounds, bounds);
     }
 
     bool IsFocused(const std::string& modId, const std::string& tabKey, const std::string& itemKey) const noexcept {

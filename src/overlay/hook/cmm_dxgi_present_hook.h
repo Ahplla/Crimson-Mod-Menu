@@ -1,6 +1,7 @@
 #pragma once
 
 #include "cmm_present_backend.h"
+#include "core/cmm_log.h"
 
 #include <windows.h>
 #include <cstddef>
@@ -135,7 +136,9 @@ public:
 
 private:
     DxgiPresentHookEngine() = default;
-    ~DxgiPresentHookEngine() { Stop(); }
+    // 进程直接退出（未调用 CrimsonModMenu_Shutdown）时跳过 Stop()，避免在加载器锁内等待线程或释放 DXGI/D3D12 交换链导致与 WSI 线程死锁
+    // Skip Stop() during process termination (without CrimsonModMenu_Shutdown) to avoid loader-lock deadlocks against WSI threads when draining or releasing DXGI/D3D12 swap chains
+    ~DxgiPresentHookEngine() { if (!IsProcessTerminating()) Stop(); }
 };
 
 #ifdef CMM_UNIT_TESTS

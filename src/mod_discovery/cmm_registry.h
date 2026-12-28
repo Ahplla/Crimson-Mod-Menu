@@ -906,7 +906,9 @@ public:
     bool OpenCustomPageFromBinding(const std::string& mod_id, const RegisteredCustomPageBinding& binding, bool return_to_game);
     // 按稳定键查找已注册设置项快照（供自绘页 draw_control 使用，必要时按需加载页签内容）
     // Look up a registered setting item snapshot by stable keys (used by custom-page draw_control, lazy-loading tab content when needed)
-    bool FindRegisteredItem(const std::string& mod_id, const std::string& tab_key, const std::string& item_key, RegisteredItem& out_item);
+    bool FindRegisteredItem(const std::string& mod_id, const std::string& tab_key, const std::string& item_key, RegisteredItem& out_item,
+                            std::size_t* out_mod_index = nullptr, std::size_t* out_tab_index = nullptr,
+                            std::size_t* out_sec_index = nullptr, std::size_t* out_item_index = nullptr);
 
     // 屏幕上可见配置项快照（由 UI 布局在菜单打开时更新，菜单关闭时清空）
     // On-screen visible items snapshot (updated by the UI layout while the menu is open, cleared when closed)

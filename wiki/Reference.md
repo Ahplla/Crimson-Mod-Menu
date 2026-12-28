@@ -149,7 +149,9 @@ On Windows x64, the current v1 table is 1104 bytes and contains api_version, str
 | draw_scrollbar | uint32_t state | float left, float top, float right, float bottom, const CrimsonScrollbarDrawOptions* options, float* out_new_offset | Draw a settings scrollbar with drag and wheel handling. [Pages](Pages.md) |
 | draw_tab_bar | uint32_t state | float left, float top, float right, float bottom, const CrimsonTabBarDrawOptions* options, uint32_t* out_new_index | Draw a tab bar supporting click and tab switching. [Pages](Pages.md) |
 | draw_section_header | uint32_t state | float left, float top, float right, float bottom, const CrimsonSectionHeaderDrawOptions* options | Draw a section header (plain or collapsible). [Pages](Pages.md) |
-| draw_panel_sheet | int | float left, float top, float right, float bottom, float opacity | Draw an ink sheet panel background plate. [Pages](Pages.md) |
+| draw_panel_sheet | int | float left, float top, float right, float bottom, float opacity | Draw a panel background sheet. [Pages](Pages.md) |
+| begin_scroll_area | int | float left, float top, float right, float bottom, const CrimsonScrollbarDrawOptions* options, float* out_new_offset | Begin a clipped scroll container with scrollbar and auto-scroll-into-view. [Pages](Pages.md) |
+| end_scroll_area | void | none | End the scroll container clip started by begin_scroll_area. [Pages](Pages.md) |
 
 Use CRIMSON_API_HAS to check an operation against the returned table size before calling it. [Versions](Versions.md) explains shorter version 1 tables and ownership.
 

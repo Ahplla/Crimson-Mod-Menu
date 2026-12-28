@@ -92,6 +92,7 @@ bool HasCustomSave(const UiModel& model) {
 }
 
 std::string RowTabKey(const UiModel& model, const DisplayRow& row) {
+    if (!row.tab_key.empty()) return row.tab_key;
     return row.tab_index < model.tabs.size() ? model.tabs[row.tab_index].tab_key : std::string();
 }
 
@@ -495,8 +496,18 @@ void UiController::ReturnToModList() {
 // 若开启了自动保存，则保存当前模组并请求异步写盘
 // Save the current mod and request an async write when auto-save is enabled
 void UiController::AutoSaveActiveMod() {
-    if (!m_model.inDetail || m_model.tabManaged) return;
     if (!HostConfigStore::Instance().GetSnapshot().auto_save) return;
+    if (!m_model.inDetail) {
+        if (const auto cp = ModRegistry::Instance().GetActiveCustomPage(); cp.active && !cp.mod_id.empty()) {
+            if (!ModRegistry::Instance().SaveMod(SIZE_MAX, cp.mod_id.c_str())) {
+                m_model.SetStatusBanner(I18nManager::Instance().GetText("cmm_status_save_failed", "Could not save settings. Please try again."));
+                return;
+            }
+            if (cp.mod_id != kHostModId) HostConfigStore::Instance().RequestAsyncSave();
+        }
+        return;
+    }
+    if (m_model.tabManaged) return;
     if (!ModRegistry::Instance().SaveMod(m_model.activeModIndex, m_model.activeModId.c_str())) {
         m_model.SetStatusBanner(I18nManager::Instance().GetText("cmm_status_save_failed", "Could not save settings. Please try again."));
         return;
@@ -1362,7 +1373,7 @@ gfx::Rect UiController::EditingTextRect() const {
     if (m_model.fileBrowser.editingFileName) {
         return m_model.fileBrowser.fileNameTextBounds;
     }
-    const auto& row = m_model.rows[m_model.editingRowIndex];
+    const auto& row = m_embeddedEditing ? m_embeddedEditRow : m_model.rows[m_model.editingRowIndex];
     // [GameCSS] templatecommon.css:2994 .modal-message-input-text：命中区域与设置行编辑框的绘制位置一致。
     // [GameCSS] templatecommon.css:2994 .modal-message-input-text: match the hit-test origin to the rendered editor in the setting row.
     return {std::floor(row.controlBounds.left + 20.0f), std::floor(row.bounds.top + 4.0f),
@@ -2193,16 +2204,18 @@ void UiController::ProcessTextEditInput(const ViewportMetrics& vp, const std::ve
             if (path) ProcessInputs(vp, {}, mouse, "");
             return;
         }
-        if (m_model.editingRowIndex >= m_model.rows.size() ||
-            !PointInRect(mouse.x, mouse.y, m_model.rows[m_model.editingRowIndex].controlBounds)) {
+        const bool validRow = m_embeddedEditing || (m_model.editingRowIndex < m_model.rows.size());
+        if (!validRow) {
+            CommitTextEdit();
+            return;
+        }
+        const auto& row = m_embeddedEditing ? m_embeddedEditRow : m_model.rows[m_model.editingRowIndex];
+        if (!PointInRect(mouse.x, mouse.y, row.controlBounds)) {
             CommitTextEdit();
             return;
         }
         // 点击单行输入框内部：使用排版命中测试定位光标并开启拖拽选区
         // Clicking inside a single-line input box: position caret via the layout hit test and start drag selection
-        const auto& row = m_model.rows[m_model.editingRowIndex];
-        const gfx::Rect tr = gfx::MakeRect(row.controlBounds.left + 20.0f, row.bounds.top + 4.0f,
-                                           row.controlBounds.right - 24.0f, row.bounds.bottom - 4.0f);
         const std::size_t off = HitTestTextByteOffset(m_model.Editor().text, EditingTextRect(), mouse.x, mouse.y, 0.0f, false);
         m_model.Editor().BeginSelection(off, std::max(1u, mouse.clickCount), mouse.shiftHeld);
         m_model.isDraggingTextSel = true;
@@ -4853,7 +4866,8 @@ bool UiController::RenderFrame(gfx::Surface* dc, float screenWidth, float screen
         RebuildModel(currentLanguage);
         updateKeyboardViewport();
         ComputeLayout(vp, dev, currentLanguage);
-        if (!wasEditing && m_model.isEditingText && virtualMouse.leftClicked && m_model.editingRowIndex < m_model.rows.size() && !m_model.multilineModal.active) {
+        if (!wasEditing && m_model.isEditingText && virtualMouse.leftClicked &&
+            (m_embeddedEditing || m_model.editingRowIndex < m_model.rows.size()) && !m_model.multilineModal.active) {
             const auto tr = EditingTextRect();
             if (PointInRect(virtualMouse.x, virtualMouse.y, tr)) {
                 m_model.Editor().BeginSelection(HitTestTextByteOffset(m_model.Editor().text, tr, virtualMouse.x, virtualMouse.y, 0, false),
@@ -5115,13 +5129,19 @@ bool UiController::RenderFrame(gfx::Surface* dc, float screenWidth, float screen
     m_embeddedControls.staging_scrollbars.clear();
     m_embeddedControls.staging_tabbars.clear();
     m_embeddedControls.staging_sections.clear();
+    m_embeddedControls.scroll_clip_depth = 0;
     m_activeRenderContext = &baseContext;
     struct RenderContextGuard {
         const RenderContext*& slot;
         UiController*& activeCtrlSlot;
         UiController* prevCtrl;
         EmbeddedControlSession& session;
+        gfx::Surface* dc;
         ~RenderContextGuard() {
+            while (session.scroll_clip_depth > 0 && dc) {
+                dc->PopAxisAlignedClip();
+                --session.scroll_clip_depth;
+            }
             slot = nullptr;
             activeCtrlSlot = prevCtrl;
             session.active_controls.swap(session.staging_controls);
@@ -5138,11 +5158,14 @@ bool UiController::RenderFrame(gfx::Surface* dc, float screenWidth, float screen
     };
     UiController* prevRenderCtrl = t_activeRenderController;
     t_activeRenderController = this;
-    RenderContextGuard renderGuard{m_activeRenderContext, t_activeRenderController, prevRenderCtrl, m_embeddedControls};
-    if (ModRegistry::Instance().GetActiveCustomPage().UsesCustomCanvas()) {
+    RenderContextGuard renderGuard{m_activeRenderContext, t_activeRenderController, prevRenderCtrl, m_embeddedControls, dc};
+    if (const auto activeCustomPage = ModRegistry::Instance().GetActiveCustomPage(); activeCustomPage.UsesCustomCanvas()) {
         SyncCustomTabLifecycle(std::nullopt, {}, {});
-        // 第三层页面处于激活状态：仅渲染自绘页面与底部按键提示
-        // Third-level page is active: render custom page and bottom keyguide only
+        if ((activeCustomPage.flags & CRIMSON_PAGE_NO_TABBAR) && !(activeCustomPage.flags & CRIMSON_PAGE_FULLSCREEN)) {
+            Widgets::RenderChromeAndTabbar(baseContext);
+        }
+        // 第三层页面处于激活状态：仅渲染自绘页面与底部按键提示（NO_TABBAR 时附带基础框架）
+        // Third-level page is active: render custom page and bottom keyguide (plus base frame when CRIMSON_PAGE_NO_TABBAR is set)
         Widgets::RenderCustomPage(baseContext);
         Widgets::RenderKeyguideBar(footerContext);
     } else if (m_model.fileBrowser.active) {
@@ -5438,12 +5461,17 @@ RowKind MapControlTypeToRowKind(CrimsonControlType type) noexcept {
 }
 
 DisplayRow BuildEmbeddedDisplayRow(const std::string& modId, const std::string& tabKey, const RegisteredItem& item,
+                                   std::size_t modIndex, std::size_t tabIndex, std::size_t secIndex, std::size_t itemIndex,
                                    float left, float top, float right, float bottom,
                                    std::uint32_t drawFlags, float labelRatio) {
     DisplayRow row{};
     row.kind = MapControlTypeToRowKind(item.control_type);
     row.mod_id = modId;
     row.tab_key = tabKey;
+    row.mod_index = modIndex;
+    row.tab_index = tabIndex;
+    row.sec_index = secIndex;
+    row.item_index = itemIndex;
     row.item = item;
     row.title_utf8 = item.title;
     row.desc_utf8 = item.description;
@@ -5476,11 +5504,13 @@ std::uint32_t UiController::DrawEmbeddedControl(const char* mod_id, const char* 
     }
 
     RegisteredItem item{};
-    if (!ModRegistry::Instance().FindRegisteredItem(mod_id, tab_key, item_key, item)) {
+    std::size_t modIndex = 0, tabIndex = 0, secIndex = 0, itemIndex = 0;
+    if (!ModRegistry::Instance().FindRegisteredItem(mod_id, tab_key, item_key, item, &modIndex, &tabIndex, &secIndex, &itemIndex)) {
         return 0u;
     }
 
-    DisplayRow row = BuildEmbeddedDisplayRow(mod_id, tab_key, item, left, top, right, bottom, drawFlags, labelRatio);
+    DisplayRow row = BuildEmbeddedDisplayRow(mod_id, tab_key, item, modIndex, tabIndex, secIndex, itemIndex,
+                                             left, top, right, bottom, drawFlags, labelRatio);
     const bool visualOnly = (drawFlags & CRIMSON_CONTROL_DRAW_VISUAL_ONLY) != 0u;
     const bool hovered = !visualOnly && m_activeRenderContext->mouseValid &&
                          PointInRect(m_activeRenderContext->mouseX, m_activeRenderContext->mouseY, row.bounds);
@@ -5518,26 +5548,44 @@ std::uint32_t UiController::DrawEmbeddedScrollbar(float left, float top, float r
     if (!m_activeRenderContext || !m_activeRenderContext->dc || !m_activeRenderContext->theme || !options) return 0u;
     if (options->struct_size < sizeof(CrimsonScrollbarDrawOptions) || right <= left || bottom <= top) return 0u;
     const float maxScroll = std::max(0.0f, options->content_height - options->viewport_height);
-    const float curOffset = std::clamp(options->offset, 0.0f, maxScroll);
-    if (out_new_offset) *out_new_offset = curOffset;
-    if (maxScroll <= 0.01f || options->content_height <= 0.01f) return 0u;
-
+    float curOffset = std::clamp(options->offset, 0.0f, maxScroll);
+    const bool visualOnly = (options->flags & CRIMSON_CONTROL_DRAW_VISUAL_ONLY) != 0u;
     const float areaW = right - left;
     const gfx::Rect track = (areaW > 16.0f)
         ? gfx::MakeRect(right - 13.0f, top, right, bottom)
         : gfx::MakeRect(left, top, right, bottom);
+
+    // 绘制前先消费待处理的滚动偏移更新，避免拖动手柄或滚轮滚动时滑块位置滞后一帧闪烁
+    // Apply pending scroll offset updates before drawing so thumb position never lags by one frame and flickers
+    std::uint32_t state = 0u;
+    if (!visualOnly) {
+        for (auto it = m_embeddedControls.pending_scrollbar_updates.begin();
+             it != m_embeddedControls.pending_scrollbar_updates.end(); ++it) {
+            if (std::fabs(it->track.left - track.left) <= 2.0f && std::fabs(it->track.top - track.top) <= 2.0f) {
+                if (it->has_pending_offset) {
+                    curOffset = std::clamp(it->pending_offset, 0.0f, maxScroll);
+                    state |= CRIMSON_CONTROL_STATE_CHANGED;
+                }
+                m_embeddedControls.pending_scrollbar_updates.erase(it);
+                break;
+            }
+        }
+    }
+    if (out_new_offset) *out_new_offset = curOffset;
+    if (maxScroll <= 0.01f || options->content_height <= 0.01f) return state;
+
     const float trackH = std::max(1.0f, track.bottom - track.top);
     const float ratio = std::clamp(options->viewport_height / options->content_height, 0.05f, 1.0f);
     const float thumbH = std::min(trackH, std::max(28.0f, trackH * ratio));
     const float thumbTop = track.top + (curOffset / maxScroll) * (trackH - thumbH);
     const gfx::Rect thumb = gfx::MakeRect(track.left + 4.0f, thumbTop, track.right - 4.0f, thumbTop + thumbH);
 
-    const bool visualOnly = (options->flags & CRIMSON_CONTROL_DRAW_VISUAL_ONLY) != 0u;
     const bool hovered = !visualOnly && m_activeRenderContext->mouseValid &&
                          PointInRect(m_activeRenderContext->mouseX, m_activeRenderContext->mouseY, track);
     const bool thumbHov = !visualOnly && m_activeRenderContext->mouseValid &&
                           PointInRect(m_activeRenderContext->mouseX, m_activeRenderContext->mouseY, thumb);
     const bool dragging = !visualOnly && m_embeddedControls.dragging_scrollbar_index == static_cast<int>(m_embeddedControls.staging_scrollbars.size());
+    if (hovered) state |= CRIMSON_CONTROL_STATE_HOVERED;
 
     if (auto* brush = m_activeRenderContext->theme->BrushByColor(gfx::MakeColor(0, 0, 0, 0.03f))) {
         m_activeRenderContext->dc->FillRectangle(track, brush);
@@ -5556,19 +5604,6 @@ std::uint32_t UiController::DrawEmbeddedScrollbar(float left, float top, float r
 
     const gfx::Rect area = gfx::MakeRect(left, top, right, bottom);
     m_embeddedControls.staging_scrollbars.push_back({area, track, thumb, curOffset, maxScroll, thumbH, curOffset, false});
-
-    std::uint32_t state = hovered ? CRIMSON_CONTROL_STATE_HOVERED : 0u;
-    for (auto it = m_embeddedControls.pending_scrollbar_updates.begin();
-         it != m_embeddedControls.pending_scrollbar_updates.end(); ++it) {
-        if (std::fabs(it->track.left - track.left) <= 2.0f && std::fabs(it->track.top - track.top) <= 2.0f) {
-            if (it->has_pending_offset && out_new_offset) {
-                *out_new_offset = std::clamp(it->pending_offset, 0.0f, maxScroll);
-                state |= CRIMSON_CONTROL_STATE_CHANGED;
-            }
-            m_embeddedControls.pending_scrollbar_updates.erase(it);
-            break;
-        }
-    }
     return state;
 }
 
@@ -5578,63 +5613,156 @@ std::uint32_t UiController::DrawEmbeddedTabBar(float left, float top, float righ
     if (options->struct_size < sizeof(CrimsonTabBarDrawOptions) || !options->titles || options->tab_count == 0u) return 0u;
     if (right <= left || bottom <= top) return 0u;
 
-    const std::uint32_t activeIdx = std::min(options->active_index, options->tab_count - 1u);
+    std::uint32_t activeIdx = std::min(options->active_index, options->tab_count - 1u);
+    const bool visualOnly = (options->flags & CRIMSON_CONTROL_DRAW_VISUAL_ONLY) != 0u;
+    const gfx::Rect area = gfx::MakeRect(left, top, right, bottom);
+
+    // 绘制前先消费待处理的页签切换结果，避免切页时旧页签高亮残留一帧造成闪烁
+    // Apply pending tab switch before rendering so the old active tab never lingers for one frame and flickers
+    std::uint32_t state = 0u;
+    if (!visualOnly) {
+        for (auto it = m_embeddedControls.pending_tabbar_updates.begin();
+             it != m_embeddedControls.pending_tabbar_updates.end(); ++it) {
+            if (std::fabs(it->area.left - area.left) <= 2.0f && std::fabs(it->area.top - area.top) <= 2.0f) {
+                if (it->has_pending_index && it->pending_index < options->tab_count) {
+                    if (it->pending_index != activeIdx) state |= CRIMSON_CONTROL_STATE_CHANGED;
+                    activeIdx = it->pending_index;
+                }
+                m_embeddedControls.pending_tabbar_updates.erase(it);
+                break;
+            }
+        }
+    }
     if (out_new_index) *out_new_index = activeIdx;
 
-    const bool visualOnly = (options->flags & CRIMSON_CONTROL_DRAW_VISUAL_ONLY) != 0u;
-    const float barW = right - left;
-    const float pad = 28.0f;
-    float curX = left;
-    std::vector<gfx::Rect> tabBounds;
-    tabBounds.reserve(options->tab_count);
+    // 匹配或创建该嵌入式页签栏的跨帧动画状态，使其切页与悬停动画与主菜单页签栏完全一致
+    // Match or create per-instance animation state so switch and hover animations match the main menu tab bar
+    EmbeddedControlSession::EmbeddedTabBarAnimState* anim = nullptr;
+    for (auto& entry : m_embeddedControls.tabbar_anims) {
+        if (std::fabs(entry.area.left - area.left) <= 4.0f && std::fabs(entry.area.top - area.top) <= 4.0f) {
+            anim = &entry;
+            break;
+        }
+    }
+    if (!anim) {
+        m_embeddedControls.tabbar_anims.push_back({});
+        anim = &m_embeddedControls.tabbar_anims.back();
+        anim->area = area;
+    }
+    const std::uint64_t nowTick = m_activeRenderContext->frameTick;
+    if (!anim->initialized) {
+        anim->initialized = true;
+        anim->active_index = activeIdx;
+        anim->exiting_index = SIZE_MAX;
+        anim->switch_start_tick = 0;
+        anim->last_tick = nowTick;
+    } else if (anim->active_index != activeIdx) {
+        anim->exiting_index = anim->active_index;
+        anim->active_index = activeIdx;
+        anim->switch_start_tick = nowTick;
+    }
+    const float tabInProgress = (anim->switch_start_tick > 0 && nowTick >= anim->switch_start_tick)
+        ? std::clamp(static_cast<float>(nowTick - anim->switch_start_tick) / 360.0f, 0.0f, 1.0f)
+        : 1.0f;
+    const float dtMs = (anim->last_tick > 0 && nowTick >= anim->last_tick)
+        ? std::min(100.0f, static_cast<float>(nowTick - anim->last_tick))
+        : 16.0f;
+    anim->last_tick = nowTick;
 
-    UiModel tempModel;
+    // 垂直对齐到游戏原生 21px 页签高度，为底部的 9~11px 指示线与光晕留出与主菜单一致的相对坐标；高度不足 32px 时压缩文字区以保证底线不溢出 bottom
+    // Vertically align to the native 21px tab height so the bottom 9-11px underline and glow match the main menu; shrink the label box when barH < 32px so the bottom border stays within bottom
+    const float barH = bottom - top;
+    const float tabTop = top + std::max(0.0f, (barH - (Layout::kTabbarHeight + 11.0f)) * 0.5f);
+    const float tabBottom = (barH >= Layout::kTabbarHeight + 11.0f)
+        ? (tabTop + Layout::kTabbarHeight)
+        : std::max(tabTop + 1.0f, bottom - 11.0f);
+    const bool showPadGuides = !visualOnly && m_activeRenderContext->device == InputDevice::Gamepad && options->tab_count > 1u;
+    const float padGuideW = showPadGuides ? (Layout::kTabKeyguideSize + 10.0f) : 0.0f;
+    const float barW = std::max(1.0f, (right - left) - padGuideW * 2.0f);
+    float curX = left + padGuideW;
+    std::vector<gfx::Rect> tabBounds;
+    std::vector<gfx::Rect> hitBounds;
+    tabBounds.reserve(options->tab_count);
+    hitBounds.reserve(options->tab_count);
+
+    std::uint32_t tabState = state;
+    bool anyHovered = false;
+    for (std::uint32_t i = 0; i < options->tab_count; ++i) {
+        const char* titleUtf8 = options->titles[i] ? options->titles[i] : "";
+        const std::wstring wTitle = Utf8ToWide(titleUtf8);
+        const float textW = m_activeRenderContext->theme->MeasureTextWidth(wTitle, m_activeRenderContext->theme->FormatTab(), Layout::kTabMaxWidth);
+        const float minTabW = std::min(160.0f, barW / static_cast<float>(options->tab_count));
+        const float tabW = std::clamp(std::max(minTabW, textW + 28.0f), minTabW, std::min(barW, Layout::kTabMaxWidth));
+        if (curX + tabW > right - padGuideW + 1.0f && i > 0u) break;
+        const gfx::Rect tb = gfx::MakeRect(curX, tabTop, curX + tabW, tabBottom);
+        // 命中与悬停区域覆盖调用方传入的完整垂直范围（含底部指示线），避免鼠标移到底线区域时悬停或点击失效
+        // Cover the caller's full vertical span (including the bottom border) for hover and click hit-testing so moving onto the underline stays responsive
+        const gfx::Rect hb = gfx::MakeRect(curX, top, curX + tabW, bottom);
+        tabBounds.push_back(tb);
+        hitBounds.push_back(hb);
+        if (!visualOnly && m_activeRenderContext->mouseValid &&
+            PointInRect(m_activeRenderContext->mouseX, m_activeRenderContext->mouseY, hb)) {
+            tabState |= CRIMSON_CONTROL_STATE_HOVERED;
+            anyHovered = true;
+        }
+        curX += tabW;
+    }
+
+    const float hoverStep = dtMs / 150.0f;
+    anim->hover_alpha = anyHovered
+        ? std::min(1.0f, anim->hover_alpha + hoverStep)
+        : std::max(0.0f, anim->hover_alpha - hoverStep);
+
+    // 仅在渲染线程调用，复用静态临时模型避免每帧在栈上构造与析构完整的 UiModel
+    // Render-thread only; reuse a static scratch model to avoid per-frame UiModel construction/destruction
+    static UiModel tempModel;
     tempModel.activeTabIndex = activeIdx;
-    tempModel.tabExitingIndex = SIZE_MAX;
+    tempModel.tabExitingIndex = anim->exiting_index;
     RenderContext tctx = *m_activeRenderContext;
     tctx.model = &tempModel;
+    tctx.tabInProgress = tabInProgress;
+    tctx.tabHoverAlpha = anim->hover_alpha;
     if (visualOnly) {
         tctx.mouseValid = false;
         tctx.mouseX = tctx.mouseY = -100000.0f;
     }
 
-    std::uint32_t state = 0u;
-    for (std::uint32_t i = 0; i < options->tab_count; ++i) {
-        const char* titleUtf8 = options->titles[i] ? options->titles[i] : "";
-        const std::wstring wTitle = Utf8ToWide(titleUtf8);
-        const float textW = m_activeRenderContext->theme->MeasureTextWidth(wTitle, m_activeRenderContext->theme->FormatTab(), barW);
-        const float tabW = std::min(barW, textW + pad);
-        if (curX + tabW > right + 1.0f && i > 0u) break;
-        TabItem tab{};
-        tab.display_title = titleUtf8;
-        tab.tab_index = i;
-        tab.bounds = gfx::MakeRect(curX, top, curX + tabW, bottom);
-        tabBounds.push_back(tab.bounds);
-        if (!visualOnly && m_activeRenderContext->mouseValid &&
-            PointInRect(m_activeRenderContext->mouseX, m_activeRenderContext->mouseY, tab.bounds)) {
-            state |= CRIMSON_CONTROL_STATE_HOVERED;
+    if (showPadGuides) {
+        const float guideY = tabTop + (Layout::kTabbarHeight - Layout::kTabKeyguideSize) * 0.5f;
+        const KeyIconRect lbRect = PadIconRectForBit(16);
+        const KeyIconRect rbRect = PadIconRectForBit(17);
+        if (lbRect.valid) {
+            const gfx::Rect lbBounds = gfx::MakeRect(left, guideY, left + Layout::kTabKeyguideSize, guideY + Layout::kTabKeyguideSize);
+            const bool hov = PointInRect(m_activeRenderContext->mouseX, m_activeRenderContext->mouseY, lbBounds);
+            OverlayAssets::Instance().DrawAtlasRegion(tctx.dc, AtlasId::Keyguide00,
+                gfx::MakeRect(lbRect.x, lbRect.y, lbRect.x + lbRect.w, lbRect.y + lbRect.h), lbBounds, hov ? 1.0f : 0.85f);
         }
-        Widgets::RenderTabHeader(tctx, tab, i);
-        curX += tabW + 16.0f;
+        if (rbRect.valid) {
+            const gfx::Rect rbBounds = gfx::MakeRect(curX + 6.0f, guideY, curX + 6.0f + Layout::kTabKeyguideSize, guideY + Layout::kTabKeyguideSize);
+            const bool hov = PointInRect(m_activeRenderContext->mouseX, m_activeRenderContext->mouseY, rbBounds);
+            OverlayAssets::Instance().DrawAtlasRegion(tctx.dc, AtlasId::Keyguide00,
+                gfx::MakeRect(rbRect.x, rbRect.y, rbRect.x + rbRect.w, rbRect.y + rbRect.h), rbBounds, hov ? 1.0f : 0.85f);
+        }
+    }
+
+    for (std::uint32_t i = 0; i < static_cast<std::uint32_t>(tabBounds.size()); ++i) {
+        TabItem tab{};
+        tab.display_title = options->titles[i] ? options->titles[i] : "";
+        tab.tab_index = i;
+        tab.bounds = tabBounds[i];
+        RenderContext itemCtx = tctx;
+        if (!visualOnly && m_activeRenderContext->mouseValid &&
+            PointInRect(m_activeRenderContext->mouseX, m_activeRenderContext->mouseY, hitBounds[i])) {
+            itemCtx.mouseX = std::clamp(m_activeRenderContext->mouseX, tab.bounds.left + 0.5f, tab.bounds.right - 0.5f);
+            itemCtx.mouseY = std::clamp(m_activeRenderContext->mouseY, tab.bounds.top + 0.5f, tab.bounds.bottom - 0.5f);
+        }
+        Widgets::RenderTabHeader(itemCtx, tab, i);
     }
 
     if (visualOnly) return 0u;
 
-    const gfx::Rect area = gfx::MakeRect(left, top, right, bottom);
-    m_embeddedControls.staging_tabbars.push_back({area, std::move(tabBounds), activeIdx, activeIdx, false});
-
-    for (auto it = m_embeddedControls.pending_tabbar_updates.begin();
-         it != m_embeddedControls.pending_tabbar_updates.end(); ++it) {
-        if (std::fabs(it->area.left - area.left) <= 2.0f && std::fabs(it->area.top - area.top) <= 2.0f) {
-            if (it->has_pending_index && out_new_index && it->pending_index < options->tab_count) {
-                *out_new_index = it->pending_index;
-                if (it->pending_index != activeIdx) state |= CRIMSON_CONTROL_STATE_CHANGED;
-            }
-            m_embeddedControls.pending_tabbar_updates.erase(it);
-            break;
-        }
-    }
-    return state;
+    m_embeddedControls.staging_tabbars.push_back({area, std::move(hitBounds), activeIdx, activeIdx, false});
+    return tabState;
 }
 
 std::uint32_t UiController::DrawEmbeddedSectionHeader(float left, float top, float right, float bottom,
@@ -5651,7 +5779,9 @@ std::uint32_t UiController::DrawEmbeddedSectionHeader(float left, float top, flo
     row.row_height = bottom - top;
 
     const bool visualOnly = (options->flags & CRIMSON_SECTION_HEADER_VISUAL_ONLY) != 0u;
-    const bool focused = row.collapsible && ((options->flags & CRIMSON_SECTION_HEADER_FOCUSED) != 0u);
+    const bool focused = row.collapsible &&
+                         (((options->flags & CRIMSON_SECTION_HEADER_FOCUSED) != 0u) ||
+                          (!visualOnly && m_embeddedControls.IsSectionFocused(row.bounds)));
     const bool hovered = !visualOnly && row.collapsible && m_activeRenderContext->mouseValid &&
                          PointInRect(m_activeRenderContext->mouseX, m_activeRenderContext->mouseY, row.bounds);
 
@@ -5675,23 +5805,53 @@ std::uint32_t UiController::DrawEmbeddedSectionHeader(float left, float top, flo
 }
 
 bool UiController::DrawEmbeddedPanelSheet(float left, float top, float right, float bottom, float opacity) {
-    if (!m_activeRenderContext || !m_activeRenderContext->dc || right <= left || bottom <= top) return false;
+    if (!m_activeRenderContext || !m_activeRenderContext->dc || !m_activeRenderContext->theme || right <= left || bottom <= top) return false;
     const float clamped = (opacity > 0.0f) ? std::clamp(opacity, 0.0f, 1.0f) : 0.95f;
-    OverlayAssets::Instance().DrawSprite(m_activeRenderContext->dc, SpriteId::InkRow_Sheet,
-                                         gfx::MakeRect(left, top, right, bottom), clamped);
+    const gfx::Rect rect = gfx::MakeRect(left, top, right, bottom);
+    if (auto* bg = m_activeRenderContext->theme->BrushByColor(gfx::MakeColor(0x16 / 255.0f, 0x15 / 255.0f, 0x13 / 255.0f, 0.60f * clamped))) {
+        m_activeRenderContext->dc->FillRectangle(rect, bg);
+    }
+    OverlayAssets::Instance().DrawTiled(m_activeRenderContext->dc, SpriteId::Tile_Noise_Dark, rect, 0.12f * clamped);
+    m_activeRenderContext->theme->DrawHorizontalFadeLine(
+        m_activeRenderContext->dc, rect.left, rect.top, rect.right - rect.left, 1.0f,
+        gfx::MakeColor(246.0f / 255.0f, 240.0f / 255.0f, 240.0f / 255.0f, 0.12f * clamped));
     return true;
+}
+
+bool UiController::BeginEmbeddedScrollArea(float left, float top, float right, float bottom,
+                                         const CrimsonScrollbarDrawOptions* options, float* out_new_offset) {
+    if (!m_activeRenderContext || !m_activeRenderContext->dc || !options) return false;
+    if (options->struct_size < sizeof(CrimsonScrollbarDrawOptions) || right <= left || bottom <= top) return false;
+
+    const std::size_t beforeCount = m_embeddedControls.staging_scrollbars.size();
+    DrawEmbeddedScrollbar(left, top, right, bottom, options, out_new_offset);
+    if (m_embeddedControls.staging_scrollbars.size() > beforeCount) {
+        m_embeddedControls.staging_scrollbars.back().is_scroll_area = true;
+    }
+
+    const float clipRight = (right - left > 16.0f) ? (right - 14.0f) : right;
+    m_activeRenderContext->dc->PushAxisAlignedClip(gfx::MakeRect(left, top, clipRight, bottom));
+    ++m_embeddedControls.scroll_clip_depth;
+    return true;
+}
+
+void UiController::EndEmbeddedScrollArea() {
+    if (!m_activeRenderContext || !m_activeRenderContext->dc) return;
+    if (m_embeddedControls.scroll_clip_depth > 0) {
+        m_activeRenderContext->dc->PopAxisAlignedClip();
+        --m_embeddedControls.scroll_clip_depth;
+    }
 }
 
 bool UiController::FocusEmbeddedControl(const char* mod_id, const char* tab_key, const char* item_key) {
     if (!item_key || !*item_key) {
-        m_embeddedControls.focused_mod_id.clear();
-        m_embeddedControls.focused_tab_key.clear();
-        m_embeddedControls.focused_item_key.clear();
+        m_embeddedControls.ClearFocus();
         return true;
     }
     if (!mod_id || !*mod_id || !tab_key || !*tab_key) return false;
     RegisteredItem item{};
     if (!ModRegistry::Instance().FindRegisteredItem(mod_id, tab_key, item_key, item)) return false;
+    m_embeddedControls.ClearFocus();
     m_embeddedControls.focused_mod_id = mod_id;
     m_embeddedControls.focused_tab_key = tab_key;
     m_embeddedControls.focused_item_key = item_key;
@@ -5757,8 +5917,10 @@ std::uint32_t UiController::DrawEmbeddedKeyguide(float left, float top, float ri
 
     const gfx::Rect area = gfx::MakeRect(left, top, right, bottom);
     Widgets::LayoutKeyguideButton(*m_activeRenderContext->theme, kg, area);
-    const bool focused = (options->flags & CRIMSON_KEYGUIDE_DRAW_FOCUSED) != 0u;
+    const gfx::Rect hitBounds = Widgets::KeyguideContentBounds(kg);
     const bool visualOnly = (options->flags & CRIMSON_KEYGUIDE_DRAW_VISUAL_ONLY) != 0u;
+    const bool focused = ((options->flags & CRIMSON_KEYGUIDE_DRAW_FOCUSED) != 0u) ||
+                         (!visualOnly && m_embeddedControls.IsKeyguideFocused(hitBounds));
 
     RenderContext kctx = *m_activeRenderContext;
     kctx.keyguidesInteractive = !visualOnly;
@@ -5766,7 +5928,6 @@ std::uint32_t UiController::DrawEmbeddedKeyguide(float left, float top, float ri
 
     if (visualOnly) return 0u;
 
-    const gfx::Rect hitBounds = Widgets::KeyguideContentBounds(kg);
     m_embeddedControls.staging_keyguides.push_back({hitBounds, options->keyboard_vk, options->gamepad_button});
 
     std::uint32_t state = 0u;
@@ -5788,7 +5949,14 @@ std::uint32_t UiController::DrawEmbeddedKeyguide(float left, float top, float ri
 
 void UiController::AdjustEmbeddedControlValue(DisplayRow& row, const std::string& tabKey, int direction) {
     if (row.item.read_only || direction == 0) return;
+    if (row.kind == RowKind::Date || row.kind == RowKind::Time || row.kind == RowKind::RangeSlider) {
+        AdjustRowValue(row, direction);
+        audio::Play(CRIMSON_SOUND_DEFAULT);
+        m_embeddedControls.AddPendingFlag(row.mod_id, tabKey, row.item.key, CRIMSON_CONTROL_STATE_CHANGED);
+        return;
+    }
     if (InteractRow(m_model, row, direction)) {
+        audio::Play(CRIMSON_SOUND_DEFAULT);
         m_embeddedControls.AddPendingFlag(row.mod_id, tabKey, row.item.key, CRIMSON_CONTROL_STATE_CHANGED);
         AutoSaveActiveMod();
     }
@@ -5797,6 +5965,7 @@ void UiController::AdjustEmbeddedControlValue(DisplayRow& row, const std::string
 void UiController::ActivateEmbeddedControl(DisplayRow& row, const std::string& tabKey) {
     if (row.item.read_only) return;
     if (row.kind == RowKind::Button) {
+        audio::Play(CRIMSON_SOUND_DEFAULT);
         if (!row.item.confirm_message.empty()) {
             auto& cm = m_model.confirmModal;
             cm = {};
@@ -5820,18 +5989,21 @@ void UiController::ActivateEmbeddedControl(DisplayRow& row, const std::string& t
         return;
     }
     if (row.kind == RowKind::Dropdown && row.item.HasOptionPicker()) {
+        audio::Play(CRIMSON_SOUND_DEFAULT);
         NotifyRowActivated(m_model, row);
         OpenFileBrowserForRow(row);
         m_embeddedControls.AddPendingFlag(row.mod_id, tabKey, row.item.key, CRIMSON_CONTROL_STATE_ACTIVATED);
         return;
     }
     if (row.kind == RowKind::FilePath) {
+        audio::Play(CRIMSON_SOUND_DEFAULT);
         NotifyRowActivated(m_model, row);
         OpenFileBrowserForRow(row);
         m_embeddedControls.AddPendingFlag(row.mod_id, tabKey, row.item.key, CRIMSON_CONTROL_STATE_ACTIVATED);
         return;
     }
     if (row.kind == RowKind::Keybind || row.kind == RowKind::GamepadBind) {
+        audio::Play(CRIMSON_SOUND_DEFAULT);
         NotifyRowActivated(m_model, row);
         m_embeddedCapturing = true;
         m_embeddedCaptureRow = row;
@@ -5843,6 +6015,7 @@ void UiController::ActivateEmbeddedControl(DisplayRow& row, const std::string& t
         return;
     }
     if (row.kind == RowKind::Number) {
+        audio::Play(CRIMSON_SOUND_DEFAULT);
         NotifyRowActivated(m_model, row);
         m_embeddedEditing = true;
         m_embeddedEditRow = row;
@@ -5851,6 +6024,7 @@ void UiController::ActivateEmbeddedControl(DisplayRow& row, const std::string& t
         return;
     }
     if (row.kind == RowKind::Text) {
+        audio::Play(CRIMSON_SOUND_DEFAULT);
         NotifyRowActivated(m_model, row);
         m_embeddedEditing = true;
         m_embeddedEditRow = row;
@@ -5860,7 +6034,20 @@ void UiController::ActivateEmbeddedControl(DisplayRow& row, const std::string& t
         m_embeddedControls.AddPendingFlag(row.mod_id, tabKey, row.item.key, CRIMSON_CONTROL_STATE_ACTIVATED);
         return;
     }
+    if (row.kind == RowKind::Date || row.kind == RowKind::Time) {
+        audio::Play(CRIMSON_SOUND_DEFAULT);
+        m_model.activeSegment = (m_model.activeSegment + 1u) % 3u;
+        m_embeddedControls.AddPendingFlag(row.mod_id, tabKey, row.item.key, CRIMSON_CONTROL_STATE_ACTIVATED);
+        return;
+    }
+    if (row.kind == RowKind::RangeSlider) {
+        audio::Play(CRIMSON_SOUND_DEFAULT);
+        m_model.activeRangeThumb = (m_model.activeRangeThumb == 0u) ? 1u : 0u;
+        m_embeddedControls.AddPendingFlag(row.mod_id, tabKey, row.item.key, CRIMSON_CONTROL_STATE_ACTIVATED);
+        return;
+    }
     if (InteractRow(m_model, row, 0)) {
+        audio::Play(CRIMSON_SOUND_DEFAULT);
         m_embeddedControls.AddPendingFlag(row.mod_id, tabKey, row.item.key,
                                           CRIMSON_CONTROL_STATE_ACTIVATED | CRIMSON_CONTROL_STATE_CHANGED);
         AutoSaveActiveMod();
@@ -5872,6 +6059,26 @@ void UiController::SetEmbeddedSliderFromMouseX(DisplayRow& row, const std::strin
     const float tw = row.sliderTrackBounds.right - row.sliderTrackBounds.left;
     if (tw <= 1.0f) return;
     const float ratio = std::clamp((virtualMouseX - row.sliderTrackBounds.left) / tw, 0.0f, 1.0f);
+    if (row.kind == RowKind::RangeSlider) {
+        const float range = row.item.max_value - row.item.min_value;
+        float lo = row.item.min_value;
+        float hi = row.item.max_value;
+        crimson::ParseRangeValue(row.item.current_value.str_val, lo, hi);
+        const float v = SnapNumericStep(row.item.min_value + ratio * range, row.item.min_value, row.item.max_value, row.item.step);
+        if (m_model.activeRangeThumb == 0u) lo = std::clamp(v, row.item.min_value, hi);
+        else hi = std::clamp(v, lo, row.item.max_value);
+        const std::string formatted = crimson::FormatRangeValue(lo, hi, row.item.is_integer);
+        if (formatted == row.item.current_value.str_val) return;
+        OwnedSettingValue newVal{};
+        newVal.type = CRIMSON_VALUE_STRING;
+        newVal.str_val = formatted;
+        audio::Play(CRIMSON_SOUND_DEFAULT);
+        if (ModRegistry::Instance().ApplySettingChange(row.mod_id, tabKey, row.item.key, newVal)) {
+            row.item.current_value = newVal;
+            m_embeddedControls.AddPendingFlag(row.mod_id, tabKey, row.item.key, CRIMSON_CONTROL_STATE_CHANGED);
+        }
+        return;
+    }
     if (row.kind == RowKind::Slider) {
         const float range = row.item.max_value - row.item.min_value;
         const float v = SnapNumericStep(row.item.min_value + ratio * range, row.item.min_value, row.item.max_value, row.item.step);
@@ -5960,6 +6167,9 @@ bool UiController::ProcessEmbeddedControlInputs(const std::vector<OverlayAction>
         }
         for (const auto& sec : m_embeddedControls.active_sections) {
             if (PointInRect(mouse.x, mouse.y, sec.bounds)) {
+                m_embeddedControls.ClearFocus();
+                m_embeddedControls.focused_section_bounds = sec.bounds;
+                m_embeddedControls.has_focused_section = true;
                 m_embeddedControls.pending_section_activations.push_back(sec);
                 audio::Play(CRIMSON_SOUND_DEFAULT);
                 return true;
@@ -5967,34 +6177,34 @@ bool UiController::ProcessEmbeddedControlInputs(const std::vector<OverlayAction>
         }
         for (const auto& kg : m_embeddedControls.active_keyguides) {
             if (PointInRect(mouse.x, mouse.y, kg.bounds)) {
+                m_embeddedControls.ClearFocus();
+                m_embeddedControls.focused_keyguide_bounds = kg.bounds;
+                m_embeddedControls.has_focused_keyguide = true;
                 m_embeddedControls.pending_keyguide_activations.push_back(kg);
                 audio::Play(CRIMSON_SOUND_DEFAULT);
                 return true;
             }
         }
     }
-    if (m_embeddedControls.active_controls.empty()) {
-        for (auto tb : m_embeddedControls.active_tabbars) {
-            for (OverlayAction act : actions) {
-                if (act == OverlayAction::PrevTab && !tb.tab_bounds.empty()) {
-                    tb.pending_index = (tb.active_index == 0u)
-                        ? static_cast<std::uint32_t>(tb.tab_bounds.size() - 1u)
-                        : (tb.active_index - 1u);
-                    tb.has_pending_index = true;
-                    m_embeddedControls.pending_tabbar_updates.push_back(tb);
-                    audio::Play(CRIMSON_SOUND_TAB);
-                    return true;
-                }
-                if (act == OverlayAction::NextTab && !tb.tab_bounds.empty()) {
-                    tb.pending_index = (tb.active_index + 1u) % static_cast<std::uint32_t>(tb.tab_bounds.size());
-                    tb.has_pending_index = true;
-                    m_embeddedControls.pending_tabbar_updates.push_back(tb);
-                    audio::Play(CRIMSON_SOUND_TAB);
-                    return true;
-                }
+    for (auto tb : m_embeddedControls.active_tabbars) {
+        for (OverlayAction act : actions) {
+            if (act == OverlayAction::PrevTab && !tb.tab_bounds.empty()) {
+                tb.pending_index = (tb.active_index == 0u)
+                    ? static_cast<std::uint32_t>(tb.tab_bounds.size() - 1u)
+                    : (tb.active_index - 1u);
+                tb.has_pending_index = true;
+                m_embeddedControls.pending_tabbar_updates.push_back(tb);
+                audio::Play(CRIMSON_SOUND_TAB);
+                return true;
+            }
+            if (act == OverlayAction::NextTab && !tb.tab_bounds.empty()) {
+                tb.pending_index = (tb.active_index + 1u) % static_cast<std::uint32_t>(tb.tab_bounds.size());
+                tb.has_pending_index = true;
+                m_embeddedControls.pending_tabbar_updates.push_back(tb);
+                audio::Play(CRIMSON_SOUND_TAB);
+                return true;
             }
         }
-        return false;
     }
 
     if (m_embeddedDraggingSlider) {
@@ -6018,6 +6228,7 @@ bool UiController::ProcessEmbeddedControlInputs(const std::vector<OverlayAction>
     if (mouse.valid && mouse.leftClicked) {
         for (auto& rec : m_embeddedControls.active_controls) {
             if (!PointInRect(mouse.x, mouse.y, rec.row.bounds)) continue;
+            m_embeddedControls.ClearFocus();
             m_embeddedControls.focused_mod_id = rec.mod_id;
             m_embeddedControls.focused_tab_key = rec.tab_key;
             m_embeddedControls.focused_item_key = rec.item_key;
@@ -6027,7 +6238,18 @@ bool UiController::ProcessEmbeddedControlInputs(const std::vector<OverlayAction>
                 AdjustEmbeddedControlValue(rec.row, rec.tab_key, -1);
             } else if (PointInRect(mouse.x, mouse.y, rec.row.rightArrowBounds)) {
                 AdjustEmbeddedControlValue(rec.row, rec.tab_key, 1);
-            } else if (rec.row.kind == RowKind::Slider && PointInRect(mouse.x, mouse.y, rec.row.sliderTrackBounds)) {
+            } else if ((rec.row.kind == RowKind::Slider || rec.row.kind == RowKind::RangeSlider) &&
+                       PointInRect(mouse.x, mouse.y, rec.row.sliderTrackBounds)) {
+                if (rec.row.kind == RowKind::RangeSlider) {
+                    const float tw = std::max(1.0f, rec.row.sliderTrackBounds.right - rec.row.sliderTrackBounds.left);
+                    float lo = rec.row.item.min_value;
+                    float hi = rec.row.item.max_value;
+                    crimson::ParseRangeValue(rec.row.item.current_value.str_val, lo, hi);
+                    const float span = std::max(0.0001f, rec.row.item.max_value - rec.row.item.min_value);
+                    const float loX = rec.row.sliderTrackBounds.left + ((lo - rec.row.item.min_value) / span) * tw;
+                    const float hiX = rec.row.sliderTrackBounds.left + ((hi - rec.row.item.min_value) / span) * tw;
+                    m_model.activeRangeThumb = (std::fabs(mouse.x - loX) <= std::fabs(mouse.x - hiX)) ? 0u : 1u;
+                }
                 m_embeddedDraggingSlider = true;
                 m_embeddedDragModId = rec.mod_id;
                 m_embeddedDragTabKey = rec.tab_key;
@@ -6040,41 +6262,189 @@ bool UiController::ProcessEmbeddedControlInputs(const std::vector<OverlayAction>
         }
     }
 
-    for (auto& rec : m_embeddedControls.active_controls) {
-        if (!m_embeddedControls.IsFocused(rec.mod_id, rec.tab_key, rec.item_key)) continue;
+    // 统一构建页面中所有可聚焦的嵌入式元素（可折叠分组、控件、按键按钮），支持键盘/手柄上下导航与激活
+    // Build unified focusable targets (collapsible sections, controls, keyguide buttons) for keyboard/gamepad navigation and activation
+    enum class TargetKind { Section, Control, Keyguide };
+    struct FocusTarget {
+        TargetKind kind;
+        std::size_t index;
+        gfx::Rect bounds;
+    };
+    std::vector<FocusTarget> targets;
+    targets.reserve(m_embeddedControls.active_sections.size() + m_embeddedControls.active_controls.size() +
+                    m_embeddedControls.active_keyguides.size());
+    for (std::size_t i = 0; i < m_embeddedControls.active_sections.size(); ++i) {
+        targets.push_back({TargetKind::Section, i, m_embeddedControls.active_sections[i].bounds});
+    }
+    for (std::size_t i = 0; i < m_embeddedControls.active_controls.size(); ++i) {
+        if (!m_embeddedControls.active_controls[i].row.IsFocusable()) continue;
+        targets.push_back({TargetKind::Control, i, m_embeddedControls.active_controls[i].row.bounds});
+    }
+    for (std::size_t i = 0; i < m_embeddedControls.active_keyguides.size(); ++i) {
+        targets.push_back({TargetKind::Keyguide, i, m_embeddedControls.active_keyguides[i].bounds});
+    }
+    if (targets.empty()) return false;
+    std::stable_sort(targets.begin(), targets.end(), [](const FocusTarget& a, const FocusTarget& b) {
+        if (std::fabs(a.bounds.top - b.bounds.top) > 4.0f) return a.bounds.top < b.bounds.top;
+        return a.bounds.left < b.bounds.left;
+    });
+
+    auto applyTargetFocus = [&](const FocusTarget& t) {
+        m_embeddedControls.ClearFocus();
+        if (t.kind == TargetKind::Section) {
+            m_embeddedControls.focused_section_bounds = t.bounds;
+            m_embeddedControls.has_focused_section = true;
+        } else if (t.kind == TargetKind::Keyguide) {
+            m_embeddedControls.focused_keyguide_bounds = t.bounds;
+            m_embeddedControls.has_focused_keyguide = true;
+        } else {
+            const auto& rec = m_embeddedControls.active_controls[t.index];
+            m_embeddedControls.focused_mod_id = rec.mod_id;
+            m_embeddedControls.focused_tab_key = rec.tab_key;
+            m_embeddedControls.focused_item_key = rec.item_key;
+        }
+        // 若目标位于滚动容器可视区域外，自动调整该滚动容器偏移使其滚入视野。
+        // If the focused target sits outside an enclosing scroll area's viewport, auto-scroll it into view.
+        for (auto sb : m_embeddedControls.active_scrollbars) {
+            if (!sb.is_scroll_area || sb.max_scroll <= 0.01f) continue;
+            if (t.bounds.right < sb.area.left || t.bounds.left > sb.area.right) continue;
+            float newOffset = sb.offset;
+            if (t.bounds.top < sb.area.top + 4.0f) {
+                newOffset -= (sb.area.top + 4.0f - t.bounds.top);
+            } else if (t.bounds.bottom > sb.area.bottom - 4.0f) {
+                newOffset += (t.bounds.bottom - (sb.area.bottom - 4.0f));
+            }
+            newOffset = std::clamp(newOffset, 0.0f, sb.max_scroll);
+            if (std::fabs(newOffset - sb.offset) > 0.5f) {
+                sb.pending_offset = newOffset;
+                sb.has_pending_offset = true;
+                m_embeddedControls.pending_scrollbar_updates.push_back(sb);
+            }
+        }
+    };
+
+    std::size_t focusedTargetIdx = SIZE_MAX;
+    for (std::size_t i = 0; i < targets.size(); ++i) {
+        const auto& t = targets[i];
+        if (t.kind == TargetKind::Section && m_embeddedControls.IsSectionFocused(t.bounds)) {
+            focusedTargetIdx = i;
+            break;
+        }
+        if (t.kind == TargetKind::Keyguide && m_embeddedControls.IsKeyguideFocused(t.bounds)) {
+            focusedTargetIdx = i;
+            break;
+        }
+        if (t.kind == TargetKind::Control) {
+            const auto& rec = m_embeddedControls.active_controls[t.index];
+            if (m_embeddedControls.IsFocused(rec.mod_id, rec.tab_key, rec.item_key)) {
+                focusedTargetIdx = i;
+                break;
+            }
+        }
+    }
+
+    if (focusedTargetIdx == SIZE_MAX) {
         for (OverlayAction act : actions) {
-            if (act == OverlayAction::NavUp) {
-                m_embeddedControls.AddPendingFlag(rec.mod_id, rec.tab_key, rec.item_key, CRIMSON_CONTROL_STATE_EXIT_UP);
-                return false;
-            }
-            if (act == OverlayAction::NavDown) {
-                m_embeddedControls.AddPendingFlag(rec.mod_id, rec.tab_key, rec.item_key, CRIMSON_CONTROL_STATE_EXIT_DOWN);
-                return false;
-            }
-            if (act == OverlayAction::NavLeft) {
-                if (rec.row.kind == RowKind::Toggle || rec.row.kind == RowKind::Slider ||
-                    rec.row.kind == RowKind::Number || rec.row.kind == RowKind::Dropdown ||
-                    rec.row.kind == RowKind::EnumButton) {
-                    AdjustEmbeddedControlValue(rec.row, rec.tab_key, -1);
-                    return true;
-                }
-                m_embeddedControls.AddPendingFlag(rec.mod_id, rec.tab_key, rec.item_key, CRIMSON_CONTROL_STATE_EXIT_LEFT);
-                return false;
-            }
-            if (act == OverlayAction::NavRight) {
-                if (rec.row.kind == RowKind::Toggle || rec.row.kind == RowKind::Slider ||
-                    rec.row.kind == RowKind::Number || rec.row.kind == RowKind::Dropdown ||
-                    rec.row.kind == RowKind::EnumButton) {
-                    AdjustEmbeddedControlValue(rec.row, rec.tab_key, 1);
-                    return true;
-                }
-                m_embeddedControls.AddPendingFlag(rec.mod_id, rec.tab_key, rec.item_key, CRIMSON_CONTROL_STATE_EXIT_RIGHT);
-                return false;
-            }
-            if (act == OverlayAction::Activate) {
-                ActivateEmbeddedControl(rec.row, rec.tab_key);
+            if (act == OverlayAction::NavUp || act == OverlayAction::NavDown ||
+                act == OverlayAction::NavLeft || act == OverlayAction::NavRight ||
+                act == OverlayAction::Activate) {
+                applyTargetFocus(targets.front());
+                audio::Play(CRIMSON_SOUND_DEFAULT);
                 return true;
             }
+        }
+        return false;
+    }
+
+    const FocusTarget& curTarget = targets[focusedTargetIdx];
+    if (curTarget.kind == TargetKind::Section) {
+        const auto& sec = m_embeddedControls.active_sections[curTarget.index];
+        for (OverlayAction act : actions) {
+            if (act == OverlayAction::Activate) {
+                m_embeddedControls.pending_section_activations.push_back(sec);
+                audio::Play(CRIMSON_SOUND_DEFAULT);
+                return true;
+            }
+            if (act == OverlayAction::NavDown && focusedTargetIdx + 1 < targets.size()) {
+                applyTargetFocus(targets[focusedTargetIdx + 1]);
+                audio::Play(CRIMSON_SOUND_DEFAULT);
+                return true;
+            }
+            if (act == OverlayAction::NavUp && focusedTargetIdx > 0) {
+                applyTargetFocus(targets[focusedTargetIdx - 1]);
+                audio::Play(CRIMSON_SOUND_DEFAULT);
+                return true;
+            }
+        }
+        return false;
+    }
+    if (curTarget.kind == TargetKind::Keyguide) {
+        const auto& kg = m_embeddedControls.active_keyguides[curTarget.index];
+        for (OverlayAction act : actions) {
+            if (act == OverlayAction::Activate) {
+                m_embeddedControls.pending_keyguide_activations.push_back(kg);
+                audio::Play(CRIMSON_SOUND_DEFAULT);
+                return true;
+            }
+            if ((act == OverlayAction::NavDown || act == OverlayAction::NavRight) && focusedTargetIdx + 1 < targets.size()) {
+                applyTargetFocus(targets[focusedTargetIdx + 1]);
+                audio::Play(CRIMSON_SOUND_DEFAULT);
+                return true;
+            }
+            if ((act == OverlayAction::NavUp || act == OverlayAction::NavLeft) && focusedTargetIdx > 0) {
+                applyTargetFocus(targets[focusedTargetIdx - 1]);
+                audio::Play(CRIMSON_SOUND_DEFAULT);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    auto& rec = m_embeddedControls.active_controls[curTarget.index];
+    for (OverlayAction act : actions) {
+        if (act == OverlayAction::NavUp) {
+            if (focusedTargetIdx > 0 && targets[focusedTargetIdx - 1].kind != TargetKind::Control) {
+                applyTargetFocus(targets[focusedTargetIdx - 1]);
+                audio::Play(CRIMSON_SOUND_DEFAULT);
+                return true;
+            }
+            m_embeddedControls.AddPendingFlag(rec.mod_id, rec.tab_key, rec.item_key, CRIMSON_CONTROL_STATE_EXIT_UP);
+            return false;
+        }
+        if (act == OverlayAction::NavDown) {
+            if (focusedTargetIdx + 1 < targets.size() && targets[focusedTargetIdx + 1].kind != TargetKind::Control) {
+                applyTargetFocus(targets[focusedTargetIdx + 1]);
+                audio::Play(CRIMSON_SOUND_DEFAULT);
+                return true;
+            }
+            m_embeddedControls.AddPendingFlag(rec.mod_id, rec.tab_key, rec.item_key, CRIMSON_CONTROL_STATE_EXIT_DOWN);
+            return false;
+        }
+        if (act == OverlayAction::NavLeft) {
+            if (rec.row.kind == RowKind::Toggle || rec.row.kind == RowKind::Slider ||
+                rec.row.kind == RowKind::Number || rec.row.kind == RowKind::Dropdown ||
+                rec.row.kind == RowKind::EnumButton || rec.row.kind == RowKind::Date ||
+                rec.row.kind == RowKind::Time || rec.row.kind == RowKind::RangeSlider) {
+                AdjustEmbeddedControlValue(rec.row, rec.tab_key, -1);
+                return true;
+            }
+            m_embeddedControls.AddPendingFlag(rec.mod_id, rec.tab_key, rec.item_key, CRIMSON_CONTROL_STATE_EXIT_LEFT);
+            return false;
+        }
+        if (act == OverlayAction::NavRight) {
+            if (rec.row.kind == RowKind::Toggle || rec.row.kind == RowKind::Slider ||
+                rec.row.kind == RowKind::Number || rec.row.kind == RowKind::Dropdown ||
+                rec.row.kind == RowKind::EnumButton || rec.row.kind == RowKind::Date ||
+                rec.row.kind == RowKind::Time || rec.row.kind == RowKind::RangeSlider) {
+                AdjustEmbeddedControlValue(rec.row, rec.tab_key, 1);
+                return true;
+            }
+            m_embeddedControls.AddPendingFlag(rec.mod_id, rec.tab_key, rec.item_key, CRIMSON_CONTROL_STATE_EXIT_RIGHT);
+            return false;
+        }
+        if (act == OverlayAction::Activate) {
+            ActivateEmbeddedControl(rec.row, rec.tab_key);
+            return true;
         }
     }
     return false;

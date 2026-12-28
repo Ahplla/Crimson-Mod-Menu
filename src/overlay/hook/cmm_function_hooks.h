@@ -86,6 +86,9 @@ bool PrepareModuleHookMemory(const char* module_name_utf8);
 bool IsReadableImageMemory(const void* pointer, std::size_t size);
 bool IsCommittedExecutableDetourTarget(const void* address);
 bool DecodeFunctionEntryDetour(const std::uint8_t* entry, FunctionEntryDetour* detour);
+// 沿入口跳转穿透无模块归属的中继跳板（如 MinHook 跨 2GB relay），返回最终落点地址
+// Follow entry jumps through unowned relay stubs (such as MinHook's >2GB relay) and return the final destination
+const void* ResolveFunctionEntryDetourTarget(const void* entry, std::size_t maxHops = 3);
 // 查询地址所属模块名
 // Resolve the module name owning the given address
 const char* HookModuleNameForAddress(const void* address, char* buffer, std::size_t bufferSize);

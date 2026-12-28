@@ -1863,6 +1863,21 @@ const CrimsonModMenuApiV1 kApiV1 = {
             return ctrl->DrawEmbeddedPanelSheet(left, top, right, bottom, opacity) ? 1 : 0;
         });
     },
+    [](float left, float top, float right, float bottom, const CrimsonScrollbarDrawOptions* options, float* out_new_offset) -> int {
+        return cmm::api::Guarded("BeginScrollArea", 0, [&] {
+            auto* ctrl = cmm::ui::UiController::ActiveRenderController();
+            if (!ctrl) ctrl = &cmm::OverlayRenderer::Instance().Controller();
+            return ctrl->BeginEmbeddedScrollArea(left, top, right, bottom, options, out_new_offset) ? 1 : 0;
+        });
+    },
+    []() {
+        cmm::api::Guarded("EndScrollArea", 0, [&] {
+            auto* ctrl = cmm::ui::UiController::ActiveRenderController();
+            if (!ctrl) ctrl = &cmm::OverlayRenderer::Instance().Controller();
+            ctrl->EndEmbeddedScrollArea();
+            return 1;
+        });
+    },
 };
 }
 

@@ -57,16 +57,19 @@ public:
         std::lock_guard lock(Mutex());
         for (const auto& entry : Entries()) {
             if (!entry.hook.installed || entry.hook.target != target) continue;
-            FunctionEntryDetour detour{};
-            if (!DecodeFunctionEntryDetour(
-                    static_cast<const std::uint8_t*>(target), &detour)) {
-                return false;
-            }
-            for (const auto fn : Detours()) {
-                const std::uint8_t* detourAddress = nullptr;
-                static_assert(sizeof(detourAddress) == sizeof(fn));
-                std::memcpy(&detourAddress, &fn, sizeof(detourAddress));
-                if (detour.destination == detourAddress) return true;
+            // 最多追踪 2 跳以穿透 MinHook 跨 2GB 分配的 relay 跳板
+            // Follow up to 2 hops to pierce MinHook's >2GB allocated relay stub
+            const std::uint8_t* cursor = static_cast<const std::uint8_t*>(target);
+            for (int hop = 0; hop < 2; ++hop) {
+                FunctionEntryDetour detour{};
+                if (!DecodeFunctionEntryDetour(cursor, &detour)) break;
+                for (const auto fn : Detours()) {
+                    const std::uint8_t* detourAddress = nullptr;
+                    static_assert(sizeof(detourAddress) == sizeof(fn));
+                    std::memcpy(&detourAddress, &fn, sizeof(detourAddress));
+                    if (detour.destination == detourAddress) return true;
+                }
+                cursor = detour.destination;
             }
             return false;
         }

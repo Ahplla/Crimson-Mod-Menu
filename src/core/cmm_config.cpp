@@ -467,6 +467,9 @@ HostConfig HostConfigStore::Load() {
             if (TryGetConfigValue(doc.value, "Rendering", "IsolateDirectComposition", &val)) {
                 loaded.isolate_direct_composition = ParseBoolValue(val, false);
             }
+            if (TryGetConfigValue(doc.value, "Rendering", "PreFrameGeneration", &val)) {
+                loaded.pre_frame_generation = ParseBoolValue(val, true);
+            }
             if (TryGetConfigValue(doc.value, "Input", "ForceGamepadUI", &val)) {
                 loaded.force_gamepad_ui = ParseBoolValue(val, false);
             }
@@ -846,6 +849,11 @@ void HostConfigStore::UpdateRenderer(OverlayRendererMode renderer) {
     g_cfg.renderer = renderer;
 }
 
+void HostConfigStore::UpdatePreFrameGeneration(bool enabled) {
+    std::lock_guard lock(g_cfg_mutex);
+    g_cfg.pre_frame_generation = enabled;
+}
+
 void HostConfigStore::UpdateMenuBackground(MenuBackgroundMode mode) {
     if (mode != MenuBackgroundMode::Automatic && mode != MenuBackgroundMode::Menu && mode != MenuBackgroundMode::Gameplay) return;
     std::lock_guard<std::mutex> lock(g_cfg_mutex);
@@ -1077,6 +1085,7 @@ bool HostConfigStore::WriteConfigFile(const std::wstring& path, const HostConfig
     // Only the host-owned keys are updated; everything else in the file is left untouched
     SetConfigValue(doc.value, "Localization", "Language", cfg.language_override);
     SetConfigValue(doc.value, "Rendering", "IsolateDirectComposition", cfg.isolate_direct_composition ? "true" : "false");
+    SetConfigValue(doc.value, "Rendering", "PreFrameGeneration", cfg.pre_frame_generation ? "true" : "false");
     SetConfigValue(doc.value, "Rendering", "Renderer", cfg.renderer == OverlayRendererMode::DirectComposition ? "DirectComposition" : "Present");
     SetConfigValue(doc.value, "Audio", "Volume", std::to_string(cfg.ui_sound_volume));
     SetConfigValue(doc.value, "Appearance", "MenuBackground", cfg.menu_background == MenuBackgroundMode::Gameplay ? "Gameplay" :

@@ -1986,8 +1986,17 @@ bool OverlayInput::HandleImeMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
                             if (w.back() >= 0xd800 && w.back() <= 0xdbff) w.pop_back();
                         }
                         const auto committed = WideToUtf8Slice(w.data(), static_cast<int>(w.size()));
-                        m_imePendingCommit += committed;
-                        m_textEvents.keyEvents.push_back({TextKeyAction::InsertText, false, false, committed});
+                        // 无拼音组合态下，若刚触发过同字母 Ctrl 快捷键或仍处于快捷键保护阶段，吞掉输入法回显的单字母结果。
+                        // When not composing, swallow single-letter GCS_RESULTSTR echoed for an active or recently released Ctrl+A..Z shortcut.
+                        bool swallowEcho = false;
+                        if (!m_imeActive && committed.size() == 1) {
+                            const wchar_t ch = static_cast<unsigned char>(committed[0]);
+                            swallowEcho = ShouldSwallowShortcutCharacter(ch);
+                        }
+                        if (!swallowEcho) {
+                            m_imePendingCommit += committed;
+                            m_textEvents.keyEvents.push_back({TextKeyAction::InsertText, false, false, committed});
+                        }
                     }
                     m_imeComp.clear();
                     m_imeActive = false;
@@ -2603,12 +2612,14 @@ void OverlayInput::ClearTextShortcutGuards() noexcept {
 }
 
 bool OverlayInput::ConsumeTextShortcutCharacter(wchar_t character) noexcept {
-    // 只吞掉已处理且已松开的组合键字符；其他字符到达时结束残留保护。
-    // Swallow a character only from a handled, released shortcut; any other character ends residual guards.
+    // 拦截仍在按下或刚松开的已处理快捷键字母（例如先松开 Ctrl 再松开字母键或 IME 回显期间）；其他字符到达时结束残留保护。
+    // Swallow a character belonging to an active or just-released shortcut (e.g. Ctrl released before the letter or during IME echo); any other character ends residual guards.
     const wchar_t letter = character >= L'a' && character <= L'z' ? static_cast<wchar_t>(character - L'a' + L'A') : character;
     if (letter >= L'A' && letter <= L'Z') {
         const unsigned bit = 1u << (letter - L'A');
-        if ((m_textShortcutReleased.fetch_and(~bit, std::memory_order_acq_rel) & bit) != 0u) {
+        const unsigned active = m_textShortcutActive.fetch_and(~bit, std::memory_order_acq_rel);
+        const unsigned released = m_textShortcutReleased.fetch_and(~bit, std::memory_order_acq_rel);
+        if (((active | released) & bit) != 0u) {
             m_imeShortcutGuard.fetch_and(~bit, std::memory_order_acq_rel);
             m_imeShortcutReleased.fetch_and(~bit, std::memory_order_acq_rel);
             m_imeShortcutCompleted.fetch_and(~bit, std::memory_order_acq_rel);
@@ -2639,6 +2650,14 @@ bool OverlayInput::ConsumeImeShortcutCharacter(wchar_t character) noexcept {
     }
     m_imeShortcutReleased.store(0u, std::memory_order_release);
     return false;
+}
+
+bool OverlayInput::ShouldSwallowShortcutCharacter(wchar_t character, bool allowAltGr) const noexcept {
+    if (allowAltGr) return false;
+    auto* self = const_cast<OverlayInput*>(this);
+    return self->ConsumeTextShortcutCharacter(character) ||
+           self->ConsumeImeShortcutCharacter(character) ||
+           IsCtrlShortcutDown();
 }
 
 // 菜单打开时的消息处理入口；返回 true 表示消息已被消费
@@ -2777,7 +2796,7 @@ bool OverlayInput::HandleWin32Message(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             if (wParam == UNICODE_NOCHAR) return true;
             // Ctrl 快捷键期间输入法不得把按键当成字符上屏。
             // While a Ctrl shortcut is held the IME must not commit the key as typed text.
-            if (ConsumeImeShortcutCharacter(static_cast<wchar_t>(wParam))) return true;
+            if (ShouldSwallowShortcutCharacter(static_cast<wchar_t>(wParam))) return true;
             // Unicode 标量上限为 0x10FFFF；窗口消息中的单字符不应携带代理项。
             // Unicode scalars end at 0x10FFFF; a single character in a window message must not carry a surrogate.
             if (wParam < 0x20 || wParam > 0x10FFFF || (wParam >= 0xd800 && wParam <= 0xdfff)) return true;
@@ -2821,9 +2840,7 @@ bool OverlayInput::HandleWin32Message(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             }
             // AltGr 字符优先上屏，不能被残留的快捷 Ctrl 拦截。
             // AltGr characters insert first and cannot be blocked by a residual shortcut Ctrl.
-            if (ConsumeTextShortcutCharacter(character) ||
-                ConsumeImeShortcutCharacter(character) ||
-                (!altGrCharacter && IsCtrlShortcutDown())) return true;
+            if (ShouldSwallowShortcutCharacter(character, altGrCharacter)) return true;
             const wchar_t ch = static_cast<wchar_t>(wParam);
             // 控制字符由 WM_KEYDOWN 统一处理，避免 Backspace/Enter 双重触发
             // Control characters are handled uniformly in WM_KEYDOWN to avoid double-firing Backspace/Enter
@@ -2873,19 +2890,18 @@ bool OverlayInput::HandleWin32Message(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                 // Auto-repeat from one physical key press executes its editing action only once.
                 if (vk >= 'A' && vk <= 'Z') {
                     if (!AcceptTextShortcut(vk)) return true;
-                    if (imeLetter) m_imeShortcutGuard.fetch_or(1u << (vk - 'A'), std::memory_order_release);
-                }
-                const auto markImeDone = [&]() {
-                    if (imeLetter && vk >= 'A' && vk <= 'Z') {
-                        m_imeShortcutCompleted.fetch_or(1u << (vk - 'A'), std::memory_order_release);
+                    if (imeLetter) {
+                        const unsigned bit = 1u << (vk - 'A');
+                        m_imeShortcutGuard.fetch_or(bit, std::memory_order_release);
+                        m_imeShortcutCompleted.fetch_or(bit, std::memory_order_release);
                     }
-                };
-                if (vk == 'A') { m_textEvents.keyEvents.push_back({ TextKeyAction::SelectAll, false }); markImeDone(); return true; }
-                if (vk == 'C') { m_textEvents.keyEvents.push_back({ TextKeyAction::Copy, false }); markImeDone(); return true; }
-                if (vk == 'X') { m_textEvents.keyEvents.push_back({ TextKeyAction::Cut, false }); markImeDone(); return true; }
-                if (vk == 'V') { m_textEvents.keyEvents.push_back({ TextKeyAction::Paste, false }); markImeDone(); return true; }
-                if (vk == 'Z') { m_textEvents.keyEvents.push_back({ shift ? TextKeyAction::Redo : TextKeyAction::Undo }); markImeDone(); return true; }
-                if (vk == 'Y') { m_textEvents.keyEvents.push_back({ TextKeyAction::Redo }); markImeDone(); return true; }
+                }
+                if (vk == 'A') { m_textEvents.keyEvents.push_back({ TextKeyAction::SelectAll, false }); return true; }
+                if (vk == 'C') { m_textEvents.keyEvents.push_back({ TextKeyAction::Copy, false }); return true; }
+                if (vk == 'X') { m_textEvents.keyEvents.push_back({ TextKeyAction::Cut, false }); return true; }
+                if (vk == 'V') { m_textEvents.keyEvents.push_back({ TextKeyAction::Paste, false }); return true; }
+                if (vk == 'Z') { m_textEvents.keyEvents.push_back({ shift ? TextKeyAction::Redo : TextKeyAction::Undo }); return true; }
+                if (vk == 'Y') { m_textEvents.keyEvents.push_back({ TextKeyAction::Redo }); return true; }
                 if (vk == VK_INSERT) { m_textEvents.keyEvents.push_back({ TextKeyAction::Copy }); return true; }
             }
             if (shift && vk == VK_INSERT) { m_textEvents.keyEvents.push_back({TextKeyAction::Paste}); return true; }

@@ -573,7 +573,8 @@ bool Overlay::Start(HMODULE selfModule) {
     };
 
     hook::PresentPreFgHasLayersCallback hasPreFgLayersCb = []() -> bool {
-        return ModRegistry::Instance().HasEnabledPreFgOverlayLayers();
+        return HostConfigStore::Instance().GetSnapshot().pre_frame_generation ||
+               ModRegistry::Instance().HasEnabledPreFgOverlayLayers();
     };
 
     // 关闭请求回调：菜单淡出结束后彻底停止渲染

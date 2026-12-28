@@ -571,7 +571,7 @@ int TestModDialogs() {
     pageOptions.flags = CRIMSON_PAGE_TRANSPARENT;
     pageOptions.callbacks = callbacks;
     pageOptions.user_data = &pageInputs;
-    auto badPage = pageOptions; badPage.flags = 4;
+    auto badPage = pageOptions; badPage.flags = 1u << 16;
     DIALOG_CHECK(!mod.OpenPage("transparent", badPage));
     badPage = pageOptions; --badPage.struct_size;
     DIALOG_CHECK(!mod.OpenPage("transparent", badPage));

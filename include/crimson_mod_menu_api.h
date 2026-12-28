@@ -1013,7 +1013,13 @@ typedef enum CrimsonCustomPageFlags {
     CRIMSON_PAGE_TRANSPARENT = 1,
     // 使用已注册页签的控件填充第三层，page_id 为页签键，宿主处理绘制和输入。
     // Populate the third level from a registered tab. page_id is the tab key and the host handles rendering and input.
-    CRIMSON_PAGE_HOST_CONTROLS = 2
+    CRIMSON_PAGE_HOST_CONTROLS = 2,
+    // 保留基础框架（版本号、装饰线与底部按键提示），去掉顶部页签栏并将默认画布上移至页签栏区域。
+    // Keep the base frame (version label, deco lines, bottom keyguide) without the top tab bar and expand the canvas top into the tab bar area.
+    CRIMSON_PAGE_NO_TABBAR = 1u << 2,
+    // 全屏画布模式（与第三层页面一致：占满主视口安全区域，保留底部按键提示与 ESC 返回）。
+    // Fullscreen canvas mode (matches third-level pages: fills the main viewport safe area while keeping bottom keyguide and Esc back).
+    CRIMSON_PAGE_FULLSCREEN = 1u << 3
 } CrimsonCustomPageFlags;
 typedef struct CrimsonCustomPageOptions {
     uint32_t struct_size;
@@ -2480,8 +2486,8 @@ typedef struct CrimsonThemePalette {
     CrimsonColorRGBA status_error;
 } CrimsonThemePalette;
 
-// 原生按键提示标志位（用于 CrimsonKeyguideDrawOptions::flags）
-// Native keyguide draw flags (for CrimsonKeyguideDrawOptions::flags)
+// 按键提示标志位（用于 CrimsonKeyguideDrawOptions::flags）
+// Keyguide draw flags (for CrimsonKeyguideDrawOptions::flags)
 typedef enum CrimsonKeyguideDrawFlags {
     CRIMSON_KEYGUIDE_DRAW_DEFAULT     = 0,
     // 强制显示聚焦高亮
@@ -2518,8 +2524,8 @@ typedef struct CrimsonKeyguideDrawOptions {
     float       hold_progress;
 } CrimsonKeyguideDrawOptions;
 
-// 原生滚动条绘制参数（用于 draw_scrollbar）
-// Native scrollbar draw options (for draw_scrollbar)
+// 滚动条绘制参数（用于 draw_scrollbar）
+// Scrollbar draw options (for draw_scrollbar)
 typedef struct CrimsonScrollbarDrawOptions {
     // 调用方填入 sizeof(CrimsonScrollbarDrawOptions)
     // Caller sets sizeof(CrimsonScrollbarDrawOptions)
@@ -2538,8 +2544,8 @@ typedef struct CrimsonScrollbarDrawOptions {
     uint32_t flags;
 } CrimsonScrollbarDrawOptions;
 
-// 原生页签栏绘制参数（用于 draw_tab_bar）
-// Native tab bar draw options (for draw_tab_bar)
+// 页签栏绘制参数（用于 draw_tab_bar）
+// Tab bar draw options (for draw_tab_bar)
 typedef struct CrimsonTabBarDrawOptions {
     // 调用方填入 sizeof(CrimsonTabBarDrawOptions)
     // Caller sets sizeof(CrimsonTabBarDrawOptions)
@@ -2558,8 +2564,8 @@ typedef struct CrimsonTabBarDrawOptions {
     uint32_t           flags;
 } CrimsonTabBarDrawOptions;
 
-// 原生分组标题标志位（用于 CrimsonSectionHeaderDrawOptions::flags）
-// Native section header flags (for CrimsonSectionHeaderDrawOptions::flags)
+// 分组标题标志位（用于 CrimsonSectionHeaderDrawOptions::flags）
+// Section header flags (for CrimsonSectionHeaderDrawOptions::flags)
 typedef enum CrimsonSectionHeaderFlags {
     CRIMSON_SECTION_HEADER_DEFAULT     = 0,
     // 允许折叠交互（绘制折叠箭头与行背景底纹）
@@ -2576,8 +2582,8 @@ typedef enum CrimsonSectionHeaderFlags {
     CRIMSON_SECTION_HEADER_FOCUSED     = 1u << 3
 } CrimsonSectionHeaderFlags;
 
-// 原生分组标题绘制参数（用于 draw_section_header）
-// Native section header draw options (for draw_section_header)
+// 分组标题绘制参数（用于 draw_section_header）
+// Section header draw options (for draw_section_header)
 typedef struct CrimsonSectionHeaderDrawOptions {
     // 调用方填入 sizeof(CrimsonSectionHeaderDrawOptions)
     // Caller sets sizeof(CrimsonSectionHeaderDrawOptions)
@@ -2904,9 +2910,16 @@ typedef struct CrimsonModMenuApiV1 {
     // Draw a native section header row (L-shaped fade deco lines or collapsible header), returning HOVERED / FOCUSED / ACTIVATED.
     uint32_t (*draw_section_header)(float left, float top, float right, float bottom,
                                     const CrimsonSectionHeaderDrawOptions* options);
-    // 绘制原生 InkRow_Sheet 水墨底板（用于自绘卡片或分组容器）。
-    // Draw a native InkRow_Sheet background plate (for custom cards or panel containers).
+    // 绘制底板容器（用于自绘卡片或分组容器）。
+    // Draw a background panel sheet (for custom cards or panel containers).
     int (*draw_panel_sheet)(float left, float top, float right, float bottom, float opacity);
+    // 开启带裁切与自动滚轮/拖拽滚动条的滚动容器（与 end_scroll_area 配对使用，返回 1 表示成功入栈）。
+    // Begin a clipped scroll container with scrollbar and auto-scroll-into-view (pair with end_scroll_area; returns 1 on push).
+    int (*begin_scroll_area)(float left, float top, float right, float bottom,
+                             const CrimsonScrollbarDrawOptions* options, float* out_new_offset);
+    // 结束当前由 begin_scroll_area 开启的滚动容器裁切。
+    // End the scroll container clip started by begin_scroll_area.
+    void (*end_scroll_area)(void);
 } CrimsonModMenuApiV1;
 #undef CRIMSON_RETIRED_DRAW
 

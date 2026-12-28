@@ -65,4 +65,9 @@ void LogWarn(const char* fmt, ...);
 // error level
 void LogError(const char* fmt, ...);
 
+// 标记进程正在通过 ExitProcess 终止（DLL_PROCESS_DETACH 且 reserved != nullptr），供静态析构函数跳过锁下线程等待与 GPU 资源释放
+// Mark that the process is terminating via ExitProcess (DLL_PROCESS_DETACH with reserved != nullptr) so static destructors skip thread joins and GPU releases under the loader lock
+void MarkProcessTerminating() noexcept;
+bool IsProcessTerminating() noexcept;
+
 } // namespace cmm

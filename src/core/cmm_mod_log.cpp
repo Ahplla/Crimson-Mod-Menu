@@ -353,9 +353,14 @@ struct ModLogStoreState {
             stopping = true;
             cv.notify_all();
         }
-        if (worker.joinable()) worker.join();
+        if (worker.joinable()) {
+            // 进程直接退出时不再阻塞 join 已被终止的工作线程
+            // Do not join a terminated worker thread under the loader lock during process exit
+            if (IsProcessTerminating()) worker.detach();
+            else worker.join();
+        }
     }
-    ~ModLogStoreState() { Stop(); }
+    ~ModLogStoreState() { if (!IsProcessTerminating()) Stop(); }
 };
 
 ModLogStoreState& State() {

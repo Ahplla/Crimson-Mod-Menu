@@ -118,6 +118,15 @@ void OnModPageRender(const char*, const CrimsonCustomRenderContext* ctx, void* u
     auto* st = static_cast<TestModState*>(ud);
     ++st->modPageRender;
     const auto& api = TestApi();
+    CrimsonScrollbarDrawOptions sb{};
+    sb.struct_size = sizeof(sb);
+    sb.offset = 0.0f;
+    sb.content_height = 600.0f;
+    sb.viewport_height = 300.0f;
+    float scrollOut = 0.0f;
+    const bool scrollBegun = api.begin_scroll_area(ctx->left + 10.0f, ctx->top + 10.0f,
+                                                   ctx->right - 10.0f, ctx->bottom - 10.0f, &sb, &scrollOut) != 0;
+    if (!scrollBegun) return;
     st->lastToggleState = api.draw_control("cpc_mod", "tab_std", "TestToggle",
                                            ctx->left + 20.0f, ctx->top + 20.0f,
                                            ctx->left + 620.0f, ctx->top + 73.0f, nullptr);
@@ -168,6 +177,7 @@ void OnModPageRender(const char*, const CrimsonCustomRenderContext* ctx, void* u
     sbOpts.viewport_height = 200.0f;
     st->lastScrollbarState = api.draw_scrollbar(ctx->left + 590.0f, ctx->top + 220.0f,
                                                 ctx->left + 610.0f, ctx->top + 410.0f, &sbOpts, &st->scrollOffset);
+    if (scrollBegun) api.end_scroll_area();
 }
 
 void OnTabPageEnter(const char*, void* ud) { ++static_cast<TestModState*>(ud)->tabPageEnter; }
@@ -303,6 +313,31 @@ int TestCustomPagesAndControls() {
     record.Begin();
     CPC_EXPECT(controller.RenderFrame(&record.surface, 1920.0f, 1080.0f, "eng"));
     CPC_EXPECT(state.tabPageExit == 1);
+
+    // 3. 验证 FindRegisteredItem 返回稳定索引，以及 CRIMSON_PAGE_NO_TABBAR / CRIMSON_PAGE_FULLSCREEN 渲染
+    // 3. Verify FindRegisteredItem outputs stable indices and CRIMSON_PAGE_NO_TABBAR / CRIMSON_PAGE_FULLSCREEN render cleanly
+    {
+        cmm::RegisteredItem found{};
+        std::size_t mi = 99, ti = 99, si = 99, ii = 99;
+        CPC_EXPECT(cmm::ModRegistry::Instance().FindRegisteredItem("cpc_mod", "tab_std", "TestToggle", found, &mi, &ti, &si, &ii));
+        CPC_EXPECT(mi == 0 && ti == 0 && si == 0 && ii == 0);
+        CPC_EXPECT(cmm::ModRegistry::Instance().InteractWithItem(mi, ti, si, ii, 0, nullptr, "cpc_mod", "tab_std", "TestToggle"));
+
+        for (uint32_t layoutFlag : {static_cast<uint32_t>(CRIMSON_PAGE_NO_TABBAR), static_cast<uint32_t>(CRIMSON_PAGE_FULLSCREEN)}) {
+            CrimsonCustomPageOptions layoutOpts{};
+            layoutOpts.struct_size = sizeof(layoutOpts);
+            layoutOpts.flags = layoutFlag;
+            layoutOpts.user_data = &state;
+            layoutOpts.callbacks.on_render = &OnModPageRender;
+            CPC_EXPECT(api.set_mod_custom_page("cpc_mod", "custom_layout", &layoutOpts) != 0);
+            const auto layoutBinding = cmm::ModRegistry::Instance().GetModCustomPage("cpc_mod");
+            CPC_EXPECT(layoutBinding.has_value());
+            CPC_EXPECT(cmm::ModRegistry::Instance().OpenCustomPageFromBinding("cpc_mod", *layoutBinding, false));
+            record.Begin();
+            CPC_EXPECT(controller.RenderFrame(&record.surface, 1920.0f, 1080.0f, "eng"));
+            CPC_EXPECT(cmm::ModRegistry::Instance().CloseCustomPage("cpc_mod"));
+        }
+    }
 
     controller.Release();
     api.unregister_mod("cpc_mod");

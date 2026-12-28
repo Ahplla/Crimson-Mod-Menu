@@ -32,6 +32,8 @@
 namespace cmm {
 namespace {
 
+std::atomic<bool> g_processTerminating{false};
+
 // 日志队列上限 512 行；超出的部分会被丢弃并计数
 // Log queue cap of 512 lines; anything beyond it is dropped and counted
 constexpr std::size_t kMaxQueuedLogLines = 512;
@@ -1516,6 +1518,16 @@ void LogError(const char* fmt, ...) {
     va_start(args, fmt);
     EmitLogV("ERROR", fmt, args);
     va_end(args);
+}
+
+// 标记进程正在退出，供静态析构函数查询
+// Mark that the process is terminating for static destructors to query
+void MarkProcessTerminating() noexcept {
+    g_processTerminating.store(true, std::memory_order_release);
+}
+
+bool IsProcessTerminating() noexcept {
+    return g_processTerminating.load(std::memory_order_acquire);
 }
 
 } // 命名空间 cmm 在此结束

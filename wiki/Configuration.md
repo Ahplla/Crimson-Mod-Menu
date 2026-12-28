@@ -22,6 +22,7 @@ Both renderer selections remain available. If Present cannot open a hardware dra
 | Section | Key | Default | Meaning |
 | --- | --- | --- | --- |
 | Rendering | Renderer | Present | Output backend for the menu and registered overlays. Select Present or DirectComposition and restart the game. |
+| Rendering | PreFrameGeneration | true | Submit the menu and overlays before frame generation on compatible Direct3D 12 Present sessions. Disable to render after frame generation unless a mod requests CRIMSON_OVERLAY_PRE_FG. |
 | Localization | Language | Auto | Follow the game's language, with the Windows language as a fallback |
 | Input | ToggleKey | F5 | Keyboard shortcut used to toggle the menu |
 | Input | GamepadToggle | Back,LeftShoulder | Controller combination for opening and closing the menu |

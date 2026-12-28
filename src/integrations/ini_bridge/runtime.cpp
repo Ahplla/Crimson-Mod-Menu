@@ -295,13 +295,16 @@ void ReprocessMod(Runtime& rt, BridgeMod& mod) {
     mod.lastWriteTime = FileWriteTime(mod.iniPath);
 }
 
-// 忽略大小写和空白字符规范化字符串，用于原生模组与 INI 模组去重比较
-// Normalize a string by stripping whitespace and lowercasing ASCII for native-vs-INI deduplication
+// 忽略大小写、空白与常见分隔标点（_/-/'/.）规范化字符串，用于原生模组与 INI 模组去重比较
+// Normalize a string by lowercasing ASCII and stripping whitespace plus common separator punctuation (_/-/'/.) for native-vs-INI deduplication
 std::string NormalizeNoSpaceLower(std::string_view text) {
     std::string out;
     out.reserve(text.size());
     for (const unsigned char c : text) {
-        if (c == ' ' || c == '\t' || c == '\r' || c == '\n') continue;
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n' ||
+            c == '_' || c == '-' || c == '\'' || c == '.') {
+            continue;
+        }
         out.push_back(static_cast<char>(std::tolower(c)));
     }
     return out;
@@ -322,11 +325,16 @@ std::string ModuleStemLower(const std::shared_ptr<void>& modulePtr) {
     return LowerUtf8(WideToUtf8(full.substr(begin, count)));
 }
 
-// 判断 INI 模组是否与已注册的原生模组重复：ASI 文件名与 INI 同名，或注册名称与 INI 解析名称（忽略大小写和空格）一致
-// Check whether an INI mod duplicates a registered native mod: matching ASI/INI filename stem, or matching resolved name ignoring case and spaces
+// 判断 INI 模组是否与已注册的原生模组重复：ASI 文件名与 INI 同名（含多段后缀如 Mod.user.ini），或注册名称与 INI 解析名称一致
+// Check whether an INI mod duplicates a registered native mod: matching ASI/INI filename stem (including compound suffixes like Mod.user.ini), or matching resolved name
 bool IsDuplicateOfNativeMod(const BridgeMod& mod, const std::string& lang) {
     const std::string iniStemLower = LowerUtf8(mod.iniBaseName);
-    const std::string iniStemNoSpace = NormalizeNoSpaceLower(mod.iniBaseName);
+    const auto firstDot = iniStemLower.find('.');
+    const std::string iniPrimaryStem = (firstDot != std::string::npos && firstDot > 0)
+        ? iniStemLower.substr(0, firstDot)
+        : std::string{};
+    const std::string iniStemNorm = NormalizeNoSpaceLower(mod.iniBaseName);
+    const std::string iniPrimaryStemNorm = iniPrimaryStem.empty() ? std::string{} : NormalizeNoSpaceLower(iniPrimaryStem);
     std::string resolvedName = mod.meta.name.ResolveLine(lang);
     if (resolvedName.empty()) resolvedName = mod.meta.name.ResolveLine("eng");
     if (resolvedName.empty()) resolvedName = FormatEnglishIdentifier(mod.iniBaseName);
@@ -336,18 +344,25 @@ bool IsDuplicateOfNativeMod(const BridgeMod& mod, const std::string& lang) {
     const auto registered = cmm::ModRegistry::Instance().GetModsSnapshot();
     for (const auto& reg : registered) {
         if (reg.mod_id.rfind("ini_", 0) == 0) continue;
-        // 规则 1：已注册原生模组的 ASI 名称与 INI 文件名相同（忽略大小写）
-        // Rule 1: the native mod's ASI filename stem matches the INI filename stem (case-insensitive)
+        // 规则 1：已注册原生模组的 ASI 名称与 INI 文件名（或复合后缀前缀）相同（忽略大小写）
+        // Rule 1: the native mod's ASI filename stem matches the INI stem (or compound-suffix prefix) case-insensitively
         const std::string asiStem = ModuleStemLower(reg.callbackModule);
-        if (!asiStem.empty() && !iniStemLower.empty() && asiStem == iniStemLower) return true;
-        // 规则 2：已注册模组 ID 或名称与 INI 文件名 / 解析名称一致（忽略大小写和空格）
-        // Rule 2: the registered mod ID or name matches the INI stem / resolved name (ignoring case and whitespace)
+        if (!asiStem.empty() &&
+            ((!iniStemLower.empty() && asiStem == iniStemLower) ||
+             (!iniPrimaryStem.empty() && asiStem == iniPrimaryStem))) {
+            return true;
+        }
+        // 规则 2：已注册模组 ID 或名称与 INI 文件名 / 复合前缀 / 解析名称一致（忽略大小写、空白与分隔标点）
+        // Rule 2: the registered mod ID or name matches the INI stem / compound prefix / resolved name (ignoring case, whitespace, and separators)
         const std::string regIdNorm = NormalizeNoSpaceLower(reg.mod_id);
         const std::string regNameNorm = NormalizeNoSpaceLower(reg.mod_name);
         const std::string regFallbackNorm = NormalizeNoSpaceLower(reg.fallback_name);
         auto matchesIni = [&](const std::string& candidate) {
             return !candidate.empty() &&
-                (candidate == iniStemNoSpace || candidate == iniNameNorm || candidate == iniFallbackNorm);
+                (candidate == iniStemNorm ||
+                 (!iniPrimaryStemNorm.empty() && candidate == iniPrimaryStemNorm) ||
+                 candidate == iniNameNorm ||
+                 candidate == iniFallbackNorm);
         };
         if (matchesIni(regIdNorm) || matchesIni(regNameNorm) || matchesIni(regFallbackNorm)) return true;
     }

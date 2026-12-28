@@ -242,9 +242,9 @@ OpenControlsPage in the C++ App wrapper builds these options. A return of zero m
 
 The optional set_item_function_icon operation gives a registered row a CrimsonFunctionIcon from the shared menu atlas. Check it with CRIMSON_API_HAS. Passing CRIMSON_FUNCTION_ICON_NONE removes the icon. The C++ App method is SetItemFunctionIcon. Other row actions and sounds keep their regular settings behavior.
 
-## Transparent third level pages
+## Transparent and layout modes for third level pages
 
-open_custom_page_ex accepts CrimsonCustomPageOptions with CRIMSON_PAGE_TRANSPARENT to remove the menu's full-screen background and page sheet so the game scene remains visible behind undrawn areas. Navigation, text editors, and dialogs keep working.
+open_custom_page_ex, set_mod_custom_page, and set_tab_custom_page accept CrimsonCustomPageOptions flags to control the canvas area and backdrop. CRIMSON_PAGE_TRANSPARENT removes the menu's full-screen background and page sheet so the game scene remains visible behind undrawn areas. CRIMSON_PAGE_NO_TABBAR keeps the base frame (version label, decorative lines, and bottom keyguide) while omitting the top tab bar and expanding the default canvas top into the tab bar band. CRIMSON_PAGE_FULLSCREEN expands the default canvas across the full third-level viewport safe area while retaining the bottom keyguide and Esc back navigation. Navigation, text editors, and dialogs keep working in all modes.
 
 <!-- sdk-tabs:start -->
 
@@ -1020,9 +1020,9 @@ api->draw_keyguide(x, y, x + 260.0f, y + 40.0f, &moveHoriz);
 
 <!-- sdk-tabs:end -->
 
-### Scrollbar (draw_scrollbar)
+### Scrollbar & scroll container (draw_scrollbar, begin_scroll_area, end_scroll_area)
 
-Draws the 13px settings scrollbar track and noise thumb, handling thumb dragging, track clicks, and mouse wheel events inside the given bounds. Returns CRIMSON_CONTROL_STATE_CHANGED when the offset updates.
+draw_scrollbar draws the 13px settings scrollbar track and noise thumb, handling thumb dragging, track clicks, and mouse wheel events inside the given bounds. Returns CRIMSON_CONTROL_STATE_CHANGED when the offset updates. begin_scroll_area and end_scroll_area wrap draw_scrollbar with automatic viewport clipping and auto-scroll-into-view when keyboard or gamepad focus moves to an item outside the visible region.
 
 <!-- sdk-tabs:start -->
 
@@ -1034,7 +1034,11 @@ sb.struct_size = sizeof(sb);
 sb.offset = scrollOffset;
 sb.content_height = 900.0f;
 sb.viewport_height = 360.0f;
-app.DrawScrollbar(x, y, x + 760.0f, y + 360.0f, sb, &scrollOffset);
+if (app.BeginScrollArea(x, y, x + 760.0f, y + 360.0f, sb, &scrollOffset)) {
+    const float rowY = y - scrollOffset;
+    app.DrawControl("tab_general", "Feature.Enabled", x, rowY, x + 740.0f, rowY + 53.0f);
+    app.EndScrollArea();
+}
 ```
 
 #### Legacy 1.1.0 C++ SDK
@@ -1045,7 +1049,11 @@ sb.struct_size = sizeof(sb);
 sb.offset = scrollOffset;
 sb.content_height = 900.0f;
 sb.viewport_height = 360.0f;
-mod.DrawScrollbar(x, y, x + 760.0f, y + 360.0f, sb, &scrollOffset);
+if (mod.Api().begin_scroll_area(x, y, x + 760.0f, y + 360.0f, &sb, &scrollOffset)) {
+    const float rowY = y - scrollOffset;
+    mod.Api().draw_control("my_mod", "tab_general", "Feature.Enabled", x, rowY, x + 740.0f, rowY + 53.0f, nullptr);
+    mod.Api().end_scroll_area();
+}
 ```
 
 #### C API
@@ -1056,7 +1064,11 @@ sb.struct_size = sizeof(sb);
 sb.offset = scrollOffset;
 sb.content_height = 900.0f;
 sb.viewport_height = 360.0f;
-api->draw_scrollbar(x, y, x + 760.0f, y + 360.0f, &sb, &scrollOffset);
+if (api->begin_scroll_area(x, y, x + 760.0f, y + 360.0f, &sb, &scrollOffset)) {
+    const float rowY = y - scrollOffset;
+    api->draw_control("my_mod", "tab_general", "Feature.Enabled", x, rowY, x + 740.0f, rowY + 53.0f, NULL);
+    api->end_scroll_area();
+}
 ```
 
 <!-- sdk-tabs:end -->
@@ -1107,7 +1119,7 @@ api->draw_tab_bar(x, y, x + 600.0f, y + 42.0f, &tb, &activeTab);
 
 ### Section header & panel sheet (draw_section_header, draw_panel_sheet)
 
-draw_section_header renders either a plain section header with L-shaped fade lines or a collapsible header with chevron and row background. draw_panel_sheet draws the ink sheet plate for cards and containers.
+draw_section_header renders either a plain section header with L-shaped fade lines or a collapsible header with chevron and row background. Collapsible headers participate in keyboard and gamepad up/down focus navigation alongside embedded controls and keyguide buttons, highlighting automatically and activating on Enter or gamepad A. draw_panel_sheet draws the dark charcoal and noise panel plate for cards and containers.
 
 <!-- sdk-tabs:start -->
 

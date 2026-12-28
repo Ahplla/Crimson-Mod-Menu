@@ -34,6 +34,9 @@ struct HostConfig {
     // Read the backend only at startup; fallback uses an independent hardware surface without installing game graphics hooks.
     OverlayRendererMode renderer = OverlayRendererMode::Present;
     bool isolate_direct_composition = false;
+    // 默认在插帧前提交整个菜单与叠加层，关闭后回退到仅当模组请求 CRIMSON_OVERLAY_PRE_FG 时才走插帧前
+    // Submit the menu and overlays before frame generation by default; when off, only use pre-FG if a mod requests CRIMSON_OVERLAY_PRE_FG
+    bool pre_frame_generation = true;
     // 不透明度是原生背景强度的百分比；自动模式只切换背景，不覆盖玩家保存的值。
     // Opacity is a percentage of the native backdrop strength; automatic mode switches backgrounds without overwriting saved values.
     MenuBackgroundMode menu_background = MenuBackgroundMode::Automatic;
@@ -192,6 +195,7 @@ public:
     void UpdateLoggingEnabled(bool enabled);
     void UpdateUiSoundVolume(unsigned percent);
     void UpdateRenderer(OverlayRendererMode renderer);
+    void UpdatePreFrameGeneration(bool enabled);
     void UpdateMenuBackground(MenuBackgroundMode mode);
     void UpdateMenuBackgroundOpacity(unsigned percent);
     void UpdateRadialBackgroundOpacity(unsigned percent);

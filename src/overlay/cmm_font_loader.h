@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/cmm_log.h"
 #include <windows.h>
 
 #include <cstdint>
@@ -64,7 +65,9 @@ private:
     void PollFontTask();
     bool InitializeWorker(HMODULE selfModule, const std::filesystem::path& root);
     FontLoader() = default;
-    ~FontLoader() { Shutdown(); }
+    // 进程直接退出时跳过 Shutdown()，避免在加载器锁内等待工作线程退出
+    // Skip Shutdown() during process termination to avoid joining worker threads under the loader lock
+    ~FontLoader() { if (!IsProcessTerminating()) Shutdown(); }
 
     // 游戏归档中的单个字体条目索引记录
     // Index record of one font entry inside a game archive

@@ -2,6 +2,7 @@
 
 #include "rendering/cmm_gpu_draw.h"
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstring>
 #include <vector>
@@ -13,9 +14,15 @@ namespace cmm {
 class DcompDamage {
     using Batch = rendering::GpuDrawBatch;
     using Instance = Batch::Instance;
-    std::vector<Instance> previous_;
-    std::uint64_t glyphGeneration_ = 0, uiRevision_ = 0;
-    bool valid_ = false;
+    static constexpr std::size_t kMaxBuffers = 4;
+    struct Snapshot {
+        std::vector<Instance> instances;
+        std::uint64_t glyphGeneration = 0;
+        std::uint64_t uiRevision = 0;
+        bool valid = false;
+    };
+    Snapshot previous_;
+    std::array<Snapshot, kMaxBuffers> buffers_{};
 
     static bool CanTrack(const Batch& batch) {
         // 限制快照内存，复杂裁剪的顶点和描述符存储在实例之外。
@@ -54,17 +61,14 @@ class DcompDamage {
         return true;
     }
 
-public:
-    void Invalidate() { valid_ = false; }
-
-    RECT Compare(const Batch& batch, LONG width, LONG height) const {
+    static RECT CompareSnapshot(const Snapshot& snap, const Batch& batch, LONG width, LONG height) {
         const RECT full{0, 0, width, height};
-        if (!valid_ || !CanTrack(batch) || glyphGeneration_ != batch.GlyphGeneration() ||
-            uiRevision_ != batch.UiUploadRevision()) return full;
+        if (!snap.valid || !CanTrack(batch) || snap.glyphGeneration != batch.GlyphGeneration() ||
+            snap.uiRevision != batch.UiUploadRevision()) return full;
         const auto& current = batch.Instances();
-        size_t first = 0, oldEnd = previous_.size(), newEnd = current.size();
+        size_t first = 0, oldEnd = snap.instances.size(), newEnd = current.size();
         const auto same = [&](size_t a, size_t b) {
-            return std::memcmp(&previous_[a], &current[b], sizeof(Instance)) == 0;
+            return std::memcmp(&snap.instances[a], &current[b], sizeof(Instance)) == 0;
         };
         // 跳过共同前后缀，同时包含消失的旧图元和移入的新图元，区域内按原顺序重放全部绘制。
         // Skip common ends. Include both removed and added primitives, then replay every draw in order within the region.
@@ -72,18 +76,46 @@ public:
         while (oldEnd > first && newEnd > first && same(oldEnd - 1, newEnd - 1)) { --oldEnd; --newEnd; }
         RECT area{};
         for (size_t i = first; i < oldEnd; ++i)
-            if (!Include(area, previous_[i], width, height)) return full;
+            if (!Include(area, snap.instances[i], width, height)) return full;
         for (size_t i = first; i < newEnd; ++i)
             if (!Include(area, current[i], width, height)) return full;
         return area;
     }
 
+    static void StoreSnapshot(Snapshot& snap, const Batch& batch) {
+        snap.valid = CanTrack(batch);
+        if (!snap.valid) return;
+        snap.instances = batch.Instances();
+        snap.glyphGeneration = batch.GlyphGeneration();
+        snap.uiRevision = batch.UiUploadRevision();
+    }
+
+public:
+    void Invalidate() {
+        previous_.valid = false;
+        for (auto& buf : buffers_) buf.valid = false;
+    }
+
+    RECT Compare(const Batch& batch, LONG width, LONG height) const {
+        return CompareSnapshot(previous_, batch, width, height);
+    }
+
+    // 对比当前批次与指定后台缓冲上次绘制内容，避免多缓冲翻转链局部呈现残留旧帧像素导致闪烁
+    // Compare the current batch against what was last drawn to the given backbuffer to avoid stale pixels on multi-buffer flip chains
+    RECT CompareBuffer(std::size_t bufferIndex, const Batch& batch, LONG width, LONG height) const {
+        if (bufferIndex >= kMaxBuffers) return RECT{0, 0, width, height};
+        return CompareSnapshot(buffers_[bufferIndex], batch, width, height);
+    }
+
     void Presented(const Batch& batch) {
-        valid_ = CanTrack(batch);
-        if (!valid_) return;
-        previous_ = batch.Instances();
-        glyphGeneration_ = batch.GlyphGeneration();
-        uiRevision_ = batch.UiUploadRevision();
+        StoreSnapshot(previous_, batch);
+    }
+
+    void PresentedBuffer(std::size_t bufferIndex, const Batch& batch) {
+        StoreSnapshot(previous_, batch);
+        if (bufferIndex < kMaxBuffers) {
+            StoreSnapshot(buffers_[bufferIndex], batch);
+        }
     }
 };
 

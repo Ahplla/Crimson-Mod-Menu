@@ -683,7 +683,7 @@ int SubmitMirror(const CrimsonModMenuApiV1* api, int width, int height) {
 
 ## Frame generation placement
 
-On compatible Direct3D 12 Present sessions with frame generation active, a single enabled layer requesting CRIMSON_OVERLAY_PRE_FG moves the entire overlay into the game frame before interpolation. This includes the Crimson Mod Menu interface, dialogs, performance panel and other mods. Drawing order stays the same. Menus and text can show interpolation artifacts. Disabling or removing the last requesting layer restores normal placement.
+On compatible Direct3D 12 Present sessions with frame generation active, Crimson Mod Menu submits the entire overlay (including the Crimson Mod Menu interface, dialogs, performance panel and all mod layers) into the game frame before interpolation by default. You can toggle this behavior in General, Configuration & Saving via Pre-Frame-Generation Overlay, or set PreFrameGeneration to false under Rendering in CrimsonModMenu.ini. When the host toggle is off, a single enabled layer requesting CRIMSON_OVERLAY_PRE_FG still moves the entire overlay before interpolation, and disabling or removing the last requesting layer restores post-frame-generation compositing. Drawing order stays the same. Menus and text can show interpolation artifacts when drawn before frame generation.
 
 With frame generation off, DirectComposition, Direct3D 11, incompatible swap chains or an unavailable application queue, Crimson Mod Menu uses the normal path for the entire overlay. If both paths are busy, a frame can be skipped. The host never draws an already submitted overlay twice.
 
