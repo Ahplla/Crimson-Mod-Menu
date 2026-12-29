@@ -1160,7 +1160,24 @@ void UiModel::MoveFocus(int direction) {
         ScrollFocusIntoView();
         return;
     }
-    scrollStep();
+    // 先滚完边缘的只读内容，再从另一端寻找可聚焦行。
+    // Finish scrolling read-only content at the edge before wrapping to the opposite end.
+    if (crossesDisplay && (step > 0 ? targetScrollOffset + Layout::kRowGap < maxScroll : targetScrollOffset > 0.0f)) {
+        scrollStep();
+        return;
+    }
+
+    const auto previous = selectedRowIndex;
+    const auto edge = step > 0 ? 0 : rows.size() - 1;
+    selectedRowIndex = edge;
+    EnsureValidFocus(step);
+    if (selectedRowIndex == previous || selectedRowIndex >= rows.size()) {
+        scrollStep();
+        return;
+    }
+    targetScrollOffset = step > 0 ? 0.0f : maxScroll;
+    if (selectedRowIndex != edge) ScrollFocusIntoView();
+    scrollOffset = targetScrollOffset;
 }
 
 // 计算让焦点行进入可视区所需的滚动偏移，并夹紧到 [0, maxScroll]

@@ -435,6 +435,72 @@ int TestNativeKeyguideAndTabs() {
 
     auto& input = OverlayInput::Instance();
     input.Reset();
+    {
+        UiController menu;
+        auto& list = NativeInputTestAccess::Model(menu);
+        constexpr float stride = Layout::kRowHeight + Layout::kRowGap;
+        list.rows.resize(8);
+        for (auto& row : list.rows) row.kind = RowKind::ModHeader;
+        list.rows.front().kind = RowKind::Section;
+        list.rows.back().kind = RowKind::CustomRow;
+        list.rows.back().item.read_only = true;
+        list.visibleListHeight = 3 * stride;
+        list.totalContentHeight = 8 * stride;
+        list.EnsureValidFocus();
+        NATIVE_CHECK(list.selectedRowIndex == 1);
+
+        input.SetMenuOpen(true);
+        input.HandleWin32Message(nullptr, WM_KEYDOWN, VK_UP, 0);
+        NativeInputTestAccess::Frame(menu, 100);
+        NATIVE_CHECK(list.selectedRowIndex == 6);
+        NATIVE_CHECK(list.scrollOffset == 5 * stride && list.targetScrollOffset == list.scrollOffset);
+        input.HandleWin32Message(nullptr, WM_KEYUP, VK_UP, 0);
+        XINPUT_GAMEPAD pad{};
+        pad.wButtons = XINPUT_GAMEPAD_DPAD_DOWN;
+        input.SetVirtualGamepadState(pad);
+        NativeInputTestAccess::Frame(menu, 200);
+        NATIVE_CHECK(list.selectedRowIndex == 1);
+        NATIVE_CHECK(list.scrollOffset == 0 && list.targetScrollOffset == 0);
+        input.Reset();
+
+        for (int i = 0; i < 5; ++i) list.MoveFocus(1);
+        NATIVE_CHECK(list.selectedRowIndex == 6);
+        list.MoveFocus(1);
+        NATIVE_CHECK(list.selectedRowIndex == 1);
+
+        // 先滚过末尾的只读内容，再循环到开头。
+        // Scroll through trailing read-only content before wrapping to the start.
+        list.rows.back().row_height += 3 * stride;
+        list.totalContentHeight += 3 * stride;
+        list.selectedRowIndex = 6;
+        list.targetScrollOffset = 5 * stride;
+        list.MoveFocus(1);
+        NATIVE_CHECK(list.selectedRowIndex == 6 && list.targetScrollOffset == 6 * stride);
+        list.targetScrollOffset = 8 * stride;
+        list.MoveFocus(1);
+        NATIVE_CHECK(list.selectedRowIndex == 1 && list.targetScrollOffset == 0);
+
+        list.rows.front().kind = list.rows.back().kind = RowKind::ModHeader;
+        list.rows.back().row_height = Layout::kRowHeight;
+        list.totalContentHeight = 8 * stride;
+        list.MoveFocus(-1);
+        NATIVE_CHECK(list.selectedRowIndex == 0);
+        list.MoveFocus(-1);
+        NATIVE_CHECK(list.selectedRowIndex == 7 && list.scrollOffset == 5 * stride);
+        list.MoveFocus(1);
+        NATIVE_CHECK(list.selectedRowIndex == 0 && list.scrollOffset == 0);
+
+        list.rows.front().kind = RowKind::Section;
+        list.EnsureValidFocus();
+        list.rows.resize(2);
+        list.totalContentHeight = 2 * stride;
+        list.MoveFocus(-1);
+        NATIVE_CHECK(list.selectedRowIndex == 1);
+        list.rows.pop_back();
+        list.EnsureValidFocus();
+        list.MoveFocus(1);
+        NATIVE_CHECK(list.selectedRowIndex == SIZE_MAX);
+    }
     UiController controller;
     auto& model = NativeInputTestAccess::Model(controller);
     model.inDetail = true; model.activeModId = "hold-test"; model.holdScope = "hold-test:0";
