@@ -2694,7 +2694,14 @@ extern "C" CRIMSON_HOST_API void CrimsonModMenu_Shutdown() {
 // Crash-dump entrypoint invoked out-of-process by rundll32.exe (starts neither the host menu nor graphics backends)
 extern "C" __declspec(dllexport) void CALLBACK CrimsonModMenu_RunCrashDumpW(
     HWND, HINSTANCE, LPWSTR lpszCmdLine, int) {
-    const DWORD error = cmm::thread_dump::RunOutOfProcessDumpJob(lpszCmdLine ? lpszCmdLine : GetCommandLineW());
+    // rundll32 在部分路径格式下传入的 lpszCmdLine 可能为空或被截断，失败时回退解析完整命令行
+    // rundll32 may pass an empty or truncated lpszCmdLine for some paths; fall back to the full process command line on invalid parameter
+    DWORD error = lpszCmdLine && *lpszCmdLine
+                      ? cmm::thread_dump::RunOutOfProcessDumpJob(lpszCmdLine)
+                      : ERROR_INVALID_PARAMETER;
+    if (error == ERROR_INVALID_PARAMETER) {
+        error = cmm::thread_dump::RunOutOfProcessDumpJob(GetCommandLineW());
+    }
     ExitProcess(error);
 }
 

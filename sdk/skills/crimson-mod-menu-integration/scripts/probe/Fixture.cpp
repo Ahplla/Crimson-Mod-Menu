@@ -222,6 +222,34 @@ Api MakeTable() {
         api.get_output_color_info = Stub(api.get_output_color_info);
     if constexpr (requires { api.get_frame_counter; })
         api.get_frame_counter = Stub(api.get_frame_counter);
+    // 为 CMM 2.0.0 新增于 get_frame_counter 之后的 13 个函数槽填充桩函数，避免离线探针空槽位校验失败
+    // Populate stub functions for the 13 slots added after get_frame_counter in CMM 2.0.0 so the offline probe does not fail null-slot checks
+    if constexpr (requires { api.set_tab_custom_page; })
+        api.set_tab_custom_page = Stub(api.set_tab_custom_page);
+    if constexpr (requires { api.set_mod_custom_page; })
+        api.set_mod_custom_page = Stub(api.set_mod_custom_page);
+    if constexpr (requires { api.draw_control; })
+        api.draw_control = Stub(api.draw_control);
+    if constexpr (requires { api.focus_control; })
+        api.focus_control = Stub(api.focus_control);
+    if constexpr (requires { api.get_theme_palette; })
+        api.get_theme_palette = Stub(api.get_theme_palette);
+    if constexpr (requires { api.draw_keyguide; })
+        api.draw_keyguide = Stub(api.draw_keyguide);
+    if constexpr (requires { api.draw_scrollbar; })
+        api.draw_scrollbar = Stub(api.draw_scrollbar);
+    if constexpr (requires { api.draw_tab_bar; })
+        api.draw_tab_bar = Stub(api.draw_tab_bar);
+    if constexpr (requires { api.draw_section_header; })
+        api.draw_section_header = Stub(api.draw_section_header);
+    if constexpr (requires { api.draw_panel_sheet; })
+        api.draw_panel_sheet = Stub(api.draw_panel_sheet);
+    if constexpr (requires { api.begin_scroll_area; })
+        api.begin_scroll_area = Stub(api.begin_scroll_area);
+    if constexpr (requires { api.end_scroll_area; })
+        api.end_scroll_area = Stub(api.end_scroll_area);
+    if constexpr (requires { api.update_image; })
+        api.update_image = Stub(api.update_image);
     return api;
 }
 #if defined(_MSC_VER)

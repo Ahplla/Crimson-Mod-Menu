@@ -564,6 +564,7 @@ bool Surface::Submit(const CrimsonDrawCommand* commands, unsigned count) {
     // Re-assert the host bitmap provider before every submission: a mod submission swaps in a different provider at
     // the API entry, so the host path cannot rely on whatever provider was left behind.
     batch_->SetImageProvider(&HostImageProvider, nullptr);
+    batch_->SetImageRevisionProvider(nullptr, nullptr);
     return batch_->Append(commands, count);
 }
 

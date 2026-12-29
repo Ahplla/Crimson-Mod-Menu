@@ -48,6 +48,7 @@ HANDLE stopEvent = nullptr, worker = nullptr;
 DWORD workerId = 0;
 std::wstring dumperApplication;
 std::wstring dumperCommandPrefix;
+std::wstring dumperWorkingDirectory;
 bool dumperMissingLogged = false;
 
 // 共享负载版本号与跨进程单次 MiniDumpWriteDump 请求结构
@@ -531,9 +532,11 @@ void WriteWaitChain(FILE* log, DWORD tid) {
 
 // 解析独立进程转储启动器：ASI/DLL 使用系统 rundll32.exe 加载自身导出入口，EXE 直接以子进程参数自启动
 // Resolve the out-of-process dump launcher: ASI/DLL uses system rundll32.exe with its exported entry, while EXE relaunches itself
-bool ResolveOutOfProcessLauncher(std::wstring& applicationOut, std::wstring& commandPrefixOut) {
+bool ResolveOutOfProcessLauncher(std::wstring& applicationOut, std::wstring& commandPrefixOut,
+                                 std::wstring& workingDirectoryOut) {
     applicationOut.clear();
     commandPrefixOut.clear();
+    workingDirectoryOut.clear();
     HMODULE selfModule = nullptr;
     if (!GetModuleHandleExW(
             GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
@@ -558,8 +561,18 @@ bool ResolveOutOfProcessLauncher(std::wstring& applicationOut, std::wstring& com
     const DWORD attrs = GetFileAttributesW(rundll.c_str());
     if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY)) return false;
 
+    const std::filesystem::path selfFile(selfPath);
+    const std::wstring moduleName = selfFile.filename().wstring();
+    const std::wstring parentDir = selfFile.parent_path().wstring();
+    // 通过子进程工作目录定位模块所在文件夹，命令行仅传文件名以支持父路径包含空格且不依赖 8.3 短路径
+    // Anchor the child process working directory to the module folder and pass only the filename so spaces in parent paths work without 8.3 short names
     applicationOut = rundll.wstring();
-    commandPrefixOut = L"\"" + applicationOut + L"\" \"" + selfPath + L"\",CrimsonModMenu_RunCrashDumpW ";
+    if (!parentDir.empty() && !moduleName.empty() && moduleName.find(L' ') == std::wstring::npos) {
+        workingDirectoryOut = parentDir;
+        commandPrefixOut = L"\"" + applicationOut + L"\" " + moduleName + L",CrimsonModMenu_RunCrashDumpW ";
+    } else {
+        commandPrefixOut = L"\"" + applicationOut + L"\" \"" + selfPath + L"\",CrimsonModMenu_RunCrashDumpW ";
+    }
     return true;
 }
 
@@ -740,6 +753,7 @@ DWORD SaveDumpOutOfProcess(const std::wstring& path, const std::wstring& temp, c
     std::wstring cmdLine = dumperCommandPrefix +
                            std::to_wstring(static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(mapping)));
 
+    const wchar_t* const workingDir = dumperWorkingDirectory.empty() ? nullptr : dumperWorkingDirectory.c_str();
     const DWORD baseFlags = EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW | ABOVE_NORMAL_PRIORITY_CLASS;
     PROCESS_INFORMATION pi{};
     // 优先脱离父进程作业对象，防止宿主崩溃或退出时系统连带终止转储子进程
@@ -747,7 +761,7 @@ DWORD SaveDumpOutOfProcess(const std::wstring& path, const std::wstring& temp, c
     BOOL created = CreateProcessW(
         dumperApplication.c_str(), cmdLine.data(), nullptr, nullptr, TRUE,
         baseFlags | CREATE_BREAKAWAY_FROM_JOB,
-        nullptr, nullptr, &si.StartupInfo, &pi);
+        nullptr, workingDir, &si.StartupInfo, &pi);
     DWORD createErr = created ? ERROR_SUCCESS : GetLastError();
     if (!created && createErr == ERROR_ACCESS_DENIED) {
         // 作业对象不允许脱离时退回默认创建标志，避免 CreateProcessW 直接失败
@@ -755,7 +769,7 @@ DWORD SaveDumpOutOfProcess(const std::wstring& path, const std::wstring& temp, c
         created = CreateProcessW(
             dumperApplication.c_str(), cmdLine.data(), nullptr, nullptr, TRUE,
             baseFlags,
-            nullptr, nullptr, &si.StartupInfo, &pi);
+            nullptr, workingDir, &si.StartupInfo, &pi);
         createErr = created ? ERROR_SUCCESS : GetLastError();
     }
     DeleteProcThreadAttributeList(attrList);
@@ -953,6 +967,7 @@ void ReleaseResources() {
     }
     dumperApplication.clear();
     dumperCommandPrefix.clear();
+    dumperWorkingDirectory.clear();
     dumperMissingLogged = false;
 }
 
@@ -1022,7 +1037,7 @@ void SetRetentionLimit(int limit) {
 bool Start(const wchar_t* logBase, WindowProvider window) {
     AcquireSRWLockExclusive(&lifetime);
     if (!worker) {
-        ResolveOutOfProcessLauncher(dumperApplication, dumperCommandPrefix);
+        ResolveOutOfProcessLauncher(dumperApplication, dumperCommandPrefix, dumperWorkingDirectory);
         dumperMissingLogged = false;
         stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
         retentionEvent = CreateEventW(nullptr, FALSE, TRUE, nullptr);

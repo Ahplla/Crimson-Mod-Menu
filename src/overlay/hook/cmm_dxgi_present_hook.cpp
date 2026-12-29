@@ -683,7 +683,7 @@ CreateDxgiFactory2Fn g_originalCreateStreamlineDxgiFactory2 = nullptr;
 using XefgInitFromSwapChainFn = int(__cdecl*)(void*, ID3D12CommandQueue*, const void*);
 using XefgInitFromSwapChainDescFn = int(__cdecl*)(void*, HWND, const DXGI_SWAP_CHAIN_DESC1*,
                                                   const DXGI_SWAP_CHAIN_FULLSCREEN_DESC*,
-                                                  ID3D12CommandQueue*, const void*);
+                                                  ID3D12CommandQueue*, IDXGIFactory2*, const void*);
 using XefgGetSwapChainPtrFn = int(__cdecl*)(void*, REFIID, void**);
 
 XefgInitFromSwapChainFn g_originalXefgInitFromSwapChain = nullptr;
@@ -694,6 +694,11 @@ std::mutex g_xefgStateMutex;
 void* g_xefgLastHandle = nullptr;
 ID3D12CommandQueue* g_xefgLastQueue = nullptr;
 HWND g_xefgLastWindow = nullptr;
+// XeSS-FG 初始化期间捕获的底层真实 DXGI 交换链、身份令牌及直属队列
+// Underlying real DXGI swap chain, identity token, and direct queue captured during XeSS-FG init
+IDXGISwapChain* g_xefgNestedSwapChain = nullptr;
+std::uintptr_t g_xefgNestedIdentity = 0;
+ID3D12CommandQueue* g_xefgNestedQueue = nullptr;
 
 void RememberXefgQueue(void* handle, ID3D12CommandQueue* queue, HWND window) {
     if (queue) {
@@ -704,14 +709,73 @@ void RememberXefgQueue(void* handle, ID3D12CommandQueue* queue, HWND window) {
         }
     }
     ID3D12CommandQueue* previous = nullptr;
+    IDXGISwapChain* previousNestedSwapChain = nullptr;
+    ID3D12CommandQueue* previousNestedQueue = nullptr;
     {
         std::lock_guard lock(g_xefgStateMutex);
         g_xefgLastHandle = handle;
         previous = g_xefgLastQueue;
         g_xefgLastQueue = queue;
         if (window) g_xefgLastWindow = window;
+        previousNestedSwapChain = g_xefgNestedSwapChain;
+        g_xefgNestedSwapChain = nullptr;
+        g_xefgNestedIdentity = 0;
+        previousNestedQueue = g_xefgNestedQueue;
+        g_xefgNestedQueue = nullptr;
     }
     SafeRelease(&previous);
+    SafeRelease(&previousNestedSwapChain);
+    SafeRelease(&previousNestedQueue);
+}
+
+void RememberXefgNestedChain(void* handle, IDXGISwapChain* nestedSwapChain,
+                             std::uintptr_t nestedIdentity,
+                             ID3D12CommandQueue* nestedQueue) {
+    if (!nestedSwapChain || nestedIdentity == 0) return;
+    nestedSwapChain->AddRef();
+    if (nestedQueue) nestedQueue->AddRef();
+    IDXGISwapChain* previousNestedSwapChain = nullptr;
+    ID3D12CommandQueue* previousNestedQueue = nullptr;
+    bool stored = false;
+    {
+        std::lock_guard lock(g_xefgStateMutex);
+        if (!handle || !g_xefgLastHandle || g_xefgLastHandle == handle) {
+            previousNestedSwapChain = g_xefgNestedSwapChain;
+            g_xefgNestedSwapChain = nestedSwapChain;
+            g_xefgNestedIdentity = nestedIdentity;
+            previousNestedQueue = g_xefgNestedQueue;
+            g_xefgNestedQueue = nestedQueue;
+            stored = true;
+        }
+    }
+    if (stored) {
+        SafeRelease(&previousNestedSwapChain);
+        SafeRelease(&previousNestedQueue);
+    } else {
+        SafeRelease(&nestedSwapChain);
+        SafeRelease(&nestedQueue);
+    }
+}
+
+bool AcquireXefgNestedChain(void* handle, IDXGISwapChain** outSwapChain,
+                            std::uintptr_t* outIdentity,
+                            ID3D12CommandQueue** outQueue) {
+    if (outSwapChain) *outSwapChain = nullptr;
+    if (outIdentity) *outIdentity = 0;
+    if (outQueue) *outQueue = nullptr;
+    std::lock_guard lock(g_xefgStateMutex);
+    if (!g_xefgNestedSwapChain || g_xefgNestedIdentity == 0 ||
+        (handle && g_xefgLastHandle && g_xefgLastHandle != handle)) {
+        return false;
+    }
+    g_xefgNestedSwapChain->AddRef();
+    if (outSwapChain) *outSwapChain = g_xefgNestedSwapChain;
+    if (outIdentity) *outIdentity = g_xefgNestedIdentity;
+    if (g_xefgNestedQueue && outQueue) {
+        g_xefgNestedQueue->AddRef();
+        *outQueue = g_xefgNestedQueue;
+    }
+    return true;
 }
 
 ID3D12CommandQueue* AcquireXefgQueue(void* handle) {
@@ -729,14 +793,23 @@ HWND ReadXefgWindow(void* handle) {
 
 void ClearXefgState() {
     ID3D12CommandQueue* previous = nullptr;
+    IDXGISwapChain* previousNestedSwapChain = nullptr;
+    ID3D12CommandQueue* previousNestedQueue = nullptr;
     {
         std::lock_guard lock(g_xefgStateMutex);
         g_xefgLastHandle = nullptr;
         previous = g_xefgLastQueue;
         g_xefgLastQueue = nullptr;
         g_xefgLastWindow = nullptr;
+        previousNestedSwapChain = g_xefgNestedSwapChain;
+        g_xefgNestedSwapChain = nullptr;
+        g_xefgNestedIdentity = 0;
+        previousNestedQueue = g_xefgNestedQueue;
+        g_xefgNestedQueue = nullptr;
     }
     SafeRelease(&previous);
+    SafeRelease(&previousNestedSwapChain);
+    SafeRelease(&previousNestedQueue);
 }
 
 // 颜色通知可能从驱动内部重入。只交接数值，锁内不调用任何外部接口。
@@ -2100,21 +2173,33 @@ int __cdecl XefgInitFromSwapChainHook(void* hSwapChain, ID3D12CommandQueue* pCmd
 int __cdecl XefgInitFromSwapChainDescHook(void* hSwapChain, HWND hWnd,
                                           const DXGI_SWAP_CHAIN_DESC1* pSwapChainDesc,
                                           const DXGI_SWAP_CHAIN_FULLSCREEN_DESC* pFullscreenDesc,
-                                          ID3D12CommandQueue* pCmdQueue, const void* pInitParams) {
+                                          ID3D12CommandQueue* pCmdQueue, IDXGIFactory2* pFactory,
+                                          const void* pInitParams) {
     ScopedRuntimeHookCall hookCall;
     ScopedCreateSwapChainDepth depth;
     const auto ticket = g_originalXefgInitFromSwapChainDesc && IsRuntimeHooksActive()
         ? BeginWindowReplacement(hWnd) : 0;
     RememberXefgQueue(hSwapChain, pCmdQueue, hWnd);
     const int result = g_originalXefgInitFromSwapChainDesc
-        ? g_originalXefgInitFromSwapChainDesc(hSwapChain, hWnd, pSwapChainDesc, pFullscreenDesc, pCmdQueue, pInitParams)
+        ? g_originalXefgInitFromSwapChainDesc(hSwapChain, hWnd, pSwapChainDesc, pFullscreenDesc,
+                                              pCmdQueue, pFactory, pInitParams)
         : -1;
     FinishWindowReplacement(ticket, result == 0);
-    LogInfo("xefg_init_from_swapchain_desc=1; handle=0x%llx; hwnd=0x%llx; queue=0x%llx; result=%d",
+    // 在外层 ScopedCreateSwapChainDepth 析构清理 thread_local 前，保存 XeSS-FG 内部创建的真实 DXGI 交换链供 GetSwapChainPtr 使用
+    // Save the real inner DXGI swap chain created inside XeSS-FG before the outer ScopedCreateSwapChainDepth clears thread_local state
+    if (result == 0 && depth.isOuter && g_nestedInternalSwapChain &&
+        g_nestedInternalSwapChainIdentity != 0) {
+        RememberXefgNestedChain(hSwapChain, g_nestedInternalSwapChain,
+                                g_nestedInternalSwapChainIdentity,
+                                g_nestedInternalQueue);
+    }
+    LogInfo("xefg_init_from_swapchain_desc=1; handle=0x%llx; hwnd=0x%llx; queue=0x%llx; result=%d; has_inner=%d; inner=0x%llx",
             static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(hSwapChain)),
             static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(hWnd)),
             static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(pCmdQueue)),
-            result);
+            result,
+            (g_nestedInternalSwapChain && g_nestedInternalSwapChainIdentity != 0) ? 1 : 0,
+            static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(g_nestedInternalSwapChain)));
     return result;
 }
 
@@ -2131,17 +2216,27 @@ int __cdecl XefgGetSwapChainPtrHook(void* hSwapChain, REFIID riid, void** ppSwap
             HWND outputWindow = GetSwapChainWindow(proxySwapChain);
             if (!outputWindow) outputWindow = ReadXefgWindow(hSwapChain);
             ID3D12CommandQueue* queue = AcquireXefgQueue(hSwapChain);
+            IDXGISwapChain* nestedSwapChain = nullptr;
+            std::uintptr_t nestedIdentity = 0;
+            ID3D12CommandQueue* nestedQueue = nullptr;
+            const bool hasInner = AcquireXefgNestedChain(hSwapChain, &nestedSwapChain,
+                                                         &nestedIdentity, &nestedQueue);
             bool captured = false;
             if (queue) {
-                captured = CapturePresentSwapChain(queue, proxySwapChain, outputWindow, nullptr, 0, nullptr);
+                captured = CapturePresentSwapChain(queue, proxySwapChain, outputWindow,
+                                                   nestedSwapChain, nestedIdentity, nestedQueue);
                 queue->Release();
             } else {
                 captured = InstallRealSwapChainHooks(proxySwapChain, true);
             }
-            LogInfo("xefg_get_swapchain_ptr=1; handle=0x%llx; proxy=0x%llx; has_queue=%d; captured=%d",
+            LogInfo("xefg_get_swapchain_ptr=1; handle=0x%llx; proxy=0x%llx; has_queue=%d; has_inner=%d; inner=0x%llx; captured=%d",
                     static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(hSwapChain)),
                     static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(proxySwapChain)),
-                    queue ? 1 : 0, captured ? 1 : 0);
+                    queue ? 1 : 0, hasInner ? 1 : 0,
+                    static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(nestedSwapChain)),
+                    captured ? 1 : 0);
+            SafeRelease(&nestedSwapChain);
+            SafeRelease(&nestedQueue);
             proxySwapChain->Release();
         }
     } else if (result != 0) {

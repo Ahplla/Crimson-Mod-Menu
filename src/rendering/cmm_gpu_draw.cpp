@@ -867,6 +867,9 @@ void GpuDrawBatch::Begin(NativeFont* font) {
     // A pending UI-atlas repack runs only at the frame boundary: the previous frame's instances are
     // already submitted, so dropping the registry here cannot invalidate any emitted quad's uv. A
     // mid-frame repack would make quads emitted earlier this frame sample zeroed or reassigned space.
+    uiDirtyRects_.clear();
+    uiFullUploadPending_ = false;
+    uiPrevUploadRevision_ = uiUploadRevision_;
     if (uiRepackPending_) {
         images_.clear();
         // 装包游标整组重置到第 0 片原点；已分配切片数保留高水位不回缩——回缩会让“装满—重排—再撑满”的场景
@@ -880,6 +883,7 @@ void GpuDrawBatch::Begin(NativeFont* font) {
         if (!uiAtlas_.empty()) std::fill(uiAtlas_.begin(), uiAtlas_.end(), 0);
         ++uiRevision_;
         uiUploadRevision_ = NextAtlasRevision();
+        uiFullUploadPending_ = true;
         uiRepackPending_ = false;
         // 新的一代从零测量；失败计数保留整个批次生命周期。
         // A new epoch measures from zero; the failure counter keeps the batch lifetime.
@@ -1029,10 +1033,14 @@ bool GpuDrawBatch::AddResidentImage(const CrimsonDrawCommand& command) {
     // bump revision_ are ever added, the command needs a revision field (ABI tail append) and this site must
     // compare it, or the public path will draw stale pixels while the private path draws fresh ones.
     const auto found = images_.find(command.image_id);
-    if (found == images_.end()) {
-        // 首次使用：向提供者要像素并登记一次；提供者缺失或标识未知都让整批失败，而不是画个空框。
-        // First use: fetch the pixels and register once; a missing provider or an unknown identity fails the
-        // whole batch instead of drawing an empty box.
+    const bool needsFetch = found == images_.end() ||
+                            (imageRevisionProvider_ &&
+                             imageRevisionProvider_(imageRevisionContext_, command.image_id) !=
+                                 found->second.revision);
+    if (needsFetch) {
+        // 首次使用或版本号已变化：向提供者取像素并登记/原地更新；提供者缺失或标识未知都让整批失败。
+        // First use or revision changed: fetch pixels and register or update in place; a missing provider or
+        // unknown identity fails the whole batch instead of drawing an empty box.
         if (!imageProvider_) return false;
         const std::uint8_t* pixels = nullptr;
         unsigned width = 0, height = 0, stride = 0;
@@ -3212,6 +3220,7 @@ bool GpuDrawBatch::AdvanceUiSlice() {
         uiSliceCount_ = next + 1;
         ++uiRevision_;
         uiUploadRevision_ = NextAtlasRevision();
+        uiFullUploadPending_ = true;
     }
     uiCurrentSlice_ = next;
     uiX_ = uiY_ = uiRowHeight_ = 0;
@@ -3223,7 +3232,26 @@ bool GpuDrawBatch::AddUiBitmap(std::uint64_t id, const std::uint8_t* pixels, uns
     if (!id || !pixels || !width || !height || width > UiAtlasWidth || height > UiAtlasHeight) return false;
     if (std::uint64_t(width) * 4 > stride) return false;
     auto found = images_.find(id);
-    if (found != images_.end() && found->second.revision == revision) return true;
+    if (found != images_.end()) {
+        if (found->second.revision == revision) return true;
+        // 尺寸不变时原地覆写既有的图集区域与切片，避免反复货架分配把界面图集撑满。
+        // When dimensions match, overwrite the existing atlas region and slice in place so repeated updates
+        // do not exhaust the UI atlas with fresh shelf allocations.
+        if (found->second.region.width == width && found->second.region.height == height &&
+            found->second.slice < uiSliceCount_) {
+            const Region& region = found->second.region;
+            const unsigned slice = found->second.slice;
+            std::uint8_t* const sliceData = uiAtlas_.data() + size_t(slice) * kUiSliceBytes;
+            for (unsigned y = 0; y < height; ++y)
+                std::memcpy(sliceData + (size_t(region.y + y) * UiAtlasWidth + region.x) * 4,
+                            pixels + size_t(y) * stride, size_t(width) * 4);
+            found->second.revision = revision;
+            uiDirtyRects_.push_back(UiDirtyRect{slice, region.x, region.y, width, height});
+            ++uiRevision_;
+            uiUploadRevision_ = NextAtlasRevision();
+            return true;
+        }
+    }
     // 容量测量：每次真正进入分配器的登记都计入需求字节（成功与失败都算），供图集 sizing 使用。
     // Capacity measurement: every registration that reaches the allocator counts toward the demand
     // bytes (successes and failures alike), which is what atlas sizing reads.
@@ -3242,6 +3270,7 @@ bool GpuDrawBatch::AddUiBitmap(std::uint64_t id, const std::uint8_t* pixels, uns
         }
         uiSliceCount_ = 1;
         uiCurrentSlice_ = 0;
+        uiFullUploadPending_ = true;
     }
     // 货架式分配：行内递增，行满换行；当前片纵向装不下时推进到下一片（按需创建），触顶才失败。
     // Shelf packing: advance within a row, wrap when full; advance to the next slice (created on demand) when
@@ -3296,6 +3325,7 @@ bool GpuDrawBatch::AddUiBitmap(std::uint64_t id, const std::uint8_t* pixels, uns
         std::memcpy(sliceData + (size_t(region.y + y) * UiAtlasWidth + region.x) * 4,
                     pixels + size_t(y) * stride, size_t(width) * 4);
     images_[id] = CachedImage{region, slice, revision};
+    uiDirtyRects_.push_back(UiDirtyRect{slice, region.x, region.y, width, height});
     ++uiRevision_;
     uiUploadRevision_ = NextAtlasRevision();
     return true;
@@ -4225,14 +4255,35 @@ bool GpuDraw11::Record(ID3D11DeviceContext* context, ID3D11RenderTargetView* tar
         uploadedGlyphGeneration_ = batch.GlyphGeneration();
     }
     if (useUiAtlas && uploadedUiRevision_ != batch.UiUploadRevision()) {
-        // 纹理数组按切片逐片上传：每片 2048x2048，行距固定为切片宽度乘四字节，片内偏移按 kUiSliceBytes 推进。
-        // The texture array is uploaded slice by slice: each slice is 2048x2048 with a fixed row pitch of
-        // slice width times four bytes, advancing by kUiSliceBytes per slice.
+        // 纹理数组按切片上传：若前序版本与本批起点一致且无全量重排，仅上传脏矩形区域；否则逐片整体重传。
+        // Upload the texture array: when the backend matches the batch's start revision without a full repack,
+        // update only the dirty rectangles; otherwise re-send every slice in full.
         const unsigned slices = batch.UiAtlasSlices();
-        for (unsigned slice = 0; slice < slices; ++slice)
-            context->UpdateSubresource(uiAtlas_.Get(), slice, nullptr,
-                                       batch.UiAtlas().data() + size_t(slice) * kUiSliceBytes,
-                                       kUiAtlasPitch, 0);
+        const bool deferred = context->GetType() == D3D11_DEVICE_CONTEXT_DEFERRED;
+        const bool incremental = !batch.UiFullUploadPending() &&
+                                 uploadedUiRevision_ == batch.UiPrevUploadRevision() &&
+                                 !batch.UiDirtyRects().empty() &&
+                                 (!deferred || threadingCapsKnown_);
+        if (incremental) {
+            // 无原生命令列表的延迟上下文会再次将目标偏移加到源指针上，与上面字形图集同口径处理。
+            // A deferred context without native command lists adds the destination offset to the source pointer,
+            // matching the glyph atlas handling above.
+            const bool appliesOffset = deferred && !threadingCaps_.DriverCommandLists;
+            for (const auto& dirty : batch.UiDirtyRects()) {
+                if (dirty.slice >= slices || !dirty.width || !dirty.height) continue;
+                const D3D11_BOX box{dirty.x, dirty.y, 0, dirty.x + dirty.width, dirty.y + dirty.height, 1};
+                const std::uint8_t* sliceBase = batch.UiAtlas().data() + size_t(dirty.slice) * kUiSliceBytes;
+                const std::uint8_t* src = appliesOffset
+                    ? sliceBase
+                    : sliceBase + (size_t(dirty.y) * GpuDrawBatch::UiAtlasWidth + dirty.x) * 4;
+                context->UpdateSubresource(uiAtlas_.Get(), dirty.slice, &box, src, kUiAtlasPitch, 0);
+            }
+        } else {
+            for (unsigned slice = 0; slice < slices; ++slice)
+                context->UpdateSubresource(uiAtlas_.Get(), slice, nullptr,
+                                           batch.UiAtlas().data() + size_t(slice) * kUiSliceBytes,
+                                           kUiAtlasPitch, 0);
+        }
         uploadedUiRevision_ = batch.UiUploadRevision();
     }
     const float constants[]{float(width), float(height), sdrWhiteNits, 0.f};
@@ -5258,13 +5309,47 @@ bool GpuDraw12::EnsureUiAtlas(ID3D12GraphicsCommandList* list, unsigned slot, Fr
                     frame.uiUpload.GetAddressOf())) return false;
         frame.uiUploadSlices = slices;
     }
-    // 上传缓冲常驻，整张图集一次复制进缓冲，再按切片逐片拷进纹理数组；版本未变时整段跳过。
-    // The upload buffer is resident: the whole atlas is copied into it at once, then copied slice by slice
-    // into the texture array; the block is skipped while the revision holds.
+    // 上传缓冲常驻：若前序版本与本批起点一致且无全量重排，仅打包并拷贝脏矩形；否则整片重传。
+    // The upload buffer is resident: when the backend matches the batch's start revision without a full repack,
+    // pack and copy only the dirty rectangles; otherwise re-send every slice in full.
+    const auto alignUp = [](size_t v, size_t a) { return (v + a - 1) & ~(a - 1); };
+    size_t dirtyTotalBytes = 0;
+    bool incremental = !batch.UiFullUploadPending() &&
+                       uploadedUiRevision_ == batch.UiPrevUploadRevision() &&
+                       !batch.UiDirtyRects().empty();
+    if (incremental) {
+        for (const auto& dirty : batch.UiDirtyRects()) {
+            if (dirty.slice >= slices || !dirty.width || !dirty.height) {
+                incremental = false;
+                break;
+            }
+            const size_t pitch = alignUp(size_t(dirty.width) * 4, D3D12_TEXTURE_DATA_PITCH_ALIGNMENT);
+            dirtyTotalBytes = alignUp(dirtyTotalBytes, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT) +
+                              pitch * dirty.height;
+        }
+        if (dirtyTotalBytes == 0 || dirtyTotalBytes > kUiSliceBytes * slices) incremental = false;
+    }
     void* mapped = nullptr;
     const D3D12_RANGE noRead{};
     if (FAILED(frame.uiUpload->Map(0, &noRead, &mapped))) return false;
-    std::memcpy(mapped, batch.UiAtlas().data(), kUiSliceBytes * slices);
+    if (incremental) {
+        auto* dstBase = static_cast<std::uint8_t*>(mapped);
+        size_t cursor = 0;
+        for (const auto& dirty : batch.UiDirtyRects()) {
+            cursor = alignUp(cursor, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT);
+            const size_t rowBytes = size_t(dirty.width) * 4;
+            const size_t pitch = alignUp(rowBytes, D3D12_TEXTURE_DATA_PITCH_ALIGNMENT);
+            const std::uint8_t* srcSlice = batch.UiAtlas().data() + size_t(dirty.slice) * kUiSliceBytes;
+            for (unsigned y = 0; y < dirty.height; ++y) {
+                std::memcpy(dstBase + cursor + size_t(y) * pitch,
+                            srcSlice + (size_t(dirty.y + y) * GpuDrawBatch::UiAtlasWidth + dirty.x) * 4,
+                            rowBytes);
+            }
+            cursor += pitch * dirty.height;
+        }
+    } else {
+        std::memcpy(mapped, batch.UiAtlas().data(), kUiSliceBytes * slices);
+    }
     frame.uiUpload->Unmap(0, nullptr);
     if (uiAtlasState_ != D3D12_RESOURCE_STATE_COPY_DEST) {
         Transition(list, uiAtlas_.Get(), uiAtlasState_, D3D12_RESOURCE_STATE_COPY_DEST);
@@ -5276,15 +5361,29 @@ bool GpuDraw12::EnsureUiAtlas(ID3D12GraphicsCommandList* list, unsigned slot, Fr
     D3D12_TEXTURE_COPY_LOCATION dest{};
     dest.pResource = uiAtlas_.Get();
     dest.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-    for (unsigned slice = 0; slice < slices; ++slice) {
-        // 每片从缓冲的片内偏移拷进纹理数组的对应子资源（MipLevels 为 1，子资源号即切片号）。
-        // Each slice copies from its offset in the buffer into the matching array subresource (with
-        // MipLevels 1 the subresource index is the slice index).
-        src.PlacedFootprint.Offset = UINT64(kUiSliceBytes) * slice;
-        src.PlacedFootprint.Footprint = {DXGI_FORMAT_B8G8R8A8_UNORM, GpuDrawBatch::UiAtlasWidth,
-                                         GpuDrawBatch::UiAtlasHeight, 1, kUiAtlasPitch};
-        dest.SubresourceIndex = slice;
-        list->CopyTextureRegion(&dest, 0, 0, 0, &src, nullptr);
+    if (incremental) {
+        size_t cursor = 0;
+        for (const auto& dirty : batch.UiDirtyRects()) {
+            cursor = alignUp(cursor, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT);
+            const unsigned pitch = static_cast<unsigned>(
+                alignUp(size_t(dirty.width) * 4, D3D12_TEXTURE_DATA_PITCH_ALIGNMENT));
+            src.PlacedFootprint.Offset = UINT64(cursor);
+            src.PlacedFootprint.Footprint = {DXGI_FORMAT_B8G8R8A8_UNORM, dirty.width, dirty.height, 1, pitch};
+            dest.SubresourceIndex = dirty.slice;
+            list->CopyTextureRegion(&dest, dirty.x, dirty.y, 0, &src, nullptr);
+            cursor += size_t(pitch) * dirty.height;
+        }
+    } else {
+        for (unsigned slice = 0; slice < slices; ++slice) {
+            // 每片从缓冲的片内偏移拷进纹理数组的对应子资源（MipLevels 为 1，子资源号即切片号）。
+            // Each slice copies from its offset in the buffer into the matching array subresource (with
+            // MipLevels 1 the subresource index is the slice index).
+            src.PlacedFootprint.Offset = UINT64(kUiSliceBytes) * slice;
+            src.PlacedFootprint.Footprint = {DXGI_FORMAT_B8G8R8A8_UNORM, GpuDrawBatch::UiAtlasWidth,
+                                             GpuDrawBatch::UiAtlasHeight, 1, kUiAtlasPitch};
+            dest.SubresourceIndex = slice;
+            list->CopyTextureRegion(&dest, 0, 0, 0, &src, nullptr);
+        }
     }
     Transition(list, uiAtlas_.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
     uiAtlasState_ = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;

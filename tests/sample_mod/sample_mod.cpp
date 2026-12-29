@@ -654,6 +654,15 @@ int SampleGetTabContent(const char* tab_key, const char* lang_code, CrimsonModTa
                                             zh ? "本条目高度由模组决定，内容完全由模组自绘。"
                                                : "Height determined by mod, contents fully custom-rendered.", true));
 
+        // 实时全画幅 3D 画面 & 多路流式图像压力测试行
+        // Full-frame live 3D scene & multi-stream dynamic image stress test row
+        s_items.push_back(crimson::CustomRow("General.DynamicImagePreview",
+                                            zh ? "动态图像测试 & 全画幅 3D 画面" : "Dynamic Image & Full-Frame 3D Scene",
+                                            340.0f,
+                                            zh ? "使用 update_image 每帧原地更新全画幅 960x540 3D 场景与两路 256x256 画中画。"
+                                               : "Updates a full-frame 960x540 3D scene and two 256x256 PIP streams in place via update_image.",
+                                            true));
+
         // 可变形动态设置项测试（初始为开关）
         // Thoroughly transformable dynamic setting item demo (toggle initially)
         auto dynItem = crimson::Toggle("General.DynamicItem",
@@ -1531,12 +1540,318 @@ void SampleCustomRowExit(const char*, const char*, void*) {
     ++g_custom_row_exit_count;
 }
 
+// 动态 3D 预览状态：全画幅 960x540 主场景 + 两路 256x256 实时纹理流（同时压测三路 update_image）
+// Dynamic 3D preview state: full-frame 960x540 main scene + two 256x256 live streams (3x update_image)
+struct Dynamic3DPreviewState {
+    static constexpr uint32_t kWidth = 960;
+    static constexpr uint32_t kHeight = 540;
+    static constexpr uint32_t kPipSize = 256;
+    crimson::ResidentImage image;
+    crimson::ResidentImage pipPlasma;
+    crimson::ResidentImage pipTunnel;
+    std::vector<uint8_t> pixels;
+    std::vector<uint8_t> pipPlasmaPixels;
+    std::vector<uint8_t> pipTunnelPixels;
+    uint64_t frameCount = 0;
+    ULONGLONG lastFpsTick = 0;
+    uint32_t fpsFrames = 0;
+    float currentFps = 0.0f;
+
+    // 渲染透视棋盘格地面、多立方体 3D 场景与飞行星点到预乘 BGRA8 缓冲
+    // Render perspective grid floor, multi-cube 3D scene, and flying starfield into premultiplied BGRA8
+    void RenderFrame(float t) {
+        const size_t byteCount = size_t(kWidth) * kHeight * 4u;
+        if (pixels.size() != byteCount) pixels.resize(byteCount);
+
+        // 1. 天空渐变 + 透视 3D 网格地面
+        // 1. Sky gradient + perspective 3D grid floor
+        const uint32_t horizon = kHeight * 44u / 100u;
+        for (uint32_t y = 0; y < kHeight; ++y) {
+            uint8_t* row = pixels.data() + size_t(y) * kWidth * 4u;
+            if (y <= horizon) {
+                const float fy = float(y) / float(horizon);
+                const uint8_t b = static_cast<uint8_t>(38 + 26 * fy);
+                const uint8_t g = static_cast<uint8_t>(16 + 18 * fy);
+                const uint8_t r = static_cast<uint8_t>(22 + 28 * fy * fy);
+                for (uint32_t x = 0; x < kWidth; ++x) {
+                    row[x * 4 + 0] = b;
+                    row[x * 4 + 1] = g;
+                    row[x * 4 + 2] = r;
+                    row[x * 4 + 3] = 255;
+                }
+            } else {
+                const float dy = float(y - horizon) / float(kHeight - horizon);
+                const float depth = 1.6f / (dy + 0.04f);
+                const float zWorld = depth + t * 3.5f;
+                const float fog = std::clamp(dy * 1.4f, 0.12f, 1.0f);
+                const int gz = static_cast<int>(std::floor(zWorld));
+                const float fz = zWorld - float(gz);
+                const bool lineZ = fz < 0.07f;
+                for (uint32_t x = 0; x < kWidth; ++x) {
+                    const float nx = (float(x) - kWidth * 0.5f) / (kWidth * 0.5f);
+                    const float xWorld = nx * depth * 1.45f;
+                    const int gx = static_cast<int>(std::floor(xWorld));
+                    const float fx = xWorld - float(gx);
+                    const bool lineX = fx < 0.07f;
+                    const bool checker = ((gx + gz) & 1) != 0;
+                    uint8_t r = checker ? 34 : 20;
+                    uint8_t g = checker ? 28 : 17;
+                    uint8_t b = checker ? 26 : 18;
+                    if (lineX || lineZ) {
+                        r = 210; g = 148; b = 78;
+                    }
+                    row[x * 4 + 0] = static_cast<uint8_t>(b * fog + 28 * (1.0f - fog));
+                    row[x * 4 + 1] = static_cast<uint8_t>(g * fog + 18 * (1.0f - fog));
+                    row[x * 4 + 2] = static_cast<uint8_t>(r * fog + 22 * (1.0f - fog));
+                    row[x * 4 + 3] = 255;
+                }
+            }
+        }
+
+        // 2. 3D 飞行粒子（星点）
+        // 2. 3D flying starfield particles
+        for (int s = 0; s < 48; ++s) {
+            const float seed = float(s) * 1.73205f;
+            const float pz = 0.8f + std::fmod(seed * 3.1f + (20.0f - std::fmod(t * 4.5f + seed * 2.0f, 19.2f)), 19.2f);
+            const float px = std::sin(seed * 5.7f) * 4.2f;
+            const float py = std::cos(seed * 3.9f) * 2.0f + 0.6f;
+            const float invZ = 420.0f / pz;
+            const int sx = static_cast<int>(kWidth * 0.5f + px * invZ);
+            const int sy = static_cast<int>(kHeight * 0.44f - py * invZ);
+            const int rad = pz < 5.0f ? 2 : 1;
+            if (sx >= rad && sx + rad < int(kWidth) && sy >= rad && sy + rad < int(kHeight)) {
+                const uint8_t bright = static_cast<uint8_t>(std::clamp(255.0f - pz * 10.0f, 90.0f, 255.0f));
+                for (int oy = -rad; oy <= rad; ++oy) {
+                    uint8_t* row = pixels.data() + size_t(sy + oy) * kWidth * 4u;
+                    for (int ox = -rad; ox <= rad; ++ox) {
+                        row[(sx + ox) * 4 + 0] = bright;
+                        row[(sx + ox) * 4 + 1] = bright;
+                        row[(sx + ox) * 4 + 2] = 255;
+                    }
+                }
+            }
+        }
+
+        // 3. 多立方体 3D 渲染（中心主立方体 + 3 个公转卫星立方体）
+        // 3. Multi-cube 3D rendering (central hero cube + 3 orbiting satellite cubes)
+        struct Vec3 { float x, y, z; };
+        struct TriJob {
+            float x0, y0, x1, y1, x2, y2;
+            float depth;
+            uint8_t r, g, b;
+        };
+        std::vector<TriJob> triJobs;
+        triJobs.reserve(48);
+
+        const auto emitCube = [&](Vec3 center, float scale, float ay, float ax, uint8_t baseR, uint8_t baseG, uint8_t baseB) {
+            static constexpr Vec3 kVerts[8] = {
+                {-1, -1, -1}, { 1, -1, -1}, { 1,  1, -1}, {-1,  1, -1},
+                {-1, -1,  1}, { 1, -1,  1}, { 1,  1,  1}, {-1,  1,  1}
+            };
+            static constexpr int kFaces[6][4] = {
+                {0, 1, 2, 3}, {5, 4, 7, 6}, {4, 0, 3, 7},
+                {1, 5, 6, 2}, {3, 2, 6, 7}, {4, 5, 1, 0}
+            };
+            const float cy = std::cos(ay), sy = std::sin(ay);
+            const float cx = std::cos(ax), sx = std::sin(ax);
+            Vec3 world[8]{};
+            float sx2d[8]{}, sy2d[8]{};
+            const float fov = 500.0f;
+            for (int i = 0; i < 8; ++i) {
+                const float vx = kVerts[i].x * scale;
+                const float vy = kVerts[i].y * scale;
+                const float vz = kVerts[i].z * scale;
+                const float x1 = vx * cy + vz * sy;
+                const float z1 = -vx * sy + vz * cy;
+                const float y2 = vy * cx - z1 * sx;
+                const float z2 = vy * sx + z1 * cx;
+                world[i] = {x1 + center.x, y2 + center.y, z2 + center.z};
+                if (world[i].z <= 0.25f) return;
+                const float invZ = fov / world[i].z;
+                sx2d[i] = kWidth * 0.5f + world[i].x * invZ;
+                sy2d[i] = kHeight * 0.46f - world[i].y * invZ;
+            }
+            for (int f = 0; f < 6; ++f) {
+                const int* idx = kFaces[f];
+                const Vec3& v0 = world[idx[0]];
+                const Vec3& v1 = world[idx[1]];
+                const Vec3& v2 = world[idx[2]];
+                const Vec3 e1{v1.x - v0.x, v1.y - v0.y, v1.z - v0.z};
+                const Vec3 e2{v2.x - v0.x, v2.y - v0.y, v2.z - v0.z};
+                const Vec3 n{e1.y * e2.z - e1.z * e2.y, e1.z * e2.x - e1.x * e2.z, e1.x * e2.y - e1.y * e2.x};
+                if (n.x * (-v0.x) + n.y * (-v0.y) + n.z * (-v0.z) <= 0.0f) continue;
+                const float nLen = std::sqrt(n.x * n.x + n.y * n.y + n.z * n.z);
+                const float light = nLen > 1e-5f
+                    ? std::clamp(0.42f + 0.58f * ((-n.x * 0.35f + n.y * 0.72f - n.z * 0.59f) / nLen), 0.28f, 1.0f)
+                    : 0.6f;
+                const float depth = (world[idx[0]].z + world[idx[1]].z + world[idx[2]].z + world[idx[3]].z) * 0.25f;
+                const uint8_t cr = static_cast<uint8_t>(std::min(255.0f, baseR * light));
+                const uint8_t cg = static_cast<uint8_t>(std::min(255.0f, baseG * light));
+                const uint8_t cb = static_cast<uint8_t>(std::min(255.0f, baseB * light));
+                triJobs.push_back({sx2d[idx[0]], sy2d[idx[0]], sx2d[idx[1]], sy2d[idx[1]], sx2d[idx[2]], sy2d[idx[2]], depth, cr, cg, cb});
+                triJobs.push_back({sx2d[idx[0]], sy2d[idx[0]], sx2d[idx[2]], sy2d[idx[2]], sx2d[idx[3]], sy2d[idx[3]], depth, cr, cg, cb});
+            }
+        };
+
+        emitCube({0.0f, 0.15f + 0.18f * std::sin(t * 2.0f), 4.6f}, 1.05f, t * 1.15f, t * 0.72f, 245, 198, 128);
+        for (int s = 0; s < 3; ++s) {
+            const float orbit = t * 1.6f + float(s) * 2.094395f;
+            const Vec3 pos{std::cos(orbit) * 2.25f, 0.25f + 0.35f * std::sin(orbit * 1.5f), 4.6f + std::sin(orbit) * 1.45f};
+            const uint8_t cols[3][3] = {{220, 96, 84}, {96, 196, 232}, {150, 224, 126}};
+            emitCube(pos, 0.42f, t * 2.1f + s, t * 1.3f - s, cols[s][0], cols[s][1], cols[s][2]);
+        }
+
+        std::sort(triJobs.begin(), triJobs.end(), [](const TriJob& a, const TriJob& b) { return a.depth > b.depth; });
+        for (const auto& tri : triJobs) {
+            const int minX = std::max(0, static_cast<int>(std::floor(std::min({tri.x0, tri.x1, tri.x2}))));
+            const int maxX = std::min(int(kWidth) - 1, static_cast<int>(std::ceil(std::max({tri.x0, tri.x1, tri.x2}))));
+            const int minY = std::max(0, static_cast<int>(std::floor(std::min({tri.y0, tri.y1, tri.y2}))));
+            const int maxY = std::min(int(kHeight) - 1, static_cast<int>(std::ceil(std::max({tri.y0, tri.y1, tri.y2}))));
+            const float area = (tri.x1 - tri.x0) * (tri.y2 - tri.y0) - (tri.x2 - tri.x0) * (tri.y1 - tri.y0);
+            if (std::fabs(area) < 1e-3f) continue;
+            const float invArea = 1.0f / area;
+            for (int py = minY; py <= maxY; ++py) {
+                uint8_t* row = pixels.data() + size_t(py) * kWidth * 4u;
+                for (int px = minX; px <= maxX; ++px) {
+                    const float cxp = px + 0.5f, cyp = py + 0.5f;
+                    const float w0 = ((tri.x1 - cxp) * (tri.y2 - cyp) - (tri.x2 - cxp) * (tri.y1 - cyp)) * invArea;
+                    const float w1 = ((tri.x2 - cxp) * (tri.y0 - cyp) - (tri.x0 - cxp) * (tri.y2 - cyp)) * invArea;
+                    const float w2 = 1.0f - w0 - w1;
+                    if (w0 >= 0.0f && w1 >= 0.0f && w2 >= 0.0f) {
+                        row[px * 4 + 0] = tri.b;
+                        row[px * 4 + 1] = tri.g;
+                        row[px * 4 + 2] = tri.r;
+                        row[px * 4 + 3] = 255;
+                    }
+                }
+            }
+        }
+
+        // 4. 渲染两路 256x256 画中画流式纹理（等离子波纹 + 同心隧道波）
+        // 4. Render two 256x256 PIP streaming textures (plasma wave + radial tunnel wave)
+        const size_t pipBytes = size_t(kPipSize) * kPipSize * 4u;
+        if (pipPlasmaPixels.size() != pipBytes) pipPlasmaPixels.resize(pipBytes);
+        if (pipTunnelPixels.size() != pipBytes) pipTunnelPixels.resize(pipBytes);
+        for (uint32_t y = 0; y < kPipSize; ++y) {
+            uint8_t* pRow = pipPlasmaPixels.data() + size_t(y) * kPipSize * 4u;
+            uint8_t* tRow = pipTunnelPixels.data() + size_t(y) * kPipSize * 4u;
+            const float fy = (float(y) - 128.0f) / 128.0f;
+            for (uint32_t x = 0; x < kPipSize; ++x) {
+                const float fx = (float(x) - 128.0f) / 128.0f;
+                const float v1 = std::sin(fx * 5.0f + t * 2.5f) + std::cos(fy * 5.0f - t * 1.9f);
+                const float pNorm = 0.5f + 0.25f * v1;
+                pRow[x * 4 + 0] = static_cast<uint8_t>(60 + 180 * (1.0f - pNorm));
+                pRow[x * 4 + 1] = static_cast<uint8_t>(40 + 140 * pNorm);
+                pRow[x * 4 + 2] = static_cast<uint8_t>(120 + 135 * pNorm);
+                pRow[x * 4 + 3] = 255;
+
+                const float dist = std::sqrt(fx * fx + fy * fy);
+                const float ring = 0.5f + 0.5f * std::sin(dist * 18.0f - t * 6.0f);
+                tRow[x * 4 + 0] = static_cast<uint8_t>(80 + 170 * ring);
+                tRow[x * 4 + 1] = static_cast<uint8_t>(140 + 115 * ring);
+                tRow[x * 4 + 2] = static_cast<uint8_t>(50 + 160 * (1.0f - ring));
+                tRow[x * 4 + 3] = 255;
+            }
+        }
+
+        ++frameCount;
+        ++fpsFrames;
+        const ULONGLONG now = GetTickCount64();
+        if (lastFpsTick == 0) lastFpsTick = now;
+        if (now - lastFpsTick >= 500ull) {
+            currentFps = float(fpsFrames) * 1000.0f / float(now - lastFpsTick);
+            fpsFrames = 0;
+            lastFpsTick = now;
+        }
+    }
+};
+
+Dynamic3DPreviewState g_dynamic_3d_preview;
+
 // 自绘行绘制回调：使用绘制命令实时绘制动态音频频谱与原生风格操作按钮
 // Custom row render callback: draws dynamic audio spectrum and native-style action button via SDK commands
-void SampleCustomRowRender(const char*, const char*, const CrimsonCustomRenderContext* ctx, void*) {
+void SampleCustomRowRender(const char*, const char* item_key, const CrimsonCustomRenderContext* ctx, void*) {
     ++g_custom_row_render_count;
     if (!ctx) return;
     SampleCanvas canvas;
+
+    if (item_key && std::strcmp(item_key, "General.DynamicImagePreview") == 0) {
+        const SampleBounds bounds{ctx->left, ctx->top, ctx->right, ctx->bottom};
+        const float t = static_cast<float>(GetTickCount64() % 600000ull) * 0.001f;
+        g_dynamic_3d_preview.RenderFrame(t);
+
+        const uint32_t mainStride = Dynamic3DPreviewState::kWidth * 4u;
+        const uint32_t mainBytes = mainStride * Dynamic3DPreviewState::kHeight;
+        const uint32_t pipStride = Dynamic3DPreviewState::kPipSize * 4u;
+        const uint32_t pipBytes = pipStride * Dynamic3DPreviewState::kPipSize;
+
+        const auto ensureAndUpdate = [](crimson::ResidentImage& img, const std::vector<uint8_t>& buf,
+                                        uint32_t w, uint32_t h, uint32_t stride, uint32_t bytes) -> bool {
+            if (!img.Valid()) {
+                img = g_client.CreateImage(buf.data(), w, h, stride, bytes);
+                return img.Valid();
+            }
+            return img.Update(buf.data(), w, h, stride, bytes);
+        };
+
+        const bool okMain = ensureAndUpdate(g_dynamic_3d_preview.image, g_dynamic_3d_preview.pixels,
+                                            Dynamic3DPreviewState::kWidth, Dynamic3DPreviewState::kHeight,
+                                            mainStride, mainBytes);
+        const bool okP1 = ensureAndUpdate(g_dynamic_3d_preview.pipPlasma, g_dynamic_3d_preview.pipPlasmaPixels,
+                                          Dynamic3DPreviewState::kPipSize, Dynamic3DPreviewState::kPipSize,
+                                          pipStride, pipBytes);
+        const bool okP2 = ensureAndUpdate(g_dynamic_3d_preview.pipTunnel, g_dynamic_3d_preview.pipTunnelPixels,
+                                          Dynamic3DPreviewState::kPipSize, Dynamic3DPreviewState::kPipSize,
+                                          pipStride, pipBytes);
+
+        // 全画幅铺满整个自绘行区域
+        // Fill the entire custom row area with the 3D scene
+        const crimson::Point fullTL{bounds.left + 4.0f, bounds.top + 4.0f};
+        const crimson::Point fullBR{bounds.right - 4.0f, bounds.bottom - 4.0f};
+        if (g_dynamic_3d_preview.image.Valid()) {
+            canvas.batch.Image(fullTL, fullBR, g_dynamic_3d_preview.image,
+                               crimson::Point{0.0f, 0.0f},
+                               crimson::Point{float(Dynamic3DPreviewState::kWidth), float(Dynamic3DPreviewState::kHeight)});
+        }
+
+        // 右上角与右下角叠加两路 256x256 画中画流式纹理
+        // Overlay two 256x256 PIP streaming textures on the right
+        const float pipDraw = 112.0f;
+        const float pipX = fullBR.x - pipDraw - 10.0f;
+        if (g_dynamic_3d_preview.pipPlasma.Valid()) {
+            canvas.batch.Image(crimson::Point{pipX, fullTL.y + 10.0f},
+                               crimson::Point{pipX + pipDraw, fullTL.y + 10.0f + pipDraw},
+                               g_dynamic_3d_preview.pipPlasma,
+                               crimson::Point{0.0f, 0.0f},
+                               crimson::Point{float(Dynamic3DPreviewState::kPipSize), float(Dynamic3DPreviewState::kPipSize)});
+        }
+        if (g_dynamic_3d_preview.pipTunnel.Valid()) {
+            canvas.batch.Image(crimson::Point{pipX, fullBR.y - pipDraw - 10.0f},
+                               crimson::Point{pipX + pipDraw, fullBR.y - 10.0f},
+                               g_dynamic_3d_preview.pipTunnel,
+                               crimson::Point{0.0f, 0.0f},
+                               crimson::Point{float(Dynamic3DPreviewState::kPipSize), float(Dynamic3DPreviewState::kPipSize)});
+        }
+
+        // 叠加半透明信息条与边框
+        // Overlay translucent telemetry HUD and border
+        canvas.Rect(SampleBounds{fullTL.x + 10.0f, fullTL.y + 10.0f, fullTL.x + 390.0f, fullTL.y + 84.0f},
+                    CrimsonColorRGBA{14, 14, 18, 185}, 4.0f);
+        canvas.Rect(bounds, ctx->focused ? CrimsonColorRGBA{249, 213, 152, 242} : CrimsonColorRGBA{60, 54, 48, 179},
+                    3.0f, ctx->focused ? 2.0f : 1.0f);
+
+        wchar_t infoBuf[200]{};
+        swprintf_s(infoBuf,
+                   L"全画幅 3D + 3路流式 update_image (%s)\n主场景 960x540 + 2x 256x256 (2.48 MiB)\n帧数 Frame: %llu | %.1f FPS",
+                   (okMain && okP1 && okP2) ? L"OK" : L"FAIL",
+                   static_cast<unsigned long long>(g_dynamic_3d_preview.frameCount),
+                   g_dynamic_3d_preview.currentFps);
+        canvas.Label(infoBuf,
+                     SampleBounds{fullTL.x + 20.0f, fullTL.y + 16.0f, fullTL.x + 382.0f, fullTL.y + 78.0f},
+                     CrimsonColorRGBA{246, 240, 240, 245}, 14);
+        g_client.Submit(canvas.batch);
+        return;
+    }
 
     // 绘制自绘区域半透明底板与聚焦外框
     // Draw custom area semi-transparent background and focus frame
@@ -2817,6 +3132,12 @@ __declspec(dllexport) int SampleMod_Shutdown() {
     }
     g_dialog_demo.handle = 0;
     g_input_demo.handle = 0;
+    g_dynamic_3d_preview.image.Release();
+    g_dynamic_3d_preview.pipPlasma.Release();
+    g_dynamic_3d_preview.pipTunnel.Release();
+    g_dynamic_3d_preview.pixels.clear();
+    g_dynamic_3d_preview.pipPlasmaPixels.clear();
+    g_dynamic_3d_preview.pipTunnelPixels.clear();
     return 1;
 }
 

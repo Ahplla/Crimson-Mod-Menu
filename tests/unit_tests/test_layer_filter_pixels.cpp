@@ -1047,6 +1047,119 @@ int TestLayerFilterPixels() {
         if (result != 0) return 1;
     }
 
+    // ---- 常驻图像原地更新与 D3D11 / D3D12 脏矩形局部上传（回归）：连续三帧原地修改不同图像的像素，
+    //      验证切片数保持为 1、不触发全量重传，且两套后端都能精确采样到最新像素。
+    // ---- In-place resident image update & D3D11/D3D12 dirty-rect upload: update different images across
+    // three frames, verifying slice count stays 1 without full repack and both backends sample updated pixels.
+    {
+        struct MutableEntry {
+            std::vector<std::uint8_t> pixels;
+            std::uint64_t revision = 1;
+        };
+        struct MutableProvider {
+            std::unordered_map<std::uint64_t, MutableEntry> entries;
+            static bool Fetch(void* ctx, std::uint64_t id, const std::uint8_t** pixels, unsigned* width,
+                              unsigned* height, unsigned* stride, std::uint64_t* revision) {
+                auto* self = static_cast<MutableProvider*>(ctx);
+                const auto it = self->entries.find(id);
+                if (it == self->entries.end()) return false;
+                *pixels = it->second.pixels.data();
+                *width = 16;
+                *height = 16;
+                *stride = 16 * 4;
+                *revision = it->second.revision;
+                return true;
+            }
+            static std::uint64_t Revision(void* ctx, std::uint64_t id) {
+                auto* self = static_cast<MutableProvider*>(ctx);
+                const auto it = self->entries.find(id);
+                return it == self->entries.end() ? 0 : it->second.revision;
+            }
+        };
+
+        const std::uint64_t kIdA = 0xD001, kIdB = 0xD002;
+        MutableProvider provider;
+        SolidImage(provider.entries[kIdA].pixels, 16, 16, 0, 0, 255);   // red
+        SolidImage(provider.entries[kIdB].pixels, 16, 16, 255, 0, 0);   // blue
+
+        GpuDrawBatch batch;
+        batch.SetImageProvider(&MutableProvider::Fetch, &provider);
+        batch.SetImageRevisionProvider(&MutableProvider::Revision, &provider);
+
+        CrimsonDrawCommand cmds[2]{};
+        cmds[0].kind = CRIMSON_DRAW_IMAGE;
+        cmds[0].image_id = kIdA;
+        cmds[0].left = 0.0f; cmds[0].top = 0.0f; cmds[0].right = 32.0f; cmds[0].bottom = 32.0f;
+        cmds[0].image_opacity = 1.0f;
+        cmds[1].kind = CRIMSON_DRAW_IMAGE;
+        cmds[1].image_id = kIdB;
+        cmds[1].left = 32.0f; cmds[1].top = 0.0f; cmds[1].right = 64.0f; cmds[1].bottom = 32.0f;
+        cmds[1].image_opacity = 1.0f;
+
+        // 第 1 帧：首次登记 A(红)、B(蓝)
+        // Frame 1: initial registration A(red), B(blue)
+        batch.Begin(nullptr);
+        CMM_EXPECT_FILTER(batch.Append(cmds, 2));
+        if (RunBoth("ui_atlas_inplace_f1", batch, target11, target12,
+            [](const std::vector<std::uint8_t>& pixels, const char* backend) {
+                const auto a = At(pixels, 16, 16);
+                const auto b = At(pixels, 48, 16);
+                if (a.red < 250 || a.green > 10 || b.blue < 250 || b.red > 10) {
+                    std::fprintf(stderr, "ui_atlas_inplace_f1/%s: unexpected A=%d/%d/%d B=%d/%d/%d\n",
+                                 backend, a.red, a.green, a.blue, b.red, b.green, b.blue);
+                    return 1;
+                }
+                return 0;
+            }) != 0) return 1;
+
+        // 第 2 帧：仅原地更新 A 为绿，B 不变 -> 只有 1 个脏矩形，无全量重传
+        // Frame 2: update only A to green, B unchanged -> 1 dirty rect, no full upload
+        SolidImage(provider.entries[kIdA].pixels, 16, 16, 0, 255, 0);
+        ++provider.entries[kIdA].revision;
+        batch.Begin(nullptr);
+        CMM_EXPECT_FILTER(batch.Append(cmds, 2));
+        CMM_EXPECT_FILTER(batch.UiAtlasSlices() == 1);
+        CMM_EXPECT_FILTER(!batch.UiFullUploadPending());
+        CMM_EXPECT_FILTER(batch.UiDirtyRects().size() == 1);
+        if (RunBoth("ui_atlas_inplace_f2", batch, target11, target12,
+            [](const std::vector<std::uint8_t>& pixels, const char* backend) {
+                const auto a = At(pixels, 16, 16);
+                const auto b = At(pixels, 48, 16);
+                if (a.green < 250 || a.red > 10 || b.blue < 250 || b.red > 10) {
+                    std::fprintf(stderr, "ui_atlas_inplace_f2/%s: unexpected A=%d/%d/%d B=%d/%d/%d\n",
+                                 backend, a.red, a.green, a.blue, b.red, b.green, b.blue);
+                    return 1;
+                }
+                return 0;
+            }) != 0) return 1;
+
+        // 第 3 帧：同时原地更新 A 为青、B 为黄 -> 2 个脏矩形，切片仍为 1
+        // Frame 3: update both A to cyan and B to yellow -> 2 dirty rects, slices still 1
+        SolidImage(provider.entries[kIdA].pixels, 16, 16, 255, 255, 0);
+        ++provider.entries[kIdA].revision;
+        SolidImage(provider.entries[kIdB].pixels, 16, 16, 0, 255, 255);
+        ++provider.entries[kIdB].revision;
+        batch.Begin(nullptr);
+        CMM_EXPECT_FILTER(batch.Append(cmds, 2));
+        CMM_EXPECT_FILTER(batch.UiAtlasSlices() == 1);
+        CMM_EXPECT_FILTER(!batch.UiFullUploadPending());
+        CMM_EXPECT_FILTER(batch.UiDirtyRects().size() == 2);
+        if (RunBoth("ui_atlas_inplace_f3", batch, target11, target12,
+            [](const std::vector<std::uint8_t>& pixels, const char* backend) {
+                const auto a = At(pixels, 16, 16);
+                const auto b = At(pixels, 48, 16);
+                if (a.blue < 250 || a.green < 250 || a.red > 10 ||
+                    b.red < 250 || b.green < 250 || b.blue > 10) {
+                    std::fprintf(stderr, "ui_atlas_inplace_f3/%s: unexpected A=%d/%d/%d B=%d/%d/%d\n",
+                                 backend, a.red, a.green, a.blue, b.red, b.green, b.blue);
+                    return 1;
+                }
+                std::printf("[ui_atlas_inplace/%s] A=%d/%d/%d B=%d/%d/%d\n", backend,
+                            a.red, a.green, a.blue, b.red, b.green, b.blue);
+                return 0;
+            }) != 0) return 1;
+    }
+
     // ---- 层描述与滤镜值的校验（回归）：struct_size 有界拷贝、非有限值拒绝。
     // ---- Descriptor and filter-value validation (regression): struct_size-bounded layer copy and
     // non-finite value refusal.

@@ -2920,6 +2920,10 @@ typedef struct CrimsonModMenuApiV1 {
     // 结束当前由 begin_scroll_area 开启的滚动容器裁切。
     // End the scroll container clip started by begin_scroll_area.
     void (*end_scroll_area)(void);
+    // 原地更新已登记常驻图像的像素（要求宽高与 create_image 时一致，返回 1 表示成功，0 表示失败）。
+    // Update a registered resident image's pixels in place (width and height must match create_image; returns 1 on success, 0 on failure).
+    int (*update_image)(uint64_t image_id, const uint8_t* pixels, uint32_t width, uint32_t height,
+                        uint32_t stride, uint32_t byte_count);
 } CrimsonModMenuApiV1;
 #undef CRIMSON_RETIRED_DRAW
 

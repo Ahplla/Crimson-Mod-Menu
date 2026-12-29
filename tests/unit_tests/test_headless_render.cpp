@@ -1552,7 +1552,47 @@ bool DumpPage(Page page, unsigned width, unsigned height, const std::string& lan
 int TestHeadlessRenderPrimitives() { return TestPrimitiveKinds(); }
 int TestHeadlessRenderAtlasKinds() {
     if (TestAtlasGradientAndUiBitmapKinds() != 0) return 1;
-    return TestRotatedBitmapKind();
+    if (TestRotatedBitmapKind() != 0) return 1;
+    constexpr unsigned kW = 16;
+    constexpr unsigned kH = 16;
+    std::vector<std::uint8_t> red(kW * kH * 4, 0);
+    std::vector<std::uint8_t> green(kW * kH * 4, 0);
+    for (size_t i = 0; i < kW * kH; ++i) {
+        red[i * 4 + 2] = 255;
+        red[i * 4 + 3] = 255;
+        green[i * 4 + 1] = 255;
+        green[i * 4 + 3] = 255;
+    }
+    GpuDrawBatch batch;
+    batch.Begin(nullptr);
+    HEADLESS_EXPECT(batch.AddUiBitmap(0x1234ull, red.data(), kW, kH, kW * 4, 1));
+    HEADLESS_EXPECT(batch.UiAtlasSlices() == 1);
+    HEADLESS_EXPECT(batch.UiFullUploadPending());
+    HEADLESS_EXPECT(batch.UiDirtyRects().size() == 1);
+    HEADLESS_EXPECT(batch.UiDemandBytes() == kW * kH * 4);
+    const std::uint64_t rev1 = batch.UiUploadRevision();
+    batch.Begin(nullptr);
+    HEADLESS_EXPECT(batch.UiDirtyRects().empty());
+    HEADLESS_EXPECT(!batch.UiFullUploadPending());
+    HEADLESS_EXPECT(batch.UiPrevUploadRevision() == rev1);
+    HEADLESS_EXPECT(batch.AddUiBitmap(0x1234ull, green.data(), kW, kH, kW * 4, 2));
+    HEADLESS_EXPECT(batch.UiAtlasSlices() == 1);
+    HEADLESS_EXPECT(!batch.UiFullUploadPending());
+    HEADLESS_EXPECT(batch.UiDemandBytes() == kW * kH * 4);
+    HEADLESS_EXPECT(batch.UiUploadRevision() != rev1);
+    HEADLESS_EXPECT(batch.UiDirtyRects().size() == 1);
+    const auto dirty = batch.UiDirtyRects().front();
+    HEADLESS_EXPECT(dirty.slice == 0 && dirty.width == kW && dirty.height == kH);
+    HEADLESS_EXPECT(batch.UiQuad(0x1234ull, 0.0f, 0.0f, float(kW), float(kH),
+                                 Rect{0.0f, 0.0f, float(kW), float(kH)},
+                                 Rgba(255, 255, 255, 255), Rect{0.0f, 0.0f, float(kW), float(kH)}));
+    HeadlessTarget target;
+    target.Resize(kW, kH);
+    HEADLESS_EXPECT(target.Draw(batch));
+    const auto& out = target.Pixels();
+    HEADLESS_EXPECT(out[0] == 0 && out[1] == 255 && out[2] == 0 && out[3] == 255);
+    std::printf("[PASS] HeadlessRenderInPlaceUiAtlasUpdate\n");
+    return 0;
 }
 int TestHeadlessRenderText() { return TestTextKind(); }
 int TestHeadlessRenderTriangles() {

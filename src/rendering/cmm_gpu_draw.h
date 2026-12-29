@@ -348,9 +348,17 @@ public:
     // upload.
     using ImageProvider = bool (*)(void* context, std::uint64_t id, const std::uint8_t** pixels,
                                   unsigned* width, unsigned* height, unsigned* stride, std::uint64_t* revision);
+    using ImageRevisionProvider = std::uint64_t (*)(void* context, std::uint64_t id);
     void SetImageProvider(ImageProvider provider, void* context) noexcept {
         imageProvider_ = provider;
         imageContext_ = context;
+    }
+    // 可选的轻量版本号查询器：命中缓存时仅核对 revision 是否变化，未变化时不触发像素读取。
+    // Optional lightweight revision query: on a cache hit, checks whether the revision changed without
+    // reading pixels when unchanged.
+    void SetImageRevisionProvider(ImageRevisionProvider provider, void* context) noexcept {
+        imageRevisionProvider_ = provider;
+        imageRevisionContext_ = context;
     }
     // 旋转后的界面位图：四个角按真实位置给出（左上、右上、右下、左下），uv 由角点插值，
     // 贴图块与 UiQuad 完全相同；任意平行四边形都成立，旋转图片与四边形映射因此共用同一条路径。
@@ -369,10 +377,22 @@ public:
     // 形状裁剪描述符通过区间引用裁剪顶点缓冲（着色器 t4）。
     // Shape clip descriptors refer to ranges in the clip vertex buffer (shader t4).
     const std::vector<Point>& ClipPathVertices() const noexcept { return clipPathVertices_; }
+    // 界面图集局部脏矩形：记录本帧内写入或原地更新的区域，供后端增量上传。
+    // UI atlas dirty rectangle: records a region written or updated in place this frame for incremental upload.
+    struct UiDirtyRect {
+        unsigned slice = 0;
+        unsigned x = 0;
+        unsigned y = 0;
+        unsigned width = 0;
+        unsigned height = 0;
+    };
     // 界面图集内容版本；上传端只在版本变化时重传。
     // Revision of the UI atlas contents; the upload path only re-sends on change.
     std::uint64_t UiRevision() const noexcept { return uiRevision_; }
     std::uint64_t UiUploadRevision() const noexcept { return uiUploadRevision_; }
+    std::uint64_t UiPrevUploadRevision() const noexcept { return uiPrevUploadRevision_; }
+    bool UiFullUploadPending() const noexcept { return uiFullUploadPending_; }
+    const std::vector<UiDirtyRect>& UiDirtyRects() const noexcept { return uiDirtyRects_; }
     // 容量测量：自上次重排以来尝试登记的字节数、货架行高水位、本批次分配失败次数。
     // Capacity measurement: bytes attempted since the last repack, shelf row high-water mark, and
     // allocation failures on this batch.
@@ -583,6 +603,8 @@ private:
     std::vector<Point> commandPathPoints_;
     ImageProvider imageProvider_ = nullptr;
     void* imageContext_ = nullptr;
+    ImageRevisionProvider imageRevisionProvider_ = nullptr;
+    void* imageRevisionContext_ = nullptr;
     std::vector<Instance> instances_;
     std::vector<LayerOperation> layerOperations_;
     std::vector<std::uint32_t> layerOperationStack_;
@@ -647,6 +669,9 @@ private:
     bool uiFullLogged_ = false;
     std::uint64_t uiRevision_ = 0;
     std::uint64_t uiUploadRevision_ = 0;
+    std::uint64_t uiPrevUploadRevision_ = 0;
+    bool uiFullUploadPending_ = false;
+    std::vector<UiDirtyRect> uiDirtyRects_;
     bool allocatingImage_ = false;
     bool acceptedAll_ = true;
     // 本批是否有图层声明 include_game_frame 或表面区域采样 "@background"；Begin 复位，录制期置位，

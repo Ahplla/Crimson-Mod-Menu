@@ -62,6 +62,10 @@ inline thread_local DrawSink drawSink;
 // CRIMSON_DRAW_BGRA.
 bool LookupResidentImage(void* context, std::uint64_t image_id, const std::uint8_t** pixels, unsigned* width,
                          unsigned* height, unsigned* stride, std::uint64_t* revision) noexcept;
+// 常驻图像版本号查询：仅返回当前 revision（未知返回 0），不复制像素，供批次判断图像是否已被原地更新。
+// Resident image revision lookup: returns the current revision (0 if unknown) without copying pixels, so the
+// batch can detect in-place updates.
+std::uint64_t LookupResidentImageRevision(void* context, std::uint64_t image_id) noexcept;
 
 // 绘制状态基线：进入作用域时登记目标，退出时回卷模组没有弹出的裁剪、变换、不透明度与图层。
 // Drawing-state baseline: registers the target on entry and unwinds any clip, transform, opacity or layer a mod

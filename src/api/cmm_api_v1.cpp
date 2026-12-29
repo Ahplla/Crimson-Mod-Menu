@@ -794,6 +794,7 @@ struct ResidentImageEntry {
     std::shared_ptr<const std::vector<std::uint8_t>> pixels;
     unsigned width = 0;
     unsigned height = 0;
+    std::uint64_t revision = 1;
     Microsoft::WRL::ComPtr<cmm::gfx::Bitmap> bitmap;
 };
 
@@ -874,6 +875,31 @@ void DestroyImage(std::uint64_t image_id) {
         if (!image_id) return;
         std::lock_guard<std::mutex> lock(residentImageMutex);
         residentImages.erase(image_id);
+    });
+}
+
+// 原地更新常驻图像像素：要求标识有效且宽高与登记时一致；返回 1 表示成功，0 表示失败。
+// Update a resident image's pixels in place: requires a valid identity and matching dimensions; returns 1 on
+// success and 0 on failure.
+int UpdateImage(std::uint64_t image_id, const std::uint8_t* pixels, std::uint32_t width, std::uint32_t height,
+                std::uint32_t stride, std::uint32_t byte_count) {
+    return cmm::api::Guarded<int>("UpdateImage", 0, [&]() -> int {
+        if (!image_id || !pixels || !width || !height) return 0;
+        if (std::uint64_t(width) * 4u > stride || std::uint64_t(stride) * height > byte_count) return 0;
+        std::vector<std::uint8_t> copied(std::size_t(width) * height * 4u);
+        for (unsigned y = 0; y < height; ++y)
+            std::memcpy(copied.data() + std::size_t(y) * width * 4u, pixels + std::size_t(y) * stride,
+                        std::size_t(width) * 4u);
+        auto nextPixels = std::make_shared<std::vector<std::uint8_t>>(std::move(copied));
+        std::lock_guard<std::mutex> lock(residentImageMutex);
+        const auto found = residentImages.find(image_id);
+        if (found == residentImages.end()) return 0;
+        auto& entry = found->second;
+        if (entry.width != width || entry.height != height) return 0;
+        entry.pixels = std::move(nextPixels);
+        entry.bitmap.Reset();
+        ++entry.revision;
+        return 1;
     });
 }
 
@@ -1139,6 +1165,7 @@ int SubmitDrawCommands(const CrimsonDrawCommand* commands, uint32_t count) {
         // attached through that field only, never by treating context as a batch (context may be any object).
         if (sink.batch) {
             sink.batch->SetImageProvider(&cmm::api::LookupResidentImage, nullptr);
+            sink.batch->SetImageRevisionProvider(&cmm::api::LookupResidentImageRevision, nullptr);
         } else if (ContainsResidentImage(submitCommands, count)) {
             // 没有实例批次就没有图集位置：整批失败并只记录一条，调用方据此回落到原始像素。
             // Without an instance batch there is no atlas room, so the batch fails with one recorded line and the
@@ -1162,11 +1189,13 @@ int SubmitDrawCommands(const CrimsonDrawCommand* commands, uint32_t count) {
         // API resident image lookup, the same one the sink.append branch installs.
         const auto tag = cmm::api::activeSubmissionTag;
         auto* batch = target->Batch();
+        if (batch) batch->SetImageRevisionProvider(&cmm::api::LookupResidentImageRevision, nullptr);
         if (batch && (tag.modId || tag.layerId)) {
             batch->SetSubmissionTag(tag.modId ? tag.modId : "", tag.layerId ? tag.layerId : "");
         }
         const bool ok = target->SubmitWithProvider(submitCommands, count,
                                                    &cmm::api::LookupResidentImage, nullptr);
+        if (batch) batch->SetImageRevisionProvider(nullptr, nullptr);
         if (batch && (tag.modId || tag.layerId)) batch->ClearSubmissionTag();
         return ok ? 1 : 0;
     }
@@ -1891,6 +1920,7 @@ const CrimsonModMenuApiV1 kApiV1 = {
             return 1;
         });
     },
+    &UpdateImage,
 };
 }
 
@@ -1922,8 +1952,16 @@ bool LookupResidentImage(void* context, std::uint64_t image_id, const std::uint8
     *width = entry.width;
     *height = entry.height;
     *stride = entry.width * 4u;
-    *revision = 1;
+    *revision = entry.revision;
     return true;
+}
+
+std::uint64_t LookupResidentImageRevision(void* context, std::uint64_t image_id) noexcept {
+    (void)context;
+    if (!image_id) return 0;
+    std::lock_guard<std::mutex> lock(residentImageMutex);
+    const auto found = residentImages.find(image_id);
+    return found == residentImages.end() ? 0 : found->second.revision;
 }
 
 int CopyV1(void* out_api, std::uint32_t out_size) {

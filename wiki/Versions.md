@@ -148,6 +148,9 @@ The first 384 bytes contain 47 operations, ending with dismiss_toast. Later capa
 | draw_tab_bar | 1160 | 1168 | 145 |
 | draw_section_header | 1168 | 1176 | 146 |
 | draw_panel_sheet | 1176 | 1184 | 147 |
+| begin_scroll_area | 1184 | 1192 | 148 |
+| end_scroll_area | 1192 | 1200 | 149 |
+| update_image | 1200 | 1208 | 150 |
 
 The 1104 byte and 1032 byte prefixes remain valid. Deprecated drawing slots return zero, and the C++ headers forward their deprecated wrappers to the current operations, so a 1.1.0 source still recompiles unchanged. [drawing migration](Overlays.md#compatibility) lists each replacement operation.
 

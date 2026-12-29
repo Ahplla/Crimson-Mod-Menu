@@ -21,7 +21,7 @@ The outcome depends on the callback and renderer capabilities. Check the submiss
 | Rectangles, ellipses, circles, polygons, triangles, quads | Rect, Ellipse, Circle, Polygon, Triangle, Quad | Not available | Rectangle and ellipse kinds, plus path fills for polygons |
 | Path steps, MoveTo through Close | PathBuilder | Not available, point arrays only | Not available, finished vertex lists only |
 | Images, crop and tint | Image overloads, RoundedImage | Not available | CRIMSON_DRAW_BGRA with a source box and tint |
-| Resident images | ResidentImage, Client::CreateImage | Not available | create_image, CRIMSON_DRAW_IMAGE, destroy_image |
+| Resident images | ResidentImage, Client::CreateImage, ResidentImage::Update | Not available | create_image, update_image, CRIMSON_DRAW_IMAGE, destroy_image |
 | Quad mapping | ImageQuad | Not available | CRIMSON_DRAW_MESH with indexed vertices and a texture |
 | Clip, transform, opacity | Clip, ClipEllipse, ClipPath, Transform, Opacity | Not available | CRIMSON_DRAW_STATE_CLIP, CLIP_ELLIPSE, CLIP_PATH, TRANSFORM, OPACITY, POP |
 | Layer filters | Layer with a filter chain | Not available | CRIMSON_DRAW_LAYER_BEGIN with filters |

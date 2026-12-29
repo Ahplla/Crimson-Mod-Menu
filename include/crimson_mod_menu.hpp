@@ -465,6 +465,14 @@ public:
     ResidentImage(const ResidentImage&) = delete;
     ResidentImage& operator=(const ResidentImage&) = delete;
     ~ResidentImage() { Release(); }
+    // 原地更新已登记常驻图像的像素（要求宽高与创建时一致）。
+    // Update the registered resident image's pixels in place (width and height must match creation).
+    bool Update(const std::uint8_t* pixels, uint32_t width, uint32_t height, uint32_t stride,
+                uint32_t byte_count) const {
+        return api_ && id_ && pixels && width && height && stride >= width * 4u &&
+               std::uint64_t(stride) * height <= byte_count && CRIMSON_API_HAS(*api_, update_image) &&
+               api_->update_image(id_, pixels, width, height, stride, byte_count) != 0;
+    }
     // 提前释放；重复调用无副作用，析构时不会二次释放。
     // Release early; a repeated call has no effect and destruction will not release twice.
     void Release() {
@@ -2112,8 +2120,9 @@ inline bool LoadApi(CrimsonModMenuApiV1& out, HMODULE host = detail::HostModule(
     CMM_REQUIRE_ADVERTISED(draw_panel_sheet);
     CMM_REQUIRE_ADVERTISED(begin_scroll_area);
     CMM_REQUIRE_ADVERTISED(end_scroll_area);
+    CMM_REQUIRE_ADVERTISED(update_image);
 #undef CMM_REQUIRE_ADVERTISED
-    static_assert(offsetof(CrimsonModMenuApiV1, end_scroll_area) + sizeof(api.end_scroll_area) == sizeof(api),
+    static_assert(offsetof(CrimsonModMenuApiV1, update_image) + sizeof(api.update_image) == sizeof(api),
                   "Update LoadApi validation when extending CrimsonModMenuApiV1");
     std::memset(reinterpret_cast<unsigned char*>(&api)+api.struct_size,0,sizeof(api)-api.struct_size);
     out = api;
@@ -2273,6 +2282,14 @@ public:
     ResidentImage CreateImage(const std::uint8_t* pixels, uint32_t width, uint32_t height, uint32_t stride,
                               uint32_t byte_count) const {
         return ResidentImage(api_, pixels, width, height, stride, byte_count);
+    }
+    // 原地更新已登记常驻图像的像素（要求宽高与创建时一致）。
+    // Update a registered resident image's pixels in place (width and height must match creation).
+    bool UpdateImage(std::uint64_t image_id, const std::uint8_t* pixels, uint32_t width, uint32_t height,
+                     uint32_t stride, uint32_t byte_count) const {
+        return image_id && pixels && width && height && stride >= width * 4u &&
+               std::uint64_t(stride) * height <= byte_count && CRIMSON_API_HAS(api_, update_image) &&
+               api_.update_image(image_id, pixels, width, height, stride, byte_count) != 0;
     }
 
     bool SetLayer(const char* mod, const char* id, const CrimsonDrawLayer& layer) const {

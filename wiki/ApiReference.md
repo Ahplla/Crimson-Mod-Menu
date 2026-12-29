@@ -91,6 +91,7 @@ Rows follow the section order below; the # column is the slot position in the ta
 | Overlays and drawing | 133 | measure_text | `Client::MeasureText` | Measure host text layout |
 | Overlays and drawing | 134 | create_image | `Client::CreateImage`, `ResidentImage` | Register a resident image uploaded once and reused across frames |
 | Overlays and drawing | 135 | destroy_image | `ResidentImage::Release`, destructor | Release a resident image registered by create_image |
+| Overlays and drawing | 150 | update_image | `ResidentImage::Update`, `Client::UpdateImage` | Update an existing resident image's pixels in place |
 | Charts | 36 | set_item_chart | `Mod::SetItemChart`, `ItemBuilder::Chart` | Attach a chart to a LONG_TEXT row |
 | Charts | 37 | push_chart_sample | `Mod::PushChartSample`, `App::PushChartSample` | Append one sample to a chart series |
 | Toasts | 38 | show_toast | `Mod::ShowToast`, `App::Toast` | Show a notification that needs no input, replacing any active one |
@@ -2574,7 +2575,57 @@ Example (C++):
 badge.Release();   // optional: the destructor also releases, and a repeated Release is a no-op
 ```
 
-See also: [Images](Drawing-API.md#6-images), [create_image](#134-create_image).
+See also: [Images](Drawing-API.md#6-images), [create_image](#134-create_image), [update_image](#150-update_image).
+
+### 150. update_image
+
+```c
+int (*update_image)(uint64_t image_id, const uint8_t* pixels, uint32_t width, uint32_t height,
+                    uint32_t stride, uint32_t byte_count);
+```
+
+C++ wrapper: crimson::ResidentImage::Update and crimson::Client::UpdateImage.
+
+Purpose: Updates the premultiplied BGRA8 pixels of an existing resident image in place without allocating a new atlas slot. The host overwrites the existing atlas region and uploads only the dirty rectangle on frames where the image changed.
+
+Parameters: image_id from create_image; pixels, width, height, stride and byte_count with the same rules as create_image, where width and height must match the dimensions given at creation.
+
+Returns: 1 on success, or 0 if the identity is unknown, dimensions do not match, pointers or byte bounds are invalid, or the host lacks the slot.
+
+<!-- sdk-tabs:start -->
+#### Latest C++ SDK (Recommended)
+
+```cpp
+// Update a 640x360 resident image in place when a new frame is ready.
+const uint32_t stride = 640u * 4u;
+if (!previewImage.Update(framePixels.data(), 640u, 360u, stride, stride * 360u)) {
+    // Handle failure or re-create the resident image if dimensions changed.
+}
+```
+
+#### Legacy 1.1.0 C++ SDK
+
+```cpp
+// Legacy 1.1.0 callers check the slot directly on the API v1 table.
+const uint32_t stride = 640u * 4u;
+if (CRIMSON_API_HAS(*api, update_image)) {
+    api->update_image(imageId, framePixels.data(), 640u, 360u, stride, stride * 360u);
+}
+```
+
+#### C API
+
+```c
+static int UpdatePreview(const CrimsonModMenuApiV1* api, uint64_t image_id,
+                         const uint8_t* pixels, uint32_t width, uint32_t height) {
+    uint32_t stride = width * 4u;
+    if (!api || !image_id || !CRIMSON_API_HAS(*api, update_image)) return 0;
+    return api->update_image(image_id, pixels, width, height, stride, stride * height);
+}
+```
+<!-- sdk-tabs:end -->
+
+See also: [Images](Drawing-API.md#6-images), [create_image](#134-create_image), [destroy_image](#135-destroy_image).
 
 ## 7. Charts
 

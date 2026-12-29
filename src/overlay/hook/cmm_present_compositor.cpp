@@ -1434,6 +1434,15 @@ bool PresentBackend::SubmitD3D12(const PresentTarget& present,
         return false;
     }
 
+    // 无绘制实例、无需清屏且未请求游戏帧拷贝时，直接跳过 GPU 提交（避免 HDR PQ 下对代理交换链后台缓冲做无意义的拷贝与回写）
+    // Skip GPU submission when there are no draw instances, no clear request, and no game-frame copy demand (avoids pointless HDR PQ back-buffer copy/composite on proxy swap chains)
+    if (!isPreFg && !clearTarget && nativeBatch.Instances().empty() &&
+        !m_copyGameFrame && !nativeBatch.GameFrameRequested()) {
+        ++m_audit.frames;
+        ++m_audit.emptyFrames;
+        return true;
+    }
+
     bool queueChanged = false;
     const auto slot = AvailableSlot(activeQueue, queueChanged);
     if (slot == kFrameSlots) return false;
