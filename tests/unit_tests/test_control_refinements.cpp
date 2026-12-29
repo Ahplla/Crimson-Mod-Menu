@@ -538,6 +538,58 @@ int TestControlRefinements() {
         std::printf("[PASS] ButtonPlateAndHoverStateRendering\n");
     }
 
+    // Exercise the list through registration and compare recorded draws without a game window.
+    {
+        model.inDetail = false;
+        model.openAnimStartTick = 1000;
+        ctx.mouseX = ctx.mouseY = 0;
+        const auto credits = [&](const char* version, const char* author) {
+            registry.UnregisterMod(registration.mod_id);
+            registration.mod_version = version;
+            registration.mod_author = author;
+            if (!registry.RegisterMod(&registration)) return false;
+            model.Rebuild("eng");
+            ControlRefinementTestAccess::Layout(controller, vp);
+            if (model.rows.size() != 1 || model.rows.front().kind != RowKind::ModHeader) return false;
+            ctx.frameTick = 1000;
+            if (!draw(0, low)) return false;
+            ctx.frameTick = 4000;
+            return draw(0, high);
+        };
+        CONTROL_CHECK(credits("3.2", "Alice") && sameRecords(low, high));
+        const auto divider = [](std::vector<Instance> frame) {
+            std::erase_if(frame, [](const Instance& i) { return i.bounds[0] < 858 || i.bounds[2] > 873; });
+            return frame;
+        };
+        const auto fixed = divider(low);
+        CONTROL_CHECK(!fixed.empty());
+        CONTROL_CHECK(credits("2.2.0-rc2", "Alice, Bob, Charlie, Dana, Eloise, François, Gabriel"));
+        CONTROL_CHECK(!sameRecords(low, high));
+        CONTROL_CHECK(sameRecords(fixed, divider(low)));
+        const auto stationary = [](std::vector<Instance> frame) {
+            std::erase_if(frame, [](const Instance& i) { return i.clip[0] >= 873 && i.clip[2] <= 1034; });
+            return frame;
+        };
+        CONTROL_CHECK(stationary(low).size() < low.size() && sameRecords(stationary(low), stationary(high)));
+        const auto& header = model.rows.front();
+        const float overflow = ctx.theme->MeasureTextWidth(header.modAuthor, ctx.theme->FormatValueLeft()) - 161;
+        CONTROL_CHECK(overflow > 45);
+        const auto end = 2500 + static_cast<ULONGLONG>(std::ceil(overflow * 1000.0 / 30.0));
+        std::vector<Instance> tail;
+        ctx.frameTick = 2500;
+        CONTROL_CHECK(draw(0, high) && sameRecords(low, high));
+        ctx.frameTick = end;
+        CONTROL_CHECK(draw(0, tail) && !sameRecords(low, tail));
+        ctx.frameTick = end + 1499;
+        CONTROL_CHECK(draw(0, high) && sameRecords(tail, high));
+        ctx.frameTick = end + 1500;
+        CONTROL_CHECK(draw(0, high) && sameRecords(low, high));
+        CONTROL_CHECK(credits("1.0.0", "") && sameRecords(low, high) && divider(low).empty());
+        CONTROL_CHECK(credits("", "Alice") && sameRecords(low, high) && divider(low).empty());
+        CONTROL_CHECK(credits("", "") && sameRecords(low, high) && divider(low).empty());
+        std::printf("[PASS] ModListCredits\n");
+    }
+
     input.Reset();
     std::printf("[PASS] TestControlRefinements\n");
     return 0;

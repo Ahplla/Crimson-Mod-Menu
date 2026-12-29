@@ -591,10 +591,13 @@ void UiModel::Rebuild(const std::string& langCode) {
             row.mod_index = mi;
             row.title_utf8 = displayName;
             row.desc_utf8 = mod.mod_description;
-            if (!mod.mod_version.empty()) row.subtitle_utf8 = "v" + mod.mod_version;
-            if (!mod.mod_author.empty()) {
-                if (!row.subtitle_utf8.empty()) row.subtitle_utf8 += "  |  ";
-                row.subtitle_utf8 += mod.mod_author;
+            if (!mod.mod_version.empty()) row.modVersion = L"v" + Utf8ToWide(mod.mod_version);
+            row.modAuthor = Utf8ToWide(mod.mod_author);
+            // Preserve the scroll phase across unrelated registry updates.
+            if (rows.size() < previousRows.size()) {
+                const auto& prev = previousRows[rows.size()];
+                if (prev.mod_id == row.mod_id && prev.modAuthor == row.modAuthor)
+                    row.modAuthorStartTick = prev.modAuthorStartTick;
             }
             row.mod_disabled = !mod.enabled;
             row.mod_restart_pending = ModRegistry::CanDisableMod(mod.mod_id) &&

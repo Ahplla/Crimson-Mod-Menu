@@ -75,6 +75,48 @@ std::wstring FitSingleLineText(const RenderContext& ctx, const std::wstring& tex
     return text.substr(0, low) + kSuffix;
 }
 
+// [GameCSS] templatecommon.css:1952 在固定区域内自动横向滚动，不显示滚动条。
+// [GameCSS] templatecommon.css:1952 scrolls overflowing text horizontally without a scrollbar.
+// Keep one shaped layout and move only its origin. Pause at both ends before wrapping.
+void DrawModCredits(const RenderContext& ctx, const DisplayRow& row, gfx::Brush* brush) {
+    const float left = row.controlBounds.left + 16.0f;
+    const float right = row.rightArrowBounds.left - 12.0f;
+    const float divider = row.controlBounds.left + 165.0f;
+    constexpr float gap = 8.0f;
+    const float top = row.bounds.top, bottom = row.bounds.bottom;
+    auto* format = ctx.theme->FormatValueLeft();
+    if (!row.modVersion.empty()) {
+        const float end = divider - gap;
+        const auto version = FitSingleLineText(ctx, row.modVersion, format, end - left);
+        const float width = ctx.theme->MeasureTextWidth(version, format, 4096.0f);
+        ctx.theme->DrawTextShadowed(ctx.dc, version, format, {end - width, top, end, bottom}, brush);
+        if (!row.modAuthor.empty())
+            ctx.theme->DrawTextShadowed(ctx.dc, L"|", ctx.theme->FormatValue(),
+                {divider - gap, top, divider + gap, bottom}, brush);
+    }
+    if (row.modAuthor.empty()) return;
+    const gfx::Rect box{divider + gap, top, right, bottom};
+    gfx::TextLayoutHolder layout(ctx.theme->AcquireTextLayout(row.modAuthor, format, box.Width(), box.Height()));
+    if (!layout) return;
+    const float width = layout->GetMetrics().widthIncludingTrailingWhitespace;
+    const float overflow = width - box.Width();
+    if (overflow <= 0) {
+        ctx.dc->DrawTextLayout({box.left, top}, layout.get(), brush, 1);
+        return;
+    }
+
+    // Native horizontal auto-scroll defaults, in logical pixels and seconds.
+    constexpr double speed = 30.0, pause = 1.5;
+    auto& start = row.modAuthorStartTick;
+    if (!start || start < ctx.model->openAnimStartTick || ctx.frameTick < start) start = ctx.frameTick;
+    const double elapsed = (ctx.frameTick - start) / 1000.0;
+    const double phase = std::fmod(elapsed, pause * 2 + overflow / speed);
+    const float offset = std::clamp(static_cast<float>((phase - pause) * speed), 0.0f, overflow);
+    ctx.dc->PushAxisAlignedClip(box);
+    ctx.dc->DrawTextLayout({box.left - offset, top}, layout.get(), brush, 1);
+    ctx.dc->PopAxisAlignedClip();
+}
+
 // 绘制左右箭头图标：禁用态用禁用色，聚焦/悬停用金色，否则用白色
 // Draws a left/right arrow icon: disabled color when disabled, gold when focused/hovered, white otherwise
 void DrawArrow(const RenderContext& ctx, SpriteId id, const gfx::Rect& r,
@@ -916,12 +958,8 @@ void RenderSettingRowCore(const RenderContext& ctx, std::size_t index, const Dis
     // Right-side control area (width: 400px)
     switch (row.kind) {
         case RowKind::ModHeader: {
-            // 副标题（版本 & 作者）先按右栏可用宽度收窄，超长名单补三个点，不会压到右侧箭头。
-            // The subtitle (version & authors) is narrowed to the right column's available width first, ending in a three-dot suffix instead of reaching the right arrow.
-            const gfx::Rect vr = gfx::MakeRect(row.controlBounds.left + 16.0f, row.bounds.top, row.rightArrowBounds.left - 12.0f, row.bounds.bottom);
-            const std::wstring sub = FitSingleLineText(ctx, Utf8ToWide(row.subtitle_utf8), ctx.theme->FormatValue(), vr.right - vr.left);
-            ctx.theme->DrawTextShadowed(ctx.dc, sub, ctx.theme->FormatValue(), vr,
-                focused ? ctx.theme->Gold() : (row.mod_disabled ? ctx.theme->Disabled() : ctx.theme->TextDim()));
+            DrawModCredits(ctx, row, focused ? ctx.theme->Gold() :
+                (row.mod_disabled ? ctx.theme->Disabled() : ctx.theme->TextDim()));
             // [GameCSS] cdcommon_font.css:43-45 & selection.css:23：标题后沿用状态徽章的无框语义文字与带黑边圆点，标出禁用与待重启。
             // [GameCSS] cdcommon_font.css:43-45 & selection.css:23: after the title, reuse the status badge's boxless text and black-rimmed dot for disabled and restart-pending states.
             float badgeX = 0;
@@ -1778,8 +1816,10 @@ void RenderDetailsPanel(const RenderContext& ctx) {
                                     gfx::MakeRect(descLeft, curY, descLeft + Layout::kDescWidth, curY + 56.0f),
                                     ctx.theme->Yellow());
         curY += 38.0f;
-        if (!row.subtitle_utf8.empty()) {
-            const std::wstring sub = Utf8ToWide(row.subtitle_utf8);
+        if (!row.modVersion.empty() || !row.modAuthor.empty()) {
+            std::wstring sub = row.modVersion;
+            if (!sub.empty() && !row.modAuthor.empty()) sub += L"  |  ";
+            sub += row.modAuthor;
             ctx.theme->DrawTextShadowed(ctx.dc, sub, ctx.theme->FormatSmall(),
                                         gfx::MakeRect(descLeft, curY, descLeft + Layout::kDescWidth, curY + 26.0f),
                                         ctx.theme->TextDim());

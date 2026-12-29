@@ -140,7 +140,9 @@ struct DisplayRow {
 
     std::string    title_utf8;
     std::string    desc_utf8;
-    std::string    subtitle_utf8;
+    std::wstring   modVersion;
+    std::wstring   modAuthor;
+    mutable ULONGLONG modAuthorStartTick = 0;
     RegisteredItem item;
     // 图标位图只在可见行首次绘制或目标重建后上传；不可变像素随行快照保留。
     // Upload icon bitmaps only on first visible draw or target recreation; immutable pixels stay alive with the row snapshot.

@@ -2969,6 +2969,7 @@ void UiController::ComputeLayout(const ViewportMetrics& vp, InputDevice dev, con
         if (full.bottom < listTop || full.top > listBottom) {
             // 视口外的行直接剔除（包围盒置空，渲染时跳过）
             // Rows outside the viewport are culled (bounds zeroed, skipped when rendering)
+            row.modAuthorStartTick = 0;
             row.bounds = {0, 0, 0, 0};
             row.controlBounds = {0, 0, 0, 0};
             row.leftArrowBounds = {0, 0, 0, 0};
