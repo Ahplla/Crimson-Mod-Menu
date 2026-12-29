@@ -1,6 +1,7 @@
 // 文件用途：TextLayout 排版单元测试 —— 度量、换行、对齐、行度量、命中测试与字体回退
 // File purpose: unit tests for TextLayout — metrics, wrapping, alignment, line metrics, hit testing and font fallback
 #include "rendering/cmm_text_layout.h"
+#include "rendering/cmm_gpu_draw.h"
 
 #include <windows.h>
 
@@ -288,6 +289,155 @@ int TestTextLayout() {
             }
             CMM_EXPECT(sawSecond);
         }
+    }
+
+    // 排版缓存命中、未命中与复用一致性测试
+    // Layout cache hit, miss and result parity test
+    {
+        TextLayout::ClearCache();
+        TextLayout first;
+        TextLayout second;
+        TextStyle style;
+        style.size = 20.0f;
+        CMM_EXPECT(first.Build(stack, L"Cached Layout Sample", style, 300.0f, 0.0f));
+        const auto afterFirst = TextLayout::GetCacheStats();
+        CMM_EXPECT(afterFirst.misses == 1);
+        CMM_EXPECT(afterFirst.hits == 0);
+        CMM_EXPECT(afterFirst.entries == 1);
+        CMM_EXPECT(second.Build(stack, L"Cached Layout Sample", style, 300.0f, 0.0f));
+        const auto afterSecond = TextLayout::GetCacheStats();
+        CMM_EXPECT(afterSecond.hits == 1);
+        CMM_EXPECT(afterSecond.misses == 1);
+        CMM_EXPECT(first.Lines().size() == second.Lines().size());
+        CMM_EXPECT(std::fabs(first.Metrics().width - second.Metrics().width) < 1e-4f);
+    }
+
+    // 标签化增量提交缓存：相同命令序列直接复用实例与裁剪切片，内容变更时重新录制
+    // Tagged incremental submission cache: identical command batches reuse instance and clip slices, and re-record on change
+    {
+        cmm::rendering::GpuDrawBatch batch;
+        CrimsonDrawCommand cmds[3]{};
+        cmds[0].kind = CRIMSON_DRAW_STATE_CLIP_ELLIPSE;
+        cmds[0].left = 10.0f;
+        cmds[0].top = 10.0f;
+        cmds[0].right = 300.0f;
+        cmds[0].bottom = 200.0f;
+        cmds[1].kind = CRIMSON_DRAW_TEXT_UTF8;
+        cmds[1].left = 20.0f;
+        cmds[1].top = 20.0f;
+        cmds[1].right = 280.0f;
+        cmds[1].bottom = 80.0f;
+        cmds[1].utf8 = "Incremental Tagged Text";
+        cmds[2].kind = CRIMSON_DRAW_STATE_POP;
+
+        batch.Begin(latin.get());
+        batch.SetSubmissionTag("test_mod", "test_layer");
+        CMM_EXPECT(batch.AppendSubmission(cmds, 3));
+        batch.ClearSubmissionTag();
+        const auto firstInstances = batch.Instances();
+        const auto firstClips = batch.ClipDescriptors();
+        CMM_EXPECT(!firstInstances.empty());
+        CMM_EXPECT(firstClips.size() == 1);
+        CMM_EXPECT(batch.GetSubmissionCacheStats().misses == 1);
+        CMM_EXPECT(batch.GetSubmissionCacheStats().hits == 0);
+
+        batch.Begin(latin.get());
+        batch.SetSubmissionTag("test_mod", "test_layer");
+        CMM_EXPECT(batch.AppendSubmission(cmds, 3));
+        batch.ClearSubmissionTag();
+        CMM_EXPECT(batch.GetSubmissionCacheStats().hits == 1);
+        CMM_EXPECT(batch.Instances().size() == firstInstances.size());
+        CMM_EXPECT(batch.ClipDescriptors().size() == firstClips.size());
+        CMM_EXPECT(std::memcmp(batch.Instances().data(), firstInstances.data(),
+                               firstInstances.size() * sizeof(cmm::rendering::GpuDrawBatch::Instance)) == 0);
+
+        // 修改文本内容后应触发未命中并更新实例
+        // Changing text content must miss the cache and emit updated instances
+        cmds[1].utf8 = "Incremental Tagged Text Updated";
+        batch.Begin(latin.get());
+        batch.SetSubmissionTag("test_mod", "test_layer");
+        CMM_EXPECT(batch.AppendSubmission(cmds, 3));
+        batch.ClearSubmissionTag();
+        CMM_EXPECT(batch.GetSubmissionCacheStats().misses == 2);
+        CMM_EXPECT(batch.Instances().size() > firstInstances.size());
+
+        // 增量删减修测试：修改、新增与删除局部命令，并与同图集状态的无缓存批次逐字节一致
+        // Incremental add, delete and modify test: verify byte-exact parity against an uncached batch with matching atlas state
+        auto verifyParity = [&](const std::vector<CrimsonDrawCommand>& seq) -> bool {
+            cmm::rendering::GpuDrawBatch ref;
+            ref.Begin(latin.get());
+            if (!ref.AppendSubmission(cmds, 3)) return false;
+            ref.Begin(latin.get());
+            if (!ref.AppendSubmission(seq.data(), static_cast<std::uint32_t>(seq.size()))) return false;
+            if (batch.Instances().size() != ref.Instances().size()) return false;
+            for (std::size_t idx = 0; idx < ref.Instances().size(); ++idx) {
+                const auto& a = batch.Instances()[idx];
+                const auto& b = ref.Instances()[idx];
+                if (std::memcmp(a.bounds, b.bounds, sizeof(a.bounds)) != 0 ||
+                    std::memcmp(a.color, b.color, sizeof(a.color)) != 0 ||
+                    std::memcmp(a.clip, b.clip, sizeof(a.clip)) != 0 ||
+                    a.params[0] != b.params[0] || a.params[3] != b.params[3]) {
+                    return false;
+                }
+            }
+            return true;
+        };
+
+        CrimsonDrawCommand r1{};
+        r1.kind = CRIMSON_DRAW_FILL_RECT;
+        r1.left = 0.0f; r1.top = 0.0f; r1.right = 100.0f; r1.bottom = 40.0f;
+        r1.color = {255, 0, 0, 255};
+        CrimsonDrawCommand t1{};
+        t1.kind = CRIMSON_DRAW_TEXT_UTF8;
+        t1.left = 10.0f; t1.top = 50.0f; t1.right = 200.0f; t1.bottom = 90.0f;
+        t1.utf8 = "Delta Alpha";
+        CrimsonDrawCommand r2{};
+        r2.kind = CRIMSON_DRAW_FILL_RECT;
+        r2.left = 0.0f; r2.top = 100.0f; r2.right = 120.0f; r2.bottom = 140.0f;
+        r2.color = {0, 255, 0, 255};
+        CrimsonDrawCommand t2{};
+        t2.kind = CRIMSON_DRAW_TEXT_UTF8;
+        t2.left = 10.0f; t2.top = 150.0f; t2.right = 200.0f; t2.bottom = 190.0f;
+        t2.utf8 = "Delta Omega";
+
+        std::vector<CrimsonDrawCommand> seq = {r1, t1, r2, t2};
+        batch.Begin(latin.get());
+        batch.SetSubmissionTag("delta_mod", "delta_layer");
+        CMM_EXPECT(batch.AppendSubmission(seq.data(), static_cast<std::uint32_t>(seq.size())));
+        batch.ClearSubmissionTag();
+        CMM_EXPECT(verifyParity(seq));
+
+        // 修：修改中间一条文本，前后缀应直接复用
+        // Modify: change one middle text command while reusing prefix and suffix
+        seq[1].utf8 = "Delta Beta";
+        batch.Begin(latin.get());
+        batch.SetSubmissionTag("delta_mod", "delta_layer");
+        CMM_EXPECT(batch.AppendSubmission(seq.data(), static_cast<std::uint32_t>(seq.size())));
+        batch.ClearSubmissionTag();
+        CMM_EXPECT(batch.GetSubmissionCacheStats().deltaHits == 1);
+        CMM_EXPECT(verifyParity(seq));
+
+        // 增：在中间插入一条矩形命令
+        // Add: insert a rectangle command in the middle
+        CrimsonDrawCommand rMid = r1;
+        rMid.color = {0, 0, 255, 255};
+        seq.insert(seq.begin() + 2, rMid);
+        batch.Begin(latin.get());
+        batch.SetSubmissionTag("delta_mod", "delta_layer");
+        CMM_EXPECT(batch.AppendSubmission(seq.data(), static_cast<std::uint32_t>(seq.size())));
+        batch.ClearSubmissionTag();
+        CMM_EXPECT(batch.GetSubmissionCacheStats().deltaHits == 2);
+        CMM_EXPECT(verifyParity(seq));
+
+        // 删：删除中间两条命令
+        // Delete: remove two commands from the middle
+        seq.erase(seq.begin() + 1, seq.begin() + 3);
+        batch.Begin(latin.get());
+        batch.SetSubmissionTag("delta_mod", "delta_layer");
+        CMM_EXPECT(batch.AppendSubmission(seq.data(), static_cast<std::uint32_t>(seq.size())));
+        batch.ClearSubmissionTag();
+        CMM_EXPECT(batch.GetSubmissionCacheStats().deltaHits == 3);
+        CMM_EXPECT(verifyParity(seq));
     }
 
     std::printf("[PASS] Text layout metrics, wrapping, alignment and hit testing\n");

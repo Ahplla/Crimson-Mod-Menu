@@ -3276,11 +3276,14 @@ void RenderMouseClickEffect(const RenderContext& ctx) {
     const auto previousAntialias = ctx.dc->GetAntialiasMode();
     brush->SetOpacity(frame.opacity);
     ctx.dc->SetAntialiasMode(false);
-    // [GameCSS] gamecommon.css:78 .reference-size：沿用光标的视口变换，客户区点击位置只转换一次。
-    // [GameCSS] gamecommon.css:78 .reference-size: reuse the cursor viewport transform and convert the client press position once.
+    // [GameCSS] gamecommon.css:78 .reference-size：沿用光标的视口变换，客户区点击位置只转换一次；
+    // 绘制目标的椭圆描边宽度按设备像素解释，需乘以视口缩放比例以匹配缩放后的半径。
+    // [GameCSS] gamecommon.css:78 .reference-size: reuse the cursor viewport transform and convert the client press position once;
+    // the drawing target interprets ellipse stroke width in device pixels, so scale it by viewport.scale to match the scaled radius.
     const auto center = gfx::MakePoint(ctx.viewport.ScreenToVirtualX(ctx.clickEffect->clientX) + frame.centerOffset,
                                     ctx.viewport.ScreenToVirtualY(ctx.clickEffect->clientY) + frame.centerOffset);
-    ctx.dc->DrawEllipse(gfx::MakeEllipse(center, frame.radius, frame.radius), brush, frame.strokeWidth);
+    const float strokeScale = ctx.viewport.scale > 0.0f ? ctx.viewport.scale : 1.0f;
+    ctx.dc->DrawEllipse(gfx::MakeEllipse(center, frame.radius, frame.radius), brush, frame.strokeWidth * strokeScale);
     brush->SetOpacity(previousOpacity);
     ctx.dc->SetAntialiasMode(previousAntialias);
 }

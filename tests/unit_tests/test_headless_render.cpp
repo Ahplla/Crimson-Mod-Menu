@@ -9,6 +9,7 @@
 
 #include "crimson_mod_menu.hpp"
 #include "bridge/cmm_i18n.h"
+#include "core/cmm_config.h"
 #include "mod_discovery/cmm_registry.h"
 #include "overlay/cmm_font_loader.h"
 #include "overlay/cmm_overlay_assets.h"
@@ -1772,6 +1773,139 @@ int TestHeadlessRenderSettingsPage() {
     return 0;
 }
 
+// 自动保存触发需要重启的 Toast 通知无头渲染回归与 PNG 导出。
+// Headless render regression and PNG dump for the restart-required Toast triggered by auto-save.
+int TestHeadlessRenderAutoSaveToast() {
+    using namespace cmm;
+    if (FAILED(CoInitializeEx(nullptr, COINIT_MULTITHREADED))) {
+        // 重复初始化返回 RPC_E_CHANGED_MODE，COM 已经可用。
+        // A repeated initialisation returns RPC_E_CHANGED_MODE and COM is already available.
+    }
+    struct ComScope {
+        ~ComScope() { CoUninitialize(); }
+    } comScope;
+
+    constexpr unsigned kWidth = 1920;
+    constexpr unsigned kHeight = 1080;
+    const bool oldAutoSave = HostConfigStore::Instance().GetSnapshot().auto_save;
+    const bool oldToastsEnabled = HostConfigStore::Instance().GetSnapshot().toasts_enabled;
+    HostConfigStore::Instance().UpdateAutoSave(true);
+    HostConfigStore::Instance().UpdateToastsEnabled(true);
+
+    FontLoader::Instance().Initialize(GetModuleHandleW(nullptr));
+    HEADLESS_EXPECT(WaitForFonts());
+    auto& registry = ModRegistry::Instance();
+    registry.Clear();
+
+    struct AutoSaveToastState {
+        CrimsonModSettingItem item = crimson::RequiresRestart(
+            crimson::Toggle("Toast.Restart", "Need restart setting", false));
+        CrimsonModSection section{"general", "General", &item, 1};
+    } toastState;
+    CrimsonModRegistration registration{};
+    registration.abi_version = CRIMSON_MOD_SETTINGS_ABI_VERSION;
+    registration.struct_size = sizeof(registration);
+    registration.mod_id = kReferenceModId;
+    registration.fallback_name = "Reference page";
+    registration.user_data = &toastState;
+    registration.get_tabs = ReferenceTabs;
+    registration.get_tab_content = [](const char*, const char*, CrimsonModTabContent* out, void* user) -> int {
+        auto& state = *static_cast<AutoSaveToastState*>(user);
+        out->sections = &state.section;
+        out->section_count = 1;
+        return 1;
+    };
+    registration.on_save_config = [](const CrimsonModConfigEntry*, uint32_t, void*) {};
+    HEADLESS_EXPECT(registry.RegisterMod(&registration));
+
+    auto& renderer = OverlayRenderer::Instance();
+    HEADLESS_EXPECT(renderer.Initialize(GetModuleHandleW(nullptr)));
+    const std::string oldLanguage = I18nManager::Instance().GetActiveLanguage();
+    const std::string language = "eng";
+    I18nManager::Instance().SetActiveLanguage(language);
+    GfxRecord record;
+    record.Attach(kWidth, kHeight);
+    auto& surface = record.surface;
+    renderer.NotifyOpened();
+    renderer.ReturnToModList();
+    OverlayInput::Instance().Reset();
+
+    const auto renderFrames = [&](int frames, unsigned sleepMs) {
+        for (int i = 0; i < frames; ++i) {
+            record.Begin();
+            surface.Clear({0.0f, 0.0f, 0.0f, 0.0f});
+            if (!renderer.RenderFrame(&surface, static_cast<float>(kWidth), static_cast<float>(kHeight), language))
+                return false;
+            if (!record.batch.AcceptedAll()) return false;
+            if (sleepMs) Sleep(sleepMs);
+        }
+        return true;
+    };
+
+    HEADLESS_EXPECT(renderFrames(3, 8));
+    registry.EnsureModTabsLoaded(0, language);
+    registry.EnsureTabContentLoaded(0, 0, language);
+    auto& model = renderer.Controller().TestModel();
+    model.inDetail = true;
+    model.radialSelection = false;
+    model.hostControlsPage = false;
+    model.activeModIndex = 0;
+    model.activeModId = kReferenceModId;
+    model.activeTabIndex = 0;
+    model.selectedRowIndex = 0;
+    model.scrollOffset = 0.0f;
+    model.targetScrollOffset = 0.0f;
+    model.fadeProgress = 1.0f;
+    HEADLESS_EXPECT(renderFrames(40, 16));
+
+    // 修改开关并按自动保存模式保存，确认不弹模态框而是产生 Toast。
+    // Toggle an item and save in auto-save mode; verify no modal dialog opens and a Toast is queued.
+    registry.ClearToasts();
+    HEADLESS_EXPECT(registry.ApplySettingChange(
+        kReferenceModId, "general", "Toast.Restart", OwnedSettingValue::FromC(crimson::Value(true))));
+    HEADLESS_EXPECT(registry.SaveMod(0, nullptr, true));
+    HEADLESS_EXPECT(!registry.GetActiveDialog());
+    HEADLESS_EXPECT(registry.HasToastWork());
+
+    // 首帧调用先启动 Toast 计时器，随后推进 300ms 使淡入达到完全不透明再叠加渲染。
+    // Call RenderToasts once to start the toast clock, then advance 300 ms so fade-in reaches full opacity.
+    const uint64_t toastStartMs = GetTickCount64();
+    record.Begin();
+    surface.Clear({0.0f, 0.0f, 0.0f, 0.0f});
+    renderer.Controller().RenderToasts(&surface, static_cast<float>(kWidth), static_cast<float>(kHeight), language,
+                                        toastStartMs);
+
+    record.Begin();
+    surface.Clear({0.0f, 0.0f, 0.0f, 0.0f});
+    HEADLESS_EXPECT(renderer.RenderFrame(&surface, static_cast<float>(kWidth), static_cast<float>(kHeight), language));
+    renderer.Controller().RenderToasts(&surface, static_cast<float>(kWidth), static_cast<float>(kHeight), language,
+                                        toastStartMs + 300ULL);
+    HEADLESS_EXPECT(record.batch.AcceptedAll());
+
+    HeadlessTarget target;
+    target.Resize(kWidth, kHeight);
+    target.Clear(0, 0, 0, 0);
+    HEADLESS_EXPECT(target.Draw(record.batch));
+    HEADLESS_EXPECT(target.SkippedInstances() == 0);
+
+    if (const auto* directory = std::getenv("CMM_HEADLESS_DUMP_DIR")) {
+        std::error_code ec;
+        std::filesystem::create_directories(directory, ec);
+        const auto path = std::filesystem::path(directory) / L"autosave_restart_toast.png";
+        HEADLESS_EXPECT(cmm::test::WritePng(path.string().c_str(), target.Pixels().data(), kWidth, kHeight));
+        std::printf("Headless dump: autosave restart toast written to %s\n", path.string().c_str());
+    }
+
+    registry.ClearToasts();
+    I18nManager::Instance().SetActiveLanguage(oldLanguage);
+    HostConfigStore::Instance().UpdateAutoSave(oldAutoSave);
+    HostConfigStore::Instance().UpdateToastsEnabled(oldToastsEnabled);
+    renderer.Release();
+    OverlayAssets::Instance().ReleaseResources();
+    std::printf("[PASS] HeadlessRenderAutoSaveToast\n");
+    return 0;
+}
+
 // 汇总入口：测试主程序调用一次即可覆盖全部断言。
 // The aggregate entry point: one call from the test main program covers every assertion.
 int TestHeadlessRender() {
@@ -1788,6 +1922,7 @@ int TestHeadlessRender() {
     if (TestHeadlessRenderTriangles() != 0) return 1;
     if (TestHeadlessRenderLayers() != 0) return 1;
     if (TestHeadlessRenderSettingsPage() != 0) return 1;
+    if (TestHeadlessRenderAutoSaveToast() != 0) return 1;
     return 0;
 }
 

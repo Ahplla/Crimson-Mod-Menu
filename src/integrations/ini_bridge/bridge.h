@@ -72,6 +72,12 @@ struct BridgeMod {
     // 是否读取 ini 注释作为帮助（内嵌元数据默认关闭，侧卡默认开启）
     // Whether ini comments are read as help (embedded metadata defaults off, sidecar defaults on)
     bool useComments = true;
+    // 是否存在显式元数据（;@mod、.inimeta 侧卡或内嵌元数据）
+    // Whether explicit metadata exists (;@mod, .inimeta sidecar, or embedded metadata)
+    bool hasExplicitMeta = false;
+    // 是否被判定为疑似残留 INI（未关联到已加载 ASI/DLL 或活跃配置链）
+    // Whether detected as a suspected orphaned INI (no linked loaded ASI/DLL or active config chain)
+    bool orphaned = false;
     // 纯文本值开关：打开后所有控件强制渲染为原始文本输入框（会话内状态）
     // Plain-text-values switch: when on, every control renders as a raw text input (session state)
     bool plainText = false;

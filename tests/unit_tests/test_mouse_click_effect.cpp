@@ -181,13 +181,22 @@ int TestNativeMouseClickEffect() {
                 record.Instances().front().bounds[1] == ring.bounds[1] &&
                 record.Instances().front().color[3] == ring.color[3]);
 
-    // 客户区和渲染分辨率不同时，点击必须经过与光标相同的一次坐标转换。
-    // When client and render resolutions differ, clicks must use the same single coordinate conversion as the cursor.
+    // 客户区和渲染分辨率不同时，点击必须经过与光标相同的一次坐标转换，且描边宽度同步按视口缩放。
+    // When client and render resolutions differ, clicks must use the same single coordinate conversion as the cursor,
+    // and the stroke width must scale with the viewport as well.
     ctx.viewport = ComputeViewportMetrics(3840, 2160, 1920, 1080);
     CLICK_CHECK(render(1000));
     CLICK_CHECK(record.Instances().size() == 1);
+    CLICK_CHECK(std::abs(record.Instances().front().params[1] - effect.Sample(1000).strokeWidth * ctx.viewport.scale) < .0001f);
     CLICK_CHECK(ringCovers(record.Instances().front(), 152.0f, 136.0f));
     CLICK_CHECK(!ringCovers(record.Instances().front(), 76.0f, 68.0f));
+
+    // 低分辨率（720p）下描边宽度同样按视口比例缩小，避免显得过粗。
+    // At lower resolutions (720p) the stroke width scales down with the viewport so it never looks overly thick.
+    ctx.viewport = ComputeViewportMetrics(1280, 720, 1280, 720);
+    CLICK_CHECK(render(1000));
+    CLICK_CHECK(record.Instances().size() == 1);
+    CLICK_CHECK(std::abs(record.Instances().front().params[1] - effect.Sample(1000).strokeWidth * ctx.viewport.scale) < .0001f);
     input.Reset();
     std::printf("[PASS] TestNativeMouseClickEffect\n");
     return 0;

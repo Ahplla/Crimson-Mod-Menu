@@ -2287,7 +2287,35 @@ void ModRegistry::QueueRestartNoticeLocked(const RegisteredMod& mod, std::shared
     EnqueueDialogLocked(std::move(notice));
 }
 
+static void ShowRestartToast(const std::string& mod_id, const std::string& display_name) {
+    const std::string title = I18nManager::Instance().GetText("cmm_restart_title", "Restart Required");
+    const std::string body = (display_name.empty() ? mod_id : display_name) + " " +
+        I18nManager::Instance().GetText("cmm_restart_saved",
+            "Settings saved. Some changes will take effect after restarting the game.");
+    CrimsonToast toast{};
+    toast.struct_size = sizeof(toast);
+    toast.style = CRIMSON_TOAST_EVENT;
+    toast.title = title.c_str();
+    toast.message = body.c_str();
+    toast.duration_ms = 3000;
+    toast.fade_in_ms = 250;
+    toast.fade_out_ms = 500;
+    ModRegistry::Instance().ShowToast(mod_id, &toast);
+}
+
 void ModRegistry::NotifyHostRendererSaved() {
+    if (HostConfigStore::Instance().GetSnapshot().auto_save) {
+        std::string displayName;
+        {
+            std::lock_guard lock(m_mutex);
+            for (const auto& mod : m_mods) if (mod.mod_id == kHostModId) {
+                displayName = mod.mod_name.empty() ? mod.fallback_name : mod.mod_name;
+                break;
+            }
+        }
+        ShowRestartToast(kHostModId, displayName);
+        return;
+    }
     auto notice = MakeRestartNotice(kHostModId);
     std::lock_guard lock(m_mutex);
     for (const auto& mod : m_mods) if (mod.mod_id == kHostModId) {
@@ -2299,7 +2327,7 @@ void ModRegistry::NotifyHostRendererSaved() {
 
 // 保存 Mod：导出已加载普通页签的可保存条目，模组负责合并完整配置。
 // Save the mod: export eligible values from loaded ordinary tabs; the mod merges its complete configuration.
-bool ModRegistry::SaveMod(std::size_t mod_index, const char* expected_mod) {
+bool ModRegistry::SaveMod(std::size_t mod_index, const char* expected_mod, bool auto_save) {
     std::string mod_id;
     CrimsonModSaveConfigFn save_cfg_fn = nullptr;
     void* user_data = nullptr;
@@ -2442,7 +2470,9 @@ bool ModRegistry::SaveMod(std::size_t mod_index, const char* expected_mod) {
         completed = InvokeModCallback(mod_id, "on_save_config", SafeInvokeSaveConfig, save_cfg_fn,
             c_entries.empty() ? nullptr : c_entries.data(), static_cast<std::uint32_t>(c_entries.size()), user_data);
     }
-    auto notice = completed && requires_restart ? MakeRestartNotice(mod_id) : nullptr;
+    auto notice = completed && requires_restart && !auto_save ? MakeRestartNotice(mod_id) : nullptr;
+    std::string restartToastName;
+    bool showRestartToast = false;
     {
         std::lock_guard<std::mutex> lock(m_mutex);
         for (auto& mod : m_mods) if (mod.registration_id == registration_id) {
@@ -2460,11 +2490,16 @@ bool ModRegistry::SaveMod(std::size_t mod_index, const char* expected_mod) {
                     else baseline->second.baseline = entry.val;
                 }
                 if (notice) QueueRestartNoticeLocked(mod, std::move(notice));
+                else if (requires_restart && auto_save) {
+                    showRestartToast = true;
+                    restartToastName = mod.mod_name.empty() ? mod.fallback_name : mod.mod_name;
+                }
             }
             ++m_revision;
             break;
         }
     }
+    if (showRestartToast) ShowRestartToast(mod_id, restartToastName);
     return completed;
 }
 
@@ -3387,6 +3422,7 @@ void ModRegistry::RenderOverlayLayers(const CrimsonOverlayRenderContext& ctx, vo
         // 旧图形槽位始终保持空指针；宿主仅在内部作用域借出当前 GPU 绘制目标。
         // The legacy graphics field stays null; the host borrows the current GPU drawing target only inside this internal scope.
         cmm::api::DrawScope drawScope(drawingTarget ? drawingTarget : ctx.d2d1_render_target);
+        cmm::api::SubmissionTagScope tagScope(l.mod_id.c_str(), l.layer_id.c_str());
         InvokeModCallback(l.mod_id, "overlay.on_render", SafeInvokeOverlayRender, l.render_fn, l.layer_id.c_str(), &frame, l.user_data);
         if (measure) {
             LARGE_INTEGER finished{};

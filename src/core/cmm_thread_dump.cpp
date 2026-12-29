@@ -740,12 +740,24 @@ DWORD SaveDumpOutOfProcess(const std::wstring& path, const std::wstring& temp, c
     std::wstring cmdLine = dumperCommandPrefix +
                            std::to_wstring(static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(mapping)));
 
+    const DWORD baseFlags = EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW | ABOVE_NORMAL_PRIORITY_CLASS;
     PROCESS_INFORMATION pi{};
-    const BOOL created = CreateProcessW(
+    // 优先脱离父进程作业对象，防止宿主崩溃或退出时系统连带终止转储子进程
+    // Prefer breaking away from the parent's job object so the system does not terminate the dumper when the host crashes or exits
+    BOOL created = CreateProcessW(
         dumperApplication.c_str(), cmdLine.data(), nullptr, nullptr, TRUE,
-        EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW | ABOVE_NORMAL_PRIORITY_CLASS,
+        baseFlags | CREATE_BREAKAWAY_FROM_JOB,
         nullptr, nullptr, &si.StartupInfo, &pi);
-    const DWORD createErr = created ? ERROR_SUCCESS : GetLastError();
+    DWORD createErr = created ? ERROR_SUCCESS : GetLastError();
+    if (!created && createErr == ERROR_ACCESS_DENIED) {
+        // 作业对象不允许脱离时退回默认创建标志，避免 CreateProcessW 直接失败
+        // Fall back to the default creation flags when the job object disallows breakaway so CreateProcessW does not fail outright
+        created = CreateProcessW(
+            dumperApplication.c_str(), cmdLine.data(), nullptr, nullptr, TRUE,
+            baseFlags,
+            nullptr, nullptr, &si.StartupInfo, &pi);
+        createErr = created ? ERROR_SUCCESS : GetLastError();
+    }
     DeleteProcThreadAttributeList(attrList);
     CloseHandle(mapping);
     if (!created) return createErr;
@@ -772,7 +784,11 @@ DWORD SaveDump(const std::wstring& path, const std::wstring& temp, const char* n
     if (!dumperApplication.empty()) {
         bool launched = false;
         const DWORD err = SaveDumpOutOfProcess(path, temp, note, tid, fault, moveFlags, timeoutMs, &launched);
-        if (launched || !allowInProcessFallback) return err;
+        if (err == ERROR_SUCCESS || !allowInProcessFallback) return err;
+        // 独立转储进程被系统提前终止或失败时，对致命崩溃启用进程内兜底保存
+        // When the out-of-process dumper is terminated by the system or fails, fall back to in-process saving for fatal crashes
+        LogWarn("Out-of-process crash dumper failed (launched=%d win32_error=%lu); falling back to in-process dump",
+                launched ? 1 : 0, err);
     } else if (!dumperMissingLogged) {
         dumperMissingLogged = true;
         LogWarn("Out-of-process crash dumper launcher unavailable; non-fatal dumps skipped to avoid stutter");
@@ -958,7 +974,9 @@ void Submit(Kind kind, DWORD tid, EXCEPTION_POINTERS* ep) {
         SetEvent(req.ready);
         // 在有限时间内保留异常线程的栈，回调超时报告由后台线程异步完成。
         // Keep the faulting stack live for a bounded interval. A watchdog request is entirely asynchronous.
-        if (ep) WaitForSingleObject(req.done, kind == Unhandled ? 5000 : 1000);
+        // 未处理异常等待时间需覆盖独立转储超时与进程内兜底耗时，避免异常线程过早返回导致系统终止进程而打断转储
+        // The unhandled-exception wait must cover both the out-of-process dump timeout and any in-process fallback so the OS does not terminate the process mid-dump
+        if (ep) WaitForSingleObject(req.done, kind == Unhandled ? 20000 : 1000);
     }
     ReleaseSRWLockShared(&lifetime);
 }

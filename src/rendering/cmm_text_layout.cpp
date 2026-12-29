@@ -2,7 +2,11 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
+#include <list>
+#include <mutex>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 // 本文件：TextLayout 实现 —— 段落切分、逐字回退选字、HarfBuzz 整形、视觉顺序换行与命中测试
@@ -101,6 +105,144 @@ bool ShapeRun(NativeFont* font, const std::vector<Codepoint>& codepoints, std::s
     return true;
 }
 
+// 规范化浮点零值，避免 -0.0f 与 +0.0f 生成不同缓存键
+// Normalize float zero so -0.0f and +0.0f produce the same cache key
+std::uint32_t FloatBits(float v) noexcept {
+    if (v == 0.0f) return 0u;
+    std::uint32_t bits = 0;
+    std::memcpy(&bits, &v, sizeof(bits));
+    return bits;
+}
+
+std::uint64_t MixHash(std::uint64_t h, std::uint64_t v) noexcept {
+    h ^= v + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
+    return h;
+}
+
+struct LayoutCacheKey {
+    std::vector<std::uint64_t> fontIds;
+    std::wstring text;
+    std::uint32_t sizeBits = 0;
+    std::uint32_t lineHeightBits = 0;
+    std::uint32_t baselineBits = 0;
+    std::uint32_t maxWidthBits = 0;
+    std::uint32_t maxHeightBits = 0;
+    std::uint8_t align = 0;
+    std::uint8_t paragraph = 0;
+    std::uint8_t wrap = 0;
+    std::uint64_t hash = 0;
+
+    bool operator==(const LayoutCacheKey& o) const noexcept {
+        return hash == o.hash && sizeBits == o.sizeBits && lineHeightBits == o.lineHeightBits &&
+               baselineBits == o.baselineBits && maxWidthBits == o.maxWidthBits &&
+               maxHeightBits == o.maxHeightBits && align == o.align && paragraph == o.paragraph &&
+               wrap == o.wrap && fontIds == o.fontIds && text == o.text;
+    }
+};
+
+struct LayoutCacheKeyHash {
+    std::size_t operator()(const LayoutCacheKey& k) const noexcept {
+        return static_cast<std::size_t>(k.hash);
+    }
+};
+
+LayoutCacheKey MakeLayoutCacheKey(const FontStack& fonts, std::wstring_view text, const TextStyle& style,
+                                  float normMaxWidth, bool boundedHeight, float maxHeight) {
+    LayoutCacheKey k;
+    k.fontIds.reserve(fonts.Size());
+    std::uint64_t h = 0xcbf29ce484222325ull;
+    for (std::size_t i = 0; i < fonts.Size(); ++i) {
+        const NativeFont* f = fonts.Font(i);
+        const std::uint64_t id = f ? f->CacheId() : 0ull;
+        k.fontIds.push_back(id);
+        h = MixHash(h, id);
+    }
+    k.text.assign(text.begin(), text.end());
+    k.sizeBits = FloatBits(style.size);
+    k.lineHeightBits = FloatBits(style.lineHeight > 0.0f ? style.lineHeight : 0.0f);
+    k.baselineBits = FloatBits(style.baseline > 0.0f ? style.baseline : 0.0f);
+    k.maxWidthBits = FloatBits(normMaxWidth);
+    k.maxHeightBits = boundedHeight ? FloatBits(maxHeight) : 0u;
+    k.align = static_cast<std::uint8_t>(style.align);
+    k.paragraph = static_cast<std::uint8_t>(style.paragraph);
+    k.wrap = static_cast<std::uint8_t>(style.wrap);
+    h = MixHash(h, k.sizeBits);
+    h = MixHash(h, k.lineHeightBits);
+    h = MixHash(h, k.baselineBits);
+    h = MixHash(h, k.maxWidthBits);
+    h = MixHash(h, k.maxHeightBits);
+    h = MixHash(h, static_cast<std::uint64_t>(k.align) | (static_cast<std::uint64_t>(k.paragraph) << 8) |
+                       (static_cast<std::uint64_t>(k.wrap) << 16));
+    for (wchar_t ch : text) h = MixHash(h, static_cast<std::uint64_t>(ch));
+    k.hash = h;
+    return k;
+}
+
+class TextLayoutCache {
+public:
+    static constexpr std::size_t kMaxEntries = 2048;
+    static constexpr std::size_t kMaxTextLength = 1024;
+
+    static TextLayoutCache& Instance() {
+        static TextLayoutCache cache;
+        return cache;
+    }
+
+    std::shared_ptr<const CachedTextLayout> Find(const LayoutCacheKey& key) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const auto it = map_.find(key);
+        if (it == map_.end()) {
+            ++misses_;
+            return nullptr;
+        }
+        ++hits_;
+        lru_.splice(lru_.begin(), lru_, it->second.lruIt);
+        return it->second.value;
+    }
+
+    void Insert(LayoutCacheKey key, std::shared_ptr<const CachedTextLayout> value) {
+        if (!value) return;
+        std::lock_guard<std::mutex> lock(mutex_);
+        const auto it = map_.find(key);
+        if (it != map_.end()) {
+            it->second.value = std::move(value);
+            lru_.splice(lru_.begin(), lru_, it->second.lruIt);
+            return;
+        }
+        if (map_.size() >= kMaxEntries && !lru_.empty()) {
+            const auto& victim = lru_.back();
+            map_.erase(victim);
+            lru_.pop_back();
+        }
+        lru_.push_front(key);
+        map_.emplace(std::move(key), Entry{std::move(value), lru_.begin()});
+    }
+
+    TextLayout::CacheStats Stats() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return {hits_, misses_, map_.size()};
+    }
+
+    void Clear() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        map_.clear();
+        lru_.clear();
+        hits_ = 0;
+        misses_ = 0;
+    }
+
+private:
+    struct Entry {
+        std::shared_ptr<const CachedTextLayout> value;
+        std::list<LayoutCacheKey>::iterator lruIt;
+    };
+    mutable std::mutex mutex_;
+    std::list<LayoutCacheKey> lru_;
+    std::unordered_map<LayoutCacheKey, Entry, LayoutCacheKeyHash> map_;
+    std::uint64_t hits_ = 0;
+    std::uint64_t misses_ = 0;
+};
+
 } // namespace
 
 void FontStack::Clear() {
@@ -129,9 +271,26 @@ bool FontStack::Resolve(std::uint32_t codepoint, unsigned& fontIndex, std::uint3
     return false;
 }
 
+const std::vector<LayoutLine>& TextLayout::Lines() const noexcept {
+    static const std::vector<LayoutLine> kEmptyLines;
+    return cached_ ? cached_->lines : kEmptyLines;
+}
+
+const LayoutMetrics& TextLayout::Metrics() const noexcept {
+    static const LayoutMetrics kEmptyMetrics{};
+    return cached_ ? cached_->metrics : kEmptyMetrics;
+}
+
+TextLayout::CacheStats TextLayout::GetCacheStats() {
+    return TextLayoutCache::Instance().Stats();
+}
+
+void TextLayout::ClearCache() {
+    TextLayoutCache::Instance().Clear();
+}
+
 void TextLayout::Clear() {
-    lines_.clear();
-    metrics_ = {};
+    cached_.reset();
     maxWidth_ = 0.0f;
     size_ = 0.0f;
 }
@@ -146,6 +305,22 @@ bool TextLayout::Build(const FontStack& fonts, std::wstring_view text, const Tex
     // 空文本与 DirectWrite 一致：没有行，度量全为零，调用方据此跳过绘制。
     // Empty text matches DirectWrite: no lines and zero metrics, so callers skip drawing.
     if (text.empty()) return true;
+
+    // 排版缓存命中时直接复用已整形结果，跳过 HarfBuzz 整形与断行。
+    // Reuse cached layout on hit, skipping HarfBuzz shaping and line breaking.
+    const bool cacheable = text.size() <= TextLayoutCache::kMaxTextLength;
+    LayoutCacheKey cacheKey;
+    if (cacheable) {
+        cacheKey = MakeLayoutCacheKey(fonts, text, style, maxWidth_, boundedHeight, maxHeight);
+        if (auto hit = TextLayoutCache::Instance().Find(cacheKey)) {
+            cached_ = std::move(hit);
+            return true;
+        }
+    }
+
+    auto built = std::make_shared<CachedTextLayout>();
+    auto& lines = built->lines;
+    auto& metrics = built->metrics;
 
     FaceMetrics face{};
     if (NativeFont* primary = fonts.Font(0)) {
@@ -295,7 +470,7 @@ bool TextLayout::Build(const FontStack& fonts, std::wstring_view text, const Tex
                 : 0.0f;
             widest = (std::max)(widest, line.x + line.width);
             widestText = (std::max)(widestText, line.width);
-            lines_.push_back(std::move(line));
+            lines.push_back(std::move(line));
             top += lineHeight;
             lineStart = lineEnd;
             if (glyphs.empty() || lineStart >= glyphs.size()) break;
@@ -309,9 +484,9 @@ bool TextLayout::Build(const FontStack& fonts, std::wstring_view text, const Tex
     }
 
     float left = 0.0f;
-    if (!lines_.empty()) {
-        left = lines_.front().x;
-        for (const auto& line : lines_) left = (std::min)(left, line.x);
+    if (!lines.empty()) {
+        left = lines.front().x;
+        for (const auto& line : lines) left = (std::min)(left, line.x);
     }
 
     // 整块垂直对齐：超出可用高度时按 Near 处理，避免内容被推出可视区。
@@ -320,25 +495,30 @@ bool TextLayout::Build(const FontStack& fonts, std::wstring_view text, const Tex
     if (boundedHeight && blockHeight < maxHeight && style.paragraph != ParagraphAlign::Near) {
         const float shift = (maxHeight - blockHeight) *
             (style.paragraph == ParagraphAlign::Center ? 0.5f : 1.0f);
-        for (auto& line : lines_) line.top += shift;
-        metrics_.top = shift;
+        for (auto& line : lines) line.top += shift;
+        metrics.top = shift;
     } else {
-        metrics_.top = 0.0f;
+        metrics.top = 0.0f;
     }
 
-    metrics_.left = left;
-    metrics_.width = widest - left;
-    metrics_.height = blockHeight;
-    metrics_.widthIncludingTrailingWhitespace = widestText;
-    metrics_.layoutWidth = maxWidth_ > 0.0f ? maxWidth_ : widest;
-    metrics_.layoutHeight = boundedHeight ? maxHeight : blockHeight;
-    metrics_.lineCount = static_cast<std::uint32_t>(lines_.size());
+    metrics.left = left;
+    metrics.width = widest - left;
+    metrics.height = blockHeight;
+    metrics.widthIncludingTrailingWhitespace = widestText;
+    metrics.layoutWidth = maxWidth_ > 0.0f ? maxWidth_ : widest;
+    metrics.layoutHeight = boundedHeight ? maxHeight : blockHeight;
+    metrics.lineCount = static_cast<std::uint32_t>(lines.size());
+    if (cacheable) {
+        TextLayoutCache::Instance().Insert(std::move(cacheKey), built);
+    }
+    cached_ = std::move(built);
     return true;
 }
 
 bool TextLayout::LineMetrics(std::size_t index, LayoutLineMetrics& out) const {
-    if (index >= lines_.size()) return false;
-    const auto& line = lines_[index];
+    const auto& lines = Lines();
+    if (index >= lines.size()) return false;
+    const auto& line = lines[index];
     out.length = line.length;
     out.trailing = line.trailing;
     out.newline = line.newline;
@@ -349,12 +529,13 @@ bool TextLayout::LineMetrics(std::size_t index, LayoutLineMetrics& out) const {
 
 bool TextLayout::HitTestPoint(float x, float y, TextHit& out) const {
     out = {};
-    if (lines_.empty()) return false;
-    std::size_t index = lines_.size() - 1;
-    for (std::size_t i = 0; i < lines_.size(); ++i) {
-        if (y < lines_[i].top + lines_[i].height) { index = i; break; }
+    const auto& lines = Lines();
+    if (lines.empty()) return false;
+    std::size_t index = lines.size() - 1;
+    for (std::size_t i = 0; i < lines.size(); ++i) {
+        if (y < lines[i].top + lines[i].height) { index = i; break; }
     }
-    const auto& line = lines_[index];
+    const auto& line = lines[index];
     out.inside = y >= line.top && y < line.top + line.height;
     if (line.clusters.empty()) {
         // 空白行没有字形，点击仍应定位到该行的起点。
@@ -385,17 +566,18 @@ bool TextLayout::HitTestPoint(float x, float y, TextHit& out) const {
 
 bool TextLayout::HitTestRange(std::uint32_t start, std::uint32_t length, std::vector<Rect>& out) const {
     out.clear();
-    if (lines_.empty()) return false;
+    const auto& lines = Lines();
+    if (lines.empty()) return false;
     // 端点用 64 位计算：32 位无符号加法会回绕，让本应拒绝或覆盖多行的查询被错误跳过或匹配到错误行。
     // Endpoints are computed in 64-bit: 32-bit unsigned addition wraps, which would make queries that should be
     // refused or span multiple lines get skipped or matched against the wrong line.
     const std::uint64_t end = std::uint64_t(start) + length;
     std::uint64_t textEnd = 0;
-    for (const auto& line : lines_) textEnd = (std::max)(textEnd, std::uint64_t(line.start) + line.length);
+    for (const auto& line : lines) textEnd = (std::max)(textEnd, std::uint64_t(line.start) + line.length);
     // 查询起点已经超出源文本总长：没有可命中的行。
     // A query starting past the total source text length cannot hit any line.
     if (std::uint64_t(start) >= textEnd) return false;
-    for (const auto& line : lines_) {
+    for (const auto& line : lines) {
         const std::uint64_t lineEnd = std::uint64_t(line.start) + line.length;
         if (lineEnd < start || std::uint64_t(line.start) > end) continue;
         bool any = false;

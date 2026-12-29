@@ -9,13 +9,6 @@ Official Discord server: [url=https://discord.gg/ddgbFyhcxB]https://discord.gg/d
 
 [size=4][b]2.0.0 - 2026-12-27[/b][/size]
 
-[b]INI Mod Integration[/b]
-
-[list]
-[*]Added INI Master integration by Shin234: automatically discovers ASI plugin INI files and lists them under a Generated from INI section below native mods, supporting comments, inimeta sidecars, and embedded metadata.
-[*]Preserves original INI formatting on save, respects live vs restart-required settings, and adds an X keyguide in INI mod pages to toggle Edit all values as text.
-[/list]
-
 [b]Rendering & Performance[/b]
 
 [list]
@@ -31,7 +24,7 @@ Official Discord server: [url=https://discord.gg/ddgbFyhcxB]https://discord.gg/d
 [list]
 [*]Made input hook removal atomic so third-party mod hooks are no longer overwritten.
 [*]Distinguished left and right modifier hotkeys, prevented overlapping gamepad combos from firing two actions, and restored cursor clipping when refocusing the game.
-[*]Fixed IME candidate positioning and prevented gamepad sampling from altering the PlayStation or Xbox glyph style.
+[*]Fixed IME candidate positioning, prevented gamepad sampling from altering the PlayStation or Xbox glyph style, and fixed IME shortcut handling so Ctrl+A, Ctrl+C, Ctrl+X, Ctrl+V, Ctrl+Z, Ctrl+Y, and other Ctrl+letter shortcuts work reliably in text boxes when an IME is active without echoing or replacing text with the shortcut letter.
 [/list]
 
 [b]Menu & Controls[/b]

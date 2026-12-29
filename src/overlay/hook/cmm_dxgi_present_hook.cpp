@@ -408,21 +408,35 @@ struct HookSnapshot {
     std::uint64_t revision = 0;
 };
 
+// 在交换链重建或 XeSS-FG 接管前释放呈现后端持有的 GPU 资源，避免旧绑定残留引用
+// Release GPU resources held by the present backends before swap-chain replacement or XeSS-FG takeover so stale bindings do not retain references
+void ReleasePresentRenderersForSwapChainReplacement() {
+    std::unique_lock<std::timed_mutex> lock(g_overlayRenderMutex, std::chrono::milliseconds(250));
+    if (!lock.owns_lock()) return;
+    if (g_preFgBackend.IsBound()) g_preFgBackend.ReleaseGpuResources(true);
+    if (g_backend.IsBound()) g_backend.ReleaseGpuResources(true);
+}
+
 // 在工厂调用之前释放窗口对应的两条链，锁外执行最终 Release。
 // Drop both sides before DXGI checks the HWND. Keep the queue mapping until
 // the factory returns. If creation fails, a live Present can restore the watch.
 std::uint64_t BeginWindowReplacement(HWND window) {
     if (!window) return 0;
     SwapChainWatch app, native;
-    std::lock_guard lock(g_capturedD3D12QueueMutex);
-    for (auto& capture : g_capturedD3D12Queues) {
-        if (capture.outputWindow != window || capture.replacing) continue;
-        app = std::move(capture.appWatch);
-        native = std::move(capture.nativeWatch);
-        capture.replacing = g_captureRevision.fetch_add(1, std::memory_order_acq_rel) + 1;
-        return capture.replacing;
+    std::uint64_t ticket = 0;
+    {
+        std::lock_guard lock(g_capturedD3D12QueueMutex);
+        for (auto& capture : g_capturedD3D12Queues) {
+            if (capture.outputWindow != window || capture.replacing) continue;
+            app = std::move(capture.appWatch);
+            native = std::move(capture.nativeWatch);
+            capture.replacing = g_captureRevision.fetch_add(1, std::memory_order_acq_rel) + 1;
+            ticket = capture.replacing;
+            break;
+        }
     }
-    return 0;
+    if (ticket != 0) ReleasePresentRenderersForSwapChainReplacement();
+    return ticket;
 }
 
 // 释放 CMM 持有的全部交换链 ComPtr 引用，确保 XeSS-FG 初始化时传入的交换链引用计数为 1
@@ -2066,15 +2080,21 @@ HRESULT WINAPI CreateDxgiFactory2ExportHook(UINT flags, REFIID iid, void** facto
     return result;
 }
 
-// XeSS-FG 交换链包装入口：初始化前释放 CMM 持有的 SwapChainWatch（保证 refcount == 1），取回代理指针时安装虚表钩子并捕获
-// XeSS-FG swap-chain wrapper hooks: drop CMM's SwapChainWatch before init (preserving refcount == 1), then hook and capture the returned proxy swap chain
+// XeSS-FG 交换链包装入口：初始化前释放 CMM 持有的 SwapChainWatch 与呈现后端绑定（保证 refcount == 1），取回代理指针时安装虚表钩子并捕获
+// XeSS-FG swap-chain wrapper hooks: drop CMM's SwapChainWatch and present-backend bindings before init (preserving refcount == 1), then hook and capture the returned proxy swap chain
 int __cdecl XefgInitFromSwapChainHook(void* hSwapChain, ID3D12CommandQueue* pCmdQueue, const void* pInitParams) {
     ScopedRuntimeHookCall hookCall;
     DropAllSwapChainWatches();
+    ReleasePresentRenderersForSwapChainReplacement();
     RememberXefgQueue(hSwapChain, pCmdQueue, nullptr);
-    return g_originalXefgInitFromSwapChain
+    const int result = g_originalXefgInitFromSwapChain
         ? g_originalXefgInitFromSwapChain(hSwapChain, pCmdQueue, pInitParams)
         : -1;
+    LogInfo("xefg_init_from_swapchain=1; handle=0x%llx; queue=0x%llx; result=%d",
+            static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(hSwapChain)),
+            static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(pCmdQueue)),
+            result);
+    return result;
 }
 
 int __cdecl XefgInitFromSwapChainDescHook(void* hSwapChain, HWND hWnd,
@@ -2082,6 +2102,7 @@ int __cdecl XefgInitFromSwapChainDescHook(void* hSwapChain, HWND hWnd,
                                           const DXGI_SWAP_CHAIN_FULLSCREEN_DESC* pFullscreenDesc,
                                           ID3D12CommandQueue* pCmdQueue, const void* pInitParams) {
     ScopedRuntimeHookCall hookCall;
+    ScopedCreateSwapChainDepth depth;
     const auto ticket = g_originalXefgInitFromSwapChainDesc && IsRuntimeHooksActive()
         ? BeginWindowReplacement(hWnd) : 0;
     RememberXefgQueue(hSwapChain, pCmdQueue, hWnd);
@@ -2089,6 +2110,11 @@ int __cdecl XefgInitFromSwapChainDescHook(void* hSwapChain, HWND hWnd,
         ? g_originalXefgInitFromSwapChainDesc(hSwapChain, hWnd, pSwapChainDesc, pFullscreenDesc, pCmdQueue, pInitParams)
         : -1;
     FinishWindowReplacement(ticket, result == 0);
+    LogInfo("xefg_init_from_swapchain_desc=1; handle=0x%llx; hwnd=0x%llx; queue=0x%llx; result=%d",
+            static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(hSwapChain)),
+            static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(hWnd)),
+            static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(pCmdQueue)),
+            result);
     return result;
 }
 
@@ -2105,14 +2131,23 @@ int __cdecl XefgGetSwapChainPtrHook(void* hSwapChain, REFIID riid, void** ppSwap
             HWND outputWindow = GetSwapChainWindow(proxySwapChain);
             if (!outputWindow) outputWindow = ReadXefgWindow(hSwapChain);
             ID3D12CommandQueue* queue = AcquireXefgQueue(hSwapChain);
+            bool captured = false;
             if (queue) {
-                CapturePresentSwapChain(queue, proxySwapChain, outputWindow, nullptr, 0, nullptr);
+                captured = CapturePresentSwapChain(queue, proxySwapChain, outputWindow, nullptr, 0, nullptr);
                 queue->Release();
             } else {
-                (void)InstallRealSwapChainHooks(proxySwapChain, true);
+                captured = InstallRealSwapChainHooks(proxySwapChain, true);
             }
+            LogInfo("xefg_get_swapchain_ptr=1; handle=0x%llx; proxy=0x%llx; has_queue=%d; captured=%d",
+                    static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(hSwapChain)),
+                    static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(proxySwapChain)),
+                    queue ? 1 : 0, captured ? 1 : 0);
             proxySwapChain->Release();
         }
+    } else if (result != 0) {
+        LogWarn("xefg_get_swapchain_ptr_failed=1; handle=0x%llx; result=%d",
+                static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(hSwapChain)),
+                result);
     }
     return result;
 }

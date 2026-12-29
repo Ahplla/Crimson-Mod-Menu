@@ -828,9 +828,9 @@ public:
     // Reset to defaults (tab_index < 0 resets all tabs)
     bool ResetToDefaults(std::size_t mod_index, int tab_index = -1,
                          const char* expected_mod = nullptr, const char* expected_tab = nullptr);
-    // 保存模组配置（触发保存回调）
-    // Save the mod's config (fires the save callbacks)
-    bool SaveMod(std::size_t mod_index, const char* expected_mod = nullptr);
+    // 保存模组配置（触发保存回调）；auto_save 为真时改用 Toast 提示重启而非阻塞弹窗
+    // Save the mod's config (fires the save callbacks); when auto_save is true, notify restart via Toast instead of a modal
+    bool SaveMod(std::size_t mod_index, const char* expected_mod = nullptr, bool auto_save = false);
     static void ReportSaveFailure(void* user_data) noexcept;
     // 工作线程成功写入新的渲染器设置并释放配置锁后调用。
     // Called after the worker has persisted a changed renderer, outside the config locks.

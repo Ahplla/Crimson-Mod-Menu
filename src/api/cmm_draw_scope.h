@@ -83,4 +83,23 @@ struct DrawScope {
     DrawScope(const DrawScope&) = delete;
     DrawScope& operator=(const DrawScope&) = delete;
 };
+
+// 当前线程的提交标签：由宿主在调用模组叠加层渲染回调前设置，供 SubmitDrawCommands 绑定到批次。
+// Active submission tag for this thread: set by the host around a mod overlay render callback so
+// SubmitDrawCommands tags the batch submission.
+struct SubmissionTag {
+    const char* modId = nullptr;
+    const char* layerId = nullptr;
+};
+inline thread_local SubmissionTag activeSubmissionTag;
+
+struct SubmissionTagScope {
+    SubmissionTag previous = activeSubmissionTag;
+    SubmissionTagScope(const char* modId, const char* layerId) {
+        activeSubmissionTag = {modId, layerId};
+    }
+    ~SubmissionTagScope() { activeSubmissionTag = previous; }
+    SubmissionTagScope(const SubmissionTagScope&) = delete;
+    SubmissionTagScope& operator=(const SubmissionTagScope&) = delete;
+};
 }

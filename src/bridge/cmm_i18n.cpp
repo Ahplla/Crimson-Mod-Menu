@@ -117,6 +117,62 @@ constexpr BuiltinL10nRow kBuiltinRows[] = {
         }
     },
     {
+        "cmm_ini_bridge_title",
+        {
+            "Generate Mods from INI", "从 INI 配置生成模组", "從 INI 設定產生模組", "INI 설정에서 모드 생성", "INI 設定から MOD を生成",
+            "Mods aus INI generieren", "Générer des mods depuis INI", "Generar mods desde INI", "Generar mods desde INI", "Gerar mods a partir de INI",
+            "Создавать моды из INI", "Genera mod da INI", "Generuj mody z plików INI", "INI Dosyalarından Mod Oluştur", "إنشاء تعديلات من ملفات INI"
+        }
+    },
+    {
+        "cmm_ini_bridge_description",
+        {
+            "Automatically scan ASI plugin INI files and generate mod settings pages under Generated from INI (default on).",
+            "自动扫描 ASI 插件的 INI 配置文件并在从 INI 生成分组中生成设置页（默认开启）。关闭后立即停止扫描并移除已生成的 INI 模组。",
+            "自動掃描 ASI 外掛的 INI 設定檔並在從 INI 產生分組中產生設定頁（預設開啟）。關閉後立即停止掃描並移除已產生的 INI 模組。",
+            "ASI 플러그인의 INI 파일을 자동으로 스캔하여 모드 설정 페이지를 생성합니다(기본 켜짐).",
+            "ASI プラグインの INI ファイルを自動スキャンして設定ページを生成します（既定でオン）。",
+            "Scannt automatisch INI-Dateien von ASI-Plugins und erzeugt Einstellungsseiten (standardmäßig ein).",
+            "Analyse automatiquement les fichiers INI des plugins ASI et génère leurs pages de paramètres (activé par défaut).",
+            "Escanea automáticamente los archivos INI de plugins ASI y genera páginas de ajustes (activado por defecto).",
+            "Escanea automáticamente los archivos INI de plugins ASI y genera páginas de ajustes (activado por defecto).",
+            "Verifica automaticamente arquivos INI de plugins ASI e gera páginas de configuração (ativado por padrão).",
+            "Автоматически сканирует INI-файлы ASI-плагинов и создаёт страницы настроек (включено по умолчанию).",
+            "Scansiona automaticamente i file INI dei plugin ASI e genera le pagine delle impostazioni (attivo per impostazione predefinita).",
+            "Automatycznie skanuje pliki INI wtyczek ASI i generuje strony ustawień (domyślnie włączone).",
+            "ASI eklenti INI dosyalarını otomatik tarar ve ayar sayfaları oluşturur (varsayılan açık).",
+            "يفحص ملفات INI لإضافات ASI تلقائياً وينشئ صفحات الإعدادات (مفعّل افتراضياً)."
+        }
+    },
+    {
+        "cmm_ini_orphans_title",
+        {
+            "Show Suspected Orphaned INIs", "显示疑似残留的 INI 配置", "顯示疑似殘留的 INI 設定", "잔여 의심 INI 표시", "残留の疑いがある INI を表示",
+            "Mutmaßlich verwaiste INI anzeigen", "Afficher les INI orphelins suspectés", "Mostrar INI huérfanos sospechosos", "Mostrar INI huérfanos sospechosos", "Mostrar INIs órfãos suspeitos",
+            "Показывать возможно устаревшие INI", "Mostra INI orfani sospetti", "Pokaż prawdopodobnie osierocone INI", "Şüpheli Artık INI'leri Göster", "إظهار ملفات INI المتبقية المشتبه بها"
+        }
+    },
+    {
+        "cmm_ini_orphans_description",
+        {
+            "Show INI files that are not matched to any ASI or DLL plugin in the game folder (default off).",
+            "显示未找到对应 ASI 或 DLL 插件的疑似残留 INI 配置文件（默认关闭）。",
+            "顯示未找到對應 ASI 或 DLL 外掛的疑似殘留 INI 設定檔（預設關閉）。",
+            "게임 폴더에서 대응하는 ASI 또는 DLL 플러그인을 찾지 못한 잔여 의심 INI 파일을 표시합니다(기본 꺼짐).",
+            "ゲームフォルダ内に対応する ASI・DLL プラグインが見つからない残留の疑いがある INI ファイルを表示します（既定でオフ）。",
+            "Zeigt mutmaßlich verwaiste INI-Dateien an, denen kein ASI- oder DLL-Plugin im Spieleordner zugeordnet werden konnte (standardmäßig aus).",
+            "Affiche les fichiers INI sans plugin ASI ou DLL correspondant dans le dossier du jeu (désactivé par défaut).",
+            "Muestra archivos INI sin ningún complemento ASI o DLL asociado en la carpeta del juego (desactivado por defecto).",
+            "Muestra archivos INI sin ningún complemento ASI o DLL asociado en la carpeta del juego (desactivado por defecto).",
+            "Exibe arquivos INI sem nenhum plugin ASI ou DLL correspondente na pasta do jogo (desativado por padrão).",
+            "Показывать возможно устаревшие INI-файлы, для которых в папке игры не найдено подходящих ASI или DLL (выключено по умолчанию).",
+            "Mostra i file INI per i quali non è stato trovato alcun plugin ASI o DLL corrispondente nella cartella di gioco (disattivo per impostazione predefinita).",
+            "Pokazuje prawdopodobnie osierocone pliki INI bez pasującej wtyczki ASI lub DLL w folderze gry (domyślnie wyłączone).",
+            "Oyun klasöründe eşleşen bir ASI veya DLL eklentisi bulunamayan şüpheli artık INI dosyalarını gösterir (varsayılan kapalı).",
+            "يعرض ملفات INI المتبقية المشتبه بها التي لا يرتبط بها أي ملحق ASI أو DLL في مجلد اللعبة (معطّل افتراضياً)."
+        }
+    },
+    {
         "cmm_ini_tab_settings",
         {
             "General", "一般", "一般", "일반", "一般",

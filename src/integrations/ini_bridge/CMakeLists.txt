@@ -10,4 +10,5 @@ target_sources(CrimsonModMenu PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/ini_analysis.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/heuristics.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/bridge.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/orphan_detector.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/runtime.cpp)

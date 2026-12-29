@@ -485,6 +485,12 @@ HostConfig HostConfigStore::Load() {
             if (TryGetConfigValue(doc.value, "General", "AutoSave", &val)) {
                 loaded.auto_save = ParseBoolValue(val, false);
             }
+            if (TryGetConfigValue(doc.value, "General", "IniModsEnabled", &val)) {
+                loaded.ini_bridge_enabled = ParseBoolValue(val, true);
+            }
+            if (TryGetConfigValue(doc.value, "General", "ShowOrphanedIniMods", &val)) {
+                loaded.show_orphaned_ini_mods = ParseBoolValue(val, false);
+            }
             if (TryGetConfigValue(doc.value, "Diagnostics", "Logging", &val)) {
                 loaded.logging_enabled = ParseBoolValue(val, true);
             }
@@ -819,6 +825,16 @@ void HostConfigStore::UpdateAutoSave(bool enabled) {
     g_cfg.auto_save = enabled;
 }
 
+void HostConfigStore::UpdateIniBridgeEnabled(bool enabled) {
+    std::lock_guard<std::mutex> lock(g_cfg_mutex);
+    g_cfg.ini_bridge_enabled = enabled;
+}
+
+void HostConfigStore::UpdateShowOrphanedIniMods(bool enabled) {
+    std::lock_guard<std::mutex> lock(g_cfg_mutex);
+    g_cfg.show_orphaned_ini_mods = enabled;
+}
+
 void HostConfigStore::UpdateLoggingEnabled(bool enabled) {
     std::lock_guard<std::mutex> lock(g_cfg_mutex);
     g_cfg.logging_enabled = enabled;
@@ -1111,6 +1127,8 @@ bool HostConfigStore::WriteConfigFile(const std::wstring& path, const HostConfig
     for (std::size_t i = 0; i < cfg.radial_entries.size(); ++i)
         SetConfigValue(doc.value, "RadialEntries", std::to_string(i).c_str(), EncodeRadialEntry(cfg.radial_entries[i]));
     SetConfigValue(doc.value, "General", "AutoSave", cfg.auto_save ? "true" : "false");
+    SetConfigValue(doc.value, "General", "IniModsEnabled", cfg.ini_bridge_enabled ? "true" : "false");
+    SetConfigValue(doc.value, "General", "ShowOrphanedIniMods", cfg.show_orphaned_ini_mods ? "true" : "false");
     SetConfigValue(doc.value, "Diagnostics", "Logging", cfg.logging_enabled ? "true" : "false");
     SetConfigValue(doc.value, "Diagnostics", "Performance", cfg.diagnostics_enabled ? "true" : "false");
     SetConfigValue(doc.value, "Diagnostics", "CrashReportsPerType", std::to_string(cfg.crash_reports_per_type));

@@ -499,7 +499,7 @@ void UiController::AutoSaveActiveMod() {
     if (!HostConfigStore::Instance().GetSnapshot().auto_save) return;
     if (!m_model.inDetail) {
         if (const auto cp = ModRegistry::Instance().GetActiveCustomPage(); cp.active && !cp.mod_id.empty()) {
-            if (!ModRegistry::Instance().SaveMod(SIZE_MAX, cp.mod_id.c_str())) {
+            if (!ModRegistry::Instance().SaveMod(SIZE_MAX, cp.mod_id.c_str(), true)) {
                 m_model.SetStatusBanner(I18nManager::Instance().GetText("cmm_status_save_failed", "Could not save settings. Please try again."));
                 return;
             }
@@ -508,7 +508,7 @@ void UiController::AutoSaveActiveMod() {
         return;
     }
     if (m_model.tabManaged) return;
-    if (!ModRegistry::Instance().SaveMod(m_model.activeModIndex, m_model.activeModId.c_str())) {
+    if (!ModRegistry::Instance().SaveMod(m_model.activeModIndex, m_model.activeModId.c_str(), true)) {
         m_model.SetStatusBanner(I18nManager::Instance().GetText("cmm_status_save_failed", "Could not save settings. Please try again."));
         return;
     }
@@ -534,7 +534,7 @@ void UiController::SaveAllModsSilent() {
     for (std::size_t i = 0; i < mods.size(); ++i) {
         // 自主管理页签的操作不会产生该标记，也不会额外触发配置回调。
         // Managed tab actions do not set this flag or trigger an extra config callback.
-        if (mods[i].has_unsaved_changes) ModRegistry::Instance().SaveMod(i, mods[i].mod_id.c_str());
+        if (mods[i].has_unsaved_changes) ModRegistry::Instance().SaveMod(i, mods[i].mod_id.c_str(), true);
     }
     HostConfigStore::Instance().RequestAsyncSave();
 }

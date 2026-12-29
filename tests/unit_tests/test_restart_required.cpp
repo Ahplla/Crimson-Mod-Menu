@@ -180,12 +180,18 @@ int TestRestartRequired() {
     RESTART_CHECK(!RestartRequiredTestAccess::Leave(controller, 0) && dismiss());
     const bool oldAutoSave = HostConfigStore::Instance().GetSnapshot().auto_save;
     HostConfigStore::Instance().UpdateAutoSave(true);
+    registry.ClearToasts();
     RESTART_CHECK(change("startup", crimson::Value(true)));
     RestartRequiredTestAccess::AutoSave(controller);
-    RESTART_CHECK(dismiss());
+    RESTART_CHECK(!registry.GetActiveDialog() && registry.HasToastWork());
+    const auto autoSaveToast = registry.GetToastFrame(100);
+    RESTART_CHECK(autoSaveToast.request && autoSaveToast.request->title == "Restart Required" &&
+                  autoSaveToast.request->message.starts_with("Restart Test "));
+    registry.ClearToasts();
     RESTART_CHECK(change("startup", crimson::Value(false)));
     RestartRequiredTestAccess::SaveAll(controller);
-    RESTART_CHECK(dismiss());
+    RESTART_CHECK(!registry.GetActiveDialog() && registry.HasToastWork());
+    registry.ClearToasts();
     HostConfigStore::Instance().UpdateAutoSave(oldAutoSave);
     RESTART_CHECK(change("startup", crimson::Value(true)));
     model.savePrompt.active = true; model.savePrompt.exitTarget = SavePromptExitTarget::CloseMenu;

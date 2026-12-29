@@ -1148,14 +1148,27 @@ int SubmitDrawCommands(const CrimsonDrawCommand* commands, uint32_t count) {
                          "resident image; fall back to CRIMSON_DRAW_BGRA");
             return 0;
         }
-        return sink.append(sink.context, submitCommands, count);
+        const auto tag = cmm::api::activeSubmissionTag;
+        if (sink.batch && (tag.modId || tag.layerId)) {
+            sink.batch->SetSubmissionTag(tag.modId ? tag.modId : "", tag.layerId ? tag.layerId : "");
+        }
+        const int ok = sink.append(sink.context, submitCommands, count);
+        if (sink.batch && (tag.modId || tag.layerId)) sink.batch->ClearSubmissionTag();
+        return ok;
     }
     if (gpuCompatible) {
         // The direct target has an instance batch attached: delegate the whole batch so blend modes and
         // shape gradients are recorded exactly as the GPU sink route records them. The provider is the
         // API resident image lookup, the same one the sink.append branch installs.
-        return target->SubmitWithProvider(submitCommands, count,
-                                          &cmm::api::LookupResidentImage, nullptr) ? 1 : 0;
+        const auto tag = cmm::api::activeSubmissionTag;
+        auto* batch = target->Batch();
+        if (batch && (tag.modId || tag.layerId)) {
+            batch->SetSubmissionTag(tag.modId ? tag.modId : "", tag.layerId ? tag.layerId : "");
+        }
+        const bool ok = target->SubmitWithProvider(submitCommands, count,
+                                                   &cmm::api::LookupResidentImage, nullptr);
+        if (batch && (tag.modId || tag.layerId)) batch->ClearSubmissionTag();
+        return ok ? 1 : 0;
     }
     Microsoft::WRL::ComPtr<cmm::gfx::Brush> brush;
     for (uint32_t i = 0; i < count; ++i) {

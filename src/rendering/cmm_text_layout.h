@@ -124,18 +124,23 @@ struct TextHit {
 
 // 排版结果。UTF-16 码元偏移与 DirectWrite 的度量接口保持一致，调用方无需换算。
 // A laid-out text. Offsets are UTF-16 code units to match the DirectWrite metrics callers already use.
+struct CachedTextLayout {
+    std::vector<LayoutLine> lines;
+    LayoutMetrics metrics{};
+};
+
 class TextLayout {
 public:
     bool Build(const FontStack& fonts, std::wstring_view text, const TextStyle& style,
                float maxWidth, float maxHeight);
     void Clear();
 
-    bool Valid() const noexcept { return !lines_.empty(); }
+    bool Valid() const noexcept { return cached_ && !cached_->lines.empty(); }
     // 排版使用的字号（像素）；渲染端按该字号栅格化字形。
     // Pixel size the layout was built with; renderers rasterize glyphs at it.
     float Size() const noexcept { return size_; }
-    const std::vector<LayoutLine>& Lines() const noexcept { return lines_; }
-    const LayoutMetrics& Metrics() const noexcept { return metrics_; }
+    const std::vector<LayoutLine>& Lines() const noexcept;
+    const LayoutMetrics& Metrics() const noexcept;
 
     bool LineMetrics(std::size_t index, LayoutLineMetrics& out) const;
     bool HitTestPoint(float x, float y, TextHit& out) const;
@@ -143,9 +148,18 @@ public:
     // Rectangles covered by a text range, possibly spanning lines, in layout coordinates.
     bool HitTestRange(std::uint32_t start, std::uint32_t length, std::vector<Rect>& out) const;
 
+    // 排版缓存统计与清理（供单元测试与诊断查询）。
+    // Layout cache statistics and reset (for unit tests and diagnostics).
+    struct CacheStats {
+        std::uint64_t hits = 0;
+        std::uint64_t misses = 0;
+        std::size_t entries = 0;
+    };
+    static CacheStats GetCacheStats();
+    static void ClearCache();
+
 private:
-    std::vector<LayoutLine> lines_;
-    LayoutMetrics metrics_{};
+    std::shared_ptr<const CachedTextLayout> cached_;
     float maxWidth_ = 0.0f;
     float size_ = 0.0f;
 };

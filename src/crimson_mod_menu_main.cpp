@@ -1196,7 +1196,7 @@ int SelfGetTabContent(const char* tab_key, const char* lang_code, CrimsonModTabC
         static thread_local std::string s_radial_key;
         static thread_local std::string s_radial_pad;
         static thread_local CrimsonModSettingItem s_radial_items[3];
-        static thread_local CrimsonModSettingItem s_persist_items[5];
+        static thread_local CrimsonModSettingItem s_persist_items[7];
         static thread_local CrimsonModSettingItem s_test_items[3];
         static thread_local CrimsonModSettingItem s_toast_items[1];
         static thread_local CrimsonModSettingItem s_diag_items[8];
@@ -1435,6 +1435,25 @@ int SelfGetTabContent(const char* tab_key, const char* lang_code, CrimsonModTabC
             true,
             PickByLang(lang_code, preFgDescription, std::size(preFgDescription), preFgDescription[0].text));
         s_persist_items[4].current_value = crimson::Value(cfg.pre_frame_generation);
+        // INI 配置生成模组开关与疑似残留 INI 开关：多语言文案统一从 I18nManager 语言总表读取
+        // INI-generated mods toggle & suspected orphaned INI toggle: localized strings are loaded from I18nManager
+        static thread_local std::string iniBridgeTitle, iniBridgeDesc, orphanIniTitle, orphanIniDesc;
+        iniBridgeTitle = rendererI18n.GetTextForLanguage(rendererLanguage, "cmm_ini_bridge_title");
+        iniBridgeDesc = rendererI18n.GetTextForLanguage(rendererLanguage, "cmm_ini_bridge_description");
+        orphanIniTitle = rendererI18n.GetTextForLanguage(rendererLanguage, "cmm_ini_orphans_title");
+        orphanIniDesc = rendererI18n.GetTextForLanguage(rendererLanguage, "cmm_ini_orphans_description");
+        s_persist_items[5] = crimson::Toggle(
+            "General.IniBridgeEnabled",
+            iniBridgeTitle.c_str(),
+            true,
+            iniBridgeDesc.c_str());
+        s_persist_items[5].current_value = crimson::Value(cfg.ini_bridge_enabled);
+        s_persist_items[6] = crimson::Toggle(
+            "General.ShowOrphanedIniMods",
+            orphanIniTitle.c_str(),
+            false,
+            orphanIniDesc.c_str());
+        s_persist_items[6].current_value = crimson::Value(cfg.show_orphaned_ini_mods);
         s_sections[3] = {
             "sec_self_persistence",
             PickByLang(lang_code, kSelfSecPersistence, std::size(kSelfSecPersistence), "Configuration & Saving"),
@@ -2216,6 +2235,13 @@ void SelfOnSettingChanged(const char*, const char* key, const CrimsonSettingValu
     // Auto-save toggle changed: persist it to the config
     } else if (std::strcmp(key, "General.AutoSave") == 0 && val->type == CRIMSON_VALUE_BOOL) {
         cmm::HostConfigStore::Instance().UpdateAutoSave(val->bool_val != 0);
+    } else if (std::strcmp(key, "General.IniBridgeEnabled") == 0 && val->type == CRIMSON_VALUE_BOOL) {
+        const bool enabled = val->bool_val != 0;
+        cmm::HostConfigStore::Instance().UpdateIniBridgeEnabled(enabled);
+        if (enabled) cmm::ini_bridge::Start();
+        else cmm::ini_bridge::Stop();
+    } else if (std::strcmp(key, "General.ShowOrphanedIniMods") == 0 && val->type == CRIMSON_VALUE_BOOL) {
+        cmm::HostConfigStore::Instance().UpdateShowOrphanedIniMods(val->bool_val != 0);
     } else if (std::strcmp(key, "General.LoggingEnabled") == 0 && val->type == CRIMSON_VALUE_BOOL) {
         cmm::HostConfigStore::Instance().UpdateLoggingEnabled(val->bool_val != 0);
         cmm::SetLoggingEnabled(val->bool_val != 0);
@@ -2346,9 +2372,12 @@ void SelfResetDefaults(const char* tab_key, void*) {
     if (!tab_key || std::strcmp(tab_key, "General") == 0) {
         cmm::HostConfigStore::Instance().BeginMenuEdit();
         cmm::HostConfigStore::Instance().ResetDefaults();
-        cmm::SetLoggingEnabled(cmm::HostConfigStore::Instance().GetSnapshot().logging_enabled);
+        const auto resetCfg = cmm::HostConfigStore::Instance().GetSnapshot();
+        cmm::SetLoggingEnabled(resetCfg.logging_enabled);
+        if (resetCfg.ini_bridge_enabled) cmm::ini_bridge::Start();
+        else cmm::ini_bridge::Stop();
         ApplySelfLanguageIndex(0);
-        SyncInputBindingsFromConfig(cmm::HostConfigStore::Instance().GetSnapshot());
+        SyncInputBindingsFromConfig(resetCfg);
         cmm::ModRegistry::Instance().RefreshModList();
         cmm::ModRegistry::Instance().RefreshTab(kSelfModId, "");
     }
@@ -2365,6 +2394,8 @@ int SelfDiscardConfig(const char* const*, std::uint32_t, void*) {
     if (!store.DiscardMenuEdits()) return 0;
     const auto cfg = store.GetSnapshot();
     cmm::SetLoggingEnabled(cfg.logging_enabled);
+    if (cfg.ini_bridge_enabled) cmm::ini_bridge::Start();
+    else cmm::ini_bridge::Stop();
     ApplySelfLanguageIndex(cmm::I18nManager::FindLanguageOptionIndex(cfg.language_override));
     SyncInputBindingsFromConfig(cfg);
     cmm::ModRegistry::Instance().RefreshModList();
@@ -2521,7 +2552,9 @@ DWORD RunMenuBody() {
     if (WaitForSingleObject(g_stop_event, 150) == WAIT_TIMEOUT) {
         RegisterMenu();
         cmm::bsx_lua::Start();
-        cmm::ini_bridge::Start();
+        if (cmm::HostConfigStore::Instance().GetSnapshot().ini_bridge_enabled) {
+            cmm::ini_bridge::Start();
+        }
         HANDLE wait_handles[2] = { g_stop_event, g_save_event };
         unsigned retries = 0;
         ULONGLONG last_sample = GetTickCount64();

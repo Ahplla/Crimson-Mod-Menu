@@ -911,6 +911,8 @@ void GpuDrawBatch::Begin(NativeFont* font) {
     // The per-frame state-push and path-point budget counters reset with the frame.
     frameStatePushes_ = 0;
     framePathPoints_ = 0;
+    activeSubmissionTag_.clear();
+    tagSubmissionCounts_.clear();
 }
 
 bool GpuDrawBatch::Allocate(unsigned width, unsigned height, Region& region) {
@@ -1922,9 +1924,234 @@ void GpuDrawBatch::ApplyClipState(std::size_t first) {
     }
 }
 
+namespace {
+
+constexpr std::uint64_t kMaxCachedSubmissionInstances = 16384;
+constexpr std::size_t kMaxSubmissionCacheEntries = 128;
+
+inline void HashMix64(std::uint64_t& h1, std::uint64_t& h2, std::uint64_t v) noexcept {
+    h1 ^= v;
+    h1 *= 0x100000001b3ull;
+    h2 ^= v + 0x9e3779b97f4a7c15ull + (h2 << 6) + (h2 >> 2);
+}
+
+inline void HashBytes64(std::uint64_t& h1, std::uint64_t& h2, const void* data, std::size_t size) noexcept {
+    const auto* p = static_cast<const std::uint8_t*>(data);
+    std::size_t i = 0;
+    for (; i + 8 <= size; i += 8) {
+        std::uint64_t word = 0;
+        std::memcpy(&word, p + i, 8);
+        HashMix64(h1, h2, word);
+    }
+    if (i < size) {
+        std::uint64_t tail = 0;
+        std::memcpy(&tail, p + i, size - i);
+        HashMix64(h1, h2, tail | (static_cast<std::uint64_t>(size - i) << 56));
+    }
+}
+
+bool IsCacheableSubmission(const CrimsonDrawCommand* commands, std::uint32_t count) noexcept {
+    if (!commands || !count || count > CRIMSON_DRAW_MAX_COMMANDS) return false;
+    for (std::uint32_t i = 0; i < count; ++i) {
+        const auto kind = commands[i].kind;
+        if (kind == CRIMSON_DRAW_BGRA || kind == CRIMSON_DRAW_LAYER_BEGIN ||
+            kind == CRIMSON_DRAW_LAYER_END || kind == CRIMSON_DRAW_OFFSCREEN_BEGIN ||
+            kind == CRIMSON_DRAW_OFFSCREEN_END || kind == CRIMSON_DRAW_MESH ||
+            kind == CRIMSON_DRAW_SURFACE_REGION) {
+            return false;
+        }
+    }
+    return true;
+}
+
+std::uint64_t HashSingleDrawCommand(const CrimsonDrawCommand& c) noexcept {
+    std::uint64_t h1 = 0xcbf29ce484222325ull;
+    std::uint64_t h2 = 0x9e3779b97f4a7c15ull;
+    HashMix64(h1, h2, static_cast<std::uint64_t>(c.kind));
+    HashBytes64(h1, h2, &c.left, sizeof(float) * 6);
+    HashBytes64(h1, h2, &c.color, sizeof(c.color));
+    HashBytes64(h1, h2, &c.color_secondary, sizeof(c.color_secondary));
+    HashBytes64(h1, h2, &c.gradient_vertical, sizeof(c.gradient_vertical));
+    HashMix64(h1, h2, c.path_point_count);
+    HashBytes64(h1, h2, c.state, sizeof(c.state));
+    HashBytes64(h1, h2, &c.source_left, sizeof(float) * 4);
+    HashBytes64(h1, h2, &c.tint, sizeof(c.tint));
+    HashMix64(h1, h2, c.image_id);
+    HashBytes64(h1, h2, &c.image_opacity, sizeof(c.image_opacity));
+    if (c.utf8) {
+        const std::size_t len = std::strlen(c.utf8);
+        HashMix64(h1, h2, len + 1);
+        HashBytes64(h1, h2, c.utf8, len);
+    } else {
+        HashMix64(h1, h2, 0);
+    }
+    if (c.wide) {
+        const std::size_t len = std::wcslen(c.wide);
+        HashMix64(h1, h2, len + 1);
+        HashBytes64(h1, h2, c.wide, len * sizeof(wchar_t));
+    } else {
+        HashMix64(h1, h2, 0);
+    }
+    if (c.text_style) {
+        const auto ts = ReadDrawTextStyle(c.text_style);
+        HashMix64(h1, h2, 1);
+        HashBytes64(h1, h2, &ts.fontSize, sizeof(ts.fontSize));
+        HashMix64(h1, h2, static_cast<std::uint64_t>(ts.shadowed) |
+                          (static_cast<std::uint64_t>(ts.textAlignment) << 16) |
+                          (static_cast<std::uint64_t>(ts.paragraphAlignment) << 32) |
+                          (static_cast<std::uint64_t>(ts.valid ? 1 : 0) << 48));
+        HashMix64(h1, h2, static_cast<std::uint64_t>(ts.bold) |
+                          (static_cast<std::uint64_t>(ts.noWrap) << 32));
+        HashBytes64(h1, h2, &ts.strokeWidth, sizeof(ts.strokeWidth));
+        HashBytes64(h1, h2, &ts.strokeColor, sizeof(ts.strokeColor));
+        if (ts.color) {
+            HashBytes64(h1, h2, ts.color, sizeof(*ts.color));
+        } else {
+            HashMix64(h1, h2, 0);
+        }
+        if (ts.customFontFamily) {
+            const std::size_t flen = std::wcslen(ts.customFontFamily);
+            HashBytes64(h1, h2, ts.customFontFamily, flen * sizeof(wchar_t));
+        } else {
+            HashMix64(h1, h2, 0);
+        }
+    } else {
+        HashMix64(h1, h2, 0);
+    }
+    if (c.paint) {
+        const auto& p = *c.paint;
+        const std::uint32_t sz = (std::min)(p.struct_size, static_cast<std::uint32_t>(sizeof(CrimsonDrawPaint)));
+        HashMix64(h1, h2, sz);
+        HashBytes64(h1, h2, &p, sz);
+        if (sz >= offsetof(CrimsonDrawPaint, surface) + sizeof(p.surface) && p.surface) {
+            const std::size_t slen = std::strlen(p.surface);
+            HashBytes64(h1, h2, p.surface, slen);
+        }
+        if (sz >= offsetof(CrimsonDrawPaint, layer) + sizeof(p.layer) && p.layer) {
+            const auto& ly = *p.layer;
+            const std::uint32_t lsz = (std::min)(ly.struct_size, static_cast<std::uint32_t>(sizeof(CrimsonLayerEffect)));
+            HashMix64(h1, h2, lsz);
+            HashBytes64(h1, h2, &ly, lsz);
+            if (ly.filters && ly.filter_count > 0 && ly.filter_count <= CRIMSON_MAX_LAYER_FILTERS) {
+                HashBytes64(h1, h2, ly.filters, ly.filter_count * sizeof(CrimsonLayerFilter));
+            }
+        }
+    } else {
+        HashMix64(h1, h2, 0);
+    }
+    if (c.path_points && c.path_point_count > 0 && c.path_point_count <= CRIMSON_DRAW_MAX_PATH_POINTS) {
+        HashBytes64(h1, h2, c.path_points, c.path_point_count * sizeof(CrimsonPathPoint));
+    }
+    return h1 ^ (h2 * 0x9e3779b97f4a7c15ull);
+}
+
+void HashDrawCommands(const CrimsonDrawCommand* commands, std::uint32_t count,
+                      std::vector<std::uint64_t>& outCmdHashes,
+                      std::uint64_t& outH1, std::uint64_t& outH2) noexcept {
+    std::uint64_t h1 = 0xcbf29ce484222325ull;
+    std::uint64_t h2 = 0x9e3779b97f4a7c15ull;
+    HashMix64(h1, h2, count);
+    outCmdHashes.resize(count);
+    for (std::uint32_t i = 0; i < count; ++i) {
+        const std::uint64_t ch = HashSingleDrawCommand(commands[i]);
+        outCmdHashes[i] = ch;
+        HashMix64(h1, h2, ch);
+    }
+    outH1 = h1;
+    outH2 = h2;
+}
+
+bool IsStateCommandKind(CrimsonDrawKind kind) noexcept {
+    return kind == CRIMSON_DRAW_STATE_CLIP || kind == CRIMSON_DRAW_STATE_CLIP_ELLIPSE ||
+           kind == CRIMSON_DRAW_STATE_CLIP_PATH || kind == CRIMSON_DRAW_STATE_TRANSFORM ||
+           kind == CRIMSON_DRAW_STATE_OPACITY || kind == CRIMSON_DRAW_STATE_POP ||
+           kind == CRIMSON_DRAW_LAYER_BEGIN || kind == CRIMSON_DRAW_LAYER_END ||
+           kind == CRIMSON_DRAW_OFFSCREEN_BEGIN || kind == CRIMSON_DRAW_OFFSCREEN_END;
+}
+
+std::uint64_t HashFontStack(const FontStack* stack) noexcept {
+    if (!stack) return 0;
+    std::uint64_t h = stack->Revision();
+    for (std::size_t i = 0; i < stack->Size(); ++i) {
+        const NativeFont* f = stack->Font(i);
+        h ^= (f ? f->CacheId() : 0ull) + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
+    }
+    return h;
+}
+
+bool SameMatrix(const Matrix& a, const Matrix& b) noexcept {
+    return a.m11 == b.m11 && a.m12 == b.m12 && a.m21 == b.m21 &&
+           a.m22 == b.m22 && a.dx == b.dx && a.dy == b.dy;
+}
+
+} // namespace
+
+void GpuDrawBatch::SetSubmissionTag(std::string_view modId, std::string_view layerId) {
+    activeSubmissionTag_.clear();
+    if (modId.empty() && layerId.empty()) return;
+    activeSubmissionTag_.reserve(modId.size() + 1 + layerId.size());
+    activeSubmissionTag_.append(modId);
+    activeSubmissionTag_.push_back(':');
+    activeSubmissionTag_.append(layerId);
+}
+
 bool GpuDrawBatch::AppendSubmission(const CrimsonDrawCommand* commands, std::uint32_t count) {
     const bool priorAcceptance = acceptedAll_;
     const bool priorGameFrameRequest = gameFrameRequested_;
+
+    // 标签化增量提交：顶层、空裁剪栈且不含动态图集/离屏命令的提交，若命令指纹与图集代际未变则直接复用实例切片。
+    // Tagged incremental submission: top-level submissions with an empty clip stack and no dynamic-atlas or
+    // offscreen commands reuse cached instance and clip slices directly when command fingerprint and atlas
+    // generations match.
+    std::string cacheSlotKey;
+    std::uint64_t cmdH1 = 0, cmdH2 = 0;
+    std::vector<std::uint64_t> curCmdHashes;
+    const std::uint64_t fontId = font_ ? font_->CacheId() : 0ull;
+    const std::uint64_t cmdFontsHash = HashFontStack(commandFonts_.get());
+    const bool tryIncremental = !activeSubmissionTag_.empty() && submissionDepth_ == 0 &&
+                                clipStates_.empty() && layerOperationStack_.empty() &&
+                                IsCacheableSubmission(commands, count);
+    if (tryIncremental) {
+        const std::uint32_t subIndex = tagSubmissionCounts_[activeSubmissionTag_]++;
+        cacheSlotKey = activeSubmissionTag_;
+        cacheSlotKey.push_back('#');
+        cacheSlotKey.append(std::to_string(subIndex));
+        HashDrawCommands(commands, count, curCmdHashes, cmdH1, cmdH2);
+        const auto it = submissionCache_.find(cacheSlotKey);
+        if (it != submissionCache_.end()) {
+            const auto& cached = it->second;
+            const bool contextMatches =
+                cached.glyphGeneration == glyphGeneration_ && cached.uiRevision == uiRevision_ &&
+                cached.fontId == fontId && cached.commandFontsHash == cmdFontsHash &&
+                SameMatrix(cached.transform, transform_) && cached.opacity == opacity_ &&
+                cached.blend == static_cast<std::uint32_t>(blend_) && cached.aliased == aliased_;
+            if (contextMatches && cached.count == count && cached.hash1 == cmdH1 && cached.hash2 == cmdH2 &&
+                instances_.size() + cached.instances.size() <= MaxInstances &&
+                clipPathVertices_.size() + cached.clipPathVertices.size() <= MaxClipPathVertices) {
+                const std::uint32_t basePathOffset = static_cast<std::uint32_t>(clipPathVertices_.size());
+                const std::uint32_t baseClipDesc = static_cast<std::uint32_t>(clipDescriptors_.size());
+                clipPathVertices_.insert(clipPathVertices_.end(), cached.clipPathVertices.begin(),
+                                         cached.clipPathVertices.end());
+                const std::size_t descStart = clipDescriptors_.size();
+                clipDescriptors_.insert(clipDescriptors_.end(), cached.clipDescriptors.begin(),
+                                        cached.clipDescriptors.end());
+                for (std::size_t d = descStart; d < clipDescriptors_.size(); ++d) {
+                    if (clipDescriptors_[d].pathCount > 0) clipDescriptors_[d].pathOffset += basePathOffset;
+                }
+                const std::size_t instStart = instances_.size();
+                instances_.insert(instances_.end(), cached.instances.begin(), cached.instances.end());
+                for (std::size_t k = instStart; k < instances_.size(); ++k) {
+                    auto& inst = instances_[k];
+                    for (std::uint32_t j = 0; j < inst.clipDescriptorCount; ++j) {
+                        inst.clipDescriptorIndices[j] += baseClipDesc;
+                    }
+                }
+                if (cached.gameFrameRequested) gameFrameRequested_ = true;
+                ++submissionCacheHits_;
+                return true;
+            }
+        }
+    }
     // 提交前快照全部录制状态。成功但未配平的提交不能把泄漏的作用域留给后续的宿主与其他模组：
     // 图层/离屏作用域栈尺寸变化说明存在未闭合（或越权弹出）的操作，录出的操作序列不是良构嵌套，
     // 整批回卷并拒绝；裁剪/变换/不透明度栈则恢复成提交前的样子（已发射实例的烘焙状态不受影响），
@@ -1968,7 +2195,196 @@ bool GpuDrawBatch::AppendSubmission(const CrimsonDrawCommand* commands, std::uin
         const std::vector<std::uint32_t>& Layer() const { return nested ? localLayer : batch->submissionLayerScratch_; }
     } snapshot(this);
     const std::size_t layerStackSize = snapshot.Layer().size();
-    if (Append(commands, count)) {
+
+    // 增量删减修：当同标签提交的上下文一致且有前后缀或内部锚点命中时，复用未变化命令的实例切片，
+    // 仅对新增、删除或修改的局部命令区间重新录制并拼接新快照。
+    // Incremental add, delete and modify: when context matches and prefix/suffix or inner anchors hit,
+    // reuse unchanged slices directly and re-record only the dirty ranges before refreshing the snapshot.
+    SubmissionTrace trace;
+    bool deltaHandled = false;
+    if (tryIncremental) {
+        const auto it = submissionCache_.find(cacheSlotKey);
+        if (it != submissionCache_.end()) {
+            const auto& cached = it->second;
+            const bool contextMatches =
+                !cached.cmdHashes.empty() && cached.cmdHashes.size() == cached.count &&
+                cached.glyphGeneration == glyphGeneration_ && cached.uiRevision == uiRevision_ &&
+                cached.fontId == fontId && cached.commandFontsHash == cmdFontsHash &&
+                SameMatrix(cached.transform, transform_) && cached.opacity == opacity_ &&
+                cached.blend == static_cast<std::uint32_t>(blend_) && cached.aliased == aliased_;
+            if (contextMatches) {
+                std::uint32_t prefix = 0;
+                const std::uint32_t minCount = (std::min)(count, cached.count);
+                while (prefix < minCount && curCmdHashes[prefix] == cached.cmdHashes[prefix]) ++prefix;
+                while (prefix > 0 && !cached.cmdSafeBoundary[prefix - 1]) --prefix;
+
+                std::uint32_t suffix = 0;
+                const std::uint32_t maxSuffix = minCount - prefix;
+                while (suffix < maxSuffix &&
+                       curCmdHashes[count - 1 - suffix] == cached.cmdHashes[cached.count - 1 - suffix]) {
+                    ++suffix;
+                }
+                while (suffix > 0 && cached.count - suffix > 0 &&
+                       !cached.cmdSafeBoundary[cached.count - suffix - 1]) {
+                    --suffix;
+                }
+
+                if (prefix + suffix > 0) {
+                    const auto copyCachedRange = [&](std::uint32_t cStart, std::uint32_t cEnd) -> bool {
+                        if (cStart >= cEnd) return true;
+                        const std::uint32_t iStart = cStart == 0 ? 0u : cached.cmdInstEnd[cStart - 1];
+                        const std::uint32_t iEnd = cached.cmdInstEnd[cEnd - 1];
+                        const std::uint32_t dStart = cStart == 0 ? 0u : cached.cmdClipEnd[cStart - 1];
+                        const std::uint32_t dEnd = cached.cmdClipEnd[cEnd - 1];
+                        const std::uint32_t pStart = cStart == 0 ? 0u : cached.cmdPathEnd[cStart - 1];
+                        const std::uint32_t pEnd = cached.cmdPathEnd[cEnd - 1];
+                        if (instances_.size() + (iEnd - iStart) > MaxInstances ||
+                            clipPathVertices_.size() + (pEnd - pStart) > MaxClipPathVertices) {
+                            return false;
+                        }
+                        const std::uint32_t basePath = static_cast<std::uint32_t>(clipPathVertices_.size());
+                        const std::uint32_t baseDesc = static_cast<std::uint32_t>(clipDescriptors_.size());
+                        const std::uint32_t relPathBase = pStart;
+                        const std::uint32_t relDescBase = dStart;
+                        clipPathVertices_.insert(clipPathVertices_.end(),
+                                                 cached.clipPathVertices.begin() + pStart,
+                                                 cached.clipPathVertices.begin() + pEnd);
+                        const std::size_t descPos = clipDescriptors_.size();
+                        clipDescriptors_.insert(clipDescriptors_.end(),
+                                                cached.clipDescriptors.begin() + dStart,
+                                                cached.clipDescriptors.begin() + dEnd);
+                        for (std::size_t d = descPos; d < clipDescriptors_.size(); ++d) {
+                            if (clipDescriptors_[d].pathCount > 0) {
+                                clipDescriptors_[d].pathOffset =
+                                    (clipDescriptors_[d].pathOffset - relPathBase) + basePath;
+                            }
+                        }
+                        const std::size_t instPos = instances_.size();
+                        instances_.insert(instances_.end(),
+                                          cached.instances.begin() + iStart,
+                                          cached.instances.begin() + iEnd);
+                        for (std::size_t k = instPos; k < instances_.size(); ++k) {
+                            auto& inst = instances_[k];
+                            for (std::uint32_t j = 0; j < inst.clipDescriptorCount; ++j) {
+                                inst.clipDescriptorIndices[j] =
+                                    (inst.clipDescriptorIndices[j] - relDescBase) + baseDesc;
+                            }
+                        }
+                        for (std::uint32_t ci = cStart; ci < cEnd; ++ci) {
+                            trace.instEnd.push_back(static_cast<std::uint32_t>(
+                                (cached.cmdInstEnd[ci] - iStart) + (instPos - snapshot.instances)));
+                            trace.clipEnd.push_back(static_cast<std::uint32_t>(
+                                (cached.cmdClipEnd[ci] - dStart) + (descPos - snapshot.descriptors)));
+                            trace.pathEnd.push_back(static_cast<std::uint32_t>(
+                                (cached.cmdPathEnd[ci] - pStart) + (basePath - snapshot.pathVertices)));
+                            trace.safeBoundary.push_back(cached.cmdSafeBoundary[ci]);
+                        }
+                        return true;
+                    };
+
+                    const auto recordDirtyRange = [&](std::uint32_t curStart, std::uint32_t curEnd) -> bool {
+                        if (curStart >= curEnd) return true;
+                        SubmissionTrace subTrace;
+                        const std::size_t instBase = instances_.size() - snapshot.instances;
+                        const std::size_t descBase = clipDescriptors_.size() - snapshot.descriptors;
+                        const std::size_t pathBase = clipPathVertices_.size() - snapshot.pathVertices;
+                        if (!AppendInternal(commands + curStart, curEnd - curStart, &subTrace)) return false;
+                        if (!clipStates_.empty() || !stateStack_.empty() ||
+                            layerOperationStack_.size() != layerStackSize ||
+                            layerOperations_.size() != snapshot.operations ||
+                            !SameMatrix(transform_, snapshot.transform) || opacity_ != snapshot.opacity ||
+                            static_cast<std::uint32_t>(blend_) != cached.blend || aliased_ != cached.aliased) {
+                            return false;
+                        }
+                        for (std::size_t k = 0; k < subTrace.instEnd.size(); ++k) {
+                            trace.instEnd.push_back(static_cast<std::uint32_t>(instBase + subTrace.instEnd[k]));
+                            trace.clipEnd.push_back(static_cast<std::uint32_t>(descBase + subTrace.clipEnd[k]));
+                            trace.pathEnd.push_back(static_cast<std::uint32_t>(pathBase + subTrace.pathEnd[k]));
+                            trace.safeBoundary.push_back(subTrace.safeBoundary[k]);
+                        }
+                        return true;
+                    };
+
+                    bool ok = copyCachedRange(0, prefix);
+                    const std::uint32_t curMidEnd = count - suffix;
+                    const std::uint32_t cachedMidEnd = cached.count - suffix;
+                    if (ok && curMidEnd > prefix) {
+                        const std::uint32_t curMidLen = curMidEnd - prefix;
+                        const std::uint32_t cachedMidLen = cachedMidEnd > prefix ? (cachedMidEnd - prefix) : 0u;
+                        if (curMidLen > 32 && cachedMidLen > 0) {
+                            std::unordered_map<std::uint64_t, std::uint32_t> anchors;
+                            anchors.reserve(cachedMidLen);
+                            for (std::uint32_t j = prefix; j < cachedMidEnd; ++j) {
+                                const bool prevSafe = (j == 0) || cached.cmdSafeBoundary[j - 1];
+                                if (prevSafe && cached.cmdSafeBoundary[j] &&
+                                    (j == 0 ? 0u : cached.cmdClipEnd[j - 1]) == cached.cmdClipEnd[j]) {
+                                    anchors.try_emplace(cached.cmdHashes[j], j);
+                                }
+                            }
+                            std::uint32_t nextCachedJ = prefix;
+                            std::uint32_t dirtyStart = prefix;
+                            std::uint32_t i = prefix;
+                            while (i < curMidEnd && ok) {
+                                if (!IsStateCommandKind(commands[i].kind)) {
+                                    const auto ait = anchors.find(curCmdHashes[i]);
+                                    if (ait != anchors.end() && ait->second >= nextCachedJ) {
+                                        std::uint32_t j = ait->second;
+                                        std::uint32_t run = 0;
+                                        while (i + run < curMidEnd && j + run < cachedMidEnd &&
+                                               curCmdHashes[i + run] == cached.cmdHashes[j + run] &&
+                                               !IsStateCommandKind(commands[i + run].kind) &&
+                                               ((j + run == 0) || cached.cmdSafeBoundary[j + run - 1]) &&
+                                               cached.cmdSafeBoundary[j + run] &&
+                                               ((j + run == 0 ? 0u : cached.cmdClipEnd[j + run - 1]) ==
+                                                cached.cmdClipEnd[j + run])) {
+                                            ++run;
+                                        }
+                                        if (run > 0) {
+                                            ok = recordDirtyRange(dirtyStart, i);
+                                            if (ok) ok = copyCachedRange(j, j + run);
+                                            i += run;
+                                            nextCachedJ = j + run;
+                                            dirtyStart = i;
+                                            continue;
+                                        }
+                                    }
+                                }
+                                ++i;
+                            }
+                            if (ok) ok = recordDirtyRange(dirtyStart, curMidEnd);
+                        } else {
+                            ok = recordDirtyRange(prefix, curMidEnd);
+                        }
+                    }
+                    if (ok && suffix > 0) {
+                        ok = copyCachedRange(cachedMidEnd, cached.count);
+                    }
+                    if (ok && !uiRepackPending_ && trace.instEnd.size() == count) {
+                        deltaHandled = true;
+                        ++submissionCacheDeltaHits_;
+                    } else {
+                        instances_.resize(snapshot.instances);
+                        layerOperations_.resize(snapshot.operations);
+                        clipDescriptors_.resize(snapshot.descriptors);
+                        clipPathVertices_.resize(snapshot.pathVertices);
+                        clipStates_ = snapshot.Clip();
+                        stateStack_ = snapshot.State();
+                        layerOperationStack_ = snapshot.Layer();
+                        transform_ = snapshot.transform;
+                        opacity_ = snapshot.opacity;
+                        acceptedAll_ = priorAcceptance;
+                        gameFrameRequested_ = priorGameFrameRequest;
+                        trace.instEnd.clear();
+                        trace.clipEnd.clear();
+                        trace.pathEnd.clear();
+                        trace.safeBoundary.clear();
+                    }
+                }
+            }
+        }
+    }
+
+    if (deltaHandled || AppendInternal(commands, count, tryIncremental ? &trace : nullptr)) {
         if (layerOperationStack_.size() != layerStackSize) {
             // 图层/离屏作用域未配平：整批回卷到提交前的快照并拒绝，恢复接受标志与游戏帧需求，
             // 不让这次提交影响其他模组与菜单。
@@ -1997,6 +2413,53 @@ bool GpuDrawBatch::AppendSubmission(const CrimsonDrawCommand* commands, std::uin
         stateStack_ = snapshot.State();
         transform_ = snapshot.transform;
         opacity_ = snapshot.opacity;
+
+        if (tryIncremental && !uiRepackPending_ && layerOperations_.size() == snapshot.operations &&
+            trace.instEnd.size() == count) {
+            const std::size_t instCount = instances_.size() - snapshot.instances;
+            if (instCount <= kMaxCachedSubmissionInstances) {
+                if (submissionCache_.size() >= kMaxSubmissionCacheEntries &&
+                    submissionCache_.find(cacheSlotKey) == submissionCache_.end()) {
+                    submissionCache_.clear();
+                }
+                CachedSubmission entry;
+                entry.hash1 = cmdH1;
+                entry.hash2 = cmdH2;
+                entry.count = count;
+                entry.glyphGeneration = glyphGeneration_;
+                entry.uiRevision = uiRevision_;
+                entry.fontId = fontId;
+                entry.commandFontsHash = cmdFontsHash;
+                entry.transform = transform_;
+                entry.opacity = opacity_;
+                entry.blend = static_cast<std::uint32_t>(blend_);
+                entry.aliased = aliased_;
+                entry.gameFrameRequested = gameFrameRequested_ && !priorGameFrameRequest;
+                entry.cmdHashes = std::move(curCmdHashes);
+                entry.cmdInstEnd = std::move(trace.instEnd);
+                entry.cmdClipEnd = std::move(trace.clipEnd);
+                entry.cmdPathEnd = std::move(trace.pathEnd);
+                entry.cmdSafeBoundary = std::move(trace.safeBoundary);
+                entry.instances.assign(instances_.begin() + snapshot.instances, instances_.end());
+                const std::uint32_t baseClipDesc = static_cast<std::uint32_t>(snapshot.descriptors);
+                const std::uint32_t basePathOffset = static_cast<std::uint32_t>(snapshot.pathVertices);
+                for (auto& inst : entry.instances) {
+                    for (std::uint32_t j = 0; j < inst.clipDescriptorCount; ++j) {
+                        inst.clipDescriptorIndices[j] -= baseClipDesc;
+                    }
+                }
+                entry.clipDescriptors.assign(clipDescriptors_.begin() + snapshot.descriptors, clipDescriptors_.end());
+                for (auto& desc : entry.clipDescriptors) {
+                    if (desc.pathCount > 0) desc.pathOffset -= basePathOffset;
+                }
+                entry.clipPathVertices.assign(clipPathVertices_.begin() + snapshot.pathVertices,
+                                              clipPathVertices_.end());
+                submissionCache_[std::move(cacheSlotKey)] = std::move(entry);
+            }
+            if (!deltaHandled) ++submissionCacheMisses_;
+        } else if (tryIncremental && !deltaHandled) {
+            ++submissionCacheMisses_;
+        }
         return true;
     }
     // 被拒绝的模组提交已回滚，不让它使其他模组和菜单失去这一帧。
@@ -2007,7 +2470,17 @@ bool GpuDrawBatch::AppendSubmission(const CrimsonDrawCommand* commands, std::uin
 }
 
 bool GpuDrawBatch::Append(const CrimsonDrawCommand* commands, std::uint32_t count) {
+    return AppendInternal(commands, count, nullptr);
+}
+
+bool GpuDrawBatch::AppendInternal(const CrimsonDrawCommand* commands, std::uint32_t count, SubmissionTrace* trace) {
     if (!commands || !count || count > CRIMSON_DRAW_MAX_COMMANDS) return acceptedAll_ = false;
+    if (trace) {
+        trace->instEnd.reserve(trace->instEnd.size() + count);
+        trace->clipEnd.reserve(trace->clipEnd.size() + count);
+        trace->pathEnd.reserve(trace->pathEnd.size() + count);
+        trace->safeBoundary.reserve(trace->safeBoundary.size() + count);
+    }
     const size_t begin = instances_.size();
     const size_t operationBegin = layerOperations_.size();
     const size_t pathVertexBegin = clipPathVertices_.size();
@@ -2125,6 +2598,29 @@ bool GpuDrawBatch::Append(const CrimsonDrawCommand* commands, std::uint32_t coun
     };
     std::uint64_t submissionPathPoints = 0;
     for (std::uint32_t i = 0; i < count; ++i) {
+        struct TraceStep {
+            GpuDrawBatch* batch;
+            SubmissionTrace* trace;
+            std::size_t beginInst;
+            std::size_t beginDesc;
+            std::size_t beginPath;
+            std::size_t baseClipDepth;
+            std::size_t baseStateDepth;
+            Matrix baseTransform;
+            float baseOpacity;
+            ~TraceStep() {
+                if (!trace || !batch->acceptedAll_) return;
+                trace->instEnd.push_back(static_cast<std::uint32_t>(batch->instances_.size() - beginInst));
+                trace->clipEnd.push_back(static_cast<std::uint32_t>(batch->clipDescriptors_.size() - beginDesc));
+                trace->pathEnd.push_back(static_cast<std::uint32_t>(batch->clipPathVertices_.size() - beginPath));
+                const bool safe = batch->clipStates_.size() == baseClipDepth &&
+                                  batch->stateStack_.size() == baseStateDepth &&
+                                  SameMatrix(batch->transform_, baseTransform) &&
+                                  batch->opacity_ == baseOpacity;
+                trace->safeBoundary.push_back(safe ? 1u : 0u);
+            }
+        } traceStep{this, trace, begin, descriptorCount, pathVertexBegin, clipSnapshot.size(),
+                    stateSnapshot.size(), transformSnapshot, opacitySnapshot};
         const auto& c = commands[i];
         // 空裁剪与容量拒绝先于昂贵的几何扫描：空裁剪下本不产生实例的命令直接跳过，不必先扫完全部点；
         // 实例数到顶时也先于 Valid 拒绝，避免在已经必败的批次上做昂贵校验。
@@ -3561,9 +4057,11 @@ bool GpuDraw11::Record(ID3D11DeviceContext* context, ID3D11RenderTargetView* tar
     if (!Ready() || !context || !target || !width || !height || !batch.AcceptedAll()) return false;
     if (damage && !batch.LayerOperations().empty()) return false;
     if (batch.Instances().empty()) return true;
-    const unsigned glyphRows = batch.GlyphRows();
     const unsigned imageStart = batch.ImageFirstRow();
-    const bool useAtlas = glyphRows || imageStart < GpuDrawBatch::AtlasHeight;
+    // 只要本帧需要向当前图集补传字形或图片，就必须确保图集资源已创建，不能只看本帧新栅格化的行数。
+    // Ensure the atlas resource exists whenever glyphs or images need uploading, not only when new rows were rasterized this frame.
+    const bool uploadGlyphs = batch.GlyphAtlasEnd() != 0 && uploadedGlyphRevision_ != batch.GlyphRevision();
+    const bool useAtlas = uploadGlyphs || imageStart < GpuDrawBatch::AtlasHeight;
     if (!batch.ClipDescriptors().empty()) {
         D3D11_MAPPED_SUBRESOURCE mapped{};
         if (FAILED(context->Map(clipDescriptors_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) return false;
@@ -3700,7 +4198,6 @@ bool GpuDraw11::Record(ID3D11DeviceContext* context, ID3D11RenderTargetView* tar
     std::memcpy(instanceUpload.pData, geometry.data(), geometry.size() * sizeof(GpuDrawBatch::Instance));
     context->Unmap(instances_.Get(), 0);
     const bool uploadImages = imageStart < GpuDrawBatch::AtlasHeight;
-    const bool uploadGlyphs = glyphRows != 0 && uploadedGlyphRevision_ != batch.GlyphRevision();
     if (uploadGlyphs || uploadImages) {
         const bool deferred = context->GetType() == D3D11_DEVICE_CONTEXT_DEFERRED;
         if (deferred && !threadingCapsKnown_) {
@@ -4900,9 +5397,11 @@ bool GpuDraw12::Record(ID3D12GraphicsCommandList* list, unsigned slot, D3D12_CPU
             regionSkipped[index] = true;
         }
     }
-    const unsigned glyphRows = batch.GlyphRows();
     const unsigned imageStart = batch.ImageFirstRow();
-    const bool useAtlas = glyphRows || imageStart < GpuDrawBatch::AtlasHeight;
+    // 只要当前帧槽需要补传字形或图片，就必须确保上传堆已分配；缓存命中时 GlyphRows 为 0，但新帧槽仍需同步字形图集。
+    // Ensure the upload buffer is allocated whenever this frame slot needs glyph or image uploads; GlyphRows is 0 on cache hits, yet a fresh slot still needs the glyph atlas.
+    const bool uploadGlyphs = batch.GlyphAtlasEnd() != 0 && frame.uploadedGlyphRevision != batch.GlyphRevision();
+    const bool useAtlas = uploadGlyphs || imageStart < GpuDrawBatch::AtlasHeight;
     if (!EnsureFrame(frame, slot, useAtlas, static_cast<unsigned>(geometry.size()))) return false;
     if (batch.ClipPathVertices().size() > frame.clipPathCapacity) {
         unsigned capacity = frame.clipPathCapacity;
@@ -4953,7 +5452,6 @@ bool GpuDraw12::Record(ID3D12GraphicsCommandList* list, unsigned slot, D3D12_CPU
     // Start at the last open shelf uploaded to this slot so new glyphs on that shelf are included.
     const unsigned glyphUploadFrom =
         frame.uploadedGlyphGeneration == batch.GlyphGeneration() ? frame.uploadedGlyphShelfStart : 0u;
-    const bool uploadGlyphs = glyphRows != 0 && frame.uploadedGlyphRevision != batch.GlyphRevision();
     if (uploadGlyphs || imageStart < GpuDrawBatch::AtlasHeight) {
         if (FAILED(frame.upload->Map(0, &noRead, &mapped))) return false;
         auto copyRows = [&](unsigned start, unsigned end) {

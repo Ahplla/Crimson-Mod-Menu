@@ -82,6 +82,10 @@ struct HostConfig {
     bool        toasts_enabled = true;
     bool        auto_save         = false;       // 默认关闭“自动保存”：修改与保存分离，退出前弹窗询问是否保存
                                                  // Auto-save off by default: edits and saves are separated, prompt before exit
+    bool        ini_bridge_enabled = true;       // 默认开启：自动扫描 ASI 插件的 INI 配置并生成设置页
+                                                 // Enabled by default: automatically discover ASI plugin INI files and generate mod settings pages
+    bool        show_orphaned_ini_mods = false;  // 默认关闭：是否显示未关联到已加载 ASI/DLL 的疑似残留 INI 模组
+                                                 // Disabled by default: whether to show suspected orphaned INI mods with no matching loaded ASI/DLL
     // 性能诊断默认开启：关闭后该页签整体隐藏且渲染循环不再取时钟。
     // Performance diagnostics are enabled by default; when disabled, the tab is hidden and the render loop stops reading the clock.
     bool        diagnostics_enabled = true;
@@ -192,6 +196,8 @@ public:
     CompactOverlaySettings GetCompactOverlaySettings() const noexcept;
     bool ToastsEnabled() const noexcept;
     void UpdateAutoSave(bool enabled);
+    void UpdateIniBridgeEnabled(bool enabled);
+    void UpdateShowOrphanedIniMods(bool enabled);
     void UpdateLoggingEnabled(bool enabled);
     void UpdateUiSoundVolume(unsigned percent);
     void UpdateRenderer(OverlayRendererMode renderer);

@@ -3,8 +3,10 @@
 #include "runtime.h"
 
 #include "bridge.h"
+#include "core/cmm_config.h"
 #include "heuristics.h"
 #include "inimeta.h"
+#include "orphan_detector.h"
 #include "mod_discovery/cmm_registry.h"
 
 #include <windows.h>
@@ -158,6 +160,7 @@ struct Runtime {
     // 每个 mod 已发布的 tooltip 键（tabKey, itemKey），用于清理失效项
     // Published tooltip keys per mod (tabKey, itemKey), used to clear stale entries
     std::map<std::string, std::vector<std::pair<std::string, std::string>>> publishedTooltips;
+    OrphanDetector orphanDetector;
     std::string currentLang;
     int tick = 0;
 };
@@ -282,7 +285,7 @@ void ReprocessMod(Runtime& rt, BridgeMod& mod) {
     // Metadata merge restarts from the comments/;@ result
     mod.meta = mod.analysis.meta;
     bool useComments = true;
-    GatherMeta(mod, rt, useComments);
+    mod.hasExplicitMeta = GatherMeta(mod, rt, useComments);
     mod.useComments = useComments;
     mod.modLive = ComputeModLive(mod);
     mod.fallbackName = mod.meta.name.ResolveLine("eng");
@@ -408,7 +411,7 @@ void RegisterIniMod(Runtime& rt, const std::wstring& iniPath) {
         if (!ReloadDocument(*mod)) return;
         mod->meta = mod->analysis.meta;
         bool useComments = true;
-        GatherMeta(*mod, rt, useComments);
+        mod->hasExplicitMeta = GatherMeta(*mod, rt, useComments);
         mod->useComments = useComments;
         mod->modLive = ComputeModLive(*mod);
         mod->fallbackName = mod->meta.name.ResolveLine("eng");
@@ -421,13 +424,15 @@ void RegisterIniMod(Runtime& rt, const std::wstring& iniPath) {
     if (mod->model.sections.empty() && mod->model.advancedSections.empty()) return;
 
     const bool duplicate = IsDuplicateOfNativeMod(*mod, rt.currentLang);
+    mod->orphaned = rt.orphanDetector.IsOrphaned(*mod, mod->hasExplicitMeta);
+    const bool showOrphaned = cmm::HostConfigStore::Instance().GetSnapshot().show_orphaned_ini_mods;
     BridgeMod* raw = mod.get();
     const std::string modId = mod->modId;
     {
         std::lock_guard modsLock(rt.modsMutex);
         rt.mods.emplace(modId, std::move(mod));
     }
-    if (!duplicate) RegisterWithHost(rt, *raw);
+    if (!duplicate && (!raw->orphaned || showOrphaned)) RegisterWithHost(rt, *raw);
 }
 
 // 注销一个已移除的 ini mod
@@ -453,6 +458,7 @@ void UnregisterIniMod(Runtime& rt, const std::string& modId) {
 // 完整目录扫描：发现新增与移除的 ini
 // Full directory scan: discover added and removed inis
 void FullScan(Runtime& rt) {
+    rt.orphanDetector.Refresh(rt.rootDir);
     std::vector<std::wstring> dirs = { rt.rootDir, rt.rootDir + L"\\scripts", rt.rootDir + L"\\plugins" };
     std::vector<std::wstring> found;
     for (const auto& dir : dirs) {
@@ -485,6 +491,7 @@ void FullScan(Runtime& rt) {
 // 检查已知 mod 的文件变化（ini 本体与元数据源）以及原生模组去重状态
 // Check known mods for file changes (the ini itself and its metadata sources) and native-mod deduplication state
 void CheckKnownMods(Runtime& rt) {
+    const bool showOrphaned = cmm::HostConfigStore::Instance().GetSnapshot().show_orphaned_ini_mods;
     for (auto& entry : rt.mods) {
         auto& mod = *entry.second;
         const unsigned long long iniTime = FileWriteTime(mod.iniPath);
@@ -497,8 +504,10 @@ void CheckKnownMods(Runtime& rt) {
             mod.lastAsiTime = asiTime;
             ReprocessMod(rt, mod);
         }
+        mod.orphaned = rt.orphanDetector.IsOrphaned(mod, mod.hasExplicitMeta);
         const bool duplicate = IsDuplicateOfNativeMod(mod, rt.currentLang);
-        if (duplicate) {
+        const bool shouldHide = duplicate || (mod.orphaned && !showOrphaned);
+        if (shouldHide) {
             if (mod.registered) {
                 g_api.unregister_mod(mod.modId.c_str());
                 mod.registered = false;

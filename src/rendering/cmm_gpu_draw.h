@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <vector>
 #include <unordered_map>
 
@@ -211,6 +212,26 @@ public:
     void Begin(NativeFont* font);
     bool Append(const CrimsonDrawCommand* commands, std::uint32_t count);
     bool AppendSubmission(const CrimsonDrawCommand* commands, std::uint32_t count);
+    // 设置或清除当前提交标签（按模组与图层标识分组），用于增量实例切片缓存。
+    // Set or clear the active submission tag (grouped by mod and layer id) for incremental instance-slice caching.
+    void SetSubmissionTag(std::string_view modId, std::string_view layerId);
+    void ClearSubmissionTag() noexcept { activeSubmissionTag_.clear(); }
+    struct SubmissionCacheStats {
+        std::uint64_t hits = 0;
+        std::uint64_t deltaHits = 0;
+        std::uint64_t misses = 0;
+        std::size_t entries = 0;
+    };
+    SubmissionCacheStats GetSubmissionCacheStats() const noexcept {
+        return {submissionCacheHits_, submissionCacheDeltaHits_, submissionCacheMisses_, submissionCache_.size()};
+    }
+    void ClearSubmissionCache() noexcept {
+        submissionCache_.clear();
+        tagSubmissionCounts_.clear();
+        submissionCacheHits_ = 0;
+        submissionCacheDeltaHits_ = 0;
+        submissionCacheMisses_ = 0;
+    }
     // 当前绘制参数的混合模式：此后发射的每个实例都把它写进 params[3]，直到再次改变。
     // Blend mode of the current drawing parameters: every instance emitted afterwards carries it in params[3]
     // until it changes again.
@@ -693,6 +714,44 @@ private:
     // CPU 细分暂存保留去重路径的容量。
     // Retain capacity for deduplicated path points between tessellations.
     std::vector<Point> tessPoints_;
+    // 按标签分组的增量提交缓存：相同模组图层提交相同命令且图集代际未变时直接复用实例与裁剪切片。
+    // Per-tag incremental submission cache: reuses instance and clip slices when a tagged mod layer submits
+    // identical commands under unchanged atlas generations.
+    struct SubmissionTrace {
+        std::vector<std::uint32_t> instEnd;
+        std::vector<std::uint32_t> clipEnd;
+        std::vector<std::uint32_t> pathEnd;
+        std::vector<std::uint8_t> safeBoundary;
+    };
+    bool AppendInternal(const CrimsonDrawCommand* commands, std::uint32_t count, SubmissionTrace* trace);
+    struct CachedSubmission {
+        std::uint64_t hash1 = 0;
+        std::uint64_t hash2 = 0;
+        std::uint32_t count = 0;
+        std::uint64_t glyphGeneration = 0;
+        std::uint64_t uiRevision = 0;
+        std::uint64_t fontId = 0;
+        std::uint64_t commandFontsHash = 0;
+        Matrix transform{};
+        float opacity = 1.0f;
+        std::uint32_t blend = 0;
+        bool aliased = false;
+        bool gameFrameRequested = false;
+        std::vector<std::uint64_t> cmdHashes;
+        std::vector<std::uint32_t> cmdInstEnd;
+        std::vector<std::uint32_t> cmdClipEnd;
+        std::vector<std::uint32_t> cmdPathEnd;
+        std::vector<std::uint8_t> cmdSafeBoundary;
+        std::vector<Instance> instances;
+        std::vector<ClipDescriptor> clipDescriptors;
+        std::vector<Point> clipPathVertices;
+    };
+    std::string activeSubmissionTag_;
+    std::unordered_map<std::string, std::uint32_t> tagSubmissionCounts_;
+    std::unordered_map<std::string, CachedSubmission> submissionCache_;
+    std::uint64_t submissionCacheHits_ = 0;
+    std::uint64_t submissionCacheDeltaHits_ = 0;
+    std::uint64_t submissionCacheMisses_ = 0;
 };
 
 // SURFACE_REGION 占位实例的采样折算：按表面实际尺寸把像素源矩形归一化进 texture[]，color1 取源 UV
