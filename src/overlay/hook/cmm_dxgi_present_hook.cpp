@@ -605,6 +605,7 @@ std::atomic<int> g_presentColorSpaceHintValid{0};
 // Present 钩子同交换链重入守卫与嵌套深度（允许外层应用交换链在同线程内调用底层真实交换链的 Present 以便执行后置合成，仅拦截同一交换链重入如 Present1 调 Present）
 // Per-swap-chain Present re-entry guard and nesting depth (allows an outer application swap chain to invoke an inner real swap chain's Present on the same thread for post-FG compositing, blocking only same-swap-chain re-entry such as Present1 calling Present)
 thread_local std::uintptr_t g_activePresentSwapChainIdentity = 0;
+thread_local std::uintptr_t g_outerPresentSwapChainIdentity = 0;
 thread_local int g_presentHookDepth = 0;
 thread_local bool g_recordingOverlay = false;
 // Present 入口累计调用次数：宿主用它判断我们的钩子是否真的进入了调用链
@@ -869,7 +870,18 @@ void ApplyPendingColor(std::uintptr_t identity, std::uintptr_t pairedIdentity) {
     }
 
     const HWND gameWindow = g_overlayGameWindow.load(std::memory_order_acquire);
-    if (!gameWindow || swapChainWindow != gameWindow) return;
+    if (!gameWindow || swapChainWindow != gameWindow) {
+        if (g_presentHookDepth > 1) {
+            static std::atomic<bool> s_loggedNestedWindowMismatch{false};
+            if (!s_loggedNestedWindowMismatch.exchange(true, std::memory_order_acq_rel)) {
+                LogInfo("post_fg_nested_window_mismatch=1; sc_hwnd=0x%llx; game_hwnd=0x%llx; chain=0x%llx",
+                        static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(swapChainWindow)),
+                        static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(gameWindow)),
+                        static_cast<unsigned long long>(CanonicalComIdentityToken(swapChain)));
+            }
+        }
+        return;
+    }
 
     // 识别交换链角色：应用边界交换链执行输入准备与 GPU 命令绘制；若存在独立的帧生成底层真实交换链，则在真实呈现边界上将叠加层合成到每一帧（真实帧与插帧），消除帧生成时的 UI 闪烁。
     // Classify swap-chain roles: the application boundary prepares input and records GPU commands; when frame generation exposes a distinct real swap chain, composite the overlay at its present boundary onto real and generated frames.
@@ -885,7 +897,7 @@ void ApplyPendingColor(std::uintptr_t identity, std::uintptr_t pairedIdentity) {
         if (!captureLock) return;
         bool hasWindowCapture = false;
         bool matchedAppChain = false;
-        for (const auto& capture : g_capturedD3D12Queues) {
+        for (auto& capture : g_capturedD3D12Queues) {
             if (swapChainIdentity && (swapChainIdentity == capture.appSwapChainIdentity ||
                                       swapChainIdentity == capture.nativeSwapChainIdentity)) {
                 if (capture.replacing) return;
@@ -900,6 +912,42 @@ void ApplyPendingColor(std::uintptr_t identity, std::uintptr_t pairedIdentity) {
                 pairedAppIdentity = capture.appSwapChainIdentity;
                 if (!capture.nativeCommandQueue && !capture.nativeResize.observed) return;
                 break;
+            }
+            // 若外层帧生成代理转发了 QI(IUnknown) 导致应用链与中间代理身份重合，则在此处把实际触发嵌套 Present 的底层真实交换链自动配对为原生链
+            // When an outer FG proxy delegates QI(IUnknown) so the app chain shares identity with an intermediate wrapper, auto-pair the distinct underlying swap chain that actually receives the nested Present
+            if (g_presentHookDepth >= 2 &&
+                g_outerPresentSwapChainIdentity != 0 &&
+                swapChainIdentity != 0 &&
+                swapChainIdentity != g_outerPresentSwapChainIdentity &&
+                capture.appSwapChainIdentity == g_outerPresentSwapChainIdentity &&
+                !capture.replacing &&
+                capture.outputWindow == gameWindow) {
+                ID3D12CommandQueue* candidateQueue = capture.nativeCommandQueue
+                    ? capture.nativeCommandQueue : capture.commandQueue;
+                const bool devMatch = candidateQueue && QueueMatchesSwapChainDevice(swapChain, candidateQueue);
+                if (devMatch) {
+                    capture.nativeWatch.AttachViews(swapChain);
+                    capture.nativeSwapChainIdentity = swapChainIdentity;
+                    if (!capture.nativeCommandQueue) {
+                        capture.nativeCommandQueue = candidateQueue;
+                        capture.nativeCommandQueue->AddRef();
+                    }
+                    g_captureRevision.fetch_add(1, std::memory_order_release);
+                    isNativePostFgSwapChain = true;
+                    pairedAppIdentity = capture.appSwapChainIdentity;
+                    LogInfo("post_fg_nested_chain_paired=1; app=0x%llx; native=0x%llx",
+                            static_cast<unsigned long long>(pairedAppIdentity),
+                            static_cast<unsigned long long>(swapChainIdentity));
+                    break;
+                } else {
+                    static std::atomic<bool> s_loggedPairSkip{false};
+                    if (!s_loggedPairSkip.exchange(true, std::memory_order_acq_rel)) {
+                        LogWarn("post_fg_nested_pair_skipped=1; app=0x%llx; inner=0x%llx; has_queue=%d; dev_match=%d",
+                                static_cast<unsigned long long>(g_outerPresentSwapChainIdentity),
+                                static_cast<unsigned long long>(swapChainIdentity),
+                                candidateQueue ? 1 : 0, devMatch ? 1 : 0);
+                    }
+                }
             }
             if (capture.outputWindow == gameWindow && capture.appSwapChainIdentity != 0) {
                 hasWindowCapture = true;
@@ -932,6 +980,12 @@ void ApplyPendingColor(std::uintptr_t identity, std::uintptr_t pairedIdentity) {
     // 帧生成底层真实交换链呈现路径：只做轻量 D3D12 纹理合成，不运行 g_prepareCb、模组回调或帧率统计
     // Frame-generation underlying real swap-chain present path: lightweight D3D12 texture composite only, never running g_prepareCb, mod callbacks or frame stats
     if (isNativePostFgSwapChain) {
+        static std::atomic<bool> s_loggedNativePresentEntry{false};
+        if (!s_loggedNativePresentEntry.exchange(true, std::memory_order_acq_rel)) {
+            LogInfo("post_fg_native_present_seen=1; swap_chain=0x%llx; app=0x%llx",
+                    static_cast<unsigned long long>(swapChainIdentity),
+                    static_cast<unsigned long long>(pairedAppIdentity));
+        }
         g_postFgNativeSwapChainIdentity.store(swapChainIdentity, std::memory_order_release);
         g_postFgNativePresentTick.store(GetTickCount64(), std::memory_order_release);
         if (!HasDrawableSwapChainHooks(
@@ -1134,6 +1188,20 @@ void ApplyPendingColor(std::uintptr_t identity, std::uintptr_t pairedIdentity) {
     // Decide pre-FG submission from the host toggle or any mod's CRIMSON_OVERLAY_PRE_FG; enabled by default and falls back to post-FG compositing when unavailable
     const bool wantsPreFg = postFgActive && g_hasPreFgLayersCb && g_hasPreFgLayersCb();
     if (!wantsPreFg && g_preFgBackend.IsBound()) g_preFgBackend.TryReleaseGpuResourcesWithoutWait();
+    if (!postFgActive) {
+        // 首次在未激活后置合成时记录配对诊断，确认内层链与队列状态
+        // Log pairing diagnostics once when post-FG compositing is inactive to inspect inner chain and queue state
+        static std::atomic<bool> s_loggedInactiveDiag{false};
+        if (!s_loggedInactiveDiag.exchange(true, std::memory_order_acq_rel)) {
+            LogInfo("post_fg_inactive_diag=1; app=0x%llx; paired_chain=0x%llx; paired_id=0x%llx; paired_queue=%d; native_tick=%llu; native_id=0x%llx",
+                    static_cast<unsigned long long>(swapChainIdentity),
+                    static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(pairedNativeSwapChain.Get())),
+                    static_cast<unsigned long long>(pairedNativeIdentity),
+                    pairedNativeQueue ? 1 : 0,
+                    static_cast<unsigned long long>(nativePresentTick),
+                    static_cast<unsigned long long>(g_postFgNativeSwapChainIdentity.load(std::memory_order_acquire)));
+        }
+    }
     if (postFgActive) {
         if (!g_postFgLogged.exchange(true, std::memory_order_acq_rel)) {
             LogInfo("post_fg_compositing=1; app_swap_chain=0x%llx; native_swap_chain=0x%llx",
@@ -1280,20 +1348,34 @@ HRESULT CallPresentWithOverlay(Fn original, SwapChain* swapChain, UINT syncInter
     g_presentEntryCount.fetch_add(1, std::memory_order_relaxed);
     if (g_recordingOverlay) return original ? original(swapChain, syncInterval, flags, extra...) : E_FAIL;
     const auto identity = swapChain ? CanonicalComIdentityToken(swapChain) : 0;
+    if (g_presentHookDepth >= 1 && identity != 0 && identity != g_activePresentSwapChainIdentity) {
+        static std::atomic<bool> s_loggedNestedPresent{false};
+        if (!s_loggedNestedPresent.exchange(true, std::memory_order_acq_rel)) {
+            LogInfo("nested_present_entered=1; depth=%u; inner=0x%llx; outer=0x%llx; flags=0x%x",
+                    g_presentHookDepth,
+                    static_cast<unsigned long long>(identity),
+                    static_cast<unsigned long long>(g_activePresentSwapChainIdentity),
+                    flags);
+        }
+    }
     if (g_presentHookDepth >= 4 ||
         (identity != 0 && identity == g_activePresentSwapChainIdentity)) {
         return original ? original(swapChain, syncInterval, flags, extra...) : E_FAIL;
     }
     const auto previousIdentity = g_activePresentSwapChainIdentity;
+    const auto previousOuterIdentity = g_outerPresentSwapChainIdentity;
+    g_outerPresentSwapChainIdentity = previousIdentity;
     g_activePresentSwapChainIdentity = identity;
     ++g_presentHookDepth;
     struct ResetPresent {
         std::uintptr_t prev;
+        std::uintptr_t prevOuter;
         ~ResetPresent() {
             --g_presentHookDepth;
             g_activePresentSwapChainIdentity = prev;
+            g_outerPresentSwapChainIdentity = prevOuter;
         }
-    } resetPresent{previousIdentity};
+    } resetPresent{previousIdentity, previousOuterIdentity};
     if ((flags & DXGI_PRESENT_TEST) == 0) {
         // 录制期间禁止递归取锁。进入原始 Present 前恢复，允许底层交换链正常合成。
         // Prevent recursive lock acquisition while recording. Allow native composition inside the original Present.
@@ -1962,7 +2044,7 @@ struct ScopedCreateSwapChainDepth {
         ++g_createSwapChainDepth;
         if (isOuter) {
             g_nestedInternalSwapChainIdentity = 0;
-            g_nestedInternalSwapChain = nullptr;
+            SafeRelease(&g_nestedInternalSwapChain);
             SafeRelease(&g_nestedInternalQueue);
         }
     }
@@ -1970,7 +2052,7 @@ struct ScopedCreateSwapChainDepth {
         --g_createSwapChainDepth;
         if (isOuter) {
             g_nestedInternalSwapChainIdentity = 0;
-            g_nestedInternalSwapChain = nullptr;
+            SafeRelease(&g_nestedInternalSwapChain);
             SafeRelease(&g_nestedInternalQueue);
         }
     }
@@ -1981,10 +2063,20 @@ void HandleCreatedSwapChain(const ScopedCreateSwapChainDepth& depth,
                             HWND outputWindow) {
     if (!swapChain) return;
     if (!depth.isOuter) {
-        const auto innerIdentity = CanonicalComIdentityToken(swapChain);
+        // 若内层交换链被 Streamline（sl.interposer.dll）包装，解包到底层真实 dxgi.dll 交换链，
+        // 确保 pairedNativeIdentity 与实际触发嵌套 Present 的底层交换链一致
+        // If the inner swap chain is wrapped by Streamline (sl.interposer.dll), unwrap to the underlying real dxgi.dll swap chain
+        // so pairedNativeIdentity matches the chain that actually receives the nested Present call
+        IDXGISwapChain* unwrappedInner = TryUnwrapStreamlineNativeInterface(swapChain);
+        IDXGISwapChain* effectiveInner = unwrappedInner ? unwrappedInner : swapChain;
+        const auto innerIdentity = CanonicalComIdentityToken(effectiveInner);
         if (innerIdentity != 0) {
             g_nestedInternalSwapChainIdentity = innerIdentity;
-            g_nestedInternalSwapChain = swapChain;
+            // 持有内层交换链引用直到外层作用域结束，防止帧生成初始化期间释放临时接口指针导致悬空解引用
+            // Hold a reference to the inner swap chain until the outer scope exits so temporary interface releases during FG init cannot leave a dangling pointer
+            SafeRelease(&g_nestedInternalSwapChain);
+            g_nestedInternalSwapChain = effectiveInner;
+            g_nestedInternalSwapChain->AddRef();
             SafeRelease(&g_nestedInternalQueue);
             ID3D12CommandQueue* innerQueue = nullptr;
             if (device && SUCCEEDED(device->QueryInterface(
@@ -1995,14 +2087,16 @@ void HandleCreatedSwapChain(const ScopedCreateSwapChainDepth& depth,
                     innerQueue = unwrapped;
                 }
                 if (innerQueue->GetDesc().Type == D3D12_COMMAND_LIST_TYPE_DIRECT &&
-                    QueueMatchesSwapChainDevice(swapChain, innerQueue)) {
+                    QueueMatchesSwapChainDevice(effectiveInner, innerQueue)) {
                     g_nestedInternalQueue = innerQueue;
                 } else {
                     innerQueue->Release();
                 }
             }
             (void)InstallRealSwapChainHooks(swapChain, true);
+            if (unwrappedInner) (void)InstallRealSwapChainHooks(unwrappedInner, true);
         }
+        SafeRelease(&unwrappedInner);
         return;
     }
     CapturePresentSwapChain(device, swapChain, outputWindow,
@@ -2193,12 +2287,13 @@ int __cdecl XefgInitFromSwapChainDescHook(void* hSwapChain, HWND hWnd,
                                 g_nestedInternalSwapChainIdentity,
                                 g_nestedInternalQueue);
     }
-    LogInfo("xefg_init_from_swapchain_desc=1; handle=0x%llx; hwnd=0x%llx; queue=0x%llx; result=%d; has_inner=%d; inner=0x%llx",
+    LogInfo("xefg_init_from_swapchain_desc=1; handle=0x%llx; hwnd=0x%llx; queue=0x%llx; result=%d; has_inner=%d; has_inner_queue=%d; inner=0x%llx",
             static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(hSwapChain)),
             static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(hWnd)),
             static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(pCmdQueue)),
             result,
             (g_nestedInternalSwapChain && g_nestedInternalSwapChainIdentity != 0) ? 1 : 0,
+            g_nestedInternalQueue ? 1 : 0,
             static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(g_nestedInternalSwapChain)));
     return result;
 }
@@ -2229,10 +2324,10 @@ int __cdecl XefgGetSwapChainPtrHook(void* hSwapChain, REFIID riid, void** ppSwap
             } else {
                 captured = InstallRealSwapChainHooks(proxySwapChain, true);
             }
-            LogInfo("xefg_get_swapchain_ptr=1; handle=0x%llx; proxy=0x%llx; has_queue=%d; has_inner=%d; inner=0x%llx; captured=%d",
+            LogInfo("xefg_get_swapchain_ptr=1; handle=0x%llx; proxy=0x%llx; has_queue=%d; has_inner=%d; has_inner_queue=%d; inner=0x%llx; captured=%d",
                     static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(hSwapChain)),
                     static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(proxySwapChain)),
-                    queue ? 1 : 0, hasInner ? 1 : 0,
+                    queue ? 1 : 0, hasInner ? 1 : 0, nestedQueue ? 1 : 0,
                     static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(nestedSwapChain)),
                     captured ? 1 : 0);
             SafeRelease(&nestedSwapChain);

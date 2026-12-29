@@ -243,6 +243,26 @@ bool SameCanonicalComIdentity(IUnknown* left, IUnknown* right) {
     return l != 0 && l == r;
 }
 
+// 通过 sl.interposer.dll 解包可能被 Streamline 代理包装的设备接口，避免原生队列与代理交换链的设备比较失配
+// Unwrap a Streamline-proxied device interface via sl.interposer.dll so device comparisons match between native queues and proxied swap chains
+template <typename Interface>
+void UnwrapStreamlineInterfaceInPlace(Interface*& iface) {
+    if (!iface) return;
+    const HMODULE streamline = GetModuleHandleW(L"sl.interposer.dll");
+    if (!streamline) return;
+    const FARPROC exported = GetProcAddress(streamline, "slGetNativeInterface");
+    if (!exported) return;
+    using SlGetNativeFn = std::int32_t (*)(void*, void**);
+    SlGetNativeFn getNative = nullptr;
+    static_assert(sizeof(getNative) == sizeof(exported));
+    std::memcpy(&getNative, &exported, sizeof(getNative));
+    void* native = nullptr;
+    if (getNative(iface, &native) == 0 && native) {
+        iface->Release();
+        iface = static_cast<Interface*>(native);
+    }
+}
+
 // 校验 D3D12 命令队列与交换链是否创建自同一个 ID3D12Device（防止跨设备合成）
 // Verify that a D3D12 command queue and a swap chain were created from the same ID3D12Device (prevents cross-device compositing)
 bool QueueMatchesSwapChainDevice(IDXGISwapChain* swapChain, ID3D12CommandQueue* queue) {
@@ -251,6 +271,8 @@ bool QueueMatchesSwapChainDevice(IDXGISwapChain* swapChain, ID3D12CommandQueue* 
     ID3D12Device* qDev = nullptr;
     const HRESULT hr1 = swapChain->GetDevice(__uuidof(ID3D12Device), reinterpret_cast<void**>(&scDev));
     const HRESULT hr2 = queue->GetDevice(__uuidof(ID3D12Device), reinterpret_cast<void**>(&qDev));
+    UnwrapStreamlineInterfaceInPlace(scDev);
+    UnwrapStreamlineInterfaceInPlace(qDev);
     const bool same = SUCCEEDED(hr1) && SUCCEEDED(hr2) && scDev && qDev && SameCanonicalComIdentity(scDev, qDev);
     SafeRelease(&qDev);
     SafeRelease(&scDev);
@@ -1928,6 +1950,7 @@ bool PresentBackend::CanSubmitOn(IDXGISwapChain* swapChain) const {
         ID3D12Device* device = nullptr;
         if (FAILED(swapChain->GetDevice(__uuidof(ID3D12Device), reinterpret_cast<void**>(&device))) || !device)
             return false;
+        UnwrapStreamlineInterfaceInPlace(device);
         const bool sameDevice = m_d3d12Device && SameCanonicalComIdentity(device, m_d3d12Device);
         device->Release();
         return sameDevice;
