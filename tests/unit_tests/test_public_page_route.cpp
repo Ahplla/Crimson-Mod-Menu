@@ -153,7 +153,8 @@ struct PageFixture {
         rows.push_back(longText);
         DisplayRow header = make(RowKind::ModHeader, "mod", "Crimson Mod Menu", CRIMSON_CONTROL_BUTTON);
         header.modVersion = L"v1.0.0";
-        header.modAuthor = L"maintainers";
+        header.modAuthor = scrollOffset > 0 ? L"Alice, Bob, Charlie, Dana, Eloise, Gabriel" : L"maintainers";
+        header.modAuthorStartTick = 1000;
         rows.push_back(header);
         // 追加足够多的普通行让列表越过视口，滚动后首行被裁剪，裁剪状态因此真正生效。
         // Add enough plain rows to overflow the viewport, so scrolling clips the first row and the clip state matters.
@@ -175,6 +176,7 @@ struct PageFixture {
         ctx.theme = &controller.GetTheme();
         ctx.model = &model;
         ctx.viewport = viewport;
+        ctx.frameTick = 4000;
         ctx.device = cmm::InputDevice::KeyboardMouse;
         ctx.langCode = "eng";
         ctx.mouseX = 300.0f;

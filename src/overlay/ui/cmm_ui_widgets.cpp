@@ -89,16 +89,17 @@ void DrawModCredits(const RenderContext& ctx, const DisplayRow& row, gfx::Brush*
         const float end = divider - gap;
         const auto version = FitSingleLineText(ctx, row.modVersion, format, end - left);
         const float width = ctx.theme->MeasureTextWidth(version, format, 4096.0f);
-        ctx.theme->DrawTextShadowed(ctx.dc, version, format, {end - width, top, end, bottom}, brush);
+        // The public text command clips to its own bounds. Leave room for the shadow.
+        ctx.theme->DrawTextShadowed(ctx.dc, version, format, {end - width, top, divider, bottom}, brush);
         if (!row.modAuthor.empty())
             ctx.theme->DrawTextShadowed(ctx.dc, L"|", ctx.theme->FormatValue(),
                 {divider - gap, top, divider + gap, bottom}, brush);
     }
     if (row.modAuthor.empty()) return;
     const gfx::Rect box{divider + gap, top, right, bottom};
-    gfx::TextLayoutHolder layout(ctx.theme->AcquireTextLayout(row.modAuthor, format, box.Width(), box.Height()));
+    const float width = ctx.theme->MeasureTextWidth(row.modAuthor, format, 4096.0f);
+    gfx::TextLayoutHolder layout(ctx.theme->AcquireTextLayout(row.modAuthor, format, width + gap, box.Height()));
     if (!layout) return;
-    const float width = layout->GetMetrics().widthIncludingTrailingWhitespace;
     const float overflow = width - box.Width();
     if (overflow <= 0) {
         ctx.dc->DrawTextLayout({box.left, top}, layout.get(), brush, 1);
