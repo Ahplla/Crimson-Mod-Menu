@@ -9,12 +9,12 @@
 
 namespace cmm {
 namespace {
-void InvokeDialogResult(CrimsonDialogResultFn fn, CrimsonDialogHandle handle, CrimsonDialogResult result, void* user) noexcept {
+void InvokeDialogResult(CrimsonDialogResultFn fn, CrimsonDialogHandle handle, CrimsonDialogResult result, void* user) {
     if (!fn) return;
     __try { fn(handle, result, user); }
     __except (EXCEPTION_EXECUTE_HANDLER) { LogError("Mod dialog callback raised an exception"); }
 }
-void InvokeInputResult(CrimsonInputDialogResultFn fn, CrimsonDialogHandle handle, CrimsonDialogResult result, const char* text, void* user) noexcept {
+void InvokeInputResult(CrimsonInputDialogResultFn fn, CrimsonDialogHandle handle, CrimsonDialogResult result, const char* text, void* user) {
     if (!fn) return;
     __try { fn(handle, result, text, user); }
     __except (EXCEPTION_EXECUTE_HANDLER) { LogError("Mod input dialog callback raised an exception"); }

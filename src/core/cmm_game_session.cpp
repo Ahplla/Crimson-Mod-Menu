@@ -36,11 +36,12 @@ bool ReadBytes(std::uintptr_t address, void* out, std::size_t bytes) {
 bool ReadPointer(std::uintptr_t address, std::uintptr_t& value) {
     return ReadBytes(address, &value, sizeof(value));
 }
-bool FindLoadedMenuContract(const std::uint8_t* image, std::size_t size, GameMenuContract& out) noexcept {
+// As with callback guards, omit noexcept so Wine can dispatch faults through the standard SEH handler.
+bool FindLoadedMenuContract(const std::uint8_t* image, std::size_t size, GameMenuContract& out) {
     __try { return FindGameMenuContract(image, size, out); }
     __except (EXCEPTION_EXECUTE_HANDLER) { out = {}; return false; }
 }
-bool FindLoadedContract(const std::uint8_t* image, std::size_t size, GameSessionContract& out) noexcept {
+bool FindLoadedContract(const std::uint8_t* image, std::size_t size, GameSessionContract& out) {
     // 游戏或加载器可保护映像页；读取失败时关闭自动检测，不让异常越过后台线程。
     // The game or loader may protect image pages; disable detection on read failures instead of unwinding the worker.
     __try { return FindGameSessionContract(image, size, out); }

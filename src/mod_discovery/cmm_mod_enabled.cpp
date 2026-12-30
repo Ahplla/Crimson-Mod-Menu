@@ -19,7 +19,7 @@ namespace {
 
 // SEH 隔离在叶函数中，外层看门狗负责耗时观测。
 // Isolate SEH in a leaf function; the outer watchdog observes callback duration.
-void SafeInvokeEnabledChanged(CrimsonModEnabledChangedFn fn, void* user_data, int enabled) noexcept {
+void SafeInvokeEnabledChanged(CrimsonModEnabledChangedFn fn, void* user_data, int enabled) {
     if (!fn) return;
     __try { fn(user_data, enabled); } __except (EXCEPTION_EXECUTE_HANDLER) {
         LogError("Mod on_enabled_changed raised an exception");

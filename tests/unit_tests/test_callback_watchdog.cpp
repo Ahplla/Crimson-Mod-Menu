@@ -223,14 +223,20 @@ int TestCallbackWatchdog() {
     ExhaustTimeoutRetries("watch_query");
     WATCH_EXPECT(cmm::AreModCallbacksDisabled("watch_query"));
 
+    // A fault must leave the query retryable. Cache only the successful result.
+    int tabQueries = 0;
     reg = {};
-    reg.get_tabs = [](const char*, CrimsonModTabList*, void*) -> int {
-        RaiseException(EXCEPTION_ACCESS_VIOLATION, 0, 0, nullptr);
+    reg.user_data = &tabQueries;
+    reg.get_tabs = [](const char*, CrimsonModTabList*, void* user) -> int {
+        if (++*static_cast<int*>(user) == 1) RaiseException(EXCEPTION_ACCESS_VIOLATION, 0, 0, nullptr);
         return 1;
     };
     WATCH_EXPECT(Register("watch_exception", reg));
     registry.EnsureModTabsLoaded(3, "eng");
+    WATCH_EXPECT(tabQueries == 1 && !registry.GetModsSnapshot()[3].tabs_loaded);
     WATCH_EXPECT(!cmm::AreModCallbacksDisabled("watch_exception"));
+    registry.EnsureModTabsLoaded(3, "eng");
+    WATCH_EXPECT(tabQueries == 2 && registry.GetModsSnapshot()[3].tabs_loaded);
 
     WATCH_EXPECT(Register("watch_dialog"));
     CrimsonDialogOptions options{};

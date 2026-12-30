@@ -166,27 +166,29 @@ bool AllowedBinding(const RegisteredMod& mod,const std::string& tab,const Regist
 
 // 以下叶函数隔离回调边界内的 SEH；外层监视耗时，无法修复内存损坏或中断死循环。
 // These leaf functions contain SEH at the callback boundary; outer timing cannot repair memory corruption or interrupt infinite loops.
+// Keep these SEH guards free of noexcept. MSVC x64 would otherwise select
+// __C_specific_handler_noexcept, which is a stub in some Wine runtimes.
 // 安全调用 Mod 的 get_mod_info 回调
 // Safely invoke the mod's get_mod_info callback
-int SafeInvokeGetInfo(CrimsonModGetInfoFn fn, const char* lang, CrimsonModInfo* out, void* ud) noexcept {
+int SafeInvokeGetInfo(CrimsonModGetInfoFn fn, const char* lang, CrimsonModInfo* out, void* ud) {
     if (!fn) return 0;
     __try { return fn(lang, out, ud); } __except (EXCEPTION_EXECUTE_HANDLER) { return 0; }
 }
 // 安全调用 Mod 的 get_homepage 回调
 // Safely invoke the mod's get_homepage callback
-int SafeInvokeGetHomepage(CrimsonModGetHomepageFn fn, const char* lang, CrimsonModHomepage* out, void* ud) noexcept {
+int SafeInvokeGetHomepage(CrimsonModGetHomepageFn fn, const char* lang, CrimsonModHomepage* out, void* ud) {
     if (!fn) return 0;
     __try { return fn(lang, out, ud); } __except (EXCEPTION_EXECUTE_HANDLER) { return 0; }
 }
 // 安全调用 Mod 的 get_tabs 回调
 // Safely invoke the mod's get_tabs callback
-int SafeInvokeGetTabs(CrimsonModGetTabsFn fn, const char* lang, CrimsonModTabList* out, void* ud) noexcept {
+int SafeInvokeGetTabs(CrimsonModGetTabsFn fn, const char* lang, CrimsonModTabList* out, void* ud) {
     if (!fn) return 0;
     __try { return fn(lang, out, ud); } __except (EXCEPTION_EXECUTE_HANDLER) { return 0; }
 }
 // 安全调用 Mod 的 get_tab_content 回调
 // Safely invoke the mod's get_tab_content callback
-int SafeInvokeGetTabContent(CrimsonModGetTabContentFn fn, const char* tab, const char* lang, CrimsonModTabContent* out, void* ud) noexcept {
+int SafeInvokeGetTabContent(CrimsonModGetTabContentFn fn, const char* tab, const char* lang, CrimsonModTabContent* out, void* ud) {
     if (!fn) return 0;
     __try { return fn(tab, lang, out, ud); } __except (EXCEPTION_EXECUTE_HANDLER) { return 0; }
 }
@@ -197,7 +199,7 @@ void SafeInvokeChanged(CrimsonModOnSettingChangedFn fn,
                        const char* tab_key,
                        const char* item_key,
                        const CrimsonSettingValue* val,
-                       void* user_data) noexcept {
+                       void* user_data) {
     if (!fn || !item_key || !val) return;
     __try {
         fn(tab_key ? tab_key : "", item_key, val, user_data);
@@ -211,7 +213,7 @@ void SafeInvokeChanged(CrimsonModOnSettingChangedFn fn,
 void SafeInvokeItemActivated(CrimsonModOnItemActivatedFn fn,
                              const char* tab_key,
                              const char* item_key,
-                             void* user_data) noexcept {
+                             void* user_data) {
     if (!fn || !item_key) return;
     __try {
         fn(tab_key ? tab_key : "", item_key, user_data);
@@ -225,7 +227,7 @@ void SafeInvokeItemActivated(CrimsonModOnItemActivatedFn fn,
 void SafeInvokeButtonClicked(CrimsonModOnButtonClickedFn fn,
                              const char* tab_key,
                              const char* item_key,
-                             void* user_data) noexcept {
+                             void* user_data) {
     if (!fn || !item_key) return;
     __try {
         fn(tab_key ? tab_key : "", item_key, user_data);
@@ -236,7 +238,7 @@ void SafeInvokeButtonClicked(CrimsonModOnButtonClickedFn fn,
 
 // 安全调用 reset_defaults 回调（tab_key 可为 nullptr 表示全部页签）
 // Safely invoke reset_defaults (tab_key may be nullptr for all tabs)
-void SafeInvokeResetDefaults(CrimsonModResetDefaultsFn fn, const char* tab_key, void* user_data) noexcept {
+void SafeInvokeResetDefaults(CrimsonModResetDefaultsFn fn, const char* tab_key, void* user_data) {
     if (!fn) return;
     __try {
         fn(tab_key, user_data);
@@ -253,7 +255,7 @@ struct SaveInvocation {
 };
 thread_local SaveInvocation* active_save = nullptr;
 
-bool SafeInvokeSaveConfig(CrimsonModSaveConfigFn fn, const CrimsonModConfigEntry* entries, std::uint32_t count, void* user_data) noexcept {
+bool SafeInvokeSaveConfig(CrimsonModSaveConfigFn fn, const CrimsonModConfigEntry* entries, std::uint32_t count, void* user_data) {
     if (!fn) return false;
     SaveInvocation current{user_data, false};
     auto* previous = active_save;
@@ -270,7 +272,7 @@ bool SafeInvokeSaveConfig(CrimsonModSaveConfigFn fn, const CrimsonModConfigEntry
 
 // 安全调用自绘行 on_custom_row_enter
 // Safely invoke custom-row on_custom_row_enter
-void SafeInvokeCustomRowEnter(CrimsonModCustomRowEnterFn fn, const char* tab_key, const char* item_key, void* user_data) noexcept {
+void SafeInvokeCustomRowEnter(CrimsonModCustomRowEnterFn fn, const char* tab_key, const char* item_key, void* user_data) {
     if (!fn) return;
     __try { fn(tab_key, item_key, user_data); } __except (EXCEPTION_EXECUTE_HANDLER) {
         LogError("Mod on_custom_row_enter raised an exception for %s/%s", tab_key, item_key);
@@ -279,7 +281,7 @@ void SafeInvokeCustomRowEnter(CrimsonModCustomRowEnterFn fn, const char* tab_key
 
 // 安全调用自绘行 on_custom_row_exit
 // Safely invoke custom-row on_custom_row_exit
-void SafeInvokeCustomRowExit(CrimsonModCustomRowExitFn fn, const char* tab_key, const char* item_key, void* user_data) noexcept {
+void SafeInvokeCustomRowExit(CrimsonModCustomRowExitFn fn, const char* tab_key, const char* item_key, void* user_data) {
     if (!fn) return;
     __try { fn(tab_key, item_key, user_data); } __except (EXCEPTION_EXECUTE_HANDLER) {
         LogError("Mod on_custom_row_exit raised an exception for %s/%s", tab_key, item_key);
@@ -288,7 +290,7 @@ void SafeInvokeCustomRowExit(CrimsonModCustomRowExitFn fn, const char* tab_key, 
 
 // 安全调用自绘行 on_custom_row_render
 // Safely invoke custom-row on_custom_row_render
-void SafeInvokeCustomRowRender(CrimsonModCustomRowRenderFn fn, const char* tab_key, const char* item_key, const CrimsonCustomRenderContext* ctx, void* user_data) noexcept {
+void SafeInvokeCustomRowRender(CrimsonModCustomRowRenderFn fn, const char* tab_key, const char* item_key, const CrimsonCustomRenderContext* ctx, void* user_data) {
     if (!fn) return;
     __try { fn(tab_key, item_key, ctx, user_data); } __except (EXCEPTION_EXECUTE_HANDLER) {
         LogError("Mod on_custom_row_render raised an exception for %s/%s", tab_key, item_key);
@@ -297,7 +299,7 @@ void SafeInvokeCustomRowRender(CrimsonModCustomRowRenderFn fn, const char* tab_k
 
 // 安全调用自绘行 on_custom_row_input，返回事件是否被消费
 // Safely invoke custom-row on_custom_row_input; returns whether the event was consumed
-int SafeInvokeCustomRowInput(CrimsonModCustomRowInputFn fn, const char* tab_key, const char* item_key, const CrimsonCustomInputEvent* ev, void* user_data) noexcept {
+int SafeInvokeCustomRowInput(CrimsonModCustomRowInputFn fn, const char* tab_key, const char* item_key, const CrimsonCustomInputEvent* ev, void* user_data) {
     if (!fn) return 0;
     __try { return fn(tab_key, item_key, ev, user_data); } __except (EXCEPTION_EXECUTE_HANDLER) {
         LogError("Mod on_custom_row_input raised an exception for %s/%s", tab_key, item_key);
@@ -307,7 +309,7 @@ int SafeInvokeCustomRowInput(CrimsonModCustomRowInputFn fn, const char* tab_key,
 
 // 安全调用自定义页面 on_enter
 // Safely invoke custom-page on_enter
-void SafeInvokeCustomPageEnter(void (*fn)(const char*, void*), const char* page_id, void* user_data) noexcept {
+void SafeInvokeCustomPageEnter(void (*fn)(const char*, void*), const char* page_id, void* user_data) {
     if (!fn) return;
     __try { fn(page_id, user_data); } __except (EXCEPTION_EXECUTE_HANDLER) {
         LogError("Mod custom page on_enter raised an exception for %s", page_id);
@@ -316,7 +318,7 @@ void SafeInvokeCustomPageEnter(void (*fn)(const char*, void*), const char* page_
 
 // 安全调用自定义页面 on_render
 // Safely invoke custom-page on_render
-void SafeInvokeCustomPageRender(void (*fn)(const char*, const CrimsonCustomRenderContext*, void*), const char* page_id, const CrimsonCustomRenderContext* ctx, void* user_data) noexcept {
+void SafeInvokeCustomPageRender(void (*fn)(const char*, const CrimsonCustomRenderContext*, void*), const char* page_id, const CrimsonCustomRenderContext* ctx, void* user_data) {
     if (!fn) return;
     __try { fn(page_id, ctx, user_data); } __except (EXCEPTION_EXECUTE_HANDLER) {
         LogError("Mod custom page on_render raised an exception for %s", page_id);
@@ -325,7 +327,7 @@ void SafeInvokeCustomPageRender(void (*fn)(const char*, const CrimsonCustomRende
 
 // 安全调用自定义页面 on_input，返回事件是否被消费
 // Safely invoke custom-page on_input; returns whether the event was consumed
-int SafeInvokeCustomPageInput(int (*fn)(const char*, const CrimsonCustomInputEvent*, void*), const char* page_id, const CrimsonCustomInputEvent* ev, void* user_data) noexcept {
+int SafeInvokeCustomPageInput(int (*fn)(const char*, const CrimsonCustomInputEvent*, void*), const char* page_id, const CrimsonCustomInputEvent* ev, void* user_data) {
     if (!fn) return 0;
     __try { return fn(page_id, ev, user_data); } __except (EXCEPTION_EXECUTE_HANDLER) {
         LogError("Mod custom page on_input raised an exception for %s", page_id);
@@ -335,7 +337,7 @@ int SafeInvokeCustomPageInput(int (*fn)(const char*, const CrimsonCustomInputEve
 
 // 安全调用自定义页面 on_exit
 // Safely invoke custom-page on_exit
-void SafeInvokeCustomPageExit(void (*fn)(const char*, void*), const char* page_id, void* user_data) noexcept {
+void SafeInvokeCustomPageExit(void (*fn)(const char*, void*), const char* page_id, void* user_data) {
     if (!fn) return;
     __try { fn(page_id, user_data); } __except (EXCEPTION_EXECUTE_HANDLER) {
         LogError("Mod custom page on_exit raised an exception for %s", page_id);
@@ -344,13 +346,13 @@ void SafeInvokeCustomPageExit(void (*fn)(const char*, void*), const char* page_i
 
 // 安全调用叠加层 render_fn
 // Safely invoke an overlay layer's render_fn
-void SafeInvokePresent(CrimsonPresentFn fn, const char* id, const CrimsonPresentFrame* frame, void* user) noexcept {
+void SafeInvokePresent(CrimsonPresentFn fn, const char* id, const CrimsonPresentFrame* frame, void* user) {
     __try { fn(id, frame, user); } __except (EXCEPTION_EXECUTE_HANDLER) {
         LogError("Present layer failed for %s", id);
     }
 }
 
-void SafeInvokeOverlayRender(CrimsonModOverlayRenderFn fn, const char* layer_id, const CrimsonOverlayRenderContext* ctx, void* user_data) noexcept {
+void SafeInvokeOverlayRender(CrimsonModOverlayRenderFn fn, const char* layer_id, const CrimsonOverlayRenderContext* ctx, void* user_data) {
     if (!fn) return;
     __try { fn(layer_id, ctx, user_data); } __except (EXCEPTION_EXECUTE_HANDLER) {
         LogError("Mod overlay render_fn raised an exception for %s", layer_id);
@@ -397,7 +399,7 @@ struct OverlayCallbackScope {
 
 // 安全调用注册中心登记的按钮回调
 // Safely invoke a registry-registered button handler
-void SafeInvokeButtonHandler(CrimsonModButtonCallbackFn fn, const char* mod_id, const char* item_key, void* user_data) noexcept {
+void SafeInvokeButtonHandler(CrimsonModButtonCallbackFn fn, const char* mod_id, const char* item_key, void* user_data) {
     if (!fn) return;
     __try {
         fn(mod_id, item_key, user_data);
@@ -408,7 +410,7 @@ void SafeInvokeButtonHandler(CrimsonModButtonCallbackFn fn, const char* mod_id, 
 
 // 安全调用注册中心登记的条目激活回调
 // Safely invoke a registry-registered item-activated handler
-void SafeInvokeActivatedHandler(CrimsonModItemActivatedFn fn, const char* mod_id, const char* tab_key, const char* item_key, void* user_data) noexcept {
+void SafeInvokeActivatedHandler(CrimsonModItemActivatedFn fn, const char* mod_id, const char* tab_key, const char* item_key, void* user_data) {
     if (!fn) return;
     __try {
         fn(mod_id, tab_key ? tab_key : "", item_key, user_data);
@@ -2505,7 +2507,7 @@ bool ModRegistry::SaveMod(std::size_t mod_index, const char* expected_mod, bool 
 
 // 独立 SEH 叶函数把失败传回宿主，避免清除仍未恢复的工作状态。
 // A separate SEH leaf returns failures to the host so unrestored working state stays pending.
-static int SafeInvokeDiscard(CrimsonModDiscardChangesFn callback, const char* const* tabs, uint32_t count, void* user) noexcept {
+static int SafeInvokeDiscard(CrimsonModDiscardChangesFn callback, const char* const* tabs, uint32_t count, void* user) {
     __try { return callback(tabs, count, user) == 1 ? 1 : 0; }
     __except (EXCEPTION_EXECUTE_HANDLER) { LogError("Mod discard callback raised an exception"); return 0; }
 }

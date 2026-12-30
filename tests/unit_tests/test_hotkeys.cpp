@@ -161,6 +161,17 @@ int TestHotkeyListeners() {
     release(); input.keys[VK_F12] = true; sample(); HOTKEY_CHECK(events.count == 12);
     HOTKEY_CHECK(mod.RemoveHotkeyListener("copy"));
 
+    // A fault on one press must not block dispatch on the next press.
+    int presses = 0;
+    HOTKEY_CHECK(mod.ListenHotkey("recovery", "F6", [](const CrimsonHotkeyEvent*, void* user) {
+        if (++*static_cast<int*>(user) == 1) RaiseException(EXCEPTION_ACCESS_VIOLATION, 0, 0, nullptr);
+    }, &presses));
+    release(); input.keys[VK_F6] = true; sample(); sample();
+    HOTKEY_CHECK(presses == 1);
+    release(); input.keys[VK_F6] = true; sample();
+    HOTKEY_CHECK(presses == 2);
+    HOTKEY_CHECK(mod.RemoveHotkeyListener("recovery"));
+
     // 使用真实菜单和弹窗状态验证强制优先级，同时覆盖键盘及设置项手柄监听。
     // Exercise real menu and dialog states for mandatory priority, covering keyboard and item-linked gamepad listeners.
     auto& overlay = cmm::Overlay::Instance();
