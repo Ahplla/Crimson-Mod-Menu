@@ -44,6 +44,11 @@ int TestNativeInputIsolation() {
     INPUT_CHECK((externalKey(VK_F9) & 0x8000) != 0);
     INPUT_CHECK(externalKeys(filtered.data()) && filtered == held);
     input.SetMenuOpen(true);
+    // 打开菜单投递的是光标消息，不能被卸载输入法的分支截走并返回 1。
+    // The posted cursor message must not enter the IME detach branch and return 1.
+    MSG message{};
+    INPUT_CHECK(PeekMessageW(&message, window, WM_APP, WM_APP + 0x4ff, PM_REMOVE));
+    INPUT_CHECK(DispatchMessageW(&message) == 0);
     // 宿主可见按下和切换状态，外部 DLL 在菜单打开时必须读到零。
     // The host sees both the down and toggle bits. The DLL must see zeros while the menu is open.
     INPUT_CHECK((readKey(VK_F9) & 0x8000) != 0);
@@ -54,6 +59,8 @@ int TestNativeInputIsolation() {
     INPUT_CHECK(std::all_of(std::begin(filtered), std::end(filtered), [](BYTE key) { return key == 0; }));
     INPUT_CHECK(readKeys(filtered.data()) && filtered == held);
     input.SetMenuOpen(false);
+    INPUT_CHECK(PeekMessageW(&message, window, WM_APP + 0x433, WM_APP + 0x433, PM_REMOVE));
+    INPUT_CHECK(DispatchMessageW(&message) == 0);
     INPUT_CHECK((externalKey(VK_F9) & 0x8000) != 0);
     filtered.fill(0);
     INPUT_CHECK(externalKeys(filtered.data()) && filtered == held);

@@ -28,6 +28,7 @@ namespace {
 constexpr DWORD kTickMs = 500;
 constexpr int kFullScanEvery = 10;
 
+std::mutex g_lifecycleMutex;
 HANDLE g_worker = nullptr;
 HANDLE g_stopEvent = nullptr;
 CrimsonModMenuApiV1 g_api{};
@@ -393,6 +394,10 @@ bool RegisterWithHost(Runtime& rt, BridgeMod& mod) {
     reg.reset_defaults = &BridgeResetDefaults;
     reg.on_save_config = &BridgeSaveConfig;
     if (!g_api.register_mod(&reg)) return false;
+    if (!g_api.set_discard_callback(reg.mod_id, &BridgeDiscard, &mod)) {
+        mod.registered = !g_api.unregister_mod(reg.mod_id);
+        return false;
+    }
     mod.registered = true;
     PublishTooltips(rt, mod);
     return true;
@@ -437,22 +442,30 @@ void RegisterIniMod(Runtime& rt, const std::wstring& iniPath) {
 
 // 注销一个已移除的 ini mod
 // Unregister a removed ini mod
-void UnregisterIniMod(Runtime& rt, const std::string& modId) {
+using UnregisterFn = decltype(CrimsonModMenuApiV1::unregister_mod);
+
+bool UnregisterIniMod(Runtime& rt, std::string modId, UnregisterFn unregisterMod) {
+    const auto it = rt.mods.find(modId);
+    if (it == rt.mods.end()) return true;
+    // 仅工作线程或已等待它退出的停止线程可移除记录。注销失败时保留回调上下文。
+    // Only the worker or its joiner removes entries. Keep the context alive if retirement fails.
+    if (it->second->registered && !unregisterMod(modId.c_str())) return false;
+    it->second->registered = false;
+    rt.publishedTooltips.erase(modId);
     std::unique_ptr<BridgeMod> removedMod;
     {
         std::lock_guard modsLock(rt.modsMutex);
-        const auto it = rt.mods.find(modId);
-        if (it == rt.mods.end()) return;
         removedMod = std::move(it->second);
         rt.mods.erase(it);
     }
-    if (removedMod->registered) g_api.unregister_mod(modId.c_str());
-    // 等待进行中的回调结束后再释放，避免回调使用已释放的 BridgeMod
-    // Wait for in-flight callbacks before freeing, so no callback touches a freed BridgeMod
-    {
-        std::lock_guard lock(removedMod->mutex);
+    return true;
+}
+
+void UnregisterAll(Runtime& rt, UnregisterFn unregisterMod) {
+    for (auto it = rt.mods.begin(); it != rt.mods.end();) {
+        const auto current = it++;
+        UnregisterIniMod(rt, current->first, unregisterMod);
     }
-    rt.publishedTooltips.erase(modId);
 }
 
 // 完整目录扫描：发现新增与移除的 ini
@@ -471,21 +484,21 @@ void FullScan(Runtime& rt) {
             found.push_back(std::move(path));
         }
     }
+    // 移除
+    // Removed
+    std::vector<std::string> removed;
+    for (const auto& entry : rt.mods) {
+        const bool stillThere = std::any_of(found.begin(), found.end(),
+            [&](const std::wstring& path) { return LowerWide(path) == LowerWide(entry.second->iniPath); });
+        if (!stillThere) removed.push_back(entry.first);
+    }
+    for (const auto& modId : removed) UnregisterIniMod(rt, modId, g_api.unregister_mod);
     // 新增
     // Added
     for (const auto& path : found) {
         const std::string modId = MakeModId(path);
         if (rt.mods.find(modId) == rt.mods.end()) RegisterIniMod(rt, path);
     }
-    // 移除
-    // Removed
-    std::vector<std::string> removed;
-    for (const auto& entry : rt.mods) {
-        const bool stillThere = std::any_of(found.begin(), found.end(),
-            [&](const std::wstring& path) { return MakeModId(path) == entry.first; });
-        if (!stillThere) removed.push_back(entry.first);
-    }
-    for (const auto& modId : removed) UnregisterIniMod(rt, modId);
 }
 
 // 检查已知 mod 的文件变化（ini 本体与元数据源）以及原生模组去重状态
@@ -508,8 +521,7 @@ void CheckKnownMods(Runtime& rt) {
         const bool duplicate = IsDuplicateOfNativeMod(mod, rt.currentLang);
         const bool shouldHide = duplicate || (mod.orphaned && !showOrphaned);
         if (shouldHide) {
-            if (mod.registered) {
-                g_api.unregister_mod(mod.modId.c_str());
+            if (mod.registered && g_api.unregister_mod(mod.modId.c_str())) {
                 mod.registered = false;
                 rt.publishedTooltips.erase(mod.modId);
             }
@@ -561,20 +573,37 @@ DWORD WINAPI WorkerMain(void*) {
         CheckKnownMods(g_runtime);
         if (g_runtime.tick % kFullScanEvery == 0) FullScan(g_runtime);
     }
-    // 停止：注销全部 mod
-    // Stop: unregister all mods
-    while (!g_runtime.mods.empty()) UnregisterIniMod(g_runtime, g_runtime.mods.begin()->first);
     return 0;
 }
 
 } // namespace
 
+#ifdef CMM_UNIT_TESTS
+bool TestIniRetirement() {
+    Runtime rt;
+    for (const char* id : {"first", "second", "third"}) {
+        auto mod = std::make_unique<BridgeMod>();
+        mod->registered = true;
+        mod->modId = id;
+        rt.mods.emplace(id, std::move(mod));
+        rt.publishedTooltips[id] = {};
+    }
+    auto* retained = rt.mods.at("first").get();
+    UnregisterAll(rt, [](const char* id) -> int { return std::string(id) != "first"; });
+    if (rt.mods.size() != 1 || !rt.mods.contains("first") || rt.mods.at("first").get() != retained ||
+        !retained->registered || rt.publishedTooltips.size() != 1 || !rt.publishedTooltips.contains("first"))
+        return false;
+    UnregisterAll(rt, [](const char*) -> int { return 1; });
+    return rt.mods.empty() && rt.publishedTooltips.empty();
+}
+#endif
+
 void Start() {
+    std::lock_guard lifecycle(g_lifecycleMutex);
     if (g_worker) return;
-    std::memset(&g_api, 0, sizeof(g_api));
-    if (!CrimsonModMenu_GetApi(1, &g_api, sizeof(g_api))) return;
+    if (!g_api.register_mod && !CrimsonModMenu_GetApi(1, &g_api, sizeof(g_api))) return;
     if (!CRIMSON_API_HAS(g_api, register_mod) || !CRIMSON_API_HAS(g_api, unregister_mod) ||
-        !CRIMSON_API_HAS(g_api, refresh)) return;
+        !CRIMSON_API_HAS(g_api, set_discard_callback) || !CRIMSON_API_HAS(g_api, refresh)) return;
     g_stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     if (!g_stopEvent) return;
     g_worker = CreateThread(nullptr, 0, &WorkerMain, nullptr, 0, nullptr);
@@ -585,13 +614,15 @@ void Start() {
 }
 
 void Stop() {
-    if (!g_worker) return;
-    SetEvent(g_stopEvent);
-    WaitForSingleObject(g_worker, INFINITE);
-    CloseHandle(g_worker);
-    g_worker = nullptr;
-    CloseHandle(g_stopEvent);
-    g_stopEvent = nullptr;
+    std::lock_guard lifecycle(g_lifecycleMutex);
+    if (g_worker) {
+        if (!SetEvent(g_stopEvent) || WaitForSingleObject(g_worker, INFINITE) != WAIT_OBJECT_0) return;
+        CloseHandle(g_worker);
+        g_worker = nullptr;
+        CloseHandle(g_stopEvent);
+        g_stopEvent = nullptr;
+    }
+    UnregisterAll(g_runtime, g_api.unregister_mod);
 }
 
 bool TogglePlainTextMode(const std::string& modId) {

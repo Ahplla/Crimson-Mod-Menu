@@ -46,6 +46,12 @@ struct NativeInputTestAccess {
         if (id==5) c.CloseFileBrowser();
     }
     static void Expire(UiController& c) { for (auto& exit : c.m_modalExits) exit.started=GetTickCount64()-151; }
+    static void SetClock(UiController& c, ULONGLONG (*clock)()) { c.m_clockForTests = clock; }
+    static bool SelectTab(UiController& c, const std::string& modId, const std::string& tabKey) {
+        return c.SelectPageTab(modId, tabKey, "eng");
+    }
+    static void ReturnToList(UiController& c) { c.ReturnToModListDirect(); }
+    static bool TabHeaderAnimActive(const UiController& c) { return c.m_tabHeaderAnimActive; }
 };
 }
 
@@ -399,6 +405,7 @@ int TestGamepadIconStyles() {
     store.SetNativePlayStationInput(false);
     STYLE_CHECK(store.GetGamepadIconStyle() == GamepadIconStyle::Xbox);
     store.UpdateGamepadIconStyle(static_cast<GamepadIconStyle>(99));
+    STYLE_CHECK(store.GetSnapshot().gamepad_icon_style == GamepadIconStyle::Auto);
     STYLE_CHECK(store.GetGamepadIconStyle() == GamepadIconStyle::Xbox);
     std::printf("[PASS] TestGamepadIconStyles\n");
 #undef STYLE_CHECK
@@ -1246,6 +1253,91 @@ int TestNativeKeyguideAndTabs() {
         NATIVE_CHECK(previewFrame.Draw(previewRecord.batch));
         NATIVE_CHECK(test::WritePng(filename.string().c_str(), previewFrame.Pixels().data(), 1280, 760));
         theme.Release(); FontLoader::Instance().Shutdown();
+    }
+    {
+        // 验证从模组菜单进入模组页面（即使 activeTabIndex 同为 0）及返回模组菜单时都会重启页签切换动画，
+        // 且不会错误播放上一页签栏的退出动画；同一模组内切换页签则保留退出页签下标。
+        // Verify that entering a mod page from the mod menu (even when activeTabIndex stays 0) and returning
+        // to the mod menu both restart the tab transition without replaying an exiting tab from the old bar,
+        // while switching tabs within the same mod preserves tabExitingIndex.
+        static ULONGLONG s_tabAnimFakeTick = 500;
+        auto& registry = ModRegistry::Instance();
+        registry.Clear();
+        CrimsonModRegistration modReg{};
+        modReg.abi_version = CRIMSON_MOD_SETTINGS_ABI_VERSION;
+        modReg.struct_size = sizeof(modReg);
+        modReg.mod_id = "tab_anim_mod";
+        modReg.fallback_name = "Tab Anim Mod";
+        modReg.get_tabs = [](const char*, CrimsonModTabList* out, void*) -> int {
+            static CrimsonModTabDescriptor tabs[] = {
+                {"general", "General"},
+                {"advanced", "Advanced"}
+            };
+            out->tabs = tabs;
+            out->tab_count = 2;
+            return 1;
+        };
+        modReg.get_tab_content = [](const char*, const char*, CrimsonModTabContent* out, void*) -> int {
+            out->sections = nullptr;
+            out->section_count = 0;
+            return 1;
+        };
+        NATIVE_CHECK(registry.RegisterMod(&modReg));
+
+        test::GfxRecord animRecord;
+        animRecord.Attach(1920, 1080);
+        UiController animCtrl;
+        animCtrl.Initialize(&animRecord.surface, GetModuleHandleW(nullptr));
+        NativeInputTestAccess::SetClock(animCtrl, []() -> ULONGLONG { return s_tabAnimFakeTick; });
+        auto& animModel = NativeInputTestAccess::Model(animCtrl);
+
+        // 第 1 帧停留在模组菜单（activeTabIndex == 0）
+        // Frame 1 on the mod menu (activeTabIndex == 0)
+        s_tabAnimFakeTick = 500;
+        animRecord.Begin();
+        NATIVE_CHECK(animCtrl.RenderFrame(&animRecord.surface, 1920, 1080, "eng"));
+        NATIVE_CHECK(!animModel.inDetail);
+        NATIVE_CHECK(animModel.activeTabIndex == 0);
+        NATIVE_CHECK(animModel.tabAnimStartTick == 500);
+        NATIVE_CHECK(!NativeInputTestAccess::TabHeaderAnimActive(animCtrl));
+
+        // 进入模组页面第 0 个页签：activeTabIndex 仍为 0，列表过渡动画重启，但默认已选中的页签标题不播放选中动画
+        // Enter mod page tab 0: activeTabIndex stays 0, list transition restarts, and the default-selected tab header skips the checked animation
+        s_tabAnimFakeTick = 1000;
+        NATIVE_CHECK(NativeInputTestAccess::SelectTab(animCtrl, "tab_anim_mod", "general"));
+        animRecord.Begin();
+        NATIVE_CHECK(animCtrl.RenderFrame(&animRecord.surface, 1920, 1080, "eng"));
+        NATIVE_CHECK(animModel.inDetail);
+        NATIVE_CHECK(animModel.activeTabIndex == 0);
+        NATIVE_CHECK(animModel.tabAnimStartTick == 1000);
+        NATIVE_CHECK(animModel.tabExitingIndex == SIZE_MAX);
+        NATIVE_CHECK(!NativeInputTestAccess::TabHeaderAnimActive(animCtrl));
+
+        // 同一模组内切换到第 1 个页签：重启页签动画并记录退出页签为 0，同时播放页签标题选中动画
+        // Switch to tab 1 within the same mod: restarts the tab animation, records tab 0 as exiting, and plays the tab-header checked animation
+        s_tabAnimFakeTick = 1500;
+        NATIVE_CHECK(NativeInputTestAccess::SelectTab(animCtrl, "tab_anim_mod", "advanced"));
+        animRecord.Begin();
+        NATIVE_CHECK(animCtrl.RenderFrame(&animRecord.surface, 1920, 1080, "eng"));
+        NATIVE_CHECK(animModel.activeTabIndex == 1);
+        NATIVE_CHECK(animModel.tabAnimStartTick == 1500);
+        NATIVE_CHECK(animModel.tabExitingIndex == 0);
+        NATIVE_CHECK(NativeInputTestAccess::TabHeaderAnimActive(animCtrl));
+
+        // 从模组页面返回模组菜单：重启列表过渡动画且无退出页签，默认页签标题不播放选中动画
+        // Return from the mod page to the mod menu: restarts list transition with no exiting tab and no default tab-header checked animation
+        s_tabAnimFakeTick = 2000;
+        NativeInputTestAccess::ReturnToList(animCtrl);
+        animRecord.Begin();
+        NATIVE_CHECK(animCtrl.RenderFrame(&animRecord.surface, 1920, 1080, "eng"));
+        NATIVE_CHECK(!animModel.inDetail);
+        NATIVE_CHECK(animModel.activeTabIndex == 0);
+        NATIVE_CHECK(animModel.tabAnimStartTick == 2000);
+        NATIVE_CHECK(animModel.tabExitingIndex == SIZE_MAX);
+        NATIVE_CHECK(!NativeInputTestAccess::TabHeaderAnimActive(animCtrl));
+
+        animCtrl.Release();
+        registry.Clear();
     }
     assets.ReleaseResources();
     CoUninitialize();

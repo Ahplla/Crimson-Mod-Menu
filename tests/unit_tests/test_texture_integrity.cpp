@@ -1,5 +1,6 @@
 #include "resources/cmm_resource_ids.h"
 #include "overlay/ui/cmm_ui_webp.h"
+#include "overlay/cmm_overlay_assets.h"
 
 #include <windows.h>
 #include <cstdint>
@@ -57,6 +58,13 @@ int TestEmbeddedTextureIntegrity() {
     std::fprintf(stderr, "Texture integrity failed at line %d: %s\n", __LINE__, #condition); return 1; \
 } } while (false)
     const auto module = GetModuleHandleW(nullptr);
+    const auto cursor = cmm::OverlayAssets::Instance().GetSystemMenuCursor(module);
+    ICONINFO info{};
+    TEXTURE_CHECK(cursor && GetIconInfo(cursor, &info));
+    const bool valid = !info.fIcon && info.xHotspot == 0 && info.yHotspot == 0 && info.hbmColor;
+    if (info.hbmColor) DeleteObject(info.hbmColor);
+    if (info.hbmMask) DeleteObject(info.hbmMask);
+    TEXTURE_CHECK(valid);
     std::uint64_t totalBytes = 0;
     for (const auto& item : expected) {
         const auto resource = FindResourceW(module, MAKEINTRESOURCEW(item.id), RT_RCDATA);

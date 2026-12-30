@@ -42,6 +42,15 @@ struct HostConfig {
     MenuBackgroundMode menu_background = MenuBackgroundMode::Automatic;
     unsigned menu_background_opacity = 100;
     unsigned radial_background_opacity = 100;
+    // 跟随游戏最小字体大小设置（读取 user_engine_option_save.xml 的 _uiMinFontSize）。
+    // Follow the game's minimum font size setting (reads _uiMinFontSize from user_engine_option_save.xml).
+    bool        follow_game_font_size = true;
+    // 手动最小字体大小（15–24 px），仅在 follow_game_font_size=false 时生效；15 为默认最小字号。
+    // Manual minimum font size (15-24 px), only used when follow_game_font_size is false; 15 is the default minimum.
+    int         min_font_size = 15;
+    // 从游戏 XML 检测到的 _uiMinFontSize 值（只读实时检测快照，不写回配置文件）；默认 15。
+    // The _uiMinFontSize value detected from the game XML (live detected snapshot, not persisted); defaults to 15.
+    int         game_ui_min_font_size = 15;
     // 自动透明度（仅非 DComp 的 PRESENT 后端生效，默认关闭）。
     // Auto opacity (only effective on the non-DComp PRESENT backend, off by default).
     bool        auto_opacity_enabled = false;
@@ -76,7 +85,7 @@ struct HostConfig {
     // 根轮盘收藏按玩家添加顺序保存；空页签和控件键表示整个模组。
     // Root-wheel favorites preserve insertion order; empty tab and item keys represent the entire mod.
     std::vector<RadialEntry> radial_entries;
-    GamepadIconStyle gamepad_icon_style = GamepadIconStyle::Xbox;
+    GamepadIconStyle gamepad_icon_style = GamepadIconStyle::Auto;
     // 允许模组提交 Toast；关闭时清理活动与等待通知。
     // Allow mod Toast submissions; disabling clears active and waiting notifications.
     bool        toasts_enabled = true;
@@ -205,6 +214,13 @@ public:
     void UpdateMenuBackground(MenuBackgroundMode mode);
     void UpdateMenuBackgroundOpacity(unsigned percent);
     void UpdateRadialBackgroundOpacity(unsigned percent);
+    // 最小字体大小设置：跟随游戏或手动指定（15–24 px）。
+    // Minimum font size settings: follow the game or a manual size (15-24 px).
+    void UpdateFollowGameFontSize(bool follow);
+    void UpdateMinFontSize(int size);
+    // 更新从游戏 XML 检测到的最小字体大小（由后台线程调用，仅更新内存快照）。
+    // Update the detected game minimum font size (called by the background thread; updates the in-memory snapshot only).
+    void UpdateGameUiMinFontSize(int value);
     // 自动透明度设置。
     // Auto opacity settings.
     void UpdateAutoOpacityEnabled(bool enabled);
@@ -251,5 +267,12 @@ private:
     // Atomically write config to the given file (temp file + rename)
     bool WriteConfigFile(const std::wstring& path, const HostConfig& cfg);
 };
+
+// 获取当前生效的最小字体大小（无锁，默认 15，范围 15–24；所有字体按 max(默认字号, min_font_size) 钳制）。
+// Get the active minimum font size (lock-free, default 15, range 15-24; all fonts clamp via max(base_size, min_font_size)).
+int GetEffectiveMinFontSize() noexcept;
+// 无锁读取字体大小快照（生效最小字号、是否跟随游戏、游戏最小字体大小设置）。
+// Lock-free read of the font size snapshot (active min font size, follow-game flag, and game min font size).
+void GetFontSizeSnapshot(int* outMinFontSize, bool* outFollowGame, int* outGameMinFontSize) noexcept;
 
 } // namespace cmm

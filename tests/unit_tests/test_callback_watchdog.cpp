@@ -223,6 +223,7 @@ int TestCallbackWatchdog() {
     ExhaustTimeoutRetries("watch_query");
     WATCH_EXPECT(cmm::AreModCallbacksDisabled("watch_query"));
 
+    // 发生异常后查询必须保持可重试，仅在成功时缓存结果。
     // A fault must leave the query retryable. Cache only the successful result.
     int tabQueries = 0;
     reg = {};

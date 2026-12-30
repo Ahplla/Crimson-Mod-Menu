@@ -5,6 +5,8 @@
 #include "cmm_function_hooks.h"
 #include "cmm_method_hook_pool.h"
 #include "../../core/cmm_log.h"
+#include "../../core/cmm_diagnostics.h"
+#include "../../core/cmm_game_session.h"
 #include "../../core/cmm_com_release.h"
 #include "../../core/cmm_dxgi_module.h"
 
@@ -15,6 +17,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstring>
 #include <mutex>
 #include <optional>
@@ -102,11 +105,10 @@ struct SwapChainWatch {
 // 单条交换链的捕获记录：app/native/hook 三个身份、输出窗口与 D3D12 命令队列（创建期队列或逐缓冲队列）
 // Capture record for one swap chain: app/native/hook identities, output window, and the D3D12 command queue(s)
 struct CapturedD3D12Queue {
-    IDXGISwapChain* appSwapChain = nullptr;
     SwapChainWatch appWatch;
     SwapChainWatch nativeWatch;
     std::uint64_t replacing = 0;
-    IDXGISwapChain* hookSwapChain = nullptr;
+    NativePresentActivity activity;
     std::uintptr_t appSwapChainIdentity = 0;
     std::uintptr_t nativeSwapChainIdentity = 0;
     std::uintptr_t hookSwapChainIdentity = 0;
@@ -115,6 +117,12 @@ struct CapturedD3D12Queue {
     // 帧生成代理底层真实交换链对应的 DIRECT 队列（用于后置合成，避免在游戏主队列上误操作底层后缓冲）
     // DIRECT command queue belonging to the frame-generation proxy's underlying real swap chain (used for post-FG compositing without touching its back buffers on the game queue)
     ID3D12CommandQueue* nativeCommandQueue = nullptr;
+    // 该交换链来自 Intel XeSS-FG 代理（libxess_fg.dll）：未激活后置合成时禁止向代理链提交 D3D12 绘制，防止触发 0x887A002B
+    // True when this swap chain is an Intel XeSS-FG proxy (libxess_fg.dll): skip D3D12 app-chain submit while post-FG is inactive to prevent 0x887A002B
+    bool isXefgProxy = false;
+    // 缓存 app 链与配对原生链是否共享同一 ID3D12Device（用于决定能否走 pre_fg，避免每帧热路径查询 COM）
+    // Cached flag indicating whether the app chain and paired native chain share the same ID3D12Device (gates pre_fg without per-frame COM queries)
+    bool sameDeviceForPreFg = false;
     ResizeQueues appResize;
     ResizeQueues nativeResize;
 
@@ -145,10 +153,11 @@ PresentTarget SelectPresentTarget(IDXGISwapChain* swapChain, std::uintptr_t iden
     std::optional<ResizeQueues> perBuffer;
     {
         std::unique_lock lock(g_capturedD3D12QueueMutex, std::try_to_lock);
-        if (!lock) return target;
+        if (!lock) return {};
         for (auto& captured : g_capturedD3D12Queues) {
             const auto* resize = captured.ForChain(identity);
             if (!resize) continue;
+            if (captured.replacing) return {};
             target.revision = g_captureRevision.load(std::memory_order_acquire);
             target.native = resize == &captured.nativeResize;
             target.perBuffer = resize->observed;
@@ -173,6 +182,8 @@ PresentTarget SelectPresentTarget(IDXGISwapChain* swapChain, std::uintptr_t iden
 // 将淘汰的记录移出捕获表，在锁外释放 COM 引用，避免代理析构时重入。
 // Declare before the lock. A proxy may reenter DXGI during its final Release.
 // One claim can evict every slot and then select an empty destination.
+void ForgetCreatedQueue(std::uintptr_t identity);
+
 struct RetiredCaptures {
     std::array<CapturedD3D12Queue, kMaxCapturedQueues + 1> entries{};
     std::size_t count = 0;
@@ -182,6 +193,9 @@ struct RetiredCaptures {
     }
     ~RetiredCaptures() {
         for (std::size_t i = 0; i < count; ++i) {
+            ForgetCreatedQueue(entries[i].appSwapChainIdentity);
+            ForgetCreatedQueue(entries[i].nativeSwapChainIdentity);
+            ForgetCreatedQueue(entries[i].hookSwapChainIdentity);
             SafeRelease(&entries[i].commandQueue);
             SafeRelease(&entries[i].nativeCommandQueue);
         }
@@ -216,8 +230,8 @@ CapturedD3D12Queue* ClaimCapturedD3D12QueueSlotLocked(
     }
     if (!destination) {
         for (CapturedD3D12Queue& captured : g_capturedD3D12Queues) {
-            if (!captured.appSwapChain && !captured.nativeWatch.chain &&
-                !captured.hookSwapChain) {
+            if (!captured.appSwapChainIdentity && !captured.nativeSwapChainIdentity &&
+                !captured.hookSwapChainIdentity) {
                 destination = &captured;
                 break;
             }
@@ -272,29 +286,6 @@ bool ShouldReplaceOverlayGameWindow(HWND latched, HWND candidate,
     return candidateCaptured && IsWindowVisible(candidate) != FALSE;
 }
 
-// ===== 非阻塞 Resize 状态机（对齐 CrimsonRoute PresentRendererResizeState） =====
-// ===== Non-blocking resize state machine (aligned with CrimsonRoute PresentRendererResizeState) =====
-// 渲染器在 resize 期间的处理状态
-// Renderer handling state during a resize
-enum class PresentRendererResizeState : std::uint8_t {
-// 空闲：正常渲染
-// Idle: normal rendering
-    Idle = 0,
-// 可重试的 resize 失败：释放 GPU 资源，等下一次 Present 重试
-// Retryable resize failure: release GPU resources and retry on the next Present
-    ReleaseForRetry,
-// resize 成功：重新绑定后恢复渲染
-// Resize succeeded: rebind, then resume rendering
-    RebindAfterSuccess
-};
-
-// 判断 resize 的 HRESULT 是否为可重试失败（INVALID_CALL 或 WAS_STILL_DRAWING）
-// Whether the resize HRESULT is a retryable failure (INVALID_CALL or WAS_STILL_DRAWING)
-bool IsRetryableResizeFailure(HRESULT result) noexcept {
-    return result == DXGI_ERROR_INVALID_CALL ||
-        result == DXGI_ERROR_WAS_STILL_DRAWING;
-}
-
 // 交换链钩子状态位：Present、Present1、两种 Resize 入口以及颜色空间通知
 // Swap-chain hook status bits: Present, Present1, both resize entries, and color-space notifications
 constexpr std::uint32_t kSwapChainPresentHook = 0x01u;
@@ -323,19 +314,36 @@ PresentBackend& g_backend = *new PresentBackend;
 PresentBackend& g_preFgBackend = *new PresentBackend(PresentBackend::Role::PreFg);
 ULONGLONG g_preFgRetryAfterTick = 0;
 std::timed_mutex g_overlayRenderMutex;
+std::atomic<bool> g_observeOnly{false};
+bool g_retireBackend = false;
+thread_local bool g_recordingOverlay = false;
+struct RecordingScope {
+    RecordingScope() { g_recordingOverlay = true; }
+    ~RecordingScope() { g_recordingOverlay = false; }
+    RecordingScope(const RecordingScope&) = delete;
+    RecordingScope& operator=(const RecordingScope&) = delete;
+};
+
+std::mutex g_snapshotMutex;
+DxgiPresentHookEngine::BackendSnapshot g_backendSnapshot;
+struct PublishBackendOnExit {
+    ~PublishBackendOnExit() {
+        std::unique_lock lock(g_snapshotMutex, std::try_to_lock);
+        if (!lock) return;
+        g_backendSnapshot = {g_backend.IsBound(), g_backend.IsD3D12(), g_backend.GetWidth(),
+            g_backend.GetHeight(), g_backend.GetColorMode(), g_backend.GetPaperWhiteNits(),
+            g_backend.IsGpuSubmitFailed()};
+    }
+};
 std::mutex g_factoryHookMutex;
 std::mutex g_gameSwapChainHookMutex;
 
 // 注入的帧准备/渲染/请求关闭回调
 // Injected frame-prepare, render, and request-close callbacks
 HMODULE g_selfModule = nullptr;
-// prepare 回调序列化锁：两条交换链可能在不同线程同时进入 Present 钩子。
-// Prepare-callback serialization lock: two swap chains can enter the Present hook on different threads at once.
-// 回调内读写的普通字段必须串行化。
-// The plain fields the callback reads and writes must be serialized.
-// 使用递归锁防止回调内部重入 Present 时自死锁。
-// A recursive mutex prevents self-deadlock when a callback re-enters Present.
-std::recursive_mutex g_prepareCbMutex;
+// 应用链之间不排队，原生链可以在窗口准备期间提交上一批绘制。
+// Application frames never queue behind one another. Native submits can run during preparation.
+std::mutex g_prepareCbMutex;
 PresentFramePrepareCallback g_prepareCb;
 PresentRenderCallback g_renderCb;
 PresentPreFgHasLayersCallback g_hasPreFgLayersCb;
@@ -408,49 +416,31 @@ struct HookSnapshot {
     std::uint64_t revision = 0;
 };
 
-// 在交换链重建或 XeSS-FG 接管前释放呈现后端持有的 GPU 资源，避免旧绑定残留引用
-// Release GPU resources held by the present backends before swap-chain replacement or XeSS-FG takeover so stale bindings do not retain references
-void ReleasePresentRenderersForSwapChainReplacement() {
-    std::unique_lock<std::timed_mutex> lock(g_overlayRenderMutex, std::chrono::milliseconds(250));
-    if (!lock.owns_lock()) return;
-    if (g_preFgBackend.IsBound()) g_preFgBackend.ReleaseGpuResources(true);
-    if (g_backend.IsBound()) g_backend.ReleaseGpuResources(true);
-}
+void ReleasePresentRenderersForSwapChainReplacement(HWND window);
 
 // 在工厂调用之前释放窗口对应的两条链，锁外执行最终 Release。
 // Drop both sides before DXGI checks the HWND. Keep the queue mapping until
 // the factory returns. If creation fails, a live Present can restore the watch.
 std::uint64_t BeginWindowReplacement(HWND window) {
-    if (!window) return 0;
-    SwapChainWatch app, native;
+    if (!window || g_observeOnly.load(std::memory_order_acquire)) return 0;
+    std::array<SwapChainWatch, 2 * kMaxCapturedQueues> dropped{};
+    std::size_t count = 0;
     std::uint64_t ticket = 0;
     {
         std::lock_guard lock(g_capturedD3D12QueueMutex);
         for (auto& capture : g_capturedD3D12Queues) {
             if (capture.outputWindow != window || capture.replacing) continue;
-            app = std::move(capture.appWatch);
-            native = std::move(capture.nativeWatch);
-            capture.replacing = g_captureRevision.fetch_add(1, std::memory_order_acq_rel) + 1;
-            ticket = capture.replacing;
-            break;
+            capture.activity = {};
+            if (capture.appWatch.chain) dropped[count++] = std::move(capture.appWatch);
+            if (capture.nativeWatch.chain) dropped[count++] = std::move(capture.nativeWatch);
+            if (ticket == 0) {
+                ticket = g_captureRevision.fetch_add(1, std::memory_order_acq_rel) + 1;
+            }
+            capture.replacing = ticket;
         }
     }
-    if (ticket != 0) ReleasePresentRenderersForSwapChainReplacement();
+    if (ticket != 0) ReleasePresentRenderersForSwapChainReplacement(window);
     return ticket;
-}
-
-// 释放 CMM 持有的全部交换链 ComPtr 引用，确保 XeSS-FG 初始化时传入的交换链引用计数为 1
-// Drop all swap-chain ComPtr references held by CMM so XeSS-FG sees refcount == 1 during initialization
-void DropAllSwapChainWatches() {
-    std::vector<SwapChainWatch> dropped;
-    {
-        std::lock_guard lock(g_capturedD3D12QueueMutex);
-        for (auto& capture : g_capturedD3D12Queues) {
-            if (capture.appWatch.chain) dropped.push_back(std::move(capture.appWatch));
-            if (capture.nativeWatch.chain) dropped.push_back(std::move(capture.nativeWatch));
-        }
-        g_captureRevision.fetch_add(1, std::memory_order_release);
-    }
 }
 
 void FinishWindowReplacement(std::uint64_t ticket, bool created) {
@@ -463,7 +453,6 @@ void FinishWindowReplacement(std::uint64_t ticket, bool created) {
             capture.replacing = 0;
             if (created) retired.Take(capture);
             else g_captureRevision.fetch_add(1, std::memory_order_release);
-            break;
         }
     }
 }
@@ -487,16 +476,9 @@ void RestoreWatch(IDXGISwapChain* chain, std::uintptr_t identity, std::uint64_t 
 }
 
 std::atomic<int> g_resizeInProgress{0};
-std::atomic<PresentRendererResizeState> g_presentRendererResizeState{
-    PresentRendererResizeState::Idle};
 std::atomic<HWND> g_overlayGameWindow{nullptr};
 std::atomic<ULONGLONG> g_rendererRetryAfterTick{0};
 
-void RequestPresentRebind() {
-    PresentRendererResizeState expected = PresentRendererResizeState::Idle;
-    g_presentRendererResizeState.compare_exchange_strong(
-        expected, PresentRendererResizeState::RebindAfterSuccess, std::memory_order_acq_rel);
-}
 std::atomic<bool> g_firstCaptureLogged{false};
 
 // 最近一帧的呈现统计：帧序号单调递增，QPC 在原 Present 之前读取，帧间隔用于帧率显示
@@ -607,7 +589,6 @@ std::atomic<int> g_presentColorSpaceHintValid{0};
 thread_local std::uintptr_t g_activePresentSwapChainIdentity = 0;
 thread_local std::uintptr_t g_outerPresentSwapChainIdentity = 0;
 thread_local int g_presentHookDepth = 0;
-thread_local bool g_recordingOverlay = false;
 // Present 入口累计调用次数：宿主用它判断我们的钩子是否真的进入了调用链
 // Cumulative Present entry count: the host uses it to tell whether our hook really enters the call chain
 std::atomic<std::uint64_t> g_presentEntryCount{0};
@@ -618,10 +599,6 @@ thread_local int g_createSwapChainDepth = 0;
 thread_local std::uintptr_t g_nestedInternalSwapChainIdentity = 0;
 thread_local IDXGISwapChain* g_nestedInternalSwapChain = nullptr;
 thread_local ID3D12CommandQueue* g_nestedInternalQueue = nullptr;
-// 帧生成后置合成状态：记录底层真实交换链最近一次呈现时间、身份以及共享叠加层纹理是否已就绪
-// Post-FG compositing state: tracks the underlying real swap chain's latest present tick, identity, and whether the shared overlay texture is ready
-std::atomic<ULONGLONG> g_postFgNativePresentTick{0};
-std::atomic<std::uintptr_t> g_postFgNativeSwapChainIdentity{0};
 std::atomic<bool> g_postFgOverlayReady{false};
 // 记录配对原生链的活跃状态，实际提交位置由整帧偏好决定。
 // Track activity of the paired native chain separately from the frame's placement.
@@ -671,6 +648,7 @@ FunctionHook g_createStreamlineDxgiFactory2ExportHook{};
 FunctionHook g_xefgInitFromSwapChainHook{};
 FunctionHook g_xefgInitFromSwapChainDescHook{};
 FunctionHook g_xefgGetSwapChainPtrHook{};
+FunctionHook g_xefgDestroyHook{};
 
 // 原始函数指针保存处（由 MinHook 在安装时填写）
 // Saved original function pointers (filled by MinHook at install time)
@@ -686,131 +664,183 @@ using XefgInitFromSwapChainDescFn = int(__cdecl*)(void*, HWND, const DXGI_SWAP_C
                                                   const DXGI_SWAP_CHAIN_FULLSCREEN_DESC*,
                                                   ID3D12CommandQueue*, IDXGIFactory2*, const void*);
 using XefgGetSwapChainPtrFn = int(__cdecl*)(void*, REFIID, void**);
+using XefgDestroyFn = int(__cdecl*)(void*);
 
 XefgInitFromSwapChainFn g_originalXefgInitFromSwapChain = nullptr;
 XefgInitFromSwapChainDescFn g_originalXefgInitFromSwapChainDesc = nullptr;
 XefgGetSwapChainPtrFn g_originalXefgGetSwapChainPtr = nullptr;
+XefgDestroyFn g_originalXefgDestroy = nullptr;
 
+// 按 XeSS-FG 交换链句柄键控的状态记录，支持多实例并在 xefgSwapChainDestroy 时清理
+// Per-handle XeSS-FG context state table supporting multiple handles and cleanup on xefgSwapChainDestroy
+struct XefgContextEntry {
+    void* handle = nullptr;
+    HWND window = nullptr;
+    Microsoft::WRL::ComPtr<ID3D12CommandQueue> queue;
+    Microsoft::WRL::ComPtr<IDXGISwapChain> nestedSwapChain;
+    Microsoft::WRL::ComPtr<ID3D12CommandQueue> nestedQueue;
+    std::uintptr_t nestedIdentity = 0;
+};
 std::mutex g_xefgStateMutex;
-void* g_xefgLastHandle = nullptr;
-ID3D12CommandQueue* g_xefgLastQueue = nullptr;
-HWND g_xefgLastWindow = nullptr;
-// XeSS-FG 初始化期间捕获的底层真实 DXGI 交换链、身份令牌及直属队列
-// Underlying real DXGI swap chain, identity token, and direct queue captured during XeSS-FG init
-IDXGISwapChain* g_xefgNestedSwapChain = nullptr;
-std::uintptr_t g_xefgNestedIdentity = 0;
-ID3D12CommandQueue* g_xefgNestedQueue = nullptr;
+using XefgContexts = std::array<XefgContextEntry, 16>;
+auto& g_xefgContexts = *new XefgContexts{};
 
-void RememberXefgQueue(void* handle, ID3D12CommandQueue* queue, HWND window) {
-    if (queue) {
-        if (ID3D12CommandQueue* unwrapped = TryUnwrapStreamlineNativeInterface(queue)) {
-            queue = unwrapped;
-        } else {
-            queue->AddRef();
+// 记录每次 CreateSwapChain* 返回的交换链身份与其传入的 DIRECT 命令队列，供嵌套呈现自动配对使用
+// Record each CreateSwapChain* swap-chain identity and its supplied DIRECT command queue for nested-Present auto-pairing
+struct CreatedSwapChainQueueEntry {
+    std::uintptr_t swapChainIdentity = 0;
+    Microsoft::WRL::ComPtr<ID3D12CommandQueue> queue;
+};
+std::mutex g_createdSwapChainQueuesMutex;
+std::vector<CreatedSwapChainQueueEntry> g_createdSwapChainQueues;
+
+void RecordCreatedSwapChainQueue(IDXGISwapChain* swapChain, IUnknown* device) {
+    if (!swapChain || !device) return;
+    const std::uintptr_t identity = CanonicalComIdentityToken(swapChain);
+    if (identity == 0) return;
+    ID3D12CommandQueue* queue = nullptr;
+    if (FAILED(device->QueryInterface(__uuidof(ID3D12CommandQueue),
+                                      reinterpret_cast<void**>(&queue))) ||
+        !queue) {
+        return;
+    }
+    if (ID3D12CommandQueue* unwrapped = TryUnwrapStreamlineNativeInterface(queue)) {
+        queue->Release();
+        queue = unwrapped;
+    }
+    if (queue->GetDesc().Type != D3D12_COMMAND_LIST_TYPE_DIRECT ||
+        !QueueMatchesSwapChainDevice(swapChain, queue)) {
+        queue->Release();
+        return;
+    }
+    Microsoft::WRL::ComPtr<ID3D12CommandQueue> incoming, retired;
+    incoming.Attach(queue);
+    std::lock_guard lock(g_createdSwapChainQueuesMutex);
+    for (auto& entry : g_createdSwapChainQueues) {
+        if (entry.swapChainIdentity == identity) {
+            entry.queue.Swap(incoming);
+            return;
         }
     }
-    ID3D12CommandQueue* previous = nullptr;
-    IDXGISwapChain* previousNestedSwapChain = nullptr;
-    ID3D12CommandQueue* previousNestedQueue = nullptr;
-    {
-        std::lock_guard lock(g_xefgStateMutex);
-        g_xefgLastHandle = handle;
-        previous = g_xefgLastQueue;
-        g_xefgLastQueue = queue;
-        if (window) g_xefgLastWindow = window;
-        previousNestedSwapChain = g_xefgNestedSwapChain;
-        g_xefgNestedSwapChain = nullptr;
-        g_xefgNestedIdentity = 0;
-        previousNestedQueue = g_xefgNestedQueue;
-        g_xefgNestedQueue = nullptr;
+    if (g_createdSwapChainQueues.size() >= 32) {
+        retired = std::move(g_createdSwapChainQueues.front().queue);
+        g_createdSwapChainQueues.erase(g_createdSwapChainQueues.begin());
     }
-    SafeRelease(&previous);
-    SafeRelease(&previousNestedSwapChain);
-    SafeRelease(&previousNestedQueue);
+    g_createdSwapChainQueues.push_back({identity, std::move(incoming)});
 }
 
-void RememberXefgNestedChain(void* handle, IDXGISwapChain* nestedSwapChain,
-                             std::uintptr_t nestedIdentity,
-                             ID3D12CommandQueue* nestedQueue) {
-    if (!nestedSwapChain || nestedIdentity == 0) return;
-    nestedSwapChain->AddRef();
-    if (nestedQueue) nestedQueue->AddRef();
-    IDXGISwapChain* previousNestedSwapChain = nullptr;
-    ID3D12CommandQueue* previousNestedQueue = nullptr;
-    bool stored = false;
-    {
-        std::lock_guard lock(g_xefgStateMutex);
-        if (!handle || !g_xefgLastHandle || g_xefgLastHandle == handle) {
-            previousNestedSwapChain = g_xefgNestedSwapChain;
-            g_xefgNestedSwapChain = nestedSwapChain;
-            g_xefgNestedIdentity = nestedIdentity;
-            previousNestedQueue = g_xefgNestedQueue;
-            g_xefgNestedQueue = nestedQueue;
-            stored = true;
+void ForgetCreatedQueue(std::uintptr_t identity) {
+    if (!identity) return;
+    Microsoft::WRL::ComPtr<ID3D12CommandQueue> retired;
+    std::lock_guard lock(g_createdSwapChainQueuesMutex);
+    for (auto it = g_createdSwapChainQueues.begin(); it != g_createdSwapChainQueues.end(); ++it) {
+        if (it->swapChainIdentity != identity) continue;
+        retired = std::move(it->queue);
+        g_createdSwapChainQueues.erase(it);
+        break;
+    }
+}
+
+struct RetiredNativePair {
+    SwapChainWatch watch;
+    ResizeQueues resize;
+    Microsoft::WRL::ComPtr<ID3D12CommandQueue> queue;
+    std::uintptr_t identity = 0;
+
+    void Take(CapturedD3D12Queue& capture) {
+        identity = capture.nativeSwapChainIdentity;
+        resize = std::exchange(capture.nativeResize, ResizeQueues{});
+        watch = std::move(capture.nativeWatch);
+        queue.Attach(std::exchange(capture.nativeCommandQueue, nullptr));
+    }
+
+    ~RetiredNativePair() { ForgetCreatedQueue(identity); }
+};
+
+void ClearCreatedQueues() {
+    std::vector<CreatedSwapChainQueueEntry> retired;
+    std::lock_guard lock(g_createdSwapChainQueuesMutex);
+    retired.swap(g_createdSwapChainQueues);
+}
+
+ID3D12CommandQueue* FindCreatedSwapChainQueue(std::uintptr_t swapChainIdentity) {
+    if (swapChainIdentity == 0) return nullptr;
+    std::unique_lock lock(g_createdSwapChainQueuesMutex, std::try_to_lock);
+    if (!lock) return nullptr;
+    for (const auto& entry : g_createdSwapChainQueues) {
+        if (entry.swapChainIdentity == swapChainIdentity && entry.queue) {
+            entry.queue->AddRef();
+            return entry.queue.Get();
         }
     }
-    if (stored) {
-        SafeRelease(&previousNestedSwapChain);
-        SafeRelease(&previousNestedQueue);
-    } else {
-        SafeRelease(&nestedSwapChain);
-        SafeRelease(&nestedQueue);
+    return nullptr;
+}
+// 只按精确句柄操作。锁内交换所有权，锁外销毁旧条目，避免最终释放时重入。
+// Match exact handles. Swap ownership under the lock and run final releases outside it.
+void StoreXefgContext(void* handle, HWND window, ID3D12CommandQueue* queue, bool includeNested) {
+    if (!handle || !queue) return;
+    XefgContextEntry next;
+    next.handle = handle;
+    next.window = window;
+    next.queue.Attach(TryUnwrapStreamlineNativeInterface(queue));
+    if (!next.queue) next.queue = queue;
+    if (includeNested && g_nestedInternalSwapChain && g_nestedInternalSwapChainIdentity) {
+        next.nestedSwapChain = g_nestedInternalSwapChain;
+        next.nestedQueue = g_nestedInternalQueue;
+        next.nestedIdentity = g_nestedInternalSwapChainIdentity;
     }
+    std::lock_guard lock(g_xefgStateMutex);
+    XefgContextEntry* empty = nullptr;
+    for (auto& entry : g_xefgContexts) {
+        if (entry.handle == handle) {
+            std::swap(entry, next);
+            return;
+        }
+        if (!entry.handle) empty = &entry;
+    }
+    if (empty) *empty = std::move(next);
 }
 
-bool AcquireXefgNestedChain(void* handle, IDXGISwapChain** outSwapChain,
-                            std::uintptr_t* outIdentity,
-                            ID3D12CommandQueue** outQueue) {
-    if (outSwapChain) *outSwapChain = nullptr;
-    if (outIdentity) *outIdentity = 0;
-    if (outQueue) *outQueue = nullptr;
+XefgContextEntry ReadXefgContext(void* handle, HWND window) {
+    if (!handle) return {};
     std::lock_guard lock(g_xefgStateMutex);
-    if (!g_xefgNestedSwapChain || g_xefgNestedIdentity == 0 ||
-        (handle && g_xefgLastHandle && g_xefgLastHandle != handle)) {
-        return false;
+    for (auto& entry : g_xefgContexts) {
+        if (entry.handle != handle) continue;
+        if (window) entry.window = window;
+        return entry;
     }
-    g_xefgNestedSwapChain->AddRef();
-    if (outSwapChain) *outSwapChain = g_xefgNestedSwapChain;
-    if (outIdentity) *outIdentity = g_xefgNestedIdentity;
-    if (g_xefgNestedQueue && outQueue) {
-        g_xefgNestedQueue->AddRef();
-        *outQueue = g_xefgNestedQueue;
-    }
-    return true;
+    return {};
 }
 
-ID3D12CommandQueue* AcquireXefgQueue(void* handle) {
+HWND ReleaseXefgNestedChain(void* handle) {
+    if (!handle) return nullptr;
+    XefgContextEntry retired;
     std::lock_guard lock(g_xefgStateMutex);
-    if (!g_xefgLastQueue || (handle && g_xefgLastHandle && g_xefgLastHandle != handle)) return nullptr;
-    g_xefgLastQueue->AddRef();
-    return g_xefgLastQueue;
+    for (auto& entry : g_xefgContexts) {
+        if (entry.handle != handle) continue;
+        retired.nestedSwapChain = std::move(entry.nestedSwapChain);
+        retired.nestedQueue = std::move(entry.nestedQueue);
+        entry.nestedIdentity = 0;
+        return entry.window;
+    }
+    return nullptr;
 }
 
-HWND ReadXefgWindow(void* handle) {
+void RemoveXefgHandle(void* handle) {
+    if (!handle) return;
+    XefgContextEntry retired;
     std::lock_guard lock(g_xefgStateMutex);
-    if (handle && g_xefgLastHandle && g_xefgLastHandle != handle) return nullptr;
-    return g_xefgLastWindow;
+    for (auto& entry : g_xefgContexts) {
+        if (entry.handle != handle) continue;
+        std::swap(entry, retired);
+        return;
+    }
 }
 
 void ClearXefgState() {
-    ID3D12CommandQueue* previous = nullptr;
-    IDXGISwapChain* previousNestedSwapChain = nullptr;
-    ID3D12CommandQueue* previousNestedQueue = nullptr;
-    {
-        std::lock_guard lock(g_xefgStateMutex);
-        g_xefgLastHandle = nullptr;
-        previous = g_xefgLastQueue;
-        g_xefgLastQueue = nullptr;
-        g_xefgLastWindow = nullptr;
-        previousNestedSwapChain = g_xefgNestedSwapChain;
-        g_xefgNestedSwapChain = nullptr;
-        g_xefgNestedIdentity = 0;
-        previousNestedQueue = g_xefgNestedQueue;
-        g_xefgNestedQueue = nullptr;
-    }
-    SafeRelease(&previous);
-    SafeRelease(&previousNestedSwapChain);
-    SafeRelease(&previousNestedQueue);
+    XefgContexts retired{};
+    std::lock_guard lock(g_xefgStateMutex);
+    retired.swap(g_xefgContexts);
 }
 
 // 颜色通知可能从驱动内部重入。只交接数值，锁内不调用任何外部接口。
@@ -841,9 +871,115 @@ void ApplyPendingColor(std::uintptr_t identity, std::uintptr_t pairedIdentity) {
 
 // ===== Present 核心渲染与非阻塞状态维护 =====
 // ===== Core Present rendering and non-blocking resize-state upkeep =====
-// 在游戏 Present 之前渲染叠加层：按需绑定后端（D3D12 优先、D3D11 回退）并提交渲染
-// Render the overlay before the game's Present: bind the backend on demand (D3D12 first, D3D11 fallback) and submit
- void RenderPresentOverlay(IDXGISwapChain* swapChain, UINT flags) {
+// 后端提交失败必须等围栏完成后销毁，普通尺寸变化允许复用健康的管线。
+// Drain a failed backend before reuse. Healthy pipelines survive ordinary resizes.
+bool RecoverFailedBackend() {
+    if (g_preFgBackend.IsGpuSubmitFailed()) g_preFgBackend.TryReleaseGpuResourcesWithoutWait();
+    if (g_backend.IsGpuSubmitFailed() || g_retireBackend) {
+        g_postFgOverlayReady.store(false, std::memory_order_release);
+        if (!g_backend.TryReleaseGpuResourcesWithoutWait()) return false;
+        g_retireBackend = false;
+    }
+    return true;
+}
+
+void ReleasePresentRenderersForSwapChainReplacement(HWND window) {
+    if (g_recordingOverlay) return;
+    RecordingScope recording;
+    std::lock_guard lock(g_overlayRenderMutex);
+    PublishBackendOnExit publish;
+    if (g_preFgBackend.GetBoundWindow() == window) g_preFgBackend.ReleaseGpuResources(true);
+    if (g_backend.GetBoundWindow() != window) return;
+    g_postFgOverlayReady.store(false, std::memory_order_release);
+    g_backend.ReleaseGpuResources(true);
+    g_retireBackend = g_backend.IsBound();
+}
+
+void RecordApplicationFrame(std::uintptr_t identity, HWND window) {
+    LARGE_INTEGER now{}, frequency{};
+    FrameStats::Snapshot sample;
+    const auto hwnd = reinterpret_cast<std::uintptr_t>(window);
+    if (!QueryPerformanceCounter(&now) || !QueryPerformanceFrequency(&frequency) ||
+        !g_frameStats.Record(identity, hwnd, hwnd, false, now.QuadPart, frequency.QuadPart, &sample)) return;
+    g_presentedFrameCounter.fetch_add(1, std::memory_order_relaxed);
+    Diagnostics::Instance().Tick(sample.index, sample.rawSeconds);
+}
+
+// 分开测量进入原始 Present 前的工作与原始调用耗时。外层原始调用可能包含嵌套呈现。
+// Measure pre-Present work separately from the original call. Outer calls can include nested presents.
+struct PresentTiming {
+    using Clock = std::chrono::steady_clock;
+    using Milliseconds = std::chrono::duration<double, std::milli>;
+    const bool enabled = Diagnostics::Instance().Enabled();
+    const Clock::time_point start = enabled ? Clock::now() : Clock::time_point{};
+    bool gameWindow = false;
+    bool native = false;
+    bool busy = false;
+    Clock::duration prepare{};
+
+    void Finish(Clock::time_point forwarded, UINT sync, UINT flags, HRESULT status) const {
+        const auto end = Clock::now();
+        const double overlayMs = Milliseconds(forwarded - start).count();
+        const double originalMs = Milliseconds(end - forwarded).count();
+        const double prepareMs = Milliseconds(prepare).count();
+        struct Window {
+            unsigned generation = 0;
+            unsigned long long frames = 0, skipped = 0;
+            Clock::time_point since{};
+            double overlay = 0, original = 0, maxOverlay = 0, maxOriginal = 0, maxPrepare = 0;
+            double peakBefore = 0, peakPrepare = 0;
+            UINT peakSync = 0, peakFlags = 0;
+            HRESULT peakStatus = S_OK;
+            bool foreground = false;
+            GameMenuState gameMenu = GameMenuState::Unknown;
+        };
+        static std::mutex mutex;
+        static Window intervals[2];
+        std::unique_lock lock(mutex, std::try_to_lock);
+        if (!lock) return;
+        auto& window = intervals[native ? 1 : 0];
+        const auto& diagnostics = Diagnostics::Instance();
+        const auto generation = diagnostics.SettingsGeneration();
+        if (!window.frames || window.generation != generation) {
+            window = {};
+            window.generation = generation;
+            window.since = start;
+        }
+        ++window.frames;
+        window.skipped += busy;
+        window.overlay += overlayMs;
+        window.original += originalMs;
+        window.maxOverlay = std::max(window.maxOverlay, overlayMs);
+        window.maxPrepare = std::max(window.maxPrepare, prepareMs);
+        // 将最慢的原始调用与同一帧的宿主耗时和返回状态配对。
+        // Pair the slowest forwarded call with host timings and status from that exact frame.
+        if (originalMs > window.maxOriginal) {
+            window.maxOriginal = originalMs;
+            window.peakBefore = overlayMs;
+            window.peakPrepare = prepareMs;
+            window.peakSync = sync;
+            window.peakFlags = flags;
+            window.peakStatus = status;
+            window.foreground = GetForegroundWindow() == g_overlayGameWindow.load(std::memory_order_acquire);
+            window.gameMenu = GetGameMenuState();
+        }
+        if (end - window.since < std::chrono::seconds(diagnostics.PeriodSeconds())) return;
+        const auto result = std::exchange(window, Window{});
+        lock.unlock();
+        LogInfo("diag_present chain=%s calls=%llu lock_skips=%llu before_avg_ms=%.3f before_max_ms=%.3f "
+                "prepare_max_ms=%.3f original_avg_ms=%.3f original_max_ms=%.3f "
+                "peak_before_ms=%.3f peak_prepare_ms=%.3f peak_sync=%u peak_flags=0x%x peak_hr=0x%08lx "
+                "peak_foreground=%d peak_game_menu=%s",
+                native ? "inner" : "app", result.frames, result.skipped,
+                result.overlay / result.frames, result.maxOverlay, result.maxPrepare,
+                result.original / result.frames, result.maxOriginal, result.peakBefore, result.peakPrepare,
+                result.peakSync, result.peakFlags, static_cast<unsigned long>(result.peakStatus), result.foreground,
+                result.gameMenu == GameMenuState::Open ? "open" :
+                result.gameMenu == GameMenuState::Closed ? "closed" : "unknown");
+    }
+};
+
+void RenderPresentOverlay(IDXGISwapChain* swapChain, UINT flags, PresentTiming& timing) {
     if (!swapChain || (flags & DXGI_PRESENT_TEST) != 0 ||
         !IsRuntimeHooksActive() ||
         g_resizeInProgress.load(std::memory_order_acquire) != 0) {
@@ -886,15 +1022,22 @@ void ApplyPendingColor(std::uintptr_t identity, std::uintptr_t pairedIdentity) {
     // 识别交换链角色：应用边界交换链执行输入准备与 GPU 命令绘制；若存在独立的帧生成底层真实交换链，则在真实呈现边界上将叠加层合成到每一帧（真实帧与插帧），消除帧生成时的 UI 闪烁。
     // Classify swap-chain roles: the application boundary prepares input and records GPU commands; when frame generation exposes a distinct real swap chain, composite the overlay at its present boundary onto real and generated frames.
     const auto swapChainIdentity = CanonicalComIdentityToken(swapChain);
+    timing.gameWindow = g_presentHookDepth == 1;
+    if (g_observeOnly.load(std::memory_order_acquire)) {
+        if (g_presentHookDepth == 1) RecordApplicationFrame(swapChainIdentity, gameWindow);
+        return;
+    }
     std::uintptr_t pairedAppIdentity = 0;
     bool isNativePostFgSwapChain = false;
+    bool matchedAppIsXefgProxy = false;
+    bool matchedSameDeviceForPreFg = false;
     std::uint64_t restoreRevision = 0;
-    Microsoft::WRL::ComPtr<IDXGISwapChain> pairedNativeSwapChain;
+    std::uint64_t revision = 0;
     std::uintptr_t pairedNativeIdentity = 0;
-    ID3D12CommandQueue* pairedNativeQueue = nullptr;
     {
+        RetiredNativePair previousPair;
         std::unique_lock captureLock(g_capturedD3D12QueueMutex, std::try_to_lock);
-        if (!captureLock) return;
+        if (!captureLock) { timing.busy = true; return; }
         bool hasWindowCapture = false;
         bool matchedAppChain = false;
         for (auto& capture : g_capturedD3D12Queues) {
@@ -911,6 +1054,7 @@ void ApplyPendingColor(std::uintptr_t identity, std::uintptr_t pairedIdentity) {
                 isNativePostFgSwapChain = true;
                 pairedAppIdentity = capture.appSwapChainIdentity;
                 if (!capture.nativeCommandQueue && !capture.nativeResize.observed) return;
+                capture.activity.Native(GetTickCount64());
                 break;
             }
             // 若外层帧生成代理转发了 QI(IUnknown) 导致应用链与中间代理身份重合，则在此处把实际触发嵌套 Present 的底层真实交换链自动配对为原生链
@@ -922,106 +1066,79 @@ void ApplyPendingColor(std::uintptr_t identity, std::uintptr_t pairedIdentity) {
                 capture.appSwapChainIdentity == g_outerPresentSwapChainIdentity &&
                 !capture.replacing &&
                 capture.outputWindow == gameWindow) {
-                ID3D12CommandQueue* candidateQueue = capture.nativeCommandQueue
-                    ? capture.nativeCommandQueue : capture.commandQueue;
-                const bool devMatch = candidateQueue && QueueMatchesSwapChainDevice(swapChain, candidateQueue);
-                if (devMatch) {
-                    capture.nativeWatch.AttachViews(swapChain);
-                    capture.nativeSwapChainIdentity = swapChainIdentity;
-                    if (!capture.nativeCommandQueue) {
-                        capture.nativeCommandQueue = candidateQueue;
-                        capture.nativeCommandQueue->AddRef();
-                    }
-                    g_captureRevision.fetch_add(1, std::memory_order_release);
-                    isNativePostFgSwapChain = true;
-                    pairedAppIdentity = capture.appSwapChainIdentity;
-                    LogInfo("post_fg_nested_chain_paired=1; app=0x%llx; native=0x%llx",
-                            static_cast<unsigned long long>(pairedAppIdentity),
-                            static_cast<unsigned long long>(swapChainIdentity));
-                    break;
-                } else {
-                    static std::atomic<bool> s_loggedPairSkip{false};
-                    if (!s_loggedPairSkip.exchange(true, std::memory_order_acq_rel)) {
-                        LogWarn("post_fg_nested_pair_skipped=1; app=0x%llx; inner=0x%llx; has_queue=%d; dev_match=%d",
-                                static_cast<unsigned long long>(g_outerPresentSwapChainIdentity),
-                                static_cast<unsigned long long>(swapChainIdentity),
-                                candidateQueue ? 1 : 0, devMatch ? 1 : 0);
-                    }
+                // 设备相同不代表队列相同。仅接受该内层链创建时记录的队列。
+                // Matching devices do not prove queue ownership. Require the inner factory queue.
+                const auto observed = g_captureRevision.load(std::memory_order_acquire);
+                captureLock.unlock();
+                Microsoft::WRL::ComPtr<ID3D12CommandQueue> queue;
+                queue.Attach(FindCreatedSwapChainQueue(swapChainIdentity));
+                if (!queue || !QueueMatchesSwapChainDevice(swapChain, queue.Get())) return;
+                SwapChainWatch watch;
+                watch.AttachViews(swapChain);
+                if (!captureLock.try_lock()) return;
+                if (observed != g_captureRevision.load(std::memory_order_acquire) || capture.replacing) {
+                    captureLock.unlock();
+                    return;
                 }
+                previousPair.Take(capture);
+                g_postFgOverlayReady.store(false, std::memory_order_release);
+                capture.nativeWatch = std::move(watch);
+                capture.nativeSwapChainIdentity = swapChainIdentity;
+                capture.nativeCommandQueue = queue.Detach();
+                capture.activity.Native(GetTickCount64());
+                capture.sameDeviceForPreFg = !capture.isXefgProxy && capture.appWatch.chain &&
+                    QueueMatchesSwapChainDevice(capture.appWatch.chain.Get(), capture.nativeCommandQueue);
+                g_captureRevision.fetch_add(1, std::memory_order_release);
+                isNativePostFgSwapChain = true;
+                pairedAppIdentity = capture.appSwapChainIdentity;
+                break;
             }
             if (capture.outputWindow == gameWindow && capture.appSwapChainIdentity != 0) {
                 hasWindowCapture = true;
                 if (capture.appSwapChainIdentity == swapChainIdentity) {
                     matchedAppChain = true;
+                    matchedAppIsXefgProxy = capture.isXefgProxy;
+                    matchedSameDeviceForPreFg = capture.sameDeviceForPreFg;
                     if (capture.nativeWatch.chain &&
                         capture.nativeSwapChainIdentity != 0 &&
                         capture.nativeSwapChainIdentity != capture.appSwapChainIdentity &&
                         (capture.nativeResize.observed ? capture.nativeResize.count != 0
                                                        : capture.nativeCommandQueue != nullptr)) {
-                        pairedNativeSwapChain = capture.nativeWatch.chain;
                         pairedNativeIdentity = capture.nativeSwapChainIdentity;
-                        // 此处仅用于绑定设备，实际提交按当前缓冲选择队列。
-                        // Only used to bind the device. The native Present selects its own buffer.
-                        pairedNativeQueue = capture.nativeResize.observed
-                            ? capture.nativeResize.buffers[0].Get() : capture.nativeCommandQueue;
-                        pairedNativeQueue->AddRef();
                     }
                 }
             }
         }
         if (!isNativePostFgSwapChain && hasWindowCapture && !matchedAppChain) return;
+        revision = g_captureRevision.load(std::memory_order_acquire);
     }
-    struct ReleasePairedQueue {
-        ID3D12CommandQueue*& q;
-        ~ReleasePairedQueue() { SafeRelease(&q); }
-    } releasePairedQueue{pairedNativeQueue};
-    if (restoreRevision) RestoreWatch(swapChain, swapChainIdentity, restoreRevision);
+    if (isNativePostFgSwapChain && restoreRevision) RestoreWatch(swapChain, swapChainIdentity, restoreRevision);
 
     // 帧生成底层真实交换链呈现路径：只做轻量 D3D12 纹理合成，不运行 g_prepareCb、模组回调或帧率统计
     // Frame-generation underlying real swap-chain present path: lightweight D3D12 texture composite only, never running g_prepareCb, mod callbacks or frame stats
     if (isNativePostFgSwapChain) {
+        timing.native = true;
+        timing.gameWindow = true;
         static std::atomic<bool> s_loggedNativePresentEntry{false};
         if (!s_loggedNativePresentEntry.exchange(true, std::memory_order_acq_rel)) {
             LogInfo("post_fg_native_present_seen=1; swap_chain=0x%llx; app=0x%llx",
                     static_cast<unsigned long long>(swapChainIdentity),
                     static_cast<unsigned long long>(pairedAppIdentity));
         }
-        g_postFgNativeSwapChainIdentity.store(swapChainIdentity, std::memory_order_release);
-        g_postFgNativePresentTick.store(GetTickCount64(), std::memory_order_release);
+        // 最小化期间游戏仍在低频 Present，必须继续合成叠加层，避免恢复窗口时 DWM 先显示出无菜单的裸缓冲而闪烁
+        // The game still presents at a low rate while minimized; keep compositing so DWM never restores a bare back buffer without the overlay and flickers
         if (!HasDrawableSwapChainHooks(
-                g_dxgiSwapChainHookStatusMask.load(std::memory_order_acquire)) ||
-            IsIconic(gameWindow)) {
+                g_dxgiSwapChainHookStatusMask.load(std::memory_order_acquire))) {
             return;
         }
-        if (!g_postFgOverlayReady.load(std::memory_order_acquire) &&
-            g_presentRendererResizeState.load(std::memory_order_acquire) ==
-                PresentRendererResizeState::Idle) {
-            return;
-        }
+        if (!g_postFgOverlayReady.load(std::memory_order_acquire)) return;
         std::unique_lock lock(g_overlayRenderMutex, std::try_to_lock);
-        if (!lock) return;
+        if (!lock) { timing.busy = true; return; }
+        if (revision != g_captureRevision.load(std::memory_order_acquire)) return;
+        PublishBackendOnExit publish;
         if (g_resizeInProgress.load(std::memory_order_acquire) != 0) return;
         ApplyPendingColor(swapChainIdentity, pairedAppIdentity);
-        const PresentRendererResizeState resizeState =
-            g_presentRendererResizeState.load(std::memory_order_acquire);
-        if (resizeState != PresentRendererResizeState::Idle) {
-            if (g_backend.TryReleaseGpuResourcesWithoutWait()) {
-                PresentRendererResizeState expected = resizeState;
-                if (!g_presentRendererResizeState.compare_exchange_strong(
-                        expected, PresentRendererResizeState::Idle,
-                        std::memory_order_acq_rel)) {
-                    return;
-                }
-            } else if (resizeState != PresentRendererResizeState::RebindAfterSuccess ||
-                       !g_backend.CanSubmitOn(swapChain)) {
-                // 与主路径同一口径：ReleaseForRetry 必须让出后台缓冲给游戏重试 resize；旧绑定不匹配
-                // （尺寸或格式真正变化）也无法继续绘制，两种情况本帧都跳过。
-                // Same rule as the main path: ReleaseForRetry must yield the back buffers for the game's resize
-                // retry, and a mismatched binding (size or format really changed) cannot keep drawing; both skip
-                // this frame.
-                return;
-            }
-        }
+        if (!RecoverFailedBackend()) return;
         // 即使推迟重绑也不能重放已在插帧前消费的批次。
         // A deferred rebind must never replay a batch consumed before frame generation.
         if (!g_postFgOverlayReady.load(std::memory_order_acquire)) return;
@@ -1042,21 +1159,18 @@ void ApplyPendingColor(std::uintptr_t identity, std::uintptr_t pairedIdentity) {
         const auto res = g_backend.SubmitPreparedOverlay(target);
         if (res.swapChainChanged || g_backend.IsGpuSubmitFailed()) {
             g_postFgOverlayReady.store(false, std::memory_order_release);
-            RequestPresentRebind();
         }
         return;
     }
 
-    // 未进入 drawable 的交换链也先完成热键与窗口树准备；渲染仅在完整钩子链可用时继续。
-    // Prepare hotkeys and the window tree even before a drawable swap chain is captured; rendering continues only when the complete hook chain is ready.
-    // 整个回调在 prepare 锁内串行执行，避免两条交换链在不同线程并发读写回调内的普通字段。
-    // The whole callback runs serialized under the prepare lock so two swap chains on different threads cannot concurrently
-    // read and write the callback's plain fields.
-    bool shouldDraw = false;
-    {
-        std::lock_guard prepareLock(g_prepareCbMutex);
-        shouldDraw = g_prepareCb ? g_prepareCb(gameWindow) : false;
-    }
+    RecordApplicationFrame(swapChainIdentity, gameWindow);
+    // 准备期间不借用原生链，准备完成后按代次重新确认窗口绑定。
+    // Prepare without borrowing the native chain, then verify the binding generation.
+    std::unique_lock application(g_prepareCbMutex, std::try_to_lock);
+    if (!application) { timing.busy = true; return; }
+    const auto prepareStart = timing.enabled ? PresentTiming::Clock::now() : PresentTiming::Clock::time_point{};
+    const bool shouldDraw = g_prepareCb && g_prepareCb(gameWindow);
+    if (timing.enabled) timing.prepare = PresentTiming::Clock::now() - prepareStart;
     if (!shouldDraw) {
         g_postFgOverlayReady.store(false, std::memory_order_release);
     }
@@ -1066,106 +1180,37 @@ void ApplyPendingColor(std::uintptr_t identity, std::uintptr_t pairedIdentity) {
     }
 
     std::unique_lock lock(g_overlayRenderMutex, std::try_to_lock);
-    if (!lock) {
-        g_postFgOverlayReady.store(false, std::memory_order_release);
-        return;
+    if (!lock) { timing.busy = true; return; }
+    if (g_resizeInProgress.load(std::memory_order_acquire) != 0 ||
+        revision != g_captureRevision.load(std::memory_order_acquire)) return;
+    PublishBackendOnExit publish;
+    if (restoreRevision) RestoreWatch(swapChain, swapChainIdentity, restoreRevision);
+    if (!RecoverFailedBackend() || !shouldDraw) return;
+    Microsoft::WRL::ComPtr<IDXGISwapChain> pairedNativeSwapChain;
+    Microsoft::WRL::ComPtr<ID3D12CommandQueue> queueOwner;
+    ULONGLONG nativePresentTick = 0;
+    bool postFgActive = false;
+    if (pairedNativeIdentity) {
+        std::unique_lock capture(g_capturedD3D12QueueMutex, std::try_to_lock);
+        if (!capture) { timing.busy = true; return; }
+        if (revision != g_captureRevision.load(std::memory_order_acquire)) return;
+        for (auto& entry : g_capturedD3D12Queues) {
+            if (entry.replacing || entry.appSwapChainIdentity != swapChainIdentity ||
+                entry.nativeSwapChainIdentity != pairedNativeIdentity) continue;
+            pairedNativeSwapChain = entry.nativeWatch.chain;
+            nativePresentTick = entry.activity.lastNative;
+            postFgActive = entry.activity.App(GetTickCount64());
+            queueOwner = entry.nativeResize.observed ? entry.nativeResize.buffers[0].Get() : entry.nativeCommandQueue;
+            break;
+        }
+        if (!pairedNativeSwapChain || !queueOwner) return;
     }
+    auto* pairedNativeQueue = queueOwner.Get();
     ApplyPendingColor(swapChainIdentity, pairedNativeIdentity);
-    // 只有通过窗口与代理筛选的呈现入口才发布帧信息；回调读取的是同一完整快照。
-    // Only a present passing window and proxy filters publishes frame data; callbacks read one coherent snapshot.
-    LARGE_INTEGER presentTime{}, frequency{};
-    if (QueryPerformanceCounter(&presentTime) && QueryPerformanceFrequency(&frequency)) {
-        if (g_frameStats.Record(swapChainIdentity, reinterpret_cast<std::uintptr_t>(swapChainWindow),
-                                reinterpret_cast<std::uintptr_t>(gameWindow), false, presentTime.QuadPart, frequency.QuadPart)) {
-            // 帧号计数器与帧统计接受同一口径的呈现帧：通过窗口与代理过滤才递增。
-            // The frame counter follows the same accepted-present rule as the frame stats: only presents
-            // passing the window and proxy filters increment it.
-            g_presentedFrameCounter.fetch_add(1, std::memory_order_relaxed);
-        }
-    }
-    const PresentRendererResizeState resizeStateBeforeLock =
-        g_presentRendererResizeState.load(std::memory_order_acquire);
-    if (!shouldDraw &&
-        resizeStateBeforeLock == PresentRendererResizeState::Idle) {
-        return;
-    }
-    if (IsIconic(gameWindow)) return;
-
-    // 持锁后再查一次：另一线程的 resize 可能在入口检查之后才开始
-    // Re-check under the lock: a resize on another thread may have started after the entry check
     if (g_resizeInProgress.load(std::memory_order_acquire) != 0) return;
-
-    const PresentRendererResizeState resizeState =
-        g_presentRendererResizeState.load(std::memory_order_acquire);
-// ReleaseForRetry / RebindAfterSuccess：无等待释放旧资源（GPU 未完成则下一帧再试），成功后转回 Idle 并按当前描述重新绑定。
-// ReleaseForRetry / RebindAfterSuccess: release stale resources without waiting (retry next frame if the GPU is not done), then go back to Idle and rebind from the current desc.
-// 后端不跨帧持有 backbuffer，重绑不会妨碍游戏重试 ResizeBuffers；游戏若从不重试，也不会永久停在 ReleaseForRetry。
-// The backend holds no back buffer across frames, so rebinding cannot block a ResizeBuffers retry; if the game never retries, we no longer stay in ReleaseForRetry forever.
-    if (resizeState != PresentRendererResizeState::Idle) {
-        if (g_backend.TryReleaseGpuResourcesWithoutWait()) {
-            PresentRendererResizeState expected = resizeState;
-            if (!g_presentRendererResizeState.compare_exchange_strong(
-                    expected, PresentRendererResizeState::Idle,
-                    std::memory_order_acq_rel)) {
-                return;
-            }
-        } else if (resizeState != PresentRendererResizeState::RebindAfterSuccess ||
-                   !g_backend.CanSubmitOn(swapChain)) {
-            // GPU 占用推迟释放时仍必须跳帧的两种情况：ReleaseForRetry 要让出后台缓冲，给游戏重试
-            // ResizeBuffers 让路；RebindAfterSuccess 但旧绑定已与交换链不匹配（尺寸或格式真正变化），
-            // 旧资源无法正确绘制新后台缓冲。二者都只能等 GPU 排空后重绑。
-            // Two cases still skip the frame when a busy GPU defers the release: ReleaseForRetry must yield the
-            // back buffers so the game's ResizeBuffers retry can succeed; under RebindAfterSuccess a binding that
-            // no longer matches the swap chain (size or format really changed) cannot draw the new back buffers
-            // correctly. Both wait for the GPU to drain and then rebind.
-            return;
-        }
-        // RebindAfterSuccess 且旧绑定仍匹配（Alt+Tab 最常见的同分辨率 resize）：GPU 忙只是推迟释放，
-        // 本帧继续用旧绑定合成叠加层，避免把无叠加层的原游戏帧直接呈现出来造成闪烁；释放与重绑
-        // 顺延到之后 GPU 空闲的帧再执行。后端不跨帧持有后台缓冲，逐帧重新获取，旧绑定可直接画进
-        // resize 后的新后台缓冲。
-        // RebindAfterSuccess with a still-matching binding (the usual same-resolution resize on Alt+Tab): a busy
-        // GPU only defers the release, so keep compositing the overlay with the old binding this frame instead of
-        // presenting the bare game frame and flickering; the release and rebind slide to a later frame once the
-        // GPU drains. The backend holds no back buffer across frames and re-fetches it every frame, so the old
-        // binding draws straight into the post-resize back buffers.
-    }
-    if (!shouldDraw) return;
 
     const ULONGLONG now = GetTickCount64();
     if (now < g_rendererRetryAfterTick.load(std::memory_order_relaxed)) return;
-
-    // 配对链活跃时整帧共用一份录制，只有未在插帧前提交的批次才交给原生链。
-    // With a live pair, only recordings left unconsumed before FG go to the native chain.
-    // 存活判定带迟滞（hysteresis）：原生链一旦确认存活（身份匹配且有呈现记录），静默宽限期放宽到
-    // kPostFgSilenceGraceMs，而不是 250ms 硬超时。always-on-top 窗口（如 StrokesPlus.net）显示/隐藏时，
-    // DWM 会在独立翻转与合成翻转之间切换、Streamline FG 也可能随之暂停，原生链短暂停止呈现而应用链照常
-    // 呈现；250ms 硬超时会让本线程在“只录制供原生链合成”与“直接渲染提交”之间来回翻转——每次翻转都会清掉
-    // g_postFgOverlayReady（原生链随之停止合成，叠加层整帧消失）、在应用链上重放完整渲染（叠加层被烘进 FG
-    // 输入帧，恢复合成后再次叠加形成重影），还可能触发重绑并释放游戏帧副本纹理，表现为叠加层闪烁。
-    // alt+tab 时游戏整体停止呈现、Present 钩子不再被调用，不存在这种半在线翻转，行为不受影响；帧生成真正
-    // 关闭时原生链通常被销毁重建（配对身份变化或记录被淘汰），会立即回退，不受宽限期拖累。
-    // Liveness check with hysteresis: once the native chain is confirmed alive (identity matched and has a
-    // present record), the silence grace widens to kPostFgSilenceGraceMs instead of a hard 250ms timeout.
-    // When an always-on-top window (e.g. StrokesPlus.net) shows/hides, DWM switches between independent and
-    // composed flip and Streamline FG may pause with it, so the native chain briefly stops presenting while
-    // the app chain keeps going; a hard 250ms timeout flips this thread between "record-only for native
-    // compositing" and "direct render+submit" — each flip clears g_postFgOverlayReady (the native chain stops
-    // compositing and the overlay vanishes for whole frames), replays the full render on the app chain (the
-    // overlay is baked into FG input frames and composited again after resume, causing double images), and can
-    // trigger rebinds that release the game-frame copy texture: visible overlay flicker. On alt+tab the game
-    // stops presenting entirely so the hook is not called and no half-online flip occurs; when FG is genuinely
-    // turned off the native chain is usually destroyed and recreated (pairing identity changes or the record
-    // is evicted), which falls back immediately regardless of the grace period.
-    constexpr ULONGLONG kPostFgSilenceGraceMs = 5000;
-    const ULONGLONG nativePresentTick = g_postFgNativePresentTick.load(std::memory_order_acquire);
-    const bool postFgActive =
-        pairedNativeSwapChain != nullptr &&
-        pairedNativeQueue != nullptr &&
-        pairedNativeIdentity != 0 &&
-        nativePresentTick != 0 &&
-        g_postFgNativeSwapChainIdentity.load(std::memory_order_acquire) == pairedNativeIdentity &&
-        (now - nativePresentTick) <= kPostFgSilenceGraceMs;
 
     // 存在配对原生链时记录激活状态翻转，方便从日志定位 always-on-top 窗口引发的抖动；
     // 首次评估只记录状态不写日志，之后每次翻转限一条
@@ -1179,29 +1224,18 @@ void ApplyPendingColor(std::uintptr_t identity, std::uintptr_t pairedIdentity) {
             LogInfo("post_fg_app_chain_state=%d; silence_ms=%llu; native_swap_chain=0x%llx",
                     state,
                     static_cast<unsigned long long>(
-                        nativePresentTick != 0 ? now - nativePresentTick : 0),
+                        nativePresentTick && now >= nativePresentTick ? now - nativePresentTick : 0),
                     static_cast<unsigned long long>(pairedNativeIdentity));
         }
     }
 
     // 由宿主全局开关或模组 CRIMSON_OVERLAY_PRE_FG 共同决定是否在插帧前提交渲染；默认开启插帧前，不可用时自动回退到插帧后合成
     // Decide pre-FG submission from the host toggle or any mod's CRIMSON_OVERLAY_PRE_FG; enabled by default and falls back to post-FG compositing when unavailable
-    const bool wantsPreFg = postFgActive && g_hasPreFgLayersCb && g_hasPreFgLayersCb();
+    // XeSS-FG 代理链或与配对原生链跨设备时禁止插帧前提交，避免对代理链后台缓冲返回 0x887A002B 或跨设备资源访问
+    // Disable pre-FG submission on XeSS-FG proxy chains or across mismatched D3D12 devices to avoid 0x887A002B on proxy back buffers or cross-device resource access
+    const bool wantsPreFg =
+        postFgActive && matchedSameDeviceForPreFg && g_hasPreFgLayersCb && g_hasPreFgLayersCb();
     if (!wantsPreFg && g_preFgBackend.IsBound()) g_preFgBackend.TryReleaseGpuResourcesWithoutWait();
-    if (!postFgActive) {
-        // 首次在未激活后置合成时记录配对诊断，确认内层链与队列状态
-        // Log pairing diagnostics once when post-FG compositing is inactive to inspect inner chain and queue state
-        static std::atomic<bool> s_loggedInactiveDiag{false};
-        if (!s_loggedInactiveDiag.exchange(true, std::memory_order_acq_rel)) {
-            LogInfo("post_fg_inactive_diag=1; app=0x%llx; paired_chain=0x%llx; paired_id=0x%llx; paired_queue=%d; native_tick=%llu; native_id=0x%llx",
-                    static_cast<unsigned long long>(swapChainIdentity),
-                    static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(pairedNativeSwapChain.Get())),
-                    static_cast<unsigned long long>(pairedNativeIdentity),
-                    pairedNativeQueue ? 1 : 0,
-                    static_cast<unsigned long long>(nativePresentTick),
-                    static_cast<unsigned long long>(g_postFgNativeSwapChainIdentity.load(std::memory_order_acquire)));
-        }
-    }
     if (postFgActive) {
         if (!g_postFgLogged.exchange(true, std::memory_order_acq_rel)) {
             LogInfo("post_fg_compositing=1; app_swap_chain=0x%llx; native_swap_chain=0x%llx",
@@ -1209,6 +1243,8 @@ void ApplyPendingColor(std::uintptr_t identity, std::uintptr_t pairedIdentity) {
                     static_cast<unsigned long long>(pairedNativeIdentity));
         }
         if (!g_backend.CanSubmitOn(pairedNativeSwapChain.Get())) {
+            // 仅当旧绑定不是 D3D12 时才整套释放；D3D12 交由 BindD3D12 就地快速 resize，保留管线与图集
+            // Only tear down the whole backend when the old binding is not D3D12; D3D12 lets BindD3D12 fast-resize in place and keep pipelines/atlases
             const bool hintValid =
                 g_presentColorSpaceHintValid.load(std::memory_order_acquire) != 0 &&
                 (g_presentColorSpaceHintIdentity == swapChainIdentity ||
@@ -1218,23 +1254,25 @@ void ApplyPendingColor(std::uintptr_t identity, std::uintptr_t pairedIdentity) {
             pairedNativeQueue->AddRef();
             if (!g_backend.BindD3D12(pairedNativeSwapChain.Get(), pairedNativeQueue, hintCs, hintValid)) {
                 g_postFgOverlayReady.store(false, std::memory_order_release);
-                g_rendererRetryAfterTick.store(now + 1000, std::memory_order_relaxed);
+                g_rendererRetryAfterTick.store(now + 50, std::memory_order_relaxed);
                 return;
             }
         }
-        g_postFgOverlayReady.store(false, std::memory_order_release);
+        // 录制期间保留 g_postFgOverlayReady 状态（RenderOverlayOnly 失败时会自动保留上一帧批次），避免跨线程原生链在录制间隙跳过合成导致闪烁
+        // Preserve g_postFgOverlayReady while recording (RenderOverlayOnly retains the previous batch on failure) so a concurrent native chain never skips compositing mid-record and flickers
         const auto res = g_backend.RenderOverlayOnly(g_selfModule, g_renderCb);
         if (g_backend.IsGpuSubmitFailed()) {
-            RequestPresentRebind();
-            g_rendererRetryAfterTick.store(now + 250, std::memory_order_relaxed);
+            g_postFgOverlayReady.store(false, std::memory_order_release);
+            g_rendererRetryAfterTick.store(now + 50, std::memory_order_relaxed);
             return;
         }
         if (!res.keepOpen) {
+            g_postFgOverlayReady.store(false, std::memory_order_release);
             if (g_closeCb) g_closeCb(false);
             return;
         }
         if (res.recreateTarget) {
-            g_rendererRetryAfterTick.store(now + 250, std::memory_order_relaxed);
+            g_rendererRetryAfterTick.store(now + 50, std::memory_order_relaxed);
             return;
         }
         if (!res.submitted) return;
@@ -1280,7 +1318,6 @@ void ApplyPendingColor(std::uintptr_t identity, std::uintptr_t pairedIdentity) {
         }
         if (g_backend.IsGpuSubmitFailed()) {
             g_postFgOverlayReady.store(false, std::memory_order_release);
-            RequestPresentRebind();
             g_rendererRetryAfterTick.store(now + 250, std::memory_order_relaxed);
             return;
         }
@@ -1289,7 +1326,19 @@ void ApplyPendingColor(std::uintptr_t identity, std::uintptr_t pairedIdentity) {
     }
 
     g_postFgOverlayReady.store(false, std::memory_order_release);
+    if (!postFgActive && matchedAppIsXefgProxy) {
+        // Intel XeSS-FG 代理交换链的后台缓冲受 FG 管线保护：后置合成未就绪时跳过应用链直绘并关闭菜单，避免无画面却锁死游戏输入
+        // Intel XeSS-FG proxy back buffers are protected by the FG pipeline: skip app-chain direct submit and close the menu while post-FG is inactive so input is not locked invisibly
+        if (g_closeCb) g_closeCb(false);
+        static std::atomic<bool> s_loggedXefgAppSkip{false};
+        if (!s_loggedXefgAppSkip.exchange(true, std::memory_order_acq_rel)) {
+            LogWarn("xefg_app_chain_submit_skipped=1; app=0x%llx; reason=post_fg_inactive",
+                    static_cast<unsigned long long>(swapChainIdentity));
+        }
+        return;
+    }
     const auto target = SelectPresentTarget(swapChain, swapChainIdentity);
+    if (!target.chain) return;
     auto* frameQueue = target.queue.Get();
     if (target.revision && !frameQueue) {
         // 无有效映射时释放菜单输入，不能使用旧队列。
@@ -1311,14 +1360,11 @@ void ApplyPendingColor(std::uintptr_t identity, std::uintptr_t pairedIdentity) {
             frameQueue->AddRef();
             bound = g_backend.BindD3D12(swapChain, frameQueue, hintCs,
                                         hintValid);
-        }
-        if (!bound) {
+        } else {
             bound = g_backend.BindD3D11(swapChain, hintCs, hintValid);
         }
-// 两种后端都绑定失败：冷却 1000ms 后再试，避免逐帧重试
-// Both backends failed to bind: cool down for 1000ms before retrying to avoid per-frame retries
         if (!bound) {
-            g_rendererRetryAfterTick.store(now + 1000,
+            g_rendererRetryAfterTick.store(now + 50,
                                            std::memory_order_relaxed);
             return;
         }
@@ -1326,10 +1372,10 @@ void ApplyPendingColor(std::uintptr_t identity, std::uintptr_t pairedIdentity) {
 
     const auto res = g_backend.RenderAndSubmit(target, g_selfModule, g_renderCb);
 
-    if (res.swapChainChanged || g_backend.IsGpuSubmitFailed()) {
-        RequestPresentRebind();
-        if (g_backend.IsGpuSubmitFailed())
-            g_rendererRetryAfterTick.store(now + 250, std::memory_order_relaxed);
+    if (g_backend.IsGpuSubmitFailed()) {
+        g_rendererRetryAfterTick.store(now + 250, std::memory_order_relaxed);
+    } else if (res.swapChainChanged) {
+        return;
     } else if (!res.keepOpen && g_closeCb) {
         g_closeCb(false);
 // 渲染目标被重建：冷却 250ms 后重试绑定
@@ -1376,17 +1422,24 @@ HRESULT CallPresentWithOverlay(Fn original, SwapChain* swapChain, UINT syncInter
             g_outerPresentSwapChainIdentity = prevOuter;
         }
     } resetPresent{previousIdentity, previousOuterIdentity};
+    PresentTiming timing;
     if ((flags & DXGI_PRESENT_TEST) == 0) {
         // 录制期间禁止递归取锁。进入原始 Present 前恢复，允许底层交换链正常合成。
         // Prevent recursive lock acquisition while recording. Allow native composition inside the original Present.
-        struct RecordingScope {
-            RecordingScope() { g_recordingOverlay = true; }
-            ~RecordingScope() { g_recordingOverlay = false; }
-        } recording;
-        try { RenderPresentOverlay(swapChain, flags); } catch (...) {}
-        (void)InstallRealSwapChainHooks(swapChain, false);
+        RecordingScope recording;
+        try {
+            RenderPresentOverlay(swapChain, flags, timing);
+            (void)InstallRealSwapChainHooks(swapChain, false);
+        } catch (...) {
+            g_postFgOverlayReady.store(false, std::memory_order_release);
+        }
     }
-    return original ? original(swapChain, syncInterval, flags, extra...) : E_FAIL;
+    if (!timing.enabled || !timing.gameWindow)
+        return original ? original(swapChain, syncInterval, flags, extra...) : E_FAIL;
+    const auto forwarded = PresentTiming::Clock::now();
+    const HRESULT result = original ? original(swapChain, syncInterval, flags, extra...) : E_FAIL;
+    try { timing.Finish(forwarded, syncInterval, flags, result); } catch (...) {}
+    return result;
 }
 
 // 各入口独立记录在途调用，原函数由对应池槽传入。
@@ -1421,42 +1474,30 @@ HRESULT STDMETHODCALLTYPE SetColorSpace1Hook(DxgiSetColorSpaceFn original,
     return result;
 }
 
-// resize 开始：仅跟踪游戏窗口的交换链，递增 resize 计数并进入 ReleaseForRetry
-// Resize start: track only the game window's swap chain, bump the resize counter and enter ReleaseForRetry
+// 禁止新提交，等已进入的录制释放后台缓冲。原始调用独占返回值。
+// Gate new submissions and drain CPU back-buffer owners. Only DXGI decides the result.
 bool BeginPresentResize(IDXGISwapChain* swapChain) {
-    if (!swapChain ||
+    const HWND gameWindow = g_overlayGameWindow.load(std::memory_order_acquire);
+    if (!swapChain || !gameWindow || g_observeOnly.load(std::memory_order_acquire) ||
         (g_dxgiSwapChainHookStatusMask.load(std::memory_order_acquire) &
          (kSwapChainResizeHook | kSwapChainResize1Hook)) == 0 ||
         !IsRuntimeHooksActive() ||
-        GetSwapChainWindow(swapChain) !=
-            g_overlayGameWindow.load(std::memory_order_acquire)) {
+        GetSwapChainWindow(swapChain) != gameWindow) {
         return false;
     }
     g_resizeInProgress.fetch_add(1, std::memory_order_acq_rel);
     g_postFgOverlayReady.store(false, std::memory_order_release);
-    g_presentRendererResizeState.store(
-        PresentRendererResizeState::ReleaseForRetry, std::memory_order_release);
-    return true;
-}
-
-// resize 结束：若已跟踪则递减 resize 计数
-// Resize end: decrement the resize counter if it was tracked
-void FinishPresentResize(bool tracked) {
-    if (tracked) g_resizeInProgress.fetch_sub(1, std::memory_order_acq_rel);
-}
-
-// resize 前尝试无等待释放渲染器 GPU 资源；拿不到渲染锁则放弃，避免阻塞游戏线程
-// Try releasing renderer GPU resources without waiting before a resize; give up if the render lock is held so the game thread never blocks
-bool TryReleasePresentRendererBeforeResize(IDXGISwapChain* swapChain) {
-    std::unique_lock<std::timed_mutex> lock(g_overlayRenderMutex, std::try_to_lock);
-    if (!lock.owns_lock()) return false;
-    if (g_preFgBackend.GetBoundSwapChain() == swapChain &&
-        !g_preFgBackend.TryReleaseGpuResourcesWithoutWait()) return false;
-    if (!g_backend.GetBoundSwapChain() ||
-        g_backend.GetBoundSwapChain() != swapChain) {
-        return true;
+    g_captureRevision.fetch_add(1, std::memory_order_acq_rel);
+    if (!g_recordingOverlay) {
+        RecordingScope recording;
+        std::lock_guard lock(g_overlayRenderMutex);
+        PublishBackendOnExit publish;
+        if (g_preFgBackend.GetBoundSwapChain() == swapChain)
+            g_preFgBackend.BeforeResize(swapChain);
+        else if (g_backend.GetBoundWindow() == gameWindow)
+            g_backend.BeforeResize(swapChain);
     }
-    return g_backend.TryReleaseGpuResourcesWithoutWait();
+    return true;
 }
 
 // ResizeBuffers1 成功后捕获逐缓冲 present 队列：逐个 QI 为 ID3D12CommandQueue、解包 Streamline、校验 DIRECT 类型与设备匹配
@@ -1504,55 +1545,24 @@ void ResetResizePresentQueues(IDXGISwapChain* swapChain) {
     if (swapChain) StoreResizePresentQueues(CanonicalComIdentityToken(swapChain), {});
 }
 
-// IDXGISwapChain::ResizeBuffers 钩子：调用前后维护非阻塞 resize 状态机
-// IDXGISwapChain::ResizeBuffers hook: maintain the non-blocking resize state machine around the original call
-// 两种 Resize 入口共用结果状态处理，作用域守卫仍负责释放在途计数。
-// Share result-state handling between Resize entries while scope guards still release in-flight counts.
-void StorePresentResizeResult(bool tracked, HRESULT result) {
-    if (tracked) {
-        g_presentRendererResizeState.store(
-            SUCCEEDED(result)
-                ? PresentRendererResizeState::RebindAfterSuccess
-                : (IsRetryableResizeFailure(result)
-                       ? PresentRendererResizeState::ReleaseForRetry
-                       : PresentRendererResizeState::Idle),
-            std::memory_order_release);
-    }
-}
-
-// resize 因渲染器忙而推迟时限频记录一次日志，避免游戏逐帧重试刷屏
-// Rate-limited log for a resize deferred because the renderer is busy, so per-frame game retries cannot spam the log
-void LogResizeDeferred(const char* entry) {
-    static std::atomic<ULONGLONG> nextLog{0};
-    const ULONGLONG now = GetTickCount64();
-    auto next = nextLog.load(std::memory_order_relaxed);
-    if (now >= next && nextLog.compare_exchange_strong(next, now + 5000, std::memory_order_relaxed)) {
-        LogWarn("present_resize_deferred=1; reason=renderer_busy; entry=%s", entry);
-    }
-}
+struct ResizeScope {
+    explicit ResizeScope(IDXGISwapChain* chain) : tracked(BeginPresentResize(chain)) {}
+    ~ResizeScope() { if (tracked) g_resizeInProgress.fetch_sub(1, std::memory_order_acq_rel); }
+    ResizeScope(const ResizeScope&) = delete;
+    ResizeScope& operator=(const ResizeScope&) = delete;
+    const bool tracked;
+};
 
 HRESULT STDMETHODCALLTYPE ResizeBuffersHook(DxgiResizeBuffersFn original, IDXGISwapChain* swapChain,
                                             UINT bufferCount, UINT width,
                                             UINT height, DXGI_FORMAT format,
                                             UINT flags) {
     ScopedRuntimeHookCall hookCall;
-    const bool tracked = BeginPresentResize(swapChain);
-    struct EndResize { bool tracked; ~EndResize() { FinishPresentResize(tracked); } } endResize{tracked};
-    if (tracked && !TryReleasePresentRendererBeforeResize(swapChain)) {
-        // 拿不到渲染锁或 GPU 仍在使用后台缓冲：不调用原 ResizeBuffers。
-        // Render lock unavailable or GPU still using the back buffers: do not call the original ResizeBuffers.
-        // 向游戏返回可重试的 WAS_STILL_DRAWING，避免在渲染器仍引用后台缓冲时让游戏释放它们。
-        // Return retryable WAS_STILL_DRAWING to the game so buffers the renderer still references are never released.
-        LogResizeDeferred("ResizeBuffers");
-        const HRESULT busy = DXGI_ERROR_WAS_STILL_DRAWING;
-        StorePresentResizeResult(tracked, busy);
-        return busy;
-    }
+    ResizeScope resize(swapChain);
     const HRESULT result =
         original ? original(swapChain, bufferCount, width, height, format, flags)
                  : E_FAIL;
-    if (SUCCEEDED(result)) ResetResizePresentQueues(swapChain);
-    StorePresentResizeResult(tracked, result);
+    if (resize.tracked && SUCCEEDED(result)) ResetResizePresentQueues(swapChain);
     return result;
 }
 
@@ -1563,22 +1573,12 @@ HRESULT STDMETHODCALLTYPE ResizeBuffers1Hook(DxgiResizeBuffers1Fn original,
     DXGI_FORMAT format, UINT flags, const UINT* nodeMasks,
     IUnknown* const* presentQueues) {
     ScopedRuntimeHookCall hookCall;
-    const bool tracked = BeginPresentResize(swapChain);
-    struct EndResize { bool tracked; ~EndResize() { FinishPresentResize(tracked); } } endResize{tracked};
-    if (tracked && !TryReleasePresentRendererBeforeResize(swapChain)) {
-        // 与 ResizeBuffers 同口径：渲染器忙时不调用原 ResizeBuffers1，返回可重试错误
-        // Same rule as ResizeBuffers: when the renderer is busy, skip the original ResizeBuffers1 and return a retryable error
-        LogResizeDeferred("ResizeBuffers1");
-        const HRESULT busy = DXGI_ERROR_WAS_STILL_DRAWING;
-        StorePresentResizeResult(tracked, busy);
-        return busy;
-    }
+    ResizeScope resize(swapChain);
     const HRESULT result = original
         ? original(swapChain, bufferCount, width, height, format, flags,
                    nodeMasks, presentQueues)
         : E_FAIL;
-    if (SUCCEEDED(result)) CaptureResizePresentQueues(swapChain, bufferCount, presentQueues);
-    StorePresentResizeResult(tracked, result);
+    if (resize.tracked && SUCCEEDED(result)) CaptureResizePresentQueues(swapChain, bufferCount, presentQueues);
     return result;
 }
 
@@ -1676,7 +1676,8 @@ bool InstallRealSwapChainHooksLocked(IDXGISwapChain* swapChain, const void* tabl
     } else if (PresentHooks::Install(const_cast<void*>(slots.present))) {
         installedBits |= kSwapChainPresentHook;
     }
-    if (ResizeHooks::Install(const_cast<void*>(slots.resize))) {
+    const bool observe = g_observeOnly.load(std::memory_order_acquire);
+    if (!observe && ResizeHooks::Install(const_cast<void*>(slots.resize))) {
         installedBits |= kSwapChainResizeHook;
     }
     if (!present1Shared && slots.present1 &&
@@ -1686,17 +1687,19 @@ bool InstallRealSwapChainHooksLocked(IDXGISwapChain* swapChain, const void* tabl
         installedBits |= kSwapChainPresent1Hook;
         replacedBits |= kSwapChainPresentHook;
     }
-    if (slots.resize1 && Resize1Hooks::Install(const_cast<void*>(slots.resize1))) {
+    if (!observe && slots.resize1 && Resize1Hooks::Install(const_cast<void*>(slots.resize1))) {
         installedBits |= kSwapChainResize1Hook;
     }
-    if (slots.color && ColorHooks::Install(const_cast<void*>(slots.color))) {
+    if (!observe && slots.color && ColorHooks::Install(const_cast<void*>(slots.color))) {
         installedBits |= kSwapChainColorHook;
     }
     const std::uint32_t finalMask = installedBits;
     (void)PublishSwapChainHook(swapChain, finalMask, replacedBits);
-    g_chainHooks.Record(swapChain, table, HasDrawableSwapChainHooks(finalMask),
+    const bool ready = observe ? (finalMask & (kSwapChainPresentHook | kSwapChainPresent1Hook)) != 0
+                               : HasDrawableSwapChainHooks(finalMask);
+    g_chainHooks.Record(swapChain, table, ready,
                         GetTickCount64(), slots);
-    return HasDrawableSwapChainHooks(finalMask);
+    return ready;
 }
 
 bool InstallRealSwapChainHooks(IDXGISwapChain* swapChain, bool forceRetry) {
@@ -1896,7 +1899,8 @@ bool CapturePresentSwapChain(IUnknown* device, IDXGISwapChain* swapChain,
                              HWND outputWindow,
                              IDXGISwapChain* nestedInternalSwapChain = nullptr,
                              std::uintptr_t nestedInternalIdentity = 0,
-                             ID3D12CommandQueue* nestedInternalQueue = nullptr) {
+                             ID3D12CommandQueue* nestedInternalQueue = nullptr,
+                             bool isXefgProxy = false) {
     if (!device || !swapChain || !IsRuntimeHooksActive()) return false;
 
     ID3D12CommandQueue* queue = nullptr;
@@ -1990,16 +1994,18 @@ bool CapturePresentSwapChain(IUnknown* device, IDXGISwapChain* swapChain,
             appSwapChainIdentity, nativeSwapChainIdentity,
             hookSwapChainIdentity, captureWindow, retired);
         retired.Take(*destination);
-        destination->appSwapChain = swapChain;
         destination->appWatch = std::move(appWatch);
         destination->nativeWatch = std::move(nativeWatch);
-        destination->hookSwapChain = hookSwapChain;
         destination->appSwapChainIdentity = appSwapChainIdentity;
         destination->nativeSwapChainIdentity = nativeSwapChainIdentity;
         destination->hookSwapChainIdentity = hookSwapChainIdentity;
         destination->outputWindow = captureWindow;
         destination->commandQueue = queue;
         destination->nativeCommandQueue = effectiveNativeQueue;
+        destination->isXefgProxy = isXefgProxy;
+        destination->sameDeviceForPreFg = !isXefgProxy &&
+            effectiveNativeQueue != nullptr &&
+            QueueMatchesSwapChainDevice(swapChain, effectiveNativeQueue);
         g_postFgOverlayReady.store(false, std::memory_order_release);
         // 首次锁定，或旧窗口已销毁/隐藏时改锁到新捕获的游戏窗口
         // Latch the first time, or re-latch to the newly captured game window when the old one was destroyed or hidden
@@ -2062,12 +2068,18 @@ void HandleCreatedSwapChain(const ScopedCreateSwapChainDepth& depth,
                             IUnknown* device, IDXGISwapChain* swapChain,
                             HWND outputWindow) {
     if (!swapChain) return;
+    if (g_observeOnly.load(std::memory_order_acquire)) {
+        if (depth.isOuter && outputWindow) (void)InstallRealSwapChainHooks(swapChain, true);
+        return;
+    }
+    RecordCreatedSwapChainQueue(swapChain, device);
     if (!depth.isOuter) {
         // 若内层交换链被 Streamline（sl.interposer.dll）包装，解包到底层真实 dxgi.dll 交换链，
         // 确保 pairedNativeIdentity 与实际触发嵌套 Present 的底层交换链一致
         // If the inner swap chain is wrapped by Streamline (sl.interposer.dll), unwrap to the underlying real dxgi.dll swap chain
         // so pairedNativeIdentity matches the chain that actually receives the nested Present call
         IDXGISwapChain* unwrappedInner = TryUnwrapStreamlineNativeInterface(swapChain);
+        if (unwrappedInner) RecordCreatedSwapChainQueue(unwrappedInner, device);
         IDXGISwapChain* effectiveInner = unwrappedInner ? unwrappedInner : swapChain;
         const auto innerIdentity = CanonicalComIdentityToken(effectiveInner);
         if (innerIdentity != 0) {
@@ -2118,6 +2130,11 @@ HRESULT STDMETHODCALLTYPE CreateSwapChainHook(CreateSwapChainFn original,
         ? original(factory, device, description, swapChain)
         : E_FAIL;
     FinishWindowReplacement(ticket, SUCCEEDED(result) && swapChain && *swapChain);
+    if (FAILED(result)) {
+        LogWarn("create_swapchain_failed=1; entry=CreateSwapChain; hr=0x%08X; hwnd=0x%p",
+                static_cast<unsigned>(result),
+                static_cast<void*>(description ? description->OutputWindow : nullptr));
+    }
     if (SUCCEEDED(result) && swapChain && *swapChain) {
         HandleCreatedSwapChain(
             depth, device, *swapChain,
@@ -2142,6 +2159,10 @@ HRESULT STDMETHODCALLTYPE CreateSwapChainForHwndHook(CreateSwapChainForHwndFn or
                                            fullscreen, output, swapChain)
         : E_FAIL;
     FinishWindowReplacement(ticket, SUCCEEDED(result) && swapChain && *swapChain);
+    if (FAILED(result)) {
+        LogWarn("create_swapchain_failed=1; entry=CreateSwapChainForHwnd; hr=0x%08X; hwnd=0x%p",
+                static_cast<unsigned>(result), static_cast<void*>(window));
+    }
     if (SUCCEEDED(result) && swapChain && *swapChain) {
         HandleCreatedSwapChain(depth, device, *swapChain, window);
     }
@@ -2247,16 +2268,17 @@ HRESULT WINAPI CreateDxgiFactory2ExportHook(UINT flags, REFIID iid, void** facto
     return result;
 }
 
-// XeSS-FG 交换链包装入口：初始化前释放 CMM 持有的 SwapChainWatch 与呈现后端绑定（保证 refcount == 1），取回代理指针时安装虚表钩子并捕获
-// XeSS-FG swap-chain wrapper hooks: drop CMM's SwapChainWatch and present-backend bindings before init (preserving refcount == 1), then hook and capture the returned proxy swap chain
+// 仅为已知的窗口开始替换，原调用成功后才发布新上下文。
+// Replace only a known window and publish a new context only after success.
 int __cdecl XefgInitFromSwapChainHook(void* hSwapChain, ID3D12CommandQueue* pCmdQueue, const void* pInitParams) {
     ScopedRuntimeHookCall hookCall;
-    DropAllSwapChainWatches();
-    ReleasePresentRenderersForSwapChainReplacement();
-    RememberXefgQueue(hSwapChain, pCmdQueue, nullptr);
+    const HWND window = ReleaseXefgNestedChain(hSwapChain);
+    const auto ticket = BeginWindowReplacement(window);
     const int result = g_originalXefgInitFromSwapChain
         ? g_originalXefgInitFromSwapChain(hSwapChain, pCmdQueue, pInitParams)
         : -1;
+    FinishWindowReplacement(ticket, result == 0);
+    if (result == 0) StoreXefgContext(hSwapChain, window, pCmdQueue, false);
     LogInfo("xefg_init_from_swapchain=1; handle=0x%llx; queue=0x%llx; result=%d",
             static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(hSwapChain)),
             static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(pCmdQueue)),
@@ -2271,22 +2293,15 @@ int __cdecl XefgInitFromSwapChainDescHook(void* hSwapChain, HWND hWnd,
                                           const void* pInitParams) {
     ScopedRuntimeHookCall hookCall;
     ScopedCreateSwapChainDepth depth;
+    ReleaseXefgNestedChain(hSwapChain);
     const auto ticket = g_originalXefgInitFromSwapChainDesc && IsRuntimeHooksActive()
         ? BeginWindowReplacement(hWnd) : 0;
-    RememberXefgQueue(hSwapChain, pCmdQueue, hWnd);
     const int result = g_originalXefgInitFromSwapChainDesc
         ? g_originalXefgInitFromSwapChainDesc(hSwapChain, hWnd, pSwapChainDesc, pFullscreenDesc,
                                               pCmdQueue, pFactory, pInitParams)
         : -1;
     FinishWindowReplacement(ticket, result == 0);
-    // 在外层 ScopedCreateSwapChainDepth 析构清理 thread_local 前，保存 XeSS-FG 内部创建的真实 DXGI 交换链供 GetSwapChainPtr 使用
-    // Save the real inner DXGI swap chain created inside XeSS-FG before the outer ScopedCreateSwapChainDepth clears thread_local state
-    if (result == 0 && depth.isOuter && g_nestedInternalSwapChain &&
-        g_nestedInternalSwapChainIdentity != 0) {
-        RememberXefgNestedChain(hSwapChain, g_nestedInternalSwapChain,
-                                g_nestedInternalSwapChainIdentity,
-                                g_nestedInternalQueue);
-    }
+    if (result == 0) StoreXefgContext(hSwapChain, hWnd, pCmdQueue, depth.isOuter);
     LogInfo("xefg_init_from_swapchain_desc=1; handle=0x%llx; hwnd=0x%llx; queue=0x%llx; result=%d; has_inner=%d; has_inner_queue=%d; inner=0x%llx",
             static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(hSwapChain)),
             static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(hWnd)),
@@ -2304,41 +2319,34 @@ int __cdecl XefgGetSwapChainPtrHook(void* hSwapChain, REFIID riid, void** ppSwap
         ? g_originalXefgGetSwapChainPtr(hSwapChain, riid, ppSwapChain)
         : -1;
     if (result == 0 && ppSwapChain && *ppSwapChain && IsRuntimeHooksActive()) {
-        IDXGISwapChain* proxySwapChain = nullptr;
-        IUnknown* unk = static_cast<IUnknown*>(*ppSwapChain);
-        if (SUCCEEDED(unk->QueryInterface(__uuidof(IDXGISwapChain),
-                                          reinterpret_cast<void**>(&proxySwapChain))) && proxySwapChain) {
-            HWND outputWindow = GetSwapChainWindow(proxySwapChain);
-            if (!outputWindow) outputWindow = ReadXefgWindow(hSwapChain);
-            ID3D12CommandQueue* queue = AcquireXefgQueue(hSwapChain);
-            IDXGISwapChain* nestedSwapChain = nullptr;
-            std::uintptr_t nestedIdentity = 0;
-            ID3D12CommandQueue* nestedQueue = nullptr;
-            const bool hasInner = AcquireXefgNestedChain(hSwapChain, &nestedSwapChain,
-                                                         &nestedIdentity, &nestedQueue);
-            bool captured = false;
-            if (queue) {
-                captured = CapturePresentSwapChain(queue, proxySwapChain, outputWindow,
-                                                   nestedSwapChain, nestedIdentity, nestedQueue);
-                queue->Release();
-            } else {
-                captured = InstallRealSwapChainHooks(proxySwapChain, true);
-            }
-            LogInfo("xefg_get_swapchain_ptr=1; handle=0x%llx; proxy=0x%llx; has_queue=%d; has_inner=%d; has_inner_queue=%d; inner=0x%llx; captured=%d",
-                    static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(hSwapChain)),
-                    static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(proxySwapChain)),
-                    queue ? 1 : 0, hasInner ? 1 : 0, nestedQueue ? 1 : 0,
-                    static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(nestedSwapChain)),
-                    captured ? 1 : 0);
-            SafeRelease(&nestedSwapChain);
-            SafeRelease(&nestedQueue);
-            proxySwapChain->Release();
+        Microsoft::WRL::ComPtr<IDXGISwapChain> proxy;
+        auto* unk = static_cast<IUnknown*>(*ppSwapChain);
+        if (SUCCEEDED(unk->QueryInterface(IID_PPV_ARGS(&proxy))) && proxy) {
+            const auto context = ReadXefgContext(hSwapChain, GetSwapChainWindow(proxy.Get()));
+            const bool captured = context.queue
+                ? CapturePresentSwapChain(context.queue.Get(), proxy.Get(), context.window,
+                                          context.nestedSwapChain.Get(), context.nestedIdentity,
+                                          context.nestedQueue.Get(), true)
+                : InstallRealSwapChainHooks(proxy.Get(), true);
+            LogInfo("xefg_get_swapchain_ptr=1; handle=%p; proxy=%p; has_queue=%d; has_inner=%d; captured=%d",
+                    hSwapChain, static_cast<void*>(proxy.Get()), context.queue ? 1 : 0,
+                    context.nestedSwapChain ? 1 : 0, captured ? 1 : 0);
         }
     } else if (result != 0) {
         LogWarn("xefg_get_swapchain_ptr_failed=1; handle=0x%llx; result=%d",
                 static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(hSwapChain)),
                 result);
     }
+    return result;
+}
+
+int __cdecl XefgDestroyHook(void* hSwapChain) {
+    ScopedRuntimeHookCall hookCall;
+    const HWND window = ReleaseXefgNestedChain(hSwapChain);
+    const auto ticket = BeginWindowReplacement(window);
+    const int result = g_originalXefgDestroy ? g_originalXefgDestroy(hSwapChain) : -1;
+    if (result == 0) RemoveXefgHandle(hSwapChain);
+    FinishWindowReplacement(ticket, result == 0);
     return result;
 }
 
@@ -2477,7 +2485,8 @@ bool InstallDxgiFactoryExportHooks(bool allowDelayedNativeProbe = false) {
     // 同步挂钩 libxess_fg.dll，确保 XeSS 帧生成代理交换链的 Present/Resize 与初始化引用计数兼容
     // Also hook libxess_fg.dll so XeSS-FG proxy swap chains are hooked and init refcount stays 1
     HMODULE xefg = nullptr;
-    if (GetModuleHandleExW(0, L"libxess_fg.dll", &xefg) && xefg) {
+    if (!g_observeOnly.load(std::memory_order_acquire) &&
+        GetModuleHandleExW(0, L"libxess_fg.dll", &xefg) && xefg) {
         if (g_xefgRetained && g_xefgRetained != xefg) {
             FreeLibrary(g_xefgRetained);
             g_xefgRetained = nullptr;
@@ -2495,6 +2504,7 @@ bool InstallDxgiFactoryExportHooks(bool allowDelayedNativeProbe = false) {
             const FARPROC initChain = GetProcAddress(xefg, "xefgSwapChainD3D12InitFromSwapChain");
             const FARPROC initDesc = GetProcAddress(xefg, "xefgSwapChainD3D12InitFromSwapChainDesc");
             const FARPROC getPtr = GetProcAddress(xefg, "xefgSwapChainD3D12GetSwapChainPtr");
+            const FARPROC destroyChain = GetProcAddress(xefg, "xefgSwapChainDestroy");
             std::uint32_t xefgMask = 0;
             if (install(&g_xefgInitFromSwapChainHook, initChain,
                         FunctionToPointer(&XefgInitFromSwapChainHook),
@@ -2510,6 +2520,11 @@ bool InstallDxgiFactoryExportHooks(bool allowDelayedNativeProbe = false) {
                         FunctionToPointer(&XefgGetSwapChainPtrHook),
                         reinterpret_cast<PVOID*>(&g_originalXefgGetSwapChainPtr))) {
                 xefgMask |= 0x04u;
+            }
+            if (install(&g_xefgDestroyHook, destroyChain,
+                        FunctionToPointer(&XefgDestroyHook),
+                        reinterpret_cast<PVOID*>(&g_originalXefgDestroy))) {
+                xefgMask |= 0x08u;
             }
             if (xefgMask != 0 && !sameModule) {
                 LogInfo("xefg_hooks_installed=1; mask=0x%x", xefgMask);
@@ -2570,6 +2585,7 @@ namespace {
 void RollbackFailedEngineStart() {
     SetRuntimeHooksTeardownState(kRuntimeHooksTeardownStarted);
     std::vector<FunctionHook*> hooks = {
+        &g_xefgDestroyHook,
         &g_xefgGetSwapChainPtrHook,
         &g_xefgInitFromSwapChainDescHook,
         &g_xefgInitFromSwapChainHook,
@@ -2597,6 +2613,7 @@ void RollbackFailedEngineStart() {
         LogError("engine_start_rollback_remove_failed=1");
     }
     StopModuleNotifications();
+    ClearCreatedQueues();
     ClearXefgState();
     if (g_xefgRetained) { FreeLibrary(g_xefgRetained); g_xefgRetained = nullptr; }
     if (g_streamlineRetained) { FreeLibrary(g_streamlineRetained); g_streamlineRetained = nullptr; }
@@ -2635,6 +2652,7 @@ bool DxgiPresentHookEngine::Start(HMODULE selfModule,
                                   PresentRequestCloseCallback closeCb, bool allowWindowDiscovery,
                                   bool isolateComposition,
                                   PresentPreFgHasLayersCallback hasPreFgLayersCb) {
+    g_observeOnly.store(allowWindowDiscovery, std::memory_order_release);
     g_selfModule = selfModule;
     g_prepareCb = std::move(prepareCb);
     g_renderCb = std::move(renderCb);
@@ -2643,16 +2661,13 @@ bool DxgiPresentHookEngine::Start(HMODULE selfModule,
     g_preFgActiveLogged.store(false, std::memory_order_release);
     g_preFgFallbackLoggedMask.store(0, std::memory_order_release);
     g_firstCaptureLogged.store(false, std::memory_order_release);
-    g_presentRendererResizeState.store(PresentRendererResizeState::Idle,
-                                       std::memory_order_release);
     g_rendererRetryAfterTick.store(0, std::memory_order_release);
     g_dxgiFactoryMethodHookStatusMask.store(0, std::memory_order_release);
     g_dxgiSwapChainHookStatusMask.store(0, std::memory_order_release);
     g_streamlineFactoryRetryAfterTick.store(0, std::memory_order_release);
     g_streamlineUnavailableLoggedMask.store(0, std::memory_order_release);
-    g_postFgNativePresentTick.store(0, std::memory_order_release);
-    g_postFgNativeSwapChainIdentity.store(0, std::memory_order_release);
     g_postFgOverlayReady.store(false, std::memory_order_release);
+    g_postFgAppChainState.store(-1, std::memory_order_release);
     g_postFgLogged.store(false, std::memory_order_release);
     g_swapChainIntegrityPollTick.store(0, std::memory_order_release);
     g_lastIntegrityPresentEntries.store(0, std::memory_order_release);
@@ -2865,15 +2880,8 @@ std::uint64_t DxgiPresentHookEngine::GetPresentEntryCount() const noexcept {
 // 读取呈现后端绑定状态：只读取发布会话的标量，不触碰正在重建的 GPU 资源
 // Read the present-backend binding state: only published scalars, never GPU resources being rebuilt
 DxgiPresentHookEngine::BackendSnapshot DxgiPresentHookEngine::GetBackendSnapshot() const noexcept {
-    BackendSnapshot snapshot;
-    snapshot.bound = g_backend.IsBound();
-    snapshot.d3d12 = g_backend.IsD3D12();
-    snapshot.width = g_backend.GetWidth();
-    snapshot.height = g_backend.GetHeight();
-    snapshot.color_mode = g_backend.GetColorMode();
-    snapshot.paper_white_nits = g_backend.GetPaperWhiteNits();
-    snapshot.gpu_submit_failed = g_backend.IsGpuSubmitFailed();
-    return snapshot;
+    std::lock_guard lock(g_snapshotMutex);
+    return g_backendSnapshot;
 }
 
 // 停止钩子引擎：逆序卸载全部钩子、等待回调排空、释放后端与捕获表
@@ -2887,8 +2895,6 @@ bool DxgiPresentHookEngine::Stop() {
 
     g_dxgiSwapChainHookStatusMask.store(0, std::memory_order_release);
     g_streamlineFactoryRetryAfterTick.store(0, std::memory_order_release);
-    g_presentRendererResizeState.store(PresentRendererResizeState::Idle,
-                                       std::memory_order_release);
     SetRuntimeHooksTeardownState(kRuntimeHooksTeardownStarted);
     StopModuleNotifications();
     std::lock_guard bootstrapLock(g_bootstrapMutex);
@@ -2896,6 +2902,7 @@ bool DxgiPresentHookEngine::Stop() {
     // 消费者 → 提供者逆序卸载（对齐 CrimsonRoute UninstallPresentHooks）
     // Uninstall hooks in reverse consumer-to-provider order (aligned with CrimsonRoute UninstallPresentHooks)
     std::vector<FunctionHook*> runtimeHooks = {
+        &g_xefgDestroyHook,
         &g_xefgGetSwapChainPtrHook,
         &g_xefgInitFromSwapChainDescHook,
         &g_xefgInitFromSwapChainHook,
@@ -2964,6 +2971,8 @@ bool DxgiPresentHookEngine::Stop() {
         g_preFgBackend.ReleaseAll();
         g_preFgRetryAfterTick = 0;
         g_backend.ReleaseAll();
+        g_retireBackend = false;
+        PublishBackendOnExit publish;
     }
     {
         RetiredCaptures retired;
@@ -2972,9 +2981,6 @@ bool DxgiPresentHookEngine::Stop() {
             retired.Take(captured);
         }
     }
-
-    g_postFgNativePresentTick.store(0, std::memory_order_release);
-    g_postFgNativeSwapChainIdentity.store(0, std::memory_order_release);
     g_postFgOverlayReady.store(false, std::memory_order_release);
     g_postFgLogged.store(false, std::memory_order_release);
 
@@ -3002,6 +3008,7 @@ bool DxgiPresentHookEngine::Stop() {
 
     SetRuntimeHooksTeardownState(kRuntimeHooksTornDown);
 
+    ClearCreatedQueues();
     ClearXefgState();
     if (g_xefgRetained) { FreeLibrary(g_xefgRetained); g_xefgRetained = nullptr; }
     if (g_streamlineRetained) { FreeLibrary(g_streamlineRetained); g_streamlineRetained = nullptr; }
@@ -3013,11 +3020,54 @@ bool DxgiPresentHookEngine::Stop() {
 #ifdef CMM_UNIT_TESTS
 namespace testing {
 
+// 用真实交换链接口验证转发参数、返回码、重入和观察模式隔离。
+// Exercise forwarding, return codes, reentry and observer isolation with real swap-chain interfaces.
+bool CheckResizeForwarding(IDXGISwapChain* chain, HWND window) {
+    Microsoft::WRL::ComPtr<IDXGISwapChain3> chain3;
+    if (FAILED(chain->QueryInterface(IID_PPV_ARGS(&chain3)))) return false;
+    const auto oldState = GetRuntimeHooksTeardownState();
+    const auto oldWindow = g_overlayGameWindow.exchange(window);
+    const auto oldMask = g_dxgiSwapChainHookStatusMask.exchange(kSwapChainResizeHook | kSwapChainResize1Hook);
+    const bool oldObserver = g_observeOnly.exchange(false);
+    SetRuntimeHooksTeardownState(kRuntimeHooksActive);
+    const auto resize = [](IDXGISwapChain*, UINT count, UINT w, UINT h, DXGI_FORMAT format, UINT flags) -> HRESULT {
+        return g_resizeInProgress.load() == 1 && count == 2 && w == 91 && h == 53 &&
+               format == DXGI_FORMAT_UNKNOWN && flags == 7 ? DXGI_ERROR_UNSUPPORTED : E_FAIL;
+    };
+    const auto resize1 = [](IDXGISwapChain3*, UINT, UINT, UINT, DXGI_FORMAT, UINT,
+                            const UINT* masks, IUnknown* const* queues) -> HRESULT {
+        return masks && masks[0] == 3 && !queues && g_resizeInProgress.load() == 1 ? S_FALSE : E_FAIL;
+    };
+    const UINT mask = 3;
+    const auto first = ResizeBuffersHook(resize, chain, 2, 91, 53, DXGI_FORMAT_UNKNOWN, 7);
+    HRESULT second = E_FAIL;
+    {
+        RecordingScope reentry;
+        std::lock_guard lock(g_overlayRenderMutex);
+        second = ResizeBuffers1Hook(resize1, chain3.Get(), 1, 0, 0, DXGI_FORMAT_UNKNOWN, 0, &mask, nullptr);
+    }
+    g_observeOnly.store(true);
+    const auto revision = g_captureRevision.load();
+    const bool isolated = !BeginWindowReplacement(window) && !ResizeScope(chain).tracked &&
+                          revision == g_captureRevision.load();
+    g_observeOnly.store(oldObserver);
+    g_dxgiSwapChainHookStatusMask.store(oldMask);
+    g_overlayGameWindow.store(oldWindow);
+    SetRuntimeHooksTeardownState(oldState);
+    return first == DXGI_ERROR_UNSUPPORTED && second == S_FALSE && isolated && g_resizeInProgress.load() == 0;
+}
+
 bool CheckWindowReplacement(IDXGISwapChain* chain, IDXGISwapChain* inner, HWND window) {
+    if (!CheckResizeForwarding(chain, window)) return false;
+    const auto innerWindow = GetSwapChainWindow(inner);
+    if (!innerWindow || innerWindow == window) return false;
+    const auto prior = g_observeOnly.exchange(false);
+    struct ResetObserver { bool saved; ~ResetObserver() { g_observeOnly.store(saved); } } restore{prior};
     const auto id = CanonicalComIdentityToken(chain);
     ResetCapturedSwapChains();
     const auto native = CanonicalComIdentityToken(inner);
     RegisterCapturedSwapChain(id, window);
+    RegisterCapturedSwapChain(0x111, innerWindow);
     {
         std::lock_guard lock(g_capturedD3D12QueueMutex);
         g_capturedD3D12Queues[0].nativeSwapChainIdentity = native;
@@ -3025,21 +3075,30 @@ bool CheckWindowReplacement(IDXGISwapChain* chain, IDXGISwapChain* inner, HWND w
     RestoreWatch(chain, id, g_captureRevision.load());
     RestoreWatch(inner, native, g_captureRevision.load());
     const auto before = SnapshotSwapChainHooks();
+    g_observeOnly.store(true);
+    const auto observerTicket = BeginWindowReplacement(window);
+    g_observeOnly.store(false);
+    if (observerTicket || !HoldCapturedChain(chain) || !HoldCapturedChain(inner)) return false;
     if (before[0].key != chain || !before[0].slots.present) return false;
     if (before[1].key != inner || !before[1].slots.present ||
         !HoldCapturedChain(chain) || !HoldCapturedChain(inner)) return false;
     const auto first = BeginWindowReplacement(window);
+    if (SelectPresentTarget(chain, id).chain || SelectPresentTarget(inner, native).chain) return false;
     if (HoldCapturedChain(chain) || HoldCapturedChain(inner)) return false;
     if (!first || BeginWindowReplacement(window) || SnapshotSwapChainHooks()[0].key) return false;
     FinishWindowReplacement(first, false);
+    RestoreWatch(chain, id, before[0].revision);
+    if (HoldCapturedChain(chain)) return false;
     RestoreWatch(chain, id, g_captureRevision.load());
     RestoreWatch(inner, native, g_captureRevision.load());
     const auto restored = SnapshotSwapChainHooks();
     if (restored[0].key != chain || restored[1].key != inner) return false;
     const auto second = BeginWindowReplacement(window);
     FinishWindowReplacement(second, true);
-    return second && first != second && !CountCapturedSwapChainsForWindow(window) &&
-           before[0].revision != g_captureRevision.load();
+    const bool passed = second && first != second && !CountCapturedSwapChainsForWindow(window) &&
+        CountCapturedSwapChainsForWindow(innerWindow) == 1 && before[0].revision != g_captureRevision.load();
+    ResetCapturedSwapChains();
+    return passed;
 }
 
 bool CheckSwapChainHookCache() {
@@ -3092,15 +3151,14 @@ void ResetCapturedSwapChains() {
     g_nextCapturedD3D12QueueSlot = 0;
 }
 
-// 测试入口：按真实捕获路径的选槽规则登记一条交换链；指针只作占位标记，从不解引用
-// Test entry: register a swap chain through the real capture slot rule; the pointer is only an occupancy marker and is never dereferenced
+// 测试入口：按真实捕获路径的选槽规则登记交换链身份
+// Test entry: register an identity using the real capture slot rule
 void RegisterCapturedSwapChain(std::uintptr_t identity, HWND outputWindow) {
     RetiredCaptures retired;
     std::lock_guard<std::mutex> lock(g_capturedD3D12QueueMutex);
     CapturedD3D12Queue* destination =
         ClaimCapturedD3D12QueueSlotLocked(identity, 0, 0, outputWindow, retired);
     retired.Take(*destination);
-    destination->appSwapChain = reinterpret_cast<IDXGISwapChain*>(identity);
     destination->appSwapChainIdentity = identity;
     destination->outputWindow = outputWindow;
 }
@@ -3160,8 +3218,40 @@ bool CheckNativeQueue(IDXGISwapChain3* chain, ID3D12CommandQueue* initial,
     const bool matches = SelectPresentTarget(chain, identity).queue.Get() == expected;
     ResetResizePresentQueues(chain);
     const bool restored = SelectPresentTarget(chain, identity).queue.Get() == initial;
+    CaptureResizePresentQueues(chain, 2, queues);
+    RecordCreatedSwapChainQueue(chain, initial);
+    Microsoft::WRL::ComPtr<ID3D12CommandQueue> cached;
+    cached.Attach(FindCreatedSwapChainQueue(identity));
+    bool cleared = false;
+    {
+        RetiredNativePair retired;
+        std::lock_guard lock(g_capturedD3D12QueueMutex);
+        auto& pair = g_capturedD3D12Queues[0];
+        retired.Take(pair);
+        cleared = !pair.nativeResize.observed && !pair.nativeResize.count &&
+                  !pair.nativeResize.buffers[0] && !pair.nativeCommandQueue;
+    }
+    Microsoft::WRL::ComPtr<ID3D12CommandQueue> afterRetire, afterStop;
+    afterRetire.Attach(FindCreatedSwapChainQueue(identity));
+    RecordCreatedSwapChainQueue(chain, initial);
+    ClearCreatedQueues();
+    afterStop.Attach(FindCreatedSwapChainQueue(identity));
     ResetCapturedSwapChains();
-    return matches && restored;
+    // 模拟两个 XeSS 句柄。销毁失败仍可使用旧队列，成功后只移除当前实例。
+    // Exercise two XeSS handles. Failed destruction keeps the queue and success retires just one instance.
+    int first{}, second{};
+    StoreXefgContext(&first, nullptr, initial, false);
+    auto* otherQueue = expected ? expected : initial;
+    StoreXefgContext(&second, nullptr, otherQueue, false);
+    const auto destroy = g_originalXefgDestroy;
+    g_originalXefgDestroy = [](void*) { return -1; };
+    const bool kept = XefgDestroyHook(&first) == -1 && ReadXefgContext(&first, nullptr).queue.Get() == initial;
+    g_originalXefgDestroy = [](void*) { return 0; };
+    const bool removed = XefgDestroyHook(&first) == 0 && !ReadXefgContext(&first, nullptr).queue &&
+        ReadXefgContext(&second, nullptr).queue.Get() == otherQueue && !ReadXefgContext(nullptr, nullptr).queue;
+    g_originalXefgDestroy = destroy;
+    RemoveXefgHandle(&second);
+    return kept && removed && matches && restored && cleared && cached.Get() == initial && !afterRetire && !afterStop;
 }
 
 // 测试入口：读取记录当前使用的队列来源

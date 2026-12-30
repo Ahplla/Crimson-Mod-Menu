@@ -166,6 +166,7 @@ bool Verify(const char* name, const std::vector<std::uint8_t>& pixels, std::init
 struct ResidentProvider {
     std::vector<std::uint8_t> pixels;
     std::uint64_t knownId = 0;
+    std::uint64_t version = 1;
     // 取像素次数：用来证明第二次使用同一个身份时提供者不再被询问。
     // How often pixels were fetched: it proves a second use of the same identity never asks the provider again.
     std::uint64_t* asks = nullptr;
@@ -179,7 +180,7 @@ struct ResidentProvider {
         *width = 4;
         *height = 4;
         *stride = 16;
-        *revision = 1;
+        *revision = self.version;
         return true;
     }
 };
@@ -506,6 +507,19 @@ int TestPathDraw() {
         record.Begin();
         CMM_EXPECT(record.batch.Append(&image, 1));
         CMM_EXPECT(asks == 0 && record.Instances().size() == 1);
+        // 同一标签和命令不能遮蔽常驻图像更新。
+        // An unchanged tag and command must still observe a resident image update.
+        record.batch.SetImageRevisionProvider([](void* context, std::uint64_t) {
+            return static_cast<ResidentProvider*>(context)->version;
+        }, &provider);
+        for (unsigned pass = 0; pass < 3; ++pass) {
+            if (pass == 2) ++provider.version;
+            record.Begin();
+            record.batch.SetSubmissionTag("image_test", "main");
+            CMM_EXPECT(record.batch.Append(&image, 1));
+            CMM_EXPECT(asks == (pass == 2 ? 1u : 0u));
+        }
+        record.batch.SetImageRevisionProvider(nullptr, nullptr);
         // 不透明度为零：实例仍然记录，但 alpha 归零，因此不画出任何像素（与直通目标的口径一致）。
         // Zero opacity: the instance is still recorded, but its alpha is zero, so it paints nothing — matching the
         // direct-target path.

@@ -2,6 +2,7 @@
 #include "cmm_ui_text_shadow.h"
 #include "../cmm_system_fonts.h"
 #include "../cmm_font_loader.h"
+#include "../../core/cmm_config.h"
 #include "../../core/cmm_log.h"
 #include <algorithm>
 #include <cmath>
@@ -69,9 +70,9 @@ FontPreviewPixels RasterizeFontPreview(const FontPreviewRequest& request) {
     if (!font) font = OpenInstalledFont({});
     if (!font) throw std::runtime_error("Font preview face unavailable");
 
-    // [GameCSS] cdcommon_font.css:10 .font-text-main 使用 24 逻辑像素和两像素阴影。
-    // [GameCSS] cdcommon_font.css:10 .font-text-main uses a 24 logical pixel face and a two-pixel shadow offset.
-    constexpr float fontSize = 24.f;
+    // [GameCSS] cdcommon_font.css:10 .font-text-main 使用 24 逻辑像素和两像素阴影（不低于当前最小字号下限）。
+    // [GameCSS] cdcommon_font.css:10 .font-text-main uses a 24 logical pixel face (clamped up to the active minimum font size) and a two-pixel shadow offset.
+    const float fontSize = (std::max)(24.f, static_cast<float>(GetEffectiveMinFontSize()));
     constexpr float shadowOffset = 2.f;
     const float padX = std::ceil(4.f * request.scaleX);
     const float padY = std::ceil(4.f * request.scaleY);

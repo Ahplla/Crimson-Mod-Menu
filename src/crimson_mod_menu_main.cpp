@@ -1201,7 +1201,7 @@ int SelfGetTabContent(const char* tab_key, const char* lang_code, CrimsonModTabC
         static thread_local CrimsonModSettingItem s_toast_items[1];
         static thread_local CrimsonModSettingItem s_diag_items[8];
         static thread_local CrimsonModSection s_sections[8];
-        static thread_local CrimsonModSettingItem s_appearance_items[7];
+        static thread_local CrimsonModSettingItem s_appearance_items[8];
 
         const auto& langs = cmm::I18nManager::GetSupportedLanguages();
         // 下拉框第 0 项为“自动”：优先跟随游戏语言，无法读取时使用系统语言
@@ -1621,7 +1621,35 @@ int SelfGetTabContent(const char* tab_key, const char* lang_code, CrimsonModTabC
             128, 0, 255, 1, "%d",
             PickByLang(lang_code, autoOpacityDesc, std::size(autoOpacityDesc), autoOpacityDesc[0].text));
         s_appearance_items[6].current_value = crimson::Value(static_cast<int>(cfg.auto_opacity_threshold));
-        s_sections[6] = {"sec_self_appearance",PickByLang(lang_code,appearanceTitle,std::size(appearanceTitle),appearanceTitle[0].text),s_appearance_items,7};
+        // 字体大小下拉框：第 0 项为“自动”（跟随游戏字体设置），其余项为 15–24；文案统一来自 cmm_i18n.cpp。
+        // Font size dropdown: slot 0 is "Auto" (follow the game's font setting), remaining slots are 15-24; strings come from cmm_i18n.cpp.
+        static thread_local std::string s_fontSizeTitle, s_fontSizeDesc, s_fontSizeAutoLabel;
+        static thread_local const char* s_fontSizeOptions[11];
+        const auto& fontI18n = cmm::I18nManager::Instance();
+        const char* fontLang = lang_code ? lang_code : "";
+        s_fontSizeTitle = fontI18n.GetTextForLanguage(fontLang, "cmm_font_size_title", "Font Size");
+        s_fontSizeDesc = fontI18n.GetTextForLanguage(fontLang, "cmm_font_size_description");
+        s_fontSizeAutoLabel = fontI18n.GetTextForLanguage(fontLang, "cmm_lang_auto", "Auto");
+        s_fontSizeOptions[0] = s_fontSizeAutoLabel.c_str();
+        static constexpr const char* kFontSizeChoices[10] = {
+            "15", "16", "17", "18", "19", "20", "21", "22", "23", "24"
+        };
+        for (std::size_t i = 0; i < 10; ++i) {
+            s_fontSizeOptions[i + 1] = kFontSizeChoices[i];
+        }
+        const int fontSizeIndex = cfg.follow_game_font_size
+            ? 0
+            : (std::clamp(cfg.min_font_size, 15, 24) - 15 + 1);
+        s_appearance_items[7] = crimson::Item(
+            CRIMSON_CONTROL_DROPDOWN,
+            "Appearance.FontSize",
+            s_fontSizeTitle.c_str(),
+            crimson::Value(0));
+        s_appearance_items[7].description = s_fontSizeDesc.c_str();
+        s_appearance_items[7].constraints.options = s_fontSizeOptions;
+        s_appearance_items[7].constraints.option_count = static_cast<uint32_t>(std::size(s_fontSizeOptions));
+        s_appearance_items[7].current_value = crimson::Value(fontSizeIndex);
+        s_sections[6] = {"sec_self_appearance",PickByLang(lang_code,appearanceTitle,std::size(appearanceTitle),appearanceTitle[0].text),s_appearance_items,8};
         // 性能诊断开关放在这里：诊断页签只在这个开关打开时出现，关掉后页签整体消失。
         // The performance diagnostics switch lives here: the Diagnostics tab only exists while this switch is on, so turning it off removes the whole tab.
         s_diag_items[0] = crimson::Toggle(
@@ -2184,6 +2212,14 @@ void SelfOnSettingChanged(const char*, const char* key, const CrimsonSettingValu
         if (std::strcmp(key,"Appearance.AutoOpacityDark")==0) { config.UpdateAutoOpacityDark(static_cast<unsigned>(val->int_val)); return; }
         if (std::strcmp(key,"Appearance.AutoOpacityBright")==0) { config.UpdateAutoOpacityBright(static_cast<unsigned>(val->int_val)); return; }
         if (std::strcmp(key,"Appearance.AutoOpacityThreshold")==0) { config.UpdateAutoOpacityThreshold(static_cast<unsigned>(val->int_val)); return; }
+        if (std::strcmp(key,"Appearance.FontSize")==0) {
+            if (val->int_val <= 0) {
+                config.UpdateFollowGameFontSize(true);
+            } else {
+                config.UpdateMinFontSize(std::clamp(14 + val->int_val, 15, 24));
+            }
+            return;
+        }
     }
     if (val->type == CRIMSON_VALUE_BOOL) {
         auto& config = cmm::HostConfigStore::Instance();
@@ -2547,58 +2583,54 @@ DWORD RunMenuBody() {
     // 淬火挂起掩码：记录仍阻塞卸载的子系统，供关闭入口重试并决定是否释放自保持引用
     // Pending-quiesce mask: records the subsystems still blocking unload, so the close entry can retry them and decide on the self-pin release
     unsigned quiesce_pending = 0;
-    // 先等待 150ms 让宿主完成初始化再注册；超时则跳过，避免卡死宿主加载
-    // Wait 150 ms for the host to finish initializing before registering; skip on timeout so the host load is never blocked
-    if (WaitForSingleObject(g_stop_event, 150) == WAIT_TIMEOUT) {
-        RegisterMenu();
-        cmm::bsx_lua::Start();
-        if (cmm::HostConfigStore::Instance().GetSnapshot().ini_bridge_enabled) {
-            cmm::ini_bridge::Start();
+    RegisterMenu();
+    cmm::bsx_lua::Start();
+    if (cmm::HostConfigStore::Instance().GetSnapshot().ini_bridge_enabled) {
+        cmm::ini_bridge::Start();
+    }
+    HANDLE wait_handles[2] = { g_stop_event, g_save_event };
+    unsigned retries = 0;
+    ULONGLONG last_sample = GetTickCount64();
+    cmm::SampleLog();
+    // 事件循环：响应停止事件与保存唤醒事件，并周期性采样性能日志
+    // Event loop: handle the stop and save-wake events and sample performance logs periodically
+    for (;;) {
+        const DWORD res = WaitForMultipleObjects(2, wait_handles, FALSE, 5000);
+        // 收到停止事件：退出循环
+        // Stop event received: break out of the loop
+        if (res == WAIT_OBJECT_0) break;
+        // 收到保存事件：立即冲刷待保存的配置
+        // Save event received: flush the pending config save immediately
+        if (res == WAIT_OBJECT_0 + 1) retries = 3;
+        if (retries && (res == WAIT_OBJECT_0 + 1 || res == WAIT_TIMEOUT)) {
+            // 首次尝试后沿用五秒定时器，最多重试两次。
+            // Initial attempt plus up to two retries on the existing five-second timer.
+            --retries;
+            if (cmm::HostConfigStore::Instance().FlushPendingSave()) retries = 0;
         }
-        HANDLE wait_handles[2] = { g_stop_event, g_save_event };
-        unsigned retries = 0;
-        ULONGLONG last_sample = GetTickCount64();
-        cmm::SampleLog();
-        // 事件循环：响应停止事件与保存唤醒事件，并周期性采样性能日志
-        // Event loop: handle the stop and save-wake events and sample performance logs periodically
-        for (;;) {
-            const DWORD res = WaitForMultipleObjects(2, wait_handles, FALSE, 5000);
-            // 收到停止事件：退出循环
-            // Stop event received: break out of the loop
-            if (res == WAIT_OBJECT_0) break;
-            // 收到保存事件：立即冲刷待保存的配置
-            // Save event received: flush the pending config save immediately
-            if (res == WAIT_OBJECT_0 + 1) retries = 3;
-            if (retries && (res == WAIT_OBJECT_0 + 1 || res == WAIT_TIMEOUT)) {
-                // 首次尝试后沿用五秒定时器，最多重试两次。
-                // Initial attempt plus up to two retries on the existing five-second timer.
-                --retries;
-                if (cmm::HostConfigStore::Instance().FlushPendingSave()) retries = 0;
-            }
-            const ULONGLONG now = GetTickCount64();
-            // 距上次采样已达 60000ms（60 秒）：写一条性能采样日志
-            // 60000 ms (60 s) elapsed since the last sample: emit a performance sample log line
-            if (now - last_sample >= 60000) {
-                cmm::SampleLog();
-                last_sample = now;
-            }
+        const ULONGLONG now = GetTickCount64();
+        // 距上次采样已达 60000ms（60 秒）：写一条性能采样日志
+        // 60000 ms (60 s) elapsed since the last sample: emit a performance sample log line
+        if (now - last_sample >= 60000) {
+            cmm::SampleLog();
+            last_sample = now;
         }
-        // 退出循环前解除保存唤醒事件，并做最后一次落盘、停止叠加层
-        // Before leaving the loop: unhook the save-wake event, flush pending saves once more and stop the overlay
-        cmm::HostConfigStore::Instance().SetSaveWakeEvent(nullptr);
-        cmm::ini_bridge::Stop();
-        cmm::bsx_lua::Stop();
-        // 最后一次落盘单独检查返回值：失败只记录错误，配置丢失不与"是否允许卸载"耦合
-        // Check the final flush return value on its own: failure is only logged; a config loss is never coupled to unload safety
-        if (!cmm::HostConfigStore::Instance().FlushPendingSave()) {
-            cmm::LogError("final_config_flush_failed=1; pending config changes may be lost");
-        }
-        // 子系统停止失败不再跳过后续独立清理，只把阻塞项累积进淬火挂起掩码
-        // A failing subsystem no longer skips the remaining independent cleanups; it only accumulates into the pending-quiesce mask
-        if (!cmm::Overlay::Instance().Stop()) {
-            cmm::LogError("shutdown_not_quiescent=1; self_pin_retained=1; unload_safe=0");
-            quiesce_pending |= kQuiesceOverlay;
-        }
+    }
+    // 退出循环前解除保存唤醒事件，并做最后一次落盘、停止叠加层
+    // Before leaving the loop: unhook the save-wake event, flush pending saves once more and stop the overlay
+    cmm::HostConfigStore::Instance().SetSaveWakeEvent(nullptr);
+    cmm::ini_bridge::Stop();
+    cmm::bsx_lua::Stop();
+    // 最后一次落盘单独检查返回值：失败只记录错误，配置丢失不与"是否允许卸载"耦合
+    // Check the final flush return value on its own: failure is only logged; a config loss is never coupled to unload safety
+    if (!cmm::HostConfigStore::Instance().FlushPendingSave()) {
+        cmm::LogError("final_config_flush_failed=1; pending config changes may be lost");
+    }
+    // 子系统停止失败不再跳过后续独立清理，只把阻塞项累积进淬火挂起掩码
+    // A failing subsystem no longer skips the remaining independent cleanups; it only accumulates into the pending-quiesce mask
+    if (!cmm::Overlay::Instance().Stop()) {
+        cmm::LogError("shutdown_not_quiescent=1; self_pin_retained=1; unload_safe=0");
+        quiesce_pending |= kQuiesceOverlay;
     }
     cmm::StopCallbackWatchdog();
     if (!cmm::hook::ManagedHookManager::Instance().Shutdown()) {

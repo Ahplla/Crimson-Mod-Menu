@@ -7,6 +7,7 @@
 #include "../cmm_font_stack.h"
 #include "../cmm_overlay_assets.h"
 #include "../../core/cmm_com_release.h"
+#include "../../core/cmm_config.h"
 
 #include <algorithm>
 #include "rendering/cmm_gfx.h"
@@ -325,17 +326,24 @@ void UiTheme::CreateTextFormats(const std::string& langCode) {
     if (!fonts || !fonts->Size()) return;
     m_lastLangCode = langCode;
 
-    // 按游戏 CSS 的字号、对齐与行距一次性建好样式；字体面由语言字体栈逐字选择。
-    // Build every style once with the game CSS sizes, alignment and leading; the language stack picks faces per glyph.
+    // 按游戏 CSS 的字号、对齐与行距一次性建好样式（不低于当前最小字号下限，且按需同步行距避免换行重叠）；字体面由语言字体栈逐字选择。
+    // Build every style once with game CSS sizes, alignment and leading (clamped up to the active minimum font size, scaling leading proportionally when enlarged); the language stack picks faces per glyph.
+    const float minFontSize = static_cast<float>(std::clamp(m_minFontSize, 15, 24));
     const auto make = [&](float size, gfx::TextAlign align, gfx::ParagraphAlign paragraph, gfx::TextWrap wrap,
                           float lineHeight = 0.0f) {
         TextFormatHolder format = gfx::CreateTextFormat();
         if (!format) return static_cast<gfx::TextFormat*>(nullptr);
-        format->SetFontSize(size);
+        const float effectiveSize = (std::max)(size, minFontSize);
+        format->SetFontSize(effectiveSize);
         format->SetTextAlignment(align);
         format->SetParagraphAlignment(paragraph);
         format->SetWordWrapping(wrap);
-        if (lineHeight > 0.0f) format->SetLineSpacing(lineHeight, 0.0f);
+        if (lineHeight > 0.0f) {
+            const float effectiveLeading = effectiveSize > size
+                ? lineHeight * (effectiveSize / size)
+                : lineHeight;
+            format->SetLineSpacing(effectiveLeading, 0.0f);
+        }
         format->SetFonts(fonts);
         return format.release();
     };
@@ -416,6 +424,7 @@ void UiTheme::EnsureResources(gfx::Surface* dc, HMODULE selfModule, const std::s
     // 语言或游戏字体修订变化时重建格式；绘制目标变化时重建画刷与图集。
     // Rebuild formats when the language or game-font revision changes; rebuild brushes and atlases when the target changes.
     const auto revision = FontLoader::Instance().GameFontRevision();
+    const int minFontSize = GetEffectiveMinFontSize();
     if (dc && (m_dc != dc || !m_goldBrush)) {
         m_dc = dc;
         // 图元逐图元抗锯齿；文字始终以灰阶覆盖率合成。
@@ -424,8 +433,9 @@ void UiTheme::EnsureResources(gfx::Surface* dc, HMODULE selfModule, const std::s
         OverlayAssets::Instance().LoadResources(dc, selfModule);
         CreateBrushes(dc);
     }
-    if (m_lastLangCode != langCode || m_fontRevision != revision || !m_formatItem) {
+    if (m_lastLangCode != langCode || m_fontRevision != revision || m_minFontSize != minFontSize || !m_formatItem) {
         m_fontRevision = revision;
+        m_minFontSize = minFontSize;
         CreateTextFormats(langCode);
     }
 }

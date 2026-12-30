@@ -308,6 +308,7 @@ private:
     Microsoft::WRL::ComPtr<gfx::TextFormat> m_fmtHeader;
     std::string m_fmtLang;
     std::wstring m_fmtFamily;
+    int m_fmtMinFontSize = 15;
     std::unordered_map<std::wstring, std::wstring> m_ellipsized;
     struct CachedIcon {
         std::shared_ptr<const ItemIcon> source;

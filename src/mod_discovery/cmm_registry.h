@@ -403,6 +403,7 @@ struct ModSaveGate {
 // 已注册模组的完整宿主侧状态（信息与页签均懒加载，回调原样保存）
 // Full host-side state of a registered mod (info and tabs are lazy-loaded, callbacks kept as-is)
 struct RegisteredMod {
+    std::shared_ptr<struct CallbackGate> callbacksGate;
     std::uint64_t owner_handle = 0;
     // 查询代次在注册、失效、推送与查询提交时更新，拒绝锁外回调返回的过期结果。
     // Advance the query generation on registration, invalidation, pushes and commits to reject stale unlocked callback results.
@@ -561,6 +562,12 @@ struct RegisteredMod {
 // 模组或页签声明的自绘页面绑定配置
 // Custom page binding declared by a mod or settings tab
 struct RegisteredCustomPageBinding {
+    std::shared_ptr<CallbackGate> callbacksGate;
+    std::string modId;
+    void Enter() const;
+    void Exit() const;
+    void Render(const CrimsonCustomRenderContext& context) const;
+    void Input(const CrimsonCustomInputEvent& event) const;
     std::uint32_t flags = CRIMSON_PAGE_DEFAULT;
     std::string page_id;
     CrimsonModCustomPageCallbacks callbacks{};
@@ -572,6 +579,7 @@ struct RegisteredCustomPageBinding {
 // 当前激活的第三层自定义页面
 // The currently active third-level custom page
 struct ActiveCustomPage {
+    std::shared_ptr<CallbackGate> callbacksGate;
     std::uint32_t flags = CRIMSON_PAGE_DEFAULT;
     std::shared_ptr<void> callbackModule;
     std::shared_ptr<void> callbackData;
@@ -622,9 +630,9 @@ struct VisibleItemRecord {
     bool        is_hovered = false;
 };
 
-// 叠加层回调的生命周期门控：进入回调与活动计数受互斥保护，拆除时禁止新进入并等待计数归零。
-// Lifetime gate of an overlay callback: entry and the active count are mutex-protected; teardown blocks new entries and waits for the count to drain.
-struct OverlayCallbackGate {
+// 每代注册和每个叠加层独立控制回调准入，注销后丢弃过期快照。
+// Each registration generation and overlay independently rejects stale callback snapshots.
+struct CallbackGate {
     std::mutex mutex;
     std::condition_variable cv;
     bool accepting = true;
@@ -665,7 +673,7 @@ struct RegisteredOverlayLayer {
     // Render snapshots retain the callback module through the end of the frame.
     std::shared_ptr<void> callbackModule;
     std::shared_ptr<void> callbackData;
-    std::shared_ptr<OverlayCallbackGate> callbackGate;
+    std::shared_ptr<CallbackGate> callbackGate;
 
     CrimsonPresentFn present = nullptr;
 };
@@ -983,7 +991,7 @@ public:
     bool SetHotkeyListener(const std::string& mod_id, const std::string& id, const CrimsonHotkeyListener* listener);
     bool SetHotkeyEnabled(const std::string& mod_id, const std::string& id, bool enabled);
     bool HasHotkeyListeners() const;
-    void DispatchHotkeys(const HotkeyInputSnapshot& input);
+    void DispatchHotkeys(HotkeyInputSnapshot input);
 
     // 模组启停：已注册模组返回生效状态，否则返回保存的选择；宿主自身不可禁用。
     // Mod enable state: registered mods report the effective state, others the stored choice; the host itself cannot be disabled.
@@ -1046,6 +1054,7 @@ private:
     CrimsonDialogHandle m_next_dialog = 1;
     // 已注册模组列表
     // Registered mod list
+    std::shared_ptr<ModSaveGate> FindSaveGate(const std::string& mod_id) const;
     std::vector<RegisteredMod>          m_mods;
     bool m_storedEnableStatesPending = false;
     std::uint64_t m_nextLoadRevision = 0;

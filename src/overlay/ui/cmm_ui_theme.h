@@ -595,6 +595,9 @@ private:
     // Game-font revision last applied; text formats rebuild when it changes.
     std::uint64_t         m_fontRevision = 0;
     std::wstring          m_currentFontFamily;
+    // 上次应用的最小字体大小；变化时重建文本格式。
+    // Minimum font size last applied; text formats rebuild when it changes.
+    int                   m_minFontSize = 15;
 
     // 布局锁（两个配置都会编译）：无守卫前缀的偏移锁定为生产配置。测试专用状态不再占用类内数据成员（见下方
     // 副表），因此带与不带 CMM_UNIT_TESTS 编译时类布局完全一致；任何改动前缀或重新引入类内守卫成员的改动都会

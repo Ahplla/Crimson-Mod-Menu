@@ -1,4 +1,5 @@
 #include "overlay/cmm_close_escape_guard.h"
+#include "overlay/cmm_overlay_input.h"
 
 #include <array>
 #include <cstdio>
@@ -31,60 +32,57 @@ int TestCloseEscapeIsolation() {
 
     // 长按超过旧 250ms 窗口仍隔离所有关闭 Esc 入口，同时允许其他键。
     // Holds beyond the old 250ms window remain isolated on every closing-Esc path while other keys remain available.
-    guard.Arm(100, true);
-    for (const auto now : {101ull, 351ull, 10000ull}) {
-        ESC_EXPECT(guard.SuppressState(now, true));
-        ESC_EXPECT(guard.SuppressMessage(WM_KEYDOWN, VK_ESCAPE, repeat, now, true));
-        ESC_EXPECT(guard.SuppressMessage(WM_SYSKEYDOWN, VK_ESCAPE, repeat, now, true));
-        ESC_EXPECT(guard.SuppressMessage(WM_CHAR, VK_ESCAPE, 0, now, true));
-        ESC_EXPECT(!guard.SuppressMessage(WM_KEYDOWN, 'A', 0, now, true));
+    guard.Arm(true);
+    for (int sample = 0; sample < 3; ++sample) {
+        ESC_EXPECT(guard.SuppressState(true));
+        ESC_EXPECT(guard.SuppressMessage(WM_KEYDOWN, VK_ESCAPE, repeat, true));
+        ESC_EXPECT(guard.SuppressMessage(WM_SYSKEYDOWN, VK_ESCAPE, repeat, true));
+        ESC_EXPECT(guard.SuppressMessage(WM_CHAR, VK_ESCAPE, 0, true));
+        ESC_EXPECT(!guard.SuppressMessage(WM_KEYDOWN, 'A', 0, true));
         auto packet = Keyboard(VK_ESCAPE);
-        guard.FilterRawPacket(&packet, packet.header.dwSize, false, now, true);
+        guard.FilterRawPacket(&packet, packet.header.dwSize, false, true);
         ESC_EXPECT(packet.data.keyboard.VKey == 0 && packet.data.keyboard.MakeCode == 0);
         std::array<BYTE, 256> keys{};
         keys[VK_ESCAPE] = 0x81;
         keys['A'] = 0x80;
-        guard.FilterKeyboardState(keys.data(), false, now, true);
+        guard.FilterKeyboardState(keys.data(), false, true);
         ESC_EXPECT(keys[VK_ESCAPE] == 0 && keys['A'] == 0x80);
     }
 
     // 不同通道可能晚到：先见窗口释放，随后原始重复与原始释放都应吞掉。
     // Channels can arrive late: after window release, queued raw repeats and raw release must still be swallowed.
-    ESC_EXPECT(guard.SuppressMessage(WM_KEYUP, VK_ESCAPE, repeat, 10001, false));
+    ESC_EXPECT(guard.SuppressMessage(WM_KEYUP, VK_ESCAPE, repeat, false));
     auto lateRepeat = Keyboard(VK_ESCAPE);
-    guard.FilterRawPacket(&lateRepeat, lateRepeat.header.dwSize, false, 10002, false);
+    guard.FilterRawPacket(&lateRepeat, lateRepeat.header.dwSize, false, false);
     ESC_EXPECT(lateRepeat.data.keyboard.VKey == 0);
     auto release = Keyboard(VK_ESCAPE, true);
-    guard.FilterRawPacket(&release, release.header.dwSize, false, 10003, false);
+    guard.FilterRawPacket(&release, release.header.dwSize, false, false);
     ESC_EXPECT(release.data.keyboard.VKey == 0);
-    ESC_EXPECT(guard.SuppressMessage(WM_SYSCHAR, VK_ESCAPE, 0, 10004, false));
+    ESC_EXPECT(guard.SuppressMessage(WM_SYSCHAR, VK_ESCAPE, 0, false));
 
-    // 同一尾窗内的新按下无需等计时结束；状态、窗口消息和原始输入一致放行。
-    // A new press within the tail need not wait for the timer; state, window messages and raw input all pass.
-    ESC_EXPECT(!guard.SuppressState(10005, true));
-    ESC_EXPECT(!guard.SuppressMessage(WM_KEYDOWN, VK_ESCAPE, 0, 10005, true));
+    // 物理按下立即开启新周期。
+    // A fresh physical press immediately starts a new cycle.
+    ESC_EXPECT(!guard.SuppressState(true));
+    ESC_EXPECT(!guard.SuppressMessage(WM_KEYDOWN, VK_ESCAPE, 0, true));
     auto nextPress = Keyboard(VK_ESCAPE);
-    guard.FilterRawPacket(&nextPress, nextPress.header.dwSize, false, 10005, true);
+    guard.FilterRawPacket(&nextPress, nextPress.header.dwSize, false, true);
     ESC_EXPECT(nextPress.data.keyboard.VKey == VK_ESCAPE);
-    ESC_EXPECT(!guard.SuppressMessage(WM_CHAR, VK_ESCAPE, 0, 10006, true));
+    ESC_EXPECT(!guard.SuppressMessage(WM_CHAR, VK_ESCAPE, 0, true));
     auto nextRelease = Keyboard(VK_ESCAPE, true);
-    guard.FilterRawPacket(&nextRelease, nextRelease.header.dwSize, false, 10007, false);
+    guard.FilterRawPacket(&nextRelease, nextRelease.header.dwSize, false, false);
     ESC_EXPECT(nextRelease.data.keyboard.VKey == VK_ESCAPE);
-    ESC_EXPECT(!guard.SuppressMessage(WM_KEYUP, VK_ESCAPE, repeat, 10007, false));
+    ESC_EXPECT(!guard.SuppressMessage(WM_KEYUP, VK_ESCAPE, repeat, false));
 
-    // 没有窗口释放消息也可用物理释放收尾；重复查询不能无限延长尾窗。
-    // Physical release finishes isolation even without a window key-up; repeated queries cannot extend the tail forever.
-    guard.Arm(20000, true);
-    ESC_EXPECT(guard.SuppressState(22000, false));
-    ESC_EXPECT(guard.SuppressMessage(WM_KEYDOWN, VK_ESCAPE, repeat, 22001, false));
-    ESC_EXPECT(guard.SuppressState(22079, false));
-    ESC_EXPECT(!guard.SuppressState(22080, false));
-    ESC_EXPECT(guard.SuppressQueuedState(23000,false));
-    ESC_EXPECT(guard.SuppressMessage(WM_KEYDOWN,VK_ESCAPE,repeat,23001,false));
+    // 消息和原始输入可晚于物理释放，直到下一次按下才交还游戏。
+    // Messages and raw packets can lag release. Resume on a new press.
+    guard.Arm(true);
+    ESC_EXPECT(guard.SuppressState(false));
+    ESC_EXPECT(guard.SuppressMessage(WM_KEYDOWN, VK_ESCAPE, repeat, false));
+    ESC_EXPECT(guard.SuppressState(false));
     auto delayed=Keyboard(VK_ESCAPE);
-    guard.FilterRawPacket(&delayed,delayed.header.dwSize,false,23002,false);
+    guard.FilterRawPacket(&delayed,delayed.header.dwSize,false,false);
     ESC_EXPECT(delayed.data.keyboard.VKey==0);
-    ESC_EXPECT(!guard.SuppressMessage(WM_KEYDOWN, VK_ESCAPE, 0, 23003, true));
+    ESC_EXPECT(!guard.SuppressMessage(WM_KEYDOWN, VK_ESCAPE, 0, true));
 
     // 原始缓冲区含非固定长度 HID、Esc、鼠标和其他键；只改 Esc，不改变数量或布局。
     // A raw buffer mixes variable-length HID, Esc, mouse and another key; only Esc changes, with count and layout preserved.
@@ -111,15 +109,15 @@ int TestCloseEscapeIsolation() {
     const auto mouseOffset = append(mouse);
     const auto otherOffset = append(Keyboard('A'));
     const auto before = buffer;
-    guard.Arm(30000, true);
-    ESC_EXPECT(guard.FilterRawBuffer(buffer.data(), used, 4, false, 31000, true) == 4);
+    guard.Arm(true);
+    ESC_EXPECT(guard.FilterRawBuffer(buffer.data(), used, 4, false, true) == 4);
     ESC_EXPECT(reinterpret_cast<RAWINPUT*>(buffer.data() + escapeOffset)->data.keyboard.VKey == 0);
     ESC_EXPECT(std::memcmp(buffer.data() + hidOffset, before.data() + hidOffset, hid.header.dwSize) == 0);
     ESC_EXPECT(std::memcmp(buffer.data() + mouseOffset, before.data() + mouseOffset, mouse.header.dwSize) == 0);
     ESC_EXPECT(reinterpret_cast<RAWINPUT*>(buffer.data() + otherOffset)->data.keyboard.VKey == 'A');
-    ESC_EXPECT(guard.FilterRawBuffer(buffer.data(), used, 4, true, 31001, true) == 0);
-    ESC_EXPECT(guard.FilterRawBuffer(nullptr, 0, 12, false, 31001, true) == 12);
-    ESC_EXPECT(guard.FilterRawBuffer(buffer.data(), used, static_cast<UINT>(-1), false, 31001, true) == static_cast<UINT>(-1));
+    ESC_EXPECT(guard.FilterRawBuffer(buffer.data(), used, 4, true, true) == 0);
+    ESC_EXPECT(guard.FilterRawBuffer(nullptr, 0, 12, false, true) == 12);
+    ESC_EXPECT(guard.FilterRawBuffer(buffer.data(), used, static_cast<UINT>(-1), false, true) == static_cast<UINT>(-1));
 
     // 一个原始批次里的旧重复、释放、新按下按顺序处理，避免整批丢弃下一次合法 Esc。
     // Process old repeat, release and new press in one raw batch in order, without discarding the next legitimate Esc.
@@ -127,8 +125,8 @@ int TestCloseEscapeIsolation() {
     const auto oldOffset = append(Keyboard(VK_ESCAPE));
     const auto upOffset = append(Keyboard(VK_ESCAPE, true));
     const auto newOffset = append(Keyboard(VK_ESCAPE));
-    guard.Arm(40000, true);
-    ESC_EXPECT(guard.FilterRawBuffer(buffer.data(), used, 3, false, 41000, true) == 3);
+    guard.Arm(true);
+    ESC_EXPECT(guard.FilterRawBuffer(buffer.data(), used, 3, false, true) == 3);
     ESC_EXPECT(reinterpret_cast<RAWINPUT*>(buffer.data() + oldOffset)->data.keyboard.VKey == 0);
     ESC_EXPECT(reinterpret_cast<RAWINPUT*>(buffer.data() + upOffset)->data.keyboard.VKey == 0);
     ESC_EXPECT(reinterpret_cast<RAWINPUT*>(buffer.data() + newOffset)->data.keyboard.VKey == VK_ESCAPE);
@@ -140,36 +138,55 @@ int TestCloseEscapeIsolation() {
     append(Keyboard(VK_ESCAPE, true));
     const auto quickOffset = append(Keyboard(VK_ESCAPE));
     const auto quickUpOffset = append(Keyboard(VK_ESCAPE, true));
-    guard.Arm(42000, true);
-    ESC_EXPECT(guard.FilterRawBuffer(buffer.data(), used, 4, false, 43000, false) == 4);
+    guard.Arm(true);
+    ESC_EXPECT(guard.FilterRawBuffer(buffer.data(), used, 4, false, false) == 4);
     ESC_EXPECT(reinterpret_cast<RAWINPUT*>(buffer.data() + quickOffset)->data.keyboard.VKey == VK_ESCAPE);
     ESC_EXPECT(reinterpret_cast<RAWINPUT*>(buffer.data() + quickUpOffset)->data.keyboard.VKey == VK_ESCAPE);
 
     // 只观察到物理释放后，新按下也可先由 raw 入口抵达，不依赖窗口消息顺序。
     // After physical release, the next press may reach raw input first without depending on window-message ordering.
-    guard.Arm(44000, true);
-    guard.ObservePhysical(45000, false);
+    guard.Arm(true);
+    guard.ObservePhysical(false);
     auto rawFirst = Keyboard(VK_ESCAPE);
-    guard.FilterRawPacket(&rawFirst, rawFirst.header.dwSize, false, 45001, true);
+    guard.FilterRawPacket(&rawFirst, rawFirst.header.dwSize, false, true);
     ESC_EXPECT(rawFirst.data.keyboard.VKey == VK_ESCAPE);
 
-    // 无按住键关闭时只有有界尾窗；卸载重置必须立即放行。
-    // Closing without a held key creates only a bounded tail; teardown reset must immediately pass input.
-    guard.Arm(50000, false);
-    ESC_EXPECT(guard.SuppressState(50001, false));
-    ESC_EXPECT(!guard.SuppressState(50080, false));
-    // 轮询已关闭菜单但窗口消息延迟超过尾窗时，原来的首次按下不能被误认作新 Esc。
-    // If polling closed the menu before window delivery, the delayed initial down must not become a new Esc after the tail.
-    ESC_EXPECT(guard.SuppressMessage(WM_KEYDOWN,VK_ESCAPE,0,50100,false));
-    ESC_EXPECT(guard.SuppressMessage(WM_KEYUP,VK_ESCAPE,repeat,50101,false));
-    ESC_EXPECT(!guard.SuppressMessage(WM_KEYDOWN,VK_ESCAPE,0,50102,false));
+    // 关闭后两次采样之间完成的新轻按也必须放行，排队的重复仍会被隔离。
+    // Pass a new tap completed between samples while still isolating queued repeats.
+    guard.Arm(false);
+    ESC_EXPECT(guard.SuppressMessage(WM_KEYDOWN, VK_ESCAPE, repeat, false));
+    ESC_EXPECT(!guard.SuppressMessage(WM_KEYDOWN, VK_ESCAPE, 0, false));
+    ESC_EXPECT(!guard.SuppressMessage(WM_KEYUP, VK_ESCAPE, repeat, false));
     std::array<BYTE, 256> openKeys;
     openKeys.fill(0x81);
-    guard.FilterKeyboardState(openKeys.data(), true, 50103, false);
+    guard.FilterKeyboardState(openKeys.data(), true, false);
     for (const auto key : openKeys) ESC_EXPECT(key == 0);
-    guard.Arm(60000, true);
+    guard.Arm(true);
     guard.Reset();
-    ESC_EXPECT(!guard.SuppressState(60001, true));
+    ESC_EXPECT(!guard.SuppressState(true));
+
+    // 重复按键跨过捕获、编辑和失焦边界也不能产生第二次返回。
+    // Repeats across capture, editing and focus transitions must never trigger a second Back.
+    auto& input = cmm::OverlayInput::Instance();
+    input.Reset();
+    input.SetToggleBindings("Escape", "");
+    input.HandleWin32Message(nullptr, WM_KEYDOWN, VK_ESCAPE, 1);
+    ESC_EXPECT(input.ConsumePendingAction() == cmm::OverlayAction::BackOrClose);
+    input.HandleWin32Message(nullptr, WM_KILLFOCUS, 0, 0);
+    input.HandleWin32Message(nullptr, WM_SYSKEYDOWN, VK_ESCAPE, repeat);
+    ESC_EXPECT(input.ConsumePendingActions().empty());
+    input.HandleWin32Message(nullptr, WM_KEYUP, VK_ESCAPE, repeat);
+    input.HandleWin32Message(nullptr, WM_SYSKEYDOWN, VK_ESCAPE, 1);
+    ESC_EXPECT(input.ConsumePendingAction() == cmm::OverlayAction::BackOrClose);
+    ESC_EXPECT(input.ConsumePendingActions().empty());
+    input.SetToggleBindings("MouseX1", "");
+    ESC_EXPECT(input.HandleWin32Message(nullptr, WM_XBUTTONDOWN, MAKEWPARAM(0, XBUTTON1), 0));
+    ESC_EXPECT(input.ConsumePendingAction() == cmm::OverlayAction::ToggleOpen);
+    input.HandleWin32Message(nullptr, WM_XBUTTONUP, MAKEWPARAM(0, XBUTTON1), 0);
+    ESC_EXPECT(input.ConsumePendingActions().empty());
+    input.SetToggleBindings("F5", "Back,LeftShoulder");
+    input.Reset();
+
     std::printf("[PASS] TestCloseEscapeIsolation\n");
     return 0;
 }
@@ -288,33 +305,33 @@ int TestHeldReleaseAndCloseGuards() {
     // Holding the toggle key (F5) after closing: repeats and the release are isolated while other keys, Esc and a character
     // with the same code are untouched; a fresh press after release passes.
     CloseEscapeGuard toggle;
-    toggle.Arm(1000, true, VK_F5);
+    toggle.Arm(true, VK_F5);
     ESC_EXPECT(toggle.Key() == VK_F5);
-    for (const auto now : {1001ull, 1500ull, 9000ull}) {
-        ESC_EXPECT(toggle.SuppressState(now, true));
-        ESC_EXPECT(toggle.SuppressMessage(WM_KEYDOWN, VK_F5, repeat, now, true));
-        ESC_EXPECT(!toggle.SuppressMessage(WM_KEYDOWN, VK_ESCAPE, 0, now, true));
-        ESC_EXPECT(!toggle.SuppressMessage(WM_CHAR, VK_F5, 0, now, true));
+    for (int sample = 0; sample < 3; ++sample) {
+        ESC_EXPECT(toggle.SuppressState(true));
+        ESC_EXPECT(toggle.SuppressMessage(WM_KEYDOWN, VK_F5, repeat, true));
+        ESC_EXPECT(!toggle.SuppressMessage(WM_KEYDOWN, VK_ESCAPE, 0, true));
+        ESC_EXPECT(!toggle.SuppressMessage(WM_CHAR, VK_F5, 0, true));
         auto f5 = Keyboard(VK_F5);
-        toggle.FilterRawPacket(&f5, f5.header.dwSize, false, now, true);
+        toggle.FilterRawPacket(&f5, f5.header.dwSize, false, true);
         ESC_EXPECT(f5.data.keyboard.VKey == 0);
         auto esc = Keyboard(VK_ESCAPE);
-        toggle.FilterRawPacket(&esc, esc.header.dwSize, false, now, true);
+        toggle.FilterRawPacket(&esc, esc.header.dwSize, false, true);
         ESC_EXPECT(esc.data.keyboard.VKey == VK_ESCAPE);
         std::array<BYTE, 256> keys{};
         keys[VK_F5] = 0x80;
         keys[VK_ESCAPE] = 0x80;
-        toggle.FilterKeyboardState(keys.data(), false, now, true);
+        toggle.FilterKeyboardState(keys.data(), false, true);
         ESC_EXPECT(keys[VK_F5] == 0 && keys[VK_ESCAPE] == 0x80);
     }
-    ESC_EXPECT(toggle.SuppressMessage(WM_KEYUP, VK_F5, repeat, 9001, false));
+    ESC_EXPECT(toggle.SuppressMessage(WM_KEYUP, VK_F5, repeat, false));
     auto f5Up = Keyboard(VK_F5, true);
-    toggle.FilterRawPacket(&f5Up, f5Up.header.dwSize, false, 9002, false);
+    toggle.FilterRawPacket(&f5Up, f5Up.header.dwSize, false, false);
     ESC_EXPECT(f5Up.data.keyboard.VKey == 0);
-    ESC_EXPECT(!toggle.SuppressState(9003, true));
-    ESC_EXPECT(!toggle.SuppressMessage(WM_KEYDOWN, VK_F5, 0, 9003, true));
+    ESC_EXPECT(!toggle.SuppressState(true));
+    ESC_EXPECT(!toggle.SuppressMessage(WM_KEYDOWN, VK_F5, 0, true));
     toggle.Reset();
-    ESC_EXPECT(!toggle.SuppressMessage(WM_KEYDOWN, VK_F5, repeat, 9004, true));
+    ESC_EXPECT(!toggle.SuppressMessage(WM_KEYDOWN, VK_F5, repeat, true));
 
     // 手柄 B 或 LB+Back 关闭后仍按住：游戏看不到这些键直到各自松开，其他键与其他手柄照常。
     // Gamepad B or LB+Back still held after closing: the game sees none of them until each is released; other buttons

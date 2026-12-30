@@ -104,13 +104,28 @@ int TestVisiblePackets() {
 }
 
 int TestDisconnectedPollGate() {
+    cmm::InputInstallRetry retry;
+    XI_EXPECT(!retry.Due(1000));
+    retry.Complete(true, 1000);
+    XI_EXPECT(!retry.Due(5999) && retry.Due(6000));
+    retry.Complete(true, 6000);
+    XI_EXPECT(!retry.Due(15999) && retry.Due(16000));
+    retry.Complete(true, 16000);
+    XI_EXPECT(retry.Due(36000));
+    retry.Complete(true, 36000);
+    XI_EXPECT(!retry.Due(90000));
+    retry.Complete(false, 90000);
+    XI_EXPECT(!retry.failures && !retry.deadline);
     cmm::XInputDisconnectedPollGate gate;
     XI_EXPECT(gate.ShouldPoll(0, 5000));
     gate.Record(0, ERROR_DEVICE_NOT_CONNECTED, 5000);
     XI_EXPECT(!gate.ShouldPoll(0, 5001) && !gate.ShouldPoll(0, 5999));
     XI_EXPECT(gate.ShouldPoll(0, 6000));
+    XI_EXPECT(gate.RetryDue(0, 6000) && !gate.ShouldPoll(0, 6000, false));
+    XI_EXPECT(!gate.RetryDue(0, 4999) && !gate.RetryDue(1, 6000));
     XI_EXPECT(gate.ShouldPoll(1, 5001));
     gate.Record(0, ERROR_SUCCESS, 6000);
+    XI_EXPECT(!gate.RetryDue(0, 8000) && gate.ShouldPoll(0, 6001, false));
     XI_EXPECT(gate.ShouldPoll(0, 6001));
     return 0;
 }

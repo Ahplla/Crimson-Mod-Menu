@@ -2,7 +2,7 @@
 
 Crimson Mod Menu brings mod settings, host-managed persistence, managed logging, multi-mod safe hooks, memory scanning, custom pages, and game overlays into Crimson Desert through a menu styled to match the game. Players manage compatible mods in one place, while mod authors build on a unified versioned API.
 
-This Wiki describes product version 1.8.1, API version 1, and registration ABI version 1. The [Versions and Compatibility](Versions.md) page explains how these versions relate and how Crimson Mod Menu preserves backward compatibility.
+This Wiki describes product version 2.1.0, API version 1, and registration ABI version 1. The [Versions and Compatibility](Versions.md) page explains how these versions relate and how Crimson Mod Menu preserves backward compatibility.
 
 The host, the public API headers, the C++ SDK, this Wiki and its usage examples are available under the MIT License; the repository LICENSE holds the complete terms. Mods keep their own license. The project authors are dofo7777, Daebak, Ahplla, Ratrider.
 
@@ -95,7 +95,7 @@ Extend beyond standard settings with live updates, custom pages, overlays, typog
 | --- | --- | --- |
 | 22 | [Updates](Updates.md) | Refresh scopes, content replacement, scroll control, and visibility |
 | 23 | [Custom Pages and Rows](Pages.md) | Custom pages, custom rows, input events, and visible items |
-| 24 | [Overlays](Overlays.md), [Drawing API](Drawing-API.md) and [Managed files](Managed-Files.md) | Complete drawing reference, operation groups, resource lifetime, supported effects and per mod file hosting |
+| 24 | [Overlays](Overlays.md), [Drawing API](Drawing-API.md), [Output color information](ApiReference.md#136-get_output_color_info) and [Managed files](Managed-Files.md) | Complete drawing reference, operation groups, resource lifetime, supported effects and per mod file hosting |
 | 25 | [Text and Editors](Text.md) | Text drawing, interactive editors, styling, and edit results |
 | 26 | [Fonts](Fonts.md) | Font selection and game font operations |
 | 27 | [Audio](Audio.md) | Native menu sounds, volume, playback operations, and lifetime |

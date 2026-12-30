@@ -2121,8 +2121,9 @@ inline bool LoadApi(CrimsonModMenuApiV1& out, HMODULE host = detail::HostModule(
     CMM_REQUIRE_ADVERTISED(begin_scroll_area);
     CMM_REQUIRE_ADVERTISED(end_scroll_area);
     CMM_REQUIRE_ADVERTISED(update_image);
+    CMM_REQUIRE_ADVERTISED(get_font_size_info);
 #undef CMM_REQUIRE_ADVERTISED
-    static_assert(offsetof(CrimsonModMenuApiV1, update_image) + sizeof(api.update_image) == sizeof(api),
+    static_assert(offsetof(CrimsonModMenuApiV1, get_font_size_info) + sizeof(api.get_font_size_info) == sizeof(api),
                   "Update LoadApi validation when extending CrimsonModMenuApiV1");
     std::memset(reinterpret_cast<unsigned char*>(&api)+api.struct_size,0,sizeof(api)-api.struct_size);
     out = api;
@@ -2649,6 +2650,24 @@ public:
     bool GetThemePalette(CrimsonThemePalette& out_palette) const {
         out_palette.struct_size = sizeof(out_palette);
         return CRIMSON_API_HAS(Api(), get_theme_palette) && Api().get_theme_palette(&out_palette) != 0;
+    }
+    // 查询宿主当前最小字体大小与游戏最小字体大小设置。
+    // Query the host's active minimum font size and game minimum font size setting.
+    bool GetFontSizeInfo(CrimsonFontSizeInfo& out_info) const {
+        out_info.struct_size = sizeof(out_info);
+        return CRIMSON_API_HAS(Api(), get_font_size_info) && Api().get_font_size_info(&out_info) != 0;
+    }
+    // 获取当前生效的最小字体大小（不支持该槽位时回退 15）。
+    // Get the active minimum font size in pixels (falls back to 15 when the slot is unavailable).
+    int GetMinFontSize() const {
+        CrimsonFontSizeInfo info{};
+        return GetFontSizeInfo(info) && info.min_font_size >= 15 ? info.min_font_size : 15;
+    }
+    // 按当前最小字体大小下限调整基础字号：返回 max(base_size, min_font_size)。
+    // Clamp a base font size up to the active minimum font size: returns max(base_size, min_font_size).
+    float ApplyMinFontSize(float base_size) const {
+        const float min_size = static_cast<float>(GetMinFontSize());
+        return base_size >= min_size ? base_size : min_size;
     }
     // 在自绘页面或自绘行内绘制原生按键提示图标或按键按钮。
     // Draw a native keyguide icon or keyguide button inside a custom page or custom row.
@@ -3974,6 +3993,7 @@ public:
         {
             std::lock_guard<std::mutex> lock(mutex_);
             if (started_) return true;
+            if (retire_pending_.load(std::memory_order_acquire)) return false;
         }
         if (!client_.Connect(host ? host : detail::HostModule())) return false;
         const auto& api = client_.Api();
@@ -4479,6 +4499,15 @@ public:
     }
     bool GetThemePalette(CrimsonThemePalette& out_palette) const {
         return mod_.GetThemePalette(out_palette);
+    }
+    bool GetFontSizeInfo(CrimsonFontSizeInfo& out_info) const {
+        return mod_.GetFontSizeInfo(out_info);
+    }
+    int GetMinFontSize() const {
+        return mod_.GetMinFontSize();
+    }
+    float ApplyMinFontSize(float base_size) const {
+        return mod_.ApplyMinFontSize(base_size);
     }
     uint32_t DrawKeyguide(float left, float top, float right, float bottom,
                           const CrimsonKeyguideDrawOptions& options) const {
@@ -5880,8 +5909,13 @@ private:
         std::shared_ptr<CallbackGate> gate;
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            if (!started_) return true;
             gate = callback_gate_;
+        }
+        if (!gate) {
+            std::unique_lock drain(drain_mutex_);
+            if (CallbackDepth() != 0) return active_callbacks_.load() == 0;
+            drain_cv_.wait(drain, [this] { return active_callbacks_.load() == 0; });
+            return true;
         }
         stopping_.store(true, std::memory_order_release);
         if (!(owner_ ? mod_.UnregisterOwned(owner_) : mod_.Unregister())) {
@@ -5971,15 +6005,12 @@ private:
         }
         void Release() noexcept {
             App* owner = app;
+            // 最后一次访问对象与发布排空状态共用一把锁，避免停止线程提前析构对象。
+            // Serialize the final owner access with drain publication so Stop cannot return early.
+            std::lock_guard drain(owner->drain_mutex_);
             if (owner->active_callbacks_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-                {
-                    std::lock_guard<std::mutex> lock(owner->drain_mutex_);
-                    owner->drain_cv_.notify_all();
-                }
-                // 最后一个在途回调退出：执行回调内停止时延迟的令牌回收，此时没有回调还在执行。
-                // The last in-flight callback is out: run the token reclamation deferred by a stop from inside a
-                // callback; no callback is executing anymore at this point.
                 if (owner->retire_pending_.exchange(false, std::memory_order_acq_rel)) owner->ClearRetiredTokens();
+                owner->drain_cv_.notify_all();
             }
             app = nullptr;
             active = false;

@@ -1094,20 +1094,22 @@ void RadialMenu::ReleaseResources() {
 void RadialMenu::EnsureFormats(const std::string& lang) {
     std::wstring family = FontLoader::Instance().ResolveFontFamilyForLanguage(lang);
     if (family.empty()) family = FontLoader::Instance().GetFallbackFontFamily(lang);
-    if (m_fmtTitle && m_fmtLang == lang && m_fmtFamily == family) return;
+    const int minFontSize = GetEffectiveMinFontSize();
+    if (m_fmtTitle && m_fmtLang == lang && m_fmtFamily == family && m_fmtMinFontSize == minFontSize) return;
     m_fmtTitle.Reset(); m_fmtValue.Reset(); m_fmtCenterTitle.Reset(); m_fmtCenterBody.Reset(); m_fmtHeader.Reset();
     m_ellipsized.clear();
-    m_fmtLang = lang; m_fmtFamily = family;
+    m_fmtLang = lang; m_fmtFamily = family; m_fmtMinFontSize = minFontSize;
     // 选字体交给语言字体栈：格式只引用栈，不再持有或探测字体集。
     // Face selection belongs to the language font stack: formats reference the stack instead of owning or probing a collection.
     // 格式按引用持有字体栈，缓存淘汰时正在使用的字面仍然有效。
     // Formats hold the stack by reference, so the faces in use stay valid when the cache entry is evicted.
     const auto fonts = FontStackCache::Instance().Get(lang);
     if (!fonts || !fonts->Size()) return;
+    const float minSizePx = static_cast<float>((std::clamp)(minFontSize, 15, 24));
     const auto make = [&](float size, bool wrap, Microsoft::WRL::ComPtr<gfx::TextFormat>& out) {
         gfx::TextFormatHolder format = gfx::CreateTextFormat();
         if (!format) return;
-        format->SetFontSize(size);
+        format->SetFontSize((std::max)(size, minSizePx));
         format->SetTextAlignment(gfx::TextAlign::Center);
         format->SetParagraphAlignment(gfx::ParagraphAlign::Center);
         format->SetWordWrapping(wrap ? gfx::TextWrap::Wrap : gfx::TextWrap::None);

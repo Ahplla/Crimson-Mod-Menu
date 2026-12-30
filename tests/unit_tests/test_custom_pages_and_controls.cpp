@@ -2,11 +2,14 @@
 // File purpose: verifies mod-level custom page entry, tab-level custom canvas, and embedded draw_control/focus_control/get_theme_palette behavior
 
 #include "crimson_mod_menu_api.h"
+#include "bridge/cmm_i18n.h"
+#include "core/cmm_config.h"
 #include "mod_discovery/cmm_registry.h"
 #include "overlay/ui/cmm_ui_controller.h"
 #include "cmm_headless_render.h"
 #include "test_gfx_record.h"
 
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -200,6 +203,34 @@ int TestCustomPagesAndControls() {
     CPC_EXPECT(CRIMSON_API_HAS(api, draw_tab_bar));
     CPC_EXPECT(CRIMSON_API_HAS(api, draw_section_header));
     CPC_EXPECT(CRIMSON_API_HAS(api, draw_panel_sheet));
+    CPC_EXPECT(CRIMSON_API_HAS(api, get_font_size_info));
+
+    // 验证 _uiMinFontSize 解析、最小字号配置与 get_font_size_info 公开接口
+    // Verify _uiMinFontSize parsing, minimum font size config, and the public get_font_size_info API
+    CPC_EXPECT(cmm::I18nManager::ParseGameUiMinFontSizeFromOptionXml("<OptionInt Name=\"_uiMinFontSize\" _value=\"21\"/>") == 21);
+    CPC_EXPECT(cmm::I18nManager::ParseGameUiMinFontSizeFromOptionXml("<OptionInt _value=\"24\" Name=\"_uiMinFontSize\"/>") == 24);
+    CPC_EXPECT(cmm::I18nManager::ParseGameUiMinFontSizeFromOptionXml("<OptionInt Name=\"_uiMinFontSize\" _value=\"10\"/>") == 15);
+    CPC_EXPECT(cmm::I18nManager::ParseGameUiMinFontSizeFromOptionXml("<OptionInt Name=\"_other\" _value=\"20\"/>") == 15);
+
+    auto& cfgStore = cmm::HostConfigStore::Instance();
+    cfgStore.UpdateFollowGameFontSize(true);
+    cfgStore.UpdateGameUiMinFontSize(21);
+    CrimsonFontSizeInfo fontSizeInfo{};
+    CPC_EXPECT(api.get_font_size_info(&fontSizeInfo) == 0);
+    fontSizeInfo.struct_size = sizeof(fontSizeInfo);
+    CPC_EXPECT(api.get_font_size_info(&fontSizeInfo) != 0);
+    CPC_EXPECT(fontSizeInfo.follow_game_font_size != 0);
+    CPC_EXPECT(fontSizeInfo.game_min_font_size == 21);
+    CPC_EXPECT(fontSizeInfo.min_font_size == 21);
+
+    cfgStore.UpdateFollowGameFontSize(false);
+    cfgStore.UpdateMinFontSize(19);
+    CPC_EXPECT(api.get_font_size_info(&fontSizeInfo) != 0);
+    CPC_EXPECT(fontSizeInfo.follow_game_font_size == 0);
+    CPC_EXPECT(fontSizeInfo.min_font_size == 19);
+    cfgStore.UpdateMinFontSize(15);
+    cfgStore.UpdateFollowGameFontSize(true);
+    cfgStore.UpdateGameUiMinFontSize(15);
 
     cmm::ModRegistry::Instance().Clear();
     TestModState state{};

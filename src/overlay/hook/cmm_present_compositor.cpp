@@ -320,6 +320,74 @@ void PresentBackend::WaitD3D12Idle() {
     }
 }
 
+bool PresentBackend::CreateD3D12OverlayTargets() {
+    D3D12_HEAP_PROPERTIES defaultHeap{};
+    defaultHeap.Type = D3D12_HEAP_TYPE_DEFAULT;
+    D3D12_RESOURCE_DESC texDesc{};
+    texDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    texDesc.Width = m_width;
+    texDesc.Height = m_height;
+    texDesc.DepthOrArraySize = 1;
+    texDesc.MipLevels = 1;
+    texDesc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    texDesc.SampleDesc.Count = 1;
+    texDesc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+    const D3D12_CLEAR_VALUE transparent{texDesc.Format, {0, 0, 0, 0}};
+    // 叠加层纹理每次绑定或尺寸变化都按当前尺寸新建（共享纹理随 Direct2D 叠加层链一起移除）
+    // The overlay texture is recreated at the current size on every bind or resize (the shared texture went away with the Direct2D overlay chain)
+    SafeRelease(&m_overlayTex);
+    SafeRelease(&m_sceneTex);
+    if (FAILED(m_d3d12Device->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &texDesc,
+                                                      D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, &transparent,
+                                                      __uuidof(ID3D12Resource), reinterpret_cast<void**>(&m_overlayTex)))) {
+        return false;
+    }
+    auto overlayRtv = m_rtvHeap->GetCPUDescriptorHandleForHeapStart();
+    overlayRtv.ptr += static_cast<SIZE_T>(kMaxBackBuffers) * m_rtvStride;
+    m_d3d12Device->CreateRenderTargetView(m_overlayTex, nullptr, overlayRtv);
+
+    // 场景纹理与后台缓冲同格式，用于 HDR PQ 路径下先拷贝原场景再做 PQ 编码合成
+    // The scene texture matches the back-buffer format; in the HDR PQ path the original frame is copied here before PQ-encoded compositing
+    D3D12_RESOURCE_DESC sceneDesc = texDesc;
+    sceneDesc.Format = m_format;
+    sceneDesc.Flags = D3D12_RESOURCE_FLAG_NONE;
+    if (FAILED(m_d3d12Device->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &sceneDesc,
+                                                      D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, nullptr,
+                                                      __uuidof(ID3D12Resource), reinterpret_cast<void**>(&m_sceneTex)))) {
+        return false;
+    }
+
+    D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
+    srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+    srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    srv.Texture2D.MipLevels = 1;
+    srv.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    // SRV 堆布局：槽 0 = overlay 纹理（t0），槽 1 = 场景纹理（t1）
+    // SRV heap layout: slot 0 = overlay texture (t0), slot 1 = scene texture (t1)
+    m_d3d12Device->CreateShaderResourceView(m_overlayTex, &srv, m_srvHeap->GetCPUDescriptorHandleForHeapStart());
+    srv.Format = m_format;
+    D3D12_CPU_DESCRIPTOR_HANDLE srv1 = m_srvHeap->GetCPUDescriptorHandleForHeapStart();
+    srv1.ptr += m_srvStride;
+    m_d3d12Device->CreateShaderResourceView(m_sceneTex, &srv, srv1);
+    return true;
+}
+
+void PresentBackend::BeforeResize(IDXGISwapChain* swapChain) {
+    if (!m_bound || !swapChain) return;
+    if (!m_isD3D12) {
+        if (m_swapChain == swapChain) TryReleaseGpuResourcesWithoutWait();
+        return;
+    }
+    // 直接使用调用方传入的活跃链。超时后仍保留在途资源并通知模组放开后台缓冲。
+    // Borrow the live caller chain. On timeout retain in-flight resources and still notify buffer owners.
+    if (!IsD3D12GpuIdle()) {
+        WaitD3D12Idle();
+        if (!IsD3D12GpuIdle()) LogWarn("present_resize_gpu_pending=1");
+    }
+    if ((m_role == Role::Primary || m_preFgPresentUsed) && ModRegistry::Instance().HasPresentLayers())
+        ModRegistry::Instance().RenderPresentLayers({sizeof(CrimsonPresentFrame), 1, swapChain, nullptr});
+}
+
 // 尝试在不阻塞的情况下释放 GPU 资源（用于 ResizeBuffers 回调内，绝不等待 GPU）
 // Try to release GPU resources without blocking (used inside the ResizeBuffers callback; never waits on the GPU)
 bool PresentBackend::TryReleaseGpuResourcesWithoutWait() {
@@ -583,6 +651,55 @@ bool PresentBackend::BindD3D12(IDXGISwapChain* swapChain, ID3D12CommandQueue* di
         return false;
     }
 
+    if (m_bound && m_isD3D12 && !IsGpuSubmitFailed() && m_d3d12Device && m_d3d12Queue &&
+        SameCanonicalComIdentity(dev, m_d3d12Device) &&
+        desc.BufferCount == m_bufferCount &&
+        desc.BufferDesc.Format == m_format) {
+        const HWND hwnd = GetSwapChainWindow(swapChain);
+        const bool sameQueue = SameCanonicalComIdentity(directQueue, m_d3d12Queue);
+        if (desc.BufferDesc.Width == m_width && desc.BufferDesc.Height == m_height && sameQueue) {
+            // 同尺寸最小化恢复或重绑：直接复用全部管线、纹理与字形图集，零重建零掉帧
+            // Same-size minimize restore or rebind: reuse all pipelines, textures and glyph atlases directly with zero rebuild and zero dropped frames
+            m_swapChain = swapChain;
+            m_boundChainIdentity = CanonicalComIdentityToken(m_swapChain);
+            m_hwnd = hwnd;
+            ConfigureColorSpace(desc.BufferDesc.Format, m_hwnd, hintedColorSpace, colorSpaceHintValid);
+            dev->Release();
+            directQueue->Release();
+            return true;
+        }
+        // 仅在围栏已完成时更新尺寸或队列。忙时让游戏继续呈现，下一帧再试。
+        // Update dimensions or queues only after completion. Let the game present and retry next frame if busy.
+        if (IsD3D12GpuIdle()) {
+            const bool sizeChanged = (desc.BufferDesc.Width != m_width || desc.BufferDesc.Height != m_height);
+            m_swapChain = swapChain;
+            m_boundChainIdentity = CanonicalComIdentityToken(m_swapChain);
+            m_hwnd = hwnd;
+            if (!sameQueue) {
+                SafeRelease(&m_d3d12Queue);
+                m_d3d12Queue = directQueue;
+            } else {
+                directQueue->Release();
+            }
+            m_width = desc.BufferDesc.Width;
+            m_height = desc.BufferDesc.Height;
+            ConfigureColorSpace(desc.BufferDesc.Format, m_hwnd, hintedColorSpace, colorSpaceHintValid);
+            if (sizeChanged && !CreateD3D12OverlayTargets()) {
+                ReleaseGpuResources(false);
+                dev->Release();
+                return false;
+            }
+            dev->Release();
+            LogInfo("Present backend resized (D3D12): %ux%u buffers=%u format=%u hdr_mode=%.0f white=%.1f; bind_ms=%llu",
+                    m_width, m_height, m_bufferCount, static_cast<unsigned>(m_format), m_colorMode.load(), m_sdrWhiteNits.load(),
+                    static_cast<unsigned long long>(GetTickCount64() - bindStartTick));
+            return true;
+        }
+        dev->Release();
+        directQueue->Release();
+        return false;
+    }
+
     if (!TryReleaseGpuResourcesWithoutWait()) {
         dev->Release();
         directQueue->Release();
@@ -742,55 +859,10 @@ bool PresentBackend::BindD3D12(IDXGISwapChain* swapChain, ID3D12CommandQueue* di
     }
     m_srvStride = m_d3d12Device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
 
-    D3D12_HEAP_PROPERTIES defaultHeap{};
-    defaultHeap.Type = D3D12_HEAP_TYPE_DEFAULT;
-    D3D12_RESOURCE_DESC texDesc{};
-    texDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-    texDesc.Width = m_width;
-    texDesc.Height = m_height;
-    texDesc.DepthOrArraySize = 1;
-    texDesc.MipLevels = 1;
-    texDesc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
-    texDesc.SampleDesc.Count = 1;
-    texDesc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
-    const D3D12_CLEAR_VALUE transparent{texDesc.Format, {0, 0, 0, 0}};
-    // 叠加层纹理每次绑定都按当前尺寸新建（共享纹理随 Direct2D 叠加层链一起移除）
-    // The overlay texture is recreated at the current size on every bind (the shared texture went away with the Direct2D overlay chain)
-    SafeRelease(&m_overlayTex);
-    if (FAILED(m_d3d12Device->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &texDesc,
-                                                      D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, &transparent,
-                                                      __uuidof(ID3D12Resource), reinterpret_cast<void**>(&m_overlayTex)))) {
+    if (!CreateD3D12OverlayTargets()) {
         ReleaseGpuResources(false);
         return false;
     }
-    auto overlayRtv = m_rtvHeap->GetCPUDescriptorHandleForHeapStart();
-    overlayRtv.ptr += static_cast<SIZE_T>(kMaxBackBuffers) * m_rtvStride;
-    m_d3d12Device->CreateRenderTargetView(m_overlayTex, nullptr, overlayRtv);
-
-    // 场景纹理与后台缓冲同格式，用于 HDR PQ 路径下先拷贝原场景再做 PQ 编码合成
-    // The scene texture matches the back-buffer format; in the HDR PQ path the original frame is copied here before PQ-encoded compositing
-    D3D12_RESOURCE_DESC sceneDesc = texDesc;
-    sceneDesc.Format = m_format;
-    sceneDesc.Flags = D3D12_RESOURCE_FLAG_NONE;
-    if (FAILED(m_d3d12Device->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &sceneDesc,
-                                                      D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, nullptr,
-                                                      __uuidof(ID3D12Resource), reinterpret_cast<void**>(&m_sceneTex)))) {
-        ReleaseGpuResources(false);
-        return false;
-    }
-
-    D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
-    srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-    srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-    srv.Texture2D.MipLevels = 1;
-    srv.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
-    // SRV 堆布局：槽 0 = overlay 纹理（t0），槽 1 = 场景纹理（t1）
-    // SRV heap layout: slot 0 = overlay texture (t0), slot 1 = scene texture (t1)
-    m_d3d12Device->CreateShaderResourceView(m_overlayTex, &srv, m_srvHeap->GetCPUDescriptorHandleForHeapStart());
-    srv.Format = m_format;
-    D3D12_CPU_DESCRIPTOR_HANDLE srv1 = m_srvHeap->GetCPUDescriptorHandleForHeapStart();
-    srv1.ptr += m_srvStride;
-    m_d3d12Device->CreateShaderResourceView(m_sceneTex, &srv, srv1);
 
     // 4. 逐帧命令分配器、命令列表与 Fence。
     // 4. Per-frame command allocators, command lists and fence.
@@ -1940,7 +2012,7 @@ bool PresentBackend::SwapChainMatchesBinding(IDXGISwapChain* swapChain) const {
 // 该交换链能否直接沿用当前绑定，不触发重绑
 // Whether this swap chain can reuse the current binding without a rebind
 bool PresentBackend::CanSubmitOn(IDXGISwapChain* swapChain) const {
-    if (!m_bound || !swapChain) return false;
+    if (!m_bound || !swapChain || IsGpuSubmitFailed()) return false;
     if (!SwapChainMatchesBinding(swapChain)) return false;
     // 同一条链直接复用；换成另一条链（帧生成原生链）时按当前后端核对设备身份，避免持有链 A 的设备却为链 B 创建 RTV。
     // Reuse straight away for the same chain; when another chain (the frame-generation native one) is used, verify the device

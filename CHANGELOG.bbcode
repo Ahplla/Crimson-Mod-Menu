@@ -1,4 +1,4 @@
-[size=5]Crimson Mod Menu 2.0.0[/size]
+[size=5]Crimson Mod Menu 2.1.0[/size]
 
 [b]Problem Reports[/b]
 
@@ -6,6 +6,48 @@ Report issues and feedback on GitHub Issues: [url=https://github.com/dofo7777/Cr
 Official Discord server: [url=https://discord.gg/ddgbFyhcxB]https://discord.gg/ddgbFyhcxB[/url]
 
 [size=5][b]Changelog[/b][/size]
+
+[size=4][b]2.1.0 - 2026-12-30[/b][/size]
+
+[b]Font Size & Readability[/b]
+
+[list]
+[*]Added font size support: follow the game's font size setting automatically or set a manual 15 to 24 px minimum in settings, dynamically scaling row heights and line spacing to avoid text clipping.
+[*]Narrowed long mod header titles to fit cleanly within the title area even when no subtitle is shown.
+[*]Added get_font_size_info (CrimsonFontSizeInfo) to CrimsonModMenuApiV1 and the C++ SDK so mods can query the active font size and game setting.
+[/list]
+
+[b]INI Mod Integration[/b]
+
+[list]
+[*]Enabled automatic INI mod generation by default ([General] IniModsEnabled, automatically enabled when upgrading from 2.0.0), with a host toggle to enable or disable discovery at runtime.
+[*]Added on-disk ASI and DLL orphan detection to hide suspected leftover INI files with no matching plugin or binary reference, plus a Show Suspected Orphaned INIs toggle (default off) in settings.
+[*]Added automatic deduplication against native Crimson Mod Menu mods, support for .inimeta sidecars, comments, and embedded metadata, and an X keyguide to toggle plain-text editing on INI pages.
+[*]Improved non-ASCII path ID encoding, serialized atomic saves with bounded retry on transient Windows file locks, and safer worker cleanup when stopping INI discovery.
+[/list]
+
+[b]Custom Pages, Rendering & Performance[/b]
+
+[list]
+[*]Added CRIMSON_PAGE_NO_TABBAR and CRIMSON_PAGE_FULLSCREEN custom page modes, begin_scroll_area and end_scroll_area clipped scroll containers with auto-scroll-into-view, and embedded draw_keyguide, draw_scrollbar, draw_tab_bar, collapsible draw_section_header, and draw_panel_sheet widgets.
+[*]Added embedded support for DATE, TIME, and RANGE_SLIDER controls, plus full keyboard and gamepad navigation for collapsible sections and keyguide buttons.
+[*]Added update_image support on CrimsonModMenuApiV1 and hardware menu cursor support, and made draw caching re-query dynamic image updates.
+[*]Removed blocking render-lock and GPU-idle waits from the normal Present path and stopped overriding the game's ResizeBuffers return values.
+[*]Fixed DirectComposition multi-buffer partial-present flickering, deferred visual switching and commit until after the first Present to prevent blank-frame flicker on resize, maximize, and restore, and stopped observation mode from holding or modifying the game's swap chain and queues.
+[*]Improved swap-chain lifecycle handling across DLSS, FSR, and XeSS Frame Generation switches: per-handle XeSS-FG context cleanup, full capture release during window replacement, per-chain native activity tracking so shared pauses do not flip compositing targets, XeSS-FG init signature, HDR PQ idle copy, and inner swap-chain routing.
+[*]Fixed Direct3D 12 offscreen surface texture retirement so old textures no longer accumulate across repeated resizes, and reduced UI atlas upload buffer allocation for partial updates.
+[*]Fixed one-frame lag on embedded tab bars and scrollbars, added a guard in CreateSwapChain hooks to route tiny (< 128x128) D3D11 test swapchains through system-native dxgi.dll to avoid DLSS Frame Generation crashes, and added Wine-compatible SEH handlers for callbacks and game detection.
+[*]Removed the 150 ms startup wait, moved disconnected gamepad polling retries off the render thread onto maintenance ticks with shared per-frame sampling, added diag_present per-chain timing diagnostics, and preserved frame intervals over 1 second for accurate overlong-frame reporting.
+[/list]
+
+[b]Input, Navigation & Stability[/b]
+
+[list]
+[*]Routed Esc and menu toggle dispatch exclusively through window messages (removing the 35 ms poll fallback, time-window deduplication, and 200 ms toggle debounce) so a single press steps back reliably without double-closing, while preserving keyboard, mouse (middle and side buttons), and gamepad bindings plus close-time held-key isolation.
+[*]Fixed a window message conflict that prevented hiding the system cursor when opening the menu, and fixed delayed retry after partial input-suppression installation on the same window.
+[*]Changed the default gamepad button icon style from Xbox to Auto under the new GamepadButtonStyle config key (discarding the legacy GamepadIconStyle key so existing installs auto-detect PlayStation or Xbox icons).
+[*]Reduced per-frame hotkey listener polling overhead, fixed inline text selection inside embedded controls, wrapped menu focus between the first and last selectable rows, and improved thread cleanup during process termination.
+[/list]
 
 [size=4][b]2.0.0 - 2026-12-27[/b][/size]
 

@@ -13,6 +13,9 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <future>
+#include <memory>
+#include <thread>
 #include <string>
 
 #define LIFE_EXPECT(x) do { if (!(x)) { std::printf("[FAIL] test_mod_lifecycle:%d: %s\n", __LINE__, #x); return 1; } } while (false)
@@ -268,6 +271,34 @@ int VerifyOwnershipAndLifetime() {
     LIFE_EXPECT(app.TryStop());
     LIFE_EXPECT(!app.IsStarted());
     LIFE_EXPECT(app.TryStop());
+    registry.Clear();
+
+    // 回调请求停止后，外部停止线程必须等到该回调返回才能销毁对象。
+    // After a callback requests stop, the external stopper must wait for its return before destruction.
+    auto deferred = std::make_unique<crimson::App>("life_deferred", "Deferred Stop");
+    deferred->Tab("General", "General").Section("Main", "Main").Toggle("test", "Test", false);
+    LIFE_EXPECT(deferred->Start(GetModuleHandleW(nullptr)));
+    std::promise<void> stopped, resume, waiting;
+    auto completion = stopped.get_future();
+    auto release = resume.get_future();
+    LIFE_EXPECT(deferred->SetOverlay("stop", "Stop", [&](const CrimsonOverlayRenderContext&) {
+        deferred->Stop();
+        stopped.set_value();
+        release.wait();
+    }));
+    std::thread render([&] { registry.RenderOverlayLayers({}); });
+    const bool callbackStopped = completion.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
+    auto drain = std::async(std::launch::async, [&] {
+        waiting.set_value();
+        return deferred->TryStop();
+    });
+    waiting.get_future().wait();
+    const bool blocked = drain.wait_for(std::chrono::milliseconds(50)) == std::future_status::timeout;
+    resume.set_value();
+    const bool finished = drain.get();
+    if (finished && blocked) deferred.reset();
+    render.join();
+    LIFE_EXPECT(callbackStopped && blocked && finished);
     registry.Clear();
     return 0;
 }

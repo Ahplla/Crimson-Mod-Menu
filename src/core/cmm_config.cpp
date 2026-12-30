@@ -39,7 +39,7 @@ std::uint64_t g_edit_revision{}, g_queued_revision{}, g_request{};
 std::atomic<bool> g_menu_failed{};
 std::atomic<MenuSaveResult> g_menu_result{MenuSaveResult::None};
 std::atomic<std::uint64_t> g_radial_revision{1};
-std::atomic<GamepadIconStyle> g_gamepad_icon_style{GamepadIconStyle::Xbox};
+std::atomic<GamepadIconStyle> g_gamepad_icon_style{GamepadIconStyle::Auto};
 std::atomic<bool> g_native_playstation_input{false};
 // 紧凑性能叠加层的实时快照：渲染线程逐帧读取这些原子量，不触碰配置锁。
 // Live compact overlay snapshot: the render thread reads these atomics every frame and never touches the config lock.
@@ -47,6 +47,13 @@ std::atomic<bool>     g_compact_overlay_enabled{false};
 std::atomic<unsigned> g_compact_overlay_opacity{62};
 std::atomic<unsigned> g_compact_overlay_rgb{0x000000u};
 std::atomic<unsigned> g_compact_overlay_corner{0};
+// 最小字体大小的原子快照：渲染线程与公开 API 无锁读取。
+// Atomic snapshots of minimum font size: read lock-free by the render thread and public API.
+struct FontSizeSnapshot {
+    std::uint8_t minimum, game, follow, reserved;
+};
+static_assert(std::atomic<FontSizeSnapshot>::is_always_lock_free);
+std::atomic<FontSizeSnapshot> g_fontSize{FontSizeSnapshot{15, 15, 1, 0}};
 std::atomic<bool> g_cfg_dirty{false};
 std::atomic<bool> g_toasts_enabled{true};
 HANDLE            g_wake_event = nullptr;
@@ -341,6 +348,17 @@ private:
 
 } // namespace
 
+// 重新计算并发布最小字体大小原子快照（调用时须持有 g_cfg_mutex）。
+// Recompute and publish the atomic minimum-font-size snapshots (caller must hold g_cfg_mutex).
+static void PublishFontSizeLocked() noexcept {
+    const int minSize = g_cfg.follow_game_font_size
+        ? std::clamp(g_cfg.game_ui_min_font_size, 15, 24)
+        : std::clamp(g_cfg.min_font_size, 15, 24);
+    g_fontSize.store({static_cast<std::uint8_t>(minSize),
+                      static_cast<std::uint8_t>(g_cfg.game_ui_min_font_size),
+                      static_cast<std::uint8_t>(g_cfg.follow_game_font_size), 0}, std::memory_order_release);
+}
+
 // 单例访问
 // Singleton accessor
 HostConfigStore& HostConfigStore::Instance() {
@@ -455,10 +473,13 @@ HostConfig HostConfigStore::Load() {
                 if (loaded.radial_entries.size() < 1024 &&
                     std::find(loaded.radial_entries.begin(), loaded.radial_entries.end(), entry) == loaded.radial_entries.end())
                     loaded.radial_entries.push_back(std::move(entry));
-            if (TryGetConfigValue(doc.value, "Input", "GamepadIconStyle", &val)) {
-                loaded.gamepad_icon_style = AsciiCaseInsensitiveEquals(TrimUtf8(val), "PlayStation")
+            // 改用 GamepadButtonStyle 键名，丢弃旧版默认写入 Xbox 的 GamepadIconStyle，未知值回退为 Auto
+            // Use GamepadButtonStyle so legacy GamepadIconStyle (which defaulted to Xbox) is discarded, and unknown values fall back to Auto
+            if (TryGetConfigValue(doc.value, "Input", "GamepadButtonStyle", &val)) {
+                const auto trimmed = TrimUtf8(val);
+                loaded.gamepad_icon_style = AsciiCaseInsensitiveEquals(trimmed, "PlayStation")
                     ? GamepadIconStyle::PlayStation
-                    : AsciiCaseInsensitiveEquals(TrimUtf8(val), "Auto") ? GamepadIconStyle::Auto : GamepadIconStyle::Xbox;
+                    : AsciiCaseInsensitiveEquals(trimmed, "Xbox") ? GamepadIconStyle::Xbox : GamepadIconStyle::Auto;
             }
             if (TryGetConfigValue(doc.value, "Rendering", "Renderer", &val)) {
                 loaded.renderer = AsciiCaseInsensitiveEquals(TrimUtf8(val), "DirectComposition")
@@ -547,6 +568,18 @@ HostConfig HostConfigStore::Load() {
                     if (parsed.ec == std::errc{} && parsed.ptr == val.data() + val.size() && percent <= 100) *entry.second = percent;
                 }
             }
+            if (TryGetConfigValue(doc.value, "Appearance", "FollowGameFontSize", &val)) {
+                const auto mode = TrimUtf8(val);
+                loaded.follow_game_font_size = AsciiCaseInsensitiveEquals(mode, "true") || mode == "1";
+            }
+            if (TryGetConfigValue(doc.value, "Appearance", "MinFontSize", &val)) {
+                int minSize = 15;
+                const auto parsed = std::from_chars(val.data(), val.data() + val.size(), minSize);
+                if (parsed.ec == std::errc{} && parsed.ptr == val.data() + val.size() &&
+                    minSize >= 15 && minSize <= 24) {
+                    loaded.min_font_size = minSize;
+                }
+            }
             if (TryGetConfigValue(doc.value, "Appearance", "AutoOpacityEnabled", &val)) {
                 const auto mode = TrimUtf8(val);
                 loaded.auto_opacity_enabled = AsciiCaseInsensitiveEquals(mode, "true") || mode == "1";
@@ -610,6 +643,10 @@ HostConfig HostConfigStore::Load() {
         // Keep the dirty flag and wake the saver thread when the default config creation failed so the background save retries automatically instead of clearing it unconditionally.
         g_cfg_dirty.store(defaultSaveFailed, std::memory_order_release);
         if (defaultSaveFailed && g_wake_event) SetEvent(g_wake_event);
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_cfg_mutex);
+        PublishFontSizeLocked();
     }
     return loaded;
 }
@@ -703,12 +740,12 @@ std::uint64_t HostConfigStore::RadialEntriesRevision() const noexcept {
     return g_radial_revision.load(std::memory_order_acquire);
 }
 
-// 同步持久化配置与绘制快照；非法枚举值安全回退为 Xbox。
-// Synchronize persisted configuration and the rendering snapshot; invalid enum values fall back to Xbox.
+// 同步持久化配置与绘制快照；非法枚举值安全回退为 Auto。
+// Synchronize persisted configuration and the rendering snapshot; invalid enum values fall back to Auto.
 void HostConfigStore::UpdateGamepadIconStyle(GamepadIconStyle style) {
     std::lock_guard<std::mutex> lock(g_cfg_mutex);
-    g_cfg.gamepad_icon_style = style == GamepadIconStyle::PlayStation || style == GamepadIconStyle::Auto
-        ? style : GamepadIconStyle::Xbox;
+    g_cfg.gamepad_icon_style = style == GamepadIconStyle::PlayStation || style == GamepadIconStyle::Xbox
+        ? style : GamepadIconStyle::Auto;
     g_gamepad_icon_style.store(g_cfg.gamepad_icon_style, std::memory_order_relaxed);
 }
 
@@ -886,6 +923,28 @@ void HostConfigStore::UpdateRadialBackgroundOpacity(unsigned percent) {
     g_cfg.radial_background_opacity = percent;
 }
 
+void HostConfigStore::UpdateFollowGameFontSize(bool follow) {
+    std::lock_guard<std::mutex> lock(g_cfg_mutex);
+    g_cfg.follow_game_font_size = follow;
+    PublishFontSizeLocked();
+}
+
+void HostConfigStore::UpdateMinFontSize(int size) {
+    if (size < 15 || size > 24) return;
+    std::lock_guard<std::mutex> lock(g_cfg_mutex);
+    g_cfg.follow_game_font_size = false;
+    g_cfg.min_font_size = size;
+    PublishFontSizeLocked();
+}
+
+void HostConfigStore::UpdateGameUiMinFontSize(int value) {
+    if (value < 15 || value > 24) return;
+    std::lock_guard<std::mutex> lock(g_cfg_mutex);
+    if (g_cfg.game_ui_min_font_size == value) return;
+    g_cfg.game_ui_min_font_size = value;
+    PublishFontSizeLocked();
+}
+
 void HostConfigStore::UpdateAutoOpacityEnabled(bool enabled) {
     std::lock_guard<std::mutex> lock(g_cfg_mutex);
     g_cfg.auto_opacity_enabled = enabled;
@@ -935,7 +994,9 @@ void HostConfigStore::UpdateModEnabled(const std::string& mod_id, bool enabled) 
 static void ApplyMenuValuesLocked(HostConfig values) {
     auto modEnabled = std::move(g_cfg.mod_enabled);
     auto radialEntries = std::move(g_cfg.radial_entries);
+    const int detectedGameMinFontSize = g_cfg.game_ui_min_font_size;
     g_cfg = std::move(values);
+    g_cfg.game_ui_min_font_size = detectedGameMinFontSize;
     Diagnostics::Instance().SetEnabled(g_cfg.diagnostics_enabled);
     thread_dump::SetRetentionLimit(g_cfg.crash_reports_per_type);
     Diagnostics::Instance().SetPeriodSeconds(g_cfg.diagnostics_period_seconds);
@@ -949,6 +1010,7 @@ static void ApplyMenuValuesLocked(HostConfig values) {
     g_compact_overlay_opacity.store(g_cfg.compact_overlay_opacity, std::memory_order_relaxed);
     g_compact_overlay_rgb.store(g_cfg.compact_overlay_rgb, std::memory_order_relaxed);
     g_compact_overlay_corner.store(g_cfg.compact_overlay_corner, std::memory_order_relaxed);
+    PublishFontSizeLocked();
 }
 
 void HostConfigStore::ResetDefaults() {
@@ -1108,6 +1170,8 @@ bool HostConfigStore::WriteConfigFile(const std::wstring& path, const HostConfig
         cfg.menu_background == MenuBackgroundMode::Menu ? "Menu" : "Automatic");
     SetConfigValue(doc.value, "Appearance", "MenuBackgroundOpacity", std::to_string(cfg.menu_background_opacity));
     SetConfigValue(doc.value, "Appearance", "RadialBackgroundOpacity", std::to_string(cfg.radial_background_opacity));
+    SetConfigValue(doc.value, "Appearance", "FollowGameFontSize", cfg.follow_game_font_size ? "true" : "false");
+    SetConfigValue(doc.value, "Appearance", "MinFontSize", std::to_string(cfg.min_font_size));
     SetConfigValue(doc.value, "Appearance", "AutoOpacityEnabled", cfg.auto_opacity_enabled ? "true" : "false");
     SetConfigValue(doc.value, "Appearance", "AutoOpacityDark", std::to_string(cfg.auto_opacity_dark));
     SetConfigValue(doc.value, "Appearance", "AutoOpacityBright", std::to_string(cfg.auto_opacity_bright));
@@ -1115,7 +1179,7 @@ bool HostConfigStore::WriteConfigFile(const std::wstring& path, const HostConfig
     SetConfigValue(doc.value, "Input", "ToggleKey", cfg.toggle_key);
     SetConfigValue(doc.value, "Input", "GamepadToggle", cfg.gamepad_toggle);
     SetConfigValue(doc.value, "Input", "ForceGamepadUI", cfg.force_gamepad_ui ? "true" : "false");
-    SetConfigValue(doc.value, "Input", "GamepadIconStyle",
+    SetConfigValue(doc.value, "Input", "GamepadButtonStyle",
         cfg.gamepad_icon_style == GamepadIconStyle::Auto ? "Auto" :
         cfg.gamepad_icon_style == GamepadIconStyle::PlayStation ? "PlayStation" : "Xbox");
     SetConfigValue(doc.value, "Input", "ForceVirtualKeyboard", cfg.force_virtual_keyboard ? "true" : "false");
@@ -1160,6 +1224,17 @@ bool HostConfigStore::WriteConfigFile(const std::wstring& path, const HostConfig
             cfg.language_override.c_str(), cfg.toggle_key.c_str(),
             cfg.gamepad_toggle.c_str(), cfg.auto_save ? "true" : "false");
     return true;
+}
+
+int GetEffectiveMinFontSize() noexcept {
+    return g_fontSize.load(std::memory_order_acquire).minimum;
+}
+
+void GetFontSizeSnapshot(int* outMinFontSize, bool* outFollowGame, int* outGameMinFontSize) noexcept {
+    const auto snapshot = g_fontSize.load(std::memory_order_acquire);
+    if (outMinFontSize) *outMinFontSize = snapshot.minimum;
+    if (outFollowGame) *outFollowGame = snapshot.follow != 0;
+    if (outGameMinFontSize) *outGameMinFontSize = snapshot.game;
 }
 
 } // namespace cmm

@@ -882,7 +882,6 @@ void RenderSettingRowCore(const RenderContext& ctx, std::size_t index, const Dis
     // [GameCSS] settingsview.css:36-45: when focused only the outer frame (#f9d598), warm-gold wash (#eed6a6) and left/right arrows (#f9d598) turn gold; title and value stay #f6f0f0 white
     const bool actionRow = row.kind == RowKind::Button && (row.item.presentation & CRIMSON_PRESENTATION_ACTION_ROW);
     const bool controlOnly = embedded && ((drawFlags & CRIMSON_CONTROL_DRAW_CONTROL_ONLY) != 0u);
-    const std::wstring title = Utf8ToWide(row.title_utf8);
     // [GameCSS] settingsview.css:60,64：独立操作行铺满可用宽度，保留原生行背景与文字边距。
     // [GameCSS] settingsview.css:60,64: standalone action rows use the available width with native row backgrounds and text insets.
     const bool below = (row.item.presentation & CRIMSON_PRESENTATION_DESCRIPTION_BELOW) != 0;
@@ -890,6 +889,14 @@ void RenderSettingRowCore(const RenderContext& ctx, std::size_t index, const Dis
     const bool hasIcon = !controlOnly && row.HasLeadingIcon();
     const gfx::Rect titleRect = gfx::MakeRect(row.bounds.left + row.TitleTextInset(), row.bounds.top + (below ? 10.0f : 0.0f),
         titleRight, below ? row.bounds.top + 10.0f + row.presentation_title_height : row.bounds.bottom);
+    // [GameCSS] cdcommon_font.css:26 .font-text-minor-white：为公共文字命令裁剪框预留 2px 2px 1px #181818 阴影外扩空间。
+    // [GameCSS] cdcommon_font.css:26 .font-text-minor-white: reserve padding for the 2px 2px 1px #181818 shadow inside the public text command's clip box.
+    constexpr float shadowPadding = 8.0f;
+    std::wstring title = Utf8ToWide(row.title_utf8);
+    // 无论是否存在副标题，模组行超长标题都先按标题区可用宽度收窄，避免无省略号硬裁或溢出右侧控件区。
+    // Always narrow long mod header titles to the title area, avoiding hard clipping or overflow even when the subtitle is empty.
+    if (row.kind == RowKind::ModHeader && titleRect.Width() > shadowPadding)
+        title = FitSingleLineText(ctx, title, ctx.theme->FormatItem(), titleRect.Width() - shadowPadding);
     if (!controlOnly) {
         if (hasIcon) {
             const auto sprite = RowFunctionSprite(row.item.icon->function);
@@ -916,17 +923,11 @@ void RenderSettingRowCore(const RenderContext& ctx, std::size_t index, const Dis
     // Right-side control area (width: 400px)
     switch (row.kind) {
         case RowKind::ModHeader: {
-            // 副标题（版本 & 作者）先按右栏可用宽度收窄，超长名单补三个点，不会压到右侧箭头。
-            // The subtitle (version & authors) is narrowed to the right column's available width first, ending in a three-dot suffix instead of reaching the right arrow.
-            const gfx::Rect vr = gfx::MakeRect(row.controlBounds.left + 16.0f, row.bounds.top, row.rightArrowBounds.left - 12.0f, row.bounds.bottom);
-            const std::wstring sub = FitSingleLineText(ctx, Utf8ToWide(row.subtitle_utf8), ctx.theme->FormatValue(), vr.right - vr.left);
-            ctx.theme->DrawTextShadowed(ctx.dc, sub, ctx.theme->FormatValue(), vr,
-                focused ? ctx.theme->Gold() : (row.mod_disabled ? ctx.theme->Disabled() : ctx.theme->TextDim()));
             // [GameCSS] cdcommon_font.css:43-45 & selection.css:23：标题后沿用状态徽章的无框语义文字与带黑边圆点，标出禁用与待重启。
             // [GameCSS] cdcommon_font.css:43-45 & selection.css:23: after the title, reuse the status badge's boxless text and black-rimmed dot for disabled and restart-pending states.
             float badgeX = 0;
-            if (row.mod_disabled || row.mod_restart_pending) badgeX = titleRect.left + std::ceil(ctx.theme->MeasureTextWidth(title,
-                ctx.theme->FormatItem(), std::max(0.0f, titleRect.right - titleRect.left))) + 22.0f;
+            if (row.mod_disabled || row.mod_restart_pending || !row.subtitle_utf8.empty())
+                badgeX = titleRect.left + std::ceil(ctx.theme->MeasureTextWidth(title, ctx.theme->FormatItem(), 4096.0f)) + 22.0f;
             const auto drawBadge = [&](const char* key, const char* fallback, const gfx::Color& tone) {
                 const std::wstring text = Utf8ToWide(I18nManager::Instance().GetText(key, fallback));
                 const float textW = std::min(320.0f, ctx.theme->MeasureTextWidth(text, ctx.theme->FormatValueLeft(), 320.0f));
@@ -943,6 +944,22 @@ void RenderSettingRowCore(const RenderContext& ctx, std::size_t index, const Dis
             };
             if (row.mod_disabled) drawBadge("cmm_mod_badge_disabled", "Disabled", gfx::MakeColor(0xd1 / 255.0f, 0x4d / 255.0f, 0x45 / 255.0f, 1.0f));
             if (row.mod_restart_pending) drawBadge("cmm_mod_badge_restart", "Takes effect after restart", gfx::MakeColor(0xff / 255.0f, 0xd2 / 255.0f, 0x92 / 255.0f, 1.0f));
+            // [GameHTML] settingsview.html:38,42,55,59：原生行宽 1000px、右栏 400px、左标题边距 25px（右边距 15px）；
+            // [GameHTML] settingsview.html:38,42,55,59: native row width is 1000px, right column 400px, left title margin 25px (right margin 15px);
+            // 副标题静态右对齐并让右侧箭距匹配左标题边距 25px，不启用自动滚动，且允许借用标题区余量至 479px。
+            // Right-align one static subtitle with a 25px arrow inset matching the title margin, extending into unused title space up to 479px without scrolling.
+            const float end = row.rightArrowBounds.left - RowIconLayout::kInset;
+            if (!row.subtitle_utf8.empty() && end > badgeX) {
+                // 版本分隔区（157px）与加倍后的作者区（322px）共享总上限 479px，同时避开标题与状态徽章。
+                // Version with separator (157px) and doubled author allowance (322px) share a 479px cap while clearing the title and badges.
+                constexpr float maxWidth = 157.0f + 322.0f;
+                const float available = std::min(maxWidth, end - badgeX);
+                auto* format = ctx.theme->FormatValueLeft();
+                const auto sub = FitSingleLineText(ctx, Utf8ToWide(row.subtitle_utf8), format, available);
+                const float width = ctx.theme->MeasureTextWidth(sub, format, 4096.0f);
+                ctx.theme->DrawTextShadowed(ctx.dc, sub, format, {end - width, row.bounds.top, end + shadowPadding, row.bounds.bottom},
+                    focused ? ctx.theme->Gold() : (row.mod_disabled ? ctx.theme->Disabled() : ctx.theme->TextDim()));
+            }
             DrawArrow(ctx, SpriteId::OptionButton_Right, row.rightArrowBounds, focused,
                       PointInRect(ctx.mouseX, ctx.mouseY, row.rightArrowBounds), false);
             break;
@@ -2185,7 +2202,7 @@ void RenderCustomTab(const RenderContext& ctx, const RegisteredCustomPageBinding
     crCtx.lang_code = ctx.langCode.c_str();
 
     cmm::api::DrawScope drawScope(ctx.dc);
-    binding.callbacks.on_render(binding.page_id.c_str(), &crCtx, binding.user_data);
+    binding.Render(crCtx);
 }
 
 // 绘制游戏原生 ModalMessageView 宽幅横带模态底板（对齐 modalmessage.thtml + templatecommon.css:2849-2968，零逐帧 COM 分配）

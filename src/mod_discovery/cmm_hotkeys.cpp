@@ -29,20 +29,22 @@ bool ParseHotkey(std::string_view text, HotkeyBindingState& result) {
     return true;
 }
 
-bool KeyDown(const HotkeyInputSnapshot& input, unsigned key) {
-    if (key == VK_CONTROL) return input.keys[key] || input.keys[VK_LCONTROL] || input.keys[VK_RCONTROL];
-    if (key == VK_MENU) return input.keys[key] || input.keys[VK_LMENU] || input.keys[VK_RMENU];
-    if (key == VK_SHIFT) return input.keys[key] || input.keys[VK_LSHIFT] || input.keys[VK_RSHIFT];
-    return key < input.keys.size() && input.keys[key];
+bool KeyDown(HotkeyInputSnapshot& input, unsigned key) {
+    if (input.Down(key)) return true;
+    if (key == VK_CONTROL) return input.Down(VK_LCONTROL) || input.Down(VK_RCONTROL);
+    if (key == VK_MENU) return input.Down(VK_LMENU) || input.Down(VK_RMENU);
+    if (key == VK_SHIFT) return input.Down(VK_LSHIFT) || input.Down(VK_RSHIFT);
+    return false;
 }
 
-bool MatchesKeyboard(const crimson::Binding& binding, const HotkeyInputSnapshot& input) {
+bool MatchesKeyboard(const crimson::Binding& binding, HotkeyInputSnapshot& input) {
     const auto key = binding.code;
+    if (!KeyDown(input, key)) return false;
     unsigned modifiers = 0;
     if (key != VK_CONTROL && key != VK_LCONTROL && key != VK_RCONTROL && KeyDown(input, VK_CONTROL)) modifiers |= 1;
     if (key != VK_MENU && key != VK_LMENU && key != VK_RMENU && KeyDown(input, VK_MENU)) modifiers |= 2;
     if (key != VK_SHIFT && key != VK_LSHIFT && key != VK_RSHIFT && KeyDown(input, VK_SHIFT)) modifiers |= 4;
-    return KeyDown(input, key) && binding.modifiers == modifiers;
+    return binding.modifiers == modifiers;
 }
 
 // SEH 在叶函数中隔离；外层看门狗负责耗时观测。
@@ -185,7 +187,7 @@ void ModRegistry::ResolveHotkeyItem(HotkeyListenerState& listener, std::unique_l
     listener.bindings = std::move(bindings);
 }
 
-void ModRegistry::DispatchHotkeys(const HotkeyInputSnapshot& input) {
+void ModRegistry::DispatchHotkeys(HotkeyInputSnapshot input) {
     // 快照先于锁声明，最后一个引用在解锁后释放。
     // The snapshot is declared before the lock so its last references drop after unlocking.
     std::vector<std::shared_ptr<HotkeyListenerState>> listeners;

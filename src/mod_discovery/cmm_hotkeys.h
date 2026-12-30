@@ -4,6 +4,7 @@
 #include "crimson_mod_menu_api.h"
 #include "crimson_mod_menu.hpp"
 #include <array>
+#include <bitset>
 #include <memory>
 #include <string>
 #include <vector>
@@ -18,6 +19,19 @@ struct HotkeyInputSnapshot {
     bool editing = false;
     bool capturing = false;
     bool dialog = false;
+
+    // 只采样已启用绑定需要的键，单次分发中每个键最多读一次。
+    // Sample only keys needed by enabled bindings and read each at most once per dispatch.
+    bool (*read_key)(unsigned) = nullptr;
+    std::bitset<256> sampled{};
+    bool Down(unsigned key) {
+        if (!key || key >= keys.size()) return false;
+        if (read_key && !sampled[key]) {
+            keys[key] = read_key(key);
+            sampled.set(key);
+        }
+        return keys[key];
+    }
 };
 
 struct HotkeyBindingState {

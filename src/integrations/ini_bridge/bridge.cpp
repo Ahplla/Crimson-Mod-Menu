@@ -298,17 +298,17 @@ const BridgeItem* FindItem(const BridgeModel& model, const std::string& itemKey)
 } // namespace
 
 std::string MakeModId(const std::wstring& iniPath) {
-    // 规范化：小写 + 斜杠统一，哈希用 FNV-1a
-    // Normalize: lowercase + unified slashes, hashed with FNV-1a
-    std::string normalized;
-    for (const wchar_t c : iniPath) {
-        wchar_t lower = c;
-        if (lower >= L'A' && lower <= L'Z') lower += L'a' - L'A';
-        if (lower == L'\\') lower = L'/';
-        // 路径按 UTF-8 近似编码进哈希（ASCII 路径精确，非 ASCII 位按低字节参与）
-        // Path bytes feed the hash (exact for ASCII paths, low byte for non-ASCII)
-        normalized.push_back(static_cast<char>(lower & 0xFF));
+    // 保持 ASCII 路径的旧标识，并完整编码非 ASCII 字符。
+    // Preserve existing ASCII path IDs and encode non-ASCII characters in full.
+    std::wstring path = iniPath;
+    for (auto& c : path) {
+        if (c >= L'A' && c <= L'Z') c += L'a' - L'A';
+        if (c == L'\\') c = L'/';
     }
+    const int length = static_cast<int>(path.size());
+    const int bytes = WideCharToMultiByte(CP_UTF8, 0, path.data(), length, nullptr, 0, nullptr, nullptr);
+    std::string normalized(bytes, '\0');
+    if (bytes) WideCharToMultiByte(CP_UTF8, 0, path.data(), length, normalized.data(), bytes, nullptr, nullptr);
     std::uint64_t hash = 14695981039346656037ull;
     for (const unsigned char c : normalized) {
         hash ^= c;
@@ -494,7 +494,7 @@ void ApplyPendingEdits(BridgeMod& mod) {
     for (const auto& edit : mod.pendingEdits) {
         const auto* item = FindItem(mod.model, edit.first);
         if (!item || item->isNote) continue;
-        mod.doc.SetValue(item->iniSection, item->iniKey, edit.second);
+        mod.doc.SetValue(item->iniSection, item->iniKey, edit.second.value);
     }
 }
 
@@ -752,6 +752,17 @@ int BridgeGetHomepage(const char* lang, CrimsonModHomepage* out, void* userData)
     return 1;
 }
 
+static void StageEdit(BridgeMod& mod, const BridgeItem& item, const std::string& value) {
+    auto [it, inserted] = mod.pendingEdits.try_emplace(item.itemKey);
+    if (inserted) {
+        std::string original;
+        if (mod.doc.GetValue(item.iniSection, item.iniKey, original)) it->second.original = original;
+    }
+    it->second.value = value;
+    mod.doc.SetValue(item.iniSection, item.iniKey, value);
+    if (it->second.original == value) mod.pendingEdits.erase(it);
+}
+
 void BridgeSettingChanged(const char* tabKey, const char* itemKey, const CrimsonSettingValue* value, void* userData) {
     if (!itemKey || !value || !userData) return;
     auto& mod = *static_cast<BridgeMod*>(userData);
@@ -763,39 +774,49 @@ void BridgeSettingChanged(const char* tabKey, const char* itemKey, const Crimson
     InferredKind kind = EffectiveKind(*item, currentIni);
     if (mod.plainText) kind = InferredKind::Text;
     const std::string iniValue = ValueToIni(*item, kind, *value);
-    mod.doc.SetValue(item->iniSection, item->iniKey, iniValue);
-    mod.pendingEdits[item->itemKey] = iniValue;
+    StageEdit(mod, *item, iniValue);
 }
 
-void BridgeSaveConfig(const CrimsonModConfigEntry* entries, unsigned int count, void* userData) {
-    if (!userData) return;
+int BridgeDiscard(const char* const*, std::uint32_t, void* userData) {
+    if (!userData) return 0;
     auto& mod = *static_cast<BridgeMod*>(userData);
     std::lock_guard lock(mod.mutex);
-    // 每次保存从磁盘文件出发，避免覆盖其他工具或游戏对其它键与注释的并发修改
-    // Start each save from the current on-disk file so concurrent edits to other keys/comments are preserved
+    IniDocument fresh;
+    if (!fresh.LoadFromFile(mod.iniPath)) return 0;
+    mod.doc = std::move(fresh);
+    mod.pendingEdits.clear();
+    return 1;
+}
+
+static bool SavePendingEdits(BridgeMod& mod) {
+    // 锁覆盖读取、合并和提交，后续编辑留到下一次保存。
+    // Serialize read, merge and commit so later edits stay pending for the next save.
+    std::lock_guard lock(mod.mutex);
+    if (mod.pendingEdits.empty()) return true;
+    const auto stamp = FileWriteTime(mod.iniPath);
     IniDocument diskDoc;
-    if (!diskDoc.LoadFromFile(mod.iniPath)) diskDoc = mod.doc;
-    for (unsigned int i = 0; i < count; ++i) {
-        if (!entries[i].item_key) continue;
-        auto* item = FindItem(mod.model, entries[i].item_key);
-        if (!item || item->isNote || item->readOnly) continue;
-        std::string currentIni;
-        diskDoc.GetValue(item->iniSection, item->iniKey, currentIni);
-        InferredKind kind = EffectiveKind(*item, currentIni);
-        if (mod.plainText) kind = InferredKind::Text;
-        diskDoc.SetValue(item->iniSection, item->iniKey, ValueToIni(*item, kind, entries[i].value));
+    if (!stamp || !diskDoc.LoadFromFile(mod.iniPath)) return false;
+    for (const auto& [key, edit] : mod.pendingEdits) {
+        const auto* item = FindItem(mod.model, key);
+        if (!item || item->isNote || item->readOnly) return false;
+        std::string value;
+        const bool found = diskDoc.GetValue(item->iniSection, item->iniKey, value);
+        if (found && value == edit.value) continue;
+        if (found != edit.original.has_value() || (found && value != *edit.original)) return false;
+        diskDoc.SetValue(item->iniSection, item->iniKey, edit.value);
     }
-    if (!diskDoc.SaveToFile(mod.iniPath)) {
-        // 通过公开 API 上报保存失败，宿主保留未保存状态
-        // Report the failure through the public API so the host keeps the unsaved state
-        CrimsonModMenuApiV1 api{};
-        if (CrimsonModMenu_GetApi(1, &api, sizeof(api)) && CRIMSON_API_HAS(api, report_save_failure))
-            api.report_save_failure(userData);
-        return;
-    }
+    if (FileWriteTime(mod.iniPath) != stamp || !diskDoc.SaveToFile(mod.iniPath)) return false;
     mod.doc = std::move(diskDoc);
     mod.pendingEdits.clear();
-    mod.lastWriteTime = FileWriteTime(mod.iniPath);
+    mod.lastWriteTime = stamp == mod.lastWriteTime.load() ? FileWriteTime(mod.iniPath) : 0;
+    return true;
+}
+
+void BridgeSaveConfig(const CrimsonModConfigEntry*, unsigned int, void* userData) {
+    if (!userData || SavePendingEdits(*static_cast<BridgeMod*>(userData))) return;
+    CrimsonModMenuApiV1 api{};
+    if (CrimsonModMenu_GetApi(1, &api, sizeof(api)) && CRIMSON_API_HAS(api, report_save_failure))
+        api.report_save_failure(userData);
 }
 
 void BridgeResetDefaults(const char* tabKey, void* userData) {
@@ -806,8 +827,7 @@ void BridgeResetDefaults(const char* tabKey, void* userData) {
         for (auto& section : sections)
             for (auto& item : section.items) {
                 if (item.isNote || item.readOnly || !item.hasDefault) continue;
-                mod.doc.SetValue(item.iniSection, item.iniKey, item.defaultValue);
-                mod.pendingEdits[item.itemKey] = item.defaultValue;
+                StageEdit(mod, item, item.defaultValue);
             }
     };
     if (!tabKey || std::strcmp(tabKey, kTabKey) == 0) resetSections(mod.model.sections);

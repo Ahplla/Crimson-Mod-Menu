@@ -960,6 +960,7 @@ public:
     bool Ready() const noexcept { return blendPipelines_[0] != nullptr; }
 
 private:
+    static constexpr unsigned kMaxSurfaces = 2;
     struct Frame {
         struct LayerTarget {
             Microsoft::WRL::ComPtr<ID3D12Resource> texture;
@@ -985,16 +986,11 @@ private:
         // completes, and a device-level shared buffer lets a fast next frame overwrite pixels that a pending
         // frame has not consumed yet.
         Microsoft::WRL::ComPtr<ID3D12Resource> uiUpload;
-        // 上传缓冲当前按多少切片分配：加片后切片数变大，缓冲按新切片数重建，旧缓冲装不下整张图集。
-        // The slice count the upload buffer is currently allocated for: adding slices raises the count and the
-        // buffer is rebuilt at the new size, since the old one cannot hold the whole atlas.
-        unsigned uiUploadSlices = 0;
-        // 本槽描述符当前所指向的共用界面图集纹理代数：扩页重建纹理后各槽在自己围栏等待后的 Record 里
-        // 改写自己的描述符并推进代数，在飞帧因此不会读到写了一半的共用描述符。
-        // The generation of the shared UI atlas texture this slot's descriptor currently points at: after a
-        // page growth rebuilds the texture, each slot rewrites only its own descriptor inside its post-fence
-        // Record and advances the generation, so in-flight frames never read a half-written shared descriptor.
-        unsigned uiAtlasGeneration = 0;
+        size_t uiUploadBytes = 0;
+        // 帧槽持有描述符引用的纹理，围栏完成后才允许替换。
+        // Each slot owns the textures its descriptors reference until its fence completes.
+        Microsoft::WRL::ComPtr<ID3D12Resource> uiAtlasResource;
+        Microsoft::WRL::ComPtr<ID3D12Resource> surfaceResources[kMaxSurfaces];
         std::uint64_t uploadedGlyphRevision = 0;
         unsigned uploadedGlyphShelfStart = 0;
         // 本槽已上传字形图集的代际：与批次 GlyphGeneration() 不同表明旧行可能被重写，必须从第 0 行重传。
@@ -1011,12 +1007,6 @@ private:
     };
     bool EnsureFrame(Frame& frame, unsigned slot, bool useAtlas, unsigned instanceCount);
     bool EnsureLayerTarget(Frame& frame, unsigned slot, unsigned depth, unsigned width, unsigned height);
-    // 命名离屏表面的数量上限：可写的 "@aux" 与 "@aux2"。只读的 "@background" 不占用表面槽位——
-    // 它不是可创建的渲染目标，采样直接绑游戏帧副本的每槽 SRV（见 GameFrameSrvIndex）。
-    // Cap on named offscreen surfaces: the writable "@aux" and "@aux2". The read-only "@background"
-    // occupies no surface slot — it is not a creatable render target and sampling binds the per-slot
-    // game-frame SRV instead (see GameFrameSrvIndex).
-    static constexpr unsigned kMaxSurfaces = 2;
     // 命名离屏表面由所有帧槽共享（跨帧持久正是它的语义），资源状态在设备级跟踪、描述符按帧槽写入，
     // 与共用界面图集的隔离方式一致。
     // Named offscreen surfaces are shared by all frame slots (cross-frame persistence is their semantics),
@@ -1027,20 +1017,6 @@ private:
         unsigned width = 0;
         unsigned height = 0;
         D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_COMMON;
-        // 已写入描述符的帧槽位掩码：纹理重建时清零，每个槽首次使用时补写自己的那份描述符。
-        // Bitmask of frame slots whose descriptors are written: cleared when the texture is rebuilt,
-        // and each slot writes its own descriptors on first use.
-        std::uint32_t descriptorSlots = 0;
-        // 退役的旧表面纹理与尚未切换的帧槽掩码：尺寸变化重建时旧纹理可能仍被其他槽的在飞帧采样或
-        // 其描述符引用，不能立即释放；每个槽在自己围栏等待后的 Record 里重写描述符时清除对应位，
-        // 掩码清零才释放（与退役界面图集同款机制）。
-        // Retired old surface textures and the mask of slots that have not switched yet: a rebuild may leave the
-        // old texture sampled by other slots' in-flight frames or referenced by their descriptors, so it cannot
-        // be released immediately; each slot clears its bit when rewriting its descriptor inside its post-fence
-        // Record, and the retired textures are released only once the mask clears (the same scheme as the
-        // retired UI atlas).
-        std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> retiredTextures;
-        std::uint32_t retireMask = 0;
     };
     bool EnsureSurfaceTarget(const std::string& name, unsigned slot, unsigned width, unsigned height);
     // 表面名称到描述符下标的映射；未知名称返回 kMaxSurfaces。
@@ -1110,19 +1086,7 @@ private:
     // The UI atlas texture array itself is still shared by all frame slots, so its resource state is tracked at
     // device level; the upload buffer is held per frame slot.
     D3D12_RESOURCE_STATES uiAtlasState_ = D3D12_RESOURCE_STATE_COPY_DEST;
-    // 共用界面图集纹理数组的代数：每次加片重建递增，帧槽用它判断自己的描述符是否还指着旧纹理。
-    // Generation of the shared UI atlas texture array: incremented on every slice-growth rebuild; frame slots
-    // use it to tell whether their descriptor still points at the old texture.
-    unsigned uiAtlasGeneration_ = 0;
     std::uint64_t uploadedUiRevision_ = 0;
-    // 退役的旧界面图集纹理数组：重建时旧纹理可能仍被其他槽的在飞帧采样，不能立即释放；uiAtlasRetireMask_
-    // 记录还没有在重建后记录过一帧的槽，掩码清零时所有重建前的 GPU 工作必然完成，退役纹理才释放。
-    // Retired old UI atlas texture arrays: a rebuild may leave the old texture sampled by other slots'
-    // in-flight frames, so it cannot be released immediately; uiAtlasRetireMask_ tracks the slots that have not
-    // yet recorded one frame since the rebuild, and the retired textures are released only once the mask
-    // clears, which proves all pre-rebuild GPU work has completed.
-    std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> retiredUiAtlases_;
-    std::uint32_t uiAtlasRetireMask_ = 0;
     // 命名离屏表面按名称持有，所有帧槽共享。
     // Named offscreen surfaces held by name, shared by all frame slots.
     std::unordered_map<std::string, SurfaceTarget> surfaceTargets_;

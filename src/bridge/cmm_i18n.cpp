@@ -7,6 +7,7 @@
 
 #include <array>
 #include <cctype>
+#include <charconv>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
@@ -88,6 +89,28 @@ constexpr BuiltinL10nRow kBuiltinRows[] = {
     } },
     { "cmm_renderer_present", SameText("Present") },
     { "cmm_renderer_dcomp", SameText("DirectComposition") },
+    { "cmm_font_size_title", {
+        "Font Size", "字体大小", "字體大小", "글꼴 크기", "フォントサイズ",
+        "Schriftgröße", "Taille de police", "Tamaño de fuente", "Tamaño de fuente", "Tamanho da fonte",
+        "Размер шрифта", "Dimensione font", "Rozmiar czcionki", "Yazı tipi boyutu", "حجم الخط"
+    } },
+    { "cmm_font_size_description", {
+        "Adjust the menu and overlay font size. Auto follows the game's font setting; selecting 15 to 24 overrides it.",
+        "调整菜单与叠加层字体大小。选择自动将跟随游戏字体设置；选择 15 至 24 则使用指定字号。",
+        "調整選單與疊加層字體大小。選擇自動將跟隨遊戲字體設定；選擇 15 至 24 則使用指定字號。",
+        "메뉴와 오버레이 글꼴 크기를 조정합니다. 자동은 게임 글꼴 설정을 따르며, 15~24를 선택하면 지정한 크기로 덮어씁니다.",
+        "メニューとオーバーレイのフォントサイズを調整します。自動はゲームのフォント設定に従い、15〜24 を選ぶと指定サイズで上書きします。",
+        "Passt die Schriftgröße von Menü und Overlay an. Automatisch folgt der Spieleinstellung; 15 bis 24 überschreibt sie.",
+        "Ajuste la taille de police du menu et de la superposition. Automatique suit le réglage du jeu ; 15 à 24 le remplace.",
+        "Ajusta el tamaño de fuente del menú y la superposición. Automático sigue la configuración del juego; elegir 15 a 24 lo anula.",
+        "Ajusta el tamaño de fuente del menú y la superposición. Automático sigue la configuración del juego; elegir 15 a 24 lo anula.",
+        "Ajusta o tamanho da fonte do menu e da sobreposição. Automático segue a configuração do jogo; selecionar 15 a 24 substitui.",
+        "Настраивает размер шрифта меню и оверлея. Авто следует настройке игры; выбор от 15 до 24 переопределяет её.",
+        "Regola la dimensione del carattere di menu e overlay. Automatico segue l’impostazione del gioco; 15–24 la sovrascrive.",
+        "Dostosowuje rozmiar czcionki menu i nakładki. Automatycznie podąża za ustawieniem gry; wybór od 15 do 24 je nadpisuje.",
+        "Menü ve katman yazı tipi boyutunu ayarlar. Otomatik oyun ayarını izler; 15–24 seçimi üzerine yazar.",
+        "يضبط حجم خط القائمة والتراكب. يتبع الخيار التلقائي إعداد اللعبة؛ واختيار 15 إلى 24 يستبدله."
+    } },
     { "cmm_font_auto", { "Automatic", "自动", "自動", "자동", "自動", "Automatisch", "Automatique", "Automática", "Automática", "Automática", "Автоматически", "Automatico", "Automatycznie", "Otomatik", "تلقائي" } },
     { "cmm_font_game", { "Game font", "游戏字体", "遊戲字型", "게임 글꼴", "ゲームのフォント", "Spielschrift", "Police du jeu", "Fuente del juego", "Fuente del juego", "Fonte do jogo", "Шрифт игры", "Carattere del gioco", "Czcionka gry", "Oyun yazı tipi", "خط اللعبة" } },
     { "cmm_font_search", { "Search fonts", "搜索字体", "搜尋字型", "글꼴 검색", "フォントを検索", "Schriftarten suchen", "Rechercher une police", "Buscar fuentes", "Buscar fuentes", "Buscar fontes", "Поиск шрифтов", "Cerca caratteri", "Szukaj czcionek", "Yazı tipi ara", "البحث عن الخطوط" } },
@@ -1194,6 +1217,55 @@ std::string I18nManager::DetectGameLanguageCode() {
     // 选项文件缺失或未显式设置语言时回退 Windows 系统区域语言
     // Fall back to the Windows user locale when the option file is missing or omits _textLanguage
     return ResolveSystemLanguageCode();
+}
+
+// 从游戏 user_engine_option_save.xml 中解析 _uiMinFontSize 属性值（缺失或越界时返回默认值 15，有效范围 15–24）
+// Parse _uiMinFontSize from user_engine_option_save.xml (returns default 15 if missing or out of range; valid range 15-24)
+int I18nManager::ParseGameUiMinFontSizeFromOptionXml(std::string_view xmlText) {
+    constexpr int kDefaultMinFontSize = 15;
+    constexpr int kMinValid = 15;
+    constexpr int kMaxValid = 24;
+    std::size_t searchFrom = 0;
+    while (true) {
+        const std::size_t keyPos = xmlText.find("_uiMinFontSize", searchFrom);
+        if (keyPos == std::string_view::npos) return kDefaultMinFontSize;
+        searchFrom = keyPos + 1;
+        const std::size_t tagStart = xmlText.rfind('<', keyPos);
+        if (tagStart == std::string_view::npos) continue;
+        std::size_t tagEnd = xmlText.find('>', keyPos);
+        if (tagEnd == std::string_view::npos) tagEnd = xmlText.size() - 1;
+        const std::string_view tag = xmlText.substr(tagStart, tagEnd - tagStart + 1);
+        std::string_view name, raw;
+        if (!FindTagAttribute(tag, "Name", name) || name != "_uiMinFontSize") continue;
+        if (!FindTagAttribute(tag, "_value", raw)) return kDefaultMinFontSize;
+        int value = 0;
+        const auto parsed = std::from_chars(raw.data(), raw.data() + raw.size(), value);
+        if (parsed.ec != std::errc{} || parsed.ptr != raw.data() + raw.size()) return kDefaultMinFontSize;
+        if (value < kMinValid || value > kMaxValid) return kDefaultMinFontSize;
+        return value;
+    }
+}
+
+// 检测游戏当前的最小字体大小设置：读取 user_engine_option_save.xml 的 _uiMinFontSize，缺失时返回默认值 15
+// Detect the game's active minimum font size setting: read _uiMinFontSize from user_engine_option_save.xml, falling back to 15
+int I18nManager::DetectGameUiMinFontSize() {
+    const std::filesystem::path xmlPath = FindGameOptionXmlPath();
+    if (!xmlPath.empty()) {
+        constexpr std::uintmax_t kMaxOptionXmlBytes = 1024 * 1024;
+        std::error_code ec;
+        const std::uintmax_t size = std::filesystem::file_size(xmlPath, ec);
+        if (!ec && size <= kMaxOptionXmlBytes) {
+            std::ifstream ifs(xmlPath, std::ios::binary);
+            if (ifs) {
+                std::string buffer(static_cast<std::size_t>(size), '\0');
+                ifs.read(buffer.data(), static_cast<std::streamsize>(size));
+                if (ifs.gcount() == static_cast<std::streamsize>(size)) {
+                    return ParseGameUiMinFontSizeFromOptionXml(buffer);
+                }
+            }
+        }
+    }
+    return 15;
 }
 
 // 重新检测游戏语言并在变化时同步到 m_game_lang；返回当前生效语言是否发生变化

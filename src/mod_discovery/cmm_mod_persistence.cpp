@@ -237,10 +237,18 @@ bool CopyFileAtomically(const std::wstring& source, const std::wstring& target, 
 bool WriteFileAtomically(const std::wstring& path, const std::string& content) {
     std::lock_guard<std::recursive_mutex> transaction(g_iniTransactionMutex);
     const std::wstring tempPath = path + L".tmp";
-    const HANDLE file = CreateFileW(tempPath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (file == INVALID_HANDLE_VALUE) {
-        LogWarn("ModPersistenceStore: failed to create temp file (err=%lu)", GetLastError());
-        return false;
+    // 对 Windows 杀软/索引器造成的瞬时访问拒绝（err=5/32）做有界短退避重试，避免连续保存或单元测试偶发失败
+    // Retry briefly with bounded backoff on transient ERROR_ACCESS_DENIED / ERROR_SHARING_VIOLATION from AV/indexers
+    HANDLE file = INVALID_HANDLE_VALUE;
+    for (int attempt = 0; attempt < 5; ++attempt) {
+        file = CreateFileW(tempPath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (file != INVALID_HANDLE_VALUE) break;
+        const DWORD err = GetLastError();
+        if ((err != ERROR_ACCESS_DENIED && err != ERROR_SHARING_VIOLATION) || attempt == 4) {
+            LogWarn("ModPersistenceStore: failed to create temp file (err=%lu)", err);
+            return false;
+        }
+        Sleep(static_cast<DWORD>(attempt + 1));
     }
     std::size_t total = 0;
     bool ok = true;
@@ -252,8 +260,23 @@ bool WriteFileAtomically(const std::wstring& path, const std::string& content) {
     }
     if (ok) ok = FlushFileBuffers(file) != FALSE;
     CloseHandle(file);
-    if (!ok || !MoveFileExW(tempPath.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-        LogWarn("ModPersistenceStore: atomic replace failed (err=%lu)", GetLastError());
+    bool moved = false;
+    if (ok) {
+        for (int attempt = 0; attempt < 5; ++attempt) {
+            if (MoveFileExW(tempPath.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+                moved = true;
+                break;
+            }
+            const DWORD err = GetLastError();
+            if ((err != ERROR_ACCESS_DENIED && err != ERROR_SHARING_VIOLATION) || attempt == 4) {
+                LogWarn("ModPersistenceStore: atomic replace failed (err=%lu)", err);
+                break;
+            }
+            Sleep(static_cast<DWORD>(attempt + 1));
+        }
+    }
+    if (!ok || !moved) {
+        if (!ok) LogWarn("ModPersistenceStore: atomic replace failed (err=%lu)", GetLastError());
         DeleteFileW(tempPath.c_str());
         return false;
     }

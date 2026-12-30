@@ -647,7 +647,7 @@ int TestHostConfigPersistence() {
     store.SetPath(ini_path.wstring());
     const auto defaults = store.Load();
     CMM_EXPECT(defaults.crash_reports_per_type == 5);
-    CMM_EXPECT(defaults.gamepad_icon_style == cmm::GamepadIconStyle::Xbox);
+    CMM_EXPECT(defaults.gamepad_icon_style == cmm::GamepadIconStyle::Auto);
     CMM_EXPECT(defaults.toasts_enabled && store.ToastsEnabled());
     CMM_EXPECT(defaults.menu_background == cmm::MenuBackgroundMode::Automatic && defaults.menu_background_opacity == 100 && defaults.radial_background_opacity == 100);
     CMM_EXPECT(defaults.toggle_key == "F5" && defaults.gamepad_toggle == "Back,LeftShoulder");
@@ -708,7 +708,7 @@ int TestHostConfigPersistence() {
         CMM_EXPECT(content.find("Language=zho-cn") != std::string::npos);
         CMM_EXPECT(content.find("ToggleKey=Ctrl+F6") != std::string::npos);
         CMM_EXPECT(content.find("GamepadToggle=LeftShoulder,RightShoulder") != std::string::npos);
-        CMM_EXPECT(content.find("GamepadIconStyle=PlayStation") != std::string::npos);
+        CMM_EXPECT(content.find("GamepadButtonStyle=PlayStation") != std::string::npos);
     }
 
     // 直接编辑 INI 后加载，验证大小写、空白、单个手柄 A、清空与非法格式回退。
@@ -746,17 +746,24 @@ int TestHostConfigPersistence() {
         CMM_EXPECT(content.find(std::string("ToggleKey=") + test.savedKeyboard + "\r\n") != std::string::npos);
         CMM_EXPECT(content.find(std::string("GamepadToggle=") + test.savedGamepad + "\r\n") != std::string::npos);
     }
-    // 图标风格支持大小写与空白；未知值和旧配置缺失键均回退为 Xbox，重置同时刷新绘制快照。
-    // Icon styles accept case and whitespace; unknown values and missing legacy keys fall back to Xbox, and reset refreshes the drawing snapshot.
+    // 图标风格支持大小写与空白；未知值、旧配置键名与缺失键均回退为 Auto，重置同时刷新绘制快照。
+    // Icon styles accept case and whitespace; unknown values, legacy key names and missing keys fall back to Auto, and reset refreshes the drawing snapshot.
     for (const char* value : {" playstation ", "Xbox", "Unknown"}) {
-        { std::ofstream file(ini_path, std::ios::binary | std::ios::trunc); file << "[Input]\nGamepadIconStyle=" << value << '\n'; }
+        { std::ofstream file(ini_path, std::ios::binary | std::ios::trunc); file << "[Input]\nGamepadButtonStyle=" << value << '\n'; }
         const auto loaded = store.Load();
-        const auto expected = std::strcmp(value, " playstation ") == 0 ? cmm::GamepadIconStyle::PlayStation : cmm::GamepadIconStyle::Xbox;
-        CMM_EXPECT(loaded.gamepad_icon_style == expected && store.GetGamepadIconStyle() == expected);
+        const auto expected = std::strcmp(value, " playstation ") == 0 ? cmm::GamepadIconStyle::PlayStation :
+                              std::strcmp(value, "Xbox") == 0 ? cmm::GamepadIconStyle::Xbox : cmm::GamepadIconStyle::Auto;
+        CMM_EXPECT(loaded.gamepad_icon_style == expected);
+        if (expected != cmm::GamepadIconStyle::Auto) CMM_EXPECT(store.GetGamepadIconStyle() == expected);
     }
+    {
+        std::ofstream file(ini_path, std::ios::binary | std::ios::trunc);
+        file << "[Input]\nGamepadIconStyle=Xbox\n";
+    }
+    CMM_EXPECT(store.Load().gamepad_icon_style == cmm::GamepadIconStyle::Auto);
     store.UpdateGamepadIconStyle(cmm::GamepadIconStyle::PlayStation);
     store.ResetDefaults();
-    CMM_EXPECT(store.GetGamepadIconStyle() == cmm::GamepadIconStyle::Xbox);
+    CMM_EXPECT(store.GetSnapshot().gamepad_icon_style == cmm::GamepadIconStyle::Auto);
     CMM_EXPECT(store.SaveNow());
     auto read_config = [&] {
         std::ifstream file(ini_path, std::ios::binary);
@@ -784,7 +791,7 @@ int TestHostConfigPersistence() {
     CMM_EXPECT(store.FlushPendingSave() && read_config().find("Volume=100") != std::string::npos);
     CMM_EXPECT(store.GetSnapshot().ui_sound_volume == 27);
     CMM_EXPECT(store.DiscardMenuEdits() && store.GetSnapshot().ui_sound_volume == 100);
-    CMM_EXPECT(store.GetGamepadIconStyle() == cmm::GamepadIconStyle::Xbox);
+    CMM_EXPECT(store.GetSnapshot().gamepad_icon_style == cmm::GamepadIconStyle::Auto);
     CMM_EXPECT(store.SaveNow() && store.Load().ui_sound_volume == 100);
     CMM_EXPECT(!store.IsModEnabled("other") && store.HasRadialEntry({"other", "tab", "item"}));
 
@@ -1125,92 +1132,35 @@ int TestOverlayInputStateMachine() {
     {
         cmm::test::ScopedKeyboardState keyboard;
         using cmm::OverlayAction;
-        const auto poll = [&](bool down, ULONGLONG ms) {
-            input.ProcessToggleKeyState(down, true, true, ms);
-        };
-        const auto press = [&] { input.HandleWin32Message(nullptr, WM_KEYDOWN, VK_F5, 1); };
-        // 窗口消息先到，随后打开菜单清空队列。慢帧中按住按键不得再次触发。
-        // WndProc arrives before the first sample. Opening resets the queue while F5 is still down.
-        press();
-        poll(true, 10);
+        // 即使菜单重置或渲染暂停，按住开关键也只有首次按下生效。
+        // A held toggle fires only on the initial press across menu resets and render stalls.
+        input.HandleWin32Message(nullptr, WM_KEYDOWN, VK_F5, 1);
         CMM_EXPECT(input.ConsumePendingAction() == OverlayAction::ToggleOpen);
         input.Reset();
-        poll(true, 340);
         input.HandleWin32Message(nullptr, WM_KEYDOWN, VK_F5, (1LL << 30) | 1);
         CMM_EXPECT(input.ConsumePendingAction() == OverlayAction::None);
-        poll(false, 350);
-
-        // 轮询等待窗口消息，超时后只派发一次。迟到的按键消息不得关闭菜单。
-        // Polling wins after the grace period. A late keydown must not close the menu.
-        poll(true, 400);
-        poll(true, 434);
-        CMM_EXPECT(input.ConsumePendingAction() == OverlayAction::None);
-        poll(true, 435);
-        CMM_EXPECT(input.ConsumePendingAction() == OverlayAction::ToggleOpen);
-        input.Reset();
-        poll(true, 765);
-        press();
-        CMM_EXPECT(input.ConsumePendingAction() == OverlayAction::None);
-        poll(false, 800);
-
-        // 两帧之间松开并再次按下应生效。
-        // A fresh press still works if release and repress both happen between frames.
-        input.ProcessToggleKeyState(true, false, true, 900);
+        input.HandleWin32Message(nullptr, WM_KEYUP, VK_F5, (3LL << 30) | 1);
+        input.HandleWin32Message(nullptr, WM_KEYDOWN, VK_F5, 1);
         CMM_EXPECT(input.ConsumePendingAction() == OverlayAction::ToggleOpen);
         input.HandleWin32Message(nullptr, WM_KEYUP, VK_F5, (3LL << 30) | 1);
-        press();
-        CMM_EXPECT(input.ConsumePendingAction() == OverlayAction::ToggleOpen);
-        poll(false, 950);
-
-        // 切回前台时仍按住的按键不能触发。
-        // Returning to the foreground must not turn a held key into a press.
-        input.ProcessToggleKeyState(true, true, false, 1000);
-        poll(true, 1330);
-        CMM_EXPECT(input.ConsumePendingAction() == OverlayAction::None);
-        poll(false, 1350);
-
-        // Reproduce the 1,619 ms delay observed on Proton, then close with a new press.
-        press();
-        poll(true, 1400);
-        CMM_EXPECT(input.ConsumePendingAction() == OverlayAction::ToggleOpen);
-        input.Reset();
-        poll(true, 3019);
-        CMM_EXPECT(input.ConsumePendingAction() == OverlayAction::None);
-        poll(false, 3020);
-        press();
-        CMM_EXPECT(input.ConsumePendingAction() == OverlayAction::ToggleOpen);
-        poll(false, 3021);
     }
 
-    // Esc 为逐级返回键（不再使用 Backspace 作为返回键）；重按 auto-repeat 须被忽略
-    // Esc is the hierarchical Back key (Backspace is no longer mapped to Back); key auto-repeat must be ignored
-    input.HandleWin32Message(nullptr, WM_KEYDOWN, VK_ESCAPE, 0);
+    // 消息泵积压时连续两次轻按仍各产生一次返回，自动重复不产生动作。
+    // Two taps queued during a stalled message pump each produce one Back, with no auto-repeat action.
+    for (int tap = 0; tap < 2; ++tap) {
+        input.HandleWin32Message(nullptr, WM_KEYDOWN, VK_ESCAPE, 1);
+        input.HandleWin32Message(nullptr, WM_KEYDOWN, VK_ESCAPE, (1LL << 30) | 1);
+        input.HandleWin32Message(nullptr, WM_KEYUP, VK_ESCAPE, (3LL << 30) | 1);
+    }
     CMM_EXPECT(input.ConsumePendingAction() == cmm::OverlayAction::BackOrClose);
-    input.HandleWin32Message(nullptr, WM_KEYDOWN, VK_ESCAPE, (1LL << 30));
-    CMM_EXPECT(input.ConsumePendingAction() == cmm::OverlayAction::None);
-    input.ProcessEscapeKeyStateForTests(true, true, true, 100);
-    input.ProcessEscapeKeyStateForTests(true, true, true, 140);
-    CMM_EXPECT(input.ConsumePendingAction() == cmm::OverlayAction::None);
-    input.ProcessEscapeKeyStateForTests(false, true, true, 145);
-
-    // 轮询先处理时，晚到的窗口消息仍属于同一次按下；松开后的新按下照常返回。
-    // A late window message belongs to the press polling already handled. A new press after release works normally.
-    input.ProcessEscapeKeyStateForTests(true, true, true, 150);
-    input.ProcessEscapeKeyStateForTests(true, true, true, 185);
     CMM_EXPECT(input.ConsumePendingAction() == cmm::OverlayAction::BackOrClose);
+    CMM_EXPECT(input.ConsumePendingAction() == cmm::OverlayAction::None);
+    input.SetTextEditing(true, false);
     input.HandleWin32Message(nullptr, WM_KEYDOWN, VK_ESCAPE, 1);
+    input.SetTextEditing(false, false);
+    input.HandleWin32Message(nullptr, WM_KEYDOWN, VK_ESCAPE, (1LL << 30) | 1);
     CMM_EXPECT(input.ConsumePendingAction() == cmm::OverlayAction::None);
     input.HandleWin32Message(nullptr, WM_KEYUP, VK_ESCAPE, (3LL << 30) | 1);
-    input.HandleWin32Message(nullptr, WM_KEYDOWN, VK_ESCAPE, 1);
-    CMM_EXPECT(input.ConsumePendingAction() == cmm::OverlayAction::BackOrClose);
-    input.ProcessEscapeKeyStateForTests(false, true, true, 190);
-
-    // 退出编辑时仍按住 Esc 不能让轮询补发一次菜单返回。
-    // Holding Esc while leaving the editor must not trigger a menu Back through polling.
-    input.ProcessEscapeKeyStateForTests(true, false, true, 200);
-    input.ProcessEscapeKeyStateForTests(true, true, true, 240);
-    CMM_EXPECT(input.ConsumePendingAction() == cmm::OverlayAction::None);
-    input.ProcessEscapeKeyStateForTests(false, true, true, 245);
 
     input.HandleWin32Message(nullptr, WM_KEYDOWN, VK_BACK, 0);
     CMM_EXPECT(input.ConsumePendingAction() == cmm::OverlayAction::None);
@@ -1283,17 +1233,12 @@ int TestOverlayInputStateMachine() {
     const auto kbRes = input.ConsumeKeybindCaptureResult();
     CMM_EXPECT(kbRes.completed && kbRes.bindingStr == "F6");
 
-    cmm::CapturedKeyboardPress capturePress;
-    bool menuKeyDown = true;
-    const auto readMenuKey = [&](unsigned vk) { return vk == VK_APPS && menuKeyDown; };
-    capturePress.Arm(VK_APPS);
-    CMM_EXPECT(!capturePress.Blocks(VK_F5, readMenuKey));
-    CMM_EXPECT(capturePress.Blocks(VK_APPS, readMenuKey));
-    CMM_EXPECT(capturePress.Blocks(VK_APPS, readMenuKey));
-    menuKeyDown = false;
-    CMM_EXPECT(!capturePress.Blocks(VK_APPS, readMenuKey));
-    menuKeyDown = true;
-    CMM_EXPECT(!capturePress.Blocks(VK_APPS, readMenuKey));
+    // 录制按键成为开关键后，按住产生的重复消息不能切换菜单。
+    // Repeats of a captured key cannot toggle the menu when that key becomes the new binding.
+    input.SetToggleBindings(kbRes.bindingStr, "");
+    input.HandleWin32Message(nullptr, WM_KEYDOWN, VK_F6, (1LL << 30) | 1);
+    CMM_EXPECT(input.ConsumePendingAction() == cmm::OverlayAction::None);
+    input.HandleWin32Message(nullptr, WM_KEYUP, VK_F6, (3LL << 30) | 1);
 
     // ABNT punctuation and the Application key use the same capture path as other keys.
     const unsigned abntKeys[] = {VK_OEM_7, VK_OEM_6, VK_OEM_5, VK_OEM_102, cmm::kAbntSlashVk, VK_APPS};
@@ -1316,22 +1261,18 @@ int TestOverlayInputStateMachine() {
     input.SetToggleBindings("F5", "Back,LeftShoulder");
     input.SetRadialBindings("F6", "Back,RightShoulder");
 
-    // 轮询兜底在录制期间按 Esc 取消录制且不压入 BackOrClose；进入前已按住的 Esc 不会误取消。
-    // Poll fallback Esc during capture cancels capture without pushing BackOrClose; an Esc already held before capture does not cancel it.
-    input.ProcessEscapeKeyStateForTests(true, true, true, 500);
-    input.ProcessEscapeKeyStateForTests(true, true, true, 540);
-    input.ConsumePendingActions();
+    // 开始录制前已按住的 Esc 不取消录制，新按下取消后不再向菜单派发返回。
+    // An already held Escape cannot cancel capture. A fresh cancellation cannot also navigate back.
     input.StartKeybindCapture(cmm::KeybindCaptureMode::KeyboardOnly);
-    input.ProcessEscapeKeyStateForTests(true, true, true, 580);
+    input.HandleWin32Message(nullptr, WM_KEYDOWN, VK_ESCAPE, (1LL << 30) | 1);
     CMM_EXPECT(input.IsCapturingKeybind());
-    input.ProcessEscapeKeyStateForTests(false, true, true, 590);
-    input.ProcessEscapeKeyStateForTests(true, true, true, 600);
-    input.ProcessEscapeKeyStateForTests(true, true, true, 635);
+    input.HandleWin32Message(nullptr, WM_KEYUP, VK_ESCAPE, (3LL << 30) | 1);
+    input.HandleWin32Message(nullptr, WM_KEYDOWN, VK_ESCAPE, 1);
     CMM_EXPECT(!input.IsCapturingKeybind());
     CMM_EXPECT(input.ConsumeKeybindCaptureResult().cancelled);
-    input.ProcessEscapeKeyStateForTests(true, true, true, 675);
+    input.HandleWin32Message(nullptr, WM_KEYDOWN, VK_ESCAPE, (1LL << 30) | 1);
     CMM_EXPECT(input.ConsumePendingAction() == cmm::OverlayAction::None);
-    input.ProcessEscapeKeyStateForTests(false, true, true, 680);
+    input.HandleWin32Message(nullptr, WM_KEYUP, VK_ESCAPE, (3LL << 30) | 1);
 
     // 键盘录制模式下手柄 B 取消录制、Y 清除绑定，且按住松开前不会穿透为菜单动作。
     // During keyboard capture, gamepad B cancels and Y clears, without leaking into menu actions while held.
@@ -3342,6 +3283,7 @@ int TestHotkeyListeners();
 int TestUiAudio();
 int TestGameSession();
 int TestDiscardChanges();
+int TestIniBridge();
 int TestUiAudioDevice();
 int TestPresentBackendBackBufferLifetime();
 int TestPresentOverlaySurvivesRebind();
@@ -3507,6 +3449,7 @@ int main(int argc, char** argv) {
     CMM_RUN(RunPreparedTest(TestApiClientNegotiation) != 0);
     CMM_RUN(RunPreparedTest(TestApiOperations) != 0);
     CMM_RUN(RunPreparedTest(TestDiscardChanges) != 0);
+    CMM_RUN(RunPreparedTest(TestIniBridge) != 0);
     CMM_RUN(RunPreparedTest(TestGameSession) != 0);
     CMM_RUN(RunPreparedTest(TestHotkeyListeners) != 0);
     CMM_RUN(RunPreparedTest(TestModDialogs) != 0);

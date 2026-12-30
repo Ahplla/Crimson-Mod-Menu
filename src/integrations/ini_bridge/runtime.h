@@ -7,6 +7,10 @@
 
 namespace cmm::ini_bridge {
 
+#ifdef CMM_UNIT_TESTS
+bool TestIniRetirement();
+#endif
+
 // 启动桥接后台线程；幂等
 // Start the bridge background thread; idempotent
 void Start();

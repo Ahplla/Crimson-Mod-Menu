@@ -11,24 +11,6 @@
 #include <cstdio>
 #include <thread>
 
-namespace cmm {
-struct MenuToggleTestAccess {
-    static bool Reopen(Overlay& overlay, std::chrono::milliseconds elapsed) {
-        return overlay.m_lastClose != MenuToggleClock::time_point::min() &&
-               overlay.TryOpenFromHotkey(overlay.m_lastClose + elapsed);
-    }
-};
-}
-
-namespace cmm::ui {
-struct MenuCloseTestAccess {
-    static bool KeepOpen(UiController& controller, std::chrono::milliseconds elapsed) {
-        return controller.m_lastOpen != MenuToggleClock::time_point::min() &&
-               controller.HandleCloseHotkey(controller.m_lastOpen + elapsed);
-    }
-};
-}
-
 namespace {
 static_assert(sizeof(CrimsonHotkeyListener) == 64 && offsetof(CrimsonHotkeyListener, on_triggered) == 40);
 static_assert(sizeof(CrimsonHotkeyEvent) == 56 && offsetof(CrimsonHotkeyEvent, gamepad_index) == 48);
@@ -83,9 +65,31 @@ int TestHotkeyListeners() {
     Events events;
     const char* bindings[] = {"Ctrl+F6", "Gamepad:LeftShoulder,A", "keyboard:ctrl+f6"};
     HOTKEY_CHECK(mod.ListenHotkeys("action", bindings, 3, &Record, &events));
+    static std::array<unsigned, XUSER_MAX_COUNT> padReads{};
+    padReads.fill(0);
+    cmm::OverlayInput::SetXInputReaderForTests([](DWORD user, XINPUT_STATE* pad) -> DWORD {
+        ++padReads.at(user);
+        *pad = {};
+        return user == 1 ? ERROR_SUCCESS : ERROR_DEVICE_NOT_CONNECTED;
+    });
+    cmm::OverlayInput::Instance().UpdateFrame();
+    cmm::OverlayInput::SetXInputReaderForTests(nullptr);
+    for (auto count : padReads) HOTKEY_CHECK(count == 1);
     cmm::HotkeyInputSnapshot input;
     input.foreground = true;
     input.connected.fill(true);
+    static std::array<unsigned, 256> reads{};
+    reads.fill(0);
+    auto sampled = input;
+    sampled.read_key = [](unsigned key) { ++reads[key]; return false; };
+    sampled.foreground = false;
+    registry.DispatchHotkeys(sampled);
+    HOTKEY_CHECK(reads[VK_F6] == 0);
+    sampled.foreground = true;
+    registry.DispatchHotkeys(sampled);
+    HOTKEY_CHECK(reads[VK_F6] == 1 && reads[VK_CONTROL] == 0 && reads[VK_ESCAPE] == 0);
+    sampled.foreground = false;
+    registry.DispatchHotkeys(sampled);
     auto sample = [&] { registry.DispatchHotkeys(input); };
     auto release = [&] { input.keys.fill(false); input.pads.fill(0); sample(); };
     // 初始已按住不触发；释放后重新按下仅触发一次，重复绑定去重。
@@ -161,6 +165,7 @@ int TestHotkeyListeners() {
     release(); input.keys[VK_F12] = true; sample(); HOTKEY_CHECK(events.count == 12);
     HOTKEY_CHECK(mod.RemoveHotkeyListener("copy"));
 
+    // 单次按键回调发生异常时，不得阻塞下一次按键派发。
     // A fault on one press must not block dispatch on the next press.
     int presses = 0;
     HOTKEY_CHECK(mod.ListenHotkey("recovery", "F6", [](const CrimsonHotkeyEvent*, void* user) {
@@ -189,20 +194,18 @@ int TestHotkeyListeners() {
     overlay.FinishClose();
     sample(); HOTKEY_CHECK(events.count == 0);
     release(); pressBoth(); HOTKEY_CHECK(events.count == 2);
-    // 直接向两个热键入口传入边界时间，避免依赖线程调度或系统节拍。
-    // Exercise both hotkey paths at the boundary without sleeping or sampling system ticks.
-    using namespace std::chrono_literals;
-    constexpr auto delay = 200ms;
-    HOTKEY_CHECK(cmm::MenuToggleReady(cmm::MenuToggleClock::time_point::min(), {}));
-    HOTKEY_CHECK(!cmm::MenuToggleTestAccess::Reopen(overlay, delay - 1ms) && !overlay.IsOpen());
-    HOTKEY_CHECK(cmm::MenuToggleTestAccess::Reopen(overlay, delay) && overlay.IsOpen());
-    auto& controller = cmm::OverlayRenderer::Instance().Controller();
-    HOTKEY_CHECK(cmm::ui::MenuCloseTestAccess::KeepOpen(controller, delay - 1ms));
-    HOTKEY_CHECK(!cmm::ui::MenuCloseTestAccess::KeepOpen(controller, delay));
-    overlay.Close();
-    overlay.FinishClose();
-    HOTKEY_CHECK(cmm::MenuToggleTestAccess::Reopen(overlay, delay + 1ms) && overlay.IsOpen());
-    HOTKEY_CHECK(!cmm::ui::MenuCloseTestAccess::KeepOpen(controller, delay + 1ms));
+    // 关闭后立即重开，按住产生的重复消息不应再次切换。
+    // Reopen immediately after closing. Held-key repeats must not toggle again.
+    hostInput.SetToggleBindings("F5", "Back,LeftShoulder");
+    hostInput.HandleWin32Message(nullptr, WM_KEYDOWN, VK_F5, 1);
+    HOTKEY_CHECK(hostInput.ConsumePendingAction() == cmm::OverlayAction::ToggleOpen);
+    overlay.Open();
+    hostInput.HandleWin32Message(nullptr, WM_KEYDOWN, VK_F5, (1LL << 30) | 1);
+    HOTKEY_CHECK(hostInput.ConsumePendingActions().empty());
+    hostInput.HandleWin32Message(nullptr, WM_KEYUP, VK_F5, (3LL << 30) | 1);
+    hostInput.HandleWin32Message(nullptr, WM_KEYDOWN, VK_F5, 1);
+    HOTKEY_CHECK(hostInput.ConsumePendingAction() == cmm::OverlayAction::ToggleOpen);
+    hostInput.HandleWin32Message(nullptr, WM_KEYUP, VK_F5, (3LL << 30) | 1);
     release(); pressBoth(); HOTKEY_CHECK(events.count == 2);
     overlay.Close(); overlay.FinishClose();
     sample(); HOTKEY_CHECK(events.count == 2);

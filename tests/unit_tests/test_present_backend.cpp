@@ -785,6 +785,11 @@ int TestPresentOverlaySurvivesRebind() {
     queue->AddRef();
     BACKEND_EXPECT(backend.BindD3D12(chain.Get(), queue.Get(), DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, false));
     BACKEND_EXPECT(backend.GetWidth() == 96 && backend.GetHeight() == 72);
+    backend.SimulateSubmitFailure();
+    BACKEND_EXPECT(!backend.CanSubmitOn(chain.Get()));
+    queue->AddRef();
+    BACKEND_EXPECT(backend.BindD3D12(chain.Get(), queue.Get(), DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, false));
+    BACKEND_EXPECT(!backend.IsGpuSubmitFailed() && backend.CanSubmitOn(chain.Get()));
     frame = backend.RenderAndSubmit(TestPresentTarget(chain.Get(), queue.Get()), self, paintWhite);
     BACKEND_EXPECT(frame.submitted && !frame.swapChainChanged);
     BACKEND_EXPECT(BackBufferFilled(device.Get(), queue.Get(), chain.Get(), 255, 255, 255));

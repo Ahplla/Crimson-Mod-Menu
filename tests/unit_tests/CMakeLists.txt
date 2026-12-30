@@ -28,6 +28,8 @@ add_executable(cmm_unit_tests
     test_game_session.cpp
     test_restart_required.cpp
     test_discard_changes.cpp
+    test_ini_bridge.cpp
+    ${CMM_INI_BRIDGE_SOURCES}
     test_host_persistence.cpp
     test_managed_services.cpp
     test_api_c.c

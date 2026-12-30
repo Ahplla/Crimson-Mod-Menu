@@ -207,6 +207,7 @@ struct DcompBackend::Impl {
     std::array<bool, DXGI_MAX_SWAP_CHAIN_BUFFERS> bufferNeedsFullRedraw{};
     bool surfaceHasContent = false;
     bool clearAfterResize = false;
+    bool pendingVisualCommit = false;
 
     // 释放全部 DComp 与 gfx 图形对象。
     // Release all DComp and gfx graphics objects.
@@ -250,6 +251,7 @@ struct DcompBackend::Impl {
         ReleaseOverlayCom(d3d11Device.ReleaseAndGetAddressOf());
         surfaceHasContent = false;
         clearAfterResize = false;
+        pendingVisualCommit = false;
     }
 
     // 销毁透明宿主窗口并注销本实例创建的窗口类；销毁或注销失败时保留句柄与类所有权，便于之后重试。
@@ -427,9 +429,10 @@ struct DcompBackend::Impl {
                 if (FAILED(chain3->SetColorSpace1(compositionColorSpace.value))) result = E_FAIL;
             }
         }
-        if (SUCCEEDED(result)) result = compositionVisual->SetContent(chain.Get());
-        if (SUCCEEDED(result)) result = compositionDevice->Commit();
         if (FAILED(result)) return false;
+        // 延迟到首帧 Present 之后再切换视觉内容并 Commit，避免向 DWM 提交尚未绘制的空交换链引起闪烁
+        // Defer switching visual content and committing until after the first Present so an unpresented blank swap chain never flickers in DWM
+        pendingVisualCommit = true;
         // 重建交换链前释放旧 RTV，并为新交换链的每个后台缓冲各缓存一个 RTV。
         // Release the previous RTVs before replacing the swap chain, then cache one RTV per back buffer of the new chain.
         if (d3d11Context) {
@@ -654,6 +657,18 @@ struct DcompBackend::Impl {
         if (FAILED(presented)) {
             ReleaseDeviceOnly();
             return false;
+        }
+        if (pendingVisualCommit) {
+            // 新交换链完成首帧 Present 后再原子替换视觉内容并提交，消除调整尺寸/最大化/恢复时的整帧闪白或消失
+            // Atomically swap visual content and commit only after the new swap chain's first Present, eliminating blank-frame flicker on resize, maximize and restore
+            if (!compositionVisual || !compositionDevice ||
+                FAILED(compositionVisual->SetContent(compositionSwapChain.Get())) ||
+                FAILED(compositionDevice->Commit())) {
+                damage.Invalidate();
+                clearAfterResize = true;
+                return false;
+            }
+            pendingVisualCommit = false;
         }
         damage.PresentedBuffer(bufferIndex, batch);
         // 本缓冲已成功呈现，记录它已经被写过内容（局部提交只在已写过的缓冲上进行）

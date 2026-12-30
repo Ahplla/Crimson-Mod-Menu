@@ -3,6 +3,7 @@
 #include "test_api_access.h"
 #include "crimson_mod_menu_api.h"
 #include "core/cmm_diagnostics.h"
+#include "overlay/hook/cmm_frame_stats.h"
 #include "core/cmm_environment.h"
 #include "mod_discovery/cmm_charts.h"
 #include "mod_discovery/cmm_mod_persistence.h"
@@ -78,9 +79,31 @@ int TestDiagnosticsFrameWindow() {
     // Non-finite and out-of-range values never enter the window
     diag.Tick(11u, std::nanf(""));
     diag.Tick(12u, -0.5f);
-    diag.Tick(13u, 5.0f);
+    // 两条链一起停顿后首帧维持配对；只剩应用链时仍可回退，原生链恢复即重新接管。
+    // Preserve a pair on the first frame after a shared pause, fall back on sustained app-only frames, then recover.
+    hook::NativePresentActivity activity;
+    DIAG_CHECK(!activity.App(10));
+    activity.Native(100);
+    DIAG_CHECK(activity.App(7663));
+    activity.Native(7700);
+    DIAG_CHECK(activity.App(8200) && activity.App(13200) && !activity.App(13201));
+    activity.Native(13202);
+    DIAG_CHECK(activity.App(13203));
+    activity = {};
+    DIAG_CHECK(!activity.App(13204));
+    hook::FrameStats stats;
+    hook::FrameStats::Snapshot accepted;
+    DIAG_CHECK(stats.Record(1, 2, 2, false, 100, 1000));
+    DIAG_CHECK(!stats.Record(1, 2, 2, true, 200, 1000));
+    DIAG_CHECK(!stats.Record(1, 3, 2, false, 300, 1000));
+    DIAG_CHECK(stats.Record(1, 2, 2, false, 5100, 1000, &accepted));
+    DIAG_CHECK(accepted.index == 2 && accepted.seconds == 0 && accepted.rawSeconds == 5.0f);
+    DIAG_CHECK(!stats.Record(1, 2, 2, false, 5000, 1000));
+    DIAG_CHECK(stats.Record(4, 2, 2, false, 5200, 1000) && stats.Read().rawSeconds == 0);
+    diag.Tick(13u, accepted.rawSeconds);
     diag.SnapshotFrame(&frame);
     DIAG_CHECK(frame.frames == 10);
+    DIAG_CHECK(frame.overlong_frames == 1 && frame.overlong_worst_ms == 5000.0);
     return 0;
 }
 

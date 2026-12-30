@@ -36,6 +36,7 @@ bool ReadBytes(std::uintptr_t address, void* out, std::size_t bytes) {
 bool ReadPointer(std::uintptr_t address, std::uintptr_t& value) {
     return ReadBytes(address, &value, sizeof(value));
 }
+// 与回调隔离函数相同，省略 noexcept 以便 Wine 通过标准 SEH 处理器分发故障。
 // As with callback guards, omit noexcept so Wine can dispatch faults through the standard SEH handler.
 bool FindLoadedMenuContract(const std::uint8_t* image, std::size_t size, GameMenuContract& out) {
     __try { return FindGameMenuContract(image, size, out); }

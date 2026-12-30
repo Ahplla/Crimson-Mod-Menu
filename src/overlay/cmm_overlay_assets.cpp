@@ -1629,37 +1629,28 @@ HCURSOR OverlayAssets::GetSystemMenuCursor(HMODULE module) {
         return nullptr;
     }
 
-    BITMAPV5HEADER bi{};
-    bi.bV5Size = sizeof(BITMAPV5HEADER);
-    bi.bV5Width = static_cast<LONG>(pixels->width);
-    bi.bV5Height = -static_cast<LONG>(pixels->height);
-    bi.bV5Planes = 1;
-    bi.bV5BitCount = 32;
-    bi.bV5Compression = BI_BITFIELDS;
-    bi.bV5RedMask = 0x00FF0000u;
-    bi.bV5GreenMask = 0x0000FF00u;
-    bi.bV5BlueMask = 0x000000FFu;
-    bi.bV5AlphaMask = 0xFF000000u;
-
-    void* bits = nullptr;
-    HDC hdc = GetDC(nullptr);
-    HBITMAP colorBmp = CreateDIBSection(hdc, reinterpret_cast<BITMAPINFO*>(&bi), DIB_RGB_COLORS, &bits, nullptr, 0);
-    ReleaseDC(nullptr, hdc);
-    if (!colorBmp || !bits) {
-        if (colorBmp) DeleteObject(colorBmp);
-        return nullptr;
+    // 用原始光标像素构造 RT_CURSOR 资源，保留左上角热点和透明通道。
+    // Encode the original pixels as RT_CURSOR with the same top-left hotspot and alpha.
+    if (pixels->width > 4096 || pixels->height > 4096) return nullptr;
+    const std::size_t stride = pixels->width * 4u;
+    const std::size_t maskStride = ((pixels->width + 31u) / 32u) * 4u;
+    BITMAPINFOHEADER header{};
+    header.biSize = sizeof(header);
+    header.biWidth = static_cast<LONG>(pixels->width);
+    header.biHeight = static_cast<LONG>(pixels->height * 2u);
+    header.biPlanes = 1;
+    header.biBitCount = 32;
+    header.biCompression = BI_RGB;
+    constexpr std::size_t hotspotBytes = 2 * sizeof(WORD);
+    std::vector<BYTE> resource(hotspotBytes + sizeof(header) + (stride + maskStride) * pixels->height);
+    std::memcpy(resource.data() + hotspotBytes, &header, sizeof(header));
+    BYTE* rows = resource.data() + hotspotBytes + sizeof(header);
+    for (std::size_t y = 0; y < pixels->height; ++y) {
+        std::memcpy(rows + y * stride, pixels->bgra.data() + (pixels->height - 1 - y) * stride, stride);
     }
-    std::memcpy(bits, pixels->bgra.data(), static_cast<std::size_t>(pixels->width) * pixels->height * 4u);
-    HBITMAP maskBmp = CreateBitmap(static_cast<int>(pixels->width), static_cast<int>(pixels->height), 1, 1, nullptr);
-    ICONINFO ii{};
-    ii.fIcon = FALSE;
-    ii.xHotspot = 0;
-    ii.yHotspot = 0;
-    ii.hbmMask = maskBmp;
-    ii.hbmColor = colorBmp;
-    cachedCursor = CreateIconIndirect(&ii);
-    DeleteObject(colorBmp);
-    if (maskBmp) DeleteObject(maskBmp);
+    cachedCursor = reinterpret_cast<HCURSOR>(CreateIconFromResourceEx(
+        resource.data(), static_cast<DWORD>(resource.size()), FALSE, 0x00030000,
+        static_cast<int>(pixels->width), static_cast<int>(pixels->height), LR_DEFAULTCOLOR));
     return cachedCursor;
 }
 

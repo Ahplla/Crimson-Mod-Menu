@@ -50,6 +50,12 @@ public:
     // 检测游戏当前语言：读取 user_engine_option_save.xml 的 _textLanguage，缺失时回退 Windows 系统区域
     // Detect the game's active language: read _textLanguage from user_engine_option_save.xml, falling back to Windows locale
     static std::string DetectGameLanguageCode();
+    // 从游戏 user_engine_option_save.xml 中解析 _uiMinFontSize（默认 15，有效范围 15–24）
+    // Parse _uiMinFontSize from the game's user_engine_option_save.xml (default 15, valid range 15-24)
+    static int ParseGameUiMinFontSizeFromOptionXml(std::string_view xmlText);
+    // 检测游戏当前“最小字体大小”设置：读取 user_engine_option_save.xml 的 _uiMinFontSize，缺失时返回默认值 15
+    // Detect the game's active minimum font size setting from user_engine_option_save.xml, falling back to 15
+    static int DetectGameUiMinFontSize();
     // 重新检测游戏语言并在变化时同步到 m_game_lang；返回当前生效语言是否发生变化
     // Re-detect the game language and sync m_game_lang on change; returns true if the active language changed
     bool RefreshDetectedGameLanguage();

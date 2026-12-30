@@ -250,6 +250,8 @@ Api MakeTable() {
         api.end_scroll_area = Stub(api.end_scroll_area);
     if constexpr (requires { api.update_image; })
         api.update_image = Stub(api.update_image);
+    if constexpr (requires { api.get_font_size_info; })
+        api.get_font_size_info = Stub(api.get_font_size_info);
     return api;
 }
 #if defined(_MSC_VER)

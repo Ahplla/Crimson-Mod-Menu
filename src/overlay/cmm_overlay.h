@@ -5,7 +5,6 @@
 #include <cstdint>
 #include <mutex>
 #include "cmm_dcomp_backend.h"
-#include "cmm_menu_toggle.h"
 #include "ui/cmm_ui_widgets.h"
 
 // 本文件：cmm::Overlay 叠加层宿主类声明 —— 安装 DXGI Present 钩子、驱动后台输入维护线程并管理菜单开关状态
@@ -45,8 +44,8 @@ public:
     // 模组从任意线程请求显示页面，实际打开在下一次 Present 上完成。
     // Mods may request a page from any thread; opening occurs on the next Present.
     void RequestOpen() noexcept { m_openRequested.store(true, std::memory_order_release); }
-    // 开始关闭菜单（播放淡出动画，同时立即释放游戏输入）
-    // Begin closing the menu (plays fade-out animation while releasing game input immediately)
+    // 开始关闭菜单，淡出结束后恢复游戏输入
+    // Begin closing the menu and restore game input after the fade
     void Close();
     // 淡出动画结束，彻底停止菜单渲染
     // Fade-out animation finished; stop rendering the menu
@@ -118,11 +117,6 @@ private:
     // 常驻打开请求被丢弃是否已经记录，避免未消费的请求每帧刷屏
     // Whether a persistently dropped open request was already logged, so an unconsumed request cannot spam
     bool               m_requestDroppedLogged = false;
-#ifdef CMM_UNIT_TESTS
-    friend struct MenuToggleTestAccess;
-#endif
-    bool TryOpenFromHotkey(MenuToggleClock::time_point now);
-    MenuToggleClock::time_point m_lastClose = MenuToggleClock::time_point::min();
     ui::HoldGesture    m_radialOpenHold{};
     bool               m_radialHoldPending = false;
     ULONGLONG          m_radialPromptAppearTick = 0;

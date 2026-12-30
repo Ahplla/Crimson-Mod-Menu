@@ -1,5 +1,13 @@
 # External INI workflow
 
+## Files discovered by Crimson Mod Menu
+
+When you edit a discovered INI file, Save reads the file again and applies only the keys you changed or reset. Edits made elsewhere to other keys stay in the file. If another program changed the same key to a different value, Save keeps your edit pending and reports failure. Review the external value before choosing Discard and making the change again.
+
+Discard reloads the file and clears pending edits only after a successful read. If the file is missing or unreadable, restore access and retry. Saving a pending change will not recreate a missing file.
+
+## Files managed by a registered mod
+
 A mod that owns its INI file should maintain a complete working configuration and a separate snapshot of the last successful disk write. Menu edits update working state; Save merges supplied entries into working state and submits a complete owned copy to a background worker; Discard restores the affected working values from the saved snapshot.
 
 For example, when an INI contains General Level equals 70 and Display Level equals 100, editing only General Level to 80 and saving exports General entries while the worker still writes both 80 and 100 alongside any unknown INI keys. A global reset changes both tabs even if Display was never opened, and Discard before saving restores both saved values.

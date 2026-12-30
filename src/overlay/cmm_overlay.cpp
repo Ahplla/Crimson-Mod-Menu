@@ -3,6 +3,7 @@
 #include "cmm_overlay.h"
 
 #include <algorithm>
+#include <chrono>
 #include <utility>
 #include "cmm_font_loader.h"
 #include "cmm_key_icons.h"
@@ -57,7 +58,6 @@ void Overlay::Open() {
 // Begin closing the menu: isolate input throughout the fade, then let the closing-key guard consume the remaining Esc cycle.
 void Overlay::Close() {
     const bool wasOpen = m_isOpen.exchange(false, std::memory_order_acq_rel);
-    m_lastClose = MenuToggleClock::now();
     if (wasOpen) {
         m_isClosing.store(true, std::memory_order_release);
         OverlayRenderer::Instance().NotifyClosing();
@@ -71,14 +71,6 @@ void Overlay::FinishClose() {
     m_isClosing.store(false, std::memory_order_release);
     OverlayInput::Instance().SetMenuOpen(IsOpen() || IsRadialVisible() || ModRegistry::Instance().GetActiveDialog() != nullptr || OverlayRenderer::Instance().Controller().HasDialogVisual());
     LogInfo("Present Mod Menu closed");
-}
-
-// 关闭后忽略残余开关热键，避免立即重新打开。
-// Ignore residual hotkey actions just after closing.
-bool Overlay::TryOpenFromHotkey(MenuToggleClock::time_point now) {
-    if (!MenuToggleReady(m_lastClose, now)) return false;
-    Open();
-    return true;
 }
 
 bool Overlay::IsRadialVisible() const {
@@ -157,6 +149,9 @@ void Overlay::WorkerLoop() {
     OverlayAssets::Instance().PrewarmWebpResources(m_selfModule);
     (void)GetEnvironmentSnapshot();
     InitializeGameSession();
+    // 启动时检测游戏“最小字体大小”设置（_uiMinFontSize），同步到配置快照。
+    // Detect the game's minimum font size setting (_uiMinFontSize) at startup and sync it to the config snapshot.
+    HostConfigStore::Instance().UpdateGameUiMinFontSize(I18nManager::DetectGameUiMinFontSize());
     HANDLE dirWatch = INVALID_HANDLE_VALUE;
     const std::wstring optDir = I18nManager::ResolveGameOptionDirectory();
     if (!optDir.empty()) {
@@ -225,6 +220,9 @@ void Overlay::WorkerLoop() {
                 LogInfo("I18nManager: detected in-game language changed -> %s",
                         I18nManager::Instance().GetActiveLanguage().c_str());
             }
+            // 游戏内修改“最小字体大小”设置后热同步。
+            // Hot-sync when the in-game minimum font size setting changes.
+            HostConfigStore::Instance().UpdateGameUiMinFontSize(I18nManager::DetectGameUiMinFontSize());
             if (!FindNextChangeNotification(dirWatch)) {
                 FindCloseChangeNotification(dirWatch);
                 dirWatch = INVALID_HANDLE_VALUE;
@@ -289,16 +287,17 @@ bool Overlay::Start(HMODULE selfModule) {
     // Per-frame prepare callback: attaches input, consumes pending actions, returns true when the menu should be drawn this frame
     hook::PresentFramePrepareCallback prepareCb = [this](HWND gameHwnd) -> bool {
         if (m_stopping.load(std::memory_order_acquire)) return false;
+        using Clock = std::chrono::steady_clock;
+        const bool profile = Diagnostics::Instance().Enabled();
+        const auto stamp = [profile] { return profile ? Clock::now() : Clock::time_point{}; };
+        const auto start = stamp();
         m_prepareCalls.fetch_add(1, std::memory_order_relaxed);
-        // 性能诊断采样：关闭时只读一次原子量，不做任何统计
-        // Performance diagnostics sampling: a disabled run performs one atomic read and no sampling
-        if (Diagnostics::Instance().Enabled()) {
-            std::uint64_t frameIndex = 0;
-            float frameSeconds = 0.0f;
-            if (!UsesComposition()) {
-                hook::DxgiPresentHookEngine::Instance().GetFrameStats(&frameIndex, nullptr, nullptr, &frameSeconds);
-            }
-            Diagnostics::Instance().Tick(frameIndex, frameSeconds);
+        // 独立合成没有游戏呈现采样时仅推进诊断周期。
+        // Advance diagnostics without inventing game samples when composition has no Present data.
+        if (UsesComposition() && Diagnostics::Instance().Enabled()) {
+            std::uint64_t index = 0;
+            hook::DxgiPresentHookEngine::Instance().GetFrameStats(&index, nullptr, nullptr, nullptr);
+            if (!index) Diagnostics::Instance().Tick(0, 0.0f);
         }
         if (gameHwnd && IsWindow(gameHwnd)) {
             m_gameWindow.store(gameHwnd, std::memory_order_release);
@@ -332,8 +331,11 @@ bool Overlay::Start(HMODULE selfModule) {
             m_requestDroppedLogged = true;
             logDroppedOpen("request");
         }
+        const auto attached = stamp();
         PrepareDialogs();
+        const auto dialogs = stamp();
         OverlayInput::Instance().UpdateFrame();
+        const auto input = stamp();
         // 诊断页占用曲线：每秒一次，页面不可见时回调自行跳过，不进入采样。
         // Diagnostics usage curves: once per second; the sink itself skips sampling while its page is hidden.
         Diagnostics::Instance().TickUsage();
@@ -359,7 +361,10 @@ bool Overlay::Start(HMODULE selfModule) {
                 }
                 if (readyToOpen) {
                     for (OverlayAction a : acts) {
-                        if (a == OverlayAction::ToggleOpen && TryOpenFromHotkey(MenuToggleClock::now())) break;
+                        if (a == OverlayAction::ToggleOpen) {
+                            Open();
+                            break;
+                        }
                         // 轮盘只在完整菜单关闭、游戏窗口在前台时由触发键长按打开（前台已在输入采样中检查）。
                         // The radial opens from holding its trigger only while the full menu is closed and the game is foreground (checked during input sampling).
                         if (a == OverlayAction::RadialTrigger) {
@@ -414,6 +419,22 @@ bool Overlay::Start(HMODULE selfModule) {
         nativeHudOnlyFrame = compactHud && !menuWork && !commandLayers;
         nativeOnlyFrame = !menuWork && !compactHud && !UsesComposition() &&
                           !commandLayers && registry.HasPresentLayers();
+        // 只记录同一慢帧的分段耗时，两个后端共用限频策略。
+        // Attribute each slow frame to its own phases with the same rate limit on both backends.
+        if (profile) {
+            const auto end = Clock::now();
+            static thread_local Clock::time_point lastReport{};
+            if (end - start >= std::chrono::milliseconds(8) &&
+                (lastReport == Clock::time_point{} || end - lastReport >= std::chrono::seconds(10))) {
+                lastReport = end;
+                using Ms = std::chrono::duration<double, std::milli>;
+                LogInfo("diag_prepare_slow total_ms=%.3f window_ms=%.3f dialogs_ms=%.3f input_ms=%.3f "
+                        "work_ms=%.3f foreground=%d menu_open=%d composition=%d",
+                        Ms(end - start).count(), Ms(attached - start).count(), Ms(dialogs - attached).count(),
+                        Ms(input - dialogs).count(), Ms(end - input).count(), GetForegroundWindow() == gameHwnd,
+                        IsOpen(), UsesComposition());
+            }
+        }
         return menuWork || compactHud || nativeOnlyFrame || commandLayers;
     };
 

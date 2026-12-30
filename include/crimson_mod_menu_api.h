@@ -2402,6 +2402,21 @@ typedef struct CrimsonOutputColorInfo {
                                 // DXGI_COLOR_SPACE_TYPE; 0xFFFFFFFF (unknown) while the present backend is unbound
 } CrimsonOutputColorInfo;
 
+// 字体大小信息：反映宿主当前生效的最小字体大小与游戏“最小字体大小”设置。
+// Font size info: reflects the host's active minimum font size and the game's minimum font size setting.
+// 由 get_font_size_info 填充；调用方先把 struct_size 填为 sizeof(CrimsonFontSizeInfo)。
+// Filled by get_font_size_info; the caller sets struct_size to sizeof(CrimsonFontSizeInfo) first.
+typedef struct CrimsonFontSizeInfo {
+    uint32_t struct_size;           // 调用方填入 sizeof(CrimsonFontSizeInfo)
+                                    // The caller fills in sizeof(CrimsonFontSizeInfo)
+    int32_t  min_font_size;         // 当前生效的最小字体大小（px，默认 15，范围 15–24）；所有字号按 max(原字号, min_font_size) 调整
+                                    // Active minimum font size in px (default 15, range 15-24); font sizes adjust via max(base_size, min_font_size)
+    int32_t  follow_game_font_size; // 非 0 表示当前跟随游戏设置，0 表示使用手动最小字体大小
+                                    // Nonzero when following the game setting, 0 when using a manual minimum font size
+    int32_t  game_min_font_size;    // 从游戏设置读取的 _uiMinFontSize（默认 15，范围 15–24）
+                                    // The _uiMinFontSize read from game settings (default 15, range 15-24)
+} CrimsonFontSizeInfo;
+
 // 嵌入式控件绘制选项标志（用于 draw_control）
 // Embedded control draw option flags (for draw_control)
 typedef enum CrimsonControlDrawFlags {
@@ -2924,6 +2939,9 @@ typedef struct CrimsonModMenuApiV1 {
     // Update a registered resident image's pixels in place (width and height must match create_image; returns 1 on success, 0 on failure).
     int (*update_image)(uint64_t image_id, const uint8_t* pixels, uint32_t width, uint32_t height,
                         uint32_t stride, uint32_t byte_count);
+    // 查询当前生效的最小字体大小与游戏最小字体大小设置（调用方须先填写 struct_size；返回 1 表示已填充，0 表示参数无效）。
+    // Query the active minimum font size and game minimum font size setting (caller must set struct_size first; returns 1 on success, 0 on invalid arguments).
+    int (*get_font_size_info)(CrimsonFontSizeInfo* out_info);
 } CrimsonModMenuApiV1;
 #undef CRIMSON_RETIRED_DRAW
 

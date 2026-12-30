@@ -15,9 +15,7 @@
 #include "../../core/cmm_config.h"
 #include "../../core/cmm_log.h"
 #include "../../core/cmm_browser_launcher.h"
-#ifndef CMM_UNIT_TESTS
 #include "../../integrations/ini_bridge/runtime.h"
-#endif
 #include "crimson_mod_menu.hpp"
 #include "../../mod_discovery/cmm_numeric_step.h"
 #include "audio/cmm_ui_audio.h"
@@ -298,7 +296,6 @@ void UiController::NotifyOpened() {
     m_model.resetHold = {};
     m_model.holdScope.clear();
     m_model.tooltip.Hide();
-    m_lastOpen = MenuToggleClock::now();
     m_model.openAnimStartTick = GetTickCount64();
     // 关闭淡出途中重新打开时保持当前进度继续淡入，避免亮度跳变
     // When reopened mid fade-out keep the current progress so brightness never jumps
@@ -1077,12 +1074,6 @@ void UiController::JumpToSearchResult(std::size_t resultIndex) {
     m_model.search.editing = false;
     m_model.search.query.clear();
     CancelTextEdit();
-}
-
-// 打开后忽略残余开关热键，其余关闭请求仍走原来的确认流程。
-// Keep the menu open on a residual toggle and preserve the normal close prompt otherwise.
-bool UiController::HandleCloseHotkey(MenuToggleClock::time_point now) {
-    return !MenuToggleReady(m_lastOpen, now) || RequestCloseMenu();
 }
 
 // 统一处理关闭菜单请求（详情页存在未保存修改且未开启自动保存时弹出询问弹窗）；返回 false 表示立即关闭菜单
@@ -4332,7 +4323,7 @@ bool UiController::ProcessInputsCore(const ViewportMetrics& vp, const std::vecto
                     default: break;
                 }
                 if (ev.action != CRIMSON_NAV_NONE) {
-                    customTab->callbacks.on_input(customTab->page_id.c_str(), &ev, customTab->user_data);
+                    customTab->Input(ev);
                 }
             }
             if (mouse.valid) {
@@ -4341,17 +4332,17 @@ bool UiController::ProcessInputsCore(const ViewportMetrics& vp, const std::vecto
                 ev.mouse_y = mouse.y;
                 if (mouse.moved) {
                     ev.kind = CRIMSON_INPUT_MOUSE_MOVE;
-                    customTab->callbacks.on_input(customTab->page_id.c_str(), &ev, customTab->user_data);
+                    customTab->Input(ev);
                 }
                 if (mouse.leftClicked) {
                     ev.kind = CRIMSON_INPUT_MOUSE_DOWN;
                     ev.mouse_button = 1;
-                    customTab->callbacks.on_input(customTab->page_id.c_str(), &ev, customTab->user_data);
+                    customTab->Input(ev);
                 }
                 if (std::fabs(mouse.wheelDelta) > 0.01f) {
                     ev.kind = CRIMSON_INPUT_MOUSE_WHEEL;
                     ev.wheel_delta = mouse.wheelDelta;
-                    customTab->callbacks.on_input(customTab->page_id.c_str(), &ev, customTab->user_data);
+                    customTab->Input(ev);
                 }
             }
         }
@@ -4377,7 +4368,7 @@ bool UiController::ProcessInputsCore(const ViewportMetrics& vp, const std::vecto
         if (DispatchFocusedCustomRowAction(act)) continue;
         switch (act) {
             case OverlayAction::ToggleOpen:
-                return HandleCloseHotkey(MenuToggleClock::now());
+                return RequestCloseMenu();
 
             case OverlayAction::BackOrClose:
                 if (!m_model.search.query.empty()) {
@@ -4399,9 +4390,7 @@ bool UiController::ProcessInputsCore(const ViewportMetrics& vp, const std::vecto
 
             case OverlayAction::ToggleIniPlainText:
                 if (m_model.inDetail && m_model.activeModId.rfind("ini_", 0) == 0) {
-#ifndef CMM_UNIT_TESTS
                     cmm::ini_bridge::TogglePlainTextMode(m_model.activeModId);
-#endif
                     return true;
                 }
                 break;
@@ -4551,9 +4540,7 @@ bool UiController::ProcessInputsCore(const ViewportMetrics& vp, const std::vecto
                 if (kg.action == OverlayAction::OpenModHomepage) { OpenCurrentModHomepage(langCode); return true; }
                 if (kg.action == OverlayAction::ToggleIniPlainText) {
                     if (m_model.inDetail && m_model.activeModId.rfind("ini_", 0) == 0) {
-#ifndef CMM_UNIT_TESTS
                         cmm::ini_bridge::TogglePlainTextMode(m_model.activeModId);
-#endif
                         return true;
                     }
                     return false;
@@ -4927,9 +4914,25 @@ bool UiController::RenderFrame(gfx::Surface* dc, float screenWidth, float screen
         ? std::clamp(static_cast<float>(nowTick - m_model.hoverAnimStartTick) / 150.0f, 0.0f, 1.0f)
         : 1.0f;
 
-    if (m_model.animLastActiveTab != m_model.activeTabIndex) {
-        m_model.tabExitingIndex = m_model.animLastActiveTab;
+    // [GameSeq] cd_seq_ui_mainmenu_subtab_header_checked.paseq：进入模组页、返回模组菜单、切换模组或子页时
+    // activeTabIndex 可能同为 0，仍须重启页签切换动画（且新页面不存在上一页签栏的退出项）。
+    // [GameSeq] cd_seq_ui_mainmenu_subtab_header_checked.paseq: entering a mod page, returning to the mod menu,
+    // or switching mods or subpages may keep activeTabIndex == 0, so still restart the tab transition without
+    // replaying an exiting tab from the previous bar.
+    const std::string curModId = m_model.inDetail ? m_model.activeModId : std::string{};
+    const bool tabContextChanged = m_animLastInDetail != m_model.inDetail ||
+                                   m_animLastHostControlsPage != m_model.hostControlsPage ||
+                                   m_animLastModId != curModId;
+    if (tabContextChanged || m_model.animLastActiveTab != m_model.activeTabIndex) {
+        const bool sameBarSwitch = !tabContextChanged &&
+                                   m_model.animLastActiveTab != SIZE_MAX &&
+                                   m_model.animLastActiveTab != m_model.activeTabIndex;
+        m_tabHeaderAnimActive = sameBarSwitch;
+        m_model.tabExitingIndex = sameBarSwitch ? m_model.animLastActiveTab : SIZE_MAX;
         m_model.animLastActiveTab = m_model.activeTabIndex;
+        m_animLastInDetail = m_model.inDetail;
+        m_animLastHostControlsPage = m_model.hostControlsPage;
+        m_animLastModId = curModId;
         m_model.tabAnimStartTick = nowTick;
     }
     // [GameSeq] cd_seq_ui_mainmenu_subtab_header_checked.paseq：最后一帧 540 pieces=150ms；unchecked 为 180 pieces=50ms。
@@ -5058,7 +5061,7 @@ bool UiController::RenderFrame(gfx::Surface* dc, float screenWidth, float screen
     ctx.focusPulse = focusPulse;
     ctx.focusLineAlpha = focusLineAlpha;
     ctx.hoverAlpha = hoverAlpha;
-    ctx.tabInProgress = tabInProgress;
+    ctx.tabInProgress = m_tabHeaderAnimActive ? tabInProgress : 1.0f;
     ctx.tabHoverAlpha = tabHoverAlpha;
     ctx.tabLightPulse = tabLightPulse;
     ctx.keyguideHoverAlpha = keyguideHoverAlpha;
@@ -5337,7 +5340,8 @@ std::uint32_t UiController::DrawExternalTextEditor(const std::shared_ptr<Externa
     const float padding = std::max(0.0f, field->style.padding);
     field->textBounds = {bounds.left + padding, bounds.top + padding, bounds.right - padding - 14.0f, bounds.bottom - padding};
     const auto family = field->fontFamily.empty() ? FontLoader::Instance().ResolveFontFamilyForLanguage(base.langCode) : field->fontFamily;
-    const float fontSize = field->style.font_size > 0 ? field->style.font_size : 24.0f;
+    const float baseFontSize = field->style.font_size > 0 ? field->style.font_size : 24.0f;
+    const float fontSize = (std::max)(baseFontSize, static_cast<float>(GetEffectiveMinFontSize()));
     if (!field->format || field->resolvedFamily != family || field->resolvedFontSize != fontSize) {
         field->format.Reset();
         // 文本样式不再绑定字体族：字体面由语言字体栈逐字选择，族名只作为重建判据保留。
@@ -5402,13 +5406,13 @@ std::optional<RegisteredCustomPageBinding> UiController::ActiveCustomTabBinding(
 void UiController::SyncCustomTabLifecycle(const std::optional<RegisteredCustomPageBinding>& current,
                                           const std::string& modId, const std::string& tabKey) {
     const bool same = current.has_value() && m_activeCustomTabEntered &&
+                      m_activeCustomTabBinding.callbacksGate == current->callbacksGate &&
                       m_activeCustomTabModId == modId && m_activeCustomTabKey == tabKey;
     if (same) return;
 
     if (m_activeCustomTabEntered) {
         if (m_activeCustomTabBinding.callbacks.on_exit) {
-            m_activeCustomTabBinding.callbacks.on_exit(
-                m_activeCustomTabBinding.page_id.c_str(), m_activeCustomTabBinding.user_data);
+            m_activeCustomTabBinding.Exit();
         }
         m_activeCustomTabEntered = false;
         m_activeCustomTabModId.clear();
@@ -5422,8 +5426,7 @@ void UiController::SyncCustomTabLifecycle(const std::optional<RegisteredCustomPa
         m_activeCustomTabBinding = *current;
         m_activeCustomTabEntered = true;
         if (m_activeCustomTabBinding.callbacks.on_enter) {
-            m_activeCustomTabBinding.callbacks.on_enter(
-                m_activeCustomTabBinding.page_id.c_str(), m_activeCustomTabBinding.user_data);
+            m_activeCustomTabBinding.Enter();
         }
     }
 }

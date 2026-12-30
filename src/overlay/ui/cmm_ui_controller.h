@@ -2,7 +2,6 @@
 
 #include "cmm_ui_model.h"
 #include "cmm_ui_controls.h"
-#include "../cmm_menu_toggle.h"
 #include "cmm_ui_theme.h"
 #include "cmm_ui_click_effect.h"
 #include "cmm_radial_menu.h"
@@ -78,7 +77,6 @@ public:
     std::size_t GetSelectedRowIndex() const noexcept { return m_model.selectedRowIndex; }
 
 #ifdef CMM_UNIT_TESTS
-    friend struct MenuCloseTestAccess;
     friend struct RadialFavoritesTestAccess;
     friend struct NativeInputTestAccess;
     friend struct DialogExitTestAccess;
@@ -251,7 +249,6 @@ private:
     // Query unsaved changes for the active mod by its stable mod_id, avoiding snapshot numeric indices
     // that may point at a different mod after registry changes
     bool ActiveModHasUnsavedChanges() const;
-    bool HandleCloseHotkey(MenuToggleClock::time_point now);
 
     // 打开游戏设置风格文件浏览/保存模态框
     // Open the game-settings-styled file browser / save dialog modal
@@ -359,7 +356,6 @@ private:
     // Returns false when the whole menu should close.
     bool CloseCustomPageForBack();
     float m_frameSeconds = 0;
-    MenuToggleClock::time_point m_lastOpen = MenuToggleClock::time_point::min();
 
     // 以下成员位于 m_frameSeconds 之后以保持前缀布局锁不变
     // Members below follow m_frameSeconds to preserve the prefix layout lock
@@ -377,6 +373,16 @@ private:
     std::string m_activeCustomTabKey;
     RegisteredCustomPageBinding m_activeCustomTabBinding{};
     bool m_activeCustomTabEntered = false;
+    // 上一帧页签动画所属的页面上下文：用于识别模组列表与模组页面、不同模组或子页之间的切换，
+    // 避免两端都停在 activeTabIndex==0 时漏掉页签切换动画。
+    // Previous frame's page context for tab animations: detects transitions between the mod menu
+    // and mod pages, across different mods, or into child pages even when both use activeTabIndex == 0.
+    bool m_animLastInDetail = false;
+    bool m_animLastHostControlsPage = false;
+    std::string m_animLastModId;
+    // 仅在同一页签栏内切换页签时才播放页签标题选中动画；进入页面或首帧默认选中的页签直接处于选中态
+    // Play the tab-header checked animation only when switching tabs within the same bar; default-selected tabs on page entry or first frame start settled
+    bool m_tabHeaderAnimActive = false;
 
     std::optional<RegisteredCustomPageBinding> ActiveCustomTabBinding() const;
     void SyncCustomTabLifecycle(const std::optional<RegisteredCustomPageBinding>& current,
@@ -396,9 +402,9 @@ private:
     static void VerifyPrefixLayoutLock() noexcept {
         static_assert(offsetof(UiController, m_selfModule) == 560,
             "UiController prefix layout changed: keep CMM_UNIT_TESTS members at the class end and update this lock deliberately");
-        // KeyguideButton 增加 extraIcons 后 UiModel 增大，m_frameSeconds 偏移随之从 13392 移至 13584
-        // KeyguideButton gained extraIcons, growing UiModel and shifting m_frameSeconds from 13392 to 13584
-        static_assert(offsetof(UiController, m_frameSeconds) == 13584,
+        // UiTheme 增加 m_fontScale 与 RadialMenu 增加 m_fmtFontScale 后偏移从 13584 移至 13600
+        // Adding m_fontScale to UiTheme and m_fmtFontScale to RadialMenu shifted m_frameSeconds from 13584 to 13600
+        static_assert(offsetof(UiController, m_frameSeconds) == 13600,
             "UiController prefix layout changed: keep CMM_UNIT_TESTS members at the class end and update this lock deliberately");
 #ifdef CMM_UNIT_TESTS
         static_assert(offsetof(UiController, m_openHomepageForTests) > offsetof(UiController, m_frameSeconds),

@@ -114,9 +114,12 @@ public:
     void PrewarmSharedResources();
 
     bool TryReleaseGpuResourcesWithoutWait();
+    // 只在真实的尺寸变更边界同步后台缓冲，保留可复用的管线。
+    // Synchronize back buffers at the actual resize boundary and keep reusable pipelines.
+    void BeforeResize(IDXGISwapChain* swapChain);
 
-    // 释放 GPU 资源（waitForGpu=true 仅用于卸载阶段等待 GPU 空闲）
-    // Release GPU resources (waitForGpu=true only during unload, when waiting for the GPU to go idle)
+    // 释放 GPU 资源（waitForGpu=true 用于卸载及交换链替换）
+    // Release GPU resources (waitForGpu=true during unload and swap-chain replacement)
     void ReleaseGpuResources(bool waitForGpu);
 
     // 交换链身份之外是否仍可沿用当前绑定：尺寸、格式与 D3D12 设备一致时，另一条交换链可直接复用同一套后端资源
@@ -228,6 +231,7 @@ public:
     void ResetAudit() noexcept { m_audit = {}; }
     // 仅测试：让下一次录制在调用回调之前失败，用来验证“上一帧内容保底”。
     // Test only: make the next record fail before the callback runs, to verify the retained-content fallback.
+    void SimulateSubmitFailure() noexcept { m_gpuSubmitFailed.store(true, std::memory_order_release); }
     void SimulateRecordFailureOnce() noexcept { m_testRecordFailure = true; }
 #endif
 
@@ -284,6 +288,9 @@ private:
     // Wait for the D3D12 queue to go idle
     void WaitD3D12Idle();
     bool IsD3D12GpuIdle() noexcept;
+    // 创建或重建尺寸相关的 D3D12 叠加层与场景纹理及其 RTV/SRV 描述符
+    // Create or recreate size-dependent D3D12 overlay and scene textures along with their RTV/SRV descriptors
+    bool CreateD3D12OverlayTargets();
     std::size_t AvailableSlot(ID3D12CommandQueue* queue, bool& queueChanged) noexcept;
     // 按格式与窗口配置交换链色彩空间（SDR sRGB / scRGB / HDR10 PQ）
     // Configure the swap-chain color space for the format and window (SDR sRGB / scRGB / HDR10 PQ)

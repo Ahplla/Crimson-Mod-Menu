@@ -35,6 +35,8 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           cmake --build build/native --parallel 4
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & .\scripts\check-api-reference.ps1
+          & .\sdk\skills\crimson-mod-menu-integration\scripts\Validate-Integration.ps1 -SdkRoot . -Generator Ninja -NativeHostBinary build/native/bin/CrimsonModMenu.asi
           & .\build\native\bin\cmm_unit_tests.exe
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           & .\build\native\bin\cmm_bsx_tests.exe

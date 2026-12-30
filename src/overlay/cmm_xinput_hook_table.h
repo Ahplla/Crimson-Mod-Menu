@@ -138,10 +138,16 @@ public:
     static constexpr DWORD kUsers = 4;
     static constexpr ULONGLONG kRetryMilliseconds = 1000;
 
-    bool ShouldPoll(DWORD userIndex, ULONGLONG now) const noexcept {
+    bool RetryDue(DWORD userIndex, ULONGLONG now) const noexcept {
+        if (userIndex >= kUsers) return false;
+        const auto since = m_disconnectedAt[userIndex].load(std::memory_order_acquire);
+        return since && now >= since && now - since >= kRetryMilliseconds;
+    }
+
+    bool ShouldPoll(DWORD userIndex, ULONGLONG now, bool allowRetry = true) const noexcept {
         if (userIndex >= kUsers) return true;
         const ULONGLONG since = m_disconnectedAt[userIndex].load(std::memory_order_acquire);
-        return since == 0 || now - since >= kRetryMilliseconds;
+        return since == 0 || (allowRetry && now >= since && now - since >= kRetryMilliseconds);
     }
 
     void Record(DWORD userIndex, DWORD result, ULONGLONG now) noexcept {

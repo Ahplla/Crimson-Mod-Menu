@@ -153,6 +153,7 @@ On Windows x64, the current v1 table is 1104 bytes and contains api_version, str
 | draw_panel_sheet | int | float left, float top, float right, float bottom, float opacity | Draw a panel background sheet. [Pages](Pages.md) |
 | begin_scroll_area | int | float left, float top, float right, float bottom, const CrimsonScrollbarDrawOptions* options, float* out_new_offset | Begin a clipped scroll container with scrollbar and auto-scroll-into-view. [Pages](Pages.md) |
 | end_scroll_area | void | none | End the scroll container clip started by begin_scroll_area. [Pages](Pages.md) |
+| get_font_size_info | int | CrimsonFontSizeInfo* out_info | Query the active minimum font size and game minimum font size setting. [API reference](ApiReference.md#151-get_font_size_info) |
 
 Use CRIMSON_API_HAS to check an operation against the returned table size before calling it. [Versions](Versions.md) explains shorter version 1 tables and ownership.
 

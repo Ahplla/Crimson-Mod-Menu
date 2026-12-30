@@ -301,7 +301,9 @@ void IniDocument::SetValue(const std::string& section, const std::string& key, c
         }
         if (inTarget && current == section) insertAt = i + 1;
     }
-    if (inTarget) insertAt = m_lines.size();
+    if (inTarget || (!seenTarget && !section.empty())) insertAt = m_lines.size();
+    if (insertAt > 0 && m_lines[insertAt - 1].ending.empty())
+        m_lines[insertAt - 1].ending = m_defaultEnding;
     // 键不存在：追加到段末尾；段本身也不存在时先追加段标题
     // Key missing: append at the end of the section; when the section is missing too, append its header first
     if (!seenTarget && !section.empty()) {

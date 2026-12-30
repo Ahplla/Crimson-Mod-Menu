@@ -3,7 +3,9 @@
 // 文件用途：INI 桥接的显示模型、值转换与注册回调（把 ini/inimeta 转换为 Crimson Mod Menu 设置页）
 // File purpose: display model, value conversion and registration callbacks of the INI bridge (turns ini/inimeta into Crimson Mod Menu settings pages)
 
+#include <atomic>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -85,13 +87,17 @@ struct BridgeMod {
     BridgeModel model;
     // 待保存编辑：itemKey -> ini 字符串值；外部文件变化重载时盖在新内容之上
     // Pending edits: itemKey -> ini string value; laid on top of fresh content after an external reload
-    std::unordered_map<std::string, std::string> pendingEdits;
+    struct PendingEdit {
+        std::optional<std::string> original;
+        std::string value;
+    };
+    std::unordered_map<std::string, PendingEdit> pendingEdits;
     // 最后已知的文件写入时间（FILETIME 合并的 64 位）
     // Last known file write times (FILETIME merged to 64 bits)
-    unsigned long long lastWriteTime = 0;
+    std::atomic<unsigned long long> lastWriteTime{0};
     unsigned long long lastSidecarTime = 0;
     unsigned long long lastAsiTime = 0;
-    bool registered = false;
+    std::atomic<bool> registered{false};
     std::string fallbackName, version, author, url;
 };
 
@@ -138,6 +144,7 @@ int BridgeGetTabs(const char* lang, CrimsonModTabList* out, void* userData);
 int BridgeGetContent(const char* tabKey, const char* lang, CrimsonModTabContent* out, void* userData);
 int BridgeGetHomepage(const char* lang, CrimsonModHomepage* out, void* userData);
 void BridgeSettingChanged(const char* tabKey, const char* itemKey, const CrimsonSettingValue* value, void* userData);
+int BridgeDiscard(const char* const*, std::uint32_t, void* userData);
 void BridgeSaveConfig(const CrimsonModConfigEntry* entries, unsigned int count, void* userData);
 void BridgeResetDefaults(const char* tabKey, void* userData);
 

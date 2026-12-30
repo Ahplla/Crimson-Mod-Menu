@@ -1921,6 +1921,19 @@ const CrimsonModMenuApiV1 kApiV1 = {
         });
     },
     &UpdateImage,
+    [](CrimsonFontSizeInfo* out_info) -> int {
+        return cmm::api::Guarded("GetFontSizeInfo", 0, [&] {
+            if (!out_info || out_info->struct_size < sizeof(*out_info)) return 0;
+            int minSize = 15;
+            bool follow = true;
+            int gameMinSize = 15;
+            cmm::GetFontSizeSnapshot(&minSize, &follow, &gameMinSize);
+            out_info->min_font_size = minSize;
+            out_info->follow_game_font_size = follow ? 1 : 0;
+            out_info->game_min_font_size = gameMinSize;
+            return 1;
+        });
+    },
 };
 }
 

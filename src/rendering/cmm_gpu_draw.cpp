@@ -1962,7 +1962,9 @@ bool IsCacheableSubmission(const CrimsonDrawCommand* commands, std::uint32_t cou
     if (!commands || !count || count > CRIMSON_DRAW_MAX_COMMANDS) return false;
     for (std::uint32_t i = 0; i < count; ++i) {
         const auto kind = commands[i].kind;
-        if (kind == CRIMSON_DRAW_BGRA || kind == CRIMSON_DRAW_LAYER_BEGIN ||
+        // 相同图像句柄的像素可以跨帧改变，必须重新查询提供者。
+        // Pixels behind a stable image handle can change between frames. Consult the provider again.
+        if (kind == CRIMSON_DRAW_IMAGE || kind == CRIMSON_DRAW_BGRA || kind == CRIMSON_DRAW_LAYER_BEGIN ||
             kind == CRIMSON_DRAW_LAYER_END || kind == CRIMSON_DRAW_OFFSCREEN_BEGIN ||
             kind == CRIMSON_DRAW_OFFSCREEN_END || kind == CRIMSON_DRAW_MESH ||
             kind == CRIMSON_DRAW_SURFACE_REGION) {
@@ -2135,6 +2137,7 @@ bool GpuDrawBatch::AppendSubmission(const CrimsonDrawCommand* commands, std::uin
                 cached.blend == static_cast<std::uint32_t>(blend_) && cached.aliased == aliased_;
             if (contextMatches && cached.count == count && cached.hash1 == cmdH1 && cached.hash2 == cmdH2 &&
                 instances_.size() + cached.instances.size() <= MaxInstances &&
+                clipDescriptors_.size() + cached.clipDescriptors.size() <= CRIMSON_DRAW_MAX_COMMANDS &&
                 clipPathVertices_.size() + cached.clipPathVertices.size() <= MaxClipPathVertices) {
                 const std::uint32_t basePathOffset = static_cast<std::uint32_t>(clipPathVertices_.size());
                 const std::uint32_t baseClipDesc = static_cast<std::uint32_t>(clipDescriptors_.size());
@@ -2247,6 +2250,7 @@ bool GpuDrawBatch::AppendSubmission(const CrimsonDrawCommand* commands, std::uin
                         const std::uint32_t pStart = cStart == 0 ? 0u : cached.cmdPathEnd[cStart - 1];
                         const std::uint32_t pEnd = cached.cmdPathEnd[cEnd - 1];
                         if (instances_.size() + (iEnd - iStart) > MaxInstances ||
+                            clipDescriptors_.size() + (dEnd - dStart) > CRIMSON_DRAW_MAX_COMMANDS ||
                             clipPathVertices_.size() + (pEnd - pStart) > MaxClipPathVertices) {
                             return false;
                         }
@@ -5155,13 +5159,6 @@ bool GpuDraw12::EnsureSurfaceTarget(const std::string& name, unsigned slot, unsi
     if (surface >= kMaxSurfaces) return false;
     auto& target = surfaceTargets_[name];
     if (!target.texture || target.width != width || target.height != height) {
-        // 先创建新纹理、成功后才退役旧纹理：旧纹理可能仍被其他槽的在飞帧采样或其描述符引用，
-        // target = {} 式的立即释放会让那些帧读到已释放的资源。创建失败时旧纹理同样先退役、
-        // 表面按缺失处理（Record 对空纹理走降级路径）。
-        // Create the new texture first and retire the old one only afterwards: the old texture may still be
-        // sampled by other slots' in-flight frames or referenced by their descriptors, and an immediate
-        // target = {} release would let those frames read freed resources. On creation failure the old texture
-        // is retired the same way and the surface is treated as missing (Record degrades a null texture).
         D3D12_HEAP_PROPERTIES heap{};
         heap.Type = D3D12_HEAP_TYPE_DEFAULT;
         heap.CreationNodeMask = heap.VisibleNodeMask = 1;
@@ -5179,32 +5176,17 @@ bool GpuDraw12::EnsureSurfaceTarget(const std::string& name, unsigned slot, unsi
         Microsoft::WRL::ComPtr<ID3D12Resource> fresh;
         const HRESULT created = device_->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
             D3D12_RESOURCE_STATE_RENDER_TARGET, &clear, IID_PPV_ARGS(&fresh));
-        if (target.texture) {
-            // 旧纹理进入退役列表：等所有槽都在自己围栏等待后的 Record 里重写描述符（掩码清零）才释放。
-            // The old texture joins the retire list and is released only once every slot has rewritten its
-            // descriptor inside its post-fence Record (the mask clears).
-            target.retiredTextures.push_back(std::move(target.texture));
-            target.retireMask = frames_.size() >= 32 ? 0xffffffffu
-                : ((1u << static_cast<unsigned>(frames_.size())) - 1u);
-        }
         if (FAILED(created)) {
-            target.width = target.height = 0;
-            target.descriptorSlots = 0;
+            target = {};
             return false;
         }
         target.texture = std::move(fresh);
         target.width = width;
         target.height = height;
         target.state = D3D12_RESOURCE_STATE_RENDER_TARGET;
-        // 描述符位掩码清零，让每个槽重新写自己的那份。
-        // The descriptor bitmask clears so every slot rewrites its own descriptors.
-        target.descriptorSlots = 0;
     }
-    // 描述符按帧槽写入：表面纹理由所有槽共享，但每个槽有自己的描述符范围，首次使用时补写。
-    // Descriptors are written per frame slot: the surface texture is shared by all slots, but each slot owns
-    // its descriptor range and writes it on first use.
-    const std::uint32_t slotBit = 1u << slot;
-    if ((target.descriptorSlots & slotBit) == 0) {
+    auto& resource = frames_[slot].surfaceResources[surface];
+    if (resource.Get() != target.texture.Get()) {
         D3D12_SHADER_RESOURCE_VIEW_DESC view{};
         view.Format = targetFormat_;
         view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
@@ -5217,12 +5199,7 @@ bool GpuDraw12::EnsureSurfaceTarget(const std::string& name, unsigned slot, unsi
         rtv.ptr += size_t(SurfaceRtvIndex(slot, surface)) *
             size_t(device_->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV));
         device_->CreateRenderTargetView(target.texture.Get(), nullptr, rtv);
-        target.descriptorSlots |= slotBit;
-        // 本槽已切换到当前纹理：清除退役掩码里的对应位，全部槽切换完成后释放退役纹理。
-        // This slot has switched to the current texture: clear its bit in the retire mask and release the retired
-        // textures once every slot has switched.
-        if (slot < 32) target.retireMask &= ~slotBit;
-        if (!target.retireMask) target.retiredTextures.clear();
+        resource = target.texture;
     }
     return true;
 }
@@ -5240,19 +5217,6 @@ bool GpuDraw12::EnsureUiAtlas(ID3D12GraphicsCommandList* list, unsigned slot, Fr
     D3D12_RESOURCE_DESC existing{};
     if (uiAtlas_) existing = uiAtlas_->GetDesc();
     if (!uiAtlas_ || existing.DepthOrArraySize < arraySlices) {
-        if (uiAtlas_) {
-            // 旧纹理可能仍被其他槽的在飞帧采样，D3D12 不替应用保管资源生命周期，不能立即释放：先退役，
-            // 等所有槽都在重建之后各自记录过一帧再释放。各槽 Record 前调用方已经完成该槽的围栏等待，
-            // 掩码清零意味着重建前的所有 GPU 工作必然已经完成。
-            // The old texture may still be sampled by other slots' in-flight frames, and D3D12 does not keep
-            // resource lifetimes for the application, so it cannot be released immediately: retire it and
-            // release only after every slot has recorded one frame since the rebuild. The caller completes
-            // each slot's fence wait before Record, so a cleared mask proves all pre-rebuild GPU work has
-            // finished.
-            retiredUiAtlases_.push_back(std::move(uiAtlas_));
-            uiAtlasRetireMask_ = frames_.size() >= 32 ? 0xffffffffu
-                : ((1u << static_cast<unsigned>(frames_.size())) - 1u);
-        }
         D3D12_HEAP_PROPERTIES heap{};
         heap.Type = D3D12_HEAP_TYPE_DEFAULT;
         heap.CreationNodeMask = heap.VisibleNodeMask = 1;
@@ -5264,17 +5228,14 @@ bool GpuDraw12::EnsureUiAtlas(ID3D12GraphicsCommandList* list, unsigned slot, Fr
         desc.MipLevels = 1;
         desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
         desc.SampleDesc.Count = 1;
+        Microsoft::WRL::ComPtr<ID3D12Resource> fresh;
         if (FAILED(device_->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
-            D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&uiAtlas_)))) return false;
+                D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&fresh)))) return false;
+        uiAtlas_ = std::move(fresh);
         uiAtlasState_ = D3D12_RESOURCE_STATE_COPY_DEST;
-        ++uiAtlasGeneration_;
         uploadedUiRevision_ = 0;
     }
-    // 描述符按帧槽隔离：只在本槽围栏等待后的 Record 里改写自己的那份，在飞帧不会读到写了一半的描述符；
-    // 切换后清除本槽在退役掩码里的位。
-    // Descriptors are isolated per frame slot: each slot rewrites only its own inside its post-fence Record,
-    // so in-flight frames never read a half-written descriptor. Switching also clears the slot's retire bit.
-    if (frame.uiAtlasGeneration != uiAtlasGeneration_) {
+    if (frame.uiAtlasResource.Get() != uiAtlas_.Get()) {
         auto handle = descriptors_->GetCPUDescriptorHandleForHeapStart();
         handle.ptr += size_t(UiAtlasSrvIndex(slot)) * size_t(descriptorSize_);
         D3D12_SHADER_RESOURCE_VIEW_DESC view{};
@@ -5287,34 +5248,14 @@ bool GpuDraw12::EnsureUiAtlas(ID3D12GraphicsCommandList* list, unsigned slot, Fr
         view.Texture2DArray.ArraySize = uiAtlas_->GetDesc().DepthOrArraySize;
         view.Texture2DArray.PlaneSlice = 0;
         device_->CreateShaderResourceView(uiAtlas_.Get(), &view, handle);
-        frame.uiAtlasGeneration = uiAtlasGeneration_;
-        // 槽号按 32 位掩码记录；帧槽数受 Initialize 参数约束，这里防御性跳过越界槽。
-        // The slot bit lives in a 32-bit mask; the frame slot count is bounded by Initialize, and this
-        // defensively skips out-of-range slots.
-        if (slot < 32) uiAtlasRetireMask_ &= ~(1u << slot);
-        // 所有槽都切换过来了：重建前的 GPU 工作必然全部完成，退役纹理可以释放。
-        // Every slot has switched over: all pre-rebuild GPU work has necessarily completed, so the retired
-        // textures can be released.
-        if (!uiAtlasRetireMask_) retiredUiAtlases_.clear();
+        frame.uiAtlasResource = uiAtlas_;
     }
     // 空图集没有内容可传，到此为止（纹理与描述符已经就绪）。
     // An empty atlas has nothing to upload; stop here (texture and descriptor are already in place).
     if (!slices || uploadedUiRevision_ == batch.UiUploadRevision()) return true;
-    // 上传缓冲由帧槽持有。版本属于共用 GPU 纹理，另一帧槽上次上传的内容可能已经覆盖本槽曾提交的内容。
-    // Each frame slot owns its upload buffer. The revision belongs to the shared GPU texture, whose contents
-    // may have been replaced by an upload from another slot.
-    if (!frame.uiUpload || frame.uiUploadSlices < slices) {
-        frame.uiUpload.Reset();
-        if (!Buffer(device_.Get(), kUiSliceBytes * slices,
-                    frame.uiUpload.GetAddressOf())) return false;
-        frame.uiUploadSlices = slices;
-    }
-    // 上传缓冲常驻：若前序版本与本批起点一致且无全量重排，仅打包并拷贝脏矩形；否则整片重传。
-    // The upload buffer is resident: when the backend matches the batch's start revision without a full repack,
-    // pack and copy only the dirty rectangles; otherwise re-send every slice in full.
     const auto alignUp = [](size_t v, size_t a) { return (v + a - 1) & ~(a - 1); };
     size_t dirtyTotalBytes = 0;
-    bool incremental = !batch.UiFullUploadPending() &&
+    bool incremental = uploadedUiRevision_ != 0 && !batch.UiFullUploadPending() &&
                        uploadedUiRevision_ == batch.UiPrevUploadRevision() &&
                        !batch.UiDirtyRects().empty();
     if (incremental) {
@@ -5328,6 +5269,17 @@ bool GpuDraw12::EnsureUiAtlas(ID3D12GraphicsCommandList* list, unsigned slot, Fr
                               pitch * dirty.height;
         }
         if (dirtyTotalBytes == 0 || dirtyTotalBytes > kUiSliceBytes * slices) incremental = false;
+    }
+    // 按实际拷贝大小分配，整片上传后的大缓冲在小幅更新时回收。
+    // Allocate for the actual copy and reclaim large full uploads on small updates.
+    const size_t bytes = incremental ? dirtyTotalBytes : kUiSliceBytes * slices;
+    const size_t capacity = alignUp(bytes, D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT);
+    if (frame.uiUploadBytes < capacity || frame.uiUploadBytes / 4 > capacity) {
+        Microsoft::WRL::ComPtr<ID3D12Resource> upload;
+        if (Buffer(device_.Get(), capacity, upload.GetAddressOf())) {
+            frame.uiUpload = std::move(upload);
+            frame.uiUploadBytes = capacity;
+        } else if (frame.uiUploadBytes < capacity) return false;
     }
     void* mapped = nullptr;
     const D3D12_RANGE noRead{};

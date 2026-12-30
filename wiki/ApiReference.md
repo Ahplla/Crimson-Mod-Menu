@@ -79,6 +79,7 @@ Rows follow the section order below; the # column is the slot position in the ta
 | Custom pages | 147 | draw_panel_sheet | `Mod::DrawPanelSheet`, `App::DrawPanelSheet` | Draw a panel background sheet |
 | Custom pages | 148 | begin_scroll_area | `Mod::BeginScrollArea`, `App::BeginScrollArea` | Begin a clipped scroll container with scrollbar |
 | Custom pages | 149 | end_scroll_area | `Mod::EndScrollArea`, `App::EndScrollArea` | End a clipped scroll container |
+| Appearance | 151 | get_font_size_info | `Mod::GetFontSizeInfo`, `Mod::GetMinFontSize`, `Mod::ApplyMinFontSize` | Query active minimum font size and game minimum font size |
 | Overlays and drawing | 18 | draw_text_utf8 | `Client::Text`, `Client::DrawOverlayText` | Retired stub; use submit_draw_commands |
 | Overlays and drawing | 19 | draw_text_wide | `Client::Text`, `Client::DrawOverlayText` | Retired stub; use submit_draw_commands |
 | Overlays and drawing | 22 | set_overlay_layer | `Mod::SetOverlay` on an older host | Retired stub; use set_draw_layer |
@@ -91,6 +92,7 @@ Rows follow the section order below; the # column is the slot position in the ta
 | Overlays and drawing | 133 | measure_text | `Client::MeasureText` | Measure host text layout |
 | Overlays and drawing | 134 | create_image | `Client::CreateImage`, `ResidentImage` | Register a resident image uploaded once and reused across frames |
 | Overlays and drawing | 135 | destroy_image | `ResidentImage::Release`, destructor | Release a resident image registered by create_image |
+| Overlays and drawing | 136 | get_output_color_info | Client.Api() | Read the output color space, HDR mode and paper white |
 | Overlays and drawing | 150 | update_image | `ResidentImage::Update`, `Client::UpdateImage` | Update an existing resident image's pixels in place |
 | Charts | 36 | set_item_chart | `Mod::SetItemChart`, `ItemBuilder::Chart` | Attach a chart to a LONG_TEXT row |
 | Charts | 37 | push_chart_sample | `Mod::PushChartSample`, `App::PushChartSample` | Append one sample to a chart series |
@@ -193,7 +195,7 @@ Rows follow the section order below; the # column is the slot position in the ta
 5. [Custom pages](#5-custom-pages)
    [open_custom_page](#14-open_custom_page) · [close_custom_page](#15-close_custom_page) · [get_visible_items](#16-get_visible_items) · [open_custom_page_ex](#53-open_custom_page_ex) · [open_custom_page_owned](#127-open_custom_page_owned) · [set_tab_custom_page](#138-set_tab_custom_page) · [set_mod_custom_page](#139-set_mod_custom_page) · [draw_control](#140-draw_control) · [focus_control](#141-focus_control) · [get_theme_palette](#142-get_theme_palette) · [draw_keyguide](#143-draw_keyguide) · [draw_scrollbar](#144-draw_scrollbar) · [draw_tab_bar](#145-draw_tab_bar) · [draw_section_header](#146-draw_section_header) · [draw_panel_sheet](#147-draw_panel_sheet) · [begin_scroll_area](#148-begin_scroll_area) · [end_scroll_area](#149-end_scroll_area)
 6. [Overlays and drawing](#6-overlays-and-drawing)
-   [draw_text_utf8](#18-draw_text_utf8) · [draw_text_wide](#19-draw_text_wide) · [set_overlay_layer](#22-set_overlay_layer) · [overlay_state](#31-overlay_state) · [get_overlay_backend](#120-get_overlay_backend) · [set_overlay_layer_owned](#128-set_overlay_layer_owned) · [submit_draw_commands](#129-submit_draw_commands) · [draw_editor](#130-draw_editor) · [set_draw_layer](#132-set_draw_layer) · [measure_text](#133-measure_text) · [create_image](#134-create_image) · [destroy_image](#135-destroy_image)
+   [draw_text_utf8](#18-draw_text_utf8) · [draw_text_wide](#19-draw_text_wide) · [set_overlay_layer](#22-set_overlay_layer) · [overlay_state](#31-overlay_state) · [get_overlay_backend](#120-get_overlay_backend) · [set_overlay_layer_owned](#128-set_overlay_layer_owned) · [submit_draw_commands](#129-submit_draw_commands) · [draw_editor](#130-draw_editor) · [set_draw_layer](#132-set_draw_layer) · [measure_text](#133-measure_text) · [create_image](#134-create_image) · [destroy_image](#135-destroy_image) · [get_output_color_info](#136-get_output_color_info)
 7. [Charts](#7-charts)
    [set_item_chart](#36-set_item_chart) · [push_chart_sample](#37-push_chart_sample)
 8. [Toasts](#8-toasts)
@@ -239,7 +241,7 @@ Parameters: one CrimsonModRegistration. abi_version must equal CRIMSON_MOD_SETTI
 
 Returns: 1 when the mod is registered, 0 otherwise (invalid or duplicate mod_id, wrong ABI version, wrong structure size, host refusing new registrations). This slot is inside the mandatory 200 byte prefix, so a version 1 host always provides it.
 
-Ownership: the host deep-copies every string and the structure before returning, so the registration and its strings may be local. The callback function pointers and user_data must stay valid until unregister_mod returns, because the host calls them across frames and on the render thread.
+Ownership: the host deep-copies every string and the structure before returning, so the registration and its strings may be local. Keep callback functions and user_data alive until unregistration succeeds and any callback that requested it has returned.
 
 Example (C):
 
@@ -295,9 +297,9 @@ Purpose: Ends one registration and releases everything the host holds for that m
 
 Parameters: mod_id, the string used at registration. It is not optional; a null or empty ID is rejected.
 
-Returns: 1 when a registration was removed, 0 when the ID is unknown or empty. Every version 1 host provides this slot.
+The function returns 1 after removing the registration. An empty or unknown ID, a registration that requires an owner handle, or a failed hook removal returns 0. Keep the callback context alive on failure.
 
-Ownership: the host copies the ID before returning. When the call returns, no new callback for that mod starts; queued dialog results, windows-hook callbacks and retained module references drain as described in [Safety](Safety.md#loader-callbacks--shutdown-coordination). Never unload the mod module from inside a callback, and stop worker threads that call the table before unloading.
+Successful removal closes the registration to queued callbacks and waits for callbacks on other threads. A callback that unregisters its own mod must keep its state alive until it finishes. Stop workers that use the table and finish unloading outside callbacks as described in [Safety](Safety.md#loader-callbacks--shutdown-coordination).
 
 Example (C):
 
@@ -2626,6 +2628,122 @@ static int UpdatePreview(const CrimsonModMenuApiV1* api, uint64_t image_id,
 <!-- sdk-tabs:end -->
 
 See also: [Images](Drawing-API.md#6-images), [create_image](#134-create_image), [destroy_image](#135-destroy_image).
+
+### 136. get_output_color_info
+
+Use this query to choose how to handle output colors. All three examples use the same CrimsonModMenuApiV1 table with API v1 and registration ABI v1. Connect the client or acquire the table at startup, then check the slot before calling it. An older host may omit the slot.
+
+Pass a writable CrimsonOutputColorInfo with struct_size set to sizeof(CrimsonOutputColorInfo). A null pointer or a smaller structure returns 0. A return value of 1 means the host filled the structure synchronously. The caller owns the copied values and can query again after a display or HDR change.
+
+| Field | Meaning |
+| --- | --- |
+| hdr_mode | 0 for SDR, 1 for linear scRGB with FP16, 2 for HDR10 with PQ encoding |
+| paper_white_nits | Luminance of the SDR reference white in nits |
+| color_space | DXGI_COLOR_SPACE_TYPE value, or 0xFFFFFFFF when the presentation backend has no known color space |
+
+An unknown color space is a successful query. Keep the current color policy in that case and retry on a later frame. These helpers leave the previous result intact on failure. The query requires no registration callback, persistent configuration or resource cleanup. Stop querying before disconnecting the client.
+
+<!-- sdk-tabs:start -->
+#### Latest C++ SDK (Recommended)
+
+```cpp
+#include "crimson_mod_menu.hpp"
+
+bool ReadOutput(const crimson::v1::Client& client, CrimsonOutputColorInfo& result) {
+    const auto& api = client.Api();
+    CrimsonOutputColorInfo next{};
+    next.struct_size = sizeof(next);
+    if (!CRIMSON_API_HAS(api, get_output_color_info) || !api.get_output_color_info(&next))
+        return false;
+    result = next;
+    return true;
+}
+```
+
+#### Legacy 1.1.0 C++ SDK
+
+```cpp
+#include "crimson_mod_menu.hpp"
+
+bool ReadOutput(const CrimsonModMenuApiV1* api, CrimsonOutputColorInfo& result) {
+    CrimsonOutputColorInfo next{};
+    next.struct_size = sizeof(next);
+    if (!api || !CRIMSON_API_HAS(*api, get_output_color_info) || !api->get_output_color_info(&next))
+        return false;
+    result = next;
+    return true;
+}
+```
+
+#### C API
+
+```c
+#include "crimson_mod_menu_api.h"
+
+int ReadOutput(const CrimsonModMenuApiV1* api, CrimsonOutputColorInfo* result) {
+    CrimsonOutputColorInfo next = {0};
+    next.struct_size = sizeof(next);
+    if (!result || !api || !CRIMSON_API_HAS(*api, get_output_color_info) ||
+        !api->get_output_color_info(&next)) return 0;
+    *result = next;
+    return 1;
+}
+```
+<!-- sdk-tabs:end -->
+
+### 151. get_font_size_info
+
+```c
+int (*get_font_size_info)(CrimsonFontSizeInfo* out_info);
+```
+
+C++ wrapper: crimson::Mod::GetFontSizeInfo, crimson::Mod::GetMinFontSize, crimson::Mod::ApplyMinFontSize, crimson::App::GetFontSizeInfo, crimson::App::GetMinFontSize, and crimson::App::ApplyMinFontSize.
+
+Purpose: Queries the active minimum font size in pixels and the game minimum font size setting read from the game option XML. When Follow Game Font Size is enabled, min_font_size equals game_min_font_size (range 15 through 24, default 15). When Follow Game Font Size is disabled, min_font_size reflects the manual Minimum Font Size slider (15 through 24). Crimson Mod Menu raises any UI font size smaller than min_font_size up to min_font_size while leaving larger sizes unchanged.
+
+Parameters: out_info must be non-null with out_info->struct_size initialized to sizeof(CrimsonFontSizeInfo).
+
+Returns: 1 when filled, or 0 when out_info is null, struct_size is smaller than sizeof(CrimsonFontSizeInfo), or the host lacks the slot.
+
+Ownership: fills caller-owned storage synchronously; callable from any thread.
+
+<!-- sdk-tabs:start -->
+#### Latest C++ SDK (Recommended)
+
+```cpp
+CrimsonFontSizeInfo fontSize{};
+if (app.GetFontSizeInfo(fontSize)) {
+    const float adjusted = app.ApplyMinFontSize(17.0f);
+}
+// Or read the active minimum font size directly (falls back to 15 on older hosts).
+const int minPx = app.GetMinFontSize();
+```
+
+#### Legacy 1.1.0 C++ SDK
+
+```cpp
+CrimsonFontSizeInfo fontSize{};
+fontSize.struct_size = sizeof(fontSize);
+int minPx = 15;
+if (api && CRIMSON_API_HAS(*api, get_font_size_info) && api->get_font_size_info(&fontSize)) {
+    minPx = fontSize.min_font_size;
+}
+```
+
+#### C API
+
+```c
+static float ApplyHostMinFontSize(const CrimsonModMenuApiV1* api, float base_size) {
+    CrimsonFontSizeInfo info = {0};
+    info.struct_size = sizeof(info);
+    if (api && CRIMSON_API_HAS(*api, get_font_size_info) && api->get_font_size_info(&info)) {
+        const float min_size = (float)info.min_font_size;
+        return base_size >= min_size ? base_size : min_size;
+    }
+    return base_size;
+}
+```
+<!-- sdk-tabs:end -->
 
 ## 7. Charts
 

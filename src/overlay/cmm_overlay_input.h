@@ -18,6 +18,20 @@
 // This file: declares the OverlayInput unified input controller — game-window WndProc subclassing, IAT input suppression, keyboard/mouse/gamepad and thread-safe IME input.
 
 namespace cmm {
+struct GamepadSamples;
+
+// 每次窗口绑定独立计数，成功或卸载立即取消后续重试。
+// Count retries per window attachment and cancel them on success or detach.
+struct InputInstallRetry {
+    unsigned failures = 0;
+    ULONGLONG deadline = 0;
+    bool Due(ULONGLONG now) const noexcept { return deadline && now >= deadline; }
+    void Complete(bool failed, ULONGLONG now) noexcept {
+        if (!failed) { *this = {}; return; }
+        ++failures;
+        deadline = failures <= 3 ? now + (5000ull << (failures - 1)) : 0;
+    }
+};
 
 // 键码与修饰键打包进同一个 64 位值（低 32 位键码、高 32 位修饰键），绑定更新整体原子发布。
 // Key code and modifiers pack into one 64-bit value (low 32 = code, high 32 = modifiers) published atomically.
@@ -32,24 +46,6 @@ constexpr std::uint32_t KeyBindingCode(std::uint64_t packed) noexcept {
 constexpr std::uint32_t KeyBindingMods(std::uint64_t packed) noexcept {
     return static_cast<std::uint32_t>(packed >> 32);
 }
-
-// A captured key can still be down when the picker applies the new shortcut.
-class CapturedKeyboardPress {
-public:
-    void Arm(unsigned vk) noexcept { m_key.store(vk, std::memory_order_release); }
-
-    template<class ReadKeyDown>
-    bool Blocks(unsigned vk, ReadKeyDown readKeyDown) {
-        auto captured = m_key.load(std::memory_order_acquire);
-        if (!captured) return false;
-        if (readKeyDown(captured)) return captured == vk;
-        m_key.compare_exchange_strong(captured, 0, std::memory_order_acq_rel);
-        return false;
-    }
-
-private:
-    std::atomic<unsigned> m_key{0};
-};
 
 // 输入设备类型
 // Input device type
@@ -272,7 +268,7 @@ public:
     // 测试替换真实手柄读取（nullptr 恢复），并单独驱动一次手柄轮询
     // Tests replace the physical pad read (nullptr restores it) and drive one gamepad poll on its own
     static void SetXInputReaderForTests(DWORD (WINAPI* reader)(DWORD, XINPUT_STATE*));
-    void UpdateGamepadForTests() { UpdateGamepad(); }
+    void UpdateGamepadForTests();
     // 仅在本线程的快捷键匹配中替换修饰键读取，传入 nullptr 恢复系统读取。
     // Override modifier reads for this thread's binding checks only. nullptr restores GetKeyState.
     using BindingKeyState = std::array<bool, 256>;
@@ -281,9 +277,6 @@ public:
     // Supply queued key samples on this thread only. Physical and binding test states are separate.
     using QueuedKeyState = std::array<BYTE, 256>;
     static const QueuedKeyState* SetQueuedKeyStateForTests(const QueuedKeyState* keys) noexcept;
-    void ProcessEscapeKeyStateForTests(bool down, bool enabled, bool foreground, ULONGLONG now) {
-        ProcessEscapeKeyState(down, enabled, foreground, now);
-    }
 #endif
     // 处理一条 Win32 消息；返回 true 表示已消费该消息
     // Handle one Win32 message; returns true when the message was consumed
@@ -425,7 +418,6 @@ public:
     // 每帧键盘触发键状态（UpdateFrame 读取物理键后调用；单测可直接驱动）。
     // Per-frame keyboard trigger state (called by UpdateFrame with the physical key; unit tests may drive it directly).
     void ProcessRadialKeyState(bool keyDown, bool foreground);
-    void ProcessToggleKeyState(bool keyDown, bool attached, bool foreground, ULONGLONG now);
     // 最近一帧偏移更大的摇杆方向，范围 -1..1，Y 轴向上为正。
     // Direction of the more deflected stick in the latest frame, -1..1 with Y pointing up.
     struct StickVector { float x = 0.0f; float y = 0.0f; };
@@ -436,7 +428,6 @@ public:
 private:
     OverlayInput() = default;
     ~OverlayInput() { DetachFromWindow(); }
-    void ProcessEscapeKeyState(bool down, bool enabled, bool foreground, ULONGLONG now);
 
     // WndProc 子类化回调
     // Subclassed WndProc callback
@@ -444,11 +435,10 @@ private:
     // 压入一个待处理动作（线程安全）
     // Push a pending action (thread-safe)
     void PushAction(OverlayAction action);
-    void OnToggleKeyDown();
-    void OnToggleKeyUp(WPARAM key);
+    bool HandleToggleMessage(HWND hwnd, UINT msg, WPARAM key, LPARAM flags, bool menuOpen);
     // 轮询 XInput 手柄状态并翻译为动作
     // Poll XInput gamepad state and translate it into actions
-    void UpdateGamepad();
+    void UpdateGamepad(GamepadSamples& samples);
     void ProcessGamepadState(const XINPUT_STATE& state);
     // 写入录制结果并结束按键录制
     // Store the capture result and end keybind capture
@@ -473,7 +463,7 @@ private:
 
     // 安装游戏输入屏蔽（IAT 钩子）
     // Install game-input suppression (IAT hooks)
-    void InstallGameInputSuppression();
+    void InstallGameInputSuppression(bool retryOnly = false);
     // 卸载游戏输入屏蔽
     // Remove game-input suppression
     void UninstallGameInputSuppression();
@@ -519,7 +509,6 @@ private:
     // Whether a letter is currently in an active shortcut press or guard phase (routes its keyup out of IME).
     bool HasActiveShortcutForKey(UINT vk) const noexcept;
     std::atomic<bool>            m_capturingKeybind{false};
-    CapturedKeyboardPress          m_capturedKeyboardPress;
     std::atomic<KeybindCaptureMode> m_captureMode{KeybindCaptureMode::KeyboardOnly};
     std::atomic<InputDevice>     m_activeDevice{InputDevice::KeyboardMouse};
     std::atomic<unsigned>        m_holdKeys{0};
@@ -586,26 +575,6 @@ private:
     int                          m_imeCursorPos = -1;
     bool                         m_imeActive = false;
 
-    // 上一帧的按键状态（用于边沿检测与 WndProc 冲突兜底）
-    // Previous-frame key states (used for edge detection and WndProc-conflict fallback)
-    bool                         m_prevF5Down = false;
-    bool                         m_prevEscDown = false;
-    ULONGLONG                    m_toggleRisingTick = 0;
-    ULONGLONG                    m_escRisingTick = 0;
-    bool                         m_toggleFallbackFired = false;
-    bool                         m_escFallbackFired = false;
-    // 一次按键只能由窗口消息或轮询派发一次，菜单切换时保留到松键。
-    // Keep the owner of this press across menu resets until release.
-    enum class ToggleSource { None, Window, Poll };
-    std::atomic<ToggleSource>    m_toggleSource{ToggleSource::None};
-    // 本次 ESC 按下的所有权标志：窗口消息与轮询兜底通过 CAS 原子抢占（先到先得），持有者才推送 BackOrClose，
-    // 另一方不再补发，同一次物理按下因此只会退一级；松键（轮询采样或窗口 WM_KEYUP且物理键已松开）复位。
-    // 编辑/录制分支消费 ESC 时也置位该标志，防止轮询用陈旧上升沿时刻对同一次按下补发。
-    // Ownership flag for the current ESC press: the window message and the poll fallback claim it atomically via CAS
-    // (first come, first served); only the owner pushes BackOrClose, so one physical press steps back exactly one
-    // level. Reset on release (poll sample, or WM_KEYUP while the physical key is up). The editing/capture branches
-    // also set it when they consume ESC, so the poll cannot re-fire on a stale rising tick for the same press.
-    std::atomic<bool>            m_escClaimedByWindow{false};
     bool                         m_prevToggleComboDown = false;
     // 菜单开关绑定：键盘虚拟键码 + 修饰键，打包进同一个 64 位原子值整体发布
     // Menu toggle binding: keyboard VK code + modifiers, packed into one 64-bit atomic published as a whole

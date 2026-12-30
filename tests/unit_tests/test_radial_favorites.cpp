@@ -16,7 +16,6 @@ struct RadialFavoritesTestAccess {
     static bool Input(UiController& controller, OverlayAction action) {
         return controller.ProcessInputs(ComputeViewportMetrics(1920, 1080), {action}, {}, "eng");
     }
-    static void AllowToggle(UiController& controller) { controller.m_lastOpen = MenuToggleClock::time_point::min(); }
     static bool Add(UiController& controller) { return controller.AddFocusedToRadial(); }
 };
 }
@@ -171,9 +170,6 @@ int TestRadialFavorites() {
     model.Rebuild("eng");
     RadialFavoritesTestAccess::Input(controller, OverlayAction::Activate);
     model.Rebuild("eng");
-    // 跳过打开防抖窗口，以验证选择模式下开关热键直接退回轮盘且不弹窗。
-    // Bypass the open debounce window to verify ToggleOpen returns to the wheel without prompting.
-    RadialFavoritesTestAccess::AllowToggle(controller);
     FAVORITE_CHECK(RadialFavoritesTestAccess::Input(controller, OverlayAction::ToggleOpen));
     FAVORITE_CHECK(controller.ConsumeRadialReturnRequest() && !model.savePrompt.active && changes == 1 && state.saves == 0);
     RegisteredMod current;
