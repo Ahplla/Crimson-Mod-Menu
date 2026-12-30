@@ -152,7 +152,7 @@ struct PageFixture {
         longText.desc_utf8 = "A longer description block that wraps over a few lines to exercise body text.";
         rows.push_back(longText);
         DisplayRow header = make(RowKind::ModHeader, "mod", "Crimson Mod Menu", CRIMSON_CONTROL_BUTTON);
-        header.subtitle_utf8 = "1.0.0 by maintainers";
+        header.subtitle_utf8 = scrollOffset > 0 ? "v2.2.0-rc2  |  Alice, Bob, Charlie, Dana, Eloise, Gabriel, Henri, Ivan, Jean" : "v1.0.0  |  Alice";
         rows.push_back(header);
         // 追加足够多的普通行让列表越过视口，滚动后首行被裁剪，裁剪状态因此真正生效。
         // Add enough plain rows to overflow the viewport, so scrolling clips the first row and the clip state matters.

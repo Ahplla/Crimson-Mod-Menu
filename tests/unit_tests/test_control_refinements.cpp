@@ -538,6 +538,76 @@ int TestControlRefinements() {
         std::printf("[PASS] ButtonPlateAndHoverStateRendering\n");
     }
 
+    // The whole subtitle ends at the same edge, even when only one field is present.
+    {
+        model.inDetail = false;
+        ctx.mouseX = ctx.mouseY = 0;
+        const auto credits = [&](const char* version, const char* author) {
+            registry.UnregisterMod(registration.mod_id);
+            registration.mod_version = version;
+            registration.mod_author = author;
+            if (!registry.RegisterMod(&registration)) return false;
+            model.Rebuild("eng");
+            ControlRefinementTestAccess::Layout(controller, vp);
+            if (model.rows.size() != 1 || model.rows[0].kind != RowKind::ModHeader) return false;
+            ctx.frameTick = 1000;
+            if (!draw(0, low)) return false;
+            ctx.frameTick = 5000;
+            return draw(0, high) && sameRecords(low, high);
+        };
+        CONTROL_CHECK(credits("", "Alice"));
+        const auto creditBounds = [&] {
+            const auto& row = model.rows[0];
+            float left = row.rightArrowBounds.left, right = 0;
+            for (const auto& i : low) {
+                if (i.bounds[0] < row.bounds.left + 400 || i.bounds[2] >= row.rightArrowBounds.left) continue;
+                left = std::min(left, i.bounds[0]);
+                right = std::max(right, i.bounds[2]);
+            }
+            return std::pair{left, right};
+        };
+        const auto& first = model.rows[0];
+        const float edge = first.rightArrowBounds.left - first.TitleTextInset();
+        const auto [shortLeft, shortRight] = creditBounds();
+        // Compare actual glyph bounds with the same text placed one title inset before the arrow.
+        auto* format = ctx.theme->FormatValueLeft();
+        const float start = edge - ctx.theme->MeasureTextWidth(L"Alice", format);
+        record.Begin();
+        surface.Clear({0, 0, 0, 0});
+        ctx.theme->DrawTextShadowed(ctx.dc, L"Alice", format,
+            {start, first.bounds.top, first.rightArrowBounds.left, first.bounds.bottom}, ctx.theme->Gold());
+        low = record.Instances();
+        CONTROL_CHECK(shortLeft < shortRight && creditBounds() == std::pair(shortLeft, shortRight));
+        CONTROL_CHECK(credits("2.2.0-rc2", "Alice"));
+        CONTROL_CHECK(creditBounds().first < shortLeft && std::abs(creditBounds().second - shortRight) < 2);
+        CONTROL_CHECK(credits("1.0.0", "") && std::abs(creditBounds().second - edge) < 6);
+        CONTROL_CHECK(credits("", "") && creditBounds().second == 0);
+        CONTROL_CHECK(credits("2.0.0", "dofo7777, Daebak, Ahplla, Ratrider"));
+        const auto width = ctx.theme->MeasureTextWidth(L"v2.0.0  |  dofo7777, Daebak, Ahplla, Ratrider", format);
+        std::printf("[REFINE] Credits width=%.2f inset=%.2f end=%.2f\n", width, model.rows[0].TitleTextInset(), edge);
+        CONTROL_CHECK(std::abs(creditBounds().first - (edge - width)) < 6);
+        const std::string longList(100, 'W');
+        CONTROL_CHECK(credits("2.0.0", longList.c_str()));
+        const auto [left, right] = creditBounds();
+        CONTROL_CHECK(edge - left > 450 && edge - left < 485 && std::abs(right - edge) < 6);
+        const auto truncated = low;
+        CONTROL_CHECK(credits("2.0.0", (longList + " hidden").c_str()) && sameRecords(low, truncated));
+        auto& crowded = model.rows[0];
+        crowded.mod_disabled = crowded.mod_restart_pending = true;
+        CONTROL_CHECK(draw(0, low));
+        crowded.subtitle_utf8.clear();
+        CONTROL_CHECK(draw(0, high));
+        const auto& bounds = crowded.bounds;
+        CONTROL_CHECK(sameRecords(regionInstances(low, bounds.left, bounds.top, bounds.left + 400, bounds.bottom),
+                                  regionInstances(high, bounds.left, bounds.top, bounds.left + 400, bounds.bottom)));
+        crowded.title_utf8 = longList;
+        crowded.subtitle_utf8 = longList;
+        CONTROL_CHECK(draw(0, low));
+        crowded.title_utf8 += " hidden";
+        CONTROL_CHECK(draw(0, high) && sameRecords(low, high));
+        std::printf("[PASS] RightAlignedModCredits\n");
+    }
+
     input.Reset();
     std::printf("[PASS] TestControlRefinements\n");
     return 0;
