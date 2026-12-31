@@ -16,9 +16,6 @@ namespace cmm::hook {
 // Present 每帧准备回调（菜单关闭时仍调用以轮询热键；返回 true 表示本帧需要绘制）
 // Per-frame prepare callback (still called while the menu is closed to poll hotkeys; return true when this frame should be drawn)
 using PresentFramePrepareCallback = std::function<bool(HWND gameWindow)>;
-// 菜单请求关闭通知回调
-// Callback notifying that the menu requests to close
-using PresentRequestCloseCallback = std::function<void(bool targetUnavailable)>;
 // 是否存在已启用且偏好帧生成前直绘的叠加层（无层时跳过全部预合成查询与同步）
 // Whether any enabled overlay layer prefers pre-frame-generation drawing (skips all pre-FG queries when false)
 
@@ -48,8 +45,7 @@ public:
     // Start the hook engine and install DXGI / Streamline factory hooks.
     bool Start(HMODULE selfModule,
                PresentFramePrepareCallback prepareCb,
-               PresentRenderCallback renderCb,
-               PresentRequestCloseCallback closeCb);
+               PresentRenderCallback renderCb);
     // 卸载全部钩子并释放捕获状态
     // Remove all hooks and release captured state
     bool Stop();
@@ -128,11 +124,16 @@ private:
 };
 
 #ifdef CMM_UNIT_TESTS
-// 仅供单元测试：直接驱动捕获表，无需 GPU
-// Unit tests only: drive the capture table directly, without a GPU
+// 仅供单元测试：直接驱动捕获表与离线渲染。
+// Unit tests only: exercise the capture table and offline rendering.
 namespace testing {
 void ResetCapturedSwapChains();
 void RegisterCapturedSwapChain(std::uintptr_t identity, HWND outputWindow);
+void RegisterLiveChain(IDXGISwapChain* chain, ID3D12CommandQueue* queue, HWND window);
+void FailWindowReplacement(HWND window);
+void ObserveResize(IDXGISwapChain3* chain, UINT count, IUnknown* const* queues);
+PresentTarget SelectOutput(HWND window);
+GpuBackend* SelectBackend(const PresentTarget& target);
 std::size_t CountCapturedSwapChainsForWindow(HWND outputWindow);
 void StoreResizePresentQueues(std::uintptr_t identity, bool valid, unsigned bufferCount);
 // -1 无记录，0 创建期队列，1 逐缓冲队列，2 等待有效队列

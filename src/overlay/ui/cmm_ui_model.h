@@ -263,6 +263,14 @@ struct KeyguideButton {
     std::vector<KeyguideIcon> extraIcons;
 };
 
+// [GameCSS] templatecommon.css:479-492 .keyguide-disable-icon.cpp-checked 按下时固定图标位置，换页后继续播放 0.25 秒。
+// [GameCSS] templatecommon.css:479-492 .keyguide-disable-icon.cpp-checked keeps the pressed icon position for its 0.25 s effect across page changes.
+struct KeyguidePress {
+    gfx::Rect icon{};
+    SpriteId sprite{};
+    ULONGLONG tick = 0;
+};
+
 // 字符串编码与 UTF-8 光标移动工具
 // String encoding and UTF-8 cursor-movement utilities
 std::wstring Utf8ToWide(const std::string& u8);

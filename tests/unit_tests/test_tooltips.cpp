@@ -169,7 +169,7 @@ int TestRowTooltips() {
         g_tooltipNow += advance;
         record.Begin();
         surface.Clear({0, 0, 0, 0});
-        const bool keep = controller.RenderFrame(&surface, float(kW), float(kH), "eng");
+        const bool keep = controller.RenderFrame(&surface, cmm::ui::ComputeViewportMetrics(float(kW), float(kH)), "eng");
         return record.batch.AcceptedAll() && keep;
     };
     // 帧比较：实例逐字节一致即视为同一画面。

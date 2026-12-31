@@ -1,5 +1,6 @@
 #include "rendering/cmm_gfx.h"
 #include "rendering/cmm_gpu_draw.h"
+#include "overlay/hook/cmm_dxgi_hook.h"
 
 #include <windows.h>
 #include <d3d11.h>
@@ -478,6 +479,135 @@ int RunBoth(const char* label, const GpuDrawBatch& batch, Target11& target11, Ta
     return CompareBackends(pixels11, pixels12, label);
 }
 
+// 用游戏列表绘制一次后停止绘制，代理应能在进入宿主的调整回调前直接更换后台缓冲。
+// Stop drawing after one game list. A proxy must be able to resize before reaching the host callback.
+int CheckUiBufferResize(Target12& gpu) {
+    namespace hooks = cmm::hook::testing;
+    WNDCLASSW wc{};
+    wc.hInstance = GetModuleHandleW(nullptr);
+    wc.lpfnWndProc = DefWindowProcW;
+    wc.lpszClassName = L"CmmResizeTest";
+    CMM_EXPECT_FILTER(RegisterClassW(&wc));
+    struct Window {
+        HWND hwnd;
+        ~Window() {
+            hooks::ResetCapturedSwapChains();
+            if (hwnd) DestroyWindow(hwnd);
+            UnregisterClassW(L"CmmResizeTest", GetModuleHandleW(nullptr));
+        }
+    } window{CreateWindowW(wc.lpszClassName, L"", WS_POPUP, 0, 0, 64, 64, nullptr, nullptr, wc.hInstance, nullptr)};
+    CMM_EXPECT_FILTER(window.hwnd);
+    ComPtr<IDXGIFactory4> factory;
+    CMM_EXPECT_FILTER(SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))));
+    DXGI_SWAP_CHAIN_DESC1 desc{};
+    desc.Width = desc.Height = kSize;
+    desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    desc.SampleDesc.Count = 1;
+    desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+    desc.BufferCount = 2;
+    desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+    ComPtr<IDXGISwapChain1> chain;
+    CMM_EXPECT_FILTER(SUCCEEDED(factory->CreateSwapChainForHwnd(gpu.queue.Get(), window.hwnd,
+        &desc, nullptr, nullptr, &chain)));
+    cmm::hook::PresentTarget target;
+    CMM_EXPECT_FILTER(SUCCEEDED(chain.As(&target.chain3)));
+    target.chain = chain.Get();
+    target.queue = gpu.queue;
+    target.uiList = gpu.list.Get();
+    target.SnapshotRevisionForTest();
+    cmm::hook::GpuBackend backend;
+    GpuDrawBatch batch;
+    batch.Begin(nullptr);
+    const cmm::rendering::Point triangle[]{{1, 1}, {20, 1}, {1, 20}};
+    CMM_EXPECT_FILTER(batch.FillPath(triangle, 3, kWhite, nullptr));
+    for (UINT height : {32u, 96u}) {
+        target.index = target.chain3->GetCurrentBackBufferIndex();
+        ComPtr<ID3D12Resource> color;
+        CMM_EXPECT_FILTER(SUCCEEDED(chain->GetBuffer(target.index, IID_PPV_ARGS(&color))));
+        target.uiColor = color.Get();
+        gpu.queue->AddRef();
+        CMM_EXPECT_FILTER(backend.BindD3D12(chain.Get(), gpu.queue.Get(),
+            DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, false, color.Get()));
+        CMM_EXPECT_FILTER(backend.GetHeight() == color->GetDesc().Height);
+        CMM_EXPECT_FILTER(SUCCEEDED(gpu.allocator->Reset()));
+        CMM_EXPECT_FILTER(SUCCEEDED(gpu.list->Reset(gpu.allocator.Get(), nullptr)));
+        CMM_EXPECT_FILTER(backend.SubmitForTest(target, batch));
+        CMM_EXPECT_FILTER(SUCCEEDED(gpu.list->Close()));
+        ID3D12CommandList* lists[]{gpu.list.Get()};
+        gpu.queue->ExecuteCommandLists(1, lists);
+        CMM_EXPECT_FILTER(backend.FinishUiList(gpu.list.Get(), gpu.queue.Get()));
+        CMM_EXPECT_FILTER(SUCCEEDED(gpu.queue->Signal(gpu.fence.Get(), ++gpu.fenceValue)));
+        CMM_EXPECT_FILTER(SUCCEEDED(gpu.fence->SetEventOnCompletion(gpu.fenceValue, nullptr)));
+        target.uiColor = nullptr;
+        color.Reset();
+        const UINT masks[]{1, 1};
+        IUnknown* queues[]{gpu.queue.Get(), gpu.queue.Get()};
+        const HRESULT hr = height < kSize
+            ? chain->ResizeBuffers(0, kSize, height, DXGI_FORMAT_UNKNOWN, 0)
+            : target.chain3->ResizeBuffers1(2, kSize, height, DXGI_FORMAT_UNKNOWN, 0, masks, queues);
+        if (FAILED(hr)) std::fprintf(stderr, "Resize to height %u failed: 0x%08X\n", height, unsigned(hr));
+        CMM_EXPECT_FILTER(SUCCEEDED(hr));
+        CMM_EXPECT_FILTER(SUCCEEDED(chain->GetDesc1(&desc)) && desc.Height == height);
+        CMM_EXPECT_FILTER(!backend.CanSubmitOn(chain.Get()));
+    }
+    // 零缓冲数保留现有映射。创建失败后只借用游戏颜色附件，不解引用旧交换链。
+    // Zero preserves the mapping. After failed creation borrow the game attachment without dereferencing the old chain.
+    hooks::RegisterLiveChain(chain.Get(), gpu.queue.Get(), window.hwnd);
+    const UINT masks[]{1, 1};
+    IUnknown* queues[]{gpu.queue.Get(), gpu.queue.Get()};
+    hooks::ObserveResize(target.chain3.Get(), 2, queues);
+    CMM_EXPECT_FILTER(SUCCEEDED(target.chain3->ResizeBuffers1(0, kSize, 48, DXGI_FORMAT_UNKNOWN, 0, masks, queues)));
+    hooks::ObserveResize(target.chain3.Get(), 0, queues);
+    CMM_EXPECT_FILTER(hooks::SelectOutput(window.hwnd).presentQueue.Get() == gpu.queue.Get());
+    hooks::FailWindowReplacement(window.hwnd);
+    auto output = hooks::SelectOutput(window.hwnd);
+    CMM_EXPECT_FILTER(!output.chain && !output.allowPresentLayers && output.display.BufferDesc.Height == 48);
+    ComPtr<ID3D12Resource> color;
+    CMM_EXPECT_FILTER(SUCCEEDED(chain->GetBuffer(target.chain3->GetCurrentBackBufferIndex(), IID_PPV_ARGS(&color))));
+    output.uiColor = color.Get();
+    output.uiList = gpu.list.Get();
+    hooks::RegisterCapturedSwapChain(0x1234, GetDesktopWindow());
+    CMM_EXPECT_FILTER(output.Current("auxiliary"));
+
+    // 两张列表均已录制但尚未执行时，各自的资源必须保留到各自提交。
+    // Two recorded lists awaiting execution must keep independent resources until each is submitted.
+    ComPtr<ID3D12CommandAllocator> otherAllocator;
+    ComPtr<ID3D12GraphicsCommandList> otherList;
+    CMM_EXPECT_FILTER(SUCCEEDED(gpu.device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,
+        IID_PPV_ARGS(&otherAllocator))));
+    CMM_EXPECT_FILTER(SUCCEEDED(gpu.device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT,
+        otherAllocator.Get(), nullptr, IID_PPV_ARGS(&otherList))));
+    CMM_EXPECT_FILTER(SUCCEEDED(gpu.allocator->Reset()));
+    CMM_EXPECT_FILTER(SUCCEEDED(gpu.list->Reset(gpu.allocator.Get(), nullptr)));
+    ID3D12CommandList* lists[]{gpu.list.Get(), otherList.Get()};
+    cmm::hook::GpuBackend* owners[2]{};
+    for (int i = 0; i < 2; ++i) {
+        output.uiList = static_cast<ID3D12GraphicsCommandList*>(lists[i]);
+        auto* owner = owners[i] = hooks::SelectBackend(output);
+        CMM_EXPECT_FILTER(owner && (!i || owners[0] != owner));
+        gpu.queue->AddRef();
+        CMM_EXPECT_FILTER(owner->BindD3D12(nullptr, gpu.queue.Get(), DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
+            false, color.Get(), &output.display));
+        CMM_EXPECT_FILTER(owner->SubmitForTest(output, batch));
+        CMM_EXPECT_FILTER(SUCCEEDED(output.uiList->Close()));
+        CMM_EXPECT_FILTER(!owner->TryReleaseGpuResourcesWithoutWait(false));
+        CMM_EXPECT_FILTER(owner->PrepareUiQueue(gpu.queue.Get()));
+    }
+    gpu.queue->ExecuteCommandLists(2, lists);
+    for (int i = 0; i < 2; ++i)
+        CMM_EXPECT_FILTER(owners[i]->FinishUiList(lists[i], gpu.queue.Get()));
+    CMM_EXPECT_FILTER(SUCCEEDED(gpu.queue->Signal(gpu.fence.Get(), ++gpu.fenceValue)));
+    CMM_EXPECT_FILTER(SUCCEEDED(gpu.fence->SetEventOnCompletion(gpu.fenceValue, nullptr)));
+    for (auto* owner : owners) CMM_EXPECT_FILTER(owner->TryReleaseGpuResourcesWithoutWait(false));
+    color.Reset();
+    CMM_EXPECT_FILTER(SUCCEEDED(target.chain3->ResizeBuffers1(0, kSize, 80, DXGI_FORMAT_UNKNOWN, 0, masks, queues)));
+    hooks::ObserveResize(target.chain3.Get(), 0, queues);
+    CMM_EXPECT_FILTER(!output.Current("changed"));
+    auto resumed = hooks::SelectOutput(window.hwnd);
+    CMM_EXPECT_FILTER(resumed.chain && resumed.allowPresentLayers && resumed.display.BufferDesc.Height == 80);
+    return 0;
+}
+
 } // namespace
 
 int TestLayerFilterPixels() {
@@ -491,6 +621,7 @@ int TestLayerFilterPixels() {
         std::printf("[SKIP] TestLayerFilterPixels requires a D3D12 WARP device\n");
         return 0;
     }
+    if (CheckUiBufferResize(target12)) return 1;
     {
         GpuDrawBatch first, second;
         first.Begin(nullptr);

@@ -35,9 +35,9 @@ void OverlayRenderer::Release() {
 
 // 渲染一帧并透传返回值（false 表示请求关闭菜单）
 // Render one frame and pass through the result (false requests closing the menu)
-bool OverlayRenderer::RenderFrame(gfx::Surface* dc, float screenWidth, float screenHeight,
+bool OverlayRenderer::RenderFrame(gfx::Surface* dc, const ui::ViewportMetrics& vp,
                                   const std::string& currentLanguage) {
-    return m_controller.RenderFrame(dc, screenWidth, screenHeight, currentLanguage);
+    return m_controller.RenderFrame(dc, vp, currentLanguage);
 }
 
 // 内部服务：通过扩展参数在叠加层上绘制宽字符文本（支持自定义字号、颜色、原生阴影开关、对齐方式与字体族，

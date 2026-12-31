@@ -255,7 +255,7 @@ int TestToastRendering() {
         record.Begin();
         surface.SetTransform(rendering::Matrix{});
         surface.Clear({0,0,0,0});
-        controller.RenderToasts(&surface,float(width),float(height),"zho-cn",now);
+        controller.RenderToasts(&surface, cmm::ui::ComputeViewportMetrics(float(width), float(height)),"zho-cn",now);
         return record.batch.AcceptedAll() && !input.IsMenuOpen();
     };
     // 覆盖率：各实例边界面积按颜色 alpha 加权，与旧的像素 alpha 总和同义，动画过程中单调变化。

@@ -44,6 +44,7 @@ struct RadialTestAccess {
         r.LayoutGuides(theme, vp, lang);
     }
     static const std::vector<KeyguideButton>& GetGuides(const RadialMenu& r) { return r.m_guides; }
+    static const KeyguidePress& Press(const RadialMenu& r) { return r.m_guidePress; }
 };
 }
 
@@ -683,14 +684,19 @@ int TestRadialMenu() {
         direct.Update(released, lang, vp, ++now);
         RADIAL_CHECK(direct.Slices().size() == 1);
         RadialTestAccess::Hover(direct, 0);
+        UiTheme guideTheme;
+        RadialTestAccess::Guides(direct, guideTheme, vp, lang);
         RadialInput combinedRemove;
         combinedRemove.actions = {OverlayAction::RadialAddOrRemove};
         direct.Update(combinedRemove, lang, vp, ++now);
         RADIAL_CHECK(config.GetSnapshot().radial_entries.empty() && direct.Slices().empty());
+        RADIAL_CHECK(RadialTestAccess::Press(direct).tick == now);
+        RadialTestAccess::Guides(direct, guideTheme, vp, lang);
         RadialInput combinedAdd;
         combinedAdd.actions = {OverlayAction::RadialAddOrRemove};
         direct.Update(combinedAdd, lang, vp, ++now);
         RADIAL_CHECK(!direct.IsOpen() && direct.ConsumeAddRequest());
+        RADIAL_CHECK(RadialTestAccess::Press(direct).tick == now);
         RADIAL_CHECK(TestApi().set_item_radial("weather_control", "main", "lock_weather", CRIMSON_RADIAL_DEFAULT));
         // 热键绑定控件支持轮盘触发，按钮与热键支持转换 ON/OFF 开关或多状态渲染与实时更新。
         // Keybind controls trigger on the wheel, and buttons/keybinds support ON/OFF or multi-state conversion and live state updates.
@@ -971,7 +977,7 @@ int TestRadialMenu() {
                 brush->SetColor(cmm::gfx::MakeColor(0.10f + band * 0.02f, 0.13f + band * 0.015f, 0.16f + band * 0.01f, 1.0f));
                 target->FillRectangle(cmm::gfx::MakeRect(0, band * 45.0f, 1920, band * 45.0f + 46.0f), brush.get());
             }
-            const bool ok = controller.RenderRadial(target, 1920, 1080, lang);
+            const bool ok = controller.RenderRadial(target, cmm::ui::ComputeViewportMetrics(1920, 1080), lang);
             const bool drawn = record.batch.AcceptedAll();
             if (!ok || !drawn) return false;
             if (!dump) return true;

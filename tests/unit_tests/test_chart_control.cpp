@@ -410,7 +410,7 @@ int TestChartRegistryAndRendering() {
         for (int i = 0; i < frames; ++i) {
             record.Begin();
             surface.Clear({0.08f, 0.07f, 0.06f, 1.0f});
-            ok = renderer.RenderFrame(&surface, static_cast<float>(kW), static_cast<float>(kH), "eng") && ok;
+            ok = renderer.RenderFrame(&surface, cmm::ui::ComputeViewportMetrics(static_cast<float>(kW), static_cast<float>(kH)), "eng") && ok;
             ok = record.batch.AcceptedAll() && ok;
             Sleep(10);
         }

@@ -71,3 +71,14 @@ IDR_TEX_ITEMQUICKSLOT_WASH RCDATA "textures/cd_hud_itemquickslot_bg_00.webp"
 ; [GameXML] texture/cd_uitexture_interaction_00.xml:1-6：交互气泡普通与按下态底板的整页原图
 ; [GameXML] texture/cd_uitexture_interaction_00.xml:1-6: whole page containing the normal and pressed interaction-bubble plates
 IDR_TEX_INTERACTION_00 RCDATA "textures/cd_uitexture_interaction_00.webp"
+
+; [GameCSS] templatecommon.css:479-492：按键提示按下白色缩放特效原图（保持独立原始文件）
+; [GameCSS] templatecommon.css:479-492: native white-scale press-effect textures for keyguide buttons (kept as separate original files)
+IDR_TEX_PAFX_CIRCLE_01A_KSH RCDATA "textures/pafx_circle_01a_ksh.webp"
+IDR_TEX_PAFX_CLICK_KEY      RCDATA "textures/pafx_ui_button_click_key.webp"
+IDR_TEX_PAFX_CLICK_SPACE    RCDATA "textures/pafx_ui_button_click_space.webp"
+IDR_TEX_PAFX_CLICK_CENTER   RCDATA "textures/pafx_ui_button_click_center.webp"
+IDR_TEX_PAFX_CLICK_LB       RCDATA "textures/pafx_ui_button_click_lb.webp"
+IDR_TEX_PAFX_CLICK_RB       RCDATA "textures/pafx_ui_button_click_rb.webp"
+IDR_TEX_PAFX_CLICK_LT       RCDATA "textures/pafx_ui_button_click_lt.webp"
+IDR_TEX_PAFX_CLICK_RT       RCDATA "textures/pafx_ui_button_click_rt.webp"

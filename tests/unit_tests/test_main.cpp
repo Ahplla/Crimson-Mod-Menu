@@ -1515,8 +1515,8 @@ int TestTextEditMultilineAndViewportScaling() {
 
     // 验证 16:10 下鼠标屏幕坐标与虚拟坐标双向变换（scale = 1200/1080）
     // Verify two-way mouse coordinate mapping under 16:10 (scale = 1200/1080)
-    CMM_EXPECT(std::fabs(vp1610.ScreenToVirtualX(100.0f * vp1610.scale) - 100.0f) < 0.01f);
-    CMM_EXPECT(std::fabs(vp1610.ScreenToVirtualY(140.0f * vp1610.scale) - 140.0f) < 0.01f);
+    CMM_EXPECT(std::fabs(vp1610.ClientToVirtualX(100.0f * vp1610.scale) - 100.0f) < 0.01f);
+    CMM_EXPECT(std::fabs(vp1610.ClientToVirtualY(140.0f * vp1610.scale) - 140.0f) < 0.01f);
     CMM_EXPECT(vp1610.VirtualToClientX(100.0f) == static_cast<int>(std::lround(100.0f * vp1610.scale)));
     CMM_EXPECT(vp1610.VirtualToClientY(140.0f) == static_cast<int>(std::lround(140.0f * vp1610.scale)));
 
@@ -1548,16 +1548,29 @@ int TestTextEditMultilineAndViewportScaling() {
     CMM_EXPECT(std::fabs(vpTallStrip.viewH - 1080.0f) < 0.1f);
     CMM_EXPECT(std::fabs(vpTallStrip.originX - 0.0f) < 0.001f);
     CMM_EXPECT(vpTallStrip.originY > 900.0f);
-    CMM_EXPECT(std::fabs(vpTallStrip.ScreenToVirtualX(100.0f) - 960.0f) < 0.5f);
-    CMM_EXPECT(std::fabs(vpTallStrip.ScreenToVirtualY(vpTallStrip.originY + 540.0f * vpTallStrip.scale) - 540.0f) < 0.5f);
+    CMM_EXPECT(std::fabs(vpTallStrip.ClientToVirtualX(100.0f) - 960.0f) < 0.5f);
+    CMM_EXPECT(std::fabs(vpTallStrip.ClientToVirtualY(vpTallStrip.originY + 540.0f * vpTallStrip.scale) - 540.0f) < 0.5f);
 
     // 验证渲染分辨率与窗口客户区分辨率不同时的坐标映射
     // Verify coordinate mapping when render resolution differs from window client resolution
     const auto vpScaled = cmm::ui::ComputeViewportMetrics(2560.0f, 1440.0f, 1280.0f, 720.0f);
-    CMM_EXPECT(std::fabs(vpScaled.ScreenToVirtualX(640.0f) - 960.0f) < 0.1f);
-    CMM_EXPECT(std::fabs(vpScaled.ScreenToVirtualY(360.0f) - 540.0f) < 0.1f);
+    CMM_EXPECT(std::fabs(vpScaled.ClientToVirtualX(640.0f) - 960.0f) < 0.1f);
+    CMM_EXPECT(std::fabs(vpScaled.ClientToVirtualY(360.0f) - 540.0f) < 0.1f);
     CMM_EXPECT(vpScaled.VirtualToClientX(960.0f) == 640);
     CMM_EXPECT(vpScaled.VirtualToClientY(540.0f) == 360);
+
+    // 拖动时客户区可能先于游戏输出变化。布局跟随输出，鼠标和输入法按各自轴换算。
+    // The client can resize ahead of game output. Layout follows output while mouse and IME map each axis separately.
+    for (const float height : {1140.0f, 560.0f, 1008.0f, 580.0f}) {
+        const auto dragging = cmm::ui::ComputeViewportMetrics(1920, 1080, 1920, height);
+        CMM_EXPECT(dragging.viewW == vp1080.viewW && dragging.viewH == vp1080.viewH);
+        CMM_EXPECT(dragging.scale == vp1080.scale && dragging.originY == vp1080.originY);
+        CMM_EXPECT(std::fabs(dragging.ClientToVirtualY(height * 0.25f) - 270.0f) < 0.01f);
+        CMM_EXPECT(dragging.VirtualToClientY(270.0f) == static_cast<int>(height / 4));
+        const auto settled = cmm::ui::ComputeViewportMetrics(1920, height, 1920, height);
+        CMM_EXPECT(settled.renderH == height && settled.scale != dragging.scale);
+        CMM_EXPECT(settled.VirtualToClientY(settled.ClientToVirtualY(height / 4)) == static_cast<int>(height / 4));
+    }
 
     // 2. 验证文本编辑无双重退格（WM_KEYDOWN VK_BACK + WM_CHAR '\b' 只计一次退格）
     // 2. Verify text editing counts backspace only once (WM_KEYDOWN VK_BACK + WM_CHAR '\b' must not double-delete)
@@ -1937,7 +1950,7 @@ int TestOverlayAtlasResourceLoading() {
 
     auto renderOnce = [&]() -> bool {
         record.Begin();
-        const bool keep = renderer.RenderFrame(&canvas, 1920.0f, 1080.0f, "zho-cn");
+        const bool keep = renderer.RenderFrame(&canvas, cmm::ui::ComputeViewportMetrics(1920.0f, 1080.0f), "zho-cn");
         return keep;
     };
 
@@ -2048,7 +2061,7 @@ int TestReproGameFontRenderFrame() {
 
     for (int frame = 0; frame < 5; ++frame) {
         record.Begin();
-        const bool keep = renderer.RenderFrame(&canvas, 1920.0f, 1200.0f, "zho-cn");
+        const bool keep = renderer.RenderFrame(&canvas, cmm::ui::ComputeViewportMetrics(1920.0f, 1200.0f), "zho-cn");
         CMM_EXPECT(keep == true);
         std::printf("[REPRO] frame %d rendered ok\n", frame);
     }
@@ -2060,7 +2073,7 @@ int TestReproGameFontRenderFrame() {
     input.HandleWin32Message(nullptr, WM_KEYUP, 'E', 0);
     for (int frame = 0; frame < 5; ++frame) {
         record.Begin();
-        const bool keep = renderer.RenderFrame(&canvas, 1920.0f, 1200.0f, "zho-cn");
+        const bool keep = renderer.RenderFrame(&canvas, cmm::ui::ComputeViewportMetrics(1920.0f, 1200.0f), "zho-cn");
         CMM_EXPECT(keep == true);
         std::printf("[REPRO] detail frame %d rendered ok\n", frame);
     }
@@ -2071,7 +2084,7 @@ int TestReproGameFontRenderFrame() {
     input.HandleWin32Message(nullptr, WM_KEYUP, 'E', 0);
     for (int frame = 0; frame < 2; ++frame) {
         record.Begin();
-        renderer.RenderFrame(&canvas, 1920.0f, 1200.0f, "zho-cn");
+        renderer.RenderFrame(&canvas, cmm::ui::ComputeViewportMetrics(1920.0f, 1200.0f), "zho-cn");
     }
 
     // [GameHTML] settingsview.html:261；[GameCSS] widgets/builtincontroller.css:6、cdcommon.css:75：渲染模型与拾取盒必须使用自动轨道。
@@ -2203,7 +2216,7 @@ int TestSavePromptModalHotkeysAndEscBack() {
 
     auto renderOnce = [&]() -> bool {
         record.Begin();
-        const bool keep = ctrl.RenderFrame(&canvas, 1920.0f, 1200.0f, "zho-cn");
+        const bool keep = ctrl.RenderFrame(&canvas, cmm::ui::ComputeViewportMetrics(1920.0f, 1200.0f), "zho-cn");
         return keep;
     };
 
@@ -2326,7 +2339,7 @@ int TestGamepadVirtualKeyboard() {
 
     auto renderOnce = [&]() -> bool {
         record.Begin();
-        const bool keep = ctrl.RenderFrame(&canvas, 1920.0f, 1200.0f, "zho-cn");
+        const bool keep = ctrl.RenderFrame(&canvas, cmm::ui::ComputeViewportMetrics(1920.0f, 1200.0f), "zho-cn");
         return keep;
     };
 
@@ -2711,7 +2724,7 @@ int TestNewControlsAndFileBrowser() {
         const auto deadline = GetTickCount64() + 10000;
         do {
             record.Begin();
-            const bool keep = ctrl.RenderFrame(&canvas, 1920.0f, 1200.0f, "eng");
+            const bool keep = ctrl.RenderFrame(&canvas, cmm::ui::ComputeViewportMetrics(1920.0f, 1200.0f), "eng");
                 const auto& browser = ctrl.GetModelForTests().fileBrowser;
             if (!keep || (!browser.ioRequest && !browser.ioTask)) return keep;
             Sleep(1);

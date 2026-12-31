@@ -32,15 +32,15 @@ void UiController::SetDialogBlocking(bool blocking) {
     }
 }
 
-void UiController::RenderDialog(gfx::Surface* dc, float width, float height, const std::string& language) {
+void UiController::RenderDialog(gfx::Surface* dc, const ViewportMetrics& vp, const std::string& language) {
     auto request = ModRegistry::Instance().GetActiveDialog();
-    if ((!request && !HasDialogVisual()) || !dc || width <= 0 || height <= 0) return;
+    if ((!request && !HasDialogVisual()) || !dc) return;
     (void)FontLoader::Instance().IsReady();
     SetDialogBlocking(true);
     m_theme.EnsureResources(dc, m_selfModule, language);
     if (m_dialogModel.multilineModal.active || (!HasDialogVisual() && request &&
         (request->style == DialogStyle::Input || request->style == DialogStyle::MultilineInput))) {
-        RenderInputDialog(dc, width, height, language, request);
+        RenderInputDialog(dc, vp, language, request);
         return;
     }
     auto& input = OverlayInput::Instance();
@@ -91,13 +91,7 @@ void UiController::RenderDialog(gfx::Surface* dc, float width, float height, con
 
     // [GameHTML] modalmessageview.html:49 .ui-scale-center-mid：沿用菜单的全屏缩放与窗口鼠标坐标转换。
     // [GameHTML] modalmessageview.html:49 .ui-scale-center-mid: reuse full-screen menu scaling and window mouse-coordinate conversion.
-    float clientW = width, clientH = height;
-    RECT client{};
-    if (const auto window = input.GetAttachedWindow(); window && GetClientRect(window, &client) && client.right > 0 && client.bottom > 0) {
-        clientW = static_cast<float>(client.right); clientH = static_cast<float>(client.bottom);
-    }
-    const auto vp = ComputeViewportMetrics(width, height, clientW, clientH);
-    mouse.x = vp.ScreenToVirtualX(mouse.x); mouse.y = vp.ScreenToVirtualY(mouse.y);
+    mouse.x = vp.ClientToVirtualX(mouse.x); mouse.y = vp.ClientToVirtualY(mouse.y);
     const auto config = HostConfigStore::Instance().GetSnapshot();
     const auto device = config.force_gamepad_ui ? InputDevice::Gamepad : input.GetActiveDevice();
     const bool knowledgeStyle = request && request->style==cmm::DialogStyle::Knowledge;
@@ -187,7 +181,7 @@ void UiController::RenderDialog(gfx::Surface* dc, float width, float height, con
     }
 }
 
-void UiController::RenderInputDialog(gfx::Surface* dc, float width, float height, const std::string& language,
+void UiController::RenderInputDialog(gfx::Surface* dc, ViewportMetrics vp, const std::string& language,
                                    const std::shared_ptr<const DialogRequest>& request) {
     // 暂借同一编辑器控制器，作用域结束必定归还菜单模型，后台请求始终只访问队列。
     // Borrow the shared editor controller and always restore the menu model at scope exit; worker requests only access the queue.
@@ -225,19 +219,13 @@ void UiController::RenderInputDialog(gfx::Surface* dc, float width, float height
         m_model.multilineModal.active = true;
         m_model.multilineModal.title_utf8 = request->title;
     }
-    float clientW = width, clientH = height;
-    RECT client{};
-    if (const auto window = input.GetAttachedWindow(); window && GetClientRect(window, &client) && client.right > 0 && client.bottom > 0) {
-        clientW = float(client.right); clientH = float(client.bottom);
-    }
     // [GameHTML] modalmessageview.html:49 .ui-scale-center-mid：输入弹窗共享菜单缩放和窗口坐标转换。
     // [GameHTML] modalmessageview.html:49 .ui-scale-center-mid: input dialogs share menu scaling and client coordinate conversion.
-    auto vp = ComputeViewportMetrics(width, height, clientW, clientH);
     const auto config = HostConfigStore::Instance().GetSnapshot();
     const auto device = config.force_gamepad_ui ? InputDevice::Gamepad : input.GetActiveDevice();
     auto actions = input.ConsumePendingActions();
     auto mouse = input.GetMouseStateAndClearEvents();
-    mouse.x = vp.ScreenToVirtualX(mouse.x); mouse.y = vp.ScreenToVirtualY(mouse.y);
+    mouse.x = vp.ClientToVirtualX(mouse.x); mouse.y = vp.ClientToVirtualY(mouse.y);
     if (opening || m_dialogExitStarted) {
         actions.clear(); mouse.leftClicked = mouse.rightClicked = false;
         input.ConsumeTextEditEvents();

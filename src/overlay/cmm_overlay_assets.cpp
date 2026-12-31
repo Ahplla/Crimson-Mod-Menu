@@ -44,7 +44,15 @@ constexpr int kAtlasResourceIds[] = {
     IDR_TEX_TOOLTIP_DECOLINE,
     IDR_TEX_ITEMQUICKSLOT_WASH,
     IDR_TEX_KEYBOARD_ICONS,
-    IDR_TEX_INTERACTION_00
+    IDR_TEX_INTERACTION_00,
+    IDR_TEX_PAFX_CIRCLE_01A_KSH,
+    IDR_TEX_PAFX_CLICK_KEY,
+    IDR_TEX_PAFX_CLICK_SPACE,
+    IDR_TEX_PAFX_CLICK_CENTER,
+    IDR_TEX_PAFX_CLICK_LB,
+    IDR_TEX_PAFX_CLICK_RB,
+    IDR_TEX_PAFX_CLICK_LT,
+    IDR_TEX_PAFX_CLICK_RT
 };
 constexpr std::size_t kAtlasResourceIdCount = sizeof(kAtlasResourceIds) / sizeof(kAtlasResourceIds[0]);
 

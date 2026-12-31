@@ -12,6 +12,20 @@ namespace cmm {
 
 class CursorClipTracker {
 public:
+    // 窗口位置或大小变化后，旧屏幕坐标和延迟恢复请求都已失效。
+    // Moving or resizing the window invalidates both saved and deferred screen rectangles.
+    void Invalidate() {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_hasClip = m_hasDeferred = false;
+    }
+
+    bool ReadClip(RECT& out) {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        if (!m_hasClip) return false;
+        out = m_clip;
+        return true;
+    }
+
     // 菜单打开：current 为当前裁剪区（GetClipCursor），等于整个虚拟屏幕表示未裁剪。
     // Menu opened: current is the active clip (GetClipCursor); one equal to the whole virtual screen means no clip.
     // 新的菜单会话作废上一会话后台关闭时保留的待恢复裁剪。
@@ -33,8 +47,8 @@ public:
     template <class Forward>
     BOOL OnGameClip(const RECT* rect, bool menuOpen, Forward&& forward) {
         std::lock_guard<std::mutex> lock(m_mutex);
-        m_hasClip = rect != nullptr;
-        if (rect) m_clip = *rect;
+        m_hasClip = menuOpen && rect != nullptr;
+        if (m_hasClip) m_clip = *rect;
         if (!menuOpen) m_hasDeferred = false;
         if (menuOpen && rect) return TRUE;
         return forward(rect);

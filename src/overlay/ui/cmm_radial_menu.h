@@ -217,7 +217,7 @@ private:
     void ChangePage(int delta, ULONGLONG now);
     // 在按键操作实际执行时启动交互提示按压态。
     // Start interaction-guide press feedback only when a key action actually executes.
-    void SetGuidePress(OverlayAction action, ULONGLONG now) noexcept;
+    void DispatchKey(OverlayAction action, const std::string& lang, ULONGLONG now);
     void Activate(int index, int direction, const std::string& lang, ULONGLONG now);
     bool ApplyItem(const RadialSlice& slice, int direction);
     bool SaveActiveMod();
@@ -255,8 +255,7 @@ private:
     std::size_t m_pageCount = 1;
     int m_hovered = -1;
     ULONGLONG m_hoverTick = 0;
-    ULONGLONG m_guidePressTick = 0;
-    OverlayAction m_guidePressAction = OverlayAction::None;
+    KeyguidePress m_guidePress;
     ULONGLONG m_openTick = 0;
     ULONGLONG m_closeTick = 0;
     float m_closeAlpha = 1.0f, m_closeDim = 1.0f, m_closeScale = 1.0f, m_closeHeader = 1.0f;

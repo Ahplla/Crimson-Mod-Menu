@@ -281,13 +281,13 @@ int TestCustomPagesAndControls() {
     // 渲染首帧（模组列表），然后模拟打开该 Mod
     // Render first frame (mod list), then simulate opening the mod
     record.Begin();
-    CPC_EXPECT(controller.RenderFrame(&record.surface, 1920.0f, 1080.0f, "eng"));
+    CPC_EXPECT(controller.RenderFrame(&record.surface, cmm::ui::ComputeViewportMetrics(1920.0f, 1080.0f), "eng"));
     CPC_EXPECT(!controller.IsInDetail());
     const auto binding = cmm::ModRegistry::Instance().GetModCustomPage("cpc_mod");
     CPC_EXPECT(binding.has_value());
     CPC_EXPECT(cmm::ModRegistry::Instance().OpenCustomPageFromBinding("cpc_mod", *binding, false));
     record.Begin();
-    CPC_EXPECT(controller.RenderFrame(&record.surface, 1920.0f, 1080.0f, "eng"));
+    CPC_EXPECT(controller.RenderFrame(&record.surface, cmm::ui::ComputeViewportMetrics(1920.0f, 1080.0f), "eng"));
     CPC_EXPECT(state.modPageEnter == 1);
     CPC_EXPECT(state.modPageRender == 1);
     CPC_EXPECT(!controller.IsInDetail());
@@ -299,7 +299,7 @@ int TestCustomPagesAndControls() {
         // Set shared focus via FocusEmbeddedControl and verify on next render
         CPC_EXPECT(controller.FocusEmbeddedControl("cpc_mod", "tab_std", "TestToggle"));
         record.Begin();
-        CPC_EXPECT(controller.RenderFrame(&record.surface, 1920.0f, 1080.0f, "eng"));
+        CPC_EXPECT(controller.RenderFrame(&record.surface, cmm::ui::ComputeViewportMetrics(1920.0f, 1080.0f), "eng"));
         CPC_EXPECT((state.lastToggleState & CRIMSON_CONTROL_STATE_FOCUSED) != 0u);
         CPC_EXPECT((state.lastKeyguideButtonState & CRIMSON_CONTROL_STATE_FOCUSED) != 0u);
         CPC_EXPECT(state.lastPanelSheetOk == 1);
@@ -326,7 +326,7 @@ int TestCustomPagesAndControls() {
     CPC_EXPECT(api.set_mod_custom_page("cpc_mod", nullptr, nullptr) != 0);
     controller.ReturnToModListDirect();
     record.Begin();
-    CPC_EXPECT(controller.RenderFrame(&record.surface, 1920.0f, 1080.0f, "eng"));
+    CPC_EXPECT(controller.RenderFrame(&record.surface, cmm::ui::ComputeViewportMetrics(1920.0f, 1080.0f), "eng"));
     // 直接切换到 tab_custom（index 1）
     // Switch directly to tab_custom (index 1)
     controller.TestModel().inDetail = true;
@@ -334,7 +334,7 @@ int TestCustomPagesAndControls() {
     controller.TestModel().activeModIndex = 0;
     controller.TestModel().activeTabIndex = 1;
     record.Begin();
-    CPC_EXPECT(controller.RenderFrame(&record.surface, 1920.0f, 1080.0f, "eng"));
+    CPC_EXPECT(controller.RenderFrame(&record.surface, cmm::ui::ComputeViewportMetrics(1920.0f, 1080.0f), "eng"));
     CPC_EXPECT(state.tabPageEnter == 1);
     CPC_EXPECT(state.tabPageRender == 1);
 
@@ -342,7 +342,7 @@ int TestCustomPagesAndControls() {
     // Switch back to tab_std (index 0), which must trigger tab_custom's on_exit
     controller.TestModel().activeTabIndex = 0;
     record.Begin();
-    CPC_EXPECT(controller.RenderFrame(&record.surface, 1920.0f, 1080.0f, "eng"));
+    CPC_EXPECT(controller.RenderFrame(&record.surface, cmm::ui::ComputeViewportMetrics(1920.0f, 1080.0f), "eng"));
     CPC_EXPECT(state.tabPageExit == 1);
 
     // 3. 验证 FindRegisteredItem 返回稳定索引，以及 CRIMSON_PAGE_NO_TABBAR / CRIMSON_PAGE_FULLSCREEN 渲染
@@ -365,7 +365,7 @@ int TestCustomPagesAndControls() {
             CPC_EXPECT(layoutBinding.has_value());
             CPC_EXPECT(cmm::ModRegistry::Instance().OpenCustomPageFromBinding("cpc_mod", *layoutBinding, false));
             record.Begin();
-            CPC_EXPECT(controller.RenderFrame(&record.surface, 1920.0f, 1080.0f, "eng"));
+            CPC_EXPECT(controller.RenderFrame(&record.surface, cmm::ui::ComputeViewportMetrics(1920.0f, 1080.0f), "eng"));
             CPC_EXPECT(cmm::ModRegistry::Instance().CloseCustomPage("cpc_mod"));
         }
     }

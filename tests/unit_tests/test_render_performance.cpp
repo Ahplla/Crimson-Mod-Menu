@@ -105,7 +105,7 @@ int BenchmarkMenuScrolling() {
                 const auto start=std::chrono::steady_clock::now();
                 record.Begin();
                 surface.Clear({0,0,0,0});
-                MENU_CHECK(controller.RenderFrame(&surface,1920,float(height),language));
+                MENU_CHECK(controller.RenderFrame(&surface, cmm::ui::ComputeViewportMetrics(1920, float(height)),language));
                 MENU_CHECK(record.batch.AcceptedAll());
                 MENU_CHECK(draw.Record(context.Get(),target.Get(),1920u,height,record.batch));
                 cpu.push_back(std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count());

@@ -380,7 +380,7 @@ public:
     // 文本确认分别标记 Enter、Tab 和 Start；多行模式禁止 Enter 触发保存。
     // Text confirmation separates Enter, Tab and Start; multiline mode excludes Enter from saving.
     unsigned HeldTextConfirmSources() const noexcept;
-    void SetActiveDevice(InputDevice dev) noexcept { m_activeDevice.store(dev, std::memory_order_release); }
+    void SetActiveDevice(InputDevice dev) noexcept;
 
     // 重置全部输入状态
     // Reset all input state
@@ -531,13 +531,22 @@ private:
     // 在窗口线程摘除子类：先转纯转发，再在同一执行上下文内重新检查并恢复原窗口过程；返回是否成功摘除。
     // Unsubclass on the window thread: pass-through first, then re-check and restore the original proc; returns success.
     bool RestoreWndProcOnWindowThread(HWND hwnd, SubclassRecord* record);
+    // 在窗口线程同步菜单期间的光标显隐与系统光标句柄
+    // Sync cursor visibility and OS cursor handle on the window thread while the menu is open
+    void SyncMenuCursorOnWindowThread() noexcept;
     // 在窗口线程恢复菜单打开前的光标
     // Restore the pre-menu cursor on the window thread
     void RestoreCursorOnWindowThread(HWND hwnd, WNDPROC original);
-    // 保存的光标与菜单期间为确保显示而补加的 ShowCursor 计数
-    // Saved cursor and the ShowCursor count boost applied while the menu is open
+    void ReleaseMenuCapture(HWND hwnd) noexcept;
+    HWND                         m_menuCapture = nullptr;
+    // 保存的光标、菜单光标激活状态与菜单期间为确保显示而补加的 ShowCursor 计数（仅窗口线程访问）
+    // Saved cursor, active state and the ShowCursor count boost applied while open (window thread only)
     HCURSOR                      m_savedCursor = nullptr;
+    bool                         m_menuCursorActive = false;
     int                          m_menuShowCursorBoost = 0;
+    // 关闭菜单时待补偿给系统 ShowCursor 的净差值（跨线程原子累加，窗口线程消费）
+    // Net ShowCursor delta suppressed while open, pending compensation on close (accumulated atomically, consumed on window thread)
+    std::atomic<int>             m_pendingSuppressedShowDelta{0};
 
     // 线程安全 IME 同步状态（由渲染线程写入，窗口线程消费）
     // Thread-safe IME sync state (written by the render thread, consumed by the window thread)

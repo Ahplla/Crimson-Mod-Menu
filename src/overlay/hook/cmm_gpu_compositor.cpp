@@ -376,23 +376,18 @@ bool GpuBackend::CreateD3D12OverlayTargets() {
 
 void GpuBackend::BeforeResize(IDXGISwapChain* swapChain) {
     if (!m_bound || !swapChain) return;
-    // 直接使用调用方传入的活跃链。超时后仍保留在途资源并通知模组放开后台缓冲。
-    // Borrow the live caller chain. On timeout retain in-flight resources and still notify buffer owners.
-    if (!IsD3D12GpuIdle()) {
-        WaitD3D12Idle();
-        if (!IsD3D12GpuIdle()) LogWarn("present_resize_gpu_pending=1");
-    }
-    if (IsD3D12GpuIdle()) for (auto& color : m_uiColors) color.Reset();
+    // 这里只通知模组释放后台缓冲。宿主自有纹理在重绑时按围栏回收。
+    // Notify mods to release back buffers here. Retire host textures behind their fences on rebind.
     if (ModRegistry::Instance().HasPresentLayers())
         ModRegistry::Instance().RenderPresentLayers({sizeof(CrimsonPresentFrame), 1, swapChain, nullptr});
 }
 
 // 尝试在不阻塞的情况下释放 GPU 资源（用于 ResizeBuffers 回调内，绝不等待 GPU）
 // Try to release GPU resources without blocking (used inside the ResizeBuffers callback; never waits on the GPU)
-bool GpuBackend::TryReleaseGpuResourcesWithoutWait() {
+bool GpuBackend::TryReleaseGpuResourcesWithoutWait(bool notifyLayers) {
     if (!m_bound) return true;
     if (!IsD3D12GpuIdle()) return false;
-    if (m_swapChain && ModRegistry::Instance().HasPresentLayers()) {
+    if (notifyLayers && m_swapChain && ModRegistry::Instance().HasPresentLayers()) {
         Microsoft::WRL::ComPtr<IDXGISwapChain> live = HoldCapturedChain(m_swapChain);
         if (live)
             ModRegistry::Instance().RenderPresentLayers({sizeof(CrimsonPresentFrame), 1, m_swapChain, nullptr});
@@ -432,7 +427,6 @@ void GpuBackend::ReleaseGpuResourcesInternal(bool waitForGpu) {
     for (std::size_t i = 0; i < kFrameSlots; ++i) {
         SafeRelease(&m_cmdLists[i]);
         SafeRelease(&m_allocators[i]);
-        m_uiColors[i].Reset();
         m_slotFenceValues[i] = 0;
     }
     SafeRelease(&m_sceneTex);
@@ -613,8 +607,8 @@ DXGI_FORMAT GpuBackend::UiViewFormat(DXGI_FORMAT format) noexcept {
 // Bind a D3D12 swap chain: take over the verified DIRECT queue reference and create the RTV/SRV heaps, PSOs, per-frame command resources and fence
 bool GpuBackend::BindD3D12(IDXGISwapChain* swapChain, ID3D12CommandQueue* directQueue,
                                DXGI_COLOR_SPACE_TYPE hintedColorSpace, bool colorSpaceHintValid,
-                               ID3D12Resource* uiColor) {
-    if (!swapChain || !directQueue) {
+                               ID3D12Resource* uiColor, const DXGI_SWAP_CHAIN_DESC* display) {
+    if ((!swapChain && (!uiColor || !display || !display->OutputWindow)) || !directQueue) {
         // 调用方传入的队列引用在本函数失败时负责释放，避免泄漏
         // On failure this function releases the caller-provided queue reference to avoid a leak
         SafeRelease(&directQueue);
@@ -629,7 +623,8 @@ bool GpuBackend::BindD3D12(IDXGISwapChain* swapChain, ID3D12CommandQueue* direct
     // Log the bind cost: rebinds used to stall the Present thread for seconds while rebuilding the whole overlay chain, so the trace is kept
     const ULONGLONG bindStartTick = GetTickCount64();
     DXGI_SWAP_CHAIN_DESC desc{};
-    if (FAILED(swapChain->GetDesc(&desc)) || desc.BufferDesc.Width == 0 || desc.BufferDesc.Height == 0 ||
+    if (display) desc = *display;
+    if ((!display && FAILED(swapChain->GetDesc(&desc))) || desc.BufferDesc.Width == 0 || desc.BufferDesc.Height == 0 ||
         desc.BufferCount == 0 || desc.BufferCount > kMaxBackBuffers) {
         dev->Release();
         directQueue->Release();
@@ -650,7 +645,7 @@ bool GpuBackend::BindD3D12(IDXGISwapChain* swapChain, ID3D12CommandQueue* direct
         SameCanonicalComIdentity(dev, m_d3d12Device) &&
         desc.BufferCount == m_bufferCount &&
         displayFormat == m_displayFormat && desc.BufferDesc.Format == m_format) {
-        const HWND hwnd = GetSwapChainWindow(swapChain);
+        const HWND hwnd = desc.OutputWindow ? desc.OutputWindow : GetSwapChainWindow(swapChain);
         const bool sameQueue = SameCanonicalComIdentity(directQueue, m_d3d12Queue);
         if (desc.BufferDesc.Width == m_width && desc.BufferDesc.Height == m_height && sameQueue) {
             // 同尺寸最小化恢复或重绑：直接复用全部管线、纹理与字形图集，零重建零掉帧
@@ -679,6 +674,7 @@ bool GpuBackend::BindD3D12(IDXGISwapChain* swapChain, ID3D12CommandQueue* direct
             m_width = desc.BufferDesc.Width;
             m_height = desc.BufferDesc.Height;
             ConfigureColorSpace(desc.BufferDesc.Format, m_hwnd, hintedColorSpace, colorSpaceHintValid);
+            if (sizeChanged) ReleaseGameFrameTexture();
             if (sizeChanged && !CreateD3D12OverlayTargets()) {
                 ReleaseGpuResources(false);
                 dev->Release();
@@ -706,15 +702,7 @@ bool GpuBackend::BindD3D12(IDXGISwapChain* swapChain, ID3D12CommandQueue* direct
     m_displayFormat = displayFormat;
     m_d3d12Queue = directQueue;
     m_swapChain = swapChain;
-    // 只校验 IDXGISwapChain3 可用（每帧取当前 backbuffer 索引需要它），不保留引用
-    // Only verify IDXGISwapChain3 is available (needed for the per-frame back-buffer index); no reference is kept
-    IDXGISwapChain3* swapChain3 = nullptr;
-    if (FAILED(swapChain->QueryInterface(__uuidof(IDXGISwapChain3), reinterpret_cast<void**>(&swapChain3))) || !swapChain3) {
-        ReleaseGpuResources(false);
-        return false;
-    }
-    swapChain3->Release();
-    m_hwnd = GetSwapChainWindow(swapChain);
+    m_hwnd = desc.OutputWindow ? desc.OutputWindow : GetSwapChainWindow(swapChain);
     m_width = desc.BufferDesc.Width;
     m_height = desc.BufferDesc.Height;
     m_bufferCount = desc.BufferCount;
@@ -1278,7 +1266,6 @@ bool GpuBackend::FinishUiList(ID3D12CommandList* list, ID3D12CommandQueue* queue
     m_inlineList.store(nullptr, std::memory_order_release);
     if (!queue) {
         m_discardedRecording = true;
-        m_uiColors[slot].Reset();
         return false;
     }
     if (queue != m_lastSubmitQueue) {
@@ -1338,7 +1325,7 @@ bool GpuBackend::SubmitD3D12(const PresentTarget& present,
     const auto slot = AvailableSlot(queueChanged);
     if (slot == kFrameSlots) return false;
 
-    if (!swapChain || !m_rtvHeap || !present.Current("acquire")) return false;
+    if ((!swapChain && !(present.uiList && present.uiColor)) || !m_rtvHeap || !present.Current("acquire")) return false;
     const UINT bbIndex = present.index;
     // 取消的命令列表可能已更新图集上传状态。仅在之前的工作完成后重建绘制缓存。
     // Recording can update atlas upload state before execution. Retire older GPU work
@@ -1355,8 +1342,8 @@ bool GpuBackend::SubmitD3D12(const PresentTarget& present,
     // RTV 堆按上限预留，索引上限用堆容量而不是本链缓冲数
     // The RTV heap is sized to the cap, so the index bound follows the heap capacity rather than this chain's buffer count
     if (bbIndex >= kMaxBackBuffers) return false;
-    // 常规路径只在本次调用中持有后台缓冲。引擎附件由命令槽保留到 GPU 完成。
-    // Hold a standard back buffer for this call only. Keep engine attachments alive in their slot until GPU completion.
+    // 游戏负责自己列表中附件的 GPU 生命周期。附件可能就是后台缓冲，录制后不能留在帧槽中。
+    // The game owns attachment lifetime through execution of its list. Never cache a potential back buffer in a frame slot.
     struct BackBufferRef {
         ID3D12Resource* p = nullptr;
         ~BackBufferRef() { if (p) p->Release(); }
@@ -1569,7 +1556,6 @@ bool GpuBackend::SubmitD3D12(const PresentTarget& present,
     // 此处已经是游戏列表末尾。只恢复资源状态，原始 Close 和提交都归游戏所有。
     // At the end of the game list restore resource states only. The game owns Close and execution.
     if (present.uiList) {
-        m_uiColors[slot] = present.uiColor;
         m_inlineSlot = slot;
         m_inlineDrawn = recorded && hasInstances;
         m_inlineList.store(list, std::memory_order_release);
@@ -1585,9 +1571,6 @@ bool GpuBackend::SubmitD3D12(const PresentTarget& present,
         m_discardedRecording = true;
         return false;
     }
-    // 只在槽位围栏已完成后替换引用，禁止跨调整尺寸持有旧附件。
-    // Replace the reference only after the slot fence completes. Release old attachments before resize.
-    m_uiColors[slot] = present.uiColor;
     activeQueue->ExecuteCommandLists(1, lists);
     {
         ++m_audit.frames;
@@ -1634,13 +1617,26 @@ bool GpuBackend::SubmitD3D12(const PresentTarget& present,
     return true;
 }
 
-// 交换链当前描述是否仍与绑定时一致（尺寸与格式；缓冲数不参与，因为帧生成的原生链与应用链缓冲数本就不同）
-// Whether the swap chain's current desc still matches the bound state (size and format; buffer count is excluded because the frame-generation native chain and the app chain differ there by design)
+// 只复用相同输出的资源。原生列表的绘制目标由游戏提供，旧交换链指针永不解引用。
+// Reuse resources only for the same output. Game lists supply the target and never dereference a retired chain.
+bool GpuBackend::MatchesOutput(const PresentTarget& target, DXGI_FORMAT format) const noexcept {
+    const auto& desc = target.display;
+    return m_bound && !IsGpuSubmitFailed() && target.chain == m_swapChain &&
+        target.queue.Get() == m_d3d12Queue && desc.OutputWindow == m_hwnd &&
+        desc.BufferDesc.Width == m_width && desc.BufferDesc.Height == m_height &&
+        desc.BufferDesc.Format == m_displayFormat && desc.BufferCount == m_bufferCount && format == m_format;
+}
+
+bool GpuBackend::HasFreeUiSlot() noexcept {
+    return !PendingUiList() && (!m_discardedRecording || IsD3D12GpuIdle()) &&
+        AvailableSlot(false) != kFrameSlots;
+}
+
 bool GpuBackend::SwapChainMatchesBinding(IDXGISwapChain* swapChain) const {
     DXGI_SWAP_CHAIN_DESC desc{};
     if (!swapChain || FAILED(swapChain->GetDesc(&desc))) return false;
     return desc.BufferDesc.Width == m_width && desc.BufferDesc.Height == m_height &&
-        desc.BufferDesc.Format == m_displayFormat;
+        desc.BufferDesc.Format == m_displayFormat && desc.BufferCount == m_bufferCount;
 }
 
 // 该交换链能否直接沿用当前绑定，不触发重绑
@@ -1688,7 +1684,7 @@ bool GpuBackend::EnsureOverlayPipeline(HMODULE selfModule) {
 
 bool GpuBackend::SubmitNativeHud(const PresentTarget& present, bool clearTarget) {
     auto* swapChain = present.chain;
-    if (!m_bound || !SwapChainMatchesBinding(swapChain)) return false;
+    if (!m_bound || (!present.uiList && !SwapChainMatchesBinding(swapChain))) return false;
     LARGE_INTEGER start{}, frequency{};
     const bool measure = Diagnostics::Instance().Enabled() && QueryPerformanceFrequency(&frequency) &&
                          frequency.QuadPart > 0 && QueryPerformanceCounter(&start);
@@ -1725,64 +1721,56 @@ bool GpuBackend::SubmitNativeHud(const PresentTarget& present, bool clearTarget)
 
 // 渲染一帧并提交：菜单回调录制进 GPU 批次，由 D3D12 原生命令列表一次提交
 // Render and submit one frame: the menu callback records into a GPU batch submitted in one D3D12 command list
-GpuBackend::FrameResult GpuBackend::RenderAndSubmit(
+bool GpuBackend::RenderAndSubmit(
     const PresentTarget& present, HMODULE selfModule, const PresentRenderCallback& renderCb) {
     auto* swapChain = present.chain;
-    auto* perFrameQueue = present.queue.Get();
-    FrameResult res{};
-    if (!m_bound || !renderCb || m_width == 0 || m_height == 0 || IsGpuSubmitFailed()) return res;
-    if (!SwapChainMatchesBinding(swapChain)) {
-        res.swapChainChanged = true;
-        return res;
+    auto* perFrameQueue = present.presentQueue ? present.presentQueue.Get() : present.queue.Get();
+    if (!m_bound || !renderCb || m_width == 0 || m_height == 0 || IsGpuSubmitFailed()) return false;
+    // 选择附件和提交之间游戏可能已调整分辨率。只跳过不匹配的帧，下一帧重新取游戏尺寸。
+    // Resolution can change between selection and submission. Skip only the mismatched frame and resample next frame.
+    if (!present.uiList && !SwapChainMatchesBinding(swapChain)) return false;
+    if (present.uiColor) {
+        const auto color = present.uiColor->GetDesc();
+        if (color.Width != m_width || color.Height != m_height) return false;
     }
 
-    if (ModRegistry::Instance().HasPresentLayers()) {
-        if (!present.Current("callback")) return res;
+    if (present.allowPresentLayers && swapChain && ModRegistry::Instance().HasPresentLayers() &&
+        (!present.perBuffer || present.chain3->GetCurrentBackBufferIndex() == present.index)) {
+        if (!present.Current("callback")) return false;
         ModRegistry::Instance().RenderPresentLayers({sizeof(CrimsonPresentFrame), 0, swapChain, perFrameQueue});
     }
-    if (nativeOnlyFrame) {
-        res.keepOpen = true;
-        res.submitted = true;
-        return res;
-    }
+    if (nativeOnlyFrame) return true;
     if (nativeHudOnlyFrame && m_colorMode < 1.5f) {
         // 只有紧凑性能叠加层需要绘制：真的画上去了才算已提交，字体未就绪时不谎报。
         // Only the compact performance overlay wants to draw: report submitted only when it really drew, and never
         // claim a submission while the font is not ready.
-        res.keepOpen = true;
-        res.submitted = SubmitNativeHud(present);
-        return res;
+        return SubmitNativeHud(present);
     }
 
     m_copyGameFrame = false;
     const std::shared_ptr<rendering::FontStack> fonts =
         cmm::FontStackCache::Instance().Get(cmm::I18nManager::Instance().GetActiveLanguage());
-    if (!fonts || fonts->Size() == 0) return res;
-    if (!EnsureOverlayPipeline(selfModule)) return res;
-
-    m_copyGameFrame = false;
+    if (!fonts || fonts->Size() == 0) return false;
+    if (!EnsureOverlayPipeline(selfModule)) return false;
 
     m_overlayBatch.Begin(fonts->Font(0));
     m_overlayBatch.SetFonts(fonts.get());
     const float width = static_cast<float>(m_width);
     const float height = static_cast<float>(m_height);
     m_overlaySurface.Attach(&m_overlayBatch, fonts.get(), m_width, m_height);
-    res.keepOpen = renderCb(&m_overlaySurface, width, height);
+    renderCb(&m_overlaySurface, width, height);
     m_overlaySurface.Detach();
 
     if (!m_overlayBatch.AcceptedAll()) {
         LogError("Overlay GPU batch rejected (instances=%zu); overlay frame dropped",
                  m_overlayBatch.Instances().size());
-        return res;
+        return false;
     }
-    if (!res.keepOpen || res.recreateTarget) return res;
-
     m_copyGameFrame = (m_overlayBatch.GameFrameRequested() ||
                        m_autoOpacityDemand.load(std::memory_order_acquire)) &&
                       EnsureGameFrameTexture();
 
-    res.submitted = SubmitD3D12(present, m_overlayBatch);
-    return res;
+    return SubmitD3D12(present, m_overlayBatch);
 }
 
 // cmm::hook 命名空间结束

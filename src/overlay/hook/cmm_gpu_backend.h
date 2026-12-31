@@ -19,9 +19,9 @@
 
 namespace cmm::hook {
 
-// 渲染回调：由 Present 钩子提供硬件绘制目标，返回 false 表示请求关闭菜单
-// Render callback: invoked by the Present hook with a hardware drawing target; returning false requests closing the menu
-using PresentRenderCallback = std::function<bool(gfx::Surface* dc, float width, float height)>;
+// 渲染回调仅负责绘制，菜单生命周期由界面控制器管理。
+// The render callback draws the frame. The UI controller owns the menu lifecycle.
+using PresentRenderCallback = std::function<void(gfx::Surface* dc, float width, float height)>;
 
 // 游戏画面副本：宿主自有纹理，供带模糊的层采样；只给宿主层解析器读，绝不交给模组。
 // 句柄按后端分开，解析器按当前后端取用，另一侧保持空指针。
@@ -75,8 +75,13 @@ bool QueueMatchesSwapChainDevice(IDXGISwapChain* swapChain, ID3D12CommandQueue* 
 // Select the queue and buffer together. This target lives only for the current Present call.
 struct PresentTarget {
     IDXGISwapChain* chain = nullptr;
+    Microsoft::WRL::ComPtr<IDXGISwapChain> retained;
+    DXGI_SWAP_CHAIN_DESC display{};
+    std::uintptr_t identity = 0;
+    bool allowPresentLayers = true;
     Microsoft::WRL::ComPtr<IDXGISwapChain3> chain3;
     Microsoft::WRL::ComPtr<ID3D12CommandQueue> queue;
+    Microsoft::WRL::ComPtr<ID3D12CommandQueue> presentQueue;
     std::uint64_t revision = 0;
     UINT index = 0;
     bool native = false;
@@ -88,6 +93,9 @@ struct PresentTarget {
     D3D12_RESOURCE_STATES uiState = D3D12_RESOURCE_STATE_COMMON;
 
     bool Current(const char* stage) const;
+#ifdef CMM_UNIT_TESTS
+    void SnapshotRevisionForTest();
+#endif
     const char* Source() const { return perBuffer ? "resize1" : (native ? "inner_factory" : "factory"); }
 };
 
@@ -110,10 +118,11 @@ public:
 
     // 尝试无等待释放 GPU 资源（用于 ResizeBuffers 回调内，绝不阻塞游戏线程）
     // Try to release GPU resources without waiting (used inside the ResizeBuffers callback; never blocks the game thread)
-    bool TryReleaseGpuResourcesWithoutWait();
-    // 只在真实的尺寸变更边界同步后台缓冲，保留可复用的管线。
-    // Synchronize back buffers at the actual resize boundary and keep reusable pipelines.
+    bool TryReleaseGpuResourcesWithoutWait(bool notifyLayers = true);
+    // 调整前通知模组，不等待游戏的命令队列。
+    // Notify mods before resize without waiting for the game queue.
     void BeforeResize(IDXGISwapChain* swapChain);
+    bool ReadyToRebind() noexcept { return !m_bound || IsD3D12GpuIdle(); }
 
     // 释放 GPU 资源（waitForGpu=true 用于卸载及交换链替换）
     // Release GPU resources (waitForGpu=true during unload and swap-chain replacement)
@@ -134,20 +143,10 @@ public:
     // Bind a D3D12 swap chain (takes over the reference of the validated DIRECT queue and releases it on failure)
     bool BindD3D12(IDXGISwapChain* swapChain, ID3D12CommandQueue* directQueue,
                    DXGI_COLOR_SPACE_TYPE hintedColorSpace, bool colorSpaceHintValid,
-                   ID3D12Resource* uiColor = nullptr);
+                   ID3D12Resource* uiColor = nullptr, const DXGI_SWAP_CHAIN_DESC* display = nullptr);
 
-    // 渲染一帧并提交至当前交换链 backbuffer；返回绘制结果与是否保持打开
-    // Render one frame and submit it to the current swap-chain back buffer; returns the draw result and whether to stay open
-    struct FrameResult {
-        bool keepOpen = true;
-        bool recreateTarget = false;
-        bool submitted = false;
-        // 交换链尺寸/格式已与绑定时不同（未被钩住的 resize 或同地址重建），需要重新绑定
-        // The swap chain's size/format differs from the bound state (untracked resize or recreate at the same address); a rebind is needed
-        bool swapChainChanged = false;
-    };
-    FrameResult RenderAndSubmit(const PresentTarget& present,
-                                HMODULE selfModule, const PresentRenderCallback& renderCb);
+    bool RenderAndSubmit(const PresentTarget& present,
+                         HMODULE selfModule, const PresentRenderCallback& renderCb);
 
 
     // 游戏画面副本（供带模糊的层采样）。副本在菜单绘制之前从本帧后台缓冲整帧拷入宿主自有纹理，
@@ -196,10 +195,15 @@ public:
     SubmitAudit AuditSnapshot() const noexcept { return m_audit; }
 #ifdef CMM_UNIT_TESTS
     void ResetAudit() noexcept { m_audit = {}; }
+    bool SubmitForTest(const PresentTarget& target, const rendering::GpuDrawBatch& batch) {
+        return SubmitD3D12(target, batch);
+    }
     void SimulateSubmitFailure() noexcept { m_gpuSubmitFailed.store(true, std::memory_order_release); }
 #endif
 
     bool IsBound() const noexcept { return m_bound; }
+    bool MatchesOutput(const PresentTarget& target, DXGI_FORMAT format) const noexcept;
+    bool HasFreeUiSlot() noexcept;
     bool RefreshBoundColorSpace(std::uintptr_t chainIdentity, DXGI_COLOR_SPACE_TYPE color, bool supported);
     IDXGISwapChain* GetBoundSwapChain() const noexcept { return m_swapChain; }
     ID3D12CommandList* PendingUiList() const noexcept { return m_inlineList.load(std::memory_order_acquire); }
@@ -340,7 +344,6 @@ private:
     std::array<ID3D12CommandAllocator*, kFrameSlots>    m_allocators{};
     std::array<ID3D12GraphicsCommandList*, kFrameSlots> m_cmdLists{};
     std::array<UINT64, kFrameSlots>                     m_slotFenceValues{};
-    std::array<Microsoft::WRL::ComPtr<ID3D12Resource>, kFrameSlots> m_uiColors{};
     ID3D12Fence*                m_fence = nullptr;
     HANDLE                      m_fenceEvent = nullptr;
     ID3D12CommandQueue*         m_lastSubmitQueue = nullptr;
@@ -360,10 +363,10 @@ private:
     // binding, and nothing is created or copied while nothing asks for it.
     GameFrameTexture          m_gameFrameSource;
     bool                      m_copyGameFrame = false;
-    std::atomic<bool>         m_autoOpacityDemand{false};
+    inline static std::atomic<bool> m_autoOpacityDemand{false};
     // 亮度采样：缓存值 + 节流计数器 + D3D12 读回缓冲。
     // Brightness sampling: cached value + throttle counter + D3D12 readback buffer.
-    std::atomic<float>        m_cachedBrightness{0.5f};
+    inline static std::atomic<float> m_cachedBrightness{0.5f};
     std::uint32_t             m_brightnessPollCounter = 0;
     ID3D12Resource*           m_brightnessReadback12 = nullptr;
     // 亮度复制独立的命令分配器/命令列表/围栏：不占用帧槽、不推进 m_nextSlot，重置前由独立围栏证明上一次复制已完成。

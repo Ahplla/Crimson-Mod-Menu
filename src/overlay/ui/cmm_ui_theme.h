@@ -22,9 +22,9 @@ namespace cmm::ui {
 // 视口响应式缩放度量（基于游戏实际渲染分辨率，顶/底紧贴屏幕边缘，21:9 限宽 2520px 居中）
 // Responsive viewport metrics (based on the actual render resolution; top/bottom flush with the screen edges, 21:9 capped at 2520px and centered)
 struct ViewportMetrics {
-    float screenW = 1920.0f; // 交换链实际渲染宽度
+    float renderW = 1920.0f; // 交换链实际渲染宽度
                              // Actual swap-chain render width
-    float screenH = 1080.0f; // 交换链实际渲染高度
+    float renderH = 1080.0f; // 交换链实际渲染高度
                              // Actual swap-chain render height
     float clientW = 1920.0f; // 窗口客户区宽度（用于鼠标/IME坐标映射）
                              // Client-area width (used for mouse/IME coordinate mapping)
@@ -68,21 +68,21 @@ struct ViewportMetrics {
 
     // 客户区物理像素 <-> 1920x1080 设计逻辑坐标（先映射至游戏渲染分辨率，再变换到逻辑坐标）
     // Client-area physical pixels <-> 1920x1080 design logical coordinates (map to the render resolution first, then to logical coordinates)
-    float ScreenToVirtualX(float clientX) const noexcept {
-        const float rx = clientX * (screenW / std::max(1.0f, clientW));
+    float ClientToVirtualX(float clientX) const noexcept {
+        const float rx = clientX * (renderW / std::max(1.0f, clientW));
         return (rx - originX) / scale;
     }
-    float ScreenToVirtualY(float clientY) const noexcept {
-        const float ry = clientY * (screenH / std::max(1.0f, clientH));
+    float ClientToVirtualY(float clientY) const noexcept {
+        const float ry = clientY * (renderH / std::max(1.0f, clientH));
         return (ry - originY) / scale;
     }
     int VirtualToClientX(float vx) const noexcept {
         const float rx = vx * scale + originX;
-        return static_cast<int>(std::lround(rx * (clientW / std::max(1.0f, screenW))));
+        return static_cast<int>(std::lround(rx * (clientW / std::max(1.0f, renderW))));
     }
     int VirtualToClientY(float vy) const noexcept {
         const float ry = vy * scale + originY;
-        return static_cast<int>(std::lround(ry * (clientH / std::max(1.0f, screenH))));
+        return static_cast<int>(std::lround(ry * (clientH / std::max(1.0f, renderH))));
     }
 };
 
@@ -90,19 +90,19 @@ struct ViewportMetrics {
 // [GameXML] uigameconfig.xml:5,306 ReferenceDimension(1920x1080) and UIWindow GameMain auto-scaling="true" use-auto-pr="true"
 // [GameCode] CrimsonDesert.exe RVA 0x123d94d0（阈值初始化 0x394280 -> 1.59, 0x394380 -> 2.40）：
 // [GameCode] CrimsonDesert.exe RVA 0x123d94d0 (thresholds initialized at 0x394280 -> 1.59, 0x394380 -> 2.40):
-// 宽高比在 (1.59, 2.40) 内按高缩放 screenH/1080，超出区间取 min(screenW/1920, screenH/1080)
-// Use screenH/1080 when aspect is in (1.59, 2.40), otherwise min(screenW/1920, screenH/1080)
-// [GameCSS] gamecommon.css:74 .ui-view-max-size-21-9（max-width:2520px, max-height:1080px, top:50%, left:50%, translate(-50%,-50%)）
-// [GameCSS] gamecommon.css:74 .ui-view-max-size-21-9 (max-width:2520px, max-height:1080px, top:50%, left:50%, translate(-50%,-50%))
-// [GameHTML] settingsview.html:145 与 itemquickslotview2.html:54 均使用 #UIViewMaxSize.ui-view-max-size-21-9
-// [GameHTML] settingsview.html:145 and itemquickslotview2.html:54 both use #UIViewMaxSize.ui-view-max-size-21-9
+// 宽高比在 (1.59, 2.40) 内按高缩放 renderH/1080，超出区间取 min(renderW/1920, renderH/1080)
+// Use renderH/1080 when aspect is in (1.59, 2.40), otherwise min(renderW/1920, renderH/1080)
+// [GameCSS] gamecommon.css:119 .ui-view-max-size-21-9 居中并限制最大尺寸为 2520 × 1080。
+// [GameCSS] gamecommon.css:119 .ui-view-max-size-21-9 centers the viewport and caps it at 2520 × 1080.
+// [GameHTML] settingsview.html:136,147 #UIViewMaxSize 包含居中的 #UIScaleSettingOptionWrap。
+// [GameHTML] settingsview.html:136,147 #UIViewMaxSize contains the centered #UIScaleSettingOptionWrap.
 inline ViewportMetrics ComputeViewportMetrics(float renderW, float renderH,
                                               float clientW = 0.0f, float clientH = 0.0f) noexcept {
     ViewportMetrics m{};
-    m.screenW = std::max(1.0f, renderW);
-    m.screenH = std::max(1.0f, renderH);
-    m.clientW = (clientW > 1.0f) ? clientW : m.screenW;
-    m.clientH = (clientH > 1.0f) ? clientH : m.screenH;
+    m.renderW = std::max(1.0f, renderW);
+    m.renderH = std::max(1.0f, renderH);
+    m.clientW = (clientW > 1.0f) ? clientW : m.renderW;
+    m.clientH = (clientH > 1.0f) ? clientH : m.renderH;
 
     constexpr float kRefW = 1920.0f;
     constexpr float kRefH = 1080.0f;
@@ -111,21 +111,21 @@ inline ViewportMetrics ComputeViewportMetrics(float renderW, float renderH,
     constexpr float kMaxViewW = 2520.0f;
     constexpr float kMaxViewH = 1080.0f;
 
-    const double scaleW = static_cast<double>(m.screenW) / static_cast<double>(kRefW);
-    const double scaleH = static_cast<double>(m.screenH) / static_cast<double>(kRefH);
-    const float aspect = m.screenW / m.screenH;
+    const double scaleW = static_cast<double>(m.renderW) / static_cast<double>(kRefW);
+    const double scaleH = static_cast<double>(m.renderH) / static_cast<double>(kRefH);
+    const float aspect = m.renderW / m.renderH;
     const double rawScale = (aspect > kMinHeightScaleAspect && aspect < kMaxHeightScaleAspect)
         ? scaleH
         : std::min(scaleW, scaleH);
     const double safeScale = std::max(1e-3, rawScale);
     m.scale = static_cast<float>(safeScale);
 
-    const float logicalW = static_cast<float>(static_cast<double>(m.screenW) / safeScale);
-    const float logicalH = static_cast<float>(static_cast<double>(m.screenH) / safeScale);
+    const float logicalW = static_cast<float>(static_cast<double>(m.renderW) / safeScale);
+    const float logicalH = static_cast<float>(static_cast<double>(m.renderH) / safeScale);
     m.viewW = std::min(logicalW, kMaxViewW);
     m.viewH = std::min(logicalH, kMaxViewH);
-    m.originX = std::max(0.0f, std::floor((m.screenW - m.viewW * m.scale) * 0.5f));
-    m.originY = std::max(0.0f, std::floor((m.screenH - m.viewH * m.scale) * 0.5f));
+    m.originX = std::max(0.0f, std::floor((m.renderW - m.viewW * m.scale) * 0.5f));
+    m.originY = std::max(0.0f, std::floor((m.renderH - m.viewH * m.scale) * 0.5f));
     return m;
 }
 

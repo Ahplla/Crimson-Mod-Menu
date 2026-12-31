@@ -56,6 +56,16 @@ enum class AtlasId : std::uint8_t {
     // [GameXML] texture/cd_uitexture_interaction_00.xml:1-3：交互气泡三层原始底板，顺序与资源表一致。
     // [GameXML] texture/cd_uitexture_interaction_00.xml:1-3: three original interaction-bubble layers in resource order.
     Interaction00,
+    // [GameCSS] templatecommon.css:479-492：按键提示按下特效独立原图（圆形、方键、宽键、PS 触控板、LB/RB/LT/RT）。
+    // [GameCSS] templatecommon.css:479-492: separate native keyguide press-effect textures (circle, key, space, PS center, LB/RB/LT/RT).
+    PafxCircle01a,
+    PafxClickKey,
+    PafxClickSpace,
+    PafxClickCenter,
+    PafxClickLb,
+    PafxClickRb,
+    PafxClickLt,
+    PafxClickRt,
     // 图集数量哨兵（不加载为真实图集）
     // Atlas count sentinel (not loaded as a real atlas)
     Count
@@ -279,7 +289,17 @@ enum class SpriteId : std::uint16_t {
     Interaction_BubbleRightTrigger,
     // [GameCSS] templatecommon.css:1893 轮盘环底暗盘：整张 650px 材质。
     // [GameCSS] templatecommon.css:1893 the ring wash of the wheel: one 650px material.
-    ItemQuickslot_Wash
+    ItemQuickslot_Wash,
+    // [GameCSS] templatecommon.css:479-492：按键按下白色外扩特效（手柄圆环、方键、宽键、PS 触控板、LB/RB/LT/RT）。
+    // [GameCSS] templatecommon.css:479-492: keyguide press white outward scale effects (gamepad ring, key, space, PS center, LB/RB/LT/RT).
+    KeyguidePress_Circle,
+    KeyguidePress_Key,
+    KeyguidePress_Space,
+    KeyguidePress_Center,
+    KeyguidePress_LB,
+    KeyguidePress_RB,
+    KeyguidePress_LT,
+    KeyguidePress_RT
 };
 
 // 精灵信息：所属图集 + 图集内源矩形（虚拟 1080p 坐标）
@@ -637,6 +657,24 @@ inline SpriteInfo GetSpriteInfo(SpriteId id) {
         // [GameCSS] templatecommon.css:1893: the ring wash draws as one material whose size is the 650px wheel box.
         case SpriteId::ItemQuickslot_Wash:
             return { AtlasId::ItemQuickslotWash, { 0.0f, 0.0f, 650.0f, 650.0f } };
+        // [GameCSS] templatecommon.css:479-492：按键按下白色缩放特效独立原图。
+        // [GameCSS] templatecommon.css:479-492: keyguide press white-scale effect native textures.
+        case SpriteId::KeyguidePress_Circle:
+            return { AtlasId::PafxCircle01a, { 0.0f, 0.0f, 512.0f, 512.0f } };
+        case SpriteId::KeyguidePress_Key:
+            return { AtlasId::PafxClickKey, { 0.0f, 0.0f, 128.0f, 128.0f } };
+        case SpriteId::KeyguidePress_Space:
+            return { AtlasId::PafxClickSpace, { 0.0f, 0.0f, 128.0f, 128.0f } };
+        case SpriteId::KeyguidePress_Center:
+            return { AtlasId::PafxClickCenter, { 0.0f, 0.0f, 128.0f, 128.0f } };
+        case SpriteId::KeyguidePress_LB:
+            return { AtlasId::PafxClickLb, { 0.0f, 0.0f, 128.0f, 128.0f } };
+        case SpriteId::KeyguidePress_RB:
+            return { AtlasId::PafxClickRb, { 0.0f, 0.0f, 128.0f, 128.0f } };
+        case SpriteId::KeyguidePress_LT:
+            return { AtlasId::PafxClickLt, { 0.0f, 0.0f, 128.0f, 128.0f } };
+        case SpriteId::KeyguidePress_RT:
+            return { AtlasId::PafxClickRt, { 0.0f, 0.0f, 128.0f, 128.0f } };
 
         // 未知精灵：返回空矩形
         // Unknown sprite: return an empty rect

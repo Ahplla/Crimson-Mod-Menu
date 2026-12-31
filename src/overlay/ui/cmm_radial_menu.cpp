@@ -347,7 +347,7 @@ void RadialMenu::Open(bool holdActive, ULONGLONG now) {
     m_modId.clear();
     m_page = 0;
     m_hovered = -1;
-    m_guidePressAction = OverlayAction::None;
+    m_guidePress = {};
     m_hoverTick = now;
     m_openTick = now;
     m_cursorX = m_cursorY = 0.0f;
@@ -387,7 +387,7 @@ void RadialMenu::Reset() noexcept {
     m_level = 1;
     m_modId.clear();
     m_hovered = -1;
-    m_guidePressAction = OverlayAction::None;
+    m_guidePress = {};
     m_guides.clear();
     m_entries.clear();
     m_slices.clear();
@@ -816,22 +816,6 @@ void RadialMenu::Dispatch(OverlayAction action, const std::string& lang, ULONGLO
     const bool steps = m_hovered >= 0 && static_cast<std::size_t>(m_hovered) < m_slices.size() &&
         m_slices[m_hovered].kind == RadialSliceKind::Item && HasValueStep(m_slices[m_hovered].control);
     switch (action) {
-        case OverlayAction::Activate: SetGuidePress(action, now); break;
-        case OverlayAction::PrevTab:
-        case OverlayAction::NextTab:
-        case OverlayAction::RadialMovePrev:
-        case OverlayAction::RadialMoveNext:
-        case OverlayAction::RadialAdd:
-        case OverlayAction::RadialRemove:
-        case OverlayAction::RadialAddOrRemove:
-        case OverlayAction::BackOrClose: SetGuidePress(action, now); break;
-        // [GameHTML] itemquickslotview2.html:125-131：左右选择按钮拥有独立提示；数值调节复用该分组。
-        // [GameHTML] itemquickslotview2.html:125-131: selection buttons own their prompts; value adjustment shares that group.
-        case OverlayAction::NavLeft: if (steps) SetGuidePress(OverlayAction::RadialMovePrev, now); break;
-        case OverlayAction::NavRight: if (steps) SetGuidePress(OverlayAction::RadialMoveNext, now); break;
-        default: break;
-    }
-    switch (action) {
         case OverlayAction::RadialTrigger: Close(now); break;
         case OverlayAction::ToggleOpen:
             m_menuRequested = true;
@@ -921,9 +905,14 @@ void RadialMenu::Dispatch(OverlayAction action, const std::string& lang, ULONGLO
     }
 }
 
-void RadialMenu::SetGuidePress(OverlayAction action, ULONGLONG now) noexcept {
-    m_guidePressAction = action;
-    m_guidePressTick = now;
+void RadialMenu::DispatchKey(OverlayAction action, const std::string& lang, ULONGLONG now) {
+    // [GameHTML] keyguide.thtml:52-57 #KeyGuideButtonIcon 在重建前取当前提示。鼠标点击直接走 Dispatch。
+    // [GameHTML] keyguide.thtml:52-57 #KeyGuideButtonIcon uses the current prompt before rebuild. Clicks go directly to Dispatch.
+    auto guide = action;
+    if (action == OverlayAction::RadialAddOrRemove && m_hovered >= 0) guide = OverlayAction::RadialRemove;
+    if (action == OverlayAction::RadialAdd) guide = OverlayAction::RadialAddOrRemove;
+    Widgets::CaptureKeyguidePress(m_guidePress, m_guides, guide, now);
+    Dispatch(action, lang, now);
 }
 
 bool RadialMenu::Update(const RadialInput& input, const std::string& lang, const ViewportMetrics& vp, ULONGLONG now) {
@@ -1013,7 +1002,7 @@ bool RadialMenu::Update(const RadialInput& input, const std::string& lang, const
             action == OverlayAction::RadialAddOrRemove ||
             action == OverlayAction::RadialMovePrev || action == OverlayAction::RadialMoveNext ||
             action == OverlayAction::PrevTab || action == OverlayAction::NextTab) {
-            Dispatch(action, lang, now);
+            DispatchKey(action, lang, now);
             return true;
         }
     }
@@ -1067,7 +1056,7 @@ bool RadialMenu::Update(const RadialInput& input, const std::string& lang, const
     }
     for (const auto action : input.actions) {
         const int level = m_level;
-        Dispatch(action, lang, now);
+        DispatchKey(action, lang, now);
         if (!m_open || level != m_level) break;
     }
     if (m_open && m_dirty) Rebuild(lang);
@@ -1499,12 +1488,14 @@ void RadialMenu::Render(gfx::Surface* dc, const UiTheme& theme, const ViewportMe
         ctx.device = m_gamepad ? InputDevice::Gamepad : InputDevice::KeyboardMouse;
         ctx.mouseValid = m_mouseValid && !m_gamepad; ctx.mouseX = m_lastMouseX; ctx.mouseY = m_lastMouseY;
         ctx.keyguidesInteractive = m_open && !m_blocked;
+        ctx.frameTick = now;
         for (const auto& guide : m_guides) {
             // [GameCSS] keyguide.css:1-9：轮盘操作提示复用右下角标准按键提示条，避免与轮盘扇区及中心详情重叠。
             // [GameCSS] keyguide.css:1-9: wheel prompts use the standard bottom-right keyguide bar without overlapping sectors or center details.
             Widgets::RenderKeyguideButton(ctx, guide);
         }
         if (fading) dc->PopLayer();
+        Widgets::RenderKeyguidePress(ctx, m_guidePress);
     }
     dc->SetAntialiasMode(previousAntialias);
     dc->SetTransform(previous);
@@ -1512,19 +1503,11 @@ void RadialMenu::Render(gfx::Surface* dc, const UiTheme& theme, const ViewportMe
 
 // 每帧绘制轮盘：收集与菜单相同的输入快照（独立弹窗占用时跳过），推进状态机后绘制轮盘与光标。
 // Per-frame radial pass: gather the same input snapshot as the menu (skipped while a standalone dialog owns input), advance the state machine, then draw the wheel and cursor.
-bool UiController::RenderRadial(gfx::Surface* dc, float screenWidth, float screenHeight, const std::string& language) {
+bool UiController::RenderRadial(gfx::Surface* dc, const ViewportMetrics& vp, const std::string& language) {
     if (!m_radial.IsVisible()) return false;
-    if (!dc || screenWidth <= 0.0f || screenHeight <= 0.0f) return true;
+    if (!dc) return true;
     m_theme.EnsureResources(dc, m_selfModule, language);
     auto& input = OverlayInput::Instance();
-    float clientW = screenWidth, clientH = screenHeight;
-    RECT client{};
-    if (const auto window = input.GetAttachedWindow(); window && IsWindow(window) && GetClientRect(window, &client) &&
-        client.right > 0 && client.bottom > 0) {
-        clientW = static_cast<float>(client.right);
-        clientH = static_cast<float>(client.bottom);
-    }
-    const auto vp = ComputeViewportMetrics(screenWidth, screenHeight, clientW, clientH);
     const auto config = HostConfigStore::Instance().GetSnapshot();
     const auto device = config.force_gamepad_ui ? InputDevice::Gamepad : input.GetActiveDevice();
     RadialInput frame;
@@ -1536,8 +1519,8 @@ bool UiController::RenderRadial(gfx::Surface* dc, float screenWidth, float scree
         frame.actions = input.ConsumePendingActions();
         input.ConsumeShortcutPresses();
         frame.mouse = input.GetMouseStateAndClearEvents();
-        frame.mouse.x = vp.ScreenToVirtualX(frame.mouse.x);
-        frame.mouse.y = vp.ScreenToVirtualY(frame.mouse.y);
+        frame.mouse.x = vp.ClientToVirtualX(frame.mouse.x);
+        frame.mouse.y = vp.ClientToVirtualY(frame.mouse.y);
     }
     frame.triggerHeld = input.IsRadialTriggerHeld();
     const auto stick = input.GetRadialStick();

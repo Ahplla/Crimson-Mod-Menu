@@ -76,12 +76,12 @@ int TestNativeMouseClickEffect() {
     input.HandleWin32Message(nullptr, WM_LBUTTONDOWN, 0, MAKELPARAM(64, 64));
     input.HandleWin32Message(nullptr, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(220, 160));
     record.Begin();
-    CLICK_CHECK(controller.RenderFrame(&surface, 320, 200, "eng"));
+    CLICK_CHECK(controller.RenderFrame(&surface, cmm::ui::ComputeViewportMetrics(320, 200), "eng"));
     CLICK_CHECK(record.batch.AcceptedAll());
     const auto captured = NativeClickEffectTestAccess::Effect(controller);
     CLICK_CHECK(captured.active && captured.clientX == 64 && captured.clientY == 64);
     record.Begin();
-    CLICK_CHECK(controller.RenderFrame(&surface, 320, 200, "eng"));
+    CLICK_CHECK(controller.RenderFrame(&surface, cmm::ui::ComputeViewportMetrics(320, 200), "eng"));
     CLICK_CHECK(NativeClickEffectTestAccess::Effect(controller).started == captured.started);
     controller.NotifyClosing();
     controller.NotifyOpened();
@@ -151,8 +151,8 @@ int TestNativeMouseClickEffect() {
     // 0.42 from the middle centre — inside the hole), so the probe must be the model-derived band point:
     // centre plus radius, i.e. (84.4,67.9).
     const auto midModel = effect.Sample(1175);
-    const float midProbeX = ctx.viewport.ScreenToVirtualX(effect.clientX) + midModel.centerOffset + midModel.radius;
-    const float midProbeY = ctx.viewport.ScreenToVirtualY(effect.clientY) + midModel.centerOffset;
+    const float midProbeX = ctx.viewport.ClientToVirtualX(effect.clientX) + midModel.centerOffset + midModel.radius;
+    const float midProbeY = ctx.viewport.ClientToVirtualY(effect.clientY) + midModel.centerOffset;
     if (!ringCovers(middleFrame.front(), midProbeX, midProbeY)) {
         // 打印中间帧环的实际几何与模型值，失败时可直接判定是动画曲线变化还是记录几何变化。
         // Print the middle ring's actual geometry against the model values so a failure separates an

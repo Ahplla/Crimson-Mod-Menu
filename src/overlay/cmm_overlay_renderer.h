@@ -32,7 +32,7 @@ public:
 
     // 渲染一帧菜单到指定渲染目标
     // Render one menu frame to the given render target
-    bool RenderFrame(gfx::Surface* dc, float screenWidth, float screenHeight,
+    bool RenderFrame(gfx::Surface* dc, const ui::ViewportMetrics& vp,
                      const std::string& currentLanguage);
 
     // 是否处于模组详情页

@@ -390,8 +390,8 @@ bool Overlay::Start(HMODULE selfModule) {
 
     // 渲染回调：每帧先清屏为全透明（避免关闭菜单后叠加层仍激活时残留菜单旧帧），再绘制游戏叠加层与菜单 UI
     // Render callback: clear to transparent every frame first (prevents frozen menu frame when overlay layers remain active after closing), then render overlays and menu UI
-    hook::PresentRenderCallback renderCb = [this](gfx::Surface* dc, float width, float height) -> bool {
-        if (!dc) return true;
+    hook::PresentRenderCallback renderCb = [this](gfx::Surface* dc, float width, float height) {
+        if (!dc) return;
         // 宿主自身绘制耗时：与模组层并排进诊断，先取整段时钟，收尾时扣掉模组回调占用的时长。
         // Host draw cost: sampled alongside the mod layers, timing the whole callback first and subtracting the mod callbacks at the end.
         LARGE_INTEGER qpcFrequency{}, hostStart{}, modStart{}, modEnd{}, hostEnd{};
@@ -403,6 +403,14 @@ bool Overlay::Start(HMODULE selfModule) {
         (void)FontLoader::Instance().IsReady();
         dc->SetTransform(gfx::Matrix::Identity());
         dc->Clear(gfx::MakeColor(0.0f, 0.0f, 0.0f, 0.0f));
+
+        // [GameCSS] gamecommon.css:119,137 .ui-view-max-size-21-9 和 .ui-scale-center-mid：整帧按游戏输出布局，客户区只映射输入。
+        // [GameCSS] gamecommon.css:119,137 .ui-view-max-size-21-9 and .ui-scale-center-mid: use game output for layout and client pixels only for input.
+        RECT client{};
+        if (const HWND window = OverlayInput::Instance().GetAttachedWindow())
+            GetClientRect(window, &client);
+        const auto vp = ui::ComputeViewportMetrics(width, height, static_cast<float>(client.right - client.left),
+                                                   static_cast<float>(client.bottom - client.top));
 
         // 渲染已启用的第三方模组游戏画面叠加层
         // Render enabled third-party mod game screen overlay layers
@@ -441,7 +449,7 @@ bool Overlay::Start(HMODULE selfModule) {
         // 若菜单处于打开或关闭淡出状态，在最上层绘制模组菜单 UI
         // If the menu is open or fading out, render the Mod Menu UI on the topmost layer
         if (IsOpen() || IsClosing()) {
-            const bool keep = OverlayRenderer::Instance().RenderFrame(dc, width, height, lang);
+            const bool keep = OverlayRenderer::Instance().RenderFrame(dc, vp, lang);
             if (OverlayRenderer::Instance().Controller().ConsumeRadialReturnRequest()) {
                 Close();
                 OpenRadial();
@@ -453,7 +461,7 @@ bool Overlay::Start(HMODULE selfModule) {
         // The radial draws above the menu and below standalone dialogs; input is handed back once its fade-out ends.
         if (IsRadialVisible()) {
             auto& controller = OverlayRenderer::Instance().Controller();
-            const bool keep = controller.RenderRadial(dc, width, height, lang);
+            const bool keep = controller.RenderRadial(dc, vp, lang);
             const bool add = controller.Radial().ConsumeAddRequest();
             const bool menu = controller.Radial().ConsumeMenuRequest();
             if ((menu || add) && !IsOpen()) {
@@ -471,7 +479,6 @@ bool Overlay::Start(HMODULE selfModule) {
             auto& controller = OverlayRenderer::Instance().Controller();
             auto& theme = controller.GetTheme();
             theme.EnsureResources(dc, m_selfModule, lang);
-            const auto vp = ui::ComputeViewportMetrics(width, height);
             const auto& input = OverlayInput::Instance();
             const bool pad = input.GetActiveDevice() == InputDevice::Gamepad;
             const std::uint32_t padMask = input.GetRadialPadMask();
@@ -509,12 +516,12 @@ bool Overlay::Start(HMODULE selfModule) {
         }
         // [GameHTML] alertsystemoverview.html:39 ToastMessage：不捕获输入，菜单关闭时也绘制。
         // [GameHTML] alertsystemoverview.html:39 ToastMessage: no input capture, also drawn with the menu closed.
-        OverlayRenderer::Instance().Controller().RenderToasts(dc,width,height,lang,GetTickCount64());
+        OverlayRenderer::Instance().Controller().RenderToasts(dc, vp, lang, GetTickCount64());
         // [GameHTML] modalmessage.thtml:12 fit-all：独立弹窗在菜单、自绘页面和游戏叠加层之上绘制。
         // [GameHTML] modalmessage.thtml:12 fit-all: standalone dialogs render above menus, custom pages and game overlays.
         if (ModRegistry::Instance().GetActiveDialog() || OverlayRenderer::Instance().Controller().HasDialogVisual()) {
             OverlayInput::Instance().SetMenuOpen(true);
-            OverlayRenderer::Instance().Controller().RenderDialog(dc, width, height, lang);
+            OverlayRenderer::Instance().Controller().RenderDialog(dc, vp, lang);
         }
         // 紧凑性能叠加层画在最后：它高于模组层、菜单与独立弹窗，任何时候都读得到数字。
         // The compact performance overlay is drawn last so it sits above mod layers, the menu and standalone dialogs and
@@ -539,33 +546,13 @@ bool Overlay::Start(HMODULE selfModule) {
             Diagnostics::Instance().RecordOverlayCallback(kHostModId, "host", total > mods ? total - mods : 0,
                                                           qpcFrequency.QuadPart);
         }
-        return true;
-    };
-
-    // 关闭请求回调：菜单淡出结束后彻底停止渲染
-    // Close-request callback: runs once menu fade-out completes
-    auto closeCb = [this](bool targetUnavailable) {
-        if (targetUnavailable) {
-            if (!IsOpen() && !IsClosing() && !IsRadialVisible()) {
-                OverlayInput::Instance().SetMenuOpen(false);
-                return;
-            }
-            LogWarn("present_target_unavailable=1; action=release_menu_input");
-            if (IsRadialVisible()) {
-                OverlayRenderer::Instance().Controller().Radial().Reset();
-                FinishRadialClose();
-            }
-            if (IsOpen()) Close();
-        }
-        FinishClose();
-        if (targetUnavailable) OverlayInput::Instance().SetMenuOpen(false);
     };
 
     auto& engine = hook::DxgiPresentHookEngine::Instance();
     auto present = [prepare = std::move(prepareCb)](HWND window) {
         return hook::DxgiPresentHookEngine::Instance().IsSwapChainHooked() && prepare(window);
     };
-    const bool started = engine.Start(selfModule, std::move(present), std::move(renderCb), std::move(closeCb));
+    const bool started = engine.Start(selfModule, std::move(present), std::move(renderCb));
     if (!started) {
         m_backend.store(CRIMSON_OVERLAY_BACKEND_UNKNOWN, std::memory_order_release);
         FontLoader::Instance().Shutdown();

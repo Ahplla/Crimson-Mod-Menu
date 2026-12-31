@@ -169,7 +169,22 @@ int TestCursorClipTracker() {
     // 菜单关闭时游戏的调用照常放行
     // While the menu is closed the game's calls pass through
     XI_EXPECT(tracker.OnGameClip(&requested, false, forward) == TRUE && forwarded == 2);
+    XI_EXPECT(!tracker.EndMenu(true, apply) && !tracker.ApplyDeferred(apply));
     XI_EXPECT(applied.size() == 2);
+    RECT saved{};
+    tracker.BeginMenu(&atOpen, screen);
+    XI_EXPECT(tracker.ReadClip(saved) && EqualRect(&saved, &atOpen));
+    tracker.Invalidate();
+    XI_EXPECT(!tracker.ReadClip(saved) && !tracker.EndMenu(true, apply));
+    tracker.BeginMenu(&atOpen, screen);
+    XI_EXPECT(!tracker.EndMenu(false, apply));
+    tracker.Invalidate();
+    XI_EXPECT(!tracker.ApplyDeferred(apply) && applied.size() == 2);
+    tracker.BeginMenu(&atOpen, screen);
+    tracker.Invalidate();
+    XI_EXPECT(tracker.OnGameClip(&requested, true, forward));
+    XI_EXPECT(tracker.ReadClip(saved) && EqualRect(&saved, &requested));
+    XI_EXPECT(tracker.EndMenu(true, apply) && EqualRect(&applied.back(), &requested));
     return 0;
 }
 

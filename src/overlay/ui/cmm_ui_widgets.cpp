@@ -201,6 +201,65 @@ void DrawPaginationDots(const RenderContext& ctx, float centerX, float dotY,
     }
 }
 
+// [GameCSS] templatecommon.css:479-492 .keyguide-disable-icon.cpp-checked：按下后播放 0.25s 白色外扩缩放特效，
+// 直接绘制对应按键的游戏原版独立贴图（手柄圆环、PS 触控板、LB/RB/LT/RT、方键、宽键）。
+// [GameCSS] templatecommon.css:479-492 .keyguide-disable-icon.cpp-checked: plays a 0.25s white outward scale effect on press,
+// drawing the matching native game texture directly (gamepad ring, PS center, LB/RB/LT/RT, square key, wide key).
+SpriteId ResolveKeyguidePressSprite(bool gamepad, const gfx::Rect& iconSrc, float iconW, float iconH) {
+    if (gamepad) {
+        auto sameOrigin = [&](float x, float y) {
+            return std::fabs(iconSrc.left - x) < 1.0f && std::fabs(iconSrc.top - y) < 1.0f;
+        };
+        // [GameXML] cd_icon_keyguide_00.xml:58-63,74-75：按图标坐标识别 PS5/Xbox 的肩键、扳机与 PS 触控板。
+        // [GameXML] cd_icon_keyguide_00.xml:58-63,74-75: match PS5/Xbox bumpers, triggers and PS touchpad by atlas origin.
+        if (sameOrigin(329.0f, 165.0f)) return SpriteId::KeyguidePress_Center;
+        if (sameOrigin(165.0f, 247.0f) || sameOrigin(493.0f, 329.0f)) return SpriteId::KeyguidePress_LB;
+        if (sameOrigin(411.0f, 165.0f) || sameOrigin(411.0f, 739.0f)) return SpriteId::KeyguidePress_RB;
+        if (sameOrigin(165.0f, 821.0f) || sameOrigin(411.0f, 575.0f)) return SpriteId::KeyguidePress_LT;
+        if (sameOrigin(247.0f, 411.0f) || sameOrigin(493.0f, 575.0f)) return SpriteId::KeyguidePress_RT;
+        return SpriteId::KeyguidePress_Circle;
+    }
+    return (iconW > iconH * 1.15f) ? SpriteId::KeyguidePress_Space : SpriteId::KeyguidePress_Key;
+}
+
+void DrawKeyguidePressEffect(const RenderContext& ctx, const gfx::Rect& iconRect, SpriteId spriteId, ULONGLONG pressTick) {
+    if (!ctx.dc || pressTick == 0) return;
+    constexpr ULONGLONG kDurationMs = 250;
+    const ULONGLONG elapsed = ctx.frameTick >= pressTick ? ctx.frameTick - pressTick : 0;
+    if (elapsed >= kDurationMs) return;
+
+    const float iconW = iconRect.right - iconRect.left;
+    const float iconH = iconRect.bottom - iconRect.top;
+    if (iconW <= 0.0f || iconH <= 0.0f) return;
+
+    const SpriteInfo info = GetSpriteInfo(spriteId);
+    if (!OverlayAssets::Instance().HasAtlas(info.atlas)) return;
+
+    const float t = static_cast<float>(elapsed) / static_cast<float>(kDurationMs);
+    // [GameCSS] templatecommon.css:479-481 .cpp-checked 引用的 fx_ui_interaction_click_key.pae 中，粒子寿命为 250ms。
+    // [GameCSS] templatecommon.css:479-481 .cpp-checked references fx_ui_interaction_click_key.pae with a 250 ms particle lifetime.
+    // [GamePAE] EmitterCurveData 5 的均匀缩放采样。以 CSS 图标框为基准，保留先快后慢的相对尺寸变化。
+    // [GamePAE] Uniform scale samples from EmitterCurveData 5. Use the CSS icon box as the reference for the relative expansion.
+    constexpr float sizes[]{.345215f, .611328f, .806641f, .912598f, .948242f, .982422f,
+                            1.015625f, 1.046875f, 1.076172f, 1.103516f, 1.127930f, 1.149414f,
+                            1.166992f, 1.181641f, 1.191406f, 1.198242f, 1.200195f};
+    const float sample = t * (std::size(sizes) - 1);
+    const auto i = static_cast<std::size_t>(sample);
+    const float scale = sizes[i] + (sizes[i + 1] - sizes[i]) * (sample - i);
+    const float fade = 1.0f - t;
+
+    // [GameCSS] cdcommon.css:286,301,303,306,352,414 方键 40×40、宽键 50×30、小键 32×32。
+    // [GameCSS] cdcommon.css:286,301,303,306,352,414 define 40×40 regular, 50×30 wide and 32×32 small key boxes.
+    // [GameCSS] gamecommon.css:119,123 .ui-view-max-size-21-9 与 .reference-size 只通过视口变换缩放一次。
+    // [GameCSS] gamecommon.css:119,123 .ui-view-max-size-21-9 and .reference-size apply the viewport transform once.
+    const float cx = (iconRect.left + iconRect.right) * 0.5f;
+    const float cy = (iconRect.top + iconRect.bottom) * 0.5f;
+    const float halfW = iconW * 0.5f * scale;
+    const float halfH = iconH * 0.5f * scale;
+    const gfx::Rect destRect = gfx::MakeRect(cx - halfW, cy - halfH, cx + halfW, cy + halfH);
+    OverlayAssets::Instance().DrawAtlasRegion(ctx.dc, info.atlas, AtlasSourceRect(info), destRect, fade);
+}
+
 // 按目标高度等比缩放绘制图集中的按键图标，可选通过 outWidth 返回实际绘制宽度
 // Draws a key icon from an atlas scaled to the target height (aspect preserved), optionally returning the drawn width via outWidth
 void DrawKeyIconFitted(gfx::Surface* dc, AtlasId atlas, const gfx::Rect& src,
@@ -1230,13 +1289,21 @@ void RenderSettingRowCore(const RenderContext& ctx, std::size_t index, const Dis
                 const bool pad = (ctx.device == InputDevice::Gamepad);
                 const KeyIconRect kr = pad ? PadIconRectForBit(14) : KeyIconRectForVK('F');
                 if (kr.valid) {
-                    // [GameCSS] cdcommon.css:431 .small-keyguide (32x32)
-                    // [GameCSS] cdcommon.css:431 .small-keyguide (32x32)
+                    // [GameCSS] cdcommon.css:414 .small-keyguide 使用 32×32 的图标框。
+                    // [GameCSS] cdcommon.css:414 .small-keyguide uses a 32×32 icon box.
                     constexpr float kInlineIconH = 32.0f;
                     const float iconW = kInlineIconH * (kr.w / std::max(1.0f, kr.h));
+                    const float iconLeft = row.bounds.right - 23.0f - iconW;
+                    const float iconTop = std::floor(cy - kInlineIconH * 0.5f);
+                    const gfx::Rect iconRect = gfx::MakeRect(std::floor(iconLeft), iconTop,
+                                                             std::floor(iconLeft + iconW), iconTop + kInlineIconH);
+                    const gfx::Rect iconSrc = gfx::MakeRect(kr.x, kr.y, kr.x + kr.w, kr.y + kr.h);
                     DrawKeyIconFitted(ctx.dc, pad ? AtlasId::Keyguide00 : AtlasId::Keyguide01,
-                                      gfx::MakeRect(kr.x, kr.y, kr.x + kr.w, kr.y + kr.h),
-                                      row.bounds.right - 23.0f - iconW, cy, kInlineIconH, 0.94f, nullptr);
+                                      iconSrc, iconLeft, cy, kInlineIconH, 0.94f, nullptr);
+                    if (!embedded && index == ctx.pressedButtonRowIndex && ctx.pressedButtonRowTick != 0) {
+                        DrawKeyguidePressEffect(ctx, iconRect, ResolveKeyguidePressSprite(pad, iconSrc, iconW, kInlineIconH),
+                                                ctx.pressedButtonRowTick);
+                    }
                 }
             }
             break;
@@ -1503,10 +1570,10 @@ void RenderSelectionDots(const RenderContext& ctx, float centerX, float dotY, st
 
 // 渲染全屏暗色遮罩背景（对齐游戏双层结构：MainMenuDimmedView.html #222325 噪点层 + SettingsView.html #171717 0.8 叠加，保留细腻羊皮纸颗粒与底层微透感）
 // Renders the full-screen dark backdrop (aligned with game two-layer stack: MainMenuDimmedView #222325 noise + SettingsView #171717 veil, preserving fine grain & subtle bleed-through)
-void RenderBackdrop(const RenderContext& ctx, float screenW, float screenH) {
+void RenderBackdrop(const RenderContext& ctx, float renderW, float renderH) {
     const auto page = ModRegistry::Instance().GetActiveCustomPage();
     if (page.active && (page.flags & CRIMSON_PAGE_TRANSPARENT)) return;
-    const gfx::Rect full = gfx::MakeRect(0.0f, 0.0f, screenW, screenH);
+    const gfx::Rect full = gfx::MakeRect(0.0f, 0.0f, renderW, renderH);
     auto& assets = OverlayAssets::Instance();
     const auto config = HostConfigStore::Instance().GetSnapshot();
 
@@ -2005,9 +2072,9 @@ void LayoutModalKeyguides(const UiTheme& theme, ModalActionBar& actions, const g
     }
 }
 
-void RenderKeyguideButton(const RenderContext& ctx, const KeyguideButton& kg, bool focused) {
-    const bool hover = ctx.keyguidesInteractive && ctx.mouseValid && HitTestKeyguide(kg,ctx.mouseX,ctx.mouseY);
-    focused=focused && ctx.keyguidesInteractive;
+// [GameHTML] keyguide.thtml:52-57 #KeyGuideButtonIcon 与按压特效使用同一图标矩形。
+// [GameHTML] keyguide.thtml:52-57 #KeyGuideButtonIcon shares its rectangle with the press effect.
+static gfx::Rect KeyguideIconRect(const KeyguideButton& kg) {
     const float cy = (kg.bounds.top + kg.bounds.bottom) * 0.5f;
     const auto icon = Layout::ComputeBottomKeyguideIconMetrics(kg.iconAtlas == AtlasId::Keyguide01, kg.iconSrc);
     // [GameCSS] cdcommon.css:369,371 宽键四边 margin:2px；templatecommon.css:519 的组右 margin:10px 不属于可见内容。
@@ -2015,8 +2082,37 @@ void RenderKeyguideButton(const RenderContext& ctx, const KeyguideButton& kg, bo
     const float iconLeft = kg.iconOnRight
         ? (kg.bounds.right - Layout::kKeyguideGroupRightMargin - icon.margin - icon.width)
         : (kg.bounds.left + icon.margin);
-    const gfx::Rect iconRect = gfx::MakeRect(iconLeft, cy - icon.height * 0.5f,
+    return gfx::MakeRect(iconLeft, cy - icon.height * 0.5f,
                                           iconLeft + icon.width, cy + icon.height * 0.5f);
+}
+
+void CaptureKeyguidePress(KeyguidePress& press, const KeyguideButton& key, ULONGLONG now) {
+    if (key.bounds.right <= key.bounds.left || key.bounds.bottom <= key.bounds.top) return;
+    const auto icon = KeyguideIconRect(key);
+    press = {icon, ResolveKeyguidePressSprite(key.iconAtlas == AtlasId::Keyguide00, key.iconSrc,
+             icon.right - icon.left, icon.bottom - icon.top), now};
+}
+
+void CaptureKeyguidePress(KeyguidePress& press, const std::vector<KeyguideButton>& guides,
+                          OverlayAction action, ULONGLONG now) {
+    if (action == OverlayAction::None) return;
+    for (const auto& key : guides) {
+        if (key.action != action || key.holdMs) continue;
+        CaptureKeyguidePress(press, key, now);
+        return;
+    }
+}
+
+void RenderKeyguidePress(const RenderContext& ctx, const KeyguidePress& press) {
+    DrawKeyguidePressEffect(ctx, press.icon, press.sprite, press.tick);
+}
+
+void RenderKeyguideButton(const RenderContext& ctx, const KeyguideButton& kg, bool focused) {
+    const bool hover = ctx.keyguidesInteractive && ctx.mouseValid && HitTestKeyguide(kg,ctx.mouseX,ctx.mouseY);
+    focused=focused && ctx.keyguidesInteractive;
+    const float cy = (kg.bounds.top + kg.bounds.bottom) * 0.5f;
+    const auto icon = Layout::ComputeBottomKeyguideIconMetrics(kg.iconAtlas == AtlasId::Keyguide01, kg.iconSrc);
+    const auto iconRect = KeyguideIconRect(kg);
     if (!kg.iconOnRight && ctx.keyguidesInteractive && (hover || focused || kg.holding)) {
         // [GameHTML] keyguide.thtml:40-50：长按计时与悬停层独立，按下不能令已展开的高光消失后重播。
         // [GameHTML] keyguide.thtml:40-50: hold timing and hover layers are independent; pressing must not erase and restart an established highlight.
@@ -2212,7 +2308,7 @@ void RenderCustomTab(const RenderContext& ctx, const RegisteredCustomPageBinding
 void RenderModalBackdrop(const RenderContext& ctx, float alpha) {
     const auto& vp = ctx.viewport;
     const gfx::Rect bounds{-vp.originX / vp.scale, -vp.originY / vp.scale,
-                            (vp.screenW - vp.originX) / vp.scale, vp.ContentHeight()};
+                            (vp.renderW - vp.originX) / vp.scale, vp.ContentHeight()};
     ctx.dc->FillRectangle(bounds, ctx.theme->BrushByColor(gfx::MakeColor(25.0f/255, 32.0f/255, 33.0f/255, 0.9f * alpha)));
 }
 
@@ -2853,8 +2949,8 @@ gfx::Rect LayoutRowTooltip(const RenderContext& ctx, float textWidth, float text
     // Convert the visible area to design coordinates so centered letterbox margins can also hold the tooltip.
     const float left = -vp.originX / vp.scale + kTooltipMargin;
     const float top = -vp.originY / vp.scale + kTooltipMargin;
-    const float right = (vp.screenW - vp.originX) / vp.scale - kTooltipMargin;
-    const float bottom = std::min((vp.screenH - vp.originY) / vp.scale, vp.ContentHeight()) - kTooltipMargin;
+    const float right = (vp.renderW - vp.originX) / vp.scale - kTooltipMargin;
+    const float bottom = std::min((vp.renderH - vp.originY) / vp.scale, vp.ContentHeight()) - kTooltipMargin;
     const float w = textWidth + kTooltipPadX * 2.0f, h = textHeight + kTooltipPadY * 2.0f;
     float x = 0, y = 0;
     if (tip.pointer) {
@@ -3297,8 +3393,8 @@ void RenderMouseClickEffect(const RenderContext& ctx) {
     // 绘制目标的椭圆描边宽度按设备像素解释，需乘以视口缩放比例以匹配缩放后的半径。
     // [GameCSS] gamecommon.css:78 .reference-size: reuse the cursor viewport transform and convert the client press position once;
     // the drawing target interprets ellipse stroke width in device pixels, so scale it by viewport.scale to match the scaled radius.
-    const auto center = gfx::MakePoint(ctx.viewport.ScreenToVirtualX(ctx.clickEffect->clientX) + frame.centerOffset,
-                                    ctx.viewport.ScreenToVirtualY(ctx.clickEffect->clientY) + frame.centerOffset);
+    const auto center = gfx::MakePoint(ctx.viewport.ClientToVirtualX(ctx.clickEffect->clientX) + frame.centerOffset,
+                                    ctx.viewport.ClientToVirtualY(ctx.clickEffect->clientY) + frame.centerOffset);
     const float strokeScale = ctx.viewport.scale > 0.0f ? ctx.viewport.scale : 1.0f;
     ctx.dc->DrawEllipse(gfx::MakeEllipse(center, frame.radius, frame.radius), brush, frame.strokeWidth * strokeScale);
     brush->SetOpacity(previousOpacity);

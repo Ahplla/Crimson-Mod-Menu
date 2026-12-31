@@ -1476,7 +1476,7 @@ bool RenderPage(Page page, unsigned width, unsigned height, const std::string& l
             // 组织层在每帧记录前清成透明，与生产路径一致。
             // The compositor clears to transparent before recording a frame, as production does.
             surface.Clear({0.0f, 0.0f, 0.0f, 0.0f});
-            if (!renderer.RenderFrame(&surface, static_cast<float>(width), static_cast<float>(height), language))
+            if (!renderer.RenderFrame(&surface, cmm::ui::ComputeViewportMetrics(static_cast<float>(width), static_cast<float>(height)), language))
                 return false;
             if (!record.batch.AcceptedAll()) return false;
             if (sleepMs) Sleep(sleepMs);
@@ -1874,7 +1874,7 @@ int TestHeadlessRenderAutoSaveToast() {
         for (int i = 0; i < frames; ++i) {
             record.Begin();
             surface.Clear({0.0f, 0.0f, 0.0f, 0.0f});
-            if (!renderer.RenderFrame(&surface, static_cast<float>(kWidth), static_cast<float>(kHeight), language))
+            if (!renderer.RenderFrame(&surface, cmm::ui::ComputeViewportMetrics(static_cast<float>(kWidth), static_cast<float>(kHeight)), language))
                 return false;
             if (!record.batch.AcceptedAll()) return false;
             if (sleepMs) Sleep(sleepMs);
@@ -1912,13 +1912,13 @@ int TestHeadlessRenderAutoSaveToast() {
     const uint64_t toastStartMs = GetTickCount64();
     record.Begin();
     surface.Clear({0.0f, 0.0f, 0.0f, 0.0f});
-    renderer.Controller().RenderToasts(&surface, static_cast<float>(kWidth), static_cast<float>(kHeight), language,
+    renderer.Controller().RenderToasts(&surface, cmm::ui::ComputeViewportMetrics(static_cast<float>(kWidth), static_cast<float>(kHeight)), language,
                                         toastStartMs);
 
     record.Begin();
     surface.Clear({0.0f, 0.0f, 0.0f, 0.0f});
-    HEADLESS_EXPECT(renderer.RenderFrame(&surface, static_cast<float>(kWidth), static_cast<float>(kHeight), language));
-    renderer.Controller().RenderToasts(&surface, static_cast<float>(kWidth), static_cast<float>(kHeight), language,
+    HEADLESS_EXPECT(renderer.RenderFrame(&surface, cmm::ui::ComputeViewportMetrics(static_cast<float>(kWidth), static_cast<float>(kHeight)), language));
+    renderer.Controller().RenderToasts(&surface, cmm::ui::ComputeViewportMetrics(static_cast<float>(kWidth), static_cast<float>(kHeight)), language,
                                         toastStartMs + 300ULL);
     HEADLESS_EXPECT(record.batch.AcceptedAll());
 

@@ -141,7 +141,7 @@ bool ResolveItemByKey(const std::string& modId, const std::string& tabKey, const
 }
 }
 
-bool UiController::ProcessTabActions(std::vector<OverlayAction>& actions, MouseState& mouse) {
+bool UiController::ProcessTabActions(std::vector<OverlayAction>& actions, MouseState& mouse, ULONGLONG now) {
     auto& input = OverlayInput::Instance();
     const auto presses = input.ConsumeShortcutPresses();
     if (m_model.radialSelection || !m_model.inDetail || m_model.isEditingText || m_model.capturingRowIndex != SIZE_MAX ||
@@ -170,6 +170,10 @@ bool UiController::ProcessTabActions(std::vector<OverlayAction>& actions, MouseS
             if (code == OverlayAction::ResetDefault) m_model.resetHold.Cancel();
             if (code == OverlayAction::SaveSettings) m_model.saveHold.Cancel();
         }
+    }
+    if (!selected.empty()) {
+        for (const auto& guide : m_model.keyguides)
+            if (guide.tab_action == selected) Widgets::CaptureKeyguidePress(m_guidePress, guide, now);
     }
     if (mouse.leftClicked) for (const auto& guide : m_model.keyguides)
         if (!guide.tab_action.empty() && Widgets::HitTestKeyguide(guide,mouse.x,mouse.y)) selected = guide.tab_action;
@@ -292,6 +296,8 @@ void UiController::NotifyOpened() {
     // [GameCSS] cdcommon.css:7 #MainMenuDimmedView.cpp-show-panel opens the menu.
     audio::Play(CRIMSON_SOUND_MENU_OPEN);
     m_clickEffect = {};
+    m_guidePress = {};
+    m_pressedButtonRowTick = 0;
     m_model.saveHold = {};
     m_model.resetHold = {};
     m_model.holdScope.clear();
@@ -1543,9 +1549,9 @@ void UiController::BuildVirtualKeyboardLayout(const ViewportMetrics& vp) {
     const float keyH = 72.0f, gap = 8.0f, padX = 20.0f, padTop = 16.0f, padBot = 16.0f;
     const float toolbarH = 36.0f;
     const float panelLeft = -vp.originX / vp.scale;
-    const float panelW = vp.screenW / vp.scale;
+    const float panelW = vp.renderW / vp.scale;
     const float panelH = padTop + toolbarH + gap + rows * (keyH + gap) - gap + padBot;
-    const float panelBottom = (vp.screenH - vp.originY) / vp.scale;
+    const float panelBottom = (vp.renderH - vp.originY) / vp.scale;
     const float panelTop = panelBottom - panelH;
     vk.panelBounds = gfx::MakeRect(panelLeft, panelTop, panelLeft + panelW, panelBottom);
     vk.previewBounds = {};
@@ -3724,7 +3730,11 @@ void UiController::ProcessHoldInputs(std::vector<OverlayAction>& actions, MouseS
         for (int i=0;i<count;++i) {
             auto& key=bar.keyguides[i];auto& hold=bar.holds[i];
             const auto state=Widgets::ReadKeyguideInput(m_model,key,actions,mouse,i==bar.selectedButton,!m_model.savePrompt.active);
-            if (Widgets::UpdateKeyguideHold(key,hold,state,interrupted || (mouse.leftClicked && !state.hovered),now)) bar.pendingChoice=i;
+            if (Widgets::UpdateKeyguideHold(key,hold,state,interrupted || (mouse.leftClicked && !state.hovered),now)) {
+                bar.pendingChoice=i;
+                if (!(state.hovered && (mouse.leftClicked || mouse.leftDown)))
+                    Widgets::CaptureKeyguidePress(m_guidePress, key, now);
+            }
         }
         return;
     }
@@ -4699,9 +4709,9 @@ UiController* UiController::ActiveRenderController() noexcept {
     return t_activeRenderController;
 }
 
-bool UiController::RenderFrame(gfx::Surface* dc, float screenWidth, float screenHeight,
+bool UiController::RenderFrame(gfx::Surface* dc, ViewportMetrics vp,
                                const std::string& currentLanguage) {
-    if (!dc || screenWidth <= 0.0f || screenHeight <= 0.0f) return true;
+    if (!dc) return true;
     (void)FontLoader::Instance().IsReady();
 
     m_theme.EnsureResources(dc, m_selfModule, currentLanguage);
@@ -4754,17 +4764,6 @@ bool UiController::RenderFrame(gfx::Surface* dc, float screenWidth, float screen
     // [GameCSS] itemlist.css:40,44: row focus follows native hover state, with no additional breathing animation.
     const float focusPulse = 0.0f;
 
-    float clientW = screenWidth;
-    float clientH = screenHeight;
-    if (HWND attached = OverlayInput::Instance().GetAttachedWindow(); attached && IsWindow(attached)) {
-        RECT crc{};
-        if (GetClientRect(attached, &crc) && (crc.right - crc.left) > 0 && (crc.bottom - crc.top) > 0) {
-            clientW = static_cast<float>(crc.right - crc.left);
-            clientH = static_cast<float>(crc.bottom - crc.top);
-        }
-    }
-    ViewportMetrics vp = ComputeViewportMetrics(screenWidth, screenHeight, clientW, clientH);
-
     const auto hostCfg = HostConfigStore::Instance().GetSnapshot();
     InputDevice dev = hostCfg.force_gamepad_ui ? InputDevice::Gamepad : OverlayInput::Instance().GetActiveDevice();
     const bool inputBlocked = m_dialogBlocking || ModRegistry::Instance().GetActiveDialog() != nullptr;
@@ -4778,8 +4777,8 @@ bool UiController::RenderFrame(gfx::Surface* dc, float screenWidth, float screen
     // Convert screen coordinates into the virtual coordinate space used by layout hit-testing
     ++m_frameNumber;
     MouseState virtualMouse = mouse;
-    virtualMouse.x = vp.ScreenToVirtualX(mouse.x);
-    virtualMouse.y = vp.ScreenToVirtualY(mouse.y);
+    virtualMouse.x = vp.ClientToVirtualX(mouse.x);
+    virtualMouse.y = vp.ClientToVirtualY(mouse.y);
     m_frameMouse = virtualMouse;
     if (m_model.externalEditor && !m_model.externalEditor->alive) CancelTextEdit();
 
@@ -4828,9 +4827,27 @@ bool UiController::RenderFrame(gfx::Surface* dc, float screenWidth, float screen
             virtualMouse.leftClicked = false;
             virtualMouse.rightClicked = false;
         }
-        // 关闭请求仍绘制当前帧；调用方在提交完整帧后切换淡出状态。
-        // Draw the current frame even on close; the caller begins fading after submitting a complete frame.
-        const bool tabAction = ProcessTabActions(actions, virtualMouse);
+        // [GameCSS] templatecommon.css:479-492 .cpp-checked 只响应按键。在搜索、切页或变更轮盘条目之前保存图标。
+        // [GameCSS] templatecommon.css:479-492 .cpp-checked responds only to keys. Capture the icon before search, navigation or wheel edits.
+        const bool tabAction = ProcessTabActions(actions, virtualMouse, nowTick);
+        if (!tabAction && !m_model.savePrompt.active && !m_model.confirmModal.active) {
+            const auto& guides = m_model.search.active ? m_model.search.actions.keyguides :
+                m_model.fileBrowser.active && m_model.fileBrowser.driveMenuOpen ?
+                    m_model.fileBrowser.driveActions.keyguides : m_model.keyguides;
+            for (auto action : actions) {
+                if (action == OverlayAction::EditPath && !m_model.fileBrowser.active)
+                    action = OverlayAction::RadialAdd;
+                Widgets::CaptureKeyguidePress(m_guidePress, guides, action, nowTick);
+                if (action == OverlayAction::Activate && !m_model.search.active && !m_model.fileBrowser.active &&
+                    !m_model.multilineModal.active && m_model.selectedRowIndex < m_model.rows.size()) {
+                    const auto& row = m_model.rows[m_model.selectedRowIndex];
+                    if (row.kind == RowKind::Button && !row.item.read_only) {
+                        m_pressedButtonRowIndex = m_model.selectedRowIndex;
+                        m_pressedButtonRowTick = nowTick;
+                    }
+                }
+            }
+        }
         if (tabAction) std::erase_if(actions, [](OverlayAction action) {
             return action != OverlayAction::ToggleOpen && action != OverlayAction::QuitGame &&
                 action != OverlayAction::PrevTab && action != OverlayAction::NextTab;
@@ -5068,10 +5085,12 @@ bool UiController::RenderFrame(gfx::Surface* dc, float screenWidth, float screen
     ctx.modalAlpha = modalAlpha;
     ctx.modalBtnAlpha = modalBtnAlpha;
     ctx.keyguidesInteractive = !inputBlocked;
+    ctx.pressedButtonRowIndex = m_pressedButtonRowIndex;
+    ctx.pressedButtonRowTick = m_pressedButtonRowTick;
 
     m_currentContext = &ctx;
     dc->SetTransform(gfx::Matrix{});
-    Widgets::RenderBackdrop(ctx, screenWidth, screenHeight);
+    Widgets::RenderBackdrop(ctx, vp.renderW, vp.renderH);
 
     // 纯透明度淡入淡出，不做上下平移动画
     // Pure opacity fade in/out, no vertical slide animation
@@ -5265,6 +5284,7 @@ bool UiController::RenderFrame(gfx::Surface* dc, float screenWidth, float screen
 
     // [GameHTML] clickeffectpanel.html:69-73 的独立点击层覆盖控件；gamecursorscreenwidget.css:1 的 z-index:100 光标最后绘制。
     // [GameHTML] clickeffectpanel.html:69-73 places clicks above controls; gamecursorscreenwidget.css:1 z-index:100 keeps the cursor last.
+    Widgets::RenderKeyguidePress(ctx, m_guidePress);
     Widgets::RenderMouseClickEffect(ctx);
     if (!inputBlocked) Widgets::RenderCursor(ctx);
 

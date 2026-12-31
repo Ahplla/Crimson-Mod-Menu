@@ -5,9 +5,9 @@
 #include "overlay/cmm_overlay_assets.h"
 
 namespace cmm::ui {
-void UiController::RenderToasts(gfx::Surface* dc, float width, float height,
+void UiController::RenderToasts(gfx::Surface* dc, const ViewportMetrics& vp,
                               const std::string& language, uint64_t now) {
-    if (!dc || width<=0 || height<=0) return;
+    if (!dc) return;
     (void)FontLoader::Instance().IsReady();
     m_theme.EnsureResources(dc,m_selfModule,language);
     if (!m_theme.FormatToastShort() || !m_theme.FormatToastPanel() || !m_theme.FormatToastTitle() ||
@@ -28,7 +28,6 @@ void UiController::RenderToasts(gfx::Surface* dc, float width, float height,
     // [GameHTML] alertsystemoverview.html:26,29; [GameCSS] gamecommon.css:138,140,143: full-viewport scale containers and top-left and top-center origins.
     // 模组通知复用宿主现有视口比例；游戏 cpp-ui-hud-scale-layer 的用户缩放值未在此读取。
     // Mod notifications reuse the host viewport scale; the game's cpp-ui-hud-scale-layer user scale is not read here.
-    const auto vp=ComputeViewportMetrics(width,height);
     // 绘制目标返回当前变换的只读引用，拷贝一份供绘制结束后复原。
     // The drawing target returns its transform by const reference; copy it for restoring afterwards.
     const gfx::Matrix saved=dc->GetTransform();

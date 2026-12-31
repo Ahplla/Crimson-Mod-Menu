@@ -24,13 +24,14 @@ struct NativeInputTestAccess {
     static void Frame(UiController& c, ULONGLONG now) {
         auto actions = OverlayInput::Instance().ConsumePendingActions();
         MouseState mouse{};
-        if (c.ProcessTabActions(actions, mouse)) actions.clear();
+        if (c.ProcessTabActions(actions, mouse, now)) actions.clear();
         c.ProcessHoldInputs(actions, mouse, now);
         c.ProcessInputs(ComputeViewportMetrics(1920,1080), actions, mouse, "eng");
     }
     static void Edit(UiController& c, const MouseState& mouse) { c.ProcessTextEditInput(ComputeViewportMetrics(320,200),{},mouse); }
     static void Key(UiController& c, VirtualKeyKind kind) { VirtualKeyCell key{}; key.kind=kind; c.ActivateVirtualKey(key,1024); }
     static UiModel& Model(UiController& c) { return c.m_model; }
+    static const KeyguidePress& Press(const UiController& c) { return c.m_guidePress; }
     static void Mouse(UiController& c, const MouseState& m) { c.ProcessInputs(ComputeViewportMetrics(1920,1080),{},m,"eng"); }
     static void Process(UiController& c, std::vector<OverlayAction>& a, MouseState& m, ULONGLONG t) { c.ProcessHoldInputs(a,m,t); }
     static void Search(UiController& c) { c.OpenSearchModal(); }
@@ -935,6 +936,43 @@ int TestNativeKeyguideAndTabs() {
         theme.EnsureResources(target,GetModuleHandleW(nullptr),"eng");
         RenderContext ctx;
         ctx.dc=target;ctx.theme=&theme;
+        // [GameCSS] cdcommon.css:286,301,303,306 和 gamecommon.css:119 方键以 40×40 为起点，超宽屏也只缩放一次。
+        // [GameCSS] cdcommon.css:286,301,303,306 and gamecommon.css:119 start at 40×40 with one transform even on ultrawide screens.
+        for (unsigned vk : {'V', 'F', 'T', 'X'}) {
+            const auto key = KeyIconRectForVK(vk);
+            KeyguideButton button;
+            button.iconSrc = {key.x, key.y, key.x + key.w, key.y + key.h};
+            button.bounds = {60, 60, 180, 100};
+            KeyguidePress press;
+            Widgets::CaptureKeyguidePress(press, button, 1000);
+            NATIVE_CHECK(press.sprite == SpriteId::KeyguidePress_Key && press.icon.left == 60 && press.icon.right == 100);
+            for (const auto vp : {ComputeViewportMetrics(1920,1080), ComputeViewportMetrics(2520,1080),
+                                  ComputeViewportMetrics(3440,1440), ComputeViewportMetrics(5120,1440)}) {
+                ctx.viewport = vp;
+                ctx.frameTick = 1125;
+                record.Begin();
+                target->SetTransform(gfx::Matrix::Scale(vp.scale, vp.scale));
+                Widgets::RenderKeyguidePress(ctx, press);
+                NATIVE_CHECK(record.Instances().size() == 1);
+                const auto& bounds = record.Instances().front().bounds;
+                NATIVE_CHECK(std::fabs(bounds[2] - bounds[0] - 40 * 1.076172f * vp.scale) < 0.01f);
+                NATIVE_CHECK(std::fabs(bounds[3] - bounds[1] - 40 * 1.076172f * vp.scale) < 0.01f);
+            }
+            target->SetTransform(gfx::Matrix{});
+            ctx.frameTick = 1080;
+            record.Begin();
+            target->Clear(gfx::MakeColor(0,0,0,0));
+            Widgets::RenderKeyguidePress(ctx, press);
+            NATIVE_CHECK(capture(partial));
+            unsigned white = 0;
+            for (std::size_t i = 0; i < partial.size(); i += 4)
+                if (partial[i] > 20 && partial[i+1] > 20 && partial[i+2] > 20 && partial[i+3] > 20) ++white;
+            NATIVE_CHECK(white > 20);
+            ctx.frameTick = 1250;
+            record.Begin();
+            Widgets::RenderKeyguidePress(ctx, press);
+            NATIVE_CHECK(record.Instances().empty());
+        }
         for (bool pad : {false,true}) {
             const auto icon=GetSpriteInfo(pad ? SpriteId::Pad_Y : SpriteId::Key_R);
             KeyguideButton button;
@@ -1182,7 +1220,7 @@ int TestNativeKeyguideAndTabs() {
             NATIVE_CHECK(NativeInputTestAccess::Exit(searchController,5)->fileBrowser.currentDir=="C:\\");
             NativeInputTestAccess::Expire(searchController);
             record.Begin();
-            NATIVE_CHECK(searchController.RenderFrame(target,1920,1080,"eng"));
+            NATIVE_CHECK(searchController.RenderFrame(target, cmm::ui::ComputeViewportMetrics(1920, 1080),"eng"));
             NATIVE_CHECK(record.batch.AcceptedAll());
             for (unsigned id=1;id<=5;++id) NATIVE_CHECK(!NativeInputTestAccess::Exit(searchController,id));
             input.Reset();input.SetTextEditing(false);
@@ -1295,7 +1333,7 @@ int TestNativeKeyguideAndTabs() {
         // Frame 1 on the mod menu (activeTabIndex == 0)
         s_tabAnimFakeTick = 500;
         animRecord.Begin();
-        NATIVE_CHECK(animCtrl.RenderFrame(&animRecord.surface, 1920, 1080, "eng"));
+        NATIVE_CHECK(animCtrl.RenderFrame(&animRecord.surface, cmm::ui::ComputeViewportMetrics(1920, 1080), "eng"));
         NATIVE_CHECK(!animModel.inDetail);
         NATIVE_CHECK(animModel.activeTabIndex == 0);
         NATIVE_CHECK(animModel.tabAnimStartTick == 500);
@@ -1306,7 +1344,7 @@ int TestNativeKeyguideAndTabs() {
         s_tabAnimFakeTick = 1000;
         NATIVE_CHECK(NativeInputTestAccess::SelectTab(animCtrl, "tab_anim_mod", "general"));
         animRecord.Begin();
-        NATIVE_CHECK(animCtrl.RenderFrame(&animRecord.surface, 1920, 1080, "eng"));
+        NATIVE_CHECK(animCtrl.RenderFrame(&animRecord.surface, cmm::ui::ComputeViewportMetrics(1920, 1080), "eng"));
         NATIVE_CHECK(animModel.inDetail);
         NATIVE_CHECK(animModel.activeTabIndex == 0);
         NATIVE_CHECK(animModel.tabAnimStartTick == 1000);
@@ -1318,7 +1356,7 @@ int TestNativeKeyguideAndTabs() {
         s_tabAnimFakeTick = 1500;
         NATIVE_CHECK(NativeInputTestAccess::SelectTab(animCtrl, "tab_anim_mod", "advanced"));
         animRecord.Begin();
-        NATIVE_CHECK(animCtrl.RenderFrame(&animRecord.surface, 1920, 1080, "eng"));
+        NATIVE_CHECK(animCtrl.RenderFrame(&animRecord.surface, cmm::ui::ComputeViewportMetrics(1920, 1080), "eng"));
         NATIVE_CHECK(animModel.activeTabIndex == 1);
         NATIVE_CHECK(animModel.tabAnimStartTick == 1500);
         NATIVE_CHECK(animModel.tabExitingIndex == 0);
@@ -1329,13 +1367,51 @@ int TestNativeKeyguideAndTabs() {
         s_tabAnimFakeTick = 2000;
         NativeInputTestAccess::ReturnToList(animCtrl);
         animRecord.Begin();
-        NATIVE_CHECK(animCtrl.RenderFrame(&animRecord.surface, 1920, 1080, "eng"));
+        NATIVE_CHECK(animCtrl.RenderFrame(&animRecord.surface, cmm::ui::ComputeViewportMetrics(1920, 1080), "eng"));
         NATIVE_CHECK(!animModel.inDetail);
         NATIVE_CHECK(animModel.activeTabIndex == 0);
         NATIVE_CHECK(animModel.tabAnimStartTick == 2000);
         NATIVE_CHECK(animModel.tabExitingIndex == SIZE_MAX);
         NATIVE_CHECK(!NativeInputTestAccess::TabHeaderAnimActive(animCtrl));
 
+        // [GameHTML] keyguide.thtml:56-57 进入新页后保留原图标的按压反馈，点击相同提示只执行操作。
+        // [GameHTML] keyguide.thtml:56-57 retain the pressed icon across page transitions. Clicking the same guide only acts.
+        input.Reset();
+        input.SetMenuOpen(true);
+        input.SetActiveDevice(InputDevice::KeyboardMouse);
+        const auto nextFrame = [&] {
+            s_tabAnimFakeTick += 300;
+            animRecord.Begin();
+            return animCtrl.RenderFrame(&animRecord.surface, ComputeViewportMetrics(1920,1080), "eng");
+        };
+        NATIVE_CHECK(nextFrame());
+        const auto findSearch = [&] {
+            return std::find_if(animModel.keyguides.begin(), animModel.keyguides.end(),
+                [](const auto& button) { return button.action == OverlayAction::Search; });
+        };
+        auto search = findSearch();
+        NATIVE_CHECK(search != animModel.keyguides.end());
+        const auto bounds = search->bounds;
+        input.HandleWin32Message(nullptr, WM_LBUTTONDOWN, 0, MAKELPARAM(int(bounds.left + 10), int(bounds.top + 10)));
+        NATIVE_CHECK(nextFrame() && animModel.search.active);
+        NATIVE_CHECK(!NativeInputTestAccess::Press(animCtrl).tick);
+        input.HandleWin32Message(nullptr, WM_LBUTTONUP, 0, MAKELPARAM(int(bounds.left + 10), int(bounds.top + 10)));
+        NativeInputTestAccess::Close(animCtrl, 3);
+        NATIVE_CHECK(nextFrame());
+        search = findSearch();
+        NATIVE_CHECK(search != animModel.keyguides.end());
+        const float iconLeft = search->bounds.left;
+        input.HandleWin32Message(nullptr, WM_KEYDOWN, 'V', 0);
+        NATIVE_CHECK(nextFrame() && animModel.search.active && animModel.keyguides.empty());
+        NATIVE_CHECK(NativeInputTestAccess::Press(animCtrl).tick == s_tabAnimFakeTick);
+        NATIVE_CHECK(NativeInputTestAccess::Press(animCtrl).icon.left == iconLeft);
+        input.HandleWin32Message(nullptr, WM_KEYUP, 'V', 0);
+        NativeInputTestAccess::Close(animCtrl, 3);
+        NATIVE_CHECK(nextFrame());
+        input.HandleWin32Message(nullptr, WM_KEYDOWN, 'F', 0);
+        NATIVE_CHECK(nextFrame() && NativeInputTestAccess::Press(animCtrl).tick == s_tabAnimFakeTick);
+        input.HandleWin32Message(nullptr, WM_KEYUP, 'F', 0);
+        input.Reset();
         animCtrl.Release();
         registry.Clear();
     }

@@ -65,3 +65,13 @@
 // [GameXML] texture/cd_uitexture_interaction_00.xml:1-6：交互气泡普通与按下态底板的整页原图。
 // [GameXML] texture/cd_uitexture_interaction_00.xml:1-6: whole-page source for the normal and pressed interaction-bubble plates.
 #define IDR_TEX_INTERACTION_00 124
+// [GameCSS] templatecommon.css:479-492：按键提示按下白色缩放特效原图（圆形、方键、宽键、PS 触控板、肩键与扳机）。
+// [GameCSS] templatecommon.css:479-492: native white-scale press-effect textures for keyguide buttons (circle, key, space, PS center, bumpers, triggers).
+#define IDR_TEX_PAFX_CIRCLE_01A_KSH 125
+#define IDR_TEX_PAFX_CLICK_KEY      126
+#define IDR_TEX_PAFX_CLICK_SPACE    127
+#define IDR_TEX_PAFX_CLICK_CENTER   128
+#define IDR_TEX_PAFX_CLICK_LB       129
+#define IDR_TEX_PAFX_CLICK_RB       130
+#define IDR_TEX_PAFX_CLICK_LT       131
+#define IDR_TEX_PAFX_CLICK_RT       132

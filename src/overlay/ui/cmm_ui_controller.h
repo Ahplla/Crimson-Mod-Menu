@@ -36,14 +36,14 @@ public:
 
     // 渲染一帧：布局 -> 输入 -> 重建视图 -> 组件绘制；返回 false 表示请求关闭菜单
     // Render one frame: layout -> input -> rebuild view -> widget drawing; returns false to request closing the menu
-    bool RenderFrame(gfx::Surface* dc, float screenWidth, float screenHeight,
+    bool RenderFrame(gfx::Surface* dc, ViewportMetrics vp,
                      const std::string& currentLanguage);
 
     // [GameHTML] modalmessage.thtml:34-60：独立模态层先阻断下层输入，再复用原生弹窗绘制。
     // [GameHTML] modalmessage.thtml:34-60: standalone modals block underlying input and reuse native dialog rendering.
     void SetDialogBlocking(bool blocking);
-    void RenderToasts(gfx::Surface* dc, float width, float height, const std::string& language, uint64_t now);
-    void RenderDialog(gfx::Surface* dc, float width, float height, const std::string& language);
+    void RenderToasts(gfx::Surface* dc, const ViewportMetrics& vp, const std::string& language, uint64_t now);
+    void RenderDialog(gfx::Surface* dc, const ViewportMetrics& vp, const std::string& language);
     bool HasDialogVisual() const noexcept { return m_dialogModel.confirmModal.active || m_dialogModel.multilineModal.active; }
     // 轮盘快捷菜单：状态由叠加层在 Present 线程驱动，菜单关闭时也可独立显示。
     // Radial quick menu: driven by the overlay on the Present thread and shown independently of the full menu.
@@ -51,7 +51,7 @@ public:
     const RadialMenu& Radial() const noexcept { return m_radial; }
     // 绘制并推进轮盘一帧；返回 false 表示轮盘已完全关闭。
     // Draw and advance the radial by one frame; returns false once it is fully closed.
-    bool RenderRadial(gfx::Surface* dc, float width, float height, const std::string& language);
+    bool RenderRadial(gfx::Surface* dc, const ViewportMetrics& vp, const std::string& language);
     // 通过原生完整菜单浏览模组与控件；选择完成或取消后返回轮盘。
     // Browse mods and controls through the native full menu; return to the wheel after selection or cancellation.
     void BeginRadialSelection();
@@ -142,7 +142,7 @@ public:
 #endif
 
 private:
-    void RenderInputDialog(gfx::Surface* dc, float width, float height, const std::string& language,
+    void RenderInputDialog(gfx::Surface* dc, ViewportMetrics vp, const std::string& language,
                            const std::shared_ptr<const DialogRequest>& request);
     // 按当前列表焦点或详情页模组解析网址，统一键盘、手柄与鼠标入口。
     // Resolve the focused list entry or detail-page mod URL for keyboard, gamepad and mouse actions.
@@ -179,7 +179,7 @@ private:
     // [GameHTML] keyguide.thtml:530, modalmessage.thtml:126: gate hold actions and share timers with mouse and virtual gamepad input.
     void ProcessProtectedConfirmation(const std::vector<OverlayAction>& actions, const MouseState& mouse, ULONGLONG now);
     void ProcessHoldInputs(std::vector<OverlayAction>& actions, MouseState& mouse, ULONGLONG now);
-    bool ProcessTabActions(std::vector<OverlayAction>& actions, MouseState& mouse);
+    bool ProcessTabActions(std::vector<OverlayAction>& actions, MouseState& mouse, ULONGLONG now);
     // 按本帧输入、滚动与弹窗状态更新设置行提示的目标与计时。
     // Update the setting-row tooltip target and timing from this frame's input, scrolling and modal state.
     void UpdateRowTooltip(const ViewportMetrics& vp, InputDevice dev, const MouseState& mouse,
@@ -359,6 +359,9 @@ private:
 
     // 以下成员位于 m_frameSeconds 之后以保持前缀布局锁不变
     // Members below follow m_frameSeconds to preserve the prefix layout lock
+    KeyguidePress m_guidePress;
+    std::size_t   m_pressedButtonRowIndex = SIZE_MAX;
+    ULONGLONG     m_pressedButtonRowTick = 0;
     const RenderContext* m_activeRenderContext = nullptr;
     EmbeddedControlSession m_embeddedControls;
     bool m_embeddedDraggingSlider = false;
@@ -402,9 +405,9 @@ private:
     static void VerifyPrefixLayoutLock() noexcept {
         static_assert(offsetof(UiController, m_selfModule) == 560,
             "UiController prefix layout changed: keep CMM_UNIT_TESTS members at the class end and update this lock deliberately");
-        // UiTheme 增加 m_fontScale 与 RadialMenu 增加 m_fmtFontScale 后偏移从 13584 移至 13600
-        // Adding m_fontScale to UiTheme and m_fmtFontScale to RadialMenu shifted m_frameSeconds from 13584 to 13600
-        static_assert(offsetof(UiController, m_frameSeconds) == 13600,
+        // 轮盘保存按下时的图标矩形和贴图，前缀增加 16 字节。
+        // Saving the pressed wheel icon rectangle and sprite adds 16 bytes to the prefix.
+        static_assert(offsetof(UiController, m_frameSeconds) == 13616,
             "UiController prefix layout changed: keep CMM_UNIT_TESTS members at the class end and update this lock deliberately");
 #ifdef CMM_UNIT_TESTS
         static_assert(offsetof(UiController, m_openHomepageForTests) > offsetof(UiController, m_frameSeconds),

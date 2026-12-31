@@ -66,9 +66,17 @@ struct RenderContext {
     // Modal appear fade progress and modal button highlight expand progress
     float              modalAlpha = 1.0f;
     float              modalBtnAlpha = 1.0f;
+    // 按键提示与独立按钮的按压白色缩放动画状态
+    // Press white-scale animation state for keyguide buttons and action button rows
+    std::size_t        pressedButtonRowIndex = SIZE_MAX;
+    ULONGLONG          pressedButtonRowTick = 0;
 };
 
 namespace Widgets {
+    void CaptureKeyguidePress(KeyguidePress& press, const KeyguideButton& key, ULONGLONG now);
+    void CaptureKeyguidePress(KeyguidePress& press, const std::vector<KeyguideButton>& guides,
+                              OverlayAction action, ULONGLONG now);
+    void RenderKeyguidePress(const RenderContext& ctx, const KeyguidePress& press);
     // [GameHTML] selection.thtml:173-176 max-item-by-page=10：菜单与轮盘复用有界的原生选项圆点。
     // [GameHTML] selection.thtml:173-176 max-item-by-page=10: menus and the wheel share bounded native option dots.
     void RenderSelectionDots(const RenderContext& ctx, float centerX, float dotY, std::size_t count, int activeIndex);
@@ -125,7 +133,7 @@ namespace Widgets {
     void RenderExternalTextEditor(const RenderContext& ctx, const ExternalTextEditor& editor);
     // 绘制全屏半透明背景遮罩
     // Draw the full-screen translucent backdrop
-    void RenderBackdrop(const RenderContext& ctx, float screenW, float screenH);
+    void RenderBackdrop(const RenderContext& ctx, float renderW, float renderH);
     // 绘制顶部页签栏与装饰线
     // Draw the top tab bar and decoration lines
     void RenderChromeAndTabbar(const RenderContext& ctx);

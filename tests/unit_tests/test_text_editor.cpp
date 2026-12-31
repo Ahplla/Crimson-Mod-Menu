@@ -138,7 +138,7 @@ int TestExternalTextEditorRendering() {
     EDIT_EXPECT(page.enters == 0);
     auto render = [&] {
         record.Begin(); surface.Clear({0,0,0,0});
-        const bool keep = renderer.RenderFrame(&surface, 1920, 1080, "zho-cn");
+        const bool keep = renderer.RenderFrame(&surface, cmm::ui::ComputeViewportMetrics(1920, 1080), "zho-cn");
         return record.batch.AcceptedAll() && keep;
     };
     EDIT_EXPECT(render());

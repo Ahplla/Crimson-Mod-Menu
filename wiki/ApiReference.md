@@ -2264,7 +2264,7 @@ The Present value includes [UI Hook](Rendering.md). In that mode callbacks requi
 
 Parameters: none.
 
-Crimson Mod Menu 2.2.0 returns CRIMSON_OVERLAY_BACKEND_PRESENT (1) for UI Hook and CRIMSON_OVERLAY_BACKEND_UNKNOWN (0) before selection or after release. Older hosts may also return CRIMSON_OVERLAY_BACKEND_DIRECT_COMPOSITION (2). Hosts without the slot report UNKNOWN through the wrapper.
+Crimson Mod Menu 2.2.1 returns CRIMSON_OVERLAY_BACKEND_PRESENT (1) for UI Hook and CRIMSON_OVERLAY_BACKEND_UNKNOWN (0) before selection or after release. Older hosts may also return CRIMSON_OVERLAY_BACKEND_DIRECT_COMPOSITION (2). Hosts without the slot report UNKNOWN through the wrapper.
 
 Ownership: a plain enum copy; nothing is retained. Callable from any thread while the host is loaded.
 

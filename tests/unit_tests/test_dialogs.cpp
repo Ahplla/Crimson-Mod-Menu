@@ -181,8 +181,8 @@ int TestModDialogs() {
         overlay.PrepareDialogs();
         record.Begin();
         record.surface.Clear({0.0f, 0.0f, 0.0f, 0.0f});
-        if (overlay.IsOpen()) renderer.RenderFrame(&record.surface, 1920, 1080, "eng");
-        controller.RenderDialog(&record.surface, 1920, 1080, "eng");
+        if (overlay.IsOpen()) renderer.RenderFrame(&record.surface, cmm::ui::ComputeViewportMetrics(1920, 1080), "eng");
+        controller.RenderDialog(&record.surface, cmm::ui::ComputeViewportMetrics(1920, 1080), "eng");
         return record.batch.AcceptedAll();
     };
     // 审计出图：用无设备的参考光栅器把本帧实例画进预乘 BGRA，再写 PNG；不再依赖 WIC 位图目标。

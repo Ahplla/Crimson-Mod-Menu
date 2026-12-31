@@ -361,7 +361,7 @@ int TestModEnabler() {
                 viewModel.fadeLastTick = GetTickCount64() - 16;
                 record.Begin();
                 surface.Clear({0.07f, 0.075f, 0.08f, 1});
-                ENABLE_CHECK(view.RenderFrame(&surface, 1920, 1080, I18nManager::Instance().GetActiveLanguage()));
+                ENABLE_CHECK(view.RenderFrame(&surface, cmm::ui::ComputeViewportMetrics(1920, 1080), I18nManager::Instance().GetActiveLanguage()));
                 ENABLE_CHECK(record.batch.AcceptedAll());
                 Sleep(10);
             }
