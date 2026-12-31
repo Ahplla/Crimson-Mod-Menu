@@ -156,6 +156,134 @@ ItemBuilder chains .Description(), .Localized(lang, title, desc), [.LocalizedOpt
 | Hotkeys and hooks | OnHotkey, OnItemHotkey, ScanAndHook, InstallHook, InstallExportHook |
 | Managed files and logs | DataDir, FileExists, ReadModFile, WriteModFile, RemoveModFile, LogTrace, LogDebug, LogInfo, LogWarn, LogError |
 
+### Optional host session & UTF-8 output helpers
+
+Mods that treat Crimson Mod Menu as an optional dependency can use crimson::v1::ModHostSession to manage manual registration on top of CrimsonModMenuApiV1 without waiting for the host or failing to load when CrimsonModMenu.asi is absent. Callback implementations that write into caller-supplied character buffers can use crimson::v1::CopyUtf8Output to guarantee null termination.
+
+| Helper | Purpose | Return value & behavior |
+| --- | --- | --- |
+| crimson::v1::ModHostSession::Register(reg) | Detect CrimsonModMenu.asi, negotiate CrimsonModMenuApiV1, and call register_mod | Returns true when already registered or when registration succeeds; returns false when the host is absent, API negotiation fails, or register_mod returns 0 |
+| crimson::v1::ModHostSession::Unregister(process_exiting) | Unregister on unload when safe | Calls unregister_mod only when process_exiting is false, the host module handle still matches, and unregister_mod is present, then clears session state |
+| crimson::v1::ModHostSession::IsRegistered(), Host(), Api() | Inspect session state | Reports whether registration is active, the host HMODULE, and the negotiated CrimsonModMenuApiV1 reference |
+| crimson::v1::CopyUtf8Output(src, out_buf, out_buf_size) | Copy std::string_view or const char* into an output buffer | Returns 0 when out_buf is null or out_buf_size is 0; otherwise copies at most out_buf_size - 1 bytes, writes a trailing null byte, and returns 1 |
+
+Keep three safety rules in mind when using these helpers. First, keep reg.mod_id in static or mod-owned stable storage for the entire session, because ModHostSession retains the pointer rather than copying the string. Second, call Register outside DllMain so the Windows loader lock cannot block host initialization, and pass process_exiting as true during process shutdown so Unregister skips remote calls into a tearing-down module. Third, CopyUtf8Output truncates at byte boundaries when a string exceeds out_buf_size - 1 bytes, so size output buffers generously when returning multi-byte UTF-8 text.
+
+All three SDK forms below share the same CrimsonModMenuApiV1 function table, API v1, and registration ABI v1.
+
+<!-- sdk-tabs:start -->
+
+#### Latest C++ SDK (Recommended)
+
+```cpp
+#include "crimson_mod_menu.hpp"
+
+namespace {
+crimson::v1::ModHostSession g_session;
+const char* const kModId = "example_optional_mod";
+}
+
+bool TryRegisterOptionalHost(CrimsonModRegistration& reg) {
+    reg.abi_version = CRIMSON_MOD_SETTINGS_ABI_VERSION;
+    reg.struct_size = sizeof(reg);
+    reg.mod_id = kModId;
+    reg.fallback_name = "Example Optional Mod";
+    return g_session.Register(reg);
+}
+
+int WriteStatusText(std::string_view text, char* out_buf, size_t out_buf_size) {
+    return crimson::v1::CopyUtf8Output(text, out_buf, out_buf_size);
+}
+
+void ShutdownOptionalHost(bool process_exiting) {
+    g_session.Unregister(process_exiting);
+}
+```
+
+#### Legacy 1.1.0 C++ SDK
+
+```cpp
+#include "crimson_mod_menu.hpp"
+
+static crimson::Client g_client;
+static crimson::Mod g_mod(g_client, "example_optional_mod");
+static bool g_registered = false;
+
+bool TryRegisterOptionalHostLegacy(const CrimsonModRegistration& reg) {
+    if (g_registered) return true;
+    if (!crimson::IsHostLoaded() || !g_client.Connect()) return false;
+    g_registered = g_mod.Register(reg);
+    return g_registered;
+}
+
+int WriteStatusTextLegacy(const char* text, char* out_buf, size_t out_buf_size) {
+    if (!out_buf || out_buf_size == 0) return 0;
+    const size_t len = text ? std::strlen(text) : 0;
+    const size_t n = (len < out_buf_size - 1) ? len : (out_buf_size - 1);
+    if (n > 0) std::memcpy(out_buf, text, n);
+    out_buf[n] = '\0';
+    return 1;
+}
+
+void ShutdownOptionalHostLegacy(bool process_exiting) {
+    if (!g_registered) return;
+    if (!process_exiting && crimson::IsHostLoaded()) g_mod.Unregister();
+    g_registered = false;
+}
+```
+
+#### C API
+
+```c
+#include "crimson_mod_menu_api.h"
+#include "crimson_mod_menu_api_query.h"
+#include <string.h>
+
+static HMODULE g_host = NULL;
+static CrimsonModMenuApiV1 g_api;
+static int g_registered = 0;
+
+int TryRegisterOptionalHostC(const CrimsonModRegistration* reg) {
+    if (g_registered) return 1;
+    if (!reg) return 0;
+    HMODULE host = GetModuleHandleW(L"CrimsonModMenu.asi");
+    if (!host) return 0;
+    CrimsonModMenuGetApiFn get_api =
+        (CrimsonModMenuGetApiFn)GetProcAddress(host, "CrimsonModMenu_GetApi");
+    CrimsonModMenuApiV1 api;
+    memset(&api, 0, sizeof(api));
+    if (!get_api || !get_api(CRIMSON_MOD_MENU_API_VERSION_1, &api, sizeof(api))) return 0;
+    if (!api.register_mod || api.register_mod(reg) != 1) return 0;
+    g_host = host;
+    g_api = api;
+    g_registered = 1;
+    return 1;
+}
+
+int WriteStatusTextC(const char* text, char* out_buf, size_t out_buf_size) {
+    if (!out_buf || out_buf_size == 0) return 0;
+    size_t len = text ? strlen(text) : 0;
+    size_t n = (len < out_buf_size - 1) ? len : (out_buf_size - 1);
+    if (n > 0) memcpy(out_buf, text, n);
+    out_buf[n] = '\0';
+    return 1;
+}
+
+void ShutdownOptionalHostC(int process_exiting) {
+    if (!g_registered) return;
+    if (!process_exiting && g_host &&
+        GetModuleHandleW(L"CrimsonModMenu.asi") == g_host &&
+        CRIMSON_API_HAS(g_api, unregister_mod)) {
+        g_api.unregister_mod("example_optional_mod");
+    }
+    g_registered = 0;
+    g_host = NULL;
+    memset(&g_api, 0, sizeof(g_api));
+}
+```
+
+<!-- sdk-tabs:end -->
+
 ## Legacy 1.1.0 C++ SDK (Client, Mod, TextEditor)
 
 Mods written against crimson::Client and crimson::Mod continue to work without modification. LoadApi validates every advertised member of a version 1 table, and Client negotiates once and shares the table across Mod and TextEditor.
