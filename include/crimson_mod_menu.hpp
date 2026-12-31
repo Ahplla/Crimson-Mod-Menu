@@ -1327,7 +1327,8 @@ public:
         }
         segments = std::clamp(segments, 1u, 128u);
         for (unsigned i = 0; i <= segments; ++i) {
-            const float angle = std::lerp(start, end, float(i) / float(segments));
+            const float t = float(i) / float(segments);
+            const float angle = start + (end - start) * t;
             Append({center.x + radius * std::cos(angle), center.y + radius * std::sin(angle)});
         }
         return *this;
@@ -2145,6 +2146,66 @@ inline bool EnableHostPersistence(const char* mod_id, uint32_t flags = CRIMSON_H
     CrimsonModMenuApiV1 api{};
     return LoadApi(api,host) && api.enable_host_persistence && api.enable_host_persistence(mod_id,flags);
 }
+
+// 安全复制 UTF-8 字符串到宿主提供的输出缓冲区，始终保证空字符结尾。
+// Safely copy a UTF-8 string into a host-provided output buffer, always null-terminating.
+inline int CopyUtf8Output(std::string_view src, char* out_buf, size_t out_buf_size) noexcept {
+    if (!out_buf || out_buf_size == 0) return 0;
+    const size_t n = (src.size() < out_buf_size - 1) ? src.size() : (out_buf_size - 1);
+    if (n > 0) std::memcpy(out_buf, src.data(), n);
+    out_buf[n] = '\0';
+    return 1;
+}
+
+inline int CopyUtf8Output(const char* src, char* out_buf, size_t out_buf_size) noexcept {
+    return CopyUtf8Output(src ? std::string_view(src) : std::string_view(), out_buf, out_buf_size);
+}
+
+// 管理可选宿主模组注册会话：仅在 CrimsonModMenu.asi 已加载时注册，并在卸载时安全注销。
+// Manage an optional host mod-registration session: registers only when CrimsonModMenu.asi is loaded and unregisters safely on unload.
+class ModHostSession {
+public:
+    // 检测 CrimsonModMenu.asi 并完成 API 协商与模组注册；宿主不存在或注册失败时返回 false。
+    // Detect CrimsonModMenu.asi, negotiate the API, and register the mod; returns false when the host is absent or registration fails.
+    bool Register(const CrimsonModRegistration& reg) noexcept {
+        if (registered_) return true;
+        const HMODULE host = GetModuleHandleW(L"CrimsonModMenu.asi");
+        if (!host) return false;
+        CrimsonModMenuApiV1 api{};
+        if (!LoadApi(api, host)) return false;
+        if (!api.register_mod || api.register_mod(&reg) != 1) return false;
+        host_ = host;
+        api_ = api;
+        mod_id_ = reg.mod_id;
+        registered_ = true;
+        return true;
+    }
+
+    // 卸载时安全注销；进程退出期间或宿主已卸载时跳过远程调用。
+    // Unregister safely on unload; skip host calls during process exit or after the host module has unloaded.
+    void Unregister(bool process_exiting = false) noexcept {
+        if (!registered_) return;
+        if (!process_exiting && host_ && mod_id_ &&
+            GetModuleHandleW(L"CrimsonModMenu.asi") == host_ &&
+            CRIMSON_API_HAS(api_, unregister_mod)) {
+            api_.unregister_mod(mod_id_);
+        }
+        registered_ = false;
+        host_ = nullptr;
+        api_ = {};
+        mod_id_ = nullptr;
+    }
+
+    bool IsRegistered() const noexcept { return registered_; }
+    HMODULE Host() const noexcept { return host_; }
+    const CrimsonModMenuApiV1& Api() const noexcept { return api_; }
+
+private:
+    HMODULE host_ = nullptr;
+    CrimsonModMenuApiV1 api_{};
+    const char* mod_id_ = nullptr;
+    bool registered_ = false;
+};
 
 // 读取存储值；字符串复制到 text，value.str_val 指向 text，text 修改或销毁前有效。
 // Read a stored value; strings are copied into text and value.str_val points at it until text changes or is destroyed.
