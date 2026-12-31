@@ -223,6 +223,9 @@ float ime::KeyboardCandidateGap() noexcept {
 struct TsfImeManager::Impl final : public ITfUIElementSink, public ITfInputProcessorProfileActivationSink {
     TsfImeManager*       owner = nullptr;
     std::atomic<LONG>    refCount{1};
+    // 通过 DLL 导出取得的线程管理器仍要调用模块里的虚表。保持模块加载直到 TSF 会话结束。
+    // The exported thread manager uses a vtable in msctf.dll. Keep the module loaded for the entire TSF session.
+    HMODULE              tsfModule = nullptr;
     bool                 comInitializedByUs = false;
     bool                 activatedByUs = false;
     DWORD                windowThreadId = 0;
@@ -250,6 +253,9 @@ struct TsfImeManager::Impl final : public ITfUIElementSink, public ITfInputProce
     std::uint32_t nextProfileId = 0;
 
     explicit Impl(TsfImeManager* o) : owner(o) {}
+    ~Impl() {
+        if (tsfModule) FreeLibrary(tsfModule);
+    }
 
     bool IsNativeElement(DWORD id) const noexcept {
         return nativeElements.contains(id);
@@ -456,10 +462,16 @@ void TsfImeManager::EnsureAttachedOnWindowThread(HWND hwnd) {
 
     // 复用窗口线程当前的 TSF 管理器，保证文档与按键进入同一个输入法会话。
     // Reuse the window thread's TSF manager so documents and keystrokes belong to the same IME session.
-    const HMODULE tsfModule = LoadLibraryW(L"msctf.dll");
+    impl->tsfModule = LoadLibraryW(L"msctf.dll");
+    if (!impl->tsfModule) {
+        LogWarn("TSF IME: msctf.dll unavailable (error=%lu)", GetLastError());
+        CoUninitialize();
+        impl->Release();
+        return;
+    }
     using ThreadManagerFn = HRESULT(WINAPI*)(ITfThreadMgr**);
-    const auto getManager = reinterpret_cast<ThreadManagerFn>(GetProcAddress(tsfModule, "TF_GetThreadMgr"));
-    const auto createManager = reinterpret_cast<ThreadManagerFn>(GetProcAddress(tsfModule, "TF_CreateThreadMgr"));
+    const auto getManager = reinterpret_cast<ThreadManagerFn>(GetProcAddress(impl->tsfModule, "TF_GetThreadMgr"));
+    const auto createManager = reinterpret_cast<ThreadManagerFn>(GetProcAddress(impl->tsfModule, "TF_CreateThreadMgr"));
     ITfThreadMgr* threadManager = nullptr;
     HRESULT hr = getManager ? getManager(&threadManager) : E_NOINTERFACE;
     if (!threadManager && createManager) hr = createManager(&threadManager);
@@ -467,9 +479,8 @@ void TsfImeManager::EnsureAttachedOnWindowThread(HWND hwnd) {
         hr = threadManager->QueryInterface(IID_ITfThreadMgrEx, reinterpret_cast<void**>(&impl->threadMgrEx));
         threadManager->Release();
     }
-    if (tsfModule) FreeLibrary(tsfModule);
     if (FAILED(hr) || !impl->threadMgrEx) {
-        LogWarn("TSF IME: CoCreateInstance(ITfThreadMgrEx) failed (hr=0x%08X)", static_cast<unsigned>(hr));
+        LogWarn("TSF IME: ITfThreadMgrEx unavailable (hr=0x%08X)", static_cast<unsigned>(hr));
         if (impl->comInitializedByUs) CoUninitialize();
         impl->Release();
         return;
@@ -563,12 +574,11 @@ void TsfImeManager::DetachOnWindowThread() {
         impl->threadMgrEx->Release();
         impl->threadMgrEx = nullptr;
     }
-    const bool uninit = impl->comInitializedByUs;
     impl->owner = nullptr;
-    impl->Release();
-    if (uninit) {
+    if (impl->comInitializedByUs) {
         CoUninitialize();
     }
+    impl->Release();
 }
 
 std::vector<InputMethodChoice> TsfImeManager::GetInputMethods() const {

@@ -2,7 +2,7 @@
 
 Crimson Mod Menu brings mod settings, host-managed persistence, managed logging, multi-mod safe hooks, memory scanning, custom pages, and game overlays into Crimson Desert through a menu styled to match the game. Players manage compatible mods in one place, while mod authors build on a unified versioned API.
 
-This Wiki describes product version 2.1.0, API version 1, and registration ABI version 1. The [Versions and Compatibility](Versions.md) page explains how these versions relate and how Crimson Mod Menu preserves backward compatibility.
+This Wiki describes product version 2.2.0, API version 1, and registration ABI version 1. The [Versions and Compatibility](Versions.md) page explains how these versions relate and how Crimson Mod Menu preserves backward compatibility.
 
 The host, the public API headers, the C++ SDK, this Wiki and its usage examples are available under the MIT License; the repository LICENSE holds the complete terms. Mods keep their own license. The project authors are dofo7777, Daebak, Ahplla, Ratrider.
 
@@ -12,7 +12,9 @@ Browse registered mods, adjust settings, assign keyboard and gamepad bindings, e
 
 The default menu shortcut is F5. On an Xbox style controller, hold LB and press View. The menu supports keyboard, mouse, and gamepad navigation, with prompts that follow the active input device. Hold F6, or RB + View, for the [radial quick menu](Radial-Menu.md), which changes common mod settings from a wheel without opening the full menu.
 
-On Windows, DualSense and DualSense Edge can control the menu over USB or Bluetooth with Steam Input disabled. The equivalent shortcuts are L1 + Create for the menu and R1 + Create for the radial menu. If Windows provides an XInput controller, including one emulated by Steam Input, Crimson Mod Menu uses that input first. Select Auto, the first icon style, to follow the controller input or choose PlayStation for fixed PlayStation prompts.
+On Windows, DualShock 4, DualSense and DualSense Edge can control the menu over USB or Bluetooth with Steam Input disabled. On DualShock 4, press L1 + Share for the menu or R1 + Share for the radial menu. On DualSense and DualSense Edge, use L1 + Create or R1 + Create.
+
+If Windows provides an XInput controller, including one emulated by Steam Input, Crimson Mod Menu uses that input first. Select Auto to follow the controller input or choose PlayStation for fixed PlayStation prompts.
 
 ## Getting the SDK from GitHub & choosing an API style
 

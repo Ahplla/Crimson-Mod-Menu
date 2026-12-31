@@ -170,7 +170,7 @@ Mods written against crimson::Client and crimson::Mod continue to work without m
 | Text(text, x, y, width, height, params) | Draw UTF-8 or wide text according to the overload |
 | ActiveLanguage(), OverlayState(mod_id, layer_id), FontInfo(info) | Query active language, overlay state, and font revision |
 | DrawOverlayText(target, text, x, y, width, height, params) | Deprecated 1.1.0 spelling. The target is ignored and the call forwards to Text |
-| GetOverlayBackend() | Report the host overlay backend: Present, DirectComposition, or unknown |
+| GetOverlayBackend() | Reports Present for UI Hook or unknown when inactive. Older hosts can also report DirectComposition |
 | Submit(commands, count), Submit(batch), SetLayer(mod, id, layer), RemoveLayer(mod, id) | Submit draw commands and manage drawing layers |
 | IsMemoryReadable, IsMemoryExecutable, QueryMemory, ReadMemory | Inspect and read process memory safely |
 | IsKeyDown, ReadGamepad, PrepareHookMemory | Read physical input and reserve nearby hook trampoline memory |

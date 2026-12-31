@@ -1,6 +1,8 @@
 # Hotkey Listeners
 
-The host can watch keyboard, mouse button, and gamepad bindings and call a mod automatically. Native DualSense input and XInput use the same binding names: Create maps to Back, Options to Start, and Cross to A. A listener can use one or more binding strings, or follow the live value of a keyboard or controller setting. Mods can replace, pause, resume, and remove listeners at runtime.
+The host can watch keyboard, mouse button, and gamepad bindings and call a mod automatically. Native PlayStation input and XInput use the same binding names. Create on DualSense and Share on DualShock 4 both map to Back. Options maps to Start and Cross maps to A. Native DualShock 4 support starts with Crimson Mod Menu 2.2.0.
+
+A listener can use one or more binding strings, or follow the live value of a keyboard or controller setting. Mods can replace, pause, resume, and remove listeners at runtime.
 
 ## Connect & prerequisites
 

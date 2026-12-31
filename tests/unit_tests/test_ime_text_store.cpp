@@ -309,6 +309,18 @@ int TestVirtualInputQueue() {
     };
     pump();
 
+    // 从编辑框消息进入 TSF，验证卸载再连接时模块和输入法接口仍然可用。
+    // Enter TSF through the editor message and verify module and interface lifetime across reattachment.
+    auto& ime = cmm::TsfImeManager::Instance();
+    IME_EXPECT(ime.IsAttached() && GetModuleHandleW(L"msctf.dll"));
+    input.SetTextEditing(false);
+    pump();
+    ime.DetachOnWindowThread();
+    IME_EXPECT(!ime.IsAttached());
+    input.SetTextEditing(true);
+    pump();
+    IME_EXPECT(ime.IsAttached() && GetModuleHandleW(L"msctf.dll"));
+
     // 字母开关键在文本编辑时输入字符而不关闭菜单；功能键开关键仍然生效。
     // A letter toggle key types while editing text instead of closing the menu; a function-key toggle still works.
     input.ConsumePendingActions(); input.ConsumeTextEditEvents();
@@ -329,7 +341,6 @@ int TestVirtualInputQueue() {
 
     // 系统配置刷新不能改变已有选择的身份；切换验证读取系统确认的激活项。
     // Refreshing system profiles must preserve selection identities; switching checks the active profile confirmed by Windows.
-    auto& ime = cmm::TsfImeManager::Instance();
     const auto methods = ime.GetInputMethods();
     IME_EXPECT(!methods.empty());
     input.RefreshInputMethods(); pump();

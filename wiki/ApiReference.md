@@ -2264,7 +2264,7 @@ The Present value includes [UI Hook](Rendering.md). In that mode callbacks requi
 
 Parameters: none.
 
-Returns: CRIMSON_OVERLAY_BACKEND_PRESENT (1) or CRIMSON_OVERLAY_BACKEND_DIRECT_COMPOSITION (2) once the host has chosen, and CRIMSON_OVERLAY_BACKEND_UNKNOWN (0) before selection or after release. Hosts without the slot report UNKNOWN through the wrapper.
+Crimson Mod Menu 2.2.0 returns CRIMSON_OVERLAY_BACKEND_PRESENT (1) for UI Hook and CRIMSON_OVERLAY_BACKEND_UNKNOWN (0) before selection or after release. Older hosts may also return CRIMSON_OVERLAY_BACKEND_DIRECT_COMPOSITION (2). Hosts without the slot report UNKNOWN through the wrapper.
 
 Ownership: a plain enum copy; nothing is retained. Callable from any thread while the host is loaded.
 
@@ -5914,7 +5914,7 @@ C++ wrapper: crimson::Client::ReadGamepad(controller_index, state)
 
 Purpose: Samples physical controller state past menu suppression, with XInput's native ranges so a mod can read triggers and sticks precisely.
 
-On Windows, slot 0 can report a native DualSense or DualSense Edge using the same button bits and axis ranges. This fallback is available when no XInput controller is present and the game window receives recent reports from the controller.
+On Windows, slot 0 can report a native DualSense or DualSense Edge using the same button bits and axis ranges. Version 2.2.0 adds DualShock 4 support, with Share mapped to Back. This fallback is available when no XInput controller is present and the game window receives recent reports from the controller.
 
 Parameters: a controller_index from 0 to 3, and a writable CrimsonGamepadState with struct_size set and reserved zero. The host fills packet, buttons (excluding triggers), left_trigger and right_trigger in 0 to 255, and left_x, left_y, right_x, right_y in the signed XInput range.
 

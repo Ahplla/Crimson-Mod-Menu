@@ -36,4 +36,4 @@ Overlay render contexts report hdr_mode (0 for SDR, 1 for scRGB, 2 for HDR10 PQ)
 
 Test the same view with the menu closed and open. Keep resolution, HDR mode, frame generation and Wine or Proton version fixed between comparisons. Verify the menu and registered overlays after changing window size and restarting the game with each renderer. In HDR, check text contrast and panel colors against the same scene before and after changing display mode.
 
-Enable Record performance diagnostics to compare the host and mod drawing costs separately. The compact performance overlay shows the current readings. For a rendering problem include the renderer selection, display mode and the affected view. See [performance diagnostics](Usage.md#read-performance-diagnostics) and [troubleshooting](Troubleshooting.md).
+Enable Record performance diagnostics to compare the host and mod drawing costs separately. The compact performance overlay shows the current readings. For a rendering problem include the frame generation settings, display mode and the affected view. See [performance diagnostics](Usage.md#read-performance-diagnostics) and [troubleshooting](Troubleshooting.md).

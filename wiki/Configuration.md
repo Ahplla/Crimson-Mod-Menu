@@ -56,7 +56,7 @@ Keyboard combinations use plus separated names, such as Ctrl+F6. Gamepad combina
 
 The menu toggle and the radial trigger must differ. When both use the same key or controller combination, the menu toggle takes priority and the radial trigger does nothing, so change Radial Key as well when moving the menu to F6.
 
-GamepadIconStyle changes the displayed button artwork. Auto uses PlayStation prompts for native DualSense input and Xbox prompts for XInput, including controllers presented as Xbox devices by Steam Input. GamepadToggle continues to use the same controller names with every icon style.
+GamepadIconStyle changes the displayed button artwork. Auto uses PlayStation prompts for native PlayStation input and Xbox prompts for XInput, including controllers presented as Xbox devices by Steam Input. GamepadToggle continues to use the same controller names with every icon style.
 
 ## Persistence responsibilities
 

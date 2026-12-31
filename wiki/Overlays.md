@@ -6,7 +6,7 @@ The examples cover three integration styles: crimson::App for new work, crimson:
 
 ## Which backend draws my layer?
 
-Crimson Mod Menu presents registered layers through the backend selected for the running game. Existing mods keep the same registration, callback and binary. A command callback runs on both backends. A native Present callback runs only when the host reports Present. The player setting applies to the host menu and its registered layers. Overlays rendered independently by other applications use their own settings. See [Rendering](Rendering.md#drawing-command-support) for the command-by-command capabilities and current limitations.
+Crimson Mod Menu 2.2.0 draws the menu and all registered layers through UI Hook on Direct3D 12. Existing mods keep the same registration and callbacks. The public backend value remains CRIMSON_OVERLAY_BACKEND_PRESENT for compatibility. See [Rendering](Rendering.md#drawing-command-support) for supported commands and limitations.
 
 | Result | Meaning |
 | --- | --- |
@@ -61,13 +61,13 @@ static const char* OverlayBackendLabel(const CrimsonModMenuApiV1* api) {
 
 ## Registering a layer
 
-Use set_draw_layer with the mod ID, a stable layer ID and a CrimsonDrawLayer. Set struct_size to sizeof(CrimsonDrawLayer). The layer member contains the display name, callback, user data, order and enabled state. Use CRIMSON_OVERLAY_CONTENT for a new layer that preserves player preferences. Combine CRIMSON_OVERLAY_CONTENT, CRIMSON_OVERLAY_ORDER and CRIMSON_OVERLAY_ENABLED to set order and visibility explicitly. Set CRIMSON_OVERLAY_ENABLED or CRIMSON_OVERLAY_ORDER alone to update one property. Pass a null descriptor to remove a layer. The Present backend can provide a game-frame backdrop. DirectComposition rejects a game-frame declaration or a command batch requesting game-frame sampling.
+Use set_draw_layer with the mod ID, a stable layer ID and a CrimsonDrawLayer. Set struct_size to sizeof(CrimsonDrawLayer). The layer member contains the display name, callback, user data, order and enabled state. Use CRIMSON_OVERLAY_CONTENT for a new layer that preserves player preferences. Combine CRIMSON_OVERLAY_CONTENT, CRIMSON_OVERLAY_ORDER and CRIMSON_OVERLAY_ENABLED to set order and visibility explicitly. Set CRIMSON_OVERLAY_ENABLED or CRIMSON_OVERLAY_ORDER alone to update one property. Pass a null descriptor to remove a layer. If the layer needs the game frame as a backdrop, request CRIMSON_OVERLAY_GAME_FRAME and check the registration result.
 
 One content layer may provide either callback or both. Set layer.on_render for drawing commands, present for native Present work, or both when the native callback captures same-frame scene data that the command callback then uses. A content request with neither callback is rejected. A property-only request must leave present and lifetime empty. Both callbacks receive layer.user_data and share the layer's callback lifetime.
 
-On a direct game frame, present runs before on_render. With a paired frame generation swap chain, on_render can run first. The present callback receives the selected swap chain before the host submits its commands. Avoid relying on present to supply same-frame data to on_render. After frame generation, several presentations can share one command recording.
+On eligible UI frames, present runs before on_render. Frame generation can produce multiple displayed frames from one UI update. Avoid using callback counts to measure display FPS.
 
-Check get_overlay_backend before requiring native rendering. DirectComposition supports command callbacks. A present callback is never driven by the game's present while the host composites through DirectComposition, and any swap chain it receives there belongs to the host's own HUD layer rather than to the game, so a callback that needs the game's frame must treat that mode as unsupported and keep its own fallback. Native callbacks receive a borrowed swap chain and a direct queue on D3D12. The D3D11 queue field is null. Release back buffer references whenever before_resize is set, including for a disabled layer. Restore graphics state before returning and never retain borrowed pointers without taking a reference. Drain GPU work and release owned resources before unloading.
+Check get_overlay_backend before requiring native rendering. The present callback borrows the application swap chain and a direct queue for the duration of the callback. When before_resize is set, release back buffer references even for a disabled layer. The queue can be null during that notification. Restore graphics state before returning. Drain GPU work and release owned resources before unloading.
 
 | CrimsonOverlayLayer field | Meaning |
 | --- | --- |

@@ -18,7 +18,7 @@
 #include "overlay/cmm_key_icons.h"
 #include "overlay/cmm_font_loader.h"
 #include "overlay/cmm_overlay_input.h"
-#include "overlay/cmm_dualsense.h"
+#include "overlay/cmm_playstation.h"
 #include "overlay/cmm_overlay_assets.h"
 #include "overlay/cmm_overlay.h"
 #include "overlay/cmm_overlay_renderer.h"
@@ -1118,12 +1118,49 @@ int TestOverlayInputStateMachine() {
         XINPUT_GAMEPAD state{};
         for (const auto report : {std::span<const std::uint8_t>(usb), std::span<const std::uint8_t>(bluetooth),
                                   std::span<const std::uint8_t>(simple)}) {
-            CMM_EXPECT(cmm::DecodeDualSense(report, state));
+            CMM_EXPECT(cmm::DecodePlayStationReport(0x054c, 0x0ce6, report, state));
             CMM_EXPECT(state.wButtons == (XINPUT_GAMEPAD_A | XINPUT_GAMEPAD_DPAD_UP |
                 XINPUT_GAMEPAD_DPAD_RIGHT | XINPUT_GAMEPAD_LEFT_SHOULDER | XINPUT_GAMEPAD_BACK));
             CMM_EXPECT(state.bLeftTrigger == 220 && state.sThumbLX == 0 && state.sThumbLY == 0);
         }
-        CMM_EXPECT(!cmm::DecodeDualSense(std::span(usb).first(8), state));
+        CMM_EXPECT(cmm::DecodePlayStationReport(0x054c, 0x0df2, bluetooth, state));
+        CMM_EXPECT(!cmm::DecodePlayStationReport(0x054c, 0x0ce6, std::span(usb).first(8), state));
+    }
+    {
+        // DS4 的 Share 和 L1 是默认菜单组合，USB 和蓝牙报告使用相同的按键顺序。
+        // Share and L1 form the default DS4 menu chord. USB and Bluetooth use the same button order.
+        const std::uint8_t simple[]{1, 0, 255, 128, 128, 0x28, 0x11, 0, 19, 232};
+        std::array<std::uint8_t, 64> usb{};
+        std::array<std::uint8_t, 128> padded{};
+        std::array<std::uint8_t, 78> bluetooth{0x11, 0xc0, 0};
+        std::copy_n(simple, sizeof(simple), usb.begin());
+        std::copy_n(simple, sizeof(simple), padded.begin());
+        std::copy_n(simple + 1, sizeof(simple) - 1, bluetooth.begin() + 3);
+        XINPUT_GAMEPAD state{};
+        for (const DWORD product : {0x05c4u, 0x09ccu}) {
+            for (const auto report : {std::span<const std::uint8_t>(usb), std::span<const std::uint8_t>(bluetooth),
+                                      std::span<const std::uint8_t>(simple), std::span<const std::uint8_t>(padded)}) {
+                CMM_EXPECT(cmm::DecodePlayStationReport(0x054c, product, report, state));
+                CMM_EXPECT(state.wButtons == (XINPUT_GAMEPAD_LEFT_SHOULDER | XINPUT_GAMEPAD_BACK | XINPUT_GAMEPAD_A));
+                CMM_EXPECT(state.bLeftTrigger == 19 && state.bRightTrigger == 232);
+                CMM_EXPECT(state.sThumbLX == -32768 && state.sThumbLY == -32767);
+                CMM_EXPECT(state.sThumbRX == 0 && state.sThumbRY == 0);
+            }
+        }
+        usb[5] = 0x07;
+        usb[6] = 0x12;
+        CMM_EXPECT(cmm::DecodePlayStationReport(0x054c, 0x0ba0, usb, state));
+        CMM_EXPECT(state.wButtons == (XINPUT_GAMEPAD_RIGHT_SHOULDER | XINPUT_GAMEPAD_BACK |
+                                      XINPUT_GAMEPAD_DPAD_UP | XINPUT_GAMEPAD_DPAD_LEFT));
+        usb[31] = 4;
+        CMM_EXPECT(!cmm::DecodePlayStationReport(0x054c, 0x0ba0, usb, state));
+        CMM_EXPECT(!cmm::DecodePlayStationReport(0x054c, 0x0ce6, bluetooth, state));
+        CMM_EXPECT(!cmm::DecodePlayStationReport(0x054c, 0x09cc, std::span(bluetooth).first(77), state));
+        CMM_EXPECT(!cmm::DecodePlayStationReport(0x1234, 0x09cc, usb, state));
+        CMM_EXPECT(!cmm::DecodePlayStationReport(0x054c, 0xffff, usb, state));
+        CMM_EXPECT(!cmm::DecodePlayStationReport(0x054c, 0x05c4, {}, state));
+        bluetooth[1] = 0;
+        CMM_EXPECT(!cmm::DecodePlayStationReport(0x054c, 0x05c4, bluetooth, state));
     }
     auto& input = cmm::OverlayInput::Instance();
     input.SetToggleBindings("F5", "Back,LeftShoulder");

@@ -6,7 +6,7 @@
 #include "cmm_alt_f4_quit.h"
 #include "cmm_close_escape_guard.h"
 #include "cmm_cursor_clip_tracker.h"
-#include "cmm_dualsense.h"
+#include "cmm_playstation.h"
 #include "cmm_xinput_hook_table.h"
 #include "hook/cmm_function_hooks.h"
 #include "../core/cmm_log.h"
@@ -37,9 +37,9 @@ namespace {
 constexpr UINT kMsgSyncImeState  = WM_APP + 0x431;
 constexpr UINT kMsgSyncImePos    = WM_APP + 0x432;
 constexpr UINT kMsgRestoreCursor = WM_APP + 0x433;
-constexpr UINT kMsgHideCursor    = WM_APP + 0x439;
+constexpr UINT kMsgHideCursor    = WM_APP + 0x43C;
 constexpr UINT kMsgDetachTsf     = WM_APP + 0x434;
-static_assert(kMsgHideCursor != kMsgDetachTsf);
+static_assert(kMsgHideCursor != kMsgDetachTsf && kMsgHideCursor != kMsgSystemInputMethodChanged);
 constexpr UINT kMsgVirtualKey    = WM_APP + 0x435;
 constexpr UINT kMsgImeCandidate  = WM_APP + 0x436;
 constexpr UINT kMsgVirtualIme    = WM_APP + 0x437;
@@ -514,18 +514,18 @@ DWORD ReadXInputStateBypass(DWORD userIndex, XINPUT_STATE* outState, bool mainte
     return res;
 }
 
-std::mutex g_dualSenseMutex;
-HANDLE g_dualSenseDevice = nullptr;
-XINPUT_STATE g_dualSenseState{};
-ULONGLONG g_dualSenseTick = 0;
+std::mutex g_playStationMutex;
+HANDLE g_playStationDevice = nullptr;
+XINPUT_STATE g_playStationState{};
+ULONGLONG g_playStationTick = 0;
 HWND g_ownedGamepadRegistration = nullptr;
 
 // 只接管尚未注册的手柄用途，已有游戏注册继续由游戏管理。
 // Register the gamepad usage only if the game has not already registered it.
-void SetDualSenseWindow(HWND hwnd, bool attach) {
-    std::lock_guard lock(g_dualSenseMutex);
-    g_dualSenseTick = 0;
-    g_dualSenseDevice = nullptr;
+void SetPlayStationWindow(HWND hwnd, bool attach) {
+    std::lock_guard lock(g_playStationMutex);
+    g_playStationTick = 0;
+    g_playStationDevice = nullptr;
     UINT count = 0;
     if (GetRegisteredRawInputDevices(nullptr, &count, sizeof(RAWINPUTDEVICE)) == UINT(-1)) return;
     std::vector<RAWINPUTDEVICE> devices(count);
@@ -545,12 +545,12 @@ void SetDualSenseWindow(HWND hwnd, bool attach) {
     }
 }
 
-void ObserveDualSense(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
+void ObservePlayStationInput(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
     if (message == WM_KILLFOCUS || message == WM_NCDESTROY ||
         (message == WM_INPUT_DEVICE_CHANGE && wParam == GIDC_REMOVAL)) {
-        std::lock_guard lock(g_dualSenseMutex);
-        if (message != WM_INPUT_DEVICE_CHANGE || g_dualSenseDevice == reinterpret_cast<HANDLE>(lParam))
-            g_dualSenseTick = 0;
+        std::lock_guard lock(g_playStationMutex);
+        if (message != WM_INPUT_DEVICE_CHANGE || g_playStationDevice == reinterpret_cast<HANDLE>(lParam))
+            g_playStationTick = 0;
         return;
     }
     if (message != WM_INPUT || GET_RAWINPUT_CODE_WPARAM(wParam) != RIM_INPUT ||
@@ -571,17 +571,17 @@ void ObserveDualSense(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
     RID_DEVICE_INFO info{};
     size = info.cbSize = sizeof(info);
     if (GetRawInputDeviceInfoW(raw.header.hDevice, RIDI_DEVICEINFO, &info, &size) == UINT(-1) ||
-        info.dwType != RIM_TYPEHID || info.hid.dwVendorId != 0x054c ||
-        (info.hid.dwProductId != 0x0ce6 && info.hid.dwProductId != 0x0df2)) return;
+        info.dwType != RIM_TYPEHID) return;
     XINPUT_GAMEPAD pad{};
     const auto length = raw.data.hid.dwSizeHid;
-    if (!DecodeDualSense({data + offset + (raw.data.hid.dwCount - 1) * length, length}, pad)) return;
-    std::lock_guard lock(g_dualSenseMutex);
-    if (g_dualSenseDevice != raw.header.hDevice || std::memcmp(&g_dualSenseState.Gamepad, &pad, sizeof(pad)))
-        ++g_dualSenseState.dwPacketNumber;
-    g_dualSenseDevice = raw.header.hDevice;
-    g_dualSenseState.Gamepad = pad;
-    g_dualSenseTick = GetTickCount64();
+    const auto* report = data + offset + (raw.data.hid.dwCount - 1) * length;
+    if (!DecodePlayStationReport(info.hid.dwVendorId, info.hid.dwProductId, {report, length}, pad)) return;
+    std::lock_guard lock(g_playStationMutex);
+    if (g_playStationDevice != raw.header.hDevice || std::memcmp(&g_playStationState.Gamepad, &pad, sizeof(pad)))
+        ++g_playStationState.dwPacketNumber;
+    g_playStationDevice = raw.header.hDevice;
+    g_playStationState.Gamepad = pad;
+    g_playStationTick = GetTickCount64();
 }
 
 }
@@ -605,15 +605,15 @@ struct GamepadSamples {
 };
 
 namespace {
-DWORD SampleMenuGamepad(GamepadSamples& samples, DWORD index, XINPUT_STATE* state, bool* nativeDualSense) {
-    if (nativeDualSense) *nativeDualSense = false;
+DWORD SampleMenuGamepad(GamepadSamples& samples, DWORD index, XINPUT_STATE* state, bool* nativePlayStation) {
+    if (nativePlayStation) *nativePlayStation = false;
     const auto result = samples.Read(index, state);
     if (index != 0 || result != ERROR_DEVICE_NOT_CONNECTED) return result;
     XINPUT_STATE native{};
     {
-        std::lock_guard lock(g_dualSenseMutex);
-        if (!g_dualSenseTick || GetTickCount64() - g_dualSenseTick > 1500) return result;
-        native = g_dualSenseState;
+        std::lock_guard lock(g_playStationMutex);
+        if (!g_playStationTick || GetTickCount64() - g_playStationTick > 1500) return result;
+        native = g_playStationState;
     }
     // 若 Steam Input 已将手柄映射到其他槽，只使用映射结果，避免双发。
     // Prefer a mapped controller in another slot too, so Steam Input cannot deliver the same action twice.
@@ -622,7 +622,7 @@ DWORD SampleMenuGamepad(GamepadSamples& samples, DWORD index, XINPUT_STATE* stat
         if (samples.Read(slot, &mapped) == ERROR_SUCCESS) return result;
     }
     *state = native;
-    if (nativeDualSense) *nativeDualSense = true;
+    if (nativePlayStation) *nativePlayStation = true;
     return ERROR_SUCCESS;
 }
 
@@ -1422,7 +1422,7 @@ void OverlayInput::AttachToWindow(HWND gameHwnd) {
     if (attached) {
         record->passThrough.store(false, std::memory_order_release);
         m_attachedHwnd.store(gameHwnd, std::memory_order_release);
-        SetDualSenseWindow(gameHwnd, true);
+        SetPlayStationWindow(gameHwnd, true);
         LogInfo("Attached WndProc subclass to game window 0x%p", gameHwnd);
         LogGameWindow(gameHwnd, "attach");
     }
@@ -1446,7 +1446,7 @@ void OverlayInput::DetachFromWindow() {
     // Unpublish the window before closing the menu: closing then posts no async restore messages (after unhooking they
     // would land in the game's WndProc); they run synchronously below instead
     HWND hwnd = m_attachedHwnd.exchange(nullptr, std::memory_order_acq_rel);
-    if (hwnd) SetDualSenseWindow(hwnd, false);
+    if (hwnd) SetPlayStationWindow(hwnd, false);
     SetMenuOpen(false);
     if (IsTextEditing()) SetTextEditing(false, false);
     if (hwnd && IsWindow(hwnd)) {
@@ -2221,7 +2221,7 @@ LRESULT CALLBACK OverlayInput::SubclassWndProc(HWND hwnd, UINT msg, WPARAM wPara
     // This closes the inconsistent gap between SetMenuOpen's two stores where key/mouse messages still reached the game.
     const bool menuInputOpen = self.IsMenuOpen() || g_suppressGameInput.load(std::memory_order_acquire);
 
-    ObserveDualSense(hwnd, msg, wParam, lParam);
+    ObservePlayStationInput(hwnd, msg, wParam, lParam);
 
     // 键盘字符与按键消息携带了会话标记，来源不匹配时只吞掉迟到消息。
     // Character and key messages carry a session tag; mismatched origins swallow stale messages only.
@@ -3251,17 +3251,17 @@ void OverlayInput::UpdateGamepad(GamepadSamples& samples) {
     DWORD dwResult = ERROR_DEVICE_NOT_CONNECTED;
     // XInput 最多支持 4 个用户
     // XInput supports up to 4 users
-    bool nativeDualSense = false;
+    bool nativePlayStation = false;
     for (DWORD i = 0; i < 4; ++i) {
-        bool viaDualSense = false;
-        dwResult = SampleMenuGamepad(samples, i, &state, &viaDualSense);
-        if (dwResult == ERROR_SUCCESS) { nativeDualSense = viaDualSense; break; }
+        bool viaPlayStation = false;
+        dwResult = SampleMenuGamepad(samples, i, &state, &viaPlayStation);
+        if (dwResult == ERROR_SUCCESS) { nativePlayStation = viaPlayStation; break; }
     }
     // 全局图标状态只在宿主自己的帧轮询路径按实际输入源更新一次；模组查询与热键快照不再产生副作用。
     // The global icon state updates once per host frame poll; mod queries and hotkey snapshots cause no side effects.
     // 也避免多线程读取时出现最后写入者获胜。
     // Last-writer-wins across threads is avoided as well.
-    HostConfigStore::Instance().SetNativePlayStationInput(nativeDualSense);
+    HostConfigStore::Instance().SetNativePlayStationInput(nativePlayStation);
 
     // 没有可用手柄：清空历史状态
     // No gamepad available: reset history state

@@ -35,7 +35,7 @@ The outcome depends on the callback and renderer capabilities. Check the submiss
 
 | Request | Result |
 | --- | --- |
-| Game-frame backdrop or @background on an unsupported renderer | Registration or submission returns 0. DirectComposition cannot provide the game frame |
+| Game-frame backdrop or @background on an unsupported renderer | Registration or submission returns 0. Older hosts using DirectComposition cannot provide the game frame |
 | Game-frame request on Present with no usable copy for a frame | The affected backdrop or sample follows its fallback. The rest of the batch can continue |
 | Named offscreen commands in a direct target submission | The batch returns 0. Submit through a GPU command layer |
 | Unknown surface name, opening @background for writing, or an unmatched layer or offscreen end | The batch returns 0 |

@@ -1,4 +1,4 @@
-[size=5]Crimson Mod Menu 2.1.0[/size]
+[size=5]Crimson Mod Menu 2.2.0[/size]
 
 [b]Problem Reports[/b]
 
@@ -6,6 +6,45 @@ Report issues and feedback on GitHub Issues: [url=https://github.com/dofo7777/Cr
 Official Discord server: [url=https://discord.gg/ddgbFyhcxB]https://discord.gg/ddgbFyhcxB[/url]
 
 [size=5][b]Changelog[/b][/size]
+
+[size=4][b]2.2.0 - 2026-12-31[/b][/size]
+
+[b]CMM UI Hook[/b]
+
+[list]
+[*]The new UI hook draws the menu and all registered overlays directly into the game's UI layer.
+[*]Crimson Mod Menu no longer hooks Present or creates a separate DirectComposition window.
+[*]Greatly reduced conflicts with ReShade, FPS monitors, frame generation tools and other overlay mods.
+[/list]
+
+[b]Frame Generation Compatibility[/b]
+
+[list]
+[*]Improved rendering compatibility with DLSS, FSR and XeSS Frame Generation.
+[*]Removed the option to choose whether overlays are drawn before or after frame generation.
+[/list]
+
+[b]Startup Stability and Antivirus Compatibility[/b]
+
+[list]
+[*]Crimson Mod Menu no longer launches rundll32.exe to collect crash reports. This removes the command that triggered antivirus warnings for some players.
+[*]Replaced the external crash dump helper with in-process diagnostics. Crash, callback timeout and window hang reports are now saved as text files alongside the session log.
+[*]Delayed graphics diagnostics until the game starts preparing frames to reduce interference with other graphics mods during startup.
+[/list]
+
+[b]Controller and Text Input[/b]
+
+[list]
+[*]Added native DualShock 4 support over USB and Bluetooth without requiring Steam Input. The default shortcuts are L1 + Share for the menu and R1 + Share for the radial menu.
+[*]Fixed an input service lifetime issue that could cause a crash when opening a text editor, as reported on Linux with Proton-GE.
+[/list]
+
+[b]Mod Compatibility and Settings[/b]
+
+[list]
+[*]The public API and registration ABI remain at version 1. Existing mods do not need to be recompiled for this change.
+[*]Removed the legacy renderer selector and its related settings.
+[/list]
 
 [size=4][b]2.1.0 - 2026-12-30[/b][/size]
 
