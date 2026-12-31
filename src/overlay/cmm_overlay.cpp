@@ -11,7 +11,7 @@
 #include "cmm_overlay_assets.h"
 #include "cmm_overlay_renderer.h"
 #include "ui/cmm_ui_hud.h"
-#include "hook/cmm_dxgi_present_hook.h"
+#include "hook/cmm_dxgi_hook.h"
 #include "hook/cmm_hook_diagnostics.h"
 #include "hook/cmm_function_hooks.h"
 #include <MinHook.h>
@@ -129,10 +129,10 @@ DWORD WINAPI Overlay::WorkerThreadEntry(void* param) {
 
 // 组装 Hook 诊断上下文：输入子系统提供 IAT、XInput 与子类状态，Present 后端由调用方给出
 // Build the hook diagnostics context: the input subsystem supplies IAT, XInput and subclass state while the caller states the Present backend
-static hook::HookDiagnosticsContext BuildHookDiagnosticsContext(bool presentBackend) {
+static hook::HookDiagnosticsContext BuildHookDiagnosticsContext() {
     const OverlayInput::InputHookDiagnostics input = OverlayInput::Instance().ReadHookDiagnostics();
     hook::HookDiagnosticsContext context{};
-    context.present_backend = presentBackend;
+    context.present_backend = true;
     context.input.iat_mask = input.iatMask;
     context.input.iat_slots = input.iatSlots;
     context.input.xinput_modules = input.xinputModules;
@@ -143,11 +143,8 @@ static hook::HookDiagnosticsContext BuildHookDiagnosticsContext(bool presentBack
 // 后台线程主循环：监听游戏选项目录文件变更（零轮询热同步语言），并维护后加载的 Streamline 与游戏窗口句柄
 // Background loop: watches the game option directory for file-change events (zero-poll language sync) and maintains late-loaded Streamline & game window handle
 void Overlay::WorkerLoop() {
-    // 后台线程预热共享渲染工厂、合成着色器与静态环境快照，避免首次打开菜单或诊断页时卡顿
-    // Prewarm shared render factories, composite shaders and static environment snapshot on the worker thread to prevent first-open hitches
-    if (!UsesComposition()) hook::DxgiPresentHookEngine::Instance().Prewarm();
+    bool graphicsReady = false;
     OverlayAssets::Instance().PrewarmWebpResources(m_selfModule);
-    (void)GetEnvironmentSnapshot();
     InitializeGameSession();
     // 启动时检测游戏“最小字体大小”设置（_uiMinFontSize），同步到配置快照。
     // Detect the game's minimum font size setting (_uiMinFontSize) at startup and sync it to the config snapshot.
@@ -163,54 +160,33 @@ void Overlay::WorkerLoop() {
             FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_FILE_NAME);
     }
 
-    ULONGLONG nextCompositionTick = GetTickCount64();
-    ULONGLONG nextMaintenance = 0;
-    // 合成节拍独立于低精度系统时钟，避免 16ms 超时被取整到两个时钟周期。旧系统沿用超时等待。
-    // Pace composition independently of coarse system ticks so a 16ms timeout cannot round to two ticks. Older systems retain timed waits.
-    HANDLE frameTimer = nullptr;
-    if (UsesComposition()) {
-        frameTimer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
-                                             TIMER_MODIFY_STATE | SYNCHRONIZE);
-        LARGE_INTEGER due{};
-        due.QuadPart = -1;
-        if (frameTimer && !SetWaitableTimer(frameTimer, &due, 16, nullptr, nullptr, FALSE)) {
-            CloseHandle(frameTimer);
-            frameTimer = nullptr;
-        }
-    }
-    // 后台线程启动节拍：准备回调缺席告警以它为基准计算等待时间
-    // Worker start tick: the missing prepare-callback warning measures its wait from here
     const ULONGLONG workerStartTick = GetTickCount64();
     for (;;) {
-        HANDLE waitHandles[4] = {m_stopEvent};
+        HANDLE waitHandles[3] = {m_stopEvent};
         DWORD handleCount = 1;
         const DWORD directoryIndex = dirWatch != INVALID_HANDLE_VALUE ? handleCount++ : MAXDWORD;
         if (directoryIndex != MAXDWORD) waitHandles[directoryIndex] = dirWatch;
         const HANDLE moduleEvent = hook::DxgiPresentHookEngine::Instance().ModuleNotificationEvent();
         const DWORD moduleIndex = handleCount;
         if (moduleEvent) waitHandles[handleCount++] = moduleEvent;
-        const DWORD timerIndex = handleCount;
-        if (frameTimer) waitHandles[handleCount++] = frameTimer;
-        const ULONGLONG beforeWait = GetTickCount64();
-        const DWORD frameWait = nextCompositionTick > beforeWait ? static_cast<DWORD>(nextCompositionTick - beforeWait) : 0;
-        const DWORD waitRes = UsesComposition()
-            ? DcompBackend::WaitForWorkerEvents(handleCount, waitHandles, frameTimer ? 250 : frameWait)
-            : WaitForMultipleObjects(handleCount, waitHandles, FALSE, 250);
+        const DWORD waitRes = WaitForMultipleObjects(handleCount, waitHandles, FALSE, 250);
         if (waitRes == WAIT_OBJECT_0) {
             break;
         }
-        // 会话探测遍历游戏视图，模块检查会唤醒写线程。按 Present 后端的维护节拍运行，模块通知仍立即处理。
-        // Session probes scan game views and module checks wake the writer. Match Present maintenance cadence and handle module events immediately.
         const ULONGLONG now = GetTickCount64();
-        const bool maintenance = !UsesComposition() || now >= nextMaintenance ||
-                                 (moduleEvent && waitRes == WAIT_OBJECT_0 + moduleIndex);
-        if (maintenance) {
-            nextMaintenance = now + 250;
+        {
             ModuleInventoryTick();
+            // 首次准备游戏帧之后才访问图形运行时，避免在代理加载期间创建诊断工厂。
+            // Wait for a game frame before creating diagnostic factories during proxy startup.
+            if (!graphicsReady && m_prepareCalls.load(std::memory_order_relaxed) != 0) {
+                graphicsReady = true;
+                LogGpuEnvironment();
+                (void)GetEnvironmentSnapshot();
+            }
             PollGameSession();
             hook::DxgiPresentHookEngine::Instance().PollLateLoadedStreamline();
             hook::DxgiPresentHookEngine::Instance().PollSwapChainHookIntegrity();
-            hook::TickHookDiagnostics(BuildHookDiagnosticsContext(!UsesComposition()));
+            hook::TickHookDiagnostics(BuildHookDiagnosticsContext());
             OverlayInput::Instance().PollLateLoadedInputHooks();
         }
         if (dirWatch != INVALID_HANDLE_VALUE && waitRes == WAIT_OBJECT_0 + directoryIndex) {
@@ -232,15 +208,13 @@ void Overlay::WorkerLoop() {
         // Reported once per session: drawable hooks are ready yet the prepare callback never ran, so our Present
         // hook is absent from the call chain
         if (!m_prepareAbsentLogged && now - workerStartTick >= 20000 &&
-            (UsesComposition() || hook::DxgiPresentHookEngine::Instance().IsSwapChainHooked()) &&
+            hook::DxgiPresentHookEngine::Instance().IsSwapChainHooked() &&
             m_prepareCalls.load(std::memory_order_relaxed) == 0) {
             m_prepareAbsentLogged = true;
             const HWND latched = m_gameWindow.load(std::memory_order_acquire);
-            LogInfo("prepare_callback_absent=1; elapsed_ms=%llu; present_entries=%llu; "
+            LogInfo("prepare_callback_absent=1; elapsed_ms=%llu; "
                     "latched_window=0x%p; valid=%d; visible=%d; iconic=%d",
                     static_cast<unsigned long long>(now - workerStartTick),
-                    static_cast<unsigned long long>(
-                        hook::DxgiPresentHookEngine::Instance().GetPresentEntryCount()),
                     static_cast<void*>(latched),
                     (latched && IsWindow(latched)) ? 1 : 0,
                     (latched && IsWindowVisible(latched)) ? 1 : 0,
@@ -249,21 +223,12 @@ void Overlay::WorkerLoop() {
             // Also emit a swap-chain hook integrity snapshot so the exact bypass mechanism (table swap, slot rewiring, foreign entry) is captured in the log
             hook::DxgiPresentHookEngine::Instance().LogSwapChainIntegritySnapshot();
         }
-        if (UsesComposition()) {
-            const ULONGLONG start = GetTickCount64();
-            if (frameTimer ? waitRes == WAIT_OBJECT_0 + timerIndex : start >= nextCompositionTick) {
-                nextCompositionTick = start + 16;
-                m_composition.Tick();
-            }
-        }
-        HWND captured = UsesComposition() ? m_composition.GameWindow() : hook::DxgiPresentHookEngine::Instance().GetCapturedGameWindow();
-        if (UsesComposition() || (captured && IsWindow(captured))) {
+        HWND captured = hook::DxgiPresentHookEngine::Instance().GetCapturedGameWindow();
+        if (captured && IsWindow(captured)) {
             m_gameWindow.store(captured, std::memory_order_release);
         }
     }
 
-    if (frameTimer) CloseHandle(frameTimer);
-    if (UsesComposition()) m_composition.Release();
     if (dirWatch != INVALID_HANDLE_VALUE) {
         FindCloseChangeNotification(dirWatch);
     }
@@ -272,11 +237,10 @@ void Overlay::WorkerLoop() {
 // 安装 Present 钩子并启动后台线程；返回是否全部成功
 // Install the Present hook and start the background thread; returns whether everything succeeded
 bool Overlay::Start(HMODULE selfModule) {
+    m_prepareCalls.store(0, std::memory_order_relaxed);
+    m_prepareAbsentLogged = false;
     m_selfModule = selfModule;
-    const auto config = HostConfigStore::Instance().GetSnapshot();
-    m_backend.store(config.renderer == OverlayRendererMode::DirectComposition
-                        ? CRIMSON_OVERLAY_BACKEND_DIRECT_COMPOSITION : CRIMSON_OVERLAY_BACKEND_PRESENT,
-                    std::memory_order_release);
+    m_backend.store(CRIMSON_OVERLAY_BACKEND_PRESENT, std::memory_order_release);
     m_stopping.store(false, std::memory_order_release);
     m_stopSafe.store(false, std::memory_order_release);
     OverlayInput::Instance().SetShuttingDown(false);
@@ -292,31 +256,19 @@ bool Overlay::Start(HMODULE selfModule) {
         const auto stamp = [profile] { return profile ? Clock::now() : Clock::time_point{}; };
         const auto start = stamp();
         m_prepareCalls.fetch_add(1, std::memory_order_relaxed);
-        // 独立合成没有游戏呈现采样时仅推进诊断周期。
-        // Advance diagnostics without inventing game samples when composition has no Present data.
-        if (UsesComposition() && Diagnostics::Instance().Enabled()) {
-            std::uint64_t index = 0;
-            hook::DxgiPresentHookEngine::Instance().GetFrameStats(&index, nullptr, nullptr, nullptr);
-            if (!index) Diagnostics::Instance().Tick(0, 0.0f);
-        }
         if (gameHwnd && IsWindow(gameHwnd)) {
             m_gameWindow.store(gameHwnd, std::memory_order_release);
             OverlayInput::Instance().AttachToWindow(gameHwnd);
         }
-        // 仅当可见游戏窗口已附加且交换链钩子可呈现时才允许打开菜单，防止启动过早打开导致输入被吞而菜单无法绘制
-        // Allow opening only after a visible game window is attached and swap-chain hooks can render, preventing early-boot opens from swallowing input without rendering
-        const bool readyToOpen = gameHwnd && IsWindow(gameHwnd) && IsWindowVisible(gameHwnd) && !IsIconic(gameHwnd) &&
-            (UsesComposition() || hook::DxgiPresentHookEngine::Instance().IsSwapChainHooked()) &&
+        const bool readyToOpen = gameHwnd && IsWindow(gameHwnd) &&
+            hook::DxgiPresentHookEngine::Instance().IsSwapChainHooked() &&
             OverlayInput::Instance().GetAttachedWindow() == gameHwnd;
         if (readyToOpen && m_openRequested.exchange(false, std::memory_order_acq_rel) && !IsOpen()) Open();
-        // 就绪判定失败时补一行限频原因，把"按了热键没反应"变成可诊断的日志
-        // Emit one rate-limited reason line when readiness fails, turning "the hotkey did nothing" into a diagnosable entry
         const auto logDroppedOpen = [this, gameHwnd](const char* source) {
             const ULONGLONG tick = GetTickCount64();
             if (tick - m_lastDroppedOpenTick < 5000) return;
             m_lastDroppedOpenTick = tick;
-            const bool renderable = UsesComposition() ||
-                hook::DxgiPresentHookEngine::Instance().IsSwapChainHooked();
+            const bool renderable = hook::DxgiPresentHookEngine::Instance().IsSwapChainHooked();
             LogInfo("open_dropped=1; source=%s; window=0x%p; valid=%d; visible=%d; iconic=%d; "
                     "swap_chain_hooked=%d; attached=%d",
                     source, static_cast<void*>(gameHwnd),
@@ -417,10 +369,8 @@ bool Overlay::Start(HMODULE selfModule) {
         const bool compactHud = ui::CompactPerformanceOverlayEnabled();
         const bool commandLayers = registry.HasEnabledOverlayLayers();
         nativeHudOnlyFrame = compactHud && !menuWork && !commandLayers;
-        nativeOnlyFrame = !menuWork && !compactHud && !UsesComposition() &&
+        nativeOnlyFrame = !menuWork && !compactHud &&
                           !commandLayers && registry.HasPresentLayers();
-        // 只记录同一慢帧的分段耗时，两个后端共用限频策略。
-        // Attribute each slow frame to its own phases with the same rate limit on both backends.
         if (profile) {
             const auto end = Clock::now();
             static thread_local Clock::time_point lastReport{};
@@ -429,10 +379,10 @@ bool Overlay::Start(HMODULE selfModule) {
                 lastReport = end;
                 using Ms = std::chrono::duration<double, std::milli>;
                 LogInfo("diag_prepare_slow total_ms=%.3f window_ms=%.3f dialogs_ms=%.3f input_ms=%.3f "
-                        "work_ms=%.3f foreground=%d menu_open=%d composition=%d",
+                        "work_ms=%.3f foreground=%d menu_open=%d",
                         Ms(end - start).count(), Ms(attached - start).count(), Ms(dialogs - attached).count(),
                         Ms(input - dialogs).count(), Ms(end - input).count(), GetForegroundWindow() == gameHwnd,
-                        IsOpen(), UsesComposition());
+                        IsOpen());
             }
         }
         return menuWork || compactHud || nativeOnlyFrame || commandLayers;
@@ -464,8 +414,8 @@ bool Overlay::Start(HMODULE selfModule) {
         oCtx.width = width;
         oCtx.height = height;
         oCtx.menu_open = IsOpen() ? 1 : 0;
-        oCtx.hdr_mode = UsesComposition() ? 0 : hook::DxgiPresentHookEngine::Instance().GetColorMode();
-        oCtx.paper_white_nits = UsesComposition() ? 80.0f : hook::DxgiPresentHookEngine::Instance().GetPaperWhiteNits();
+        oCtx.hdr_mode = hook::DxgiPresentHookEngine::Instance().GetColorMode();
+        oCtx.paper_white_nits = hook::DxgiPresentHookEngine::Instance().GetPaperWhiteNits();
         const std::string lang = I18nManager::Instance().GetActiveLanguage();
         // 使用 thread_local 缓存避免跨渲染线程竞争
         // Use thread_local cache to avoid races across render threads
@@ -484,9 +434,8 @@ bool Overlay::Start(HMODULE selfModule) {
         // game-frame copy demand so brightness can be sampled.
         {
             const auto hostCfg = HostConfigStore::Instance().GetSnapshot();
-            const bool wantAutoOpacity = hostCfg.auto_opacity_enabled && !UsesComposition();
             hook::DxgiPresentHookEngine::Instance().SetAutoOpacityGameFrameDemand(
-                wantAutoOpacity && (IsOpen() || IsClosing()));
+                hostCfg.auto_opacity_enabled && (IsOpen() || IsClosing()));
         }
 
         // 若菜单处于打开或关闭淡出状态，在最上层绘制模组菜单 UI
@@ -593,16 +542,14 @@ bool Overlay::Start(HMODULE selfModule) {
         return true;
     };
 
-    hook::PresentPreFgHasLayersCallback hasPreFgLayersCb = []() -> bool {
-        return HostConfigStore::Instance().GetSnapshot().pre_frame_generation ||
-               ModRegistry::Instance().HasEnabledPreFgOverlayLayers();
-    };
-
     // 关闭请求回调：菜单淡出结束后彻底停止渲染
     // Close-request callback: runs once menu fade-out completes
     auto closeCb = [this](bool targetUnavailable) {
         if (targetUnavailable) {
-            if (!IsOpen() && !IsClosing() && !IsRadialVisible()) return;
+            if (!IsOpen() && !IsClosing() && !IsRadialVisible()) {
+                OverlayInput::Instance().SetMenuOpen(false);
+                return;
+            }
             LogWarn("present_target_unavailable=1; action=release_menu_input");
             if (IsRadialVisible()) {
                 OverlayRenderer::Instance().Controller().Radial().Reset();
@@ -611,30 +558,23 @@ bool Overlay::Start(HMODULE selfModule) {
             if (IsOpen()) Close();
         }
         FinishClose();
+        if (targetUnavailable) OverlayInput::Instance().SetMenuOpen(false);
     };
 
-    if (UsesComposition()) {
-        m_composition.Configure(selfModule, std::exchange(prepareCb, {}), std::exchange(renderCb, {}));
-    }
-    // 独立合成优先使用 DXGI 提供的游戏窗口，也可通过工作线程自行查找。
-    // Independent composition prefers the DXGI game window and can discover it on its own worker.
-    if (!hook::DxgiPresentHookEngine::Instance().Start(selfModule, std::move(prepareCb), std::move(renderCb),
-                                                        std::move(closeCb), UsesComposition(),
-                                                        config.isolate_direct_composition,
-                                                        std::move(hasPreFgLayersCb))) {
-        // 引擎启动失败（引擎内部已事务回滚）：同步清理本层已初始化的字体加载器与 DComp 回调，不留下半启动状态
-        // Engine start failed (the engine has already rolled back transactionally): also clean up the font loader and DComp
-        // callbacks initialized at this layer, so no half-started state remains
-        const bool wasComposition = UsesComposition();
+    auto& engine = hook::DxgiPresentHookEngine::Instance();
+    auto present = [prepare = std::move(prepareCb)](HWND window) {
+        return hook::DxgiPresentHookEngine::Instance().IsSwapChainHooked() && prepare(window);
+    };
+    const bool started = engine.Start(selfModule, std::move(present), std::move(renderCb), std::move(closeCb));
+    if (!started) {
         m_backend.store(CRIMSON_OVERLAY_BACKEND_UNKNOWN, std::memory_order_release);
-        if (wasComposition) m_composition.Configure(nullptr, {}, {});
         FontLoader::Instance().Shutdown();
         audio::Shutdown();
         return false;
     }
     // Present 钩子安装完成后立即留一条基线快照，便于后续对比哪一项从未就绪
     // Emit a baseline snapshot right after the Present hooks are installed so the log shows which entry never became ready
-    hook::LogHookDiagnosticsSnapshot("present_bootstrap", BuildHookDiagnosticsContext(!UsesComposition()));
+    hook::LogHookDiagnosticsSnapshot("present_bootstrap", BuildHookDiagnosticsContext());
 
     // 创建停止事件与后台维护线程
     // Create the stop event and the background maintenance thread

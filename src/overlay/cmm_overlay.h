@@ -4,7 +4,7 @@
 #include <atomic>
 #include <cstdint>
 #include <mutex>
-#include "cmm_dcomp_backend.h"
+#include "crimson_mod_menu_api.h"
 #include "ui/cmm_ui_widgets.h"
 
 // 本文件：cmm::Overlay 叠加层宿主类声明 —— 安装 DXGI Present 钩子、驱动后台输入维护线程并管理菜单开关状态
@@ -81,8 +81,6 @@ private:
     // Handle of this module (used to locate embedded resources)
     HMODULE            m_selfModule = nullptr;
     std::atomic<CrimsonOverlayBackend> m_backend{CRIMSON_OVERLAY_BACKEND_UNKNOWN};
-    bool UsesComposition() const noexcept { return GetOverlayBackend() == CRIMSON_OVERLAY_BACKEND_DIRECT_COMPOSITION; }
-    DcompBackend       m_composition;
     // 后台维护线程句柄
     // Background maintenance thread handle
     HANDLE             m_workerThread = nullptr;

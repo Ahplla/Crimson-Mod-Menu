@@ -71,7 +71,6 @@ void ReportTimeout(const TimeoutReport& report) {
     }
     if (report.stalled) {
         LogError("Mod callback still running past its timeout: mod=%s callback=%s address=%p thread=%lu elapsed=%llu ms limit=%u ms; "
-                 "thread stack dump covers the callback thread while polling is active; "
                  "the call is not interrupted and may still block its thread",
                  report.modId->c_str(), report.name ? report.name : "unknown", reinterpret_cast<void*>(report.address),
                  report.threadId, report.elapsed, report.limit);

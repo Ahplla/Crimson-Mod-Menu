@@ -2,7 +2,7 @@
 
 #include "cmm_diagnostics.h"
 #include "cmm_log.h"
-#include <dbghelp.h>
+#include "cmm_crash_capture.h"
 #include <tlhelp32.h>
 #include <wct.h>
 #include <cstdio>
@@ -46,27 +46,6 @@ std::atomic<unsigned long> g_dumpSequence{0};
 SRWLOCK lifetime = SRWLOCK_INIT;
 HANDLE stopEvent = nullptr, worker = nullptr;
 DWORD workerId = 0;
-std::wstring dumperApplication;
-std::wstring dumperCommandPrefix;
-std::wstring dumperWorkingDirectory;
-bool dumperMissingLogged = false;
-
-// 共享负载版本号与跨进程单次 MiniDumpWriteDump 请求结构
-// Shared payload version and fixed-layout cross-process MiniDumpWriteDump request structure
-inline constexpr std::uint32_t kDumpJobVersion = 1;
-struct DumpJobPayload {
-    std::uint32_t version = kDumpJobVersion;
-    std::uint32_t size = sizeof(DumpJobPayload);
-    DWORD pid = 0;
-    DWORD tid = 0;
-    DWORD moveFlags = 0;
-    std::uint32_t hasException = 0;
-    EXCEPTION_RECORD exceptionRecord{};
-    CONTEXT contextRecord{};
-    wchar_t dumpPath[1024]{};
-    wchar_t tempPath[1024]{};
-    char note[128]{};
-};
 
 WindowProvider gameWindow = nullptr;
 std::wstring hangPrefix;
@@ -104,7 +83,7 @@ int ReportType(std::wstring_view stem, std::wstring_view extension) {
     if (endPid == stem.npos) return extension == L".log" ? SessionCrashLog : -1;
     if (stem[endPid] != L'-') return -1;
     stem.remove_prefix(endPid + 1);
-    if (extension == L".dmp") {
+    if (extension == L".dmp" || extension == L".log") {
         for (int i = 0; i < Count; ++i) {
             const std::wstring_view kind(suffix[i]);
             if (stem == kind) return i;
@@ -320,6 +299,79 @@ struct ThreadResumeGuard {
     }
 };
 
+void UnwindStack(CONTEXT context, std::array<std::uintptr_t, 32>& frames, std::size_t& count) noexcept {
+    count = 0;
+#if defined(_M_X64) || defined(__x86_64__)
+    for (std::size_t i = 0; i < frames.size() && context.Rip != 0; ++i) {
+        frames[count++] = static_cast<std::uintptr_t>(context.Rip);
+        ULONG64 imageBase = 0;
+        PRUNTIME_FUNCTION fn = RtlLookupFunctionEntry(context.Rip, &imageBase, nullptr);
+        if (fn) {
+            void* handlerData = nullptr;
+            ULONG64 establisherFrame = 0;
+            RtlVirtualUnwind(UNW_FLAG_NHANDLER, imageBase, context.Rip, fn, &context, &handlerData,
+                             &establisherFrame, nullptr);
+        } else {
+            ULONG64 nextRip = 0;
+            SIZE_T read = 0;
+            if (!ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(context.Rsp),
+                                   &nextRip, sizeof(nextRip), &read) ||
+                read != sizeof(nextRip)) {
+                break;
+            }
+            context.Rip = nextRip;
+            context.Rsp += sizeof(ULONG64);
+        }
+    }
+#else
+    (void)context;
+#endif
+}
+
+void WriteRegisters(FILE* log, const CONTEXT& ctx) {
+#if defined(_M_X64) || defined(__x86_64__)
+    std::fprintf(log,
+                 "registers rip=0x%016llx rsp=0x%016llx rbp=0x%016llx eflags=0x%08lx\n"
+                 "registers rax=0x%016llx rbx=0x%016llx rcx=0x%016llx rdx=0x%016llx\n"
+                 "registers rsi=0x%016llx rdi=0x%016llx r8=0x%016llx r9=0x%016llx\n"
+                 "registers r10=0x%016llx r11=0x%016llx r12=0x%016llx r13=0x%016llx r14=0x%016llx r15=0x%016llx\n",
+                 static_cast<unsigned long long>(ctx.Rip), static_cast<unsigned long long>(ctx.Rsp),
+                 static_cast<unsigned long long>(ctx.Rbp), ctx.EFlags,
+                 static_cast<unsigned long long>(ctx.Rax), static_cast<unsigned long long>(ctx.Rbx),
+                 static_cast<unsigned long long>(ctx.Rcx), static_cast<unsigned long long>(ctx.Rdx),
+                 static_cast<unsigned long long>(ctx.Rsi), static_cast<unsigned long long>(ctx.Rdi),
+                 static_cast<unsigned long long>(ctx.R8), static_cast<unsigned long long>(ctx.R9),
+                 static_cast<unsigned long long>(ctx.R10), static_cast<unsigned long long>(ctx.R11),
+                 static_cast<unsigned long long>(ctx.R12), static_cast<unsigned long long>(ctx.R13),
+                 static_cast<unsigned long long>(ctx.R14), static_cast<unsigned long long>(ctx.R15));
+#else
+    (void)log;
+    (void)ctx;
+#endif
+}
+
+void WriteStackFrames(FILE* log, const std::vector<ModuleRange>& modules,
+                      const std::array<std::uintptr_t, 32>& frames, std::size_t count) {
+    for (std::size_t i = 0; i < count; ++i) {
+        const auto label = ModuleLabel(modules, frames[i]);
+        std::fprintf(log, "  frame[%zu]=0x%016llx (%s)\n", i,
+                     static_cast<unsigned long long>(frames[i]),
+                     label.empty() ? "unknown" : label.c_str());
+    }
+}
+
+void WriteModuleList(FILE* log, const std::vector<ModuleRange>& modules) {
+    std::fprintf(log, "modules_begin count=%zu\n", modules.size());
+    for (const auto& mod : modules) {
+        const auto narrow = Narrow(mod.name);
+        std::fprintf(log, "module base=0x%016llx size=0x%llx name=%s\n",
+                     static_cast<unsigned long long>(mod.begin),
+                     static_cast<unsigned long long>(mod.end - mod.begin),
+                     narrow.empty() ? "unknown" : narrow.c_str());
+    }
+    std::fprintf(log, "modules_end\n");
+}
+
 // 从栈顶往下扫描：启动链固定经过 RtlUserThreadStart、BaseThreadInitThunk 与 CRT，第一个不属于启动链的模块即线程归属。
 // Scan downward from the stack top: the start chain always runs through RtlUserThreadStart, BaseThreadInitThunk and the CRT, and the first module outside that chain owns the thread.
 void WriteThreadLine(FILE* log, DWORD tid, const std::vector<ModuleRange>& modules, QueryThreadInformation query) {
@@ -330,6 +382,8 @@ void WriteThreadLine(FILE* log, DWORD tid, const std::vector<ModuleRange>& modul
     }
     std::uintptr_t owner = 0, top = 0, instruction = 0;
     const void* start = ThreadStartAddress(query, thread);
+    std::array<std::uintptr_t, 32> unwoundFrames{};
+    std::size_t unwoundCount = 0;
     // 栈窗口缓冲在挂起线程之前就分配在本帧栈上：被挂起的线程可能正持有进程堆锁，挂起期间任何堆分配都会死锁。
     // The stack window lives on this frame and exists before the suspend: a suspended thread may hold the process heap lock, so any heap allocation inside the suspend window deadlocks.
     constexpr std::size_t kWindow = 2048;
@@ -339,10 +393,13 @@ void WriteThreadLine(FILE* log, DWORD tid, const std::vector<ModuleRange>& modul
         resumeGuard.thread = thread;
         resumeGuard.suspended = true;
         CONTEXT context{};
-        context.ContextFlags = CONTEXT_CONTROL;
+        context.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER;
         const std::uintptr_t stackBase = ThreadStackBase(query, thread);
         const bool captured = GetThreadContext(thread, &context) != FALSE;
-        if (captured) instruction = static_cast<std::uintptr_t>(context.Rip);
+        if (captured) {
+            instruction = static_cast<std::uintptr_t>(context.Rip);
+            UnwindStack(context, unwoundFrames, unwoundCount);
+        }
         if (captured && stackBase > static_cast<std::uintptr_t>(context.Rsp)) {
             const std::size_t window = (std::min)(kWindow, static_cast<std::size_t>(stackBase - static_cast<std::uintptr_t>(context.Rsp)));
             SIZE_T read = 0;
@@ -376,16 +433,17 @@ void WriteThreadLine(FILE* log, DWORD tid, const std::vector<ModuleRange>& modul
     const auto ownerLabel = ModuleLabel(modules, owner);
     const auto topLabel = ModuleLabel(modules, top);
     const auto startLabel = ModuleLabel(modules, reinterpret_cast<std::uintptr_t>(start));
-    std::fprintf(log, "thread tid=%lu owner=%s top=%s start=%s rip=%s\n", tid,
+    std::fprintf(log, "thread tid=%lu owner=%s top=%s start=%s rip=%s frames=%zu\n", tid,
                  ownerLabel.empty() ? "unknown" : ownerLabel.c_str(),
                  topLabel.empty() ? "unknown" : topLabel.c_str(),
                  startLabel.empty() ? "unknown" : startLabel.c_str(),
-                 instructionLabel.empty() ? "unknown" : instructionLabel.c_str());
+                 instructionLabel.empty() ? "unknown" : instructionLabel.c_str(),
+                 unwoundCount);
+    WriteStackFrames(log, modules, unwoundFrames, unwoundCount);
     CloseHandle(thread);
 }
 
-void WriteThreadOwners(FILE* log) {
-    const auto modules = SnapshotModules();
+void WriteThreadOwners(FILE* log, const std::vector<ModuleRange>& modules) {
     const auto query = ThreadInformationQuery();
     const HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
     std::vector<DWORD> threads;
@@ -530,287 +588,49 @@ void WriteWaitChain(FILE* log, DWORD tid) {
     if (session) CloseThreadWaitChainSession(session);
 }
 
-// 解析独立进程转储启动器：ASI/DLL 使用系统 rundll32.exe 加载自身导出入口，EXE 直接以子进程参数自启动
-// Resolve the out-of-process dump launcher: ASI/DLL uses system rundll32.exe with its exported entry, while EXE relaunches itself
-bool ResolveOutOfProcessLauncher(std::wstring& applicationOut, std::wstring& commandPrefixOut,
-                                 std::wstring& workingDirectoryOut) {
-    applicationOut.clear();
-    commandPrefixOut.clear();
-    workingDirectoryOut.clear();
-    HMODULE selfModule = nullptr;
-    if (!GetModuleHandleExW(
-            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-            reinterpret_cast<LPCWSTR>(&ResolveOutOfProcessLauncher), &selfModule) ||
-        !selfModule) {
-        return false;
-    }
-    wchar_t selfPath[2048]{};
-    const DWORD selfLen = GetModuleFileNameW(selfModule, selfPath, static_cast<DWORD>(std::size(selfPath)));
-    if (selfLen == 0 || selfLen >= std::size(selfPath)) return false;
-
-    if (selfModule == GetModuleHandleW(nullptr)) {
-        applicationOut = selfPath;
-        commandPrefixOut = L"\"" + applicationOut + L"\" --cmm-crash-dump ";
-        return true;
-    }
-
-    wchar_t sysDir[MAX_PATH]{};
-    const UINT sysLen = GetSystemDirectoryW(sysDir, static_cast<UINT>(std::size(sysDir)));
-    if (sysLen == 0 || sysLen >= std::size(sysDir)) return false;
-    std::filesystem::path rundll = std::filesystem::path(sysDir) / L"rundll32.exe";
-    const DWORD attrs = GetFileAttributesW(rundll.c_str());
-    if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY)) return false;
-
-    const std::filesystem::path selfFile(selfPath);
-    const std::wstring moduleName = selfFile.filename().wstring();
-    const std::wstring parentDir = selfFile.parent_path().wstring();
-    // 通过子进程工作目录定位模块所在文件夹，命令行仅传文件名以支持父路径包含空格且不依赖 8.3 短路径
-    // Anchor the child process working directory to the module folder and pass only the filename so spaces in parent paths work without 8.3 short names
-    applicationOut = rundll.wstring();
-    if (!parentDir.empty() && !moduleName.empty() && moduleName.find(L' ') == std::wstring::npos) {
-        workingDirectoryOut = parentDir;
-        commandPrefixOut = L"\"" + applicationOut + L"\" " + moduleName + L",CrimsonModMenu_RunCrashDumpW ";
-    } else {
-        commandPrefixOut = L"\"" + applicationOut + L"\" \"" + selfPath + L"\",CrimsonModMenu_RunCrashDumpW ";
-    }
-    return true;
-}
-
-// 从命令行末尾解析继承的共享内存映射句柄（兼容 rundll32 仅传参数与 EXE 完整命令行两种格式）
-// Parse the inherited shared-memory mapping handle from the end of the command line (supports both rundll32 tail args and full EXE command lines)
-HANDLE ParseMappingHandle(const wchar_t* commandLine) {
-    if (!commandLine) return nullptr;
-    std::size_t end = std::wcslen(commandLine);
-    while (end > 0 && std::iswspace(commandLine[end - 1])) --end;
-    if (end == 0) return nullptr;
-    std::size_t start = end;
-    while (start > 0 && !std::iswspace(commandLine[start - 1])) --start;
-    wchar_t* parsedEnd = nullptr;
-    const unsigned long long raw = std::wcstoull(commandLine + start, &parsedEnd, 10);
-    if (parsedEnd != commandLine + end || raw == 0) return nullptr;
-    return reinterpret_cast<HANDLE>(static_cast<std::uintptr_t>(raw));
-}
-
-// 在独立子进程内打开目标进程并写出迷你转储，返回 Win32 错误码（0 表示成功）
-// Open the target process from the child process, write the minidump, and return a Win32 error code (0 on success)
-DWORD ExecuteDumpJob(DumpJobPayload& job) {
-    const HMODULE localDbghelp = LoadLibraryExW(L"dbghelp.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-    if (!localDbghelp) return GetLastError();
-    const auto localWriteDump = reinterpret_cast<decltype(&MiniDumpWriteDump)>(
-        GetProcAddress(localDbghelp, "MiniDumpWriteDump"));
-    if (!localWriteDump) {
-        const DWORD err = GetLastError();
-        FreeLibrary(localDbghelp);
-        return err ? err : ERROR_PROC_NOT_FOUND;
-    }
-
-    HANDLE targetProcess = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ | PROCESS_DUP_HANDLE, FALSE, job.pid);
-    if (!targetProcess) {
-        targetProcess = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, FALSE, job.pid);
-    }
-    if (!targetProcess) {
-        const DWORD err = GetLastError();
-        FreeLibrary(localDbghelp);
-        return err ? err : ERROR_ACCESS_DENIED;
-    }
-
-    const HANDLE file = CreateFileW(job.tempPath, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (file == INVALID_HANDLE_VALUE) {
-        const DWORD err = GetLastError();
-        CloseHandle(targetProcess);
-        FreeLibrary(localDbghelp);
-        return err ? err : ERROR_OPEN_FAILED;
-    }
-
-    job.note[sizeof(job.note) - 1] = '\0';
-    MINIDUMP_USER_STREAM stream{
-        CommentStreamA,
-        static_cast<ULONG>(std::strlen(job.note) + 1),
-        job.note
-    };
-    MINIDUMP_USER_STREAM_INFORMATION streams{1, &stream};
-
-    EXCEPTION_POINTERS ep{&job.exceptionRecord, &job.contextRecord};
-    MINIDUMP_EXCEPTION_INFORMATION mei{job.tid, &ep, FALSE};
-    MINIDUMP_EXCEPTION_INFORMATION* fault = job.hasException ? &mei : nullptr;
-
-    const BOOL saved = localWriteDump(targetProcess, job.pid, file, MiniDumpNormal, fault, &streams, nullptr);
-    DWORD error = saved ? ERROR_SUCCESS : GetLastError();
-    if (!saved && error == ERROR_SUCCESS) error = ERROR_WRITE_FAULT;
-
-    CloseHandle(file);
-    CloseHandle(targetProcess);
-    FreeLibrary(localDbghelp);
-
-    if (saved && !MoveFileExW(job.tempPath, job.dumpPath, job.moveFlags)) {
-        error = GetLastError();
-        if (error == ERROR_SUCCESS) error = ERROR_ACCESS_DENIED;
-    }
-    if (error != ERROR_SUCCESS) DeleteFileW(job.tempPath);
-    return error;
-}
-
-// 仅在独立转储进程缺失且发生致命未处理异常时作为最后兜底，在进程内临时加载 dbghelp.dll
-// Last-resort in-process fallback used only when the standalone dumper is missing during a fatal unhandled crash
-DWORD SaveDumpFallbackInProcess(const std::wstring& path, const std::wstring& temp, const char* note,
-                                  DWORD tid, const EXCEPTION_POINTERS* fault, DWORD moveFlags) {
-    const HMODULE localDbghelp = LoadLibraryExW(L"dbghelp.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-    if (!localDbghelp) return GetLastError();
-    const auto localWriteDump = reinterpret_cast<decltype(&MiniDumpWriteDump)>(
-        GetProcAddress(localDbghelp, "MiniDumpWriteDump"));
-    if (!localWriteDump) {
-        const DWORD err = GetLastError();
-        FreeLibrary(localDbghelp);
-        return err ? err : ERROR_PROC_NOT_FOUND;
-    }
-    HANDLE file = CreateFileW(temp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (file == INVALID_HANDLE_VALUE) {
-        const DWORD err = GetLastError();
-        FreeLibrary(localDbghelp);
-        return err;
-    }
-    MINIDUMP_USER_STREAM stream{CommentStreamA, static_cast<ULONG>(std::strlen(note) + 1), const_cast<char*>(note)};
-    MINIDUMP_USER_STREAM_INFORMATION streams{1, &stream};
-    EXCEPTION_POINTERS localEp{};
-    MINIDUMP_EXCEPTION_INFORMATION mei{};
-    MINIDUMP_EXCEPTION_INFORMATION* exceptionInfo = nullptr;
+// 在进程内写出完整文本诊断报告（含异常上下文、寄存器、线程调用栈、模块清单），原子替换目标路径。
+// Write a full in-process text diagnostic report (exception context, registers, thread call stacks, module list) and atomically replace the target path.
+DWORD WriteCrashReport(const std::wstring& path, const std::wstring& temp, const char* trigger,
+                       DWORD tid, const EXCEPTION_POINTERS* fault, DWORD moveFlags) {
+    const auto modules = SnapshotModules();
+    FILE* log = _wfsopen(temp.c_str(), L"wb", _SH_DENYWR);
+    if (!log) return GetLastError();
+    SYSTEMTIME utc{};
+    GetSystemTime(&utc);
+    std::fprintf(log, "crash_report=1 utc=%04u%02u%02u-%02u%02u%02u-%03uZ trigger=%s pid=%lu tid=%lu\n",
+                 utc.wYear, utc.wMonth, utc.wDay, utc.wHour, utc.wMinute, utc.wSecond, utc.wMilliseconds,
+                 trigger ? trigger : "unknown", GetCurrentProcessId(), tid);
     if (fault && fault->ExceptionRecord && fault->ContextRecord) {
-        localEp = *fault;
-        mei = {tid, &localEp, FALSE};
-        exceptionInfo = &mei;
+        const auto& rec = *fault->ExceptionRecord;
+        const auto addr = reinterpret_cast<std::uintptr_t>(rec.ExceptionAddress);
+        const auto label = ModuleLabel(modules, addr);
+        std::fprintf(log, "exception_code=0x%08lx flags=0x%lx address=0x%016llx (%s)\n",
+                     rec.ExceptionCode, rec.ExceptionFlags, static_cast<unsigned long long>(addr),
+                     label.empty() ? "unknown" : label.c_str());
+        if (rec.ExceptionCode == EXCEPTION_ACCESS_VIOLATION && rec.NumberParameters >= 2) {
+            const char* op = rec.ExceptionInformation[0] == 1 ? "write" :
+                             (rec.ExceptionInformation[0] == 8 ? "dep" : "read");
+            std::fprintf(log, "access_violation op=%s target=0x%016llx\n", op,
+                         static_cast<unsigned long long>(rec.ExceptionInformation[1]));
+        }
+        WriteRegisters(log, *fault->ContextRecord);
+        std::array<std::uintptr_t, 32> frames{};
+        std::size_t frameCount = 0;
+        UnwindStack(*fault->ContextRecord, frames, frameCount);
+        std::fprintf(log, "stack_begin tid=%lu frames=%zu\n", tid, frameCount);
+        WriteStackFrames(log, modules, frames, frameCount);
+        std::fprintf(log, "stack_end\n");
     }
-    const BOOL saved = localWriteDump(GetCurrentProcess(), GetCurrentProcessId(), file, MiniDumpNormal,
-                                      exceptionInfo, &streams, nullptr);
-    DWORD error = saved ? ERROR_SUCCESS : GetLastError();
-    CloseHandle(file);
-    FreeLibrary(localDbghelp);
-    if (saved && !MoveFileExW(temp.c_str(), path.c_str(), moveFlags)) error = GetLastError();
-    if (error) DeleteFileW(temp.c_str());
-    return error;
-}
-
-// 通过匿名共享内存和显式句柄继承列表启动独立转储进程，隔离 dbghelp 锁与磁盘 I/O
-// Launch the standalone dumper via anonymous shared memory and an explicit handle list, isolating dbghelp locks and disk I/O
-DWORD SaveDumpOutOfProcess(const std::wstring& path, const std::wstring& temp, const char* note,
-                             DWORD tid, const EXCEPTION_POINTERS* fault, DWORD moveFlags,
-                             DWORD timeoutMs, bool* launchedOut) {
-    if (launchedOut) *launchedOut = false;
-    if (path.size() >= std::size(DumpJobPayload{}.dumpPath) ||
-        temp.size() >= std::size(DumpJobPayload{}.tempPath)) {
-        return ERROR_FILENAME_EXCED_RANGE;
-    }
-
-    SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
-    HANDLE mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, &sa, PAGE_READWRITE, 0, sizeof(DumpJobPayload), nullptr);
-    if (!mapping) return GetLastError();
-
-    auto* payload = static_cast<DumpJobPayload*>(MapViewOfFile(mapping, FILE_MAP_WRITE, 0, 0, sizeof(DumpJobPayload)));
-    if (!payload) {
+    WriteWaitChain(log, tid);
+    WriteThreadOwners(log, modules);
+    WriteModuleList(log, modules);
+    std::fclose(log);
+    if (!MoveFileExW(temp.c_str(), path.c_str(), moveFlags)) {
         const DWORD err = GetLastError();
-        CloseHandle(mapping);
+        DeleteFileW(temp.c_str());
         return err;
     }
-    std::memset(payload, 0, sizeof(*payload));
-    payload->version = kDumpJobVersion;
-    payload->size = sizeof(DumpJobPayload);
-    payload->pid = GetCurrentProcessId();
-    payload->tid = tid;
-    payload->moveFlags = moveFlags;
-    if (fault && fault->ExceptionRecord && fault->ContextRecord) {
-        payload->hasException = 1;
-        payload->exceptionRecord = *fault->ExceptionRecord;
-        payload->exceptionRecord.ExceptionRecord = nullptr;
-        payload->contextRecord = *fault->ContextRecord;
-    }
-    std::wcsncpy(payload->dumpPath, path.c_str(), std::size(payload->dumpPath) - 1);
-    std::wcsncpy(payload->tempPath, temp.c_str(), std::size(payload->tempPath) - 1);
-    if (note) std::strncpy(payload->note, note, std::size(payload->note) - 1);
-    UnmapViewOfFile(payload);
-
-    SIZE_T attrSize = 0;
-    InitializeProcThreadAttributeList(nullptr, 1, 0, &attrSize);
-    std::vector<unsigned char> attrBuffer(attrSize);
-    auto* attrList = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attrBuffer.data());
-    if (!InitializeProcThreadAttributeList(attrList, 1, 0, &attrSize)) {
-        const DWORD err = GetLastError();
-        CloseHandle(mapping);
-        return err;
-    }
-
-    HANDLE inheritedHandles[] = {mapping};
-    if (!UpdateProcThreadAttribute(attrList, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
-                                   inheritedHandles, sizeof(inheritedHandles), nullptr, nullptr)) {
-        const DWORD err = GetLastError();
-        DeleteProcThreadAttributeList(attrList);
-        CloseHandle(mapping);
-        return err;
-    }
-
-    STARTUPINFOEXW si{};
-    si.StartupInfo.cb = sizeof(si);
-    si.lpAttributeList = attrList;
-
-    std::wstring cmdLine = dumperCommandPrefix +
-                           std::to_wstring(static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(mapping)));
-
-    const wchar_t* const workingDir = dumperWorkingDirectory.empty() ? nullptr : dumperWorkingDirectory.c_str();
-    const DWORD baseFlags = EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW | ABOVE_NORMAL_PRIORITY_CLASS;
-    PROCESS_INFORMATION pi{};
-    // 优先脱离父进程作业对象，防止宿主崩溃或退出时系统连带终止转储子进程
-    // Prefer breaking away from the parent's job object so the system does not terminate the dumper when the host crashes or exits
-    BOOL created = CreateProcessW(
-        dumperApplication.c_str(), cmdLine.data(), nullptr, nullptr, TRUE,
-        baseFlags | CREATE_BREAKAWAY_FROM_JOB,
-        nullptr, workingDir, &si.StartupInfo, &pi);
-    DWORD createErr = created ? ERROR_SUCCESS : GetLastError();
-    if (!created && createErr == ERROR_ACCESS_DENIED) {
-        // 作业对象不允许脱离时退回默认创建标志，避免 CreateProcessW 直接失败
-        // Fall back to the default creation flags when the job object disallows breakaway so CreateProcessW does not fail outright
-        created = CreateProcessW(
-            dumperApplication.c_str(), cmdLine.data(), nullptr, nullptr, TRUE,
-            baseFlags,
-            nullptr, workingDir, &si.StartupInfo, &pi);
-        createErr = created ? ERROR_SUCCESS : GetLastError();
-    }
-    DeleteProcThreadAttributeList(attrList);
-    CloseHandle(mapping);
-    if (!created) return createErr;
-
-    if (launchedOut) *launchedOut = true;
-    const DWORD wait = WaitForSingleObject(pi.hProcess, timeoutMs);
-    DWORD result = ERROR_SUCCESS;
-    if (wait == WAIT_OBJECT_0) {
-        if (!GetExitCodeProcess(pi.hProcess, &result)) result = GetLastError();
-    } else {
-        // 子进程超时时主动终止，防止后台转储线程永久阻塞
-        // Terminate a timed-out child process so the dump worker thread never wedges indefinitely
-        TerminateProcess(pi.hProcess, ERROR_TIMEOUT);
-        result = ERROR_TIMEOUT;
-    }
-    CloseHandle(pi.hThread);
-    CloseHandle(pi.hProcess);
-    return result;
-}
-
-DWORD SaveDump(const std::wstring& path, const std::wstring& temp, const char* note,
-               DWORD tid, const EXCEPTION_POINTERS* fault, DWORD moveFlags,
-               bool allowInProcessFallback, DWORD timeoutMs) {
-    if (!dumperApplication.empty()) {
-        bool launched = false;
-        const DWORD err = SaveDumpOutOfProcess(path, temp, note, tid, fault, moveFlags, timeoutMs, &launched);
-        if (err == ERROR_SUCCESS || !allowInProcessFallback) return err;
-        // 独立转储进程被系统提前终止或失败时，对致命崩溃启用进程内兜底保存
-        // When the out-of-process dumper is terminated by the system or fails, fall back to in-process saving for fatal crashes
-        LogWarn("Out-of-process crash dumper failed (launched=%d win32_error=%lu); falling back to in-process dump",
-                launched ? 1 : 0, err);
-    } else if (!dumperMissingLogged) {
-        dumperMissingLogged = true;
-        LogWarn("Out-of-process crash dumper launcher unavailable; non-fatal dumps skipped to avoid stutter");
-    }
-    if (allowInProcessFallback) {
-        return SaveDumpFallbackInProcess(path, temp, note, tid, fault, moveFlags);
-    }
-    return ERROR_FILE_NOT_FOUND;
+    return ERROR_SUCCESS;
 }
 
 void CaptureWindowHang(WindowEpisode& episode, ULONGLONG elapsed) {
@@ -822,6 +642,7 @@ void CaptureWindowHang(WindowEpisode& episode, ULONGLONG elapsed) {
     const auto base = hangPrefix + timestamp;
     episode.logPath = base + L".log";
     CaptureCpuBaseline(episode);
+    const auto modules = SnapshotModules();
     FILE* log = _wfsopen(episode.logPath.c_str(), L"wb", _SH_DENYWR);
     if (log) {
         std::fprintf(log, "window_unresponsive utc=%ls pid=%lu tid=%lu hwnd=%p elapsed_ms=%llu\n", timestamp,
@@ -829,21 +650,12 @@ void CaptureWindowHang(WindowEpisode& episode, ULONGLONG elapsed) {
         std::fflush(log);
         WriteWaitChain(log, episode.tid);
         std::fflush(log);
-        WriteThreadOwners(log);
+        WriteThreadOwners(log, modules);
         std::fflush(log);
-    }
-    const auto path = base + L".dmp";
-    char note[96];
-    sprintf_s(note, "trigger=window-hang thread_id=%lu elapsed_ms=%llu", episode.tid, elapsed);
-    // 窗口卡死转储仅允许独立进程执行，避免进程内 MiniDumpWriteDump 冻结全进程加剧卡顿
-    // Window-hang dumps run strictly out-of-process so in-process MiniDumpWriteDump never freezes the process and worsens the stall
-    const auto error = SaveDump(path, path + L".tmp", note, episode.tid, nullptr, 0, false, 10000);
-    if (log) {
-        std::fprintf(log, "minidump_win32_error=%lu\n", error);
+        WriteModuleList(log, modules);
         std::fclose(log);
     }
 }
-
 void ProbeWindow(WindowEpisode& episode) {
     auto& diagnostics = Diagnostics::Instance();
     const unsigned generation = diagnostics.SettingsGeneration();
@@ -897,6 +709,7 @@ DWORD WINAPI WriteRequests(void*) {
     WindowEpisode episode;
     HANDLE events[] = {stopEvent, requests[Unhandled].ready, requests[FirstChance].ready, requests[CallbackTimeout].ready, retentionEvent};
     for (;;) {
+        crash_capture::drain();
         const DWORD timeout = gameWindow ? 250 : (retryPruneAt ? 60000 : INFINITE);
         const DWORD wait = WaitForMultipleObjects(2 + Count, events, FALSE, timeout);
         if (wait == WAIT_OBJECT_0 + 1 + Count) {
@@ -926,29 +739,24 @@ DWORD WINAPI WriteRequests(void*) {
                 swprintf_s(stamp, L"-%04u%02u%02u-%02u%02u%02u-%03uZ-%lu",
                            utc.wYear, utc.wMonth, utc.wDay, utc.wHour, utc.wMinute, utc.wSecond,
                            utc.wMilliseconds, sequence);
-                req.path = req.base + stamp + L".dmp";
+                req.path = req.base + stamp + L".log";
                 req.temp = req.path + L".tmp";
             } catch (...) {
-                // 分配失败时保留原路径，至少保证转储仍能写出
-                // Keep the original path when allocation fails so the dump can still be written
             }
         }
         req.used = true;
         EXCEPTION_POINTERS ep{&req.record, &req.context};
-        char note[96];
-        sprintf_s(note, "trigger=%ls thread_id=%lu", suffix[kind], req.tid);
-        const bool allowFallback = (kind == Unhandled);
-        const DWORD timeoutMs = (kind == Unhandled) ? 15000 : 10000;
-        SaveDump(req.path, req.temp, note, req.tid, kind == CallbackTimeout ? nullptr : &ep,
-                 MOVEFILE_REPLACE_EXISTING, allowFallback, timeoutMs);
+        char trigger[48];
+        sprintf_s(trigger, "%ls", suffix[kind]);
+        const DWORD err = WriteCrashReport(req.path, req.temp, trigger, req.tid,
+                                           kind == CallbackTimeout ? nullptr : &ep,
+                                           MOVEFILE_REPLACE_EXISTING);
+        LogInfo("crash_report_written trigger=%s tid=%lu win32_error=%lu", trigger, req.tid, err);
         SetEvent(req.done);
-        // 转储完成后释放 claim，允许同类后续请求进入；done 由下一次提交方在 claim 成功后复位。
-        // Release the claim once the dump completes so later same-kind requests can proceed; the next submitter resets done after a successful claim.
         InterlockedExchange(&req.claimed, 0);
         PruneReports();
     }
 }
-
 void ReleaseResources() {
     if (worker) CloseHandle(worker);
     worker = nullptr;
@@ -965,20 +773,14 @@ void ReleaseResources() {
         if (req.done) CloseHandle(req.done);
         req = {};
     }
-    dumperApplication.clear();
-    dumperCommandPrefix.clear();
-    dumperWorkingDirectory.clear();
-    dumperMissingLogged = false;
 }
 
 void Submit(Kind kind, DWORD tid, EXCEPTION_POINTERS* ep) {
-    // 异常可能发生在初始化、卸载或转储线程内部。避免在这些路径上等待自身。
+    // 异常可能发生在初始化、卸载或报告线程内部。避免在这些路径上等待自身。
     // Exceptions can occur during setup, teardown or inside the writer. Avoid waiting on ourselves in those paths.
     if (!TryAcquireSRWLockShared(&lifetime)) return;
     auto& req = requests[kind];
     if (worker && GetCurrentThreadId() != workerId && !InterlockedCompareExchange(&req.claimed, 1, 0)) {
-        // claim 成功后独占该请求槽：先复位上一轮的完成事件，再写入本轮 POD 数据，不做堆分配
-        // After a successful claim the slot is exclusively owned: reset the previous round's completion event first, then copy POD data with zero heap allocations
         ResetEvent(req.done);
         req.tid = tid;
         if (ep) {
@@ -987,20 +789,13 @@ void Submit(Kind kind, DWORD tid, EXCEPTION_POINTERS* ep) {
             req.context = *ep->ContextRecord;
         }
         SetEvent(req.ready);
-        // 在有限时间内保留异常线程的栈，回调超时报告由后台线程异步完成。
-        // Keep the faulting stack live for a bounded interval. A watchdog request is entirely asynchronous.
-        // 未处理异常等待时间需覆盖独立转储超时与进程内兜底耗时，避免异常线程过早返回导致系统终止进程而打断转储
-        // The unhandled-exception wait must cover both the out-of-process dump timeout and any in-process fallback so the OS does not terminate the process mid-dump
-        if (ep) WaitForSingleObject(req.done, kind == Unhandled ? 20000 : 1000);
+        if (kind == Unhandled) WaitForSingleObject(req.done, 5500);
     }
     ReleaseSRWLockShared(&lifetime);
 }
 }
 
 namespace {
-
-// 忽略大小写比较且不做堆分配：这些判断发生在其他线程被挂起期间。
-// Case-insensitive comparison with no heap allocation; these checks run while other threads are suspended.
 bool EqualsIgnoreCase(std::wstring_view left, std::wstring_view right) {
     if (left.size() != right.size()) return false;
     for (std::size_t i = 0; i < left.size(); ++i) {
@@ -1008,16 +803,12 @@ bool EqualsIgnoreCase(std::wstring_view left, std::wstring_view right) {
     }
     return true;
 }
-
 bool StartsWithIgnoreCase(std::wstring_view text, std::wstring_view prefix) {
     return text.size() >= prefix.size() && EqualsIgnoreCase(text.substr(0, prefix.size()), prefix);
 }
-
 } // namespace
 
 bool IsThreadStartModule(std::wstring_view name) {
-    // 线程启动链固定经过 ntdll、kernel32 与 CRT 运行时，真正的归属模块在其上层。
-    // The thread start chain always runs through ntdll, kernel32 and the CRT runtime, and the real owner module sits above them.
     static constexpr std::wstring_view kExact[] = {
         L"ntdll.dll", L"kernel32.dll", L"kernelbase.dll", L"ucrtbase.dll",
         L"msvcp_win.dll", L"msvcrt.dll", L"vcruntime140.dll"};
@@ -1037,8 +828,6 @@ void SetRetentionLimit(int limit) {
 bool Start(const wchar_t* logBase, WindowProvider window) {
     AcquireSRWLockExclusive(&lifetime);
     if (!worker) {
-        ResolveOutOfProcessLauncher(dumperApplication, dumperCommandPrefix, dumperWorkingDirectory);
-        dumperMissingLogged = false;
         stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
         retentionEvent = CreateEventW(nullptr, FALSE, TRUE, nullptr);
         bool ready = stopEvent && retentionEvent;
@@ -1051,7 +840,7 @@ bool Start(const wchar_t* logBase, WindowProvider window) {
             for (int i = 0; i < Count && ready; ++i) {
                 auto& req = requests[i];
                 req.base = prefix + suffix[i];
-                req.path = req.base + L".dmp";
+                req.path = req.base + L".log";
                 req.temp = req.path + L".tmp";
                 req.ready = CreateEventW(nullptr, FALSE, FALSE, nullptr);
                 req.done = CreateEventW(nullptr, TRUE, FALSE, nullptr);
@@ -1086,32 +875,4 @@ void OnCallbackTimeout(DWORD threadId) {
     Submit(CallbackTimeout, threadId, nullptr);
 }
 
-DWORD RunOutOfProcessDumpJob(const wchar_t* commandLine) {
-    const HANDLE mapping = ParseMappingHandle(commandLine);
-    if (!mapping) return ERROR_INVALID_PARAMETER;
-
-    const void* view = MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, sizeof(DumpJobPayload));
-    if (!view) {
-        const DWORD err = GetLastError();
-        CloseHandle(mapping);
-        return err ? err : ERROR_INVALID_HANDLE;
-    }
-
-    DumpJobPayload job{};
-    std::memcpy(&job, view, sizeof(job));
-    UnmapViewOfFile(view);
-    CloseHandle(mapping);
-
-    if (job.version != kDumpJobVersion ||
-        job.size != sizeof(DumpJobPayload) ||
-        job.pid == 0 ||
-        job.dumpPath[0] == L'\0' ||
-        job.tempPath[0] == L'\0') {
-        return ERROR_INVALID_DATA;
-    }
-
-    job.dumpPath[std::size(job.dumpPath) - 1] = L'\0';
-    job.tempPath[std::size(job.tempPath) - 1] = L'\0';
-    return ExecuteDumpJob(job);
-}
 }

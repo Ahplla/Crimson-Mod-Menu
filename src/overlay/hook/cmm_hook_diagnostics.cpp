@@ -1,5 +1,5 @@
 #include "cmm_hook_diagnostics.h"
-#include "cmm_dxgi_present_hook.h"
+#include "cmm_dxgi_hook.h"
 #include "../../core/cmm_log.h"
 
 #include <atomic>
@@ -32,7 +32,6 @@ struct HookDiagnosticMasks {
     std::uint32_t runtimeSwapChain = 0;
     std::uint32_t runtimeSubclass = 0;
     std::uint32_t dxgiFactoryExport = 0;
-    std::uint32_t streamlineFactoryExport = 0;
     std::uint32_t dxgiFactory = 0;
     std::uint32_t dxgiSwapChain = 0;
     std::uint32_t inputIat = 0;
@@ -47,7 +46,6 @@ HookDiagnosticMasks ReadHookDiagnosticMasks(const HookDiagnosticsContext& contex
     masks.runtimeSwapChain = engine.IsSwapChainHooked() ? 0x1u : 0u;
     masks.runtimeSubclass = context.input.subclass_windows != 0 ? 0x1u : 0u;
     masks.dxgiFactoryExport = engine.GetDxgiExportHookMask();
-    masks.streamlineFactoryExport = engine.GetStreamlineExportHookMask();
     masks.dxgiFactory = engine.GetFactoryMethodHookMask();
     masks.dxgiSwapChain = engine.GetSwapChainHookMask();
     masks.inputIat = context.input.iat_mask;
@@ -63,7 +61,6 @@ std::uint32_t HookDiagnosticMaskValue(const HookDiagnosticMasks& masks,
         case HookDiagnosticMask::RuntimeSwapChain: return masks.runtimeSwapChain;
         case HookDiagnosticMask::RuntimeSubclass: return masks.runtimeSubclass;
         case HookDiagnosticMask::DxgiFactoryExport: return masks.dxgiFactoryExport;
-        case HookDiagnosticMask::StreamlineFactoryExport: return masks.streamlineFactoryExport;
         case HookDiagnosticMask::DxgiFactory: return masks.dxgiFactory;
         case HookDiagnosticMask::DxgiSwapChain: return masks.dxgiSwapChain;
         case HookDiagnosticMask::InputIat: return masks.inputIat;
@@ -113,7 +110,6 @@ std::uint64_t HookDiagnosticsDigest(const HookDiagnosticMasks& masks,
     mix(masks.runtimeSwapChain);
     mix(masks.runtimeSubclass);
     mix(masks.dxgiFactoryExport);
-    mix(masks.streamlineFactoryExport);
     mix(masks.dxgiFactory);
     mix(masks.dxgiSwapChain);
     mix(masks.inputIat);
@@ -135,13 +131,13 @@ std::string BuildHookDiagnosticsLine(const char* reason,
     std::snprintf(buffer, sizeof(buffer),
                   "hook_diagnostics=1; reason=%s; catalog_count=%zu; "
                   "present_backend=%u; swap_chain_mask=0x%x; dxgi_factory_export_mask=0x%x; "
-                  "streamline_factory_export_mask=0x%x; dxgi_factory_mask=0x%x; "
+                  "dxgi_factory_mask=0x%x; "
                   "input_iat_mask=0x%x; iat_slots=%u; xinput_inline_modules=%u; "
                   "subclass_windows=%u",
                   reason ? reason : "snapshot", kHookDiagnosticsCatalog.size(),
                   context.present_backend ? 1u : 0u,
                   masks.runtimeSwapChain, masks.dxgiFactoryExport,
-                  masks.streamlineFactoryExport, masks.dxgiFactory,
+                  masks.dxgiFactory,
                   masks.inputIat, context.input.iat_slots,
                   context.input.xinput_modules, context.input.subclass_windows);
     std::string line = buffer;

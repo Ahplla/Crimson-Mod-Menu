@@ -1,5 +1,5 @@
-// 抽象内存与签名扫描引擎：对齐 CrimsonRoute 扫描能力（IDA 掩码/多备选/原始字节、PE 节范围、.pdata 函数边界、RIP 相对解析、RTTI vtable 索引）
-// Abstract memory and signature scanner: aligned with CrimsonRoute (IDA wildcards/alternatives/raw bytes, PE sections, .pdata function bounds, RIP-relative resolution, RTTI vtable index)
+// 抽象内存与签名扫描引擎：支持多种扫描模式（IDA 掩码/多备选/原始字节、PE 节范围、.pdata 函数边界、RIP 相对解析、RTTI vtable 索引）
+// Abstract memory and signature scanner: supports (IDA wildcards/alternatives/raw bytes, PE sections, .pdata function bounds, RIP-relative resolution, RTTI vtable index)
 #pragma once
 
 #include "crimson_mod_menu_api.h"

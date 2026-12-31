@@ -1,13 +1,8 @@
 # Rendering and display
 
-Crimson Mod Menu uses native Direct3D 11 and Direct3D 12 rendering. Present and DirectComposition are available for the menu and command overlays. Change the renderer under General, Configuration & Saving, then restart the game. The same setting is available in CrimsonModMenu.ini. See [renderer settings](Configuration.md#switching-the-overlay-renderer).
+Crimson Mod Menu renders through UI Hook on Direct3D 12. See [drawing layers](Overlays.md) for callback responsibilities and the conditions for submitting a layer. An API table member can be present even when the active renderer cannot provide a particular effect. Prepare a fallback and check the result of the actual request.
 
-| Renderer | When to use it | Registered layers |
-| --- | --- | --- |
-| Present | Use the default when the menu and overlays display correctly with the game renderer. | Supports command and native Present callbacks. |
-| DirectComposition | Try this when another overlay or graphics tool interferes with in-game presentation. | Supports command callbacks. Native game Present callbacks and game-frame sampling are unavailable. |
-
-See [drawing layers](Overlays.md) for callback responsibilities and the conditions for submitting a layer. An API table member can be present even when the active renderer cannot provide a particular effect. Prepare a fallback and check the result of the actual request.
+The public backend is CRIMSON_OVERLAY_BACKEND_PRESENT. The native callback receives the application swap chain and direct queue before command layers run. Use the objects only during the callback, release buffer references on before_resize and never call Present or resize the chain yourself. The callback can run on a different thread from one frame to the next. Keep all borrowed objects and draw commands within their callback.
 
 ## Drawing command support
 
@@ -24,7 +19,7 @@ The SDK collects commands and submits them through the existing CrimsonModMenuAp
 | Layer bounds and opacity | Both routes accept layer scopes. The Surface callback clips the bounded area and applies opacity per primitive, and the GPU batch isolates the content offscreen and composites it back. |
 | Indexed textured meshes | GPU command batches draw textured triangles with per-vertex positions, UV coordinates and colors. |
 | Layer filter chains, including blur, shadow, tint, noise and color matrix | Native GPU rendering applies the filter chain to a bounded layer and composites it back with group opacity. |
-| Game-frame backdrop sampling | Supported by eligible Present paths. DirectComposition returns failure for requests that require a game-frame copy. |
+| Game-frame backdrop sampling | Supported on UI Hook. |
 | Named offscreen surfaces | GPU command batches can draw into @aux and @aux2 and sample their contents. The public API provides no CPU pixel readback. |
 
 Check the return value of every submission. A failed submission means the requested command batch was not accepted; draw a fallback only when the mod can preserve the intended behavior. Do not assume a declared enum or a populated function-table slot means the active renderer implements the effect. The table above describes behavior currently observable by mods.

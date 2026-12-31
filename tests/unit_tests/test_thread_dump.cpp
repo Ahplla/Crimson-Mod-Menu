@@ -1,6 +1,5 @@
 #include "core/cmm_thread_dump.h"
 
-#include <dbghelp.h>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -15,32 +14,22 @@
 #define DUMP_CHECK(x) do { if (!(x)) { std::fprintf(stderr, "Thread dump check failed at %d: %s\n", __LINE__, #x); return 1; } } while (false)
 
 namespace {
-bool VerifyDump(const std::filesystem::path& path, DWORD peerId, const CONTEXT* fault) {
-    std::ifstream file(path, std::ios::binary);
-    std::vector<char> bytes{std::istreambuf_iterator<char>(file), {}};
-    if (bytes.size() < sizeof(MINIDUMP_HEADER)) return false;
-    MINIDUMP_DIRECTORY* directory = nullptr;
-    void* data = nullptr;
-    ULONG size = 0;
-    if (!MiniDumpReadDumpStream(bytes.data(), ThreadListStream, &directory, &data, &size)) return false;
-    const auto* list = static_cast<MINIDUMP_THREAD_LIST*>(data);
-    bool peer = false, caller = false;
-    for (ULONG i = 0; i < list->NumberOfThreads; ++i) {
-        const auto& thread = list->Threads[i];
-        const auto& stack = thread.Stack.Memory;
-        if (!stack.DataSize || static_cast<size_t>(stack.Rva) + stack.DataSize > bytes.size() ||
-            thread.ThreadContext.DataSize < sizeof(CONTEXT)) continue;
-        if (thread.ThreadId == peerId) peer = true;
-        if (thread.ThreadId == GetCurrentThreadId()) caller = true;
+bool VerifyCrashReportLog(const std::filesystem::path& path, DWORD peerId, const CONTEXT* fault) {
+    std::ifstream file(path);
+    if (!file.good()) return false;
+    const std::string log{std::istreambuf_iterator<char>(file), {}};
+    if (log.find("crash_report=1 ") == std::string::npos) return false;
+    if (log.find("threads_begin count=") == std::string::npos) return false;
+    if (log.find("modules_begin count=") == std::string::npos) return false;
+    if (log.find("thread tid=" + std::to_string(peerId) + " ") == std::string::npos) return false;
+    if (log.find("thread tid=" + std::to_string(GetCurrentThreadId()) + " ") == std::string::npos) return false;
+    if (log.find("frame[0]=0x") == std::string::npos) return false;
+    if (!fault) {
+        return log.find("exception_code=") == std::string::npos;
     }
-    if (!peer || !caller) return false;
-    const bool hasFault = MiniDumpReadDumpStream(bytes.data(), ExceptionStream, &directory, &data, &size) != FALSE;
-    if (!fault) return !hasFault;
-    if (!hasFault) return false;
-    const auto* exception = static_cast<MINIDUMP_EXCEPTION_STREAM*>(data);
-    return exception->ThreadId == GetCurrentThreadId() &&
-           exception->ExceptionRecord.ExceptionAddress == fault->Rip &&
-           exception->ExceptionRecord.ExceptionCode == EXCEPTION_ACCESS_VIOLATION;
+    return log.find("exception_code=0xc0000005") != std::string::npos &&
+           log.find("registers rip=0x") != std::string::npos &&
+           log.find("stack_begin tid=" + std::to_string(GetCurrentThreadId()) + " ") != std::string::npos;
 }
 }
 
@@ -141,9 +130,9 @@ int VerifyWindowWatchdog(const std::wstring& prefix) {
     for (size_t incident = 1; incident <= 2; ++incident) {
         if (!stalled.owns_lock()) stalled.lock();
         pumpMessages = false;
-        DUMP_CHECK(Until([&] { return files(L".dmp").size() == incident; }, 15000));
+        DUMP_CHECK(Until([&] { return files(L".log").size() == incident; }, 15000));
         Sleep(2200);
-        DUMP_CHECK(files(L".log").size() == incident && files(L".dmp").size() == incident);
+        DUMP_CHECK(files(L".log").size() == incident && files(L".dmp").empty());
         const auto beforeResume = pingCount.load();
         pumpMessages = true;
         stalled.unlock();
@@ -165,22 +154,19 @@ int VerifyWindowWatchdog(const std::wstring& prefix) {
             DUMP_CHECK(log.find("window_responding observed_duration_ms=") != std::string::npos);
             DUMP_CHECK(log.find("type=mutex") != std::string::npos);
             DUMP_CHECK(log.find(owner) != std::string::npos);
-            DUMP_CHECK(log.find("minidump_win32_error=0") != std::string::npos);
             // 线程归属必须解析到本测试程序，卡顿结束后的 CPU 账目必须存在。
             // The thread ownership must resolve to this test executable, and the CPU ledger must exist after the stall.
             DUMP_CHECK(log.find("threads_begin count=") != std::string::npos);
             DUMP_CHECK(log.find("thread tid=") != std::string::npos);
             DUMP_CHECK(log.find(" rip=") != std::string::npos);
+            DUMP_CHECK(log.find("frame[0]=0x") != std::string::npos);
+            DUMP_CHECK(log.find("modules_begin count=") != std::string::npos);
             DUMP_CHECK(log.find("owner=" + executable + "+0x") != std::string::npos);
             DUMP_CHECK(log.find("cpu_during_stall elapsed_ms=") != std::string::npos);
         }
     }
-    const DWORD uiTid = GetThreadId(ui.native_handle());
-    for (const auto& path : files(L".dmp")) DUMP_CHECK(VerifyDump(path, uiTid, nullptr));
     diag.SetEnabled(false);
-    for (const auto* ext : {L".log", L".dmp"}) {
-        for (const auto& path : files(ext)) std::filesystem::remove(path);
-    }
+    for (const auto& path : files(L".log")) std::filesystem::remove(path);
     return 0;
 }
 }
@@ -199,8 +185,8 @@ int VerifyReportRetention(const std::wstring& base) {
     for (int i = 1; i <= 6; ++i) {
         const auto prefix = base + L"-crash-" + std::to_wstring(i);
         auto& files = sessions.emplace_back();
-        for (const auto* suffix : {L".log", L"-unhandled.dmp", L"-first-chance.dmp", L"-callback-timeout.dmp",
-                                   L"-window-hang-20260201-104500-000Z.log", L"-window-hang-20260201-104500-000Z.dmp"}) {
+        for (const auto* suffix : {L".log", L"-unhandled.log", L"-first-chance.log", L"-callback-timeout.log",
+                                   L"-window-hang-20260201-104500-000Z.log"}) {
             const std::filesystem::path path(prefix + suffix);
             cleanup.files.push_back(path);
             DUMP_CHECK(std::ofstream(path).put('x'));
@@ -242,7 +228,7 @@ int VerifyThreadStartModuleNames() {
     DUMP_CHECK(IsThreadStartModule(L"msvcp140.dll"));
     DUMP_CHECK(IsThreadStartModule(L"msvcp140_atomic_wait.dll"));
     DUMP_CHECK(IsThreadStartModule(L"vcruntime140_1.dll"));
-    DUMP_CHECK(!IsThreadStartModule(L"CrimsonRoute.asi"));
+    DUMP_CHECK(!IsThreadStartModule(L"OtherPlugin.asi"));
     DUMP_CHECK(!IsThreadStartModule(L"nvwgf2umx.dll"));
     DUMP_CHECK(!IsThreadStartModule(L"CrimsonModMenu.asi"));
     DUMP_CHECK(!IsThreadStartModule(L""));
@@ -260,7 +246,7 @@ int TestThreadDump() {
         ~Cleanup() {
             cmm::thread_dump::Stop();
             for (const auto* kind : {L"first-chance", L"unhandled", L"callback-timeout"})
-                DeleteFileW((prefix + kind + L".dmp").c_str());
+                DeleteFileW((prefix + kind + L".log").c_str());
             DeleteFileW(base);
         }
     } cleanup{base, prefix};
@@ -275,14 +261,16 @@ int TestThreadDump() {
     record.ExceptionCode = EXCEPTION_ACCESS_VIOLATION;
     record.ExceptionAddress = reinterpret_cast<void*>(context.Rip);
     EXCEPTION_POINTERS ep{&record, &context};
-    cmm::thread_dump::OnException(&ep, false);
-    cmm::thread_dump::OnException(&ep, true);
-    cmm::thread_dump::OnCallbackTimeout(peerId);
     for (const auto* kind : {L"first-chance", L"unhandled", L"callback-timeout"}) {
-        const auto path = prefix + kind + L".dmp";
+        if (kind == std::wstring_view(L"callback-timeout")) cmm::thread_dump::OnCallbackTimeout(peerId);
+        else cmm::thread_dump::OnException(&ep, kind == std::wstring_view(L"unhandled"));
+        const auto path = prefix + kind + L".log";
         const auto deadline = GetTickCount64() + 10000;
         while (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES && GetTickCount64() < deadline) Sleep(10);
-        DUMP_CHECK(VerifyDump(path, peerId, kind == std::wstring_view(L"callback-timeout") ? nullptr : &context));
+        DUMP_CHECK(Until([&] {
+            return VerifyCrashReportLog(path, peerId, kind == std::wstring_view(L"callback-timeout") ? nullptr : &context);
+        }));
+        DUMP_CHECK(GetFileAttributesW((prefix + kind + L".dmp").c_str()) == INVALID_FILE_ATTRIBUTES);
     }
     DUMP_CHECK(VerifyWindowWatchdog(prefix) == 0);
     DUMP_CHECK(cmm::thread_dump::Stop());

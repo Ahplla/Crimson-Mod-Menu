@@ -216,7 +216,6 @@ int VerifyOwnershipAndLifetime() {
     };
     LIFE_EXPECT(api.set_draw_layer("life_pages", "pre_fg", &preFg) == 1);
     LIFE_EXPECT(api.set_draw_layer("life_pages", "normal", &normal) == 1);
-    LIFE_EXPECT(registry.HasEnabledPreFgOverlayLayers());
 
     registry.RenderOverlayLayers({});
     LIFE_EXPECT(preFgCount == 1 && normalCount == 1);
@@ -230,14 +229,11 @@ int VerifyOwnershipAndLifetime() {
     toggleOnly.layer.fields = CRIMSON_OVERLAY_ENABLED;
     toggleOnly.layer.enabled = 0;
     LIFE_EXPECT(api.set_draw_layer("life_pages", "pre_fg", &toggleOnly) == 1);
-    LIFE_EXPECT(registry.HasEnabledPreFgOverlayLayers());
     registry.RenderOverlayLayers({});
     LIFE_EXPECT(preFgCount == 1 && normalCount == 2);
     LIFE_EXPECT(api.set_draw_layer("life_pages", "present_only", nullptr) == 1);
-    LIFE_EXPECT(!registry.HasEnabledPreFgOverlayLayers());
     toggleOnly.layer.enabled = 1;
     LIFE_EXPECT(api.set_draw_layer("life_pages", "pre_fg", &toggleOnly) == 1);
-    LIFE_EXPECT(registry.HasEnabledPreFgOverlayLayers());
 
     // 仅传 PRE_FG 而不传 CONTENT 会被拒绝，防止无内容更新。
     // Passing PRE_FG alone without CONTENT is rejected.
@@ -246,11 +242,10 @@ int VerifyOwnershipAndLifetime() {
     flagOnly.layer.fields = CRIMSON_OVERLAY_PRE_FG;
     LIFE_EXPECT(api.set_draw_layer("life_pages", "pre_fg", &flagOnly) == 0);
 
-    // 替换内容但不再声明 PRE_FG 时应自动恢复为常规阶段。
-    // Replacing content without PRE_FG resets the layer back to the normal pass.
+    // 替换内容但不再声明 PRE_FG 时仍可正常更新。
+    // Replacing content without PRE_FG updates the layer normally.
     preFg.layer.fields = CRIMSON_OVERLAY_CONTENT | CRIMSON_OVERLAY_ENABLED;
     LIFE_EXPECT(api.set_draw_layer("life_pages", "pre_fg", &preFg) == 1);
-    LIFE_EXPECT(!registry.HasEnabledPreFgOverlayLayers());
     LIFE_EXPECT(api.set_draw_layer("life_pages", "pre_fg", nullptr) == 1);
     LIFE_EXPECT(api.set_draw_layer("life_pages", "normal", nullptr) == 1);
 

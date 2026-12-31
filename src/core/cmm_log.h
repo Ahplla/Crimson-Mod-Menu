@@ -13,6 +13,7 @@ namespace cmm {
 // 启动异步诊断写入器（带时间戳的会话日志 + 旧日志保留清理）
 // Start the async diagnostics writer (timestamped session log + retention pruning).
 void InitLog(void* module_handle);
+void LogGpuEnvironment();
 // 关闭日志系统并释放资源
 // Shut down the logging system and release resources
 void ShutdownLog();

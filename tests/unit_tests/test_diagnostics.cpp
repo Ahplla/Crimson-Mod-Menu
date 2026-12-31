@@ -79,18 +79,6 @@ int TestDiagnosticsFrameWindow() {
     // Non-finite and out-of-range values never enter the window
     diag.Tick(11u, std::nanf(""));
     diag.Tick(12u, -0.5f);
-    // 两条链一起停顿后首帧维持配对；只剩应用链时仍可回退，原生链恢复即重新接管。
-    // Preserve a pair on the first frame after a shared pause, fall back on sustained app-only frames, then recover.
-    hook::NativePresentActivity activity;
-    DIAG_CHECK(!activity.App(10));
-    activity.Native(100);
-    DIAG_CHECK(activity.App(7663));
-    activity.Native(7700);
-    DIAG_CHECK(activity.App(8200) && activity.App(13200) && !activity.App(13201));
-    activity.Native(13202);
-    DIAG_CHECK(activity.App(13203));
-    activity = {};
-    DIAG_CHECK(!activity.App(13204));
     hook::FrameStats stats;
     hook::FrameStats::Snapshot accepted;
     DIAG_CHECK(stats.Record(1, 2, 2, false, 100, 1000));

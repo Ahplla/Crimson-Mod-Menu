@@ -15,7 +15,7 @@
 #include "core/cmm_memory_scanner.h"
 #include "overlay/hook/cmm_managed_hooks.h"
 #include "overlay/hook/cmm_function_hooks.h"
-#include "overlay/hook/cmm_dxgi_present_hook.h"
+#include "overlay/hook/cmm_dxgi_hook.h"
 #include "overlay/cmm_overlay.h"
 #include "overlay/cmm_overlay_renderer.h"
 #include "overlay/cmm_overlay_input.h"

@@ -481,16 +481,6 @@ HostConfig HostConfigStore::Load() {
                     ? GamepadIconStyle::PlayStation
                     : AsciiCaseInsensitiveEquals(trimmed, "Xbox") ? GamepadIconStyle::Xbox : GamepadIconStyle::Auto;
             }
-            if (TryGetConfigValue(doc.value, "Rendering", "Renderer", &val)) {
-                loaded.renderer = AsciiCaseInsensitiveEquals(TrimUtf8(val), "DirectComposition")
-                    ? OverlayRendererMode::DirectComposition : OverlayRendererMode::Present;
-            }
-            if (TryGetConfigValue(doc.value, "Rendering", "IsolateDirectComposition", &val)) {
-                loaded.isolate_direct_composition = ParseBoolValue(val, false);
-            }
-            if (TryGetConfigValue(doc.value, "Rendering", "PreFrameGeneration", &val)) {
-                loaded.pre_frame_generation = ParseBoolValue(val, true);
-            }
             if (TryGetConfigValue(doc.value, "Input", "ForceGamepadUI", &val)) {
                 loaded.force_gamepad_ui = ParseBoolValue(val, false);
             }
@@ -896,17 +886,6 @@ void HostConfigStore::UpdateUiSoundVolume(unsigned percent) {
     audio::SetVolume(percent * 0.01f);
 }
 
-void HostConfigStore::UpdateRenderer(OverlayRendererMode renderer) {
-    if (renderer != OverlayRendererMode::Present && renderer != OverlayRendererMode::DirectComposition) return;
-    std::lock_guard lock(g_cfg_mutex);
-    g_cfg.renderer = renderer;
-}
-
-void HostConfigStore::UpdatePreFrameGeneration(bool enabled) {
-    std::lock_guard lock(g_cfg_mutex);
-    g_cfg.pre_frame_generation = enabled;
-}
-
 void HostConfigStore::UpdateMenuBackground(MenuBackgroundMode mode) {
     if (mode != MenuBackgroundMode::Automatic && mode != MenuBackgroundMode::Menu && mode != MenuBackgroundMode::Gameplay) return;
     std::lock_guard<std::mutex> lock(g_cfg_mutex);
@@ -1102,9 +1081,6 @@ bool HostConfigStore::FlushPendingSave() {
         if (g_wake_event) SetEvent(g_wake_event);
         return ok;
     }
-    // 仅当本次写入成功且渲染器发生变化时才需要提示重启。
-    // The renderer only requires a restart if the successful write changed it.
-    const bool rendererChanged = menu && ok && g_committed_menu && g_committed_menu->renderer != snap.renderer;
     if (!ok) g_cfg_dirty = true;
     if (menu && ok && g_committed_menu) {
         // 较早的写入成功后，较新的编辑仍保持预览状态。
@@ -1119,7 +1095,6 @@ bool HostConfigStore::FlushPendingSave() {
     }
     lock.unlock();
     writer.unlock();
-    if (rendererChanged) ModRegistry::Instance().NotifyHostRendererSaved();
     return ok;
 }
 
@@ -1162,9 +1137,6 @@ bool HostConfigStore::WriteConfigFile(const std::wstring& path, const HostConfig
     // 只更新宿主自己管理的键，文件中其余内容保持原样
     // Only the host-owned keys are updated; everything else in the file is left untouched
     SetConfigValue(doc.value, "Localization", "Language", cfg.language_override);
-    SetConfigValue(doc.value, "Rendering", "IsolateDirectComposition", cfg.isolate_direct_composition ? "true" : "false");
-    SetConfigValue(doc.value, "Rendering", "PreFrameGeneration", cfg.pre_frame_generation ? "true" : "false");
-    SetConfigValue(doc.value, "Rendering", "Renderer", cfg.renderer == OverlayRendererMode::DirectComposition ? "DirectComposition" : "Present");
     SetConfigValue(doc.value, "Audio", "Volume", std::to_string(cfg.ui_sound_volume));
     SetConfigValue(doc.value, "Appearance", "MenuBackground", cfg.menu_background == MenuBackgroundMode::Gameplay ? "Gameplay" :
         cfg.menu_background == MenuBackgroundMode::Menu ? "Menu" : "Automatic");

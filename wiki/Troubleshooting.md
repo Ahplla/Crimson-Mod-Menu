@@ -5,7 +5,6 @@
 | Symptom | Checks and next action |
 | --- | --- |
 | F5 has no visible effect | Check that the ASI loader loads CrimsonModMenu.asi, confirm the configured ToggleKey, and focus the game window |
-| The menu or registered layers fail to display with the default Present renderer | Select DirectComposition, save and restart the game. If the menu is invisible, change Renderer in CrimsonModMenu.ini while the game is closed. [Renderer settings](Configuration.md#switching-the-overlay-renderer) |
 | A mod is absent from the list | Confirm that its plugin loaded and that the mod supports registration with this menu |
 | A setting returns after restarting | Use Save, then check the participating mod's configuration location and write access |
 | A controller combination behaves differently | Review GamepadToggle and use canonical names such as Back and LeftShoulder |
@@ -26,21 +25,13 @@ Enable Record performance diagnostics and compare the same view with the menu cl
 
 ## Crash and freeze reports
 
-Look beside the session log for a .dmp file with the same process ID as the crash log. Crimson Mod Menu saves a separate snapshot for the first severe exception it observes, an unhandled exception, and a mod callback that the watchdog finds still running past its time limit. A first-chance exception can be handled by the game and play can continue. For a crash, use the unhandled snapshot when available. For a stalled callback, use the callback-timeout snapshot.
+Crimson Mod Menu writes in-process text diagnostic reports beside the session log without creating .dmp files or launching external helpers. Reports can cover the first severe exception observed, an unhandled exception, a stalled callback or a window hang, including exception details, x64 registers, resolved call stacks for active threads, loaded modules and Windows wait chains when available. A first-chance exception can be handled by the game and play can continue.
 
-In General, open the diagnostics section and adjust Reports kept per type to keep between one and five reports per type across game sessions. The default is five. First-chance dumps, unhandled exception dumps, callback timeout dumps, window hang reports, and per-session crash logs each have their own count. The log and dump for one window hang count together. Older reports are removed at startup, after a capture, and when you lower the limit.
+In General, open the diagnostics section and adjust Reports kept per type to keep between one and five reports per type across game sessions. The default is five. First-chance reports, unhandled exception reports, callback timeout reports, window hang reports, and per-session crash logs each have their own count. Older reports are removed at startup, after a capture, and when you lower the limit.
 
-With Record performance diagnostics and Diagnostic Logging enabled, Crimson Mod Menu checks the game window from a background thread. After five seconds of consecutive missed responses it saves a window-hang report and a matching .dmp beside the session log. The report lists the window thread ID, the Windows wait chain when available, and the observed duration when the window responds again. Each separate incident has its own timestamp. A responsive window can still display a stalled frame, so this check only detects stalls in window message processing.
+With Record performance diagnostics and Diagnostic Logging enabled, Crimson Mod Menu checks the game window from a background thread. After five seconds of consecutive missed responses it saves a window hang report beside the session log. The report lists the window thread ID, thread call stacks, the Windows wait chain when available, and the observed duration when the window responds again. Each separate incident has its own timestamp. A responsive window can still display a stalled frame, so this check only detects stalls in window message processing.
 
-On Windows, if the game stays frozen and there is no corresponding snapshot, open Task Manager while the game is still frozen. Under Details, right-click CrimsonDesert.exe and create a memory dump. Task Manager displays the file location.
-
-In General, choose Export support package to save a ZIP on your Desktop. It includes all .ini, .log, .logs and .dmp files in the Crimson Mod Menu folder and its subfolders, with their relative paths preserved. Share the package with a trusted recipient since configurations and thread stacks can contain private data.
-
-In WinDbg, open the dump and run the following command to display the captured thread stacks. Matching symbols provide more detailed function names.
-
-```
-~* kb
-```
+In General, choose Export support package to save a ZIP on your Desktop. It includes all .ini, .log and .logs files in the Crimson Mod Menu folder and its subfolders, with their relative paths preserved. Share the package with a trusted recipient since configurations and thread stacks can contain private data.
 
 ## Integration checks
 

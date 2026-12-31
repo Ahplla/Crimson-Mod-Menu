@@ -20,7 +20,7 @@
 #include "mod_discovery/cmm_charts.h"
 #include "core/cmm_diagnostics.h"
 #include "core/cmm_environment.h"
-#include "overlay/hook/cmm_dxgi_present_hook.h"
+#include "overlay/hook/cmm_dxgi_hook.h"
 #include "bridge/cmm_i18n.h"
 #include "overlay/cmm_overlay.h"
 #include "overlay/cmm_overlay_input.h"
@@ -48,8 +48,8 @@ namespace {
 // 本 DLL 的模块句柄，用于解析自身路径和固定引用计数
 // Handle of this DLL module, used to resolve its own path and pin the reference count
 HMODULE g_self_module = nullptr;
-// 初始化线程持有的自保持模块引用，与 CrimsonRoute 的 g_selfPinModule 对齐；由工作线程在加载器锁外获取
-// Self-pin module reference held for the initialization thread, aligned with CrimsonRoute g_selfPinModule; taken by the worker outside the loader lock
+// 初始化线程持有的自保持模块引用；由工作线程在加载器锁外获取
+// Self-pin module reference held for the initialization thread, g_selfPinModule; taken by the worker outside the loader lock
 HMODULE g_self_pin_module = nullptr;
 // 停止事件：通知后台工作线程退出
 // Stop event: tells the background worker thread to exit
@@ -57,8 +57,8 @@ HANDLE  g_stop_event = nullptr;
 // 保存唤醒事件：配置有异步保存挂起时唤醒工作线程
 // Save wake event: wakes the worker thread when an async config save is pending
 HANDLE  g_save_event = nullptr;
-// 后台初始化线程句柄，对应 CrimsonRoute 的 g_initializeThread
-// Background initialization thread handle, corresponding to CrimsonRoute g_initializeThread
+// 后台初始化线程句柄
+// Background initialization thread handle
 HANDLE  g_worker = nullptr;
 // 初始化线程完成标志与退出码：完成标志门控句柄回收，退出码只记录工作线程的淬火结论
 // Initialization-thread completion flag and exit code: the flag gates handle reclamation; the exit code only records the worker's quiesce verdict
@@ -1196,7 +1196,7 @@ int SelfGetTabContent(const char* tab_key, const char* lang_code, CrimsonModTabC
         static thread_local std::string s_radial_key;
         static thread_local std::string s_radial_pad;
         static thread_local CrimsonModSettingItem s_radial_items[3];
-        static thread_local CrimsonModSettingItem s_persist_items[7];
+        static thread_local CrimsonModSettingItem s_persist_items[5];
         static thread_local CrimsonModSettingItem s_test_items[3];
         static thread_local CrimsonModSettingItem s_toast_items[1];
         static thread_local CrimsonModSettingItem s_diag_items[8];
@@ -1400,60 +1400,27 @@ int SelfGetTabContent(const char* tab_key, const char* lang_code, CrimsonModTabC
             s_radial_items,
             3
         };
-        // [GameHTML] settingsview.html:338 SettingEnumSlider 将后端显示为独立的枚举行。
-        // [GameHTML] settingsview.html:338 SettingEnumSlider presents the backend in its own enum row.
-        const auto& rendererI18n = cmm::I18nManager::Instance();
-        const char* rendererLanguage = lang_code ? lang_code : "";
-        static thread_local std::string rendererTitle, rendererDescription, presentLabel, dcompLabel;
-        static thread_local const char* rendererOptions[2];
-        rendererTitle = rendererI18n.GetTextForLanguage(rendererLanguage, "cmm_renderer_title");
-        rendererDescription = rendererI18n.GetTextForLanguage(rendererLanguage, "cmm_renderer_description");
-        presentLabel = rendererI18n.GetTextForLanguage(rendererLanguage, "cmm_renderer_present");
-        dcompLabel = rendererI18n.GetTextForLanguage(rendererLanguage, "cmm_renderer_dcomp");
-        rendererOptions[0] = presentLabel.c_str();
-        rendererOptions[1] = dcompLabel.c_str();
-        s_persist_items[3] = crimson::RequiresRestart(crimson::Dropdown(cmm::kHostRendererKey,
-            rendererTitle.c_str(),
-            0, rendererOptions));
-        s_persist_items[3].description = rendererDescription.c_str();
-        s_persist_items[3].current_value = crimson::Value(static_cast<int>(cfg.renderer));
-        // 插帧前渲染开关：默认开启，把菜单与全部叠加层放到帧生成之前提交；关闭后仅在模组请求 CRIMSON_OVERLAY_PRE_FG 时走插帧前
-        // Pre-frame-generation toggle: on by default so the menu and all overlays submit before interpolation; when off, only mods requesting CRIMSON_OVERLAY_PRE_FG trigger pre-FG
-        static const LangText preFgTitle[] = {
-            {"eng", "Pre-Frame-Generation Overlay"}, {"zho-cn", "插帧前渲染叠加层"}, {"zho-tw", "插幀前渲染疊加層"},
-            {"kor", "프레임 생성 전 오버레이"}, {"jpn", "フレーム生成前オーバーレイ"}, {"ger", "Overlay vor Frame-Generierung"},
-            {"fre", "Superposition avant génération"}, {"spa-es", "Superposición pre-generación"}, {"spa-mx", "Superposición pre-generación"},
-            {"por-br", "Sobreposição pré-geração"}, {"rus", "Оверлей до генерации кадров"}, {"ita", "Overlay pre-generazione"},
-            {"pol", "Nakładka przed generowaniem"}, {"tur", "Kare Üretimi Öncesi Katman"}, {"ara", "التراكب قبل توليد الإطارات"}};
-        static const LangText preFgDescription[] = {
-            {"eng", "Submit the menu and overlays before frame generation on compatible Direct3D 12 sessions (default on). Turn off to render after frame generation unless a mod requests pre-FG."},
-            {"zho-cn", "在兼容的 Direct3D 12 会话中默认于帧生成前提交菜单与全部叠加层。关闭后改为在帧生成后合成，除非有模组显式请求插帧前。"},
-            {"zho-tw", "在相容的 Direct3D 12 工作階段中預設於幀生成前提交選單與全部疊加層。關閉後改為在幀生成後合成，除非有模組明確請求插幀前。"}};
-        s_persist_items[4] = crimson::Toggle(
-            "Rendering.PreFrameGeneration",
-            PickByLang(lang_code, preFgTitle, std::size(preFgTitle), preFgTitle[0].text),
-            true,
-            PickByLang(lang_code, preFgDescription, std::size(preFgDescription), preFgDescription[0].text));
-        s_persist_items[4].current_value = crimson::Value(cfg.pre_frame_generation);
         // INI 配置生成模组开关与疑似残留 INI 开关：多语言文案统一从 I18nManager 语言总表读取
         // INI-generated mods toggle & suspected orphaned INI toggle: localized strings are loaded from I18nManager
+        const auto& persistI18n = cmm::I18nManager::Instance();
+        const char* persistLanguage = lang_code ? lang_code : "";
         static thread_local std::string iniBridgeTitle, iniBridgeDesc, orphanIniTitle, orphanIniDesc;
-        iniBridgeTitle = rendererI18n.GetTextForLanguage(rendererLanguage, "cmm_ini_bridge_title");
-        iniBridgeDesc = rendererI18n.GetTextForLanguage(rendererLanguage, "cmm_ini_bridge_description");
-        orphanIniTitle = rendererI18n.GetTextForLanguage(rendererLanguage, "cmm_ini_orphans_title");
-        orphanIniDesc = rendererI18n.GetTextForLanguage(rendererLanguage, "cmm_ini_orphans_description");
-        s_persist_items[5] = crimson::Toggle(
+        iniBridgeTitle = persistI18n.GetTextForLanguage(persistLanguage, "cmm_ini_bridge_title");
+        iniBridgeDesc = persistI18n.GetTextForLanguage(persistLanguage, "cmm_ini_bridge_description");
+        orphanIniTitle = persistI18n.GetTextForLanguage(persistLanguage, "cmm_ini_orphans_title");
+        orphanIniDesc = persistI18n.GetTextForLanguage(persistLanguage, "cmm_ini_orphans_description");
+        s_persist_items[3] = crimson::Toggle(
             "General.IniBridgeEnabled",
             iniBridgeTitle.c_str(),
             true,
             iniBridgeDesc.c_str());
-        s_persist_items[5].current_value = crimson::Value(cfg.ini_bridge_enabled);
-        s_persist_items[6] = crimson::Toggle(
+        s_persist_items[3].current_value = crimson::Value(cfg.ini_bridge_enabled);
+        s_persist_items[4] = crimson::Toggle(
             "General.ShowOrphanedIniMods",
             orphanIniTitle.c_str(),
             false,
             orphanIniDesc.c_str());
-        s_persist_items[6].current_value = crimson::Value(cfg.show_orphaned_ini_mods);
+        s_persist_items[4].current_value = crimson::Value(cfg.show_orphaned_ini_mods);
         s_sections[3] = {
             "sec_self_persistence",
             PickByLang(lang_code, kSelfSecPersistence, std::size(kSelfSecPersistence), "Configuration & Saving"),
@@ -1580,9 +1547,9 @@ int SelfGetTabContent(const char* tab_key, const char* lang_code, CrimsonModTabC
             {"por-br", "Opacidade auto (brilho)"}, {"rus", "Автопрозрачность (яркость)"}, {"ita", "Opacità auto (luminosità)"},
             {"pol", "Auto-przezroczystość (jasność)"}, {"tur", "Otomatik opaklık (parlaklık)"}, {"ara", "تعتيم تلقائي (السطوع)"}};
         static const LangText autoOpacityDesc[] = {
-            {"eng", "When the menu opens, samples the game frame brightness and adjusts backdrop opacity. Only works on the Present backend (non-DirectComposition). Off by default."},
-            {"zho-cn", "打开菜单时采样游戏画面亮度并自动调整背景不透明度。仅 Present 后端（非 DirectComposition）生效。默认关闭。"},
-            {"zho-tw", "開啟選單時采樣遊戲畫面亮度並自動調整背景不透明度。僅 Present 後端（非 DirectComposition）生效。預設關閉。"}};
+            {"eng", "When the menu opens, samples the game frame brightness and adjusts backdrop opacity. Off by default."},
+            {"zho-cn", "打开菜单时采样游戏画面亮度并自动调整背景不透明度。默认关闭。"},
+            {"zho-tw", "開啟選單時采樣遊戲畫面亮度並自動調整背景不透明度。預設關閉。"}};
         s_appearance_items[3] = crimson::Toggle("Appearance.AutoOpacityEnabled",
             PickByLang(lang_code, autoOpacityTitle, std::size(autoOpacityTitle), autoOpacityTitle[0].text),
             false,
@@ -2202,10 +2169,6 @@ void SelfOnSettingChanged(const char*, const char* key, const CrimsonSettingValu
     if (std::strncmp(key, "Overlay.", 8) != 0) cmm::HostConfigStore::Instance().BeginMenuEdit();
     if (val->type == CRIMSON_VALUE_INT) {
         auto& config = cmm::HostConfigStore::Instance();
-        if (std::strcmp(key, cmm::kHostRendererKey) == 0) {
-            config.UpdateRenderer(static_cast<cmm::OverlayRendererMode>(val->int_val));
-            return;
-        }
         if (std::strcmp(key,"Appearance.MenuBackground")==0) { config.UpdateMenuBackground(static_cast<cmm::MenuBackgroundMode>(val->int_val)); return; }
         if (std::strcmp(key,"Appearance.MenuBackgroundOpacity")==0) { config.UpdateMenuBackgroundOpacity(static_cast<unsigned>(val->int_val)); return; }
         if (std::strcmp(key,"Appearance.RadialBackgroundOpacity")==0) { config.UpdateRadialBackgroundOpacity(static_cast<unsigned>(val->int_val)); return; }
@@ -2223,7 +2186,6 @@ void SelfOnSettingChanged(const char*, const char* key, const CrimsonSettingValu
     }
     if (val->type == CRIMSON_VALUE_BOOL) {
         auto& config = cmm::HostConfigStore::Instance();
-        if (std::strcmp(key,"Rendering.PreFrameGeneration")==0) { config.UpdatePreFrameGeneration(val->bool_val != 0); return; }
         if (std::strcmp(key,"Appearance.AutoOpacityEnabled")==0) { config.UpdateAutoOpacityEnabled(val->bool_val != 0); return; }
     }
     if (std::strcmp(key, "Audio.Volume") == 0 && val->type == CRIMSON_VALUE_INT) {
@@ -2529,6 +2491,7 @@ void RegisterMenu() {
 
     // 启动 DXGI Present 叠加层；失败只记录警告，不致命
     // Start the DXGI Present overlay; failure is only logged as a warning, not fatal
+    cmm::LogInfo("Startup graphics bootstrap");
     if (!cmm::Overlay::Instance().Start(g_self_module)) {
         cmm::LogWarn("DXGI Present overlay failed to start");
     }
@@ -2645,8 +2608,8 @@ DWORD RunMenuBody() {
         quiesce_pending |= kQuiesceCrashHandler;
     }
     cmm::ShutdownLog();
-    // 与 CrimsonRoute 对齐：退出码只反映是否淬火，清理进度由显式关闭入口独立推进并可重试
-    // Align with CrimsonRoute: the exit code only reports quiescence; cleanup progress is driven and retried by the explicit close entry
+    // 退出码只反映是否淬火，清理进度由显式关闭入口独立推进并可重试
+    // the exit code only reports quiescence; cleanup progress is driven and retried by the explicit close entry
     g_quiesce_pending.store(quiesce_pending, std::memory_order_release);
     return quiesce_pending == 0 ? 0 : 1;
 }
@@ -2676,8 +2639,8 @@ DWORD WINAPI RunMenu(void*) {
 } // 匿名命名空间在此结束
 // English: end of anonymous namespace
 
-// 导出的关闭接口：按 CrimsonRoute 限时热关闭协议等待初始化线程；清理进度与"是否允许卸载"解耦，失败项可重试
-// Exported close interface: wait for the init thread under the CrimsonRoute bounded shutdown protocol; cleanup progress is decoupled from unload safety and failed items can be retried
+// 导出的关闭接口：按限时热关闭协议等待初始化线程；清理进度与"是否允许卸载"解耦，失败项可重试
+// Exported close interface: wait for the init thread under the CrimsonModMenu bounded shutdown protocol; cleanup progress is decoupled from unload safety and failed items can be retried
 extern "C" CRIMSON_HOST_API void CrimsonModMenu_Shutdown() {
     // 整个关闭流程串行化：并发调用排队执行，每个句柄最多关闭一次，杜绝双重 CloseHandle 与双重 FreeLibrary
     // Serialize the whole close path: concurrent callers queue up and each handle is closed at most once, preventing double CloseHandle and double FreeLibrary
@@ -2722,20 +2685,6 @@ extern "C" CRIMSON_HOST_API void CrimsonModMenu_Shutdown() {
     }
 }
 
-// 供 rundll32.exe 在独立进程中调用的崩溃转储入口（不启动宿主菜单与图形后端）
-// Crash-dump entrypoint invoked out-of-process by rundll32.exe (starts neither the host menu nor graphics backends)
-extern "C" __declspec(dllexport) void CALLBACK CrimsonModMenu_RunCrashDumpW(
-    HWND, HINSTANCE, LPWSTR lpszCmdLine, int) {
-    // rundll32 在部分路径格式下传入的 lpszCmdLine 可能为空或被截断，失败时回退解析完整命令行
-    // rundll32 may pass an empty or truncated lpszCmdLine for some paths; fall back to the full process command line on invalid parameter
-    DWORD error = lpszCmdLine && *lpszCmdLine
-                      ? cmm::thread_dump::RunOutOfProcessDumpJob(lpszCmdLine)
-                      : ERROR_INVALID_PARAMETER;
-    if (error == ERROR_INVALID_PARAMETER) {
-        error = cmm::thread_dump::RunOutOfProcessDumpJob(GetCommandLineW());
-    }
-    ExitProcess(error);
-}
 
 // DLL 入口：只保存模块句柄、创建事件与初始化线程；MinHook、绘制和卸载均不在加载器锁内执行
 // DLL entry point: only stores the module handle and creates the events plus the init thread; MinHook, drawing and unloading never run under the loader lock
@@ -2743,13 +2692,7 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID reserved) {
     // 进程附加：保存模块句柄、禁用线程库调用，并创建停止/保存事件
     // Process attach: store the module handle, disable thread-library calls, and create the stop/save events
     if (reason == DLL_PROCESS_ATTACH) {
-        // 独立崩溃转储子进程（rundll32 加载本模块调用 CrimsonModMenu_RunCrashDumpW）不启动宿主菜单工作线程
-        // Out-of-process crash dumper invocations (rundll32 calling CrimsonModMenu_RunCrashDumpW) must not start the host menu worker thread
-        if (const wchar_t* cmd = GetCommandLineW(); cmd && std::wcsstr(cmd, L"CrimsonModMenu_RunCrashDumpW")) {
-            g_self_module = module;
-            DisableThreadLibraryCalls(module);
-            return TRUE;
-        }
+
         g_self_module = module;
         DisableThreadLibraryCalls(module);
         g_worker_finished.store(false, std::memory_order_release);

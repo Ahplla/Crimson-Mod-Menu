@@ -13,7 +13,7 @@
 #include "../cmm_overlay_assets.h"
 #include "../cmm_overlay.h"
 #include "../cmm_overlay_input.h"
-#include "../hook/cmm_dxgi_present_hook.h"
+#include "../hook/cmm_dxgi_hook.h"
 #include "../../bridge/cmm_i18n.h"
 #include "../../api/cmm_draw_scope.h"
 #include "crimson_mod_menu.hpp"

@@ -33,7 +33,6 @@ namespace cmm {
 // The host's own mod id: the entry it registers, its managed folder, ini and logs are all named after it
 inline constexpr char kHostModId[] = "CrimsonModMenu";
 inline constexpr wchar_t kHostModWide[] = L"CrimsonModMenu";
-inline constexpr char kHostRendererKey[] = "Rendering.Renderer";
 
 
 // 弹窗拥有提交文本；队列只共享不可变请求，结果在渲染线程分发。
@@ -666,9 +665,6 @@ struct RegisteredOverlayLayer {
     // 透传用户指针
     // Opaque user pointer passed through
     void*                     user_data = nullptr;
-    // 是否偏好在帧生成之前绘制到应用边界交换链
-    // Whether the layer prefers drawing into the application swap chain before frame generation
-    bool                      prefer_pre_fg = false;
     // 绘制快照持有回调模块直到本帧结束。
     // Render snapshots retain the callback module through the end of the frame.
     std::shared_ptr<void> callbackModule;
@@ -840,9 +836,6 @@ public:
     // Save the mod's config (fires the save callbacks); when auto_save is true, notify restart via Toast instead of a modal
     bool SaveMod(std::size_t mod_index, const char* expected_mod = nullptr, bool auto_save = false);
     static void ReportSaveFailure(void* user_data) noexcept;
-    // 工作线程成功写入新的渲染器设置并释放配置锁后调用。
-    // Called after the worker has persisted a changed renderer, outside the config locks.
-    void NotifyHostRendererSaved();
     // 放弃未保存的修改
     // Discard unsaved changes
     bool DiscardModChanges(std::size_t mod_index, const char* expected_mod = nullptr);
@@ -958,9 +951,6 @@ public:
     // 是否存在已启用的叠加层
     // Whether any overlay layer is enabled
     bool HasEnabledOverlayLayers() const;
-    // 是否存在已启用且偏好在帧生成之前绘制的叠加层
-    // Whether any enabled overlay layer prefers pre-frame-generation rendering
-    bool HasEnabledPreFgOverlayLayers() const;
     bool HasPresentLayers() const;
     void RenderPresentLayers(const CrimsonPresentFrame& frame);
     // 渲染所有已启用的叠加层

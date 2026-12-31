@@ -4,6 +4,8 @@ Crimson Mod Menu exposes every drawing operation through the single CrimsonModMe
 
 Drawing uses API version 1 and registration ABI version 1. Both stay distinct from the product version and from the release date.
 
+All command groups share the selected output. In [UI Hook mode](Rendering.md) a native callback can update its resources before command drawing. The current display buffer can differ from the UI texture. Use drawing commands for content that needs to appear with the menu. Keep callback data valid until the host releases it. A successful command submission confirms acceptance into the current batch. Final display also depends on the game completing that frame.
+
 Commands accumulate in a batch and reach the host when the batch is flushed inside a draw callback or inside a layer callback. A submission carries between one and 32768 commands. The host consumes the batch synchronously and in order, so text, styles, pixel buffers, path points, mesh vertices, layer descriptors and paint blocks only need to stay valid until the call returns. A refused batch returns 0 and draws nothing at all, so a failure never leaves a half drawn frame.
 
 The outcome depends on the callback and renderer capabilities. Check the submission result and keep a fallback for optional effects.
@@ -77,7 +79,7 @@ A layer is a registered drawing surface with its own render callback. set_draw_l
 
 Use CRIMSON_OVERLAY_CONTENT to register content, add CRIMSON_OVERLAY_ORDER or CRIMSON_OVERLAY_ENABLED to change one property, and pass a null descriptor to remove the layer. Register the mod first, keep the client and the user data alive while the layer exists, and remove the layer before unregistering. A command layer draws through the same command kinds as a custom row, so the drawing code in the later groups runs unchanged inside a layer callback.
 
-The field mask values are CRIMSON_OVERLAY_CONTENT 1, CRIMSON_OVERLAY_ORDER 2, CRIMSON_OVERLAY_ENABLED 4, CRIMSON_OVERLAY_GAME_FRAME 8 and CRIMSON_OVERLAY_PRE_FG 16. CRIMSON_OVERLAY_ALL is 7. Request game-frame access only when the layer needs it, and check the registration result. Add CRIMSON_OVERLAY_PRE_FG with CRIMSON_OVERLAY_CONTENT to request [drawing before frame generation](Overlays.md#frame-generation-placement). While any requesting layer is enabled, the menu and all layers move together. The whole overlay falls back to normal placement if the request cannot be honored. A busy GPU can cause an overlay frame to be skipped.
+The field mask values are CRIMSON_OVERLAY_CONTENT 1, CRIMSON_OVERLAY_ORDER 2, CRIMSON_OVERLAY_ENABLED 4 and CRIMSON_OVERLAY_GAME_FRAME 8. CRIMSON_OVERLAY_ALL is 7. Request game-frame access only when the layer needs it, and check the registration result. CRIMSON_OVERLAY_PRE_FG (16) is accepted alongside CRIMSON_OVERLAY_CONTENT for ABI compatibility and has no separate effect. A busy GPU can cause an overlay frame to be skipped.
 
 <!-- sdk-tabs:start -->
 

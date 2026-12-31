@@ -1,6 +1,6 @@
 #pragma once
 
-#include "cmm_present_backend.h"
+#include "cmm_gpu_backend.h"
 #include "core/cmm_log.h"
 
 #include <windows.h>
@@ -21,10 +21,9 @@ using PresentFramePrepareCallback = std::function<bool(HWND gameWindow)>;
 using PresentRequestCloseCallback = std::function<void(bool targetUnavailable)>;
 // 是否存在已启用且偏好帧生成前直绘的叠加层（无层时跳过全部预合成查询与同步）
 // Whether any enabled overlay layer prefers pre-frame-generation drawing (skips all pre-FG queries when false)
-using PresentPreFgHasLayersCallback = std::function<bool()>;
 
-// 与 CrimsonRoute 一致的 DXGI / Streamline Present Hook 引擎：
-// DXGI / Streamline Present hook engine aligned with CrimsonRoute:
+// DXGI / Streamline Present Hook 引擎：
+// DXGI / Streamline Present hook engine:
 // - 独立函数 Hook 事务层（MH_QueueEnableHook/MH_ApplyQueued + 原子回滚 + 入口跳板诊断）
 // - Independent function-hook transaction layer (MH_QueueEnableHook/MH_ApplyQueued + atomic rollback + entry-trampoline diagnostics)
 // - 系统 DXGI 与 Streamline sl.interposer.dll 导出独立挂接（Streamline 优先防抢占）
@@ -45,14 +44,12 @@ public:
     // Singleton accessor
     static DxgiPresentHookEngine& Instance();
 
-    // 任一启用图层均可为整帧请求插帧前绘制。
-    // Any enabled layer can request pre-FG placement for the entire frame.
+    // 启动钩子引擎并安装 DXGI / Streamline 工厂钩子。
+    // Start the hook engine and install DXGI / Streamline factory hooks.
     bool Start(HMODULE selfModule,
                PresentFramePrepareCallback prepareCb,
                PresentRenderCallback renderCb,
-               PresentRequestCloseCallback closeCb, bool allowWindowDiscovery = false,
-               bool isolateComposition = false,
-               PresentPreFgHasLayersCallback hasPreFgLayersCb = {});
+               PresentRequestCloseCallback closeCb);
     // 卸载全部钩子并释放捕获状态
     // Remove all hooks and release captured state
     bool Stop();
@@ -74,27 +71,16 @@ public:
     // 交换链钩子是否已安装
     // Whether the swap-chain hook is installed
     bool IsSwapChainHooked() const noexcept;
-    // 预热共享 GPU 绘制资源与合成着色器，避免首次打开菜单时卡顿。
-    // Prewarm shared GPU drawing resources and composite shaders to avoid first-open hitches.
-    void Prewarm() noexcept;
 
     // DXGI 导出函数钩子位掩码（诊断用）
     // Bitmask of hooked DXGI exports (diagnostics)
     std::uint32_t GetDxgiExportHookMask() const noexcept;
-    // Streamline 导出函数钩子位掩码（诊断用）
-    // Bitmask of hooked Streamline exports (diagnostics)
-    std::uint32_t GetStreamlineExportHookMask() const noexcept;
     // Factory 方法钩子位掩码（诊断用）
     // Bitmask of hooked factory methods (diagnostics)
     std::uint32_t GetFactoryMethodHookMask() const noexcept;
     // SwapChain 方法钩子位掩码（诊断用）
-    // Bitmask of hooked swap-chain methods (diagnostics)
+    // Swap-chain method hook bitmask (diagnostics)
     std::uint32_t GetSwapChainHookMask() const noexcept;
-
-    // Present 入口累计调用次数，用于区分"我们的 Present 钩子不在链上"与"钩子已调用但在内部提前返回"
-    // Cumulative Present entry count, used to separate "our Present hook is not in the chain" from
-    // "the hook ran and returned early inside"
-    std::uint64_t GetPresentEntryCount() const noexcept;
 
     // 获取当前色彩模式：0=SDR, 1=scRGB (FP16), 2=HDR10_PQ (10-bit)
     // Get current color mode: 0=SDR, 1=scRGB (FP16), 2=HDR10_PQ (10-bit)
@@ -142,23 +128,13 @@ private:
 };
 
 #ifdef CMM_UNIT_TESTS
-// 仅供单元测试：直接驱动捕获表与游戏窗口锁定规则，无需 GPU
-// Unit tests only: drive the capture table and the game-window latch rule directly, without a GPU
+// 仅供单元测试：直接驱动捕获表，无需 GPU
+// Unit tests only: drive the capture table directly, without a GPU
 namespace testing {
-bool CheckSwapChainHookCache();
-bool CheckWindowReplacement(IDXGISwapChain* chain, IDXGISwapChain* inner, HWND window);
-bool ShouldReplaceOverlayGameWindow(HWND latched, HWND candidate, bool candidateCaptured);
-// 检查交换链钩子组合是否足以同时呈现和 resize
-// Check whether a swap-chain hook combination supports both presenting and resizing
-bool HasDrawableSwapChainHooks(std::uint32_t mask);
 void ResetCapturedSwapChains();
 void RegisterCapturedSwapChain(std::uintptr_t identity, HWND outputWindow);
 std::size_t CountCapturedSwapChainsForWindow(HWND outputWindow);
 void StoreResizePresentQueues(std::uintptr_t identity, bool valid, unsigned bufferCount);
-PresentTarget TestPresentTarget(IDXGISwapChain* chain, ID3D12CommandQueue* queue);
-PresentTarget TestResizeTarget(IDXGISwapChain3* chain, UINT count, IUnknown* const* queues);
-bool CheckNativeQueue(IDXGISwapChain3* chain, ID3D12CommandQueue* initial,
-                      IUnknown* const* queues, ID3D12CommandQueue* expected);
 // -1 无记录，0 创建期队列，1 逐缓冲队列，2 等待有效队列
 // -1 missing, 0 creation queue, 1 per-buffer queues, 2 waiting for a valid queue
 int CapturedPresentQueueOverride(std::uintptr_t identity);

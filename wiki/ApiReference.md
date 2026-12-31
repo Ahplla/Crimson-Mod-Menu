@@ -2260,6 +2260,8 @@ C++ wrapper: crimson::Client::GetOverlayBackend()
 
 Purpose: Reports which host output backend is presenting registered layers in this run, for diagnostics or for deciding whether a native Present callback is available.
 
+The Present value includes [UI Hook](Rendering.md). In that mode callbacks require an eligible application frame. The backend value alone cannot confirm that the host submitted a visible layer.
+
 Parameters: none.
 
 Returns: CRIMSON_OVERLAY_BACKEND_PRESENT (1) or CRIMSON_OVERLAY_BACKEND_DIRECT_COMPOSITION (2) once the host has chosen, and CRIMSON_OVERLAY_BACKEND_UNKNOWN (0) before selection or after release. Hosts without the slot report UNKNOWN through the wrapper.
@@ -2450,7 +2452,7 @@ C++ wrapper: crimson::Client::SetLayer(mod, id, layer), Client::RemoveLayer(mod,
 
 Purpose: Adds, updates or removes a drawing layer. A command layer submits primitives from its on_render; a native layer supplies a present callback for the host Present backend.
 
-Parameters: mod_id, a stable layer_id and a CrimsonDrawLayer with struct_size equal to sizeof(CrimsonDrawLayer), an embedded CrimsonOverlayLayer (fields, display_name, on_render, user_data, z_order, enabled), an optional present callback and an optional CrimsonCallbackLifetime. Use CRIMSON_OVERLAY_CONTENT for a new layer so player preferences survive; CRIMSON_OVERLAY_ORDER and CRIMSON_OVERLAY_ENABLED alone update one property; CRIMSON_OVERLAY_ALL sets everything. Add CRIMSON_OVERLAY_PRE_FG alongside CRIMSON_OVERLAY_CONTENT to request [drawing before frame generation](Overlays.md#frame-generation-placement) for the menu and all layers. Any enabled request activates this preference on compatible Direct3D 12 Present sessions. The entire overlay returns to normal placement when unavailable or when the last request is disabled or removed. Retry without CRIMSON_OVERLAY_PRE_FG if an older host returns 0. When fields contains CRIMSON_OVERLAY_CONTENT, supply on_render, present, or both. Without CONTENT, present and lifetime must both be absent, so a partial update cannot change the callback. A null config removes the layer.
+Parameters: mod_id, a stable layer_id and a CrimsonDrawLayer with struct_size equal to sizeof(CrimsonDrawLayer), an embedded CrimsonOverlayLayer (fields, display_name, on_render, user_data, z_order, enabled), an optional present callback and an optional CrimsonCallbackLifetime. Use CRIMSON_OVERLAY_CONTENT for a new layer so player preferences survive; CRIMSON_OVERLAY_ORDER and CRIMSON_OVERLAY_ENABLED alone update one property; CRIMSON_OVERLAY_ALL sets everything. CRIMSON_OVERLAY_PRE_FG is accepted alongside CRIMSON_OVERLAY_CONTENT for ABI compatibility and has no separate effect because UI Hook already records into the game UI frame. When fields contains CRIMSON_OVERLAY_CONTENT, supply on_render, present, or both. Without CONTENT, present and lifetime must both be absent, so a partial update cannot change the callback. A null config removes the layer.
 
 Returns: 1 when stored or removed, 0 for a null mod or ID, a short struct_size, neither callback with CONTENT, present or lifetime without CONTENT, or an unknown mod. Hosts without the slot leave layers unavailable, and the SDK falls back to the retired set_overlay_layer only for old sources.
 
@@ -5987,11 +5989,11 @@ uint64_t (*get_frame_counter)(void);
 
 C++ wrapper: crimson::Client::GetFrameCounter()
 
-Purpose: Returns a frame number counter for timing logic that only needs to know which presented frame it is on, without the retired get_overlay_frame_info struct. The counter increments once per presented frame that passes the host's window and proxy filters (the same accepted-present rule the host's frame statistics use), so auxiliary windows and native frame-generation proxy presents are not counted.
+Use this counter for application frame timing. [UI Hook](Rendering.md) counts accepted application submissions before display, even when the menu is closed. Missing UI activity can stop the counter. Neither mode counts auxiliary windows or generated presentations.
 
 Parameters: none.
 
-Returns: the number of accepted presented frames since the host process started. The value is monotonically increasing and is not reset when the host's frame-statistics snapshot resets, so the difference between two readings is always a non-negative frame count. Returns 0 on a host without the slot; the C++ wrapper returns 0 there as well.
+The result is the number of accepted frames since the host process started. Resetting frame statistics preserves this counter. The C++ wrapper returns 0 when the host lacks this slot.
 
 Ownership: a pure query with no side effects; callable from any thread, including workers and callbacks, and it never touches GPU resources.
 

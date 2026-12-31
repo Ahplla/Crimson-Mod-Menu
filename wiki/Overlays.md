@@ -11,8 +11,8 @@ Crimson Mod Menu presents registered layers through the backend selected for the
 | Result | Meaning |
 | --- | --- |
 | CRIMSON_OVERLAY_BACKEND_UNKNOWN | The host has yet to select a backend or has released it. A later query can report the selection. |
-| CRIMSON_OVERLAY_BACKEND_PRESENT | The host composites registered layers at presentation. |
-| CRIMSON_OVERLAY_BACKEND_DIRECT_COMPOSITION | The host presents registered layers through DirectComposition. |
+| CRIMSON_OVERLAY_BACKEND_PRESENT | The host uses the game swap chain via [UI Hook](Rendering.md). Both callback types run on eligible game UI frames. |
+| CRIMSON_OVERLAY_BACKEND_DIRECT_COMPOSITION | Legacy enum value retained for ABI compatibility; the current host runs UI Hook exclusively. |
 
 A diagnostic panel can optionally report the current backend by calling get_overlay_backend on the negotiated CrimsonModMenuApiV1 table. It takes no parameters and returns a value that the caller owns. It can be queried from any thread while the host is loaded. A saved renderer change takes effect after the next game restart. Use these helpers to show a backend label after mod initialization. Drawing continues with the callback context whenever the backend is unknown or the query is unavailable. A successful layer registration does not guarantee that every optional drawing effect is supported; check the result of each command submission and keep an appropriate fallback.
 
@@ -84,12 +84,10 @@ Check get_overlay_backend before requiring native rendering. DirectComposition s
 | CRIMSON_OVERLAY_ORDER | 2 | z_order |
 | CRIMSON_OVERLAY_ENABLED | 4 | enabled |
 | CRIMSON_OVERLAY_GAME_FRAME | 8 | Declares that a command layer needs the game frame. Requires a Present backend with backdrop support |
-| CRIMSON_OVERLAY_PRE_FG | 16 | Requests [drawing the menu and all layers before frame generation](#frame-generation-placement) when compatible |
+| CRIMSON_OVERLAY_PRE_FG | 16 | Accepted alongside CRIMSON_OVERLAY_CONTENT for compatibility; no separate effect under UI Hook |
 | CRIMSON_OVERLAY_ALL | 7 | Content, order and enabled state |
 
 When the backend cannot provide the game frame, registration returns 0 before retaining the callback lifetime. A successful declaration records the requirement. The mod can use layer backdrop filters or sample the read-only @background surface on a supported command batch.
-
-Combine CRIMSON_OVERLAY_CONTENT with CRIMSON_OVERLAY_PRE_FG to request placement for the entire overlay. The preference survives order and visibility changes. Replacing content without the flag clears the request. If an older host returns 0 from set_draw_layer, retry with CRIMSON_OVERLAY_CONTENT and omit CRIMSON_OVERLAY_PRE_FG.
 
 CrimsonDrawLayer adds struct_size, the native present callback and an optional CrimsonCallbackLifetime to the same descriptor, so one registration call can configure command drawing, native Present work, or both on one content layer. The samples below register borrowed user_data, which the mod keeps alive itself. [Lifetime](#lifetime) shows the owned form that hands the state to a retain and release pair.
 
@@ -676,116 +674,6 @@ int SubmitMirror(const CrimsonModMenuApiV1* api, int width, int height) {
     image.stride = (uint32_t)width * 4;
     image.byte_count = (uint32_t)((size_t)width * (size_t)height * 4);
     return api->submit_draw_commands(&image, 1);
-}
-```
-
-<!-- sdk-tabs:end -->
-
-## Frame generation placement
-
-On compatible Direct3D 12 Present sessions with frame generation active, Crimson Mod Menu submits the entire overlay (including the Crimson Mod Menu interface, dialogs, performance panel and all mod layers) into the game frame before interpolation by default. You can toggle this behavior in General, Configuration & Saving via Pre-Frame-Generation Overlay, or set PreFrameGeneration to false under Rendering in CrimsonModMenu.ini. When the host toggle is off, a single enabled layer requesting CRIMSON_OVERLAY_PRE_FG still moves the entire overlay before interpolation, and disabling or removing the last requesting layer restores post-frame-generation compositing. Drawing order stays the same. Menus and text can show interpolation artifacts when drawn before frame generation.
-
-With frame generation off, DirectComposition, Direct3D 11, incompatible swap chains or an unavailable application queue, Crimson Mod Menu uses the normal path for the entire overlay. If both paths are busy, a frame can be skipped. The host never draws an already submitted overlay twice.
-
-<!-- sdk-tabs:start -->
-
-#### Latest C++ SDK (Recommended)
-
-```cpp
-#include <crimson_mod_menu.hpp>
-
-// Register a demo layer that prefers pre frame generation drawing and falls back cleanly on older hosts.
-static void DrawDemoLayer(const char* layer_id, const CrimsonOverlayRenderContext* ctx, void* user) {
-    auto* client = static_cast<crimson::Client*>(user);
-    (void)layer_id;
-    if (!ctx || !client || ctx->menu_open) return;
-    crimson::DrawList draw;
-    draw.Line({120, 120}, {240, 180}, {249, 213, 152, 255}, 3.0f);
-    client->Submit(draw);
-}
-
-bool RegisterDemoLayer(crimson::App& app) {
-    CrimsonDrawLayer config{};
-    config.struct_size = sizeof(config);
-    config.layer.fields = CRIMSON_OVERLAY_CONTENT | CRIMSON_OVERLAY_ORDER | CRIMSON_OVERLAY_ENABLED | CRIMSON_OVERLAY_PRE_FG;
-    config.layer.display_name = "Demo Guide";
-    config.layer.on_render = &DrawDemoLayer;
-    config.layer.user_data = &app.Client();
-    config.layer.z_order = 5;
-    config.layer.enabled = 1;
-    if (app.Client().SetLayer("example.demo", "demo_guide", config)) return true;
-    config.layer.fields &= ~CRIMSON_OVERLAY_PRE_FG;
-    return app.Client().SetLayer("example.demo", "demo_guide", config);
-}
-```
-
-#### Legacy 1.1.0 C++ SDK
-
-```cpp
-#include <crimson_mod_menu.hpp>
-
-// Legacy 1.1.0 integration uses crimson::Client and the same CrimsonModMenuApiV1 function table.
-static void DrawDemoLayer(const char* layer_id, const CrimsonOverlayRenderContext* ctx, void* user) {
-    auto* client = static_cast<crimson::Client*>(user);
-    (void)layer_id;
-    if (!ctx || !client || ctx->menu_open) return;
-    CrimsonDrawCommand line{};
-    line.kind = CRIMSON_DRAW_LINE;
-    line.left = 120.0f;
-    line.top = 120.0f;
-    line.right = 240.0f;
-    line.bottom = 180.0f;
-    line.stroke_width = 3.0f;
-    line.color = CrimsonColorRGBA{249, 213, 152, 255};
-    client->Submit(&line, 1);
-}
-
-bool RegisterDemoLayer(crimson::Client& client) {
-    CrimsonDrawLayer config{};
-    config.struct_size = sizeof(config);
-    config.layer.fields = CRIMSON_OVERLAY_CONTENT | CRIMSON_OVERLAY_ORDER | CRIMSON_OVERLAY_ENABLED | CRIMSON_OVERLAY_PRE_FG;
-    config.layer.display_name = "Demo Guide";
-    config.layer.on_render = &DrawDemoLayer;
-    config.layer.user_data = &client;
-    config.layer.z_order = 5;
-    config.layer.enabled = 1;
-    if (client.SetLayer("example.demo", "demo_guide", config)) return true;
-    config.layer.fields &= ~CRIMSON_OVERLAY_PRE_FG;
-    return client.SetLayer("example.demo", "demo_guide", config);
-}
-```
-
-#### C API
-
-```c
-static void DrawDemoLayerC(const char* layer_id, const CrimsonOverlayRenderContext* ctx, void* user_data) {
-    const CrimsonModMenuApiV1* api = (const CrimsonModMenuApiV1*)user_data;
-    CrimsonDrawCommand line = {0};
-    (void)layer_id;
-    if (!ctx || !api || ctx->menu_open) return;
-    line.kind = CRIMSON_DRAW_LINE;
-    line.left = 120.0f;
-    line.top = 120.0f;
-    line.right = 240.0f;
-    line.bottom = 180.0f;
-    line.stroke_width = 3.0f;
-    line.color = (CrimsonColorRGBA){249, 213, 152, 255};
-    api->submit_draw_commands(&line, 1);
-}
-
-int RegisterDemoLayerC(const CrimsonModMenuApiV1* api, const char* mod_id) {
-    CrimsonDrawLayer config = {0};
-    if (!api || !CRIMSON_API_HAS(*api, set_draw_layer) || !CRIMSON_API_HAS(*api, submit_draw_commands)) return 0;
-    config.struct_size = sizeof(config);
-    config.layer.fields = CRIMSON_OVERLAY_CONTENT | CRIMSON_OVERLAY_ORDER | CRIMSON_OVERLAY_ENABLED | CRIMSON_OVERLAY_PRE_FG;
-    config.layer.display_name = "Demo Guide";
-    config.layer.on_render = DrawDemoLayerC;
-    config.layer.user_data = (void*)api;
-    config.layer.z_order = 5;
-    config.layer.enabled = 1;
-    if (api->set_draw_layer(mod_id, "demo_guide", &config)) return 1;
-    config.layer.fields &= ~CRIMSON_OVERLAY_PRE_FG;
-    return api->set_draw_layer(mod_id, "demo_guide", &config);
 }
 ```
 

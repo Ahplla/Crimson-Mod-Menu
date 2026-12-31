@@ -18,8 +18,5 @@ bool Start(const wchar_t* logBase, WindowProvider window = nullptr);
 bool Stop();
 void OnException(EXCEPTION_POINTERS* exception, bool unhandled);
 void OnCallbackTimeout(DWORD threadId);
-// 在独立子进程（rundll32 或测试宿主进程）中执行跨进程转储请求，返回 Win32 错误码
-// Execute an out-of-process dump request inside a child process (rundll32 or test host) and return a Win32 error code
-DWORD RunOutOfProcessDumpJob(const wchar_t* commandLine);
 
 }

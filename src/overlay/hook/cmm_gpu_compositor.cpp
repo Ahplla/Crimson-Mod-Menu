@@ -3,9 +3,9 @@
 #include "../cmm_font_stack.h"
 #include "../ui/cmm_ui_hud.h"
 #include "api/cmm_draw_scope.h"
-// Crimson Mod Menu - Present 合成后端实现：D3D12/D3D11 交换链钩子的 overlay GPU 合成路径
-// Crimson Mod Menu - present compositing backend implementation: the overlay GPU path for the D3D12/D3D11 swap-chain hook
-#include "cmm_present_backend.h"
+// Crimson Mod Menu - GPU 合成后端实现：D3D12 UI Hook 的原生命令列表合成与绘制路径
+// Crimson Mod Menu - GPU compositing backend implementation: native D3D12 command-list compositing and drawing path for UI Hook
+#include "cmm_gpu_backend.h"
 #include "../cmm_overlay_renderer.h"
 #include "../../bridge/cmm_i18n.h"
 #include "../../core/cmm_diagnostics.h"
@@ -152,9 +152,9 @@ bool SupportsGameFrameCapture(CrimsonOverlayBackend backend) noexcept {
 
 // 本后端此刻能否提供游戏画面副本：已绑定，且对应设备仍在手上。
 // Whether this backend can provide the game-frame copy right now: bound, with its device still in hand.
-bool PresentBackend::SupportsGameFrameCapture() const noexcept {
+bool GpuBackend::SupportsGameFrameCapture() const noexcept {
     if (!m_bound || m_width == 0 || m_height == 0) return false;
-    return m_isD3D12 ? m_d3d12Device != nullptr : m_d3d11Device != nullptr;
+    return m_d3d12Device != nullptr;
 }
 
 // 查询窗口所在显示器的 Windows SDR 白参考亮度（单位 nits），失败返回 false
@@ -281,8 +281,9 @@ bool QueueMatchesSwapChainDevice(IDXGISwapChain* swapChain, ID3D12CommandQueue* 
 
 // 查询 D3D12 GPU 是否已执行完所有已提交工作（用于无等待释放判定）
 // Check whether the D3D12 GPU has completed all submitted work (used for wait-free release decisions)
-bool PresentBackend::IsD3D12GpuIdle() noexcept {
-    if (!m_isD3D12) return true;
+bool GpuBackend::IsD3D12GpuIdle() noexcept {
+    if (PendingUiList()) return false;
+    RetryBrightnessSignal();
     // 亮度复制使用独立围栏：它未完成时同样不能释放资源
     // Brightness copies use a dedicated fence: resources cannot be released while it is incomplete
     if (m_brightnessCopyPending12 && m_brightnessFence12 &&
@@ -301,7 +302,8 @@ bool PresentBackend::IsD3D12GpuIdle() noexcept {
 
 // 阻塞等待 D3D12 GPU 追平最新 fence 值（最长 500ms，避免游戏线程长时间卡死）
 // Block until the D3D12 GPU catches up to the latest fence value (capped at 500 ms so the game thread never stalls long)
-void PresentBackend::WaitD3D12Idle() {
+void GpuBackend::WaitD3D12Idle() {
+    RetryBrightnessSignal();
     // 同时等待亮度复制的独立围栏（与帧槽共用同一个等待事件）
     // Also wait on the dedicated brightness-copy fence (shares the same wait event as the frame slots)
     if (m_brightnessCopyPending12 && m_brightnessFence12 && m_fenceEvent &&
@@ -320,7 +322,7 @@ void PresentBackend::WaitD3D12Idle() {
     }
 }
 
-bool PresentBackend::CreateD3D12OverlayTargets() {
+bool GpuBackend::CreateD3D12OverlayTargets() {
     D3D12_HEAP_PROPERTIES defaultHeap{};
     defaultHeap.Type = D3D12_HEAP_TYPE_DEFAULT;
     D3D12_RESOURCE_DESC texDesc{};
@@ -372,31 +374,27 @@ bool PresentBackend::CreateD3D12OverlayTargets() {
     return true;
 }
 
-void PresentBackend::BeforeResize(IDXGISwapChain* swapChain) {
+void GpuBackend::BeforeResize(IDXGISwapChain* swapChain) {
     if (!m_bound || !swapChain) return;
-    if (!m_isD3D12) {
-        if (m_swapChain == swapChain) TryReleaseGpuResourcesWithoutWait();
-        return;
-    }
     // 直接使用调用方传入的活跃链。超时后仍保留在途资源并通知模组放开后台缓冲。
     // Borrow the live caller chain. On timeout retain in-flight resources and still notify buffer owners.
     if (!IsD3D12GpuIdle()) {
         WaitD3D12Idle();
         if (!IsD3D12GpuIdle()) LogWarn("present_resize_gpu_pending=1");
     }
-    if ((m_role == Role::Primary || m_preFgPresentUsed) && ModRegistry::Instance().HasPresentLayers())
+    if (IsD3D12GpuIdle()) for (auto& color : m_uiColors) color.Reset();
+    if (ModRegistry::Instance().HasPresentLayers())
         ModRegistry::Instance().RenderPresentLayers({sizeof(CrimsonPresentFrame), 1, swapChain, nullptr});
 }
 
 // 尝试在不阻塞的情况下释放 GPU 资源（用于 ResizeBuffers 回调内，绝不等待 GPU）
 // Try to release GPU resources without blocking (used inside the ResizeBuffers callback; never waits on the GPU)
-bool PresentBackend::TryReleaseGpuResourcesWithoutWait() {
+bool GpuBackend::TryReleaseGpuResourcesWithoutWait() {
     if (!m_bound) return true;
-    if (m_isD3D12 && !IsD3D12GpuIdle()) return false;
-    if ((m_role == Role::Primary || m_preFgPresentUsed) && m_swapChain && ModRegistry::Instance().HasPresentLayers()) {
-        Microsoft::WRL::ComPtr<IDXGISwapChain> live;
-        if (m_isD3D12) live = HoldCapturedChain(m_swapChain);
-        if (!m_isD3D12 || live)
+    if (!IsD3D12GpuIdle()) return false;
+    if (m_swapChain && ModRegistry::Instance().HasPresentLayers()) {
+        Microsoft::WRL::ComPtr<IDXGISwapChain> live = HoldCapturedChain(m_swapChain);
+        if (live)
             ModRegistry::Instance().RenderPresentLayers({sizeof(CrimsonPresentFrame), 1, m_swapChain, nullptr});
     }
     ReleaseGpuResourcesInternal(false);
@@ -405,11 +403,12 @@ bool PresentBackend::TryReleaseGpuResourcesWithoutWait() {
 
 // 释放全部 GPU 资源；waitForGpu=true 时先等待 D3D12 GPU 空闲（仅卸载阶段使用）
 // Release all GPU resources; when waitForGpu is true, wait for the D3D12 GPU to go idle first (unload phase only)
-void PresentBackend::ReleaseGpuResources(bool waitForGpu) {
+void GpuBackend::ReleaseGpuResources(bool waitForGpu) {
     ReleaseGpuResourcesInternal(waitForGpu);
 }
 
-void PresentBackend::ReleaseGpuResourcesInternal(bool waitForGpu) {
+void GpuBackend::ReleaseGpuResourcesInternal(bool waitForGpu) {
+    if (PendingUiList()) return;
     if (waitForGpu && !IsD3D12GpuIdle()) {
         WaitD3D12Idle();
         if (!IsD3D12GpuIdle()) return;
@@ -418,7 +417,6 @@ void PresentBackend::ReleaseGpuResourcesInternal(bool waitForGpu) {
     m_discardedRecording = false;
     m_nativeDraw12 = {};
     m_hdrDraw12 = {};
-    m_nativeDraw11 = {};
     m_nativeHudAttempted = false;
     m_boundChainIdentity = 0;
     m_boundColorSpace.store(-1, std::memory_order_release);
@@ -426,17 +424,15 @@ void PresentBackend::ReleaseGpuResourcesInternal(bool waitForGpu) {
     // The overlay batch retires together with the draw objects: stale instances must never be submitted after a
     // rebind, and the renderer facade is initialized again by the next record.
     m_overlaySurface.Detach();
-    m_preFgPresentUsed = false;
-    m_overlayBatchPending = false;
     m_overlayPipelineAttempted = false;
     // 副本纹理随绑定重建：尺寸或格式变了就不再有效。
     // The copy texture follows the binding: a size or format change makes it invalid.
     ReleaseGameFrameTexture();
-    m_gameFrameDemand = false;
 
     for (std::size_t i = 0; i < kFrameSlots; ++i) {
         SafeRelease(&m_cmdLists[i]);
         SafeRelease(&m_allocators[i]);
+        m_uiColors[i].Reset();
         m_slotFenceValues[i] = 0;
     }
     SafeRelease(&m_sceneTex);
@@ -455,28 +451,10 @@ void PresentBackend::ReleaseGpuResourcesInternal(bool waitForGpu) {
     SafeRelease(&m_d3d12Queue);
     SafeRelease(&m_d3d12Device);
 
-    SafeRelease(&m_d3d11SceneSrv);
-    SafeRelease(&m_d3d11SceneTex);
-    SafeRelease(&m_d3d11OverlaySrv);
-    SafeRelease(&m_d3d11OverlayRtv);
-    SafeRelease(&m_d3d11OverlayTex);
-    SafeRelease(&m_d3d11Sampler);
-    SafeRelease(&m_d3d11Raster);
-    SafeRelease(&m_d3d11Overwrite);
-    SafeRelease(&m_d3d11Cb);
-    SafeRelease(&m_d3d11Ps);
-    SafeRelease(&m_d3d11Vs);
-    SafeRelease(&m_d3d11PrivateState);
-    SafeRelease(&m_d3d11StateCtx);
-    SafeRelease(&m_d3d11DrawCtx);
-    SafeRelease(&m_d3d11GameFramePs);
-    SafeRelease(&m_d3d11Ctx);
-    SafeRelease(&m_d3d11Device);
-
     m_swapChain = nullptr;
+    m_displayFormat = DXGI_FORMAT_UNKNOWN;
     m_hwnd = nullptr;
     m_bound = false;
-    m_isD3D12 = false;
     m_width = 0;
     m_height = 0;
     m_bufferCount = 0;
@@ -487,7 +465,7 @@ void PresentBackend::ReleaseGpuResourcesInternal(bool waitForGpu) {
 
 // 彻底释放全部资源（GPU 资源 + 缓存的合成着色器字节码），供析构函数调用
 // Release everything (GPU resources and the cached composite shader blobs); called from the destructor
-void PresentBackend::ReleaseAll() {
+void GpuBackend::ReleaseAll() {
     ReleaseGpuResources(true);
     if (m_bound) return;
     std::lock_guard<std::mutex> lock(m_sharedInitMutex);
@@ -498,7 +476,7 @@ void PresentBackend::ReleaseAll() {
 
 // 编译并缓存 D3D12 全屏合成着色器字节码，避免每次绑定都在 Present 线程重复编译 HLSL
 // Compile and cache D3D12 fullscreen composite shader blobs so HLSL is never recompiled on the Present thread across rebinds
-bool PresentBackend::EnsureCompositeShaderBlobs(ID3DBlob** outVs, ID3DBlob** outPs) {
+bool GpuBackend::EnsureCompositeShaderBlobs(ID3DBlob** outVs, ID3DBlob** outPs) {
     if (!outVs || !outPs) return false;
     *outVs = nullptr;
     *outPs = nullptr;
@@ -533,7 +511,7 @@ bool PresentBackend::EnsureCompositeShaderBlobs(ID3DBlob** outVs, ID3DBlob** out
 // 编译并缓存游戏帧转换着色器字节码，与合成着色器一样跨绑定复用，避免在 Present 线程重复编译 HLSL
 // Compile and cache the game-frame conversion shader blob, reused across binds like the composite shader so
 // HLSL is never recompiled on the Present thread
-bool PresentBackend::EnsureGameFrameConvertPsBlob(ID3DBlob** outPs) {
+bool GpuBackend::EnsureGameFrameConvertPsBlob(ID3DBlob** outPs) {
     if (!outPs) return false;
     *outPs = nullptr;
     std::lock_guard<std::mutex> lock(m_sharedInitMutex);
@@ -558,19 +536,6 @@ bool PresentBackend::EnsureGameFrameConvertPsBlob(ID3DBlob** outPs) {
     return true;
 }
 
-// 预热合成着色器字节码（Direct2D/DirectWrite 工厂已随叠加层链移除）
-// Prewarm the composite shader blobs (the Direct2D/DirectWrite factories went away with the overlay chain)
-void PresentBackend::PrewarmSharedResources() {
-    ID3DBlob* vs = nullptr;
-    ID3DBlob* ps = nullptr;
-    (void)EnsureCompositeShaderBlobs(&vs, &ps);
-    SafeRelease(&vs);
-    SafeRelease(&ps);
-    ID3DBlob* convertPs = nullptr;
-    (void)EnsureGameFrameConvertPsBlob(&convertPs);
-    SafeRelease(&convertPs);
-}
-
 static DXGI_COLOR_SPACE_TYPE EffectiveColorSpace(DXGI_FORMAT fmt, DXGI_COLOR_SPACE_TYPE hintedColorSpace,
                                                  bool colorSpaceHintValid) {
     // 默认 SDR sRGB；优先采用钩子探测到的受支持颜色空间，其次按缓冲格式推断
@@ -591,7 +556,8 @@ static DXGI_COLOR_SPACE_TYPE EffectiveColorSpace(DXGI_FORMAT fmt, DXGI_COLOR_SPA
     return cs;
 }
 
-bool PresentBackend::RefreshBoundColorSpace(std::uintptr_t chainIdentity, DXGI_COLOR_SPACE_TYPE color, bool supported) {
+bool GpuBackend::RefreshBoundColorSpace(std::uintptr_t chainIdentity, DXGI_COLOR_SPACE_TYPE color, bool supported) {
+    if (m_displayFormat != DXGI_FORMAT_UNKNOWN && m_displayFormat != m_format) return false;
     if (!m_bound || !chainIdentity || chainIdentity != m_boundChainIdentity ||
         static_cast<int>(EffectiveColorSpace(m_format, color, supported)) == m_boundColorSpace.load())
         return false;
@@ -601,7 +567,7 @@ bool PresentBackend::RefreshBoundColorSpace(std::uintptr_t chainIdentity, DXGI_C
 
 // 根据缓冲格式与钩子传入的颜色空间提示，确定合成模式（0=SDR, 1=scRGB, 2=HDR10 PQ）
 // Decide the compositing mode (0=SDR, 1=scRGB, 2=HDR10 PQ) from the buffer format and the hook's color-space hint
-void PresentBackend::ConfigureColorSpace(DXGI_FORMAT fmt, HWND wnd,
+void GpuBackend::ConfigureColorSpace(DXGI_FORMAT fmt, HWND wnd,
                                          DXGI_COLOR_SPACE_TYPE hintedColorSpace, bool colorSpaceHintValid) {
     m_format = fmt;
     float colorMode = 0.0f;
@@ -625,10 +591,29 @@ void PresentBackend::ConfigureColorSpace(DXGI_FORMAT fmt, HWND wnd,
     m_sdrWhiteNits.store(whiteNits);
 }
 
+// 离屏 UI 的格式由实际附件决定。无类型纹理需要显式的渲染目标视图格式。
+// Offscreen UI uses the attachment format. Typeless textures need a typed render target view.
+DXGI_FORMAT GpuBackend::UiViewFormat(DXGI_FORMAT format) noexcept {
+    switch (format) {
+    case DXGI_FORMAT_B8G8R8A8_TYPELESS: return DXGI_FORMAT_B8G8R8A8_UNORM;
+    case DXGI_FORMAT_R8G8B8A8_TYPELESS: return DXGI_FORMAT_R8G8B8A8_UNORM;
+    case DXGI_FORMAT_R10G10B10A2_TYPELESS: return DXGI_FORMAT_R10G10B10A2_UNORM;
+    case DXGI_FORMAT_R16G16B16A16_TYPELESS: return DXGI_FORMAT_R16G16B16A16_FLOAT;
+    case DXGI_FORMAT_B8G8R8A8_UNORM:
+    case DXGI_FORMAT_R8G8B8A8_UNORM:
+    case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+    case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+    case DXGI_FORMAT_R10G10B10A2_UNORM:
+    case DXGI_FORMAT_R16G16B16A16_FLOAT: return format;
+    default: return DXGI_FORMAT_UNKNOWN;
+    }
+}
+
 // 绑定 D3D12 交换链：接管已验证的 DIRECT 队列引用，创建 RTV/SRV 堆、PSO、逐帧命令资源与 fence
 // Bind a D3D12 swap chain: take over the verified DIRECT queue reference and create the RTV/SRV heaps, PSOs, per-frame command resources and fence
-bool PresentBackend::BindD3D12(IDXGISwapChain* swapChain, ID3D12CommandQueue* directQueue,
-                               DXGI_COLOR_SPACE_TYPE hintedColorSpace, bool colorSpaceHintValid) {
+bool GpuBackend::BindD3D12(IDXGISwapChain* swapChain, ID3D12CommandQueue* directQueue,
+                               DXGI_COLOR_SPACE_TYPE hintedColorSpace, bool colorSpaceHintValid,
+                               ID3D12Resource* uiColor) {
     if (!swapChain || !directQueue) {
         // 调用方传入的队列引用在本函数失败时负责释放，避免泄漏
         // On failure this function releases the caller-provided queue reference to avoid a leak
@@ -651,10 +636,20 @@ bool PresentBackend::BindD3D12(IDXGISwapChain* swapChain, ID3D12CommandQueue* di
         return false;
     }
 
-    if (m_bound && m_isD3D12 && !IsGpuSubmitFailed() && m_d3d12Device && m_d3d12Queue &&
+    const auto displayFormat = desc.BufferDesc.Format;
+    if (uiColor) {
+        desc.BufferDesc.Format = UiViewFormat(uiColor->GetDesc().Format);
+        if (desc.BufferDesc.Format == DXGI_FORMAT_UNKNOWN) {
+            dev->Release();
+            directQueue->Release();
+            return false;
+        }
+        if (displayFormat != desc.BufferDesc.Format) colorSpaceHintValid = false;
+    }
+    if (m_bound && !IsGpuSubmitFailed() && m_d3d12Device && m_d3d12Queue &&
         SameCanonicalComIdentity(dev, m_d3d12Device) &&
         desc.BufferCount == m_bufferCount &&
-        desc.BufferDesc.Format == m_format) {
+        displayFormat == m_displayFormat && desc.BufferDesc.Format == m_format) {
         const HWND hwnd = GetSwapChainWindow(swapChain);
         const bool sameQueue = SameCanonicalComIdentity(directQueue, m_d3d12Queue);
         if (desc.BufferDesc.Width == m_width && desc.BufferDesc.Height == m_height && sameQueue) {
@@ -708,6 +703,7 @@ bool PresentBackend::BindD3D12(IDXGISwapChain* swapChain, ID3D12CommandQueue* di
     // 接管设备/队列/交换链引用（引用计数由本对象持有，释放时统一 SafeRelease）
     // Take over the device/queue/swap-chain references (refcounts held by this object, released via SafeRelease)
     m_d3d12Device = dev;
+    m_displayFormat = displayFormat;
     m_d3d12Queue = directQueue;
     m_swapChain = swapChain;
     // 只校验 IDXGISwapChain3 可用（每帧取当前 backbuffer 索引需要它），不保留引用
@@ -739,11 +735,12 @@ bool PresentBackend::BindD3D12(IDXGISwapChain* swapChain, ID3D12CommandQueue* di
     // 确认缓冲可作为 D3D12 资源取得，随即释放，不跨帧持有
     // Confirm the buffer is obtainable as a D3D12 resource, then release it right away; it is not held across frames
     ID3D12Resource* probeBuffer = nullptr;
-    if (FAILED(swapChain->GetBuffer(0, __uuidof(ID3D12Resource), reinterpret_cast<void**>(&probeBuffer))) || !probeBuffer) {
+    if (!uiColor && (FAILED(swapChain->GetBuffer(0, __uuidof(ID3D12Resource),
+        reinterpret_cast<void**>(&probeBuffer))) || !probeBuffer)) {
         ReleaseGpuResources(false);
         return false;
     }
-    probeBuffer->Release();
+    SafeRelease(&probeBuffer);
 
     // 2. HDR10 合成管线
     // 2. HDR10 composite pipeline
@@ -882,7 +879,6 @@ bool PresentBackend::BindD3D12(IDXGISwapChain* swapChain, ID3D12CommandQueue* di
     // A manual-reset event used with SetEventOnCompletion in WaitD3D12Idle
     m_fenceEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
 
-    m_isD3D12 = true;
     m_bound = true;
     m_boundChainIdentity = CanonicalComIdentityToken(m_swapChain);
     LogInfo("Present backend bound (D3D12): %ux%u buffers=%u format=%u hdr_mode=%.0f white=%.1f; bind_ms=%llu",
@@ -890,148 +886,6 @@ bool PresentBackend::BindD3D12(IDXGISwapChain* swapChain, ID3D12CommandQueue* di
             static_cast<unsigned long long>(GetTickCount64() - bindStartTick));
     return true;
 }
-
-// 绑定 D3D11 交换链：从交换链取设备与立即上下文，创建 RTV、着色器、纹理、混合/采样器等状态
-// Bind a D3D11 swap chain: take the device and immediate context from the swap chain, then create the RTV, shaders, textures, blend/sampler states
-bool PresentBackend::BindD3D11(IDXGISwapChain* swapChain,
-                               DXGI_COLOR_SPACE_TYPE hintedColorSpace, bool colorSpaceHintValid) {
-    if (!swapChain) return false;
-    ID3D11Device* dev = nullptr;
-    if (FAILED(swapChain->GetDevice(__uuidof(ID3D11Device), reinterpret_cast<void**>(&dev))) || !dev) return false;
-    DXGI_SWAP_CHAIN_DESC desc{};
-    if (FAILED(swapChain->GetDesc(&desc)) || desc.BufferDesc.Width == 0 || desc.BufferDesc.Height == 0) {
-        dev->Release();
-        return false;
-    }
-
-    if (!TryReleaseGpuResourcesWithoutWait()) {
-        dev->Release();
-        return false;
-    }
-    // 后端只保留一套设备：GPU 资源已在上一步按当前交换链释放，这里直接接管新的 D3D11 设备
-    // The backend keeps one device at a time: the previous GPU resources were released above for this swap chain, so the new D3D11 device is taken over directly
-    m_d3d11Device = dev;
-    m_d3d11Device->GetImmediateContext(&m_d3d11Ctx);
-    if (FAILED(m_d3d11Device->CreateDeferredContext(0, &m_d3d11DrawCtx))) {
-        ID3D11Device1* device1 = nullptr;
-        const auto level = m_d3d11Device->GetFeatureLevel();
-        HRESULT stateHr = m_d3d11Device->QueryInterface(IID_PPV_ARGS(&device1));
-        if (SUCCEEDED(stateHr)) stateHr = m_d3d11Ctx->QueryInterface(IID_PPV_ARGS(&m_d3d11StateCtx));
-        if (SUCCEEDED(stateHr)) {
-            const UINT flags = (m_d3d11Device->GetCreationFlags() & D3D11_CREATE_DEVICE_SINGLETHREADED)
-                ? D3D11_1_CREATE_DEVICE_CONTEXT_STATE_SINGLETHREADED : 0;
-            stateHr = device1->CreateDeviceContextState(flags, &level, 1, D3D11_SDK_VERSION,
-                __uuidof(ID3D11Device), nullptr, &m_d3d11PrivateState);
-        }
-        SafeRelease(&device1);
-        if (FAILED(stateHr)) { ReleaseGpuResources(false); return false; }
-        m_d3d11DrawCtx = m_d3d11Ctx;
-        m_d3d11DrawCtx->AddRef();
-    }
-    m_swapChain = swapChain;
-    m_hwnd = GetSwapChainWindow(swapChain);
-    m_width = desc.BufferDesc.Width;
-    m_height = desc.BufferDesc.Height;
-    m_bufferCount = desc.BufferCount;
-    ConfigureColorSpace(desc.BufferDesc.Format, m_hwnd, hintedColorSpace, colorSpaceHintValid);
-
-    ID3D11Texture2D* bb = nullptr;
-    if (FAILED(swapChain->GetBuffer(0, __uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&bb))) || !bb) {
-        ReleaseGpuResources(false);
-        return false;
-    }
-    // 仅校验能创建 RTV；RTV 与缓冲引用在每帧提交时重新获取并释放
-    // Only verify an RTV can be created; the RTV and buffer reference are re-acquired and released on every submit
-    ID3D11RenderTargetView* probeRtv = nullptr;
-    const HRESULT rtvHr = m_d3d11Device->CreateRenderTargetView(bb, nullptr, &probeRtv);
-    SafeRelease(&probeRtv);
-    bb->Release();
-    if (FAILED(rtvHr)) { ReleaseGpuResources(false); return false; }
-
-    ID3DBlob* vs = nullptr;
-    ID3DBlob* ps = nullptr;
-    ID3DBlob* err = nullptr;
-    HRESULT hr = D3DCompile(kCompositeShaderSource, sizeof(kCompositeShaderSource), "CMMPresent11", nullptr, nullptr,
-                            "VS", "vs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &vs, &err);
-    SafeRelease(&err);
-    if (SUCCEEDED(hr)) {
-        hr = D3DCompile(kCompositeShaderSource, sizeof(kCompositeShaderSource), "CMMPresent11", nullptr, nullptr,
-                        "PS", "ps_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &ps, &err);
-    }
-    SafeRelease(&err);
-    if (SUCCEEDED(hr)) hr = m_d3d11Device->CreateVertexShader(vs->GetBufferPointer(), vs->GetBufferSize(), nullptr, &m_d3d11Vs);
-    if (SUCCEEDED(hr)) hr = m_d3d11Device->CreatePixelShader(ps->GetBufferPointer(), ps->GetBufferSize(), nullptr, &m_d3d11Ps);
-    SafeRelease(&vs);
-    SafeRelease(&ps);
-
-    // 常量缓冲固定 16 字节，对应着色器 b0 的 4 个 float（mode/white/studio/pad）
-    // The constant buffer is a fixed 16 bytes, matching the shader's b0 with 4 floats (mode/white/studio/pad)
-    D3D11_BUFFER_DESC cbDesc{ 16, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0 };
-    if (SUCCEEDED(hr)) hr = m_d3d11Device->CreateBuffer(&cbDesc, nullptr, &m_d3d11Cb);
-
-    // HDR10 合成前先把原生界面画到预乘的 BGRA 纹理。
-    // Draw the native UI into a premultiplied BGRA texture before HDR10 composition.
-    D3D11_TEXTURE2D_DESC td{};
-    td.Width = m_width; td.Height = m_height; td.MipLevels = 1; td.ArraySize = 1;
-    td.Format = DXGI_FORMAT_B8G8R8A8_UNORM; td.SampleDesc.Count = 1;
-    td.Usage = D3D11_USAGE_DEFAULT; td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
-    if (SUCCEEDED(hr)) hr = m_d3d11Device->CreateTexture2D(&td, nullptr, &m_d3d11OverlayTex);
-    if (SUCCEEDED(hr)) hr = m_d3d11Device->CreateRenderTargetView(m_d3d11OverlayTex, nullptr, &m_d3d11OverlayRtv);
-    if (SUCCEEDED(hr)) hr = m_d3d11Device->CreateShaderResourceView(m_d3d11OverlayTex, nullptr, &m_d3d11OverlaySrv);
-
-    // 场景纹理：与后台缓冲同格式，HDR PQ 路径下用于暂存原场景
-    // Scene texture: same format as the back buffer, holds the original frame in the HDR PQ path
-    D3D11_TEXTURE2D_DESC sd = td;
-    sd.Format = m_format; sd.Usage = D3D11_USAGE_DEFAULT; sd.CPUAccessFlags = 0;
-    if (SUCCEEDED(hr)) hr = m_d3d11Device->CreateTexture2D(&sd, nullptr, &m_d3d11SceneTex);
-    if (SUCCEEDED(hr)) hr = m_d3d11Device->CreateShaderResourceView(m_d3d11SceneTex, nullptr, &m_d3d11SceneSrv);
-
-    D3D11_BLEND_DESC bd{};
-    bd.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
-    if (SUCCEEDED(hr)) hr = m_d3d11Device->CreateBlendState(&bd, &m_d3d11Overwrite);
-
-    D3D11_RASTERIZER_DESC rd{};
-    rd.FillMode = D3D11_FILL_SOLID; rd.CullMode = D3D11_CULL_NONE; rd.DepthClipEnable = TRUE;
-    if (SUCCEEDED(hr)) hr = m_d3d11Device->CreateRasterizerState(&rd, &m_d3d11Raster);
-
-    D3D11_SAMPLER_DESC samp{};
-    samp.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
-    samp.AddressU = samp.AddressV = samp.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
-    if (SUCCEEDED(hr)) hr = m_d3d11Device->CreateSamplerState(&samp, &m_d3d11Sampler);
-
-    if (FAILED(hr)) { ReleaseGpuResources(false); return false; }
-
-    // 游戏帧转换 PS（可选）：与 D3D12 转换 PSO 同一份 HLSL，复用 m_d3d11Vs 的全屏三角形。编译或创建失败
-    // 不阻断绑定，有底图需求时 EnsureGameFrameTexture 按既有降级口径返回 false。
-    // Game-frame conversion PS (optional): same HLSL as the D3D12 conversion PSO, reusing m_d3d11Vs's
-    // fullscreen triangle. A compile/create failure does not block the bind; with a backdrop demand
-    // EnsureGameFrameTexture returns false under the existing degrade rule.
-    if (m_format != DXGI_FORMAT_B8G8R8A8_UNORM) {
-        ID3DBlob* convertPs = nullptr;
-        ID3DBlob* convertErr = nullptr;
-        const HRESULT convertHr = D3DCompile(kGameFrameConvertShaderSource, sizeof(kGameFrameConvertShaderSource),
-                                             "CMMGameFrameConvert11", nullptr, nullptr, "PS", "ps_5_0",
-                                             D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &convertPs, &convertErr);
-        if (FAILED(convertHr) && convertErr) {
-            LogError("Game frame conversion shader failed to compile: %s",
-                     static_cast<const char*>(convertErr->GetBufferPointer()));
-        }
-        SafeRelease(&convertErr);
-        if (SUCCEEDED(convertHr) && convertPs &&
-            FAILED(m_d3d11Device->CreatePixelShader(convertPs->GetBufferPointer(), convertPs->GetBufferSize(),
-                                                    nullptr, &m_d3d11GameFramePs))) {
-            LogWarn("Game frame HDR PQ conversion shader unavailable; backdrop will degrade");
-        }
-        SafeRelease(&convertPs);
-    }
-
-    m_isD3D12 = false;
-    m_bound = true;
-    m_boundChainIdentity = CanonicalComIdentityToken(m_swapChain);
-    LogInfo("Present backend bound (D3D11): %ux%u format=%u", m_width, m_height, static_cast<unsigned>(m_format));
-    return true;
-}
-
 
 // 按当前帧尺寸与记录器图层目标的格式口径创建宿主自有的游戏画面副本；只有层声明需求后才会走到这里，绝不回读 CPU
 // Create the host-owned game-frame copy at the current frame size, following the recorder's layer-target format
@@ -1041,12 +895,11 @@ bool PresentBackend::BindD3D11(IDXGISwapChain* swapChain,
 // The format rule matches the layer targets of EnsureDraw12/Record: under HDR PQ the layer target is BGRA8, so
 // the copy is BGRA8 too and the capture fills it through a conversion pass when the back-buffer format differs
 // (e.g. R10G10B10A2); other modes keep the back-buffer format and do a plain same-format full-frame copy.
-bool PresentBackend::EnsureGameFrameTexture() {
+bool GpuBackend::EnsureGameFrameTexture() {
     if (m_width == 0 || m_height == 0) return false;
     const bool hdrPq = GetColorMode() == 2;
     const DXGI_FORMAT copyFormat = hdrPq ? DXGI_FORMAT_B8G8R8A8_UNORM : m_format;
     const bool needConvert = copyFormat != m_format;
-    if (m_isD3D12) {
         if (!m_d3d12Device) return false;
         if (needConvert && (!m_psoGameFrameConvert || !m_rtvHeap || !m_rootSig || !m_srvHeap)) {
             LogWarn("Game frame copy unavailable: HDR PQ conversion pipeline not ready (%ux%u format=%u)",
@@ -1109,66 +962,12 @@ bool PresentBackend::EnsureGameFrameTexture() {
         m_gameFrameSource.height = m_height;
         m_gameFrameSource.format = copyFormat;
         return true;
-    }
-
-    if (!m_d3d11Device) return false;
-    if (needConvert && !m_d3d11GameFramePs) {
-        LogWarn("Game frame copy unavailable: HDR PQ conversion shader not ready (%ux%u format=%u)",
-                m_width, m_height, static_cast<unsigned>(m_format));
-        return false;
-    }
-    if (m_gameFrameTexture11 && m_gameFrameSource.width == m_width && m_gameFrameSource.height == m_height &&
-        m_gameFrameSource.format == copyFormat)
-        return true;
-    ReleaseGameFrameTexture();
-    D3D11_TEXTURE2D_DESC desc{};
-    desc.Width = m_width;
-    desc.Height = m_height;
-    desc.MipLevels = 1;
-    desc.ArraySize = 1;
-    // 格式口径同 D3D12 一侧（见函数头注释）；需要转换采集时额外带渲染目标绑定并创建 RTV。
-    // Same format rule as on D3D12 (see the header comment); a conversion capture additionally needs the
-    // render-target bind flag and an RTV.
-    desc.Format = copyFormat;
-    desc.SampleDesc.Count = 1;
-    desc.Usage = D3D11_USAGE_DEFAULT;
-    desc.BindFlags = D3D11_BIND_SHADER_RESOURCE | (needConvert ? D3D11_BIND_RENDER_TARGET : 0);
-    if (FAILED(m_d3d11Device->CreateTexture2D(&desc, nullptr, &m_gameFrameTexture11)) || !m_gameFrameTexture11) {
-        LogWarn("Game frame copy unavailable: CreateTexture2D failed (%ux%u format=%u)",
-                m_width, m_height, static_cast<unsigned>(copyFormat));
-        return false;
-    }
-    if (FAILED(m_d3d11Device->CreateShaderResourceView(m_gameFrameTexture11, nullptr, &m_gameFrameSource.d3d11)) ||
-        !m_gameFrameSource.d3d11) {
-        LogWarn("Game frame copy unavailable: CreateShaderResourceView failed (%ux%u)", m_width, m_height);
-        SafeRelease(&m_gameFrameTexture11);
-        m_gameFrameSource.d3d11 = nullptr;
-        return false;
-    }
-    if (needConvert) {
-        if (FAILED(m_d3d11Device->CreateRenderTargetView(m_gameFrameTexture11, nullptr, &m_gameFrameRtv11)) ||
-            !m_gameFrameRtv11) {
-            LogWarn("Game frame copy unavailable: CreateRenderTargetView failed (%ux%u)", m_width, m_height);
-            SafeRelease(&m_gameFrameRtv11);
-            SafeRelease(&m_gameFrameSource.d3d11);
-            SafeRelease(&m_gameFrameTexture11);
-            return false;
-        }
-    }
-    m_gameFrameSource.width = m_width;
-    m_gameFrameSource.height = m_height;
-    m_gameFrameSource.format = copyFormat;
-    return true;
 }
 
 // 释放游戏画面副本的纹理、视图与句柄；本帧也不再拷贝
 // Release the game-frame copy texture, its view and the handles; this frame stops copying as well
-void PresentBackend::ReleaseGameFrameTexture() {
-    SafeRelease(&m_gameFrameSource.d3d11);
-    SafeRelease(&m_gameFrameRtv11);
-    SafeRelease(&m_gameFrameTexture11);
+void GpuBackend::ReleaseGameFrameTexture() {
     SafeRelease(&m_gameFrameSource.d3d12);
-    SafeRelease(&m_brightnessStaging11);
     SafeRelease(&m_brightnessReadback12);
     // 亮度复制的独立命令对象与布局状态随副本一起释放；调用路径已保证 GPU 空闲（含独立围栏）
     // The dedicated brightness command objects and layout state are released together with the copy; call paths have already
@@ -1176,6 +975,7 @@ void PresentBackend::ReleaseGameFrameTexture() {
     SafeRelease(&m_brightnessCmdList12);
     SafeRelease(&m_brightnessAllocator12);
     SafeRelease(&m_brightnessFence12);
+    SafeRelease(&m_brightnessSignalQueue12);
     m_brightnessCopyPending12 = false;
     m_brightnessFenceValue12 = 0;
     m_brightnessRowPitch12 = 0;
@@ -1191,12 +991,11 @@ void PresentBackend::ReleaseGameFrameTexture() {
 // 亮度采样节流：约每 15 帧且在游戏帧副本可用时才执行一次 GPU 读回。
 // Brightness sampling throttle: performs a GPU readback roughly every 15 frames, only when the game-frame
 // copy is available.
-void PresentBackend::PollGameFrameBrightness() noexcept {
+void GpuBackend::PollGameFrameBrightness() noexcept {
     if (!m_copyGameFrame || !m_gameFrameSource.Ready()) return;
     if (++m_brightnessPollCounter < 15u) return;
     m_brightnessPollCounter = 0;
-    if (m_isD3D12) PollBrightnessD3D12();
-    else           PollBrightnessD3D11();
+    PollBrightnessD3D12();
 }
 
 // 亮度采样支持的像素格式→每像素字节数；不支持的格式返回 0（本次采样跳过，保留上一有效亮度）。
@@ -1235,73 +1034,17 @@ static float HalfToFloat(std::uint16_t half) noexcept {
     return sign ? -value : value;
 }
 
-// D3D11 亮度采样：整帧拷入暂存纹理，Map 后稀疏采样计算 Rec.709 平均亮度。
-// Uses DO_NOT_WAIT so a busy GPU never stalls the render thread; the sample is skipped on contention.
-void PresentBackend::PollBrightnessD3D11() noexcept {
-    if (!m_gameFrameTexture11 || !m_d3d11Ctx || !m_d3d11Device) return;
-
-    D3D11_TEXTURE2D_DESC desc{};
-    m_gameFrameTexture11->GetDesc(&desc);
-    if (desc.Width == 0 || desc.Height == 0) return;
-    // 按格式取每像素字节数：FP16/scRGB 是 8 字节每像素，按 4 字节解析会读错亮度
-    // Bytes per pixel follow the format: FP16/scRGB is 8 bytes per pixel, and parsing it as 4 would read wrong luminance
-    const UINT bytesPerPixel = BrightnessBytesPerPixel(desc.Format);
-    if (bytesPerPixel == 0) return;
-
-    if (!m_brightnessStaging11) {
-        D3D11_TEXTURE2D_DESC stagingDesc = desc;
-        stagingDesc.BindFlags = 0;
-        stagingDesc.MiscFlags = 0;
-        stagingDesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-        stagingDesc.Usage = D3D11_USAGE_STAGING;
-        if (FAILED(m_d3d11Device->CreateTexture2D(&stagingDesc, nullptr, &m_brightnessStaging11)) ||
-            !m_brightnessStaging11) {
-            return;
-        }
-    }
-
-    m_d3d11Ctx->CopyResource(m_brightnessStaging11, m_gameFrameTexture11);
-
-    D3D11_MAPPED_SUBRESOURCE mapped{};
-    if (FAILED(m_d3d11Ctx->Map(m_brightnessStaging11, 0, D3D11_MAP_READ,
-                               D3D11_MAP_FLAG_DO_NOT_WAIT, &mapped)) || !mapped.pData) {
-        return; // GPU 还在忙，本次跳过，下个采样周期重试。
-    }
-
-    // 稀疏采样：目标约 32x32 个采样点，按步长跳过其余像素。
-    const std::uint32_t stepX = std::max(1u, desc.Width / 32u);
-    const std::uint32_t stepY = std::max(1u, desc.Height / 32u);
-    const bool bgra = (desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM ||
-                       desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB);
-    const bool fp16 = (desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT);
-    double totalLum = 0.0;
-    std::uint32_t samples = 0;
-    for (std::uint32_t y = 0; y < desc.Height; y += stepY) {
-        const auto* row = static_cast<const std::uint8_t*>(mapped.pData) + y * mapped.RowPitch;
-        for (std::uint32_t x = 0; x < desc.Width; x += stepX) {
-            const std::uint8_t* px = row + x * bytesPerPixel;
-            float r, g, b;
-            if (fp16) {
-                r = HalfToFloat(static_cast<std::uint16_t>(px[0] | (px[1] << 8)));
-                g = HalfToFloat(static_cast<std::uint16_t>(px[2] | (px[3] << 8)));
-                b = HalfToFloat(static_cast<std::uint16_t>(px[4] | (px[5] << 8)));
-            } else if (bgra) { b = px[0] / 255.0f; g = px[1] / 255.0f; r = px[2] / 255.0f; }
-            else       { r = px[0] / 255.0f; g = px[1] / 255.0f; b = px[2] / 255.0f; }
-            totalLum += 0.2126 * r + 0.7152 * g + 0.0722 * b;
-            ++samples;
-        }
-    }
-    m_d3d11Ctx->Unmap(m_brightnessStaging11, 0);
-
-    if (samples > 0) {
-        m_cachedBrightness.store(static_cast<float>(totalLum / samples), std::memory_order_release);
-    }
+void GpuBackend::RetryBrightnessSignal() noexcept {
+    if (!m_brightnessSignalQueue12) return;
+    if (m_brightnessFence12->GetCompletedValue() >= m_brightnessFenceValue12 ||
+        SUCCEEDED(m_brightnessSignalQueue12->Signal(m_brightnessFence12, m_brightnessFenceValue12)))
+        SafeRelease(&m_brightnessSignalQueue12);
 }
 
-// D3D12 亮度采样：分两阶段避免阻塞渲染线程。
-// 阶段 A（上一个采样周期发出的拷贝已完成）：检查围栏，完成则 Map 读回并计算亮度。
-// 阶段 B：把当前游戏帧副本拷入读回缓冲并_signal_围栏，供下一个采样周期读取。
-void PresentBackend::PollBrightnessD3D12() noexcept {
+// 先读回已完成的采样，再提交下一次复制，不阻塞渲染线程。
+// Read the last completed sample before submitting another copy without blocking rendering.
+void GpuBackend::PollBrightnessD3D12() noexcept {
+    RetryBrightnessSignal();
     if (!m_d3d12Device) return;
 
     // 阶段 A：上一次拷贝是否已完成（独立围栏，不占用帧槽的共享围栏）。
@@ -1459,23 +1202,27 @@ void PresentBackend::PollBrightnessD3D12() noexcept {
     toRead.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
     toRead.Transition.StateAfter = m_gameFrameSource.d3d12State;
     list->ResourceBarrier(1, &toRead);
-    list->Close();
+    if (FAILED(list->Close())) {
+        SafeRelease(&m_brightnessCmdList12);
+        return;
+    }
     ID3D12CommandList* lists[] = { list };
     queue->ExecuteCommandLists(1, lists);
 
-    // 信号独立围栏；即使 Signal 失败也标记为在途——围栏值永远不会到达。
-    // Signal the dedicated fence; even when Signal fails the copy is marked in flight — the fence value never arrives.
-    // 后续采样自动停止，而不是冒险重置仍在执行的分配器。
-    // Later sampling stops by itself instead of risking a reset of a still-executing allocator.
+    // 信号失败时只在原队列补发围栏，禁止重复提交复制或提前重置分配器。
+    // Retry only the fence on the original queue. Never resubmit the copy or reset the allocator early.
     m_brightnessFenceValue12 += 1;
-    (void)queue->Signal(m_brightnessFence12, m_brightnessFenceValue12);
+    if (FAILED(queue->Signal(m_brightnessFence12, m_brightnessFenceValue12))) {
+        queue->AddRef();
+        m_brightnessSignalQueue12 = queue;
+    }
     m_brightnessCopyPending12 = true;
 }
 
 // 色彩空间可在不重建交换链时切换。按需保留两种目标格式的管线和图层，直到绑定释放。
 // A color-space switch can keep the same swap chain. Keep each format's pipelines and layer targets
 // alive until the binding retires, even when an earlier frame is still in flight.
-rendering::GpuDraw12* PresentBackend::EnsureDraw12(bool hdrPq) {
+rendering::GpuDraw12* GpuBackend::EnsureDraw12(bool hdrPq) {
     auto& draw = hdrPq ? m_hdrDraw12 : m_nativeDraw12;
     const auto format = hdrPq ? DXGI_FORMAT_B8G8R8A8_UNORM : m_format;
     if (!draw.Ready() && !draw.Initialize(m_d3d12Device, format, kFrameSlots)) return nullptr;
@@ -1484,8 +1231,8 @@ rendering::GpuDraw12* PresentBackend::EnsureDraw12(bool hdrPq) {
 
 // 共享资源只在前一队列完成后换手，绝不向游戏队列插入跨队列等待。
 // Transfer shared resources only after the previous queue completes. Never enqueue a cross-queue wait.
-std::size_t PresentBackend::AvailableSlot(ID3D12CommandQueue* queue, bool& queueChanged) noexcept {
-    if (!queue || !m_fence || m_completionSignalPending) return kFrameSlots;
+std::size_t GpuBackend::AvailableSlot(ID3D12CommandQueue* queue, bool& queueChanged) noexcept {
+    if (!queue || !m_fence || m_completionSignalPending || PendingUiList()) return kFrameSlots;
     const UINT64 completed = m_fence->GetCompletedValue();
     if (completed == UINT64_MAX) {
         m_gpuSubmitFailed.store(true, std::memory_order_release);
@@ -1505,10 +1252,39 @@ std::size_t PresentBackend::AvailableSlot(ID3D12CommandQueue* queue, bool& queue
     return kFrameSlots;
 }
 
-bool PresentBackend::SubmitD3D12(const PresentTarget& present,
-                                 const rendering::GpuDrawBatch& nativeBatch, bool clearTarget,
-                                 PresentBackend* preFgRecording) {
-    const bool isPreFg = preFgRecording != nullptr;
+// 只有原始 ExecuteCommandLists 返回后才在实际队列上标记完成。重置或关闭失败意味着录制已取消。
+// Signal on the actual queue only after the original ExecuteCommandLists. Reset or failed Close cancels recording.
+bool GpuBackend::FinishUiList(ID3D12CommandList* list, ID3D12CommandQueue* queue) noexcept {
+    if (!list || PendingUiList() != list) return false;
+    const auto slot = m_inlineSlot;
+    m_inlineList.store(nullptr, std::memory_order_release);
+    if (!queue) {
+        m_discardedRecording = true;
+        m_uiColors[slot].Reset();
+        return false;
+    }
+    if (queue != m_lastSubmitQueue) {
+        queue->AddRef();
+        SafeRelease(&m_lastSubmitQueue);
+        m_lastSubmitQueue = queue;
+    }
+    const auto value = ++m_nextFenceValue;
+    m_slotFenceValues[slot] = value;
+    m_nextSlot = (slot + 1) % kFrameSlots;
+    m_completionSignalPending = FAILED(queue->Signal(m_fence, value));
+    if (m_completionSignalPending || FAILED(m_d3d12Device->GetDeviceRemovedReason())) {
+        m_gpuSubmitFailed.store(true, std::memory_order_release);
+        LogError("native_ui_fence_failed=1");
+        return false;
+    }
+    ++m_audit.frames;
+    if (m_inlineDrawn) ++m_audit.drawnFrames; else ++m_audit.emptyFrames;
+    PollGameFrameBrightness();
+    return m_inlineDrawn;
+}
+
+bool GpuBackend::SubmitD3D12(const PresentTarget& present,
+                                 const rendering::GpuDrawBatch& nativeBatch, bool clearTarget) {
     auto* swapChain = present.chain;
     auto* activeQueue = present.queue.Get();
     if (!m_d3d12Device || !activeQueue || !m_fence) return false;
@@ -1530,7 +1306,7 @@ bool PresentBackend::SubmitD3D12(const PresentTarget& present,
 
     // 无绘制实例、无需清屏且未请求游戏帧拷贝时，直接跳过 GPU 提交（避免 HDR PQ 下对代理交换链后台缓冲做无意义的拷贝与回写）
     // Skip GPU submission when there are no draw instances, no clear request, and no game-frame copy demand (avoids pointless HDR PQ back-buffer copy/composite on proxy swap chains)
-    if (!isPreFg && !clearTarget && nativeBatch.Instances().empty() &&
+    if (!clearTarget && nativeBatch.Instances().empty() &&
         !m_copyGameFrame && !nativeBatch.GameFrameRequested()) {
         ++m_audit.frames;
         ++m_audit.emptyFrames;
@@ -1558,21 +1334,24 @@ bool PresentBackend::SubmitD3D12(const PresentTarget& present,
     // RTV 堆按上限预留，索引上限用堆容量而不是本链缓冲数
     // The RTV heap is sized to the cap, so the index bound follows the heap capacity rather than this chain's buffer count
     if (bbIndex >= kMaxBackBuffers) return false;
-    // 本帧取当前后台缓冲，离开函数即释放：GPU 使用期间由交换链自身保活，我们的引用不得跨帧
-    // Fetch the current back buffer for this frame and release it on return: the swap chain keeps it alive while the GPU uses it; our reference must not outlive the frame
+    // 常规路径只在本次调用中持有后台缓冲。引擎附件由命令槽保留到 GPU 完成。
+    // Hold a standard back buffer for this call only. Keep engine attachments alive in their slot until GPU completion.
     struct BackBufferRef {
         ID3D12Resource* p = nullptr;
         ~BackBufferRef() { if (p) p->Release(); }
     } bbRef;
-    if (FAILED(swapChain->GetBuffer(bbIndex, __uuidof(ID3D12Resource), reinterpret_cast<void**>(&bbRef.p))) || !bbRef.p)
+    if (!present.uiColor && (FAILED(swapChain->GetBuffer(bbIndex, __uuidof(ID3D12Resource),
+        reinterpret_cast<void**>(&bbRef.p))) || !bbRef.p))
         return false;
 
     if (!present.Current("record")) return false;
     auto* draw = EnsureDraw12(hdrPq);
     if (!draw) return false;
     auto* alloc = m_allocators[slot];
-    auto* list = m_cmdLists[slot];
-    if (FAILED(alloc->Reset()) || FAILED(list->Reset(alloc, nullptr))) return false;
+    auto* list = present.uiList ? present.uiList : m_cmdLists[slot];
+    if (present.uiList) {
+        if (!present.uiColor || clearTarget) return false;
+    } else if (FAILED(alloc->Reset()) || FAILED(list->Reset(alloc, nullptr))) return false;
 
     // 资源状态屏障辅助 lambda：状态相同则跳过，避免冗余屏障
     // Resource-state barrier helper lambda: skips no-op transitions to avoid redundant barriers
@@ -1584,7 +1363,8 @@ bool PresentBackend::SubmitD3D12(const PresentTarget& present,
         list->ResourceBarrier(1, &b);
     };
 
-    auto* bb = bbRef.p;
+    auto* bb = present.uiColor ? present.uiColor : bbRef.p;
+    const auto initial = present.uiColor ? present.uiState : D3D12_RESOURCE_STATE_PRESENT;
     // 以命令槽 slot 作为 RTV 描述符下标（而非后台缓冲序号 bbIndex）：两条交换链并行交错提交时，
     // slot 受 m_slotFenceValues[slot] 严格保护，绝不会覆盖在途命令列表引用的 RTV 描述符。
     // Index the RTV heap by command slot instead of back-buffer index: when two swap chains submit
@@ -1592,7 +1372,10 @@ bool PresentBackend::SubmitD3D12(const PresentTarget& present,
     // list's RTV descriptor can never be overwritten.
     auto rtv = m_rtvHeap->GetCPUDescriptorHandleForHeapStart();
     rtv.ptr += static_cast<SIZE_T>(slot) * m_rtvStride;
-    m_d3d12Device->CreateRenderTargetView(bb, nullptr, rtv);
+    D3D12_RENDER_TARGET_VIEW_DESC view{};
+    view.Format = m_format;
+    view.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
+    m_d3d12Device->CreateRenderTargetView(bb, present.uiColor ? &view : nullptr, rtv);
 
     // 游戏画面副本和 PQ 合成都要在界面绘制之前读取原始后台缓冲。
     // Capture the original back buffer before drawing any UI, including on prepared frames.
@@ -1624,9 +1407,7 @@ bool PresentBackend::SubmitD3D12(const PresentTarget& present,
     // frame's demand cache is set), every submit copies, and the blur runs directly every frame. The only
     // retained protection is the fail-safe below — reuse the last valid copy when acquisition fails; see the
     // view handover.
-    const bool wantsGameFrameCopy = isPreFg
-        ? nativeBatch.GameFrameRequested()
-        : (m_copyGameFrame || nativeBatch.GameFrameRequested());
+    const bool wantsGameFrameCopy = m_copyGameFrame || nativeBatch.GameFrameRequested();
     const bool capture = wantsGameFrameCopy && EnsureGameFrameTexture() && m_gameFrameSource.d3d12 &&
         m_gameFrameSource.format == wantedCopyFormat;
     // 副本格式与后台缓冲不同（HDR PQ + R10G10B10A2）时不能 CopyResource，采集改用转换 pass。
@@ -1634,7 +1415,7 @@ bool PresentBackend::SubmitD3D12(const PresentTarget& present,
     // the capture goes through the conversion pass instead.
     const bool convertCapture = capture && wantedCopyFormat != m_format;
     if (capture || hdrPq) {
-        barrier(bb, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        barrier(bb, initial, D3D12_RESOURCE_STATE_COPY_SOURCE);
         if (hdrPq) {
             // 场景拷贝提前到游戏帧处理之前：转换 pass 与最终合成都从场景纹理采样。
             // The scene copy moves ahead of the game-frame handling: both the conversion pass and the final
@@ -1693,7 +1474,7 @@ bool PresentBackend::SubmitD3D12(const PresentTarget& present,
         }
         barrier(bb, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
     } else {
-        barrier(bb, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET);
+        barrier(bb, initial, D3D12_RESOURCE_STATE_RENDER_TARGET);
     }
 
     auto target = rtv;
@@ -1727,13 +1508,17 @@ bool PresentBackend::SubmitD3D12(const PresentTarget& present,
         gameFrame.width = m_gameFrameSource.width;
         gameFrame.height = m_gameFrameSource.height;
     }
-    if (!draw->Record(list, static_cast<unsigned>(slot), target, m_width, m_height, nativeBatch, white,
-                      gameFrame)) {
-        list->Close();
+    const bool recorded = draw->Record(list, static_cast<unsigned>(slot), target, m_width, m_height,
+                                       nativeBatch, white, gameFrame);
+    if (!recorded) {
         m_discardedRecording = true;
-        return false;
+        if (!present.uiList) {
+            list->Close();
+            return false;
+        }
+        if (hdrPq) barrier(m_overlayTex, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
     }
-    if (hdrPq) {
+    if (hdrPq && recorded) {
         barrier(m_overlayTex, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
         const D3D12_VIEWPORT vp{ 0.0f, 0.0f, static_cast<float>(m_width), static_cast<float>(m_height), 0.0f, 1.0f };
         const D3D12_RECT scissor{ 0, 0, static_cast<LONG>(m_width), static_cast<LONG>(m_height) };
@@ -1759,31 +1544,31 @@ bool PresentBackend::SubmitD3D12(const PresentTarget& present,
         // Fullscreen triangle without a vertex buffer (the 3 vertices are generated from SV_VertexID in the VS)
         list->DrawInstanced(3, 1, 0, 0);
     }
-    barrier(bb, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT);
+    barrier(bb, D3D12_RESOURCE_STATE_RENDER_TARGET, initial);
+    // 此处已经是游戏列表末尾。只恢复资源状态，原始 Close 和提交都归游戏所有。
+    // At the end of the game list restore resource states only. The game owns Close and execution.
+    if (present.uiList) {
+        m_uiColors[slot] = present.uiColor;
+        m_inlineSlot = slot;
+        m_inlineDrawn = recorded && hasInstances;
+        m_inlineList.store(list, std::memory_order_release);
+        return recorded;
+    }
     if (FAILED(list->Close())) {
         m_gpuSubmitFailed.store(true, std::memory_order_release);
         return false;
     }
 
-    // 回调可引起新的呈现。执行过回调的批次不能在另一条链上重放。
-    // A callback can advance presentation. Never replay it on the other chain.
-    if (isPreFg) {
-        if (!present.Current("pre_callback")) {
-            m_discardedRecording = true;
-            return false;
-        }
-        if (ModRegistry::Instance().HasPresentLayers()) {
-            preFgRecording->m_overlayBatchPending = false;
-            DispatchPreFgPresent(swapChain, activeQueue);
-        }
-    }
     ID3D12CommandList* lists[] = { list };
     if (!present.Current("execute")) {
         m_discardedRecording = true;
         return false;
     }
+    // 只在槽位围栏已完成后替换引用，禁止跨调整尺寸持有旧附件。
+    // Replace the reference only after the slot fence completes. Release old attachments before resize.
+    m_uiColors[slot] = present.uiColor;
     activeQueue->ExecuteCommandLists(1, lists);
-    if (!isPreFg) {
+    {
         ++m_audit.frames;
         if (hasInstances) ++m_audit.drawnFrames; else ++m_audit.emptyFrames;
         if (clearTarget && !hasInstances) ++m_audit.clearedWithoutInstances;
@@ -1817,457 +1602,82 @@ bool PresentBackend::SubmitD3D12(const PresentTarget& present,
                  static_cast<unsigned long long>(present.revision));
         return false;
     }
-    const unsigned targetBit = 1u << ((present.native ? 1 : 0) | (present.perBuffer ? 2 : 0) | (isPreFg ? 4 : 0));
+    const unsigned targetBit = 1u << ((present.native ? 1 : 0) | (present.perBuffer ? 2 : 0));
     if (hasInstances && !(m_loggedTargets & targetBit)) {
         m_loggedTargets |= targetBit;
-        LogInfo("present_first_draw=1; chain=%s; source=%s; revision=%llu; index=%u; pre_fg=%d",
+        LogInfo("present_first_draw=1; chain=%s; source=%s; revision=%llu; index=%u",
                 present.native ? "inner" : "app", present.Source(),
-                static_cast<unsigned long long>(present.revision), bbIndex, isPreFg ? 1 : 0);
+                static_cast<unsigned long long>(present.revision), bbIndex);
     }
     PollGameFrameBrightness();
     return true;
 }
 
-// 提交 D3D11 原生绘制或 GPU 纹理合成，兼容 HDR
-// Submit D3D11 native drawing or GPU texture compositing with HDR support
-bool PresentBackend::SubmitD3D11(IDXGISwapChain* swapChain, const rendering::GpuDrawBatch& nativeBatch) {
-    if (!swapChain || !m_d3d11Device || !m_d3d11Ctx || !m_d3d11DrawCtx || !m_d3d11OverlayTex) return false;
-    if (m_gpuSubmitFailed.load(std::memory_order_acquire)) return false;
-
-    // 每帧获取当前后台缓冲与 RTV，绘制后解绑并释放，不跨帧持有交换链缓冲引用。
-    // Acquire the current back buffer and RTV per frame, unbind and release them after drawing; no swap-chain buffer reference is held across frames.
-    // 多缓冲翻转链必须绘制当前索引的缓冲，不能无条件取 0 号缓冲。
-    // A multi-buffer flip chain must draw the buffer at the current index, not unconditionally buffer 0.
-    // 取不到 IDXGISwapChain3 时回退 0 号，保持旧行为。
-    // Falls back to buffer 0 when IDXGISwapChain3 is unavailable, keeping the old behavior.
-    UINT bufferIndex = 0;
-    {
-        IDXGISwapChain3* chain3 = nullptr;
-        if (SUCCEEDED(swapChain->QueryInterface(__uuidof(IDXGISwapChain3), reinterpret_cast<void**>(&chain3))) && chain3) {
-            bufferIndex = chain3->GetCurrentBackBufferIndex();
-            chain3->Release();
-        }
-    }
-    ID3D11Texture2D* bb = nullptr;
-    if (FAILED(swapChain->GetBuffer(bufferIndex, __uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&bb))) || !bb) return false;
-    ID3D11RenderTargetView* rtv = nullptr;
-    if (FAILED(m_d3d11Device->CreateRenderTargetView(bb, nullptr, &rtv)) || !rtv) {
-        bb->Release();
-        return false;
-    }
-
-    // 每个退出路径均恢复单线程设备的游戏状态；正常设备由命令列表恢复。
-    // Restore single-threaded game state on every exit path; ordinary devices restore it through command-list execution.
-    struct RestoreContext {
-        ID3D11DeviceContext1* context;
-        ID3DDeviceContextState* previous = nullptr;
-        ~RestoreContext() {
-            if (context) context->SwapDeviceContextState(previous, nullptr);
-            SafeRelease(&previous);
-        }
-    } restore{m_d3d11StateCtx};
-    if (m_d3d11StateCtx) m_d3d11StateCtx->SwapDeviceContextState(m_d3d11PrivateState, &restore.previous);
-
-    const int mode = GetColorMode();
-    const bool hdrPq = mode == 2;
-    // 副本格式口径与 D3D12 同（见 SubmitD3D12 注释）：HDR PQ 下 BGRA8，否则后台缓冲格式；录制与提交之间
-    // 色彩模式切换导致格式不一致时本帧不拷贝也不交视图，图层按既有降级口径处理。
-    // The copy format rule matches D3D12 (see the SubmitD3D12 comment): BGRA8 under HDR PQ, back-buffer format
-    // otherwise; a format mismatch from a color-mode switch between record and submit skips the copy and the
-    // view handover this frame, and the layer takes the existing degrade path.
-    const DXGI_FORMAT wantedCopyFormat = hdrPq ? DXGI_FORMAT_B8G8R8A8_UNORM : m_format;
-    // 与 D3D12 同口径：提交时刻按正要提交的批次自身的需求即时决策（见 SubmitD3D12 注释），
-    // 不再只依赖录制线程提前一帧声明的需求缓存，帧生成下录制与提交分属两条呈现流时也不会丢拷贝。
-    // Same rule as D3D12: the decision is made at submit time from the batch being submitted (see the
-    // SubmitD3D12 comment), not solely from the demand cache declared one frame ahead on the recording
-    // thread, so no copy is lost when recording and submission belong to two present streams under
-    // frame generation.
-    // 与 D3D12 同口径：需求声明就每次提交都拷（见 SubmitD3D12 注释），模糊逐帧直接执行；唯一的保护是
-    // 下面视图交接处的“失手保底”。
-    // Same rule as D3D12: whenever the demand is declared, every submit copies (see the SubmitD3D12 comment)
-    // and the blur runs directly every frame; the only protection is the fail-safe at the view handover below.
-    const bool wantsGameFrameCopy = m_copyGameFrame || nativeBatch.GameFrameRequested();
-    const bool capture = wantsGameFrameCopy && EnsureGameFrameTexture() && m_gameFrameTexture11 &&
-        m_gameFrameSource.format == wantedCopyFormat;
-    const bool convertCapture = capture && wantedCopyFormat != m_format;
-    if (hdrPq) {
-        // 场景拷贝提前到 Record 之前：转换 pass 与最终合成都从场景纹理采样（原位置在 Record 之后）。
-        // The scene copy moves ahead of Record: both the conversion pass and the final composite sample the
-        // scene texture (it used to sit after Record).
-        m_d3d11DrawCtx->CopyResource(m_d3d11SceneTex, bb);
-    }
-    if (capture) {
-        if (!convertCapture) {
-            m_d3d11DrawCtx->CopyResource(m_gameFrameTexture11, bb);
-        } else {
-            // 转换 pass：全屏三角形把场景纹理（PQ）转成 sRGB 写进 BGRA8 副本，复用合成通道的全屏三角形 VS、
-            // 常量缓冲、混合/光栅/采样器状态；场景 SRV 绑在槽 1，与着色器的 t1 声明对应。
-            // Conversion pass: a fullscreen triangle turns the scene texture (PQ) into sRGB in the BGRA8 copy,
-            // reusing the composite pass's fullscreen-triangle VS, constant buffer and blend/raster/sampler
-            // states; the scene SRV is bound to slot 1, matching the shader's t1 declaration.
-            const float consts[4]{ static_cast<float>(mode), m_sdrWhiteNits, m_studioRange, 0.0f };
-            m_d3d11DrawCtx->UpdateSubresource(m_d3d11Cb, 0, nullptr, consts, 0, 0);
-            const D3D11_VIEWPORT vp{ 0.0f, 0.0f, static_cast<float>(m_width), static_cast<float>(m_height), 0.0f, 1.0f };
-            const float bf[4]{ 0, 0, 0, 0 };
-            ID3D11ShaderResourceView* srvs[2]{ nullptr, m_d3d11SceneSrv };
-            m_d3d11DrawCtx->OMSetRenderTargets(1, &m_gameFrameRtv11, nullptr);
-            m_d3d11DrawCtx->OMSetBlendState(m_d3d11Overwrite, bf, 0xffffffffu);
-            m_d3d11DrawCtx->RSSetState(m_d3d11Raster);
-            m_d3d11DrawCtx->RSSetViewports(1, &vp);
-            m_d3d11DrawCtx->IASetInputLayout(nullptr);
-            m_d3d11DrawCtx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-            m_d3d11DrawCtx->VSSetShader(m_d3d11Vs, nullptr, 0);
-            m_d3d11DrawCtx->PSSetShader(m_d3d11GameFramePs, nullptr, 0);
-            m_d3d11DrawCtx->PSSetConstantBuffers(0, 1, &m_d3d11Cb);
-            m_d3d11DrawCtx->PSSetShaderResources(0, 2, srvs);
-            m_d3d11DrawCtx->Draw(3, 0);
-            // 绘制后解绑 SRV 与 RTV，避免后续 Record 的拷贝与绘制带着这些绑定冲突。
-            // Unbind the SRVs and the RTV after drawing so Record's copies and draws do not inherit conflicting bindings.
-            ID3D11ShaderResourceView* nullSrvs[2]{ nullptr, nullptr };
-            m_d3d11DrawCtx->PSSetShaderResources(0, 2, nullSrvs);
-            m_d3d11DrawCtx->OMSetRenderTargets(0, nullptr, nullptr);
-        }
-    }
-    ++m_audit.frames;
-    if (!nativeBatch.Instances().empty()) ++m_audit.drawnFrames; else ++m_audit.emptyFrames;
-    auto* target = hdrPq ? m_d3d11OverlayRtv : rtv;
-    if (hdrPq) {
-        constexpr float transparent[4]{};
-        m_d3d11DrawCtx->ClearRenderTargetView(target, transparent);
-    }
-    const float white = mode == 1 ? m_sdrWhiteNits.load() : 0.f;
-    // 游戏帧底图视图：与 D3D12 同款“失手保底”（见 SubmitD3D12 处注释）——本次没拷下副本时，只要还留着
-    // 尺寸格式匹配的上一份有效副本就照常交给记录器，获取失败不降级、不闪烁。
-    // Game-frame backdrop view: same fail-safe as D3D12 (see the SubmitD3D12 comment) — when this submit
-    // captured nothing, a previous copy with matching size and format is still handed over, so an acquisition
-    // failure neither degrades nor flickers.
-    const bool lastCopyUsable = m_gameFrameSource.Ready() && m_gameFrameSource.width == m_width &&
-        m_gameFrameSource.height == m_height && m_gameFrameSource.format == wantedCopyFormat;
-    rendering::GameFrameView gameFrame;
-    if (wantsGameFrameCopy && (capture || lastCopyUsable) && m_gameFrameTexture11) {
-        gameFrame.d3d11 = m_gameFrameTexture11;
-        gameFrame.format = m_gameFrameSource.format;
-        gameFrame.width = m_gameFrameSource.width;
-        gameFrame.height = m_gameFrameSource.height;
-    }
-    if (!m_nativeDraw11.Record(m_d3d11DrawCtx, target, m_width, m_height, nativeBatch, white, gameFrame)) {
-        rtv->Release();
-        bb->Release();
-        return false;
-    }
-    if (hdrPq) {
-        m_d3d11DrawCtx->OMSetRenderTargets(0, nullptr, nullptr);
-        // 场景拷贝已提前到 Record 之前（转换 pass 与本通道都从场景纹理采样），这里不再重复拷贝。
-        // The scene copy already moved ahead of Record (both the conversion pass and this pass sample the scene
-        // texture), so it is not repeated here.
-        const float consts[4]{ static_cast<float>(mode), m_sdrWhiteNits, m_studioRange, 0.0f };
-        m_d3d11DrawCtx->UpdateSubresource(m_d3d11Cb, 0, nullptr, consts, 0, 0);
-        const D3D11_VIEWPORT vp{ 0.0f, 0.0f, static_cast<float>(m_width), static_cast<float>(m_height), 0.0f, 1.0f };
-        const float bf[4]{ 0, 0, 0, 0 };
-        m_d3d11DrawCtx->OMSetRenderTargets(1, &rtv, nullptr);
-        m_d3d11DrawCtx->OMSetBlendState(m_d3d11Overwrite, bf, 0xffffffffu);
-        m_d3d11DrawCtx->RSSetState(m_d3d11Raster);
-        m_d3d11DrawCtx->RSSetViewports(1, &vp);
-        m_d3d11DrawCtx->IASetInputLayout(nullptr);
-        m_d3d11DrawCtx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-        m_d3d11DrawCtx->VSSetShader(m_d3d11Vs, nullptr, 0);
-        m_d3d11DrawCtx->PSSetShader(m_d3d11Ps, nullptr, 0);
-        m_d3d11DrawCtx->PSSetConstantBuffers(0, 1, &m_d3d11Cb);
-        ID3D11ShaderResourceView* srvs[2]{ m_d3d11OverlaySrv, m_d3d11SceneSrv };
-        m_d3d11DrawCtx->PSSetShaderResources(0, 2, srvs);
-        m_d3d11DrawCtx->PSSetSamplers(0, 1, &m_d3d11Sampler);
-        // 全屏三角形（3 顶点，无输入布局，顶点位置由 VS 的 SV_VertexID 生成）
-        // Fullscreen triangle (3 vertices, no input layout; positions generated from SV_VertexID in the VS)
-        m_d3d11DrawCtx->Draw(3, 0);
-        // 绘制完成后解绑 SRV，避免后续渲染阶段仍引用这些纹理造成状态冲突
-        // Unbind the SRVs after drawing so later stages don't keep referencing these textures
-        ID3D11ShaderResourceView* nullSrvs[2]{ nullptr, nullptr };
-        m_d3d11DrawCtx->PSSetShaderResources(0, 2, nullSrvs);
-    }
-    // 解绑 RTV，避免立即上下文继续间接引用后台缓冲
-    // Unbind the RTV so the immediate context no longer references the back buffer indirectly
-    m_d3d11DrawCtx->OMSetRenderTargets(0, nullptr, nullptr);
-    HRESULT recorded = S_OK;
-    if (!m_d3d11StateCtx) {
-        ID3D11CommandList* commands = nullptr;
-        recorded = m_d3d11DrawCtx->FinishCommandList(FALSE, &commands);
-        if (SUCCEEDED(recorded) && commands) m_d3d11Ctx->ExecuteCommandList(commands, TRUE);
-        SafeRelease(&commands);
-    }
-    rtv->Release();
-    bb->Release();
-    PollGameFrameBrightness();
-    return SUCCEEDED(recorded);
-}
-
 // 交换链当前描述是否仍与绑定时一致（尺寸与格式；缓冲数不参与，因为帧生成的原生链与应用链缓冲数本就不同）
 // Whether the swap chain's current desc still matches the bound state (size and format; buffer count is excluded because the frame-generation native chain and the app chain differ there by design)
-bool PresentBackend::SwapChainMatchesBinding(IDXGISwapChain* swapChain) const {
+bool GpuBackend::SwapChainMatchesBinding(IDXGISwapChain* swapChain) const {
     DXGI_SWAP_CHAIN_DESC desc{};
     if (!swapChain || FAILED(swapChain->GetDesc(&desc))) return false;
     return desc.BufferDesc.Width == m_width && desc.BufferDesc.Height == m_height &&
-        desc.BufferDesc.Format == m_format;
+        desc.BufferDesc.Format == m_displayFormat;
 }
 
 // 该交换链能否直接沿用当前绑定，不触发重绑
 // Whether this swap chain can reuse the current binding without a rebind
-bool PresentBackend::CanSubmitOn(IDXGISwapChain* swapChain) const {
+bool GpuBackend::CanSubmitOn(IDXGISwapChain* swapChain) const {
     if (!m_bound || !swapChain || IsGpuSubmitFailed()) return false;
     if (!SwapChainMatchesBinding(swapChain)) return false;
     // 同一条链直接复用；换成另一条链（帧生成原生链）时按当前后端核对设备身份，避免持有链 A 的设备却为链 B 创建 RTV。
     // Reuse straight away for the same chain; when another chain (the frame-generation native one) is used, verify the device
     // identity for the active backend, so a device bound to chain A never creates RTVs for chain B.
     if (CanonicalComIdentityToken(swapChain) == m_boundChainIdentity) return true;
-    if (m_isD3D12) {
-        ID3D12Device* device = nullptr;
-        if (FAILED(swapChain->GetDevice(__uuidof(ID3D12Device), reinterpret_cast<void**>(&device))) || !device)
-            return false;
-        UnwrapStreamlineInterfaceInPlace(device);
-        const bool sameDevice = m_d3d12Device && SameCanonicalComIdentity(device, m_d3d12Device);
-        device->Release();
-        return sameDevice;
-    }
-    ID3D11Device* device = nullptr;
-    if (FAILED(swapChain->GetDevice(__uuidof(ID3D11Device), reinterpret_cast<void**>(&device))) || !device)
+    ID3D12Device* device = nullptr;
+    if (FAILED(swapChain->GetDevice(__uuidof(ID3D12Device), reinterpret_cast<void**>(&device))) || !device)
         return false;
-    const bool sameDevice = m_d3d11Device && SameCanonicalComIdentity(device, m_d3d11Device);
+    UnwrapStreamlineInterfaceInPlace(device);
+    const bool sameDevice = m_d3d12Device && SameCanonicalComIdentity(device, m_d3d12Device);
     device->Release();
     return sameDevice;
 }
 
-// 帧生成前直绘仅在 D3D12 绑定有效、未发生 GPU 提交故障且设备、尺寸与格式全部匹配时启用。
-// Pre-FG direct submission is allowed only while D3D12 is bound and healthy with matching device, size and format.
-bool PresentBackend::CanSubmitPreFgOn(IDXGISwapChain* swapChain) const {
-    if (!m_bound || !m_isD3D12 || !m_d3d12Device || !swapChain) return false;
-    if (m_gpuSubmitFailed.load(std::memory_order_acquire)) return false;
-    return CanSubmitOn(swapChain);
-}
-
-// 首次录制叠加层时初始化渲染器门面与原生绘制对象；绘制对象随重绑重建，因此只做一次尝试
-// Initialize the renderer facade and the native draw objects on the first overlay record; a rebind rebuilds
-// the draw objects, so exactly one attempt is made per binding
-bool PresentBackend::EnsureOverlayPipeline(HMODULE selfModule) {
-    const bool drawReady = [this] {
-        return m_isD3D12 ? (m_nativeDraw12.Ready() || m_hdrDraw12.Ready()) : m_nativeDraw11.Ready();
-    }();
-    if (drawReady) {
+// 首次录制叠加层时初始化渲染器门面与原生绘制对象；失败不锁定，下一帧重试
+// Initialize the renderer facade and the native draw objects on the first overlay record; a failure is not latched and is retried on the next frame
+bool GpuBackend::EnsureOverlayPipeline(HMODULE selfModule) {
+    if (m_nativeDraw12.Ready() || m_hdrDraw12.Ready()) {
         m_overlayPipelineWarned = false;
         return true;
     }
-    // 渲染器门面每次绑定只初始化一次；绘制目标改为逐帧传入，不再持有 Direct2D 目标与 DirectWrite 工厂。
-    // The renderer facade is initialized once per binding; the drawing target now arrives per frame instead of
-    // being a Direct2D target plus DirectWrite factory owned by the backend.
-    // 初始化返回值纳入就绪判定：失败不置尝试标志，下一帧重试，避免一次瞬时失败让叠加层在本次绑定内永久消失。
-    // The init result feeds the ready check: a failure leaves the attempted flag clear so the next frame retries, instead of
-    // one transient failure keeping the overlay off for the whole binding.
     bool facadeReady = m_overlayPipelineAttempted;
     if (!facadeReady) {
         facadeReady = OverlayRenderer::Instance().Initialize(selfModule);
         m_overlayPipelineAttempted = facadeReady;
     }
-    // 初始化失败不锁定：下一帧继续重试。
-    // 否则一次瞬时失败（刚重定、刚恢复窗口那一帧最容易发生）会让叠加层一直消失到下一次重绑。
-    // A failed initialization is not latched: the next frame retries. Otherwise one transient failure (most likely
-    // on the frame right after a rebind or a window restore) would keep the overlay off screen until the next rebind.
-    const bool ready = facadeReady &&
-        (m_isD3D12 ? EnsureDraw12(GetColorMode() == 2) != nullptr
-                   : m_nativeDraw11.Initialize(m_d3d11Device));
+    const bool ready = facadeReady && EnsureDraw12(GetColorMode() == 2) != nullptr;
     if (!ready) {
         if (!m_overlayPipelineWarned) {
             m_overlayPipelineWarned = true;
-            LogWarn("Native overlay drawing unavailable (D3D%d); retrying next frame", m_isD3D12 ? 12 : 11);
+            LogWarn("Native overlay drawing unavailable (D3D12); retrying next frame");
         }
         return false;
     }
     m_overlayPipelineWarned = false;
-    LogInfo("Native overlay drawing ready (D3D%d)", m_isD3D12 ? 12 : 11);
+    LogInfo("Native overlay drawing ready (D3D12)");
     return true;
 }
 
-// 仅把叠加层录制进 GPU 批次，不提交到交换链后缓冲（用于帧生成后置合成：游戏线程画 UI，呈现线程合成真实帧与插帧）
-// Record only the overlay into a GPU batch without submitting to a swap-chain back buffer (for post-FG compositing:
-// the game thread draws the UI and the present thread composites it onto real and generated frames)
-PresentBackend::FrameResult PresentBackend::RenderOverlayOnly(
-    HMODULE selfModule, const PresentRenderCallback& renderCb) {
-    FrameResult res{};
-    if (!m_bound || !renderCb || m_width == 0 || m_height == 0 || IsGpuSubmitFailed()) return res;
-
-    m_copyGameFrame = false;
-
-    // 字体按游戏字体策略取当前语言的回退栈，第一个字面用于度量；
-    // 缓存按共享所有权返回，本帧持有它，语言切换也不会在录制中途释放。
-    // Fonts follow the game font policy: the fallback stack of the active language, whose first face measures text.
-    // The cache hands the stack out with shared ownership; this frame holds it, so a language switch cannot release it
-    // halfway through recording.
-    const std::shared_ptr<rendering::FontStack> fonts =
-        cmm::FontStackCache::Instance().Get(cmm::I18nManager::Instance().GetActiveLanguage());
-    if (!fonts || fonts->Size() == 0) return res;
-    if (!EnsureOverlayPipeline(selfModule)) return res;
-#ifdef CMM_UNIT_TESTS
-    // 仅测试：注入一次“回调之前的录制失败”，用来验证上一帧内容保底。
-    // Test only: inject one pre-callback record failure to verify the retained-content fallback.
-    if (m_testRecordFailure) {
-        m_testRecordFailure = false;
-        return res;
-    }
-#endif
-
-    // 只有到这里本帧才一定会重新录制，因此到这一刻才作废上一帧的批次：
-    // 字体栈尚未就绪或绘制对象初始化失败时保留上一帧内容，呈现线程照旧提交它，
-    // 屏幕保住叠加层而不是整帧丢失（菜单关闭时回调仍会执行，批次按本帧内容重新录制）。
-    // Only from here is this frame certain to record, so only now is the previous frame's batch retired: while the
-    // font stack is not ready or the draw objects fail to initialize, the previous content is kept and the present
-    // thread still submits it, so the overlay stays on screen instead of vanishing for the frame (when the menu
-    // closes the callback still runs and re-records the batch for this frame).
-    m_overlayBatchPending = false;
-
-    // 游戏画面副本：上一帧解析器声明的需求决定本帧是否拷贝，决策不扫描层表、也不给本帧增加延迟；
-    // 副本在提交时先于菜单绘制录制，因此它就是本帧内容（拷完再画，没有延迟，也绝不回读 CPU）。
-    // 声明读过即清空，解析器在本帧重新声明，因此没有需求时下一帧自然不再拷贝、也不再创建纹理。
-    // The game-frame copy: the previous frame's declared demand decides this frame's copy, so the decision never
-    // walks the layer table and adds no latency. It is recorded at submit time ahead of the menu draw, so it is
-    // this frame's content (copied first, then drawn, with no latency and never a CPU readback). The declaration is
-    // cleared when read and re-armed by the resolver during this frame, so the copy and the texture creation stop
-    // by themselves once nothing asks for them.
-    m_copyGameFrame = m_gameFrameDemand && EnsureGameFrameTexture();
-    m_gameFrameDemand = false;
-
-    // Begin 清空上一帧的实例并复位图集游标（字形与界面图集常驻），所以每帧都是全新录制，不会有残留实例
-    // Begin clears the previous frame's instances and rewinds the atlas cursors (glyph and UI atlases stay
-    // resident), so every frame records from scratch and no stale instance survives
-    m_overlayBatch.Begin(fonts->Font(0));
-    m_overlayBatch.SetFonts(fonts.get());
-    const float width = static_cast<float>(m_width);
-    const float height = static_cast<float>(m_height);
-    m_overlaySurface.Attach(&m_overlayBatch, fonts.get(), m_width, m_height);
-    res.keepOpen = renderCb(&m_overlaySurface, width, height);
-    m_overlaySurface.Detach();
-
-    // 批次溢出即失败：宁可放弃整帧叠加层，也不画出缺口的界面；错误进日志，不做静默丢弃
-    // A rejected batch is a failure: the whole overlay frame is dropped rather than drawing a truncated UI, and the
-    // failure is logged instead of being silently dropped
-    // 录制目标无法像 Direct2D 目标那样"丢失"，因此 recreateTarget 不再由本函数置位。
-    // The recording target cannot be "lost" the way a Direct2D target could, so recreateTarget is never set here.
-    if (!m_overlayBatch.AcceptedAll()) {
-        LogError("Overlay GPU batch rejected (instances=%zu); overlay frame dropped",
-                 m_overlayBatch.Instances().size());
-        return res;
-    }
-    if (!res.keepOpen) return res;
-
-    // 图层需求声明：本帧录进批次的图层只要还有声明 include_game_frame 的，就为下一帧声明游戏帧副本需求。
-    // 需求缓存在本帧开头的决策处读过即清空，因此没有需求的帧自然不再拷贝、也不再创建纹理；声明在这次
-    // 决策之后到达，只影响下一帧，决策本身不扫描层表。
-    // Layer-demand declaration: if any layer recorded into this frame's batch still declares
-    // include_game_frame, declare the game-frame copy demand for the next frame. The demand cache is cleared
-    // when read at this frame's opening decision, so frames without demand stop copying and stop creating the
-    // texture by themselves; the declaration arrives after the decision and only affects the next frame, and
-    // the decision itself never walks the layer table.
-    DeclareGameFrameDemand(m_overlayBatch.GameFrameRequested() ||
-                           m_autoOpacityDemand.load(std::memory_order_acquire));
-
-    // 批次交给呈现线程提交；置位后同一帧的每次底层呈现都会复用它，下一帧的录制一开头就把它作废
-    // The batch is handed to the present thread; once set, every underlying present of this frame reuses it, and the
-    // next frame's record retires it right at the start
-    m_overlayBatchPending = true;
-    res.submitted = true;
-    return res;
-}
-
-// 独立队列使用独立的帧槽、纹理和完成标记。重建前必须确认旧提交已结束。
-// A separate queue owns its slots, textures and fence. Retire its previous work before rebinding.
-bool PresentBackend::PreparePreFg(IDXGISwapChain* chain, ID3D12CommandQueue* queue, DXGI_COLOR_SPACE_TYPE color) {
-    if (m_role != Role::PreFg || !chain || !queue || !IsSupportedPresentColorSpace(color)) return false;
-    if (m_swapChain == chain && CanSubmitPreFgOn(chain) && GetBoundColorSpace() == static_cast<int>(color))
-        return true;
-    if (!TryReleaseGpuResourcesWithoutWait() || !QueueMatchesSwapChainDevice(chain, queue)) return false;
-    queue->AddRef();
-    return BindD3D12(chain, queue, color, true);
-}
-
-void PresentBackend::DispatchPreFgPresent(IDXGISwapChain* chain, ID3D12CommandQueue* queue) {
-    auto& registry = ModRegistry::Instance();
-    if (!registry.HasPresentLayers()) return;
-    m_preFgPresentUsed = true;
-    registry.RenderPresentLayers({sizeof(CrimsonPresentFrame), 0, chain, queue});
-}
-
-bool PresentBackend::SubmitPreparedPreFg(const PresentTarget& present, PresentBackend& recording) {
-    auto* swapChain = present.chain;
-    auto* directQueue = present.queue.Get();
-    if (!recording.m_overlayBatchPending || !directQueue || m_swapChain != swapChain ||
-        !CanSubmitPreFgOn(swapChain) || !QueueMatchesSwapChainDevice(swapChain, directQueue)) return false;
-    if (&recording != this && (!recording.CanSubmitPreFgOn(swapChain) ||
-                               recording.GetBoundColorSpace() != GetBoundColorSpace())) return false;
-
-    const auto& batch = recording.m_overlayBatch;
-    if (batch.Instances().empty()) {
-        if (!present.Current("pre_empty")) return false;
-        DispatchPreFgPresent(swapChain, directQueue);
-    } else {
-        // 已执行命令后，即使围栏通知失败也不能在另一条队列重复绘制。
-        // Once commands execute, even a failed fence signal must not cause a second draw.
-        const auto previous = m_nextFenceValue;
-        if (!SubmitD3D12(present, batch, false, &recording) && m_nextFenceValue == previous)
-            return !recording.m_overlayBatchPending;
-    }
-    recording.m_overlayBatchPending = false;
-    return true;
-}
-
-PresentBackend::FrameResult PresentBackend::SubmitPreparedOverlay(
-    const PresentTarget& present) {
-    auto* swapChain = present.chain;
-    auto* perFrameQueue = present.queue.Get();
-    FrameResult res{};
-    if (!m_bound || !m_overlayBatchPending) return res;
-    // 不再持有缓冲引用后，未被钩住的 resize 或同地址重建不会失败；描述不一致时请求重绑并跳过本帧
-    // Without held buffer references an untracked resize or a recreate at the same address no longer fails; on a desc mismatch request a rebind and skip this frame
-    if (!SwapChainMatchesBinding(swapChain)) {
-        res.swapChainChanged = true;
-        return res;
-    }
-    if (ModRegistry::Instance().HasPresentLayers()) {
-        if (m_isD3D12 && !present.Current("callback")) return res;
-        ModRegistry::Instance().RenderPresentLayers({sizeof(CrimsonPresentFrame), 0, swapChain, perFrameQueue});
-    }
-    // 没有待提交的批次（本帧未录制，或录制失败、菜单已关闭）就什么都不画：叠加层不再有可复用的纹理来源。
-    // Nothing is drawn while no batch is pending (this frame recorded nothing, the record failed, or the menu is
-    // closed): the overlay has no reusable texture source any more.
-    // 空批次没有可见内容，直接跳过命令列表提交。
-    // An empty batch has nothing visible, so the command-list submission is skipped.
-    if (m_overlayBatch.Instances().empty()) return res;
-
-    // 帧生成的呈现线程行为：为每一张底层图像重新提交同一份批次，真实帧与插帧共用这一次界面绘制。
-    // 批次只含本帧 Begin() 之后录制的实例，且未录制/录制失败时 m_overlayBatchPending 为假，
-    // 所以第二次提交不可能画到上一帧的残留实例；同一次提交内批次也只录制一遍，不存在重复绘制。
-    // Frame-generation present thread behaviour: every underlying image re-submits the same batch, so the real frame
-    // and its generated frames share one UI draw. The batch only holds instances recorded after this frame's Begin(),
-    // and m_overlayBatchPending stays false when nothing was recorded, so a second submit can never draw a previous
-    // frame's instances; one submit records the batch exactly once, so nothing is drawn twice.
-    res.submitted = m_isD3D12 ? SubmitD3D12(present, m_overlayBatch)
-                             : SubmitD3D11(swapChain, m_overlayBatch);
-    return res;
-}
-
-bool PresentBackend::SubmitNativeHud(const PresentTarget& present, bool clearTarget) {
+bool GpuBackend::SubmitNativeHud(const PresentTarget& present, bool clearTarget) {
     auto* swapChain = present.chain;
     if (!m_bound || !SwapChainMatchesBinding(swapChain)) return false;
     LARGE_INTEGER start{}, frequency{};
     const bool measure = Diagnostics::Instance().Enabled() && QueryPerformanceFrequency(&frequency) &&
                          frequency.QuadPart > 0 && QueryPerformanceCounter(&start);
     auto* font = ui::GetCompactHudFont();
-    // 字体尚未就绪时本帧没有可画的内容：如实报告“没有提交”，而不是声称已提交却什么都没画。
-    // With no font there is nothing to draw this frame: report "nothing submitted" honestly instead of claiming a
-    // submission that drew nothing.
     if (!font && !clearTarget) return false;
     if (!m_nativeHudAttempted) {
         m_nativeHudAttempted = true;
-        const bool ready = m_isD3D12 ? EnsureDraw12(GetColorMode() == 2) != nullptr
-                                    : m_nativeDraw11.Initialize(m_d3d11Device);
-        if (ready) LogInfo("Native D3D%d compact performance overlay ready", m_isD3D12 ? 12 : 11);
+        if (EnsureDraw12(GetColorMode() == 2) != nullptr) LogInfo("Native D3D12 compact performance overlay ready");
     }
-    if (!(m_isD3D12 ? (m_nativeDraw12.Ready() || m_hdrDraw12.Ready()) : m_nativeDraw11.Ready())) return false;
+    if (!m_nativeDraw12.Ready() && !m_hdrDraw12.Ready()) return false;
     CrimsonModMenuApiV1 api{};
     if (!CrimsonModMenu_GetApi(1, &api, sizeof(api))) return false;
     m_nativeHudBatch.Begin(font);
@@ -2281,15 +1691,8 @@ bool PresentBackend::SubmitNativeHud(const PresentTarget& present, bool clearTar
     }
     if (!m_nativeHudBatch.AcceptedAll()) return false;
     if (m_nativeHudBatch.Instances().empty() && !clearTarget) return false;
-    // 紧凑 HUD 单独录制提交，不经过 RenderOverlayOnly 的需求缓存：副本决策按本批的图层需求即时作出，
-    // 避免上一帧的拷贝决定泄漏进没有消费者的 HUD 帧，也让 HUD 自己声明的底图本帧生效。
-    // The compact HUD records and submits on its own, bypassing RenderOverlayOnly's demand cache: the copy
-    // decision is made on the spot from this batch's layer demand, so a previous frame's copy decision cannot
-    // leak into HUD frames that have no consumer, and a backdrop the HUD itself declares takes effect this
-    // very frame.
     m_copyGameFrame = m_nativeHudBatch.GameFrameRequested() && EnsureGameFrameTexture();
-    const bool submitted = m_isD3D12 ? SubmitD3D12(present, m_nativeHudBatch, clearTarget)
-                                     : SubmitD3D11(swapChain, m_nativeHudBatch);
+    const bool submitted = SubmitD3D12(present, m_nativeHudBatch, clearTarget);
     if (submitted && measure) {
         LARGE_INTEGER end{};
         if (QueryPerformanceCounter(&end))
@@ -2299,21 +1702,21 @@ bool PresentBackend::SubmitNativeHud(const PresentTarget& present, bool clearTar
     return submitted;
 }
 
-// 渲染一帧并提交：菜单回调录制进 GPU 批次，由 D3D12 或 D3D11 原生绘制一次提交
-// Render and submit one frame: the menu callback records into a GPU batch that D3D12 or D3D11 draws natively in one submission
-PresentBackend::FrameResult PresentBackend::RenderAndSubmit(
+// 渲染一帧并提交：菜单回调录制进 GPU 批次，由 D3D12 原生命令列表一次提交
+// Render and submit one frame: the menu callback records into a GPU batch submitted in one D3D12 command list
+GpuBackend::FrameResult GpuBackend::RenderAndSubmit(
     const PresentTarget& present, HMODULE selfModule, const PresentRenderCallback& renderCb) {
     auto* swapChain = present.chain;
     auto* perFrameQueue = present.queue.Get();
     FrameResult res{};
-    if (!m_bound || !renderCb) return res;
+    if (!m_bound || !renderCb || m_width == 0 || m_height == 0 || IsGpuSubmitFailed()) return res;
     if (!SwapChainMatchesBinding(swapChain)) {
         res.swapChainChanged = true;
         return res;
     }
 
     if (ModRegistry::Instance().HasPresentLayers()) {
-        if (m_isD3D12 && !present.Current("callback")) return res;
+        if (!present.Current("callback")) return res;
         ModRegistry::Instance().RenderPresentLayers({sizeof(CrimsonPresentFrame), 0, swapChain, perFrameQueue});
     }
     if (nativeOnlyFrame) {
@@ -2329,26 +1732,35 @@ PresentBackend::FrameResult PresentBackend::RenderAndSubmit(
         res.submitted = SubmitNativeHud(present);
         return res;
     }
-    res = RenderOverlayOnly(selfModule, renderCb);
-    if (!res.keepOpen || res.recreateTarget) {
-        res.submitted = false;
+
+    m_copyGameFrame = false;
+    const std::shared_ptr<rendering::FontStack> fonts =
+        cmm::FontStackCache::Instance().Get(cmm::I18nManager::Instance().GetActiveLanguage());
+    if (!fonts || fonts->Size() == 0) return res;
+    if (!EnsureOverlayPipeline(selfModule)) return res;
+
+    m_copyGameFrame = false;
+
+    m_overlayBatch.Begin(fonts->Font(0));
+    m_overlayBatch.SetFonts(fonts.get());
+    const float width = static_cast<float>(m_width);
+    const float height = static_cast<float>(m_height);
+    m_overlaySurface.Attach(&m_overlayBatch, fonts.get(), m_width, m_height);
+    res.keepOpen = renderCb(&m_overlaySurface, width, height);
+    m_overlaySurface.Detach();
+
+    if (!m_overlayBatch.AcceptedAll()) {
+        LogError("Overlay GPU batch rejected (instances=%zu); overlay frame dropped",
+                 m_overlayBatch.Instances().size());
         return res;
     }
-    if (!res.submitted) {
-        // 本帧没有录制成功，但上一帧的内容还在：照样把它画上去，屏幕保住叠加层而不是整帧消失。
-        // 代价：这几帧的界面是冻结的，动画不前进；没有任何可复用内容时才真的丢帧。
-        // This frame recorded nothing, but the previous content is still retained: draw it anyway so the screen keeps
-        // the overlay instead of losing it. The price is that the UI is frozen on those frames and animations do not
-        // advance; only when nothing is retained at all does the frame really go out without the overlay.
-        if (!m_overlayBatchPending || m_overlayBatch.Instances().empty()) {
-            res.submitted = false;
-            return res;
-        }
-        ++m_audit.retainedFrames;
-    }
+    if (!res.keepOpen || res.recreateTarget) return res;
 
-    res.submitted = m_isD3D12 ? SubmitD3D12(present, m_overlayBatch)
-                             : SubmitD3D11(swapChain, m_overlayBatch);
+    m_copyGameFrame = (m_overlayBatch.GameFrameRequested() ||
+                       m_autoOpacityDemand.load(std::memory_order_acquire)) &&
+                      EnsureGameFrameTexture();
+
+    res.submitted = SubmitD3D12(present, m_overlayBatch);
     return res;
 }
 

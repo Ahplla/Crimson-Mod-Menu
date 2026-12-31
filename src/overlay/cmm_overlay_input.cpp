@@ -963,8 +963,8 @@ void UninstallNativeInputHooks() {
     cmm::hook::RemoveFunctionHooks(hooks);
 }
 
-// 仅替换游戏 EXE 自己的 IAT 槽，使用 std::atomic_ref 原子替换并校验原值（对齐 CrimsonRoute PatchManualRouteInputImport）
-// Patch only the game EXE's own IAT slot, atomically swap via std::atomic_ref with original-value validation (aligned with CrimsonRoute PatchManualRouteInputImport)
+// 仅替换游戏 EXE 自己的 IAT 槽，使用 std::atomic_ref 原子替换并校验原值（对齐 CrimsonModMenu PatchManualRouteInputImport）
+// Patch only the game EXE's own IAT slot, atomically swap via std::atomic_ref with original-value validation (aligned with CrimsonModMenu PatchManualRouteInputImport)
 const char* PatchIatSlot(void** slot, void* hook, void* original) {
     if (!slot || !hook || !original) return "missing_target";
     std::atomic_ref<void*> importSlot(slot[0]);
@@ -3045,13 +3045,20 @@ bool OverlayInput::HandleWin32Message(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                 case 'D':       PushAction(OverlayAction::NavRight); return true;
                 // 对齐游戏 inputmap_common.xml：SettingViewUiCommonX = F (选择/激活，保留 Enter)，SettingViewUiCommonA = Space (应用/保存，保留 Tab 兼容)
                 // Aligned with game inputmap_common.xml: SettingViewUiCommonX = F (Select/Activate, Enter kept), SettingViewUiCommonA = Space (Apply/Save, Tab kept)
-                case 'F':
-                    if ((::GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0) {
+                case 'F': {
+#ifdef CMM_UNIT_TESTS
+                    const bool control = g_testBindingKeys ? (*g_testBindingKeys)[VK_CONTROL] :
+                        (::GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
+#else
+                    const bool control = (::GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
+#endif
+                    if (control) {
                         if (!isRepeat) PushAction(OverlayAction::Search);
                         return true;
                     }
                     if (!isRepeat) PushAction(OverlayAction::Activate);
                     return true;
+                }
                 case VK_RETURN: if (!isRepeat) PushAction(OverlayAction::Activate); return true;
                 case VK_TAB:
                     return true;

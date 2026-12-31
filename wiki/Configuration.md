@@ -2,27 +2,10 @@
 
 CrimsonModMenu.ini lives in Bin64\CrimsonModMenu\CrimsonModMenu, the folder of the host module. The menu reads it during initialization and persists its own settings as they change. Close the game before editing the file manually, then restart to load the edited values.
 
-## Switching the overlay renderer
-
-Present is the default. If the menu or a registered overlay fails to display correctly with Present, open Crimson Mod Menu, select General, then Configuration & Saving. Set the overlay renderer to DirectComposition, save and restart the game.
-
-If the menu is invisible, exit the game and open CrimsonModMenu.ini at the location above. Set Renderer in the Rendering section as shown below. Add the section only if it is missing. Save and restart the game. To restore the default, set Renderer to Present.
-
-```ini
-[Rendering]
-Renderer=DirectComposition
-```
-
-If another graphics tool conflicts with DXGI hooks, try adding IsolateDirectComposition=true under [Rendering] with Renderer=DirectComposition. Restart the game. This skips the menu's DXGI and Streamline hooks and finds the game window by enumeration. Present timing and frame generation statistics are unavailable in this mode. Set the option to false to restore normal window capture. Present ignores this option.
-
-Both renderer selections remain available. If Present cannot open a hardware drawing target for the menu, use DirectComposition and restart the game. The menu has no software bitmap fallback.
-
 ## Options
 
 | Section | Key | Default | Meaning |
 | --- | --- | --- | --- |
-| Rendering | Renderer | Present | Output backend for the menu and registered overlays. Select Present or DirectComposition and restart the game. |
-| Rendering | PreFrameGeneration | true | Submit the menu and overlays before frame generation on compatible Direct3D 12 Present sessions. Disable to render after frame generation unless a mod requests CRIMSON_OVERLAY_PRE_FG. |
 | Localization | Language | Auto | Follow the game's language, with the Windows language as a fallback |
 | Input | ToggleKey | F5 | Keyboard shortcut used to toggle the menu |
 | Input | GamepadToggle | Back,LeftShoulder | Controller combination for opening and closing the menu |
@@ -95,7 +78,7 @@ Measured frame pacing feeds two charts on the Diagnostics tab, frame rate and fr
 
 CallbackTimeoutMs applies to each callback invoked by the menu, including queries, settings events, custom drawing, custom pages, overlays, and dialog results. The limit is captured when the callback starts. Invalid values use 2000 milliseconds. Close the game, edit the value, and restart to apply it. For example, a value of 3000 gives each callback three seconds.
 
-When a callback reaches its limit, the session log records the mod ID, callback name, thread ID, elapsed time, and how many timed-out calls have occurred. The menu keeps calling that mod: once 5 calls have timed out, it adds a thread stack dump and skips subsequent callbacks for that mod until the game restarts. A call that keeps running past its limit also writes one thread stack dump for each further multiple of the limit, up to 5 dumps per call. Registering the same mod again keeps this skipped state. Queries and input callbacks that return after timing out yield an unsuccessful result while retried calls still run, and a timed out save retains the pending changes state.
+When a callback reaches its limit, the session log records the mod ID, callback name, thread ID, elapsed time and timeout count. After 5 timed out calls, Crimson Mod Menu skips subsequent callbacks for that mod until restart. Registering the same mod again keeps this state. For a continuing stall, the watchdog writes a thread stack report beside the session log up to 5 times per call. Queries and input callbacks that return after timing out yield an unsuccessful result. A timed out save retains the pending changes state.
 
 Monitoring checks active calls periodically, so detection can occur shortly after the configured limit. A timeout leaves an executing callback on its original thread until it returns. An infinite loop can therefore keep the game stalled. See [Callback timeouts & fault recovery](Callback-Timeouts.md) for recovery steps.
 

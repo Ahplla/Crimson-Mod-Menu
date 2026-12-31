@@ -1167,6 +1167,7 @@ int TestOverlayInputStateMachine() {
 
     // 常规模式下中文 IME 的 VK_PROCESSKEY 也应正确还原为动作（例如硬件扫描码 0x21 为 'F'）
     // Regular mode must also resolve CJK IME VK_PROCESSKEY into actions (e.g. scancode 0x21 = 'F')
+    cmm::test::ScopedKeyboardState actionKeys;
     input.HandleWin32Message(nullptr, WM_KEYDOWN, VK_PROCESSKEY, static_cast<LPARAM>(0x21 << 16));
     CMM_EXPECT(input.ConsumePendingAction() == cmm::OverlayAction::Activate);
 
@@ -1183,6 +1184,10 @@ int TestOverlayInputStateMachine() {
 
     input.HandleWin32Message(nullptr, WM_KEYDOWN, 'F', 0);
     CMM_EXPECT(input.ConsumePendingAction() == cmm::OverlayAction::Activate);
+    actionKeys.SetModifiers(MOD_CONTROL);
+    input.HandleWin32Message(nullptr, WM_KEYDOWN, 'F', 0);
+    CMM_EXPECT(input.ConsumePendingAction() == cmm::OverlayAction::Search);
+    actionKeys.SetModifiers(0);
 
     // 鼠标侧键 XBUTTON1 返回/关闭（MainMenuMouseClose）
     // Mouse side button XBUTTON1 goes back/closes (MainMenuMouseClose)
@@ -3285,13 +3290,9 @@ int TestGameSession();
 int TestDiscardChanges();
 int TestIniBridge();
 int TestUiAudioDevice();
-int TestPresentBackendBackBufferLifetime();
-int TestPresentOverlaySurvivesRebind();
 int TestNativeInputIsolation();
 int TestTabScroll();
 int TestModKeyHints();
-int TestDcompBackend();
-int TestNativeComposition();
 int TestQueryGenerations();
 int TestFileBrowserBackgroundIo();
 int TestSdkCompatibility();
@@ -3345,11 +3346,6 @@ inline bool RecordFailure(const char* expression) {
 
 
 int main(int argc, char** argv) {
-    // --cmm-crash-dump 模式作为独立转储子进程运行后直接退出，不初始化测试框架
-    // The --cmm-crash-dump mode runs as an out-of-process dump helper and exits immediately without initializing the test suite
-    if (argc >= 3 && argv[1] && std::strcmp(argv[1], "--cmm-crash-dump") == 0) {
-        return static_cast<int>(cmm::thread_dump::RunOutOfProcessDumpJob(GetCommandLineW()));
-    }
     // --dump-page 模式把一页菜单写成 PNG 后直接退出，其余参数照旧跑测试套件。
     // The --dump-page mode writes one menu page to a PNG and exits; any other argument list runs the suite.
     if (const int dumped = RunHeadlessPageDump(argc, argv); dumped >= 0) return dumped;
@@ -3377,12 +3373,6 @@ int main(int argc, char** argv) {
     if (std::getenv("CMM_TEST_PUBLIC_ROUTE_ONLY")) return RunPreparedTest(TestPublicPageRoute);
     if (std::getenv("CMM_TEST_CR_TEXT_ONLY")) return RunPreparedTest(TestCrTextRoute);
     if (std::getenv("CMM_TEST_THREAD_DUMP_ONLY")) return TestThreadDump();
-    if (std::getenv("CMM_TEST_NATIVE_COMPOSITION_ONLY")) return TestNativeComposition();
-    if (std::getenv("CMM_TEST_PRESENT_ONLY")) {
-        if (RunPreparedTest(TestPresentBackendBackBufferLifetime) != 0) return 1;
-        if (RunPreparedTest(TestPresentOverlaySurvivesRebind) != 0) return 1;
-        return 0;
-    }
     if (std::getenv("CMM_TEST_SHADOW_ONLY")) return RunPreparedTest(TestTextShadowPixels);
     if (std::getenv("CMM_TEST_RGB_ONLY")) return TestRgbColorControl();
     if (std::getenv("CMM_TEST_WNDPROC_RAW")) {
@@ -3458,7 +3448,6 @@ int main(int argc, char** argv) {
     CMM_RUN(RunPreparedTest(TestManagedServices) != 0);
     CMM_RUN(RunPreparedTest(TestTabScroll) != 0);
     CMM_RUN(RunPreparedTest(TestModKeyHints) != 0);
-    CMM_RUN(RunPreparedTest(TestDcompBackend) != 0);
     CMM_RUN(RunPreparedTest(TestQueryGenerations) != 0);
     CMM_RUN(RunPreparedTest(TestFileBrowserBackgroundIo) != 0);
     CMM_RUN(RunPreparedTest(TestRebuildCost) != 0);
@@ -3541,8 +3530,6 @@ int main(int argc, char** argv) {
     CMM_RUN(RunPreparedTest(TestNewControlsAndFileBrowser) != 0);
     CMM_RUN(RunPreparedTest(TestGameLanguageDetection) != 0);
     CMM_RUN(RunPreparedTest(TestReproGameFontRenderFrame) != 0);
-    CMM_RUN(RunPreparedTest(TestPresentBackendBackBufferLifetime) != 0);
-    CMM_RUN(RunPreparedTest(TestPresentOverlaySurvivesRebind) != 0);
     CMM_RUN(RunPreparedTest(TestNativeInputIsolation) != 0);
     CMM_RUN(TestLayerFilterPixels() != 0);
     // 退出前主动停止全局单例，避免进程退出时静态析构产生悬空 COM 释放

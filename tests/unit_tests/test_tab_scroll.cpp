@@ -9,26 +9,6 @@
 #define SCROLL_CHECK(condition) do { if (!(condition)) { std::printf("[FAIL] Scroll: %s at %d\n", #condition, __LINE__); return 1; } } while (false)
 
 int TestTabScroll() {
-    auto& config = cmm::HostConfigStore::Instance();
-    const auto oldPath = config.GetPath();
-    const auto path = std::filesystem::current_path() / "build" / "scroll-renderer-test.ini";
-    std::filesystem::create_directories(path.parent_path());
-    { std::ofstream file(path); file << "[Rendering]\nRenderer=DirectComposition\n"; }
-    config.SetPath(path.wstring());
-    SCROLL_CHECK(config.Load().renderer == cmm::OverlayRendererMode::DirectComposition);
-    config.UpdateRenderer(cmm::OverlayRendererMode::Present);
-    config.RequestAsyncSave();
-    SCROLL_CHECK(config.FlushPendingSave());
-    SCROLL_CHECK(config.Load().renderer == cmm::OverlayRendererMode::Present);
-    config.UpdateRenderer(cmm::OverlayRendererMode::DirectComposition);
-    config.RequestAsyncSave();
-    SCROLL_CHECK(config.FlushPendingSave());
-    SCROLL_CHECK(config.Load().renderer == cmm::OverlayRendererMode::DirectComposition);
-    { std::ofstream file(path); file << "[Rendering]\nRenderer=Unknown\n"; }
-    SCROLL_CHECK(config.Load().renderer == cmm::OverlayRendererMode::Present);
-    config.SetPath(oldPath);
-    config.Load();
-    std::filesystem::remove(path);
     auto& registry = cmm::ModRegistry::Instance();
     registry.Clear();
     CrimsonModRegistration registration{};

@@ -5,24 +5,6 @@
 
 namespace cmm::hook {
 
-// 只有应用链继续提交而原生链持续缺席时才回退。两条链一起暂停不改变合成目标。
-// Fall back only when the app continues presenting without the native chain. A shared pause preserves the target.
-struct NativePresentActivity {
-    std::uint64_t lastNative = 0;
-    std::uint64_t firstUnanswered = 0;
-
-    void Native(std::uint64_t now) noexcept {
-        lastNative = now;
-        firstUnanswered = 0;
-    }
-
-    bool App(std::uint64_t now) noexcept {
-        if (!lastNative) return false;
-        if (!firstUnanswered) firstUnanswered = now;
-        return now <= firstUnanswered || now - firstUnanswered <= 5000;
-    }
-};
-
 // 同一把锁发布与读取完整帧快照，拒绝辅助窗口和代理原生呈现入口。
 // Publish and read a complete frame under one lock, rejecting auxiliary windows and native proxy presents.
 class FrameStats {

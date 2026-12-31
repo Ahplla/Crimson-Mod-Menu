@@ -1,6 +1,6 @@
-﻿#pragma once
+#pragma once
 
-// Crimson Route 原生 GPU 批处理器：正式运行时与自动基准共用同一份代码。
+// 原生 GPU 批处理器：正式运行时与自动基准共用同一份代码。
 // D3D11 与 D3D12 都直接绘制到调用方提供的目标。
 // 实心线和圆使用单像素覆盖的解析抗锯齿
 #include <windows.h>
@@ -21,7 +21,7 @@
 #include <utility>
 #include <vector>
 
-namespace crimson_route_gpu_batch {
+namespace cmm_gpu_batch_impl {
 
 struct Color {
   float red = 1.0f;
@@ -1053,7 +1053,7 @@ class Renderer {
     ID3DBlob* pixelCode = nullptr;
     ID3DBlob* errors = nullptr;
     HRESULT result = D3DCompile(
-        shaderSource, sizeof(shaderSource), "CrimsonRouteBatch", nullptr,
+        shaderSource, sizeof(shaderSource), "CmmGpuBatch", nullptr,
         nullptr, "VS", "vs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0,
         &vertexCode, &errors);
     if (errors) {
@@ -1062,7 +1062,7 @@ class Renderer {
     }
     if (SUCCEEDED(result)) {
       result = D3DCompile(
-          shaderSource, sizeof(shaderSource), "CrimsonRouteBatch", nullptr,
+          shaderSource, sizeof(shaderSource), "CmmGpuBatch", nullptr,
           nullptr, "PS", "ps_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0,
           &pixelCode, &errors);
       if (errors) {
@@ -1348,13 +1348,13 @@ class HdrOverlayCompositor {
     ID3DBlob* pixelCode = nullptr;
     ID3DBlob* errors = nullptr;
     HRESULT result = D3DCompile(
-        shaderSource, sizeof(shaderSource), "CrimsonRouteHdrCompositor",
+        shaderSource, sizeof(shaderSource), "CmmHdrCompositor",
         nullptr, nullptr, "VS", "vs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3,
         0, &vertexCode, &errors);
     Release(&errors);
     if (SUCCEEDED(result))
       result = D3DCompile(
-          shaderSource, sizeof(shaderSource), "CrimsonRouteHdrCompositor",
+          shaderSource, sizeof(shaderSource), "CmmHdrCompositor",
           nullptr, nullptr, "PS", "ps_5_0",
           D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &pixelCode, &errors);
     Release(&errors);
@@ -1791,13 +1791,13 @@ class D3D12Renderer {
     ID3DBlob* vertexCode = nullptr;
     ID3DBlob* pixelCode = nullptr;
     result = D3DCompile(
-        shaderSource, sizeof(shaderSource), "CrimsonRouteD3D12Batch",
+        shaderSource, sizeof(shaderSource), "CmmD3D12Batch",
         nullptr, nullptr, "VS", "vs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3,
         0, &vertexCode, &errors);
     Release(&errors);
     if (SUCCEEDED(result))
       result = D3DCompile(
-          shaderSource, sizeof(shaderSource), "CrimsonRouteD3D12Batch",
+          shaderSource, sizeof(shaderSource), "CmmD3D12Batch",
           nullptr, nullptr, "PS", "ps_5_0",
           D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &pixelCode, &errors);
     Release(&errors);
@@ -2182,12 +2182,12 @@ class D3D12TextCompositor {
         "if(mode>0.5)c=c*(white/80.0);return float4(c*a,a);}";
     ID3DBlob* vs = nullptr;
     ID3DBlob* ps = nullptr;
-    result = D3DCompile(shader, sizeof(shader), "CrimsonRouteD3D12Text",
+    result = D3DCompile(shader, sizeof(shader), "CmmD3D12Text",
                         nullptr, nullptr, "VS", "vs_5_0",
                         D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &vs, &errors);
     Release(&errors);
     if (SUCCEEDED(result))
-      result = D3DCompile(shader, sizeof(shader), "CrimsonRouteD3D12Text",
+      result = D3DCompile(shader, sizeof(shader), "CmmD3D12Text",
                           nullptr, nullptr, "PS", "ps_5_0",
                           D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &ps, &errors);
     Release(&errors);
@@ -2970,4 +2970,4 @@ class D3D12TextCompositor {
   static constexpr UINT64 kMinimumUploadCapacityBytes = 64u * 1024u;
 };
 
-}  // namespace crimson_route_gpu_batch
+}  // namespace cmm_gpu_batch_impl

@@ -11,14 +11,14 @@
 
 namespace cmm::hook {
 
-// 运行时 Hook 生命周期状态（对齐 CrimsonRoute g_runtimeHooksTornDown）
-// Runtime hook lifecycle states (aligned with CrimsonRoute g_runtimeHooksTornDown)
+// 运行时 Hook 生命周期状态
+// Runtime hook lifecycle states
 inline constexpr int kRuntimeHooksActive = 0;
 inline constexpr int kRuntimeHooksTeardownStarted = 1;
 inline constexpr int kRuntimeHooksTornDown = 2;
 
-// 单个函数 Hook 描述（对齐 CrimsonRoute FunctionHook）
-// Single function-hook descriptor (aligned with CrimsonRoute FunctionHook)
+// 单个函数 Hook 描述
+// Single function-hook descriptor
 struct FunctionHook {
     PVOID target = nullptr;
     PVOID* original = nullptr;
@@ -26,8 +26,8 @@ struct FunctionHook {
     bool installed = false;
 };
 
-// 批量 Hook 安装请求（对齐 CrimsonRoute FunctionHookRequest）
-// Batched hook installation request (aligned with CrimsonRoute FunctionHookRequest)
+// 批量 Hook 安装请求
+// Batched hook installation request
 struct FunctionHookRequest {
     FunctionHook* hook = nullptr;
     PVOID target = nullptr;
@@ -57,8 +57,8 @@ struct FunctionEntryDetour {
     const char* encoding = nullptr;
 };
 
-// 覆盖 MinHook、主模块 IAT 与窗口消息回调的在途调用计数守卫（对齐 CrimsonRoute ScopedRuntimeHookCall）
-// In-flight call counter guard covering MinHook, the host module IAT and window-message callbacks (aligned with CrimsonRoute ScopedRuntimeHookCall)
+// 覆盖 MinHook、主模块 IAT 与窗口消息回调的在途调用计数守卫
+// In-flight call counter guard covering MinHook, the host module IAT and window-message callbacks
 class ScopedRuntimeHookCall {
 public:
     ScopedRuntimeHookCall() noexcept;
@@ -81,8 +81,8 @@ bool WaitForRuntimeHookCallsToDrain(DWORD timeoutMilliseconds);
 // Reserve a rel32-reachable trampoline page early for a loaded module; an empty name selects the executable, and failure only disables this optional preparation.
 bool PrepareModuleHookMemory(const char* module_name_utf8);
 
-// 内存与入口跳板诊断辅助（对齐 CrimsonRoute）
-// Memory and entry-trampoline diagnostic helpers (aligned with CrimsonRoute)
+// 内存与入口跳板诊断辅助
+// Memory and entry-trampoline diagnostic helpers
 bool IsReadableImageMemory(const void* pointer, std::size_t size);
 bool IsCommittedExecutableDetourTarget(const void* address);
 bool DecodeFunctionEntryDetour(const std::uint8_t* entry, FunctionEntryDetour* detour);
@@ -93,8 +93,8 @@ const void* ResolveFunctionEntryDetourTarget(const void* entry, std::size_t maxH
 // Resolve the module name owning the given address
 const char* HookModuleNameForAddress(const void* address, char* buffer, std::size_t bufferSize);
 
-// 通用函数 Hook 事务层（对齐 CrimsonRoute InstallFunctionHooks / RemoveFunctionHooks）
-// Generic function-hook transaction layer (aligned with CrimsonRoute InstallFunctionHooks / RemoveFunctionHooks)
+// 通用函数 Hook 事务层
+// Generic function-hook transaction layer
 bool IsFunctionHookInstalled(const FunctionHook* hook);
 FunctionHookTargetState GetFunctionHookTargetState(const FunctionHook* hook, const void* target);
 // 批量排队安装（MH_QueueEnableHook + MH_ApplyQueued），失败时原子回滚

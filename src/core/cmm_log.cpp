@@ -573,39 +573,7 @@ void LogStartupEnvironment() {
         return TRUE;
     }, reinterpret_cast<LPARAM>(&monCount));
 
-    // 枚举 DXGI 适配器，挑选独显中 VRAM 最大的一个保存下来供采样使用
-    // Enumerate DXGI adapters and keep the discrete one with the most VRAM for later sampling
-    IDXGIFactory1* factory = nullptr;
-    if (SUCCEEDED(dxgi::CreateDiagnosticFactory(&factory)) && factory) {
-        SIZE_T bestMem = 0;
-        IDXGIAdapter3* bestAdapter = nullptr;
-        for (UINT idx = 0;; ++idx) {
-            IDXGIAdapter1* adp = nullptr;
-            if (factory->EnumAdapters1(idx, &adp) != S_OK) break;
-            if (!adp) continue;
-            DXGI_ADAPTER_DESC1 desc{};
-            if (SUCCEEDED(adp->GetDesc1(&desc))) {
-                // 软件适配器（如 WARP）不参与最佳适配器候选
-                // Software adapters (e.g. WARP) are excluded from best-adapter selection
-                const bool sw = (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0;
-                const std::uint64_t vram = desc.DedicatedVideoMemory / 1048576ull;
-                LogInfo("GPU: index=%u; model=%s; VRAM=%llu MiB; software=%s",
-                        idx, WideToUtf8(desc.Description).c_str(),
-                        static_cast<unsigned long long>(vram), sw ? "yes" : "no");
-                if (!sw && desc.DedicatedVideoMemory >= bestMem) {
-                    IDXGIAdapter3* cand = nullptr;
-                    if (SUCCEEDED(adp->QueryInterface(__uuidof(IDXGIAdapter3), reinterpret_cast<void**>(&cand))) && cand) {
-                        if (bestAdapter) bestAdapter->Release();
-                        bestAdapter = cand;
-                        bestMem = desc.DedicatedVideoMemory;
-                    }
-                }
-            }
-            adp->Release();
-        }
-        factory->Release();
-        ReplaceGpuAdapter(bestAdapter);
-    }
+
 }
 
 // 把地址格式化为“模块名+RVA (绝对地址)”，用于崩溃报告定位代码位置
@@ -1207,6 +1175,42 @@ void WriteModuleSnapshot() {
 } // 匿名命名空间在此结束
 // English: end of anonymous namespace
 
+void LogGpuEnvironment() {
+    // 枚举 DXGI 适配器，挑选独显中 VRAM 最大的一个保存下来供采样使用
+    // Enumerate DXGI adapters and keep the discrete one with the most VRAM for later sampling
+    IDXGIFactory1* factory = nullptr;
+    if (SUCCEEDED(dxgi::CreateDiagnosticFactory(&factory)) && factory) {
+        SIZE_T bestMem = 0;
+        IDXGIAdapter3* bestAdapter = nullptr;
+        for (UINT idx = 0;; ++idx) {
+            IDXGIAdapter1* adp = nullptr;
+            if (factory->EnumAdapters1(idx, &adp) != S_OK) break;
+            if (!adp) continue;
+            DXGI_ADAPTER_DESC1 desc{};
+            if (SUCCEEDED(adp->GetDesc1(&desc))) {
+                // 软件适配器（如 WARP）不参与最佳适配器候选
+                // Software adapters (e.g. WARP) are excluded from best-adapter selection
+                const bool sw = (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0;
+                const std::uint64_t vram = desc.DedicatedVideoMemory / 1048576ull;
+                LogInfo("GPU: index=%u; model=%s; VRAM=%llu MiB; software=%s",
+                        idx, WideToUtf8(desc.Description).c_str(),
+                        static_cast<unsigned long long>(vram), sw ? "yes" : "no");
+                if (!sw && desc.DedicatedVideoMemory >= bestMem) {
+                    IDXGIAdapter3* cand = nullptr;
+                    if (SUCCEEDED(adp->QueryInterface(__uuidof(IDXGIAdapter3), reinterpret_cast<void**>(&cand))) && cand) {
+                        if (bestAdapter) bestAdapter->Release();
+                        bestAdapter = cand;
+                        bestMem = desc.DedicatedVideoMemory;
+                    }
+                }
+            }
+            adp->Release();
+        }
+        factory->Release();
+        ReplaceGpuAdapter(bestAdapter);
+    }
+}
+
 // 初始化日志：按 DLL 路径生成带 UTC 时间戳的日志文件名，清理旧日志并启动写线程
 // Init logging: derive a UTC-timestamped log file name from the DLL path, prune old logs and start the writer thread
 void InitLog(void* module) {
@@ -1275,8 +1279,8 @@ void InitLog(void* module) {
     g_logging_enabled.store(ready, std::memory_order_release);
     if (!ready) return;
 
-    // 记录启动行（版本号、PID、日志路径），然后输出完整环境快照
-    // Log the startup line (version, PID, log path), then dump the full environment snapshot
+    // 先记录基础环境，图形探测等到首帧准备后执行。
+    // Record the basic environment now and defer graphics queries until frame preparation.
     LogInfo("Startup: Crimson Mod Menu loaded; version=%s; PID=%lu; log=%s",
             CRIMSON_MOD_MENU_VERSION_STRING, GetCurrentProcessId(),
             SanitizeLogToken(WideToUtf8(logPath)).c_str());
@@ -1490,7 +1494,9 @@ bool UninstallCrashHandler() {
         SetUnhandledExceptionFilter(g_prev_filter);
         g_prev_filter = nullptr;
     }
-    return thread_dump::Stop();
+    if (!thread_dump::Stop()) return false;
+    crash_capture::close_output();
+    return true;
 }
 
 // 可变参数日志接口：INFO 级别

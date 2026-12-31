@@ -12,7 +12,6 @@ add_executable(cmm_unit_tests
     test_main.cpp
     test_tab_scroll.cpp
     test_key_hints.cpp
-    test_dcomp_backend.cpp
     test_audit_regressions.cpp
     test_native_input.cpp
     test_hook_pool.cpp
@@ -75,7 +74,6 @@ add_executable(cmm_unit_tests
     test_deferred_target.cpp
     test_text_editor.cpp
     test_ime_text_store.cpp
-    test_present_backend.cpp
     test_radial_menu.cpp
     test_radial_favorites.cpp
     ${CMAKE_SOURCE_DIR}/minhook/src/buffer.c
@@ -109,11 +107,11 @@ add_executable(cmm_unit_tests
     ${CMAKE_SOURCE_DIR}/src/overlay/cmm_system_fonts.cpp
     ${CMAKE_SOURCE_DIR}/src/overlay/cmm_overlay_input.cpp
     ${CMAKE_SOURCE_DIR}/src/overlay/cmm_tsf_ime.cpp
-    ${CMAKE_SOURCE_DIR}/src/overlay/hook/cmm_present_compositor.cpp
-    ${CMAKE_SOURCE_DIR}/src/overlay/cmm_present_batch.cpp
+    ${CMAKE_SOURCE_DIR}/src/overlay/hook/cmm_gpu_compositor.cpp
     ${CMAKE_SOURCE_DIR}/src/overlay/hook/cmm_function_hooks.cpp
     ${CMAKE_SOURCE_DIR}/src/overlay/hook/cmm_managed_hooks.cpp
-    ${CMAKE_SOURCE_DIR}/src/overlay/hook/cmm_dxgi_present_hook.cpp
+    ${CMAKE_SOURCE_DIR}/src/overlay/hook/cmm_dxgi_hook.cpp
+    ${CMAKE_SOURCE_DIR}/src/ui_hook/cmm_ui_hook.cpp
     ${CMAKE_SOURCE_DIR}/src/overlay/hook/cmm_hook_diagnostics.cpp
     ${CMAKE_SOURCE_DIR}/src/overlay/ui/cmm_ui_theme.cpp
     ${CMAKE_SOURCE_DIR}/src/overlay/ui/cmm_ui_font_preview.cpp
@@ -132,9 +130,6 @@ add_executable(cmm_unit_tests
     ${CMAKE_SOURCE_DIR}/src/overlay/cmm_overlay.cpp
     ${CMAKE_SOURCE_DIR}/src/rendering/cmm_gfx.cpp
     ${CMAKE_SOURCE_DIR}/src/rendering/cmm_gpu_draw.cpp
-    ${CMAKE_SOURCE_DIR}/src/rendering/cmm_native_composition.cpp
-    ${CMAKE_SOURCE_DIR}/src/overlay/cmm_dcomp_device.cpp
-    ${CMAKE_SOURCE_DIR}/src/overlay/cmm_dcomp_render_target.cpp
     ${CMAKE_SOURCE_DIR}/src/resources/cmm_resources.rc
 )
 
@@ -162,7 +157,6 @@ target_link_libraries(cmm_unit_tests PRIVATE
     cmm_stb_vorbis
     d3d12
     d3d11
-    dcomp
     dxgi
     d3dcompiler
     xinput9_1_0

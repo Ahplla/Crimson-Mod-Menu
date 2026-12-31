@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstring>
 #include <mutex>
+#include <type_traits>
 #include <utility>
 
 namespace cmm::hook {
@@ -13,10 +14,11 @@ namespace cmm::hook {
 // One interface method may come from native and multiple proxy implementations; each entry owns a stable trampoline slot.
 template<class Fn, auto Handler> class MethodHookPool;
 
-template<class... Args, auto Handler>
-class MethodHookPool<HRESULT(STDMETHODCALLTYPE*)(Args...), Handler> {
+template<class Result, class... Args, auto Handler>
+class MethodHookPool<Result(STDMETHODCALLTYPE*)(Args...), Handler> {
 public:
-    using Fn = HRESULT(STDMETHODCALLTYPE*)(Args...);
+    static_assert(std::is_void_v<Result> || std::is_same_v<Result, HRESULT>);
+    using Fn = Result(STDMETHODCALLTYPE*)(Args...);
     static constexpr std::size_t kCapacity = 8;
 
     static bool Install(void* target) {
@@ -83,12 +85,14 @@ private:
     static auto& Entries() { static auto* entries = new std::array<Entry, kCapacity>{}; return *entries; }
     static auto& Mutex() { static auto* mutex = new std::mutex; return *mutex; }
 
-    template<std::size_t Slot> static HRESULT STDMETHODCALLTYPE Invoke(Args... args) noexcept {
+    template<std::size_t Slot> static Result STDMETHODCALLTYPE Invoke(Args... args) noexcept {
         ScopedRuntimeHookCall call;
         const auto original = Entries()[Slot].original;
-        if (!original) return E_FAIL;
-        try { return Handler(original, args...); }
-        catch (...) { return E_FAIL; }
+        if (original) {
+            try { return Handler(original, args...); }
+            catch (...) {}
+        }
+        if constexpr (!std::is_void_v<Result>) return E_FAIL;
     }
     template<std::size_t... Slots> static constexpr auto MakeDetours(std::index_sequence<Slots...>) {
         return std::array<Fn, kCapacity>{&Invoke<Slots>...};

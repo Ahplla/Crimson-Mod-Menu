@@ -5,6 +5,7 @@
 #include "overlay/cmm_overlay.h"
 #include "overlay/cmm_overlay_input.h"
 #include "overlay/cmm_overlay_renderer.h"
+#include "test_keyboard_state.h"
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
@@ -196,6 +197,7 @@ int TestHotkeyListeners() {
     release(); pressBoth(); HOTKEY_CHECK(events.count == 2);
     // 关闭后立即重开，按住产生的重复消息不应再次切换。
     // Reopen immediately after closing. Held-key repeats must not toggle again.
+    cmm::test::ScopedKeyboardState keyboard;
     hostInput.SetToggleBindings("F5", "Back,LeftShoulder");
     hostInput.HandleWin32Message(nullptr, WM_KEYDOWN, VK_F5, 1);
     HOTKEY_CHECK(hostInput.ConsumePendingAction() == cmm::OverlayAction::ToggleOpen);

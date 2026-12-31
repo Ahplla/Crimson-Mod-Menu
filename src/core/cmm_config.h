@@ -18,7 +18,6 @@ namespace cmm {
 // Gamepad icon appearance is independent of the input device and bindings, defaulting to Xbox.
 enum class GamepadIconStyle { Xbox, PlayStation, Auto };
 enum class MenuBackgroundMode { Automatic, Menu, Gameplay };
-enum class OverlayRendererMode { Present, DirectComposition };
 
 // 稳定收藏身份；整个模组和单个控件分别作为独立快捷入口。
 // Stable favorite identity; whole mods and individual controls form separate shortcuts.
@@ -30,13 +29,6 @@ struct RadialEntry {
 // 宿主自身配置（通过后台线程异步读写 CrimsonModMenu.ini，绝不在游戏线程执行磁盘 I/O）
 // Host's own config (read/written asynchronously via a background thread; never do disk I/O on the game thread)
 struct HostConfig {
-    // 后端只在启动时读取；后备模式使用独立硬件表面，不安装游戏图形钩子。
-    // Read the backend only at startup; fallback uses an independent hardware surface without installing game graphics hooks.
-    OverlayRendererMode renderer = OverlayRendererMode::Present;
-    bool isolate_direct_composition = false;
-    // 默认在插帧前提交整个菜单与叠加层，关闭后回退到仅当模组请求 CRIMSON_OVERLAY_PRE_FG 时才走插帧前
-    // Submit the menu and overlays before frame generation by default; when off, only use pre-FG if a mod requests CRIMSON_OVERLAY_PRE_FG
-    bool pre_frame_generation = true;
     // 不透明度是原生背景强度的百分比；自动模式只切换背景，不覆盖玩家保存的值。
     // Opacity is a percentage of the native backdrop strength; automatic mode switches backgrounds without overwriting saved values.
     MenuBackgroundMode menu_background = MenuBackgroundMode::Automatic;
@@ -74,8 +66,8 @@ struct HostConfig {
     // 默认 F5，以可读按键名称存储。
     // Default F5, stored as a readable key name.
     std::string toggle_key = "F5";
-    // 默认 LB + View，使用 CrimsonRoute 的逗号分隔名称。
-    // Default LB + View, using CrimsonRoute's comma-separated names.
+    // 默认 LB + View，使用逗号分隔名称。
+    // Default LB + View, using comma-separated names.
     std::string gamepad_toggle = "Back,LeftShoulder";
     // 轮盘快捷菜单：按住键盘键或手柄组合打开，默认 F6 与 RB + View，不与菜单开关键冲突。
     // Radial quick menu: opened by holding a key or pad combo, default F6 and RB + View, distinct from the menu toggle.
@@ -209,8 +201,6 @@ public:
     void UpdateShowOrphanedIniMods(bool enabled);
     void UpdateLoggingEnabled(bool enabled);
     void UpdateUiSoundVolume(unsigned percent);
-    void UpdateRenderer(OverlayRendererMode renderer);
-    void UpdatePreFrameGeneration(bool enabled);
     void UpdateMenuBackground(MenuBackgroundMode mode);
     void UpdateMenuBackgroundOpacity(unsigned percent);
     void UpdateRadialBackgroundOpacity(unsigned percent);

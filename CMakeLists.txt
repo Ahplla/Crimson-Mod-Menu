@@ -106,9 +106,9 @@ set(CMM_CORE_SOURCES
     src/overlay/cmm_tsf_ime.cpp
     src/overlay/hook/cmm_function_hooks.cpp
     src/overlay/hook/cmm_managed_hooks.cpp
-    src/overlay/hook/cmm_present_compositor.cpp
-    src/overlay/cmm_present_batch.cpp
-    src/overlay/hook/cmm_dxgi_present_hook.cpp
+    src/overlay/hook/cmm_gpu_compositor.cpp
+    src/overlay/hook/cmm_dxgi_hook.cpp
+    src/ui_hook/cmm_ui_hook.cpp
     src/overlay/hook/cmm_hook_diagnostics.cpp
     src/overlay/ui/cmm_ui_theme.cpp
     src/overlay/ui/cmm_ui_font_preview.cpp
@@ -127,9 +127,6 @@ set(CMM_CORE_SOURCES
     src/overlay/cmm_overlay.cpp
     src/rendering/cmm_gfx.cpp
     src/rendering/cmm_gpu_draw.cpp
-    src/rendering/cmm_native_composition.cpp
-    src/overlay/cmm_dcomp_device.cpp
-    src/overlay/cmm_dcomp_render_target.cpp
     src/resources/cmm_resources.rc
 )
 
@@ -180,7 +177,6 @@ target_link_libraries(CrimsonModMenu PRIVATE
     cmm_stb_vorbis
     d3d12
     d3d11
-    dcomp
     dxgi
     d3dcompiler
     xinput9_1_0

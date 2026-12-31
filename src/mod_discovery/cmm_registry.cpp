@@ -76,10 +76,6 @@ bool SameSettingValue(const OwnedSettingValue& a, const OwnedSettingValue& b) {
 // 在首次编辑前复制基线，使改回原值、内容刷新和字符串生命周期均得到正确处理。
 // Copy the baseline before the first edit to handle reverted values, content refreshes and string lifetimes.
 void RememberRestartBaseline(RegisteredMod& mod, const std::string& tab, const RegisteredItem& item) {
-    // 宿主渲染器异步保存。比较实际写入的配置，让重试和被替换的请求共用同一基准。
-    // The host renderer is committed asynchronously. Compare the actual INI snapshots
-    // in FlushPendingSave so retries and superseded requests share the same baseline.
-    if (mod.mod_id == kHostModId && item.key == kHostRendererKey) return;
     if (item.requires_restart && !item.read_only && item.current_value.type != CRIMSON_VALUE_NONE &&
         !mod.managed_tabs.contains(tab)) {
         auto [change, inserted] = mod.restart_baselines.try_emplace(tab + "\n" + item.key,
@@ -2393,28 +2389,6 @@ static void ShowRestartToast(const std::string& mod_id, const std::string& displ
     ModRegistry::Instance().ShowToast(mod_id, &toast);
 }
 
-void ModRegistry::NotifyHostRendererSaved() {
-    if (HostConfigStore::Instance().GetSnapshot().auto_save) {
-        std::string displayName;
-        {
-            std::lock_guard lock(m_mutex);
-            for (const auto& mod : m_mods) if (mod.mod_id == kHostModId) {
-                displayName = mod.mod_name.empty() ? mod.fallback_name : mod.mod_name;
-                break;
-            }
-        }
-        ShowRestartToast(kHostModId, displayName);
-        return;
-    }
-    auto notice = MakeRestartNotice(kHostModId);
-    std::lock_guard lock(m_mutex);
-    for (const auto& mod : m_mods) if (mod.mod_id == kHostModId) {
-        QueueRestartNoticeLocked(mod, std::move(notice));
-        ++m_revision;
-        return;
-    }
-}
-
 // 保存 Mod：导出已加载普通页签的可保存条目，模组负责合并完整配置。
 // Save the mod: export eligible values from loaded ordinary tabs; the mod merges its complete configuration.
 bool ModRegistry::SaveMod(std::size_t mod_index, const char* expected_mod, bool auto_save) {
@@ -3296,7 +3270,6 @@ bool ModRegistry::SetOverlayLayer(const std::string& mod_id, const std::string& 
         it->render_fn = layer->on_render;
         it->present = present;
         it->user_data = layer->user_data;
-        it->prefer_pre_fg = (layer->fields & CRIMSON_OVERLAY_PRE_FG) != 0;
     }
     if (layer->fields & CRIMSON_OVERLAY_ORDER) it->z_order = layer->z_order;
     if (layer->fields & CRIMSON_OVERLAY_ENABLED) it->enabled = layer->enabled != 0;
@@ -3496,14 +3469,6 @@ bool ModRegistry::HasEnabledOverlayLayers() const {
     std::lock_guard<std::mutex> lock(m_mutex);
     for (const auto& l : m_overlay_layers) {
         if (l.enabled && l.render_fn && !ModDisabledLocked(l.mod_id)) return true;
-    }
-    return false;
-}
-
-bool ModRegistry::HasEnabledPreFgOverlayLayers() const {
-    std::lock_guard<std::mutex> lock(m_mutex);
-    for (const auto& l : m_overlay_layers) {
-        if (l.enabled && (l.render_fn || l.present) && l.prefer_pre_fg && !ModDisabledLocked(l.mod_id)) return true;
     }
     return false;
 }

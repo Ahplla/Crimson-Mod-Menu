@@ -43,9 +43,6 @@ enum class HookDiagnosticMask : std::uint8_t {
     // dxgi.dll 导出钩子
     // dxgi.dll export hooks
     DxgiFactoryExport,
-    // sl.interposer.dll 导出钩子
-    // sl.interposer.dll export hooks
-    StreamlineFactoryExport,
     // IDXGIFactory 方法钩子
     // IDXGIFactory method hooks
     DxgiFactory,
@@ -77,15 +74,12 @@ struct HookDiagnosticEntry {
 
 // 与日志共用的唯一清单；新增 Hook 时只在这里补一条
 // The single catalog shared with the log; add new hooks here only
-inline constexpr std::array<HookDiagnosticEntry, 27> kHookDiagnosticsCatalog{{
+inline constexpr std::array<HookDiagnosticEntry, 24> kHookDiagnosticsCatalog{{
     {"game_swap_chain", HookDiagnosticGroup::Runtime, HookDiagnosticMask::RuntimeSwapChain, 0x1u, false},
     {"window_subclass", HookDiagnosticGroup::Runtime, HookDiagnosticMask::RuntimeSubclass, 0x1u, true},
     {"dxgi_create_factory", HookDiagnosticGroup::DxgiFactoryExport, HookDiagnosticMask::DxgiFactoryExport, 0x1u, false},
     {"dxgi_create_factory1", HookDiagnosticGroup::DxgiFactoryExport, HookDiagnosticMask::DxgiFactoryExport, 0x2u, false},
     {"dxgi_create_factory2", HookDiagnosticGroup::DxgiFactoryExport, HookDiagnosticMask::DxgiFactoryExport, 0x4u, false},
-    {"streamline_create_factory", HookDiagnosticGroup::DxgiFactoryExport, HookDiagnosticMask::StreamlineFactoryExport, 0x1u, true},
-    {"streamline_create_factory1", HookDiagnosticGroup::DxgiFactoryExport, HookDiagnosticMask::StreamlineFactoryExport, 0x2u, true},
-    {"streamline_create_factory2", HookDiagnosticGroup::DxgiFactoryExport, HookDiagnosticMask::StreamlineFactoryExport, 0x4u, true},
     {"factory_create_swap_chain", HookDiagnosticGroup::DxgiFactory, HookDiagnosticMask::DxgiFactory, 0x1u, true},
     {"factory_create_swap_chain_for_hwnd", HookDiagnosticGroup::DxgiFactory, HookDiagnosticMask::DxgiFactory, 0x2u, false},
     {"factory_create_swap_chain_for_core_window", HookDiagnosticGroup::DxgiFactory, HookDiagnosticMask::DxgiFactory, 0x4u, true},
