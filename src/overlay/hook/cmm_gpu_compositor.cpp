@@ -1229,17 +1229,15 @@ rendering::GpuDraw12* GpuBackend::EnsureDraw12(bool hdrPq) {
     return &draw;
 }
 
-// 共享资源只在前一队列完成后换手，绝不向游戏队列插入跨队列等待。
-// Transfer shared resources only after the previous queue completes. Never enqueue a cross-queue wait.
-std::size_t GpuBackend::AvailableSlot(ID3D12CommandQueue* queue, bool& queueChanged) noexcept {
-    if (!queue || !m_fence || m_completionSignalPending || PendingUiList()) return kFrameSlots;
+// 每个槽位都必须等自己的围栏完成。只有自行提交时才能在录制前判断队列是否切换。
+// Every slot needs its own completed fence. Only host submissions know the execution queue at recording time.
+std::size_t GpuBackend::AvailableSlot(bool queueChanged) noexcept {
+    if (!m_fence || m_completionSignalPending || PendingUiList()) return kFrameSlots;
     const UINT64 completed = m_fence->GetCompletedValue();
     if (completed == UINT64_MAX) {
         m_gpuSubmitFailed.store(true, std::memory_order_release);
         return kFrameSlots;
     }
-    queueChanged = queue != m_lastSubmitQueue &&
-        (!m_lastSubmitQueue || !SameCanonicalComIdentity(queue, m_lastSubmitQueue));
     if (queueChanged && completed < m_nextFenceValue) {
         ++m_audit.deferredQueueSwitches;
         return kFrameSlots;
@@ -1250,6 +1248,26 @@ std::size_t GpuBackend::AvailableSlot(ID3D12CommandQueue* queue, bool& queueChan
     }
     ++m_audit.busySlots;
     return kFrameSlots;
+}
+
+// 只比较实际执行游戏列表的队列。换队列时先排入等待，保证共享图集和围栏值按提交顺序更新。
+// Compare actual game execution queues only. Order shared atlas updates and fence values before switching queues.
+bool GpuBackend::PrepareUiQueue(ID3D12CommandQueue* queue) noexcept {
+    if (!m_lastSubmitQueue || queue == m_lastSubmitQueue ||
+        m_fence->GetCompletedValue() >= m_nextFenceValue ||
+        SameCanonicalComIdentity(queue, m_lastSubmitQueue)) return true;
+
+    ++m_audit.uiQueueWaits;
+    const HRESULT hr = queue->Wait(m_fence, m_nextFenceValue);
+    if (SUCCEEDED(hr)) return true;
+
+    // 游戏列表已封口，不能撤回绘制。仅当 GPU 拒绝等待时才同步等候此前已提交的信号。
+    // A closed game list cannot be edited. Only block on the prior signal if the GPU rejects the queued wait.
+    LogWarn("native_ui_queue_wait_failed=0x%08X", static_cast<unsigned>(hr));
+    if (SUCCEEDED(m_d3d12Device->GetDeviceRemovedReason()) &&
+        SUCCEEDED(m_fence->SetEventOnCompletion(m_nextFenceValue, nullptr))) return true;
+    m_gpuSubmitFailed.store(true, std::memory_order_release);
+    return false;
 }
 
 // 只有原始 ExecuteCommandLists 返回后才在实际队列上标记完成。重置或关闭失败意味着录制已取消。
@@ -1313,8 +1331,11 @@ bool GpuBackend::SubmitD3D12(const PresentTarget& present,
         return true;
     }
 
-    bool queueChanged = false;
-    const auto slot = AvailableSlot(activeQueue, queueChanged);
+    // 交换链队列可能仅负责呈现。游戏列表在 ExecuteCommandLists 时才确定执行队列。
+    // The swap chain queue may only present. A game list gets its execution queue at ExecuteCommandLists.
+    const bool queueChanged = !present.uiList && activeQueue != m_lastSubmitQueue &&
+        !SameCanonicalComIdentity(activeQueue, m_lastSubmitQueue);
+    const auto slot = AvailableSlot(queueChanged);
     if (slot == kFrameSlots) return false;
 
     if (!swapChain || !m_rtvHeap || !present.Current("acquire")) return false;

@@ -25,7 +25,7 @@ struct Candidate {
 };
 
 using Submit = void (*)(ID3D12GraphicsCommandList*, std::span<const Candidate>) noexcept;
-
+using BeforeExecute = void (*)(ID3D12CommandList*, ID3D12CommandQueue*) noexcept;
 using Finish = void (*)(ID3D12CommandList*, ID3D12CommandQueue*) noexcept;
 
 // 每位对应一个游戏 UI 颜色附件。最后一次完整转换决定插入后的恢复状态。
@@ -78,7 +78,7 @@ struct Pass {
     bool Unique() const noexcept { return finished && !(finished & (finished - 1)); }
 };
 
-void Start(bool enabled, Submit submit, Finish finish) noexcept;
+void Start(bool enabled, Submit submit, Finish finish, BeforeExecute beforeExecute = nullptr) noexcept;
 void Install(ID3D12CommandQueue* queue) noexcept;
 void ResetTargets() noexcept;
 void Tag(unsigned type, ID3D12Resource* resource) noexcept;

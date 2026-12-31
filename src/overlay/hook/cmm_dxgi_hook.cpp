@@ -700,6 +700,13 @@ bool OwnsNativeWindow(HWND window) noexcept {
            reinterpret_cast<HMODULE>(GetClassLongPtrW(window, GCLP_HMODULE)) == GetModuleHandleW(nullptr);
 }
 
+void BeforeGameUiExecute(ID3D12CommandList* list, ID3D12CommandQueue* queue) noexcept {
+    if (g_backend.PendingUiList() != list || g_recordingOverlay) return;
+    RecordingScope recording;
+    std::lock_guard lock(g_overlayRenderMutex);
+    if (g_backend.PendingUiList() == list && !g_backend.PrepareUiQueue(queue)) ++g_uiFailures;
+}
+
 void FinishGameUi(ID3D12CommandList* list, ID3D12CommandQueue* queue) noexcept {
     if (!list || g_backend.PendingUiList() != list || g_recordingOverlay) return;
     RecordingScope recording;
@@ -836,6 +843,8 @@ void InsertAfterGameUi(ID3D12GraphicsCommandList* list, std::span<const native_u
             g_rendererRetryAfterTick.store(now + 250);
             if (!g_uiFailures.fetch_add(1)) LogWarn("native_ui_submit_failed=1");
             if (g_closeCb) g_closeCb(true);
+        } else if (result.keepOpen) {
+            ++g_uiSkipped;
         }
         if (!result.keepOpen && g_closeCb) g_closeCb(false);
     } catch (...) {
@@ -1570,7 +1579,7 @@ bool DxgiPresentHookEngine::Start(HMODULE selfModule,
     g_uiSubmissions = g_uiFrames = g_uiSkipped = g_uiFailures = 0;
     g_lastUiFrame = 0;
     g_uiWindowMiss = g_uiMultiSelected = g_uiAttachmentMiss = 0;
-    native_ui::Start(true, InsertAfterGameUi, FinishGameUi);
+    native_ui::Start(true, InsertAfterGameUi, FinishGameUi, BeforeGameUiExecute);
     LogInfo("native_ui_only=1 present_hooks=0 post_fg=0 dcomp_fallback=0");
     if (g_traceXe) g_uiTrace.Reset();
     g_selfModule = selfModule;
@@ -1641,6 +1650,14 @@ void DxgiPresentHookEngine::PollLateLoadedStreamline() {
                     g_uiMultiSelected.load(), g_uiAttachmentMiss.load(), g_uiWindowMiss.load());
             LogInfo("native_ui_output frames=%u inserted=%u skipped=%u failures=%u",
                     g_uiFrames.load(), g_uiSubmissions.load(), g_uiSkipped.load(), g_uiFailures.load());
+            std::unique_lock lock(g_overlayRenderMutex, std::try_to_lock);
+            if (lock) {
+                const auto audit = g_backend.AuditSnapshot();
+                lock.unlock();
+                LogInfo("native_ui_queue waits=%u deferred=%u busy_slots=%u drawn=%u empty=%u",
+                        audit.uiQueueWaits, audit.deferredQueueSwitches, audit.busySlots,
+                        audit.drawnFrames, audit.emptyFrames);
+            }
         }
     }
     if (!IsRuntimeHooksActive()) return;

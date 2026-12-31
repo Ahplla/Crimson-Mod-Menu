@@ -191,6 +191,7 @@ public:
         unsigned drawnFrames = 0;              // 真正画上实例的帧数 / frames that drew instances
         unsigned emptyFrames = 0;              // 没有任何实例的帧数 / frames submitted without instances
         unsigned clearedWithoutInstances = 0;  // 清屏却没有实例的帧数 / frames cleared without instances
+        unsigned uiQueueWaits = 0;
     };
     SubmitAudit AuditSnapshot() const noexcept { return m_audit; }
 #ifdef CMM_UNIT_TESTS
@@ -202,6 +203,7 @@ public:
     bool RefreshBoundColorSpace(std::uintptr_t chainIdentity, DXGI_COLOR_SPACE_TYPE color, bool supported);
     IDXGISwapChain* GetBoundSwapChain() const noexcept { return m_swapChain; }
     ID3D12CommandList* PendingUiList() const noexcept { return m_inlineList.load(std::memory_order_acquire); }
+    bool PrepareUiQueue(ID3D12CommandQueue* queue) noexcept;
     bool FinishUiList(ID3D12CommandList* list, ID3D12CommandQueue* queue) noexcept;
     HWND GetBoundWindow() const noexcept { return m_hwnd; }
     UINT GetWidth() const noexcept { return m_width; }
@@ -254,7 +256,7 @@ private:
     // 创建或重建尺寸相关的 D3D12 叠加层与场景纹理及其 RTV/SRV 描述符
     // Create or recreate size-dependent D3D12 overlay and scene textures along with their RTV/SRV descriptors
     bool CreateD3D12OverlayTargets();
-    std::size_t AvailableSlot(ID3D12CommandQueue* queue, bool& queueChanged) noexcept;
+    std::size_t AvailableSlot(bool queueChanged) noexcept;
     // 按格式与窗口配置交换链色彩空间（SDR sRGB / scRGB / HDR10 PQ）
     // Configure the swap-chain color space for the format and window (SDR sRGB / scRGB / HDR10 PQ)
     void ConfigureColorSpace(DXGI_FORMAT fmt, HWND wnd,

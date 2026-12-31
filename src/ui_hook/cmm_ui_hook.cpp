@@ -55,6 +55,7 @@ Replay replay = nullptr;
 void* playbackEntry = nullptr;
 void* entry = nullptr;
 Submit submitBatch = nullptr;
+BeforeExecute beforeExecuteBatch = nullptr;
 Finish finishBatch = nullptr;
 std::atomic<unsigned> closedUi{}, stillTarget{}, transitioned{}, badResource{}, multiple{}, noEligible{};
 thread_local bool hostSubmission = false;
@@ -426,6 +427,7 @@ void STDMETHODCALLTYPE Execute(ExecuteFn original, Queue* queue, UINT count, ID3
     static thread_local void** lastTable = nullptr;
     for (UINT i = 0; i < count; ++i) {
         if (!lists[i]) continue;
+        if (beforeExecuteBatch) beforeExecuteBatch(lists[i], queue);
         auto** table = *reinterpret_cast<void***>(lists[i]);
         if (table == lastTable) continue;
         lastTable = table;
@@ -547,7 +549,7 @@ unsigned ObserveTag(ID3D12CommandList* list, ID3D12Resource* resource) noexcept 
     return 2;
 }
 
-void Start(bool enabled, Submit submit, Finish finish) noexcept {
+void Start(bool enabled, Submit submit, Finish finish, BeforeExecute beforeExecute) noexcept {
     bindings = enabled ? DiscoverUi(scanner::OpenModuleImage(nullptr)) : UiBindings{};
     entry = bindings ? reinterpret_cast<void*>(bindings.renderer) : nullptr;
     playbackEntry = bindings ? reinterpret_cast<void*>(bindings.playback) : nullptr;
@@ -555,6 +557,7 @@ void Start(bool enabled, Submit submit, Finish finish) noexcept {
         LogInfo("native_ui_scan ready=%d renderer=%d playback=%d recorder=%d gpu=%d",
                 int(bool(bindings)), !!bindings.renderer, !!bindings.playback, !!bindings.record, !!bindings.gpuDraw);
     submitBatch = submit;
+    beforeExecuteBatch = beforeExecute;
     finishBatch = finish;
     closedUi = stillTarget = transitioned = badResource = multiple = noEligible = 0;
     attempted.store(false, std::memory_order_release);
@@ -607,6 +610,7 @@ void Stop() noexcept {
     entry = nullptr;
     playbackEntry = nullptr;
     submitBatch = nullptr;
+    beforeExecuteBatch = nullptr;
     finishBatch = nullptr;
     closeMethods.Clear();
     resetMethods.Clear();
