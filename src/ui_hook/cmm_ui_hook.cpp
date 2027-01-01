@@ -283,11 +283,49 @@ void Render(void* self, void* context, int first, int last) {
     ++marked;
 }
 
+const void* NextRelay(const std::uint8_t* address) noexcept {
+    __try {
+        FunctionEntryDetour relay{};
+        return DecodeFunctionEntryDetour(address, &relay) ? relay.destination : nullptr;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return nullptr;
+    }
+}
+
+// Only the actual ExecuteCommandLists method can use the existing MinHook
+// chaining path. Preserve the previous transfer as the original call. Never
+// install on the other module or on the intermediate relay.
+bool CanChainExecute(void* target, const FunctionEntryDetour& redirect) noexcept {
+    if (redirect.overwrittenBytes != 5 || !redirect.encoding ||
+        std::strcmp(redirect.encoding, "rel32_jump") != 0) return false;
+    const auto moduleOf = [](const void* address) {
+        HMODULE module{};
+        GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+            GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            reinterpret_cast<LPCWSTR>(address), &module);
+        return module;
+    };
+    const auto original = moduleOf(target);
+    const auto self = moduleOf(&installed);
+    if (!original || !self || original == self) return false;
+    const auto* cursor = redirect.destination;
+    for (unsigned hop = 0; hop != 4 && cursor; ++hop) {
+        if (cursor == target) return false;
+        if (const auto owner = moduleOf(cursor)) {
+            return owner != original && owner != self;
+        }
+        cursor = static_cast<const std::uint8_t*>(NextRelay(cursor));
+    }
+    return false;
+}
+
+std::atomic<bool> awaitingExecute{};
 // 驱动可以在 Reset 后切换方法表。回调只收集地址，后台维护线程安装各自的跳板。
 // Drivers can switch method tables on Reset. Collect addresses here and install separate trampolines on the worker.
 struct Methods {
     std::array<std::atomic<void*>, 8> targets{};
     unsigned processed = 0;
+    bool available = false;
     void Notice(void* target) noexcept {
         if (!target) return;
         for (auto& item : targets) {
@@ -302,17 +340,25 @@ struct Methods {
             if (!target) break;
             ++processed;
             FunctionEntryDetour redirect{};
-            const bool ready = IsCommittedExecutableDetourTarget(target) &&
-                !DecodeFunctionEntryDetour(static_cast<const std::uint8_t*>(target), &redirect) &&
-                Pool::Install(target);
+            HookInstallDiagnostic detail{};
+            bool ready = false;
+            if (!IsCommittedExecutableDetourTarget(target)) detail.reason = "invalid_executable_target";
+            else if (DecodeFunctionEntryDetour(static_cast<const std::uint8_t*>(target), &redirect)) {
+                if (std::strcmp(name, "execute") == 0 && CanChainExecute(target, redirect)) {
+                    ready = Pool::Install(target, &detail);
+                    if (ready) detail.reason = "installed_chained";
+                } else detail.reason = "preexisting_redirect";
+            } else ready = Pool::Install(target, &detail);
+            available |= ready;
             char module[96]{};
-            LogInfo("native_ui_method=%s variant=%u ready=%d module=%s", name, processed, ready,
-                    HookModuleNameForAddress(target, module, sizeof(module)));
-            if (!ready && processed == 1) return false;
+            LogInfo("native_ui_method=%s variant=%u ready=%d module=%s reason=%s status=%s",
+                    name, processed, ready, HookModuleNameForAddress(target, module, sizeof(module)),
+                    detail.reason, detail.status);
         }
-        return true;
+        return available;
     }
     void Clear() noexcept {
+        available = false;
         processed = 0;
         for (auto& item : targets) item.store(nullptr);
     }
@@ -454,6 +500,17 @@ bool InstallMethods() {
            executeMethods.Install<ExecutePool>("execute");
 }
 
+bool AttachRenderer() {
+    FunctionEntryDetour redirect{};
+    return IsCommittedExecutableDetourTarget(entry) && IsCommittedExecutableDetourTarget(playbackEntry) &&
+        !DecodeFunctionEntryDetour(static_cast<const std::uint8_t*>(playbackEntry), &redirect) &&
+        !DecodeFunctionEntryDetour(static_cast<const std::uint8_t*>(entry), &redirect) &&
+        InstallFunctionHooks({{&playbackHook, playbackEntry, reinterpret_cast<void*>(&Playback),
+                               reinterpret_cast<void**>(&replay)},
+                              {&rendererHook, entry, reinterpret_cast<void*>(&Render),
+                               reinterpret_cast<void**>(&render)}});
+}
+
 bool Attach(Queue* queue) {
     Microsoft::WRL::ComPtr<Device> device;
     Microsoft::WRL::ComPtr<ID3D12CommandAllocator> allocator;
@@ -471,14 +528,7 @@ bool Attach(Queue* queue) {
     closeMethods.Notice(Method(list.Get(), 9));
     barrierMethods.Notice(Method(list.Get(), 26));
     if (FAILED(list->Close()) || !InstallMethods()) return false;
-    FunctionEntryDetour redirect{};
-    return IsCommittedExecutableDetourTarget(entry) && IsCommittedExecutableDetourTarget(playbackEntry) &&
-        !DecodeFunctionEntryDetour(static_cast<const std::uint8_t*>(playbackEntry), &redirect) &&
-        !DecodeFunctionEntryDetour(static_cast<const std::uint8_t*>(entry), &redirect) &&
-        InstallFunctionHooks({{&playbackHook, playbackEntry, reinterpret_cast<void*>(&Playback),
-                               reinterpret_cast<void**>(&replay)},
-                              {&rendererHook, entry, reinterpret_cast<void*>(&Render),
-                               reinterpret_cast<void**>(&render)}});
+    return AttachRenderer();
 }
 }
 
@@ -491,6 +541,20 @@ ID3D12Resource* Candidate::Acquire() const noexcept {
 bool Active() noexcept { return installed.load(std::memory_order_acquire) && IsRuntimeHooksActive(); }
 
 void PollDiagnostics() noexcept {
+    // A rejected first queue must not discard a later independent implementation.
+    // Do not retry a known-unsafe target or keep a queue reference after resize.
+    if (awaitingExecute.load(std::memory_order_acquire) && IsRuntimeHooksActive() &&
+        executeMethods.processed < executeMethods.targets.size() &&
+        executeMethods.targets[executeMethods.processed].load(std::memory_order_acquire)) {
+        try {
+            if (executeMethods.Install<ExecutePool>("execute")) {
+                awaitingExecute.store(false, std::memory_order_release);
+                const bool ok = AttachRenderer();
+                installed.store(ok, std::memory_order_release);
+                LogInfo("native_ui_stage=alternate_queue native_ui_hooks=%d", int(ok));
+            }
+        } catch (...) { LogWarn("native_ui_stage=alternate_queue reason=exception"); }
+    }
     if (!Active()) return;
     try { InstallMethods(); } catch (...) {}
     if (GetTickCount64() < nextReport) return;
@@ -560,6 +624,7 @@ void Start(bool enabled, Submit submit, Finish finish, BeforeExecute beforeExecu
     beforeExecuteBatch = beforeExecute;
     finishBatch = finish;
     closedUi = stillTarget = transitioned = badResource = multiple = noEligible = 0;
+    awaitingExecute.store(false, std::memory_order_release);
     attempted.store(false, std::memory_order_release);
     scopes = 0;
     outputSequence = 0;
@@ -588,12 +653,21 @@ void Install(Queue* queue) noexcept {
         return;
     }
     bool ok = false;
-    try { ok = Attach(queue); } catch (...) {}
+    try { ok = Attach(queue); }
+    catch (...) { LogWarn("native_ui_stage=attach reason=exception"); }
     installed.store(ok, std::memory_order_release);
     LogInfo("native_ui_hooks=%d", ok);
+    if (!ok) {
+        const bool wait = executeMethods.processed && !executeMethods.available &&
+                          closeMethods.available && barrierMethods.available && resetMethods.available;
+        LogWarn("native_ui_stage=attach result=failed execute_variants=%u retry=%s",
+                executeMethods.processed, wait ? "alternate_queue" : "unavailable");
+        awaitingExecute.store(wait, std::memory_order_release);
+    }
 }
 
 void AppendHooks(std::vector<FunctionHook*>& out) {
+    awaitingExecute.store(false, std::memory_order_release);
     installed.store(false, std::memory_order_release);
     out.push_back(&rendererHook);
     out.push_back(&playbackHook);
