@@ -21,15 +21,15 @@ Open only the references relevant to the task. Paths in the table below are rela
 | Registration, controls, and safety | wiki/Registration.md, wiki/Settings.md, wiki/Controls.md, wiki/Safety.md, tests/sample_mod/sample_mod.cpp |
 | Persistence, files, and logging | wiki/Host-Persistence.md, wiki/External-INI.md, wiki/Managed-Files.md, wiki/Logging.md |
 | Input, localization, and enable state | wiki/Bindings.md, wiki/Hotkeys.md, wiki/Localization.md, wiki/Enabling-Mods.md, include/crimson_mod_menu_enable_api.h |
-| Drawing, custom pages and key hints | wiki/Drawing-API.md, wiki/Overlays.md, wiki/Pages.md, wiki/Actions-and-Layout.md |
+| Drawing, custom pages and key hints | wiki/Rendering.md, wiki/Drawing-API.md, wiki/Overlays.md, wiki/Pages.md, wiki/Actions-and-Layout.md |
 | Hooks and memory scanning | wiki/Hooks-and-Scanning.md, wiki/Callback-Timeouts.md |
 
 ## Core Rules
 
 1. Never connect inside DllMain: initialize outside the Windows loader lock (for example via crimson::ModRunner).
-2. Negotiate safely: pass GetModuleHandleW(L"CrimsonModMenu.asi") explicitly, zero initialize CrimsonModMenuApiV1, check CRIMSON_API_HAS(api, member) before calling optional operations, and keep CrimsonModMenu.asi loaded while API pointers are in use. Use [Connection.hpp](assets/Connection.hpp) when extra validation across all advertised pointer slots in the target SDK is needed (it inspects candidate.struct_size dynamically without hardcoded member lists).
-3. Support standalone fallback when appropriate: if CrimsonModMenu.asi is absent or incompatible and the mod supports standalone mode, fall back cleanly without crashing.
-4. Keep callbacks fast and exception safe: catch all C++ exceptions at the ABI boundary, defer heavy gameplay or disk I O off UI & render callbacks, and drain or stop callbacks before freeing state on shutdown (unregister_mod, never CrimsonModMenu_Shutdown).
+2. For manual API negotiation, pass GetModuleHandleW(L"CrimsonModMenu.asi") explicitly and zero-initialize CrimsonModMenuApiV1. Use [Connection.hpp](assets/Connection.hpp) to validate all advertised slots. Check CRIMSON_API_HAS(api, member) for optional calls and keep the host loaded while using its pointers.
+3. Preserve standalone mode when the host is absent or incompatible. For raw registration, use crimson::v1::ModHostSession only if the target header provides it (wiki/Cpp.md). Keep mod_id alive through unregistration.
+4. Keep callbacks fast and exception safe: catch all C++ exceptions at the ABI boundary, move heavy work and disk I/O off UI and render callbacks, and drain or stop callbacks before freeing state on shutdown (unregister_mod, never CrimsonModMenu_Shutdown).
 5. Choose the right persistence model: prefer host managed persistence (EnableHostPersistence & GetStoredValue) for new mods; use mod owned INI + set_discard_callback (or crimson::App::OnSaveEntries) only when preserving an existing INI path, comments, or external editing contract.
 6. Verify locally: build changed native code for Windows x64, run [Validate-Integration.ps1](scripts/Validate-Integration.ps1) against the target SDK when negotiation, ABI, drawing, or template behavior changes, and verify edited settings, Save, Discard, Reset, and restart persistence in game.
 
@@ -45,9 +45,13 @@ For a small change, check the affected labels and fallback. A full language swee
 
 ## Drawing compatibility
 
-Check set_draw_layer and submit_draw_commands before registering an overlay. Use DrawList, Client::Text and get_font_info. Retired slots can have valid addresses yet return zero. Check the replacement functions directly. Keep buffers, styles and descriptors alive through Flush or Client::Submit. Check the result and provide a simpler fallback.
+Check set_draw_layer and submit_draw_commands. Retired slots can return zero even with valid addresses. Keep buffers, styles and descriptors alive through Flush or Client::Submit. Check the result and provide a simpler fallback.
 
-For transforms, opacity, filters, meshes and images, consult [drawing operations and runtime refusals](../../../wiki/Drawing-API.md) for the target host. Use a GPU command layer for named offscreen surfaces (@aux and @aux2). Game-frame layers and read-only @background sampling require the Present backend and a usable frame copy. Handle missing frames. The API provides no CPU pixel readback.
+Use DrawList, Client::Text and get_font_info. For custom text, apply App::ApplyMinFontSize before measurement and drawing when available. In C, set struct_size to sizeof(CrimsonFontSizeInfo) and use min_font_size only if get_font_size_info succeeds.
+
+CMM 2.2.1 uses D3D12 UI Hook and still reports CRIMSON_OVERLAY_BACKEND_PRESENT. Use command layers for content that must appear with the menu. In native callbacks, release buffer references on before_resize and never call Present or resize the swap chain.
+
+See [drawing limits](../../../wiki/Drawing-API.md) for GPU effects and offscreen surfaces (@aux and @aux2). Game-frame layers and read-only @background sampling need a usable frame copy. Handle missing frames. The API provides no CPU pixel readback.
 
 For [split charts](../../../wiki/Charts.md), keep up to four series in order and clear both bounds for independent scales. Set both bounds for percentages (0 to 100). Retry without CRIMSON_CHART_SPLIT_SERIES on older hosts.
 
