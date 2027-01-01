@@ -18,5 +18,5 @@ if (cmm::integration::Connect(host, api) == cmm::integration::ConnectResult::Rea
 ```
 
 1. Check optional API members with CRIMSON_API_HAS before calling them.
-2. On shutdown, stop issuing new calls, remove listeners, and call unregister_mod before releasing state.
+2. Stop new calls and remove listeners. Call unregister_mod outside callbacks and DllMain. If it fails, keep state alive and retry. Release state only after success and callback completion.
 3. For host managed persistence instead of a mod owned INI, prefer crimson::App::EnablePersistence (or Mod::EnableHostPersistence & Mod::GetStoredValue) before registration.
