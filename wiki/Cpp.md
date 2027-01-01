@@ -156,9 +156,9 @@ ItemBuilder chains .Description(), .Localized(lang, title, desc), [.LocalizedOpt
 | Hotkeys and hooks | OnHotkey, OnItemHotkey, ScanAndHook, InstallHook, InstallExportHook |
 | Managed files and logs | DataDir, FileExists, ReadModFile, WriteModFile, RemoveModFile, LogTrace, LogDebug, LogInfo, LogWarn, LogError |
 
-### Optional host session & UTF-8 output helpers
+### Lightweight host session & UTF-8 output helpers
 
-Mods that treat Crimson Mod Menu as an optional dependency can use crimson::v1::ModHostSession to manage manual registration on top of CrimsonModMenuApiV1 without waiting for the host or failing to load when CrimsonModMenu.asi is absent. Callback implementations that write into caller-supplied character buffers can use crimson::v1::CopyUtf8Output to guarantee null termination.
+Mods that register a raw CrimsonModRegistration descriptor directly on top of CrimsonModMenuApiV1 without constructing crimson::App, crimson::Client, or crimson::Mod can use crimson::v1::ModHostSession to wrap LoadApi, register_mod, and unregister_mod. Standard App::Start and Client::Connect calls also leave the mod running normally when CrimsonModMenu.asi is absent; only RequireHost and RequireAndStart prompt the user when the host is missing. Callback implementations that write into caller-supplied character buffers can use crimson::v1::CopyUtf8Output to guarantee null termination.
 
 | Helper | Purpose | Return value & behavior |
 | --- | --- | --- |
